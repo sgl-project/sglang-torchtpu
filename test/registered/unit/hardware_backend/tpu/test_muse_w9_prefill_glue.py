@@ -8153,3 +8153,82 @@ def test_w60_quest_k_summary_dynamo_fullgraph() -> None:
             if op_obj is not None:
                 _OP_TO_SPEC.pop(op_obj, None)
                 _OP_TO_KSUM_OP.pop(op_obj, None)
+
+
+def test_w62_quest_nsub_and_subpage_wiring() -> None:
+    """pre-glue-w62: QUEST_NSUB (1/4/8) pool allocation + QUEST_SUBPAGE mode token wiring."""
+    import pytest
+    import torch
+
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.kv_pool import (
+        TpuFusedMHATokenToKVPool,
+        TpuLayerMajorMHATokenToKVPool,
+        _quest_k_summary_n_sub,
+    )
+    from sglang_tpu.models.muse_spark import _with_quest_rpa_mode
+
+    # 1. Defaults preserve exact n_sub=1 and quest<K> behavior (0-ULP unchanged).
+    assert tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_NSUB.get() == 1
+    assert tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_SUBPAGE.get() is False
+    assert _quest_k_summary_n_sub() == 1
+
+    # 2. Invalid QUEST_NSUB raises ValueError.
+    for bad in ("0", "2", "16"):
+        with mock.patch.dict(os.environ, {"SGLANG_TPU_MUSE_DECODE_QUEST_NSUB": bad}, clear=False):
+            with pytest.raises(ValueError, match="SGLANG_TPU_MUSE_DECODE_QUEST_NSUB"):
+                _quest_k_summary_n_sub()
+
+    # 3. n_sub in (1, 4, 8) allocates (num_blocks, n_sub, 256) fp8 with +448/-448 sentinels
+    #    across both TpuFusedMHATokenToKVPool and TpuLayerMajorMHATokenToKVPool.
+    for nsub in (1, 4, 8):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K": "48",
+                "SGLANG_TPU_MUSE_DECODE_QUEST_NSUB": str(nsub),
+            },
+            clear=False,
+        ):
+            for pool_cls in (TpuFusedMHATokenToKVPool, TpuLayerMajorMHATokenToKVPool):
+                pool = pool_cls(
+                    size=1024,
+                    page_size=512,
+                    dtype=torch.bfloat16,
+                    head_num=2,
+                    head_dim=64,
+                    layer_num=2,
+                    device="cpu",
+                    enable_memory_saver=False,
+                )
+                s0 = pool.get_quest_k_summary(0)
+                assert s0 is not None
+                assert tuple(s0.shape) == (pool.num_blocks, nsub, 256)
+                assert s0.dtype == torch.float8_e4m3fn
+                assert torch.all(s0[..., :128].float() == 448.0)
+                assert torch.all(s0[..., 128:].float() == -448.0)
+
+    # 4. _with_quest_rpa_mode honors QUEST_SUBPAGE (only when NSUB == 4) and explicit overrides.
+    with mock.patch.dict(
+        os.environ,
+        {"SGLANG_TPU_MUSE_DECODE_QUEST_NSUB": "4", "SGLANG_TPU_MUSE_DECODE_QUEST_SUBPAGE": "0"},
+        clear=False,
+    ):
+        assert _with_quest_rpa_mode("w8,c1024", is_swa=False, quest_top_k=48) == "w8,c1024,quest48"
+        assert _with_quest_rpa_mode("w8,c1024", is_swa=True, quest_top_k=48) == "w8,c1024"
+    with mock.patch.dict(
+        os.environ,
+        {"SGLANG_TPU_MUSE_DECODE_QUEST_NSUB": "4", "SGLANG_TPU_MUSE_DECODE_QUEST_SUBPAGE": "1"},
+        clear=False,
+    ):
+        assert _with_quest_rpa_mode("w8,c1024", is_swa=False, quest_top_k=24) == "w8,c1024,questsub24"
+        assert _with_quest_rpa_mode("w8,c1024,questsub16", is_swa=False, quest_top_k=24) == "w8,c1024,questsub16"
+        assert _with_quest_rpa_mode("w8,c1024,qsub16", is_swa=False, quest_top_k=24) == "w8,c1024,qsub16"
+        assert _with_quest_rpa_mode("w8,c1024,noquest", is_swa=False, quest_top_k=24) == "w8,c1024,noquest"
+    with mock.patch.dict(
+        os.environ,
+        {"SGLANG_TPU_MUSE_DECODE_QUEST_NSUB": "1", "SGLANG_TPU_MUSE_DECODE_QUEST_SUBPAGE": "1"},
+        clear=False,
+    ):
+        # Safely stays page-level quest<K> when NSUB != 4.
+        assert _with_quest_rpa_mode("w8,c1024", is_swa=False, quest_top_k=24) == "w8,c1024,quest24"

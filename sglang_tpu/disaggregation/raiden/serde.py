@@ -64,6 +64,7 @@ class MessageTag(bytes, enum.Enum):
 PER_LAYER_KV_LAYOUT = "per-layer"
 BLOCK_MAJOR_KV_LAYOUT = "block-major"
 UNIFIED_SWA_KV_LAYOUT = "unified-swa"
+LAYER_MAJOR_KV_LAYOUT = "layer-major"
 
 
 def _require_port(port: int) -> None:

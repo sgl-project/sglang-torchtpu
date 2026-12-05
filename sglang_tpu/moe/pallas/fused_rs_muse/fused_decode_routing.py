@@ -270,6 +270,84 @@ def _compute_load_aware_free_masks(
     return base_free, (tf1 | tf2)
 
 
+def _compute_tile_snap_mask(
+    tot_all: jax.Array,
+    drp_snap: jax.Array,
+    fmask: jax.Array,
+    *,
+    tile_m: int,
+    num_owners: int,
+    num_experts: int,
+    snap_rows: int,
+    snap_max_drop: int,
+    snap_strag_ratio: float = 0.0,
+) -> jax.Array:
+    """Compute bucket-boundary Tile-Snap mask (#13378 §3).
+
+    Snaps experts sitting just above a compute bucket boundary
+    (``17..16+R -> 16``, ``33..32+R -> 32``, ``65..64+R -> 64``, plus
+    ``1..min(2,R) -> 0``) down to the previous bucket by dropping their weak
+    tail hits (``drp_snap``), optionally restricted to straggler EP owners
+    whose tile workload exceeds ``snap_strag_ratio * mean_owner_tiles``.
+    """
+    after_ft = jnp.where(fmask, jnp.int32(0), tot_all)
+    tm = 64 if tile_m >= 64 else 32
+    pos = after_ft > 0
+    full_t = (
+        (jnp.maximum(after_ft, jnp.int32(1)) - jnp.int32(1)) // jnp.int32(tm)
+    ) * jnp.int32(tm)
+    sub_t = after_ft - full_t
+    if tm >= 64:
+        prev_sub = jnp.where(
+            sub_t > jnp.int32(32),
+            jnp.int32(32),
+            jnp.where(sub_t > jnp.int32(16), jnp.int32(16), jnp.int32(0)),
+        )
+    else:
+        prev_sub = jnp.where(sub_t > jnp.int32(16), jnp.int32(16), jnp.int32(0))
+    prev_bkt = full_t + prev_sub
+    rem = after_ft - prev_bkt
+    eff_md = (
+        max(int(snap_rows), int(snap_max_drop))
+        if snap_max_drop > 0
+        else (int(snap_rows) + 2)
+    )
+    snap_zero = (
+        pos
+        & (prev_bkt == 0)
+        & (rem <= jnp.int32(min(2, int(snap_rows))))
+        & (drp_snap == after_ft)
+    )
+    snap_bkt = (
+        (prev_bkt > 0)
+        & (rem > 0)
+        & (rem <= jnp.int32(int(snap_rows)))
+        & (drp_snap >= rem)
+        & (drp_snap <= jnp.int32(eff_md))
+    )
+    smask = (snap_zero | snap_bkt) & (~fmask)
+    if snap_strag_ratio > 0.0:
+        full_u = (full_t // jnp.int32(tm)) * jnp.int32(4 if tm >= 64 else 2)
+        sub_u = jnp.where(
+            ~pos,
+            jnp.int32(0),
+            jnp.where(
+                sub_t <= jnp.int32(16),
+                jnp.int32(1),
+                jnp.where(sub_t <= jnp.int32(32), jnp.int32(2), jnp.int32(4)),
+            ),
+        )
+        t_units = full_u + sub_u
+        owner_units = _owner_active_broadcast(
+            t_units, num_owners=num_owners, num_experts=num_experts
+        ).astype(jnp.float32)
+        mean_units = jnp.sum(
+            t_units.astype(jnp.float32), axis=1, keepdims=True
+        ) * jnp.float32(1.0 / float(num_owners))
+        smask = smask & (owner_units > (jnp.float32(snap_strag_ratio) * mean_units))
+    return smask
+
+
 def route_weights(
     logits: jax.Array,
     bias: jax.Array,
@@ -286,10 +364,17 @@ def route_weights(
     free_rank_cap: int = 0,
     free_tail_rows: int = 0,
     free_tail_w: float = 0.0,
+    tile_snap_rows: int = 0,
+    tile_snap_w: float = 0.0,
+    tile_snap_min_slot: int = 5,
+    tile_snap_max_drop: int = 0,
+    tile_snap_strag_ratio: float = 0.0,
+    tile_snap_tile_m: int = 64,
 ) -> jax.Array:
     """Exact serving router: sigmoid + bias, lower-ID tie-break, selection-order norm."""
     use_tail_cap = free_rank_cap > 0 and free_tail_rows > 0 and free_tail_w > 0.0
-    has_free = free_max_rows > 0 or use_tail_cap
+    use_tile_snap = tile_snap_rows > 0 and tile_snap_w > 0.0
+    has_free = free_max_rows > 0 or use_tail_cap or use_tile_snap
     if min_p_topk > 0.0 or has_free:
         num_tokens, num_experts = logits.shape
         bias_row = bias.reshape(1, -1).astype(jnp.float32)
@@ -323,10 +408,24 @@ def route_weights(
                 if use_tail_cap
                 else None
             )
+            drop_snap = (
+                _droppable_flags_for_chunk(
+                    slot_ws,
+                    keep_flags,
+                    route_eps=route_eps,
+                    free_max_w=tile_snap_w,
+                    free_min_slot=max(1, int(tile_snap_min_slot)),
+                )
+                if use_tile_snap
+                else None
+            )
             tot_cnt = jnp.zeros((1, num_experts), dtype=jnp.int32)
             drp_cnt = jnp.zeros((1, num_experts), dtype=jnp.int32)
             drp_tail_cnt = (
                 jnp.zeros((1, num_experts), dtype=jnp.int32) if use_tail_cap else None
+            )
+            drp_snap_cnt = (
+                jnp.zeros((1, num_experts), dtype=jnp.int32) if use_tile_snap else None
             )
             for idx_s, (b_s, k_s, d_s) in enumerate(zip(slot_bests, keep_flags, drop_flags)):
                 pk = ids == b_s
@@ -346,6 +445,12 @@ def route_weights(
                         axis=0,
                         keepdims=True,
                     )
+                if use_tile_snap:
+                    drp_snap_cnt = drp_snap_cnt + jnp.sum(
+                        jnp.logical_and(pk, drop_snap[idx_s]).astype(jnp.int32),
+                        axis=0,
+                        keepdims=True,
+                    )
             base_mask, tail_mask = _compute_load_aware_free_masks(
                 tot_cnt,
                 drp_cnt,
@@ -356,7 +461,25 @@ def route_weights(
                 free_rank_cap=free_rank_cap if use_tail_cap else 0,
                 free_tail_rows=free_tail_rows if use_tail_cap else 0,
             )
+            fmask_all = base_mask if tail_mask is None else (base_mask | tail_mask)
+            snap_mask = (
+                _compute_tile_snap_mask(
+                    tot_cnt,
+                    drp_snap_cnt,
+                    fmask_all,
+                    tile_m=tile_snap_tile_m,
+                    num_owners=num_owners,
+                    num_experts=num_experts,
+                    snap_rows=tile_snap_rows,
+                    snap_max_drop=tile_snap_max_drop,
+                    snap_strag_ratio=tile_snap_strag_ratio,
+                )
+                if use_tile_snap
+                else None
+            )
             eff_min_s = max(1, int(free_min_slot))
+            if use_tile_snap:
+                eff_min_s = min(eff_min_s, max(1, int(tile_snap_min_slot)))
             for s in range(eff_min_s, topk):
                 freed_b = jnp.any(
                     (ids == slot_bests[s]) & base_mask, axis=1, keepdims=True
@@ -367,6 +490,11 @@ def route_weights(
                         (ids == slot_bests[s]) & tail_mask, axis=1, keepdims=True
                     )
                     drop_s = drop_s | (drop_tail[s] & freed_t)
+                if snap_mask is not None:
+                    freed_s = jnp.any(
+                        (ids == slot_bests[s]) & snap_mask, axis=1, keepdims=True
+                    )
+                    drop_s = drop_s | (drop_snap[s] & freed_s)
                 keep_flags[s] = keep_flags[s] & (~drop_s)
         dense = jnp.zeros((num_tokens, num_experts), dtype=jnp.float32)
         w_sum = jnp.zeros((num_tokens, 1), dtype=jnp.float32)
@@ -843,6 +971,11 @@ def _route_vertical_lane_parallel(
     free_rank_cap: int = 0,
     free_tail_rows: int = 0,
     free_tail_w: float = 0.0,
+    tile_snap_rows: int = 0,
+    tile_snap_w: float = 0.0,
+    tile_snap_min_slot: int = 5,
+    tile_snap_max_drop: int = 0,
+    tile_snap_strag_ratio: float = 0.0,
     valid_tokens: jax.Array | int | None = None,
 ) -> None:
     """Zero-cross-lane-butterfly, 0.0-ULP bit-exact VPU router for E == 256.
@@ -854,6 +987,7 @@ def _route_vertical_lane_parallel(
     with zero cross-lane swizzles and zero ``fori_loop`` ``sbr`` drains.
     """
     use_tail_cap = free_rank_cap > 0 and free_tail_rows > 0 and free_tail_w > 0.0
+    use_tile_snap = tile_snap_rows > 0 and tile_snap_w > 0.0
     if free_params_ref is not None:
         eff_min_p = free_params_ref[0].astype(jnp.float32)
         eff_free_rows = jnp.maximum(jnp.int32(0), free_params_ref[1].astype(jnp.int32))
@@ -865,7 +999,7 @@ def _route_vertical_lane_parallel(
         eff_free_rows = free_max_rows
         eff_free_w = free_max_w
         eff_free_ms = free_min_slot
-        has_free = free_max_rows > 0 or use_tail_cap
+        has_free = free_max_rows > 0 or use_tail_cap or use_tile_snap
     eff_tail_w = (
         jnp.maximum(eff_free_w, jnp.float32(free_tail_w))
         if isinstance(eff_free_w, jax.Array)
@@ -1039,6 +1173,17 @@ def _route_vertical_lane_parallel(
                 if use_tail_cap
                 else None
             )
+            drop_snap = (
+                _droppable_flags_for_chunk(
+                    slot_ws,
+                    keep_flags,
+                    route_eps=route_eps,
+                    free_max_w=tile_snap_w,
+                    free_min_slot=max(1, int(tile_snap_min_slot)),
+                )
+                if use_tile_snap
+                else None
+            )
             dt0 = jnp.zeros((64, 128), dtype=jnp.bool_)
             dt1 = jnp.zeros((64, 128), dtype=jnp.bool_)
             dt2 = jnp.zeros((64, 128), dtype=jnp.bool_)
@@ -1048,6 +1193,11 @@ def _route_vertical_lane_parallel(
                 tt1 = jnp.zeros((64, 128), dtype=jnp.bool_)
                 tt2 = jnp.zeros((64, 128), dtype=jnp.bool_)
                 tt3 = jnp.zeros((64, 128), dtype=jnp.bool_)
+            if use_tile_snap:
+                st0 = jnp.zeros((64, 128), dtype=jnp.bool_)
+                st1 = jnp.zeros((64, 128), dtype=jnp.bool_)
+                st2 = jnp.zeros((64, 128), dtype=jnp.bool_)
+                st3 = jnp.zeros((64, 128), dtype=jnp.bool_)
             for idx_s, (b_T, k_T, d_T) in enumerate(zip(slot_bests, keep_flags, drop_flags)):
                 bk_T = jnp.where(k_T, b_T, jnp.int32(-1))
                 ht0 = ht0 | (e_base == bk_T)
@@ -1065,15 +1215,37 @@ def _route_vertical_lane_parallel(
                     tt1 = tt1 | ((e_base + 64) == bt_T)
                     tt2 = tt2 | ((e_base + 128) == bt_T)
                     tt3 = tt3 | ((e_base + 192) == bt_T)
+                if use_tile_snap:
+                    bs_T = jnp.where(drop_snap[idx_s], b_T, jnp.int32(-1))
+                    st0 = st0 | (e_base == bs_T)
+                    st1 = st1 | ((e_base + 64) == bs_T)
+                    st2 = st2 | ((e_base + 128) == bs_T)
+                    st3 = st3 | ((e_base + 192) == bs_T)
             tot_chunk = _sum_mask_chunk(ht0, ht1, ht2, ht3, chunk_rows)
             drp_chunk = _sum_mask_chunk(dt0, dt1, dt2, dt3, chunk_rows)
             drp_tail_chunk = (
                 _sum_mask_chunk(tt0, tt1, tt2, tt3, chunk_rows) if use_tail_cap else None
             )
+            drp_snap_chunk = (
+                _sum_mask_chunk(st0, st1, st2, st3, chunk_rows) if use_tile_snap else None
+            )
             del ht0, ht1, ht2, ht3, dt0, dt1, dt2, dt3
             if use_tail_cap:
                 del tt0, tt1, tt2, tt3
-            return slot_bests, slot_ws, keep_flags, drop_flags, drop_tail, tot_chunk, drp_chunk, drp_tail_chunk
+            if use_tile_snap:
+                del st0, st1, st2, st3
+            return (
+                slot_bests,
+                slot_ws,
+                keep_flags,
+                drop_flags,
+                drop_tail,
+                drop_snap,
+                tot_chunk,
+                drp_chunk,
+                drp_tail_chunk,
+                drp_snap_chunk,
+            )
 
         for b_T, k_T in zip(slot_bests, keep_flags):
             bk_T = jnp.where(k_T, b_T, jnp.int32(-1))
@@ -1083,7 +1255,7 @@ def _route_vertical_lane_parallel(
             ht3 = ht3 | ((e_base + 192) == bk_T)
         tot_chunk = _sum_mask_chunk(ht0, ht1, ht2, ht3, chunk_rows)
         del ht0, ht1, ht2, ht3
-        return slot_bests, slot_ws, keep_flags, None, None, tot_chunk, None, None
+        return slot_bests, slot_ws, keep_flags, None, None, None, tot_chunk, None, None, None
 
     def _lookup_fmask_1d(b_T, words_16):
         b_w = b_T >> jnp.int32(4)
@@ -1093,13 +1265,33 @@ def _route_vertical_lane_parallel(
             acc_w = jnp.where(b_w == wi, words_16[wi], acc_w)
         return (acc_w & b_bit) != 0
 
-    def _apply_fmask_to_chunk(slot_bests, keep_flags, drop_flags, fm_words, _unused_hi, drop_tail=None, tm_words=None, _unused_thi=None):
-        eff_min_s = 1 if isinstance(eff_free_ms, jax.Array) else max(1, int(eff_free_ms))
+    def _apply_fmask_to_chunk(
+        slot_bests,
+        keep_flags,
+        drop_flags,
+        fm_words,
+        _unused_hi,
+        drop_tail=None,
+        tm_words=None,
+        drop_snap=None,
+        sm_words=None,
+    ):
+        eff_min_s = (
+            1
+            if isinstance(eff_free_ms, jax.Array)
+            else (
+                min(max(1, int(eff_free_ms)), max(1, int(tile_snap_min_slot)))
+                if use_tile_snap
+                else max(1, int(eff_free_ms))
+            )
+        )
         for s in range(eff_min_s, topk):
             b_T = slot_bests[s]
             drop_s = drop_flags[s] & _lookup_fmask_1d(b_T, fm_words)
             if drop_tail is not None and tm_words is not None:
                 drop_s = drop_s | (drop_tail[s] & _lookup_fmask_1d(b_T, tm_words))
+            if drop_snap is not None and sm_words is not None:
+                drop_s = drop_s | (drop_snap[s] & _lookup_fmask_1d(b_T, sm_words))
             keep_flags[s] = keep_flags[s] & (~drop_s)
 
     def _pack_vertical_chunk(t0: int, chunk_rows: int, slot_bests, slot_ws, keep_flags):
@@ -1141,7 +1333,7 @@ def _route_vertical_lane_parallel(
             :chunk_rows, :
         ]
 
-    def _compute_free_masks(tot_all, drp_all, drp_tail_all=None):
+    def _compute_free_masks(tot_all, drp_all, drp_tail_all=None, drp_snap_all=None):
         bmask, tmask = _compute_load_aware_free_masks(
             tot_all,
             drp_all,
@@ -1153,7 +1345,24 @@ def _route_vertical_lane_parallel(
             free_tail_rows=free_tail_rows if use_tail_cap else 0,
         )
         fmask = bmask if tmask is None else (bmask | tmask)
+        smask = (
+            _compute_tile_snap_mask(
+                tot_all,
+                drp_snap_all,
+                fmask,
+                tile_m=replica_tile_m,
+                num_owners=num_experts // e_per_owner,
+                num_experts=num_experts,
+                snap_rows=tile_snap_rows,
+                snap_max_drop=tile_snap_max_drop,
+                snap_strag_ratio=tile_snap_strag_ratio,
+            )
+            if (use_tile_snap and drp_snap_all is not None)
+            else None
+        )
         counts_acc = jnp.where(fmask, jnp.int32(0), tot_all)
+        if smask is not None:
+            counts_acc = jnp.where(smask, tot_all - drp_snap_all, counts_acc)
         col_iota = lax.broadcasted_iota(jnp.int32, (1, 128), 1)
 
         def _pack_16_words(mask_256):
@@ -1174,21 +1383,29 @@ def _route_vertical_lane_parallel(
             return tuple(words)
 
         fm_words = _pack_16_words(bmask)
-        if tmask is None:
-            return counts_acc, fm_words, None, None, None
-        tm_words = _pack_16_words(tmask)
-        return counts_acc, fm_words, None, tm_words, None
+        tm_words = _pack_16_words(tmask) if tmask is not None else None
+        sm_words = _pack_16_words(smask) if smask is not None else None
+        return counts_acc, fm_words, None, tm_words, sm_words
 
     if batch_size <= 128:
-        s_bests, s_ws, k_flags, d_flags, dt_flags, tot_all, drp_all, drp_tail_all = _score_vertical_chunk(
-            0, batch_size
-        )
+        (
+            s_bests,
+            s_ws,
+            k_flags,
+            d_flags,
+            dt_flags,
+            ds_flags,
+            tot_all,
+            drp_all,
+            drp_tail_all,
+            drp_snap_all,
+        ) = _score_vertical_chunk(0, batch_size)
         if has_free:
-            counts_acc, fm_lo, fm_hi, tm_lo, tm_hi = _compute_free_masks(
-                tot_all, drp_all, drp_tail_all
+            counts_acc, fm_lo, fm_hi, tm_lo, sm_lo = _compute_free_masks(
+                tot_all, drp_all, drp_tail_all, drp_snap_all
             )
             _apply_fmask_to_chunk(
-                s_bests, k_flags, d_flags, fm_lo, fm_hi, dt_flags, tm_lo, tm_hi
+                s_bests, k_flags, d_flags, fm_lo, fm_hi, dt_flags, tm_lo, ds_flags, sm_lo
             )
         else:
             counts_acc = tot_all
@@ -1208,12 +1425,17 @@ def _route_vertical_lane_parallel(
             if (has_free and use_tail_cap)
             else None
         )
+        drp_snap_all = (
+            jnp.zeros((1, num_experts), dtype=jnp.int32)
+            if (has_free and use_tile_snap)
+            else None
+        )
         can_cache_vmem = (
             has_free
             and ((2 * topk) % 8 == 0)
             and all(c_rows >= 2 * topk for _, c_rows in chunks)
         )
-        def _stash_chunk_to_vmem(t0, s_bests, s_ws, k_flags, d_flags, dt_flags=None):
+        def _stash_chunk_to_vmem(t0, s_bests, s_ws, k_flags, d_flags, dt_flags=None, ds_flags=None):
             # Stash packed chunk routing in unused route_pack_vmem[t0:t0+2*topk, :]
             # so Pass 2 avoids re-reading logits/bias or re-running sigmoid/top-k.
             b_rows = [
@@ -1223,6 +1445,11 @@ def _route_vertical_lane_parallel(
                 | (
                     (dt_flags[s].astype(jnp.int32) << 12)
                     if dt_flags is not None
+                    else jnp.int32(0)
+                )
+                | (
+                    (ds_flags[s].astype(jnp.int32) << 13)
+                    if ds_flags is not None
                     else jnp.int32(0)
                 )
                 for s in range(topk)
@@ -1248,13 +1475,18 @@ def _route_vertical_lane_parallel(
                 if use_tail_cap
                 else None
             )
+            ds_flags = (
+                [((st[s : s + 1, :] >> 13) & jnp.int32(1)) != 0 for s in range(topk)]
+                if use_tile_snap
+                else None
+            )
             s_ws = [
                 lax.bitcast_convert_type(
                     st[topk + s : topk + s + 1, :], jnp.float32
                 )
                 for s in range(topk)
             ]
-            return s_bests, s_ws, k_flags, d_flags, dt_flags
+            return s_bests, s_ws, k_flags, d_flags, dt_flags, ds_flags
 
         if can_cache_vmem and batch_size % 128 == 0:
             # Emit 1 loop body instead of 4 unrolled _score_vertical_chunk copies so
@@ -1262,37 +1494,45 @@ def _route_vertical_lane_parallel(
             n_chunks = batch_size // 128
 
             def _pass1_loop(ci, carry):
-                if use_tail_cap:
-                    tot_acc, drp_acc, dt_acc = carry
-                else:
-                    tot_acc, drp_acc = carry
+                tot_acc, drp_acc, dt_acc, ds_acc = carry
                 t0 = pl.multiple_of(ci * 128, 128)
-                s_bests, s_ws, k_flags, d_flags, dt_flags, tot_c, drp_c, drp_tc = _score_vertical_chunk(
-                    t0, 128
+                (
+                    s_bests,
+                    s_ws,
+                    k_flags,
+                    d_flags,
+                    dt_flags,
+                    ds_flags,
+                    tot_c,
+                    drp_c,
+                    drp_tc,
+                    drp_sc,
+                ) = _score_vertical_chunk(t0, 128)
+                _stash_chunk_to_vmem(t0, s_bests, s_ws, k_flags, d_flags, dt_flags, ds_flags)
+                return (
+                    tot_acc + tot_c,
+                    drp_acc + drp_c,
+                    (dt_acc + drp_tc) if use_tail_cap else dt_acc,
+                    (ds_acc + drp_sc) if use_tile_snap else ds_acc,
                 )
-                _stash_chunk_to_vmem(t0, s_bests, s_ws, k_flags, d_flags, dt_flags)
-                if use_tail_cap:
-                    return tot_acc + tot_c, drp_acc + drp_c, dt_acc + drp_tc
-                return tot_acc + tot_c, drp_acc + drp_c
 
-            if use_tail_cap:
-                tot_all, drp_all, drp_tail_all = lax.fori_loop(
-                    0, n_chunks, _pass1_loop, (tot_all, drp_all, drp_tail_all)
-                )
-                counts_acc, fm_lo, fm_hi, tm_lo, tm_hi = _compute_free_masks(
-                    tot_all, drp_all, drp_tail_all
-                )
-            else:
-                tot_all, drp_all = lax.fori_loop(
-                    0, n_chunks, _pass1_loop, (tot_all, drp_all)
-                )
-                counts_acc, fm_lo, fm_hi, tm_lo, tm_hi = _compute_free_masks(tot_all, drp_all)
+            init_dt = drp_tail_all if use_tail_cap else jnp.int32(0)
+            init_ds = drp_snap_all if use_tile_snap else jnp.int32(0)
+            tot_all, drp_all, res_dt, res_ds = lax.fori_loop(
+                0, n_chunks, _pass1_loop, (tot_all, drp_all, init_dt, init_ds)
+            )
+            counts_acc, fm_lo, fm_hi, tm_lo, sm_lo = _compute_free_masks(
+                tot_all,
+                drp_all,
+                res_dt if use_tail_cap else None,
+                res_ds if use_tile_snap else None,
+            )
 
             def _pass2_loop(ci, _):
                 t0 = pl.multiple_of(ci * 128, 128)
-                s_bests, s_ws, k_flags, d_flags, dt_flags = _load_chunk_from_vmem(t0)
+                s_bests, s_ws, k_flags, d_flags, dt_flags, ds_flags = _load_chunk_from_vmem(t0)
                 _apply_fmask_to_chunk(
-                    s_bests, k_flags, d_flags, fm_lo, fm_hi, dt_flags, tm_lo, tm_hi
+                    s_bests, k_flags, d_flags, fm_lo, fm_hi, dt_flags, tm_lo, ds_flags, sm_lo
                 )
                 _pack_vertical_chunk(t0, 128, s_bests, s_ws, k_flags)
                 return _
@@ -1300,31 +1540,42 @@ def _route_vertical_lane_parallel(
             lax.fori_loop(0, n_chunks, _pass2_loop, jnp.int32(0))
         else:
             for t0, c_rows in chunks:
-                s_bests, s_ws, k_flags, d_flags, dt_flags, tot_c, drp_c, drp_tc = _score_vertical_chunk(
-                    t0, c_rows
-                )
+                (
+                    s_bests,
+                    s_ws,
+                    k_flags,
+                    d_flags,
+                    dt_flags,
+                    ds_flags,
+                    tot_c,
+                    drp_c,
+                    drp_tc,
+                    drp_sc,
+                ) = _score_vertical_chunk(t0, c_rows)
                 tot_all = tot_all + tot_c
                 if has_free:
                     drp_all = drp_all + drp_c
                     if use_tail_cap:
                         drp_tail_all = drp_tail_all + drp_tc
+                    if use_tile_snap:
+                        drp_snap_all = drp_snap_all + drp_sc
                     if can_cache_vmem:
-                        _stash_chunk_to_vmem(t0, s_bests, s_ws, k_flags, d_flags, dt_flags)
+                        _stash_chunk_to_vmem(t0, s_bests, s_ws, k_flags, d_flags, dt_flags, ds_flags)
                 else:
                     _pack_vertical_chunk(t0, c_rows, s_bests, s_ws, k_flags)
             if has_free:
-                counts_acc, fm_lo, fm_hi, tm_lo, tm_hi = _compute_free_masks(
-                    tot_all, drp_all, drp_tail_all
+                counts_acc, fm_lo, fm_hi, tm_lo, sm_lo = _compute_free_masks(
+                    tot_all, drp_all, drp_tail_all, drp_snap_all
                 )
                 for t0, c_rows in chunks:
                     if can_cache_vmem:
-                        s_bests, s_ws, k_flags, d_flags, dt_flags = _load_chunk_from_vmem(t0)
+                        s_bests, s_ws, k_flags, d_flags, dt_flags, ds_flags = _load_chunk_from_vmem(t0)
                     else:
-                        s_bests, s_ws, k_flags, d_flags, dt_flags, _, _, _ = _score_vertical_chunk(
-                            t0, c_rows
+                        s_bests, s_ws, k_flags, d_flags, dt_flags, ds_flags, _, _, _, _ = (
+                            _score_vertical_chunk(t0, c_rows)
                         )
                     _apply_fmask_to_chunk(
-                        s_bests, k_flags, d_flags, fm_lo, fm_hi, dt_flags, tm_lo, tm_hi
+                        s_bests, k_flags, d_flags, fm_lo, fm_hi, dt_flags, tm_lo, ds_flags, sm_lo
                     )
                     _pack_vertical_chunk(t0, c_rows, s_bests, s_ws, k_flags)
             else:
@@ -1385,6 +1636,11 @@ def route_topk_and_counts_in_kernel(
     free_rank_cap: int = 0,
     free_tail_rows: int = 0,
     free_tail_w: float = 0.0,
+    tile_snap_rows: int = 0,
+    tile_snap_w: float = 0.0,
+    tile_snap_min_slot: int = 5,
+    tile_snap_max_drop: int = 0,
+    tile_snap_strag_ratio: float = 0.0,
     valid_tokens: jax.Array | int | None = None,
 ) -> None:
     """VPU-filtered top-k routing compacting local-candidate hits per token in VREGs.
@@ -1442,10 +1698,16 @@ def route_topk_and_counts_in_kernel(
             free_rank_cap=free_rank_cap,
             free_tail_rows=free_tail_rows,
             free_tail_w=free_tail_w,
+            tile_snap_rows=tile_snap_rows,
+            tile_snap_w=tile_snap_w,
+            tile_snap_min_slot=tile_snap_min_slot,
+            tile_snap_max_drop=tile_snap_max_drop,
+            tile_snap_strag_ratio=tile_snap_strag_ratio,
             valid_tokens=valid_tokens,
         )
         return
     use_tail_cap = free_rank_cap > 0 and free_tail_rows > 0 and free_tail_w > 0.0
+    use_tile_snap = tile_snap_rows > 0 and tile_snap_w > 0.0
     if free_params_ref is not None:
         eff_min_p_fb = free_params_ref[0].astype(jnp.float32)
         eff_free_rows_fb = jnp.maximum(jnp.int32(0), free_params_ref[1].astype(jnp.int32))
@@ -1458,7 +1720,7 @@ def route_topk_and_counts_in_kernel(
         eff_free_rows_fb = free_max_rows
         eff_free_w_fb = free_max_w
         eff_free_ms_fb = free_min_slot
-        has_free_fb = free_max_rows > 0 or use_tail_cap
+        has_free_fb = free_max_rows > 0 or use_tail_cap or use_tile_snap
         has_dyn_prune = (min_p_topk > 0.0) or has_free_fb
     eff_tail_w_fb = (
         jnp.maximum(eff_free_w_fb, jnp.float32(free_tail_w))
@@ -1495,7 +1757,7 @@ def route_topk_and_counts_in_kernel(
     counts_init = jnp.zeros((1, num_experts), jnp.int32)
     neg_inf = jnp.float32(-jnp.inf)
 
-    if rb16_mode > 0 and has_free_fb and not use_tail_cap:
+    if rb16_mode > 0 and has_free_fb and not use_tail_cap and not use_tile_snap:
         # Opt-in 2-pass VMEM-staged routing over spill-free <=16-row chunks:
         # Pass 1 evaluates sigmoid + Top-8 ONCE per chunk into scratch.route_pack_vmem;
         # Pass 2 masks freed experts and normalizes weights without re-reading logits!
@@ -1669,7 +1931,15 @@ def route_topk_and_counts_in_kernel(
     elif has_dyn_prune:
         # Exact cand_w9_base (349b604d63) default routing path (rb=64 at B<=64 when free_max_rows>0).
         n_chunks = batch_size // rb
-        eff_min_s = 1 if isinstance(eff_free_ms_fb, jax.Array) else max(1, int(eff_free_ms_fb))
+        eff_min_s = (
+            1
+            if isinstance(eff_free_ms_fb, jax.Array)
+            else (
+                min(max(1, int(eff_free_ms_fb)), max(1, int(tile_snap_min_slot)))
+                if use_tile_snap
+                else max(1, int(eff_free_ms_fb))
+            )
+        )
         first_v = jnp.broadcast_to(first, (rb, 1))
         last_excl_v = jnp.broadcast_to(last_excl, (rb, 1))
         rep_vecs = tuple(
@@ -1678,10 +1948,11 @@ def route_topk_and_counts_in_kernel(
         )
         free_mask_global = None
         tail_mask_global = None
+        snap_mask_global = None
         if has_free_fb and n_chunks > 1:
 
             def _scan_free_sparse(ci, carry):
-                tot_c, drp_c, drp_tc = carry
+                tot_c, drp_c, drp_tc, drp_sc = carry
                 r0 = pl.multiple_of(ci * rb, rb)
                 sb, sw, kf = _select_and_filter_chunk_vpu(
                     logits_ref[pl.ds(r0, rb), :].astype(jnp.float32),
@@ -1714,6 +1985,17 @@ def route_topk_and_counts_in_kernel(
                     if use_tail_cap
                     else None
                 )
+                ds = (
+                    _droppable_flags_for_chunk(
+                        sw,
+                        kf,
+                        route_eps=route_eps,
+                        free_max_w=tile_snap_w,
+                        free_min_slot=max(1, int(tile_snap_min_slot)),
+                    )
+                    if use_tile_snap
+                    else None
+                )
                 for idx_s, (b_s, k_s, d_s) in enumerate(zip(sb, kf, df)):
                     pk = e_iota == b_s
                     tot_c = tot_c + jnp.sum(
@@ -1732,13 +2014,19 @@ def route_topk_and_counts_in_kernel(
                             axis=0,
                             keepdims=True,
                         )
-                return tot_c, drp_c, drp_tc
+                    if use_tile_snap:
+                        drp_sc = drp_sc + jnp.sum(
+                            jnp.logical_and(pk, ds[idx_s]).astype(jnp.int32),
+                            axis=0,
+                            keepdims=True,
+                        )
+                return tot_c, drp_c, drp_tc, drp_sc
 
-            tot_all, drp_all, drp_tail_all = lax.fori_loop(
+            tot_all, drp_all, drp_tail_all, drp_snap_all = lax.fori_loop(
                 0,
                 n_chunks,
                 _scan_free_sparse,
-                (counts_init, counts_init, counts_init),
+                (counts_init, counts_init, counts_init, counts_init),
             )
             free_mask_global, tail_mask_global = _compute_load_aware_free_masks(
                 tot_all,
@@ -1750,6 +2038,23 @@ def route_topk_and_counts_in_kernel(
                 free_rank_cap=free_rank_cap if use_tail_cap else 0,
                 free_tail_rows=free_tail_rows if use_tail_cap else 0,
             )
+            if use_tile_snap:
+                fmask_g = (
+                    free_mask_global
+                    if tail_mask_global is None
+                    else (free_mask_global | tail_mask_global)
+                )
+                snap_mask_global = _compute_tile_snap_mask(
+                    tot_all,
+                    drp_snap_all,
+                    fmask_g,
+                    tile_m=replica_tile_m,
+                    num_owners=num_experts // e_per_owner,
+                    num_experts=num_experts,
+                    snap_rows=tile_snap_rows,
+                    snap_max_drop=tile_snap_max_drop,
+                    snap_strag_ratio=tile_snap_strag_ratio,
+                )
 
         def _route_chunk_sparse_dyn(r0, counts_acc):
             row_s = pl.ds(r0, rb)
@@ -1785,10 +2090,22 @@ def route_topk_and_counts_in_kernel(
                     if use_tail_cap
                     else None
                 )
+                drop_snap = (
+                    _droppable_flags_for_chunk(
+                        slot_ws,
+                        keep_flags,
+                        route_eps=route_eps,
+                        free_max_w=tile_snap_w,
+                        free_min_slot=max(1, int(tile_snap_min_slot)),
+                    )
+                    if use_tile_snap
+                    else None
+                )
                 if free_mask_global is None:
                     tot_c = counts_init
                     drp_c = counts_init
                     drp_tc = counts_init if use_tail_cap else None
+                    drp_sc = counts_init if use_tile_snap else None
                     for idx_s, (b_s, k_s, d_s) in enumerate(zip(slot_bests, keep_flags, drop_flags)):
                         pk = e_iota == b_s
                         tot_c = tot_c + jnp.sum(
@@ -1807,6 +2124,12 @@ def route_topk_and_counts_in_kernel(
                                 axis=0,
                                 keepdims=True,
                             )
+                        if use_tile_snap:
+                            drp_sc = drp_sc + jnp.sum(
+                                jnp.logical_and(pk, drop_snap[idx_s]).astype(jnp.int32),
+                                axis=0,
+                                keepdims=True,
+                            )
                     fmask, tmask = _compute_load_aware_free_masks(
                         tot_c,
                         drp_c,
@@ -1817,9 +2140,25 @@ def route_topk_and_counts_in_kernel(
                         free_rank_cap=free_rank_cap if use_tail_cap else 0,
                         free_tail_rows=free_tail_rows if use_tail_cap else 0,
                     )
+                    smask = (
+                        _compute_tile_snap_mask(
+                            tot_c,
+                            drp_sc,
+                            fmask if tmask is None else (fmask | tmask),
+                            tile_m=replica_tile_m,
+                            num_owners=num_experts // e_per_owner,
+                            num_experts=num_experts,
+                            snap_rows=tile_snap_rows,
+                            snap_max_drop=tile_snap_max_drop,
+                            snap_strag_ratio=tile_snap_strag_ratio,
+                        )
+                        if use_tile_snap
+                        else None
+                    )
                 else:
                     fmask = free_mask_global
                     tmask = tail_mask_global
+                    smask = snap_mask_global
                 for s in range(eff_min_s, topk):
                     freed_e = jnp.any(
                         (e_iota == slot_bests[s]) & fmask, axis=1, keepdims=True
@@ -1830,6 +2169,11 @@ def route_topk_and_counts_in_kernel(
                             (e_iota == slot_bests[s]) & tmask, axis=1, keepdims=True
                         )
                         drop_s = drop_s | (drop_tail[s] & freed_t)
+                    if smask is not None and drop_snap is not None:
+                        freed_s = jnp.any(
+                            (e_iota == slot_bests[s]) & smask, axis=1, keepdims=True
+                        )
+                        drop_s = drop_s | (drop_snap[s] & freed_s)
                     keep_flags[s] = keep_flags[s] & (~drop_s)
 
             pack_ids = jnp.zeros((rb, 128), dtype=jnp.int32)

@@ -11357,6 +11357,248 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
             jax.clear_caches()
             gc.collect()
 
+    def test_w64_quest_nsub4_fused_and_subpage_pack(self):
+        import gc
+        from unittest.mock import patch
+        from jax.experimental import topologies
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import Mesh, PartitionSpec as P
+        from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
+            parse_decode_fast_config,
+            run_decode_fast_rpa,
+        )
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        # 1. Config parsing for questsub / qsub / noquest.
+        for ms, exp_k, exp_sub in (
+            ("w8,c4096,shared64,quest48", 48, False),
+            ("w8,c4096,shared64,questsub24", 24, True),
+            ("w8,c4096,shared64,qsub16", 16, True),
+            ("w8,c4096,shared64,quest24,questsub", 24, True),
+            ("w8,c4096,shared64,questsub16,noquest", 0, False),
+        ):
+            cfg_p = parse_decode_fast_config(
+                ms, sliding_window=None, pages_per_seq=512, page_size=512, kv_pack_dense2=True
+            )
+            self.assertEqual((cfg_p.quest_top_k, cfg_p.quest_subpage), (exp_k, exp_sub), ms)
+
+        # 2. Race-checked Interpret needle recall + kv_write parity on sh16 and ring4k (D2 & BD4).
+        ip = pltpu.InterpretParams(
+            dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan"
+        )
+        rng = np.random.default_rng(20266401)
+
+        def _build_needle(n_pg, needle_specs, is_bd4):
+            k_raw = rng.standard_normal((n_pg, 512, 128)).astype(np.float32) * 0.15
+            v_raw = rng.standard_normal((n_pg, 512, 128)).astype(np.float32) * 0.15
+            q_dir = np.ones((128,), dtype=np.float32) * 0.6
+            v_sig = np.linspace(-1.0, 1.0, 128, dtype=np.float32)
+            for pg, si in needle_specs:
+                k_raw[pg, si * 128 : (si + 1) * 128, :] = 2.0 * q_dir
+                v_raw[pg, si * 128 : (si + 1) * 128, :] = 3.0 * v_sig
+            k_f8 = jnp.asarray(k_raw, jnp.bfloat16).astype(jnp.float8_e4m3fn)
+            v_f8 = jnp.asarray(v_raw, jnp.bfloat16).astype(jnp.float8_e4m3fn)
+            kf = np.asarray(k_f8.astype(jnp.float32))
+            k_sub = kf.reshape(n_pg, 4, 128, 128)
+            k_max, k_min = k_sub.max(axis=2), k_sub.min(axis=2)
+            k_max1, k_min1 = kf.max(axis=1, keepdims=True), kf.min(axis=1, keepdims=True)
+            if is_bd4:
+                kb = k_f8[:, :, :64].reshape(n_pg, 128, 4, 64)
+                vb = v_f8[:, :, :64].reshape(n_pg, 128, 4, 64)
+                c = jnp.zeros((n_pg, 128, 1, 4, 128), jnp.float8_e4m3fn)
+                c = c.at[:, :, 0, 0, :64].set(kb[:, :, 0, :]).at[:, :, 0, 0, 64:].set(kb[:, :, 1, :])
+                c = c.at[:, :, 0, 1, :64].set(vb[:, :, 0, :]).at[:, :, 0, 1, 64:].set(vb[:, :, 1, :])
+                c = c.at[:, :, 0, 2, :64].set(kb[:, :, 2, :]).at[:, :, 0, 2, 64:].set(kb[:, :, 3, :])
+                c = c.at[:, :, 0, 3, :64].set(vb[:, :, 2, :]).at[:, :, 0, 3, 64:].set(vb[:, :, 3, :])
+                # Intentionally leave cols [64:128] & [192:256] zero to also test BD4 rows 0..7 slice.
+                kmm4 = jnp.asarray(
+                    np.concatenate(
+                        [k_max[:, :, :64], np.zeros_like(k_max[:, :, :64]), k_min[:, :, :64], np.zeros_like(k_min[:, :, :64])],
+                        axis=-1,
+                    ),
+                    jnp.bfloat16,
+                ).astype(jnp.float8_e4m3fn)
+                kmm1 = jnp.asarray(
+                    np.concatenate(
+                        [k_max1[:, :, :64], np.zeros_like(k_max1[:, :, :64]), k_min1[:, :, :64], np.zeros_like(k_min1[:, :, :64])],
+                        axis=-1,
+                    ),
+                    jnp.bfloat16,
+                ).astype(jnp.float8_e4m3fn)
+                return c, kmm1, kmm4, q_dir
+            kd = k_f8.reshape(n_pg, 256, 2, 128)
+            vd = v_f8.reshape(n_pg, 256, 2, 128)
+            c = jnp.stack([kd[:, :, 0, :], vd[:, :, 0, :], kd[:, :, 1, :], vd[:, :, 1, :]], axis=2)[:, :, None, :, :]
+            kmm4 = jnp.asarray(np.concatenate([k_max, k_min], axis=-1), jnp.bfloat16).astype(jnp.float8_e4m3fn)
+            kmm1 = jnp.asarray(np.concatenate([k_max1, k_min1], axis=-1), jnp.bfloat16).astype(jnp.float8_e4m3fn)
+            return c, kmm1, kmm4, q_dir
+
+        def _cos_v(a, b):
+            af, bf = np.asarray(a, np.float32).ravel(), np.asarray(b, np.float32).ravel()
+            return float(np.dot(af, bf) / (np.linalg.norm(af) * np.linalg.norm(bf) + 1e-12))
+
+        for tag, d2_f, bd4_f, ms_base in (
+            ("sh16_d2", True, False, "w8,c4096,shared16,q256,shsplit,pbf16,batchfull,foldcol,shfp8"),
+            ("sh16_bd4", False, True, "tp16,w8,c4096,shared16,q256,shsplit,pbf16,batchfull,foldcol,shfp8"),
+        ):
+            bs, sh_pg, priv_pg = 16, 32, 2
+            pps = sh_pg + priv_pg
+            n_pg = sh_pg + bs * priv_pg + 8
+            c, kmm1, kmm4, q_dir = _build_needle(n_pg, [(10, 2), (22, 1)], bd4_f)
+            q = jnp.broadcast_to(jnp.asarray(q_dir, jnp.bfloat16)[None, None, :], (bs, 8 if bd4_f else 16, 128))
+            k_n = jnp.zeros((bs, 1, 128), jnp.float8_e4m3fn)
+            v_n = jnp.zeros((bs, 1, 128), jnp.float8_e4m3fn)
+            kvl = jnp.full((bs,), pps * 512 - 125, jnp.int32)
+            pi_np = np.zeros(bs * pps, np.int32)
+            for s in range(bs):
+                pi_np[s * pps : s * pps + sh_pg] = np.arange(sh_pg)
+                pi_np[s * pps + sh_pg : (s + 1) * pps] = sh_pg + s * priv_pg + np.arange(priv_pg)
+            pi = jnp.asarray(pi_np)
+            cuq = jnp.arange(bs + 1, dtype=jnp.int32)
+            cukv = jnp.arange(bs + 1, dtype=jnp.int32) * (pps * 512)
+            dist = jnp.asarray([bs, bs, bs], jnp.int32)
+            sp = jnp.asarray([sh_pg], jnp.int32)
+            o_d, kv_d = run_decode_fast_rpa(
+                q, k_n, v_n, c, kvl, pi, cuq, cukv, dist,
+                sm_scale=128.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                mode_str=ms_base, kv_pack_dense2=d2_f, kv_pack_bd4=bd4_f, shared_pages=sp, interpret=ip,
+            )
+            for suf, kmm_in in ((",questsub8", kmm4), (",quest8", kmm4), (",questsub8", kmm1)):
+                o_t, kv_t = run_decode_fast_rpa(
+                    q, k_n, v_n, c, kvl, pi, cuq, cukv, dist,
+                    sm_scale=128.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                    mode_str=ms_base + suf, kv_pack_dense2=d2_f, kv_pack_bd4=bd4_f,
+                    shared_pages=sp, k_summary=kmm_in, interpret=ip,
+                )
+                self.assertTrue(np.all(np.isfinite(np.asarray(o_t, np.float32))), f"{tag}{suf}")
+                self.assertGreater(_cos_v(o_d, o_t), 0.999, f"{tag}{suf}")
+                self.assertEqual(
+                    int(np.sum(np.asarray(kv_d.view(jnp.uint8)) != np.asarray(kv_t.view(jnp.uint8)))),
+                    0,
+                    f"{tag}{suf}",
+                )
+
+        for tag, d2_f, bd4_f, ms_base in (
+            ("rg_d2", True, False, "w8,c1024,batchfull,dyn4k,swanoz"),
+            ("rg_bd4", False, True, "tp16,w8,c1024,batchfull,dyn4k,swanoz"),
+        ):
+            bs, pps = 8, 32
+            n_pg = bs * pps + 8
+            needles = [(s * pps + 12, s % 4) for s in range(bs)]
+            c, _, kmm4, q_dir = _build_needle(n_pg, needles, bd4_f)
+            q = jnp.broadcast_to(jnp.asarray(q_dir, jnp.bfloat16)[None, None, :], (bs, 8 if bd4_f else 16, 128))
+            k_n = jnp.zeros((bs, 1, 128), jnp.float8_e4m3fn)
+            v_n = jnp.zeros((bs, 1, 128), jnp.float8_e4m3fn)
+            kvl = jnp.asarray(
+                [pps * 512 - 125, pps * 512 - 3, 6 * 512 - 17, pps * 512 - 1,
+                 pps * 512 - 511, pps * 512 - 2, pps * 512 - 10, 4 * 512 - 5],
+                jnp.int32,
+            )
+            pi = jnp.arange(bs * pps, dtype=jnp.int32)
+            cuq = jnp.arange(bs + 1, dtype=jnp.int32)
+            cukv = jnp.arange(bs + 1, dtype=jnp.int32) * (pps * 512)
+            dist = jnp.asarray([bs, bs, bs], jnp.int32)
+            o_d, kv_d = run_decode_fast_rpa(
+                q, k_n, v_n, c, kvl, pi, cuq, cukv, dist,
+                sm_scale=128.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                mode_str=ms_base, kv_pack_dense2=d2_f, kv_pack_bd4=bd4_f, interpret=ip,
+            )
+            o_qs, kv_qs = run_decode_fast_rpa(
+                q, k_n, v_n, c, kvl, pi, cuq, cukv, dist,
+                sm_scale=128.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                mode_str=ms_base + ",questsub8", kv_pack_dense2=d2_f, kv_pack_bd4=bd4_f,
+                k_summary=kmm4, interpret=ip,
+            )
+            self.assertTrue(np.all(np.isfinite(np.asarray(o_qs, np.float32))), tag)
+            self.assertGreater(_cos_v(o_d, o_qs), 0.999, tag)
+            self.assertEqual(
+                int(np.sum(np.asarray(kv_d.view(jnp.uint8)) != np.asarray(kv_qs.view(jnp.uint8)))),
+                0,
+                tag,
+            )
+            # Partial tail page valid_pgs - 1 sentinel (+448/-448) invariance: poisoning
+            # unwritten sub-pages 1..3 of each seq's last page must not alter std_norm or output.
+            sent_row = jnp.concatenate(
+                [jnp.full((128,), 448.0, jnp.bfloat16), jnp.full((128,), -448.0, jnp.bfloat16)]
+            ).astype(jnp.float8_e4m3fn)
+            kmm4_sent = kmm4
+            for s in range(bs):
+                tpg_s = (int(kvl[s]) + 511) // 512
+                kmm4_sent = kmm4_sent.at[s * pps + tpg_s - 1, 1:, :].set(sent_row)
+            o_qs_sent, _ = run_decode_fast_rpa(
+                q, k_n, v_n, c, kvl, pi, cuq, cukv, dist,
+                sm_scale=128.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                mode_str=ms_base + ",questsub8", kv_pack_dense2=d2_f, kv_pack_bd4=bd4_f,
+                k_summary=kmm4_sent, interpret=ip,
+            )
+            self.assertEqual(
+                float(np.max(np.abs(np.asarray(o_qs, np.float32) - np.asarray(o_qs_sent, np.float32)))),
+                0.0,
+                f"{tag}_tail_sentinel_qsub",
+            )
+            o_qp, _ = run_decode_fast_rpa(
+                q, k_n, v_n, c, kvl, pi, cuq, cukv, dist,
+                sm_scale=128.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                mode_str=ms_base + ",quest8", kv_pack_dense2=d2_f, kv_pack_bd4=bd4_f,
+                k_summary=kmm4, interpret=ip,
+            )
+            o_qp_sent, _ = run_decode_fast_rpa(
+                q, k_n, v_n, c, kvl, pi, cuq, cukv, dist,
+                sm_scale=128.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                mode_str=ms_base + ",quest8", kv_pack_dense2=d2_f, kv_pack_bd4=bd4_f,
+                k_summary=kmm4_sent, interpret=ip,
+            )
+            self.assertEqual(
+                float(np.max(np.abs(np.asarray(o_qp, np.float32) - np.asarray(o_qp_sent, np.float32)))),
+                0.0,
+                f"{tag}_tail_sentinel_qpg",
+            )
+
+        # 3. TPU7x AOT compile for 256K sh64 + ring4k (D2 & BD4, fused n_sub=4 & questsub).
+        tpu_devs = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
+        mesh = Mesh(np.array(tpu_devs[:1]), ("x",))
+        for lbl_a, bs_a, d2_f, bd4_f, q_shp, c_shp, ms_a, use_sp, exp_tag in (
+            ("d2_sh64_q48_n4", 64, True, False, (64, 16, 128), (64 * 2 + 512, 256, 1, 4, 128), "w8,c4096,shared64,q256,shsplit,pbf16,batchfull,foldcol,shfp8,quest48", True, None),
+            ("d2_sh64_qsub24", 64, True, False, (64, 16, 128), (64 * 2 + 512, 256, 1, 4, 128), "w8,c4096,shared64,q256,shsplit,pbf16,batchfull,foldcol,shfp8,questsub24", True, "-qsub24"),
+            ("bd4_sh64_qsub24", 64, False, True, (64, 8, 128), (64 * 2 + 512, 128, 1, 4, 128), "tp16,w8,c4096,shared64,q256,shsplit,pbf16,batchfull,foldcol,shfp8,questsub24", True, "-qsub24"),
+            ("d2_rg16_qsub16", 16, True, False, (16, 16, 128), (16 * 512 + 16, 256, 1, 4, 128), "w8,c1024,batchfull,dyn4k,swanoz,questsub16", False, "-qsub16"),
+            ("bd4_rg16_qsub16", 16, False, True, (16, 8, 128), (16 * 512 + 16, 128, 1, 4, 128), "tp16,w8,c1024,batchfull,dyn4k,swanoz,questsub16", False, "-qsub16"),
+        ):
+            abs_in = [
+                jax.ShapeDtypeStruct(q_shp, jnp.bfloat16),
+                jax.ShapeDtypeStruct((bs_a, 1, 128), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((bs_a, 1, 128), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct(c_shp, jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((bs_a,), jnp.int32),
+                jax.ShapeDtypeStruct((bs_a * 512,), jnp.int32),
+                jax.ShapeDtypeStruct((bs_a + 1,), jnp.int32),
+                jax.ShapeDtypeStruct((bs_a + 1,), jnp.int32),
+                jax.ShapeDtypeStruct((3,), jnp.int32),
+                jax.ShapeDtypeStruct((c_shp[0], 4, 256), jnp.float8_e4m3fn),
+            ] + ([jax.ShapeDtypeStruct((1,), jnp.int32)] if use_sp else [])
+            with (
+                patch("sglang_tpu.attention.pallas.util.get_torch_tpu_device_kind", return_value="TPU v7"),
+                tpu_info_for_cpu_export(),
+            ):
+                def _fn_w64(*a, _ms=ms_a, _d2=d2_f, _bd4=bd4_f, _sp=use_sp):
+                    return run_decode_fast_rpa(
+                        *a[:9], sm_scale=128.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                        mode_str=_ms, kv_pack_dense2=_d2, kv_pack_bd4=_bd4,
+                        shared_pages=(a[10] if _sp else None), k_summary=a[9],
+                    )
+                comp = jax.jit(
+                    jax.shard_map(_fn_w64, mesh=mesh, in_specs=(P(),) * len(abs_in), out_specs=(P(), P()), check_vma=False)
+                ).lower(*abs_in).compile()
+            txt = comp.as_text()
+            self.assertIn("RPAd_fast-", txt, lbl_a)
+            if exp_tag is not None:
+                self.assertIn(exp_tag, txt, lbl_a)
+            else:
+                self.assertNotIn("-qsub", txt, lbl_a)
+            del comp
+            jax.clear_caches()
+            gc.collect()
+
 
 if __name__ == "__main__":
     unittest.main()

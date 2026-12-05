@@ -11,10 +11,11 @@ def _fp8_np():
 
 
 def _reference_update(kv_list, sums, kvl, pg, ckv, n_seqs, page_size, bd4):
-    """Numpy model: reset to [k, k] on a page's first token, else [max, min] merge."""
+    """Numpy model: reset sub-page to [k, k] on first token of sub-page, else [max, min] merge."""
     f8 = _fp8_np()
     out = [s.copy() for s in sums]
-    n_pages = sums[0].shape[0]
+    n_pages, n_sub, _ = sums[0].shape
+    sub_toks = page_size // n_sub
     t_tokens = kv_list[0].shape[0]
     for s in range(min(n_seqs, t_tokens, kvl.shape[0])):
         kv_len = int(kvl[s])
@@ -24,16 +25,17 @@ def _reference_update(kv_list, sums, kvl, pg, ckv, n_seqs, page_size, bd4):
         base = -(-int(ckv[s]) // page_size)
         page = int(pg[min(max(base + pos // page_size, 0), pg.shape[0] - 1)])
         page = min(max(page, 0), n_pages - 1)
+        si = (pos % page_size) // sub_toks
         for li, kv in enumerate(kv_list):
             k = kv[s, 0, 0, :].astype(np.float32)
             if bd4:
                 k[64:] = k[:64]
-            if pos % page_size == 0:
+            if pos % sub_toks == 0:
                 row = np.concatenate([k, k])
             else:
-                old = out[li][page, 0, :].astype(np.float32)
+                old = out[li][page, si, :].astype(np.float32)
                 row = np.concatenate([np.maximum(old[:128], k), np.minimum(old[128:], k)])
-            out[li][page, 0, :] = row.astype(f8)
+            out[li][page, si, :] = row.astype(f8)
     return out
 
 
@@ -544,3 +546,189 @@ def test_w69_embed_l0_rpad_op_wrapper_and_symtable():
             str(n.target) for n in captured_graphs[0].graph.nodes if n.op == "call_function"
         ]
         assert any(tag in nm for nm in op_names), f"missing {tag} in {op_names}"
+
+
+@pytest.mark.parametrize("n_sub", [4, 8])
+@pytest.mark.parametrize("fmt", ["d2", "bd4"])
+def test_w70_quest_k_summary_nsub_interpret_parity(n_sub, fmt):
+    """Race-detected interpret parity for n_sub=4,8 sub-pages (reset/merge/sibling preservation)."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental.pallas import tpu as pltpu
+
+    from sglang_tpu.muse_megakernel.decode.quest_k_summary_kernel import (
+        update_quest_k_summary_multi_layer_jax,
+    )
+
+    f8 = _fp8_np()
+    bd4 = fmt == "bd4"
+    page_size = 512
+    sub_toks = page_size // n_sub
+    rng = np.random.default_rng(100 * n_sub + (1 if bd4 else 0))
+    t_tokens, n_layers = 16, 2
+    pps = 4
+    n_pages = t_tokens * pps + 8
+    n_seqs = t_tokens - 3
+    ctx = rng.integers(1, pps * page_size, size=(t_tokens,))
+    ctx[0] = 1  # page 0, sub 0 reset
+    ctx[1] = sub_toks + 1  # page 0, sub 1 reset
+    ctx[2] = page_size + 2 * sub_toks + 1  # page 1, sub 2 reset
+    ctx[3] = sub_toks  # page 0, sub 0 merge (last token of sub 0)
+    ctx[4] = page_size  # page 0, last sub merge (last token of page)
+    ctx[5] = 0  # inactive
+    kvl = ctx.astype(np.int32)
+    pg = rng.permutation(n_pages)[: t_tokens * pps].astype(np.int32)
+    ckv = (np.arange(t_tokens + 1) * pps * page_size).astype(np.int32)
+    cq = np.arange(t_tokens + 1, dtype=np.int32)
+    dist = np.asarray([n_seqs, n_seqs, n_seqs], dtype=np.int32)
+
+    kv_list = [
+        (rng.standard_normal((t_tokens, 1, 4, 128)) * 2.0).astype(f8) for _ in range(n_layers)
+    ]
+    sums = [
+        (rng.standard_normal((n_pages, n_sub, 256)) * 2.0).astype(f8) for _ in range(n_layers)
+    ]
+    # Recycled sub-pages with NaN garbage must reset cleanly without touching sibling sub-pages.
+    for s in (0, 1, 2):
+        pos = int(kvl[s]) - 1
+        page = pg[(ckv[s] // page_size) + pos // page_size]
+        si = (pos % page_size) // sub_toks
+        for sm in sums:
+            sm[page, si, :] = np.asarray(np.nan, dtype=np.float32).astype(f8)
+
+    want = _reference_update(kv_list, sums, kvl, pg, ckv, n_seqs, page_size, bd4)
+    ip = pltpu.InterpretParams(
+        dma_execution_mode="on_wait", detect_races=True, uninitialized_memory="nan"
+    )
+    got = update_quest_k_summary_multi_layer_jax(
+        tuple(jnp.asarray(k) for k in kv_list),
+        tuple(jnp.asarray(s) for s in sums),
+        jnp.asarray(kvl), jnp.asarray(pg), jnp.asarray(cq), jnp.asarray(ckv),
+        jnp.asarray(dist),
+        page_size=page_size, kv_pack_bd4=bd4, interpret=ip,
+    )
+    jax.block_until_ready(got)
+    assert len(got) == n_layers
+    for li in range(n_layers):
+        assert np.array_equal(
+            np.asarray(got[li]).view(np.uint8), want[li].view(np.uint8)
+        ), f"n_sub={n_sub} {fmt} layer {li} mismatch"
+
+    # Reject unsupported n_sub values cleanly.
+    bad_sum = jnp.zeros((n_pages, 3, 256), dtype=jnp.float8_e4m3fn)
+    with pytest.raises(ValueError, match="n_sub"):
+        update_quest_k_summary_multi_layer_jax(
+            (jnp.asarray(kv_list[0]),), (bad_sum,),
+            jnp.asarray(kvl), jnp.asarray(pg), jnp.asarray(cq), jnp.asarray(ckv),
+            jnp.asarray(dist),
+            page_size=page_size, kv_pack_bd4=bd4, interpret=ip,
+        )
+
+
+def test_w70_quest_k_summary_nsub_tpu7x_aot_and_dynamo():
+    """TPU7x AOT for n_sub=4,8 (single aliased kernel, 0 copies) + fullgraph flush tracing."""
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    import torch
+    from jax.experimental import topologies
+    from jax.sharding import Mesh
+    from jax.sharding import PartitionSpec as P
+
+    from sglang_tpu.muse_megakernel.decode import b1_moe_ops
+    from sglang_tpu.muse_megakernel.decode.quest_k_summary_kernel import (
+        update_quest_k_summary_multi_layer_jax,
+    )
+
+    n_layers = 16
+    n_pages = 65536
+    for bd4 in (False, True):
+        topo = "tpu7x:2x2x2" if bd4 else "tpu7x:2x2x1"
+        tpu_devs = topologies.get_topology_desc(topo, platform="tpu").devices
+        mesh = Mesh(np.array(tpu_devs[:1]), ("x",))
+        s = lambda sh, dt: jax.ShapeDtypeStruct(sh, dt)
+        for n_sub in (4, 8):
+            for t_tokens in (8, 64, 384):
+                pps = 512
+                abs_args = (
+                    tuple(s((t_tokens, 1, 4, 128), jnp.float8_e4m3fn) for _ in range(n_layers)),
+                    tuple(s((n_pages, n_sub, 256), jnp.float8_e4m3fn) for _ in range(n_layers)),
+                    s((t_tokens,), jnp.int32),
+                    s((t_tokens * pps,), jnp.int32),
+                    s((t_tokens + 1,), jnp.int32),
+                    s((t_tokens + 1,), jnp.int32),
+                    s((3,), jnp.int32),
+                )
+                with mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7):
+                    compiled = jax.jit(
+                        jax.shard_map(
+                            lambda kvs, ss, kl, p, q, ck, d: update_quest_k_summary_multi_layer_jax(
+                                kvs, ss, kl, p, q, ck, d, page_size=512, kv_pack_bd4=bd4
+                            ),
+                            mesh=mesh,
+                            in_specs=(
+                                tuple(P() for _ in range(n_layers)),
+                                tuple(P() for _ in range(n_layers)),
+                                P(), P(), P(), P(), P(),
+                            ),
+                            out_specs=tuple(P() for _ in range(n_layers)),
+                            check_vma=False,
+                        ),
+                        donate_argnums=(1,),
+                    ).lower(*abs_args).compile()
+                hlo = compiled.as_text()
+                for out_i in range(n_layers):
+                    assert f"{{{out_i}}}: ({n_layers + out_i}, {{}}, may-alias)" in hlo
+                calls = [
+                    ln for ln in hlo.splitlines()
+                    if "custom-call(" in ln and f"StepC_quest_k_summary_l16_sub{n_sub}" in ln
+                ]
+                assert len(calls) == 1, f"n_sub={n_sub} T={t_tokens} bd4={bd4}: {len(calls)} kernels"
+                bad = [
+                    ln for ln in hlo.splitlines()
+                    if f"f8e4m3fn[{n_pages},{n_sub},256]" in ln
+                    and any(
+                        op in ln.split("backend_config=")[0]
+                        for op in ("= copy(", "= dynamic-update-slice(", "= concatenate(")
+                    )
+                ]
+                assert not bad, f"Unexpected k_summary copies: {bad}"
+
+    # Verify existing prewarmed Step (c) custom op traces n_sub=4 summaries under fullgraph Dynamo.
+    captured: list = []
+
+    def _cap(gm, _inp):
+        captured.append(gm)
+        return lambda *_a: None
+
+    b1_moe_ops.get_step_c_quest_k_summary_op(15, 512, kv_pack_bd4=True)
+    torch._dynamo.reset()
+
+    def _flush_sub4(kv_caches, kv_news, k_sums, kvl, pg, cq, ckv, dist):
+        b1_moe_ops._flush_quest_k_summaries([
+            (kv_caches[i], kvl, pg, cq, ckv, dist, None, kv_news[i], False, True, "g", i, k_sums[i])
+            for i in range(15)
+        ])
+
+    compiled_fn = torch.compile(_flush_sub4, fullgraph=True, backend=_cap)
+    with mock.patch(
+        "torch_tpu._internal.pallas.custom_jax_kernel",
+        side_effect=AssertionError("lazy custom_jax_kernel inside Dynamo"),
+    ):
+        compiled_fn(
+            [torch.empty((8, 128, 1, 4, 128), dtype=torch.float8_e4m3fn) for _ in range(15)],
+            [torch.empty((16, 1, 4, 128), dtype=torch.float8_e4m3fn) for _ in range(15)],
+            [torch.empty((40, 4, 256), dtype=torch.float8_e4m3fn) for _ in range(15)],
+            torch.empty((16,), dtype=torch.int32),
+            torch.empty((32,), dtype=torch.int32),
+            torch.empty((17,), dtype=torch.int32),
+            torch.empty((17,), dtype=torch.int32),
+            torch.empty((3,), dtype=torch.int32),
+        )
+    assert len(captured) == 1
+    assert any(
+        "muse_w9_step_c_quest_k_summary_l15_p512_bd4" in str(n.target)
+        for n in captured[0].graph.nodes
+        if n.op == "call_function"
+    )

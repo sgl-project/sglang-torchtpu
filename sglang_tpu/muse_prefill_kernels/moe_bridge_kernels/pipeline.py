@@ -1935,10 +1935,17 @@ def parse_prefill_topk_prune_strag_spec(
     spec: str,
     num_layers: int = 62,
 ) -> list[tuple[float, float, float, float, float, float, float, float, float, float]]:
-    """Parse ``PREFILL_TOPK_PRUNE`` with optional ``@strag:<ep_thresh>:<cum>:<min_p>:<min_k>:<max_k>``.
+    """Parse ``PREFILL_TOPK_PRUNE`` with optional ``@strag:`` or ``@snap:`` suffixes.
 
-    Returns per-layer 10-tuples ``(cum, min_p, min_k, max_k, renorm, ep_thresh, s_cum, s_min_p, s_min_k, s_max_k)``.
-    When ``@strag:...`` is omitted on a clause, ``ep_thresh=0.0`` disables straggler tightening.
+    Formats:
+      - ``@strag:<ep_thresh>:<cum>:<min_p>:<min_k>:<max_k>`` (``cfg[5] = +ep_thresh > 0``)
+      - ``@snap:<ep_thresh>:<snap_max>:<cum>:<min_p>:<min_k>:<max_k>`` (post-base-pruning
+        256-expert 128-boundary tile-snap; ``cfg[5] = -(snap_max * 64 + ep_thresh) < 0``,
+        with ``1 <= snap_max <= 128`` and ``0 < ep_thresh < 64``; ``snap_max=128`` snaps all
+        experts on overloaded tile-cost ranks, ``1..127`` snaps only ``0 < (cnt & 127) <= snap_max``).
+
+    Returns per-layer 10-tuples ``(cum, min_p, min_k, max_k, renorm, mode_thresh, s_cum, s_min_p, s_min_k, s_max_k)``.
+    When omitted on a clause, ``mode_thresh=0.0`` disables straggler/snap tightening.
     """
     import math
 
@@ -1946,7 +1953,42 @@ def parse_prefill_topk_prune_strag_spec(
     base_only_clauses: list[str] = []
     strag_by_clause: list[tuple[float, float, float, float, float]] = []
     for clause in [c.strip() for c in clean.split(";") if c.strip()]:
-        if "@strag:" in clause:
+        if "@strag:" in clause and "@snap:" in clause:
+            raise ValueError(
+                f"PREFILL_TOPK_PRUNE clause {clause!r} cannot combine @strag: and @snap:"
+            )
+        if "@snap:" in clause:
+            base_part, snap_part = clause.split("@snap:", 1)
+            fields = [f.strip() for f in snap_part.split(":")]
+            if len(fields) != 6:
+                raise ValueError(
+                    f"Invalid @snap config {snap_part!r}: "
+                    "expected ep_thresh:snap_max:cum_mass:min_p:min_k:max_k"
+                )
+            ep_th = float(fields[0])
+            snap_max = int(fields[1])
+            s_cum = float(fields[2])
+            s_min_p = float(fields[3])
+            s_min_k = int(fields[4])
+            s_max_k = int(fields[5])
+            if not (math.isfinite(ep_th) and 0.0 < ep_th <= 32.0):
+                raise ValueError(f"@snap ep_thresh={ep_th!r} must be in (0, 32]")
+            if not (1 <= snap_max <= 128):
+                raise ValueError(f"@snap snap_max={snap_max!r} must be in [1, 128]")
+            if not (math.isfinite(s_cum) and 0.0 < s_cum <= 1.0):
+                raise ValueError(f"@snap cum_mass={s_cum!r} must be in (0, 1]")
+            if not (math.isfinite(s_min_p) and 0.0 <= s_min_p <= 1.0):
+                raise ValueError(f"@snap min_p={s_min_p!r} must be in [0, 1]")
+            if not (1 <= s_min_k <= s_max_k <= 8):
+                raise ValueError(
+                    f"@snap min_k={s_min_k}, max_k={s_max_k} must satisfy 1 <= min_k <= max_k <= 8"
+                )
+            encoded_thresh = -(float(snap_max) * 64.0 + ep_th)
+            base_only_clauses.append(base_part.strip())
+            strag_by_clause.append(
+                (encoded_thresh, s_cum, s_min_p, float(s_min_k), float(s_max_k))
+            )
+        elif "@strag:" in clause:
             base_part, strag_part = clause.split("@strag:", 1)
             fields = [f.strip() for f in strag_part.split(":")]
             if len(fields) != 5:
@@ -2021,24 +2063,40 @@ def _apply_prefill_topk_prune_chunk(
     w_f32 = tk_w.astype(jnp.float32)
     slot_iota = jnp.arange(topk, dtype=jnp.int32)
     idx_bcast = jnp.broadcast_to(slot_iota[None, :], w_f32.shape)
-    neg_w_sorted, order = jax.lax.sort(
-        (-w_f32, idx_bcast), dimension=-1, num_keys=1
-    )
-    w_sorted = -neg_w_sorted
-    total_w = jnp.maximum(jnp.sum(w_sorted, axis=-1, keepdims=True), jnp.float32(1e-20))
-    rel_w = w_sorted / total_w
-    cum_before = jnp.cumsum(rel_w, axis=-1) - rel_w
-    ranks = slot_iota.astype(jnp.float32)[None, :]
     if overloaded_ep is not None and strag_cfg_4 is not None:
         ep_ids = tk_u8.astype(jnp.int32) // num_local_experts
-        ep_sorted = jnp.take_along_axis(ep_ids, order, axis=-1)
-        is_strag = overloaded_ep[ep_sorted]
+        if int(overloaded_ep.shape[0]) <= 30:
+            ep_bits = jnp.int32(1) << jnp.arange(
+                int(overloaded_ep.shape[0]), dtype=jnp.int32
+            )
+            strag_mask = jnp.sum(
+                jnp.where(overloaded_ep, ep_bits, jnp.int32(0)), dtype=jnp.int32
+            )
+            is_strag_u = (
+                jax.lax.shift_right_logical(strag_mask, ep_ids) & jnp.int32(1)
+            )
+        else:
+            is_strag_u = overloaded_ep[ep_ids].astype(jnp.int32)
+        packed_in = jax.lax.shift_left(idx_bcast, jnp.int32(1)) | is_strag_u
+        neg_w_sorted, packed_out = jax.lax.sort(
+            (-w_f32, packed_in), dimension=-1, num_keys=1
+        )
+        order = jax.lax.shift_right_logical(packed_out, jnp.int32(1))
+        is_strag = (packed_out & jnp.int32(1)) != 0
         eff_cum = jnp.where(is_strag, strag_cfg_4[0], cum_mass)
         eff_min_p = jnp.where(is_strag, strag_cfg_4[1], min_p)
         eff_min_k = jnp.where(is_strag, strag_cfg_4[2], min_k)
         eff_max_k = jnp.where(is_strag, strag_cfg_4[3], max_k)
     else:
+        neg_w_sorted, order = jax.lax.sort(
+            (-w_f32, idx_bcast), dimension=-1, num_keys=1
+        )
         eff_cum, eff_min_p, eff_min_k, eff_max_k = cum_mass, min_p, min_k, max_k
+    w_sorted = -neg_w_sorted
+    total_w = jnp.maximum(jnp.sum(w_sorted, axis=-1, keepdims=True), jnp.float32(1e-20))
+    rel_w = w_sorted / total_w
+    cum_before = jnp.cumsum(rel_w, axis=-1) - rel_w
+    ranks = slot_iota.astype(jnp.float32)[None, :]
     keep_sorted = (ranks < eff_max_k) & (
         (ranks < eff_min_k) | ((cum_before < eff_cum) & (rel_w >= eff_min_p))
     )
@@ -2073,27 +2131,139 @@ def _apply_prefill_topk_prune_strag(
     ep_size: int,
     num_local_experts: int,
     axis_name: str,
+    eplb_replicas: int = 0,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Apply EP-straggler-aware Dynamic-K pruning using global EP load via ``lax.psum``."""
-    ep_thresh = cfg_10[5]
-    ep_ids = tk_u8_all.astype(jnp.int32) // num_local_experts
-    loc_ep = jnp.sum(
-        jax.nn.one_hot(ep_ids, ep_size, dtype=jnp.int32), axis=(0, 1)
+    """Branchless EP-straggler (``@strag:``) or 128-boundary tile-snap (``@snap:``) Dynamic-K pruning.
+
+    Emits a single ``stablehlo.sort``, a single ``lax.psum`` (``int32[num_exp]``), zero
+    ``stablehlo.case``/``if``, and zero ``stablehlo.gather``/``dynamic_slice`` ops.
+    """
+    if topk > 8:
+        raise ValueError(f"PREFILL_TOPK_PRUNE requires topk <= 8, got {topk}")
+    num_exp = ep_size * num_local_experts
+    if num_exp <= 0 or num_exp > 65536:
+        raise ValueError(f"PREFILL_TOPK_PRUNE requires 0 < num_experts <= 65536, got {num_exp}")
+    pack_shift = 8 if num_exp <= 256 else 16
+    exp_mask = (1 << pack_shift) - 1
+
+    cum_mass, min_p, min_k, max_k, renorm = (
+        cfg_10[0],
+        cfg_10[1],
+        cfg_10[2],
+        cfg_10[3],
+        cfg_10[4],
     )
-    glb_ep = jax.lax.psum(loc_ep, axis_name=axis_name)
-    mean_ep = jnp.mean(glb_ep.astype(jnp.float32))
-    overloaded_ep = (ep_thresh > jnp.float32(0.0)) & (
-        glb_ep.astype(jnp.float32) > (ep_thresh * mean_ep)
+    mode_th = cfg_10[5]
+    is_snap_mode = mode_th < jnp.float32(0.0)
+    abs_v = jnp.maximum(-mode_th, jnp.float32(0.0))
+    snap_max = jnp.floor(abs_v * jnp.float32(1.0 / 64.0)).astype(jnp.int32)
+    snap_ep_th = abs_v - snap_max.astype(jnp.float32) * jnp.float32(64.0)
+
+    w_f32 = tk_w_all.astype(jnp.float32)
+    slot_iota = jnp.arange(topk, dtype=jnp.int32)
+    idx_bcast = jnp.broadcast_to(slot_iota[None, :], w_f32.shape)
+    exp_ids = tk_u8_all.astype(jnp.int32)
+    packed_in = jax.lax.shift_left(idx_bcast, jnp.int32(pack_shift)) | exp_ids
+    neg_w_sorted, packed_out = jax.lax.sort(
+        (-w_f32, packed_in), dimension=-1, num_keys=1
     )
-    return _apply_prefill_topk_prune_chunk(
-        tk_u8_all,
-        tk_w_all,
-        cfg_10[:5],
-        topk=topk,
-        overloaded_ep=overloaded_ep,
-        strag_cfg_4=cfg_10[6:10],
-        num_local_experts=num_local_experts,
+    order = jax.lax.shift_right_logical(packed_out, jnp.int32(pack_shift))
+    exp_sorted = packed_out & jnp.int32(exp_mask)
+    w_sorted = -neg_w_sorted
+    total_w = jnp.maximum(jnp.sum(w_sorted, axis=-1, keepdims=True), jnp.float32(1e-20))
+    rel_w = w_sorted / total_w
+    cum_before = jnp.cumsum(rel_w, axis=-1) - rel_w
+    ranks = slot_iota.astype(jnp.float32)[None, :]
+
+    base_keep_sorted = (ranks < max_k) & (
+        (ranks < min_k) | ((cum_before < cum_mass) & (rel_w >= min_p))
     )
+    count_w = jnp.where(is_snap_mode, base_keep_sorted, jnp.bool_(True)).astype(jnp.int32)
+    loc_exp = jnp.sum(
+        jax.nn.one_hot(exp_sorted, num_exp, dtype=jnp.int32) * count_w[:, :, None],
+        axis=(0, 1),
+    )
+    glb_exp = jax.lax.psum(loc_exp, axis_name=axis_name)
+
+    # @strag: path (total routes per EP rank; bit-exact with pre-gmm-w64)
+    glb_ep = jnp.sum(
+        glb_exp.reshape(ep_size, num_local_experts), axis=1
+    ).astype(jnp.float32)
+    mean_ep = jnp.mean(glb_ep)
+    ov_ep_strag = (mode_th > jnp.float32(0.0)) & (glb_ep > (mode_th * mean_ep))
+    is_exp_strag = jnp.repeat(ov_ep_strag, num_local_experts)
+
+    # @snap: path (post-base-pruning 128-row half-tile units, EPLB water-level aware)
+    exp_tiles = (glb_exp + jnp.int32(127)) // jnp.int32(128)
+    if eplb_replicas > 0:
+        non_rep = jnp.arange(num_exp, dtype=jnp.int32) >= jnp.int32(eplb_replicas)
+        non_rep_tiles = jnp.where(non_rep, exp_tiles, jnp.int32(0))
+        rank_tiles = jnp.sum(
+            non_rep_tiles.reshape(ep_size, num_local_experts), axis=1
+        ).astype(jnp.float32)
+        mean_rt = jnp.sum(exp_tiles).astype(jnp.float32) * jnp.float32(1.0 / ep_size)
+    else:
+        non_rep = None
+        rank_tiles = jnp.sum(
+            exp_tiles.reshape(ep_size, num_local_experts), axis=1
+        ).astype(jnp.float32)
+        mean_rt = jnp.mean(rank_tiles)
+    ov_rank = rank_tiles > (snap_ep_th * mean_rt)
+    rem128 = glb_exp & jnp.int32(127)
+    in_snap = (snap_max >= jnp.int32(128)) | (
+        (rem128 > jnp.int32(0)) & (rem128 <= snap_max)
+    )
+    is_exp_snap = jnp.repeat(ov_rank, num_local_experts) & in_snap
+    if non_rep is not None:
+        is_exp_snap = is_exp_snap & non_rep
+
+    is_exp_flag = jnp.where(is_snap_mode, is_exp_snap, is_exp_strag)
+
+    n_words = (num_exp + 31) // 32
+    pad_w = n_words * 32 - num_exp
+    flag_pad = (
+        jnp.pad(is_exp_flag, (0, pad_w), constant_values=False)
+        if pad_w > 0
+        else is_exp_flag
+    )
+    bits32 = jnp.uint32(1) << jnp.arange(32, dtype=jnp.uint32)
+    words = jnp.sum(
+        jnp.where(flag_pad.reshape(n_words, 32), bits32[None, :], jnp.uint32(0)),
+        axis=1,
+        dtype=jnp.uint32,
+    )
+    e_hi = jax.lax.shift_right_logical(exp_sorted, jnp.int32(5))
+    e_lo = (exp_sorted & jnp.int32(31)).astype(jnp.uint32)
+    w_sel = jnp.zeros_like(exp_sorted, dtype=jnp.uint32)
+    for wi in range(n_words):
+        w_sel = jnp.where(e_hi == jnp.int32(wi), words[wi], w_sel)
+    is_strag = (jax.lax.shift_right_logical(w_sel, e_lo) & jnp.uint32(1)) != jnp.uint32(0)
+
+    eff_cum = jnp.where(is_strag, cfg_10[6], cum_mass)
+    eff_min_p = jnp.where(is_strag, cfg_10[7], min_p)
+    eff_min_k = jnp.where(is_strag, cfg_10[8], min_k)
+    eff_max_k = jnp.where(is_strag, cfg_10[9], max_k)
+    keep_sorted = (ranks < eff_max_k) & (
+        (ranks < eff_min_k) | ((cum_before < eff_cum) & (rel_w >= eff_min_p))
+    )
+    keep = jnp.any(
+        keep_sorted[:, :, None] & (order[:, :, None] == slot_iota[None, None, :]),
+        axis=1,
+    )
+    w_kept = jnp.where(keep, w_f32, jnp.float32(0.0))
+    kept_sum = jnp.sum(w_kept, axis=-1, keepdims=True)
+    all_kept = jnp.all(keep, axis=-1, keepdims=True)
+    scale = total_w / jnp.maximum(kept_sum, jnp.float32(1e-20))
+    w_norm = (w_kept * scale).astype(tk_w_all.dtype)
+    do_renorm = (~all_kept) & (renorm >= jnp.float32(0.5))
+    tk_w_out = jnp.where(
+        do_renorm, w_norm, jnp.where(all_kept, tk_w_all, w_kept.astype(tk_w_all.dtype))
+    )
+    bit_weights = (jnp.int32(1) << slot_iota)[None, :]
+    mask_bytes = jnp.sum(
+        jnp.where(keep, bit_weights, jnp.int32(0)), axis=-1, dtype=jnp.int32
+    ).astype(jnp.uint8)
+    return tk_u8_all, tk_w_out, mask_bytes
 
 
 def _pack_topk_keep_for_ag(
@@ -2126,6 +2296,7 @@ def _finalize_topk_prune_and_ag(
     t_local: int,
     topk: int,
     num_experts: int = 256,
+    eplb_replicas: int = 0,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Optionally apply Dynamic-K pruning + bitmask packing before ``all_gather``."""
     if cfg_5 is None:
@@ -2143,6 +2314,7 @@ def _finalize_topk_prune_and_ag(
             ep_size=ep_sz,
             num_local_experts=num_experts // ep_sz,
             axis_name=axis_name,
+            eplb_replicas=eplb_replicas,
         )
     else:
         tk_u8_all, tk_w_out, mask_bytes = _apply_prefill_topk_prune_chunk(
@@ -2346,6 +2518,15 @@ def fused_moe_full_bridge_and_ffn(
         he_dim = wp_fp8.shape[1]
         num_base_local = max(1, int(bias.shape[0]) // ep_size)
         num_local_experts = w1_l.shape[0]
+        _eplb_rep_prune = (
+            num_local_experts - num_base_local
+            if (
+                eplb_mode
+                and eplb_mode not in ("off", "perm", "zg_perm")
+                and num_local_experts > num_base_local
+            )
+            else 0
+        )
         go_val = go_l[0]
         my_id = go_val // num_local_experts
         rank_mask_2d = jnp.arange(ep_size, dtype=jnp.int32)[:, None] == my_id
@@ -2970,6 +3151,7 @@ def fused_moe_full_bridge_and_ffn(
                         axis_name=expert_axis,
                         t_local=t_local,
                         topk=topk,
+                        eplb_replicas=_eplb_rep_prune,
                     )
                 )
                 local_topk_ids_u8_b, global_topk_u8_b, _ = jax.lax.optimization_barrier(
@@ -3092,6 +3274,7 @@ def fused_moe_full_bridge_and_ffn(
                                     ep_size=ep_size,
                                     num_local_experts=num_base_local,
                                     axis_name=expert_axis,
+                                    eplb_replicas=_eplb_rep_prune,
                                 )
                             else:
                                 mb_all = jnp.concatenate(mb_list, axis=0)
@@ -3236,6 +3419,7 @@ def fused_moe_full_bridge_and_ffn(
                         axis_name=expert_axis,
                         t_local=t_local,
                         topk=topk,
+                        eplb_replicas=_eplb_rep_prune,
                     )
                 )
                 if _b2_direct_fp8_1pass and sc_local_1d is not None:
@@ -3442,6 +3626,7 @@ def fused_moe_full_bridge_and_ffn(
                         axis_name=expert_axis,
                         t_local=t_local,
                         topk=topk,
+                        eplb_replicas=_eplb_rep_prune,
                     )
                 )
                 if _b2_direct_fp8_2half and sc_0 is not None:
@@ -3573,6 +3758,7 @@ def fused_moe_full_bridge_and_ffn(
                             axis_name=expert_axis,
                             t_local=t_local,
                             topk=topk,
+                            eplb_replicas=_eplb_rep_prune,
                         )
                     )
                     if b2_fp8_lhs:
@@ -3602,6 +3788,7 @@ def fused_moe_full_bridge_and_ffn(
                             axis_name=expert_axis,
                             t_local=t_local,
                             topk=topk,
+                            eplb_replicas=_eplb_rep_prune,
                         )
                     )
                     if b2_fp8_lhs:
@@ -3913,6 +4100,7 @@ def fused_moe_full_bridge_and_ffn(
                         axis_name=expert_axis,
                         t_local=t_local,
                         topk=topk,
+                        eplb_replicas=_eplb_rep_prune,
                     )
                 )
                 i8_all, sc_1d = _call_b2(

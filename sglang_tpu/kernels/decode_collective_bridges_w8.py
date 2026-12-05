@@ -8023,17 +8023,24 @@ def _run_chip_sharded_post_fast_core(
                 rows=r_pair, n_cols=half_h,
             )
         elif r_pair == 8:
-            cx = chip & jnp.int32(1)
-            r16_c = pl.multiple_of((chip >> jnp.int32(1)) * 16, 16)
-            for c0 in range(0, k_in, k_w):
-                c_sl = pl.ds(c0, k_w)
-                blk16 = moe_out_ref[pl.ds(r16_c, 16), c_sl]
-                moe_full_buf[:, c_sl] = lax.select(cx == jnp.int32(0), blk16[0:8, :], blk16[8:16, :])
-            _dma_wait(w_post_buf, w_post_sem.at[0])
-            _dot_fp8_scaled_to_ref(
-                moe_full_buf, w_post_buf, s_post_ref, 0, chip_cols_buf, 0,
-                rows=8, n_cols=half_h,
-            )
+            if moe_out_ref.shape[0] == 8:
+                _dma_wait(w_post_buf, w_post_sem.at[0])
+                _dot_fp8_scaled_to_ref(
+                    moe_out_ref, w_post_buf, s_post_ref, 0, chip_cols_buf, 0,
+                    rows=8, n_cols=half_h,
+                )
+            else:
+                cx = chip & jnp.int32(1)
+                r16_c = pl.multiple_of((chip >> jnp.int32(1)) * 16, 16)
+                for c0 in range(0, k_in, k_w):
+                    c_sl = pl.ds(c0, k_w)
+                    blk16 = moe_out_ref[pl.ds(r16_c, 16), c_sl]
+                    moe_full_buf[:, c_sl] = lax.select(cx == jnp.int32(0), blk16[0:8, :], blk16[8:16, :])
+                _dma_wait(w_post_buf, w_post_sem.at[0])
+                _dot_fp8_scaled_to_ref(
+                    moe_full_buf, w_post_buf, s_post_ref, 0, chip_cols_buf, 0,
+                    rows=8, n_cols=half_h,
+                )
         else:
             _dma_wait(w_post_buf, w_post_sem.at[0])
             _dot_fp8_w8_slice_to_ref(

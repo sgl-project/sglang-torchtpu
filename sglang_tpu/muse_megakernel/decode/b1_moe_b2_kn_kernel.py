@@ -142,6 +142,7 @@ def _kn_chip_sharded_impl(
     outer_b2_nobar: bool,
     pre_exp_fp8_act_scale: float | None,
     next_in_fp8_act_scale: float | None,
+    chip_pair_moe: bool = True,
 ) -> None:
     """Fused K-layer Step (c) chip-sharded kernel body inside ``@pl.loop(0, k_layers)``."""
     from jax import lax
@@ -350,7 +351,27 @@ def _kn_chip_sharded_impl(
             mate_recv = _mr_bf if _mr_bf.shape[0] == rows else _mr_bf.at[pl.ds(0, rows), :]
         else:
             mate_recv = mate_recv_raw
-        moe_dst_vmem = moe_sh_vmem if sharded_moe_in else moe_rep_vmem
+        use_chip_pair_moe = bool(
+            chip_pair_moe
+            and (not sharded_moe_in)
+            and (r_pair == 8)
+            and (rows_per_rank == 4)
+            and use_3d_x
+            and (not interpret_mode)
+        )
+        moe_dst_vmem = (
+            moe_sh_vmem
+            if sharded_moe_in
+            else (
+                mate_recv.at[pl.ds(0, r_pair), :]
+                if use_chip_pair_moe
+                else (
+                    moe_rep_vmem
+                    if (interpret_mode or scoped_2s_l2)
+                    else next_in_outer.at[:, pl.ds(0, 4096)]
+                )
+            )
+        )
         if interpret_mode:
             next(it)
             next(it)
@@ -643,6 +664,7 @@ def _kn_chip_sharded_impl(
                     fan_s2_send_sem=msc["fan_s2_send_sem"], fan_s2_recv_sem=msc["fan_s2_recv_sem"],
                     barrier_sem=None, output_ref=moe_dst_vmem, ep=world_size, batch_size=rows,
                     scale_block=scale_block, return_sharded=sharded_moe_in,
+                    return_chip_pair=use_chip_pair_moe,
                     ep_axis_name=ep_axis_name, cfg=cfg, x_is_3d=use_3d_x,
                     wait_entry_barrier=False, write_output_ref=True, on_experts_done_fn=_on_ed,
                     **(
@@ -1464,6 +1486,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
     defer_b2_weights: bool | None = None,
     pre_exp_fp8_act_scale: float | None = None,
     next_in_fp8_act_scale: float | None = None,
+    chip_pair_moe: bool = True,
 ):
     """Fused K-layer ``@pl.loop(0, K)`` chip-sharded Step (c) superkernel."""
     from jax.experimental import pallas as pl
@@ -1919,6 +1942,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         outer_b2_nobar=outer_b2_nobar,
         pre_exp_fp8_act_scale=st["pre_exp_fp8_act_scale"],
         next_in_fp8_act_scale=st["next_in_fp8_act_scale"],
+        chip_pair_moe=bool(chip_pair_moe),
     )
 
     pallas_kwargs = {

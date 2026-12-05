@@ -2,12 +2,14 @@
 """Decode-side Quest ``k_summary`` updater for the Step (c) Full-layer KV flush.
 
 Quest page selection in ``rpa_v3_decode_fast.py`` scores every middle page of a
-sequence from a per-page ``k_summary`` row ``[k_max(128) | k_min(128)]``
-(``float8_e4m3fn``, indexed by physical page id). The prefill writer seeds those
-rows; this kernel keeps them exact while decode appends one token per sequence:
+sequence from a per-page (or per-sub-page, ``n_sub in (1, 4, 8)``) ``k_summary``
+row ``[k_max(128) | k_min(128)]`` (``float8_e4m3fn``, indexed by physical page id
+and sub-page index ``(pos % page_size) // (page_size // n_sub)``). The prefill
+writer seeds those rows; this kernel keeps them exact while decode appends one
+token per sequence:
 
-* first token of a page (``pos % page_size == 0``): the row is reset to ``[k, k]``
-  (never merged into a recycled page's stale bounds);
+* first token of a sub-page (``pos % sub_toks == 0``): the sub-page row is reset
+  to ``[k, k]`` (never merged into a recycled page's stale bounds);
 * any later token: ``[max(k_max, k), min(k_min, k)]`` read-modify-write.
 
 ``k`` is the FP8 K vector exactly as written to the KV cache (``kv_new`` sublane 0),
@@ -27,6 +29,7 @@ import jax.numpy as jnp
 
 _SUMMARY_COLS = 256
 _K_COLS = 128
+_VALID_N_SUB = (1, 4, 8)
 
 
 def _fp8_low_byte_to_f32(word: jax.Array) -> jax.Array:
@@ -75,8 +78,9 @@ def update_quest_k_summary_multi_layer_jax(
     Args:
         kv_new_layers: per-layer new KV rows ``(T, 1, 4, 128)`` FP8. Decode-only
             (``q_len == 1`` per sequence), so token row ``s`` belongs to sequence ``s``.
-        k_summaries: per-layer ``(num_pool_pages, 1, 256)`` FP8 summaries, aliased to
-            the outputs and updated in place.
+        k_summaries: per-layer ``(num_pool_pages, n_sub, 256)`` FP8 summaries
+            (``n_sub in (1, 4, 8)`` dividing ``page_size``), aliased to the
+            outputs and updated in place.
         kv_lens, page_indices, cu_q_lens, cu_kv_lens, distribution: Step (c) metadata
             (``kv_lens`` already counts the new token).
         page_size: tokens per KV page (``phys_page_rows * pack_factor``).
@@ -104,13 +108,24 @@ def update_quest_k_summary_multi_layer_jax(
             raise ValueError(
                 f"kv_new must be ({t_tokens}, 1, 4, 128) fp8, got {kv.shape} {kv.dtype}"
             )
-    n_pages = k_summaries[0].shape[0]
+    if k_summaries[0].ndim != 3:
+        raise ValueError(
+            f"k_summary must be 3D (n_pages, n_sub, {_SUMMARY_COLS}) fp8, got "
+            f"{k_summaries[0].shape} {k_summaries[0].dtype}"
+        )
+    n_pages, n_sub, _ = k_summaries[0].shape
+    if n_sub not in _VALID_N_SUB or page_size % n_sub != 0:
+        raise ValueError(
+            f"k_summary n_sub must be in {_VALID_N_SUB} and divide page_size={page_size}, "
+            f"got n_sub={n_sub}"
+        )
     for ks in k_summaries:
-        if ks.shape != (n_pages, 1, _SUMMARY_COLS) or ks.dtype != jnp.float8_e4m3fn:
+        if ks.shape != (n_pages, n_sub, _SUMMARY_COLS) or ks.dtype != jnp.float8_e4m3fn:
             raise ValueError(
-                f"k_summary must be ({n_pages}, 1, {_SUMMARY_COLS}) fp8, got "
+                f"k_summary must be ({n_pages}, {n_sub}, {_SUMMARY_COLS}) fp8, got "
                 f"{ks.shape} {ks.dtype}"
             )
+    sub_toks = page_size // n_sub
 
     max_num_seqs = kv_lens.shape[0]
     num_page_indices = page_indices.shape[0]
@@ -168,8 +183,13 @@ def update_quest_k_summary_multi_layer_jax(
         cnt_smem[0] = lax.fori_loop(0, n_seqs, _gather_body, jnp.int32(0))
         n_read = cnt_smem[0]
 
-        fresh = ((kv_lens_col_ref[...] - 1) % page_size) == 0
-        lane = lax.broadcasted_iota(jnp.int32, (t_tokens, _K_COLS), 1)
+        if n_sub == 1:
+            fresh = ((kv_lens_col_ref[...] - 1) % page_size) == 0
+            lane = lax.broadcasted_iota(jnp.int32, (t_tokens, _K_COLS), 1)
+        else:
+            chunk_t = 16 if t_tokens % 16 == 0 else 8
+            lane_c = lax.broadcasted_iota(jnp.int32, (chunk_t, _K_COLS), 1)
+            sub_iota = lax.broadcasted_iota(jnp.int32, (chunk_t, n_sub, 1), 1)
         for li in range(n_layers):
 
             @pl.when(n_read == n_seqs)
@@ -187,20 +207,49 @@ def update_quest_k_summary_multi_layer_jax(
                     w = row_bufs[li].at[pl.ds(s, 1)]
                     pltpu.make_async_copy(w, w, in_sems.at[li]).wait()
 
-            if interpret_mode:
-                kv_u8 = lax.bitcast_convert_type(
-                    kv_refs[li][...].reshape(t_tokens, 4, 128), jnp.uint8
-                )
-                k_word = kv_u8[:, 0, :].astype(jnp.uint32)
+            if n_sub == 1:
+                if interpret_mode:
+                    kv_u8 = lax.bitcast_convert_type(
+                        kv_refs[li][...].reshape(t_tokens, 4, 128), jnp.uint8
+                    )
+                    k_word = kv_u8[:, 0, :].astype(jnp.uint32)
+                else:
+                    k_word = kv_refs[li].bitcast(jnp.uint32).reshape(t_tokens, 128)[...]
+                k_rows = _fp8_low_byte_to_f32(k_word)
+                if kv_pack_bd4:
+                    k_rows = jnp.where(lane < 64, k_rows, pltpu.roll(k_rows, 64, 1))
+                old_rows = row_bufs[li][:, 0, :].astype(jnp.float32)
+                row_bufs[li][:, 0, :] = merge_quest_summary_rows(
+                    old_rows, k_rows, fresh
+                ).astype(jnp.float8_e4m3fn)
             else:
-                k_word = kv_refs[li].bitcast(jnp.uint32).reshape(t_tokens, 128)[...]
-            k_rows = _fp8_low_byte_to_f32(k_word)
-            if kv_pack_bd4:
-                k_rows = jnp.where(lane < 64, k_rows, pltpu.roll(k_rows, 64, 1))
-            old_rows = row_bufs[li][:, 0, :].astype(jnp.float32)
-            row_bufs[li][:, 0, :] = merge_quest_summary_rows(
-                old_rows, k_rows, fresh
-            ).astype(jnp.float8_e4m3fn)
+
+                @pl.loop(0, t_tokens // chunk_t)
+                def _merge_sub_chunk(ci, li=li):
+                    t0 = ci * chunk_t
+                    pos_c = kv_lens_col_ref[pl.ds(t0, chunk_t), :] - 1
+                    fresh_b = ((pos_c % sub_toks) == 0)[:, :, None]
+                    match_b = ((pos_c % page_size) // sub_toks)[:, :, None] == sub_iota
+                    if interpret_mode:
+                        kv_u8 = lax.bitcast_convert_type(
+                            kv_refs[li][pl.ds(t0, chunk_t), ...].reshape(chunk_t, 4, 128),
+                            jnp.uint8,
+                        )
+                        k_word = kv_u8[:, 0, :].astype(jnp.uint32)
+                    else:
+                        k_word = kv_refs[li].bitcast(jnp.uint32).reshape(t_tokens, 128)[
+                            pl.ds(t0, chunk_t), :
+                        ]
+                    k_c = _fp8_low_byte_to_f32(k_word)
+                    if kv_pack_bd4:
+                        k_c = jnp.where(lane_c < 64, k_c, pltpu.roll(k_c, 64, 1))
+                    k_b = k_c[:, None, :]
+                    old_fp8 = row_bufs[li][pl.ds(t0, chunk_t), :, :]
+                    old_f32 = old_fp8.astype(jnp.float32)
+                    k_max = jnp.where(fresh_b, k_b, jnp.maximum(old_f32[:, :, :_K_COLS], k_b))
+                    k_min = jnp.where(fresh_b, k_b, jnp.minimum(old_f32[:, :, _K_COLS:], k_b))
+                    upd_fp8 = jnp.concatenate([k_max, k_min], axis=2).astype(jnp.float8_e4m3fn)
+                    row_bufs[li][pl.ds(t0, chunk_t), :, :] = jnp.where(match_b, upd_fp8, old_fp8)
 
         def _scatter_body(s, n_wr):
             pg = pg_smem[s]
@@ -248,7 +297,8 @@ def update_quest_k_summary_multi_layer_jax(
         + [pl.BlockSpec(memory_space=pltpu.HBM) for _ in range(n_layers)]
     )
     scratch_shapes = [
-        pltpu.VMEM((t_tokens, 1, _SUMMARY_COLS), jnp.float8_e4m3fn) for _ in range(n_layers)
+        pltpu.VMEM((t_tokens, n_sub, _SUMMARY_COLS), jnp.float8_e4m3fn)
+        for _ in range(n_layers)
     ] + [
         pltpu.SMEM((t_tokens,), jnp.int32),
         pltpu.SMEM((t_tokens,), jnp.int32),
@@ -271,6 +321,10 @@ def update_quest_k_summary_multi_layer_jax(
         input_output_aliases={2 + n_layers + li: li for li in range(n_layers)},
         compiler_params=pltpu.CompilerParams(disable_bounds_checks=True),
         interpret=interpret,
-        name=f"StepC_quest_k_summary_l{n_layers}{'_bd4' if kv_pack_bd4 else ''}",
+        name=(
+            f"StepC_quest_k_summary_l{n_layers}"
+            f"{f'_sub{n_sub}' if n_sub > 1 else ''}"
+            f"{'_bd4' if kv_pack_bd4 else ''}"
+        ),
     )(meta_packed, kv_lens_col, *kv_new_layers, *k_summaries)
     return tuple(outs)

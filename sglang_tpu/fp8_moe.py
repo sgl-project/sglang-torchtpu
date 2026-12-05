@@ -140,6 +140,37 @@ def _own_storage(t: torch.Tensor) -> torch.Tensor:
     return t.cpu().to(t.device)
 
 
+def has_kn_weight(mod, key: str) -> bool:
+    """Return True if ``mod`` holds ``key`` directly or via a K=N offset-0 stack."""
+    kn_slices = mod.__dict__.get("_w76_kn_slices")
+    if kn_slices is not None and key in kn_slices:
+        return True
+    bufs = getattr(mod, "_buffers", None)
+    if bufs is not None and key in bufs:
+        return bufs[key] is not None
+    val = getattr(mod, key, None)
+    return val is not None and (not isinstance(val, torch.Tensor) or val.numel() > 0)
+
+
+def resolve_kn_weight(mod, key: str, default=None):
+    """Resolve a per-layer weight/buffer, slicing an offset-0 K=N stack inside forward().
+
+    When ``SGLANG_TPU_MUSE_DECODE_STEP_C_KN=1`` consolidates ``K`` per-layer buffers
+    into a single contiguous offset-0 root stack on the model, individual layers never
+    hold ``storage_offset != 0`` views in ``_buffers`` / ``_parameters`` (preserving
+    TorchTPU PJRT's standalone-buffer invariant) and slice ``root[idx]`` inside
+    the compiled forward graph (XLA zero-copy major-dim HLO slice).
+    """
+    kn_slices = mod.__dict__.get("_w76_kn_slices")
+    if kn_slices is not None and key in kn_slices:
+        holder, attr, idx = kn_slices[key]
+        return getattr(holder, attr)[idx]
+    bufs = getattr(mod, "_buffers", None)
+    if bufs is not None and key in bufs and bufs[key] is not None:
+        return bufs[key]
+    return getattr(mod, key, default)
+
+
 def _to_tpu_fp8_moe_scale_layout(
     scale: torch.Tensor,
     out_size: int,
@@ -377,8 +408,16 @@ def apply_tpu_fp8_moe(
             "Fused shared experts are not supported on the TPU MoE path."
         )
 
-    w1_scale = layer.w13_weight_scale_inv if block_quant else layer.w13_weight_scale
-    w2_scale = layer.w2_weight_scale_inv if block_quant else layer.w2_weight_scale
+    w1_scale = (
+        layer.w13_weight_scale_inv
+        if block_quant
+        else resolve_kn_weight(layer, "w13_weight_scale")
+    )
+    w2_scale = (
+        layer.w2_weight_scale_inv
+        if block_quant
+        else resolve_kn_weight(layer, "w2_weight_scale")
+    )
 
     global_num_experts = 0
     expert_group_offset = 0
@@ -405,8 +444,8 @@ def apply_tpu_fp8_moe(
         activation = f"silu_and_mul_clamp:{float(swiglu_limit)}"
     output = fused_moe_call(
         hidden_states=x,
-        w1=layer.w13_weight,
-        w2=layer.w2_weight,
+        w1=resolve_kn_weight(layer, "w13_weight"),
+        w2=resolve_kn_weight(layer, "w2_weight"),
         topk_weights=topk_weights,
         topk_ids=topk_ids,
         topk=int(topk_ids.shape[-1]),

@@ -55,6 +55,20 @@ def _torch_dtype_packing(dtype: torch.dtype, packing_bits: int = 32) -> int:
 NOPE_MLA_ROPE_DIM = 64
 
 
+def _quest_k_summary_n_sub(n_sub: Optional[int] = None) -> int:
+    """Resolve and validate Quest ``k_summary`` sub-page count (1, 4, or 8)."""
+    if n_sub is None:
+        nsub_env = getattr(tpu_envs, "SGLANG_TPU_MUSE_DECODE_QUEST_NSUB", None)
+        val = int(nsub_env.get()) if nsub_env is not None else 1
+    else:
+        val = int(n_sub)
+    if val not in (1, 4, 8):
+        raise ValueError(
+            f"SGLANG_TPU_MUSE_DECODE_QUEST_NSUB must be one of (1, 4, 8), got {val}"
+        )
+    return val
+
+
 def _zeros_kv_buffer(shape, dtype: torch.dtype, device) -> torch.Tensor:
     """Preallocate one layer's KV buffer as a genuine ``dtype`` base tensor.
 
@@ -503,7 +517,7 @@ class TpuFusedMHATokenToKVPool(MHATokenToKVPool):
             tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() > 0
             and getattr(self, "allocation_label", "") not in ("SWA", "Unified")
         ):
-            self.init_quest_k_summary()
+            self.init_quest_k_summary(n_sub=_quest_k_summary_n_sub())
 
         # Mirrors used by the rest of SGLang. These are recomputed lazily; the
         # fused buffer is the source of truth.
@@ -518,20 +532,21 @@ class TpuFusedMHATokenToKVPool(MHATokenToKVPool):
         )
 
     def init_quest_k_summary(
-        self, num_layers: Optional[int] = None, n_sub: int = 1
+        self, num_layers: Optional[int] = None, n_sub: Optional[int] = None
     ) -> list[torch.Tensor]:
         """Allocate ``(num_blocks, n_sub, 256) float8_e4m3fn`` Quest summaries.
 
         Initializes ``[:128] = +448.0`` (``k_max``) and ``[128:] = -448.0`` (``k_min``)
         so uninitialized pages remain NaN-free (float8_e4m3fn has no ``inf``).
         """
+        n_sub_val = _quest_k_summary_n_sub(n_sub)
         n_layers = self.layer_num if num_layers is None else int(num_layers)
         if self.quest_k_summary is not None:
             return self.quest_k_summary
         bufs: list[torch.Tensor] = []
         for _ in range(n_layers):
             t = torch.empty(
-                (self.num_blocks, n_sub, 256),
+                (self.num_blocks, n_sub_val, 256),
                 dtype=torch.float8_e4m3fn,
                 device=self.device,
             )
@@ -551,7 +566,7 @@ class TpuFusedMHATokenToKVPool(MHATokenToKVPool):
 
     def _clear_buffers(self):
         del self.kv_buffer
-        if self.quest_k_summary is not None:
+        if getattr(self, "quest_k_summary", None) is not None:
             del self.quest_k_summary
             self.quest_k_summary = None
 
@@ -559,8 +574,9 @@ class TpuFusedMHATokenToKVPool(MHATokenToKVPool):
         size_bytes = 0
         for buf in self.kv_buffer:
             size_bytes += get_tensor_size_bytes(buf)
-        if self.quest_k_summary is not None:
-            for buf in self.quest_k_summary:
+        quest_k_summary = getattr(self, "quest_k_summary", None)
+        if quest_k_summary is not None:
+            for buf in quest_k_summary:
                 size_bytes += get_tensor_size_bytes(buf)
         # Report as a (k_size, v_size) tuple for compatibility with the
         # base-class accounting; the buffers are fused so we split evenly.
@@ -917,7 +933,7 @@ class TpuSeqAlongLaneKVPool(TpuFusedMHATokenToKVPool):
             tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() > 0
             and getattr(self, "allocation_label", "") not in ("SWA", "Unified")
         ):
-            self.init_quest_k_summary()
+            self.init_quest_k_summary(n_sub=_quest_k_summary_n_sub())
         self.data_ptrs = torch.tensor(
             [x.data_ptr() for x in self.kv_buffer],
             dtype=torch.uint64,
@@ -1309,37 +1325,42 @@ def _write_layer_pages_torch(
 
 
 class TpuLayerMajorMHATokenToKVPool(TpuFusedMHATokenToKVPool):
-    """Opt-in MHA KV pool storing layers contiguously in a single 6D bundle.
+    """Opt-in MHA KV pool storing layers contiguously in a single layer-major root tensor.
 
-    Storage layout::
+    Root storage layout (5D, ``_is_view() == False`` for Raiden PJRT registration)::
 
-        [layer_num, num_blocks, phys_page_rows, num_kv_heads_x2 // kv_packing,
+        [layer_num * num_blocks, phys_page_rows, num_kv_heads_x2 // kv_packing,
          kv_packing, padded_head_dim]
 
-    Each ``kv_buffer[l]`` is a zero-copy contiguous 5D slice ``kv_layer_bundle[l]``
-    sharing storage for per-layer consumers, while K=N fused kernels index
-    ``kv_layer_bundle`` directly in HBM. Gated off on Raiden / 1P1D disaggregation.
+    ``kv_layer_bundle`` is a zero-copy 6D reshape ``[layer_num, num_blocks, ...]``
+    used by K=N fused kernels, and each ``kv_buffer[l]`` is a zero-copy 5D slice
+    ``kv_layer_bundle[l]`` sharing storage for per-layer consumers.
     """
 
     KV_LAYOUT_NAME = "token-major-layer-major"
     kv_offload_io_backends: frozenset[str] = frozenset()
 
     def _create_buffers(self):
-        shape = (self.layer_num, *self._buffer_shape())
+        buf_shape = self._buffer_shape()
+        flat_shape = (self.layer_num * buf_shape[0], *buf_shape[1:])
+        bundle_shape = (self.layer_num, *buf_shape)
         logger.info(
-            "Allocating layer-major TPU KV bundle: shape=%s, dtype=%s",
-            shape,
+            "Allocating layer-major TPU KV bundle: shape=%s (flat=%s), dtype=%s",
+            bundle_shape,
+            flat_shape,
             self.store_dtype,
         )
-        self.kv_layer_bundle = _zeros_kv_buffer(shape, self.store_dtype, self.device)
+        self.kv_layer_flat = _zeros_kv_buffer(flat_shape, self.store_dtype, self.device)
+        self.kv_layer_bundle = self.kv_layer_flat.view(bundle_shape)
         self._rebuild_layer_views()
         self.quest_k_summary: Optional[list[torch.Tensor]] = None
+        self.quest_k_summary_flat: Optional[torch.Tensor] = None
         self.quest_k_summary_bundle: Optional[torch.Tensor] = None
         if (
             tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() > 0
             and getattr(self, "allocation_label", "") not in ("SWA", "Unified")
         ):
-            self.init_quest_k_summary()
+            self.init_quest_k_summary(n_sub=_quest_k_summary_n_sub())
         self.data_ptrs = torch.tensor(
             [x.data_ptr() for x in self.kv_buffer],
             dtype=torch.uint64,
@@ -1353,44 +1374,81 @@ class TpuLayerMajorMHATokenToKVPool(TpuFusedMHATokenToKVPool):
     def _rebuild_layer_views(self):
         self.kv_buffer = [self.kv_layer_bundle[i] for i in range(self.layer_num)]
 
+    def page_buffers(self) -> list[torch.Tensor]:
+        """Single offset-0 root 5D tensor ``[layer_num * num_blocks, ...]`` for Raiden."""
+        return [self.kv_layer_flat] if self.layer_num > 0 else []
+
+    def quest_k_summary_page_buffers(self) -> list[torch.Tensor]:
+        """Single offset-0 root 3D Quest summary tensor ``[layer_num * num_blocks, n_sub, 256]``."""
+        flat = getattr(self, "quest_k_summary_flat", None)
+        if flat is None:
+            return []
+        expected = int(self.layer_num) * int(self.num_blocks)
+        if int(flat.shape[0]) != expected:
+            raise RuntimeError(
+                f"Layer-major quest_k_summary_flat rows ({flat.shape[0]}) != "
+                f"layer_num * num_blocks ({expected})"
+            )
+        return [flat]
+
+    def expand_layer_pages(self, pages) -> list[int]:
+        """Expand logical page ids to flat ``[l * num_blocks + p]`` ids (page-outer)."""
+        nb = int(self.num_blocks)
+        nl = int(self.layer_num)
+        return [l * nb + int(p) for p in pages for l in range(nl)]
+
     def init_quest_k_summary(
         self, num_layers: Optional[int] = None, n_sub: int = 1
     ) -> list[torch.Tensor]:
-        """Allocate ``(layer_num, num_blocks, n_sub, 256)`` bundle with zero-copy views."""
+        """Allocate root ``(layer_num * num_blocks, n_sub, 256)`` with zero-copy views."""
         n_layers = self.layer_num if num_layers is None else int(num_layers)
         if self.quest_k_summary is not None:
             return self.quest_k_summary
-        bundle = torch.empty(
-            (n_layers, self.num_blocks, n_sub, 256),
+        flat = torch.empty(
+            (n_layers * self.num_blocks, n_sub, 256),
             dtype=torch.float8_e4m3fn,
             device=self.device,
         )
-        bundle[..., :128] = 448.0
-        bundle[..., 128:] = -448.0
+        flat[..., :128] = 448.0
+        flat[..., 128:] = -448.0
+        bundle = flat.view(n_layers, self.num_blocks, n_sub, 256)
+        self.quest_k_summary_flat = flat
         self.quest_k_summary_bundle = bundle
         self.quest_k_summary = [bundle[i] for i in range(n_layers)]
         return self.quest_k_summary
 
     def get_state(self) -> list[torch.Tensor]:
-        return [self.kv_layer_bundle]
+        return [self.kv_layer_flat]
 
     def set_state(self, state: list[torch.Tensor]) -> None:
-        (self.kv_layer_bundle,) = state
+        (tensor,) = state
+        if tensor.ndim == 6:
+            self.kv_layer_bundle = tensor
+            self.kv_layer_flat = tensor.view(-1, *tensor.shape[2:])
+        else:
+            self.kv_layer_flat = tensor
+            self.kv_layer_bundle = tensor.view(self.layer_num, *self._buffer_shape())
         self._rebuild_layer_views()
 
     def _clear_buffers(self):
         del self.kv_buffer
         del self.kv_layer_bundle
+        del self.kv_layer_flat
         if self.quest_k_summary is not None:
             del self.quest_k_summary
             self.quest_k_summary = None
         if getattr(self, "quest_k_summary_bundle", None) is not None:
             del self.quest_k_summary_bundle
             self.quest_k_summary_bundle = None
+        if getattr(self, "quest_k_summary_flat", None) is not None:
+            del self.quest_k_summary_flat
+            self.quest_k_summary_flat = None
 
     def get_kv_size_bytes(self):
-        size_bytes = get_tensor_size_bytes(self.kv_layer_bundle)
-        if getattr(self, "quest_k_summary_bundle", None) is not None:
+        size_bytes = get_tensor_size_bytes(self.kv_layer_flat)
+        if getattr(self, "quest_k_summary_flat", None) is not None:
+            size_bytes += get_tensor_size_bytes(self.quest_k_summary_flat)
+        elif getattr(self, "quest_k_summary_bundle", None) is not None:
             size_bytes += get_tensor_size_bytes(self.quest_k_summary_bundle)
         elif self.quest_k_summary is not None:
             for buf in self.quest_k_summary:
@@ -1400,7 +1458,8 @@ class TpuLayerMajorMHATokenToKVPool(TpuFusedMHATokenToKVPool):
     def load_cpu_copy(
         self, kv_cache_cpu, indices, mamba_indices=None, req_pool_index=None
     ):
-        """Restore host rows directly into ``kv_layer_bundle`` (never donate slice views)."""
+        """Restore host rows directly into root ``kv_layer_flat`` (never donate views)."""
+        from sglang_tpu.kv_page_write import write_pages_torch
         from sglang_tpu.raiden_kv_backup import RaidenKVBackupHandle
 
         if isinstance(kv_cache_cpu, RaidenKVBackupHandle):
@@ -1420,7 +1479,7 @@ class TpuLayerMajorMHATokenToKVPool(TpuFusedMHATokenToKVPool):
         full_rows = full[block_pos]
         full_pos = torch.cumsum(full.long(), 0) - 1
         part_pos = torch.cumsum((~full).long(), 0) - 1
-        device = self.kv_layer_bundle.device
+        device = self.kv_layer_flat.device
         full_blocks = uniq_blocks[full].to(device)
         part_blocks = uniq_blocks[~full].to(device)
         full_page_pos = full_pos[block_pos][full_rows]
@@ -1432,24 +1491,24 @@ class TpuLayerMajorMHATokenToKVPool(TpuFusedMHATokenToKVPool):
         for layer_id in range(self.layer_num):
             rows = torch.cat(kv_cache_cpu[layer_id], dim=0)
             assert rows.shape[0] == indices.numel()
+            layer_offset = layer_id * self.num_blocks
             if full_blocks.numel():
                 pages = torch.empty(
                     (full_blocks.numel(), page, *rows.shape[1:]), dtype=rows.dtype
                 )
                 pages[full_page_pos, full_offsets] = rows[full_rows]
-                _write_layer_pages_torch(
-                    layer_id,
-                    full_blocks,
+                write_pages_torch(
+                    full_blocks + layer_offset,
                     pages.to(device, non_blocking=True),
-                    self.kv_layer_bundle,
+                    self.kv_layer_flat,
                 )
             if part_blocks.numel():
                 pages = self.kv_layer_bundle[layer_id, part_blocks]
                 pages[part_page_pos, part_offsets] = rows[~full_rows].to(
                     device, non_blocking=True
                 )
-                _write_layer_pages_torch(
-                    layer_id, part_blocks, pages, self.kv_layer_bundle
+                write_pages_torch(
+                    part_blocks + layer_offset, pages, self.kv_layer_flat
                 )
         self._synchronize_device()
 

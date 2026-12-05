@@ -9330,3 +9330,230 @@ def test_w63_strag_eplb_base_local_experts():
     finally:
         jax.clear_caches()
         gc.collect()
+
+
+def test_w64_strag_bitmask_sort_pack_nogather():
+    """Verify bitmask+sort-pack @strag: is bit-exact and emits zero stablehlo.gather ops."""
+    import gc
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import pipeline as pl
+
+    def _ref_prune(tk_u8, tk_w, cfg_5, overloaded_ep, strag_cfg_4, num_local_experts):
+        w_f32 = tk_w.astype(jnp.float32)
+        slot_iota = jnp.arange(8, dtype=jnp.int32)
+        idx_bcast = jnp.broadcast_to(slot_iota[None, :], w_f32.shape)
+        neg_w_sorted, order = jax.lax.sort((-w_f32, idx_bcast), dimension=-1, num_keys=1)
+        w_sorted = -neg_w_sorted
+        total_w = jnp.maximum(jnp.sum(w_sorted, axis=-1, keepdims=True), jnp.float32(1e-20))
+        rel_w = w_sorted / total_w
+        cum_before = jnp.cumsum(rel_w, axis=-1) - rel_w
+        ranks = slot_iota.astype(jnp.float32)[None, :]
+        ep_ids = tk_u8.astype(jnp.int32) // num_local_experts
+        ep_sorted = jnp.take_along_axis(ep_ids, order, axis=-1)
+        is_strag = overloaded_ep[ep_sorted]
+        eff_cum = jnp.where(is_strag, strag_cfg_4[0], cfg_5[0])
+        eff_min_p = jnp.where(is_strag, strag_cfg_4[1], cfg_5[1])
+        eff_min_k = jnp.where(is_strag, strag_cfg_4[2], cfg_5[2])
+        eff_max_k = jnp.where(is_strag, strag_cfg_4[3], cfg_5[3])
+        keep_sorted = (ranks < eff_max_k) & (
+            (ranks < eff_min_k) | ((cum_before < eff_cum) & (rel_w >= eff_min_p))
+        )
+        keep = jnp.any(
+            keep_sorted[:, :, None] & (order[:, :, None] == slot_iota[None, None, :]),
+            axis=1,
+        )
+        w_kept = jnp.where(keep, w_f32, jnp.float32(0.0))
+        kept_sum = jnp.sum(w_kept, axis=-1, keepdims=True)
+        all_kept = jnp.all(keep, axis=-1, keepdims=True)
+        scale = total_w / jnp.maximum(kept_sum, jnp.float32(1e-20))
+        w_norm = (w_kept * scale).astype(tk_w.dtype)
+        do_renorm = (~all_kept) & (cfg_5[4] >= jnp.float32(0.5))
+        tk_w_out = jnp.where(
+            do_renorm, w_norm, jnp.where(all_kept, tk_w, w_kept.astype(tk_w.dtype))
+        )
+        bit_weights = (jnp.int32(1) << slot_iota)[None, :]
+        mask_bytes = jnp.sum(
+            jnp.where(keep, bit_weights, jnp.int32(0)), axis=-1, dtype=jnp.int32
+        ).astype(jnp.uint8)
+        return tk_u8, tk_w_out, mask_bytes
+
+    rng = np.random.default_rng(20261205)
+    cfg_5 = jnp.array([0.88, 0.0, 3.0, 8.0, 1.0], dtype=jnp.float32)
+    strag_4 = jnp.array([0.60, 0.01, 3.0, 6.0], dtype=jnp.float32)
+    try:
+        for ep_sz in (8, 16):
+            n_loc = 256 // ep_sz
+            u8_np = rng.integers(0, 256, size=(256, 8), dtype=np.uint8)
+            w_np = rng.uniform(0.005, 0.4, size=(256, 8)).astype(np.float32)
+            # Inject exact ties on first 16 rows to verify tie-breaking identity.
+            w_np[:16, 2] = w_np[:16, 3]
+            w_np[:16, 5] = w_np[:16, 6]
+            u8_j = jnp.asarray(u8_np)
+            w_j = jnp.asarray(w_np, dtype=jnp.bfloat16)
+            for mask_mode in ("none", "mixed", "all"):
+                if mask_mode == "none":
+                    ov = jnp.zeros((ep_sz,), dtype=jnp.bool_)
+                elif mask_mode == "all":
+                    ov = jnp.ones((ep_sz,), dtype=jnp.bool_)
+                else:
+                    ov = jnp.asarray([i % 3 == 0 for i in range(ep_sz)], dtype=jnp.bool_)
+                got = pl._apply_prefill_topk_prune_chunk(
+                    u8_j, w_j, cfg_5, topk=8,
+                    overloaded_ep=ov, strag_cfg_4=strag_4, num_local_experts=n_loc,
+                )
+                ref = _ref_prune(u8_j, w_j, cfg_5, ov, strag_4, n_loc)
+                for g, r in zip(got, ref):
+                    assert np.array_equal(np.asarray(g), np.asarray(r))
+
+            # Verify zero stablehlo.gather / dynamic_slice emitted in lowered StableHLO.
+            ov_s = jnp.asarray([i % 3 == 0 for i in range(ep_sz)], dtype=jnp.bool_)
+            hlo = (
+                jax.jit(
+                    lambda u, w, o: pl._apply_prefill_topk_prune_chunk(
+                        u, w, cfg_5, topk=8,
+                        overloaded_ep=o, strag_cfg_4=strag_4, num_local_experts=n_loc,
+                    )
+                )
+                .lower(u8_j, w_j, ov_s)
+                .as_text("stablehlo")
+            )
+            assert "stablehlo.gather" not in hlo, f"Unexpected gather in EP={ep_sz} HLO"
+            assert "stablehlo.dynamic_slice" not in hlo, f"Unexpected dynamic_slice in EP={ep_sz} HLO"
+    finally:
+        jax.clear_caches()
+        gc.collect()
+
+
+def test_w65_snap_tile_boundary_and_nogather():
+    """Verify @snap: parses cleanly, prunes only 128-boundary straggler experts, and emits 1 sort / 0 gathers."""
+    import gc
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    import pytest
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import pipeline as pl
+
+    # 1. Spec parsing & validation
+    cfgs = pl.parse_prefill_topk_prune_strag_spec(
+        "4-57=0.88:0:3:8:1@snap:1.05:80:0.60:0.01:3:6;58=1.0:0:8:8:1@strag:1.5:0.6:0.01:3:6"
+    )
+    assert cfgs[0][5] == 0.0
+    assert cfgs[4][5] == -(80.0 * 64.0 + 1.05)
+    assert cfgs[4][6:] == (0.60, 0.01, 3.0, 6.0)
+    assert cfgs[58][5] == 1.5
+    for bad in (
+        "0=1.0:0:8:8:1@snap:1.05:80:0.6:0.01:3",
+        "0=1.0:0:8:8:1@snap:0.0:80:0.6:0.01:3:6",
+        "0=1.0:0:8:8:1@snap:33.0:80:0.6:0.01:3:6",
+        "0=1.0:0:8:8:1@snap:1.05:0:0.6:0.01:3:6",
+        "0=1.0:0:8:8:1@snap:1.05:129:0.6:0.01:3:6",
+        "0=1.0:0:8:8:1@strag:1.5:0.6:0.01:3:6@snap:1.05:80:0.6:0.01:3:6",
+    ):
+        with pytest.raises(ValueError):
+            pl.parse_prefill_topk_prune_strag_spec(bad)
+
+    # 2. Exact boundary selectivity on EP=8:
+    #    64 local tokens per rank -> 512 total tokens across 8 ranks.
+    #    Rank 0 overloaded:
+    #      - 160 tokens route bottom-4 to expert 0 (total expert 0 = 160 -> rem128 = 32 <= 64 -> SNAPPED!)
+    #      - 228 tokens route bottom-4 to expert 1 (total expert 1 = 228 -> rem128 = 100 > 64 -> KEPT!)
+    #    Cold ranks 1..7 get remaining slots (underloaded -> KEPT even if rem128 <= 64).
+    ep_sz = 8
+    t_loc = 64
+    topk = 8
+    total_tok = ep_sz * t_loc
+    ids_flat = np.zeros((total_tok, topk), dtype=np.uint8)
+    w_flat = np.zeros((total_tok, topk), dtype=np.float32)
+    for row in range(total_tok):
+        w_flat[row] = [0.40, 0.25, 0.15, 0.10, 0.03, 0.03, 0.02, 0.02]
+        cold_hi = 1 + (row % 7)
+        # Route top-4 to 1 expert per cold rank (3 tiles) so cold ranks stay at ~5 tiles total.
+        ids_flat[row, :4] = [cold_hi * 32] * 4
+        if row < 40:
+            # 40 * 4 = 160 hits on expert 0 (rank 0, rem128 = 32 <= 64 -> SNAPPED)
+            ids_flat[row, 4:] = [0, 0, 0, 0]
+        elif row < 40 + 57:
+            # 57 * 4 = 228 hits on expert 1 (rank 0, rem128 = 100 > 64 -> KEPT under snap64)
+            ids_flat[row, 4:] = [1, 1, 1, 1]
+        elif row < 40 + 57 + 64:
+            # 8 experts on rank 0 (32 hits each -> 8 tiles -> rank 0 = 12 tiles = 2.04x mean)
+            e_id = 2 + ((row - 97) % 8)
+            ids_flat[row, 4:] = [e_id, e_id, e_id, e_id]
+        else:
+            cold_lo = 1 + ((row + 3) % 7)
+            ids_flat[row, 4:] = [cold_lo * 32 + 1] * 4
+
+    ids_ep = jnp.asarray(ids_flat.reshape(ep_sz, t_loc, topk))
+    w_ep = jnp.asarray(w_flat.reshape(ep_sz, t_loc, topk), dtype=jnp.bfloat16)
+    cfg_snap64 = jnp.asarray(
+        pl.parse_prefill_topk_prune_strag_spec("1.0:0:8:8:1@snap:1.10:64:0.80:0.05:4:4")[0],
+        dtype=jnp.float32,
+    )
+    cfg_snap128 = jnp.asarray(
+        pl.parse_prefill_topk_prune_strag_spec("1.0:0:8:8:1@snap:1.10:128:0.80:0.05:4:4")[0],
+        dtype=jnp.float32,
+    )
+    try:
+        fn_strag = jax.vmap(
+            lambda u8, w, c: pl._apply_prefill_topk_prune_strag(
+                u8, w, c, topk=topk, ep_size=ep_sz, num_local_experts=32, axis_name="ep"
+            ),
+            in_axes=(0, 0, None),
+            axis_name="ep",
+        )
+        _, _, mb64 = fn_strag(ids_ep, w_ep, cfg_snap64)
+        mb64_flat = np.asarray(mb64).reshape(-1)
+        # Expert 0 (rows 0..39, rem128=32 <= 64 on overloaded rank 0) -> pruned (0x0F).
+        assert np.all(mb64_flat[:40] == 0x0F)
+        # Expert 1 (rows 40..96, rem128=100 > 64) -> UNTOUCHED (0xFF).
+        assert np.all(mb64_flat[40:97] == 0xFF)
+        # Cold ranks (rows 161..) -> UNTOUCHED (0xFF).
+        assert np.all(mb64_flat[161:] == 0xFF)
+
+        _, _, mb128 = fn_strag(ids_ep, w_ep, cfg_snap128)
+        mb128_flat = np.asarray(mb128).reshape(-1)
+        # snap_max=128 prunes ALL experts on overloaded rank 0 (both expert 0 and expert 1).
+        assert np.all(mb128_flat[:97] == 0x0F)
+        assert np.all(mb128_flat[161:] == 0xFF)
+
+        # 3. EPLB water-level awareness (eplb_replicas=4):
+        #    When experts 0..3 are replicated across all ranks, rank 0's hits on experts 0..3
+        #    contribute to the global water level rather than rank 0's immovable load, so
+        #    experts 0..3 (rows 0..96) are NOT falsely pruned under eplb_replicas=4.
+        fn_eplb = jax.vmap(
+            lambda u8, w, c: pl._apply_prefill_topk_prune_strag(
+                u8, w, c, topk=topk, ep_size=ep_sz, num_local_experts=32,
+                axis_name="ep", eplb_replicas=4,
+            ),
+            in_axes=(0, 0, None),
+            axis_name="ep",
+        )
+        _, _, mb_eplb = fn_eplb(ids_ep, w_ep, cfg_snap64)
+        mb_eplb_flat = np.asarray(mb_eplb).reshape(-1)
+        assert np.all(mb_eplb_flat[:97] == 0xFF)
+
+        # 4. Verify branchless 1 sort, 0 lax.cond/case/if, 0 gathers/dynamic_slices in HLO.
+        hlo = (
+            jax.jit(
+                jax.vmap(
+                    lambda u8, w, c: pl._apply_prefill_topk_prune_strag(
+                        u8, w, c, topk=topk, ep_size=ep_sz, num_local_experts=32,
+                        axis_name="ep", eplb_replicas=4,
+                    ),
+                    in_axes=(0, 0, None),
+                    axis_name="ep",
+                )
+            )
+            .lower(ids_ep, w_ep, cfg_snap64)
+            .as_text("stablehlo")
+        )
+        assert "stablehlo.gather" not in hlo
+        assert "stablehlo.dynamic_slice" not in hlo
+        assert "stablehlo.case" not in hlo
+        assert "stablehlo.if" not in hlo
+        assert hlo.count("stablehlo.sort") == 1
+    finally:
+        jax.clear_caches()
+        gc.collect()

@@ -34,8 +34,10 @@ from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.moe.pallas.fused_rs_muse.decode_hbm_breakers import (
     parse_free_rank_cap_spec,
+    parse_tile_snap_spec,
     resolve_free_and_min_p_for_batch,
     scale_free_rank_cap_for_batch,
+    scale_tile_snap_for_batch,
 )
 from sglang_tpu.moe.pallas.fused_rs_muse.fused_decode_routing import (
     DenseRoutingScratch,
@@ -122,6 +124,12 @@ class SparseDecodeConfig:
     free_rank_cap: int = 0  # Wave-9.18b: rank-capped FREE active threshold (0 = off)
     free_tail_rows: int = 0
     free_tail_w: float = 0.0
+    tile_snap_rows: int = 0  # Wave-9.61: opt-in bucket-boundary Tile-Snap rows (0 = off)
+    tile_snap_w: float = 0.0
+    tile_snap_min_slot: int = 5
+    tile_snap_max_drop: int = 0
+    tile_snap_strag_ratio: float = 0.0
+    gmm2_stat_fp8_scale: float = 0.0  # Wave-9.61: opt-in 0-VMEM static-FP8 GMM2 S_g2 (0 = off)
     debug_stop_after: str = ""  # "", "route", "plan", "pack", "experts", "rs"
 
 
@@ -335,6 +343,15 @@ def _read_decode_min_k() -> int:
     return 1
 
 
+def _read_gmm2_stat_fp8_scale() -> float:
+    """Read opt-in 0-extra-VMEM static-FP8 GMM2 activation scale from ``sglang_tpu.envs``."""
+    from sglang_tpu.envs import envs
+
+    ev = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_DECODE_STATIC_FP8_GMM2_SCALE", None)
+    val = float(ev.get()) if ev is not None else 0.0
+    return val if val > 0.0 else 0.0
+
+
 def _read_sparse_env_overrides() -> (
     tuple[bool, bool, int, int, str, bool, bool, bool, float, int, float, int, int, str]
 ):
@@ -494,6 +511,11 @@ def default_sparse_decode_config(
         raw_rc, raw_tr, batch_size, e_per_owner=_E_TOTAL // ep
     )
     tw_eff = raw_tw if (rc_eff > 0 and tr_eff > 0) else 0.0
+    raw_ts_r, raw_ts_w, raw_ts_ms, raw_ts_md, raw_ts_sr = parse_tile_snap_spec()
+    ts_r_eff, ts_md_eff = scale_tile_snap_for_batch(raw_ts_r, raw_ts_md, batch_size)
+    ts_w_eff = raw_ts_w if ts_r_eff > 0 else 0.0
+    ts_sr_eff = raw_ts_sr if ts_r_eff > 0 else 0.0
+    gmm2_stat_sc = _read_gmm2_stat_fp8_scale()
     fast_gs = _read_fast_gs_knob(
         default=(
             scale_block >= 256
@@ -526,6 +548,11 @@ def default_sparse_decode_config(
         free_rank_cap=rc_eff,
         free_tail_rows=tr_eff,
         free_tail_w=tw_eff,
+        tile_snap_rows=ts_r_eff,
+        tile_snap_w=ts_w_eff,
+        tile_snap_min_slot=raw_ts_ms,
+        tile_snap_max_drop=ts_md_eff,
+        tile_snap_strag_ratio=ts_sr_eff,
     )
     if scale_block == 16:
         tile_m = (
@@ -615,6 +642,7 @@ def default_sparse_decode_config(
             lhs_fp8=b64_w4a8,
             lhs_fp8_min_m=min_m_small,
             lhs_fp8_mode=lhs_fp8_mode_eff if b64_w4a8 else "",
+            gmm2_stat_fp8_scale=gmm2_stat_sc if b64_w4a8 else 0.0,
             route_chunk_rows=min(batch_size, 16) if is_b16 else (batch_size if fast_b64 >= 1 else 32),
             static_holder_mask=static_mask,
             spec_prime_parts=spec_eff,
@@ -727,6 +755,7 @@ def default_sparse_decode_config(
         lhs_fp8=w4a8_eligible,
         lhs_fp8_min_m=lhs_fp8_min_m_eff,
         lhs_fp8_mode=lhs_fp8_mode_eff,
+        gmm2_stat_fp8_scale=gmm2_stat_sc if w4a8_eligible else 0.0,
         rs_wire_bf16=True,
         pair_rs=use_pair_rs,
         bridge_ag=(ep == 8) or use_ep16_bridge_ag,
@@ -2517,6 +2546,11 @@ def plan_and_prime_muse_sparse_from_vmem(
             free_rank_cap=cfg.free_rank_cap,
             free_tail_rows=cfg.free_tail_rows,
             free_tail_w=cfg.free_tail_w,
+            tile_snap_rows=cfg.tile_snap_rows,
+            tile_snap_w=cfg.tile_snap_w,
+            tile_snap_min_slot=cfg.tile_snap_min_slot,
+            tile_snap_max_drop=cfg.tile_snap_max_drop,
+            tile_snap_strag_ratio=cfg.tile_snap_strag_ratio,
             valid_tokens=valid_tokens,
         )
         counts_smem = r_scratch.counts_smem
@@ -2707,6 +2741,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
     on_experts_done_fn=None,
     stop_stage: str = "",
     early_exit_fn=None,
+    return_chip_pair: bool = False,
 ) -> None:
     """Phase 2 of VMEM-resident Muse sparse decode: x reshape, expert loop, RS, & fan-out.
 
@@ -2877,10 +2912,20 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 sg_read = act_dst[pl.ds(0, write_m), col_out]
                 if m_rows == 8:
                     sg_read = sg_read[:8, :]
-                h = (sg_read.astype(jnp.float32) * res).astype(jnp.bfloat16)
-                act_dst[pl.ds(0, write_m), col_out] = _pad_rows_to(
-                    h, write_m
-                )
+                h_f32 = sg_read.astype(jnp.float32) * res
+                if eff_fp8 and is_k256 and (cfg.gmm2_stat_fp8_scale > 0.0):
+                    fp8_m = max(32, m_rows)
+                    h_q = jnp.clip(
+                        h_f32 * jnp.float32(cfg.gmm2_stat_fp8_scale), -448.0, 448.0
+                    ).astype(jnp.float8_e4m3fn)
+                    act_dst.bitcast(jnp.float8_e4m3fn)[pl.ds(0, fp8_m), col_out] = (
+                        _pad_rows_to(h_q, fp8_m)
+                    )
+                else:
+                    h = h_f32.astype(jnp.bfloat16)
+                    act_dst[pl.ds(0, write_m), col_out] = _pad_rows_to(
+                        h, write_m
+                    )
             return carry
 
         _run_strip_loop(width // nc, m_rows, _strip, 0, compact=is_w3)
@@ -3008,10 +3053,21 @@ def run_muse_sparse_experts_and_rs_from_vmem(
             if row_sc_x is not None:
                 g = g * row_sc_x
                 u = u * row_sc_x
-            h = (
+            h_f32 = (
                 jax.nn.silu(g).astype(jnp.bfloat16).astype(jnp.float32) * u
-            ).astype(jnp.bfloat16)
-            act_dst[pl.ds(0, write_m), pl.ds(n0, nc)] = _pad_rows_to(h, write_m)
+            )
+            if eff_fp8 and is_k256 and (cfg.gmm2_stat_fp8_scale > 0.0):
+                fp8_m = max(32, m_rows)
+                h_q = jnp.clip(
+                    h_f32 * jnp.float32(cfg.gmm2_stat_fp8_scale), -448.0, 448.0
+                ).astype(jnp.float8_e4m3fn)
+                act_dst.bitcast(jnp.float8_e4m3fn)[
+                    pl.ds(0, fp8_m), pl.ds(n0, nc)
+                ] = _pad_rows_to(h_q, fp8_m)
+            else:
+                act_dst[pl.ds(0, write_m), pl.ds(n0, nc)] = _pad_rows_to(
+                    h_f32.astype(jnp.bfloat16), write_m
+                )
             return carry
 
         _run_strip_loop(_I // nc, m_rows, _strip_k1, 0)
@@ -3089,10 +3145,21 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 if row_sc_x is not None:
                     g = g * row_sc_x
                     u = u * row_sc_x
-                h = (
+                h_f32 = (
                     jax.nn.silu(g).astype(jnp.bfloat16).astype(jnp.float32) * u
-                ).astype(jnp.bfloat16)
-                act_dst[pl.ds(0, write_m), col_out] = _pad_rows_to(h, write_m)
+                )
+                if eff_fp8 and is_k256 and (cfg.gmm2_stat_fp8_scale > 0.0):
+                    fp8_m = max(32, m_rows)
+                    h_q = jnp.clip(
+                        h_f32 * jnp.float32(cfg.gmm2_stat_fp8_scale), -448.0, 448.0
+                    ).astype(jnp.float8_e4m3fn)
+                    act_dst.bitcast(jnp.float8_e4m3fn)[pl.ds(0, fp8_m), col_out] = (
+                        _pad_rows_to(h_q, fp8_m)
+                    )
+                else:
+                    act_dst[pl.ds(0, write_m), col_out] = _pad_rows_to(
+                        h_f32.astype(jnp.bfloat16), write_m
+                    )
             else:
                 g = _fp4_gmm_chunked(
                     lhs_eff,
@@ -3143,8 +3210,19 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 sg_read = act_dst[pl.ds(0, write_m), col_out]
                 if m_rows == 8:
                     sg_read = sg_read[:8, :]
-                h = (sg_read.astype(jnp.float32) * u).astype(jnp.bfloat16)
-                act_dst[pl.ds(0, write_m), col_out] = _pad_rows_to(h, write_m)
+                h_f32 = sg_read.astype(jnp.float32) * u
+                if eff_fp8 and is_k256 and (cfg.gmm2_stat_fp8_scale > 0.0):
+                    fp8_m = max(32, m_rows)
+                    h_q = jnp.clip(
+                        h_f32 * jnp.float32(cfg.gmm2_stat_fp8_scale), -448.0, 448.0
+                    ).astype(jnp.float8_e4m3fn)
+                    act_dst.bitcast(jnp.float8_e4m3fn)[pl.ds(0, fp8_m), col_out] = (
+                        _pad_rows_to(h_q, fp8_m)
+                    )
+                else:
+                    act_dst[pl.ds(0, write_m), col_out] = _pad_rows_to(
+                        h_f32.astype(jnp.bfloat16), write_m
+                    )
             return carry
 
         _run_strip_loop(width // nc, m_rows, _strip, 0)
@@ -3181,10 +3259,21 @@ def run_muse_sparse_experts_and_rs_from_vmem(
             )
         )
         write_m = m_rows if cfg.norm_f32_stage else (16 if m_rows == 8 else m_rows)
-        act_eff = lhs_fp8_buf if eff_fp8 else act_src
-        sc_eff = lhs_sc_buf if eff_fp8 else None
-        eff_eps = jnp.float32(1e-8)
-        if eff_fp8 and col_offset == 0:
+        use_stat_gmm2 = eff_fp8 and is_k256 and (cfg.gmm2_stat_fp8_scale > 0.0)
+        act_eff = (
+            act_src.bitcast(jnp.float8_e4m3fn)
+            if use_stat_gmm2
+            else (lhs_fp8_buf if eff_fp8 else act_src)
+        )
+        sc_eff = None if use_stat_gmm2 else (lhs_sc_buf if eff_fp8 else None)
+        eff_eps = (
+            jnp.float32(
+                1e-8 * (cfg.gmm2_stat_fp8_scale * cfg.gmm2_stat_fp8_scale)
+            )
+            if use_stat_gmm2
+            else jnp.float32(1e-8)
+        )
+        if eff_fp8 and (not use_stat_gmm2) and col_offset == 0:
             if is_perrow2:
                 sc_h = _prequant_lhs_row(
                     act_src,
@@ -3227,7 +3316,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 nc_split512=cfg.nc_split512,
                 k512_chain=cfg.k512_chain,
                 hoist_x_m16=(use_hoist_x_m8 if m_rows == 8 else use_hoist_x_m16),
-                skip_x_sc=is_perrow2,
+                skip_x_sc=is_perrow2 or use_stat_gmm2,
                 x_is_fp8=eff_fp8,
                 is_w3=is_w3,
             ).astype(jnp.bfloat16)
@@ -3294,8 +3383,8 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                     start_s3_part(1, next_src, next_slot)
 
                 wait_s3_down()
-                sq_sum = _run_gmm2_slice(
-                    w2_buf, s2_buf, 0, _H, batch_size, sq_sum
+                sq_sum, eff_eps_dense = _run_gmm2_slice(
+                    w2_buf, s2_buf, 0, _H, batch_size, sq_sum, return_eff_eps=True
                 )
 
                 @pl.when(has_next)
@@ -3318,8 +3407,14 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                     )
 
                 wait_w2_slot(b_idx)
-                sq_sum = _run_gmm2_slice(
-                    w2_buf.at[b_idx], s2_buf.at[b_idx], 0, _H, batch_size, sq_sum
+                sq_sum, eff_eps_dense = _run_gmm2_slice(
+                    w2_buf.at[b_idx],
+                    s2_buf.at[b_idx],
+                    0,
+                    _H,
+                    batch_size,
+                    sq_sum,
+                    return_eff_eps=True,
                 )
 
                 @pl.when(has_k2)
@@ -3346,8 +3441,8 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                     )
 
                 wait_w2_1x()
-                sq_sum = _run_gmm2_slice(
-                    w2_buf, s2_buf, 0, _H, batch_size, sq_sum
+                sq_sum, eff_eps_dense = _run_gmm2_slice(
+                    w2_buf, s2_buf, 0, _H, batch_size, sq_sum, return_eff_eps=True
                 )
 
                 @pl.when(has_next)
@@ -3379,8 +3474,14 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                     start_w1_half(1, next_src, next_slot)
 
                 wait_w2_half(0)
-                sq_sum = _run_gmm2_slice(
-                    w2_buf.at[0], s2_buf.at[0], 0, _H // 2, batch_size, sq_sum
+                sq_sum, eff_eps_dense = _run_gmm2_slice(
+                    w2_buf.at[0],
+                    s2_buf.at[0],
+                    0,
+                    _H // 2,
+                    batch_size,
+                    sq_sum,
+                    return_eff_eps=True,
                 )
 
                 @pl.when(has_next)
@@ -3409,7 +3510,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 axis=1,
                 keepdims=True,
             )
-            inv_rms = lax.rsqrt(sq_sum * (1.0 / _H) + 1e-8)
+            inv_rms = lax.rsqrt(sq_sum * (1.0 / _H) + eff_eps_dense)
             rc = min(
                 batch_size,
                 (16 if cfg.norm_f32_stage else 32)
@@ -4396,8 +4497,15 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 def _w22_wait_w2():
                     wait_w2_slot(b_idx)
 
-                sq_sum = _run_gmm2_slice(
-                    w2_buf.at[b_idx], s2_buf.at[b_idx], 0, _H, m_rows, sq_sum, use_fp8_lhs=tile_fp8
+                sq_sum, eff_eps_std = _run_gmm2_slice(
+                    w2_buf.at[b_idx],
+                    s2_buf.at[b_idx],
+                    0,
+                    _H,
+                    m_rows,
+                    sq_sum,
+                    use_fp8_lhs=tile_fp8,
+                    return_eff_eps=True,
                 )
 
                 @pl.when(do_pf_k2)
@@ -4423,8 +4531,15 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 def _w21_wait_w2():
                     wait_w2_1x()
 
-                sq_sum = _run_gmm2_slice(
-                    w2_buf, s2_buf, 0, _H, m_rows, sq_sum, use_fp8_lhs=tile_fp8
+                sq_sum, eff_eps_std = _run_gmm2_slice(
+                    w2_buf,
+                    s2_buf,
+                    0,
+                    _H,
+                    m_rows,
+                    sq_sum,
+                    use_fp8_lhs=tile_fp8,
+                    return_eff_eps=True,
                 )
 
                 @pl.when(do_pf_next)
@@ -4467,8 +4582,15 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 def _hn_w20():
                     wait_w2_half(0)
 
-                sq_sum = _run_gmm2_slice(
-                    w2_buf.at[0], s2_buf.at[0], 0, _H // 2, m_rows, sq_sum, use_fp8_lhs=tile_fp8
+                sq_sum, eff_eps_std = _run_gmm2_slice(
+                    w2_buf.at[0],
+                    s2_buf.at[0],
+                    0,
+                    _H // 2,
+                    m_rows,
+                    sq_sum,
+                    use_fp8_lhs=tile_fp8,
+                    return_eff_eps=True,
                 )
 
                 @pl.when(do_pf_next)
@@ -5085,6 +5207,34 @@ def run_muse_sparse_experts_and_rs_from_vmem(
     if return_sharded:
         if write_output_ref and output_ref is not None:
             _write_sharded_owner_out(output_ref, owner_3d, rows_per_rank)
+    elif return_chip_pair:
+        # Chip-pair D2D exchange only (e.g. TP=16 B=64 / TP=8 B=32 where r_pair=8=2*rows_per_rank):
+        # skips all inter-chip bridge_ag ICI and writes exact [2*rows_per_rank, _H] directly!
+        mate = jnp.bitwise_xor(me, jnp.int32(1))
+        my_par = me & jnp.int32(1)
+        my_off = my_par * rows_per_rank
+        fan_3d_buf[pl.ds(my_off, rows_per_rank), :, :] = owner_3d[...]
+        mate_op = pltpu.make_async_remote_copy(
+            owner_3d,
+            fan_3d_buf.at[pl.ds(my_off, rows_per_rank), :, :],
+            fan_send_sem.at[0],
+            fan_recv_sem,
+            device_id={ep_axis_name: mate},
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+        mate_op.start()
+        pltpu.make_async_copy(
+            fan_3d_buf.at[pl.ds(0, rows_per_rank), :, :],
+            fan_3d_buf.at[pl.ds(0, rows_per_rank), :, :],
+            fan_recv_sem,
+        ).wait()
+        if write_output_ref and output_ref is not None:
+            pair_rows = 2 * rows_per_rank
+            for c0 in range(0, _H, 1024):
+                output_ref[:, pl.ds(c0, 1024)] = fan_3d_buf[
+                    pl.ds(0, pair_rows), pl.ds(c0 // 128, 8), :
+                ].reshape(pair_rows, 1024)
+        mate_op.wait_send()
     elif cfg.bridge_ag:
         # 8A. 2-Stage Chip-Hierarchical Bridge All-Gather (halves off-chip ICI!).
         # At EP=16, schedules Stage 1/2 across a staggered conflict-free ring so no two
@@ -6157,6 +6307,8 @@ def fused_decode_sparse_from_logits(
         f"{'_us1' if config.unroll_strips else ''}"
         f"{'_fgs1' if config.fast_gs else ''}"
         f"{f'_rc{config.free_rank_cap}' if config.free_rank_cap else ''}"
+        f"{f'_ts{config.tile_snap_rows}' if config.tile_snap_rows else ''}"
+        f"{f'_sg2_{int(round(config.gmm2_stat_fp8_scale * 100))}' if config.gmm2_stat_fp8_scale > 0.0 else ''}"
         f"{f'_lmm{config.lhs_fp8_min_m}' if (config.lhs_fp8 and config.lhs_fp8_min_m > 0) else ''}"
         f"{'_dfp' if has_free_params_arg else ''}"
     )

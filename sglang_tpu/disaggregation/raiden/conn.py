@@ -94,6 +94,7 @@ from sglang_tpu.disaggregation.raiden.reshard_schedule import (
 )
 from sglang_tpu.disaggregation.raiden.sender import RaidenKVSender, RaidenSenderMixin
 from sglang_tpu.disaggregation.raiden.serde import (
+    LAYER_MAJOR_KV_LAYOUT,
     PER_LAYER_KV_LAYOUT,
     UNIFIED_SWA_KV_LAYOUT,
     Blocks,
@@ -109,7 +110,10 @@ from sglang_tpu.disaggregation.raiden.serde import (
 )
 from sglang_tpu.disaggregation.raiden.state import DecodeState, PrefillState
 from sglang_tpu.envs import envs as tpu_envs
-from sglang_tpu.kv_pool import TpuSeqAlongLaneKVPool
+from sglang_tpu.kv_pool import (
+    TpuLayerMajorMHATokenToKVPool,
+    TpuSeqAlongLaneKVPool,
+)
 from sglang_tpu.unified_kv_pool import TpuUnifiedSWAKVPool
 
 if TYPE_CHECKING:
@@ -195,6 +199,9 @@ class RaidenKVManager(
     kv_layout: str = PER_LAYER_KV_LAYOUT
     # Shared-buffer Full+SWA pool when --enable-unified-memory is active.
     _unified_swa_pool: Optional[TpuUnifiedSWAKVPool] = None
+    # Layer-major pools when SGLANG_TPU_USE_LAYER_MAJOR_KV / STEP_C_KN is active.
+    _full_layer_major_pool: Optional[TpuLayerMajorMHATokenToKVPool] = None
+    _swa_layer_major_pool: Optional[TpuLayerMajorMHATokenToKVPool] = None
     _seq_along_lane: bool = False
     # Speculative draft engine when target uses TpuUnifiedSWAKVPool.
     _draft_engine: Optional[Any] = None
@@ -440,6 +447,12 @@ class RaidenKVManager(
                 f"{dst_attn_tp} on decode. Run both at equal attention TP or "
                 "unset SGLANG_TPU_USE_BLOCK_MAJOR_KV on both."
             )
+        if self.kv_layout == LAYER_MAJOR_KV_LAYOUT and src_attn_tp != dst_attn_tp:
+            raise ValueError(
+                "Raiden push resharding does not support layer-major KV bundles "
+                f"(SGLANG_TPU_USE_LAYER_MAJOR_KV) across unequal attention TP "
+                f"({src_attn_tp} vs {dst_attn_tp}); run both at equal attention TP."
+            )
         is_seq_along_lane = self._seq_along_lane or isinstance(
             getattr(self._unified_swa_pool, "kv_pool", None), TpuSeqAlongLaneKVPool
         )
@@ -472,6 +485,8 @@ class RaidenKVManager(
         self._kv_caches = list(kv_caches.full)
         self._swa_kv_caches = list(kv_caches.swa)
         self._unified_swa_pool = kv_caches.unified_swa_pool
+        self._full_layer_major_pool = kv_caches.full_layer_major_pool
+        self._swa_layer_major_pool = kv_caches.swa_layer_major_pool
         self._draft_kv_caches = list(kv_caches.draft)
         self._draft_is_swa = kv_caches.draft_is_swa
         self._draft_swa_sidecar = kv_caches.draft_swa_sidecar
@@ -480,8 +495,21 @@ class RaidenKVManager(
         self.kv_layout = (
             UNIFIED_SWA_KV_LAYOUT
             if self._unified_swa_pool is not None
-            else kv_layout_of(self._kv_caches)
+            else (
+                LAYER_MAJOR_KV_LAYOUT
+                if (
+                    self._full_layer_major_pool is not None
+                    or self._swa_layer_major_pool is not None
+                )
+                else kv_layout_of(self._kv_caches)
+            )
         )
+        if self._prefill is not None and self._full_layer_major_pool is not None:
+            page_size = int(getattr(self.kv_args, "page_size", 0) or 1)
+            self._prefill.announce_pages = (
+                max(1, -(-CHUNK_ANNOUNCE_TOKENS // page_size))
+                * self._full_block_multiplier()
+            )
         if self._unified_swa_pool is not None:
             page_bytes = sum(int(buf[0].nbytes) for buf in self._kv_caches) or getattr(
                 self, "kv_item_lens_sum", 0
@@ -526,6 +554,22 @@ class RaidenKVManager(
                     "pipeline parallelism or "
                     f"{tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.name}."
                 )
+            if self._quest_kv_caches:
+                raise NotImplementedError(
+                    "Raiden pipeline transfer does not move Quest k_summary caches "
+                    "yet; disable pipeline parallelism / "
+                    f"{tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.name} or set "
+                    f"{tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.name}=0."
+                )
+            if (
+                self._full_layer_major_pool is not None
+                or self._swa_layer_major_pool is not None
+            ):
+                raise NotImplementedError(
+                    "Raiden pipeline transfer does not support layer-major KV bundles "
+                    f"({tpu_envs.SGLANG_TPU_USE_LAYER_MAJOR_KV.name}); disable pipeline "
+                    f"parallelism and {tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.name}."
+                )
             from sglang_tpu.disaggregation.raiden.pool_transfer import (
                 RaidenPoolTransfer,
             )
@@ -564,7 +608,7 @@ class RaidenKVManager(
                 self._staging_layers_total,
             )
             self._staging_layers_total = 0
-        max_blocks = self._max_request_blocks()
+        max_blocks = self._max_request_blocks() * self._full_block_multiplier()
         if self._unified_swa_pool is not None:
             max_blocks += (
                 self._unified_swa_pool.layout.num_swa_groups
@@ -572,7 +616,9 @@ class RaidenKVManager(
             )
         engines = [(self._kv_caches, max_blocks)]
         if self._swa_kv_caches:
-            swa_max_blocks = self._swa_max_request_blocks()
+            swa_max_blocks = (
+                self._swa_max_request_blocks() * self._swa_block_multiplier()
+            )
             engines.append((self._swa_kv_caches, swa_max_blocks))
         if self._draft_kv_caches:
             draft_max_blocks = (
@@ -592,7 +638,9 @@ class RaidenKVManager(
         if self._quest_kv_caches:
             # Quest k_summary is tiny (256 B/page/layer), so keep every layer
             # without reducing staging layers on the primary KV engine.
-            quest_max_blocks = self._max_request_blocks()
+            quest_max_blocks = (
+                self._max_request_blocks() * self._full_block_multiplier()
+            )
             engines.append((self._quest_kv_caches, quest_max_blocks))
             layers.append(len(self._quest_kv_caches))
         self._bounded_staging = any(
@@ -1547,6 +1595,30 @@ class RaidenKVManager(
 
     # ----- prefill side ------------------------------------------------------
 
+    def _full_block_multiplier(self) -> int:
+        return (
+            int(self._full_layer_major_pool.layer_num)
+            if self._full_layer_major_pool is not None
+            else 1
+        )
+
+    def _swa_block_multiplier(self) -> int:
+        return (
+            int(self._swa_layer_major_pool.layer_num)
+            if self._swa_layer_major_pool is not None
+            else 1
+        )
+
+    def _full_blocks_from_kv_indices(self, kv_indices) -> List[int]:
+        pages = (
+            kv_indices.tolist()
+            if hasattr(kv_indices, "tolist")
+            else [int(x) for x in kv_indices]
+        )
+        if self._full_layer_major_pool is not None:
+            return self._full_layer_major_pool.expand_layer_pages(pages)
+        return pages
+
     def _swa_blocks_from_state_indices(
         self, state_indices: Optional[List]
     ) -> List[int]:
@@ -1572,6 +1644,8 @@ class RaidenKVManager(
         )
         if self._unified_swa_pool is not None:
             return self._unified_swa_pool.expand_swa_pages(pages)
+        if self._swa_layer_major_pool is not None:
+            return self._swa_layer_major_pool.expand_layer_pages(pages)
         return pages
 
     def _draft_swa_blocks_from_state_indices(

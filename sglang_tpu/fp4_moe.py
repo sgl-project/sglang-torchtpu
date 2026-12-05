@@ -22,6 +22,7 @@ from sglang_tpu.fp8_moe import (
     _clear_replaced_param,
     _free_replaced_storage,
     _own_storage,
+    resolve_kn_weight,
 )
 from sglang_tpu.fused_rs_sequence_parallel import (
     get_tpu_fused_rs_post_expert_norm_weight,
@@ -433,13 +434,25 @@ def apply_tpu_nvfp4_moe(
         # Stacked expert slabs of the Muse megakernel (SGLANG_TPU_MUSE_MK_EXPERT_GROUP).
         buffers = layer._buffers
         stacked = "_stacked_w13_weight" in buffers
-        w1 = buffers["_stacked_w13_weight"] if stacked else layer.w13_weight
-        w2 = buffers["_stacked_w2_weight"] if stacked else layer.w2_weight
+        w1 = (
+            buffers["_stacked_w13_weight"]
+            if stacked
+            else resolve_kn_weight(layer, "w13_weight")
+        )
+        w2 = (
+            buffers["_stacked_w2_weight"]
+            if stacked
+            else resolve_kn_weight(layer, "w2_weight")
+        )
         w1_scale = (
-            buffers["_stacked_w13_weight_scale"] if stacked else layer.w13_weight_scale
+            buffers["_stacked_w13_weight_scale"]
+            if stacked
+            else resolve_kn_weight(layer, "w13_weight_scale")
         )
         w2_scale = (
-            buffers["_stacked_w2_weight_scale"] if stacked else layer.w2_weight_scale
+            buffers["_stacked_w2_weight_scale"]
+            if stacked
+            else resolve_kn_weight(layer, "w2_weight_scale")
         )
         outputs = []
         for token_start in range(0, rows_per_partition, rows_per_call):
@@ -489,14 +502,14 @@ def apply_tpu_nvfp4_moe(
 
     output = fused_moe_call(
         hidden_states=x,
-        w1=layer.w13_weight,
-        w2=layer.w2_weight,
+        w1=resolve_kn_weight(layer, "w13_weight"),
+        w2=resolve_kn_weight(layer, "w2_weight"),
         topk_weights=topk_weights,
         topk_ids=topk_ids,
         topk=int(topk_ids.shape[-1]),
         activation=activation,
-        w1_scale=layer.w13_weight_scale,
-        w2_scale=layer.w2_weight_scale,
+        w1_scale=resolve_kn_weight(layer, "w13_weight_scale"),
+        w2_scale=resolve_kn_weight(layer, "w2_weight_scale"),
         no_combine=no_combine,
     )
     return StandardCombineInput(hidden_states=output)
