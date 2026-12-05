@@ -103,11 +103,19 @@ class A2APlan(NamedTuple):
     # [g] padded-layout row of a global expert's first pair minus its sorted index; this
     # rank's send buffer and its combine destination share that layout
     send_shift: jax.Array
+    chunk_of: jax.Array  # [El] chunk of each local expert
 
 
 def plan(cnt_all, me, tp: int, el: int, n_chunks: int) -> A2APlan:
-    """cnt_all [tp, tp * el] int32: source s's pairs per global expert (every rank's view)."""
-    g, ec = tp * el, el // n_chunks
+    """cnt_all [tp, tp * el] int32: source s's pairs per global expert (every rank's view).
+
+    Each receiver splits its experts into n_chunks runs of consecutive experts of about
+    equal rows. The per-chunk combine sends line the ranks up chunk by chunk, so a chunk
+    costs its slowest rank: with el // n_chunks experts per chunk, a hot expert makes one
+    rank's chunk long while the others wait, chunk after chunk; equal chunks on every rank
+    keep the layer near the slowest rank's total. Every rank sees cnt_all, so every rank
+    derives the same split for every receiver. Table rows off a chunk send 0 SEG chunks."""
+    g = tp * el
     pc = _pad(cnt_all)  # [s, g]
     pc3 = pc.reshape(tp, tp, el)  # [s, d, e]
     # [d, e] receiver rows per expert, GROUP_ALIGN-padded
@@ -119,37 +127,43 @@ def plan(cnt_all, me, tp: int, el: int, n_chunks: int) -> A2APlan:
     )  # [s, d, e] sender layout
     ranks = jnp.broadcast_to(jnp.arange(tp, dtype=jnp.int32)[:, None], (tp, el))
     others = ranks != me  # [peer, e]
+    # [d, e] chunk: the expert's cost midpoint over the receiver's total (gmm cost ~ rows
+    # plus a per-expert weight pass, taken as half a 256-row tile)
+    cost = tot + 128
+    mid = _exclusive_cumsum(cost, axis=1) + cost // 2
+    total = jnp.maximum(cost.sum(1, keepdims=True), 1)
+    chunk_of = jnp.minimum(mid * n_chunks // total, n_chunks - 1).astype(jnp.int32)
+    in_c = chunk_of[None] == jnp.arange(n_chunks, dtype=jnp.int32)[:, None, None]
+    in_me = jnp.broadcast_to(in_c[:, me, None, :], (n_chunks, tp, el))  # [chunk, s, e]
 
-    def by_chunk(x):  # [peer, e] -> [chunk, peer * ec]
-        return x.reshape(tp, n_chunks, ec).transpose(1, 0, 2).reshape(n_chunks, -1)
+    def table(fr, to, n, peer, mask):  # [peer, e] columns -> [chunk, peer * el, 4]
+        def b(t):
+            return jnp.broadcast_to(t[None], (n_chunks, tp, el))
 
-    dispatch = jnp.stack(
-        [by_chunk(t) for t in (pad_src[me], dst_off[me], pc3[me] // SEG, ranks)],
-        axis=-1,
-    )
+        n = jnp.where(mask, n[None], 0)
+        return jnp.stack([b(fr), b(to), n, b(peer)], axis=-1).reshape(
+            n_chunks, tp * el, 4
+        )
+
+    # dispatch entry (receiver d, e) goes in d's chunk of e
+    dispatch = table(pad_src[me], dst_off[me], pc3[me] // SEG, ranks, in_c)
     mine_in = pc3[:, me, :]  # [s, e] what I receive (and later send back)
-    combine = jnp.stack(
-        [
-            by_chunk(t)
-            for t in (dst_off[:, me, :], pad_src[:, me, :], mine_in // SEG, ranks)
-        ],
-        axis=-1,
-    )
+    combine = table(dst_off[:, me, :], pad_src[:, me, :], mine_in // SEG, ranks, in_me)
     dispatch_counts = jnp.stack(
         [
-            by_chunk(mine_in).sum(1),
-            by_chunk(jnp.where(others, pc3[me], 0)).sum(1),
+            jnp.where(in_me, mine_in[None], 0).sum((1, 2)),
+            jnp.where(in_c & others[None], pc3[me][None], 0).sum((1, 2)),
         ],
         axis=1,
     )
     combine_counts = jnp.stack(
         [
-            by_chunk(pc3[me]).sum(1),
-            by_chunk(jnp.where(others, mine_in, 0)).sum(1),
+            jnp.where(in_c, pc3[me][None], 0).sum((1, 2)),
+            jnp.where(in_me & others[None], mine_in[None], 0).sum((1, 2)),
         ],
         axis=1,
     )
-    chunk_tot = tot[me].reshape(n_chunks, ec).sum(1)
+    chunk_tot = jnp.where(in_c[:, me, :], tot[me][None], 0).sum(1)
     chunk_rows = jnp.concatenate(
         [jnp.zeros((1,), chunk_tot.dtype), jnp.cumsum(chunk_tot)]
     )
@@ -161,6 +175,7 @@ def plan(cnt_all, me, tp: int, el: int, n_chunks: int) -> A2APlan:
         tot[me].astype(jnp.int32),
         chunk_rows.astype(jnp.int32),
         (pad_src[me].reshape(g) - _exclusive_cumsum(cnt_all[me])).astype(jnp.int32),
+        chunk_of[me],
     )
 
 
@@ -169,12 +184,10 @@ def padded_rows(pl_: A2APlan, sorted_ids) -> jax.Array:
     return jnp.arange(sorted_ids.shape[0], dtype=jnp.int32) + pl_.send_shift[sorted_ids]
 
 
-def chunk_group_sizes(pl_: A2APlan, j: int, n_chunks: int):
+def chunk_group_sizes(pl_: A2APlan, j: int):
     """gmm_v2 group sizes (use group_offset 1) covering only chunk j's experts: a leading
     skipped group spans the rows before the chunk."""
-    el = pl_.group_sizes.shape[0]
-    ec = el // n_chunks
-    mask = (jnp.arange(el) // ec) == j
+    mask = pl_.chunk_of == j
     return jnp.concatenate(
         [pl_.chunk_rows[j : j + 1], jnp.where(mask, pl_.group_sizes, 0)]
     ).astype(jnp.int32)
