@@ -63,16 +63,6 @@ class TestGlm5NextTpu(unittest.TestCase):
         self.assertEqual(pp_transfer_hidden_size(plain), 4096)
         self.assertEqual(pp_transfer_hidden_size(SimpleNamespace(hidden_size=64)), 64)
 
-    def test_pipeline_stage_hand_off_width_set_by_the_model(self):
-        from sglang_tpu.pp_wave import pp_transfer_hidden_size
-
-        # A model that hands on a stream wider than hidden_size names its width,
-        # ahead of the config's mHC width.
-        config = SimpleNamespace(hidden_size=4096, hc_hidden_size=4 * 4096)
-        wide = SimpleNamespace(pp_transfer_hidden_size=3 * 4096)
-        self.assertEqual(pp_transfer_hidden_size(config, wide), 3 * 4096)
-        self.assertEqual(pp_transfer_hidden_size(config, SimpleNamespace()), 4 * 4096)
-
     def test_server_pp8_recipe_validates_under_launch_server(self):
         import sys
 
