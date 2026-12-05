@@ -594,22 +594,13 @@ def _fused_kv_operands(pool, layer_id: int) -> tuple[torch.Tensor, torch.Tensor 
 
 
 def _quest_k_summary_operand(pool, layer_id: int) -> torch.Tensor | None:
-    """Return the Quest page-summary buffer for ``layer_id`` when enabled (None on SWA or 1D)."""
+    """Return the Quest page-summary buffer for ``layer_id`` when enabled (None on SWA)."""
     from sglang_tpu.envs import envs as tpu_envs
 
     if tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() <= 0:
         return None
     fn = getattr(pool, "get_quest_k_summary", None)
-    if fn is None:
-        return None
-    try:
-        from sglang.srt.runtime_context import get_disagg
-
-        if get_disagg().disaggregation_mode == "decode":
-            return None
-    except Exception:
-        pass
-    return fn(layer_id)
+    return fn(layer_id) if fn is not None else None
 
 
 class BaseTpuPallasRpaAttnBackend(AttentionBackend):

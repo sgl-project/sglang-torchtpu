@@ -7503,7 +7503,7 @@ def test_w56_quest_k_summary_pool_allocation() -> None:
 
 
 def test_w57_quest_k_summary_delegators() -> None:
-    """pre-glue-w57: SWAKVPool.get_quest_k_summary and _quest_k_summary_operand 1D/SWA guards."""
+    """pre-glue-w57/w58: SWAKVPool.get_quest_k_summary and _quest_k_summary_operand Unified + 1P1D."""
     from types import SimpleNamespace
     import torch
 
@@ -7524,14 +7524,11 @@ def test_w57_quest_k_summary_delegators() -> None:
     with mock.patch.dict(os.environ, {"SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K": "0"}, clear=False):
         assert _quest_k_summary_operand(pool_wrapper, 0) is None
     with mock.patch.dict(os.environ, {"SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K": "48"}, clear=False):
-        with mock.patch(
-            "sglang.srt.runtime_context.get_disagg",
-            return_value=SimpleNamespace(disaggregation_mode="null"),
-        ):
-            assert _quest_k_summary_operand(pool_wrapper, 0) is fake_buf
-            assert _quest_k_summary_operand(pool_wrapper, 1) is None
+        assert _quest_k_summary_operand(pool_wrapper, 0) is fake_buf
+        assert _quest_k_summary_operand(pool_wrapper, 1) is None
         with mock.patch(
             "sglang.srt.runtime_context.get_disagg",
             return_value=SimpleNamespace(disaggregation_mode="decode"),
         ):
-            assert _quest_k_summary_operand(pool_wrapper, 0) is None
+            assert _quest_k_summary_operand(pool_wrapper, 0) is fake_buf
+            assert _quest_k_summary_operand(pool_wrapper, 1) is None
