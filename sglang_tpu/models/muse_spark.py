@@ -4902,7 +4902,11 @@ class MuseSparkDecoderLayer(nn.Module):
                 step_c_flag is not None
                 and bool(step_c_flag.get())
                 and use_qkv_epi
-                and n_tok in (32, 64, 128, 256)
+                and n_tok in (
+                    (32, 64, 128, 256, 384)
+                    if _decode_max_tokens() >= 384
+                    else (32, 64, 128, 256)
+                )
                 and getattr(next_layer_attn, "decode_attn_gate_fuse", False)
                 and (capture_mode is None or not capture_mode.is_full())
             ):
