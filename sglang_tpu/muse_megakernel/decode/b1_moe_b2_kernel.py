@@ -4680,6 +4680,7 @@ def resolve_step_c_rpa_plan(
             and (eff_b == 8 or (eff_b == 16 and sliding_window is not None))
             and pages_per_seq >= 64
             and not (raw_toks & {"c4096", "c4k", "ring4k"})
+            and not getattr(cfg_rpa, "quest_top_k", 0)
         )
         d2_b128_lc_c8k = (
             kv_pack_dense2
@@ -4737,6 +4738,15 @@ def resolve_step_c_rpa_plan(
         elif bd4_b16_short_c4k:
             # Wave-35 (w51): BD4 B=16 non-LC (pps<64, u222/pd222-p0k-b16s & 11k-f18) cuts
             # bkv 12->8 MiB with c4k s=4 g=4 (-8.40..-12.55 us/pair = -2.8%..-4.4% across 1K..24K).
+            base_chunks = (4096, 8192)
+        elif (
+            kv_pack_dense2
+            and eff_b == 8
+            and pages_per_seq >= 64
+            and getattr(cfg_rpa, "quest_top_k", 0) > 0
+            and not (raw_toks & {"c8192", "c8k", "ring8k"})
+        ):
+            # Replicated K=2 B=8 D2 + Quest (n_sub=4) overflows 63.94 MiB VMEM with c8k; use c4k.
             base_chunks = (4096, 8192)
         elif (
             kv_pack_bd4
