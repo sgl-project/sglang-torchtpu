@@ -810,11 +810,31 @@ def _quest_ksum_op_and_operand(
     """Return ``(ksum_op_or_none, k_summary_or_none)`` for eligible full-attention layers."""
     k_summary = (
         None
-        if (is_swa_layer or kv_layer_idx is not None or not use_causal_mask)
-        else _quest_k_summary_operand(pool, layer_id)
+        if (is_swa_layer or not use_causal_mask)
+        else _fused_quest_k_summary_operand(pool, layer_id, kv_layer_idx)
     )
     ksum_op = _get_pallas_kernel_ksum_op(op) if k_summary is not None else None
     return ksum_op, k_summary
+
+
+def _fused_quest_k_summary_operand(
+    pool, layer_id: int, kv_layer_idx: torch.Tensor | None
+) -> torch.Tensor | None:
+    """Quest summary addressed like ``_fused_kv_operands``: per-layer, or the bundle's root.
+
+    With a traced ``kv_layer_idx`` kernels index the summary at the bundle's adjusted
+    page ids, so only ``get_fused_quest_k_summary`` (LayerMajor root) qualifies.
+    """
+    from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+    per_layer = _quest_k_summary_operand(pool, layer_id)
+    if kv_layer_idx is None or per_layer is None:
+        return per_layer
+    if isinstance(pool, SWAKVPool):
+        layer_id = pool.layers_mapping[layer_id][0]
+        pool = pool.full_kv_pool
+    fn = getattr(pool, "get_fused_quest_k_summary", None)
+    return fn(layer_id) if fn is not None else None
 
 
 def _with_quest_rpa_mode(

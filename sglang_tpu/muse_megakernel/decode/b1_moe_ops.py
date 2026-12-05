@@ -56,7 +56,7 @@ _STEP_C_KV_WRITE_OPS: dict[tuple[bool, bool], Callable] = {}
 _STEP_C_KV_WRITE_MULTI_6D_OPS: dict[tuple[bool, bool], Callable] = {}
 _STEP_C_KV_WRITE_MULTI_5D_OPS: dict[tuple[int, bool, bool], Callable] = {}
 _STEP_C_KV_WRITE_MULTI_5D_LIST_OPS: dict[tuple[int, bool, bool], Callable] = {}
-_STEP_C_QUEST_K_SUMMARY_OPS: dict[tuple[int, int, bool], Callable] = {}
+_STEP_C_QUEST_K_SUMMARY_OPS: dict[tuple[int, int, bool, bool], Callable] = {}
 # Per-arg 5D multi-write ops fit 2 * n + 5 <= 64 PyTorch args (n <= 29); the Tensor[] list
 # variant passes all new-KV rows as one arg (n + 6 <= 64), bounded by the kernel's 48-layer chunk.
 _STEP_C_KV_MULTI_5D_MAX_LAYERS = 29
@@ -1963,17 +1963,20 @@ def get_step_c_quest_k_summary_op(
     num_layers: int,
     page_size: int,
     kv_pack_bd4: bool = False,
+    root: bool = False,
 ) -> Callable:
     """Return cached Step (c) Quest ``k_summary`` updater op for ``num_layers`` Full layers.
 
     New-KV rows travel read-only as one ``Tensor[]`` arg; every summary is its own mutated
     parameter (TorchTPU writes back only per-parameter aliases, never list elements).
+    With ``root=True`` one layer-major root summary is the only mutated parameter and an
+    ``(L,)`` int32 ``layer_page_offsets`` tensor selects each layer's rows.
     """
     if not 1 <= num_layers <= _STEP_C_KV_MULTI_5D_LIST_MAX_LAYERS:
         raise ValueError(
             f"Expected 1 <= num_layers <= {_STEP_C_KV_MULTI_5D_LIST_MAX_LAYERS}, got {num_layers}"
         )
-    key = (int(num_layers), int(page_size), bool(kv_pack_bd4))
+    key = (int(num_layers), int(page_size), bool(kv_pack_bd4), bool(root))
     op = _STEP_C_QUEST_K_SUMMARY_OPS.get(key)
     if op is not None:
         return op
@@ -1991,23 +1994,29 @@ def get_step_c_quest_k_summary_op(
 
             op_name = (
                 f"sglang_tpu_pallas::muse_w9_step_c_quest_k_summary_l{num_layers}"
-                f"_p{page_size}{'_bd4' if kv_pack_bd4 else ''}"
+                f"{'_root' if root else ''}_p{page_size}{'_bd4' if kv_pack_bd4 else ''}"
             )
-            sum_names = tuple(f"s{i}" for i in range(num_layers))
-            meta_names = ("kv_lens", "page_indices", "cu_q_lens", "cu_kv_lens", "distribution")
+            sum_names = ("s_root",) if root else tuple(f"s{i}" for i in range(num_layers))
+            n_sum = len(sum_names)
+            meta_names = (
+                *(("layer_page_offsets",) if root else ()),
+                "kv_lens", "page_indices", "cu_q_lens", "cu_kv_lens", "distribution",
+            )
             tensor_names = sum_names + meta_names
 
             def _wrapped(kv_new_layers, *sums_and_meta):
+                meta = sums_and_meta[n_sum:]
                 return update_quest_k_summary_multi_layer_jax(
                     tuple(kv_new_layers),
-                    sums_and_meta[:num_layers],
-                    *sums_and_meta[num_layers:],
+                    sums_and_meta[:n_sum],
+                    *(meta[1:] if root else meta),
                     page_size=int(page_size),
                     kv_pack_bd4=bool(kv_pack_bd4),
+                    layer_page_offsets=meta[0] if root else None,
                 )
 
-            ret_ann = tuple[(jax.Array,) * num_layers]  # type: ignore[valid-type]
-            _wrapped.__name__ = f"jax_quest_k_summary_l{num_layers}"
+            ret_ann = tuple[(jax.Array,) * n_sum]  # type: ignore[valid-type]
+            _wrapped.__name__ = f"jax_quest_k_summary_l{num_layers}{'_root' if root else ''}"
             _wrapped.__signature__ = inspect.Signature(
                 parameters=[
                     inspect.Parameter(
@@ -2028,13 +2037,13 @@ def get_step_c_quest_k_summary_op(
                 "return": ret_ann,
             }
 
-            # Parameter 0 is the read-only Tensor[] list; summaries are parameters 1..num_layers.
+            # Parameter 0 is the read-only Tensor[] list; summaries are parameters 1..n_sum.
             jax_kernel = _torch_pallas.custom_jax_kernel(
                 _wrapped,
                 name=f"jax_{op_name}",
                 static_argnums=(),
-                donate_argnums=tuple(range(1, 1 + num_layers)),
-                input_output_aliases={1 + i: i for i in range(num_layers)},
+                donate_argnums=tuple(range(1, 1 + n_sum)),
+                input_output_aliases={1 + i: i for i in range(n_sum)},
                 warn_deprecated=False,
             )
 
@@ -2048,7 +2057,7 @@ def get_step_c_quest_k_summary_op(
                 with tpu_info_for_cpu_export():
                     jax_kernel(list(kv_new_layers), *args)
 
-            _op_impl.__name__ = f"step_c_quest_k_summary_l{num_layers}_op"
+            _op_impl.__name__ = f"step_c_quest_k_summary_l{num_layers}{'_root' if root else ''}_op"
             _op_impl.__signature__ = inspect.Signature(
                 parameters=[
                     inspect.Parameter(
@@ -2093,6 +2102,19 @@ def _flush_quest_k_summaries(grp: list) -> None:
     dense2, bd4 = bool(entries[0][8]), bool(entries[0][9])
     pack = 4 if bd4 else (2 if dense2 else 1)
     page_size = int(kv_cache0.shape[-4]) * pack
+    if entries[0][6] is not None:
+        # Bundle layout: every layer shares one root summary; e[6] is its page offset.
+        get_step_c_quest_k_summary_op(len(entries), page_size, kv_pack_bd4=bd4, root=True)(
+            [e[7] for e in entries],
+            entries[0][12],
+            torch.cat([e[6].reshape(1) for e in entries]).to(torch.int32),
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            cu_kv_lens,
+            distribution,
+        )
+        return
     get_step_c_quest_k_summary_op(len(entries), page_size, kv_pack_bd4=bd4)(
         [e[7] for e in entries],
         *(e[12] for e in entries),
@@ -2847,7 +2869,7 @@ def prewarm_b1_moe_superkernel_ops(
                                 1, _STEP_C_QUEST_K_SUMMARY_PREWARM_MAX_LAYERS + 1
                             ):
                                 get_step_c_quest_k_summary_op(
-                                    _nq, _qps, kv_pack_bd4=eff_bd4
+                                    _nq, _qps, kv_pack_bd4=eff_bd4, root=bool(has_lidx)
                                 )
                     if has_lidx:
                         get_step_c_kv_write_multi_6d_op(

@@ -4627,9 +4627,9 @@ class MusePrefillKernels(torch.nn.Module):
         """Runs packed-KV RPA v3 and returns raw ``bf16[T, Hq, 128]`` before ``_unpack_out_heads``."""
         from sglang_tpu.attention_pallas_rpa_base import (
             _fused_kv_operands,
+            _fused_quest_k_summary_operand,
             _get_pallas_kernel_ksum_op,
             _pack_qkv_heads,
-            _quest_k_summary_operand,
         )
 
         be = get_attn_backend()
@@ -4696,8 +4696,10 @@ class MusePrefillKernels(torch.nn.Module):
             )
         k_summary = (
             None
-            if is_swa or kv_layer_idx is not None
-            else _quest_k_summary_operand(be.token_to_kv_pool, attn_layer.layer_id)
+            if is_swa
+            else _fused_quest_k_summary_operand(
+                be.token_to_kv_pool, attn_layer.layer_id, kv_layer_idx
+            )
         )
         ksum_op = (
             _get_pallas_kernel_ksum_op(op) if k_summary is not None else None
@@ -4751,8 +4753,8 @@ class MusePrefillKernels(torch.nn.Module):
         """Runs unpacked scale-1 FP8-KV RPA v3 on ``q [T, Hq*d]`` and ``kv [T, 2*Hkv*d]``."""
         from sglang_tpu.attention_pallas_rpa_base import (
             _fused_kv_operands,
+            _fused_quest_k_summary_operand,
             _get_pallas_kernel_ksum_op,
-            _quest_k_summary_operand,
         )
 
         be = get_attn_backend()
@@ -4814,8 +4816,10 @@ class MusePrefillKernels(torch.nn.Module):
         op = be._kernel_op(forward_batch, True)
         k_summary = (
             None
-            if is_swa or kv_layer_idx is not None
-            else _quest_k_summary_operand(be.token_to_kv_pool, attn_layer.layer_id)
+            if is_swa
+            else _fused_quest_k_summary_operand(
+                be.token_to_kv_pool, attn_layer.layer_id, kv_layer_idx
+            )
         )
         ksum_op = (
             _get_pallas_kernel_ksum_op(op) if k_summary is not None else None

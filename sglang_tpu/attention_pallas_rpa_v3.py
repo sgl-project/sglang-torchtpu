@@ -28,9 +28,9 @@ from sglang_tpu.attention_pallas_rpa_base import (
     RpaKernelSpec,
     _build_pallas_kernel_op,
     _fused_kv_operands,
+    _fused_quest_k_summary_operand,
     _get_pallas_kernel_ksum_op,
     _pool_kv_pack_heads,
-    _quest_k_summary_operand,
     _quest_ksum_op_and_operand,
     _unpack_out_heads,
     _with_quest_rpa_mode,
@@ -1719,7 +1719,9 @@ class TpuPallasRpaV3AttnBackend(BaseTpuPallasRpaAttnBackend):
         k_summary = (
             None
             if is_swa
-            else _quest_k_summary_operand(self.token_to_kv_pool, layer.layer_id)
+            else _fused_quest_k_summary_operand(
+                self.token_to_kv_pool, layer.layer_id, kv_layer_idx
+            )
         )
         if k_summary is not None:
             ks_mirror_64 = bool(
@@ -1918,8 +1920,10 @@ class TpuPallasRpaV3AttnBackend(BaseTpuPallasRpaAttnBackend):
             decode_query_size = md.decode_query_size
         k_summary = (
             None
-            if is_swa or kv_layer_idx is not None
-            else _quest_k_summary_operand(self.token_to_kv_pool, layer.layer_id)
+            if is_swa
+            else _fused_quest_k_summary_operand(
+                self.token_to_kv_pool, layer.layer_id, kv_layer_idx
+            )
         )
         ksum_op = (
             _get_pallas_kernel_ksum_op(op) if k_summary is not None else None
