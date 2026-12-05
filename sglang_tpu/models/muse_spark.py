@@ -75,7 +75,11 @@ from sglang_tpu.decode_qkv_epilogue_tpu import (
 )
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.expert_loading import _wait_for
-from sglang_tpu.fp8_moe import _free_replaced_storage
+from sglang_tpu.fp8_moe import (
+    _free_replaced_storage,
+    has_kn_weight,
+    resolve_kn_weight,
+)
 from sglang_tpu.fp8_moe_fused_rs import apply_fp8_fused_rs, prepare_fp8_fused_rs
 
 logger = logging.getLogger(__name__)
@@ -1204,7 +1208,7 @@ class MuseSparkAttention(nn.Module):
         max_dec_tok = _decode_max_tokens()
         gate: Optional[torch.Tensor] = None
         prepared_qkv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
-        w7_wq = self._buffers.get("_w7_wqkv_w8k") if hasattr(self, "_buffers") else None
+        w7_wq = resolve_kn_weight(self, "_w7_wqkv_w8k")
         if w7_wq is not None and self.qkv_proj.weight.shape[0] > 0:
             from sglang.srt.runtime_context import get_forward
 
@@ -1230,6 +1234,7 @@ class MuseSparkAttention(nn.Module):
                 and hidden_states.shape[0] % 8 == 0
             )
         ):
+            w7_wg = resolve_kn_weight(self, "_w7_wgate_w8k")
             use_l0_qkv_epi = bool(
                 self.__dict__.get("_w8_bridge_qkv_epi", False)
             ) and _can_use_bridge_qkv_epi(
@@ -1246,7 +1251,7 @@ class MuseSparkAttention(nn.Module):
                 )
                 and self.decode_qkv_epilogue
                 and w7_wq.shape[1] == 1280
-                and self._buffers["_w7_wgate_w8k"].shape[1] == 1024
+                and w7_wg.shape[1] == 1024
                 and can_use_muse_decode_qkv_epilogue(
                     torch.empty(
                         (hidden_states.shape[0], 1280),
@@ -1270,7 +1275,7 @@ class MuseSparkAttention(nn.Module):
                         hidden_states,
                         w7_wq,
                         self._buffers["_w7_sqkv"],
-                        self._buffers["_w7_wgate_w8k"],
+                        w7_wg,
                         self._buffers["_w7_sgate"],
                         cos_sin_step,
                         float(self.norm_eps),
@@ -1283,7 +1288,7 @@ class MuseSparkAttention(nn.Module):
                         hidden_states,
                         w7_wq,
                         self._buffers["_w7_sqkv"],
-                        self._buffers["_w7_wgate_w8k"],
+                        w7_wg,
                         self._buffers["_w7_sgate"],
                         float(self.norm_eps),
                         float(self.query_scale),
@@ -1313,7 +1318,7 @@ class MuseSparkAttention(nn.Module):
                         hidden_states,
                         w7_wq,
                         self._buffers["_w7_sqkv"],
-                        self._buffers["_w7_wgate_w8k"],
+                        w7_wg,
                         self._buffers["_w7_sgate"],
                         cs_l0,
                         float(self.norm_eps),
@@ -1328,7 +1333,7 @@ class MuseSparkAttention(nn.Module):
                         hidden_states,
                         w7_wq,
                         self._buffers["_w7_sqkv"],
-                        self._buffers["_w7_wgate_w8k"],
+                        w7_wg,
                         self._buffers["_w7_sgate"],
                         float(self.norm_eps),
                         float(self.query_scale),
@@ -1346,7 +1351,7 @@ class MuseSparkAttention(nn.Module):
                     hidden_states,
                     w7_wq,
                     self._buffers["_w7_sqkv"],
-                    self._buffers["_w7_wgate_w8k"],
+                    w7_wg,
                     self._buffers["_w7_sgate"],
                 )
         elif w7_wq is not None and self.qkv_proj.weight.shape[0] == 0:
@@ -1356,7 +1361,7 @@ class MuseSparkAttention(nn.Module):
                 torch.matmul(xf, w7_wq.to(xf.dtype)).float() * self._buffers["_w7_sqkv"]
             ).to(xf.dtype)
             gate = (
-                torch.matmul(xf, self._buffers["_w7_wgate_w8k"].to(xf.dtype)).float()
+                torch.matmul(xf, resolve_kn_weight(self, "_w7_wgate_w8k").to(xf.dtype)).float()
                 * self._buffers["_w7_sgate"]
             ).to(xf.dtype)
         elif (
@@ -1503,7 +1508,8 @@ class MuseSparkAttention(nn.Module):
     ) -> torch.Tensor:
         max_dec_tok = _decode_max_tokens()
         n_rows = gated.shape[0]
-        if self._o_proj_w8k is not None and (
+        wo_w8k = resolve_kn_weight(self, "_o_proj_w8k")
+        if wo_w8k is not None and (
             (
                 forward_batch.forward_mode != ForwardMode.EXTEND
                 and 8 <= n_rows <= max_dec_tok
@@ -1519,7 +1525,7 @@ class MuseSparkAttention(nn.Module):
             )
 
             o_part = get_muse_decode_fp8_linear_bf16_op()(
-                gated, self._o_proj_w8k, self._o_proj_scale
+                gated, wo_w8k, self._o_proj_scale
             )
             if (
                 skip_o_proj_all_reduce
@@ -1528,9 +1534,9 @@ class MuseSparkAttention(nn.Module):
             ):
                 return o_part
             return tensor_model_parallel_all_reduce(o_part)
-        if self._o_proj_w8k is not None and self.o_proj.weight.shape[0] == 0:
+        if wo_w8k is not None and self.o_proj.weight.shape[0] == 0:
             o_part = (
-                torch.matmul(gated, self._o_proj_w8k.to(gated.dtype)).float()
+                torch.matmul(gated, wo_w8k.to(gated.dtype)).float()
                 * self._o_proj_scale
             ).to(gated.dtype)
             if (
@@ -1541,7 +1547,7 @@ class MuseSparkAttention(nn.Module):
                 return o_part
             return tensor_model_parallel_all_reduce(o_part)
         if (
-            self._o_proj_w8k is None
+            wo_w8k is None
             and self.o_proj.weight.shape[0] == 0
             and (pk_wo := self.__dict__.get("_pk_wo_ctx")) is not None
         ):
@@ -3338,19 +3344,20 @@ class MuseSparkMoE(nn.Module):
             and fmode in ("full_moe", "full_stage_b")
         ):
             ex = self.experts
-            w1_arg = self._buffers.get("_decode_fp4_w1", ex.w13_weight)
-            s1_arg = self._buffers.get("_decode_fp4_s1", ex.w13_weight_scale)
-            w2_arg = self._buffers.get("_decode_fp4_w2", ex.w2_weight)
-            s2_arg = self._buffers.get("_decode_fp4_s2", ex.w2_weight_scale)
+            has_sh = has_kn_weight(self, "_decode_fp4_w1")
+            w1_arg = resolve_kn_weight(self, "_decode_fp4_w1") if has_sh else resolve_kn_weight(ex, "w13_weight")
+            s1_arg = resolve_kn_weight(self, "_decode_fp4_s1") if has_sh else resolve_kn_weight(ex, "w13_weight_scale")
+            w2_arg = resolve_kn_weight(self, "_decode_fp4_w2") if has_sh else resolve_kn_weight(ex, "w2_weight")
+            s2_arg = resolve_kn_weight(self, "_decode_fp4_s2") if has_sh else resolve_kn_weight(ex, "w2_weight_scale")
             gate_w_arg = self._fused_gate_w_km if use_km else self.gate.weight
             w_pre_arg = self._fused_w_pre_km if use_km else self.pre_expert_proj.weight
             rep_args = (
                 (
-                    self._fused_decode_rep_w1,
-                    self._fused_decode_rep_s1,
-                    self._fused_decode_rep_w2,
-                    self._fused_decode_rep_s2,
-                    self._fused_decode_replica_meta,
+                    resolve_kn_weight(self, "_fused_decode_rep_w1"),
+                    resolve_kn_weight(self, "_fused_decode_rep_s1"),
+                    resolve_kn_weight(self, "_fused_decode_rep_w2"),
+                    resolve_kn_weight(self, "_fused_decode_rep_s2"),
+                    resolve_kn_weight(self, "_fused_decode_replica_meta"),
                 )
                 if self.__dict__.get("_fused_decode_num_replicas", 0) > 0
                 else ()
@@ -3441,6 +3448,7 @@ class MuseSparkMoE(nn.Module):
                 and (pk_pre := self.__dict__.get("_pk_pre_ctx")) is not None
             ):
                 pk_w, pk_tp, pk_rank = pk_pre
+                pk_wpool = resolve_kn_weight(pk_w, "wpool")
                 need_gather = (
                     getattr(self.pre_expert_proj, "gather_output", False)
                     and self.tp_size > 1
@@ -3448,18 +3456,18 @@ class MuseSparkMoE(nn.Module):
                 if need_gather and not self.oneshot_gather:
                     expert_input = (
                         torch.matmul(
-                            hidden_states, pk_w.wpool.to(hidden_states.dtype)
+                            hidden_states, pk_wpool.to(hidden_states.dtype)
                         ).float()
                         * pk_w.wpool_scale
                     ).to(hidden_states.dtype)
                 else:
-                    pre_loc = pk_w.wpool.shape[1] // pk_tp
+                    pre_loc = pk_wpool.shape[1] // pk_tp
                     c0 = pk_rank * pre_loc
                     c1 = c0 + pre_loc
                     expert_input = (
                         torch.matmul(
                             hidden_states,
-                            pk_w.wpool[:, c0:c1].to(hidden_states.dtype),
+                            pk_wpool[:, c0:c1].to(hidden_states.dtype),
                         ).float()
                         * pk_w.wpool_scale[c0:c1]
                     ).to(hidden_states.dtype)
@@ -3475,20 +3483,21 @@ class MuseSparkMoE(nn.Module):
             and fmode == "full_stage_a"
         ):
             ex = self.experts
-            w1_arg = self._buffers.get("_decode_fp4_w1", ex.w13_weight)
-            s1_arg = self._buffers.get("_decode_fp4_s1", ex.w13_weight_scale)
-            w2_arg = self._buffers.get("_decode_fp4_w2", ex.w2_weight)
-            s2_arg = self._buffers.get("_decode_fp4_s2", ex.w2_weight_scale)
+            has_sh = has_kn_weight(self, "_decode_fp4_w1")
+            w1_arg = resolve_kn_weight(self, "_decode_fp4_w1") if has_sh else resolve_kn_weight(ex, "w13_weight")
+            s1_arg = resolve_kn_weight(self, "_decode_fp4_s1") if has_sh else resolve_kn_weight(ex, "w13_weight_scale")
+            w2_arg = resolve_kn_weight(self, "_decode_fp4_w2") if has_sh else resolve_kn_weight(ex, "w2_weight")
+            s2_arg = resolve_kn_weight(self, "_decode_fp4_s2") if has_sh else resolve_kn_weight(ex, "w2_weight_scale")
             w_post_arg = (
                 self._fused_w_post_km if use_km else self.post_expert_proj.weight
             )
             rep_args = (
                 (
-                    self._fused_decode_rep_w1,
-                    self._fused_decode_rep_s1,
-                    self._fused_decode_rep_w2,
-                    self._fused_decode_rep_s2,
-                    self._fused_decode_replica_meta,
+                    resolve_kn_weight(self, "_fused_decode_rep_w1"),
+                    resolve_kn_weight(self, "_fused_decode_rep_s1"),
+                    resolve_kn_weight(self, "_fused_decode_rep_w2"),
+                    resolve_kn_weight(self, "_fused_decode_rep_s2"),
+                    resolve_kn_weight(self, "_fused_decode_replica_meta"),
                 )
                 if self.__dict__.get("_fused_decode_num_replicas", 0) > 0
                 else ()
@@ -3530,15 +3539,22 @@ class MuseSparkMoE(nn.Module):
                 )
         if use_fused:
             ex = self.experts
-            w1_arg = self._buffers.get("_decode_fp4_w1", ex.w13_weight)
-            s1_arg = self._buffers.get(
-                "_decode_fp4_s1",
-                self._buffers.get("_fused_decode_fp8_s1", ex.w13_weight_scale),
+            has_sh = has_kn_weight(self, "_decode_fp4_w1")
+            w1_arg = resolve_kn_weight(self, "_decode_fp4_w1") if has_sh else resolve_kn_weight(ex, "w13_weight")
+            s1_arg = (
+                resolve_kn_weight(self, "_decode_fp4_s1")
+                if has_sh
+                else self._buffers.get(
+                    "_fused_decode_fp8_s1", resolve_kn_weight(ex, "w13_weight_scale")
+                )
             )
-            w2_arg = self._buffers.get("_decode_fp4_w2", ex.w2_weight)
-            s2_arg = self._buffers.get(
-                "_decode_fp4_s2",
-                self._buffers.get("_fused_decode_fp8_s2", ex.w2_weight_scale),
+            w2_arg = resolve_kn_weight(self, "_decode_fp4_w2") if has_sh else resolve_kn_weight(ex, "w2_weight")
+            s2_arg = (
+                resolve_kn_weight(self, "_decode_fp4_s2")
+                if has_sh
+                else self._buffers.get(
+                    "_fused_decode_fp8_s2", resolve_kn_weight(ex, "w2_weight_scale")
+                )
             )
             if (
                 not prerouted_router_topk
@@ -3602,7 +3618,7 @@ class MuseSparkMoE(nn.Module):
                 else ()
             )
             spec_tail = (
-                (self._fused_decode_spec_slot,)
+                (resolve_kn_weight(self, "_fused_decode_spec_slot"),)
                 if (
                     not is_v2_call
                     and self.__dict__.get("_fused_decode_has_spec_slot", False)
@@ -3618,11 +3634,11 @@ class MuseSparkMoE(nn.Module):
             if self.__dict__.get("_fused_decode_num_replicas", 0) > 0:
                 output = fused_op(
                     *base_args,
-                    self._fused_decode_rep_w1,
-                    self._fused_decode_rep_s1,
-                    self._fused_decode_rep_w2,
-                    self._fused_decode_rep_s2,
-                    self._fused_decode_replica_meta,
+                    resolve_kn_weight(self, "_fused_decode_rep_w1"),
+                    resolve_kn_weight(self, "_fused_decode_rep_s1"),
+                    resolve_kn_weight(self, "_fused_decode_rep_w2"),
+                    resolve_kn_weight(self, "_fused_decode_rep_s2"),
+                    resolve_kn_weight(self, "_fused_decode_replica_meta"),
                     *w3_tail,
                     *spec_tail,
                     *fp_tail,
@@ -3638,10 +3654,11 @@ class MuseSparkMoE(nn.Module):
                     "MuseSparkMoE _tpu_v2_extend_fallback requires _fused_decode_v2_op"
                 )
             ex = self.experts
-            w1_arg = self._buffers.get("_decode_fp4_w1", ex.w13_weight)
-            s1_arg = self._buffers.get("_decode_fp4_s1", ex.w13_weight_scale)
-            w2_arg = self._buffers.get("_decode_fp4_w2", ex.w2_weight)
-            s2_arg = self._buffers.get("_decode_fp4_s2", ex.w2_weight_scale)
+            has_sh = has_kn_weight(self, "_decode_fp4_w1")
+            w1_arg = resolve_kn_weight(self, "_decode_fp4_w1") if has_sh else resolve_kn_weight(ex, "w13_weight")
+            s1_arg = resolve_kn_weight(self, "_decode_fp4_s1") if has_sh else resolve_kn_weight(ex, "w13_weight_scale")
+            w2_arg = resolve_kn_weight(self, "_decode_fp4_w2") if has_sh else resolve_kn_weight(ex, "w2_weight")
+            s2_arg = resolve_kn_weight(self, "_decode_fp4_s2") if has_sh else resolve_kn_weight(ex, "w2_weight_scale")
             scaled_ext_logits = (
                 scaled_router_logits
                 if precomputed_moe_inputs is not None
@@ -3656,11 +3673,11 @@ class MuseSparkMoE(nn.Module):
             )
             rep_tail = (
                 (
-                    self._fused_decode_rep_w1,
-                    self._fused_decode_rep_s1,
-                    self._fused_decode_rep_w2,
-                    self._fused_decode_rep_s2,
-                    self._fused_decode_replica_meta,
+                    resolve_kn_weight(self, "_fused_decode_rep_w1"),
+                    resolve_kn_weight(self, "_fused_decode_rep_s1"),
+                    resolve_kn_weight(self, "_fused_decode_rep_w2"),
+                    resolve_kn_weight(self, "_fused_decode_rep_s2"),
+                    resolve_kn_weight(self, "_fused_decode_replica_meta"),
                 )
                 if self.__dict__.get("_fused_decode_num_replicas", 0) > 0
                 else ()
@@ -3736,6 +3753,10 @@ class MuseSparkMoE(nn.Module):
                         "_ep_tp2_fallback_op for non-fused batches"
                     )
                 ex = self.experts
+                w1_ep = resolve_kn_weight(ex, "w13_weight")
+                s1_ep = resolve_kn_weight(ex, "w13_weight_scale")
+                w2_ep = resolve_kn_weight(ex, "w2_weight")
+                s2_ep = resolve_kn_weight(ex, "w2_weight_scale")
                 max_chunk = 4096
                 n_tok = expert_input.shape[0]
                 if n_tok <= max_chunk:
@@ -3744,10 +3765,10 @@ class MuseSparkMoE(nn.Module):
                         expert_input,
                         topk_output.topk_weights,
                         topk_output.topk_ids,
-                        ex.w13_weight,
-                        ex.w13_weight_scale,
-                        ex.w2_weight,
-                        ex.w2_weight_scale,
+                        w1_ep,
+                        s1_ep,
+                        w2_ep,
+                        s2_ep,
                         self._fused_decode_norm,
                     )
                 else:
@@ -3757,10 +3778,10 @@ class MuseSparkMoE(nn.Module):
                             expert_input[s : s + max_chunk],
                             topk_output.topk_weights[s : s + max_chunk],
                             topk_output.topk_ids[s : s + max_chunk],
-                            ex.w13_weight,
-                            ex.w13_weight_scale,
-                            ex.w2_weight,
-                            ex.w2_weight_scale,
+                            w1_ep,
+                            s1_ep,
+                            w2_ep,
+                            s2_ep,
                             self._fused_decode_norm,
                         )
                         for s in range(0, n_tok, max_chunk)
@@ -3791,6 +3812,7 @@ class MuseSparkMoE(nn.Module):
             and (pk_post := self.__dict__.get("_pk_post_ctx")) is not None
         ):
             pk_w, pk_tp, pk_rank = pk_post
+            pk_wunpool = resolve_kn_weight(pk_w, "wunpool")
             wun_sc = (
                 pk_w.wunpool_scale[0]
                 if pk_w.wunpool_scale.ndim == 2
@@ -3802,16 +3824,16 @@ class MuseSparkMoE(nn.Module):
             )
             if need_gather and not self._manual_post_gather:
                 output = (
-                    torch.matmul(output, pk_w.wunpool.to(output.dtype)).float()
+                    torch.matmul(output, pk_wunpool.to(output.dtype)).float()
                     * wun_sc
                 ).to(output.dtype)
             else:
-                post_loc = pk_w.wunpool.shape[1] // pk_tp
+                post_loc = pk_wunpool.shape[1] // pk_tp
                 c0 = pk_rank * post_loc
                 c1 = c0 + post_loc
                 output = (
                     torch.matmul(
-                        output, pk_w.wunpool[:, c0:c1].to(output.dtype)
+                        output, pk_wunpool[:, c0:c1].to(output.dtype)
                     ).float()
                     * wun_sc[c0:c1]
                 ).to(output.dtype)
@@ -3974,7 +3996,7 @@ class MuseSparkDecoderLayer(nn.Module):
         if mode in (1, 3) and n_tok > 128:
             return 0
         if mode == 3:
-            has_fp8 = getattr(self.self_attn, "_o_proj_w8k", None) is not None
+            has_fp8 = has_kn_weight(self.self_attn, "_o_proj_w8k")
             has_bf16 = getattr(self.self_attn, "_o_proj_wk", None) is not None
             if not (has_fp8 or has_bf16) or self.self_attn.head_dim != 128:
                 return 0
@@ -4008,7 +4030,7 @@ class MuseSparkDecoderLayer(nn.Module):
                 return_attn_and_gate=True,
                 **cs_kw,
             )
-            wo_w8k = getattr(self.self_attn, "_o_proj_w8k", None)
+            wo_w8k = resolve_kn_weight(self.self_attn, "_o_proj_w8k")
             if wo_w8k is not None:
                 return get_muse_decode_attn_tail_ar_res_norm_op(tp, fp8_wo=True)(
                     stream,
@@ -4119,9 +4141,9 @@ class MuseSparkDecoderLayer(nn.Module):
         b1_kind = 0
         if (
             mode in (1, 3, 4, 5, 6)
-            and self.self_attn._o_proj_w8k is not None
+            and has_kn_weight(self.self_attn, "_o_proj_w8k")
             and "_w7_wpre_w8k" in getattr(self.mlp, "_buffers", {})
-            and "_w7_wrouter_km" in getattr(self.mlp, "_buffers", {})
+            and has_kn_weight(self.mlp, "_w7_wrouter_km")
             and not self.mlp.fuses_pre_gather(n_tok, decode=is_dec_step)
         ):
             # Hardware-verified: full 10-op Bridge 1b (Dual-Tree XY Butterfly AR on TP=8,
@@ -4152,8 +4174,8 @@ class MuseSparkDecoderLayer(nn.Module):
             elif (
                 mode in (2, 3, 5)
                 and next_layer_attn is not None
-                and "_w7_wqkv_w8k" in getattr(next_layer_attn, "_buffers", {})
-                and "_w7_wgate_w8k" in getattr(next_layer_attn, "_buffers", {})
+                and has_kn_weight(next_layer_attn, "_w7_wqkv_w8k")
+                and has_kn_weight(next_layer_attn, "_w7_wgate_w8k")
             ):
                 b2_kind = 3
             else:
@@ -4193,8 +4215,8 @@ class MuseSparkDecoderLayer(nn.Module):
             or mlp.__dict__.get("_fused_decode_mode", "") != "sparse"
             or mlp.__dict__.get("_fused_decode_op") is None
             or batch_check not in mlp.__dict__.get("_fused_decode_batches", ())
-            or pre_buf_key not in mlp._buffers
-            or "_w7_wrouter_km" not in mlp._buffers
+            or not has_kn_weight(mlp, pre_buf_key)
+            or not has_kn_weight(mlp, "_w7_wrouter_km")
         ):
             return False
         allow_eplb = bool(
@@ -4204,16 +4226,16 @@ class MuseSparkDecoderLayer(nn.Module):
         if mlp.__dict__.get("_eplb_num_replicas", 0) and not allow_eplb:
             return False
         ex = mlp.experts
-        has_shadow = "_decode_fp4_w1" in mlp._buffers
+        has_shadow = has_kn_weight(mlp, "_decode_fp4_w1")
         w1_arg = (
-            mlp._buffers["_decode_fp4_w1"]
+            resolve_kn_weight(mlp, "_decode_fp4_w1")
             if has_shadow
-            else getattr(ex, "w13_weight", None)
+            else resolve_kn_weight(ex, "w13_weight")
         )
         s1_arg = (
-            mlp._buffers["_decode_fp4_s1"]
+            resolve_kn_weight(mlp, "_decode_fp4_s1")
             if has_shadow
-            else getattr(ex, "w13_weight_scale", None)
+            else resolve_kn_weight(ex, "w13_weight_scale")
         )
         if w1_arg is None or s1_arg is None:
             return False
@@ -4493,8 +4515,8 @@ class MuseSparkDecoderLayer(nn.Module):
         if not is_final_norm and (
             next_input_layernorm is None
             or next_layer_attn is None
-            or "_w7_wqkv_w8k" not in next_layer_attn._buffers
-            or "_w7_wgate_w8k" not in next_layer_attn._buffers
+            or not has_kn_weight(next_layer_attn, "_w7_wqkv_w8k")
+            or not has_kn_weight(next_layer_attn, "_w7_wgate_w8k")
         ):
             return None
         tp_epi_enabled = (
@@ -4543,28 +4565,29 @@ class MuseSparkDecoderLayer(nn.Module):
             )
         )
         ex = mlp.experts
-        has_shadow = "_decode_fp4_w1" in mlp._buffers
-        w1_arg = mlp._buffers["_decode_fp4_w1"] if has_shadow else ex.w13_weight
-        s1_arg = mlp._buffers["_decode_fp4_s1"] if has_shadow else ex.w13_weight_scale
-        w2_arg = mlp._buffers["_decode_fp4_w2"] if has_shadow else ex.w2_weight
-        s2_arg = mlp._buffers["_decode_fp4_s2"] if has_shadow else ex.w2_weight_scale
-        w_router_km = mlp._buffers["_w7_wrouter_km"]
+        has_shadow = has_kn_weight(mlp, "_decode_fp4_w1")
+        w1_arg = resolve_kn_weight(mlp, "_decode_fp4_w1") if has_shadow else resolve_kn_weight(ex, "w13_weight")
+        s1_arg = resolve_kn_weight(mlp, "_decode_fp4_s1") if has_shadow else resolve_kn_weight(ex, "w13_weight_scale")
+        w2_arg = resolve_kn_weight(mlp, "_decode_fp4_w2") if has_shadow else resolve_kn_weight(ex, "w2_weight")
+        s2_arg = resolve_kn_weight(mlp, "_decode_fp4_s2") if has_shadow else resolve_kn_weight(ex, "w2_weight_scale")
+        w_router_km = resolve_kn_weight(mlp, "_w7_wrouter_km")
+        wo_w8k = resolve_kn_weight(self.self_attn, "_o_proj_w8k")
         bf16_router = w_router_km.dtype == torch.bfloat16
         num_rep = int(mlp.__dict__.get("_fused_decode_num_replicas", 0))
         has_spec = bool(mlp.__dict__.get("_fused_decode_has_spec_slot", False))
         cost_mode = str(mlp.__dict__.get("_fused_decode_replica_cost_mode", "tiles"))
         rep_tail = (
             (
-                mlp._fused_decode_rep_w1,
-                mlp._fused_decode_rep_s1,
-                mlp._fused_decode_rep_w2,
-                mlp._fused_decode_rep_s2,
-                mlp._fused_decode_replica_meta,
+                resolve_kn_weight(mlp, "_fused_decode_rep_w1"),
+                resolve_kn_weight(mlp, "_fused_decode_rep_s1"),
+                resolve_kn_weight(mlp, "_fused_decode_rep_w2"),
+                resolve_kn_weight(mlp, "_fused_decode_rep_s2"),
+                resolve_kn_weight(mlp, "_fused_decode_replica_meta"),
             )
             if num_rep > 0
             else ()
         )
-        spec_tail = (mlp._fused_decode_spec_slot,) if has_spec else ()
+        spec_tail = (resolve_kn_weight(mlp, "_fused_decode_spec_slot"),) if has_spec else ()
         fp_buf = mlp._free_params_for_batch(eff_tok)
         fp_tail = (fp_buf,) if fp_buf is not None else ()
         if is_final_norm:
@@ -4580,7 +4603,7 @@ class MuseSparkDecoderLayer(nn.Module):
                 mlp._fused_decode_rank,
                 stream,
                 gated,
-                self.self_attn._o_proj_w8k,
+                wo_w8k,
                 self.self_attn._o_proj_scale,
                 pa_alpha_arg,
                 pa_beta_arg,
@@ -4659,7 +4682,7 @@ class MuseSparkDecoderLayer(nn.Module):
                     mlp._fused_decode_rank,
                     stream,
                     gated,
-                    self.self_attn._o_proj_w8k,
+                    wo_w8k,
                     self.self_attn._o_proj_scale,
                     pa_alpha_arg,
                     pa_beta_arg,
@@ -4680,9 +4703,9 @@ class MuseSparkDecoderLayer(nn.Module):
                     self.post_feedforward_residual_gate.alpha,
                     self.post_feedforward_residual_gate.beta,
                     next_in_gain,
-                    next_layer_attn._buffers["_w7_wqkv_w8k"],
+                    resolve_kn_weight(next_layer_attn, "_w7_wqkv_w8k"),
                     next_layer_attn._buffers["_w7_sqkv"],
-                    next_layer_attn._buffers["_w7_wgate_w8k"],
+                    resolve_kn_weight(next_layer_attn, "_w7_wgate_w8k"),
                     next_layer_attn._buffers["_w7_sgate"],
                     step_c_ctx["kv_cache"],
                     step_c_ctx["kv_lens"],
@@ -4731,7 +4754,7 @@ class MuseSparkDecoderLayer(nn.Module):
             mlp._fused_decode_rank,
             stream,
             gated,
-            self.self_attn._o_proj_w8k,
+            wo_w8k,
             self.self_attn._o_proj_scale,
             pa_alpha_arg,
             pa_beta_arg,
@@ -4752,9 +4775,9 @@ class MuseSparkDecoderLayer(nn.Module):
             self.post_feedforward_residual_gate.alpha,
             self.post_feedforward_residual_gate.beta,
             next_in_gain,
-            next_layer_attn._buffers["_w7_wqkv_w8k"],
+            resolve_kn_weight(next_layer_attn, "_w7_wqkv_w8k"),
             next_layer_attn._buffers["_w7_sqkv"],
-            next_layer_attn._buffers["_w7_wgate_w8k"],
+            resolve_kn_weight(next_layer_attn, "_w7_wgate_w8k"),
             next_layer_attn._buffers["_w7_sgate"],
             *cs_tail,
             *rep_tail,
@@ -4811,38 +4834,40 @@ class MuseSparkDecoderLayer(nn.Module):
 
         mlp = self.mlp
         ex = mlp.experts
-        w_router_km = mlp._buffers["_w7_wrouter_km"]
-        has_shadow = "_decode_fp4_w1" in mlp._buffers
-        w1_arg = mlp._buffers["_decode_fp4_w1"] if has_shadow else ex.w13_weight
-        s1_arg = mlp._buffers["_decode_fp4_s1"] if has_shadow else ex.w13_weight_scale
-        w2_arg = mlp._buffers["_decode_fp4_w2"] if has_shadow else ex.w2_weight
-        s2_arg = mlp._buffers["_decode_fp4_s2"] if has_shadow else ex.w2_weight_scale
+        w_router_km = resolve_kn_weight(mlp, "_w7_wrouter_km")
+        wo_w8k = resolve_kn_weight(self.self_attn, "_o_proj_w8k")
+        w_pre_pair = resolve_kn_weight(mlp, "_w8_wpre_pair_w8k")
+        has_shadow = has_kn_weight(mlp, "_decode_fp4_w1")
+        w1_arg = resolve_kn_weight(mlp, "_decode_fp4_w1") if has_shadow else resolve_kn_weight(ex, "w13_weight")
+        s1_arg = resolve_kn_weight(mlp, "_decode_fp4_s1") if has_shadow else resolve_kn_weight(ex, "w13_weight_scale")
+        w2_arg = resolve_kn_weight(mlp, "_decode_fp4_w2") if has_shadow else resolve_kn_weight(ex, "w2_weight")
+        s2_arg = resolve_kn_weight(mlp, "_decode_fp4_s2") if has_shadow else resolve_kn_weight(ex, "w2_weight_scale")
         num_rep = int(mlp.__dict__.get("_fused_decode_num_replicas", 0))
         has_spec = bool(mlp.__dict__.get("_fused_decode_has_spec_slot", False))
         cost_mode = str(mlp.__dict__.get("_fused_decode_replica_cost_mode", "tiles"))
         rep_tail = (
             (
-                mlp._fused_decode_rep_w1,
-                mlp._fused_decode_rep_s1,
-                mlp._fused_decode_rep_w2,
-                mlp._fused_decode_rep_s2,
-                mlp._fused_decode_replica_meta,
+                resolve_kn_weight(mlp, "_fused_decode_rep_w1"),
+                resolve_kn_weight(mlp, "_fused_decode_rep_s1"),
+                resolve_kn_weight(mlp, "_fused_decode_rep_w2"),
+                resolve_kn_weight(mlp, "_fused_decode_rep_s2"),
+                resolve_kn_weight(mlp, "_fused_decode_replica_meta"),
             )
             if num_rep > 0
             else ()
         )
-        spec_tail = (mlp._fused_decode_spec_slot,) if has_spec else ()
+        spec_tail = (resolve_kn_weight(mlp, "_fused_decode_spec_slot"),) if has_spec else ()
         fp_buf = mlp._free_params_for_batch(n_tok)
         fp_tail = (fp_buf,) if fp_buf is not None else ()
         bf16_router = w_router_km.dtype == torch.bfloat16
 
         if (
             b2_kind == 3
-            and "_w9_wpost_pair_w8k" in mlp._buffers
+            and has_kn_weight(mlp, "_w9_wpost_pair_w8k")
             and next_input_layernorm is not None
             and next_layer_attn is not None
-            and "_w7_wqkv_w8k" in next_layer_attn._buffers
-            and "_w7_wgate_w8k" in next_layer_attn._buffers
+            and has_kn_weight(next_layer_attn, "_w7_wqkv_w8k")
+            and has_kn_weight(next_layer_attn, "_w7_wgate_w8k")
         ):
             post_ff_gain = self.post_feedforward_layernorm.gain()
             next_in_gain = next_input_layernorm.gain()
@@ -5061,12 +5086,12 @@ class MuseSparkDecoderLayer(nn.Module):
                             mlp._fused_decode_rank,
                             stream,
                             gated,
-                            self.self_attn._o_proj_w8k,
+                            wo_w8k,
                             self.self_attn._o_proj_scale,
                             pa_alpha_arg,
                             pa_beta_arg,
                             pre_ff_gain,
-                            mlp._buffers["_w8_wpre_pair_w8k"],
+                            w_pre_pair,
                             mlp._buffers["_w8_spre_pair"],
                             w_router_km,
                             pre_exp_gain,
@@ -5076,15 +5101,15 @@ class MuseSparkDecoderLayer(nn.Module):
                             w2_arg,
                             s2_arg,
                             mlp._norm_2d(),
-                            mlp._buffers["_w9_wpost_pair_w8k"],
+                            resolve_kn_weight(mlp, "_w9_wpost_pair_w8k"),
                             mlp._buffers["_w9_spost_pair"],
                             post_ff_gain,
                             self.post_feedforward_residual_gate.alpha,
                             self.post_feedforward_residual_gate.beta,
                             next_in_gain,
-                            next_layer_attn._buffers["_w7_wqkv_w8k"],
+                            resolve_kn_weight(next_layer_attn, "_w7_wqkv_w8k"),
                             next_layer_attn._buffers["_w7_sqkv"],
-                            next_layer_attn._buffers["_w7_wgate_w8k"],
+                            resolve_kn_weight(next_layer_attn, "_w7_wgate_w8k"),
                             next_layer_attn._buffers["_w7_sgate"],
                             kv_cache,
                             kv_lens,
@@ -5192,12 +5217,12 @@ class MuseSparkDecoderLayer(nn.Module):
                 mlp._fused_decode_rank,
                 stream,
                 gated,
-                self.self_attn._o_proj_w8k,
+                wo_w8k,
                 self.self_attn._o_proj_scale,
                 pa_alpha_arg,
                 pa_beta_arg,
                 pre_ff_gain,
-                mlp._buffers["_w8_wpre_pair_w8k"],
+                w_pre_pair,
                 mlp._buffers["_w8_spre_pair"],
                 w_router_km,
                 pre_exp_gain,
@@ -5207,15 +5232,15 @@ class MuseSparkDecoderLayer(nn.Module):
                 w2_arg,
                 s2_arg,
                 mlp._norm_2d(),
-                mlp._buffers["_w9_wpost_pair_w8k"],
+                resolve_kn_weight(mlp, "_w9_wpost_pair_w8k"),
                 mlp._buffers["_w9_spost_pair"],
                 post_ff_gain,
                 self.post_feedforward_residual_gate.alpha,
                 self.post_feedforward_residual_gate.beta,
                 next_in_gain,
-                next_layer_attn._buffers["_w7_wqkv_w8k"],
+                resolve_kn_weight(next_layer_attn, "_w7_wqkv_w8k"),
                 next_layer_attn._buffers["_w7_sqkv"],
-                next_layer_attn._buffers["_w7_wgate_w8k"],
+                resolve_kn_weight(next_layer_attn, "_w7_wgate_w8k"),
                 next_layer_attn._buffers["_w7_sgate"],
                 *cs_tail,
                 *rep_tail,
@@ -5239,7 +5264,7 @@ class MuseSparkDecoderLayer(nn.Module):
             b2_kind == 1
             and final_layernorm is not None
             and bool(tpu_envs.SGLANG_TPU_MUSE_DECODE_FUSE_L61.get())
-            and "_w9_wpost_pair_w8k" in mlp._buffers
+            and has_kn_weight(mlp, "_w9_wpost_pair_w8k")
             and (ret_sh_step_a or (tp == 16 and n_tok == 64) or (tp == 8 and n_tok == 32))
         ):
             fin_gain = final_layernorm.gain()
@@ -5269,12 +5294,12 @@ class MuseSparkDecoderLayer(nn.Module):
                 mlp._fused_decode_rank,
                 stream,
                 gated,
-                self.self_attn._o_proj_w8k,
+                wo_w8k,
                 self.self_attn._o_proj_scale,
                 pa_alpha_arg,
                 pa_beta_arg,
                 pre_ff_gain,
-                mlp._buffers["_w8_wpre_pair_w8k"],
+                w_pre_pair,
                 mlp._buffers["_w8_spre_pair"],
                 w_router_km,
                 pre_exp_gain,
@@ -5284,7 +5309,7 @@ class MuseSparkDecoderLayer(nn.Module):
                 w2_arg,
                 s2_arg,
                 mlp._norm_2d(),
-                mlp._buffers["_w9_wpost_pair_w8k"],
+                resolve_kn_weight(mlp, "_w9_wpost_pair_w8k"),
                 mlp._buffers["_w9_spost_pair"],
                 post_ff_gain,
                 self.post_feedforward_residual_gate.alpha,
@@ -5340,13 +5365,15 @@ class MuseSparkDecoderLayer(nn.Module):
                 mlp._fused_decode_rank,
                 stream,
                 gated,
-                self.self_attn._o_proj_w8k,
+                wo_w8k,
                 self.self_attn._o_proj_scale,
                 pa_alpha_arg,
                 pa_beta_arg,
                 pre_ff_gain,
                 _pair_weight_slice(
-                    mlp._buffers["_w8_wpre_pair_w8k"],
+                    resolve_kn_weight(mlp, "_w8_wpre_pair_w8k")
+                    if "_w76_kn_slices" in mlp.__dict__
+                    else mlp._buffers["_w8_wpre_pair_w8k"],
                     expected_pair_cols=int(mlp._buffers["_w8_spre_pair"].shape[0]),
                 ),
                 mlp._buffers["_w8_spre_pair"],
@@ -5368,8 +5395,13 @@ class MuseSparkDecoderLayer(nn.Module):
                 float(mlp.pre_expert_norm.eps),
                 bool(mlp.pre_expert_norm.scale_input),
             )
+            w_post_raw = (
+                resolve_kn_weight(mlp, "_w9_wpost_pair_w8k")
+                if has_kn_weight(mlp, "_w9_wpost_pair_w8k")
+                else mlp._buffers["_w7_wpost_w8k"]
+            )
             w_post_p = _pair_weight_slice(
-                mlp._buffers.get("_w9_wpost_pair_w8k", mlp._buffers["_w7_wpost_w8k"]),
+                w_post_raw,
                 expected_pair_cols=int(self.mlp._buffers["_w9_spost_pair"].shape[0])
                 if "_w9_spost_pair" in self.mlp._buffers
                 else int(mlp._buffers["_w7_spost"].shape[0]),
@@ -5582,8 +5614,9 @@ class MuseSparkDecoderLayer(nn.Module):
                             **cs_kw,
                         )
                     )
-                    w_router_km = self.mlp._buffers["_w7_wrouter_km"]
-                    if chip_sharded_stream and "_w8_wpre_pair_w8k" in self.mlp._buffers:
+                    w_router_km = resolve_kn_weight(self.mlp, "_w7_wrouter_km")
+                    wo_w8k = resolve_kn_weight(self.self_attn, "_o_proj_w8k")
+                    if chip_sharded_stream and has_kn_weight(self.mlp, "_w8_wpre_pair_w8k"):
                         from sglang_tpu.kernels.decode_collective_bridges_w8 import (
                             get_attn_to_moe_chip_sharded_bridge_op,
                         )
@@ -5594,13 +5627,13 @@ class MuseSparkDecoderLayer(nn.Module):
                             )(
                                 stream,
                                 gated,
-                                self.self_attn._o_proj_w8k,
+                                wo_w8k,
                                 self.self_attn._o_proj_scale,
                                 pa_alpha_arg,
                                 pa_beta_arg,
                                 pre_ff_gain,
                                 _pair_weight_slice(
-                                    self.mlp._buffers["_w8_wpre_pair_w8k"],
+                                    resolve_kn_weight(self.mlp, "_w8_wpre_pair_w8k"),
                                     expected_pair_cols=int(self.mlp._buffers["_w8_spre_pair"].shape[0]),
                                 ),
                                 self.mlp._buffers["_w8_spre_pair"],
@@ -5614,7 +5647,7 @@ class MuseSparkDecoderLayer(nn.Module):
                                 bool(self.mlp.pre_expert_norm.scale_input),
                             )
                         )
-                    elif tok_sharded_stream and "_w8_wpre_pair_w8k" in self.mlp._buffers:
+                    elif tok_sharded_stream and has_kn_weight(self.mlp, "_w8_wpre_pair_w8k"):
                         from sglang_tpu.kernels.decode_collective_bridges_w8 import (
                             get_attn_to_moe_tok_sharded_bridge_op,
                         )
@@ -5625,13 +5658,13 @@ class MuseSparkDecoderLayer(nn.Module):
                             )(
                                 stream,
                                 gated,
-                                self.self_attn._o_proj_w8k,
+                                wo_w8k,
                                 self.self_attn._o_proj_scale,
                                 pa_alpha_arg,
                                 pa_beta_arg,
                                 pre_ff_gain,
                                 _pair_weight_slice(
-                                    self.mlp._buffers["_w8_wpre_pair_w8k"],
+                                    resolve_kn_weight(self.mlp, "_w8_wpre_pair_w8k"),
                                     expected_pair_cols=int(self.mlp._buffers["_w8_spre_pair"].shape[0]),
                                 ),
                                 self.mlp._buffers["_w8_spre_pair"],
@@ -5662,7 +5695,7 @@ class MuseSparkDecoderLayer(nn.Module):
                             )(
                                 stream,
                                 gated,
-                                self.self_attn._o_proj_w8k,
+                                wo_w8k,
                                 self.self_attn._o_proj_scale,
                                 pa_alpha_arg,
                                 pa_beta_arg,
@@ -5689,7 +5722,7 @@ class MuseSparkDecoderLayer(nn.Module):
                         )(
                             stream,
                             gated,
-                            self.self_attn._o_proj_w8k,
+                            wo_w8k,
                             self.self_attn._o_proj_scale,
                             pa_alpha_arg,
                             pa_beta_arg,
@@ -5724,7 +5757,7 @@ class MuseSparkDecoderLayer(nn.Module):
                         pre_ff_gain,
                         self.mlp._buffers["_w7_wpre_w8k"],
                         self.mlp._buffers["_w7_spre"],
-                        self.mlp._buffers["_w7_wrouter_km"],
+                        resolve_kn_weight(self.mlp, "_w7_wrouter_km"),
                         pre_exp_gain,
                         float(self.post_attention_layernorm.eps),
                         float(self.pre_feedforward_layernorm.eps),
@@ -5833,10 +5866,13 @@ class MuseSparkDecoderLayer(nn.Module):
                         get_moe_to_attn_chip_sharded_bridge_op,
                     )
 
+                    w_post_raw = (
+                        resolve_kn_weight(self.mlp, "_w9_wpost_pair_w8k")
+                        if has_kn_weight(self.mlp, "_w9_wpost_pair_w8k")
+                        else self.mlp._buffers["_w7_wpost_w8k"]
+                    )
                     w_post_p = _pair_weight_slice(
-                        self.mlp._buffers.get(
-                            "_w9_wpost_pair_w8k", self.mlp._buffers["_w7_wpost_w8k"]
-                        ),
+                        w_post_raw,
                         expected_pair_cols=int(self.mlp._buffers["_w9_spost_pair"].shape[0])
                         if "_w9_spost_pair" in self.mlp._buffers
                         else int(self.mlp._buffers["_w7_spost"].shape[0]),
@@ -5852,6 +5888,8 @@ class MuseSparkDecoderLayer(nn.Module):
                         next_in_gain = next_input_layernorm.gain()
                         assert next_in_gain is not None
                         next_has_rope = next_layer_attn.rotary_emb is not None
+                        wq_cs = resolve_kn_weight(next_layer_attn, "_w7_wqkv_w8k")
+                        wg_cs = resolve_kn_weight(next_layer_attn, "_w7_wgate_w8k")
                         if use_qkv_epi:
                             k_sc = float(
                                 getattr(next_layer_attn.attn, "k_scale_float", None)
@@ -5877,9 +5915,9 @@ class MuseSparkDecoderLayer(nn.Module):
                                     pf_alpha_arg,
                                     pf_beta_arg,
                                     next_in_gain,
-                                    next_layer_attn._buffers["_w7_wqkv_w8k"],
+                                    wq_cs,
                                     next_layer_attn._buffers["_w7_sqkv"],
-                                    next_layer_attn._buffers["_w7_wgate_w8k"],
+                                    wg_cs,
                                     next_layer_attn._buffers["_w7_sgate"],
                                     cos_sin_step,
                                     float(self.post_feedforward_layernorm.eps),
@@ -5900,9 +5938,9 @@ class MuseSparkDecoderLayer(nn.Module):
                                 pf_alpha_arg,
                                 pf_beta_arg,
                                 next_in_gain,
-                                next_layer_attn._buffers["_w7_wqkv_w8k"],
+                                wq_cs,
                                 next_layer_attn._buffers["_w7_sqkv"],
-                                next_layer_attn._buffers["_w7_wgate_w8k"],
+                                wg_cs,
                                 next_layer_attn._buffers["_w7_sgate"],
                                 float(self.post_feedforward_layernorm.eps),
                                 bool(self.post_feedforward_layernorm.scale_input),
@@ -5924,9 +5962,9 @@ class MuseSparkDecoderLayer(nn.Module):
                             pf_alpha_arg,
                             pf_beta_arg,
                             next_in_gain,
-                            next_layer_attn._buffers["_w7_wqkv_w8k"],
+                            wq_cs,
                             next_layer_attn._buffers["_w7_sqkv"],
-                            next_layer_attn._buffers["_w7_wgate_w8k"],
+                            wg_cs,
                             next_layer_attn._buffers["_w7_sgate"],
                             float(self.post_feedforward_layernorm.eps),
                             bool(self.post_feedforward_layernorm.scale_input),
@@ -5989,6 +6027,8 @@ class MuseSparkDecoderLayer(nn.Module):
                         next_in_gain = next_input_layernorm.gain()
                         assert next_in_gain is not None
                         next_has_rope = next_layer_attn.rotary_emb is not None
+                        wq_ts = resolve_kn_weight(next_layer_attn, "_w7_wqkv_w8k")
+                        wg_ts = resolve_kn_weight(next_layer_attn, "_w7_wgate_w8k")
                         if use_qkv_epi:
                             k_sc = float(
                                 getattr(next_layer_attn.attn, "k_scale_float", None)
@@ -6011,9 +6051,9 @@ class MuseSparkDecoderLayer(nn.Module):
                                     pf_alpha_arg,
                                     pf_beta_arg,
                                     next_in_gain,
-                                    next_layer_attn._buffers["_w7_wqkv_w8k"],
+                                    wq_ts,
                                     next_layer_attn._buffers["_w7_sqkv"],
-                                    next_layer_attn._buffers["_w7_wgate_w8k"],
+                                    wg_ts,
                                     next_layer_attn._buffers["_w7_sgate"],
                                     cos_sin_step,
                                     float(self.post_feedforward_layernorm.eps),
@@ -6034,9 +6074,9 @@ class MuseSparkDecoderLayer(nn.Module):
                                 pf_alpha_arg,
                                 pf_beta_arg,
                                 next_in_gain,
-                                next_layer_attn._buffers["_w7_wqkv_w8k"],
+                                wq_ts,
                                 next_layer_attn._buffers["_w7_sqkv"],
-                                next_layer_attn._buffers["_w7_wgate_w8k"],
+                                wg_ts,
                                 next_layer_attn._buffers["_w7_sgate"],
                                 float(self.post_feedforward_layernorm.eps),
                                 bool(self.post_feedforward_layernorm.scale_input),
@@ -6058,9 +6098,9 @@ class MuseSparkDecoderLayer(nn.Module):
                             pf_alpha_arg,
                             pf_beta_arg,
                             next_in_gain,
-                            next_layer_attn._buffers["_w7_wqkv_w8k"],
+                            wq_ts,
                             next_layer_attn._buffers["_w7_sqkv"],
-                            next_layer_attn._buffers["_w7_wgate_w8k"],
+                            wg_ts,
                             next_layer_attn._buffers["_w7_sgate"],
                             float(self.post_feedforward_layernorm.eps),
                             bool(self.post_feedforward_layernorm.scale_input),
@@ -6115,8 +6155,8 @@ class MuseSparkDecoderLayer(nn.Module):
                     )
                     next_in_gain = next_input_layernorm.gain()
                     assert next_in_gain is not None
-                    wq_next = next_layer_attn._buffers["_w7_wqkv_w8k"]
-                    wg_next = next_layer_attn._buffers["_w7_wgate_w8k"]
+                    wq_next = resolve_kn_weight(next_layer_attn, "_w7_wqkv_w8k")
+                    wg_next = resolve_kn_weight(next_layer_attn, "_w7_wgate_w8k")
                     if use_qkv_epi:
                         from sglang_tpu.kernels.decode_collective_bridges_w8 import (
                             get_moe_to_attn_qkv_epi_bridge_op,
@@ -7051,10 +7091,10 @@ class MuseSparkTextModel(nn.Module):
             lyr.self_attn._o_proj_scale is None
             or pre_s_key not in mlp._buffers
             or post_s_key not in mlp._buffers
-            or pre_w_key not in mlp._buffers
-            or post_w_key not in mlp._buffers
-            or "_w7_wqkv_w8k" not in next_attn._buffers
-            or "_w7_wgate_w8k" not in next_attn._buffers
+            or not has_kn_weight(mlp, pre_w_key)
+            or not has_kn_weight(mlp, post_w_key)
+            or not has_kn_weight(next_attn, "_w7_wqkv_w8k")
+            or not has_kn_weight(next_attn, "_w7_wgate_w8k")
             or "_w7_sqkv" not in next_attn._buffers
             or "_w7_sgate" not in next_attn._buffers
         ):
@@ -7072,8 +7112,8 @@ class MuseSparkTextModel(nn.Module):
             step_c_vecs_f32_layout,
         )
 
-        raw_pre_cols = int(mlp._buffers[pre_w_key].shape[1])
-        raw_post_cols = int(mlp._buffers[post_w_key].shape[1])
+        raw_pre_cols = int(resolve_kn_weight(mlp, pre_w_key).shape[1])
+        raw_post_cols = int(resolve_kn_weight(mlp, post_w_key).shape[1])
         pre_cols = (
             raw_pre_cols // 2
             if ((not replicated) and raw_pre_cols == 4096)
@@ -7087,8 +7127,8 @@ class MuseSparkTextModel(nn.Module):
         layout = step_c_vecs_f32_layout(
             pre_cols=pre_cols,
             post_cols=post_cols,
-            qkv_cols=int(next_attn._buffers["_w7_wqkv_w8k"].shape[1]),
-            gate_cols=int(next_attn._buffers["_w7_wgate_w8k"].shape[1]),
+            qkv_cols=int(resolve_kn_weight(next_attn, "_w7_wqkv_w8k").shape[1]),
+            gate_cols=int(resolve_kn_weight(next_attn, "_w7_wgate_w8k").shape[1]),
         )
         parts = (
             lyr.self_attn._o_proj_scale,
@@ -7311,14 +7351,14 @@ class MuseSparkTextModel(nn.Module):
         if (
             vecs_key not in lyr_a._buffers
             or vecs_key not in lyr_b._buffers
-            or w_pre_key not in mlp_a._buffers
-            or w_pre_key not in mlp_b._buffers
-            or w_post_key not in mlp_a._buffers
-            or w_post_key not in mlp_b._buffers
-            or "_w7_wqkv_w8k" not in next_attn_a._buffers
-            or "_w7_wgate_w8k" not in next_attn_a._buffers
-            or "_w7_wqkv_w8k" not in next_attn_b._buffers
-            or "_w7_wgate_w8k" not in next_attn_b._buffers
+            or not has_kn_weight(mlp_a, w_pre_key)
+            or not has_kn_weight(mlp_b, w_pre_key)
+            or not has_kn_weight(mlp_a, w_post_key)
+            or not has_kn_weight(mlp_b, w_post_key)
+            or not has_kn_weight(next_attn_a, "_w7_wqkv_w8k")
+            or not has_kn_weight(next_attn_a, "_w7_wgate_w8k")
+            or not has_kn_weight(next_attn_b, "_w7_wqkv_w8k")
+            or not has_kn_weight(next_attn_b, "_w7_wgate_w8k")
         ):
             return None
 
@@ -7347,8 +7387,8 @@ class MuseSparkTextModel(nn.Module):
         if scalar_cfg is None:
             return None
 
-        w_rtr_a = mlp_a._buffers["_w7_wrouter_km"]
-        w_rtr_b = mlp_b._buffers["_w7_wrouter_km"]
+        w_rtr_a = resolve_kn_weight(mlp_a, "_w7_wrouter_km")
+        w_rtr_b = resolve_kn_weight(mlp_b, "_w7_wrouter_km")
         bf16_router = w_rtr_a.dtype == torch.bfloat16
         num_rep = int(mlp_a.__dict__.get("_fused_decode_num_replicas", 0))
         has_spec = bool(mlp_a.__dict__.get("_fused_decode_has_spec_slot", False))
@@ -7390,34 +7430,34 @@ class MuseSparkTextModel(nn.Module):
             and tp in (8, 16)
             and (n_tok >= 256 if tp == 16 else n_tok == 256)
             and ((n_tok // (tp // 2)) % 16 == 0)
-            and getattr(lyr_a.self_attn, "_w9_wo_tp2_w8k", None) is not None
-            and getattr(lyr_b.self_attn, "_w9_wo_tp2_w8k", None) is not None
+            and has_kn_weight(lyr_a.self_attn, "_w9_wo_tp2_w8k")
+            and has_kn_weight(lyr_b.self_attn, "_w9_wo_tp2_w8k")
         )
 
         def _lay_tensors(lyr_obj, mlp_obj, next_attn_obj, ctx_obj):
             ex = mlp_obj.experts
-            has_sh = "_decode_fp4_w1" in mlp_obj._buffers
-            w1_t = mlp_obj._buffers["_decode_fp4_w1"] if has_sh else ex.w13_weight
-            s1_t = mlp_obj._buffers["_decode_fp4_s1"] if has_sh else ex.w13_weight_scale
-            w2_t = mlp_obj._buffers["_decode_fp4_w2"] if has_sh else ex.w2_weight
-            s2_t = mlp_obj._buffers["_decode_fp4_s2"] if has_sh else ex.w2_weight_scale
+            has_sh = has_kn_weight(mlp_obj, "_decode_fp4_w1")
+            w1_t = resolve_kn_weight(mlp_obj, "_decode_fp4_w1") if has_sh else resolve_kn_weight(ex, "w13_weight")
+            s1_t = resolve_kn_weight(mlp_obj, "_decode_fp4_s1") if has_sh else resolve_kn_weight(ex, "w13_weight_scale")
+            w2_t = resolve_kn_weight(mlp_obj, "_decode_fp4_w2") if has_sh else resolve_kn_weight(ex, "w2_weight")
+            s2_t = resolve_kn_weight(mlp_obj, "_decode_fp4_s2") if has_sh else resolve_kn_weight(ex, "w2_weight_scale")
             wo_t = (
-                lyr_obj.self_attn._w9_wo_tp2_w8k
+                resolve_kn_weight(lyr_obj.self_attn, "_w9_wo_tp2_w8k")
                 if use_tp2_wo
-                else lyr_obj.self_attn._o_proj_w8k
+                else resolve_kn_weight(lyr_obj.self_attn, "_o_proj_w8k")
             )
             return (
                 wo_t,
-                mlp_obj._buffers[w_pre_key],
-                mlp_obj._buffers["_w7_wrouter_km"],
+                resolve_kn_weight(mlp_obj, w_pre_key),
+                resolve_kn_weight(mlp_obj, "_w7_wrouter_km"),
                 mlp_obj._bias_2d(),
                 w1_t,
                 s1_t,
                 w2_t,
                 s2_t,
-                mlp_obj._buffers[w_post_key],
-                next_attn_obj._buffers["_w7_wqkv_w8k"],
-                next_attn_obj._buffers["_w7_wgate_w8k"],
+                resolve_kn_weight(mlp_obj, w_post_key),
+                resolve_kn_weight(next_attn_obj, "_w7_wqkv_w8k"),
+                resolve_kn_weight(next_attn_obj, "_w7_wgate_w8k"),
                 lyr_obj._buffers[vecs_key],
                 ctx_obj["kv_cache"],
             )
@@ -7431,18 +7471,18 @@ class MuseSparkTextModel(nn.Module):
             return None
         if num_rep > 0:
             rep_a_t = (
-                mlp_a._fused_decode_rep_w1,
-                mlp_a._fused_decode_rep_s1,
-                mlp_a._fused_decode_rep_w2,
-                mlp_a._fused_decode_rep_s2,
-                mlp_a._fused_decode_replica_meta,
+                resolve_kn_weight(mlp_a, "_fused_decode_rep_w1"),
+                resolve_kn_weight(mlp_a, "_fused_decode_rep_s1"),
+                resolve_kn_weight(mlp_a, "_fused_decode_rep_w2"),
+                resolve_kn_weight(mlp_a, "_fused_decode_rep_s2"),
+                resolve_kn_weight(mlp_a, "_fused_decode_replica_meta"),
             )
             rep_b_t = (
-                mlp_b._fused_decode_rep_w1,
-                mlp_b._fused_decode_rep_s1,
-                mlp_b._fused_decode_rep_w2,
-                mlp_b._fused_decode_rep_s2,
-                mlp_b._fused_decode_replica_meta,
+                resolve_kn_weight(mlp_b, "_fused_decode_rep_w1"),
+                resolve_kn_weight(mlp_b, "_fused_decode_rep_s1"),
+                resolve_kn_weight(mlp_b, "_fused_decode_rep_w2"),
+                resolve_kn_weight(mlp_b, "_fused_decode_rep_s2"),
+                resolve_kn_weight(mlp_b, "_fused_decode_replica_meta"),
             )
             if any(
                 ta is None or tb is None or ta.shape != tb.shape or ta.dtype != tb.dtype
@@ -7507,7 +7547,10 @@ class MuseSparkTextModel(nn.Module):
         pg_b_tail = (ctx_b["page_indices"],) if has_pg_b else ()
         dist_b_tail = (ctx_b["distribution"],) if has_dist_b else ()
         spec_tail = (
-            (mlp_a._fused_decode_spec_slot, mlp_b._fused_decode_spec_slot)
+            (
+                resolve_kn_weight(mlp_a, "_fused_decode_spec_slot"),
+                resolve_kn_weight(mlp_b, "_fused_decode_spec_slot"),
+            )
             if has_spec
             else ()
         )
@@ -7591,7 +7634,18 @@ class MuseSparkTextModel(nn.Module):
 
             sargs = get_global_server_args()
             if sargs is not None and getattr(sargs, "disaggregation_mode", "null") != "null":
-                return None
+                disagg_backend = str(
+                    getattr(sargs, "disaggregation_transfer_backend", "") or ""
+                ).lower()
+                pp_ws = int(getattr(self.pp_group, "world_size", 1))
+                raiden_pipe_flag = getattr(
+                    tpu_envs, "SGLANG_RAIDEN_PIPELINE_TRANSFER", None
+                )
+                raiden_pipe_on = bool(
+                    raiden_pipe_flag is not None and raiden_pipe_flag.get()
+                )
+                if disagg_backend != "raiden" or pp_ws > 1 or raiden_pipe_on:
+                    return None
         except Exception:
             pass
 
@@ -7633,6 +7687,14 @@ class MuseSparkTextModel(nn.Module):
 
         backend = _resolve_decode_attn_backend(forward_batch)
         pool = getattr(backend, "token_to_kv_pool", None) if backend is not None else None
+        def _pool_kv_bundle(p_obj):
+            flat = getattr(p_obj, "kv_layer_flat", None)
+            if flat is not None:
+                return flat.reshape(
+                    int(p_obj.layer_num), int(p_obj.num_blocks), *flat.shape[1:]
+                )
+            return p_obj.kv_layer_bundle
+
         if isinstance(pool, SWAKVPool):
             swa_pool = pool.swa_kv_pool
             ful_pool = pool.full_kv_pool
@@ -7641,13 +7703,13 @@ class MuseSparkTextModel(nn.Module):
                 and isinstance(ful_pool, TpuLayerMajorMHATokenToKVPool)
             ):
                 return None
-            kv_swa_bundle = swa_pool.kv_layer_bundle
-            kv_full_bundle = ful_pool.kv_layer_bundle
+            kv_swa_bundle = _pool_kv_bundle(swa_pool)
+            kv_full_bundle = _pool_kv_bundle(ful_pool)
             swa_start = int(swa_pool.start_layer)
             ful_start = int(ful_pool.start_layer)
         elif isinstance(pool, TpuLayerMajorMHATokenToKVPool):
             swa_pool = ful_pool = pool
-            kv_swa_bundle = kv_full_bundle = pool.kv_layer_bundle
+            kv_swa_bundle = kv_full_bundle = _pool_kv_bundle(pool)
             swa_start = ful_start = int(pool.start_layer)
         else:
             return None
@@ -7742,7 +7804,13 @@ class MuseSparkTextModel(nn.Module):
 
         k_sum_bundle = None
         if ful_ctx0 is not None and ful_ctx0.get("k_summary") is not None:
-            k_sum_bundle = getattr(ful_pool, "quest_k_summary_bundle", None)
+            ks_flat = getattr(ful_pool, "quest_k_summary_flat", None)
+            if ks_flat is not None:
+                k_sum_bundle = ks_flat.reshape(
+                    int(ful_pool.layer_num), int(ful_pool.num_blocks), *ks_flat.shape[1:]
+                )
+            else:
+                k_sum_bundle = getattr(ful_pool, "quest_k_summary_bundle", None)
             if k_sum_bundle is None:
                 return None
 
@@ -9457,7 +9525,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
                     lyr = self.model.layers[layer_idx]
                     mlp = lyr.mlp
                     has_super_w = (
-                        "_w8_wpre_pair_w8k" in mlp._buffers
+                        has_kn_weight(mlp, "_w8_wpre_pair_w8k")
                         if (eff_b1_moe_b2_super and all_chip_sh_ready)
                         else "_w7_wpre_w8k" in mlp._buffers
                     )
@@ -9465,7 +9533,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
                         mlp.__dict__.get("_fused_decode_mode", "") == "sparse"
                         and mlp.__dict__.get("_fused_decode_op") is not None
                         and has_super_w
-                        and "_w7_wrouter_km" in mlp._buffers
+                        and has_kn_weight(mlp, "_w7_wrouter_km")
                     ):
                         b1_moe_b2_layer_flags[idx_off] = True
                         if bool(mlp.__dict__.get("_fused_decode_has_free_params", False)):
@@ -9475,7 +9543,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
                                 int(mlp.__dict__.get("_fused_decode_num_replicas", 0)),
                                 bool(mlp.__dict__.get("_fused_decode_has_spec_slot", False)),
                                 str(mlp.__dict__.get("_fused_decode_replica_cost_mode", "tiles")),
-                                mlp._buffers["_w7_wrouter_km"].dtype == torch.bfloat16,
+                                resolve_kn_weight(mlp, "_w7_wrouter_km").dtype == torch.bfloat16,
                             )
                         )
                         rope_vars.add(lyr.self_attn.rotary_emb is not None)
@@ -9961,6 +10029,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
         fuse_l61_pw,
         quest_pw_ok: bool,
         q_top_k_pw: int,
+        _force_host_bounce: Optional[bool] = None,
     ) -> tuple[Optional[dict], list[tuple]]:
         """Stack contiguous K=N weight families zero-copy (freeing old buffers) and build prewarm configs."""
         kn_flag = getattr(tpu_envs, "SGLANG_TPU_MUSE_DECODE_STEP_C_KN", None)
@@ -9970,6 +10039,12 @@ class MuseSparkForConditionalGeneration(nn.Module):
             or not step_c_cfgs
             or not (eff_b1_moe_b2_super and all_chip_sh_ready)
             or self.model._capture_slots_by_layer
+        ):
+            return None, []
+        pk = getattr(self.model, "prefill_kernels", None)
+        if pk is not None and (
+            bool(getattr(pk, "eplb_calib_active", False))
+            or getattr(pk, "eplb_controller", None) is not None
         ):
             return None, []
         use_l61 = (
@@ -10028,7 +10103,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
             ful_rope, rm_ful = False, rm_swa
 
         mlp0 = kn_layers[0].mlp
-        bf16_router = mlp0._buffers["_w7_wrouter_km"].dtype == torch.bfloat16
+        bf16_router = resolve_kn_weight(mlp0, "_w7_wrouter_km").dtype == torch.bfloat16
         num_rep = int(mlp0.__dict__.get("_fused_decode_num_replicas", 0))
         has_spec = bool(mlp0.__dict__.get("_fused_decode_has_spec_slot", False))
         cost_mode = str(mlp0.__dict__.get("_fused_decode_replica_cost_mode", "tiles"))
@@ -10036,7 +10111,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
         for lyr in kn_layers:
             m = lyr.mlp
             if (
-                (m._buffers["_w7_wrouter_km"].dtype == torch.bfloat16) != bf16_router
+                (resolve_kn_weight(m, "_w7_wrouter_km").dtype == torch.bfloat16) != bf16_router
                 or int(m.__dict__.get("_fused_decode_num_replicas", 0)) != num_rep
                 or bool(m.__dict__.get("_fused_decode_has_spec_slot", False)) != has_spec
                 or str(m.__dict__.get("_fused_decode_replica_cost_mode", "tiles")) != cost_mode
@@ -10044,96 +10119,231 @@ class MuseSparkForConditionalGeneration(nn.Module):
             ):
                 return None, []
 
-        def _stack_buf(items: list[tuple], *, sync_after: bool = False) -> Optional[torch.Tensor]:
-            if not items or any(t is None for _, _, t in items):
+        def _stack_buf(
+            stack_name: str,
+            items: list[tuple],
+            *,
+            sync_after: bool = False,
+            host_bounce: Optional[bool] = None,
+        ) -> Optional[torch.Tensor]:
+            if not items or any(t is None for _, _, t, _ in items):
                 return None
             t0 = items[0][2]
-            if any(t.shape != t0.shape or t.dtype != t0.dtype for _, _, t in items):
+            if any(t.shape != t0.shape or t.dtype != t0.dtype for _, _, t, _ in items):
                 return None
-            stacked = torch.stack([t for _, _, t in items], dim=0).contiguous()
-            for idx, (owner, key, old_t) in enumerate(items):
-                if isinstance(owner, dict):
-                    owner[key] = stacked[idx]
-                    _free_replaced_storage(old_t, stacked[idx])
-                else:
-                    param = getattr(owner, key)
+            t0_shape = tuple(t0.shape)
+            t0_dtype = t0.dtype
+            dev = t0.device
+            total_bytes = len(items) * int(t0.numel()) * int(t0.element_size())
+            del t0
+            eff_bounce = _force_host_bounce if host_bounce is None else host_bounce
+            fp4_x2_dt = getattr(torch, "float4_e2m1fn_x2", None)
+            is_fp4_x2 = fp4_x2_dt is not None and t0_dtype == fp4_x2_dt
+            use_bounce = (
+                bool(eff_bounce)
+                if eff_bounce is not None
+                else (dev.type == "tpu" and (total_bytes >= 1024**3 or is_fp4_x2))
+            )
+            stack_attr = f"_w76_kn_{stack_name}"
+
+            def _clear_item(
+                idx: int,
+                owner_mod,
+                key: str,
+                old_t: torch.Tensor,
+                is_param: bool,
+                keep_ref: Optional[torch.Tensor],
+            ) -> None:
+                owner_mod.__dict__.setdefault("_w76_kn_slices", {})[key] = (
+                    self.model,
+                    stack_attr,
+                    idx,
+                )
+                if is_param:
+                    param = getattr(owner_mod, key)
                     old_data = param.data
-                    param.data = stacked[idx]
-                    _free_replaced_storage(old_data, stacked[idx])
+                    stub = torch.empty(0, dtype=old_data.dtype, device=old_data.device)
+                    param.data = stub
+                    _free_replaced_storage(old_data, stub)
+                else:
+                    pk_attr = (
+                        "wpool"
+                        if key == "_w8_wpre_pair_w8k"
+                        else ("wunpool" if key == "_w9_wpost_pair_w8k" else None)
+                    )
+                    if (
+                        pk_attr is not None
+                        and pk is not None
+                        and hasattr(pk, "weights")
+                        and int(pk.start) <= (kn_start + idx) < int(pk.end)
+                    ):
+                        pk_w = pk.weights[(kn_start + idx) - int(pk.start)]
+                        pk_buf = getattr(pk_w, "_buffers", {}).get(pk_attr)
+                        if isinstance(pk_buf, torch.Tensor):
+                            old_ptr = int(old_t.untyped_storage().data_ptr())
+                            if pk_buf is old_t or (
+                                old_ptr != 0
+                                and old_ptr == int(pk_buf.untyped_storage().data_ptr())
+                            ):
+                                pk_w.__dict__.setdefault("_w76_kn_slices", {})[pk_attr] = (
+                                    self.model,
+                                    stack_attr,
+                                    idx,
+                                )
+                                pk_w._buffers[pk_attr] = None
+                    owner_mod._buffers[key] = None
+                    _free_replaced_storage(
+                        old_t,
+                        keep_ref
+                        if keep_ref is not None
+                        else torch.empty(0, dtype=old_t.dtype, device=old_t.device),
+                    )
+
+            if use_bounce:
+                # Zero-peak-HBM host bounce (#13409/#13410): copy each layer's weight to CPU
+                # and free its device storage before uploading the contiguous offset-0 stack.
+                # Stagger across up to 4 waves on multi-rank hosts to cap host RAM peak.
+                dist_on = (
+                    torch.distributed.is_available()
+                    and torch.distributed.is_initialized()
+                )
+                my_rank = torch.distributed.get_rank() if dist_on else 0
+                world_sz = torch.distributed.get_world_size() if dist_on else 1
+                n_waves = 4 if world_sz >= 8 else (2 if world_sz >= 4 else 1)
+                stacked: Optional[torch.Tensor] = None
+                for wave in range(n_waves):
+                    if not dist_on or (my_rank % n_waves) == wave:
+                        host_buf = torch.empty(
+                            (len(items), *t0_shape), dtype=t0_dtype, device="cpu"
+                        )
+                        for idx in range(len(items)):
+                            owner_mod, key, old_t, is_param = items[idx]
+                            host_buf[idx].copy_(old_t.detach().cpu())
+                            items[idx] = None
+                            _clear_item(idx, owner_mod, key, old_t, is_param, None)
+                            del old_t
+                        items.clear()
+                        if dev.type == "tpu":
+                            torch.accelerator.synchronize()
+                        stacked = host_buf.to(dev)
+                        del host_buf
+                        if dev.type == "tpu":
+                            torch.accelerator.synchronize()
+                    if dist_on and n_waves > 1:
+                        torch.distributed.barrier()
+                assert stacked is not None
+                self.model.register_buffer(stack_attr, stacked, persistent=False)
+                return stacked
+
+            if is_fp4_x2:
+                from sglang_tpu.fp4_moe import _materialize_packed_fp4
+
+                u8_stacked = torch.stack(
+                    [t.view(torch.uint8) for _, _, t, _ in items], dim=0
+                ).contiguous()
+                stacked = _materialize_packed_fp4(u8_stacked)
+                _free_replaced_storage(u8_stacked, stacked)
+                del u8_stacked
+            else:
+                stacked = torch.stack([t for _, _, t, _ in items], dim=0).contiguous()
+            self.model.register_buffer(stack_attr, stacked, persistent=False)
+            for idx, (owner_mod, key, old_t, is_param) in enumerate(items):
+                _clear_item(idx, owner_mod, key, old_t, is_param, stacked)
+            items.clear()
             if sync_after and stacked.device.type == "tpu":
                 torch.accelerator.synchronize()
             return stacked
 
-        wo_items = [(l.self_attn._buffers, "_o_proj_w8k", l.self_attn._buffers.get("_o_proj_w8k")) for l in kn_layers]
-        wpre_items = [(l.mlp._buffers, "_w8_wpre_pair_w8k", l.mlp._buffers.get("_w8_wpre_pair_w8k")) for l in kn_layers]
-        wrtr_items = [(l.mlp._buffers, "_w7_wrouter_km", l.mlp._buffers.get("_w7_wrouter_km")) for l in kn_layers]
-        has_shadow = "_decode_fp4_w1" in mlp0._buffers
+        wo_items = [(l.self_attn, "_o_proj_w8k", resolve_kn_weight(l.self_attn, "_o_proj_w8k"), False) for l in kn_layers]
+        wpre_items = [(l.mlp, "_w8_wpre_pair_w8k", resolve_kn_weight(l.mlp, "_w8_wpre_pair_w8k"), False) for l in kn_layers]
+        wrtr_items = [(l.mlp, "_w7_wrouter_km", resolve_kn_weight(l.mlp, "_w7_wrouter_km"), False) for l in kn_layers]
+        has_shadow = has_kn_weight(mlp0, "_decode_fp4_w1")
         w1_items = [
-            (l.mlp._buffers, "_decode_fp4_w1", l.mlp._buffers.get("_decode_fp4_w1"))
+            (l.mlp, "_decode_fp4_w1", resolve_kn_weight(l.mlp, "_decode_fp4_w1"), False)
             if has_shadow
-            else (l.mlp.experts, "w13_weight", l.mlp.experts.w13_weight)
+            else (l.mlp.experts, "w13_weight", resolve_kn_weight(l.mlp.experts, "w13_weight"), True)
             for l in kn_layers
         ]
         s1_items = [
-            (l.mlp._buffers, "_decode_fp4_s1", l.mlp._buffers.get("_decode_fp4_s1"))
+            (l.mlp, "_decode_fp4_s1", resolve_kn_weight(l.mlp, "_decode_fp4_s1"), False)
             if has_shadow
-            else (l.mlp.experts, "w13_weight_scale", l.mlp.experts.w13_weight_scale)
+            else (l.mlp.experts, "w13_weight_scale", resolve_kn_weight(l.mlp.experts, "w13_weight_scale"), True)
             for l in kn_layers
         ]
         w2_items = [
-            (l.mlp._buffers, "_decode_fp4_w2", l.mlp._buffers.get("_decode_fp4_w2"))
+            (l.mlp, "_decode_fp4_w2", resolve_kn_weight(l.mlp, "_decode_fp4_w2"), False)
             if has_shadow
-            else (l.mlp.experts, "w2_weight", l.mlp.experts.w2_weight)
+            else (l.mlp.experts, "w2_weight", resolve_kn_weight(l.mlp.experts, "w2_weight"), True)
             for l in kn_layers
         ]
         s2_items = [
-            (l.mlp._buffers, "_decode_fp4_s2", l.mlp._buffers.get("_decode_fp4_s2"))
+            (l.mlp, "_decode_fp4_s2", resolve_kn_weight(l.mlp, "_decode_fp4_s2"), False)
             if has_shadow
-            else (l.mlp.experts, "w2_weight_scale", l.mlp.experts.w2_weight_scale)
+            else (l.mlp.experts, "w2_weight_scale", resolve_kn_weight(l.mlp.experts, "w2_weight_scale"), True)
             for l in kn_layers
         ]
-        wpost_items = [(l.mlp._buffers, "_w9_wpost_pair_w8k", l.mlp._buffers.get("_w9_wpost_pair_w8k")) for l in kn_layers]
-        wqkv_items = [(na._buffers, "_w7_wqkv_w8k", na._buffers.get("_w7_wqkv_w8k")) for na in next_attns]
-        wgate_items = [(na._buffers, "_w7_wgate_w8k", na._buffers.get("_w7_wgate_w8k")) for na in next_attns]
+        wpost_items = [(l.mlp, "_w9_wpost_pair_w8k", resolve_kn_weight(l.mlp, "_w9_wpost_pair_w8k"), False) for l in kn_layers]
+        wqkv_items = [(na, "_w7_wqkv_w8k", resolve_kn_weight(na, "_w7_wqkv_w8k"), False) for na in next_attns]
+        wgate_items = [(na, "_w7_wgate_w8k", resolve_kn_weight(na, "_w7_wgate_w8k"), False) for na in next_attns]
+        rep_groups = (
+            [
+                ("rep_w1", [(l.mlp, "_fused_decode_rep_w1", resolve_kn_weight(l.mlp, "_fused_decode_rep_w1"), False) for l in kn_layers], True),
+                ("rep_s1", [(l.mlp, "_fused_decode_rep_s1", resolve_kn_weight(l.mlp, "_fused_decode_rep_s1"), False) for l in kn_layers], False),
+                ("rep_w2", [(l.mlp, "_fused_decode_rep_w2", resolve_kn_weight(l.mlp, "_fused_decode_rep_w2"), False) for l in kn_layers], True),
+                ("rep_s2", [(l.mlp, "_fused_decode_rep_s2", resolve_kn_weight(l.mlp, "_fused_decode_rep_s2"), False) for l in kn_layers], False),
+                ("rep_meta", [(l.mlp, "_fused_decode_replica_meta", resolve_kn_weight(l.mlp, "_fused_decode_replica_meta"), False) for l in kn_layers], False),
+            ]
+            if num_rep > 0
+            else []
+        )
+        spec_items = (
+            [(l.mlp, "_fused_decode_spec_slot", resolve_kn_weight(l.mlp, "_fused_decode_spec_slot"), False) for l in kn_layers]
+            if has_spec
+            else []
+        )
 
-        # Validate shapes/dtypes upfront before mutating any storage.
-        for grp in (wo_items, wpre_items, wrtr_items, w1_items, s1_items, w2_items, s2_items, wpost_items, wqkv_items, wgate_items):
-            if any(t is None for _, _, t in grp):
+        # Validate shapes/dtypes upfront across all required groups before mutating any storage.
+        required_groups = [
+            wo_items, wpre_items, wrtr_items, w1_items, s1_items, w2_items, s2_items,
+            wpost_items, wqkv_items, wgate_items,
+            *(grp for _, grp, _ in rep_groups),
+            *([spec_items] if has_spec else []),
+        ]
+        for grp in required_groups:
+            if any(t is None for _, _, t, _ in grp):
                 return None, []
             t0 = grp[0][2]
-            if any(t.shape != t0.shape or t.dtype != t0.dtype for _, _, t in grp):
+            if any(t.shape != t0.shape or t.dtype != t0.dtype for _, _, t, _ in grp):
                 return None, []
 
-        w1_stack = _stack_buf(w1_items, sync_after=True)
-        w2_stack = _stack_buf(w2_items, sync_after=True)
-        s1_stack = _stack_buf(s1_items)
-        s2_stack = _stack_buf(s2_items)
-        wo_stack = _stack_buf(wo_items)
-        w_pre_stack = _stack_buf(wpre_items)
-        w_rtr_stack = _stack_buf(wrtr_items)
-        w_post_stack = _stack_buf(wpost_items)
-        w_qkv_stack = _stack_buf(wqkv_items)
-        w_gate_stack = _stack_buf(wgate_items)
+        w1_stack = _stack_buf("w1_stack", w1_items, sync_after=True)
+        w2_stack = _stack_buf("w2_stack", w2_items, sync_after=True)
+        s1_stack = _stack_buf("s1_stack", s1_items)
+        s2_stack = _stack_buf("s2_stack", s2_items)
+        wo_stack = _stack_buf("wo_stack", wo_items)
+        w_pre_stack = _stack_buf("w_pre_stack", wpre_items)
+        w_rtr_stack = _stack_buf("w_rtr_stack", wrtr_items)
+        w_post_stack = _stack_buf("w_post_stack", wpost_items)
+        w_qkv_stack = _stack_buf("w_qkv_stack", wqkv_items)
+        w_gate_stack = _stack_buf("w_gate_stack", wgate_items)
 
-        wo_tp2_items = [(l.self_attn._buffers, "_w9_wo_tp2_w8k", l.self_attn._buffers.get("_w9_wo_tp2_w8k")) for l in kn_layers]
-        wo_tp2_stack = _stack_buf(wo_tp2_items) if all(t is not None for _, _, t in wo_tp2_items) else None
+        wo_tp2_items = [(l.self_attn, "_w9_wo_tp2_w8k", resolve_kn_weight(l.self_attn, "_w9_wo_tp2_w8k"), False) for l in kn_layers]
+        wo_tp2_stack = (
+            _stack_buf("wo_tp2_stack", wo_tp2_items)
+            if all(t is not None for _, _, t, _ in wo_tp2_items)
+            else None
+        )
 
         rep_tail: tuple[torch.Tensor, ...] = ()
         if num_rep > 0:
-            rw1 = _stack_buf([(l.mlp._buffers, "_fused_decode_rep_w1", l.mlp._buffers.get("_fused_decode_rep_w1")) for l in kn_layers], sync_after=True)
-            rs1 = _stack_buf([(l.mlp._buffers, "_fused_decode_rep_s1", l.mlp._buffers.get("_fused_decode_rep_s1")) for l in kn_layers])
-            rw2 = _stack_buf([(l.mlp._buffers, "_fused_decode_rep_w2", l.mlp._buffers.get("_fused_decode_rep_w2")) for l in kn_layers], sync_after=True)
-            rs2 = _stack_buf([(l.mlp._buffers, "_fused_decode_rep_s2", l.mlp._buffers.get("_fused_decode_rep_s2")) for l in kn_layers])
-            rmeta = _stack_buf([(l.mlp._buffers, "_fused_decode_replica_meta", l.mlp._buffers.get("_fused_decode_replica_meta")) for l in kn_layers])
-            if any(x is None for x in (rw1, rs1, rw2, rs2, rmeta)):
-                return None, []
-            rep_tail = (rw1, rs1, rw2, rs2, rmeta)
+            rep_tail = tuple(
+                _stack_buf(nm, grp, sync_after=do_sync)
+                for nm, grp, do_sync in rep_groups
+            )
 
-        spec_slot_stack = None
-        if has_spec:
-            spec_slot_stack = _stack_buf([(l.mlp._buffers, "_fused_decode_spec_slot", l.mlp._buffers.get("_fused_decode_spec_slot")) for l in kn_layers])
-            if spec_slot_stack is None:
-                return None, []
+        spec_slot_stack = (
+            _stack_buf("spec_slot_stack", spec_items) if has_spec else None
+        )
 
         v0 = kn_layers[0]._buffers["_w9_step_c_vecs_f32_chip"]
         vc_cols = int(v0.reshape(-1).shape[0])

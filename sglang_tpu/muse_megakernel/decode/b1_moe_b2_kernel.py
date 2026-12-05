@@ -1351,6 +1351,13 @@ def _b1_moe_b2_chip_sharded_impl(
             batch_size=rows,
             scale_block=scale_block,
             return_sharded=sharded_moe_in,
+            return_chip_pair=(
+                (not sharded_moe_in)
+                and (r_pair == 8)
+                and (rows_per_rank == 4)
+                and use_3d_x
+                and (not interpret_mode)
+            ),
             ep_axis_name=ep_axis_name,
             cfg=cfg,
             x_is_3d=use_3d_x,
@@ -1820,6 +1827,8 @@ def _b1_moe_b2_chip_sharded_impl(
                 )
         if sharded_moe_in:
             moe_dst_vmem = moe_sh_vmem
+        elif (r_pair == 8) and (rows_per_rank == 4) and use_3d_x and (not interpret_mode):
+            moe_dst_vmem = mate_recv.at[pl.ds(0, r_pair), :]
         elif use_3d_x:
             moe_dst_vmem = moe_rep_vmem if interpret_mode else next_in_vmem.at[:, pl.ds(0, 4096)]
         else:
@@ -2704,6 +2713,8 @@ def _b1_moe_b2_chip_sharded_impl(
 
     if sharded_moe_in:
         moe_dst_vmem = moe_sh_vmem
+    elif (r_pair == 8) and (rows_per_rank == 4) and use_3d_x and (not interpret_mode):
+        moe_dst_vmem = mate_recv.at[pl.ds(0, r_pair), :]
     elif use_3d_x:
         moe_dst_vmem = (
             moe_rep_vmem if (interpret_mode or scoped_2s_l2) else next_in_vmem.at[:, pl.ds(0, 4096)]

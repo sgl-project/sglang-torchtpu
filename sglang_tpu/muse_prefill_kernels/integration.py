@@ -34,6 +34,7 @@ import torch
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.fp8_moe import resolve_kn_weight
 
 logger = logging.getLogger(__name__)
 
@@ -4559,18 +4560,18 @@ class MusePrefillKernels(torch.nn.Module):
                 layer.pre_feedforward_layernorm.weight,
                 weights.wrouter,
                 b1_bias_arg,
-                weights.wpool,
+                resolve_kn_weight(weights, "wpool"),
                 b2_wpsc_arg,
                 moe.pre_expert_norm.weight,
-                experts.w13_weight,
-                experts.w2_weight,
-                experts.w13_weight_scale,
-                experts.w2_weight_scale,
+                resolve_kn_weight(experts, "w13_weight"),
+                resolve_kn_weight(experts, "w2_weight"),
+                resolve_kn_weight(experts, "w13_weight_scale"),
+                resolve_kn_weight(experts, "w2_weight_scale"),
                 moe.post_expert_norm.weight,
                 self.ep_tp2_group_offset
                 if self.ep_tp2_mode
                 else experts._tpu_fused_rs_group_offset,
-                weights.wunpool,
+                resolve_kn_weight(weights, "wunpool"),
                 weights.wunpool_scale,
                 layer.post_feedforward_layernorm.weight,
                 layer.post_feedforward_residual_gate.alpha,
@@ -5146,18 +5147,18 @@ class MusePrefillKernels(torch.nn.Module):
             layer.pre_feedforward_layernorm.weight,
             weights.wrouter,
             b1_bias_arg,
-            weights.wpool,
+            resolve_kn_weight(weights, "wpool"),
             b2_wpsc_arg,
             moe.pre_expert_norm.weight,
-            experts.w13_weight,
-            experts.w2_weight,
-            experts.w13_weight_scale,
-            experts.w2_weight_scale,
+            resolve_kn_weight(experts, "w13_weight"),
+            resolve_kn_weight(experts, "w2_weight"),
+            resolve_kn_weight(experts, "w13_weight_scale"),
+            resolve_kn_weight(experts, "w2_weight_scale"),
             moe.post_expert_norm.weight,
             self.ep_tp2_group_offset
             if self.ep_tp2_mode
             else experts._tpu_fused_rs_group_offset,
-            weights.wunpool,
+            resolve_kn_weight(weights, "wunpool"),
             weights.wunpool_scale,
             layer.post_feedforward_layernorm.weight,
             layer.post_feedforward_residual_gate.alpha,

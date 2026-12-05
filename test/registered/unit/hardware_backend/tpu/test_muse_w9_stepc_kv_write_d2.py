@@ -14326,6 +14326,7 @@ def test_wave60_w75_kn_pl_loop(capsys):
     def _mk_real_lyr(lid: int):
         lyr = object.__new__(MuseSparkDecoderLayer)
         o_proj = object.__new__(ms_mod.RowParallelLinear)
+        torch.nn.Module.__init__(o_proj)
         o_proj.__dict__.update(tp_size=8, reduce_results=True, bias=None, use_dp_attention_reduce=False, use_decode_attn_tp=False)
         sa = SimpleNamespace(
             o_proj=o_proj, rotary_emb=None, decode_attn_gate_fuse=True, decode_qkv_epilogue=True,
@@ -14381,6 +14382,7 @@ def test_wave60_w75_kn_pl_loop(capsys):
 
     norm_e = SimpleNamespace(eps=1e-6, scale_input=True, gain=lambda: torch.ones((H_m,), dtype=torch.float32))
     m_kn = object.__new__(MuseSparkTextModel)
+    torch.nn.Module.__init__(m_kn)
     m_kn.layers = [_mk_real_lyr(i) for i in range(8)]
     m_kn.start_layer, m_kn.end_layer = 0, 8
     m_kn.norm = norm_e
@@ -14413,8 +14415,12 @@ def test_wave60_w75_kn_pl_loop(capsys):
             quest_pw_ok=False,
             q_top_k_pw=0,
         )
+    from sglang_tpu.fp8_moe import resolve_kn_weight
+
     assert kn_st is not None and kn_st["k_layers"] == 6 and len(kn_pw) == 2
-    assert m_kn.layers[0].mlp._buffers["_decode_fp4_w1"].untyped_storage().data_ptr() == kn_st["w1_stack"].untyped_storage().data_ptr()
+    assert m_kn.layers[0].mlp._buffers["_decode_fp4_w1"] is None
+    assert m_kn._buffers["_w76_kn_w1_stack"].storage_offset() == 0
+    assert resolve_kn_weight(m_kn.layers[0].mlp, "_decode_fp4_w1").untyped_storage().data_ptr() == kn_st["w1_stack"].untyped_storage().data_ptr()
     assert old_w1_0.untyped_storage().size() == 0
 
     # Include Layer 0 (SWA -> sub_lid=0) in SWAKVPool mapping so Layer 1 maps to sub_lid=1 (#13323)
@@ -14613,3 +14619,424 @@ def test_wave60_w75_kn_pl_loop(capsys):
         l_aliased, l_aliased.input_layernorm, l_aliased.self_attn, replicated=False
     )
     assert vc_aliased is not None and vc_aliased.shape == (1, 8 * H_m + 2048 + 4096 + 4096 + 4096 + qkv_m + o_in_m)
+
+
+def test_wave61_w76_zero_hbm_root_stack_host_bounce_and_chip_pair_moe():
+    """Verify w76 Zero-HBM offset-0 root stacking (has_shadow=False nn.Parameter + host_bounce),
+    Dynamo fullgraph root lifting, and r_pair==8 chip_pair_moe TPU7x AOT compilation (<63 MiB).
+    """
+    from types import SimpleNamespace
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    import torch
+
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.fp8_moe import has_kn_weight, resolve_kn_weight
+    from sglang_tpu.models import muse_spark as ms_mod
+    from sglang_tpu.models.muse_spark import (
+        MuseSparkDecoderLayer,
+        MuseSparkForConditionalGeneration,
+        MuseSparkTextModel,
+    )
+    from sglang_tpu.muse_megakernel.decode import (
+        b1_moe_b2_k2_kernel as mkk2,
+        b1_moe_b2_kernel as mkk1,
+        b1_moe_b2_kn_kernel as mkkn,
+    )
+
+    # 1. Zero-HBM offset-0 root stacking on has_shadow=False nn.Parameter (float4_e2m1fn_x2)
+    #    with replicas + spec_slot + wo_tp2, verifying EVERY registered buffer/param across the
+    #    entire model satisfies storage_offset==0, _base is None, contiguous, exact nbytes!
+    H_m, o_in_m, pre_m, post_m, qkv_m = 64, 32, 32, 32, 32
+    fp4_dt = torch.float4_e2m1fn_x2
+    orig_vals: dict[tuple[int, str], torch.Tensor] = {}
+
+    def _mk_param_lyr(lid: int):
+        lyr = object.__new__(MuseSparkDecoderLayer)
+        torch.nn.Module.__init__(lyr)
+        o_proj = object.__new__(ms_mod.RowParallelLinear)
+        torch.nn.Module.__init__(o_proj)
+        o_proj.__dict__.update(tp_size=8, reduce_results=True, bias=None, use_dp_attention_reduce=False, use_decode_attn_tp=False)
+
+        sa = torch.nn.Module()
+        sa.o_proj = o_proj
+        sa.rotary_emb = None
+        sa.decode_attn_gate_fuse = True
+        sa.decode_qkv_epilogue = True
+        sa.norm_eps = 1e-5
+        sa.query_scale = 1.0
+        sa.q_size = 32
+        sa.kv_size = 8
+        sa.attn = SimpleNamespace(
+            layer_id=lid, sliding_window_size=(None if lid % 4 == 2 else 2047),
+            scaling=0.125, k_scale_float=1.0, v_scale_float=1.0,
+        )
+        wo_t = torch.full((o_in_m, H_m), lid + 1, dtype=torch.int8)
+        wo_tp2_t = torch.full((H_m, H_m // 2), lid + 10, dtype=torch.int8)
+        wq_t = torch.full((H_m, qkv_m), lid + 2, dtype=torch.int8)
+        wg_t = torch.full((H_m, o_in_m), lid + 3, dtype=torch.int8)
+        sa.register_buffer("_o_proj_w8k", wo_t, persistent=False)
+        sa.register_buffer("_w9_wo_tp2_w8k", wo_tp2_t, persistent=False)
+        sa.register_buffer("_w7_wqkv_w8k", wq_t, persistent=False)
+        sa.register_buffer("_w7_sqkv", torch.full((qkv_m,), 0.02, dtype=torch.float32), persistent=False)
+        sa.register_buffer("_w7_wgate_w8k", wg_t, persistent=False)
+        sa.register_buffer("_w7_sgate", torch.full((o_in_m,), 0.02, dtype=torch.float32), persistent=False)
+        sa.register_buffer("_o_proj_scale", torch.full((H_m,), 0.02, dtype=torch.float32), persistent=False)
+
+        ex = torch.nn.Module()
+        w1_u8 = torch.full((2, 8, 16), (lid + 11) % 127, dtype=torch.uint8)
+        w2_u8 = torch.full((2, 8, 8), (lid + 21) % 127, dtype=torch.uint8)
+        w1_p = torch.empty((2, 8, 16), dtype=fp4_dt)
+        w1_p.copy_(w1_u8.view(fp4_dt))
+        w2_p = torch.empty((2, 8, 8), dtype=fp4_dt)
+        w2_p.copy_(w2_u8.view(fp4_dt))
+        s1_p = torch.full((2, 2, 16), float(lid + 1), dtype=torch.bfloat16)
+        s2_p = torch.full((2, 2, 8), float(lid + 2), dtype=torch.bfloat16)
+        ex.register_parameter("w13_weight", torch.nn.Parameter(w1_p, requires_grad=False))
+        ex.register_parameter("w13_weight_scale", torch.nn.Parameter(s1_p, requires_grad=False))
+        ex.register_parameter("w2_weight", torch.nn.Parameter(w2_p, requires_grad=False))
+        ex.register_parameter("w2_weight_scale", torch.nn.Parameter(s2_p, requires_grad=False))
+
+        mlp = torch.nn.Module()
+        mlp.experts = ex
+        mlp.router_multiplier = 1.0
+        mlp.pre_expert_norm = SimpleNamespace(eps=1e-5, scale_input=False, gain=lambda: torch.ones((H_m // 2,), dtype=torch.float32))
+        mlp._fused_decode_mode = "sparse"
+        mlp._fused_decode_op = "mock"
+        mlp._fused_decode_rank = torch.zeros((1,), dtype=torch.int32)
+        mlp._fused_decode_batches = (16, 64)
+        mlp._fused_decode_num_replicas = 1
+        mlp._fused_decode_has_spec_slot = True
+        mlp._fused_decode_replica_cost_mode = "tiles"
+        mlp._fused_decode_block = 512
+        mlp._free_params_for_batch = lambda _b: None
+        mlp._bias_2d = lambda: torch.zeros((1, 256), dtype=torch.float32)
+        mlp._norm_2d = lambda: torch.ones((1, H_m // 2), dtype=torch.float32)
+        mlp.register_buffer("_w8_wpre_pair_w8k", torch.full((H_m, pre_m), lid + 4, dtype=torch.int8), persistent=False)
+        mlp.register_buffer("_w8_spre_pair", torch.full((pre_m,), 0.02, dtype=torch.float32), persistent=False)
+        mlp.register_buffer("_w7_wrouter_km", torch.full((H_m, 256), float(lid + 1), dtype=torch.bfloat16), persistent=False)
+        mlp.register_buffer("_w9_wpost_pair_w8k", torch.full((H_m // 2, post_m), lid + 5, dtype=torch.int8), persistent=False)
+        mlp.register_buffer("_w9_spost_pair", torch.full((post_m,), 0.02, dtype=torch.float32), persistent=False)
+        rw1 = torch.empty((1, 8, 16), dtype=fp4_dt)
+        rw1.copy_(torch.full((1, 8, 16), (lid + 31) % 127, dtype=torch.uint8).view(fp4_dt))
+        rw2 = torch.empty((1, 8, 8), dtype=fp4_dt)
+        rw2.copy_(torch.full((1, 8, 8), (lid + 41) % 127, dtype=torch.uint8).view(fp4_dt))
+        mlp.register_buffer("_fused_decode_rep_w1", rw1, persistent=False)
+        mlp.register_buffer("_fused_decode_rep_s1", torch.full((1, 2, 16), float(lid + 3), dtype=torch.bfloat16), persistent=False)
+        mlp.register_buffer("_fused_decode_rep_w2", rw2, persistent=False)
+        mlp.register_buffer("_fused_decode_rep_s2", torch.full((1, 2, 8), float(lid + 4), dtype=torch.bfloat16), persistent=False)
+        mlp.register_buffer("_fused_decode_replica_meta", torch.full((4, 8), lid, dtype=torch.int32), persistent=False)
+        mlp.register_buffer("_fused_decode_spec_slot", torch.tensor([lid], dtype=torch.int32), persistent=False)
+
+        orig_vals[(lid, "w1")] = w1_u8.clone()
+        orig_vals[(lid, "w2")] = w2_u8.clone()
+        orig_vals[(lid, "s1")] = s1_p.clone()
+        orig_vals[(lid, "wo")] = wo_t.clone()
+        orig_vals[(lid, "rw1")] = torch.full((1, 8, 16), (lid + 31) % 127, dtype=torch.uint8)
+
+        lyr.self_attn = sa
+        lyr.mlp = mlp
+        lyr.input_layernorm = SimpleNamespace(eps=1e-5, scale_input=False, gain=lambda: torch.ones((H_m,), dtype=torch.float32))
+        lyr.post_attention_layernorm = SimpleNamespace(eps=1e-8)
+        lyr.post_attention_residual_gate = SimpleNamespace(alpha=torch.ones((H_m,), dtype=torch.float32), beta=torch.ones((H_m,), dtype=torch.float32))
+        lyr.pre_feedforward_layernorm = SimpleNamespace(eps=1e-5, scale_input=False, gain=lambda: torch.ones((H_m,), dtype=torch.float32))
+        lyr.post_feedforward_layernorm = SimpleNamespace(eps=1e-8, scale_input=True, gain=lambda: torch.ones((H_m,), dtype=torch.float32))
+        lyr.post_feedforward_residual_gate = SimpleNamespace(alpha=torch.ones((H_m,), dtype=torch.float32), beta=torch.ones((H_m,), dtype=torch.float32))
+        lyr.register_buffer("_w9_step_c_vecs_f32_chip", torch.ones((1, 512), dtype=torch.float32), persistent=False)
+        return lyr
+
+    m_kn = object.__new__(MuseSparkTextModel)
+    torch.nn.Module.__init__(m_kn)
+    m_kn.layers = torch.nn.ModuleList([_mk_param_lyr(i) for i in range(8)])
+    m_kn.start_layer, m_kn.end_layer = 0, 8
+    m_kn.norm = SimpleNamespace(eps=1e-6, scale_input=True, gain=lambda: torch.ones((H_m,), dtype=torch.float32))
+    m_kn.pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+    m_kn._capture_slots_by_layer = {}
+    gen_kn = object.__new__(MuseSparkForConditionalGeneration)
+    torch.nn.Module.__init__(gen_kn)
+    gen_kn.model = m_kn
+    gen_kn.pp_group = m_kn.pp_group
+
+    old_w1_refs = [m_kn.layers[i].mlp.experts.w13_weight.data for i in range(6)]
+    old_wo_refs = [m_kn.layers[i].self_attn._buffers["_o_proj_w8k"] for i in range(6)]
+    with mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_DECODE_STEP_C_KN, "get", return_value=True):
+        kn_st, kn_pw = gen_kn._prepare_step_c_kn_state(
+            warm_tp=8,
+            rpa_m_raw="tp8,d2",
+            step_c_cfgs=((False, True, "tp8,d2", False, False),),
+            eff_b1_moe_b2_super=True,
+            all_chip_sh_ready=True,
+            fuse_l61_pw=SimpleNamespace(get=lambda: True),
+            quest_pw_ok=False,
+            q_top_k_pw=0,
+        )
+    assert kn_st is not None and kn_st["k_layers"] == 6 and len(kn_pw) == 2
+
+    # Assert ZERO storage_offset != 0 / _base / oversized storage across ALL params & buffers!
+    for nm, t in (*gen_kn.named_parameters(), *gen_kn.named_buffers()):
+        assert t.storage_offset() == 0, f"{nm} has storage_offset={t.storage_offset()}"
+        assert t._base is None, f"{nm} is a view (_base is not None)"
+        assert t.is_contiguous(), f"{nm} is not contiguous"
+        assert t.untyped_storage().nbytes() == t.numel() * t.element_size(), (
+            f"{nm} storage mismatch: {t.untyped_storage().nbytes()} vs {t.numel() * t.element_size()}"
+        )
+    # All old storages freed (0 extra HBM) while parameter dtypes remain intact!
+    assert all(t.untyped_storage().size() == 0 for t in old_w1_refs)
+    assert all(t.untyped_storage().size() == 0 for t in old_wo_refs)
+    for i in range(6):
+        ex_i = m_kn.layers[i].mlp.experts
+        assert ex_i.w13_weight.dtype == fp4_dt and ex_i.w13_weight.numel() == 0
+        assert has_kn_weight(ex_i, "w13_weight")
+        assert torch.equal(resolve_kn_weight(ex_i, "w13_weight").view(torch.uint8), orig_vals[(i, "w1")])
+        assert torch.equal(resolve_kn_weight(ex_i, "w2_weight").view(torch.uint8), orig_vals[(i, "w2")])
+        assert torch.equal(resolve_kn_weight(ex_i, "w13_weight_scale"), orig_vals[(i, "s1")])
+        assert torch.equal(resolve_kn_weight(m_kn.layers[i].self_attn, "_o_proj_w8k"), orig_vals[(i, "wo")])
+        assert torch.equal(resolve_kn_weight(m_kn.layers[i].mlp, "_fused_decode_rep_w1").view(torch.uint8), orig_vals[(i, "rw1")])
+        assert int(resolve_kn_weight(m_kn.layers[i].mlp, "_fused_decode_spec_slot").item()) == i
+
+    # 2. Verify torch.compile(fullgraph=True) lifts ONLY offset-0 root stack and slices inside graph!
+    class _FallbackSliceProbe(torch.nn.Module):
+        def __init__(self, model):
+            super().__init__()
+            self.model = model
+        def forward(self, x):
+            acc = x
+            for idx in range(4):
+                w = resolve_kn_weight(self.model.layers[idx].mlp.experts, "w13_weight_scale")
+                acc = acc + w[0, 0, :8].float()
+            return acc
+
+    probe_mod = _FallbackSliceProbe(m_kn)
+    gms: list[str] = []
+    cm = torch.compile(probe_mod, backend=lambda gm, _ex: (gms.append(gm.code) or gm), fullgraph=True)
+    x_in = torch.zeros((2, 8), dtype=torch.float32)
+    out_c = cm(x_in)
+    assert len(gms) == 1 and "_w76_kn_s1_stack" in gms[0]
+    assert torch.allclose(out_c, torch.full((2, 8), 10.0))  # 1+2+3+4
+
+    # 2b. Verify host-bounce zero-peak-HBM path (#13409/#13410) + Unified pk.weights.{wpool,wunpool}
+    #     alias rewiring (#13452/#13453) + live dynamic EPLB safety guard!
+    m_hb = object.__new__(MuseSparkTextModel)
+    torch.nn.Module.__init__(m_hb)
+    m_hb.layers = torch.nn.ModuleList([_mk_param_lyr(i) for i in range(8)])
+    m_hb.start_layer, m_hb.end_layer = 0, 8
+    m_hb.norm = SimpleNamespace(eps=1e-6, scale_input=True, gain=lambda: torch.ones((H_m,), dtype=torch.float32))
+    m_hb.pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+    m_hb._capture_slots_by_layer = {}
+    pk_mod = torch.nn.Module()
+    pk_mod.start, pk_mod.end = 0, 8
+    pk_mod.eplb_calib_active = False
+    pk_mod.eplb_controller = None
+    pk_mod.weights = torch.nn.ModuleList()
+    orig_wpool_vals: list[torch.Tensor] = []
+    orig_wunpool_vals: list[torch.Tensor] = []
+    for i_pk in range(8):
+        pk_w_i = torch.nn.Module()
+        wp_i = m_hb.layers[i_pk].mlp._buffers["_w8_wpre_pair_w8k"]
+        wu_i = m_hb.layers[i_pk].mlp._buffers["_w9_wpost_pair_w8k"]
+        orig_wpool_vals.append(wp_i.clone())
+        orig_wunpool_vals.append(wu_i.clone())
+        pk_w_i.register_buffer("wpool", wp_i, persistent=False)
+        pk_w_i.register_buffer("wunpool", wu_i, persistent=False)
+        pk_mod.weights.append(pk_w_i)
+    m_hb.prefill_kernels = pk_mod
+    gen_hb = object.__new__(MuseSparkForConditionalGeneration)
+    torch.nn.Module.__init__(gen_hb)
+    gen_hb.model = m_hb
+    gen_hb.pp_group = m_hb.pp_group
+    # Live dynamic online EPLB must skip STEP_C_KN without mutating any storage.
+    pk_mod.eplb_calib_active = True
+    with mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_DECODE_STEP_C_KN, "get", return_value=True):
+        assert gen_hb._prepare_step_c_kn_state(
+            warm_tp=8,
+            rpa_m_raw="tp8,d2",
+            step_c_cfgs=((False, True, "tp8,d2", False, False),),
+            eff_b1_moe_b2_super=True,
+            all_chip_sh_ready=True,
+            fuse_l61_pw=SimpleNamespace(get=lambda: True),
+            quest_pw_ok=False,
+            q_top_k_pw=0,
+            _force_host_bounce=True,
+        ) == (None, [])
+    assert all(m_hb.layers[i].mlp.experts.w13_weight.numel() > 0 for i in range(6))
+    pk_mod.eplb_calib_active = False
+    old_hb_w1 = [m_hb.layers[i].mlp.experts.w13_weight.data for i in range(6)]
+    old_hb_wp = [pk_mod.weights[i]._buffers["wpool"] for i in range(6)]
+    old_hb_wu = [pk_mod.weights[i]._buffers["wunpool"] for i in range(6)]
+    with mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_DECODE_STEP_C_KN, "get", return_value=True):
+        hb_st, _ = gen_hb._prepare_step_c_kn_state(
+            warm_tp=8,
+            rpa_m_raw="tp8,d2",
+            step_c_cfgs=((False, True, "tp8,d2", False, False),),
+            eff_b1_moe_b2_super=True,
+            all_chip_sh_ready=True,
+            fuse_l61_pw=SimpleNamespace(get=lambda: True),
+            quest_pw_ok=False,
+            q_top_k_pw=0,
+            _force_host_bounce=True,
+        )
+    assert hb_st is not None
+    assert all(t.untyped_storage().size() == 0 for t in old_hb_w1)
+    assert all(t.untyped_storage().size() == 0 for t in old_hb_wp)
+    assert all(t.untyped_storage().size() == 0 for t in old_hb_wu)
+    for nm, t in (*gen_hb.named_parameters(), *gen_hb.named_buffers()):
+        assert t.storage_offset() == 0 and t._base is None and t.is_contiguous(), nm
+        assert t.untyped_storage().nbytes() == t.numel() * t.element_size(), nm
+    for idx_hb in range(6):
+        assert torch.equal(
+            resolve_kn_weight(m_hb.layers[idx_hb].mlp.experts, "w13_weight").view(torch.uint8),
+            orig_vals[(idx_hb, "w1")],
+        )
+        assert pk_mod.weights[idx_hb]._buffers["wpool"] is None
+        assert pk_mod.weights[idx_hb]._buffers["wunpool"] is None
+        assert torch.equal(resolve_kn_weight(pk_mod.weights[idx_hb], "wpool"), orig_wpool_vals[idx_hb])
+        assert torch.equal(resolve_kn_weight(pk_mod.weights[idx_hb], "wunpool"), orig_wunpool_vals[idx_hb])
+    # Untouched layers 6..7 keep original buffers intact and resolve identically!
+    for idx_u in (6, 7):
+        assert pk_mod.weights[idx_u]._buffers["wpool"] is not None
+        assert torch.equal(resolve_kn_weight(pk_mod.weights[idx_u], "wpool"), orig_wpool_vals[idx_u])
+        assert torch.equal(resolve_kn_weight(pk_mod.weights[idx_u], "wunpool"), orig_wunpool_vals[idx_u])
+    # Verify Unified Prefill torch.compile(fullgraph=True) resolves pk_mod.weights.{wpool,wunpool} cleanly!
+    class _UnifiedPkProbe(torch.nn.Module):
+        def __init__(self, model):
+            super().__init__()
+            self.model = model
+        def forward(self, x):
+            acc = x
+            for idx_u in range(4):
+                wp = resolve_kn_weight(self.model.prefill_kernels.weights[idx_u], "wpool")
+                wu = resolve_kn_weight(self.model.prefill_kernels.weights[idx_u], "wunpool")
+                acc = acc + wp[0, :8].float() + wu[0, :8].float()
+            return acc
+    pk_gms: list[str] = []
+    cm_pk = torch.compile(_UnifiedPkProbe(m_hb), backend=lambda gm, _ex: (pk_gms.append(gm.code) or gm), fullgraph=True)
+    out_pk = cm_pk(torch.zeros((2, 8), dtype=torch.float32))
+    want_pk = sum(orig_wpool_vals[j][0, :8].float() + orig_wunpool_vals[j][0, :8].float() for j in range(4))
+    assert len(pk_gms) == 1 and "_w76_kn_w_pre_stack" in pk_gms[0] and "_w76_kn_w_post_stack" in pk_gms[0]
+    assert torch.allclose(out_pk, want_pk.unsqueeze(0).expand(2, -1))
+
+    # 2c. Verify #13429 PP=1 Raiden 1P1D K=N unlock + root kv_layer_flat/quest_k_summary_flat reshape
+    #     (never passing .view() bundles when flat root buffers exist) while rejecting PP>1 & non-Raiden!
+    from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+    from sglang_tpu.kv_pool import TpuLayerMajorMHATokenToKVPool
+    from sglang_tpu.muse_megakernel.decode import b1_moe_ops
+
+    swa_lm_r = TpuLayerMajorMHATokenToKVPool(
+        size=16, page_size=8, dtype=torch.bfloat16, head_num=2, head_dim=128,
+        layer_num=5, device="cpu", enable_memory_saver=False,
+    )
+    ful_lm_r = TpuLayerMajorMHATokenToKVPool(
+        size=16, page_size=8, dtype=torch.bfloat16, head_num=2, head_dim=128,
+        layer_num=2, device="cpu", enable_memory_saver=False,
+    )
+    # Simulate dec-1p1d-host-w49 root flat buffers + view bundles
+    swa_flat = swa_lm_r.kv_layer_bundle.reshape(-1, *swa_lm_r.kv_layer_bundle.shape[2:]).clone()
+    ful_flat = ful_lm_r.kv_layer_bundle.reshape(-1, *ful_lm_r.kv_layer_bundle.shape[2:]).clone()
+    swa_lm_r.kv_layer_flat = swa_flat
+    ful_lm_r.kv_layer_flat = ful_flat
+    swa_lm_r.kv_layer_bundle = swa_flat.view(swa_lm_r.kv_layer_bundle.shape)
+    ful_lm_r.kv_layer_bundle = ful_flat.view(ful_lm_r.kv_layer_bundle.shape)
+
+    swa_ids_r = [i for i in range(7) if m_kn.layers[i].self_attn.attn.sliding_window_size is not None]
+    ful_ids_r = [i for i in range(7) if m_kn.layers[i].self_attn.attn.sliding_window_size is None]
+    lmap_r = {lid: (idx, True) for idx, lid in enumerate(swa_ids_r)}
+    lmap_r.update({lid: (idx, False) for idx, lid in enumerate(ful_ids_r)})
+
+    class _FakeSwaR(SWAKVPool):
+        def __init__(self):
+            self.swa_kv_pool = swa_lm_r
+            self.full_kv_pool = ful_lm_r
+            self.layers_mapping = lmap_r
+
+    pool_r = _FakeSwaR()
+    pg_r = torch.arange(512, dtype=torch.int32)
+    dist_r = torch.tensor([64, 64, 64], dtype=torch.int32)
+    kvl_r = torch.full((64,), 64, dtype=torch.int32)
+    cuq_r, cukv_r = torch.arange(65, dtype=torch.int32), torch.arange(65, dtype=torch.int32) * 64
+    for i in range(6):
+        na_i = m_kn.layers[i + 1].self_attn
+        is_s = na_i.attn.sliding_window_size is not None
+        m_kn.layers[i]._w8_bridge_qkv_epi = True
+        m_kn.layers[i]._can_run_b1_moe_superkernel = lambda *_a, **_k: True
+        m_kn.layers[i]._resolve_step_c_rpa_context = (lambda iss: lambda *_a, **_k: dict(
+            backend=SimpleNamespace(_swa_layer_groups=None), md=SimpleNamespace(swa_page_indices=None),
+            rpa_mode_str="tp8,d2", sw=(2047 if iss else None), kv_cache=swa_lm_r.kv_buffer[0],
+            kv_layer_idx=None, kv_lens=kvl_r, page_indices=pg_r, cu_q_lens=cuq_r, cu_kv_lens=cukv_r,
+            distribution=dist_r, dense2=True, bd4=False,
+        ))(is_s)
+    m_kn._w75_step_c_kn_state = kn_st
+    m_kn._w75_step_c_kn_ready = True
+    m_kn.pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=True, world_size=1)
+    fb_r = SimpleNamespace(forward_mode=ms_mod.ForwardMode.DECODE, capture_hidden_mode=None)
+    seen_kv_ptrs: list[tuple[int, int]] = []
+    with (
+        mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_DECODE_STEP_C_KN, "get", return_value=True),
+        mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_DECODE_STEP_C_SUPERKERNEL, "get", return_value=True),
+        mock.patch("sglang_tpu.models.muse_spark._can_use_bridge_qkv_epi", return_value=True),
+        mock.patch(
+            "sglang_tpu.decode_qkv_epilogue_tpu._resolve_decode_attn_backend",
+            return_value=SimpleNamespace(token_to_kv_pool=pool_r, _swa_layer_groups=None),
+        ),
+        mock.patch.object(
+            b1_moe_ops,
+            "get_b1_moe_b2_rpad_kn_chip_sharded_op",
+            side_effect=lambda *_a, **_k: (
+                lambda *args: (
+                    seen_kv_ptrs.append((args[22].untyped_storage().data_ptr(), args[23].untyped_storage().data_ptr())),
+                    (
+                        torch.zeros((16, H_m), dtype=torch.float32),
+                        torch.zeros((64, o_in_m), dtype=torch.bfloat16),
+                        torch.zeros((6, 64, 1, 4, 128), dtype=torch.int8),
+                    ),
+                )[1]
+            ),
+        ),
+    ):
+        # PP=1 Raiden decode -> allowed & uses root kv_layer_flat!
+        with mock.patch(
+            "sglang.srt.server_args.get_global_server_args",
+            return_value=SimpleNamespace(disaggregation_mode="decode", disaggregation_transfer_backend="raiden"),
+        ):
+            r_ok = m_kn._maybe_forward_step_c_kn(
+                layer_idx=0, stream=torch.zeros((16, H_m)), carried_gated=torch.zeros((64, o_in_m), dtype=torch.bfloat16),
+                forward_batch=fb_r, cos_sin_step=None, n_tok=64, pending_step_c_kv_writes=[],
+            )
+            assert r_ok is not None and r_ok[2] == 6
+            assert seen_kv_ptrs == [(swa_flat.untyped_storage().data_ptr(), ful_flat.untyped_storage().data_ptr())]
+        # PP=2 Raiden decode -> rejected cleanly (returns None)
+        m_kn.pp_group.world_size = 2
+        with mock.patch(
+            "sglang.srt.server_args.get_global_server_args",
+            return_value=SimpleNamespace(disaggregation_mode="decode", disaggregation_transfer_backend="raiden"),
+        ):
+            assert m_kn._maybe_forward_step_c_kn(
+                layer_idx=0, stream=torch.zeros((16, H_m)), carried_gated=torch.zeros((64, o_in_m), dtype=torch.bfloat16),
+                forward_batch=fb_r, cos_sin_step=None, n_tok=64, pending_step_c_kv_writes=[],
+            ) is None
+        m_kn.pp_group.world_size = 1
+
+    # 3. Verify r_pair==8 chip_pair_moe=True signatures + TPU7x AOT compilation (<63 MiB VMEM)
+    #    on TP=16 B=64 BD4 (Step(c) single-layer & K=60) and TP=8 B=32 D2 (Step(c) single-layer)!
+    import inspect
+    from sglang_tpu.moe.pallas.fused_rs_muse.fused_decode_sparse import (
+        run_muse_sparse_experts_and_rs_from_vmem,
+    )
+
+    assert "return_chip_pair" in inspect.signature(run_muse_sparse_experts_and_rs_from_vmem).parameters
+    assert "chip_pair_moe" in inspect.signature(mkk2.b1_moe_b2_rpad_k2_chip_sharded_jax).parameters
+    assert "chip_pair_moe" in inspect.signature(mkkn.b1_moe_b2_rpad_kn_chip_sharded_jax).parameters
+    hlo_sc_16 = _compile_step_c_aot(
+        tp=16, B=64, pps=4, sw=2047,
+        mode="tp16,w8,noadapt,hoistkv,g4k,foldcol,batch4",
+        dense2=False, bd4=True, dist_len=3, has_rope=True, allow_large_b=False,
+    )
+    assert "muse_w9_b1_moe_b2_rpad_b64_tp16_" in hlo_sc_16
+    hlo_sc_8_b32 = _compile_step_c_aot(
+        tp=8, B=32, pps=4, sw=2047,
+        mode="tp8,w8,noadapt,hoistkv,g4k,foldcol,batch4",
+        dense2=True, bd4=False, dist_len=3, has_rope=True, allow_large_b=False,
+    )
+    assert "muse_w9_b1_moe_b2_rpad_b32_tp8_" in hlo_sc_8_b32

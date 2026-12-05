@@ -2707,6 +2707,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
     on_experts_done_fn=None,
     stop_stage: str = "",
     early_exit_fn=None,
+    return_chip_pair: bool = False,
 ) -> None:
     """Phase 2 of VMEM-resident Muse sparse decode: x reshape, expert loop, RS, & fan-out.
 
@@ -5085,6 +5086,34 @@ def run_muse_sparse_experts_and_rs_from_vmem(
     if return_sharded:
         if write_output_ref and output_ref is not None:
             _write_sharded_owner_out(output_ref, owner_3d, rows_per_rank)
+    elif return_chip_pair:
+        # Chip-pair D2D exchange only (e.g. TP=16 B=64 / TP=8 B=32 where r_pair=8=2*rows_per_rank):
+        # skips all inter-chip bridge_ag ICI and writes exact [2*rows_per_rank, _H] directly!
+        mate = jnp.bitwise_xor(me, jnp.int32(1))
+        my_par = me & jnp.int32(1)
+        my_off = my_par * rows_per_rank
+        fan_3d_buf[pl.ds(my_off, rows_per_rank), :, :] = owner_3d[...]
+        mate_op = pltpu.make_async_remote_copy(
+            owner_3d,
+            fan_3d_buf.at[pl.ds(my_off, rows_per_rank), :, :],
+            fan_send_sem.at[0],
+            fan_recv_sem,
+            device_id={ep_axis_name: mate},
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+        mate_op.start()
+        pltpu.make_async_copy(
+            fan_3d_buf.at[pl.ds(0, rows_per_rank), :, :],
+            fan_3d_buf.at[pl.ds(0, rows_per_rank), :, :],
+            fan_recv_sem,
+        ).wait()
+        if write_output_ref and output_ref is not None:
+            pair_rows = 2 * rows_per_rank
+            for c0 in range(0, _H, 1024):
+                output_ref[:, pl.ds(c0, 1024)] = fan_3d_buf[
+                    pl.ds(0, pair_rows), pl.ds(c0 // 128, 8), :
+                ].reshape(pair_rows, 1024)
+        mate_op.wait_send()
     elif cfg.bridge_ag:
         # 8A. 2-Stage Chip-Hierarchical Bridge All-Gather (halves off-chip ICI!).
         # At EP=16, schedules Stage 1/2 across a staggered conflict-free ring so no two

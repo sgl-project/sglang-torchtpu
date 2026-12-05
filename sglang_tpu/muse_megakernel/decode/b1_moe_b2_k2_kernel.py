@@ -581,6 +581,7 @@ def _k2_chip_sharded_kernel(
     has_quest_b: bool = False,
     quest_smem_base_a: int = 0,
     quest_smem_base_b: int = 0,
+    chip_pair_moe: bool = True,
 ) -> None:
     """Pallas TPU kernel body for chip-sharded 2-scope K=2 Step (c)."""
     from jax.experimental import pallas as pl
@@ -856,15 +857,6 @@ def _k2_chip_sharded_kernel(
     own_c0 = pl.multiple_of(side * half, 128)
     other_c0 = pl.multiple_of(other_side * half, 128)
 
-    if sharded_moe_in:
-        moe_dst_vmem = moe_sh_vmem
-    elif use_3d_x:
-        moe_dst_vmem = (
-            moe_rep_vmem if (interpret_mode or scoped_2s_l2) else next_in_vmem.at[:, pl.ds(0, 4096)]
-        )
-    else:
-        moe_dst_vmem = None
-
     qkv_vmem_slice = mate_recv.at[:, pl.ds(0, qkv_cols)]
     # Keep ts1 mate_tok_slice disjoint from both next_in_vmem (in_AG target) and my_pair_bf16
     # (mate_post_shard op_pd2d target) as well as moe_full_slice (mate_recv[:r_pair]).
@@ -874,6 +866,25 @@ def _k2_chip_sharded_kernel(
         else b2_scalar_dummy_post
     )
     moe_full_slice = mate_recv.at[pl.ds(0, r_pair), :]
+    use_chip_pair_moe = bool(
+        chip_pair_moe
+        and (not sharded_moe_in)
+        and (r_pair == 8)
+        and (rows_per_rank == 4)
+        and use_3d_x
+        and (not interpret_mode)
+    )
+
+    if sharded_moe_in:
+        moe_dst_vmem = moe_sh_vmem
+    elif use_chip_pair_moe:
+        moe_dst_vmem = moe_full_slice
+    elif use_3d_x:
+        moe_dst_vmem = (
+            moe_rep_vmem if (interpret_mode or scoped_2s_l2) else next_in_vmem.at[:, pl.ds(0, 4096)]
+        )
+    else:
+        moe_dst_vmem = None
 
     def _run_layer(
         lay: dict,
@@ -1280,6 +1291,7 @@ def _k2_chip_sharded_kernel(
                 batch_size=rows,
                 scale_block=scale_block,
                 return_sharded=sharded_moe_in,
+                return_chip_pair=use_chip_pair_moe,
                 ep_axis_name=ep_axis_name,
                 cfg=cfg,
                 x_is_3d=use_3d_x,
@@ -1817,6 +1829,7 @@ def _k2_chip_sharded_3scope_kernel(
     has_quest_b: bool = False,
     quest_smem_base_a: int = 0,
     quest_smem_base_b: int = 0,
+    chip_pair_moe: bool = True,
 ) -> None:
     """Pallas TPU kernel body for chip-sharded 3-scope K=2 Step (c) (``B = 256``)."""
     from jax.experimental import pallas as pl
@@ -3105,6 +3118,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
     final_scale_input_b: bool = False,
     k_summary_a: jax.Array | None = None,
     k_summary_b: jax.Array | None = None,
+    chip_pair_moe: bool = True,
 ):
     """Fused K=2 chip-sharded Step (c) superkernel (2-scope ``B<=128``, 3-scope ``B=256``)."""
     from jax.experimental import pallas as pl
@@ -3773,6 +3787,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
             final_norm_only_b=bool(final_norm_only_b),
             final_eps_b=float(final_eps_b),
             final_scale_input_b=bool(final_scale_input_b),
+            chip_pair_moe=bool(chip_pair_moe),
         )
     else:
         fnorm_2s = (vmem((rows, st["hidden"]), jnp.bfloat16),) if final_norm_only_b else ()
@@ -3804,6 +3819,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
             final_norm_only_b=bool(final_norm_only_b),
             final_eps_b=float(final_eps_b),
             final_scale_input_b=bool(final_scale_input_b),
+            chip_pair_moe=bool(chip_pair_moe),
         )
 
     return pl.pallas_call(
@@ -3899,6 +3915,7 @@ def _k2_replicated_b16_kernel(
     has_quest_b: bool = False,
     quest_smem_base_a: int = 0,
     quest_smem_base_b: int = 0,
+    chip_pair_moe: bool = True,
 ) -> None:
     """Pallas TPU kernel body for replicated ``B=8/16`` K=2 Step (c)."""
     from jax.experimental import pallas as pl
@@ -4941,6 +4958,7 @@ def b1_moe_b2_rpad_k2_replicated_b16_jax(
     final_scale_input_b: bool = False,
     k_summary_a: jax.Array | None = None,
     k_summary_b: jax.Array | None = None,
+    chip_pair_moe: bool = True,
 ):
     """Fused K=2 replicated ``B=1..16`` (and ``TP=16 B=32``) Step (c) superkernel."""
     from jax.experimental import pallas as pl
