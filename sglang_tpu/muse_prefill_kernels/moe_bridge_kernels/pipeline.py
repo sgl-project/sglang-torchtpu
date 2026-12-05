@@ -3090,7 +3090,7 @@ def fused_moe_full_bridge_and_ffn(
                                     tkp_cfg,
                                     topk=topk,
                                     ep_size=ep_size,
-                                    num_local_experts=num_local_experts,
+                                    num_local_experts=num_base_local,
                                     axis_name=expert_axis,
                                 )
                             else:
