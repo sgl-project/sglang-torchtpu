@@ -16148,7 +16148,20 @@ def ragged_paged_attention(
             topk_in_kernel_eff = bool(_prefill_topk_in_kernel)
             use_global_topk_en = bool(
                 topk_in_kernel_eff
-                and _prefill_topk_global_k in (2, 4, 6, 8, 10, 12, 14, 16, 20, 24)
+                and _prefill_topk_global_k in (
+                    2,
+                    4,
+                    6,
+                    8,
+                    10,
+                    12,
+                    14,
+                    16,
+                    20,
+                    24,
+                    28,
+                    32,
+                )
                 and is_compact_2d_qkv
                 and (page_size % 256 == 0)
                 and use_mk128_v2

@@ -597,6 +597,257 @@ class MuseW67DsaLcW19Test(unittest.TestCase):
                     self.assertLessEqual(imem_kb, 3266.0)
         jax.clear_caches()
 
+    def test_w20_global_topk_28_32_interpret(self):
+        """Race-checked CPU Interpret for gk=28,32 across TP=8 D2, TP=16 BD4, and bkv capacity guard."""
+        from sglang_tpu.attention.pallas import ragged_paged_attention_v3 as rpa_v3_mod
+
+        interp = pltpu.InterpretParams(
+            detect_races=True,
+            uninitialized_memory="nan",
+        )
+        base_opts = frozenset({
+            "stationary_q_m0_ring_fuse",
+            "skip_empty_cdma",
+            "prefix_fast",
+            "staged_qo",
+            "gqa8",
+            "fp8_qk",
+            "bf16_pop",
+            "sub8_l",
+            "mk128",
+            "la2",
+            "unroll_up",
+            "bkv_full_unroll",
+        })
+        cases = (
+            # (label, sq_h, bd4, bkv_sz, n_bkv_pref, pps_min, gk, expect_enabled, seed)
+            ("tp8_bkv16k_gk32", 2, False, 16384, 1, 66, 32, True, 7001),
+            ("tp16_bkv16k_gk32_wr2", 1, True, 16384, 2, 66, 32, True, 7002),
+            ("tp16_bkv8k_gk28_wr2", 1, True, 8192, 2, 66, 28, True, 7003),
+            ("tp8_bkv8k_gk32_cap_fallback", 2, False, 8192, 1, 66, 32, False, 7004),
+            ("tp16_bkv8k_gk28_ring2_fallback", 1, True, 8192, 1, 32, 28, False, 7005),
+        )
+        orig_pc = rpa_v3_mod.pl.pallas_call
+
+        for label, sq_h, bd4, bkv_sz, n_bkv_pref, pps_min, gk, expect_en, seed in cases:
+            with self.subTest(case=label):
+                bq_sz = 256
+                kv_len = n_bkv_pref * bkv_sz + bq_sz
+                pps_ov = max(pps_min, (kv_len + 511) // 512 + 2)
+                (
+                    raw_q_np,
+                    raw_kv_np,
+                    kvc_nan_np,
+                    kvc_garb_np,
+                    kl_j,
+                    pg_j,
+                    cq_j,
+                    ckv_j,
+                    dist_j,
+                    new_phys_pages,
+                    q_tot,
+                ) = _build_nan_garb_batch(sq_h, bd4, [(bq_sz, kv_len)], seed, pps_ov)
+                opts = base_opts | ({"tp16_sq", "w9"} if bd4 else set())
+                seen_names: list[str] = []
+
+                def _spy(fn, *a, **kw):
+                    seen_names.append(str(kw.get("name", "")))
+                    return orig_pc(fn, *a, **kw)
+
+                def _run(kvc_in_np, gk_val: int):
+                    seen_names.clear()
+                    with patch.object(rpa_v3_mod.pl, "pallas_call", side_effect=_spy):
+                        return rpa_v3_mod.ragged_paged_attention(
+                            jnp.array(raw_q_np, copy=True),
+                            jnp.array(raw_kv_np, copy=True),
+                            None,
+                            jnp.array(kvc_in_np, copy=True),
+                            kl_j,
+                            pg_j,
+                            cq_j,
+                            ckv_j,
+                            dist_j,
+                            None,
+                            None,
+                            sm_scale=0.125,
+                            sliding_window=None,
+                            m_block_sizes=(bq_sz, bkv_sz, 256, 512),
+                            _prefill_opts=opts,
+                            _fused_out_pack=sq_h,
+                            _prepared_inputs=True,
+                            _skip_decode=True,
+                            _a3_out_layout=True,
+                            _kv_pack_dense2=not bd4,
+                            _kv_pack_bd4=bd4,
+                            _interpret=interp,
+                            _prefill_topk_slices=8,
+                            _prefill_topk_qstride=2,
+                            _prefill_topk_in_kernel=True,
+                            _prefill_topk_gqa_batch=8,
+                            _prefill_topk_k_pair=16 if bd4 else 32,
+                            _prefill_topk_k1_bq=q_tot,
+                            _prefill_topk_sink_slices=2,
+                            _prefill_topk_tail_local=0,
+                            _prefill_topk_kpool=4,
+                            _prefill_topk_global_k=gk_val,
+                        )
+
+                jax.clear_caches()
+                out_nan, kvc_out = _run(kvc_nan_np, gk)
+                has_gk_tag = any(f"_gk{gk}" in nm for nm in seen_names)
+                self.assertEqual(
+                    has_gk_tag,
+                    expect_en,
+                    f"{label}: expected _gk{gk} enabled={expect_en}, names={seen_names}",
+                )
+                out_garb, _ = _run(kvc_garb_np, gk)
+                o_nan = _to_f32(out_nan[:q_tot])
+                o_garb = _to_f32(out_garb[:q_tot])
+                self.assertTrue(np.all(np.isfinite(o_nan)), f"{label}: non-finite output")
+                self.assertTrue(
+                    np.array_equal(o_nan, o_garb),
+                    f"{label}: unwritten cache poison leaked under gk={gk}",
+                )
+                kvc_np_out = _to_f32(kvc_out)
+                for pp, valid_r in new_phys_pages:
+                    self.assertTrue(np.all(np.isfinite(kvc_np_out[pp, :valid_r])))
+                if not expect_en:
+                    out_ref, _ = _run(kvc_nan_np, 0)
+                    self.assertTrue(np.array_equal(o_nan, _to_f32(out_ref[:q_tot])))
+        jax.clear_caches()
+
+    def test_w20_global_topk_28_32_tpu7x_aot_imem(self):
+        """Production bkv=16K/32K gk=28,32 kernels emit _gk28/_gk32 and fit TPU7x <= 3266 KB IMEM."""
+        from sglang_tpu.attention.pallas import ragged_paged_attention_v3 as rpa_v3_mod
+
+        try:
+            from jax._src import tpu_info as _tpu_info  # noqa: F401
+            from jax.experimental import topologies
+            from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+            topo = topologies.get_topology_desc(topology_name="tpu7x=2x2x1", platform="tpu")
+        except Exception as exc:
+            self.skipTest(f"TPU7x topology AOT check unavailable: {exc}")
+
+        opts_base = frozenset({
+            "stationary_q_m0_ring_fuse",
+            "skip_empty_cdma",
+            "prefix_fast",
+            "staged_qo",
+            "gqa8",
+            "fp8_qk",
+            "bf16_pop",
+            "sub8_l",
+            "mk128",
+            "la2",
+            "unroll_up",
+            "bkv_full_unroll",
+        })
+        sh = jax.sharding.SingleDeviceSharding(topo.devices[0])
+        orig_pc = rpa_v3_mod.pl.pallas_call
+        cap_pcs = []
+
+        def _cap(fn, *args, **kwargs):
+            c = orig_pc(fn, *args, **kwargs)
+            kname = str(kwargs.get("name", "unknown"))
+
+            def _w(*ca):
+                s_args = jax.tree_util.tree_map(
+                    lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sh)
+                    if hasattr(x, "shape")
+                    else x,
+                    ca,
+                )
+                cap_pcs.append((kname, c, s_args))
+                return c(*ca)
+
+            return _w
+
+        aot_cases = (
+            ("tp8_24k_bkv16k_ptk8_gk28", 2, 24576, 16384, 8, False, 28),
+            ("tp8_24k_bkv16k_ptk8_gk32", 2, 24576, 16384, 8, False, 32),
+            ("tp8_24k_bkv32k_ptk8_gk32", 2, 24576, 32768, 8, False, 32),
+            ("tp16_32k_bkv16k_ptk8_gk28", 1, 32768, 16384, 8, True, 28),
+            ("tp16_32k_bkv16k_ptk8_gk32", 1, 32768, 16384, 8, True, 32),
+            ("tp16_32k_bkv32k_ptk8_gk32", 1, 32768, 32768, 8, True, 32),
+        )
+        for label, sq_h_a, t_aot, bkv_a, ptk_a, bd4_a, gk_a in aot_cases:
+            with (
+                patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+                patch.object(rpa_v3_mod.pl, "pallas_call", side_effect=_cap),
+                tpu_info_for_cpu_export(),
+                self.subTest(aot=label),
+            ):
+                pps_a = 544
+                n_s_a = 64
+                phys_ps = 128 if bd4_a else 256
+                specs = [
+                    jax.ShapeDtypeStruct((t_aot, 512 * sq_h_a), jnp.bfloat16, sharding=sh),
+                    jax.ShapeDtypeStruct((t_aot, 128 * sq_h_a), jnp.float8_e4m3fn, sharding=sh),
+                    jax.ShapeDtypeStruct((2048, phys_ps, 1, 4, 128), jnp.float8_e4m3fn, sharding=sh),
+                    jax.ShapeDtypeStruct((n_s_a,), jnp.int32, sharding=sh),
+                    jax.ShapeDtypeStruct((n_s_a * pps_a,), jnp.int32, sharding=sh),
+                    jax.ShapeDtypeStruct((n_s_a + 1,), jnp.int32, sharding=sh),
+                    jax.ShapeDtypeStruct((n_s_a + 1,), jnp.int32, sharding=sh),
+                    jax.ShapeDtypeStruct((3,), jnp.int32, sharding=sh),
+                ]
+                cap_pcs.clear()
+                opts_cur = opts_base | ({"tp16_sq", "w9"} if sq_h_a == 1 else set())
+
+                def _run_aot(q_, kv_, kvc_, kl_, pg_, cq_, ckv_, d_):
+                    return rpa_v3_mod.ragged_paged_attention(
+                        q_,
+                        kv_,
+                        None,
+                        kvc_,
+                        kl_,
+                        pg_,
+                        cq_,
+                        ckv_,
+                        d_,
+                        None,
+                        None,
+                        sm_scale=0.125,
+                        sliding_window=None,
+                        k_scale=1.0,
+                        v_scale=1.0,
+                        m_block_sizes=(4096, bkv_a, 256, 512),
+                        _prefill_opts=opts_cur,
+                        _fused_out_pack=sq_h_a,
+                        _prepared_inputs=True,
+                        _skip_decode=True,
+                        _a3_out_layout=True,
+                        _a3_out_norm_eps=1e-5,
+                        _a3_out_fp8_mult=32.0,
+                        _kv_pack_dense2=not bd4_a,
+                        _kv_pack_bd4=bd4_a,
+                        _prefill_topk_slices=ptk_a,
+                        _prefill_topk_qstride=32,
+                        _prefill_topk_in_kernel=True,
+                        _prefill_topk_gqa_batch=8,
+                        _prefill_topk_k_pair=16 if bd4_a else 32,
+                        _prefill_topk_k1_bq=t_aot,
+                        _prefill_topk_sink_slices=2,
+                        _prefill_topk_tail_local=2048,
+                        _prefill_topk_kpool=4,
+                        _prefill_topk_global_k=gk_a,
+                    )
+
+                jax.clear_caches()
+                with jax.set_mesh(jax.sharding.Mesh(topo.devices[:1], ("x",))):
+                    jax.jit(_run_aot).lower(*specs)
+                self.assertEqual(len(cap_pcs), 2)
+                self.assertTrue(
+                    any(f"_gk{gk_a}" in kn for kn, _, _ in cap_pcs),
+                    f"{label}: missing _gk{gk_a} in {[kn for kn, _, _ in cap_pcs]}",
+                )
+                for kname, pc_call, pc_args in cap_pcs:
+                    comp = jax.jit(pc_call).lower(*pc_args).compile()
+                    imem_kb = int(comp.memory_analysis().generated_code_size_in_bytes) / 1024.0
+                    print(f"[IMEM] {label} {kname}: {imem_kb:.1f} KB", flush=True)
+                    self.assertLessEqual(imem_kb, 3266.0)
+        jax.clear_caches()
+
 
 if __name__ == "__main__":
     unittest.main()
