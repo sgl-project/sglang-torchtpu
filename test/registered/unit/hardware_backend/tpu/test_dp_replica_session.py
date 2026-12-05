@@ -104,6 +104,19 @@ def test_ep_and_expert_tp_groups_stay_inside_engine():
     assert len(groups) == len(set(groups))
 
 
+def test_pipeline_engines_add_stage_and_world_groups():
+    # DP2 x PP2 x TP2/EP2: engine k is ranks 4k..4k+3, stage-major.
+    groups = dp_replicas.device_group_ranks(2, 2, 2, pp_size=2)
+    assert {(0, 1), (2, 3), (4, 5), (6, 7)} <= set(groups)
+    assert {(0, 2), (1, 3), (4, 6), (5, 7)} <= set(groups)
+    assert {(0, 1, 2, 3), (4, 5, 6, 7)} <= set(groups)
+    assert all(len({rank // 4 for rank in group}) == 1 for group in groups)
+    assert len(groups) == len(set(groups))
+    assert dp_replicas.device_group_ranks(4, 2, 2, pp_size=1) == (
+        dp_replicas.device_group_ranks(4, 2, 2)
+    )
+
+
 def test_replica_boxes_tile_a_4x4x4(monkeypatch):
     order = list(range(16))
     # Host rank r sits at host (x, y, z) = (r % 2, r // 2 % 2, r // 4).
@@ -440,9 +453,36 @@ def test_worker_prepares_replicas_at_every_tp_size(
     platform.prepare_worker(cfg, tp_rank=0, pp_rank=0, dp_rank=1)
     session = platform._dp_replica_session
     assert (session.dp_rank, session.tp_size, session.device) == (1, tp_size, tp_size)
+    assert (session.pp_size, session.engine_size) == (1, tp_size)
     assert session.timeout_seconds == 17
     assert "TPU_VISIBLE_DEVICES" not in os.environ
     assert "SGLANG_TPU_PD_COLOCATED" not in os.environ
+
+
+def test_worker_binds_pipeline_stage_devices_engine_by_engine(monkeypatch):
+    cfg = SimpleNamespace(
+        dp_size=2,
+        tp_size=2,
+        ep_size=2,
+        pp_size=2,
+        nnodes=1,
+        use_ray=False,
+        base_gpu_id=0,
+        gpu_id_step=1,
+        attn_dp_size=1,
+        attn_cp_size=1,
+        dcp_size=1,
+        moe_dp_size=1,
+        shared_experts_tp_size=None,
+        dist_timeout=17,
+    )
+    monkeypatch.delenv("SGLANG_PLATFORM", raising=False)
+    monkeypatch.setattr("sglang_tpu.tpu_platform._resolving_view", lambda args: cfg)
+    platform = TpuSRTPlatform()
+    platform.prepare_worker(cfg, tp_rank=1, pp_rank=1, dp_rank=1)
+    session = platform._dp_replica_session
+    # Engine 1 is devices 4..7; stage 1, TP rank 1 is its last.
+    assert (session.device, session.engine_size) == (7, 4)
 
 
 if __name__ == "__main__":
