@@ -66,6 +66,7 @@ from sglang_tpu.hooks.k3_megakernel import (
     skip_k3_decoder_layers,
     skip_k31_indexer_load_check,
 )
+from sglang_tpu.hooks.k3_program import hook_specs as k3_program_hooks
 from sglang_tpu.hooks.kda_weights import (
     bind_glm5_next_kda_weights,
     rehome_kimi_k3_kda_weights,
@@ -77,6 +78,7 @@ from sglang_tpu.hooks.kimi_k3_vision import (
     encode_with_k3_vision_runner,
     pass_through_projected_features,
 )
+from sglang_tpu.hooks.kimi_tokenizer import hook_specs as kimi_tokenizer_hooks
 from sglang_tpu.hooks.logprob_grid import hook_specs as logprob_grid_hooks
 from sglang_tpu.hooks.mhc import (
     hc_ffn_post_pre,
@@ -100,11 +102,13 @@ from sglang_tpu.hooks.pipeline_parallel import (
     skip_spec_op_precompile_without_draft,
 )
 from sglang_tpu.hooks.pp_buffered_kv_budget import reserve_pp_buffered_handoff
+from sglang_tpu.hooks.radix_child_keys import hook_specs as radix_child_keys_hooks
 from sglang_tpu.hooks.row_select import concat_rows as concat_merged_rows
 from sglang_tpu.hooks.row_select import select_rows as select_kept_rows
 from sglang_tpu.hooks.scheduler import initialize_dense_moe_config
 from sglang_tpu.hooks.spec_tp_sync import broadcast_undeferred, sampler_sync_undeferred
 from sglang_tpu.hooks.spec_worker import select_experimental_spec_worker
+from sglang_tpu.hooks.stage_timer import hook_specs as stage_timer_hooks
 from sglang_tpu.hooks.swa_miss_metrics import hook_specs as swa_miss_metrics_hooks
 from sglang_tpu.hooks.twolevel_allreduce import all_reduce as twolevel_all_reduce
 from sglang_tpu.hooks.twolevel_allreduce import (
@@ -488,6 +492,14 @@ HOOKS.extend(swa_miss_metrics_hooks())
 
 HOOKS.extend(hook_specs())
 
+HOOKS.extend(k3_program_hooks())
+
+HOOKS.extend(kimi_tokenizer_hooks())
+
+HOOKS.extend(stage_timer_hooks())
+
+HOOKS.extend(radix_child_keys_hooks())
+
 HOOKS.extend(padded_logits_sampling_hooks())
 
 HOOKS.extend(logprob_grid_hooks())
@@ -537,6 +549,13 @@ def register() -> None:
     add_attention_backend_choices(["flywheel"])
     register_tpu_dsv4_resolution_hooks()
     register_unified_hicache_strategy()
+
+    # Before server arguments name it: --speculative-algorithm K3_PROGRAM. The
+    # registration imports no program module (jax): those load once a server
+    # selects the algorithm.
+    from sglang_tpu.k3_programs.sglang_algorithm import register as register_k3_program
+
+    register_k3_program()
 
     from sglang.srt.plugins.hook_registry import HookRegistry
 
