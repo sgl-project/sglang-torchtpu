@@ -988,6 +988,7 @@ def reference_moe_bridge_and_ffn(
         )
 
         # 5. Expert MoE (gmm_v2_fused_rs_nodedup + _tc_combine_bf16)
+        go_l_ref = go_l.reshape(-1) if w1_l.ndim == 4 else go_l
         moe_out_shard = moe_gmm_local_rs_nodedup(
             hidden_states,
             w1_l,
@@ -998,7 +999,7 @@ def reference_moe_bridge_and_ffn(
             None,
             None,
             None,
-            go_l,
+            go_l_ref,
             local_topk_weights,
             global_topk_ids,
             pnw_l,
@@ -1058,10 +1059,10 @@ def reference_moe_bridge_and_ffn(
             P(),  # wpool_fp8
             P(),  # wpool_scale
             P(),  # pre_expert_norm_w
-            P(expert_axis),  # w1
-            P(expert_axis),  # w2
-            P(expert_axis),  # w1_scale
-            P(expert_axis),  # w2_scale
+            P(None, expert_axis) if w1.ndim == 4 else P(expert_axis),  # w1
+            P(None, expert_axis) if w2.ndim == 4 else P(expert_axis),  # w2
+            P(None, expert_axis) if w1_scale.ndim == 4 else P(expert_axis),  # w1_scale
+            P(None, expert_axis) if w2_scale.ndim == 4 else P(expert_axis),  # w2_scale
             P(),  # post_expert_norm_w
             P(expert_axis),  # group_offset
             P(),  # wunpool_fp8
@@ -2522,7 +2523,7 @@ def fused_moe_full_bridge_and_ffn(
         t_local = attn_s.shape[0]
         he_dim = wp_fp8.shape[1]
         num_base_local = max(1, int(bias.shape[0]) // ep_size)
-        num_local_experts = w1_l.shape[0]
+        num_local_experts = w1_l.shape[1] if w1_l.ndim == 4 else w1_l.shape[0]
         _eplb_rep_prune = (
             num_local_experts - num_base_local
             if (
@@ -2532,7 +2533,8 @@ def fused_moe_full_bridge_and_ffn(
             )
             else 0
         )
-        go_val = go_l[0]
+        go_l_flat = go_l.reshape(-1)
+        go_val = go_l_flat[0]
         my_id = go_val // num_local_experts
         rank_mask_2d = jnp.arange(ep_size, dtype=jnp.int32)[:, None] == my_id
         eff_b2_two_half = b2_two_half and (t_local % 256 == 0)
@@ -4271,7 +4273,7 @@ def fused_moe_full_bridge_and_ffn(
                         None,
                         None,
                         None,
-                        go_l,
+                        go_l_flat,
                         virt_w_c,
                         virt_ids_c,
                         None,
@@ -4311,9 +4313,9 @@ def fused_moe_full_bridge_and_ffn(
                 )
             else:
                 go_l_eff = (
-                    go_l.at[0].set(my_id * (num_local_experts + eff_cm_slots_pipe))
+                    go_l_flat.at[0].set(my_id * (num_local_experts + eff_cm_slots_pipe))
                     if eff_cm_pipe
-                    else go_l
+                    else go_l_flat
                 )
                 out_buf_3d = moe_gmm_local_rs_nodedup(
                     hidden_states,
@@ -4560,10 +4562,10 @@ def fused_moe_full_bridge_and_ffn(
         P(),  # wpool_fp8
         P(),  # wpool_scale
         P(),  # pre_expert_norm_w
-        P(expert_axis),  # w1
-        P(expert_axis),  # w2
-        P(expert_axis),  # w1_scale
-        P(expert_axis),  # w2_scale
+        P(None, expert_axis) if w1.ndim == 4 else P(expert_axis),  # w1
+        P(None, expert_axis) if w2.ndim == 4 else P(expert_axis),  # w2
+        P(None, expert_axis) if w1_scale.ndim == 4 else P(expert_axis),  # w1_scale
+        P(None, expert_axis) if w2_scale.ndim == 4 else P(expert_axis),  # w2_scale
         P(),  # post_expert_norm_w
         P(expert_axis),  # group_offset
         P(),  # wunpool_fp8
