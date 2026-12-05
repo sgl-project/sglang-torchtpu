@@ -33,6 +33,7 @@ from sglang_tpu.dsv4.dsv4_memory_pool import (
 )
 from sglang_tpu.kv_pool import (
     TpuBlockMajorMHATokenToKVPool,
+    TpuLayerMajorMHATokenToKVPool,
     TpuSeqAlongLaneKVPool,
     TpuSplitMLATokenToKVPool,
 )
@@ -111,6 +112,9 @@ class RaidenKVCacheGroups:
     draft_swa_sidecar: Optional[_DraftSwaSidecar] = None
     # Per-full-layer Quest k_summary buffers ((num_blocks, n_sub, 256) fp8) when enabled.
     quest_k_summary: List[torch.Tensor] = field(default_factory=list)
+    # Layer-major root bundles: flat [layer_num * num_blocks, ...] indexed page-outer.
+    full_layer_major_pool: Optional[TpuLayerMajorMHATokenToKVPool] = None
+    swa_layer_major_pool: Optional[TpuLayerMajorMHATokenToKVPool] = None
     # True when any KV pool uses the 5D token-minor SEQ_ALONG_LANE layout.
     seq_along_lane: bool = False
 
@@ -179,6 +183,57 @@ def _block_major_groups(pool: KVCache) -> Optional[RaidenKVCacheGroups]:
     return groups
 
 
+def _layer_major_groups(pool: KVCache) -> Optional[RaidenKVCacheGroups]:
+    """One flat root tensor per namespace for a layer-major pool, else None.
+
+    Each namespace registers ``kv_layer_flat`` (shape ``[layer_num * num_blocks, ...]``,
+    ``_is_view() == False``) and optional ``quest_k_summary_flat`` so Raiden transfers
+    pages using flat ``layer_ord * num_blocks + page`` block IDs without registering
+    non-root per-layer views.
+    """
+    if isinstance(pool, TpuLayerMajorMHATokenToKVPool):
+        has_layers = pool.layer_num > 0
+        groups = RaidenKVCacheGroups(
+            full=pool.page_buffers() if has_layers else [],
+            swa=[],
+            full_layer_ids=[pool.start_layer] if has_layers else [],
+            quest_k_summary=pool.quest_k_summary_page_buffers() if has_layers else [],
+            full_layer_major_pool=pool if has_layers else None,
+        )
+    elif isinstance(pool, SWAKVPool) and (
+        isinstance(pool.full_kv_pool, TpuLayerMajorMHATokenToKVPool)
+        or isinstance(pool.swa_kv_pool, TpuLayerMajorMHATokenToKVPool)
+    ):
+        if not (
+            isinstance(pool.full_kv_pool, TpuLayerMajorMHATokenToKVPool)
+            and isinstance(pool.swa_kv_pool, TpuLayerMajorMHATokenToKVPool)
+        ):
+            raise RuntimeError(
+                "Raiden layer-major SWAKVPool requires both full_kv_pool and "
+                "swa_kv_pool to be TpuLayerMajorMHATokenToKVPool."
+            )
+        mapping = pool.layers_mapping
+        full_ids = sorted(layer for layer, (_, swa) in mapping.items() if not swa)
+        swa_ids = sorted(layer for layer, (_, swa) in mapping.items() if swa)
+        groups = RaidenKVCacheGroups(
+            full=pool.full_kv_pool.page_buffers() if full_ids else [],
+            swa=pool.swa_kv_pool.page_buffers() if swa_ids else [],
+            full_layer_ids=full_ids[:1],
+            swa_layer_ids=swa_ids[:1],
+            quest_k_summary=(
+                pool.full_kv_pool.quest_k_summary_page_buffers() if full_ids else []
+            ),
+            full_layer_major_pool=pool.full_kv_pool if full_ids else None,
+            swa_layer_major_pool=pool.swa_kv_pool if swa_ids else None,
+        )
+    else:
+        return None
+    _assert_root_buffers("layer-major full KV", groups.full)
+    _assert_root_buffers("layer-major SWA KV", groups.swa)
+    _assert_root_buffers("layer-major Quest k_summary", groups.quest_k_summary)
+    return groups
+
+
 def get_raiden_kv_caches(
     pool: KVCache, draft_pool: Optional[KVCache] = None
 ) -> RaidenKVCacheGroups:
@@ -235,6 +290,9 @@ def get_raiden_kv_caches(
         bundles = _block_major_groups(current_pool)
         if bundles is not None:
             return bundles
+        layer_major = _layer_major_groups(current_pool)
+        if layer_major is not None:
+            return layer_major
         is_hybrid = isinstance(current_pool, HybridLinearKVPool)
         split_pool = current_pool.full_kv_pool if is_hybrid else current_pool
         if isinstance(split_pool, TpuSplitMLATokenToKVPool):
@@ -383,14 +441,15 @@ def get_raiden_kv_caches(
                 f"Raiden requires uniform {name} block counts; got "
                 f"{sorted(block_counts)}"
             )
-    quest_k_summary: List[torch.Tensor] = []
-    get_quest_k_summary = getattr(pool, "get_quest_k_summary", None)
-    if callable(get_quest_k_summary) and not isinstance(pool, DSV4TPUTokenToKVPool):
-        for layer_id in groups.full_layer_ids:
-            buf = get_quest_k_summary(layer_id)
-            if buf is not None:
-                quest_k_summary.append(buf)
-        _assert_root_buffers("quest k_summary", quest_k_summary)
+    quest_k_summary: List[torch.Tensor] = list(groups.quest_k_summary)
+    if not quest_k_summary and groups.full_layer_major_pool is None:
+        get_quest_k_summary = getattr(pool, "get_quest_k_summary", None)
+        if callable(get_quest_k_summary) and not isinstance(pool, DSV4TPUTokenToKVPool):
+            for layer_id in groups.full_layer_ids:
+                buf = get_quest_k_summary(layer_id)
+                if buf is not None:
+                    quest_k_summary.append(buf)
+            _assert_root_buffers("quest k_summary", quest_k_summary)
 
     return RaidenKVCacheGroups(
         full=full,
@@ -413,5 +472,7 @@ def get_raiden_kv_caches(
         draft_is_swa=draft_is_swa,
         draft_swa_sidecar=draft_swa_sidecar,
         quest_k_summary=quest_k_summary,
+        full_layer_major_pool=groups.full_layer_major_pool,
+        swa_layer_major_pool=groups.swa_layer_major_pool,
         seq_along_lane=seq_along_lane,
     )

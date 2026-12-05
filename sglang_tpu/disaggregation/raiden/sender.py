@@ -1526,11 +1526,7 @@ class RaidenKVSender(CommonKVSender):
             if state_indices is not None
             else None
         )
-        blocks = (
-            kv_indices.tolist()
-            if hasattr(kv_indices, "tolist")
-            else [int(x) for x in kv_indices]
-        )
+        blocks = self.kv_mgr._full_blocks_from_kv_indices(kv_indices)
         start = self.kv_mgr.append_send_blocks(
             self.bootstrap_room,
             blocks,
@@ -1542,7 +1538,10 @@ class RaidenKVSender(CommonKVSender):
             return  # aborted while this chunk was being computed
         if self.kv_mgr.chunked_transfer and not self._last_chunk:
             self.kv_mgr.offer_chunk(
-                self.bootstrap_room, start, blocks, self.num_kv_indices
+                self.bootstrap_room,
+                start,
+                blocks,
+                self.num_kv_indices * self.kv_mgr._full_block_multiplier(),
             )
         elif not self._last_chunk and self.kv_mgr._pipeline is not None:
             # A pipeline stage moves pages already final (a cached prefix,

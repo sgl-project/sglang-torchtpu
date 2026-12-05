@@ -311,6 +311,15 @@ class RaidenReceiverMixin:
                     "use equal attention TP on prefill and decode or set "
                     "SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K=0."
                 )
+            if (
+                self._full_layer_major_pool is not None
+                or self._swa_layer_major_pool is not None
+            ):
+                raise NotImplementedError(
+                    "Raiden push resharding does not support layer-major KV bundles "
+                    f"yet (got {len(bootstrap_infos)} prefill sources for one decode "
+                    "rank); use equal attention TP on prefill and decode."
+                )
             # Asymmetric attention TP (decode attn TP < prefill attn TP): one
             # decode rank is fed by several prefill ranks, each pushing its
             # head-slice strided into the wider decode block. The plan stages
@@ -1826,9 +1835,7 @@ class RaidenKVReceiver(CommonKVReceiver):
             return
         self.kv_mgr.register_decode_request(
             self.bootstrap_room,
-            kv_indices.tolist()
-            if hasattr(kv_indices, "tolist")
-            else [int(x) for x in kv_indices],
+            self.kv_mgr._full_blocks_from_kv_indices(kv_indices),
             self.kv_mgr._swa_blocks_from_state_indices(state_indices),
             aux_index,
             self.bootstrap_infos,

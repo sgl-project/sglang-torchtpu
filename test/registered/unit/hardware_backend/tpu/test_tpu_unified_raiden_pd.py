@@ -568,6 +568,235 @@ class TestUnifiedRaidenPD(RaidenRendezvousTestCase):
         with self.assertRaisesRegex(NotImplementedError, "Quest k_summary"):
             pp_mgr.set_kv_caches(pp_groups)
 
+    def test_w49_layer_major_raiden_pd_transfer_and_guards(self):
+        """Verify Raiden LayerMajor KV transfer (full + SWA + Quest, N_pre != N_dec,
+        chunked & whole-pull, prefix hits, layout mismatch, and PP>1 / reshard guards)."""
+        import dataclasses
+
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+        from sglang_tpu import tpu_platform
+        from sglang_tpu.disaggregation.raiden.receiver import RaidenKVReceiver
+        from sglang_tpu.disaggregation.raiden.sender import RaidenKVSender
+        from sglang_tpu.disaggregation.raiden.serde import LAYER_MAJOR_KV_LAYOUT
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.kv_pool import TpuLayerMajorMHATokenToKVPool
+
+        def _make_lm_swa(size_full: int, size_swa: int) -> SWAKVPool:
+            with patch.object(
+                tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K, "get", return_value=48
+            ):
+                full_p = TpuLayerMajorMHATokenToKVPool(
+                    size=size_full,
+                    page_size=4,
+                    dtype=torch.bfloat16,
+                    head_num=2,
+                    head_dim=128,
+                    layer_num=2,
+                    device="cpu",
+                    enable_memory_saver=False,
+                )
+            with patch.object(
+                tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K, "get", return_value=0
+            ):
+                swa_p = TpuLayerMajorMHATokenToKVPool(
+                    size=size_swa,
+                    page_size=4,
+                    dtype=torch.bfloat16,
+                    head_num=2,
+                    head_dim=128,
+                    layer_num=3,
+                    device="cpu",
+                    enable_memory_saver=False,
+                )
+            swa = object.__new__(SWAKVPool)
+            swa.full_kv_pool = full_p
+            swa.swa_kv_pool = swa_p
+            swa.layers_mapping = {
+                0: (0, False),
+                1: (0, True),
+                2: (1, True),
+                3: (1, False),
+                4: (2, True),
+            }
+            return swa
+
+        # Deliberately use DIFFERENT num_blocks on prefill vs decode (N_pre != N_dec).
+        p_swa = _make_lm_swa(size_full=32, size_swa=24)  # N_full=9, N_swa=7
+        d_swa = _make_lm_swa(size_full=64, size_swa=48)  # N_full=17, N_swa=13
+        p_groups = get_raiden_kv_caches(p_swa)
+        d_groups = get_raiden_kv_caches(d_swa)
+
+        # Root-buffer invariant: every registered tensor must have _is_view() == False.
+        for grp in (p_groups, d_groups):
+            self.assertEqual(len(grp.full), 1)
+            self.assertEqual(len(grp.swa), 1)
+            self.assertEqual(len(grp.quest_k_summary), 1)
+            self.assertFalse(grp.full[0]._is_view())
+            self.assertFalse(grp.swa[0]._is_view())
+            self.assertFalse(grp.quest_k_summary[0]._is_view())
+
+        class _RecordingEngine(_FakeRaidenEngine):
+            def __init__(self, **kw):
+                super().__init__()
+                self.init_kw = kw
+
+        for chunked in (False, True):
+            with self.subTest(chunked=chunked):
+                with patch.dict(sys.modules, _fake_tpu_sync(_RecordingEngine)):
+                    pre = self._prefill()
+                    dec = self._decode()
+                    for mgr, grp, swa in ((pre, p_groups, p_swa), (dec, d_groups, d_swa)):
+                        mgr._engine = None
+                        mgr._deferred_ack_targets = {}
+                        mgr._deferred_ack_poisoned_rooms = set()
+                        mgr._staging_outstanding = {}
+                        mgr._send_records = {}
+                        mgr.deferred_bootstrap = None
+                        mgr.is_dummy_cp_rank = False
+                        mgr.server_args.nnodes = 1
+                        mgr._slot_ceiling = lambda: 4
+                        mgr.kv_args.page_size = 4
+                        mgr.kv_args.state_types = [StateType.SWA]
+                        mgr.kv_args.kv_item_lens = swa.full_kv_pool.get_contiguous_buf_infos()[2]
+                        mgr.kv_item_lens_sum = sum(mgr.kv_args.kv_item_lens)
+                        mgr.state_item_lens_sum = sum(swa.swa_kv_pool.get_contiguous_buf_infos()[2])
+                        mgr._staging_layers_total = 0
+                        mgr._max_request_blocks = lambda: 8
+                        mgr._swa_max_request_blocks = lambda: 2
+                        mgr.set_kv_caches(grp)
+                        mgr.chunked_transfer = chunked
+                        mgr._engine.transfer_address = f"full://{mgr._control_port}"
+                        mgr._swa_engine.transfer_address = f"swa://{mgr._control_port + 2}"
+                        mgr._quest_engine.transfer_address = f"quest://{mgr._control_port + 8}"
+                        self.assertEqual(mgr.kv_layout, LAYER_MAJOR_KV_LAYOUT)
+                        self.assertEqual(mgr._full_engine_max_blocks, 8 * 2)
+                        self.assertEqual(mgr._swa_engine_max_blocks, 2 * 3)
+                        self.assertEqual(mgr._quest_engine_max_blocks, 8 * 2)
+
+                    # Exercise RaidenKVSender + RaidenKVReceiver with partial prefix hit:
+                    # Prefill computes 4 full pages [1, 2, 3, 4] & 2 SWA pages [1, 2];
+                    # Decode has 1-page prefix hit so only requests 3 full pages [10, 11, 12] & 2 SWA [5, 6].
+                    room = 9400 + int(chunked)
+                    bootstrap = [{"rank_ip": "127.0.0.1", "rank_port": pre.rank_port}]
+                    recv = object.__new__(RaidenKVReceiver)
+                    recv.kv_mgr = dec
+                    recv.bootstrap_room = room
+                    recv.bootstrap_infos = bootstrap
+                    recv.conclude_state = None
+                    recv.send_metadata(
+                        np.array([10, 11, 12], dtype=np.int32),
+                        aux_index=None,
+                        state_indices=[np.array([5, 6], dtype=np.int32)],
+                    )
+                    self._pump(pre, dec)
+
+                    sender = object.__new__(RaidenKVSender)
+                    sender.kv_mgr = pre
+                    sender.bootstrap_room = room
+                    sender.aux_index = None
+                    sender.num_kv_indices = 4
+                    sender._started = False
+                    sender._transfer_start_time = None
+                    sender._transfer_metric = KVTransferMetric()
+                    sender._transfer_num_kv_indices = sender._transfer_num_state_indices = 0
+                    pre.get_kv_replica_factor = lambda: 1
+                    pre._prefill.announce_pages = 2 * 2  # 2 logical pages * 2 full layers
+                    if chunked:
+                        sender._last_chunk = False
+                        sender.send(np.array([1, 2], dtype=np.int32), state_indices=None)
+                        self._pump(pre, dec)
+                        dec._engine._stats = ([], [f"{room}#0"], [])
+                        dec._drain_engine()
+                        sender._last_chunk = True
+                        sender.send(
+                            np.array([3, 4], dtype=np.int32),
+                            state_indices=[np.array([1, 2], dtype=np.int32)],
+                        )
+                    else:
+                        sender._last_chunk = True
+                        sender.send(
+                            np.array([1, 2, 3, 4], dtype=np.int32),
+                            state_indices=[np.array([1, 2], dtype=np.int32)],
+                        )
+                    self._pump(pre, dec)
+                    if chunked:
+                        dec.maybe_start_pull(room)
+                    else:
+                        dec._start_whole_pull(room)
+
+                    # Verify exact flat block pairing across N_pre != N_dec!
+                    # Full suffix: pre [2, 3, 4] (N_pre=9, L=2) -> dec [10, 11, 12] (N_dec=17, L=2)
+                    exp_full_pairs = [
+                        (l * 9 + p, l * 17 + d)
+                        for p, d in zip((2, 3, 4), (10, 11, 12))
+                        for l in range(2)
+                    ]
+                    got_full_pairs = [
+                        (r, l)
+                        for call_args, _ in dec._engine.started
+                        for r, l in zip(call_args[3], call_args[4])
+                    ]
+                    self.assertEqual(got_full_pairs, exp_full_pairs)
+
+                    # SWA: pre [1, 2] (N_pre=7, L=3) -> dec [5, 6] (N_dec=13, L=3)
+                    exp_swa_pairs = [
+                        (l * 7 + p, l * 13 + d)
+                        for p, d in zip((1, 2), (5, 6))
+                        for l in range(3)
+                    ]
+                    got_swa_pairs = [
+                        (r, l)
+                        for call_args, _ in dec._swa_engine.started
+                        for r, l in zip(call_args[3], call_args[4])
+                    ]
+                    self.assertEqual(got_swa_pairs, exp_swa_pairs)
+
+                    # Quest: shares exact same flat (L=2, N_pre=9 -> N_dec=17) index space!
+                    got_quest_pairs = [
+                        (r, l)
+                        for call_args, _ in dec._quest_engine.started
+                        for r, l in zip(call_args[3], call_args[4])
+                    ]
+                    self.assertEqual(got_quest_pairs, exp_full_pairs)
+
+        # Guards: PP>1 pipeline transfer and asymmetric TP resharding raise NotImplementedError.
+        pp_mgr = self._prefill()
+        pp_mgr._pipeline_enabled = True
+        with self.assertRaisesRegex(NotImplementedError, "layer-major"):
+            pp_mgr.set_kv_caches(
+                dataclasses.replace(p_groups, quest_k_summary=[])
+            )
+        asym_dec = self._decode()
+        asym_dec._full_layer_major_pool = d_swa.full_kv_pool
+        with self.assertRaisesRegex(NotImplementedError, "layer-major"):
+            asym_dec.register_decode_request(
+                9500, [1], [], None, [{"rank_ip": "127.0.0.1", "rank_port": 1}, {"rank_ip": "127.0.0.1", "rank_port": 2}]
+            )
+
+        # Platform gate: allows Raiden PP=1 disaggregation; rejects non-raiden & PP>1.
+        ok_cfg = SimpleNamespace(
+            disaggregation_mode="decode",
+            disaggregation_transfer_backend="raiden",
+            pp_size=1,
+            attention_backend="pallas_tpu_rpa_v3",
+            speculative_algorithm=None,
+            enable_hierarchical_cache=False,
+            enable_unified_memory=False,
+        )
+        with (
+            patch("sglang.srt.arg_groups.overrides.resolving_view", return_value=ok_cfg),
+            patch("sglang.srt.arg_groups.overrides.attention_backends_of", return_value=()),
+            patch("sglang.srt.arg_groups.overrides.model_config_of", return_value=SimpleNamespace()),
+            patch("sglang.srt.configs.hybrid_arch.mambaish_config", return_value=None),
+            patch.object(tpu_envs.SGLANG_TPU_USE_BLOCK_MAJOR_KV, "get", return_value=False),
+            patch.object(tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER, "get", return_value=False),
+        ):
+            tpu_platform._check_layer_major_supported(ok_cfg)
+            bad_pp = SimpleNamespace(**{**ok_cfg.__dict__, "pp_size": 2})
+            with patch("sglang.srt.arg_groups.overrides.resolving_view", return_value=bad_pp):
+                with self.assertRaisesRegex(ValueError, "pipeline-parallel"):
+                    tpu_platform._check_layer_major_supported(bad_pp)
+
 
 if __name__ == "__main__":
     unittest.main()

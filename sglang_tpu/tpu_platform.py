@@ -166,10 +166,7 @@ def _check_layer_major_supported(server_args) -> None:
         )
     cfg = resolving_view(server_args)
     if cfg.disaggregation_mode != "null":
-        raise ValueError(
-            "SGLANG_TPU_USE_LAYER_MAJOR_KV / SGLANG_TPU_MUSE_DECODE_STEP_C_KN "
-            f"is gated off on P/D disaggregation (disaggregation_mode={cfg.disaggregation_mode!r})."
-        )
+        _check_layer_major_disaggregation(cfg)
     for backend in (cfg.attention_backend, *attention_backends_of(cfg)):
         if backend != "pallas_tpu_rpa_v3":
             raise ValueError(
@@ -195,6 +192,25 @@ def _check_layer_major_supported(server_args) -> None:
         raise ValueError(
             "SGLANG_TPU_USE_LAYER_MAJOR_KV / SGLANG_TPU_MUSE_DECODE_STEP_C_KN "
             "does not support hybrid linear-attention models."
+        )
+
+
+def _check_layer_major_disaggregation(cfg) -> None:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    backend = getattr(cfg, "disaggregation_transfer_backend", None)
+    if backend != "raiden":
+        raise ValueError(
+            "SGLANG_TPU_USE_LAYER_MAJOR_KV / SGLANG_TPU_MUSE_DECODE_STEP_C_KN "
+            "supports P/D disaggregation over the raiden transfer backend only; got "
+            f"--disaggregation-transfer-backend {backend!r}."
+        )
+    pp_size = int(getattr(cfg, "pp_size", 1) or 1)
+    if pp_size > 1 or tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get():
+        raise ValueError(
+            "SGLANG_TPU_USE_LAYER_MAJOR_KV / SGLANG_TPU_MUSE_DECODE_STEP_C_KN "
+            "does not support pipeline-parallel P/D disaggregation yet; use pp_size=1 "
+            f"and unset {tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.name}."
         )
 
 
