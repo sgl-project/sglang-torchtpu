@@ -130,53 +130,23 @@ class Wave:
         ]
 
 
-def _deal(num: int, ranks: Sequence[int], world: int) -> tuple[int, ...]:
-    """``num`` units dealt in turn over ``ranks``: each rank's count."""
-    counts = [0] * world
-    for k, rank in enumerate(ranks):
-        counts[rank] = num // len(ranks) + int(k < num % len(ranks))
-    return tuple(counts)
-
-
-def plan_waves(
-    num_units: int,
-    tiles_per_clip: int,
-    world: int,
-    *,
-    lead_rank: int | None = None,
-    lead_units: int = 1,
-) -> list[Wave]:
+def plan_waves(num_units: int, tiles_per_clip: int, world: int) -> list[Wave]:
     """The gather waves of a flat decode: ``world * ceil(tiles_per_clip /
     world)`` units each (about a clip), dealt in turn over every rank; a tail
-    shorter than one unit a rank joins the wave before it. With a
-    ``lead_rank``, the first wave gives it ``lead_units`` units (at least one,
-    at most a clip's share) and every other rank a clip's share: the rank that
-    streams the mp4 starts its save after its first unit (minimax_h3/stream.py)."""
+    shorter than one unit a rank joins the wave before it."""
     if world < 2 or num_units < world:
         raise ValueError(f"{num_units} units cannot be dealt over {world} ranks")
-    per_rank = math.ceil(tiles_per_clip / world)
-    waves = []
-    start = 0
-    if lead_rank is not None:
-        if not 0 <= lead_rank < world:
-            raise ValueError(f"lead rank {lead_rank} outside {world} ranks")
-        lead = min(max(int(lead_units), 1), per_rank)
-        size = min(num_units, (world - 1) * per_rank + lead)
-        # Every other rank keeps at least one unit of the wave.
-        lead = max(1, min(lead, size - (world - 1)))
-        others = [rank for rank in range(world) if rank != lead_rank]
-        counts = list(_deal(size - lead, others, world))
-        counts[lead_rank] = lead
-        waves.append(Wave(0, size, tuple(counts)))
-        start = size
-    step = world * per_rank
-    bounds = list(range(start, num_units, step)) + [num_units]
+    step = world * math.ceil(tiles_per_clip / world)
+    bounds = list(range(0, num_units, step)) + [num_units]
     regular = list(zip(bounds[:-1], bounds[1:]))
     if len(regular) > 1 and regular[-1][1] - regular[-1][0] < world:
         tail = regular.pop()
         regular[-1] = (regular[-1][0], tail[1])
+    waves = []
     for lo, hi in regular:
-        waves.append(Wave(lo, hi, _deal(hi - lo, range(world), world)))
+        size = hi - lo
+        counts = tuple(size // world + int(r < size % world) for r in range(world))
+        waves.append(Wave(lo, hi, counts))
     return waves
 
 
@@ -194,8 +164,6 @@ def run_flat_decode(
     decode_temporal: Callable[[object, torch.Tensor], torch.Tensor],
     rank: int,
     all_gather: Callable[[torch.Tensor], Sequence[torch.Tensor]],
-    *,
-    after_first_unit: Callable[[], None] | None = None,
 ) -> torch.Tensor:
     """Decode this rank's units wave by wave and run the stock decode on them.
 
@@ -206,8 +174,7 @@ def run_flat_decode(
     tiled decode, and every rank's outputs come from equal-shape all-gathers,
     so the result is bit-identical to the stock path. The tiles the stock code
     slices must equal the decoded units: shapes are checked at once, values on
-    the device and read once after the decode. ``after_first_unit`` runs once,
-    after this rank's first unit of the first wave.
+    the device and read once after the decode.
     """
     results: dict[int, torch.Tensor] = {}
     template: list[torch.Tensor] = []
@@ -219,15 +186,7 @@ def run_flat_decode(
         owners = wave.owners()
         mine = [wave.start + i for i, owner in enumerate(owners) if owner == rank]
         width = max(wave.counts)
-        hook = after_first_unit if index == 0 else None
-        local = []
-        for unit in mine:
-            local.append(vae.decode(plan.units[unit]))
-            if hook is not None:
-                hook()
-                hook = None
-        if hook is not None:
-            hook()
+        local = [vae.decode(plan.units[unit]) for unit in mine]
         if local:
             template[:] = local[:1]
         if not template:
@@ -315,40 +274,22 @@ def flat_decode_temporal(vae, z, on_frames=None):
         get_tile_parallel_state,
     )
 
+    stock = functools.partial(type(vae).decode_temporal, on_frames=on_frames)
     rank, world = get_tile_parallel_state()
     plan = plan_units(vae, z, world)
     if plan is None:
-        return type(vae).decode_temporal(vae, z, on_frames=on_frames)
+        return stock(vae, z)
     from sglang.multimodal_gen.runtime.distributed import (
         get_decode_parallel_group_coordinator,
     )
-    from sglang_tpu.multimodal_gen.minimax_h3 import stream as minimax_h3_stream
 
     group = get_decode_parallel_group_coordinator()
-    output_rank = minimax_h3_stream.output_rank(group)
-    writer = None
-    if output_rank == rank and on_frames is None:
-        # The output rank streams the mp4 from the frames decode_temporal finishes.
-        writer = minimax_h3_stream.clip_writer(vae)
-    waves = plan_waves(
-        len(plan.units),
-        plan.tiles_per_clip,
-        world,
-        lead_rank=minimax_h3_stream.lead_rank(group, output_rank),
-    )
-    output = run_flat_decode(
+    return run_flat_decode(
         vae,
         z,
         plan,
-        waves,
-        functools.partial(
-            type(vae).decode_temporal,
-            on_frames=on_frames if writer is None else writer,
-        ),
+        plan_waves(len(plan.units), plan.tiles_per_clip, world),
+        stock,
         rank,
         lambda tensor: group.all_gather(tensor, separate_tensors=True),
-        after_first_unit=writer.start if writer is not None else None,
     )
-    if writer is not None:
-        writer.finish()
-    return output
