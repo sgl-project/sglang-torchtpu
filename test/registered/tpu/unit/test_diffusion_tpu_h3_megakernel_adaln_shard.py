@@ -172,18 +172,19 @@ def _table_shape(proj) -> tuple[int, int, int]:
     return (proj.expand_ratio, proj.modality_num, proj.hidden_size)
 
 
-def _kernel_config(arch, layers: int):
+def _kernel_config(arch, layers: int, devices: int = 1):
     """``pack.config_from_arch`` without JAX (a stand-in ``Config``)."""
     if _HAS_JAX:
-        return pack.config_from_arch(arch, layers)
+        return pack.config_from_arch(arch, layers, devices)
+    heads = pack.padded_heads(arch.num_attention_heads, devices)
     return SimpleNamespace(
         hidden=arch.hidden_size,
-        heads=arch.num_attention_heads,
+        heads=heads,
         head_dim=arch.attention_head_dim,
         ffn=arch.ffn_hidden_size,
         layers=layers,
         rope_dims=6 * arch.rope_inv_freq_len,
-        width=arch.num_attention_heads * arch.attention_head_dim,
+        width=heads * arch.attention_head_dim,
     )
 
 
@@ -312,6 +313,9 @@ def _enable_patches(op, *, shard: bool, vouch: bool = False, structured=False):
         )
         stack.enter_context(patch.object(hook, "unsupported_reason", return_value=None))
         stack.enter_context(patch.object(hook, "_op_for", return_value=op))
+        # _block_model's DiTs skip the constructor's Ulysses head check (2
+        # heads at every world): a refusal keeps their blocks.
+        stack.enter_context(patch.object(hook, "_unsplit_heads", return_value=None))
         if not _HAS_JAX:
             stack.enter_context(
                 patch.object(pack, "config_from_arch", side_effect=_kernel_config)

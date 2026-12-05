@@ -846,12 +846,70 @@ class TestMegakernelRefusals(CustomTestCase):
     def test_supported_layout_passes_and_heads_must_split(self):
         with _support():
             self.assertIsNone(hook.unsupported_reason(self.model, hook.Options()))
-        # Ulysses must split the heads (2 heads here).
+        # Heads Ulysses cannot split run padded (2 heads here: 4 at Ulysses
+        # 4), up to the kernel's 64.
         with _support(ulysses=(4, 0), world=(4, 0)):
-            self.assertIn(
-                "heads that split 4 ways",
-                hook.unsupported_reason(self.model, hook.Options()),
-            )
+            self.assertIsNone(hook.unsupported_reason(self.model, hook.Options()))
+            with patch.object(hook, "MAX_HEADS", 2):
+                self.assertIn(
+                    "2 heads pad to 4 at Ulysses 4, over the kernel's 2",
+                    hook.unsupported_reason(self.model, hook.Options()),
+                )
+
+    def test_unsplit_heads_pass_the_dit_check_only_for_the_kernel(self):
+        # allow_padded_heads (AROUND the DiT's head check): H3's 56 heads at
+        # Ulysses 16 and TP 1 pass; heads that split, TP > 1 or more than
+        # the kernel's 64 padded heads reach sglang's own check.
+        calls = []
+
+        def validate(**kwargs):
+            calls.append(kwargs)
+
+        allowed = dict(num_heads=56, tp_size=1, ulysses_size=16)
+        self.assertIsNone(hook.allow_padded_heads(validate, **allowed))
+        self.assertEqual(calls, [])
+        for kwargs in (
+            dict(num_heads=56, tp_size=1, ulysses_size=8),
+            dict(num_heads=56, tp_size=2, ulysses_size=16),
+            dict(num_heads=65, tp_size=1, ulysses_size=2),
+        ):
+            hook.allow_padded_heads(validate, **kwargs)
+        self.assertEqual(len(calls), 3)
+
+    def test_the_hooked_dit_builds_where_ulysses_cannot_split_its_heads(self):
+        # 2 heads at Ulysses 4: through the applied hooks the DiT's own init
+        # check passes (the kernel will pad them to 4); a raising check shows
+        # the hook skipped it.
+        with _hooked(), patch.object(dit, "get_ulysses_ctx", return_value=(4, 0)):
+            model = _tiny_model(device="meta")
+        self.assertEqual(len(model.blocks), 2)
+
+        def refuse(**kwargs):
+            raise ValueError("refused")
+
+        with self.assertRaisesRegex(ValueError, "refused"):
+            hook.allow_padded_heads(refuse, num_heads=2, tp_size=1, ulysses_size=2)
+
+    def test_a_refused_kernel_raises_when_the_heads_need_it(self):
+        # The DiT built past its head check (allow_padded_heads): its torch
+        # blocks cannot run, so a refusal raises instead of keeping them.
+        model = _tiny_model(device="meta")  # 2 heads
+        with (
+            patch.object(hook, "unsupported_reason", return_value="--lora"),
+            patch.object(hook, "_ranks_agree", lambda why: why),
+            patch.object(hook, "_world_size", return_value=4),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, r"2 heads do not split over 4 Ulysses ranks"
+            ):
+                hook.enable(model)
+        model.__dict__.pop(hook._STATE, None)
+        with (
+            patch.object(hook, "unsupported_reason", return_value="--lora"),
+            patch.object(hook, "_ranks_agree", lambda why: why),
+            patch.object(hook, "_world_size", return_value=2),
+        ):
+            self.assertFalse(hook.enable(model))
 
     def test_each_refusal(self):
         from sglang.multimodal_gen.runtime.layers.linear import UnquantizedLinearMethod
@@ -1509,7 +1567,7 @@ class TestMegakernelHook(CustomTestCase):
                     plugins._reset_lifecycle_for_tests()
 
         served = list(hooks.H3_MEGAKERNEL_HOOKS)
-        self.assertEqual(len(served), 8)
+        self.assertEqual(len(served), 9)
         with startup(served):
             plugins.apply_plugin_hooks()
             for target, name, hook_type in served:
@@ -2239,6 +2297,70 @@ def _small_stack_errors(devices: int, races: bool, bugs: list[str]) -> dict:
     }
 
 
+def _padded_heads_outputs(heads: int, runs: list[tuple[int, int]]) -> dict:
+    """A ``heads``-head model's kernel rows (sglang's 2 blocks: block 0 at a
+    fixed max, block 1 online) on each of ``runs``' (devices, kernel heads):
+    ``kernel heads`` above ``heads`` pads the weights with zero heads
+    (pack.padded_heads' layout), at the same packed rows on every run (the
+    small tiling cuts them the same at 1 to 8 devices). Returns per run its
+    bits' digest and its error against sglang's fp32 blocks, the bf16 floor,
+    and for each run after the first the elements that differ from the first
+    and their largest difference."""
+    import dataclasses
+    import hashlib
+
+    import jax
+    from jax.sharding import Mesh
+
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import tiling as tl
+
+    arch = _arch(heads=heads)
+    blocks = _blocks(arch, 2, norm_scales=(1.0, 3.0))
+    tokens = _SMALL_ROWS * max(4, *(devices for devices, _ in runs))
+    used = tokens - _SMALL_ROWS - 37
+    request = _request(arch, tokens, used)
+    truth = _eager_stack(blocks, request, arch, fp32=True)[:used].numpy()
+    served = _eager_stack(blocks, request, arch, fp32=False)[:used].numpy()
+    tiling = tl.Tiling(**_SMALL_TILING)
+    outs, result = [], {"floor": _rel(served, truth), "runs": []}
+    for devices, kernel_heads in runs:
+        config = dataclasses.replace(pack.config_from_arch(arch, 2), heads=kernel_heads)
+        stack = hook.H3MegakernelStack(
+            _bare_model(),
+            [block.adaln_proj for block in blocks],
+            pack.pack_blocks(blocks, config, free_originals=False),
+            None,
+            config,
+            devices=devices,
+            options=hook.Options(),
+        )
+        with torch.no_grad():
+            onehot, cos, sin, tables, used_t = stack.operands(
+                request["adaln_input"],
+                request["combined"],
+                request["cos_sin_cache"],
+                request["cu_seqlens"],
+            )
+        args = (request["x"], onehot, cos, sin, tables, used_t)
+        args += tuple(getattr(stack, name) for name in layout.WEIGHT_ORDER)
+        mesh = Mesh(np.asarray(jax.devices()[:devices]), ("sp",))
+        got = _run_op(mesh, config, tiling, tuple(map(_to_jax, args)), False)[:used]
+        outs.append(got)
+        run = {
+            "devices": devices,
+            "heads": kernel_heads,
+            "sha": hashlib.sha256(got.tobytes()).hexdigest()[:16],
+            "finite": bool(np.isfinite(got).all()),
+            "kernel": _rel(got, truth),
+        }
+        if len(outs) > 1:
+            diff = np.abs(got - outs[0])
+            run["differ"] = int((got != outs[0]).sum())
+            run["max_diff"] = float(diff.max())
+        result["runs"].append(run)
+    return result
+
+
 def _run_errors(args: list[str], devices: int, timeout: int = 3600) -> dict:
     """This file's ``args`` mode in a fresh process with ``devices`` CPU
     devices; its last stdout line, as JSON."""
@@ -2288,6 +2410,50 @@ class TestMegakernelStackSmall(CustomTestCase):
             self.assertGreater(error, _BUG_RATIO * errors["floor"], bug)
 
 
+@_needs(_HAS_JAX, "JAX")
+class TestMegakernelPaddedHeads(CustomTestCase):
+    def test_zero_heads_keep_the_real_heads_bits(self):
+        # 6 heads at 4 devices pad to 8 (2 a device, the bulk exchange): the
+        # rows equal 6 heads' unpadded runs at 2 devices (3 a device) and 1
+        # device bit for bit, and so does 6 heads padded to 12 at 4 devices.
+        errors = _run_errors(
+            ["--padded-heads", "6", "4:8,2:6,1:6,4:12"], devices=4, timeout=3600
+        )
+        first, *others = errors["runs"]
+        self.assertTrue(first["finite"])
+        self.assertLess(first["kernel"], _FLOOR_RATIO * errors["floor"])
+        for run in others:
+            self.assertEqual(run["differ"], 0, run)
+            self.assertEqual(run["sha"], first["sha"], run)
+
+    def test_padded_config_and_weights(self):
+        # 56 heads: unchanged at 8, 4 and 2 devices, 64 at 16 (zero heads
+        # after the real ones, which keep their columns).
+        self.assertEqual(
+            [pack.padded_heads(56, n) for n in (1, 2, 4, 8, 16)], [56] * 4 + [64]
+        )
+        arch = _arch(heads=6)
+        (block,) = _blocks(arch, 1)
+        config = _kernel_config(arch, 1)
+        padded = pack.config_from_arch(arch, 1, 4)
+        self.assertEqual(padded.heads, 8)
+        tiles = pack.tile_widths(padded)
+        wqkv = pack._packed_projection(block, "wqkv", padded, tiles)
+        wo = pack._packed_projection(block, "wo", padded, tiles)
+        real = pack._packed_projection(block, "wqkv", config, pack.tile_widths(config))
+        self.assertEqual(tuple(wqkv.shape), (4, 256, 768))
+        self.assertTrue(torch.equal(wqkv[:3], real))
+        self.assertFalse(wqkv[3:].any())
+        self.assertEqual(tuple(wo.shape[1:]), (8 * 128, 256))
+        self.assertTrue(
+            torch.equal(
+                wo[:, : 6 * 128],
+                pack._packed_projection(block, "wo", config, pack.tile_widths(config)),
+            )
+        )
+        self.assertFalse(wo[:, 6 * 128 :].any())
+
+
 # The served options at a small size: 2 devices of 256 rows, one head a
 # device, 2 blocks (block 0 at a fixed max, block 1 online).
 _SERVED_DEVICES = 2
@@ -2315,7 +2481,7 @@ def _from_jax(array) -> torch.Tensor:
     return torch.from_numpy(np.array(array))
 
 
-def _served_small_errors() -> dict:
+def _served_small_errors(heads: int | None = None) -> dict:
     """The served options (_SERVED_*) through ``enable`` and one request of
     ``_SERVED_STEPS`` steps on the stack's forward, against sglang's blocks.
 
@@ -2325,7 +2491,8 @@ def _served_small_errors() -> dict:
     of ``_SERVED_DEVICES``: the op takes rank 0's rows and operands and runs
     every rank's (the same row-wise builders on the rest of the request), and
     the AdaLN shard's all-gather is emulated (rank 1's share from a copy of
-    the projections)."""
+    the projections). ``heads``: the model's (default one a device); heads
+    that do not split over the devices run padded (pack.padded_heads)."""
     import functools
     import types
 
@@ -2341,7 +2508,7 @@ def _served_small_errors() -> dict:
 
     devices, rows, used = _SERVED_DEVICES, _SERVED_ROWS, _SERVED_USED
     tokens, shape = devices * rows, (devices, _SERVED_ROWS)
-    arch = _arch(heads=devices)
+    arch = _arch(heads=heads or devices)
     blocks = _blocks(arch, 2, norm_scales=(1.0, 3.0))
     originals = [_clone_block(block, arch) for block in blocks]
     projs = [_clone_block(block, arch).adaln_proj for block in blocks]
@@ -2518,6 +2685,7 @@ def _served_small_errors() -> dict:
         "default": default,
         "sharded": [shard.first, shard.end, shard.per_rank],
         "tally": list(tally),
+        "heads": [mk.real_heads, mk.config.heads],
         "finite": all(bool(np.isfinite(call["rows"]).all()) for call in calls),
         "kernel": kernel,
         "floor": floor,
@@ -2551,6 +2719,19 @@ class TestServedOptionsSmall(CustomTestCase):
         self.assertNotEqual(errors["default"], errors["want"])
         self.assertTrue(errors["finite"])
         # Steps after the first ran vouched heads at a fixed max.
+        self.assertGreater(errors["tally"][1], 0)
+        for step, (kernel, floor) in enumerate(zip(errors["kernel"], errors["floor"])):
+            self.assertLess(kernel, _FLOOR_RATIO * floor, step)
+
+    def test_the_served_options_with_padded_heads(self):
+        # 3 heads at 2 devices pad to 4 (two a device; pack.padded_heads):
+        # the served options through enable and the vouched, structured op,
+        # each step within the bf16 floor of sglang's 3-head blocks.
+        errors = _run_errors(["--served-small", "3"], devices=_SERVED_DEVICES)
+        self.assertEqual(errors["heads"], [3, 4])
+        self.assertEqual(errors["levers"], sorted(_SERVED_LEVERS))
+        self.assertEqual(errors["structures"], [errors["want"]] * _SERVED_STEPS)
+        self.assertTrue(errors["finite"])
         self.assertGreater(errors["tally"][1], 0)
         for step, (kernel, floor) in enumerate(zip(errors["kernel"], errors["floor"])):
             self.assertLess(kernel, _FLOOR_RATIO * floor, step)
@@ -2840,7 +3021,11 @@ if __name__ == "__main__":
         print(
             json.dumps(_small_stack_errors(int(sys.argv[2]), sys.argv[3] == "1", bugs))
         )
+    elif sys.argv[1:2] == ["--padded-heads"]:
+        runs = [tuple(map(int, run.split(":"))) for run in sys.argv[3].split(",")]
+        print(json.dumps(_padded_heads_outputs(int(sys.argv[2]), runs)))
     elif sys.argv[1:2] == ["--served-small"]:
-        print(json.dumps(_served_small_errors()))
+        heads = int(sys.argv[2]) if len(sys.argv) > 2 else None
+        print(json.dumps(_served_small_errors(heads)))
     else:
         unittest.main()
