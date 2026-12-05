@@ -2324,7 +2324,6 @@ def _get_embed_l0_rpad_op(
                 if has_layer_idx:
                     lidx_arg = t_args[pos]
                     pos += 1
-                ksum_arg = t_args[pos] if has_k_summary else None
                 (
                     embed_eps,
                     l0_eps,

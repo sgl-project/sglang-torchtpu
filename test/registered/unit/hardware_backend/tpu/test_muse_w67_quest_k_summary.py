@@ -411,3 +411,136 @@ def test_w69_quest_k_summary_prewarm_and_dynamo_fullgraph():
             torch.empty((17,), dtype=torch.int32),
             torch.empty((3,), dtype=torch.int32),
         )
+
+
+def test_w69_embed_l0_rpad_op_wrapper_and_symtable():
+    """b1_moe_ops.py has 0 undefined globals (F821) and _get_embed_l0_rpad_op traces fullgraph."""
+    import builtins
+    import symtable
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    import torch
+    from jax.sharding import Mesh
+
+    from sglang_tpu.muse_megakernel.decode import b1_moe_ops
+
+    # 1. Static symtable undefined-global scan across all nested scopes of b1_moe_ops.py.
+    src = open(b1_moe_ops.__file__, encoding="utf-8").read()
+    top = symtable.symtable(src, b1_moe_ops.__file__, "exec")
+    module_bound = {
+        s.get_name()
+        for s in top.get_symbols()
+        if s.is_assigned() or s.is_imported() or s.is_namespace()
+    }
+    allowed_globals = set(dir(builtins)) | module_bound | {
+        "__file__", "__name__", "__package__", "__spec__", "__builtins__", "__doc__",
+    }
+    undefined: list[tuple[str, str]] = []
+
+    def _walk(tbl):
+        for sym in tbl.get_symbols():
+            if sym.is_global() and sym.is_referenced() and sym.get_name() not in allowed_globals:
+                undefined.append((tbl.get_name(), sym.get_name()))
+        for child in tbl.get_children():
+            _walk(child)
+
+    _walk(top)
+    assert undefined == [], f"Undefined globals in b1_moe_ops.py: {undefined}"
+
+    # 2. Real torch.compile(fullgraph=True) + FakeTensor -> cpu_export_jax_op -> _local_embed_l0.
+    captured_graphs: list = []
+
+    def _capture_backend(gm, _example_inputs):
+        captured_graphs.append(gm)
+        return lambda *args: (
+            torch.empty((16, 4096), dtype=torch.bfloat16),
+            torch.empty((16, 4096), dtype=torch.bfloat16),
+            torch.empty((16, 1, 4, 128), dtype=torch.float8_e4m3fn),
+        )
+
+    seen_calls: list[dict] = []
+
+    def _stub_embed_l0_jax(*t_args, **kw):
+        seen_calls.append({"n_pos": len(t_args), **kw})
+        return (
+            jnp.zeros((16, 4096), dtype=jnp.bfloat16),
+            jnp.zeros((16, 4096), dtype=jnp.bfloat16),
+            jnp.zeros((16, 1, 4, 128), dtype=jnp.float8_e4m3fn),
+        )
+
+    cpu_devs = np.array(jax.devices("cpu")[:1])
+    fake_mesh = Mesh(cpu_devs, ("tp",))
+    local_cache: dict[tuple, object] = {}
+
+    for has_rope, has_lidx, dense2, bd4, tag in (
+        (True, False, True, False, "w69_l0_test_tp8_d2_rope"),
+        (False, True, False, True, "w69_l0_test_tp16_li_bd4_nope"),
+    ):
+        ws = 16 if bd4 else 8
+        captured_graphs.clear()
+        seen_calls.clear()
+        torch._dynamo.reset()
+
+        with mock.patch.object(b1_moe_ops, "_get_tp_mesh", return_value=fake_mesh):
+            op_l0 = b1_moe_ops._get_embed_l0_rpad_op(
+                ws,
+                cache=local_cache,
+                jax_fn=_stub_embed_l0_jax,
+                op_prefix="w69_l0_test",
+                has_rope=has_rope,
+                has_layer_idx=has_lidx,
+                kv_pack_dense2=dense2,
+                kv_pack_bd4=bd4,
+            )
+
+        base_tensors = [
+            torch.empty((16,), dtype=torch.int32),
+            torch.empty((64, 512), dtype=torch.bfloat16),
+            torch.empty((4096,), dtype=torch.float32),
+            torch.empty((4, 4), dtype=torch.float8_e4m3fn),
+            torch.empty((4,), dtype=torch.float32),
+            torch.empty((4, 4), dtype=torch.float8_e4m3fn),
+            torch.empty((4,), dtype=torch.float32),
+            torch.empty((8, 128 if bd4 else 256, 1, 4, 128), dtype=torch.float8_e4m3fn),
+            torch.empty((16,), dtype=torch.int32),
+            torch.empty((32,), dtype=torch.int32),
+            torch.empty((17,), dtype=torch.int32),
+            torch.empty((17,), dtype=torch.int32),
+            torch.empty((3,), dtype=torch.int32),
+        ]
+        if has_rope:
+            base_tensors.append(torch.empty((16, 128), dtype=torch.float32))
+        if has_lidx:
+            base_tensors.append(torch.empty((1,), dtype=torch.int32))
+        static_args = (1e-6, 1e-6, True, 1e-6, 1.0, 1.0, 1.0, 0.125, 2048, 1.0, 1.0, 1e-6)
+
+        def _call_l0(*t_args, _op=op_l0, _s=static_args):
+            return _op(*t_args, *_s)
+
+        from sglang_tpu import pallas_jax_op as _pjo
+
+        def _cpu_placeholder(aval, _sharding, _mesh):
+            return torch.empty(
+                tuple(int(d) for d in aval.shape),
+                dtype=_pjo.pallas_impl.JAX_TO_TORCH_DTYPE_MAP[aval.dtype],
+                device="cpu",
+            )
+
+        compiled = torch.compile(_call_l0, fullgraph=True, backend=_capture_backend)
+        with mock.patch.object(_pjo, "_torch_placeholder", side_effect=_cpu_placeholder):
+            compiled(*base_tensors)
+
+        assert len(captured_graphs) == 1
+        assert len(seen_calls) >= 1
+        assert seen_calls[-1]["world_size"] == ws
+        assert seen_calls[-1]["kv_pack_dense2"] is (dense2 and not bd4)
+        assert seen_calls[-1]["kv_pack_bd4"] is bd4
+        assert (seen_calls[-1]["cos_sin_step"] is not None) is has_rope
+        assert (seen_calls[-1]["layer_idx"] is not None) is has_lidx
+        op_names = [
+            str(n.target) for n in captured_graphs[0].graph.nodes if n.op == "call_function"
+        ]
+        assert any(tag in nm for nm in op_names), f"missing {tag} in {op_names}"
