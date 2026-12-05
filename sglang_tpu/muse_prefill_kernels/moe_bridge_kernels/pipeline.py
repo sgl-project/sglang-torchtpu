@@ -2021,24 +2021,40 @@ def _apply_prefill_topk_prune_chunk(
     w_f32 = tk_w.astype(jnp.float32)
     slot_iota = jnp.arange(topk, dtype=jnp.int32)
     idx_bcast = jnp.broadcast_to(slot_iota[None, :], w_f32.shape)
-    neg_w_sorted, order = jax.lax.sort(
-        (-w_f32, idx_bcast), dimension=-1, num_keys=1
-    )
-    w_sorted = -neg_w_sorted
-    total_w = jnp.maximum(jnp.sum(w_sorted, axis=-1, keepdims=True), jnp.float32(1e-20))
-    rel_w = w_sorted / total_w
-    cum_before = jnp.cumsum(rel_w, axis=-1) - rel_w
-    ranks = slot_iota.astype(jnp.float32)[None, :]
     if overloaded_ep is not None and strag_cfg_4 is not None:
         ep_ids = tk_u8.astype(jnp.int32) // num_local_experts
-        ep_sorted = jnp.take_along_axis(ep_ids, order, axis=-1)
-        is_strag = overloaded_ep[ep_sorted]
+        if int(overloaded_ep.shape[0]) <= 30:
+            ep_bits = jnp.int32(1) << jnp.arange(
+                int(overloaded_ep.shape[0]), dtype=jnp.int32
+            )
+            strag_mask = jnp.sum(
+                jnp.where(overloaded_ep, ep_bits, jnp.int32(0)), dtype=jnp.int32
+            )
+            is_strag_u = (
+                jax.lax.shift_right_logical(strag_mask, ep_ids) & jnp.int32(1)
+            )
+        else:
+            is_strag_u = overloaded_ep[ep_ids].astype(jnp.int32)
+        packed_in = jax.lax.shift_left(idx_bcast, jnp.int32(1)) | is_strag_u
+        neg_w_sorted, packed_out = jax.lax.sort(
+            (-w_f32, packed_in), dimension=-1, num_keys=1
+        )
+        order = jax.lax.shift_right_logical(packed_out, jnp.int32(1))
+        is_strag = (packed_out & jnp.int32(1)) != 0
         eff_cum = jnp.where(is_strag, strag_cfg_4[0], cum_mass)
         eff_min_p = jnp.where(is_strag, strag_cfg_4[1], min_p)
         eff_min_k = jnp.where(is_strag, strag_cfg_4[2], min_k)
         eff_max_k = jnp.where(is_strag, strag_cfg_4[3], max_k)
     else:
+        neg_w_sorted, order = jax.lax.sort(
+            (-w_f32, idx_bcast), dimension=-1, num_keys=1
+        )
         eff_cum, eff_min_p, eff_min_k, eff_max_k = cum_mass, min_p, min_k, max_k
+    w_sorted = -neg_w_sorted
+    total_w = jnp.maximum(jnp.sum(w_sorted, axis=-1, keepdims=True), jnp.float32(1e-20))
+    rel_w = w_sorted / total_w
+    cum_before = jnp.cumsum(rel_w, axis=-1) - rel_w
+    ranks = slot_iota.astype(jnp.float32)[None, :]
     keep_sorted = (ranks < eff_max_k) & (
         (ranks < eff_min_k) | ((cum_before < eff_cum) & (rel_w >= eff_min_p))
     )
