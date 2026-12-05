@@ -1452,8 +1452,14 @@ def pallas_ulysses_xor_a2a_gate_wo(
             g_sems.at[0],
         ).start()
         pl.semaphore_wait(barrier, tp_deg - 1)
-        for init_p in range(n_recv_slots):
-            _start_pass_a2a(jnp.int32(init_p))
+        # On TP=16 paired k_sub=1024 (m_passes >= 2), stage pass 1 after step 2's
+        # remote waits in pass 0 so pass 0 steps 0..2 run uncontended while
+        # step 2..7 compute still hides pass 1's ICI latency.
+        if use_tp16_pair_ks1024 and m_passes >= 2:
+            _start_pass_a2a(jnp.int32(0))
+        else:
+            for init_p in range(n_recv_slots):
+                _start_pass_a2a(jnp.int32(init_p))
 
         z_tile = jnp.zeros((bm, sub_n), dtype=jnp.float32)
         act_sc_f32 = jnp.float32(act_scale)
@@ -1499,6 +1505,11 @@ def pallas_ulysses_xor_a2a_gate_wo(
                         recv_vmem.at[rbuf, pl.ds(s1, 1), :, :],
                         rsems.at[sem_base + s1],
                     ).wait()
+                    if m_passes >= 2:
+
+                        @pl.when((m_p == 0) & (step_idx == 2))
+                        def _start_p1_staged():
+                            _start_pass_a2a(jnp.int32(1))
                     pltpu.make_async_copy(
                         g_buf.at[cur, :, :],
                         g_hbm.at[pl.ds(m_off, m_chunk), pl.ds(cur_k0, k_sub)],
