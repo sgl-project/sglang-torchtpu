@@ -262,3 +262,152 @@ def test_w67_quest_k_summary_tpu7x_aot_single_aliased_call():
                 )
             ]
             assert not bad, f"Unexpected k_summary copies: {bad}"
+
+
+def test_w69_quest_k_summary_prewarm_and_dynamo_fullgraph():
+    """Prewarm registers Quest summary ops outside Dynamo so fullgraph compile never builds lazily."""
+    from unittest import mock
+
+    import torch
+
+    from sglang_tpu.muse_megakernel.decode import b1_moe_ops
+
+    noop = lambda *_a, **_kw: lambda *_x, **_y: None
+
+    # 1. Prewarm routing: has_q=False registers 0 Quest ops; has_q=True covers 5D, 6D, D2, and BD4.
+    for step_c_cfgs, expected_bd4s in (
+        (((False, True, "rpa_base"), (True, True, "rpa_base")), set()),
+        (((True, False, "rpa_quest", True, True),), {True}),
+        (
+            (
+                (False, True, "rpa_quest", False, True),
+                (False, False, "rpa_quest", True, True),
+            ),
+            {False, True},
+        ),
+    ):
+        recorded: set[tuple[int, int, bool]] = set()
+        with (
+            mock.patch.object(b1_moe_ops, "get_b1_moe_chip_sharded_op", side_effect=noop),
+            mock.patch.object(b1_moe_ops, "get_b1_moe_b2_chip_sharded_op", side_effect=noop),
+            mock.patch.object(b1_moe_ops, "get_b1_moe_b2_rpad_chip_sharded_op", side_effect=noop),
+            mock.patch.object(b1_moe_ops, "get_step_c_kv_write_op", side_effect=noop),
+            mock.patch.object(b1_moe_ops, "get_step_c_kv_write_multi_5d_op", side_effect=noop),
+            mock.patch.object(b1_moe_ops, "get_step_c_kv_write_multi_6d_op", side_effect=noop),
+            mock.patch.object(
+                b1_moe_ops,
+                "get_step_c_quest_k_summary_op",
+                side_effect=lambda nq, ps, kv_pack_bd4=False: recorded.add(
+                    (int(nq), int(ps), bool(kv_pack_bd4))
+                ),
+            ),
+        ):
+            b1_moe_ops.prewarm_b1_moe_superkernel_ops(
+                16,
+                [(0, False, "tiles", False)],
+                bridge_qkv_epi=True,
+                step_c_configs=step_c_cfgs,
+            )
+        expected = {
+            (nq, ps, bd4)
+            for bd4 in expected_bd4s
+            for ps in b1_moe_ops._STEP_C_QUEST_K_SUMMARY_PREWARM_PAGE_SIZES
+            for nq in range(1, b1_moe_ops._STEP_C_QUEST_K_SUMMARY_PREWARM_MAX_LAYERS + 1)
+        }
+        assert recorded == expected
+
+    # 2. Real prewarm (no mocked op builders) + torch.compile(fullgraph=True) over
+    #    flush_pending_step_c_kv_writes for 15 Full layers in both D2 and BD4.
+    captured_graphs: list = []
+
+    def _capture_backend(gm, _example_inputs):
+        captured_graphs.append(gm)
+        return lambda *args: None
+
+    with (
+        mock.patch.object(b1_moe_ops, "get_b1_moe_chip_sharded_op", side_effect=noop),
+        mock.patch.object(b1_moe_ops, "get_b1_moe_b2_chip_sharded_op", side_effect=noop),
+        mock.patch.object(b1_moe_ops, "get_b1_moe_b2_rpad_chip_sharded_op", side_effect=noop),
+    ):
+        b1_moe_ops.prewarm_b1_moe_superkernel_ops(
+            16,
+            [(0, False, "tiles", False)],
+            bridge_qkv_epi=True,
+            step_c_configs=(
+                (False, True, "rpa_quest", False, True),
+                (False, False, "rpa_quest", True, True),
+            ),
+        )
+
+    n_full = 15
+    for dense2, bd4, phys_rows, expected_tag in (
+        (True, False, 256, "muse_w9_step_c_quest_k_summary_l15_p512"),
+        (False, True, 128, "muse_w9_step_c_quest_k_summary_l15_p512_bd4"),
+    ):
+        captured_graphs.clear()
+        torch._dynamo.reset()
+
+        def _step_flush(
+            kv_caches, kv_news, k_sums, kvl, pg, cq, ckv, dist,
+            _d2=dense2, _bd4=bd4, _nf=n_full,
+        ):
+            pending = [
+                (
+                    kv_caches[i], kvl, pg, cq, ckv, dist, None, kv_news[i],
+                    _d2, _bd4, ("full", _d2, _bd4), i, k_sums[i],
+                )
+                for i in range(_nf)
+            ]
+            b1_moe_ops.flush_pending_step_c_kv_writes(pending)
+
+        compiled = torch.compile(_step_flush, fullgraph=True, backend=_capture_backend)
+        kv_caches = [
+            torch.empty((8, phys_rows, 1, 4, 128), dtype=torch.float8_e4m3fn)
+            for _ in range(n_full)
+        ]
+        kv_news = [
+            torch.empty((16, 1, 4, 128), dtype=torch.float8_e4m3fn) for _ in range(n_full)
+        ]
+        k_sums = [
+            torch.empty((40, 1, 256), dtype=torch.float8_e4m3fn) for _ in range(n_full)
+        ]
+        meta = (
+            torch.empty((16,), dtype=torch.int32),
+            torch.empty((32,), dtype=torch.int32),
+            torch.empty((17,), dtype=torch.int32),
+            torch.empty((17,), dtype=torch.int32),
+            torch.empty((3,), dtype=torch.int32),
+        )
+        with mock.patch(
+            "torch_tpu._internal.pallas.custom_jax_kernel",
+            side_effect=AssertionError("lazy custom_jax_kernel inside Dynamo"),
+        ):
+            compiled(kv_caches, kv_news, k_sums, *meta)
+
+        assert len(captured_graphs) == 1
+        op_names = [
+            str(n.target) for n in captured_graphs[0].graph.nodes if n.op == "call_function"
+        ]
+        assert any(expected_tag in nm for nm in op_names), f"missing {expected_tag} in {op_names}"
+
+    # 3. Unprewarmed cache key reproduces the #13308 lazy-op Dynamo Unsupported failure.
+    torch._dynamo.reset()
+
+    def _unprewarmed(kv_cache0, kv_new0, k_sum0, kvl, pg, cq, ckv, dist):
+        b1_moe_ops._flush_quest_k_summaries([
+            (kv_cache0, kvl, pg, cq, ckv, dist, None, kv_new0, False, False, "g", 0, k_sum0)
+        ])
+
+    compiled_bad = torch.compile(_unprewarmed, fullgraph=True, backend=_capture_backend)
+    with pytest.raises(torch._dynamo.exc.Unsupported):
+        # phys_rows=32 -> page_size=32 is outside the prewarmed set, forcing lazy op creation.
+        compiled_bad(
+            torch.empty((8, 32, 1, 4, 128), dtype=torch.float8_e4m3fn),
+            torch.empty((16, 1, 4, 128), dtype=torch.float8_e4m3fn),
+            torch.empty((40, 1, 256), dtype=torch.float8_e4m3fn),
+            torch.empty((16,), dtype=torch.int32),
+            torch.empty((32,), dtype=torch.int32),
+            torch.empty((17,), dtype=torch.int32),
+            torch.empty((17,), dtype=torch.int32),
+            torch.empty((3,), dtype=torch.int32),
+        )

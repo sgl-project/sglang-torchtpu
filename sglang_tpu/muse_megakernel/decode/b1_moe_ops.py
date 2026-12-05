@@ -1695,6 +1695,10 @@ def get_step_c_kv_write_multi_5d_list_op(
     return op
 
 
+_STEP_C_QUEST_K_SUMMARY_PREWARM_PAGE_SIZES = (64, 128, 256, 512, 1024)
+_STEP_C_QUEST_K_SUMMARY_PREWARM_MAX_LAYERS = 17
+
+
 def get_step_c_quest_k_summary_op(
     num_layers: int,
     page_size: int,
@@ -2575,6 +2579,14 @@ def prewarm_b1_moe_superkernel_ops(
                             rpa_mode_str=rpa_m,
                         )
                     get_step_c_kv_write_op(kv_pack_dense2=eff_d2, kv_pack_bd4=eff_bd4)
+                    if eff_hq:
+                        for _qps in _STEP_C_QUEST_K_SUMMARY_PREWARM_PAGE_SIZES:
+                            for _nq in range(
+                                1, _STEP_C_QUEST_K_SUMMARY_PREWARM_MAX_LAYERS + 1
+                            ):
+                                get_step_c_quest_k_summary_op(
+                                    _nq, _qps, kv_pack_bd4=eff_bd4
+                                )
                     if has_lidx:
                         get_step_c_kv_write_multi_6d_op(
                             kv_pack_dense2=eff_d2, kv_pack_bd4=eff_bd4
