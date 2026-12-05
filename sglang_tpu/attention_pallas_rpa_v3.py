@@ -1576,9 +1576,9 @@ class TpuPallasRpaV3AttnBackend(BaseTpuPallasRpaAttnBackend):
             )
             self._write_kv_only_ksum_mirror_64 = bool(
                 self._kv_pack_bd4
-                or (
-                    getattr(self, "num_kv_heads", 0) == 1
-                    and getattr(self, "head_dim", 0) == 64
+                or _pool_is_tp16_sq_64(self.token_to_kv_pool)
+                or _pool_is_tp16_sq_64(
+                    getattr(self.token_to_kv_pool, "kv_pool", None)
                 )
             )
             self._write_kv_only_ksum_op = (
@@ -1706,11 +1706,13 @@ class TpuPallasRpaV3AttnBackend(BaseTpuPallasRpaAttnBackend):
                 bd4 or (layer.tp_k_head_num * layer.qk_head_dim == 64)
             )
             ks_op = getattr(self, "_write_kv_only_ksum_op", None)
-            if (
-                ks_op is None
-                or ks_mirror_64
-                != bool(getattr(self, "_write_kv_only_ksum_mirror_64", False))
-            ):
+            prewarm_mirror_64 = bool(
+                getattr(self, "_write_kv_only_ksum_mirror_64", False)
+            )
+            ks_mirror_mismatch = (
+                (not prewarm_mirror_64) if ks_mirror_64 else prewarm_mirror_64
+            )
+            if ks_op is None or ks_mirror_mismatch:
                 cached_ks = _WRITE_KV_ONLY_KSUM_OPS.get((dense2, bd4, ks_mirror_64))
                 ks_op = (
                     cached_ks

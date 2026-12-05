@@ -12728,6 +12728,189 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
                     imem_kb = getattr(comp.memory_analysis(), "generated_code_size_in_bytes", 0) / 1024.0
                     self.assertLessEqual(imem_kb, 512.0, f"{tag}: IMEM {imem_kb:.1f}KB > 512KB")
 
+    def test_w62_write_kv_only_dynamo_fullgraph(self):
+        """pre-rpa-w62: __init__ prewarms exact ks_mirror_64 for TP=16 512B/BD4 & TP=8 D2 with 0 lazy ops under torch.compile(fullgraph=True)."""
+        import types
+        import torch
+        from torch_tpu._internal import pallas as _torch_pallas
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool
+        from sglang_tpu import attention_pallas_rpa_base as base_mod
+        from sglang_tpu import attention_pallas_rpa_v3 as wrap_mod
+
+        orig_custom_op = torch.library.custom_op
+        orig_wkv = dict(wrap_mod._WRITE_KV_ONLY_OPS)
+        orig_wkv_ks = dict(wrap_mod._WRITE_KV_ONLY_KSUM_OPS)
+
+        def _cpu_custom_op(name, *, mutates_args, device_types=None, **kw):
+            return orig_custom_op(name, mutates_args=mutates_args, device_types="cpu", **kw)
+
+        def _stub_cjk(fn, **kw):
+            return lambda *a: None
+
+        def _make_fused_pool(*, kv_pack_heads, kv_pack_dense2, kv_pack_bd4, head_num, head_dim, kv_buf, ks_buf):
+            p = object.__new__(TpuFusedMHATokenToKVPool)
+            p.kv_pack_heads = kv_pack_heads
+            p.kv_pack_dense2 = kv_pack_dense2
+            p.kv_pack_bd4 = kv_pack_bd4
+            p.head_num = head_num
+            p.head_dim = head_dim
+            p.get_fused_kv_operands = lambda _lid: (kv_buf, None)
+            p.get_fused_kv_buffer = lambda _lid: kv_buf
+            p.get_quest_k_summary = lambda _lid: ks_buf
+            return p
+
+        def _make_swa_pool(sub_pool, ks_buf):
+            sp = object.__new__(SWAKVPool)
+            sp.full_kv_pool = sub_pool
+            sp.swa_kv_pool = sub_pool
+            sp.layers_mapping = {61: (0, False), 60: (0, True)}
+            sp.get_quest_k_summary = lambda lid: ks_buf if lid == 61 else None
+            return sp
+
+        def _fake_base_init(be_self, model_runner, speculative_step_id=0):
+            be_self.token_to_kv_pool = model_runner.token_to_kv_pool
+            be_self._dcp = 1
+            be_self.kv_cache_quant_dtype = torch.float8_e4m3fn
+            be_self._swa_layer_groups = {}
+            be_self._op = None
+
+        model_runner_cfg = types.SimpleNamespace(
+            hf_text_config=types.SimpleNamespace(rms_norm_eps=1e-5)
+        )
+        md = types.SimpleNamespace(
+            cu_q_lens=torch.zeros((2,), dtype=torch.int32),
+            cu_kv_lens=torch.zeros((2,), dtype=torch.int32),
+            distribution=torch.zeros((3,), dtype=torch.int32),
+            page_indices=torch.zeros((2,), dtype=torch.int32),
+            swa_page_indices=None,
+            swa_group_page_indices=None,
+            kv_lens=torch.zeros((1,), dtype=torch.int32),
+            decode_query_size=1,
+            cp_write_segments=None,
+        )
+        fb = types.SimpleNamespace()
+        kv_in = torch.zeros((4, 1, 4, 128), dtype=torch.float8_e4m3fn)
+        kv_buf = torch.zeros((2, 16, 1, 4, 128), dtype=torch.float8_e4m3fn)
+        ks_buf = torch.zeros((2, 1, 256), dtype=torch.float8_e4m3fn)
+
+        cases = (
+            ("tp8_d2",            "swa",     2, True,  False, 2, 64, False),
+            ("tp16_bd4",          "swa",     1, False, True,  1, 64, True),
+            ("tp16_512b_swa",     "swa",     1, False, False, 1, 64, True),
+            ("tp16_512b_unified", "unified", 1, False, False, 1, 64, True),
+        )
+        try:
+            wrap_mod._WRITE_KV_ONLY_OPS.clear()
+            wrap_mod._WRITE_KV_ONLY_KSUM_OPS.clear()
+            for tag, kind, pk, d2, bd4, h_kv, hd, exp_mirror in cases:
+                with self.subTest(dynamo_w62=tag):
+                    sub = _make_fused_pool(
+                        kv_pack_heads=pk, kv_pack_dense2=d2, kv_pack_bd4=bd4,
+                        head_num=h_kv, head_dim=hd, kv_buf=kv_buf, ks_buf=ks_buf,
+                    )
+                    if kind == "swa":
+                        pool = _make_swa_pool(sub, ks_buf)
+                    else:
+                        pool = types.SimpleNamespace(
+                            kv_pool=sub,
+                            get_fused_kv_buffer=lambda _lid: kv_buf,
+                            get_quest_k_summary=lambda lid: ks_buf if lid == 61 else None,
+                        )
+                    mr = types.SimpleNamespace(
+                        token_to_kv_pool=pool, model_config=model_runner_cfg
+                    )
+                    with (
+                        tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.override(48),
+                        patch.object(base_mod.BaseTpuPallasRpaAttnBackend, "__init__", _fake_base_init),
+                        patch.object(wrap_mod, "_build_pallas_kernel_op", return_value=None),
+                        patch.object(torch.library, "custom_op", side_effect=_cpu_custom_op),
+                        patch.object(_torch_pallas, "custom_jax_kernel", side_effect=_stub_cjk),
+                    ):
+                        be = wrap_mod.TpuPallasRpaV3AttnBackend(mr)
+                    self.assertEqual(be._write_kv_only_ksum_mirror_64, exp_mirror)
+                    self.assertIsNotNone(be._write_kv_only_ksum_op)
+                    be.forward_metadata = md
+                    be._layer_page_indices = lambda _lid, is_swa_layer=False: md.page_indices
+                    be._kv_lens = lambda _fb: md.kv_lens
+                    layer_full = types.SimpleNamespace(
+                        layer_id=61, sliding_window_size=None,
+                        k_scale_float=1.0, v_scale_float=1.0,
+                        tp_k_head_num=h_kv, qk_head_dim=hd,
+                    )
+
+                    @torch.compile(fullgraph=True, backend="eager")
+                    def _run_wkv(kv_t):
+                        be.write_kv_only(kv_t, layer_full, fb)
+                        return kv_t
+
+                    with (
+                        tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.override(48),
+                        patch.object(
+                            wrap_mod, "_get_write_kv_only_op",
+                            side_effect=AssertionError(f"{tag}: lazy _get_write_kv_only_op inside Dynamo!"),
+                        ),
+                        patch.object(
+                            _torch_pallas, "custom_jax_kernel",
+                            side_effect=AssertionError(f"{tag}: lazy custom_jax_kernel inside Dynamo!"),
+                        ),
+                    ):
+                        out = _run_wkv(kv_in)
+                    self.assertEqual(tuple(out.shape), tuple(kv_in.shape))
+
+            # QUEST_TOP_K == 0 must skip ksum prewarm and still trace write_kv_only fullgraph=True.
+            sub0 = _make_fused_pool(
+                kv_pack_heads=1, kv_pack_dense2=False, kv_pack_bd4=False,
+                head_num=1, head_dim=64, kv_buf=kv_buf, ks_buf=ks_buf,
+            )
+            mr0 = types.SimpleNamespace(
+                token_to_kv_pool=_make_swa_pool(sub0, ks_buf),
+                model_config=model_runner_cfg,
+            )
+            with (
+                tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.override(0),
+                patch.object(base_mod.BaseTpuPallasRpaAttnBackend, "__init__", _fake_base_init),
+                patch.object(wrap_mod, "_build_pallas_kernel_op", return_value=None),
+                patch.object(torch.library, "custom_op", side_effect=_cpu_custom_op),
+                patch.object(_torch_pallas, "custom_jax_kernel", side_effect=_stub_cjk),
+            ):
+                be0 = wrap_mod.TpuPallasRpaV3AttnBackend(mr0)
+            self.assertIsNone(be0._write_kv_only_ksum_op)
+            self.assertIsNotNone(be0._write_kv_only_op)
+            be0.forward_metadata = md
+            be0._layer_page_indices = lambda _lid, is_swa_layer=False: md.page_indices
+            be0._kv_lens = lambda _fb: md.kv_lens
+            layer0 = types.SimpleNamespace(
+                layer_id=61, sliding_window_size=None,
+                k_scale_float=1.0, v_scale_float=1.0,
+                tp_k_head_num=1, qk_head_dim=64,
+            )
+
+            @torch.compile(fullgraph=True, backend="eager")
+            def _run_wkv0(kv_t):
+                be0.write_kv_only(kv_t, layer0, fb)
+                return kv_t
+
+            with (
+                tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.override(0),
+                patch.object(
+                    wrap_mod, "_get_write_kv_only_op",
+                    side_effect=AssertionError("quest=0: lazy _get_write_kv_only_op inside Dynamo!"),
+                ),
+                patch.object(
+                    _torch_pallas, "custom_jax_kernel",
+                    side_effect=AssertionError("quest=0: lazy custom_jax_kernel inside Dynamo!"),
+                ),
+            ):
+                out0 = _run_wkv0(kv_in)
+            self.assertEqual(tuple(out0.shape), tuple(kv_in.shape))
+        finally:
+            wrap_mod._WRITE_KV_ONLY_OPS.clear()
+            wrap_mod._WRITE_KV_ONLY_OPS.update(orig_wkv)
+            wrap_mod._WRITE_KV_ONLY_KSUM_OPS.clear()
+            wrap_mod._WRITE_KV_ONLY_KSUM_OPS.update(orig_wkv_ks)
+
 
 if __name__ == "__main__":
     unittest.main()
