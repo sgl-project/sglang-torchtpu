@@ -8944,10 +8944,19 @@ def _run_chip_b2_vmem_core(
     _disjoint_refs = (
         next_in_vmem, qkv_dst, gate_dst, w_qkv_buf, w_gate_buf, s_buf, post_pair_full,
     )
+    post_cap_g = hidden_b2 // world_size
+    ov_gate_cols = (
+        (min(gate_cols, post_cap_g) // tn_qkv_b2) * tn_qkv_b2
+        if vmem_ov_cols > 0
+        else 0
+    )
     can_ov_gate = (
-        world_size == 8
+        world_size in (8, 16)
         and vmem_ov_cols > 0
-        and gate_cols == vmem_ov_cols
+        and ov_gate_cols > 0
+        and (ov_gate_cols // 2) % tn_qkv_b2 == 0
+        and w_gate_buf.shape == (hidden_b2, gate_cols)
+        and gate_dst.shape == (rows, gate_cols)
         and mate_post_shard.dtype == jnp.bfloat16
         and mate_post_shard.shape == (r_pair, half_h_b2)
         and chip_cols_buf.dtype == jnp.bfloat16
@@ -8972,7 +8981,7 @@ def _run_chip_b2_vmem_core(
             mps_f32 = mate_post_shard.bitcast(jnp.float32) if can_ov_gate else None
             ccb_f32 = chip_cols_buf.bitcast(jnp.float32) if can_ov_gate else None
             n_sub = bm_qkv_b2 // r_sub_b2
-            half_gate = gate_cols // 2
+            half_gate = ov_gate_cols // 2
             for r0 in range(0, rows, bm_qkv_b2):
                 x_h = next_in_vmem[pl.ds(r0, bm_qkv_b2), pl.ds(side_k0_b2, half_h_b2)]
                 sub_base = r0 // r_sub_b2
@@ -8988,7 +8997,7 @@ def _run_chip_b2_vmem_core(
                             acc0[s_i * r_sub_b2 : (s_i + 1) * r_sub_b2, :]
                         )
                 if can_ov_gate:
-                    for cn in range(0, gate_cols, tn_qkv_b2):
+                    for cn in range(0, ov_gate_cols, tn_qkv_b2):
                         acc_g0 = jnp.dot(
                             x_h,
                             w_gate_buf[pl.ds(side_k0_b2, half_h_b2), pl.ds(cn, tn_qkv_b2)],
@@ -9079,12 +9088,12 @@ def _run_chip_b2_vmem_core(
         mps_f32 = mate_post_shard.bitcast(jnp.float32)
         ccb_f32 = chip_cols_buf.bitcast(jnp.float32)
         n_sub = bm_qkv_b2 // r_sub_b2
-        half_gate = gate_cols // 2
+        half_gate = ov_gate_cols // 2
         for r0 in range(0, rows, bm_qkv_b2):
             rs = pl.ds(r0, bm_qkv_b2)
             x_oth = next_in_vmem[rs, pl.ds(other_k0_b2, half_h_b2)]
             sub_base = r0 // r_sub_b2
-            for cn in range(0, gate_cols, tn_qkv_b2):
+            for cn in range(0, ov_gate_cols, tn_qkv_b2):
                 c_sl = pl.ds(cn, tn_qkv_b2)
                 g_dst = mps_f32 if cn < half_gate else ccb_f32
                 g_base = (cn % half_gate) * world_size
@@ -9101,6 +9110,15 @@ def _run_chip_b2_vmem_core(
                     preferred_element_type=jnp.float32,
                 )
                 gate_dst[rs, c_sl] = (acc * _col_scale_2d(next_s_gate_ref, c_sl)).astype(gate_dst.dtype)
+            if ov_gate_cols < gate_cols:
+                x_full = next_in_vmem[rs, :]
+                cn = ov_gate_cols
+                while cn < gate_cols:
+                    cw = min(tn_qkv_b2, gate_cols - cn)
+                    c_sl = pl.ds(cn, cw)
+                    acc = jnp.dot(x_full, w_gate_buf[:, c_sl], preferred_element_type=jnp.float32)
+                    gate_dst[rs, c_sl] = (acc * _col_scale_2d(next_s_gate_ref, c_sl, cw)).astype(gate_dst.dtype)
+                    cn += cw
     else:
         _dot_fp8_scaled_to_ref(
             next_in_vmem, w_gate_buf, next_s_gate_ref, 0, gate_dst, 0,

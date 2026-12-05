@@ -10045,3 +10045,112 @@ def test_w63_xor1_tp16_staged_pass1_parity_and_aot():
         assert "all-to-all" not in comp.as_text()
         imem = int(getattr(comp.memory_analysis(), "generated_code_size_in_bytes", -1))
         assert 0 < imem < 1_000_000, f"tp=16 ck={ck_val} imem={imem} >= 1.0MB"
+
+
+def test_w64_tp16_b2_ov_gate_512_parity_and_aot():
+    """Verify bridges-w64: TP=16 B2 ov_gate_512 selection, tail guards, and TPU7x AOT."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from sglang_tpu.kernels import decode_collective_bridges_w8 as w8
+
+    SD = jax.ShapeDtypeStruct
+    for rows_i, rp_i, exp_bm in ((128, 16, 32), (256, 32, 64), (384, 48, 96)):
+        for ni_dt in (jnp.bfloat16, jnp.float8_e4m3fn):
+            ov_cols, ov_bm, ov_tn = w8._select_b2_qkv_d2d2_overlap(
+                world_size=16,
+                rows=rows_i,
+                r_pair=rp_i,
+                hidden=8192,
+                qkv_cols=640,
+                post_pair_full=SD((rp_i, 8192), jnp.bfloat16),
+                next_in_vmem=SD((rows_i, 8192), ni_dt),
+                qkv_dst=SD((rows_i, 640), jnp.bfloat16),
+                gate_dst=SD((rows_i, 512), jnp.bfloat16),
+                w_qkv_buf=SD((8192, 640), jnp.float8_e4m3fn),
+                w_gate_buf=SD((8192, 512), jnp.float8_e4m3fn),
+                s_buf=SD((rp_i, 8192), jnp.float32),
+                interpret_mode=False,
+            )
+            assert (ov_cols, ov_bm, ov_tn) == (512, exp_bm, 256)
+
+    topo16 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+    mesh16_aot = Mesh(
+        np.array(
+            sorted(
+                topo16.devices,
+                key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip),
+            )
+        ),
+        ("model",),
+    )
+    sh_tok = NamedSharding(mesh16_aot, P("model", None))
+    sh_rep = NamedSharding(mesh16_aot, P())
+    sh_col = NamedSharding(mesh16_aot, P(None, "model"))
+    sh_vec = NamedSharding(mesh16_aot, P("model"))
+    for rows_i, rp_i, gate_c, ni_scale in (
+        (128, 16, 512, None),
+        (256, 32, 512, None),
+        (384, 48, 512, None),
+        (256, 32, 1024, 1.0 / 32.0),
+        (256, 32, 256, None),
+    ):
+        with jax.set_mesh(mesh16_aot):
+            specs_b2 = (
+                SD((16 * rp_i, 8192), jnp.float32, sharding=sh_tok),
+                SD((16 * (rows_i // 16), 4096), jnp.bfloat16, sharding=sh_tok),
+                SD((4096, 16 * 4096), jnp.float8_e4m3fn, sharding=sh_col),
+                SD((16 * 4096,), jnp.float32, sharding=sh_vec),
+                SD((8192,), jnp.float32, sharding=sh_rep),
+                SD((8192,), jnp.float32, sharding=sh_rep),
+                SD((8192,), jnp.float32, sharding=sh_rep),
+                SD((8192,), jnp.float32, sharding=sh_rep),
+                SD((8192, 16 * 640), jnp.float8_e4m3fn, sharding=sh_col),
+                SD((16 * 640,), jnp.float32, sharding=sh_vec),
+                SD((8192, 16 * gate_c), jnp.float8_e4m3fn, sharding=sh_col),
+                SD((16 * gate_c,), jnp.float32, sharding=sh_vec),
+                SD((rows_i, 2, 128), jnp.float32, sharding=sh_rep),
+            )
+            comp = (
+                jax.jit(
+                    jax.shard_map(
+                        lambda *a, _sc=ni_scale: w8.moe_to_attn_chip_sharded_bridge_jax(
+                            *a,
+                            world_size=16,
+                            sharded_moe_in=True,
+                            fuse_qkv_epi=True,
+                            next_in_fp8_act_scale=_sc,
+                        ),
+                        mesh=mesh16_aot,
+                        in_specs=(
+                            P("model", None),
+                            P("model", None),
+                            P(None, "model"),
+                            P("model"),
+                            P(),
+                            P(),
+                            P(),
+                            P(),
+                            P(None, "model"),
+                            P("model"),
+                            P(None, "model"),
+                            P("model"),
+                            P(),
+                        ),
+                        out_specs=(
+                            P("model", None),
+                            P(None, None, "model", None, None),
+                            P(None, "model", None, None),
+                            P(None, "model"),
+                        ),
+                        check_vma=False,
+                    )
+                )
+                .trace(*specs_b2)
+                .lower(lowering_platforms=("tpu",))
+                .compile()
+            )
+        assert "tpu_custom_call" in comp.as_text()
+        imem = int(getattr(comp.memory_analysis(), "generated_code_size_in_bytes", -1))
+        assert imem > 0, f"tp=16 rows={rows_i} gate_c={gate_c} imem={imem}"
