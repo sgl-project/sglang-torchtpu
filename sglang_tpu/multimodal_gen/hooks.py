@@ -57,36 +57,6 @@ H3_MEGAKERNEL_HOOKS = [
     ),
 ]
 
-_H3_DECODING = (
-    "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages"
-    ".minimax_h3.stages.decoding"
-)
-
-# (target, function of minimax_h3/stream.py, hook type): the MiniMax H3 output
-# rank's mp4 written while the flat unit schedule decodes, always.
-H3_STREAM_HOOKS = [
-    (
-        f"{_H3_DECODING}.MiniMaxH3DecodingStage.forward",
-        "decode_stage_forward",
-        HookType.AROUND,
-    ),
-    (
-        f"{_H3_DECODING}.MiniMaxH3DecodingStage._decode_audio",
-        "keep_stage_audio",
-        HookType.AROUND,
-    ),
-    (
-        f"{_H3_DECODING}.streamed_video_output_path",
-        "stream_from_flat_decode",
-        HookType.AROUND,
-    ),
-    (
-        "sglang.multimodal_gen.runtime.managers.gpu_worker.save_outputs",
-        "wait_for_streamed_save",
-        HookType.AROUND,
-    ),
-]
-
 
 def _h3_megakernel(name: str):
     """``minimax_h3.megakernel.hook.<name>``, imported at its first call: only a worker
@@ -102,31 +72,13 @@ def _h3_megakernel(name: str):
     return call
 
 
-def _lazy(module: str, name: str):
-    """``<module>.<name>`` of this package, imported at its first call: only a
-    worker that runs the hook loads the module."""
-
-    def call(*args, **kwargs):
-        import importlib
-
-        loaded = importlib.import_module(f"sglang_tpu.multimodal_gen.{module}")
-        return getattr(loaded, name)(*args, **kwargs)
-
-    # Tracebacks and HookRegistry's logs name the hook, not "call".
-    call.__name__ = call.__qualname__ = f"{module}.{name}"
-    return call
-
-
 def register() -> None:
-    """Register the MiniMax H3 decode's stream hooks, and the hooks of the
-    options this process's environment sets."""
+    """Register the hooks of the options this process's environment sets."""
     from sglang_tpu.envs import envs
 
     if envs.SGLANG_TPU_ENABLE_H3_MEGAKERNEL.get():
         for target, name, hook_type in H3_MEGAKERNEL_HOOKS:
             HookRegistry.register(target, _h3_megakernel(name), hook_type)
-    for target, name, hook_type in H3_STREAM_HOOKS:
-        HookRegistry.register(target, _lazy("minimax_h3.stream", name), hook_type)
 
 
 def require_h3_megakernel_hooks() -> None:
