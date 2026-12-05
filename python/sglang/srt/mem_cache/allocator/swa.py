@@ -46,6 +46,9 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     # Per-request SWA ring (BaseSWAKVPool.swa_req_ring_size). Class default so
     # subclasses that bypass this __init__ read False.
     _swa_req_ring = False
+    # The SWA sub-allocator's page when finer than the full one; None pages
+    # both sides alike (and covers subclasses that bypass this __init__).
+    _swa_page_size: Optional[int] = None
 
     @property
     def has_window_pool(self) -> bool:
@@ -61,6 +64,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         kvcache: BaseSWAKVPool,
         need_sort: bool,
         req_to_token_pool=None,
+        swa_page_size: Optional[int] = None,
     ):
         assert isinstance(kvcache, BaseSWAKVPool)
         self._size_full = size
@@ -68,6 +72,15 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self.dtype = dtype
         self.device = device
         self.page_size = page_size
+        # The SWA sub-allocator may page finer than the full one: a window
+        # page divides the full page, so every window page lies inside one
+        # full page and window page boundaries stay at sequence positions
+        # that are multiples of swa_page_size on both sides.
+        if swa_page_size is not None and swa_page_size != page_size:
+            assert swa_page_size > 1 and page_size % swa_page_size == 0, (
+                f"swa_page_size {swa_page_size} must divide page_size {page_size}"
+            )
+            self._swa_page_size = swa_page_size
 
         full_kv_pool = getattr(kvcache, "full_kv_pool", None)
         swa_kv_pool = getattr(kvcache, "swa_kv_pool", None)
@@ -107,7 +120,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             )
             self.swa_attn_allocator = PagedTokenToKVPoolAllocatorClass(
                 size_swa,
-                page_size,
+                self.swa_page_size,
                 dtype,
                 device,
                 swa_kv_pool,
@@ -147,6 +160,9 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self._swa_req_ring = ring_size is not None
         self._req_to_token_pool = req_to_token_pool
         if self._swa_req_ring:
+            assert self.swa_page_size == self.page_size, (
+                "per-request SWA ring: the ring pages with the full allocator"
+            )
             assert req_to_token_pool is not None, (
                 "per-request SWA ring: capacity is counted in req slots"
             )
@@ -169,6 +185,48 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     @property
     def swa_req_ring(self) -> bool:
         return self._swa_req_ring
+
+    @property
+    def swa_page_size(self) -> int:
+        return self.page_size if self._swa_page_size is None else self._swa_page_size
+
+    @property
+    def finer_swa_pages(self) -> bool:
+        """Whether the window pool pages finer than the full pool."""
+        return self._swa_page_size is not None
+
+    def check_decode_capacity(
+        self,
+        *,
+        num_tokens: int,
+        tree_cache,
+        requests=None,
+        spec_algorithm=None,
+    ) -> bool:
+        # A request can cross a window page without crossing a full page, so a
+        # count of full-page crossings undercounts the window side. The
+        # non-speculative step takes one token per request at kv_committed_len.
+        if (
+            not self.finer_swa_pages
+            or requests is None
+            or (spec_algorithm is not None and not spec_algorithm.is_none())
+        ):
+            return super().check_decode_capacity(
+                num_tokens=num_tokens,
+                tree_cache=tree_cache,
+                requests=requests,
+                spec_algorithm=spec_algorithm,
+            )
+        # num_tokens must cover the full-page crossings of the same tokens, as
+        # ScheduleBatch.new_tokens_required_next_decode counts them.
+        swa_tokens = self.swa_page_size * sum(
+            1 for r in requests if r.kv.kv_committed_len % self.swa_page_size == 0
+        )
+        self.evict_to_free_tokens(tree_cache, max(num_tokens, swa_tokens))
+        return (
+            self.full_available_size() >= num_tokens
+            and self.swa_available_size() >= swa_tokens
+        )
 
     @property
     def swa_ring_cost_tokens(self) -> int:
@@ -319,7 +377,8 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             # SWA ring rows are pre-allocated per slot; no per-token SWA paging.
             return full_ok
         return full_ok and (
-            num_swa_pages <= self.swa_attn_allocator.available_size() // self.page_size
+            num_swa_pages
+            <= self.swa_attn_allocator.available_size() // self.swa_page_size
         )
 
     def alloc_extend(
@@ -343,7 +402,16 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         num_new_pages = get_num_new_pages(
             seq_lens=seq_lens_cpu, page_size=self.page_size, prefix_lens=prefix_lens_cpu
         )
-        if not self.new_pages_available(num_new_pages, num_new_pages):
+        num_new_swa_pages = (
+            num_new_pages
+            if self.swa_page_size == self.page_size
+            else get_num_new_pages(
+                seq_lens=seq_lens_cpu,
+                page_size=self.swa_page_size,
+                prefix_lens=prefix_lens_cpu,
+            )
+        )
+        if not self.new_pages_available(num_new_pages, num_new_swa_pages):
             return None
 
         full_alloc_kwargs = {"num_new_pages": num_new_pages, **host_kwargs}
@@ -363,7 +431,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             )
 
         swa_last_loc = self.translate_loc_from_full_to_swa(last_loc)
-        swa_alloc_kwargs = {"num_new_pages": num_new_pages, **host_kwargs}
+        swa_alloc_kwargs = {"num_new_pages": num_new_swa_pages, **host_kwargs}
         if out_indices_cpu is not None:
             # Host SWA locations as well, so the mapping update below reads
             # neither result back from the device.
@@ -416,7 +484,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         num_full_pages = get_num_new_pages(
             seq_lens=seq_lens_cpu, page_size=self.page_size, prefix_lens=prefix_lens_cpu
         )
-        num_swa_pages = (swa_tail_len + self.page_size - 1) // self.page_size
+        num_swa_pages = (swa_tail_len + self.swa_page_size - 1) // self.swa_page_size
         if not self.new_pages_available(num_full_pages, num_swa_pages):
             return None
 
@@ -496,6 +564,14 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 seq_lens, seq_lens_cpu, last_loc, **full_alloc_kwargs
             )
 
+        if self.finer_swa_pages:
+            # The two sides cross pages at different tokens: check both before
+            # either allocator takes a page, so a refusal leaves nothing behind.
+            full_pages = get_num_new_pages(seq_lens_cpu, self.page_size, decode=True)
+            swa_pages = get_num_new_pages(seq_lens_cpu, self.swa_page_size, decode=True)
+            if not self.new_pages_available(full_pages, swa_pages):
+                return None
+
         swa_last_loc = self.translate_loc_from_full_to_swa(last_loc)
         # Host copy of the SWA locations as well, so the mapping update below
         # reads neither result back from the device.
@@ -544,8 +620,21 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
 
         # NOTE: the API is not idempotent.
         # SWA first: it reads the mapping, and a cache action later in this group
-        # can re-point free_index at a different SWA slot.
-        self.free_swa(free_index)
+        # can re-point free_index at a different SWA slot. The full side returns
+        # every page a slot touches, so with finer window pages the window side
+        # returns every window peer of those pages, not only the touched ones.
+        if self.finer_swa_pages:
+            # Once per page: the touched full pages, every slot of each.
+            mapping = self.full_to_swa_index_mapping
+            pages = torch.unique(
+                free_index.to(mapping.device, torch.int64) // self.page_size
+            )
+            self.free_swa(
+                self._expand_to_full_pages(pages * self.page_size),
+                whole_full_pages=True,
+            )
+        else:
+            self.free_swa(free_index)
         self.free_full(free_index)
 
     def set_full_to_swa_mapping(
@@ -585,10 +674,12 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             # copies a host-resident scalar and blocks until the stream drains.
             self.full_to_swa_index_mapping.index_fill_(0, full_indices, 0)
 
-    def free_swa(self, free_index: torch.Tensor):
+    def free_swa(self, free_index: torch.Tensor, *, whole_full_pages: bool = False):
         """Release the SWA peers of an arbitrary slot set and clear their mapping.
         No-op for a per-request ring, which owns no paged SWA peers. Otherwise
-        synchronizes at page_size > 1; kv-row segments use free_swa_segment()."""
+        synchronizes at page_size > 1; kv-row segments use free_swa_segment().
+        ``whole_full_pages``: the set already lists every slot of each page it
+        touches, so it needs no expansion."""
         if self._swa_req_ring or free_index.numel() == 0:
             return
 
@@ -601,6 +692,11 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             # recompiles the host-resident redesign removed.
             mapping = self.full_to_swa_index_mapping
             idx = free_index.to(mapping.device)
+            if self.finer_swa_pages and not whole_full_pages:
+                # The paged free returns each window page a slot touches, so
+                # clear every slot mapped into those pages. Host-side (the
+                # mapping's device), fixed-shape: no device recompile.
+                idx = self._expand_to_full_pages(idx, page_size=self.swa_page_size)
             swa_indices = mapping[idx]
             swa_indices = swa_indices[swa_indices > 0]
             mapping[idx] = 0
@@ -617,8 +713,14 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             return
 
         # The expansion gathers slots this caller never allocated, which read as
-        # the padding slot; `_release_swa` filters them once per group.
-        mapping_indices = self._expand_to_full_pages(free_index)
+        # the padding slot; `_release_swa` filters them once per group. It
+        # covers the window pages the slots touch, which never reach outside
+        # their full page (swa_page_size divides page_size).
+        mapping_indices = (
+            free_index
+            if whole_full_pages
+            else self._expand_to_full_pages(free_index, page_size=self.swa_page_size)
+        )
         swa_indices = self.full_to_swa_index_mapping[mapping_indices]
         self.clear_full_to_swa_mapping(mapping_indices)
 
@@ -639,7 +741,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         self._free_swa_pages(free_index, start_pos=start_pos)
 
     def _free_swa_pages(self, free_index: torch.Tensor, start_pos: int):
-        ps = self.page_size
+        ps = self.swa_page_size
         assert start_pos % ps == 0, f"segment start {start_pos} is not page-aligned"
         if current_platform.keeps_swa_index_mapping_on_host():
             # The mapping is host-resident (see __init__), and so are the kv rows
@@ -671,7 +773,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     def _free_swa_pages_none_cuda(
         self, full_page_representatives: torch.Tensor
     ) -> torch.Tensor:
-        ps = self.page_size
+        ps = self.swa_page_size
         swa_tokens = self.full_to_swa_index_mapping[full_page_representatives]
         expect(_SWA_PEER_MAPPED, swa_tokens > 0, msg="caller wants free_full")
 
@@ -680,9 +782,12 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             mapping_indices = full_page_representatives
         else:
             swa_pages = swa_tokens // ps
-            # Both pools page in step (alloc_extend / alloc_decode drive them
-            # with one seq_lens), so a rep's peer page is the whole peer page.
-            mapping_indices = self._expand_to_full_pages(full_page_representatives)
+            # alloc_extend / alloc_decode drive both pools with one seq_lens and
+            # the window page divides the full page, so a rep's window page is
+            # the peer of the ps full slots starting at the rep.
+            mapping_indices = self._expand_to_full_pages(
+                full_page_representatives, page_size=ps
+            )
             if self.swa_attn_allocator.debug_mode:
                 ref = self.full_to_swa_index_mapping[mapping_indices].cpu()
                 assert torch.equal(
@@ -696,7 +801,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     def _free_swa_pages_cuda(
         self, full_page_representatives: torch.Tensor
     ) -> torch.Tensor:
-        ps = self.page_size
+        ps = self.swa_page_size
         check_page_mappings = ps > 1 and self.swa_attn_allocator.debug_mode
         swa_pages, peers_mapped, page_mappings_valid = get_and_clear_swa_pages(
             full_page_representatives,
@@ -715,7 +820,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         return swa_pages
 
     def _release_swa(self, swa_indices: torch.Tensor):
-        if self.page_size > 1:
+        if self.swa_page_size > 1:
             # Set-shaped frees only (see free_swa): drop the padding-slot entries
             # the page expansion picked up.
             swa_indices = swa_indices[swa_indices > 0]
@@ -744,7 +849,18 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             return
         # SWA first, as in free(): it reads the mapping that a later cache
         # action in this group may re-point.
-        self.free_swa_segment(free_index, start_pos=start_pos)
+        if self.finer_swa_pages:
+            # The full side returns the whole last page, so the window side
+            # returns every window peer of each full page the segment touches.
+            # The start is full-page aligned: one slot per full page.
+            assert start_pos % self.page_size == 0, (
+                f"segment start {start_pos} is not page-aligned"
+            )
+            mapping = self.full_to_swa_index_mapping
+            page_slots = free_index[:: self.page_size].to(mapping.device, torch.int64)
+            self.free_swa(self._expand_to_full_pages(page_slots), whole_full_pages=True)
+        else:
+            self.free_swa_segment(free_index, start_pos=start_pos)
         self.full_attn_allocator.free_segment(free_index, start_pos=start_pos)
 
     def free_full_segment(self, free_index: torch.Tensor, *, start_pos: int):
@@ -782,20 +898,22 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         )
         assert self.swa_attn_allocator.available_size() <= self.swa_attn_allocator.size
 
-    def _expand_to_full_pages(self, indices: torch.Tensor) -> torch.Tensor:
+    def _expand_to_full_pages(
+        self, indices: torch.Tensor, *, page_size: Optional[int] = None
+    ) -> torch.Tensor:
         # Duplicates are kept: deduplicating would be a torch.unique whose
         # data-dependent output shape synchronizes the scheduler stream, and
         # every consumer ends in the paged free's own page dedup anyway.
-        base = (indices // self.page_size) * self.page_size
-        page_offsets = torch.arange(
-            self.page_size, dtype=indices.dtype, device=indices.device
-        )
+        # ``page_size`` (default: the full page) is the block to expand to.
+        ps = self.page_size if page_size is None else page_size
+        base = (indices // ps) * ps
+        page_offsets = torch.arange(ps, dtype=indices.dtype, device=indices.device)
         expanded = (base[:, None] + page_offsets[None, :]).reshape(-1)
         if self.swa_attn_allocator.debug_mode:
             # Reference unique on CPU: the expansion must cover exactly the
             # touched pages, on every caller's real input.
-            got = torch.unique(expanded.cpu() // self.page_size)
-            ref = torch.unique(indices.cpu() // self.page_size)
+            got = torch.unique(expanded.cpu() // ps)
+            ref = torch.unique(indices.cpu() // ps)
             assert torch.equal(got, ref), "expansion page set mismatch"
         return expanded
 
@@ -806,13 +924,13 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         if not self._swa_req_ring:
             # Ring capacity follows the req slot count, not the token config.
             self._size_swa = size_swa
-        for alloc, sz in (
-            (self.full_attn_allocator, size_full),
-            (self.swa_attn_allocator, size_swa),
+        for alloc, sz, ps in (
+            (self.full_attn_allocator, size_full, self.page_size),
+            (self.swa_attn_allocator, size_swa, self.swa_page_size),
         ):
             alloc.size = int(sz)
-            if self.page_size > 1:
-                alloc.num_pages = int(sz) // self.page_size
+            if ps > 1:
+                alloc.num_pages = int(sz) // ps
         self.clear()
 
     def clear(self):
@@ -911,6 +1029,8 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
         return self.swa_attn_allocator.available_size()
 
     def new_pages_available(self, num_full_pages: int, num_swa_pages: int) -> bool:
+        # One pool, one page: nothing builds this allocator with a finer window.
+        assert not self.finer_swa_pages
         avail = self.swa_attn_allocator.available_size() // self.page_size
         return num_full_pages <= avail and num_swa_pages <= avail
 
@@ -999,3 +1119,11 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
 
 def is_swa_req_ring(allocator) -> bool:
     return isinstance(allocator, SWATokenToKVPoolAllocator) and allocator.swa_req_ring
+
+
+def window_page_size_of(allocator) -> int:
+    """The page an allocator hands out and retires window rows in: the SWA
+    allocator's own SWA page, the full page for every other allocator."""
+    if isinstance(allocator, SWATokenToKVPoolAllocator):
+        return allocator.swa_page_size
+    return allocator.page_size

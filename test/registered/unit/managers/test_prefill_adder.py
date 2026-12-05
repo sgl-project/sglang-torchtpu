@@ -206,6 +206,8 @@ class TestPrefillAdder(CustomTestCase):
         )
         defaults.update(kwargs)
         defaults["token_to_kv_pool_allocator"].page_size = defaults["page_size"]
+        # Both sub-pools page alike (a spec'd SWA allocator mock reads it).
+        defaults["token_to_kv_pool_allocator"].swa_page_size = defaults["page_size"]
         return PrefillAdder(**defaults)
 
     def _continuation_adder(self, rem_chunk_tokens=512):

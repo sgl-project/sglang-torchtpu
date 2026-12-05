@@ -18,6 +18,7 @@ from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded_cache_indices,
 )
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
+from sglang.srt.mem_cache.allocator.swa import window_page_size_of
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     EvictParams,
@@ -26,6 +27,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchResult,
     zero_match_result,
 )
+from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.hicache_storage import PoolTransfer
 from sglang.srt.mem_cache.memory_pool import KVCache, ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -118,6 +120,22 @@ def free_kv_row_segments(
         if end_pos > hi:
             swa_alive.append((kv_indices[hi - start_pos :], hi))
 
+    window_page_size = window_page_size_of(allocator)
+    if window_page_size != allocator.page_size:
+        # The window pool pages finer than the full one, so the retirement
+        # cursor may sit inside a full page: give back the window rows still
+        # alive at the window page, then every full page of the row once.
+        assert window_evicted_seqlen % window_page_size == 0, (
+            f"SWA eviction cursor {window_evicted_seqlen} splits a window page "
+            f"(window page {window_page_size})"
+        )
+        if is_cp_sharded_padded():
+            segments = get_cp_sharded_padded_kv_segments(segments)
+            swa_alive = get_cp_sharded_padded_kv_segments(swa_alive)
+        for kv_indices, start_pos in swa_alive:
+            allocator.free_swa_segment(kv_indices, start_pos=start_pos)
+        allocator.free_full_segments(segments)
+        return
     if swa_dead and swa_alive:
         # The two sides are separate calls, so neither one's page-disjointness
         # check sees a boundary that splits a page between them.
@@ -477,8 +495,31 @@ def _release_overallocated_kv_indices(
     # page: paged free() releases the whole page containing any freed index, so
     # a boundary aligned only to the kernel page could free a widened page whose
     # head rows are still live.
+    start_p_owned = start_p
     if page_size > 1:
         start_p = ceil_align(start_p, page_size)
+
+    allocator = tree_cache.token_to_kv_pool_allocator
+    window_page_size = window_page_size_of(allocator)
+    if window_page_size != allocator.page_size and page_size > 1:
+        # The row's own release returns the full page that start_p was rounded
+        # up through, but only the window pages up to the owned end: give back
+        # the live window pages between the owned end and that full-page
+        # boundary, outside the span retirement already returned.
+        lo = ceil_align(start_p_owned, window_page_size)
+        hi = min(start_p, end_p)
+        dead_lo = req.kv.window_dead_lo(window_page_size)
+        dead_hi = max(req.kv.get_evicted_seqlen(BaseSWAKVPool.WINDOW_SUB_POOL), dead_lo)
+        live = ((lo, min(hi, dead_lo)), (max(lo, dead_hi), hi))
+        for swa_lo, swa_hi in live:
+            if swa_lo < swa_hi:
+                assert not is_cp_sharded_padded(), (
+                    "finer window pages do not support CP-sharded padded rows"
+                )
+                row = tree_cache.req_to_token_pool.req_to_token[
+                    req.kv.req_pool_idx, swa_lo:swa_hi
+                ]
+                allocator.free_swa_segment(row, start_pos=swa_lo)
 
     if start_p < end_p:
         # start_p is aligned to the allocator's page above, so it never shares a

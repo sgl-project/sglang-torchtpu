@@ -37,7 +37,7 @@ from sglang.srt.managers.scheduler_components.state_check import (
 )
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
-from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
+from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring, window_page_size_of
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.kv.requests import RequestTable, RowState
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
@@ -292,10 +292,12 @@ class SchedulerInvariantChecker:
                 f"evictable={window.evictable_size}, "
                 f"total={window.capacity}"
             )
-        # Only TPU widens the SWA allocator's pages under DCP.
+        # Only TPU widens the SWA allocator's pages under DCP. A window pool
+        # paged finer than the full one is not widened: its counts are exact.
+        widened = window_page_size_of(allocator) == allocator.page_size
         window_evictable_size, dcp_page_slack = (
             self._logical_page_align_evictable(window.evictable_size)
-            if current_platform.dcp_shards_every_kv_pool()
+            if current_platform.dcp_shards_every_kv_pool() and widened
             else (window.evictable_size, False)
         )
         leak, msg = self._check_pool_invariant(
@@ -410,6 +412,12 @@ class SchedulerInvariantChecker:
         slot's in ``windows``."""
         full_uncached = 0
         window_uncached = {sub_pool: 0 for sub_pool in windows}
+        # A window pool the allocator pages finer than the full one (never
+        # CP-sharded) gives rows back at its own page.
+        allocator = self.token_to_kv_pool_allocator
+        window_page_size = window_page_size_of(allocator)
+        if window_page_size == allocator.page_size:
+            window_page_size = self.page_size
         for req in self._requests_owning_rows():
             if req.kv.cache_protected_len % self.page_size != 0:
                 self.reporter.report(
@@ -421,7 +429,7 @@ class SchedulerInvariantChecker:
             full_uncached += kv_private_tokens(req.kv, self.page_size)
             for sub_pool in windows:
                 window_uncached[sub_pool] += kv_private_window_tokens(
-                    req.kv, self.page_size, sub_pool
+                    req.kv, window_page_size, sub_pool
                 )
 
             if req.beam_group is not None:

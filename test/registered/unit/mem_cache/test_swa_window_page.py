@@ -1,0 +1,430 @@
+"""SWA sub-allocator paging finer than the full allocator (swa_page_size).
+
+A hybrid-SWA allocator whose window pool pages at a divisor of the full page
+hands out, retires and releases window rows at the window page, so a decoding
+request holds about window + 2 window pages instead of whole full pages.
+"""
+
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+import torch
+
+from sglang.srt.managers.scheduler_components import invariant_checker
+from sglang.srt.managers.scheduler_components.invariant_checker import (
+    SchedulerInvariantChecker,
+)
+from sglang.srt.managers.scheduler_components.pool_stats_observer import (
+    WindowPoolStats,
+)
+from sglang.srt.mem_cache import common
+from sglang.srt.mem_cache import kv_cache_configurator as kvc_module
+from sglang.srt.mem_cache.allocator import swa as swa_allocator
+from sglang.srt.mem_cache.allocator.swa import (
+    SWATokenToKVPoolAllocator,
+    window_page_size_of,
+)
+from sglang.srt.mem_cache.common import free_kv_row_segments
+from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.model_executor.pool_configurator import SWARequestCapPoolConfigurator
+from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+PAGE, SWA_PAGE = 16, 4
+FULL_TOKENS, SWA_TOKENS = 128, 64
+
+
+def _allocator(swa_page_size=SWA_PAGE):
+    set_global_server_args_for_scheduler(ServerArgs(model_path="dummy", page_size=PAGE))
+    pool = SWAKVPool(
+        # One spare full page: the paged allocator hands out pages 1..N.
+        size=FULL_TOKENS + PAGE,
+        size_swa=SWA_TOKENS + PAGE,
+        page_size=PAGE,
+        dtype=torch.bfloat16,
+        head_num=1,
+        head_dim=8,
+        swa_attention_layer_ids=[0, 2],
+        full_attention_layer_ids=[1],
+        device="cpu",
+    )
+    return SWATokenToKVPoolAllocator(
+        size=FULL_TOKENS,
+        size_swa=SWA_TOKENS,
+        page_size=PAGE,
+        dtype=torch.bfloat16,
+        device="cpu",
+        kvcache=pool,
+        need_sort=False,
+        swa_page_size=swa_page_size,
+    )
+
+
+def _i64(*values):
+    return torch.tensor(values, dtype=torch.int64)
+
+
+class TestSWAWindowPage(CustomTestCase):
+    def test_window_rows_page_at_the_window_page_through_a_request_lifetime(self):
+        alloc = _allocator()
+        self.assertEqual(window_page_size_of(alloc), SWA_PAGE)
+
+        # Prefill 10 tokens: one full page, three window pages.
+        row = alloc.alloc_extend(
+            prefix_lens=_i64(0),
+            prefix_lens_cpu=_i64(0),
+            seq_lens=_i64(10),
+            seq_lens_cpu=_i64(10),
+            last_loc=_i64(-1),
+            extend_num_tokens=10,
+        )
+        self.assertEqual(alloc.full_available_size(), FULL_TOKENS - PAGE)
+        self.assertEqual(alloc.swa_available_size(), SWA_TOKENS - 3 * SWA_PAGE)
+
+        # Decode to 20 tokens, one token per step.
+        for seq_len in range(11, 21):
+            out = alloc.alloc_decode(
+                seq_lens=_i64(seq_len),
+                seq_lens_cpu=_i64(seq_len),
+                last_loc=row[-1:].clone(),
+            )
+            row = torch.cat([row, out])
+        self.assertEqual(alloc.full_available_size(), FULL_TOKENS - 2 * PAGE)
+        self.assertEqual(alloc.swa_available_size(), SWA_TOKENS - 5 * SWA_PAGE)
+
+        # Each window page holds SWA_PAGE consecutive positions, at offsets
+        # equal to the positions' own offsets in it.
+        swa = alloc.full_to_swa_index_mapping[row]
+        self.assertTrue(bool((swa > 0).all()))
+        positions = torch.arange(row.numel())
+        self.assertTrue(torch.equal(swa % SWA_PAGE, positions % SWA_PAGE))
+        pages = (swa // SWA_PAGE).reshape(-1, SWA_PAGE)
+        self.assertTrue(bool((pages == pages[:, :1]).all()))
+        self.assertEqual(torch.unique(pages[:, 0]).numel(), 5)
+
+        # Window retirement frees whole window pages inside a full page; the
+        # full side keeps the rows.
+        alloc.free_swa_segment(row[:8], start_pos=0)
+        self.assertEqual(alloc.swa_available_size(), SWA_TOKENS - 3 * SWA_PAGE)
+        self.assertEqual(alloc.full_available_size(), FULL_TOKENS - 2 * PAGE)
+        self.assertTrue(bool((alloc.full_to_swa_index_mapping[row[:8]] == 0).all()))
+        self.assertTrue(bool((alloc.full_to_swa_index_mapping[row[8:]] > 0).all()))
+        with self.assertRaises(AssertionError):
+            alloc.free_swa_segment(row[8:12], start_pos=6)
+
+        # Release with the retirement cursor inside a full page: the full side
+        # goes back once over the whole row, the window side over its live part.
+        free_kv_row_segments(alloc, [(row, 0)], window_evicted_seqlen=8)
+        self.assertEqual(alloc.full_available_size(), FULL_TOKENS)
+        self.assertEqual(alloc.swa_available_size(), SWA_TOKENS)
+
+        # A resize keeps each side on its own page.
+        alloc.resize(
+            SimpleNamespace(full_max_total_num_tokens=64, swa_max_total_num_tokens=32)
+        )
+        self.assertEqual(alloc.full_attn_allocator.num_pages, 64 // PAGE)
+        self.assertEqual(alloc.swa_attn_allocator.num_pages, 32 // SWA_PAGE)
+
+    def test_decode_checks_both_sides_before_taking_a_page(self):
+        """A request crosses a window page without crossing a full page: the
+        capacity check counts that window page, and a decode the window side
+        cannot serve takes no full page either."""
+        alloc = _allocator()
+        rows = alloc.alloc_extend(
+            prefix_lens=_i64(0, 0),
+            prefix_lens_cpu=_i64(0, 0),
+            seq_lens=_i64(16, 4),
+            seq_lens_cpu=_i64(16, 4),
+            last_loc=_i64(-1, -1),
+            extend_num_tokens=20,
+        )
+        # Fill the window pool: 5 pages hold the two prompts, 11 more are taken.
+        filler = alloc.swa_attn_allocator.alloc(alloc.swa_available_size())
+        self.assertEqual(alloc.swa_available_size(), 0)
+        full_before = alloc.full_available_size()
+        # Next tokens: position 16 opens a full and a window page, position 4
+        # a window page only.
+        requests = [
+            SimpleNamespace(kv=SimpleNamespace(kv_committed_len=16)),
+            SimpleNamespace(kv=SimpleNamespace(kv_committed_len=4)),
+        ]
+        cache = SimpleNamespace(supports_prefix_sharing=lambda: False)
+        self.assertFalse(
+            alloc.check_decode_capacity(
+                num_tokens=PAGE, tree_cache=cache, requests=requests
+            )
+        )
+        out = alloc.alloc_decode(
+            seq_lens=_i64(17, 5),
+            seq_lens_cpu=_i64(17, 5),
+            last_loc=torch.stack([rows[15], rows[19]]),
+        )
+        self.assertIsNone(out)
+        self.assertEqual(alloc.full_available_size(), full_before)
+        alloc.swa_attn_allocator.free(filler)
+        self.assertTrue(
+            alloc.check_decode_capacity(
+                num_tokens=PAGE, tree_cache=cache, requests=requests
+            )
+        )
+
+    def test_freeing_a_full_page_returns_all_its_window_peers(self):
+        """free() and free_segment() return the whole full page a slot
+        touches, so the window side returns every window peer in it, once,
+        also when retirement already returned some of them."""
+        cases = (
+            ("free of one slot", 0, lambda alloc, row: alloc.free(row[:1])),
+            (
+                "segment of one slot",
+                0,
+                lambda alloc, row: alloc.free_segment(row[:1], start_pos=0),
+            ),
+            (
+                "segment after retirement",
+                8,
+                lambda alloc, row: alloc.free_segment(row, start_pos=0),
+            ),
+        )
+        for name, retired, free in cases:
+            with self.subTest(name):
+                alloc = _allocator()
+                row = alloc.alloc_extend(
+                    prefix_lens=_i64(0),
+                    prefix_lens_cpu=_i64(0),
+                    seq_lens=_i64(16),
+                    seq_lens_cpu=_i64(16),
+                    last_loc=_i64(-1),
+                    extend_num_tokens=16,
+                )
+                alloc.free_swa_segment(row[:retired], start_pos=0)
+                free(alloc, row)
+                self.assertEqual(alloc.full_available_size(), FULL_TOKENS)
+                self.assertEqual(alloc.swa_available_size(), SWA_TOKENS)
+                self.assertTrue(bool((alloc.full_to_swa_index_mapping[row] == 0).all()))
+
+    def test_invariant_census_counts_window_rows_at_the_window_page(self):
+        """The busy-pool check counts a request's window rows at the window
+        page: a 10-token row holds 12 window slots, not a full page of 16.
+        With equal pages it keeps its own page, which under TPU DCP is the
+        configured page, narrower than the widened allocator page."""
+        kv = SimpleNamespace(
+            kv_allocated_len=10,
+            cache_protected_len=0,
+            get_evicted_seqlen=lambda sub_pool: 0,
+            window_dead_lo=lambda page_size: 0,
+        )
+        req = SimpleNamespace(rid="r", kv=kv, beam_group=None)
+        cases = (
+            ("finer window page", SWA_PAGE, PAGE, PAGE, 3 * SWA_PAGE),
+            (
+                "equal pages, narrower checker page",
+                None,
+                SWA_PAGE,
+                3 * SWA_PAGE,
+                3 * SWA_PAGE,
+            ),
+        )
+        for name, swa_page_size, checker_page, full_want, window_want in cases:
+            with self.subTest(name):
+                checker = SchedulerInvariantChecker.__new__(SchedulerInvariantChecker)
+                checker.page_size = checker_page
+                checker.token_to_kv_pool_allocator = _allocator(swa_page_size)
+                with mock.patch.object(
+                    SchedulerInvariantChecker,
+                    "_requests_owning_rows",
+                    lambda self: [req],
+                ):
+                    full, window = checker._get_total_uncached_sizes(("swa",))
+                self.assertEqual(full, full_want)
+                self.assertEqual(window, {"swa": window_want})
+
+    def test_dcp_window_check_is_exact_for_a_finer_window_page(self):
+        """Rows of a window pool paged finer than the full one are not
+        DCP-widened, so the window check reports one missing window page
+        instead of allowing DCP page slack."""
+        checker = SchedulerInvariantChecker.__new__(SchedulerInvariantChecker)
+        checker.page_size = PAGE
+        checker.token_to_kv_pool_allocator = _allocator()
+        checker.tree_cache = SimpleNamespace(window_protected_size=lambda sub_pool: 0)
+        checker.pool_stats_observer = SimpleNamespace(
+            session_held_window_tokens=lambda sub_pool: 0
+        )
+        dcp = SimpleNamespace(dcp_shards_every_kv_pool=lambda: True)
+        with (
+            mock.patch.object(invariant_checker, "current_platform", dcp),
+            mock.patch.object(
+                invariant_checker,
+                "get_parallel",
+                lambda: SimpleNamespace(dcp_enabled=True),
+            ),
+        ):
+            for missing, leak in ((0, False), (SWA_PAGE, True)):
+                window = WindowPoolStats(
+                    name="swa",
+                    sub_pool="swa",
+                    capacity=SWA_TOKENS,
+                    available_size=SWA_TOKENS - missing,
+                    evictable_size=0,
+                    num_used=missing,
+                    token_usage=0.0,
+                )
+                self.assertEqual(checker._check_window_pool(window)[0], leak)
+
+    def test_tpu_slot_set_free_clears_the_whole_window_page(self):
+        """The TPU branch frees window pages by slot; a partial slot set must
+        clear every slot mapped into the pages it returns, or a later free of
+        the full page returns a window page twice."""
+        alloc = _allocator()
+        row = alloc.alloc_extend(
+            prefix_lens=_i64(0),
+            prefix_lens_cpu=_i64(0),
+            seq_lens=_i64(16),
+            seq_lens_cpu=_i64(16),
+            last_loc=_i64(-1),
+            extend_num_tokens=16,
+        )
+        with mock.patch.object(swa_allocator, "_is_tpu", True):
+            alloc.free_swa(row[:1])
+            self.assertEqual(alloc.swa_available_size(), SWA_TOKENS - 3 * SWA_PAGE)
+            self.assertTrue(
+                bool((alloc.full_to_swa_index_mapping[row[:SWA_PAGE]] == 0).all())
+            )
+            alloc.free(row[:1])
+        self.assertEqual(alloc.full_available_size(), FULL_TOKENS)
+        self.assertEqual(alloc.swa_available_size(), SWA_TOKENS)
+
+    def test_trimmed_tail_returns_the_window_pages_past_the_owned_end(self):
+        """A release whose owned end stops inside a full page (strip-thinking
+        trims the output) gives back the full page with the owned rows, the
+        window pages past the owned end separately, and nothing twice: with
+        retirement behind the owned end, and with nothing retired but the dead
+        floor past it."""
+        for retired, dead_lo in ((24, 0), (0, 32)):
+            with self.subTest(retired=retired, dead_lo=dead_lo):
+                self._check_trimmed_tail(retired, dead_lo)
+
+    def _check_trimmed_tail(self, retired, dead_lo):
+        alloc = _allocator()
+        row = alloc.alloc_extend(
+            prefix_lens=_i64(0),
+            prefix_lens_cpu=_i64(0),
+            seq_lens=_i64(40),
+            seq_lens_cpu=_i64(40),
+            last_loc=_i64(-1),
+            extend_num_tokens=40,
+        )
+        requests = ReqToTokenPool(
+            size=2, max_context_len=64, device="cpu", enable_memory_saver=False
+        )
+        requests.req_to_token[0, :40] = row.to(requests.req_to_token.dtype)
+        alloc.free_swa_segment(row[:retired], start_pos=0)
+        evicted = retired
+
+        def free_kv_row(kv, ranges):
+            free_kv_row_segments(
+                alloc,
+                [(requests.req_to_token[0, a:b].to(torch.int64), a) for a, b in ranges],
+                window_evicted_seqlen=evicted,
+            )
+
+        kv = SimpleNamespace(
+            req_pool_idx=0,
+            get_evicted_seqlen=lambda sub_pool: evicted,
+            window_dead_lo=lambda page_size: dead_lo,
+        )
+        cache = SimpleNamespace(
+            logical_page_size=PAGE,
+            token_to_kv_pool_allocator=alloc,
+            req_to_token_pool=requests,
+            free_kv_row=free_kv_row,
+        )
+        # Owned end 26: the row's release, then the over-allocated tail.
+        free_kv_row(kv, [(0, 26)])
+        with (
+            mock.patch.object(
+                common,
+                "get_spec",
+                lambda: SimpleNamespace(speculative_algorithm=None),
+            ),
+            mock.patch.object(
+                common,
+                "get_serving",
+                lambda: SimpleNamespace(strip_thinking_cache=True),
+            ),
+        ):
+            common._release_overallocated_kv_indices(
+                SimpleNamespace(kv=kv), 26, 40, cache
+            )
+        self.assertEqual(alloc.full_available_size(), FULL_TOKENS)
+        self.assertEqual(alloc.swa_available_size(), SWA_TOKENS)
+
+    def test_window_page_must_divide_the_full_page(self):
+        self.assertEqual(window_page_size_of(_allocator(swa_page_size=None)), PAGE)
+        with self.assertRaises(AssertionError):
+            _allocator(swa_page_size=6)
+
+    def test_request_cap_rows_count_widened_locations(self):
+        """The cap counts allocator locations; under TPU DCP one per-rank SWA row
+        stands for dcp of them, so the pool needs cap / dcp rows, rounded up to
+        the page multiple the pool sizing floors to."""
+        configurator = SWARequestCapPoolConfigurator.__new__(
+            SWARequestCapPoolConfigurator
+        )
+        configurator._swa_cap = 10_000
+        configurator._swa_widening = 4
+        configurator._swa_row_align_pages = 1
+        self.assertEqual(configurator._swa_cap_rows(512), 2560)
+        configurator._swa_widening = 1
+        self.assertEqual(configurator._swa_cap_rows(512), 10_240)
+        # TPU floors the pool to 8 pages; the cap rounds up to that multiple.
+        configurator._swa_widening = 4
+        configurator._swa_row_align_pages = 8
+        self.assertEqual(configurator._swa_cap_rows(512), 4096)
+
+    def test_finer_window_page_refuses_what_it_does_not_handle(self):
+        def check(
+            radix_off=True,
+            algorithm=None,
+            streaming=False,
+            pd="null",
+            padded=False,
+            swa_page=512,
+            widening=4,
+        ):
+            with mock.patch.multiple(
+                kvc_module,
+                get_disagg=lambda: SimpleNamespace(disaggregation_mode=pd),
+                is_cp_sharded_padded=lambda: padded,
+                get_memory=lambda: SimpleNamespace(disable_radix_cache=radix_off),
+                get_spec=lambda: SimpleNamespace(speculative_algorithm=algorithm),
+                get_serving=lambda: SimpleNamespace(enable_streaming_session=streaming),
+            ):
+                configurator = object.__new__(kvc_module.KVCacheConfigurator)
+                with mock.patch.object(
+                    kvc_module.KVCacheConfigurator,
+                    "swa_widening",
+                    new_callable=mock.PropertyMock,
+                    return_value=widening,
+                ):
+                    configurator._check_finer_swa_page(swa_page)
+
+        check()
+        for kwargs, message in (
+            ({"radix_off": False}, "--disable-radix-cache"),
+            ({"algorithm": "EAGLE"}, "speculative decoding"),
+            ({"streaming": True}, "--enable-streaming-session"),
+            ({"pd": "decode"}, "--disaggregation-mode"),
+            ({"padded": True}, "CP-sharded padded"),
+            ({"swa_page": 514}, "multiple of the DCP widening 4"),
+        ):
+            with self.subTest(**kwargs), self.assertRaisesRegex(ValueError, message):
+                check(**kwargs)
+
+
+if __name__ == "__main__":
+    unittest.main()
