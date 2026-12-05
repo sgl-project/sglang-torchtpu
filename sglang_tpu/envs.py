@@ -1206,6 +1206,11 @@ class TpuEnvs:
     # e.g. 8/12/16 selects the top K_global 128-token half-slices globally across all prefix
     # bkv blocks in a single on-demand Stage-2 pass).
     SGLANG_TPU_RPA_V3_PREFILL_TOPK_GLOBAL_K = EnvInt(0)
+    # Opt-in Quest page-summary K1 scorer (uses unified_kv_pool k_summary
+    # [num_blocks, n_sub, 256] fp8 + contiguous 128-token Stage-2 unpack when
+    # global top-K is enabled; falls back to fine K1 when k_summary is None,
+    # e.g. on non-unified kv_pool.py pools with DECODE_QUEST_TOP_K=0).
+    SGLANG_TPU_RPA_V3_PREFILL_TOPK_QUEST = EnvBool(False)
     # Muse prefill kernel path with SGLANG_TPU_KV_PACK_HEADS: A1 (two-half bf16 variants)
     # writes q and kv in RPA v3's packed layout, dropping the XLA expand/repack glue.
     SGLANG_TPU_MUSE_KERNEL_A1_RPA_LAYOUT = EnvBool(False)

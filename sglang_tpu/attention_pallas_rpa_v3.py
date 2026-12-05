@@ -906,6 +906,9 @@ def _invoke_v3_kernel(
         topk_global_k_env = getattr(
             envs, "SGLANG_TPU_RPA_V3_PREFILL_TOPK_GLOBAL_K", None
         )
+        topk_quest_env = getattr(
+            envs, "SGLANG_TPU_RPA_V3_PREFILL_TOPK_QUEST", None
+        )
         if (
             topk_slices > 0
             and is_lc_full
@@ -941,6 +944,8 @@ def _invoke_v3_kernel(
             )
             if topk_global_k_val > 0:
                 extra["_prefill_topk_global_k"] = topk_global_k_val
+            if topk_quest_env is not None and topk_quest_env.get():
+                extra["_prefill_topk_quest"] = True
             if "kpool8" in eff_lc_toks:
                 topk_kpool = 8
             elif "kpool4" in eff_lc_toks:
@@ -1590,7 +1595,10 @@ class TpuPallasRpaV3AttnBackend(BaseTpuPallasRpaAttnBackend):
                 )
                 if (
                     self._dcp == 1
-                    and envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() > 0
+                    and (
+                        envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() > 0
+                        or envs.SGLANG_TPU_RPA_V3_PREFILL_TOPK_QUEST.get()
+                    )
                 )
                 else None
             )

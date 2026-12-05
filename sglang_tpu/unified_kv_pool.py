@@ -655,11 +655,25 @@ class TpuUnifiedSWAKVPool(BaseSWAKVPool):
 
         self.full_to_swa_index_mapping: Optional[torch.Tensor] = None
         self._draft_swa_sidecar: Optional[_DraftSwaSidecar] = None
-        if tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() > 0:
+        if (
+            tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() > 0
+            or tpu_envs.SGLANG_TPU_RPA_V3_PREFILL_TOPK_QUEST.get()
+        ):
             from sglang_tpu.kv_pool import _quest_k_summary_n_sub
 
+            raw_nsub = int(tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_NSUB.get())
+            eff_nsub = (
+                4
+                if (
+                    tpu_envs.SGLANG_TPU_RPA_V3_PREFILL_TOPK_QUEST.get()
+                    and tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() <= 0
+                    and raw_nsub == 1
+                )
+                else None
+            )
             self.kv_pool.init_quest_k_summary(
-                num_layers=full.num_layers, n_sub=_quest_k_summary_n_sub()
+                num_layers=full.num_layers,
+                n_sub=_quest_k_summary_n_sub(eff_nsub),
             )
         k_size, v_size = self.get_kv_size_bytes()
         self.mem_usage = (k_size + v_size) / GB

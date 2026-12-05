@@ -411,7 +411,7 @@ def _build_pallas_kernel_op(spec: RpaKernelSpec, *, with_k_summary: bool = False
         if (
             not with_k_summary
             and cached not in _OP_TO_KSUM_OP
-            and envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() > 0
+            and _quest_k_summary_enabled()
         ):
             _OP_TO_KSUM_OP[cached] = _build_pallas_kernel_op(
                 spec, with_k_summary=True
@@ -742,7 +742,7 @@ def _build_pallas_kernel_op(spec: RpaKernelSpec, *, with_k_summary: bool = False
     _OP_CACHE[op_name] = custom_op
     if not with_k_summary:
         _OP_TO_SPEC[custom_op] = spec
-        if envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() > 0:
+        if _quest_k_summary_enabled():
             _OP_TO_KSUM_OP[custom_op] = _build_pallas_kernel_op(
                 spec, with_k_summary=True
             )
@@ -782,11 +782,17 @@ def _fused_kv_operands(pool, layer_id: int) -> tuple[torch.Tensor, torch.Tensor 
     return pool.get_fused_kv_buffer(layer_id), None
 
 
+def _quest_k_summary_enabled() -> bool:
+    """Return True when Quest page-summary tracking is enabled for decode or prefill."""
+    return (
+        envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() > 0
+        or envs.SGLANG_TPU_RPA_V3_PREFILL_TOPK_QUEST.get()
+    )
+
+
 def _quest_k_summary_operand(pool, layer_id: int) -> torch.Tensor | None:
     """Return the Quest page-summary buffer for ``layer_id`` when enabled (None on SWA)."""
-    from sglang_tpu.envs import envs as tpu_envs
-
-    if tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.get() <= 0:
+    if not _quest_k_summary_enabled():
         return None
     fn = getattr(pool, "get_quest_k_summary", None)
     return fn(layer_id) if fn is not None else None
