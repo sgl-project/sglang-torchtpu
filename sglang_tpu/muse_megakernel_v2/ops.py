@@ -51,7 +51,12 @@ from sglang_tpu.muse_megakernel_v2.common.ep_placement import (
     load_placement,
     permute_ep_experts,
 )
+from sglang_tpu.muse_megakernel_v2.common.ep_replicas import (
+    load_replica_table,
+    replica_slots,
+)
 from sglang_tpu.muse_megakernel_v2.common.ep_weights import (
+    add_expert_replicas,
     convert_experts_to_ep,
     ep_expert_refs,
 )
@@ -539,6 +544,12 @@ class MuseMegakernel(torch.nn.Module):
             torch.accelerator.synchronize()
             logger.info("Muse megakernel: fp4 experts requantized to block %d", qblock)
         placement = load_placement(n_layers=L, n_experts=geo.n_experts) if ep else None
+        # replica tables name expert slots (after the placement's relabelling)
+        replicas = (
+            load_replica_table(n_layers=L, n_experts=geo.n_experts, tp=parallel.tp_size)
+            if ep
+            else None
+        )
         el = geo.n_experts // parallel.tp_size
         for li, layer in enumerate(decoder.layers):
             attn, moe = layer.self_attn, layer.mlp
@@ -599,6 +610,11 @@ class MuseMegakernel(torch.nn.Module):
             if perm is not None:
                 bias = bias[torch.as_tensor(perm, device=bias.device)]
             sm[S["expert_bias"], : geo.n_experts] = bias
+            if replicas is not None:
+                row = replicas.row(li, parallel.tp_size)
+                sm[S["ep_replicas"], : len(row)] = torch.tensor(
+                    row, dtype=torch.float32, device=device
+                )
             sm[S["post_expert_w"], : geo.expert_hidden] = moe.post_expert_norm.gain()
             # fp8 e4m3 dense copies with per-output-channel scales (the router stays bf16).
             for name, mats in (
@@ -624,6 +640,16 @@ class MuseMegakernel(torch.nn.Module):
                     rank = parallel.tp_rank
                     permute_ep_experts(
                         moe.experts, kind, perm[rank * el : (rank + 1) * el], rank=rank
+                    )
+                if replicas is not None:
+                    add_expert_replicas(
+                        moe.experts,
+                        kind,
+                        replicas.rank_experts(li, parallel.tp_rank),
+                        rank=parallel.tp_rank,
+                        layer_has_replicas=any(
+                            e >= 0 for e in replicas.row(li, parallel.tp_size)
+                        ),
                     )
                 experts.extend(ep_expert_refs(moe.experts))
             else:
@@ -773,6 +799,7 @@ class MuseMegakernel(torch.nn.Module):
             chunk_pages=chunk_pages,
             swa_chunk_pages=swa_chunk_pages,
             allow_kv_ring_fp8=self.moe_mode != "ep",
+            ep_replica_slots=replica_slots() if self.moe_mode == "ep" else 0,
             swa_window_table=_swa_window_table(kv_sal, n_page_entries),
             kv_packed=self.kv_packed and not kv_sal,
             kv_sal=kv_sal,

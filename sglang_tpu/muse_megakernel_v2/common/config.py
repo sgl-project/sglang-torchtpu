@@ -208,6 +208,8 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     # global-layer SAL chunks may take their own page-shaped fp8 ring (kv_ring_fp8); the EP
     # decode program keeps them on the expert w13 view (the 4 MiB ring overflows its VMEM)
     allow_kv_ring_fp8: bool = True
+    # EP gather arm: replica expert slots per rank after its own (common/ep_replicas.py)
+    ep_replica_slots: int = 0
     # pages_swa stays in HBM and each step DMAs every request's window of it into SMEM: at
     # 1M context and cc >= 28 the two page tables would crowd the 1 MiB SMEM out
     swa_window_table: bool = False

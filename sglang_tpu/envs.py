@@ -936,6 +936,9 @@ class TpuEnvs:
     # EP static expert placement, JSON inline or a path (muse_megakernel_v2/common/
     # ep_placement.py): per layer, slot -> checkpoint expert. Empty: checkpoint order.
     SGLANG_TPU_MUSE_EXPERT_PLACEMENT = EnvStr("")
+    # EP gather arm: hot-expert replicas (muse_megakernel_v2/common/ep_replicas.py), JSON
+    # inline or a path: {"slots": X, "layers": [[[slot, ...] per rank] per layer]}. Empty: none.
+    SGLANG_TPU_MUSE_MK_EP_REPLICAS = EnvStr("")
     # Rows up to which global-layer chunk loops are hoisted per global layer (0: shared loop).
     SGLANG_TPU_MUSE_MK_ATTN_HOIST_MAX_ROWS = EnvInt(0)
 
