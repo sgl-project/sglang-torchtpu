@@ -2638,58 +2638,56 @@ def _run_rpad_vmem_core(
                     num_page_indices - base_i,
                 )
 
-                def _cond_blk(r):
-                    return lax.cond(
+                def _ext_kmm(r):
+                    nxt_idx = jnp.minimum(base_i + r, num_page_indices - 1)
+                    return (r < max_run) & (page_indices_ref[nxt_idx] == pg0 + r)
+
+                def _step_kmm(r):
+                    can_32 = lax.cond(
                         r + 32 <= max_run,
-                        lambda r_: (
-                            (page_indices_ref[base_i + r_] == pg0 + r_)
-                            & (page_indices_ref[base_i + r_ + 1] == pg0 + r_ + 1)
-                            & (page_indices_ref[base_i + r_ + 2] == pg0 + r_ + 2)
-                            & (page_indices_ref[base_i + r_ + 3] == pg0 + r_ + 3)
-                            & (page_indices_ref[base_i + r_ + 4] == pg0 + r_ + 4)
-                            & (page_indices_ref[base_i + r_ + 5] == pg0 + r_ + 5)
-                            & (page_indices_ref[base_i + r_ + 6] == pg0 + r_ + 6)
-                            & (page_indices_ref[base_i + r_ + 7] == pg0 + r_ + 7)
-                            & (page_indices_ref[base_i + r_ + 8] == pg0 + r_ + 8)
-                            & (page_indices_ref[base_i + r_ + 9] == pg0 + r_ + 9)
-                            & (page_indices_ref[base_i + r_ + 10] == pg0 + r_ + 10)
-                            & (page_indices_ref[base_i + r_ + 11] == pg0 + r_ + 11)
-                            & (page_indices_ref[base_i + r_ + 12] == pg0 + r_ + 12)
-                            & (page_indices_ref[base_i + r_ + 13] == pg0 + r_ + 13)
-                            & (page_indices_ref[base_i + r_ + 14] == pg0 + r_ + 14)
-                            & (page_indices_ref[base_i + r_ + 15] == pg0 + r_ + 15)
-                            & (page_indices_ref[base_i + r_ + 16] == pg0 + r_ + 16)
-                            & (page_indices_ref[base_i + r_ + 17] == pg0 + r_ + 17)
-                            & (page_indices_ref[base_i + r_ + 18] == pg0 + r_ + 18)
-                            & (page_indices_ref[base_i + r_ + 19] == pg0 + r_ + 19)
-                            & (page_indices_ref[base_i + r_ + 20] == pg0 + r_ + 20)
-                            & (page_indices_ref[base_i + r_ + 21] == pg0 + r_ + 21)
-                            & (page_indices_ref[base_i + r_ + 22] == pg0 + r_ + 22)
-                            & (page_indices_ref[base_i + r_ + 23] == pg0 + r_ + 23)
-                            & (page_indices_ref[base_i + r_ + 24] == pg0 + r_ + 24)
-                            & (page_indices_ref[base_i + r_ + 25] == pg0 + r_ + 25)
-                            & (page_indices_ref[base_i + r_ + 26] == pg0 + r_ + 26)
-                            & (page_indices_ref[base_i + r_ + 27] == pg0 + r_ + 27)
-                            & (page_indices_ref[base_i + r_ + 28] == pg0 + r_ + 28)
-                            & (page_indices_ref[base_i + r_ + 29] == pg0 + r_ + 29)
-                            & (page_indices_ref[base_i + r_ + 30] == pg0 + r_ + 30)
-                            & (page_indices_ref[base_i + r_ + 31] == pg0 + r_ + 31)
+                        lambda r_: lax.cond(
+                            page_indices_ref[base_i + r_ + 31] == pg0 + r_ + 31,
+                            lambda r__: (
+                                (page_indices_ref[base_i + r__ + 1] == pg0 + r__ + 1)
+                                & (page_indices_ref[base_i + r__ + 2] == pg0 + r__ + 2)
+                                & (page_indices_ref[base_i + r__ + 3] == pg0 + r__ + 3)
+                                & (page_indices_ref[base_i + r__ + 4] == pg0 + r__ + 4)
+                                & (page_indices_ref[base_i + r__ + 5] == pg0 + r__ + 5)
+                                & (page_indices_ref[base_i + r__ + 6] == pg0 + r__ + 6)
+                                & (page_indices_ref[base_i + r__ + 7] == pg0 + r__ + 7)
+                                & (page_indices_ref[base_i + r__ + 8] == pg0 + r__ + 8)
+                                & (page_indices_ref[base_i + r__ + 9] == pg0 + r__ + 9)
+                                & (page_indices_ref[base_i + r__ + 10] == pg0 + r__ + 10)
+                                & (page_indices_ref[base_i + r__ + 11] == pg0 + r__ + 11)
+                                & (page_indices_ref[base_i + r__ + 12] == pg0 + r__ + 12)
+                                & (page_indices_ref[base_i + r__ + 13] == pg0 + r__ + 13)
+                                & (page_indices_ref[base_i + r__ + 14] == pg0 + r__ + 14)
+                                & (page_indices_ref[base_i + r__ + 15] == pg0 + r__ + 15)
+                                & (page_indices_ref[base_i + r__ + 16] == pg0 + r__ + 16)
+                                & (page_indices_ref[base_i + r__ + 17] == pg0 + r__ + 17)
+                                & (page_indices_ref[base_i + r__ + 18] == pg0 + r__ + 18)
+                                & (page_indices_ref[base_i + r__ + 19] == pg0 + r__ + 19)
+                                & (page_indices_ref[base_i + r__ + 20] == pg0 + r__ + 20)
+                                & (page_indices_ref[base_i + r__ + 21] == pg0 + r__ + 21)
+                                & (page_indices_ref[base_i + r__ + 22] == pg0 + r__ + 22)
+                                & (page_indices_ref[base_i + r__ + 23] == pg0 + r__ + 23)
+                                & (page_indices_ref[base_i + r__ + 24] == pg0 + r__ + 24)
+                                & (page_indices_ref[base_i + r__ + 25] == pg0 + r__ + 25)
+                                & (page_indices_ref[base_i + r__ + 26] == pg0 + r__ + 26)
+                                & (page_indices_ref[base_i + r__ + 27] == pg0 + r__ + 27)
+                                & (page_indices_ref[base_i + r__ + 28] == pg0 + r__ + 28)
+                                & (page_indices_ref[base_i + r__ + 29] == pg0 + r__ + 29)
+                                & (page_indices_ref[base_i + r__ + 30] == pg0 + r__ + 30)
+                            ),
+                            lambda r__: jnp.bool_(False),
+                            r_,
                         ),
                         lambda r_: jnp.bool_(False),
                         r,
                     )
+                    return jnp.where(can_32, r + jnp.int32(32), r + jnp.int32(1))
 
-                run = lax.while_loop(_cond_blk, lambda r: r + jnp.int32(32), jnp.int32(1))
-
-                def _ext_kmm(r):
-                    return lax.cond(
-                        r < max_run,
-                        lambda r_: page_indices_ref[base_i + r_] == pg0 + r_,
-                        lambda r_: jnp.bool_(False),
-                        r,
-                    )
-
-                run = lax.while_loop(_ext_kmm, lambda r: r + jnp.int32(1), run)
+                run = lax.while_loop(_ext_kmm, _step_kmm, jnp.int32(1))
                 pltpu.make_async_copy(
                     k_summary_hbm_ref.at[pl.ds(pg0, run)],
                     quest_kmm_vmem_ref.at[slot, pl.ds(i, run)],
@@ -7751,19 +7749,17 @@ def _run_rpad_vmem_core(
                             grp_sz * q_out_rows,
                             use_page_reduce=True,
                         )
-                        v0_g, v1_g = _load_bkv_bd4_pair_parts(
-                            bkv_vmem_ref,
-                            sl,
-                            0,
-                            grp_sz * w_tok,
-                            kind="v",
-                            page_size=page_size,
-                            interpret_mode=interpret_mode,
-                        )
-                        v0_g = v0_g.reshape(grp_sz, n_u32, 128)
-                        v1_g = v1_g.reshape(grp_sz, n_u32, 128)
                         o_e_list, o_o_list = [], []
                         for sub in range(grp_sz):
+                            v0_s, v1_s = _load_bkv_bd4_pair_parts(
+                                bkv_vmem_ref,
+                                sl,
+                                sub * w_tok,
+                                w_tok,
+                                kind="v",
+                                page_size=page_size,
+                                interpret_mode=interpret_mode,
+                            )
                             p_bd_s = jnp.concatenate(
                                 [pe_flat[sub * 8 : (sub + 1) * 8], po_flat[sub * 8 : (sub + 1) * 8]],
                                 axis=0,
@@ -7772,7 +7768,7 @@ def _run_rpad_vmem_core(
                                 p_bd_s = p_bd_s.astype(jnp.bfloat16)
                             o_bd_s = jnp.matmul(
                                 p_bd_s,
-                                jnp.concatenate([v0_g[sub], v1_g[sub]], axis=0),
+                                jnp.concatenate([v0_s, v1_s], axis=0),
                                 preferred_element_type=jnp.float32,
                             )
                             o_e_list.append(o_bd_s[:8])
@@ -7849,35 +7845,32 @@ def _run_rpad_vmem_core(
                             grp_sz * q_out_rows,
                             use_page_reduce=True,
                         )
-                        v_e_g, v_o_g = _load_bkv_fp8_split(
-                            bkv_vmem_ref,
-                            sl,
-                            0,
-                            grp_sz * w_tok,
-                            kind="v",
-                            page_size=page_size,
-                            interpret_mode=interpret_mode,
-                        )
-                        v_e_g = v_e_g.reshape(grp_sz, half_w, 128)
-                        v_o_g = v_o_g.reshape(grp_sz, half_w, 128)
                         pe_dot = pe_flat.astype(jnp.bfloat16) if cfg.pv_bf16 else pe_flat
                         po_dot = po_flat.astype(jnp.bfloat16) if cfg.pv_bf16 else po_flat
-                        pv_g = jnp.concatenate(
-                            [
+                        pv_list = []
+                        for sub in range(grp_sz):
+                            v_e_s, v_o_s = _load_bkv_fp8_split(
+                                bkv_vmem_ref,
+                                sl,
+                                sub * w_tok,
+                                w_tok,
+                                kind="v",
+                                page_size=page_size,
+                                interpret_mode=interpret_mode,
+                            )
+                            pv_list.append(
                                 jnp.matmul(
                                     pe_dot[sub * q_out_rows : (sub + 1) * q_out_rows],
-                                    v_e_g[sub],
+                                    v_e_s,
                                     preferred_element_type=jnp.float32,
                                 )
                                 + jnp.matmul(
                                     po_dot[sub * q_out_rows : (sub + 1) * q_out_rows],
-                                    v_o_g[sub],
+                                    v_o_s,
                                     preferred_element_type=jnp.float32,
                                 )
-                                for sub in range(grp_sz)
-                            ],
-                            axis=0,
-                        )
+                            )
+                        pv_g = jnp.concatenate(pv_list, axis=0)
                         _finish_grp_out(pv_g, l_flat, m_flat)
                         return wr_cnt
                     k_all = _bkv_fp8_chunk(sl, 0, grp_sz * w_tok, kind="k")
