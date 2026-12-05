@@ -60,6 +60,7 @@ from sglang_tpu.disaggregation.raiden.common import (
     DEFAULT_KV_PORT,
     DRAFT_PORT_OFFSET,
     PORTS_PER_RANK,
+    QUEST_PORT_OFFSET,
     STATE_PORT_OFFSET,
     SWA_PORT_OFFSET,
     RaidenKVCacheGroups,
@@ -202,6 +203,11 @@ class RaidenKVManager(
     _draft_swa_sidecar: Optional[Any] = None
     _draft_engine_max_blocks = 0
     draft_raiden_endpoint: Optional[str] = None
+    # Quest k_summary engine for full-attention pages when SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K > 0.
+    _quest_engine: Optional[Any] = None
+    _quest_kv_caches: Tuple[Any, ...] = ()
+    _quest_engine_max_blocks = 0
+    quest_raiden_endpoint: Optional[str] = None
     # State engine: one row per request for GDN, or multi-page request rings for DSV4.
     _state_engine: Optional[Any] = None
     _state_kv_caches: Tuple[Any, ...] = ()
@@ -469,6 +475,7 @@ class RaidenKVManager(
         self._draft_kv_caches = list(kv_caches.draft)
         self._draft_is_swa = kv_caches.draft_is_swa
         self._draft_swa_sidecar = kv_caches.draft_swa_sidecar
+        self._quest_kv_caches = tuple(kv_caches.quest_k_summary)
         self._seq_along_lane = kv_caches.seq_along_lane
         self.kv_layout = (
             UNIFIED_SWA_KV_LAYOUT
@@ -582,6 +589,12 @@ class RaidenKVManager(
             state_max_blocks = self._state_max_blocks
             engines.append((list(self._state_kv_caches), state_max_blocks))
             layers.append(len(self._state_kv_caches))
+        if self._quest_kv_caches:
+            # Quest k_summary is tiny (256 B/page/layer), so keep every layer
+            # without reducing staging layers on the primary KV engine.
+            quest_max_blocks = self._max_request_blocks()
+            engines.append((self._quest_kv_caches, quest_max_blocks))
+            layers.append(len(self._quest_kv_caches))
         self._bounded_staging = any(
             n < len(tensors) for (tensors, _), n in zip(engines, layers)
         )
@@ -601,6 +614,7 @@ class RaidenKVManager(
         swa_pool_pages = None
         state_pool_pages = None
         draft_pool_pages = None
+        quest_pool_pages = None
         logger.info(
             "RaidenKVManager rank%d engine up | endpoint=%s kv_tensors=%d "
             "max_blocks=%d num_slots=%d pool_pages=%d chunked=%d parallelism=%d",
@@ -649,6 +663,7 @@ class RaidenKVManager(
             draft_pool_pages = draft_num_slots * draft_max_blocks
         if self._state_kv_caches:
             state_num_slots, _ = sizes[size_idx]
+            size_idx += 1
             self.state_raiden_endpoint, self._state_engine = self._start_engine(
                 kv_caches=list(self._state_kv_caches),
                 port=self._control_port + STATE_PORT_OFFSET,
@@ -667,6 +682,28 @@ class RaidenKVManager(
                 state_num_slots,
                 state_pool_pages,
             )
+        if self._quest_kv_caches:
+            quest_num_slots, quest_staging_layers = sizes[size_idx]
+            size_idx += 1
+            self.quest_raiden_endpoint, self._quest_engine = self._start_engine(
+                kv_caches=list(self._quest_kv_caches),
+                port=self._control_port + QUEST_PORT_OFFSET,
+                max_blocks=quest_max_blocks,
+                num_slots=quest_num_slots,
+                staging_layers=quest_staging_layers,
+            )
+            self._quest_engine_max_blocks = quest_max_blocks
+            quest_pool_pages = quest_num_slots * quest_max_blocks
+            logger.info(
+                "RaidenKVManager rank%d Quest k_summary engine up | endpoint=%s "
+                "layers=%d max_blocks=%d num_slots=%d pool_pages=%d",
+                self.attn_tp_rank,
+                self.quest_raiden_endpoint,
+                len(self._quest_kv_caches),
+                quest_max_blocks,
+                quest_num_slots,
+                quest_pool_pages,
+            )
         # Each engine's pool is handed out read by read, so the pages the
         # decode may hold in flight are the pages raiden reserved.
         self._pulling = StagingAdmission(
@@ -674,6 +711,7 @@ class RaidenKVManager(
             swa_pool_pages,
             state_pool_pages,
             draft_pool_pages,
+            quest_pool_pages,
         )
 
     def _start_engine(
@@ -748,7 +786,9 @@ class RaidenKVManager(
             other_slots_per_full_slot = WINDOW_SLOTS_PER_FULL_SLOT
 
         is_full_engine = [
-            i == 0 or (tensors is self._draft_kv_caches and not self._draft_is_swa)
+            i == 0
+            or (tensors is self._draft_kv_caches and not self._draft_is_swa)
+            or (tensors is self._quest_kv_caches)
             for i, (tensors, _) in enumerate(engines)
         ]
         full_slot_bytes = sum(
@@ -914,36 +954,43 @@ class RaidenKVManager(
     def _draft_req_id(room: int) -> str:
         return f"draft:{room}"
 
+    @staticmethod
+    def _quest_req_id(room: int) -> str:
+        return f"quest:{room}"
+
     @classmethod
     def _room_of(cls, rid: str) -> Optional[int]:
         """The room of a whole ("<room>"), sliding-window ("swa:<room>"), GDN
-        state ("state:<room>"), draft ("draft:<room>") or chunk ("<room>#<k>")
-        transfer id, resharded or not; None for any other id."""
+        state ("state:<room>"), draft ("draft:<room>"), quest ("quest:<room>")
+        or chunk ("<room>#<k>") transfer id, resharded or not; None for any other id."""
         room = (
             cls._norm_req_id(rid)
             .removeprefix("swa:")
             .removeprefix("state:")
             .removeprefix("draft:")
+            .removeprefix("quest:")
         )
         room = room.partition("#")[0]
         return int(room) if room.isdecimal() else None
 
     def _is_room_transfer(self, key: str, room: int) -> bool:
-        """Whether key is a whole, sliding-window, state, draft or chunk id of room."""
+        """Whether key is a whole, sliding-window, state, draft, quest or chunk id of room."""
         return key in (
             str(room),
             self._swa_req_id(room),
             self._state_req_id(room),
             self._draft_req_id(room),
+            self._quest_req_id(room),
         ) or key.startswith(f"{room}#")
 
     def _side_reads_done(self, room: int, done: Set[str]) -> bool:
-        """Whether the room's sliding-window, state and draft reads, where their
+        """Whether the room's sliding-window, state, draft and quest reads, where their
         engines exist, are in done."""
         return (
             (self._swa_engine is None or self._swa_req_id(room) in done)
             and (self._state_engine is None or self._state_req_id(room) in done)
             and (self._draft_engine is None or self._draft_req_id(room) in done)
+            and (self._quest_engine is None or self._quest_req_id(room) in done)
         )
 
     @staticmethod
@@ -1017,6 +1064,7 @@ class RaidenKVManager(
             ("swa", self._swa_engine),
             ("state", self._state_engine),
             ("draft", self._draft_engine),
+            ("quest", self._quest_engine),
         )
         if all(engine is None for _, engine in engines):
             return
@@ -1180,6 +1228,8 @@ class RaidenKVManager(
             rids.append(self._state_req_id(room))
         if self._draft_engine is not None:
             rids.append(self._draft_req_id(room))
+        if self._quest_engine is not None:
+            rids.append(self._quest_req_id(room))
         times = [self._send_done_at.get(rid) for rid in rids]
         return None if None in times else max(times)
 
@@ -1192,7 +1242,7 @@ class RaidenKVManager(
         an engine that never held it the drop is the same no-op as for a plan
         raiden already reaped.
         """
-        for engine in (self._engine, self._swa_engine):
+        for engine in (self._engine, self._swa_engine, self._quest_engine):
             if engine is None:
                 continue
             try:
@@ -1627,6 +1677,7 @@ class RaidenKVManager(
             or self._swa_req_id(room) in failed
             or self._state_req_id(room) in failed
             or self._draft_req_id(room) in failed
+            or self._quest_req_id(room) in failed
         ):
             return True
         chunk_prefix = f"{s_room}#"
@@ -1681,6 +1732,7 @@ class RaidenKVManager(
             self._swa_req_id(room),
             self._state_req_id(room),
             self._draft_req_id(room),
+            self._quest_req_id(room),
         )
         chunk_prefix = f"{room_str}#"
 
@@ -1861,6 +1913,7 @@ class RaidenKVManager(
                     self._decode.remote_swa_endpoint,
                     self._decode.remote_draft_endpoint,
                     self._decode.remote_state_endpoint,
+                    self._decode.remote_quest_endpoint,
                     self._decode.page_tags,
                     self._decode.reshard_meta,
                     self._decode.reshard_sources,

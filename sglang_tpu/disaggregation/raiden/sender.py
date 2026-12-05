@@ -739,6 +739,11 @@ class RaidenSenderMixin:
                 )
             else:
                 draft_read_blocks = whole_pull_registration(blocks, decode_pages)
+        quest_read_blocks = (
+            whole_pull_registration(blocks, decode_pages)
+            if self._quest_engine is not None
+            else []
+        )
         if self._unified_swa_pool is not None:
             read_blocks = read_blocks + swa_read_blocks
             swa_read_blocks = []
@@ -773,6 +778,14 @@ class RaidenSenderMixin:
                     room,
                     draft_read_blocks,
                 )
+            if self._quest_engine is not None and quest_read_blocks:
+                self._register_sender_read(
+                    room,
+                    self._quest_engine,
+                    self._quest_req_id(room),
+                    room,
+                    quest_read_blocks,
+                )
             if read_blocks:
                 self._register_sender_read(
                     room, self._ensure_engine(), str(room), room, read_blocks
@@ -796,6 +809,7 @@ class RaidenSenderMixin:
                 kv_layout=self.kv_layout,
                 draft_endpoint=self.draft_raiden_endpoint or "",
                 draft_swa_blocks=draft_swa_blocks,
+                quest_endpoint=self.quest_raiden_endpoint or "",
                 **page_tag_fields(blocks, swa_blocks),
             ).to_frames()
             try:
@@ -822,6 +836,8 @@ class RaidenSenderMixin:
                 self._completed_send.add(self._swa_req_id(room))
             if self._draft_engine is not None and not draft_read_blocks:
                 self._completed_send.add(self._draft_req_id(room))
+            if self._quest_engine is not None and not quest_read_blocks:
+                self._completed_send.add(self._quest_req_id(room))
 
     def _on_reshard_req(self, msg: List[bytes]) -> None:
         if self._state_engine is not None:
@@ -834,6 +850,12 @@ class RaidenSenderMixin:
                 "Raiden push resharding does not support speculative draft KV "
                 "over TpuUnifiedSWAKVPool yet; use equal attention TP on "
                 "prefill and decode."
+            )
+        if self._quest_engine is not None:
+            raise NotImplementedError(
+                "Raiden push resharding does not support Quest k_summary yet; "
+                "use equal attention TP on prefill and decode or set "
+                "SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K=0."
             )
         req = ReshardReq.from_frames(msg)
         if self._bounded_staging:

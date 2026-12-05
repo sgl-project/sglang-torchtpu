@@ -376,6 +376,187 @@ class TestUnifiedRaidenPD(RaidenRendezvousTestCase):
                     self.assertIn("5D token-major", dec.failure_records[room])
                     self.assertEqual(ps[0]._engine.pushes, [])
 
+    def test_w46_quest_k_summary_raiden_transfer(self):
+        """Verify get_raiden_kv_caches and RaidenKVManager ship Quest k_summary
+        for uncached full-attention pages alongside KV transfers."""
+        pool_off = _pool()
+        self.assertEqual(get_raiden_kv_caches(pool_off).quest_k_summary, [])
+
+        p_pool = _pool()
+        d_pool = _pool()
+        p_ksum = {
+            0: torch.zeros((64, 1, 256), dtype=torch.float8_e4m3fn),
+            3: torch.zeros((64, 1, 256), dtype=torch.float8_e4m3fn),
+        }
+        d_ksum = {
+            0: torch.zeros((64, 1, 256), dtype=torch.float8_e4m3fn),
+            3: torch.zeros((64, 1, 256), dtype=torch.float8_e4m3fn),
+        }
+        p_pool.get_quest_k_summary = lambda lid: p_ksum.get(lid)
+        d_pool.get_quest_k_summary = lambda lid: d_ksum.get(lid)
+
+        p_groups = get_raiden_kv_caches(p_pool)
+        d_groups = get_raiden_kv_caches(d_pool)
+        self.assertEqual(len(p_groups.quest_k_summary), 2)
+        self.assertIs(p_groups.quest_k_summary[0], p_ksum[0])
+        self.assertIs(p_groups.quest_k_summary[1], p_ksum[3])
+
+        class _RecordingEngine(_FakeRaidenEngine):
+            def __init__(self, **kw):
+                super().__init__()
+                self.init_kw = kw
+
+        for chunked in (False, True):
+            with self.subTest(chunked=chunked):
+                with patch.dict(sys.modules, _fake_tpu_sync(_RecordingEngine)):
+                    pre = self._prefill()
+                    dec = self._decode()
+                    for mgr, grp, pool in ((pre, p_groups, p_pool), (dec, d_groups, d_pool)):
+                        mgr._engine = None
+                        mgr.server_args.nnodes = 1
+                        mgr._slot_ceiling = lambda: 4
+                        mgr.kv_args.state_types = [StateType.SWA]
+                        mgr.kv_args.kv_item_lens = pool.kv_pool.get_contiguous_buf_infos()[2]
+                        mgr.kv_item_lens_sum = sum(mgr.kv_args.kv_item_lens)
+                        mgr._staging_layers_total = 1
+                        mgr._max_request_blocks = lambda: 8
+                        mgr._swa_max_request_blocks = lambda: 2
+                        mgr.set_kv_caches(grp)
+                        mgr.chunked_transfer = chunked
+                        mgr._quest_engine.transfer_address = (
+                            f"quest://{mgr._control_port + 8}"
+                        )
+                    self.assertIsNotNone(pre._quest_engine)
+                    self.assertIsNotNone(dec._quest_engine)
+                    self.assertEqual(
+                        pre._quest_engine.init_kw["local_control_port"],
+                        pre._control_port + 8,
+                    )
+                    self.assertEqual(
+                        pre._engine.init_kw["num_staging_layers"], 1
+                    )
+                    self.assertEqual(
+                        pre._quest_engine.init_kw["num_staging_layers"], 2
+                    )
+                    self.assertEqual(
+                        pre._quest_engine.init_kw["num_slots"],
+                        pre._engine.init_kw["num_slots"],
+                    )
+
+                    room = 9100 + int(chunked)
+                    bootstrap = [
+                        {"rank_ip": "127.0.0.1", "rank_port": pre.rank_port}
+                    ]
+                    dec.register_decode_request(
+                        room, [20, 21], [5], None, bootstrap
+                    )
+                    self._pump(pre, dec)
+                    pre.append_send_blocks(room, [1, 2, 3], swa_block_ids=[9])
+                    pre.finalize_send(room, aux_index=None)
+                    self._pump(pre, dec)
+                    if not chunked:
+                        dec._start_whole_pull(room)
+
+                    # Prefill registers only uncached suffix full blocks [2, 3].
+                    self.assertEqual(
+                        pre._quest_engine.reads[-1],
+                        (f"quest:{room}", room, [2, 3]),
+                    )
+                    # Decode reads only full pages [2, 3] -> [20, 21] (not SWA).
+                    s_args, s_kw = dec._quest_engine.started[-1]
+                    self.assertEqual(
+                        (s_args[:3] if s_args else (
+                            s_kw["req_id"], s_kw["uuid"], s_kw["remote_addr"]
+                        )),
+                        (f"quest:{room}", room, pre.quest_raiden_endpoint),
+                    )
+                    self.assertEqual(
+                        s_args[3] if len(s_args) > 3 else s_kw["remote_block_ids"],
+                        [2, 3],
+                    )
+                    self.assertEqual(
+                        s_args[4] if len(s_args) > 4 else s_kw["local_block_ids"],
+                        [20, 21],
+                    )
+                    self.assertTrue(dec.room_has_active_io(room))
+
+                    # Complete primary engine first; room stays active until quest settles.
+                    self.assertGreater(dec._pulling.quest_pages(), 0)
+                    dec._engine._stats = ([], [str(room)], [])
+                    dec._drain_engine()
+                    self.assertTrue(dec.room_has_active_io(room))
+                    self.assertFalse(dec._side_reads_done(room, dec._completed_recv))
+
+                    dec._quest_engine._stats = ([], [f"quest:{room}"], [])
+                    dec._drain_engine()
+                    self.assertFalse(dec.room_has_active_io(room))
+                    self.assertTrue(dec._side_reads_done(room, dec._completed_recv))
+                    self.assertEqual(dec._pulling.quest_pages(), 0)
+
+                    # Full prefix hit (local_blocks=[]): settles without a quest read.
+                    hit_room = 9200 + int(chunked)
+                    dec.register_decode_request(
+                        hit_room, [], [], None, bootstrap
+                    )
+                    self._pump(pre, dec)
+                    pre.append_send_blocks(hit_room, [1, 2], swa_block_ids=[])
+                    pre.finalize_send(hit_room, aux_index=None)
+                    self._pump(pre, dec)
+                    if not chunked:
+                        dec._start_whole_pull(hit_room)
+                    self.assertIn(f"quest:{hit_room}", dec._completed_recv)
+                    self.assertTrue(
+                        dec._side_reads_done(hit_room, dec._completed_recv)
+                    )
+
+        # #13048: empty-closing chunk on non-unified chunked transfer + quest_capacity backpressure.
+        with patch.dict(sys.modules, _fake_tpu_sync(_RecordingEngine)):
+            pre = self._prefill()
+            dec = self._decode()
+            for mgr, grp, pool in ((pre, p_groups, p_pool), (dec, d_groups, d_pool)):
+                mgr._engine = None
+                mgr.server_args.nnodes = 1
+                mgr._slot_ceiling = lambda: 2
+                mgr.kv_args.state_types = [StateType.SWA]
+                mgr.kv_args.kv_item_lens = pool.kv_pool.get_contiguous_buf_infos()[2]
+                mgr.kv_item_lens_sum = sum(mgr.kv_args.kv_item_lens)
+                mgr._staging_layers_total = 1
+                mgr._max_request_blocks = lambda: 8
+                mgr._swa_max_request_blocks = lambda: 2
+                mgr.set_kv_caches(grp)
+                mgr.chunked_transfer = True
+                mgr._quest_engine.transfer_address = f"quest://{mgr._control_port + 8}"
+            # Simulate SWAKVPool (no unified_swa_pool) where chunk #0 covered all local pages.
+            dec._unified_swa_pool = None
+            room = 9300
+            bootstrap = [{"rank_ip": "127.0.0.1", "rank_port": pre.rank_port}]
+            dec.register_decode_request(room, [20, 21], [], None, bootstrap)
+            self._pump(pre, dec)
+            pre.append_send_blocks(room, [1, 2], swa_block_ids=[])
+            pre._announce_chunk(room, 0, [1, 2], total_pages=2)
+            self._pump(pre, dec)
+            dec._engine._stats = ([], [f"{room}#0"], [])
+            dec._drain_engine()
+            pre.finalize_send(room, aux_index=None)
+            self._pump(pre, dec)
+            # Empty closing chunk still issues quest:<room> instead of skipping.
+            self.assertEqual(
+                dec._quest_engine.started[-1][0][:3],
+                (f"quest:{room}", room, pre.quest_raiden_endpoint),
+            )
+            self.assertGreater(dec._pulling.quest_pages(), 0)
+            # Oversubscribing quest_capacity blocks admission until released.
+            self.assertFalse(
+                dec._pulling.admit(
+                    "blocked", 1, quest_pages=dec._pulling.quest_capacity
+                )
+            )
+            dec._engine._stats = ([], [str(room)], [])
+            dec._quest_engine._stats = ([], [f"quest:{room}"], [])
+            dec._drain_engine()
+            self.assertEqual(dec._pulling.quest_pages(), 0)
+            self.assertTrue(dec._side_reads_done(room, dec._completed_recv))
+
 
 if __name__ == "__main__":
     unittest.main()

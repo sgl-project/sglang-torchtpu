@@ -50,13 +50,14 @@ logger = logging.getLogger("sglang_tpu.disaggregation.raiden.conn")
 # pieces of this size keep the overlap while costing a few reads per request.
 CHUNK_ANNOUNCE_TOKENS = 8192
 
-# Ports each rank reserves: control+data for full, SWA, state, and unified draft.
-PORTS_PER_RANK = 8
+# Ports each rank reserves: control+data for full, SWA, state, unified draft, and Quest k_summary.
+PORTS_PER_RANK = 10
 SWA_PORT_OFFSET = 2
 STATE_PORT_OFFSET = 4
 DRAFT_PORT_OFFSET = 6
+QUEST_PORT_OFFSET = 8
 
-# Base of the per-rank control ports (`base + 8*local_rank`). Not 30000: that
+# Base of the per-rank control ports (`base + 10*local_rank`). Not 30000: that
 # puts rank 0 on the default HTTP serving port, and the engine wins the bind --
 # uvicorn then dies with EADDRINUSE and takes the server down before any
 # transfer is attempted.
@@ -108,6 +109,8 @@ class RaidenKVCacheGroups:
     draft: List[torch.Tensor] = field(default_factory=list)
     draft_is_swa: bool = False
     draft_swa_sidecar: Optional[_DraftSwaSidecar] = None
+    # Per-full-layer Quest k_summary buffers ((num_blocks, n_sub, 256) fp8) when enabled.
+    quest_k_summary: List[torch.Tensor] = field(default_factory=list)
     # True when any KV pool uses the 5D token-minor SEQ_ALONG_LANE layout.
     seq_along_lane: bool = False
 
@@ -380,6 +383,15 @@ def get_raiden_kv_caches(
                 f"Raiden requires uniform {name} block counts; got "
                 f"{sorted(block_counts)}"
             )
+    quest_k_summary: List[torch.Tensor] = []
+    get_quest_k_summary = getattr(pool, "get_quest_k_summary", None)
+    if callable(get_quest_k_summary) and not isinstance(pool, DSV4TPUTokenToKVPool):
+        for layer_id in groups.full_layer_ids:
+            buf = get_quest_k_summary(layer_id)
+            if buf is not None:
+                quest_k_summary.append(buf)
+        _assert_root_buffers("quest k_summary", quest_k_summary)
+
     return RaidenKVCacheGroups(
         full=full,
         swa=swa,
@@ -400,5 +412,6 @@ def get_raiden_kv_caches(
         draft=draft,
         draft_is_swa=draft_is_swa,
         draft_swa_sidecar=draft_swa_sidecar,
+        quest_k_summary=quest_k_summary,
         seq_along_lane=seq_along_lane,
     )
