@@ -470,6 +470,7 @@ def _get_b1_moe_b2_rpad_op(
     has_rope: bool = True,
     has_free_params: bool = False,
     has_layer_idx: bool = False,
+    has_k_summary: bool = False,
     kv_pack_dense2: bool = False,
     kv_pack_bd4: bool = False,
     rpa_mode_str: str = "",
@@ -490,6 +491,7 @@ def _get_b1_moe_b2_rpad_op(
         bool(has_rope),
         bool(has_free_params),
         bool(has_layer_idx),
+        bool(has_k_summary),
         bool(kv_pack_dense2),
         bool(kv_pack_bd4),
         str(rpa_mode_str),
@@ -519,6 +521,7 @@ def _get_b1_moe_b2_rpad_op(
                 + (("spec_home_slot",) if has_spec_slot else ())
                 + (("free_params",) if has_free_params else ())
                 + (("layer_idx",) if has_layer_idx else ())
+                + (("k_summary",) if has_k_summary else ())
             )
             rpad_static_specs = (
                 ("rpa_sm_scale", float),
@@ -557,7 +560,11 @@ def _get_b1_moe_b2_rpad_op(
                 if has_free_params:
                     fp_arg = t_args[pos]
                     pos += 1
-                lidx_arg = t_args[pos] if has_layer_idx else None
+                lidx_arg = None
+                if has_layer_idx:
+                    lidx_arg = t_args[pos]
+                    pos += 1
+                ksum_arg = t_args[pos] if has_k_summary else None
                 (
                     pa_eps,
                     pre_ff_eps,
@@ -596,6 +603,7 @@ def _get_b1_moe_b2_rpad_op(
                     spec_home_slot=spec_arg,
                     free_params=fp_arg,
                     layer_idx=lidx_arg,
+                    **(dict(k_summary=ksum_arg) if has_k_summary else {}),
                     world_size=world_size,
                     pa_eps=float(pa_eps),
                     pre_ff_eps=float(pre_ff_eps),
@@ -628,6 +636,7 @@ def _get_b1_moe_b2_rpad_op(
             stag = "_sp" if has_spec_slot else ""
             ftag = "_dfp" if has_free_params else ""
             ltag = "_li" if has_layer_idx else ""
+            qtag = "_qst" if has_k_summary else ""
             d2tag = "_bd4" if kv_pack_bd4 else ("_d2" if kv_pack_dense2 else "")
             mtag = (
                 f"_{re.sub(r'[^a-zA-Z0-9_]+', '_', rpa_mode_str).strip('_')}"
@@ -636,7 +645,7 @@ def _get_b1_moe_b2_rpad_op(
             )
             op_name = (
                 f"sglang_tpu_pallas::{op_prefix}_tp{world_size}"
-                f"_{rtag}_rep{num_replicas}_{replica_cost_mode}{stag}{ftag}{ltag}{d2tag}{mtag}{etag}"
+                f"_{rtag}_rep{num_replicas}_{replica_cost_mode}{stag}{ftag}{ltag}{qtag}{d2tag}{mtag}{etag}"
             )
             op = _export_superkernel_op(
                 op_name,
@@ -660,6 +669,7 @@ def get_b1_moe_b2_rpad_chip_sharded_op(
     has_rope: bool = True,
     has_free_params: bool = False,
     has_layer_idx: bool = False,
+    has_k_summary: bool = False,
     kv_pack_dense2: bool = False,
     kv_pack_bd4: bool = False,
     rpa_mode_str: str = "",
@@ -677,6 +687,7 @@ def get_b1_moe_b2_rpad_chip_sharded_op(
         has_rope=has_rope,
         has_free_params=has_free_params,
         has_layer_idx=has_layer_idx,
+        has_k_summary=has_k_summary,
         kv_pack_dense2=kv_pack_dense2,
         kv_pack_bd4=kv_pack_bd4,
         rpa_mode_str=rpa_mode_str,
@@ -693,6 +704,7 @@ def get_b1_moe_b2_rpad_replicated_b16_op(
     has_rope: bool = True,
     has_free_params: bool = False,
     has_layer_idx: bool = False,
+    has_k_summary: bool = False,
     kv_pack_dense2: bool = False,
     kv_pack_bd4: bool = False,
     rpa_mode_str: str = "",
@@ -710,6 +722,7 @@ def get_b1_moe_b2_rpad_replicated_b16_op(
         has_rope=has_rope,
         has_free_params=has_free_params,
         has_layer_idx=has_layer_idx,
+        has_k_summary=has_k_summary,
         kv_pack_dense2=kv_pack_dense2,
         kv_pack_bd4=kv_pack_bd4,
         rpa_mode_str=rpa_mode_str,
@@ -818,6 +831,8 @@ def _get_b1_moe_b2_rpad_k2_op(
     has_distribution_b: bool = False,
     has_free_params: bool = False,
     has_layer_idx: bool = False,
+    has_k_summary_a: bool = False,
+    has_k_summary_b: bool = False,
     kv_pack_dense2: bool = False,
     kv_pack_bd4: bool = False,
     rpa_mode_str_a: str = "",
@@ -885,6 +900,8 @@ def _get_b1_moe_b2_rpad_k2_op(
         bool(has_distribution_b),
         bool(has_free_params),
         bool(has_layer_idx),
+        bool(has_k_summary_a),
+        bool(has_k_summary_b),
         bool(kv_pack_dense2),
         bool(kv_pack_bd4),
         eff_rmode_a,
@@ -916,6 +933,8 @@ def _get_b1_moe_b2_rpad_k2_op(
                 + (("spec_home_slot_a", "spec_home_slot_b") if has_spec_slot else ())
                 + (("free_params_a", "free_params_b") if has_free_params else ())
                 + (("layer_idx_a", "layer_idx_b") if has_layer_idx else ())
+                + (("k_summary_a",) if has_k_summary_a else ())
+                + (("k_summary_b",) if has_k_summary_b else ())
             )
             if len(tensor_names) + len(_K2_STATIC_SPECS) > 64:
                 raise ValueError(
@@ -975,6 +994,12 @@ def _get_b1_moe_b2_rpad_k2_op(
                 lidx_a, lidx_b = (None, None)
                 if has_layer_idx:
                     lidx_a, lidx_b = t_args[pos], t_args[pos + 1]
+                    pos += 2
+                ksum_a = None
+                if has_k_summary_a:
+                    ksum_a = t_args[pos]
+                    pos += 1
+                ksum_b = t_args[pos] if has_k_summary_b else None
                 return jax_fn(
                     *t_args[:34],
                     cos_sin_step=cs_arg,
@@ -996,6 +1021,12 @@ def _get_b1_moe_b2_rpad_k2_op(
                     free_params_b=fp_b,
                     layer_idx_a=lidx_a,
                     layer_idx_b=lidx_b,
+                    **(
+                        {
+                            **({"k_summary_a": ksum_a} if has_k_summary_a else {}),
+                            **({"k_summary_b": ksum_b} if has_k_summary_b else {}),
+                        }
+                    ),
                     world_size=world_size,
                     pa_eps=pa_eps,
                     pre_ff_eps=pre_ff_eps,
@@ -1045,6 +1076,7 @@ def _get_b1_moe_b2_rpad_k2_op(
             stag = "_sp" if has_spec_slot else ""
             ftag = "_dfp" if has_free_params else ""
             ltag = "_li" if has_layer_idx else ""
+            qtag = f"{'_qa' if has_k_summary_a else ''}{'_qb' if has_k_summary_b else ''}"
             d2tag = "_bd4" if kv_pack_bd4 else ("_d2" if kv_pack_dense2 else "")
             htag = (
                 f"{'_pgb' if has_page_indices_b else ''}"
@@ -1063,7 +1095,7 @@ def _get_b1_moe_b2_rpad_k2_op(
             ).hexdigest()[:8]
             op_name = (
                 f"sglang_tpu_pallas::{op_prefix}_tp{world_size}_{rtag}_rep{num_replicas}"
-                f"_{replica_cost_mode}{stag}{ftag}{ltag}{d2tag}{htag}{rpatag}{fntag}{swtag}_{cfg_sig}"
+                f"_{replica_cost_mode}{stag}{ftag}{ltag}{qtag}{d2tag}{htag}{rpatag}{fntag}{swtag}_{cfg_sig}"
             )
             op = _export_superkernel_op(
                 op_name,
@@ -1090,6 +1122,8 @@ def get_b1_moe_b2_rpad_k2_chip_sharded_op(
     has_distribution_b: bool = False,
     has_free_params: bool = False,
     has_layer_idx: bool = False,
+    has_k_summary_a: bool = False,
+    has_k_summary_b: bool = False,
     kv_pack_dense2: bool = False,
     kv_pack_bd4: bool = False,
     rpa_mode_str_a: str = "",
@@ -1117,6 +1151,8 @@ def get_b1_moe_b2_rpad_k2_chip_sharded_op(
         has_distribution_b=has_distribution_b,
         has_free_params=has_free_params,
         has_layer_idx=has_layer_idx,
+        has_k_summary_a=has_k_summary_a,
+        has_k_summary_b=has_k_summary_b,
         kv_pack_dense2=kv_pack_dense2,
         kv_pack_bd4=kv_pack_bd4,
         rpa_mode_str_a=rpa_mode_str_a,
@@ -1143,6 +1179,8 @@ def get_b1_moe_b2_rpad_k2_replicated_b16_op(
     has_distribution_b: bool = False,
     has_free_params: bool = False,
     has_layer_idx: bool = False,
+    has_k_summary_a: bool = False,
+    has_k_summary_b: bool = False,
     kv_pack_dense2: bool = False,
     kv_pack_bd4: bool = False,
     rpa_mode_str_a: str = "",
@@ -1170,6 +1208,8 @@ def get_b1_moe_b2_rpad_k2_replicated_b16_op(
         has_distribution_b=has_distribution_b,
         has_free_params=has_free_params,
         has_layer_idx=has_layer_idx,
+        has_k_summary_a=has_k_summary_a,
+        has_k_summary_b=has_k_summary_b,
         kv_pack_dense2=kv_pack_dense2,
         kv_pack_bd4=kv_pack_bd4,
         rpa_mode_str_a=rpa_mode_str_a,
@@ -1959,7 +1999,11 @@ def _get_embed_l0_rpad_op(
                 if has_rope:
                     cs_arg = t_args[pos]
                     pos += 1
-                lidx_arg = t_args[pos] if has_layer_idx else None
+                lidx_arg = None
+                if has_layer_idx:
+                    lidx_arg = t_args[pos]
+                    pos += 1
+                ksum_arg = t_args[pos] if has_k_summary else None
                 (
                     embed_eps,
                     l0_eps,
@@ -2160,18 +2204,23 @@ def prewarm_b1_moe_superkernel_ops(
                     )
         if step_c_list and bridge_qkv_epi:
             for sc_item in step_c_list:
-                if len(sc_item) == 4:
+                has_q = False
+                if len(sc_item) >= 5:
+                    has_lidx, dense2, rpa_m, bd4, has_q = sc_item[:5]
+                elif len(sc_item) == 4:
                     has_lidx, dense2, rpa_m, bd4 = sc_item
                 else:
                     has_lidx, dense2, rpa_m = sc_item
                     bd4 = False
                 eff_d2 = bool(dense2) and not bool(bd4)
                 eff_bd4 = bool(bd4)
+                eff_hq = bool(has_q)
                 for r_flag in has_rope_variants:
                     sc_key = (
                         *b1_key,
                         bool(r_flag),
                         bool(has_lidx),
+                        eff_hq,
                         eff_d2,
                         eff_bd4,
                         str(rpa_m),
@@ -2188,6 +2237,7 @@ def prewarm_b1_moe_superkernel_ops(
                         has_rope=r_flag,
                         has_free_params=has_free_params,
                         has_layer_idx=has_lidx,
+                        has_k_summary=eff_hq,
                         kv_pack_dense2=eff_d2,
                         kv_pack_bd4=eff_bd4,
                         rpa_mode_str=rpa_m,
@@ -2202,6 +2252,7 @@ def prewarm_b1_moe_superkernel_ops(
                             has_rope=r_flag,
                             has_free_params=has_free_params,
                             has_layer_idx=has_lidx,
+                            has_k_summary=eff_hq,
                             kv_pack_dense2=eff_d2,
                             kv_pack_bd4=eff_bd4,
                             rpa_mode_str=rpa_m,
@@ -2218,13 +2269,17 @@ def prewarm_b1_moe_superkernel_ops(
                             )
             if step_c_k2_list:
                 for sc_item in step_c_list:
-                    if len(sc_item) == 4:
+                    has_q = False
+                    if len(sc_item) >= 5:
+                        has_lidx, dense2, rpa_m, bd4, has_q = sc_item[:5]
+                    elif len(sc_item) == 4:
                         has_lidx, dense2, rpa_m, bd4 = sc_item
                     else:
                         has_lidx, dense2, rpa_m = sc_item
                         bd4 = False
                     eff_d2 = bool(dense2) and not bool(bd4)
                     eff_bd4 = bool(bd4)
+                    eff_hq = bool(has_q)
                     for (
                         ra_flag,
                         rb_flag,
@@ -2234,6 +2289,8 @@ def prewarm_b1_moe_superkernel_ops(
                         sw_b,
                         sc_cfg,
                     ) in step_c_k2_list:
+                        qa_flag = bool(eff_hq and (sw_a is None or sw_a <= 0))
+                        qb_flag = bool(eff_hq and (sw_b is None or sw_b <= 0))
                         k2_key = (
                             *b1_key,
                             bool(ra_flag),
@@ -2241,6 +2298,8 @@ def prewarm_b1_moe_superkernel_ops(
                             bool(has_pg_b),
                             bool(has_dist_b),
                             bool(has_lidx),
+                            qa_flag,
+                            qb_flag,
                             eff_d2,
                             eff_bd4,
                             str(rpa_m),
@@ -2263,6 +2322,8 @@ def prewarm_b1_moe_superkernel_ops(
                             has_distribution_b=has_dist_b,
                             has_free_params=has_free_params,
                             has_layer_idx=has_lidx,
+                            has_k_summary_a=qa_flag,
+                            has_k_summary_b=qb_flag,
                             kv_pack_dense2=eff_d2,
                             kv_pack_bd4=eff_bd4,
                             rpa_mode_str_a=rpa_m,
@@ -2284,6 +2345,8 @@ def prewarm_b1_moe_superkernel_ops(
                                 has_distribution_b=has_dist_b,
                                 has_free_params=has_free_params,
                                 has_layer_idx=has_lidx,
+                                has_k_summary_a=qa_flag,
+                                has_k_summary_b=qb_flag,
                                 kv_pack_dense2=eff_d2,
                                 kv_pack_bd4=eff_bd4,
                                 rpa_mode_str_a=rpa_m,
@@ -2295,8 +2358,8 @@ def prewarm_b1_moe_superkernel_ops(
     if include_fuse_l0 and step_c_list and bridge_qkv_epi:
         seen_l0: set[tuple] = set()
         for sc_item in step_c_list:
-            if len(sc_item) == 4:
-                has_lidx, dense2, rpa_m, bd4 = sc_item
+            if len(sc_item) >= 4:
+                has_lidx, dense2, rpa_m, bd4 = sc_item[:4]
             else:
                 has_lidx, dense2, rpa_m = sc_item
                 bd4 = False

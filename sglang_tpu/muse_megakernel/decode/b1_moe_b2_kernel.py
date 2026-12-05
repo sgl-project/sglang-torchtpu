@@ -277,6 +277,128 @@ def _resolve_step_b3_fp8_scales(
     return eff_l1, eff_l2
 
 
+def _slice_pair_hbm_ref(hbm_ref, *, pair_cols: int, side):
+    """Zero-copy slice replicated pair weights ``(..., 2 * pair_cols)`` to ``side``."""
+    from jax.experimental import pallas as pl
+
+    if hbm_ref.shape[1] == 2 * pair_cols:
+        return hbm_ref.at[:, pl.ds(pl.multiple_of(side * pair_cols, 128), pair_cols)]
+    return hbm_ref
+
+
+@functools.lru_cache(maxsize=1)
+def _rpa_quest_uses_4d_slots() -> bool:
+    """Return True when ``rpa_v3_decode_fast`` uses 4D ``(n_kmm_slots, ...)`` Quest KMM."""
+    import inspect
+    from sglang_tpu.attention.pallas import rpa_v3_decode_fast as _rpa_fast
+
+    try:
+        src = inspect.getsource(_rpa_fast._run_rpad_vmem_core)
+    except Exception:
+        return False
+    return "quest_kmm_vmem_ref.shape[2]" in src
+
+
+def _quest_n_kmm_slots(rpa_cfg) -> int:
+    """Return Quest KMM DMA slot count matching ``rpa_v3_decode_fast``."""
+    if not _rpa_quest_uses_4d_slots():
+        return 1
+    sh_grp = rpa_cfg.shared_group_size or (16 if rpa_cfg.loop_kind == "shared16" else 0)
+    return 1 if sh_grp > 0 else 2
+
+
+def _need_outer_quest_sem(
+    *,
+    world_size: int,
+    rpa_num_slots: int,
+    rpa_skip_kv_write: bool,
+    has_quest: bool,
+    quest_sem_slots: int,
+    max_aliased_sems: int = 8,
+    base_off: int = 0,
+) -> bool:
+    """Return True when Quest DMA semaphores must be allocated in ``outer_rpad_meta``."""
+    if not has_quest or quest_sem_slots <= 0:
+        return False
+    if world_size == 8:
+        return True
+    sem_off = base_off + rpa_num_slots + (0 if rpa_skip_kv_write else 1)
+    return (sem_off + quest_sem_slots) > max_aliased_sems
+
+
+def _resolve_quest_rpad_plan(
+    k_summary: jax.Array | None,
+    *,
+    rpa_cfg,
+    sliding_window: int | None,
+    pages_per_seq: int,
+    max_num_seqs: int,
+    smem_words: int,
+    extra_smem_words: int = 0,
+) -> dict:
+    """Validate optional Quest ``k_summary`` and resolve SMEM offset + VMEM shapes."""
+    from jax.experimental.pallas import tpu as pltpu
+    from sglang_tpu.attention.pallas.rpa_v3_decode_fast import align_to
+
+    k_sum_in = (
+        k_summary[:, None, :]
+        if (k_summary is not None and k_summary.ndim == 2)
+        else k_summary
+    )
+    sh_grp = rpa_cfg.shared_group_size or (16 if rpa_cfg.loop_kind == "shared16" else 0)
+    quest_top_k = int(getattr(rpa_cfg, "quest_top_k", 0) or 0)
+    has_quest = (
+        k_sum_in is not None
+        and k_sum_in.ndim == 3
+        and k_sum_in.shape[-1] == 256
+        and quest_top_k > 0
+        and sliding_window is None
+        and pages_per_seq > quest_top_k
+        and pages_per_seq <= 1024
+        and (rpa_cfg.loop_kind == "ring4k" or sh_grp > 0)
+    )
+    quest_smem_base = smem_words
+    if has_quest:
+        q_smem_words = quest_top_k if sh_grp > 0 else max_num_seqs * quest_top_k
+        if (
+            max_num_seqs * pages_per_seq + extra_smem_words + smem_words + q_smem_words
+        ) * 4 > 960 * 1024:
+            has_quest = False
+        else:
+            smem_words += q_smem_words
+    if not has_quest:
+        return dict(
+            has_quest=False,
+            k_sum_in=None,
+            n_kmm_slots=0,
+            quest_smem_base=quest_smem_base,
+            smem_words=smem_words,
+            quest_vmem_shapes=(),
+        )
+    quest_buf_pg = align_to(pages_per_seq, 128)
+    vmem = pltpu.VMEM
+    use_4d = _rpa_quest_uses_4d_slots()
+    n_kmm_slots = (1 if sh_grp > 0 else 2) if use_4d else 1
+    kmm_shape = (
+        (n_kmm_slots, quest_buf_pg, k_sum_in.shape[1], 256)
+        if use_4d
+        else (quest_buf_pg, k_sum_in.shape[1], 256)
+    )
+    quest_vmem_shapes = (
+        vmem(kmm_shape, k_sum_in.dtype),
+        vmem((8, quest_buf_pg), jnp.float32),
+        vmem((8, 128), jnp.int32),
+    )
+    return dict(
+        has_quest=True,
+        k_sum_in=k_sum_in,
+        n_kmm_slots=n_kmm_slots,
+        quest_smem_base=quest_smem_base,
+        smem_words=smem_words,
+        quest_vmem_shapes=quest_vmem_shapes,
+    )
+
+
 def _alias_w_post_buf(w1_buf, *, w_mode: str):
     """Alias ``w_post_tp2`` ``(4096, 4096) fp8`` inside dead MoE ``w1_buf``."""
     if w_mode == "stream3_k2":
@@ -447,6 +569,36 @@ def _unpack_rpad_scope_refs(
     )
 
 
+def _unpack_rpad_quest_refs(s_it, *, has_quest: bool) -> tuple:
+    """Unpack trailing optional Quest VMEM buffers appended at the end of RPAd Scope 2."""
+    if not has_quest:
+        return (None, None, None)
+    return (next(s_it), next(s_it), next(s_it))
+
+
+def _unpack_rpad_quest_sem(
+    it,
+    msc_outer,
+    *,
+    world_size: int,
+    rpa_num_slots: int,
+    rpa_skip_kv_write: bool,
+    has_quest: bool,
+    quest_sem_slots: int = 1,
+):
+    """Unpack or alias the Quest ``k_summary`` DMA semaphore."""
+    if not has_quest or quest_sem_slots <= 0:
+        return None
+    if world_size == 16:
+        sem_off = rpa_num_slots + (0 if rpa_skip_kv_write else 1)
+        rs_ssem = msc_outer["rs_pair_ssem"]
+        if (sem_off + quest_sem_slots) <= int(rs_ssem.shape[0]):
+            from jax.experimental import pallas as pl
+
+            return rs_ssem.at[pl.ds(sem_off, quest_sem_slots)]
+    return next(it)
+
+
 def _prepare_rpad_dmas_maybe_short(
     *,
     kv_lens_ref,
@@ -609,11 +761,35 @@ def _run_rpad_vmem_maybe_short(
     skip_kv_write: bool,
     short_cfg=None,
     short_meta_smem=None,
+    k_summary_hbm_ref=None,
+    quest_kmm_vmem_ref=None,
+    quest_sc_vmem_ref=None,
+    quest_words_vmem_ref=None,
+    quest_dma_sem=None,
+    quest_smem_base: int = 0,
 ) -> None:
     """Execute VMEM RPAd core, dispatching in-kernel to ``short_cfg`` when active KV fits."""
     from jax.experimental import pallas as pl
     from sglang_tpu.attention.pallas.rpa_v3_decode_fast import _run_rpad_vmem_core
 
+    quest_kw = (
+        dict(
+            k_summary_hbm_ref=k_summary_hbm_ref,
+            quest_kmm_vmem_ref=quest_kmm_vmem_ref,
+            quest_sc_vmem_ref=quest_sc_vmem_ref,
+            quest_words_vmem_ref=quest_words_vmem_ref,
+            quest_dma_sem=quest_dma_sem,
+            quest_smem_base=quest_smem_base,
+        )
+        if (
+            k_summary_hbm_ref is not None
+            and quest_kmm_vmem_ref is not None
+            and quest_sc_vmem_ref is not None
+            and quest_words_vmem_ref is not None
+            and quest_dma_sem is not None
+        )
+        else {}
+    )
     common_kw = dict(
         kv_lens_ref=kv_lens_ref,
         page_indices_ref=page_indices_ref,
@@ -654,6 +830,7 @@ def _run_rpad_vmem_maybe_short(
             one_block_per_seq=one_block_per_seq,
             prestarted_bkv_state=prestarted_bkv_state,
             use_grp_vec=use_grp_vec,
+            **quest_kw,
         )
         return
 
@@ -666,10 +843,15 @@ def _run_rpad_vmem_maybe_short(
             short_meta_smem[2],
             short_meta_smem[3] != jnp.int32(0),
         )
+        eff_short_cfg = (
+            dataclasses.replace(short_cfg, quest_top_k=0)
+            if getattr(short_cfg, "quest_top_k", 0)
+            else short_cfg
+        )
         _run_rpad_vmem_core(
             **common_kw,
             sliding_window=None,
-            cfg=short_cfg,
+            cfg=eff_short_cfg,
             one_block_per_seq=True,
             prestarted_bkv_state=pre_s,
             use_grp_vec=True,
@@ -684,6 +866,7 @@ def _run_rpad_vmem_maybe_short(
             one_block_per_seq=one_block_per_seq,
             prestarted_bkv_state=prestarted_bkv_state,
             use_grp_vec=use_grp_vec,
+            **quest_kw,
         )
 
 
@@ -733,6 +916,8 @@ def _b1_moe_b2_chip_sharded_impl(
     rpa_short_cfg=None,
     rpa_short_cap_tokens: int = 0,
     rpa_short_meta_off: int = 0,
+    rpa_has_quest: bool = False,
+    rpa_quest_smem_base: int = 0,
     step_c_moe_is_scope1: tuple[bool, ...] = (),
     step_c_n_moe_outer: int = 0,
     step_c_n_moe_scope1: int = 0,
@@ -820,6 +1005,7 @@ def _b1_moe_b2_chip_sharded_impl(
         next_w_qkv_hbm = next_s_qkv_ref = None
         next_w_gate_hbm = next_s_gate_ref = cos_sin_ref = None
     kv_cache_hbm_ref = next(it) if has_rpad else None
+    k_summary_hbm_ref = next(it) if (has_rpad and rpa_has_quest) else None
 
     # Outputs.
     if final_norm_only:
@@ -852,7 +1038,6 @@ def _b1_moe_b2_chip_sharded_impl(
     rows_per_rank = rows // world_size
     hidden = wo_hbm.shape[1]
     half = hidden // 2
-    pre_pair_cols = w_pre_pair_hbm.shape[1]
     qkv_cols = 0 if final_norm_only else next_w_qkv_hbm.shape[1]
     gate_cols = 0 if final_norm_only else next_w_gate_hbm.shape[1]
     n_chips = world_size // 2
@@ -861,6 +1046,21 @@ def _b1_moe_b2_chip_sharded_impl(
     need_b1_exp_in = (not use_3d_x) and (interpret_mode or not sharded_moe_in)
 
     me = rank_ref[0]
+    side = me & jnp.int32(1)
+    pre_pair_cols = (
+        w_pre_pair_hbm.shape[1] // 2
+        if w_pre_pair_hbm.shape[1] == _H
+        else w_pre_pair_hbm.shape[1]
+    )
+    w_pre_pair_hbm = _slice_pair_hbm_ref(
+        w_pre_pair_hbm, pair_cols=pre_pair_cols, side=side
+    )
+    post_cols = (
+        w_post_hbm.shape[1] // 2
+        if w_post_hbm.shape[1] == 2 * _H
+        else w_post_hbm.shape[1]
+    )
+    w_post_hbm = _slice_pair_hbm_ref(w_post_hbm, pair_cols=post_cols, side=side)
     w1_u32 = w1_ref if w1_ref.dtype == jnp.uint32 else w1_ref.bitcast(jnp.uint32)
     w2_u32 = w2_ref if w2_ref.dtype == jnp.uint32 else w2_ref.bitcast(jnp.uint32)
     rep_w1_u32 = (
@@ -1182,9 +1382,11 @@ def _b1_moe_b2_chip_sharded_impl(
         exp_3d_buf,
         sems: dict,
         rpad_refs: tuple | None,
+        quest_refs: tuple | None = None,
         written_cnt_smem_ref=None,
         rpad_bkv_sems=None,
         rpad_cache_write_sem=None,
+        quest_dma_sem=None,
         sync_entry_barrier: bool = False,
         prestarted_w_qkv_dma: bool = True,
         prestarted_w_gate_dma: bool = True,
@@ -1527,6 +1729,12 @@ def _b1_moe_b2_chip_sharded_impl(
                 skip_kv_write=rpa_skip_kv_write,
                 short_cfg=rpa_short_cfg,
                 short_meta_smem=short_meta_smem,
+                k_summary_hbm_ref=k_summary_hbm_ref,
+                quest_kmm_vmem_ref=(quest_refs[0] if quest_refs is not None else None),
+                quest_sc_vmem_ref=(quest_refs[1] if quest_refs is not None else None),
+                quest_words_vmem_ref=(quest_refs[2] if quest_refs is not None else None),
+                quest_dma_sem=quest_dma_sem,
+                quest_smem_base=rpa_quest_smem_base,
             )
             _dma_wait(out_stream_chip_hbm, sems["s_out_sem"].at[0])
 
@@ -1721,10 +1929,20 @@ def _b1_moe_b2_chip_sharded_impl(
                     rpa_skip_kv_write=rpa_skip_kv_write,
                 )
             )
+            quest_dma_sem = _unpack_rpad_quest_sem(
+                it,
+                msc_outer_b3,
+                world_size=world_size,
+                rpa_num_slots=rpa_cfg.num_slots,
+                rpa_skip_kv_write=rpa_skip_kv_write,
+                has_quest=rpa_has_quest,
+                quest_sem_slots=(_quest_n_kmm_slots(rpa_cfg) if rpa_has_quest else 0),
+            )
         else:
             written_cnt_smem_ref = None
             rpad_bkv_sems = None
             rpad_cache_write_sem = None
+            quest_dma_sem = None
 
         def _run_b3_s12(*s12_refs) -> None:
             o_it_s12 = iter(moe_outer_refs)
@@ -2130,6 +2348,11 @@ def _b1_moe_b2_chip_sharded_impl(
                 if (has_rpad and not final_norm_only)
                 else None
             )
+            quest_refs_b3 = (
+                _unpack_rpad_quest_refs(s3_it, has_quest=rpa_has_quest)
+                if (has_rpad and not final_norm_only)
+                else None
+            )
             _run_stage5_6_b2_rpad(
                 moe_dst_vmem=moe_sh_vmem,
                 w_post_buf=w_post_buf,
@@ -2147,9 +2370,11 @@ def _b1_moe_b2_chip_sharded_impl(
                 exp_3d_buf=exp_3d_buf,
                 sems=sems,
                 rpad_refs=rpad_refs_b3,
+                quest_refs=quest_refs_b3,
                 written_cnt_smem_ref=written_cnt_smem_ref,
                 rpad_bkv_sems=rpad_bkv_sems,
                 rpad_cache_write_sem=rpad_cache_write_sem,
+                quest_dma_sem=quest_dma_sem,
                 sync_entry_barrier=True,
                 prestarted_w_qkv_dma=step_b3_hoist_w_pre,
                 prestarted_w_gate_dma=step_b3_hoist_w_gate,
@@ -2281,6 +2506,9 @@ def _b1_moe_b2_chip_sharded_impl(
                         )
                         else None
                     )
+                    quest_kmm_vmem_ref, quest_sc_vmem_ref, quest_words_vmem_ref = (
+                        _unpack_rpad_quest_refs(r_it, has_quest=rpa_has_quest)
+                    )
                     short_meta_smem = (
                         written_cnt_smem_ref.at[pl.ds(rpa_short_meta_off, 4)]
                         if rpa_short_cfg is not None
@@ -2361,6 +2589,12 @@ def _b1_moe_b2_chip_sharded_impl(
                         skip_kv_write=rpa_skip_kv_write,
                         short_cfg=rpa_short_cfg,
                         short_meta_smem=short_meta_smem,
+                        k_summary_hbm_ref=k_summary_hbm_ref,
+                        quest_kmm_vmem_ref=quest_kmm_vmem_ref,
+                        quest_sc_vmem_ref=quest_sc_vmem_ref,
+                        quest_words_vmem_ref=quest_words_vmem_ref,
+                        quest_dma_sem=quest_dma_sem,
+                        quest_smem_base=rpa_quest_smem_base,
                     )
                     _dma_wait(out_stream_chip_hbm, sems["s_out_sem"].at[0])
 
@@ -2454,6 +2688,19 @@ def _b1_moe_b2_chip_sharded_impl(
             rpa_skip_kv_write=rpa_skip_kv_write,
         )
     )
+    quest_dma_sem = (
+        _unpack_rpad_quest_sem(
+            it,
+            msc_outer,
+            world_size=world_size,
+            rpa_num_slots=rpa_cfg.num_slots,
+            rpa_skip_kv_write=rpa_skip_kv_write,
+            has_quest=rpa_has_quest,
+            quest_sem_slots=(_quest_n_kmm_slots(rpa_cfg) if rpa_has_quest else 0),
+        )
+        if has_rpad
+        else None
+    )
 
     if sharded_moe_in:
         moe_dst_vmem = moe_sh_vmem
@@ -2540,8 +2787,9 @@ def _b1_moe_b2_chip_sharded_impl(
     def _run_scope2(*s2_refs) -> None:
         ni_s2 = s2_refs[-1] if scoped_2s_l2 else next_in_vmem
         s2_core = s2_refs[:-1] if scoped_2s_l2 else s2_refs
+        s2_iter = iter(s2_core)
         rpad_refs_s2 = _unpack_rpad_scope_refs(
-            iter(s2_core),
+            s2_iter,
             rpa_skip_kv_write=rpa_skip_kv_write,
             rpa_kv_pack_dense2=rpa_kv_pack_dense2,
             rpa_kv_pack_bd4=rpa_kv_pack_bd4,
@@ -2549,6 +2797,7 @@ def _b1_moe_b2_chip_sharded_impl(
             rpa_use_grp_vec=rpa_use_grp_vec,
             has_short_full=(rpa_short_cfg is not None),
         )
+        quest_refs_s2 = _unpack_rpad_quest_refs(s2_iter, has_quest=rpa_has_quest)
         _run_stage5_6_b2_rpad(
             moe_dst_vmem=moe_dst_vmem,
             w_post_buf=w_post_outer,
@@ -2566,9 +2815,11 @@ def _b1_moe_b2_chip_sharded_impl(
             exp_3d_buf=exp_3d_buf,
             sems=sems,
             rpad_refs=rpad_refs_s2,
+            quest_refs=quest_refs_s2,
             written_cnt_smem_ref=written_cnt_smem_ref,
             rpad_bkv_sems=rpad_bkv_sems,
             rpad_cache_write_sem=rpad_cache_write_sem,
+            quest_dma_sem=quest_dma_sem,
             sync_entry_barrier=scoped_2s_l2,
         )
 
@@ -2651,10 +2902,12 @@ def _prepare_chip_b1_moe_b2_setup(
     n_chips = world_size // 2
     two_pair = 2 * r_pair
     four_pair = 4 * r_pair
-    _, pre_pair_cols = w_pre_pair_w8k.shape
+    _, raw_pre_pair_cols = w_pre_pair_w8k.shape
+    pre_pair_cols = raw_pre_pair_cols // 2 if raw_pre_pair_cols == _H else raw_pre_pair_cols
     h_pre = 2 * pre_pair_cols
     _, n_exp = w_router_km.shape
-    _, post_cols = w_post_tp2_w8k.shape
+    _, raw_post_cols = w_post_tp2_w8k.shape
+    post_cols = raw_post_cols // 2 if raw_post_cols == 2 * _H else raw_post_cols
     if final_norm_only:
         qkv_cols = 0
         gate_cols = 0
@@ -4755,6 +5008,7 @@ def b1_moe_b2_rpad_chip_sharded_jax(
     short_full_cap: int | None = None,
     pre_exp_fp8_act_scale: float | None = None,
     next_in_fp8_act_scale: float | None = None,
+    k_summary: jax.Array | None = None,
 ):
     """Fused Step (c) superkernel: ``[chip_b1 + muse_sparse(3d) + chip_b2 + RPAd]``."""
     from jax.experimental import pallas as pl
@@ -4912,6 +5166,17 @@ def b1_moe_b2_rpad_chip_sharded_jax(
             + run_cfg.num_slots
             + max(4 * max(max_num_seqs * max_blks_4k, 0), sh_smem_words)
         )
+        q_plan = _resolve_quest_rpad_plan(
+            k_summary,
+            rpa_cfg=run_cfg,
+            sliding_window=eff_sw,
+            pages_per_seq=pages_per_seq,
+            max_num_seqs=max_num_seqs,
+            smem_words=smem_words,
+        )
+        has_quest = q_plan["has_quest"]
+        quest_smem_base = q_plan["quest_smem_base"]
+        smem_words = q_plan["smem_words"]
         has_short = run_short_cfg is not None
         rg_grp = (
             run_cfg.ring_group_size
@@ -4944,6 +5209,7 @@ def b1_moe_b2_rpad_chip_sharded_jax(
                 if has_init_sv
                 else ()
             ),
+            *q_plan["quest_vmem_shapes"],
         )
         outer_rpad_meta = [
             smem((smem_words + (4 if has_short else 0),), jnp.int32),
@@ -4956,7 +5222,27 @@ def b1_moe_b2_rpad_chip_sharded_jax(
                 if world_size == 8
                 else []
             ),
+            *(
+                ([sem((q_plan["n_kmm_slots"],))])
+                if _need_outer_quest_sem(
+                    world_size=world_size,
+                    rpa_num_slots=run_cfg.num_slots,
+                    rpa_skip_kv_write=skip_kv_write,
+                    has_quest=has_quest,
+                    quest_sem_slots=q_plan["n_kmm_slots"],
+                )
+                else []
+            ),
         ]
+        eff_in_specs = in_specs + ((h_sp,) if has_quest else ())
+        k_sum_arg = (
+            (
+                q_plan["k_sum_in"]
+                if interpret_mode
+                else pltpu.with_memory_space_constraint(q_plan["k_sum_in"], hbm)
+            ),
+        ) if has_quest else ()
+        eff_call_args = (*call_args, *k_sum_arg)
         kernel_fn = functools.partial(
             _b1_moe_b2_rpad_chip_sharded_kernel,
             world_size=world_size,
@@ -5000,6 +5286,8 @@ def b1_moe_b2_rpad_chip_sharded_jax(
             rpa_short_cfg=run_short_cfg,
             rpa_short_cap_tokens=int(run_short_cap),
             rpa_short_meta_off=int(smem_words),
+            rpa_has_quest=has_quest,
+            rpa_quest_smem_base=quest_smem_base,
             use_3scope=st["use_3scope"],
             split_b2_rpad=bool(
                 st["use_3scope"]
@@ -5045,7 +5333,7 @@ def b1_moe_b2_rpad_chip_sharded_jax(
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=len(scalar_args),
                 grid=(1,),
-                in_specs=in_specs,
+                in_specs=eff_in_specs,
                 out_specs=out_specs,
                 scratch_shapes=outer_scratch + outer_rpad_meta,
             ),
@@ -5063,7 +5351,7 @@ def b1_moe_b2_rpad_chip_sharded_jax(
                 f"{pack_tag}{suffix}"
                 f"_{'rope' if st['has_rope'] else 'nope'}"
             ),
-        )(*call_args)
+        )(*eff_call_args)
 
     eff_short_cap = 0 if allow_adaptive_1k is False else short_full_cap
     short_cfg, short_cap = resolve_step_c_short_full_plan(
