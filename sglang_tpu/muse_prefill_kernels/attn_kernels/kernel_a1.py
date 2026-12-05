@@ -6210,7 +6210,13 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         and vmem_limit_mb >= 62
     ):
         t_blk = 2048
-        num_q_slots = min(max_q_slots, 12 if c_k >= 4096 else 8)
+        if c_k >= 4096 and k_dim % 8 == 0 and q_size % 128 == 0:
+            # Double-buffer x/cos/sin via native BlockSpec + single-buf w_gate overlapped
+            # behind QKV compute (59.0 MiB RoPE ns=4 / 57.5 MiB NoPE ns=6 <= 61 MiB).
+            num_q_slots = min(max_q_slots, 4 if use_rope else 6)
+            wg_one_buf = True
+        else:
+            num_q_slots = min(max_q_slots, 12 if c_k >= 4096 else 8)
     elif (
         is_fp8_q
         and c_k == 3072
@@ -6281,7 +6287,7 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
     )
     max_native_tblk = (
         2048
-        if (is_fp8_q and tp_deg == 16 and num_blk == 1)
+        if (is_fp8_q and tp_deg == 16 and (num_blk == 1 or wg_one_buf))
         else (1536 if (is_fp8_q and tp_deg == 16) else 1024)
     )
     use_native_x = (
@@ -6416,9 +6422,15 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         barrier = pltpu.get_barrier_semaphore() if tp_deg > 1 else None
         if wg_one_buf:
             w_g_vmem, wg_sem = rest[-2], rest[-1]
+            if grid_idx_outer:
 
-            @pl.when(blk == 0)
-            def _start_wg():
+                @pl.when(blk == 0)
+                def _start_wg():
+                    pltpu.make_async_copy(
+                        wg_ref.at[:, pl.ds(idx * q_size, q_size)], w_g_vmem, wg_sem
+                    ).start()
+
+            else:
                 pltpu.make_async_copy(
                     wg_ref.at[:, pl.ds(idx * q_size, q_size)], w_g_vmem, wg_sem
                 ).start()
@@ -6743,9 +6755,15 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
 
         if not inline_gate:
             if wg_one_buf:
+                if grid_idx_outer:
 
-                @pl.when(blk == 0)
-                def _wait_wg():
+                    @pl.when(blk == 0)
+                    def _wait_wg():
+                        pltpu.make_async_copy(
+                            wg_ref.at[:, pl.ds(0, q_size)], w_g_vmem, wg_sem
+                        ).wait()
+
+                else:
                     pltpu.make_async_copy(
                         wg_ref.at[:, pl.ds(0, q_size)], w_g_vmem, wg_sem
                     ).wait()

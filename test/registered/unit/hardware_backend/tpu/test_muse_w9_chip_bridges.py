@@ -7927,7 +7927,11 @@ def test_w52_tp16_paired_ks1024_and_early_wg_pref_parity_and_aot():
             ).reshape(_tp, _ck, _ql)
             me = lax.axis_index("model").astype(jnp.int32)
             if _tp == 16:
-                d_pair = jnp.asarray((0, 2, 4, 8, 6, 10, 12, 14), jnp.int32)
+                d_pair = jnp.where(
+                    (me & jnp.int32(1)) == jnp.int32(0),
+                    jnp.asarray((0, 2, 4, 8, 6, 10, 12, 14), jnp.int32),
+                    jnp.asarray((0, 2, 8, 4, 10, 6, 12, 14), jnp.int32),
+                )
 
                 def _pair_body(s, acc):
                     p0 = lax.bitwise_xor(me, d_pair[s])
@@ -9010,7 +9014,11 @@ def test_w57_xor1_ck4096_and_drain_m2_parity_and_aot():
             ).reshape(_tp, _ck, _ql)
             me = lax.axis_index("model").astype(jnp.int32)
             if _tp == 16:
-                d_pair = jnp.asarray((0, 2, 4, 8, 6, 10, 12, 14), jnp.int32)
+                d_pair = jnp.where(
+                    (me & jnp.int32(1)) == jnp.int32(0),
+                    jnp.asarray((0, 2, 4, 8, 6, 10, 12, 14), jnp.int32),
+                    jnp.asarray((0, 2, 8, 4, 10, 6, 12, 14), jnp.int32),
+                )
 
                 def _step(s, acc):
                     p0 = lax.bitwise_xor(me, d_pair[s])

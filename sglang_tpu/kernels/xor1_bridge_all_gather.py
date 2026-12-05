@@ -1366,9 +1366,14 @@ def pallas_ulysses_xor_a2a_gate_wo(
     )
     fp8_max = 448.0
     n_out_chunks = m_chunk // out_bm
-    # Hop-ordered XOR schedule on 2x2x2 (TP=16; even/odd pairs when paired k_sub=1024) or 2x2x1 (TP=8).
+    # Hop-ordered XOR schedule on 2x2x2 (TP=16; core-orthogonal Y/Z & XY/XZ pairs when
+    # paired k_sub=1024 so core 0 and core 1 drive orthogonal torus links in parallel)
+    # or 2x2x1 (TP=8).
     d_order = jnp.asarray(
-        (0, 1, 2, 3, 4, 5, 8, 9, 6, 7, 10, 11, 12, 13, 14, 15)
+        (
+            (0, 1, 2, 3, 4, 5, 8, 9, 6, 7, 10, 11, 12, 13, 14, 15),
+            (0, 1, 2, 3, 8, 9, 4, 5, 10, 11, 6, 7, 12, 13, 14, 15),
+        )
         if use_tp16_pair_ks1024
         else (
             (0, 1, 2, 4, 8, 3, 5, 6, 9, 10, 12, 7, 11, 13, 14, 15)
@@ -1398,7 +1403,8 @@ def pallas_ulysses_xor_a2a_gate_wo(
         out_sems,
     ):
         me = lax.axis_index(tp_axis).astype(jnp.int32)
-        is_odd = (me & jnp.int32(1)) == jnp.int32(1)
+        c_bit = me & jnp.int32(1)
+        is_odd = c_bit == jnp.int32(1)
 
         def _start_pass_a2a(m_p):
             rbuf = lax.rem(m_p, 2)
@@ -1410,18 +1416,24 @@ def pallas_ulysses_xor_a2a_gate_wo(
                 rsems.at[sem_base],
             ).start()
             for slot in range(1, tp_deg):
-                peer = lax.bitwise_xor(me, d_smem[slot])
+                if use_tp16_pair_ks1024:
+                    d_val = d_smem[c_bit, slot]
+                    peer = lax.bitwise_xor(me, d_val)
+                    r_idx = d_val
+                else:
+                    peer = lax.bitwise_xor(me, d_smem[slot])
+                    r_idx = slot
                 pltpu.make_async_remote_copy(
                     src_ref=src_hbm.at[pl.ds(peer, 1), pl.ds(m_off, m_chunk), :],
-                    dst_ref=recv_vmem.at[rbuf, pl.ds(slot, 1), :, :],
-                    send_sem=ssems.at[sem_base + slot],
-                    recv_sem=rsems.at[sem_base + slot],
+                    dst_ref=recv_vmem.at[rbuf, pl.ds(r_idx, 1), :, :],
+                    send_sem=ssems.at[sem_base + r_idx],
+                    recv_sem=rsems.at[sem_base + r_idx],
                     device_id={tp_axis: peer},
                 ).start()
 
         def _step_k0(step_idx):
             if use_tp16_pair_ks1024:
-                p0 = lax.bitwise_xor(me, d_smem[2 * step_idx])
+                p0 = lax.bitwise_xor(me, d_smem[c_bit, 2 * step_idx])
                 return lax.bitwise_and(p0, jnp.int32(-2)) * q_local
             return lax.bitwise_xor(me, d_smem[step_idx]) * q_local
 
@@ -1460,8 +1472,8 @@ def pallas_ulysses_xor_a2a_gate_wo(
                 if use_tp16_pair_ks1024:
                     cur = lax.rem(step_idx, 2)
                     nxt = lax.rem(step_idx + 1, 2)
-                    s0 = 2 * step_idx
-                    s1 = s0 + 1
+                    s0 = d_smem[c_bit, 2 * step_idx]
+                    s1 = d_smem[c_bit, 2 * step_idx + 1]
 
                     @pl.when(step_idx + 1 < n_k_steps)
                     def _prefetch_nxt():
@@ -1632,11 +1644,17 @@ def pallas_ulysses_xor_a2a_gate_wo(
                     out_sems.at[ob_s],
                 ).start()
             for slot in range(1, tp_deg):
-                peer = lax.bitwise_xor(me, d_smem[slot])
+                if use_tp16_pair_ks1024:
+                    d_val = d_smem[c_bit, slot]
+                    peer = lax.bitwise_xor(me, d_val)
+                    r_idx = d_val
+                else:
+                    peer = lax.bitwise_xor(me, d_smem[slot])
+                    r_idx = slot
                 pltpu.make_async_copy(
                     src_hbm.at[pl.ds(peer, 1), pl.ds(m_off, m_chunk), :],
                     src_hbm.at[pl.ds(peer, 1), pl.ds(m_off, m_chunk), :],
-                    ssems.at[sem_base + slot],
+                    ssems.at[sem_base + r_idx],
                 ).wait()
             if m_passes > 2:
 
