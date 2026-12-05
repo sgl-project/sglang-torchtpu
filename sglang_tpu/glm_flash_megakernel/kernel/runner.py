@@ -165,7 +165,7 @@ def make_decode(spec, layout, small_map, small_f32_map, mesh, cfg: D.KernelConfi
         * (n_w + n_pool + len(EXPERT_LISTS) * n_moe)
     )
     out_shape = (
-        jax.ShapeDtypeStruct((R, layout.vocab_padded // tp), jnp.float32),
+        jax.ShapeDtypeStruct((R, layout.vocab_padded // tp), jnp.bfloat16),
         jax.ShapeDtypeStruct((R * spec.hc_mult, H), jnp.bfloat16),
         jax.ShapeDtypeStruct((R, H), jnp.bfloat16),
         jax.ShapeDtypeStruct((n_dsa, R, spec.kv_lora_rank), jnp.bfloat16),
@@ -196,7 +196,7 @@ def make_decode(spec, layout, small_map, small_f32_map, mesh, cfg: D.KernelConfi
         )
         logits, _, hidden, nkv, nraw, npk, recur, conv = out
         # Vocab shards gathered here: one program instead of a separate collective launch.
-        logits = jax.lax.all_gather(logits.astype(jnp.bfloat16), D.AXIS, axis=1, tiled=True)
+        logits = jax.lax.all_gather(logits, D.AXIS, axis=1, tiled=True)
         # fp8 bytes as the nope pool holds them: kv / k_scale per layer.
         nkv8 = (nkv.astype(jnp.float32) / k_scales[:, None, None]).astype(
             jnp.float8_e4m3fn

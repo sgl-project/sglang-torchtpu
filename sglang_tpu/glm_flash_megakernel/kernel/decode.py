@@ -409,11 +409,11 @@ def scratch_shapes(spec, layout, cfg: KernelConfig):
         pltpu.VMEM((R, H), BF16),
         pltpu.VMEM((8 if cfg.embed_2d else 1, H // layout.tp), BF16),
         pltpu.VMEM((1, proj_scale_cols(spec, tp)), F32),
-        # Exact-size scale buffers: a DMA into a slice of a VMEM buffer must be tile-aligned.
-        pltpu.VMEM((max(1, 2 * moesh // 128), H // 128), F32),
-        pltpu.VMEM((H // 128, max(1, moesh // 128)), F32),
-        pltpu.VMEM((spec.n_routed_experts, 2 * moesh // 128, H // 128), F32),
-        pltpu.VMEM((spec.n_routed_experts, H // 128, max(1, moesh // 128)), F32),
+        # Exact-size blockwise scale buffers (unused under CH_EXPERTS; reclaiming 5.76 MiB VMEM).
+        pltpu.VMEM((1, 128) if CH_EXPERTS else (max(1, 2 * moesh // 128), H // 128), F32),
+        pltpu.VMEM((1, 128) if CH_EXPERTS else (H // 128, max(1, moesh // 128)), F32),
+        pltpu.VMEM((1, 1, 128) if CH_EXPERTS else (spec.n_routed_experts, 2 * moesh // 128, H // 128), F32),
+        pltpu.VMEM((1, 1, 128) if CH_EXPERTS else (spec.n_routed_experts, H // 128, max(1, moesh // 128)), F32),
         # Per-row values the per-request loops index by request: [n_req, rows padded to a
         # tile, cols], so the only dynamic index is the tile-aligned leading one.
         pltpu.VMEM((B, 16, kvl), BF16),
@@ -872,7 +872,7 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                 if out is None:
                     return jnp.concatenate(parts, axis=1)
                 for j, part in enumerate(parts):
-                    out[:, pl.ds((s_ * k + j) * KM_TILE, KM_TILE)] = part
+                    out[:, pl.ds((s_ * k + j) * KM_TILE, KM_TILE)] = part.astype(out.dtype)
                 return None
 
             parts = _stream(n, mk, use, warmed, KM_PF)
