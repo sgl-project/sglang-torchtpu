@@ -3725,17 +3725,17 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
             "fused_decode_sparse", _MUSE_DIR / "fused_decode_sparse.py"
         )
 
-        # 1. Default-OFF check for DECODE_B8 and DECODE_D1_LARGE_BATCH_FREE.
-        self.assertIs(tpu_envs.SGLANG_TPU_MUSE_KERNEL_DECODE_B8.get(), False)
+        # 1. Default-ON check for DECODE_B8 (with =0 opt-out) and default-OFF for DECODE_D1_LARGE_BATCH_FREE.
+        self.assertIs(tpu_envs.SGLANG_TPU_MUSE_KERNEL_DECODE_B8.get(), True)
         self.assertIs(tpu_envs.SGLANG_TPU_MUSE_DECODE_D1_LARGE_BATCH_FREE.get(), False)
-        self.assertNotIn(8, op_mod.supported_fuse_all_batches(ep=8))
-        self.assertNotIn(8, op_mod.supported_fuse_all_batches(ep=16))
+        self.assertIn(8, op_mod.supported_fuse_all_batches(ep=8))
+        self.assertIn(8, op_mod.supported_fuse_all_batches(ep=16))
 
         prev_b8 = os.environ.get("SGLANG_TPU_MUSE_KERNEL_DECODE_B8")
         try:
-            os.environ["SGLANG_TPU_MUSE_KERNEL_DECODE_B8"] = "1"
-            self.assertIn(8, op_mod.supported_fuse_all_batches(ep=8))
-            self.assertIn(8, op_mod.supported_fuse_all_batches(ep=16))
+            os.environ["SGLANG_TPU_MUSE_KERNEL_DECODE_B8"] = "0"
+            self.assertNotIn(8, op_mod.supported_fuse_all_batches(ep=8))
+            self.assertNotIn(8, op_mod.supported_fuse_all_batches(ep=16))
         finally:
             if prev_b8 is None:
                 os.environ.pop("SGLANG_TPU_MUSE_KERNEL_DECODE_B8", None)
@@ -9976,7 +9976,7 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
                 _compile(256, dataclasses.replace(cfg256, spec_prime_parts=1, spec_home_slots=(3,) * 8), True)
 
     def test_w59_b8_default_on_us4_nosplit_m8_and_aot(self):
-        """Verify dec-moe-w59: DECODE_B8 kept default False, EP=8 B=128 & EP=16 B=256 unroll_strips, m<=8 nosplit parity, and AOT."""
+        """Verify pre-glue-w63/dec-moe-w59: DECODE_B8 default True (0 opt-out), EP=8 B=128 & EP=16 B=256 unroll_strips, m<=8 nosplit parity, and AOT."""
         import dataclasses
         import jax
         import jax.numpy as jnp
@@ -9997,6 +9997,14 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
 
         clean_env = {k: v for k, v in os.environ.items() if not k.startswith("SGLANG_TPU_")}
         with mock.patch.dict(os.environ, clean_env, clear=True):
+            self.assertIs(tpu_envs.SGLANG_TPU_MUSE_KERNEL_DECODE_B8.get(), True)
+            self.assertIn(8, op_mod.supported_fuse_all_batches(ep=8))
+            self.assertIn(8, op_mod.supported_fuse_all_batches(ep=16))
+        with mock.patch.dict(
+            os.environ,
+            {**clean_env, "SGLANG_TPU_MUSE_KERNEL_DECODE_B8": "0"},
+            clear=True,
+        ):
             self.assertIs(tpu_envs.SGLANG_TPU_MUSE_KERNEL_DECODE_B8.get(), False)
             self.assertNotIn(8, op_mod.supported_fuse_all_batches(ep=8))
             self.assertNotIn(8, op_mod.supported_fuse_all_batches(ep=16))

@@ -15288,7 +15288,7 @@ def ragged_paged_attention(
         ):
             shared_pages = None
         if _use_decode_fast and _skip_mixed and chunk_prefill_size is None:
-            return run_decode_fast_rpa(
+            o_dec_fast, kv_dec_fast = run_decode_fast_rpa(
                 queries,
                 keys,
                 values,
@@ -15315,7 +15315,11 @@ def ragged_paged_attention(
                 kv_pack_dense2=_kv_pack_dense2,
                 kv_pack_bd4=_kv_pack_bd4,
                 force_native_tp16=_decode_tp16_prepared,
+                k_summary=k_summary,
             )
+            if k_summary is not None:
+                return o_dec_fast, kv_dec_fast, k_summary
+            return o_dec_fast, kv_dec_fast
 
     if _prepared_inputs:
         q, kv = queries, keys
@@ -16696,6 +16700,7 @@ def ragged_paged_attention(
                 probe=_decode_probe,
                 kv_pack_dense2=_kv_pack_dense2,
                 kv_pack_bd4=_kv_pack_bd4,
+                k_summary=k_summary,
             )
             o_dec_5d = o_dec_3d.reshape(1, *q.shape[1:])
             if _skip_mixed and chunk_prefill_size is None:

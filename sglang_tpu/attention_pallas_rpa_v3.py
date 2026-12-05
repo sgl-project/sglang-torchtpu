@@ -31,7 +31,9 @@ from sglang_tpu.attention_pallas_rpa_base import (
     _get_pallas_kernel_ksum_op,
     _pool_kv_pack_heads,
     _quest_k_summary_operand,
+    _quest_ksum_op_and_operand,
     _unpack_out_heads,
+    _with_quest_rpa_mode,
     _zero_inactive_rpa_rows,
 )
 from sglang_tpu.envs import envs
@@ -300,6 +302,16 @@ def _invoke_v3_kernel(
             and "noadapt" not in df_val.lower()
         ):
             df_val = f"{df_val}_adapt"
+        if k_summary is not None:
+            quest_top_k_env = getattr(envs, "SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K", None)
+            quest_top_k = (
+                int(quest_top_k_env.get()) if quest_top_k_env is not None else 0
+            )
+            df_val = _with_quest_rpa_mode(
+                df_val,
+                is_swa=(sliding_window is not None),
+                quest_top_k=quest_top_k,
+            )
         extra["_decode_fast"] = df_val
     probe_env = getattr(envs, "SGLANG_TPU_RPA_V3_DECODE_PROBE", None)
     if probe_env is not None and probe_env.get().strip():
@@ -1989,6 +2001,76 @@ class TpuPallasRpaV3AttnBackend(BaseTpuPallasRpaAttnBackend):
             and not getattr(layer, "logit_cap", 0)
         )
 
+    def _call_decode_prepared_op(
+        self,
+        base_op,
+        q,
+        kv,
+        values_arg,
+        kv_cache,
+        kv_layer_idx,
+        layer,
+        forward_batch,
+        sliding_window: int | None,
+    ):
+        md = self.forward_metadata
+        page_indices = self._layer_page_indices(
+            layer.layer_id, is_swa_layer=sliding_window is not None
+        )
+        k_scale = float(layer.k_scale_float if layer.k_scale_float is not None else 1.0)
+        v_scale = float(layer.v_scale_float if layer.v_scale_float is not None else 1.0)
+        distribution = self._layer_distribution(is_swa_layer=sliding_window is not None)
+        kv_lens = self._kv_lens(forward_batch)
+        ksum_op, k_summary = _quest_ksum_op_and_operand(
+            base_op,
+            self.token_to_kv_pool,
+            layer.layer_id,
+            is_swa_layer=sliding_window is not None,
+            kv_layer_idx=kv_layer_idx,
+        )
+        if ksum_op is not None:
+            return ksum_op(
+                q,
+                kv,
+                values_arg,
+                kv_cache,
+                kv_lens,
+                page_indices,
+                md.cu_q_lens,
+                md.cu_kv_lens,
+                distribution,
+                None,
+                float(layer.scaling),
+                sliding_window,
+                None,
+                k_scale,
+                v_scale,
+                md.decode_query_size,
+                use_causal_mask=True,
+                layer_idx=kv_layer_idx,
+                k_summary=k_summary,
+            )
+        return base_op(
+            q,
+            kv,
+            values_arg,
+            kv_cache,
+            kv_lens,
+            page_indices,
+            md.cu_q_lens,
+            md.cu_kv_lens,
+            distribution,
+            None,
+            float(layer.scaling),
+            sliding_window,
+            None,
+            k_scale,
+            v_scale,
+            md.decode_query_size,
+            use_causal_mask=True,
+            layer_idx=kv_layer_idx,
+        )
+
     def forward_decode_prepared(self, q, kv, layer, forward_batch):
         """Single-token decode on D4's prepared ``q`` ``[1, B, 8, 2, 128]`` and merged fp8 ``kv``."""
         md = self.forward_metadata
@@ -2006,30 +2088,16 @@ class TpuPallasRpaV3AttnBackend(BaseTpuPallasRpaAttnBackend):
             sliding_window = None
         elif sliding_window is not None:
             sliding_window += 1
-        page_indices = self._layer_page_indices(
-            layer.layer_id, is_swa_layer=sliding_window is not None
-        )
-        k_scale = float(layer.k_scale_float if layer.k_scale_float is not None else 1.0)
-        v_scale = float(layer.v_scale_float if layer.v_scale_float is not None else 1.0)
-        out = self._decode_prepared_op(
+        out = self._call_decode_prepared_op(
+            self._decode_prepared_op,
             q,
             kv,
             kv,  # unused (values)
             kv_cache,
-            self._kv_lens(forward_batch),
-            page_indices,
-            md.cu_q_lens,
-            md.cu_kv_lens,
-            self._layer_distribution(is_swa_layer=sliding_window is not None),
-            None,
-            float(layer.scaling),
+            kv_layer_idx,
+            layer,
+            forward_batch,
             sliding_window,
-            None,
-            k_scale,
-            v_scale,
-            md.decode_query_size,
-            use_causal_mask=True,
-            layer_idx=kv_layer_idx,
         )
         capture_mode = getattr(forward_batch, "capture_hidden_mode", None)
         if capture_mode is not None and capture_mode.is_full():
@@ -2065,30 +2133,16 @@ class TpuPallasRpaV3AttnBackend(BaseTpuPallasRpaAttnBackend):
             sliding_window = None
         elif sliding_window is not None:
             sliding_window += 1
-        page_indices = self._layer_page_indices(
-            layer.layer_id, is_swa_layer=sliding_window is not None
-        )
-        k_scale = float(layer.k_scale_float if layer.k_scale_float is not None else 1.0)
-        v_scale = float(layer.v_scale_float if layer.v_scale_float is not None else 1.0)
-        out = gated_op(
+        out = self._call_decode_prepared_op(
+            gated_op,
             q,
             kv,
             gate.contiguous(),
             kv_cache,
-            self._kv_lens(forward_batch),
-            page_indices,
-            md.cu_q_lens,
-            md.cu_kv_lens,
-            self._layer_distribution(is_swa_layer=sliding_window is not None),
-            None,
-            float(layer.scaling),
+            kv_layer_idx,
+            layer,
+            forward_batch,
             sliding_window,
-            None,
-            k_scale,
-            v_scale,
-            md.decode_query_size,
-            use_causal_mask=True,
-            layer_idx=kv_layer_idx,
         )
         capture_mode = getattr(forward_batch, "capture_hidden_mode", None)
         if capture_mode is not None and capture_mode.is_full():

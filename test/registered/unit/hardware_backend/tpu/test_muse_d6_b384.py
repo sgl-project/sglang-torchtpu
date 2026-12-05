@@ -147,14 +147,21 @@ def _make_stub_moe(*, world: int = 8, ep_size: int = 8, tp_experts: int = 1, blo
 class TestMuseDecodeB384GatesAndDispatch(CustomTestCase):
     def test_default_off_and_opt_in_caps(self):
         self.assertFalse(tpu_envs.SGLANG_TPU_MUSE_DECODE_B384.get())
+        self.assertTrue(tpu_envs.SGLANG_TPU_MUSE_KERNEL_DECODE_B8.get())
         self.assertEqual(_decode_max_tokens(), 256)
-        self.assertEqual(supported_fuse_all_batches(), SUPPORTED_FUSE_ALL_BATCHES)
+        self.assertEqual(supported_fuse_all_batches(), (8, *SUPPORTED_FUSE_ALL_BATCHES))
 
         with tpu_envs.SGLANG_TPU_MUSE_DECODE_B384.override(True):
             self.assertEqual(_decode_max_tokens(), 384)
             self.assertEqual(
-                supported_fuse_all_batches(), SUPPORTED_FUSE_ALL_BATCHES_B384
+                supported_fuse_all_batches(), (8, *SUPPORTED_FUSE_ALL_BATCHES_B384)
             )
+        with tpu_envs.SGLANG_TPU_MUSE_KERNEL_DECODE_B8.override(False):
+            self.assertEqual(supported_fuse_all_batches(), SUPPORTED_FUSE_ALL_BATCHES)
+            with tpu_envs.SGLANG_TPU_MUSE_DECODE_B384.override(True):
+                self.assertEqual(
+                    supported_fuse_all_batches(), SUPPORTED_FUSE_ALL_BATCHES_B384
+                )
 
         # Verify _pad_batch_pow2 & distributed_topk_pallas B=384 gate (#811 §7 / #862 §1)
         from sglang_tpu.kernels.fp8_lm_head_fused import _pad_batch_pow2

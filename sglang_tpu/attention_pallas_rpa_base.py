@@ -792,6 +792,57 @@ def _quest_k_summary_operand(pool, layer_id: int) -> torch.Tensor | None:
     return fn(layer_id) if fn is not None else None
 
 
+def _quest_ksum_op_and_operand(
+    op,
+    pool,
+    layer_id: int,
+    *,
+    is_swa_layer: bool,
+    kv_layer_idx: torch.Tensor | None,
+    use_causal_mask: bool = True,
+):
+    """Return ``(ksum_op_or_none, k_summary_or_none)`` for eligible full-attention layers."""
+    k_summary = (
+        None
+        if (is_swa_layer or kv_layer_idx is not None or not use_causal_mask)
+        else _quest_k_summary_operand(pool, layer_id)
+    )
+    ksum_op = _get_pallas_kernel_ksum_op(op) if k_summary is not None else None
+    return ksum_op, k_summary
+
+
+def _with_quest_rpa_mode(
+    rpa_mode_str: str,
+    *,
+    is_swa: bool,
+    quest_top_k: int,
+    quest_subpage: bool | None = None,
+) -> str:
+    """Append ``quest<K>`` or ``questsub<K>`` for Full layers when active and not overridden."""
+    raw = str(rpa_mode_str).strip()
+    if is_swa or quest_top_k < 8 or not raw:
+        return raw
+    toks = {t for seg in raw.lower().split(",") for t in seg.split("_") if t}
+    if "noquest" in toks or any(
+        t in ("quest", "questsub", "qsub")
+        or (t.startswith("questsub") and t[8:].isdigit())
+        or (t.startswith("qsub") and t[4:].isdigit())
+        or (t.startswith("quest") and t[5:].isdigit())
+        for t in toks
+    ):
+        return raw
+    if quest_subpage is None:
+        sub_env = getattr(envs, "SGLANG_TPU_MUSE_DECODE_QUEST_SUBPAGE", None)
+        nsub_env = getattr(envs, "SGLANG_TPU_MUSE_DECODE_QUEST_NSUB", None)
+        use_sub = bool(sub_env is not None and sub_env.get()) and (
+            int(nsub_env.get()) == 4 if nsub_env is not None else False
+        )
+    else:
+        use_sub = bool(quest_subpage)
+    prefix = "questsub" if use_sub else "quest"
+    return f"{raw},{prefix}{int(quest_top_k)}"
+
+
 class BaseTpuPallasRpaAttnBackend(AttentionBackend):
     """Shared SGLang attention backend for the Pallas ragged-paged-attention kernels.
 
@@ -2412,13 +2463,13 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                 layer.tp_q_head_num,
             )
         else:
-            k_summary = (
-                None
-                if (is_swa_layer or kv_layer_idx is not None or not use_causal_mask)
-                else _quest_k_summary_operand(self.token_to_kv_pool, layer.layer_id)
-            )
-            ksum_op = (
-                _get_pallas_kernel_ksum_op(op) if k_summary is not None else None
+            ksum_op, k_summary = _quest_ksum_op_and_operand(
+                op,
+                self.token_to_kv_pool,
+                layer.layer_id,
+                is_swa_layer=is_swa_layer,
+                kv_layer_idx=kv_layer_idx,
+                use_causal_mask=use_causal_mask,
             )
             if ksum_op is not None:
                 out = ksum_op(
