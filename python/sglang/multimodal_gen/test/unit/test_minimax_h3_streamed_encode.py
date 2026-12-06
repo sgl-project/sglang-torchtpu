@@ -36,11 +36,19 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     MiniMaxH3DecodingStage,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.platforms.interface import Platform
 from sglang.multimodal_gen.test.unit import test_wan_streamed_encode as wan
 from sglang.test.test_utils import CustomTestCase
 
 FPS = 24
 SAMPLE_RATE = 24000
+
+
+def _host_encoder_platform(supported: bool = True):
+    """The platform as one that streams through HostVideoEncoder (TPU's)."""
+    return mock.patch.object(
+        current_platform, "supports_host_video_encoder", lambda: supported
+    )
 
 
 def _temporal_vae() -> AutoencoderKLLegacy:
@@ -375,12 +383,12 @@ class TestHostStreamedEncode(CustomTestCase):
             self.assertFalse(close.is_alive())
             self.assertEqual([type(e) for e in errors], [RuntimeError])
 
-    def test_encode_while_decoding_takes_frames_off_cuda(self):
+    def test_encode_while_decoding_streams_through_the_host_encoder(self):
         video = self._video(64, 96)
         request = SimpleNamespace(
             fps=FPS, num_frames=30, output_compression=None, x264_preset=None
         )
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, _host_encoder_platform():
             saved, streamed = Path(tmp, "saved.mp4"), Path(tmp, "out", "streamed.mp4")
             self._save(saved, video)
             stream = EncodeWhileDecoding(str(streamed), request, host_encoder=True)
@@ -391,9 +399,12 @@ class TestHostStreamedEncode(CustomTestCase):
 
 
 class TestHostEncoderOptIn(CustomTestCase):
-    """Off CUDA, only stages that pass ``host_encoder`` stream (the MiniMax-H3
-    decode stage and DecodingStage); LTX-2's and Cosmos3's stages, which do
-    not, keep the stream CUDA-only."""
+    """Only stages that pass ``host_encoder`` stream through HostVideoEncoder
+    (the MiniMax-H3 decode stage and DecodingStage), on platforms that support
+    it; LTX-2's and Cosmos3's stages, which do not, keep the stream CUDA-only."""
+
+    def test_platforms_stream_through_the_host_encoder_only_if_they_say_so(self):
+        self.assertFalse(Platform.supports_host_video_encoder())
 
     def test_torch_compile_keeps_only_an_opted_in_stream(self):
         # A request the stages' other checks let stream.
@@ -432,37 +443,32 @@ class TestHostEncoderOptIn(CustomTestCase):
                     "clip.mp4" if expected else None,
                 )
 
-    def test_frames_go_to_the_encoder_of_their_device(self):
+    def test_frames_go_to_the_encoder_the_platform_supports(self):
         # CudaVideoEncoder.open returns None off CUDA: the worker saves those.
-        # A CUDA platform keeps that for CPU frames too.
         request = SimpleNamespace(
             fps=FPS, num_frames=30, output_compression=None, x264_preset=None
         )
-        devices = ("cuda", "cpu", "tpu", "npu", "xpu", "musa", "mps")
+        frames = SimpleNamespace(
+            shape=(3, 30, 64, 96), device=SimpleNamespace(type="cpu")
+        )
         with (
             tempfile.TemporaryDirectory() as tmp,
             mock.patch.object(CudaVideoEncoder, "open", return_value="cuda"),
             mock.patch.object(HostVideoEncoder, "open", return_value="host"),
         ):
-            for device, host_encoder, cuda in itertools.product(
-                devices, (False, True), (False, True)
-            ):
-                frames = SimpleNamespace(
-                    shape=(3, 30, 64, 96), device=SimpleNamespace(type=device)
-                )
+            for host_encoder, supported in itertools.product((False, True), repeat=2):
                 stream = EncodeWhileDecoding(
                     str(Path(tmp, "clip.mp4")), request, host_encoder=host_encoder
                 )
-                host = host_encoder and device in ("cpu", "tpu") and not cuda
-                with mock.patch.object(current_platform, "is_cuda_alike", lambda: cuda):
+                with _host_encoder_platform(supported):
                     self.assertEqual(
                         stream._open(frames),
-                        "host" if host else "cuda",
-                        (device, host_encoder, cuda),
+                        "host" if host_encoder and supported else "cuda",
+                        (host_encoder, supported),
                     )
 
     @torch.no_grad()
-    def test_the_decoding_stage_streams_off_cuda(self):
+    def test_the_decoding_stage_streams_through_the_host_encoder(self):
         # DecodingStage (Wan2.2) opts in, so its stream also survives
         # --enable-torch-compile where the platform keeps the VAE decode eager.
         config = wan._vae_config(wan22=True)
@@ -476,6 +482,7 @@ class TestHostEncoderOptIn(CustomTestCase):
             mock.patch.object(
                 current_platform, "supports_vae_torch_compile", lambda: False
             ),
+            _host_encoder_platform(),
         ):
             saved, streamed = Path(tmp, "saved.mp4"), Path(tmp, "streamed.mp4")
             request = wan._video_request(
