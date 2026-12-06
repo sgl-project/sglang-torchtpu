@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Encoding MiniMax-H3 video while it decodes must not change the MP4."""
 
+import itertools
 import os
 import subprocess
 import tempfile
@@ -12,6 +13,8 @@ from unittest import mock
 
 import torch
 
+from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
+from sglang.multimodal_gen.configs.pipeline_configs.wan import WanT2V480PConfig
 from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime.entrypoints import utils as entry_utils
 from sglang.multimodal_gen.runtime.entrypoints.utils import (
@@ -25,10 +28,14 @@ from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae import (
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.encode_while_decoding import (
     EncodeWhileDecoding,
+    can_encode_while_decoding,
+    streamed_video_output_path,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.decoding import (
     MiniMaxH3DecodingStage,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.test.unit import test_wan_streamed_encode as wan
 from sglang.test.test_utils import CustomTestCase
 
 FPS = 24
@@ -332,10 +339,110 @@ class TestHostStreamedEncode(CustomTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             saved, streamed = Path(tmp, "saved.mp4"), Path(tmp, "out", "streamed.mp4")
             self._save(saved, video)
-            stream = EncodeWhileDecoding(str(streamed), request)
+            stream = EncodeWhileDecoding(str(streamed), request, host_encoder=True)
             for frames in video[None].split(7, dim=2):
                 stream(frames)
             self.assertEqual(stream.finish(), [str(streamed)])
+            self.assertEqual(saved.read_bytes(), streamed.read_bytes())
+
+
+class TestHostEncoderOptIn(CustomTestCase):
+    """Off CUDA, only stages that pass ``host_encoder`` stream (the MiniMax-H3
+    decode stage and DecodingStage); LTX-2's and Cosmos3's stages, which do
+    not, keep the stream CUDA-only."""
+
+    def test_torch_compile_keeps_only_an_opted_in_stream(self):
+        # A request the stages' other checks let stream.
+        request = SimpleNamespace(
+            save_output=True,
+            return_file_paths_only=True,
+            return_raw_frames=False,
+            extra={},
+            data_type=DataType.VIDEO,
+            enable_frame_interpolation=False,
+            enable_upscaling=False,
+            output_file_path=lambda num_outputs, output_idx: "clip.mp4",
+        )
+        # compiles: the platform compiles the VAE decode under the flag (CUDA).
+        for compiles, flag, host_encoder in itertools.product((False, True), repeat=3):
+            args = SimpleNamespace(
+                enable_torch_compile=flag, pipeline_config=PipelineConfig()
+            )
+            expected = not flag or (host_encoder and not compiles)
+            with (
+                self.subTest(compiles=compiles, flag=flag, host_encoder=host_encoder),
+                mock.patch.object(
+                    current_platform, "supports_vae_torch_compile", lambda: compiles
+                ),
+            ):
+                self.assertEqual(
+                    can_encode_while_decoding(
+                        request, args, 1, host_encoder=host_encoder
+                    ),
+                    expected,
+                )
+                self.assertEqual(
+                    streamed_video_output_path(
+                        request, args, 1, host_encoder=host_encoder
+                    ),
+                    "clip.mp4" if expected else None,
+                )
+
+    def test_frames_go_to_the_encoder_of_their_device(self):
+        # CudaVideoEncoder.open returns None off CUDA: the worker saves those.
+        request = SimpleNamespace(
+            fps=FPS, num_frames=30, output_compression=None, x264_preset=None
+        )
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(CudaVideoEncoder, "open", return_value="cuda"),
+            mock.patch.object(HostVideoEncoder, "open", return_value="host"),
+        ):
+            for device in ("cuda", "cpu", "tpu", "npu", "xpu", "musa", "mps"):
+                frames = SimpleNamespace(
+                    shape=(3, 30, 64, 96), device=SimpleNamespace(type=device)
+                )
+                for host_encoder in (False, True):
+                    stream = EncodeWhileDecoding(
+                        str(Path(tmp, "clip.mp4")), request, host_encoder=host_encoder
+                    )
+                    expected = (
+                        "host" if host_encoder and device in ("cpu", "tpu") else "cuda"
+                    )
+                    self.assertEqual(
+                        stream._open(frames), expected, (device, host_encoder)
+                    )
+
+    @torch.no_grad()
+    def test_the_decoding_stage_streams_off_cuda(self):
+        # DecodingStage (Wan2.2) opts in, so its stream also survives
+        # --enable-torch-compile where the platform keeps the VAE decode eager.
+        config = wan._vae_config(wan22=True)
+        server_args = wan._server_args(WanT2V480PConfig(vae_config=config))
+        server_args.enable_torch_compile = True
+        stage = wan._stage(wan._vae(config), server_args)
+        generator = torch.Generator().manual_seed(0)
+        latents = torch.randn(1, wan.Z_DIM, 6, 3, 4, generator=generator)
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(
+                current_platform, "supports_vae_torch_compile", lambda: False
+            ),
+        ):
+            saved, streamed = Path(tmp, "saved.mp4"), Path(tmp, "streamed.mp4")
+            request = wan._video_request(
+                num_frames=21, output_file_path=lambda *_: str(streamed)
+            )
+            stream = stage._encode_while_decoding(request, server_args)
+            self.assertIsInstance(stream, EncodeWhileDecoding)
+            frames = stage.decode(
+                latents, server_args, vae_dtype=torch.float32, on_frames=stream
+            )
+            self.assertEqual(stream.finish(), [str(streamed)])
+            frames = server_args.pipeline_config.post_decoding(frames, server_args)
+            save_outputs(
+                [frames[0]], DataType.VIDEO, wan.FPS, True, lambda _: str(saved)
+            )
             self.assertEqual(saved.read_bytes(), streamed.read_bytes())
 
 

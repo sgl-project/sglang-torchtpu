@@ -811,7 +811,7 @@ class TestStreamGate(CustomTestCase):
                 platform, "supports_vae_torch_compile", lambda c=compiles: c
             ):
                 eligible = encode_while_decoding.can_encode_while_decoding(
-                    batch, server_args, 1
+                    batch, server_args, 1, host_encoder=True
                 )
             self.assertEqual(eligible, not compiles)
 
