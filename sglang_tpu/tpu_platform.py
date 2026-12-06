@@ -7,12 +7,15 @@ on Google Cloud TPUs via the torch_tpu (PyTorch privateuse1) backend.
 
 from __future__ import annotations
 
+import functools
+import importlib.metadata
 import json
 import os
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, Callable, Optional, Type
 
 import torch
+from packaging.version import InvalidVersion, Version
 
 from sglang._lazy_import import LazyImport
 from sglang.srt.arg_groups.resolution_hooks import register_resolution_hook
@@ -69,6 +72,26 @@ def _validate_startup_cleanup_control(server_args, previous):
             "Disable --enable-dp-attention-local-control-broadcast and elastic EP "
             "scaling, which can enable local control automatically."
         )
+
+
+# torch_tpu keeps the async D2H source and destination alive from 5bb2a40b2 and
+# ab218d636 (2026-10-28 02:11 UTC), after the 0.2.1 bump and before the 0.3.0 one;
+# within 0.2.1 only nightlies stamped after the fix qualify, with margin for the stamp.
+_ASYNC_D2H_FIXED_RELEASE = Version("0.3.0.dev0")
+_ASYNC_D2H_FIXED_021_NIGHTLY = Version("0.2.1.dev20261028120000")
+
+
+@functools.cache
+def _torch_tpu_keeps_async_d2h_source() -> bool:
+    try:
+        installed = Version(importlib.metadata.version("torch_tpu"))
+    except (importlib.metadata.PackageNotFoundError, InvalidVersion):
+        return False
+    if installed >= _ASYNC_D2H_FIXED_RELEASE:
+        return True
+    return installed.dev is not None and (
+        _ASYNC_D2H_FIXED_021_NIGHTLY <= installed < Version("0.2.1")
+    )
 
 
 # Default size for libtpu's premapped (pinned, DMA-mapped) host staging pool.
@@ -1795,7 +1818,7 @@ class TpuSRTPlatform(SRTPlatform):
         return False
 
     def supports_async_d2h_without_pinned_memory(self) -> bool:
-        return True
+        return _torch_tpu_keeps_async_d2h_source()
 
     def supports_decode_context_parallel(self) -> bool:
         return True
