@@ -948,7 +948,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
         if not self._megakernel_enabled:
             return
         from sglang_tpu.fp8_lm_head import TpuFp8LmHeadMethod
-        from sglang_tpu.muse_megakernel.ops import MuseMegakernel
+        from sglang_tpu.megakernels.muse_megakernel.ops import MuseMegakernel
 
         self._megakernel = MuseMegakernel.from_model(self)
         # The megakernel path also takes the fp8 weight-only LM head.

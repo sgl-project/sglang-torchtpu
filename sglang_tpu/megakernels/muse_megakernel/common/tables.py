@@ -5,7 +5,7 @@ from typing import Any, NamedTuple
 
 import jax.numpy as jnp
 
-from sglang_tpu.muse_megakernel.common.consts import LANE
+from sglang_tpu.megakernels.muse_megakernel.common.consts import LANE
 
 
 class _AttnGeom(NamedTuple):

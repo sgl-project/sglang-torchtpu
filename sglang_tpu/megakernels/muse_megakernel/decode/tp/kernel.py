@@ -58,33 +58,33 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.envs import envs as tpu_envs
-from sglang_tpu.muse_megakernel.common.coll import (
+from sglang_tpu.megakernels.muse_megakernel.common.coll import (
     Coll,
 )
-from sglang_tpu.muse_megakernel.common.config import (
+from sglang_tpu.megakernels.muse_megakernel.common.config import (
     MKConfig,
 )
-from sglang_tpu.muse_megakernel.common.consts import (
+from sglang_tpu.megakernels.muse_megakernel.common.consts import (
     _COLLECTIVE_ID,
     LANE,
     SMALL,
 )
-from sglang_tpu.muse_megakernel.common.control import (
+from sglang_tpu.megakernels.muse_megakernel.common.control import (
     _dispatch,
     _sel,
 )
-from sglang_tpu.muse_megakernel.common.hooks import (
+from sglang_tpu.megakernels.muse_megakernel.common.hooks import (
     EPHook,
 )
-from sglang_tpu.muse_megakernel.common.numerics import (
+from sglang_tpu.megakernels.muse_megakernel.common.numerics import (
     _rms,
 )
-from sglang_tpu.muse_megakernel.common.packing import (
+from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _pack_bf16x2,
     _unpack_bf16x2,
     y_words,
 )
-from sglang_tpu.muse_megakernel.common.plan import (
+from sglang_tpu.megakernels.muse_megakernel.common.plan import (
     _fold_g,
     dense_tiles,
     expert_units,
@@ -93,10 +93,10 @@ from sglang_tpu.muse_megakernel.common.plan import (
     n_expert_refs,
     route_blocks,
 )
-from sglang_tpu.muse_megakernel.common.route import (
+from sglang_tpu.megakernels.muse_megakernel.common.route import (
     _route_table,
 )
-from sglang_tpu.muse_megakernel.common.scratch import (
+from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
     _TC,
     _TC_VPADS_R,
     _TC_VPADS_S,
@@ -114,23 +114,23 @@ from sglang_tpu.muse_megakernel.common.scratch import (
     _alias_u_xfull,
     scratch_plan,
 )
-from sglang_tpu.muse_megakernel.common.stream import (
+from sglang_tpu.megakernels.muse_megakernel.common.stream import (
     _WeightStream,
 )
-from sglang_tpu.muse_megakernel.common.tables import (
+from sglang_tpu.megakernels.muse_megakernel.common.tables import (
     TABLE_ALIGN,
     _AttnGeom,
     pad_table,
     swa_window_entries,
     table_entries_padded,
 )
-from sglang_tpu.muse_megakernel.common.trace import (
+from sglang_tpu.megakernels.muse_megakernel.common.trace import (
     _scope,
 )
-from sglang_tpu.muse_megakernel.decode.tp import attn as untiled_attn
-from sglang_tpu.muse_megakernel.decode.tp import moe as untiled_moe
-from sglang_tpu.muse_megakernel.decode.tp import tiled_attn, tiled_layer, tiled_moe
-from sglang_tpu.muse_megakernel.decode.tp.ctx import KernelCtx
+from sglang_tpu.megakernels.muse_megakernel.decode.tp import attn as untiled_attn
+from sglang_tpu.megakernels.muse_megakernel.decode.tp import moe as untiled_moe
+from sglang_tpu.megakernels.muse_megakernel.decode.tp import tiled_attn, tiled_layer, tiled_moe
+from sglang_tpu.megakernels.muse_megakernel.decode.tp.ctx import KernelCtx
 
 _PIPE_AG = {"o_ag": 0, "f": 1, "u": 2}
 

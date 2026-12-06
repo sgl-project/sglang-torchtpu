@@ -8,7 +8,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from sglang_tpu.envs import envs as tpu_envs
-from sglang_tpu.muse_megakernel.common.consts import (
+from sglang_tpu.megakernels.muse_megakernel.common.consts import (
     E2M1_MAX,
     FP4_GROUP,
     FP4_PACK,

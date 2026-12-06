@@ -79,7 +79,7 @@ def _prefetch_dense(
     faults over NFS run at ~25 MB/s per reader). Returns GiB read."""
     from concurrent.futures import ThreadPoolExecutor
 
-    from sglang_tpu.k3_megakernel.weights import tensor_ranges
+    from sglang_tpu.megakernels.k3_megakernel.weights import tensor_ranges
 
     jobs = [
         (p, o, min(chunk, off + size - o))
@@ -111,8 +111,8 @@ def _stream_experts_to_device(
     uploaded once (host peak = the rank's whole expert set plus the upload staging copy)."""
     import torch
 
-    from sglang_tpu.k3_megakernel.config import MoeLayout
-    from sglang_tpu.k3_megakernel.weights import stream_expert_layers
+    from sglang_tpu.megakernels.k3_megakernel.config import MoeLayout
+    from sglang_tpu.megakernels.k3_megakernel.weights import stream_expert_layers
 
     layout = MoeLayout(spec.dims, spec.topo, replicas=spec.relax.expert_replicas)
     layers = range(1, spec.num_layers)
@@ -206,8 +206,8 @@ _HBM_MARGIN = 6 << 30
 def _check_hbm(spec, dense_bytes: int, rank: int) -> None:
     """Fail before the (long) expert stream when the kernel weights cannot fit on this core."""
     from sglang.srt.platforms import current_platform
-    from sglang_tpu.k3_megakernel.config import MoeLayout
-    from sglang_tpu.k3_megakernel.weights import _expert_family_shapes
+    from sglang_tpu.megakernels.k3_megakernel.config import MoeLayout
+    from sglang_tpu.megakernels.k3_megakernel.weights import _expert_family_shapes
 
     layout = MoeLayout(spec.dims, spec.topo, replicas=spec.relax.expert_replicas)
     shapes = _expert_family_shapes(layout, 1, spec.num_layers - 1)
@@ -376,7 +376,7 @@ def kernel_options(text: str, *, allowed: frozenset | None = None) -> dict:
     """``"key=value;..."`` -> StackKernel keywords (values as Python literals, else strings)."""
     import ast
 
-    from sglang_tpu.k3_megakernel.kernel.stack import StackKernel
+    from sglang_tpu.megakernels.k3_megakernel.kernel.stack import StackKernel
 
     kw = {}
     for item in filter(None, (x.strip() for x in text.split(";"))):
@@ -428,17 +428,17 @@ class K3MegakernelRuntime:
         dsa_layers: tuple = (),
         capacity: int = 0,
     ):
-        from sglang_tpu.k3_megakernel.config import (
+        from sglang_tpu.megakernels.k3_megakernel.config import (
             K3MK_COLLECTIVE_ID,
             MoeLayout,
             Relax,
             Topology,
         )
-        from sglang_tpu.k3_megakernel.kernel.stack import (
+        from sglang_tpu.megakernels.k3_megakernel.kernel.stack import (
             StackSpec,
             input_names,
         )
-        from sglang_tpu.k3_megakernel.weights import Checkpoint, load_stack
+        from sglang_tpu.megakernels.k3_megakernel.weights import Checkpoint, load_stack
 
         lanes = tp_size // max(nnodes, 1)
         self.topo = Topology(hosts=tp_size // lanes, lanes=lanes)
@@ -531,7 +531,7 @@ class K3MegakernelRuntime:
     def _alloc_own_pools(self) -> None:
         import torch
 
-        from sglang_tpu.k3_megakernel.model_io import page_table, state_shapes
+        from sglang_tpu.megakernels.k3_megakernel.model_io import page_table, state_shapes
 
         shapes = state_shapes(self.variants[0].kernel, self.spec, self.capacity)
         with _eager_now():
@@ -573,7 +573,7 @@ class K3MegakernelRuntime:
         return self._variant_index[key]
 
     def _add_variant(self, kind: str, captures: tuple, rows: int = 0) -> None:
-        from sglang_tpu.k3_megakernel.kernel.stack import StackKernel
+        from sglang_tpu.megakernels.k3_megakernel.kernel.stack import StackKernel
 
         key = (kind, captures, rows)
         if key not in self._variant_index:
@@ -806,7 +806,7 @@ def _check_pools(kernel, shapes: dict) -> None:
     built for (per row / page; the leading slot or page count is free)."""
     import jax.numpy as jnp
 
-    from sglang_tpu.k3_megakernel.kernel.stages.mla import PAGE
+    from sglang_tpu.megakernels.k3_megakernel.kernel.stages.mla import PAGE
 
     kd = kernel.kda
     expect = {
@@ -834,7 +834,7 @@ def _check_pools(kernel, shapes: dict) -> None:
 def _check_expert_block(model_path: str, spec, rank: int) -> None:
     """An EP-local checkpoint (one expert block per host) must hold this rank's kernel host's
     experts: kernel host = tp_rank // lanes = sglang node_rank, so the shard must follow node_rank."""
-    from sglang_tpu.k3_megakernel.model_io import local_expert_block
+    from sglang_tpu.megakernels.k3_megakernel.model_io import local_expert_block
 
     hosts = spec.topo.hosts
     block = local_expert_block(
@@ -901,7 +901,7 @@ def _register_op() -> None:
 def _prefill_kernel(spec, rows: int, opts: dict, mode: str):
     """(kernel, rows per block) for prefill chunks of ``rows`` tokens. ``mode``: "rows" (blocks of
     SGLANG_TPU_K3_MEGAKERNEL_PREFILL_BLOCK tokens through every stage), "loop" (one stack pass per token), "auto" (rows when this kernel has it, else loop)."""
-    from sglang_tpu.k3_megakernel.kernel.stack import StackKernel
+    from sglang_tpu.megakernels.k3_megakernel.kernel.stack import StackKernel
 
     params = inspect.signature(StackKernel.__init__).parameters
     block = _prefill_block()
@@ -964,7 +964,7 @@ def build_runtime(causal_lm, *, owns_weights: bool = True) -> K3MegakernelRuntim
     )
     from sglang.srt.runtime_context import get_model, get_parallel, get_schedule
     from sglang_tpu.envs import envs as tpu_envs
-    from sglang_tpu.k3_megakernel.model_io import dsa_layers
+    from sglang_tpu.megakernels.k3_megakernel.model_io import dsa_layers
 
     model = causal_lm.model
     num_layers = len(model.layers)

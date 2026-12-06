@@ -24,7 +24,7 @@ import msgspec
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from sglang_tpu.k3_megakernel.config import Topology
+from sglang_tpu.megakernels.k3_megakernel.config import Topology
 
 LANE = 128
 _MESH = pl.DeviceIdType.MESH

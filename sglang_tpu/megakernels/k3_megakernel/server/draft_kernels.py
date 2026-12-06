@@ -11,13 +11,13 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from sglang_tpu.k3_megakernel.config import Topology
-from sglang_tpu.k3_megakernel.kernel.collectives import (
+from sglang_tpu.megakernels.k3_megakernel.config import Topology
+from sglang_tpu.megakernels.k3_megakernel.kernel.collectives import (
     AllGather,
     AllGatherSpec,
     entry_barrier,
 )
-from sglang_tpu.k3_megakernel.mesh import AXIS
+from sglang_tpu.megakernels.k3_megakernel.mesh import AXIS
 
 COLLECTIVE_ID = (
     10  # Pallas barrier id of the Markov kernel (draft AllReduce: 9, megakernel: 4)

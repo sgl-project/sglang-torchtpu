@@ -8,8 +8,8 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from sglang_tpu.muse_megakernel.common.consts import FP4_GROUP, FP4_PACK
-from sglang_tpu.muse_megakernel.common.packing import _quant_fp8_rows
+from sglang_tpu.megakernels.muse_megakernel.common.consts import FP4_GROUP, FP4_PACK
+from sglang_tpu.megakernels.muse_megakernel.common.packing import _quant_fp8_rows
 
 
 def _dequant_fp4(words, scale, via_fp8=False):

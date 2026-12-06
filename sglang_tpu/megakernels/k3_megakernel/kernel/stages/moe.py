@@ -21,13 +21,13 @@ import msgspec
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from sglang_tpu.k3_megakernel.config import (
+from sglang_tpu.megakernels.k3_megakernel.config import (
     K3MK_COLLECTIVE_ID,
     MoeLayout,
     Relax,
     Topology,
 )
-from sglang_tpu.k3_megakernel.kernel.collectives import (
+from sglang_tpu.megakernels.k3_megakernel.kernel.collectives import (
     AllGather,
     AllGatherSpec,
     Reduce,
@@ -35,8 +35,8 @@ from sglang_tpu.k3_megakernel.kernel.collectives import (
     ReduceSpec,
     entry_barrier,
 )
-from sglang_tpu.k3_megakernel.kernel.stages.attn_res import lane_sum
-from sglang_tpu.k3_megakernel.kernel.stages.common import (
+from sglang_tpu.megakernels.k3_megakernel.kernel.stages.attn_res import lane_sum
+from sglang_tpu.megakernels.k3_megakernel.kernel.stages.common import (
     bf16,
     bind_stream,
     flat,
@@ -45,7 +45,7 @@ from sglang_tpu.k3_megakernel.kernel.stages.common import (
     stream_scratch,
     unflat,
 )
-from sglang_tpu.k3_megakernel.kernel.stages.expert import (
+from sglang_tpu.megakernels.k3_megakernel.kernel.stages.expert import (
     down_dot,
     down_dot_dequant,
     down_dot_pair,

@@ -16,14 +16,14 @@ import msgspec
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from sglang_tpu.k3_megakernel.config import (
+from sglang_tpu.megakernels.k3_megakernel.config import (
     K3MK_COLLECTIVE_ID,
     Relax,
     Topology,
 )
-from sglang_tpu.k3_megakernel.kernel.collectives import entry_barrier
-from sglang_tpu.k3_megakernel.kernel.stages.attn_res import rmsnorm
-from sglang_tpu.k3_megakernel.kernel.stages.common import (
+from sglang_tpu.megakernels.k3_megakernel.kernel.collectives import entry_barrier
+from sglang_tpu.megakernels.k3_megakernel.kernel.stages.attn_res import rmsnorm
+from sglang_tpu.megakernels.k3_megakernel.kernel.stages.common import (
     DN,
     OutProjSpec,
     bf16,

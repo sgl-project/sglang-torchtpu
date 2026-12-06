@@ -58,8 +58,8 @@ import numpy as np
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 
-from sglang_tpu.k3_megakernel.mesh import AXIS, local_ranks
-from sglang_tpu.k3_megakernel.model_io import put_rows
+from sglang_tpu.megakernels.k3_megakernel.mesh import AXIS, local_ranks
+from sglang_tpu.megakernels.k3_megakernel.model_io import put_rows
 
 CHUNK = 2048  # context rows per attention step (arbitrary; capacity must be a multiple)
 # Up to this capacity the context is attended in one masked shot over all rows instead of a loop of CHUNK-row
@@ -191,8 +191,8 @@ def _pallas_allreduce(rows, world, wire=jnp.bfloat16):
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
 
-    from sglang_tpu.k3_megakernel.config import Topology
-    from sglang_tpu.k3_megakernel.kernel.collectives import (
+    from sglang_tpu.megakernels.k3_megakernel.config import Topology
+    from sglang_tpu.megakernels.k3_megakernel.kernel.collectives import (
         AllReduce,
         AllReduceSpec,
         entry_barrier,
@@ -692,7 +692,7 @@ class DraftModel:
             vs = lm_head.shape[0]
             base = _dot("bh,vh->bv", h, lm_head).astype(jnp.bfloat16)
         if MARKOV_KERNEL and jax.default_backend() != "cpu":
-            from sglang_tpu.k3_megakernel.server.draft_kernels import markov_chain
+            from sglang_tpu.megakernels.k3_megakernel.server.draft_kernels import markov_chain
 
             drafts = markov_chain(
                 base, w["m_w2t"], w["m_w1"], anchor, group=d.world, ndraft=self.ndraft

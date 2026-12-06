@@ -20,7 +20,7 @@ import torch
 from sglang.srt.layers.utils import copy_or_rebind_param
 from sglang_tpu.expert_loading import _wait_for
 from sglang_tpu.fp4_moe import _materialize_packed_fp4, qblock_layout
-from sglang_tpu.muse_megakernel.common.ep_layout import (
+from sglang_tpu.megakernels.muse_megakernel.common.ep_layout import (
     KPERM_BLOCK,
     chunk_cols,
     kperm,

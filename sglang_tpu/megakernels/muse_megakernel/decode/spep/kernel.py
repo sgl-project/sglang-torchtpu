@@ -4,11 +4,11 @@ on 32 whole experts per rank, and the layout of its weights. Two arms (config.ep
 (EPExperts: sequence-parallel, two ragged all-to-alls) and gather (EPGatherExperts: every row
 on every rank, small steps)."""
 
-from sglang_tpu.muse_megakernel.common.config import MKConfig
-from sglang_tpu.muse_megakernel.decode.spep.config import EPArm, ep_arm, ep_mk_config
-from sglang_tpu.muse_megakernel.decode.spep.gather import EPGatherExperts
-from sglang_tpu.muse_megakernel.decode.spep.layer import EPExperts
-from sglang_tpu.muse_megakernel.decode.tp.kernel import megakernel_call
+from sglang_tpu.megakernels.muse_megakernel.common.config import MKConfig
+from sglang_tpu.megakernels.muse_megakernel.decode.spep.config import EPArm, ep_arm, ep_mk_config
+from sglang_tpu.megakernels.muse_megakernel.decode.spep.gather import EPGatherExperts
+from sglang_tpu.megakernels.muse_megakernel.decode.spep.layer import EPExperts
+from sglang_tpu.megakernels.muse_megakernel.decode.tp.kernel import megakernel_call
 
 __all__ = ["EPArm", "ep_arm", "ep_megakernel_call"]
 

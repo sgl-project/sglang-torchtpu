@@ -11,34 +11,34 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.envs import envs as tpu_envs
-from sglang_tpu.muse_megakernel.common.consts import (
+from sglang_tpu.megakernels.muse_megakernel.common.consts import (
     FP4_PACK,
     LANE,
     LOG2E,
     NEG,
 )
-from sglang_tpu.muse_megakernel.common.control import (
+from sglang_tpu.megakernels.muse_megakernel.common.control import (
     _dispatch,
     _in_window,
     _sel,
 )
-from sglang_tpu.muse_megakernel.common.numerics import (
+from sglang_tpu.megakernels.muse_megakernel.common.numerics import (
     _heads_rms,
     _rope_roll,
 )
-from sglang_tpu.muse_megakernel.common.packing import (
+from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _pack_bf16x2,
     _quant_fp8_rows,
 )
-from sglang_tpu.muse_megakernel.common.scratch import (
+from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
     _attn_p_ysend_streams,
     _can_w2_attn_scratch,
     _use_attn_p_fp8,
 )
-from sglang_tpu.muse_megakernel.common.trace import (
+from sglang_tpu.megakernels.muse_megakernel.common.trace import (
     _scope,
 )
-from sglang_tpu.muse_megakernel.decode.tp.ctx import KernelCtx
+from sglang_tpu.megakernels.muse_megakernel.decode.tp.ctx import KernelCtx
 
 
 def attention(k: KernelCtx, l, qkvg_fn, use_rope, is_global, nxt, sm):

@@ -9,10 +9,10 @@ from typing import Any
 
 import jax
 
-from sglang_tpu.muse_megakernel.common.coll import Coll
-from sglang_tpu.muse_megakernel.common.config import MKConfig
-from sglang_tpu.muse_megakernel.common.hooks import EPHook
-from sglang_tpu.muse_megakernel.common.stream import _WeightStream
+from sglang_tpu.megakernels.muse_megakernel.common.coll import Coll
+from sglang_tpu.megakernels.muse_megakernel.common.config import MKConfig
+from sglang_tpu.megakernels.muse_megakernel.common.hooks import EPHook
+from sglang_tpu.megakernels.muse_megakernel.common.stream import _WeightStream
 
 # A Pallas kernel ref (HBM, VMEM, SMEM or semaphore), or a view of one.
 Ref = Any

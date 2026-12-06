@@ -80,7 +80,7 @@ def add_model_args(p: argparse.ArgumentParser) -> None:
 def kernel_kwargs(args, extra: dict | None = None) -> dict:
     """StackKernel keywords from ``--kernel-opt`` (plus ``extra``); a keyword the kernel does not
     take is an error."""
-    from sglang_tpu.k3_megakernel.kernel.stack import StackKernel
+    from sglang_tpu.megakernels.k3_megakernel.kernel.stack import StackKernel
 
     kw = dict(extra or {})
     for item in args.kernel_opt:
@@ -99,9 +99,9 @@ def kernel_kwargs(args, extra: dict | None = None) -> dict:
 
 
 def stack_spec(args, mesh):
-    from sglang_tpu.k3_megakernel import model_io
-    from sglang_tpu.k3_megakernel.config import Relax, Topology
-    from sglang_tpu.k3_megakernel.kernel.stack import StackSpec
+    from sglang_tpu.megakernels.k3_megakernel import model_io
+    from sglang_tpu.megakernels.k3_megakernel.config import Relax, Topology
+    from sglang_tpu.megakernels.k3_megakernel.kernel.stack import StackSpec
 
     world = mesh.devices.size
     hosts, lanes = (
@@ -126,8 +126,8 @@ _BLOCKS_CACHE: dict = {}
 
 def expert_blocks(args, mesh, topo, relax) -> tuple[int, ...]:
     """``MoeLayout.ckpt_blocks`` from ``--expert-blocks`` (see ``add_model_args``); () = identity."""
-    from sglang_tpu.k3_megakernel import model_io
-    from sglang_tpu.k3_megakernel.config import K3Dims
+    from sglang_tpu.megakernels.k3_megakernel import model_io
+    from sglang_tpu.megakernels.k3_megakernel.config import K3Dims
 
     mode = args.expert_blocks or "none"
     if mode == "none":
@@ -142,7 +142,7 @@ def expert_blocks(args, mesh, topo, relax) -> tuple[int, ...]:
         return _BLOCKS_CACHE[key]
     eh = K3Dims().num_experts // topo.hosts
     mine = model_io.local_expert_block(args.ckpt, eh, K3Dims().num_experts)
-    from sglang_tpu.k3_megakernel.mesh import local_ranks
+    from sglang_tpu.megakernels.k3_megakernel.mesh import local_ranks
 
     ranks = local_ranks(mesh)
     host = ranks[0] // topo.lanes
@@ -187,7 +187,7 @@ def expert_load(args) -> str:
 
 def model_tag(ckpt: str) -> str:
     """ "k31" for a K3.1 (DSA) checkpoint, "" for Kimi-K3: keeps the default expert caches apart."""
-    from sglang_tpu.k3_megakernel import model_io
+    from sglang_tpu.megakernels.k3_megakernel import model_io
 
     return "k31" if model_io.text_config(ckpt).get("dsa_config") else ""
 
@@ -207,7 +207,7 @@ def expert_cache_dir(args, world: int, blocks: tuple = ()) -> str:
 def load_weights(args, mesh, experts=None, log_fn=log):
     """``(stack_w, vocab_w, load_s)``; ``experts`` (routed-expert families already on device)
     skips the expert load, so a resident worker can reload only the dense weights."""
-    from sglang_tpu.k3_megakernel import model_io
+    from sglang_tpu.megakernels.k3_megakernel import model_io
 
     spec = stack_spec(args, mesh)
     cache = (

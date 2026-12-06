@@ -8,7 +8,7 @@ import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
-from sglang_tpu.glm_flash_megakernel import ops
+from sglang_tpu.megakernels.glm_flash_megakernel import ops
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -35,7 +35,7 @@ class TestServingGuards(CustomTestCase):
 class TestPoolBookkeeping(CustomTestCase):
     def test_record_bytes_match_the_pool_layout(self):
         """The kernel's record stride is the pool's: a mismatch reads the wrong pooled key."""
-        from sglang_tpu.glm_flash_megakernel import layout as PL
+        from sglang_tpu.megakernels.glm_flash_megakernel import layout as PL
         from sglang_tpu.kv_pool import TpuSplitMLATokenToKVPool
 
         for d in (64, 128, 256):
@@ -48,7 +48,7 @@ class TestPoolBookkeeping(CustomTestCase):
         and stores those and no others."""
         import numpy as np
 
-        from sglang_tpu.glm_flash_megakernel import layout as PL
+        from sglang_tpu.megakernels.glm_flash_megakernel import layout as PL
 
         kp = 4
         for Q in (1, 2, 4):

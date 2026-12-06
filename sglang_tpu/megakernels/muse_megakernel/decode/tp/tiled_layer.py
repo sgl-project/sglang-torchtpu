@@ -10,26 +10,26 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from sglang_tpu.muse_megakernel.common.consts import (
+from sglang_tpu.megakernels.muse_megakernel.common.consts import (
     LANE,
     SMALL,
 )
-from sglang_tpu.muse_megakernel.common.control import for_layer_experts
-from sglang_tpu.muse_megakernel.common.hooks import (
+from sglang_tpu.megakernels.muse_megakernel.common.control import for_layer_experts
+from sglang_tpu.megakernels.muse_megakernel.common.hooks import (
     EPLayerStep,
 )
-from sglang_tpu.muse_megakernel.common.numerics import (
+from sglang_tpu.megakernels.muse_megakernel.common.numerics import (
     _rms,
 )
-from sglang_tpu.muse_megakernel.common.scratch import (
+from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
     _TS_AUX,
     _TS_OUT,
     _TS_ROPE,
 )
-from sglang_tpu.muse_megakernel.common.trace import (
+from sglang_tpu.megakernels.muse_megakernel.common.trace import (
     _scope,
 )
-from sglang_tpu.muse_megakernel.decode.tp.ctx import KernelCtx
+from sglang_tpu.megakernels.muse_megakernel.decode.tp.ctx import KernelCtx
 
 
 def layer_tiled(k: KernelCtx, l, kind, next_layer, prefetched, pend=False):

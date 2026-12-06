@@ -6,22 +6,22 @@ import math
 import jax.numpy as jnp
 from jax.experimental.pallas import tpu as pltpu
 
-from sglang_tpu.muse_megakernel.common.config import MKConfig
-from sglang_tpu.muse_megakernel.common.consts import (
+from sglang_tpu.megakernels.muse_megakernel.common.config import MKConfig
+from sglang_tpu.megakernels.muse_megakernel.common.consts import (
     FP4_GROUP,
     FP4_PACK,
     LANE,
     SMALL_ROWS,
 )
-from sglang_tpu.muse_megakernel.common.hooks import EPHook
-from sglang_tpu.muse_megakernel.common.packing import y_words
-from sglang_tpu.muse_megakernel.common.plan import (
+from sglang_tpu.megakernels.muse_megakernel.common.hooks import EPHook
+from sglang_tpu.megakernels.muse_megakernel.common.packing import y_words
+from sglang_tpu.megakernels.muse_megakernel.common.plan import (
     few_rows,
     owner_window_rows,
     ring_slot_shape,
     route_rows,
 )
-from sglang_tpu.muse_megakernel.common.tables import swa_window_entries
+from sglang_tpu.megakernels.muse_megakernel.common.tables import swa_window_entries
 
 
 # ----------------------------------------------------------------------------- scratch

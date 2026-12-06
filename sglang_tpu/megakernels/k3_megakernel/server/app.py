@@ -9,7 +9,7 @@ the same engine calls. Stop decisions (stop ids, stop strings, max_tokens) are a
 deterministic function of the generated ids, so all processes agree without talking.
 
 Single host:
-  python -m sglang_tpu.k3_megakernel.server.app --port 30000 --decode-steps 64 -- \\
+  python -m sglang_tpu.megakernels.k3_megakernel.server.app --port 30000 --decode-steps 64 -- \\
       --layers 13 --expert-load stream --relax dense_fp8,pair_oproj --kernel-opt wire_relax=bf16_transport
 Multi-host: ``server/run4h.sh`` on every host (adds --coordinator/--num-processes/--process-id).
 Speculative decoding: ``--spec-draft dspark --draft-path <DSpark draft checkpoint>`` (greedy DSpark
@@ -734,7 +734,7 @@ def _anchor_check(engine, max_tokens: int = 1000):
 
     import numpy as np
 
-    from sglang_tpu.k3_megakernel.server.loader import ANCHOR
+    from sglang_tpu.megakernels.k3_megakernel.server.loader import ANCHOR
 
     prompt = list(ANCHOR)
     for mode, fresh in (
@@ -767,8 +767,8 @@ def _anchor_check(engine, max_tokens: int = 1000):
 
 def main(argv=None):
     ns, model_argv = _parse(argv)
-    from sglang_tpu.k3_megakernel import mesh as mesh_mod
-    from sglang_tpu.k3_megakernel.server import loader
+    from sglang_tpu.megakernels.k3_megakernel import mesh as mesh_mod
+    from sglang_tpu.megakernels.k3_megakernel.server import loader
 
     mp = argparse.ArgumentParser(description="model options (after --)")
     loader.add_model_args(mp)
@@ -785,7 +785,7 @@ def main(argv=None):
     import jax
     from transformers import AutoTokenizer
 
-    from sglang_tpu.k3_megakernel.server.engine import Engine
+    from sglang_tpu.megakernels.k3_megakernel.server.engine import Engine
 
     _log(
         f"processes {jax.process_count()} devices {jax.device_count()}; server {vars(ns)}; model args {model_argv}"
@@ -794,7 +794,7 @@ def main(argv=None):
     mesh = mesh_mod.make_mesh()
     draft = None
     if ns.spec_draft == "dspark":
-        from sglang_tpu.k3_megakernel.server.draft import DraftModel
+        from sglang_tpu.megakernels.k3_megakernel.server.draft import DraftModel
 
         tp = min(ns.draft_tp, mesh.devices.size) if ns.draft_tp else None
         draft = DraftModel.load(ns.draft_path, mesh, embed_mode=args.embed, tp=tp)

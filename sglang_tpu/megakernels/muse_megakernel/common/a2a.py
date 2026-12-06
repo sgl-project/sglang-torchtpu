@@ -28,8 +28,8 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from sglang_tpu.muse_megakernel.common.config import MKConfig
-from sglang_tpu.muse_megakernel.common.consts import (
+from sglang_tpu.megakernels.muse_megakernel.common.config import MKConfig
+from sglang_tpu.megakernels.muse_megakernel.common.consts import (
     LANE,
     SP_COMBINE_COLLECTIVE_ID,
     SP_DISPATCH_COLLECTIVE_ID,
@@ -425,7 +425,7 @@ def mk_exchange_counts(c: MKConfig, S: dict, me) -> None:
 def mk_dispatch(c: MKConfig, S: dict, me) -> None:
     """This rank's send segment for each destination d (ep_xs) into d's receive buffer
     (ep_xr) after the sources before this rank."""
-    from sglang_tpu.muse_megakernel.decode.spep.route import T_DST, T_SEND, seg_dmas
+    from sglang_tpu.megakernels.muse_megakernel.decode.spep.route import T_DST, T_SEND, seg_dmas
 
     tab = S["ep_tab_s"]
     recv, sent = S["ep_a2a_sems"].at[0], S["ep_a2a_sems"].at[1]
@@ -441,7 +441,7 @@ def mk_dispatch(c: MKConfig, S: dict, me) -> None:
 
 def mk_wait_dispatch(c: MKConfig, S: dict, me) -> None:
     """Waits for every source's segment into ep_xr and this rank's sends out of ep_xs."""
-    from sglang_tpu.muse_megakernel.decode.spep.route import T_DMAS, seg_dmas
+    from sglang_tpu.megakernels.muse_megakernel.decode.spep.route import T_DMAS, seg_dmas
 
     tab = S["ep_tab_s"]
     wait_chunks(S["ep_xr"], S["ep_a2a_sems"].at[0], tab[T_DMAS, 0])
@@ -453,7 +453,7 @@ def mk_wait_dispatch(c: MKConfig, S: dict, me) -> None:
 def mk_wait_give_back(c: MKConfig, S: dict, me) -> None:
     """Waits for the y rows of this rank's slots on other ranks into ep_yb (the expert loop
     returns each item's rows to their sources, own ones locally)."""
-    from sglang_tpu.muse_megakernel.decode.spep.route import T_N
+    from sglang_tpu.megakernels.muse_megakernel.decode.spep.route import T_N
 
     tab = S["ep_tab_s"]
     n = sum(tab[T_N + me, d] for d in range(c.tp)) - tab[T_N + me, me]

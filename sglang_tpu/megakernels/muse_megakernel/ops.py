@@ -31,42 +31,42 @@ from sglang_tpu.kv_pool import (
     TpuSeqAlongLaneKVPool,
     kv_pack_heads,
 )
-from sglang_tpu.muse_megakernel.common import trace as mk_trace
-from sglang_tpu.muse_megakernel.common.config import (
+from sglang_tpu.megakernels.muse_megakernel.common import trace as mk_trace
+from sglang_tpu.megakernels.muse_megakernel.common.config import (
     PREFILL_TP,
     ROW_ALIGN,
     MKConfig,
     PFConfig,
 )
-from sglang_tpu.muse_megakernel.common.consts import (
+from sglang_tpu.megakernels.muse_megakernel.common.consts import (
     LANE,
     NEG,
     SMALL,
     SMALL_ROWS,
     UNSHIFTED_MAX,
 )
-from sglang_tpu.muse_megakernel.common.ep_layout import KPERM_BLOCK, kperm
-from sglang_tpu.muse_megakernel.common.ep_weights import (
+from sglang_tpu.megakernels.muse_megakernel.common.ep_layout import KPERM_BLOCK, kperm
+from sglang_tpu.megakernels.muse_megakernel.common.ep_weights import (
     convert_experts_to_ep,
     ep_expert_refs,
 )
-from sglang_tpu.muse_megakernel.common.expert_requant import requant_tpu_nvfp4_experts
-from sglang_tpu.muse_megakernel.common.moe_mode import MoeMode, resolve_moe_mode
-from sglang_tpu.muse_megakernel.common.plan import (
+from sglang_tpu.megakernels.muse_megakernel.common.expert_requant import requant_tpu_nvfp4_experts
+from sglang_tpu.megakernels.muse_megakernel.common.moe_mode import MoeMode, resolve_moe_mode
+from sglang_tpu.megakernels.muse_megakernel.common.plan import (
     expert_units,
     fit_ring_slots,
     fold_fits,
     n_expert_refs,
 )
-from sglang_tpu.muse_megakernel.common.scratch import WEIGHT_NAMES, scratch_vmem_bytes
-from sglang_tpu.muse_megakernel.decode.spep.kernel import (
+from sglang_tpu.megakernels.muse_megakernel.common.scratch import WEIGHT_NAMES, scratch_vmem_bytes
+from sglang_tpu.megakernels.muse_megakernel.decode.spep.kernel import (
     EPArm,
     ep_arm,
     ep_megakernel_call,
 )
-from sglang_tpu.muse_megakernel.decode.tp import kernel as K
-from sglang_tpu.muse_megakernel.prefill import spep as PF_SP
-from sglang_tpu.muse_megakernel.prefill import tp as PF
+from sglang_tpu.megakernels.muse_megakernel.decode.tp import kernel as K
+from sglang_tpu.megakernels.muse_megakernel.prefill import spep as PF_SP
+from sglang_tpu.megakernels.muse_megakernel.prefill import tp as PF
 from sglang_tpu.unified_kv_pool import TpuUnifiedSWAKVPool
 
 logger = logging.getLogger(__name__)

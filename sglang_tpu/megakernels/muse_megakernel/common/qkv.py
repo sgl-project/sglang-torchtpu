@@ -4,9 +4,9 @@ and rope, split into (q, kv, gate) rows."""
 
 import jax.numpy as jnp
 
-from sglang_tpu.muse_megakernel.common.config import PFConfig
-from sglang_tpu.muse_megakernel.common.consts import small_row
-from sglang_tpu.muse_megakernel.common.numerics import (
+from sglang_tpu.megakernels.muse_megakernel.common.config import PFConfig
+from sglang_tpu.megakernels.muse_megakernel.common.consts import small_row
+from sglang_tpu.megakernels.muse_megakernel.common.numerics import (
     _heads_rms,
     _rms,
     _rope_roll,

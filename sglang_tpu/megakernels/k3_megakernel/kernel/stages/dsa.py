@@ -42,7 +42,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from sglang_tpu.k3_megakernel.kernel.stages.common import bf16, tree_when
+from sglang_tpu.megakernels.k3_megakernel.kernel.stages.common import bf16, tree_when
 
 PAGE = 128
 TOKENS_PER_ROW = 4
@@ -279,7 +279,7 @@ class DsaStage:
     early = True
 
     def begin(self, dsa, *, which, pages_ref, kv0):
-        from sglang_tpu.k3_megakernel.kernel.stages.common import bind_stream
+        from sglang_tpu.megakernels.k3_megakernel.kernel.stages.common import bind_stream
 
         mk = self._mk
         run = self.bind(mk["refs"], dsa.idx_caches, which, pages_ref)

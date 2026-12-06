@@ -12,21 +12,21 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from sglang_tpu.muse_megakernel.common.coll import (
+from sglang_tpu.megakernels.muse_megakernel.common.coll import (
     GridColl,
     ag_kinds,
     gathered,
     run_pipeline,
     to_fp8,
 )
-from sglang_tpu.muse_megakernel.common.config import PFConfig
-from sglang_tpu.muse_megakernel.common.consts import (
+from sglang_tpu.megakernels.muse_megakernel.common.config import PFConfig
+from sglang_tpu.megakernels.muse_megakernel.common.consts import (
     LANE,
     PREFILL_POST_MOE_COLLECTIVE_ID,
     small_row,
 )
-from sglang_tpu.muse_megakernel.common.numerics import _rms
-from sglang_tpu.muse_megakernel.common.qkv import attention_inputs
+from sglang_tpu.megakernels.muse_megakernel.common.numerics import _rms
+from sglang_tpu.megakernels.muse_megakernel.common.qkv import attention_inputs
 
 # Pad slots, checked against the peers' wait chains of the two-phase all-gathers.
 _SLOTS = 5

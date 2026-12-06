@@ -30,15 +30,15 @@ import numpy as np
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from sglang_tpu.k3_megakernel.config import (
+from sglang_tpu.megakernels.k3_megakernel.config import (
     K3MK_COLLECTIVE_ID,
     K3Dims,
     MoeLayout,
     Relax,
     Topology,
 )
-from sglang_tpu.k3_megakernel.kernel import collectives
-from sglang_tpu.k3_megakernel.kernel.collectives import (
+from sglang_tpu.megakernels.k3_megakernel.kernel import collectives
+from sglang_tpu.megakernels.k3_megakernel.kernel.collectives import (
     AllGather,
     AllGatherSpec,
     AllReduce,
@@ -46,8 +46,8 @@ from sglang_tpu.k3_megakernel.kernel.collectives import (
     RowScatterSpec,
     entry_barrier,
 )
-from sglang_tpu.k3_megakernel.kernel.stages.arena import Arena, storage_bytes
-from sglang_tpu.k3_megakernel.kernel.stages.attn_res import (
+from sglang_tpu.megakernels.k3_megakernel.kernel.stages.arena import Arena, storage_bytes
+from sglang_tpu.megakernels.k3_megakernel.kernel.stages.attn_res import (
     MixOpts,
     aggregate_packed,
     aggregate_rows,
@@ -56,7 +56,7 @@ from sglang_tpu.k3_megakernel.kernel.stages.attn_res import (
     rmsnorm,
     row_scores,
 )
-from sglang_tpu.k3_megakernel.kernel.stages.common import (
+from sglang_tpu.megakernels.k3_megakernel.kernel.stages.common import (
     AllReduceProjection,
     StreamPool,
     flat_rows,
@@ -65,14 +65,14 @@ from sglang_tpu.k3_megakernel.kernel.stages.common import (
     trace_phases,
     tree_when,
 )
-from sglang_tpu.k3_megakernel.kernel.stages.dense_mlp import DenseMlpStage
-from sglang_tpu.k3_megakernel.kernel.stages.head import (
+from sglang_tpu.megakernels.k3_megakernel.kernel.stages.dense_mlp import DenseMlpStage
+from sglang_tpu.megakernels.k3_megakernel.kernel.stages.head import (
     GreedyHead,
     HeadSpec,
     head_chunk,
 )
-from sglang_tpu.k3_megakernel.kernel.stages.kda import HEAD_DIM, KdaStage
-from sglang_tpu.k3_megakernel.kernel.stages.mla import (
+from sglang_tpu.megakernels.k3_megakernel.kernel.stages.kda import HEAD_DIM, KdaStage
+from sglang_tpu.megakernels.k3_megakernel.kernel.stages.mla import (
     PAGE,
     ROW,
     DsaRefs,
@@ -80,8 +80,8 @@ from sglang_tpu.k3_megakernel.kernel.stages.mla import (
     SplitW1Projection,
     W1Split,
 )
-from sglang_tpu.k3_megakernel.kernel.stages.moe import _RING, MoeStage
-from sglang_tpu.k3_megakernel.weights import DENSE_FP8_FAMILIES
+from sglang_tpu.megakernels.k3_megakernel.kernel.stages.moe import _RING, MoeStage
+from sglang_tpu.megakernels.k3_megakernel.weights import DENSE_FP8_FAMILIES
 
 BANK_ROWS = 8
 NORMS = (
@@ -712,7 +712,7 @@ class StackKernel:
         if spec.dsa_layers:
             self.mla.score_f32 = True if mla_score_f32 is None else mla_score_f32
             if dsa_select:
-                from sglang_tpu.k3_megakernel.kernel.stages.dsa import DsaStage
+                from sglang_tpu.megakernels.k3_megakernel.kernel.stages.dsa import DsaStage
 
                 self.dsa = DsaStage(
                     rows=self.R,

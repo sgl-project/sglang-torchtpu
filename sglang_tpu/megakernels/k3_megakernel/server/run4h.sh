@@ -6,7 +6,7 @@
 set -u
 TAG=${1:?usage: run4h.sh <tag> [server args] [-- anchor args]}; shift
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-TREE=${TREE:-$(cd "$HERE/../../.." && pwd)}
+TREE=${TREE:-$(cd "$HERE/../../../.." && pwd)}
 OUT_ROOT=${OUT_ROOT:-$TREE/out/k3mk_server}
 : "${TPU_WORKER_ID:?TPU_WORKER_ID is not set (not a TPU worker?)}"
 : "${TPU_WORKER_HOSTNAMES:?TPU_WORKER_HOSTNAMES is not set}"
@@ -25,6 +25,6 @@ cd "$TREE" || exit 1
 APP=(); REST=(); seen=0
 for a in "$@"; do if [ $seen = 0 ] && [ "$a" = "--" ]; then seen=1; elif [ $seen = 0 ]; then APP+=("$a"); else REST+=("$a"); fi; done
 echo "run4h: host $H/$NPROC tag $TAG tree $TREE ($(git -C "$TREE" rev-parse --short HEAD)) coordinator $COORD args $*" > "$LOG"
-setsid nohup ${PY:-python3} -m sglang_tpu.k3_megakernel.server.app "${APP[@]}" -- \
+setsid nohup ${PY:-python3} -m sglang_tpu.megakernels.k3_megakernel.server.app "${APP[@]}" -- \
   --coordinator "$COORD" --num-processes "$NPROC" --process-id "$H" "${REST[@]}" >> "$LOG" 2>&1 < /dev/null &
 echo "host$H started $TAG (pid $!), log $LOG"

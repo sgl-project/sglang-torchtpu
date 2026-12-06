@@ -10,18 +10,18 @@ in sglang (``bf16(down + P2)``).
 import jax
 import jax.numpy as jnp
 
-from sglang_tpu.k3_megakernel.config import (
+from sglang_tpu.megakernels.k3_megakernel.config import (
     K3MK_COLLECTIVE_ID,
     K3Dims,
     Relax,
     Topology,
 )
-from sglang_tpu.k3_megakernel.kernel.collectives import (
+from sglang_tpu.megakernels.k3_megakernel.kernel.collectives import (
     AllReduce,
     AllReduceSpec,
     entry_barrier,
 )
-from sglang_tpu.k3_megakernel.kernel.stages.common import (
+from sglang_tpu.megakernels.k3_megakernel.kernel.stages.common import (
     bf16,
     bind_stream,
     build_sharded,
@@ -30,7 +30,7 @@ from sglang_tpu.k3_megakernel.kernel.stages.common import (
     stream_scratch,
     unflat,
 )
-from sglang_tpu.k3_megakernel.kernel.stages.expert import situ_and_mul
+from sglang_tpu.megakernels.k3_megakernel.kernel.stages.expert import situ_and_mul
 
 
 def dense_channels(dims: K3Dims, topo: Topology, inter: int = 33792) -> int:

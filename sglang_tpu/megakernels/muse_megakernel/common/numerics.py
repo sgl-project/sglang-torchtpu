@@ -6,7 +6,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from sglang_tpu.muse_megakernel.common.consts import LANE
+from sglang_tpu.megakernels.muse_megakernel.common.consts import LANE
 
 
 # ----------------------------------------------------------------------------- small helpers

@@ -12,11 +12,11 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.envs import envs as tpu_envs
-from sglang_tpu.muse_megakernel.common.a2a import SEG
-from sglang_tpu.muse_megakernel.common.config import MKConfig
-from sglang_tpu.muse_megakernel.common.consts import LANE
-from sglang_tpu.muse_megakernel.common.plan import fit_ring_slots
-from sglang_tpu.muse_megakernel.decode.spep.experts import (
+from sglang_tpu.megakernels.muse_megakernel.common.a2a import SEG
+from sglang_tpu.megakernels.muse_megakernel.common.config import MKConfig
+from sglang_tpu.megakernels.muse_megakernel.common.consts import LANE
+from sglang_tpu.megakernels.muse_megakernel.common.plan import fit_ring_slots
+from sglang_tpu.megakernels.muse_megakernel.decode.spep.experts import (
     BD_KC,
     item_sizes,
     scale_group,

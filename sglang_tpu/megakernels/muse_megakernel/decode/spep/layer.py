@@ -20,20 +20,20 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.envs import envs as tpu_envs
-from sglang_tpu.muse_megakernel.common import a2a
-from sglang_tpu.muse_megakernel.common.config import MKConfig
-from sglang_tpu.muse_megakernel.common.consts import (
+from sglang_tpu.megakernels.muse_megakernel.common import a2a
+from sglang_tpu.megakernels.muse_megakernel.common.config import MKConfig
+from sglang_tpu.megakernels.muse_megakernel.common.consts import (
     FP4_GROUP,
     FP4_PACK,
     SMALL,
     small_row,
 )
-from sglang_tpu.muse_megakernel.common.ep_layout import qblock
-from sglang_tpu.muse_megakernel.common.hooks import EPLayerStep, EPOProjStep
-from sglang_tpu.muse_megakernel.common.numerics import _rms
-from sglang_tpu.muse_megakernel.common.packing import _pack_bf16x2, _unpack_bf16x2
-from sglang_tpu.muse_megakernel.decode.spep import attn, route
-from sglang_tpu.muse_megakernel.decode.spep.config import (
+from sglang_tpu.megakernels.muse_megakernel.common.ep_layout import qblock
+from sglang_tpu.megakernels.muse_megakernel.common.hooks import EPLayerStep, EPOProjStep
+from sglang_tpu.megakernels.muse_megakernel.common.numerics import _rms
+from sglang_tpu.megakernels.muse_megakernel.common.packing import _pack_bf16x2, _unpack_bf16x2
+from sglang_tpu.megakernels.muse_megakernel.decode.spep import attn, route
+from sglang_tpu.megakernels.muse_megakernel.decode.spep.config import (
     DN_TN,
     TP_SCRATCH_UNUSED,
     EPPlan,
@@ -42,8 +42,8 @@ from sglang_tpu.muse_megakernel.decode.spep.config import (
     ep_plan,
     ep_scratch,
 )
-from sglang_tpu.muse_megakernel.decode.spep.dense import stream_matmul, stream_prefetch
-from sglang_tpu.muse_megakernel.decode.spep.experts import (
+from sglang_tpu.megakernels.muse_megakernel.decode.spep.dense import stream_matmul, stream_prefetch
+from sglang_tpu.megakernels.muse_megakernel.decode.spep.experts import (
     ChunkRefs,
     arm_index,
     chunk_arms,

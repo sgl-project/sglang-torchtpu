@@ -13,7 +13,7 @@ import struct
 import ml_dtypes
 import numpy as np
 
-from sglang_tpu.k3_megakernel.config import MoeLayout
+from sglang_tpu.megakernels.k3_megakernel.config import MoeLayout
 
 _ST_DTYPES = {
     "BF16": ml_dtypes.bfloat16,
@@ -372,7 +372,7 @@ def load_mla_layer(
     idx_qb: [1536, 512] = wq_b rows of index heads 4*lane .. 4*lane + 3 (lane = r % lanes), transposed
     idx_knorm_w / idx_knorm_b: f32 [1, 128] (key LayerNorm)
     """
-    from sglang_tpu.k3_megakernel.kernel.stages.mla import (
+    from sglang_tpu.megakernels.k3_megakernel.kernel.stages.mla import (
         IDX_DIM,
         IDX_HEADS,
         IDX_K,
@@ -491,8 +491,8 @@ def load_stack(
     x0 / states. ``experts_by_layer[layer]`` limits the routed experts loaded (tests);
     ``expert_cache`` (a directory) builds / reuses memmapped full expert families;
     ``routed_experts=False`` leaves the four expert families out (see ``stream_expert_layers``)."""
-    from sglang_tpu.k3_megakernel.kernel.stack import NORMS, pack_inputs
-    from sglang_tpu.k3_megakernel.kernel.stages.dense_mlp import dense_channels
+    from sglang_tpu.megakernels.k3_megakernel.kernel.stack import NORMS, pack_inputs
+    from sglang_tpu.megakernels.k3_megakernel.kernel.stages.dense_mlp import dense_channels
 
     d, topo = spec.dims, spec.topo
     layout = MoeLayout(

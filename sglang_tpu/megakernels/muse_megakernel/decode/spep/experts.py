@@ -13,17 +13,17 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.envs import envs as tpu_envs
-from sglang_tpu.muse_megakernel.common.consts import (
+from sglang_tpu.megakernels.muse_megakernel.common.consts import (
     FP4_GROUP,
     FP4_PACK,
 )
-from sglang_tpu.muse_megakernel.common.dots import (
+from sglang_tpu.megakernels.muse_megakernel.common.dots import (
     QBLOCK_TN,
     _fp4_blockdiag_dot,
     _fp8_dot,
     qblock_dot,
 )
-from sglang_tpu.muse_megakernel.common.ep_layout import KPERM_BLOCK, qblock
+from sglang_tpu.megakernels.muse_megakernel.common.ep_layout import KPERM_BLOCK, qblock
 
 BD_KC = KPERM_BLOCK
 BD_N_TILE = 256  # [128, 256] f32 accumulators: 32 vregs

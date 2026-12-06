@@ -9,7 +9,7 @@ from typing import Any, NamedTuple, Protocol
 
 import jax
 
-from sglang_tpu.muse_megakernel.common.config import MKConfig
+from sglang_tpu.megakernels.muse_megakernel.common.config import MKConfig
 
 
 class EPLayerStep(NamedTuple):

@@ -10,50 +10,50 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from sglang_tpu.muse_megakernel.common.consts import (
+from sglang_tpu.megakernels.muse_megakernel.common.consts import (
     FP4_GROUP,
     FP4_PACK,
     LANE,
     SMALL,
 )
-from sglang_tpu.muse_megakernel.common.control import (
+from sglang_tpu.megakernels.muse_megakernel.common.control import (
     _select,
     for_layer_experts,
 )
-from sglang_tpu.muse_megakernel.common.dots import (
+from sglang_tpu.megakernels.muse_megakernel.common.dots import (
     _fp4_blockdiag_dot,
     _fp4_dot,
     _fp4_qblock_ffn,
     _fp8_dot,
 )
-from sglang_tpu.muse_megakernel.common.numerics import (
+from sglang_tpu.megakernels.muse_megakernel.common.numerics import (
     _rms,
     _topk_iter,
     _topk_xpose,
 )
-from sglang_tpu.muse_megakernel.common.packing import (
+from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _pack_bf16x2,
     _pack_y,
     _scale_fp8_range,
     _unpack_bf16x2,
     _unpack_y,
 )
-from sglang_tpu.muse_megakernel.common.plan import (
+from sglang_tpu.megakernels.muse_megakernel.common.plan import (
     _fold_g,
     compact_buckets,
     expert_units,
     owner_window_rows,
 )
-from sglang_tpu.muse_megakernel.common.scratch import (
+from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
     _TC,
     _TS_LOCAL,
     Y_XFULL_ROW0,
     yrow_ring,
 )
-from sglang_tpu.muse_megakernel.common.trace import (
+from sglang_tpu.megakernels.muse_megakernel.common.trace import (
     _scope,
 )
-from sglang_tpu.muse_megakernel.decode.tp.ctx import KernelCtx
+from sglang_tpu.megakernels.muse_megakernel.decode.tp.ctx import KernelCtx
 
 
 def expert_io_tiled(k: KernelCtx, l, kind, n_u):

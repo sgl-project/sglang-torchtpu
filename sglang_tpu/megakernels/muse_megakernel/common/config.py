@@ -7,19 +7,19 @@ import math
 import jax.numpy as jnp
 import msgspec
 
-from sglang_tpu.muse_megakernel.common.consts import (
+from sglang_tpu.megakernels.muse_megakernel.common.consts import (
     FP4_PACK,
     LANE,
     QBLOCK_SIZES,
     UNSHIFTED_MAX,
 )
-from sglang_tpu.muse_megakernel.common.plan import (
+from sglang_tpu.megakernels.muse_megakernel.common.plan import (
     dense_tiles,
     fold_fits,
     fold_groups,
     owner_window_rows,
 )
-from sglang_tpu.muse_megakernel.common.tables import (
+from sglang_tpu.megakernels.muse_megakernel.common.tables import (
     swa_window_entries,
     table_entries_padded,
 )

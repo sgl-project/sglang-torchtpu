@@ -22,7 +22,7 @@ class KernelLayout:
 
     def small_rows(self) -> int:
         """Height of the per-layer bf16 slab, in rows of hidden_size values."""
-        from sglang_tpu.glm_flash_megakernel.build import slab_plan
+        from sglang_tpu.megakernels.glm_flash_megakernel.build import slab_plan
 
         return slab_plan(self.spec, self.spec.hidden_size)["_rows"][0]
 

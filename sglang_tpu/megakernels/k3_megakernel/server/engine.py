@@ -46,15 +46,15 @@ import numpy as np
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 
-from sglang_tpu.k3_megakernel import model_io
-from sglang_tpu.k3_megakernel.kernel.stack import (
+from sglang_tpu.megakernels.k3_megakernel import model_io
+from sglang_tpu.megakernels.k3_megakernel.kernel.stack import (
     TOKEN_META,
     StackKernel,
     state_inputs,
 )
-from sglang_tpu.k3_megakernel.mesh import AXIS
-from sglang_tpu.k3_megakernel.model_io import greedy as _greedy
-from sglang_tpu.k3_megakernel.server import loader
+from sglang_tpu.megakernels.k3_megakernel.mesh import AXIS
+from sglang_tpu.megakernels.k3_megakernel.model_io import greedy as _greedy
+from sglang_tpu.megakernels.k3_megakernel.server import loader
 
 BLOCK = 8  # rows per prefill block
 VROWS = 8  # verify rows: anchor + NDRAFT drafts
@@ -134,7 +134,7 @@ class Engine:
         self.K, self.capacity, self.lookahead = decode_steps, capacity, lookahead
         self.spec = loader.stack_spec(args, mesh)
         kw = loader.kernel_kwargs(args)
-        from sglang_tpu.k3_megakernel.ops import SERVING_KERNEL_OPTIONS
+        from sglang_tpu.megakernels.k3_megakernel.ops import SERVING_KERNEL_OPTIONS
 
         refused = sorted(set(kw) - SERVING_KERNEL_OPTIONS - {"fused_head"})
         if refused:

@@ -10,8 +10,8 @@ import msgspec
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from sglang_tpu.k3_megakernel.config import Relax, Topology
-from sglang_tpu.k3_megakernel.kernel.collectives import (
+from sglang_tpu.megakernels.k3_megakernel.config import Relax, Topology
+from sglang_tpu.megakernels.k3_megakernel.kernel.collectives import (
     AllReduce,
     AllReduceSpec,
     PairExchange,

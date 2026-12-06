@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import torch
 
-from sglang_tpu.glm_flash_megakernel.kernel import decode as D
+from sglang_tpu.megakernels.glm_flash_megakernel.kernel import decode as D
 
 _F8 = torch.float8_e4m3fn
 

@@ -13,9 +13,9 @@ import numpy as np
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 
-from sglang_tpu.k3_megakernel.kernel.stages.mla import BLOCK_PAGES, PAGE
-from sglang_tpu.k3_megakernel.mesh import AXIS, local_ranks
-from sglang_tpu.k3_megakernel.weights import (
+from sglang_tpu.megakernels.k3_megakernel.kernel.stages.mla import BLOCK_PAGES, PAGE
+from sglang_tpu.megakernels.k3_megakernel.mesh import AXIS, local_ranks
+from sglang_tpu.megakernels.k3_megakernel.weights import (
     Checkpoint,
     load_stack,
     stream_expert_layers,
@@ -208,7 +208,7 @@ def stream_experts(mesh, spec, ckpt_path: str, log, procs: int) -> dict:
     shards are dropped from the page cache (host memory budget: cache + /dev/shm + processes)."""
     from jax.sharding import SingleDeviceSharding
 
-    from sglang_tpu.k3_megakernel.config import MoeLayout
+    from sglang_tpu.megakernels.k3_megakernel.config import MoeLayout
 
     devs = list(mesh.devices.flat)
     layers = range(1, spec.num_layers)
@@ -341,7 +341,7 @@ def page_table(capacity: int) -> np.ndarray:
 def state_shapes(kernel, spec, capacity: int, kda_rows: int = 1) -> dict:
     """Per-rank (shape, dtype) of every state input: one request slot (``kda_rows`` KDA rows: the
     verify checkpoints), ``capacity`` tokens of MLA pages."""
-    from sglang_tpu.k3_megakernel.kernel.stack import state_inputs
+    from sglang_tpu.megakernels.k3_megakernel.kernel.stack import state_inputs
 
     kd = kernel.kda
     shapes = {}

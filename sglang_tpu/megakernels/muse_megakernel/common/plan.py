@@ -5,7 +5,7 @@ import functools
 
 import jax.numpy as jnp
 
-from sglang_tpu.muse_megakernel.common.consts import LANE
+from sglang_tpu.megakernels.muse_megakernel.common.consts import LANE
 
 
 @functools.lru_cache(maxsize=None)

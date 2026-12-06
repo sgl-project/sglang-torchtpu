@@ -4,8 +4,8 @@
 import jax
 import jax.numpy as jnp
 
-from sglang_tpu.muse_megakernel.common.config import MKConfig
-from sglang_tpu.muse_megakernel.common.consts import LANE
+from sglang_tpu.megakernels.muse_megakernel.common.config import MKConfig
+from sglang_tpu.megakernels.muse_megakernel.common.consts import LANE
 
 
 def _bf16_bits(x):
