@@ -4942,20 +4942,21 @@ def _use_tp16_parallel_xyz_ag(
     is_3d_out: bool,
     r_pair: int,
     half_h: int,
+    is_packed_i32_3d: bool = False,
 ) -> bool:
     """Return True when 3-slab parallel XYZ doubling beats 7-peer AG on TP=16 silicon.
 
-    Verified bit-exact on 2x2x2 TPU7x across 2D ``[B, H]`` all-gathers with
-    ``r_pair * half_h >= 65536`` (``B=128 H=8192``, ``B=256 H>=4096``, ``B=384``);
-    smaller 2D payloads (``<= 32768``) and 3D ``out_expert_3d_ref`` stay on 7-peer.
+    Verified bit-exact on 2x2x2 TPU7x across 2D ``[B, H]`` all-gathers and 3D packed
+    ``int32`` FP8 ``[B, H//512, 128]`` all-gathers with ``r_pair * half_h >= 65536``.
     """
     return (
         world_size == 16
-        and not is_3d_out
+        and ((not is_3d_out) or is_packed_i32_3d)
         and r_pair >= 16
         and r_pair % 16 == 0
         and half_h >= 384
         and (half_h % 128 == 0)
+        and ((not is_packed_i32_3d) or (half_h >= 1536 and half_h % 512 == 0))
         and (r_pair * half_h) >= 65536
     )
 
@@ -4967,23 +4968,25 @@ def _use_tp8_parallel_xy_ag(
     r_pair: int,
     half_h: int,
     n_ici_sems: int = 5,
+    is_packed_i32_3d: bool = False,
 ) -> bool:
     """Return True when in-place 2-slab parallel XY doubling beats 3-peer AG on TP=8 silicon.
 
     Verified bit-exact on 2x2x1 TPU7x for ``B >= 128, H >= 8192`` (``r_pair >= 32,
     half_h >= 4096``: ``-3.74 us/L`` on ``B=128`` ``Step (c)``, ``-2.47..-2.60 us/L``
-    on ``B=128/256`` ``ChipB2_epi``, ``-3.22 us`` on ``L61_Final B=256``). Smaller
-    ``B <= 64`` (`r_pair=16`) or ``half_h < 4096`` stay on 3-peer 1-shot.
-    Requires ``>= 5`` ICI send/recv semaphores (Hop 1-2 disjoint + 2nd X-slab chunk).
+    on ``B=128/256`` ``ChipB2_epi``, ``-3.22 us`` on ``L61_Final B=256``) and 3D packed
+    ``int32`` FP8 ``[B, H//512, 128]``. Smaller ``B <= 64`` (`r_pair=16`) or
+    ``half_h < 4096`` stay on 3-peer 1-shot. Requires ``>= 5`` ICI send/recv semaphores.
     """
     return (
         world_size == 8
-        and not is_3d_out
+        and ((not is_3d_out) or is_packed_i32_3d)
         and n_ici_sems >= 5
         and r_pair >= 32
         and (r_pair % 16 == 0)
         and half_h >= 4096
         and (half_h % 128 == 0)
+        and ((not is_packed_i32_3d) or (half_h % 512 == 0))
     )
 
 
@@ -5027,94 +5030,122 @@ def _tp16_parallel_xyz_ag(
     peer_x = me ^ jnp.int32(2)
     peer_y = me ^ jnp.int32(4)
     peer_z = me ^ jnp.int32(8)
-    _ag_ral = 32 if out_full_ref.dtype == jnp.float8_e4m3fn else 16
+    is_packed_i32_3d = len(out_full_ref.shape) == 3 and out_full_ref.dtype == jnp.int32
+    _ag_ral = 8 if is_packed_i32_3d else (32 if out_full_ref.dtype == jnp.float8_e4m3fn else 16)
     other_c0 = pl.multiple_of(other_side * half_h, 128)
     chip_r0 = pl.multiple_of(chip * r_pair, _ag_ral)
 
-    n_tiles = half_h // 128
-    t_z = n_tiles // 3
-    t_y = n_tiles // 3
-    t_x = n_tiles - t_z - t_y
-    w_z, w_y, w_x = t_z * 128, t_y * 128, t_x * 128
-    off_y_c = w_z
-    off_x_c = w_z + w_y
-
+    bm = _pick_strip(r_pair, 32)
     # Cyclic axis schedules: z-slab X->Y->Z (in-place), y-slab Y->Z->X, x-slab Z->X->Y.
     q_y = (cx << jnp.int32(2)) | (cz << jnp.int32(1)) | cy
     q_x = (cy << jnp.int32(2)) | (cx << jnp.int32(1)) | cz
     qy_r0 = pl.multiple_of(q_y * r_pair, _ag_ral)
     qx_r0 = pl.multiple_of(q_x * r_pair, _ag_ral)
 
-    slab_z = out_full_ref.at[:, pl.ds(pl.multiple_of(side_c0, 128), w_z)]
-    slab_y_dst = out_full_ref.at[:, pl.ds(pl.multiple_of(side_c0 + off_y_c, 128), w_y)]
-    slab_x_dst = out_full_ref.at[:, pl.ds(pl.multiple_of(side_c0 + off_x_c, 128), w_x)]
-    slab_y = out_full_ref.at[:, pl.ds(pl.multiple_of(other_c0 + off_y_c, 128), w_y)]
-    slab_x = out_full_ref.at[:, pl.ds(pl.multiple_of(other_c0 + off_x_c, 128), w_x)]
+    if is_packed_i32_3d:
+        assert not copy_local_from_pair
+        half_tiles = out_full_ref.shape[1] // 2
+        t3d_al = (
+            8 if (half_tiles % 8 == 0)
+            else (4 if (half_tiles % 4 == 0) else (2 if (half_tiles % 2 == 0) else 1))
+        )
+        side_t0 = pl.multiple_of(side * half_tiles, t3d_al)
+        other_t0 = pl.multiple_of(other_side * half_tiles, t3d_al)
+        t_z = (half_tiles + 2) // 3
+        t_y = (half_tiles - t_z + 1) // 2
+        t_x = half_tiles - t_z - t_y
+        slab_z = out_full_ref.at[:, pl.ds(side_t0, t_z), :]
+        slab_y_dst = out_full_ref.at[:, pl.ds(side_t0 + t_z, t_y), :]
+        slab_x_dst = out_full_ref.at[:, pl.ds(side_t0 + t_z + t_y, t_x), :]
+        slab_y = out_full_ref.at[:, pl.ds(other_t0 + t_z, t_y), :]
+        slab_x = out_full_ref.at[:, pl.ds(other_t0 + t_z + t_y, t_x), :]
 
-    bm = _pick_strip(r_pair, 32)
-    max_step = 1024 if r_pair <= 16 else 512
-    spans_z = _tile_spans(w_z, max_step)
-    spans_y = _tile_spans(w_y, max_step)
-    spans_x = _tile_spans(w_x, max_step)
-
-    if copy_local_from_pair:
-        assert pair_ref is not None
-
-        def _copy_local_strip(r0):
-            rs_l = pl.ds(r0, bm)
-            rs_ch = pl.ds(pl.multiple_of(chip_r0 + r0, _ag_ral), bm)
-            rs_qy = pl.ds(pl.multiple_of(qy_r0 + r0, _ag_ral), bm)
-            rs_qx = pl.ds(pl.multiple_of(qx_r0 + r0, _ag_ral), bm)
-            _fori_col_spans(
-                spans_z,
-                lambda off, cw: slab_z.__setitem__(
-                    (rs_ch, pl.ds(_mof(off, 128), cw)),
-                    pair_ref[rs_l, pl.ds(pl.multiple_of(side_c0 + off, 128), cw)],
-                ),
-                compact_imem=compact_imem,
-            )
-            _fori_col_spans(
-                spans_y,
-                lambda off, cw: slab_y.__setitem__(
-                    (rs_qy, pl.ds(_mof(off, 128), cw)),
-                    pair_ref[rs_l, pl.ds(pl.multiple_of(side_c0 + off_y_c + off, 128), cw)],
-                ),
-                compact_imem=compact_imem,
-            )
-            _fori_col_spans(
-                spans_x,
-                lambda off, cw: slab_x.__setitem__(
-                    (rs_qx, pl.ds(_mof(off, 128), cw)),
-                    pair_ref[rs_l, pl.ds(pl.multiple_of(side_c0 + off_x_c + off, 128), cw)],
-                ),
-                compact_imem=compact_imem,
-            )
-
-        _fori_range_step(r_pair, bm, _copy_local_strip, compact_imem=compact_imem, align=_ag_ral)
-    else:
-
-        def _stage_local_strip(r0):
+        def _stage_local_3d_strip(r0):
             rs_src = pl.ds(pl.multiple_of(chip_r0 + r0, _ag_ral), bm)
             rs_qy = pl.ds(pl.multiple_of(qy_r0 + r0, _ag_ral), bm)
             rs_qx = pl.ds(pl.multiple_of(qx_r0 + r0, _ag_ral), bm)
-            _fori_col_spans(
-                spans_y,
-                lambda off, cw: slab_y.__setitem__(
-                    (rs_qy, pl.ds(_mof(off, 128), cw)),
-                    slab_y_dst[rs_src, pl.ds(_mof(off, 128), cw)],
-                ),
-                compact_imem=compact_imem,
-            )
-            _fori_col_spans(
-                spans_x,
-                lambda off, cw: slab_x.__setitem__(
-                    (rs_qx, pl.ds(_mof(off, 128), cw)),
-                    slab_x_dst[rs_src, pl.ds(_mof(off, 128), cw)],
-                ),
-                compact_imem=compact_imem,
-            )
+            slab_y[rs_qy, :, :] = slab_y_dst[rs_src, :, :]
+            slab_x[rs_qx, :, :] = slab_x_dst[rs_src, :, :]
 
-        _fori_range_step(r_pair, bm, _stage_local_strip, compact_imem=compact_imem, align=_ag_ral)
+        _fori_range_step(r_pair, bm, _stage_local_3d_strip, compact_imem=compact_imem, align=_ag_ral)
+    else:
+        n_tiles = half_h // 128
+        t_z = n_tiles // 3
+        t_y = n_tiles // 3
+        t_x = n_tiles - t_z - t_y
+        w_z, w_y, w_x = t_z * 128, t_y * 128, t_x * 128
+        off_y_c = w_z
+        off_x_c = w_z + w_y
+
+        slab_z = out_full_ref.at[:, pl.ds(pl.multiple_of(side_c0, 128), w_z)]
+        slab_y_dst = out_full_ref.at[:, pl.ds(pl.multiple_of(side_c0 + off_y_c, 128), w_y)]
+        slab_x_dst = out_full_ref.at[:, pl.ds(pl.multiple_of(side_c0 + off_x_c, 128), w_x)]
+        slab_y = out_full_ref.at[:, pl.ds(pl.multiple_of(other_c0 + off_y_c, 128), w_y)]
+        slab_x = out_full_ref.at[:, pl.ds(pl.multiple_of(other_c0 + off_x_c, 128), w_x)]
+
+        max_step = 1024 if r_pair <= 16 else 512
+        spans_z = _tile_spans(w_z, max_step)
+        spans_y = _tile_spans(w_y, max_step)
+        spans_x = _tile_spans(w_x, max_step)
+
+        if copy_local_from_pair:
+            assert pair_ref is not None
+
+            def _copy_local_strip(r0):
+                rs_l = pl.ds(r0, bm)
+                rs_ch = pl.ds(pl.multiple_of(chip_r0 + r0, _ag_ral), bm)
+                rs_qy = pl.ds(pl.multiple_of(qy_r0 + r0, _ag_ral), bm)
+                rs_qx = pl.ds(pl.multiple_of(qx_r0 + r0, _ag_ral), bm)
+                _fori_col_spans(
+                    spans_z,
+                    lambda off, cw: slab_z.__setitem__(
+                        (rs_ch, pl.ds(_mof(off, 128), cw)),
+                        pair_ref[rs_l, pl.ds(pl.multiple_of(side_c0 + off, 128), cw)],
+                    ),
+                    compact_imem=compact_imem,
+                )
+                _fori_col_spans(
+                    spans_y,
+                    lambda off, cw: slab_y.__setitem__(
+                        (rs_qy, pl.ds(_mof(off, 128), cw)),
+                        pair_ref[rs_l, pl.ds(pl.multiple_of(side_c0 + off_y_c + off, 128), cw)],
+                    ),
+                    compact_imem=compact_imem,
+                )
+                _fori_col_spans(
+                    spans_x,
+                    lambda off, cw: slab_x.__setitem__(
+                        (rs_qx, pl.ds(_mof(off, 128), cw)),
+                        pair_ref[rs_l, pl.ds(pl.multiple_of(side_c0 + off_x_c + off, 128), cw)],
+                    ),
+                    compact_imem=compact_imem,
+                )
+
+            _fori_range_step(r_pair, bm, _copy_local_strip, compact_imem=compact_imem, align=_ag_ral)
+        else:
+
+            def _stage_local_strip(r0):
+                rs_src = pl.ds(pl.multiple_of(chip_r0 + r0, _ag_ral), bm)
+                rs_qy = pl.ds(pl.multiple_of(qy_r0 + r0, _ag_ral), bm)
+                rs_qx = pl.ds(pl.multiple_of(qx_r0 + r0, _ag_ral), bm)
+                _fori_col_spans(
+                    spans_y,
+                    lambda off, cw: slab_y.__setitem__(
+                        (rs_qy, pl.ds(_mof(off, 128), cw)),
+                        slab_y_dst[rs_src, pl.ds(_mof(off, 128), cw)],
+                    ),
+                    compact_imem=compact_imem,
+                )
+                _fori_col_spans(
+                    spans_x,
+                    lambda off, cw: slab_x.__setitem__(
+                        (rs_qx, pl.ds(_mof(off, 128), cw)),
+                        slab_x_dst[rs_src, pl.ds(_mof(off, 128), cw)],
+                    ),
+                    compact_imem=compact_imem,
+                )
+
+            _fori_range_step(r_pair, bm, _stage_local_strip, compact_imem=compact_imem, align=_ag_ral)
 
     _run_ag_ici_step(
         ((slab_z, chip * r_pair, peer_x), (slab_y, q_y * r_pair, peer_y), (slab_x, q_x * r_pair, peer_z)),
@@ -5147,7 +5178,37 @@ def _tp16_parallel_xyz_ag(
 
     perm_y = (0, 2, 4, 6, 1, 3, 5, 7)
     perm_x = (0, 4, 1, 5, 2, 6, 3, 7)
-    if compact_imem:
+    if is_packed_i32_3d:
+
+        def _unpack_3d_q(q_idx, _):
+            cy_dst = (((q_idx & jnp.int32(3)) << jnp.int32(1)) | (q_idx >> jnp.int32(2))) * r_pair
+            cx_dst = (((q_idx & jnp.int32(1)) << jnp.int32(2)) | (q_idx >> jnp.int32(1))) * r_pair
+            q_r0 = q_idx * r_pair
+
+            def _unpack_3d_r(r0):
+                rs_q = pl.ds(pl.multiple_of(q_r0 + r0, _ag_ral), bm)
+                rs_yd = pl.ds(pl.multiple_of(cy_dst + r0, _ag_ral), bm)
+                rs_xd = pl.ds(pl.multiple_of(cx_dst + r0, _ag_ral), bm)
+                slab_y_dst[rs_yd, :, :] = slab_y[rs_q, :, :]
+                slab_x_dst[rs_xd, :, :] = slab_x[rs_q, :, :]
+
+            _fori_range_step(r_pair, bm, _unpack_3d_r, compact_imem=True, align=_ag_ral)
+            return jnp.int32(0)
+
+        if compact_imem:
+            lax.fori_loop(0, 8, _unpack_3d_q, jnp.int32(0))
+        else:
+            for q in range(8):
+                cy_dst = perm_y[q] * r_pair
+                cx_dst = perm_x[q] * r_pair
+                q_r0 = q * r_pair
+                for r0 in range(0, r_pair, bm):
+                    rs_q = pl.ds(pl.multiple_of(q_r0 + r0, _ag_ral), bm)
+                    rs_yd = pl.ds(pl.multiple_of(cy_dst + r0, _ag_ral), bm)
+                    rs_xd = pl.ds(pl.multiple_of(cx_dst + r0, _ag_ral), bm)
+                    slab_y_dst[rs_yd, :, :] = slab_y[rs_q, :, :]
+                    slab_x_dst[rs_xd, :, :] = slab_x[rs_q, :, :]
+    elif compact_imem:
 
         def _unpack_q(q_idx, _):
             cy_dst = (((q_idx & jnp.int32(3)) << jnp.int32(1)) | (q_idx >> jnp.int32(2))) * r_pair
@@ -5207,7 +5268,11 @@ def _tp16_parallel_xyz_ag(
     op_dz.start()
     op_dz.wait()
 
-    d2_yx = out_full_ref.at[:, pl.ds(pl.multiple_of(side_c0 + off_y_c, 128), w_y + w_x)]
+    d2_yx = (
+        out_full_ref.at[:, pl.ds(side_t0 + t_z, t_y + t_x), :]
+        if is_packed_i32_3d
+        else out_full_ref.at[:, pl.ds(pl.multiple_of(side_c0 + off_y_c, 128), w_y + w_x)]
+    )
     op_dyx = pltpu.make_async_remote_copy(
         d2_yx,
         d2_yx,
@@ -5272,7 +5337,7 @@ def _tp8_parallel_xy_ag(
     `op_dx` sync barrier: `other_c0` stays untouched until one single `op_d2d2` swaps
     `[B, H/2]` cleanly with `mate`.
     """
-    del side, other_side
+    del other_side
     import jax.numpy as jnp
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
@@ -5281,35 +5346,50 @@ def _tp8_parallel_xy_ag(
     cy = (chip >> jnp.int32(1)) & jnp.int32(1)
     peer_x = me ^ jnp.int32(2)
     peer_y = me ^ jnp.int32(4)
-    _ag_ral = 32 if out_full_ref.dtype == jnp.float8_e4m3fn else 16
+    is_packed_i32_3d = len(out_full_ref.shape) == 3 and out_full_ref.dtype == jnp.int32
+    _ag_ral = 8 if is_packed_i32_3d else (32 if out_full_ref.dtype == jnp.float8_e4m3fn else 16)
     chip_r0 = pl.multiple_of(chip * r_pair, _ag_ral)
 
-    n_tiles = half_h // 128
-    t_x = n_tiles // 2
-    t_y = n_tiles - t_x
-    w_x, w_y = t_x * 128, t_y * 128
+    if is_packed_i32_3d:
+        assert not copy_local_from_pair
+        half_tiles = out_full_ref.shape[1] // 2
+        t3d_al = (
+            8 if (half_tiles % 8 == 0)
+            else (4 if (half_tiles % 4 == 0) else (2 if (half_tiles % 2 == 0) else 1))
+        )
+        side_t0 = pl.multiple_of(side * half_tiles, t3d_al)
+        t_x = half_tiles // 2
+        t_y = half_tiles - t_x
+        slab_x = out_full_ref.at[:, pl.ds(side_t0, t_x), :]
+        slab_y = out_full_ref.at[:, pl.ds(side_t0 + t_x, t_y), :]
+    else:
+        del side
+        n_tiles = half_h // 128
+        t_x = n_tiles // 2
+        t_y = n_tiles - t_x
+        w_x, w_y = t_x * 128, t_y * 128
 
-    slab_x = out_full_ref.at[:, pl.ds(pl.multiple_of(side_c0, 128), w_x)]
-    slab_y = out_full_ref.at[:, pl.ds(pl.multiple_of(side_c0 + w_x, 128), w_y)]
+        slab_x = out_full_ref.at[:, pl.ds(pl.multiple_of(side_c0, 128), w_x)]
+        slab_y = out_full_ref.at[:, pl.ds(pl.multiple_of(side_c0 + w_x, 128), w_y)]
 
-    if copy_local_from_pair:
-        assert pair_ref is not None
-        bm = _pick_strip(r_pair, 32)
-        spans_all = _tile_spans(half_h, 1024)
+        if copy_local_from_pair:
+            assert pair_ref is not None
+            bm = _pick_strip(r_pair, 32)
+            spans_all = _tile_spans(half_h, 1024)
 
-        def _copy_xy_strip(r0):
-            rs_l = pl.ds(r0, bm)
-            rs_ch = pl.ds(pl.multiple_of(chip_r0 + r0, _ag_ral), bm)
-            _fori_col_spans(
-                spans_all,
-                lambda off, cw: out_full_ref.__setitem__(
-                    (rs_ch, pl.ds(pl.multiple_of(side_c0 + off, 128), cw)),
-                    pair_ref[rs_l, pl.ds(pl.multiple_of(side_c0 + off, 128), cw)],
-                ),
-                compact_imem=compact_imem,
-            )
+            def _copy_xy_strip(r0):
+                rs_l = pl.ds(r0, bm)
+                rs_ch = pl.ds(pl.multiple_of(chip_r0 + r0, _ag_ral), bm)
+                _fori_col_spans(
+                    spans_all,
+                    lambda off, cw: out_full_ref.__setitem__(
+                        (rs_ch, pl.ds(pl.multiple_of(side_c0 + off, 128), cw)),
+                        pair_ref[rs_l, pl.ds(pl.multiple_of(side_c0 + off, 128), cw)],
+                    ),
+                    compact_imem=compact_imem,
+                )
 
-        _fori_range_step(r_pair, bm, _copy_xy_strip, compact_imem=compact_imem, align=_ag_ral)
+            _fori_range_step(r_pair, bm, _copy_xy_strip, compact_imem=compact_imem, align=_ag_ral)
 
     # Hop 1: slab_x -> peer_x (slot chip_r0) and slab_y -> peer_y (slot chip_r0).
     op1_x = pltpu.make_async_remote_copy(
@@ -5373,9 +5453,14 @@ def _tp8_parallel_xy_ag(
     op2_yb.wait()
 
     # Single intra-chip D2D swap: `other_c0` was untouched during ICI.
+    d2_xy = (
+        out_full_ref.at[:, pl.ds(side_t0, half_tiles), :]
+        if is_packed_i32_3d
+        else out_full_ref.at[:, pl.ds(side_c0, half_h)]
+    )
     op_d2d2 = pltpu.make_async_remote_copy(
-        out_full_ref.at[:, pl.ds(side_c0, half_h)],
-        out_full_ref.at[:, pl.ds(side_c0, half_h)],
+        d2_xy,
+        d2_xy,
         d2d2_send.at[0],
         d2d2_recv.at[0],
         device_id=(mate,),
@@ -5447,6 +5532,7 @@ def _ag_chip_sharded_half_col_xor1(
         is_3d_out=is_3d_out,
         r_pair=r_pair,
         half_h=half_h,
+        is_packed_i32_3d=is_packed_i32_3d,
     ):
         _tp16_parallel_xyz_ag(
             pair_ref,
@@ -5477,6 +5563,7 @@ def _ag_chip_sharded_half_col_xor1(
         r_pair=r_pair,
         half_h=half_h,
         n_ici_sems=min(int(ici_send.shape[0]), int(ici_recv.shape[0])),
+        is_packed_i32_3d=is_packed_i32_3d,
     ):
         _tp8_parallel_xy_ag(
             pair_ref,
@@ -6651,7 +6738,6 @@ def _run_chip_b1_vmem_core(
         k_blk = int(w_tp2_buf.shape[1])
         n_chunks = hidden // k_blk
         chips_per_chunk = (k_blk // o_in) // 2
-        is_even = side == jnp.int32(0)
 
         if not skip_barrier_signal:
             _signal_barrier(me, world_size)
@@ -6738,11 +6824,10 @@ def _run_chip_b1_vmem_core(
                 for lc in range(chips_per_chunk):
                     c_id = c_base + lc
                     rs_l = pl.ds(pl.multiple_of(c_id * r_pair, r_al_a2a), r_pair)
-                    k0_e = pl.multiple_of((2 * lc) * o_in, 128)
-                    w_even = w_tp2_buf[cur, pl.ds(k0_e, o_in), c_sl]
-                    w_odd = w_tp2_buf[cur, pl.ds(k0_e + o_in, o_in), c_sl]
-                    w_m = lax.select(is_even, w_even, w_odd)
-                    w_o = lax.select(is_even, w_odd, w_even)
+                    k0_m = pl.multiple_of((2 * lc + side) * o_in, 128)
+                    k0_o = pl.multiple_of((2 * lc + other_side) * o_in, 128)
+                    w_m = w_tp2_buf[cur, pl.ds(k0_m, o_in), c_sl]
+                    w_o = w_tp2_buf[cur, pl.ds(k0_o, o_in), c_sl]
                     acc = acc + jnp.dot(a2a_mine[rs_l, :], w_m, preferred_element_type=jnp.float32)
                     acc = acc + jnp.dot(a2a_mate[rs_l, :], w_o, preferred_element_type=jnp.float32)
                 if ch < n_chunks - 1:
@@ -7158,7 +7243,7 @@ def _run_chip_b1_vmem_core(
                 router_pair_buf[:, c_oth] = rt
             ffn_pair_buf[:, c_own] = ro.astype(jnp.bfloat16)
             ffn_pair_buf[:, c_oth] = rt.astype(jnp.bfloat16)
-    elif r_pair <= 32:
+    elif r_pair <= 32 or r_pair == 48:
         c_blk = min(half, 1024 if r_pair <= 16 else 512)
         h_blk = min(hidden, 1024 if r_pair <= 16 else 512)
         own_sq = _reduce_range_step(
