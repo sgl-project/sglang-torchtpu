@@ -16449,3 +16449,198 @@ def test_wave69_w82_n8_nobar_and_b384_compact_imem():
         assert (nb, ci) == (want_nobar, want_compact), (
             f"tp={tp} B={B} pps={pps} n_rep={n_rep} lhs={lhs}: got {(nb, ci)}, want {(want_nobar, want_compact)}"
         )
+
+
+def test_wave71_w84_pg_hbm_and_k2_fused():
+    """Verify w84: HBM page_indices_full gating/wiring, k2_fused=False, and pre-w71/w84_k2 compat."""
+    import contextlib
+    import os
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, PartitionSpec as P
+
+    from sglang_tpu.attention.pallas.rpa_v3_decode_fast import align_to
+    from sglang_tpu.muse_megakernel.decode import (
+        b1_moe_b2_k2_kernel as mkk2,
+        b1_moe_b2_kernel as mkb,
+        b1_moe_b2_kn_kernel as mkkn,
+    )
+
+    tpu_222 = topologies.get_topology_desc("tpu7x:2x2x2", platform="tpu").devices
+    mesh16 = Mesh(np.array(sorted(tpu_222, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    s = lambda sh, dt: jax.ShapeDtypeStruct(sh, dt)
+    orig_pallas = pl.pallas_call
+    orig_plan = mkkn._build_rpad_scope_plan
+    orig_run_rpad = mkkn._run_rpad_vmem_maybe_short
+
+    def _w71_stride(plan, *, max_num_seqs: int, pages_per_seq: int, interpret: bool = False) -> int:
+        cfg = plan["cfg"]
+        if (
+            interpret
+            or cfg.shared_group_size > 0
+            or cfg.loop_kind != "ring4k"
+            or cfg.ring_group_size <= 1
+            or max_num_seqs * pages_per_seq <= 75_000
+        ):
+            return 0
+        span_seqs = max(8 if plan.get("has_quest", False) else 4, cfg.ring_group_size)
+        stride = align_to(span_seqs * pages_per_seq + 256, 128)
+        return stride if (max_num_seqs * pages_per_seq >= stride) else 0
+
+    def _run_case(
+        *,
+        B: int,
+        pps_swa: int,
+        pps_ful: int,
+        use_quest: bool = False,
+        shared_ful: bool = False,
+        interpret: bool = False,
+        with_w71_w84_api: bool = True,
+    ):
+        tp, K, n_rep = 16, 60, 4
+        r_pair = max(1, B // (tp // 2))
+        o_in, qkv_c, gate_c, e_loc, phys = 512, 640, 512, 16, 128
+        v_cols = ((sum(w for _, _, w in mkk2.step_c_vecs_f32_layout(pre_cols=2048, post_cols=4096, qkv_cols=qkv_c, gate_cols=gate_c)) + 127) // 128) * 128
+        rm_s = "tp16,w8,batchfull,g4k,foldcol,pbf16,batch2,batch4,swanoz"
+        rm_f = (
+            "tp16,w8,batchfull,g4k,foldcol,pbf16,batch2,batch4,quest48"
+            if use_quest
+            else ("tp16,w8,shared64,c8k,pbf16,foldcol" if shared_ful else rm_s)
+        )
+        dist_f_len = 5 if shared_ful else 3
+        env_kn = {
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_FAST": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_GS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_STATIC_HOLDER_MASK": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_RB16": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_PAIR_RS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_RETURN_SHARDED": "0",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_SPARSE_BRIDGE64": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_UNROLL_STRIPS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "0",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "0" if B <= 128 else "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_STRIP_MODE": "adaptive",
+            "SGLANG_TPU_KV_PACK_BD4": "1",
+            "SGLANG_TPU_KV_PACK_DENSE2": "0",
+        }
+        args_kn = (
+            s((1,), jnp.int32), s((r_pair, 8192), jnp.float32), s((B, o_in), jnp.bfloat16), s((K, 4), jnp.int32),
+            s((B,), jnp.int32), s((B * pps_swa,), jnp.int32), s((B * pps_ful,), jnp.int32),
+            s((B + 1,), jnp.int32), s((B + 1,), jnp.int32), s((3,), jnp.int32), s((dist_f_len,), jnp.int32),
+            s((K, 8192, 4096), jnp.float8_e4m3fn), s((K, 8192, 2048), jnp.float8_e4m3fn), s((K, 8192, 256), jnp.bfloat16),
+            s((K, e_loc, 512, 8192), jnp.uint32), s((K, e_loc, 16, 8192), jnp.bfloat16),
+            s((K, e_loc, 512, 4096), jnp.uint32), s((K, e_loc, 16, 4096), jnp.bfloat16),
+            s((K, 4096, 4096), jnp.float8_e4m3fn), s((K, 8192, qkv_c), jnp.float8_e4m3fn), s((K, 8192, gate_c), jnp.float8_e4m3fn),
+            s((K, 2, v_cols), jnp.float32), s((45, 64, phys, 1, 4, 128), jnp.float8_e4m3fn), s((15, 64, phys, 1, 4, 128), jnp.float8_e4m3fn),
+            s((B, 2, 128), jnp.float32), s((K, 4), jnp.float32),
+            s((K, n_rep, 512, 8192), jnp.uint32), s((K, n_rep, 16, 8192), jnp.bfloat16),
+            s((K, n_rep, 512, 4096), jnp.uint32), s((K, n_rep, 16, 4096), jnp.bfloat16),
+            s((K, 4, n_rep * tp), jnp.int32),
+            *([s((15, 1024, 4, 256), jnp.bfloat16)] if use_quest else []),
+        )
+        seen_plans, seen_pallas, seen_rpad = [], [], []
+
+        def _plan_w84(*a, k2_fused: bool = True, pg_in_hbm: bool = False, **kw):
+            seen_plans.append((k2_fused, pg_in_hbm, kw.get("short_full_cap"), kw.get("sliding_window")))
+            orig_res = mkk2.resolve_step_c_rpa_plan
+            orig_qres = mkk2._resolve_quest_rpad_plan
+            def _res_patch(*ra, **rkw):
+                return orig_res(*ra, **{**rkw, "k2_fused": k2_fused})
+            def _qres_patch(*qa, **qkw):
+                if pg_in_hbm:
+                    qkw = {**qkw, "smem_words": qkw.get("smem_words", 0), "max_num_seqs": 0}
+                return orig_qres(*qa, **qkw)
+            with (
+                mock.patch.object(mkk2, "resolve_step_c_rpa_plan", side_effect=_res_patch),
+                mock.patch.object(mkk2, "_resolve_quest_rpad_plan", side_effect=_qres_patch),
+            ):
+                return orig_plan(*a, **kw)
+
+        def _run_rpad_spy(*a, pg_hbm_buf=None, pg_hbm_meta=None, pg_hbm_sem=None, **kw):
+            seen_rpad.append((kw.get("sliding_window") is None, pg_hbm_buf is not None, pg_hbm_meta is not None, pg_hbm_sem is not None))
+            return orig_run_rpad(*a, **kw)
+
+        def _pallas_spy(fn, *pa, **pkw):
+            if hasattr(fn, "keywords") and "pg_ful_in_hbm" in fn.keywords:
+                gs = pkw["grid_spec"]
+                seen_pallas.append((
+                    bool(fn.keywords["pg_ful_in_hbm"]),
+                    int(gs.num_scalar_prefetch),
+                    len(gs.in_specs),
+                    list(gs.scratch_shapes),
+                ))
+            if interpret:
+                return lambda *ca: (
+                    jnp.zeros((r_pair, 8192), jnp.float32),
+                    jnp.zeros((B, o_in), jnp.bfloat16),
+                    jnp.zeros((K, B, 1, 4, 128), jnp.float8_e4m3fn),
+                )
+            return orig_pallas(fn, *pa, **pkw)
+
+        cm_list = [
+            mock.patch.dict(os.environ, env_kn),
+            mock.patch.object(pl, "pallas_call", side_effect=_pallas_spy),
+        ]
+        if with_w71_w84_api:
+            cm_list.extend([
+                mock.patch.object(mkb, "resolve_step_c_pg_hbm_stride", _w71_stride, create=True),
+                mock.patch.object(mkkn, "_build_rpad_scope_plan", _plan_w84),
+                mock.patch.object(mkkn, "_run_rpad_vmem_maybe_short", _run_rpad_spy),
+            ])
+        with contextlib.ExitStack() as stack:
+            for cm in cm_list:
+                stack.enter_context(cm)
+            jax.jit(jax.shard_map(
+                lambda *a: mkkn.b1_moe_b2_rpad_kn_chip_sharded_jax(
+                    *a[:24], cos_sin_step=a[24], free_params_stack=a[25],
+                    rep_w1_stack=a[26], rep_s1_stack=a[27], rep_w2_stack=a[28], rep_s2_stack=a[29],
+                    replica_meta_stack=a[30], k_summary_full=(a[31] if use_quest else None),
+                    world_size=tp, swa_has_rope=True, ful_has_rope=False,
+                    rpa_mode_str_swa=rm_s, rpa_mode_str_ful=rm_f,
+                    kv_pack_dense2=False, kv_pack_bd4=True, allow_large_b=True,
+                    interpret=interpret,
+                )[:2],
+                mesh=mesh16, in_specs=(P(),) * len(args_kn), out_specs=(P(), P()), check_vma=False,
+            )).trace(*args_kn)
+        assert len(seen_pallas) == 1
+        return seen_plans, seen_pallas[0], seen_rpad
+
+    # 1. Backward-compat without w71/w84_k2 signatures.
+    _, (hbm_off, _, _, _), _ = _run_case(B=256, pps_swa=5, pps_ful=32, with_w71_w84_api=False)
+    assert hbm_off is False
+
+    # 2. w71+w84_k2 active: B=256 pps=544 moves page_indices_full to HBM on non-Quest & Quest!
+    for use_q, want_stride in ((False, 2432), (True, 4608)):
+        plans, (pg_hbm, n_sp, n_in, sc), rpad_calls = _run_case(
+            B=256, pps_swa=5, pps_ful=544, use_quest=use_q, with_w71_w84_api=True,
+        )
+        assert pg_hbm is True, f"use_quest={use_q}: expected pg_ful_in_hbm=True"
+        assert n_sp == 10 and n_in == (22 if use_q else 21)
+        assert any(getattr(x, "shape", None) == (2 * want_stride,) and getattr(x, "memory_space", None) == pltpu.SMEM for x in sc)
+        assert any(getattr(x, "shape", None) == (4,) and getattr(x, "memory_space", None) == pltpu.SMEM for x in sc)
+        assert all(k2f is False for k2f, _, _, _ in plans)
+        assert any(pg_b and (sfc == 0) and (sw is None) for _, pg_b, sfc, sw in plans)
+        assert any(is_f and has_pg and has_meta and has_sem for is_f, has_pg, has_meta, has_sem in rpad_calls)
+        assert all((not has_pg) for is_f, has_pg, _, _ in rpad_calls if not is_f)
+
+    # 3. Negative controls: pps=32 (<=75k), shared64, B=128 (<=75k), interpret=True keep pg_ful_in_hbm=False.
+    for B_n, pps_f, sh_f, itp in (
+        (256, 32,  False, False),
+        (256, 544, True,  False),
+        (128, 544, False, False),
+        (256, 544, False, True),
+    ):
+        plans_n, (pg_hbm_n, n_sp_n, n_in_n, _), rpad_n = _run_case(
+            B=B_n, pps_swa=5, pps_ful=pps_f, shared_ful=sh_f, interpret=itp, with_w71_w84_api=True,
+        )
+        assert pg_hbm_n is False, f"B={B_n} pps={pps_f} sh={sh_f} itp={itp}: expected pg_ful_in_hbm=False"
+        assert n_sp_n == 11 and n_in_n == 20
+        assert all(k2f is False for k2f, _, _, _ in plans_n)
+        assert all((not has_pg) for _, has_pg, _, _ in rpad_n)
