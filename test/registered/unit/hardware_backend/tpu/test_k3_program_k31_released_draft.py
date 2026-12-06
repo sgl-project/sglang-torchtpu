@@ -28,6 +28,7 @@ from sglang_tpu.k3_programs.kimi_k3.decode_ops import GREEDY, Control
 from sglang_tpu.k3_programs.kimi_k3.draft_ring import stream_source
 from sglang_tpu.k3_programs.kimi_k3.kernels import dspark
 from sglang_tpu.k3_programs.program import RequestInput, SamplingSpec
+from sglang_tpu.k3_programs.tools import preshard
 
 # Needs jax and torch_tpu, which the CPU runners do not install; the TPU unit
 # stage's time budget is spent, so test_k3_programs_nightly.py runs it in the
@@ -124,6 +125,85 @@ TINY = dspark.DraftConfig(
     hidden=8, layers=1, heads=2, kv_heads=1, head_dim=4, intermediate=8, vocab=16,
     aux_layers=(1, 2), markov_rank=2,
 )  # fmt: skip
+
+
+class TestSharedEmbedding(CustomTestCase):
+    """A speculator without its own embedding and LM head takes the target's."""
+
+    def _checkpoint(self, tmp: Path) -> dict:
+        from safetensors.numpy import save_file
+
+        rng = np.random.default_rng(0)
+        own = {
+            name: rng.standard_normal(shape).astype(np.float32)
+            for name, shape in dspark.weight_shapes(TINY).items()
+            if name not in dspark.SHARED_WITH_TARGET
+        }
+        save_file(own, str(tmp / "model.safetensors"))
+        return own
+
+    def test_shared_tensors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            own = self._checkpoint(Path(tmp))
+            self.assertEqual(
+                dspark.missing_shared(Path(tmp)),
+                ("embed_tokens.weight", "lm_head.weight"),
+            )
+            with self.assertRaises(ValueError):
+                dspark.load_checkpoint_weights(Path(tmp), TINY)
+            shared = {
+                name: np.full((TINY.vocab, TINY.hidden), i + 1, np.float32)
+                for i, name in enumerate(dspark.SHARED_WITH_TARGET)
+            }
+            weights = dspark.load_checkpoint_weights(Path(tmp), TINY, shared)
+        self.assertEqual(float(weights["embed_tokens.weight"][3, 2]), 1.0)
+        self.assertEqual(float(weights["lm_head.weight"][5, 1]), 2.0)
+        np.testing.assert_array_equal(
+            weights["fc.weight"].astype(np.float32),
+            own["fc.weight"].astype(weights["fc.weight"].dtype).astype(np.float32),
+        )
+
+    def test_preshard_reads_the_target(self):
+        reads, loaded = [], {}
+
+        class Target:
+            def __init__(self, path):
+                self.path = path
+
+            def read(self, key):
+                reads.append((self.path, key))
+                return key
+
+        def load_weights(directory, config, shared=None):
+            loaded["shared"] = shared
+            return {}
+
+        stub = SimpleNamespace(
+            DraftConfig=SimpleNamespace(from_checkpoint=lambda d: TINY),
+            missing_shared=lambda d: ("embed_tokens.weight", "lm_head.weight"),
+            SHARED_WITH_TARGET=dspark.SHARED_WITH_TARGET,
+            load_checkpoint_weights=load_weights,
+            kernel_weight_shards=lambda c, w, max_position: "shards",
+        )
+        with mock.patch.object(
+            preshard,
+            "_modules",
+            return_value=(SimpleNamespace(Checkpoint=Target), stub),
+        ):
+            with self.assertRaises(ValueError):
+                preshard.draft_shards(stub, "/draft", 16384)
+            out = preshard.draft_shards(stub, "/draft", 16384, "/k31")
+        self.assertEqual(out, "shards")
+        self.assertEqual(
+            reads,
+            [
+                ("/k31", "language_model.model.embed_tokens.weight"),
+                ("/k31", "language_model.lm_head.weight"),
+            ],
+        )
+        self.assertEqual(
+            sorted(loaded["shared"]), ["embed_tokens.weight", "lm_head.weight"]
+        )
 
 
 class TestRopeTables(CustomTestCase):

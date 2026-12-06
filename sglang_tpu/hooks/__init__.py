@@ -78,6 +78,7 @@ from sglang_tpu.hooks.kimi_k3_vision import (
     encode_with_k3_vision_runner,
     pass_through_projected_features,
 )
+from sglang_tpu.hooks.kimi_tokenizer import hook_specs as kimi_tokenizer_hooks
 from sglang_tpu.hooks.logprob_grid import hook_specs as logprob_grid_hooks
 from sglang_tpu.hooks.mhc import (
     hc_ffn_post_pre,
@@ -101,6 +102,7 @@ from sglang_tpu.hooks.pipeline_parallel import (
     skip_spec_op_precompile_without_draft,
 )
 from sglang_tpu.hooks.pp_buffered_kv_budget import reserve_pp_buffered_handoff
+from sglang_tpu.hooks.radix_child_keys import hook_specs as radix_child_keys_hooks
 from sglang_tpu.hooks.row_select import concat_rows as concat_merged_rows
 from sglang_tpu.hooks.row_select import select_rows as select_kept_rows
 from sglang_tpu.hooks.scheduler import initialize_dense_moe_config
@@ -490,6 +492,10 @@ HOOKS.extend(swa_miss_metrics_hooks())
 HOOKS.extend(hook_specs())
 
 HOOKS.extend(k3_program_hooks())
+
+HOOKS.extend(kimi_tokenizer_hooks())
+
+HOOKS.extend(radix_child_keys_hooks())
 
 HOOKS.extend(padded_logits_sampling_hooks())
 
