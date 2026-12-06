@@ -23,6 +23,7 @@ from unittest.mock import patch
 os.environ.setdefault("SGLANG_DIFFUSION_PLATFORM_OVERRIDE", "cpu")
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
+import av
 import torch
 
 from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
@@ -52,9 +53,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 )
 from sglang.multimodal_gen.runtime.utils.torch_compile import (
     ActiveTargetCompiledCallable,
-)
-from sglang.multimodal_gen.test.unit.test_minimax_h3_streamed_encode import (  # noqa: F401
-    TestHostStreamedEncode,
 )
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -366,6 +364,15 @@ class TestPlanWaves(CustomTestCase):
         # Waves 1 and 2 giving up a unit would move clip 3's end to wave 3.
         self.assertEqual(hd.plan_waves(30, 6, 4, 0), hd.plan_waves(30, 6, 4))
 
+    def test_the_output_rank_is_an_index_into_the_decode_group(self):
+        # A decode group of global ranks 4..7 (a second data-parallel replica):
+        # the replica's rank 0 maps to its index in the group.
+        group = SimpleNamespace(ranks=[4, 5, 6, 7])
+        for owner, index in ((4, 0), (6, 2)):
+            replica = SimpleNamespace(ranks=[owner])
+            with patch.object(sgl_distributed, "get_replica_group", lambda: replica):
+                self.assertEqual(hd._output_rank(group), index)
+
     def test_rejects_what_cannot_be_dealt(self):
         with self.assertRaises(ValueError):
             hd.plan_waves(10, 3, 1)
@@ -434,13 +441,23 @@ class TestFlatDecode(CustomTestCase):
     def test_installed_decode_keeps_on_frames(self):
         torch.manual_seed(5)
         z = torch.randn(1, 24, 13, 16, 40)
-        stock_frames, frames = [], [[] for _ in range(3)]
+        stock_frames, frames, first = [], [[] for _ in range(3)], {}
         reference = self._reference(z, on_frames=stock_frames.append)
-        outputs, copies = _installed_decode(
-            self.vae, z, 3, on_frames=lambda rank, _: frames[rank].append
-        )
+
+        def on_frames(rank, vae):
+            def callback(f):
+                state = vae._tpu_flat_state
+                first.setdefault(rank, (state.wave, len(state.waves)))
+                frames[rank].append(f)
+
+            return callback
+
+        outputs, copies = _installed_decode(self.vae, z, 3, on_frames=on_frames)
         for rank in range(3):
             self.assertTrue(torch.equal(outputs[rank], reference), rank)
+            # Waves decode as the clips need them: not all before the first frames.
+            decoded, planned = first[rank]
+            self.assertLess(decoded, planned)
             # The stock streaming decode hands over every frame once, in order.
             self.assertEqual(
                 [f.shape for f in frames[rank]], [f.shape for f in stock_frames]
@@ -452,20 +469,22 @@ class TestFlatDecode(CustomTestCase):
     def test_more_ranks_than_a_clip_has_tiles(self):
         # 2 clips x 2x3 tiles on 8 ranks: the stock tiled decode asks each rank
         # for all of a clip's tiles and skips its gather. The flat state must
-        # still drop each clip's tiles before the clip's frames go out.
+        # still drop each clip's tiles before the clip's frames go out, as on
+        # 2 ranks, where the gather takes them.
         torch.manual_seed(8)
         z = torch.randn(1, 24, 12, 20, 40)
-        held = []
-
-        def watch(rank, vae):
-            return lambda frames: held.append(vae._tpu_flat_state.tiles)
-
-        outputs, _ = _installed_decode(self.vae, z, 8, on_frames=watch)
         reference = self._reference(z)
-        for rank, output in enumerate(outputs):
-            self.assertTrue(torch.equal(output, reference), rank)
-        self.assertTrue(held)
-        self.assertTrue(all(t is None for t in held), "the state kept a clip's tiles")
+        for world in (8, 2):
+            held = []
+
+            def watch(rank, vae):
+                return lambda frames: held.append(vae._tpu_flat_state.tiles)
+
+            outputs, _ = _installed_decode(self.vae, z, world, on_frames=watch)
+            for rank, output in enumerate(outputs):
+                self.assertTrue(torch.equal(output, reference), (world, rank))
+            self.assertTrue(held)
+            self.assertTrue(all(t is None for t in held), f"world={world} kept tiles")
 
     def test_stock_path_where_the_flat_schedule_does_not_apply(self):
         z = torch.randn(1, 24, 12, 16, 40)
@@ -511,9 +530,16 @@ class TestFlatDecode(CustomTestCase):
         def short(vae, z_):  # a plan without the clips' overlap tokens
             return [c[:, :, :-1] for c in hd_clip_inputs(vae, z_)]
 
+        def extra(vae, z_):  # a plan with a clip the stock decode never asks for
+            return hd_clip_inputs(vae, z_) + hd_clip_inputs(vae, z_)[-1:]
+
         hd_clip_inputs = hd._clip_inputs
         with patch.object(hd, "_clip_inputs", short):
             with self.assertRaisesRegex(RuntimeError, "the plan has"):
+                _installed_decode(self.vae, z, 2)
+        clips = len(hd_clip_inputs(self.vae, z))
+        with patch.object(hd, "_clip_inputs", extra):
+            with self.assertRaisesRegex(RuntimeError, f"ran {clips} of {clips + 1}"):
                 _installed_decode(self.vae, z, 2)
 
 
@@ -701,6 +727,9 @@ class TestDecodeStage(StageCase):
     def test_stock_run_saves_a_video_with_audio(self):
         self.assertTrue(all(e is None for e in self.stock.errors))
         self.assertGreater(os.path.getsize(self.stock.path), 1000)
+        # The save falls back to a silent video with only a warning.
+        with av.open(self.stock.path) as container:
+            self.assertEqual(len(container.streams.audio), 1)
         self.assertEqual(
             tuple(self.stock.outputs[1][0].output.shape), (1, 3, 39, 512, 640)
         )
@@ -788,7 +817,7 @@ class TestStreamGate(CustomTestCase):
                 platform, "supports_vae_torch_compile", lambda c=compiles: c
             ):
                 eligible = encode_while_decoding.can_encode_while_decoding(
-                    batch, server_args, 1
+                    batch, server_args, 1, host_encoder=True
                 )
             self.assertEqual(eligible, not compiles)
 
