@@ -319,10 +319,9 @@ def _fused_wanted(vae, z) -> bool:
 
 
 def _block_linears(decoder) -> list:
-    blocks = getattr(decoder, "transformer_blocks", None) or []
     return [
         linear
-        for block in blocks
+        for block in decoder.transformer_blocks
         for linear in (block.attn.to_qkv, block.attn.to_out, block.ff.w1, block.ff.w2)
     ]
 
@@ -350,9 +349,9 @@ def _hold_fused_operands(vae, z) -> bool:
         is_layerwise_offloaded_module,
     )
 
-    blocks = getattr(getattr(vae, "decoder", None), "transformer_blocks", None)
-    linears = _block_linears(vae.decoder) if blocks else []
-    if not linears or any(m.bias is None for m in linears):
+    blocks = vae.decoder.transformer_blocks  # fused_decoder_reason required some
+    linears = _block_linears(vae.decoder)
+    if any(m.bias is None for m in linears):
         return False
     if is_layerwise_offloaded_module(vae):
         return False  # its weights move under hooks; held copies would not
