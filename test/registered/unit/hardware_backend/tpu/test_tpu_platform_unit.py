@@ -146,6 +146,18 @@ class TestTpuPlatformIdentity(CustomTestCase):
     def test_pin_memory_unavailable(self):
         self.assertFalse(self.platform.is_pin_memory_available())
 
+    def test_async_d2h_stays_non_blocking_without_pinned_memory(self):
+        """With no pinned memory, async_d2h must still enqueue a non-blocking copy;
+        a blocking one stalls the host until all queued device work finishes."""
+        from sglang.srt.utils import device as device_utils
+
+        tensor = MagicMock()
+        tensor.device = torch.device("meta")
+        with patch.object(device_utils, "current_platform", self.platform):
+            host = device_utils.async_d2h(tensor)
+        tensor.to.assert_called_once_with("cpu", non_blocking=True)
+        self.assertIs(host, tensor.to.return_value)
+
     def test_cuda_graph_disabled(self):
         self.assertFalse(self.platform.capabilities.graph_capture)
         self.assertFalse(self.platform.capabilities.piecewise_graph)

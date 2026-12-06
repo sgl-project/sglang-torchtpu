@@ -1794,6 +1794,9 @@ class TpuSRTPlatform(SRTPlatform):
     def is_pin_memory_available(self, device=None) -> bool:
         return False
 
+    def supports_async_d2h_without_pinned_memory(self) -> bool:
+        return True
+
     def supports_decode_context_parallel(self) -> bool:
         return True
 
