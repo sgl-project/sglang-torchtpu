@@ -2530,7 +2530,9 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
     @staticmethod
     def _validate_ulysses_heads(*, num_heads: int, tp_size: int, ulysses_size: int):
         """Ulysses gives each rank whole TP-local heads (a platform plugin that
-        replaces the blocks' attention may relax this)."""
+        replaces the blocks' attention may relax this). A separate hook point
+        until the DiT megakernel seam lands:
+        https://github.com/sgl-project/sglang-torchtpu/issues/2498"""
         local_heads = num_heads // tp_size
         if local_heads % ulysses_size:
             raise ValueError(
