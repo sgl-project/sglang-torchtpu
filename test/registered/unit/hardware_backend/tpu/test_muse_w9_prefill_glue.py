@@ -9637,3 +9637,169 @@ def test_w66_ccs_v10_handles_8192_c64k_and_guards():
             jax.ShapeDtypeStruct((8192,), jnp.float32),
             jax.ShapeDtypeStruct((8192,), jnp.float32),
         ).compile()
+
+
+def test_w67_fused_rs_m_supported_c128k_unlock_and_guards():
+    """Verify w67 wires ``fused_rs_m_supported`` for ``TP=16 c128k`` fail-closed unlock."""
+    import os
+    from types import SimpleNamespace
+    from sglang.srt.model_executor.forward_batch_info import ForwardMode
+    from sglang_tpu.muse_prefill_kernels.integration import (
+        MusePrefillKernels,
+        _handles_a3_rows,
+    )
+
+    batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+
+    def _kern(
+        tp_size: int,
+        spec: str,
+        *,
+        prune_spec: str = "",
+        prune_enabled: bool | None = None,
+        a1_variant: str = "v10_sp",
+        a3_variant: str = "v16",
+        ccs: bool = True,
+        ep_tp2_mode: bool = False,
+    ):
+        ns = SimpleNamespace(
+            finer_buckets=False,
+            a1_variant=a1_variant,
+            a3_variant=a3_variant,
+            causal_chunk_stream=ccs,
+            causal_chunk_spec=spec,
+            topk_prune_spec=prune_spec,
+            ep_tp2_mode=ep_tp2_mode,
+            tp_size=tp_size,
+            capture_dflash=False,
+        )
+        if prune_enabled is not None:
+            ns.topk_prune_enabled = prune_enabled
+        return ns
+
+    strag_0_60 = "0-60=0.45:0:2:8:1@strag:1.05:0.25:0.03:1:3"
+    snap_0_61 = "0-61=0.36:0.28:0.20:8:1@snap:1.05:64:0.15:0.03:1:2"
+
+    # 1. Default / unpruned / missing L0-L1 / missing L61 / stale-init fail closed at TP=16 c128k.
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("SGLANG_TPU_MUSE_KERNEL_PREFILL_TOPK_PRUNE", None)
+        os.environ.pop("SGLANG_TPU_MUSE_L61_PRUNE", None)
+        assert (
+            MusePrefillKernels.handles(
+                _kern(16, "1", prune_spec=strag_0_60), batch, 131072, capturing=False
+            )
+            is False
+        )
+        assert (
+            MusePrefillKernels.handles(
+                _kern(16, "1", ep_tp2_mode=True), batch, 131072, capturing=False
+            )
+            is False
+        )
+        # TP=8 c64k (M=524,288 < 524,289) still succeeds via fused_rs_m_supported.
+        assert (
+            MusePrefillKernels.handles(_kern(8, "1"), batch, 65536, capturing=False)
+            is True
+        )
+
+    for bad_env in (
+        {"SGLANG_TPU_MUSE_KERNEL_PREFILL_TOPK_PRUNE": strag_0_60, "SGLANG_TPU_MUSE_L61_PRUNE": "0"},
+        {
+            "SGLANG_TPU_MUSE_KERNEL_PREFILL_TOPK_PRUNE": "2-60=0.45:0:2:8:1@strag:1.05:0.25:0.03:1:3",
+            "SGLANG_TPU_MUSE_L61_PRUNE": "1",
+        },
+        {
+            "SGLANG_TPU_MUSE_KERNEL_PREFILL_TOPK_PRUNE": "0-61=0.45:0:2:8:1",
+            "SGLANG_TPU_MUSE_L61_PRUNE": "1",
+        },
+    ):
+        with mock.patch.dict(os.environ, bad_env):
+            assert (
+                MusePrefillKernels.handles(
+                    _kern(16, "1", prune_spec=bad_env["SGLANG_TPU_MUSE_KERNEL_PREFILL_TOPK_PRUNE"]),
+                    batch,
+                    131072,
+                    capturing=False,
+                )
+                is False
+            )
+
+    # 2. Bounded @strag + L61_PRUNE=1 AND full 0-61 @snap unlock TP=16 c128k across valid CCS specs.
+    good_envs = (
+        {"SGLANG_TPU_MUSE_KERNEL_PREFILL_TOPK_PRUNE": strag_0_60, "SGLANG_TPU_MUSE_L61_PRUNE": "1"},
+        {"SGLANG_TPU_MUSE_KERNEL_PREFILL_TOPK_PRUNE": snap_0_61, "SGLANG_TPU_MUSE_L61_PRUNE": "0"},
+    )
+    for env_cfg in good_envs:
+        spec_env = env_cfg["SGLANG_TPU_MUSE_KERNEL_PREFILL_TOPK_PRUNE"]
+        with mock.patch.dict(os.environ, env_cfg):
+            for ccs_spec in ("1", "2048,3072,3072", "le1536:1;8192:2048,3072,3072"):
+                assert (
+                    MusePrefillKernels.handles(
+                        _kern(16, ccs_spec, prune_spec=spec_env),
+                        batch,
+                        131072,
+                        capturing=False,
+                    )
+                    is True
+                )
+            # Guarded against stale init (topk_prune_enabled=False), non-512 align, EP<16, ep_tp2, non-v10_sp.
+            assert (
+                MusePrefillKernels.handles(
+                    _kern(16, "1", prune_spec="", prune_enabled=False),
+                    batch,
+                    131072,
+                    capturing=False,
+                )
+                is False
+            )
+            assert (
+                MusePrefillKernels.handles(
+                    _kern(16, "64,8128", prune_spec=spec_env),
+                    batch,
+                    131072,
+                    capturing=False,
+                )
+                is False
+            )
+            assert (
+                MusePrefillKernels.handles(
+                    _kern(16, "", prune_spec=spec_env),
+                    batch,
+                    131072,
+                    capturing=False,
+                )
+                is False
+            )
+            assert (
+                MusePrefillKernels.handles(
+                    _kern(8, "1", prune_spec=spec_env),
+                    batch,
+                    131072,
+                    capturing=False,
+                )
+                is False
+            )
+            assert (
+                _handles_a3_rows(
+                    _kern(8, "1", prune_spec=spec_env), 131072, 8192
+                )
+                is False
+            )
+            assert (
+                MusePrefillKernels.handles(
+                    _kern(16, "1", prune_spec=spec_env, ep_tp2_mode=True),
+                    batch,
+                    131072,
+                    capturing=False,
+                )
+                is False
+            )
+            assert (
+                MusePrefillKernels.handles(
+                    _kern(16, "1", prune_spec=spec_env, a1_variant="v6"),
+                    batch,
+                    131072,
+                    capturing=False,
+                )
+                is False
+            )

@@ -1110,7 +1110,7 @@ def _a3_supports(variant: str, rows_per_rank: int) -> bool:
 
 
 def _handles_a3_rows(kernels_obj, num_tokens: int, rows_per_rank: int) -> bool:
-    """Allow ``v10_sp`` + CCS=1 shards up to ``8192`` rows/rank when MoE ``M < 524_289``."""
+    """Allow ``v10_sp`` + CCS=1 shards up to ``8192`` rows/rank when MoE ``M`` is safe."""
     a3_variant = kernels_obj.a3_variant
     if _a3_supports(a3_variant, rows_per_rank):
         return True
@@ -1122,7 +1122,28 @@ def _handles_a3_rows(kernels_obj, num_tokens: int, rows_per_rank: int) -> bool:
         return False
     if rows_per_rank <= 0 or rows_per_rank > 8192 or rows_per_rank % 512 != 0:
         return False
-    if num_tokens * 8 >= 524_289:
+    ep_tp2_mode = bool(getattr(kernels_obj, "ep_tp2_mode", False))
+    if ep_tp2_mode and num_tokens * 8 >= 524_289:
+        return False
+    tp_size = int(getattr(kernels_obj, "tp_size", 0) or 0)
+    ep_size = tp_size // 2 if ep_tp2_mode else tp_size
+    has_topk_prune = bool(
+        getattr(
+            kernels_obj,
+            "topk_prune_enabled",
+            bool((getattr(kernels_obj, "topk_prune_spec", "") or "").strip()),
+        )
+    )
+    from sglang_tpu.moe.pallas.fused_rs_muse.fused_moe import (
+        fused_rs_m_supported,
+    )
+
+    if not fused_rs_m_supported(
+        num_tokens * 8,
+        ep_size,
+        expert_tp=False,
+        has_topk_prune=has_topk_prune,
+    ):
         return False
     from sglang_tpu.muse_prefill_kernels.causal_chunk_stream import (
         resolve_causal_chunks,
