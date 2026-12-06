@@ -130,6 +130,7 @@ class SparseDecodeConfig:
     tile_snap_max_drop: int = 0
     tile_snap_strag_ratio: float = 0.0
     gmm2_stat_fp8_scale: float = 0.0  # Wave-9.61: opt-in 0-VMEM static-FP8 GMM2 S_g2 (0 = off)
+    rs_stat_fp8_scale: float = 0.0  # Wave-AG-3: opt-in static-FP8 MoE Phase-2 RS wire S_rs (0 = off)
     debug_stop_after: str = ""  # "", "route", "plan", "pack", "experts", "rs"
 
 
@@ -348,6 +349,15 @@ def _read_gmm2_stat_fp8_scale() -> float:
     from sglang_tpu.envs import envs
 
     ev = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_DECODE_STATIC_FP8_GMM2_SCALE", None)
+    val = float(ev.get()) if ev is not None else 0.0
+    return val if val > 0.0 else 0.0
+
+
+def _read_rs_stat_fp8_scale() -> float:
+    """Read opt-in static-FP8 MoE Phase-2 Reduce-Scatter wire scale from ``sglang_tpu.envs``."""
+    from sglang_tpu.envs import envs
+
+    ev = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_DECODE_RS_FP8_SCALE", None)
     val = float(ev.get()) if ev is not None else 0.0
     return val if val > 0.0 else 0.0
 
@@ -732,14 +742,21 @@ def default_sparse_decode_config(
     m_bkts_large = (
         (
             (16, 64, 128)
-            if (ep == 16 and lhs_fp8_mode_eff in ("statx", "perrow"))
+            if (
+                (ep == 16 and lhs_fp8_mode_eff in ("statx", "perrow"))
+                or (ep == 8 and batch_size >= 384)
+            )
             else (16, 32, 64, 128)
         )
         if use_v_tm128
         else (
             (16, 32)
             if (b128_w4a8 and not b128_tm64)
-            else (16, 32, 64)
+            else (
+                (16, 64)
+                if (ep == 16 and not w4a8_eligible and batch_size >= 384)
+                else (16, 32, 64)
+            )
         )
     )
     lhs_fp8_min_m_eff = (
@@ -772,6 +789,7 @@ def default_sparse_decode_config(
         lhs_fp8_min_m=lhs_fp8_min_m_eff,
         lhs_fp8_mode=lhs_fp8_mode_eff,
         gmm2_stat_fp8_scale=gmm2_stat_sc if w4a8_eligible else 0.0,
+        rs_stat_fp8_scale=_read_rs_stat_fp8_scale(),
         rs_wire_bf16=True,
         pair_rs=use_pair_rs,
         bridge_ag=(ep == 8) or use_ep16_bridge_ag,
@@ -5041,6 +5059,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
             op_p.start()
             p1_ops.append(op_p)
 
+        rs_chip_fp8_sc = float(cfg.rs_stat_fp8_scale) if (rows_per_rank >= 16) else 0.0
         chip_ops = []
         for slot in chip_slots:
             pltpu.make_async_copy(
@@ -5054,7 +5073,17 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 pair_f32 = accum_3d[
                     pl.ds(r_off, rows_per_rank), :, :
                 ] + rs_pair_recv[slot].astype(jnp.float32)
-                rs_chip_send[slot] = pair_f32.astype(rs_chip_send.dtype)
+                if rs_chip_fp8_sc > 0.0:
+                    scaled = (
+                        pair_f32
+                        if rs_chip_fp8_sc == 1.0
+                        else (pair_f32 * jnp.float32(rs_chip_fp8_sc))
+                    )
+                    rs_chip_send[slot] = jnp.clip(
+                        scaled, -448.0, 448.0
+                    ).astype(jnp.float8_e4m3fn)
+                else:
+                    rs_chip_send[slot] = pair_f32.astype(rs_chip_send.dtype)
 
             c_ssem = rs_chip_ssem.at[0] if use_batched_ssem else rs_chip_ssem.at[slot]
             op_c = pltpu.make_async_remote_copy(
@@ -5095,15 +5124,32 @@ def run_muse_sparse_experts_and_rs_from_vmem(
             if use_stagger_rs:
                 acc = acc + rs_pair_recv[0, pl.ds(r0, red_rc), :, :].astype(jnp.float32)
                 chip_mask = jnp.int32(num_chips_rs - 1)
-                for slot in range(1, num_chips_rs):
-                    src_c = (chip_rs + jnp.int32(slot)) & chip_mask
-                    acc = acc + rs_chip_recv[src_c, pl.ds(r0, red_rc), :, :].astype(jnp.float32)
+                if rs_chip_fp8_sc > 0.0:
+                    chip_acc = jnp.zeros_like(acc)
+                    for slot in range(1, num_chips_rs):
+                        src_c = (chip_rs + jnp.int32(slot)) & chip_mask
+                        chip_acc = chip_acc + rs_chip_recv[src_c, pl.ds(r0, red_rc), :, :].astype(jnp.float32)
+                    if rs_chip_fp8_sc != 1.0:
+                        chip_acc = chip_acc * jnp.float32(1.0 / rs_chip_fp8_sc)
+                    acc = acc + chip_acc
+                else:
+                    for slot in range(1, num_chips_rs):
+                        src_c = (chip_rs + jnp.int32(slot)) & chip_mask
+                        acc = acc + rs_chip_recv[src_c, pl.ds(r0, red_rc), :, :].astype(jnp.float32)
             else:
+                inv_chip_sc = (
+                    jnp.float32(1.0 / rs_chip_fp8_sc)
+                    if (rs_chip_fp8_sc > 0.0 and rs_chip_fp8_sc != 1.0)
+                    else None
+                )
                 for c in range(num_chips_rs):
+                    chip_val = rs_chip_recv[c, pl.ds(r0, red_rc), :, :].astype(jnp.float32)
+                    if inv_chip_sc is not None:
+                        chip_val = chip_val * inv_chip_sc
                     part_c = jnp.where(
                         c == chip_rs,
                         rs_pair_recv[c, pl.ds(r0, red_rc), :, :].astype(jnp.float32),
-                        rs_chip_recv[c, pl.ds(r0, red_rc), :, :].astype(jnp.float32),
+                        chip_val,
                     )
                     acc = acc + part_c
             owner_3d[pl.ds(r0, red_rc), :, :] = acc.astype(jnp.bfloat16)
@@ -6117,6 +6163,11 @@ def build_muse_sparse_scratch_shapes(
         )
     rows_per_owner = 1 if rows_per_rank == 0 else rows_per_rank
     rs_wire_dtype = jnp.bfloat16 if config.rs_wire_bf16 else jnp.float32
+    rs_chip_wire_dtype = (
+        jnp.float8_e4m3fn
+        if (use_pair_rs and config.rs_stat_fp8_scale > 0.0 and rows_per_rank >= 16)
+        else rs_wire_dtype
+    )
     if config.rs_wire_bf16:
         scratch_shapes.append(vmem((batch_size, 32, 128), jnp.bfloat16))
     if use_pair_rs:
@@ -6124,8 +6175,8 @@ def build_muse_sparse_scratch_shapes(
         scratch_shapes.extend(
             [
                 vmem((num_chips_rs, rows_per_owner, 32, 128), rs_wire_dtype),
-                vmem((num_chips_rs, rows_per_owner, 32, 128), rs_wire_dtype),
-                vmem((num_chips_rs, rows_per_owner, 32, 128), rs_wire_dtype),
+                vmem((num_chips_rs, rows_per_owner, 32, 128), rs_chip_wire_dtype),
+                vmem((num_chips_rs, rows_per_owner, 32, 128), rs_chip_wire_dtype),
                 sem((num_chips_rs,)),
                 sem((num_chips_rs,)),
                 sem((num_chips_rs,)),
@@ -6368,6 +6419,7 @@ def fused_decode_sparse_from_logits(
         f"{f'_rc{config.free_rank_cap}' if config.free_rank_cap else ''}"
         f"{f'_ts{config.tile_snap_rows}' if config.tile_snap_rows else ''}"
         f"{f'_sg2_{int(round(config.gmm2_stat_fp8_scale * 100))}' if config.gmm2_stat_fp8_scale > 0.0 else ''}"
+        f"{f'_rsf_{int(round(config.rs_stat_fp8_scale * 100))}' if config.rs_stat_fp8_scale > 0.0 else ''}"
         f"{f'_lmm{config.lhs_fp8_min_m}' if (config.lhs_fp8 and config.lhs_fp8_min_m > 0) else ''}"
         f"{'_dfp' if has_free_params_arg else ''}"
     )

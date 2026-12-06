@@ -624,6 +624,10 @@ class TpuEnvs:
     # 0.0 = off). Direct-writes static FP8 into act_2d_buf.bitcast(fp8), skipping _prequant_lhs_row
     # and applying exact eff_eps = 1e-8 * S_g2^2 in post_expert_norm.
     SGLANG_TPU_MUSE_KERNEL_DECODE_STATIC_FP8_GMM2_SCALE = EnvFloat(0.0)
+    # Opt-in static-FP8 MoE Phase-2 Reduce-Scatter wire scale S_rs (e.g. 1.0, 2.0, or 6.0;
+    # 0.0 = off). Compresses off-chip MoE RS wires (rs_chip_send/rs_chip_recv) to float8_e4m3fn
+    # when pair_rs=True and rows_per_rank >= 16 (at S_rs == 1.0, skips send/recv scale muls).
+    SGLANG_TPU_MUSE_KERNEL_DECODE_RS_FP8_SCALE = EnvFloat(0.0)
     # Muse Wave-7B: allow DECODE_REPLICA_SLOTS > 0 alongside PREFILL_EPLB_STATS_PATH when
     # PrefillEplbManager._refresh_decode_replicas keeps _fused_decode_rep_* synchronized.
     SGLANG_TPU_MUSE_KERNEL_DECODE_SYNC_PREFILL_EPLB = EnvBool(False)
