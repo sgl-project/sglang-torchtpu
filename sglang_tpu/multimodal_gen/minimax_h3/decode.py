@@ -282,7 +282,6 @@ class FlatDecodeState:
     results: dict[int, torch.Tensor] = dataclasses.field(default_factory=dict)
     mismatches: list[torch.Tensor] = dataclasses.field(default_factory=list)
     template: torch.Tensor | None = None
-    unit_meta: tuple | None = None  # a batched unit's (shape, dtype, device)
     wave: int = 0  # the next wave to decode
     clip: int = 0  # the next clip the stock tiled decode asks for
     tiles: list[torch.Tensor] | None = None  # that clip's tiles until its gather
@@ -290,7 +289,7 @@ class FlatDecodeState:
     def _decode_wave(self, index: int, wave: Wave) -> None:
         width = max(wave.counts)
         if self.batch > 1:
-            self._gather(wave, self._decode_batched(index, wave, width))
+            self._gather(wave, self._decode_batched(wave, width))
             return
         local = [self.vae.decode(self.plan.units[u]) for u in wave.units_of(self.rank)]
         if local:
@@ -315,7 +314,7 @@ class FlatDecodeState:
             for k, unit in enumerate(wave.units_of(src)):
                 self.results[unit] = tensors[k]
 
-    def _decode_batched(self, index: int, wave: Wave, width: int) -> torch.Tensor:
+    def _decode_batched(self, wave: Wave, width: int) -> torch.Tensor:
         """This rank's units of the wave in calls of up to ``batch`` units
         (vae_opt.unit_calls), stacked [width, 1, ...] for the gather."""
         from sglang_tpu.multimodal_gen.minimax_h3.vae_opt import unit_calls
@@ -331,15 +330,6 @@ class FlatDecodeState:
             if stacked is None:
                 stacked = out.new_empty((width, 1, *out.shape[1:]))
             stacked[start : start + out.shape[0]].copy_(out.unsqueeze(1))
-        if stacked is None:
-            if self.unit_meta is None:
-                raise RuntimeError(
-                    f"MiniMax H3 flat decode: rank {self.rank} has no unit to pad "
-                    f"wave {index}"
-                )
-            shape, dtype, device = self.unit_meta
-            return torch.zeros((width, *shape), dtype=dtype, device=device)
-        self.unit_meta = (tuple(stacked.shape[1:]), stacked.dtype, stacked.device)
         if len(mine) < width:
             stacked[len(mine) :].zero_()
         return stacked
