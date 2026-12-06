@@ -56,10 +56,3 @@ def flash_parts(qh, ql, kh, kl, vh, vl, seq=None):
         out = (eh @ vh + eh @ vl) + (el @ vh + el @ vl)
         out = out / (eh.sum(-1, keepdim=True) + el.sum(-1, keepdim=True))
     return out.transpose(1, 2).reshape(batch, rows, width)
-
-
-def flash_attention(q, k, v):
-    """softmax(q k^T / 8) v as the flash kernel computes it, on fp16
-    [batch, tokens, heads * 64] q/k/v, rounded to fp16 once."""
-    parts = [p for t in (q, k, v) for p in bf16_parts(t.float())]
-    return flash_parts(*parts).to(torch.float16)
