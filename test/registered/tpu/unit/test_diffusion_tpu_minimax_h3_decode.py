@@ -660,7 +660,17 @@ class StageCase(CustomTestCase):
 
     @classmethod
     def setUpClass(cls):
+        from sglang_tpu.multimodal_gen.platform import TpuOOTPlatform
+
         torch.set_num_threads(1)
+        # The TPU platform's host encoder, on these CPU threads.
+        cls.enterClassContext(
+            patch.object(
+                encode_while_decoding.current_platform,
+                "supports_host_video_encoder",
+                TpuOOTPlatform.supports_host_video_encoder,
+            )
+        )
         cls.server_args = _server_args()
         cls.video_vae = _tiny_video_vae()
         cls.audio_vae = _tiny_audio_vae()
@@ -808,6 +818,7 @@ class TestStreamGate(CustomTestCase):
         from sglang_tpu.multimodal_gen.platform import TpuOOTPlatform
 
         self.assertFalse(TpuOOTPlatform.supports_vae_torch_compile())
+        self.assertTrue(TpuOOTPlatform.supports_host_video_encoder())
         batch = _batch(None, None, "clip.mp4")
         server_args = _server_args()
         server_args.enable_torch_compile = True
