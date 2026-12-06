@@ -688,7 +688,8 @@ class _Vouching:
     its denoise loop: ``heads`` ([L, heads] int32), the heads its next step
     tries at a fixed max (its last step's vouched heads; zeros before its
     first step), and ``tally`` ([2] int32), its recomputed steps and the
-    heads its steps ran at a fixed max beyond the proven layers."""
+    model's heads its steps ran at a fixed max beyond the proven layers (not
+    the zero ones of ``pack.padded_heads``)."""
 
     __slots__ = ("request_id", "heads", "tally")
 
@@ -767,8 +768,8 @@ class H3MegakernelStack(nn.Module):
             self._vouching = self._fresh_vouching(request_id)
 
     def end_request(self) -> tuple[int, int] | None:
-        """The request's (recomputed steps, heads its steps ran at a fixed
-        max beyond the proven layers), read from device once, or None
+        """The request's (recomputed steps, the model's heads its steps ran at
+        a fixed max beyond the proven layers), read from device once, or None
         without vouching; its vouched heads are dropped."""
         vouching, self._vouching = self._vouching, None
         if vouching is None:
@@ -964,6 +965,14 @@ class H3MegakernelStack(nn.Module):
                 *weights,
                 *structure,
             )
+            if self.real_heads != self.heads:
+                # The op counts the heads a step tried when it kept the try,
+                # the zero ones (pack.padded_heads) too: keep the model's.
+                kept = tally[0] == vouching.tally[0]
+                padding = (vouching.heads[:, self.real_heads :] != 0).sum(
+                    dtype=torch.int32
+                )
+                tally = torch.stack((tally[0], tally[1] - kept * padding))
             # Device tensors only: the next step reads them on device.
             vouching.heads, vouching.tally = heads, tally
         self.calls += 1

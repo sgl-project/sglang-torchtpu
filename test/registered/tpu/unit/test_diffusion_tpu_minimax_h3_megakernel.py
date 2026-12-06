@@ -1743,7 +1743,7 @@ class TestVouchedHeads(CustomTestCase):
             ulysses_active=True,
         )
 
-    def _stack(self, op, margin=1.1, model=None):
+    def _stack(self, op, margin=1.1, model=None, real_heads=None):
         model = model or _bare_model()
         stack = hook.H3MegakernelStack(
             model,
@@ -1753,6 +1753,7 @@ class TestVouchedHeads(CustomTestCase):
             _kernel_config(self.arch, self.layers),
             devices=1,
             options=hook.Options(vouch_margin=margin),
+            real_heads=real_heads,
         )
         model.blocks = torch.nn.ModuleList([stack])
         return stack
@@ -1804,6 +1805,23 @@ class TestVouchedHeads(CustomTestCase):
             "; 2.7 heads a step at a fixed max beyond the proven layers, "
             "1 step(s) recomputed with the proven layers only",
         )
+
+    def test_the_tally_counts_the_models_own_heads(self):
+        # The model has 1 of the stack's 2 heads (pack.padded_heads added the
+        # other, a zero head). The op counts the heads a step tried when it
+        # kept the try, the zero head too; the stack's tally keeps the
+        # model's. Step 2 tries 3 heads, 1 of them the zero head, and keeps
+        # the try; step 3 is recomputed.
+        vouched = torch.tensor([[1, 0], [1, 1]], dtype=torch.int32)
+        steps = iter(((0, 0), (0, 3), (1, 0)))
+
+        def op(x, onehot, cos, sin, tables, used, vouch, tally, *weights):
+            return x, vouched, tally + torch.tensor(next(steps), dtype=torch.int32)
+
+        stack = self._stack(op, real_heads=1)
+        stack.begin_request("a")
+        self._steps(stack, 3, SimpleNamespace(request_id="a"))
+        self.assertEqual(stack.end_request(), (1, 2))
 
     def test_a_forward_outside_a_request_tries_no_heads_and_keeps_none(self):
         record = []
@@ -2681,6 +2699,8 @@ def _served_small_errors(heads: int | None = None) -> dict:
                     max_seqlen=used,
                     ulysses_active=True,
                 )
+        # The model's heads the last step vouched for (end_request drops them).
+        vouched = int(mk._vouching.heads[:, : mk.real_heads].count_nonzero())
         tally = mk.end_request()
 
         def start(options):
@@ -2709,6 +2729,7 @@ def _served_small_errors(heads: int | None = None) -> dict:
         "default": default,
         "sharded": [shard.first, shard.end, shard.per_rank],
         "tally": list(tally),
+        "vouched": vouched,
         "heads": [mk.real_heads, mk.config.heads],
         "finite": all(bool(np.isfinite(call["rows"]).all()) for call in calls),
         "kernel": kernel,
@@ -2756,6 +2777,9 @@ class TestServedOptionsSmall(CustomTestCase):
         self.assertEqual(errors["levers"], sorted(_SERVED_LEVERS))
         self.assertEqual(errors["structures"], [errors["want"]] * _SERVED_STEPS)
         self.assertTrue(errors["finite"])
+        # The model's own heads (the zero head is always vouched) vouched and
+        # ran at a fixed max.
+        self.assertGreater(errors["vouched"], 0)
         self.assertGreater(errors["tally"][1], 0)
         for step, (kernel, floor) in enumerate(zip(errors["kernel"], errors["floor"])):
             self.assertLess(kernel, _FLOOR_RATIO * floor, step)
