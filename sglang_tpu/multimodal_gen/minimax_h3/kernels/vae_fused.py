@@ -12,7 +12,8 @@ to fp16 13 times; here only the FFN activation (w2's fp16 input) is, and a
 bf16 hi + lo operand keeps 16 significant bits (fp16: 11). Activations are
 [batch, rows, width], rows a multiple of 8 (XLA's default layout is Mosaic's).
 Weights come as fp16 bits (int16, split in the kernels) or as their exact bf16
-hi and lo held outside ([2, n, k], from :func:`split_weight`): the same values.
+hi and lo held outside ([2, n, k], from :func:`split_weight`): the same values
+on the same grids, so the same bits.
 
 The grids were tuned on tpu7x (each choice checked bit for bit against the
 others): the gate kernel takes one row piece a step, the flash kernel two query
@@ -222,10 +223,11 @@ def fused_residual(x, weight, bias, scale, h, *, interpret=False):
     (int16), weight [n, k] fp16 bits or [2, n, k] its bf16 hi and lo, bias
     [1, n] int16, scale [n] f32, h [batch, rows, n] f32 -> f32."""
     (batch, rows, k), n, split = x.shape, weight.shape[-2], weight.ndim == 3
-    tn = 512 if n % 512 == 0 and not split else GRANULE
-    tm = _row_block(
-        rows, k * (2 * x.dtype.itemsize + 4) + tn * 16, tn * k * 4 * (1 + split)
-    )
+    # One grid for both weight forms, since on TPU the sums depend on the
+    # column tile: 512 wide at k <= 2,048 (the out projection), else 256 (w2's
+    # held split leaves no room for 512), and the held split's row block.
+    tn = 512 if n % 512 == 0 and k <= 2048 else GRANULE
+    tm = _row_block(rows, k * (2 * x.dtype.itemsize + 4) + tn * 16, tn * k * 8)
     tile = pl.BlockSpec((None, tm, tn), lambda b, i, j: (b, i, j))
     vector = pl.BlockSpec((1, tn), lambda b, i, j: (0, j))
     specs = [pl.BlockSpec((None, tm, k), lambda b, i, j: (b, i, 0))]
@@ -249,7 +251,8 @@ def fused_gate(x, norm, weight, bias, eps, *, interpret=False):
     tn = 512
     if half_n % tn:
         raise ValueError(f"gate and up widths must be multiples of {tn}, got {half_n}")
-    tm = _row_block(rows, k * 12 + GRANULE * 4 + tn * 4, 2 * tn * k * 4 * (1 + split))
+    # The held split's VMEM for either weight form: one grid, the same bits.
+    tm = _row_block(rows, k * 12 + GRANULE * 4 + tn * 4, 2 * tn * k * 8)
     up = half_n // tn
     specs = [pl.BlockSpec((None, tm, k), lambda b, i, j: (b, i, 0))]
     specs += [pl.BlockSpec((1, k), lambda b, i, j: (0, 0))]
@@ -297,7 +300,8 @@ def fused_qkv(
     if heads % STEP_HEADS:
         raise ValueError(f"heads must be a multiple of {STEP_HEADS}, got {heads}")
     per_row = k * 12 + GRANULE * 4 + width * 24 + 2048
-    tm = _row_block(rows, per_row, 3 * width * k * 4 * (1 + split))
+    # The held split's VMEM for either weight form: one grid, the same bits.
+    tm = _row_block(rows, per_row, 3 * width * k * 8)
     w = weight.reshape(*weight.shape[:-2], heads, 3, HEAD, k)
     specs = [pl.BlockSpec((None, tm, k), lambda b_, i, j: (b_, i, 0))]
     specs += [pl.BlockSpec((1, k), lambda b_, i, j: (0, 0))]
