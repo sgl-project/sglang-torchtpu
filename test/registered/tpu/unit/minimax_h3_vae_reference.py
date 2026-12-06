@@ -132,10 +132,3 @@ def split_weight(bits):
 
 # The fused ops' arithmetic in the order kernels/vae_fused.py ops() returns them.
 OPS = (fused_qkv, fused_residual, fused_gate, flash_parts, split_weight)
-
-
-def flash_attention(q, k, v):
-    """softmax(q k^T / 8) v as the flash kernel computes it, on fp16
-    [batch, tokens, heads * 64] q/k/v, rounded to fp16 once."""
-    parts = [p for t in (q, k, v) for p in bf16_parts(t.float())]
-    return flash_parts(*parts).to(torch.float16)

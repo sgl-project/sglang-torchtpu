@@ -196,13 +196,15 @@ class TestFlashAttention(CustomTestCase):
     def test_matches_the_reference_arithmetic(self):
         # Odd token counts: padded key rows and a ragged last query block.
         for batch, tokens, heads, seed, blocks in (
-            (2, 300, 4, 3, None),
+            (2, 300, 4, 3, 1),
             (1, 1797, 4, 0, 2),
-            (1, 1797, 2, 4, None),
+            (1, 1797, 2, 4, 3),
         ):
             q, k, v = _qkv(batch, tokens, heads, seed)
             parts = _parts(q, k, v)
-            call = functools.partial(fa.flash_call, batch, tokens, heads, blocks=blocks)
+            call = functools.partial(
+                fa.flash_call, batch, tokens, heads, rows=tokens, blocks=blocks
+            )
             kernel = _interpret(
                 lambda *p, interpret: call(interpret=interpret)(*p), *parts
             )
@@ -238,14 +240,16 @@ class TestFlashAttention(CustomTestCase):
                 _host_bits(
                     fa.flash_call(2, 60, 4, rows=64, blocks=b, interpret=True)(*parts)
                 )
-                for b in (None, 1, 2, 4)
+                for b in (1, 2, 4)
             ]
         self.assertTrue(all(np.array_equal(o[0], outs[0][0]) for o in outs))
 
     def test_ignores_what_padding_holds(self):
         q, k, v = _qkv(1, 200, 2, 5)
         parts = [_jax(p) for p in _parts(q, k, v)]
-        # 200 keys in a 256-row block: NaN in the rows past the array.
+        # 200 tokens in 256 rows, NaN in the rows past them (queries and
+        # keys), as a unit's 1,797 tokens sit in 1,800 rows; the second query
+        # block holds tokens and padding.
         padded = [
             jnp.pad(
                 p.astype(jnp.float32), ((0, 0), (0, 56), (0, 0)), constant_values=np.nan
@@ -253,12 +257,12 @@ class TestFlashAttention(CustomTestCase):
             for p in parts
         ]
         with jax.default_device(CPU):
-            out = np.asarray(fa.flash_call(1, 200, 2, interpret=True)(*parts))
-            out_nan = np.asarray(
-                fa.flash_call(1, 200, 2, interpret=True)(*[p[:, :200] for p in padded])
-            )
+            call = fa.flash_call(1, 200, 2, rows=200, blocks=2, interpret=True)
+            out = np.asarray(call(*parts))
+            call = fa.flash_call(1, 200, 2, rows=256, blocks=2, interpret=True)
+            out_nan = np.asarray(call(*padded))
         self.assertTrue(np.isfinite(out).all())
-        np.testing.assert_array_equal(out, out_nan)
+        np.testing.assert_array_equal(out_nan[:, :200], out)
         exact = _exact_attention(q, k, v, 2).numpy()
         self.assertLess(np.abs(out - exact).max(), 2e-3)
 
