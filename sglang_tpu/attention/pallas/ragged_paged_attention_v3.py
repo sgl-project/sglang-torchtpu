@@ -405,14 +405,8 @@ def _shift_right_u32_chunk_p(
     rparams,
     valid_rows=None,
 ):
-    """0-ULP unrolled in-place right shift of ``n_v_static * 32`` FP8 rows; returns new carry."""
+    """0-ULP 1-roll unrolled in-place right shift of ``n_v_static * 32`` FP8 rows; returns new carry."""
     idx0, lt0, is_last, sh_r, sh_l, m_nz, z8, cmask = rparams
-
-    def _comb(r_lo, r_hi, r7_hi):
-        w0 = jnp.where(lt0, r_lo, r_hi)
-        w1 = jnp.where(is_last, r7_hi, pltpu.roll(w0, shift=7, axis=0))
-        return (w0 >> sh_r) | ((w1 & m_nz) << sh_l)
-
     v_top = vmem_u32_ref[
         pl.ds(pl.multiple_of(base_u32_row + (n_v_static - 1) * 8, 8), 8), c_sl
     ]
@@ -421,7 +415,11 @@ def _shift_right_u32_chunk_p(
             jnp.clip(valid_rows - (n_v_static - 1) * 32, 0, 32)
         )
     r_hi = jnp.take_along_axis(v_top, idx0, axis=0)
-    new_carry = _comb(r_hi, z8, z8)
+    w_c = jnp.where(lt0, r_hi, z8)
+    r7_nxt = pltpu.roll(w_c, shift=7, axis=0)
+    new_carry = (w_c >> sh_r) | (
+        (jnp.where(is_last, z8, r7_nxt) & m_nz) << sh_l
+    )
     for b in range(n_v_static - 1, 0, -1):
         vb = vmem_u32_ref[
             pl.ds(pl.multiple_of(base_u32_row + (b - 1) * 8, 8), 8), c_sl
@@ -431,11 +429,18 @@ def _shift_right_u32_chunk_p(
                 jnp.clip(valid_rows - (b - 1) * 32, 0, 32)
             )
         r_lo = jnp.take_along_axis(vb, idx0, axis=0)
+        w0 = jnp.where(lt0, r_lo, r_hi)
+        r7_w0 = pltpu.roll(w0, shift=7, axis=0)
+        w1 = jnp.where(is_last, r7_nxt, r7_w0)
         vmem_u32_ref[
             pl.ds(pl.multiple_of(base_u32_row + b * 8, 8), 8), c_sl
-        ] = _comb(r_lo, r_hi, pltpu.roll(r_hi, shift=7, axis=0))
+        ] = (w0 >> sh_r) | ((w1 & m_nz) << sh_l)
         r_hi = r_lo
-    sh0 = _comb(z8, r_hi, pltpu.roll(r_hi, shift=7, axis=0))
+        r7_nxt = r7_w0
+    w0_0 = jnp.where(lt0, z8, r_hi)
+    r7_0 = pltpu.roll(w0_0, shift=7, axis=0)
+    w1_0 = jnp.where(is_last, r7_nxt, r7_0)
+    sh0 = (w0_0 >> sh_r) | ((w1_0 & m_nz) << sh_l)
     vmem_u32_ref[pl.ds(pl.multiple_of(base_u32_row, 8), 8), c_sl] = (
         carry_u32 & cmask
     ) | (sh0 & ~cmask)
@@ -443,21 +448,29 @@ def _shift_right_u32_chunk_p(
 
 
 def _shift_left_u32_vregs(tiles, nxt_tile, params):
-    """0-ULP VREG left shift of ``n * 32`` FP8 rows (``n`` (8,128) u32 tiles + lookahead)."""
+    """0-ULP streaming VREG left shift of ``n * 32`` FP8 rows (``n`` (8,128) u32 tiles + lookahead)."""
     idx0, lt0, is_last, sh_r, sh_l, m_nz = params
     n = len(tiles)
-    r_arr = [jnp.take_along_axis(t, idx0, axis=0) for t in tiles]
-    r_la = jnp.take_along_axis(nxt_tile, idx0, axis=0)
-    w_arr = [
-        jnp.where(lt0, r_arr[b], r_arr[b + 1] if (b + 1) < n else r_la)
-        for b in range(n)
-    ]
-    r7_arr = [pltpu.roll(w, shift=7, axis=0) for w in w_arr]
-    r7_la = pltpu.roll(r_la, shift=7, axis=0)
+    r_prev = jnp.take_along_axis(tiles[0], idx0, axis=0)
+    r_cur = jnp.take_along_axis(tiles[1] if n > 1 else nxt_tile, idx0, axis=0)
+    w_cur = jnp.where(lt0, r_prev, r_cur)
+    r7_cur = pltpu.roll(w_cur, shift=7, axis=0)
+    r_prev = r_cur
     res = []
-    for b in range(n):
-        w1 = jnp.where(is_last, r7_arr[b + 1] if (b + 1) < n else r7_la, r7_arr[b])
-        res.append((w_arr[b] >> sh_r) | ((w1 & m_nz) << sh_l))
+    for b in range(n - 1):
+        r_nxt = jnp.take_along_axis(
+            tiles[b + 2] if (b + 2) < n else nxt_tile, idx0, axis=0
+        )
+        w_nxt = jnp.where(lt0, r_prev, r_nxt)
+        r7_nxt = pltpu.roll(w_nxt, shift=7, axis=0)
+        w1 = jnp.where(is_last, r7_nxt, r7_cur)
+        res.append((w_cur >> sh_r) | ((w1 & m_nz) << sh_l))
+        w_cur = w_nxt
+        r7_cur = r7_nxt
+        r_prev = r_nxt
+    r7_la = pltpu.roll(r_prev, shift=7, axis=0)
+    w1_last = jnp.where(is_last, r7_la, r7_cur)
+    res.append((w_cur >> sh_r) | ((w1_last & m_nz) << sh_l))
     return res
 
 
@@ -3745,17 +3758,16 @@ def _stationary_q_v2_process(
                             c_sl_ep = pl.ds(
                                 pl.multiple_of(s_ep * 128, 128), 128
                             )
-                            carry_c = carry_u32_ep[:, c_sl_ep]
-                            for h_i in range(bq_sz // 256):
-                                carry_c = _shift_right_u32_chunk_p(
+                            bo_u32_ep[pl.ds(bq_sz // 4, 8), c_sl_ep] = (
+                                _shift_right_u32_chunk_p(
                                     bo_u32_ep,
-                                    h_i * 64,
-                                    8,
+                                    0,
+                                    bq_sz // 32,
                                     c_sl_ep,
-                                    carry_c,
+                                    carry_u32_ep[:, c_sl_ep],
                                     orp_ep,
                                 )
-                            bo_u32_ep[pl.ds(bq_sz // 4, 8), c_sl_ep] = carry_c
+                            )
                 else:
                     for s in range(sq_pairs):
                         h0 = 2 * s
@@ -3926,17 +3938,16 @@ def _stationary_q_v2_process(
                                 c_sl_f = pl.ds(
                                     pl.multiple_of(s_f * 128, 128), 128
                                 )
-                                carry_c = carry_u32_ref[:, c_sl_f]
-                                for h_i in range(bq_sz // 256):
-                                    carry_c = _shift_right_u32_chunk_p(
+                                carry_u32_ref[:, c_sl_f] = (
+                                    _shift_right_u32_chunk_p(
                                         bo_u32,
-                                        h_i * 64,
-                                        8,
+                                        0,
+                                        bq_sz // 32,
                                         c_sl_f,
-                                        carry_c,
+                                        carry_u32_ref[:, c_sl_f],
                                         orp,
                                     )
-                                carry_u32_ref[:, c_sl_f] = carry_c
+                                )
                         else:
                             lt_lead16 = row16_f < lead_f
 
@@ -11117,6 +11128,17 @@ def _ragged_paged_attention_kernel_loop(
                         lax.broadcasted_iota(jnp.int32, (128, head_dim), 1)
                         < 64
                     )
+
+                    def _pk_bd4_1sel(w):
+                        w_v = pltpu.roll(w, shift=64, axis=1)
+                        pk_lo = (w & jnp.uint32(0x00FF00FF)) | (
+                            (w_v & jnp.uint32(0x00FF00FF)) << jnp.uint32(8)
+                        )
+                        pk_hi = (
+                            (w_v >> jnp.uint32(8)) & jnp.uint32(0x00FF00FF)
+                        ) | (w & jnp.uint32(0xFF00FF00))
+                        return jnp.where(lo_h, pk_lo, pk_hi)
+
                     def _load_bd4_w(bnew_r4, kvp=None):
                         if kvp is None:
                             return bnew_u32[pl.ds(bnew_r4, 128)]
@@ -11139,14 +11161,7 @@ def _ragged_paged_attention_kernel_loop(
                             t0 = tok_base + 4 * r_iota + jnp.where(lo_h, 0, 1)
                             t1 = tok_base + 4 * r_iota + jnp.where(lo_h, 2, 3)
                             old_p = dst_u32[pl.ds(row_base, 128)]
-                            w = _load_bd4_w(bnew_r4, kvp)
-                            w_v = pltpu.roll(w, shift=64, axis=1)
-                            k_sel = jnp.where(lo_h, w, w_v >> jnp.uint32(8))
-                            v_sel = jnp.where(lo_h, w_v, w >> jnp.uint32(8))
-                            packed = (k_sel & jnp.uint32(0x00FF00FF)) | (
-                                (v_sel & jnp.uint32(0x00FF00FF))
-                                << jnp.uint32(8)
-                            )
+                            packed = _pk_bd4_1sel(_load_bd4_w(bnew_r4, kvp))
                             new_lo = packed & jnp.uint32(0xFFFF)
                             new_hi = (packed >> jnp.uint32(16)) & jnp.uint32(
                                 0xFFFF
@@ -11179,32 +11194,19 @@ def _ragged_paged_attention_kernel_loop(
                             @pl.when(kv_sh_l == 0)
                             def _pk_bd4_f0():
                                 for b_loc in range(bkv_sz // 512):
-                                    w = bnew_u32[pl.ds(b_loc * 128, 128)]
-                                    w_v = pltpu.roll(w, shift=64, axis=1)
-                                    k_sel = jnp.where(lo_h, w, w_v >> jnp.uint32(8))
-                                    v_sel = jnp.where(lo_h, w_v, w >> jnp.uint32(8))
                                     dst_u32[pl.ds(b_loc * 128, 128)] = (
-                                        k_sel & jnp.uint32(0x00FF00FF)
-                                    ) | (
-                                        (v_sel & jnp.uint32(0x00FF00FF))
-                                        << jnp.uint32(8)
+                                        _pk_bd4_1sel(
+                                            bnew_u32[pl.ds(b_loc * 128, 128)]
+                                        )
                                     )
 
                             @pl.when(kv_sh_l > 0)
                             def _pk_bd4_fsh():
                                 kvp_f = _prep_u32_left_params(kv_sh_l)
-
-                                @pl.loop(0, bkv_sz // 512, unroll=False)
-                                def _pk_bd4_fsh_lp(b_loc):
-                                    w = _load_bd4_w(pl.multiple_of(b_loc * 128, 128), kvp_f)
-                                    w_v = pltpu.roll(w, shift=64, axis=1)
-                                    k_sel = jnp.where(lo_h, w, w_v >> jnp.uint32(8))
-                                    v_sel = jnp.where(lo_h, w_v, w >> jnp.uint32(8))
-                                    dst_u32[pl.ds(pl.multiple_of(b_loc * 128, 128), 128)] = (
-                                        k_sel & jnp.uint32(0x00FF00FF)
-                                    ) | (
-                                        (v_sel & jnp.uint32(0x00FF00FF))
-                                        << jnp.uint32(8)
+                                for b_loc in range(bkv_sz // 512):
+                                    r_b = b_loc * 128
+                                    dst_u32[pl.ds(r_b, 128)] = _pk_bd4_1sel(
+                                        _load_bd4_w(r_b, kvp_f)
                                     )
 
                         @pl.when(jnp.logical_not(is_full_new_c))
@@ -11462,13 +11464,19 @@ def _ragged_paged_attention_kernel_loop(
                             @pl.when(kv_sh_l > 0)
                             def _pk_d2_fsh():
                                 kvp_d = _prep_u32_left_params(kv_sh_l)
+                                u_d2 = 4 if ((bkv_sz // 256) % 4 == 0) else 1
 
-                                @pl.loop(0, bkv_sz // 256, unroll=False)
-                                def _pk_d2_fsh_lp(b_loc):
-                                    pb = pl.multiple_of(b_loc * 128, 128)
-                                    lo_p, hi_p = _d2_pairs_64(pl.multiple_of(b_loc * 64, 64), kvp_d)
-                                    dst_u32[pl.ds(pb, 64, 2)] = lo_p
-                                    dst_u32[pl.ds(pb + 1, 64, 2)] = hi_p
+                                @pl.loop(0, (bkv_sz // 256) // u_d2, unroll=False)
+                                def _pk_d2_fsh_lp(b_g):
+                                    for sub in range(u_d2):
+                                        b_loc = u_d2 * b_g + sub
+                                        pb = pl.multiple_of(b_loc * 128, 128)
+                                        lo_p, hi_p = _d2_pairs_64(
+                                            pl.multiple_of(b_loc * 64, 64),
+                                            kvp_d,
+                                        )
+                                        dst_u32[pl.ds(pb, 64, 2)] = lo_p
+                                        dst_u32[pl.ds(pb + 1, 64, 2)] = hi_p
 
                         @pl.when(jnp.logical_not(is_full_new_d))
                         def _pk2d_d2_part():
