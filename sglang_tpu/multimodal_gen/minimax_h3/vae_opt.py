@@ -287,8 +287,8 @@ def fused_decoder_reason(vae) -> str | None:
         attn = getattr(block, "attn", None)
         if getattr(attn, "dim_head", None) != FLASH_HEAD_DIM:
             return f"block {index}: head_dim {getattr(attn, 'dim_head', None)}, not 64"
-        if getattr(attn, "heads", 1) % 2:
-            return f"block {index}: an odd head count ({attn.heads})"
+        if getattr(attn, "heads", 1) % 4:
+            return f"block {index}: {attn.heads} heads, not a multiple of 4"
         for name in ("norm_q", "norm_k"):
             norm = getattr(attn, name, None)
             if not isinstance(norm, torch.nn.RMSNorm) or norm.weight is not None:
@@ -304,10 +304,8 @@ def _fused_wanted(vae, z) -> bool:
     on TPU, outside any compiled region) and the int16 operands held."""
     if not isinstance(z, torch.Tensor):
         return False
-    device_type = z.device.type
-    if not torch.is_autocast_enabled(device_type):
-        return False
-    if torch.get_autocast_dtype(device_type) != torch.float16:
+    autocast = torch.is_autocast_enabled(z.device.type)
+    if not autocast or torch.get_autocast_dtype(z.device.type) != torch.float16:
         return False
     known = _fused_decoders.get(id(vae))
     if known is None:
@@ -389,7 +387,7 @@ def _hold_fused_operands(vae, z) -> bool:
     heads = {id(block.attn.to_qkv): block.attn.heads for block in blocks}
     with torch.no_grad(), torch.autocast(device_type=device.type, enabled=False):
         for m in stale:
-            bias = _fp16(m.bias)
+            bias = m.bias.detach().to(torch.float16)
             if id(m) in heads:
                 bias = bias.view(heads[id(m)], 3, -1).transpose(0, 1).reshape(3, -1)
                 bias = torch.cat([bias, bias.new_zeros(5, bias.shape[1])])
@@ -440,15 +438,11 @@ def note_stage_room_after(original, stage, batch, server_args):
         note_stage_room(getattr(stage, "video_vae", None))
 
 
-def _fp16(t):
-    return t.detach().to(torch.float16)
-
-
 def _bits(t, rows: int | None = None):
     """``t``'s fp16 bits as int16 [rows, -1], in a buffer of their own (on TPU
     a dtype view of an fp16 buffer, or its clone, stays a view that every block
     program call would copy again)."""
-    t = _fp16(t).contiguous()
+    t = t.detach().to(torch.float16).contiguous()
     return t.reshape(t.shape[0] if rows is None else rows, -1).view(torch.int16) & -1
 
 
@@ -476,8 +470,8 @@ def fused_tables(rotary_pos_emb, rows: int) -> torch.Tensor:
 def fused_block_fits(block, hidden_states, rotary_pos_emb) -> bool:
     """Whether the fused kernels take this block and input: an f32 [batch,
     rows, width] residual (rows: the tokens or :func:`_fused_rows` of them),
-    weighted RMSNorms, scaled residuals, a gated SiLU FFN, heads in fours with
-    one q/k eps, held operands with sides in 256s, one rotary table."""
+    weighted RMSNorms, scaled residuals, a gated SiLU FFN in 512s, heads in
+    fours with one q/k eps, held operands with sides in 256s, one rotary table."""
     attn, ff, h = block.attn, block.ff, hidden_states
     cos = rotary_pos_emb[0] if rotary_pos_emb else None
     linears = (attn.to_qkv, attn.to_out, ff.w1, ff.w2)
@@ -504,7 +498,7 @@ def fused_block_fits(block, hidden_states, rotary_pos_emb) -> bool:
         )
         and [tuple(b.shape[-2:]) for b in bits] == shapes
         and width % 256 == 0
-        and ffn % 256 == 0
+        and ffn % 512 == 0
     )
 
 
@@ -512,7 +506,7 @@ def fused_block(block, hidden_states, rotary_pos_emb):
     """The block as kernels/vae_fused.py computes it (five custom calls). Rows
     past the tokens are padding (made and dropped here if the input has none);
     rotary_pos_emb may carry the tables third."""
-    attn, ff = block.attn, block.ff
+    attn, ff, norm1, norm2 = block.attn, block.ff, block.norm1, block.norm2
     rows, tokens = hidden_states.shape[1], rotary_pos_emb[0].shape[1]
     padded = _fused_rows(tokens)
     h = hidden_states
@@ -523,14 +517,6 @@ def fused_block(block, hidden_states, rotary_pos_emb):
     else:
         tables = fused_tables(rotary_pos_emb, padded)
     qkv, residual, gate, flash, split = _ops_for(h.device)
-    # Parameters go in as they are (the decode runs under no_grad): a view
-    # of one would be a copy on TPU.
-    norm1, norm2, scale1, scale2 = (
-        block.norm1.weight,
-        block.norm2.weight,
-        block.scale1,
-        block.scale2,
-    )
 
     def operands(m):
         weight = m.h3_weight_bits
@@ -542,9 +528,11 @@ def fused_block(block, hidden_states, rotary_pos_emb):
         operands(m) for m in (attn.to_qkv, attn.to_out, ff.w1, ff.w2)
     )
     half = rotary_pos_emb[0].shape[-1] // 2
-    parts = qkv(h, norm1, wq, bq, tables, _eps(block.norm1), _eps(attn.norm_q), half)
-    h = residual(flash(*parts, tokens), wo, bo, scale1, h)
-    h = residual(gate(h, norm2, w1, b1, _eps(block.norm2)), w2, b2, scale2, h)
+    # Parameters go in as they are (the decode runs under no_grad): a view
+    # of one would be a copy on TPU.
+    parts = qkv(h, norm1.weight, wq, bq, tables, _eps(norm1), _eps(attn.norm_q), half)
+    h = residual(flash(*parts, tokens), wo, bo, block.scale1, h)
+    h = residual(gate(h, norm2.weight, w1, b1, _eps(norm2)), w2, b2, block.scale2, h)
     return h if rows == padded else h[:, :rows]
 
 
@@ -565,9 +553,7 @@ def free_device_bytes(device: torch.device) -> int | None:
     if device.type == "cpu":
         return None
     try:
-        info = torch.accelerator.get_memory_info(device)
-        # (free, total), or a mapping in some torch_tpu versions.
-        return int(info["free"] if isinstance(info, dict) else info[0])
+        return int(torch.accelerator.get_memory_info(device)[0])
     except Exception:
         return None
 
@@ -578,8 +564,7 @@ def peak_headroom_bytes(device: torch.device) -> int | None:
     if device.type == "cpu":
         return None
     try:
-        info = torch.accelerator.get_memory_info(device)
-        total = int(info["total"] if isinstance(info, dict) else info[1])
+        total = int(torch.accelerator.get_memory_info(device)[1])
         return total - int(torch.get_device_module().max_memory_reserved())
     except Exception:
         return None
@@ -600,16 +585,8 @@ def unit_call_bytes(vae, latent: torch.Tensor) -> int:
     _, _, frames, height, width = latent.shape
     tokens = frames * height * width + int(decoder.num_register_tokens or 0) + 1
     config = decoder.config
-    out = (
-        int(config.out_channels)
-        * frames
-        * int(config.patch_size_t)
-        * height
-        * int(config.patch_size)
-        * width
-        * int(config.patch_size)
-        * 4
-    )
+    pixels = int(config.patch_size_t) * int(config.patch_size) ** 2  # per latent cell
+    out = int(config.out_channels) * frames * height * width * pixels * 4
     blocks = decoder.transformer_blocks
     if len(blocks) == 0:
         return 2 * out

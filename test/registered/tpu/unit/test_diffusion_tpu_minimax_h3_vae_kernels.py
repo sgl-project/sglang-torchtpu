@@ -37,6 +37,7 @@ if _REPO_ROOT not in sys.path:
 
 import minimax_h3_vae_reference as ref  # noqa: E402
 
+from sglang_tpu.multimodal_gen.minimax_h3 import vae_opt as vo  # noqa: E402
 from sglang_tpu.multimodal_gen.minimax_h3.kernels import (  # noqa: E402
     vae_attention as fa,
 )
@@ -263,22 +264,6 @@ class TestFlashAttention(CustomTestCase):
         self.assertLess(np.abs(out - exact).max(), 2e-3)
 
 
-def _tables(tokens, rows, rot=48, seed=0):
-    """The qkv kernel's [2, rows, 128] tables, two 64-wide heads a row: cos, 1
-    past the rotary lanes; sin with rotate_half's sign (-sin below rot / 2,
-    sin up to rot), 0 past them; rows past the tokens 0."""
-    angles = (
-        torch.randn(tokens, rot // 2, generator=torch.Generator().manual_seed(seed)) * 3
-    )
-    angles = torch.cat([angles] * 2, -1)
-    c, s = torch.cos(angles), torch.sin(angles)
-    pad = 64 - rot
-    c = torch.cat([c, c.new_ones(tokens, pad)], 1)
-    s = torch.cat([-s[:, : rot // 2], s[:, rot // 2 :], s.new_zeros(tokens, pad)], 1)
-    tables = torch.stack([c, s]).repeat(1, 1, 2)
-    return torch.nn.functional.pad(tables, (0, 0, 0, rows - tokens))
-
-
 def _bits(t):
     return t.half().contiguous().view(torch.int16)
 
@@ -307,6 +292,8 @@ def _block_operands(tokens=300, rows=304, batch=2, heads=4, ffn=512, seed=60):
         .transpose(0, 1)
         .reshape(3, -1)
     )
+    angles = torch.randn(tokens, 24, generator=torch.Generator().manual_seed(seed)) * 3
+    angles = torch.cat([angles] * 2, -1)[None, :, None]  # 48 of 64 rotary lanes
     return dict(
         h=h,
         norm1=1 + 0.2 * randn(width),
@@ -320,7 +307,7 @@ def _block_operands(tokens=300, rows=304, batch=2, heads=4, ffn=512, seed=60):
         w2=_bits(randn(width, ffn) * 0.05),
         b2=_bits(randn(1, width) * 0.1),
         scale=0.3 + 0.1 * randn(width),
-        tables=_tables(tokens, rows, seed=seed),
+        tables=vo.fused_tables((torch.cos(angles), torch.sin(angles)), rows),
     )
 
 
