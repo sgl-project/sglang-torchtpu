@@ -33,6 +33,7 @@ MODULES = (
     "test_k3_program_first_drafts.py",
     "test_k3_program_k31.py",
     "test_k3_program_k31_released_draft.py",
+    "test_k3_program_prefill_plan.py",
     "test_k3_prefill_gather_free.py",
     "test_k3_prefill_mla_local_projections.py",
     "test_k3_prefill_moe_ep8.py",
