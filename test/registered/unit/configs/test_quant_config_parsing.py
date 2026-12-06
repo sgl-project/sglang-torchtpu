@@ -1,4 +1,8 @@
+import json
+import os
+import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from sglang.srt.configs.model_config import ModelConfig
@@ -71,6 +75,49 @@ class TestQuantLogString(CustomTestCase):
         result = model_config.get_quantization_config_log_str()
         print(f"\n[Test No Quant] Result: {result}")
         self.assertIsNone(result)
+
+
+class TestInkling2HfQuantConfig(CustomTestCase):
+    """Inkling2 checkpoints ship a modelopt entry in config.json and the inkling2
+    precision groups in hf_quant_config.json; the latter must win."""
+
+    CONFIG_JSON_QUANT = {"quant_method": "modelopt", "quant_algo": "NVFP4"}
+    HF_QUANT_CONFIG = {
+        "quant_method": "inkling2",
+        "model": {"parameter_groups": []},
+        "mtp": {"parameter_groups": []},
+    }
+
+    def _model_config(self, model_type, hf_quant_config=None):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        if hf_quant_config is not None:
+            with open(os.path.join(tmp.name, "hf_quant_config.json"), "w") as f:
+                json.dump(hf_quant_config, f)
+        model_config = ModelConfig.__new__(ModelConfig)
+        model_config.model_path = tmp.name
+        model_config.hf_config = SimpleNamespace(
+            model_type=model_type, quantization_config=dict(self.CONFIG_JSON_QUANT)
+        )
+        return model_config
+
+    def test_inkling2_prefers_hf_quant_config(self):
+        for model_type in ("inkling2", "inkling2_loop"):
+            with self.subTest(model_type=model_type):
+                model_config = self._model_config(model_type, self.HF_QUANT_CONFIG)
+                self.assertEqual(
+                    model_config._parse_quant_hf_config(), self.HF_QUANT_CONFIG
+                )
+
+    def test_inkling2_without_hf_quant_config_keeps_modelopt(self):
+        model_config = self._model_config("inkling2_loop")
+        quant_cfg = model_config._parse_quant_hf_config()
+        self.assertEqual(quant_cfg["quant_method"], "modelopt_fp4")
+
+    def test_other_model_ignores_hf_quant_config(self):
+        model_config = self._model_config("llama", self.HF_QUANT_CONFIG)
+        quant_cfg = model_config._parse_quant_hf_config()
+        self.assertEqual(quant_cfg["quant_method"], "modelopt_fp4")
 
 
 if __name__ == "__main__":

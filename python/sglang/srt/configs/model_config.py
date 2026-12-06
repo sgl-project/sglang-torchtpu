@@ -1604,6 +1604,14 @@ class ModelConfig:
                 "quant_method" not in quant_cfg
                 or quant_cfg["quant_method"] == "modelopt"
             ):
+                # Inkling2 checkpoints carry a generic modelopt entry in config.json and
+                # their precision groups in hf_quant_config.json (quant_method "inkling2").
+                if str(getattr(self.hf_config, "model_type", "")).startswith(
+                    "inkling2"
+                ):
+                    hf_quant_cfg = self._read_hf_quant_config_json()
+                    if hf_quant_cfg and hf_quant_cfg.get("quant_method") == "inkling2":
+                        return hf_quant_cfg
                 parsed_cfg = self._parse_modelopt_quant_config(
                     {"quantization": quant_cfg}
                 )
@@ -1618,78 +1626,83 @@ class ModelConfig:
             # in hf `config.json` but has a standalone `hf_quant_config.json` in the root directory
             # example: https://huggingface.co/nvidia/Llama-3.1-8B-Instruct-FP8/tree/main
             # example: https://huggingface.co/Barrrrry/DeepSeek-R1-W4AFP8/tree/main
-            is_local = os.path.exists(self.model_path)
-            if not is_local:
-                # Conditional import based on SGLANG_USE_MODELSCOPE environment variable
+            hf_quant_cfg = self._read_hf_quant_config_json()
+            if hf_quant_cfg is not None:
+                quant_cfg = self._parse_modelopt_quant_config(hf_quant_cfg)
+        return quant_cfg
+
+    def _read_hf_quant_config_json(self) -> Optional[dict]:
+        """Return the checkpoint's standalone ``hf_quant_config.json``, or None."""
+        is_local = os.path.exists(self.model_path)
+        if not is_local:
+            # Conditional import based on SGLANG_USE_MODELSCOPE environment variable
+            if envs.SGLANG_USE_MODELSCOPE.get():
+                from modelscope import HubApi, model_file_download
+
+                hf_api = HubApi()
+            else:
+                import huggingface_hub
+                from huggingface_hub import HfApi, hf_hub_download
+
+                hf_api = HfApi()
+            try:
+                # In offline mode, skip file_exists check to avoid OfflineModeIsEnabled error
+                # Instead, directly try to download/read from cache with local_files_only
+                file_exists = False  # Initialize to avoid UnboundLocalError
+                if not huggingface_hub.constants.HF_HUB_OFFLINE:
+                    # Online mode: check if file exists before attempting download (optimization)
+                    file_exists = retry(
+                        lambda: hf_api.file_exists(
+                            self.model_path, "hf_quant_config.json"
+                        ),
+                        max_retry=2,
+                        initial_delay=1.0,
+                        max_delay=5.0,
+                    )
+                    if not file_exists:
+                        # File doesn't exist on hub, no need to try downloading
+                        return None
+
+                # Download (online mode) or read from cache (offline mode)
                 if envs.SGLANG_USE_MODELSCOPE.get():
-                    from modelscope import HubApi, model_file_download
-
-                    hf_api = HubApi()
+                    quant_config_file = model_file_download(
+                        model_id=self.model_path,
+                        file_path="hf_quant_config.json",
+                        revision=self.revision,
+                    )
                 else:
-                    import huggingface_hub
-                    from huggingface_hub import HfApi, hf_hub_download
-
-                    hf_api = HfApi()
-                try:
-                    # In offline mode, skip file_exists check to avoid OfflineModeIsEnabled error
-                    # Instead, directly try to download/read from cache with local_files_only
-                    file_exists = False  # Initialize to avoid UnboundLocalError
-                    if not huggingface_hub.constants.HF_HUB_OFFLINE:
-                        # Online mode: check if file exists before attempting download (optimization)
-                        file_exists = retry(
-                            lambda: hf_api.file_exists(
-                                self.model_path, "hf_quant_config.json"
-                            ),
-                            max_retry=2,
-                            initial_delay=1.0,
-                            max_delay=5.0,
-                        )
-                        if not file_exists:
-                            # File doesn't exist on hub, no need to try downloading
-                            return quant_cfg  # None
-
-                    # Download (online mode) or read from cache (offline mode)
-                    if envs.SGLANG_USE_MODELSCOPE.get():
-                        quant_config_file = model_file_download(
-                            model_id=self.model_path,
-                            file_path="hf_quant_config.json",
-                            revision=self.revision,
-                        )
-                    else:
-                        quant_config_file = hf_hub_download(
-                            repo_id=self.model_path,
-                            filename="hf_quant_config.json",
-                            revision=self.revision,
-                            local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
-                        )
-                    with open(quant_config_file) as f:
-                        quant_config_dict = json.load(f)
-                    quant_cfg = self._parse_modelopt_quant_config(quant_config_dict)
-                except huggingface_hub.errors.LocalEntryNotFoundError:
-                    # Offline mode and file not in cache - this is normal for non-quantized models
-                    logger.debug(
-                        f"hf_quant_config.json not found in cache for {self.model_path} "
-                        "(offline mode, normal for non-quantized models)"
+                    quant_config_file = hf_hub_download(
+                        repo_id=self.model_path,
+                        filename="hf_quant_config.json",
+                        revision=self.revision,
+                        local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
                     )
-                except huggingface_hub.errors.OfflineModeIsEnabled:
-                    # Should not reach here after our changes, but keep for safety
-                    logger.warning(
-                        "Offline mode is enabled, skipping hf_quant_config.json check"
-                    )
-                except Exception as e:
-                    logger.warning(
-                        "Failed to load hf_quant_config.json for model %s: %s",
-                        self.model_path,
-                        e,
-                    )
-            elif os.path.exists(os.path.join(self.model_path, "hf_quant_config.json")):
-                quant_config_file = os.path.join(
-                    self.model_path, "hf_quant_config.json"
-                )
                 with open(quant_config_file) as f:
                     quant_config_dict = json.load(f)
-                quant_cfg = self._parse_modelopt_quant_config(quant_config_dict)
-        return quant_cfg
+                return quant_config_dict
+            except huggingface_hub.errors.LocalEntryNotFoundError:
+                # Offline mode and file not in cache - this is normal for non-quantized models
+                logger.debug(
+                    f"hf_quant_config.json not found in cache for {self.model_path} "
+                    "(offline mode, normal for non-quantized models)"
+                )
+            except huggingface_hub.errors.OfflineModeIsEnabled:
+                # Should not reach here after our changes, but keep for safety
+                logger.warning(
+                    "Offline mode is enabled, skipping hf_quant_config.json check"
+                )
+            except Exception as e:
+                logger.warning(
+                    "Failed to load hf_quant_config.json for model %s: %s",
+                    self.model_path,
+                    e,
+                )
+        elif os.path.exists(os.path.join(self.model_path, "hf_quant_config.json")):
+            quant_config_file = os.path.join(self.model_path, "hf_quant_config.json")
+            with open(quant_config_file) as f:
+                quant_config_dict = json.load(f)
+            return quant_config_dict
+        return None
 
     def _find_quant_modelslim_config(self):
         if self.is_draft_model:
