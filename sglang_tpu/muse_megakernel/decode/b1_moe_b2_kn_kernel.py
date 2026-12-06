@@ -2274,7 +2274,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 or (
                     (rows <= 384)
                     and (st["next_in_fp8_act_scale"] is not None)
-                    and (st["num_replicas"] <= 6)
+                    and (st["num_replicas"] <= 8)
                     and (max(plan_swa["slot_pg"], plan_ful["slot_pg"]) <= 64)
                     and (not any_quest)
                     and (not split_b2_rpad_swa)
@@ -2471,8 +2471,16 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
     compact_imem_kn = bool(
         (not interpret)
         and use_3scope
-        and (rows <= 256)
         and (max(plan_swa["cfg"].max_ring_pages, plan_ful["cfg"].max_ring_pages) >= 16)
+        and (
+            (rows <= 256)
+            or (
+                (world_size == 16)
+                and (rows <= 384)
+                and (num_rep <= 4)
+                and (not bool(getattr(st["config"], "lhs_fp8", False)))
+            )
+        )
     )
     kernel_fn = functools.partial(
         _b1_moe_b2_rpad_kn_chip_sharded_kernel,
