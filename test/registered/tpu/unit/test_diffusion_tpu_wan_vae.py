@@ -257,23 +257,27 @@ class TestPaddedConvOut(_WanVAECase):
         torch.testing.assert_close(actual, expected, rtol=0, atol=1e-5)
 
     def test_padded_weights_follow_the_module_weights(self):
-        vae = _tiny_vae()
+        # Updated in place as the weight updater writes them (param.data.copy_
+        # under inference mode, which leaves the version counter alone): the
+        # weights, and the bias alone.
         z = _latents(frames=3)
         self._install()
-        with torch.no_grad():
-            vae.decode(z)
-            vae.decoder.conv_out.weight.mul_(2)
-            vae.decoder.conv_out.bias.add_(1)
-            actual = vae.decode(z)
-        reference = _tiny_vae()
-        with torch.no_grad():
-            reference.decoder.conv_out.weight.mul_(2)
-            reference.decoder.conv_out.bias.add_(1)
-            # The decode wrapper is installed on the class: drop the override
-            # so the reference runs the stock 3-channel convolution.
-            expected = vae.decode.__wrapped__(reference, z)
-        # A stale padded copy would decode with the old weights (off by ~1).
-        torch.testing.assert_close(actual, expected, rtol=0, atol=1e-5)
+        for name, update in (
+            ("weight", lambda conv: conv.weight.data.copy_(conv.weight * 2)),
+            ("bias", lambda conv: conv.bias.data.copy_(conv.bias + 1)),
+        ):
+            vae, reference = _tiny_vae(), _tiny_vae()
+            with self.subTest(update=name), torch.no_grad():
+                vae.decode(z)
+                with torch.inference_mode():
+                    update(vae.decoder.conv_out)
+                actual = vae.decode(z)
+                update(reference.decoder.conv_out)
+                # The decode wrapper is installed on the class: drop the
+                # override so the reference runs the stock 3-channel convolution.
+                expected = vae.decode.__wrapped__(reference, z)
+                # A stale padded copy would decode with the old weights.
+                torch.testing.assert_close(actual, expected, rtol=0, atol=1e-5)
 
     def test_wide_output_passes_a_fusion_barrier_before_the_cut(self):
         # A graph compiler could otherwise fold the cut into the convolution and

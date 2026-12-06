@@ -95,27 +95,24 @@ def _xla_scope(options: dict[str, str] | None):
 def pad_conv_out(decoder, channels: int | None) -> None:
     """Run ``decoder.conv_out`` at ``channels`` output channels (None: stock).
 
-    The weights and bias are zero-padded to ``channels`` outputs (refreshed
-    when the module's weight changes) and the output is cut back to the real
-    channels behind a fusion barrier, so a graph compiler keeps the wide
-    convolution. Each kept channel is the same sum of the same products.
+    The weights and bias are zero-padded to ``channels`` outputs, afresh on
+    every call (once a decode, so in-place weight updates carry over), and the
+    output is cut back to the real channels behind a fusion barrier, so a graph
+    compiler keeps the wide convolution. Each kept channel is the same sum of
+    the same products.
     """
     conv = getattr(decoder, "conv_out", None)
     if conv is None or channels is None or conv.out_channels >= channels:
         return
     weight, bias = conv.weight, conv.bias
-    key = (weight.device, weight.dtype, weight._version, channels)
-    cached = conv.__dict__.get("_tpu_padded_conv_out_key")
-    if cached is None or cached[0] is not weight or cached[1:] != key:
-        with torch.no_grad():
-            padded = weight.new_zeros((channels, *weight.shape[1:]))
-            padded[: weight.shape[0]] = weight
-            conv._tpu_padded_weight = padded
-            conv._tpu_padded_bias = None
-            if bias is not None:
-                conv._tpu_padded_bias = bias.new_zeros(channels)
-                conv._tpu_padded_bias[: bias.shape[0]] = bias
-        conv._tpu_padded_conv_out_key = (weight, *key)
+    with torch.no_grad():
+        padded = weight.new_zeros((channels, *weight.shape[1:]))
+        padded[: weight.shape[0]] = weight
+        conv._tpu_padded_weight = padded
+        conv._tpu_padded_bias = None
+        if bias is not None:
+            conv._tpu_padded_bias = bias.new_zeros(channels)
+            conv._tpu_padded_bias[: bias.shape[0]] = bias
     if "_conv_forward" in conv.__dict__:
         return
 
