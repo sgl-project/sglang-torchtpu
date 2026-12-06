@@ -243,10 +243,12 @@ def fused_residual(x, weight, bias, scale, h, *, interpret=False):
 def fused_gate(x, norm, weight, bias, eps, *, interpret=False):
     """fp16 bits of SiLU(gate) * up for [gate | up] = RMSNorm(x) weight^T +
     bias: x [batch, rows, k] f32, norm [k] f32, weight [n, k] fp16 bits or
-    [2, n, k] its bf16 hi and lo, bias [1, n] int16 -> [batch, rows, n / 2]
-    int16."""
+    [2, n, k] its bf16 hi and lo (n / 2 a multiple of 512), bias [1, n] int16
+    -> [batch, rows, n / 2] int16."""
     (batch, rows, k), half_n, split = x.shape, weight.shape[-2] // 2, weight.ndim == 3
-    tn = 512 if half_n % 512 == 0 else GRANULE
+    tn = 512
+    if half_n % tn:
+        raise ValueError(f"gate and up widths must be multiples of {tn}, got {half_n}")
     tm = _row_block(rows, k * 12 + GRANULE * 4 + tn * 4, 2 * tn * k * 4 * (1 + split))
     up = half_n // tn
     specs = [pl.BlockSpec((None, tm, k), lambda b, i, j: (b, i, 0))]
