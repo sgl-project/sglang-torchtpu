@@ -66,6 +66,41 @@ def activate_gate(
     return cfg.gate_lower_bound * jax.nn.sigmoid(jnp.exp(a_log) * (a_f32 + dt_bias))
 
 
+_MAX_FACTORED_DIAG_EXP = 60.0
+
+
+def _chunk_cumsum(x: jax.Array, chunk_size: int) -> jax.Array:
+    """Inclusive prefix sum over axis=1 in O(log2(chunk_size)) VPU steps."""
+    offset = 1
+    while offset < chunk_size:
+        x = jnp.concat([x[:, :offset], x[:, offset:] + x[:, :-offset]], axis=1)
+        offset *= 2
+    return x
+
+
+def _factored_kda_block(
+    q_row: jax.Array,
+    k_row: jax.Array,
+    beta_row: jax.Array,
+    g_row: jax.Array,
+    k_col: jax.Array,
+    g_col: jax.Array,
+    g_anchor: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Compute (Aqk, L) sub-block via a single anchor-factored MXU GEMM."""
+    q_scaled = q_row * jnp.exp(g_row - g_anchor)
+    k_beta_scaled = (k_row * beta_row) * jnp.exp(g_row - g_anchor)
+    k_col_scaled = k_col * jnp.exp(g_anchor - g_col)
+    qk_scaled_merged = jnp.concat([q_scaled, k_beta_scaled], axis=1)
+    gemm_out = jax.lax.dot(
+        qk_scaled_merged,
+        k_col_scaled,
+        dimension_numbers=(((2,), (2,)), ((0,), (0,))),
+        preferred_element_type=jnp.float32,
+    )
+    return jnp.split(gemm_out, 2, axis=1)
+
+
 def chunked_kda_per_seq(
     q_large: jax.Array,  # (num_kq_heads, chunk, kq_head_dim)
     k_large: jax.Array,  # (num_kq_heads, chunk, kq_head_dim)
@@ -81,10 +116,7 @@ def chunked_kda_per_seq(
     beta = compute_gdn.fused_transpose_broadcast(beta, src_dim=2, dst_dim=0)
     beta = beta[: cfg.num_v_heads]
 
-    g_cum_sum_list = [gating_log[:, :1]]
-    for row in range(1, cfg.chunk_size):
-        g_cum_sum_list.append(g_cum_sum_list[-1] + gating_log[:, row : row + 1])
-    g_cumsum = jnp.concat(g_cum_sum_list, axis=1)
+    g_cumsum = _chunk_cumsum(gating_log, cfg.chunk_size)
 
     # The chunk is partitioned into sub-blocks of `block_size`. For each row
     # sub-block r_b we compute the attention scores (Aqk) and Householder
@@ -135,8 +167,13 @@ def chunked_kda_per_seq(
     num_blocks = cfg.chunk_size // block_size
 
     identity_chunk = jnp.eye(cfg.chunk_size, dtype=jnp.float32)
-    causal_mask_block = (
-        jnp.arange(block_size)[:, None] >= jnp.arange(block_size)[None, :]
+    row_idx = jnp.arange(block_size)[:, None]
+    col_idx = jnp.arange(block_size)[None, :]
+    causal_mask_block = row_idx >= col_idx
+    strict_causal_mask_block = row_idx > col_idx
+    factored_diag = (
+        cfg.gate_lower_bound is not None
+        and abs(cfg.gate_lower_bound) * (block_size // 2) <= _MAX_FACTORED_DIAG_EXP
     )
 
     aqk_row_strips = []
@@ -149,11 +186,14 @@ def chunked_kda_per_seq(
         k_row = k[:, r_start:r_end]
         beta_row = beta[:, r_start:r_end]
         g_row = g_cumsum[:, r_start:r_end]
-        # Sub-block anchor: row 0 of the current sub-block.
+        # Sub-block anchor: row 0 for off-diagonal; midpoint for bounded diagonal
+        # so cumulative decay spread stays in [-M, +M], M = |bound| * (BC // 2).
         g_ref = g_row[:, :1, :]
+        g_mid = g_row[:, block_size // 2 : block_size // 2 + 1, :]
 
         aqk_col_blocks = []
         L_interaction_blocks = []
+        L_diag = None
 
         for c_b in range(num_blocks):
             c_start, c_end = c_b * block_size, (c_b + 1) * block_size
@@ -162,34 +202,28 @@ def chunked_kda_per_seq(
 
             if c_b < r_b:
                 # Off-diagonal: factored through g_ref, GEMM on the MXU.
-                q_scaled = q_row * jnp.exp(g_row - g_ref)
-                k_beta_scaled = (k_row * beta_row) * jnp.exp(g_row - g_ref)
-                k_col_scaled = k_col * jnp.exp(g_ref - g_col)
-
-                # [H, 2*BC, K] @ [H, BC, K]^T -> [H, 2*BC, BC], giving
-                # both Aqk[r_b, c_b] and L[r_b, c_b] in one instruction.
-                qk_scaled_merged = jnp.concat([q_scaled, k_beta_scaled], axis=1)
-                gemm_out = jax.lax.dot(
-                    qk_scaled_merged,
-                    k_col_scaled,
-                    dimension_numbers=(((2,), (2,)), ((0,), (0,))),
-                    preferred_element_type=jnp.float32,
+                b_aqk, b_L = _factored_kda_block(
+                    q_row, k_row, beta_row, g_row, k_col, g_col, g_ref
                 )
-                b_aqk, b_L = jnp.split(gemm_out, 2, axis=1)
-
                 aqk_col_blocks.append(b_aqk)
                 L_interaction_blocks.append(b_L)
 
             elif c_b == r_b:
-                # Diagonal: exact pairwise differences on the VPU. [H, BC,
-                # BC, K].
-                delta_g = g_row[:, :, None, :] - g_col[:, None, :, :]
-                decay_diag = jnp.exp(jnp.minimum(delta_g, 0.0))
-                k_col_decayed = k_col[:, None, :, :] * decay_diag
-
-                # Exact channel contraction: sum_k (q[r] * k[c] * decay).
-                b_aqk = jnp.sum(q_row[:, :, None, :] * k_col_decayed, axis=-1)
-                b_aqk = jnp.where(causal_mask_block[None, :, :], b_aqk, 0.0)
+                if factored_diag:
+                    b_aqk_raw, b_L_raw = _factored_kda_block(
+                        q_row, k_row, beta_row, g_row, k_col, g_col, g_mid
+                    )
+                    b_aqk = jnp.where(causal_mask_block[None, :, :], b_aqk_raw, 0.0)
+                    L_diag = jnp.where(
+                        strict_causal_mask_block[None, :, :], b_L_raw, 0.0
+                    )
+                else:
+                    # Unbounded diagonal: exact pairwise differences on the VPU.
+                    delta_g = g_row[:, :, None, :] - g_col[:, None, :, :]
+                    decay_diag = jnp.exp(jnp.minimum(delta_g, 0.0))
+                    k_col_decayed = k_col[:, None, :, :] * decay_diag
+                    b_aqk = jnp.sum(q_row[:, :, None, :] * k_col_decayed, axis=-1)
+                    b_aqk = jnp.where(causal_mask_block[None, :, :], b_aqk, 0.0)
                 aqk_col_blocks.append(b_aqk)
 
             else:
@@ -231,17 +265,20 @@ def chunked_kda_per_seq(
             if i == 0:
                 x_row = rhs_row
             else:
-                # Pairwise channel decay against strictly preceding
-                # tokens in this sub-block.
-                delta_g_i = g_row[:, i : i + 1, :] - g_row[:, :i, :]
-                k_decayed_prev = k_row[:, :i, :] * jnp.exp(jnp.minimum(delta_g_i, 0.0))
-
-                # Transition row: beta[i] * k[i] @ (k[:i] * decay)^T
-                L_row_i = jnp.sum(
-                    (k_row[:, i : i + 1, :] * beta_row[:, i : i + 1, :])
-                    * k_decayed_prev,
-                    axis=-1,
-                )  # [H, i]
+                if L_diag is not None:
+                    L_row_i = L_diag[:, i, :i]
+                else:
+                    # Pairwise channel decay against strictly preceding
+                    # tokens in this sub-block.
+                    delta_g_i = g_row[:, i : i + 1, :] - g_row[:, :i, :]
+                    k_decayed_prev = k_row[:, :i, :] * jnp.exp(
+                        jnp.minimum(delta_g_i, 0.0)
+                    )
+                    L_row_i = jnp.sum(
+                        (k_row[:, i : i + 1, :] * beta_row[:, i : i + 1, :])
+                        * k_decayed_prev,
+                        axis=-1,
+                    )  # [H, i]
 
                 # x[i] = rhs[i] - sum_{j < i} (L[i, j] * x[j])
                 solved_so_far = jnp.stack(x_local_rows, axis=1)  # [H, i, chunk_size]
