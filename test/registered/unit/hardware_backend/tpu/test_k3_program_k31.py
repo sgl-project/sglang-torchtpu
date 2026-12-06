@@ -304,6 +304,152 @@ print("OK")
         )
 
 
+@kernel_test
+class TestVerifyGreedyKernel(CustomTestCase):
+    """``token_kernels.greedy_decisions`` in Pallas interpret mode on four host
+    devices (race detection on): ``sampling.verify_acceptance`` runs the
+    kernel and returns the same decisions on every rank -- greedy steps
+    through ``lax.cond``, verify mode 0, synthetic rates and mixed sampled /
+    greedy requests, 1x8, 2x8 and 3x4 rows -- on logits with ties of the
+    maximum within and across shards, maxima of -0.0 and +0.0, rows of -inf,
+    +inf at shard edges and NaNs (the maximum; the first one wins), and drafts
+    matching their targets for 0 to all rows; the greedy rows' decisions are
+    numpy's first maxima. The kernel alone gives the XLA expression's
+    decisions (``jnp.argmax`` + ``all_gather``) bit for bit, including the
+    ``take_along_axis`` fill for forced counts past the rows."""
+
+    SCRIPT = """
+        import os
+        N = 4
+        os.environ["XLA_FLAGS"] = f"--xla_force_host_platform_device_count={N}"
+        os.environ["JAX_PLATFORMS"] = "cpu"
+        import numpy as np, jax, jax.numpy as jnp
+        from jax.experimental import pallas as pl
+        from jax.experimental.pallas import tpu as pltpu
+        from jax._src.pallas.mosaic.interpret import interpret_pallas_call as interpreter
+        from jax.sharding import Mesh, PartitionSpec as P
+        from sglang_tpu.k3_programs.kimi_k3 import sampling
+        from sglang_tpu.k3_programs.kimi_k3.kernels import token_kernels
+
+        called = []
+        stock = pl.pallas_call
+
+        def interpret(*a, **k):
+            called.append(k.get("name"))
+            return stock(*a, **{"interpret": pltpu.InterpretParams(detect_races=True), **k})
+
+        token_kernels.pl.pallas_call = interpret
+        mesh = Mesh(np.asarray(jax.devices()), ("tp",))
+        W = 128
+        V = N * W
+        NAN, INF, ZERO = np.float32(np.nan), np.float32(np.inf), np.float32(0.0)
+        compiled = {}
+
+        def decide(logits, tokens, modes, temperature, rates):
+            R, rows = tokens.shape
+            traced = (R, rows, rates) not in compiled
+            if traced:
+                def body(logits, tokens, positions, modes, t, p, k, s):
+                    return sampling.verify_acceptance(logits[0], tokens, positions, modes, (t, p, k, s),
+                                                      synthetic_rates=rates, single=R == 1)[None]
+                compiled[R, rows, rates] = jax.jit(jax.shard_map(
+                    body, mesh=mesh, in_specs=(P("tp"),) + (P(),) * 7, out_specs=P("tp"), check_vma=False))
+                called.clear()
+            shards = np.ascontiguousarray(logits.reshape(R * rows, N, W).transpose(1, 0, 2))
+            args = (shards, tokens, np.arange(R, dtype=np.int32) * 97 + 5, modes, temperature,
+                    np.full(R, 0.9, np.float32), np.zeros(R, np.int32), np.arange(R, dtype=np.int32) + 11)
+            out = np.asarray(compiled[R, rows, rates](*map(jnp.asarray, args)))
+            if traced:  # the op runs the kernel
+                assert "kimi_greedy_decisions" in called, called
+            return out
+
+        def first_max(row):  # NaN is the maximum and the first one wins, as jnp.argmax
+            nan = np.flatnonzero(np.isnan(row))
+            return int(nan[0]) if nan.size else int(np.argmax(row))
+
+        rng = np.random.default_rng(0)
+        ids = np.arange(V)
+
+        def adversarial(T, ordered=False):
+            x = rng.integers(-4, 3, (T, V)).astype(np.float32)  # ties of the maximum
+            low = lambda r: -np.abs(r) - 1
+            kinds = [
+                lambda r: r,
+                lambda r: np.where(r == r.max(), r, r - 9),
+                lambda r: np.full_like(r, -INF),  # all -inf: id 0
+                lambda r: np.where(ids % W == W - 1, -ZERO, low(r)),  # -0.0 maxima on every rank
+                lambda r: np.where(ids == 2 * W + 5, ZERO, np.where(ids == W + 9, -ZERO, low(r))),
+                lambda r: np.where(ids == 2 * W + 5, -ZERO, np.where(ids == W + 9, ZERO, low(r))),
+                lambda r: np.where(ids == W + 3, -ZERO, np.where(ids == W + 7, ZERO, low(r))),
+                lambda r: np.where(np.isin(ids, [W - 1, W, 3 * W]), INF, r),  # +inf at shard edges
+                lambda r: np.where(ids == V - 1, NAN, r),  # one NaN, the last id
+                lambda r: np.where(np.isin(ids, [2 * W + 7, W + 100, V - 1]), NAN, np.where(ids == 0, INF, r)),
+                lambda r: np.where(ids % 3 == 1, NAN, r),
+                lambda r: np.where(ids == W, NAN, r),  # a NaN at a shard's first id
+                lambda r: rng.standard_normal(V).astype(np.float32) * 10,
+            ]
+            pick = (lambda t: t) if ordered else (lambda t: t + int(rng.integers(len(kinds))))
+            return np.stack([kinds[pick(t) % len(kinds)](x[t]) for t in range(T)]).astype(np.float32)
+
+        for R, rows in ((1, 8), (2, 8), (3, 4)):
+            T = R * rows
+            rates = (0.9, 0.7, 0.6, 0.4, 0.3, 0.2, 0.1)[: rows - 1]
+            for trial in range(3):
+                logits = adversarial(T)
+                targets = np.array([first_max(logits[t]) for t in range(T)]).reshape(R, rows)
+                tokens = rng.integers(0, V, (R, rows)).astype(np.int32)
+                for r in range(R):  # request r's drafts match their targets for k leading rows
+                    k = (r + trial * 3) % rows
+                    tokens[r, 1 : k + 1] = targets[r, :k]
+                    if k + 1 < rows and tokens[r, k + 1] == targets[r, k]:
+                        tokens[r, k + 1] = (targets[r, k] + 1) % V
+                for modes, temperature, synthetic in (
+                    (np.ones(R, np.int32), np.zeros(R, np.float32), None),  # greedy: lax.cond
+                    ((np.arange(R) % 2).astype(np.int32), np.zeros(R, np.float32), None),  # mode 0
+                    (np.ones(R, np.int32), np.zeros(R, np.float32), rates),  # synthetic: no cond
+                    (np.ones(R, np.int32), np.where(np.arange(R) % 2, 0.8, 0.0).astype(np.float32), None),
+                ):
+                    if temperature.any() and np.isnan(logits).any():
+                        continue  # sampled rows of NaN logits
+                    got = decide(logits, tokens, modes, temperature, synthetic)
+                    assert all(np.array_equal(got[0], got[r]) for r in range(N))
+                    for r in np.flatnonzero((temperature == 0) & (modes == 1) & (synthetic is None)):
+                        miss = np.flatnonzero(tokens[r, 1:] != targets[r, :-1])
+                        count = int(miss[0]) if miss.size else rows - 1
+                        assert got[0][r].tolist() == [count, targets[r, count]], (r, got[0][r], count)
+
+        def xla(logits, tokens, forced):  # verify_acceptance's greedy expression
+            R, rows = tokens.shape
+            targets = sampling.greedy(logits).reshape(R, rows)
+            match = tokens[:, 1:] == targets[:, :-1]
+            first = jnp.min(jnp.where(match, rows - 1, jnp.arange(rows - 1)), axis=1)
+            count = jnp.where(forced >= 0, forced, first)
+            return jnp.stack((count, jnp.take_along_axis(targets, count[:, None], axis=1)[:, 0]), axis=1)
+
+        # Every row's target (every kind of row) through the bonus of a forced count, and
+        # counts past the rows.
+        R, rows = 4, 8
+        logits = adversarial(R * rows, ordered=True)
+        shards = jnp.asarray(np.ascontiguousarray(logits.reshape(R * rows, N, W).transpose(1, 0, 2)))
+        tokens = jnp.asarray(rng.integers(0, V, (R, rows)).astype(np.int32))
+        ops = [jax.jit(jax.shard_map(lambda l, t, c, fn=fn: fn(l[0], t, c)[None], mesh=mesh,
+                                     in_specs=(P("tp"), P(), P()), out_specs=P("tp"), check_vma=False))
+               for fn in (xla, token_kernels.greedy_decisions)]
+        for k in range(rows + 1):
+            forced = jnp.asarray(np.array([k, k, k + rows, -1], np.int32))
+            want, got = (np.asarray(op(shards, tokens, forced)) for op in ops)
+            assert np.array_equal(want, got), (k, want[0], got[0])
+            if k < rows:
+                assert got[0, 0, 1] == first_max(logits[k]) and got[0, 1, 1] == first_max(logits[rows + k])
+            assert (got[:, 2, 1] == -2**31).all() and (k < rows or (got[:, :2, 1] == -2**31).all())
+        assert not interpreter.races.races_found
+        print("OK")
+    """
+
+    def test_kernel_decisions_match_the_xla_decisions(self):
+        _run_script(self, self.SCRIPT)
+
+
 def _run_script(case, script):
     import os
     import subprocess
