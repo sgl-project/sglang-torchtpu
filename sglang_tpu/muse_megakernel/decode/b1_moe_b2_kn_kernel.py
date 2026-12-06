@@ -2099,15 +2099,31 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
     phys_ful = int(kv_full_bundle.shape[2])
     if kv_pack_bd4:
         kv_pack_dense2 = False
+    use_3scope = bool(st["use_3scope"])
     has_sh_swa = int(distribution_swa.shape[0]) > 3
     has_sh_ful = int(distribution_full.shape[0]) > 3
     sh_grp_swa = get_shared_group_size(rpa_mode_str_swa) if has_sh_swa else 0
     sh_grp_ful = get_shared_group_size(rpa_mode_str_ful) if has_sh_ful else 0
+    # K>2 TP=16 BD4 B=256 SWA: g=8,s=4 (slot_pg=40 <= 64) unlocks outer_b2_nobar and saves IMEM vs K=2 g=16.
+    swa_toks = {t.strip().lower() for t in rpa_mode_str_swa.split(",") if t.strip()}
+    eff_mode_swa = (
+        (f"{rpa_mode_str_swa},nobatch16" if rpa_mode_str_swa else "nobatch16")
+        if (
+            k_layers > 2
+            and use_3scope
+            and kv_pack_bd4
+            and world_size == 16
+            and rows == 256
+            and eff_sw_swa is not None
+            and not (swa_toks & {"batch16", "b16", "nobatch16"})
+        )
+        else rpa_mode_str_swa
+    )
 
     plan_swa = _build_rpad_scope_plan(
         world_size=world_size, rows=rows, qkv_cols=qkv_cols, max_num_seqs=max_num_seqs,
         pages_per_seq=pps_swa, phys_page_rows=phys_swa, kv_dtype=kv_swa_bundle.dtype,
-        sliding_window=eff_sw_swa, rpa_mode_str=rpa_mode_str_swa,
+        sliding_window=eff_sw_swa, rpa_mode_str=eff_mode_swa,
         kv_pack_dense2=kv_pack_dense2, kv_pack_bd4=kv_pack_bd4,
         shared_group_size=sh_grp_swa, has_shared_prefix=has_sh_swa,
         allow_large_b=allow_large_b, replicated=False,
@@ -2125,7 +2141,9 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         sliding_window=None, rpa_mode_str=rpa_mode_str_ful,
         kv_pack_dense2=kv_pack_dense2, kv_pack_bd4=kv_pack_bd4,
         shared_group_size=sh_grp_ful, has_shared_prefix=has_sh_ful,
-        allow_large_b=allow_large_b, replicated=False, short_full_cap=None,
+        allow_large_b=allow_large_b, replicated=False,
+        # K>2 3-scope FULL ring4k already handles short seqs without compiling a duplicate swabatch copy.
+        short_full_cap=(0 if (k_layers > 2 and use_3scope) else None),
         k_summary=ks_ful_for_plan,
         extra_smem_words=4 * k_layers,
     )
@@ -2154,7 +2172,6 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
 
     eff_rope_swa = bool(has_rope_any) if swa_has_rope is None else bool(swa_has_rope)
     eff_rope_ful = bool(has_rope_any) if ful_has_rope is None else bool(ful_has_rope)
-    use_3scope = bool(st["use_3scope"])
     need_dyn_cs = bool(has_rope_any) and (
         swa_has_rope is None
         or ful_has_rope is None

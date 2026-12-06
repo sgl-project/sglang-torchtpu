@@ -16042,3 +16042,163 @@ def test_wave66_w80_kn_y1_y3a_2g_and_statx_fallback():
         assert (len(seen_alt) > 0) is want_y3, f"tp={tp} B={B} pps={pps} ful_sfx={ful_sfx!r} seen_alt={seen_alt}"
         im_kb = comp.memory_analysis().generated_code_size_in_bytes / 1024.0
         assert im_kb <= max_kb, f"tp={tp} B={B} pps={pps} ful_sfx={ful_sfx!r} lhs={lhs} im={im_kb:.1f}KB > {max_kb}KB"
+
+
+def test_wave67_w70_kn_b256_g8_and_short_cap0():
+    """Verify dec-rpa-w70: K>2 TP=16 B=256 g=8/s=4 nobatch16 + outer_b2_nobar + 3-scope short_cap0 + guards."""
+    import os
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, PartitionSpec as P
+
+    from sglang_tpu.muse_megakernel.decode import (
+        b1_moe_b2_k2_kernel as mkk2,
+        b1_moe_b2_kn_kernel as mkkn,
+    )
+
+    tpu_221 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
+    mesh8 = Mesh(np.array(sorted(tpu_221, key=lambda d: (d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    tpu_222 = topologies.get_topology_desc("tpu7x:2x2x2", platform="tpu").devices
+    mesh16 = Mesh(np.array(sorted(tpu_222, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    s = lambda sh, dt: jax.ShapeDtypeStruct(sh, dt)
+    orig_build_plan = mkkn._build_rpad_scope_plan
+    orig_pallas_call = pl.pallas_call
+
+    def _run_kn_aot(*, tp: int, K: int, B: int, pps: int, lhs: int, n_rep: int, ful_sfx: str = "", swa_sfx: str = "", compile_aot: bool = True):
+        mesh = mesh8 if tp == 8 else mesh16
+        r_pair = max(1, B // (tp // 2))
+        o_in, qkv_c, gate_c, e_loc = 8192 // tp, (1280 if tp == 8 else 640), 8192 // tp, 256 // tp
+        v_cols = ((sum(w for _, _, w in mkk2.step_c_vecs_f32_layout(pre_cols=2048, post_cols=4096, qkv_cols=qkv_c, gate_cols=gate_c)) + 127) // 128) * 128
+        phys = 256 if tp == 8 else 128
+        rm_s = f"tp{tp},w8,batchfull,g4k,foldcol,pbf16,batch2,batch4,swanoz" + swa_sfx
+        rm_f = f"tp{tp},w8,batchfull,g4k,foldcol,pbf16,batch2,batch4,swanoz" + ful_sfx
+        env_kn = {
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_FAST": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_GS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_STATIC_HOLDER_MASK": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_RB16": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_PAIR_RS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_RETURN_SHARDED": "0",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_SPARSE_BRIDGE64": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_UNROLL_STRIPS": "0",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": str(lhs),
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_M": "32",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MODE": "statx",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_GMM2_STAT_FP8_SCALE": "4.0",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "0" if (tp == 8 or B <= 128) else "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_STRIP_MODE": "adaptive",
+            "SGLANG_TPU_KV_PACK_BD4": "0" if tp == 8 else "1",
+            "SGLANG_TPU_KV_PACK_DENSE2": "1" if tp == 8 else "0",
+        }
+        k_swa = max(1, (K * 3) // 4)
+        k_ful = max(1, K - k_swa)
+        n_pg = min(B * pps + 4, 4096)
+        args_kn = (
+            s((1,), jnp.int32), s((r_pair, 8192), jnp.float32), s((B, o_in), jnp.bfloat16), s((K, 4), jnp.int32),
+            s((B,), jnp.int32), s((B * pps,), jnp.int32), s((B * pps,), jnp.int32),
+            s((B + 1,), jnp.int32), s((B + 1,), jnp.int32), s((3,), jnp.int32), s((3,), jnp.int32),
+            s((K, 8192, 4096), jnp.float8_e4m3fn), s((K, 8192, 2048), jnp.float8_e4m3fn), s((K, 8192, 256), jnp.bfloat16),
+            s((K, e_loc, 512, 8192), jnp.uint32), s((K, e_loc, 16, 8192), jnp.bfloat16),
+            s((K, e_loc, 512, 4096), jnp.uint32), s((K, e_loc, 16, 4096), jnp.bfloat16),
+            s((K, 4096, 4096), jnp.float8_e4m3fn), s((K, 8192, qkv_c), jnp.float8_e4m3fn), s((K, 8192, gate_c), jnp.float8_e4m3fn),
+            s((K, 2, v_cols), jnp.float32), s((k_swa, n_pg, phys, 1, 4, 128), jnp.float8_e4m3fn), s((k_ful, n_pg, phys, 1, 4, 128), jnp.float8_e4m3fn),
+            s((B, 2, 128), jnp.float32), s((K, 4), jnp.float32),
+            s((K, n_rep, 512, 8192), jnp.uint32), s((K, n_rep, 16, 8192), jnp.bfloat16),
+            s((K, n_rep, 512, 4096), jnp.uint32), s((K, n_rep, 16, 4096), jnp.bfloat16),
+            s((K, n_rep, 4), jnp.int32),
+        )
+        seen_plans, seen_nobar = [], []
+
+        def _spy_plan(*pa, **pkw):
+            res = orig_build_plan(*pa, **pkw)
+            seen_plans.append((pkw, res))
+            return res
+
+        def _spy_pallas(*pa, **pkw):
+            if len(pa) > 0 and hasattr(pa[0], "keywords") and "outer_b2_nobar" in pa[0].keywords:
+                seen_nobar.append(bool(pa[0].keywords["outer_b2_nobar"]))
+            return orig_pallas_call(*pa, **pkw)
+
+        with (
+            mock.patch.dict(os.environ, env_kn),
+            mock.patch.object(mkkn, "_build_rpad_scope_plan", side_effect=_spy_plan),
+            mock.patch.object(pl, "pallas_call", side_effect=_spy_pallas),
+        ):
+            traced = jax.jit(jax.shard_map(
+                lambda *a, _tp=tp, _rms=rm_s, _rmf=rm_f: mkkn.b1_moe_b2_rpad_kn_chip_sharded_jax(
+                    *a[:24], cos_sin_step=a[24], free_params_stack=a[25],
+                    rep_w1_stack=a[26], rep_s1_stack=a[27], rep_w2_stack=a[28], rep_s2_stack=a[29],
+                    replica_meta_stack=a[30], world_size=_tp, swa_has_rope=True, ful_has_rope=False,
+                    rpa_mode_str_swa=_rms, rpa_mode_str_ful=_rmf,
+                    kv_pack_dense2=(_tp == 8), kv_pack_bd4=(_tp == 16), allow_large_b=True,
+                )[:2],
+                mesh=mesh, in_specs=(P(),) * len(args_kn), out_specs=(P(), P()), check_vma=False,
+            )).trace(*args_kn)
+            im_kb = (
+                traced.lower(lowering_platforms=("tpu",)).compile().memory_analysis().generated_code_size_in_bytes
+                / 1024.0
+                if compile_aot
+                else 0.0
+            )
+        assert len(seen_plans) == 2 and len(seen_nobar) == 1
+        return seen_plans[0], seen_plans[1], seen_nobar[0], im_kb
+
+    # 1. K=60 TP=16 B=256 (1K, 3K, 8K/1K, 64K LC): g=8 s=4 slot_pg=40 + outer_b2_nobar + short_cap0 on FULL.
+    for pps, lhs, max_kb, ful_sfx in (
+        (5,   0, 4250.0, ""),
+        (8,   0, 5050.0, ""),
+        (8,   0, 5050.0, ",swabatch"),
+        (32,  1, 4600.0, ""),
+        (136, 1, 5650.0, ""),
+    ):
+        (kw_s, p_s), (kw_f, p_f), nobar, im_kb = _run_kn_aot(
+            tp=16, K=60, B=256, pps=pps, lhs=lhs, n_rep=4, ful_sfx=ful_sfx,
+        )
+        assert "nobatch16" in kw_s["rpa_mode_str"]
+        assert p_s["cfg"].swabatch_group_size == 8 and p_s["cfg"].num_slots == 4
+        assert p_s["slot_pg"] == 40 and ((p_f["slot_pg"] <= 64) if pps <= 32 else (p_f["slot_pg"] > 64))
+        assert nobar is (pps <= 32), f"pps={pps} expected outer_b2_nobar={pps <= 32}, got {nobar}"
+        assert kw_f["short_full_cap"] == 0 and p_f["short_cfg"] is None
+        assert im_kb <= max_kb, f"tp=16 B=256 pps={pps} ful_sfx={ful_sfx!r} im={im_kb:.1f}KB > {max_kb}"
+
+    # Verify outer_b2_nobar flips False at B=256 lhs=1 (tile_m=128) when n_rep=6 (vs True at n_rep=4).
+    (kw_s6, _), (_, _), nobar_r6, _ = _run_kn_aot(
+        tp=16, K=60, B=256, pps=32, lhs=1, n_rep=6, compile_aot=False,
+    )
+    assert "nobatch16" in kw_s6["rpa_mode_str"]
+    assert nobar_r6 is False, f"expected outer_b2_nobar=False for n_rep=6 lhs=1, got {nobar_r6}"
+
+    # 2. K=60 TP=16 B=384 8K/1K & TP=8 B=256 8K/1K: short_cap0 cuts short_cfg and meets tight IMEM.
+    for tp, B, max_kb in ((16, 384, 4650.0), (8, 256, 5650.0)):
+        (_, p_s), (kw_f, p_f), _, im_kb = _run_kn_aot(tp=tp, K=60, B=B, pps=32, lhs=1, n_rep=4)
+        assert kw_f["short_full_cap"] == 0 and p_f["short_cfg"] is None
+        assert im_kb <= max_kb, f"tp={tp} B={B} pps=32 im={im_kb:.1f}KB > {max_kb}"
+
+    # 3. Preservation guards:
+    # (a) B=128 (use_3scope=False) keeps short_full_cap=None & short_cfg enabled on 8K/1K.
+    (kw_s128, _), (kw_f128, p_f128), _, _ = _run_kn_aot(
+        tp=16, K=60, B=128, pps=32, lhs=0, n_rep=4, compile_aot=False,
+    )
+    assert "nobatch16" not in kw_s128["rpa_mode_str"]
+    assert kw_f128["short_full_cap"] is None and p_f128["short_cfg"] is not None
+
+    # (b) K=2 preserves g=16,s=3 on SWA & short_full_cap=None on FULL.
+    (kw_sk2, p_sk2), (kw_fk2, p_fk2), _, _ = _run_kn_aot(
+        tp=16, K=2, B=256, pps=32, lhs=1, n_rep=4, compile_aot=False,
+    )
+    assert "nobatch16" not in kw_sk2["rpa_mode_str"]
+    assert p_sk2["cfg"].swabatch_group_size == 16 and p_sk2["cfg"].num_slots == 3
+    assert kw_fk2["short_full_cap"] is None and p_fk2["short_cfg"] is not None
+
+    # (c) Explicit batch16 opt-in on K=60 B=256 preserves g=16,s=3.
+    (kw_sb16, p_sb16), (_, _), _, _ = _run_kn_aot(
+        tp=16, K=60, B=256, pps=5, lhs=0, n_rep=4, swa_sfx=",batch16", compile_aot=False,
+    )
+    assert "nobatch16" not in kw_sb16["rpa_mode_str"]
+    assert p_sb16["cfg"].swabatch_group_size == 16 and p_sb16["cfg"].num_slots == 3
