@@ -342,6 +342,33 @@ class TpuEnvs:
     # Dev only: with the megakernel on, keep sglang's decoder layers (and its prefill path) for
     # A/B comparisons; the default lets the kernel own the decoder weights.
     SGLANG_TPU_K3_MEGAKERNEL_KEEP_SGLANG_WEIGHTS = EnvBool(False)
+    # Kimi-K3.1 programs (--speculative-algorithm K3_PROGRAM, sglang_tpu/k3_programs):
+    # the pre-sharded weights directory (python -m sglang_tpu.k3_programs.tools
+    # preshard k3 --output DIR), required.
+    SGLANG_TPU_K3_PROGRAM_PRESHARDED = EnvStr(None)
+    # Synthetic DSpark acceptance per draft width, "drafts:mean length,..." (bonus
+    # token included; InferenceX's Kimi-K3.1 curve is "7:4.16,3:3.08,1:1.86").
+    # Empty verifies for real; set, rank 0 logs a warning with the rates.
+    SGLANG_TPU_K3_PROGRAM_SIMULATE_ACC_LENGTHS = EnvStr("")
+    # Prefix tails on the K3_PROGRAM prefill (sglang_tpu/k3_programs/sglang_tails.py):
+    # prompt ends kept past their last full page, so a later prompt's radix match
+    # continues inside the page. Each holds a KV block and a KDA state slot.
+    SGLANG_TPU_K3_PROGRAM_PREFIX_TAILS = EnvInt(0)
+    # The decode program's DSpark schedule, "min:max:drafts,..." per batch size.
+    # Empty: 7 drafts through four requests, 3 through eight.
+    SGLANG_TPU_K3_PROGRAM_SPEC_SCHEDULE = EnvStr("")
+    # The DSpark draft checkpoint the programs use (Inferact/Kimi-K3.1-Pro-DSpark;
+    # directory, Hugging Face id or id@revision). Given here rather than as
+    # --speculative-draft-model-path, which sglang opens with transformers.
+    SGLANG_TPU_K3_PROGRAM_DRAFT = EnvStr(None)
+    # Overlap scheduling: the decode program's next step launches while the
+    # scheduler processes the last one's tokens (as vLLM's async scheduling
+    # runs it).
+    SGLANG_TPU_K3_PROGRAM_OPT_OVERLAP = EnvBool(False)
+    # Under that overlap scheduling: sglang's per-step decode bookkeeping on
+    # the host (k3_programs/sglang_host_relay.py): no device op between the
+    # program's steps; the scheduler reads the copied token rows.
+    SGLANG_TPU_K3_PROGRAM_OPT_HOST_BOOKKEEPING = EnvBool(False)
     # While requests decode, a waiting prefill waits up to this many scheduler
     # rounds in a row (each prefill batch stops every decoding request; rounds
     # keep TP ranks in step), rounds that do not count down

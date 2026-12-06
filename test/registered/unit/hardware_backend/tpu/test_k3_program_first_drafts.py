@@ -16,6 +16,7 @@ import torch
 
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.k3_programs import sglang_colocated
 from sglang_tpu.k3_programs.kimi_k3 import prefill as prefill_mod
 from sglang_tpu.k3_programs.kimi_k3.decode import KimiDecoder
 from sglang_tpu.k3_programs.kimi_k3.decode_ops import GREEDY, Control
@@ -249,6 +250,15 @@ class TestLastPromptRows(CustomTestCase):
             prefiller._keep_first_aux(f"r{i}", i)
         self.assertEqual(len(prefiller.first_aux), prefill_mod.FIRST_AUX_KEPT)
         self.assertEqual(next(iter(prefiller.first_aux)), "r3")
+
+
+class TestShareFirstAux(CustomTestCase):
+    def test_both_programs_share_one_map(self):
+        prefiller = SimpleNamespace(first_aux=None)
+        decoder = SimpleNamespace(first_aux=None)
+        sglang_colocated.share_first_aux(prefiller, decoder)
+        self.assertEqual(prefiller.first_aux, {})
+        self.assertIs(prefiller.first_aux, decoder.first_aux)
 
 
 class TestFirstAuxRowsOnMesh(CustomTestCase):
