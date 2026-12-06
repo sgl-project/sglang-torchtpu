@@ -178,6 +178,60 @@ class TestIndexerFamilies(CustomTestCase):
             self.assertEqual(tuple(value.shape), shapes[name][1:])
 
 
+class TestDsaReference(CustomTestCase):
+    """The host reference of the DSA selection, including the distributed
+    exact top-k the DCP kernels implement."""
+
+    def test_quantization_and_scores(self):
+        from sglang_tpu.k3_programs.kimi_k3 import dsa
+
+        rng = np.random.default_rng(1)
+        x = rng.standard_normal((4, 128)).astype(np.float32) * 3
+        q8, exp = dsa.quantize_fp8(x)
+        self.assertTrue(np.all(np.abs(q8) <= 448))
+        np.testing.assert_allclose(q8 * np.exp2(exp), x, rtol=0.07, atol=1e-6)
+        q, w = dsa.index_query(rng.standard_normal(32 * 128), rng.standard_normal(32))
+        keys, kexp = dsa.quantize_fp8(rng.standard_normal((50, 128)))
+        s = dsa.scores(q, w, keys, kexp)
+        ref = np.array(
+            [
+                sum(max(float(keys[n] @ q[h]), 0.0) * w[h] for h in range(32))
+                * 2.0 ** kexp[n, 0]
+                for n in range(50)
+            ]
+        )
+        np.testing.assert_allclose(s, ref, rtol=1e-4)
+
+    def test_distributed_topk_matches_the_global_selection(self):
+        from sglang_tpu.k3_programs.kimi_k3 import dsa
+
+        rng = np.random.default_rng(2)
+        cases = [
+            ("random", lambda n: rng.standard_normal(n)),
+            ("zeros", lambda n: np.where(rng.random(n) < 0.7, 0.0, rng.random(n))),
+            ("negative", lambda n: -np.abs(rng.standard_normal(n))),
+            ("ties", lambda n: rng.integers(0, 5, n).astype(np.float64)),
+        ]
+        for name, make in cases:
+            for total, topk in ((1500, 2048), (9000, 2048), (40000, 2048), (3000, 64)):
+                with self.subTest(case=name, total=total, topk=topk):
+                    s = make(total).astype(np.float32)
+                    keys = dsa.monotone_key(s)
+                    positions = rng.permutation(total)
+                    want = dsa.topk_mask(keys, positions, topk)
+                    owner = positions // 512 % 32  # DCP32: 512-token chunks round robin
+                    parts = [np.nonzero(owner == r)[0] for r in range(32)]
+                    masks, rounds = dsa.distributed_topk(
+                        [keys[i] for i in parts], [positions[i] for i in parts], topk
+                    )
+                    got = np.zeros(total, bool)
+                    for idx, m in zip(parts, masks):
+                        got[idx] = m
+                    np.testing.assert_array_equal(got, want)
+                    self.assertEqual(int(got.sum()), min(total, topk))
+                    self.assertLessEqual(rounds, 7)  # 4 key digits + 3 position digits
+
+
 class TestManyOperandOps(CustomTestCase):
     """Kimi-K3.1's decode steps take more operands than a torch op schema holds (64):
     neighbouring operands with one spec and donation become one ``Tensor[]`` argument."""
@@ -323,6 +377,222 @@ class TestCopyFreeWeights(CustomTestCase):
                     got["k_a_log"][layer, 0, lanes],
                     np.full(128, families["k_a_log"][layer, head, 0]),
                 )
+
+
+class TestSeededWindowMath(CustomTestCase):
+    """The seeded selection window's arithmetic against brute force:
+    lane ``j`` of ``dsa_dcp.window_thresholds`` holds the ``(j + 1)``-th
+    smallest of the 63 coarse and 64 fine thresholds (centres at the int32
+    ends, garbage, a coarse threshold on, beside and between fine ones), a
+    key's ``window_digit`` counts the thresholds at or below it, and the
+    kernel's search (the seeded round's bin, one or two 7-bit rounds from
+    its lower bound) finds the 20-bit prefix of the topk-th key whatever the
+    centre (ties, int32 extremes, tiny and large selections). Also the decode
+    step's centre gather and scatter (``gather_centres`` / ``scatter_centres``)."""
+
+    INT_MIN = -(2**31)
+
+    def _centres(self, rng, randoms):
+        from sglang_tpu.k3_programs.kimi_k3.kernels import dsa_dcp
+
+        INT_MIN = self.INT_MIN
+        centres = [INT_MIN, INT_MIN + 1, -1, 0, 1, 2**31 - 1, 2**31 - 4096, 12345]
+        centres += [dsa_dcp.CENTRE_LOW + d for d in (-4096, -1, 0, 1)]
+        centres += [dsa_dcp.CENTRE_HIGH + d for d in (-1, 0, 1, 4096)]
+        for c in range(1, 64):  # a coarse threshold inside, at and beside the window
+            for off in (
+                -(2**24),
+                -(2**24) + 4096,
+                -(2**24) - 4096,
+                0,
+                2**24 - 4096,
+                -(2**19),
+                2**19,
+                -(2**25),
+                2**25,
+                5 * 2**19 + 4096,
+            ):
+                v = (c << 26) + INT_MIN + off
+                if INT_MIN <= v < 2**31:
+                    centres.append(v)
+        centres += list(rng.integers(INT_MIN, 2**31, randoms, dtype=np.int64))
+        return np.array(centres, np.int64).astype(np.int32)
+
+    def _union(self, start):
+        """The coarse and fine thresholds, sorted (unsigned bits, int64)."""
+        first = int(start) + (1 << 19) - self.INT_MIN
+        return np.array(
+            sorted(
+                [c << 26 for c in range(1, 64)] + [first + (k << 19) for k in range(64)]
+            ),
+            np.int64,
+        )
+
+    def test_thresholds_and_digits(self):
+        import jax.numpy as jnp
+
+        from sglang_tpu.k3_programs.kimi_k3.kernels import dsa_dcp
+
+        rng = np.random.default_rng(0)
+        centres = self._centres(rng, 300)
+        starts = np.asarray(dsa_dcp.window_start(jnp.asarray(centres)))
+        lane = jnp.arange(128, dtype=jnp.int32)
+        table = np.asarray(
+            dsa_dcp.window_thresholds(jnp.asarray(starts)[:, None], lane[None])
+        )
+        for i, start in enumerate(starts):
+            first = int(start) + (1 << 19) - self.INT_MIN
+            self.assertTrue((1 << 19) <= first <= (1 << 32) - (1 << 25), centres[i])
+            self.assertEqual(first % 4096, 0)
+            union = self._union(start)
+            got = table[i, :127].astype(np.int64) - self.INT_MIN
+            np.testing.assert_array_equal(got, union, err_msg=str(centres[i]))
+            self.assertEqual(table[i, 127], self.INT_MIN)  # 2^32
+            if i % 5:
+                continue
+            keys = np.concatenate(
+                [
+                    union - 1,
+                    union,
+                    union + 1,
+                    [0, 1, 2**32 - 2, 2**32 - 1],
+                    rng.integers(0, 2**32, 300),
+                ]
+            )
+            keys = np.clip(keys, 0, 2**32 - 1)
+            digit = dsa_dcp.window_digit(
+                jnp.asarray((keys + self.INT_MIN).astype(np.int32)), jnp.int32(start)
+            )
+            np.testing.assert_array_equal(
+                np.asarray(digit),
+                np.searchsorted(union, keys, side="right"),
+                err_msg=str(centres[i]),
+            )
+
+    def test_search_finds_the_prefix_for_any_centre(self):
+        import jax.numpy as jnp
+
+        from sglang_tpu.k3_programs.kimi_k3.kernels import dsa_dcp
+
+        INT_MIN, lane = self.INT_MIN, jnp.arange(128, dtype=jnp.int32)
+        rng = np.random.default_rng(1)
+
+        def search(keys, topk, centre):
+            """IndexSelect._window_update and _seeded_rounds, in numpy."""
+            start = jnp.int32(np.asarray(dsa_dcp.window_start(jnp.int32(centre))))
+            digit = np.asarray(dsa_dcp.window_digit(jnp.asarray(keys), start))
+            counts = np.bincount(digit, minlength=128)[::-1].cumsum()[::-1][1:]
+            d = int((counts >= topk).sum())
+            table = np.asarray(dsa_dcp.window_thresholds(start, lane)).astype(np.int64)
+            lo = INT_MIN if d == 0 else int(table[d - 1])
+            fine = (int(table[d]) - lo) % 2**32 <= 2**19  # int32 differences wrap
+            prefix, u = lo - INT_MIN, keys.astype(np.int64) - INT_MIN
+            for shift in [12] if fine else [19, 12]:
+                above = np.minimum((u[u >= prefix] - prefix) >> shift, 127)
+                count = np.bincount(above, minlength=128)[::-1].cumsum()[::-1][1:]
+                prefix += int((count >= topk).sum()) << shift
+            return prefix, fine
+
+        hits = misses = 0
+        for trial in range(150):
+            n = int(rng.integers(2, 5000))
+            topk = int(rng.integers(1, n + 1)) if trial % 3 else min(n, 2048)
+            kind = trial % 5
+            if kind == 0:  # scores over a few binades
+                keys = rng.lognormal(0, 1.5, n).astype(np.float32).view(np.int32)
+            elif kind == 1:  # five distinct keys: ties
+                keys = rng.choice(rng.integers(INT_MIN, 2**31, 5, dtype=np.int64), n)
+            elif kind == 2:
+                keys = rng.integers(INT_MIN, 2**31, n, dtype=np.int64)
+            elif kind == 3:  # around a coarse threshold
+                c = int(rng.integers(1, 64))
+                keys = (c << 26) + INT_MIN + rng.integers(-(2**21), 2**21, n)
+            else:  # int32 extremes
+                keys = rng.choice(np.array([INT_MIN, INT_MIN + 1, -1, 0, 2**31 - 1]), n)
+            keys = np.asarray(keys).astype(np.int32)
+            kth = int(np.sort(keys.astype(np.int64) - INT_MIN)[::-1][topk - 1])
+            want = (kth >> 12) << 12
+            for centre in (
+                want + INT_MIN,
+                want + INT_MIN + (int(rng.integers(-40, 40)) << 19),
+                int(rng.integers(INT_MIN, 2**31)),
+                INT_MIN,
+                2**31 - 1,
+            ):
+                got, fine = search(keys, topk, int(np.clip(centre, INT_MIN, 2**31 - 1)))
+                self.assertEqual(got, want, (trial, kind, n, topk, centre))
+                hits, misses = hits + fine, misses + (not fine)
+        self.assertGreater(hits, 100)
+        self.assertGreater(misses, 100)
+
+    def test_centre_slots(self):
+        import jax.numpy as jnp
+
+        from sglang_tpu.k3_programs.kimi_k3.kernels import dsa_dcp
+
+        centres = np.arange(5 * 3 * 4, dtype=np.int32).reshape(
+            5, 3, 4
+        )  # [slots, layers, rows]
+        slots = np.array(
+            [2, 2, 2, 2, 0, 0, 3, 3], np.int32
+        )  # rows of 4: padding on slot 0
+        got = np.asarray(
+            dsa_dcp.gather_centres(jnp.asarray(centres), jnp.asarray(slots), 4)
+        )
+        want = [centres[slots[b], m, b % 4] for m in range(3) for b in range(8)]
+        np.testing.assert_array_equal(got, want)
+        new = 1000 + np.arange(24, dtype=np.int32)
+        out = np.asarray(
+            dsa_dcp.scatter_centres(
+                jnp.asarray(centres), jnp.asarray(slots), 4, jnp.asarray(new)
+            )
+        )
+        expect = centres.copy()
+        for m in range(3):
+            for b in range(8):
+                if slots[b]:
+                    expect[slots[b], m, b % 4] = new[m * 8 + b]
+        np.testing.assert_array_equal(out, expect)  # slot 0 unchanged
+
+    def test_centre_slot_slice(self):
+        # One request's rows (B = R, a verify's rows sharing their slot) read
+        # and write the slot's slice, row-major (row b's layer m at b L + m):
+        # the per-row gather's and scatter's values, slot 0 unchanged.
+        import jax
+        import jax.numpy as jnp
+
+        from sglang_tpu.k3_programs.kimi_k3.kernels import dsa_dcp
+
+        rng = np.random.default_rng(5)
+        L, B = 24, 8
+        centres = rng.integers(-(2**31), 2**31 - 1, (5, L, B), dtype=np.int64)
+        centres = jnp.asarray(centres.astype(np.int32))
+        gather = jax.jit(dsa_dcp.gather_centres_slot)
+        scatter = jax.jit(dsa_dcp.scatter_centres_slot)
+        for slot in range(5):
+            slots = jnp.full((B,), slot, jnp.int32)
+            per_row = dsa_dcp.gather_centres(centres, slots, B)  # m B + b
+            np.testing.assert_array_equal(
+                np.asarray(gather(centres, jnp.int32(slot))),
+                np.asarray(per_row).reshape(L, B).T.reshape(-1),
+            )
+            new = rng.integers(-(2**31), 2**31 - 1, L * B).astype(np.int32)
+            np.testing.assert_array_equal(
+                np.asarray(scatter(centres, jnp.int32(slot), jnp.asarray(new))),
+                np.asarray(
+                    dsa_dcp.scatter_centres(
+                        centres, slots, B, jnp.asarray(new.reshape(B, L).T.reshape(-1))
+                    )
+                ),
+            )
+        for batch, rows, want in (
+            (8, 8, True),
+            (16, 8, False),  # two requests
+            (8, 1, False),  # eight one-row requests
+            (1, 1, False),  # a plain one-row step (its slot holds 8)
+            (4, 4, False),  # a 4-row verify
+        ):
+            self.assertEqual(dsa_dcp.centres_slot_slice(batch, rows), want)
 
 
 if __name__ == "__main__":
