@@ -2180,32 +2180,78 @@ def _apply_prefill_topk_prune_strag(
     base_keep_sorted = (ranks < max_k) & (
         (ranks < min_k) | ((cum_before < cum_mass) & (rel_w >= min_p))
     )
-    count_w = jnp.where(is_snap_mode, base_keep_sorted, jnp.bool_(True)).astype(jnp.int32)
+    non_rep = (
+        jnp.arange(num_exp, dtype=jnp.int32) >= jnp.int32(eplb_replicas)
+        if eplb_replicas > 0
+        else None
+    )
+    use_post_base_cnt = is_snap_mode | jnp.bool_(eplb_replicas > 0)
+    count_w = jnp.where(use_post_base_cnt, base_keep_sorted, jnp.bool_(True)).astype(
+        jnp.int32
+    )
     loc_exp = jnp.sum(
         jax.nn.one_hot(exp_sorted, num_exp, dtype=jnp.int32) * count_w[:, :, None],
         axis=(0, 1),
     )
     glb_exp = jax.lax.psum(loc_exp, axis_name=axis_name)
 
-    # @strag: path (total routes per EP rank; bit-exact with pre-gmm-w64)
-    glb_ep = jnp.sum(
-        glb_exp.reshape(ep_size, num_local_experts), axis=1
-    ).astype(jnp.float32)
-    mean_ep = jnp.mean(glb_ep)
-    ov_ep_strag = (mode_th > jnp.float32(0.0)) & (glb_ep > (mode_th * mean_ep))
-    is_exp_strag = jnp.repeat(ov_ep_strag, num_local_experts)
+    # @strag: path (EPLB water-fill aware when eplb_replicas > 0; bit-exact with pre-gmm-w64 when 0)
+    if non_rep is not None:
+        nr_ep = jnp.sum(
+            jnp.where(non_rep, glb_exp, jnp.int32(0)).reshape(
+                ep_size, num_local_experts
+            ),
+            axis=1,
+        ).astype(jnp.float32)
+        rep_tot = jnp.sum(jnp.where(non_rep, jnp.int32(0), glb_exp)).astype(jnp.float32)
+        r_iota = jnp.arange(ep_size, dtype=jnp.int32)
+        ord_r = jnp.sum(
+            (
+                (nr_ep[None, :] < nr_ep[:, None])
+                | (
+                    (nr_ep[None, :] == nr_ep[:, None])
+                    & (r_iota[None, :] < r_iota[:, None])
+                )
+            ).astype(jnp.int32),
+            axis=1,
+        )
+        s_nr = jnp.sum(
+            jnp.where(
+                ord_r[:, None] == r_iota[None, :], nr_ep[:, None], jnp.float32(0.0)
+            ),
+            axis=0,
+        )
+        cs_nr = jnp.cumsum(s_nr)
+        m_1d = r_iota + jnp.int32(1)
+        k_act = jnp.maximum(
+            jnp.sum(
+                (m_1d.astype(jnp.float32) * s_nr - cs_nr <= rep_tot).astype(jnp.int32)
+            ),
+            jnp.int32(1),
+        )
+        sub_s = jnp.sum(jnp.where(m_1d == k_act, cs_nr, jnp.float32(0.0)))
+        wl = (sub_s + rep_tot) / k_act.astype(jnp.float32)
+        glb_ep = jnp.maximum(nr_ep, wl)
+        mean_ep = jnp.mean(glb_ep)
+        ov_ep_strag = (mode_th > jnp.float32(0.0)) & (glb_ep > (mode_th * mean_ep))
+        is_exp_strag = jnp.repeat(ov_ep_strag, num_local_experts) & non_rep
+    else:
+        glb_ep = jnp.sum(
+            glb_exp.reshape(ep_size, num_local_experts), axis=1
+        ).astype(jnp.float32)
+        mean_ep = jnp.mean(glb_ep)
+        ov_ep_strag = (mode_th > jnp.float32(0.0)) & (glb_ep > (mode_th * mean_ep))
+        is_exp_strag = jnp.repeat(ov_ep_strag, num_local_experts)
 
     # @snap: path (post-base-pruning 128-row half-tile units, EPLB water-level aware)
     exp_tiles = (glb_exp + jnp.int32(127)) // jnp.int32(128)
-    if eplb_replicas > 0:
-        non_rep = jnp.arange(num_exp, dtype=jnp.int32) >= jnp.int32(eplb_replicas)
+    if non_rep is not None:
         non_rep_tiles = jnp.where(non_rep, exp_tiles, jnp.int32(0))
         rank_tiles = jnp.sum(
             non_rep_tiles.reshape(ep_size, num_local_experts), axis=1
         ).astype(jnp.float32)
         mean_rt = jnp.sum(exp_tiles).astype(jnp.float32) * jnp.float32(1.0 / ep_size)
     else:
-        non_rep = None
         rank_tiles = jnp.sum(
             exp_tiles.reshape(ep_size, num_local_experts), axis=1
         ).astype(jnp.float32)

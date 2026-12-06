@@ -10136,3 +10136,101 @@ def test_w67_qblock_vec_load_x():
     finally:
         jax.clear_caches()
         gc.collect()
+
+
+def test_w70_strag_post_qblock_eplb_waterfill():
+    """Verify pre-gmm-w70: @strag with eplb_replicas > 0 uses base-pruned water-fill EP loads."""
+    import gc
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import pipeline as pl
+
+    ep_sz = 16
+    n_base = 16
+    eplb_rep = 8
+    t_loc = 32
+    topk = 8
+    total_tok = ep_sz * t_loc
+    ids_np = np.zeros((total_tok, topk), dtype=np.uint8)
+    w_np = np.zeros((total_tok, topk), dtype=np.float32)
+
+    # Construct EP=16 batch:
+    # - Rows 0..191: top-4 go to replicated experts 0..3 (3 * 256 = 768 replicated hits),
+    #   bottom-4 go to cold rank 12 (experts 192..195).
+    # - Rows 192..255: top-4 go to rank 5 non-replicated experts 80..83, bottom-4 go to 84..87
+    #   (512 hits on rank 5, ~2x post-q_block water-fill mean -> overloaded).
+    # - Rows 256..511: spread uniformly across remaining non-replicated ranks.
+    for row in range(total_tok):
+        w_np[row] = [0.40, 0.25, 0.15, 0.10, 0.03, 0.03, 0.02, 0.02]
+        other_ranks = [1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        if row < 192:
+            r_lo = other_ranks[row % len(other_ranks)]
+            ids_np[row, :4] = [0, 1, 2, 3]
+            ids_np[row, 4:] = r_lo * n_base + 4 + np.arange(4, dtype=np.uint8)
+        elif row < 256:
+            ids_np[row, :4] = [80, 81, 82, 83]
+            ids_np[row, 4:] = [84, 85, 86, 87]
+        else:
+            r_hi = other_ranks[(row - 256) % len(other_ranks)]
+            r_lo = other_ranks[(row - 251) % len(other_ranks)]
+            ids_np[row, :4] = r_hi * n_base + np.arange(4, dtype=np.uint8)
+            ids_np[row, 4:] = r_lo * n_base + 4 + np.arange(4, dtype=np.uint8)
+
+    cfg_10 = jnp.asarray(
+        pl.parse_prefill_topk_prune_strag_spec("1.0:0:8:8:1@strag:1.15:0.80:0.05:4:4")[0],
+        dtype=jnp.float32,
+    )
+    cfg_95 = jnp.asarray(
+        pl.parse_prefill_topk_prune_strag_spec("0.95:0:4:8:1@strag:1.15:0.80:0.05:4:4")[0],
+        dtype=jnp.float32,
+    )
+    ids_ep = jnp.asarray(ids_np.reshape(ep_sz, t_loc, topk))
+    w_ep = jnp.asarray(w_np.reshape(ep_sz, t_loc, topk), dtype=jnp.bfloat16)
+
+    try:
+        fn_eplb = jax.vmap(
+            lambda u8, w, c: pl._apply_prefill_topk_prune_strag(
+                u8,
+                w,
+                c,
+                topk=topk,
+                ep_size=ep_sz,
+                num_local_experts=n_base,
+                axis_name="ep",
+                eplb_replicas=eplb_rep,
+            ),
+            in_axes=(0, 0, None),
+            axis_name="ep",
+        )
+        _, _, mb_eplb = fn_eplb(ids_ep, w_ep, cfg_10)
+        mb_flat = np.asarray(mb_eplb).reshape(-1)
+        # Replicated rows 0..191 (experts 0..3) and cold ranks are NOT pruned.
+        assert np.all(mb_flat[:192] == 0xFF), f"False positive on replicated rows: {mb_flat[:16]}"
+        # Overloaded non-replicated rank 5 rows 192..255 ARE caught and bottom-4 pruned (0x0F).
+        assert np.all(mb_flat[192:256] == 0x0F), f"Missed overloaded rank 5: {mb_flat[192:208]}"
+        # Cold ranks 256..511 stay unpruned (0xFF).
+        assert np.all(mb_flat[256:] == 0xFF)
+
+        # Also verify base_keep_sorted counting (cum=0.95 keeps 6 slots = 0x3F on cold/replicated,
+        # while rank 5 still triggers straggler tightening -> 0x0F).
+        _, _, mb_95 = fn_eplb(ids_ep, w_ep, cfg_95)
+        mb_95_flat = np.asarray(mb_95).reshape(-1)
+        assert np.all(mb_95_flat[:192] == 0x3F)
+        assert np.all(mb_95_flat[192:256] == 0x0F)
+        assert np.all(mb_95_flat[256:] == 0x3F)
+
+        # Verify single sort and zero dynamic_slice / gather / cond / case in StableHLO.
+        hlo = (
+            jax.jit(fn_eplb)
+            .lower(ids_ep, w_ep, cfg_10)
+            .as_text("stablehlo")
+        )
+        assert "stablehlo.gather" not in hlo
+        assert "stablehlo.dynamic_slice" not in hlo
+        assert "stablehlo.case" not in hlo
+        assert "stablehlo.if" not in hlo
+        assert hlo.count("stablehlo.sort") == 1
+    finally:
+        jax.clear_caches()
+        gc.collect()
