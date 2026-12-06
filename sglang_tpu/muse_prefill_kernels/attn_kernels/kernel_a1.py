@@ -6300,6 +6300,7 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
     grid_idx_outer = bool(
         is_fp8_q
         and tp_deg == 8
+        and c_k < 4096
         and q_size > 512
         and use_native_x
         and (wg_one_buf or num_blk >= 3)
