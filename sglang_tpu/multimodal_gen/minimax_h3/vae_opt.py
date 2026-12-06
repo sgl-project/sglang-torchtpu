@@ -478,9 +478,7 @@ def free_device_bytes(device: torch.device) -> int | None:
     if device.type == "cpu":
         return None
     try:
-        info = torch.accelerator.get_memory_info(device)
-        # (free, total), or a mapping in some torch_tpu versions.
-        return int(info["free"] if isinstance(info, dict) else info[0])
+        return int(torch.accelerator.get_memory_info(device)[0])
     except Exception:
         return None
 
@@ -491,8 +489,7 @@ def peak_headroom_bytes(device: torch.device) -> int | None:
     if device.type == "cpu":
         return None
     try:
-        info = torch.accelerator.get_memory_info(device)
-        total = int(info["total"] if isinstance(info, dict) else info[1])
+        total = int(torch.accelerator.get_memory_info(device)[1])
         return total - int(torch.get_device_module().max_memory_reserved())
     except Exception:
         return None
