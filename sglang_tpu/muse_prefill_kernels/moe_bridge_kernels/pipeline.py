@@ -1797,7 +1797,11 @@ def _resolve_b2_pipe_chunks(
         if t_local == 4096 and clean_l == "auto":
             return (512, 1536, 1536, 512)
         if t_local == 8192 and clean_l == "auto":
-            return (512, 3584, 3584, 512)
+            return (
+                (1024, 2048, 2048, 2048, 1024)
+                if ep_size <= 8
+                else (512, 1536, 3072, 2560, 512)
+            )
         if t_local >= 2560 and t_local % 512 == 0:
             rem = t_local - 1024
             mid = (1024,) * (rem // 1024) + ((512,) if (rem % 1024) else ())
@@ -3204,7 +3208,7 @@ def fused_moe_full_bridge_and_ffn(
                         or (
                             ep_size == 16
                             and (
-                                _pipe_chunks_spec == "auto"
+                                (_pipe_chunks_spec == "auto" and t_local <= 4096)
                                 or (
                                     not _pipe_chunks_spec
                                     and envs.SGLANG_TPU_MUSE_KERNEL_XOR1_AG_MOE.get()

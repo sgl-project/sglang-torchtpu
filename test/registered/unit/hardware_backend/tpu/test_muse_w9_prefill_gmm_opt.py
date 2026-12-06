@@ -10319,7 +10319,7 @@ def test_w72_c128k_1m_smem_cap_compact_gate_and_aot():
     """Verify pre-gmm-w72 unlocks EP=16 c128k 1-pass (M=1,048,576) fail-closed:
     1. fused_moe._assert_fused_rs_smem_safe and fused_rs_m_supported enforce SMEM cap, EP>=16, and bounded prune.
     2. fused_rs_smem_rows caps EP>=16 at 98,304 while never capping EP<=8 >524K at 131,072.
-    3. _resolve_b2_pipe_chunks('auto', 8192) returns 4-chunk (512, 3584, 3584, 512) while 'legacy' is preserved.
+    3. _resolve_b2_pipe_chunks('auto', 8192) returns 5-chunk (512, 1536, 3072, 2560, 512) on EP=16 while 'legacy' is preserved.
     4. pipeline _emit_ck is gated to <= 524,288, avoiding routing_pallas._compact_keys_cfg(n_macro=64) crash.
     5. gmm_v2_fused_rs DEBUG_COMPARE runtime guard passes within window and raises RuntimeError on window overflow.
     6. Full fused_moe_full_bridge_and_ffn compiles on TPU7x 2x2x2 AOT at t_local=8192 (M=1,048,576) and fails closed unpruned.
@@ -10336,7 +10336,8 @@ def test_w72_c128k_1m_smem_cap_compact_gate_and_aot():
     from sglang_tpu.moe.pallas.fused_rs_muse import gmm_fused_rs_nodedup as gfr
     from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import pipeline as pl
 
-    assert pl._resolve_b2_pipe_chunks("auto", 8192, 16) == (512, 3584, 3584, 512)
+    assert pl._resolve_b2_pipe_chunks("auto", 8192, 16) == (512, 1536, 3072, 2560, 512)
+    assert pl._resolve_b2_pipe_chunks("auto", 8192, 8) == (1024, 2048, 2048, 2048, 1024)
     assert pl._resolve_b2_pipe_chunks("legacy", 8192, 16) == (
         512, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 512
     )
