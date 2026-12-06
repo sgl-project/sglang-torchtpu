@@ -566,6 +566,24 @@ class TestOwnedRowsRouting(CustomTestCase):
         # The indexer returns whole rows: every rank needs its own entries of all.
         self.assertEqual(backend._attention_split_rows(prefill, 4096), 0)
 
+    def test_ragged_row_limit_scales_with_shards(self):
+        from sglang_tpu.attention.pallas.mla_sparse_fused import _takes_ragged
+
+        cases = [
+            (128, 64, 2176, 2, True),
+            (128, 128, 2176, 2, False),
+            (128, 256, 2176, 4, True),
+            (128, 320, 2176, 4, False),
+            (128, 384, 2176, 8, True),
+            (128, 512, 2176, 8, True),
+            (128, 576, 2176, 8, False),
+            (0, 64, 2176, 8, False),
+            (128, 64, 2100, 8, False),
+        ]
+        for block, tokens, width, shards, want in cases:
+            with self.subTest(block=block, tokens=tokens, width=width, shards=shards):
+                self.assertIs(_takes_ragged(block, tokens, width, shards), want)
+
     def test_owned_op_keeps_a_zero_rope_lane_home(self):
         args = [torch.ones(16, 2, 512), torch.zeros(16, 2, 64)] + [None] * 12
         args[11], args[12] = 0.1, None  # sm_scale, k_scale

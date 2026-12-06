@@ -27,7 +27,6 @@ import functools
 import jax
 import jax.numpy as jnp
 
-from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.attention.pallas.mla_sparse import kv_cache_utils, kv_shard
 from sglang_tpu.attention.pallas.mla_sparse.kernel import (
     DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE,
@@ -35,14 +34,16 @@ from sglang_tpu.attention.pallas.mla_sparse.kernel import (
     sparse_attention_owned_rows,
     sparse_ragged_paged_attention,
 )
-from sglang_tpu.attention.pallas.mla_sparse.owned_rows_kernel import (
-    owned_rows_kernel,
-    supported as owned_rows_supported,
-)
 from sglang_tpu.attention.pallas.mla_sparse.kv_cache_utils import (
     KVCacheLayout,
     KVCacheType,
     SparseMLAKVCacheSpec,
+)
+from sglang_tpu.attention.pallas.mla_sparse.owned_rows_kernel import (
+    owned_rows_kernel,
+)
+from sglang_tpu.attention.pallas.mla_sparse.owned_rows_kernel import (
+    supported as owned_rows_supported,
 )
 from sglang_tpu.attention.pallas.mla_sparse.ragged import sparse_attention_ragged
 from sglang_tpu.attention.pallas.mla_sparse_qblock import (
@@ -55,6 +56,7 @@ from sglang_tpu.attention.pallas.mla_sparse_qblock import (
 from sglang_tpu.attention.pallas.mla_sparse_qblock_tokens import (
     sparse_mla_prefill_qblock_tokens,
 )
+from sglang_tpu.envs import envs as tpu_envs
 
 # Query tokens per sparse-attention gather chunk under the q-block opt-in. The
 # kernel unrolls its chunk loop at trace time, one SparseCore gather program per
@@ -378,7 +380,7 @@ def sparse_mla_attention_kv_shard(
         )
         return out[..., :NOPE_DIM], lse, cache_nope, cache_rope
     q = jnp.concatenate([ql_nope, q_pe], axis=-1)
-    if _takes_ragged(ragged_block, num_tokens, width):
+    if _takes_ragged(ragged_block, num_tokens, width, shards):
         out, lse = sparse_attention_ragged(
             q, cache_nope, cache_rope, topk_indices, page_indices, cu_q_lens,
             distribution, sm_scale=sm_scale, k_scale=k_scale, block=ragged_block,
@@ -405,16 +407,15 @@ def sparse_mla_attention_kv_shard(
     return out[..., :NOPE_DIM], lse, cache_nope, cache_rope
 
 
-# Decode-sized batches only: one 64-row chunk. At 2 shards (~1100 own slots of 2176)
-# a 128-row verify measured +1.4 ms per step on the ragged path vs the per-query kernel.
+# Base decode-row limit at 2 shards (where 128-row verify regressed +1.4 ms vs
+# per-query); at >2 shards scale linearly with shard count (512 at 8 shards).
 RAGGED_MAX_ROWS = 64
 
 
-def _takes_ragged(ragged_block: int, num_tokens: int, width: int) -> bool:
+def _takes_ragged(ragged_block: int, num_tokens: int, width: int, shards: int) -> bool:
     """Whether a split-cache call attends through mla_sparse/ragged.py."""
-    return 0 < ragged_block and width % ragged_block == 0 and (
-        num_tokens <= RAGGED_MAX_ROWS
-    )
+    max_rows = RAGGED_MAX_ROWS if shards <= 2 else RAGGED_MAX_ROWS * shards
+    return 0 < ragged_block and width % ragged_block == 0 and num_tokens <= max_rows
 
 
 def qblock_kpool_supported(
