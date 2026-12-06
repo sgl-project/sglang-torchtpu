@@ -157,6 +157,7 @@ _SPEC_SHAPE = dict(latent_t=37, latent_h=48, latent_w=84, audio_t=207)
 # The static-structure option's row counts: (devices, rows a device,
 # SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS), as op.STRUCTURED_SHAPES.
 _STRUCTURED = (
+    (16, 2432, 2432),
     (8, 4992, None),
     (8, 4864, 4864),
     (4, 9600, None),
@@ -431,8 +432,8 @@ class TestMegakernelPadding(CustomTestCase):
         # devices (padded_rows: 18,944); the other device counts keep
         # padded_rows' or the override's rows. A 2-device request padded_rows
         # gives other rows keeps them.
-        config = pack.config_from_arch(MiniMaxH3DiTArchConfig(), 50)
         for devices, rows, override in _STRUCTURED:
+            config = pack.config_from_arch(MiniMaxH3DiTArchConfig(), 50, devices)
             with (
                 _padding_restored(),
                 tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE.override(True),
@@ -2931,7 +2932,6 @@ class TestOneProgramForEveryPrompt(CustomTestCase):
         from jax.sharding import AbstractMesh
         from torch_tpu._internal.pallas import pallas as pallas_impl
 
-        config = pack.config_from_arch(MiniMaxH3DiTArchConfig(), 50)
         cases = [
             (name, served[0], _served_options(name)) for name, served in _SERVED.items()
         ]
@@ -2940,6 +2940,7 @@ class TestOneProgramForEveryPrompt(CustomTestCase):
             for devices, rows, pad in _STRUCTURED
         ]
         for name, devices, options in cases:
+            config = pack.config_from_arch(MiniMaxH3DiTArchConfig(), 50, devices)
             vouched = options.vouch_margin is not None
             with self.subTest(name):
                 captured = _capture_op(
