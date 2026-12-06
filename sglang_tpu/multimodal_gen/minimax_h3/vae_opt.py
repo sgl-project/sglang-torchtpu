@@ -200,8 +200,8 @@ def fused_decoder_reason(vae) -> str | None:
         attn = getattr(block, "attn", None)
         if getattr(attn, "dim_head", None) != FLASH_HEAD_DIM:
             return f"block {index}: head_dim {getattr(attn, 'dim_head', None)}, not 64"
-        if getattr(attn, "heads", 1) % 2:
-            return f"block {index}: an odd head count ({attn.heads})"
+        if getattr(attn, "heads", 1) % 4:
+            return f"block {index}: {attn.heads} heads, not a multiple of 4"
         for name in ("norm_q", "norm_k"):
             norm = getattr(attn, name, None)
             if not isinstance(norm, torch.nn.RMSNorm) or norm.weight is not None:
@@ -389,8 +389,8 @@ def fused_tables(rotary_pos_emb, rows: int) -> torch.Tensor:
 def fused_block_fits(block, hidden_states, rotary_pos_emb) -> bool:
     """Whether the fused kernels take this block and input: an f32 [batch,
     rows, width] residual (rows: the tokens or :func:`_fused_rows` of them),
-    weighted RMSNorms, scaled residuals, a gated SiLU FFN, heads in fours with
-    one q/k eps, held operands with sides in 256s, one rotary table."""
+    weighted RMSNorms, scaled residuals, a gated SiLU FFN in 512s, heads in
+    fours with one q/k eps, held operands with sides in 256s, one rotary table."""
     attn, ff, h = block.attn, block.ff, hidden_states
     cos = rotary_pos_emb[0] if rotary_pos_emb else None
     linears = (attn.to_qkv, attn.to_out, ff.w1, ff.w2)
@@ -417,7 +417,7 @@ def fused_block_fits(block, hidden_states, rotary_pos_emb) -> bool:
         )
         and [tuple(b.shape[-2:]) for b in bits] == shapes
         and width % 256 == 0
-        and ffn % 256 == 0
+        and ffn % 512 == 0
     )
 
 
