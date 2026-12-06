@@ -79,7 +79,12 @@ class _FakeGroup:
         if len(self.fed) < self.world_size:
             self.fed.append(inp)
         else:
-            out.copy_(sum(f[self.rank_in_group] for f in self.fed).unsqueeze(0))
+            out.copy_(
+                sum(
+                    f.chunk(self.world_size, dim=0)[self.rank_in_group]
+                    for f in self.fed
+                )
+            )
 
 
 def _merge_inputs(shards, *, seed, tokens=37, heads=2, dim=128):
@@ -184,6 +189,9 @@ class TestMlaKvShard(CustomTestCase):
             ]
         np.testing.assert_allclose(
             torch.cat(got, dim=1).numpy(), want, rtol=1e-5, atol=1e-6
+        )
+        self.assertEqual(
+            [tuple(f.shape) for f in fed], [(shards * tokens, heads * dim)] * shards
         )
 
     def test_merge_rounding(self):
