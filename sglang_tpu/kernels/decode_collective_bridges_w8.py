@@ -6761,8 +6761,12 @@ def _run_chip_b1_vmem_core(
             g_q_buf = s_fp8.at[pl.ds(0, rows), pl.ds(0, o_in)]
             a2a_mine = s_fp8.at[pl.ds(0, rows), pl.ds(o_in, o_in)]
             a2a_mate = m_fp8.at[pl.ds(0, rows), pl.ds(0, o_in)]
-        else:
+        elif tp2_wo_fp8_a2a:
             g_q_buf = send_half.at[:, pl.ds(0, o_in)]
+            a2a_mine = send_half.at[:, pl.ds(o_in, o_in)]
+            a2a_mate = mate_recv.at[:, pl.ds(0, o_in)]
+        else:
+            g_q_buf = gated_ref
             a2a_mine = send_half.at[:, pl.ds(o_in, o_in)]
             a2a_mate = mate_recv.at[:, pl.ds(0, o_in)]
         acc_buf = (
@@ -6771,14 +6775,14 @@ def _run_chip_b1_vmem_core(
             else own_half.at[pl.ds(0, two_pair), :].bitcast(jnp.float32)
         )
 
-        for c_id in range(n_chips):
-            rs_c = pl.ds(pl.multiple_of(c_id * r_pair, r_al_a2a), r_pair)
-            sl = gated_ref[pl.ds(pl.multiple_of(c_id * r_pair, 16), r_pair), :]
-            if tp2_wo_fp8_a2a:
+        if tp2_wo_fp8_a2a:
+            for c_id in range(n_chips):
+                rs_c = pl.ds(pl.multiple_of(c_id * r_pair, r_al_a2a), r_pair)
+                sl = gated_ref[pl.ds(pl.multiple_of(c_id * r_pair, 16), r_pair), :]
                 sl = jnp.clip(sl.astype(jnp.float32), -448.0, 448.0).astype(jnp.float8_e4m3fn)
                 if interpret_mode:
                     sl = sl.astype(jnp.bfloat16)
-            g_q_buf[rs_c, :] = sl
+                g_q_buf[rs_c, :] = sl
         my_sl = pl.ds(pl.multiple_of(chip * r_pair, r_al_a2a), r_pair)
         a2a_mine[my_sl, :] = g_q_buf[my_sl, :]
 

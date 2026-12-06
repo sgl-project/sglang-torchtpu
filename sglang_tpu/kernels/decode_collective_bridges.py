@@ -192,8 +192,8 @@ def _dot_fp8_scaled_to_ref(
 
     x_is_packed_3d = len(x_ref.shape) == 3 and x_ref.dtype == jnp.int32
     # Saturate TPU7x's 256x256 MXU with 0 scf.for trips for B>=256 (rows>=256, %256==0,
-    # non-w8a8, 2D); widen rows==128 to bm=128 only for wide projections (n_cols>=2048, e.g. W_o)
-    # where halving x_ref VMEM re-reads outweighs 32-VREG pressure; narrow/smaller/3D keep bm<=64.
+    # non-w8a8, 2D); widen to bm=128 for wide 2D W_o (rows==128, n_cols>=2048) and 3D packed
+    # int32 FP8 (rows>=256, %128==0, n_cols<=1280); other narrow/smaller/3D shapes keep bm<=64.
     bm_cap = (
         256
         if (rows >= 256 and rows % 256 == 0 and w8a8_scale_ref is None and not x_is_packed_3d)
