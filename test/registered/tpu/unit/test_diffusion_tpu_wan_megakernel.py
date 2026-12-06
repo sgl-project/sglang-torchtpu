@@ -269,6 +269,20 @@ def _all_rows_far(layer, cfg):
     _norm_weight(layer, cfg, 104.0)
 
 
+def _all_rows_near(layer, cfg):
+    """``_all_rows_far`` with k's bias flipped: every score ~+150 (bound past
+    FIXED_BOUND: rowfix, its offset keeping exp2 finite), and cross-attention q and
+    k along one shared direction, scoring ~+150 too (exp2 overflows without the
+    max)."""
+    _all_rows_far(layer, cfg)
+    layer["bqkv"][:, cfg.hidden : 2 * cfg.hidden] = 1.0
+    _norm_weight(layer, cfg, 150.0)
+    for w, b, n in (("wq2", "bq2", "qn2"), ("wk2", "bk2", "kn2")):
+        layer[w] = layer[w] * 0.03
+        layer[b] = np.ones_like(layer[b])
+        layer[n] = np.full_like(layer[n], layer["qn"][0, 0])
+
+
 def _padding_rows_far(layer, cfg):
     """Keys share one direction. A padding row (zeros, so n1 = shift = 0 and its q is
     the bias's direction) has a head-0 query twice as long as a real row's, pointing
@@ -559,8 +573,8 @@ class TestRealBlocks(CustomTestCase):
 
     def test_reference_is_sglangs_block_stack(self):
         """``reference.stack`` on the blocks' weights is sglang's block stack within
-        the rounding floor (an error of the specification, e.g. its GELU or its
-        modulation rows, moves it far past)."""
+        the rounding floor (an error of the specification, e.g. its modulation
+        rows, moves it far past)."""
         cfg, seen = self.cfg, self.seen
         w = self._reference_weights()
         ctx = to_jax(seen["ctx"]).astype(jnp.float32)
@@ -715,6 +729,19 @@ class TestKernelInterpret(CustomTestCase):
     def test_large_scores_fall_back(self):
         self._run(qk_scale=3.0)
 
+    def test_near_overflow_keeps_rowfix(self):
+        """Every score near +150 (``_all_rows_near``): every item takes rowfix, and
+        those whose row sums clear the floor keep its output (exp2 without its
+        offset, or the cross-attention's without the max, overflows); the f32
+        model's error is the bf16 reference's own."""
+        case = _case(
+            rows=512, craft=_all_rows_near, rope=False, e_rows={ref.GATE: 50.0}
+        )
+        valid, want, gold = case[-3:]
+        got = _interpret(case, _tiling())
+        self.assertTrue(np.isfinite(got).all())
+        self.assertLess(_rel(got, gold, valid), 1.1 * _rel(want, gold, valid) + 1e-4)
+
     def test_no_padding(self):
         """Every row real: no key tile holds padding. Both DMA orders: eagerly,
         a copy started past the last key tile and never waited is left at exit."""
@@ -803,7 +830,7 @@ class TestKernelInterpret(CustomTestCase):
         options = ({"pipelined_epilogues": True},)
         cases = {
             "fixed": _case(qk_scale=0.25),
-            "rowfix": _case(qk_scale=3.0),
+            "rowfix, then online": _case(qk_scale=3.0),
             "online rerun": _case(
                 rows=512, craft=_all_rows_far, rope=False, e_rows={ref.GATE: 50.0}
             ),
@@ -827,7 +854,7 @@ class TestKernelInterpret(CustomTestCase):
         cases = {
             "fixed": _case(qk_scale=0.25),
             "fixed, two key tiles": _case(qk_scale=0.25, rows=512),
-            "rowfix": _case(qk_scale=3.0),
+            "rowfix, then online": _case(qk_scale=3.0),
             "online rerun": _case(
                 rows=512, craft=_all_rows_far, rope=False, e_rows={ref.GATE: 50.0}
             ),
@@ -848,7 +875,7 @@ class TestKernelInterpret(CustomTestCase):
         (128-row tiles), and of 16 (8 chunks)."""
         cases = {
             "fixed": _case(qk_scale=0.25),
-            "rowfix": _case(qk_scale=3.0),
+            "rowfix, then online": _case(qk_scale=3.0),
             "online rerun": _case(
                 rows=512, craft=_all_rows_far, rope=False, e_rows={ref.GATE: 50.0}
             ),
@@ -1022,7 +1049,7 @@ class TestKernelInterpret(CustomTestCase):
 
 @unittest.skipUnless(_HAS_JAX, _SKIP)
 class TestLowering(CustomTestCase):
-    def _lowered(self, tiling):
+    def _lowered(self, tiling, trace=0):
         """The module text of ``kernel.stack`` lowered for a TPU7x target on CPU."""
         from sglang_tpu.pallas_export import tpu_info_for_cpu_export
 
@@ -1032,7 +1059,9 @@ class TestLowering(CustomTestCase):
 
         def fn(x, e, k2, v2, cos, sin, *w):
             w = dict(zip(mk.KERNEL_WEIGHTS, w))
-            return mk.stack(x, e, k2, v2, cos, sin, w, valid, cfg=cfg, tiling=tiling)
+            return mk.stack(
+                x, e, k2, v2, cos, sin, w, valid, cfg=cfg, tiling=tiling, trace=trace
+            )
 
         args = (x, _e8(e, cfg), _heads_major(k2, cfg), _heads_major(v2, cfg), cos, sin)
         args += tuple(weights[n] for n in mk.KERNEL_WEIGHTS)
@@ -1049,7 +1078,8 @@ class TestLowering(CustomTestCase):
     def test_check_flags_reach_the_compiler(self):
         """dma_bounds_checks=False and semaphore_checks=False each add their one
         Mosaic compiler flag to the kernel's custom call and change nothing else
-        (interpret mode does not read compiler parameters)."""
+        (interpret mode does not read compiler parameters); trace 2 adds the
+        kernel's xprof regions."""
         import re
 
         base = self._lowered(_tiling())
@@ -1063,6 +1093,7 @@ class TestLowering(CustomTestCase):
                 text = self._lowered(dataclasses.replace(_tiling(), **{field: False}))
                 self.assertEqual(len(key.findall(text)), 1)
                 self.assertEqual(key.sub("", text), base)
+        self.assertNotEqual(self._lowered(_tiling(), trace=2), base)
 
 
 def _child_run(mesh, out, case, tiling=None, keys=(64,), branch_text=None):
@@ -1250,10 +1281,11 @@ class TestKernelInterpretMultiDevice(CustomTestCase):
 
     def test_four_devices_match_one_device(self):
         """Ulysses 4 (8 heads, two a device: every owner but one parks a head in
-        ``kv_mine``, a slot a peer, for phase B), every row real (two full key
-        tiles, so the order of the sums shows): the one-device output of the same
-        rows bit for bit."""
-        case = dict(layers=1, devices=4, heads=8, rows=128, text_len=64, valid_pad=0)
+        ``kv_mine``, a slot a peer, for phase B), three layers (the third reuses
+        the first's exchange buffers), every row real (two full key tiles, so the
+        order of the sums shows): the one-device output of the same rows bit for
+        bit."""
+        case = dict(layers=3, devices=4, heads=8, rows=128, text_len=64, valid_pad=0)
         four, one = _on_devices(
             4,
             [
@@ -1367,6 +1399,7 @@ class TestPack(CustomTestCase):
         st = ref.stack_layers([ref.pack_layer(r, cfg) for r in raws16])
         got = pack.pack_blocks(model, cfg, tiling.cols, down_cols=tiling.down_cols)
         want = mk.pack_kernel_weights(st, cfg, tiling)
+        self.assertEqual(pack.WEIGHT_ORDER, mk.KERNEL_WEIGHTS)
         for name in pack.WEIGHT_ORDER:
             with self.subTest(name=name):
                 a = got[name].float().numpy()
@@ -1438,6 +1471,7 @@ class TestCrossKeys(CustomTestCase):
         cases = {  # distinct rows -> keys, the copies' leading weights
             40: (64, [8, 16, 64, 128, 256, 0]),  # 472's binary digits, then 0
             1: (64, [1, 2, 4, 8, 16, 32, 64, 128, 256, 0]),
+            64: (128, [64, 128, 256, 0]),  # exactly a count: the next one up
             62: (64, [225, 225]),  # 450 has 4 digits for 2 copies: equal shares
             98: (128, [2, 4, 8, 16, 128, 256, 0]),
             300: (512, [1, 1]),  # above every count: every row, weights 1
@@ -1584,6 +1618,15 @@ class TestTiling(CustomTestCase):
         for hidden, heads in ((5120, 80), (128 * 136, 136)):  # 64-dim, 136 heads
             with self.assertRaisesRegex(ValueError, "heads of 128 dims"):
                 Tiling().check(8192, 4, hidden, 13824, heads)
+        for tiling, rows, devices, why in (
+            (Tiling(qkv_rows=96), 12288, 4, "multiples of 64"),
+            (Tiling(block_kv=3072), 8192, 4, "block_kv must divide"),
+            (Tiling(sub_kv=768), 8192, 4, "sub_kv must divide"),
+            (Tiling(down_cols=384), 8192, 4, "down_cols must divide"),
+            (Tiling(), 8192, 3, "3 devices must divide 40 heads"),
+        ):
+            with self.subTest(why), self.assertRaisesRegex(ValueError, why):
+                tiling.check(rows, devices, 5120, 13824, 40)
         up8 = Tiling(pipelined_epilogues=True, up_chunks=8)
         self.assertEqual(up8.opt_suffix(), "_pe_up8")
         for devices in (4, 2, 1):
@@ -1596,7 +1639,8 @@ class TestOp(CustomTestCase):
         """``op.build_stack_op`` registers one op a (CFG, Ulysses, tiling, trace)
         over a ("cfg", "sp") mesh: rows split over every device, a CFG group's text
         side (K2/V2, keys, key weights) over its group, the rest replicated, in
-        the kernel's operand order. torch_tpu and the export are stand-ins."""
+        the kernel's operand order; the op passes its arguments on in that order.
+        torch_tpu, the export and the shard_map are stand-ins."""
         import inspect
 
         from jax.sharding import Mesh
@@ -1635,6 +1679,9 @@ class TestOp(CustomTestCase):
                 },
             ),
             unittest.mock.patch.object(pallas_jax_op, "cpu_export_jax_op", export),
+            unittest.mock.patch.object(
+                op, "sharded_stack", lambda *a, **k: lambda *args: args
+            ),
         ):
             self.assertEqual(op.build_stack_op(ref.Config(), 2, 4, tiling, 2), "op")
         self.assertEqual(meshes, [(("cfg", "sp"), (2, 4))])
@@ -1649,11 +1696,13 @@ class TestOp(CustomTestCase):
             (rows,) * 3 + (rep,) + (branch,) * 4 + (rep,) * 8,
         )
         self.assertEqual(exported["output_partition_specs"], (rows,))
+        names = list(inspect.signature(exported["function"]).parameters)
         self.assertEqual(
-            list(inspect.signature(exported["function"]).parameters),
+            names,
             ["x", "cos", "sin", "e", "k2", "v2", "keys", "key_weights", "valid"]
             + list(mk.KERNEL_WEIGHTS),
         )
+        self.assertEqual(exported["function"](*names), tuple(names))
 
 
 if __name__ == "__main__":
