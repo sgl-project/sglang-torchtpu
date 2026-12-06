@@ -434,27 +434,31 @@ class TestHostEncoderOptIn(CustomTestCase):
 
     def test_frames_go_to_the_encoder_of_their_device(self):
         # CudaVideoEncoder.open returns None off CUDA: the worker saves those.
+        # A CUDA platform keeps that for CPU frames too.
         request = SimpleNamespace(
             fps=FPS, num_frames=30, output_compression=None, x264_preset=None
         )
+        devices = ("cuda", "cpu", "tpu", "npu", "xpu", "musa", "mps")
         with (
             tempfile.TemporaryDirectory() as tmp,
             mock.patch.object(CudaVideoEncoder, "open", return_value="cuda"),
             mock.patch.object(HostVideoEncoder, "open", return_value="host"),
         ):
-            for device in ("cuda", "cpu", "tpu", "npu", "xpu", "musa", "mps"):
+            for device, host_encoder, cuda in itertools.product(
+                devices, (False, True), (False, True)
+            ):
                 frames = SimpleNamespace(
                     shape=(3, 30, 64, 96), device=SimpleNamespace(type=device)
                 )
-                for host_encoder in (False, True):
-                    stream = EncodeWhileDecoding(
-                        str(Path(tmp, "clip.mp4")), request, host_encoder=host_encoder
-                    )
-                    expected = (
-                        "host" if host_encoder and device in ("cpu", "tpu") else "cuda"
-                    )
+                stream = EncodeWhileDecoding(
+                    str(Path(tmp, "clip.mp4")), request, host_encoder=host_encoder
+                )
+                host = host_encoder and device in ("cpu", "tpu") and not cuda
+                with mock.patch.object(current_platform, "is_cuda_alike", lambda: cuda):
                     self.assertEqual(
-                        stream._open(frames), expected, (device, host_encoder)
+                        stream._open(frames),
+                        "host" if host else "cuda",
+                        (device, host_encoder, cuda),
                     )
 
     @torch.no_grad()

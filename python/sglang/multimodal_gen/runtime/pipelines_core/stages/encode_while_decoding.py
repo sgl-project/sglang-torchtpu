@@ -23,8 +23,9 @@ logger = init_logger(__name__)
 
 # Converted frames the encoder may hold on the GPU before the decode waits for it.
 _STREAMED_VIDEO_QUEUE_BYTES = 256 * 1024 * 1024
-# Frames HostVideoEncoder takes from a stage that opts in: its writer thread
-# copies them to the host with no stream ordering, which other backends need.
+# Frames HostVideoEncoder takes from a stage that opts in, off CUDA platforms:
+# its writer thread copies them to the host with no stream ordering, which
+# other backends need.
 _HOST_ENCODER_DEVICE_TYPES = ("cpu", "tpu")
 
 
@@ -75,8 +76,9 @@ class EncodeWhileDecoding:
     """Feed each run of finished frames to the MP4 encoder while the VAE decodes the rest.
 
     CUDA frames go to ``CudaVideoEncoder``, and CPU and TPU frames to
-    ``HostVideoEncoder`` where the stage passes ``host_encoder``. Other frames
-    get no encoder, and the worker saves them after the decode.
+    ``HostVideoEncoder`` where the stage passes ``host_encoder`` on a platform
+    other than CUDA. Other frames get no encoder, and the worker saves them
+    after the decode.
     """
 
     def __init__(
@@ -132,7 +134,11 @@ class EncodeWhileDecoding:
         height, width = int(frames.shape[-2]), int(frames.shape[-1])
         os.makedirs(os.path.dirname(self.save_file_path) or ".", exist_ok=True)
         # CudaVideoEncoder.open returns None for frames off CUDA.
-        host = self._host_encoder and frames.device.type in _HOST_ENCODER_DEVICE_TYPES
+        host = (
+            self._host_encoder
+            and frames.device.type in _HOST_ENCODER_DEVICE_TYPES
+            and not current_platform.is_cuda_alike()
+        )
         return (HostVideoEncoder if host else CudaVideoEncoder).open(
             self.save_file_path,
             device=frames.device,
