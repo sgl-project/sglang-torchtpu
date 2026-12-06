@@ -784,10 +784,11 @@ def test_wave10_flush_pending_step_c_kv_writes_grouping():
 
     from sglang_tpu.muse_megakernel.decode import b1_moe_ops
 
-    # Check custom op registration for both 6D and 5D.
+    # Check custom op registration for both 6D (stack & zero-stack list) and 5D.
     op_6d = b1_moe_ops.get_step_c_kv_write_multi_6d_op(kv_pack_bd4=True)
+    op_6d_list = b1_moe_ops.get_step_c_kv_write_multi_6d_list_op(kv_pack_bd4=True)
     op_5d = b1_moe_ops.get_step_c_kv_write_multi_5d_op(4, kv_pack_dense2=True)
-    assert callable(op_6d) and callable(op_5d)
+    assert callable(op_6d) and callable(op_6d_list) and callable(op_5d)
 
     kvl = torch.zeros((32,), dtype=torch.int32)
     cq = torch.zeros((33,), dtype=torch.int32)
@@ -827,13 +828,23 @@ def test_wave10_flush_pending_step_c_kv_writes_grouping():
     calls: list[tuple] = []
     with (
         mock.patch.object(b1_moe_ops, "get_step_c_kv_write_op", side_effect=lambda **kw: lambda *a: calls.append(("single", kw, len(a)))),
-        mock.patch.object(b1_moe_ops, "get_step_c_kv_write_multi_6d_op", side_effect=lambda **kw: lambda *a: calls.append(("m6d", kw, tuple(a[0].shape), tuple(a[-1].tolist())))),
+        mock.patch.object(
+            b1_moe_ops,
+            "get_step_c_kv_write_multi_6d_list_op",
+            side_effect=lambda **kw: lambda *a: calls.append((
+                "m6d_list",
+                kw,
+                tuple(x is pending[i][7] for i, x in enumerate(a[0])),
+                tuple(a[0][0].shape),
+                tuple(a[-1].tolist()),
+            )),
+        ),
         mock.patch.object(b1_moe_ops, "get_step_c_kv_write_multi_5d_op", side_effect=lambda k, **kw: lambda *a: calls.append(("m5d", k, kw, tuple(x is pending[i + 3][7] for i, x in enumerate(a[:k])), tuple(a[0].shape), len(a)))),
     ):
         b1_moe_ops.flush_pending_step_c_kv_writes(pending)
 
     assert calls == [
-        ("m6d", {"kv_pack_dense2": False, "kv_pack_bd4": True}, (2, 32, 1, 4, 128), (0, 1)),
+        ("m6d_list", {"kv_pack_dense2": False, "kv_pack_bd4": True}, (True, True), (32, 1, 4, 128), (0, 1)),
         ("single", {"kv_pack_dense2": False, "kv_pack_bd4": True}, 8),
         ("m5d", 11, {"kv_pack_dense2": True, "kv_pack_bd4": False}, (True,) * 11, (32, 1, 4, 128), 27),
     ]
@@ -858,7 +869,7 @@ def test_wave10_flush_pending_step_c_kv_writes_grouping():
         assert chk_calls == exp_k
 
     # Verify torch.compile(..., fullgraph=True) traces flush_pending_step_c_kv_writes with 0 id() failures.
-    b1_moe_ops.get_step_c_kv_write_multi_6d_op(kv_pack_dense2=False, kv_pack_bd4=True)
+    b1_moe_ops.get_step_c_kv_write_multi_6d_list_op(kv_pack_dense2=False, kv_pack_bd4=True)
     b1_moe_ops.get_step_c_kv_write_multi_5d_op(2, kv_pack_dense2=True, kv_pack_bd4=False)
     compiled_calls: list[str] = []
 
@@ -872,14 +883,14 @@ def test_wave10_flush_pending_step_c_kv_writes_grouping():
         b1_moe_ops.flush_pending_step_c_kv_writes(p)
         return k0
 
-    def _stub_m6d(*_a):
-        compiled_calls.append("m6d")
+    def _stub_m6d_list(*_a):
+        compiled_calls.append("m6d_list")
 
     def _stub_m5d_2(*_a):
         compiled_calls.append("m5d_2")
 
     with (
-        mock.patch.dict(b1_moe_ops._STEP_C_KV_WRITE_MULTI_6D_OPS, {(False, True): _stub_m6d}),
+        mock.patch.dict(b1_moe_ops._STEP_C_KV_WRITE_MULTI_6D_LIST_OPS, {(False, True): _stub_m6d_list}),
         mock.patch.dict(b1_moe_ops._STEP_C_KV_WRITE_MULTI_5D_OPS, {(2, True, False): _stub_m5d_2}),
     ):
         fn_c = torch.compile(_compiled_flush, backend="eager", fullgraph=True)
@@ -898,7 +909,133 @@ def test_wave10_flush_pending_step_c_kv_writes_grouping():
             dist_full,
         )
     assert out_c.shape == (32, 1, 4, 128)
-    assert compiled_calls == ["m6d", "m5d_2"]
+    assert compiled_calls == ["m6d_list", "m5d_2"]
+
+
+def test_w24_step_c_kv_write_multi_6d_list_op_schema_prewarm_and_jax_parity():
+    """Verify get_step_c_kv_write_multi_6d_list_op schema, FakeTensor, prewarm, and 0-ULP JAX Interpret parity."""
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    import torch
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_kernel, b1_moe_ops
+
+    fake_calls: list[tuple] = []
+    with (
+        mock.patch.dict(b1_moe_ops._STEP_C_KV_WRITE_MULTI_6D_LIST_OPS, {}, clear=True),
+        mock.patch(
+            "torch_tpu._internal.pallas.custom_jax_kernel",
+            side_effect=lambda fn, **kw: (
+                fake_calls.append((kw["name"], kw["donate_argnums"], kw["input_output_aliases"]))
+                or fn
+            ),
+        ),
+    ):
+        op_bd4 = b1_moe_ops.get_step_c_kv_write_multi_6d_list_op(kv_pack_bd4=True)
+        op_d2 = b1_moe_ops.get_step_c_kv_write_multi_6d_list_op(kv_pack_dense2=True)
+        assert b1_moe_ops.get_step_c_kv_write_multi_6d_list_op(kv_pack_bd4=True) is op_bd4
+        assert fake_calls == [
+            ("jax_sglang_tpu_pallas::muse_w9_step_c_write_kv_multi_6d_list_bd4", (1,), {1: 0}),
+            ("jax_sglang_tpu_pallas::muse_w9_step_c_write_kv_multi_6d_list_d2", (1,), {1: 0}),
+        ]
+
+        schema = op_bd4._opoverload._schema
+        assert "write_kv_multi_6d_list_bd4" in str(schema.name)
+        assert len(schema.arguments) == 8
+        assert str(schema.arguments[0].type) == "List[Tensor]"
+        assert [a.alias_info.is_write if a.alias_info else False for a in schema.arguments] == [
+            False, True, False, False, False, False, False, False
+        ]
+        assert str(op_d2._opoverload._schema.arguments[0].type) == "List[Tensor]"
+
+        with FakeTensorMode():
+            cache6d = torch.empty((16, 6, 128, 1, 4, 128), dtype=torch.float8_e4m3fn)
+            meta = (
+                torch.empty((16,), dtype=torch.int32),
+                torch.empty((32,), dtype=torch.int32),
+                torch.empty((17,), dtype=torch.int32),
+                torch.empty((17,), dtype=torch.int32),
+                torch.empty((3,), dtype=torch.int32),
+            )
+            for n_l in (2, 16, 46):
+                kvs = [torch.empty((16, 1, 4, 128), dtype=torch.float8_e4m3fn) for _ in range(n_l)]
+                lids = torch.empty((n_l,), dtype=torch.int32)
+                assert op_bd4(kvs, cache6d, *meta, lids) is None
+
+    # Verify prewarm populates both 6d and 6d_list caches for has_lidx=True without touching 5d.
+    with (
+        mock.patch.dict(b1_moe_ops._STEP_C_KV_WRITE_MULTI_6D_OPS, {}, clear=True),
+        mock.patch.dict(b1_moe_ops._STEP_C_KV_WRITE_MULTI_6D_LIST_OPS, {}, clear=True),
+        mock.patch.object(b1_moe_ops, "get_b1_moe_chip_sharded_op", return_value=lambda *a: None),
+        mock.patch.object(b1_moe_ops, "get_b1_moe_b2_chip_sharded_op", return_value=lambda *a: None),
+        mock.patch.object(b1_moe_ops, "get_b1_moe_b2_rpad_chip_sharded_op", return_value=lambda *a: None),
+        mock.patch.object(b1_moe_ops, "get_step_c_kv_write_op", return_value=lambda *a: None),
+    ):
+        b1_moe_ops.prewarm_b1_moe_superkernel_ops(
+            16,
+            [(0, False, "tiles", False)],
+            bridge_qkv_epi=True,
+            step_c_configs=((True, False, "rpa_base", True),),
+        )
+        assert (False, True) in b1_moe_ops._STEP_C_KV_WRITE_MULTI_6D_OPS
+        assert (False, True) in b1_moe_ops._STEP_C_KV_WRITE_MULTI_6D_LIST_OPS
+
+    # Verify JAX Interpret parity (detect_races=True, NaN uninit): tuple(kv) direct_seq_hbm == jnp.stack (0-ULP).
+    from jax.experimental.pallas import tpu as pltpu
+
+    interp = pltpu.InterpretParams(
+        dma_execution_mode="eager",
+        detect_races=True,
+        uninitialized_memory="nan",
+    )
+    rng = np.random.default_rng(24064)
+    n_wr, n_pool, B = 4, 6, 16
+    for pack_d2, pack_bd4, phys in ((False, True, 128), (True, False, 256)):
+        cache_np = (rng.standard_normal((16, n_pool, phys, 1, 4, 128)) * 0.05).astype(np.float32)
+        cache_j = jnp.asarray(cache_np, dtype=jnp.float8_e4m3fn)
+        kvs_t = tuple(
+            jnp.asarray((rng.standard_normal((B, 1, 4, 128)) * 0.05), dtype=jnp.float8_e4m3fn)
+            for _ in range(n_wr)
+        )
+        kvl_j = jnp.asarray(10 + (np.arange(B, dtype=np.int32) % 4))
+        pg_j = jnp.asarray((np.arange(B * 4, dtype=np.int32) * 3) % 16)
+        cq_j = jnp.arange(B + 1, dtype=jnp.int32)
+        ckv_j = jnp.arange(B + 1, dtype=jnp.int32) * 20
+        dt_j = jnp.asarray([B, B, B], dtype=jnp.int32)
+        lids_j = jnp.asarray([0, 2, 3, 5], dtype=jnp.int32)
+        out_stack = b1_moe_b2_kernel.write_decode_kv_multi_layer_jax(
+            jnp.stack(kvs_t, axis=0),
+            cache_j,
+            kvl_j,
+            pg_j,
+            cq_j,
+            ckv_j,
+            dt_j,
+            layer_ids=lids_j,
+            kv_pack_dense2=pack_d2,
+            kv_pack_bd4=pack_bd4,
+            assume_decode_q1=True,
+            interpret=interp,
+        )
+        out_tuple = b1_moe_b2_kernel.write_decode_kv_multi_layer_jax(
+            kvs_t,
+            cache_j,
+            kvl_j,
+            pg_j,
+            cq_j,
+            ckv_j,
+            dt_j,
+            layer_ids=lids_j,
+            kv_pack_dense2=pack_d2,
+            kv_pack_bd4=pack_bd4,
+            assume_decode_q1=True,
+            interpret=interp,
+        )
+        assert np.array_equal(
+            np.asarray(out_stack).view(np.uint8), np.asarray(out_tuple).view(np.uint8)
+        )
 
 
 def test_wave16_step_c_kv_write_multi_5d_op_schema_and_compile():

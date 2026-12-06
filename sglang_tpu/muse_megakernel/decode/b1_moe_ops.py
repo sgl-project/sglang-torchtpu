@@ -54,6 +54,7 @@ _EMBED_L0_RPAD_OPS: dict[tuple, Callable] = {}
 _EMBED_L0_RPAD_B16_OPS: dict[tuple, Callable] = {}
 _STEP_C_KV_WRITE_OPS: dict[tuple[bool, bool], Callable] = {}
 _STEP_C_KV_WRITE_MULTI_6D_OPS: dict[tuple[bool, bool], Callable] = {}
+_STEP_C_KV_WRITE_MULTI_6D_LIST_OPS: dict[tuple[bool, bool], Callable] = {}
 _STEP_C_KV_WRITE_MULTI_5D_OPS: dict[tuple[int, bool, bool], Callable] = {}
 _STEP_C_KV_WRITE_MULTI_5D_LIST_OPS: dict[tuple[int, bool, bool], Callable] = {}
 _STEP_C_QUEST_K_SUMMARY_OPS: dict[tuple[int, int, bool, bool], Callable] = {}
@@ -1612,19 +1613,26 @@ def _step_c_kv_write_tags(
     return d2_key, bd4_key, suffix
 
 
-def get_step_c_kv_write_multi_6d_op(
-    kv_pack_dense2: bool = False,
-    kv_pack_bd4: bool = False,
+def _get_step_c_kv_write_multi_6d_op_impl(
+    *,
+    kv_pack_dense2: bool,
+    kv_pack_bd4: bool,
+    accept_list: bool,
 ) -> Callable:
-    """Return cached batched multi-layer Step (c) KV writer op for 6D KV bundles."""
+    """Shared factory for 6D LayerMajor batched Step (c) KV writer ops."""
     d2_key, bd4_key, suffix = _step_c_kv_write_tags(kv_pack_dense2, kv_pack_bd4)
     key = (d2_key, bd4_key)
-    op = _STEP_C_KV_WRITE_MULTI_6D_OPS.get(key)
+    cache = (
+        _STEP_C_KV_WRITE_MULTI_6D_LIST_OPS
+        if accept_list
+        else _STEP_C_KV_WRITE_MULTI_6D_OPS
+    )
+    op = cache.get(key)
     if op is not None:
         return op
 
     with _B1_MOE_LOCK:
-        op = _STEP_C_KV_WRITE_MULTI_6D_OPS.get(key)
+        op = cache.get(key)
         if op is None:
             import jax
             from torch_tpu._internal import pallas as _torch_pallas
@@ -1634,10 +1642,13 @@ def get_step_c_kv_write_multi_6d_op(
             )
             from sglang_tpu.pallas_export import tpu_info_for_cpu_export
 
-            op_name = f"sglang_tpu_pallas::muse_w9_step_c_write_kv_multi_6d{suffix}"
+            list_tag = "_list" if accept_list else ""
+            op_name = (
+                f"sglang_tpu_pallas::muse_w9_step_c_write_kv_multi_6d{list_tag}{suffix}"
+            )
 
             def _wrapped_6d(
-                kv_new_layers: jax.Array,
+                kv_new_layers,
                 kv_cache_fused: jax.Array,
                 kv_lens: jax.Array,
                 page_indices: jax.Array,
@@ -1647,7 +1658,7 @@ def get_step_c_kv_write_multi_6d_op(
                 layer_ids: jax.Array,
             ) -> jax.Array:
                 return write_decode_kv_multi_layer_jax(
-                    kv_new_layers,
+                    tuple(kv_new_layers) if accept_list else kv_new_layers,
                     kv_cache_fused,
                     kv_lens,
                     page_indices,
@@ -1660,6 +1671,9 @@ def get_step_c_kv_write_multi_6d_op(
                     assume_decode_q1=True,
                 )
 
+            _wrapped_6d.__annotations__["kv_new_layers"] = (
+                tuple[jax.Array, ...] if accept_list else jax.Array
+            )
             jax_kernel = _torch_pallas.custom_jax_kernel(
                 _wrapped_6d,
                 name=f"jax_{op_name}",
@@ -1675,13 +1689,8 @@ def get_step_c_kv_write_multi_6d_op(
             except RuntimeError:
                 dev_types = None
 
-            @torch.library.custom_op(
-                op_name,
-                mutates_args=("kv_cache_fused",),
-                device_types=dev_types,
-            )
-            def step_c_kv_write_multi_6d_op(
-                kv_new_layers: torch.Tensor,
+            def _op_impl(
+                kv_new_layers,
                 kv_cache_fused: torch.Tensor,
                 kv_lens: torch.Tensor,
                 page_indices: torch.Tensor,
@@ -1692,7 +1701,7 @@ def get_step_c_kv_write_multi_6d_op(
             ) -> None:
                 with tpu_info_for_cpu_export():
                     jax_kernel(
-                        kv_new_layers,
+                        list(kv_new_layers) if accept_list else kv_new_layers,
                         kv_cache_fused,
                         kv_lens,
                         page_indices,
@@ -1702,13 +1711,47 @@ def get_step_c_kv_write_multi_6d_op(
                         layer_ids,
                     )
 
-            @step_c_kv_write_multi_6d_op.register_fake
+            _op_impl.__name__ = f"step_c_kv_write_multi_6d{list_tag}_op"
+            _op_impl.__annotations__["kv_new_layers"] = (
+                Sequence[torch.Tensor] if accept_list else torch.Tensor
+            )
+            step_c_op = torch.library.custom_op(
+                op_name,
+                mutates_args=("kv_cache_fused",),
+                device_types=dev_types,
+            )(_op_impl)
+
+            @step_c_op.register_fake
             def _(*args, **kwargs) -> None:
                 return None
 
-            _STEP_C_KV_WRITE_MULTI_6D_OPS[key] = step_c_kv_write_multi_6d_op
-            op = step_c_kv_write_multi_6d_op
+            cache[key] = step_c_op
+            op = step_c_op
     return op
+
+
+def get_step_c_kv_write_multi_6d_op(
+    kv_pack_dense2: bool = False,
+    kv_pack_bd4: bool = False,
+) -> Callable:
+    """Return cached batched multi-layer Step (c) KV writer op for 6D KV bundles."""
+    return _get_step_c_kv_write_multi_6d_op_impl(
+        kv_pack_dense2=kv_pack_dense2,
+        kv_pack_bd4=kv_pack_bd4,
+        accept_list=False,
+    )
+
+
+def get_step_c_kv_write_multi_6d_list_op(
+    kv_pack_dense2: bool = False,
+    kv_pack_bd4: bool = False,
+) -> Callable:
+    """Return cached zero-stack ``Tensor[]`` list Step (c) KV writer op for 6D KV bundles."""
+    return _get_step_c_kv_write_multi_6d_op_impl(
+        kv_pack_dense2=kv_pack_dense2,
+        kv_pack_bd4=kv_pack_bd4,
+        accept_list=True,
+    )
 
 
 def get_step_c_kv_write_multi_5d_op(
@@ -2185,10 +2228,9 @@ def flush_pending_step_c_kv_writes(pending_writes: list) -> None:
             continue
 
         if kv_layer_idx0 is not None:
-            stacked = torch.stack([e[7] for e in grp], dim=0)
             layer_ids = torch.cat([e[6].reshape(1) for e in grp], dim=0).to(torch.int32)
-            get_step_c_kv_write_multi_6d_op(kv_pack_dense2=dense2, kv_pack_bd4=bd4)(
-                stacked,
+            get_step_c_kv_write_multi_6d_list_op(kv_pack_dense2=dense2, kv_pack_bd4=bd4)(
+                [e[7] for e in grp],
                 kv_cache0,
                 kv_lens,
                 page_indices,
@@ -2873,6 +2915,9 @@ def prewarm_b1_moe_superkernel_ops(
                                 )
                     if has_lidx:
                         get_step_c_kv_write_multi_6d_op(
+                            kv_pack_dense2=eff_d2, kv_pack_bd4=eff_bd4
+                        )
+                        get_step_c_kv_write_multi_6d_list_op(
                             kv_pack_dense2=eff_d2, kv_pack_bd4=eff_bd4
                         )
                     else:
