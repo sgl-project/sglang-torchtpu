@@ -2033,6 +2033,7 @@ def _dispatch_swabatch_w_pg(
     page_size: int,
     run_fn,
     bypass_gears: bool = False,
+    swabatch_thresh: tuple[int, ...] | None = None,
 ):
     """Dispatches active-window page count gears consistently across pre-DMA & compute."""
     if bypass_gears:
@@ -2040,7 +2041,10 @@ def _dispatch_swabatch_w_pg(
         return
     gears: list[tuple[int, int]] = []
     seen_pg: set[int] = set()
-    for thresh in (256, 512, 1024, 1536, 2048, 3072):
+    thresh_list = (
+        (256, 512, 1024, 1536, 2048, 3072) if swabatch_thresh is None else swabatch_thresh
+    )
+    for thresh in thresh_list:
         pg = cdiv(thresh, page_size)
         if pg >= max_ring_pages:
             break
@@ -2157,13 +2161,16 @@ def _start_swabatch_group_dmas(
     page_size: int,
     sliding_window: int | None,
     duo_sink_tokens: int = 0,
+    alt_source=None,
 ):
     """Starts fixed-byte (group_sz * w_pg) HBM->VMEM page DMAs for one swabatch group."""
     sem = bkv_sems.at[slot]
-    n_phys_pages = kv_cache_hbm_ref.shape[0]
-    safe_pg = jnp.clip(page_indices_ref[num_page_indices - 1], 0, n_phys_pages - 1)
     if duo_sink_tokens > 0:
+        if alt_source is not None:
+            raise ValueError("alt_source does not support duo_sink_tokens > 0")
+        n_phys_pages = kv_cache_hbm_ref.shape[0]
         duo_spg = cdiv(duo_sink_tokens, page_size)
+        safe_pg = jnp.clip(page_indices_ref[num_page_indices - 1], 0, n_phys_pages - 1)
         sub_duo = []
         for sub in range(group_sz):
             seq = group_sz * g_idx + sub
@@ -2217,7 +2224,8 @@ def _start_swabatch_group_dmas(
                 ).start()
         return
 
-    sub_info = []
+    # 0cap: precompute sequence metadata once outside lax.cond; branch once per group on alt_source.
+    seq_meta = []
     for sub in range(group_sz):
         seq = group_sz * g_idx + sub
         _, act, _, _, _, npg, pb = _rpad_seq_info(
@@ -2231,25 +2239,42 @@ def _start_swabatch_group_dmas(
             sliding_window=sliding_window,
             dq=1,
         )
-        act_seq = (seq < n_active) & act
-        pb_safe = jnp.where(act_seq, jnp.clip(pb, 0, num_page_indices - 1), jnp.int32(0))
-        pg0 = jnp.clip(page_indices_ref[pb_safe], 0, n_phys_pages - 1)
-        safe_pg = jnp.where(act_seq, pg0, safe_pg)
-        sub_info.append((act_seq, npg, pb_safe, pg0))
-    for sub, (act_seq, npg, pb_safe, pg0) in enumerate(sub_info):
-        sub_fallback = jnp.where(act_seq, pg0, safe_pg)
-        for p_i in range(w_pg):
-            pg_idx = jnp.clip(pb_safe + p_i, 0, num_page_indices - 1)
-            pg = jnp.where(
-                act_seq & (p_i < npg),
-                jnp.clip(page_indices_ref[pg_idx], 0, n_phys_pages - 1),
-                sub_fallback,
-            )
-            pltpu.make_async_copy(
-                kv_cache_hbm_ref.at[pl.ds(pg, 1)],
-                bkv_vmem_ref.at[slot, pl.ds(sub * w_pg + p_i, 1)],
-                sem,
-            ).start()
+        seq_meta.append(((seq < n_active) & act, npg, pb))
+
+    def _issue_dmas(kv_hbm, pg_ref, max_pg_idx: int) -> None:
+        n_phys = kv_hbm.shape[0]
+        safe_pg = jnp.clip(pg_ref[max_pg_idx], 0, n_phys - 1)
+        sub_info = []
+        for act_seq, npg, pb in seq_meta:
+            pb_safe = jnp.where(act_seq, jnp.clip(pb, 0, max_pg_idx), jnp.int32(0))
+            pg0 = jnp.clip(pg_ref[pb_safe], 0, n_phys - 1)
+            safe_pg = jnp.where(act_seq, pg0, safe_pg)
+            sub_info.append((act_seq, npg, pb_safe, pg0))
+        for sub, (act_seq, npg, pb_safe, pg0) in enumerate(sub_info):
+            sub_fallback = jnp.where(act_seq, pg0, safe_pg)
+            for p_i in range(w_pg):
+                pg_idx = jnp.clip(pb_safe + p_i, 0, max_pg_idx)
+                pg = jnp.where(
+                    act_seq & (p_i < npg),
+                    jnp.clip(pg_ref[pg_idx], 0, n_phys - 1),
+                    sub_fallback,
+                )
+                pltpu.make_async_copy(
+                    kv_hbm.at[pl.ds(pg, 1)],
+                    bkv_vmem_ref.at[slot, pl.ds(sub * w_pg + p_i, 1)],
+                    sem,
+                ).start()
+
+    if alt_source is not None:
+        dyn_is_full, alt_kv_ref, alt_pg_ref, _ = alt_source
+        lax.cond(
+            dyn_is_full,
+            lambda _: _issue_dmas(alt_kv_ref, alt_pg_ref, int(alt_pg_ref.shape[0]) - 1),
+            lambda _: _issue_dmas(kv_cache_hbm_ref, page_indices_ref, num_page_indices - 1),
+            None,
+        )
+    else:
+        _issue_dmas(kv_cache_hbm_ref, page_indices_ref, num_page_indices - 1)
 
 
 def prepare_and_start_rpad_dmas(
@@ -2273,6 +2298,8 @@ def prepare_and_start_rpad_dmas(
     init_sv_vmem_ref=None,
     use_grp_vec: bool | None = None,
     kv_pack_bd4: bool = False,
+    alt_source=None,
+    swabatch_thresh: tuple[int, ...] | None = None,
 ) -> tuple[jax.Array, ...] | None:
     """Optionally pre-zeroes ``bkv_vmem_ref`` and fires initial RPAd page DMAs.
 
@@ -2314,13 +2341,23 @@ def prepare_and_start_rpad_dmas(
         else (phys_page_rows * 2 if kv_pack_dense2 else phys_page_rows)
     )
     num_page_indices = page_indices_ref.shape[0]
-    n_active = jnp.clip(distribution_ref[0], 0, max_num_seqs)
+    if alt_source is not None:
+        _d_is_f, _, _, _alt_dist = alt_source
+        n_active = jnp.clip(
+            lax.cond(_d_is_f, lambda _: _alt_dist[0], lambda _: distribution_ref[0], None),
+            0,
+            max_num_seqs,
+        )
+    else:
+        n_active = jnp.clip(distribution_ref[0], 0, max_num_seqs)
     duo_sink_tok = cfg.duo_sink_tokens
     eff_sw = (
         cfg.duo_window
         if (duo_sink_tok > 0 and (sliding_window is None or cfg.duo_window < sliding_window))
         else sliding_window
     )
+    if alt_source is not None and eff_sw is not None:
+        eff_sw = jnp.where(alt_source[0], jnp.int32(1 << 29), jnp.int32(eff_sw))
 
     def _seq_info(seq):
         return _rpad_seq_info(
@@ -2464,6 +2501,7 @@ def prepare_and_start_rpad_dmas(
                             page_size=page_size,
                             sliding_window=eff_sw,
                             duo_sink_tokens=duo_sink_tok,
+                            alt_source=alt_source,
                         )
             else:
                 _prep_single()
@@ -2474,6 +2512,7 @@ def prepare_and_start_rpad_dmas(
             page_size=page_size,
             run_fn=_prep_swa,
             bypass_gears=(duo_sink_tok > 0),
+            swabatch_thresh=swabatch_thresh,
         )
         return (max_re_b, min_pg_b, all_act_b)
 
@@ -2545,6 +2584,8 @@ def _run_rpad_vmem_core(
     quest_words_vmem_ref=None,
     quest_dma_sem=None,
     quest_smem_base: int = 0,
+    alt_source=None,
+    swabatch_thresh: tuple[int, ...] | None = None,
 ):
     """Executes VMEM-resident decode RPA core (reusable in fused superkernels)."""
     max_num_tokens = q_vmem_ref.shape[0]
@@ -2613,7 +2654,15 @@ def _run_rpad_vmem_core(
         )
     q_rows = q_head_rows * dq
     q_out_rows = q_out_head_rows * dq
-    n_active = jnp.clip(distribution_ref[0], 0, max_num_seqs)
+    if alt_source is not None:
+        _d_is_f, _, _, _alt_dist = alt_source
+        n_active = jnp.clip(
+            lax.cond(_d_is_f, lambda _: _alt_dist[0], lambda _: distribution_ref[0], None),
+            0,
+            max_num_seqs,
+        )
+    else:
+        n_active = jnp.clip(distribution_ref[0], 0, max_num_seqs)
     has_quest = (
         k_summary_hbm_ref is not None
         and quest_kmm_vmem_ref is not None
@@ -2639,6 +2688,8 @@ def _run_rpad_vmem_core(
         if (duo_sink_tok > 0 and (sliding_window is None or cfg.duo_window < sliding_window))
         else sliding_window
     )
+    if alt_source is not None and eff_sw is not None:
+        eff_sw = jnp.where(alt_source[0], jnp.int32(1 << 29), jnp.int32(eff_sw))
 
     def seq_info(seq):
         return _rpad_seq_info(
@@ -7856,6 +7907,7 @@ def _run_rpad_vmem_core(
                                 page_size=page_size,
                                 sliding_window=eff_sw,
                                 duo_sink_tokens=duo_sink_tok,
+                                alt_source=alt_source,
                             )
                 if not hoist_done_pre_wpg:
                     precompute_hoisted_new_kv()
@@ -7963,6 +8015,7 @@ def _run_rpad_vmem_core(
                             page_size=page_size,
                             sliding_window=eff_sw,
                             duo_sink_tokens=duo_sink_tok,
+                            alt_source=alt_source,
                         )
 
                     dst = bkv_vmem_ref.at[sl, pl.ds(0, grp_sz * w_pg)]
@@ -8380,6 +8433,7 @@ def _run_rpad_vmem_core(
             page_size=page_size,
             run_fn=_run_swa_fixed_pages,
             bypass_gears=(duo_sink_tok > 0),
+            swabatch_thresh=swabatch_thresh,
         )
     elif one_block_per_seq:
         num_ahead = num_slots - 1

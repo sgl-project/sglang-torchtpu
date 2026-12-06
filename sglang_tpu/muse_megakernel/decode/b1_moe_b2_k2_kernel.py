@@ -3442,6 +3442,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
                     and (not split_b2_rpad_a)
                     and (not split_b2_rpad_b)
                     and (st["config"].tile_m <= 128)
+                    and (getattr(st["config"], "lhs_fp8_mode", "") != "perrow")
                 )
             )
         )
