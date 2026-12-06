@@ -5,6 +5,7 @@ import itertools
 import os
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -330,6 +331,49 @@ class TestHostStreamedEncode(CustomTestCase):
             self.assertTrue(path.exists())
             aborted.abort()
             self.assertEqual(os.listdir(tmp), [])  # no MP4, no WAV
+
+    def test_a_failed_writer_releases_a_write_waiting_on_the_queue(self):
+        # The writer reads the queue to its end after it fails, so a write
+        # waiting on the full queue returns and close() raises.
+        video = self._video(64, 96)
+        fail = threading.Event()
+
+        def fail_when_set(encoder):  # a generator, as _frames is
+            fail.wait(60)
+            raise OSError("planted writer failure")
+            yield
+
+        def start(fn, *args):
+            """``fn`` on a daemon thread, so a hang fails the test, and its errors."""
+            errors = []
+
+            def run():
+                try:
+                    fn(*args)
+                except Exception as exc:
+                    errors.append(exc)
+
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+            return thread, errors
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(HostVideoEncoder, "_frames", fail_when_set),
+        ):
+            encoder = self._open(Path(tmp, "clip.mp4"), video, copy_frames=1)
+            for i in range(8):  # a host copy per frame: the queue holds 8
+                encoder.write(video[:, i : i + 1])
+            write, _ = start(encoder.write, video[:, 8:9])
+            write.join(0.5)
+            self.assertTrue(write.is_alive())  # waiting on the full queue
+            fail.set()
+            write.join(30)
+            self.assertFalse(write.is_alive())
+            close, errors = start(encoder.close)
+            close.join(30)
+            self.assertFalse(close.is_alive())
+            self.assertEqual([type(e) for e in errors], [RuntimeError])
 
     def test_encode_while_decoding_takes_frames_off_cuda(self):
         video = self._video(64, 96)
