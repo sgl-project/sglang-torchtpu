@@ -1030,7 +1030,7 @@ def enable(model) -> bool:
             # heads; its torch blocks cannot run.
             raise RuntimeError(
                 f"MiniMax H3 megakernel off ({reason}), but {unsplit[0]} heads do "
-                f"not split over {unsplit[1]} Ulysses ranks: only the megakernel "
+                f"not split over Ulysses degree {unsplit[1]}: only the megakernel "
                 "(which pads the heads) runs that layout"
             )
         logger.warning("MiniMax H3 megakernel off (%s); blocks run in torch.", reason)
@@ -1244,13 +1244,18 @@ def _heads_need_kernel(heads: int, ulysses: int) -> bool:
 
 
 def _unsplit_heads(model) -> tuple[int, int] | None:
-    """``(heads, world)`` when ``model``'s heads need the kernel at this world
-    size (:func:`_heads_need_kernel`), else None."""
-    try:
-        heads, world = model.arch.num_attention_heads, _world_size()
-    except Exception:  # noqa: BLE001 - no arch or no world: nothing to pad
-        return None
-    return (heads, world) if _heads_need_kernel(heads, world) else None
+    """``(heads, Ulysses degree)`` when :func:`allow_padded_heads` let
+    ``model`` past the DiT's head check (TP 1, heads the Ulysses degree does
+    not split, :func:`_heads_need_kernel`), else None."""
+    from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+        get_tp_world_size,
+        get_ulysses_ctx,
+    )
+
+    heads, ulysses = model.arch.num_attention_heads, get_ulysses_ctx()[0]
+    if get_tp_world_size() == 1 and _heads_need_kernel(heads, ulysses):
+        return heads, ulysses
+    return None
 
 
 def allow_padded_heads(validate, *args, **kwargs) -> None:

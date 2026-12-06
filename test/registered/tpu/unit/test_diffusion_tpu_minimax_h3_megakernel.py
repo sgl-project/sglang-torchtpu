@@ -479,8 +479,12 @@ class TestMegakernelPadding(CustomTestCase):
 
 
 def _bare_model(cls=dit.MiniMaxH3DiTModel, packed: bool = False):
+    """A DiT without its constructor or blocks: a 2-head arch and sglang's
+    groups (TP 1, Ulysses 1), which a refusal reads (hook._unsplit_heads)."""
+    _init_parallel()
     model = cls.__new__(cls)
     torch.nn.Module.__init__(model)
+    model.arch = _arch()
     model.blocks = torch.nn.ModuleList()
     model.adaln_cache = None
     model.adaln_t_table = None
@@ -891,25 +895,38 @@ class TestMegakernelRefusals(CustomTestCase):
             hook.allow_padded_heads(refuse, num_heads=2, tp_size=1, ulysses_size=2)
 
     def test_a_refused_kernel_raises_when_the_heads_need_it(self):
-        # The DiT built past its head check (allow_padded_heads): its torch
-        # blocks cannot run, so a refusal raises instead of keeping them.
-        model = _tiny_model(device="meta")  # 2 heads
-        with (
-            patch.object(hook, "unsupported_reason", return_value="--lora"),
-            patch.object(hook, "_ranks_agree", lambda why: why),
-            patch.object(hook, "_world_size", return_value=4),
+        # The DiT built past its head check (allow_padded_heads: TP 1, heads
+        # the Ulysses degree does not split): its torch blocks cannot run, so
+        # a refusal raises instead of keeping them. Heads the Ulysses degree
+        # splits keep the blocks whatever the world (56 at Ulysses 8 of 16
+        # ranks, ring 2), and so does TP 2 (sglang's own check ran).
+        state = "sglang.multimodal_gen.runtime.distributed.parallel_state"
+        model = _bare_model()
+        for heads, ulysses, world, tp, raises in (
+            (2, 4, 4, 1, True),
+            (2, 2, 2, 1, False),
+            (56, 16, 16, 1, True),
+            (56, 8, 16, 1, False),
+            (56, 16, 16, 2, False),
         ):
-            with self.assertRaisesRegex(
-                RuntimeError, r"2 heads do not split over 4 Ulysses ranks"
+            model.arch = _arch(heads=heads)
+            model.__dict__.pop(hook._STATE, None)
+            with (
+                self.subTest(heads=heads, ulysses=ulysses, world=world, tp=tp),
+                patch.object(hook, "unsupported_reason", return_value="--lora"),
+                patch.object(hook, "_ranks_agree", lambda why: why),
+                patch.object(hook, "_world_size", return_value=world),
+                patch(f"{state}.get_ulysses_ctx", return_value=(ulysses, 0)),
+                patch(f"{state}.get_tp_world_size", return_value=tp),
             ):
-                hook.enable(model)
-        model.__dict__.pop(hook._STATE, None)
-        with (
-            patch.object(hook, "unsupported_reason", return_value="--lora"),
-            patch.object(hook, "_ranks_agree", lambda why: why),
-            patch.object(hook, "_world_size", return_value=2),
-        ):
-            self.assertFalse(hook.enable(model))
+                if raises:
+                    with self.assertRaisesRegex(
+                        RuntimeError,
+                        f"{heads} heads do not split over Ulysses degree {ulysses}",
+                    ):
+                        hook.enable(model)
+                else:
+                    self.assertFalse(hook.enable(model))
 
     def test_each_refusal(self):
         from sglang.multimodal_gen.runtime.layers.linear import UnquantizedLinearMethod
