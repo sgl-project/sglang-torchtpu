@@ -10313,3 +10313,359 @@ def test_w71_pad_spread_zero_active_cnt_uses_full_safe_mask_and_zeros_head():
     finally:
         jax.clear_caches()
         gc.collect()
+
+
+def test_w72_c128k_1m_smem_cap_compact_gate_and_aot():
+    """Verify pre-gmm-w72 unlocks EP=16 c128k 1-pass (M=1,048,576) fail-closed:
+    1. fused_moe._assert_fused_rs_smem_safe and fused_rs_m_supported enforce SMEM cap, EP>=16, and bounded prune.
+    2. fused_rs_smem_rows caps EP>=16 at 98,304 while never capping EP<=8 >524K at 131,072.
+    3. _resolve_b2_pipe_chunks('auto', 8192) returns 4-chunk (512, 3584, 3584, 512) while 'legacy' is preserved.
+    4. pipeline _emit_ck is gated to <= 524,288, avoiding routing_pallas._compact_keys_cfg(n_macro=64) crash.
+    5. gmm_v2_fused_rs DEBUG_COMPARE runtime guard passes within window and raises RuntimeError on window overflow.
+    6. Full fused_moe_full_bridge_and_ffn compiles on TPU7x 2x2x2 AOT at t_local=8192 (M=1,048,576) and fails closed unpruned.
+    """
+    import gc
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.experimental import pallas as pl_pallas
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import pytest
+    from sglang_tpu.moe.pallas.fused_rs_muse import fused_moe as fm
+    from sglang_tpu.moe.pallas.fused_rs_muse import gmm_fused_rs_nodedup as gfr
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import pipeline as pl
+
+    assert pl._resolve_b2_pipe_chunks("auto", 8192, 16) == (512, 3584, 3584, 512)
+    assert pl._resolve_b2_pipe_chunks("legacy", 8192, 16) == (
+        512, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 512
+    )
+    fm._assert_fused_rs_smem_safe(98_304)
+    fm._assert_fused_rs_smem_safe(98_304, size_m=1_048_576, ep_size=16, strag_pruned=True)
+    with pytest.raises(AssertionError):
+        fm._assert_fused_rs_smem_safe(524_289)
+    # B1 fail-closed: EP < 16 at size_m > 524,288 must always raise even with @strag + small window.
+    with pytest.raises(AssertionError, match="EP<16"):
+        fm._assert_fused_rs_smem_safe(98_304, size_m=1_048_576, ep_size=8, strag_pruned=True)
+    # B2 fail-closed: EP >= 16 at size_m > 524,288 must raise if window > 98,304 or unpruned.
+    with pytest.raises(AssertionError, match="smem_rows <= 98304"):
+        fm._assert_fused_rs_smem_safe(131_072, size_m=1_048_576, ep_size=16, strag_pruned=True)
+    with pytest.raises(AssertionError, match="PREFILL_TOPK_PRUNE"):
+        fm._assert_fused_rs_smem_safe(98_304, size_m=1_048_576, ep_size=16, strag_pruned=False)
+
+    for spec, l61_p, expected in (
+        ("", "1", False),
+        ("0.95:0:2:8:1", "1", False),
+        ("0-61=0.45:0:2:7:1", "1", False),
+        ("2-60=0.45:0:2:8:1@strag:1.05:0.25:0.03:1:3", "1", False),
+        ("0-60=0.45:0:2:8:1@strag:1.05:0.25:0.03:1:3", "0", False),
+        ("0-60=0.45:0:2:8:1@strag:1.05:0.25:0.03:1:3;31=0.95:0:2:8:1", "1", False),
+        ("0-60=0.45:0:2:8:1@strag:1.05:0.25:0.03:1:3", "1", True),
+        ("0-61=0.45:0:2:8:1@strag:1.05:0.25:0.03:1:3", "0", True),
+        ("0-61=0.45:0:2:8:1@snap:1.05:64:0.25:0.03:1:3", "0", True),
+        ("0.45:0:2:8:1@strag:1.05:0.25:0.03:1:3", "0", True),
+    ):
+        with patch.dict(
+            os.environ,
+            {
+                "SGLANG_TPU_MUSE_KERNEL_PREFILL_TOPK_PRUNE": spec,
+                "SGLANG_TPU_MUSE_L61_PRUNE": l61_p,
+            },
+        ):
+            assert fm._env_has_bounded_topk_prune() is expected, f"spec={spec!r} l61={l61_p}"
+            assert fm.fused_rs_m_supported(1_048_576, 16) is expected, f"spec={spec!r} l61={l61_p}"
+            assert fm.fused_rs_m_supported(1_048_576, 16, has_topk_prune=False) is False
+            assert fm.fused_rs_m_supported(1_048_576, 8) is False
+            assert fm.fused_rs_m_supported(524_288, 16) is True
+            assert fm.fused_rs_m_supported(524_288, 8) is True
+            assert fm.fused_rs_m_supported(1_048_576, 16, expert_tp=True) is True
+
+    for u16_val in ("-1", "0"):
+        with patch.dict(
+            os.environ,
+            {
+                "SGLANG_TPU_MUSE_KERNEL_GMM_PACK_U16_LHS": u16_val,
+                "SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8": "6",
+                "SGLANG_TPU_MUSE_KERNEL_GMM_SMEM_WINDOW_ROWS": "0",
+            },
+        ):
+            assert gfr.fused_rs_smem_rows(1_048_576, 16, False) == 98_304
+            assert gfr.fused_rs_smem_rows(1_048_576, 8, False) >= 393_216
+            assert gfr.fused_rs_smem_rows(524_288, 16, False) == (
+                98_304 if u16_val == "-1" else 131_072
+            )
+
+    # B2(c): DEBUG_COMPARE=1 runtime SMEM overflow check catches span > smem_rows and passes in-bounds.
+    def _dummy_pc(_fn, *, out_shape, **_kw):
+        def _run(*args):
+            _touch = jnp.int32(0)
+            for _a in args[:4]:
+                _touch = _touch + _a.reshape(-1)[0].astype(jnp.int32)
+            def _z(s):
+                base = jnp.zeros(s.shape, s.dtype)
+                if getattr(s, "size", 0) > 0:
+                    return base.reshape(-1).at[0].set((_touch & jnp.int32(0)).astype(s.dtype)).reshape(s.shape)
+                return base
+            return jax.tree.map(_z, out_shape)
+        return _run
+
+    dbg_env = {
+        "SGLANG_TPU_MUSE_KERNEL_DEBUG_COMPARE": "1",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_SMEM_WINDOW_ROWS": "4096",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_PACK_U16_LHS": "0",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8": "0",
+    }
+    try:
+        with (
+            patch.dict(os.environ, dbg_env),
+            patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            tpu_info_for_cpu_export(),
+            patch.object(pl_pallas, "pallas_call", side_effect=_dummy_pc),
+            jax.default_device(jax.devices("cpu")[0]),
+        ):
+            m_dbg = 8192
+            n_tok_dbg = m_dbg // 8  # 1024 tokens across EP=4 (chunk_size=256)
+            lhs_d = jnp.zeros((n_tok_dbg, 256), jnp.bfloat16)
+            w1_d = jnp.zeros((4, 256, 256), jnp.bfloat16)
+            w2_d = jnp.zeros((4, 128, 256), jnp.bfloat16)
+            go_d = jnp.array([0], jnp.int32)
+            li_d = jnp.arange(m_dbg, dtype=jnp.int32) % n_tok_dbg
+            oi_d = li_d
+            tk_d = jnp.zeros((m_dbg,), jnp.int32)
+            max_gm_d = jnp.array([128], jnp.int32)
+
+            @jax.jit
+            def _run_dbg(gsz, gst):
+                return gfr.gmm_v2_fused_rs(
+                    lhs_d,
+                    w1_d,
+                    w2_d,
+                    gsz,
+                    li_d,
+                    oi_d,
+                    group_offset=go_d,
+                    group_start=gst,
+                    output_size=n_tok_dbg,
+                    topk_indices=tk_d,
+                    ep_size=4,
+                    ep_axis_name="model",
+                    max_num_gm=max_gm_d,
+                    top_k=8,
+                )
+
+            gsz_ok = jnp.array([1024] * 16, jnp.int32)
+            gst_ok = jnp.array([0], jnp.int32)
+            _sync_out = _run_dbg(gsz_ok, gst_ok)
+            assert np.all(np.isfinite(np.asarray(_sync_out.astype(jnp.float32))))
+
+            gsz_ovf = jnp.array([1025] * 4 + [990] * 12, jnp.int32)
+            gst_ovf = jnp.array([100], jnp.int32)
+            with pytest.raises(Exception, match="SMEM window overflow"):
+                np.asarray(_run_dbg(gsz_ovf, gst_ovf).block_until_ready())
+    finally:
+        jax.clear_caches()
+        gc.collect()
+
+    env_aot = dict(
+        SGLANG_TPU_MUSE_KERNEL_ENABLED="1",
+        SGLANG_TPU_MUSE_KERNEL_FUSED_GLUE="1",
+        SGLANG_TPU_MUSE_KERNEL_FLATTEN_BS_META="1",
+        SGLANG_TPU_MUSE_KERNEL_SKIP_PAD_MOE_TOKENS="1",
+        SGLANG_TPU_MUSE_KERNEL_SHORT_PREFILL_TILES="1",
+        SGLANG_TPU_MUSE_KERNEL_FP8_LAYERS="1",
+        SGLANG_TPU_MUSE_KERNEL_GMM_LAYOUT_DEQUANT="1",
+        SGLANG_TPU_MUSE_KERNEL_ROUTER_HILO_PRE="1",
+        SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL="1",
+        SGLANG_TPU_MUSE_KERNEL_SORTFREE_SCATTER="1",
+        SGLANG_TPU_MUSE_KERNEL_PALLAS_SORTFREE_ROUTING="1",
+        SGLANG_TPU_MUSE_KERNEL_COMPACT_LOCAL_SORT="1",
+        SGLANG_TPU_MUSE_KERNEL_PREFILL_EPLB_MODE="q_block",
+        SGLANG_TPU_MUSE_KERNEL_PREFILL_EPLB_REPLICAS="8",
+        SGLANG_TPU_MUSE_KERNEL_FUSED_B1_B2="4",
+        SGLANG_TPU_MUSE_KERNEL_B1_B2_FAST="1",
+        SGLANG_TPU_MUSE_KERNEL_B1_B2_PREPACK="1",
+        SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM="1",
+        SGLANG_TPU_MUSE_KERNEL_B2_POW2_CHUNKS="1",
+        SGLANG_TPU_MUSE_KERNEL_B2_PACK_BF16_SCALE="1",
+        SGLANG_TPU_MUSE_KERNEL_B2_FP8_LHS="1",
+        SGLANG_TPU_MUSE_KERNEL_B2_SINGLE_WRITE="1",
+        SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS="auto",
+        SGLANG_TPU_MUSE_KERNEL_D_T64_C16="1",
+        SGLANG_TPU_MUSE_KERNEL_D_T128_FAST="1",
+        SGLANG_TPU_MUSE_KERNEL_D_OPT="3",
+        SGLANG_TPU_MUSE_KERNEL_D_TOK_TILE="128",
+        SGLANG_TPU_MUSE_KERNEL_D_FP8_UNPOOL="4096",
+        SGLANG_TPU_MUSE_KERNEL_D_SALU_OVERLAP="1",
+        SGLANG_TPU_MUSE_KERNEL_D_MXU_COMBINE="1",
+        SGLANG_TPU_MUSE_KERNEL_D_PREPACK_VECS="1",
+        SGLANG_TPU_MUSE_KERNEL_FP4_LHS_QBS="4096",
+        SGLANG_TPU_MUSE_KERNEL_FP8_LHS_QBS="4096",
+        SGLANG_TPU_MUSE_KERNEL_COMPACT_FP4_QBLOCK="512",
+        SGLANG_TPU_MUSE_KERNEL_GMM_SCOPED_W4A8="8",
+        SGLANG_TPU_MUSE_KERNEL_FP4_ACC_MODE="3",
+        SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N="256",
+        SGLANG_TPU_MUSE_KERNEL_GMM_FAST_LHS_QUANT="1",
+        SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW="3",
+        SGLANG_TPU_MUSE_KERNEL_GMM_DIRECT_SILU="1",
+        SGLANG_TPU_MUSE_KERNEL_GMM_GATHER_2AHEAD="6",
+        SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS="4",
+        SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS="2",
+        SGLANG_TPU_MUSE_KERNEL_GMM_INTERLEAVE_RS="12",
+        SGLANG_TPU_MUSE_KERNEL_GMM_PACK_U16_LHS="-1",
+        SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8="6",
+        SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS="8.0",
+        SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_GMM2_LHS="4.0",
+        SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS="6.0",
+        SGLANG_TPU_MUSE_KERNEL_GMM_WEIGHT_LOOKAHEAD="2",
+        SGLANG_TPU_MUSE_KERNEL_PREFILL_GMM_TILES="256,4096,4096,4096,4096,2,1",
+        SGLANG_TPU_MUSE_KERNEL_GMM_SMEM_WINDOW_ROWS="0",
+        SGLANG_TPU_MUSE_KERNEL_VECTORIZED_DEQUANT="1",
+        SGLANG_TPU_MUSE_KERNEL_SKIP_PRECOMPUTED_METADATA="1",
+        SGLANG_TPU_MUSE_KERNEL_PREFILL_CHIPMATE_REBALANCE="0",
+        SGLANG_TPU_MUSE_KERNEL_PREFILL_TOPK_PRUNE="0-61=0.45:0:2:8:1@strag:1.05:0.25:0.03:1:3",
+        SGLANG_TPU_MUSE_L61_PRUNE="1",
+    )
+    try:
+        with (
+            patch.dict(os.environ, env_aot),
+            patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            tpu_info_for_cpu_export(),
+            jax.default_device(jax.devices("cpu")[0]),
+        ):
+            topo = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+            mesh = Mesh(np.array(topo.devices), ("model",))
+            sh_r = NamedSharding(mesh, P())
+            sh_m = NamedSharding(mesh, P("model"))
+            sh_m0 = NamedSharding(mesh, P("model", None))
+            sd = jax.ShapeDtypeStruct
+            ep, e_loc, t_loc = 16, 24, 8192
+            in_sp = (
+                P("model", None), P("model", None), *((P(),) * 8),
+                *((P("model"),) * 4), P(), P("model"), *((P(),) * 7),
+            )
+            specs = [
+                sd((ep * t_loc, 8192), jnp.bfloat16, sharding=sh_m0),
+                sd((ep * t_loc, 8192), jnp.float32, sharding=sh_m0),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.bfloat16, sharding=sh_r),
+                sd((8192, 256), jnp.bfloat16, sharding=sh_r),
+                sd((256,), jnp.float32, sharding=sh_r),
+                sd((8192, 4096), jnp.float8_e4m3fn, sharding=sh_r),
+                sd((4096,), jnp.float32, sharding=sh_r),
+                sd((4096,), jnp.bfloat16, sharding=sh_r),
+                sd((ep * e_loc, 4096, 8192), jnp.float4_e2m1fn, sharding=sh_m),
+                sd((ep * e_loc, 4096, 4096), jnp.float4_e2m1fn, sharding=sh_m),
+                sd((ep * e_loc, 8, 8192), jnp.bfloat16, sharding=sh_m),
+                sd((ep * e_loc, 8, 4096), jnp.bfloat16, sharding=sh_m),
+                sd((4096,), jnp.bfloat16, sharding=sh_r),
+                sd((ep,), jnp.int32, sharding=sh_m),
+                sd((4096, 8192), jnp.float8_e4m3fn, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.bfloat16, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.bfloat16, sharding=sh_r),
+                sd((10,), jnp.float32, sharding=sh_r),
+            ]
+            comp = jax.jit(
+                lambda *xs: jax.shard_map(
+                    lambda *a: pl.fused_moe_full_bridge_and_ffn(
+                        *a[:22],
+                        mesh=mesh,
+                        router_mode="bf16_hilo_pre",
+                        b2_layout="nstream",
+                        b2_two_half=True,
+                        b2_deq0_first=True,
+                        hoist_routing=True,
+                        d_layout="4slab",
+                        d_tok_tile=128,
+                        d_fp8_unpool=True,
+                        in_shard_map=True,
+                        b2_deq0_new_buffer=True,
+                        topk_prune_cfg=a[22],
+                        eplb_mode="q_block",
+                        causal_chunk_stream=False,
+                        causal_chunk_spec="1",
+                    ),
+                    mesh=mesh,
+                    in_specs=in_sp,
+                    out_specs=(P("model", None),) * 4,
+                    check_vma=False,
+                )(*xs)
+            ).lower(*specs).compile()
+            hlo_txt = comp.as_text()
+            assert "u16w" not in hlo_txt
+            assert "compact_keys" not in hlo_txt
+            assert comp.memory_analysis().generated_code_size_in_bytes > 0
+
+            # End-to-end negative control: M=1,048,576 without bounded @strag/@snap must fail closed.
+            in_sp_none = (
+                P("model", None), P("model", None), *((P(),) * 8),
+                *((P("model"),) * 4), P(), P("model"), *((P(),) * 6),
+            )
+            with pytest.raises(AssertionError, match="PREFILL_TOPK_PRUNE"):
+                jax.jit(
+                    lambda *xs: jax.shard_map(
+                        lambda *a: pl.fused_moe_full_bridge_and_ffn(
+                            *a,
+                            mesh=mesh,
+                            router_mode="bf16_hilo_pre",
+                            b2_layout="nstream",
+                            b2_two_half=True,
+                            b2_deq0_first=True,
+                            hoist_routing=True,
+                            d_layout="4slab",
+                            d_tok_tile=128,
+                            d_fp8_unpool=True,
+                            in_shard_map=True,
+                            b2_deq0_new_buffer=True,
+                            topk_prune_cfg=None,
+                            eplb_mode="q_block",
+                            causal_chunk_stream=False,
+                            causal_chunk_spec="1",
+                        ),
+                        mesh=mesh,
+                        in_specs=in_sp_none,
+                        out_specs=(P("model", None),) * 4,
+                        check_vma=False,
+                    )(*xs)
+                ).lower(*specs[:22])
+            for bad_spec in (
+                "0.95:0:2:8:1",
+                "0-61=0.45:0:2:7:1",
+                "2-60=0.45:0:2:8:1@strag:1.05:0.25:0.03:1:3",
+            ):
+                with (
+                    patch.dict(os.environ, {"SGLANG_TPU_MUSE_KERNEL_PREFILL_TOPK_PRUNE": bad_spec}),
+                    pytest.raises(AssertionError, match="PREFILL_TOPK_PRUNE"),
+                ):
+                    jax.jit(
+                        lambda *xs: jax.shard_map(
+                            lambda *a: pl.fused_moe_full_bridge_and_ffn(
+                                *a[:22],
+                                mesh=mesh,
+                                router_mode="bf16_hilo_pre",
+                                b2_layout="nstream",
+                                b2_two_half=True,
+                                b2_deq0_first=True,
+                                hoist_routing=True,
+                                d_layout="4slab",
+                                d_tok_tile=128,
+                                d_fp8_unpool=True,
+                                in_shard_map=True,
+                                b2_deq0_new_buffer=True,
+                                topk_prune_cfg=a[22],
+                                eplb_mode="q_block",
+                                causal_chunk_stream=False,
+                                causal_chunk_spec="1",
+                            ),
+                            mesh=mesh,
+                            in_specs=in_sp,
+                            out_specs=(P("model", None),) * 4,
+                            check_vma=False,
+                        )(*xs)
+                    ).lower(*specs)
+    finally:
+        jax.clear_caches()
+        gc.collect()

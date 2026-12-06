@@ -50,22 +50,104 @@ MLP_DATA = "data"
 # SMEM safety guard
 # ============================================================================
 
-# ``gmm_v2_fused_rs`` SMEM budget (v7x): ~1.0 MB. With Wave-8 local-window
-# rebasing + ``u16x2`` packed ``int32`` LHS indices, SMEM stays < 580 KB up to
-# ``size_m = 524288`` (``T = 65536, top_k = 8``).
+# ``gmm_v2_fused_rs`` SMEM budget (v7x): ~1.0 MB. At EP>=16 with @strag/@snap
+# PREFILL_TOPK_PRUNE covering all L0..L60 (+ L61 unless L61_PRUNE=1), ``_smem_rows``
+# <= 98,304 keeps SMEM < 600 KB up to global ``size_m`` = 1,048,576. EP<16 remains
+# blocked above 524,288 because average rank load reaches 131,072+ rows (<= 1.0x headroom).
 _FUSED_RS_MAX_SAFE_SIZE_M = 524289
+_EP16_LARGE_M_SMEM_CAP = 98304
 
 
-def _assert_fused_rs_smem_safe(size_m: int) -> None:
-    """Assert ``size_m`` fits the v7x SMEM budget for ``gmm_v2_fused_rs``."""
-    assert size_m < _FUSED_RS_MAX_SAFE_SIZE_M, (
-        f"gmm_v2_fused_rs SMEM OOM at size_m={size_m} (>= "
+def _env_has_bounded_topk_prune() -> bool:
+    """Return True if PREFILL_TOPK_PRUNE covers L0..L60 (and L61 unless L61_PRUNE) with @strag/@snap."""
+    spec = (envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_TOPK_PRUNE.get() or "").strip()
+    if not spec:
+        return False
+    clauses = [c.strip() for c in spec.split(";") if c.strip()]
+    if not clauses:
+        return False
+    num_layers = 62
+    covered = [False] * num_layers
+    if len(clauses) == 1 and "=" not in clauses[0]:
+        has_strag = ("@strag:" in clauses[0]) or ("@snap:" in clauses[0])
+        covered = [has_strag] * num_layers
+    else:
+        for clause in clauses:
+            if "=" not in clause:
+                return False
+            sel_str, cfg_part = clause.split("=", 1)
+            has_strag = ("@strag:" in cfg_part) or ("@snap:" in cfg_part)
+            for item in sel_str.strip().split(","):
+                tok = item.strip()
+                if not tok:
+                    return False
+                try:
+                    if "-" in tok:
+                        bounds = tok.split("-")
+                        if len(bounds) != 2:
+                            return False
+                        lo, hi = int(bounds[0]), int(bounds[1])
+                        if lo < 0 or hi < lo or hi >= num_layers:
+                            return False
+                        for l_idx in range(lo, hi + 1):
+                            covered[l_idx] = has_strag
+                    else:
+                        idx = int(tok)
+                        if idx < 0 or idx >= num_layers:
+                            return False
+                        covered[idx] = has_strag
+                except ValueError:
+                    return False
+    l61_safe = covered[61] or bool(envs.SGLANG_TPU_MUSE_L61_PRUNE.get())
+    return all(covered[:61]) and l61_safe
+
+
+def fused_rs_m_supported(
+    size_m: int,
+    ep_size: int,
+    *,
+    expert_tp: bool = False,
+    has_topk_prune: bool = True,
+) -> bool:
+    """Return True if ``gmm_v2_fused_rs`` supports ``size_m`` safely under current env."""
+    if expert_tp:
+        return (size_m // max(1, ep_size) + 128) < _FUSED_RS_MAX_SAFE_SIZE_M
+    if size_m < _FUSED_RS_MAX_SAFE_SIZE_M:
+        return fused_rs_smem_rows(size_m, ep_size, False) < _FUSED_RS_MAX_SAFE_SIZE_M
+    return bool(ep_size >= 16 and has_topk_prune and _env_has_bounded_topk_prune())
+
+
+def _assert_fused_rs_smem_safe(
+    smem_rows: int,
+    *,
+    size_m: int | None = None,
+    ep_size: int = 16,
+    expert_tp: bool = False,
+    strag_pruned: bool = False,
+) -> None:
+    """Assert windowed SMEM row count and large-M preconditions fit the v7x SMEM budget."""
+    assert smem_rows < _FUSED_RS_MAX_SAFE_SIZE_M, (
+        f"gmm_v2_fused_rs SMEM OOM at smem_rows={smem_rows} (>= "
         f"{_FUSED_RS_MAX_SAFE_SIZE_M}). Per-row scalar-prefetch arrays "
         f"would exceed the 1 MB SMEM budget. Reduce "
         f"max-num-batched-tokens × top_k, switch to ep_backend "
         f"'gmm_ep_dma'/'gmm_ep_original', or increase tp so m per chip "
         f"is smaller."
     )
+    eff_size_m = smem_rows if size_m is None else size_m
+    if eff_size_m >= _FUSED_RS_MAX_SAFE_SIZE_M and not expert_tp:
+        assert ep_size >= 16 and smem_rows <= _EP16_LARGE_M_SMEM_CAP, (
+            f"gmm_v2_fused_rs size_m={eff_size_m} (>= {_FUSED_RS_MAX_SAFE_SIZE_M}) "
+            f"requires ep_size >= 16 and smem_rows <= {_EP16_LARGE_M_SMEM_CAP} "
+            f"(got ep_size={ep_size}, smem_rows={smem_rows}); EP<16 lacks SMEM "
+            f"skew headroom and would silently OOB."
+        )
+        assert strag_pruned, (
+            f"gmm_v2_fused_rs size_m={eff_size_m} (>= {_FUSED_RS_MAX_SAFE_SIZE_M}) "
+            f"on ep_size={ep_size} requires SGLANG_TPU_MUSE_KERNEL_PREFILL_TOPK_PRUNE "
+            f"@strag/@snap covering all L0..L60 (and L61 unless L61_PRUNE=1) "
+            f"so max per-rank rows stay <= 98,177."
+        )
 
 
 # NOTE: the SP-off post-kernel gather of the reduce-scattered token shard back to
@@ -244,6 +326,7 @@ def moe_gmm_local_rs_nodedup(
     chipmate_xor: int = 1,
     hidden_states_scale: jax.Array | None = None,
     static_fp8_lhs_scale: float = 0.0,
+    smem_window_strag_pruned: bool | None = None,
 ) -> jax.Array:
     """Per-chip MoE using the nodedup gmm_fused_rs kernel.
 
@@ -674,7 +757,17 @@ def moe_gmm_local_rs_nodedup(
             )
     size_m = lhs_indices.shape[0]
     _smem_rows = fused_rs_smem_rows(size_m, ep_size, expert_tp)
-    _assert_fused_rs_smem_safe(size_m if not expert_tp else _smem_rows)
+    _assert_fused_rs_smem_safe(
+        _smem_rows,
+        size_m=size_m,
+        ep_size=ep_size,
+        expert_tp=expert_tp,
+        strag_pruned=(
+            _env_has_bounded_topk_prune()
+            if smem_window_strag_pruned is None
+            else smem_window_strag_pruned
+        ),
+    )
     _pq_lhs_mode_fm = int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8.get() or 0)
     if (
         hidden_states_scale is None

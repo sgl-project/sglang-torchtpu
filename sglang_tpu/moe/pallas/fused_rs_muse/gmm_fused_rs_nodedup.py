@@ -62,6 +62,14 @@ _PREFILL_TM256_MIN_SIZE_M = 32768
 _LOCAL_ROWS_ALIGN = 128
 
 
+def _raise_smem_window_overflow(span_rows, smem_rows: int, size_m: int) -> None:
+    raise RuntimeError(
+        f"gmm_v2_fused_rs SMEM window overflow: rank span={int(span_rows)} > "
+        f"smem_rows={int(smem_rows)} (size_m={int(size_m)}). Enable or tighten "
+        f"@strag/@snap pruning in PREFILL_TOPK_PRUNE."
+    )
+
+
 def fused_rs_smem_rows(size_m: int, ep_size: int, expert_tp: bool) -> int:
     """Return the local SMEM routing window row count for ``gmm_v2_fused_rs``."""
     if expert_tp:
@@ -78,10 +86,11 @@ def fused_rs_smem_rows(size_m: int, ep_size: int, expert_tp: bool) -> int:
     if ep_size >= 8 and pq_lhs_on and u16_env < 0 and size_m >= 65_536:
         skew_mult = 6 if ep_size >= 16 else 4
         target = (size_m // ep_size) * skew_mult
-        if ep_size >= 16 and size_m <= 524_288:
-            # Cap EP>=16 c48k/c64k (avg 24.6K/32.8K rows/rank -> 4.0x/3.0x unpruned,
-            # ~4.3x strag80 headroom) at 98,304 int32 rows (384 KB + ~79 KB secondary_idx_ref)
-            # so TPU7x keeps primary_idx_ref in on-chip SMEM without -u16w- (+455 KB IMEM cliff).
+        if ep_size >= 16:
+            # Cap EP>=16 c48k/c64k/c128k at 98,304 int32 rows (384 KB + <=82 KB secondary_idx_ref)
+            # so TPU7x keeps primary_idx_ref in on-chip SMEM without -u16w- or 4.14x SMEM spill.
+            # At M=1,048,576 (c128k 1-pass), callers must enable bounded PREFILL_TOPK_PRUNE
+            # (@strag/@snap or max_k<8); EP<16 at size_m>524,288 remains blocked in fused_moe.py.
             target = min(target, 98_304)
         aligned = (
             (target + _LOCAL_ROWS_ALIGN - 1) // _LOCAL_ROWS_ALIGN
@@ -98,6 +107,10 @@ def fused_rs_smem_rows(size_m: int, ep_size: int, expert_tp: bool) -> int:
             else (98_304 if not (force_u16 or auto_ep16) else 65_536)
         )
         target = max(floor_rows, (size_m // ep_size) * 3)
+        if ep_size >= 16 and size_m > 524_288:
+            # Above 65,536 local tokens, pack_u16_lhs is forced off; cap unpacked int32 SMEM
+            # at 98,304 for EP>=16 so TPU7x keeps primary_idx_ref on-chip (EP<16 remains blocked).
+            target = min(target, 98_304)
         aligned = (
             (target + _LOCAL_ROWS_ALIGN - 1) // _LOCAL_ROWS_ALIGN
         ) * _LOCAL_ROWS_ALIGN
@@ -5898,6 +5911,28 @@ def gmm_v2_fused_rs(
     if smem_rows < size_m:
         _raw_base_w = (group_start[0] // _LOCAL_ROWS_ALIGN) * _LOCAL_ROWS_ALIGN
         _base_w = jnp.minimum(_raw_base_w, jnp.int32(size_m - smem_rows))
+        # CPU / mock-pallas guard for unit tests; live TPU enforces inside kernel_main_fused_rs with 0 us overhead.
+        if (
+            group_start.shape[0] >= 2
+            and envs.SGLANG_TPU_MUSE_KERNEL_DEBUG_COMPARE.get()
+            and "cpu" in {d.platform for d in jax.local_devices()}
+        ):
+            _span_w = group_start[1] - _base_w
+            _ovf_w = _span_w > jnp.int32(smem_rows)
+
+            def _on_ovf(sp):
+                jax.debug.callback(
+                    _raise_smem_window_overflow, sp, int(smem_rows), int(size_m)
+                )
+                return jnp.int32(0)
+
+            _guard_zero = jax.lax.cond(
+                _ovf_w,
+                _on_ovf,
+                lambda _sp: jnp.int32(0),
+                _span_w,
+            )
+            _base_w = _base_w + _guard_zero
     else:
         _base_w = jnp.int32(0)
 
