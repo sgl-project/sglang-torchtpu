@@ -1666,10 +1666,10 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
 
     eff_cfg = config
     if eff_cfg is None:
-        # The single-body @pl.loop(0, K) has only ~4.5-6.7 MB IMEM (40x below the 270 MB
-        # cliff), so nc1024_small_m=True (#13441 §2) + 4-way unroll_strips fit. Measured at
-        # K=60: TP=16 B=64 -5.6% / B=256 -2.0%, TP=8 B=256 -3.9%, but TP=8 B=64 +13.0% /
-        # B=32 +2.1%, so small-batch TP=8 keeps the default config.
+        # In K=N @pl.loop(0, K), nc1024_small_m=True keeps nc=1024 at small M while forcing
+        # unroll_strips=False overrides E2E DECODE_UNROLL_STRIPS=1 to stay inside TPU7x I-cache
+        # (~4.3-6.4 MB vs 5.5-8.1 MB, silicon 0-ULP vs w77: TP=16 B=64 -22.8%, B=256 -6.9%,
+        # TP=8 B=64 -6.6%, B=256 -10.7%, beating K=2 across all 4 points by -10.0%..-13.0%).
         scale_block_kn = _H // int(s1_stack.shape[2])
         base_cfg = default_sparse_decode_config(rows, world_size, scale_block_kn)
         safe_wm = (
@@ -1678,11 +1678,10 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             else ("stream3" if rows <= 64 else "half_n")
         )
         kn_kw = {}
-        if world_size == 16 or rows >= 256:
-            if hasattr(base_cfg, "nc1024_small_m"):
-                kn_kw["nc1024_small_m"] = True
-            if hasattr(base_cfg, "unroll_strips"):
-                kn_kw["unroll_strips"] = True
+        if hasattr(base_cfg, "nc1024_small_m"):
+            kn_kw["nc1024_small_m"] = True
+        if hasattr(base_cfg, "unroll_strips"):
+            kn_kw["unroll_strips"] = False
         eff_cfg = dataclasses.replace(
             base_cfg,
             weight_mode=safe_wm,
