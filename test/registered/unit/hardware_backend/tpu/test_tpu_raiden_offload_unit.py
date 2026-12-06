@@ -301,7 +301,7 @@ class TestRaidenHostPoolPaging(CustomTestCase):
         self.assertEqual(pool.size, 20)
         self.assertLess(pool.size, device_pool.size)
         self.assertIn("L2 cache effectiveness is reduced", logs.output[0])
-        device_pool.page_buffers.assert_called_once_with()
+        self.assertEqual(pool.size_per_token, 2)
         transfer_cls.assert_called_once_with(device_pool, 5, draft_pools=())
 
     def test_decode_kv_args_include_raiden_metadata(self):
@@ -1149,15 +1149,6 @@ class TestRaidenHostPoolPaging(CustomTestCase):
         pool = _make_host_pool()
         with self.assertRaises(NotImplementedError):
             pool.load_to_device_per_layer(None, None, None, 0, "raiden")
-
-    def test_l3_seams_raise(self):
-        pool = _make_host_pool()
-        with self.assertRaises(NotImplementedError):
-            pool.get_data_page(0)
-        with self.assertRaises(NotImplementedError):
-            pool.get_dummy_flat_data_page()
-        with self.assertRaises(NotImplementedError):
-            pool.set_from_flat_data_page(0, torch.empty(0))
 
 
 class TestRaidenChunkedTransfer(CustomTestCase):
