@@ -1295,6 +1295,7 @@ def test_w10_muse_spark_b8_step_b_and_tp16_embed_dispatch_and_prewarm():
         mock.patch.dict(b1_moe_ops._B1_MOE_B2_RPAD_OPS, {}, clear=True),
         mock.patch.dict(b1_moe_ops._STEP_C_KV_WRITE_OPS, {}, clear=True),
         mock.patch.dict(b1_moe_ops._STEP_C_KV_WRITE_MULTI_6D_OPS, {}, clear=True),
+        mock.patch.dict(b1_moe_ops._STEP_C_KV_WRITE_MULTI_6D_LIST_OPS, {}, clear=True),
         mock.patch.dict(b1_moe_ops._STEP_C_KV_WRITE_MULTI_5D_OPS, {}, clear=True),
     ):
         b1_moe_ops.prewarm_b1_moe_superkernel_ops(
@@ -1310,6 +1311,7 @@ def test_w10_muse_spark_b8_step_b_and_tp16_embed_dispatch_and_prewarm():
                 16, has_layer_idx=True, kv_pack_bd4=True, rpa_mode_str="w8_noz"
             ) is not None
             assert b1_moe_ops.get_step_c_kv_write_multi_6d_op(kv_pack_bd4=True) is not None
+            assert b1_moe_ops.get_step_c_kv_write_multi_6d_list_op(kv_pack_bd4=True) is not None
 
     from sglang_tpu.models.muse_spark import MuseSparkMoE
     from sglang_tpu.moe.pallas.fused_rs_muse import fused_decode_op as fdo_mod

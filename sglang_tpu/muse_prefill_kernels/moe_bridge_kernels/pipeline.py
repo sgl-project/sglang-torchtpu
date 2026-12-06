@@ -14,6 +14,7 @@ from sglang_tpu.envs import envs
 from sglang_tpu.moe.pallas.fused_rs_muse.fused_moe import (
     EXPERT,
     _dequant_into_half,
+    _env_has_bounded_topk_prune,
     fully_fused_moe_func_rs,
     get_mesh_shape_product,
     get_moe_expert_axis,
@@ -21,6 +22,7 @@ from sglang_tpu.moe.pallas.fused_rs_muse.fused_moe import (
 )
 from sglang_tpu.moe.pallas.fused_rs_muse.gmm_fused_rs_nodedup import (
     _select_fused_rs_block_sizes,
+    fused_rs_smem_rows,
 )
 from sglang_tpu.moe.pallas.fused_rs_muse.v2_fused_rs_tuned_block_sizes import (
     FUSED_RS_TUNED_BLOCK_SIZES,
@@ -498,7 +500,7 @@ def _sort_local_packed_lhs_indices(
     if (
         compact_mode == 1
         and topk == 8
-        and n_flat >= 65536
+        and 65536 <= n_flat <= 524288
         and n_flat % (128 * 128) == 0
         and 0 < num_local_experts <= 120
     ):
@@ -1793,6 +1795,8 @@ def _resolve_b2_pipe_chunks(
             return (512, 512, 512, 512) if ep_size <= 8 else (512, 1024, 512)
         if t_local == 4096 and clean_l == "auto":
             return (512, 1536, 1536, 512)
+        if t_local == 8192 and clean_l == "auto":
+            return (512, 3584, 3584, 512)
         if t_local >= 2560 and t_local % 512 == 0:
             rem = t_local - 1024
             mid = (1024,) * (rem // 1024) + ((512,) if (rem % 1024) else ())
@@ -2707,7 +2711,7 @@ def fused_moe_full_bridge_and_ffn(
                 pallas_sf_rt == 1
                 and int(envs.SGLANG_TPU_MUSE_KERNEL_COMPACT_LOCAL_SORT.get() or 0) == 1
                 and topk == 8
-                and (ep_size * t_local * topk) >= 65536
+                and 65536 <= (ep_size * t_local * topk) <= 524288
                 and (ep_size * t_local * topk) % (128 * 128) == 0
                 and not (
                     _sf_scat == 2
@@ -4360,63 +4364,226 @@ def fused_moe_full_bridge_and_ffn(
                     if eff_cm_pipe
                     else go_l_flat
                 )
-                out_buf_3d = moe_gmm_local_rs_nodedup(
-                    hidden_states,
-                    w1_l,
-                    w1s_l,
-                    None,
-                    w2_l,
-                    w2s_l,
-                    None,
-                    None,
-                    None,
-                    go_l_eff,
-                    local_topk_weights,
-                    global_topk_ids,
-                    pnw_l,
-                    activation="silu",
-                    topk=topk,
-                    ep_size=ep_size,
-                    ep_axis_name=expert_axis,
-                    has_post_norm=True,
-                    sp_enabled=True,
-                    fp8_direct_write=False,
-                    expert_tp=False,
-                    fp4_w4a16=False,
-                    local_t_recv=local_t_recv,
-                    return_tiled=True,
-                    block_scatter=True,
-                    return_raw_out_buf=True,
-                    precomputed_routing=precomputed_routing,
-                    precomputed_chipmate_plan=pipe_cm_plan,
-                    hidden_states_scale=hidden_states_scale,
-                    static_fp8_lhs_scale=(
-                        _static_fp8_lhs_scale
-                        if (_b2_direct_fp8_1pass or _b2_direct_fp8_2half or _use_fused_b2_ag)
-                        else 0.0
-                    ),
+                _smem_strag_pruned = bool(
+                    tkp_cfg is not None
+                    and int(tkp_cfg.shape[0]) == 10
+                    and _env_has_bounded_topk_prune()
                 )
-                if active_cnt_local is not None and (
-                    (not uses_4slab_scrub) or _has_topk_prune
-                ):
-                    safe_rows = min(1024, out_buf_3d.shape[0])
+                _eff_static_lhs = (
+                    _static_fp8_lhs_scale
+                    if (_b2_direct_fp8_1pass or _b2_direct_fp8_2half or _use_fused_b2_ag)
+                    else 0.0
+                )
 
-                    def _zero_unwritten_head(b):
-                        row_iota = jnp.arange(safe_rows, dtype=jnp.int32)[:, None, None]
-                        return b.at[:safe_rows].set(
-                            jnp.where(
-                                row_iota >= active_cnt_local,
-                                jnp.zeros((), dtype=b.dtype),
-                                b[:safe_rows],
+                def _run_1pass_moe():
+                    ob = moe_gmm_local_rs_nodedup(
+                        hidden_states,
+                        w1_l,
+                        w1s_l,
+                        None,
+                        w2_l,
+                        w2s_l,
+                        None,
+                        None,
+                        None,
+                        go_l_eff,
+                        local_topk_weights,
+                        global_topk_ids,
+                        pnw_l,
+                        activation="silu",
+                        topk=topk,
+                        ep_size=ep_size,
+                        ep_axis_name=expert_axis,
+                        has_post_norm=True,
+                        sp_enabled=True,
+                        fp8_direct_write=False,
+                        expert_tp=False,
+                        fp4_w4a16=False,
+                        local_t_recv=local_t_recv,
+                        return_tiled=True,
+                        block_scatter=True,
+                        return_raw_out_buf=True,
+                        precomputed_routing=precomputed_routing,
+                        precomputed_chipmate_plan=pipe_cm_plan,
+                        hidden_states_scale=hidden_states_scale,
+                        static_fp8_lhs_scale=_eff_static_lhs,
+                        smem_window_strag_pruned=_smem_strag_pruned,
+                    )
+                    if active_cnt_local is not None and (
+                        (not uses_4slab_scrub) or _has_topk_prune
+                    ):
+                        safe_rows = min(1024, ob.shape[0])
+
+                        def _zero_unwritten_head(b):
+                            row_iota = jnp.arange(safe_rows, dtype=jnp.int32)[:, None, None]
+                            return b.at[:safe_rows].set(
+                                jnp.where(
+                                    row_iota >= active_cnt_local,
+                                    jnp.zeros((), dtype=b.dtype),
+                                    b[:safe_rows],
+                                )
                             )
+
+                        ob = jax.lax.cond(
+                            active_cnt_local < safe_rows,
+                            _zero_unwritten_head,
+                            lambda b: b,
+                            ob,
+                        )
+                    return ob, inv_perm_c
+
+                _size_m_p = ep_size * t_local * topk
+                _smem_rows_p = (
+                    fused_rs_smem_rows(_size_m_p, ep_size, False)
+                    if (
+                        precomputed_routing is not None
+                        and _size_m_p >= 524_289
+                        and t_local >= 256
+                        and t_local % 256 == 0
+                    )
+                    else _size_m_p
+                )
+                if _smem_rows_p < _size_m_p:
+                    _eff_n_loc_p = num_local_experts + eff_cm_slots_pipe
+                    _eff_go_p = my_id * _eff_n_loc_p if eff_cm_pipe else go_val
+                    _, _gsz_p, _gst_p = precomputed_routing
+                    _loc_cnt_p = jnp.sum(
+                        jax.lax.dynamic_slice_in_dim(_gsz_p, _eff_go_p, _eff_n_loc_p)
+                    )
+                    _base_w_p = jnp.minimum(
+                        (_gst_p[0] // 128) * 128,
+                        jnp.int32(_size_m_p - _smem_rows_p),
+                    )
+                    _span_p = (_gst_p[0] + _loc_cnt_p) - _base_w_p
+                    _any_ovf_p = (
+                        jax.lax.psum(
+                            (_span_p > jnp.int32(_smem_rows_p)).astype(jnp.int32),
+                            axis_name=expert_axis,
+                        )
+                        > jnp.int32(0)
+                    )
+
+                    def _run_chunked_safe_moe():
+                        c_sub = 256
+                        n_sub = t_local // c_sub
+                        hs_5d = hidden_states.reshape(
+                            ep_size, n_sub, c_sub, he_dim // 128, 128
+                        )
+                        gids_4d = global_topk_ids.reshape(ep_size, n_sub, c_sub, topk)
+                        lids_3d = local_topk_ids.reshape(n_sub, c_sub, topk)
+                        tw_3d = local_topk_weights.reshape(n_sub, c_sub, topk)
+                        hs_sc_3d = (
+                            hidden_states_scale.reshape(ep_size, n_sub, c_sub)
+                            if hidden_states_scale is not None
+                            else None
+                        )
+                        _out_dtype_k = jax.eval_shape(_run_1pass_moe)[0].dtype
+                        out_init = jnp.zeros(
+                            (n_sub, c_sub * topk, he_dim // 128, 128),
+                            dtype=_out_dtype_k,
+                        )
+                        inv_init = jnp.zeros((n_sub, c_sub, topk), dtype=jnp.int32)
+
+                        def _sub_body(k, carry):
+                            out_acc, inv_acc = carry
+                            hs_k = hs_5d[:, k].reshape(
+                                ep_size * c_sub, he_dim // 128, 128
+                            )
+                            gids_k = gids_4d[:, k].reshape(ep_size * c_sub, topk)
+                            lids_k = lids_3d[k]
+                            tw_k = tw_3d[k]
+                            hs_sc_k = (
+                                hs_sc_3d[:, k].reshape(ep_size * c_sub)
+                                if hs_sc_3d is not None
+                                else None
+                            )
+                            lhs_k, gsz_k, gst_k, trecv_k = compute_block_scatter_routing(
+                                gids_k,
+                                _eff_go_p,
+                                my_id,
+                                ep_size=ep_size,
+                                num_local_experts=_eff_n_loc_p,
+                                topk=topk,
+                                stable_sort=bool(
+                                    (eplb_mode and eplb_mode != "off") or eff_cm_pipe
+                                ),
+                                has_pad_sentinel=_has_sentinel,
+                            )
+                            inv_k = _compute_local_inv_perm(
+                                lids_k, ep_size * _eff_n_loc_p + (1 if _has_sentinel else 0)
+                            )
+                            raw_k = moe_gmm_local_rs_nodedup(
+                                hs_k,
+                                w1_l,
+                                w1s_l,
+                                None,
+                                w2_l,
+                                w2s_l,
+                                None,
+                                None,
+                                None,
+                                go_l_eff,
+                                tw_k,
+                                gids_k,
+                                pnw_l,
+                                activation="silu",
+                                topk=topk,
+                                ep_size=ep_size,
+                                ep_axis_name=expert_axis,
+                                has_post_norm=True,
+                                sp_enabled=True,
+                                fp8_direct_write=False,
+                                expert_tp=False,
+                                fp4_w4a16=False,
+                                local_t_recv=trecv_k,
+                                return_tiled=True,
+                                block_scatter=True,
+                                return_raw_out_buf=True,
+                                precomputed_routing=(lhs_k, gsz_k, gst_k),
+                                precomputed_chipmate_plan=pipe_cm_plan,
+                                hidden_states_scale=hs_sc_k,
+                                static_fp8_lhs_scale=_eff_static_lhs,
+                                smem_window_strag_pruned=_smem_strag_pruned,
+                            )
+                            act_k = jnp.sum(
+                                (lids_k < (ep_size * _eff_n_loc_p)).astype(jnp.int32)
+                            )
+                            safe_k = min(1024, raw_k.shape[0])
+                            if (not uses_4slab_scrub) or _has_topk_prune:
+                                raw_k = jax.lax.cond(
+                                    act_k < safe_k,
+                                    lambda b: b.at[:safe_k].set(
+                                        jnp.where(
+                                            jnp.arange(safe_k, dtype=jnp.int32)[:, None, None]
+                                            >= act_k,
+                                            jnp.zeros((), dtype=b.dtype),
+                                            b[:safe_k],
+                                        )
+                                    ),
+                                    lambda b: b,
+                                    raw_k,
+                                )
+                            out_acc = out_acc.at[k].set(raw_k)
+                            inv_acc = inv_acc.at[k].set(
+                                inv_k + k * jnp.int32(c_sub * topk)
+                            )
+                            return out_acc, inv_acc
+
+                        out_f, inv_f = jax.lax.fori_loop(
+                            0, n_sub, _sub_body, (out_init, inv_init)
+                        )
+                        return (
+                            out_f.reshape(t_local * topk, he_dim // 128, 128),
+                            inv_f.reshape(t_local, topk),
                         )
 
-                    out_buf_3d = jax.lax.cond(
-                        active_cnt_local < safe_rows,
-                        _zero_unwritten_head,
-                        lambda b: b,
-                        out_buf_3d,
+                    out_buf_3d, inv_perm_c = jax.lax.cond(
+                        _any_ovf_p,
+                        _run_chunked_safe_moe,
+                        _run_1pass_moe,
                     )
+                else:
+                    out_buf_3d, inv_perm_c = _run_1pass_moe()
 
         with jax.named_scope("stage4_kernel_d_combine_unpool_norms"):
             d_opt_env = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_D_OPT", None)

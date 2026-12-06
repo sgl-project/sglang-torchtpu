@@ -1154,6 +1154,7 @@ def test_b1_moe_ops_env_default_ast_and_lock_free_prewarm():
         mock.patch.dict(sk_ops._B1_MOE_B2_RPAD_OPS, {}, clear=True),
         mock.patch.dict(sk_ops._STEP_C_KV_WRITE_OPS, {}, clear=True),
         mock.patch.dict(sk_ops._STEP_C_KV_WRITE_MULTI_6D_OPS, {}, clear=True),
+        mock.patch.dict(sk_ops._STEP_C_KV_WRITE_MULTI_6D_LIST_OPS, {}, clear=True),
         mock.patch.dict(sk_ops._STEP_C_KV_WRITE_MULTI_5D_OPS, {}, clear=True),
     ):
         sk_ops.prewarm_b1_moe_superkernel_ops(
@@ -1181,6 +1182,13 @@ def test_b1_moe_ops_env_default_ast_and_lock_free_prewarm():
                 if has_lidx:
                     assert (
                         sk_ops.get_step_c_kv_write_multi_6d_op(
+                            kv_pack_dense2=bool(dense2),
+                            kv_pack_bd4=bool(bd4),
+                        )
+                        is not None
+                    )
+                    assert (
+                        sk_ops.get_step_c_kv_write_multi_6d_list_op(
                             kv_pack_dense2=bool(dense2),
                             kv_pack_bd4=bool(bd4),
                         )

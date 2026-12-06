@@ -2782,7 +2782,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
     use_lhs_fp8 = plan_res.use_lhs_fp8
     lhs_fp8_mode = getattr(cfg, "lhs_fp8_mode", "")
     statx_deq_scale = (
-        float(x_3d_fp8_scale) if x_3d_fp8_scale is not None else (4.0 / 448.0)
+        float(x_3d_fp8_scale) if x_3d_fp8_scale is not None else (1.0 / 16.0)
     )
     x3d_is_packed_fp8 = (x_3d_buf is not None) and (x_3d_buf.dtype == jnp.int32)
     eff_statx_x3d = x3d_is_packed_fp8 and (lhs_fp8_mode != "perrow")

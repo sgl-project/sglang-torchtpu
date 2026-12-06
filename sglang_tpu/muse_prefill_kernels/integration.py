@@ -109,6 +109,11 @@ class _Ops(NamedTuple):
     moe_fp8_4d: object = None
     moe_agd_4d: object = None
     moe_fp8_agd_4d: object = None
+    # Wave-25 pre-short-w25 L61 KV-only + 128-row pruned Q/Gate Ulysses ops.
+    a1_ulysses_l61_kv_only: object = None
+    a1_ulysses_l61_kv_only_nope: object = None
+    a1_ulysses_l61_qg_128: object = None
+    a1_ulysses_l61_qg_128_nope: object = None
 
 
 _HYBRID_A1_VARIANTS = (
@@ -1104,6 +1109,34 @@ def _a3_supports(variant: str, rows_per_rank: int) -> bool:
     return rows_per_rank <= 4096 and rows_per_rank % 512 == 0
 
 
+def _handles_a3_rows(kernels_obj, num_tokens: int, rows_per_rank: int) -> bool:
+    """Allow ``v10_sp`` + CCS=1 shards up to ``8192`` rows/rank when MoE ``M < 524_289``."""
+    a3_variant = kernels_obj.a3_variant
+    if _a3_supports(a3_variant, rows_per_rank):
+        return True
+    if (
+        a3_variant != "v16"
+        or getattr(kernels_obj, "a1_variant", "") != "v10_sp"
+        or not getattr(kernels_obj, "causal_chunk_stream", False)
+    ):
+        return False
+    if rows_per_rank <= 0 or rows_per_rank > 8192 or rows_per_rank % 512 != 0:
+        return False
+    if num_tokens * 8 >= 524_289:
+        return False
+    from sglang_tpu.muse_prefill_kernels.causal_chunk_stream import (
+        resolve_causal_chunks,
+    )
+
+    eff_chunks = resolve_causal_chunks(
+        rows_per_rank,
+        _sanitize_causal_chunk_spec(
+            getattr(kernels_obj, "causal_chunk_spec", ""), "v10_sp"
+        ),
+    )
+    return all(512 <= c_k <= 8192 and c_k % 512 == 0 for c_k in eff_chunks)
+
+
 @functools.cache
 def _ops(
     h_q_local: int,
@@ -1736,6 +1769,10 @@ def _ops(
     a1_ulysses_full_nope_op = None
     a1_ulysses_full_2d_nope_op = None
     a1_ulysses_full_2d_fp8_nope_op = None
+    a1_ulysses_l61_kv_only_op = None
+    a1_ulysses_l61_kv_only_nope_op = None
+    a1_ulysses_l61_qg_128_op = None
+    a1_ulysses_l61_qg_128_nope_op = None
     if causal_chunk_stream and a1_variant == "v10_sp":
         import jax.numpy as jnp
         from sglang_tpu.muse_prefill_kernels.attn_kernels import kernel_a1, kernel_a3
@@ -1762,6 +1799,21 @@ def _ops(
                 )
             return x_slice
 
+        def _resolve_own_rope(cos_k, sin_k, c_k: int, *, has_rope: bool):
+            if not has_rope:
+                return cos_k[:c_k], sin_k[:c_k]
+            if cos_k.shape[0] == c_k:
+                return cos_k, sin_k
+            # Avoid outer stablehlo.partition_id; TorchTPU GSPMD rejects it in cpu_export_jax_op.
+            me = kernel_a1.pallas_axis_index_1d(_AXIS)[0]
+            cos_own = lax.dynamic_index_in_dim(
+                cos_k.reshape(tp_d_ul, c_k, 128), me, axis=0, keepdims=False
+            )
+            sin_own = lax.dynamic_index_in_dim(
+                sin_k.reshape(tp_d_ul, c_k, 128), me, axis=0, keepdims=False
+            )
+            return cos_own, sin_own
+
         def _a1_ul_qkv(
             attn_in_k,
             wqkvg,
@@ -1774,22 +1826,9 @@ def _ops(
         ):
             c_k = attn_in_k.shape[0]
             x_fp8_k = _prep_ul_fp8_slice(attn_in_k)
-            if has_rope:
-                if cos_k.shape[0] == c_k:
-                    cos_own = cos_k
-                    sin_own = sin_k
-                else:
-                    # Avoid outer stablehlo.partition_id; TorchTPU GSPMD rejects it in cpu_export_jax_op.
-                    me = kernel_a1.pallas_axis_index_1d(_AXIS)[0]
-                    cos_own = lax.dynamic_index_in_dim(
-                        cos_k.reshape(tp_d_ul, c_k, 128), me, axis=0, keepdims=False
-                    )
-                    sin_own = lax.dynamic_index_in_dim(
-                        sin_k.reshape(tp_d_ul, c_k, 128), me, axis=0, keepdims=False
-                    )
-            else:
-                cos_own = cos_k[:c_k]
-                sin_own = sin_k[:c_k]
+            cos_own, sin_own = _resolve_own_rope(
+                cos_k, sin_k, c_k, has_rope=has_rope
+            )
             qkv_kw = {"has_rope": False} if not has_rope else {}
             q_3d, kv_3d = kernel_a1.pallas_a1_ulysses_qkv_local(
                 x_fp8_k,
@@ -1929,21 +1968,9 @@ def _ops(
                 and c_k % 128 == 0
             ):
                 x_fp8_k = _prep_ul_fp8_slice(attn_in_k)
-                if has_rope:
-                    if cos_k.shape[0] == c_k:
-                        cos_own = cos_k
-                        sin_own = sin_k
-                    else:
-                        me = kernel_a1.pallas_axis_index_1d(_AXIS)[0]
-                        cos_own = lax.dynamic_index_in_dim(
-                            cos_k.reshape(tp_d_ul, c_k, 128), me, axis=0, keepdims=False
-                        )
-                        sin_own = lax.dynamic_index_in_dim(
-                            sin_k.reshape(tp_d_ul, c_k, 128), me, axis=0, keepdims=False
-                        )
-                else:
-                    cos_own = cos_k[:c_k]
-                    sin_own = sin_k[:c_k]
+                cos_own, sin_own = _resolve_own_rope(
+                    cos_k, sin_k, c_k, has_rope=has_rope
+                )
                 a1_kw = {"has_rope": False} if not has_rope else {}
                 q_3d, kv_3d, gate_k = kernel_a1.pallas_a1_ulysses_qkv_gate_async_a2a(
                     x_fp8_k,
@@ -2441,6 +2468,120 @@ def _ops(
                 7,
                 3,
             )
+        if (
+            l61_prune
+            and ulysses_async_a2a
+            and tp_d_ul >= 8
+            and h_q_local * 64 <= (1024 if tp_d_ul == 8 else 512)
+            and h_kv_local in (1, 2)
+        ):
+            def _a1_ul_l61_kv_body(
+                attn_in_k, wqkvg, wqkvg_sc3d, cos_k, sin_k, *, has_rope: bool
+            ):
+                c_k = attn_in_k.shape[0]
+                x_fp8_k = _prep_ul_fp8_slice(attn_in_k)
+                cos_own, sin_own = _resolve_own_rope(
+                    cos_k, sin_k, c_k, has_rope=has_rope
+                )
+                kv_3d = kernel_a1.pallas_a1_l61_kv_only(
+                    x_fp8_k,
+                    wqkvg,
+                    wqkvg_sc3d * kernel_a1.STATIC_A1_ACT_SCALE,
+                    cos_own,
+                    sin_own,
+                    h_q_local=h_q_local,
+                    h_kv_local=h_kv_local,
+                    tp_axis=_AXIS,
+                    has_rope=has_rope,
+                )
+                c_tok = tp_d_ul * c_k
+                return kernel_a1.pallas_pack_ulysses_kv_for_rpa(
+                    kv_3d.reshape(c_tok, kv_3d.shape[-1]),
+                    h_kv_local=h_kv_local,
+                    tm=1024 if c_tok >= 16384 else 512,
+                )
+
+            def _a1_ul_l61_qg_body(
+                attn_in_128,
+                wqkvg,
+                wqkvg_sc3d,
+                w_gate,
+                w_gate_sc,
+                cos_128,
+                sin_128,
+                *,
+                has_rope: bool,
+            ):
+                x_fp8_128 = _prep_ul_fp8_slice(attn_in_128)
+                me = kernel_a1.pallas_axis_index_1d(_AXIS)[0]
+                q_size = h_q_local * kernel_a1.HEAD_DIM
+                w_q = lax.dynamic_index_in_dim(
+                    wqkvg, me, axis=0, keepdims=False
+                )[:, :q_size]
+                w_q_sc = lax.dynamic_index_in_dim(
+                    wqkvg_sc3d, me, axis=0, keepdims=False
+                )[:, :q_size]
+                w_g = lax.dynamic_slice(w_gate, (0, me * q_size), (w_gate.shape[0], q_size))
+                w_g_sc = lax.dynamic_slice(w_gate_sc, (0, me * q_size), (1, q_size))
+                return kernel_a1.pallas_a1_l61_qg_128(
+                    x_fp8_128,
+                    w_q,
+                    w_q_sc * kernel_a1.STATIC_A1_ACT_SCALE,
+                    w_g,
+                    w_g_sc * kernel_a1.STATIC_A1_ACT_SCALE,
+                    cos_128 if has_rope else None,
+                    sin_128 if has_rope else None,
+                    h_q_local=h_q_local,
+                    h_kv_local=h_kv_local,
+                    has_rope=has_rope,
+                    sub_n_q=256 if tp_d_ul == 16 else 512,
+                )
+
+            def _l61_kv_rope(x, wq, wqs, cs, sn):
+                return _a1_ul_l61_kv_body(x, wq, wqs, cs, sn, has_rope=True)
+
+            def _l61_kv_nope(x, wq, wqs, cs, sn):
+                return _a1_ul_l61_kv_body(x, wq, wqs, cs, sn, has_rope=False)
+
+            def _l61_qg_rope(x, wq, wqs, wg, wgs, cs, sn):
+                return _a1_ul_l61_qg_body(x, wq, wqs, wg, wgs, cs, sn, has_rope=True)
+
+            def _l61_qg_nope(x, wq, wqs, wg, wgs, cs, sn):
+                return _a1_ul_l61_qg_body(x, wq, wqs, wg, wgs, cs, sn, has_rope=False)
+
+            l61_kv_rope_sm = shard(_l61_kv_rope, 5, 1)
+            l61_qg_rope_sm = shard(_l61_qg_rope, 7, 2)
+            a1_ulysses_l61_kv_only_op = export(
+                "a1_ulysses_l61_kv" + a1_w8_tag,
+                lambda x, wq, wqs, cs, sn: l61_kv_rope_sm(x, wq, wqs, cs, sn),
+                5,
+                1,
+            )
+            a1_ulysses_l61_qg_128_op = export(
+                "a1_ulysses_l61_qg128" + a1_w8_tag,
+                lambda x, wq, wqs, wg, wgs, cs, sn: l61_qg_rope_sm(
+                    x, wq, wqs, wg, wgs, cs, sn
+                ),
+                7,
+                2,
+            )
+            if _supports_a1_has_rope:
+                l61_kv_nope_sm = shard(_l61_kv_nope, 5, 1)
+                l61_qg_nope_sm = shard(_l61_qg_nope, 7, 2)
+                a1_ulysses_l61_kv_only_nope_op = export(
+                    "a1_ulysses_l61_kv" + a1_w8_tag + "_nope",
+                    lambda x, wq, wqs, cs, sn: l61_kv_nope_sm(x, wq, wqs, cs, sn),
+                    5,
+                    1,
+                )
+                a1_ulysses_l61_qg_128_nope_op = export(
+                    "a1_ulysses_l61_qg128" + a1_w8_tag + "_nope",
+                    lambda x, wq, wqs, wg, wgs, cs, sn: l61_qg_nope_sm(
+                        x, wq, wqs, wg, wgs, cs, sn
+                    ),
+                    7,
+                    2,
+                )
         a3_ulysses_full_op = export(
             "a3_ulysses_full_e"
             + eps_sfx
@@ -3030,6 +3171,10 @@ def _ops(
         a1_ulysses_full_nope=a1_ulysses_full_nope_op,
         a1_ulysses_full_2d_nope=a1_ulysses_full_2d_nope_op,
         a1_ulysses_full_2d_fp8_nope=a1_ulysses_full_2d_fp8_nope_op,
+        a1_ulysses_l61_kv_only=a1_ulysses_l61_kv_only_op,
+        a1_ulysses_l61_kv_only_nope=a1_ulysses_l61_kv_only_nope_op,
+        a1_ulysses_l61_qg_128=a1_ulysses_l61_qg_128_op,
+        a1_ulysses_l61_qg_128_nope=a1_ulysses_l61_qg_128_nope_op,
         **agd_ops,
     )
 
@@ -3965,7 +4110,7 @@ class MusePrefillKernels(torch.nn.Module):
             forward_batch.forward_mode == ForwardMode.EXTEND
             and (not capturing or self.capture_dflash)
             and num_tokens % (row_align * self.tp_size) == 0
-            and _a3_supports(self.a3_variant, num_tokens // self.tp_size)
+            and _handles_a3_rows(self, num_tokens, num_tokens // self.tp_size)
         )
 
     def _gather(self, shard: torch.Tensor) -> torch.Tensor:
@@ -5682,6 +5827,125 @@ class MusePrefillKernels(torch.nn.Module):
         )
 
         is_nope = hasattr(attn, "rotary_emb") and attn.rotary_emb is None
+        kv_only_op = _pick_v10_op(
+            self.ops, "a1_ulysses_l61_kv_only", is_nope=is_nope
+        )
+        qg_128_op = _pick_v10_op(
+            self.ops, "a1_ulysses_l61_qg_128", is_nope=is_nope
+        )
+        if (
+            pad_bs == 128
+            and bs <= 128
+            and kv_only_op is not None
+            and qg_128_op is not None
+            and getattr(self.ops, "sum_stream", None) is not None
+            and trap_ctx is None
+            and all(c_k >= 128 and c_k % 128 == 0 for c_k in eff_chunks)
+        ):
+            multi_chunk = len(eff_chunks) > 1
+            kv_pruned_u8 = None
+            kv_dtype = None
+            cos_128 = None
+            sin_128 = None
+            rope_own = is_nope or (eff_rope_chunks[0][0].shape[0] == eff_chunks[0])
+            c_off = 0
+            for k, c_k in enumerate(eff_chunks):
+                cos_k, sin_k = eff_rope_chunks[k]
+                kv_k = kv_only_op(
+                    in_slices[k], weights.wqkvg, wqkvg_sc3d, cos_k, sin_k
+                )
+                be.write_kv_only(
+                    kv_k, attn.attn, forward_batch, chunk_meta=eff_metas[k]
+                )
+                c_tok = self.tp_size * c_k
+                loc_idx = (idx_128 - c_off).clamp(0, c_tok - 1)
+                kv_dtype = kv_k.dtype
+                kv_sel_u8 = kv_k.view(torch.uint8).index_select(0, loc_idx)
+                if k == 0:
+                    kv_pruned_u8 = kv_sel_u8
+                    if is_nope:
+                        cos_128 = cos_k[:128]
+                        sin_128 = sin_k[:128]
+                    elif not rope_own:
+                        cos_128 = cos_k.index_select(0, loc_idx)
+                        sin_128 = sin_k.index_select(0, loc_idx)
+                else:
+                    in_c = (idx_128 >= c_off) & (idx_128 < c_off + c_tok)
+                    kv_pruned_u8 = torch.where(
+                        in_c.view(-1, *([1] * (kv_sel_u8.ndim - 1))),
+                        kv_sel_u8,
+                        kv_pruned_u8,
+                    )
+                    if not rope_own:
+                        in_r = in_c.unsqueeze(1)
+                        cos_128 = torch.where(
+                            in_r, cos_k.index_select(0, loc_idx), cos_128
+                        )
+                        sin_128 = torch.where(
+                            in_r, sin_k.index_select(0, loc_idx), sin_128
+                        )
+                c_off += c_tok
+
+            assert kv_pruned_u8 is not None and kv_dtype is not None
+            kv_pruned = kv_pruned_u8.view(kv_dtype)
+            active_128 = torch.nn.functional.pad(active, (0, 128 - bs))
+            cm_idx = (
+                inv_cm_perm.index_select(0, eff_idx.long())
+                if inv_cm_perm is not None
+                else eff_idx.long()
+            )
+            cm_idx_128 = torch.nn.functional.pad(cm_idx, (0, 128 - bs))
+            x_shard = in_slices[0] if not multi_chunk else torch.cat(in_slices, dim=0)
+            r_span = x_shard.shape[0]
+            r_start = self.tp_rank * r_span
+            in_rank = (
+                (cm_idx_128 >= r_start)
+                & (cm_idx_128 < r_start + r_span)
+                & active_128
+            )
+            row_loc = (cm_idx_128 - r_start).clamp(0, r_span - 1)
+            x_zero = x_shard.new_zeros(())
+            attn_in_128 = self.ops.sum_stream(
+                torch.where(
+                    in_rank.unsqueeze(1), x_shard.index_select(0, row_loc), x_zero
+                )
+            )
+            if not is_nope and rope_own:
+                cos_shard = (
+                    eff_rope_chunks[0][0]
+                    if not multi_chunk
+                    else torch.cat([c for c, _ in eff_rope_chunks], dim=0)
+                )
+                sin_shard = (
+                    eff_rope_chunks[0][1]
+                    if not multi_chunk
+                    else torch.cat([s for _, s in eff_rope_chunks], dim=0)
+                )
+                c_zero = cos_shard.new_zeros(())
+                cos_128 = self.ops.sum_stream(
+                    torch.where(
+                        in_rank.unsqueeze(1), cos_shard.index_select(0, row_loc), c_zero
+                    )
+                )
+                sin_128 = self.ops.sum_stream(
+                    torch.where(
+                        in_rank.unsqueeze(1), sin_shard.index_select(0, row_loc), c_zero
+                    )
+                )
+            q_pruned, gate_128 = qg_128_op(
+                attn_in_128,
+                weights.wqkvg,
+                wqkvg_sc3d,
+                w_gate,
+                w_gate_sc,
+                cos_128,
+                sin_128,
+            )
+            gate_pruned = torch.where(
+                active_128.unsqueeze(1), gate_128, gate_128.new_zeros(())
+            )
+            return q_pruned, gate_pruned, kv_pruned
+
         a1_full_op = _pick_v10_op(self.ops, "a1_ulysses_full", is_nope=is_nope)
         a1_qkv_op = _pick_v10_op(self.ops, "a1_ulysses_qkv_chunk", is_nope=is_nope)
 

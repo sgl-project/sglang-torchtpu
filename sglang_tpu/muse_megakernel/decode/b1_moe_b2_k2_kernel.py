@@ -3429,9 +3429,22 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         # +155K OOM with 3-buf so stays False on TP=8).
         outer_b2_nobar = (
             (world_size == 16)
-            and (rows <= 256)
             and (not st["interpret_mode"])
-            and (st["config"].tile_m < 128)
+            and (
+                ((rows <= 256) and (st["config"].tile_m < 128))
+                or (
+                    (rows <= 384)
+                    and (st["next_in_fp8_act_scale"] is not None)
+                    and (st["num_replicas"] <= 6)
+                    and (max(plan_a["slot_pg"], plan_b["slot_pg"]) <= 64)
+                    and (not has_quest_a)
+                    and (not has_quest_b)
+                    and (not split_b2_rpad_a)
+                    and (not split_b2_rpad_b)
+                    and (st["config"].tile_m <= 128)
+                    and (getattr(st["config"], "lhs_fp8_mode", "") != "perrow")
+                )
+            )
         )
         b3_s3_outer_ici = ()
         if outer_b2_nobar:

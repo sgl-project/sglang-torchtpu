@@ -10045,3 +10045,199 @@ def test_w63_xor1_tp16_staged_pass1_parity_and_aot():
         assert "all-to-all" not in comp.as_text()
         imem = int(getattr(comp.memory_analysis(), "generated_code_size_in_bytes", -1))
         assert 0 < imem < 1_000_000, f"tp=16 ck={ck_val} imem={imem} >= 1.0MB"
+
+
+def test_w66_compact_imem_b1_b2_0ulp_race_and_aot():
+    """Wave-66: VPU/AG/RS/row-loop compact_imem=True keeps default-OFF 0-diff, 0-ULP + 0-race Interpret, and cuts AOT IMEM."""
+    import inspect
+    jax = pytest.importorskip("jax")
+    if len(jax.devices("cpu")) < 16:
+        pytest.skip("Requires XLA_FLAGS=--xla_force_host_platform_device_count=16")
+    import jax.numpy as jnp
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import sglang_tpu.kernels.decode_collective_bridges_w8 as w8
+
+    for fn in (
+        w8.attn_to_moe_chip_sharded_bridge_jax,
+        w8.moe_to_attn_chip_sharded_bridge_jax,
+        w8._run_chip_b1_vmem_core,
+        w8._run_chip_b2_vmem_core,
+        w8._run_chip_sharded_post_fast_core,
+    ):
+        assert inspect.signature(fn).parameters["compact_imem"].default is False
+
+    ip_eager = pltpu.InterpretParams(
+        dma_execution_mode="eager",
+        detect_races=True,
+        uninitialized_memory="nan",
+    )
+    H, PRE_PAIR_COLS = 8192, 1024
+    H_PRE = 2 * PRE_PAIR_COLS
+    key = jax.random.PRNGKey(20261266)
+    ks = jax.random.split(key, 20)
+    _rn = lambda k, sh, dt, sc=0.04: (jax.random.normal(k, sh, dtype=jnp.float32) * sc).astype(dt)
+
+    with jax.default_device(jax.devices("cpu")[0]):
+        wo = _rn(ks[2], (H, H), jnp.float8_e4m3fn)
+        ws = jnp.abs(_rn(ks[3], (H,), jnp.float32, 0.02)) + 1e-3
+        pa = jnp.abs(_rn(ks[4], (H,), jnp.float32, 0.1)) + 0.85
+        pb = jnp.abs(_rn(ks[5], (H,), jnp.float32, 0.1)) + 0.85
+        pfg1 = jnp.abs(_rn(ks[6], (H,), jnp.float32, 0.1)) + 0.95
+        wrtr = _rn(ks[9], (H, 256), jnp.bfloat16)
+        peg = jnp.abs(_rn(ks[10], (H_PRE,), jnp.float32, 0.1)) + 0.95
+        wpost = _rn(ks[12], (H_PRE, H), jnp.float8_e4m3fn)
+        spost = jnp.abs(_rn(ks[13], (H,), jnp.float32, 0.02)) + 1e-3
+        pffg = jnp.abs(_rn(ks[14], (H,), jnp.float32, 0.1)) + 0.95
+        pfa = jnp.abs(_rn(ks[15], (H,), jnp.float32, 0.1)) + 0.85
+        pfb = jnp.abs(_rn(ks[16], (H,), jnp.float32, 0.1)) + 0.85
+        ning = jnp.abs(_rn(ks[17], (H,), jnp.float32, 0.1)) + 0.95
+
+        for tp, B in ((8, 256), (16, 256)):
+            n_chips = tp // 2
+            r_pair = B // n_chips
+            mesh_cpu = Mesh(np.array(jax.devices("cpu")[:tp]), ("model",))
+            st_full = np.asarray(_rn(ks[0], (B, H), jnp.float32, 0.5))
+            st_stacked = jnp.asarray(
+                np.concatenate(
+                    [st_full[(r >> 1) * r_pair : ((r >> 1) + 1) * r_pair] for r in range(tp)],
+                    axis=0,
+                )
+            )
+            ga = _rn(ks[1], (B, H), jnp.bfloat16, 0.2)
+            wpre = _rn(ks[7], (H, tp * PRE_PAIR_COLS), jnp.float8_e4m3fn)
+            wpres = jnp.abs(_rn(ks[8], (tp * PRE_PAIR_COLS,), jnp.float32, 0.02)) + 1e-3
+
+            def _run_b1(compact: bool):
+                return jax.shard_map(
+                    lambda *a: w8.attn_to_moe_chip_sharded_bridge_jax(
+                        *a,
+                        world_size=tp,
+                        pa_eps=1e-6,
+                        pre_ff_eps=1e-5,
+                        pre_ff_scale_input=False,
+                        router_multiplier=0.5,
+                        pre_exp_eps=1e-5,
+                        pre_exp_scale_input=False,
+                        pre_exp_fp8_act_scale=0.5,
+                        compact_imem=compact,
+                        interpret=ip_eager if compact else True,
+                    ),
+                    mesh=mesh_cpu,
+                    in_specs=(
+                        P("model", None), P(None, "model"), P("model", None), P(),
+                        P(), P(), P(), P(None, "model"), P("model"), P(), P(),
+                    ),
+                    out_specs=(P("model", None), P("model", None), P("model", None)),
+                    check_vma=False,
+                )(st_stacked, ga, wo, ws, pa, pb, pfg1, wpre, wpres, wrtr, peg)
+
+            b1_ref, b1_cmp = _run_b1(False), _run_b1(True)
+            for out_r, out_c in zip(b1_ref, b1_cmp):
+                np.testing.assert_array_equal(np.asarray(out_c), np.asarray(out_r))
+
+            moe_full = _rn(ks[11], (B, H_PRE), jnp.bfloat16, 0.3)
+            wqkv = _rn(ks[18], (H, tp * 256), jnp.float8_e4m3fn)
+            sqkv = jnp.abs(_rn(ks[19], (tp * 256,), jnp.float32, 0.02)) + 1e-3
+            wgate = _rn(ks[18], (H, tp * 256), jnp.float8_e4m3fn)
+            sgate = jnp.abs(_rn(ks[19], (tp * 256,), jnp.float32, 0.02)) + 1e-3
+
+            def _run_b2(compact: bool):
+                return jax.shard_map(
+                    lambda *a: w8.moe_to_attn_chip_sharded_bridge_jax(
+                        *a, None,
+                        world_size=tp,
+                        sharded_moe_in=True,
+                        post_ff_eps=1e-5,
+                        post_ff_scale_input=True,
+                        next_in_eps=1e-5,
+                        next_in_scale_input=False,
+                        fuse_qkv_epi=False,
+                        next_in_fp8_act_scale=0.5,
+                        next_in_packed_i32=True,
+                        compact_imem=compact,
+                        interpret=ip_eager if compact else True,
+                    ),
+                    mesh=mesh_cpu,
+                    in_specs=(
+                        P("model", None), P("model", None), P(None, "model"), P("model"),
+                        P(), P(), P(), P(), P(None, "model"), P("model"), P(None, "model"), P("model"),
+                    ),
+                    out_specs=(P("model", None), P(None, "model"), P(None, "model")),
+                    check_vma=False,
+                )(st_stacked, moe_full, wpost, spost, pffg, pfa, pfb, ning, wqkv, sqkv, wgate, sgate)
+
+            b2_ref, b2_cmp = _run_b2(False), _run_b2(True)
+            for out_r, out_c in zip(b2_ref, b2_cmp):
+                np.testing.assert_array_equal(np.asarray(out_c), np.asarray(out_r))
+
+    SD = jax.ShapeDtypeStruct
+    for tp, topo_name, B in ((8, "tpu7x=2x2x1", 256), (16, "tpu7x=2x2x2", 256)):
+        mesh_aot = Mesh(np.array(topologies.get_topology_desc(platform="tpu", topology_name=topo_name).devices).reshape(tp), ("model",))
+        r_pair = B // (tp // 2)
+        qkv_c, gate_c = (1280 if tp == 8 else 640), 8192 // tp
+        with jax.set_mesh(mesh_aot):
+            b1_specs = (
+                SD((tp * r_pair, H), jnp.float32, sharding=NamedSharding(mesh_aot, P("model", None))),
+                SD((B, H), jnp.bfloat16, sharding=NamedSharding(mesh_aot, P(None, "model"))),
+                SD((H, H // 2), jnp.float8_e4m3fn, sharding=NamedSharding(mesh_aot, P())),
+                SD((H,), jnp.float32, sharding=NamedSharding(mesh_aot, P())),
+                SD((H,), jnp.float32, sharding=NamedSharding(mesh_aot, P())),
+                SD((H,), jnp.float32, sharding=NamedSharding(mesh_aot, P())),
+                SD((H,), jnp.float32, sharding=NamedSharding(mesh_aot, P())),
+                SD((H, tp * 2048), jnp.float8_e4m3fn, sharding=NamedSharding(mesh_aot, P(None, "model"))),
+                SD((tp * 2048,), jnp.float32, sharding=NamedSharding(mesh_aot, P("model"))),
+                SD((H, 256), jnp.bfloat16, sharding=NamedSharding(mesh_aot, P())),
+                SD((4096,), jnp.float32, sharding=NamedSharding(mesh_aot, P())),
+            )
+            im_b1 = {}
+            for cmp in (False, True):
+                comp = jax.jit(jax.shard_map(
+                    lambda *a, _c=cmp: w8.attn_to_moe_chip_sharded_bridge_jax(
+                        *a, world_size=tp, pre_exp_fp8_act_scale=0.5, compact_imem=_c,
+                    ),
+                    mesh=mesh_aot,
+                    in_specs=(
+                        P("model", None), P(None, "model"), P(), P(),
+                        P(), P(), P(), P(None, "model"), P("model"), P(), P(),
+                    ),
+                    out_specs=(P("model", None), P("model", None), P("model", None)),
+                    check_vma=False,
+                )).trace(*b1_specs).lower(lowering_platforms=("tpu",)).compile()
+                assert "tpu_custom_call" in comp.as_text()
+                im_b1[cmp] = int(getattr(comp.memory_analysis(), "generated_code_size_in_bytes", -1))
+            assert 0 < im_b1[True] < im_b1[False], f"B1 tp={tp} imem did not shrink: {im_b1}"
+
+            b2_specs = (
+                SD((tp * r_pair, H), jnp.float32, sharding=NamedSharding(mesh_aot, P("model", None))),
+                SD((B, 4096), jnp.bfloat16, sharding=NamedSharding(mesh_aot, P("model", None))),
+                SD((4096, H // 2), jnp.float8_e4m3fn, sharding=NamedSharding(mesh_aot, P())),
+                SD((H // 2,), jnp.float32, sharding=NamedSharding(mesh_aot, P())),
+                SD((H,), jnp.float32, sharding=NamedSharding(mesh_aot, P())),
+                SD((H,), jnp.float32, sharding=NamedSharding(mesh_aot, P())),
+                SD((H,), jnp.float32, sharding=NamedSharding(mesh_aot, P())),
+                SD((H,), jnp.float32, sharding=NamedSharding(mesh_aot, P())),
+                SD((H, tp * qkv_c), jnp.float8_e4m3fn, sharding=NamedSharding(mesh_aot, P(None, "model"))),
+                SD((tp * qkv_c,), jnp.float32, sharding=NamedSharding(mesh_aot, P("model"))),
+                SD((H, tp * gate_c), jnp.float8_e4m3fn, sharding=NamedSharding(mesh_aot, P(None, "model"))),
+                SD((tp * gate_c,), jnp.float32, sharding=NamedSharding(mesh_aot, P("model"))),
+                SD((B, 2, 128), jnp.float32, sharding=NamedSharding(mesh_aot, P())),
+            )
+            im_b2 = {}
+            for cmp in (False, True):
+                comp = jax.jit(jax.shard_map(
+                    lambda *a, _c=cmp: w8.moe_to_attn_chip_sharded_bridge_jax(
+                        *a, world_size=tp, sharded_moe_in=True, fuse_qkv_epi=True, compact_imem=_c,
+                    ),
+                    mesh=mesh_aot,
+                    in_specs=(
+                        P("model", None), P("model", None), P(), P(),
+                        P(), P(), P(), P(), P(None, "model"), P("model"), P(None, "model"), P("model"), P(),
+                    ),
+                    out_specs=(P("model", None), P(None, None, "model", None, None), P(None, "model", None, None), P(None, "model")),
+                    check_vma=False,
+                )).trace(*b2_specs).lower(lowering_platforms=("tpu",)).compile()
+                assert "tpu_custom_call" in comp.as_text()
+                im_b2[cmp] = int(getattr(comp.memory_analysis(), "generated_code_size_in_bytes", -1))
+            assert 0 < im_b2[True] < im_b2[False], f"B2 tp={tp} imem did not shrink: {im_b2}"

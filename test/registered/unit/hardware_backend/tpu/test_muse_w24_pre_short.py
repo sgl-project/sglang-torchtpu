@@ -3105,6 +3105,575 @@ class TestMuseW24PreShort(unittest.TestCase):
                 self.assertEqual(int(jnp.sum(kv0.view(jnp.uint8) != kv1.view(jnp.uint8))), 0)
                 self.assertEqual(float(jnp.max(jnp.abs(g0.astype(jnp.float32) - g1.astype(jnp.float32)))), 0.0)
 
+    def test_w25_l61_kv_only_and_qg_128_interpret_and_aot(self):
+        """Verify pre-short-w25 L61 KV-only + QG-128 TPU7x AOT & race-free 0-ULP Interpret parity."""
+        import jax
+        import jax.numpy as jnp
+        from jax import lax
+        from jax.experimental import pallas as pl
+        from jax.experimental import topologies
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        import numpy as np
+
+        from sglang_tpu.muse_prefill_kernels.attn_kernels import kernel_a1
+
+        # 1. TPU7x AOT IMEM + VMEM check across TP=8 and TP=16 (ck=4096, 8192, RoPE & NoPE).
+        for topo_name, tp_deg, h_q, h_kv in (
+            ("tpu7x=2x2x1", 8, 16, 2),
+            ("tpu7x=2x2x2", 16, 8, 1),
+        ):
+            q_size, kv_cols = h_q * 64, 2 * h_kv * 64
+            qkv_cols = q_size + kv_cols
+            topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+            mesh_t = Mesh(np.array(topo.devices).reshape(tp_deg), ("model",))
+            sh_t = NamedSharding(mesh_t, P("model"))
+            for ck_val in (4096, 8192):
+                for has_rope in (True, False):
+                    with (
+                        self.subTest(aot_tp=tp_deg, ck=ck_val, has_rope=has_rope),
+                        mock.patch(
+                            "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                            return_value="TPU v7",
+                        ),
+                        tpu_info_for_cpu_export(),
+                    ):
+                        def _aot_kv(x, wq, wqs, cs, sn, peers, _hr=has_rope):
+                            kv_3d = kernel_a1.pallas_a1_l61_kv_only(
+                                x[0], wq[0], wqs[0],
+                                cs[0] if _hr else None, sn[0] if _hr else None,
+                                h_q_local=h_q, h_kv_local=h_kv,
+                                has_rope=_hr, peers_1d=peers[0], tp_axis="model",
+                            )
+                            c_tok = tp_deg * ck_val
+                            kv_p = kernel_a1.pallas_pack_ulysses_kv_for_rpa(
+                                kv_3d.reshape(c_tok, kv_cols), h_kv_local=h_kv, tm=512
+                            )
+                            return kv_p[None]
+
+                        comp_kv = jax.jit(
+                            jax.shard_map(
+                                _aot_kv, mesh=mesh_t, in_specs=(P("model"),) * 6,
+                                out_specs=P("model"), check_vma=False,
+                            )
+                        ).trace(
+                            jax.ShapeDtypeStruct((tp_deg, ck_val, 8192), jnp.float8_e4m3fn, sharding=sh_t),
+                            jax.ShapeDtypeStruct((tp_deg, tp_deg, 8192, qkv_cols), jnp.float8_e4m3fn, sharding=sh_t),
+                            jax.ShapeDtypeStruct((tp_deg, tp_deg, 1, qkv_cols), jnp.float32, sharding=sh_t),
+                            jax.ShapeDtypeStruct((tp_deg, ck_val, 128), jnp.float32, sharding=sh_t),
+                            jax.ShapeDtypeStruct((tp_deg, ck_val, 128), jnp.float32, sharding=sh_t),
+                            jax.ShapeDtypeStruct((tp_deg, tp_deg), jnp.int32, sharding=sh_t),
+                        ).lower(lowering_platforms=("tpu",)).compile()
+                        self.assertLess(comp_kv.memory_analysis().generated_code_size_in_bytes, 900_000)
+
+                        if ck_val == 4096:
+                            def _aot_qg(x, wq, wqs, wg, wgs, cs, sn, _hr=has_rope):
+                                q5, g2 = kernel_a1.pallas_a1_l61_qg_128(
+                                    x[0], wq[0], wqs[0], wg[0], wgs[0],
+                                    cs[0] if _hr else None, sn[0] if _hr else None,
+                                    h_q_local=h_q, h_kv_local=h_kv, has_rope=_hr,
+                                    sub_n_q=256 if h_kv == 1 else 512,
+                                )
+                                return q5[None], g2[None]
+
+                            comp_qg = jax.jit(
+                                jax.shard_map(
+                                    _aot_qg, mesh=mesh_t, in_specs=(P("model"),) * 7,
+                                    out_specs=(P("model"),) * 2, check_vma=False,
+                                )
+                            ).trace(
+                                jax.ShapeDtypeStruct((tp_deg, 128, 8192), jnp.float8_e4m3fn, sharding=sh_t),
+                                jax.ShapeDtypeStruct((tp_deg, 8192, q_size), jnp.float8_e4m3fn, sharding=sh_t),
+                                jax.ShapeDtypeStruct((tp_deg, 1, q_size), jnp.float32, sharding=sh_t),
+                                jax.ShapeDtypeStruct((tp_deg, 8192, q_size), jnp.float8_e4m3fn, sharding=sh_t),
+                                jax.ShapeDtypeStruct((tp_deg, 1, q_size), jnp.float32, sharding=sh_t),
+                                jax.ShapeDtypeStruct((tp_deg, 128, 128), jnp.float32, sharding=sh_t),
+                                jax.ShapeDtypeStruct((tp_deg, 128, 128), jnp.float32, sharding=sh_t),
+                            ).lower(lowering_platforms=("tpu",)).compile()
+                            self.assertLess(comp_qg.memory_analysis().generated_code_size_in_bytes, 600_000)
+
+        # 2. Race-free Interpret 0-ULP parity vs full A1 + pack across h_kv=2 (tp=8) & h_kv=1 (tp=4).
+        devs = jax.devices("cpu")
+        self.assertGreaterEqual(len(devs), 8)
+        interp = pltpu.InterpretParams(
+            dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan"
+        )
+        orig_pc = pl.pallas_call
+
+        def _interp_dma(*args, **kwargs):
+            kwargs.setdefault("interpret", interp)
+            return orig_pc(*args, **kwargs)
+
+        def _interp_true(*args, **kwargs):
+            kwargs.setdefault("interpret", True)
+            return orig_pc(*args, **kwargs)
+
+        for tp_deg, h_q, h_kv in ((8, 16, 2), (4, 8, 1)):
+            mesh_cpu = Mesh(np.array(devs[:tp_deg]), ("model",))
+            q_size, kv_cols = h_q * 64, 2 * h_kv * 64
+            qkv_cols, n_dim = q_size + kv_cols, tp_deg * q_size
+            c_k = 512 if h_kv == 2 else 128
+            dim_k = 128
+            in_sp = (
+                P("model", None), P(None, None, None), P(None, None, None),
+                P(None, None), P(None, None), P("model", None), P("model", None),
+            )
+            out_sp_ref = (P("model", None, None), P("model", None, None), P("model", None))
+            for has_rope in (True, False):
+                with self.subTest(interp_tp=tp_deg, has_rope=has_rope):
+                    key = jax.random.PRNGKey(2500 + tp_deg * 10 + (1 if has_rope else 0))
+                    k1, k2, k3, k4 = jax.random.split(key, 4)
+                    x = (jax.random.normal(k1, (tp_deg * c_k, dim_k), jnp.float32) * 0.4).astype(jnp.float8_e4m3fn)
+                    wq = (jax.random.normal(k2, (tp_deg, dim_k, qkv_cols), jnp.float32) * 0.1).astype(jnp.float8_e4m3fn)
+                    wqs = jnp.ones((tp_deg, 1, qkv_cols), jnp.float32) * 0.05
+                    wg = (jax.random.normal(k3, (dim_k, n_dim), jnp.float32) * 0.1).astype(jnp.float8_e4m3fn)
+                    wgs = jnp.ones((1, n_dim), jnp.float32) * 0.05
+                    ang = jax.random.uniform(k4, (tp_deg * c_k, 128), jnp.float32) * 3.14
+                    cs = jnp.cos(ang) if has_rope else jnp.ones((tp_deg * c_k, 128), jnp.float32)
+                    sn = jnp.sin(ang) if has_rope else jnp.zeros((tp_deg * c_k, 128), jnp.float32)
+                    idx_128 = jnp.arange(128, dtype=jnp.int32) * tp_deg % (tp_deg * c_k)
+
+                    def _ref(x_, wq_, wqs_, wg_, wgs_, cs_, sn_, _hr=has_rope):
+                        return kernel_a1.pallas_a1_ulysses_qkv_gate_async_a2a(
+                            x_, wq_, wqs_, wg_, wgs_, cs_ if _hr else None, sn_ if _hr else None,
+                            h_q_local=h_q, h_kv_local=h_kv, q_out_dtype=jnp.bfloat16,
+                            has_rope=_hr, tp_axis="model",
+                        )
+
+                    def _cand_kv(x_, wq_, wqs_, cs_, sn_, _hr=has_rope):
+                        return kernel_a1.pallas_a1_l61_kv_only(
+                            x_, wq_, wqs_, cs_ if _hr else None, sn_ if _hr else None,
+                            h_q_local=h_q, h_kv_local=h_kv, has_rope=_hr, tp_axis="model",
+                        )
+
+                    try:
+                        pl.pallas_call = _interp_dma
+                        q0, kv0, g0 = jax.shard_map(_ref, mesh=mesh_cpu, in_specs=in_sp, out_specs=out_sp_ref, check_vma=False)(x, wq, wqs, wg, wgs, cs, sn)
+                        kv1 = jax.shard_map(
+                            _cand_kv, mesh=mesh_cpu,
+                            in_specs=(P("model", None), P(None, None, None), P(None, None, None), P("model", None), P("model", None)),
+                            out_specs=P("model", None, None), check_vma=False,
+                        )(x, wq, wqs, cs, sn)
+                    finally:
+                        pl.pallas_call = orig_pc
+                    self.assertEqual(int(jnp.sum(kv0.view(jnp.uint8) != kv1.view(jnp.uint8))), 0)
+
+                    # Single-device bitcast pack & QG-128 parity (avoiding shard_map BitcastTransform).
+                    with jax.default_device(devs[0]):
+                        c_tok = tp_deg * c_k
+                        x_128 = jax.device_put(x[idx_128], devs[0])
+                        cs_128 = jax.device_put(cs[idx_128], devs[0]) if has_rope else None
+                        sn_128 = jax.device_put(sn[idx_128], devs[0]) if has_rope else None
+                        try:
+                            pl.pallas_call = _interp_true
+                            q0_by_r = q0.reshape(tp_deg, tp_deg, c_k, q_size)
+                            kv0_by_r = kv0.reshape(tp_deg, tp_deg, c_k, kv_cols)
+                            for r in range(min(2, tp_deg)):
+                                q3_r = jax.device_put(q0_by_r[r].reshape(c_tok, q_size), devs[0])
+                                kv3_r = jax.device_put(kv0_by_r[r].reshape(c_tok, kv_cols), devs[0])
+                                q5_ref, kv4_ref = kernel_a1.pallas_pack_ulysses_qkv_for_rpa(
+                                    q3_r, kv3_r, h_q_local=h_q, h_kv_local=h_kv, tm=512,
+                                )
+                                kv4_cand = kernel_a1.pallas_pack_ulysses_kv_for_rpa(
+                                    kv3_r, h_kv_local=h_kv, tm=512,
+                                )
+                                self.assertEqual(int(jnp.sum(kv4_ref.view(jnp.uint8) != kv4_cand.view(jnp.uint8))), 0)
+                                wq_r = jax.device_put(wq[r, :, :q_size], devs[0])
+                                wqs_r = jax.device_put(wqs[r, :, :q_size], devs[0])
+                                wg_r = jax.device_put(wg[:, r * q_size : (r + 1) * q_size], devs[0])
+                                wgs_r = jax.device_put(wgs[:, r * q_size : (r + 1) * q_size], devs[0])
+                                q5_128, g2_128 = kernel_a1.pallas_a1_l61_qg_128(
+                                    x_128, wq_r, wqs_r, wg_r, wgs_r, cs_128, sn_128,
+                                    h_q_local=h_q, h_kv_local=h_kv, has_rope=has_rope,
+                                    sub_n_q=256 if h_kv == 1 else 512,
+                                )
+                                self.assertEqual(
+                                    int(jnp.sum(q5_ref[:, idx_128].view(jnp.uint16) != q5_128.view(jnp.uint16))),
+                                    0,
+                                )
+                                g_ref_r = np.asarray(g0[idx_128, r * q_size : (r + 1) * q_size], dtype=np.float32)
+                                self.assertEqual(
+                                    float(np.max(np.abs(g_ref_r - np.asarray(g2_128, dtype=np.float32)))),
+                                    0.0,
+                                )
+                        finally:
+                            pl.pallas_call = orig_pc
+
+    def test_w25_l61_pruned_v10_sp_routing_and_parity(self):
+        """Verify integration._l61_pruned_ulysses_v10_attn_inputs routing & fallback."""
+        import types
+        import torch
+        from sglang_tpu.muse_prefill_kernels import integration
+
+        _TP, _CK, _H, _QLOC = 8, 128, 128, 1024
+        full_kv = torch.arange(_TP * _CK * 4 * 128, dtype=torch.uint8).reshape(_TP * _CK, 1, 4, 128)
+        full_q = torch.randn((1, _TP * _CK, _QLOC // 128, 2, 128), dtype=torch.bfloat16)
+        full_gate = torch.randn((_CK, _TP * _QLOC), dtype=torch.bfloat16)
+
+        calls = {"kv": 0, "qg": 0, "kv_nope": 0, "qg_nope": 0, "full": 0}
+
+        def _fake_kv(x, wq, wqs, cs, sn, nope=False):
+            calls["kv_nope" if nope else "kv"] += 1
+            return full_kv
+
+        def _fake_qg(x128, wq, wqs, wg, wgs, cs128, sn128, nope=False):
+            calls["qg_nope" if nope else "qg"] += 1
+            return full_q[:, :128], full_gate[:128, :_QLOC]
+
+        def _fake_full(x, wq, wqs, wg, wgs, cs, sn):
+            calls["full"] += 1
+            return full_q, full_kv, full_gate
+
+        be_fake = types.SimpleNamespace(write_kv_only=lambda *a, **kw: None)
+        dummy = types.SimpleNamespace(
+            tp_size=_TP,
+            tp_rank=2,
+            ops=types.SimpleNamespace(
+                a1_ulysses_l61_kv_only=lambda *a: _fake_kv(*a, nope=False),
+                a1_ulysses_l61_kv_only_nope=lambda *a: _fake_kv(*a, nope=True),
+                a1_ulysses_l61_qg_128=lambda *a: _fake_qg(*a, nope=False),
+                a1_ulysses_l61_qg_128_nope=lambda *a: _fake_qg(*a, nope=True),
+                a1_ulysses_full=_fake_full,
+                a1_ulysses_full_nope=_fake_full,
+                sum_stream=lambda x: x,
+            ),
+            _prepare_ulysses_chunks=integration.MusePrefillKernels._prepare_ulysses_chunks.__get__(
+                types.SimpleNamespace()
+            ),
+            _can_use_a1_ulysses_full_chunks=lambda eff_chunks, trap_ctx: True,
+        )
+        dummy._prepare_ulysses_chunks = integration.MusePrefillKernels._prepare_ulysses_chunks.__get__(dummy)
+        dummy._l61_pruned_ulysses_v10_attn_inputs = integration.MusePrefillKernels._l61_pruned_ulysses_v10_attn_inputs.__get__(dummy)
+
+        lw = types.SimpleNamespace(
+            wqkvg=torch.ones((_TP, _H, _QLOC + 256), dtype=torch.float8_e4m3fn),
+            wqkvg_scale_3d=torch.ones((_TP, 1, _QLOC + 256)),
+            w_gate=(torch.randn((_H, _TP * _QLOC)) * 0.1).to(torch.float8_e4m3fn),
+            w_gate_scale_2d=torch.ones((1, _TP * _QLOC)),
+        )
+        x_in = torch.ones((_CK, _H), dtype=torch.bfloat16)
+        rope_own = (torch.ones((_CK, 128)), torch.zeros((_CK, 128)))
+        rope_full = (torch.ones((_TP * _CK, 128)), torch.zeros((_TP * _CK, 128)))
+        idx_128 = torch.zeros((128,), dtype=torch.long)
+        eff_idx = torch.tensor([2 * _CK + 5, 0], dtype=torch.long)
+        idx_128[:2] = eff_idx
+        active = torch.tensor([True, False])
+        rope_attn = types.SimpleNamespace(attn="m", rotary_emb=object())
+        nope_attn = types.SimpleNamespace(attn="m", rotary_emb=None)
+
+        qp, gp, kvp = dummy._l61_pruned_ulysses_v10_attn_inputs(
+            weights=lw, attn_in=x_in, rope=rope_own, chunks=None, rope_chunks=None,
+            chunk_metas=None, forward_batch=None, attn=rope_attn, be=be_fake,
+            idx_128=idx_128, eff_idx=eff_idx, active=active, bs=2, q_size=_QLOC,
+            t_shard=_CK, inv_cm_perm=None,
+        )
+        self.assertEqual(calls["kv"], 1)
+        self.assertEqual(calls["qg"], 1)
+        self.assertEqual(calls["full"], 0)
+        self.assertEqual(qp.shape, (1, 128, _QLOC // 128, 2, 128))
+        self.assertEqual(gp.shape, (128, _QLOC))
+        self.assertEqual(kvp.shape, (128, 1, 4, 128))
+        self.assertEqual(float(gp[1:].abs().max()), 0.0)
+
+        dummy._l61_pruned_ulysses_v10_attn_inputs(
+            weights=lw, attn_in=x_in, rope=rope_full, chunks=None, rope_chunks=None,
+            chunk_metas=None, forward_batch=None, attn=nope_attn, be=be_fake,
+            idx_128=idx_128, eff_idx=eff_idx, active=active, bs=2, q_size=_QLOC,
+            t_shard=_CK, inv_cm_perm=None,
+        )
+        self.assertEqual(calls["kv_nope"], 1)
+        self.assertEqual(calls["qg_nope"], 1)
+
+        # Fallback when inv_cm_perm is provided or pad_bs > 128 -> stock cand72 fallback.
+        dummy_stock = types.SimpleNamespace(
+            tp_size=dummy.tp_size,
+            tp_rank=dummy.tp_rank,
+            ops=types.SimpleNamespace(
+                a1_ulysses_l61_kv_only=None,
+                a1_ulysses_l61_kv_only_nope=None,
+                a1_ulysses_l61_qg_128=None,
+                a1_ulysses_l61_qg_128_nope=None,
+                a1_ulysses_full=_fake_full,
+                a1_ulysses_full_nope=_fake_full,
+                sum_stream=lambda x: x,
+            ),
+            _prepare_ulysses_chunks=dummy._prepare_ulysses_chunks,
+            _can_use_a1_ulysses_full_chunks=dummy._can_use_a1_ulysses_full_chunks,
+        )
+        dummy_stock._l61_pruned_ulysses_v10_attn_inputs = (
+            integration.MusePrefillKernels._l61_pruned_ulysses_v10_attn_inputs.__get__(
+                dummy_stock
+            )
+        )
+
+        # 1) bs = 160 (128 < bs <= 256, pad_bs = 256) must take the 256-row fallback.
+        bs_160 = 160
+        eff_160 = torch.tensor([(i * 5) % (_TP * _CK) for i in range(bs_160)], dtype=torch.long)
+        idx_256 = torch.nn.functional.pad(eff_160, (0, 256 - bs_160))
+        active_160 = torch.tensor([i < 150 for i in range(bs_160)], dtype=torch.bool)
+        calls_before = dict(calls)
+        qp_256, gp_256, kvp_256 = dummy._l61_pruned_ulysses_v10_attn_inputs(
+            weights=lw, attn_in=x_in, rope=rope_own, chunks=None, rope_chunks=None,
+            chunk_metas=None, forward_batch=None, attn=rope_attn, be=be_fake,
+            idx_128=idx_256, eff_idx=eff_160, active=active_160, bs=bs_160,
+            q_size=_QLOC, t_shard=_CK, inv_cm_perm=None, pad_bs=256,
+        )
+        self.assertEqual(calls["kv"], calls_before["kv"])
+        self.assertEqual(calls["qg"], calls_before["qg"])
+        self.assertEqual(calls["full"], calls_before["full"] + 1)
+        qp_ref_256, gp_ref_256, kvp_ref_256 = dummy_stock._l61_pruned_ulysses_v10_attn_inputs(
+            weights=lw, attn_in=x_in, rope=rope_own, chunks=None, rope_chunks=None,
+            chunk_metas=None, forward_batch=None, attn=rope_attn, be=be_fake,
+            idx_128=idx_256, eff_idx=eff_160, active=active_160, bs=bs_160,
+            q_size=_QLOC, t_shard=_CK, inv_cm_perm=None, pad_bs=256,
+        )
+        self.assertEqual(qp_256.shape, (1, 256, _QLOC // 128, 2, 128))
+        self.assertEqual(gp_256.shape, (256, _QLOC))
+        self.assertEqual(kvp_256.shape, (256, 1, 4, 128))
+        self.assertTrue(torch.equal(qp_256, qp_ref_256))
+        self.assertTrue(torch.equal(gp_256, gp_ref_256))
+        self.assertTrue(torch.equal(kvp_256.view(torch.uint8), kvp_ref_256.view(torch.uint8)))
+
+        # 2) Multi-chunk CCS=1 (chunks=(128, 256, 128), inv_cm_perm != None) exact 8-rank parity.
+        from sglang_tpu.muse_prefill_kernels.causal_chunk_stream import to_chunk_major_perm
+
+        ccs_chunks = (128, 256, 128)
+        t_sh_ccs = sum(ccs_chunks)
+        t_tot_ccs = _TP * t_sh_ccs
+        perm_cm = torch.tensor(to_chunk_major_perm(_TP, ccs_chunks), dtype=torch.long)
+        inv_cm = torch.empty_like(perm_cm)
+        inv_cm[perm_cm] = torch.arange(t_tot_ccs, dtype=torch.long)
+        x_global = torch.randn((t_tot_ccs, _H), dtype=torch.bfloat16)
+        cos_global = torch.randn((t_tot_ccs, 128), dtype=torch.float32)
+        sin_global = torch.randn((t_tot_ccs, 128), dtype=torch.float32)
+        kv_global = torch.arange(t_tot_ccs * 4 * 128, dtype=torch.uint8).reshape(t_tot_ccs, 1, 4, 128)
+
+        x_cm_all = x_global.index_select(0, perm_cm).reshape(_TP, t_sh_ccs, _H)
+        chunk_offs = []
+        c_cursor = 0
+        for c_k in ccs_chunks:
+            chunk_offs.append((c_cursor, c_cursor + _TP * c_k))
+            c_cursor += _TP * c_k
+
+        cos_own_all = cos_global.index_select(0, perm_cm).reshape(_TP, t_sh_ccs, 128)
+        sin_own_all = sin_global.index_select(0, perm_cm).reshape(_TP, t_sh_ccs, 128)
+
+        bs_ccs = 10
+        eff_ccs = torch.tensor([0, 128, 260, 1500, 2200, 3071, 3500, 4095, 0, 0], dtype=torch.long)
+        active_ccs = torch.tensor([True] * 8 + [False, False], dtype=torch.bool)
+        idx_ccs_128 = torch.nn.functional.pad(eff_ccs, (0, 128 - bs_ccs))
+
+        def _build_args(r, rope_own_flag):
+            x_r = x_cm_all[r]
+            x_parts = []
+            r_off = 0
+            for c_k in ccs_chunks:
+                x_parts.append(x_r[r_off : r_off + c_k])
+                r_off += c_k
+            if rope_own_flag:
+                rp_parts = []
+                r_off = 0
+                for c_k in ccs_chunks:
+                    rp_parts.append((cos_own_all[r, r_off : r_off + c_k], sin_own_all[r, r_off : r_off + c_k]))
+                    r_off += c_k
+            else:
+                rp_parts = [(cos_global[s0:s1], sin_global[s0:s1]) for s0, s1 in chunk_offs]
+            return x_r, x_parts, rp_parts
+
+        for rope_own_flag, is_nope_flag in ((True, False), (False, False), (True, True)):
+            attn_obj = nope_attn if is_nope_flag else rope_attn
+            per_rank = [_build_args(r, rope_own_flag) for r in range(_TP)]
+
+            def _run_ccs(rank_id, use_fast):
+                x_r, x_parts, rp_parts = per_rank[rank_id]
+                cm_128 = torch.nn.functional.pad(inv_cm.index_select(0, eff_ccs), (0, 128 - bs_ccs))
+                act_128 = torch.nn.functional.pad(active_ccs, (0, 128 - bs_ccs))
+
+                def _row_gate(x_rows, c_rows):
+                    base = x_rows[:, :1].repeat(1, _TP * _QLOC)
+                    if not is_nope_flag:
+                        base = base + c_rows[:, :1].to(torch.bfloat16)
+                    return base
+
+                def _sum_stream_sim(local_tensor):
+                    if local_tensor.shape[0] == bs_ccs:
+                        acc = torch.zeros_like(local_tensor)
+                        cm_bs = inv_cm.index_select(0, eff_ccs)
+                        for rr in range(_TP):
+                            xr_rr, _, _ = per_rank[rr]
+                            t_st = rr * t_sh_ccs
+                            in_r = (cm_bs >= t_st) & (cm_bs < t_st + t_sh_ccs) & active_ccs
+                            loc_i = (cm_bs - t_st).clamp(0, t_sh_ccs - 1)
+                            g_rr = _row_gate(xr_rr, cos_own_all[rr])
+                            acc = acc + torch.where(in_r.unsqueeze(1), g_rr.index_select(0, loc_i), 0.0)
+                        return acc
+                    acc = torch.zeros_like(local_tensor)
+                    r_lo, r_hi = rank_id * t_sh_ccs, (rank_id + 1) * t_sh_ccs
+                    in_self = (cm_128 >= r_lo) & (cm_128 < r_hi) & act_128
+                    loc_self = (cm_128 - r_lo).clamp(0, t_sh_ccs - 1)
+                    is_x = local_tensor.dtype == torch.bfloat16
+                    is_cos = (not is_x) and torch.equal(
+                        local_tensor,
+                        torch.where(in_self.unsqueeze(1), cos_own_all[rank_id].index_select(0, loc_self), cos_own_all[rank_id].new_zeros(())),
+                    )
+                    for rr in range(_TP):
+                        xr_rr, _, _ = per_rank[rr]
+                        t_st = rr * t_sh_ccs
+                        in_r = (cm_128 >= t_st) & (cm_128 < t_st + t_sh_ccs) & act_128
+                        loc_i = (cm_128 - t_st).clamp(0, t_sh_ccs - 1)
+                        src = xr_rr if is_x else (cos_own_all[rr] if is_cos else sin_own_all[rr])
+                        acc = acc + torch.where(in_r.unsqueeze(1), src.index_select(0, loc_i), src.new_zeros(()))
+                    return acc
+
+                def _kv_fn(xs, wq, wqs, cs, sn):
+                    calls["kv_nope" if is_nope_flag else "kv"] += 1
+                    k = next(i for i, xp in enumerate(x_parts) if torch.equal(xs, xp))
+                    s0, s1 = chunk_offs[k]
+                    return kv_global[s0:s1]
+
+                def _full_fn(xs, wq, wqs, wg, wgs, cs, sn):
+                    calls["full"] += 1
+                    k = next(i for i, xp in enumerate(x_parts) if torch.equal(xs, xp))
+                    s0, s1 = chunk_offs[k]
+                    c_k = ccs_chunks[k]
+                    c_off_r = sum(ccs_chunks[:k])
+                    g_k = _row_gate(xs, cos_own_all[rank_id, c_off_r : c_off_r + c_k])
+                    q_k = x_global[s0:s1, :128].reshape(1, _TP * c_k, 1, 1, 128).repeat(1, 1, _QLOC // 128, 2, 128)
+                    return q_k, kv_global[s0:s1], g_k
+
+                def _qg_fn(x128, wq, wqs, wg, wgs, cs128, sn128):
+                    calls["qg_nope" if is_nope_flag else "qg"] += 1
+                    self.assertTrue(torch.equal(x128[:8], x_global[eff_ccs[:8]]))
+                    if not is_nope_flag:
+                        self.assertTrue(torch.equal(cs128[:8], cos_global[eff_ccs[:8]]))
+                        self.assertTrue(torch.equal(sn128[:8], sin_global[eff_ccs[:8]]))
+                    q_128 = x128[:, :128].reshape(1, 128, 1, 1, 128).repeat(1, 1, _QLOC // 128, 2, 128)
+                    g_128 = _row_gate(x128, cs128)[:, rank_id * _QLOC : (rank_id + 1) * _QLOC]
+                    return q_128, g_128
+
+                be_rec = []
+                be_obj = types.SimpleNamespace(
+                    write_kv_only=lambda kv, *a, **kw: be_rec.append(kv.view(torch.uint8).clone())
+                )
+                pk = types.SimpleNamespace(
+                    tp_size=_TP,
+                    tp_rank=rank_id,
+                    ops=types.SimpleNamespace(
+                        a1_ulysses_l61_kv_only=_kv_fn if use_fast else None,
+                        a1_ulysses_l61_kv_only_nope=_kv_fn if use_fast else None,
+                        a1_ulysses_l61_qg_128=_qg_fn if use_fast else None,
+                        a1_ulysses_l61_qg_128_nope=_qg_fn if use_fast else None,
+                        a1_ulysses_full=_full_fn,
+                        a1_ulysses_full_nope=_full_fn,
+                        sum_stream=_sum_stream_sim,
+                    ),
+                    _can_use_a1_ulysses_full_chunks=lambda ec, tc: True,
+                )
+                pk._prepare_ulysses_chunks = integration.MusePrefillKernels._prepare_ulysses_chunks.__get__(pk)
+                pk._l61_pruned_ulysses_v10_attn_inputs = integration.MusePrefillKernels._l61_pruned_ulysses_v10_attn_inputs.__get__(pk)
+                res = pk._l61_pruned_ulysses_v10_attn_inputs(
+                    weights=lw,
+                    attn_in=x_r,
+                    rope=(cos_global, sin_global),
+                    chunks=ccs_chunks,
+                    rope_chunks=tuple(rp_parts),
+                    chunk_metas=("m0", "m1", "m2"),
+                    forward_batch=None,
+                    attn=attn_obj,
+                    be=be_obj,
+                    idx_128=idx_ccs_128,
+                    eff_idx=eff_ccs,
+                    active=active_ccs,
+                    bs=bs_ccs,
+                    q_size=_QLOC,
+                    t_shard=t_sh_ccs,
+                    inv_cm_perm=inv_cm,
+                    pad_bs=128,
+                )
+                return res, be_rec
+
+            cb = dict(calls)
+            (qp_f, gp_f, kvp_f), be_f = _run_ccs(rank_id=2, use_fast=True)
+            self.assertEqual(calls["full"], cb["full"])
+            self.assertEqual(len(be_f), 3)
+            (qp_s, gp_s, kvp_s), be_s = _run_ccs(rank_id=2, use_fast=False)
+            self.assertEqual(len(be_s), 3)
+            for kf, ks in zip(be_f, be_s):
+                self.assertTrue(torch.equal(kf, ks))
+            self.assertTrue(torch.equal(qp_f[:, :8], qp_s[:, :8]))
+            self.assertTrue(torch.equal(gp_f, gp_s))
+            self.assertTrue(torch.equal(kvp_f.view(torch.uint8)[:8], kvp_s.view(torch.uint8)[:8]))
+            self.assertEqual(float(gp_f[8:].abs().max()), 0.0)
+
+        # 3) Real integration._ops.__wrapped__ CPU StableHLO lowering for L61 ops (shard_map in_specs check).
+        import jax
+        from jax.experimental import topologies
+        from jax.sharding import Mesh
+        import numpy as np
+        from unittest import mock
+        from sglang_tpu import pallas_jax_op
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        captured_exports = {}
+
+        def _capture_export(name, fn, *, mesh=None, input_partition_specs=None, output_partition_specs=None, donate_argnums=None):
+            captured_exports[name] = (fn, mesh, tuple(input_partition_specs or ()), tuple(output_partition_specs or ()))
+            return name
+
+        topo16 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+        mesh16 = Mesh(np.array(topo16.devices).reshape(16), ("model",))
+        with (
+            mock.patch("sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh", return_value=mesh16),
+            mock.patch.object(pallas_jax_op, "cpu_export_jax_op", side_effect=_capture_export),
+        ):
+            ops_l61 = integration._ops.__wrapped__(
+                8, 1, "v10_sp", "v16", False, 1e-6,
+                a1_rpa_layout=True, causal_chunk_stream=True, l61_prune=True,
+            )
+        self.assertIsNotNone(ops_l61.a1_ulysses_l61_kv_only)
+        self.assertIsNotNone(ops_l61.a1_ulysses_l61_qg_128)
+        for op_key in (
+            ops_l61.a1_ulysses_l61_kv_only,
+            ops_l61.a1_ulysses_l61_kv_only_nope,
+            ops_l61.a1_ulysses_l61_qg_128,
+            ops_l61.a1_ulysses_l61_qg_128_nope,
+        ):
+            fn, mesh, in_sp, out_sp = captured_exports[op_key]
+            is_qg = "qg128" in op_key
+            n_row = 128 if is_qg else 512
+            t_args = [
+                torch.empty((n_row, 8192), dtype=torch.bfloat16),
+                torch.empty((16, 8192, 640), dtype=torch.float8_e4m3fn),
+                torch.empty((16, 1, 640), dtype=torch.float32),
+            ]
+            if is_qg:
+                t_args.extend([
+                    torch.empty((8192, 8192), dtype=torch.float8_e4m3fn),
+                    torch.empty((1, 8192), dtype=torch.float32),
+                ])
+            t_args.extend([
+                torch.empty((n_row, 128), dtype=torch.float32),
+                torch.empty((n_row, 128), dtype=torch.float32),
+            ])
+            j_args = pallas_jax_op._jax_placeholders(t_args, mesh=mesh, partition_specs=in_sp)
+            with tpu_info_for_cpu_export(), jax._src.config.export_ignore_forward_compatibility(True):
+                jitted = jax.jit(
+                    fn,
+                    out_shardings=(
+                        jax.sharding.NamedSharding(mesh, out_sp[0])
+                        if len(out_sp) == 1
+                        else tuple(jax.sharding.NamedSharding(mesh, s) for s in out_sp)
+                    ),
+                )
+                lowered = jitted.lower(*j_args)
+                out_avals = jax.eval_shape(fn, *j_args)
+            self.assertIn("stablehlo", str(lowered.compiler_ir("stablehlo"))[:200])
+            if is_qg:
+                self.assertEqual(tuple(out_avals[0].shape), (16, 128, 4, 2, 128))
+                self.assertEqual(tuple(out_avals[1].shape), (16 * 128, 512))
+            else:
+                self.assertEqual(tuple(out_avals.shape), (16 * 16 * 512, 1, 4, 128))
+
 
 if __name__ == "__main__":
     unittest.main()
