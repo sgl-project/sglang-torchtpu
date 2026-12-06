@@ -856,9 +856,12 @@ class TestMegakernelRefusals(CustomTestCase):
         with _support():
             self.assertIsNone(hook.unsupported_reason(self.model, hook.Options()))
         # Heads Ulysses cannot split run padded (2 heads here: 4 at Ulysses
-        # 4), up to the kernel's 64.
+        # 4), up to the kernel's 64: padded to the limit they pass (H3's 56
+        # pad to 64 at Ulysses 16), past it they do not.
         with _support(ulysses=(4, 0), world=(4, 0)):
             self.assertIsNone(hook.unsupported_reason(self.model, hook.Options()))
+            with patch.object(hook, "MAX_HEADS", 4):
+                self.assertIsNone(hook.unsupported_reason(self.model, hook.Options()))
             with patch.object(hook, "MAX_HEADS", 2):
                 self.assertIn(
                     "2 heads pad to 4 at Ulysses 4, over the kernel's 2",
