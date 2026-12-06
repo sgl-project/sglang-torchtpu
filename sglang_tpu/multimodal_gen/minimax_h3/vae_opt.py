@@ -340,9 +340,10 @@ def _hold_fused_operands(vae, z) -> bool:
     to_qkv's, w1's and w2's weights are held as their exact bf16 hi and lo
     [2, n, k] instead (4 bytes a weight more) where a decode stage has left
     room under its peak (:func:`note_stage_room`; before one has, room beside
-    the decoder call the batched decode plans) and always off device, else split in each block program (one
-    block's copies at a time) where free memory takes that, or in the kernels:
-    the same output. to_qkv's bias is [8, heads * 64] (rows q, k, v, 0...).
+    the decoder call the batched decode plans) and always off device, else
+    split in each block program (one block's copies at a time) where free
+    memory takes that, or in the kernels: the same output. to_qkv's bias is
+    [8, heads * 64] (rows q, k, v, 0...).
     False if a bias is missing or an int16 copy of a non-fp16 weight does not
     fit."""
     from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
