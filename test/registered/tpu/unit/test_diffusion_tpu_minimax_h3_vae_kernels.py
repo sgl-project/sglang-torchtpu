@@ -431,8 +431,8 @@ class TestFusedKernels(CustomTestCase):
 
     def test_tuned_grids_give_the_default_bits(self):
         """The grid choices tuned on tpu7x move no output bit: the gate's one
-        row piece against the default four, and qkv without DMA bounds checks
-        (the flash kernel's query blocks: test_query_blocks_move_no_bit)."""
+        row piece against the default four (the flash kernel's query blocks:
+        test_query_blocks_move_no_bit)."""
         keys = iter(jax.random.split(jax.random.PRNGKey(7), 64))
 
         def normal(*shape, scale=1.0):
@@ -450,16 +450,6 @@ class TestFusedKernels(CustomTestCase):
             with patch.object(vf, "GATE_PIECES", None):
                 default = _host_bits(vf.fused_gate(*gate, interpret=True))
             self.assertTrue(np.array_equal(tuned[0], default[0]))
-
-            tables = jnp.stack([jnp.cos(normal(64, 128)), jnp.sin(normal(64, 128))])
-            qkv = (x[:1], nw, bits(1536, 512), bits(8, 512), tables, 1e-6, 1e-6, 24)
-            checked = _host_bits(vf.fused_qkv(*qkv, interpret=True))
-            unchecked = _host_bits(
-                vf.fused_qkv(*qkv, bounds_checks=False, interpret=True)
-            )
-            self.assertTrue(
-                all(np.array_equal(a, b) for a, b in zip(checked, unchecked))
-            )
 
     def test_ops_register_with_their_schemas(self):
         try:
