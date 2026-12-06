@@ -451,6 +451,28 @@ class TestFusedKernels(CustomTestCase):
                 default = _host_bits(vf.fused_gate(*gate, interpret=True))
             self.assertTrue(np.array_equal(tuned[0], default[0]))
 
+    def test_out_of_range_shapes_raise(self):
+        x = torch.zeros(1, 16, 256)
+        norm, tables = x[0, 0], torch.zeros(2, 16, 128)
+
+        def int16(*shape):
+            return torch.zeros(*shape, dtype=torch.int16)
+
+        # qkv: 2 heads of 64 (a step takes 4); gate and up 256 wide.
+        qkv = (x, norm, int16(3 * 2 * 64, 256), int16(8, 128), tables, 1e-5, 1e-5, 24)
+        gate = (x, norm, int16(2 * 256, 256), int16(1, 512), 1e-5)
+        flash = functools.partial(fa.flash_call, 1, 300, blocks=2)
+        cases = {
+            "odd heads": lambda: flash(3, rows=304),
+            "tokens past the rows": lambda: flash(2, rows=296),
+            "rows past MAX_KEYS": lambda: flash(2, rows=fa.MAX_KEYS + 16),
+            "qkv heads": lambda: _interpret(vf.fused_qkv, *qkv),
+            "gate width": lambda: _interpret(vf.fused_gate, *gate),
+        }
+        for name, call in cases.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                call()
+
     def test_ops_register_with_their_schemas(self):
         try:
             schemas = [str(op._opoverload._schema) for op in vf.ops()]
