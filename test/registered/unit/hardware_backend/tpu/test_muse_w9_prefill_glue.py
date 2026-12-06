@@ -8494,3 +8494,404 @@ def test_w63_standalone_decode_quest_wiring() -> None:
     ]
     assert len(rpa_calls) >= 2
     assert all(any(kw.arg == "k_summary" for kw in c.keywords) for c in rpa_calls)
+
+
+def test_w65_4d_stacked_moe_zero_copy_wiring_and_dynamo() -> None:
+    """pre-glue-w65: 4D K=N zero-copy stacked MoE routing, P(None, 'model') specs, and Dynamo."""
+    from types import SimpleNamespace
+    import torch
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, PartitionSpec as P
+
+    from sglang_tpu import fp4_moe
+    from sglang_tpu.fp8_moe import resolve_kn_moe_weights
+    from sglang_tpu.muse_prefill_kernels import eplb as mp_eplb
+    from sglang_tpu.muse_prefill_kernels import integration as mp_int
+
+    # 1. resolve_kn_moe_weights: 3D fallback vs 4D zero-copy stacked weights + [go0, idx].
+    w1_4d = torch.zeros((2, 4, 8, 8), dtype=torch.bfloat16)
+    w2_4d = torch.zeros((2, 4, 8, 8), dtype=torch.bfloat16)
+    s1_4d = torch.ones((2, 4, 1, 8), dtype=torch.bfloat16)
+    s2_4d = torch.ones((2, 4, 1, 8), dtype=torch.bfloat16)
+    holder = SimpleNamespace(
+        _w76_kn_w1_stack=w1_4d,
+        _w76_kn_w2_stack=w2_4d,
+        _w76_kn_s1_stack=s1_4d,
+        _w76_kn_s2_stack=s2_4d,
+    )
+
+    exp_unstacked = torch.nn.Module()
+    exp_unstacked.register_buffer("w13_weight", w1_4d[0].clone())
+    exp_unstacked.register_buffer("w2_weight", w2_4d[0].clone())
+    exp_unstacked.register_buffer("w13_weight_scale", s1_4d[0].clone())
+    exp_unstacked.register_buffer("w2_weight_scale", s2_4d[0].clone())
+    go_base = torch.tensor([12], dtype=torch.int32)
+    rw1, rw2, rs1, rs2, rgo, is_4d = resolve_kn_moe_weights(exp_unstacked, go_base)
+    assert is_4d is False
+    assert rw1.ndim == 3 and rgo is go_base
+
+    exp_mismatch = torch.nn.Module()
+    exp_mismatch.__dict__["_w76_kn_slices"] = {
+        "w13_weight": (holder, "_w76_kn_w1_stack", 0),
+        "w2_weight": (holder, "_w76_kn_w2_stack", 1),
+        "w13_weight_scale": (holder, "_w76_kn_s1_stack", 0),
+        "w2_weight_scale": (holder, "_w76_kn_s2_stack", 0),
+    }
+    rw1, _, _, _, rgo, is_4d = resolve_kn_moe_weights(exp_mismatch, go_base)
+    assert is_4d is False
+    assert rw1.ndim == 3 and rgo is go_base
+
+    exp_stacked = torch.nn.Module()
+    exp_stacked.__dict__["_w76_kn_slices"] = {
+        "w13_weight": (holder, "_w76_kn_w1_stack", 1),
+        "w2_weight": (holder, "_w76_kn_w2_stack", 1),
+        "w13_weight_scale": (holder, "_w76_kn_s1_stack", 1),
+        "w2_weight_scale": (holder, "_w76_kn_s2_stack", 1),
+    }
+    for go_in in (
+        torch.tensor(12, dtype=torch.int32),
+        torch.tensor([12], dtype=torch.int32),
+        torch.tensor([[12]], dtype=torch.int32),
+    ):
+        rw1, rw2, rs1, rs2, rgo, is_4d = resolve_kn_moe_weights(exp_stacked, go_in)
+        assert is_4d is True
+        assert rw1 is w1_4d and rw2 is w2_4d and rs1 is s1_4d and rs2 is s2_4d
+        assert rgo.shape == (2,) and rgo.dtype == torch.int32
+        assert rgo.tolist() == [12, 1]
+
+    # 2. _ops & build_eplb_moe_op PartitionSpec audit on a 2x2x2 EP=8 TPU7x mesh.
+    topo = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+    mesh = Mesh(np.array(topo.devices), ("model",))
+    recorded_exports: dict[str, tuple] = {}
+    recorded_shard_maps: list[tuple] = []
+
+    def _spy_export(name, fn, *, mesh=None, input_partition_specs=None, output_partition_specs=None, **kw):
+        recorded_exports[name] = tuple(input_partition_specs or ())
+        return SimpleNamespace(_name=name, input_partition_specs=tuple(input_partition_specs or ()))
+
+    def _spy_shard_map(fn, *, mesh=None, in_specs=None, out_specs=None, **kw):
+        recorded_shard_maps.append(tuple(in_specs))
+        return fn
+
+    with (
+        mock.patch("sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh", return_value=mesh),
+        mock.patch("sglang_tpu.pallas_jax_op.cpu_export_jax_op", side_effect=_spy_export),
+        mock.patch("jax.shard_map", side_effect=_spy_shard_map),
+    ):
+        ops = mp_int._ops.__wrapped__(
+            8,
+            1,
+            "v6",
+            "v3",
+            False,
+            1e-6,
+            fp8_layers=True,
+            a1_ag_under_d=True,
+        )
+        for field in (
+            "moe",
+            "moe_fp8",
+            "moe_agd",
+            "moe_fp8_agd",
+            "moe_4d",
+            "moe_fp8_4d",
+            "moe_agd_4d",
+            "moe_fp8_agd_4d",
+        ):
+            assert getattr(ops, field) is not None, field
+
+        # Standard 3D exports stay P("model") everywhere.
+        for op_obj in (ops.moe, ops.moe_fp8, ops.moe_agd, ops.moe_fp8_agd):
+            specs = op_obj.input_partition_specs
+            assert len(specs) == 22
+            assert all(s == P("model") for s in specs), (op_obj._name, specs)
+
+        # 4D exports assign P(None, "model") on args 10..13 (w1, w2, w1_scale, w2_scale).
+        for op_obj in (ops.moe_4d, ops.moe_fp8_4d, ops.moe_agd_4d, ops.moe_fp8_agd_4d):
+            assert "_4d" in op_obj._name
+            specs = op_obj.input_partition_specs
+            assert len(specs) == 22
+            for idx_arg, sp in enumerate(specs):
+                expected = P(None, "model") if idx_arg in (10, 11, 12, 13) else P("model")
+                assert sp == expected, (op_obj._name, idx_arg, sp)
+
+        # Every build_eplb_moe_op export mode (std, skip_pad, agd, calib) supports stack_4d=True.
+        for eplb_kw in (
+            dict(eplb_mode="q_block", eplb_calib=False, skip_pad_tokens=False),
+            dict(eplb_mode="q_block", eplb_calib=False, skip_pad_tokens=True),
+            dict(eplb_mode="", eplb_calib=False, skip_pad_tokens=True),
+            dict(
+                eplb_mode="perm",
+                eplb_calib=False,
+                skip_pad_tokens=False,
+                next_in_gather_rows_fn=lambda ts: ts // 2,
+                topk_prune=True,
+            ),
+            dict(eplb_mode="q_block", eplb_calib=True, skip_pad_tokens=False),
+        ):
+            recorded_shard_maps.clear()
+            op_3d = mp_eplb.build_eplb_moe_op(
+                h_q_local=8,
+                h_kv_local=1,
+                fused_glue=True,
+                op_extra_tag="_utest",
+                stack_4d=False,
+                **eplb_kw,
+            )
+            op_4d = mp_eplb.build_eplb_moe_op(
+                h_q_local=8,
+                h_kv_local=1,
+                fused_glue=True,
+                op_extra_tag="_utest",
+                stack_4d=True,
+                **eplb_kw,
+            )
+            assert "_4d" not in op_3d._name
+            assert "_4d" in op_4d._name
+            assert all(s == P("model") for s in op_3d.input_partition_specs)
+            for idx_arg, sp in enumerate(op_4d.input_partition_specs):
+                expected = P(None, "model") if idx_arg in (10, 11, 12, 13) else P("model")
+                assert sp == expected, (op_4d._name, idx_arg, sp)
+            assert recorded_shard_maps[-1] == op_4d.input_partition_specs
+
+    # 3. _moe_op routing table & Dynamo fullgraph=True zero-copy test (no stack slicing).
+    pk = object.__new__(mp_int.MusePrefillKernels)
+    torch.nn.Module.__init__(pk)
+    pk.ops = mp_int._Ops(
+        gather="gather",
+        a1="a1",
+        a3="a3",
+        moe="m3",
+        moe_fp8="m3_f8",
+        moe_agd="m3_a",
+        moe_fp8_agd="m3_f8_a",
+        moe_4d="m4",
+        moe_fp8_4d="m4_f8",
+        moe_agd_4d="m4_a",
+        moe_fp8_agd_4d="m4_f8_a",
+    )
+    pk.eplb_moe_op = None
+    assert pk._moe_op(is_fp8_expert=False, gather_next=False, is_4d=False) == "m3"
+    assert pk._moe_op(is_fp8_expert=False, gather_next=False, is_4d=True) == "m4"
+    assert pk._moe_op(is_fp8_expert=True, gather_next=True, is_4d=True) == "m4_f8_a"
+    pk.eplb_moe_op = "e3"
+    pk.eplb_moe_fp8_op = "e3_f8"
+    pk.eplb_moe_agd_op = "e3_a"
+    pk.eplb_moe_fp8_agd_op = "e3_f8_a"
+    pk.eplb_moe_4d_op = "e4"
+    pk.eplb_moe_fp8_4d_op = "e4_f8"
+    pk.eplb_moe_agd_4d_op = "e4_a"
+    pk.eplb_moe_fp8_agd_4d_op = "e4_f8_a"
+    assert pk._moe_op(is_fp8_expert=False, gather_next=False, is_4d=True) == "e4"
+    assert pk._moe_op(is_fp8_expert=True, gather_next=True, is_4d=True) == "e4_f8_a"
+
+    @torch.library.custom_op(
+        "sglang_tpu_test::w65_4d_sink",
+        mutates_args=(),
+        schema="(Tensor x, Tensor w1, Tensor w2, Tensor s1, Tensor s2, Tensor go) -> Tensor",
+    )
+    def _w65_4d_sink(x, w1, w2, s1, s2, go):
+        return x + go.sum().to(x.dtype)
+
+    @_w65_4d_sink.register_fake
+    def _w65_4d_sink_fake(x, w1, w2, s1, s2, go):
+        return torch.empty_like(x)
+
+    class _TwoLayerStackMoE(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("_w76_kn_w1_stack", w1_4d.clone())
+            self.register_buffer("_w76_kn_w2_stack", w2_4d.clone())
+            self.register_buffer("_w76_kn_s1_stack", s1_4d.clone())
+            self.register_buffer("_w76_kn_s2_stack", s2_4d.clone())
+            self.layers = torch.nn.ModuleList()
+            for idx in range(2):
+                exp = torch.nn.Module()
+                exp.register_buffer("_tpu_fused_rs_group_offset", torch.tensor([8], dtype=torch.int32))
+                exp.__dict__["_w76_kn_slices"] = {
+                    "w13_weight": (self, "_w76_kn_w1_stack", idx),
+                    "w2_weight": (self, "_w76_kn_w2_stack", idx),
+                    "w13_weight_scale": (self, "_w76_kn_s1_stack", idx),
+                    "w2_weight_scale": (self, "_w76_kn_s2_stack", idx),
+                }
+                self.layers.append(exp)
+
+        def forward(self, x: torch.Tensor):
+            outs = []
+            for exp in self.layers:
+                w1, w2, s1, s2, go, is_4d = resolve_kn_moe_weights(
+                    exp, exp._tpu_fused_rs_group_offset
+                )
+                assert is_4d
+                y = _w65_4d_sink(x, w1, w2, s1, s2, go)
+                outs.append((y, go))
+            return outs
+
+    mod_2l = _TwoLayerStackMoE()
+    captured_graphs = []
+
+    def _capture_backend(gm, example_inputs):
+        captured_graphs.append(gm)
+        return gm.forward
+
+    compiled_2l = torch.compile(mod_2l, fullgraph=True, backend=_capture_backend)
+    outs = compiled_2l(torch.ones((4, 8), dtype=torch.bfloat16))
+    assert len(outs) == 2
+    assert outs[0][1].tolist() == [8, 0] and outs[1][1].tolist() == [8, 1]
+    assert len(captured_graphs) == 1
+    sink_nodes = [
+        n
+        for n in captured_graphs[0].graph.nodes
+        if n.op == "call_function" and "w65_4d_sink" in str(n.target)
+    ]
+    assert len(sink_nodes) == 2
+    # Both layers pass the EXACT SAME 4 placeholder nodes (the 4D stacks) directly with 0 slices.
+    for arg_i in (1, 2, 3, 4):
+        src0 = sink_nodes[0].args[arg_i]
+        src1 = sink_nodes[1].args[arg_i]
+        assert src0 is src1 and src0.op == "placeholder", (arg_i, src0, src1)
+
+    # 3b. Exercise integration._layer end-to-end MoE path with 4D _w76_kn_slices.
+    from sglang_tpu.models.muse_spark import MuseSparkDecoderLayer
+
+    moe_4d_calls = []
+    pk._moe_op = lambda *, is_fp8_expert, gather_next, is_4d=False: (
+        lambda *a: (moe_4d_calls.append((is_fp8_expert, gather_next, is_4d, a)), (a[0], a[1]))[1]
+    )
+    pk.a1_ag_under_d = False
+    pk.causal_chunk_stream = False
+    pk.a1_rpa_layout = False
+    pk.a1_variant = "v10_sp"
+    pk.a3_variant = "v3"
+    pk.a3_kdeep_wo = 0
+    pk.tp16_owner_a1 = False
+    pk.fused_glue = True
+    pk.a3_rpa_out = True
+    pk.ep_tp2_mode = False
+    pk.topk_prune_enabled = False
+    pk.skip_pad_moe_tokens = False
+    pk._a1_skip = False
+    pk._a3_skip = False
+    pk._cur_real_tokens_t = None
+    pk.start = 0
+    pk.end = 1
+    pk.tp_size = 8
+    pk.tp_rank = 0
+    pk.kv_size = 8
+    pk.no_next_norm = torch.ones((8,), dtype=torch.bfloat16)
+    pk._forward_ulysses_v10 = lambda **kw: torch.zeros((8, 8), dtype=torch.bfloat16)
+    pk.ops = SimpleNamespace(
+        a1_ulysses_qkv_chunk=None,
+        gather=lambda x: x,
+        a1=lambda *a: (torch.zeros((8, 8)), torch.zeros((8, 8)), torch.zeros((8, 8))),
+        a3=lambda *a: torch.zeros((8, 8), dtype=torch.bfloat16),
+    )
+    lyr = object.__new__(MuseSparkDecoderLayer)
+    torch.nn.Module.__init__(lyr)
+    lyr.input_layernorm = SimpleNamespace(weight=torch.ones((8,), dtype=torch.bfloat16))
+    lyr.post_attention_residual_gate = SimpleNamespace(
+        alpha=torch.ones((8,)), beta=torch.ones((8,))
+    )
+    lyr.pre_feedforward_layernorm = SimpleNamespace(weight=torch.ones((8,), dtype=torch.bfloat16))
+    lyr.post_feedforward_layernorm = SimpleNamespace(weight=torch.ones((8,), dtype=torch.bfloat16))
+    lyr.post_feedforward_residual_gate = SimpleNamespace(
+        alpha=torch.ones((8,)), beta=torch.ones((8,))
+    )
+    lyr.self_attn = SimpleNamespace(
+        num_heads=1,
+        num_kv_heads=1,
+        rotary_emb=None,
+        o_proj=SimpleNamespace(),
+        attn=SimpleNamespace(layer_id=0),
+    )
+    exp_lyr = torch.nn.Module()
+    exp_lyr.register_buffer("w13_weight", torch.empty((0,), dtype=torch.bfloat16))
+    exp_lyr.register_buffer("_tpu_fused_rs_group_offset", torch.tensor([8], dtype=torch.int32))
+    exp_lyr.__dict__["_w76_kn_slices"] = dict(mod_2l.layers[1].__dict__["_w76_kn_slices"])
+    lyr.mlp = SimpleNamespace(
+        experts=exp_lyr,
+        e_score_correction_bias=torch.zeros((4,)),
+        pre_expert_norm=SimpleNamespace(weight=torch.ones((8,))),
+        post_expert_norm=SimpleNamespace(weight=torch.ones((8,))),
+    )
+    lw = SimpleNamespace(
+        _buffers={},
+        wqkvg=torch.zeros((8, 8)),
+        wqkvg_scale=torch.ones((8,)),
+        w_gate=torch.zeros((8, 8)),
+        w_gate_scale=torch.ones((8,)),
+        wo=torch.zeros((8, 8)),
+        wo_shape=(8, 8),
+        wo_scale=torch.ones((8,)),
+        wrouter=torch.zeros((8, 4)),
+        wpool=torch.zeros((8, 8)),
+        wpool_scale=torch.ones((8,)),
+        wunpool=torch.zeros((8, 8)),
+        wunpool_scale=torch.ones((8,)),
+    )
+    out_2l = pk._layer(
+        layer=lyr,
+        weights=lw,
+        rope=(torch.zeros((8, 8)), torch.zeros((8, 8))),
+        stream_shard=torch.zeros((8, 8), dtype=torch.bfloat16),
+        attn_in=torch.zeros((8, 8), dtype=torch.bfloat16),
+        next_norm=torch.ones((8,), dtype=torch.bfloat16),
+        forward_batch=None,
+        layer_idx=0,
+    )
+    assert out_2l is not None and len(moe_4d_calls) == 1
+    assert moe_4d_calls[0][2] is True
+    assert moe_4d_calls[0][3][10] is mod_2l._w76_kn_w1_stack
+    assert moe_4d_calls[0][3][15].tolist() == [8, 1]
+
+    # 4. fp4_moe.apply_tpu_nvfp4_moe fused_rs branch forwards _w76_kn_slices 4D stack + [go, idx].
+    rs_calls = []
+
+    def _fake_fused_moe_rs_gather(**kw):
+        rs_calls.append(kw)
+        return torch.zeros(
+            (kw["hidden_states"].shape[0], kw["hidden_states"].shape[1]),
+            dtype=kw["hidden_states"].dtype,
+        )
+
+    layer_fp4 = torch.nn.Module()
+    layer_fp4.moe_ep_size = 2
+    layer_fp4.moe_tp_size = 2
+    layer_fp4.register_buffer("_tpu_fused_rs_group_offset", torch.tensor([16], dtype=torch.int32))
+    layer_fp4.__dict__["_w76_kn_slices"] = {
+        "w13_weight": (mod_2l, "_w76_kn_w1_stack", 1),
+        "w2_weight": (mod_2l, "_w76_kn_w2_stack", 1),
+        "w13_weight_scale": (mod_2l, "_w76_kn_s1_stack", 1),
+        "w2_weight_scale": (mod_2l, "_w76_kn_s2_stack", 1),
+    }
+    disp = SimpleNamespace(
+        hidden_states=torch.zeros((8, 16), dtype=torch.bfloat16),
+        topk_output=(
+            torch.ones((8, 2), dtype=torch.bfloat16),
+            torch.zeros((8, 2), dtype=torch.int32),
+            None,
+        ),
+    )
+    prep_ret = SimpleNamespace(
+        dispatch_output=disp,
+        plan=SimpleNamespace(keep_output_shard=True),
+        output_token_count=4,
+    )
+    with (
+        mock.patch("sglang_tpu.fp4_moe.qblock_layout", return_value=0),
+        mock.patch("sglang_tpu.fp4_moe.has_tpu_fused_rs_post_expert_norm", return_value=False),
+        mock.patch("sglang_tpu.fp4_moe.get_tpu_fused_rs_post_expert_norm_weight", return_value=None),
+        mock.patch("sglang_tpu.fp4_moe.prepare_fused_moe_sequence_parallel_input", return_value=prep_ret),
+        mock.patch("sglang_tpu.moe.pallas.fused_moe_rs_op.fused_moe_rs_gather", side_effect=_fake_fused_moe_rs_gather),
+    ):
+        fp4_moe.apply_tpu_nvfp4_moe(
+            layer=layer_fp4,
+            dispatch_output=disp,
+            activation="silu",
+            apply_router_weight_on_input=False,
+            use_fused_rs=True,
+        )
+    assert len(rs_calls) == 1
+    assert rs_calls[0]["w1"] is mod_2l._w76_kn_w1_stack
+    assert rs_calls[0]["w2"] is mod_2l._w76_kn_w2_stack
+    assert rs_calls[0]["group_offset"].tolist() == [16, 1]

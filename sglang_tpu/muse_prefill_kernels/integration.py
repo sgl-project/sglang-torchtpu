@@ -34,7 +34,7 @@ import torch
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang_tpu.envs import envs as tpu_envs
-from sglang_tpu.fp8_moe import resolve_kn_weight
+from sglang_tpu.fp8_moe import resolve_kn_moe_weights, resolve_kn_weight
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +103,11 @@ class _Ops(NamedTuple):
     a1_ulysses_full_nope: object = None
     a1_ulysses_full_2d_nope: object = None
     a1_ulysses_full_2d_fp8_nope: object = None
+    # Wave-65 pre-glue-w65: zero-copy 4D K=N stacked expert weights (N_layers, E_local, ...).
+    moe_4d: object = None
+    moe_fp8_4d: object = None
+    moe_agd_4d: object = None
+    moe_fp8_agd_4d: object = None
 
 
 _HYBRID_A1_VARIANTS = (
@@ -1170,21 +1175,23 @@ def _ops(
     a1_skip = skip_pad_tokens and a1_variant not in ("v1", "v6")
     a3_skip = skip_pad_tokens and a3_variant == "v16"
 
-    def shard(body, n_in: int, n_out: int):
+    def shard(body, n_in: int, n_out: int, in_specs=None):
         return jax.shard_map(
             body,
             mesh=mesh,
-            in_specs=(P(_AXIS),) * n_in,
+            in_specs=(P(_AXIS),) * n_in if in_specs is None else in_specs,
             out_specs=(P(_AXIS),) * n_out if n_out > 1 else P(_AXIS),
             check_vma=False,
         )
 
-    def export(name: str, fn, n_in: int, n_out: int):
+    def export(name: str, fn, n_in: int, n_out: int, in_specs=None):
         return cpu_export_jax_op(
             f"sglang_tpu_pallas::muse_prefill_{name}_{tag}",
             fn,
             mesh=mesh,
-            input_partition_specs=(P(_AXIS),) * n_in,
+            input_partition_specs=(
+                (P(_AXIS),) * n_in if in_specs is None else in_specs
+            ),
             output_partition_specs=(P(_AXIS),) * n_out,
         )
 
@@ -1429,6 +1436,17 @@ def _ops(
 
     fixed_arity(moe, moe_n_in, tuple[jax.Array, jax.Array])
 
+    _moe_in_specs_4d = tuple(
+        P(None, _AXIS) if i in (10, 11, 12, 13) else P(_AXIS)
+        for i in range(moe_n_in)
+    )
+    moe_4d_sm = shard(moe_body, moe_n_in, 2, in_specs=_moe_in_specs_4d)
+
+    def moe_4d(*args: jax.Array) -> tuple[jax.Array, jax.Array]:
+        return moe_4d_sm(*args)
+
+    fixed_arity(moe_4d, moe_n_in, tuple[jax.Array, jax.Array])
+
     a1_chunks_tag = (
         f"_ch_{a1_chunks.replace('+', 'p').replace(',', '_')}" if a1_chunks else ""
     )
@@ -1651,6 +1669,26 @@ def _ops(
                 else None
             ),
             moe_n_in=moe_n_in,
+            moe_in_specs_4d=_moe_in_specs_4d,
+            moe_4d_name=(
+                "moe_4d"
+                + moe_suffix
+                + f"_agd_{a1_variant}"
+                + a1_parts_tag
+                + a1_chunks_tag
+                + ccs_tag
+            ),
+            fp8_moe_4d_name=(
+                "moe_fp8_4d"
+                + moe_suffix
+                + fp8_extra
+                + f"_agd_{a1_variant}"
+                + a1_parts_tag
+                + a1_chunks_tag
+                + ccs_tag
+                if fp8_layers
+                else None
+            ),
         )
     ag_chunk_op = None
     a1_chunk_op = None
@@ -2916,6 +2954,22 @@ def _ops(
         moe_fp8=export("moe_fp8" + moe_suffix + fp8_extra, moe, moe_n_in, 2)
         if fp8_layers
         else None,
+        moe_4d=export(
+            "moe_4d" + moe_suffix,
+            moe_4d,
+            moe_n_in,
+            2,
+            in_specs=_moe_in_specs_4d,
+        ),
+        moe_fp8_4d=export(
+            "moe_fp8_4d" + moe_suffix + fp8_extra,
+            moe_4d,
+            moe_n_in,
+            2,
+            in_specs=_moe_in_specs_4d,
+        )
+        if fp8_layers
+        else None,
         sum_stream=export("sum_stream", sum_stream, 1, 1)
         if (exit_owner_gather or l61_prune)
         else None,
@@ -2967,6 +3021,9 @@ def _agd_ops(
     moe_name,
     fp8_moe_name,
     moe_n_in: int = 22,
+    moe_in_specs_4d=None,
+    moe_4d_name: str | None = None,
+    fp8_moe_4d_name: str | None = None,
 ) -> dict:
     """AG_UNDER_D op pair: A1 taking (gathered part 0, rest rows, ...) and the MoE op emitting it."""
     import jax
@@ -2987,13 +3044,29 @@ def _agd_ops(
         return moe_sm(*args)
 
     fixed_arity(moe_agd, moe_n_in, tuple[jax.Array, jax.Array, jax.Array])
-    return dict(
+    out = dict(
         a1_agd=export(a1_name + "_agd", a1_agd, 6, 3),
         moe_agd=export(moe_name, moe_agd, moe_n_in, 3),
         moe_fp8_agd=export(fp8_moe_name, moe_agd, moe_n_in, 3)
         if fp8_moe_name
         else None,
     )
+    if moe_in_specs_4d is not None and moe_4d_name is not None:
+        moe_4d_sm = shard(moe_agd_body, moe_n_in, 3, in_specs=moe_in_specs_4d)
+
+        def moe_agd_4d(*args: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+            return moe_4d_sm(*args)
+
+        fixed_arity(moe_agd_4d, moe_n_in, tuple[jax.Array, jax.Array, jax.Array])
+        out["moe_agd_4d"] = export(
+            moe_4d_name, moe_agd_4d, moe_n_in, 3, in_specs=moe_in_specs_4d
+        )
+        out["moe_fp8_agd_4d"] = (
+            export(fp8_moe_4d_name, moe_agd_4d, moe_n_in, 3, in_specs=moe_in_specs_4d)
+            if fp8_moe_4d_name
+            else None
+        )
+    return out
 
 
 def _router_weight(weight: torch.Tensor) -> torch.Tensor:
@@ -4552,6 +4625,14 @@ class MusePrefillKernels(torch.nn.Module):
             b2_wpsc_arg = lw_bufs.get("b2_vecs")
             if b2_wpsc_arg is None:
                 b2_wpsc_arg = weights.wpool_scale
+            base_go_61 = (
+                self.ep_tp2_group_offset
+                if self.ep_tp2_mode
+                else experts._tpu_fused_rs_group_offset
+            )
+            w1_61, w2_61, s1_61, s2_61, go_61, is_4d_61 = resolve_kn_moe_weights(
+                experts, base_go_61
+            )
             moe_args_61 = (
                 attn_shard_61,
                 res_shard_61,
@@ -4563,14 +4644,12 @@ class MusePrefillKernels(torch.nn.Module):
                 resolve_kn_weight(weights, "wpool"),
                 b2_wpsc_arg,
                 moe.pre_expert_norm.weight,
-                resolve_kn_weight(experts, "w13_weight"),
-                resolve_kn_weight(experts, "w2_weight"),
-                resolve_kn_weight(experts, "w13_weight_scale"),
-                resolve_kn_weight(experts, "w2_weight_scale"),
+                w1_61,
+                w2_61,
+                s1_61,
+                s2_61,
                 moe.post_expert_norm.weight,
-                self.ep_tp2_group_offset
-                if self.ep_tp2_mode
-                else experts._tpu_fused_rs_group_offset,
+                go_61,
                 resolve_kn_weight(weights, "wunpool"),
                 weights.wunpool_scale,
                 layer.post_feedforward_layernorm.weight,
@@ -4585,7 +4664,7 @@ class MusePrefillKernels(torch.nn.Module):
                 else ()
             )
             moe_out_shard, _ = self._moe_op(
-                is_fp8_expert=is_fp8_expert, gather_next=False
+                is_fp8_expert=is_fp8_expert, gather_next=False, is_4d=is_4d_61
             )(*moe_args_61, *vt_61, *self._moe_topk_prune_arg(layer_idx))
             if use_l61_spmd:
                 out_l61 = l61_moe_out(moe_out_shard)[:bs]
@@ -5139,6 +5218,14 @@ class MusePrefillKernels(torch.nn.Module):
         b2_wpsc_arg = lw_bufs.get("b2_vecs")
         if b2_wpsc_arg is None:
             b2_wpsc_arg = weights.wpool_scale
+        base_go = (
+            self.ep_tp2_group_offset
+            if self.ep_tp2_mode
+            else experts._tpu_fused_rs_group_offset
+        )
+        w1_arg, w2_arg, s1_arg, s2_arg, go_arg, is_4d = resolve_kn_moe_weights(
+            experts, base_go
+        )
         moe_args = (
             attn_out_shard,
             stream_shard,
@@ -5150,14 +5237,12 @@ class MusePrefillKernels(torch.nn.Module):
             resolve_kn_weight(weights, "wpool"),
             b2_wpsc_arg,
             moe.pre_expert_norm.weight,
-            resolve_kn_weight(experts, "w13_weight"),
-            resolve_kn_weight(experts, "w2_weight"),
-            resolve_kn_weight(experts, "w13_weight_scale"),
-            resolve_kn_weight(experts, "w2_weight_scale"),
+            w1_arg,
+            w2_arg,
+            s1_arg,
+            s2_arg,
             moe.post_expert_norm.weight,
-            self.ep_tp2_group_offset
-            if self.ep_tp2_mode
-            else experts._tpu_fused_rs_group_offset,
+            go_arg,
             resolve_kn_weight(weights, "wunpool"),
             weights.wunpool_scale,
             layer.post_feedforward_layernorm.weight,
@@ -5167,10 +5252,12 @@ class MusePrefillKernels(torch.nn.Module):
         )
         if gather_next:
             stream_shard, gathered, rest = self._moe_op(
-                is_fp8_expert=is_fp8_expert, gather_next=True
+                is_fp8_expert=is_fp8_expert, gather_next=True, is_4d=is_4d
             )(*moe_args, *self._moe_real_tokens_arg(), *self._moe_topk_prune_arg(layer_idx))
             return stream_shard, (gathered, rest)
-        return self._moe_op(is_fp8_expert=is_fp8_expert, gather_next=False)(
+        return self._moe_op(
+            is_fp8_expert=is_fp8_expert, gather_next=False, is_4d=is_4d
+        )(
             *moe_args, *self._moe_real_tokens_arg(), *self._moe_topk_prune_arg(layer_idx)
         )
 
@@ -5768,12 +5855,25 @@ class MusePrefillKernels(torch.nn.Module):
         assert q_last_loc is not None
         return self.ops.a3_kdeep_ccs(q_prev_xor, q_last_loc, wo, wo_scale)
 
-    def _moe_op(self, *, is_fp8_expert: bool, gather_next: bool):
-        if self.eplb_moe_op is not None:
+    def _moe_op(self, *, is_fp8_expert: bool, gather_next: bool, is_4d: bool = False):
+        use_eplb = self.eplb_moe_op is not None
+        if use_eplb and is_4d:
+            ops = (
+                (self.eplb_moe_agd_4d_op, self.eplb_moe_fp8_agd_4d_op)
+                if gather_next
+                else (self.eplb_moe_4d_op, self.eplb_moe_fp8_4d_op)
+            )
+        elif use_eplb:
             ops = (
                 (self.eplb_moe_agd_op, self.eplb_moe_fp8_agd_op)
                 if gather_next
                 else (self.eplb_moe_op, self.eplb_moe_fp8_op)
+            )
+        elif is_4d:
+            ops = (
+                (self.ops.moe_agd_4d, self.ops.moe_fp8_agd_4d)
+                if gather_next
+                else (self.ops.moe_4d, self.ops.moe_fp8_4d)
             )
         else:
             ops = (
@@ -5815,6 +5915,10 @@ class MusePrefillKernels(torch.nn.Module):
         self.eplb_moe_fp8_op = None
         self.eplb_moe_agd_op = None
         self.eplb_moe_fp8_agd_op = None
+        self.eplb_moe_4d_op = None
+        self.eplb_moe_fp8_4d_op = None
+        self.eplb_moe_agd_4d_op = None
+        self.eplb_moe_fp8_agd_4d_op = None
         self.eplb_manager = None
         self.eplb_controller = None
         self.eplb_calib_active = False
@@ -6050,9 +6154,13 @@ class MusePrefillKernels(torch.nn.Module):
             topk_prune=self.topk_prune_enabled,
         )
         self.eplb_moe_op = build_moe_op(op_extra_tag=eplb_extra)
+        self.eplb_moe_4d_op = build_moe_op(op_extra_tag=eplb_extra, stack_4d=True)
         if self.fp8_layers:
             self.eplb_moe_fp8_op = build_moe_op(
                 op_extra_tag=eplb_extra + "_fp8" + fp8_extra
+            )
+            self.eplb_moe_fp8_4d_op = build_moe_op(
+                op_extra_tag=eplb_extra + "_fp8" + fp8_extra, stack_4d=True
             )
         if (
             self.a1_ag_under_d or self.causal_chunk_stream
@@ -6100,9 +6208,16 @@ class MusePrefillKernels(torch.nn.Module):
                 + ccs_eplb_tag
             )
             self.eplb_moe_agd_op = build_agd_op(op_extra_tag=eplb_extra + agd_tag)
+            self.eplb_moe_agd_4d_op = build_agd_op(
+                op_extra_tag=eplb_extra + agd_tag, stack_4d=True
+            )
             if self.fp8_layers:
                 self.eplb_moe_fp8_agd_op = build_agd_op(
                     op_extra_tag=eplb_extra + "_fp8" + fp8_extra + agd_tag
+                )
+                self.eplb_moe_fp8_agd_4d_op = build_agd_op(
+                    op_extra_tag=eplb_extra + "_fp8" + fp8_extra + agd_tag,
+                    stack_4d=True,
                 )
         if not self.eplb_mode:
             logger.info("Muse prefill MoE skip-pad tokens enabled (EPLB off)")

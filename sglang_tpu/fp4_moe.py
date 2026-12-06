@@ -22,6 +22,7 @@ from sglang_tpu.fp8_moe import (
     _clear_replaced_param,
     _free_replaced_storage,
     _own_storage,
+    resolve_kn_moe_weights,
     resolve_kn_weight,
 )
 from sglang_tpu.fused_rs_sequence_parallel import (
@@ -431,29 +432,19 @@ def apply_tpu_nvfp4_moe(
             partition_count, rows_per_partition, topk_ids.shape[-1]
         )
 
-        # Stacked expert slabs of the Muse megakernel (SGLANG_TPU_MUSE_MK_EXPERT_GROUP).
+        # Stacked expert slabs of the Muse megakernel (SGLANG_TPU_MUSE_MK_EXPERT_GROUP)
+        # or K=N shared 4D stacks (_w76_kn_slices).
         buffers = layer._buffers
-        stacked = "_stacked_w13_weight" in buffers
-        w1 = (
-            buffers["_stacked_w13_weight"]
-            if stacked
-            else resolve_kn_weight(layer, "w13_weight")
-        )
-        w2 = (
-            buffers["_stacked_w2_weight"]
-            if stacked
-            else resolve_kn_weight(layer, "w2_weight")
-        )
-        w1_scale = (
-            buffers["_stacked_w13_weight_scale"]
-            if stacked
-            else resolve_kn_weight(layer, "w13_weight_scale")
-        )
-        w2_scale = (
-            buffers["_stacked_w2_weight_scale"]
-            if stacked
-            else resolve_kn_weight(layer, "w2_weight_scale")
-        )
+        if "_stacked_w13_weight" in buffers:
+            w1 = buffers["_stacked_w13_weight"]
+            w2 = buffers["_stacked_w2_weight"]
+            w1_scale = buffers["_stacked_w13_weight_scale"]
+            w2_scale = buffers["_stacked_w2_weight_scale"]
+            group_offset = layer._tpu_fused_rs_group_offset
+        else:
+            w1, w2, w1_scale, w2_scale, group_offset, _ = resolve_kn_moe_weights(
+                layer, layer._tpu_fused_rs_group_offset
+            )
         outputs = []
         for token_start in range(0, rows_per_partition, rows_per_call):
             token_end = min(token_start + rows_per_call, rows_per_partition)
@@ -471,7 +462,7 @@ def apply_tpu_nvfp4_moe(
                 topk_weights=chunk_weights,
                 topk_ids=chunk_ids,
                 post_expert_norm_weight=post_expert_norm_weight,
-                group_offset=layer._tpu_fused_rs_group_offset,
+                group_offset=group_offset,
                 topk=int(topk_ids.shape[-1]),
                 activation=activation,
                 has_post_expert_norm=has_post_expert_norm,
