@@ -2551,34 +2551,82 @@ def _ops(
 
             l61_kv_rope_sm = shard(_l61_kv_rope, 5, 1)
             l61_qg_rope_sm = shard(_l61_qg_rope, 7, 2)
+
+            def a1_ul_l61_kv_only(
+                attn_in_k: jax.Array,
+                wqkvg: jax.Array,
+                wqkvg_sc3d: jax.Array,
+                cos_k: jax.Array,
+                sin_k: jax.Array,
+            ) -> jax.Array:
+                return l61_kv_rope_sm(attn_in_k, wqkvg, wqkvg_sc3d, cos_k, sin_k)
+
+            def a1_ul_l61_qg_128(
+                attn_in_128: jax.Array,
+                wqkvg: jax.Array,
+                wqkvg_sc3d: jax.Array,
+                w_gate: jax.Array,
+                w_gate_sc: jax.Array,
+                cos_128: jax.Array,
+                sin_128: jax.Array,
+            ) -> tuple[jax.Array, jax.Array]:
+                return l61_qg_rope_sm(
+                    attn_in_128,
+                    wqkvg,
+                    wqkvg_sc3d,
+                    w_gate,
+                    w_gate_sc,
+                    cos_128,
+                    sin_128,
+                )
+
             a1_ulysses_l61_kv_only_op = export(
-                "a1_ulysses_l61_kv" + a1_w8_tag,
-                lambda x, wq, wqs, cs, sn: l61_kv_rope_sm(x, wq, wqs, cs, sn),
-                5,
-                1,
+                "a1_ulysses_l61_kv" + a1_w8_tag, a1_ul_l61_kv_only, 5, 1
             )
             a1_ulysses_l61_qg_128_op = export(
-                "a1_ulysses_l61_qg128" + a1_w8_tag,
-                lambda x, wq, wqs, wg, wgs, cs, sn: l61_qg_rope_sm(
-                    x, wq, wqs, wg, wgs, cs, sn
-                ),
-                7,
-                2,
+                "a1_ulysses_l61_qg128" + a1_w8_tag, a1_ul_l61_qg_128, 7, 2
             )
             if _supports_a1_has_rope:
                 l61_kv_nope_sm = shard(_l61_kv_nope, 5, 1)
                 l61_qg_nope_sm = shard(_l61_qg_nope, 7, 2)
+
+                def a1_ul_l61_kv_only_nope(
+                    attn_in_k: jax.Array,
+                    wqkvg: jax.Array,
+                    wqkvg_sc3d: jax.Array,
+                    cos_k: jax.Array,
+                    sin_k: jax.Array,
+                ) -> jax.Array:
+                    return l61_kv_nope_sm(attn_in_k, wqkvg, wqkvg_sc3d, cos_k, sin_k)
+
+                def a1_ul_l61_qg_128_nope(
+                    attn_in_128: jax.Array,
+                    wqkvg: jax.Array,
+                    wqkvg_sc3d: jax.Array,
+                    w_gate: jax.Array,
+                    w_gate_sc: jax.Array,
+                    cos_128: jax.Array,
+                    sin_128: jax.Array,
+                ) -> tuple[jax.Array, jax.Array]:
+                    return l61_qg_nope_sm(
+                        attn_in_128,
+                        wqkvg,
+                        wqkvg_sc3d,
+                        w_gate,
+                        w_gate_sc,
+                        cos_128,
+                        sin_128,
+                    )
+
                 a1_ulysses_l61_kv_only_nope_op = export(
                     "a1_ulysses_l61_kv" + a1_w8_tag + "_nope",
-                    lambda x, wq, wqs, cs, sn: l61_kv_nope_sm(x, wq, wqs, cs, sn),
+                    a1_ul_l61_kv_only_nope,
                     5,
                     1,
                 )
                 a1_ulysses_l61_qg_128_nope_op = export(
                     "a1_ulysses_l61_qg128" + a1_w8_tag + "_nope",
-                    lambda x, wq, wqs, wg, wgs, cs, sn: l61_qg_nope_sm(
-                        x, wq, wqs, wg, wgs, cs, sn
-                    ),
+                    a1_ul_l61_qg_128_nope,
                     7,
                     2,
                 )
