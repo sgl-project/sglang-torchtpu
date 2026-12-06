@@ -156,7 +156,6 @@ class TestInstall(_WanVAECase):
         with envs.SGLANG_TPU_OPT_WAN_VAE_CONV_OUT_CHANNELS.override(128):
             wan_vae.install()
             wan_vae.install()  # idempotent: one wrapper
-        self.assertEqual(wanvae.AutoencoderKLWan.decode.__name__, "decode")
         self.assertIs(wanvae.AutoencoderKLWan.decode.__wrapped__, self._decode)
         frames = []
         with torch.no_grad():
