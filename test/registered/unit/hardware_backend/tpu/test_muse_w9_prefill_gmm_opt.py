@@ -10669,3 +10669,63 @@ def test_w72_c128k_1m_smem_cap_compact_gate_and_aot():
     finally:
         jax.clear_caches()
         gc.collect()
+
+
+def test_w73_reference_fail_closed_with_strag_env():
+    """Verify reference_moe_bridge_and_ffn fails closed at M=1,048,576 even when @strag is set in env."""
+    import gc
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import pytest
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import pipeline as pl
+
+    env_w73 = {
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_TOPK_PRUNE": "0-61=0.45:0:2:8:1@strag:1.05:0.25:0.03:1:3",
+        "SGLANG_TPU_MUSE_L61_PRUNE": "1",
+    }
+    try:
+        with (
+            patch.dict(os.environ, env_w73),
+            patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            tpu_info_for_cpu_export(),
+            jax.default_device(jax.devices("cpu")[0]),
+        ):
+            topo = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+            mesh = Mesh(np.array(topo.devices), ("model",))
+            sh_r = NamedSharding(mesh, P())
+            sh_m = NamedSharding(mesh, P("model"))
+            sh_m0 = NamedSharding(mesh, P("model", None))
+            sd = jax.ShapeDtypeStruct
+            ep, e_loc, t_loc = 16, 16, 8192
+            specs = [
+                sd((ep * t_loc, 8192), jnp.bfloat16, sharding=sh_m0),
+                sd((ep * t_loc, 8192), jnp.float32, sharding=sh_m0),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.bfloat16, sharding=sh_r),
+                sd((8192, 256), jnp.bfloat16, sharding=sh_r),
+                sd((256,), jnp.float32, sharding=sh_r),
+                sd((8192, 4096), jnp.float8_e4m3fn, sharding=sh_r),
+                sd((4096,), jnp.float32, sharding=sh_r),
+                sd((4096,), jnp.bfloat16, sharding=sh_r),
+                sd((ep * e_loc, 4096, 8192), jnp.float4_e2m1fn, sharding=sh_m),
+                sd((ep * e_loc, 4096, 4096), jnp.float4_e2m1fn, sharding=sh_m),
+                sd((ep * e_loc, 8, 8192), jnp.bfloat16, sharding=sh_m),
+                sd((ep * e_loc, 8, 4096), jnp.bfloat16, sharding=sh_m),
+                sd((4096,), jnp.bfloat16, sharding=sh_r),
+                sd((ep,), jnp.int32, sharding=sh_m),
+                sd((4096, 8192), jnp.float8_e4m3fn, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.bfloat16, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.bfloat16, sharding=sh_r),
+            ]
+            with pytest.raises(AssertionError, match="PREFILL_TOPK_PRUNE"):
+                jax.jit(lambda *xs: pl.reference_moe_bridge_and_ffn(*xs, mesh=mesh)).lower(*specs)
+    finally:
+        jax.clear_caches()
+        gc.collect()

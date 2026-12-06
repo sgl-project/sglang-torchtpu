@@ -1015,6 +1015,7 @@ def reference_moe_bridge_and_ffn(
             expert_tp=False,
             fp4_w4a16=False,
             block_scatter=True,
+            smem_window_strag_pruned=False,
         )
 
         # 6. Option 3A wunpool + post_feedforward_layernorm (scale_input=True) + residual + next norm
