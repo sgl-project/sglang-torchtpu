@@ -364,6 +364,15 @@ class TestPlanWaves(CustomTestCase):
         # Waves 1 and 2 giving up a unit would move clip 3's end to wave 3.
         self.assertEqual(hd.plan_waves(30, 6, 4, 0), hd.plan_waves(30, 6, 4))
 
+    def test_the_output_rank_is_an_index_into_the_decode_group(self):
+        # A decode group of global ranks 4..7 (a second data-parallel replica):
+        # the replica's rank 0 maps to its index in the group.
+        group = SimpleNamespace(ranks=[4, 5, 6, 7])
+        for owner, index in ((4, 0), (6, 2)):
+            replica = SimpleNamespace(ranks=[owner])
+            with patch.object(sgl_distributed, "get_replica_group", lambda: replica):
+                self.assertEqual(hd._output_rank(group), index)
+
     def test_rejects_what_cannot_be_dealt(self):
         with self.assertRaises(ValueError):
             hd.plan_waves(10, 3, 1)

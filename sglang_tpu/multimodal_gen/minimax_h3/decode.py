@@ -90,14 +90,12 @@ def install(vae) -> None:
     vae._all_gather_tiled_results = types.MethodType(_all_gather_tiled_results, vae)
 
 
-def _output_rank(group) -> int | None:
-    """The rank of ``group`` that writes the MP4: the replica's rank 0."""
+def _output_rank(group) -> int:
+    """The rank of ``group`` that writes the MP4: the replica's rank 0, which
+    the decode group holds (both are the replica's tp-sp-pp-cfg ranks)."""
     from sglang.multimodal_gen.runtime import distributed
 
-    if not distributed.model_parallel_is_initialized():
-        return None
-    owner = distributed.get_replica_group().ranks[0]
-    return group.ranks.index(owner) if owner in group.ranks else None
+    return group.ranks.index(distributed.get_replica_group().ranks[0])
 
 
 @dataclasses.dataclass
