@@ -194,13 +194,15 @@ class TestFlashAttention(CustomTestCase):
     def test_matches_the_reference_arithmetic(self):
         # Odd token counts: padded key rows and a ragged last query block.
         for batch, tokens, heads, seed, blocks in (
-            (2, 300, 4, 3, None),
+            (2, 300, 4, 3, 1),
             (1, 1797, 4, 0, 2),
-            (1, 1797, 2, 4, None),
+            (1, 1797, 2, 4, 3),
         ):
             q, k, v = _qkv(batch, tokens, heads, seed)
             parts = _parts(q, k, v)
-            call = functools.partial(fa.flash_call, batch, tokens, heads, blocks=blocks)
+            call = functools.partial(
+                fa.flash_call, batch, tokens, heads, rows=tokens, blocks=blocks
+            )
             kernel = _interpret(
                 lambda *p, interpret: call(interpret=interpret)(*p), *parts
             )
@@ -236,7 +238,7 @@ class TestFlashAttention(CustomTestCase):
                 _host_bits(
                     fa.flash_call(2, 60, 4, rows=64, blocks=b, interpret=True)(*parts)
                 )
-                for b in (None, 1, 2, 4)
+                for b in (1, 2, 4)
             ]
         self.assertTrue(all(np.array_equal(o[0], outs[0][0]) for o in outs))
 
@@ -251,10 +253,9 @@ class TestFlashAttention(CustomTestCase):
             for p in parts
         ]
         with jax.default_device(CPU):
-            out = np.asarray(fa.flash_call(1, 200, 2, interpret=True)(*parts))
-            out_nan = np.asarray(
-                fa.flash_call(1, 200, 2, interpret=True)(*[p[:, :200] for p in padded])
-            )
+            call = fa.flash_call(1, 200, 2, rows=200, blocks=2, interpret=True)
+            out = np.asarray(call(*parts))
+            out_nan = np.asarray(call(*[p[:, :200] for p in padded]))
         self.assertTrue(np.isfinite(out).all())
         np.testing.assert_array_equal(out, out_nan)
         exact = _exact_attention(q, k, v, 2).numpy()
