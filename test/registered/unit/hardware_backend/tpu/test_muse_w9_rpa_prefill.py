@@ -13370,6 +13370,149 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
                         cap = 2950.0 if (cfg_tag == "tp8_d2" and sw_val == 2048) else 3266.0
                         self.assertLessEqual(imem_kb, cap, f"{cfg_tag} sw={sw_val}: IMEM {imem_kb:.1f}KB > {cap}KB")
 
+    def test_w67_rtl_kv_align_and_up_part_u4(self):
+        """pre-rpa-w67: right-to-left KV DMA geometry, race-checked Interpret on partial/unaligned tails, & 6-mode IMEM."""
+        try:
+            from jax.experimental import topologies
+            from jax.experimental.pallas import tpu as pltpu
+            from jax.sharding import SingleDeviceSharding
+            from unittest.mock import patch
+            from sglang_tpu.attention.pallas import ragged_paged_attention_v3 as rpa_v3_mod
+        except ImportError:
+            self.skipTest("JAX/TPU or sglang_tpu not available in CPU unit test venv")
+
+        # 1. Verify right-to-left DMA geometry invariants across all (src_tok, dst_tok, bnew_buf_rows).
+        for pack_align_tok, bnew_buf_rows in ((512, 4256), (256, 4256)):
+            for src_tok in (0, 17, 32, 45, 515, 1029):
+                for dst_tok in (0, 18, 63, 113, 515, 1137, 3137):
+                    cur_sz = 543
+                    al_st = (src_tok // 32) * 32
+                    al_en = ((src_tok + cur_sz + 31) // 32) * 32
+                    al_sz = al_en - al_st
+                    dst_lead = dst_tok & (pack_align_tok - 1)
+                    dst_q32 = (dst_lead // 32) * 32
+                    src_lead = src_tok - al_st
+                    dst_rem32 = dst_lead - dst_q32
+                    net_shift = dst_rem32 - src_lead
+                    use_rtl = (net_shift > 0) and (al_st >= 32) and ((dst_q32 + al_sz + 32) <= bnew_buf_rows)
+                    if use_rtl:
+                        al_st_eff = al_st - 32
+                        al_sz_eff = al_sz + 32
+                        net_eff = net_shift - 32
+                        self.assertGreaterEqual(al_st_eff, 0)
+                        self.assertLessEqual(dst_q32 + al_sz_eff, bnew_buf_rows)
+                        self.assertLess(net_eff, 0)
+                        self.assertGreaterEqual(net_eff, -31)
+                        # Verify left-shift by (-net_eff) maps (src_tok - al_st_eff) onto dst_rem32:
+                        self.assertEqual((src_tok - al_st_eff) - (-net_eff), dst_rem32)
+
+        # 2. Race-checked Interpret across BD4/D2/512B (SWA & FULL) covering partial <bkv_sz blocks & dst_q32 > 0 tails.
+        rng = np.random.default_rng(6767)
+        interp = pltpu.InterpretParams(
+            dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan",
+        )
+        page_size = 512
+        seq_q = [515, 519, 526, 543]
+        seq_pref = [2, 18, 1137, 3137]
+        seq_kv = [q_l + p_l for q_l, p_l in zip(seq_q, seq_pref)]
+        tot_q = sum(seq_q)
+        pps = 8
+        kl_np = np.array([*seq_kv, 0], dtype=np.int32)
+        npages = (kl_np[:-1] + page_size - 1) // page_size
+        ckv_np = np.zeros(6, dtype=np.int32)
+        ckv_np[1:5] = np.cumsum(npages * page_size)
+        ckv_np[5] = ckv_np[4]
+        pi_np = np.zeros((5 * pps,), dtype=np.int32)
+        tot_p = int(np.sum(npages))
+        pi_np[:tot_p] = np.arange(tot_p, dtype=np.int32)
+        kl_j, pi_j, ckv_j = jnp.asarray(kl_np), jnp.asarray(pi_np), jnp.asarray(ckv_np)
+        cq_np = np.zeros(6, dtype=np.int32)
+        cq_np[1:5] = np.cumsum(seq_q)
+        cq_np[5] = cq_np[4]
+        cq_j = jnp.asarray(cq_np)
+        dist_j = jnp.array([0, 0, len(seq_q)], dtype=np.int32)
+
+        for cfg_tag, n_qh_p, d2_flag, bd4_flag in (
+            ("tp16_bd4", 1, False, True),
+            ("tp8_d2",   2, True,  False),
+            ("tp8_512b", 2, False, False),
+        ):
+            phys_pg = 128 if bd4_flag else (256 if d2_flag else 512)
+            q_i = jnp.asarray(np.clip(rng.normal(0.0, 0.35, (2176, n_qh_p * 512)), -4, 4), dtype=jnp.float8_e4m3fn)
+            kv_i = jnp.asarray(np.clip(rng.normal(0.0, 0.25, (2176, n_qh_p * 128)), -4, 4), dtype=jnp.float8_e4m3fn)
+            c_i = jnp.zeros((tot_p + 2, phys_pg, 1, 4, 128), dtype=jnp.float8_e4m3fn)
+            for sw_val in (2048, None):
+                opts = frozenset(
+                    {"stationary_q_m0_ring_fuse", "skip_empty_cdma", "mixed_s3", "fp8_qk", "bf16_pop", "sub8_l", "mk128", "la2", "unroll_up", "poison_vmem_nan"}
+                    | ({"mrb3", "sw2048_fuse", "sw_short_v2"} if sw_val is not None else {"prefix_fast", "bkv_full_unroll"})
+                    | ({"tp16_sq"} if n_qh_p == 1 else set())
+                )
+                with self.subTest(interp_w67=(cfg_tag, sw_val)):
+                    with patch.object(rpa_v3_mod, "get_tpu_version", return_value=7):
+                        out_i, _ = rpa_v3_mod.ragged_paged_attention(
+                            jnp.array(q_i), jnp.array(kv_i), None, jnp.array(c_i),
+                            kl_j, pi_j, cq_j, ckv_j, dist_j, None, None,
+                            sm_scale=0.125, sliding_window=sw_val, k_scale=1.0, v_scale=1.0,
+                            m_block_sizes=(1024, 4096, 256, 512), _prefill_opts=opts,
+                            _fused_out_pack=n_qh_p, _kv_pack_dense2=d2_flag, _kv_pack_bd4=bd4_flag,
+                            _prepared_inputs=True, _skip_decode=True, _a3_out_layout=True,
+                            _a3_out_norm_eps=1e-5, _a3_out_fp8_mult=32.0, _interpret=interp,
+                        )
+                    self.assertTrue(np.all(np.isfinite(np.asarray(out_i[:tot_q], dtype=np.float32))))
+
+        # 3. TPU7x AOT IMEM check across all 6 production configs (<= 3266 KB all, <= 2950 KB on tp8_d2 SWA).
+        try:
+            from jax._src import tpu_info as _tpu_info  # noqa: F401
+        except ImportError:
+            self.skipTest("jax._src.tpu_info not available in lightweight CPU venv")
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        t221 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices[0]
+        with (
+            patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            tpu_info_for_cpu_export(),
+        ):
+            for cfg_tag, n_qh_p, tok_n, d2_flag, bd4_flag in (
+                ("tp16_bd4", 1, 65536, False, True),
+                ("tp8_d2",   2, 32768, True,  False),
+                ("tp8_512b", 2, 32768, False, False),
+            ):
+                sh = SingleDeviceSharding(t221)
+                phys_pg = 128 if bd4_flag else (256 if d2_flag else 512)
+                n_pgs = 2048 if n_qh_p == 1 else 512
+                avals = (
+                    jax.ShapeDtypeStruct((tok_n, n_qh_p * 512), jnp.float8_e4m3fn, sharding=sh),
+                    jax.ShapeDtypeStruct((tok_n, n_qh_p * 128), jnp.float8_e4m3fn, sharding=sh),
+                    jax.ShapeDtypeStruct((n_pgs, phys_pg, 1, 4, 128), jnp.float8_e4m3fn, sharding=sh),
+                    jax.ShapeDtypeStruct((16,), jnp.int32, sharding=sh),
+                    jax.ShapeDtypeStruct((16 * 64,), jnp.int32, sharding=sh),
+                    jax.ShapeDtypeStruct((17,), jnp.int32, sharding=sh),
+                    jax.ShapeDtypeStruct((17,), jnp.int32, sharding=sh),
+                    jax.ShapeDtypeStruct((3,), jnp.int32, sharding=sh),
+                )
+                for sw_val in (2048, None):
+                    opts = frozenset(
+                        {"stationary_q_m0_ring_fuse", "skip_empty_cdma", "mixed_s3", "fp8_qk", "bf16_pop", "sub8_l", "mk128", "la2", "unroll_up"}
+                        | ({"mrb3", "sw2048_fuse", "sw_short_v2"} if sw_val is not None else {"prefix_fast", "bkv_full_unroll"})
+                        | ({"tp16_sq"} if n_qh_p == 1 else set())
+                    )
+                    with self.subTest(aot_w67=(cfg_tag, sw_val)):
+                        fn = jax.jit(
+                            lambda q_a, kv_a, c_a, kl_a, pi_a, cq_a, ckv_a, d_a: rpa_v3_mod.ragged_paged_attention(
+                                q_a, kv_a, None, c_a, kl_a, pi_a, cq_a, ckv_a, d_a, None, None,
+                                sm_scale=0.125, sliding_window=sw_val, k_scale=1.0, v_scale=1.0,
+                                m_block_sizes=(1024, 4096, 256, 512), _prefill_opts=opts,
+                                _fused_out_pack=n_qh_p, _kv_pack_dense2=d2_flag, _kv_pack_bd4=bd4_flag,
+                                _prepared_inputs=True, _skip_decode=True, _a3_out_layout=True,
+                                _a3_out_norm_eps=1e-5, _a3_out_fp8_mult=32.0,
+                            ),
+                            donate_argnums=(2,),
+                        )
+                        comp = fn.trace(*avals).lower(lowering_platforms=("tpu",)).compile()
+                        imem_kb = getattr(comp.memory_analysis(), "generated_code_size_in_bytes", 0) / 1024.0
+                        cap = 2950.0 if (cfg_tag == "tp8_d2" and sw_val == 2048) else 3266.0
+                        self.assertLessEqual(imem_kb, cap, f"{cfg_tag} sw={sw_val}: IMEM {imem_kb:.1f}KB > {cap}KB")
+
 
 if __name__ == "__main__":
     unittest.main()

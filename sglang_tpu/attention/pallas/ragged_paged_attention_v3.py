@@ -1451,12 +1451,11 @@ def _stationary_q_v2_process(
             def _up_partial_bd4():
                 use_bd4_sq1_part = use_mk128 and use_k64 and sq_kv_heads == 1
 
-                @pl.loop(s_start_unpack, s_full_end, unroll=False)
-                def _up_unm_bd4(s_loc):
+                def _emit_bd4_unm(s_loc):
                     pair_u32 = _bkv_slice_u32(
                         kv_u32_all, bkv_sem_idx, s_loc * 64, 64
                     )
-                    lo = pair_u32 & jnp.uint32(0xFFFF)
+                    lo = pair_u32
                     hi = pair_u32 >> jnp.uint32(16)
                     if use_bd4_c128:
                         _write_bd4_pair_sq1(
@@ -1470,8 +1469,9 @@ def _stationary_q_v2_process(
                     if use_bd4_sq1_part:
                         _write_bd4_pair_sq1(2 * (slot_base_s + s_loc), even_128)
                         return
+                    lo_m = pair_u32 & jnp.uint32(0xFFFF)
                     odd_128 = jnp.concatenate(
-                        [_roll64(lo), _roll64(hi)], axis=0
+                        [_roll64(lo_m), _roll64(hi)], axis=0
                     )
                     if use_mk128:
                         _write_unpacked_kv_slice(
@@ -1485,6 +1485,20 @@ def _stationary_q_v2_process(
                             slot_base_s + s_loc,
                             jnp.concatenate([even_128, odd_128], axis=0),
                         )
+
+                n_bd4_u = (s_full_end - s_start_unpack) // 4
+
+                @pl.loop(0, n_bd4_u, unroll=False)
+                def _up_unm_bd4_u(s_g):
+                    s0 = s_start_unpack + 4 * s_g
+                    for sub in range(4):
+                        _emit_bd4_unm(s0 + sub)
+
+                @pl.loop(
+                    s_start_unpack + 4 * n_bd4_u, s_full_end, unroll=False
+                )
+                def _up_unm_bd4_rem(s_loc):
+                    _emit_bd4_unm(s_loc)
 
                 @pl.when(
                     jnp.logical_and(has_tail_part, s_full_end >= s_start_unpack)
@@ -1564,12 +1578,11 @@ def _stationary_q_v2_process(
             @pl.when(jnp.logical_not(full_cond_d2))
             def _up_partial_d2():
 
-                @pl.loop(s_start_unpack, s_full_end, unroll=False)
-                def _up_unm_d2(s_loc):
+                def _emit_d2_unm(s_loc):
                     pair_u32 = _bkv_slice_u32(
                         kv_u32_all, bkv_sem_idx, s_loc * 128, 128
                     )
-                    lo_u32 = pair_u32 & jnp.uint32(0xFFFF)
+                    lo_u32 = pair_u32
                     hi_u32 = pair_u32 >> jnp.uint32(16)
                     if use_mk128:
                         if use_d2_c128:
@@ -1589,10 +1602,25 @@ def _stationary_q_v2_process(
                                 2 * (slot_base_s + s_loc) + 1, hi_u32
                             )
                     else:
+                        lo_m = pair_u32 & jnp.uint32(0xFFFF)
                         _write_unpacked_kv_slice(
                             slot_base_s + s_loc,
-                            jnp.concatenate([lo_u32, hi_u32], axis=0),
+                            jnp.concatenate([lo_m, hi_u32], axis=0),
                         )
+
+                n_d2_u = (s_full_end - s_start_unpack) // 4
+
+                @pl.loop(0, n_d2_u, unroll=False)
+                def _up_unm_d2_u(s_g):
+                    s0 = s_start_unpack + 4 * s_g
+                    for sub in range(4):
+                        _emit_d2_unm(s0 + sub)
+
+                @pl.loop(
+                    s_start_unpack + 4 * n_d2_u, s_full_end, unroll=False
+                )
+                def _up_unm_d2_rem(s_loc):
+                    _emit_d2_unm(s_loc)
 
                 @pl.when(
                     jnp.logical_and(has_tail_part, s_full_end >= s_start_unpack)
@@ -3614,58 +3642,118 @@ def _stationary_q_v2_process(
                         total_rows_st = lead_st + st_valid
                         full_rows_st = (total_rows_st // a3_row_align) * a3_row_align
 
-                        for s in range(sq_pairs):
-                            h0 = 2 * s
-                            h1 = 2 * s + 1
-                            c_sl = slice(s * 128, (s + 1) * 128)
-                            col_s = jnp.concatenate(
-                                [
-                                    _pair_col_bf16(
-                                        acc_ref[h0, :, t_sl],
-                                        acc_ref[h1, :, t_sl],
-                                        l_ref[h0, :, t_sl],
-                                        l_ref[h1, :, t_sl],
-                                    ).astype(jnp.float32),
-                                    zero_tail_st,
-                                ],
-                                axis=0,
+                        if use_a3_out_fp8 and sq_pairs > 4 and not interpret:
+                            row256_st = lax.broadcasted_iota(
+                                jnp.int32, (tq_sz, 128), 0
                             )
-                            col_s = jnp.where(row_iota_st < st_valid, col_s, 0.0)
-
-                            @pl.when(lead_st == 0)
-                            def _store_al_st(c_sl=c_sl, col_s=col_s):
-                                bo_x2_ref[st_slot, :, c_sl] = col_s.astype(
-                                    o_out_dtype
+                            zero_b_st = o_out_dtype(0.0)
+                            for s in range(sq_pairs):
+                                h0 = 2 * s
+                                h1 = 2 * s + 1
+                                c_sl = pl.ds(pl.multiple_of(s * 128, 128), 128)
+                                bo_x2_ref[st_slot, pl.ds(0, tq_sz), c_sl] = (
+                                    jnp.where(
+                                        row256_st < st_valid,
+                                        _pair_col_bf16(
+                                            acc_ref[h0, :, t_sl],
+                                            acc_ref[h1, :, t_sl],
+                                            l_ref[h0, :, t_sl],
+                                            l_ref[h1, :, t_sl],
+                                        ),
+                                        zero_b_st,
+                                    )
                                 )
 
+                            @pl.when(lead_st == 0)
+                            def _store_al_st_u32():
+                                bo_x2_ref[
+                                    st_slot, pl.ds(tq_sz, a3_row_align), :
+                                ] = jnp.zeros_like(bo_carry_ref)
+
                             @pl.when(lead_st > 0)
-                            def _store_sh_st(c_sl=c_sl, col_s=col_s):
-                                shifted = col_s
-                                for sh in a3_roll_shifts:
-                                    r_st = (
-                                        jnp.roll(shifted, shift=sh, axis=0)
-                                        if interpret
-                                        else pltpu.roll(shifted, shift=sh, axis=0)
+                            def _store_sh_st_u32():
+                                bo_u32_st = bo_x2_ref.at[st_slot].bitcast(
+                                    jnp.uint32
+                                )
+                                carry_u32_st = bo_carry_ref.bitcast(jnp.uint32)
+                                orp_st = _prep_u32_right_params(lead_st)
+
+                                @pl.loop(0, sq_pairs, unroll=False)
+                                def _sh_st_pair_u32(s_st):
+                                    c_sl_st = pl.ds(
+                                        pl.multiple_of(s_st * 128, 128), 128
                                     )
-                                    shifted = jnp.where(
-                                        (lead_st & sh) != 0,
-                                        r_st,
-                                        shifted,
+                                    bo_u32_st[
+                                        pl.ds(tq_sz // 4, 8), c_sl_st
+                                    ] = _shift_right_u32_chunk_p(
+                                        bo_u32_st,
+                                        0,
+                                        tq_sz // 32,
+                                        c_sl_st,
+                                        carry_u32_st[:, c_sl_st],
+                                        orp_st,
                                     )
-                                carry_s = bo_carry_ref[:, c_sl].astype(jnp.float32)
-                                carry_pad = jnp.concatenate(
+                        else:
+                            for s in range(sq_pairs):
+                                h0 = 2 * s
+                                h1 = 2 * s + 1
+                                c_sl = slice(s * 128, (s + 1) * 128)
+                                col_s = jnp.concatenate(
                                     [
-                                        carry_s,
-                                        jnp.zeros((tq_sz, 128), jnp.float32),
+                                        _pair_col_bf16(
+                                            acc_ref[h0, :, t_sl],
+                                            acc_ref[h1, :, t_sl],
+                                            l_ref[h0, :, t_sl],
+                                            l_ref[h1, :, t_sl],
+                                        ).astype(jnp.float32),
+                                        zero_tail_st,
                                     ],
                                     axis=0,
                                 )
-                                merged = jnp.where(
-                                    row_iota_st < lead_st, carry_pad, shifted
+                                col_s = jnp.where(
+                                    row_iota_st < st_valid, col_s, 0.0
                                 )
-                                bo_x2_ref[st_slot, :, c_sl] = merged.astype(
-                                    o_out_dtype
-                                )
+
+                                @pl.when(lead_st == 0)
+                                def _store_al_st(c_sl=c_sl, col_s=col_s):
+                                    bo_x2_ref[st_slot, :, c_sl] = col_s.astype(
+                                        o_out_dtype
+                                    )
+
+                                @pl.when(lead_st > 0)
+                                def _store_sh_st(c_sl=c_sl, col_s=col_s):
+                                    shifted = col_s
+                                    for sh in a3_roll_shifts:
+                                        r_st = (
+                                            jnp.roll(shifted, shift=sh, axis=0)
+                                            if interpret
+                                            else pltpu.roll(
+                                                shifted, shift=sh, axis=0
+                                            )
+                                        )
+                                        shifted = jnp.where(
+                                            (lead_st & sh) != 0,
+                                            r_st,
+                                            shifted,
+                                        )
+                                    carry_s = bo_carry_ref[:, c_sl].astype(
+                                        jnp.float32
+                                    )
+                                    carry_pad = jnp.concatenate(
+                                        [
+                                            carry_s,
+                                            jnp.zeros((tq_sz, 128), jnp.float32),
+                                        ],
+                                        axis=0,
+                                    )
+                                    merged = jnp.where(
+                                        row_iota_st < lead_st,
+                                        carry_pad,
+                                        shifted,
+                                    )
+                                    bo_x2_ref[st_slot, :, c_sl] = merged.astype(
+                                        o_out_dtype
+                                    )
 
                         bo_carry_ref[...] = bo_x2_ref[
                             st_slot,
@@ -10848,40 +10936,63 @@ def _ragged_paged_attention_kernel_loop(
             sem_new = sems.at[5, bkv_sem_idx]
             new_kv_len_start = q_end - kv_left_frm_new
 
-            def _start_new_2d_dma(src_tok, dst_tok_in_blk, cur_sz):
-                al_src_st = pl.multiple_of((src_tok // 32) * 32, 32)
-                al_src_en = pl.multiple_of(cdiv(src_tok + cur_sz, 32) * 32, 32)
-                al_src_sz = pl.multiple_of(al_src_en - al_src_st, 32)
+            can_fuse_kv_shl = (
+                (kv_pack_bd4 or kv_pack_dense2)
+                and kv_dtype == jnp.float8_e4m3fn
+                and not interpret
+            )
+
+            def _rtl_2d_geom(src_tok, dst_tok_in_blk, cur_sz):
+                al_src_st = (src_tok // 32) * 32
+                al_src_en = cdiv(src_tok + cur_sz, 32) * 32
+                al_src_sz = al_src_en - al_src_st
                 dst_lead = dst_tok_in_blk & (pack_align_tok - 1)
-                dst_q32 = pl.multiple_of((dst_lead // 32) * 32, 32)
+                dst_q32 = (dst_lead // 32) * 32
+                src_lead = src_tok - al_src_st
+                dst_rem32 = dst_lead - dst_q32
+                net_shift = dst_rem32 - src_lead
+                use_rtl = (
+                    jnp.logical_and(
+                        net_shift > 0,
+                        jnp.logical_and(
+                            al_src_st >= 32,
+                            (dst_q32 + al_src_sz + 32) <= bnew_buf_rows,
+                        ),
+                    )
+                    if can_fuse_kv_shl
+                    else jnp.bool_(False)
+                )
+                al_st_eff = pl.multiple_of(
+                    jnp.where(use_rtl, al_src_st - 32, al_src_st), 32
+                )
+                al_sz_eff = pl.multiple_of(
+                    jnp.where(use_rtl, al_src_sz + 32, al_src_sz), 32
+                )
+                dst_q32_eff = pl.multiple_of(dst_q32, 32)
+                net_eff = jnp.where(use_rtl, net_shift - 32, net_shift)
+                return al_st_eff, al_sz_eff, dst_q32_eff, dst_rem32, net_eff
+
+            def _start_new_2d_dma(src_tok, dst_tok_in_blk, cur_sz):
+                al_st_eff, al_sz_eff, dst_q32, _, _ = _rtl_2d_geom(
+                    src_tok, dst_tok_in_blk, cur_sz
+                )
                 _async_copy(
-                    kv_hbm_ref.at[pl.ds(al_src_st, al_src_sz), :],
-                    bnew_kv_ref.at[bkv_sem_idx, pl.ds(dst_q32, al_src_sz), :],
+                    kv_hbm_ref.at[pl.ds(al_st_eff, al_sz_eff), :],
+                    bnew_kv_ref.at[bkv_sem_idx, pl.ds(dst_q32, al_sz_eff), :],
                     sem_new,
                     wait=False,
                 )
 
             def _wait_align_new_2d(src_tok, dst_tok_in_blk, cur_sz):
-                al_src_st = pl.multiple_of((src_tok // 32) * 32, 32)
-                al_src_en = pl.multiple_of(cdiv(src_tok + cur_sz, 32) * 32, 32)
-                al_src_sz = pl.multiple_of(al_src_en - al_src_st, 32)
-                dst_lead = dst_tok_in_blk & (pack_align_tok - 1)
-                dst_q32 = pl.multiple_of((dst_lead // 32) * 32, 32)
+                _, al_sz_eff, dst_q32, dst_rem32, net_shift = _rtl_2d_geom(
+                    src_tok, dst_tok_in_blk, cur_sz
+                )
                 n_dst = bnew_kv_ref.at[
-                    bkv_sem_idx, pl.ds(dst_q32, al_src_sz), :
+                    bkv_sem_idx, pl.ds(dst_q32, al_sz_eff), :
                 ]
                 _async_copy(src=n_dst, dst=n_dst, sem=sem_new, wait=True)
-                src_lead = src_tok - al_src_st
-                dst_rem32 = dst_lead - dst_q32
-                net_shift = dst_rem32 - src_lead
                 n_cols_128 = kv_cols_2d // 128
-
-                can_fuse_kv_shl = (
-                    (kv_pack_bd4 or kv_pack_dense2)
-                    and kv_dtype == jnp.float8_e4m3fn
-                    and not interpret
-                )
-                skip_kv_shl_vmem = can_fuse_kv_shl and (dst_q32 == 0)
+                skip_kv_shl_vmem = can_fuse_kv_shl
 
                 @pl.when(
                     jnp.logical_and(net_shift < 0, jnp.logical_not(skip_kv_shl_vmem))
@@ -10995,13 +11106,7 @@ def _ragged_paged_attention_kernel_loop(
                                     bkv_sem_idx, pl.ds(base_r, 128), c_sl
                                 ] = blk[32:160]
                 return jnp.where(
-                    jnp.logical_and(net_shift < 0, dst_q32 == 0)
-                    if (
-                        (kv_pack_bd4 or kv_pack_dense2)
-                        and kv_dtype == jnp.float8_e4m3fn
-                        and not interpret
-                    )
-                    else jnp.bool_(False),
+                    net_shift < 0 if can_fuse_kv_shl else jnp.bool_(False),
                     -net_shift,
                     jnp.int32(0),
                 )
