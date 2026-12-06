@@ -1809,9 +1809,9 @@ class TestVouchedHeads(CustomTestCase):
     def test_the_tally_counts_the_models_own_heads(self):
         # The model has 1 of the stack's 2 heads (pack.padded_heads added the
         # other, a zero head). The op counts the heads a step tried when it
-        # kept the try, the zero head too; the stack's tally keeps the
-        # model's. Step 2 tries 3 heads, 1 of them the zero head, and keeps
-        # the try; step 3 is recomputed.
+        # kept the try, the zero head too; end_request keeps the model's.
+        # Step 2 tries 3 heads, 1 of them the zero head, and keeps the try;
+        # step 3 is recomputed.
         vouched = torch.tensor([[1, 0], [1, 1]], dtype=torch.int32)
         steps = iter(((0, 0), (0, 3), (1, 0)))
 
