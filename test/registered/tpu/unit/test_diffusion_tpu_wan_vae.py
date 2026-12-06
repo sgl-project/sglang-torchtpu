@@ -279,26 +279,6 @@ class TestPaddedConvOut(_WanVAECase):
                 # A stale padded copy would decode with the old weights.
                 torch.testing.assert_close(actual, expected, rtol=0, atol=1e-5)
 
-    def test_wide_output_passes_a_fusion_barrier_before_the_cut(self):
-        # A graph compiler could otherwise fold the cut into the convolution and
-        # run it at 3 channels again.
-        vae = _tiny_vae()
-        z = _latents(frames=2)
-        self._install()
-        seen = []
-
-        def recording_barrier(x):
-            seen.append(x.shape[1])
-            return x
-
-        with (
-            patch.object(wan_vae.current_platform, "fusion_barrier", recording_barrier),
-            torch.no_grad(),
-        ):
-            out = vae.decode(z)
-        self.assertEqual(seen, [128] * z.shape[2])
-        self.assertEqual(out.shape[1], 3)
-
     def test_narrower_target_leaves_conv_out_alone(self):
         vae = _tiny_vae()
         self._install(channels=3)

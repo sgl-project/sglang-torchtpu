@@ -41,7 +41,6 @@ import logging
 import torch
 import torch.nn.functional as F
 
-from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang_tpu.envs import envs
 
 logger = logging.getLogger(__name__)
@@ -97,9 +96,8 @@ def pad_conv_out(decoder, channels: int | None) -> None:
 
     The weights and bias are zero-padded to ``channels`` outputs, afresh on
     every call (once a decode, so in-place weight updates carry over), and the
-    output is cut back to the real channels behind a fusion barrier, so a graph
-    compiler keeps the wide convolution. Each kept channel is the same sum of
-    the same products.
+    output is cut back to the real channels. Each kept channel is the same sum
+    of the same products.
     """
     conv = getattr(decoder, "conv_out", None)
     if conv is None or channels is None or conv.out_channels >= channels:
@@ -128,7 +126,7 @@ def pad_conv_out(decoder, channels: int | None) -> None:
             conv.dilation,
             conv.groups,
         )
-        return current_platform.fusion_barrier(out)[:, : weight.shape[0]]
+        return out[:, : weight.shape[0]]
 
     conv._conv_forward = conv_forward
 
