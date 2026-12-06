@@ -1486,7 +1486,7 @@ def _stationary_q_v2_process(
                             jnp.concatenate([even_128, odd_128], axis=0),
                         )
 
-                n_bd4_u = (s_full_end - s_start_unpack) // 4
+                n_bd4_u = jnp.maximum(s_full_end - s_start_unpack, 0) // 4
 
                 @pl.loop(0, n_bd4_u, unroll=False)
                 def _up_unm_bd4_u(s_g):
@@ -1608,7 +1608,7 @@ def _stationary_q_v2_process(
                             jnp.concatenate([lo_m, hi_u32], axis=0),
                         )
 
-                n_d2_u = (s_full_end - s_start_unpack) // 4
+                n_d2_u = jnp.maximum(s_full_end - s_start_unpack, 0) // 4
 
                 @pl.loop(0, n_d2_u, unroll=False)
                 def _up_unm_d2_u(s_g):
@@ -3642,7 +3642,7 @@ def _stationary_q_v2_process(
                         total_rows_st = lead_st + st_valid
                         full_rows_st = (total_rows_st // a3_row_align) * a3_row_align
 
-                        if use_a3_out_fp8 and sq_pairs > 4 and not interpret:
+                        if use_a3_out_fp8 and not interpret:
                             row256_st = lax.broadcasted_iota(
                                 jnp.int32, (tq_sz, 128), 0
                             )
@@ -3678,8 +3678,7 @@ def _stationary_q_v2_process(
                                 carry_u32_st = bo_carry_ref.bitcast(jnp.uint32)
                                 orp_st = _prep_u32_right_params(lead_st)
 
-                                @pl.loop(0, sq_pairs, unroll=False)
-                                def _sh_st_pair_u32(s_st):
+                                def _emit_sh_st_pair_u32(s_st):
                                     c_sl_st = pl.ds(
                                         pl.multiple_of(s_st * 128, 128), 128
                                     )
@@ -3693,6 +3692,15 @@ def _stationary_q_v2_process(
                                         carry_u32_st[:, c_sl_st],
                                         orp_st,
                                     )
+
+                                if sq_pairs <= 4:
+                                    for s_st in range(sq_pairs):
+                                        _emit_sh_st_pair_u32(s_st)
+                                else:
+
+                                    @pl.loop(0, sq_pairs, unroll=False)
+                                    def _sh_st_pair_u32(s_st):
+                                        _emit_sh_st_pair_u32(s_st)
                         else:
                             for s in range(sq_pairs):
                                 h0 = 2 * s
