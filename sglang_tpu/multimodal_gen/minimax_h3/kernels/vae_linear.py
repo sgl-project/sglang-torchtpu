@@ -122,7 +122,7 @@ def row_block(rows: int, per_row: int, fixed: int, budget: int) -> int:
     while cap > 16 and cap * per_row + fixed > budget:
         cap -= 16
     blocks = -(-rows // cap)
-    return min(round_up(-(-rows // blocks), 16), round_up(rows, 16))
+    return round_up(-(-rows // blocks), 16)
 
 
 def dot(a, b):

@@ -58,24 +58,13 @@ NN_DIMS = (((1,), (0,)), ((), ()))
 SCORE_BOUND = math.sqrt(HEAD_DIM)
 # Shift-lane value of padding keys: their scores become ~-2.4e38, exp 0.
 MASK_VALUE = -0.7 * float(np.finfo(np.float32).max)
-# Query rows a block takes at most (VMEM holds a block's float32 scores and
-# bf16 probabilities against every key).
-MAX_QUERY_BLOCK = 640
 # Keys the kernel takes (K/V parts, their input blocks and the score tiles of
 # a query block grow with the key count).
 MAX_KEYS = 2048
-# VMEM the kernel may use (tpu7x has 64 MiB a TensorCore). At 1,797 tokens it
-# needs 20-24 MiB; a 32 MiB limit adds VMEM-to-VMEM copy loops for the query
-# blocks to every grid step (compile-only tpu7x), 48 MiB does not.
+# VMEM the kernel may use (tpu7x has 64 MiB a TensorCore). At 1,800 rows in two
+# query blocks it needs 26.2 MiB; under 48 MiB its program is shorter than
+# under 32 or 40 MiB (compile-only tpu7x).
 VMEM_LIMIT_BYTES = 48 << 20
-
-
-def query_block(seq: int) -> int:
-    """Query rows a grid cell takes: the fewest blocks of at most
-    MAX_QUERY_BLOCK rows, each a multiple of 16 (bf16 sublane tiles),
-    covering ``seq`` (1,797 tokens: 3 blocks of 608 rows)."""
-    blocks = -(-seq // MAX_QUERY_BLOCK)
-    return round_up(-(-seq // blocks), 16)
 
 
 def _kernel(
@@ -174,24 +163,20 @@ def flash_call(
     seq: int,
     heads: int,
     *,
-    rows=None,
-    blocks=None,
+    rows,
+    blocks,
     interpret=False,
 ):
     """``pallas_call`` over the bf16 parts (qh, ql, kh, kl, vh, vl), each
-    [batch, rows, heads * 64] (rows: seq unless given; keys from seq on are
-    masked) -> the float32 output, the same layout. ``blocks`` (query blocks
-    a unit; default :func:`query_block`'s) leaves every output element's
-    arithmetic as it is."""
-    rows = seq if rows is None else rows
+    [batch, rows, heads * 64] (keys from ``seq`` on are masked) -> the float32
+    output, the same layout. A unit's rows go in ``blocks`` query blocks of
+    whole bf16 sublane tiles (1,800 rows in 2: 912 each); the block count
+    leaves every output element's arithmetic as it is."""
     if heads % 2:
         raise ValueError(f"heads must be even, got {heads}")
     if not seq <= rows <= MAX_KEYS:
         raise ValueError(f"{seq} tokens in {rows} rows, at most {MAX_KEYS}")
-    if blocks is not None:
-        bq = round_up(-(-rows // blocks), 16)
-    else:
-        bq = query_block(rows)
+    bq = round_up(-(-rows // blocks), 16)
     kp = round_up(seq, LANES)
     q_spec = pl.BlockSpec((None, bq, LANES), lambda b, p, i: (b, i, p))
     # The whole (padded) key range: rows from seq on are masked in-kernel.

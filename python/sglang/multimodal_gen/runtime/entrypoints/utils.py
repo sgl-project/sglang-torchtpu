@@ -44,7 +44,7 @@ logger = init_logger(__name__)
 _MAX_CACHED_CUDA_VIDEO_BUFFER_BYTES = 1024 * 1024 * 1024
 _MAX_CUDA_VIDEO_CONVERSION_CHUNK_BYTES = 128 * 1024 * 1024
 _MAX_PARALLEL_CUDA_VIDEO_SAVES = 2
-# HostVideoEncoder copies converted frames to the host in batches of at least
+# HostVideoEncoder copies converted frames to the host in batches of about
 # this many bytes (16 frames at 1344x768): on TPU every copy holds up the
 # decode, so a few large copies beat many small ones.
 _HOST_VIDEO_COPY_BYTES = 48 * 1024 * 1024

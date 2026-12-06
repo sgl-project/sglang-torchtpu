@@ -31,17 +31,6 @@ def bf16_parts(t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return hi, lo.to(torch.bfloat16).float()
 
 
-def split_fp16(t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """An fp16 tensor as bf16 (hi, lo) with ``hi + lo == t`` exactly; an
-    infinity gives (inf, 0), a NaN (nan, nan)."""
-    if t.dtype != torch.float16:
-        raise TypeError(f"split_fp16 takes fp16, got {t.dtype}")
-    hi = t.to(torch.bfloat16)
-    lo = t.float() - hi.float()
-    lo = torch.where(torch.isinf(t), torch.zeros_like(lo), lo)
-    return hi, lo.to(torch.bfloat16)
-
-
 def three_products(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     """hi*hi + hi*lo + lo*hi of the bf16 parts of float32 x and of weight
     [n, k] (fp16, or its bits as int16) or its held split [2, n, k]."""
@@ -127,15 +116,8 @@ def flash_parts(qh, ql, kh, kl, vh, vl, seq=None):
 def split_weight(bits):
     """int16 fp16 bits [n, k] -> bf16 [2, n, k], their exact hi and lo."""
     with torch.autocast(device_type=bits.device.type, enabled=False):
-        return torch.stack(split_fp16(bits.view(torch.float16)))
+        return torch.stack(bf16_parts(bits.view(torch.float16).float())).bfloat16()
 
 
 # The fused ops' arithmetic in the order kernels/vae_fused.py ops() returns them.
 OPS = (fused_qkv, fused_residual, fused_gate, flash_parts, split_weight)
-
-
-def flash_attention(q, k, v):
-    """softmax(q k^T / 8) v as the flash kernel computes it, on fp16
-    [batch, tokens, heads * 64] q/k/v, rounded to fp16 once."""
-    parts = [p for t in (q, k, v) for p in bf16_parts(t.float())]
-    return flash_parts(*parts).to(torch.float16)
