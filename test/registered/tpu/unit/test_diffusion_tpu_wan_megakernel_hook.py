@@ -408,7 +408,6 @@ class TestEnable(CustomTestCase):
                         patch.object(hook, "unsupported_reason", lambda m: None)
                     )
                 stack.enter_context(patch.object(hook, name, value))
-                self.model.__dict__.pop(hook._STATE, None)
                 with self.assertLogs(hook.logger, "WARNING") as logs:
                     self.assertFalse(hook.enable(self.model))
                 self.assertIn("Wan megakernel off", logs.output[-1])
@@ -437,8 +436,6 @@ class TestEnable(CustomTestCase):
         state = self.model.__dict__[hook._STATE]
         self.assertEqual(state.tiling.up_chunks, 8)
         self.assertEqual(tuple(state.weights), pack.WEIGHT_ORDER)
-        self.assertTrue(hook.enable(self.model))  # packed once
-        self.assertIs(self.model.__dict__[hook._STATE], state)
 
 
 @contextlib.contextmanager
@@ -669,7 +666,7 @@ class TestCrossKv(CustomTestCase):
         ]
         self.state = types.SimpleNamespace(config=None, tiling=Tiling())
         cross_kv = patch.object(
-            pack, "cross_kv", lambda m, ctx, cfg: (ctx.float().sum(), ctx.shape)
+            pack, "cross_kv", lambda m, ctx: (ctx.float().sum(), ctx.shape)
         )
         cross_keys = patch.object(pack, "cross_keys", lambda k2, v2, c: (c, None))
         for p in (cross_kv, cross_keys):
@@ -814,7 +811,7 @@ class _ForwardFixture(CustomTestCase):
         import sglang.multimodal_gen.runtime.distributed as sgl_dist
 
         for p in (
-            patch.object(pack, "cross_kv", lambda model, ctx, cfg: (k2, k2 + 1)),
+            patch.object(pack, "cross_kv", lambda model, ctx: (k2, k2 + 1)),
             patch.object(
                 pack,
                 "cross_keys",

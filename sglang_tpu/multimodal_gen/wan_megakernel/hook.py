@@ -164,8 +164,6 @@ def _projections(block) -> tuple:
 
 def unsupported_reason(model) -> str | None:
     """Why this rank cannot run ``model``'s blocks through the kernel, or None."""
-    from torch.distributed.tensor import DTensor
-
     from sglang.multimodal_gen import envs as gen_envs
     from sglang.multimodal_gen.runtime.distributed.parallel_state import (
         get_classifier_free_guidance_world_size,
@@ -174,7 +172,6 @@ def unsupported_reason(model) -> str | None:
         get_ulysses_ctx,
         get_world_size,
     )
-    from sglang.multimodal_gen.runtime.layers.attention.layer import USPAttention
     from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
         RESIDENT,
     )
@@ -215,16 +212,11 @@ def unsupported_reason(model) -> str | None:
     for b in model.blocks:
         if type(b) is not wanvideo.WanTransformerBlock or b.use_offline_qk_rotation:
             return f"unsupported block {type(b).__name__}"
-        if not isinstance(b.attn1, USPAttention) or b.attn1.backend.is_sparse:
-            return f"sparse self-attention ({type(b.attn1).__name__})"
+        if b.attn1.backend.is_sparse:
+            return f"sparse self-attention ({b.attn1.backend.name})"
         for m in _projections(b):
-            w = m.weight
-            if (
-                isinstance(w, DTensor)
-                or w.dtype != torch.bfloat16
-                or w.device.type == "cpu"
-            ):
-                return "projections are not plain bf16 device tensors (FSDP, offload, quantization)"
+            if m.weight.dtype != torch.bfloat16:
+                return "projections are not plain bf16 (quantization)"
     config = pack.config_from_model(model)
     if config.heads % ulysses:
         return f"{config.heads} heads do not split over Ulysses {ulysses}"
@@ -244,8 +236,6 @@ def _check_op_machinery(cfg_ranks: int, sp: int) -> None:
 
 def enable(model) -> bool:
     """Pack ``model``'s blocks, if every rank can run the kernel."""
-    if model.__dict__.get(_STATE, False) is not False:
-        return is_packed(model)
     reason, error = _try("the support check", unsupported_reason, model)
     reason = _ranks_agree(error or reason)
     if reason is not None:
@@ -370,7 +360,7 @@ def _cross_kv(model, state, text, b, batch, loop):
             return entry[1]
     sample = text[b : b + 1] if text.shape[0] == batch else text
     ctx = model.condition_embedder.text_embedder(sample)
-    k2, v2 = pack.cross_kv(model, ctx[0].to(torch.bfloat16), state.config)
+    k2, v2 = pack.cross_kv(model, ctx[0].to(torch.bfloat16))
     kv = (k2, v2, *pack.cross_keys(k2, v2, state.tiling.cross_keys))
     if cache is not None:
         for stale in [k for k in cache if k[0] != id(model)]:
@@ -478,13 +468,6 @@ def forward(
     )
 
     state = model.__dict__[_STATE]
-    if not isinstance(encoder_hidden_states, torch.Tensor):
-        encoder_hidden_states = encoder_hidden_states[0]
-    if (
-        isinstance(encoder_hidden_states_image, list)
-        and len(encoder_hidden_states_image) > 0
-    ):
-        raise RuntimeError("Wan megakernel: image embeddings are not supported")
     batch_ctx = get_forward_context().forward_batch
     if getattr(batch_ctx, "did_sp_shard_latents", False):
         # sglang shards a latent by frames only for a request with
@@ -495,10 +478,6 @@ def forward(
         )
     sp, rank = get_ulysses_ctx()
     batch = hidden_states.shape[0]
-    if timestep.dim() != 1 or timestep.shape[0] not in (1, batch):
-        raise RuntimeError(
-            f"Wan megakernel takes scalar timesteps a sample (got {tuple(timestep.shape)})"
-        )
 
     def pick(t, b):  # sample b of a per-sample tensor, or the one shared by all
         return t[b : b + 1] if t.shape[0] == batch else t
