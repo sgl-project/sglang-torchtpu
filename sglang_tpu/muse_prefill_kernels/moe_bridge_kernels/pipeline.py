@@ -4438,7 +4438,7 @@ def fused_moe_full_bridge_and_ffn(
                     fused_rs_smem_rows(_size_m_p, ep_size, False)
                     if (
                         precomputed_routing is not None
-                        and _size_m_p >= 524_289
+                        and _size_m_p >= 524_288
                         and t_local >= 256
                         and t_local % 256 == 0
                     )
