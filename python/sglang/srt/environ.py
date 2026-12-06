@@ -2686,6 +2686,9 @@ class Envs:
     # TPU slice by assigning half the chips to prefill and half to decode.
     # This is intended primarily for development and is not for production use.
     SGLANG_TPU_PD_COLOCATED = EnvBool(False)
+    # Maximum number of in-flight decode KV transfers admitted into
+    # DecodeTransferQueue at once on TPU (<= 0 disables the cap).
+    SGLANG_TPU_DISAGG_DECODE_MAX_TRANSFER_REQUESTS = EnvInt(0)
 
     # Qwen3.5 and GDN
     SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV = EnvBool(True)
