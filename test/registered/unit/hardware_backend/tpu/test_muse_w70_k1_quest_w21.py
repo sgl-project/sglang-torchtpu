@@ -1819,6 +1819,216 @@ class MuseW70K1QuestW21Test(unittest.TestCase):
                 self.assertLessEqual(imem_kb, 3266.0)
         jax.clear_caches()
 
+    def test_w26_quest_q1_q2_s1_0ulp_and_aot(self):
+        """w26: Quest Q1 (2-buf q_stage_vmem), Q2 (lead_q==0 skip roll), S1 (skip_pg_2d) + AOT IMEM."""
+        from sglang_tpu.attention.pallas import ragged_paged_attention_v3 as rpa_v3_mod
+
+        rng = np.random.default_rng(2626)
+        interp = pltpu.InterpretParams(detect_races=True, uninitialized_memory="nan")
+
+        def _cos(a, b):
+            af = np.asarray(a, np.float32).reshape(-1)
+            bf = np.asarray(b, np.float32).reshape(-1)
+            return float(np.dot(af, bf) / (np.linalg.norm(af) * np.linalg.norm(bf) + 1e-12))
+
+        opts_bd4 = frozenset({
+            "stationary_q_m0_ring_fuse", "skip_empty_cdma", "prefix_fast",
+            "staged_qo", "gqa8", "fp8_qk", "bf16_pop", "sub8_l",
+            "mk128", "la2", "unroll_up", "bkv_full_unroll", "sb_od", "tp16_sq", "w9",
+        })
+        opts_d2 = opts_bd4 - {"tp16_sq", "w9"}
+
+        # 1) Q1 (n_st >= 2 async double-buffer) + Q2 (lead_q == 0 vs lead_q == 13):
+        # Compare seq1 run solo (lead_q=0) vs after seq0 of 525 tokens (lead_q=13).
+        page_size = 512
+        bkv_sz = 512
+        bq_sz = 512
+        pps = 6
+        tot_pgs = 16
+        n_s = 4
+        t0_pad = 525
+        t1 = 1024
+        q_solo = jnp.asarray(rng.normal(0.0, 0.15, (t1, 512)), jnp.bfloat16)
+        kv_solo = jnp.asarray(rng.normal(0.0, 0.15, (t1, 128)), jnp.float8_e4m3fn)
+        kv_pre0 = jnp.asarray(rng.normal(0.0, 0.15, (1536, 128)), jnp.float8_e4m3fn)
+        kv_pre1 = jnp.asarray(rng.normal(0.0, 0.15, (1536, 128)), jnp.float8_e4m3fn)
+
+        kvc_init = jnp.full((tot_pgs, page_size // 4, 1, 4, 128), np.nan, dtype=jnp.float8_e4m3fn)
+        ks_init = jnp.full((tot_pgs, 4, 256), np.nan, dtype=jnp.float8_e4m3fn)
+        pg_seed = jnp.asarray(np.concatenate([np.arange(pps, dtype=np.int32), 6 + np.arange(pps, dtype=np.int32), np.zeros((2 * pps,), dtype=np.int32)]))
+        ckv_all = jnp.arange(n_s + 1, dtype=jnp.int32) * (pps * page_size)
+
+        kvc_seeded, ks_seeded = rpa_v3_mod.write_kv_only_rpa_v3(
+            jnp.concatenate([kv_pre0, kv_pre1], axis=0),
+            kvc_init,
+            jnp.array([1536, 1536, 0, 0], jnp.int32),
+            pg_seed,
+            jnp.array([0, 1536, 3072, 3072, 3072], jnp.int32),
+            ckv_all,
+            jnp.array([0, 0, 2], jnp.int32),
+            interpret=True,
+            kv_pack_bd4=True,
+            k_summary=ks_init,
+            k_summary_mirror_64=True,
+        )
+
+        pg_solo = jnp.asarray(np.tile(6 + np.arange(pps, dtype=np.int32), n_s))
+        o_solo, _, _ = rpa_v3_mod.ragged_paged_attention(
+            jnp.array(q_solo, copy=True), jnp.array(kv_solo, copy=True), None,
+            jnp.array(kvc_seeded, copy=True),
+            jnp.array([1536 + t1, 0, 0, 0], jnp.int32), pg_solo,
+            jnp.array([0, t1, t1, t1, t1], jnp.int32), ckv_all,
+            jnp.array([0, 0, 1], jnp.int32),
+            None, None, sm_scale=0.125, m_block_sizes=(bq_sz, bkv_sz, 256, 512),
+            _prefill_opts=opts_bd4, _fused_out_pack=1, _prepared_inputs=True,
+            _skip_decode=True, _a3_out_layout=True, _kv_pack_dense2=False, _kv_pack_bd4=True,
+            _interpret=interp, k_summary=jnp.array(ks_seeded, copy=True),
+            _prefill_topk_quest=True, _prefill_topk_slices=4, _prefill_topk_sink_slices=1,
+            _prefill_topk_tail_local=256, _prefill_topk_global_k=2,
+            _prefill_topk_qstride=16, _prefill_topk_k1_bq=bq_sz, _prefill_topk_in_kernel=True,
+        )
+
+        q_p0 = jnp.asarray(rng.normal(0.0, 0.15, (t0_pad, 512)), jnp.bfloat16)
+        kv_p0 = jnp.asarray(rng.normal(0.0, 0.15, (t0_pad, 128)), jnp.float8_e4m3fn)
+        pad_tail = (-(t0_pad + t1)) % 32
+        o_pair, _, _ = rpa_v3_mod.ragged_paged_attention(
+            jnp.concatenate([q_p0, q_solo, jnp.zeros((pad_tail, 512), jnp.bfloat16)], axis=0),
+            jnp.concatenate([kv_p0, kv_solo, jnp.zeros((pad_tail, 128), jnp.float8_e4m3fn)], axis=0),
+            None, jnp.array(kvc_seeded, copy=True),
+            jnp.array([1536 + t0_pad, 1536 + t1, 0, 0], jnp.int32), pg_seed,
+            jnp.array([0, t0_pad, t0_pad + t1, t0_pad + t1, t0_pad + t1], jnp.int32), ckv_all,
+            jnp.array([0, 0, 2], jnp.int32),
+            None, None, sm_scale=0.125, m_block_sizes=(bq_sz, bkv_sz, 256, 512),
+            _prefill_opts=opts_bd4, _fused_out_pack=1, _prepared_inputs=True,
+            _skip_decode=True, _a3_out_layout=True, _kv_pack_dense2=False, _kv_pack_bd4=True,
+            _interpret=interp, k_summary=jnp.array(ks_seeded, copy=True),
+            _prefill_topk_quest=True, _prefill_topk_slices=4, _prefill_topk_sink_slices=1,
+            _prefill_topk_tail_local=256, _prefill_topk_global_k=2,
+            _prefill_topk_qstride=16, _prefill_topk_k1_bq=bq_sz, _prefill_topk_in_kernel=True,
+        )
+        self.assertTrue(bool(np.all(np.isfinite(np.asarray(o_pair[: t0_pad + t1], np.float32)))))
+        self.assertEqual(
+            int(np.sum(np.asarray(jax.lax.bitcast_convert_type(o_pair[t0_pad : t0_pad + t1], jnp.uint16)) != np.asarray(jax.lax.bitcast_convert_type(o_solo, jnp.uint16)))),
+            0,
+        )
+
+        # 2) S1 (skip_pg_2d > 0 on bkv == wr_lim_f): gap=4096, bkv_sz=2048, page_size=512, tl=512 -> skip_pg_2d=3.
+        pps_s1 = 10
+        tot_pgs_s1 = 12
+        kv_pre_s1 = jnp.asarray(rng.normal(0.0, 0.15, (4096, 128)), jnp.float8_e4m3fn)
+        q_s1 = jnp.asarray(rng.normal(0.0, 0.15, (1024, 512)), jnp.bfloat16)
+        kv_s1 = jnp.asarray(rng.normal(0.0, 0.15, (1024, 128)), jnp.float8_e4m3fn)
+        kvc_s1_0 = jnp.full((tot_pgs_s1, 512 // 4, 1, 4, 128), np.nan, dtype=jnp.float8_e4m3fn)
+        ks_s1_0 = jnp.full((tot_pgs_s1, 4, 256), np.nan, dtype=jnp.float8_e4m3fn)
+        pg_s1 = jnp.asarray(np.tile(np.arange(pps_s1, dtype=np.int32), n_s))
+        ckv_s1 = jnp.arange(n_s + 1, dtype=jnp.int32) * (pps_s1 * 512)
+        kvc_s1_1, ks_s1_1 = rpa_v3_mod.write_kv_only_rpa_v3(
+            kv_pre_s1, kvc_s1_0, jnp.array([4096, 0, 0, 0], jnp.int32), pg_s1,
+            jnp.array([0, 4096, 4096, 4096, 4096], jnp.int32), ckv_s1,
+            jnp.array([0, 0, 1], jnp.int32), interpret=True, kv_pack_bd4=True,
+            k_summary=ks_s1_0, k_summary_mirror_64=True,
+        )
+        o_s1, _, _ = rpa_v3_mod.ragged_paged_attention(
+            jnp.array(q_s1, copy=True), jnp.array(kv_s1, copy=True), None,
+            jnp.array(kvc_s1_1, copy=True),
+            jnp.array([5120, 0, 0, 0], jnp.int32), pg_s1,
+            jnp.array([0, 1024, 1024, 1024, 1024], jnp.int32), ckv_s1,
+            jnp.array([0, 0, 1], jnp.int32), None, None, sm_scale=0.125,
+            m_block_sizes=(512, 2048, 256, 512), _prefill_opts=opts_bd4,
+            _fused_out_pack=1, _prepared_inputs=True, _skip_decode=True, _a3_out_layout=True,
+            _kv_pack_dense2=False, _kv_pack_bd4=True, _interpret=interp,
+            k_summary=jnp.array(ks_s1_1, copy=True),
+            _prefill_topk_quest=True, _prefill_topk_slices=4, _prefill_topk_sink_slices=1,
+            _prefill_topk_tail_local=512, _prefill_topk_global_k=2,
+            _prefill_topk_qstride=16, _prefill_topk_k1_bq=512, _prefill_topk_in_kernel=True,
+        )
+        o_s1_dense, _, _ = rpa_v3_mod.ragged_paged_attention(
+            jnp.array(q_s1, copy=True), jnp.array(kv_s1, copy=True), None,
+            jnp.array(kvc_s1_1, copy=True),
+            jnp.array([5120, 0, 0, 0], jnp.int32), pg_s1,
+            jnp.array([0, 1024, 1024, 1024, 1024], jnp.int32), ckv_s1,
+            jnp.array([0, 0, 1], jnp.int32), None, None, sm_scale=0.125,
+            m_block_sizes=(512, 2048, 256, 512), _prefill_opts=opts_bd4 - {"prefix_fast"},
+            _fused_out_pack=1, _prepared_inputs=True, _skip_decode=True, _a3_out_layout=True,
+            _kv_pack_dense2=False, _kv_pack_bd4=True, _interpret=interp,
+            k_summary=jnp.array(ks_s1_1, copy=True),
+        )
+        self.assertTrue(bool(np.all(np.isfinite(np.asarray(o_s1, np.float32)))))
+        self.assertGreater(_cos(o_s1, o_s1_dense), 0.99)
+
+        # 3) TPU7x AOT IMEM <= 3266 KB on both TP=8 dense2 (975e) and TP=16 BD4 (9dd6).
+        try:
+            from jax._src import tpu_info as _tpu_info  # noqa: F401
+            from jax.experimental import topologies
+            from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+            topo = topologies.get_topology_desc(topology_name="tpu7x=2x2x1", platform="tpu")
+        except Exception:
+            return
+        sh = jax.sharding.SingleDeviceSharding(topo.devices[:1][0])
+        orig_pc = rpa_v3_mod.pl.pallas_call
+        cap_pcs = []
+
+        def _cap(fn, *args, **kwargs):
+            c = orig_pc(fn, *args, **kwargs)
+            kname = str(kwargs.get("name", "unknown"))
+
+            def _w(*ca):
+                s_args = jax.tree_util.tree_map(
+                    lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sh) if hasattr(x, "shape") else x,
+                    ca,
+                )
+                cap_pcs.append((kname, c, s_args))
+                return c(*ca)
+
+            return _w
+
+        with (
+            patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            patch.object(rpa_v3_mod.pl, "pallas_call", side_effect=_cap),
+            tpu_info_for_cpu_export(),
+        ):
+            for tag, sq_h, bd4, opts_a, gk, tl, q_dt in (
+                ("tp8_d2_gk16", 2, False, opts_d2, 16, 1024, jnp.bfloat16),
+                ("tp16_bd4_gk32", 1, True, opts_bd4, 32, 3072, jnp.float8_e4m3fn),
+            ):
+                cap_pcs.clear()
+                jax.clear_caches()
+                phys_ps = 512 // (4 if bd4 else 2)
+                specs_aot = [
+                    jax.ShapeDtypeStruct((8192, 512 * sq_h), q_dt, sharding=sh),
+                    jax.ShapeDtypeStruct((8192, 128 * sq_h), jnp.float8_e4m3fn, sharding=sh),
+                    jax.ShapeDtypeStruct((2048, phys_ps, 1, 4, 128), jnp.float8_e4m3fn, sharding=sh),
+                    jax.ShapeDtypeStruct((n_s,), jnp.int32, sharding=sh),
+                    jax.ShapeDtypeStruct((n_s * 544,), jnp.int32, sharding=sh),
+                    jax.ShapeDtypeStruct((n_s + 1,), jnp.int32, sharding=sh),
+                    jax.ShapeDtypeStruct((n_s + 1,), jnp.int32, sharding=sh),
+                    jax.ShapeDtypeStruct((3,), jnp.int32, sharding=sh),
+                    jax.ShapeDtypeStruct((2048, 4, 256), jnp.float8_e4m3fn, sharding=sh),
+                ]
+                with jax.set_mesh(jax.sharding.Mesh(topo.devices[:1], ("x",))):
+                    _ = jax.jit(
+                        lambda q_, kv_, kvc_, kl_, pg_, cq_, ckv_, d_, ks_, _sq=sq_h, _bd4=bd4, _o=opts_a, _gk=gk, _tl=tl: rpa_v3_mod.ragged_paged_attention(
+                            q_, kv_, None, kvc_, kl_, pg_, cq_, ckv_, d_, None, None,
+                            sm_scale=0.125, m_block_sizes=(4096, 16384, 256, 512),
+                            _prefill_opts=_o, _fused_out_pack=_sq, _prepared_inputs=True,
+                            _skip_decode=True, _a3_out_layout=True,
+                            _kv_pack_dense2=not _bd4, _kv_pack_bd4=_bd4, k_summary=ks_,
+                            _prefill_topk_quest=True, _prefill_topk_slices=8,
+                            _prefill_topk_sink_slices=2, _prefill_topk_tail_local=_tl,
+                            _prefill_topk_global_k=_gk, _prefill_topk_qstride=16 if _sq == 2 else 32,
+                            _prefill_topk_gqa_batch=8, _prefill_topk_k_pair=64,
+                            _prefill_topk_k1_bq=4096, _prefill_topk_kpool=8 if _sq == 2 else 1,
+                            _prefill_topk_in_kernel=True,
+                        )
+                    ).lower(*specs_aot)
+                for kname, pc_call, pc_args in cap_pcs:
+                    comp = jax.jit(pc_call).lower(*pc_args).compile()
+                    imem_kb = int(comp.memory_analysis().generated_code_size_in_bytes) / 1024.0
+                    print(f"[W26_IMEM:{tag}] {kname}: {imem_kb:.1f} KB", flush=True)
+                    self.assertLessEqual(imem_kb, 3266.0)
+        jax.clear_caches()
+
 
 if __name__ == "__main__":
     unittest.main()

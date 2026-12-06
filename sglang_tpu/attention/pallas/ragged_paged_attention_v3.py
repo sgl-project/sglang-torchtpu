@@ -10084,10 +10084,9 @@ def _prefix_quest_score_kernel(
                     gq_sz = jnp.minimum(q_grp_sz, q_end - gq_start)
                     n_st = cdiv(gq_sz, st_rows)
 
-                    @pl.loop(0, n_st, unroll=False)
-                    def _q_st(st):
-                        st_q0 = gq_start + st * st_rows
-                        st_sz = jnp.minimum(st_rows, gq_sz - st * st_rows)
+                    def _st_bounds(st_i):
+                        st_q0 = gq_start + st_i * st_rows
+                        st_sz = jnp.minimum(st_rows, gq_sz - st_i * st_rows)
                         al_st = pl.multiple_of((st_q0 // q_al) * q_al, q_al)
                         al_en = pl.multiple_of(
                             jnp.minimum(
@@ -10097,45 +10096,82 @@ def _prefix_quest_score_kernel(
                             q_al,
                         )
                         al_sz = pl.multiple_of(al_en - al_st, q_al)
+                        return st_q0, al_st, al_sz
+
+                    _, al_st_0, al_sz_0 = _st_bounds(jnp.int32(0))
+                    _async_copy(
+                        q_hbm_ref.at[pl.ds(al_st_0, al_sz_0)],
+                        q_stage_vmem.at[0, pl.ds(0, al_sz_0)],
+                        sems.at[1],
+                        wait=False,
+                    )
+
+                    @pl.loop(0, n_st, unroll=False)
+                    def _q_st(st):
+                        slot = st & 1
+                        nxt_st = st + 1
+
+                        @pl.when(nxt_st < n_st)
+                        def _pf_q_nxt():
+                            _, al_st_n, al_sz_n = _st_bounds(nxt_st)
+                            nxt_slot = 1 - slot
+                            _async_copy(
+                                q_hbm_ref.at[pl.ds(al_st_n, al_sz_n)],
+                                q_stage_vmem.at[nxt_slot, pl.ds(0, al_sz_n)],
+                                sems.at[1 + 2 * nxt_slot],
+                                wait=False,
+                            )
+
+                        st_q0, al_st, al_sz = _st_bounds(st)
                         _async_copy(
-                            q_hbm_ref.at[pl.ds(al_st, al_sz)],
-                            q_stage_vmem.at[pl.ds(0, al_sz)],
-                            sems.at[1],
-                            wait=False,
-                        )
-                        _async_copy(
-                            q_stage_vmem.at[pl.ds(0, al_sz)],
-                            q_stage_vmem.at[pl.ds(0, al_sz)],
-                            sems.at[1],
+                            q_stage_vmem.at[slot, pl.ds(0, al_sz)],
+                            q_stage_vmem.at[slot, pl.ds(0, al_sz)],
+                            sems.at[1 + 2 * slot],
                             wait=True,
                         )
                         lead_q = st_q0 - al_st
                         t_ok = (st * st_rows + r_st_io) < gq_sz
                         r_dst = pl.multiple_of(st * out_r_st, 16)
-                        for sp in range(sq_pairs):
-                            blk = q_stage_vmem[
-                                pl.ds(0, q_blk_rows), pl.ds(sp * 128, 128)
-                            ]
-                            for sh in q_shifts:
-                                r_blk = (
-                                    jnp.roll(blk, shift=-sh, axis=0)
-                                    if interpret
-                                    else pltpu.roll(
-                                        blk, shift=q_blk_rows - sh, axis=0
-                                    )
+
+                        def _emit_pool(do_shift: bool):
+                            for sp in range(sq_pairs):
+                                if do_shift:
+                                    blk = q_stage_vmem[
+                                        slot, pl.ds(0, q_blk_rows), pl.ds(sp * 128, 128)
+                                    ]
+                                    for sh in q_shifts:
+                                        r_blk = (
+                                            jnp.roll(blk, shift=-sh, axis=0)
+                                            if interpret
+                                            else pltpu.roll(
+                                                blk, shift=q_blk_rows - sh, axis=0
+                                            )
+                                        )
+                                        blk = jnp.where((lead_q & sh) != 0, r_blk, blk)
+                                    blk_rows = blk[:st_rows]
+                                else:
+                                    blk_rows = q_stage_vmem[
+                                        slot, pl.ds(0, st_rows), pl.ds(sp * 128, 128)
+                                    ]
+                                q_sp = jnp.where(
+                                    t_ok,
+                                    blk_rows.astype(jnp.bfloat16),
+                                    jnp.bfloat16(0.0),
                                 )
-                                blk = jnp.where((lead_q & sh) != 0, r_blk, blk)
-                            q_sp = jnp.where(
-                                t_ok,
-                                blk[:st_rows].astype(jnp.bfloat16),
-                                jnp.bfloat16(0.0),
-                            )
-                            q_m = lax.dot(
-                                pool_mat,
-                                q_sp,
-                                preferred_element_type=jnp.float32,
-                            ).astype(jnp.bfloat16)
-                            q_f8_vmem[sp, pl.ds(r_dst, out_r_st), :] = q_m
+                                q_m = lax.dot(
+                                    pool_mat,
+                                    q_sp,
+                                    preferred_element_type=jnp.float32,
+                                ).astype(jnp.bfloat16)
+                                q_f8_vmem[sp, pl.ds(r_dst, out_r_st), :] = q_m
+
+                        @pl.when(lead_q == 0)
+                        def _pool_aligned():
+                            _emit_pool(False)
+
+                        @pl.when(lead_q != 0)
+                        def _pool_shifted():
+                            _emit_pool(True)
 
                     prev_tail_bkv = (
                         jnp.maximum(
@@ -11828,6 +11864,29 @@ def _ragged_paged_attention_kernel_loop(
                 if use_sb_od_2d
                 else jnp.bool_(False)
             )
+            skip_pg_2d = jnp.int32(0)
+            if use_sb_od_2d and use_glob_od_en_k and prefix_topk_contig_128:
+                _q_tail_cut_tok_2d = jnp.minimum(
+                    _written_tok_cap_2d,
+                    jnp.maximum(
+                        jnp.maximum(kv_len - q_len, 0)
+                        + bq_idx * bq_sz
+                        - prefix_topk_tail_local,
+                        0,
+                    ),
+                )
+                _q_tail_cut_al_2d = (
+                    _q_tail_cut_tok_2d // quest_tail_align_tok
+                ) * quest_tail_align_tok
+                is_tail_edge_2d = (
+                    (base == 0) & (wr_lim_f >= 1) & (bkv_idx == wr_lim_f)
+                )
+                skip_tok_2d = jnp.where(
+                    is_tail_edge_2d,
+                    jnp.clip(_q_tail_cut_al_2d - kv_len_start, 0, bkv_sz),
+                    jnp.int32(0),
+                )
+                skip_pg_2d = skip_tok_2d // page_size
             h_per_pg_od = page_size // 128
             pairs_per_pg_od = page_size // 256
             n_i32_tk_od = (
@@ -11994,7 +12053,7 @@ def _ragged_paged_attention_kernel_loop(
                             )
                             row_sz = cdiv(tok_sz, pack_toks)
 
-                            @pl.when(row_sz > 0)
+                            @pl.when((row_sz > 0) & (i >= skip_pg_2d))
                             def _copy_2d_cpage(i=i, row_sz=row_sz):
                                 page_idx = jnp.minimum(
                                     page_indices_offset + i,
@@ -12077,10 +12136,16 @@ def _ragged_paged_attention_kernel_loop(
                     )
                     def _wait_cache_dmas_2d():
                         cache_rows = cdiv(bkv_sz_frm_cache, pack_toks)
-                        c_dst = vmem_ref.at[pl.ds(0, cache_rows)]
-                        _async_copy(
-                            src=c_dst, dst=c_dst, sem=sem, wait=True
-                        )
+                        start_row_2d = skip_pg_2d * phys_page_size
+
+                        @pl.when(cache_rows > start_row_2d)
+                        def _wait_c_2d():
+                            c_dst = vmem_ref.at[
+                                pl.ds(start_row_2d, cache_rows - start_row_2d)
+                            ]
+                            _async_copy(
+                                src=c_dst, dst=c_dst, sem=sem, wait=True
+                            )
 
                 @pl.when(bkv_sz_frm_new > 0)
                 def _wait_and_pack_new_2d():
@@ -17504,7 +17569,7 @@ def ragged_paged_attention(
                     else 0
                 )
                 k1_quest_scratches = [
-                    pltpu.VMEM((16 * eff_qs_topk + q_al_q, q.shape[1]), q.dtype),
+                    pltpu.VMEM((2, 16 * eff_qs_topk + q_al_q, q.shape[1]), q.dtype),
                     pltpu.VMEM((4 * sq_kv_heads, w_q_topk, 128), jnp.bfloat16),
                     pltpu.VMEM((q_buf_pg_q, n_sub_q, 256), jnp.float8_e4m3fn),
                     pltpu.VMEM((8, n_sub_q * q_buf_pg_q), jnp.float32),
