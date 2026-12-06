@@ -404,6 +404,56 @@ class TestFusedKernels(CustomTestCase):
         held = _interpret(vf.split_weight, bits)
         self.assertTrue(torch.equal(held, ref.split_weight(bits)))
 
+    def test_weight_forms_take_the_same_grids(self):
+        """fp16 bits and their held split run each kernel on one grid at an H3
+        unit: on TPU the residual's sums depend on its column tile (a 512-wide
+        one changed 68% of w2's outputs against a 256-wide one), which interpret
+        mode, where both forms give the same bits on any grid, does not show."""
+        rows, width, ffn = 1800, 2048, 8192
+
+        def sds(*shape, dtype=jnp.float32):
+            return jax.ShapeDtypeStruct(shape, dtype)
+
+        x, h, norm, scale = (
+            sds(1, rows, width),
+            sds(1, rows, width),
+            sds(width),
+            sds(width),
+        )
+        b, i16 = sds(1, width, dtype=jnp.int16), jnp.int16
+        calls = {  # name: (kernel, weight [n, k], arguments before and after it)
+            "qkv": (
+                functools.partial(vf.fused_qkv, eps=1e-5, qk_eps=1e-5, half=24),
+                (3 * width, width),
+                (x, norm),
+                (sds(8, width, dtype=i16), sds(2, rows, 128)),
+            ),
+            "out": (vf.fused_residual, (width, width), (x,), (b, scale, h)),
+            "gate": (
+                functools.partial(vf.fused_gate, eps=1e-5),
+                (2 * ffn, width),
+                (x, norm),
+                (sds(1, 2 * ffn, dtype=i16),),
+            ),
+            "w2": (
+                vf.fused_residual,
+                (width, ffn),
+                (sds(1, rows, ffn, dtype=i16),),
+                (b, scale, h),
+            ),
+        }
+        for name, (kernel, (n, k), before, after) in calls.items():
+            forms = []
+            for w in (sds(n, k, dtype=i16), sds(2, n, k, dtype=jnp.bfloat16)):
+                with patch.object(vf, "_call", wraps=vf._call) as spy:
+                    jax.eval_shape(
+                        functools.partial(kernel, interpret=True), *before, w, *after
+                    )
+                forms.append([(c.args[1], c.args[4]) for c in spy.call_args_list])
+            with self.subTest(name):
+                self.assertEqual(len(forms[0]), 1)  # (grid, rows a step) of its call
+                self.assertEqual(forms[0], forms[1])
+
     @torch.no_grad()
     def test_kernels_match_the_reference_arithmetic(self):
         _check_block(self, _interpret_ops(), _block_operands(), 300)
