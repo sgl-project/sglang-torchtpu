@@ -57,6 +57,9 @@ if _HAS_JAX:  # the megakernel package and the kernel tests' helpers must import
     import torch
     from jax.experimental.pallas import tpu as pltpu
 
+    from sglang.multimodal_gen.runtime.managers.forward_context import (
+        set_forward_context,
+    )
     from sglang.multimodal_gen.runtime.platforms.plugins import HookRegistry
     from sglang_tpu.envs import envs
     from sglang_tpu.multimodal_gen import hooks
@@ -238,10 +241,6 @@ class TestForwardAgainstSglang(CustomTestCase):
         ):
             stack.enter_context(patch.object(hook, name, value))
         assert hook.enable(model)
-        from sglang.multimodal_gen.runtime.managers.forward_context import (
-            set_forward_context,
-        )
-
         with set_forward_context(0, None, _batch()), torch.no_grad():
             got = hook.run_forward(None, model, *inputs)
         cls.got = got.float().numpy().ravel()
@@ -314,6 +313,9 @@ class TestSupportCheck(CustomTestCase):
         def fp32(linear):
             linear.weight.data = linear.weight.float()
 
+        def offline_qk_rotation(m):
+            m.blocks[0].use_offline_qk_rotation = True
+
         sparse = next(b for b in AttentionBackendEnum if b.is_sparse)
         cases = (
             ("not a TPU platform", dict(tpu=dict(tpu=False))),
@@ -323,6 +325,10 @@ class TestSupportCheck(CustomTestCase):
             (
                 "image cross-attention",
                 dict(model=model(lambda m: setattrs(m.config, image_dim=1280))),
+            ),
+            (
+                "image cross-attention",
+                dict(model=model(lambda m: setattrs(m.config, added_kv_proj_dim=1))),
             ),
             (
                 "sla self-attention",
@@ -343,6 +349,7 @@ class TestSupportCheck(CustomTestCase):
                 "unsupported block Subclass",
                 dict(model=model(lambda m: subclass(m.blocks[0]))),
             ),
+            ("block WanTransformerBlock", dict(model=model(offline_qk_rotation))),
             (
                 "sparse self-attention",
                 dict(
@@ -380,8 +387,8 @@ class TestSupportCheck(CustomTestCase):
 
 @unittest.skipUnless(_HAS_JAX, _SKIP)
 class TestEnable(CustomTestCase):
-    """``enable``: a refusal, a failing check and a failing op machinery each
-    keep the blocks (and their weights) for torch; otherwise it packs."""
+    """``enable``: a refusal on any rank, a failing check or failing op machinery
+    keeps the blocks for torch; otherwise it packs, and a failed packing raises."""
 
     def setUp(self):
         self.enterContext(kt.sglang_on_cpu())
@@ -401,12 +408,11 @@ class TestEnable(CustomTestCase):
             ("unsupported_reason", lambda model: "a reason"),
             ("unsupported_reason", fail),
             ("_check_op_machinery", fail),
+            ("_gather", lambda value: [value, "no TPU"]),  # another rank's reason
         ):
             with self.subTest(name), contextlib.ExitStack() as stack:
-                if name != "unsupported_reason":
-                    stack.enter_context(
-                        patch.object(hook, "unsupported_reason", lambda m: None)
-                    )
+                for other in {"unsupported_reason", "_check_op_machinery"} - {name}:
+                    stack.enter_context(patch.object(hook, other, lambda *a: None))
                 stack.enter_context(patch.object(hook, name, value))
                 with self.assertLogs(hook.logger, "WARNING") as logs:
                     self.assertFalse(hook.enable(self.model))
@@ -426,12 +432,17 @@ class TestEnable(CustomTestCase):
             for field, value in (
                 ("SGLANG_TPU_OPT_WAN_MEGAKERNEL_PIPELINED_EPILOGUES", True),
                 ("SGLANG_TPU_OPT_WAN_MEGAKERNEL_UP_ROW_CHUNKS", 8),
+                ("SGLANG_TPU_OPT_WAN_MEGAKERNEL_SKIP_BOUNDS_CHECKS", True),
+                ("SGLANG_TPU_OPT_WAN_MEGAKERNEL_MASK_SCORES", True),
             ):
                 stack.enter_context(getattr(envs, field).override(value))
+            failing = patch.object(pack, "pack_blocks", side_effect=RuntimeError("no"))
+            with failing, self.assertRaisesRegex(RuntimeError, "packing failed"):
+                hook.enable(kt.tiny_wan(**_FOUR_HEADS))
             with self.assertLogs(hook.logger, "INFO") as logs:
                 self.assertTrue(hook.enable(self.model))
         self.assertIn("Wan megakernel on: 2 blocks, CFG 1 x Ulysses 1", logs.output[-1])
-        self.assertIn("layout _pe_up8.", logs.output[-1])
+        self.assertIn("layout _pe_nb_ms_up8.", logs.output[-1])
         self.assertTrue(all(w.numel() == 0 for w in self.projections()))
         state = self.model.__dict__[hook._STATE]
         self.assertEqual(state.tiling.up_chunks, 8)
@@ -583,7 +594,7 @@ class TestHooks(CustomTestCase):
         self.assertEqual(reject.call_count, 1)  # the unpacked call reached sglang
         self.assertEqual(cache_dit.call_count, 5)  # all but the refused requests
 
-    def test_host_path_flags_stay_out_of_the_compile_cache_key(self):
+    def test_enable_flag_stays_out_of_the_compile_cache_key(self):
         """Flipping the kernel's enable keeps every persisted torch.compile
         executable: the kernel-inputs digest is unchanged (a layout option,
         carried by the op name, still changes it)."""
@@ -747,8 +758,7 @@ class TestOpCallLog(CustomTestCase):
 
 
 class _ForwardFixture(CustomTestCase):
-    """``hook._forward_one`` on a tiny stand-in model, the op recording its
-    inputs and every input moving its output."""
+    """``hook._forward_one`` on a tiny stand-in model, the op recording its inputs."""
 
     H, C, L = 128, 16, 2
 
@@ -804,11 +814,12 @@ class _ForwardFixture(CustomTestCase):
         k2 = rand(self.L, 1, 8, 128).to(bf)
         self.tilings = []
 
-        def op_for(cfg, cfg_ranks, sp, tiling):
+        def build_stack_op(cfg, cfg_ranks, sp, tiling, trace):
             self.tilings.append((sp, tiling))
             return self.op
 
         import sglang.multimodal_gen.runtime.distributed as sgl_dist
+        from sglang_tpu.multimodal_gen.wan_megakernel import op as stack_op
 
         for p in (
             patch.object(pack, "cross_kv", lambda model, ctx: (k2, k2 + 1)),
@@ -820,7 +831,8 @@ class _ForwardFixture(CustomTestCase):
                     torch.ones(8, 1),
                 ),
             ),
-            patch.object(hook, "_op_for", op_for),
+            patch.object(stack_op, "build_stack_op", build_stack_op),
+            patch.dict(hook._OPS, clear=True),
             patch.object(
                 sgl_dist, "sequence_model_parallel_all_gather", lambda x, dim: x
             ),
@@ -830,10 +842,7 @@ class _ForwardFixture(CustomTestCase):
 
     def op(self, xs, cos, sin, e, k2, v2, keys, key_weights, valid, *weights):
         self.seen.append([xs, cos, sin, e, k2, v2, keys, key_weights, valid])
-        # x, cos, sin, e and valid move the output; the text side is checked
-        # where it is built (TestCrossKv) and in the end-to-end test.
-        mix = e[0, 0] + cos[:, :1] - sin[:, :1] + valid.float() * 1e-3
-        return (xs.float() * 0.5 + mix).to(torch.bfloat16)
+        return xs
 
     def state(self):
         weights = {name: torch.zeros(1) for name in pack.WEIGHT_ORDER}
@@ -868,24 +877,23 @@ class TestStepConstants(_ForwardFixture):
             patch.object(torch, "tensor", tensor),
             patch.object(host_upload, "upload", upload),
         ):
-            for frames, h, w in ((3, 8, 12), (2, 16, 8)):
+            for frames, h, w in ((3, 8, 12), (2, 48, 48)):
                 for step in range(3):
                     lat = torch.randn(1, self.C, frames, h, w, generator=g)
                     t = torch.full((1,), 999.0 - 10 * step)
                     args = (lat.to(torch.bfloat16), text, 0, 1, t, ctx, 1, 0)
                     hook._forward_one(self.model, state, *args)
-        self.assertEqual(len(self.seen), 6)
-        self.assertEqual(blocking, [False, False])
-        self.assertEqual(
-            uploads, [(torch.int32, [72], "cpu"), (torch.int32, [64], "cpu")]
-        )
+            hook._forward_one(self.model, self.state(), *args)  # the other expert
+        self.assertEqual(len(self.seen), 7)
+        self.assertEqual(blocking, [False] * 3)
+        self.assertEqual(uploads, [(torch.int32, [n], "cpu") for n in (72, 1152, 1152)])
         self.assertEqual(
             self.tilings,
-            [(1, for_tokens(72, 1, Tiling())[0]), (1, for_tokens(64, 1, Tiling())[0])],
+            [(1, for_tokens(n, 1, Tiling())[0]) for n in (72, 1152)],
         )
         valid = [step[8] for step in self.seen]
         self.assertTrue(all(v is valid[0] for v in valid[:3]))
-        self.assertEqual([int(v) for v in valid], [72] * 3 + [64] * 3)
+        self.assertEqual([int(v) for v in valid], [72] * 3 + [1152] * 4)
 
 
 @unittest.skipUnless(_HAS_JAX, _SKIP)
@@ -934,15 +942,30 @@ class TestRowEmbed(_ForwardFixture):
 
 
 @unittest.skipUnless(_HAS_JAX, _SKIP)
-class TestFrameShardedLatents(CustomTestCase):
-    """sglang shards a latent by frames only for a request with
-    ``enable_sequence_shard`` false; the forward refuses it."""
+class TestForward(CustomTestCase):
+    """``hook.forward``: each sample in turn, and the refusal of frame-sharded
+    latents (sglang shards a latent by frames only for a request with
+    ``enable_sequence_shard`` false)."""
+
+    def test_each_sample(self):
+        seen = []
+
+        def forward_one(model, state, lat, text, b, batch, t, *rest):
+            seen.append((float(t), b))
+            return lat
+
+        lat = torch.randn(2, 16, 2, 6, 8)
+        model = types.SimpleNamespace(**{hook._STATE: object()})
+        with (
+            _ranks(),
+            set_forward_context(0, None, _batch()),
+            patch.object(hook, "_forward_one", forward_one),
+        ):
+            got = hook.forward(model, lat, None, torch.tensor([1.0, 2.0]))
+        self.assertTrue(torch.equal(got, lat))
+        self.assertEqual(seen, [(1.0, 0), (2.0, 1)])
 
     def test_refused(self):
-        from sglang.multimodal_gen.runtime.managers.forward_context import (
-            set_forward_context,
-        )
-
         ctx = _batch()
         ctx.did_sp_shard_latents = True
         model = types.SimpleNamespace(**{hook._STATE: object()})

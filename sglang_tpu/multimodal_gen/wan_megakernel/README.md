@@ -30,7 +30,7 @@ The measurements below set all six, with `up_chunks` 8 at 1,024-row tiles. Each 
 | `kernel.py` | The megakernel, with four phases per layer. |
 | `tiling.py` | Tile sizes. `for_tokens` picks a request's rows per device (padding) and attention tiles. |
 | `pack.py`, `op.py` | Packing from sglang's modules, and the torch op (`cpu_export_jax_op` over a `("cfg", "sp")` mesh). |
-| `hook.py` | The sglang integration, on with `SGLANG_TPU_ENABLE_WAN_MEGAKERNEL=1`: the support check at load, packing, the forward around one op call a sample, and the refusals of weight updates, LoRA and step caching. |
+| `hook.py` | The sglang integration, on with `SGLANG_TPU_ENABLE_WAN_MEGAKERNEL=1`: the support check at load, packing, the forward around one op call a sample, and the refusals of weight updates, LoRA and step caching. A shape's op compiles at its first forward, with no torch fallback: `--warmup-resolutions` makes a compile failure stop startup. |
 
 The four phases of a layer in `kernel.py`:
 

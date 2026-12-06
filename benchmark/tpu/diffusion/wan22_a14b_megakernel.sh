@@ -14,7 +14,8 @@ resident="--regional-compile --dit-layerwise-offload false --dit-cpu-offload fal
 warmup="--disable-conditioning-cache --warmup-resolutions 832x480 --warmup-num-frames 81 --warmup-steps 40"
 export MODEL_ARGS="${MODEL_ARGS-${resident} ${warmup}}"
 export SGLANG_TPU_ENABLE_WAN_MEGAKERNEL=1
-# Kernel code layouts, each with the same output bits (sglang_tpu/envs.py); 0 drops one.
+# Kernel code layouts, each with the same output bits (sglang_tpu/envs.py); 0 drops one
+# (UP_ROW_CHUNKS: 1, and it needs PIPELINED_EPILOGUES).
 export SGLANG_TPU_OPT_WAN_MEGAKERNEL_PIPELINED_EPILOGUES="${SGLANG_TPU_OPT_WAN_MEGAKERNEL_PIPELINED_EPILOGUES:-1}"
 export SGLANG_TPU_OPT_WAN_MEGAKERNEL_UP_ROW_CHUNKS="${SGLANG_TPU_OPT_WAN_MEGAKERNEL_UP_ROW_CHUNKS:-8}"
 export SGLANG_TPU_OPT_WAN_MEGAKERNEL_MASK_SCORES="${SGLANG_TPU_OPT_WAN_MEGAKERNEL_MASK_SCORES:-1}"
