@@ -3630,6 +3630,12 @@ class TestMuseW24PreShort(unittest.TestCase):
                 8, 1, "v10_sp", "v16", False, 1e-6,
                 a1_rpa_layout=True, causal_chunk_stream=True, l61_prune=True,
             )
+        import inspect
+        for exp_name, (exp_fn, _, _, _) in captured_exports.items():
+            with self.subTest(verify_sig=exp_name):
+                pallas_jax_op.pallas_impl._verify_signature(
+                    inspect.signature(exp_fn, follow_wrapped=False)
+                )
         self.assertIsNotNone(ops_l61.a1_ulysses_l61_kv_only)
         self.assertIsNotNone(ops_l61.a1_ulysses_l61_qg_128)
         for op_key in (
@@ -3673,6 +3679,48 @@ class TestMuseW24PreShort(unittest.TestCase):
                 self.assertEqual(tuple(out_avals[1].shape), (16 * 128, 512))
             else:
                 self.assertEqual(tuple(out_avals.shape), (16 * 16 * 512, 1, 4, 128))
+
+    def test_w25b_l61_real_cpu_export_jax_op_and_verify_signature(self):
+        """Regression test for integration.py:2554-2584: invoke real cpu_export_jax_op (no mock) with l61_prune=True."""
+        import jax
+        from jax.experimental import topologies
+        from jax.sharding import Mesh
+        import numpy as np
+        import torch
+        from unittest import mock
+
+        from sglang_tpu.muse_prefill_kernels import integration
+
+        for topo_name, tp_deg, h_q, h_kv in (
+            ("tpu7x=2x2x2", 16, 8, 1),
+            ("tpu7x=2x2x1", 8, 16, 2),
+        ):
+            with self.subTest(real_cpu_export_tp=tp_deg):
+                topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+                mesh = Mesh(np.array(topo.devices).reshape(tp_deg), ("model",))
+                with mock.patch(
+                    "sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh", return_value=mesh
+                ):
+                    ops_real = integration._ops.__wrapped__(
+                        h_q,
+                        h_kv,
+                        "v10_sp",
+                        "v16",
+                        False,
+                        1e-6,
+                        a1_rpa_layout=True,
+                        causal_chunk_stream=True,
+                        l61_prune=True,
+                    )
+                for attr in (
+                    "a1_ulysses_l61_kv_only",
+                    "a1_ulysses_l61_kv_only_nope",
+                    "a1_ulysses_l61_qg_128",
+                    "a1_ulysses_l61_qg_128_nope",
+                ):
+                    op = getattr(ops_real, attr)
+                    self.assertIsNotNone(op, msg=attr)
+                    self.assertTrue(callable(op), msg=attr)
 
 
 if __name__ == "__main__":
