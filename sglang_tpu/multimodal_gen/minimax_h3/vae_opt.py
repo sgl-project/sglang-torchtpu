@@ -76,6 +76,8 @@ class FastPath:
     batch: int = 1
     compiled_blocks: list | None = None
     compile_tried: bool = False
+    # Whether the last gated decode ran the fused blocks: sizes batched calls.
+    last_fused: bool = False
 
 
 # While a gated vae.decode runs, the options it takes (module constants to
@@ -156,7 +158,7 @@ def routed_decode(vae, z):
     path = fast_path_of(vae)
     if path is None:
         return type(vae).decode(vae, z)
-    fused = path.fused and _fused_wanted(vae, z)
+    fused = path.last_fused = path.fused and _fused_wanted(vae, z)
     if path.compile and not path.compile_tried:
         _compile_blocks(vae, path)
     previous = (_fp32_active, _fused_active)
@@ -195,11 +197,10 @@ def _compile_blocks(vae, path: FastPath) -> None:
     # Layerwise offload swaps block weights under hooks a compiled block bakes in.
     if is_layerwise_offloaded_module(vae):
         return
-    kwargs = {
-        "backend": current_platform.get_compile_backend(),
-        "dynamic": False,
-        "fullgraph": True,
-    }
+    # Static shapes: a program per batch size. Not fullgraph, so that a variant
+    # past dynamo's recompile limit runs eagerly instead of raising (which
+    # would drop every compiled block for the process).
+    kwargs = {"backend": current_platform.get_compile_backend(), "dynamic": False}
     blocks = list(vae.decoder.transformer_blocks)
     path.compiled_blocks = [torch.compile(b._call_impl, **kwargs) for b in blocks]
     logger.info(
@@ -363,7 +364,7 @@ def _hold_fused_operands(vae, z) -> bool:
     room = peak_headroom_bytes(device)
     stage = _stage_room
     if stage is None and room is not None:
-        stage = room - decode_batch_units(vae) * unit_call_bytes(vae, z)
+        stage = room - decode_batch_units(vae) * unit_call_bytes(vae, z, fused=True)
     extra = sum(4 * m.weight.numel() for m in targets)
     split = room is None or min(stage, room) - extra >= SPLIT_RESERVE_BYTES
     stale = [
@@ -407,11 +408,14 @@ def _hold_fused_operands(vae, z) -> bool:
 
                 synchronize([m.h3_weight_bits, m.h3_bias_bits], wait=False)
     # One block's copies inside its program: room beside the batched call.
-    block = 4 * sum(m.weight.numel() for m in targets) // len(blocks)
-    free = free_device_bytes(device)
-    roomy = free is None or free >= block + DECODE_CALL_RESERVE_BYTES
-    for m in targets:
-        m._h3_split_in_graph = roomy and m.h3_weight_bits.dim() == 2
+    # Decided as the operands are held, not each decode: compiled blocks guard
+    # on it.
+    if stale:
+        block = 4 * sum(m.weight.numel() for m in targets) // len(blocks)
+        free = free_device_bytes(device)
+        roomy = free is None or free >= block + DECODE_CALL_RESERVE_BYTES
+        for m in targets:
+            m._h3_split_in_graph = roomy and m.h3_weight_bits.dim() == 2
     return True
 
 
@@ -576,11 +580,13 @@ def _warn_once(key: str, message: str, *args) -> None:
         logger.warning(message, *args, **_ALL_RANKS)
 
 
-def unit_call_bytes(vae, latent: torch.Tensor) -> int:
+def unit_call_bytes(vae, latent: torch.Tensor, fused: bool | None = None) -> int:
     """Device bytes one unit of ``latent``'s shape adds to a decoder call,
-    conservatively: two fp32 attention score buffers (none with the fused
-    blocks), the block's widest activations and the fp32 output with its
-    unpatchify copy. About 1.05e9 bytes for a 1344x768 unit, 0.23e9 fused."""
+    conservatively: two fp32 attention score buffers (none where the call runs
+    the fused blocks: ``fused``, by default as the last gated decode did, and
+    tokens the flash kernel takes), the block's widest activations and the
+    fp32 output with its unpatchify copy. About 1.05e9 bytes for a 1344x768
+    unit, 0.23e9 fused."""
     decoder = vae.decoder
     _, _, frames, height, width = latent.shape
     tokens = frames * height * width + int(decoder.num_register_tokens or 0) + 1
@@ -593,8 +599,10 @@ def unit_call_bytes(vae, latent: torch.Tensor) -> int:
     attn = blocks[0].attn
     inner = attn.attn_inner_dim
     ffn = blocks[0].ff.w1.out_features
-    path = getattr(vae, "_sgl_tpu_fast_path", None)
-    fused = path is not None and path.fused and _fused_decoders.get(id(vae))
+    if fused is None:
+        path = getattr(vae, "_sgl_tpu_fast_path", None)
+        fused = path is not None and path.last_fused
+    fused = fused and tokens <= FLASH_MAX_TOKENS
     scores = 0 if fused else 2 * attn.heads * tokens * tokens * 4
     activations = tokens * (26 * inner + 3 * ffn)
     return scores + activations + 2 * out

@@ -276,6 +276,10 @@ class TestFusedBlocks(_Case):
         ):
             fused = _decode(vae, z)
         self.assertEqual(fused_block.call_count, 2)  # one a block
+        # Batched calls are sized for the blocks the last gated decode ran.
+        unit = vo.unit_call_bytes(vae, z)
+        self.assertEqual(unit, vo.unit_call_bytes(vae, z, fused=True))
+        self.assertLess(unit, vo.unit_call_bytes(vae, z, fused=False))
         self.assertLess(float((fused - today).abs().max()), 5e-3)
         self.assertLessEqual(
             float((fused - fp32).pow(2).mean()), float((today - fp32).pow(2).mean())
@@ -321,6 +325,8 @@ class TestFusedBlocks(_Case):
             ):
                 stock = _decode(case, z, gate=False, **autocast)
                 self.assertTrue(torch.equal(_decode(case, z, **autocast), stock))
+                unit = vo.unit_call_bytes(case, z)
+                self.assertEqual(unit, vo.unit_call_bytes(case, z, fused=False))
             self.assertEqual(fused_block.call_count, 0)
 
     def test_no_room_for_an_int16_copy_keeps_the_stock_blocks(self):
@@ -392,6 +398,15 @@ class TestFusedBlocks(_Case):
             output, held, in_graph = decode(need, free)
             self.assertEqual((held, in_graph), ({2}, {split}))
             self.assertTrue(torch.equal(output, first))
+        # Decided as the operands are held: a decode that holds nothing new
+        # keeps it, whatever memory is free (compiled blocks guard on it).
+        with (
+            _reference_ops(),
+            patch.object(vo, "peak_headroom_bytes", return_value=need),
+            patch.object(vo, "free_device_bytes", return_value=16 << 30),
+        ):
+            self.assertTrue(torch.equal(_decode(vae, z), first))
+        self.assertEqual({m._h3_split_in_graph for m in targets}, {False})
 
 
 class TestStageHook(_Case):
@@ -480,6 +495,22 @@ class TestBlockCompile(_Case):
                 exact = _decode(compiled, z, gate=False)
             self.assertEqual(calls[0].call_count, 0)
             self.assertTrue(torch.equal(exact, _decode(vae, z, gate=False)))
+
+    def test_a_shape_past_the_recompile_limit_keeps_the_compiled_blocks(self):
+        """A decoder call of a new shape at dynamo's recompile limit runs its
+        blocks eagerly instead of raising: no compiled block is dropped."""
+        vae = _vae(**FUSED, SGLANG_TPU_ENABLE_H3_VAE_BLOCK_COMPILE=True)
+        path = vae._sgl_tpu_fast_path
+        with (
+            _reference_ops(),
+            _compiling(),
+            torch._dynamo.config.patch(recompile_limit=1),
+            patch.object(vo.logger, "warning") as warning,
+        ):
+            for units in (1, 2, 3):
+                _decode(vae, torch.randn(units, 24, 7, 16, 16))
+                self.assertEqual(len(path.compiled_blocks or ()), 2, units)
+        self.assertEqual(warning.call_count, 0)
 
     def test_failed_compiled_call_reruns_eagerly(self):
         torch.manual_seed(10)
@@ -684,11 +715,20 @@ class TestUnitCalls(_BatchCase):
         )
         vae, latent = SimpleNamespace(decoder=decoder), torch.zeros(1, 24, 7, 16, 16)
         self.assertAlmostEqual(vo.unit_call_bytes(vae, latent) / 1e9, 1.055, places=3)
-        # The fused blocks write no attention scores.
-        vae._sgl_tpu_fast_path = SimpleNamespace(fused=True)
-        with patch.dict(vo._fused_decoders, {id(vae): True}):
-            got = vo.unit_call_bytes(vae, latent)
-        self.assertAlmostEqual(got / 1e9, 0.228, places=2)
+        # The fused blocks write no attention scores: a call runs them where
+        # the last gated decode did, up to the flash kernel's tokens.
+        vae._sgl_tpu_fast_path = SimpleNamespace(last_fused=True)
+        self.assertAlmostEqual(vo.unit_call_bytes(vae, latent) / 1e9, 0.228, places=2)
+        vae._sgl_tpu_fast_path.last_fused = False
+        self.assertAlmostEqual(vo.unit_call_bytes(vae, latent) / 1e9, 1.055, places=3)
+        self.assertAlmostEqual(
+            vo.unit_call_bytes(vae, latent, fused=True) / 1e9, 0.228, places=2
+        )
+        wide = torch.zeros(1, 24, 7, 16, 19)  # 2,133 tokens
+        self.assertEqual(
+            vo.unit_call_bytes(vae, wide, fused=True),
+            vo.unit_call_bytes(vae, wide, fused=False),
+        )
 
 
 class TestBatchedFlatDecode(_BatchCase):
