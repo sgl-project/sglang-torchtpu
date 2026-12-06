@@ -101,6 +101,18 @@ class TestWan22RequestOverrides(CustomTestCase):
                     cls(flow_shift=flow_shift)
         self.assertEqual(SamplingParams(flow_shift=5).flow_shift, 5)
 
+    def test_the_stage_refuses_a_flow_shift_set_after_the_params_are_built(self):
+        # The video API sets a diffusers_kwargs flow_shift on the built request.
+        batch = _request(num_inference_steps=40)
+        batch.flow_shift = float("nan")
+        with (
+            patch.object(
+                module, "get_local_torch_device", return_value=torch.device("cpu")
+            ),
+            self.assertRaisesRegex(ValueError, "flow_shift"),
+        ):
+            _stage().forward(batch, _ARGS)
+
     def test_dual_expert_wan22_configs_take_boundary_ratio_from_a_request(self):
         request = VideoGenerationsRequest(prompt="a fox in snow", boundary_ratio=0.9)
         for cls in (
