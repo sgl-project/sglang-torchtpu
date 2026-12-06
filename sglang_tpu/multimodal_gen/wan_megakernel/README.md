@@ -69,7 +69,7 @@ prompt), relative to 832x480:
 
 | Request | Kernel time per layer | Rows a device |
 | --- | --- | --- |
-| 832x480 | 1.00x | 8192 (no padding) |
+| 832x480 | 1.00x | 8192 (32760 tokens, 8 padding rows) |
 | 1280x720 | 4.08x | 19456 (75600 tokens, 2.9% padding) |
 
 Attention is about 58% of a 480p layer and 76% of a 720p layer, and it runs at its MXU
@@ -92,8 +92,8 @@ semaphore left non-zero at kernel exit fails the test) against `reference` and a
 itself:
 
 - `reference`, `pack` and the kernel are checked against sglang's own `WanTransformerBlock`s
-  (a tiny model on CPU) within the bf16 rounding floor, both GELUs against torch's tanh GELU,
-  and `pack.cross_kv` and `pack.modulation` bit for bit against the blocks' modules.
+  (a tiny model on CPU) within 1.5x the bf16 rounding floor, both GELUs against torch's tanh
+  GELU, and `pack.cross_kv`'s stacking and `pack.modulation` bit for bit against the blocks.
 - One, two and four devices (bit for bit against one device), and a 2 x 2 `("cfg", "sp")`
   mesh through `op.sharded_stack` (each CFG group against its own two-device run); every
   softmax variant and the row-sum floor's reruns; each layout option against the default layout bit for bit, alone and together,

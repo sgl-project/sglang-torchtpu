@@ -10,6 +10,9 @@ import math
 # (Tiling.check): modulation rows, internal scratch and spills, ~3.2 MiB in
 # Mosaic's allocations on v7x.
 GEMM_VMEM_EXTRA = 3328 << 10
+# Rows an elementwise pass holds at once.
+CHUNK_ROWS = 64
+VMEM_LIMIT_BYTES = 64 << 20  # a tpu7x core's whole VMEM
 
 
 @dataclasses.dataclass(frozen=True)
@@ -26,10 +29,6 @@ class Tiling:
     block_q: int = 4096
     block_kv: int = 2048
     sub_kv: int = 1024
-    # Rows an elementwise pass holds at once.
-    chunk_rows: int = 64
-    # Row-chunk DMAs a weight tile streams in (several in flight at once).
-    weight_splits: int = 4
     # Phase C2's MLP down projection: output tiles this many columns wide, each
     # one dot over the whole F (up + GELU first fill a [rows, F] buffer).
     down_cols: int = 256
@@ -77,7 +76,6 @@ class Tiling:
     # still runs a 256-column half over the whole K), bias, rounding and GELU:
     # the same bits.
     up_chunks: int = 1
-    vmem_limit_bytes: int = 64 * 1024 * 1024
 
     def opt_suffix(self) -> str:
         """The op name's mark of the exact layout options in effect."""
@@ -116,9 +114,8 @@ class Tiling:
             f"{rows} rows a device: need a multiple of qkv_rows, mlp_rows and block_q",
         )
         need(
-            self.qkv_rows % self.chunk_rows == 0
-            and self.mlp_rows % self.chunk_rows == 0,
-            "chunk_rows must divide the row tiles",
+            self.qkv_rows % CHUNK_ROWS == 0 and self.mlp_rows % CHUNK_ROWS == 0,
+            f"qkv_rows and mlp_rows must be multiples of {CHUNK_ROWS}",
         )
         need(
             self.cols % 128 == 0 and hidden % self.cols == 0 and ffn % self.cols == 0,
@@ -138,11 +135,6 @@ class Tiling:
         need(
             hidden == 128 * heads and heads <= 128,
             f"needs heads of 128 dims, at most 128 of them ({heads} of {hidden / heads:g})",
-        )
-        need(
-            self.cols % (8 * self.weight_splits) == 0
-            and hidden % self.weight_splits == 0,
-            "weight_splits must divide the weight tiles' rows",
         )
         need(
             all(nk > 0 and nk % 16 == 0 for nk in self.cross_keys)
@@ -169,13 +161,11 @@ class Tiling:
             + (680 << 10)
         )
         need(
-            phase_b <= self.vmem_limit_bytes - (4 << 20),
+            phase_b <= VMEM_LIMIT_BYTES - (4 << 20),
             f"phase B needs ~{phase_b / 2**20:.1f} MiB of VMEM",
         )
         need(
-            hidden % self.down_cols == 0
-            and self.down_cols % 128 == 0
-            and ffn % self.weight_splits == 0,
+            hidden % self.down_cols == 0 and self.down_cols % 128 == 0,
             "down_cols must divide the hidden size",
         )
         # Phases C and C2. C: a, n2 / a2 / n3, x for two row tiles (the next one's
@@ -212,7 +202,7 @@ class Tiling:
             + GEMM_VMEM_EXTRA
         )
         need(
-            gemm <= self.vmem_limit_bytes - (4 << 20),
+            gemm <= VMEM_LIMIT_BYTES - (4 << 20),
             f"phases C and C2 need ~{gemm / 2**20:.1f} MiB of VMEM",
         )
 
@@ -237,16 +227,13 @@ def _attention_tiles(rows: int, devices: int, base: Tiling) -> Tiling:
     return dataclasses.replace(base, block_q=bq, block_kv=bkv, sub_kv=bkv // 2)
 
 
-def for_tokens(
-    tokens: int, devices: int, base: Tiling | None = None
-) -> tuple[Tiling, int]:
+def for_tokens(tokens: int, devices: int, base: Tiling) -> tuple[Tiling, int]:
     """The tiling to run ``tokens`` real rows over ``devices`` with, and its rows
     a device (padding included). Rows a device are a multiple of the GEMM row
     tiles; the fewest that do are taken unless their best query tile is small
     (a prime-heavy count), then a few more rows buy a larger one: the choice
     minimizes rows x per-score cost (1 from 4096-row query tiles, 1.2 at 2048,
     1.6 below; the real keys are the same either way)."""
-    base = base or Tiling()
     unit = math.lcm(base.qkv_rows, base.mlp_rows)
     fewest = -(-tokens // (devices * unit)) * unit
     best = None

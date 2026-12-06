@@ -47,7 +47,11 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.multimodal_gen.wan_megakernel import reference as ref
-from sglang_tpu.multimodal_gen.wan_megakernel.tiling import Tiling
+from sglang_tpu.multimodal_gen.wan_megakernel.tiling import (
+    CHUNK_ROWS,
+    VMEM_LIMIT_BYTES,
+    Tiling,
+)
 
 F32, BF16 = jnp.float32, jnp.bfloat16
 LAST = (((1,), (1,)), ((), ()))  # a @ b.T
@@ -71,6 +75,9 @@ ROW_HEADROOM, ROW_FLOOR = 80.0, 2.0**-80
 # Squared norms summed on the MXU from bf16-rounded squares: relative error
 # under 2^-8 (2^-9 a term, summed); this factor keeps them upper bounds.
 NORM_SLACK = 1.0 + 2.0**-6
+# Row-chunk DMAs a weight tile streams in, several in flight at once (H and F
+# are multiples of 128: Tiling.check).
+NS = 4
 
 # One f32 row of each layer's vectors (``pack_kernel_weights``): name -> length.
 _VEC_ORDER = (
@@ -293,7 +300,7 @@ def _kernel(
     S = R * P
     L = e_ref.shape[0]
     TN = tiling.cols
-    chunk = tiling.chunk_rows
+    chunk = CHUNK_ROWS
     eps = cfg.eps
     me = lax.axis_index(axis) if P > 1 else 0
     valid = meta_ref[0]
@@ -332,8 +339,6 @@ def _kernel(
 
         return jax.named_scope(name) if trace >= level else contextlib.nullcontext()
 
-    NS = tiling.weight_splits
-
     def wcopies(src, ring_ref, slot, sem):
         """A weight tile ``src`` -> ``ring_ref[slot]`` as ``NS`` row-chunk DMAs, each
         on its own semaphore ``sem[slot, c]`` (several DMAs in flight per tile)."""
@@ -362,7 +367,7 @@ def _kernel(
     def layer_norm_rows(src, rs):
         """Rows ``rs`` of ``src`` (bf16) layer-normalized, in f32. The mean and the
         mean square come from one sweep, so no second reduction runs over the rows
-        minus their mean; at [chunk_rows, H] that halves the loop's spills."""
+        minus their mean; at [CHUNK_ROWS, H] that halves the loop's spills."""
         xs = src[rs, :].astype(F32)
         mean = jnp.mean(xs, axis=1, keepdims=True)
         # E[x^2] - mean^2 loses precision only when |mean| >> std; the max keeps
@@ -387,7 +392,6 @@ def _kernel(
         nq = H // TN  # weight tiles each of q, k, v
         hpt = TN // D  # heads a tile
         VS = 4  # v staging slots
-        QS = 1  # q and k buffers: one row tile's (its sends finish before the next)
         total = 3 * nq
 
         def head_send(which, src, h, r0, sem2):
@@ -477,9 +481,9 @@ def _kernel(
                 lax.fori_loop(0, n_local, body_l, None)
                 lax.fori_loop(0, len(heads_list) - n_local, body_r, None)
 
-            def qk_wait(ts, which):
-                """Waits for row-tile slot ``ts``'s q (``which`` 0) or k (1) sends."""
-                wait_sends(qk_sems.at[ts, which], list(range(heads)))
+            def qk_wait(which):
+                """Waits for q's (``which`` 0) or k's (1) sends."""
+                wait_sends(qk_sems.at[which], list(range(heads)))
 
             def wait_v_slot(vs, gv_old):
                 j = gv_old % nq
@@ -493,16 +497,16 @@ def _kernel(
                 factor = lax.rsqrt(sumsq[:, which : which + 1] / H + eps)
                 fac[...] = jnp.broadcast_to(factor, fac.shape)
 
-            def finish_compute(buf, ts, which, norm_name, h, r0):
+            def finish_compute(buf, which, norm_name, h, r0):
                 """Head ``h``'s RMSNorm and RoPE in place (and k's peak norm). Vector
                 work only, no DMA: emitted before the next projection tile's matmul,
                 it runs under that matmul's MXU stream instead of after it;
                 ``finish_send`` starts the head's send once the matmul is out."""
                 cols = pl.ds(pl.multiple_of(h * D, D), D)
-                v = buf[ts, :, cols].astype(F32) * fac[...]
+                v = buf[:, cols].astype(F32) * fac[...]
                 v = (v * vec(norm_name, h * D, D)).astype(BF16).astype(F32)
                 rot = rope(v, cosv[...], sinv[...]).astype(BF16)
-                buf[ts, :, cols] = rot
+                buf[:, cols] = rot
                 if which == 1:  # this head's largest squared key norm over my real rows
                     kf = rot.astype(F32)
                     n2 = jnp.sum(kf * kf, axis=1, keepdims=True)
@@ -513,10 +517,10 @@ def _kernel(
                         lane == h, jnp.maximum(kpeak[...], m), kpeak[...]
                     )
 
-            def finish_send(buf, ts, which, h, r0):
+            def finish_send(buf, which, h, r0):
                 """Starts head ``h``'s finished rows toward its owner."""
                 cols = pl.ds(pl.multiple_of(h * D, D), D)
-                head_send(which, buf.at[ts, :, cols], h, r0, qk_sems.at[ts, which])
+                head_send(which, buf.at[:, cols], h, r0, qk_sems.at[which])
 
             def matmul(g, slot, scale=None):
                 """QKV tile ``g`` (bf16); ``scale`` (a power of two) applied before the
@@ -525,8 +529,8 @@ def _kernel(
                 acc = acc + vec("bqkv", g * TN, TN)
                 return (acc if scale is None else acc * scale).astype(BF16)
 
-            def qk_store(i, vals, buf, ts, which):
-                buf[ts, :, pl.ds(pl.multiple_of(i * TN, TN), TN)] = vals
+            def qk_store(i, vals, buf, which):
+                buf[:, pl.ds(pl.multiple_of(i * TN, TN), TN)] = vals
                 vf = vals.astype(F32)
                 sumsq[:, which : which + 1] += jnp.sum(vf * vf, axis=1, keepdims=True)
 
@@ -534,7 +538,6 @@ def _kernel(
             kpeak[...] = jnp.zeros(kpeak.shape, F32)
 
             def row_tile(t, carry):
-                ts = t % QS
                 r0 = pl.multiple_of(t * TA, TA)
 
                 cx = copy(x_ref.at[pl.ds(r0, TA)], nbuf, rsem.at[0])
@@ -575,14 +578,14 @@ def _kernel(
                     return cur
 
                 def seg_q(i, c):
-                    qk_store(i, matmul(i, advance(i)), qbuf, ts, 0)
+                    qk_store(i, matmul(i, advance(i)), qbuf, 0)
                     return c
 
                 with scope("A.qkwait", 2):
 
-                    @pl.when(t >= QS)
-                    def _free_q():  # slot ts held row tile t - QS's q until its sends finished
-                        qk_wait(ts, 0)
+                    @pl.when(t > 0)
+                    def _free_q():  # row tile t - 1's q, until its sends finished
+                        qk_wait(0)
 
                 with scope("A.q", 2):
                     lax.fori_loop(0, nq, seg_q, None)
@@ -590,9 +593,9 @@ def _kernel(
 
                 with scope("A.qkwait", 2):
 
-                    @pl.when(t >= QS)
+                    @pl.when(t > 0)
                     def _free_k():
-                        qk_wait(ts, 1)
+                        qk_wait(1)
 
                 # A k (v) tile's step finishes q's (k's) heads of the same index:
                 # their vector work ahead of the tile's matmul, their sends after it.
@@ -600,10 +603,10 @@ def _kernel(
                     g = nq + i
                     slot = advance(g)
                     for k in range(hpt):
-                        finish_compute(qbuf, ts, 0, "qn", i * hpt + k, r0)
-                    qk_store(i, matmul(g, slot), kbuf, ts, 1)
+                        finish_compute(qbuf, 0, "qn", i * hpt + k, r0)
+                    qk_store(i, matmul(g, slot), kbuf, 1)
                     for k in range(hpt):
-                        finish_send(qbuf, ts, 0, i * hpt + k, r0)
+                        finish_send(qbuf, 0, i * hpt + k, r0)
                     return c
 
                 with scope("A.k", 2):
@@ -624,7 +627,7 @@ def _kernel(
                         wait_v_slot(vs, gv - VS)
 
                     for k in range(hpt):
-                        finish_compute(kbuf, ts, 1, "kn", i * hpt + k, r0)
+                        finish_compute(kbuf, 1, "kn", i * hpt + k, r0)
                     # V is stored times 2^-17 (see FIXED_BOUND).
                     vstage[vs] = matmul(g, slot, V_SCALE)
                     for k in range(hpt):
@@ -636,7 +639,7 @@ def _kernel(
                             v_sems.at[vs],
                         )
                     for k in range(hpt):
-                        finish_send(kbuf, ts, 1, i * hpt + k, r0)
+                        finish_send(kbuf, 1, i * hpt + k, r0)
                     return c
 
                 with scope("A.v", 2):
@@ -645,9 +648,8 @@ def _kernel(
 
             lax.fori_loop(0, tiles, row_tile, None)
             # Everything still in flight from this phase.
-            for back in range(min(QS, tiles), 0, -1):
-                qk_wait((tiles - back) % QS, 0)
-                qk_wait((tiles - back) % QS, 1)
+            qk_wait(0)
+            qk_wait(1)
             gv_end = tiles * nq
             for back in range(min(VS, gv_end), 0, -1):
                 gv = gv_end - back
@@ -656,14 +658,9 @@ def _kernel(
             for o in range(P):
                 dst = kmax_in.at[parity, me]
                 if P == 1:
-                    if o == 0:
-                        c = copy(
-                            kpeak,
-                            kmax_in.at[parity, 0],
-                            kpk_sem.at[1],
-                        )
-                        c.start()
-                        c.wait()
+                    c = copy(kpeak, kmax_in.at[parity, 0], kpk_sem.at[1])
+                    c.start()
+                    c.wait()
                     continue
                 local = copy(kpeak, dst, kpk_sem.at[1])
                 remote = pltpu.make_async_remote_copy(
@@ -677,16 +674,15 @@ def _kernel(
         pl.run_scoped(
             scoped,
             pltpu.VMEM((TA, H), BF16),  # x tile, then n1
-            pltpu.VMEM((QS, TA, H), BF16),  # q, by row-tile slot
-            pltpu.VMEM((QS, TA, H), BF16),  # k
+            # q and k: one row tile's (its sends finish before the next's)
+            pltpu.VMEM((TA, H), BF16),
+            pltpu.VMEM((TA, H), BF16),
             pltpu.VMEM((VS, TA, TN), BF16),  # v tiles in flight
             pltpu.VMEM((TA, 2), F32),  # sums of squares of q, k rows
             pltpu.VMEM((TA, D), F32),
             pltpu.VMEM((TA, D), F32),
             pltpu.SemaphoreType.DMA((3,)),
-            pltpu.SemaphoreType.DMA(
-                (QS, 2, 2)
-            ),  # q, k sends per row-tile slot: remote, local
+            pltpu.SemaphoreType.DMA((2, 2)),  # q, k sends: remote, local
             pltpu.SemaphoreType.DMA((VS, 2)),  # v sends per staging slot
             pltpu.VMEM((2, H, TN), BF16),  # weight ring
             pltpu.SemaphoreType.DMA((2, NS)),
@@ -803,13 +799,14 @@ def _kernel(
                     vs, p_.astype(BF16), FIRST, preferred_element_type=F32
                 )
 
-            def attend(lh, variant, q, m0, zero=True):
+            def attend(lh, variant, q, zero=True):
                 """The key tiles of real rows only against the query tile in ``q``, one
-                softmax variant, from a fresh state whose running max is ``m0`` (the
-                fixed or per-row offset: the state is then exactly an online one).
-                Starts the edge tile's copy; ``edge`` finishes it. ``zero`` False: the
-                sum and output are already zero (zero_ahead)."""
-                m_run[0:1, :] = m0
+                softmax variant, from a fresh state (online: its running max at
+                ``_MASK``, which only online reads). Starts the edge tile's copy;
+                ``edge`` finishes it. ``zero`` False: the sum and output are already
+                zero (zero_ahead)."""
+                if variant == "online":
+                    m_run[0:1, :] = jnp.full((1, BQ), _MASK, F32)
                 if zero:
                     l_run[...] = jnp.zeros(l_run.shape, F32)
                     o_run[...] = jnp.zeros(o_run.shape, F32)
@@ -910,13 +907,7 @@ def _kernel(
 
                     @pl.when(fixed_ok)
                     def _fixed():
-                        attend(
-                            lh,
-                            "fixed",
-                            q,
-                            jnp.zeros(bound_row.shape, F32),
-                            zero=not tiling.zero_ahead,
-                        )
+                        attend(lh, "fixed", q, zero=not tiling.zero_ahead)
                         edge(lh, q, "fixed")
                         # Real rows only: padding rows' fixed sums are >= 2^-109 a
                         # key, their outputs finite.
@@ -934,7 +925,7 @@ def _kernel(
                         @pl.when(jnp.logical_not(fixed_ok))  # also a NaN bound
                         def _rowfix():
                             mrow[0:1, :] = bound_row - ROW_HEADROOM
-                            attend(lh, "rowfix", q, mrow[0:1, :])
+                            attend(lh, "rowfix", q)
                             edge(lh, q, "rowfix")
                             lmin = jnp.min(l_run[0:1, :])  # every row
                             floor_flag[0] = jnp.logical_not(lmin >= ROW_FLOOR).astype(
@@ -943,19 +934,12 @@ def _kernel(
 
                         @pl.when(floor_flag[0] != 0)
                         def _online():
-                            attend(
-                                lh, "online", q, jnp.full(bound_row.shape, _MASK, F32)
-                            )
+                            attend(lh, "online", q)
                             edge(lh, q, "online")
 
                 else:  # forced (tests): the caller vouches for the bounds
                     mrow[0:1, :] = bound_row - ROW_HEADROOM
-                    m0 = {
-                        "fixed": jnp.zeros(bound_row.shape, F32),
-                        "rowfix": mrow[0:1, :],
-                        "online": jnp.full(bound_row.shape, _MASK, F32),
-                    }[softmax]
-                    attend(lh, softmax, q, m0)
+                    attend(lh, softmax, q)
                     edge(lh, q, softmax)
 
                 slot = it % 2
@@ -1094,9 +1078,6 @@ def _kernel(
             def by_count(fn):
                 """``fn(nk)`` for this device's key count: one of ``counts``, else
                 ``T`` (every text row)."""
-                if not counts:
-                    fn(T)
-                    return
                 rest = True
                 for nk in counts:
                     pl.when(keys == nk)(functools.partial(fn, nk))
@@ -1112,7 +1093,7 @@ def _kernel(
             # Every stream's tile 0 goes into slot 0, started once the previous
             # stream's loop is done (both slots free): a LayerNorm, the cross-
             # attention or a row tile's end lies between, longer than the copy.
-            def proj(w_ref, src, epilogue, split=None):
+            def proj(w_ref, src, epilogue, split):
                 """``epilogue(i, cols, src @ W tile i [TC, TN] f32)`` over H/TN tiles,
                 tile 0 already started. pipelined_epilogues: ``split = (produce,
                 consume)``, the epilogue as ``produce(i, cols, y)`` and ``consume(i,
@@ -1125,7 +1106,7 @@ def _kernel(
                     y = matmul(i, slot)
                     epilogue(i, pl.ds(pl.multiple_of(i * TN, TN), TN), y)
 
-                if not (pipe and split):
+                if not pipe:
                     _stream(nh, weights(w_ref), body)
                     return
 
@@ -1658,7 +1639,7 @@ def stack(
         input_output_aliases={1: 0},
         compiler_params=pltpu.CompilerParams(
             collective_id=_COLLECTIVE_ID if P > 1 else None,
-            vmem_limit_bytes=tiling.vmem_limit_bytes,
+            vmem_limit_bytes=VMEM_LIMIT_BYTES,
             **({} if tiling.dma_bounds_checks else {"disable_bounds_checks": True}),
             **({} if tiling.semaphore_checks else {"disable_semaphore_checks": True}),
         ),
