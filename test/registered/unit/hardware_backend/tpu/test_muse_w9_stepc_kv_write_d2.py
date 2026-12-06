@@ -3095,7 +3095,10 @@ def test_wave18_fuse_l0_and_fuse_l61_ops_and_killswitches():
     fake_mlp._bias_2d = lambda: SimpleNamespace(dtype=torch.float32)
     fake_mlp._norm_2d = lambda: SimpleNamespace(dtype=torch.bfloat16)
     fake_mlp.experts = None
-    lyr.__dict__["_modules"] = {"mlp": fake_mlp}
+    lyr.__dict__["_modules"] = {
+        "mlp": fake_mlp,
+        "self_attn": SimpleNamespace(_buffers={"_o_proj_w8k": None}),
+    }
     assert lyr._can_run_b1_moe_superkernel(256, tp=8, is_dec_step=True, replicated=False) is True
 
     # Verify FUSE_L61=False disables both replicated L61 and TP=8 B=256 chip-sharded L61 cleanly
@@ -3138,6 +3141,7 @@ def test_wave18_fuse_l0_and_fuse_l61_ops_and_killswitches():
             side_effect=lambda k, **kw: (exported.append(f"kv5d_{k}") or (lambda *x: None)),
         ),
         mock.patch.object(b1_moe_ops, "get_step_c_kv_write_multi_6d_op", return_value=lambda *x: None),
+        mock.patch.object(b1_moe_ops, "get_step_c_kv_write_multi_6d_list_op", return_value=lambda *x: None),
     ):
         b1_moe_ops.prewarm_b1_moe_superkernel_ops(
             16,
@@ -3703,6 +3707,7 @@ def test_wave20_w35_k2_vecs_layout_and_custom_op_schema_under_64_args():
         mock.patch.object(b1_moe_ops, "get_step_c_kv_write_op", return_value=lambda *x: None),
         mock.patch.object(b1_moe_ops, "get_step_c_kv_write_multi_5d_op", return_value=lambda *x: None),
         mock.patch.object(b1_moe_ops, "get_step_c_kv_write_multi_6d_op", return_value=lambda *x: None),
+        mock.patch.object(b1_moe_ops, "get_step_c_kv_write_multi_6d_list_op", return_value=lambda *x: None),
     ):
         b1_moe_ops.prewarm_b1_moe_superkernel_ops(
             8,
@@ -3854,6 +3859,7 @@ def test_wave20_w35_k2_muse_spark_dispatch_and_kill_switch():
     m = object.__new__(MuseSparkTextModel)
     m.start_layer = 0
     m.end_layer = 3
+    m.pp_group = SimpleNamespace(is_last_rank=False)
     m._capture_slots_by_layer = {}
     m.__dict__["_w20_step_c_k2_chip_ready"] = True
     m.__dict__["_w20_step_c_k2_rep_b16_ready"] = True
@@ -11434,6 +11440,7 @@ def test_wave52_w68_duo_k2_and_bubble_a(capsys):
         model=dummy_model,
         pp_group=SimpleNamespace(is_first_rank=True, is_last_rank=True),
         _megakernel_enabled=False,
+        _prepare_step_c_kn_state=lambda **_kw: (None, ()),
     )
     with mock.patch("sglang_tpu.kernels.decode_collective_bridges.SUPPORTED_WORLD_SIZES", (8, 16)), \
          mock.patch("sglang_tpu.kernels.decode_collective_bridges.prewarm_decode_collective_bridge_ops"), \
