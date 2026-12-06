@@ -23,8 +23,13 @@ Runtime patch, tracked debt:
   ``cu_seqlens`` on device (one program for every prompt length of a padded
   row count). AROUND ``packed_sequence.minimax_h3_padded_seq_len``,
   :func:`pad_to_kernel_rows` pads the packed sequence to a row count the
-  kernel tiles well (``tiling.padded_rows``). Otherwise sglang's blocks run
-  unchanged, and the hooks pass every call through. Packed models refuse
+  kernel tiles well (``tiling.padded_rows``). AROUND
+  ``MiniMaxH3DiTModel._validate_ulysses_heads``, :func:`allow_padded_heads`
+  lets the DiT build at TP 1 with heads its Ulysses degree does not split
+  when the kernel can pad them (``pack.padded_heads``: H3's 56 at Ulysses
+  16 run as 64). When the kernel cannot run, sglang's blocks run unchanged
+  and the hooks pass every call through, but with such heads startup fails
+  (sglang's blocks need whole heads a rank). Packed models refuse
   weight updates and LoRA (BEFORE ``validate_weight_update_source``,
   ``validate_lora_layers`` and ``LoRAPipeline._reject_lora_on_packed_weights``),
   Cache-DiT where it mounts (BEFORE ``DenoisingStage._maybe_enable_cache_dit``)
@@ -1230,7 +1235,8 @@ def _refuse_when_packed(what: str):
 
 
 # The hooks; sglang_tpu.multimodal_gen.hooks registers them. Each forwards
-# whatever its target takes, so a refused kernel leaves every call as it was.
+# whatever its target takes, so a refused kernel leaves every call as it was,
+# or fails startup where allow_padded_heads let through heads only it splits.
 
 
 def _heads_need_kernel(heads: int, ulysses: int) -> bool:

@@ -149,8 +149,9 @@ class TpuEnvs:
     # blocks' projection weights at load. On tpu7x: 1, 2 and 4 chips (Ulysses
     # 2, 4 and 8) split the 56 heads; 8 chips (Ulysses 16, a 2x2x2 slice over
     # two hosts) run them padded to 64 with zero-weight heads
-    # (minimax_h3/megakernel/pack.py padded_heads). The launch recipe with each
-    # layout's options: benchmark/tpu/diffusion/minimax_h3.sh.
+    # (minimax_h3/megakernel/pack.py padded_heads); sglang's blocks cannot
+    # split them 16 ways, so there a refused kernel fails startup. The launch
+    # recipe with each layout's options: benchmark/tpu/diffusion/minimax_h3.sh.
     SGLANG_TPU_ENABLE_H3_MEGAKERNEL = EnvBool(False)
     # H3 megakernel: rows a device the packed sequence pads to when a request
     # fits them (a multiple of 128). Unset: the kernel's padded_rows rule. With
