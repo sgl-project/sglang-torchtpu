@@ -354,6 +354,24 @@ class TpuEnvs:
     # prompt ends kept past their last full page, so a later prompt's radix match
     # continues inside the page. Each holds a KV block and a KDA state slot.
     SGLANG_TPU_K3_PROGRAM_PREFIX_TAILS = EnvInt(0)
+    # A Kimi tokenizer's chat segment encodings reused across requests
+    # (sglang_tpu/hooks/kimi_tokenizer.py): up to this many cached tokens, the
+    # least recently used out first (0: off). A session's next turn encodes
+    # only its new messages.
+    SGLANG_TPU_KIMI_TOKENIZER_SEGMENT_CACHE_TOKENS = EnvInt(0)
+    # With that cache: each cached segment keeps its ids as an int64 array too,
+    # and a chat's ids come out with the concatenation, which the tokenizer
+    # manager sends instead of converting the prompt's id list to an array.
+    SGLANG_TPU_KIMI_TOKENIZER_IDS_ARRAY = EnvBool(False)
+    # With that array: the tokenizer manager's prompt-id vocabulary check reads
+    # the array's min and max (numpy) instead of a Python loop over the ids
+    # (same ids, same error).
+    SGLANG_TPU_KIMI_TOKENIZER_OPT_ARRAY_VOCAB_CHECK = EnvBool(False)
+    # Radix trees with pages of more than one token key each child by its first
+    # page's ids as int64 bytes instead of a tuple of Python ints (equal for
+    # the same ids): a 16384-token page's key is built, hashed and compared
+    # ~10x faster (sglang_tpu/hooks/radix_child_keys.py).
+    SGLANG_TPU_OPT_RADIX_BYTES_CHILD_KEYS = EnvBool(False)
     # The decode program's DSpark schedule, "min:max:drafts,..." per batch size.
     # Empty: 7 drafts through four requests, 3 through eight.
     SGLANG_TPU_K3_PROGRAM_SPEC_SCHEDULE = EnvStr("")
