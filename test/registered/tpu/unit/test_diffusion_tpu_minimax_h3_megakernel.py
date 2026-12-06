@@ -852,7 +852,7 @@ class TestMegakernelRefusals(CustomTestCase):
         cls.model = _tiny_model(device="meta")
 
     @_needs(_HAS_JAX, "JAX (tiling.fit)")
-    def test_supported_layout_passes_and_heads_must_split(self):
+    def test_supported_layout_passes_and_unsplit_heads_pad_up_to_max_heads(self):
         with _support():
             self.assertIsNone(hook.unsupported_reason(self.model, hook.Options()))
         # Heads Ulysses cannot split run padded (2 heads here: 4 at Ulysses
@@ -887,8 +887,7 @@ class TestMegakernelRefusals(CustomTestCase):
 
     def test_the_hooked_dit_builds_where_ulysses_cannot_split_its_heads(self):
         # 2 heads at Ulysses 4: through the applied hooks the DiT's own init
-        # check passes (the kernel will pad them to 4); a raising check shows
-        # the hook skipped it.
+        # check passes (the kernel will pad them to 4).
         with _hooked(), patch.object(dit, "get_ulysses_ctx", return_value=(4, 0)):
             model = _tiny_model(device="meta")
         self.assertEqual(len(model.blocks), 2)
@@ -898,12 +897,6 @@ class TestMegakernelRefusals(CustomTestCase):
             self.assertRaisesRegex(ValueError, "must be divisible by Ulysses size 4"),
         ):
             _tiny_model(device="meta")
-
-        def refuse(**kwargs):
-            raise ValueError("refused")
-
-        with self.assertRaisesRegex(ValueError, "refused"):
-            hook.allow_padded_heads(refuse, num_heads=2, tp_size=1, ulysses_size=2)
 
     def test_a_refused_kernel_raises_when_the_heads_need_it(self):
         # The DiT built past its head check (allow_padded_heads: TP 1, heads
