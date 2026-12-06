@@ -236,9 +236,9 @@ class TpuEnvs:
     SGLANG_TPU_ENABLE_H3_VAE_BLOCK_COMPILE = EnvBool(False)
     # Units (a latent tile of a clip) a rank decodes in one decoder call: its
     # units of a gather wave (minimax_h3/decode.py) in near-equal calls of at
-    # most this many, as far as free device memory covers; a call that raises
-    # is redone unit by unit and ends batching for the process. 0 or 1: one
-    # unit a call.
+    # most this many, as far as free device memory covers; a call that raises,
+    # or whose output raises when waited on, is redone unit by unit and ends
+    # batching for the process. 0 or 1: one unit a call.
     SGLANG_TPU_OPT_H3_VAE_DECODE_BATCH = EnvInt(0)
     # MiniMax-H3: prompt token counts whose length-shaped programs every rank
     # compiles at startup (multimodal_gen/minimax_h3/text_warmup.py), e.g.

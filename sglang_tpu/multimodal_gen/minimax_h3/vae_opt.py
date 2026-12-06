@@ -28,8 +28,9 @@ Runtime patch, tracked debt:
     call raises;
   - SGLANG_TPU_OPT_H3_VAE_DECODE_BATCH: a rank's units of a gather wave
     (minimax_h3/decode.py) go through the decoder in near-equal calls of up to N
-    units, as far as free device memory covers; a call that raises is redone
-    unit by unit and ends batching for the process.
+    units, as far as free device memory covers; a call that raises, or whose
+    output raises when waited on, is redone unit by unit and ends batching for
+    the process.
 - Upstream PR or issue: none.
 - Remove when: torch_tpu has an fp16 flash SDPA at least as precise as its
   fp16 math path, XLA's fp16 dot runs at bf16 MXU speed with one rounding and
