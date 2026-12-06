@@ -20,6 +20,7 @@ os.environ.setdefault("JAX_PLATFORMS", "cpu")
 import torch
 import torch.nn.functional as F
 
+from sglang.multimodal_gen.runtime.managers.memory_managers import layerwise_offload
 from sglang.multimodal_gen.runtime.models.vaes import fast_path_gate
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -71,11 +72,11 @@ def _rel_l2(a, b):
     return float((a.double() - b.double()).norm() / b.double().norm())
 
 
-def _decode(vae, z, *, gate=True):
+def _decode(vae, z, *, gate=True, dtype=torch.float16, enabled=True):
     with (
         fast_path_gate.use_vae_fast_path(vae, gate),
         torch.no_grad(),
-        torch.autocast("cpu", dtype=torch.float16),
+        torch.autocast("cpu", dtype=dtype, enabled=enabled),
     ):
         return vae.decode(z)
 
@@ -192,8 +193,8 @@ def _fused_block(tokens=300, batch=2, seed=60):
     block = vae.decoder.transformer_blocks[0]
     generator = torch.Generator().manual_seed(seed)
     with torch.no_grad():
-        for norm in (block.norm1, block.norm2):
-            norm.weight.copy_(1 + 0.2 * torch.randn(256, generator=generator))
+        for p in (block.norm1.weight, block.norm2.weight, block.scale1, block.scale2):
+            p.copy_(1 + 0.2 * torch.randn(256, generator=generator))
         for linear in vo._block_linears(vae.decoder):
             linear.bias.copy_(0.1 * torch.randn(linear.bias.shape, generator=generator))
     with _reference_ops():
@@ -292,22 +293,32 @@ class TestFusedBlocks(_Case):
                 qkv.h3_weight_bits, ref.split_weight(qkv.weight.view(torch.int16))
             )
         )
-        with torch.no_grad():
-            qkv.weight.div_(2)
-        # Off TPU without the ops, or for a decoder the flash bound does not
-        # hold for: the stock blocks.
+        # Gated decodes keep the module path off TPU without the ops, for a
+        # decoder the flash bound does not hold for, under bf16 or no autocast,
+        # past the flash kernel's tokens, offloaded, or with a bias missing.
         narrow = dec._tiny_video_vae(2)
-        narrow.decoder.prepare_autocast_linear_weights(torch.float16)
-        _install(narrow, **FUSED)
-        for case, ops in (
-            (vae, contextlib.nullcontext()),
-            (narrow, _reference_ops()),
+        _install(narrow, SGLANG_TPU_OPT_H3_VAE_FUSED_LINEARS=True)
+        _install(reference, SGLANG_TPU_OPT_H3_VAE_FUSED_LINEARS=True)  # fp32 weights
+        w2 = reference.decoder.transformer_blocks[0].ff.w2
+        offloaded = patch.object(
+            layerwise_offload, "is_layerwise_offloaded_module", return_value=True
+        )
+        for case, autocast, setup in (
+            (reference, {}, patch.object(vo, "_fused_ops", None)),
+            (narrow, {}, contextlib.nullcontext()),
+            (reference, {"dtype": torch.bfloat16}, contextlib.nullcontext()),
+            (reference, {"enabled": False}, contextlib.nullcontext()),
+            (reference, {}, patch.object(vo, "FLASH_MAX_TOKENS", 1024)),
+            (reference, {}, offloaded),
+            (reference, {}, patch.object(w2, "bias", None)),
         ):
             with (
-                ops,
+                _reference_ops(),
+                setup,
                 patch.object(vo, "fused_block", wraps=vo.fused_block) as fused_block,
             ):
-                _decode(case, z)
+                stock = _decode(case, z, gate=False, **autocast)
+                self.assertTrue(torch.equal(_decode(case, z, **autocast), stock))
             self.assertEqual(fused_block.call_count, 0)
 
     def test_no_room_for_an_int16_copy_keeps_the_stock_blocks(self):
