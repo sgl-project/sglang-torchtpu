@@ -187,6 +187,11 @@ class TpuOOTPlatform(TpuPlatform):
         return False
 
     @classmethod
+    def supports_host_video_encoder(cls) -> bool:
+        # A host copy of a TPU tensor waits for the ops that produce it.
+        return True
+
+    @classmethod
     def optimize_vae(cls, vae: torch.nn.Module) -> torch.nn.Module:
         vae = super().optimize_vae(vae)
         # The MiniMax-H3 video VAE's decode schedule (minimax_h3/decode.py).

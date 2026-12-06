@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU tests for the MiniMax-H3 flat unit schedule (sglang_tpu minimax_h3/decode.py).
+"""CPU tests for the MiniMax-H3 flat unit schedule (sglang_tpu minimax_h3/decode.py)
+and the decode stage's streamed MP4 on those ranks.
 
 Ranks run as threads joined by in-process collectives, each with its own copy
 of the VAE and the stage, as each worker process holds its own.
@@ -30,6 +31,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
 )
 from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime import distributed as sgl_distributed
+from sglang.multimodal_gen.runtime.entrypoints import utils as entry_utils
 from sglang.multimodal_gen.runtime.managers import gpu_worker
 from sglang.multimodal_gen.runtime.models.vaes.minimax_h3 import (
     MiniMaxH3ImageVAE,
@@ -43,6 +45,9 @@ from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.klvae import
     AutoencoderKLLegacy,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages import encode_while_decoding
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.constants import (
+    MINIMAX_H3_DENOISE_STATE_EXTRA_KEY,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages import (
     decoding,
 )
@@ -336,6 +341,38 @@ class TestPlanWaves(CustomTestCase):
                 wave.units_of(1), list(range(wave.start + 1, wave.stop, 2))
             )
 
+    def test_the_output_rank_takes_the_free_slots(self):
+        # 1344x768x124 on 8 ranks: the last wave's 4 free slots take a unit of
+        # waves 1-4 from the output rank (25 -> 21 units); 4 and 2 ranks have
+        # no free slot. No wave gets wider and every clip completes in its wave.
+        def completing(waves, tiles):
+            ends = range(tiles - 1, waves[-1].stop, tiles)
+            return [next(i for i, w in enumerate(waves) if e < w.stop) for e in ends]
+
+        for num_units, tiles, world in ((196, 28, 8), (196, 28, 4), (18, 9, 4)):
+            base = hd.plan_waves(num_units, tiles, world)
+            for out_rank in (0, world - 1):
+                waves = hd.plan_waves(num_units, tiles, world, out_rank)
+                self._check_cover(waves, num_units, world)
+                widths = [max(w.counts) for w in waves]
+                self.assertEqual(widths, [max(w.counts) for w in base])
+                self.assertEqual(completing(waves, tiles), completing(base, tiles))
+        waves = hd.plan_waves(196, 28, 8, 3)
+        self.assertEqual([w.stop - w.start for w in waves], [32, 31, 31, 31, 31, 40])
+        self.assertEqual([w.counts[3] for w in waves], [4, 3, 3, 3, 3, 5])
+        self.assertEqual(hd.plan_waves(196, 28, 4, 0), hd.plan_waves(196, 28, 4))
+        # Waves 1 and 2 giving up a unit would move clip 3's end to wave 3.
+        self.assertEqual(hd.plan_waves(30, 6, 4, 0), hd.plan_waves(30, 6, 4))
+
+    def test_the_output_rank_is_an_index_into_the_decode_group(self):
+        # A decode group of global ranks 4..7 (a second data-parallel replica):
+        # the replica's rank 0 maps to its index in the group.
+        group = SimpleNamespace(ranks=[4, 5, 6, 7])
+        for owner, index in ((4, 0), (6, 2)):
+            replica = SimpleNamespace(ranks=[owner])
+            with patch.object(sgl_distributed, "get_replica_group", lambda: replica):
+                self.assertEqual(hd._output_rank(group), index)
+
     def test_rejects_what_cannot_be_dealt(self):
         with self.assertRaises(ValueError):
             hd.plan_waves(10, 3, 1)
@@ -573,6 +610,29 @@ def _batch(latents, audio_latents, path=None, **overrides):
     return _Batch(**fields)
 
 
+# A request that also returns its frames is saved by the worker after the decode.
+_SAVE_AFTER = {"return_file_paths_only": False}
+
+
+@contextlib.contextmanager
+def _encoded_frames():
+    """The frames the host encoder takes, as they come."""
+    written = []
+    write = entry_utils.HostVideoEncoder.write
+
+    def record(encoder, frames):
+        written.append(frames.clone())
+        write(encoder, frames)
+
+    with patch.object(entry_utils.HostVideoEncoder, "write", record):
+        yield written
+
+
+def _copy_each_chunk():
+    """A host copy per converted chunk: the writer runs during the decode."""
+    return patch.object(entry_utils, "_HOST_VIDEO_COPY_BYTES", 1)
+
+
 def _save_like_worker(batch, output_batch):
     """GPUWorker._save_output_paths: nothing to save once the stage wrote the
     file, else the worker's save_outputs."""
@@ -593,13 +653,24 @@ def _save_like_worker(batch, output_batch):
 
 class StageCase(CustomTestCase):
     """The H3 decode stage's forward on 4 ranks as threads, stock VAEs vs
-    installed ones; rank 0 saves as the worker does."""
+    installed ones; rank 0 streams the MP4 through the stage's
+    EncodeWhileDecoding, or saves it after the decode as the worker does."""
 
     world = 4
 
     @classmethod
     def setUpClass(cls):
+        from sglang_tpu.multimodal_gen.platform import TpuOOTPlatform
+
         torch.set_num_threads(1)
+        # The TPU platform's host encoder, on these CPU threads.
+        cls.enterClassContext(
+            patch.object(
+                encode_while_decoding.current_platform,
+                "supports_host_video_encoder",
+                TpuOOTPlatform.supports_host_video_encoder,
+            )
+        )
         cls.server_args = _server_args()
         cls.video_vae = _tiny_video_vae()
         cls.audio_vae = _tiny_audio_vae()
@@ -608,18 +679,20 @@ class StageCase(CustomTestCase):
         cls.latents = torch.randn(1, 24, 12, 32, 40)
         cls.audio_latents = torch.randn(2, 32, 9)
         cls.tmp = tempfile.mkdtemp(prefix="h3dec_")
-        cls.stock = cls.run_world(False, "stock.mp4")
+        cls.stock = cls.run_world(False, "stock.mp4", batch_overrides=_SAVE_AFTER)
 
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     @classmethod
-    def run_world(cls, install, name, *, batch_overrides=None, latents=None):
+    def run_world(
+        cls, install, name, *, batch_overrides=None, latents=None, world=None
+    ):
         path = os.path.join(cls.tmp, name)
-        world = _World(cls.world)
+        world = _World(world or cls.world)
         stages = []
-        for _ in range(cls.world):
+        for _ in range(world.world):
             video_vae = copy.deepcopy(cls.video_vae)
             if install:
                 hd.install(video_vae)
@@ -643,7 +716,7 @@ class StageCase(CustomTestCase):
         for error in run.errors:
             if error is not None:
                 raise error
-        for rank in range(self.world):
+        for rank in range(len(run.outputs)):
             ours, theirs = run.outputs[rank][0], stock.outputs[rank][0]
             if ours.output is not None and theirs.output is not None:
                 self.assertTrue(torch.equal(ours.output, theirs.output), rank)
@@ -651,6 +724,13 @@ class StageCase(CustomTestCase):
             self.assertEqual(ours.audio_sample_rate, theirs.audio_sample_rate)
         self.assertEqual(run.outputs[0][1], [run.path])
         self.assertTrue(filecmp.cmp(stock.path, run.path, shallow=False))
+
+    def assert_streamed(self, run, stock=None):
+        """Rank 0 wrote the stock run's file during the decode, so the worker
+        has no frames to save."""
+        self.assert_same_as_stock(run, stock)
+        self.assertIsNone(run.outputs[0][0].output)
+        self.assertEqual(run.outputs[0][0].output_file_paths, [run.path])
 
 
 class TestDecodeStage(StageCase):
@@ -665,15 +745,92 @@ class TestDecodeStage(StageCase):
         )
 
     def test_flat_schedule_is_identical(self):
-        self.assert_same_as_stock(self.run_world(True, "flat.mp4"))
+        out_ranks, plan_waves = [], hd.plan_waves
 
-    def test_padded_last_clip_is_identical(self):
+        def record(*args):
+            out_ranks.append(args[3])
+            return plan_waves(*args)
+
+        with _encoded_frames() as written, patch.object(hd, "plan_waves", record):
+            run = self.run_world(True, "flat.mp4")
+        self.assert_streamed(run)
+        # The encoder took the frames the worker saves, each once, in order.
+        stock_frames = self.stock.outputs[0][0].output[0]
+        self.assertTrue(torch.equal(torch.cat(written, dim=1), stock_frames))
+        # Every rank planned the waves with rank 0 as the MP4's writer.
+        self.assertEqual(out_ranks, [0] * self.world)
+
+    def test_padded_last_clip_and_cropped_canvas_are_identical(self):
         torch.manual_seed(10)
         latents = torch.randn(1, 24, 13, 32, 40)
-        stock = self.run_world(False, "pad_stock.mp4", latents=latents)
-        self.assert_same_as_stock(
-            self.run_world(True, "pad_flat.mp4", latents=latents), stock
+        crop = {"latent_h": 30, "latent_w": 36}
+        crop = {"extra": {MINIMAX_H3_DENOISE_STATE_EXTRA_KEY: crop}}
+        stock = self.run_world(
+            False, "pad_stock.mp4", latents=latents, batch_overrides=crop | _SAVE_AFTER
         )
+        self.assertEqual(tuple(stock.outputs[0][0].output.shape[-2:]), (480, 576))
+        run = self.run_world(
+            True, "pad_flat.mp4", latents=latents, batch_overrides=crop
+        )
+        self.assert_streamed(run, stock)
+
+    def test_a_single_rank_streams(self):
+        self.assert_streamed(self.run_world(True, "single.mp4", world=1))
+
+    def test_writer_failure_falls_back_to_the_worker_save(self):
+        frames = entry_utils.HostVideoEncoder._frames
+
+        def fail_after_a_frame(encoder):
+            yield next(frames(encoder))
+            raise OSError("planted writer failure")
+
+        with (
+            patch.object(entry_utils.HostVideoEncoder, "_frames", fail_after_a_frame),
+            _copy_each_chunk(),
+        ):
+            run = self.run_world(True, "writer_fail.mp4")
+        # Rank 0 finished the frames after the decode and the worker saved them.
+        self.assertIsNotNone(run.outputs[0][0].output)
+        self.assert_same_as_stock(run)
+
+    def test_a_late_decode_failure_leaves_no_file(self):
+        write_frames = klvae.AutoencoderKL._write_frames
+
+        def fail_at_the_end(vae, dec, part, overlap, *, start, count):
+            if start + count == dec.shape[2]:  # the last frames
+                raise RuntimeError("planted late failure")
+            return write_frames(vae, dec, part, overlap, start=start, count=count)
+
+        with (
+            patch.object(klvae.AutoencoderKL, "_write_frames", fail_at_the_end),
+            _encoded_frames() as written,
+            _copy_each_chunk(),
+        ):
+            run = self.run_world(True, "late_fail.mp4")
+        self.assertTrue(written)  # the encode had started
+        for rank in range(self.world):
+            self.assertIsInstance(run.errors[rank], RuntimeError, rank)
+        self.assertFalse(os.path.exists(run.path))
+
+
+class TestStreamGate(CustomTestCase):
+    def test_torch_compile_keeps_the_stream_where_the_vae_decode_is_eager(self):
+        from sglang_tpu.multimodal_gen.platform import TpuOOTPlatform
+
+        self.assertFalse(TpuOOTPlatform.supports_vae_torch_compile())
+        self.assertTrue(TpuOOTPlatform.supports_host_video_encoder())
+        batch = _batch(None, None, "clip.mp4")
+        server_args = _server_args()
+        server_args.enable_torch_compile = True
+        platform = encode_while_decoding.current_platform
+        for compiles in (False, True):
+            with patch.object(
+                platform, "supports_vae_torch_compile", lambda c=compiles: c
+            ):
+                eligible = encode_while_decoding.can_encode_while_decoding(
+                    batch, server_args, 1, host_encoder=True
+                )
+            self.assertEqual(eligible, not compiles)
 
 
 class TestInstall(CustomTestCase):

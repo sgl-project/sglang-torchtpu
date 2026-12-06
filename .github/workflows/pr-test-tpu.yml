@@ -174,6 +174,12 @@ jobs:
               - 'python/sglang/multimodal_gen/configs/models/encoders/flux_2.py'
               - 'python/sglang/multimodal_gen/runtime/models/encoders/base.py'
               - 'python/sglang/multimodal_gen/test/unit/test_flux2_text_encoder_fold.py'
+              # The MP4 encoder EncodeWhileDecoding uses for frames off CUDA, the MiniMax-H3
+              # stage that opts in to it, and its core test.
+              - 'python/sglang/multimodal_gen/runtime/entrypoints/utils.py'
+              - 'python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/minimax_h3/stages/decoding.py'
+              - 'python/sglang/multimodal_gen/runtime/pipelines_core/stages/encode_while_decoding.py'
+              - 'python/sglang/multimodal_gen/test/unit/test_minimax_h3_streamed_encode.py'
               - 'python/pyproject_tpu.toml'
               - 'benchmark/tpu/**'
               - 'docker/tpu.Dockerfile'
