@@ -12,9 +12,12 @@ import unittest
 from types import SimpleNamespace
 
 import numpy as np
+import torch
 
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.k3_programs.kimi_k3.decode import KimiDecoder
+from sglang_tpu.k3_programs.kimi_k3.decode_ops import GREEDY, Control
 from sglang_tpu.k3_programs.program import RequestInput, SamplingSpec
 
 # Needs jax and torch_tpu, which the CPU runners do not install; the TPU unit
@@ -85,6 +88,42 @@ class StubOps:
         return n, control
 
 
+def _decoder():
+    dec = KimiDecoder.__new__(KimiDecoder)
+    dec.layout = Control(5, 4, PAGES)
+    dec.control = torch.zeros(dec.layout.size, dtype=torch.int32)
+    dec.device_plan = None
+    dec.stats = dict.fromkeys(
+        ("plans", "enters", "chained", "plain", "batched", "predrafts"), 0
+    )
+    dec.draft, dec.ops = StubDraft(), StubOps()
+    dec.spec_req = dec.draft_state = dec.next_ids = None
+    dec._drafts, dec._offered, dec._fresh = {}, {}, {}
+    dec._zero = torch.zeros(1, dtype=torch.int32)
+    dec._modes = {0: "mode0", 1: "mode1"}
+    dec._predraft_logits = None
+    dec.first_aux = {}
+    dec.slot_map = SimpleNamespace(release=lambda rids: None)
+    dec.tracked = set()
+    dec.plans = []
+    dec.entered = []
+
+    def sync_plan(entries, tables):
+        dec.plans.append((entries, tables))
+        return True
+
+    def enter():
+        def op(control, vector, keep):
+            dec.entered.append(keep)
+            return (("entered", len(dec.entered)),)
+
+        return op
+
+    dec._sync_plan = sync_plan
+    dec._enter = enter
+    return dec
+
+
 def _request(scheduled=8, outputs=(FIRST,), computed=PROMPT):
     prompt = np.arange(100, 100 + PROMPT, dtype=np.int32)
     token_ids = np.concatenate((prompt, np.asarray(outputs, np.int32)))
@@ -99,6 +138,90 @@ def _request(scheduled=8, outputs=(FIRST,), computed=PROMPT):
         block_tables=(table,),
         sampling=SamplingSpec(),
     ), table
+
+
+def _first_step(dec, request, table):
+    known = min(request.end, request.num_tokens)
+    entry = (SLOT, True, int(request.token_ids[known - 1]), known - 1, GREEDY)
+    return dec._speculate(request, [entry], [table], False)
+
+
+class TestFirstStepSpeculation(CustomTestCase):
+    def test_predrafted_first_verify(self):
+        dec = _decoder()
+        dec.first_aux["a"] = "aux_a"
+        request, table = _request()
+        emitted = _first_step(dec, request, table)
+        predraft, after = dec.draft.calls
+        # The draft op on the prompt's last position: none accepted, the
+        # prefill's token as the bonus, the last prompt token as the input.
+        self.assertEqual(predraft["aux"], "aux_a")
+        self.assertEqual(predraft["decisions"].tolist(), [[0, FIRST]])
+        ids = predraft["ids"].numpy()
+        self.assertEqual(ids[0], 100 + PROMPT - 1)
+        self.assertEqual(ids[1:8].tolist(), [FIRST] * 7)
+        self.assertEqual(ids[8:16].tolist(), list(range(PROMPT - 1, PROMPT + 7)))
+        self.assertEqual(ids[16:24].tolist(), [SLOT] * 8)
+        self.assertEqual(ids[24], 0)
+        self.assertEqual(ids[25:].reshape(8, PAGES).tolist(), [table.tolist()] * 8)
+        self.assertEqual(tuple(predraft["logits"].shape), (1, 8, 4))
+        # The first verify takes the op's drafts (mode 1, chained, no operand
+        # rebuilt from the control).
+        (verify,) = dec.ops.verifies
+        self.assertEqual(verify["ids"], ("following", 0))
+        self.assertEqual(verify["mode"], "mode1")
+        self.assertEqual(dec.entered, [])
+        self.assertEqual(after["state"].vector, ("drafted", 0))
+        self.assertEqual(emitted, ("emitted", 1))
+        self.assertEqual(dec.next_ids, ("following", 1))
+        self.assertEqual(dec.stats["predrafts"], 1)
+        self.assertEqual(dec.stats["chained"], 1)
+        self.assertNotIn("a", dec.first_aux)
+
+    def test_without_aux_the_first_verify_rejects_placeholders(self):
+        dec = _decoder()
+        request, table = _request()
+        _first_step(dec, request, table)
+        (verify,) = dec.ops.verifies
+        self.assertEqual(verify["mode"], "mode0")
+        self.assertEqual(dec.entered, ["mode0"])
+        self.assertEqual(len(dec.draft.calls), 1)
+        self.assertEqual(dec.stats["predrafts"], 0)
+
+    def test_falls_back_and_drops_the_aux(self):
+        cases = (
+            dict(scheduled=4),  # not every verify row scheduled
+            dict(outputs=(FIRST, 9)),  # a token to replay first
+            dict(computed=PROMPT - 1, outputs=()),  # the prompt's end not computed
+        )
+        for kwargs in cases:
+            with self.subTest(**kwargs):
+                dec = _decoder()
+                dec.first_aux["a"] = "aux_a"
+                request, table = _request(**kwargs)
+                _first_step(dec, request, table)
+                self.assertEqual(dec.ops.verifies[0]["mode"], "mode0")
+                self.assertEqual(dec.stats["predrafts"], 0)
+                self.assertNotIn("a", dec.first_aux)
+
+    def test_continuing_step_does_not_predraft(self):
+        dec = _decoder()
+        dec.first_aux["a"] = "aux_a"
+        request, table = _request()
+        _first_step(dec, request, table)
+        dec.first_aux["a"] = "stale"
+        entry = (SLOT, False, 0, 0, GREEDY)
+        dec._sync_plan = lambda entries, tables: False
+        dec._speculate(request, [entry], [table], False)
+        self.assertEqual(len(dec.draft.calls), 3)  # one draft op, after the verify
+        self.assertEqual(dec.ops.verifies[-1]["ids"], ("following", 1))
+        self.assertEqual(dec.first_aux["a"], "stale")
+
+    def test_forget_drops_the_aux(self):
+        dec = _decoder()
+        dec.first_aux.update(a="aux_a", b="aux_b")
+        dec.forget({"a"})
+        self.assertEqual(list(dec.first_aux), ["b"])
 
 
 class TestFirstAuxRowsOnMesh(CustomTestCase):

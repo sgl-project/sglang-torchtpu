@@ -232,6 +232,277 @@ class TestDsaReference(CustomTestCase):
                     self.assertLessEqual(rounds, 7)  # 4 key digits + 3 position digits
 
 
+@kernel_test
+class TestVerifyFusedTail(CustomTestCase):
+    """``paged.commit_verify_tail`` (Pallas interpret mode): from the
+    decoder's BF16 new-key handoff it writes the pools, index pools and KDA
+    banks of the XLA commits -- the XLA latent rows and FP8 convert into
+    ``_commit_dsa_rows_fused``, and the
+    selected post-states copied in row order (``_commit_kda_states``) --
+    for a verify's runs on their owners and on other ranks, two sequences
+    and repeated null-slot targets."""
+
+    def _tail(self, positions, tables, members, targets, sources, heads=3, layers=3):
+        import functools
+        from unittest import mock
+
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental import pallas as pl
+        from jax.experimental.pallas import tpu as pltpu
+
+        from sglang_tpu.k3_programs.kimi_k3.kernels import mla_dcp, paged
+        from sglang_tpu.k3_programs.kimi_k3.layout import (
+            cache_layout,
+            index_block_shape,
+        )
+
+        layout = cache_layout("fp8")
+        blocks, slots = 6, 5
+        batch = len(positions)
+        rng = np.random.default_rng(batch + int(np.sum(positions)) % 991)
+        pool_map = tuple(int(i) for i in rng.permutation(layers + 1)[:layers])
+        lat = [
+            rng.integers(0, 256, (blocks, *layout.block_shape), dtype=np.uint8)
+            for _ in range(layers + 1)
+        ]
+        idx = [
+            rng.integers(0, 256, (blocks, *index_block_shape(layout)), dtype=np.uint8)
+            for _ in range(layers)
+        ]
+        # The handoff's three latent rows (finite, past FP8's range too) and
+        # stale padding rows.
+        handoff = jnp.asarray(
+            rng.standard_normal((batch, layers, heads, 256)) * 100, jnp.bfloat16
+        )
+        records = jnp.asarray(rng.integers(0, 256, (batch, layers, 2, 128)), jnp.int32)
+        conv_banks = jnp.asarray(
+            rng.standard_normal((slots, 3, 2, 4, 128)), jnp.bfloat16
+        )
+        state_banks = jnp.asarray(rng.standard_normal((slots, 3, 2, 128)), jnp.float32)
+        new_conv = jnp.asarray(rng.standard_normal((batch, 3, 2, 4, 128)), jnp.bfloat16)
+        new_state = jnp.asarray(rng.standard_normal((batch, 3, 2, 128)), jnp.float32)
+        targets_ = jnp.asarray(targets, jnp.int32)
+        sources_ = jnp.asarray(sources, jnp.int32)
+        f8 = jnp.float8_e4m3fn
+        cast = lambda x: jax.lax.bitcast_convert_type(jnp.asarray(x), f8)
+        raw = lambda x: np.asarray(
+            jax.lax.bitcast_convert_type(x, np.uint8) if x.dtype == f8 else x
+        )
+        bits = lambda x: np.asarray(x).view(
+            {2: np.uint16, 4: np.uint32}[np.asarray(x).dtype.itemsize]
+        )
+        tables_, positions_ = jnp.asarray(tables, jnp.int32), jnp.asarray(positions)
+        interpret = functools.partial(pl.pallas_call, interpret=pltpu.InterpretParams())
+        want_conv, want_state = np.array(conv_banks), np.array(state_banks)
+        for t, src in zip(targets, sources):  # row order
+            want_conv[t], want_state[t] = (
+                np.asarray(new_conv[src]),
+                np.asarray(new_state[src]),
+            )
+        for member in members:
+            with (
+                mock.patch.object(mla_dcp, "owner_index", return_value=member),
+                mock.patch.object(paged.pl, "pallas_call", interpret),
+            ):
+                pools = tuple(cast(x) for x in lat)
+                index_pools = tuple(jnp.asarray(x) for x in idx)
+                conv, state, *got = paged.commit_verify_tail(
+                    conv_banks,
+                    state_banks,
+                    new_conv,
+                    new_state,
+                    targets_,
+                    sources_,
+                    pools,
+                    index_pools,
+                    handoff,
+                    records,
+                    tables_,
+                    positions_,
+                    pool_map,
+                )
+                old = paged._commit_dsa_rows_fused(
+                    pools,
+                    index_pools,
+                    paged.latent_rows_from_handoff(handoff),
+                    records,
+                    tables_,
+                    positions_,
+                    pool_map,
+                )
+            self.assertEqual(len(got), len(old))
+            changed = 0
+            for g, o, base in zip(got, old, (*lat, *idx), strict=True):
+                np.testing.assert_array_equal(raw(g), raw(o))
+                changed += int(not np.array_equal(raw(o), base))
+            np.testing.assert_array_equal(bits(conv), bits(want_conv))
+            np.testing.assert_array_equal(bits(state), bits(want_state))
+            yield member, changed
+
+    @staticmethod
+    def _interpretable():
+        try:
+            from jax.experimental.pallas import tpu as pltpu
+
+            pltpu.InterpretParams()
+        except (ImportError, AttributeError):
+            return False
+        return True
+
+    def test_verify_runs_and_other_ranks(self):
+        """One sequence's eight rows inside a sub-page and across a page (the
+        next page's owner commits the rest); a rank owning none of them still
+        commits the KDA row; repeated null-slot targets land in row order."""
+        if not self._interpretable():
+            self.skipTest("Pallas TPU interpret mode unavailable")
+        tables = np.tile(np.array([[3, 1, 4, 2]], np.int32), (8, 1))
+        for start, members, layers in (
+            (29, (5,), 24),
+            (29, (5, 9), 3),
+            (508, (5, 6), 3),
+        ):
+            with self.subTest(start=start, layers=layers):
+                positions = 512 * 37 + start + np.arange(8, dtype=np.int32)
+                changed = dict(
+                    self._tail(positions, tables, members, [3], [6], layers=layers)
+                )
+                self.assertGreater(changed[5], 0)  # the owner commits rows
+                if 9 in changed:
+                    self.assertEqual(changed[9], 0)  # another rank: none
+        positions = np.tile(512 * 70 + 250 + np.arange(8, dtype=np.int32), 2)
+        tables = np.repeat(np.array([[0, 0, 2, 0], [0, 0, 5, 0]], np.int32), 8, axis=0)
+        list(self._tail(positions, tables, (6,), targets=[0, 0], sources=[7, 12]))
+        list(
+            self._tail(positions, tables, (6,), targets=[2, 4], sources=[3, 9], heads=8)
+        )
+
+
+class TestVerifyFusedTailOps(CustomTestCase):
+    """The verify ops' fused-tail plumbing (Pallas interpret mode, three MLA
+    layers): ``decode_paged``'s deferred latent commit goes to
+    ``DecodeOps._finish_verify``, which commits it with the accepted KDA row
+    into the op's pools (window centres untouched) -- the bytes of the XLA
+    commits."""
+
+    def test_finish_verify_commits_the_pending_rows(self):
+        import functools
+        from unittest import mock
+
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental import pallas as pl
+        from jax.experimental.pallas import tpu as pltpu
+
+        if not hasattr(pltpu, "InterpretParams"):
+            self.skipTest("Pallas TPU interpret mode unavailable")
+        from sglang_tpu.k3_programs.kimi_k3 import decode_ops, sampling
+        from sglang_tpu.k3_programs.kimi_k3.kernels import mla_dcp, paged
+        from sglang_tpu.k3_programs.kimi_k3.layout import (
+            cache_layout,
+            index_block_shape,
+        )
+
+        layout, layers, blocks, rows = cache_layout("fp8"), 3, 4, 8
+        rng = np.random.default_rng(7)
+        pool_map = (2, 0, 3)
+        f8 = jnp.float8_e4m3fn
+        lat = tuple(
+            jax.lax.bitcast_convert_type(
+                jnp.asarray(
+                    rng.integers(0, 256, (blocks, *layout.block_shape)), jnp.uint8
+                ),
+                f8,
+            )
+            for _ in range(layers + 1)
+        )
+        idx = tuple(
+            jnp.asarray(
+                rng.integers(0, 256, (blocks, *index_block_shape(layout))), jnp.uint8
+            )
+            for _ in range(layers)
+        )
+        centres = jnp.asarray(rng.integers(0, 99, (1, 5, layers, rows)), jnp.int32)
+        handoff = jnp.asarray(
+            rng.standard_normal((rows, layers, 3, 256)) * 9, jnp.bfloat16
+        )
+        records = jnp.asarray(rng.integers(0, 256, (rows, layers, 2, 128)), jnp.int32)
+        positions = jnp.asarray(512 * 41 + 100 + np.arange(rows), jnp.int32)
+        tables = jnp.tile(jnp.asarray([[0, 3, 0]], jnp.int32), (rows, 1))
+        slot = 2
+        slots = jnp.full((rows,), slot, jnp.int32)
+        conv = jnp.asarray(rng.standard_normal((4, 3, 2, 4, 128)), jnp.bfloat16)
+        state = jnp.asarray(rng.standard_normal((4, 3, 2, 128)), jnp.float32)
+        new_conv = jnp.asarray(rng.standard_normal((rows, 3, 2, 4, 128)), jnp.bfloat16)
+        new_state = jnp.asarray(rng.standard_normal((rows, 3, 2, 128)), jnp.float32)
+        decisions = jnp.asarray([[5, 77]], jnp.int32)  # 5 accepted: post-state row 5
+
+        ops = object.__new__(decode_ops.DecodeOps)
+        ops.paged, ops.dsa_pools = paged, layers
+        ops.unified_pools = [None] * (2 * layers + 1)
+        ops.pool_map, ops.owner_table = pool_map, None
+
+        interpret = functools.partial(pl.pallas_call, interpret=pltpu.InterpretParams())
+        control = mock.Mock()
+        raw = lambda x: np.asarray(
+            jax.lax.bitcast_convert_type(x, np.uint8) if x.dtype == f8 else x
+        )
+        with (
+            mock.patch.object(mla_dcp, "owner_index", return_value=41 % 32),
+            mock.patch.object(paged.pl, "pallas_call", interpret),
+            mock.patch.object(sampling, "verify_acceptance", return_value=decisions),
+        ):
+            got = ops._finish_verify(
+                control,
+                conv,
+                state,
+                new_conv,
+                new_state,
+                None,
+                slots,
+                positions,
+                slots,
+                None,
+                jnp.zeros((1,), jnp.int32),
+                None,
+                True,
+                pool=(*lat, *idx, centres),
+                pending=(handoff, records, tables, positions),
+            )
+            want_pools = paged._commit_dsa_rows_fused(
+                lat,
+                idx,
+                paged.latent_rows_from_handoff(handoff),
+                records,
+                tables,
+                positions,
+                pool_map,
+            )
+        out_decisions, out_conv, out_state, out_pool = got
+        np.testing.assert_array_equal(np.asarray(out_decisions), np.asarray(decisions))
+        self.assertEqual(len(out_pool), 2 * layers + 2)
+        for g, w in zip(out_pool[:-1], want_pools, strict=True):
+            np.testing.assert_array_equal(raw(g), raw(w))
+        self.assertTrue(
+            any(
+                not np.array_equal(raw(g), raw(b))
+                for g, b in zip(out_pool, (*lat, *idx))
+            )
+        )
+        np.testing.assert_array_equal(np.asarray(out_pool[-1]), np.asarray(centres))
+        want_conv, want_state = np.array(conv), np.array(state)
+        want_conv[slot], want_state[slot] = (
+            np.asarray(new_conv[5]),
+            np.asarray(new_state[5]),
+        )
+        np.testing.assert_array_equal(
+            np.asarray(out_conv).view(np.uint16), want_conv.view(np.uint16)
+        )
+        np.testing.assert_array_equal(
+            np.asarray(out_state).view(np.uint32), want_state.view(np.uint32)
+        )
+
+
 class TestManyOperandOps(CustomTestCase):
     """Kimi-K3.1's decode steps take more operands than a torch op schema holds (64):
     neighbouring operands with one spec and donation become one ``Tensor[]`` argument."""
@@ -448,6 +719,126 @@ class TestVerifyGreedyKernel(CustomTestCase):
 
     def test_kernel_decisions_match_the_xla_decisions(self):
         _run_script(self, self.SCRIPT)
+
+
+class TestDraftDecides(CustomTestCase):
+    """The ring draft decides: ``sampling.verify_acceptance(...,
+    draft_decides=True)`` on four host devices leaves greedy requests'
+    targets to the draft kernel -- ``(forced, -1)``: -1 counts but cold rows'
+    0 and synthetic draws, which match the target-deciding counts --
+    and returns sampled requests' decisions unchanged; the verify-and-draft
+    op commits the draft's count and bonus (its vector's) through
+    ``DecodeOps._verify_pending``."""
+
+    SCRIPT = """
+        import os
+        N = 4
+        os.environ["XLA_FLAGS"] = f"--xla_force_host_platform_device_count={N}"
+        os.environ["JAX_PLATFORMS"] = "cpu"
+        import numpy as np, jax, jax.numpy as jnp
+        from jax.experimental import pallas as pl
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import Mesh, PartitionSpec as P
+        from sglang_tpu.k3_programs.kimi_k3 import sampling
+        from sglang_tpu.k3_programs.kimi_k3.kernels import token_kernels
+
+        stock = pl.pallas_call  # the greedy decisions kernel in interpret mode
+        token_kernels.pl.pallas_call = lambda *a, **k: stock(
+            *a, **{"interpret": pltpu.InterpretParams(), **k})
+        mesh = Mesh(np.asarray(jax.devices()), ("tp",))
+        W, rows = 128, 8
+        rng = np.random.default_rng(4)
+
+        def decide(logits, tokens, modes, temperature, rates, decides):
+            def body(logits, tokens, positions, modes, t, p, k, s):
+                return sampling.verify_acceptance(logits[0], tokens, positions, modes, (t, p, k, s),
+                                                  synthetic_rates=rates, single=True,
+                                                  draft_decides=decides)[None]
+            f = jax.jit(jax.shard_map(body, mesh=mesh, in_specs=(P("tp"),) + (P(),) * 7, out_specs=P("tp"),
+                                      check_vma=False))
+            shards = np.ascontiguousarray(logits.reshape(rows, N, W).transpose(1, 0, 2))
+            args = (shards, tokens, np.array([1234], np.int32), modes, temperature, np.full(1, 0.9, np.float32),
+                    np.zeros(1, np.int32), np.array([77], np.int32))
+            out = np.asarray(f(*map(jnp.asarray, args)))
+            assert all((out[r] == out[0]).all() for r in range(N))
+            return out[0]
+
+        rates = (0.9, 0.7, 0.6, 0.4, 0.3, 0.2, 0.1)
+        for trial in range(4):
+            logits = rng.standard_normal((rows, N * W)).astype(np.float32)
+            tokens = rng.integers(0, N * W, (1, rows)).astype(np.int32)
+            greedy = np.zeros(1, np.float32)
+            for mode in (0, 1):
+                modes = np.array([mode], np.int32)
+                got = decide(logits, tokens, modes, greedy, None, True)
+                np.testing.assert_array_equal(got, [[0 if mode == 0 else -1, -1]])
+                off = decide(logits, tokens, modes, greedy, rates, False)
+                got = decide(logits, tokens, modes, greedy, rates, True)
+                np.testing.assert_array_equal(got, [[off[0, 0], -1]])  # the draws, not the targets
+            sampled = np.full(1, 0.7, np.float32)
+            np.testing.assert_array_equal(decide(logits, tokens, np.array([1], np.int32), sampled, None, True),
+                                          decide(logits, tokens, np.array([1], np.int32), sampled, None, False))
+        print("OK")
+    """
+
+    def test_acceptance_leaves_greedy_targets_to_the_draft(self):
+        _run_script(self, self.SCRIPT)
+
+    def test_verify_pending_commits_the_draft_decisions(self):
+        from unittest import mock
+
+        import jax.numpy as jnp
+
+        from sglang_tpu.k3_programs.kimi_k3 import decode_ops, sampling
+
+        ops = object.__new__(decode_ops.DecodeOps)
+        control = decode_ops.Control(3, 1, 64)
+        seen = {}
+
+        def acceptance(*args, **kwargs):
+            seen["acceptance"] = kwargs
+            return jnp.asarray([[-1, -1]], jnp.int32)
+
+        def finish_verify(*args, pool=(), pending=None, decisions=None):
+            seen["finish"] = (args, pool, pending, decisions)
+            return decisions, args[3] + 1, args[4] + 2, tuple(p + 3 for p in pool)
+
+        with (
+            mock.patch.object(sampling, "verify_acceptance", acceptance),
+            mock.patch.object(ops, "_finish_verify", finish_verify, create=True),
+        ):
+            logits = jnp.zeros((8, 16), jnp.float32)
+            out = ops._verify_pending(
+                control,
+                "old_conv",
+                "old_recurrent",
+                jnp.zeros((2,)),
+                jnp.zeros((3,)),
+                logits,
+                "aux",
+                jnp.arange(8, dtype=jnp.int32),
+                jnp.arange(8, dtype=jnp.int32) + 100,
+                jnp.full((8,), 2, jnp.int32),
+                jnp.zeros((1, control.FIELDS), jnp.int32),
+                jnp.ones((1,), jnp.int32),
+                None,
+                (jnp.zeros((4,)),),
+                "pending",
+            )
+            logits_out, aux, pending_decisions, finish = out
+            self.assertEqual(logits_out.shape, (1, 8, 16))
+            self.assertEqual(aux, "aux")
+            self.assertTrue(seen["acceptance"]["draft_decides"])
+            np.testing.assert_array_equal(np.asarray(pending_decisions), [[-1, -1]])
+            final = jnp.asarray([[3, 4242]], jnp.int32)
+            conv, recurrent, pool = finish(final)
+        args, pool_in, pending, decisions = seen["finish"]
+        self.assertEqual(args[1:3], ("old_conv", "old_recurrent"))
+        self.assertEqual(pending, "pending")
+        np.testing.assert_array_equal(np.asarray(decisions), [[3, 4242]])
+        self.assertEqual(conv.shape, (1, 2))
+        self.assertEqual(float(recurrent[0, 0]), 2.0)
+        self.assertEqual(float(pool[0]), 3.0)
 
 
 def _run_script(case, script):

@@ -11,16 +11,22 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import jax.numpy as jnp
 import numpy as np
+import torch
+from jax.sharding import PartitionSpec as P
 
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.k3_programs.kimi_k3 import draft as draft_mod
 from sglang_tpu.k3_programs.kimi_k3 import draft_ring
+from sglang_tpu.k3_programs.kimi_k3.decode import KimiDecoder
+from sglang_tpu.k3_programs.kimi_k3.decode_ops import GREEDY, Control
 from sglang_tpu.k3_programs.kimi_k3.draft_ring import stream_source
 from sglang_tpu.k3_programs.kimi_k3.kernels import dspark
+from sglang_tpu.k3_programs.program import RequestInput, SamplingSpec
 
 # Needs jax and torch_tpu, which the CPU runners do not install; the TPU unit
 # stage's time budget is spent, so test_k3_programs_nightly.py runs it in the
@@ -173,6 +179,66 @@ def _stub_fused(weights, caches, positions, aux, logits, vectors, bases, count, 
     return out, caches + 1, positions + bases[None, :, None]
 
 
+class TestDraftingInParts(CustomTestCase):
+    """The capped parts draft exactly what one fused call over the whole
+    verify would (emitted tokens and control state)."""
+
+    def test_parts_match_one_call(self):
+        for verified, rows_per in ((4, 8), (4, 4), (16, 4)):
+            with self.subTest(verified=verified, rows_per=rows_per):
+                self._check(verified, rows_per)
+
+    def _check(self, verified, rows_per):
+        rng = np.random.default_rng(verified * rows_per)
+        pages = 3
+        control = Control(slots=65, rows=64, pages=pages)
+        slots = rng.permutation(np.arange(1, 65))[:verified]
+        slots[[0, verified - 1]] = 0  # padding requests share the null slot
+        entries = [
+            (int(s), i % 3 == 0, int(rng.integers(5, 999)), int(rng.integers(9, 9000)),
+             (0.0, 1.0, 0, 0))
+            for i, s in enumerate(slots)
+        ]  # fmt: skip
+        plan = control.plan(entries, [np.arange(pages, dtype=np.int32)] * verified)
+        state = np.concatenate([rng.integers(0, 50, 3 * control.slots), plan])
+        state = jnp.asarray(state.astype(np.int32))
+        total = verified * rows_per
+        ids = jnp.asarray(
+            rng.integers(0, 1000, 4 * total + verified * pages), jnp.int32
+        )
+        aux = jnp.asarray(rng.integers(0, 99, (5, total, 16)), jnp.bfloat16)
+        logits = jnp.asarray(rng.integers(0, 99, (32, total, 32)), jnp.float32)
+        decisions = jnp.asarray(
+            np.stack(
+                [rng.integers(0, rows_per, verified), rng.integers(0, 999, verified)], 1
+            ),
+            jnp.int32,
+        )
+
+        def draft(requests, first, state):
+            fn = draft_mod._batched_fn(
+                dspark, _stub_fused, control, (), requests, rows_per, first, verified
+            )
+            return fn(
+                jnp.zeros((1, requests, 2, 4, 8), jnp.bfloat16),
+                jnp.zeros((1, requests, 4), jnp.int32),
+                jnp.zeros((1, requests, 128), jnp.int32),
+                aux, logits, ids, state, decisions,
+            )  # fmt: skip
+
+        whole = draft(verified, 0, state)
+        parts, part_state = [], state
+        for first, requests in _draft(512).parts(verified, rows_per):
+            out = draft(requests, first, part_state)
+            parts.append(out)
+            part_state = out[4]
+        np.testing.assert_array_equal(
+            np.concatenate([p[0] for p in parts], axis=1), whole[0]
+        )
+        np.testing.assert_array_equal(np.concatenate([p[3] for p in parts]), whole[3])
+        np.testing.assert_array_equal(part_state, whole[4])
+
+
 def _ring(aux_layers):
     ring = object.__new__(draft_ring.PrefillRing)
     ring.config = SimpleNamespace(aux_layers=tuple(aux_layers))
@@ -223,6 +289,56 @@ class RingDraft:
         )
 
 
+class TestDecoderWithRingDraft(CustomTestCase):
+    def _decoder(self):
+        dec = KimiDecoder.__new__(KimiDecoder)
+        dec.layout = Control(5, 4, 4)
+        dec.control = torch.zeros(dec.layout.size, dtype=torch.int32)
+        dec.device_plan, dec.first_aux = None, None
+        dec.stats = dict.fromkeys(
+            ("plans", "enters", "chained", "packets", "plain", "batched", "predrafts"),
+            0,
+        )
+        dec.draft, dec.verifies = RingDraft(), []
+
+        def verify_and_draft(draft, ids, aux_layers, layout, control, mode, *rest):
+            dec.verifies.append(dict(ids=ids, mode=mode, rates=rest[-1]))
+            n = len(draft.calls)
+            draft.calls.append(dict(state=draft.bound, ids=ids))
+            return n, control
+
+        dec.ops = SimpleNamespace(verify_and_draft=verify_and_draft)
+        dec.spec_req = dec.draft_state = dec.next_ids = None
+        dec._drafts, dec._fresh = {}, {}
+        dec._offered = {"a": ("ring_a", "positions_a")}
+        dec._zero = torch.zeros(1, dtype=torch.int32)
+        dec._modes = {0: "mode0", 1: "mode1"}
+        dec._sync_plan = lambda entries, tables: False
+        dec._enter = lambda: lambda control, vector, keep: (("entered", keep),)
+        return dec
+
+    def test_verify_then_draft(self):
+        dec = self._decoder()
+        table = np.array([3, 5, 0, 0], np.int32)
+        request = RequestInput(
+            req_id="a", computed=10, scheduled=8,
+            token_ids=np.arange(11, dtype=np.int32), num_tokens=11, num_prompt_tokens=10,
+            block_tables=(table,), sampling=SamplingSpec(),
+        )  # fmt: skip
+        entry = (1, True, 10, 10, GREEDY)
+        first = dec._speculate(request, [entry], [table], False)
+        # The first step drafts from the imported ring; placeholder rows (mode 0).
+        self.assertEqual(dec.draft.calls[0]["state"].vector, ("ring", "ring_a"))
+        self.assertEqual(dec.verifies[0]["mode"], "mode0")
+        self.assertEqual(dec.verifies[0]["rates"], dec.draft._synthetic_rates(7))
+        self.assertEqual(first, ("emitted", 0))
+        # The next step chains: the draft op's operand.
+        second = dec._speculate(request, [(1, False, 0, 11, GREEDY)], [table], False)
+        self.assertEqual(dec.verifies[1]["ids"], ("following", 0))
+        self.assertEqual(dec.verifies[1]["mode"], "mode1")
+        self.assertEqual(second, ("emitted", 1))
+
+
 def _stub_fused_single(
     weights, cache, positions, aux, logits, previous, base, count, anchor
 ):
@@ -238,6 +354,142 @@ def _stub_fused_single(
         drafts
     )
     return vector, cache + 1, positions + base[0]
+
+
+class TestRingDraftWithVerify(CustomTestCase):
+    """The ring draft's single op inside the verify's op computes what its own
+    op does."""
+
+    def _draft(self):
+        d = object.__new__(draft_mod.DsparkDraft)
+        d.dspark, d.config, d.mesh, d.max_position = (
+            dspark,
+            dspark.DraftConfig(),
+            None,
+            99,
+        )
+        d.names, d._ops = ("w",), {}
+        return d
+
+    def test_operands_and_finish(self):
+        d = self._draft()
+        d.weights = {"w": "weight"}
+        shapes = [tuple(t.shape) for t in d.single_operands()[1:]]
+        self.assertEqual(shapes, [(1, 5, 2048, 128), (1, 2048)])
+        d.bind_single(SimpleNamespace(cache="ring", positions="pos"))
+        self.assertEqual(d.single_operands(), ("weight", "ring", "pos"))
+        with mock.patch.object(draft_mod, "_settled", lambda state: state):
+            state, emitted, following, control = d.finish_single(
+                ("vec", "ring2", "pos2", "emitted", "following", "control")
+            )
+        self.assertEqual(
+            (state.cache, state.positions, state.vector), ("ring2", "pos2", "vec")
+        )
+        self.assertEqual(
+            (emitted, following, control), ("emitted", "following", "control")
+        )
+        self.assertIsNone(d._single)
+
+    def test_decoder_routes_through_the_verify_op(self):
+        dec = TestDecoderWithRingDraft._decoder(self)
+        draft = self._draft()
+        draft.calls, draft._aux_layers = [], K31_AUX
+        draft._synthetic_rates = lambda drafts: None
+        calls = []
+
+        def verify_and_draft(
+            d, ids, aux_layers, layout, control, mode, previous, rates
+        ):
+            calls.append((d._single, previous, mode))
+            return ("vec", "ring2", "pos2", "emitted", "following", control)
+
+        dec.draft, dec.ops.verify_and_draft = draft, verify_and_draft
+        dec.draft_state = SimpleNamespace(
+            cache="ring", positions="pos", vector="vector"
+        )
+        with mock.patch.object(draft_mod, "_settled", lambda state: state):
+            emitted, following = dec._verify_then_draft("ids", "mode1")
+        self.assertEqual(calls[0][1:], ("vector", "mode1"))
+        self.assertEqual(calls[0][0].cache, "ring")
+        self.assertEqual((emitted, following), ("emitted", "following"))
+        self.assertEqual(dec.draft_state.cache, "ring2")
+
+
+class TestRingDraftDecides(CustomTestCase):
+    """The ring draft decides: the verify-and-draft op passes the verify's
+    pending decisions to the draft step, then commits the draft's count and
+    bonus (its vector's lanes) through the verify's ``finish``; the op's
+    outputs are the commits' and the draft's. The draft kernel needs its
+    epilogue (it reads the ids)."""
+
+    def test_the_commits_follow_the_draft(self):
+        import dataclasses
+
+        from sglang_tpu.k3_programs.kimi_k3 import decode_ops
+
+        d, control = TestRingDraftWithVerify._draft(self), Control(3, 1, 64)
+        d.config = dataclasses.replace(d.config, epilogue_kernel=True, decides=True)
+        d.target_weights = {}
+        rows = dspark.ROWS
+        vector = np.full((1, 128), -1, np.int32)
+        vector[0, dspark.OUT_COUNT], vector[0, dspark.OUT_BONUS] = 3, 4242
+        seen = {}
+
+        def step(*args):
+            seen["step"] = args
+            return (jnp.asarray(vector), "ring2", "pos2", "emitted", "next", "state2")
+
+        def finish(decisions):
+            seen["finish"] = np.asarray(decisions)
+            return ("conv", "recurrent", "pool")
+
+        def verify(*args):
+            seen["verify"] = args
+            return "logits", "aux", "pending", finish
+
+        def verify_parts(aux_layers, ctl, rates, decides=False):
+            seen["decides"] = decides
+            return verify, (P(),) * 3, (P(),) * 6, (1,), "vkey"
+
+        captured = {}
+
+        def register_op(name, mesh, body, in_specs, out_specs, **kwargs):
+            captured["body"] = body
+            return body
+
+        ops = object.__new__(decode_ops.DecodeOps)
+        ops.names, ops.mesh, ops._ops = ("x",), None, {}
+        with (
+            mock.patch.object(ops, "_verify_parts", verify_parts, create=True),
+            mock.patch.object(
+                d,
+                "single_parts",
+                lambda ctl, packet=False: (
+                    step,
+                    (P(),) * 9,
+                    (P(),) * 6,
+                    (1, 2),
+                    "dkey",
+                ),
+                create=True,
+            ),
+            mock.patch.object(decode_ops, "register_op", register_op),
+        ):
+            ops._build_verify_draft(d, K31_AUX, control)
+        self.assertTrue(seen["decides"])
+        ids = jnp.zeros(3 * rows + 1 + rows * control.pages, jnp.int32)
+        state = jnp.zeros(control.size, jnp.int32)
+        modes = jnp.ones((1,), jnp.int32)
+        out = captured["body"](
+            "v0", "v1", "w", "ring", "pos", "prev", ids, state, modes
+        )
+        self.assertEqual(seen["verify"][:2], ("v0", "v1"))
+        self.assertEqual(seen["step"][:3], ("w", "ring", "pos"))
+        self.assertEqual(seen["step"][3:6], ("aux", "logits", "prev"))
+        self.assertEqual(seen["step"][-1], "pending")
+        np.testing.assert_array_equal(seen["finish"], [[3, 4242]])
+        self.assertEqual(out[:3], ("conv", "recurrent", "pool"))
+        self.assertEqual(out[4:], ("ring2", "pos2", "emitted", "next", "state2"))
 
 
 if __name__ == "__main__":
