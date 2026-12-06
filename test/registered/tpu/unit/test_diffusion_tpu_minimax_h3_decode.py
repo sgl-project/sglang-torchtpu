@@ -54,9 +54,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 from sglang.multimodal_gen.runtime.utils.torch_compile import (
     ActiveTargetCompiledCallable,
 )
-from sglang.multimodal_gen.test.unit.test_minimax_h3_streamed_encode import (  # noqa: F401
-    TestHostStreamedEncode,
-)
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 
