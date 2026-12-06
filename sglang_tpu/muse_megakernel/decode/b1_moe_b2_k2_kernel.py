@@ -1832,10 +1832,25 @@ def _k2_chip_sharded_3scope_kernel(
     quest_smem_base_a: int = 0,
     quest_smem_base_b: int = 0,
     chip_pair_moe: bool = True,
+    compact_imem: bool = False,
 ) -> None:
     """Pallas TPU kernel body for chip-sharded 3-scope K=2 Step (c) (``B = 256``)."""
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
+
+    b1_compact_kw = (
+        {"compact_imem": True}
+        if (compact_imem and ("compact_imem" in inspect.signature(b1_core_fn).parameters))
+        else {}
+    )
+    b2_compact_kw = (
+        {"compact_imem": True}
+        if (
+            compact_imem
+            and ("compact_imem" in inspect.signature(_run_chip_b2_vmem_core).parameters)
+        )
+        else {}
+    )
 
     it = iter(all_refs)
     rank_smem = next(it)
@@ -2363,6 +2378,7 @@ def _k2_chip_sharded_3scope_kernel(
                         else {}
                     ),
                     **b1_extra,
+                    **b1_compact_kw,
                 )
                 p_b3 = plan_holder_b3[0]
                 return (
@@ -2664,6 +2680,7 @@ def _k2_chip_sharded_3scope_kernel(
                     if next_in_fp8_act_scale is not None
                     else {}
                 ),
+                **b2_compact_kw,
             )
 
         def _finish_rpad_and_prestarts(
@@ -3433,9 +3450,9 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
             and (
                 ((rows <= 256) and (st["config"].tile_m < 128))
                 or (
-                    (rows <= 384)
+                    (256 < rows <= 384)
                     and (st["next_in_fp8_act_scale"] is not None)
-                    and (st["num_replicas"] <= 6)
+                    and (st["num_replicas"] <= 8)
                     and (max(plan_a["slot_pg"], plan_b["slot_pg"]) <= 64)
                     and (not has_quest_a)
                     and (not has_quest_b)
@@ -3781,6 +3798,18 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
             )
             out_specs = (h_sp, v_sp)
             outer_scratch = (*outer_scratch, vmem((rows, o_in), jnp.bfloat16))
+        compact_imem_k2 = bool(
+            (not interpret)
+            and use_3scope
+            and (rows <= 256)
+            and (
+                (
+                    world_size == 8
+                    and max(plan_a["cfg"].max_ring_pages, plan_b["cfg"].max_ring_pages) >= 16
+                )
+                or (world_size == 16 and (any_quest or max(pps_a, pps_b) >= 64))
+            )
+        )
         kernel_fn = functools.partial(
             _k2_chip_sharded_3scope_kernel,
             **common_kw,
@@ -3803,6 +3832,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
             final_eps_b=float(final_eps_b),
             final_scale_input_b=bool(final_scale_input_b),
             chip_pair_moe=bool(chip_pair_moe),
+            compact_imem=compact_imem_k2,
         )
     else:
         fnorm_2s = (vmem((rows, st["hidden"]), jnp.bfloat16),) if final_norm_only_b else ()
