@@ -140,12 +140,14 @@ def _kn_chip_sharded_impl(
     step_b3_hoist_w_gate: bool,
     alias_b3_s1_in_w1: bool,
     outer_b2_nobar: bool,
+    compact_imem: bool = False,
     pre_exp_fp8_act_scale: float | None,
     next_in_fp8_act_scale: float | None,
     chip_pair_moe: bool = True,
     scoped_b3_wpre_shape=None,
 ) -> None:
     """Fused K-layer Step (c) chip-sharded kernel body inside ``@pl.loop(0, k_layers)``."""
+    import inspect
     from jax import lax
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
@@ -168,6 +170,16 @@ def _kn_chip_sharded_impl(
 
     b1_core_fn = _run_chip_b1_vmem_core
     b2_core_fn = _run_chip_b2_vmem_core
+    b1_compact_kw = (
+        {"compact_imem": True}
+        if (compact_imem and ("compact_imem" in inspect.signature(b1_core_fn).parameters))
+        else {}
+    )
+    b2_compact_kw = (
+        {"compact_imem": True}
+        if (compact_imem and ("compact_imem" in inspect.signature(b2_core_fn).parameters))
+        else {}
+    )
 
     it = iter(all_refs)
     rank_ref = next(it)
@@ -1242,6 +1254,7 @@ def _kn_chip_sharded_impl(
                             if pre_exp_fp8_act_scale is not None
                             else {}
                         ),
+                        **b1_compact_kw,
                     )
                     p_b3 = plan_holder_b3[0]
                     return (
@@ -1573,6 +1586,7 @@ def _kn_chip_sharded_impl(
                                 if next_in_fp8_act_scale is not None
                                 else {}
                             ),
+                            **b2_compact_kw,
                         )
                         pltpu.make_async_copy(kv_stage_vmem, out_kv_merged_hbm.at[li], kv_out_sem.at[0]).start()
                         return pre_h[0]
@@ -1805,6 +1819,7 @@ def _kn_chip_sharded_impl(
                             if next_in_fp8_act_scale is not None
                             else {}
                         ),
+                        **b2_compact_kw,
                     )
                     pltpu.make_async_copy(kv_stage_vmem, out_kv_merged_hbm.at[li], kv_out_sem.at[0]).start()
                     return pre_h[0] if with_bkv else None
@@ -2259,7 +2274,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 or (
                     (rows <= 384)
                     and (st["next_in_fp8_act_scale"] is not None)
-                    and (st["num_replicas"] <= 4)
+                    and (st["num_replicas"] <= 6)
                     and (max(plan_swa["slot_pg"], plan_ful["slot_pg"]) <= 64)
                     and (not any_quest)
                     and (not split_b2_rpad_swa)
@@ -2453,6 +2468,12 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
     )
     out_specs = (h_sp, v_sp, h_sp)
 
+    compact_imem_kn = bool(
+        (not interpret)
+        and use_3scope
+        and (rows <= 256)
+        and (max(plan_swa["cfg"].max_ring_pages, plan_ful["cfg"].max_ring_pages) >= 16)
+    )
     kernel_fn = functools.partial(
         _b1_moe_b2_rpad_kn_chip_sharded_kernel,
         k_layers=k_layers,
@@ -2537,6 +2558,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         step_b3_hoist_w_gate=eff_b3_hoist_w_gate,
         alias_b3_s1_in_w1=st["alias_b3_s1_in_w1"],
         outer_b2_nobar=outer_b2_nobar,
+        compact_imem=compact_imem_kn,
         pre_exp_fp8_act_scale=st["pre_exp_fp8_act_scale"],
         next_in_fp8_act_scale=st["next_in_fp8_act_scale"],
         chip_pair_moe=bool(chip_pair_moe),

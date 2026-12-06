@@ -3435,7 +3435,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
                 or (
                     (rows <= 384)
                     and (st["next_in_fp8_act_scale"] is not None)
-                    and (st["num_replicas"] <= 4)
+                    and (st["num_replicas"] <= 6)
                     and (max(plan_a["slot_pg"], plan_b["slot_pg"]) <= 64)
                     and (not has_quest_a)
                     and (not has_quest_b)
