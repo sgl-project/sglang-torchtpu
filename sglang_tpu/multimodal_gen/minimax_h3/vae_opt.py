@@ -41,6 +41,7 @@ Runtime patch, tracked debt:
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import types
 
@@ -230,8 +231,10 @@ def _run_blocks(decoder, hidden_states, rotary_pos_emb):
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
     # Outside the handler: the failed call's tensors are released first. Blocks
-    # do not write their inputs, so the eager rerun starts clean.
+    # do not write their inputs, so the eager rerun starts clean. Its own errors
+    # raise at the wait (TPU defers them), before the compiles are dropped.
     output = stock(decoder, hidden_states, rotary_pos_emb)
+    _wait_for(output)
     path.compiled_blocks = None
     logger.warning(
         "MiniMax H3 compiled ViT decoder block failed (%s); decoding eagerly",
@@ -652,13 +655,21 @@ def _fitting_units(vae, latent: torch.Tensor, planned: int) -> int:
 
 
 def _wait_for(output: torch.Tensor) -> None:
-    """Wait for a decoder call's output on TPU: torch_tpu defers the call, and
-    its errors (running out of device memory at compile or run time) raise
-    only where an output is waited on or read."""
-    if output.device.type == "tpu":
-        from torch_tpu._internal.sync.sync import synchronize
+    """Wait for a decoder call's output on TPU, so that the call's errors raise
+    here. torch_tpu defers the call: a failed call (out of device memory, say)
+    raises where its output is waited on, then once more at the next
+    synchronization (its first failed op's error). That one is taken here too,
+    so that the reads after a failure start clean."""
+    if output.device.type != "tpu":
+        return
+    from torch_tpu._internal.sync.sync import synchronize
 
+    try:
         synchronize([output], wait=True)
+    except Exception:
+        with contextlib.suppress(Exception):
+            torch.accelerator.synchronize()
+        raise
 
 
 def unit_calls(vae, latents, cap: int):

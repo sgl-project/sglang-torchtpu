@@ -540,6 +540,27 @@ class TestBlockCompile(_Case):
             with self.assertRaisesRegex(RuntimeError, "eager too"):
                 _gated_blocks(vae)
         self.assertIs(path.compiled_blocks, failing)
+        # So does one the eager rerun raises where its output is waited on
+        # (torch_tpu defers it).
+        eager_output, waited = torch.ones(2), []
+
+        def deferred_failure(output):
+            waited.append(output)
+            raise RuntimeError("eager at the wait")
+
+        with (
+            patch.object(
+                type(vae.decoder),
+                "forward_transformer_blocks",
+                return_value=eager_output,
+            ),
+            patch.object(vo, "_wait_for", deferred_failure),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "eager at the wait"):
+                _gated_blocks(vae)
+        self.assertEqual(len(waited), 1)
+        self.assertIs(waited[0], eager_output)
+        self.assertIs(path.compiled_blocks, failing)
 
     def test_compiled_block_holds_only_the_kernels(self):
         """The fused calls take held weights and each other's outputs: no dtype
@@ -718,6 +739,43 @@ class TestUnitCalls(_BatchCase):
         self.assertEqual(waited, [4])  # one-unit calls are the stock decode
         self.assertIn("planted deferred failure", vo._batch_failed[0])
         self.assertIn("unit by unit", warning.call_args.args[0])
+
+    def test_failed_wait_on_tpu_takes_the_second_error(self):
+        # torch_tpu raises a failed deferred call where its output is waited
+        # on, then once more at the next synchronization.
+        state = {"fail": False}
+        events = []
+
+        def synchronize(tensors, wait):
+            events.append(("output", wait))
+            if state["fail"]:
+                raise RuntimeError("the output's error")
+
+        def device_synchronize():
+            events.append(("device",))
+            raise RuntimeError("the call's first error")
+
+        sync = types.ModuleType("torch_tpu._internal.sync.sync")
+        sync.synchronize = synchronize
+        modules = {
+            name: types.ModuleType(name)
+            for name in ("torch_tpu", "torch_tpu._internal", "torch_tpu._internal.sync")
+        }
+        modules[sync.__name__] = sync
+        output = SimpleNamespace(device=torch.device("cpu"))
+        with (
+            patch.dict(sys.modules, modules),
+            patch.object(torch.accelerator, "synchronize", device_synchronize),
+        ):
+            vo._wait_for(output)  # host outputs: nothing to wait for
+            self.assertEqual(events, [])
+            output.device = SimpleNamespace(type="tpu")
+            vo._wait_for(output)
+            self.assertEqual(events, [("output", True)])
+            state["fail"] = True
+            with self.assertRaisesRegex(RuntimeError, "the output's error"):
+                vo._wait_for(output)
+        self.assertEqual(events, [("output", True)] * 2 + [("device",)])
 
     def test_unit_bytes_at_the_1344x768_unit(self):
         # The released decoder: 36 blocks, 32 heads x 64, gated FFN 2 x 8192.
