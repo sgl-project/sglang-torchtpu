@@ -6210,9 +6210,10 @@ def test_wave27_w43_rs_w1_alias_512b_cap1k_bd4_lc_d2_sh64_and_kv_v64():
     assert mkb._can_alias_scope1_rs_in_w1((2, 512, 2048), r_pair=32, interpret_mode=False) is False
     assert mkb._can_alias_scope1_rs_in_w1((2, 512, 4096), r_pair=256, interpret_mode=False) is False
 
-    # 2. BD4 LC c16k s=2 g=4 widened to B>=16 (B=16, 128, 256 at pps>=64); 8K/1K pps=32 unaffected.
+    # 2. BD4 LC c16k s=2 g=4 widened to B in (16, 64, 128) (pps>=64), while B>=256 at 64K/128K
+    #    promotes to c8k s=3 g=4 (12 MiB, -19.9%/-18.6% in w71); 8K/1K pps=32 unaffected.
     rm_bd4 = "tp16,w8,c1024,batchfull,dyn4k"
-    for B_lc in (16, 64, 128, 256):
+    for B_lc in (16, 64, 128):
         cfg_lc, one_lc, spg_lc, grp_lc, ok_lc = mkb.resolve_step_c_rpa_plan(
             rm_bd4, sliding_window=None, pages_per_seq=160, phys_page_rows=128,
             kv_pack_bd4=True, b_tokens=B_lc, max_num_seqs=B_lc, allow_large_b=True,
@@ -6221,6 +6222,14 @@ def test_wave27_w43_rs_w1_alias_512b_cap1k_bd4_lc_d2_sh64_and_kv_v64():
         assert (cfg_lc.loop_kind, cfg_lc.num_slots, cfg_lc.chunk_sz, cfg_lc.ring_group_size, spg_lc) == (
             "ring4k", 2, 16384, 4, 128,
         )
+    cfg_lc_256, one_lc_256, spg_lc_256, grp_lc_256, ok_lc_256 = mkb.resolve_step_c_rpa_plan(
+        rm_bd4, sliding_window=None, pages_per_seq=160, phys_page_rows=128,
+        kv_pack_bd4=True, b_tokens=256, max_num_seqs=256, allow_large_b=True,
+    )
+    assert ok_lc_256 and (not one_lc_256) and grp_lc_256
+    assert (cfg_lc_256.loop_kind, cfg_lc_256.num_slots, cfg_lc_256.chunk_sz, cfg_lc_256.ring_group_size, spg_lc_256) == (
+        "ring4k", 3, 8192, 4, 64,
+    )
     cfg_b16_8k, _, spg_b16_8k, grp_b16_8k, ok_b16_8k = mkb.resolve_step_c_rpa_plan(
         rm_bd4, sliding_window=None, pages_per_seq=32, phys_page_rows=128,
         kv_pack_bd4=True, b_tokens=16, max_num_seqs=16, allow_large_b=True,
@@ -6855,7 +6864,14 @@ def test_wave30_w46_deferred_rpad_tail_planner_and_5d_seqblk():
         rm_bd4, sliding_window=None, pages_per_seq=130, phys_page_rows=128,
         kv_pack_bd4=True, b_tokens=256, max_num_seqs=256, allow_large_b=True,
     )
-    assert ok_lc and (cf_lc.num_slots, cf_lc.chunk_sz, cf_lc.ring_group_size, spg_lc) == (2, 16384, 4, 128)
+    assert ok_lc and (cf_lc.num_slots, cf_lc.chunk_sz, cf_lc.ring_group_size, spg_lc) == (3, 8192, 4, 64)
+    cf_lc_256k, _, spg_lc_256k, _, ok_lc_256k = mkb.resolve_step_c_rpa_plan(
+        rm_bd4, sliding_window=None, pages_per_seq=544, phys_page_rows=128,
+        kv_pack_bd4=True, b_tokens=256, max_num_seqs=256, allow_large_b=True,
+    )
+    assert ok_lc_256k and (cf_lc_256k.num_slots, cf_lc_256k.chunk_sz, cf_lc_256k.ring_group_size, spg_lc_256k) == (
+        2, 16384, 4, 128,
+    )
 
     # 2d. BD4 shared64 64K/128K caps fused K=2 c16k_s2_sub8k -> c8k_s3_sub1k (6 MiB bkv, spg=32); explicit c16384 honored.
     for pps_sh in (136, 264):
@@ -16287,7 +16303,7 @@ def test_wave67_w70_kn_b256_g8_and_short_cap0():
         assert len(seen_plans) == 2 and len(seen_nobar) == 1
         return seen_plans[0], seen_plans[1], seen_nobar[0], im_kb
 
-    # 1. K=60 TP=16 B=256 (1K, 3K, 8K/1K, 64K LC): g=8 s=4 slot_pg=40 + outer_b2_nobar + short_cap0 on FULL.
+    # 1. K=60 TP=16 B=256 (1K, 3K, 8K/1K, 64K LC): g=8 s=4 slot_pg=40 + outer_b2_nobar + short_cap0 on FULL (w71 promotes 64K -> c8k slot_pg=64 <= 64).
     for pps, lhs, max_kb, ful_sfx in (
         (5,   0, 4250.0, ""),
         (8,   0, 5050.0, ""),
@@ -16300,8 +16316,8 @@ def test_wave67_w70_kn_b256_g8_and_short_cap0():
         )
         assert "nobatch16" in kw_s["rpa_mode_str"]
         assert p_s["cfg"].swabatch_group_size == 8 and p_s["cfg"].num_slots == 4
-        assert p_s["slot_pg"] == 40 and ((p_f["slot_pg"] <= 64) if pps <= 32 else (p_f["slot_pg"] > 64))
-        assert nobar is (pps <= 32), f"pps={pps} expected outer_b2_nobar={pps <= 32}, got {nobar}"
+        assert p_s["slot_pg"] == 40 and p_f["slot_pg"] <= 64
+        assert nobar is True, f"pps={pps} expected outer_b2_nobar=True, got {nobar}"
         assert kw_f["short_full_cap"] == 0 and p_f["short_cfg"] is None
         assert im_kb <= max_kb, f"tp=16 B=256 pps={pps} ful_sfx={ful_sfx!r} im={im_kb:.1f}KB > {max_kb}"
 

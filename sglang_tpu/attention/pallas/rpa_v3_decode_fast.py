@@ -2586,6 +2586,9 @@ def _run_rpad_vmem_core(
     quest_smem_base: int = 0,
     alt_source=None,
     swabatch_thresh: tuple[int, ...] | None = None,
+    pg_hbm_buf=None,
+    pg_hbm_meta=None,
+    pg_hbm_sem=None,
 ):
     """Executes VMEM-resident decode RPA core (reusable in fused superkernels)."""
     max_num_tokens = q_vmem_ref.shape[0]
@@ -2733,7 +2736,12 @@ def _run_rpad_vmem_core(
             dst = bkv_vmem_ref.at[slot, pl.ds(0, n_pages)]
             pltpu.make_async_copy(dst, dst, bkv_sems.at[slot]).wait()
 
-    def _quest_start_kmm_dma(slot, seq_pg_base, valid_pgs):
+    def _pg_at(idx, *, pg_smem_ref=None, pg_smem_off=0):
+        if pg_smem_ref is not None:
+            return pg_smem_ref[jnp.clip(idx - pg_smem_off, 0, pg_smem_ref.shape[0] - 1)]
+        return page_indices_ref[idx]
+
+    def _quest_start_kmm_dma(slot, seq_pg_base, valid_pgs, *, pg_smem_ref=None, pg_smem_off=0):
         """Starts async HBM->VMEM DMA of k_summary for valid_pgs into quest_kmm_vmem_ref[slot]."""
         if not has_quest:
             return
@@ -2742,7 +2750,11 @@ def _run_rpad_vmem_core(
             @pl.loop(0, valid_pgs)
             def _kmm_start(pi):
                 pg = jnp.clip(
-                    page_indices_ref[jnp.clip(seq_pg_base + pi, 0, num_page_indices - 1)],
+                    _pg_at(
+                        jnp.clip(seq_pg_base + pi, 0, num_page_indices - 1),
+                        pg_smem_ref=pg_smem_ref,
+                        pg_smem_off=pg_smem_off,
+                    ),
                     0,
                     n_phys_kmm - 1,
                 )
@@ -2757,7 +2769,11 @@ def _run_rpad_vmem_core(
 
             def _body_kmm(i):
                 pg0 = jnp.clip(
-                    page_indices_ref[jnp.clip(seq_pg_base + i, 0, num_page_indices - 1)],
+                    _pg_at(
+                        jnp.clip(seq_pg_base + i, 0, num_page_indices - 1),
+                        pg_smem_ref=pg_smem_ref,
+                        pg_smem_off=pg_smem_off,
+                    ),
                     0,
                     n_phys_kmm - 1,
                 )
@@ -2770,44 +2786,52 @@ def _run_rpad_vmem_core(
 
                 def _ext_kmm(r):
                     nxt_idx = jnp.minimum(base_i + r, num_page_indices - 1)
-                    return (r < max_run) & (page_indices_ref[nxt_idx] == pg0 + r)
+                    return (r < max_run) & (
+                        _pg_at(nxt_idx, pg_smem_ref=pg_smem_ref, pg_smem_off=pg_smem_off) == pg0 + r
+                    )
 
                 def _step_kmm(r):
+                    def _eq(off_r, idx_r):
+                        return (
+                            _pg_at(idx_r, pg_smem_ref=pg_smem_ref, pg_smem_off=pg_smem_off)
+                            == pg0 + off_r
+                        )
+
                     can_32 = lax.cond(
                         r + 32 <= max_run,
                         lambda r_: lax.cond(
-                            page_indices_ref[base_i + r_ + 31] == pg0 + r_ + 31,
+                            _eq(r_ + 31, base_i + r_ + 31),
                             lambda r__: (
-                                (page_indices_ref[base_i + r__ + 1] == pg0 + r__ + 1)
-                                & (page_indices_ref[base_i + r__ + 2] == pg0 + r__ + 2)
-                                & (page_indices_ref[base_i + r__ + 3] == pg0 + r__ + 3)
-                                & (page_indices_ref[base_i + r__ + 4] == pg0 + r__ + 4)
-                                & (page_indices_ref[base_i + r__ + 5] == pg0 + r__ + 5)
-                                & (page_indices_ref[base_i + r__ + 6] == pg0 + r__ + 6)
-                                & (page_indices_ref[base_i + r__ + 7] == pg0 + r__ + 7)
-                                & (page_indices_ref[base_i + r__ + 8] == pg0 + r__ + 8)
-                                & (page_indices_ref[base_i + r__ + 9] == pg0 + r__ + 9)
-                                & (page_indices_ref[base_i + r__ + 10] == pg0 + r__ + 10)
-                                & (page_indices_ref[base_i + r__ + 11] == pg0 + r__ + 11)
-                                & (page_indices_ref[base_i + r__ + 12] == pg0 + r__ + 12)
-                                & (page_indices_ref[base_i + r__ + 13] == pg0 + r__ + 13)
-                                & (page_indices_ref[base_i + r__ + 14] == pg0 + r__ + 14)
-                                & (page_indices_ref[base_i + r__ + 15] == pg0 + r__ + 15)
-                                & (page_indices_ref[base_i + r__ + 16] == pg0 + r__ + 16)
-                                & (page_indices_ref[base_i + r__ + 17] == pg0 + r__ + 17)
-                                & (page_indices_ref[base_i + r__ + 18] == pg0 + r__ + 18)
-                                & (page_indices_ref[base_i + r__ + 19] == pg0 + r__ + 19)
-                                & (page_indices_ref[base_i + r__ + 20] == pg0 + r__ + 20)
-                                & (page_indices_ref[base_i + r__ + 21] == pg0 + r__ + 21)
-                                & (page_indices_ref[base_i + r__ + 22] == pg0 + r__ + 22)
-                                & (page_indices_ref[base_i + r__ + 23] == pg0 + r__ + 23)
-                                & (page_indices_ref[base_i + r__ + 24] == pg0 + r__ + 24)
-                                & (page_indices_ref[base_i + r__ + 25] == pg0 + r__ + 25)
-                                & (page_indices_ref[base_i + r__ + 26] == pg0 + r__ + 26)
-                                & (page_indices_ref[base_i + r__ + 27] == pg0 + r__ + 27)
-                                & (page_indices_ref[base_i + r__ + 28] == pg0 + r__ + 28)
-                                & (page_indices_ref[base_i + r__ + 29] == pg0 + r__ + 29)
-                                & (page_indices_ref[base_i + r__ + 30] == pg0 + r__ + 30)
+                                _eq(r__ + 1, base_i + r__ + 1)
+                                & _eq(r__ + 2, base_i + r__ + 2)
+                                & _eq(r__ + 3, base_i + r__ + 3)
+                                & _eq(r__ + 4, base_i + r__ + 4)
+                                & _eq(r__ + 5, base_i + r__ + 5)
+                                & _eq(r__ + 6, base_i + r__ + 6)
+                                & _eq(r__ + 7, base_i + r__ + 7)
+                                & _eq(r__ + 8, base_i + r__ + 8)
+                                & _eq(r__ + 9, base_i + r__ + 9)
+                                & _eq(r__ + 10, base_i + r__ + 10)
+                                & _eq(r__ + 11, base_i + r__ + 11)
+                                & _eq(r__ + 12, base_i + r__ + 12)
+                                & _eq(r__ + 13, base_i + r__ + 13)
+                                & _eq(r__ + 14, base_i + r__ + 14)
+                                & _eq(r__ + 15, base_i + r__ + 15)
+                                & _eq(r__ + 16, base_i + r__ + 16)
+                                & _eq(r__ + 17, base_i + r__ + 17)
+                                & _eq(r__ + 18, base_i + r__ + 18)
+                                & _eq(r__ + 19, base_i + r__ + 19)
+                                & _eq(r__ + 20, base_i + r__ + 20)
+                                & _eq(r__ + 21, base_i + r__ + 21)
+                                & _eq(r__ + 22, base_i + r__ + 22)
+                                & _eq(r__ + 23, base_i + r__ + 23)
+                                & _eq(r__ + 24, base_i + r__ + 24)
+                                & _eq(r__ + 25, base_i + r__ + 25)
+                                & _eq(r__ + 26, base_i + r__ + 26)
+                                & _eq(r__ + 27, base_i + r__ + 27)
+                                & _eq(r__ + 28, base_i + r__ + 28)
+                                & _eq(r__ + 29, base_i + r__ + 29)
+                                & _eq(r__ + 30, base_i + r__ + 30)
                             ),
                             lambda r__: jnp.bool_(False),
                             r_,
@@ -3050,7 +3074,7 @@ def _run_rpad_vmem_core(
         _quest_pack_mask_to_words(mid_sc >= lo_fin)
         return None
 
-    def _quest_init_sink_cursor(seq_pg_base, out_smem_off):
+    def _quest_init_sink_cursor(seq_pg_base, out_smem_off, *, pg_smem_ref=None, pg_smem_off=0):
         """Writes sink page (or sub-page) IDs and initializes the middle cursor in tail slot [top_k_items - 1]."""
         top_k = cfg.quest_top_k
         n_sink_pg = min(1 if use_quest_sub else 2, top_k)
@@ -3060,7 +3084,11 @@ def _run_rpad_vmem_core(
         target_k = (top_k - n_sink_pg - n_tail_pg) * q_sub_mult
         smem_dst = quest_smem_base + out_smem_off
         for si_k in range(n_sink_pg):
-            pg_id = page_indices_ref[jnp.clip(seq_pg_base + si_k, 0, num_page_indices - 1)]
+            pg_id = _pg_at(
+                jnp.clip(seq_pg_base + si_k, 0, num_page_indices - 1),
+                pg_smem_ref=pg_smem_ref,
+                pg_smem_off=pg_smem_off,
+            )
             if use_quest_sub:
                 for ss in range(4):
                     written_cnt_smem_ref[smem_dst + si_k * 4 + ss] = (pg_id << 2) | jnp.int32(ss)
@@ -3070,7 +3098,7 @@ def _run_rpad_vmem_core(
             # Reuse tail slot [top_k_items - 1] as temp position cursor before writing tail pages.
             written_cnt_smem_ref[smem_dst + top_k_items - 1] = n_sink_items
 
-    def _quest_scan_word(wv, base_p, seq_pg_base, out_smem_off, *, sub_i=0):
+    def _quest_scan_word(wv, base_p, seq_pg_base, out_smem_off, *, sub_i=0, pg_smem_ref=None, pg_smem_off=0):
         """Extracts set bits from a 32-item word into SMEM up to target_k middle items."""
         top_k = cfg.quest_top_k
         n_sink_pg = min(1 if use_quest_sub else 2, top_k)
@@ -3090,9 +3118,11 @@ def _run_rpad_vmem_core(
             m, pos = st
             bit = m & (-m)
             tz = jnp.int32(31) - lax.clz(bit)
-            pg_id = page_indices_ref[
-                jnp.clip(seq_pg_base + base_p + tz, 0, num_page_indices - 1)
-            ]
+            pg_id = _pg_at(
+                jnp.clip(seq_pg_base + base_p + tz, 0, num_page_indices - 1),
+                pg_smem_ref=pg_smem_ref,
+                pg_smem_off=pg_smem_off,
+            )
             written_cnt_smem_ref[smem_dst + pos] = (
                 ((pg_id << 2) | jnp.int32(sub_i)) if use_quest_sub else pg_id
             )
@@ -3101,7 +3131,7 @@ def _run_rpad_vmem_core(
         _, np_pos = lax.while_loop(_cond, _body, (wv, written_cnt_smem_ref[pos_slot]))
         written_cnt_smem_ref[pos_slot] = np_pos
 
-    def _quest_write_tail(seq_pg_base, valid_pgs, out_smem_off):
+    def _quest_write_tail(seq_pg_base, valid_pgs, out_smem_off, *, pg_smem_ref=None, pg_smem_off=0):
         """Writes tail page (or sub-page) IDs into the final Quest SMEM slots."""
         top_k = cfg.quest_top_k
         n_sink_pg = min(1 if use_quest_sub else 2, top_k)
@@ -3110,9 +3140,11 @@ def _run_rpad_vmem_core(
         n_tail_items = n_tail_pg * q_sub_mult
         smem_dst = quest_smem_base + out_smem_off
         for ti_k in range(n_tail_pg):
-            pg_id = page_indices_ref[
-                jnp.clip(seq_pg_base + valid_pgs - n_tail_pg + ti_k, 0, num_page_indices - 1)
-            ]
+            pg_id = _pg_at(
+                jnp.clip(seq_pg_base + valid_pgs - n_tail_pg + ti_k, 0, num_page_indices - 1),
+                pg_smem_ref=pg_smem_ref,
+                pg_smem_off=pg_smem_off,
+            )
             if use_quest_sub:
                 for ss in range(4):
                     written_cnt_smem_ref[smem_dst + top_k_items - n_tail_items + ti_k * 4 + ss] = (
@@ -5533,6 +5565,36 @@ def _run_rpad_vmem_core(
         n_grp = cdiv(n_seqs, grp_sz)
         written_cnt_smem_ref[1] = 0
         use_quest_rg = has_quest and init_from_hoist and shared_pgs == 0
+        if pg_hbm_buf is not None:
+            pg_hbm_meta[0] = -1
+            pg_hbm_meta[1] = -1
+            pg_stride = pg_hbm_buf.shape[0] // 2
+            if num_page_indices < pg_stride:
+                raise ValueError(
+                    f"pg_hbm_buf stride {pg_stride} exceeds page_indices length {num_page_indices}"
+                )
+
+            def _ensure_pg_window(slot_idx, key_id, pb_start):
+                dst_off = pl.multiple_of(slot_idx * pg_stride, 128)
+
+                @pl.when(pg_hbm_meta[slot_idx] != key_id)
+                def _load_pg_win():
+                    max_off = jnp.maximum((num_page_indices - pg_stride) & jnp.int32(~127), 0)
+                    off_al = pl.multiple_of(jnp.clip(pb_start & jnp.int32(~127), 0, max_off), 128)
+                    pltpu.make_async_copy(
+                        page_indices_ref.at[pl.ds(off_al, pg_stride)],
+                        pg_hbm_buf.at[pl.ds(dst_off, pg_stride)],
+                        pg_hbm_sem.at[0],
+                    ).start()
+                    pltpu.make_async_copy(
+                        page_indices_ref.at[pl.ds(off_al, pg_stride)],
+                        pg_hbm_buf.at[pl.ds(dst_off, pg_stride)],
+                        pg_hbm_sem.at[0],
+                    ).wait()
+                    pg_hbm_meta[slot_idx] = key_id
+                    pg_hbm_meta[2 + slot_idx] = off_al
+
+                return dst_off, pg_hbm_meta[2 + slot_idx]
 
         if use_quest_rg:
             use_kmm_dbl = quest_kmm_vmem_ref.shape[0] >= 2
@@ -5541,13 +5603,19 @@ def _run_rpad_vmem_core(
             def _quest_rg_prep8(bi):
                 q_buf_pg = quest_kmm_vmem_ref.shape[1]
                 q_buf_items = q_buf_pg * q_sub_mult
+                if pg_hbm_buf is not None:
+                    _, _, _, _, _, _, pb0_bi = seq_info(base_seq + bi * 8)
+                    _, q_pg_off = _ensure_pg_window(0, -2 - bi, pb0_bi)
+                    q_pg_win = pg_hbm_buf.at[pl.ds(0, pg_stride)]
+                else:
+                    q_pg_win, q_pg_off = None, 0
                 if use_kmm_dbl:
                     _, act0, _, _, _, tpg0, pb0 = seq_info(base_seq + bi * 8)
                     need0 = (bi * 8 < n_seqs) & act0 & (tpg0 > cfg.quest_top_k)
 
                     @pl.when(need0)
                     def _start_s0():
-                        _quest_start_kmm_dma(0, pb0, tpg0)
+                        _quest_start_kmm_dma(0, pb0, tpg0, pg_smem_ref=q_pg_win, pg_smem_off=q_pg_off)
 
                 def _score_slot_sub(s_sub):
                     idx_s = bi * 8 + s_sub
@@ -5565,13 +5633,15 @@ def _run_rpad_vmem_core(
 
                             @pl.when(need_n)
                             def _start_sn():
-                                _quest_start_kmm_dma(cur_slot ^ 1, pb_n, tpg_n)
+                                _quest_start_kmm_dma(
+                                    cur_slot ^ 1, pb_n, tpg_n, pg_smem_ref=q_pg_win, pg_smem_off=q_pg_off
+                                )
 
                         def _run_score(_):
                             return _quest_score_kmm_slot(cur_slot, tpg_raw, q_r, 1, 1, s_sub, write_vmem=False)
                     else:
                         def _run_score(_):
-                            _quest_start_kmm_dma(0, pb, tpg_raw)
+                            _quest_start_kmm_dma(0, pb, tpg_raw, pg_smem_ref=q_pg_win, pg_smem_off=q_pg_off)
                             return _quest_score_kmm_slot(0, tpg_raw, q_r, 1, 1, s_sub, write_vmem=False)
 
                     row_s = lax.cond(
@@ -5647,7 +5717,7 @@ def _run_rpad_vmem_core(
 
                     @pl.when(active_q)
                     def _run_q_init(_pb=pb, _oo=out_off):
-                        _quest_init_sink_cursor(_pb, _oo)
+                        _quest_init_sink_cursor(_pb, _oo, pg_smem_ref=q_pg_win, pg_smem_off=q_pg_off)
 
                 def _scan_rg_t_pass(col_base: int):
                     wt = _quest_words_t_ref()
@@ -5668,7 +5738,10 @@ def _run_rpad_vmem_core(
                                 for wk, off_p in ((_w0, 0), (_w1, 32), (_w2, 64), (_w3, 96)):
                                     @pl.when(wk != 0)
                                     def _sw(_wk=wk, _op=off_p):
-                                        _quest_scan_word(_wk, tile_p0 + _op, _pb, _oo, sub_i=sub_i)
+                                        _quest_scan_word(
+                                            _wk, tile_p0 + _op, _pb, _oo, sub_i=sub_i,
+                                            pg_smem_ref=q_pg_win, pg_smem_off=q_pg_off,
+                                        )
 
                 def _scan_rg_words():
                     @pl.loop(0, n_words)
@@ -5680,7 +5753,10 @@ def _run_rpad_vmem_core(
 
                             @pl.when((wv != 0) & active_q)
                             def _scan_w(_wv=wv, _pb=pb, _oo=out_off):
-                                _quest_scan_word(_wv, base_p, _pb, _oo, sub_i=sub_i)
+                                _quest_scan_word(
+                                    _wv, base_p, _pb, _oo, sub_i=sub_i,
+                                    pg_smem_ref=q_pg_win, pg_smem_off=q_pg_off,
+                                )
 
                         quest_words_vmem_ref[:, :] = _roll_lanes_fast(
                             quest_words_vmem_ref[:, :], 127, interpret_mode=interpret_mode
@@ -5707,7 +5783,7 @@ def _run_rpad_vmem_core(
                 for _, active_q, tpg_raw, pb, out_off in sub_meta:
                     @pl.when(active_q)
                     def _run_q_tail(_pb=pb, _tpg=tpg_raw, _oo=out_off):
-                        _quest_write_tail(_pb, _tpg, _oo)
+                        _quest_write_tail(_pb, _tpg, _oo, pg_smem_ref=q_pg_win, pg_smem_off=q_pg_off)
 
         def _rg_eff_pg_tok(tpg_raw, re_raw):
             if not init_from_hoist:
@@ -5784,6 +5860,15 @@ def _run_rpad_vmem_core(
         def _start_grp_dmas(g_idx, b_idx, slot, fl_val):
             sem = bkv_sems.at[slot]
             n_phys_pages = kv_cache_hbm_ref.shape[0]
+            if pg_hbm_buf is not None:
+                _, _, _, _, _, _, pb0_g = seq_info(base_seq + grp_sz * g_idx)
+                dst_off, pg_off_al = _ensure_pg_window(g_idx & 1, g_idx, pb0_g)
+
+                def _read_pg(idx_g):
+                    return pg_hbm_buf[dst_off + jnp.clip(idx_g - pg_off_al, 0, pg_stride - 1)]
+            else:
+                def _read_pg(idx_g):
+                    return page_indices_ref[idx_g]
 
             def _issue_dmas(w_pg: int):
                 safe_pg = jnp.int32(0)
@@ -5814,13 +5899,13 @@ def _run_rpad_vmem_core(
                             jnp.where(
                                 tpg_raw > cfg.quest_top_k,
                                 q_pg0,
-                                page_indices_ref[pb_blk],
+                                _read_pg(pb_blk),
                             ),
                             0,
                             n_phys_pages - 1,
                         )
                     else:
-                        pg0 = jnp.clip(page_indices_ref[pb_blk], 0, n_phys_pages - 1)
+                        pg0 = jnp.clip(_read_pg(pb_blk), 0, n_phys_pages - 1)
                     safe_pg = jnp.where(cur_pg > 0, pg0, safe_pg)
                     sub_info.append((cur_pg, pb_blk, pg0, tpg_raw, q_off_base))
                 if use_quest_rg and use_quest_sub:
@@ -5855,7 +5940,7 @@ def _run_rpad_vmem_core(
                                 pg_idx = jnp.clip(pb_blk + p_i, 0, num_page_indices - 1)
                                 pg = jnp.where(
                                     p_i < cur_pg,
-                                    jnp.clip(page_indices_ref[pg_idx], 0, n_phys_pages - 1),
+                                    jnp.clip(_read_pg(pg_idx), 0, n_phys_pages - 1),
                                     sub_fallback,
                                 )
                                 pltpu.make_async_copy(
@@ -5874,10 +5959,10 @@ def _run_rpad_vmem_core(
                                 raw_pg = jnp.where(
                                     tpg_raw_s > cfg.quest_top_k,
                                     written_cnt_smem_ref[jnp.clip(q_off_base_s + p_i, 0, written_cnt_smem_ref.shape[0] - 1)],
-                                    page_indices_ref[pg_idx],
+                                    _read_pg(pg_idx),
                                 )
                             else:
-                                raw_pg = page_indices_ref[pg_idx]
+                                raw_pg = _read_pg(pg_idx)
                             pg = jnp.where(
                                 p_i < cur_pg,
                                 jnp.clip(raw_pg, 0, n_phys_pages - 1),
