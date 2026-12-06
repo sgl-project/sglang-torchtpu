@@ -146,7 +146,12 @@ class TpuEnvs:
     # Needs TPU, Ulysses over the whole world, ring 1, TP 1 and resident bf16
     # blocks (no FSDP, DiT offload, LoRA, Cache-DiT, Spectrum, AdaLN cache or
     # torch.compile); otherwise sglang's blocks run. The kernel takes over the
-    # blocks' projection weights at load.
+    # blocks' projection weights at load. On tpu7x: 1, 2 and 4 chips (Ulysses
+    # 2, 4 and 8) split the 56 heads; 8 chips (Ulysses 16, a 2x2x2 slice over
+    # two hosts) run them padded to 64 with zero-weight heads
+    # (minimax_h3/megakernel/pack.py padded_heads); sglang's blocks cannot
+    # split them 16 ways, so there a refused kernel fails startup. The launch
+    # recipe with each layout's options: benchmark/tpu/diffusion/minimax_h3.sh.
     SGLANG_TPU_ENABLE_H3_MEGAKERNEL = EnvBool(False)
     # H3 megakernel: rows a device the packed sequence pads to when a request
     # fits them (a multiple of 128). Unset: the kernel's padded_rows rule. With
@@ -190,8 +195,8 @@ class TpuEnvs:
     # grouping goes with the tiling, so it is a choice: at most one of
     # WIDE_KV: phase B moves and walks the keys two 2,048-key tiles at a time
     # (4,096-key DMAs and key steps, each run as the same 2,048- and 1,024-key
-    # sub-blocks) at 8 x 4,864, 2 x 19,456 and 2 x 19,200 rows: half the key
-    # steps, the same bits.
+    # sub-blocks) at 16 x 2,432, 8 x 4,864, 2 x 19,456 and 2 x 19,200 rows:
+    # half the key steps, the same bits.
     SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV = EnvBool(False)
     # WIDE_KV_ONLINE: the same for the online softmax only, also at 4 x 9,600
     # rows.
