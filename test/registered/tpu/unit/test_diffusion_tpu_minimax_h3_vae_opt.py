@@ -701,6 +701,24 @@ class TestUnitCalls(_BatchCase):
         # "exact" requests decode one unit a call.
         self.assertEqual(vo.decode_batch_units(vae), 1)
 
+    def test_error_raised_waiting_for_a_batched_call_redoes_its_units(self):
+        # torch_tpu raises a deferred call's errors where its output is waited on.
+        waited = []
+
+        def wait_for(output):
+            waited.append(int(output.shape[0]))
+            if len(waited) == 1:
+                raise RuntimeError("planted deferred failure")
+
+        with (
+            patch.object(vo, "_wait_for", wait_for),
+            patch.object(vo.logger, "warning") as warning,
+        ):
+            self.assertEqual(self._calls(7, 4), [4, 1, 1, 1, 1, 1, 1, 1])
+        self.assertEqual(waited, [4])  # one-unit calls are the stock decode
+        self.assertIn("planted deferred failure", vo._batch_failed[0])
+        self.assertIn("unit by unit", warning.call_args.args[0])
+
     def test_unit_bytes_at_the_1344x768_unit(self):
         # The released decoder: 36 blocks, 32 heads x 64, gated FFN 2 x 8192.
         decoder = SimpleNamespace(

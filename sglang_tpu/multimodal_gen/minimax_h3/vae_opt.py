@@ -650,14 +650,25 @@ def _fitting_units(vae, latent: torch.Tensor, planned: int) -> int:
     return int(min(fits, planned))
 
 
+def _wait_for(output: torch.Tensor) -> None:
+    """Wait for a decoder call's output on TPU: torch_tpu defers the call, and
+    its errors (running out of device memory at compile or run time) raise
+    only where an output is waited on or read."""
+    if output.device.type == "tpu":
+        from torch_tpu._internal.sync.sync import synchronize
+
+        synchronize([output], wait=True)
+
+
 def unit_calls(vae, latents, cap: int):
     """Decode ``latents`` (one unit each, ``[1, C, T, h, w]``) in calls of up
     to ``cap`` units; yield ``(index of the call's first unit, [n, ...]
     output)``. Calls are near-equal splits of the units left
     (:func:`call_sizes`), each capped by the free device memory
     (:func:`_fitting_units`); a one-unit call is the stock ``vae.decode``. A
-    call of several units that raises is redone unit by unit, and later calls
-    take one unit."""
+    call of several units that raises, or whose output raises when waited on
+    (:func:`_wait_for`), is redone unit by unit, and later calls take one
+    unit."""
     index = 0
     count = len(latents)
     while index < count:
@@ -670,6 +681,7 @@ def unit_calls(vae, latents, cap: int):
         error = None
         try:
             output = vae.decode(torch.cat(list(latents[index : index + size]), dim=0))
+            _wait_for(output)
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
         if error is not None:
