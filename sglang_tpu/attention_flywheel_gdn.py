@@ -16,15 +16,95 @@ backend requires ``--disable-radix-cache`` for hybrid models.
 # NOTE: do *not* add ``from __future__ import annotations`` here (see
 # attention_gdn_pallas for why custom_jax_kernel needs real annotations).
 
-from typing import Optional
+import logging
+from typing import TYPE_CHECKING, Optional
 
 import torch
+
+if TYPE_CHECKING:
+    from sglang_tpu.attention_gdn_pallas import TpuGDNAttnBackend
+
+logger = logging.getLogger(__name__)
 
 _OP_NAME = "sglang_tpu_flywheel::gdn_attention"
 _flywheel_gdn_op = None
 
 
-def build_flywheel_gdn_op():
+def build_flywheel_gdn_op(backend: "TpuGDNAttnBackend"):
+    """The GDN op for ``backend`` on flywheel's kernel, with the in-tree op's
+    call signature.
+
+    flywheel's kernel writes no radix-cache snapshots and reads no verify
+    windows: the backend is rejected at startup when radix snapshots are on,
+    and a call that carries snapshot slots or verify offsets is rejected.
+    """
+    if backend._extra_buffer_enabled:
+        raise ValueError(
+            "--attention-backend flywheel runs GDN layers without radix "
+            "cache snapshots; add --disable-radix-cache."
+        )
+    logger.info("Running the linear-attention layers on flywheel-tpu's kernel.")
+    custom_op = _register_flywheel_gdn_op()
+
+    def op(
+        qkv,
+        b,
+        a,
+        conv_state,
+        recurrent_state,
+        conv_weight,
+        conv_bias,
+        a_log,
+        dt_bias,
+        query_start_loc,
+        state_indices,
+        distribution,
+        seq_lens,
+        n_kq,
+        n_v,
+        d_k,
+        d_v,
+        kernel_size,
+        *,
+        batched_only=False,
+        prefill_only=False,
+        track_indices=None,
+        track_end=None,
+        read_offsets=None,
+        num_spec_tokens=0,
+    ):
+        # The kernel dispatches on ``distribution``, so it needs no mode flags.
+        del batched_only, prefill_only, track_end
+        if track_indices is not None or read_offsets is not None or num_spec_tokens:
+            raise ValueError(
+                "flywheel's GDN kernel takes no radix snapshots or "
+                "speculative verify windows."
+            )
+        return custom_op(
+            qkv,
+            b,
+            a,
+            conv_state,
+            recurrent_state,
+            conv_weight,
+            conv_bias,
+            a_log,
+            dt_bias,
+            query_start_loc,
+            state_indices,
+            distribution,
+            seq_lens,
+            n_kq,
+            n_v,
+            d_k,
+            d_v,
+            kernel_size,
+        )
+
+    return op
+
+
+def _register_flywheel_gdn_op():
     """Register flywheel's fused_conv1d_gdn as a torch custom op, once per process.
 
     Signature::
