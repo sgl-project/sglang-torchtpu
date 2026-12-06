@@ -587,8 +587,8 @@ class TestRealBlocks(CustomTestCase):
     def test_pack_follows_sglangs_modules(self):
         """``pack.pack_blocks`` lays out the blocks' own parameters as
         ``reference.pack_layer`` + ``kernel.pack_kernel_weights`` do;
-        ``pack.cross_kv`` is the blocks' cross-attention K and V
-        (``project_context_kv``) and ``pack.modulation`` their
+        ``pack.cross_kv`` stacks the blocks' cross-attention K and V
+        (``project_context_kv``) head-major and ``pack.modulation`` gives their
         ``scale_shift_table + temb`` rows, bit for bit; ``pack.modulation_tables``
         stacks the tables."""
         import torch
@@ -607,7 +607,10 @@ class TestRealBlocks(CustomTestCase):
                     np.asarray(jnp.asarray(want[name]).astype(jnp.float32)),
                 )
         ctx = self.seen["ctx"].to(torch.bfloat16)
-        k2, v2 = pack.cross_kv(self.model, ctx, cfg)
+        k2, v2 = pack.cross_kv(self.model, ctx)
+        shape = (cfg.layers, cfg.heads, cfg.text_len, cfg.head_dim)
+        for t in (k2, v2):
+            self.assertEqual((t.dtype, tuple(t.shape)), (torch.bfloat16, shape))
         temb = self.seen["temb"]
         e = pack.modulation(pack.modulation_tables(self.model), temb)
         for i, block in enumerate(self.model.blocks):
@@ -631,7 +634,7 @@ class TestRealBlocks(CustomTestCase):
         weights = pack.pack_blocks(
             copy.deepcopy(self.model), cfg, tiling.cols, down_cols=tiling.down_cols
         )
-        k2, v2 = pack.cross_kv(self.model, seen["ctx"].to(torch.bfloat16), cfg)
+        k2, v2 = pack.cross_kv(self.model, seen["ctx"].to(torch.bfloat16))
         keys, key_weights = pack.cross_keys(k2, v2, tiling.cross_keys)
         self.assertEqual(int(keys[0]), 64)
         e = pack.modulation(pack.modulation_tables(self.model), seen["temb"])

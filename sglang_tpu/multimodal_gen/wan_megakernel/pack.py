@@ -178,34 +178,16 @@ def modulation(tables: torch.Tensor, timestep_proj: torch.Tensor) -> torch.Tenso
     return torch.nn.functional.pad(e, (0, 0, 0, 2))
 
 
-def _rms(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
-    xf = x.float()
-    return xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps) * w.float()
-
-
 @torch.no_grad()
-def cross_kv(
-    model, ctx: torch.Tensor, cfg: ref.Config
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """``(k2, v2)`` ``[L, heads, T, D]`` bf16 (``reference.cross_kv`` per layer,
-    head-major) from the embedded text ``ctx [T, H]`` bf16."""
-    ks, vs = [], []
-    for b in model.blocks:
-        k, _ = b.attn2.to_k(ctx)
-        k = _rms(k, b.attn2.norm_k.weight, cfg.eps).to(torch.bfloat16)
-        v, _ = b.attn2.to_v(ctx)
-        ks.append(k)
-        vs.append(v.to(torch.bfloat16))
-
-    def heads_major(xs):
-        x = torch.stack(xs)  # [L, T, H]
-        return (
-            x.reshape(len(xs), cfg.text_len, cfg.heads, cfg.head_dim)
-            .transpose(1, 2)
-            .contiguous()
-        )
-
-    return heads_major(ks), heads_major(vs)
+def cross_kv(model, ctx: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(k2, v2)`` ``[L, heads, T, D]`` bf16 from the embedded text ``ctx [T, H]``
+    bf16: each block's cross-attention K and V (``project_context_kv``),
+    head-major."""
+    kvs = [b.attn2.project_context_kv(ctx[None]) for b in model.blocks]
+    return tuple(
+        torch.stack([t[0].transpose(0, 1) for t in ts]).to(torch.bfloat16).contiguous()
+        for ts in zip(*kvs)
+    )
 
 
 @torch.no_grad()
