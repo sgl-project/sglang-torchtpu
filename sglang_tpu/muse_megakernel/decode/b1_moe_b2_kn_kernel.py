@@ -1667,9 +1667,9 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
     eff_cfg = config
     if eff_cfg is None:
         # In K=N @pl.loop(0, K), nc1024_small_m=True keeps nc=1024 at small M while forcing
-        # unroll_strips=False overrides E2E DECODE_UNROLL_STRIPS=1 to stay inside TPU7x I-cache
-        # (~4.3-6.4 MB vs 5.5-8.1 MB, silicon 0-ULP vs w77: TP=16 B=64 -22.8%, B=256 -6.9%,
-        # TP=8 B=64 -6.6%, B=256 -10.7%, beating K=2 across all 4 points by -10.0%..-13.0%).
+        # unroll_strips=False & strip_unroll_2x=False overrides E2E DECODE_UNROLL_STRIPS=1 /
+        # ep_modern_unroll to stay inside TPU7x I-cache (w78/w79: -6.6%..-22.8% vs w77;
+        # forcing strip_unroll_2x=False saves -0.9%..-1.7% on W4A8 statx and -4.3% at B=384).
         scale_block_kn = _H // int(s1_stack.shape[2])
         base_cfg = default_sparse_decode_config(rows, world_size, scale_block_kn)
         safe_wm = (
@@ -1682,6 +1682,8 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             kn_kw["nc1024_small_m"] = True
         if hasattr(base_cfg, "unroll_strips"):
             kn_kw["unroll_strips"] = False
+        if hasattr(base_cfg, "strip_unroll_2x"):
+            kn_kw["strip_unroll_2x"] = False
         eff_cfg = dataclasses.replace(
             base_cfg,
             weight_mode=safe_wm,
@@ -1867,9 +1869,20 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             eff_b3_hoist_w_gate = bool(st["step_b3_hoist_w_gate"])
         outer_b2_nobar = (
             (world_size == 16)
-            and (rows <= 256)
             and (not st["interpret_mode"])
-            and (st["config"].tile_m < 128)
+            and (
+                ((rows <= 256) and (st["config"].tile_m < 128))
+                or (
+                    (rows <= 384)
+                    and (st["next_in_fp8_act_scale"] is not None)
+                    and (st["num_replicas"] <= 4)
+                    and (max(plan_swa["slot_pg"], plan_ful["slot_pg"]) <= 64)
+                    and (not any_quest)
+                    and (not split_b2_rpad_swa)
+                    and (not split_b2_rpad_ful)
+                    and (st["config"].tile_m <= 128)
+                )
+            )
         )
         b3_s3_outer_ici = ()
         if outer_b2_nobar:

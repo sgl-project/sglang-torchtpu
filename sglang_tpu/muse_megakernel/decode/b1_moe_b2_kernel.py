@@ -166,15 +166,16 @@ def _resolve_decode_fp8_bridge_plan(
     """Resolve Lever 1 (``x_3d_buf``) & Lever 2 (``next_in_vmem``) FP8 scales and L2 layout.
 
     Returns ``(eff_l1, eff_l2, l2_packed_i32)``:
-      - **3-scope (``B >= 256``, ``r_pair >= 32``)**: auto-enables L1 (``1/16``) and native
-        2D FP8 L2 (``1/32``) when bridge/MoE support is available.
+      - **3-scope (``B >= 256``, ``r_pair >= 32``)**: auto-enables L1 (``1/16``, ``r_pair % 16 == 0``)
+        and either native 2D FP8 L2 (``1/32``, ``r_pair % 32 == 0``) or 3D packed ``(B, H // 512, 128)
+        int32`` L2 (``1/32``, e.g. ``B=384 TP=16`` ``r_pair=48``) when bridge/MoE support is available.
       - **2-scope Step (c) (``has_rpad=True``, ``use_3d_x=True``)**:
-        - L1 (``1/16``): auto-enabled for ``r_pair >= 32`` (``% 32 == 0``) only when MoE uses
+        - L1 (``1/16``): auto-enabled for ``r_pair >= 32`` (``% 16 == 0``) only when MoE uses
           direct FP8 gather (``lhs_fp8_direct_gather=True``, avoiding BF16 dequant overhead);
           explicit positive scales are allowed whenever ``r_pair >= 32`` + support exist.
         - L2 (``1/32``): native 2D ``(B, H) fp8`` for ``r_pair >= 32`` (``% 32 == 0``, keeping
           2-slab XY + ``d2d2_qkv`` overlap), or 3D packed ``(B, H // 512, 128) int32`` for
-          ``B >= 64`` & ``r_pair in (8, 16)`` (``% 8 == 0``, ``H % 512 == 0``) when
+          ``B >= 64`` & ``r_pair % 8 == 0`` (``H % 512 == 0``, e.g. ``r_pair in (8, 16)``) when
           ``b2_supports_packed_i32`` (``B <= 32`` stays BF16 since ``TP=8 B=32`` is latency-bound).
       - ``<= 0.0`` explicitly forces BF16; ``L61 FinalNorm`` (``final_norm_only=True``) always
         keeps ``next_in`` untouched BF16.
@@ -182,7 +183,7 @@ def _resolve_decode_fp8_bridge_plan(
     l1_supported = (
         use_3d_x
         and r_pair >= 32
-        and (r_pair % 32 == 0)
+        and (r_pair % 16 == 0)
         and b1_supports_fp8
         and moe_supports_fp8
         and (use_3scope or has_rpad)
@@ -199,7 +200,7 @@ def _resolve_decode_fp8_bridge_plan(
         if not l1_supported:
             raise ValueError(
                 "pre_exp_fp8_act_scale requires 3-scope or 2-scope Step (c) with "
-                f"use_3d_x=True, r_pair>=32 (%32==0), and bridge/MoE FP8 support, got "
+                f"use_3d_x=True, r_pair>=32 (%16==0), and bridge/MoE FP8 support, got "
                 f"use_3scope={use_3scope}, has_rpad={has_rpad}, use_3d_x={use_3d_x}, "
                 f"r_pair={r_pair}, b1={b1_supports_fp8}, moe={moe_supports_fp8}"
             )
@@ -218,8 +219,6 @@ def _resolve_decode_fp8_bridge_plan(
     )
     l2_packed_ok = (
         (not l2_native_ok)
-        and (not use_3scope)
-        and has_rpad
         and use_3d_x
         and rows >= 64
         and r_pair >= 8
@@ -227,6 +226,7 @@ def _resolve_decode_fp8_bridge_plan(
         and (hidden % 512 == 0)
         and b2_supports_fp8
         and b2_supports_packed_i32
+        and (use_3scope or has_rpad)
     )
     l2_supported = l2_native_ok or l2_packed_ok
 
@@ -3392,9 +3392,13 @@ def _prepare_chip_b1_moe_b2_setup(
         )
         if final_norm_only
         else (
-            vmem(
-                (rows, hidden),
-                jnp.float8_e4m3fn if eff_next_in_fp8_scale is not None else jnp.bfloat16,
+            (
+                vmem((rows, hidden // 512, 128), jnp.int32)
+                if l2_packed_i32
+                else vmem(
+                    (rows, hidden),
+                    jnp.float8_e4m3fn if eff_next_in_fp8_scale is not None else jnp.bfloat16,
+                )
             ),
             vmem((rows, qkv_cols), jnp.bfloat16),
             vmem((r_pair, _H), jnp.bfloat16),
