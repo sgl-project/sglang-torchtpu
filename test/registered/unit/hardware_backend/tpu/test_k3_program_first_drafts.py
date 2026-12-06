@@ -16,6 +16,7 @@ import torch
 
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.k3_programs.kimi_k3 import prefill as prefill_mod
 from sglang_tpu.k3_programs.kimi_k3.decode import KimiDecoder
 from sglang_tpu.k3_programs.kimi_k3.decode_ops import GREEDY, Control
 from sglang_tpu.k3_programs.program import RequestInput, SamplingSpec
@@ -222,6 +223,32 @@ class TestFirstStepSpeculation(CustomTestCase):
         dec.first_aux.update(a="aux_a", b="aux_b")
         dec.forget({"a"})
         self.assertEqual(list(dec.first_aux), ["b"])
+
+
+class TestLastPromptRows(CustomTestCase):
+    def test_finishing_pieces_pick_their_last_row(self):
+        Piece = prefill_mod.Piece
+        rows = [
+            SimpleNamespace(num_prompt_tokens=600),
+            SimpleNamespace(num_prompt_tokens=5000),
+        ]
+        # Window rows 0..1023, held reversed (row w at ownership index 1023 - w).
+        order = np.arange(1024)[::-1].copy()
+        members = [
+            (Piece(row=0, start=512, end=600), 0),  # finishes: last row 87
+            (Piece(row=1, start=0, end=512), 256),  # continues
+        ]
+        picked = prefill_mod.last_prompt_rows(rows, members, order, 4)
+        self.assertEqual(picked.tolist(), [1023 - 87, -1, -1, -1])
+        self.assertIsNone(prefill_mod.last_prompt_rows(rows, members[1:], order, 4))
+
+    def test_kept_aux_is_capped(self):
+        prefiller = prefill_mod.KimiPrefiller.__new__(prefill_mod.KimiPrefiller)
+        prefiller.first_aux = {}
+        for i in range(prefill_mod.FIRST_AUX_KEPT + 3):
+            prefiller._keep_first_aux(f"r{i}", i)
+        self.assertEqual(len(prefiller.first_aux), prefill_mod.FIRST_AUX_KEPT)
+        self.assertEqual(next(iter(prefiller.first_aux)), "r3")
 
 
 class TestFirstAuxRowsOnMesh(CustomTestCase):

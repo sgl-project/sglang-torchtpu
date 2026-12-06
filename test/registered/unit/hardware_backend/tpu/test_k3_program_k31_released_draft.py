@@ -21,7 +21,7 @@ from jax.sharding import PartitionSpec as P
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.k3_programs.kimi_k3 import draft as draft_mod
-from sglang_tpu.k3_programs.kimi_k3 import draft_ring
+from sglang_tpu.k3_programs.kimi_k3 import draft_ring, prefill
 from sglang_tpu.k3_programs.kimi_k3.decode import KimiDecoder
 from sglang_tpu.k3_programs.kimi_k3.decode_ops import GREEDY, Control
 from sglang_tpu.k3_programs.kimi_k3.draft_ring import stream_source
@@ -244,6 +244,46 @@ def _ring(aux_layers):
     ring.config = SimpleNamespace(aux_layers=tuple(aux_layers))
     ring.sources = {layer: stream_source(layer) for layer in aux_layers}
     return ring
+
+
+class TestPrefillRingStreams(CustomTestCase):
+    def test_k31_taps(self):
+        ring = _ring(K31_AUX)
+        # 84 is a block snapshot; 76 is pair 9's input (kept), 80 / 88 pair
+        # 9's / 10's middles, 92 the final op's input.
+        self.assertEqual(ring.entering_layers, (76, 80, 88, 92))
+        rows, hidden = 3, 4
+        blocks = jnp.arange(8 * rows * hidden, dtype=jnp.float32).reshape(
+            8, rows, hidden
+        )
+        taps = {
+            layer: jnp.full((rows, hidden), layer, jnp.float32)
+            for layer in ring.entering_layers
+        }
+        aux = draft_ring.aux_streams(K31_AUX, blocks, taps)
+        self.assertEqual(aux.shape, (5, rows, hidden))
+        for i, layer in enumerate(K31_AUX):
+            expected = blocks[7] if layer == 84 else taps[layer]
+            np.testing.assert_array_equal(aux[i], expected)
+
+    def test_kimi_k3_taps_as_before(self):
+        # The vendored stack: blocks 2, 4, 6, the pair-10 middle, the prefix.
+        ring = _ring((24, 48, 72, 88, 92))
+        self.assertEqual(ring.entering_layers, (88, 92))
+        blocks = jnp.arange(8 * 2 * 2, dtype=jnp.float32).reshape(8, 2, 2)
+        middle, prefix = jnp.full((2, 2), -1.0), jnp.full((2, 2), -2.0)
+        aux = draft_ring.aux_streams(
+            (24, 48, 72, 88, 92), blocks, {88: middle, 92: prefix}
+        )
+        old = jnp.stack((blocks[2], blocks[4], blocks[6], middle, prefix))
+        np.testing.assert_array_equal(aux, old)
+
+    def test_prefill_keeps_the_ring_streams(self):
+        prefiller = object.__new__(prefill.KimiPrefiller)
+        prefiller.draft_latents, prefiller.ring = None, _ring(K31_AUX)
+        self.assertEqual(prefiller._draft_keep(), (76, 80, 88, 92))
+        prefiller.ring = None
+        self.assertEqual(prefiller._draft_keep(), ())
 
 
 class RingDraft:
