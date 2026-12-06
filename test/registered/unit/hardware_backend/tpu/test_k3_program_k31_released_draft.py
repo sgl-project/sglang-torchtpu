@@ -20,6 +20,7 @@ from jax.sharding import PartitionSpec as P
 
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.k3_programs import sglang_colocated, sglang_program
 from sglang_tpu.k3_programs.kimi_k3 import draft as draft_mod
 from sglang_tpu.k3_programs.kimi_k3 import draft_ring, prefill
 from sglang_tpu.k3_programs.kimi_k3.decode import KimiDecoder
@@ -379,6 +380,61 @@ class TestDecoderWithRingDraft(CustomTestCase):
         self.assertEqual(second, ("emitted", 1))
 
 
+class TestRingFirstStepDrafts(CustomTestCase):
+    """First-step drafts for the ring draft."""
+
+    def test_shared(self):
+        prefiller = SimpleNamespace(ring=_ring(K31_AUX))
+        decoder = SimpleNamespace(draft=RingDraft())
+        sglang_colocated.share_first_aux(prefiller, decoder)
+        self.assertEqual(prefiller.first_aux, {})
+        self.assertIs(prefiller.first_aux, decoder.first_aux)
+
+    def test_prefill_keeps_the_last_rows(self):
+        calls = {}
+
+        def register(name, mesh, fn, in_specs, out_specs, export_key=None):
+            calls.update(name=name, specs=(in_specs, out_specs), key=export_key)
+            return lambda *operands: calls.setdefault("operands", operands)
+
+        ring = _ring(K31_AUX)
+        ring.mesh, ring.axis, ring._ops = None, "tp", {}
+        entering = {layer: ("stream", layer) for layer in (3, 76, 80, 84, 88, 92)}
+        with (
+            mock.patch.object(draft_ring, "register_op", register),
+            mock.patch.object(torch.Tensor, "to", lambda self, device: self),
+        ):
+            ring.first_aux(256, "blocks", entering, np.array([5, -1], np.int32))
+        self.assertIn("first_aux_w256_s2", calls["name"])
+        blocks, *taps, picked = calls["operands"]
+        self.assertEqual(blocks, "blocks")
+        self.assertEqual(taps, [("stream", layer) for layer in (76, 80, 88, 92)])
+        self.assertEqual(picked.tolist(), [5, -1])
+        self.assertEqual(len(calls["specs"][0]), 1 + 4 + 1)
+
+    def test_first_verify_takes_the_predrafts(self):
+        dec = TestDecoderWithRingDraft._decoder(self)
+        dec.first_aux = {"a": "aux_a"}
+        dec._predraft_logits = torch.zeros((1, 8, 4), dtype=torch.float32)
+        table = np.array([3, 5, 0, 0], np.int32)
+        request = RequestInput(
+            req_id="a", computed=10, scheduled=8,
+            token_ids=np.arange(11, dtype=np.int32), num_tokens=11, num_prompt_tokens=10,
+            block_tables=(table,), sampling=SamplingSpec(),
+        )  # fmt: skip
+        emitted = dec._speculate(request, [(1, True, 10, 10, GREEDY)], [table], False)
+        predraft, after = dec.draft.calls
+        # The draft op drafts from the imported ring and the prompt's last
+        # streams, none accepted and the prefill's token as the bonus.
+        self.assertEqual(predraft["state"].vector, ("ring", "ring_a"))
+        self.assertEqual(predraft["decisions"].tolist(), [[0, 10]])
+        # The first verify then verifies those drafts (mode 1, chained).
+        self.assertEqual(dec.verifies[0]["ids"], ("following", 0))
+        self.assertEqual(dec.verifies[0]["mode"], "mode1")
+        self.assertEqual(emitted, ("emitted", 1))
+        self.assertEqual(dec.stats["predrafts"], 1)
+
+
 def _stub_fused_single(
     weights, cache, positions, aux, logits, previous, base, count, anchor
 ):
@@ -530,6 +586,43 @@ class TestRingDraftDecides(CustomTestCase):
         np.testing.assert_array_equal(seen["finish"], [[3, 4242]])
         self.assertEqual(out[:3], ("conv", "recurrent", "pool"))
         self.assertEqual(out[4:], ("ring2", "pos2", "emitted", "next", "state2"))
+
+
+class TestDraftRevision(CustomTestCase):
+    def test_revision_pinned_checkpoint(self):
+        with mock.patch(
+            "huggingface_hub.snapshot_download", return_value="/snap"
+        ) as snap:
+            sglang_program._local_checkpoint("Inferact/Kimi-K3.1-Pro-DSpark@e4e6e626")
+            sglang_program._local_checkpoint("Inferact/Kimi-K3.1-Pro-DSpark-preview")
+            sglang_program._local_checkpoint(
+                "Inferact/Kimi-K3.1-Pro-DSpark-preview", "6a2ef20a"
+            )
+            # Two different pins of one draft.
+            with self.assertRaisesRegex(ValueError, "revision"):
+                sglang_program._local_checkpoint(
+                    "Inferact/Kimi-K3.1-Pro-DSpark@e4e6e626", "6a2ef20a"
+                )
+        self.assertEqual(
+            snap.call_args_list,
+            [
+                mock.call(
+                    "Inferact/Kimi-K3.1-Pro-DSpark",
+                    revision="e4e6e626",
+                    local_files_only=True,
+                ),
+                mock.call(
+                    "Inferact/Kimi-K3.1-Pro-DSpark-preview",
+                    revision=None,
+                    local_files_only=True,
+                ),
+                mock.call(
+                    "Inferact/Kimi-K3.1-Pro-DSpark-preview",
+                    revision="6a2ef20a",
+                    local_files_only=True,
+                ),
+            ],
+        )
 
 
 if __name__ == "__main__":

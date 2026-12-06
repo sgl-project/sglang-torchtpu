@@ -30,14 +30,22 @@ register_tpu_ci(
 MODULES = (
     "test_k3_decode_compiler_options.py",
     "test_k3_expert_steal_layout.py",
+    "test_k3_program_build.py",
+    "test_k3_program_colocated.py",
     "test_k3_program_first_drafts.py",
+    "test_k3_program_host_relay.py",
     "test_k3_program_k31.py",
     "test_k3_program_k31_released_draft.py",
+    "test_k3_program_kv_configurator.py",
+    "test_k3_program_pools.py",
     "test_k3_program_prefill_plan.py",
+    "test_k3_program_tails.py",
+    "test_k3_program_worker.py",
     "test_k3_prefill_gather_free.py",
     "test_k3_prefill_mla_local_projections.py",
     "test_k3_prefill_moe_ep8.py",
     "test_k3_prefill_moe_rings.py",
+    "test_k3_programs_bridge.py",
     "test_mla_sparse_reciprocal.py",
 )
 
