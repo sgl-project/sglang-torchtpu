@@ -810,11 +810,31 @@ def _quest_ksum_op_and_operand(
     """Return ``(ksum_op_or_none, k_summary_or_none)`` for eligible full-attention layers."""
     k_summary = (
         None
-        if (is_swa_layer or kv_layer_idx is not None or not use_causal_mask)
-        else _quest_k_summary_operand(pool, layer_id)
+        if (is_swa_layer or not use_causal_mask)
+        else _fused_quest_k_summary_operand(pool, layer_id, kv_layer_idx)
     )
     ksum_op = _get_pallas_kernel_ksum_op(op) if k_summary is not None else None
     return ksum_op, k_summary
+
+
+def _fused_quest_k_summary_operand(
+    pool, layer_id: int, kv_layer_idx: torch.Tensor | None
+) -> torch.Tensor | None:
+    """Quest summary addressed like ``_fused_kv_operands``: per-layer, or the bundle's root.
+
+    With a traced ``kv_layer_idx`` kernels index the summary at the bundle's adjusted
+    page ids, so only ``get_fused_quest_k_summary`` (LayerMajor root) qualifies.
+    """
+    from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+    per_layer = _quest_k_summary_operand(pool, layer_id)
+    if kv_layer_idx is None or per_layer is None:
+        return per_layer
+    if isinstance(pool, SWAKVPool):
+        layer_id = pool.layers_mapping[layer_id][0]
+        pool = pool.full_kv_pool
+    fn = getattr(pool, "get_fused_quest_k_summary", None)
+    return fn(layer_id) if fn is not None else None
 
 
 def _with_quest_rpa_mode(
@@ -1671,6 +1691,33 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             )
             return swa_t, swa_t.numpy()
 
+        def _snapshot_row_state() -> (
+            tuple[np.ndarray, np.ndarray, np.ndarray, int] | None
+        ):
+            row_vers = getattr(req_to_token, "_tpu_row_versions", None)
+            req_pool = getattr(self, "req_to_token_pool", None)
+            req_gen_t = getattr(req_pool, "req_generation", None)
+            full_inv_ver = getattr(req_to_token, "_tpu_full_invalidate_ver", None)
+            if (
+                not isinstance(row_vers, np.ndarray)
+                or req_gen_t is None
+                or req_gen_t.device.type != "cpu"
+                or full_inv_ver is None
+            ):
+                return None
+            req_np = req_pool_indices_raw.numpy().astype(np.int64, copy=False)
+            if req_np.size > 0 and (
+                int(req_np.min()) < 0
+                or int(req_np.max()) >= min(row_vers.shape[0], req_gen_t.shape[0])
+            ):
+                return None
+            return (
+                req_np.copy(),
+                row_vers[req_np].copy(),
+                req_gen_t.numpy()[req_np].copy(),
+                int(full_inv_ver),
+            )
+
         page_table_ver = getattr(req_to_token, "_tpu_page_table_version", None)
         can_cache_decode_pages = (
             page_table_ver is not None
@@ -1683,6 +1730,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         )
         swa_map_ver = 0
         cache_meta = None
+        cur_row_state = None
         if can_cache_decode_pages:
             swa_map_ver = (
                 getattr(
@@ -1704,7 +1752,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             )
             prev_cached = getattr(self, "_cached_decode_page_tables", None)
             if prev_cached is not None:
-                prev_meta, prev_req_raw, prev_payload = prev_cached
+                prev_meta, prev_req_raw, prev_payload, prev_row_state = prev_cached
                 same_rows = (
                     prev_req_raw.shape == req_pool_indices_raw.shape
                     and prev_req_raw.dtype == req_pool_indices_raw.dtype
@@ -1826,6 +1874,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                                 if want_shared_decode
                                 else None
                             )
+                            cur_row_state = _snapshot_row_state()
                             self._cached_decode_page_tables = (
                                 cache_meta,
                                 req_pool_indices_raw.clone(),
@@ -1839,6 +1888,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                                     mismatch_cache,
                                     shared_dist_cache,
                                 ),
+                                cur_row_state,
                             )
                             return PallasForwardMetadata(
                                 kv_lens=kv_lens,
@@ -1855,6 +1905,242 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                                 decode_query_size=decode_query_size,
                                 segments=segments,
                             )
+                cur_row_state = _snapshot_row_state()
+                if (
+                    not same_rows
+                    and prev_meta[1:] == cache_meta[1:]
+                    and can_patch_swa_group
+                    and prev_row_state is not None
+                    and cur_row_state is not None
+                    and forward_batch.spec_info is None
+                    and req_to_token.device.type == "cpu"
+                    and (not self._is_hybrid_swa or prev_payload[4] is not None)
+                    and cur_row_state[3] == prev_row_state[3]
+                ):
+                    prev_req_np, prev_vers_np, prev_gens_np, _ = prev_row_state
+                    cur_req_np, cur_vers_np, cur_gens_np, _ = cur_row_state
+                    prev_bs = prev_req_np.shape[0]
+                    stride = self._page_stride
+                    prev_pos_by_req = {
+                        int(r): j for j, r in enumerate(prev_req_np.tolist())
+                    }
+                    decode_patch_by_row: dict[int, tuple[int, int, int]] = {}
+                    patch = getattr(req_to_token, "_tpu_last_decode_patch", None)
+                    patch_prev = getattr(
+                        req_to_token, "_tpu_last_decode_prev_vers", None
+                    )
+                    if (
+                        patch is not None
+                        and patch[0] == page_table_ver
+                        and patch_prev is not None
+                        and len(patch_prev) == len(patch[1])
+                    ):
+                        dup_rows: set[int] = set()
+                        for r_p, loc_p, val_p, pv_p in zip(
+                            patch[1].tolist(),
+                            patch[2].tolist(),
+                            patch[3].tolist(),
+                            patch_prev.tolist(),
+                        ):
+                            if r_p in decode_patch_by_row:
+                                dup_rows.add(r_p)
+                            else:
+                                decode_patch_by_row[r_p] = (pv_p, loc_p, val_p)
+                        for r_p in dup_rows:
+                            decode_patch_by_row.pop(r_p, None)
+
+                    src_rows: list[int] = []
+                    dst_rows: list[int] = []
+                    patch_dst: list[int] = []
+                    patch_cols: list[int] = []
+                    patch_vals: list[int] = []
+                    dirty_dst: list[int] = []
+                    dirty_rp: list[int] = []
+                    for dst_i, (r, cv, cg) in enumerate(
+                        zip(
+                            cur_req_np.tolist(),
+                            cur_vers_np.tolist(),
+                            cur_gens_np.tolist(),
+                        )
+                    ):
+                        j = prev_pos_by_req.get(r)
+                        if j is not None and cg == int(prev_gens_np[j]):
+                            pv = int(prev_vers_np[j])
+                            if cv == pv:
+                                src_rows.append(j)
+                                dst_rows.append(dst_i)
+                                continue
+                            if cv == page_table_ver and r in decode_patch_by_row:
+                                pv_p, loc_p, val_p = decode_patch_by_row[r]
+                                if pv_p == pv:
+                                    if loc_p < 0 or loc_p % stride != 0:
+                                        src_rows.append(j)
+                                        dst_rows.append(dst_i)
+                                        continue
+                                    col = loc_p // stride
+                                    if col < pages_per_seq:
+                                        src_rows.append(j)
+                                        dst_rows.append(dst_i)
+                                        patch_dst.append(dst_i)
+                                        patch_cols.append(col)
+                                        patch_vals.append(val_p // stride)
+                                        continue
+                        dirty_dst.append(dst_i)
+                        dirty_rp.append(r)
+
+                    prev_pages_np = prev_payload[3]
+                    page_indices_np = np.empty((bs, pages_per_seq), dtype=np.int32)
+                    swa_page_indices = None
+                    swa_pages_np = None
+                    swa_2d = None
+                    swa_group_page_indices = None
+                    swa_group_pages_np = None
+                    sg_3d = None
+                    if self._is_hybrid_swa:
+                        swa_pages_np = np.empty(bs * pages_per_seq, dtype=np.int32)
+                        swa_2d = swa_pages_np.reshape(bs, pages_per_seq)
+                        if prev_swa_group_pages_np is not None:
+                            n_groups = prev_swa_group_pages_np.shape[0]
+                            swa_group_pages_np = np.empty(
+                                (n_groups, bs * pages_per_seq),
+                                dtype=prev_swa_group_pages_np.dtype,
+                            )
+                            sg_3d = swa_group_pages_np.reshape(
+                                n_groups, bs, pages_per_seq
+                            )
+
+                    if src_rows:
+                        src_arr = np.asarray(src_rows, dtype=np.intp)
+                        dst_arr = np.asarray(dst_rows, dtype=np.intp)
+                        page_indices_np[dst_arr] = prev_pages_np[src_arr]
+                        if self._is_hybrid_swa:
+                            swa_2d[dst_arr] = prev_payload[4].reshape(
+                                prev_bs, pages_per_seq
+                            )[src_arr]
+                            if sg_3d is not None:
+                                prev_sg_3d = prev_swa_group_pages_np.reshape(
+                                    prev_swa_group_pages_np.shape[0],
+                                    prev_bs,
+                                    pages_per_seq,
+                                )
+                                sg_3d[:, dst_arr, :] = prev_sg_3d[:, src_arr, :]
+
+                    if dirty_dst:
+                        uniq_rp, inv = np.unique(
+                            np.asarray(dirty_rp, dtype=np.intp), return_inverse=True
+                        )
+                        cols_np = self._host_page_columns(
+                            pages_per_seq, stride
+                        ).numpy()
+                        dirty_per_seq = np.ascontiguousarray(
+                            req_to_token.numpy()[uniq_rp[:, None], cols_np[None, :]]
+                        )
+                        if stride > 0 and (stride & (stride - 1)) == 0:
+                            dirty_pgs = (
+                                dirty_per_seq >> (stride.bit_length() - 1)
+                            ).astype(np.int32, copy=False)
+                        else:
+                            dirty_pgs = np.floor_divide(dirty_per_seq, stride).astype(
+                                np.int32, copy=False
+                            )
+                        dirty_dst_arr = np.asarray(dirty_dst, dtype=np.intp)
+                        page_indices_np[dirty_dst_arr] = dirty_pgs[inv]
+                        if self._is_hybrid_swa:
+                            dirty_flat_pgs = dirty_pgs.reshape(-1)
+                            _, dirty_swa_np = _translate_full_pages_to_swa(
+                                torch.from_numpy(dirty_flat_pgs), dirty_flat_pgs
+                            )
+                            swa_2d[dirty_dst_arr] = dirty_swa_np.reshape(
+                                len(uniq_rp), pages_per_seq
+                            )[inv]
+                            if sg_3d is not None:
+                                dirty_sg = self._swa_group_pages.numpy()[
+                                    :, dirty_swa_np
+                                ].reshape(
+                                    sg_3d.shape[0], len(uniq_rp), pages_per_seq
+                                )
+                                sg_3d[:, dirty_dst_arr, :] = dirty_sg[:, inv, :]
+
+                    if patch_dst:
+                        p_dst_arr = np.asarray(patch_dst, dtype=np.intp)
+                        p_col_arr = np.asarray(patch_cols, dtype=np.intp)
+                        p_pg_arr = np.asarray(patch_vals, dtype=np.int32)
+                        page_indices_np[p_dst_arr, p_col_arr] = p_pg_arr
+                        if self._is_hybrid_swa:
+                            _, p_swa_np = _translate_full_pages_to_swa(
+                                torch.from_numpy(p_pg_arr), p_pg_arr
+                            )
+                            swa_2d[p_dst_arr, p_col_arr] = p_swa_np
+                            if sg_3d is not None:
+                                sg_3d[:, p_dst_arr, p_col_arr] = (
+                                    self._swa_group_pages.numpy()[:, p_swa_np]
+                                )
+
+                    page_indices_t = torch.from_numpy(
+                        page_indices_np.reshape(-1)
+                    )
+                    page_indices_dev = self._value_metadata_fast(
+                        name="page_indices",
+                        value=page_indices_t,
+                        device=device,
+                        own_cpu=True,
+                        skip_equal=True,
+                    )
+                    if self._is_hybrid_swa:
+                        swa_page_indices = self._value_metadata_fast(
+                            name="swa_page_indices",
+                            value=torch.from_numpy(swa_pages_np),
+                            device=device,
+                            own_cpu=True,
+                            skip_equal=True,
+                        )
+                        if sg_3d is not None:
+                            swa_group_page_indices = self._value_metadata_fast(
+                                name="swa_group_page_indices",
+                                value=torch.from_numpy(swa_group_pages_np),
+                                device=device,
+                                own_cpu=True,
+                                skip_equal=True,
+                            )
+                    mismatch_cache = {}
+                    shared_dist_cache = {}
+                    full_distribution = (
+                        _build_shared_dist(
+                            page_indices_np, mismatch_cache, shared_dist_cache
+                        )
+                        if want_shared_decode
+                        else None
+                    )
+                    self._cached_decode_page_tables = (
+                        cache_meta,
+                        req_pool_indices_raw.clone(),
+                        (
+                            page_indices_dev,
+                            swa_page_indices,
+                            swa_group_page_indices,
+                            page_indices_np,
+                            swa_pages_np,
+                            swa_group_pages_np,
+                            mismatch_cache,
+                            shared_dist_cache,
+                        ),
+                        cur_row_state,
+                    )
+                    return PallasForwardMetadata(
+                        kv_lens=kv_lens,
+                        cu_q_lens=cu_q_lens,
+                        cu_kv_lens=cu_kv_lens,
+                        page_indices=page_indices_dev,
+                        distribution=distribution,
+                        full_decode_distribution=full_distribution,
+                        active_num_tokens=active_num_tokens,
+                        swa_page_indices=swa_page_indices,
+                        swa_group_page_indices=swa_group_page_indices,
+                        dcp_kv_lens_global=dcp_kv_lens_global,
+                        dcp_cp_rank=dcp_cp_rank,
+                        decode_query_size=decode_query_size,
+                        segments=segments,
+                    )
 
         # Gather only the strided page-slot columns [bs, pages_per_seq] (one
         # slot per page), not the full [bs, max_ctx] row.
@@ -1947,6 +2233,8 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             skip_equal=skip_extend_equal,
         )
         if can_cache_decode_pages:
+            if cur_row_state is None:
+                cur_row_state = _snapshot_row_state()
             self._cached_decode_page_tables = (
                 cache_meta,
                 req_pool_indices_raw.clone(),
@@ -1960,6 +2248,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                     mismatch_cache,
                     shared_dist_cache,
                 ),
+                cur_row_state,
             )
         return PallasForwardMetadata(
             kv_lens=kv_lens,

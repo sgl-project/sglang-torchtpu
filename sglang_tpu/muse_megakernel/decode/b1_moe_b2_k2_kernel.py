@@ -329,6 +329,8 @@ def _build_rpad_scope_plan(
         max_num_seqs=max_num_seqs,
         smem_words=smem_words,
         extra_smem_words=extra_smem_words,
+        kv_pack_dense2=kv_pack_dense2,
+        kv_pack_bd4=kv_pack_bd4,
     )
     smem_words = q_plan["smem_words"]
     rg_grp = (

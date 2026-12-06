@@ -181,6 +181,7 @@ class ChunkRpaMetaTorch(NamedTuple):
     swa_group_page_indices: object
     distribution: object
     swa_group_pages: tuple[object, ...] | None = None
+    decode_pruned: bool = False
 
 
 def build_chunk_rpa_metas_torch(

@@ -697,18 +697,26 @@ def default_sparse_decode_config(
         ep_modern_unroll = (
             w4a8_eligible
             and (lhs_fp8_mode_eff in ("statx", "perrow"))
-            and (
-                ((ep == 8) and (batch_size >= 128))
-                or ((ep == 16) and (batch_size >= 256))
-            )
+            and (((ep == 8) and (batch_size >= 128)) or ((ep == 16) and (batch_size >= 256)))
         )
-        if ((not w4a8_eligible) or use_fp8_u2) and (not unroll_strips):
+        want_compact_unroll = (
+            (batch_size >= 256 and (not explicit_w9["unroll_strips"] or unroll_strips))
+            or (explicit_w9["unroll_strips"] and unroll_strips)
+        )
+        if want_compact_unroll:
+            # Silicon-proven across u221/pd221/u222/pd222 (+3%..+32.5%, -14 MiB IMEM):
+            # at B >= 256 (or explicit UNROLL_STRIPS=1), keep compact unroll_strips=True
+            # with strip_unroll_2x=False and nc1024_small_m=None across LHS_FP8=0 & W4A8,
+            # while honoring explicit UNROLL_STRIPS=0 cleanly.
+            if not explicit_w9["unroll_strips"]:
+                route_kw["unroll_strips"] = True
+        elif ((not w4a8_eligible) or use_fp8_u2) and (not unroll_strips):
             use_strip_u2 = True
-            if (batch_size >= 256) or (ep == 16) or ((ep == 8) and (batch_size >= 128)):
+            if (ep == 16) or ((ep == 8) and (batch_size >= 128)):
                 nc1024_small_m_def = True
         elif ep_modern_unroll:
-            # Keep unroll_strips=False by default on 30-pair K2 to avoid +74% (+148 MB) IMEM/I-cache
-            # thrash (#13273/#13278); still enable strip_unroll_2x=True + nc1024_small_m=True.
+            # Fallback strip_unroll_2x=True + nc1024_small_m=True at EP=8 B=128 statx/perrow
+            # (or when explicit UNROLL_STRIPS=0 is passed at B>=256 statx/perrow).
             use_strip_u2 = True
             nc1024_small_m_def = True
         elif not explicit_w9["unroll_strips"]:
@@ -1081,7 +1089,6 @@ def _fp4_gmm_chunked(
         b_off_s = k_offset // _KC
         if (
             hoist_x_m16
-            and (not k512_chain)
             and n_sub == 2
             and sub_nc == 512
             and m_rows in (8, 16)
@@ -1102,38 +1109,45 @@ def _fp4_gmm_chunked(
                 for si in range(2)
             ]
             for sb_id in range(n_sb):
-                c0 = sb_id * _KC
-                x = x_2d_ref[pl.ds(0, x_read_m_s), pl.ds(k_offset + c0, _KC)]
-                if x_read_m_s != m_rows:
-                    x = x[:m_rows, :]
-                x_sc = (
-                    lhs_sc_ref[
-                        pl.ds(0, read_m), pl.ds((b_off_s + (c0 // _KC)) * 128, 128)
-                    ]
-                    if apply_x_sc
-                    else None
-                )
-                if x_sc is not None and m_rows == 8:
-                    x_sc = x_sc[:8, :]
-                real_sb = c0 // scale_block
+                c_base = sb_id * eff_sb
+                blk_h: list[jax.Array | None] = [None, None]
+                for ci in range(chunks_per_sb):
+                    c0 = c_base + ci * _KC
+                    x = x_2d_ref[pl.ds(0, x_read_m_s), pl.ds(k_offset + c0, _KC)]
+                    if x_read_m_s != m_rows:
+                        x = x[:m_rows, :]
+                    x_sc = (
+                        lhs_sc_ref[
+                            pl.ds(0, read_m),
+                            pl.ds((b_off_s + (c0 // _KC)) * 128, 128),
+                        ]
+                        if apply_x_sc
+                        else None
+                    )
+                    if x_sc is not None and m_rows == 8:
+                        x_sc = x_sc[:8, :]
+                    for si in range(2):
+                        col_i = n0 + si * sub_nc
+                        wi = pltpu.bitcast(
+                            w_ref[
+                                pl.ds(c0 // _FP4_PACK, _KC // _FP4_PACK),
+                                pl.ds(col_i, sub_nc),
+                            ],
+                            jnp.float4_e2m1fn,
+                        ).astype(jnp.float8_e4m3fn)
+                        pi = jnp.dot(x, wi, preferred_element_type=jnp.float32)
+                        if apply_x_sc:
+                            pi = pi * x_sc[:, 0:1]
+                        blk_h[si] = pi if blk_h[si] is None else blk_h[si] + pi
+                real_sb = c_base // scale_block
                 for si in range(2):
                     col_i = n0 + si * sub_nc
-                    wi = pltpu.bitcast(
-                        w_ref[
-                            pl.ds(c0 // _FP4_PACK, _KC // _FP4_PACK),
-                            pl.ds(col_i, sub_nc),
-                        ],
-                        jnp.float4_e2m1fn,
-                    ).astype(jnp.float8_e4m3fn)
-                    pi = jnp.dot(x, wi, preferred_element_type=jnp.float32)
-                    if apply_x_sc:
-                        pi = pi * x_sc[:, 0:1]
                     svi = (
                         s_halves[si][real_sb : real_sb + 1, :]
                         if s_halves[si] is not None
                         else s_ref[pl.ds(real_sb, 1), pl.ds(col_i, sub_nc)]
                     ).astype(jnp.float32)
-                    sci = pi * svi
+                    sci = blk_h[si] * svi
                     accs_h[si] = sci if accs_h[si] is None else accs_h[si] + sci
             return jnp.concatenate(accs_h, axis=1)
         accs: list[jax.Array] = []

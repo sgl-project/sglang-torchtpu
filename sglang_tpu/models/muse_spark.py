@@ -311,14 +311,26 @@ def _as_1d_fp8_scale(scale: torch.Tensor) -> torch.Tensor:
     return _own_storage(scale.detach().reshape(-1).to(torch.float32).contiguous())
 
 
-def _quest_step_c_k_summary(pool, layer_id: int, *, is_swa: bool) -> Optional[torch.Tensor]:
+def _quest_step_c_k_summary(
+    pool,
+    layer_id: int,
+    *,
+    is_swa: bool,
+    kv_layer_idx: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
     """Return optional Quest ``k_summary`` buffer for Full layers when available."""
     if is_swa:
         return None
     from sglang_tpu import attention_pallas_rpa_base as _rpa_base
 
-    q_fn = getattr(_rpa_base, "_quest_k_summary_operand", None)
-    return q_fn(pool, layer_id) if q_fn is not None else None
+    q_fn = getattr(_rpa_base, "_fused_quest_k_summary_operand", None)
+    return q_fn(pool, layer_id, kv_layer_idx) if q_fn is not None else None
+
+
+def _kn_unarmed(reason: str) -> tuple[None, list]:
+    """Log why ``SGLANG_TPU_MUSE_DECODE_STEP_C_KN`` stays off and return the off state."""
+    logger.info("[STEP_C_KN] not armed: %s", reason)
+    return None, []
 
 
 def _quest_step_c_top_k() -> int:
@@ -4343,6 +4355,7 @@ class MuseSparkDecoderLayer(nn.Module):
             backend.token_to_kv_pool,
             next_layer_attn.attn.layer_id,
             is_swa=(sw is not None),
+            kv_layer_idx=kv_layer_idx,
         )
         q_top_k = _quest_step_c_top_k()
         if k_sum_write is not None and q_top_k >= 8:
@@ -5016,6 +5029,7 @@ class MuseSparkDecoderLayer(nn.Module):
                         backend.token_to_kv_pool,
                         next_layer_attn.attn.layer_id,
                         is_swa=(sw is not None),
+                        kv_layer_idx=kv_layer_idx,
                     )
                     q_top_k_c = _quest_step_c_top_k()
                     if k_sum_write_c is not None and q_top_k_c >= 8:
@@ -7053,6 +7067,7 @@ class MuseSparkTextModel(nn.Module):
             backend.token_to_kv_pool,
             l0_attn.attn.layer_id,
             is_swa=(sw is not None),
+            kv_layer_idx=kv_layer_idx,
         )
         pending_step_c_kv_writes.append(
             (
@@ -8301,9 +8316,9 @@ class MuseSparkTextModel(nn.Module):
                 and can_prune_exit
                 and layer_idx == self.end_layer - 1
                 and exit_last_index is not None
-                and exit_last_index.shape[0] <= 128
+                and exit_last_index.shape[0] <= 256
                 and stream.ndim == 2
-                and stream.shape[0] > 128
+                and stream.shape[0] > (128 if exit_last_index.shape[0] <= 128 else 256)
             ):
                 pruned_stream = self._maybe_forward_l61_pruned(
                     self.layers[layer_idx],
@@ -8561,8 +8576,7 @@ class MuseSparkTextModel(nn.Module):
         qkv_w = getattr(attn.qkv_proj, "weight", None)
         gate_w = getattr(attn.gate_proj, "weight", None)
         if (
-            attn.num_heads != 16
-            or attn.num_kv_heads != 2
+            (attn.num_heads, attn.num_kv_heads) not in ((16, 2), (8, 1))
             or attn.head_dim != 64
             or attn.attn.k_scale_float not in (None, 1.0)
             or attn.attn.v_scale_float not in (None, 1.0)
@@ -8600,9 +8614,10 @@ class MuseSparkTextModel(nn.Module):
 
         t_total = stream.shape[0]
         bs = exit_last_index.shape[0]
+        pad_bs = 128 if bs <= 128 else 256
         mlp_batches = getattr(layer.mlp, "_fused_decode_batches", ())
         bs_pad_mlp = next(
-            (b for b in (16, 32, 64, 128) if b >= bs and b in mlp_batches), None
+            (b for b in (16, 32, 64, 128, 256) if b >= bs and b in mlp_batches), None
         )
         if getattr(layer.mlp, "_fused_decode_op", None) is None or bs_pad_mlp is None:
             return None
@@ -8633,13 +8648,15 @@ class MuseSparkTextModel(nn.Module):
         ext_lens = forward_batch.extend_seq_lens
         active = ext_lens > 0
         eff_idx = torch.where(active, exit_last_index, 0).clamp(0, t_total - 1)
-        idx_128 = torch.nn.functional.pad(eff_idx.long(), (0, 128 - bs))
-        q_128 = q.index_select(0, idx_128).view(128, attn.num_heads, attn.head_dim)
+        idx_128 = torch.nn.functional.pad(eff_idx.long(), (0, pad_bs - bs))
+        q_128 = q.index_select(0, idx_128).view(pad_bs, attn.num_heads, attn.head_dim)
         k_128 = k_fp8.index_select(0, idx_128)
         v_128 = v_fp8.index_select(0, idx_128)
         q_packed, _, _ = _pack_qkv_heads(q_128, k_128, v_128, attn.num_kv_heads)
+        if attn.num_kv_heads == 1:
+            q_packed = torch.nn.functional.pad(q_packed, (0, attn.head_dim))
         q_packed = q_packed.reshape(
-            1, 128, attn.num_heads // 2, 2, attn.num_kv_heads * attn.head_dim
+            1, pad_bs, attn.num_heads // 2, 2, 128
         )
         kv_128 = kv_packed.index_select(0, idx_128)
         gate_128 = gate.index_select(0, idx_128)
@@ -8661,6 +8678,7 @@ class MuseSparkTextModel(nn.Module):
             swa_page_indices=md.swa_page_indices,
             swa_group_page_indices=md.swa_group_page_indices,
             distribution=dist_pruned,
+            decode_pruned=True,
         )
         out_128 = be.forward_prepared(
             q_packed, kv_128, attn.attn, forward_batch, chunk_meta=pruned_meta
@@ -8669,8 +8687,8 @@ class MuseSparkTextModel(nn.Module):
         gated = torch.sigmoid(gate_128) * attn_out
         attn_proj = attn._forward_o_proj(gated, forward_batch)
         valid_mask_128 = (
-            (torch.arange(128, device=attn_proj.device) < bs)
-            & torch.nn.functional.pad(active, (0, 128 - bs))
+            (torch.arange(pad_bs, device=attn_proj.device) < bs)
+            & torch.nn.functional.pad(active, (0, pad_bs - bs))
         ).unsqueeze(1)
         attn_proj = torch.where(valid_mask_128, attn_proj, 0)
         residual_128 = layer.post_attention_residual_gate(
@@ -10033,20 +10051,23 @@ class MuseSparkForConditionalGeneration(nn.Module):
     ) -> tuple[Optional[dict], list[tuple]]:
         """Stack contiguous K=N weight families zero-copy (freeing old buffers) and build prewarm configs."""
         kn_flag = getattr(tpu_envs, "SGLANG_TPU_MUSE_DECODE_STEP_C_KN", None)
-        if (
-            kn_flag is None
-            or not bool(kn_flag.get())
-            or not step_c_cfgs
-            or not (eff_b1_moe_b2_super and all_chip_sh_ready)
-            or self.model._capture_slots_by_layer
-        ):
+        if kn_flag is None or not bool(kn_flag.get()):
             return None, []
+        if not step_c_cfgs:
+            return _kn_unarmed("no Step (c) prewarm configs")
+        if not (eff_b1_moe_b2_super and all_chip_sh_ready):
+            return _kn_unarmed(
+                f"b1_moe_b2 superkernel={eff_b1_moe_b2_super}, "
+                f"chip-sharded ready={all_chip_sh_ready}"
+            )
+        if self.model._capture_slots_by_layer:
+            return _kn_unarmed("hidden-state capture layers are set")
         pk = getattr(self.model, "prefill_kernels", None)
         if pk is not None and (
             bool(getattr(pk, "eplb_calib_active", False))
             or getattr(pk, "eplb_controller", None) is not None
         ):
-            return None, []
+            return _kn_unarmed("online EPLB calibration/controller is active")
         use_l61 = (
             self.pp_group.is_last_rank
             and fuse_l61_pw is not None
@@ -10056,14 +10077,14 @@ class MuseSparkForConditionalGeneration(nn.Module):
         kn_end = self.end_layer - (2 if use_l61 else 1)
         kn_k = kn_end - kn_start
         if kn_k < 4:
-            return None, []
+            return _kn_unarmed(f"only {kn_k} layers in [start, end)")
         kn_layers = [self.model.layers[kn_start + i] for i in range(kn_k)]
         next_attns = [self.model.layers[kn_start + i + 1].self_attn for i in range(kn_k)]
         next_lns = [self.model.layers[kn_start + i + 1].input_layernorm for i in range(kn_k)]
 
         scalar_cfg = self.model._step_c_kn_scalar_cfg(kn_layers, next_lns, next_attns)
         if scalar_cfg is None:
-            return None, []
+            return _kn_unarmed("per-layer norm/attention scalars differ")
 
         swa_rope = ful_rope = sw_swa = rm_swa = rm_ful = None
         # Seed SWA/Full KV pool ordinals from layers[kn_start] (Layer 0 on PP=1) so
@@ -10087,14 +10108,14 @@ class MuseSparkForConditionalGeneration(nn.Module):
                 if sw_swa is None:
                     sw_swa, swa_rope, rm_swa = sw_val, hr, rm
                 elif (sw_val, hr, rm) != (sw_swa, swa_rope, rm_swa):
-                    return None, []
+                    return _kn_unarmed("SWA layers differ in window/rope/rpa mode")
                 meta_rows.append((0, swa_ord, 0, int(hr)))
                 swa_ord += 1
             else:
                 if rm_ful is None:
                     ful_rope, rm_ful = hr, rm
                 elif (hr, rm) != (ful_rope, rm_ful):
-                    return None, []
+                    return _kn_unarmed("Full layers differ in rope/rpa mode")
                 meta_rows.append((1, ful_ord, ful_ord, int(hr)))
                 ful_ord += 1
         if swa_rope is None:
@@ -10117,7 +10138,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
                 or str(m.__dict__.get("_fused_decode_replica_cost_mode", "tiles")) != cost_mode
                 or ("_w9_step_c_vecs_f32_chip" not in lyr._buffers)
             ):
-                return None, []
+                return _kn_unarmed("MoE router/replica/spec config or Step (c) vecs differ")
 
         def _stack_buf(
             stack_name: str,
@@ -10200,17 +10221,41 @@ class MuseSparkForConditionalGeneration(nn.Module):
                     )
 
             if use_bounce:
-                # Zero-peak-HBM host bounce (#13409/#13410): copy each layer's weight to CPU
+                # Zero-peak-HBM host bounce (#13409/#13410/#13576): copy each layer's weight to CPU
                 # and free its device storage before uploading the contiguous offset-0 stack.
-                # Stagger across up to 4 waves on multi-rank hosts to cap host RAM peak.
+                # Stagger 1 rank/host (n_waves=8 on 8-rank hosts -> <=30 GiB TP=8 / <=15 GiB TP=16)
+                # using the pure-CPU gloo group so TPU SparseCore collectives are never invoked.
+                # Freed host pages go back to the OS before the barrier: the allocator otherwise
+                # keeps each finished rank's staging buffer and 8 ranks/host hit the cgroup limit.
+                import gc
+
+                from sglang_tpu.host_heap_trim import trim_host_heap
+
                 dist_on = (
                     torch.distributed.is_available()
                     and torch.distributed.is_initialized()
                 )
                 my_rank = torch.distributed.get_rank() if dist_on else 0
                 world_sz = torch.distributed.get_world_size() if dist_on else 1
-                n_waves = 4 if world_sz >= 8 else (2 if world_sz >= 4 else 1)
+                cpu_pg = None
+                if dist_on:
+                    try:
+                        from sglang.srt.distributed.parallel_state import (
+                            get_world_group,
+                        )
+
+                        cpu_pg = getattr(get_world_group(), "cpu_group", None)
+                    except Exception:
+                        cpu_pg = None
+                    if cpu_pg is None and torch.distributed.get_backend() == "gloo":
+                        cpu_pg = torch.distributed.group.WORLD
+                n_waves = (
+                    (8 if world_sz >= 8 else (4 if world_sz >= 4 else 1))
+                    if cpu_pg is not None
+                    else 1
+                )
                 stacked: Optional[torch.Tensor] = None
+                trim_host_heap(f"{stack_attr} host bounce start")
                 for wave in range(n_waves):
                     if not dist_on or (my_rank % n_waves) == wave:
                         host_buf = torch.empty(
@@ -10226,11 +10271,13 @@ class MuseSparkForConditionalGeneration(nn.Module):
                         if dev.type == "tpu":
                             torch.accelerator.synchronize()
                         stacked = host_buf.to(dev)
-                        del host_buf
                         if dev.type == "tpu":
                             torch.accelerator.synchronize()
-                    if dist_on and n_waves > 1:
-                        torch.distributed.barrier()
+                        del host_buf
+                        gc.collect()
+                        trim_host_heap(f"{stack_attr} host bounce")
+                    if cpu_pg is not None and n_waves > 1:
+                        torch.distributed.barrier(group=cpu_pg)
                 assert stacked is not None
                 self.model.register_buffer(stack_attr, stacked, persistent=False)
                 return stacked
@@ -10257,31 +10304,22 @@ class MuseSparkForConditionalGeneration(nn.Module):
         wo_items = [(l.self_attn, "_o_proj_w8k", resolve_kn_weight(l.self_attn, "_o_proj_w8k"), False) for l in kn_layers]
         wpre_items = [(l.mlp, "_w8_wpre_pair_w8k", resolve_kn_weight(l.mlp, "_w8_wpre_pair_w8k"), False) for l in kn_layers]
         wrtr_items = [(l.mlp, "_w7_wrouter_km", resolve_kn_weight(l.mlp, "_w7_wrouter_km"), False) for l in kn_layers]
-        has_shadow = has_kn_weight(mlp0, "_decode_fp4_w1")
-        w1_items = [
-            (l.mlp, "_decode_fp4_w1", resolve_kn_weight(l.mlp, "_decode_fp4_w1"), False)
-            if has_shadow
-            else (l.mlp.experts, "w13_weight", resolve_kn_weight(l.mlp.experts, "w13_weight"), True)
-            for l in kn_layers
-        ]
-        s1_items = [
-            (l.mlp, "_decode_fp4_s1", resolve_kn_weight(l.mlp, "_decode_fp4_s1"), False)
-            if has_shadow
-            else (l.mlp.experts, "w13_weight_scale", resolve_kn_weight(l.mlp.experts, "w13_weight_scale"), True)
-            for l in kn_layers
-        ]
-        w2_items = [
-            (l.mlp, "_decode_fp4_w2", resolve_kn_weight(l.mlp, "_decode_fp4_w2"), False)
-            if has_shadow
-            else (l.mlp.experts, "w2_weight", resolve_kn_weight(l.mlp.experts, "w2_weight"), True)
-            for l in kn_layers
-        ]
-        s2_items = [
-            (l.mlp, "_decode_fp4_s2", resolve_kn_weight(l.mlp, "_decode_fp4_s2"), False)
-            if has_shadow
-            else (l.mlp.experts, "w2_weight_scale", resolve_kn_weight(l.mlp.experts, "w2_weight_scale"), True)
-            for l in kn_layers
-        ]
+        # Per layer, like the B=1 decode path: FP8-checkpoint layers carry an NVFP4 shadow,
+        # native-FP4 layers decode from the expert weights themselves.
+        has_shadow = [has_kn_weight(l.mlp, "_decode_fp4_w1") for l in kn_layers]
+
+        def _expert_items(shadow_key: str, expert_key: str) -> list:
+            return [
+                (l.mlp, shadow_key, resolve_kn_weight(l.mlp, shadow_key), False)
+                if sh
+                else (l.mlp.experts, expert_key, resolve_kn_weight(l.mlp.experts, expert_key), True)
+                for l, sh in zip(kn_layers, has_shadow)
+            ]
+
+        w1_items = _expert_items("_decode_fp4_w1", "w13_weight")
+        s1_items = _expert_items("_decode_fp4_s1", "w13_weight_scale")
+        w2_items = _expert_items("_decode_fp4_w2", "w2_weight")
+        s2_items = _expert_items("_decode_fp4_s2", "w2_weight_scale")
         wpost_items = [(l.mlp, "_w9_wpost_pair_w8k", resolve_kn_weight(l.mlp, "_w9_wpost_pair_w8k"), False) for l in kn_layers]
         wqkv_items = [(na, "_w7_wqkv_w8k", resolve_kn_weight(na, "_w7_wqkv_w8k"), False) for na in next_attns]
         wgate_items = [(na, "_w7_wgate_w8k", resolve_kn_weight(na, "_w7_wgate_w8k"), False) for na in next_attns]
@@ -10310,11 +10348,18 @@ class MuseSparkForConditionalGeneration(nn.Module):
             *([spec_items] if has_spec else []),
         ]
         for grp in required_groups:
-            if any(t is None for _, _, t, _ in grp):
-                return None, []
+            missing = [i for i, (_, _, t, _) in enumerate(grp) if t is None]
+            if missing:
+                return _kn_unarmed(
+                    f"weight {grp[missing[0]][1]} is missing on layer {kn_start + missing[0]}"
+                )
             t0 = grp[0][2]
-            if any(t.shape != t0.shape or t.dtype != t0.dtype for _, _, t, _ in grp):
-                return None, []
+            for i, (_, key, t, _) in enumerate(grp):
+                if t.shape != t0.shape or t.dtype != t0.dtype:
+                    return _kn_unarmed(
+                        f"weight {key} on layer {kn_start + i} is {tuple(t.shape)} {t.dtype}, "
+                        f"layer {kn_start} {grp[0][1]} is {tuple(t0.shape)} {t0.dtype}"
+                    )
 
         w1_stack = _stack_buf("w1_stack", w1_items, sync_after=True)
         w2_stack = _stack_buf("w2_stack", w2_items, sync_after=True)
@@ -10422,6 +10467,14 @@ class MuseSparkForConditionalGeneration(nn.Module):
             scalar_cfg=scalar_cfg,
             k_scale=float(getattr(na0, "k_scale_float", None) or 1.0),
             v_scale=float(getattr(na0, "v_scale_float", None) or 1.0),
+        )
+        logger.info(
+            "[STEP_C_KN] armed: K=%d layers=[%d..%d] shadow_fp4_layers=%d prewarm_cfgs=%d",
+            kn_k,
+            kn_start,
+            kn_end - 1,
+            sum(has_shadow),
+            len(kn_pw_cfgs),
         )
         return kn_state, kn_pw_cfgs
 

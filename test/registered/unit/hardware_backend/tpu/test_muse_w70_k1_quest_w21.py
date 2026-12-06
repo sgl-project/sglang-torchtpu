@@ -265,6 +265,19 @@ class MuseW70K1QuestW21Test(unittest.TestCase):
             envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K.override(0),
             envs.SGLANG_TPU_RPA_V3_PREFILL_TOPK_QUEST.override(True),
         ):
+            from sglang_tpu import kv_pool as kv_pool_mod
+
+            class _FakePoolMeta:
+                def __init__(self, label):
+                    self.allocation_label = label
+
+            self.assertTrue(kv_pool_mod._quest_k_summary_enabled_for_pool(_FakePoolMeta("Full")))
+            self.assertFalse(kv_pool_mod._quest_k_summary_enabled_for_pool(_FakePoolMeta("SWA")))
+            self.assertFalse(kv_pool_mod._quest_k_summary_enabled_for_pool(_FakePoolMeta("Unified")))
+            with envs.SGLANG_TPU_MUSE_DECODE_QUEST_NSUB.override(1):
+                self.assertEqual(kv_pool_mod._effective_quest_k_summary_n_sub(), 4)
+            with envs.SGLANG_TPU_MUSE_DECODE_QUEST_NSUB.override(8):
+                self.assertEqual(kv_pool_mod._effective_quest_k_summary_n_sub(), 8)
             self.assertTrue(base_mod._quest_k_summary_enabled())
             self.assertEqual(
                 base_mod._quest_k_summary_operand(dummy_pool, 3),
@@ -741,6 +754,132 @@ class MuseW70K1QuestW21Test(unittest.TestCase):
                     imem_kb = int(comp.memory_analysis().generated_code_size_in_bytes) / 1024.0
                     print(f"[IMEM] {label} {kname}: {imem_kb:.1f} KB", flush=True)
                     self.assertLessEqual(imem_kb, 3266.0)
+        jax.clear_caches()
+
+    def test_w22_wr_lim_sb_needle_parity(self):
+        """Needle inside bkv==wr_lim_sb (pre-tail AND tail) + g_i>0 transition has cos>=0.999."""
+        from sglang_tpu.attention.pallas import ragged_paged_attention_v3 as rpa_v3_mod
+
+        interp = pltpu.InterpretParams(
+            detect_races=True, uninitialized_memory="nan"
+        )
+        opts_base = frozenset({
+            "stationary_q_m0_ring_fuse",
+            "skip_empty_cdma",
+            "prefix_fast",
+            "staged_qo",
+            "gqa8",
+            "fp8_qk",
+            "bf16_pop",
+            "sub8_l",
+            "mk128",
+            "la2",
+            "unroll_up",
+            "bkv_full_unroll",
+            "sb_od",
+        })
+        bkv_sz = 1024
+        pps = 16
+        cases = (
+            # (label, sq_h, bd4, n_sub, q_len, kv_len, tl, needle_sub, gk)
+            ("tp16_bd4_n4_wr_lim_pre_tail", 1, True, 4, 256, 5120, 512, 33, 8),
+            ("tp8_d2_n4_wr_lim_in_tail_2bq", 2, False, 4, 512, 5376, 512, 34, 8),
+            ("tp8_d2_n1_wr_lim_pre_tail", 2, False, 1, 256, 5376, 512, 32, 8),
+            ("tp16_bd4_g1_first_active", 1, True, 4, 512, 1792, 512, 4, 8),
+        )
+        for label, sq_h, bd4, n_sub, q_len, kv_len, tl, needle_sub, gk in cases:
+            with self.subTest(case=label):
+                rng = np.random.default_rng(700 + needle_sub + sq_h)
+                k_needle = np.full((128, 64 * sq_h), 0.1, dtype=np.float32)
+                for kh in range(sq_h):
+                    k_needle[:, kh * 64 : kh * 64 + 16] = 6.0
+                v_needle = np.full((128, 64 * sq_h), -0.5, dtype=np.float32)
+                for kh in range(sq_h):
+                    v_needle[:, kh * 64 + 32 : kh * 64 + 48] = 3.5 + 0.25 * kh
+
+                # Place noise on non-needle subs so needle dominates softmax.
+                k_blocks = {(0, needle_sub): k_needle}
+                v_blocks = {(0, needle_sub): v_needle}
+                seqs = [(q_len, kv_len), (256, 2048)]
+                (
+                    q_t,
+                    kv_t,
+                    kvc,
+                    ksum,
+                    kl,
+                    pg,
+                    cq,
+                    ckv,
+                    dist,
+                    q_tot,
+                ) = _seed_exact_prefix_via_rpa(
+                    rpa_v3_mod,
+                    sq_h,
+                    bd4,
+                    seqs,
+                    n_sub=n_sub,
+                    pps=pps,
+                    seed=720 + needle_sub + sq_h,
+                    k_blocks_per_seq=k_blocks,
+                    v_blocks_per_seq=v_blocks,
+                )
+                q_arr = np.asarray(_to_f32(q_t)).copy()
+                for qh in range(8 * sq_h):
+                    q_arr[:q_len, qh * 64 : qh * 64 + 16] = 4.0
+                q_t = jnp.asarray(q_arr, jnp.bfloat16)
+
+                opts = opts_base | ({"tp16_sq", "w9"} if sq_h == 1 else set())
+
+                def _eval(ptk_slices: int, quest_en: bool, glob_k: int):
+                    return rpa_v3_mod.ragged_paged_attention(
+                        jnp.array(q_t, copy=True),
+                        jnp.array(kv_t, copy=True),
+                        None,
+                        jnp.array(kvc, copy=True),
+                        kl,
+                        pg,
+                        cq,
+                        ckv,
+                        dist,
+                        None,
+                        None,
+                        sm_scale=0.125,
+                        m_block_sizes=(256, bkv_sz, 256, 512),
+                        _prefill_opts=opts,
+                        _fused_out_pack=sq_h,
+                        _prepared_inputs=True,
+                        _skip_decode=True,
+                        _a3_out_layout=True,
+                        _kv_pack_dense2=not bd4,
+                        _kv_pack_bd4=bd4,
+                        _interpret=interp,
+                        _prefill_topk_slices=ptk_slices,
+                        _prefill_topk_qstride=16,
+                        _prefill_topk_in_kernel=bool(ptk_slices > 0),
+                        _prefill_topk_gqa_batch=8,
+                        _prefill_topk_k_pair=16 if bd4 else 32,
+                        _prefill_topk_k1_bq=256,
+                        _prefill_topk_sink_slices=2 if ptk_slices > 0 else 0,
+                        _prefill_topk_tail_local=tl if ptk_slices > 0 else 0,
+                        _prefill_topk_kpool=4,
+                        _prefill_topk_global_k=glob_k,
+                        _prefill_topk_quest=quest_en,
+                        k_summary=(
+                            jnp.array(ksum, copy=True) if quest_en else None
+                        ),
+                    )[0][:q_len]
+
+                jax.clear_caches()
+                out_dense = _to_f32(_eval(ptk_slices=0, quest_en=False, glob_k=0))
+                out_quest = _to_f32(_eval(ptk_slices=4, quest_en=True, glob_k=gk))
+                cos = float(np.sum(out_dense * out_quest)) / float(
+                    np.linalg.norm(out_dense) * np.linalg.norm(out_quest) + 1e-12
+                )
+                self.assertGreaterEqual(
+                    cos,
+                    0.999,
+                    f"{label}: wr_lim_sb needle cosine={cos:.6f} < 0.999",
+                )
         jax.clear_caches()
 
 

@@ -2804,10 +2804,15 @@ def _run_rpad_vmem_core(
         chunk_seqs = 1 if max_n_seqs_q <= 1 else max(1, min(max_n_seqs_q, 128 // q_sub_rows))
         n_q_chunks = 1 if max_n_seqs_q <= 1 else cdiv(max_n_seqs_q, chunk_seqs)
         row_acc = jnp.full((1, q_buf_items), jnp.float32(-1e9), dtype=jnp.float32)
+        contig_kmm = kv_pack_bd4 and (not use_quest_sub)
         k_flat_n = (
-            jnp.concatenate(
-                [quest_kmm_vmem_ref[slot, :, si, :] for si in range(n_sub_q)],
-                axis=0,
+            (
+                quest_kmm_vmem_ref[slot].reshape(q_buf_pg * n_sub_q, 256)
+                if contig_kmm
+                else jnp.concatenate(
+                    [quest_kmm_vmem_ref[slot, :, si, :] for si in range(n_sub_q)],
+                    axis=0,
+                )
             )
             if n_sub_q > 1
             else None
@@ -2842,6 +2847,10 @@ def _run_rpad_vmem_core(
                 sc_flat = jnp.matmul(q_pn, k_flat_n.T, preferred_element_type=jnp.float32)
                 if use_quest_sub:
                     sc = sc_flat
+                elif contig_kmm:
+                    sc = jnp.max(
+                        sc_flat.reshape(sc_flat.shape[0], q_buf_pg, n_sub_q), axis=2
+                    )
                 else:
                     sc = jnp.max(
                         sc_flat.reshape(sc_flat.shape[0], n_sub_q, q_buf_pg), axis=1
@@ -2971,15 +2980,19 @@ def _run_rpad_vmem_core(
 
         n_bis = 12 if two_pass else 10
         lo_fin, hi_fin = lax.fori_loop(0, n_bis, _bis, (lo0, hi0))
-        if two_pass and (quest_words_vmem_ref.shape[0] >= 128):
-            # Pack both strict (> hi_fin) and tie ([lo_fin, hi_fin]) masks into a single
-            # (128, 128) transposed VMEM table (cols 0..7 = strict, cols 8..15 = tie) so
-            # extraction reads dynamic rows with 0 VMEM rolls and 0 VMEM->SALU RAW stalls.
-            strict_acc = _quest_pack_mask_stride32(mid_sc > hi_fin)
-            tie_acc = _quest_pack_mask_stride32((mid_sc >= lo_fin) & (mid_sc <= hi_fin))
-            both_t = jnp.concatenate([strict_acc, tie_acc], axis=0).T  # (128, 16)
-            _quest_words_t_ref()[:, :] = jnp.pad(both_t, ((0, 0), (0, 112)))
-            return True
+        if quest_words_vmem_ref.shape[0] >= 128:
+            if two_pass:
+                # Pack both strict (> hi_fin) and tie ([lo_fin, hi_fin]) masks into a single
+                # (128, 128) transposed VMEM table (cols 0..7 = strict, cols 8..15 = tie) so
+                # extraction reads dynamic rows with 0 VMEM rolls and 0 VMEM->SALU RAW stalls.
+                strict_acc = _quest_pack_mask_stride32(mid_sc > hi_fin)
+                tie_acc = _quest_pack_mask_stride32((mid_sc >= lo_fin) & (mid_sc <= hi_fin))
+                both_t = jnp.concatenate([strict_acc, tie_acc], axis=0).T  # (128, 16)
+                _quest_words_t_ref()[:, :] = jnp.pad(both_t, ((0, 0), (0, 112)))
+                return True
+            strict_acc = _quest_pack_mask_stride32(mid_sc >= lo_fin)
+            _quest_words_t_ref()[:, :] = jnp.pad(strict_acc.T, ((0, 0), (0, 120)))
+            return "single_t"
         if two_pass:
             _quest_pack_mask_to_words(mid_sc > hi_fin)
             return (mid_sc >= lo_fin) & (mid_sc <= hi_fin)
@@ -3110,13 +3123,14 @@ def _run_rpad_vmem_core(
                 )
 
         if target_k > 0:
-            if tie_mask is True:
+            if (tie_mask is True) or (isinstance(tie_mask, str) and tie_mask == "single_t"):
                 _scan_t_pass(sublane_idx)
-                pos_slot = quest_smem_base + out_smem_off + top_k_items - 1
+                if tie_mask is True:
+                    pos_slot = quest_smem_base + out_smem_off + top_k_items - 1
 
-                @pl.when(written_cnt_smem_ref[pos_slot] < (n_sink_items + target_k))
-                def _run_tie_pass():
-                    _scan_t_pass(8 + sublane_idx)
+                    @pl.when(written_cnt_smem_ref[pos_slot] < (n_sink_items + target_k))
+                    def _run_tie_pass():
+                        _scan_t_pass(8 + sublane_idx)
             else:
                 _scan_packed_words()
                 if tie_mask is not None:
@@ -3834,6 +3848,7 @@ def _run_rpad_vmem_core(
         *,
         use_page_reduce: bool = True,
         pre_scaled_q: bool = False,
+        cast_bf16: bool = False,
     ):
         s_max = jnp.maximum(s_e, s_o)
         use_f128 = cfg.fold_128 and (half_w >= 128) and (half_w % 128 == 0)
@@ -3851,8 +3866,12 @@ def _run_rpad_vmem_core(
                 else jnp.exp2((m_prev - m_new) * eff_sc)
             )
             if use_fcol:
-                p_e, l_e = _exp2_fold_col(s_e, m_new, eff_sc, pre_scaled_q=pre_scaled_q)
-                p_o, l_o = _exp2_fold_col(s_o, m_new, eff_sc, pre_scaled_q=pre_scaled_q)
+                p_e, l_e = _exp2_fold_col(
+                    s_e, m_new, eff_sc, pre_scaled_q=pre_scaled_q, cast_bf16=cast_bf16
+                )
+                p_o, l_o = _exp2_fold_col(
+                    s_o, m_new, eff_sc, pre_scaled_q=pre_scaled_q, cast_bf16=cast_bf16
+                )
                 l_add = l_e + l_o
             else:
                 m_1 = m_new[:, :1]
@@ -3919,7 +3938,11 @@ def _run_rpad_vmem_core(
     def _bd4_pv_reduce(p_e, p_o, v_pair, *, n_seq: int = 1, p_bf16: bool = False):
         if n_seq == 1:
             p_bd = jnp.concatenate([p_e, p_o], axis=0)
-            p_dot = p_bd.astype(jnp.bfloat16) if p_bf16 else p_bd
+            p_dot = (
+                p_bd.astype(jnp.bfloat16)
+                if (p_bf16 and p_bd.dtype != jnp.bfloat16)
+                else p_bd
+            )
             o_bd = jnp.matmul(p_dot, v_pair, preferred_element_type=jnp.float32)
             return o_bd[:8] + _roll_lanes_fast(
                 o_bd[8:], 64, interpret_mode=interpret_mode
@@ -3928,7 +3951,11 @@ def _run_rpad_vmem_core(
         p_bd = jnp.concatenate(
             [p_e.reshape(n_seq, 8, half_w), p_o.reshape(n_seq, 8, half_w)], axis=1
         ).reshape(n_seq * 16, half_w)
-        p_dot = p_bd.astype(jnp.bfloat16) if p_bf16 else p_bd
+        p_dot = (
+            p_bd.astype(jnp.bfloat16)
+            if (p_bf16 and p_bd.dtype != jnp.bfloat16)
+            else p_bd
+        )
         o_bd = jnp.matmul(p_dot, v_pair, preferred_element_type=jnp.float32).reshape(
             n_seq, 2, 8, 128
         )
@@ -3997,7 +4024,8 @@ def _run_rpad_vmem_core(
             s_o = jnp.where(valid_pad, s_o, _MASK_LOGIT)
         sc_val = exp2_scale if eff_sc is None else eff_sc
         m_new, alpha, p_e, p_o, l_add = _bd4_softmax_reduce(
-            s_e, s_o, m_prev, sc_val, eff_hw, q_out_rows, use_page_reduce=use_page_reduce
+            s_e, s_o, m_prev, sc_val, eff_hw, q_out_rows,
+            use_page_reduce=use_page_reduce, cast_bf16=cfg.pv_bf16,
         )
         v_pair = _load_bkv_bd4_kv(
             bkv_vmem_ref,
@@ -4418,7 +4446,8 @@ def _run_rpad_vmem_core(
                     s_e = jnp.where(c_e < rel_end, s_e, _MASK_LOGIT)
                     s_o = jnp.where(c_o < rel_end, s_o, _MASK_LOGIT)
                 m, alpha_tok, p_e, p_o, l_add_mq = _bd4_softmax_reduce(
-                    s_e, s_o, m_tok, exp2_scale, half_w, q_out_head_rows, use_page_reduce=False
+                    s_e, s_o, m_tok, exp2_scale, half_w, q_out_head_rows,
+                    use_page_reduce=False, cast_bf16=cfg.pv_bf16,
                 )
                 l_sum = p_sum_tok * alpha_tok + l_add_mq
                 v_pair = _bkv_fp8_chunk(slot, 0, w_tot, kind="v")
@@ -5607,16 +5636,17 @@ def _run_rpad_vmem_core(
                         )
 
                 if target_k > 0:
-                    if tie_m is True:
+                    if (tie_m is True) or (isinstance(tie_m, str) and tie_m == "single_t"):
                         _scan_rg_t_pass(0)
-                        need_tie = jnp.bool_(False)
-                        for _, active_q, _, _, out_off in sub_meta:
-                            ps = quest_smem_base + out_off + top_k_items - 1
-                            need_tie = need_tie | (active_q & (written_cnt_smem_ref[ps] < (n_sink_items + target_k)))
+                        if tie_m is True:
+                            need_tie = jnp.bool_(False)
+                            for _, active_q, _, _, out_off in sub_meta:
+                                ps = quest_smem_base + out_off + top_k_items - 1
+                                need_tie = need_tie | (active_q & (written_cnt_smem_ref[ps] < (n_sink_items + target_k)))
 
-                        @pl.when(need_tie)
-                        def _run_rg_tie():
-                            _scan_rg_t_pass(8)
+                            @pl.when(need_tie)
+                            def _run_rg_tie():
+                                _scan_rg_t_pass(8)
                     else:
                         _scan_rg_words()
                         if tie_m is not None:
@@ -5989,7 +6019,7 @@ def _run_rpad_vmem_core(
                     m_new_g, alpha_g, pe_flat, po_flat, l_add_g = _bd4_softmax_reduce(
                         jnp.concatenate(se_list, axis=0), jnp.concatenate(so_list, axis=0),
                         m_prev_g, exp2_scale, half_w, grp_sz * q_grp_out_rows, use_page_reduce=True,
-                        pre_scaled_q=_rg_qsc,
+                        pre_scaled_q=_rg_qsc, cast_bf16=cfg.pv_bf16,
                     )
                     v0_g, v1_g = _load_bkv_bd4_pair_parts(
                         bkv_vmem_ref, sl, 0, grp_sz * blk_tok, kind="v", page_size=page_size, interpret_mode=interpret_mode
@@ -5999,7 +6029,7 @@ def _run_rpad_vmem_core(
                     o_e_list, o_o_list = [], []
                     for sub in range(grp_sz):
                         p_bd_s = jnp.concatenate([pe_flat[sub * 8 : (sub + 1) * 8], po_flat[sub * 8 : (sub + 1) * 8]], axis=0)
-                        if cfg.pv_bf16:
+                        if cfg.pv_bf16 and p_bd_s.dtype != jnp.bfloat16:
                             p_bd_s = p_bd_s.astype(jnp.bfloat16)
                         o_bd_s = jnp.matmul(p_bd_s, jnp.concatenate([v0_g[sub], v1_g[sub]], axis=0), preferred_element_type=jnp.float32)
                         o_e_list.append(o_bd_s[:8])
@@ -6023,15 +6053,23 @@ def _run_rpad_vmem_core(
                     m_new_g, alpha_g, pe_flat, po_flat, l_add_g = _bd4_softmax_reduce(
                         jnp.concatenate(se_list, axis=0), jnp.concatenate(so_list, axis=0),
                         m_prev_g, exp2_scale, half_w, grp_sz * q_grp_out_rows, use_page_reduce=True,
-                        pre_scaled_q=_rg_qsc,
+                        pre_scaled_q=_rg_qsc, cast_bf16=cfg.pv_bf16,
                     )
                     v_e_g, v_o_g = _load_bkv_fp8_split(
                         bkv_vmem_ref, sl, 0, grp_sz * blk_tok, kind="v", page_size=page_size, interpret_mode=interpret_mode
                     )
                     v_e_g = v_e_g.reshape(grp_sz, half_w, 128)
                     v_o_g = v_o_g.reshape(grp_sz, half_w, 128)
-                    pe_dot = pe_flat.astype(jnp.bfloat16) if cfg.pv_bf16 else pe_flat
-                    po_dot = po_flat.astype(jnp.bfloat16) if cfg.pv_bf16 else po_flat
+                    pe_dot = (
+                        pe_flat.astype(jnp.bfloat16)
+                        if (cfg.pv_bf16 and pe_flat.dtype != jnp.bfloat16)
+                        else pe_flat
+                    )
+                    po_dot = (
+                        po_flat.astype(jnp.bfloat16)
+                        if (cfg.pv_bf16 and po_flat.dtype != jnp.bfloat16)
+                        else po_flat
+                    )
                     pv_g = jnp.concatenate(
                         [
                             jnp.matmul(pe_dot[sub * q_grp_out_rows : (sub + 1) * q_grp_out_rows], v_e_g[sub], preferred_element_type=jnp.float32)
@@ -7995,7 +8033,7 @@ def _run_rpad_vmem_core(
                                         page_size=page_size,
                                     )
                                     _san_grp_pg(sl, pg_base_sl + p_i, lo_p, hi_p)
-                            elif fast_u32_san or fast_bd4_san:
+                            elif (fast_u32_san and not kv_pack_dense2) or fast_bd4_san:
                                 for p_i in range(w_pg):
                                     lo_p = rf_seq if p_i == 0 else jnp.int32(0)
                                     hi_p = jnp.clip(re - p_i * page_size, 0, page_size)
@@ -8110,6 +8148,7 @@ def _run_rpad_vmem_core(
                             half_w,
                             grp_sz * q_out_rows,
                             use_page_reduce=True,
+                            cast_bf16=cfg.pv_bf16,
                         )
                         o_e_list, o_o_list = [], []
                         for sub in range(grp_sz):
@@ -8126,7 +8165,7 @@ def _run_rpad_vmem_core(
                                 [pe_flat[sub * 8 : (sub + 1) * 8], po_flat[sub * 8 : (sub + 1) * 8]],
                                 axis=0,
                             )
-                            if cfg.pv_bf16:
+                            if cfg.pv_bf16 and p_bd_s.dtype != jnp.bfloat16:
                                 p_bd_s = p_bd_s.astype(jnp.bfloat16)
                             o_bd_s = jnp.matmul(
                                 p_bd_s,
@@ -8206,9 +8245,18 @@ def _run_rpad_vmem_core(
                             half_w,
                             grp_sz * q_out_rows,
                             use_page_reduce=True,
+                            cast_bf16=cfg.pv_bf16,
                         )
-                        pe_dot = pe_flat.astype(jnp.bfloat16) if cfg.pv_bf16 else pe_flat
-                        po_dot = po_flat.astype(jnp.bfloat16) if cfg.pv_bf16 else po_flat
+                        pe_dot = (
+                            pe_flat.astype(jnp.bfloat16)
+                            if (cfg.pv_bf16 and pe_flat.dtype != jnp.bfloat16)
+                            else pe_flat
+                        )
+                        po_dot = (
+                            po_flat.astype(jnp.bfloat16)
+                            if (cfg.pv_bf16 and po_flat.dtype != jnp.bfloat16)
+                            else po_flat
+                        )
                         pv_list = []
                         for sub in range(grp_sz):
                             v_e_s, v_o_s = _load_bkv_fp8_split(
@@ -8266,7 +8314,9 @@ def _run_rpad_vmem_core(
                         ),
                     )
                     if cfg.fold_col:
-                        px_flat, l_flat = _exp2_fold_col(s_flat, m_flat, exp2_scale)
+                        px_flat, l_flat = _exp2_fold_col(
+                            s_flat, m_flat, exp2_scale, cast_bf16=cfg.pv_bf16
+                        )
                     elif cfg.fold_128:
                         px_flat = jnp.exp2((s_flat - m_flat[:, :1]) * exp2_scale)
                         l_flat = _fold128_op(px_flat, jnp.add)
@@ -8276,7 +8326,11 @@ def _run_rpad_vmem_core(
                         l_flat = jnp.sum(
                             px_flat.reshape(grp_sz * q_rows, w_tok // 128, 128), axis=1
                         )
-                    px_dot = px_flat.astype(jnp.bfloat16) if cfg.pv_bf16 else px_flat
+                    px_dot = (
+                        px_flat.astype(jnp.bfloat16)
+                        if (cfg.pv_bf16 and px_flat.dtype != jnp.bfloat16)
+                        else px_flat
+                    )
                     v_all = _bkv_fp8_chunk(sl, 0, grp_sz * w_tok, kind="v")
                     pv_g = jnp.concatenate(
                         [
@@ -9099,7 +9153,7 @@ def run_decode_fast_rpa(
             # serialized k_summary DMA stall), while _run_rpad_vmem_core supports 1 slot when
             # fused megakernels (K2/K=60) pass a single-slot quest_kmm_vmem_ref.
             n_kmm_slots = 1 if sh_grp > 0 else 2
-            q_words_rows = 128 if use_quest_sub_cfg else 8
+            q_words_rows = 128
             scratch_shapes.extend(
                 [
                     pltpu.VMEM((n_kmm_slots, quest_buf_pg, k_sum_in.shape[1], 256), k_sum_in.dtype),

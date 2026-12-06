@@ -1817,7 +1817,6 @@ def pallas_fused_b1_b2_wpool_quant(
         if (
             ag_axis_name is not None
             and emit_fp8_gmm
-            and use_static_fp8
             and row_range is None
             and half_idx is None
         )
@@ -1900,63 +1899,34 @@ def pallas_fused_b1_b2_wpool_quant(
         b2_vecs_ref,
         *tail_refs,
     ):
-        if emit_fp8_gmm and not use_static_fp8:
-            (
-                x_moe_fp8_out_ref,
-                x_moe_sc_out_ref,
-                stream_mid_hbm_ref,
-                ids_out_ref,
-                ws_out_ref,
-                stream_buf_ref,
-                r_scratch_ref,
-                u_scratch_ref,
-                dma_sems,
-            ) = tail_refs
-            x_moe_i8_out_ref = None
-        elif use_static_fp8:
-            if use_in_kernel_ag:
-                (
-                    x_moe_fp8_out_ref,
-                    stream_mid_hbm_ref,
-                    ids_out_ref,
-                    ws_out_ref,
-                    stream_buf_ref,
-                    r_scratch_ref,
-                    u_scratch_ref,
-                    dma_sems,
-                    x_ag_buf_ref,
-                    x_ag_dma_sems,
-                    ag_inter_s_sems,
-                    ag_inter_r_sems,
-                    ag_d2d_s_sems,
-                    ag_d2d_r_sems,
-                ) = tail_refs
-            else:
-                (
-                    x_moe_fp8_out_ref,
-                    stream_mid_hbm_ref,
-                    ids_out_ref,
-                    ws_out_ref,
-                    stream_buf_ref,
-                    r_scratch_ref,
-                    u_scratch_ref,
-                    dma_sems,
-                ) = tail_refs
-                x_ag_buf_ref = x_ag_dma_sems = None
-                ag_inter_s_sems = ag_inter_r_sems = ag_d2d_s_sems = ag_d2d_r_sems = None
-            x_moe_sc_out_ref = x_moe_i8_out_ref = None
+        x_moe_fp8_out_ref = x_moe_sc_out_ref = x_moe_i8_out_ref = None
+        x_ag_buf_ref = x_ag_dma_sems = None
+        ag_inter_s_sems = ag_inter_r_sems = ag_d2d_s_sems = ag_d2d_r_sems = None
+        _t_idx = 0
+        if emit_fp8_gmm:
+            x_moe_fp8_out_ref = tail_refs[_t_idx]
+            _t_idx += 1
+            if not use_static_fp8:
+                x_moe_sc_out_ref = tail_refs[_t_idx]
+                _t_idx += 1
         else:
+            x_moe_i8_out_ref = tail_refs[_t_idx]
+            _t_idx += 1
+        stream_mid_hbm_ref, ids_out_ref, ws_out_ref = tail_refs[_t_idx : _t_idx + 3]
+        _t_idx += 3
+        stream_buf_ref, r_scratch_ref, u_scratch_ref, dma_sems = tail_refs[
+            _t_idx : _t_idx + 4
+        ]
+        _t_idx += 4
+        if use_in_kernel_ag:
             (
-                x_moe_i8_out_ref,
-                stream_mid_hbm_ref,
-                ids_out_ref,
-                ws_out_ref,
-                stream_buf_ref,
-                r_scratch_ref,
-                u_scratch_ref,
-                dma_sems,
-            ) = tail_refs
-            x_moe_fp8_out_ref = x_moe_sc_out_ref = None
+                x_ag_buf_ref,
+                x_ag_dma_sems,
+                ag_inter_s_sems,
+                ag_inter_r_sems,
+                ag_d2d_s_sems,
+                ag_d2d_r_sems,
+            ) = tail_refs[_t_idx : _t_idx + 6]
         step = pl.program_id(0)
         in_row0 = (step + m_offset) * bm
         smid_out_row0 = in_row0 if (full_stream_mid or stream_mid_prev is not None) else step * bm
@@ -2270,6 +2240,35 @@ def pallas_fused_b1_b2_wpool_quant(
             jnp.sum(sq_pe_128, axis=1, keepdims=True) * jnp.float32(inv_he)
             + jnp.float32(rms_eps)
         )
+        inv_fp8 = None
+        if not use_static_fp8 and not use_hbm_out and not use_2d_out:
+            amax_128 = jnp.zeros((bm, LANE), dtype=jnp.float32)
+            for ns in range(he_dim // ep_sub_n):
+                nc0, nc1 = ns * ep_sub_n, (ns + 1) * ep_sub_n
+                u_f32 = u_scratch_ref[:, nc0:nc1].astype(jnp.float32)
+                x_norm_bf16 = (u_f32 * inv_rms_pe * b2_vecs_ref[1:2, nc0:nc1]).astype(
+                    jnp.bfloat16
+                )
+                u_scratch_ref[:, nc0:nc1] = x_norm_bf16
+                amax_128 = jnp.maximum(
+                    amax_128,
+                    vpu_tree_max_128(jnp.abs(x_norm_bf16.astype(jnp.float32))),
+                )
+
+            row_amax = jnp.max(amax_128, axis=1, keepdims=True)
+            if emit_fp8_gmm:
+                row_sc_f32 = jnp.where(
+                    row_amax == 0,
+                    jnp.zeros_like(row_amax),
+                    row_amax * jnp.float32(1.0 / 448.0),
+                )
+                inv_fp8 = jnp.where(
+                    row_amax == 0,
+                    jnp.zeros_like(row_amax),
+                    jnp.float32(448.0) / jnp.maximum(row_amax, jnp.float32(1e-30)),
+                ).astype(jnp.bfloat16)
+                x_moe_sc_out_ref[:, :] = jnp.broadcast_to(row_sc_f32, (bm, LANE))
+
         if use_in_kernel_ag:
             x_slot = step % 2
             other_x_slot = 1 - x_slot
@@ -2303,21 +2302,35 @@ def pallas_fused_b1_b2_wpool_quant(
             # Zero-spill 8-row x 512-col quantization into 3D-compatible [4096, 128] fp8 staging
             # (4 VREGs f32 compute + 8 VREGs fp8 concat = 12 <= 32 VREGs -> 0 VMEM spills).
             for m0 in range(0, bm, 8):
-                inv_m = inv_rms_pe[m0 : m0 + 8, :]
-                q_parts = [
-                    jnp.clip(
-                        u_scratch_ref[
-                            m0 : m0 + 8, kh * 512 : (kh + 1) * 512
-                        ].astype(jnp.float32)
-                        * inv_m
-                        * b2_vecs_ref[1:2, kh * 512 : (kh + 1) * 512],
-                        -448.0,
-                        448.0,
-                    )
-                    .astype(jnp.float8_e4m3fn)
-                    .reshape(8, 4, LANE)
-                    for kh in range(he_dim // 512)
-                ]
+                if use_static_fp8:
+                    inv_m = inv_rms_pe[m0 : m0 + 8, :]
+                    q_parts = [
+                        jnp.clip(
+                            u_scratch_ref[
+                                m0 : m0 + 8, kh * 512 : (kh + 1) * 512
+                            ].astype(jnp.float32)
+                            * inv_m
+                            * b2_vecs_ref[1:2, kh * 512 : (kh + 1) * 512],
+                            -448.0,
+                            448.0,
+                        )
+                        .astype(jnp.float8_e4m3fn)
+                        .reshape(8, 4, LANE)
+                        for kh in range(he_dim // 512)
+                    ]
+                else:
+                    inv_m = inv_fp8[m0 : m0 + 8, :]
+                    q_parts = [
+                        jnp.clip(
+                            u_scratch_ref[m0 : m0 + 8, kh * 512 : (kh + 1) * 512]
+                            * inv_m,
+                            -448.0,
+                            448.0,
+                        )
+                        .astype(jnp.float8_e4m3fn)
+                        .reshape(8, 4, LANE)
+                        for kh in range(he_dim // 512)
+                    ]
                 q_blk = jnp.concatenate(q_parts, axis=1)
                 x_ag_buf_ref[
                     x_slot, 0, pl.ds(m0 * k_grp, 8 * k_grp), :
@@ -2459,32 +2472,7 @@ def pallas_fused_b1_b2_wpool_quant(
                     else jnp.concatenate(q_parts, axis=1)
                 )
         else:
-            amax_128 = jnp.zeros((bm, LANE), dtype=jnp.float32)
-            for ns in range(he_dim // ep_sub_n):
-                nc0, nc1 = ns * ep_sub_n, (ns + 1) * ep_sub_n
-                u_f32 = u_scratch_ref[:, nc0:nc1].astype(jnp.float32)
-                x_norm_bf16 = (u_f32 * inv_rms_pe * b2_vecs_ref[1:2, nc0:nc1]).astype(
-                    jnp.bfloat16
-                )
-                u_scratch_ref[:, nc0:nc1] = x_norm_bf16
-                amax_128 = jnp.maximum(
-                    amax_128,
-                    vpu_tree_max_128(jnp.abs(x_norm_bf16.astype(jnp.float32))),
-                )
-
-            row_amax = jnp.max(amax_128, axis=1, keepdims=True)
             if emit_fp8_gmm:
-                row_sc_f32 = jnp.where(
-                    row_amax == 0,
-                    jnp.zeros_like(row_amax),
-                    row_amax * jnp.float32(1.0 / 448.0),
-                )
-                inv_fp8 = jnp.where(
-                    row_amax == 0,
-                    jnp.zeros_like(row_amax),
-                    jnp.float32(448.0) / jnp.maximum(row_amax, jnp.float32(1e-30)),
-                ).astype(jnp.bfloat16)
-                x_moe_sc_out_ref[:, :] = jnp.broadcast_to(row_sc_f32, (bm, LANE))
                 if use_dbl_stream:
                     for k_c in range(he_dim // LANE):
                         x_moe_fp8_out_ref[:, k_c, :] = jnp.clip(
@@ -2620,7 +2608,10 @@ def pallas_fused_b1_b2_wpool_quant(
         else:
             out_shape_b12 = (
                 jax.ShapeDtypeStruct(
-                    (out_rows, he_dim // LANE, LANE), jnp.float8_e4m3fn
+                    (ag_ep_size, out_rows * k_grp, LANE)
+                    if use_in_kernel_ag
+                    else (out_rows, he_dim // LANE, LANE),
+                    jnp.float8_e4m3fn,
                 ),
                 jax.ShapeDtypeStruct((out_rows, LANE), jnp.float32),
                 jax.ShapeDtypeStruct((smid_rows, h_dim), jnp.float32),
@@ -2628,7 +2619,11 @@ def pallas_fused_b1_b2_wpool_quant(
                 jax.ShapeDtypeStruct((out_rows, LANE), jnp.bfloat16),
             )
             out_specs_b12 = [
-                pl.BlockSpec((bm, he_dim // LANE, LANE), lambda i: (i, 0, 0)),
+                (
+                    pl.BlockSpec(memory_space=pltpu.HBM)
+                    if use_in_kernel_ag
+                    else pl.BlockSpec((bm, he_dim // LANE, LANE), lambda i: (i, 0, 0))
+                ),
                 pl.BlockSpec((bm, LANE), lambda i: (i, 0)),
                 pl.BlockSpec(memory_space=pltpu.HBM),
                 pl.BlockSpec((bm, LANE), lambda i: (i, 0)),
@@ -2725,6 +2720,8 @@ def pallas_fused_b1_b2_wpool_quant(
             sc_out = None
         else:
             x_moe_fp8, x_moe_sc_pad, stream_mid, ids_pad_out, ws_pad_out = res_b12
+            if use_in_kernel_ag:
+                x_moe_fp8 = x_moe_fp8.reshape(ag_ep_size * out_rows, k_grp, LANE)
             sc_out = x_moe_sc_pad[:, 0]
         local_topk_ids_u8 = ids_pad_out[:, :topk].astype(ids_dtype)
         local_topk_weights = ws_pad_out[:, :topk]

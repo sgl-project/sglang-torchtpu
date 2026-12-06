@@ -2116,6 +2116,8 @@ def b1_moe_b2_rpad_replicated_b16_jax(
             pages_per_seq=pages_per_seq,
             max_num_seqs=max_num_seqs,
             smem_words=smem_words,
+            kv_pack_dense2=kv_pack_dense2,
+            kv_pack_bd4=kv_pack_bd4,
         )
         has_quest = q_plan["has_quest"]
         quest_smem_base = q_plan["quest_smem_base"]

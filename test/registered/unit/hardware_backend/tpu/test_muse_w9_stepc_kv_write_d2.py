@@ -15040,3 +15040,439 @@ def test_wave61_w76_zero_hbm_root_stack_host_bounce_and_chip_pair_moe():
         dense2=True, bd4=False, dist_len=3, has_rope=True, allow_large_b=False,
     )
     assert "muse_w9_b1_moe_b2_rpad_b32_tp8_" in hlo_sc_8_b32
+
+
+def test_wave62_w77_cpu_group_8wave_bounce_questsub_and_kn_unroll():
+    """Verify w77: #13576 8-wave pure-CPU gloo barrier in _stack_buf, #13485 §2 questsub<K>
+    in _resolve_quest_rpad_plan, and K=60 nc1024+unroll_strips + TP=8 B=256 scoped_b3_wpre AOT."""
+    from types import SimpleNamespace
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    import torch
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, PartitionSpec as P
+
+    from sglang_tpu.attention.pallas.rpa_v3_decode_fast import parse_decode_fast_config
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.models import muse_spark as ms_mod
+    from sglang_tpu.models.muse_spark import (
+        MuseSparkDecoderLayer,
+        MuseSparkForConditionalGeneration,
+        MuseSparkTextModel,
+    )
+    from sglang_tpu.muse_megakernel.decode import (
+        b1_moe_b2_k2_kernel as mkk2,
+        b1_moe_b2_kernel as mkb,
+        b1_moe_b2_kn_kernel as mkkn,
+    )
+
+    # 1. Verify #13485 §2 _resolve_quest_rpad_plan allocates 4x SMEM & VMEM for questsub<K>
+    #    on packed D2/BD4 n_sub=4, falls back cleanly on 512B or 960 KiB SMEM cap.
+    cfg_qsub = parse_decode_fast_config(
+        "tp16,w8,noadapt,hoistkv,shared64,shq1024,shsub2048,questsub16,batch4",
+        pages_per_seq=512,
+        sliding_window=None,
+    )
+    assert cfg_qsub.quest_top_k == 16 and cfg_qsub.quest_subpage is True
+    ks4 = jax.ShapeDtypeStruct((512, 4, 256), jnp.float8_e4m3fn)
+    p_bd4 = mkb._resolve_quest_rpad_plan(
+        ks4, rpa_cfg=cfg_qsub, sliding_window=None, pages_per_seq=512,
+        max_num_seqs=64, smem_words=200, kv_pack_bd4=True,
+    )
+    sh_grp = cfg_qsub.shared_group_size or (16 if cfg_qsub.loop_kind == "shared16" else 0)
+    base_q_smem = 16 if sh_grp > 0 else 64 * 16
+    assert p_bd4["has_quest"] is True
+    assert p_bd4["smem_words"] == 200 + base_q_smem * 4
+    assert p_bd4["quest_vmem_shapes"][1].shape == (8, 512 * 4)
+    assert p_bd4["quest_vmem_shapes"][2].shape == (128, 128)
+    # 512B (neither bd4 nor d2) falls back to 1x page-level Quest cleanly.
+    p_512b = mkb._resolve_quest_rpad_plan(
+        ks4, rpa_cfg=cfg_qsub, sliding_window=None, pages_per_seq=512,
+        max_num_seqs=64, smem_words=200, kv_pack_dense2=False, kv_pack_bd4=False,
+    )
+    assert p_512b["has_quest"] is True
+    assert p_512b["smem_words"] == 200 + base_q_smem
+    assert p_512b["quest_vmem_shapes"][1].shape == (8, 512)
+    assert p_512b["quest_vmem_shapes"][2].shape == (8, 128)
+    # 960 KiB SMEM overflow on 4x falls back cleanly to 1x when 1x fits.
+    p_cap = mkb._resolve_quest_rpad_plan(
+        ks4, rpa_cfg=cfg_qsub, sliding_window=None, pages_per_seq=512,
+        max_num_seqs=64, smem_words=240 * 1024 - 64 * 512 - base_q_smem - 4, kv_pack_bd4=True,
+    )
+    assert p_cap["has_quest"] is True
+    assert p_cap["quest_vmem_shapes"][1].shape == (8, 512)
+    assert p_cap["quest_vmem_shapes"][2].shape == (8, 128)
+
+    # 2. Verify #13576 host_bounce uses n_waves=8 + pure-CPU cpu_group barrier (never TPU group=None!)
+    #    and falls back to n_waves=1 (0 barriers) when cpu_group is unavailable.
+    H_m, o_in_m, pre_m, post_m, qkv_m = 64, 16, 32, 32, 48
+    fp4_dt = torch.float4_e2m1fn_x2
+
+    def _mk_mini_model():
+        def _mk_lyr(lid: int):
+            lyr = object.__new__(MuseSparkDecoderLayer)
+            torch.nn.Module.__init__(lyr)
+            o_proj = object.__new__(ms_mod.RowParallelLinear)
+            torch.nn.Module.__init__(o_proj)
+            o_proj.__dict__.update(tp_size=8, reduce_results=True, bias=None, use_dp_attention_reduce=False, use_decode_attn_tp=False)
+            sa = torch.nn.Module()
+            sa.o_proj = o_proj
+            sa.rotary_emb = None
+            sa.decode_attn_gate_fuse = True
+            sa.decode_qkv_epilogue = True
+            sa.norm_eps = 1e-5
+            sa.query_scale = 1.0
+            sa.q_size = 32
+            sa.kv_size = 8
+            sa.attn = SimpleNamespace(layer_id=lid, sliding_window_size=(None if lid % 4 == 2 else 2047), scaling=0.125, k_scale_float=1.0, v_scale_float=1.0)
+            sa.register_buffer("_o_proj_w8k", torch.full((o_in_m, H_m), lid + 1, dtype=torch.int8), persistent=False)
+            sa.register_buffer("_w7_wqkv_w8k", torch.full((H_m, qkv_m), lid + 2, dtype=torch.int8), persistent=False)
+            sa.register_buffer("_w7_sqkv", torch.full((qkv_m,), 0.02, dtype=torch.float32), persistent=False)
+            sa.register_buffer("_w7_wgate_w8k", torch.full((H_m, o_in_m), lid + 3, dtype=torch.int8), persistent=False)
+            sa.register_buffer("_w7_sgate", torch.full((o_in_m,), 0.02, dtype=torch.float32), persistent=False)
+            sa.register_buffer("_o_proj_scale", torch.full((H_m,), 0.02, dtype=torch.float32), persistent=False)
+            ex = torch.nn.Module()
+            w1_p = torch.empty((2, 8, 16), dtype=fp4_dt)
+            w1_p.copy_(torch.full((2, 8, 16), (lid + 11) % 127, dtype=torch.uint8).view(fp4_dt))
+            w2_p = torch.empty((2, 8, 8), dtype=fp4_dt)
+            w2_p.copy_(torch.full((2, 8, 8), (lid + 21) % 127, dtype=torch.uint8).view(fp4_dt))
+            ex.register_parameter("w13_weight", torch.nn.Parameter(w1_p, requires_grad=False))
+            ex.register_parameter("w13_weight_scale", torch.nn.Parameter(torch.full((2, 2, 16), float(lid + 1), dtype=torch.bfloat16), requires_grad=False))
+            ex.register_parameter("w2_weight", torch.nn.Parameter(w2_p, requires_grad=False))
+            ex.register_parameter("w2_weight_scale", torch.nn.Parameter(torch.full((2, 2, 8), float(lid + 2), dtype=torch.bfloat16), requires_grad=False))
+            mlp = torch.nn.Module()
+            mlp.experts = ex
+            mlp.router_multiplier = 1.0
+            mlp.pre_expert_norm = SimpleNamespace(eps=1e-5, scale_input=False, gain=lambda: torch.ones((H_m // 2,), dtype=torch.float32))
+            mlp._fused_decode_mode = "sparse"
+            mlp._fused_decode_op = "mock"
+            mlp._fused_decode_rank = torch.zeros((1,), dtype=torch.int32)
+            mlp._fused_decode_batches = (16, 64)
+            mlp._fused_decode_num_replicas = 0
+            mlp._fused_decode_has_spec_slot = False
+            mlp._fused_decode_replica_cost_mode = "tiles"
+            mlp._fused_decode_block = 512
+            mlp._free_params_for_batch = lambda _b: None
+            mlp._bias_2d = lambda: torch.zeros((1, 256), dtype=torch.float32)
+            mlp._norm_2d = lambda: torch.ones((1, H_m // 2), dtype=torch.float32)
+            mlp.register_buffer("_w8_wpre_pair_w8k", torch.full((H_m, pre_m), lid + 4, dtype=torch.int8), persistent=False)
+            mlp.register_buffer("_w8_spre_pair", torch.full((pre_m,), 0.02, dtype=torch.float32), persistent=False)
+            mlp.register_buffer("_w7_wrouter_km", torch.full((H_m, 256), float(lid + 1), dtype=torch.bfloat16), persistent=False)
+            mlp.register_buffer("_w9_wpost_pair_w8k", torch.full((H_m // 2, post_m), lid + 5, dtype=torch.int8), persistent=False)
+            mlp.register_buffer("_w9_spost_pair", torch.full((post_m,), 0.02, dtype=torch.float32), persistent=False)
+            lyr.self_attn = sa
+            lyr.mlp = mlp
+            lyr.input_layernorm = SimpleNamespace(eps=1e-5, scale_input=False, gain=lambda: torch.ones((H_m,), dtype=torch.float32))
+            lyr.post_attention_layernorm = SimpleNamespace(eps=1e-8)
+            lyr.post_attention_residual_gate = SimpleNamespace(alpha=torch.ones((H_m,), dtype=torch.float32), beta=torch.ones((H_m,), dtype=torch.float32))
+            lyr.pre_feedforward_layernorm = SimpleNamespace(eps=1e-5, scale_input=False, gain=lambda: torch.ones((H_m,), dtype=torch.float32))
+            lyr.post_feedforward_layernorm = SimpleNamespace(eps=1e-8, scale_input=True, gain=lambda: torch.ones((H_m,), dtype=torch.float32))
+            lyr.post_feedforward_residual_gate = SimpleNamespace(alpha=torch.ones((H_m,), dtype=torch.float32), beta=torch.ones((H_m,), dtype=torch.float32))
+            lyr.register_buffer("_w9_step_c_vecs_f32_chip", torch.ones((1, 512), dtype=torch.float32), persistent=False)
+            return lyr
+
+        m = object.__new__(MuseSparkTextModel)
+        torch.nn.Module.__init__(m)
+        m.layers = torch.nn.ModuleList([_mk_lyr(i) for i in range(6)])
+        m.start_layer, m.end_layer = 0, 6
+        m.norm = SimpleNamespace(eps=1e-6, scale_input=True, gain=lambda: torch.ones((H_m,), dtype=torch.float32))
+        m.pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+        m._capture_slots_by_layer = {}
+        g = object.__new__(MuseSparkForConditionalGeneration)
+        torch.nn.Module.__init__(g)
+        g.model = m
+        g.pp_group = m.pp_group
+        return g
+
+    fake_cpu_pg = object()
+    bar_groups: list[object] = []
+    gen_8w = _mk_mini_model()
+    with (
+        mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_DECODE_STEP_C_KN, "get", return_value=True),
+        mock.patch.object(torch.distributed, "is_available", return_value=True),
+        mock.patch.object(torch.distributed, "is_initialized", return_value=True),
+        mock.patch.object(torch.distributed, "get_rank", return_value=3),
+        mock.patch.object(torch.distributed, "get_world_size", return_value=8),
+        mock.patch.object(torch.distributed, "barrier", side_effect=lambda group=None: bar_groups.append(group)),
+        mock.patch(
+            "sglang.srt.distributed.parallel_state.get_world_group",
+            return_value=SimpleNamespace(cpu_group=fake_cpu_pg),
+        ),
+    ):
+        st_8w, _ = gen_8w._prepare_step_c_kn_state(
+            warm_tp=8, rpa_m_raw="tp8,d2",
+            step_c_cfgs=((False, True, "tp8,d2", False, False),),
+            eff_b1_moe_b2_super=True, all_chip_sh_ready=True,
+            fuse_l61_pw=SimpleNamespace(get=lambda: False),
+            quest_pw_ok=False, q_top_k_pw=0, _force_host_bounce=True,
+        )
+    assert st_8w is not None
+    # 10 required stacks x 8 waves = 80 pure-CPU barriers (NEVER group=None!)
+    assert len(bar_groups) == 80 and all(g is fake_cpu_pg for g in bar_groups)
+
+    # Without cpu_group (non-gloo backend), falls back to n_waves=1 (0 TPU barriers!).
+    bar_none: list[object] = []
+    gen_1w = _mk_mini_model()
+    with (
+        mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_DECODE_STEP_C_KN, "get", return_value=True),
+        mock.patch.object(torch.distributed, "is_available", return_value=True),
+        mock.patch.object(torch.distributed, "is_initialized", return_value=True),
+        mock.patch.object(torch.distributed, "get_rank", return_value=0),
+        mock.patch.object(torch.distributed, "get_world_size", return_value=8),
+        mock.patch.object(torch.distributed, "get_backend", return_value="tpu"),
+        mock.patch.object(torch.distributed, "barrier", side_effect=lambda group=None: bar_none.append(group)),
+        mock.patch("sglang.srt.distributed.parallel_state.get_world_group", side_effect=RuntimeError("no pg")),
+    ):
+        st_1w, _ = gen_1w._prepare_step_c_kn_state(
+            warm_tp=8, rpa_m_raw="tp8,d2",
+            step_c_cfgs=((False, True, "tp8,d2", False, False),),
+            eff_b1_moe_b2_super=True, all_chip_sh_ready=True,
+            fuse_l61_pw=SimpleNamespace(get=lambda: False),
+            quest_pw_ok=False, q_top_k_pw=0, _force_host_bounce=True,
+        )
+    assert st_1w is not None and bar_none == []
+
+    # 3. Verify TPU7x AOT (<63 MiB VMEM, <7.8 MB IMEM) for K=60 questsub16 (TP=8 D2 & TP=16 BD4)
+    #    and K=60 TP=8 B=256 D2 scoped_b3_wpre + unroll_strips=True!
+    tpu_221 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
+    mesh8 = Mesh(np.array(sorted(tpu_221, key=lambda d: (d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    tpu_222 = topologies.get_topology_desc("tpu7x:2x2x2", platform="tpu").devices
+    mesh16 = Mesh(np.array(sorted(tpu_222, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    for tp, B, d2, bd4, rm_f, with_ks in (
+        (8, 256, True, False, "tp8,w8,noadapt,hoistkv,g4k,foldcol,batch4", False),
+        (16, 64, False, True, "tp16,w8,noadapt,hoistkv,shared64,shq1024,shsub2048,questsub16,batch4", True),
+    ):
+        mesh = mesh8 if tp == 8 else mesh16
+        K, r_pair = 60, B // (tp // 2)
+        o_in, qkv_c, gate_c, e_loc = 8192 // tp, (1280 if tp == 8 else 640), 8192 // tp, 256 // tp
+        v_cols = ((sum(w for _, _, w in mkk2.step_c_vecs_f32_layout(pre_cols=2048, post_cols=4096, qkv_cols=qkv_c, gate_cols=gate_c)) + 127) // 128) * 128
+        phys = 256 if d2 else 128
+        s = lambda sh, dt: jax.ShapeDtypeStruct(sh, dt)
+        rm_s = f"tp{tp},w8,noadapt,hoistkv,g4k,foldcol,batch4"
+        pps_f = 512 if with_ks else 16
+        n_fpg = 512 if with_ks else 64
+        base_args = (
+            s((1,), jnp.int32), s((r_pair, 8192), jnp.float32), s((B, o_in), jnp.bfloat16), s((K, 4), jnp.int32),
+            s((B,), jnp.int32), s((B * 8,), jnp.int32), s((B * pps_f,), jnp.int32),
+            s((B + 1,), jnp.int32), s((B + 1,), jnp.int32), s((3,), jnp.int32), s((4 if with_ks else 3,), jnp.int32),
+            s((K, o_in, 8192), jnp.float8_e4m3fn), s((K, 8192, 2048), jnp.float8_e4m3fn), s((K, 8192, 256), jnp.bfloat16),
+            s((K, e_loc, 512, 8192), jnp.uint32), s((K, e_loc, 8, 8192), jnp.bfloat16),
+            s((K, e_loc, 512, 4096), jnp.uint32), s((K, e_loc, 8, 4096), jnp.bfloat16),
+            s((K, 4096, 4096), jnp.float8_e4m3fn), s((K, 8192, qkv_c), jnp.float8_e4m3fn), s((K, 8192, gate_c), jnp.float8_e4m3fn),
+            s((K, 2, v_cols), jnp.float32), s((45, 64, phys, 1, 4, 128), jnp.float8_e4m3fn), s((15, n_fpg, phys, 1, 4, 128), jnp.float8_e4m3fn),
+            s((B, 2, 128), jnp.float32),
+        )
+        args = base_args + ((s((15, 512, 4, 256), jnp.float8_e4m3fn),) if with_ks else ())
+        sm = jax.jit(jax.shard_map(
+            lambda *a, _tp=tp, _d2=d2, _bd4=bd4, _rms=rm_s, _rmf=rm_f, _B=B, _wks=with_ks: mkkn.b1_moe_b2_rpad_kn_chip_sharded_jax(
+                *a[:24], cos_sin_step=a[24], k_summary_full=(a[25] if _wks else None), world_size=_tp,
+                swa_has_rope=True, ful_has_rope=False,
+                rpa_mode_str_swa=_rms, rpa_mode_str_ful=_rmf,
+                kv_pack_dense2=_d2, kv_pack_bd4=_bd4, allow_large_b=(_B >= 256),
+            ),
+            mesh=mesh, in_specs=(P(),) * len(args), out_specs=(P(), P(), P()), check_vma=False,
+        ))
+        c = sm.trace(*args).lower(lowering_platforms=("tpu",)).compile()
+        imem_kb = c.memory_analysis().generated_code_size_in_bytes / 1024.0
+        assert imem_kb < 8000.0, f"Unexpected K=60 IMEM {imem_kb:.1f} KB"
+
+
+def test_wave63_w77_layer_major_root_operands_and_quest_root():
+    """LayerMajor fused kernels get only the root (never kv_buffer[l]); Quest root updates match per-layer."""
+    from types import SimpleNamespace
+    from unittest import mock
+
+    import jax.numpy as jnp
+    import torch
+    from jax.experimental.pallas import tpu as pltpu
+
+    from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+    from sglang_tpu.attention_pallas_rpa_base import _fused_kv_operands, _fused_quest_k_summary_operand
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.kv_pool import TpuBlockMajorMHATokenToKVPool, TpuLayerMajorMHATokenToKVPool
+    from sglang_tpu.muse_megakernel.decode import b1_moe_ops
+    from sglang_tpu.muse_megakernel.decode.quest_k_summary_kernel import (
+        update_quest_k_summary_multi_layer_jax,
+    )
+
+    # 1. Fused operands: block-major (L*NB, 1, ...) alias of the root + traced page offset l*NB,
+    #    so ``page * 1 + offset`` addresses layer l and every mutation lands on one tensor.
+    with mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K, "get", return_value=48):
+        pool = TpuLayerMajorMHATokenToKVPool(
+            size=16, page_size=8, dtype=torch.bfloat16, head_num=2, head_dim=128,
+            layer_num=3, device="cpu", enable_memory_saver=False,
+        )
+        nb = pool.num_blocks
+        root_ptr = pool.kv_layer_flat.untyped_storage().data_ptr()
+        for lid in range(3):
+            kv, off = pool.get_fused_kv_operands(lid)
+            assert kv is pool.kv_fused_bundle
+            assert kv.shape == (3 * nb, 1, *pool.kv_layer_flat.shape[1:])
+            assert kv.storage_offset() == 0 and kv.untyped_storage().data_ptr() == root_ptr
+            assert int(off) == lid * nb
+            flat_rows = kv.reshape(-1, *kv.shape[2:])
+            assert flat_rows[1 * 1 + int(off)].data_ptr() == pool.kv_buffer[lid][1].data_ptr()
+            assert pool.get_fused_quest_k_summary(lid) is pool.quest_k_summary_flat
+        # The fused operand is the allocated base and the compiled-graph state (donatable);
+        # Raiden gets a non-view 5D alias of the same storage.
+        assert pool.kv_fused_bundle._base is None
+        assert pool.get_state()[0] is pool.kv_fused_bundle
+        (pb,) = pool.page_buffers()
+        assert not pb._is_view() and pb.shape == pool.kv_layer_flat.shape
+        assert pb.untyped_storage().data_ptr() == root_ptr
+        pb[nb + 1, 0, 0, 0, 0] = 2.5
+        assert float(pool.kv_buffer[1][1, 0, 0, 0, 0]) == 2.5
+        pool.set_state(pool.get_state())
+        assert pool.get_fused_kv_operands(2)[0].untyped_storage().data_ptr() == root_ptr
+        assert pool.page_buffers()[0] is pb
+
+        # 2. Quest operand follows the KV addressing: root with a layer index, per-layer otherwise.
+        swa_pool = object.__new__(SWAKVPool)
+        swa_pool.layers_mapping = {0: (0, True), 1: (1, False)}
+        swa_pool.swa_kv_pool = pool
+        swa_pool.full_kv_pool = pool
+        kv1, off1 = _fused_kv_operands(swa_pool, 1)
+        assert kv1 is pool.kv_fused_bundle and int(off1) == nb
+        assert _fused_quest_k_summary_operand(swa_pool, 1, off1) is pool.quest_k_summary_flat
+        assert _fused_quest_k_summary_operand(swa_pool, 0, off1) is None
+        assert _fused_quest_k_summary_operand(swa_pool, 1, None) is pool.quest_k_summary[1]
+    assert TpuBlockMajorMHATokenToKVPool.get_fused_quest_k_summary(SimpleNamespace(), 0) is None
+
+    # 3. Root Quest update == per-layer update (bit-exact, interpret mode, n_sub=4).
+    n_l, n_pg, n_sub, t_tok, pps, pg_sz = 3, 20, 4, 8, 2, 16
+    rng = np.random.default_rng(0)
+
+    def _fp8(shape):
+        return jnp.asarray(rng.normal(size=shape).astype(np.float32)).astype(jnp.float8_e4m3fn)
+
+    kv_new = tuple(_fp8((t_tok, 1, 4, 128)) for _ in range(n_l))
+    per_layer = tuple(_fp8((n_pg, n_sub, 256)) for _ in range(n_l))
+    meta = (
+        jnp.asarray([5, 17, 32, 1, 9, 16, 30, 2], jnp.int32),
+        jnp.asarray(rng.permutation(n_pg)[: t_tok * pps], jnp.int32),
+        jnp.arange(t_tok + 1, dtype=jnp.int32),
+        jnp.arange(t_tok + 1, dtype=jnp.int32) * (pps * pg_sz),
+        jnp.asarray([t_tok, t_tok, t_tok], jnp.int32),
+    )
+    ip = pltpu.InterpretParams()
+    ref = update_quest_k_summary_multi_layer_jax(kv_new, per_layer, *meta, page_size=pg_sz, interpret=ip)
+    (got,) = update_quest_k_summary_multi_layer_jax(
+        kv_new, (jnp.concatenate(per_layer, axis=0),), *meta, page_size=pg_sz, interpret=ip,
+        layer_page_offsets=jnp.arange(n_l, dtype=jnp.int32) * n_pg,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(got).view(np.uint8), np.asarray(jnp.concatenate(ref, axis=0)).view(np.uint8)
+    )
+
+    # 4. Bundle-layout flush entries route to the single-root op (one mutated summary).
+    calls = []
+    root_sum = torch.zeros((3 * n_pg, n_sub, 256), dtype=torch.float8_e4m3fn)
+    kv_bm = torch.zeros((3 * n_pg, 1, 8, 1, 4, 128), dtype=torch.float8_e4m3fn)
+    entries = [
+        (kv_bm, "kvl", "pg", "cq", "ckv", "dist", torch.tensor([li * n_pg], dtype=torch.int32),
+         f"kv{li}", True, False, "g", li, root_sum)
+        for li in range(3)
+    ]
+
+    def _fake_op(n, ps, kv_pack_bd4=False, root=False):
+        return lambda *a: calls.append((n, ps, root, a))
+
+    with mock.patch.object(b1_moe_ops, "get_step_c_quest_k_summary_op", side_effect=_fake_op):
+        b1_moe_ops._flush_quest_k_summaries(entries)
+    ((n, ps, root, args),) = calls
+    assert (n, ps, root) == (3, 16, True)
+    assert args[0] == ["kv0", "kv1", "kv2"] and args[1] is root_sum
+    assert args[2].tolist() == [0, n_pg, 2 * n_pg] and args[3:] == ("kvl", "pg", "cq", "ckv", "dist")
+
+
+def test_wave64_w78_kn_nc1024_nounr_aot():
+    """Verify w78: K=N @pl.loop sets nc1024_small_m=True and unroll_strips=False (even under UNROLL_STRIPS=1)."""
+    import os
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, PartitionSpec as P
+
+    from sglang_tpu.muse_megakernel.decode import (
+        b1_moe_b2_k2_kernel as mkk2,
+        b1_moe_b2_kn_kernel as mkkn,
+    )
+
+    tpu_221 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
+    mesh8 = Mesh(np.array(sorted(tpu_221, key=lambda d: (d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    tpu_222 = topologies.get_topology_desc("tpu7x:2x2x2", platform="tpu").devices
+    mesh16 = Mesh(np.array(sorted(tpu_222, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+
+    orig_pc = mkkn.b1_moe_b2_rpad_kn_chip_sharded_jax
+    assert callable(orig_pc)
+    from jax.experimental import pallas as pl
+
+    orig_pallas = pl.pallas_call
+    s = lambda sh, dt: jax.ShapeDtypeStruct(sh, dt)
+    for tp, B, d2, bd4 in ((8, 64, True, False), (8, 256, True, False), (16, 64, False, True), (16, 256, False, True)):
+        mesh = mesh8 if tp == 8 else mesh16
+        K, r_pair = 60, B // (tp // 2)
+        o_in, qkv_c, gate_c, e_loc = 8192 // tp, (1280 if tp == 8 else 640), 8192 // tp, 256 // tp
+        v_cols = ((sum(w for _, _, w in mkk2.step_c_vecs_f32_layout(pre_cols=2048, post_cols=4096, qkv_cols=qkv_c, gate_cols=gate_c)) + 127) // 128) * 128
+        phys = 256 if d2 else 128
+        rm_s = f"tp{tp},w8,noadapt,hoistkv,g4k,foldcol,batch4"
+        wo_shape = (K, 8192, 4096) if B >= 256 else (K, o_in, 8192)
+        args = (
+            s((1,), jnp.int32), s((r_pair, 8192), jnp.float32), s((B, o_in), jnp.bfloat16), s((K, 4), jnp.int32),
+            s((B,), jnp.int32), s((B * 32,), jnp.int32), s((B * 32,), jnp.int32),
+            s((B + 1,), jnp.int32), s((B + 1,), jnp.int32), s((3,), jnp.int32), s((3,), jnp.int32),
+            s(wo_shape, jnp.float8_e4m3fn), s((K, 8192, 2048), jnp.float8_e4m3fn), s((K, 8192, 256), jnp.bfloat16),
+            s((K, e_loc, 512, 8192), jnp.uint32), s((K, e_loc, 16, 8192), jnp.bfloat16),
+            s((K, e_loc, 512, 4096), jnp.uint32), s((K, e_loc, 16, 4096), jnp.bfloat16),
+            s((K, 4096, 4096), jnp.float8_e4m3fn), s((K, 8192, qkv_c), jnp.float8_e4m3fn), s((K, 8192, gate_c), jnp.float8_e4m3fn),
+            s((K, 2, v_cols), jnp.float32), s((45, 64, phys, 1, 4, 128), jnp.float8_e4m3fn), s((15, 64, phys, 1, 4, 128), jnp.float8_e4m3fn),
+            s((B, 2, 128), jnp.float32),
+        )
+        seen_cfgs = []
+
+        def _spy(fn, *p_args, **p_kw):
+            if hasattr(fn, "keywords") and "cfg" in fn.keywords:
+                seen_cfgs.append(fn.keywords["cfg"])
+            return orig_pallas(fn, *p_args, **p_kw)
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4",
+                    "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_FAST": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_GS": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_DECODE_STATIC_HOLDER_MASK": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_RB16": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_DECODE_PAIR_RS": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_DECODE_RETURN_SHARDED": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_DECODE_SPARSE_BRIDGE64": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_DECODE_UNROLL_STRIPS": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "0",
+                    "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "0" if tp == 8 else "1",
+                    "SGLANG_TPU_MUSE_KERNEL_DECODE_STRIP_MODE": "adaptive",
+                },
+            ),
+            mock.patch.object(pl, "pallas_call", side_effect=_spy),
+        ):
+            sm = jax.jit(jax.shard_map(
+                lambda *a, _tp=tp, _d2=d2, _bd4=bd4, _rms=rm_s, _B=B: mkkn.b1_moe_b2_rpad_kn_chip_sharded_jax(
+                    *a[:24], cos_sin_step=a[24], world_size=_tp,
+                    swa_has_rope=True, ful_has_rope=False,
+                    rpa_mode_str_swa=_rms, rpa_mode_str_ful=_rms,
+                    kv_pack_dense2=_d2, kv_pack_bd4=_bd4, allow_large_b=(_B >= 256),
+                ),
+                mesh=mesh, in_specs=(P(),) * len(args), out_specs=(P(), P(), P()), check_vma=False,
+            ))
+            c = sm.trace(*args).lower(lowering_platforms=("tpu",)).compile()
+        assert len(seen_cfgs) == 1
+        assert seen_cfgs[0].nc1024_small_m is True
+        assert seen_cfgs[0].unroll_strips is False
+        imem_kb = c.memory_analysis().generated_code_size_in_bytes / 1024.0
+        assert imem_kb < 6800.0, f"Expected compact K=N IMEM <6800KB at tp={tp} B={B}, got {imem_kb:.1f}KB"

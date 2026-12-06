@@ -171,6 +171,47 @@ def resolve_kn_weight(mod, key: str, default=None):
     return getattr(mod, key, default)
 
 
+def resolve_kn_moe_weights(
+    mod, base_go: torch.Tensor
+) -> tuple[
+    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bool
+]:
+    """Return 4D K=N stacks and ``[go, layer_idx]`` when valid, else 3D slices."""
+    kn_slices = mod.__dict__.get("_w76_kn_slices")
+    if kn_slices is not None and all(
+        k in kn_slices
+        for k in (
+            "w13_weight",
+            "w2_weight",
+            "w13_weight_scale",
+            "w2_weight_scale",
+        )
+    ):
+        h1, a1, i1 = kn_slices["w13_weight"]
+        h2, a2, i2 = kn_slices["w2_weight"]
+        hs1, as1, is1 = kn_slices["w13_weight_scale"]
+        hs2, as2, is2 = kn_slices["w2_weight_scale"]
+        if i1 == i2 == is1 == is2:
+            w1 = getattr(h1, a1)
+            w2 = getattr(h2, a2)
+            s1 = getattr(hs1, as1)
+            s2 = getattr(hs2, as2)
+            if w1.ndim == 4 and w2.ndim == 4 and s1.ndim == 4 and s2.ndim == 4:
+                go0 = base_go.reshape(-1)[:1].to(torch.int32)
+                go_4d = torch.cat(
+                    [go0, go0.new_full((1,), int(i1), dtype=torch.int32)]
+                )
+                return w1, w2, s1, s2, go_4d, True
+    return (
+        resolve_kn_weight(mod, "w13_weight"),
+        resolve_kn_weight(mod, "w2_weight"),
+        resolve_kn_weight(mod, "w13_weight_scale"),
+        resolve_kn_weight(mod, "w2_weight_scale"),
+        base_go,
+        False,
+    )
+
+
 def _to_tpu_fp8_moe_scale_layout(
     scale: torch.Tensor,
     out_size: int,

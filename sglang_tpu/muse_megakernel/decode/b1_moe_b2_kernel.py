@@ -299,6 +299,19 @@ def _rpa_quest_uses_4d_slots() -> bool:
     return "quest_kmm_vmem_ref.shape[2]" in src
 
 
+@functools.lru_cache(maxsize=1)
+def _rpa_quest_single_slot_ok() -> bool:
+    """Return True when ``rpa_v3_decode_fast`` runs ring Quest KMM from one DMA slot."""
+    import inspect
+    from sglang_tpu.attention.pallas import rpa_v3_decode_fast as _rpa_fast
+
+    try:
+        src = inspect.getsource(_rpa_fast._run_rpad_vmem_core)
+    except Exception:
+        return False
+    return "quest_kmm_vmem_ref.shape[0]" in src
+
+
 def _quest_n_kmm_slots(rpa_cfg) -> int:
     """Return Quest KMM DMA slot count matching ``rpa_v3_decode_fast``."""
     if not _rpa_quest_uses_4d_slots():
@@ -335,6 +348,8 @@ def _resolve_quest_rpad_plan(
     max_num_seqs: int,
     smem_words: int,
     extra_smem_words: int = 0,
+    kv_pack_dense2: bool = False,
+    kv_pack_bd4: bool = False,
 ) -> dict:
     """Validate optional Quest ``k_summary`` and resolve SMEM offset + VMEM shapes."""
     from jax.experimental.pallas import tpu as pltpu
@@ -357,13 +372,38 @@ def _resolve_quest_rpad_plan(
         and pages_per_seq <= 1024
         and (rpa_cfg.loop_kind == "ring4k" or sh_grp > 0)
     )
+    quest_buf_pg = align_to(pages_per_seq, 128) if has_quest else 0
+    use_quest_sub = (
+        has_quest
+        and bool(getattr(rpa_cfg, "quest_subpage", False))
+        and (k_sum_in.shape[1] == 4)
+        and (kv_pack_bd4 or kv_pack_dense2)
+        and (quest_buf_pg * 4 <= 4096)
+    )
+    q_smem_mult = 4 if use_quest_sub else 1
     quest_smem_base = smem_words
     if has_quest:
-        q_smem_words = quest_top_k if sh_grp > 0 else max_num_seqs * quest_top_k
+        base_q_smem = quest_top_k if sh_grp > 0 else max_num_seqs * quest_top_k
+        q_smem_words = base_q_smem * q_smem_mult
         if (
             max_num_seqs * pages_per_seq + extra_smem_words + smem_words + q_smem_words
         ) * 4 > 960 * 1024:
-            has_quest = False
+            if (
+                use_quest_sub
+                and (
+                    max_num_seqs * pages_per_seq
+                    + extra_smem_words
+                    + smem_words
+                    + base_q_smem
+                ) * 4 <= 960 * 1024
+            ):
+                use_quest_sub = False
+                q_smem_mult = 1
+                smem_words += base_q_smem
+            else:
+                has_quest = False
+                use_quest_sub = False
+                q_smem_mult = 1
         else:
             smem_words += q_smem_words
     if not has_quest:
@@ -375,10 +415,12 @@ def _resolve_quest_rpad_plan(
             smem_words=smem_words,
             quest_vmem_shapes=(),
         )
-    quest_buf_pg = align_to(pages_per_seq, 128)
     vmem = pltpu.VMEM
     use_4d = _rpa_quest_uses_4d_slots()
-    n_kmm_slots = (1 if sh_grp > 0 else 2) if use_4d else 1
+    # n_sub > 1 slots are n_sub x larger (1 MiB at 512 pages): one slot keeps K2 D2
+    # B=64 under the 63 MiB scoped VMEM cap (#13599) once the kernel supports it.
+    one_slot = sh_grp > 0 or (k_sum_in.shape[1] > 1 and _rpa_quest_single_slot_ok())
+    n_kmm_slots = (1 if one_slot else 2) if use_4d else 1
     kmm_shape = (
         (n_kmm_slots, quest_buf_pg, k_sum_in.shape[1], 256)
         if use_4d
@@ -386,8 +428,8 @@ def _resolve_quest_rpad_plan(
     )
     quest_vmem_shapes = (
         vmem(kmm_shape, k_sum_in.dtype),
-        vmem((8, quest_buf_pg), jnp.float32),
-        vmem((8, 128), jnp.int32),
+        vmem((8, quest_buf_pg * q_smem_mult), jnp.float32),
+        vmem((128 if use_quest_sub else 8, 128), jnp.int32),
     )
     return dict(
         has_quest=True,
@@ -4680,6 +4722,7 @@ def resolve_step_c_rpa_plan(
             and (eff_b == 8 or (eff_b == 16 and sliding_window is not None))
             and pages_per_seq >= 64
             and not (raw_toks & {"c4096", "c4k", "ring4k"})
+            and not getattr(cfg_rpa, "quest_top_k", 0)
         )
         d2_b128_lc_c8k = (
             kv_pack_dense2
@@ -4737,6 +4780,15 @@ def resolve_step_c_rpa_plan(
         elif bd4_b16_short_c4k:
             # Wave-35 (w51): BD4 B=16 non-LC (pps<64, u222/pd222-p0k-b16s & 11k-f18) cuts
             # bkv 12->8 MiB with c4k s=4 g=4 (-8.40..-12.55 us/pair = -2.8%..-4.4% across 1K..24K).
+            base_chunks = (4096, 8192)
+        elif (
+            kv_pack_dense2
+            and eff_b == 8
+            and pages_per_seq >= 64
+            and getattr(cfg_rpa, "quest_top_k", 0) > 0
+            and not (raw_toks & {"c8192", "c8k", "ring8k"})
+        ):
+            # Replicated K=2 B=8 D2 + Quest (n_sub=4) overflows 63.94 MiB VMEM with c8k; use c4k.
             base_chunks = (4096, 8192)
         elif (
             kv_pack_bd4
@@ -5184,6 +5236,8 @@ def b1_moe_b2_rpad_chip_sharded_jax(
             pages_per_seq=pages_per_seq,
             max_num_seqs=max_num_seqs,
             smem_words=smem_words,
+            kv_pack_dense2=kv_pack_dense2,
+            kv_pack_bd4=kv_pack_bd4,
         )
         has_quest = q_plan["has_quest"]
         quest_smem_base = q_plan["quest_smem_base"]

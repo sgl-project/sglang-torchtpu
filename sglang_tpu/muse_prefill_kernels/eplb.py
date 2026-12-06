@@ -977,6 +977,7 @@ def build_eplb_moe_op(
     causal_chunk_stream: bool = False,
     causal_chunk_spec: str = "",
     topk_prune: bool = False,
+    stack_4d: bool = False,
 ):
     """Export a dedicated Torch custom op for prefill MoE when EPLB or skip-pad is enabled.
 
@@ -1020,7 +1021,8 @@ def build_eplb_moe_op(
         else ""
     )
     ccs_op_sfx = ccs_sfx if (ccs_sfx and ccs_sfx not in op_extra_tag) else ""
-    op_name = f"sglang_tpu_pallas::muse_prefill_moe{glue}{op_extra_tag}{ccs_op_sfx}{eplb_sfx}{spad_sfx}{cal_sfx}{tkp_sfx}_q{h_q_local}_kv{h_kv_local}"
+    stack_sfx = "_4d" if stack_4d else ""
+    op_name = f"sglang_tpu_pallas::muse_prefill_moe{stack_sfx}{glue}{op_extra_tag}{ccs_op_sfx}{eplb_sfx}{spad_sfx}{cal_sfx}{tkp_sfx}_q{h_q_local}_kv{h_kv_local}"
     has_real_tok_arg = eplb_calib or skip_pad_tokens
 
     def _moe_body(*xs):
@@ -1087,10 +1089,14 @@ def build_eplb_moe_op(
 
     n_in = 22 + (1 if has_real_tok_arg else 0) + (1 if topk_prune else 0)
     n_out = 3 if (eplb_calib or next_in_gather_rows_fn is not None) else 2
+    in_specs = tuple(
+        P(None, axis_name) if (stack_4d and i in (10, 11, 12, 13)) else P(axis_name)
+        for i in range(n_in)
+    )
     moe_sm = jax.shard_map(
         _moe_body,
         mesh=mesh,
-        in_specs=(P(axis_name),) * n_in,
+        in_specs=in_specs,
         out_specs=(P(axis_name),) * n_out,
         check_vma=False,
     )
@@ -1116,7 +1122,7 @@ def build_eplb_moe_op(
             op_name,
             moe_agd,
             mesh=mesh,
-            input_partition_specs=(P(axis_name),) * n_in,
+            input_partition_specs=in_specs,
             output_partition_specs=(P(axis_name),) * n_out,
         )
     if eplb_calib:
@@ -1176,7 +1182,7 @@ def build_eplb_moe_op(
             op_name,
             _evaluated_signature(moe_cal),
             mesh=mesh,
-            input_partition_specs=(P(axis_name),) * 23,
+            input_partition_specs=in_specs,
             output_partition_specs=(P(axis_name),) * 3,
         )
 
@@ -1237,7 +1243,7 @@ def build_eplb_moe_op(
             op_name,
             _evaluated_signature(moe_spad),
             mesh=mesh,
-            input_partition_specs=(P(axis_name),) * 23,
+            input_partition_specs=in_specs,
             output_partition_specs=(P(axis_name),) * 2,
         )
 
@@ -1294,7 +1300,7 @@ def build_eplb_moe_op(
         op_name,
         _evaluated_signature(moe_std),
         mesh=mesh,
-        input_partition_specs=(P(axis_name),) * 22,
+        input_partition_specs=in_specs,
         output_partition_specs=(P(axis_name),) * 2,
     )
 

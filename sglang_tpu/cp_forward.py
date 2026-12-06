@@ -253,7 +253,7 @@ def fused_kv_rows(
         k = k.view(torch.uint8)
         v = v.view(torch.uint8)
     num_tokens, heads, head_dim = k.shape
-    packed, packing, padded_head_dim = kv_cache.shape[2:]
+    packed, packing, padded_head_dim = kv_cache.shape[-3:]
     rows = torch.stack([k, v], dim=2).reshape(num_tokens, 2 * heads, head_dim)
     pad_dim = padded_head_dim - head_dim
     pad_heads = packed * packing - 2 * heads

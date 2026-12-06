@@ -20,6 +20,9 @@ to match the ``[max_64, max_64] | [min_64, min_64]`` row contract.
 One ``pallas_call`` updates all Full layers of a flush: per-sequence page lookups run
 once on the scalar core, row reads for every layer are in flight together, the merge
 is one vectorized pass per layer, and row writes drain at the end.
+
+Layer-major pools pass one root summary ``(layer_num * num_blocks, n_sub, 256)`` with
+per-layer page offsets instead of per-layer views (see ``layer_page_offsets``).
 """
 
 from typing import Sequence
@@ -72,6 +75,7 @@ def update_quest_k_summary_multi_layer_jax(
     page_size: int,
     kv_pack_bd4: bool = False,
     interpret: bool | object = False,
+    layer_page_offsets: jax.Array | None = None,
 ) -> tuple[jax.Array, ...]:
     """Apply one decode step of Quest ``k_summary`` updates to every given layer.
 
@@ -86,6 +90,9 @@ def update_quest_k_summary_multi_layer_jax(
         page_size: tokens per KV page (``phys_page_rows * pack_factor``).
         kv_pack_bd4: K occupies only lanes ``0..63`` (``head_dim=64``).
         interpret: Pallas interpret mode (bool or ``pltpu.InterpretParams``).
+        layer_page_offsets: optional ``(L,)`` int32 row offsets; when given,
+            ``k_summaries`` is one root shared by all layers and layer ``li``
+            updates rows ``page + layer_page_offsets[li]``.
 
     Returns:
         The updated ``k_summaries``.
@@ -95,10 +102,15 @@ def update_quest_k_summary_multi_layer_jax(
     from jax.experimental.pallas import tpu as pltpu
 
     n_layers = len(kv_new_layers)
-    if n_layers == 0 or n_layers != len(k_summaries):
+    n_sum = 1 if layer_page_offsets is not None else n_layers
+    if n_layers == 0 or n_sum != len(k_summaries):
         raise ValueError(
-            f"Expected matching non-empty layer lists, got {n_layers} kv_new and "
-            f"{len(k_summaries)} k_summaries"
+            f"Expected {n_sum} k_summaries for {n_layers} kv_new layers "
+            f"(root={layer_page_offsets is not None}), got {len(k_summaries)}"
+        )
+    if layer_page_offsets is not None and layer_page_offsets.shape != (n_layers,):
+        raise ValueError(
+            f"layer_page_offsets must be ({n_layers},), got {layer_page_offsets.shape}"
         )
     t_tokens = kv_new_layers[0].shape[0]
     if t_tokens % 8 != 0:
@@ -133,6 +145,7 @@ def update_quest_k_summary_multi_layer_jax(
     off_pg = max_num_seqs
     off_ckv = off_pg + num_page_indices + (max_num_seqs + 1)
     off_dist = off_ckv + (max_num_seqs + 1)
+    off_lofs = off_dist + distribution.shape[0]
     meta_packed = jnp.concatenate(
         [
             kv_lens.reshape(-1),
@@ -140,6 +153,7 @@ def update_quest_k_summary_multi_layer_jax(
             cu_q_lens.reshape(-1),
             cu_kv_lens.reshape(-1),
             distribution.reshape(-1),
+            *(() if layer_page_offsets is None else (layer_page_offsets.reshape(-1),)),
         ],
         axis=0,
     ).astype(jnp.int32)
@@ -151,11 +165,19 @@ def update_quest_k_summary_multi_layer_jax(
 
     def _kernel(meta_ref, kv_lens_col_ref, *refs):
         kv_refs = refs[:n_layers]
-        sum_in_refs = refs[n_layers : 2 * n_layers]
-        sum_out_refs = refs[2 * n_layers : 3 * n_layers]
-        row_bufs = refs[3 * n_layers : 4 * n_layers]
-        pg_smem, read_rows_smem, wr_rows_smem, cnt_smem, in_sems, out_sems = refs[4 * n_layers :]
+        sum_in_refs = refs[n_layers : n_layers + n_sum]
+        sum_out_refs = refs[n_layers + n_sum : n_layers + 2 * n_sum]
+        row_bufs = refs[n_layers + 2 * n_sum : 2 * n_layers + 2 * n_sum]
+        pg_smem, read_rows_smem, wr_rows_smem, cnt_smem, in_sems, out_sems = refs[
+            2 * n_layers + 2 * n_sum :
+        ]
         n_seqs = jnp.clip(meta_ref[off_dist + 2], 0, n_rows)
+
+        def _row(li, pg):
+            """(summary ref index, row) of layer ``li`` for page ``pg``."""
+            if layer_page_offsets is None:
+                return li, pg
+            return 0, jnp.clip(pg + meta_ref[off_lofs + li], 0, n_pages - 1)
 
         def _gather_body(s, n_read):
             kv_len = meta_ref[s]
@@ -172,8 +194,9 @@ def update_quest_k_summary_multi_layer_jax(
             def _start_reads():
                 read_rows_smem[n_read] = s
                 for li in range(n_layers):
+                    si, row = _row(li, pg)
                     pltpu.make_async_copy(
-                        sum_in_refs[li].at[pl.ds(pg, 1)],
+                        sum_in_refs[si].at[pl.ds(row, 1)],
                         row_bufs[li].at[pl.ds(s, 1)],
                         in_sems.at[li],
                     ).start()
@@ -259,9 +282,10 @@ def update_quest_k_summary_multi_layer_jax(
             def _start_writes():
                 wr_rows_smem[n_wr] = s
                 for li in range(n_layers):
+                    si, row = _row(li, pg)
                     pltpu.make_async_copy(
                         row_bufs[li].at[pl.ds(s, 1)],
-                        sum_out_refs[li].at[pl.ds(pg, 1)],
+                        sum_out_refs[si].at[pl.ds(row, 1)],
                         out_sems.at[li],
                     ).start()
 
@@ -294,7 +318,7 @@ def update_quest_k_summary_multi_layer_jax(
     in_specs = (
         [_vmem_full((t_tokens, 1))]
         + [_vmem_full((t_tokens, 1, 4, 128)) for _ in range(n_layers)]
-        + [pl.BlockSpec(memory_space=pltpu.HBM) for _ in range(n_layers)]
+        + [pl.BlockSpec(memory_space=pltpu.HBM) for _ in range(n_sum)]
     )
     scratch_shapes = [
         pltpu.VMEM((t_tokens, n_sub, _SUMMARY_COLS), jnp.float8_e4m3fn)
@@ -315,14 +339,15 @@ def update_quest_k_summary_multi_layer_jax(
             num_scalar_prefetch=1,
             grid=(1,),
             in_specs=in_specs,
-            out_specs=tuple(pl.BlockSpec(memory_space=pltpu.HBM) for _ in range(n_layers)),
+            out_specs=tuple(pl.BlockSpec(memory_space=pltpu.HBM) for _ in range(n_sum)),
             scratch_shapes=scratch_shapes,
         ),
-        input_output_aliases={2 + n_layers + li: li for li in range(n_layers)},
+        input_output_aliases={2 + n_layers + si: si for si in range(n_sum)},
         compiler_params=pltpu.CompilerParams(disable_bounds_checks=True),
         interpret=interpret,
         name=(
             f"StepC_quest_k_summary_l{n_layers}"
+            f"{'_root' if layer_page_offsets is not None else ''}"
             f"{f'_sub{n_sub}' if n_sub > 1 else ''}"
             f"{'_bd4' if kv_pack_bd4 else ''}"
         ),

@@ -988,6 +988,7 @@ def reference_moe_bridge_and_ffn(
         )
 
         # 5. Expert MoE (gmm_v2_fused_rs_nodedup + _tc_combine_bf16)
+        go_l_ref = go_l.reshape(-1) if w1_l.ndim == 4 else go_l
         moe_out_shard = moe_gmm_local_rs_nodedup(
             hidden_states,
             w1_l,
@@ -998,7 +999,7 @@ def reference_moe_bridge_and_ffn(
             None,
             None,
             None,
-            go_l,
+            go_l_ref,
             local_topk_weights,
             global_topk_ids,
             pnw_l,
@@ -1058,10 +1059,10 @@ def reference_moe_bridge_and_ffn(
             P(),  # wpool_fp8
             P(),  # wpool_scale
             P(),  # pre_expert_norm_w
-            P(expert_axis),  # w1
-            P(expert_axis),  # w2
-            P(expert_axis),  # w1_scale
-            P(expert_axis),  # w2_scale
+            P(None, expert_axis) if w1.ndim == 4 else P(expert_axis),  # w1
+            P(None, expert_axis) if w2.ndim == 4 else P(expert_axis),  # w2
+            P(None, expert_axis) if w1_scale.ndim == 4 else P(expert_axis),  # w1_scale
+            P(None, expert_axis) if w2_scale.ndim == 4 else P(expert_axis),  # w2_scale
             P(),  # post_expert_norm_w
             P(expert_axis),  # group_offset
             P(),  # wunpool_fp8
@@ -2179,32 +2180,78 @@ def _apply_prefill_topk_prune_strag(
     base_keep_sorted = (ranks < max_k) & (
         (ranks < min_k) | ((cum_before < cum_mass) & (rel_w >= min_p))
     )
-    count_w = jnp.where(is_snap_mode, base_keep_sorted, jnp.bool_(True)).astype(jnp.int32)
+    non_rep = (
+        jnp.arange(num_exp, dtype=jnp.int32) >= jnp.int32(eplb_replicas)
+        if eplb_replicas > 0
+        else None
+    )
+    use_post_base_cnt = is_snap_mode | jnp.bool_(eplb_replicas > 0)
+    count_w = jnp.where(use_post_base_cnt, base_keep_sorted, jnp.bool_(True)).astype(
+        jnp.int32
+    )
     loc_exp = jnp.sum(
         jax.nn.one_hot(exp_sorted, num_exp, dtype=jnp.int32) * count_w[:, :, None],
         axis=(0, 1),
     )
     glb_exp = jax.lax.psum(loc_exp, axis_name=axis_name)
 
-    # @strag: path (total routes per EP rank; bit-exact with pre-gmm-w64)
-    glb_ep = jnp.sum(
-        glb_exp.reshape(ep_size, num_local_experts), axis=1
-    ).astype(jnp.float32)
-    mean_ep = jnp.mean(glb_ep)
-    ov_ep_strag = (mode_th > jnp.float32(0.0)) & (glb_ep > (mode_th * mean_ep))
-    is_exp_strag = jnp.repeat(ov_ep_strag, num_local_experts)
+    # @strag: path (EPLB water-fill aware when eplb_replicas > 0; bit-exact with pre-gmm-w64 when 0)
+    if non_rep is not None:
+        nr_ep = jnp.sum(
+            jnp.where(non_rep, glb_exp, jnp.int32(0)).reshape(
+                ep_size, num_local_experts
+            ),
+            axis=1,
+        ).astype(jnp.float32)
+        rep_tot = jnp.sum(jnp.where(non_rep, jnp.int32(0), glb_exp)).astype(jnp.float32)
+        r_iota = jnp.arange(ep_size, dtype=jnp.int32)
+        ord_r = jnp.sum(
+            (
+                (nr_ep[None, :] < nr_ep[:, None])
+                | (
+                    (nr_ep[None, :] == nr_ep[:, None])
+                    & (r_iota[None, :] < r_iota[:, None])
+                )
+            ).astype(jnp.int32),
+            axis=1,
+        )
+        s_nr = jnp.sum(
+            jnp.where(
+                ord_r[:, None] == r_iota[None, :], nr_ep[:, None], jnp.float32(0.0)
+            ),
+            axis=0,
+        )
+        cs_nr = jnp.cumsum(s_nr)
+        m_1d = r_iota + jnp.int32(1)
+        k_act = jnp.maximum(
+            jnp.sum(
+                (m_1d.astype(jnp.float32) * s_nr - cs_nr <= rep_tot).astype(jnp.int32)
+            ),
+            jnp.int32(1),
+        )
+        sub_s = jnp.sum(jnp.where(m_1d == k_act, cs_nr, jnp.float32(0.0)))
+        wl = (sub_s + rep_tot) / k_act.astype(jnp.float32)
+        glb_ep = jnp.maximum(nr_ep, wl)
+        mean_ep = jnp.mean(glb_ep)
+        ov_ep_strag = (mode_th > jnp.float32(0.0)) & (glb_ep > (mode_th * mean_ep))
+        is_exp_strag = jnp.repeat(ov_ep_strag, num_local_experts) & non_rep
+    else:
+        glb_ep = jnp.sum(
+            glb_exp.reshape(ep_size, num_local_experts), axis=1
+        ).astype(jnp.float32)
+        mean_ep = jnp.mean(glb_ep)
+        ov_ep_strag = (mode_th > jnp.float32(0.0)) & (glb_ep > (mode_th * mean_ep))
+        is_exp_strag = jnp.repeat(ov_ep_strag, num_local_experts)
 
     # @snap: path (post-base-pruning 128-row half-tile units, EPLB water-level aware)
     exp_tiles = (glb_exp + jnp.int32(127)) // jnp.int32(128)
-    if eplb_replicas > 0:
-        non_rep = jnp.arange(num_exp, dtype=jnp.int32) >= jnp.int32(eplb_replicas)
+    if non_rep is not None:
         non_rep_tiles = jnp.where(non_rep, exp_tiles, jnp.int32(0))
         rank_tiles = jnp.sum(
             non_rep_tiles.reshape(ep_size, num_local_experts), axis=1
         ).astype(jnp.float32)
         mean_rt = jnp.sum(exp_tiles).astype(jnp.float32) * jnp.float32(1.0 / ep_size)
     else:
-        non_rep = None
         rank_tiles = jnp.sum(
             exp_tiles.reshape(ep_size, num_local_experts), axis=1
         ).astype(jnp.float32)
@@ -2522,7 +2569,7 @@ def fused_moe_full_bridge_and_ffn(
         t_local = attn_s.shape[0]
         he_dim = wp_fp8.shape[1]
         num_base_local = max(1, int(bias.shape[0]) // ep_size)
-        num_local_experts = w1_l.shape[0]
+        num_local_experts = w1_l.shape[1] if w1_l.ndim == 4 else w1_l.shape[0]
         _eplb_rep_prune = (
             num_local_experts - num_base_local
             if (
@@ -2532,7 +2579,8 @@ def fused_moe_full_bridge_and_ffn(
             )
             else 0
         )
-        go_val = go_l[0]
+        go_l_flat = go_l.reshape(-1)
+        go_val = go_l_flat[0]
         my_id = go_val // num_local_experts
         rank_mask_2d = jnp.arange(ep_size, dtype=jnp.int32)[:, None] == my_id
         eff_b2_two_half = b2_two_half and (t_local % 256 == 0)
@@ -2927,10 +2975,7 @@ def fused_moe_full_bridge_and_ffn(
             active_cnt_local = jnp.sum(
                 jnp.broadcast_to(l_active, (t_local, topk)).astype(jnp.int32)
             )
-            safe_rows = jnp.minimum(
-                jnp.int32(min(1024, t_local * topk)),
-                jnp.maximum(active_cnt_local, jnp.int32(1)),
-            )
+            safe_rows = jnp.int32(min(1024, t_local * topk))
             safe_mask = jax.lax.shift_left(
                 jnp.int32(1), jnp.int32(31) - jax.lax.clz(safe_rows)
             ) - jnp.int32(1)
@@ -3143,21 +3188,31 @@ def fused_moe_full_bridge_and_ffn(
         )
         _pipe_chunks_spec = _pipe_chunks_raw.lower()
         _use_fused_b2_ag = bool(
-            _use_static_fp8_lhs
-            and fused_b1_b2_mode in (3, 4)
+            fused_b1_b2_mode in (3, 4)
             and not _b2_direct_fp8_1pass
             and (t_local % 128 == 0)
             and (
-                _pipe_chunks_spec == "fused"
-                or (
-                    ep_size == 16
+                (
+                    _use_static_fp8_lhs
                     and (
-                        _pipe_chunks_spec == "auto"
+                        _pipe_chunks_spec == "fused"
                         or (
-                            not _pipe_chunks_spec
-                            and envs.SGLANG_TPU_MUSE_KERNEL_XOR1_AG_MOE.get() >= 2
+                            ep_size == 16
+                            and (
+                                _pipe_chunks_spec == "auto"
+                                or (
+                                    not _pipe_chunks_spec
+                                    and envs.SGLANG_TPU_MUSE_KERNEL_XOR1_AG_MOE.get()
+                                    >= 2
+                                )
+                            )
                         )
                     )
+                )
+                or (
+                    _use_pq_lhs_fp8
+                    and _pq_lhs_mode >= 5
+                    and _pipe_chunks_spec == "fused"
                 )
             )
             and len(resolve_b2_ag_wave_schedule(t_local // 128, ep_size)) > 0
@@ -3180,7 +3235,7 @@ def fused_moe_full_bridge_and_ffn(
                 fp8_wp = fused_b1_b2_mode == 4
                 (
                     hidden_states,
-                    _,
+                    sc_local_1d,
                     stream_shard_mid,
                     local_topk_ids_u8,
                     local_topk_weights,
@@ -3200,7 +3255,9 @@ def fused_moe_full_bridge_and_ffn(
                     half_idx=None,
                     topk=topk,
                     emit_fp8_gmm=True,
-                    static_fp8_scale=_static_fp8_lhs_scale,
+                    static_fp8_scale=(
+                        _static_fp8_lhs_scale if _use_static_fp8_lhs else 0.0
+                    ),
                     ag_axis_name=expert_axis,
                 )
                 local_topk_ids_u8, global_topk_u8, local_topk_weights = (
@@ -3214,6 +3271,10 @@ def fused_moe_full_bridge_and_ffn(
                         eplb_replicas=_eplb_rep_prune,
                     )
                 )
+                if sc_local_1d is not None:
+                    hidden_states_scale = jax.lax.all_gather(
+                        sc_local_1d, axis_name=expert_axis, axis=0, tiled=True
+                    ).reshape(-1)
                 local_topk_ids_u8_b, global_topk_u8_b, _ = jax.lax.optimization_barrier(
                     (local_topk_ids_u8, global_topk_u8, hidden_states)
                 )
@@ -3362,18 +3423,6 @@ def fused_moe_full_bridge_and_ffn(
                     ).reshape(-1)
                 else:
                     hidden_states_scale = None
-                hs_buf = None
-                if len(ag_chunks) > 1:
-                    hs_buf = jnp.empty(
-                        (ep_size, t_local * k_grp, 128),
-                        dtype=ag_chunks[0][2].dtype,
-                    )
-                    for off_c, ck_c, ag_c, _ in ag_chunks[:-1]:
-                        hs_buf = jax.lax.dynamic_update_slice(
-                            hs_buf,
-                            ag_c.reshape(ep_size, ck_c * k_grp, 128),
-                            (0, off_c * k_grp, 0),
-                        )
                 local_topk_ids_u8_b, global_topk_u8_b, _ = jax.lax.optimization_barrier(
                     (local_topk_ids_u8, global_topk_u8, prev_i8)
                 )
@@ -3396,12 +3445,16 @@ def fused_moe_full_bridge_and_ffn(
                         ep_size * t_local, k_grp, 128
                     )
                 else:
-                    off_c, ck_c, ag_c, _ = ag_chunks[-1]
-                    hs_buf = jax.lax.dynamic_update_slice(
-                        hs_buf,
-                        ag_c.reshape(ep_size, ck_c * k_grp, 128),
-                        (0, off_c * k_grp, 0),
+                    hs_buf = jnp.empty(
+                        (ep_size, t_local * k_grp, 128),
+                        dtype=ag_chunks[0][2].dtype,
                     )
+                    for off_c, ck_c, ag_c, _ in ag_chunks:
+                        hs_buf = jax.lax.dynamic_update_slice(
+                            hs_buf,
+                            ag_c.reshape(ep_size, ck_c * k_grp, 128),
+                            (0, off_c * k_grp, 0),
+                        )
                     hidden_states = hs_buf.reshape(ep_size * t_local, k_grp, 128)
             elif (
                 (fused_b1_b2_mode in (1, 2) and (t_local % 128 == 0))
@@ -4263,7 +4316,7 @@ def fused_moe_full_bridge_and_ffn(
                         None,
                         None,
                         None,
-                        go_l,
+                        go_l_flat,
                         virt_w_c,
                         virt_ids_c,
                         None,
@@ -4303,9 +4356,9 @@ def fused_moe_full_bridge_and_ffn(
                 )
             else:
                 go_l_eff = (
-                    go_l.at[0].set(my_id * (num_local_experts + eff_cm_slots_pipe))
+                    go_l_flat.at[0].set(my_id * (num_local_experts + eff_cm_slots_pipe))
                     if eff_cm_pipe
-                    else go_l
+                    else go_l_flat
                 )
                 out_buf_3d = moe_gmm_local_rs_nodedup(
                     hidden_states,
@@ -4552,10 +4605,10 @@ def fused_moe_full_bridge_and_ffn(
         P(),  # wpool_fp8
         P(),  # wpool_scale
         P(),  # pre_expert_norm_w
-        P(expert_axis),  # w1
-        P(expert_axis),  # w2
-        P(expert_axis),  # w1_scale
-        P(expert_axis),  # w2_scale
+        P(None, expert_axis) if w1.ndim == 4 else P(expert_axis),  # w1
+        P(None, expert_axis) if w2.ndim == 4 else P(expert_axis),  # w2
+        P(None, expert_axis) if w1_scale.ndim == 4 else P(expert_axis),  # w1_scale
+        P(None, expert_axis) if w2_scale.ndim == 4 else P(expert_axis),  # w2_scale
         P(),  # post_expert_norm_w
         P(expert_axis),  # group_offset
         P(),  # wunpool_fp8

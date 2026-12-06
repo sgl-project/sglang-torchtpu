@@ -2,8 +2,12 @@
 
 import torch
 
+from sglang.srt.compilation.compiled_op import warmup_compiled_op
 from sglang.srt.managers.overlap_utils import RelayPayload
-from sglang_tpu.host_padding_relay import HostPaddingFutureMap
+from sglang_tpu.host_padding_relay import (
+    HostPaddingFutureMap,
+    _overlay_direct_handoff_tokens,
+)
 
 
 @torch.no_grad()
@@ -31,3 +35,11 @@ def warmup_host_relay(runner, bucketer, max_live, *, extend_cap):
             values = torch.arange(rows, dtype=dtype).to(runner.device)
             relay.stash(indices, RelayPayload(bonus_tokens=values))
             relay.gather(indices).cpu()
+    for rows in sorted(bucketer.buckets):
+        pos = torch.zeros(rows, dtype=torch.int64).to(runner.device)
+        overlay = torch.full((rows,), -1, dtype=torch.int64).to(runner.device)
+        for dtype in (torch.int64, torch.int32):
+            prev_vals = torch.zeros(rows, dtype=dtype).to(runner.device)
+            warmup_compiled_op(
+                _overlay_direct_handoff_tokens, prev_vals, pos, overlay
+            )

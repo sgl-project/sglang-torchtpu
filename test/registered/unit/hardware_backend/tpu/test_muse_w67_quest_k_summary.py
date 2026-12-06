@@ -277,18 +277,19 @@ def test_w69_quest_k_summary_prewarm_and_dynamo_fullgraph():
     noop = lambda *_a, **_kw: lambda *_x, **_y: None
 
     # 1. Prewarm routing: has_q=False registers 0 Quest ops; has_q=True covers 5D, 6D, D2, and BD4.
-    for step_c_cfgs, expected_bd4s in (
+    #    Layer-indexed (6D) configs register the root-summary variant.
+    for step_c_cfgs, expected_bd4_roots in (
         (((False, True, "rpa_base"), (True, True, "rpa_base")), set()),
-        (((True, False, "rpa_quest", True, True),), {True}),
+        (((True, False, "rpa_quest", True, True),), {(True, True)}),
         (
             (
                 (False, True, "rpa_quest", False, True),
                 (False, False, "rpa_quest", True, True),
             ),
-            {False, True},
+            {(False, False), (True, False)},
         ),
     ):
-        recorded: set[tuple[int, int, bool]] = set()
+        recorded: set[tuple[int, int, bool, bool]] = set()
         with (
             mock.patch.object(b1_moe_ops, "get_b1_moe_chip_sharded_op", side_effect=noop),
             mock.patch.object(b1_moe_ops, "get_b1_moe_b2_chip_sharded_op", side_effect=noop),
@@ -299,8 +300,8 @@ def test_w69_quest_k_summary_prewarm_and_dynamo_fullgraph():
             mock.patch.object(
                 b1_moe_ops,
                 "get_step_c_quest_k_summary_op",
-                side_effect=lambda nq, ps, kv_pack_bd4=False: recorded.add(
-                    (int(nq), int(ps), bool(kv_pack_bd4))
+                side_effect=lambda nq, ps, kv_pack_bd4=False, root=False: recorded.add(
+                    (int(nq), int(ps), bool(kv_pack_bd4), bool(root))
                 ),
             ),
         ):
@@ -311,8 +312,8 @@ def test_w69_quest_k_summary_prewarm_and_dynamo_fullgraph():
                 step_c_configs=step_c_cfgs,
             )
         expected = {
-            (nq, ps, bd4)
-            for bd4 in expected_bd4s
+            (nq, ps, bd4, root)
+            for bd4, root in expected_bd4_roots
             for ps in b1_moe_ops._STEP_C_QUEST_K_SUMMARY_PREWARM_PAGE_SIZES
             for nq in range(1, b1_moe_ops._STEP_C_QUEST_K_SUMMARY_PREWARM_MAX_LAYERS + 1)
         }
