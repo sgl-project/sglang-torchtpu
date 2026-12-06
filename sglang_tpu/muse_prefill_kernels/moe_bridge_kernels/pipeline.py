@@ -1829,6 +1829,143 @@ def _resolve_b2_pipe_chunks(
     return matched
 
 
+_SUPPORTED_B2_ACT_FAKEQUANT_FORMATS = (
+    "int4_blk32",
+    "nvfp4_blk16",
+    "mxfp4_blk32",
+    "fp6_e3m2_blk128",
+)
+
+
+def parse_b2_act_fakequant_spec(
+    spec: str,
+    num_layers: int = 64,
+) -> tuple[tuple[bool, ...], str] | None:
+    """Parse ``SGLANG_TPU_MUSE_KERNEL_B2_ACT_FAKEQUANT`` into ``(layer_mask, fmt)``.
+
+    Syntax:
+      - ``""`` -> ``None`` (disabled, 0-ULP pass-through).
+      - ``"<fmt>"`` -> all ``num_layers`` layers enabled.
+      - ``"<layers>:<fmt>"`` (e.g. ``"6-56:nvfp4_blk16"``, ``"6-56,58:int4_blk32"``).
+    Supported formats: ``int4_blk32``, ``nvfp4_blk16``, ``mxfp4_blk32``, ``fp6_e3m2_blk128``.
+    """
+    if num_layers <= 0:
+        raise ValueError(f"num_layers must be positive, got {num_layers}")
+    clean = (spec or "").strip()
+    if not clean:
+        return None
+    if ":" in clean:
+        layers_part, fmt_part = clean.split(":", 1)
+        layers_str = layers_part.strip()
+        fmt = fmt_part.strip().lower()
+        if not layers_str:
+            raise ValueError(
+                f"SGLANG_TPU_MUSE_KERNEL_B2_ACT_FAKEQUANT={spec!r} has empty layer selector"
+            )
+        mask = [False] * num_layers
+        for tok in layers_str.split(","):
+            tok = tok.strip()
+            if not tok:
+                raise ValueError(
+                    f"SGLANG_TPU_MUSE_KERNEL_B2_ACT_FAKEQUANT={spec!r} has empty layer token"
+                )
+            if "-" in tok:
+                a_s, b_s = tok.split("-", 1)
+                lo, hi = int(a_s.strip()), int(b_s.strip())
+                if lo < 0 or hi < lo or hi >= num_layers:
+                    raise ValueError(
+                        f"SGLANG_TPU_MUSE_KERNEL_B2_ACT_FAKEQUANT={spec!r} invalid range {tok!r} for num_layers={num_layers}"
+                    )
+                for l_idx in range(lo, hi + 1):
+                    mask[l_idx] = True
+            else:
+                l_idx = int(tok)
+                if l_idx < 0 or l_idx >= num_layers:
+                    raise ValueError(
+                        f"SGLANG_TPU_MUSE_KERNEL_B2_ACT_FAKEQUANT={spec!r} invalid layer {l_idx} for num_layers={num_layers}"
+                    )
+                mask[l_idx] = True
+        if not any(mask):
+            raise ValueError(
+                f"SGLANG_TPU_MUSE_KERNEL_B2_ACT_FAKEQUANT={spec!r} matched 0 layers"
+            )
+    else:
+        fmt = clean.lower()
+        mask = [True] * num_layers
+    if fmt not in _SUPPORTED_B2_ACT_FAKEQUANT_FORMATS:
+        raise ValueError(
+            f"SGLANG_TPU_MUSE_KERNEL_B2_ACT_FAKEQUANT={spec!r} unsupported format {fmt!r}; "
+            f"expected one of {_SUPPORTED_B2_ACT_FAKEQUANT_FORMATS}"
+        )
+    return tuple(mask), fmt
+
+
+def _fakequant_b2_fp8_tensor(
+    x_fp8: jax.Array,
+    fmt: str,
+    *,
+    he_dim: int,
+) -> jax.Array:
+    """Fake-quantize pre-AG/post-AG B2 FP8 activations back to ``float8_e4m3fn``."""
+    k_grp = he_dim // 128
+    if he_dim <= 0 or he_dim % 128 != 0 or x_fp8.size % he_dim != 0:
+        raise ValueError(
+            f"Unexpected B2 FP8 activation shape {x_fp8.shape} for he_dim={he_dim}"
+        )
+    n_tok = x_fp8.size // he_dim
+    xf32 = x_fp8.astype(jnp.float32)
+
+    if fmt == "int4_blk32":
+        xb = xf32.reshape(n_tok, k_grp, 4, 32)
+        amax = jnp.max(jnp.abs(xb), axis=-1, keepdims=True)
+        sc_raw = jnp.maximum(amax / jnp.float32(7.0), jnp.float32(1e-12))
+        k_bias = jnp.float32(4.0)
+        sc_fp8 = jnp.clip(sc_raw * k_bias, 0.0, 448.0).astype(jnp.float8_e4m3fn)
+        sc = sc_fp8.astype(jnp.float32) / k_bias
+        sc_safe = jnp.where(sc > 0.0, sc, jnp.float32(1.0))
+        q = jnp.clip(jnp.round(xb / sc_safe), -7.0, 7.0)
+        dq = jnp.where(sc > 0.0, q * sc, jnp.float32(0.0))
+    elif fmt == "nvfp4_blk16":
+        xb = xf32.reshape(n_tok, k_grp, 8, 16)
+        amax = jnp.max(jnp.abs(xb), axis=-1, keepdims=True)
+        sc_raw = jnp.maximum(amax / jnp.float32(6.0), jnp.float32(1e-12))
+        k_bias = jnp.float32(4.0)
+        sc_fp8 = jnp.clip(sc_raw * k_bias, 0.0, 448.0).astype(jnp.float8_e4m3fn)
+        sc = sc_fp8.astype(jnp.float32) / k_bias
+        sc_safe = jnp.where(sc > 0.0, sc, jnp.float32(1.0))
+        q = (xb / sc_safe).astype(jnp.float4_e2m1fn).astype(jnp.float32)
+        dq = jnp.where(sc > 0.0, q * sc, jnp.float32(0.0))
+    elif fmt == "mxfp4_blk32":
+        xb = xf32.reshape(n_tok, k_grp, 4, 32)
+        amax = jnp.max(jnp.abs(xb), axis=-1, keepdims=True)
+        sc_raw = jnp.maximum(amax / jnp.float32(6.0), jnp.float32(1e-12))
+        exp = jnp.clip(jnp.ceil(jnp.log2(sc_raw)), jnp.float32(-127.0), jnp.float32(127.0))
+        sc = jnp.where(amax > 0.0, jnp.exp2(exp), jnp.float32(0.0))
+        sc_safe = jnp.where(sc > 0.0, sc, jnp.float32(1.0))
+        q = (xb / sc_safe).astype(jnp.float4_e2m1fn).astype(jnp.float32)
+        dq = jnp.where(sc > 0.0, q * sc, jnp.float32(0.0))
+    elif fmt == "fp6_e3m2_blk128":
+        xb = xf32.reshape(n_tok, k_grp, 128)
+        amax = jnp.max(jnp.abs(xb), axis=-1, keepdims=True)
+        sc_raw = jnp.maximum(amax / jnp.float32(28.0), jnp.float32(1e-12))
+        k_bias = jnp.float32(16.0)
+        sc_fp8 = jnp.clip(sc_raw * k_bias, 0.0, 448.0).astype(jnp.float8_e4m3fn)
+        sc = sc_fp8.astype(jnp.float32) / k_bias
+        sc_safe = jnp.where(sc > 0.0, sc, jnp.float32(1.0))
+        v = jnp.minimum(jnp.abs(xb) / sc_safe, jnp.float32(28.0))
+        sub = jnp.round(v * jnp.float32(16.0)) / jnp.float32(16.0)
+        e = jnp.floor(jnp.log2(jnp.maximum(v, jnp.float32(0.25))))
+        step = jnp.exp2(e - jnp.float32(2.0))
+        norm = jnp.round(v / step) * step
+        mag = jnp.where(v < jnp.float32(0.25), sub, norm)
+        q = jnp.copysign(mag, xb)
+        dq = jnp.where(sc > 0.0, q * sc, jnp.float32(0.0))
+    else:
+        raise ValueError(f"Unsupported B2 fake-quant format: {fmt!r}")
+
+    return jnp.clip(dq, -448.0, 448.0).astype(jnp.float8_e4m3fn).reshape(x_fp8.shape)
+
+
 _DEFAULT_TOPK_PRUNE_CFG: tuple[float, float, float, float, float] = (
     1.0,
     0.0,
@@ -3230,6 +3367,37 @@ def fused_moe_full_bridge_and_ffn(
                 else None
             )
         )
+        _b2_fq_env = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_B2_ACT_FAKEQUANT", None)
+        _b2_fq_parsed = (
+            parse_b2_act_fakequant_spec(_b2_fq_env.get() or "")
+            if _b2_fq_env is not None
+            else None
+        )
+
+        def _maybe_fq_b2_fp8(arr: jax.Array) -> jax.Array:
+            if _b2_fq_parsed is None or arr.dtype != jnp.float8_e4m3fn:
+                return arr
+            mask_tuple, fq_fmt = _b2_fq_parsed
+            if all(mask_tuple):
+                with jax.named_scope("b2_act_fakequant"):
+                    return _fakequant_b2_fp8_tensor(arr, fq_fmt, he_dim=he_dim)
+            if w1_l.ndim != 4 or go_l_flat.shape[0] < 2:
+                raise ValueError(
+                    "SGLANG_TPU_MUSE_KERNEL_B2_ACT_FAKEQUANT with a layer range requires "
+                    "4D stacked MoE weights (go_l[1] = layer_idx)"
+                )
+            with jax.named_scope("b2_act_fakequant"):
+                layer_idx_t = jnp.clip(
+                    go_l_flat[1].astype(jnp.int32), 0, len(mask_tuple) - 1
+                )
+                en = jnp.asarray(mask_tuple, dtype=jnp.bool_)[layer_idx_t]
+                return jax.lax.cond(
+                    en,
+                    lambda x: _fakequant_b2_fp8_tensor(x, fq_fmt, he_dim=he_dim),
+                    lambda x: x,
+                    arr,
+                )
+
         with jax.named_scope("stage1_2_kernel_b1_b2_and_overlapped_ag_routing"):
             if _use_fused_b2_ag:
                 fp8_wp = fused_b1_b2_mode == 4
@@ -3260,6 +3428,7 @@ def fused_moe_full_bridge_and_ffn(
                     ),
                     ag_axis_name=expert_axis,
                 )
+                hidden_states = _maybe_fq_b2_fp8(hidden_states)
                 local_topk_ids_u8, global_topk_u8, local_topk_weights = (
                     _finalize_topk_prune_and_ag(
                         local_topk_ids_u8,
@@ -3360,6 +3529,7 @@ def fused_moe_full_bridge_and_ffn(
                         if (sc_c is None and fp8_c.ndim == 3)
                         else fp8_c.reshape(ck * k_grp, 128)
                     )
+                    i8_c = _maybe_fq_b2_fp8(i8_c)
                     if sc_c is not None:
                         i8_c, smid, tk_u8_c, tk_w_c, sc_c = jax.lax.optimization_barrier(
                             (i8_c, smid, tk_u8_c, tk_w_c, sc_c)
@@ -3496,7 +3666,9 @@ def fused_moe_full_bridge_and_ffn(
                             _static_fp8_lhs_scale if _use_static_fp8_lhs else 0.0
                         ),
                     )
-                    i8_all = fp8_all.reshape(t_local * (he_dim // 128), 128)
+                    i8_all = _maybe_fq_b2_fp8(
+                        fp8_all.reshape(t_local * (he_dim // 128), 128)
+                    )
                 else:
                     sc_local_1d = None
                     (
@@ -3653,7 +3825,9 @@ def fused_moe_full_bridge_and_ffn(
                             ),
                         )
                     )
-                    i8_0 = fp8_0.reshape(c0_tok * (he_dim // 128), 128)
+                    i8_0 = _maybe_fq_b2_fp8(
+                        fp8_0.reshape(c0_tok * (he_dim // 128), 128)
+                    )
                 else:
                     sc_0 = None
                     i8_0, smid_0, tk_u8_0, tk_w_0 = pallas_fused_b1_b2_wpool_quant(
@@ -3705,7 +3879,9 @@ def fused_moe_full_bridge_and_ffn(
                             ),
                         )
                     )
-                    i8_1 = fp8_1.reshape(c1_tok * (he_dim // 128), 128)
+                    i8_1 = _maybe_fq_b2_fp8(
+                        fp8_1.reshape(c1_tok * (he_dim // 128), 128)
+                    )
                 else:
                     sc_1 = None
                     i8_1, stream_shard_mid, tk_u8_1, tk_w_1 = (

@@ -1691,6 +1691,10 @@ class TpuEnvs:
     # (512,512,512) at 1536, (512,512,512,512) at 2048, (512,1024,...,512) at >=2560%512;
     # or explicit CSV) overlapping SparseCore AG_i8.
     SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS = EnvStr("")
+    # Wave-AC Phase 0 opt-in B2->AG activation fake-quantization (empty "" = off, 0-ULP).
+    # Syntax: "<fmt>" or "<layers>:<fmt>" (e.g. "6-56:int4_blk32", "6-56:nvfp4_blk16",
+    # "6-56:mxfp4_blk32", "6-56:fp6_e3m2_blk128").
+    SGLANG_TPU_MUSE_KERNEL_B2_ACT_FAKEQUANT = EnvStr("")
 
     @classmethod
     def names(cls) -> list[str]:

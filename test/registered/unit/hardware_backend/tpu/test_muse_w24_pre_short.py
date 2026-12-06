@@ -1421,6 +1421,196 @@ class TestMuseW24PreShort(unittest.TestCase):
                 self.assertEqual(int(jnp.sum(kv0.view(jnp.uint8) != kv1.view(jnp.uint8))), 0)
                 self.assertEqual(float(jnp.max(jnp.abs(g0.astype(jnp.float32) - g1.astype(jnp.float32)))), 0.0)
 
+    def test_w26_b2_act_fakequant_spec_parity_and_aot(self):
+        """Verify Wave-AC Phase 0 B2->AG activation fake-quant parser, math guards, 0-diff OFF, and 4D TPU7x AOT."""
+        import os
+
+        from jax.sharding import NamedSharding
+
+        from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import (
+            pipeline as pl_mod,
+        )
+
+        self.assertIsNone(pl_mod.parse_b2_act_fakequant_spec(""))
+        self.assertIsNone(pl_mod.parse_b2_act_fakequant_spec("   "))
+        mask_all, fmt_all = pl_mod.parse_b2_act_fakequant_spec("nvfp4_blk16")
+        self.assertEqual(fmt_all, "nvfp4_blk16")
+        self.assertEqual(len(mask_all), 64)
+        self.assertTrue(all(mask_all))
+
+        mask_rng, fmt_rng = pl_mod.parse_b2_act_fakequant_spec("6-56,58:int4_blk32")
+        self.assertEqual(fmt_rng, "int4_blk32")
+        for i in range(64):
+            expected = (6 <= i <= 56) or (i == 58)
+            self.assertEqual(mask_rng[i], expected, msg=f"layer {i}")
+
+        for bad in (":int4_blk32", "65:int4_blk32", "10-5:nvfp4_blk16", "bad_fmt", "6-56:"):
+            with self.subTest(bad_spec=bad):
+                with self.assertRaises(ValueError):
+                    pl_mod.parse_b2_act_fakequant_spec(bad)
+
+        # Math guards across all 4 formats: zero block, tiny-subnormal block, 448 block, realistic SwiGLU*8.
+        key = jax.random.PRNGKey(2601)
+        x_base = jnp.clip(
+            jax.random.normal(key, (16, 32, 128), jnp.float32) * 8.0,
+            -448.0,
+            448.0,
+        ).astype(jnp.float8_e4m3fn)
+        x_base = x_base.at[0].set(jnp.float8_e4m3fn(0.0))
+        x_base = x_base.at[1].set(jnp.float8_e4m3fn(0.004))
+        x_base = x_base.at[2].set(jnp.float8_e4m3fn(448.0))
+        x_ref_f = x_base[3:].astype(jnp.float32)
+        for fmt, min_cos in (
+            ("fp6_e3m2_blk128", 0.997),
+            ("nvfp4_blk16", 0.993),
+            ("int4_blk32", 0.985),
+            ("mxfp4_blk32", 0.985),
+        ):
+            with self.subTest(fq_fmt=fmt):
+                fq = jax.jit(
+                    lambda arr, f=fmt: pl_mod._fakequant_b2_fp8_tensor(arr, f, he_dim=4096)
+                )(x_base)
+                self.assertEqual(fq.dtype, jnp.float8_e4m3fn)
+                self.assertEqual(fq.shape, x_base.shape)
+                fq_f = fq.astype(jnp.float32)
+                self.assertEqual(int(jnp.sum(jnp.isnan(fq_f))), 0)
+                self.assertEqual(int(jnp.sum(jnp.isinf(fq_f))), 0)
+                self.assertEqual(float(jnp.max(jnp.abs(fq_f[0]))), 0.0)
+                self.assertGreater(float(jnp.min(fq_f[1])), 0.0)
+                self.assertLessEqual(float(jnp.max(jnp.abs(fq_f))), 448.0)
+                fq_b = fq_f[3:]
+                cos = float(
+                    jnp.sum(x_ref_f * fq_b)
+                    / (jnp.linalg.norm(x_ref_f) * jnp.linalg.norm(fq_b) + 1e-12)
+                )
+                self.assertGreater(cos, min_cos)
+
+        # 4D stacked TPU7x AOT verification: 0-diff when OFF, conditional quantization when "6-56:nvfp4_blk16",
+        # and ValueError when layer subset is given on 3D weights.
+        topo = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+        mesh = Mesh(np.array(topo.devices).reshape(16), ("model",))
+        sh_m0 = NamedSharding(mesh, P("model", None))
+        sh_r = NamedSharding(mesh, P())
+        sh_wm = NamedSharding(mesh, P(None, "model"))
+        sh_go = NamedSharding(mesh, P("model"))
+        sd = jax.ShapeDtypeStruct
+        ep_sz, t_loc, n_layers = 16, 4096, 62
+        args_4d = (
+            sd((ep_sz * t_loc, 8192), jnp.bfloat16, sharding=sh_m0),
+            sd((ep_sz * t_loc, 8192), jnp.float32, sharding=sh_m0),
+            sd((8192,), jnp.float32, sharding=sh_r),
+            sd((8192,), jnp.float32, sharding=sh_r),
+            sd((8192,), jnp.bfloat16, sharding=sh_r),
+            sd((8192, 256), jnp.bfloat16, sharding=sh_r),
+            sd((256,), jnp.float32, sharding=sh_r),
+            sd((8192, 4096), jnp.float8_e4m3fn, sharding=sh_r),
+            sd((4096,), jnp.float32, sharding=sh_r),
+            sd((4096,), jnp.bfloat16, sharding=sh_r),
+            sd((n_layers, 256, 4096, 8192), jnp.float4_e2m1fn, sharding=sh_wm),
+            sd((n_layers, 256, 4096, 4096), jnp.float4_e2m1fn, sharding=sh_wm),
+            sd((n_layers, 256, 8, 8192), jnp.bfloat16, sharding=sh_wm),
+            sd((n_layers, 256, 8, 4096), jnp.bfloat16, sharding=sh_wm),
+            sd((4096,), jnp.bfloat16, sharding=sh_r),
+            sd((ep_sz, 2), jnp.int32, sharding=sh_go),
+            sd((4096, 8192), jnp.float8_e4m3fn, sharding=sh_r),
+            sd((8192,), jnp.float32, sharding=sh_r),
+            sd((8192,), jnp.bfloat16, sharding=sh_r),
+            sd((8192,), jnp.float32, sharding=sh_r),
+            sd((8192,), jnp.float32, sharding=sh_r),
+            sd((8192,), jnp.bfloat16, sharding=sh_r),
+        )
+        base_env = {
+            "SGLANG_TPU_MUSE_KERNEL_FUSED_B1_B2": "4",
+            "SGLANG_TPU_MUSE_KERNEL_B1_B2_FAST": "1",
+            "SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM": "1",
+            "SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS": "auto",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8": "6",
+            "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS": "8.0",
+            "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_GMM2_LHS": "4.0",
+            "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS": "6.0",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_SCOPED_W4A8": "8",
+            "SGLANG_TPU_MUSE_KERNEL_FP4_ACC_MODE": "3",
+            "SGLANG_TPU_MUSE_KERNEL_FP4_LHS_QBS": "4096",
+            "SGLANG_TPU_MUSE_KERNEL_FP8_LHS_QBS": "4096",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_DIRECT_SILU": "1",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW": "3",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_FAST_LHS_QUANT": "1",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_GATHER_2AHEAD": "6",
+            "SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS": "4",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS": "2",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_INTERLEAVE_RS": "12",
+            "SGLANG_TPU_MUSE_KERNEL_D_OPT": "3",
+            "SGLANG_TPU_MUSE_KERNEL_D_TOK_TILE": "128",
+            "SGLANG_TPU_MUSE_KERNEL_D_FP8_UNPOOL": "4096",
+            "SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL": "1",
+            "SGLANG_TPU_MUSE_KERNEL_PALLAS_SORTFREE_ROUTING": "1",
+            "SGLANG_TPU_MUSE_KERNEL_ROUTING_NATIVE_PACK": "0",
+            "SGLANG_TPU_MUSE_KERNEL_B2_ACT_FAKEQUANT": "",
+        }
+        with (
+            mock.patch(
+                "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                return_value="TPU v7",
+            ),
+            tpu_info_for_cpu_export(),
+        ):
+            fn = lambda *xs: pl_mod.fused_moe_full_bridge_and_ffn(
+                *xs,
+                mesh=mesh,
+                router_mode="bf16_hilo_pre",
+                b2_layout="nstream",
+                b2_two_half=True,
+                b2_deq0_first=True,
+                hoist_routing=True,
+                d_layout="4slab",
+                d_tok_tile=128,
+                d_fp8_unpool=True,
+                in_shard_map=False,
+                b2_deq0_new_buffer=True,
+            )
+            with mock.patch.dict(os.environ, base_env):
+                jax.clear_caches()
+                hlo_off = (
+                    jax.jit(fn)
+                    .trace(*args_4d)
+                    .lower(lowering_platforms=("tpu",))
+                    .as_text("stablehlo")
+                )
+            for fq_spec in ("6-56:nvfp4_blk16", "6-56:int4_blk32", "6-56:mxfp4_blk32", "6-56:fp6_e3m2_blk128"):
+                with self.subTest(aot_fq_spec=fq_spec):
+                    with mock.patch.dict(
+                        os.environ,
+                        {**base_env, "SGLANG_TPU_MUSE_KERNEL_B2_ACT_FAKEQUANT": fq_spec},
+                    ):
+                        jax.clear_caches()
+                        lowered_on = (
+                            jax.jit(fn)
+                            .trace(*args_4d)
+                            .lower(lowering_platforms=("tpu",))
+                        )
+                        hlo_on = lowered_on.as_text("stablehlo")
+                        self.assertNotIn("tensor<64xi1>", hlo_off)
+                        self.assertNotIn("stablehlo.case", hlo_off)
+                        self.assertIn("tensor<64xi1>", hlo_on)
+                        self.assertIn("stablehlo.case", hlo_on)
+                        if fq_spec in ("6-56:nvfp4_blk16", "6-56:int4_blk32"):
+                            self.assertIsNotNone(lowered_on.compile())
+
+            # 3D weights + partial layer selector must fail loudly.
+            args_3d = list(args_4d)
+            args_3d[10] = sd((256, 4096, 8192), jnp.float4_e2m1fn, sharding=sh_r)
+            args_3d[11] = sd((256, 4096, 4096), jnp.float4_e2m1fn, sharding=sh_r)
+            args_3d[12] = sd((256, 8, 8192), jnp.bfloat16, sharding=sh_r)
+            args_3d[13] = sd((256, 8, 4096), jnp.bfloat16, sharding=sh_r)
+            args_3d[15] = sd((ep_sz,), jnp.int32, sharding=sh_go)
+            with mock.patch.dict(
+                os.environ,
+                {**base_env, "SGLANG_TPU_MUSE_KERNEL_B2_ACT_FAKEQUANT": "6-56:int4_blk32"},
+            ):
+                jax.clear_caches()
+                with self.assertRaises(ValueError):
+                    jax.jit(fn).trace(*args_3d)
+
     def test_w16_a1_ulysses_tp8_inline_gate_aot_and_interpret(self):
         """Verify pre-short-w16 TP=8 inline Gate+VPU MXU overlap (0-ULP, TP=16 & bf16 unchanged)."""
         import jax
