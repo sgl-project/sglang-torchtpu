@@ -1593,16 +1593,22 @@ def unpatchify(x, patch_size):
 
 def decode_chunk_bounds(num_frames: int, chunk_frames: int) -> list[tuple[int, int]]:
     """Latent-frame ranges, one per decoder call: frame 0 alone, then
-    ``chunk_frames`` frames per call.
+    ``chunk_frames`` frames per call, at least one
+    (``SGLANG_DIFFUSION_WAN_VAE_DECODE_CHUNK_FRAMES``).
 
     Frame 0 must be a call of its own: the temporal upsamples skip their time
     conv on the first call and the residual shortcut trims it there
     (``first_chunk``). After it the causal caches hold exactly the frames a
     longer call needs, so every chunking decodes the same video up to rounding.
     """
-    step = max(1, chunk_frames)
+    if chunk_frames < 1:
+        raise ValueError(
+            f"SGLANG_DIFFUSION_WAN_VAE_DECODE_CHUNK_FRAMES={chunk_frames}: "
+            "expected >= 1"
+        )
     return [(0, min(1, num_frames))] + [
-        (start, min(start + step, num_frames)) for start in range(1, num_frames, step)
+        (start, min(start + chunk_frames, num_frames))
+        for start in range(1, num_frames, chunk_frames)
     ]
 
 

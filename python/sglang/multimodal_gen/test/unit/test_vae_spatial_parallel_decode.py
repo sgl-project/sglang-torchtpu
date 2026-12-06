@@ -346,7 +346,12 @@ def _tiny_wan_vae_with_stats():
 class TestWanChunkedDecode(unittest.TestCase):
     def test_chunk_bounds_keep_frame_zero_alone(self):
         self.assertEqual(decode_chunk_bounds(4, 1), [(0, 1), (1, 2), (2, 3), (3, 4)])
-        self.assertEqual(decode_chunk_bounds(4, 0), decode_chunk_bounds(4, 1))
+        for chunk_frames in (0, -1):
+            with (
+                self.subTest(chunk_frames=chunk_frames),
+                self.assertRaisesRegex(ValueError, _CHUNK_ENV),
+            ):
+                decode_chunk_bounds(4, chunk_frames)
         self.assertEqual(
             decode_chunk_bounds(21, 5), [(0, 1), (1, 6), (6, 11), (11, 16), (16, 21)]
         )
