@@ -27,7 +27,10 @@ register_tpu_ci(
     labels=["singlehost", "kimi-k3", "k3-programs"],
 )
 
-MODULES = ("test_mla_sparse_reciprocal.py",)
+MODULES = (
+    "test_k3_program_k31.py",
+    "test_mla_sparse_reciprocal.py",
+)
 
 
 class TestK3ProgramsNightly(CustomTestCase):
