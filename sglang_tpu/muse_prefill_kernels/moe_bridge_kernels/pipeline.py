@@ -4513,6 +4513,21 @@ def fused_moe_full_bridge_and_ffn(
                             inv_k = _compute_local_inv_perm(
                                 lids_k, ep_size * _eff_n_loc_p + (1 if _has_sentinel else 0)
                             )
+                            l_k_active = lids_k < (ep_size * _eff_n_loc_p)
+                            safe_k = min(1024, c_sub * topk)
+                            if _has_sentinel:
+                                safe_mask_k = (
+                                    jax.lax.shift_left(
+                                        jnp.int32(1),
+                                        jnp.int32(31) - jax.lax.clz(jnp.int32(safe_k)),
+                                    )
+                                    - jnp.int32(1)
+                                )
+                                pad_spread_k = (
+                                    jnp.arange(c_sub * topk, dtype=jnp.int32)
+                                    & safe_mask_k
+                                ).reshape(c_sub, topk)
+                                inv_k = jnp.where(l_k_active, inv_k, pad_spread_k)
                             raw_k = moe_gmm_local_rs_nodedup(
                                 hs_k,
                                 w1_l,
@@ -4546,11 +4561,8 @@ def fused_moe_full_bridge_and_ffn(
                                 static_fp8_lhs_scale=_eff_static_lhs,
                                 smem_window_strag_pruned=_smem_strag_pruned,
                             )
-                            act_k = jnp.sum(
-                                (lids_k < (ep_size * _eff_n_loc_p)).astype(jnp.int32)
-                            )
-                            safe_k = min(1024, raw_k.shape[0])
-                            if (not uses_4slab_scrub) or _has_topk_prune:
+                            act_k = jnp.sum(l_k_active.astype(jnp.int32))
+                            if (not uses_4slab_scrub) or _has_topk_prune or _has_sentinel:
                                 raw_k = jax.lax.cond(
                                     act_k < safe_k,
                                     lambda b: b.at[:safe_k].set(
