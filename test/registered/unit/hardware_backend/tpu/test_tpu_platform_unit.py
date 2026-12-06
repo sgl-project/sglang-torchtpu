@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 import torch.compiler.config as compiler_config
+from parameterized import parameterized
 
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.parallel_hook import handle_elastic_ep
@@ -164,36 +165,38 @@ class TestTpuPlatformIdentity(CustomTestCase):
         tensor.to.assert_called_once_with("cpu", non_blocking=True)
         self.assertIs(host, tensor.to.return_value)
 
-    def test_async_d2h_non_blocking_needs_torch_tpu_source_lifetime_fix(self):
+    @parameterized.expand(
+        [
+            ("0.2.0", False),
+            ("0.2.1.dev20261027180000", False),
+            ("0.2.1.dev20261028115959", False),
+            ("0.2.1.dev20261028120000", True),
+            ("0.2.1.dev20261028201649", True),
+            ("0.2.1", False),
+            ("0.3.0.dev0", True),
+            ("0.3.0", True),
+            (None, False),
+        ]
+    )
+    def test_async_d2h_non_blocking_needs_torch_tpu_source_lifetime_fix(
+        self, installed, expected
+    ):
         """Older torch_tpu can free a buffer while the async copy still uses it;
         only 0.2.1 nightlies from 2026-10-28 midday on and 0.3.0+ qualify."""
         from sglang_tpu import tpu_platform
 
         self.addCleanup(tpu_platform._torch_tpu_keeps_async_d2h_source.cache_clear)
-        cases = {
-            "0.2.0": False,
-            "0.2.1.dev20261027180000": False,
-            "0.2.1.dev20261028201649": True,
-            "0.2.1": False,
-            "0.3.0.dev20261110000000": True,
-            "0.3.0": True,
-            None: False,
-        }
-        for installed, expected in cases.items():
-            if installed is None:
-                version_mock = MagicMock(
-                    side_effect=tpu_platform.importlib.metadata.PackageNotFoundError
-                )
-            else:
-                version_mock = MagicMock(return_value=installed)
-            with (
-                self.subTest(installed=installed),
-                patch.object(tpu_platform.importlib.metadata, "version", version_mock),
-            ):
-                tpu_platform._torch_tpu_keeps_async_d2h_source.cache_clear()
-                self.assertEqual(
-                    self.platform.supports_async_d2h_without_pinned_memory(), expected
-                )
+        if installed is None:
+            version_mock = MagicMock(
+                side_effect=tpu_platform.importlib.metadata.PackageNotFoundError
+            )
+        else:
+            version_mock = MagicMock(return_value=installed)
+        tpu_platform._torch_tpu_keeps_async_d2h_source.cache_clear()
+        with patch.object(tpu_platform.importlib.metadata, "version", version_mock):
+            self.assertEqual(
+                self.platform.supports_async_d2h_without_pinned_memory(), expected
+            )
 
     def test_cuda_graph_disabled(self):
         self.assertFalse(self.platform.capabilities.graph_capture)
