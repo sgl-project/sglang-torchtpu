@@ -980,6 +980,7 @@ def test_extend_full_vocab_logits_mode_gating_and_hygiene():
     """Verify SGLANG_TPU_EXTEND_FULL_VOCAB_LOGITS defaults off, uses .get(), and pins EXTEND to FULL_VOCAB."""
     import types
 
+    from types import SimpleNamespace
     from sglang.srt.model_executor.forward_batch_info import ForwardMode, LogitsOutputMode
     from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
     from sglang_tpu.sampler import (
@@ -9374,3 +9375,265 @@ def test_w64_l61_pruned_bs256_and_tp16_fallback() -> None:
     assert res_ms is not None and tuple(res_ms.shape) == (bs, hidden)
     assert fb_shapes == [((1, 256, 4, 2, 128), (256, 1, 4, 128), True)]
     assert tuple(layer_ms.mlp.call_args.args[0].shape) == (256, hidden)
+
+
+def test_w66_ccs_v10_handles_8192_c64k_and_guards():
+    """Verify w66 unlocks ``v10_sp`` + ``CCS=1`` at 8192 rows/rank for ``TP=8 c64k``.
+
+    Guards against regression on:
+      1. ``_a3_supports`` direct behavior (keeps >4096 = False for non-Ulysses A3).
+      2. ``MusePrefillKernels.handles`` returning False when ``CCS=0``, ``v6``,
+         non-512 aligned (incl. default ``""`` -> ``(2688, 5504)``), ``rows_per_rank > 8192``,
+         or ``num_tokens * 8 >= 524_289`` (``TP=16 c128k`` until w72 lands), and True
+         for ``TP=8 c64k`` with ``512``-aligned ``v10_sp`` + ``CCS=1`` specs.
+      3. Small CPU Interpret 0-ULP + race check across single-chunk vs 3-chunk Ulysses
+         Wo and TPU7x AOT compilation of A1, A3, B2, and D_combine at ``8192`` rows/rank.
+    """
+    from types import SimpleNamespace
+    from sglang.srt.model_executor.forward_batch_info import ForwardMode
+    from sglang_tpu.muse_prefill_kernels.integration import (
+        MusePrefillKernels,
+        _a3_supports,
+    )
+
+    # 1. Direct _a3_supports invariant remains untouched.
+    assert _a3_supports("v16", 4096) is True
+    assert _a3_supports("v16", 4608) is False
+    assert _a3_supports("v16", 8192) is False
+
+    batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+
+    # Duck-typed SimpleNamespace mock without v10_sp attributes remains safe.
+    duck = SimpleNamespace(
+        finer_buckets=False,
+        a3_variant="v16",
+        tp_size=8,
+        capture_dflash=False,
+    )
+    assert MusePrefillKernels.handles(duck, batch, 8192, capturing=False) is True
+    assert MusePrefillKernels.handles(duck, batch, 65536, capturing=False) is False
+
+    def _kern(tp_size: int, a1_variant: str, ccs: bool, spec: str, prune_spec: str = ""):
+        return SimpleNamespace(
+            finer_buckets=False,
+            a1_variant=a1_variant,
+            a3_variant="v16",
+            causal_chunk_stream=ccs,
+            causal_chunk_spec=spec,
+            topk_prune_spec=prune_spec,
+            tp_size=tp_size,
+            capture_dflash=False,
+        )
+
+    # Negative guards: CCS=0, v6, unaligned, >8192 rows/rank, and M>=524,289 (TP=16 c128k) stay False.
+    assert MusePrefillKernels.handles(_kern(8, "v10_sp", False, "1"), batch, 65536, capturing=False) is False
+    assert MusePrefillKernels.handles(_kern(16, "v10_sp", False, "1"), batch, 131072, capturing=False) is False
+    assert MusePrefillKernels.handles(_kern(8, "v6", True, "256,512"), batch, 65536, capturing=False) is False
+    assert MusePrefillKernels.handles(_kern(16, "v6", True, "256,512"), batch, 131072, capturing=False) is False
+    assert MusePrefillKernels.handles(_kern(8, "v10_sp", True, "1"), batch, 131072, capturing=False) is False
+    assert MusePrefillKernels.handles(_kern(8, "v10_sp", True, "1"), batch, 4352 * 8, capturing=False) is False
+    assert MusePrefillKernels.handles(_kern(8, "v10_sp", True, "64,8128"), batch, 65536, capturing=False) is False
+    assert MusePrefillKernels.handles(_kern(8, "v10_sp", True, ""), batch, 65536, capturing=False) is False
+    assert MusePrefillKernels.handles(_kern(16, "v10_sp", True, "1", "2-60=0.45:0:2:8:1"), batch, 131072, capturing=False) is False
+    assert MusePrefillKernels.handles(_kern(16, "v10_sp", True, "2048,3072,3072", "2-60=0.45:0:2:8:1"), batch, 131072, capturing=False) is False
+
+    # Positive routing: TP=8 c64k (M=524,288 < 524,289) with 512-aligned specs.
+    for spec in ("1", "2048,3072,3072", "le1536:1;8192:2048,3072,3072;256,512"):
+        assert MusePrefillKernels.handles(_kern(8, "v10_sp", True, spec), batch, 65536, capturing=False) is True
+
+    # 2. CPU Interpret race-checked parity on A3 chunked Wo vs reference matmul
+    #    and TPU7x AOT compilation of c_k in (2048, 3072, 8192) A1/A3/B2/D kernels.
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, PartitionSpec as P
+    from sglang_tpu.kernels.xor1_bridge_all_gather import pallas_ulysses_xor_a2a_gate_wo
+    from sglang_tpu.muse_prefill_kernels import prefill_w8_radicals
+    from sglang_tpu.muse_prefill_kernels.attn_kernels import kernel_a1, kernel_a3
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import kernel_b2
+
+    rng = np.random.default_rng(66)
+    interpret_nan = pltpu.InterpretParams(
+        detect_races=True, uninitialized_memory="nan"
+    )
+    q_np = (rng.normal(scale=1.5, size=(512, 1024))).astype(np.float32)
+    q_fp8 = jnp.asarray(q_np, dtype=jnp.float8_e4m3fn)
+    w_fp8 = jnp.asarray(
+        rng.normal(scale=0.5, size=(1024, 1024)), dtype=jnp.float8_e4m3fn
+    )
+    sc = jnp.asarray(rng.uniform(0.5, 1.5, size=(1, 1024)), dtype=jnp.float32)
+
+    def _wo_interpret(parts, w, s):
+        q_cat = parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=0)
+        return pl.pallas_call(
+            lambda q_r, w_r, s_r, o_r: o_r.__setitem__(
+                ...,
+                (
+                    jnp.dot(q_r[...], w_r[...], preferred_element_type=jnp.float32)
+                    * (s_r[...] * kernel_a3.STATIC_A3_ACT_SCALE)
+                ).astype(jnp.bfloat16),
+            ),
+            grid=(1,),
+            in_specs=[
+                pl.BlockSpec((512, 1024), lambda _i: (0, 0)),
+                pl.BlockSpec((1024, 1024), lambda _i: (0, 0)),
+                pl.BlockSpec((1, 1024), lambda _i: (0, 0)),
+            ],
+            out_specs=pl.BlockSpec((512, 1024), lambda _i: (0, 0)),
+            out_shape=jax.ShapeDtypeStruct((512, 1024), jnp.bfloat16),
+            interpret=interpret_nan,
+        )(q_cat, w, s)
+
+    ref_1c = _wo_interpret((q_fp8,), w_fp8, sc)
+    got_3c = _wo_interpret(
+        (q_fp8[:128], q_fp8[128:320], q_fp8[320:]), w_fp8, sc
+    )
+    assert np.array_equal(np.asarray(ref_1c), np.asarray(got_3c))
+
+    for tp_deg, topo_name in ((8, "tpu7x=2x2x1"), (16, "tpu7x=2x2x2")):
+        try:
+            topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+        except Exception:
+            continue
+        mesh = Mesh(np.array(topo.devices).reshape(tp_deg), ("model",))
+        h_q = 128 // tp_deg
+        h_kv = 16 // tp_deg
+        q_loc = h_q * 64
+        qkv_cols = q_loc + 2 * h_kv * 64
+
+        for c_k in (2048, 3072, 8192):
+            sm_a1 = jax.jit(
+                jax.shard_map(
+                    lambda x, wq, sq, wg, sg, c, s: (
+                        kernel_a1.pallas_a1_ulysses_qkv_gate_async_a2a(
+                            x[0],
+                            wq,
+                            sq,
+                            wg,
+                            sg,
+                            c[0],
+                            s[0],
+                            h_q_local=h_q,
+                            h_kv_local=h_kv,
+                            q_out_dtype=jnp.float8_e4m3fn,
+                            tp_axis="model",
+                        )
+                    ),
+                    mesh=mesh,
+                    in_specs=(
+                        P("model"), P(), P(), P(), P(), P("model"), P("model")
+                    ),
+                    out_specs=(P("model"), P("model"), P("model")),
+                    check_vma=False,
+                )
+            )
+            sm_a1.lower(
+                jax.ShapeDtypeStruct((tp_deg, c_k, 8192), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((tp_deg, 8192, qkv_cols), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((tp_deg, 1, qkv_cols), jnp.float32),
+                jax.ShapeDtypeStruct((8192, 8192), jnp.float8_e4m3fn),
+                jax.ShapeDtypeStruct((1, 8192), jnp.float32),
+                jax.ShapeDtypeStruct((tp_deg, c_k, 128), jnp.float32),
+                jax.ShapeDtypeStruct((tp_deg, c_k, 128), jnp.float32),
+            ).compile()
+
+        sm_a3_8k = jax.jit(
+            jax.shard_map(
+                lambda q4, g, w, s: pallas_ulysses_xor_a2a_gate_wo(
+                    q4[0], g[0], w, s, tp_axis="model"
+                )[None],
+                mesh=mesh,
+                in_specs=(P("model"), P("model"), P(), P()),
+                out_specs=P("model"),
+                check_vma=False,
+            )
+        )
+        sm_a3_8k.lower(
+            jax.ShapeDtypeStruct((tp_deg, tp_deg, 8192, q_loc), jnp.float8_e4m3fn),
+            jax.ShapeDtypeStruct((tp_deg, 8192, 8192), jnp.bfloat16),
+            jax.ShapeDtypeStruct((8192, 8192), jnp.float8_e4m3fn),
+            jax.ShapeDtypeStruct((1, 8192), jnp.float32),
+        ).compile()
+
+        sm_wo_cat = jax.jit(
+            jax.shard_map(
+                lambda q0, q1, q2, w, s: kernel_a3.pallas_ulysses_wo_local(
+                    (q0[0], q1[0], q2[0]), w, s
+                )[None],
+                mesh=mesh,
+                in_specs=(P("model"), P("model"), P("model"), P(), P()),
+                out_specs=P("model"),
+                check_vma=False,
+            )
+        )
+        sm_wo_cat.lower(
+            jax.ShapeDtypeStruct((tp_deg, 2048, 8192), jnp.float8_e4m3fn),
+            jax.ShapeDtypeStruct((tp_deg, 3072, 8192), jnp.float8_e4m3fn),
+            jax.ShapeDtypeStruct((tp_deg, 3072, 8192), jnp.float8_e4m3fn),
+            jax.ShapeDtypeStruct((8192, 8192), jnp.float8_e4m3fn),
+            jax.ShapeDtypeStruct((1, 8192), jnp.float32),
+        ).compile()
+
+        sm_b2 = jax.jit(
+            jax.shard_map(
+                lambda x, xsc, wp, ws, nw: kernel_b2.pallas_wpool_prenorm_int8_quant_fp8_nstream(
+                    x[0], xsc[0], wp, ws, nw, pack_sc_in_i8=True, half_idx=0
+                )[0][None],
+                mesh=mesh,
+                in_specs=(P("model"), P("model"), P(), P(), P()),
+                out_specs=P("model"),
+                check_vma=False,
+            )
+        )
+        sm_b2.lower(
+            jax.ShapeDtypeStruct((tp_deg, 8192, 8192), jnp.float8_e4m3fn),
+            jax.ShapeDtypeStruct((tp_deg, 8192, 128), jnp.float32),
+            jax.ShapeDtypeStruct((8192, 4096), jnp.float8_e4m3fn),
+            jax.ShapeDtypeStruct((4096,), jnp.float32),
+            jax.ShapeDtypeStruct((4096,), jnp.float32),
+        ).compile()
+
+        sm_d = jax.jit(
+            jax.shard_map(
+                lambda ob, ip, lw, sm, wu, ws, pf, a, b, nn: (
+                    prefill_w8_radicals.pallas_d_radical_4slab(
+                        ob[0],
+                        ip[0],
+                        lw[0],
+                        sm[0],
+                        wu,
+                        ws,
+                        pf,
+                        a,
+                        b,
+                        nn,
+                        tok_tile=64,
+                        coal_gather=False,
+                        ag_axis_name="model",
+                        ag_tp_deg=tp_deg,
+                        in_kernel_ag_rows=1024,
+                    )[0][None]
+                ),
+                mesh=mesh,
+                in_specs=(
+                    P("model"), P("model"), P("model"), P("model"),
+                    P(), P(), P(), P(), P(), P(),
+                ),
+                out_specs=P("model"),
+                check_vma=False,
+            )
+        )
+        sm_d.lower(
+            jax.ShapeDtypeStruct((tp_deg, 65536, 32, 128), jnp.bfloat16),
+            jax.ShapeDtypeStruct((tp_deg, 8192, 8), jnp.int32),
+            jax.ShapeDtypeStruct((tp_deg, 8192, 8), jnp.bfloat16),
+            jax.ShapeDtypeStruct((tp_deg, 8192, 8192), jnp.float32),
+            jax.ShapeDtypeStruct((4096, 8192), jnp.float8_e4m3fn),
+            jax.ShapeDtypeStruct((8192,), jnp.float32),
+            jax.ShapeDtypeStruct((8192,), jnp.float32),
+            jax.ShapeDtypeStruct((8192,), jnp.float32),
+            jax.ShapeDtypeStruct((8192,), jnp.float32),
+            jax.ShapeDtypeStruct((8192,), jnp.float32),
+        ).compile()

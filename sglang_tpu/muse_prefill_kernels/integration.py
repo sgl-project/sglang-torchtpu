@@ -1104,6 +1104,34 @@ def _a3_supports(variant: str, rows_per_rank: int) -> bool:
     return rows_per_rank <= 4096 and rows_per_rank % 512 == 0
 
 
+def _handles_a3_rows(kernels_obj, num_tokens: int, rows_per_rank: int) -> bool:
+    """Allow ``v10_sp`` + CCS=1 shards up to ``8192`` rows/rank when MoE ``M < 524_289``."""
+    a3_variant = kernels_obj.a3_variant
+    if _a3_supports(a3_variant, rows_per_rank):
+        return True
+    if (
+        a3_variant != "v16"
+        or getattr(kernels_obj, "a1_variant", "") != "v10_sp"
+        or not getattr(kernels_obj, "causal_chunk_stream", False)
+    ):
+        return False
+    if rows_per_rank <= 0 or rows_per_rank > 8192 or rows_per_rank % 512 != 0:
+        return False
+    if num_tokens * 8 >= 524_289:
+        return False
+    from sglang_tpu.muse_prefill_kernels.causal_chunk_stream import (
+        resolve_causal_chunks,
+    )
+
+    eff_chunks = resolve_causal_chunks(
+        rows_per_rank,
+        _sanitize_causal_chunk_spec(
+            getattr(kernels_obj, "causal_chunk_spec", ""), "v10_sp"
+        ),
+    )
+    return all(512 <= c_k <= 8192 and c_k % 512 == 0 for c_k in eff_chunks)
+
+
 @functools.cache
 def _ops(
     h_q_local: int,
@@ -3965,7 +3993,7 @@ class MusePrefillKernels(torch.nn.Module):
             forward_batch.forward_mode == ForwardMode.EXTEND
             and (not capturing or self.capture_dflash)
             and num_tokens % (row_align * self.tp_size) == 0
-            and _a3_supports(self.a3_variant, num_tokens // self.tp_size)
+            and _handles_a3_rows(self, num_tokens, num_tokens // self.tp_size)
         )
 
     def _gather(self, shard: torch.Tensor) -> torch.Tensor:
