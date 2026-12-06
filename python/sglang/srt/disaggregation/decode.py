@@ -303,6 +303,10 @@ class DecodeReqToTokenPool:
                 device=r2t_device,
             )
             self.req_to_token._tpu_page_table_version = 0
+            self.req_to_token._tpu_row_versions = np.zeros(
+                self._alloc_size, dtype=np.int64
+            )
+            self.req_to_token._tpu_full_invalidate_ver = 0
 
         self.free_slots = list(range(1, self._alloc_size))
         # Slot-reuse generation counter; mirrors ReqToTokenPool. Required even
@@ -330,6 +334,8 @@ class DecodeReqToTokenPool:
         r2t = self.req_to_token
         r2t._tpu_page_table_version = getattr(r2t, "_tpu_page_table_version", 0) + 1
         r2t._tpu_last_decode_patch = None
+        r2t._tpu_last_decode_prev_vers = None
+        r2t._tpu_full_invalidate_ver = getattr(r2t, "_tpu_full_invalidate_ver", 0) + 1
 
     def write(
         self,
@@ -377,7 +383,9 @@ class DecodeReqToTokenPool:
             if not self.free_slots:
                 return None
             slot = self.free_slots.pop()
-            self._bump_page_table_version()
+            from sglang.srt.mem_cache.memory_pool import bump_row_safe_page_table_version
+
+            bump_row_safe_page_table_version(self)
             if self._on_alloc_rows is not None:
                 self._on_alloc_rows([slot])
             req.kv.req_pool_idx = slot
@@ -402,7 +410,9 @@ class DecodeReqToTokenPool:
             select_index = self.free_slots[-need_size:]
             del self.free_slots[-need_size:]
         if select_index:
-            self._bump_page_table_version()
+            from sglang.srt.mem_cache.memory_pool import bump_row_safe_page_table_version
+
+            bump_row_safe_page_table_version(self)
         if self._on_alloc_rows is not None and select_index:
             self._on_alloc_rows(select_index)
         offset = 0
@@ -418,7 +428,9 @@ class DecodeReqToTokenPool:
         assert req.kv.holds_kv, "request must have req_pool_idx"
         self.free_slots.append(req.kv.req_pool_idx)
         req.kv.req_pool_idx = None
-        self._bump_page_table_version()
+        from sglang.srt.mem_cache.memory_pool import bump_row_safe_page_table_version
+
+        bump_row_safe_page_table_version(self)
 
     def clear(self):
         self.free_slots = list(range(1, self._alloc_size))

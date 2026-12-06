@@ -392,6 +392,15 @@ def _resolve_fused_scale(
     return None
 
 
+def bump_row_safe_page_table_version(pool: Any) -> int:
+    """Bump page-table version without full row invalidation (alloc/free/tracked writes)."""
+    r2t = pool.req_to_token
+    prev_full_inv = getattr(r2t, "_tpu_full_invalidate_ver", 0)
+    pool._bump_page_table_version()
+    r2t._tpu_full_invalidate_ver = prev_full_inv
+    return r2t._tpu_page_table_version
+
+
 def write_req_to_token_table(
     pool: Any,
     indices: Any,
@@ -418,6 +427,7 @@ def write_req_to_token_table(
             values = values.cpu()
 
         wrote_fast = False
+        written_rows: Any = None
         if (
             isinstance(indices, tuple)
             and len(indices) == 2
@@ -444,6 +454,7 @@ def write_req_to_token_table(
                     if n > 0:
                         r2t_np[idx0, start:stop] = values.numpy()
                     wrote_fast = True
+                    written_rows = idx0
             elif (
                 torch.is_tensor(idx0)
                 and torch.is_tensor(idx1)
@@ -456,30 +467,43 @@ def write_req_to_token_table(
                 if values.shape[0] > 0:
                     r2t_np[idx0.numpy(), idx1.numpy()] = values.numpy()
                 wrote_fast = True
+                written_rows = idx0.numpy()
 
         if not wrote_fast:
             r2t[indices] = values
     else:
         r2t[indices] = values
 
+    row_vers = getattr(r2t, "_tpu_row_versions", None)
     if bump_page_table:
-        pool._bump_page_table_version()
-        if (
-            is_decode_step
-            and is_cpu
-            and isinstance(indices, tuple)
-            and len(indices) == 2
-            and torch.is_tensor(indices[0])
-            and torch.is_tensor(indices[1])
-            and torch.is_tensor(values)
-            and values.device.type == "cpu"
-        ):
-            r2t._tpu_last_decode_patch = (
-                r2t._tpu_page_table_version,
-                indices[0],
-                indices[1],
-                values,
-            )
+        if is_cpu and wrote_fast and written_rows is not None and row_vers is not None:
+            ver = bump_row_safe_page_table_version(pool)
+            if (
+                is_decode_step
+                and isinstance(indices, tuple)
+                and len(indices) == 2
+                and torch.is_tensor(indices[0])
+                and torch.is_tensor(indices[1])
+                and torch.is_tensor(values)
+                and values.device.type == "cpu"
+            ):
+                rows_np = indices[0].numpy()
+                r2t._tpu_last_decode_prev_vers = row_vers[rows_np].copy()
+                row_vers[rows_np] = ver
+                r2t._tpu_last_decode_patch = (
+                    ver,
+                    indices[0],
+                    indices[1],
+                    values,
+                )
+            else:
+                row_vers[written_rows] = ver
+        else:
+            pool._bump_page_table_version()
+    elif is_cpu and not is_decode_step and row_vers is not None:
+        r2t._tpu_full_invalidate_ver = (
+            getattr(r2t, "_tpu_full_invalidate_ver", 0) + 1
+        )
 
 
 class ReqToTokenPool:
@@ -537,6 +561,10 @@ class ReqToTokenPool:
                 device=r2t_device,
             )
             self.req_to_token._tpu_page_table_version = 0
+            self.req_to_token._tpu_row_versions = np.zeros(
+                self._alloc_size, dtype=np.int64
+            )
+            self.req_to_token._tpu_full_invalidate_ver = 0
         self.free_slots = list(range(1, self._alloc_size))
         self.req_generation = torch.zeros(self._alloc_size, dtype=torch.int64)
         self._aux_cache: Any = None
@@ -545,6 +573,8 @@ class ReqToTokenPool:
         r2t = self.req_to_token
         r2t._tpu_page_table_version = getattr(r2t, "_tpu_page_table_version", 0) + 1
         r2t._tpu_last_decode_patch = None
+        r2t._tpu_last_decode_prev_vers = None
+        r2t._tpu_full_invalidate_ver = getattr(r2t, "_tpu_full_invalidate_ver", 0) + 1
 
     def write(
         self,
@@ -596,7 +626,7 @@ class ReqToTokenPool:
         select_index = self.free_slots[-need_size:]
         del self.free_slots[-need_size:]
         self.req_generation[select_index] += 1
-        self._bump_page_table_version()
+        bump_row_safe_page_table_version(self)
         if self._on_alloc_rows is not None:
             self._on_alloc_rows(select_index)
         return select_index
@@ -608,7 +638,7 @@ class ReqToTokenPool:
             for index in indices:
                 self._aux_cache.free(index)
         self.free_slots.extend(indices)
-        self._bump_page_table_version()
+        bump_row_safe_page_table_version(self)
 
     def free(self, req: Req):
         assert req.kv.holds_kv, "request must have req_pool_idx"

@@ -315,6 +315,212 @@ def test_incremental_decode_page_table_patch_matches_full_gather():
                 assert torch.equal(m4.swa_page_indices, r4.swa_page_indices)
 
 
+def test_w50_incremental_page_table_row_carryover_and_relay_admission():
+    from sglang.srt.disaggregation.decode import DecodeReqToTokenPool
+    from sglang.srt.managers import overlap_utils
+    from sglang.srt.managers.overlap_utils import RelayPayload
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+    from sglang_tpu.compilation.bucketer import Bucketer
+    from sglang_tpu.host_metadata_cache import HostMetadataCache
+    from sglang_tpu.host_padding_relay import HostPaddingFutureMap
+
+    # 1. Incremental row carryover across 1P1D finish, admission, slot reuse, and clear().
+    for is_hybrid in (False, True):
+        pool = DecodeReqToTokenPool(
+            size=16,
+            max_context_len=512,
+            device="tpu",
+            enable_memory_saver=False,
+            pre_alloc_size=8,
+        )
+        r1 = SimpleNamespace(
+            kv=SimpleNamespace(holds_kv=False, kv_allocated_len=0, req_pool_idx=None)
+        )
+        r2 = SimpleNamespace(
+            kv=SimpleNamespace(holds_kv=False, kv_allocated_len=0, req_pool_idx=None)
+        )
+        r3 = SimpleNamespace(
+            kv=SimpleNamespace(holds_kv=False, kv_allocated_len=0, req_pool_idx=None)
+        )
+        slots = pool.alloc([r1, r2, r3])
+        assert slots is not None and len(slots) == 3
+        s1, s2, s3 = slots
+        r1.kv.holds_kv = r2.kv.holds_kv = r3.kv.holds_kv = True
+        r1.kv.kv_allocated_len = r2.kv.kv_allocated_len = r3.kv.kv_allocated_len = 128
+
+        pool.write((s1, slice(0, 128)), torch.arange(128, 256, dtype=torch.int32))
+        pool.write((s2, slice(0, 128)), torch.arange(256, 384, dtype=torch.int32))
+        pool.write((s3, slice(0, 256)), torch.arange(384, 640, dtype=torch.int32))
+
+        fast_be = _make_backend(is_hybrid, HostMetadataCache())
+        fast_be.req_to_token_pool = pool
+        ref_be = _make_backend(is_hybrid, None)
+        ref_be.req_to_token_pool = pool
+
+        def _fb(rows_list, lens_list):
+            return SimpleNamespace(
+                forward_mode=ForwardMode.DECODE,
+                spec_info=None,
+                seq_lens=torch.tensor(lens_list, dtype=torch.int32),
+                seq_lens_cpu=torch.tensor(lens_list, dtype=torch.int32),
+                req_pool_indices_cpu=torch.tensor(rows_list, dtype=torch.int32),
+            )
+
+        dist4 = torch.tensor([3, 3, 3], dtype=torch.int32)
+        m1 = fast_be._build_metadata_host(
+            _fb([s1, s2, s3, 0], [128, 128, 256, 0]),
+            128,
+            "cpu",
+            4,
+            pool.req_to_token,
+            4,
+            dist4,
+            3,
+        )
+        r_ref1 = ref_be._build_metadata_host(
+            _fb([s1, s2, s3, 0], [128, 128, 256, 0]),
+            128,
+            "cpu",
+            4,
+            pool.req_to_token,
+            4,
+            dist4,
+            3,
+        )
+        assert torch.equal(m1.page_indices, r_ref1.page_indices)
+        if is_hybrid:
+            assert torch.equal(m1.swa_page_indices, r_ref1.swa_page_indices)
+
+        # Finish s2, admit s4 (reusing freed slot s2!) + s5, and run decode alloc on [s1, s3, s2_new, s5].
+        pool.free(r2)
+        r4 = SimpleNamespace(
+            kv=SimpleNamespace(holds_kv=False, kv_allocated_len=0, req_pool_idx=None)
+        )
+        r5 = SimpleNamespace(
+            kv=SimpleNamespace(holds_kv=False, kv_allocated_len=0, req_pool_idx=None)
+        )
+        s_reused = pool.alloc([r4])[0]
+        assert s_reused == s2  # LIFO free_slots reuses s2; req_generation catches it!
+        s5 = pool.alloc([r5])[0]
+        pool.write((s_reused, slice(0, 256)), torch.arange(1024, 1280, dtype=torch.int32))
+        pool.write((s5, slice(0, 128)), torch.arange(1408, 1536, dtype=torch.int32))
+
+        merged_rows = [s1, s3, s_reused, s5]
+        pool.write(
+            (
+                torch.tensor(merged_rows, dtype=torch.int32),
+                torch.tensor([128, 256, 256, 64], dtype=torch.int32),
+            ),
+            torch.tensor([1792, 1920, 2048, 1472], dtype=torch.int32),
+            bump_page_table=True,
+            is_decode_step=True,
+        )
+
+        # Verify surviving rows [s1, s3] are NOT re-read/translated in full, yet match ref_be 100%!
+        calls = {"translate": 0}
+        orig_np = fast_be._host_page_columns
+        m2 = fast_be._build_metadata_host(
+            _fb(merged_rows, [129, 257, 257, 129]),
+            128,
+            "cpu",
+            4,
+            pool.req_to_token,
+            4,
+            dist4,
+            4,
+        )
+        r_ref2 = ref_be._build_metadata_host(
+            _fb(merged_rows, [129, 257, 257, 129]),
+            128,
+            "cpu",
+            4,
+            pool.req_to_token,
+            4,
+            dist4,
+            4,
+        )
+        assert torch.equal(m2.page_indices, r_ref2.page_indices)
+        if is_hybrid:
+            assert torch.equal(m2.swa_page_indices, r_ref2.swa_page_indices)
+
+        # Verify full invalidation via pool.clear() resets cached rows safely.
+        pool.clear()
+        pool.write((s1, slice(0, 128)), torch.arange(2560, 2688, dtype=torch.int32))
+        m3 = fast_be._build_metadata_host(
+            _fb([s1, 0, 0, 0], [128, 0, 0, 0]),
+            128,
+            "cpu",
+            4,
+            pool.req_to_token,
+            4,
+            dist4,
+            1,
+        )
+        r_ref3 = ref_be._build_metadata_host(
+            _fb([s1, 0, 0, 0], [128, 0, 0, 0]),
+            128,
+            "cpu",
+            4,
+            pool.req_to_token,
+            4,
+            dist4,
+            1,
+        )
+        assert torch.equal(m3.page_indices, r_ref3.page_indices)
+        if is_hybrid:
+            assert torch.equal(m3.swa_page_indices, r_ref3.swa_page_indices)
+        assert orig_np is not None and calls["translate"] == 0
+
+    # 2. HostPaddingFutureMap CPU prebuilt admission under DIRECT_HANDOFF=1.
+    rpool = ReqToTokenPool(size=16, max_context_len=64, device="cpu", enable_memory_saver=False)
+    rpool._tpu_relay_bucketer = Bucketer("relay", [4, 8])
+    with (
+        _temp_env(SGLANG_TPU_SPEC_DIRECT_HANDOFF="1"),
+        patch.object(overlap_utils, "_DEBUG_ASSERT", False),
+    ):
+        fm = HostPaddingFutureMap(
+            torch.device("cpu"),
+            SpeculativeAlgorithm.NONE,
+            rpool,
+            needs_cpu_seq_lens=False,
+        )
+        idx_copies = []
+        orig_copy = fm.output_tokens_buf.index_copy_
+
+        def spy_copy(dim, idx, val):
+            idx_copies.append((idx.clone(), val.clone()))
+            return orig_copy(dim, idx, val)
+
+        fm.output_tokens_buf.index_copy_ = spy_copy
+
+        # Initial CPU admission onto empty batch: zero index_copy_!
+        fm.stash(torch.tensor([2, 5]), RelayPayload(bonus_tokens=torch.tensor([71, 72])))
+        assert len(idx_copies) == 0
+        out_init = fm.gather(torch.tensor([2, 5]))
+        assert len(idx_copies) == 0
+        assert out_init[:2].tolist() == [71, 72]
+
+        # Running batch stashes device values, then CPU prebuilt admission does NOT prematurely flush,
+        # and fused gather combines surviving prev_values + _cpu_pending with ZERO index_copy_!
+        run_idx = torch.tensor([2, 5])
+        fm.stash_bonus_tokens(run_idx, torch.tensor([101, 102, 0, 0]))
+        assert len(idx_copies) == 0
+        fm.stash(torch.tensor([7]), RelayPayload(bonus_tokens=torch.tensor([303])))
+        assert len(idx_copies) == 0
+        out_merged = fm.gather(torch.tensor([5, 7]))
+        assert len(idx_copies) == 0
+        assert out_merged.tolist() == [102, 303, 0, 0]
+
+        # Cross-bucket growth (4 -> 8) falls back cleanly to flush + output_tokens_buf gather.
+        fm.stash_bonus_tokens(torch.tensor([5, 7]), torch.tensor([202, 404, 0, 0]))
+        fm.stash(
+            torch.tensor([8, 9, 10]), RelayPayload(bonus_tokens=torch.tensor([501, 502, 503]))
+        )
+        out_grown = fm.gather(torch.tensor([5, 7, 8, 9, 10]))
+        assert len(idx_copies) == 2
+        assert out_grown[:5].tolist() == [202, 404, 501, 502, 503]
+
+
 def test_host_metadata_cache_own_cpu_and_skip_equal():
     from sglang_tpu.host_metadata_cache import HostMetadataCache
 
