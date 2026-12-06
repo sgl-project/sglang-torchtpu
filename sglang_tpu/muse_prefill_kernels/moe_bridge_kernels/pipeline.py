@@ -2975,10 +2975,7 @@ def fused_moe_full_bridge_and_ffn(
             active_cnt_local = jnp.sum(
                 jnp.broadcast_to(l_active, (t_local, topk)).astype(jnp.int32)
             )
-            safe_rows = jnp.minimum(
-                jnp.int32(min(1024, t_local * topk)),
-                jnp.maximum(active_cnt_local, jnp.int32(1)),
-            )
+            safe_rows = jnp.int32(min(1024, t_local * topk))
             safe_mask = jax.lax.shift_left(
                 jnp.int32(1), jnp.int32(31) - jax.lax.clz(safe_rows)
             ) - jnp.int32(1)

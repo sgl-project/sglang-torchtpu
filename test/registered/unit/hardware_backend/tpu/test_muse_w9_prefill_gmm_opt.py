@@ -9406,7 +9406,7 @@ def test_w61_strag_topk_prune_parity_and_aot() -> None:
 
 
 def test_w62_pad_spread_bounded_by_active_cnt():
-    """Verify pad_spread stays < max(active_cnt_local, 1) when active_cnt_local < 1024."""
+    """Verify pad_spread stays bounded in [0, min(1024, t_local*topk)) (and avoids single-row 0-collapse when active_cnt_local==0)."""
     import gc
     from pathlib import Path
     import jax
@@ -9415,27 +9415,25 @@ def test_w62_pad_spread_bounded_by_active_cnt():
     from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import pipeline as pl
 
     src = Path(pl.__file__).read_text()
-    assert "jnp.maximum(active_cnt_local, jnp.int32(1))" in src
+    assert "safe_rows = jnp.int32(min(1024, t_local * topk))" in src
 
     t_local, topk = 256, 8
     for active_cnt in (300, 0):
         l_active = (jnp.arange(t_local * topk) < active_cnt).reshape(t_local, topk)
-        active_cnt_local = jnp.sum(
-            jnp.broadcast_to(l_active, (t_local, topk)).astype(jnp.int32)
-        )
-        safe_rows = jnp.minimum(
-            jnp.int32(min(1024, t_local * topk)),
-            jnp.maximum(active_cnt_local, jnp.int32(1)),
+        safe_rows = jnp.int32(min(1024, t_local * topk))
+        safe_mask = (
+            jax.lax.shift_left(jnp.int32(1), jnp.int32(31) - jax.lax.clz(safe_rows))
+            - jnp.int32(1)
         )
         pad_spread = (
-            jnp.arange(t_local * topk, dtype=jnp.int32) % safe_rows
+            jnp.arange(t_local * topk, dtype=jnp.int32) & safe_mask
         ).reshape(t_local, topk)
         inv_p = jnp.where(l_active, jnp.zeros((t_local, topk), dtype=jnp.int32), pad_spread)
         arr = np.asarray(inv_p)
-        bound = max(active_cnt, 1)
+        bound = min(1024, t_local * topk)
         assert np.all(arr >= 0) and np.all(arr < bound), (active_cnt, arr.min(), arr.max())
         if active_cnt == 0:
-            assert np.all(arr == 0)
+            assert np.unique(arr).size == bound
 
     # Also verify AOT lowering of the updated _finalize_topk_prune_and_ag path.
     from jax.experimental import topologies
@@ -10231,6 +10229,87 @@ def test_w70_strag_post_qblock_eplb_waterfill():
         assert "stablehlo.case" not in hlo
         assert "stablehlo.if" not in hlo
         assert hlo.count("stablehlo.sort") == 1
+    finally:
+        jax.clear_caches()
+        gc.collect()
+
+
+def test_w71_pad_spread_zero_active_cnt_uses_full_safe_mask_and_zeros_head():
+    """Verify pre-gmm-w71_pad (#14502): padding ranks with active_cnt_local==0 spread across
+    full [0..min(1024, t_local*topk)-1] instead of collapsing safe_mask to 0, while
+    preserving uses_4slab_scrub guard on _zero_unwritten_head.
+    """
+    import gc
+    import inspect
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import pipeline as pl
+
+    t_local = 128
+    topk = 8
+    ep_size = 2
+    ids_np = np.zeros((ep_size * t_local, topk), dtype=np.uint8)
+    for r in range(ep_size * t_local):
+        ids_np[r] = np.arange(topk, dtype=np.uint8)
+    u8_global = jnp.asarray(ids_np)
+    w_local = jnp.ones((t_local, topk), dtype=jnp.bfloat16) / jnp.bfloat16(topk)
+
+    try:
+        src = inspect.getsource(pl.fused_moe_full_bridge_and_ffn)
+        assert "jnp.maximum(active_cnt_local, jnp.int32(1))" not in src
+        assert "safe_rows = jnp.int32(min(1024, t_local * topk))" in src
+        assert "(not uses_4slab_scrub) or _has_topk_prune" in src
+
+        def _route_and_scrub(u8_loc, u8_glob, tw, vt, raw_out):
+            l_active = jnp.broadcast_to(
+                (t_local + jnp.arange(t_local, dtype=jnp.int32)[:, None]) < vt[0],
+                (t_local, topk),
+            )
+            active_cnt = jnp.sum(l_active.astype(jnp.int32))
+            sr_py = min(1024, t_local * topk)
+            sr = jnp.int32(sr_py)
+            sm = (
+                jax.lax.shift_left(jnp.int32(1), jnp.int32(31) - jax.lax.clz(sr))
+                - jnp.int32(1)
+            )
+            pad_s = (jnp.arange(t_local * topk, dtype=jnp.int32) & sm).reshape(
+                t_local, topk
+            )
+            inv_p = jnp.where(
+                l_active, jnp.zeros((t_local, topk), dtype=jnp.int32), pad_s
+            )
+            row_iota = jnp.arange(sr_py, dtype=jnp.int32)[:, None, None]
+            scrubbed = jax.lax.cond(
+                active_cnt < sr,
+                lambda b: b.at[:sr_py].set(
+                    jnp.where(
+                        row_iota >= active_cnt,
+                        jnp.zeros((), dtype=b.dtype),
+                        b[:sr_py],
+                    )
+                ),
+                lambda b: b,
+                raw_out,
+            )
+            return active_cnt, inv_p, scrubbed
+
+        nan_buf = jnp.full((t_local * topk, 1, 128), jnp.bfloat16(float("nan")))
+        act_cnt, inv_r1, out_r1 = jax.jit(_route_and_scrub)(
+            u8_global[t_local:],
+            u8_global,
+            w_local,
+            jnp.asarray([t_local], jnp.int32),
+            nan_buf,
+        )
+        assert int(act_cnt) == 0
+        inv_np = np.asarray(inv_r1)
+        assert inv_np.shape == (t_local, topk)
+        assert np.unique(inv_np).size == 1024
+        assert int(inv_np.min()) == 0 and int(inv_np.max()) == 1023
+        out_r1_np = np.asarray(out_r1)
+        assert not np.isnan(out_r1_np).any()
+        assert np.all(out_r1_np == 0.0)
     finally:
         jax.clear_caches()
         gc.collect()
