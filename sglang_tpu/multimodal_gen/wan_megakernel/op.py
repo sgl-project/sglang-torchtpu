@@ -17,12 +17,19 @@ exchange buffers live inside the call.
 import functools
 
 import jax
+from jax.sharding import PartitionSpec as P
 
 from sglang_tpu.multimodal_gen.wan_megakernel import kernel
 from sglang_tpu.multimodal_gen.wan_megakernel import reference as ref
 from sglang_tpu.multimodal_gen.wan_megakernel.tiling import Tiling
 
 AXES = ("cfg", "sp")
+# In the op's argument order: x, cos, sin; e; k2, v2, keys, key_weights;
+# valid and the weights.
+_ROWS, _BRANCH, _REP = P(AXES), P("cfg"), P()
+_IN_SPECS = (
+    (_ROWS,) * 3 + (_REP,) + (_BRANCH,) * 4 + (_REP,) * (1 + len(kernel.KERNEL_WEIGHTS))
+)
 
 
 def local_stack(
@@ -62,17 +69,11 @@ def local_stack(
 
 
 def sharded_stack(mesh, cfg: ref.Config, tiling: Tiling, sp: int, trace: int = 0):
-    from jax.sharding import PartitionSpec as P
-
-    rows, branch, rep = P(AXES), P("cfg"), P()
     return jax.shard_map(
         functools.partial(local_stack, cfg=cfg, tiling=tiling, sp=sp, trace=trace),
         mesh=mesh,
-        in_specs=(rows, rows, rows, rep)
-        + (branch,) * 4
-        + (rep,)
-        + (rep,) * len(kernel.KERNEL_WEIGHTS),
-        out_specs=rows,
+        in_specs=_IN_SPECS,
+        out_specs=_ROWS,
         check_vma=False,
     )
 
@@ -82,7 +83,6 @@ def build_stack_op(
 ):
     """Register the torch op; call on every rank after distributed init.
     ``trace``: ``kernel.stack``'s xprof regions (SGLANG_TPU_MK_TRACE_REGIONS)."""
-    from jax.sharding import PartitionSpec as P
     from torch_tpu._internal.pallas import get_pallas_mesh
 
     from sglang_tpu.pallas_jax_op import cpu_export_jax_op
@@ -127,7 +127,6 @@ def build_stack_op(
             vecs,
         )
 
-    rows, branch, rep = P(AXES), P("cfg"), P()
     regions = f"_tr{trace}" if trace else ""
     return cpu_export_jax_op(
         f"sglang_tpu_pallas::wan_stack_cfg{cfg_ranks}_sp{sp}_L{cfg.layers}"
@@ -135,9 +134,6 @@ def build_stack_op(
         f"{tiling.opt_suffix()}{regions}",
         stack,
         mesh=mesh,
-        input_partition_specs=(rows, rows, rows, rep)
-        + (branch,) * 4
-        + (rep,)
-        + (rep,) * len(kernel.KERNEL_WEIGHTS),
-        output_partition_specs=(rows,),
+        input_partition_specs=_IN_SPECS,
+        output_partition_specs=(_ROWS,),
     )

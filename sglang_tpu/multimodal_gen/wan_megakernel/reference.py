@@ -60,9 +60,6 @@ class Config:
         return (d - 4 * (d // 6), 2 * (d // 6), 2 * (d // 6))
 
 
-WAN22_A14B = Config()
-
-
 def small_config(layers=2, heads=4, ffn=1024, text_len=64) -> Config:
     """A test-sized stack (head_dim stays 128)."""
     return Config(
@@ -73,9 +70,7 @@ def small_config(layers=2, heads=4, ffn=1024, text_len=64) -> Config:
 # ----------------------------------------------------------------- RoPE
 
 
-def rope_angles(
-    frames: int, height: int, width: int, cfg: Config = WAN22_A14B
-) -> np.ndarray:
+def rope_angles(frames: int, height: int, width: int, cfg: Config) -> np.ndarray:
     """``[F*H*W, head_dim/2]`` float64 rotation angles, row-major (f, h, w) tokens.
 
     Pair ``i`` of a head rotates by ``pos_axis * theta^(-2j/d_axis)``: the
@@ -111,7 +106,7 @@ def rope_tables(
     return cos.astype(np.float32), sin.astype(np.float32)
 
 
-def qk_order(cfg: Config = WAN22_A14B) -> np.ndarray:
+def qk_order(cfg: Config) -> np.ndarray:
     """Column order of q and k: within each head, even dims then odd dims."""
     d = cfg.head_dim
     one = np.concatenate([np.arange(0, d, 2), np.arange(1, d, 2)])
@@ -128,9 +123,7 @@ def rope_split(x: jax.Array, cos: jax.Array, sin: jax.Array) -> jax.Array:
 # -------------------------------------------------------------- weights
 
 
-def pack_layer(
-    raw: Mapping[str, np.ndarray], cfg: Config = WAN22_A14B
-) -> dict[str, np.ndarray]:
+def pack_layer(raw: Mapping[str, np.ndarray], cfg: Config) -> dict[str, np.ndarray]:
     """One block's checkpoint tensors (diffusers names under ``blocks.{i}.``, any
     float dtype; ``random_layer``'s keys) in the kernel's layout: matrices
     ``[in, out]`` f32 (cast to bf16 by the caller), vectors ``[1, n]`` f32. Also
@@ -266,7 +259,7 @@ def _mm(a: jax.Array, w: jax.Array) -> jax.Array:
 def cross_kv(
     ctx: jax.Array,
     w: Mapping[str, jax.Array],
-    cfg: Config = WAN22_A14B,
+    cfg: Config,
     mode: str = "bf16",
 ):
     """``(k2, v2)`` ``[T_ctx, H]`` of one layer: the text side of cross-attention."""
@@ -285,7 +278,7 @@ def block(
     cos,
     sin,
     w,
-    cfg: Config = WAN22_A14B,
+    cfg: Config,
     *,
     keys: int | None = None,
     mode: str = "bf16",
@@ -332,7 +325,7 @@ def stack(
     cos,
     sin,
     weights,
-    cfg: Config = WAN22_A14B,
+    cfg: Config,
     *,
     keys=None,
     mode="bf16",

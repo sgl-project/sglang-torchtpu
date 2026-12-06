@@ -47,7 +47,11 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.multimodal_gen.wan_megakernel import reference as ref
-from sglang_tpu.multimodal_gen.wan_megakernel.tiling import Tiling
+from sglang_tpu.multimodal_gen.wan_megakernel.tiling import (
+    CHUNK_ROWS,
+    VMEM_LIMIT_BYTES,
+    Tiling,
+)
 
 F32, BF16 = jnp.float32, jnp.bfloat16
 LAST = (((1,), (1,)), ((), ()))  # a @ b.T
@@ -71,6 +75,9 @@ ROW_HEADROOM, ROW_FLOOR = 80.0, 2.0**-80
 # Squared norms summed on the MXU from bf16-rounded squares: relative error
 # under 2^-8 (2^-9 a term, summed); this factor keeps them upper bounds.
 NORM_SLACK = 1.0 + 2.0**-6
+# Row-chunk DMAs a weight tile streams in, several in flight at once (H and F
+# are multiples of 128: Tiling.check).
+NS = 4
 
 # One f32 row of each layer's vectors (``pack_kernel_weights``): name -> length.
 _VEC_ORDER = (
@@ -293,7 +300,7 @@ def _kernel(
     S = R * P
     L = e_ref.shape[0]
     TN = tiling.cols
-    chunk = tiling.chunk_rows
+    chunk = CHUNK_ROWS
     eps = cfg.eps
     me = lax.axis_index(axis) if P > 1 else 0
     valid = meta_ref[0]
@@ -332,8 +339,6 @@ def _kernel(
 
         return jax.named_scope(name) if trace >= level else contextlib.nullcontext()
 
-    NS = tiling.weight_splits
-
     def wcopies(src, ring_ref, slot, sem):
         """A weight tile ``src`` -> ``ring_ref[slot]`` as ``NS`` row-chunk DMAs, each
         on its own semaphore ``sem[slot, c]`` (several DMAs in flight per tile)."""
@@ -362,7 +367,7 @@ def _kernel(
     def layer_norm_rows(src, rs):
         """Rows ``rs`` of ``src`` (bf16) layer-normalized, in f32. The mean and the
         mean square come from one sweep, so no second reduction runs over the rows
-        minus their mean; at [chunk_rows, H] that halves the loop's spills."""
+        minus their mean; at [CHUNK_ROWS, H] that halves the loop's spills."""
         xs = src[rs, :].astype(F32)
         mean = jnp.mean(xs, axis=1, keepdims=True)
         # E[x^2] - mean^2 loses precision only when |mean| >> std; the max keeps
@@ -656,14 +661,9 @@ def _kernel(
             for o in range(P):
                 dst = kmax_in.at[parity, me]
                 if P == 1:
-                    if o == 0:
-                        c = copy(
-                            kpeak,
-                            kmax_in.at[parity, 0],
-                            kpk_sem.at[1],
-                        )
-                        c.start()
-                        c.wait()
+                    c = copy(kpeak, kmax_in.at[parity, 0], kpk_sem.at[1])
+                    c.start()
+                    c.wait()
                     continue
                 local = copy(kpeak, dst, kpk_sem.at[1])
                 remote = pltpu.make_async_remote_copy(
@@ -1094,9 +1094,6 @@ def _kernel(
             def by_count(fn):
                 """``fn(nk)`` for this device's key count: one of ``counts``, else
                 ``T`` (every text row)."""
-                if not counts:
-                    fn(T)
-                    return
                 rest = True
                 for nk in counts:
                     pl.when(keys == nk)(functools.partial(fn, nk))
@@ -1112,7 +1109,7 @@ def _kernel(
             # Every stream's tile 0 goes into slot 0, started once the previous
             # stream's loop is done (both slots free): a LayerNorm, the cross-
             # attention or a row tile's end lies between, longer than the copy.
-            def proj(w_ref, src, epilogue, split=None):
+            def proj(w_ref, src, epilogue, split):
                 """``epilogue(i, cols, src @ W tile i [TC, TN] f32)`` over H/TN tiles,
                 tile 0 already started. pipelined_epilogues: ``split = (produce,
                 consume)``, the epilogue as ``produce(i, cols, y)`` and ``consume(i,
@@ -1125,7 +1122,7 @@ def _kernel(
                     y = matmul(i, slot)
                     epilogue(i, pl.ds(pl.multiple_of(i * TN, TN), TN), y)
 
-                if not (pipe and split):
+                if not pipe:
                     _stream(nh, weights(w_ref), body)
                     return
 
@@ -1658,7 +1655,7 @@ def stack(
         input_output_aliases={1: 0},
         compiler_params=pltpu.CompilerParams(
             collective_id=_COLLECTIVE_ID if P > 1 else None,
-            vmem_limit_bytes=tiling.vmem_limit_bytes,
+            vmem_limit_bytes=VMEM_LIMIT_BYTES,
             **({} if tiling.dma_bounds_checks else {"disable_bounds_checks": True}),
             **({} if tiling.semaphore_checks else {"disable_semaphore_checks": True}),
         ),

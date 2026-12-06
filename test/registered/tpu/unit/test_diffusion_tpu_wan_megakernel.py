@@ -155,7 +155,6 @@ def _tiling():
         block_q=128,
         block_kv=256,
         sub_kv=128,
-        chunk_rows=64,
         down_cols=256,
     )
 
@@ -670,12 +669,8 @@ class TestKernelInterpret(CustomTestCase):
         self,
         softmax="auto",
         qk_scale=1.0,
-        layers=1,
         tiling=None,
         dma="on_wait",
-        rows=256,
-        err_factor=1.1,
-        want_tol=1e-2,
         heads=4,
         text_len=64,
         text_real=None,
@@ -686,9 +681,7 @@ class TestKernelInterpret(CustomTestCase):
         keys of ``pack.cross_keys`` (else every text row). Returns the real rows'
         output and the keys attended to."""
         case = _case(
-            layers=layers,
             qk_scale=qk_scale,
-            rows=rows,
             heads=heads,
             text_len=text_len,
             text_real=text_real,
@@ -707,8 +700,8 @@ class TestKernelInterpret(CustomTestCase):
         self.assertTrue(np.isfinite(got).all())
         err, ref_err = _rel(got, gold, valid), _rel(want, gold, valid)
         # The kernel's error against the f32 model is the bf16 reference's own.
-        self.assertLess(err, err_factor * ref_err + 1e-4, (err, ref_err))
-        self.assertLess(_rel(got, want, valid), want_tol)
+        self.assertLess(err, 1.1 * ref_err + 1e-4, (err, ref_err))
+        self.assertLess(_rel(got, want, valid), 1e-2)
         return got[:valid], None if keys is None else int(keys[0])
 
     def test_auto_softmax(self):
@@ -905,8 +898,7 @@ class TestKernelInterpret(CustomTestCase):
         all-rows kernel's output up to f32 rounding of the sums); 62 -> 64 keys in
         equal shares; with six heads (three K2/V2 groups of two, so the slots
         alternate, each in steps of one head) and eager DMAs, 100 -> 128 keys."""
-        full, keys = self._run(text_len=256, text_real=40)
-        self.assertIsNone(keys)
+        full, _ = self._run(text_len=256, text_real=40)
         got, keys = self._run(text_len=256, text_real=40, unique=True)
         self.assertEqual(keys, 64)
         self.assertLess(_rel(got, full, len(got)), 1e-3)
@@ -926,8 +918,7 @@ class TestKernelInterpret(CustomTestCase):
         """At sglang's text length (512 rows) a 200-row prompt attends to 256 keys,
         the largest count's loop: the all-rows output up to f32 rounding of the
         sums."""
-        full, keys = self._run(text_len=512, text_real=200)
-        self.assertIsNone(keys)
+        full, _ = self._run(text_len=512, text_real=200)
         got, keys = self._run(text_len=512, text_real=200, unique=True)
         self.assertEqual(keys, 256)
         self.assertLess(_rel(got, full, len(got)), 1e-3)
@@ -1013,7 +1004,6 @@ class TestKernelInterpret(CustomTestCase):
             block_q=128,
             block_kv=256,
             sub_kv=128,
-            chunk_rows=64,
             down_cols=128,
         )
         for dma in ("eager", "on_wait"):
