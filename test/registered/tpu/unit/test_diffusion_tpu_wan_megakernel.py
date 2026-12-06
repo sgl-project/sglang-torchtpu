@@ -597,11 +597,7 @@ class TestRealBlocks(CustomTestCase):
 
         cfg, tiling = self.cfg, _tiling()
         got = pack.pack_blocks(
-            self.model,
-            cfg,
-            tiling.cols,
-            down_cols=tiling.down_cols,
-            free_originals=False,
+            copy.deepcopy(self.model), cfg, tiling.cols, down_cols=tiling.down_cols
         )
         want = mk.pack_kernel_weights(self._reference_weights(), cfg, tiling)
         for name in pack.WEIGHT_ORDER:
@@ -633,11 +629,7 @@ class TestRealBlocks(CustomTestCase):
 
         cfg, tiling, seen = self.cfg, _tiling(), self.seen
         weights = pack.pack_blocks(
-            self.model,
-            cfg,
-            tiling.cols,
-            down_cols=tiling.down_cols,
-            free_originals=False,
+            copy.deepcopy(self.model), cfg, tiling.cols, down_cols=tiling.down_cols
         )
         k2, v2 = pack.cross_kv(self.model, seen["ctx"].to(torch.bfloat16), cfg)
         keys, key_weights = pack.cross_keys(k2, v2, tiling.cross_keys)
@@ -1349,6 +1341,7 @@ class TestPack(CustomTestCase):
                     fc_in=lin("ffn.net.0.proj"), fc_out=lin("ffn.net.2")
                 ),
                 scale_shift_table=torch.from_numpy(raws_["scale_shift_table"]).float(),
+                to=lambda device: None,  # pack_blocks' host staging: CPU already
             )
             blocks.append(b)
         return types.SimpleNamespace(
@@ -1379,14 +1372,7 @@ class TestPack(CustomTestCase):
             for r in self.raws
         ]
         st = ref.stack_layers([ref.pack_layer(r, cfg) for r in raws16])
-        got = pack.pack_blocks(
-            model,
-            cfg,
-            tiling.cols,
-            down_cols=tiling.down_cols,
-            free_originals=False,
-            stage_on_host=False,
-        )
+        got = pack.pack_blocks(model, cfg, tiling.cols, down_cols=tiling.down_cols)
         want = mk.pack_kernel_weights(st, cfg, tiling)
         for name in pack.WEIGHT_ORDER:
             with self.subTest(name=name):
@@ -1398,11 +1384,10 @@ class TestPack(CustomTestCase):
             pack.modulation_tables(model).numpy(), st["table"]
         )
 
-    def test_free_originals(self):
-        """With free_originals (as the hook packs) the same stacks, and exactly the
-        eight packed projections' weights are emptied: biases, norms, tables and
-        the cross-attention K/V projections (``pack.cross_kv`` reads them every
-        request) stay."""
+    def test_frees_the_packed_projections(self):
+        """Exactly the eight packed projections' weights are emptied: biases,
+        norms, tables and the cross-attention K/V projections (``pack.cross_kv``
+        reads them every request) stay."""
         import torch
 
         from sglang_tpu.multimodal_gen.wan_megakernel import pack
@@ -1410,12 +1395,7 @@ class TestPack(CustomTestCase):
         cfg, tiling = self.cfg, _tiling()
         kept = self._model(cfg, self.raws)
         model = self._model(cfg, self.raws)
-        want = pack.pack_blocks(
-            kept, cfg, tiling.cols, down_cols=tiling.down_cols, free_originals=False
-        )
-        got = pack.pack_blocks(model, cfg, tiling.cols, down_cols=tiling.down_cols)
-        for name in pack.WEIGHT_ORDER:
-            self.assertTrue(torch.equal(got[name], want[name]), name)
+        pack.pack_blocks(model, cfg, tiling.cols, down_cols=tiling.down_cols)
         freed = {
             "to_q.weight",
             "to_k.weight",

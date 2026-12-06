@@ -118,27 +118,20 @@ def _get(module: nn.Module, path: str) -> nn.Module:
 
 @torch.no_grad()
 def pack_blocks(
-    model,
-    cfg: ref.Config,
-    cols: int,
-    *,
-    down_cols: int,
-    free_originals: bool = True,
-    stage_on_host: bool = True,
+    model, cfg: ref.Config, cols: int, *, down_cols: int
 ) -> dict[str, torch.Tensor]:
     """Stack the blocks' weights in the kernel's layout on their device.
 
-    ``stage_on_host``: the blocks move to host memory first, the stacks are
-    built from there one layer at a time, then the blocks' remaining tensors
-    (norms, biases, tables, cross K/V projections) move back. On device that
-    needs max(blocks, stacks) instead of their sum.
+    The blocks move to host memory first, the stacks are built from there one
+    layer at a time (each block's projections freed once copied), then the
+    blocks' remaining tensors (norms, biases, tables, cross K/V projections)
+    move back. On device that needs max(blocks, stacks) instead of their sum.
     """
     blocks = list(model.blocks)
     device = blocks[0].to_q.weight.device
-    if stage_on_host and device.type != "cpu":
-        for b in blocks:
-            b.to("cpu")
-        _sync(device)
+    for b in blocks:
+        b.to("cpu")
+    _sync(device)
     host_order = _qk_order(cfg, blocks[0].to_q.weight.device)
     first = _layer_tensors(blocks[0], cols, host_order, down_cols)
     packed = {
@@ -157,17 +150,15 @@ def pack_blocks(
         for name, t in layer.items():
             packed[name][i].copy_(t.contiguous().to(packed[name].dtype))
         del layer
-        if free_originals:
-            _sync(device)
-            for path, attr in _PROJ_PARAMS:
-                p = getattr(_get(b, path), attr)
-                p.data = torch.empty(0, dtype=p.dtype, device=p.device)
+        _sync(device)
+        for path, attr in _PROJ_PARAMS:
+            p = getattr(_get(b, path), attr)
+            p.data = torch.empty(0, dtype=p.dtype, device=p.device)
         if i == 0:
             first = None
-    if stage_on_host and device.type != "cpu":
-        for b in blocks:
-            b.to(device)
-        _sync(device)
+    for b in blocks:
+        b.to(device)
+    _sync(device)
     return {name: packed[name] for name in WEIGHT_ORDER}
 
 
