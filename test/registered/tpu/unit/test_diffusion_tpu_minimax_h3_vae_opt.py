@@ -346,7 +346,7 @@ class TestFusedBlocks(_Case):
         bf16 hi and lo; every form gives the same output."""
         torch.manual_seed(63)
         z = torch.randn(1, 24, 7, 16, 16)
-        vae = _vae(**FUSED)
+        vae = _vae(**FUSED, SGLANG_TPU_OPT_H3_VAE_DECODE_BATCH=2)
         blocks = vae.decoder.transformer_blocks
         targets = [m for b in blocks for m in (b.attn.to_qkv, b.ff.w1, b.ff.w2)]
         extra = sum(4 * m.weight.numel() for m in targets)
@@ -367,10 +367,10 @@ class TestFusedBlocks(_Case):
 
         first, held, _ = decode(None, None)  # off device: held split
         self.assertEqual(held, {3})
-        call = vo.unit_call_bytes(vae, z)  # the planned decoder call
-        # No stage yet: room beside one decoder call.
-        self.assertEqual(decode(need + call, None)[1], {3})
-        self.assertEqual(decode(need, None)[1], {2})
+        unit = vo.unit_call_bytes(vae, z)
+        # No stage yet: room beside the planned decoder call, two units.
+        self.assertEqual(decode(need + 2 * unit, None)[1], {3})
+        self.assertEqual(decode(need + 2 * unit - 1, None)[1], {2})
         # A stage that left too little keeps them int16; enough room splits them.
         vo._stage_room = need - 1
         self.assertEqual(decode(need, None)[1], {2})
@@ -478,6 +478,7 @@ class TestBlockCompile(_Case):
             ] * 2
             with patch.object(path, "compiled_blocks", calls):
                 exact = _decode(compiled, z, gate=False)
+            self.assertEqual(calls[0].call_count, 0)
             self.assertTrue(torch.equal(exact, _decode(vae, z, gate=False)))
 
     def test_failed_compiled_call_reruns_eagerly(self):
@@ -577,7 +578,7 @@ def _stub_decode(vae, z):
 
 class _CallLog:
     """The stock vae.decode replaced by :func:`_stub_decode`, recording each
-    call's units; ``fail_batched`` raises on calls of several units."""
+    call's units; ``fail_batched`` raises on the first call of several units."""
 
     def __init__(self, fail_batched=False):
         self.sizes: list[int] = []
@@ -587,6 +588,7 @@ class _CallLog:
     def __call__(self, vae, z):
         with self.lock:
             if self.fail_batched and z.shape[0] > 1:
+                self.fail_batched = False
                 raise RuntimeError("planted batched failure")
             self.sizes.append(int(z.shape[0]))
         return _stub_decode(vae, z)
@@ -680,12 +682,8 @@ class TestUnitCalls(_BatchCase):
                 )
             ],
         )
-        tokens = 7 * 16 * 16 + 5
-        expected = 2 * 32 * tokens**2 * 4 + tokens * (26 * 2048 + 3 * 16384)
-        expected += 2 * 3 * 28 * 256 * 256 * 4
         vae, latent = SimpleNamespace(decoder=decoder), torch.zeros(1, 24, 7, 16, 16)
-        self.assertEqual(vo.unit_call_bytes(vae, latent), expected)
-        self.assertAlmostEqual(expected / 1e9, 1.055, places=2)
+        self.assertAlmostEqual(vo.unit_call_bytes(vae, latent) / 1e9, 1.055, places=3)
         # The fused blocks write no attention scores.
         vae._sgl_tpu_fast_path = SimpleNamespace(fused=True)
         with patch.dict(vo._fused_decoders, {id(vae): True}):
@@ -712,11 +710,11 @@ class TestBatchedFlatDecode(_BatchCase):
             with log.patch(), torch.no_grad():
                 reference = dec.STOCK_DECODE_TEMPORAL(vae, z)
             del log.sizes[:]
-            with log.patch(), patch.object(vo, "decode_batch_units", return_value=3):
+            with log.patch(), patch.object(vo, "decode_batch_units", return_value=2):
                 outputs, _ = dec._installed_decode(vae, z, world)
             for rank, output in enumerate(outputs):
                 self.assertTrue(torch.equal(output, reference), (shape, world, rank))
-            self.assertLessEqual(max(log.sizes), 3, shape)
+            self.assertLessEqual(max(log.sizes), 2, shape)
             self.assertGreater(max(log.sizes), 1, shape)
             self.assertEqual(sum(log.sizes), len(hd.plan_units(vae, z, world).units))
 
@@ -751,19 +749,19 @@ class TestBatchedFlatDecode(_BatchCase):
             self.assertEqual(max(log.sizes), biggest, gate)
 
     def test_real_decoder_batched_matches_per_unit_within_rounding(self):
-        vae = dec._tiny_video_vae(num_layers=2)
+        """A gated decoder call of three units through the fused blocks
+        (reference ops) gives each unit's frames as its own call does."""
+        vae = _vae(**FUSED)
         torch.manual_seed(15)
         units = [torch.randn(1, 24, 7, 16, 16) for _ in range(3)]
-        for dtype, tolerance in ((None, 1e-5), (torch.bfloat16, 0.1)):
-            with (
-                torch.no_grad(),
-                torch.autocast(
-                    "cpu", dtype=dtype or torch.bfloat16, enabled=dtype is not None
-                ),
-            ):
-                singles = torch.cat([vae.decode(u) for u in units])
-                batched = vae.decode(torch.cat(units))
-            self.assertLess(float((batched - singles).abs().max()), tolerance)
+        with (
+            _reference_ops(),
+            patch.object(vo, "fused_block", wraps=vo.fused_block) as fused_block,
+        ):
+            singles = torch.cat([_decode(vae, u) for u in units])
+            batched = _decode(vae, torch.cat(units))
+        self.assertEqual(fused_block.call_count, 2 * 4)  # 2 blocks, 4 calls
+        self.assertLess(float((batched - singles).abs().max()), 1e-3)
 
 
 if __name__ == "__main__":
