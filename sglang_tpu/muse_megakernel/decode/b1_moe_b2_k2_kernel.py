@@ -60,6 +60,7 @@ from sglang_tpu.muse_megakernel.decode.b1_moe_b2_b16_kernel import (
     _prepare_rep_b16_setup,
     _run_rep_fnorm_epilogue,
 )
+from sglang_tpu.muse_megakernel.decode import b1_moe_b2_kernel as _mkb_mod
 from sglang_tpu.muse_megakernel.decode.b1_moe_b2_kernel import (
     _alias_b2_weights,
     _alias_w_post_buf,
@@ -94,6 +95,22 @@ _REP_B1_SUPPORTS_PRESTARTED_WO = (
 )
 _HAS_PLAN_VALID_TOKENS = (
     "valid_tokens" in inspect.signature(plan_and_prime_muse_sparse_from_vmem).parameters
+)
+_resolve_step_c_pg_hbm_stride = getattr(_mkb_mod, "resolve_step_c_pg_hbm_stride", None)
+_RPA_PLAN_SUPPORTS_PG_IN_HBM = (
+    "pg_in_hbm" in inspect.signature(_mkb_mod.resolve_step_c_rpa_plan).parameters
+)
+_QUEST_PLAN_SUPPORTS_PG_IN_HBM = (
+    "pg_in_hbm" in inspect.signature(_mkb_mod._resolve_quest_rpad_plan).parameters
+)
+_RUN_RPAD_SUPPORTS_PG_HBM = (
+    "pg_hbm_buf" in inspect.signature(_mkb_mod._run_rpad_vmem_maybe_short).parameters
+)
+_HAS_PG_HBM_API = (
+    (_resolve_step_c_pg_hbm_stride is not None)
+    and _RPA_PLAN_SUPPORTS_PG_IN_HBM
+    and _QUEST_PLAN_SUPPORTS_PG_IN_HBM
+    and _RUN_RPAD_SUPPORTS_PG_HBM
 )
 
 
@@ -271,11 +288,14 @@ def _build_rpad_scope_plan(
     allow_b128_swa_g16: bool = False,
     k_summary: jax.Array | None = None,
     extra_smem_words: int = 0,
+    k2_fused: bool = True,
+    pg_in_hbm: bool = False,
 ) -> dict:
     """Resolve one layer's Step (c) RPAd plan and Scope-2 VMEM/SMEM shapes."""
     from jax.experimental.pallas import tpu as pltpu
     from sglang_tpu.attention.pallas.rpa_v3_decode_fast import align_to, cdiv
 
+    rpa_plan_kw = {"pg_in_hbm": pg_in_hbm} if _RPA_PLAN_SUPPORTS_PG_IN_HBM else {}
     cfg_rpa, one_blk, slot_pg, grp_vec, is_ok = resolve_step_c_rpa_plan(
         rpa_mode_str,
         sliding_window=sliding_window,
@@ -289,8 +309,9 @@ def _build_rpad_scope_plan(
         has_shared_prefix=has_shared_prefix,
         allow_large_b=allow_large_b,
         world_size=world_size,
-        k2_fused=True,
+        k2_fused=k2_fused,
         allow_b128_swa_g16=allow_b128_swa_g16,
+        **rpa_plan_kw,
     )
     if not is_ok:
         raise ValueError(
@@ -313,14 +334,16 @@ def _build_rpad_scope_plan(
     max_blks_sh = (
         cdiv(max(pages_per_seq, 1), cfg_rpa.max_ring_pages) if sh_grp > 0 else 0
     )
+    pg_smem_words = 0 if pg_in_hbm else max_num_seqs * pages_per_seq
     sh_smem_words = 4 * max(sh_grp * max_blks_sh, 0)
-    if (max_num_seqs * pages_per_seq + 2 + cfg_rpa.num_slots + sh_smem_words) * 4 > 960 * 1024:
+    if (pg_smem_words + 2 + cfg_rpa.num_slots + sh_smem_words) * 4 > 960 * 1024:
         sh_smem_words = 0
     smem_words = (
         2
         + cfg_rpa.num_slots
         + max(4 * max(max_num_seqs * max_blks_4k, 0), sh_smem_words)
     )
+    q_plan_kw = {"pg_in_hbm": pg_in_hbm} if _QUEST_PLAN_SUPPORTS_PG_IN_HBM else {}
     q_plan = _resolve_quest_rpad_plan(
         k_summary,
         rpa_cfg=cfg_rpa,
@@ -331,6 +354,7 @@ def _build_rpad_scope_plan(
         extra_smem_words=extra_smem_words,
         kv_pack_dense2=kv_pack_dense2,
         kv_pack_bd4=kv_pack_bd4,
+        **q_plan_kw,
     )
     smem_words = q_plan["smem_words"]
     rg_grp = (
@@ -341,6 +365,7 @@ def _build_rpad_scope_plan(
         (None, 0)
         if (
             replicated
+            or pg_in_hbm
             or (short_full_cap is not None and short_full_cap <= 0)
             or getattr(cfg_rpa, "duo_sink_tokens", 0) > 0
         )
@@ -482,6 +507,22 @@ def _validate_k2_layer_parity(
             )
 
 
+def _pg_hbm_call_kw(
+    rpa_pg_stride: int, pg_hbm_buf, pg_hbm_meta, pg_hbm_sem
+) -> dict:
+    """Return ``pg_hbm_*`` kwargs for ``_run_rpad_vmem_maybe_short`` when HBM staging is active."""
+    if rpa_pg_stride <= 0 or pg_hbm_buf is None or (not _RUN_RPAD_SUPPORTS_PG_HBM):
+        return {}
+    from jax.experimental import pallas as pl
+
+    buf = (
+        pg_hbm_buf
+        if rpa_pg_stride == pg_hbm_buf.shape[0] // 2
+        else pg_hbm_buf.at[pl.ds(0, 2 * rpa_pg_stride)]
+    )
+    return dict(pg_hbm_buf=buf, pg_hbm_meta=pg_hbm_meta, pg_hbm_sem=pg_hbm_sem)
+
+
 def _q_roll_bd4_inplace(rpad_q_vmem, *, interpret_mode: bool) -> None:
     """Populate TP=16 bd4 sublanes 8..15 with ``[0, Q]`` matching ``[Q, 0]`` in 0..7."""
     from jax.experimental import pallas as pl
@@ -584,6 +625,8 @@ def _k2_chip_sharded_kernel(
     quest_smem_base_a: int = 0,
     quest_smem_base_b: int = 0,
     chip_pair_moe: bool = True,
+    pg_stride_a: int = 0,
+    pg_stride_b: int = 0,
 ) -> None:
     """Pallas TPU kernel body for chip-sharded 2-scope K=2 Step (c)."""
     from jax.experimental import pallas as pl
@@ -599,8 +642,8 @@ def _k2_chip_sharded_kernel(
     fp_a = next(it) if has_free_params else None
     fp_b = next(it) if has_free_params else None
     kv_lens_ref = next(it)
-    page_indices_a = next(it)
-    page_indices_b = next(it)
+    page_indices_a = next(it) if pg_stride_a <= 0 else None
+    page_indices_b = next(it) if pg_stride_b <= 0 else None
     cu_q_lens_ref = next(it)
     cu_kv_lens_ref = next(it)
     dist_a = next(it)
@@ -673,6 +716,10 @@ def _k2_chip_sharded_kernel(
     lay_b = _unpack_layer(rep_meta_b, spec_slot_b, fp_b, page_indices_b, dist_b)
     k_summary_a_hbm = next(it) if has_quest_a else None
     k_summary_b_hbm = next(it) if has_quest_b else None
+    if pg_stride_a > 0:
+        lay_a["page_indices_ref"] = next(it)
+    if pg_stride_b > 0:
+        lay_b["page_indices_ref"] = next(it)
 
     # 4. Output refs
     if final_norm_only_b:
@@ -840,6 +887,10 @@ def _k2_chip_sharded_kernel(
             _quest_n_kmm_slots(rpa_cfg_b) if has_quest_b else 0,
         ),
     )
+    any_pg_hbm = (pg_stride_a > 0) or (pg_stride_b > 0)
+    pg_hbm_buf = next(it) if any_pg_hbm else None
+    pg_hbm_meta = next(it) if any_pg_hbm else None
+    pg_hbm_sem = next(it) if any_pg_hbm else None
     vecs_vmem = next(it)
     rpad_q_outer = next(it) if split_b2_rpad else None
     rpad_gate_outer = next(it) if split_b2_rpad else None
@@ -917,6 +968,7 @@ def _k2_chip_sharded_kernel(
         rpa_has_quest: bool = False,
         rpa_quest_smem_base: int = 0,
         k_summary_hbm=None,
+        rpa_pg_stride: int = 0,
     ) -> None:
         v = v_shared
         bkv_sems = (
@@ -1507,6 +1559,7 @@ def _k2_chip_sharded_kernel(
                 quest_words_vmem_ref=quest_refs[2],
                 quest_dma_sem=quest_dma_sem,
                 quest_smem_base=rpa_quest_smem_base,
+                **_pg_hbm_call_kw(rpa_pg_stride, pg_hbm_buf, pg_hbm_meta, pg_hbm_sem),
             )
             if next_lay_vecs_hbm is not None:
                 pltpu.make_async_copy(next_lay_vecs_hbm, vecs_vmem, s_out_sem.at[0]).wait()
@@ -1716,6 +1769,7 @@ def _k2_chip_sharded_kernel(
         rpa_has_quest=has_quest_a,
         rpa_quest_smem_base=quest_smem_base_a,
         k_summary_hbm=k_summary_a_hbm,
+        rpa_pg_stride=pg_stride_a,
     )
     _run_layer(
         lay_b,
@@ -1745,6 +1799,7 @@ def _k2_chip_sharded_kernel(
         rpa_has_quest=has_quest_b,
         rpa_quest_smem_base=quest_smem_base_b,
         k_summary_hbm=k_summary_b_hbm,
+        rpa_pg_stride=pg_stride_b,
     )
 
 
@@ -1833,6 +1888,8 @@ def _k2_chip_sharded_3scope_kernel(
     quest_smem_base_b: int = 0,
     chip_pair_moe: bool = True,
     compact_imem: bool = False,
+    pg_stride_a: int = 0,
+    pg_stride_b: int = 0,
 ) -> None:
     """Pallas TPU kernel body for chip-sharded 3-scope K=2 Step (c) (``B = 256``)."""
     from jax.experimental import pallas as pl
@@ -1861,8 +1918,8 @@ def _k2_chip_sharded_3scope_kernel(
     fp_a = next(it) if has_free_params else None
     fp_b = next(it) if has_free_params else None
     kv_lens_ref = next(it)
-    page_indices_a = next(it)
-    page_indices_b = next(it)
+    page_indices_a = next(it) if pg_stride_a <= 0 else None
+    page_indices_b = next(it) if pg_stride_b <= 0 else None
     cu_q_lens_ref = next(it)
     cu_kv_lens_ref = next(it)
     dist_a = next(it)
@@ -1933,6 +1990,10 @@ def _k2_chip_sharded_3scope_kernel(
     lay_b = _unpack_layer(rep_meta_b, spec_slot_b, fp_b, page_indices_b, dist_b)
     k_summary_a_hbm = next(it) if has_quest_a else None
     k_summary_b_hbm = next(it) if has_quest_b else None
+    if pg_stride_a > 0:
+        lay_a["page_indices_ref"] = next(it)
+    if pg_stride_b > 0:
+        lay_b["page_indices_ref"] = next(it)
 
     if final_norm_only_b:
         out_hidden_ref = next(it)
@@ -2064,6 +2125,10 @@ def _k2_chip_sharded_3scope_kernel(
             _quest_n_kmm_slots(rpa_cfg_b) if has_quest_b else 0,
         ),
     )
+    any_pg_hbm = (pg_stride_a > 0) or (pg_stride_b > 0)
+    pg_hbm_buf = next(it) if any_pg_hbm else None
+    pg_hbm_meta = next(it) if any_pg_hbm else None
+    pg_hbm_sem = next(it) if any_pg_hbm else None
     vecs_vmem = next(it)
     outer_b2_next_in = next(it) if outer_b2_nobar else None
     outer_b2_mate_tok = next(it) if outer_b2_nobar else None
@@ -2143,6 +2208,7 @@ def _k2_chip_sharded_3scope_kernel(
         rpa_has_quest: bool = False,
         rpa_quest_smem_base: int = 0,
         k_summary_hbm=None,
+        rpa_pg_stride: int = 0,
     ) -> None:
         v = v_shared
         bkv_sems = (
@@ -2766,6 +2832,7 @@ def _k2_chip_sharded_3scope_kernel(
                 quest_words_vmem_ref=quest_refs[2],
                 quest_dma_sem=quest_dma_sem,
                 quest_smem_base=rpa_quest_smem_base,
+                **_pg_hbm_call_kw(rpa_pg_stride, pg_hbm_buf, pg_hbm_meta, pg_hbm_sem),
             )
             if next_lay_vecs_hbm is not None:
                 pltpu.make_async_copy(next_lay_vecs_hbm, vecs_vmem, s_out_sem.at[0]).wait()
@@ -2995,6 +3062,7 @@ def _k2_chip_sharded_3scope_kernel(
         rpa_has_quest=has_quest_a,
         rpa_quest_smem_base=quest_smem_base_a,
         k_summary_hbm=k_summary_a_hbm,
+        rpa_pg_stride=pg_stride_a,
     )
     _run_layer_b3(
         lay_b,
@@ -3025,6 +3093,7 @@ def _k2_chip_sharded_3scope_kernel(
         rpa_has_quest=has_quest_b,
         rpa_quest_smem_base=quest_smem_base_b,
         k_summary_hbm=k_summary_b_hbm,
+        rpa_pg_stride=pg_stride_b,
     )
 
 
@@ -3292,52 +3361,103 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
     sh_grp_b = max_num_seqs // (dist_len_b - 3) if (dist_len_b > 3 and max_num_seqs % (dist_len_b - 3) == 0) else 0
 
     homo_swa_pair = (eff_sw_a is not None) and (eff_sw_b is not None or final_norm_only_b)
-    plan_a = _build_rpad_scope_plan(
-        world_size=world_size,
-        rows=rows,
-        qkv_cols=qkv_cols,
-        max_num_seqs=max_num_seqs,
-        pages_per_seq=pps_a,
-        phys_page_rows=phys_a,
-        kv_dtype=kv_flat_a.dtype,
-        sliding_window=eff_sw_a,
-        rpa_mode_str=rpa_mode_str_a,
-        kv_pack_dense2=kv_pack_dense2,
-        kv_pack_bd4=kv_pack_bd4,
-        shared_group_size=sh_grp_a,
-        has_shared_prefix=(dist_len_a > 3),
-        allow_large_b=allow_large_b,
-        replicated=False,
-        short_full_cap=short_full_cap,
-        allow_b128_swa_g16=homo_swa_pair,
-        k_summary=k_summary_a,
-        extra_smem_words=(int(eff_pg_b.size) if (pg_b_in is not page_indices_a) else 0),
+    cand_pg_hbm_a = (
+        _HAS_PG_HBM_API
+        and (not interpret)
+        and (sh_grp_a == 0)
+        and (max_num_seqs * pps_a > 75_000)
     )
-    plan_b = (
-        plan_a
-        if final_norm_only_b
-        else _build_rpad_scope_plan(
+    cand_pg_hbm_b = (
+        _HAS_PG_HBM_API
+        and (not final_norm_only_b)
+        and (not interpret)
+        and (sh_grp_b == 0)
+        and (max_num_seqs * pps_b > 75_000)
+    )
+
+    def _build_pair_plans(use_hbm_a: bool, use_hbm_b: bool):
+        pa = _build_rpad_scope_plan(
             world_size=world_size,
             rows=rows,
             qkv_cols=qkv_cols,
             max_num_seqs=max_num_seqs,
-            pages_per_seq=pps_b,
-            phys_page_rows=phys_b,
-            kv_dtype=kv_flat_b.dtype,
-            sliding_window=eff_sw_b,
-            rpa_mode_str=rpa_mode_str_b,
+            pages_per_seq=pps_a,
+            phys_page_rows=phys_a,
+            kv_dtype=kv_flat_a.dtype,
+            sliding_window=eff_sw_a,
+            rpa_mode_str=rpa_mode_str_a,
             kv_pack_dense2=kv_pack_dense2,
             kv_pack_bd4=kv_pack_bd4,
-            shared_group_size=sh_grp_b,
-            has_shared_prefix=(dist_len_b > 3),
+            shared_group_size=sh_grp_a,
+            has_shared_prefix=(dist_len_a > 3),
             allow_large_b=allow_large_b,
             replicated=False,
-            short_full_cap=short_full_cap,
+            short_full_cap=(0 if use_hbm_a else short_full_cap),
             allow_b128_swa_g16=homo_swa_pair,
-            k_summary=k_summary_b,
-            extra_smem_words=(int(eff_pg_a.size) if (pg_b_in is not page_indices_a) else 0),
+            k_summary=k_summary_a,
+            extra_smem_words=(
+                0 if (pg_b_in is page_indices_a or use_hbm_b) else int(eff_pg_b.size)
+            ),
+            pg_in_hbm=use_hbm_a,
         )
+        pb = (
+            pa
+            if final_norm_only_b
+            else _build_rpad_scope_plan(
+                world_size=world_size,
+                rows=rows,
+                qkv_cols=qkv_cols,
+                max_num_seqs=max_num_seqs,
+                pages_per_seq=pps_b,
+                phys_page_rows=phys_b,
+                kv_dtype=kv_flat_b.dtype,
+                sliding_window=eff_sw_b,
+                rpa_mode_str=rpa_mode_str_b,
+                kv_pack_dense2=kv_pack_dense2,
+                kv_pack_bd4=kv_pack_bd4,
+                shared_group_size=sh_grp_b,
+                has_shared_prefix=(dist_len_b > 3),
+                allow_large_b=allow_large_b,
+                replicated=False,
+                short_full_cap=(0 if use_hbm_b else short_full_cap),
+                allow_b128_swa_g16=homo_swa_pair,
+                k_summary=k_summary_b,
+                extra_smem_words=(
+                    0 if (pg_b_in is page_indices_a or use_hbm_a) else int(eff_pg_a.size)
+                ),
+                pg_in_hbm=use_hbm_b,
+            )
+        )
+        sa = (
+            int(
+                _resolve_step_c_pg_hbm_stride(
+                    pa, max_num_seqs=max_num_seqs, pages_per_seq=pps_a, interpret=interpret
+                )
+            )
+            if use_hbm_a
+            else 0
+        )
+        sb = (
+            int(
+                _resolve_step_c_pg_hbm_stride(
+                    pb, max_num_seqs=max_num_seqs, pages_per_seq=pps_b, interpret=interpret
+                )
+            )
+            if (use_hbm_b and not final_norm_only_b)
+            else 0
+        )
+        return pa, pb, sa, sb
+
+    plan_a, plan_b, pg_stride_a, pg_stride_b = _build_pair_plans(
+        cand_pg_hbm_a, cand_pg_hbm_b
     )
+    if (cand_pg_hbm_a and pg_stride_a == 0) or (cand_pg_hbm_b and pg_stride_b == 0):
+        plan_a, plan_b, pg_stride_a, pg_stride_b = _build_pair_plans(
+            pg_stride_a > 0, pg_stride_b > 0
+        )
+    pg_a_in_hbm = pg_stride_a > 0
+    pg_b_in_hbm = pg_stride_b > 0
+    max_pg_stride = max(pg_stride_a, pg_stride_b)
 
     vmem, hbm, smem, sem = pltpu.VMEM, pltpu.HBM, pltpu.SMEM, pltpu.SemaphoreType.DMA
     v_sp, h_sp = pl.BlockSpec(memory_space=vmem), pl.BlockSpec(memory_space=hbm)
@@ -3363,6 +3483,11 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
                 has_quest=any_quest,
                 quest_sem_slots=q_sem_slots,
             )
+            else []
+        ),
+        *(
+            [smem((2 * max_pg_stride,), jnp.int32), smem((4,), jnp.int32), sem((1,))]
+            if max_pg_stride > 0
             else []
         ),
     ]
@@ -3635,7 +3760,16 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
             free_params_a.reshape(-1).astype(jnp.float32),
             free_params_b.reshape(-1).astype(jnp.float32),
         ])
-    scalar_args.extend([kv_lens, eff_pg_a, eff_pg_b, cu_q_lens, cu_kv_lens, distribution_a])
+    scalar_args.append(kv_lens)
+    if not pg_a_in_hbm:
+        scalar_args.append(eff_pg_a)
+    if not pg_b_in_hbm:
+        scalar_args.append(
+            jnp.zeros((1,), jnp.int32)
+            if (final_norm_only_b and pg_a_in_hbm)
+            else eff_pg_b
+        )
+    scalar_args.extend([cu_q_lens, cu_kv_lens, distribution_a])
     if has_hetero_b_meta:
         scalar_args.append(eff_dist_b)
 
@@ -3657,6 +3791,8 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         + lay_specs
         + ((h_sp,) if has_quest_a else ())
         + ((h_sp,) if has_quest_b else ())
+        + ((h_sp,) if pg_a_in_hbm else ())
+        + ((h_sp,) if pg_b_in_hbm else ())
     )
 
     lay_a_args = (
@@ -3687,6 +3823,26 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
             else ()
         ),
     )
+    pg_hbm_args = (
+        *(
+            (
+                eff_pg_a
+                if st["interpret_mode"]
+                else pltpu.with_memory_space_constraint(eff_pg_a, hbm),
+            )
+            if pg_a_in_hbm
+            else ()
+        ),
+        *(
+            (
+                eff_pg_b
+                if st["interpret_mode"]
+                else pltpu.with_memory_space_constraint(eff_pg_b, hbm),
+            )
+            if pg_b_in_hbm
+            else ()
+        ),
+    )
 
     call_args = (
         *scalar_args,
@@ -3696,6 +3852,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         *lay_a_args,
         *lay_b_args,
         *quest_args,
+        *pg_hbm_args,
     )
     kv_out_shape = jax.ShapeDtypeStruct((rows, 1, 4, 128), jnp.float8_e4m3fn)
     out_shape = (
@@ -3775,6 +3932,8 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         has_quest_b=has_quest_b,
         quest_smem_base_a=plan_a["quest_smem_base"],
         quest_smem_base_b=plan_b["quest_smem_base"],
+        pg_stride_a=pg_stride_a,
+        pg_stride_b=pg_stride_b,
     )
     if use_3scope:
         r_pair_l = stream_chip.shape[0]
