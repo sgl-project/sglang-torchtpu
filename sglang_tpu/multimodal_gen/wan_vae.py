@@ -131,7 +131,7 @@ def pad_conv_out(decoder, channels: int | None) -> None:
     conv._conv_forward = conv_forward
 
 
-def full_frame_attention_forward(wanvae):
+def full_frame_attention_forward():
     """``WanAttentionBlock.forward`` attending the whole gathered frame.
 
     Each rank gathers the frame's height, attends all of it and keeps its own
@@ -139,6 +139,7 @@ def full_frame_attention_forward(wanvae):
     the same; only the query block handed to the attention kernel grows.
     """
     from sglang.multimodal_gen.runtime.layers import parallel_conv
+    from sglang.multimodal_gen.runtime.models.vaes import wanvae
 
     def forward(self, x):
         group = self.parallel_group
@@ -160,7 +161,7 @@ def install_full_frame_attention() -> None:
     attention = wanvae.WanAttentionBlock
     if getattr(attention, _FULL_FRAME_INSTALLED, False):
         return
-    attention.forward = full_frame_attention_forward(wanvae)
+    attention.forward = full_frame_attention_forward()
     setattr(attention, _FULL_FRAME_INSTALLED, True)
 
 

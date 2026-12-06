@@ -92,7 +92,7 @@ class TestFullFrameAttention(_WanVAECase):
         x = torch.randn(1, 8, 2, 7, 5)
         with torch.no_grad():
             whole = wanvae.attention_block_forward(block, x)
-        forward = wan_vae.full_frame_attention_forward(wanvae)
+        forward = wan_vae.full_frame_attention_forward()
         world = 3
         for rank in range(world):
             block.world_size = world
@@ -118,7 +118,7 @@ class TestFullFrameAttention(_WanVAECase):
         torch.manual_seed(0)
         block = wanvae.WanAttentionBlock(8)
         x = torch.randn(1, 8, 2, 7, 5)
-        forward = wan_vae.full_frame_attention_forward(wanvae)
+        forward = wan_vae.full_frame_attention_forward()
         with torch.no_grad():
             torch.testing.assert_close(
                 forward(block, x),
