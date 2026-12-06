@@ -83,6 +83,13 @@ def _server_schedule(shift):
     return scheduler.timesteps, scheduler.sigmas
 
 
+def _euler_schedule(shift):
+    """The timesteps of a flow-match Euler scheduler at ``shift``."""
+    scheduler = FlowMatchEulerDiscreteScheduler(shift=shift)
+    scheduler.set_timesteps(40, device="cpu")
+    return scheduler.timesteps
+
+
 class TestWan22RequestOverrides(CustomTestCase):
     def test_sampling_params_refuse_a_flow_shift_that_is_not_positive_finite(self):
         for flow_shift in (0.0, -1.0, float("nan"), float("inf"), True, "5"):
@@ -179,17 +186,30 @@ class TestWan22RequestOverrides(CustomTestCase):
                 self.assertRaisesRegex(ValueError, "flow_shift"),
             ):
                 _timesteps(_stage(scheduler), flow_shift=5.0)
-        # Without one, the scheduler's own schedule.
-        scheduler = FlowMatchEulerDiscreteScheduler(shift=_SERVER_SHIFT)
-        stage = _stage(scheduler)
-        self.assertIs(stage.scheduler, scheduler)
-        self.assertEqual(len(_timesteps(stage)), 40)
+        # Without one, or with the server's own (`sglang generate --flow-shift`
+        # puts it on the request too), the scheduler's own schedule.
+        stage = _stage(FlowMatchEulerDiscreteScheduler(shift=_SERVER_SHIFT))
+        for flow_shift in (None, _SERVER_SHIFT):
+            with self.subTest(flow_shift=flow_shift):
+                self.assertTrue(
+                    torch.equal(
+                        _timesteps(stage, flow_shift=flow_shift),
+                        _euler_schedule(_SERVER_SHIFT),
+                    )
+                )
 
     def test_rollout_request_keeps_the_rollout_scheduler(self):
         # Rollout maps the serving UniPC scheduler to flow-match Euler at the
-        # server's shift; its set_timesteps takes no shift.
-        rollout = _timesteps(_stage(), rollout=True)
-        self.assertFalse(torch.equal(rollout, _timesteps(_stage())))
+        # server's shift; its set_timesteps takes no shift, so only the
+        # server's own is accepted.
+        for flow_shift in (None, _SERVER_SHIFT):
+            with self.subTest(flow_shift=flow_shift):
+                self.assertTrue(
+                    torch.equal(
+                        _timesteps(_stage(), rollout=True, flow_shift=flow_shift),
+                        _euler_schedule(_SERVER_SHIFT),
+                    )
+                )
         with self.assertRaisesRegex(ValueError, "rollout"):
             _timesteps(_stage(), rollout=True, flow_shift=5.0)
 
