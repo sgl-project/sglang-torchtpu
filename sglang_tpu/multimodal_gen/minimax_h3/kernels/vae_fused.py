@@ -71,8 +71,8 @@ def _rsqrt(a):
 def _split_rows(x_ref, xh_ref, xl_ref, nw_ref=None, r_ref=None, eps=0.0):
     """The row block's bf16 parts into scratch at its first column block:
     fp16 bits decoded, or f32 as it is; with ``nw_ref`` (RMSNorm) the rows
-    times the norm weight, and each row's 1/RMS into ``r_ref`` (the
-    epilogue scales the sums by it: (x r w) W^T = r (x w) W^T)."""
+    times the norm weight, and each row's 1/RMS into ``r_ref`` (GRANULE lanes,
+    an epilogue chunk's width: it scales the sums, (x r w) W^T = r (x w) W^T)."""
     k = x_ref.shape[-1]
     if r_ref is not None:
         r_ref[...] = jnp.zeros(r_ref.shape, jnp.float32)
@@ -96,14 +96,6 @@ def _split_rows(x_ref, xh_ref, xl_ref, nw_ref=None, r_ref=None, eps=0.0):
 
 def _first_column(*args):
     pl.when(pl.program_id(2) == 0)(functools.partial(_split_rows, *args))
-
-
-def _row_scale(r_ref, rows, width):
-    """The rows' 1/RMS (held GRANULE lanes wide) across ``width`` lanes."""
-    r = r_ref[rows, :]
-    if width < r.shape[1]:
-        return r[:, :width]
-    return r if width == r.shape[1] else jnp.tile(r, (1, width // r.shape[1]))
 
 
 def _residual_kernel(x_ref, w_ref, b_ref, s_ref, h_ref, o_ref, xh_ref, xl_ref):
@@ -142,7 +134,7 @@ def _gate_kernel(
         gate = [weight_parts(wg_ref, cols, chunk) for chunk in chunks]
         up = [weight_parts(wu_ref, cols, chunk) for chunk in chunks]
         for rows in step_pieces(tm, k, n0 + GRANULE == tn, GATE_PIECES):
-            r = _row_scale(r_ref, rows, GRANULE)
+            r = r_ref[rows, :]
             g = three_products(xh_ref, xl_ref, rows, chunks, gate) * r
             g = g + gate_bias[:, cols]
             u = three_products(xh_ref, xl_ref, rows, chunks, up) * r
@@ -190,7 +182,7 @@ def _qkv_kernel(x_ref, nw_ref, *refs, eps, qk_eps, half):
         bias = decode_fp16(b_ref[part : part + 1, :].astype(jnp.int32))
         for rows in step_pieces(tm, k):
             y = three_products(xh_ref, xl_ref, rows, chunks, parts)
-            y = y * _row_scale(r_ref, rows, bias.shape[1]) + bias
+            y = y * r_ref[rows, :] + bias
             if part < 2:  # q and k
                 y = _norm_rope(y, t_ref[0, rows, :], t_ref[1, rows, :], qk_eps, half)
             outs[2 * part][rows, :], outs[2 * part + 1][rows, :] = split_bf16(y)
