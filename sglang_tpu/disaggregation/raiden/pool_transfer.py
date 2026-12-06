@@ -853,27 +853,11 @@ class RaidenPoolTransfer:
                 with pool_side_engine.private_native_servers():
                     self.ring_store = store(pool_ring_engine.STORE_NAME)
                 addresses += store_addresses(self.ring_store)
-        if manager.pp_size > 1:
-            pp_group = get_parallel().pp_group
+        pp_group = get_parallel().pp_group if manager.pp_size > 1 else None
+        if pp_group is not None:
             addresses = pp_group.broadcast_object(addresses, src=0)
-            stage_has_full = pp_group.all_gather_object(bool(self.pools))
-        else:
-            stage_has_full = [bool(self.pools)]
         if manager.attn_tp_size > 1:
             addresses = get_parallel().attn_tp_group.broadcast_object(addresses, src=0)
-        full_stages = [r for r, has in enumerate(stage_has_full) if has]
-        if not full_stages:
-            raise ValueError(
-                "Raiden pipeline transfer requires at least one stage with "
-                "full-attention pools"
-            )
-        self.full_workers = len(full_stages) * manager.attn_tp_size
-        self.full_rank = (
-            full_stages.index(manager.pp_rank) * manager.attn_tp_size
-            + manager.attn_tp_rank
-            if self.pools
-            else None
-        )
         # Rank 0 decides from its own layers; every worker must agree with it.
         local = side is not None
         if local != (len(addresses) >= 4):
@@ -893,6 +877,23 @@ class RaidenPoolTransfer:
                 f"{'none' if ring else 'one'}; set SGLANG_TPU_DSA_KPOOL_RAW_RING "
                 "alike on every rank"
             )
+        if pp_group is not None:
+            stage_has_full = pp_group.all_gather_object(bool(self.pools))
+        else:
+            stage_has_full = [bool(self.pools)]
+        full_stages = [r for r, has in enumerate(stage_has_full) if has]
+        if not full_stages:
+            raise ValueError(
+                "Raiden pipeline transfer requires at least one stage with "
+                "full-attention pools"
+            )
+        self.full_workers = len(full_stages) * manager.attn_tp_size
+        self.full_rank = (
+            full_stages.index(manager.pp_rank) * manager.attn_tp_size
+            + manager.attn_tp_rank
+            if self.pools
+            else None
+        )
         return (
             addresses[0],
             addresses[1],
@@ -2095,13 +2096,19 @@ class RaidenPoolTransfer:
         """Coordinate one transfer from the source stages ``ranks``, announced
         in their READY metadata ``metas``, into every attention-TP rank of
         this decode, skipping stages that run no full-attention engine."""
-        del ranks
         full_metas = [meta for meta in metas if meta.get("full_engine", True)]
         address = full_metas[0]["controller"]
+        if len(metas) == 1 and len(ranks) > 1:
+            src_units = [
+                SimpleNamespace(**(full_metas[0]["unit"] | {"data_replica_idx": rank}))
+                for rank in ranks
+            ]
+        else:
+            src_units = [SimpleNamespace(**meta["unit"]) for meta in full_metas]
         return self.executor.submit(
             self._coordinate,
             address,
-            src_units=[SimpleNamespace(**meta["unit"]) for meta in full_metas],
+            src_units=src_units,
             dst_units=self.dst_units,
             req_id=req_id,
             uuid=uuid,
