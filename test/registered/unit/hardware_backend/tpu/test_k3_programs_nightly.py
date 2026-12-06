@@ -29,7 +29,9 @@ register_tpu_ci(
 
 MODULES = (
     "test_k3_expert_steal_layout.py",
+    "test_k3_program_first_drafts.py",
     "test_k3_program_k31.py",
+    "test_k3_program_k31_released_draft.py",
     "test_mla_sparse_reciprocal.py",
 )
 
