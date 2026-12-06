@@ -1482,7 +1482,8 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
         key_bytes = _cdiv(index_head_dim, lane) * lane
         return _cdiv(key_bytes + key_bytes // lane, lane) * lane
 
-    def _create_buffers(self):
+    def _latent_cache_shapes(self) -> tuple[tuple, tuple, torch.dtype]:
+        """(nope shape, rope shape, dtype) of one layer's latent buffers."""
         rows_per_page = self.page_size // self.TOKENS_PER_ROW
         nope_shape = (
             self.num_pages,
@@ -1502,6 +1503,11 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
             # (zero_rope), so one row stands in for it. It is not a page
             # buffer: P/D transfer and HiCache leave it out.
             rope_shape = (1, 1, self.TOKENS_PER_ROW, self.LANE_BYTES)
+        return nope_shape, rope_shape, torch.uint8
+
+    def _create_buffers(self):
+        rows_per_page = self.page_size // self.TOKENS_PER_ROW
+        nope_shape, rope_shape, latent_dtype = self._latent_cache_shapes()
         index_key_shape = (
             self.index_num_pages,
             rows_per_page // self._index_kpool,
@@ -1520,11 +1526,11 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
         # One whole uint8 tensor per layer and buffer, not views of a shared
         # tensor: an op can only update a whole tensor in place.
         self.nope_buffer = [
-            _zeros_kv_buffer(nope_shape, torch.uint8, self.device)
+            _zeros_kv_buffer(nope_shape, latent_dtype, self.device)
             for _ in range(self.layer_num)
         ]
         self.rope_buffer = [
-            _zeros_kv_buffer(rope_shape, torch.uint8, self.device)
+            _zeros_kv_buffer(rope_shape, latent_dtype, self.device)
             for _ in range(self.layer_num)
         ]
         self.index_key_buffer = [
@@ -1799,3 +1805,40 @@ class TpuDcpSplitMLATokenToKVPool(TpuSplitMLATokenToKVPool):
 register_hicache_io_backend_pools(
     "raiden", TpuFusedMHATokenToKVPool, TpuSeqAlongLaneKVPool
 )
+
+
+class TpuFlywheelSplitMLATokenToKVPool(TpuSplitMLATokenToKVPool):
+    """The split DSA pool with flywheel-tpu's latent cache layout.
+
+    flywheel's ``dsa_cache_shapes``: per layer an int32 NoPE buffer
+    ``[num_pages, page_size, 128]`` (a token's 512 fp8 dims, banded four to a
+    word) and an int32 RoPE buffer ``[num_pages, page_size // 8, 128]`` (64
+    bytes a token). flywheel writes and reads the RoPE buffer even for a model
+    without RoPE dims, so it is always a full page buffer. The index-key and
+    raw buffers are the in-tree indexer's, unchanged.
+    """
+
+    # flywheel_tpu.sparse_attention.dsa.kernels.gather.ROPE_TOKENS_PER_ROW.
+    ROPE_TOKENS_PER_ROW = 8
+    ROPE_BYTES = 64
+    WORDS_PER_ROW = 128
+
+    @classmethod
+    def rope_bytes_per_token(cls, qk_rope_head_dim: int) -> int:
+        return cls.ROPE_BYTES
+
+    def _latent_cache_shapes(self) -> tuple[tuple, tuple, torch.dtype]:
+        if self.page_size % self.ROPE_TOKENS_PER_ROW or (
+            self.page_size & (self.page_size - 1)
+        ):
+            raise ValueError(
+                f"page_size ({self.page_size}) must be a power of two and a "
+                f"multiple of {self.ROPE_TOKENS_PER_ROW} for flywheel's DSA cache."
+            )
+        nope_shape = (self.num_pages, self.page_size, self.WORDS_PER_ROW)
+        rope_shape = (
+            self.num_pages,
+            self.page_size // self.ROPE_TOKENS_PER_ROW,
+            self.WORDS_PER_ROW,
+        )
+        return nope_shape, rope_shape, torch.int32

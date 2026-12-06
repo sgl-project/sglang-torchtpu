@@ -208,7 +208,9 @@ def check_flywheel_mla_model(model_runner: "ModelRunner") -> list[str]:
     model_config = model_runner.model_config
     problems = []
     if is_deepseek_dsa(model_config.hf_config):
-        problems.append("sparse (DSA) MLA models are not supported")
+        from sglang_tpu.attention_flywheel_dsa import check_flywheel_dsa_model
+
+        problems += check_flywheel_dsa_model(model_runner)
     if model_config.kv_lora_rank != FLYWHEEL_MLA_LATENT_DIM:
         problems.append(
             f"kv_lora_rank {model_config.kv_lora_rank} is not {FLYWHEEL_MLA_LATENT_DIM}"

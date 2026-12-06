@@ -810,10 +810,10 @@ def _validate_dsa(server_args) -> None:
     _validate_mtp_index_share(cfg, hf_config)
     if not is_deepseek_dsa(hf_config):
         return
-    if cfg.attention_backend != "pallas_tpu_mla_sparse":
+    if cfg.attention_backend not in ("pallas_tpu_mla_sparse", "flywheel"):
         raise ValueError(
             "Sparse attention (DSA) on TPU needs --attention-backend "
-            f"pallas_tpu_mla_sparse, got {cfg.attention_backend!r}."
+            f"pallas_tpu_mla_sparse or flywheel, got {cfg.attention_backend!r}."
         )
     # With these two settings the GPU indexer always keeps the first
     # index_init_tokens and the last index_local_tokens positions. The TPU
@@ -964,10 +964,17 @@ def _register_attention_backends() -> None:
     @register_attention_backend("flywheel")
     def create_flywheel_backend(runner):
         if runner.use_mla_backend:
+            from sglang.srt.configs.model_config import is_deepseek_dsa
             from sglang_tpu.attention_flywheel import check_flywheel_model
             from sglang_tpu.attention_flywheel_mla import TpuFlywheelMlaAttnBackend
 
             check_flywheel_model(runner)
+            if is_deepseek_dsa(runner.model_config.hf_config):
+                from sglang_tpu.attention_flywheel_dsa import (
+                    TpuFlywheelDsaAttnBackend,
+                )
+
+                return TpuFlywheelDsaAttnBackend(runner)
             return TpuFlywheelMlaAttnBackend(runner)
 
         from sglang_tpu.attention_flywheel import TpuFlywheelAttnBackend
@@ -1682,7 +1689,12 @@ class TpuSRTPlatform(SRTPlatform):
         return MLATokenToKVPool
 
     def get_dsa_kv_pool_cls(self) -> type:
-        from sglang.srt.runtime_context import get_parallel
+        from sglang.srt.runtime_context import get_exec, get_parallel
+
+        if get_exec().kernel.attention_backend == "flywheel":
+            from sglang_tpu.kv_pool import TpuFlywheelSplitMLATokenToKVPool
+
+            return TpuFlywheelSplitMLATokenToKVPool
         from sglang_tpu.kv_pool import (
             TpuDcpSplitMLATokenToKVPool,
             TpuSplitMLATokenToKVPool,
