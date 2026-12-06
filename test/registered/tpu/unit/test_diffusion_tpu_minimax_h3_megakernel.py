@@ -614,6 +614,10 @@ def _hook_targets_restored():
     )
     with (
         patch.multiple(cls, **{name: getattr(cls, name) for name in names}),
+        # The staticmethod itself (getattr gives the bare function).
+        patch.object(
+            cls, "_validate_ulysses_heads", cls.__dict__["_validate_ulysses_heads"]
+        ),
         patch.object(
             MiniMaxH3DenoisingStage,
             "_run_full_loop",
@@ -888,6 +892,12 @@ class TestMegakernelRefusals(CustomTestCase):
         with _hooked(), patch.object(dit, "get_ulysses_ctx", return_value=(4, 0)):
             model = _tiny_model(device="meta")
         self.assertEqual(len(model.blocks), 2)
+        # The hooks undone, the DiT's own check refuses the layout again.
+        with (
+            patch.object(dit, "get_ulysses_ctx", return_value=(4, 0)),
+            self.assertRaisesRegex(ValueError, "must be divisible by Ulysses size 4"),
+        ):
+            _tiny_model(device="meta")
 
         def refuse(**kwargs):
             raise ValueError("refused")
