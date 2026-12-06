@@ -97,3 +97,5 @@ PREFILL_CONFIG["server_args"].update(
         "max_mamba_cache_size": 1600,
     }
 )
+# Buffered point-to-point PP hand-off (PR #1901, credit: chenjincheng@).
+PREFILL_CONFIG["runtime_env"]["SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF"] = "1"
