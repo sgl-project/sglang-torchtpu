@@ -2804,10 +2804,15 @@ def _run_rpad_vmem_core(
         chunk_seqs = 1 if max_n_seqs_q <= 1 else max(1, min(max_n_seqs_q, 128 // q_sub_rows))
         n_q_chunks = 1 if max_n_seqs_q <= 1 else cdiv(max_n_seqs_q, chunk_seqs)
         row_acc = jnp.full((1, q_buf_items), jnp.float32(-1e9), dtype=jnp.float32)
+        contig_kmm = kv_pack_bd4 and (not use_quest_sub)
         k_flat_n = (
-            jnp.concatenate(
-                [quest_kmm_vmem_ref[slot, :, si, :] for si in range(n_sub_q)],
-                axis=0,
+            (
+                quest_kmm_vmem_ref[slot].reshape(q_buf_pg * n_sub_q, 256)
+                if contig_kmm
+                else jnp.concatenate(
+                    [quest_kmm_vmem_ref[slot, :, si, :] for si in range(n_sub_q)],
+                    axis=0,
+                )
             )
             if n_sub_q > 1
             else None
@@ -2842,6 +2847,10 @@ def _run_rpad_vmem_core(
                 sc_flat = jnp.matmul(q_pn, k_flat_n.T, preferred_element_type=jnp.float32)
                 if use_quest_sub:
                     sc = sc_flat
+                elif contig_kmm:
+                    sc = jnp.max(
+                        sc_flat.reshape(sc_flat.shape[0], q_buf_pg, n_sub_q), axis=2
+                    )
                 else:
                     sc = jnp.max(
                         sc_flat.reshape(sc_flat.shape[0], n_sub_q, q_buf_pg), axis=1
@@ -2971,15 +2980,19 @@ def _run_rpad_vmem_core(
 
         n_bis = 12 if two_pass else 10
         lo_fin, hi_fin = lax.fori_loop(0, n_bis, _bis, (lo0, hi0))
-        if two_pass and (quest_words_vmem_ref.shape[0] >= 128):
-            # Pack both strict (> hi_fin) and tie ([lo_fin, hi_fin]) masks into a single
-            # (128, 128) transposed VMEM table (cols 0..7 = strict, cols 8..15 = tie) so
-            # extraction reads dynamic rows with 0 VMEM rolls and 0 VMEM->SALU RAW stalls.
-            strict_acc = _quest_pack_mask_stride32(mid_sc > hi_fin)
-            tie_acc = _quest_pack_mask_stride32((mid_sc >= lo_fin) & (mid_sc <= hi_fin))
-            both_t = jnp.concatenate([strict_acc, tie_acc], axis=0).T  # (128, 16)
-            _quest_words_t_ref()[:, :] = jnp.pad(both_t, ((0, 0), (0, 112)))
-            return True
+        if quest_words_vmem_ref.shape[0] >= 128:
+            if two_pass:
+                # Pack both strict (> hi_fin) and tie ([lo_fin, hi_fin]) masks into a single
+                # (128, 128) transposed VMEM table (cols 0..7 = strict, cols 8..15 = tie) so
+                # extraction reads dynamic rows with 0 VMEM rolls and 0 VMEM->SALU RAW stalls.
+                strict_acc = _quest_pack_mask_stride32(mid_sc > hi_fin)
+                tie_acc = _quest_pack_mask_stride32((mid_sc >= lo_fin) & (mid_sc <= hi_fin))
+                both_t = jnp.concatenate([strict_acc, tie_acc], axis=0).T  # (128, 16)
+                _quest_words_t_ref()[:, :] = jnp.pad(both_t, ((0, 0), (0, 112)))
+                return True
+            strict_acc = _quest_pack_mask_stride32(mid_sc >= lo_fin)
+            _quest_words_t_ref()[:, :] = jnp.pad(strict_acc.T, ((0, 0), (0, 120)))
+            return "single_t"
         if two_pass:
             _quest_pack_mask_to_words(mid_sc > hi_fin)
             return (mid_sc >= lo_fin) & (mid_sc <= hi_fin)
@@ -3110,13 +3123,14 @@ def _run_rpad_vmem_core(
                 )
 
         if target_k > 0:
-            if tie_mask is True:
+            if (tie_mask is True) or (isinstance(tie_mask, str) and tie_mask == "single_t"):
                 _scan_t_pass(sublane_idx)
-                pos_slot = quest_smem_base + out_smem_off + top_k_items - 1
+                if tie_mask is True:
+                    pos_slot = quest_smem_base + out_smem_off + top_k_items - 1
 
-                @pl.when(written_cnt_smem_ref[pos_slot] < (n_sink_items + target_k))
-                def _run_tie_pass():
-                    _scan_t_pass(8 + sublane_idx)
+                    @pl.when(written_cnt_smem_ref[pos_slot] < (n_sink_items + target_k))
+                    def _run_tie_pass():
+                        _scan_t_pass(8 + sublane_idx)
             else:
                 _scan_packed_words()
                 if tie_mask is not None:
@@ -5622,16 +5636,17 @@ def _run_rpad_vmem_core(
                         )
 
                 if target_k > 0:
-                    if tie_m is True:
+                    if (tie_m is True) or (isinstance(tie_m, str) and tie_m == "single_t"):
                         _scan_rg_t_pass(0)
-                        need_tie = jnp.bool_(False)
-                        for _, active_q, _, _, out_off in sub_meta:
-                            ps = quest_smem_base + out_off + top_k_items - 1
-                            need_tie = need_tie | (active_q & (written_cnt_smem_ref[ps] < (n_sink_items + target_k)))
+                        if tie_m is True:
+                            need_tie = jnp.bool_(False)
+                            for _, active_q, _, _, out_off in sub_meta:
+                                ps = quest_smem_base + out_off + top_k_items - 1
+                                need_tie = need_tie | (active_q & (written_cnt_smem_ref[ps] < (n_sink_items + target_k)))
 
-                        @pl.when(need_tie)
-                        def _run_rg_tie():
-                            _scan_rg_t_pass(8)
+                            @pl.when(need_tie)
+                            def _run_rg_tie():
+                                _scan_rg_t_pass(8)
                     else:
                         _scan_rg_words()
                         if tie_m is not None:
@@ -8018,7 +8033,7 @@ def _run_rpad_vmem_core(
                                         page_size=page_size,
                                     )
                                     _san_grp_pg(sl, pg_base_sl + p_i, lo_p, hi_p)
-                            elif fast_u32_san or fast_bd4_san:
+                            elif (fast_u32_san and not kv_pack_dense2) or fast_bd4_san:
                                 for p_i in range(w_pg):
                                     lo_p = rf_seq if p_i == 0 else jnp.int32(0)
                                     hi_p = jnp.clip(re - p_i * page_size, 0, page_size)
@@ -9138,7 +9153,7 @@ def run_decode_fast_rpa(
             # serialized k_summary DMA stall), while _run_rpad_vmem_core supports 1 slot when
             # fused megakernels (K2/K=60) pass a single-slot quest_kmm_vmem_ref.
             n_kmm_slots = 1 if sh_grp > 0 else 2
-            q_words_rows = 128 if use_quest_sub_cfg else 8
+            q_words_rows = 128
             scratch_shapes.extend(
                 [
                     pltpu.VMEM((n_kmm_slots, quest_buf_pg, k_sum_in.shape[1], 256), k_sum_in.dtype),
