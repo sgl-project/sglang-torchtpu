@@ -14,7 +14,7 @@ fp16 values as their bits (int16) and share:
   (rounded to nearest) plus lo (the exact rest);
 - :func:`three_products`: hi*hi + hi*lo + lo*hi of a row block and a weight
   block over K chunks, bf16 MXU passes with float32 sums. The dropped lo*lo
-  (at most 2^-18 |x w| a product) would cost a fourth MXU pass;
+  (up to 2^-16 |x w| a product) would cost a fourth MXU pass;
 - :func:`weight_parts`: a weight block's bf16 parts, split from fp16 bits on
   the VPU beside the MXU's work, or read from an exact split held outside;
 - the K chunks, the row pieces of a grid step and the row blocks that fit VMEM.
