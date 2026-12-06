@@ -659,17 +659,6 @@ def unit_calls(vae, latents, cap: int):
             yield index, vae.decode(latents[index])
             index += 1
             continue
-        if "first_call" not in _warned:
-            _warned.add("first_call")
-            free = free_device_bytes(latents[index].device)
-            logger.info(
-                "MiniMax H3 batched decode: first call of %d units (%s free before "
-                "it, %.2f GiB a unit estimated)",
-                size,
-                "unknown" if free is None else f"{free / 2**30:.1f} GiB",
-                unit_call_bytes(vae, latents[index]) / 2**30,
-                **_ALL_RANKS,
-            )
         error = None
         try:
             output = vae.decode(torch.cat(list(latents[index : index + size]), dim=0))
