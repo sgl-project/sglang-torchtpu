@@ -139,21 +139,12 @@ def plan_units(vae, z: torch.Tensor, world: int) -> UnitPlan | None:
         or vae.isolated_last_frame
     ):
         return None
+    # Every clip has z's height and width, so the same number of tiles.
     clips = _clip_inputs(vae, z)
-    units: list[torch.Tensor] = []
-    counts = set()
-    for clip_z in clips:
-        tiles = _tile_inputs(vae, clip_z)
-        counts.add(len(tiles))
-        units.extend(tiles)
-    if (
-        not clips
-        or len(units) < world
-        or len(counts) != 1
-        or len({tuple(u.shape) for u in units}) != 1
-    ):
+    units = [t for c in clips for t in _tile_inputs(vae, c)]
+    if len(units) < world or len({tuple(u.shape) for u in units}) != 1:
         return None
-    return UnitPlan(units, len(clips), counts.pop())
+    return UnitPlan(units, len(clips), len(units) // len(clips))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -228,27 +219,19 @@ class FlatDecodeState:
     all_gather: Callable[[torch.Tensor], Sequence[torch.Tensor]]
     results: dict[int, torch.Tensor] = dataclasses.field(default_factory=dict)
     mismatches: list[torch.Tensor] = dataclasses.field(default_factory=list)
-    template: torch.Tensor | None = None
     wave: int = 0  # the next wave to decode
     clip: int = 0  # the next clip the stock tiled decode asks for
     tiles: list[torch.Tensor] | None = None  # that clip's tiles until its gather
 
-    def _decode_wave(self, index: int, wave: Wave) -> None:
+    def _decode_wave(self, wave: Wave) -> None:
+        # plan_waves deals every rank at least one unit of every wave.
         width = max(wave.counts)
         local = [self.vae.decode(self.plan.units[u]) for u in wave.units_of(self.rank)]
-        if local:
-            self.template = local[0]
-        if self.template is None:
-            raise RuntimeError(
-                f"MiniMax H3 flat decode: rank {self.rank} has no unit to pad "
-                f"wave {index}"
-            )
         if len(local) == width:
             stacked = torch.stack(local, dim=0)
         else:
-            stacked = self.template.new_empty((width, *self.template.shape))
-            if local:
-                torch.stack(local, dim=0, out=stacked[: len(local)])
+            stacked = local[0].new_empty((width, *local[0].shape))
+            torch.stack(local, dim=0, out=stacked[: len(local)])
             stacked[len(local) :].zero_()
         del local
         for src, tensors in enumerate(self.all_gather(stacked)):
@@ -279,7 +262,7 @@ class FlatDecodeState:
         waves = self.waves
         while self.wave < len(waves) and waves[self.wave].start < start + count:
             self.wave += 1
-            self._decode_wave(self.wave - 1, waves[self.wave - 1])
+            self._decode_wave(waves[self.wave - 1])
         decoded = [self.results.pop(start + i) for i in range(count)]
         self.clip += 1
         # Kept only for the stock gather: with more ranks than tiles the stock
