@@ -455,7 +455,11 @@ def resolve_step_c_pg_hbm_stride(
 
     cfg = plan["cfg"]
     total_pgs = max_num_seqs * pages_per_seq
-    need_hbm = (total_pgs > 75_000) or (max_num_seqs >= 512 and pages_per_seq >= 128)
+    need_hbm = (
+        (max_num_seqs >= 128 and total_pgs > 24_000)
+        or (total_pgs > 75_000)
+        or (max_num_seqs >= 512 and pages_per_seq >= 128)
+    )
     sh_grp = cfg.shared_group_size or (16 if cfg.loop_kind == "shared16" else 0)
     swa_ok = cfg.loop_kind == "swabatch" and cfg.duo_sink_tokens == 0
     ring_ok = cfg.loop_kind == "ring4k" and cfg.ring_group_size > 1

@@ -13063,7 +13063,7 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
 
         # 1. Plan & SMEM checks for swabatch B=256/512 pps=545 (fixes #15604 1.05M > 1.00M SWA SMEM OOM).
         rm_swa_bd4 = "tp16,w8,batchfull,g4k,foldcol,pbf16,batch2,batch4,swanoz"
-        for b_i, pps_i, exp_nz in ((256, 545, True), (512, 545, True), (128, 545, False)):
+        for b_i, pps_i, exp_nz in ((256, 545, True), (512, 545, True), (128, 545, True), (64, 545, False)):
             cfg_s, _, spg_s, gv_s, ok_s = mkb.resolve_step_c_rpa_plan(
                 rm_swa_bd4, sliding_window=2047, pages_per_seq=pps_i, phys_page_rows=128,
                 kv_pack_bd4=True, b_tokens=b_i, max_num_seqs=b_i, allow_large_b=True, pg_in_hbm=True,
@@ -13269,6 +13269,222 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
                 mesh=mesh16, in_specs=(P(),) * len(a_in), out_specs=P(), check_vma=False,
             )).trace(*a_in).lower(lowering_platforms=("tpu",)).compile()
             self.assertGreater(comp.memory_analysis().generated_code_size_in_bytes / 1024.0, 0.0, f"B={B_a}")
+            del comp
+            jax.clear_caches()
+            gc.collect()
+
+    def test_w75_async_pg_hbm_and_sh64_fp8_imem(self):
+        """Verify w75-1 async pg_hbm_buf prefetch, #15708 B>=128 >24K threshold, and #15549 SH64_FP8 0-ULP + IMEM."""
+        import gc
+        import jax
+        from jax import lax
+        import jax.numpy as jnp
+        from jax.experimental import pallas as pl
+        from jax.experimental import topologies
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import Mesh, PartitionSpec as P
+        from sglang_tpu.attention.pallas import rpa_v3_decode_fast as rpa_mod
+        from sglang_tpu.muse_megakernel.decode import b1_moe_b2_kernel as mkb
+
+        # 1. #15708 universal pg_hbm threshold: (max_num_seqs >= 128 and total_pgs > 24_000) or (total_pgs > 75_000).
+        rm_bd4 = "tp16,w8,batchfull,g4k,foldcol,pbf16,batch2,batch4,swanoz"
+        for b_i, pps_i, want_nz in (
+            (128, 545, True),
+            (128, 273, True),
+            (256, 128, True),
+            (384, 128, True),
+            (128, 144, False),
+            (64, 545, False),
+            (512, 32, False),
+        ):
+            cfg_t, _, _, _, ok_t = mkb.resolve_step_c_rpa_plan(
+                rm_bd4, sliding_window=None, pages_per_seq=pps_i, phys_page_rows=128,
+                kv_pack_bd4=True, b_tokens=b_i, max_num_seqs=b_i, allow_large_b=True, pg_in_hbm=True,
+            )
+            self.assertTrue(ok_t, (b_i, pps_i))
+            got_s = mkb.resolve_step_c_pg_hbm_stride(
+                {"cfg": cfg_t, "has_quest": False}, max_num_seqs=b_i, pages_per_seq=pps_i, interpret=False,
+            )
+            if want_nz:
+                self.assertGreater(got_s, 0, (b_i, pps_i))
+            else:
+                self.assertEqual(got_s, 0, (b_i, pps_i))
+
+        # 2. Race-checked Interpret 0-ULP parity: SH64_FP8 streamed q_tile=512 (full, >4K tail, <=2K tail, partial group) + pg_hbm_buf sem((1,)) & sem((2,)).
+        ip_race = pltpu.InterpretParams(dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan")
+        rng = np.random.default_rng(20267501)
+        for lbl, n_act, shared_pgs, pps_s, use_hbm, sem_len in (
+            ("sh64_fp8_full_smem", 64, 16, 18, False, 1),
+            ("sh64_fp8_tail_gt4k_pg_hbm_s1", 53, 20, 22, True, 1),
+            ("sh64_fp8_tail_le2k_pg_hbm_s2", 64, 3, 6, True, 2),
+        ):
+            B_i, phys_i, pool_i = 64, 256, 128
+            rm_sh = "tp8,w8,c4096,noz,pbf16,q1024,batchfull,foldcol,shared64,shfp8"
+            cfg_i, ob_i, spg_i, gv_i, ok_i = mkb.resolve_step_c_rpa_plan(
+                rm_sh, sliding_window=None, pages_per_seq=pps_s, phys_page_rows=phys_i,
+                kv_pack_dense2=True, kv_pack_bd4=False, b_tokens=B_i, max_num_seqs=B_i,
+                shared_group_size=64, has_shared_prefix=True, allow_large_b=True, world_size=8, k2_fused=True,
+            )
+            self.assertTrue(ok_i, lbl)
+            kvc_v = lax.bitcast_convert_type(
+                jnp.asarray(rng.integers(0x30, 0x3D, size=(pool_i, phys_i, 1, 4, 128), dtype=np.uint8)),
+                jnp.float8_e4m3fn,
+            )
+            pg_np = rng.integers(0, pool_i, size=(B_i * pps_s,), dtype=np.int32)
+            for s_idx in range(min(n_act, 64)):
+                pg_np[s_idx * pps_s : s_idx * pps_s + shared_pgs] = np.arange(shared_pgs, dtype=np.int32) % pool_i
+            kvl_np = np.array([pps_s * 512 - 17 if i < n_act else 0 for i in range(B_i)], dtype=np.int32)
+            cq_np = np.arange(B_i + 1, dtype=np.int32)
+            cq_np[-1] = B_i - 1
+            ckv_np = np.arange(B_i + 1, dtype=np.int32) * (pps_s * 512)
+            dt_np = np.array([n_act, n_act, n_act, shared_pgs], dtype=np.int32)
+            q_v = jnp.asarray(rng.standard_normal((B_i, 16, 128)) * 0.2, jnp.bfloat16)
+            gt_v = jnp.asarray(rng.standard_normal((B_i, 1024)) * 0.2, jnp.bfloat16)
+            kv_new_v = lax.bitcast_convert_type(
+                jnp.asarray(rng.integers(0x30, 0x3D, size=(B_i, 1, 4, 128), dtype=np.uint8)),
+                jnp.float8_e4m3fn,
+            )
+            pg_stride = rpa_mod.align_to(4 * pps_s + 128, 128)
+
+            def _run_sh_fp8(hbm_flag: bool):
+                def _kern(*refs):
+                    it = iter(refs)
+                    kvl_r = next(it)
+                    pg_s = None if hbm_flag else next(it)
+                    cq_r, ckv_r, dt_r = next(it), next(it), next(it)
+                    q_h, gt_h, kvn_h, kvc_h = next(it), next(it), next(it), next(it)
+                    pg_u = next(it) if hbm_flag else pg_s
+                    o_h = next(it)
+                    q_vm, gt_vm, kvm_vm, o_vm, bkv_vm, st_vm, oo_vm, isv_vm = (next(it) for _ in range(8))
+                    w_sm = next(it)
+                    pg_hb, pg_hm, pg_hs = (next(it), next(it), next(it)) if hbm_flag else (None, None, None)
+                    b_s = next(it)
+                    q_vm[...] = q_h[...]
+                    gt_vm[...] = gt_h[...]
+                    kvm_vm[...] = kvn_h[...]
+                    isv_vm[...] = jnp.zeros_like(isv_vm[...])
+                    rpa_mod._run_rpad_vmem_core(
+                        kv_lens_ref=kvl_r, page_indices_ref=pg_u, cu_q_lens_ref=cq_r, cu_kv_lens_ref=ckv_r,
+                        distribution_ref=dt_r, q_vmem_ref=q_vm, kv_merged_vmem_ref=kvm_vm, gate_vmem_ref=gt_vm,
+                        kv_cache_hbm_ref=kvc_h, o_out_vmem_ref=oo_vm, updated_kv_cache_hbm_ref=None,
+                        bkv_vmem_ref=bkv_vm, state_vmem_ref=st_vm, o_vmem_ref=o_vm, kv_write_vmem_ref=None,
+                        init_sv_vmem_ref=isv_vm, written_cnt_smem_ref=w_sm, bkv_sems=b_s, cache_write_sem=None,
+                        sm_scale=128.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0, cfg=cfg_i,
+                        one_block_per_seq=ob_i, decode_query_size=1, in_kernel_pack2=True, has_gate=True,
+                        out_norm_eps=None, kv_pack_dense2=True, kv_pack_bd4=False, interpret_mode=True,
+                        prestarted_bkv_state=None, use_grp_vec=gv_i, skip_kv_write=True,
+                        pg_hbm_buf=pg_hb, pg_hbm_meta=pg_hm, pg_hbm_sem=pg_hs,
+                    )
+                    o_h[...] = oo_vm[...]
+
+                smem_w = 2 + cfg_i.num_slots + 4 * 64 * rpa_mod.cdiv(pps_s, cfg_i.max_ring_pages)
+                sc_h = [pltpu.SMEM((2 * pg_stride,), jnp.int32), pltpu.SMEM((4,), jnp.int32), pltpu.SemaphoreType.DMA((sem_len,))] if hbm_flag else []
+                sp_a = [jnp.asarray(kvl_np), *([] if hbm_flag else [jnp.asarray(pg_np)]), jnp.asarray(cq_np), jnp.asarray(ckv_np), jnp.asarray(dt_np)]
+                h_a = [q_v, gt_v, kv_new_v, kvc_v] + ([jnp.asarray(pg_np)] if hbm_flag else [])
+                in_s = [pl.BlockSpec(memory_space=pltpu.VMEM), pl.BlockSpec(memory_space=pltpu.VMEM), pl.BlockSpec(memory_space=pltpu.VMEM), pl.BlockSpec(memory_space=pltpu.HBM)] + ([pl.BlockSpec(memory_space=pltpu.HBM)] if hbm_flag else [])
+                scr_a = [
+                    pltpu.VMEM((B_i, 16, 128), jnp.bfloat16), pltpu.VMEM((B_i, 1024), jnp.bfloat16),
+                    pltpu.VMEM((B_i, 1, 4, 128), jnp.float8_e4m3fn), pltpu.VMEM((B_i, 16, 128), jnp.bfloat16),
+                    pltpu.VMEM((cfg_i.num_slots, spg_i, phys_i, 1, 4, 128), jnp.float8_e4m3fn),
+                    pltpu.VMEM((3, 64 * 16, 128), jnp.float32), pltpu.VMEM((B_i, 1024), jnp.bfloat16),
+                    pltpu.VMEM((2, B_i, 16, 128), jnp.float32), pltpu.SMEM((smem_w,), jnp.int32),
+                    *sc_h, pltpu.SemaphoreType.DMA((cfg_i.num_slots,)),
+                ]
+                return pl.pallas_call(
+                    _kern, out_shape=jax.ShapeDtypeStruct((B_i, 1024), jnp.bfloat16),
+                    grid_spec=pltpu.PrefetchScalarGridSpec(
+                        num_scalar_prefetch=len(sp_a), in_specs=in_s,
+                        out_specs=pl.BlockSpec(memory_space=pltpu.VMEM), scratch_shapes=scr_a,
+                    ),
+                    interpret=ip_race,
+                )(*sp_a, *h_a)
+
+            o_ref = np.asarray(_run_sh_fp8(False))
+            self.assertTrue(np.isfinite(o_ref.astype(np.float32)).all(), lbl)
+            if use_hbm:
+                o_hbm = np.asarray(_run_sh_fp8(True))
+                self.assertTrue(np.array_equal(o_ref.view(np.uint16), o_hbm.view(np.uint16)), lbl)
+
+        # 3. TPU7x AOT IMEM checks for #15549 SH64_FP8 (TP=8 D2 <=2.3 MB, TP=16 BD4 <=1.85 MB).
+        tpu8 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
+        mesh8 = Mesh(np.array(sorted(tpu8, key=lambda d: (d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+        tpu16 = topologies.get_topology_desc("tpu7x:2x2x2", platform="tpu").devices
+        mesh16 = Mesh(np.array(sorted(tpu16, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+        s = jax.ShapeDtypeStruct
+        for lbl_a, mesh_a, ws_a, B_a, phys_a, d2_a, bd4_a, qk_a, max_imem_kb in (
+            ("tp8_d2_sh64_fp8_q24", mesh8, 8, 64, 256, True, False, 24, 2300.0),
+            ("tp16_bd4_sh64_fp8", mesh16, 16, 256, 128, False, True, 0, 1850.0),
+        ):
+            pps_a = 544
+            rm_a = ("tp16," if ws_a == 16 else "tp8,") + "w8,c4096,noz,pbf16,q1024,batchfull,foldcol,shared64,shfp8" + (f",questsub{qk_a}" if qk_a > 0 else "")
+            cfg_a, ob_a, spg_a, gv_a, ok_a = mkb.resolve_step_c_rpa_plan(
+                rm_a, sliding_window=None, pages_per_seq=pps_a, phys_page_rows=phys_a,
+                kv_pack_dense2=d2_a, kv_pack_bd4=bd4_a, b_tokens=B_a, max_num_seqs=B_a,
+                shared_group_size=64, has_shared_prefix=True, allow_large_b=True, world_size=ws_a, k2_fused=True,
+            )
+            self.assertTrue(ok_a, lbl_a)
+            qh_out = 8 if bd4_a else 16
+            k_sum_s = s((3088, 4, 256), jnp.bfloat16) if qk_a > 0 else None
+
+            def _aot_shfp8(*refs, _cfg=cfg_a, _ob=ob_a, _gv=gv_a, _d2=d2_a, _bd4=bd4_a, _qk=qk_a, _B=B_a):
+                it = iter(refs)
+                kvl_r, pg_r, cq_r, ckv_r, dt_r = (next(it) for _ in range(5))
+                q_h, gt_h, kvc_h = (next(it) for _ in range(3))
+                ks_h = next(it) if _qk > 0 else None
+                o_h = next(it)
+                q_vm, gt_vm, kvm_vm, o_vm, bkv_vm, st_vm, oo_vm, isv_vm = (next(it) for _ in range(8))
+                w_sm, b_s = next(it), next(it)
+                q_scr = [next(it) for _ in range(4)] if _qk > 0 else [None] * 4
+                q_vm[...] = q_h[...]
+                gt_vm[...] = gt_h[...]
+                mkb._run_rpad_vmem_maybe_short(
+                    kv_lens_ref=kvl_r, page_indices_ref=pg_r, cu_q_lens_ref=cq_r, cu_kv_lens_ref=ckv_r,
+                    distribution_ref=dt_r, q_vmem_ref=q_vm, kv_merged_vmem_ref=kvm_vm, gate_vmem_ref=gt_vm,
+                    kv_cache_hbm_ref=kvc_h, o_out_vmem_ref=oo_vm, updated_kv_cache_hbm_ref=None,
+                    bkv_vmem_ref=bkv_vm, state_vmem_ref=st_vm, o_vmem_ref=o_vm, kv_write_vmem_ref=None,
+                    init_sv_vmem_ref=isv_vm, written_cnt_smem_ref=w_sm, bkv_sems=b_s, cache_write_sem=None,
+                    sm_scale=128.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0, cfg=_cfg,
+                    one_block_per_seq=_ob, out_norm_eps=1e-5, kv_pack_dense2=_d2, kv_pack_bd4=_bd4,
+                    interpret_mode=False, prestarted_bkv_state=None, use_grp_vec=_gv, skip_kv_write=True,
+                    k_summary_hbm_ref=ks_h, quest_kmm_vmem_ref=q_scr[0], quest_sc_vmem_ref=q_scr[1],
+                    quest_words_vmem_ref=q_scr[2], quest_dma_sem=q_scr[3],
+                    quest_smem_base=w_sm.shape[0] - _B * max(_qk, 1) * 4 - 4,
+                )
+                o_h[...] = oo_vm[...]
+
+            q_bpg = rpa_mod.align_to(pps_a, 128)
+            smem_a = 2 + cfg_a.num_slots + 4 * 64 * rpa_mod.cdiv(pps_a, cfg_a.max_ring_pages) + (B_a * qk_a * 4 + 4 if qk_a > 0 else 0)
+            scr_a = [
+                pltpu.VMEM((B_a, 16, 128), jnp.bfloat16), pltpu.VMEM((B_a, qh_out * 64), jnp.bfloat16),
+                pltpu.VMEM((B_a, 1, 4, 128), jnp.float8_e4m3fn), pltpu.VMEM((B_a, qh_out, 128), jnp.bfloat16),
+                pltpu.VMEM((cfg_a.num_slots, spg_a, phys_a, 1, 4, 128), jnp.float8_e4m3fn),
+                pltpu.VMEM((3, 64 * qh_out, 128), jnp.float32), pltpu.VMEM((B_a, qh_out * 64), jnp.bfloat16),
+                pltpu.VMEM((2, B_a, qh_out, 128), jnp.float32), pltpu.SMEM((smem_a,), jnp.int32),
+                pltpu.SemaphoreType.DMA((cfg_a.num_slots,)),
+            ]
+            if qk_a > 0:
+                scr_a += [
+                    pltpu.VMEM((1, q_bpg, 4, 256), jnp.bfloat16), pltpu.VMEM((8, q_bpg * 4), jnp.float32),
+                    pltpu.VMEM((128, 128), jnp.int32), pltpu.SemaphoreType.DMA((1,)),
+                ]
+            a_in = (
+                s((B_a,), jnp.int32), s((B_a * pps_a,), jnp.int32), s((B_a + 1,), jnp.int32), s((B_a + 1,), jnp.int32), s((3 + B_a // 64,), jnp.int32),
+                s((B_a, 16, 128), jnp.bfloat16), s((B_a, qh_out * 64), jnp.bfloat16), s((3088, phys_a, 1, 4, 128), jnp.float8_e4m3fn),
+                *([k_sum_s] if qk_a > 0 else []),
+            )
+            in_sp_a = [pl.BlockSpec(memory_space=pltpu.VMEM), pl.BlockSpec(memory_space=pltpu.VMEM), pl.BlockSpec(memory_space=pltpu.HBM)] + ([pl.BlockSpec(memory_space=pltpu.HBM)] if qk_a > 0 else [])
+            comp = jax.jit(jax.shard_map(
+                lambda *aa: pl.pallas_call(
+                    _aot_shfp8, out_shape=s((B_a, qh_out * 64), jnp.bfloat16),
+                    grid_spec=pltpu.PrefetchScalarGridSpec(
+                        num_scalar_prefetch=5, in_specs=in_sp_a, out_specs=pl.BlockSpec(memory_space=pltpu.VMEM), scratch_shapes=scr_a, grid=(1,),
+                    ),
+                    compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",), vmem_limit_bytes=67043328, disable_bounds_checks=True),
+                )(*aa),
+                mesh=mesh_a, in_specs=(P(),) * len(a_in), out_specs=P(), check_vma=False,
+            )).trace(*a_in).lower(lowering_platforms=("tpu",)).compile()
+            imem_kb = comp.memory_analysis().generated_code_size_in_bytes / 1024.0
+            self.assertLessEqual(imem_kb, max_imem_kb, f"{lbl_a}: imem={imem_kb:.1f}K > {max_imem_kb:.1f}K")
             del comp
             jax.clear_caches()
             gc.collect()
