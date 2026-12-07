@@ -2986,8 +2986,9 @@ def _run_rpad_vmem_core(
         # scoring only rows 0..7 halves BD4 Quest MXU work and works with both mirrored and
         # unmirrored BD4 k_summary.
         q_sub_rows = 8 if kv_pack_bd4 else q_head_rows
-        chunk_seqs = 1 if max_n_seqs_q <= 1 else max(1, min(max_n_seqs_q, 128 // q_sub_rows))
-        n_q_chunks = 1 if max_n_seqs_q <= 1 else cdiv(max_n_seqs_q, chunk_seqs)
+        # Keep chunk_seqs=1 so SH64+Quest avoids 42M+ HLO register spills in K=60.
+        chunk_seqs = 1
+        n_q_chunks = 1 if max_n_seqs_q <= 1 else max_n_seqs_q
         row_acc = jnp.full((1, q_buf_items), jnp.float32(-1e9), dtype=jnp.float32)
         contig_kmm = kv_pack_bd4 or use_quest_sub
         k_flat_n = (
