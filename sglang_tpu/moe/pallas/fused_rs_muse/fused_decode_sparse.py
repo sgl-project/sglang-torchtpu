@@ -6184,9 +6184,10 @@ def fused_decode_sparse_from_logits(
     if ep not in (8, 16):
         raise ValueError(f"Sparse fused decode supports ep in (8, 16), got {ep}")
     batch_size = x.shape[0]
-    if batch_size not in (8, 16, 32, 64, 128, 256, 384):
+    valid_batches = (8, 16, 32, 64, 128, 256, 384, 512) if ep == 16 else (8, 16, 32, 64, 128, 256, 384)
+    if batch_size not in valid_batches:
         raise ValueError(
-            f"Sparse fused decode requires B in (8, 16, 32, 64, 128, 256, 384), got {batch_size}"
+            f"Sparse fused decode requires B in {valid_batches}, got {batch_size}"
         )
     if return_sharded and batch_size < ep:
         raise ValueError(
@@ -8524,9 +8525,10 @@ def fused_decode_sparse_fp8_from_logits(
     if ep not in (8, 16):
         raise ValueError(f"FP8 sparse fused decode supports ep in (8, 16), got {ep}")
     batch_size = x.shape[0]
-    if batch_size not in (16, 32, 64, 128, 256, 384):
+    valid_batches = (16, 32, 64, 128, 256, 384, 512) if ep == 16 else (16, 32, 64, 128, 256, 384)
+    if batch_size not in valid_batches:
         raise ValueError(
-            f"FP8 sparse fused decode requires B in (16, 32, 64, 128, 256, 384), got {batch_size}"
+            f"FP8 sparse fused decode requires B in {valid_batches}, got {batch_size}"
         )
     if logits.shape != (batch_size, _E_TOTAL):
         raise ValueError(

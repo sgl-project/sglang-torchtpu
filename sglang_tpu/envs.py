@@ -631,6 +631,8 @@ class TpuEnvs:
     # (64 seqs x dq=6 DFlash d=6 verify & draft) across MuseSparkMoE fuse-all decode,
     # decode_norm_router, decode_qkv_epilogue, bridge_all_reduce, and DFlash FP8 draft.
     SGLANG_TPU_MUSE_DECODE_B384 = EnvBool(False)
+    # Muse decode AH-1: extend TP=16 decode fused batch cap to B=512 (default-OFF).
+    SGLANG_TPU_MUSE_DECODE_B512 = EnvBool(False)
     # Muse decode Quest page-summary KV selection: top-K Full-layer pages per seq
     # (0 = off, zero k_summary HBM allocation).
     SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K = EnvInt(0)

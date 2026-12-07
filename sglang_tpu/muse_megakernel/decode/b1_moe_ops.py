@@ -846,6 +846,7 @@ def _get_b1_moe_b2_rpad_k2_op(
     has_k_summary_b: bool = False,
     kv_pack_dense2: bool = False,
     kv_pack_bd4: bool = False,
+    allow_large_b: bool | None = None,
     rpa_mode_str_a: str = "",
     rpa_mode_str_b: str = "",
     rpa_sliding_window_a: int | None = None,
@@ -863,6 +864,7 @@ def _get_b1_moe_b2_rpad_k2_op(
     if kv_pack_bd4:
         kv_pack_dense2 = False
     eff_fn_b = bool(final_norm_only_b)
+    eff_allow_large_b = None if allow_large_b is None else bool(allow_large_b)
     eff_feps_b = float(final_eps_b) if eff_fn_b else 1e-5
     eff_fsc_b = bool(final_scale_input_b) if eff_fn_b else False
     eff_sw_a = (
@@ -915,6 +917,7 @@ def _get_b1_moe_b2_rpad_k2_op(
         bool(has_k_summary_b),
         bool(kv_pack_dense2),
         bool(kv_pack_bd4),
+        eff_allow_large_b,
         eff_rmode_a,
         eff_rmode_b,
         eff_sw_a,
@@ -1072,6 +1075,7 @@ def _get_b1_moe_b2_rpad_k2_op(
                     kv_pack_dense2=bool(kv_pack_dense2),
                     kv_pack_bd4=bool(kv_pack_bd4),
                     replica_cost_mode=str(replica_cost_mode),
+                    **({"allow_large_b": eff_allow_large_b} if eff_allow_large_b is not None else {}),
                     **(
                         {
                             "final_norm_only_b": True,
@@ -1089,6 +1093,7 @@ def _get_b1_moe_b2_rpad_k2_op(
             ltag = "_li" if has_layer_idx else ""
             qtag = f"{'_qa' if has_k_summary_a else ''}{'_qb' if has_k_summary_b else ''}"
             d2tag = "_bd4" if kv_pack_bd4 else ("_d2" if kv_pack_dense2 else "")
+            lbtag = "_lb" if eff_allow_large_b else ("_sb" if eff_allow_large_b is False else "")
             htag = (
                 f"{'_pgb' if has_page_indices_b else ''}"
                 f"{'_db' if has_distribution_b else ''}"
@@ -1106,7 +1111,7 @@ def _get_b1_moe_b2_rpad_k2_op(
             ).hexdigest()[:8]
             op_name = (
                 f"sglang_tpu_pallas::{op_prefix}_tp{world_size}_{rtag}_rep{num_replicas}"
-                f"_{replica_cost_mode}{stag}{ftag}{ltag}{qtag}{d2tag}{htag}{rpatag}{fntag}{swtag}_{cfg_sig}"
+                f"_{replica_cost_mode}{stag}{ftag}{ltag}{qtag}{d2tag}{lbtag}{htag}{rpatag}{fntag}{swtag}_{cfg_sig}"
             )
             op = _export_superkernel_op(
                 op_name,
@@ -1137,6 +1142,7 @@ def get_b1_moe_b2_rpad_k2_chip_sharded_op(
     has_k_summary_b: bool = False,
     kv_pack_dense2: bool = False,
     kv_pack_bd4: bool = False,
+    allow_large_b: bool | None = None,
     rpa_mode_str_a: str = "",
     rpa_mode_str_b: str = "",
     rpa_sliding_window_a: int | None = None,
@@ -1166,6 +1172,7 @@ def get_b1_moe_b2_rpad_k2_chip_sharded_op(
         has_k_summary_b=has_k_summary_b,
         kv_pack_dense2=kv_pack_dense2,
         kv_pack_bd4=kv_pack_bd4,
+        allow_large_b=allow_large_b,
         rpa_mode_str_a=rpa_mode_str_a,
         rpa_mode_str_b=rpa_mode_str_b,
         rpa_sliding_window_a=rpa_sliding_window_a,

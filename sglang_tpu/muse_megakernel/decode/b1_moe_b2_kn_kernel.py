@@ -2209,19 +2209,45 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         )
 
     _pg_stride_fn = getattr(_mkb, "resolve_step_c_pg_hbm_stride", None)
+    need_b512_smem_hbm = (
+        (world_size == 16)
+        and (max_num_seqs >= 512)
+        and (pps_ful >= 27)
+        and (sh_grp_ful == 0)
+    )
     cand_pg_hbm_ful = bool(
         (_pg_stride_fn is not None)
         and _has_plan_pg_hbm
         and (not interpret)
-        and (sh_grp_ful == 0)
-        and (max_num_seqs * pps_ful > 75_000)
+        and ((max_num_seqs * pps_ful > 75_000) or need_b512_smem_hbm)
     )
     plan_ful = _resolve_ful_plan(cand_pg_hbm_ful)
-    pg_hbm_stride = (
-        int(_pg_stride_fn(plan_ful, max_num_seqs=max_num_seqs, pages_per_seq=pps_ful, interpret=interpret))
-        if cand_pg_hbm_ful
-        else 0
-    )
+    if cand_pg_hbm_ful:
+        pg_hbm_stride = int(
+            _pg_stride_fn(
+                plan_ful,
+                max_num_seqs=max_num_seqs,
+                pages_per_seq=pps_ful,
+                interpret=interpret,
+            )
+        )
+        if (
+            pg_hbm_stride == 0
+            and need_b512_smem_hbm
+            and plan_ful["cfg"].loop_kind == "ring4k"
+            and plan_ful["cfg"].ring_group_size > 1
+        ):
+            from sglang_tpu.attention.pallas.rpa_v3_decode_fast import align_to as _align_pg
+
+            span_s = max(
+                8 if plan_ful.get("has_quest", False) else 4,
+                plan_ful["cfg"].ring_group_size,
+            )
+            cand_s = _align_pg(span_s * pps_ful + 256, 128)
+            if (max_num_seqs * pps_ful >= cand_s) and ((max_num_seqs * pps_ful) % 128 == 0):
+                pg_hbm_stride = cand_s
+    else:
+        pg_hbm_stride = 0
     if cand_pg_hbm_ful and pg_hbm_stride == 0:
         plan_ful = _resolve_ful_plan(False)
     pg_ful_in_hbm = pg_hbm_stride > 0
@@ -2577,7 +2603,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             (rows <= 256)
             or (
                 (world_size == 16)
-                and (rows <= 384)
+                and (rows <= 512)
                 and (num_rep <= 4)
                 and (not bool(getattr(st["config"], "lhs_fp8", False)))
             )

@@ -446,8 +446,9 @@ def fp8_dual_qkv_epi_gate_jax(
     rows, hidden = attn_in.shape
     qk, qkv_cols = w_qkv_w8k.shape
     gk, gate_cols = w_gate_w8k.shape
+    max_qkv_rows = 512 if (qkv_cols, gate_cols) == (640, 512) else 384
     if (
-        not (rows == 8 or (16 <= rows <= 384 and rows % 16 == 0))
+        not (rows == 8 or (16 <= rows <= max_qkv_rows and rows % 16 == 0))
         or (qkv_cols, gate_cols) not in ((1280, 1024), (640, 512))
         or qk != hidden
         or gk != hidden
@@ -1294,9 +1295,10 @@ def moe_to_attn_qkv_epi_bridge_jax(
     hidden = world_size * post_cols
     _, qkv_cols = next_w_qkv_w8k.shape
     _, gate_cols = next_w_gate_w8k.shape
+    max_epi_rows = 512 if world_size == 16 else 384
     if (
         world_size not in SUPPORTED_WORLD_SIZES
-        or not (rows == 8 or (16 <= rows <= 384 and rows % 16 == 0))
+        or not (rows == 8 or (16 <= rows <= max_epi_rows and rows % 16 == 0))
         or (qkv_cols, gate_cols) != ((1280, 1024) if world_size == 8 else (640, 512))
     ):
         raise ValueError("Unsupported moe_to_attn_qkv_epi shapes")
@@ -5922,7 +5924,7 @@ def decode_vocab_embed_chip_sharded_jax(
 
     rows = input_ids.shape[0]
     v_shard, hidden = embed_weight_shard.shape
-    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384)
+    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384, 512)
     if (
         world_size not in SUPPORTED_WORLD_SIZES
         or rows not in valid_rows
@@ -8126,7 +8128,7 @@ def attn_to_moe_chip_sharded_bridge_jax(
     _, pre_pair_cols = w_pre_pair_w8k.shape
     h_pre = 2 * pre_pair_cols
     _, n_exp = w_router_km.shape
-    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384)
+    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384, 512)
     if (
         rows not in valid_rows
         or rows != n_chips * r_pair
@@ -9702,7 +9704,7 @@ def moe_to_attn_chip_sharded_bridge_jax(
     _, post_cols = w_post_w8k.shape
     is_tp2_wpost = 2 * post_cols == hidden
     expected_in_r = rows // world_size if sharded_moe_in else rows
-    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384)
+    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384, 512)
     if (
         rows not in valid_rows
         or r_pair < 8
@@ -9999,7 +10001,7 @@ def moe_post_chip_sharded_final_norm_jax(
     _, post_cols = w_post_w8k.shape
     is_tp2_wpost = 2 * post_cols == hidden
     expected_in_r = rows // world_size if sharded_moe_in else rows
-    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384)
+    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384, 512)
     if (
         rows not in valid_rows
         or r_pair < 8
@@ -10113,7 +10115,7 @@ def ag_chip_sharded_capture_jax(
     r_pair, tot_cols = local_cap_bf16.shape
     n_chips = world_size // 2
     rows = n_chips * r_pair
-    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384)
+    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384, 512)
     half_cols = tot_cols // 2
     ag_w = min(half_cols, 1024 if r_pair <= 16 else 512) if tot_cols >= 256 else 0
     if (

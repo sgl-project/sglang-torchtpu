@@ -3011,7 +3011,7 @@ def _prepare_chip_b1_moe_b2_setup(
         _, qkv_cols = next_w_qkv_w8k.shape
         _, gate_cols = next_w_gate_w8k.shape
 
-    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384)
+    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384, 512)
     if (
         rows not in valid_rows
         or rows != n_chips * r_pair
@@ -3973,7 +3973,7 @@ def _step_c_max_bkv_rows(
     allow_large_b: bool,
     base_rows: int,
 ) -> int:
-    if not kv_pack_bd4 and eff_b in (128, 256, 384) and (not kv_pack_dense2 or allow_large_b):
+    if not kv_pack_bd4 and eff_b in (128, 256, 384, 512) and (not kv_pack_dense2 or allow_large_b):
         return _STEP_C_B128_MAX_BKV_ROWS
     return _STEP_C_LARGE_B_MAX_BKV_ROWS if eff_b > 64 else base_rows
 
@@ -5191,8 +5191,9 @@ def b1_moe_b2_rpad_chip_sharded_jax(
     rows = st["rows"]
     r_pair = st["r_pair"]
     hidden = st["hidden"]
-    if rows > 384:
-        raise ValueError(f"Step (c) requires B <= 384 to fit VMEM, got B={rows}")
+    max_step_c_rows = 512 if world_size == 16 else 384
+    if rows > max_step_c_rows:
+        raise ValueError(f"Step (c) requires B <= {max_step_c_rows} to fit VMEM, got B={rows}")
 
     eff_sw = None if (rpa_sliding_window is None or rpa_sliding_window <= 0) else int(rpa_sliding_window)
     kv_cache_flat = kv_cache_fused
@@ -5638,9 +5639,9 @@ def _packed_kv_write_fallback_eligible(
 ) -> bool:
     """Return True when packed VMEM fast KV writer constraints are NOT met."""
     is_packed_vmem = kv_pack_bd4 or kv_pack_dense2
-    # Packed (BD4/D2) writers are verified up to B=384 (vb_packed=64 / seqblk_r=16 divide 384);
-    # unpacked 512B stays capped at 256 tokens/seqs.
-    max_rows = 384 if is_packed_vmem else 256
+    # Packed BD4 writer fits up to B=512 (vb_packed=64 / seqblk_r=16 divide 512);
+    # packed D2 stays <= 384, and unpacked 512B stays capped at 256 tokens/seqs.
+    max_rows = 512 if kv_pack_bd4 else (384 if is_packed_vmem else 256)
     if t_tokens > max_rows or max_num_seqs > max_rows:
         return True
     if is_packed_vmem and (

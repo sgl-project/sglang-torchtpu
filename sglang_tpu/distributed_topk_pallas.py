@@ -130,6 +130,48 @@ def register_pallas_distributed_top_k_op(world_size: int) -> None:
             get_lossless_distributed_topk_vmem_ag_op(world_size)
 
 
+def _lm_head_supports_b512() -> bool:
+    """Return True when ``fp8_lm_head_fused`` accepts B=512 batches."""
+    try:
+        from sglang_tpu.kernels.fp8_lm_head_fused import _pad_batch_pow2
+
+        return int(_pad_batch_pow2(512)) == 512
+    except (ImportError, AttributeError, ValueError):
+        return False
+
+
+def _max_fused_decode_rows(world_size: int) -> int:
+    """Return max fused LM-head / fast distributed Top-K rows for ``world_size``."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    b512_env = getattr(tpu_envs, "SGLANG_TPU_MUSE_DECODE_B512", None)
+    if (
+        world_size == 16
+        and b512_env is not None
+        and b512_env.get()
+        and _lm_head_supports_b512()
+    ):
+        return 512
+    b384_env = getattr(tpu_envs, "SGLANG_TPU_MUSE_DECODE_B384", None)
+    lift_env = getattr(tpu_envs, "SGLANG_TPU_MUSE_VERIFY_BRIDGE_LIFT", None)
+    if (b384_env is not None and b384_env.get()) or (
+        lift_env is not None and lift_env.get()
+    ):
+        return 384
+    return 256
+
+
+def _lm_head_pad_bucket(rows: int, max_fused_rows: int) -> int:
+    """Return padded row bucket for fused LM head (`384`/`512` aware)."""
+    from sglang_tpu.row_pad import row_bucket
+
+    if 384 < rows <= 512 and max_fused_rows >= 512:
+        return 512
+    if 256 < rows <= 384 and max_fused_rows >= 384:
+        return 384
+    return row_bucket(rows)
+
+
 def pallas_distributed_top_k(
     local_logits: torch.Tensor,
     *,
@@ -146,16 +188,7 @@ def pallas_distributed_top_k(
 
     rows = int(local_logits.shape[0])
     min_fast_rows = 128 if world_size == 8 else 64
-    b384_env = getattr(tpu_envs, "SGLANG_TPU_MUSE_DECODE_B384", None)
-    lift_env = getattr(tpu_envs, "SGLANG_TPU_MUSE_VERIFY_BRIDGE_LIFT", None)
-    max_fast_rows = (
-        384
-        if (
-            (b384_env is not None and b384_env.get())
-            or (lift_env is not None and lift_env.get())
-        )
-        else 256
-    )
+    max_fast_rows = _max_fused_decode_rows(world_size)
     if (
         tpu_envs.SGLANG_TPU_MUSE_FAST_DISTRIBUTED_TOPK.get()
         and min_fast_rows <= rows <= max_fast_rows
@@ -242,18 +275,7 @@ def fused_fp8_lm_head_distributed_top_k(
     ):
         return None
 
-    from sglang_tpu.envs import envs as tpu_envs
-
-    b384_env = getattr(tpu_envs, "SGLANG_TPU_MUSE_DECODE_B384", None)
-    lift_env = getattr(tpu_envs, "SGLANG_TPU_MUSE_VERIFY_BRIDGE_LIFT", None)
-    max_fused_rows = (
-        384
-        if (
-            (b384_env is not None and b384_env.get())
-            or (lift_env is not None and lift_env.get())
-        )
-        else 256
-    )
+    max_fused_rows = _max_fused_decode_rows(world_size)
 
     rows = int(hidden_states.shape[0])
     if rows == 0:
@@ -271,9 +293,9 @@ def fused_fp8_lm_head_distributed_top_k(
     x_in = hidden_states
     pad_bucket = rows
     if not torch.compiler.is_compiling():
-        from sglang_tpu.row_pad import pad_rows, row_bucket
+        from sglang_tpu.row_pad import pad_rows
 
-        cand_bucket = 384 if (256 < rows <= 384 and max_fused_rows >= 384) else row_bucket(rows)
+        cand_bucket = _lm_head_pad_bucket(rows, max_fused_rows)
         if cand_bucket != rows and cand_bucket <= max_fused_rows:
             x_in = pad_rows(hidden_states, cand_bucket)
             pad_bucket = cand_bucket
@@ -304,7 +326,6 @@ def fused_fp8_lm_head_gumbel_max(
     group,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """1-kernel fused FP8 LM head + on-device Gumbel-max categorical draw."""
-    from sglang_tpu.envs import envs as tpu_envs
     from sglang_tpu.top_k import (
         TpuVocabShard,
         _group_spans_world,
@@ -347,16 +368,7 @@ def fused_fp8_lm_head_gumbel_max(
     ):
         return None
 
-    b384_env = getattr(tpu_envs, "SGLANG_TPU_MUSE_DECODE_B384", None)
-    lift_env = getattr(tpu_envs, "SGLANG_TPU_MUSE_VERIFY_BRIDGE_LIFT", None)
-    max_fused_rows = (
-        384
-        if (
-            (b384_env is not None and b384_env.get())
-            or (lift_env is not None and lift_env.get())
-        )
-        else 256
-    )
+    max_fused_rows = _max_fused_decode_rows(world_size)
     rows = int(hidden_states.shape[0])
     if rows == 0:
         return (
@@ -372,9 +384,9 @@ def fused_fp8_lm_head_gumbel_max(
     x_in = hidden_states
     pad_bucket = rows
     if not torch.compiler.is_compiling():
-        from sglang_tpu.row_pad import pad_rows, row_bucket
+        from sglang_tpu.row_pad import pad_rows
 
-        cand_bucket = 384 if (256 < rows <= 384 and max_fused_rows >= 384) else row_bucket(rows)
+        cand_bucket = _lm_head_pad_bucket(rows, max_fused_rows)
         if cand_bucket != rows and cand_bucket <= max_fused_rows:
             x_in = pad_rows(hidden_states, cand_bucket)
             t_in = torch.nn.functional.pad(t_in, (0, 0, 0, cand_bucket - rows), value=1.0)
