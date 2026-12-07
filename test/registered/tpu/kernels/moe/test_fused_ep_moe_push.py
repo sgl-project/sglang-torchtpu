@@ -1046,17 +1046,32 @@ K32Z_SHAPE = dict(hidden=2048, inter=768)
 # name -> (local experts, rows per rank, top-k, FFN bodies looped). At 16 local
 # experts on EP8 (the DSpark draft MoE's layout) the push build loops its
 # bodies up to 64 rows per expert (host.K32Z_PUSH_DECODE_RUNG); elsewhere up
-# to 32. The 1024- and 2048-row cases are prefill buckets (the c4 recipe
-# pushes every bucket, its 2048-token prefill chunk per rank included); 48
-# local experts is the main MoE's layout on EP8.
+# to 32. 48 local experts is the main MoE's layout on EP8: 32 rows is the pad
+# bucket its c4 decode steps run (DSPARK_PUSH_ENV), 2048 its prefill chunk per
+# rank (the c4 recipe pushes every bucket); 1024 is where the large schedule
+# starts.
 K32Z_PUSH_CASES = {
     "g4_t16_looped": (4, 16, 6, True),
+    "g48_t32_looped": (48, 32, 6, True),
     "g4_t64_unrolled": (4, 64, 6, False),
     "g16_t320_looped": (16, 320, 3, True),
     "g16_t384_unrolled": (16, 384, 3, False),
     "g4_t1024_unrolled": (4, 1024, 6, False),
     "g4_t2048_unrolled": (4, 2048, 6, False),
     "g48_t2048_unrolled": (48, 2048, 6, False),
+}
+# The push settings the DSpark recipes serve that act on the routed experts
+# (deepseek_v41_flash_dspark_universal.py and deepseek_v41_flash_dspark_c4.py):
+# no HBM staging below 33 rows per rank (the rows are pushed from VMEM), the
+# decode trims at the 16- and 32-row pad buckets and the large schedule from
+# 1024 rows per rank. The split exchange and the trims' shared-add fold act
+# only with the in-op shared expert, which this comparison leaves out (the
+# split exchange tests above cover them).
+DSPARK_PUSH_ENV = {
+    "SGLANG_TPU_DSV41_FUSED_EP_PUSH_HBM_STAGING_MIN_ROWS": "33",
+    "SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS": "16,32",
+    "SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_TRIMS": "1",
+    "SGLANG_TPU_DSV41_FUSED_EP_PUSH_LARGE_SCHEDULE_MIN_ROWS": "1024",
 }
 
 
@@ -1109,17 +1124,22 @@ def _roll_experts(weights):
     return tuple(jnp.roll(w, w.shape[0] // e_total, axis=0) for w in weights)
 
 
+@pytest.mark.parametrize("push_env", ["default", "dspark"])
 @pytest.mark.parametrize("case", sorted(K32Z_PUSH_CASES))
-def test_k32z_push_matches_all_gather(case):
+def test_k32z_push_matches_all_gather(case, push_env, monkeypatch):
     """K32Z on K512's push path -- 128-row tiles, the served push options
     (fused_ep.push_options) -- gives the K32Z all-gather layer's output at
     its 256-row tiles bit for bit: the routing, tables, exchange and combine
     around the same FFN arithmetic. The cases cover looped and unrolled FFN
     bodies (host.k32z_push_roll_plan), the draft layout's 320-row decode and
-    the prefill buckets up to 2048 rows per rank included."""
+    the prefill buckets up to 2048 rows per rank, each under the push env's
+    defaults and under the DSpark recipes' settings (DSPARK_PUSH_ENV)."""
     from sglang_tpu.models.deepseek_v41 import fused_ep as fe
     from sglang_tpu.moe.pallas.fused_moe_v2 import host
 
+    if push_env == "dspark":
+        for name, value in DSPARK_PUSH_ENV.items():
+            monkeypatch.setenv(name, value)
     g_local, rows, topk, looped = K32Z_PUSH_CASES[case]
     hidden, inter = K32Z_SHAPE["hidden"], K32Z_SHAPE["inter"]
     e_total = EP * g_local
@@ -1146,6 +1166,9 @@ def test_k32z_push_matches_all_gather(case):
         act_fn="silu_and_mul_with_clamp",
     )
     options = fe.push_options(g_local)
+    if push_env == "dspark":
+        assert options["decode_trims"] and options["decode_skip_rows"] == (16, 32)
+        assert options["large_schedule_min_rows"] == 1024
 
     def push(x, gating, weights):
         return fused_ep_moe_v2(
