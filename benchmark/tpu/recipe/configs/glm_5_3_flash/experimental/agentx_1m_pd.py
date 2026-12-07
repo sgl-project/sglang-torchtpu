@@ -45,14 +45,14 @@ DECODE_MAMBA_SLOTS = 384
 
 # Operating points that beat the colocated curve, in curve order (not sorted by
 # concurrency because 1pp8-3tp8 bends back between c=96 and c=120):
-#   point: (prefill_engines, decode_engines, conc, decode_mr, decode_buckets,
-#           nextn, dynamic_steps)
+#   point: (prefill_engines, decode_engines, conc, decode_mr, decode_extra_slots,
+#           decode_buckets, nextn, dynamic_steps)
 POINTS = {
-    "1pp8-2tp8-c112": (1, 2, 112, 48, [1, 2, 4, 8, 16, 32, 48], 3, None),
-    "1pp8-3tp8-c96": (1, 3, 96, 48, [1, 2, 4, 8, 16, 32, 48], 3, None),
-    "1pp8-3tp8-c120": (1, 3, 120, 48, [1, 2, 4, 8, 16, 32, 48], 3, None),
-    "1pp8-3tp8-c60": (1, 3, 60, 32, [1, 2, 4, 8, 16, 32], 5, None),
-    "1pp8-3tp8-c48": (1, 3, 48, 16, [1, 2, 4, 8, 16], 7, "1:7,13:5"),
+    "1pp8-2tp8-c112": (1, 2, 112, 72, 48, [1, 2, 4, 8, 16, 32, 48, 64, 72], 3, None),
+    "1pp8-3tp8-c96": (1, 3, 96, 48, 48, [1, 2, 4, 8, 16, 32, 48], 3, None),
+    "1pp8-3tp8-c120": (1, 3, 120, 32, 48, [1, 2, 4, 8, 16, 32], 3, None),
+    "1pp8-3tp8-c60": (1, 3, 60, 20, 24, [1, 2, 4, 8, 16, 20], 5, None),
+    "1pp8-3tp8-c48": (1, 3, 48, 16, 12, [1, 2, 4, 8, 16], 7, "1:7,13:5"),
 }
 
 
@@ -89,9 +89,16 @@ def get_config(point: str) -> dict:
         raise ValueError(
             f"Unknown AGENTX_PD_POINT={point!r}; expected one of {list(POINTS)}"
         )
-    prefill_engines, decode_engines, conc, decode_mr, decode_buckets, nextn, dyn = (
-        POINTS[point]
-    )
+    (
+        prefill_engines,
+        decode_engines,
+        conc,
+        decode_mr,
+        decode_extra_slots,
+        decode_buckets,
+        nextn,
+        dyn,
+    ) = POINTS[point]
     nextn = int(os.environ.get("AGENTX_NEXTN", nextn))
     if "AGENTX_NEXTN" in os.environ:
         dyn = None
@@ -161,6 +168,7 @@ def get_config(point: str) -> dict:
             "SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF": "1",
             "SGLANG_TPU_HICACHE_SKIP_RAW_ROWS": "1",
             "SGLANG_TPU_HICACHE_STATE_RATIO": "5.0",
+            "SGLANG_TPU_ROUTER_TOPK_KERNEL_PREFILL": "1",
         }
     )
 
@@ -172,9 +180,9 @@ def get_config(point: str) -> dict:
             "max_running_requests": decode_mr,
             "torch_compile_max_bs": decode_mr,
             "tpu_compile_bs": list(decode_buckets),
-            "max_mamba_cache_size": DECODE_MAMBA_SLOTS,
+            "max_mamba_cache_size": 512 if decode_mr >= 64 else DECODE_MAMBA_SLOTS,
             "scheduler_recv_interval": 8,
-            "disaggregation_decode_extra_slots": 48,
+            "disaggregation_decode_extra_slots": decode_extra_slots,
         }
     )
     # The decode KV pool fills the rest of HBM.
@@ -185,6 +193,7 @@ def get_config(point: str) -> dict:
             "SGLANG_RAIDEN_HOST_POOL_GB": "300",
             "SGLANG_RAIDEN_PIPELINE_COORD_WORKERS": "6",
             "SGLANG_TPU_DSA_MLA_KV_SHARDS": "8",
+            "SGLANG_TPU_DSA_MLA_KV_SHARD_BF16_MERGE": "1",
             "SGLANG_TPU_DSA_INDEX_KV_SHARD": "1",
             "SGLANG_TPU_DSA_KPOOL_RAW_RING": "1",
             "SGLANG_TPU_DSA_KV_SHARD_RAGGED_BLOCK": "128",
