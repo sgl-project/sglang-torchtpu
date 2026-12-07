@@ -4311,6 +4311,133 @@ class TestMuseW24PreShort(unittest.TestCase):
             jax.clear_caches()
             gc.collect()
 
+    def test_w30_b2_pass3_rb128_sw512_parity_and_aot(self):
+        """Verify Pass 3 row_blk=128 strip_w=512 under bf16/bf16_pre (bm=128 & bm=256) race-safety & AOT."""
+        import gc
+        from unittest import mock
+
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental import pallas as pl
+        from jax.experimental import topologies
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        import numpy as np
+
+        from sglang_tpu.envs import envs
+        from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import (
+            kernel_b1,
+            kernel_b2,
+        )
+
+        rng = np.random.default_rng(302026)
+        t_loc, h_dim, he_dim, n_exp = 256, 8192, 4096, 256
+        attn = jnp.asarray((rng.standard_normal((t_loc, h_dim)) * 0.25).astype(np.float32), jnp.bfloat16)
+        stream = jnp.asarray(rng.standard_normal((t_loc, h_dim)) * 0.30, jnp.float32)
+        v8k = jnp.asarray(rng.uniform(0.5, 1.5, (h_dim,)), jnp.float32)
+        wr_hi = jnp.asarray((rng.standard_normal((h_dim, n_exp)) * 0.05).astype(np.float32), jnp.bfloat16)
+        wr_pre = jnp.concatenate([wr_hi, jnp.zeros_like(wr_hi)], axis=0)
+        eb = jnp.zeros((n_exp,), jnp.float32)
+        wp = jnp.asarray((rng.standard_normal((h_dim, he_dim)) * 0.2).astype(np.float32), jnp.float8_e4m3fn)
+        v4k = jnp.asarray(rng.uniform(0.5, 1.5, (he_dim,)), jnp.float32)
+        pe_w = jnp.asarray(rng.uniform(-0.8, 3.6, (he_dim,)), jnp.bfloat16)
+
+        interp = pltpu.InterpretParams(
+            dma_execution_mode="on_wait",
+            detect_races=True,
+            uninitialized_memory="nan",
+        )
+        real_pc = pl.pallas_call
+
+        def _interp_pc(*a, **kw):
+            kw.setdefault("interpret", interp)
+            return real_pc(*a, **kw)
+
+        try:
+            with (
+                envs.SGLANG_TPU_MUSE_KERNEL_B1_B2_FAST.override(True),
+                mock.patch.object(pl, "pallas_call", side_effect=_interp_pc),
+            ):
+                with envs.SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM.override(True):
+                    r_bm128 = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                        attn, stream, v8k, v8k, v8k, wr_pre, eb, wp, v4k, pe_w,
+                        router_mode="bf16_pre", fp8_wpool=True, emit_fp8_gmm=True,
+                        static_fp8_scale=8.0, static_wpool_fp8_scale=4.0,
+                    )
+                with envs.SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM.override(False):
+                    r_bm256 = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                        attn, stream, v8k, v8k, v8k, wr_pre, eb, wp, v4k, pe_w,
+                        router_mode="bf16_pre", fp8_wpool=True, emit_fp8_gmm=True,
+                        static_fp8_scale=8.0, static_wpool_fp8_scale=4.0,
+                    )
+                np.testing.assert_array_equal(
+                    np.asarray(r_bm128[0].astype(jnp.float32)),
+                    np.asarray(r_bm256[0].astype(jnp.float32)),
+                )
+                np.testing.assert_array_equal(np.asarray(r_bm128[2]), np.asarray(r_bm256[2]))
+                np.testing.assert_array_equal(np.asarray(r_bm128[3]), np.asarray(r_bm256[3]))
+                np.testing.assert_array_equal(
+                    np.asarray(r_bm128[4].astype(jnp.float32)),
+                    np.asarray(r_bm256[4].astype(jnp.float32)),
+                )
+                # Verify Pass 3 fp32 matmul equivalence against standalone kernel_b1 bf16_pre
+                b1_ref = kernel_b1.pallas_postattn_res_prenorm_router_topk(
+                    attn, stream, v8k, v8k, v8k, wr_pre, eb, router_mode="bf16_pre"
+                )
+                np.testing.assert_array_equal(np.asarray(r_bm128[2]), np.asarray(b1_ref[1]))
+                self.assertEqual(float(np.mean(np.asarray(r_bm128[3]) == np.asarray(b1_ref[2][:, :8]))), 1.0)
+
+            for topo_name, tp_ws, ck, ag_ax in (
+                ("tpu7x=2x2x1", 8, 8192, None),
+                ("tpu7x=2x2x2", 16, 4096, None),
+                ("tpu7x=2x2x2", 16, 4096, "model"),
+            ):
+                topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+                mesh = Mesh(np.array(topo.devices).reshape(tp_ws), ("model",))
+                in_sp = (P("model"), P("model"), P(), P(), P(), P(), P(), P(), P(), P())
+                sh_tok = NamedSharding(mesh, P("model"))
+                sh_rep = NamedSharding(mesh, P())
+                with (
+                    envs.SGLANG_TPU_MUSE_KERNEL_B1_B2_FAST.override(True),
+                    envs.SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM.override(True),
+                ):
+                    comp = (
+                        jax.jit(
+                            jax.shard_map(
+                                lambda oa, st, a, b, pf, wr_, eb_, wp_, wps, pew: kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                                    oa, st, a, b, pf, wr_, eb_, wp_, wps, pew,
+                                    router_mode="bf16_pre", fp8_wpool=True, emit_fp8_gmm=True,
+                                    static_fp8_scale=8.0, static_wpool_fp8_scale=4.0,
+                                    ag_axis_name=ag_ax,
+                                ),
+                                mesh=mesh,
+                                in_specs=in_sp,
+                                out_specs=P("model"),
+                                check_vma=False,
+                            )
+                        )
+                        .trace(
+                            jax.ShapeDtypeStruct((tp_ws * ck, h_dim), jnp.bfloat16, sharding=sh_tok),
+                            jax.ShapeDtypeStruct((tp_ws * ck, h_dim), jnp.float32, sharding=sh_tok),
+                            jax.ShapeDtypeStruct((h_dim,), jnp.float32, sharding=sh_rep),
+                            jax.ShapeDtypeStruct((h_dim,), jnp.float32, sharding=sh_rep),
+                            jax.ShapeDtypeStruct((h_dim,), jnp.float32, sharding=sh_rep),
+                            jax.ShapeDtypeStruct((2 * h_dim, n_exp), jnp.bfloat16, sharding=sh_rep),
+                            jax.ShapeDtypeStruct((n_exp,), jnp.float32, sharding=sh_rep),
+                            jax.ShapeDtypeStruct((h_dim, he_dim), jnp.float8_e4m3fn, sharding=sh_rep),
+                            jax.ShapeDtypeStruct((he_dim,), jnp.float32, sharding=sh_rep),
+                            jax.ShapeDtypeStruct((he_dim,), jnp.bfloat16, sharding=sh_rep),
+                        )
+                        .lower(lowering_platforms=("tpu",))
+                        .compile()
+                    )
+                imem = int(getattr(comp.memory_analysis(), "generated_code_size_in_bytes", -1))
+                self.assertGreater(imem, 0)
+                self.assertLess(imem, 2_000_000, f"{topo_name} ck={ck} ag={ag_ax} imem={imem}")
+        finally:
+            jax.clear_caches()
+            gc.collect()
+
 
 if __name__ == "__main__":
     unittest.main()
