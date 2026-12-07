@@ -11,6 +11,8 @@ def install_runtime_patches() -> None:
     import torch
 
     from sglang_tpu.multimodal_gen import (
+        hunyuan_image3,
+        lingbot_video_moe,
         noise,
         qwen_image,
         qwen_image21,
@@ -41,6 +43,8 @@ def install_runtime_patches() -> None:
     qwen_image21.install()
     wan_animate_2.install()
     qwen_image.install()
+    hunyuan_image3.install()
+    lingbot_video_moe.install()
     # Wan VAE decode (wan_vae.py): full-frame mid-block attention; opt-in
     # conv_out padding and decode-scoped XLA options.
     wan_vae.install()

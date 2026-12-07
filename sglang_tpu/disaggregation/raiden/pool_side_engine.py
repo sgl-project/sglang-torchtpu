@@ -485,7 +485,10 @@ def build(
     from tpu_sync.api.torch.reshard_client import ReshardClient
 
     controller, dispatch = addresses
-    unit_fields = transfer.unit_fields | {"job_replica_id": controller}
+    unit_fields = transfer.unit_fields | {
+        "job_replica_id": controller,
+        "data_replica_idx": transfer.rank,
+    }
     link = SideLink(
         family=family,
         pools=pools,
@@ -664,8 +667,10 @@ def cancel_unclaimed(transfer, req_id: str, uuid: int, *, registered: bool) -> b
         elif req_id not in link.ring_empty:
             # A claimed half settles natively; an empty one has settled.
             claimed = True
-    cancelled = not registered or transfer.client.cancel_request_blocks_if_unclaimed(
-        req_id, uuid
+    cancelled = (
+        not registered
+        or transfer.engine is None
+        or transfer.client.cancel_request_blocks_if_unclaimed(req_id, uuid)
     )
     if cancelled and claimed:
         link.book.feed(req_id, "fa", "failed")

@@ -1123,6 +1123,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         # (H2D); hand it the pool so it can index_copy_ into the buffers.
         if hasattr(kv_manager, "attach_kv_pool"):
             kv_manager.attach_kv_pool(self.token_to_kv_pool)
+        # A manager that reads each pool's page layout also takes the draft pool
+        # whose tensors set_kv_caches registers.
+        if hasattr(kv_manager, "attach_draft_kv_pool"):
+            kv_manager.attach_draft_kv_pool(self.draft_token_to_kv_pool)
         if (
             get_disagg().disaggregation_decode_host_receive_threshold < 1
             and not kv_manager.supports_host_destination
