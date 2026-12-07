@@ -1010,9 +1010,10 @@ def _kn_chip_sharded_impl(
                 pltpu.make_async_copy(vecs_stack.at[li + 1].at[pl.ds(0, 1), :], vecs_vmem, sems["s_out_sem"].at[0]).wait()
                 pltpu.make_async_copy(vecs_stack.at[li + 1].at[pl.ds(1, 1), pl.ds(0, _E_TOTAL)], bias_vmem, sems["w_router_sem"].at[0]).wait()
 
-        def _prep_q_for_rpa_b3(rpad_q_vmem):
+        def _prep_q_for_rpa_b3(rpad_q_vmem, *, roll_bd4: bool = True):
             if rpa_kv_pack_bd4:
-                _q_roll_bd4_inplace(rpad_q_vmem, interpret_mode=interpret_mode)
+                if roll_bd4:
+                    _q_roll_bd4_inplace(rpad_q_vmem, interpret_mode=interpret_mode)
                 return rpad_q_vmem
             if world_size == 16:
                 return rpad_q_vmem.at[:, pl.ds(0, 8), :]
@@ -1029,6 +1030,7 @@ def _kn_chip_sharded_impl(
             init_sv_vmem_ref,
             pre_st,
             quest_refs,
+            hoisted_dma_sync: bool = False,
         ) -> None:
             rpa_cfg = rpa_cfg_ful if is_full else rpa_cfg_swa
             rpa_one_blk = rpa_one_blk_ful if is_full else rpa_one_blk_swa
@@ -1062,8 +1064,9 @@ def _kn_chip_sharded_impl(
                 else None
             )
 
-            _prestart_nxt_b3_dmas()
-            q_for_rpa = _prep_q_for_rpa_b3(rpad_q_vmem)
+            if not hoisted_dma_sync:
+                _prestart_nxt_b3_dmas()
+            q_for_rpa = _prep_q_for_rpa_b3(rpad_q_vmem, roll_bd4=(not hoisted_dma_sync))
 
             _run_rpad_vmem_maybe_short(
                 kv_lens_ref=kv_lens_ref, page_indices_ref=pg_ref,
@@ -1091,8 +1094,9 @@ def _kn_chip_sharded_impl(
                     pg_hbm_buf, pg_hbm_meta, pg_hbm_sem,
                 ),
             )
-            pltpu.make_async_copy(kv_stage_vmem, out_kv_merged_hbm.at[li], kv_out_sem.at[0]).wait()
-            _wait_nxt_vecs_b3_dmas()
+            if not hoisted_dma_sync:
+                pltpu.make_async_copy(kv_stage_vmem, out_kv_merged_hbm.at[li], kv_out_sem.at[0]).wait()
+                _wait_nxt_vecs_b3_dmas()
 
         def _run_b3_split_rpad_only(*, is_full: bool) -> None:
             rpa_cfg = rpa_cfg_ful if is_full else rpa_cfg_swa
@@ -1739,6 +1743,10 @@ def _kn_chip_sharded_impl(
 
                         pl.run_scoped(_rp_in_y3, *step_c_scope2_swa[3:])
                     else:
+                        _prestart_nxt_b3_dmas()
+                        if rpa_kv_pack_bd4:
+                            _q_roll_bd4_inplace(rpad_q_vmem, interpret_mode=interpret_mode)
+
                         def _tail_y1(*, is_full: bool) -> None:
                             bkv_vmem_ref = _view_bkv_y1(bkv_raw_ref, is_full=is_full)
                             rpa_cfg = rpa_cfg_ful if is_full else rpa_cfg_swa
@@ -1780,6 +1788,7 @@ def _kn_chip_sharded_impl(
                                     init_sv_vmem_ref=init_sv_vmem_ref,
                                     pre_st=eff_pre,
                                     quest_refs=quest_refs,
+                                    hoisted_dma_sync=True,
                                 )
 
                             pl.run_scoped(_rp_in_y1, *s2_shapes[3:])
@@ -1790,6 +1799,8 @@ def _kn_chip_sharded_impl(
                             lambda _: _tail_y1(is_full=False),
                             None,
                         )
+                        pltpu.make_async_copy(kv_stage_vmem, out_kv_merged_hbm.at[li], kv_out_sem.at[0]).wait()
+                        _wait_nxt_vecs_b3_dmas()
 
                 pl.run_scoped(_b3_s3_y1, step_c_scope2_swa[0], step_c_scope2_swa[1], y1_bkv_alloc_sh)
                 return
