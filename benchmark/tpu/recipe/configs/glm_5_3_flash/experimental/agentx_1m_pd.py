@@ -157,6 +157,8 @@ def get_config(point: str) -> dict:
             "SGLANG_RAIDEN_HOST_POOL_GB": "120",
             "SGLANG_TPU_RAIDEN_COALESCE_PAGES": "1",
             "SGLANG_TPU_PP_DYNAMIC_CHUNKS": "0",
+            "SGLANG_PP_LAYER_PARTITION": "6,6,6,6,6,5,5,5",
+            "SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF": "1",
             "SGLANG_TPU_HICACHE_SKIP_RAW_ROWS": "1",
             "SGLANG_TPU_HICACHE_STATE_RATIO": "5.0",
         }
@@ -172,6 +174,7 @@ def get_config(point: str) -> dict:
             "tpu_compile_bs": list(decode_buckets),
             "max_mamba_cache_size": DECODE_MAMBA_SLOTS,
             "scheduler_recv_interval": 8,
+            "disaggregation_decode_extra_slots": 48,
         }
     )
     # The decode KV pool fills the rest of HBM.
@@ -189,6 +192,12 @@ def get_config(point: str) -> dict:
             "SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT": "1",
             "SGLANG_TPU_ENABLE_MOE_RING_KERNEL": "1",
             "SGLANG_TPU_ENABLE_SCHEDULER_THREAD_PINNING": "1",
+            "SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION": "8",
+            "SGLANG_TPU_DECODE_SKIP_GUARD_EVAL": "1",
+            "SGLANG_TPU_AOT_LEAN_RUNTIME_WRAPPER": "1",
+            "SGLANG_TPU_SPLIT_EXEC_DIRECT_CALL": "1",
+            "SGLANG_TPU_DYNAMO_PARAMS_AS_GRAPH_ATTRS": "2",
+            "SGLANG_TPU_ALLOC_DECODE_FAST_PATH": "1",
         }
     )
 
