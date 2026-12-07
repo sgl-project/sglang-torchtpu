@@ -9277,7 +9277,7 @@ def _select_b2_qkv_d2d2_overlap(
     """Select half-K ``W_qkv`` overlap under ``op_d2d2`` -> ``(vmem_cols, bm, tn)``.
 
     On ``TP=8 B in {128, 256}`` (``world_size == 8`` and ``r_pair in (32, 64)``) and
-    ``TP=16 B in {128, 256}`` (``world_size == 16`` and ``r_pair in (16, 32)``), overlaps the
+    ``TP=16 B in {128, 256, 384, 512}`` (``world_size == 16`` and ``r_pair in (16, 32, 48, 64)``), overlaps the
     first half-K (``side_k0 : side_k0 + H/2``) of ``W_qkv`` (`1024` cols on ``TP=8``, `512` of
     `640` cols on ``TP=16``) on the MXU underneath ``op_d2d2`` (``next_in_vmem[:, side_k0:+H/2]``
     is read-only while ``op_d2d2`` receives mate's disjoint ``other_k0`` half), staging ``f32``
@@ -9294,7 +9294,7 @@ def _select_b2_qkv_d2d2_overlap(
         interpret_mode
         or world_size not in (8, 16)
         or (world_size == 8 and r_pair not in (32, 64, 96))
-        or (world_size == 16 and r_pair not in (16, 32, 48))
+        or (world_size == 16 and r_pair not in (16, 32, 48, 64))
         or hidden % 256 != 0
         or qkv_cols < 256
         or qkv_cols % 128 != 0
@@ -9577,7 +9577,7 @@ def _run_chip_b2_vmem_core(
                                     acc_g0[s_i * r_sub_b2 : (s_i + 1) * r_sub_b2, :]
                                 )
 
-            _fori_range_step(rows, bm_qkv_b2, _d2d2_row, compact_imem=compact_imem, align=16)
+            _fori_range_step(rows, bm_qkv_b2, _d2d2_row, compact_imem=(compact_imem or r_pair == 64), align=16)
 
         d2d2_cb = _during_d2d2_qkv
     else:
@@ -9635,7 +9635,7 @@ def _run_chip_b2_vmem_core(
                     qkv_dst[rs, c_sl] = (acc * _col_scale_2d(next_s_qkv_ref, c_sl, cw)).astype(qkv_dst.dtype)
                     cn += cw
 
-        _fori_range_step(rows, bm_qkv_b2, _trail_qkv_row, compact_imem=compact_imem, align=16)
+        _fori_range_step(rows, bm_qkv_b2, _trail_qkv_row, compact_imem=(compact_imem or r_pair == 64), align=16)
     else:
         _dot_fp8_scaled_to_ref(
             next_in_vmem, w_qkv_buf, next_s_qkv_ref, 0, qkv_dst, 0,

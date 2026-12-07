@@ -11610,3 +11610,150 @@ def test_w71_r64_r96_ortho_and_scaled_fp8_a2a():
             ).trace(*in_args)
             comp = traced.lower(lowering_platforms=("tpu",)).compile()
             assert "tpu_custom_call" in comp.as_text()
+
+
+def test_w72_ar1_tp16_b512_b2_qkv_overlap():
+    """Verify w72 AR-1: TP=16 B=512 (r_pair=64) B2 QKV d2d2 overlap + rolled bm_qkv_b2 (IMEM <= 0)."""
+    import functools
+    jax = pytest.importorskip("jax")
+    if len(jax.devices("cpu")) < 16:
+        pytest.skip("Requires XLA_FLAGS=--xla_force_host_platform_device_count=16")
+    jnp = pytest.importorskip("jax.numpy")
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, PartitionSpec as P
+    import numpy as np
+
+    from sglang_tpu.kernels import decode_collective_bridges_w8 as br_w8
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_k2_kernel as mkk2
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_kn_kernel as mkkn
+
+    s = jax.ShapeDtypeStruct
+
+    # 1. Selection & aliasing guard checks for TP=16 r_pair=64 (B=512).
+    st_r = s((64, 8192), jnp.float32)
+    ppf_r = s((64, 8192), jnp.bfloat16)
+    niv_r = s((512, 8192), jnp.bfloat16)
+    qkv_r = s((512, 640), jnp.bfloat16)
+    gt_r = s((512, 512), jnp.bfloat16)
+    wq_r = s((8192, 640), jnp.float8_e4m3fn)
+    wg_r = s((8192, 512), jnp.float8_e4m3fn)
+    assert br_w8._select_b2_qkv_d2d2_overlap(
+        world_size=16, rows=512, r_pair=64, hidden=8192, qkv_cols=640,
+        post_pair_full=ppf_r, next_in_vmem=niv_r, qkv_dst=qkv_r, gate_dst=gt_r,
+        w_qkv_buf=wq_r, w_gate_buf=wg_r, s_buf=st_r, interpret_mode=False,
+    ) == (512, 128, 256)
+    assert br_w8._select_b2_qkv_d2d2_overlap(
+        world_size=16, rows=512, r_pair=64, hidden=8192, qkv_cols=640,
+        post_pair_full=ppf_r, next_in_vmem=niv_r, qkv_dst=qkv_r, gate_dst=gt_r,
+        w_qkv_buf=wq_r, w_gate_buf=wg_r, s_buf=st_r, interpret_mode=True,
+    ) == (0, 0, 0)
+    assert br_w8._select_b2_qkv_d2d2_overlap(
+        world_size=16, rows=512, r_pair=64, hidden=8192, qkv_cols=640,
+        post_pair_full=ppf_r, next_in_vmem=ppf_r, qkv_dst=qkv_r, gate_dst=gt_r,
+        w_qkv_buf=wq_r, w_gate_buf=wg_r, s_buf=st_r, interpret_mode=False,
+    ) == (0, 0, 0)
+
+    # 2. Standalone B2 TP=16 B=512 (r_pair=64) TPU7x AOT compilation + IMEM shrinkage vs no-overlap.
+    tpu_222 = topologies.get_topology_desc("tpu7x:2x2x2", platform="tpu").devices
+    mesh16 = Mesh(np.array(sorted(tpu_222, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    b2_args = (
+        s((64, 8192), jnp.float32), s((32, 4096), jnp.bfloat16), s((4096, 4096), jnp.float8_e4m3fn), s((4096,), jnp.float32),
+        s((8192,), jnp.float32), s((8192,), jnp.float32), s((8192,), jnp.float32), s((8192,), jnp.float32),
+        s((8192, 640), jnp.float8_e4m3fn), s((640,), jnp.float32), s((8192, 512), jnp.float8_e4m3fn), s((512,), jnp.float32),
+        s((512, 2, 128), jnp.float32),
+    )
+
+    def _compile_b2_aot() -> int:
+        comp = jax.jit(
+            jax.shard_map(
+                lambda st, mo, wp, sp, pfg, a, b, nig, wq, sq, wg, sg, cs: br_w8.moe_to_attn_chip_sharded_bridge_jax(
+                    st, mo, wp, sp, pfg, a, b, nig, wq, sq, wg, sg, cs,
+                    world_size=16, sharded_moe_in=True, fuse_qkv_epi=False,
+                ),
+                mesh=mesh16, in_specs=(P(),) * len(b2_args), out_specs=(P(), P(), P()), check_vma=False,
+            )
+        ).trace(*b2_args).lower(lowering_platforms=("tpu",)).compile()
+        assert "tpu_custom_call" in comp.as_text()
+        return comp.memory_analysis().generated_code_size_in_bytes
+
+    im_b2_ar1 = _compile_b2_aot()
+    orig_sel = br_w8._select_b2_qkv_d2d2_overlap
+
+    @functools.wraps(orig_sel)
+    def _sel_no64(*, r_pair: int, **kw):
+        if r_pair == 64 and kw.get("world_size") == 16:
+            return 0, 0, 0
+        return orig_sel(r_pair=r_pair, **kw)
+
+    with mock.patch.object(br_w8, "_select_b2_qkv_d2d2_overlap", _sel_no64):
+        im_b2_base = _compile_b2_aot()
+    assert im_b2_ar1 <= im_b2_base, f"Standalone B2 IMEM grew: ar1={im_b2_ar1}, base={im_b2_base}"
+
+    # 3. Full K=60 TP=16 B=512 (8K statx & lhs0) & B=384 guard TPU7x AOT IMEM <= 0 check.
+    def _compile_kn_aot(b_rows: int, lhs: int, *, disable_r64_ov: bool = False) -> int:
+        n_rep, e_loc, o_in, r_pair = 4, 16, 512, b_rows // 8
+        qkv_c, gate_c, phys, pps, k_l = 640, 512, 128, 32, 60
+        v_cols = ((sum(w for _, _, w in mkk2.step_c_vecs_f32_layout(pre_cols=2048, post_cols=4096, qkv_cols=qkv_c, gate_cols=gate_c)) + 127) // 128) * 128
+        rm = "tp16,w8,noadapt,hoistkv,g4k,foldcol,batch4"
+        env_kn = {
+            "SGLANG_TPU_KV_PACK_BD4": "1",
+            "SGLANG_TPU_KV_PACK_DENSE2": "0",
+            "SGLANG_TPU_MUSE_MK_STEP_C_LARGE_B": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_FAST": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_GS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_STATIC_HOLDER_MASK": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_RB16": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_PAIR_RS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_RETURN_SHARDED": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_SPARSE_BRIDGE64": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_B16_SPARSE": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_UNROLL_STRIPS": "0",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": str(lhs),
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_M": "32",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MODE": "statx",
+            "SGLANG_TPU_MUSE_DECODE_BRIDGE_QKV_EPI": "1",
+            "SGLANG_TPU_MUSE_DECODE_BRIDGE_FREE_BF16": "1",
+            "SGLANG_TPU_MUSE_DECODE_BRIDGE_ROUTER_BF16": "1",
+        }
+        in_args = [
+            s((1,), jnp.int32), s((r_pair, 8192), jnp.float32), s((b_rows, o_in), jnp.bfloat16), s((k_l, 4), jnp.int32),
+            s((b_rows,), jnp.int32), s((b_rows * pps,), jnp.int32), s((b_rows * pps,), jnp.int32),
+            s((b_rows + 1,), jnp.int32), s((b_rows + 1,), jnp.int32), s((3,), jnp.int32), s((3,), jnp.int32),
+            s((k_l, 8192, 4096), jnp.float8_e4m3fn), s((k_l, 8192, 2048), jnp.float8_e4m3fn), s((k_l, 8192, 256), jnp.bfloat16),
+            s((k_l, e_loc, 512, 8192), jnp.uint32), s((k_l, e_loc, 8, 8192), jnp.bfloat16),
+            s((k_l, e_loc, 512, 4096), jnp.uint32), s((k_l, e_loc, 8, 4096), jnp.bfloat16),
+            s((k_l, 4096, 4096), jnp.float8_e4m3fn), s((k_l, 8192, qkv_c), jnp.float8_e4m3fn), s((k_l, 8192, gate_c), jnp.float8_e4m3fn),
+            s((k_l, 2, v_cols), jnp.float32), s((45, 64, phys, 1, 4, 128), jnp.float8_e4m3fn), s((15, 64, phys, 1, 4, 128), jnp.float8_e4m3fn),
+            s((b_rows, 2, 128), jnp.float32),
+            s((k_l, n_rep, 512, 8192), jnp.uint32), s((k_l, n_rep, 8, 8192), jnp.bfloat16),
+            s((k_l, n_rep, 512, 4096), jnp.uint32), s((k_l, n_rep, 8, 4096), jnp.bfloat16),
+            s((k_l, 4, 16 * n_rep), jnp.int32), s((k_l, 4), jnp.float32),
+        ]
+        sel_ctx = mock.patch.object(br_w8, "_select_b2_qkv_d2d2_overlap", _sel_no64) if disable_r64_ov else mock.patch.object(br_w8, "_select_b2_qkv_d2d2_overlap", orig_sel)
+        with mock.patch.dict(os.environ, env_kn), sel_ctx:
+            traced = jax.jit(
+                jax.shard_map(
+                    lambda *a, _rm=rm, _b=b_rows: mkkn.b1_moe_b2_rpad_kn_chip_sharded_jax(
+                        a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8],
+                        a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17],
+                        a[18], a[19], a[20], a[21], a[22], a[23],
+                        cos_sin_step=a[24], rep_w1_stack=a[25], rep_s1_stack=a[26],
+                        rep_w2_stack=a[27], rep_s2_stack=a[28], replica_meta_stack=a[29], free_params_stack=a[30],
+                        world_size=16, swa_has_rope=True, ful_has_rope=False,
+                        rpa_mode_str_swa=_rm, rpa_mode_str_ful=_rm, kv_pack_dense2=False, kv_pack_bd4=True,
+                        allow_large_b=(_b >= 256),
+                    )[:2],
+                    mesh=mesh16, in_specs=(P(),) * len(in_args), out_specs=(P(), P()), check_vma=False,
+                )
+            ).trace(*in_args)
+            comp = traced.lower(lowering_platforms=("tpu",)).compile()
+            assert "tpu_custom_call" in comp.as_text()
+            return comp.memory_analysis().generated_code_size_in_bytes
+
+    for lhs_f in (1, 0):
+        im_base = _compile_kn_aot(512, lhs_f, disable_r64_ov=True)
+        im_ar1 = _compile_kn_aot(512, lhs_f, disable_r64_ov=False)
+        assert im_ar1 <= im_base, f"Expected IMEM <= 0 for TP=16 B=512 lhs={lhs_f}: base={im_base}, ar1={im_ar1}"
+    assert _compile_kn_aot(384, 1, disable_r64_ov=False) == _compile_kn_aot(384, 1, disable_r64_ov=True)
