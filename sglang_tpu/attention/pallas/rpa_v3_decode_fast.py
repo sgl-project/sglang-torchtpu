@@ -6990,7 +6990,7 @@ def _run_rpad_vmem_core(
                         use_fcol_sh = cfg.fold_col and use_f128_sh
                         eff_sc_w = (
                             _broadcast_minor_128_any(eff_sc, width_s)
-                            if (q_exp2_sc is not None and not use_fcol_sh)
+                            if ((q_exp2_sc is not None or eff_sc_in is not None) and not use_fcol_sh)
                             else eff_sc
                         )
                         for sub_off in range(0, eff_width, sub_w):
@@ -7025,8 +7025,13 @@ def _run_rpad_vmem_core(
                                 l_tot = l_xe + l_xo
                             elif use_f128_sh:
                                 m_1 = ref_m_128[:, :1]
-                                p_xe = jnp.exp2((s_e - m_1) * eff_sc)
-                                p_xo = jnp.exp2((s_o - m_1) * eff_sc)
+                                sc_1 = (
+                                    eff_sc[:, :1]
+                                    if (q_exp2_sc is not None or eff_sc_in is not None)
+                                    else eff_sc
+                                )
+                                p_xe = jnp.exp2((s_e - m_1) * sc_1)
+                                p_xo = jnp.exp2((s_o - m_1) * sc_1)
                                 l_tot = _fold128_op(p_xe + p_xo, jnp.add)
                             else:
                                 ref_m_w = _broadcast_minor_128_any(ref_m_128, width_s)
@@ -7119,9 +7124,11 @@ def _run_rpad_vmem_core(
                     old_m = state_vmem_ref[0, lanes, :]
                     m = jnp.maximum(old_m, blk_m_128)
                     alpha = jnp.exp2((old_m - m) * eff_sc)
+                    use_f128_sh = cfg.fold_128 and (width_s >= 128) and (width_s % 128 == 0)
+                    use_fcol_sh = cfg.fold_col and use_f128_sh
                     eff_sc_w = (
                         _broadcast_minor_128_any(eff_sc, width_s)
-                        if (q_exp2_sc is not None and not cfg.fold_col)
+                        if ((q_exp2_sc is not None or eff_sc_in is not None) and not use_fcol_sh)
                         else eff_sc
                     )
                     if use_fp8_pv:
@@ -7133,8 +7140,6 @@ def _run_rpad_vmem_core(
                         ref_m_128 = m
                         l_scale = jnp.float32(1.0)
                         pv_scale = jnp.float32(v_scale_val)
-                    use_f128_sh = cfg.fold_128 and (width_s >= 128) and (width_s % 128 == 0)
-                    use_fcol_sh = cfg.fold_col and use_f128_sh
                     ref_m_w = (
                         None
                         if use_fcol_sh
@@ -7148,8 +7153,13 @@ def _run_rpad_vmem_core(
                             l_tot = l_xe + l_xo
                         elif use_f128_sh:
                             m_1 = ref_m_128[:, :1]
-                            p_xe = jnp.exp2((s_xe - m_1) * eff_sc)
-                            p_xo = jnp.exp2((s_xo - m_1) * eff_sc)
+                            sc_1 = (
+                                eff_sc[:, :1]
+                                if (q_exp2_sc is not None or eff_sc_in is not None)
+                                else eff_sc
+                            )
+                            p_xe = jnp.exp2((s_xe - m_1) * sc_1)
+                            p_xo = jnp.exp2((s_xo - m_1) * sc_1)
                             l_tot = _fold128_op(p_xe + p_xo, jnp.add)
                         else:
                             p_xe = jnp.exp2((s_xe - ref_m_w) * eff_sc_w)

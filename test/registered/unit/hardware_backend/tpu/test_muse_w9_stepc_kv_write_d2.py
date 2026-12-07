@@ -16894,7 +16894,7 @@ def test_wave72_w84_k2_pg_hbm_and_scope_plan():
         return
 
     assert p_d2_k2["cfg"].chunk_sz == 8192 and p_d2_kn["cfg"].chunk_sz == 4096
-    assert p_sh_k2["cfg"].sh_sub_chunk == 0 and p_sh_kn["cfg"].sh_sub_chunk == 2048
+    assert p_sh_k2["cfg"].sh_sub_chunk == 0 and p_sh_kn["cfg"].sh_sub_chunk == 4096
 
     # 2. _build_rpad_scope_plan pg_in_hbm=True unblocks B=384 pps=544 (>960 KiB SMEM) & preserves Quest on B=256 Full+Full.
     ks_dummy = jax.ShapeDtypeStruct((4096, 4, 256), jnp.float8_e4m3fn)
