@@ -13,6 +13,12 @@ import jax
 import jax.numpy as jnp
 
 from sglang_tpu.attention.pallas.mla_sparse import kv_cache_utils
+from sglang_tpu.attention.pallas.mla_sparse.dcp_topk_compact_sc import (
+    dcp_topk_compact_sc,
+)
+from sglang_tpu.attention.pallas.mla_sparse.dcp_topk_compact_sc import (
+    supported as dcp_topk_compact_sc_supported,
+)
 from sglang_tpu.attention.pallas.mla_sparse.dcp_topk_compact_tc import (
     dcp_topk_compact_tc,
 )
@@ -30,6 +36,7 @@ from sglang_tpu.attention.pallas.mla_sparse_fused import (
     ROPE_DIM,
     _split_specs,
 )
+from sglang_tpu.envs import envs as tpu_envs
 
 _MATMUL_COUNT_MAX_WIDTH = 4096
 
@@ -131,6 +138,7 @@ def sparse_mla_attention_dcp(
     zero_rope: bool = False,
     kpool: int = 1,
     owned_width: int = 0,
+    topk_compact_backend: str | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Store the step's owned tokens, then attend this rank's share of the top-k.
 
@@ -171,13 +179,34 @@ def sparse_mla_attention_dcp(
     chunk = min(gather_chunk_tokens, max(64, num_tokens))
     use_trimmed = 0 < owned_width < width and num_tokens % chunk == 0
     out_width = -(-width // owned_width) * owned_width if use_trimmed else width
-    if dcp_topk_compact_tc_supported(
-        (num_tokens, width),
-        page_size=page_size,
-        dcp_size=dcp_size,
-        group=group,
-    ):
-        local, owns = dcp_topk_compact_tc(
+    if topk_compact_backend is None:
+        topk_compact_backend = tpu_envs.SGLANG_TPU_DCP_TOPK_COMPACT_BACKEND.get()
+    topk_compact_backend = topk_compact_backend.lower()
+    if topk_compact_backend not in ("tc", "sc"):
+        raise ValueError(
+            "SGLANG_TPU_DCP_TOPK_COMPACT_BACKEND must be 'tc' or 'sc', "
+            f"got {topk_compact_backend!r}."
+        )
+    candidates = (
+        (
+            (dcp_topk_compact_sc_supported, dcp_topk_compact_sc),
+            (dcp_topk_compact_tc_supported, dcp_topk_compact_tc),
+        )
+        if topk_compact_backend == "sc"
+        else ((dcp_topk_compact_tc_supported, dcp_topk_compact_tc),)
+    )
+    selected_kernel = None
+    for is_supported, kernel_fn in candidates:
+        if is_supported(
+            (num_tokens, width),
+            page_size=page_size,
+            dcp_size=dcp_size,
+            group=group,
+        ):
+            selected_kernel = kernel_fn
+            break
+    if selected_kernel is not None:
+        local, owns = selected_kernel(
             topk_indices,
             dcp_rank,
             page_size=page_size,
