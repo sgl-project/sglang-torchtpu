@@ -303,5 +303,16 @@ def test_logprob_rows_reach_host_in_one_copy(monkeypatch):
     assert copies == [(4, 3)]
     for row, host_row in zip(rows, host_rows, strict=True):
         assert torch.equal(row, host_row)
+
+    copies.clear()
+    host_rows = result_copy_worker._rows_to_host([values[0][:2], None, values[3]])
+    assert copies == [(4, 3)]
+    assert host_rows[1] is None
+    assert torch.equal(host_rows[2], values[3])
+
+    copies.clear()
     separate = [torch.ones(2), torch.ones(3)]
-    assert result_copy_worker._rows_to_host(separate) is separate
+    advanced = [values[0, [0, 2]], values[1, [1]]]
+    for unchanged in (separate, advanced, [], [None]):
+        assert result_copy_worker._rows_to_host(unchanged) is unchanged
+    assert copies == []
