@@ -509,6 +509,7 @@ class TestHiDreamO1Config(_TestBase):
                 SimpleNamespace(
                     is_arg_explicitly_set=lambda name: False,
                     offload_during_compile=False,
+                    pipeline_config=None,
                 )
             )
             self.assertIs(
