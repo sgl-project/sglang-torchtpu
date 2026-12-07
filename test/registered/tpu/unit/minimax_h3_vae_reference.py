@@ -3,7 +3,8 @@
 
 Each function computes its kernel's arithmetic as float32 matmuls of the bf16
 parts (every product of bf16 values is exact in float32), so only the float32
-summation order differs from the kernel.
+summation order (and an rsqrt's last bit) differs from the kernel. The decode
+tests use them as stand-ins for the TPU ops on CPU.
 """
 
 import math
@@ -28,6 +29,60 @@ def bf16_parts(t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     hi = t.to(torch.bfloat16).float()
     lo = torch.where(torch.isinf(t), torch.zeros_like(t), t - hi)
     return hi, lo.to(torch.bfloat16).float()
+
+
+def three_products(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """hi*hi + hi*lo + lo*hi of the bf16 parts of float32 x and of weight
+    [n, k] (fp16, or its bits as int16) or its held split [2, n, k]."""
+    xh, xl = bf16_parts(x)
+    if weight.dim() == 3:
+        wh, wl = weight.float().unbind(0)
+    else:
+        wh, wl = bf16_parts(weight.view(torch.float16).float())
+    return xh @ wh.t() + xh @ wl.t() + xl @ wh.t()
+
+
+def _rms_rows(h, weight, eps):
+    """The fused RMSNorm prologue: (h * weight, 1/RMS of each row), f32."""
+    h = h.float()
+    return h * weight, torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + eps)
+
+
+def fused_qkv(h, norm, weight, bias, tables, eps, qk_eps, half):
+    """The qkv kernel -> its six bf16 parts (qh, ql, kh, kl, vh, vl)."""
+    with torch.autocast(device_type=h.device.type, enabled=False):
+        x, r = _rms_rows(h, norm, eps)
+        y = three_products(x, weight) * r
+        batch, rows, _ = y.shape
+        bias = bias[:3].view(torch.float16).float().view(3, -1, HEAD)
+        y = y.view(batch, rows, -1, 3, HEAD) + bias.transpose(0, 1)
+        cos, sin = (t[None, :, None, :HEAD] for t in tables)
+        parts = []
+        for index, t in enumerate(y.unbind(3)):
+            if index < 2:  # q and k
+                t = t * torch.rsqrt(t.pow(2).mean(-1, keepdim=True) + qk_eps)
+                rotated = [t[..., half : 2 * half], t[..., :half], t[..., 2 * half :]]
+                t = t * cos + torch.cat(rotated, -1) * sin
+            parts += [p.bfloat16() for p in bf16_parts(t.reshape(batch, rows, -1))]
+        return parts
+
+
+def fused_residual(x, weight, bias, scale, h):
+    """h + (x W^T + b) * scale as the out and w2 kernels compute it."""
+    if x.dtype == torch.int16:
+        x = x.view(torch.float16)
+    with torch.autocast(device_type=h.device.type, enabled=False):
+        acc = three_products(x.float(), weight)
+        return h + (acc + bias.view(torch.float16).float()) * scale
+
+
+def fused_gate(h, norm, weight, bias, eps):
+    """fp16 bits of SiLU(gate) * up as the w1 kernel computes it."""
+    with torch.autocast(device_type=h.device.type, enabled=False):
+        x, r = _rms_rows(h, norm, eps)
+        y = three_products(x, weight) * r
+        gate, up = (y + bias.view(torch.float16).float()).chunk(2, -1)
+        return (gate * up / (1 + torch.exp(-gate))).half().view(torch.int16)
 
 
 def flash_parts(qh, ql, kh, kl, vh, vl, seq=None):
@@ -56,3 +111,13 @@ def flash_parts(qh, ql, kh, kl, vh, vl, seq=None):
         out = (eh @ vh + eh @ vl) + (el @ vh + el @ vl)
         out = out / (eh.sum(-1, keepdim=True) + el.sum(-1, keepdim=True))
     return out.transpose(1, 2).reshape(batch, rows, width)
+
+
+def split_weight(bits):
+    """int16 fp16 bits [n, k] -> bf16 [2, n, k], their exact hi and lo."""
+    with torch.autocast(device_type=bits.device.type, enabled=False):
+        return torch.stack(bf16_parts(bits.view(torch.float16).float())).bfloat16()
+
+
+# The fused ops' arithmetic in the order kernels/vae_fused.py ops() returns them.
+OPS = (fused_qkv, fused_residual, fused_gate, flash_parts, split_weight)
