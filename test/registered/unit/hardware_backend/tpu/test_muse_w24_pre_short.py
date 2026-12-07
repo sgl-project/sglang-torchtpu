@@ -4077,6 +4077,240 @@ class TestMuseW24PreShort(unittest.TestCase):
             jax.clear_caches()
             gc.collect()
 
+    def test_w29_ak1_ak3_b2_static_fp8_and_bf16_router(self):
+        """Verify AK-1 (static FP8 wpool LHS) and AK-3 (pure bf16 router) parity, race-safety, and AOT."""
+        import gc
+        from unittest import mock
+
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental import pallas as pl
+        from jax.experimental import topologies
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        import numpy as np
+        import torch
+
+        from sglang_tpu.envs import envs
+        from sglang_tpu.muse_prefill_kernels import eplb, integration
+        from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import (
+            kernel_b1,
+            kernel_b2,
+        )
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+        from sglang_tpu.pallas_jax_op import _jax_placeholders
+
+        def _cos(a, b):
+            af = np.asarray(a, dtype=np.float64).ravel()
+            bf = np.asarray(b, dtype=np.float64).ravel()
+            return float(np.dot(af, bf) / (np.linalg.norm(af) * np.linalg.norm(bf) + 1e-30))
+
+        rng = np.random.default_rng(292026)
+        t_loc, h_dim, he_dim, n_exp = 256, 8192, 4096, 256
+        attn = jnp.asarray((rng.standard_normal((t_loc, h_dim)) * 0.25).astype(np.float32), jnp.bfloat16)
+        stream = jnp.asarray(rng.standard_normal((t_loc, h_dim)) * 0.30, jnp.float32)
+        v8k = jnp.asarray(rng.uniform(0.5, 1.5, (h_dim,)), jnp.float32)
+        wr_f32 = jnp.asarray(rng.standard_normal((h_dim, n_exp)) * 0.05, jnp.float32)
+        wr_hi = wr_f32.astype(jnp.bfloat16)
+        wr_pre = jnp.concatenate([wr_hi, jnp.zeros_like(wr_hi)], axis=0)
+        eb = jnp.zeros((n_exp,), jnp.float32)
+        wp = jnp.asarray((rng.standard_normal((h_dim, he_dim)) * 0.2).astype(np.float32), jnp.float8_e4m3fn)
+        v4k = jnp.asarray(rng.uniform(0.5, 1.5, (he_dim,)), jnp.float32)
+        pe_w = jnp.asarray(rng.uniform(-0.8, 3.6, (he_dim,)), jnp.bfloat16)
+
+        with jax.default_device(jax.devices("cpu")[0]):
+            for bad_s in (-0.5, 64.0):
+                with self.assertRaises(ValueError):
+                    kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                        attn, stream, v8k, v8k, v8k, wr_pre, eb, wp, v4k, pe_w,
+                        router_mode="bf16_pre", fp8_wpool=True, emit_fp8_gmm=True,
+                        static_fp8_scale=8.0, static_wpool_fp8_scale=bad_s,
+                    )
+
+        interp = pltpu.InterpretParams(
+            dma_execution_mode="on_wait",
+            detect_races=True,
+            uninitialized_memory="nan",
+        )
+        real_pc = pl.pallas_call
+
+        def _interp_pc(*a, **kw):
+            kw.setdefault("interpret", interp)
+            return real_pc(*a, **kw)
+
+        try:
+            with (
+                envs.SGLANG_TPU_MUSE_KERNEL_B1_B2_FAST.override(True),
+                envs.SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM.override(True),
+                mock.patch.object(pl, "pallas_call", side_effect=_interp_pc),
+            ):
+                base = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                    attn, stream, v8k, v8k, v8k, wr_pre, eb, wp, v4k, pe_w,
+                    router_mode="bf16_hilo_pre", fp8_wpool=True, emit_fp8_gmm=True,
+                    static_fp8_scale=8.0, static_wpool_fp8_scale=0.0,
+                )
+                with self.subTest("ak3_bf16_pre_and_unsplit"):
+                    r_bf16_pre = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                        attn, stream, v8k, v8k, v8k, wr_pre, eb, wp, v4k, pe_w,
+                        router_mode="bf16_pre", fp8_wpool=True, emit_fp8_gmm=True,
+                        static_fp8_scale=8.0, static_wpool_fp8_scale=0.0,
+                    )
+                    r_bf16_raw = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                        attn, stream, v8k, v8k, v8k, wr_f32, eb, wp, v4k, pe_w,
+                        router_mode="bf16", fp8_wpool=True, emit_fp8_gmm=True,
+                        static_fp8_scale=8.0, static_wpool_fp8_scale=0.0,
+                    )
+                    np.testing.assert_array_equal(np.asarray(r_bf16_pre[0].astype(jnp.float32)), np.asarray(r_bf16_raw[0].astype(jnp.float32)))
+                    np.testing.assert_array_equal(np.asarray(r_bf16_pre[2]), np.asarray(base[2]))
+                    np.testing.assert_array_equal(np.asarray(r_bf16_pre[3]), np.asarray(r_bf16_raw[3]))
+                    self.assertGreater(_cos(r_bf16_pre[0].astype(jnp.float32), base[0].astype(jnp.float32)), 0.9999)
+                    self.assertGreater(_cos(r_bf16_pre[4].astype(jnp.float32), base[4].astype(jnp.float32)), 0.995)
+
+                with self.subTest("ak1_static_wpool_fp8_dbl_bm128_and_bm256"):
+                    for dbl_flag in (True, False):
+                        with envs.SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM.override(dbl_flag):
+                            r_ak1 = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                                attn, stream, v8k, v8k, v8k, wr_pre, eb, wp, v4k, pe_w,
+                                router_mode="bf16_pre", fp8_wpool=True, emit_fp8_gmm=True,
+                                static_fp8_scale=8.0, static_wpool_fp8_scale=4.0,
+                            )
+                        np.testing.assert_array_equal(np.asarray(r_ak1[2]), np.asarray(base[2]))
+                        self.assertGreater(_cos(r_ak1[0].astype(jnp.float32), base[0].astype(jnp.float32)), 0.998)
+                        self.assertGreater(_cos(r_ak1[4].astype(jnp.float32), base[4].astype(jnp.float32)), 0.995)
+
+                with self.subTest("ak1_row_range_b2_vecs_prescaled_pipe_chunks"):
+                    b1_v, bias_p, w_hi_p, _ = kernel_b1.prepare_b1_static_inputs(
+                        v8k, v8k, v8k, eb, wr_pre, router_mode="bf16_hilo_pre"
+                    )
+                    b2_v = kernel_b2.prepare_b2_static_inputs(v4k, pe_w)
+                    b2_v = b2_v.at[1].set((b2_v[1].astype(jnp.float32) * 8.0).astype(b2_v.dtype))
+                    c0 = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                        attn, stream, b1_v, v8k, v8k, w_hi_p, bias_p, wp, b2_v, pe_w,
+                        router_mode="bf16_pre", fp8_wpool=True, row_range=(0, 128),
+                        full_stream_mid=True, emit_fp8_gmm=True,
+                        static_fp8_scale=8.0, b2_vecs_prescaled=True,
+                        static_wpool_fp8_scale=4.0,
+                    )
+                    c1 = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                        attn, stream, b1_v, v8k, v8k, w_hi_p, bias_p, wp, b2_v, pe_w,
+                        router_mode="bf16_pre", fp8_wpool=True, row_range=(128, 256),
+                        stream_mid_prev=c0[2], emit_fp8_gmm=True,
+                        static_fp8_scale=8.0, b2_vecs_prescaled=True,
+                        static_wpool_fp8_scale=4.0,
+                    )
+                    full_ak1 = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                        attn, stream, v8k, v8k, v8k, wr_pre, eb, wp, v4k, pe_w,
+                        router_mode="bf16_pre", fp8_wpool=True, emit_fp8_gmm=True,
+                        static_fp8_scale=8.0, static_wpool_fp8_scale=4.0,
+                    )
+                    np.testing.assert_array_equal(
+                        np.asarray(jnp.concatenate([c0[0], c1[0]], axis=0).astype(jnp.float32)),
+                        np.asarray(full_ak1[0].astype(jnp.float32)),
+                    )
+                    np.testing.assert_array_equal(np.asarray(c1[2]), np.asarray(full_ak1[2]))
+                    np.testing.assert_array_equal(
+                        np.asarray(jnp.concatenate([c0[3], c1[3]], axis=0)),
+                        np.asarray(full_ak1[3]),
+                    )
+
+                with self.subTest("kernel_b1_bf16_pre"):
+                    b1_r = kernel_b1.pallas_postattn_res_prenorm_router_topk(
+                        attn, stream, v8k, v8k, v8k, wr_pre, eb, router_mode="bf16_pre"
+                    )
+                    b1_raw = kernel_b1.pallas_postattn_res_prenorm_router_topk(
+                        attn, stream, v8k, v8k, v8k, wr_f32, eb, router_mode="bf16"
+                    )
+                    np.testing.assert_array_equal(np.asarray(b1_r[0]), np.asarray(b1_raw[0]))
+                    np.testing.assert_array_equal(np.asarray(b1_r[2]), np.asarray(b1_raw[2]))
+
+            with self.subTest("integration_eplb_aot_and_mlir"):
+                for topo_name, tp_ws in (("tpu7x=2x2x1", 8), ("tpu7x=2x2x2", 16)):
+                    topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+                    mesh = Mesh(np.array(topo.devices).reshape(tp_ws), ("model",))
+                    integration._ops.cache_clear()
+                    with (
+                        envs.SGLANG_TPU_MUSE_KERNEL_FUSED_B1_B2.override(4),
+                        envs.SGLANG_TPU_MUSE_KERNEL_B1_B2_FAST.override(True),
+                        envs.SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM.override(True),
+                        envs.SGLANG_TPU_MUSE_KERNEL_ROUTER_HILO_PRE.override(True),
+                        envs.SGLANG_TPU_MUSE_KERNEL_ROUTER_BF16.override(True),
+                        envs.SGLANG_TPU_MUSE_KERNEL_B2_STATIC_FP8_WPOOL.override(4.0),
+                        envs.SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8.override(6),
+                        envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS.override(8.0),
+                        envs.SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS.override("1024:512,512"),
+                        envs.SGLANG_TPU_MUSE_KERNEL_GMM_LAYOUT_DEQUANT.override(True),
+                        mock.patch("sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh", return_value=mesh),
+                        mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+                        mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
+                        tpu_info_for_cpu_export(),
+                    ):
+                        ops_ak = integration._ops(
+                            8 if tp_ws == 16 else 16,
+                            1,
+                            "v10_sp",
+                            "v16",
+                            True,
+                            1e-8,
+                            a1_rpa_layout=True,
+                            router_hilo_pre=True,
+                            gmm_layout_deq=True,
+                            fp8_layers=True,
+                            b1_b2_fast=True,
+                            causal_chunk_stream=True,
+                            causal_chunk_spec="1",
+                            router_bf16=True,
+                            b2_static_fp8_wpool=4.0,
+                        )
+                        eplb_op = eplb.build_eplb_moe_op(
+                            h_q_local=8 if tp_ws == 16 else 16,
+                            h_kv_local=1,
+                            fused_glue=True,
+                            eplb_mode="q_block",
+                            eplb_calib=False,
+                            router_hilo_pre=True,
+                            router_bf16=True,
+                            op_extra_tag="_rbf16_wps4",
+                        )
+                        self.assertIn("_rbf16_wps4", ops_ak.moe_fp8._init_fn.name)
+                        self.assertIn("_rbf16_wps4", eplb_op._init_fn.name)
+                        n_loc = 256 // tp_ws
+                        moe_t_args = (
+                            torch.empty((1024, 8192), dtype=torch.bfloat16),
+                            torch.empty((1024, 8192), dtype=torch.float32),
+                            torch.empty((8192,), dtype=torch.float32),
+                            torch.empty((8192,), dtype=torch.float32),
+                            torch.empty((8192,), dtype=torch.float32),
+                            torch.empty((16384, 256), dtype=torch.bfloat16),
+                            torch.empty((256,), dtype=torch.float32),
+                            torch.empty((8192, 4096), dtype=torch.float8_e4m3fn),
+                            torch.empty((4096,), dtype=torch.float32),
+                            torch.empty((4096,), dtype=torch.bfloat16),
+                            torch.empty((n_loc, 4096, 8192), dtype=torch.float8_e4m3fn),
+                            torch.empty((n_loc, 4096, 4096), dtype=torch.float8_e4m3fn),
+                            torch.empty((n_loc, 8, 8192), dtype=torch.float32),
+                            torch.empty((n_loc, 8, 4096), dtype=torch.float32),
+                            torch.empty((4096,), dtype=torch.bfloat16),
+                            torch.empty((1,), dtype=torch.int32),
+                            torch.empty((4096, 8192), dtype=torch.float8_e4m3fn),
+                            torch.empty((8192,), dtype=torch.float32),
+                            torch.empty((8192,), dtype=torch.bfloat16),
+                            torch.empty((8192,), dtype=torch.float32),
+                            torch.empty((8192,), dtype=torch.float32),
+                            torch.empty((8192,), dtype=torch.float32),
+                        )
+                        for fn_obj in (ops_ak.moe_fp8._init_fn, eplb_op._init_fn):
+                            jm = _jax_placeholders(
+                                moe_t_args, mesh=fn_obj.mesh, partition_specs=fn_obj.input_partition_specs
+                            )
+                            with jax._src.config.export_ignore_forward_compatibility(True):
+                                mlir_m = fn_obj.exported(*jm).mlir_module()
+                            self.assertIn("pallas_fused_b1_b2_bf16_pre_fp8", mlir_m)
+                            self.assertIn("_wps4", mlir_m)
+        finally:
+            integration._ops.cache_clear()
+            jax.clear_caches()
+            gc.collect()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1696,6 +1696,12 @@ class TpuEnvs:
     # (512,512,512) at 1536, (512,512,512,512) at 2048, (512,1024,...,512) at >=2560%512;
     # or explicit CSV) overlapping SparseCore AG_i8.
     SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS = EnvStr("")
+    # Wave-AK opt-in static FP8 wpool LHS scale inside pallas_fused_b1_b2_wpool_quant
+    # (e.g. 4.0 or 8.0; eliminates Pass 2 gain_s/abs/tree_max/amax/div and Pass 4 r_sc_x*w_sc).
+    SGLANG_TPU_MUSE_KERNEL_B2_STATIC_FP8_WPOOL = EnvFloat(0.0)
+    # Wave-AK opt-in pure bf16 prefill router inside pallas_fused_b1_b2_wpool_quant
+    # (keeps pre-split wrouter loading while skipping r_lo calculation & 2x router MXU dots).
+    SGLANG_TPU_MUSE_KERNEL_ROUTER_BF16 = EnvBool(False)
 
     @classmethod
     def names(cls) -> list[str]:

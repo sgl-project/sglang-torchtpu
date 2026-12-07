@@ -1208,6 +1208,8 @@ def _ops(
     ulysses_rev_bf16: bool = False,
     ulysses_async_a2a: bool = True,
     topk_prune: bool = False,
+    router_bf16: bool = False,
+    b2_static_fp8_wpool: float = 0.0,
 ) -> _Ops:
     """Per-rank torch ops: every tensor is this rank's block (P("model") on dim 0)."""
     import jax
@@ -1480,6 +1482,22 @@ def _ops(
 
     fixed_arity(a3, a3_n_in, jax.Array)
 
+    router_bf16_eff = bool(
+        router_bf16 or tpu_envs.SGLANG_TPU_MUSE_KERNEL_ROUTER_BF16.get()
+    )
+    b2_swp_eff = (
+        float(b2_static_fp8_wpool)
+        if b2_static_fp8_wpool > 0.0
+        else float(tpu_envs.SGLANG_TPU_MUSE_KERNEL_B2_STATIC_FP8_WPOOL.get() or 0.0)
+    )
+    b2_swp_tag = (
+        str(int(b2_swp_eff) if b2_swp_eff.is_integer() else b2_swp_eff).replace(
+            ".", "p"
+        )
+        if b2_swp_eff > 0.0
+        else ""
+    )
+
     def moe_body(*xs, next_in_gather_rows=0):
         # The pipeline's BF16 track (handoff: cosine 1.0 vs its reference).
         moe_xs = xs[:22]
@@ -1487,7 +1505,11 @@ def _ops(
         outs = fused_moe_full_bridge_and_ffn(
             *moe_xs,
             mesh=mesh,
-            router_mode="bf16_hilo_pre" if router_hilo_pre else "bf16_hilo",
+            router_mode=(
+                ("bf16_pre" if router_hilo_pre else "bf16")
+                if router_bf16_eff
+                else ("bf16_hilo_pre" if router_hilo_pre else "bf16_hilo")
+            ),
             b2_layout="nstream",
             b2_two_half=True,
             b2_deq0_first=True,
@@ -1651,6 +1673,8 @@ def _ops(
         )
         + ("_f8ni" if a1_variant == "v10_sp" and d_opt > 0 else "")
         + ("_tkp" if topk_prune else "")
+        + ("_rbf16" if router_bf16_eff else "")
+        + (f"_wps{b2_swp_tag}" if b2_swp_tag else "")
     )
     fp8_tiles_tag = tpu_envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_FP8_GMM_TILES.get().replace(
         ",", "_"
@@ -3832,6 +3856,10 @@ class MusePrefillKernels(torch.nn.Module):
             tpu_envs.SGLANG_TPU_MUSE_KERNEL_ULYSSES_REV_BF16.get(),
             tpu_envs.SGLANG_TPU_MUSE_KERNEL_ULYSSES_ASYNC_A2A.get(),
             topk_prune=self.topk_prune_enabled,
+            router_bf16=tpu_envs.SGLANG_TPU_MUSE_KERNEL_ROUTER_BF16.get(),
+            b2_static_fp8_wpool=float(
+                tpu_envs.SGLANG_TPU_MUSE_KERNEL_B2_STATIC_FP8_WPOOL.get() or 0.0
+            ),
         )
         self.a3_kdeep_wo = int(
             tpu_envs.SGLANG_TPU_MUSE_KERNEL_A3_KDEEP_WO.get() or 0
@@ -6498,6 +6526,20 @@ class MusePrefillKernels(torch.nn.Module):
                 )
                 else ""
             )
+            + (
+                "_rbf16"
+                if tpu_envs.SGLANG_TPU_MUSE_KERNEL_ROUTER_BF16.get()
+                else ""
+            )
+            + (
+                (
+                    lambda _v: (
+                        f"_wps{int(_v) if _v.is_integer() else str(_v).replace('.', 'p')}"
+                        if _v > 0.0
+                        else ""
+                    )
+                )(float(tpu_envs.SGLANG_TPU_MUSE_KERNEL_B2_STATIC_FP8_WPOOL.get() or 0.0))
+            )
         )
         fp8_tiles_tag = (
             tpu_envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_FP8_GMM_TILES.get().replace(
@@ -6517,6 +6559,7 @@ class MusePrefillKernels(torch.nn.Module):
             eplb_calib=self.eplb_calib_active,
             skip_pad_tokens=self.skip_pad_moe_tokens,
             router_hilo_pre=router_hilo_pre,
+            router_bf16=tpu_envs.SGLANG_TPU_MUSE_KERNEL_ROUTER_BF16.get(),
             d_tok_tile=d_tok_tile,
             axis_name=_AXIS,
             next_in_gather_static_fp8=(self.a1_variant in ("v6", "v10_sp")),

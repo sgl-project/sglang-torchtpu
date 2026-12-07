@@ -3304,7 +3304,7 @@ def fused_moe_full_bridge_and_ffn(
             elif _pipe_chunks is not None:
                 _prep_rm = (
                     "bf16_hilo_pre"
-                    if router_mode == "bf16_hilo_pre"
+                    if router_mode in ("bf16_hilo_pre", "bf16_pre")
                     else router_mode
                 )
                 _b1_vecs_p, _bias_p, _w_hi_p, _ = prepare_b1_static_inputs(
