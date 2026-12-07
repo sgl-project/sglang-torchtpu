@@ -177,6 +177,7 @@ class TpuDmaMambaStrategy(hybrid_pool_assembler.MambaStrategy):
             page_size,
             memory.hicache_mem_layout,
             mtp_draft_device_pools=mtp_draft_device_pools,
+            sync_fixed_size=memory.hicache_size > 0,
         )
 
     def mamba_host_pool_fn(self, *, mamba_pool: Any, host_size: float) -> Any:
@@ -184,7 +185,10 @@ class TpuDmaMambaStrategy(hybrid_pool_assembler.MambaStrategy):
 
         memory = get_memory()
         return tpu_dma_mamba_pool_host_cls(memory.hicache_io_backend)(
-            mamba_pool, memory.hicache_ratio, host_size
+            mamba_pool,
+            memory.hicache_ratio,
+            host_size,
+            sync_fixed_size=memory.hicache_size > 0,
         )
 
 
