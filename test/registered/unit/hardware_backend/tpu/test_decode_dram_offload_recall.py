@@ -276,6 +276,9 @@ class TestRecallLifecycle(
         cache, _, puller = self._build(host_capacity=32, mgr=mgr)
         host = cache.cache_controller.host
         req = self._req()
+        # The ranks agreed earlier that the room resumes from no cached page,
+        # so this step's reduces are the offer's alone.
+        puller._covered_pages[ROOM] = 0
         # This rank already holds the first 8 pages in host RAM.
         radix_host_ops.insert_host_prefix(
             cache, RadixKey(array("q", req.origin_input_ids[:8])), host.alloc(8), 1
@@ -311,6 +314,7 @@ class TestRecallLifecycle(
             with self.subTest(agreed=agreed):
                 mgr = self._scripted()
                 cache, _, puller = self._build(host_capacity=32, mgr=mgr)
+                puller._covered_pages[ROOM] = 0
                 with patch.object(
                     puller._lockstep,
                     "reduce",
@@ -372,6 +376,9 @@ class TestRecallLifecycle(
         mgr = self._scripted()
         cache, _, puller = self._build(host_capacity=32, mgr=mgr)
         req = self._req()
+        # The ranks agreed earlier that the room resumes from no cached page,
+        # so this step's reduces are the offer's alone.
+        puller._covered_pages[ROOM] = 0
         with (
             patch.object(
                 puller._lockstep, "reduce", side_effect=lambda rows, op: [[0, 0, 0, 0]]
@@ -407,6 +414,92 @@ class TestRecallLifecycle(
         puller.release_all()
         self.assertEqual(host.available_size(), 32)
         self.assertFalse(puller.holds_host_landing_pages())
+
+
+class TestOffersTheLocalCacheCovers(
+    RecallLifecycleFixture, HostRecallEdgeCasesFixture, CustomTestCase
+):
+    """An offer no longer than the prompt prefix the prefill already resumes
+    from is dropped: no pull match, no range agreement and no PREFIX_PULL."""
+
+    def _holding(self, tokens):
+        mgr = self._scripted()
+        cache, _, puller = self._build(host_capacity=64, mgr=mgr)
+        req = self._req()
+        host = cache.cache_controller.host
+        radix_host_ops.insert_host_prefix(
+            cache,
+            RadixKey(array("q", req.origin_input_ids[:tokens])),
+            host.alloc(tokens),
+            1,
+        )
+        return mgr, puller, req
+
+    def test_offer_the_prefill_already_holds_is_dropped(self):
+        mgr, puller, req = self._holding(20)
+        puller.advance([req], waiting_reqs=[])
+        mgr.note_covered_prefix.assert_called_once_with(ROOM, 20)
+        mgr.resolve_prefix_pull.assert_called_once_with(ROOM)
+        mgr.ask_prefix_pull.assert_not_called()
+        self.assertNotIn(ROOM, puller._plans)
+        self.assertEqual(
+            (puller.stats["filtered_offers"], puller.stats["skipped_local_host"]),
+            (1, 0),
+        )
+
+    def test_offer_longer_than_the_local_prefix_is_still_pulled(self):
+        mgr, puller, req = self._holding(8)
+        puller.advance([req], waiting_reqs=[])
+        mgr.note_covered_prefix.assert_called_once_with(ROOM, 8)
+        mgr.ask_prefix_pull.assert_called_once_with(ROOM, 8, 8)
+        self.assertEqual(puller.stats["filtered_offers"], 0)
+
+    def test_offer_taken_after_the_agreement_is_dropped_before_the_vote(self):
+        """A rank that takes a covered offer once the coverage is agreed drops
+        it before the reduce, so it votes as a rank whose offer has not arrived
+        yet; that rank's listener drops the offer as it arrives."""
+        mgr = self._scripted()
+        _, _, puller = self._build(host_capacity=32, mgr=mgr)
+        req = self._req()
+        puller._covered_pages[ROOM] = 16
+        votes = []
+        with patch.object(
+            puller._lockstep,
+            "reduce",
+            side_effect=lambda rows, op: votes.append(rows) or rows,
+        ):
+            puller.advance([req], waiting_reqs=[])
+        self.assertEqual(votes[0], [[0, 0, 0, 0]])
+        mgr.resolve_prefix_pull.assert_called_once_with(ROOM)
+        mgr.ask_prefix_pull.assert_not_called()
+        self.assertEqual(puller.stats["filtered_offers"], 1)
+
+    def test_ranks_drop_an_offer_only_below_every_ranks_coverage(self):
+        """A rank holding more of the prompt than another keeps the offer the
+        other rank needs: the ranks agree on the smallest coverage."""
+        mgr, puller, req = self._holding(20)
+
+        def another_rank_holds_four_pages(rows, op):
+            # The room's first step: its flags, then this rank's coverage.
+            if len(rows) == 2 and rows[1] == [20, 0, 0, 0]:
+                return [rows[0], [4, 0, 0, 0]]
+            return rows
+
+        with patch.object(
+            puller._lockstep, "reduce", side_effect=another_rank_holds_four_pages
+        ):
+            puller.advance([req], waiting_reqs=[])
+        mgr.note_covered_prefix.assert_called_once_with(ROOM, 4)
+        self.assertEqual(puller.stats["filtered_offers"], 0)
+        # The offer went on to the range agreement, where this rank needs none.
+        self.assertEqual(puller.stats["skipped_local_host"], 1)
+
+    def test_departed_room_forgets_its_coverage(self):
+        mgr, puller, req = self._holding(20)
+        puller.advance([req], waiting_reqs=[])
+        puller.drop_departed([])
+        self.assertNotIn(ROOM, puller._covered_pages)
+        mgr.forget_covered_prefix.assert_called_once_with(ROOM)
 
 
 class TestDecodeQueueHooks(DecodeQueueHooksFixture, CustomTestCase):
@@ -799,6 +892,50 @@ class TestPushThenRecallBetweenTwoEngines(CustomTestCase):
         self.assertEqual(
             d.mgr.dram_offload_channel.export_host_metadata(list(range(8))), []
         )
+
+    def test_shared_prefix_the_decode_holds_is_not_pushed_again(self):
+        """Two sessions share a prefix and their decode: once one is stored,
+        the other is pushed as a tail, and the decode splits the stored node
+        to land it on the shared prefix it holds."""
+        p, d = self._engine(prefill_manager()), self._engine(decode_manager())
+        prefill = PrefillDramOffloadExtension(
+            recall=PrefillDramPrefixPuller(p.ctx), push=PrefillDramVictimPusher(p.ctx)
+        )
+        queue = SimpleNamespace(queue=[], _deferred_releases=[])
+        decode = DecodeDramOffloadExtension(
+            landing=decode_dram_victim_receiver.DecodeDramVictimReceiver(d.ctx),
+            source=DecodeDramPrefixOfferer(d.ctx, queue),
+        )
+        shared = list(range(100, 108))
+        sessions = (shared + list(range(200, 208)), shared + list(range(300, 308)))
+        for room, session in enumerate(sessions, start=1):
+            insert_tokens(p.cache, p.allocator, session)
+            p.mgr._prefill.decode_addr[room] = ("10.0.0.2", 5555)
+            self._commit(prefill, pushed_req(room=room, tokens=session))
+        p.cache.evict(EvictParams(num_tokens=24))
+
+        def land_pushes():
+            self._deliver(p, d)
+            for _ in range(decode_dram_victim_receiver._CADENCE):
+                self._decode_step(decode)
+            d.host.transfer.complete("received")
+            p.host.transfer.complete("sent")
+            for _ in range(decode_dram_victim_receiver._CADENCE):
+                self._decode_step(decode)
+            self._deliver(d, p)
+            self._prefill_step(prefill, [])
+
+        # The first push is whole; its answer starts the second as a tail.
+        self._prefill_step(prefill, [])
+        land_pushes()
+        land_pushes()
+        self.assertEqual(prefill.push.stats["stored"], 2)
+        self.assertEqual(prefill.push.stats["tail_pushes"], 1)
+        self.assertEqual(prefill.push.stats["tail_pages_skipped"], 8)
+        for session in sessions:
+            self.assertEqual(host_hit(d.cache, session), 16)
+        self.assertEqual(decode.landing.stats["reused_tokens"], 8)
+        self.assertEqual(d.host.used, 24)
 
     def test_cold_branch_is_pushed_to_the_decode_and_recalled_when_it_returns(self):
         p, d = self._engine(prefill_manager()), self._engine(decode_manager())
