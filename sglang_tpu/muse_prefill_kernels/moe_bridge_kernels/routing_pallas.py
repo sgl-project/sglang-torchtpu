@@ -2435,3 +2435,122 @@ def pallas_count_experts_256(
     if interpret is not False:
         call_kw["interpret"] = interpret
     return pl.pallas_call(_hist_kernel, **call_kw)(x_2d)[0, :]
+
+
+def pallas_count_ranks(
+    global_topk_ids: jax.Array,
+    *,
+    ep_size: int,
+    num_local_experts: int,
+    interpret: bool | pltpu.InterpretParams = False,
+) -> jax.Array:
+    """Count occurrences per EP rank ``[0, ep_size)`` via VMEM SWAR-8 without HBM temps.
+
+    Entries ``x`` with ``0 <= x < ep_size * num_local_experts`` increment rank
+    ``x // num_local_experts``; sentinel/padding IDs outside that range are ignored.
+    """
+    if ep_size not in (8, 16) or num_local_experts <= 0:
+        raise ValueError(
+            f"pallas_count_ranks requires ep_size in (8, 16) and num_local_experts > 0, "
+            f"got ep_size={ep_size}, num_local_experts={num_local_experts}"
+        )
+    flat = global_topk_ids.reshape(-1).astype(jnp.int32)
+    n_elem = int(flat.shape[0])
+    pad = (-n_elem) % (LANE * LANE)
+    if pad > 0:
+        flat = jnp.pad(
+            flat, (0, pad), constant_values=jnp.int32(ep_size * num_local_experts)
+        )
+    n_rows = int(flat.shape[0]) // LANE
+    x_2d = flat.reshape(n_rows, LANE)
+    blk_rows = 512 if n_rows % 512 == 0 else (256 if n_rows % 256 == 0 else LANE)
+    n_blks = n_rows // blk_rows
+    n_macro = blk_rows // LANE
+    is_pow2_nloc = (num_local_experts & (num_local_experts - 1)) == 0
+    nloc_shift = (num_local_experts.bit_length() - 1) if is_pow2_nloc else 0
+
+    def _rank_hist_kernel(x_ref, out_ref, acc_ref):
+        total_exp_i = jnp.int32(ep_size * num_local_experts)
+        @pl.when(pl.program_id(0) == 0)
+        def _init():
+            acc_ref[:, :] = jnp.zeros((ep_size, LANE), dtype=jnp.int32)
+
+        acc = acc_ref[:, :]
+        for m in range(n_macro):
+            x = x_ref[pl.ds(m * LANE, LANE), :]
+            is_v = (x >= jnp.int32(0)) & (x < total_exp_i)
+            if is_pow2_nloc:
+                own = lax.shift_right_logical(x, jnp.int32(nloc_shift))
+            else:
+                rem = jnp.where(is_v, x, jnp.int32(0))
+                own = jnp.zeros_like(x)
+                bit = ep_size // 2
+                while bit >= 1:
+                    thresh = jnp.int32(bit * num_local_experts)
+                    take = rem >= thresh
+                    own = own | jnp.where(take, jnp.int32(bit), jnp.int32(0))
+                    rem = jnp.where(take, rem - thresh, rem)
+                    bit //= 2
+            nib_bit = lax.shift_left(
+                jnp.int32(1), lax.shift_left(own & jnp.int32(7), jnp.int32(2))
+            )
+            orows = []
+            for g in range(ep_size // 8):
+                if ep_size == 8:
+                    m_g = jnp.where(is_v, nib_bit, jnp.int32(0))
+                else:
+                    cond_g = is_v & (
+                        (own < jnp.int32(8)) if g == 0 else (own >= jnp.int32(8))
+                    )
+                    m_g = jnp.where(cond_g, nib_bit, jnp.int32(0))
+                v0 = m_g[pl.ds(0, 8), :]
+                for kk in range(1, 8):
+                    v0 = v0 + m_g[pl.ds(kk * 8, 8), :]
+                v1 = m_g[pl.ds(64, 8), :]
+                for kk in range(9, 16):
+                    v1 = v1 + m_g[pl.ds(kk * 8, 8), :]
+                s_lo = jnp.sum(
+                    v0 & jnp.int32(0x0F0F0F0F), axis=0, keepdims=True
+                ) + jnp.sum(v1 & jnp.int32(0x0F0F0F0F), axis=0, keepdims=True)
+                s_hi = jnp.sum(
+                    lax.shift_right_logical(v0, jnp.int32(4)) & jnp.int32(0x0F0F0F0F),
+                    axis=0,
+                    keepdims=True,
+                ) + jnp.sum(
+                    lax.shift_right_logical(v1, jnp.int32(4)) & jnp.int32(0x0F0F0F0F),
+                    axis=0,
+                    keepdims=True,
+                )
+                for j in range(8):
+                    src_s = s_lo if (j & 1) == 0 else s_hi
+                    orows.append(
+                        lax.shift_right_logical(src_s, jnp.int32(8 * (j >> 1)))
+                        & jnp.int32(255)
+                    )
+            acc = acc + jnp.concatenate(orows, axis=0)
+        acc_ref[:, :] = acc
+
+        @pl.when(pl.program_id(0) == n_blks - 1)
+        def _finish():
+            out_ref[:, :] = jnp.broadcast_to(
+                jnp.sum(acc, axis=1, keepdims=True), (ep_size, LANE)
+            )
+
+    call_kw = dict(
+        out_shape=jax.ShapeDtypeStruct((ep_size, LANE), jnp.int32),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            in_specs=[pl.BlockSpec((blk_rows, LANE), lambda i: (i, 0))],
+            out_specs=pl.BlockSpec((ep_size, LANE), lambda i: (0, 0)),
+            scratch_shapes=[pltpu.VMEM((ep_size, LANE), jnp.int32)],
+            grid=(n_blks,),
+        ),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=32 * 1024 * 1024,
+        ),
+        name=f"pallas_count_ranks_ep{ep_size}_e{num_local_experts}_n{n_rows}",
+    )
+    if interpret is not False:
+        call_kw["interpret"] = interpret
+    return pl.pallas_call(_rank_hist_kernel, **call_kw)(x_2d)[:, 0]

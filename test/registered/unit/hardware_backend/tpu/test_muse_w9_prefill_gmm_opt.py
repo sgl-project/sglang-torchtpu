@@ -11003,8 +11003,14 @@ def test_w75_c64k_smem_window_overflow_guard_and_aot():
                     check_vma=False,
                 )(*xs)
                 jxp_txt = str(jax.make_jaxpr(fn)(*specs))
-                assert "cond[" in jxp_txt or "while[" in jxp_txt, f"Expected chunked fallback cond/while at M=524,288 ({topo_name})"
-                assert f"[{t_loc // 256},2048,32,128]" in jxp_txt, f"Expected [{t_loc // 256},2048,32,128] accumulator ({topo_name}, tag={expect_sub_shape})"
+                if ep == 16:
+                    assert "cond[" in jxp_txt or "while[" in jxp_txt, f"Expected chunked fallback cond/while at M=524,288 ({topo_name})"
+                    assert f"[{t_loc // 256},2048,32,128]" in jxp_txt, f"Expected [{t_loc // 256},2048,32,128] accumulator ({topo_name}, tag={expect_sub_shape})"
+                else:
+                    # w77: EP=8 M=524,288 with _smem_rows_p >= 131_072 skips the +2.39 ms/step _run_chunked_safe_moe + psum check.
+                    assert f"[{t_loc // 256},2048,32,128]" not in jxp_txt, f"Unexpected chunked fallback at EP=8 M=524,288 ({topo_name})"
+                    assert "pallas_count_ranks_" not in jxp_txt
+                    assert "psum[" not in jxp_txt
                 comp = jax.jit(fn).lower(*specs).compile()
                 assert comp.memory_analysis().generated_code_size_in_bytes > 0
                 del comp
@@ -11095,6 +11101,169 @@ def test_w76_ai3_pallas_hist256_parity_and_aot():
             )
             assert "pallas_hist256_n256" in jxp
             assert "iota[dimension=2 shape=(4096,8,256)]" not in jxp
+    finally:
+        jax.clear_caches()
+        gc.collect()
+
+
+def test_w77_pallas_count_ranks_and_zero_psum_ovf():
+    """Verify pallas_count_ranks race-free parity, zero-psum pipeline _any_ovf_p, and c64k/c128k guards."""
+    import gc
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import (
+        pipeline as pl,
+        routing_pallas as rp,
+    )
+
+    rng = np.random.default_rng(77)
+    with jax.default_device(jax.devices("cpu")[0]):
+        for ep, n_loc, t_glob, skew_all_one in (
+            (8, 32, 2048, False),
+            (8, 36, 2048, True),
+            (16, 16, 4096, False),
+            (16, 20, 4096, True),
+        ):
+            if skew_all_one:
+                # Adversarial 100% single-rank skew + sentinels to stress SWAR-8 nibble/byte bounds.
+                r_tgt = ep - 1
+                ids = rng.integers(r_tgt * n_loc, (r_tgt + 1) * n_loc, size=(t_glob, 8), dtype=np.int32)
+                ids[::7, 0] = ep * n_loc
+            else:
+                ids = rng.integers(0, ep * n_loc + 4, size=(t_glob, 8), dtype=np.int32)
+            ids_j = jnp.asarray(ids, dtype=jnp.int32)
+            valid = (ids >= 0) & (ids < ep * n_loc)
+            ref = np.bincount((ids[valid] // n_loc).ravel(), minlength=ep)[:ep].astype(np.int32)
+            got = rp.pallas_count_ranks(
+                ids_j,
+                ep_size=ep,
+                num_local_experts=n_loc,
+                interpret=pltpu.InterpretParams(
+                    detect_races=True, uninitialized_memory="nan"
+                ),
+            )
+            assert np.array_equal(np.asarray(got), ref), f"Mismatch ep={ep} n_loc={n_loc}"
+
+    env_base = {
+        "SGLANG_TPU_MUSE_KERNEL_ENABLED": "1",
+        "SGLANG_TPU_MUSE_KERNEL_FUSED_GLUE": "1",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_EPLB_MODE": "q_block",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_EPLB_REPLICAS": "4",
+        "SGLANG_TPU_MUSE_KERNEL_SKIP_PAD_MOE_TOKENS": "1",
+        "SGLANG_TPU_MUSE_KERNEL_FUSED_B1_B2": "4",
+        "SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS": "auto",
+        "SGLANG_TPU_MUSE_KERNEL_D_LAYOUT": "4slab",
+        "SGLANG_TPU_MUSE_KERNEL_D_OPT": "3",
+        "SGLANG_TPU_MUSE_KERNEL_D_T128_FAST": "1",
+        "SGLANG_TPU_MUSE_KERNEL_D_TOK_TILE": "128",
+        "SGLANG_TPU_MUSE_KERNEL_D_FP8_UNPOOL": "4096",
+        "SGLANG_TPU_MUSE_KERNEL_D_MXU_COMBINE": "1",
+        "SGLANG_TPU_MUSE_KERNEL_D_SALU_OVERLAP": "1",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_PACK_U16_LHS": "-1",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8": "6",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS": "8.0",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS": "6.0",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_TOPK_PRUNE": "",
+    }
+    try:
+        for topo_name, ep, t_loc, smem_win, use_prune, expect_cond, expect_count_ranks in (
+            ("tpu7x=2x2x1", 8, 8192, "131072", False, False, False),
+            ("tpu7x=2x2x1", 8, 8192, "98304", False, True, True),
+            ("tpu7x=2x2x2", 16, 4096, "0", False, True, True),
+            ("tpu7x=2x2x2", 16, 8192, "0", True, True, True),
+        ):
+            env_c = {
+                **env_base,
+                "SGLANG_TPU_MUSE_KERNEL_GMM_SMEM_WINDOW_ROWS": smem_win,
+                "SGLANG_TPU_MUSE_KERNEL_PREFILL_TOPK_PRUNE": (
+                    "0-61=0.20:0:2:8:1@snap:1.05:128:0.15:0.03:1:2" if use_prune else ""
+                ),
+            }
+            if use_prune:
+                env_c["SGLANG_TPU_MUSE_L61_PRUNE"] = "1"
+            with (
+                patch.dict(os.environ, env_c),
+                patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+                tpu_info_for_cpu_export(),
+                jax.default_device(jax.devices("cpu")[0]),
+            ):
+                topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+                mesh = Mesh(np.array(topo.devices), ("model",))
+                sh_r = NamedSharding(mesh, P())
+                sh_m = NamedSharding(mesh, P("model"))
+                sh_m0 = NamedSharding(mesh, P("model", None))
+                sd = jax.ShapeDtypeStruct
+                e_loc = (256 // ep) + 4
+                in_sp = (
+                    P("model", None), P("model", None), *((P(),) * 8),
+                    *((P("model"),) * 4), P(), P("model"), *((P(),) * 7),
+                )
+                specs = [
+                    sd((ep * t_loc, 8192), jnp.bfloat16, sharding=sh_m0),
+                    sd((ep * t_loc, 8192), jnp.float32, sharding=sh_m0),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192,), jnp.bfloat16, sharding=sh_r),
+                    sd((8192, 256), jnp.bfloat16, sharding=sh_r),
+                    sd((256,), jnp.float32, sharding=sh_r),
+                    sd((8192, 4096), jnp.float8_e4m3fn, sharding=sh_r),
+                    sd((4096,), jnp.float32, sharding=sh_r),
+                    sd((4096,), jnp.bfloat16, sharding=sh_r),
+                    sd((ep * e_loc, 4096, 8192), jnp.float4_e2m1fn, sharding=sh_m),
+                    sd((ep * e_loc, 4096, 4096), jnp.float4_e2m1fn, sharding=sh_m),
+                    sd((ep * e_loc, 8, 8192), jnp.bfloat16, sharding=sh_m),
+                    sd((ep * e_loc, 8, 4096), jnp.bfloat16, sharding=sh_m),
+                    sd((4096,), jnp.bfloat16, sharding=sh_r),
+                    sd((ep,), jnp.int32, sharding=sh_m),
+                    sd((4096, 8192), jnp.float8_e4m3fn, sharding=sh_r),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192,), jnp.bfloat16, sharding=sh_r),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192,), jnp.bfloat16, sharding=sh_r),
+                    sd((10,) if use_prune else (1,), jnp.float32 if use_prune else jnp.int32, sharding=sh_r),
+                ]
+                fn = lambda *xs: jax.shard_map(
+                    lambda *a: pl.fused_moe_full_bridge_and_ffn(
+                        *a[:22],
+                        mesh=mesh,
+                        router_mode="bf16_hilo_pre",
+                        b2_layout="nstream",
+                        b2_two_half=True,
+                        b2_deq0_first=True,
+                        hoist_routing=True,
+                        d_layout="4slab",
+                        d_tok_tile=128,
+                        d_fp8_unpool=True,
+                        in_shard_map=True,
+                        b2_deq0_new_buffer=True,
+                        valid_tokens=None if use_prune else a[22],
+                        topk_prune_cfg=a[22] if use_prune else None,
+                        eplb_mode="q_block",
+                        causal_chunk_stream=False,
+                        causal_chunk_spec="1",
+                    ),
+                    mesh=mesh,
+                    in_specs=in_sp,
+                    out_specs=(P("model", None),) * 4,
+                    check_vma=False,
+                )(*xs)
+                jxp_txt = str(jax.make_jaxpr(fn)(*specs))
+                assert (f"[{t_loc // 256},2048,32,128]" in jxp_txt) is expect_cond, (ep, t_loc, smem_win)
+                assert ("pallas_count_ranks_" in jxp_txt) is expect_count_ranks, (ep, t_loc, smem_win)
+                expected_psum = 1 if use_prune else 0
+                assert jxp_txt.count("psum[") == expected_psum, (
+                    f"Expected psum count={expected_psum}, got {jxp_txt.count('psum[')} at {ep, t_loc, smem_win}"
+                )
+                comp = jax.jit(fn).lower(*specs).compile()
+                assert comp.memory_analysis().generated_code_size_in_bytes > 0
+                del comp
+                jax.clear_caches()
+                gc.collect()
     finally:
         jax.clear_caches()
         gc.collect()
