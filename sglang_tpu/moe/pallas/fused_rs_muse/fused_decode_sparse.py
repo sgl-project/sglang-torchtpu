@@ -131,6 +131,7 @@ class SparseDecodeConfig:
     tile_snap_strag_ratio: float = 0.0
     gmm2_stat_fp8_scale: float = 0.0  # Wave-9.61: opt-in 0-VMEM static-FP8 GMM2 S_g2 (0 = off)
     rs_stat_fp8_scale: float = 0.0  # Wave-AG-3: opt-in static-FP8 MoE Phase-2 RS wire S_rs (0 = off)
+    min_expert_rows: int = 1  # Wave-86: opt-in whole-expert cold-burst skip at B >= 256 (1 = off)
     debug_stop_after: str = ""  # "", "route", "plan", "pack", "experts", "rs"
 
 
@@ -360,6 +361,15 @@ def _read_rs_stat_fp8_scale() -> float:
     ev = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_DECODE_RS_FP8_SCALE", None)
     val = float(ev.get()) if ev is not None else 0.0
     return val if val > 0.0 else 0.0
+
+
+def _read_min_expert_rows() -> int:
+    """Read opt-in cold-expert skip threshold (>=2 all layers; <=-2 middle layers; 1=off)."""
+    from sglang_tpu.envs import envs
+
+    ev = getattr(envs, "SGLANG_TPU_MUSE_DECODE_MIN_EXPERT_ROWS", None)
+    val = int(ev.get()) if ev is not None else 1
+    return val if (val >= 2 or val <= -2) else 1
 
 
 def _read_sparse_env_overrides() -> (
@@ -790,6 +800,7 @@ def default_sparse_decode_config(
         lhs_fp8_mode=lhs_fp8_mode_eff,
         gmm2_stat_fp8_scale=gmm2_stat_sc if w4a8_eligible else 0.0,
         rs_stat_fp8_scale=_read_rs_stat_fp8_scale(),
+        min_expert_rows=_read_min_expert_rows() if batch_size >= 256 else 1,
         rs_wire_bf16=True,
         pair_rs=use_pair_rs,
         bridge_ag=(ep == 8) or use_ep16_bridge_ag,
@@ -2367,6 +2378,7 @@ def zero_and_pack_muse_sparse_from_vmem(
         r_scratch,
         has_replicas=plan_res.has_replicas,
         fast_gs=cfg.fast_gs,
+        min_expert_rows=int(getattr(cfg, "min_expert_rows", 1)),
     )
 
 
@@ -2601,6 +2613,17 @@ def plan_and_prime_muse_sparse_from_vmem(
         return None
 
     # 3. Fast SMEM execution plan (home + optional §4.5b replicas).
+    raw_mexp = int(getattr(cfg, "min_expert_rows", 1))
+    if (zero_and_pack or has_replicas) and (raw_mexp >= 2):
+        eff_min_exp_rows: int | jax.Array = raw_mexp
+    elif (zero_and_pack or has_replicas) and (raw_mexp <= -2) and (free_params_ref is not None):
+        eff_min_exp_rows = jnp.where(
+            free_params_ref[0] > jnp.float32(0.0),
+            jnp.int32(-raw_mexp),
+            jnp.int32(1),
+        )
+    else:
+        eff_min_exp_rows = 1
     if has_replicas:
         run_replica_planner_smem(
             me,
@@ -2639,6 +2662,7 @@ def plan_and_prime_muse_sparse_from_vmem(
                 r_scratch,
                 spec_slot=spec_slot,
                 fast_plan=getattr(cfg, "fast_plan", False),
+                min_expert_rows=eff_min_exp_rows,
             )
     else:
         if is_dense:
@@ -2659,6 +2683,7 @@ def plan_and_prime_muse_sparse_from_vmem(
                 r_scratch,
                 spec_slot=spec_slot,
                 fast_plan=bool(getattr(cfg, "fast_plan", False)),
+                min_expert_rows=eff_min_exp_rows,
             )
 
     if stop_stage == "plan":
@@ -4941,13 +4966,14 @@ def run_muse_sparse_experts_and_rs_from_vmem(
     use_stagger_rs = use_pair_rs and (
         (batch_size >= 128) or (ep == 16 and batch_size >= 64)
     )
+    use_slot_rs_send = bool(use_stagger_rs and cfg.rs_wire_bf16)
     pipe_pair_cast = (
         use_stagger_rs
         and cfg.rs_wire_bf16
         and ((batch_size >= 128) or (ep == 16 and batch_size >= 64))
         and (not wait_entry_barrier)
     )
-    if not pipe_pair_cast:
+    if (not pipe_pair_cast) and (not use_slot_rs_send):
         if cfg.rs_wire_bf16:
             if (cfg.fast_b64_epi_pro and batch_size <= 64) or (
                 cfg.fast_gs and batch_size <= 256
@@ -4979,12 +5005,13 @@ def run_muse_sparse_experts_and_rs_from_vmem(
         # 2-stage intra-chip XOR=1 paired Reduce-Scatter: exchanges partner blocks over
         # the 733 GB/s die-to-die link first, cutting off-chip/inter-host ICI sends by >50%!
         # When use_stagger_rs is True (B>=128 or EP=16 B>=64), schedules off-chip ICI in a
-        # conflict-free staggered ring and pipelines per-partner wire casts at B>=128.
+        # conflict-free staggered ring and packs/pipelines per-slot partner casts into
+        # half-sized rs_send_bf16[(ep//2, rows_per_owner, 32, 128)].
         num_chips_rs = ep // 2
         core_rs = me & jnp.int32(1)
         chip_rs = me >> 1
         partner_rs = jnp.bitwise_xor(me, jnp.int32(1))
-        if pipe_pair_cast:
+        if pipe_pair_cast or use_slot_rs_send:
             rs_src_ref = rs_send_bf16
 
         use_ortho_xor = use_stagger_rs and (num_chips_rs in (4, 8))
@@ -5038,18 +5065,37 @@ def run_muse_sparse_experts_and_rs_from_vmem(
 
         use_batched_ssem = use_stagger_rs
 
+        if use_slot_rs_send and wait_entry_barrier:
+            for slot in p1_slots:
+                c_dyn = _chip_for_p1(slot)
+                r_p = (jnp.int32(2) * c_dyn + (jnp.int32(1) - core_rs)) * rows_per_rank
+                rs_send_bf16[slot] = accum_3d[
+                    pl.ds(r_p, rows_per_rank), :, :
+                ].astype(jnp.bfloat16)
+            pl.semaphore_wait(barrier_sem, ep)
+
         p1_ops = []
         for slot in p1_slots:
             c_dyn = _chip_for_p1(slot)
             dest_for_partner = jnp.int32(2) * c_dyn + (jnp.int32(1) - core_rs)
             r_p = dest_for_partner * rows_per_rank
             if pipe_pair_cast:
-                rs_send_bf16[pl.ds(r_p, rows_per_rank), :, :] = accum_3d[
-                    pl.ds(r_p, rows_per_rank), :, :
-                ].astype(jnp.bfloat16)
+                if use_slot_rs_send:
+                    rs_send_bf16[slot] = accum_3d[
+                        pl.ds(r_p, rows_per_rank), :, :
+                    ].astype(jnp.bfloat16)
+                else:
+                    rs_send_bf16[pl.ds(r_p, rows_per_rank), :, :] = accum_3d[
+                        pl.ds(r_p, rows_per_rank), :, :
+                    ].astype(jnp.bfloat16)
             p1_ssem = rs_pair_ssem.at[0] if use_batched_ssem else rs_pair_ssem.at[slot]
+            src_slice = (
+                rs_src_ref.at[slot]
+                if use_slot_rs_send
+                else rs_src_ref.at[pl.ds(r_p, rows_per_rank), :, :]
+            )
             op_p = pltpu.make_async_remote_copy(
-                rs_src_ref.at[pl.ds(r_p, rows_per_rank), :, :],
+                src_slice,
                 rs_pair_recv.at[slot],
                 p1_ssem,
                 rs_pair_rsem.at[slot],
@@ -5161,8 +5207,13 @@ def run_muse_sparse_experts_and_rs_from_vmem(
 
         def _finish_rs_sends():
             if use_batched_ssem:
+                wait_p1_src = (
+                    rs_src_ref.at[pl.ds(0, num_chips_rs)]
+                    if use_slot_rs_send
+                    else rs_src_ref.at[pl.ds(0, batch_size // 2), :, :]
+                )
                 pltpu.make_async_remote_copy(
-                    rs_src_ref.at[pl.ds(0, batch_size // 2), :, :],
+                    wait_p1_src,
                     rs_pair_recv.at[pl.ds(0, num_chips_rs)],
                     rs_pair_ssem.at[0],
                     rs_pair_rsem.at[0],
@@ -6162,6 +6213,10 @@ def build_muse_sparse_scratch_shapes(
             f"batch_size={batch_size} < ep={ep} requires return_sharded=False, pair_rs=False, bridge_ag=False"
         )
     rows_per_owner = 1 if rows_per_rank == 0 else rows_per_rank
+    use_stagger_rs = use_pair_rs and (
+        (batch_size >= 128) or (ep == 16 and batch_size >= 64)
+    )
+    use_slot_rs_send = bool(use_stagger_rs and config.rs_wire_bf16)
     rs_wire_dtype = jnp.bfloat16 if config.rs_wire_bf16 else jnp.float32
     rs_chip_wire_dtype = (
         jnp.float8_e4m3fn
@@ -6169,7 +6224,10 @@ def build_muse_sparse_scratch_shapes(
         else rs_wire_dtype
     )
     if config.rs_wire_bf16:
-        scratch_shapes.append(vmem((batch_size, 32, 128), jnp.bfloat16))
+        if use_slot_rs_send:
+            scratch_shapes.append(vmem((ep // 2, rows_per_owner, 32, 128), jnp.bfloat16))
+        else:
+            scratch_shapes.append(vmem((batch_size, 32, 128), jnp.bfloat16))
     if use_pair_rs:
         num_chips_rs = ep // 2
         scratch_shapes.extend(
@@ -6420,6 +6478,7 @@ def fused_decode_sparse_from_logits(
         f"{f'_ts{config.tile_snap_rows}' if config.tile_snap_rows else ''}"
         f"{f'_sg2_{int(round(config.gmm2_stat_fp8_scale * 100))}' if config.gmm2_stat_fp8_scale > 0.0 else ''}"
         f"{f'_rsf_{int(round(config.rs_stat_fp8_scale * 100))}' if config.rs_stat_fp8_scale > 0.0 else ''}"
+        f"{f'_mxrn{-config.min_expert_rows}' if config.min_expert_rows <= -2 else (f'_mxr{config.min_expert_rows}' if config.min_expert_rows >= 2 else '')}"
         f"{f'_lmm{config.lhs_fp8_min_m}' if (config.lhs_fp8 and config.lhs_fp8_min_m > 0) else ''}"
         f"{'_dfp' if has_free_params_arg else ''}"
     )
@@ -7155,6 +7214,7 @@ def _sparse_fp8_decode_kernel(
                 r_scratch,
                 spec_slot=spec_slot,
                 fast_plan=bool(getattr(cfg, "fast_plan", 0)),
+                min_expert_rows=int(getattr(cfg, "min_expert_rows", 1)),
             )
     else:
         if is_dense:
@@ -7168,6 +7228,7 @@ def _sparse_fp8_decode_kernel(
                 r_scratch,
                 spec_slot=spec_slot,
                 fast_plan=bool(getattr(cfg, "fast_plan", False)),
+                min_expert_rows=int(getattr(cfg, "min_expert_rows", 1)),
             )
 
     exec_eid_smem = (
@@ -7268,7 +7329,10 @@ def _sparse_fp8_decode_kernel(
                     pl.ds(r0, x_chunk), pl.ds(h_idx * 2048, 2048)
                 ].reshape(x_chunk, 16, 128)
         pack_active_tokens_smem(
-            batch_size, r_scratch, has_replicas=has_replicas
+            batch_size,
+            r_scratch,
+            has_replicas=has_replicas,
+            min_expert_rows=int(getattr(cfg, "min_expert_rows", 1)),
         )
     else:
         zero_rc = min(batch_size, 8)
@@ -7302,7 +7366,10 @@ def _sparse_fp8_decode_kernel(
         lax.fori_loop(0, batch_size // x_rc, _reshape_x_chunk, jnp.int32(0))
 
         pack_active_tokens_smem(
-            batch_size, r_scratch, has_replicas=has_replicas
+            batch_size,
+            r_scratch,
+            has_replicas=has_replicas,
+            min_expert_rows=int(getattr(cfg, "min_expert_rows", 1)),
         )
 
     # --- FP8 Compute Strip Helpers ---

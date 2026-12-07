@@ -2591,17 +2591,23 @@ def build_default_exec_plan_smem(
     num_experts: int = 256,
     spec_slot: jax.Array | None = None,
     fast_plan: bool = False,
+    min_expert_rows: int | jax.Array = 1,
 ) -> jax.Array:
     """Build compact active-expert plan in SMEM in ONLY ``e_per_owner`` (32) steps!"""
     del num_experts
     first = my_owner * e_per_owner
+    min_exp_r = (
+        max(1, min_expert_rows)
+        if isinstance(min_expert_rows, int)
+        else jnp.maximum(jnp.int32(1), jnp.asarray(min_expert_rows, jnp.int32))
+    )
     if fast_plan and e_per_owner <= 64:
         if spec_slot is not None:
             use_sp = (spec_slot >= 0) & (spec_slot < e_per_owner)
             safe_sp = jnp.where(use_sp, spec_slot, jnp.int32(0))
             g_sp = first + safe_sp
             cnt_sp = scratch.counts_smem[0, g_sp]
-            act_sp = use_sp & (cnt_sp > 0)
+            act_sp = use_sp & (cnt_sp >= min_exp_r)
             scratch.exec_expert_id[0] = g_sp
             scratch.exec_weight_src[0] = jnp.int32(0)
             scratch.exec_weight_slot[0] = safe_sp
@@ -2619,7 +2625,7 @@ def build_default_exec_plan_smem(
             is_sp = use_sp & (jnp.int32(le) == safe_sp)
             g_e = first + jnp.int32(le)
             cnt = scratch.counts_smem[0, g_e]
-            active = (~is_sp) & (cnt > 0)
+            active = (~is_sp) & (cnt >= min_exp_r)
             scratch.cand_exec_idx[le] = jnp.where(
                 is_sp,
                 jnp.where(act_sp, jnp.int32(0), jnp.int32(-1)),
@@ -2641,7 +2647,7 @@ def build_default_exec_plan_smem(
         safe_sp = jnp.where(use_sp, spec_slot, jnp.int32(0))
         g_sp = first + safe_sp
         cnt_sp = scratch.counts_smem[0, g_sp]
-        act_sp = use_sp & (cnt_sp > 0)
+        act_sp = use_sp & (cnt_sp >= min_exp_r)
 
         @pl.when(use_sp)
         def _init_sp_idx():
@@ -2668,7 +2674,7 @@ def build_default_exec_plan_smem(
         is_sp = use_sp & (le == safe_sp)
         g_e = first + le
         cnt = scratch.counts_smem[0, g_e]
-        active = (~is_sp) & (cnt > 0)
+        active = (~is_sp) & (cnt >= min_exp_r)
         if spec_slot is not None:
 
             @pl.when(~is_sp)
@@ -2709,17 +2715,23 @@ def build_exec_plan_from_masks_smem(
     num_experts: int = 256,
     spec_slot: jax.Array | None = None,
     fast_plan: bool = False,
+    min_expert_rows: int | jax.Array = 1,
 ) -> jax.Array:
     """Build unified active-expert plan in ONLY ``e_per_owner + R`` (<= 36) steps!"""
     del num_experts
     first = my_owner * e_per_owner
+    min_exp_r = (
+        max(1, min_expert_rows)
+        if isinstance(min_expert_rows, int)
+        else jnp.maximum(jnp.int32(1), jnp.asarray(min_expert_rows, jnp.int32))
+    )
     if fast_plan and e_per_owner <= 64 and num_replicas <= 16:
         if spec_slot is not None:
             use_sp = (spec_slot >= 0) & (spec_slot < e_per_owner)
             safe_sp = jnp.where(use_sp, spec_slot, jnp.int32(0))
             g_sp = first + safe_sp
             cnt_sp = scratch.counts_smem[0, g_sp]
-            keep_sp = use_sp & (cnt_sp > 0) & (local_suppress_smem[safe_sp] == 0)
+            keep_sp = use_sp & (cnt_sp >= min_exp_r) & (local_suppress_smem[safe_sp] == 0)
             scratch.exec_expert_id[0] = g_sp
             scratch.exec_weight_src[0] = jnp.int32(0)
             scratch.exec_weight_slot[0] = safe_sp
@@ -2737,7 +2749,7 @@ def build_exec_plan_from_masks_smem(
             is_sp = use_sp & (jnp.int32(le) == safe_sp)
             g_e = first + jnp.int32(le)
             cnt = scratch.counts_smem[0, g_e]
-            keep = (~is_sp) & (cnt > 0) & (local_suppress_smem[le] == 0)
+            keep = (~is_sp) & (cnt >= min_exp_r) & (local_suppress_smem[le] == 0)
             scratch.cand_exec_idx[le] = jnp.where(
                 is_sp,
                 jnp.where(keep_sp, jnp.int32(0), jnp.int32(-1)),
@@ -2755,7 +2767,7 @@ def build_exec_plan_from_masks_smem(
             has_rep = g_e >= 0
             safe_e = jnp.where(has_rep, g_e, jnp.int32(0))
             cnt = jnp.where(has_rep, scratch.counts_smem[0, safe_e], jnp.int32(0))
-            active = has_rep & (cnt > 0)
+            active = has_rep & (cnt >= min_exp_r)
             scratch.cand_exec_idx[e_per_owner + slot] = jnp.where(
                 active, k, jnp.int32(-1)
             )
@@ -2775,7 +2787,7 @@ def build_exec_plan_from_masks_smem(
         safe_sp = jnp.where(use_sp, spec_slot, jnp.int32(0))
         g_sp = first + safe_sp
         cnt_sp = scratch.counts_smem[0, g_sp]
-        keep_sp = use_sp & (cnt_sp > 0) & (local_suppress_smem[safe_sp] == 0)
+        keep_sp = use_sp & (cnt_sp >= min_exp_r) & (local_suppress_smem[safe_sp] == 0)
 
         @pl.when(use_sp)
         def _init_sp_mask_idx():
@@ -2802,7 +2814,7 @@ def build_exec_plan_from_masks_smem(
         is_sp = use_sp & (le == safe_sp)
         g_e = first + le
         cnt = scratch.counts_smem[0, g_e]
-        keep = (~is_sp) & (cnt > 0) & (local_suppress_smem[le] == 0)
+        keep = (~is_sp) & (cnt >= min_exp_r) & (local_suppress_smem[le] == 0)
         if spec_slot is not None:
 
             @pl.when(~is_sp)
@@ -2835,7 +2847,7 @@ def build_exec_plan_from_masks_smem(
         has_rep = g_e >= 0
         safe_e = jnp.where(has_rep, g_e, jnp.int32(0))
         cnt = jnp.where(has_rep, scratch.counts_smem[0, safe_e], jnp.int32(0))
-        active = jnp.logical_and(has_rep, cnt > 0)
+        active = jnp.logical_and(has_rep, cnt >= min_exp_r)
         scratch.cand_exec_idx[e_per_owner + slot] = jnp.where(
             active, k, jnp.int32(-1)
         )
@@ -3051,13 +3063,15 @@ def pack_active_tokens_smem(
     *,
     has_replicas: bool = False,
     fast_gs: bool = False,
+    min_expert_rows: int = 1,
 ) -> None:
     """Scatter ONLY VPU-compacted local-candidate hits into per-expert SMEM buckets.
 
-    When ``has_replicas=False``, every compacted local hit has ``k >= 0``
-    unconditionally, executing ~B branch-free iterations total (~0.4 us at B=256).
+    When ``has_replicas=False`` and ``min_expert_rows <= 1``, every compacted local hit
+    has ``k >= 0`` unconditionally, executing ~B branch-free iterations total.
     """
-    use_branchless_rep = has_replicas and fast_gs
+    may_drop = has_replicas or (abs(int(min_expert_rows)) > 1)
+    use_branchless_rep = may_drop and fast_gs
     if use_branchless_rep:
         trash_k = jnp.int32(int(scratch.exec_write_ptr.shape[0]) - 1)
         trash_pos = jnp.int32(int(scratch.packed_tok_ids.shape[0]) - 1)
@@ -3073,7 +3087,7 @@ def pack_active_tokens_smem(
             scratch.exec_write_ptr[safe_k] = jnp.where(
                 valid_k, pos + jnp.int32(1), trash_pos
             )
-        elif has_replicas:
+        elif may_drop:
 
             @pl.when(k_val >= 0)
             def _store():

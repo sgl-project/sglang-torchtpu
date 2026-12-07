@@ -571,6 +571,11 @@ class TpuEnvs:
     # Muse Wave-8 HBM-wall breaker: dynamic Top-K routing (<0.5 = min normalized prob floor p_min,
     # e.g. 0.02; 0.5..1.0 = cumulative top-8 mass cap, e.g. 0.92; 0.0 = off).
     SGLANG_TPU_MUSE_DECODE_MIN_P_TOPK = EnvFloat(0.0)
+    # Opt-in whole-expert cold-burst skipping at large decode batches (B >= 256):
+    # >= 2 skips experts with cnt < min_expert_rows across all layers;
+    # <= -2 skips experts with cnt < abs(min_expert_rows) only on layers where free_params[0] > 0;
+    # 1 (or 0, -1) = off / 0-ULP.
+    SGLANG_TPU_MUSE_DECODE_MIN_EXPERT_ROWS = EnvInt(1)
     # Muse Wave-8 HBM-wall breaker: batch-coupled "free-an-expert" tail pruning ("rows[:max_w[:min_slot]]",
     # e.g. "2:0.06:5" drops trailing hits only when doing so frees all rows of that expert; "" = off).
     SGLANG_TPU_MUSE_DECODE_FREE_EXPERT_ROWS = EnvStr("")
