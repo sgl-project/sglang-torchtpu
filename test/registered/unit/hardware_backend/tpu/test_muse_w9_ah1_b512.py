@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Wave-9 AH-1 (`SGLANG_TPU_MUSE_DECODE_B512`) gating and TP=16 B=512 TPU7x AOT tests."""
+"""Wave-9 AH-1 / AN-3 (`SGLANG_TPU_MUSE_DECODE_B512`) gating and TP=8 / TP=16 B=512 TPU7x AOT tests."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ import pytest
 
 
 def test_ah1_decode_b512_env_gating_and_tp8_guards():
-    """Verify SGLANG_TPU_MUSE_DECODE_B512 is default-OFF and strictly scoped to TP=16."""
+    """Verify SGLANG_TPU_MUSE_DECODE_B512 is default-OFF and unlocks TP in (8, 16) superkernels."""
     import jax
     import jax.numpy as jnp
     import torch
@@ -41,8 +41,14 @@ def test_ah1_decode_b512_env_gating_and_tp8_guards():
         16, allow_b384=True, allow_b512=False, superkernel=False, include_tp16_b128=True
     ) == (128, 256, 384)
     assert _chip_sharded_decode_batches(
-        8, allow_b384=True, allow_b512=True, has_small_tp8_b32=True, superkernel=True
+        8, allow_b384=True, allow_b512=False, has_small_tp8_b32=True, superkernel=True
     ) == (32, 64, 128, 256, 384)
+    assert _chip_sharded_decode_batches(
+        8, allow_b384=True, allow_b512=True, has_small_tp8_b32=True, superkernel=True
+    ) == (32, 64, 128, 256, 384, 512)
+    assert _chip_sharded_decode_batches(
+        8, allow_b384=True, allow_b512=True, has_small_tp8_b32=False, superkernel=True
+    ) == (64, 128, 256, 384, 512)
 
     fb = SimpleNamespace(forward_mode=SimpleNamespace(is_decode=lambda: True, is_target_verify=lambda: False))
     be_ok = SimpleNamespace(can_forward_decode_prepared=lambda _a, _fb: True)
@@ -57,25 +63,26 @@ def test_ah1_decode_b512_env_gating_and_tp8_guards():
         assert _decode_bridge_max_tokens() == 512
         assert _effective_decode_qkv_max_tokens() == 512
         assert 512 in fdo.supported_fuse_all_batches(16)
-        assert 512 not in fdo.supported_fuse_all_batches(8)
+        assert 512 in fdo.supported_fuse_all_batches(8)
         assert _chip_sharded_decode_batches(16, allow_b384=True, allow_b512=True) == (64, 128, 256, 384, 512)
         assert _can_use_bridge_qkv_epi(512, attn_tp16, None, fb) is True
-        assert _can_use_bridge_qkv_epi(512, attn_tp8, None, fb) is False
+        assert _can_use_bridge_qkv_epi(512, attn_tp8, None, fb) is True
         assert can_use_muse_decode_qkv_epilogue(
             torch.empty((512, 640), dtype=torch.bfloat16), None, attn_tp16, fb
         ) is True
         assert can_use_muse_decode_qkv_epilogue(
             torch.empty((512, 1280), dtype=torch.bfloat16), None, attn_tp8, fb
-        ) is False
+        ) is True
 
         with mock.patch.object(dtp, "_lm_head_supports_b512", return_value=True):
             assert dtp._max_fused_decode_rows(16) == 512
-            assert dtp._max_fused_decode_rows(8) == 256
+            assert dtp._max_fused_decode_rows(8) == 512
             assert dtp._lm_head_pad_bucket(400, 512) == 512
         with mock.patch.object(dtp, "_lm_head_supports_b512", return_value=False):
             assert dtp._max_fused_decode_rows(16) == 256
+            assert dtp._max_fused_decode_rows(8) == 256
         with (
-            mock.patch.dict(os.environ, {"SGLANG_TPU_MUSE_DECODE_B384": "1"}),
+            mock.patch.dict(os.environ, {"SGLANG_TPU_MUSE_DECODE_B512": "0", "SGLANG_TPU_MUSE_DECODE_B384": "1"}),
             mock.patch.object(dtp, "_lm_head_supports_b512", return_value=True),
         ):
             assert dtp._max_fused_decode_rows(8) == 384
@@ -98,7 +105,8 @@ def test_ah1_decode_b512_env_gating_and_tp8_guards():
         512, 512, (1, 4, 128), jnp.float8_e4m3fn, kv_pack_dense2=True, kv_pack_bd4=False
     ) is False
 
-    # Safety guards: replicated L0 fallback (68.03M OOM) & TP=8 tok_sharded stay capped <= 384.
+    # Safety guards: replicated L0 fallback (68.03M OOM) & unsupported tok_sharded shapes raise ValueError;
+    # bridges-w73 unlocked world_size=8 rows=512 on decode_vocab_embed_tok_sharded_jax.
     with pytest.raises(ValueError, match="decode_vocab_embed_norm"):
         bw8.decode_vocab_embed_norm_jax(
             jax.ShapeDtypeStruct((512,), jnp.int32),
@@ -110,7 +118,7 @@ def test_ah1_decode_b512_env_gating_and_tp8_guards():
             jax.ShapeDtypeStruct((512,), jnp.int32),
             jax.ShapeDtypeStruct((16384, 8192), jnp.bfloat16),
             jax.ShapeDtypeStruct((8192,), jnp.float32),
-            world_size=8,
+            world_size=16,
         )
 
 
@@ -498,3 +506,352 @@ def test_ah1_b512_non_chip_and_extend_guards_below_384():
             for n_tok in (400, 512):
                 with pytest.raises(RuntimeError, match="HIT_EMBED_TOKENS"):
                     tm.forward(torch.zeros((n_tok,), dtype=torch.int32), torch.zeros((n_tok,), dtype=torch.int32), fb_dec)
+
+
+def test_an3_tp8_b512_dispatch_and_tpu7x_aot():
+    """Verify AN-3 TP=8 B=512 dispatch (L0, K=N, K=2 fnorm, MoE guard, LM head) + tpu7x:2x2x1 AOT."""
+    import os
+    from types import SimpleNamespace
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    import torch
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, PartitionSpec as P
+
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.kernels import fp8_lm_head_fused as lmf
+    from sglang_tpu.models import muse_spark as ms_mod
+    from sglang_tpu.muse_megakernel.decode import (
+        b1_moe_b2_k2_kernel as mkk2,
+        b1_moe_b2_kn_kernel as mkkn,
+        b1_moe_ops,
+        embed_l0_rpad_kernel as l0k,
+    )
+
+    fb_dec = SimpleNamespace(forward_mode=SimpleNamespace(is_decode=lambda: True, is_target_verify=lambda: False))
+
+    # 1. MuseSparkTextModel._maybe_forward_embed_l0_rpad / _maybe_forward_step_c_kn / _maybe_forward_step_c_k2 at TP=8 B=512.
+    def _mk_sa(lid):
+        w_qkv = torch.zeros((8192, 1280), dtype=torch.int8)
+        w_gate = torch.zeros((8192, 1024), dtype=torch.int8)
+        s_qkv = torch.ones((1280,), dtype=torch.float32)
+        s_gate = torch.ones((1024,), dtype=torch.float32)
+        return SimpleNamespace(
+            o_proj=SimpleNamespace(tp_size=8),
+            _w9_wo_tp2_w8k=torch.ones((1, 2), dtype=torch.int8),
+            _o_proj_w8k=torch.zeros((1, 2), dtype=torch.int8),
+            _w7_wqkv_w8k=w_qkv,
+            _w7_wgate_w8k=w_gate,
+            _w7_sqkv=s_qkv,
+            _w7_sgate=s_gate,
+            _buffers={"_w7_wqkv_w8k": w_qkv, "_w7_wgate_w8k": w_gate, "_w7_sqkv": s_qkv, "_w7_sgate": s_gate},
+            rotary_emb=None,
+            decode_attn_gate_fuse=True,
+            decode_qkv_epilogue=True,
+            norm_eps=1e-5,
+            query_scale=1.0,
+            attn=SimpleNamespace(layer_id=lid, sliding_window_size=None, scaling=1.0, k_scale_float=1.0, v_scale_float=1.0),
+        )
+
+    def _mk_lyr(lid):
+        lyr = object.__new__(ms_mod.MuseSparkDecoderLayer)
+        lyr.__dict__["_w9_b1_moe_b2_superkernel"] = True
+        lyr.__dict__["_w8_bridge_qkv_epi"] = True
+        lyr._buffers = {"_w9_step_c_vecs_f32_chip": torch.zeros((2, 128))}
+        lyr.input_layernorm = SimpleNamespace(eps=1e-5, scale_input=False, gain=lambda: torch.ones((8192,), dtype=torch.float32))
+        lyr.self_attn = _mk_sa(lid)
+        lyr._can_run_b1_moe_superkernel = lambda *_a, **_kw: True
+        lyr.mlp = SimpleNamespace(
+            _fused_decode_rank=torch.zeros((1,), dtype=torch.int32),
+            _w7_wrouter_km=torch.zeros((8192, 256), dtype=torch.bfloat16),
+            _w8_wpre_pair_w8k=torch.zeros((8192, 4096), dtype=torch.int8),
+            _w9_wpost_pair_w8k=torch.zeros((4096, 4096), dtype=torch.int8),
+            _bias_2d=lambda: torch.zeros((1, 256), dtype=torch.float32),
+            _free_params_for_batch=lambda _b: None,
+            experts=SimpleNamespace(
+                w13_weight=torch.zeros((32, 1, 1), dtype=torch.uint8),
+                w13_weight_scale=torch.zeros((32, 1, 1), dtype=torch.bfloat16),
+                w2_weight=torch.zeros((32, 1, 1), dtype=torch.uint8),
+                w2_weight_scale=torch.zeros((32, 1, 1), dtype=torch.bfloat16),
+            ),
+            _fused_decode_num_replicas=0,
+            _fused_decode_has_spec_slot=False,
+            _fused_decode_replica_cost_mode="tiles",
+            _fused_decode_block=512,
+        )
+        lyr._resolve_step_c_rpa_context = lambda *_a, **_kw: {
+            "dense2": True, "bd4": False, "kv_layer_idx": None, "sw": None,
+            "rpa_mode_str": "tp8,w8,noadapt,hoistkv,g4k,foldcol,batch4", "page_indices": "PG", "distribution": torch.zeros((3,), dtype=torch.int32),
+            "kv_lens": "KVL", "cu_q_lens": "CQ", "cu_kv_lens": "CKV", "kv_cache": "KVC",
+        }
+        return lyr
+
+    m = object.__new__(ms_mod.MuseSparkTextModel)
+    m.norm = SimpleNamespace(eps=1e-5, scale_input=False)
+    m.start_layer, m.end_layer = 0, 2
+    m.pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=True, world_size=1)
+    m._capture_slots_by_layer = set()
+    m.__dict__["_w18_fuse_l0_rpad_ready"] = True
+    m.__dict__["_w20_step_c_k2_chip_ready"] = True
+    m.config = SimpleNamespace(rms_norm_eps=1e-5)
+    m.embed_tokens = SimpleNamespace(weight=torch.zeros((32, 8192), dtype=torch.bfloat16))
+    m.layers = [_mk_lyr(0), _mk_lyr(1)]
+    m._step_c_k2_scalar_cfg = lambda *_a, **_kw: tuple(0.0 for _ in range(16))
+
+    seen_l0, seen_k2, seen_kn = [], [], []
+
+    def _fake_l0_op(tp_arg, **kw):
+        seen_l0.append((tp_arg, kw.get("kv_pack_dense2"), kw.get("kv_pack_bd4")))
+        return lambda *_a: ("S0", "G0", "KV0")
+
+    def _fake_k2_op(tp_arg, **kw):
+        seen_k2.append((tp_arg, kw.get("allow_large_b"), kw.get("final_norm_only_b")))
+        def _call(*args):
+            seen_k2.append(("wo_sum", int(args[8].sum().item()), int(args[21].sum().item())))
+            return ("FINAL_H", "KV_A")
+        return _call
+
+    def _fake_kn_op(tp_arg, **kw):
+        seen_kn.append((tp_arg, kw.get("allow_large_b")))
+        def _call(*args):
+            seen_kn.append(("wo_stack_sum", int(args[11].sum().item())))
+            return ("SN", "GN", "KVN")
+        return _call
+
+    m.__dict__["_w75_step_c_kn_ready"] = True
+    m.__dict__["_w75_step_c_kn_state"] = {
+        "tp": 8,
+        "start_layer": 0,
+        "k_layers": 1,
+        "rank": torch.zeros((1,), dtype=torch.int32),
+        "layer_meta_i32": torch.zeros((1, 4), dtype=torch.int32),
+        "expected_meta_rows": ((1, 1, 1, 0),),
+        "wo_stack": torch.zeros((1, 1, 2), dtype=torch.int8),
+        "wo_tp2_stack": torch.ones((1, 1, 2), dtype=torch.int8),
+        "w_pre_stack": torch.zeros((1, 1, 1)),
+        "w_rtr_stack": torch.zeros((1, 1, 1)),
+        "w1_stack": torch.zeros((1, 1, 1)),
+        "s1_stack": torch.zeros((1, 1, 1)),
+        "w2_stack": torch.zeros((1, 1, 1)),
+        "s2_stack": torch.zeros((1, 1, 1)),
+        "w_post_stack": torch.zeros((1, 1, 1)),
+        "w_qkv_stack": torch.zeros((1, 1, 1)),
+        "w_gate_stack": torch.zeros((1, 1, 1)),
+        "vecs_stack": torch.zeros((1, 2, 128)),
+        "rep_tail": (),
+        "spec_slot_stack": None,
+        "fp_stacks_by_b": None,
+        "bf16_router": True,
+        "num_replicas": 0,
+        "has_spec_slot": False,
+        "replica_cost_mode": "tiles",
+        "has_free_params": False,
+        "has_rope_any": False,
+        "swa_has_rope": False,
+        "ful_has_rope": False,
+        "sw_swa": None,
+        "rm_swa": "tp8,w8,noadapt,hoistkv,g4k,foldcol,batch4",
+        "rm_ful_opts": ("tp8,w8,noadapt,hoistkv,g4k,foldcol,batch4",),
+        "scalar_cfg": tuple(0.0 for _ in range(16)),
+        "k_scale": 1.0,
+        "v_scale": 1.0,
+    }
+
+    fake_be = SimpleNamespace(
+        token_to_kv_pool=SimpleNamespace(kv_layer_bundle=torch.zeros((1, 1)), start_layer=0),
+        forward_metadata=SimpleNamespace(decode_query_size=1, cu_q_lens="CQ", cu_kv_lens="CKV", distribution=torch.zeros((3,))),
+        _decode_prepared_gated_op=object(),
+        _kv_pack_dense2=True,
+        _kv_pack_bd4=False,
+        can_forward_decode_prepared=lambda *_a: True,
+        _kv_lens=lambda _fb: torch.zeros((512,), dtype=torch.int32),
+        _layer_page_indices=lambda *_a, **_kw: torch.zeros((512 * 8,), dtype=torch.int32),
+        _layer_distribution=lambda **_kw: torch.zeros((3,), dtype=torch.int32),
+    )
+
+    with (
+        mock.patch.dict(
+            os.environ,
+            {
+                "SGLANG_TPU_MUSE_DECODE_B512": "1",
+                "SGLANG_TPU_MUSE_DECODE_B384": "1",
+                "SGLANG_TPU_RPA_V3_DECODE_FAST": "tp8,w8,noadapt,hoistkv,g4k,foldcol,batch4",
+            },
+        ),
+        mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_DECODE_FUSE_L0, "get", return_value=True),
+        mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_DECODE_STEP_C_K2, "get", return_value=True),
+        mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_DECODE_STEP_C_KN, "get", return_value=True),
+        mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_DECODE_STEP_C_SUPERKERNEL, "get", return_value=True),
+        mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_DECODE_FUSE_L61, "get", return_value=True),
+        mock.patch.object(ms_mod, "has_kn_weight", side_effect=lambda o, k: hasattr(o, k)),
+        mock.patch.object(ms_mod, "resolve_kn_weight", side_effect=lambda o, k: getattr(o, k)),
+        mock.patch.object(ms_mod, "_can_use_bridge_qkv_epi", return_value=True),
+        mock.patch.object(ms_mod.MuseSparkDecoderLayer, "_enqueue_or_write_step_c_kv"),
+        mock.patch("sglang_tpu.decode_qkv_epilogue_tpu._resolve_decode_attn_backend", return_value=fake_be),
+        mock.patch(
+            "sglang_tpu.attention_pallas_rpa_base._fused_kv_operands",
+            return_value=(torch.zeros((4, 256, 1, 4, 128), dtype=torch.float8_e4m3fn), None),
+        ),
+        mock.patch("sglang_tpu.kv_pool.TpuLayerMajorMHATokenToKVPool", type(fake_be.token_to_kv_pool)),
+        mock.patch.object(b1_moe_ops, "get_embed_l0_rpad_chip_sharded_op", side_effect=_fake_l0_op),
+        mock.patch.object(b1_moe_ops, "get_b1_moe_b2_rpad_k2_chip_sharded_op", side_effect=_fake_k2_op),
+        mock.patch.object(b1_moe_ops, "get_b1_moe_b2_rpad_kn_chip_sharded_op", side_effect=_fake_kn_op),
+    ):
+        assert m._maybe_forward_embed_l0_rpad(
+            input_ids=torch.zeros((512,), dtype=torch.int32),
+            positions=torch.zeros((512,), dtype=torch.int32),
+            forward_batch=fb_dec, cos_sin_step=None, n_tok=512, tp=8, replicated=False, pending_step_c_kv_writes=[],
+        ) == ("S0", "G0")
+        assert m._maybe_forward_step_c_k2(
+            layer_idx=0, stream=torch.zeros((128, 8192)), carried_gated=torch.zeros((512, 1024)),
+            forward_batch=fb_dec, cos_sin_step=None, n_tok=512, replicated=False, pending_step_c_kv_writes=[],
+        ) == ("FINAL_H", None)
+        assert m._maybe_forward_step_c_kn(
+            layer_idx=0, stream=torch.zeros((128, 8192)), carried_gated=torch.zeros((512, 1024)),
+            forward_batch=fb_dec, cos_sin_step=None, n_tok=512, pending_step_c_kv_writes=[],
+        ) == ("SN", "GN", 1)
+
+    assert seen_l0 == [(8, True, False)]
+    assert seen_k2 == [(8, True, True), ("wo_sum", 2, 2)]
+    assert seen_kn == [(8, True), ("wo_stack_sum", 2)]
+
+    # 2. MuseSparkMoE.forward non-superkernel fallback at TP=8 B=512 avoids fused_decode_sparse ValueError.
+    moe = object.__new__(ms_mod.MuseSparkMoE)
+    torch.nn.Module.__init__(moe)
+    moe.__dict__.update(
+        tp_size=8, moe_tp_size=1, oneshot_gather=False, _manual_post_gather=False, _decode_fused_router=False,
+        _fused_decode_mode="sparse", _fused_decode_batches=(32, 64, 128, 256, 384, 512),
+        _fused_decode_sharded_op=object(), _fused_decode_op=lambda *_a: (_ for _ in ()).throw(AssertionError("NO_STANDALONE_512")),
+        _eplb_num_replicas=0, _decode_allow_prefill_eplb=False, router_multiplier=1.0,
+    )
+    assert moe.can_return_sharded_moe_out(512, decode=True) is False
+    moe.gate = lambda x: (torch.zeros((x.shape[0], 4)), None)
+    moe.pre_expert_proj = lambda x: (x, None)
+    moe.pre_expert_proj.weight = torch.empty((1, 1))
+    moe.pre_expert_norm = lambda x: x
+    moe._route_scaled_logits = lambda _lg, **_kw: SimpleNamespace(topk_weights=torch.ones((512, 1)), topk_ids=torch.zeros((512, 1), dtype=torch.int32))
+    moe.experts = type("_Ex", (), {"handles_moe_reduction": True, "__call__": staticmethod(lambda _x, _tk: torch.zeros((512, 8192)))})()
+    moe.post_expert_proj = lambda x: (x, None)
+    moe.post_expert_proj.weight = torch.empty((1, 1))
+    moe._combine_slots = lambda x, _w: x
+    out_moe = moe.forward(torch.zeros((512, 8192), dtype=torch.bfloat16), torch.zeros((512, 8192), dtype=torch.float32), decode=True)
+    assert out_moe.shape == (512, 8192)
+
+    # 3. TPU7x (tpu7x:2x2x1) AOT compile across TP=8 B=512 L0, K=N, K=2 fnorm, and FP8 LM head.
+    devs = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
+    mesh8 = Mesh(np.array(sorted(devs, key=lambda d: (d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    s = jax.ShapeDtypeStruct
+
+    def _compile8(fn, args):
+        tr = jax.jit(
+            jax.shard_map(
+                lambda *xs: fn(*xs) if isinstance(fn(*xs), tuple) else (fn(*xs),),
+                mesh=mesh8, in_specs=(P(),) * len(args), out_specs=P(), check_vma=False,
+            )
+        ).trace(*args)
+        comp = tr.lower(lowering_platforms=("tpu",)).compile()
+        assert comp.memory_analysis().generated_code_size_in_bytes > 0
+        return comp.memory_analysis()
+
+    tp, B, r_pair, e_loc, o_in, qkv_c, gate_c, pps, n_rep, phys = 8, 512, 128, 32, 1024, 1280, 1024, 32, 8, 256
+    v_cols = ((sum(w for _, _, w in mkk2.step_c_vecs_f32_layout(pre_cols=4096, post_cols=4096, qkv_cols=qkv_c, gate_cols=gate_c)) + 127) // 128) * 128
+    rm8 = "tp8,w8,noadapt,hoistkv,g4k,foldcol,batch4"
+    n_pg = min(B * pps + 4, 4096)
+
+    _compile8(
+        lambda *a: l0k.embed_l0_rpad_chip_sharded_jax(
+            *a[:13], cos_sin_step=a[13], world_size=tp, rpa_mode_str=rm8, kv_pack_dense2=True, kv_pack_bd4=False, skip_kv_write=True, allow_large_b=True
+        )[:2],
+        (
+            s((B,), jnp.int32), s((16384, 8192), jnp.bfloat16), s((8192,), jnp.float32),
+            s((8192, qkv_c), jnp.float8_e4m3fn), s((1, qkv_c), jnp.float32),
+            s((8192, gate_c), jnp.float8_e4m3fn), s((1, gate_c), jnp.float32),
+            s((n_pg, phys, 1, 4, 128), jnp.float8_e4m3fn),
+            s((B,), jnp.int32), s((B * pps,), jnp.int32), s((B + 1,), jnp.int32), s((B + 1,), jnp.int32), s((3,), jnp.int32),
+            s((B, 2, 128), jnp.float32),
+        ),
+    )
+
+    env8 = {
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_FAST": "1",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_GS": "1",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_STATIC_HOLDER_MASK": "1",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_RB16": "1",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_PAIR_RS": "1",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_RETURN_SHARDED": "1",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_SPARSE_BRIDGE64": "1",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_UNROLL_STRIPS": "0",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "1",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_M": "32",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MODE": "statx",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_GMM2_STAT_FP8_SCALE": "4.0",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "1",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_STRIP_MODE": "adaptive",
+        "SGLANG_TPU_KV_PACK_BD4": "0",
+        "SGLANG_TPU_KV_PACK_DENSE2": "1",
+    }
+    K, k_swa, k_ful = 60, 45, 15
+    with mock.patch.dict(os.environ, env8):
+        _compile8(
+            lambda *a: mkkn.b1_moe_b2_rpad_kn_chip_sharded_jax(
+                *a[:24], cos_sin_step=a[24], free_params_stack=a[25],
+                rep_w1_stack=a[26], rep_s1_stack=a[27], rep_w2_stack=a[28], rep_s2_stack=a[29],
+                replica_meta_stack=a[30], world_size=tp, swa_has_rope=True, ful_has_rope=False,
+                rpa_mode_str_swa=rm8, rpa_mode_str_ful=rm8, kv_pack_dense2=True, kv_pack_bd4=False, allow_large_b=True,
+            )[:2],
+            (
+                s((1,), jnp.int32), s((r_pair, 8192), jnp.float32), s((B, o_in), jnp.bfloat16), s((K, 4), jnp.int32),
+                s((B,), jnp.int32), s((B * pps,), jnp.int32), s((B * pps,), jnp.int32),
+                s((B + 1,), jnp.int32), s((B + 1,), jnp.int32), s((3,), jnp.int32), s((3,), jnp.int32),
+                s((K, 8192, 4096), jnp.float8_e4m3fn), s((K, 8192, 4096), jnp.float8_e4m3fn), s((K, 8192, 256), jnp.bfloat16),
+                s((K, e_loc, 512, 8192), jnp.uint32), s((K, e_loc, 16, 8192), jnp.bfloat16),
+                s((K, e_loc, 512, 4096), jnp.uint32), s((K, e_loc, 16, 4096), jnp.bfloat16),
+                s((K, 4096, 4096), jnp.float8_e4m3fn), s((K, 8192, qkv_c), jnp.float8_e4m3fn), s((K, 8192, gate_c), jnp.float8_e4m3fn),
+                s((K, 2, v_cols), jnp.float32), s((k_swa, n_pg, phys, 1, 4, 128), jnp.float8_e4m3fn), s((k_ful, n_pg, phys, 1, 4, 128), jnp.float8_e4m3fn),
+                s((B, 2, 128), jnp.float32), s((K, 4), jnp.float32),
+                s((K, n_rep, 512, 8192), jnp.uint32), s((K, n_rep, 16, 8192), jnp.bfloat16),
+                s((K, n_rep, 512, 4096), jnp.uint32), s((K, n_rep, 16, 4096), jnp.bfloat16),
+                s((K, n_rep, 4), jnp.int32),
+            ),
+        )
+        _compile8(
+            lambda *a: mkk2.b1_moe_b2_rpad_k2_chip_sharded_jax(
+                *a[:34], cos_sin_step=a[34], page_indices_b=a[35], distribution_b=a[36],
+                rep_w1_a=a[37], rep_s1_a=a[38], rep_w2_a=a[39], rep_s2_a=a[40], replica_meta_a=a[41],
+                rep_w1_b=a[42], rep_s1_b=a[43], rep_w2_b=a[44], rep_s2_b=a[45], replica_meta_b=a[46],
+                free_params_a=a[47], free_params_b=a[48], world_size=tp,
+                has_rope_a=True, has_rope_b=False, rpa_sliding_window_a=2047, rpa_sliding_window_b=None,
+                rpa_mode_str_a=rm8, rpa_mode_str_b=rm8, kv_pack_dense2=True, kv_pack_bd4=False,
+                allow_large_b=True, final_norm_only_b=True,
+            )[:2],
+            (
+                s((1,), jnp.int32), s((r_pair, 8192), jnp.float32), s((B, o_in), jnp.bfloat16),
+                s((B,), jnp.int32), s((B * pps,), jnp.int32), s((B + 1,), jnp.int32), s((B + 1,), jnp.int32), s((3,), jnp.int32),
+                s((8192, 4096), jnp.float8_e4m3fn), s((8192, 4096), jnp.float8_e4m3fn), s((8192, 256), jnp.bfloat16), s((1, 256), jnp.float32),
+                s((e_loc, 512, 8192), jnp.uint32), s((e_loc, 16, 8192), jnp.bfloat16),
+                s((e_loc, 512, 4096), jnp.uint32), s((e_loc, 16, 4096), jnp.bfloat16),
+                s((4096, 4096), jnp.float8_e4m3fn), s((8192, qkv_c), jnp.float8_e4m3fn), s((8192, gate_c), jnp.float8_e4m3fn),
+                s((v_cols,), jnp.float32), s((n_pg, phys, 1, 4, 128), jnp.float8_e4m3fn),
+                s((8192, 4096), jnp.float8_e4m3fn), s((8192, 4096), jnp.float8_e4m3fn), s((8192, 256), jnp.bfloat16), s((1, 256), jnp.float32),
+                s((e_loc, 512, 8192), jnp.uint32), s((e_loc, 16, 8192), jnp.bfloat16),
+                s((e_loc, 512, 4096), jnp.uint32), s((e_loc, 16, 4096), jnp.bfloat16),
+                s((4096, 4096), jnp.float8_e4m3fn), s((8192, qkv_c), jnp.float8_e4m3fn), s((8192, gate_c), jnp.float8_e4m3fn),
+                s((v_cols,), jnp.float32), s((n_pg, phys, 1, 4, 128), jnp.float8_e4m3fn),
+                s((B, 2, 128), jnp.float32), s((B * pps,), jnp.int32), s((3,), jnp.int32),
+                s((n_rep, 512, 8192), jnp.uint32), s((n_rep, 16, 8192), jnp.bfloat16),
+                s((n_rep, 512, 4096), jnp.uint32), s((n_rep, 16, 4096), jnp.bfloat16), s((4, n_rep), jnp.int32),
+                s((n_rep, 512, 8192), jnp.uint32), s((n_rep, 16, 8192), jnp.bfloat16),
+                s((n_rep, 512, 4096), jnp.uint32), s((n_rep, 16, 4096), jnp.bfloat16), s((4, n_rep), jnp.int32),
+                s((4,), jnp.float32), s((4,), jnp.float32),
+            ),
+        )
+    _compile8(
+        lambda x, w, sc, t, rs: lmf.fp8_lm_head_gumbel_max_jax(
+            x, w, sc, t, rs, world_size=tp, local_width=16384, org_vocab_size=131072, global_vocab_size=131072, org_vocab_padded_count=131072
+        ),
+        (s((B, 8192), jnp.bfloat16), s((8192, 16384), jnp.float8_e4m3fn), s((16384,), jnp.float32), s((B, 1), jnp.float32), s((1, 128), jnp.float32)),
+    )

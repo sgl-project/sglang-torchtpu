@@ -293,7 +293,7 @@ def can_use_muse_decode_qkv_epilogue(
         return False
     if max_tokens is None:
         max_tokens = _effective_decode_qkv_max_tokens()
-        if qkv.ndim == 2 and qkv.shape[1] != 640:
+        if qkv.ndim == 2 and qkv.shape[1] not in (640, 1280):
             max_tokens = min(max_tokens, 384)
     verify_ok = (
         forward_batch.forward_mode.is_target_verify()

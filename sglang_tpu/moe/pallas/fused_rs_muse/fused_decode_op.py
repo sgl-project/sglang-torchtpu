@@ -29,12 +29,12 @@ SUPPORTED_REPLICA_COST_MODES = ("active", "tiles", "weighted")
 
 
 def supported_fuse_all_batches(ep: int | None = None) -> tuple[int, ...]:
-    """Return active Muse fuse-all decode batch buckets (adds 8 under DECODE_B8, 384 under B384, 512 for EP=16 under B512)."""
+    """Return active Muse fuse-all decode batch buckets (adds 8 under DECODE_B8, 384 under B384, 512 for EP in (8, 16) under B512)."""
     from sglang_tpu.envs import envs as tpu_envs
 
     b512_env = getattr(tpu_envs, "SGLANG_TPU_MUSE_DECODE_B512", None)
     b384_env = getattr(tpu_envs, "SGLANG_TPU_MUSE_DECODE_B384", None)
-    if ep == 16 and b512_env is not None and b512_env.get():
+    if ep in (8, 16) and b512_env is not None and b512_env.get():
         batches = SUPPORTED_FUSE_ALL_BATCHES_B512
     elif b384_env is not None and b384_env.get():
         batches = SUPPORTED_FUSE_ALL_BATCHES_B384
