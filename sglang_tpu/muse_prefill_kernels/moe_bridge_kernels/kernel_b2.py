@@ -1752,6 +1752,7 @@ def pallas_fused_b1_b2_wpool_quant(
     static_wpool_fp8_scale: float | None = None,
     b2_wpool_vecs_prescaled: bool = False,
     emit_nvfp4_static_scale: float = 0.0,
+    stream_bf16: bool = False,
 ) -> tuple[jax.Array, ...]:
     """Single-launch fused Kernel B1 + VMEM-cached 32 MiB wpool_fp8 B2 + packed-bf16-scale quant.
 
@@ -1777,6 +1778,21 @@ def pallas_fused_b1_b2_wpool_quant(
         tag_half = f"_h{half_idx}" if half_idx is not None else "_full"
     assert h_dim == w_k == 8192 and he_dim == 4096
     assert out_rows % LANE == 0 and num_experts % 8 == 0
+    stream_bf16_out = bool(stream_bf16)
+    stream_in_dtype = jnp.dtype(stream_shard.dtype)
+    if stream_in_dtype not in (jnp.float32, jnp.bfloat16):
+        raise ValueError(
+            f"stream_shard must be float32 or bfloat16, got {stream_in_dtype}"
+        )
+    if stream_bf16_out and stream_in_dtype != jnp.bfloat16:
+        raise ValueError("stream_bf16=True requires stream_shard.dtype == bfloat16")
+    if not stream_bf16_out and stream_in_dtype != jnp.float32:
+        raise ValueError("stream_bf16=False requires stream_shard.dtype == float32")
+    stream_out_dtype = jnp.bfloat16 if stream_bf16_out else jnp.float32
+    if stream_mid_prev is not None and jnp.dtype(stream_mid_prev.dtype) != stream_out_dtype:
+        raise ValueError(
+            f"stream_mid_prev dtype {stream_mid_prev.dtype} must match {stream_out_dtype}"
+        )
 
     b12_fast_env = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_B1_B2_FAST", None)
     use_b12_fast = bool(b12_fast_env is not None and b12_fast_env.get())
@@ -2067,11 +2083,21 @@ def pallas_fused_b1_b2_wpool_quant(
                     if use_dbl_stream
                     else stream_buf_ref[_r0 : _r0 + row_blk, c0:c1]
                 )
+                if stream_bf16_out:
+                    cur_stream_s = cur_stream_s.astype(jnp.float32)
                 smid_s = alpha_s * cur_stream_s + beta_s * branch_s
-                if use_dbl_stream:
-                    stream_buf_ref[slot, _r0 : _r0 + row_blk, c0:c1] = smid_s
+                if stream_bf16_out:
+                    smid_bf16 = smid_s.astype(jnp.bfloat16)
+                    if use_dbl_stream:
+                        stream_buf_ref[slot, _r0 : _r0 + row_blk, c0:c1] = smid_bf16
+                    else:
+                        stream_buf_ref[_r0 : _r0 + row_blk, c0:c1] = smid_bf16
+                    smid_s = smid_bf16.astype(jnp.float32)
                 else:
-                    stream_buf_ref[_r0 : _r0 + row_blk, c0:c1] = smid_s
+                    if use_dbl_stream:
+                        stream_buf_ref[slot, _r0 : _r0 + row_blk, c0:c1] = smid_s
+                    else:
+                        stream_buf_ref[_r0 : _r0 + row_blk, c0:c1] = smid_s
                 _sq_m = _sq_m + vpu_tree_sum_128(smid_s * smid_s)
                 if use_dyn_wpool_fp8:
                     gain_s = b1_vecs_ref[2:3, c0:c1]
@@ -2137,6 +2163,8 @@ def pallas_fused_b1_b2_wpool_quant(
                     if use_dbl_stream
                     else stream_buf_ref[_r0 : _r0 + p3_rb, c0:c1]
                 )
+                if stream_bf16_out:
+                    smid_s = smid_s.astype(jnp.float32)
                 gain_s = b1_vecs_ref[2:3, c0:c1]
                 r_f32 = smid_s * _inv_m * gain_s
                 r_bf16 = r_f32.astype(jnp.bfloat16)
@@ -2682,7 +2710,7 @@ def pallas_fused_b1_b2_wpool_quant(
                     ),
                     jnp.int8 if use_nvfp4_e2m1 else jnp.float8_e4m3fn,
                 ),
-                jax.ShapeDtypeStruct((smid_rows, h_dim), jnp.float32),
+                jax.ShapeDtypeStruct((smid_rows, h_dim), stream_out_dtype),
                 jax.ShapeDtypeStruct((out_rows, LANE), jnp.int32),
                 jax.ShapeDtypeStruct((out_rows, LANE), jnp.bfloat16),
             )
@@ -2709,7 +2737,7 @@ def pallas_fused_b1_b2_wpool_quant(
                     jnp.float8_e4m3fn,
                 ),
                 jax.ShapeDtypeStruct((out_rows, LANE), jnp.float32),
-                jax.ShapeDtypeStruct((smid_rows, h_dim), jnp.float32),
+                jax.ShapeDtypeStruct((smid_rows, h_dim), stream_out_dtype),
                 jax.ShapeDtypeStruct((out_rows, LANE), jnp.int32),
                 jax.ShapeDtypeStruct((out_rows, LANE), jnp.bfloat16),
             )
@@ -2727,7 +2755,7 @@ def pallas_fused_b1_b2_wpool_quant(
     else:
         out_shape_b12 = (
             jax.ShapeDtypeStruct((out_rows, out_cols), jnp.int8),
-            jax.ShapeDtypeStruct((smid_rows, h_dim), jnp.float32),
+            jax.ShapeDtypeStruct((smid_rows, h_dim), stream_out_dtype),
             jax.ShapeDtypeStruct((out_rows, LANE), jnp.int32),
             jax.ShapeDtypeStruct((out_rows, LANE), jnp.bfloat16),
         )
@@ -2760,6 +2788,7 @@ def pallas_fused_b1_b2_wpool_quant(
         else ""
     )
     nv4_sfx = f"_nv4i8s{int(round(emit_nvfp4_s * 100))}" if use_nvfp4_e2m1 else ""
+    sbf16_sfx = "_sbf16" if stream_bf16_out else ""
     cparams_kw = dict(
         dimension_semantics=("arbitrary",),
         disable_bounds_checks=True,
@@ -2788,7 +2817,8 @@ def pallas_fused_b1_b2_wpool_quant(
             out_specs=out_specs_b12,
             scratch_shapes=[
                 pltpu.VMEM(
-                    (2, bm, h_dim) if use_dbl_stream else (bm, h_dim), jnp.float32
+                    (2, bm, h_dim) if use_dbl_stream else (bm, h_dim),
+                    stream_out_dtype,
                 ),
                 pltpu.VMEM((bm, h_dim), r_dtype),
                 pltpu.VMEM((bm, he_dim), jnp.bfloat16),
@@ -2800,7 +2830,7 @@ def pallas_fused_b1_b2_wpool_quant(
         ),
         compiler_params=pltpu.CompilerParams(**cparams_kw),
         input_output_aliases=aliases,
-        name=f"pallas_fused_b1_b2_{router_mode}_{tag_fp8}{tag_half}_bm{bm}{f256_sfx}{dbl_sfx}{tag_out}{ag_sfx}{wps_sfx}{nv4_sfx}",
+        name=f"pallas_fused_b1_b2_{router_mode}_{tag_fp8}{tag_half}_bm{bm}{f256_sfx}{dbl_sfx}{tag_out}{ag_sfx}{wps_sfx}{nv4_sfx}{sbf16_sfx}",
     )(
         attn_out_shard,
         stream_shard,
