@@ -2908,6 +2908,8 @@ def run_muse_sparse_experts_and_rs_from_vmem(
     cfg: SparseDecodeConfig,
     x_is_3d: bool = False,
     x_3d_fp8_scale: float | None = None,
+    x_3d_fp4_scale: float | None = None,
+    x_3d_fp4_gain_ref=None,
     wait_entry_barrier: bool = True,
     write_output_ref: bool = True,
     on_experts_done_fn=None,
@@ -2934,9 +2936,21 @@ def run_muse_sparse_experts_and_rs_from_vmem(
     statx_deq_scale = (
         float(x_3d_fp8_scale) if x_3d_fp8_scale is not None else (1.0 / 16.0)
     )
-    x3d_is_packed_fp8 = (x_3d_buf is not None) and (x_3d_buf.dtype == jnp.int32)
-    eff_statx_x3d = x3d_is_packed_fp8 and (lhs_fp8_mode != "perrow")
-    can_direct_fp8_gather = x3d_is_packed_fp8 and (not is_dense) and use_lhs_fp8 and (lhs_fp8_mode != "perrow")
+    fp4_act_scale = (
+        float(x_3d_fp4_scale)
+        if (x_3d_fp4_scale is not None and float(x_3d_fp4_scale) > 0.0)
+        else 1.5
+    )
+    x3d_is_int32 = (x_3d_buf is not None) and (x_3d_buf.dtype == jnp.int32)
+    x3d_is_packed_fp4 = x3d_is_int32 and (int(x_3d_buf.shape[1]) == (_H // 1024))
+    x3d_is_packed_fp8 = x3d_is_int32 and (not x3d_is_packed_fp4)
+    eff_statx_x3d = (x3d_is_packed_fp8 or x3d_is_packed_fp4) and (lhs_fp8_mode != "perrow")
+    can_direct_fp8_gather = (
+        (x3d_is_packed_fp8 or x3d_is_packed_fp4)
+        and (not is_dense)
+        and use_lhs_fp8
+        and (lhs_fp8_mode != "perrow")
+    )
     use_pair_rs = plan_res.use_pair_rs
     num_exec = plan_res.num_exec
     exec_eid_smem = plan_res.exec_eid_smem
@@ -3766,7 +3780,30 @@ def run_muse_sparse_experts_and_rs_from_vmem(
     # =========================================================================
     else:
 
+        def _fp4_gain_half(col_off: int, mult: float):
+            inv_m = jnp.float32(mult)
+            if x_3d_fp4_gain_ref is not None:
+                return (
+                    x_3d_fp4_gain_ref[0:1, pl.ds(col_off, 2048)].astype(jnp.float32) * inv_m
+                ).astype(jnp.bfloat16)
+            return jnp.bfloat16(inv_m)
+
         def _read_x3d_row(tok):
+            if x3d_is_packed_fp4:
+                row_i = x_3d_buf[pl.ds(tok, 1), :, :].reshape(4, 128)
+                row_bf = (
+                    pltpu.bitcast(row_i, jnp.float4_e2m1fn)
+                    .astype(jnp.float8_e4m3fn)
+                    .astype(jnp.bfloat16)
+                )
+                inv_fp4 = jnp.float32(1.0 / fp4_act_scale)
+                if x_3d_fp4_gain_ref is not None:
+                    g_3d = (
+                        x_3d_fp4_gain_ref[0:1, :].reshape(32, 128).astype(jnp.float32)
+                        * inv_fp4
+                    ).astype(jnp.bfloat16)
+                    return (row_bf * g_3d)[None, :, :]
+                return (row_bf * jnp.bfloat16(inv_fp4))[None, :, :]
             if not x3d_is_packed_fp8:
                 return x_3d_buf[pl.ds(tok, 1), :, :]
             v_bf = pltpu.bitcast(
@@ -3778,6 +3815,10 @@ def run_muse_sparse_experts_and_rs_from_vmem(
         def _gather_fp8_to_lhs(base_pos, cur_rows, m_rows: int):
             max_pk = int(r_scratch.packed_tok_ids.shape[0])
             safe_b = jnp.minimum(base_pos, jnp.int32(max_pk - 1))
+            if x3d_is_packed_fp4:
+                fp4_fp8_mult = 1.0 / (fp4_act_scale * statx_deq_scale)
+                g_fp8_lo = _fp4_gain_half(0, fp4_fp8_mult)
+                g_fp8_hi = _fp4_gain_half(2048, fp4_fp8_mult)
 
             def _gather_fp8_blk(r0, n_gather: int):
                 toks = [
@@ -3794,20 +3835,47 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                     [x_3d_buf[pl.ds(t, 1), :, :] for t in toks],
                     axis=0,
                 )
+                n_i32_c = 4 if x3d_is_packed_fp4 else 8
                 cat_i = (
                     jnp.concatenate(
-                        [cat_valid, jnp.zeros((32 - n_gather, 8, 128), dtype=jnp.int32)],
+                        [cat_valid, jnp.zeros((32 - n_gather, n_i32_c, 128), dtype=jnp.int32)],
                         axis=0,
                     )
                     if n_gather < 32
                     else cat_valid
                 )
-                lhs_fp8_buf[pl.ds(r0, 32), pl.ds(0, 2048)] = pltpu.bitcast(
-                    cat_i[:, 0:4, :], jnp.float8_e4m3fn
-                ).reshape(32, 2048)
-                lhs_fp8_buf[pl.ds(r0, 32), pl.ds(2048, 2048)] = pltpu.bitcast(
-                    cat_i[:, 4:8, :], jnp.float8_e4m3fn
-                ).reshape(32, 2048)
+                if x3d_is_packed_fp4:
+                    f4_lo = pltpu.bitcast(
+                        cat_i[:, 0:2, :].reshape(64, 128), jnp.float4_e2m1fn
+                    )
+                    bf_lo = (
+                        f4_lo.astype(jnp.float8_e4m3fn)
+                        .astype(jnp.bfloat16)
+                        .reshape(32, 2048)
+                        * g_fp8_lo
+                    )
+                    lhs_fp8_buf[pl.ds(r0, 32), pl.ds(0, 2048)] = jnp.clip(
+                        bf_lo, -448.0, 448.0
+                    ).astype(jnp.float8_e4m3fn)
+                    f4_hi = pltpu.bitcast(
+                        cat_i[:, 2:4, :].reshape(64, 128), jnp.float4_e2m1fn
+                    )
+                    bf_hi = (
+                        f4_hi.astype(jnp.float8_e4m3fn)
+                        .astype(jnp.bfloat16)
+                        .reshape(32, 2048)
+                        * g_fp8_hi
+                    )
+                    lhs_fp8_buf[pl.ds(r0, 32), pl.ds(2048, 2048)] = jnp.clip(
+                        bf_hi, -448.0, 448.0
+                    ).astype(jnp.float8_e4m3fn)
+                else:
+                    lhs_fp8_buf[pl.ds(r0, 32), pl.ds(0, 2048)] = pltpu.bitcast(
+                        cat_i[:, 0:4, :], jnp.float8_e4m3fn
+                    ).reshape(32, 2048)
+                    lhs_fp8_buf[pl.ds(r0, 32), pl.ds(2048, 2048)] = pltpu.bitcast(
+                        cat_i[:, 4:8, :], jnp.float8_e4m3fn
+                    ).reshape(32, 2048)
 
             if m_rows < 32:
                 _gather_fp8_blk(0, m_rows)
@@ -3824,6 +3892,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
             use_lhs_fp8
             and (not can_direct_fp8_gather)
             and (not x3d_is_packed_fp8)
+            and (not x3d_is_packed_fp4)
             and (lhs_fp8_mode == "statx")
             and cfg.fast_gs
             and cfg.norm_f32_stage
@@ -3908,7 +3977,26 @@ def run_muse_sparse_experts_and_rs_from_vmem(
 
                 def _write_direct_2d(row_dst, toks):
                     n_tok = len(toks)
-                    if x3d_is_packed_fp8:
+                    if x3d_is_packed_fp4:
+                        cat_i = jnp.concatenate([x_3d_buf[pl.ds(t, 1), :, :] for t in toks], axis=0)
+                        inv_fp4 = 1.0 / fp4_act_scale
+                        g_lo = _fp4_gain_half(0, inv_fp4)
+                        g_hi = _fp4_gain_half(2048, inv_fp4)
+                        lhs_2d_buf[pl.ds(row_dst, n_tok), pl.ds(0, 2048)] = (
+                            pltpu.bitcast(cat_i[:, 0:2, :].reshape(n_tok * 2, 128), jnp.float4_e2m1fn)
+                            .astype(jnp.float8_e4m3fn)
+                            .astype(jnp.bfloat16)
+                            .reshape(n_tok, 2048)
+                            * g_lo
+                        )
+                        lhs_2d_buf[pl.ds(row_dst, n_tok), pl.ds(2048, 2048)] = (
+                            pltpu.bitcast(cat_i[:, 2:4, :].reshape(n_tok * 2, 128), jnp.float4_e2m1fn)
+                            .astype(jnp.float8_e4m3fn)
+                            .astype(jnp.bfloat16)
+                            .reshape(n_tok, 2048)
+                            * g_hi
+                        )
+                    elif x3d_is_packed_fp8:
                         cat_i = jnp.concatenate([x_3d_buf[pl.ds(t, 1), :, :] for t in toks], axis=0)
                         sc_bf = jnp.bfloat16(statx_deq_scale)
                         lhs_2d_buf[pl.ds(row_dst, n_tok), pl.ds(0, 2048)] = (
@@ -6071,6 +6159,8 @@ def _run_muse_sparse_from_vmem_core(
     free_params_ref=None,
     x_is_3d: bool = False,
     x_3d_fp8_scale: float | None = None,
+    x_3d_fp4_scale: float | None = None,
+    x_3d_fp4_gain_ref=None,
     wait_entry_barrier: bool = True,
     write_output_ref: bool = True,
     on_experts_done_fn=None,
@@ -6178,6 +6268,8 @@ def _run_muse_sparse_from_vmem_core(
         cfg=cfg,
         x_is_3d=True if not plan_res.is_dense else x_is_3d,
         x_3d_fp8_scale=x_3d_fp8_scale,
+        x_3d_fp4_scale=x_3d_fp4_scale,
+        x_3d_fp4_gain_ref=x_3d_fp4_gain_ref,
         wait_entry_barrier=wait_entry_barrier,
         write_output_ref=write_output_ref,
         on_experts_done_fn=on_experts_done_fn,

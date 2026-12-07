@@ -11247,6 +11247,203 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
             out_np = np.asarray(out, np.float32)
             self.assertTrue(np.isfinite(out_np).all())
 
+    def test_w91_wave_am_dec_fp4_x3d_consumer(self):
+        """Verify Wave-AM-Dec packed (B, 4, 128) int32 e2m1 consumer in Interpret (statx + lhs0, detect_races=True)."""
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        import numpy as np
+        from sglang_tpu.moe.pallas.fused_rs_muse import fused_decode_sparse as v1_mod
+        from sglang_tpu.muse_megakernel.decode import b1_moe_kernel as b1k
+
+        try:
+            import jax
+            import jax.numpy as jnp
+            from jax.experimental import pallas as pl
+            from jax.experimental.pallas import tpu as pltpu
+        except Exception as exc:
+            self.skipTest(f"JAX/Pallas TPU unavailable: {exc}")
+
+        ep, b_sz = 8, 64
+        interp_p = pltpu.InterpretParams(
+            dma_execution_mode="eager",
+            detect_races=True,
+            **(
+                {"uninitialized_memory": "nan"}
+                if "uninitialized_memory" in pltpu.InterpretParams.__annotations__
+                else {}
+            ),
+        )
+        rng = np.random.default_rng(9101)
+        e_loc = 256 // ep
+        fp4_scale = 1.5
+        logits = jnp.asarray(rng.normal(0.0, 1.0, (b_sz, 256)), jnp.float32)
+        bias = jnp.zeros((1, 256), jnp.float32)
+        x_norm = jnp.asarray(rng.normal(0.0, 1.0, (b_sz, 4096)), jnp.bfloat16)
+        f4_3d = (
+            jnp.clip(x_norm * jnp.bfloat16(fp4_scale), -6.0, 6.0)
+            .astype(jnp.float4_e2m1fn)
+            .reshape(b_sz, 32, 128)
+        )
+        gain_np = rng.uniform(0.5, 1.5, size=(1, 4096)).astype(np.float32)
+        gain_np[0, :128] = 20.0
+        gain_f32 = jnp.asarray(gain_np, jnp.float32)
+        w1_u32 = jnp.asarray(rng.integers(0, 1 << 32, size=(e_loc, 4096 // 8, 8192), dtype=np.uint32), jnp.uint32)
+        s1 = jnp.asarray(rng.uniform(0.01, 0.05, (e_loc, 8, 8192)), jnp.bfloat16)
+        w2_u32 = jnp.asarray(rng.integers(0, 1 << 32, size=(e_loc, 4096 // 8, 4096), dtype=np.uint32), jnp.uint32)
+        s2 = jnp.asarray(rng.uniform(0.01, 0.05, (e_loc, 8, 4096)), jnp.bfloat16)
+        norm = jnp.ones((1, 4096), jnp.float32)
+
+        def _pack_fp4_i32(x_f4):
+            def _pk(src_r, dst_r):
+                v = src_r[:, :, :].reshape(b_sz * 32, 128)
+                dst_r[:, :, :] = pltpu.bitcast(v, jnp.int32).reshape(b_sz, 4, 128)
+
+            return pl.pallas_call(
+                _pk,
+                out_shape=jax.ShapeDtypeStruct((b_sz, 4, 128), jnp.int32),
+                in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
+                out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+                interpret=interp_p,
+            )(x_f4)
+
+        x_fp4_i32 = _pack_fp4_i32(f4_3d)
+        x_ref_3d = (
+            f4_3d.astype(jnp.float8_e4m3fn).astype(jnp.bfloat16).reshape(b_sz, 4096)
+            * (gain_f32 * jnp.float32(1.0 / fp4_scale)).astype(jnp.bfloat16)
+        ).reshape(b_sz, 32, 128)
+
+        def _run_vmem_moe(cfg_cur, x3d_in, *, use_fp4: bool, via_core: bool = False):
+            sc = v1_mod.build_muse_sparse_scratch_shapes(
+                ep=ep, batch_size=b_sz, scale_block=512,
+                s1_dtype=jnp.bfloat16, s2_dtype=jnp.bfloat16,
+                num_replicas=0, return_sharded=True, config=cfg_cur, interpret=True,
+            )
+            if use_fp4:
+                x3d_idx = next(
+                    i
+                    for i, sp in enumerate(sc)
+                    if getattr(sp, "shape", None) == (b_sz, 32, 128) and getattr(sp, "dtype", None) == jnp.bfloat16
+                )
+                sc = [
+                    pltpu.VMEM((b_sz, 4, 128), jnp.int32) if idx == x3d_idx else sp
+                    for idx, sp in enumerate(sc)
+                ]
+
+            def _kern(lg_r, b_r, x3_r, g_r, nm_r, w1_r, s1_r, w2_r, s2_r, out_r, *sc_refs):
+                msc = b1k._unpack_muse_sparse_scratch(
+                    iter(sc_refs), ep=ep, scale_block=512, num_replicas=0, return_sharded=True, cfg=cfg_cur
+                )
+                msc["x_3d_buf"][...] = x3_r[...]
+                def _copy_acc():
+                    for r0 in range(0, b_sz, 8):
+                        out_r[pl.ds(r0, 8), :, :] = msc["accum_3d"][pl.ds(r0, 8), :, :]
+
+                if via_core:
+                    v1_mod._run_muse_sparse_from_vmem_core(
+                        jnp.int32(0), lg_r, b_r, None, w1_r, s1_r, w2_r, s2_r, nm_r,
+                        d_scratch=msc["d_scratch"], r_scratch=msc["r_scratch"],
+                        w1_buf=msc["w1_buf"], s1_buf=msc["s1_buf"], w2_buf=msc["w2_buf"], s2_buf=msc["s2_buf"],
+                        w1_sem=msc["w1_sem"], w2_sem=msc["w2_sem"], misc_sem=msc["misc_sem"],
+                        w1_acc_buf=msc["w1_acc_buf"], x_3d_buf=msc["x_3d_buf"], io_3d_buf=msc["io_3d_buf"],
+                        lhs_2d_buf=msc["lhs_2d_buf"], act_2d_buf=msc["act_2d_buf"], y_stage_buf=msc["y_stage_buf"],
+                        lhs_fp8_buf=msc["lhs_fp8_buf"], lhs_sc_buf=msc["lhs_sc_buf"],
+                        masked_x_buf=msc["masked_x_buf"], bd_sc_buf=msc["bd_sc_buf"],
+                        gain_f32_buf=msc["gain_f32_buf"], accum_3d=msc["accum_3d"], accum_2d=msc["accum_2d"],
+                        fan_3d_buf=msc["fan_3d_buf"], rs_send_bf16=msc["rs_send_bf16"], rs_pair_recv=msc["rs_pair_recv"],
+                        rs_chip_send=msc["rs_chip_send"], rs_chip_recv=msc["rs_chip_recv"],
+                        rs_pair_ssem=msc["rs_pair_ssem"], rs_pair_rsem=msc["rs_pair_rsem"],
+                        rs_chip_ssem=msc["rs_chip_ssem"], rs_chip_rsem=msc["rs_chip_rsem"],
+                        rs_recv_3d=msc["rs_recv_3d"], rs_send_sem=msc["rs_send_sem"], rs_recv_sem=msc["rs_recv_sem"],
+                        owner_3d=msc["owner_3d"], fan_send_sem=msc["fan_send_sem"], fan_recv_sem=msc["fan_recv_sem"],
+                        fan_s2_send_sem=msc["fan_s2_send_sem"], fan_s2_recv_sem=msc["fan_s2_recv_sem"],
+                        barrier_sem=None, output_ref=out_r,
+                        ep=ep, batch_size=b_sz, scale_block=512, num_replicas=0, return_sharded=True,
+                        replica_cost_mode="active", ep_axis_name="model", cfg=cfg_cur, x_is_3d=True,
+                        x_3d_fp4_scale=(fp4_scale if use_fp4 else None),
+                        x_3d_fp4_gain_ref=(g_r if use_fp4 else None),
+                        wait_entry_barrier=False, stop_stage="experts", early_exit_fn=_copy_acc,
+                    )
+                    return
+
+                plan = v1_mod.plan_and_prime_muse_sparse_from_vmem(
+                    jnp.int32(0), lg_r, b_r, nm_r, w1_r, s1_r, w2_r, s2_r,
+                    d_scratch=msc["d_scratch"], r_scratch=msc["r_scratch"],
+                    w1_buf=msc["w1_buf"], s1_buf=msc["s1_buf"], w2_buf=msc["w2_buf"], s2_buf=msc["s2_buf"],
+                    w1_sem=msc["w1_sem"], w2_sem=msc["w2_sem"], misc_sem=msc["misc_sem"],
+                    gain_f32_buf=msc["gain_f32_buf"], accum_3d=msc["accum_3d"], io_3d_buf=msc["io_3d_buf"],
+                    accum_2d=msc["accum_2d"], ep=ep, batch_size=b_sz, scale_block=512,
+                    num_replicas=0, replica_cost_mode="active", cfg=cfg_cur, zero_and_pack=True,
+                )
+
+                v1_mod.run_muse_sparse_experts_and_rs_from_vmem(
+                    jnp.int32(0), None, plan,
+                    d_scratch=msc["d_scratch"], r_scratch=msc["r_scratch"],
+                    w1_buf=msc["w1_buf"], s1_buf=msc["s1_buf"], w2_buf=msc["w2_buf"], s2_buf=msc["s2_buf"],
+                    w1_acc_buf=msc["w1_acc_buf"], x_3d_buf=msc["x_3d_buf"], io_3d_buf=msc["io_3d_buf"],
+                    lhs_2d_buf=msc["lhs_2d_buf"], act_2d_buf=msc["act_2d_buf"], y_stage_buf=msc["y_stage_buf"],
+                    lhs_fp8_buf=msc["lhs_fp8_buf"], lhs_sc_buf=msc["lhs_sc_buf"],
+                    masked_x_buf=msc["masked_x_buf"], bd_sc_buf=msc["bd_sc_buf"],
+                    gain_f32_buf=msc["gain_f32_buf"], accum_3d=msc["accum_3d"], accum_2d=msc["accum_2d"],
+                    fan_3d_buf=msc["fan_3d_buf"], rs_send_bf16=msc["rs_send_bf16"], rs_pair_recv=msc["rs_pair_recv"],
+                    rs_chip_send=msc["rs_chip_send"], rs_chip_recv=msc["rs_chip_recv"],
+                    rs_pair_ssem=msc["rs_pair_ssem"], rs_pair_rsem=msc["rs_pair_rsem"],
+                    rs_chip_ssem=msc["rs_chip_ssem"], rs_chip_rsem=msc["rs_chip_rsem"],
+                    rs_recv_3d=msc["rs_recv_3d"], rs_send_sem=msc["rs_send_sem"], rs_recv_sem=msc["rs_recv_sem"],
+                    owner_3d=msc["owner_3d"], fan_send_sem=msc["fan_send_sem"], fan_recv_sem=msc["fan_recv_sem"],
+                    fan_s2_send_sem=msc["fan_s2_send_sem"], fan_s2_recv_sem=msc["fan_s2_recv_sem"],
+                    barrier_sem=None, output_ref=out_r,
+                    ep=ep, batch_size=b_sz, scale_block=512, return_sharded=True,
+                    ep_axis_name="model", cfg=cfg_cur, x_is_3d=True,
+                    x_3d_fp4_scale=(fp4_scale if use_fp4 else None),
+                    x_3d_fp4_gain_ref=(g_r if use_fp4 else None),
+                    stop_stage="experts", early_exit_fn=_copy_acc,
+                )
+
+            v_sp, h_sp = pl.BlockSpec(memory_space=pltpu.VMEM), pl.BlockSpec(memory_space=pltpu.HBM)
+            buf = io.StringIO()
+            with redirect_stdout(buf), redirect_stderr(buf):
+                out = pl.pallas_call(
+                    _kern,
+                    out_shape=jax.ShapeDtypeStruct((b_sz, 32, 128), jnp.float32),
+                    in_specs=[v_sp, v_sp, v_sp, v_sp, v_sp, h_sp, h_sp, h_sp, h_sp],
+                    out_specs=v_sp,
+                    scratch_shapes=sc,
+                    interpret=interp_p,
+                )(logits, bias, x3d_in, gain_f32, norm, w1_u32, s1, w2_u32, s2)
+            self.assertNotIn("RACE DETECTED", buf.getvalue())
+            out_np = np.asarray(out, np.float32)
+            self.assertTrue(np.isfinite(out_np).all())
+            return np.asarray(out).view(np.uint32), out_np
+
+        cfg_stx = v1_mod.SparseDecodeConfig(
+            row_mode="sparse", weight_mode="stream3", tile_m=64, m_buckets=(16, 32, 64),
+            loop32_in_tile=False, lhs_fp8=True, lhs_fp8_min_m=32, lhs_fp8_mode="statx",
+            gmm2_stat_fp8_scale=4.0, fast_gs=True, norm_f32_stage=True, pair_rs=False, bridge_ag=False,
+        )
+        u_fp4_stx, _ = _run_vmem_moe(cfg_stx, x_fp4_i32, use_fp4=True)
+        u_fp4_core, _ = _run_vmem_moe(cfg_stx, x_fp4_i32, use_fp4=True, via_core=True)
+        u_ref_stx, _ = _run_vmem_moe(cfg_stx, x_ref_3d, use_fp4=False)
+        np.testing.assert_array_equal(u_fp4_stx, u_ref_stx)
+        np.testing.assert_array_equal(u_fp4_core, u_ref_stx)
+
+        cfg_lhs0 = v1_mod.SparseDecodeConfig(
+            row_mode="sparse", weight_mode="stream3", tile_m=64, m_buckets=(16, 32, 64),
+            loop32_in_tile=False, lhs_fp8=False, fast_gs=True, norm_f32_stage=True,
+            pair_rs=False, bridge_ag=False,
+        )
+        u_fp4_l0, _ = _run_vmem_moe(cfg_lhs0, x_fp4_i32, use_fp4=True)
+        u_ref_l0, _ = _run_vmem_moe(cfg_lhs0, x_ref_3d, use_fp4=False)
+        np.testing.assert_array_equal(u_fp4_l0, u_ref_l0)
+
+        cfg_pr = v1_mod.SparseDecodeConfig(
+            row_mode="sparse", weight_mode="stream3", tile_m=64, m_buckets=(16, 32, 64),
+            loop32_in_tile=False, lhs_fp8=True, lhs_fp8_min_m=32, lhs_fp8_mode="perrow",
+            fast_gs=True, norm_f32_stage=True, pair_rs=False, bridge_ag=False,
+        )
+        u_fp4_pr, _ = _run_vmem_moe(cfg_pr, x_fp4_i32, use_fp4=True)
+        u_ref_pr, _ = _run_vmem_moe(cfg_pr, x_ref_3d, use_fp4=False)
+        np.testing.assert_array_equal(u_fp4_pr, u_ref_pr)
+
 
 if __name__ == "__main__":
     unittest.main()
