@@ -75,10 +75,6 @@ logger = get_logger(__name__)
 # Two more scalar-prefetch tables than v2: the dispatch segment table and its
 # meta row (host.push_dispatch_segments).
 N_DISPATCH_TABLES = 2
-# And two more under x_dedup: the x table and SRC.
-N_X_TABLES = 2
-# x table words: landed rows | first SRC word << X_SHIFT (dedup.X_IDX_SHIFT).
-X_SHIFT = 16
 # Tile heights the FFN body is emitted at (v2's HEIGHT_RUNGS, chosen for
 # this build). Each rung is a full copy of the body in the program text: at
 # the DP16 g25 shape four rungs are 47.0k LLO bundles and two 25.7k, and the
@@ -146,11 +142,9 @@ def _build_push_moe_kernel(
     mirror_unit=0,
     k32z_rungs=None,
     defer_push=False,
-    x_dedup=False,
     early_ship=0,
     run_sems=0,
     self_direct=False,
-    x_dup_unroll=0,
 ):
     """Build the pallas_call and the function that invokes it.
 
@@ -227,20 +221,6 @@ def _build_push_moe_kernel(
       the visit's last two tiles. The same rows and mirror units reach the
       same places as without it, issued earlier.
 
-    Dispatch dedup (push_fused_moe.dedup):
-    - `x_dedup` (`_xd`): two more scalar-prefetch tables, x [g_local, ep]
-      (rows each (expert, source) run landed | the run's first SRC word
-      << 16) and SRC (the owner's slab row of every duplicate row). A run
-      lands its owned rows first and its duplicates were not sent, so the
-      dispatch waits count landed rows (the dispatch meta's receive counts
-      already do) and an expert with duplicates loads each tile as the
-      landed stretches between them (a run's pad rows ride with the next
-      run's owned rows, so at most ep + 1 copies) plus one row copy per
-      duplicate from its owner's row. The owner is a SparseCore position or
-      an earlier visit, whose rows its own head wait took. Every copy
-      signals the tile's semaphore and they partition the tile's rows, so
-      the tile's byte-count wait is unchanged and exact.
-
     Schedule options (same output bits; the layer enables them per bucket):
     - `run_sems=k` (`_rs<k>`, k in 2, 4, 8 dividing ep): one receive
       semaphore per (local expert, source group of ep / k consecutive
@@ -257,12 +237,7 @@ def _build_push_moe_kernel(
       rest of the tile from the slab, and the receive waits (per expert, or
       the own group's under run_sems) are the own rows less. The same bytes
       reach lhs_vm, so the same output bits.
-    - `x_dup_unroll=k` (`_xu<k>`, k in 2, 4, 8; x_dedup's gather only): the
-      per-duplicate row copy loop unrolled k times by hand (lax.fori_loop
-      takes `unroll` only with static bounds), then the remainder; the same
-      DMAs in the same order.
     """
-    x_dedup = bool(x_dedup)
     defer_push = bool(defer_push)
     if early_ship not in EARLY_SHIP_MODES:
         raise ValueError(
@@ -565,7 +540,6 @@ def _build_push_moe_kernel(
     push_from_vmem = not hbm_staging and ragged_rows_alloc <= ep * g_local * tile_m
     run_sems = int(run_sems)
     self_direct = bool(self_direct)
-    x_dup_unroll = int(x_dup_unroll)
     if run_sems and (
         run_sems not in (2, 4, 8)
         or ep % run_sems
@@ -575,10 +549,6 @@ def _build_push_moe_kernel(
             f"run_sems is 2, 4 or 8, dividing ep={ep} into power-of-two "
             f"groups; got {run_sems}"
         )
-    if x_dup_unroll not in (0, 2, 4, 8):
-        raise ValueError(f"x_dup_unroll is 2, 4 or 8; got {x_dup_unroll}")
-    if x_dup_unroll and not x_dedup:
-        raise ValueError("x_dup_unroll unrolls x_dedup's duplicate gather")
     # run_sems: sources per group, as a shift (ep // run_sems is a power of two).
     rs_shift = (ep // run_sems).bit_length() - 1 if run_sems else 0
     # The deferred drain and push need the two-hop path.
@@ -598,7 +568,7 @@ def _build_push_moe_kernel(
     # Whether the TensorCore pushes any visit position at all: with
     # sc_prepush == g_local the SparseCore delivered every one.
     tc_dispatch = sc_prepush < g_local
-    n_prefetch = N_PREFETCH + N_DISPATCH_TABLES + (N_X_TABLES if x_dedup else 0)
+    n_prefetch = N_PREFETCH + N_DISPATCH_TABLES
 
     def kernel(*refs):
         it = iter(refs)
@@ -637,10 +607,6 @@ def _build_push_moe_kernel(
         # [unused (g_local + 1), receive rows by local expert (g_local),
         #  remote rows this TensorCore pushes (1), rows sent (1)].
         dmeta_sm = next(it)
-        # x_dedup: [g_local, ep] landed rows | first SRC word << X_SHIFT per
-        # (local expert, source) run, and SRC (owner slab row per duplicate).
-        xtab_sm = next(it) if x_dedup else None
-        xsrc_sm = next(it) if x_dedup else None
 
         def count(row):
             """Close one count's reduction on the scalar core.
@@ -764,10 +730,7 @@ def _build_push_moe_kernel(
         me = rank_sm[0, 0]
 
         def landed_rows(e, d):
-            """The rows run (e, d) lands here (x_dedup: its
-            owned rows; else every pair's row)."""
-            if x_dedup:
-                return jnp.bitwise_and(xtab_sm[e, d], 0xFFFF)
+            """The rows run (e, d) lands here: every pair's row."""
             return true_rows_sm[e, d]
 
         def own_run(e, visit_i):
@@ -849,23 +812,6 @@ def _build_push_moe_kernel(
             piece(a, jnp.minimum(b, o_lo), False)
             piece(jnp.maximum(a, o_lo), jnp.minimum(b, o_hi), True)
             piece(jnp.maximum(a, o_hi), b, False)
-
-        def dup_loop(lo_r, hi_r, body):
-            """x_dup_unroll=k: rows [lo_r, hi_r) of `body` (r, c)
-            -> c as a loop of k-row chunks unrolled by hand, then the
-            remainder: the same calls in the same order."""
-            k = x_dup_unroll
-            s = k.bit_length() - 1
-            n_k = jnp.right_shift(jnp.maximum(hi_r - lo_r, 0), s)
-
-            def chunk(i, c):
-                r0 = lo_r + jnp.left_shift(i, s)
-                for j in range(k):
-                    c = body(r0 + j, c)
-                return c
-
-            lax.fori_loop(jnp.int32(0), n_k, chunk, jnp.int32(0))
-            lax.fori_loop(lo_r + jnp.left_shift(n_k, s), hi_r, body, jnp.int32(0))
 
         def sync(src, dst):
             """Copy `src` into `dst` and wait for it before returning."""
@@ -1123,103 +1069,13 @@ def _build_push_moe_kernel(
         # ---- ragged tile machinery ----
         # One-tile lookahead, double-buffered on the global tile parity:
         # a tile's stream rides lhs_sems[parity], waited once at its head.
-        def x_issue_tile(row_base, live_blocks, slot, e, t, own=None):
-            """x_dedup: tile t of local expert e, whose slab rows start at
-            `row_base`. Without duplicates, the one contiguous copy. With
-            them: per (expert, source) run, the stretch from the end of the
-            previous run's duplicates to the end of this run's landed rows
-            (the previous run's pad rows, then this run's owned rows), and
-            one row copy per duplicate row from its owner's slab row (SRC);
-            then the last run's pad. Clipped to the tile, they partition its
-            rows, all on lhs_sems[slot]. (`own` is own_run's
-            value under self_direct; every stretch then reads the own run's
-            rows from lhs_hbm, sd_stretch.)"""
-            assert xtab_sm is not None and xsrc_sm is not None
-            n_rows = live_blocks * ROWBLK
-            n_dup = jnp.int32(0)
-            for d in range(ep):
-                n_dup = n_dup + (
-                    true_rows_sm[e, d] - jnp.bitwise_and(xtab_sm[e, d], 0xFFFF)
-                )
-
-            @pl.when(n_dup == 0)
-            def _():
-                if own is not None:
-                    # self_direct: the tile in up to three pieces.
-                    t_lo = t * tile_m
-                    sd_stretch(
-                        row_base, t_lo, t_lo + n_rows, t_lo, t_lo + n_rows, slot, own
-                    )
-                    return
-                pltpu.make_async_copy(
-                    dispatch_hbm.at[pl.ds(row_base, n_rows)],
-                    lhs_vm.at[slot, pl.ds(0, n_rows)],
-                    lhs_sems.at[slot],
-                ).start(priority=0)
-
-            @pl.when(n_dup > 0)
-            def _():
-                lo = t * tile_m  # the tile's first row, expert-relative
-                hi = lo + n_rows
-
-                def stretch(a, b):
-                    if own is not None:
-                        # self_direct (clips to the tile itself).
-                        sd_stretch(row_base, lo, hi, a, b, slot, own)
-                        return
-                    a = jnp.maximum(a, lo)
-                    b = jnp.minimum(b, hi)
-
-                    @pl.when(b > a)
-                    def _():
-                        pltpu.make_async_copy(
-                            dispatch_hbm.at[pl.ds(row_base + (a - lo), b - a)],
-                            lhs_vm.at[slot, pl.ds(a - lo, b - a)],
-                            lhs_sems.at[slot],
-                        ).start(priority=0)
-
-                prev = jnp.int32(0)
-                for d in range(ep):
-                    run = commit_start_sm[e, d] * ROWBLK
-                    word = xtab_sm[e, d]
-                    own_end = run + jnp.bitwise_and(word, 0xFFFF)
-                    stretch(prev, own_end)
-                    # Duplicate row r of the run reads SRC[first + r - own_end].
-                    src0 = jnp.right_shift(word, X_SHIFT) - own_end
-                    prev = run + true_rows_sm[e, d]
-
-                    def dup_row(r, c, src0=src0):
-                        pltpu.make_async_copy(
-                            dispatch_hbm.at[pl.ds(xsrc_sm[src0 + r], 1)],
-                            lhs_vm.at[slot, pl.ds(r - lo, 1)],
-                            lhs_sems.at[slot],
-                        ).start(priority=0)
-                        return c
-
-                    if x_dup_unroll:
-                        # The same row copies, unrolled by hand.
-                        dup_loop(
-                            jnp.maximum(own_end, lo), jnp.minimum(prev, hi), dup_row
-                        )
-                    else:
-                        lax.fori_loop(
-                            jnp.maximum(own_end, lo),
-                            jnp.minimum(prev, hi),
-                            dup_row,
-                            jnp.int32(0),
-                        )
-                stretch(prev, hi)
-
         def lhs_issue_tile(row_base, live_blocks, slot, e=None, t=None, visit_i=None):
             """Issue one tile's activations: the rows already sit in slab
             order, so one contiguous copy, plus its row-scale window.
-            (x_dedup: tile t of expert e through x_issue_tile.
-            self_direct: the own run's rows of visit position visit_i from
+            (self_direct: the own run's rows of visit position visit_i from
             lhs_hbm, sd_stretch.)"""
             own = None if visit_i is None else own_run(e, visit_i)
-            if x_dedup:
-                x_issue_tile(row_base, live_blocks, slot, e, t, own=own)
-            elif own is not None:
+            if own is not None:
                 # self_direct: the tile in up to three pieces.
                 t_lo = t * tile_m
                 t_hi = t_lo + live_blocks * ROWBLK
@@ -2452,11 +2308,9 @@ def _build_push_moe_kernel(
             f"{f'_mu{mirror_m}' if unit_k > 1 else ''}"
             f"{'' if k32z_rungs is None else '_q' + '_'.join(map(str, k32z_rungs))}"
             f"{'_dp' if defer_push else ''}"
-            f"{'_xd' if x_dedup else ''}"
             f"{es_tag}"
             f"{f'_rs{run_sems}' if run_sems else ''}"
             f"{'_sd' if self_direct else ''}"
-            f"{f'_xu{x_dup_unroll}' if x_dup_unroll else ''}"
         )
         return pl.pallas_call(
             kernel,
@@ -2499,19 +2353,12 @@ def _build_push_moe_kernel(
         rank,
         dispatch,
         slab,
-        x=None,
     ):
         """The served ragged transport form; returns arrivals and scales.
 
         `dispatch` = (segment table, meta) from host.push_dispatch_segments,
         `slab` the SparseCore pre-push's output, aliased to the dispatch slab.
-        `x` (x_dedup builds only) = (x table [g_local, ep], SRC).
         """
-        if (x is not None) != x_dedup:
-            raise ValueError(
-                f"the kernel was built with x_dedup={x_dedup} and its x tables "
-                f"are {'present' if x is not None else 'absent'}"
-            )
         # tables = the block-unit transport tuple and the row-unit push
         # tuple, (rows, base) from shard_expert_slabs, act_scales the
         # activation scale slab in the dense lane-block view
@@ -2581,7 +2428,6 @@ def _build_push_moe_kernel(
             counts.astype(jnp.int32),
             rank.astype(jnp.int32),
             *(d.astype(jnp.int32) for d in dispatch),
-            *(() if x is None else tuple(a.astype(jnp.int32) for a in x)),
             act_q_sorted.reshape(-1, lane_blocks, HIDDEN_LANE_BLOCK),
             *act_scale_arg,
             w1,

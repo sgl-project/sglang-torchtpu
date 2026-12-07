@@ -68,11 +68,8 @@ def v2():
     except Exception as exc:  # pragma: no cover - environment dependent
         pytest.skip(f"fused_moe_v2 does not import here: {exc!r}")
     from sglang_tpu.moe.pallas.fused_moe_v2 import host, kernel
-    from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import layer as push_layer
 
-    return SimpleNamespace(
-        package=package, host=host, kernel=kernel, push_layer=push_layer
-    )
+    return SimpleNamespace(package=package, host=host, kernel=kernel)
 
 
 # --------------------------------------------------------------------------- #
@@ -304,39 +301,13 @@ def test_dispatch_is_chosen_by_rows_per_rank():
         assert fe.resolve_dispatch(name, rows_per_rank=2048, push_max_rows=1) == name
 
 
-def test_push_recipes(v2):
-    recipes = v2.push_layer.K32Z_PUSH_RECIPES
-    assert sorted(recipes) == [96, 192, 384, 512, 1024]
-    assert recipes[96] == {"decode_loop": ((9, 10), 256)}
-    assert recipes[192] == {"decode_loop": (0, 0)}
-    # V4.1's expert shape divides the 96 loop step; the layer falls back to
-    # host.k32z_roll_plan for a shape that does not.
-    assert v2.host.k32z_step_applies((9, 10), 5120, 2304)
-    assert not v2.host.k32z_step_applies((9, 10), 1536, 512)
-    assert recipes[384] == recipes[512]
-    assert v2.push_layer._dedup.x_applies(384)  # the recipe's x_tables take effect
-    assert recipes[512] == {
-        "x_tables": True,
-        "fold_select": True,
-        "hot_visit": 16,
-        "run_sems": 8,
-        "self_direct": True,
-    }
-    assert recipes[1024] == {
-        "x_dedup": True,
-        "defer_push": True,
-        "fold_select": True,
-        "early_ship": 2,
-        "run_sems": 8,
-        "self_direct": True,
-        "x_dup_unroll": 8,
-    }
-    # Decode buckets take the plan's slab rows from the table kernel instead.
-    for rows in (8, 16, 32, 64):
-        assert v2.host.push_slab_rows_mode(k32z=True, t_local=rows)
-        assert not v2.host.push_slab_rows_mode(k32z=False, t_local=rows)
-    for rows in (512, 1024, 2048):
-        assert not v2.host.push_slab_rows_mode(k32z=True, t_local=rows)
+def test_push_tile_rungs_and_mirror(v2):
+    """K32Z push runs K512's 128-row tiles: rung bodies (32, 64, 128) and one
+    128-lane mirror sublane per tile, the mirror K512's tables and combine
+    kernels are written for."""
+    assert v2.host.k32z_tile_height_rungs(128) == (32, 64, 128)
+    assert v2.host.mirror_lanes(128, v2.host.K32Z_MIRROR_UNIT) == 128
+    assert v2.host.mirror_split(128) == 1
 
 
 def test_all_gather_recipe_applies_at_2048_only(v2):
@@ -463,6 +434,39 @@ def test_decode_buckets_loop_their_tall_bodies(v2):
         plan = host.k32z_build_plan(stride, ep, g_local, 5120, 2304)
         assert plan["k32z_ffn_roll"] == 0
         assert plan["k32z_rungs"] == rungs and plan["defer_push"]
+
+
+def test_push_decode_rung(v2):
+    """Push builds take the decode rung K32Z_PUSH_DECODE_RUNG names for (ep,
+    local experts): V4.1's DSpark draft MoE at EP8 (128 experts, top-3, 16 per
+    rank) loops its bodies at every serving state up to 320 rows per rank,
+    where the default rung would unroll them from 192. The main MoE (384
+    experts, top-6, 48 per rank), other (ep, g_local) pairs and every
+    all-gather build keep the default rung."""
+    host, ep = v2.host, 8
+    assert host.K32Z_PUSH_DECODE_RUNG == {(8, 16): 64}
+
+    def push_stride(rows, topk, g_local):
+        # The push build's slab at its 128-row tiles.
+        return host.ragged_stride_bound(ep * rows, topk, ep * g_local, 128)
+
+    def push_roll(rows, topk, g_local):
+        stride = push_stride(rows, topk, g_local)
+        return host.k32z_push_roll_plan(stride, ep, g_local, 5120, 2304)[0]
+
+    for rows in (5, 8, 64, 160, 192, 256, 320):
+        assert push_roll(rows, 3, 16) == (3, 4), rows
+    assert push_roll(384, 3, 16) == 0
+    # The main MoE: looped up to 192 rows per rank, unrolled from 256.
+    assert push_roll(192, 6, 48) == (3, 4)
+    assert push_roll(256, 6, 48) == 0
+    # The draft's 320-row slab on the default rung (all-gather, or another
+    # (ep, g_local) with the same 128 experts) keeps the unrolled bodies.
+    stride = push_stride(320, 3, 16)
+    assert stride == 7936
+    assert host.k32z_roll_plan(stride, ep, 16, 5120, 2304) == (0, 0)
+    assert host.k32z_build_plan(stride, ep, 16, 5120, 2304)["k32z_ffn_roll"] == 0
+    assert host.k32z_push_roll_plan(stride, 16, 8, 5120, 2304) == (0, 0)
 
 
 if __name__ == "__main__":

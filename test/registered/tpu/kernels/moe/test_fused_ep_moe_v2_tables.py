@@ -580,18 +580,12 @@ def test_push_option_inventory_matches_the_public_wrapper():
     """A new push keyword must be forwarded or exposed as an explicit option."""
     from inspect import signature
 
-    from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import (
-        K512_ONLY_OPTIONS,
-        PUSH_OPTIONS,
-    )
-    from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import layer as k32z
+    from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import PUSH_OPTIONS
     from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import layer_k512 as k512
 
     forwarded = signature(layer.fused_ep_moe_v2).parameters.keys()
     k512_options = signature(k512.fused_ep_moe_push).parameters.keys() - forwarded
-    k32z_options = signature(k32z.fused_ep_moe_push).parameters.keys() - forwarded
     assert set(PUSH_OPTIONS) == k512_options
-    assert set(PUSH_OPTIONS) - set(K512_ONLY_OPTIONS) == k32z_options
 
 
 @pytest.mark.parametrize(
@@ -825,7 +819,7 @@ def test_push_scale_slab_onehot_equals_the_scatter(n, scale_rows):
 @pytest.mark.parametrize("skew", [False, True], ids=["uniform", "skewed"])
 @pytest.mark.parametrize("t_local,topk", [(16, 6), (16, 8), (8, 6)])
 def test_push_pair_tables_kernel_matches_the_xla_plan(t_local, topk, skew):
-    """plan_kernel.build_pair_tables (interpret mode), fed the exchanged
+    """plan_kernel_k512.build_pair_tables (interpret mode), fed the exchanged
     payload and the table kernel's plan tables, gives routing_pairs_from_tables'
     pos and mirror_pos and the drop-mode scale-slab scatter exactly, at the
     served decode geometry (ep 8, 48 slots), rows routed nowhere included."""
@@ -937,7 +931,7 @@ def _push_wide_routing(ep, t_local, g_local, topk, block, mode, seed):
 def test_push_local_ranks_kernel_matches_the_local_sort(
     ep, t_local, g_local, topk, block, mode
 ):
-    """plan_kernel.build_local_ranks (interpret mode): its counts are
+    """plan_kernel_k512.build_local_ranks (interpret mode): its counts are
     pair_block_hist's, its segment starts and row map give exactly
     local_sort_tokens' (tok, seg_start), rows routed nowhere included, and
     the argsort path's tokens when every pair is on one expert."""
@@ -983,7 +977,7 @@ def test_push_local_ranks_kernel_matches_the_local_sort(
 def test_push_pair_rows_kernel_matches_the_xla_plan(
     ep, t_local, g_local, topk, block, mode
 ):
-    """plan_kernel.build_pair_rows (interpret mode), fed a payload carrying
+    """plan_kernel_k512.build_pair_rows (interpret mode), fed a payload carrying
     every source's build_local_ranks words and the table kernel's plan
     tables, gives routing_pairs_from_tables' pos, mirror_pos and slab_row
     exactly, rows routed nowhere included."""
@@ -1091,25 +1085,26 @@ if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
 
 
-def test_push_routes_k32z_to_upstream_layer_and_the_rest_to_k512(monkeypatch):
-    """K32Z keeps layer.py (its program unchanged); every other format runs the
-    K512 build in layer_k512.py, whose extra options K32Z refuses."""
+def test_push_routes_every_format_to_k512(monkeypatch):
+    """Every format, K32Z included, runs the K512 build in layer_k512.py with
+    the options it is given."""
     from sglang_tpu.moe.pallas.fused_moe_v2 import push_fused_moe as push
     from sglang_tpu.moe.pallas.fused_moe_v2.host import WeightFormat
 
     calls = []
     monkeypatch.setattr(
-        push._layer, "fused_ep_moe_push", lambda *a, **k: calls.append(("k32z", k))
+        push._layer_k512, "fused_ep_moe_push", lambda *a, **k: calls.append(k)
     )
-    monkeypatch.setattr(
-        push._layer_k512, "fused_ep_moe_push", lambda *a, **k: calls.append(("k512", k))
-    )
-    push.fused_ep_moe_push(1, weight_format=WeightFormat.K32Z, sc_prepush=2)
+    push.fused_ep_moe_push(1, weight_format=WeightFormat.K32Z, split_exchange=True)
     push.fused_ep_moe_push(1, weight_format="k32z")
     for fmt in (WeightFormat.FP4, WeightFormat.FP8):
         push.fused_ep_moe_push(1, weight_format=fmt, decode_combine=True)
     push.fused_ep_moe_push(1)
-    assert [c[0] for c in calls] == ["k32z", "k32z", "k512", "k512", "k512"]
-    for name in push.K512_ONLY_OPTIONS:
-        with pytest.raises(ValueError, match="not available for K32Z"):
-            push.fused_ep_moe_push(1, weight_format=WeightFormat.K32Z, **{name: True})
+    assert [c["weight_format"] for c in calls] == [
+        WeightFormat.K32Z,
+        "k32z",
+        WeightFormat.FP4,
+        WeightFormat.FP8,
+        WeightFormat.FP8,
+    ]
+    assert calls[0]["split_exchange"] is True

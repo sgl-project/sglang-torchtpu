@@ -517,9 +517,13 @@ def test_make_fused_ep_moe_reads_push_envs_once(monkeypatch):
     assert [a for _, a in seen] == [25, 25]
 
 
-def test_make_fused_ep_moe_shared_inop_passes_the_shared_expert(monkeypatch):
-    """With shared_limit, a push build hands the shared operands, the clamp
-    limit and the fold scale 1.0 (the routed scale is inside the kernel)."""
+@pytest.mark.parametrize("expert_format", ["k512", "k32z"])
+def test_make_fused_ep_moe_shared_inop_passes_the_shared_expert(
+    monkeypatch, expert_format
+):
+    """With shared_limit, a push build (K512, or K32Z on K512's push path)
+    hands the shared operands, the clamp limit and the fold scale 1.0 (the
+    routed scale is inside the kernel), at 128-row tiles."""
     _isolated_kernel_package()
     seen = {}
 
@@ -530,7 +534,11 @@ def test_make_fused_ep_moe_shared_inop_passes_the_shared_expert(monkeypatch):
     mesh = _cpu_mesh(8)
     ep = mesh.shape["ep"]
     moe = fe.make_fused_ep_moe(
-        mesh, kernel_fn=fake_kernel, dispatch="push", shared_limit=10.0
+        mesh,
+        kernel_fn=fake_kernel,
+        dispatch="push",
+        shared_limit=10.0,
+        expert_format=expert_format,
     )
     tokens = 8 * ep
     shared = (
@@ -552,14 +560,78 @@ def test_make_fused_ep_moe_shared_inop_passes_the_shared_expert(monkeypatch):
     assert len(seen["shared_expert"]) == 4
     assert seen["shared_limit"] == 10.0 and seen["shared_output_scale"] == 1.0
     assert seen["dispatch"] == "push"
+    assert seen["capacity"] == fe.CAPACITY
 
 
-def test_make_fused_ep_moe_shared_inop_needs_k512_push():
+def test_make_fused_ep_moe_shared_inop_needs_push():
     mesh = _cpu_mesh(8)
     for kw in (
         dict(dispatch="all_gather"),
         dict(dispatch="auto"),
-        dict(dispatch="push", expert_format="k32z"),
+        dict(dispatch="all_gather", expert_format="k32z"),
     ):
         with pytest.raises(ValueError, match="in-op shared expert"):
             fe.make_fused_ep_moe(mesh, shared_limit=10.0, **kw)
+
+
+def test_make_fused_ep_moe_k32z_push_runs_k512_push_path():
+    """K32Z: a shape that pushes runs K512's push path, K512's push options at
+    CAPACITY (128-row tiles); a shape that all-gathers keeps K32Z_CAPACITY.
+    K512 runs CAPACITY on both. A K32Z build that can push refuses taller
+    tiles when it is built, not when a shape is traced."""
+    _isolated_kernel_package()
+    seen = []
+
+    def fake_kernel(x, w1, w2, w1_scale, w2_scale, gating, **kwargs):
+        seen.append(
+            (kwargs["dispatch"], kwargs["capacity"], kwargs.get("push_options"))
+        )
+        return jnp.zeros_like(x)
+
+    mesh = _cpu_mesh(8)
+    ep = mesh.shape["ep"]
+    for expert_format in ("k32z", "k512"):
+        moe = fe.make_fused_ep_moe(
+            mesh,
+            kernel_fn=fake_kernel,
+            dispatch="auto",
+            push_max_rows=8,
+            expert_format=expert_format,
+        )
+        for rows in (8, 16):
+            tokens = rows * ep
+            moe(
+                jnp.zeros((tokens, 512), jnp.bfloat16),
+                jnp.zeros((tokens, 8), jnp.bfloat16),
+                jnp.zeros((8, 512, 1024), jnp.float4_e2m1fn),
+                jnp.zeros((8, 512, 512), jnp.float4_e2m1fn),
+                jnp.zeros((8 * 8, 1024), jnp.float32),
+                jnp.zeros((8 * 8, 512), jnp.float32),
+                jnp.zeros((8,), jnp.bfloat16),
+            )
+    assert [s[:2] for s in seen] == [
+        ("push", fe.CAPACITY),
+        ("all_gather", fe.K32Z_CAPACITY),
+        ("push", fe.CAPACITY),
+        ("all_gather", fe.CAPACITY),
+    ]
+    assert fe.CAPACITY == 128
+    # Both formats' pushed shapes take the same options; all-gather takes none.
+    assert seen[0][2] is not None and seen[0][2] == seen[2][2]
+    assert seen[1][2] is None and seen[3][2] is None
+    for dispatch in ("push", "auto"):
+        with pytest.raises(ValueError, match="at most 128 rows"):
+            fe.make_fused_ep_moe(
+                mesh,
+                kernel_fn=fake_kernel,
+                dispatch=dispatch,
+                expert_format="k32z",
+                capacity=fe.K32Z_CAPACITY,
+            )
+    # K32Z all-gather takes the taller tiles; K512 push keeps its capacity.
+    fe.make_fused_ep_moe(
+        mesh, kernel_fn=fake_kernel, expert_format="k32z", capacity=fe.K32Z_CAPACITY
+    )
+    fe.make_fused_ep_moe(
+        mesh, kernel_fn=fake_kernel, dispatch="push", capacity=fe.K32Z_CAPACITY
+    )

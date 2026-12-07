@@ -224,7 +224,7 @@ def push_dispatch_segments(
     # Words [0, g_local] are not read by anyone: they are padding that puts
     # `recv` at g_local + 1 and the two counts at 2 * g_local + 1 / + 2, the
     # fixed offsets the kernel reads its scalar-prefetched `dmeta_sm` at (and
-    # layer.py slices). Dropping them would mean shifting those offsets in
+    # layer_k512.py slices). Dropping them would mean shifting those offsets in
     # the kernel, which this table's consumers were compiled and measured
     # with, so the layout stays as is.
     meta = jnp.concatenate(
@@ -516,7 +516,7 @@ def routing_pairs_from_tables(
 ):
     """build_routing_tables_sharded's per-pair tables -- (pos, mirror_pos,
     slab_row rebased as local_slab_rows rebases it) -- from the small tables
-    plan_kernel.build_push_tables already built: this shard's arrival base
+    plan_kernel_k512.build_push_tables already built: this shard's arrival base
     recv_base_me [e_total] (the plan's my_recv_base), mirror_base [e_total]
     (the mirror table less my_off) and run_base [ep, g_local] (the slab row
     each (source, local expert) run starts at, in this shard's own slab).

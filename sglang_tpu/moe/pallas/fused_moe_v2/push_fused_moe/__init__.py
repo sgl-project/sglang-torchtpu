@@ -18,38 +18,19 @@
 The fused EP MoE v2 kernel with the activation all-gather replaced by
 point-to-point pushes of each shard's routed rows: a SparseCore kernel pushes
 the first visit positions before the TensorCore kernel starts, and the
-TensorCore kernel pushes the rest with in-kernel remote DMAs. See layer.py.
+TensorCore kernel pushes the rest with in-kernel remote DMAs. See layer_k512.py.
 Callers go through `fused_ep_moe_v2`; `fused_ep_moe_push` is exported for the
 package's own tests.
 """
 
 from sglang_tpu.moe.pallas.fused_moe_v2.host import WeightFormat
-from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import layer as _layer
 from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import layer_k512 as _layer_k512
-
-# Push options only the K512 build (layer_k512) takes.
-K512_ONLY_OPTIONS = (
-    "split_exchange",
-    "onehot_scale_slab",
-    "pair_kernel",
-    "wide_pair_kernel",
-    "decode_combine",
-    "large_schedule_min_rows",
-    "decode_trims",
-    "decode_skip_rows",
-    "shared_absmax_reuse",
-)
 
 
 def fused_ep_moe_push(*args, weight_format=WeightFormat.FP8, **kwargs):
-    """Push dispatch. K32Z builds run layer.py (its K32Z schedule, program
-    unchanged); every other format runs layer_k512.py (decode combine, pair
-    kernels, one-hot scale slab)."""
-    if weight_format == WeightFormat.K32Z:
-        given = sorted(k for k in K512_ONLY_OPTIONS if k in kwargs)
-        if given:
-            raise ValueError(f"push options {given} are not available for K32Z")
-        return _layer.fused_ep_moe_push(*args, weight_format=weight_format, **kwargs)
+    """Push dispatch. Every format, K32Z included, runs layer_k512.py (decode
+    combine, pair kernels, one-hot scale slab): K32Z differs only in its
+    expert FFN."""
     return _layer_k512.fused_ep_moe_push(*args, weight_format=weight_format, **kwargs)
 
 
@@ -86,7 +67,7 @@ PUSH_OPTIONS = (
     "fuse_metadata",
     "shared_absmax_reuse",
 )
-# K32Z builds on the exchange-table path also take the per-bucket schedule in
-# layer.K32Z_PUSH_RECIPES; it is chosen by the layer, not passed in.
+# K32Z builds take these options as K512 does, with no per-bucket settings of
+# their own (their FFN bodies loop as host.k32z_push_roll_plan chooses).
 
-__all__ = ["K512_ONLY_OPTIONS", "PUSH_OPTIONS", "fused_ep_moe_push"]
+__all__ = ["PUSH_OPTIONS", "fused_ep_moe_push"]

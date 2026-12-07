@@ -81,8 +81,11 @@ deferred layer gets the gmm layout here. The K32Z codes are relaid out to
 ``float4_e2m1fn_x2 [E, K, N/2]`` like the gmm layout's (no padding: N = 2 *
 2304 for w1), and the uint8 shift tables go flat, ``[E * rows, cols]``, built
 on the host and moved to the device like the scales above. Their op is built
-with ``weight_format=K32Z`` at 256-row tiles and 4-bit gate/up shift fields
-(``k32z.SERVING_GATE_UP_BITS``); both are in its name.
+with ``weight_format=K32Z`` and 4-bit gate/up shift fields
+(``k32z.SERVING_GATE_UP_BITS``). A shape it all-gathers runs 256-row tiles; a
+shape it pushes runs K512's push path at 128-row tiles, with K512's push
+options, padding and in-op shared expert (only the expert FFN differs). The
+field width and the tile rows are in its name.
 
 ``SGLANG_TPU_DSV41_FUSED_EP_DISPATCH`` sets how the op exchanges tokens:
 ``all_gather`` (the default), ``push`` (fused_moe_v2's push dispatch with
@@ -271,7 +274,10 @@ def _op_name(
         f"_s{_tag(routed_scaling_factor)}_i{logical_intermediate_size}"
     )
     if expert_format == fe.EXPERT_FORMAT_K32Z:
-        head = f"{head}_k32z_g{gate_up_bits}_c{fe.K32Z_CAPACITY}"
+        # Tile rows: a push op runs K512's push path at fe.CAPACITY; all-gather
+        # and auto name their all-gather tiles (auto pushes at fe.CAPACITY).
+        rows = fe.CAPACITY if dispatch == fe.DISPATCH_PUSH else fe.K32Z_CAPACITY
+        head = f"{head}_k32z_g{gate_up_bits}_c{rows}"
     else:
         head = f"{head}_c{fe.CAPACITY}_q{fe.RHS_QB}"
     return (
@@ -316,7 +322,7 @@ def _op_key(
         gate_up_bits = 0
     bound = int(push_max_rows) if dispatch == fe.DISPATCH_AUTO else 0
     if shared_limit:
-        # The in-op shared expert (K512 push): all twelve fields plus its limit.
+        # The in-op shared expert (push): all twelve fields plus its limit.
         return key + (
             str(expert_format),
             int(gate_up_bits),
@@ -1052,7 +1058,7 @@ def prepare_moe_layer_for_fused_ep(
     gate_up_bits = k32z.SERVING_GATE_UP_BITS if to_k32z else 0
     dispatch, push_max_rows = selected_dispatch(), fe.PUSH_MAX_ROWS
     shared_limit, shared_note = 0.0, ""
-    if not to_k32z and dispatch == fe.DISPATCH_PUSH and shared_inop_enabled():
+    if dispatch == fe.DISPATCH_PUSH and shared_inop_enabled():
         if moe.is_nextn:
             # A draft layer whose loaded shared expert is not the in-op FP8
             # SwiGLU keeps its replicated shared expert outside the op.
@@ -1632,12 +1638,12 @@ def shared_inop_operands(moe: torch.nn.Module) -> list:
 
 
 def push_pad_rows(t_local: int, key: tuple, *, log: bool = True) -> int:
-    """The row count a K512 push op runs ``t_local`` local rows at: the
-    smallest SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS bucket >= t_local. Else
-    t_local: all-gather (or auto above its bound), K32Z, the knob unset, or
+    """The row count a push op (K512 or K32Z) runs ``t_local`` local rows at:
+    the smallest SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS bucket >= t_local.
+    Else t_local: all-gather (or auto above its bound), the knob unset, or
     t_local in the set or above it. ``log=False``: a probe whose result may not
     be run (no pad line)."""
-    if len(key) < 10 or key[6] != fe.EXPERT_FORMAT_K512:
+    if len(key) < 10:
         return t_local
     dispatch, bound = key[8], key[9]
     if dispatch == fe.DISPATCH:
