@@ -3909,7 +3909,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             and kv_loc.untyped_storage().data_ptr()
             == r2t_tensor.untyped_storage().data_ptr()
         ):
-            r2t_pool._bump_page_table_version()
+            from sglang.srt.mem_cache.memory_pool import (
+                bump_row_safe_page_table_version,
+            )
+
+            ver = bump_row_safe_page_table_version(r2t_pool)
+            row_vers = getattr(r2t_tensor, "_tpu_row_versions", None)
+            req_idx = req.kv.req_pool_idx
+            if (
+                isinstance(row_vers, np.ndarray)
+                and req_idx is not None
+                and 0 <= req_idx < row_vers.shape[0]
+            ):
+                row_vers[req_idx] = ver
         else:
             r2t_pool.write(
                 (

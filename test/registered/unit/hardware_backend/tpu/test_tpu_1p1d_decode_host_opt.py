@@ -7855,5 +7855,170 @@ class TestTpu1P1DWave51TransferQueueCap(CustomTestCase):
             self.assertTrue(pq_radix.can_preallocate_unheld(4, (512, 0), (512, 0)))
 
 
+class TestWave53PreallocRowSafePageTableCache(unittest.TestCase):
+    def test_wave53_write_req_to_token_table_large_prefix_over_65536(self):
+        from sglang.srt.disaggregation.decode import DecodeReqToTokenPool
+        from sglang.srt.mem_cache.memory_pool import write_req_to_token_table
+
+        pool = DecodeReqToTokenPool(
+            size=4,
+            max_context_len=140000,
+            device="tpu",
+            enable_memory_saver=False,
+            pre_alloc_size=2,
+        )
+        r2t = pool.req_to_token
+        self.assertEqual(r2t.device.type, "cpu")
+        self.assertEqual(getattr(r2t, "_tpu_full_invalidate_ver", -1), 0)
+
+        vals = torch.arange(131072, dtype=torch.int32) + 1024
+        write_req_to_token_table(pool, (1, slice(0, 131072)), vals)
+        self.assertEqual(getattr(r2t, "_tpu_full_invalidate_ver", -1), 0)
+        ver = getattr(r2t, "_tpu_page_table_version", 0)
+        self.assertGreater(ver, 0)
+        self.assertEqual(int(r2t._tpu_row_versions[1]), ver)
+        self.assertTrue(torch.equal(r2t[1, :131072], vals))
+
+    def test_wave53_host_prealloc_row_safe_bump(self):
+        import sglang.srt.disaggregation.decode as decode_mod
+        from sglang.srt.disaggregation.decode import (
+            DecodePreallocQueue,
+            DecodeReqToTokenPool,
+        )
+        from sglang.srt.mem_cache.memory_pool import bump_row_safe_page_table_version
+
+        pool = DecodeReqToTokenPool(
+            size=4,
+            max_context_len=4096,
+            device="tpu",
+            enable_memory_saver=False,
+            pre_alloc_size=2,
+        )
+        r2t = pool.req_to_token
+        self.assertEqual(getattr(r2t, "_tpu_full_invalidate_ver", -1), 0)
+
+        pq = object.__new__(DecodePreallocQueue)
+        pq.req_to_token_pool = pool
+        pq.token_to_kv_pool_allocator = SimpleNamespace(page_size=512, device="cpu")
+        pq._host_staged_admission_stats = SimpleNamespace(
+            storage=SimpleNamespace(acquire=lambda rs: [2]),
+            uses_swa_tail=False,
+            last_window_tails=None,
+            is_swa_ring=False,
+            count_from_zero=False,
+            decode_radix_enabled=False,
+        )
+        pq._uses_swa_tail_prealloc = lambda: False
+        pq._required_alloc_tokens = lambda fill_len, prefix_len: fill_len - prefix_len
+        pq._alloc_for_decode_prealloc = (
+            lambda *a, **kw: r2t[2, :1024]
+        )
+        pq.tree_cache = SimpleNamespace(maybe_hand_to_session=lambda r: None)
+        pq.scheduler = SimpleNamespace(enable_hisparse=False)
+        req = SimpleNamespace(
+            rid="w53-prealloc",
+            origin_input_ids=[1] * 1024,
+            output_ids=[2],
+            kv=SimpleNamespace(
+                req_pool_idx=2,
+                kv_committed_len=1024,
+                commit_prealloc=lambda fl: None,
+            ),
+        )
+        r2t[2, :1024] = 512
+
+        orig_bump = bump_row_safe_page_table_version
+        with patch.object(decode_mod, "_is_tpu", True):
+            loc = DecodePreallocQueue._pre_alloc(pq, req)
+        self.assertEqual(loc.shape[0], 1024)
+        self.assertEqual(getattr(r2t, "_tpu_full_invalidate_ver", -1), 0)
+        ver = getattr(r2t, "_tpu_page_table_version", 0)
+        self.assertEqual(ver, 1)
+        self.assertEqual(int(r2t._tpu_row_versions[2]), ver)
+        self.assertEqual(orig_bump(pool), 2)
+
+    def test_wave53_same_rows_cache_reuses_and_patches_without_full_rebuild(self):
+        from sglang.srt.disaggregation.decode import DecodeReqToTokenPool
+        from sglang.srt.mem_cache.memory_pool import bump_row_safe_page_table_version
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang_tpu.attention_pallas_rpa_base import (
+            BaseTpuPallasRpaAttnBackend,
+            HostMetadataCache,
+        )
+        from sglang_tpu.envs import envs as tpu_envs
+
+        bs, page_size, pps = 2, 128, 4
+        pool = DecodeReqToTokenPool(
+            size=6,
+            max_context_len=pps * page_size,
+            device="tpu",
+            enable_memory_saver=False,
+            pre_alloc_size=2,
+        )
+        pool.write((1, slice(0, page_size)), torch.arange(page_size, dtype=torch.int32) + page_size)
+        pool.write((2, slice(0, page_size)), torch.arange(page_size, dtype=torch.int32) + 2 * page_size)
+
+        be = object.__new__(BaseTpuPallasRpaAttnBackend)
+        be.device = torch.device("cpu")
+        be._host_metadata_cache = HostMetadataCache()
+        be._page_stride = page_size
+        be.page_size = page_size
+        be.max_context_len = pps * page_size
+        be.req_to_token_pool = pool
+        be._is_hybrid_swa = False
+        be._swa_group_pages = None
+        be.token_to_kv_pool = SimpleNamespace(full_to_swa_index_mapping=None)
+        be._dcp = 1
+        be._host_page_cols = None
+        be.supports_shared_decode_batch = lambda b: False
+        be._value_metadata = lambda *, name, value, device: value.to(device)
+        be._value_metadata_fast = (
+            lambda *, name, value, device, own_cpu=False, skip_equal=False: value.to(device)
+        )
+
+        req_rows = torch.tensor([1, 2], dtype=torch.int32)
+        dist = torch.tensor([bs, bs, bs], dtype=torch.int32)
+        fb = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            spec_info=None,
+            seq_lens=torch.tensor([10, 10], dtype=torch.int32),
+            seq_lens_cpu=torch.tensor([10, 10], dtype=torch.int32),
+            req_pool_indices_cpu=req_rows,
+        )
+
+        with tpu_envs.SGLANG_TPU_RPA_CACHE_DECODE_PAGE_TABLE.override(True):
+            m1 = be._build_metadata_host(
+                fb, page_size, "cpu", bs, pool.req_to_token, pps, dist, bs
+            )
+            self.assertEqual(m1.page_indices.tolist(), [1, 0, 0, 0, 2, 0, 0, 0])
+
+            # Unrelated row 4 prealloc/alloc/free bumps page_table_ver by +3:
+            # running rows [1, 2] must reuse m1.page_indices with 0 rebuilds.
+            v = bump_row_safe_page_table_version(pool)
+            pool.req_to_token._tpu_row_versions[4] = v
+            bump_row_safe_page_table_version(pool)
+            bump_row_safe_page_table_version(pool)
+
+            with patch.object(
+                be, "_host_page_columns", side_effect=AssertionError("unexpected rebuild")
+            ):
+                m2 = be._build_metadata_host(
+                    fb, page_size, "cpu", bs, pool.req_to_token, pps, dist, bs
+                )
+            self.assertIs(m2.page_indices, m1.page_indices)
+
+            # Same rows, row 2 updated alongside unrelated row 4 bump (multi-step ver bump):
+            # incremental patch runs via dirty_dst (not full rebuild; row 1 copied).
+            pool.write(
+                (2, slice(page_size, 2 * page_size)),
+                torch.arange(page_size, dtype=torch.int32) + 7 * page_size,
+            )
+            bump_row_safe_page_table_version(pool)
+            m3 = be._build_metadata_host(
+                fb, page_size, "cpu", bs, pool.req_to_token, pps, dist, bs
+            )
+            self.assertEqual(m3.page_indices.tolist(), [1, 0, 0, 0, 2, 7, 0, 0])
+
+
 if __name__ == "__main__":
     unittest.main()

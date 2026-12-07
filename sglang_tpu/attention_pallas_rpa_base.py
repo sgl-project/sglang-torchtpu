@@ -1758,20 +1758,21 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                     and prev_req_raw.dtype == req_pool_indices_raw.dtype
                     and torch.equal(prev_req_raw, req_pool_indices_raw)
                 )
-                if same_rows and prev_meta == cache_meta:
+
+                def _reuse_cached_metadata(payload):
                     (
-                        page_indices_dev,
-                        swa_page_indices,
-                        swa_group_page_indices,
-                        page_indices_np,
-                        swa_pages_np,
-                        _swa_group_pages_np,
-                        mismatch_cache,
-                        shared_dist_cache,
-                    ) = prev_payload
-                    full_distribution = (
+                        c_page_indices_dev,
+                        c_swa_page_indices,
+                        c_swa_group_page_indices,
+                        c_page_indices_np,
+                        _c_swa_pages_np,
+                        _c_swa_group_pages_np,
+                        c_mismatch_cache,
+                        c_shared_dist_cache,
+                    ) = payload
+                    c_full_distribution = (
                         _build_shared_dist(
-                            page_indices_np, mismatch_cache, shared_dist_cache
+                            c_page_indices_np, c_mismatch_cache, c_shared_dist_cache
                         )
                         if want_shared_decode
                         else None
@@ -1780,17 +1781,20 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                         kv_lens=kv_lens,
                         cu_q_lens=cu_q_lens,
                         cu_kv_lens=cu_kv_lens,
-                        page_indices=page_indices_dev,
+                        page_indices=c_page_indices_dev,
                         distribution=distribution,
-                        full_decode_distribution=full_distribution,
+                        full_decode_distribution=c_full_distribution,
                         active_num_tokens=active_num_tokens,
-                        swa_page_indices=swa_page_indices,
-                        swa_group_page_indices=swa_group_page_indices,
+                        swa_page_indices=c_swa_page_indices,
+                        swa_group_page_indices=c_swa_group_page_indices,
                         dcp_kv_lens_global=dcp_kv_lens_global,
                         dcp_cp_rank=dcp_cp_rank,
                         decode_query_size=decode_query_size,
                         segments=segments,
                     )
+
+                if same_rows and prev_meta == cache_meta:
+                    return _reuse_cached_metadata(prev_payload)
                 prev_swa_group_pages_np = prev_payload[5]
                 can_patch_swa_group = prev_payload[2] is None or (
                     prev_swa_group_pages_np is not None
@@ -1907,8 +1911,23 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                             )
                 cur_row_state = _snapshot_row_state()
                 if (
-                    not same_rows
+                    same_rows
                     and prev_meta[1:] == cache_meta[1:]
+                    and prev_row_state is not None
+                    and cur_row_state is not None
+                    and cur_row_state[3] == prev_row_state[3]
+                    and np.array_equal(cur_row_state[1], prev_row_state[1])
+                    and np.array_equal(cur_row_state[2], prev_row_state[2])
+                ):
+                    self._cached_decode_page_tables = (
+                        cache_meta,
+                        prev_req_raw,
+                        prev_payload,
+                        cur_row_state,
+                    )
+                    return _reuse_cached_metadata(prev_payload)
+                if (
+                    prev_meta[1:] == cache_meta[1:]
                     and can_patch_swa_group
                     and prev_row_state is not None
                     and cur_row_state is not None
