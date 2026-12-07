@@ -42,7 +42,9 @@ def _scalar_layout(shapes):
     return tuple(layout)
 
 
-def _fill_query_tiles(starts, tiles, total_tokens, bq):
+def _fill_query_tiles(starts, tiles, total_tokens, bq, padding_dma=False):
+    if padding_dma:
+        return _fill_request_tiles(starts, tiles, total_tokens, bq)
     batch = starts.shape[0] - 1
 
     def request_body(request, first):
@@ -67,12 +69,51 @@ def _fill_query_tiles(starts, tiles, total_tokens, bq):
     return lax.fori_loop(0, batch + 1, request_body, jnp.int32(0))
 
 
+def _fill_request_tiles(starts, tiles, total_tokens, bq):
+    """SGLANG_TPU_DSV41_CSA2_PADDING_DMA: tile the request rows only; padding
+    rows from starts[B] onward get no tile (the kernel zeroes them by DMA)."""
+    batch = starts.shape[0] - 1
+    padding = _padding_start(starts, total_tokens)
+
+    def request_body(carry):
+        request, first, begin = carry
+        following = starts[request + 1]
+        end = jnp.minimum(following, padding)
+        count = pl.cdiv(jnp.maximum(end - begin, 0), bq)
+
+        def tile_body(local, unused):
+            offset = begin + local * bq
+            tile = (first + local) * 3
+            tiles[tile] = request
+            tiles[tile + 1] = offset
+            tiles[tile + 2] = jnp.minimum(bq, end - offset)
+            return None
+
+        lax.fori_loop(0, count, tile_body, None)
+        return request + 1, first + count, following
+
+    # Boundaries never decrease, so the requests after the first one that
+    # starts at the padding are empty: a decode bucket's unused request slots
+    # cost no loop iterations.
+    _, count, _ = lax.while_loop(
+        lambda carry: (carry[0] < batch) & (carry[2] < padding),
+        request_body,
+        (jnp.int32(0), jnp.int32(0), starts[0]),
+    )
+    return count
+
+
+def _padding_start(starts, total_tokens):
+    # Rows past the bucket are never tiled or zeroed, whatever starts[B] holds.
+    return jnp.clip(starts[starts.shape[0] - 1], 0, total_tokens)
+
+
 def build_query_tiles(
-    starts: jax.Array, total_tokens: int, bq: int
+    starts: jax.Array, total_tokens: int, bq: int, padding_dma: bool = False
 ) -> tuple[jax.Array, jax.Array]:
     capacity = min(total_tokens, pl.cdiv(total_tokens, bq) + starts.shape[0] - 1)
     tiles = jax.new_ref(jnp.zeros(capacity * 3, jnp.int32))
-    count = _fill_query_tiles(starts, tiles, total_tokens, bq)
+    count = _fill_query_tiles(starts, tiles, total_tokens, bq, padding_dma)
     return tiles[...].reshape(capacity, 3), count
 
 
@@ -165,12 +206,17 @@ def _csa2_kernel_impl(
     owners: str,
     uniform_tiles: bool,
     accumulators,
+    ordered_prologue: bool = False,
+    padding_dma: bool = False,
 ) -> None:
     """Persistent attention with one steady tile body and rotating buffers.
 
     Output rows land at query_offset onward. With ``owners`` "new" or
     "aliased", the main KV rows are also copied to the matching rows of the
-    [T', 512, 128] output, which "aliased" updates in place.
+    [T', 512, 128] output, which "aliased" updates in place. With
+    ``padding_dma`` padding rows (from starts[B] on) get no query tile: they
+    are zeroed in the attention output by DMA and left unspecified in the KV
+    output (no query tile reads them).
     """
     if owners == "aliased":
         _, _, out_hbm, kv_out_hbm, *scratch = refs
@@ -203,6 +249,8 @@ def _csa2_kernel_impl(
         staged_rope,
         staged_scales,
         staged_sems,
+        zeros,  # [bq, H, 512] BF16 zero block (padding_dma); else None
+        padding_sem,
     ) = scratch
     tokens, heads = positions_ref.shape[0], q_hbm.shape[1]
     bq = q_buf.shape[1]
@@ -230,10 +278,54 @@ def _csa2_kernel_impl(
 
         lax.fori_loop(0, count, tile_body, None)
     else:
-        count = _fill_query_tiles(plan_ref, tiles_ref, tokens, bq)
-        if bq == 1:
+        count = _fill_query_tiles(plan_ref, tiles_ref, tokens, bq, padding_dma)
+        if bq == 1 and not padding_dma:
             count = tokens
     mxu_heads = pl.cdiv(heads, 16) * 16
+
+    # SGLANG_TPU_DSV41_CSA2_PADDING_DMA: rows from starts[B]
+    # are output padding; zero them with DMAs instead of query tiles.
+    dma_padding = padding_dma and not fixed_tiles
+    padding_tiles = 0
+    if dma_padding:
+        padding = _padding_start(plan_ref, tokens)
+        # A call without request rows still runs one tile, of padding rows
+        # (request B, masked to zero), so the tile pipeline stays unconditional.
+        empty = count == 0
+
+        @pl.when(empty)
+        def _():
+            tiles_ref[0] = batch
+            tiles_ref[1] = 0
+            tiles_ref[2] = min(bq, tokens)
+
+        padding = jnp.where(empty, min(bq, tokens), padding)
+        count = jnp.maximum(count, 1)
+        padding_tiles = pl.cdiv(tokens - padding, bq)
+
+    def padding_copy(index):
+        start = padding + index * bq
+        size = jnp.minimum(bq, tokens - start)
+        return pltpu.make_async_copy(
+            zeros.at[pl.ds(0, size)],
+            out_hbm.at[pl.ds(query_offset + start, size)],
+            padding_sem.at[0],
+        )
+
+    def start_padding():
+        if not dma_padding:
+            return
+
+        @pl.when(padding_tiles > 0)
+        def _():
+            zeros[...] = jnp.zeros(zeros.shape, zeros.dtype)
+
+        lax.fori_loop(0, padding_tiles, lambda i, _: padding_copy(i).start(), None)
+
+    def wait_padding():
+        if not dma_padding:
+            return
+        lax.fori_loop(0, padding_tiles, lambda i, _: padding_copy(i).wait(), None)
 
     def safe_tile(tile):
         if isinstance(tile, int):
@@ -262,6 +354,17 @@ def _csa2_kernel_impl(
             )
             for i, (source, target, offset) in enumerate(sources)
         )
+
+    # SGLANG_TPU_DSV41_CSA2_ORDERED_PROLOGUE: without a KV owner
+    # to write, tile 0's main KV is waited only before its unpack, so its SWA
+    # work runs while the KV lands. Later tiles wait for all inputs up front: a
+    # wait inside a steady tile body stops the scheduler from overlapping the
+    # work around it.
+    defer_kv = ordered_prologue and has_main and kv_out_hbm is None
+
+    def early_copies(tile, bank):
+        copies = input_copies(tile, bank)
+        return copies[:1] + copies[2:] if defer_kv else copies
 
     def kv_copy(tile, bank):
         # Clamped tiles may rewrite rows of a neighbour with identical values.
@@ -448,6 +551,10 @@ def _csa2_kernel_impl(
 
                 @pl.when(tile + 1 < count)
                 def _():
+                    if ordered_prologue and first_tile:
+                        # Later tiles wait for their successor's pages in step().
+                        for copy in swa_copies(1, 1):
+                            copy.wait()
                     prepare(tile + 1, (sb + 1) & 3, 1 - bank)
 
         def preload_next(mxu):
@@ -650,6 +757,8 @@ def _csa2_kernel_impl(
             finish(tile - 1, 1 - bank)
         swa_qk_compute(0, bq)
         prepare_next()
+        if defer_kv and first_tile:
+            input_copies(tile, sb)[1].wait()
         main_unpack(indices)
         swa_qk_pop(0, bq)
         main_qk_compute(indices)
@@ -682,23 +791,45 @@ def _csa2_kernel_impl(
     for copy in staged:
         copy.start()
 
-    for i in range(4):
+    if ordered_prologue:
+        # Queue copies in the order they are waited for: tile 0's query, SWA
+        # pages and streamed metadata, its KV, then tile 1's SWA pages
+        # (compute(0) prepares them) ahead of tile 1's query and KV. A decode
+        # call has one or two tiles.
+        early = early_copies(0, 0)
+        late = input_copies(0, 0)[1:2] if defer_kv else ()
+        for copy in (early[0], *swa_copies(0, 0), *early[1:], *late):
+            copy.start()
+
+        @pl.when(count > 1)
+        def _():
+            for copy in (*swa_copies(1, 1), *input_copies(1, 1)):
+                copy.start()
+
+        first_started = 2
+    else:
+        first_started = 0
+
+    for i in range(first_started, 4):
 
         @pl.when(i < count)
         def _(*, i=i):
             start(i, i)
 
+    start_padding()
+
     for copy in staged:
         copy.wait()
-    for copy in (*input_copies(0, 0), *swa_copies(0, 0)):
+    for copy in (*early_copies(0, 0), *swa_copies(0, 0)):
         copy.wait()
     prepare(0, 0, 0)
 
-    # compute(0) prepares and stages tile 1 before the next iteration.
-    @pl.when(count > 1)
-    def _():
-        for copy in swa_copies(1, 1):
-            copy.wait()
+    if not ordered_prologue:
+        # compute(0) prepares and stages tile 1 before the next iteration.
+        @pl.when(count > 1)
+        def _():
+            for copy in swa_copies(1, 1):
+                copy.wait()
 
     if kv_out_hbm is not None:
         kv_copy(0, 0).start()
@@ -788,6 +919,8 @@ def _csa2_kernel_impl(
 
     output_copy(count - 1, (count - 1) % 2).wait()
 
+    wait_padding()
+
 
 def _csa2_kernel(
     *refs,
@@ -796,6 +929,8 @@ def _csa2_kernel(
     query_offset: int,
     owners: str,
     scalar_layout,
+    ordered_prologue: bool = False,
+    padding_dma: bool = False,
 ) -> None:
     """Use the uniform tile pipeline only after checking every request boundary."""
     if scalar_layout is None:
@@ -844,6 +979,8 @@ def _csa2_kernel(
             owners=owners,
             uniform_tiles=uniform,
             accumulators=accumulators,
+            ordered_prologue=ordered_prologue,
+            padding_dma=padding_dma,
         )
 
     if tokens != batch * bq:
@@ -859,6 +996,32 @@ def _csa2_kernel(
     lax.cond(uniform, lambda: run(True), lambda: run(False))
 
 
+def _ordered_prologue() -> bool:
+    """SGLANG_TPU_DSV41_CSA2_ORDERED_PROLOGUE, read at trace time."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return tpu_envs.SGLANG_TPU_DSV41_CSA2_ORDERED_PROLOGUE.get()
+
+
+@functools.cache
+def _log_padding_dma(tokens: int, batch: int, has_main: bool) -> None:
+    import logging
+
+    logging.getLogger(__name__).info(
+        "[csa2] padding rows zeroed by DMA: %d rows, %d request slots, %s",
+        tokens,
+        batch,
+        "main KV" if has_main else "SWA only",
+    )
+
+
+def _padding_dma() -> bool:
+    """SGLANG_TPU_DSV41_CSA2_PADDING_DMA, read at trace time."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return tpu_envs.SGLANG_TPU_DSV41_CSA2_PADDING_DMA.get()
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -868,6 +1031,8 @@ def _csa2_kernel(
         "query_offset",
         "new_owners",
         "packed_operands",
+        "ordered_prologue",
+        "padding_dma",
     ),
 )
 def csa2(
@@ -891,6 +1056,8 @@ def csa2(
     kv_out: jax.Array | None = None,
     new_owners: bool = False,
     packed_operands: bool = False,
+    ordered_prologue: bool | None = None,
+    padding_dma: bool | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Ragged CSA2 attention with FP32 scales and independent SWA visibility.
 
@@ -1011,6 +1178,9 @@ def csa2(
         return (out, kv_out) if destinations else jnp.zeros_like(q)
     bq = min(bq, tokens, 128 // (pl.cdiv(heads, 16) * 4))
     fixed_tiles = batch == 1 and tokens % bq == 0
+    padding_dma = _padding_dma() if padding_dma is None else padding_dma
+    if padding_dma and not fixed_tiles:
+        _log_padding_dma(tokens, batch, has_main)
     tile_capacity = (
         tokens // bq if fixed_tiles else min(tokens, pl.cdiv(tokens, bq) + batch)
     )
@@ -1083,6 +1253,10 @@ def csa2(
             query_offset=query_offset,
             owners=owners,
             scalar_layout=scalar_layout,
+            ordered_prologue=(
+                _ordered_prologue() if ordered_prologue is None else ordered_prologue
+            ),
+            padding_dma=padding_dma,
         ),
         out_shape=out_shape,
         input_output_aliases=aliases,
@@ -1123,6 +1297,12 @@ def csa2(
                     else None
                 ),
                 pltpu.SemaphoreType.DMA((3,)) if packed_operands else None,
+                (
+                    pltpu.VMEM((bq, heads, 512), jnp.bfloat16)
+                    if padding_dma and not fixed_tiles
+                    else None
+                ),
+                pltpu.SemaphoreType.DMA((1,)) if padding_dma else None,
             ),
         ),
         compiler_params=pltpu.CompilerParams(

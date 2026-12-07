@@ -53,6 +53,13 @@ B_ISSUE = (5, 6, 7)
 WEIGHT_PRIORITY = 1
 # All of v7's VMEM. A 320-token tile fits; 384 exceeds it by 224 KiB.
 VMEM_LIMIT_BYTES = 64 * 1024**2
+# A single tile of up to DECODE_TILE rows (decode, or a short prefill
+# remainder) needs ~40 MiB (wo_b weight windows and wo_a groups dominate).
+# Claiming all of VMEM there leaves XLA no room to keep the layer's small
+# live values (mHC gates, router weights) in VMEM across the call, so it
+# evicts them before it and fetches them back, exposed, after it.
+DECODE_TILE = 64
+DECODE_VMEM_LIMIT_BYTES = 48 * 1024**2
 MAX_TILE = 320
 # Just past MAX_TILE, two tiles each read the full weights, so the two-kernel
 # chain is faster until the chain's own cost catches up. v7, 50 calls each,
@@ -471,9 +478,30 @@ def _tile(
         out_copy(windows - 1).wait()
 
 
-def _call(x, wa, sa, wb, sb, out, *, tokens: int, count: int, start: int | None):
+def decode_vmem_limit(tokens: int, count: int, headroom: bool) -> int:
+    """Scoped VMEM for ``count`` tiles of ``tokens`` rows."""
+    if headroom and count == 1 and tokens <= DECODE_TILE:
+        return DECODE_VMEM_LIMIT_BYTES
+    return VMEM_LIMIT_BYTES
+
+
+def _call(
+    x,
+    wa,
+    sa,
+    wb,
+    sb,
+    out,
+    *,
+    tokens: int,
+    count: int,
+    start: int | None,
+    headroom: bool = False,
+):
     """``count`` tiles of ``tokens`` rows as grid steps (start None), or one
-    tile at a static ``start``, written into ``out`` (fresh when None)."""
+    tile at a static ``start``, written into ``out`` (fresh when None).
+    ``headroom`` (SGLANG_TPU_DSV41_DECODE_VMEM_SEAM): a single tile of up to
+    DECODE_TILE rows claims DECODE_VMEM_LIMIT_BYTES."""
     total, heads, head_dim = x.shape
     reduction, features = wa.shape
     width = features // (heads // HEADS_PER_GROUP)
@@ -515,7 +543,7 @@ def _call(x, wa, sa, wb, sb, out, *, tokens: int, count: int, start: int | None)
         input_output_aliases={} if out is None else {5: 0},
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
-            vmem_limit_bytes=VMEM_LIMIT_BYTES,
+            vmem_limit_bytes=decode_vmem_limit(tokens, count, headroom),
         ),
         name="fused_output_projection",
     )(*inputs)

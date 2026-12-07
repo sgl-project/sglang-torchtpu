@@ -16,6 +16,7 @@ from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
+from sglang_tpu.experimental.speculative import host_input_memo
 from sglang_tpu.experimental.speculative.host_verify_rows import (
     HostVerifyRows,
     record_host_rows,
@@ -100,8 +101,7 @@ def forward_draft_rows(
         # Pallas RPA plans the draft rows as an extend from host lengths.
         extend_prefix_lens=inputs.extend_prefix_lens,
         extend_seq_lens=inputs.extend_seq_lens,
-        extend_prefix_lens_cpu=(verify_input.seq_lens_cpu + offset).tolist()
-        + [0] * num_pad,
+        extend_prefix_lens_cpu=_prefix_lens(verify_input, offset) + [0] * num_pad,
         extend_seq_lens_cpu=[width] * bs + [0] * num_pad,
         extend_num_tokens=num_live_tokens,
         # Only the local field, as in the warmup batch: direct_compile pins
@@ -123,3 +123,10 @@ def forward_draft_rows(
     # Dynamo guards grad mode; the TPU warmup traced under no_grad.
     with torch.no_grad():
         return draft_runner.forward(forward_batch).logits_output
+
+
+def _prefix_lens(verify_input: TpuSpecVerifyInput, offset: int) -> list[int]:
+    memoized = host_input_memo.prefix_lens(verify_input, offset)
+    if memoized is not None:
+        return memoized
+    return (verify_input.seq_lens_cpu + offset).tolist()

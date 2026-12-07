@@ -66,6 +66,9 @@ def _policy(recorder):
         attn_backend=SimpleNamespace(decoder_replay=False),
     )
     policy._embeds_outside_graph = True
+    # EMBED_ROWS off: __init__ sets these (7d2e79074e reads them before each forward).
+    policy._embed_rows_pending = False
+    policy._embed_rows_max_tokens = 0
     return policy, table
 
 

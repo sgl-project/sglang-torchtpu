@@ -60,6 +60,16 @@ def _take_small(table, idx):
     return out.astype(jnp.int32).reshape(idx.shape)
 
 
+def _cumsum_small(x):
+    """jnp.cumsum of a short 1-D int vector as one masked sum: TPU lowers the
+    scan to a chain of reduce-windows, slices and a carry add, several small
+    serial ops at a few hundred elements."""
+    n = x.shape[0]
+    idx = jnp.arange(n, dtype=jnp.int32)
+    hit = idx[:, None] <= idx[None, :]
+    return jnp.sum(jnp.where(hit, x[:, None], 0), axis=0).astype(jnp.int32)
+
+
 # Above this many local tokens (prefill), local_sort_activations finds each
 # sorted row's token with a stable argsort instead of the one-hot count: the
 # count's [t_local * topk, t_local] matrix and its HIGHEST-precision matmul
@@ -123,17 +133,20 @@ def _sorted_tokens_by_argsort(pid, seg_end, *, t_local, topk):
     return jnp.where(jj < seg_end[-1], order // topk, jnp.int32(t_local - 1))
 
 
-def local_sort_tokens(my_pairs, my_counts, *, e_total, topk, bf16_counts=False):
+def local_sort_tokens(
+    my_pairs, my_counts, *, e_total, topk, bf16_counts=False, masked_cumsum=False
+):
     """`local_sort_activations` without the row gather: `(tok, seg_start)`,
     tok [t_local * topk] the source row of each expert-sorted row
-    (`bf16_counts`: see _sorted_tokens_by_count)."""
+    (`bf16_counts`: see _sorted_tokens_by_count; `masked_cumsum`: the segment
+    ends by _cumsum_small, the same integers)."""
     n = my_pairs.shape[0]
     t_local = n // topk
     my_pairs = my_pairs.astype(jnp.int32)
     my_counts = my_counts.astype(jnp.int32)
     valid = my_pairs < e_total
     pid = jnp.where(valid, my_pairs, e_total)
-    seg_end = jnp.cumsum(my_counts)
+    seg_end = _cumsum_small(my_counts) if masked_cumsum else jnp.cumsum(my_counts)
     seg_start_local = seg_end - my_counts
     if t_local > ARGSORT_MIN_TOKENS:
         tok_j = _sorted_tokens_by_argsort(pid, seg_end, t_local=t_local, topk=topk)
@@ -151,7 +164,7 @@ def local_sort_tokens(my_pairs, my_counts, *, e_total, topk, bf16_counts=False):
 
 
 def local_sort_activations(
-    my_pairs, my_counts, q_l, *, e_total, topk, bf16_counts=False
+    my_pairs, my_counts, q_l, *, e_total, topk, bf16_counts=False, masked_cumsum=False
 ):
     """Sort this shard's rows `q_l` by global expert, tokens ascending within.
 
@@ -164,7 +177,12 @@ def local_sort_activations(
     by counting; above ARGSORT_MIN_TOKENS a stable argsort (same result).
     """
     tok_j, seg_start_local = local_sort_tokens(
-        my_pairs, my_counts, e_total=e_total, topk=topk, bf16_counts=bf16_counts
+        my_pairs,
+        my_counts,
+        e_total=e_total,
+        topk=topk,
+        bf16_counts=bf16_counts,
+        masked_cumsum=masked_cumsum,
     )
     return q_l[tok_j], seg_start_local
 

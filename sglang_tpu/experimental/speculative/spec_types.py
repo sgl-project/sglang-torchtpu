@@ -15,8 +15,13 @@ import msgspec
 import torch
 
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang_tpu.experimental.speculative import host_input_memo
 from sglang_tpu.experimental.speculative.draft_info import HostPaddedDraftInput
-from sglang_tpu.experimental.speculative.spec_utils import pad_rows, padded_h2d
+from sglang_tpu.experimental.speculative.spec_utils import (
+    pad_rows,
+    padded_h2d,
+    padded_h2d_with_column,
+)
 
 
 class SpecState(NamedTuple):
@@ -192,16 +197,38 @@ class DraftBlockInputs(NamedTuple):
     extend_seq_lens: torch.Tensor
 
 
+class StepStartRows(NamedTuple):
+    """select_step_rows_packed's outputs (SGLANG_TPU_DSV41_STEP_START_ROWS): the
+    three step-start programs' outputs from one; no leaf repeats another
+    group's buffer (on TPU every leaf is its own buffer).
+
+    Attributes:
+      rows: the target verify rows (select_verify_rows_packed's).
+      draft_inputs: the block draft's inputs (build_draft_block_inputs').
+      ring_rows: commit's draft SWA ring rows (draft_ring_rows'), or None when
+        the draft writes no per-request ring.
+    """
+
+    rows: VerifyRows
+    draft_inputs: DraftBlockInputs
+    ring_rows: VerifyRows | None
+
+
 class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
     """Addressing for one verify step; the scheduler's plan already padded it to the bucket.
 
     Attributes:
-      verify_cache_candidates: [pbs, 2 * capacity] device int64 KV slots of
+      verify_cache_candidates: [pbs, 2 * capacity] device KV slots of
         [base, base + 2 * capacity); active verify rows are picked without a D2H sync.
-        None when the algorithm does not need token-slot addressing.
+        None when the algorithm does not need token-slot addressing, or when
+        verify_window_packed carries it.
       verify_cache_candidates_cpu: [bs, 2 * capacity] host copy of the live rows,
         which a hybrid-SWA draft maps to its SWA slots; None with no token slots.
-      committed_lens: [pbs] device int64 committed base, or None with no token slots.
+      committed_lens: [pbs] device committed base, or None with no token
+        slots or when verify_window_packed carries it.
+        The device window fields are window_dtype: int32 under
+        SGLANG_TPU_DSV41_EAGER_INT32_INPUTS (the worker passes it), else int64;
+        int32 uploads are range-checked on host.
       committed_lens_cpu: [bs] host committed base of the live rows (the upload's
         source), or None with no token slots.
       req_pool_indices: [pbs] device pool rows. 0 (reserved) marks padded rows
@@ -211,6 +238,10 @@ class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
       host_len_slack: Rows the host lengths may trail the device by.
       future_indices: The scheduler's spec_info.future_indices, None before the
         first overlap relay.
+      verify_window_packed: [pbs, 2 * capacity + 1] device, the two
+        fields above in one upload: verify_cache_candidates then committed_lens
+        as the last column (SGLANG_TPU_DSV41_VERIFY_INPUT_PACK); both of those
+        are None then. select_verify_rows_packed splits it in-program.
     """
 
     verify_cache_candidates: torch.Tensor | None
@@ -222,12 +253,23 @@ class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
     seq_lens_cpu: torch.Tensor
     host_len_slack: int
     future_indices: torch.Tensor | None
+    verify_window_packed: torch.Tensor | None = None
 
     @classmethod
     def from_batch(
-        cls, batch: ScheduleBatch, num_verify_rows: int, padded_bs: int
+        cls,
+        batch: ScheduleBatch,
+        num_verify_rows: int,
+        padded_bs: int,
+        *,
+        pack_window: bool = False,
+        window_dtype: torch.dtype = torch.int64,
     ) -> TpuSpecVerifyInput:
-        """Convert the algorithm's batch.spec_info; raise for types without a TPU window."""
+        """Convert the algorithm's batch.spec_info; raise for types without a TPU window.
+
+        pack_window uploads the window and the committed base as one tensor
+        (verify_window_packed); the host copies are kept either way.
+        """
         draft_input = batch.spec_info
         if not isinstance(draft_input, HostPaddedDraftInput):
             raise NotImplementedError(
@@ -264,16 +306,29 @@ class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
         # since an adaptive worker may have just switched to a shorter step.
         # The plan stays on host until the forward fixes its bucket;
         # 0 is the reserved row and slot.
+        upload_two = draft_input.needs_verify_cache_locs and not pack_window
         return cls(
+            # First, as the window upload was: the same place in the host loop.
+            verify_window_packed=(
+                padded_h2d_with_column(
+                    candidates,
+                    committed_lens,
+                    padded_bs,
+                    batch.device,
+                    dtype=window_dtype,
+                )
+                if draft_input.needs_verify_cache_locs and pack_window
+                else None
+            ),
             verify_cache_candidates=(
-                padded_h2d(candidates, padded_bs, batch.device)
-                if draft_input.needs_verify_cache_locs
+                padded_h2d(candidates, padded_bs, batch.device, window_dtype)
+                if upload_two
                 else None
             ),
             verify_cache_candidates_cpu=candidates,
             committed_lens=(
-                padded_h2d(committed_lens, padded_bs, batch.device)
-                if draft_input.needs_verify_cache_locs
+                padded_h2d(committed_lens, padded_bs, batch.device, window_dtype)
+                if upload_two
                 else None
             ),
             committed_lens_cpu=(
@@ -296,35 +351,66 @@ class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
 
     @classmethod
     def idle(
-        cls, *, verify_window_rows: int, padded_bs: int, device: str
+        cls,
+        *,
+        verify_window_rows: int,
+        padded_bs: int,
+        device: str,
+        pack_window: bool = False,
+        window_dtype: torch.dtype = torch.int64,
     ) -> TpuSpecVerifyInput:
         """All-padding addressing for a DP-attention rank with no requests.
 
         Every row holds pool row 0, slot 0 and host length 0, so RPA runs none.
+        pack_window gives the all-zero verify_window_packed instead of the two
+        separate window fields.
         """
         zeros = torch.zeros((padded_bs,), dtype=torch.int64)
         return cls(
-            verify_cache_candidates=torch.zeros(
-                (padded_bs, 2 * verify_window_rows), dtype=torch.int64
-            ).to(device, non_blocking=True),
+            verify_cache_candidates=(
+                None
+                if pack_window
+                else torch.zeros(
+                    (padded_bs, 2 * verify_window_rows), dtype=window_dtype
+                ).to(device, non_blocking=True)
+            ),
             verify_cache_candidates_cpu=torch.zeros(
                 (0, 2 * verify_window_rows), dtype=torch.int64
             ),
-            committed_lens=zeros.to(device, non_blocking=True),
+            committed_lens=(
+                None
+                if pack_window
+                else zeros.to(device, dtype=window_dtype, non_blocking=True)
+            ),
             committed_lens_cpu=torch.zeros((0,), dtype=torch.int64),
             req_pool_indices=zeros.to(device, non_blocking=True),
             req_pool_indices_cpu=zeros,
             seq_lens_cpu=torch.zeros((0,), dtype=torch.int64),
             host_len_slack=0,
             future_indices=None,
+            verify_window_packed=(
+                torch.zeros(
+                    (padded_bs, 2 * verify_window_rows + 1), dtype=window_dtype
+                ).to(device, non_blocking=True)
+                if pack_window
+                else None
+            ),
         )
 
     def kv_lens_after_rows(self, num_rows: int) -> tuple[torch.Tensor, int]:
         """Host [bs] KV length bound once num_rows rows past seq_lens are written."""
+        memoized = host_input_memo.kv_lens_after_rows(self, num_rows, None)
+        if memoized is not None:
+            return memoized
         kv_lens_cpu = self.seq_lens_cpu + num_rows + self.host_len_slack
         return kv_lens_cpu, int(kv_lens_cpu.sum())
 
     def padded_kv_lens_after_rows(self, num_rows: int) -> tuple[torch.Tensor, int]:
         """kv_lens_after_rows on [pbs] rows; 0 on padded rows keeps them inactive in RPA."""
+        memoized = host_input_memo.kv_lens_after_rows(
+            self, num_rows, self.req_pool_indices_cpu.shape[0]
+        )
+        if memoized is not None:
+            return memoized
         kv_lens_cpu, kv_lens_sum = self.kv_lens_after_rows(num_rows)
         return pad_rows(kv_lens_cpu, self.req_pool_indices_cpu.shape[0]), kv_lens_sum

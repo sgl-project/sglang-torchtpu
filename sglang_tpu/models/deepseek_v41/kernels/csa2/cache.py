@@ -36,18 +36,23 @@ def encode_csa2_kv(latent: jax.Array) -> tuple[jax.Array, jax.Array]:
     return jax.lax.bitcast_convert_type(words, jnp.int32), scales
 
 
-@functools.partial(jax.jit, static_argnames=("deep",))
+@functools.partial(jax.jit, static_argnames=("deep", "exact_rows"))
 def gather_csa2_kv_sc(
     words: jax.Array | tuple[jax.Array, jax.Array],
     scales: jax.Array | tuple[jax.Array, jax.Array],
     records: jax.Array,
     *,
     deep: bool = False,
+    exact_rows: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """SparseCore producer; invalid rows are zeroed once before any reuse.
 
     ``deep`` keeps three staging slots in flight and zeroes invalid rows with
     a masked DMA instead of clearing every slot with vector stores.
+    ``exact_rows`` (SGLANG_TPU_DSV41_CSA2_GATHER_EXACT_ROWS): the work is one
+    512-id query row per vector subcore, padded to a whole wave of subcores;
+    subcores past the last real row skip their gathers and writes, and the
+    outputs are exactly ``records.size`` rows. The real rows are unchanged.
     """
     banks = words if isinstance(words, tuple) else (words,)
     scale_banks = scales if isinstance(scales, tuple) else (scales,)
@@ -68,12 +73,25 @@ def gather_csa2_kv_sc(
         return jnp.zeros((*records.shape, 128), jnp.int32), jnp.zeros(
             records.shape, jnp.float32
         )
+    if exact_rows and records.size % 16384:
+        # 16,384 ids = a v7x subcore wave; an unpadded T runs the served program.
+        _log_exact_rows(int(records.shape[0]))
     if deep:
-        return _gather_sc_banked_deep(banks, scale_banks, records)
-    return _gather_sc_banked(banks, scale_banks, records)
+        return _gather_sc_banked_deep(banks, scale_banks, records, exact_rows)
+    return _gather_sc_banked(banks, scale_banks, records, exact_rows)
 
 
-def _gather_sc_banked(words, scales, records):
+@functools.cache
+def _log_exact_rows(rows: int) -> None:
+    # Engagement, once per traced row count.
+    import logging
+
+    logging.getLogger(__name__).info(
+        "[csa2] SC gather exact rows engaged: %d query rows (%d ids)", rows, rows * 512
+    )
+
+
+def _gather_sc_banked(words, scales, records, exact_rows=False):
     """Masked DMA into shared VMEM; no concatenated HBM cache.
 
     Two streams follow the latest epic banked gather's v7x DMA concurrency
@@ -92,6 +110,12 @@ def _gather_sc_banked(words, scales, records):
     count = records.size
     padding = -count % block
     indices = jnp.pad(records.reshape(-1), (0, padding), constant_values=-1)
+    # One unit = one subcore's lanes * subchunks (= 512) ids = one query row.
+    assert count % (lanes * subchunks) == 0, "ids must be whole 512-id query rows"
+    units = count // (lanes * subchunks)
+    # Without padding every subcore has a real row: the served program as is.
+    exact_rows = exact_rows and padding > 0
+    rows_out = count if exact_rows else count + padding
     mesh = plsc.VectorSubcoreMesh(
         num_cores=info.num_cores,
         num_subcores=info.num_subcores,
@@ -115,7 +139,14 @@ def _gather_sc_banked(words, scales, records):
         steps = subchunks // streams
 
         def outer(ids):
-            base = (pl.program_id(0) * cores + core) * subchunks * lanes
+            unit = pl.program_id(0) * cores + core
+            base = unit * subchunks * lanes
+            if exact_rows:
+                pl.when(unit < units)(functools.partial(body, ids, base))
+            else:
+                body(ids, base)
+
+        def body(ids, base):
 
             def gather(step, wait=False):
                 slot = step % 2
@@ -183,8 +214,8 @@ def _gather_sc_banked(words, scales, records):
         pl.kernel(
             kernel,
             out_type=(
-                jax.ShapeDtypeStruct((count + padding, 128), jnp.int32),
-                jax.ShapeDtypeStruct((count + padding,), jnp.float32),
+                jax.ShapeDtypeStruct((rows_out, 128), jnp.int32),
+                jax.ShapeDtypeStruct((rows_out,), jnp.float32),
             ),
             scratch_types=(
                 pltpu.VMEM((2, streams, lanes, 128), jnp.int32),
@@ -211,7 +242,7 @@ def _gather_sc_banked(words, scales, records):
     )
 
 
-def _gather_sc_banked_deep(words, scales, records):
+def _gather_sc_banked_deep(words, scales, records, exact_rows=False):
     """``_gather_sc_banked`` with three slots and DMA-zeroed invalid rows.
 
     The gather for step i + 2 is issued while step i's rows are written, so
@@ -234,6 +265,12 @@ def _gather_sc_banked_deep(words, scales, records):
     count = records.size
     padding = -count % block
     indices = jnp.pad(records.reshape(-1), (0, padding), constant_values=-1)
+    # One unit = one subcore's lanes * subchunks (= 512) ids = one query row.
+    assert count % (lanes * subchunks) == 0, "ids must be whole 512-id query rows"
+    units = count // (lanes * subchunks)
+    # Without padding every subcore has a real row: the served program as is.
+    exact_rows = exact_rows and padding > 0
+    rows_out = count if exact_rows else count + padding
     # One zero row per (subcore, stream, lane): concurrent invalid lanes read
     # distinct rows. When every lane gathered row 0, each negative id cost
     # ~40 ns (v7x); one row per lane shared by all subcores still cost ~5 ns.
@@ -265,7 +302,14 @@ def _gather_sc_banked_deep(words, scales, records):
         steps = subchunks // streams
 
         def outer(ids):
-            base = (pl.program_id(0) * cores + core) * subchunks * lanes
+            unit = pl.program_id(0) * cores + core
+            base = unit * subchunks * lanes
+            if exact_rows:
+                pl.when(unit < units)(functools.partial(body, ids, base))
+            else:
+                body(ids, base)
+
+        def body(ids, base):
 
             def gather(step, wait=False):
                 slot = step % slots
@@ -356,8 +400,8 @@ def _gather_sc_banked_deep(words, scales, records):
         pl.kernel(
             kernel,
             out_type=(
-                jax.ShapeDtypeStruct((count + padding, 128), jnp.int32),
-                jax.ShapeDtypeStruct((count + padding,), jnp.float32),
+                jax.ShapeDtypeStruct((rows_out, 128), jnp.int32),
+                jax.ShapeDtypeStruct((rows_out,), jnp.float32),
             ),
             scratch_types=(
                 pltpu.VMEM((slots, streams, lanes, 128), jnp.int32),

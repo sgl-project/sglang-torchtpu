@@ -271,9 +271,10 @@ def test_attn_tp2_pair_both_ranks_mask_by_the_group_count(monkeypatch, live_reqs
     assert counts == [live, live]
 
 
-# The count can be derived with the forward's attn-TP stamp (sharded=True under
-# DP attention) or unsharded (served). At attention TP 1 the two must be the same
-# number for every width, slot and live count.
+# 11dd5d4126 derived the count with the forward's attn-TP stamp (sharded=True under
+# DP attention); 46044ea58f derives it unsharded. At attention TP 1 the two must be
+# the same number for every width, slot and live count: that is what keeps the
+# TP1/DP8 lr2 pairs run on 11dd5d4126 valid for the folded 46044ea58f.
 _TP1_WIDTHS = [6, 12, 18, 24, 36, 48, 96, 192, 384, 768, 1536]
 
 
@@ -292,7 +293,7 @@ def test_attn_tp1_served_count_matches_the_stamped_derivation(
     monkeypatch, case, live_reqs
 ):
     # Served path twice at attention TP 1: as folded (unsharded), and with the
-    # derivation forced to the forward's stamp (sharded=True).
+    # derivation forced to the forward's stamp (sharded=True, 11dd5d4126's call).
     gather, slot, widths = case
     _patch_parallel(
         monkeypatch, attn_tp_size=1, attn_tp_rank=0, dp_widths=gather, slot=slot

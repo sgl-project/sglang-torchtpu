@@ -48,12 +48,9 @@ CONFIG["runtime_env"]["SGLANG_TPU_SHARED_COMPILE_COST_PROFILE"] = (
 )
 CONFIG["server_args"].update(
     {
-        # prefill_decode_interval off. The inherited pdi 4 with min_bs 8 never
-        # engaged at c4: _should_defer_prefill resets the countdown whenever this
-        # rank's running batch is below min_bs, and a c4 rank never holds 8
-        # running requests. Same
-        # scheduler decisions as before; a c4 pdi retune is pending.
-        "prefill_decode_interval": 0,
+        # prefill_decode_interval 64: part of the combined c4 set below (measured
+        # together with it, c4 pairs #3/#4; the pdi-only split is c4 pair #5).
+        "prefill_decode_interval": 64,
         "tpu_compile_bs": [1, 2, 4, 8, 16, 32, 64],
         "chunked_prefill_size": 16384,
         "max_prefill_tokens": 16384,
@@ -114,4 +111,119 @@ CONFIG["runtime_env"]["SGLANG_TPU_DIRECT_COMPILE_USE_FAST_RUNNER"] = "1"
 # host cycle 10.01 -> 9.96 ms). Caveat: unpaired tok/s 8,513 -> 8,190 (-3.8%) follows the
 # completed-request count in the replay window (651 -> 629, -3.4%), not per-request speed;
 # re-check if the next canonical c4 point shows tok/s down > 3% vs that arm A.
-apply_universal(CONFIG, name="c4")
+apply_universal(
+    CONFIG,
+    name="c4",
+    except_={
+        "SGLANG_TPU_DSV41_ENGRAM_HBM_SC_GATHER": (
+            "c4 runs the SparseCore gather offload instead (set to 0 in the c4 set"
+            " below; c4 pair #4 j-a2b8a906-050a-4452-b1a9: matched decode -3.3%,"
+            " no TensorCore contention); not for c16+"
+        ),
+    },
+)
+
+# Combined c4 set,
+# measured together with prefill_decode_interval 64 (above). Each switch is default-off
+# and exact unless noted; c4 only.
+#  - c4 pair #3 (j-44a70257-e1ae-446a-82c4, same pod, FAST): tok/s/chip 6,592 -> 7,220,
+#    p90 interactivity 307.9 -> 361.1; paired p90 1.171 [1.119, 1.322], median 1.189
+#    [1.173, 1.202]; matched decode -17.8%; p90 TTFT 0.6 -> 1.7 s (pdi 64). The host
+#    items and pdi 64 are not separated by this pair.
+#  - c4 pair #4 (j-a2b8a906-050a-4452-b1a9): lane a replicated #3 (live1 cycle 8.26 vs
+#    8.32 ms, p90 361.1 vs 361.1); + EXTEND_STAGE_CUT, KV_HANDBACK_LEAN,
+#    DIRECT_PREFIX_CACHE and the SparseCore gather offload: product 1.026, matched
+#    decode -3.3%, no TensorCore contention (dots x1.001).
+#  - GSM8K-1319 with real acceptance on this set (j-aa56cba0-d30c-4ffa-8559): 0.916,
+#    accepted length 3.532 (reference 0.918 / 3.537).
+_C4_SET = {
+    # device kernels and host riders
+    "SGLANG_TPU_DSV41_DECODE_VMEM_SEAM": "1",
+    "SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_TRIMS": "1",
+    "SGLANG_TPU_DSV41_FUSED_EP_SHARED_ABSMAX_REUSE": "1",
+    "SGLANG_TPU_DSV41_CSA2_ORDERED_PROLOGUE": "1",
+    "SGLANG_TPU_DSV41_CSA2_SHARED_ROPE_ROWS": "1",
+    "SGLANG_TPU_DSV41_CSA2_GATHER_EXACT_ROWS": "1",
+    "SGLANG_TPU_DSV41_CSA2_PADDING_DMA": "1",
+    "SGLANG_TPU_DSV41_QB_ROPE_ANY_ROWS": "1",
+    "SGLANG_TPU_DSV41_ROUTER_1024_ROW_TILE": "1",
+    "SGLANG_TPU_DSV41_ENGRAM_FUSED_CASTS": "1",
+    "SGLANG_TPU_DIRECT_COMPILE_KV_SWAP": "1",
+    "SGLANG_OPT_COMPILED_OP_STRIDE_CACHE": "1",
+    "SGLANG_TPU_SPEC_HOST_INPUT_MEMO": "1",
+    "SGLANG_TPU_DFLASH_KV_APPENDER_PRUNE_INPUTS": "1",
+    "SGLANG_TPU_SPEC_COMPILED_TAIL": "1",
+    # host launch path
+    "SGLANG_TPU_DSV41_LAUNCH_PREP_CUT": "1",
+    "SGLANG_TPU_DSV41_HOST_PAD_PREP": "1",
+    "SGLANG_TPU_NATIVE_MLP_SYNC_CACHE": "1",
+    "SGLANG_TPU_NATIVE_MLP_SYNC_SCALAR_CACHE": "1",
+    "SGLANG_TPU_DSV41_SLOT_TABLE_CACHE": "1",
+    "SGLANG_TPU_DSV41_DEVICE_ROWS_COMPILED": "1",
+    "SGLANG_TPU_DSV41_ENGRAM_STAGE_COMPILED": "1",
+    "SGLANG_TPU_DSV41_EXTEND_STAGE_CUT": "1",
+    "SGLANG_TPU_DSV41_EXTEND_SAMPLE_CUT": "1",  # numerics: covered by the GSM8K above
+    "SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_LEAN": "1",
+    "SGLANG_TPU_DSV41_DIRECT_PREFIX_CACHE": "1",
+    # host trims after the launch path (c4 pair #6, j-a6733774-52a8-4572-bd19: live1
+    # cycle 8.29 -> 7.90 ms, paired p90 1.022 [1.009, 1.045], median 1.040, matched
+    # decode -6.7%; GSM8K-1319 j-84b408e4-84b2-4d44-adb7: identical answers, AL 3.532)
+    "SGLANG_TPU_DSV41_SKIP_DEAD_DP_UPLOADS": "1",
+    "SGLANG_TPU_DSV41_DRAFT_EMITS_VERIFY_TOKENS": "1",
+    "SGLANG_TPU_DSV41_ENGRAM_STAGE_IN_VERIFY": "1",
+    # c4 combined set (single canonical arm j-d6450166-409a-4d9e-8541 vs published v10 c4
+    # baseline j-97c16237-444c-46fb-b282, same tree/image): tok/s/chip 8,459 -> 9,117,
+    # p90 interactivity 389.3 -> 408.6, paired p90 1.045 [1.034, 1.063], median 1.049,
+    # matched decode -5.3% (matched composite 1.052, raw 1.131); 0 new post-ready
+    # specializations. GSM8K-1319 real acceptance (j-743d7b95-5ef2-48cb-98f5): 0.907,
+    # accepted length 3.539 (FP8 head / Engram cols numerics; drafter changes are lossless).
+    "SGLANG_TPU_DSV41_OPROJ_CHIP_SPLIT": "1",
+    "SGLANG_TPU_DSV41_QB_ROPE_CHIP_SPLIT": "1",
+    "SGLANG_TPU_DSV41_MHC_QA_OVERLAP": "1",
+    "SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ": "1",
+    "SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8": "1",
+    "SGLANG_TPU_DSV41_ENGRAM_COLUMN_PARALLEL": "1",
+    "SGLANG_TPU_DSV41_MLP_SYNC_PYINTS": "1",
+    "SGLANG_TPU_DSV41_VERIFY_INPUT_PACK": "1",
+    # c4 set #9 (single canonical arm j-c6744d0b-b561-4d06-9f58 vs set #8 arm
+    # j-d6450166-409a-4d9e-8541, same image): p90 interactivity 408.6 -> 432.9, paired
+    # p90 1.060 [1.043, 1.074], median 1.048, matched composite 1.059 (raw 1.043; tok/s
+    # 9,117 -> 8,971 from window composition), live1 cycle 7.40 -> 7.13 ms; no new
+    # post-ready compile family. GSM8K-1319 real acceptance (j-1ef0fb2c): 0.907, identical
+    # answers. BAKE_SMALL_CONSTANTS is target-only and needs MARKOV_DROP_UNUSED_W1_SLICE.
+    "SGLANG_TPU_DSV41_BAKE_SMALL_CONSTANTS": "1",
+    "SGLANG_TPU_DSV41_MARKOV_DROP_UNUSED_W1_SLICE": "1",
+    "SGLANG_TPU_DSV41_PACKED_RESULT_D2H": "1",
+    "SGLANG_TPU_DSV41_LEAN_PREPARE_DECODE": "1",
+    "SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE": "1",
+    "SGLANG_TPU_DSV41_QB_ROPE_RESIDENT_HEAD": "1",
+    "SGLANG_TPU_DSV41_FUSED_EP_PUSH_HBM_STAGING_MIN_ROWS": "33",
+    # c4 set #10 (single canonical arm j-1dbc35fe-4fc4-45d9-a365, attempt 1, vs set #9
+    # arm j-c6744d0b-b561-4d06-9f58, same image): p90 interactivity 432.9 -> 442.0, paired
+    # p90 1.020 [1.005, 1.033], median 1.042, matched composite 1.018 (raw 1.034); live1
+    # cycle 7.13 -> 6.82 ms; post-ready compiles 33 -> 8. GSM8K-1319 real acceptance
+    # (j-b3d993b7-44ee-4ad2-b01b): 0.907, identical answers. RELAY_PAD needs
+    # VERIFY_INPUT_PACK; STAGEB_MEMO needs SLOT_TABLE_CACHE.
+    "SGLANG_TPU_DSV41_RELAY_PAD": "1",
+    "SGLANG_TPU_DSV41_STEP_START_ROWS": "1",
+    "SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE_CONSUMERS": "1",
+    "SGLANG_TPU_DSV41_STAGEB_MEMO": "1",
+    # c4 set #12 (single canonical arm j-66c8e769-faca-4749-b4b2 vs set #10 arm
+    # j-1dbc35fe-4fc4-45d9-a365, same image): p90 interactivity 442.0 -> 457.5, paired
+    # p90 1.0375 [1.022, 1.053], matched composite 1.039 (raw 1.037); 1-live cycle
+    # 7.16 -> 6.86 ms; post-ready compiles unchanged (8). All items bitwise / exact.
+    # EAGER_INT32_INPUTS needs RELAY_PAD (above); SWA_SC_PACK needs SWA_PUBLISH_PLAN.
+    "SGLANG_TPU_DSV41_OPROJ_PAIR_INKERNEL_PAD": "1",
+    "SGLANG_TPU_DSV41_SWA_SC_PACK": "1",
+    "SGLANG_TPU_PALLAS_FORI_NO_REMAINDER": "1",
+    "SGLANG_TPU_DSV41_PLAN_FLAT_SEG": "1",
+    "SGLANG_TPU_DSV41_EAGER_INT32_INPUTS": "1",
+    # SparseCore gather offload (c4 only): Engram HBM gather through XLA's
+    # SparseCore offload instead of the explicit SC gather. The explicit gather
+    # (SGLANG_TPU_DSV41_ENGRAM_HBM_SC_GATHER, default off) is a universal exception
+    # above, so it stays unset here.
+}
+CONFIG["runtime_env"].update(_C4_SET)
+CONFIG["runtime_env"]["LIBTPU_INIT_ARGS"] = CONFIG["runtime_env"][
+    "LIBTPU_INIT_ARGS"
+].replace("--xla_tpu_offload_gather_to_sparsecore=false ", "")

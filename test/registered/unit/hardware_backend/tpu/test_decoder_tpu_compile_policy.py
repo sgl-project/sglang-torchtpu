@@ -3134,6 +3134,27 @@ class TestDFlashCompilePolicy(_PolicyTestCase):
         self.assertIs(
             policy._compiled_kv_appender, compile_module.direct_compile.return_value
         )
+        self.assertFalse(kwargs["prune_unused_inputs"])
+
+    def test_kv_appender_prunes_unused_inputs_when_enabled(self):
+        from sglang_tpu.envs import envs as tpu_envs
+
+        policy, _ = self._make_dflash_policy(tracer="direct")
+        worker = SimpleNamespace(
+            append_target_hidden_to_draft_kv_by_loc_tpu=MagicMock(),
+        )
+        compile_module_name = "sglang_tpu.compilation.direct_compile"
+        compile_module = ModuleType(compile_module_name)
+        compile_module.direct_compile = MagicMock(return_value=MagicMock())
+
+        with (
+            patch.dict(sys.modules, {compile_module_name: compile_module}),
+            tpu_envs.SGLANG_TPU_DFLASH_KV_APPENDER_PRUNE_INPUTS.override(True),
+        ):
+            policy._ensure_kv_appender(worker)
+
+        kwargs = compile_module.direct_compile.call_args.kwargs
+        self.assertTrue(kwargs["prune_unused_inputs"])
 
     def test_kv_appender_specialization_key_separates_verify_and_extend(self):
         common = dict(

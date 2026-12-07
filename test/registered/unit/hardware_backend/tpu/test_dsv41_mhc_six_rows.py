@@ -130,5 +130,72 @@ class SixRowsTraceTest(CustomTestCase):
         )
 
 
+@unittest.skipUnless(_HAS_JAX, "requires JAX")
+class DecodeVmemSeamModeTest(CustomTestCase):
+    def test_predicate_caps_at_64_rows(self):
+        from sglang_tpu.models.deepseek_v41.kernels.mhc import shifted_post_pre_rms as k
+
+        with tpu_envs.SGLANG_TPU_DSV41_DECODE_VMEM_SEAM.override(False):
+            self.assertFalse(k.vmem_seam_mode(6))
+        with tpu_envs.SGLANG_TPU_DSV41_DECODE_VMEM_SEAM.override(True):
+            for rows in (6, 12, 16, 24, 48, 64):
+                self.assertTrue(k.vmem_seam_mode(rows), rows)
+            # 65..128 unpinned without the o-proj headroom was a measured loss.
+            for rows in (65, 80, 96, 128, 192):
+                self.assertFalse(k.vmem_seam_mode(rows), rows)
+
+    def test_engagement_logged_once_per_path_and_rows(self):
+        from sglang_tpu.models.deepseek_v41.kernels.mhc import shifted_post_pre_rms as k
+
+        k._VMEM_SEAM_LOGGED.clear()
+        with tpu_envs.SGLANG_TPU_DSV41_DECODE_VMEM_SEAM.override(True):
+            with self.assertLogs(k.__name__, level="INFO") as logs:
+                k.vmem_seam_mode(16, "boundary_qa")
+                k.vmem_seam_mode(16, "boundary_qa")
+                k.vmem_seam_mode(96, "shifted")
+        self.assertEqual(
+            logs.output,
+            [
+                f"INFO:{k.__name__}:decode_vmem_seam used=True rows=16 path=boundary_qa",
+                f"INFO:{k.__name__}:decode_vmem_seam used=False rows=96 path=shifted",
+            ],
+        )
+
+
+def _traced_seam(fn, args, *, six, seam):
+    with tpu_envs.SGLANG_TPU_DSV41_DECODE_VMEM_SEAM.override(seam):
+        return str(_traced(fn, args, six))
+
+
+@unittest.skipUnless(_HAS_JAX, "requires JAX")
+class DecodeVmemSeamTraceTest(SixRowsTraceTest):
+    """SGLANG_TPU_DSV41_DECODE_VMEM_SEAM: the seam's x operand is memory space
+    ANY with no HBM constraint up to 64 rows; off, and above 64 rows, the traced
+    program is the pinned one."""
+
+    def _check(self, make_fn, qa):
+        engaged = [(t, six) for t in (6, 12, 24) for six in (False, True)]
+        engaged += [(t, False) for t in (16, 48) + (() if qa else (64,))]
+        for t, six in engaged:
+            rows = t if six else -(-t // 16) * 16
+            args = self._args(t, qa)
+            off = _traced_seam(make_fn(), args, six=six, seam=False)
+            on = _traced_seam(make_fn(), args, six=six, seam=True)
+            x_any = f"Ref<any>{{bf16[{rows},5120]}}"
+            x_pin = "with_memory_space_constraint[memory_space=hbm] "
+            self.assertNotIn(x_any, off, (t, six))
+            self.assertIn(x_any, on, (t, six))
+            self.assertEqual(on.count(x_pin), off.count(x_pin) - 1, (t, six))
+            self.assertNotIn(f"bf16<hbm>[{rows},5120] = with_memory_space", on)
+            self.assertIn(f"bf16<hbm>[{rows},5120] = with_memory_space", off)
+        # Above the cap (and the qa chain's single-tile 96) nothing changes.
+        for t in (65, 96) if not qa else (96,):
+            args = self._args(t, qa)
+            off = _traced_seam(make_fn(), args, six=False, seam=False)
+            on = _traced_seam(make_fn(), args, six=False, seam=True)
+            self.assertEqual(on, off, t)
+            self.assertNotIn("Ref<any>", on, t)
+
+
 if __name__ == "__main__":
     unittest.main()

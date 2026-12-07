@@ -36,6 +36,7 @@ _OP = None
 _ROPE_OP = None
 _OP_LOCK = Lock()
 _ENGAGEMENT_LOGGED: set = set()
+_OVERLAP_LOGGED: set = set()
 # id(normed attention input) -> (weakref to it, q_lora, kv): the boundary's
 # chain results, taken by that attention's prepare_mqa_qkv in the same trace.
 _PRECOMPUTED: dict = {}
@@ -57,6 +58,32 @@ def _log_engagement(rows: int, used: bool, why: str = "") -> None:
             used,
             f" why={why}" if why else "",
         )
+
+
+def _qa_overlap_mode(rows: int, path: str, chunks: int) -> bool:
+    """SGLANG_TPU_DSV41_MHC_QA_OVERLAP, read at trace time. Logs once per
+    (rows, path) while the flag is on."""
+    from sglang_tpu.models.deepseek_v41.kernels.qa_chain import DMA_DEPTH
+
+    if not tpu_envs.SGLANG_TPU_DSV41_MHC_QA_OVERLAP.get():
+        return False
+    # The wait-all epilogue needs every weight chunk issued at kernel entry.
+    used = chunks <= DMA_DEPTH
+    if (rows, path) not in _OVERLAP_LOGGED:
+        _OVERLAP_LOGGED.add((rows, path))
+        if used:
+            logger.info(
+                "[dsv41] site=mhc_qa_overlap used=%s rows=%d path=%s", used, rows, path
+            )
+        else:
+            logger.info(
+                "[dsv41] site=mhc_qa_overlap used=%s rows=%d path=%s why=chunks=%d",
+                used,
+                rows,
+                path,
+                chunks,
+            )
+    return used
 
 
 def _boundary_qa_body(
@@ -85,12 +112,20 @@ def _boundary_qa_body(
     """#2411's ``_shifted_jax`` plus the qa_chain epilogue, rows padded to 16.
     With ``rope_positions`` / ``rope_table`` the epilogue also RoPEs kv."""
     from sglang_tpu.models.deepseek_v41.kernels.mhc import shifted_post_pre_rms as mhc
-    from sglang_tpu.models.deepseek_v41.kernels.qa_chain import qa_chain_epilogue
+    from sglang_tpu.models.deepseek_v41.kernels.qa_chain import (
+        CHUNK_N,
+        qa_chain_epilogue,
+    )
 
     t = residual.shape[0]
     rows = padded_rows(t)
-    six_rows = mhc.six_rows_mode(
-        t, "boundary_qa_rope" if rope_table is not None else "boundary_qa"
+    path = "boundary_qa_rope" if rope_table is not None else "boundary_qa"
+    six_rows = mhc.six_rows_mode(t, path)
+    unpinned = mhc.vmem_seam_mode(t if six_rows else rows, path)
+    overlap = _qa_overlap_mode(
+        t,
+        path + "/six_rows" * six_rows + "/vmem_seam" * unpinned,
+        qa_weight.shape[1] // CHUNK_N,
     )
     if rows != t and not six_rows:
         # Zero rows stay finite (rsqrt(0 + eps) * 0) and are sliced off.
@@ -114,6 +149,7 @@ def _boundary_qa_body(
         cos_sin,
         q_rank=q_rank,
         eps=qa_eps,
+        overlap=overlap,
     )
     outs = mhc.shifted_post_pre_rms(
         y,
@@ -135,6 +171,7 @@ def _boundary_qa_body(
         early_prep=True,
         epilogue=epilogue,
         logical_rows=t if six_rows else None,
+        unpinned_seam_inputs=unpinned,
     )
     if six_rows:
         # The mHC outputs come back unpadded; the epilogue's at the padded tile.

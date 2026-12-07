@@ -15,6 +15,7 @@ from __future__ import annotations
 import functools
 import itertools
 import logging
+import sys
 
 import torch
 
@@ -28,7 +29,13 @@ from sglang.srt.model_executor.forward_batch_info import (
     ForwardMode,
     PPProxyTensors,
 )
-from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_parallel,
+    get_schedule,
+    get_spec,
+)
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.draft_worker_common import make_draft_block_spec_info
@@ -43,6 +50,7 @@ from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolic
 from sglang_tpu.compilation.recompilation_checker import (
     snapshot_recompilation_baseline,
 )
+from sglang_tpu.experimental.speculative import relay_pad
 from sglang_tpu.experimental.speculative.base_spec_worker import (
     TpuSpecWorker,
 )
@@ -64,7 +72,9 @@ from sglang_tpu.experimental.speculative.spec_ops import (
     TARGET_CANDIDATES,
     build_draft_block_inputs,
     draft_ring_rows,
+    select_step_rows_packed,
     select_verify_rows,
+    select_verify_rows_packed,
 )
 from sglang_tpu.experimental.speculative.spec_types import (
     AcceptResult,
@@ -72,13 +82,18 @@ from sglang_tpu.experimental.speculative.spec_types import (
     CommitResult,
     DraftResult,
     SpecState,
+    StepStartRows,
     TpuSpecVerifyInput,
     VerifyRows,
 )
 from sglang_tpu.experimental.speculative.spec_utils import (
+    check_int32_limits,
+    eager_int32,
     pad_rows,
     padded_h2d,
+    padded_h2d_with_column,
     prompt_positions,
+    spec_int_dtype,
 )
 from sglang_tpu.sampler import distributed_top_k_candidate_width_for_model
 
@@ -89,6 +104,14 @@ _DRAFT_WORKER_CLS: dict[SpeculativeAlgorithm, type[TpuBlockDraftWorker]] = {
 
 
 logger = logging.getLogger(__name__)
+
+
+def freeze_dsv41_compiled_rows() -> None:
+    """SGLANG_TPU_DSV41_DEVICE_ROWS_COMPILED: no specialization after startup (a
+    no-op unless the DSV4.1 attention backend is loaded)."""
+    backend = sys.modules.get("sglang_tpu.models.deepseek_v41.attention_backend")
+    if backend is not None:
+        backend.freeze_compiled_rows()
 
 
 def committed_verify_ids(
@@ -102,7 +125,98 @@ def committed_verify_ids(
     return torch.cat([bonus_tokens.view(-1, 1), accept_tokens.clamp_min(0)], dim=1)
 
 
+def _compiled_tail_engram_owner(hasher, enabled=None):
+    """The DSV4.1 device-owned Engram history that commit() feeds through the
+    compiled commit inputs (SGLANG_TPU_SPEC_COMPILED_TAIL), else None. enabled is
+    the flag as the worker cached it at init; None reads the env (old callers)."""
+    if hasher is None:
+        return None
+    if enabled is None:
+        from sglang_tpu.envs import envs as tpu_envs
+
+        enabled = tpu_envs.SGLANG_TPU_SPEC_COMPILED_TAIL.get()
+    if not enabled:
+        return None
+    from sglang_tpu.models.deepseek_v41.engram_host import device_history
+
+    return device_history(hasher)
+
+
+def _relay_step(
+    hasher,
+    relay: relay_pad.PaddedSpecFutureMap,
+    *,
+    prev_bonus_tokens: torch.Tensor,
+    accept: AcceptResult,
+    req_pool_indices: torch.Tensor,
+    index: torch.Tensor,
+) -> tuple:
+    """(history owner, compiled op, tensor args) of relay pad's decode step for a
+    verify's accept: the device history's commit, then the relay of the accept's
+    bucket rows."""
+    from sglang_tpu.models.deepseek_v41.engram_host import (
+        _MM_PAD_SHIFT_VALUE,
+        device_history,
+    )
+
+    owner = device_history(hasher)
+    op = relay_pad.decode_relay_op(owner.commit_op, _MM_PAD_SHIFT_VALUE)
+    args = (
+        owner.history,
+        prev_bonus_tokens,
+        accept.accept_tokens,
+        req_pool_indices,
+        accept.accept_lens,
+        relay.new_seq_lens_buf,
+        relay.output_tokens_buf,
+        index,
+        accept.next_seq_lens,
+        accept.bonus_tokens,
+    )
+    return owner, op, args
+
+
+def _host_seq_lens(batch: ScheduleBatch) -> torch.Tensor | None:
+    """The extend's seq lens on the host: the tensor itself, or its host mirror
+    when it matches (shape, and sum when the batch records one); else None."""
+    seq_lens, mirror = batch.seq_lens, batch.seq_lens_cpu
+    host = seq_lens if seq_lens.device.type == "cpu" else mirror
+    if (
+        not isinstance(host, torch.Tensor)
+        or host.device.type != "cpu"
+        or host.shape != seq_lens.shape
+        or (batch.seq_lens_sum is not None and int(host.sum()) != batch.seq_lens_sum)
+    ):
+        return None
+    return host
+
+
+_EXTEND_RELAY_FALLBACK_LOGGED = False
+
+
+def _log_extend_relay_fallback() -> None:
+    global _EXTEND_RELAY_FALLBACK_LOGGED
+    if not _EXTEND_RELAY_FALLBACK_LOGGED:
+        _EXTEND_RELAY_FALLBACK_LOGGED = True
+        logger.warning(
+            "SGLANG_TPU_DSV41_RELAY_PAD: an extend without a host seq-lens mirror "
+            "relays its live rows (one program per request count)"
+        )
+
+
 class TpuBlockSpecWorker(TpuSpecWorker):
+    # step, the idle step and commit's SWA re-select take select_verify_rows_packed.
+    # Not inherited (_verify_input_pack_decision): a subclass opts in itself.
+    _supports_verify_input_pack = True
+    # SGLANG_TPU_DSV41_PACKED_RESULT_D2H: commit's draft KV writer packs the
+    # result. Not inherited (packed_result_d2h_decision): a subclass opts in itself.
+    _supports_packed_result_d2h = True
+    # SGLANG_TPU_DSV41_STEP_START_ROWS: step, the idle step builder, draft and
+    # commit take select_step_rows_packed's outputs. Not inherited
+    # (_step_start_rows_decision): a subclass opts in itself.
+    _supports_step_start_rows = True
+    _supports_eager_int32 = True
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -127,14 +241,51 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 f"must equal gamma + 1 = {self.num_verify_rows}."
             )
         self._block_draft_worker = draft_worker
+        if eager_int32() and not self._spec_algorithm.is_dspark():
+            # Only DSpark's draft producers (greedy_markov_drafts) emit int32.
+            raise NotImplementedError(
+                "SGLANG_TPU_DSV41_EAGER_INT32_INPUTS supports DSpark only, not "
+                f"{self._spec_algorithm}"
+            )
+        if eager_int32() and not self._relay_pad:
+            # The scheduler's FutureMap keeps int64 buffers: each decode's
+            # publish / stash would cast the int32 rows back, an eager launch.
+            raise NotImplementedError(
+                "SGLANG_TPU_DSV41_EAGER_INT32_INPUTS needs SGLANG_TPU_DSV41_RELAY_PAD"
+            )
+        if eager_int32() and self._sampled_drafts:
+            # Only the greedy draft graph emits int32 drafts; the eager sampled
+            # chain keeps the sampler's int64.
+            raise NotImplementedError(
+                "SGLANG_TPU_DSV41_EAGER_INT32_INPUTS needs greedy drafts (DP attention)"
+            )
+        # The base __init__ decided self._packed_result_d2h (from _spec_algorithm,
+        # set above). The draft's precompile (init_cuda_graphs) then warms the
+        # verify KV append with commit's pack_tokens, the only form serving calls.
+        draft_worker.pack_result_d2h = self._packed_result_d2h
+        # SGLANG_TPU_SPEC_COMPILED_TAIL is fixed for the process: read once here,
+        # not in every commit() (off-path inertness).
+        from sglang_tpu.envs import envs as tpu_envs
+
+        self._compiled_tail_flag = bool(tpu_envs.SGLANG_TPU_SPEC_COMPILED_TAIL.get())
         self._draft_runner = draft_worker.model_runner
+        self._init_draft_verify_tokens()
         self._mask_token_id = draft_worker.mask_token_id
         self._draft_block_width = draft_worker.block_width
         self._draft_block_spec_info = make_draft_block_spec_info(
             draft_token_num=self._draft_block_width, device=self.device
         )
+        # Fixed for the process and alike on every rank: env flags and the
+        # worker type only (after the base decided _verify_input_pack).
+        self._step_start_rows = _step_start_rows_decision(self)
+        # Whether the step-start op also returns commit's draft ring rows: the
+        # draft pool exists only from init_cuda_graphs (_init_step_start_ring).
+        self._step_start_ring = False
 
     def init_cuda_graphs(self) -> None:
+        self._check_int32_limits()
+        # Before the base warmups, which warm the step-start op's ring form.
+        self._init_step_start_ring()
         super().init_cuda_graphs()
         # Under PP (pp_size > 1), TpuBlockSpecWorker only runs on the last stage
         # of a non-decode (PD prefill) server, which projects extend draft KV and
@@ -158,7 +309,14 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         if _fused_mixed() and self._dp_attention:
             self._warmup_mixed_fused()
         # The base snapshot ran before these block-draft warmups.
-        snapshot_recompilation_baseline()
+        if self._relay_pad:
+            # Relay pad's compiled-op warmups compile asynchronously: wait first.
+            self._snapshot_warm_baseline()
+        else:
+            snapshot_recompilation_baseline()
+        # Startup compilation (target verify + draft block) is complete: DSV4.1's
+        # compiled device rows serve only the keys compiled so far.
+        freeze_dsv41_compiled_rows()
 
     def draft(
         self,
@@ -170,21 +328,27 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         del batch
         state = bucket.state
         bs = state.seq_lens.shape[0]
-        block_hidden, graph_draft_tokens, draft_lattice = self._forward_draft_block(
-            state=state,
-            live_mask=bucket.live_mask,
-            rows=rows,
-            verify_input=verify_input,
+        block_hidden, graph_draft_tokens, draft_lattice, graph_verify_tokens = (
+            self._forward_draft_block(
+                state=state,
+                live_mask=bucket.live_mask,
+                rows=rows,
+                verify_input=verify_input,
+            )
         )
         # No confidence budget yet: every bucket verifies all gamma drafts.
         num_verify_drafts = self._all_drafts[bs]
         temperatures, top_ks = bucket.temperatures, bucket.top_ks
         if temperatures is None or top_ks is None or not self._sampled_drafts:
             # The draft graph already drafted greedily (sample_draft_tokens_tpu).
+            draft_tokens = self._sync_greedy_drafts(graph_draft_tokens)
             return DraftResult(
-                draft_tokens=self._sync_greedy_drafts(graph_draft_tokens),
+                draft_tokens=draft_tokens,
                 draft_logits=None,
                 num_verify_drafts=num_verify_drafts,
+                verify_tokens=self._greedy_verify_tokens(
+                    graph_verify_tokens, state.bonus_tokens, draft_tokens
+                ),
             )
         sampled = self._sample_draft_block(
             block_hidden,
@@ -233,6 +397,44 @@ class TpuBlockSpecWorker(TpuSpecWorker):
     def _sync_greedy_drafts(self, draft_tokens: torch.Tensor) -> torch.Tensor:
         return self._tp_sync.sync(SpecTpSyncSite.SPEC_DRAFT_GREEDY, draft_tokens)
 
+    def _init_draft_verify_tokens(self) -> None:
+        """Read SGLANG_TPU_DSV41_DRAFT_EMITS_VERIFY_TOKENS once, before the draft
+        warmup (init_cuda_graphs): on, mark the draft model so its traced block
+        forward returns the verify tokens; off, nothing is imported or marked."""
+        from sglang_tpu.envs import envs as tpu_envs
+
+        self._draft_verify_tokens_flag = bool(
+            tpu_envs.SGLANG_TPU_DSV41_DRAFT_EMITS_VERIFY_TOKENS.get()
+        )
+        if self._draft_verify_tokens_flag:
+            from sglang_tpu.models.deepseek_v41 import draft_verify_tokens
+
+            draft_verify_tokens.mark(self._draft_runner.model)
+
+    def _emits_verify_tokens(self) -> bool:
+        """The flag as _init_draft_verify_tokens read it (the draft model's mark)."""
+        return getattr(self, "_draft_verify_tokens_flag", False)
+
+    def _greedy_verify_tokens(
+        self,
+        graph_verify_tokens: torch.Tensor | None,
+        bonus_tokens: torch.Tensor,
+        draft_tokens: torch.Tensor,
+    ) -> torch.Tensor | None:
+        """The draft program's verify tokens for the greedy drafts, or None:
+        verify() then builds them (build_verify_tokens). Every rank takes the same
+        branch: it depends on the flag, the draft program and the sync sites only."""
+        if not self._emits_verify_tokens():
+            return None
+        from sglang_tpu.models.deepseek_v41 import draft_verify_tokens
+
+        return draft_verify_tokens.pick(
+            graph_verify_tokens,
+            bonus_tokens=bonus_tokens,
+            draft_tokens=draft_tokens,
+            greedy_synced=self._tp_sync.enabled(SpecTpSyncSite.SPEC_DRAFT_GREEDY),
+        )
+
     def commit(
         self,
         batch: ScheduleBatch,
@@ -248,13 +450,38 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             "verify hidden must keep the batch bucket rows"
         )
         if _device_draft_ring_rows(self._block_draft_worker):
-            rows = _device_ring_rows(rows, state.req_pool_indices)
+            start = self._step_start
+            if start is not None and start.ring_rows is not None and start.rows is rows:
+                # Built with these rows at step start (select_step_rows_packed).
+                rows = start.ring_rows
+            else:
+                rows = _device_ring_rows(rows, state.req_pool_indices)
             swa_candidates = None
         else:
             swa_candidates = self._draft_swa_candidates(verify_input)
-        if swa_candidates is not None:
+        if swa_candidates is not None and self._verify_input_pack:
+            # The device committed base rides in the packed upload: re-pack it
+            # from its host copy with the SWA window (still one upload). An idle
+            # step packs its 0-row window and 0 lengths: all padding, as before.
+            rows = select_verify_rows_packed(
+                padded_h2d_with_column(
+                    swa_candidates,
+                    verify_input.committed_lens_cpu,
+                    rows.cache_locs.shape[0],
+                    self.device,
+                    dtype=self._spec_int_dtype,
+                ),
+                state.seq_lens,
+                self.num_verify_rows,
+            )
+        elif swa_candidates is not None:
             rows = select_verify_rows(
-                padded_h2d(swa_candidates, rows.cache_locs.shape[0], self.device),
+                padded_h2d(
+                    swa_candidates,
+                    rows.cache_locs.shape[0],
+                    self.device,
+                    self._spec_int_dtype,
+                ),
                 verify_input.committed_lens,
                 state.seq_lens,
                 self.num_verify_rows,
@@ -267,11 +494,47 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 cache_loc=rows.flat_cache_locs,
                 cache_loc_2d=rows.cache_locs,
                 commit_lens=accept.accept_lens,
+                # The tail is then the packed result (packed_result.py); idle
+                # steps pass them too, so the writer keeps one form per bucket.
+                **(
+                    {"pack_tokens": accept.accept_tokens}
+                    if self._packed_result_d2h
+                    else {}
+                ),
             )
         # As core DSparkWorkerV2: a verify forward commits nothing to the target's
         # per-request Engram history.
         ngram = self.target_worker.model_runner.ngram_embedding_manager
-        if ngram.engram_hasher is not None:
+        owner = _compiled_tail_engram_owner(
+            ngram.engram_hasher, getattr(self, "_compiled_tail_flag", None)
+        )
+        if self._relay_pad:
+            # The Engram commit and the FutureMap relay as one compiled op. An idle
+            # DP rank (no live rows) relays nothing and commits only padded rows,
+            # which write the history's pad row alone: it skips both.
+            if verify_input.seq_lens_cpu.shape[0] > 0:
+                relay = relay_pad.served_map()
+                relay.decode_step(
+                    *_relay_step(
+                        ngram.engram_hasher,
+                        relay,
+                        prev_bonus_tokens=state.bonus_tokens,
+                        accept=accept,
+                        req_pool_indices=state.req_pool_indices,
+                        index=self._relay_rows(
+                            batch, state.seq_lens.shape[0], verify_input
+                        ),
+                    )
+                )
+        elif owner is not None:
+            # The device-owned history is all the deferred-commit hook would touch.
+            owner.commit_accepted(
+                bonus_tokens=state.bonus_tokens,
+                accept_tokens=accept.accept_tokens,
+                req_pool_indices=state.req_pool_indices,
+                commit_lens=accept.accept_lens,
+            )
+        elif ngram.engram_hasher is not None:
             ngram.update_after_verify(
                 verify_ids_2d=committed_verify_ids(
                     state.bonus_tokens, accept.accept_tokens
@@ -299,7 +562,9 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 # Four separate buffers, as serving's select_verify_rows gives
                 # (no aliasing between the leaves).
                 def zeros(*shape):
-                    return torch.zeros(shape, dtype=torch.int64, device=self.device)
+                    return torch.zeros(
+                        shape, dtype=spec_int_dtype(), device=self.device
+                    )
 
                 rows = VerifyRows(
                     positions=zeros(padded_bs, width),
@@ -309,6 +574,74 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 )
                 slots = torch.zeros((padded_bs,), dtype=torch.int64, device=self.device)
                 warmup_compiled_op(draft_ring_rows, rows, slots, *_ring_constants())
+
+    def _check_int32_limits(self) -> None:
+        """EAGER_INT32_INPUTS: the largest value each int32 tensor holds fits
+        (KV slots: the pool plus its reserved page; positions / seq lens: the
+        context plus the window; token ids: the vocab). The KV pool exists only
+        from init_cuda_graphs."""
+        if self._spec_int_dtype != torch.int32:
+            return
+        runner = self.target_worker.model_runner
+        check_int32_limits(
+            kv_pool_tokens=runner.max_total_num_tokens + get_schedule().page_size,
+            context_len_plus_window=runner.model_config.context_len
+            + 2 * self.num_verify_rows,
+            vocab_size=runner.model_config.vocab_size,
+        )
+
+    def _init_step_start_ring(self) -> None:
+        """Decide (and log) whether the step-start op returns the draft ring rows:
+        SPEC_DEVICE_DRAFT_RING_ROWS with a per-request draft ring, read once the
+        draft KV pool exists (the scheduler allocates it after __init__)."""
+        if not self._step_start_rows:
+            return
+        self._step_start_ring = _device_draft_ring_rows(self._block_draft_worker)
+        _log_step_start_rows(True, f"block_worker ring_rows={self._step_start_ring}")
+
+    def _select_step_start_rows(
+        self,
+        verify_window_packed: torch.Tensor,
+        seq_lens: torch.Tensor,
+        *,
+        bonus_tokens: torch.Tensor,
+        live_mask: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+    ) -> StepStartRows:
+        ring = self._step_start_ring
+        return select_step_rows_packed(
+            verify_window_packed,
+            seq_lens,
+            self.num_verify_rows,
+            bonus_tokens,
+            live_mask,
+            self._mask_token_id,
+            self._draft_block_width,
+            req_pool_indices if ring else None,
+            _ring_constants() if ring else None,
+        )
+
+    def _warmup_step_start_rows(self, padded_bs: int, width: int) -> None:
+        # The busy step's and the idle builder's forms: window, lengths and bonus
+        # in the carried dtype (spec_int_dtype), int64 pool rows (separate
+        # buffers), a bool live mask.
+        def zeros(*shape, dtype=None):
+            dtype = spec_int_dtype() if dtype is None else dtype
+            return torch.zeros(shape, dtype=dtype, device=self.device)
+
+        ring = self._step_start_ring
+        warmup_compiled_op(
+            select_step_rows_packed,
+            zeros(padded_bs, 2 * self.verify_window_rows + 1),
+            zeros(padded_bs),
+            width,
+            zeros(padded_bs),
+            torch.ones((padded_bs,), dtype=torch.bool, device=self.device),
+            self._mask_token_id,
+            self._draft_block_width,
+            zeros(padded_bs, dtype=torch.int64) if ring else None,
+            _ring_constants() if ring else None,
+        )
 
     def _draft_swa_candidates(
         self, verify_input: TpuSpecVerifyInput
@@ -338,7 +671,22 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             capture_hidden_mode=CaptureHiddenMode.FULL,
             pp_proxy_tensors=pp_proxy_tensors,
         )
-        result.next_token_ids = self.sync_target_tokens(result.next_token_ids)
+        relayed = False
+        relayed_seq_lens = None
+        if self._relay_pad:
+            synced = self._sync_target_tokens_at_cap(result.next_token_ids)
+            if batch.reqs:
+                # The carried dtype at the cap (int64, int32 with
+                # EAGER_INT32_INPUTS): the relay and the bonus tokens then never
+                # cast the tokens at the live request count. An idle extend
+                # relays nothing: no cast (its launches stay flag off's).
+                synced = synced.to(self._spec_int_dtype)
+                # The cap tokens' relay: one compiled op (scatter_bucket_rows).
+                relayed_seq_lens = self._relay_extend(batch, synced)
+                relayed = relayed_seq_lens is not None
+            result.next_token_ids = synced[: result.next_token_ids.shape[0]]
+        else:
+            result.next_token_ids = self.sync_target_tokens(result.next_token_ids)
         # Sampling ran at the batch bucket; the scheduler takes live rows.
         result.next_token_ids = result.next_token_ids[: batch.seq_lens.shape[0]]
         logits_output = result.logits_output
@@ -350,7 +698,51 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         logits_output.hidden_states = None
         if not batch.reqs:
             return self._idle_extend_result(result)
-        return self._extend_result(batch, result, kv_fence_tail)
+        result = self._extend_result(
+            batch,
+            result,
+            kv_fence_tail,
+            # The relay's int32 lengths are the ones the scheduler publishes, so
+            # its store skips them (an int64 batch.seq_lens would be cast first).
+            relayed_seq_lens=(
+                relayed_seq_lens if self._spec_int_dtype == torch.int32 else None
+            ),
+        )
+        if relayed:
+            relay_pad.served_map().mark_written(
+                live_seq_lens=result.new_seq_lens,
+                live_bonus=result.next_draft_input.bonus_tokens,
+            )
+        return result
+
+    def _relay_extend(
+        self, batch: ScheduleBatch, synced: torch.Tensor
+    ) -> torch.Tensor | None:
+        """Relay pad: scatter the extend's relay at the extend cap rows (the synced
+        tokens as sampled, the seq lens from their host mirror: the values the
+        scheduler uploaded) in one compiled op. Returns the live rows of the
+        uploaded seq lens, or None for a batch without consistent host rows: it
+        keeps the live relay."""
+        rows = synced.shape[0]
+        host = _host_seq_lens(batch)
+        rpi = batch.req_pool_indices_cpu
+        if (
+            host is None
+            or not isinstance(rpi, torch.Tensor)
+            or rpi.device.type != "cpu"
+            or rpi.shape[0] < host.shape[0]
+            or rows != self._compile_policy()._extend_compile_cap()
+            or host.shape[0] > rows
+        ):
+            _log_extend_relay_fallback()
+            return None
+        live_rows = host.shape[0]
+        relay = relay_pad.served_map()
+        padded_seq_lens = torch.zeros((rows,), dtype=self._spec_int_dtype)
+        padded_seq_lens[:live_rows] = host
+        seq_lens = padded_seq_lens.to(self.device, non_blocking=True)
+        relay.scatter_bucket(relay.write_index(rpi[:live_rows], rows), seq_lens, synced)
+        return seq_lens[:live_rows]
 
     def _write_extend_draft_kv(
         self, batch: ScheduleBatch | None, target_hidden: torch.Tensor
@@ -412,11 +804,13 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         batch: ScheduleBatch,
         result: GenerationBatchResult,
         kv_fence_tail: torch.Tensor,
+        *,
+        relayed_seq_lens: torch.Tensor | None = None,
     ) -> GenerationBatchResult:
         """An extend's result: root := the sampled token, after the draft KV write."""
         next_state = SpecState(
             bonus_tokens=result.next_token_ids,
-            seq_lens=batch.seq_lens,
+            seq_lens=batch.seq_lens if relayed_seq_lens is None else relayed_seq_lens,
             req_pool_indices=batch.req_pool_indices,
         )
         result.new_seq_lens = next_state.seq_lens
@@ -518,6 +912,13 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         )
 
     def state_to_spec_info(self, state: SpecState) -> HostPaddedBlockDraftInput:
+        if eager_int32():
+            # The carried int32 rows as they are: a cast here would be an eager
+            # program at the live request count. The FutureMap's stores cast to
+            # its buffers' dtype; the relay pad's buffers are int32 too.
+            return HostPaddedBlockDraftInput(
+                bonus_tokens=state.bonus_tokens, new_seq_lens=state.seq_lens
+            )
         return HostPaddedBlockDraftInput(
             bonus_tokens=state.bonus_tokens.to(torch.int64),
             new_seq_lens=state.seq_lens.to(torch.int64),
@@ -542,18 +943,24 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         live_mask: torch.Tensor,
         rows: VerifyRows,
         verify_input: TpuSpecVerifyInput,
-    ) -> tuple[torch.Tensor, torch.Tensor, DraftLattice | None]:
-        """The block's [pbs, width, H] draft hidden, greedy [pbs, gamma] drafts and lattice."""
+    ) -> tuple[torch.Tensor, torch.Tensor, DraftLattice | None, torch.Tensor | None]:
+        """The block's [pbs, width, H] draft hidden, greedy [pbs, gamma] drafts,
+        lattice and the verify tokens the draft program returned (or None)."""
         padded_bs = state.seq_lens.shape[0]
         width = self._draft_block_width
-        inputs = build_draft_block_inputs(
-            state.bonus_tokens,
-            rows,
-            state.seq_lens,
-            live_mask,
-            self._mask_token_id,
-            width,
-        )
+        start = self._step_start
+        if start is not None and start.rows is rows:
+            # Built with these rows at step start (select_step_rows_packed).
+            inputs = start.draft_inputs
+        else:
+            inputs = build_draft_block_inputs(
+                state.bonus_tokens,
+                rows,
+                state.seq_lens,
+                live_mask,
+                self._mask_token_id,
+                width,
+            )
         # Before the read below, which waits for the whole previous verify: the
         # slot tables of this step's draft and verify need no device value.
         kv_len_bound = self._slot_kv_len_bound(verify_input)
@@ -587,10 +994,16 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         draft_tokens = logits_output.next_draft_tokens
         if hidden is None or draft_tokens is None:
             raise RuntimeError("Draft forward returned no hidden or draft tokens.")
+        verify_tokens = None
+        if self._emits_verify_tokens():
+            from sglang_tpu.models.deepseek_v41 import draft_verify_tokens
+
+            verify_tokens = draft_verify_tokens.emitted(logits_output)
         return (
             hidden.view(padded_bs, width, -1),
             draft_tokens,
             logits_output.next_draft_lattice,
+            verify_tokens,
         )
 
     def _bucket_sizes(self) -> tuple[int, ...]:
@@ -601,6 +1014,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
 
     def _warmup_draft_block_inputs(self) -> None:
         # Width and mask token come from the draft config, so the shared spec-op grid cannot warm it.
+        it = spec_int_dtype()
         with torch.no_grad():
             for width, padded_bs in itertools.product(
                 self.verify_widths(), self._bucket_sizes()
@@ -608,26 +1022,26 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 block_shape = (padded_bs, width)
                 warmup_compiled_op(
                     build_draft_block_inputs,
-                    torch.zeros((padded_bs,), dtype=torch.int64, device=self.device),
+                    torch.zeros((padded_bs,), dtype=it, device=self.device),
                     VerifyRows(
                         positions=torch.zeros(
-                            block_shape, dtype=torch.int64, device=self.device
+                            block_shape, dtype=it, device=self.device
                         ),
                         cache_locs=torch.zeros(
-                            block_shape, dtype=torch.int64, device=self.device
+                            block_shape, dtype=it, device=self.device
                         ),
                         flat_positions=torch.zeros(
                             (padded_bs * width,),
-                            dtype=torch.int64,
+                            dtype=it,
                             device=self.device,
                         ),
                         flat_cache_locs=torch.zeros(
                             (padded_bs * width,),
-                            dtype=torch.int64,
+                            dtype=it,
                             device=self.device,
                         ),
                     ),
-                    torch.zeros((padded_bs,), dtype=torch.int64, device=self.device),
+                    torch.zeros((padded_bs,), dtype=it, device=self.device),
                     torch.ones((padded_bs,), dtype=torch.bool, device=self.device),
                     self._mask_token_id,
                     self._draft_block_width,
@@ -648,7 +1062,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                     .view(padded_bs, self._draft_block_width, -1)
                 )
                 bonus_tokens = torch.zeros(
-                    (padded_bs,), dtype=torch.int64, device=self.device
+                    (padded_bs,), dtype=spec_int_dtype(), device=self.device
                 )
                 draft_lattice = self._block_draft_worker.warmup_draft_lattice(
                     block_hidden=block_hidden, bonus_tokens=bonus_tokens
@@ -702,9 +1116,26 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         from sglang_tpu.models.deepseek_v41.engram_host import device_history
 
         owner = device_history(ngram.engram_hasher)
+        compiled_owner = _compiled_tail_engram_owner(
+            ngram.engram_hasher, getattr(self, "_compiled_tail_flag", None)
+        )
+        relay = self._relay_warmup_map() if self._relay_pad else None
         with torch.no_grad():
             for padded_bs in self._bucket_sizes():
                 accept = self._warmup_accept(padded_bs, self.num_verify_rows)
+                if self._relay_pad:
+                    self._warmup_relay_step(ngram, accept, padded_bs, relay)
+                    continue
+                if compiled_owner is not None:
+                    compiled_owner.commit_accepted(
+                        bonus_tokens=accept.bonus_tokens,
+                        accept_tokens=accept.accept_tokens,
+                        req_pool_indices=torch.zeros(
+                            padded_bs, dtype=torch.int64, device=self.device
+                        ),
+                        commit_lens=torch.zeros_like(accept.accept_lens),
+                    )
+                    continue
                 verify_ids = committed_verify_ids(
                     accept.bonus_tokens, accept.accept_tokens
                 )
@@ -719,6 +1150,23 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                     ),
                     commit_lens=torch.zeros_like(accept.accept_lens),
                 )
+
+    def _warmup_relay_step(
+        self, ngram, accept, padded_bs: int, relay: relay_pad.PaddedSpecFutureMap
+    ) -> None:
+        """Relay pad: compile the decode step's relay (decode_relay_op's) at
+        padded_bs with serving's inputs: the accept's outputs, a distinct
+        previous-token buffer (serving commits the step's own bonus tokens) and
+        the uploaded pool and scatter rows. Compiled, not run."""
+        _, op, args = _relay_step(
+            ngram.engram_hasher,
+            relay,
+            prev_bonus_tokens=self._device_int_zeros(padded_bs),
+            accept=accept,
+            req_pool_indices=self._device_zeros(padded_bs),
+            index=relay.write_index(torch.ones((1,), dtype=torch.int64), padded_bs),
+        )
+        warmup_compiled_op(op, *args)
 
     def _warmup_folded_drop_draft_kv(self) -> None:
         """A folded encoder-replay extend hands the draft KV writer hidden rows
@@ -792,13 +1240,14 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         cases = mixed_step.fused_compile_cases(
             t_bucketer, compile_policy.b_bucketer, get_parallel().attn_tp_size
         )
+        self._warmup_engram_device_history_mixed(cases)
         with torch.no_grad():
             for num_tokens, ext_cap, pbs in cases:
                 num_logit_rows = ext_cap + R * pbs
                 upload(torch.zeros((num_logit_rows,), dtype=torch.int64)).cpu()
                 ids = upload(torch.zeros((num_tokens,), dtype=torch.int64))
                 verify_tokens = torch.zeros(
-                    (pbs * R,), dtype=torch.int64, device=device
+                    (pbs * R,), dtype=self._spec_int_dtype, device=device
                 )
                 mixed_step.splice_verify_tokens(
                     ids,
@@ -833,6 +1282,25 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                             cache_loc=upload(torch.zeros((rows,), dtype=loc_dtype)),
                         )
 
+    def _warmup_engram_device_history_mixed(self, cases) -> None:
+        """The device Engram history's "mixed" op at every fused MIXED shape
+        (SGLANG_TPU_DSV41_ENGRAM_DEVICE_HISTORY_MIXED), so a fused mixed step
+        compiles nothing while serving."""
+        from sglang_tpu.envs import envs as tpu_envs
+
+        if not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_DEVICE_HISTORY_MIXED.get():
+            return
+        ngram = self.target_worker.model_runner.ngram_embedding_manager
+        if ngram is None or ngram.engram_hasher is None:
+            return
+        from sglang_tpu.models.deepseek_v41.engram_host import device_history
+
+        owner = device_history(ngram.engram_hasher)
+        if owner is None:
+            return
+        with torch.no_grad():
+            owner.warm_mixed(cases, self.num_verify_rows)
+
     # FIXME(junyanxu): metrics_reporter calls this on every DSPARK decode log;
     # report the block-accept estimate once the confidence budget is ported.
     def block_accept_estimate_log_suffix(self) -> str | None:
@@ -845,6 +1313,33 @@ class TpuBlockSpecWorker(TpuSpecWorker):
 
 
 _RING_ROWS_LOGGED: set = set()
+_STEP_START_ROWS_LOGGED: set = set()
+
+
+def _step_start_rows_decision(worker) -> bool:
+    """SGLANG_TPU_DSV41_STEP_START_ROWS for this worker, fixed per process: only
+    a class that declares support in its own body and packs the verify input
+    (the op splits the packed window); the flag is read first (flag off logs
+    nothing) and each outcome is logged once."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_STEP_START_ROWS.get():
+        return False
+    if not vars(type(worker)).get("_supports_step_start_rows", False):
+        used, why = False, f"unsupported_worker={type(worker).__name__}"
+    elif not worker._verify_input_pack:
+        used, why = False, "verify_input_pack_off"
+    else:
+        # Logged with the ring decision (_init_step_start_ring).
+        return True
+    _log_step_start_rows(used, why)
+    return used
+
+
+def _log_step_start_rows(used: bool, why: str) -> None:
+    if (used, why) not in _STEP_START_ROWS_LOGGED:
+        _STEP_START_ROWS_LOGGED.add((used, why))
+        logger.info("[dsv41] site=step_start_rows used=%s why=%s", used, why)
 
 
 def _device_draft_ring_rows(draft_worker) -> bool:

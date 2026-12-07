@@ -640,7 +640,10 @@ def check_device_history(
 ) -> None:
     """The device-owned history (SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY) has no
     host path: every token bucket must be served from HBM, and the fused mixed
-    prefill + verify forward, which stages its rows on the host, is refused."""
+    prefill + verify forward is served only by the device mixed staging
+    (SGLANG_TPU_DSV41_ENGRAM_DEVICE_HISTORY_MIXED)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
     if max_tokens < largest_bucket:
         raise ValueError(
             "SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY hashes every forward on the "
@@ -648,10 +651,12 @@ def check_device_history(
             f"SGLANG_TPU_DSV41_ENGRAM_HBM_MAX_TOKENS={max_tokens} is below the "
             f"largest token bucket {largest_bucket}; raise it to at least that"
         )
-    if fused_mixed:
+    if fused_mixed and not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_DEVICE_HISTORY_MIXED.get():
         raise ValueError(
-            "SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY does not serve the fused "
-            "mixed prefill + verify forward; unset SGLANG_TPU_MIXED_VERIFY_FUSED"
+            "SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY serves the fused mixed "
+            "prefill + verify forward only with "
+            "SGLANG_TPU_DSV41_ENGRAM_DEVICE_HISTORY_MIXED=1; set it or unset "
+            "SGLANG_TPU_MIXED_VERIFY_FUSED"
         )
 
 

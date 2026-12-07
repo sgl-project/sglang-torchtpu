@@ -69,6 +69,12 @@ def tpu_info_for_cpu_export():
     from jax._src.pallas.mosaic import tpu_info
     from jax.experimental.pallas import tpu as pltpu
 
+    from sglang_tpu.env_override import apply_pallas_fori_no_remainder
+
+    # Every exporting process lowers through here: install the lowering patch
+    # before the kernel is traced, even where worker setup did not run.
+    apply_pallas_fori_no_remainder()
+
     # Since JAX 0.11, jax._src.pallas.mosaic.tpu_info only re-exports
     # jax._src.tpu_info. Mosaic lowering reads the re-export, while tiling
     # inference and lax lowerings read the core module, so patch both.

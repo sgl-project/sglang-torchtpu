@@ -52,11 +52,14 @@ def host_verify_rows(
     seq_lens = seq_lens.to(torch.int64)
     candidates = _pad_rows(candidates_cpu, padded_bs)
     committed = _pad_rows(committed_lens_cpu, padded_bs)
-    offsets = (seq_lens - committed).clamp_(0, candidates.shape[1] // 2)
+    from sglang_tpu.dflash_utils_tpu import _select_verify_cache_locs
+
+    # The device selector's math, uncompiled: the same function the compiled op
+    # wraps, so the mirror follows SGLANG_TPU_SPEC_ROW_GUARDS exactly. Never the
+    # @compiled_op itself: on TPU it would compile a host-tensor specialization at
+    # serving time (fail_on_recompile).
     steps = torch.arange(num_rows, dtype=torch.int64)
-    columns = offsets[:, None] + steps
-    rows = torch.arange(padded_bs, dtype=torch.int64)
-    cache_locs = candidates[rows[:, None], columns]
+    cache_locs = _select_verify_cache_locs(candidates, seq_lens, committed, num_rows)
     positions = seq_lens[:, None] + steps
     return HostVerifyRows(
         positions=positions.reshape(-1),

@@ -257,6 +257,8 @@ def _policy(runner):
     policy.is_v41 = True
     policy._engram_hasher = None
     policy._embeds_outside_graph = True
+    policy._embed_rows_pending = False  # EMBED_ROWS off (set by __init__)
+    policy._embed_rows_max_tokens = 0
     policy.is_draft_worker = False
     policy.draft_token_num = R
     return policy

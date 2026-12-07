@@ -210,8 +210,8 @@ class TestHostPadFieldSelection(CustomTestCase):
             extend_seq_lens_cpu=[3, 2],
             extend_prefix_lens_cpu=[11, 50],
             extend_logprob_start_lens_cpu=[0, 0],
-            # Slots already on the device: none here (see _record_device_slots).
-            req_pool_indices=None,
+            # Read by _record_device_slots (0741d99ee3); a real ForwardBatch has both.
+            req_pool_indices=torch.tensor([2, 7], dtype=torch.int64),
             req_pool_indices_cpu=None,
             spec_info=None,
             sampling_info=None,
@@ -225,7 +225,7 @@ class TestHostPadFieldSelection(CustomTestCase):
             positions=torch.tensor([13, 51, 7]),
             out_cache_loc=torch.arange(3, dtype=torch.int32),
             seq_lens=torch.tensor([14, 52, 8], dtype=torch.int32),
-            req_pool_indices=None,
+            req_pool_indices=torch.tensor([2, 7, 9], dtype=torch.int64),
             req_pool_indices_cpu=None,
             spec_info=None,
             sampling_info=None,
@@ -407,6 +407,8 @@ class TestHostPadFieldSelection(CustomTestCase):
         batch = self._extend_batch()
         # Forward staging must also work without sampling metadata.
         batch.sampling_info = None
+        # Request rows are already on the device (as served); their host twin pads.
+        batch.req_pool_indices = torch.tensor([2, 7]).to("meta")
         batch.req_pool_indices_cpu = torch.tensor([2, 7])
         policy = self._policy()
         policy.model_runner.device = "meta"
@@ -547,7 +549,9 @@ class TestHostPadFieldSelection(CustomTestCase):
                         out_cache_loc=torch.empty(
                             size, dtype=torch.int32, device="meta"
                         ),
-                        req_pool_indices=None,
+                        req_pool_indices=torch.empty(
+                            size, dtype=torch.int64, device="meta"
+                        ),
                         req_pool_indices_cpu=None,
                         mm_inputs=None,
                     )
