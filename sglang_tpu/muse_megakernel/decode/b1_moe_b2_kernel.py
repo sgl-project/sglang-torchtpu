@@ -454,17 +454,20 @@ def resolve_step_c_pg_hbm_stride(
     from sglang_tpu.attention.pallas.rpa_v3_decode_fast import align_to
 
     cfg = plan["cfg"]
+    total_pgs = max_num_seqs * pages_per_seq
+    need_hbm = (total_pgs > 75_000) or (max_num_seqs >= 512 and pages_per_seq >= 128)
     if (
         interpret
         or cfg.shared_group_size > 0
         or cfg.loop_kind != "ring4k"
         or cfg.ring_group_size <= 1
-        or max_num_seqs * pages_per_seq <= 75_000
+        or (not need_hbm)
+        or (total_pgs % 128) != 0
     ):
         return 0
     span_seqs = max(8 if plan.get("has_quest", False) else 4, cfg.ring_group_size)
     stride = align_to(span_seqs * pages_per_seq + 256, 128)
-    return stride if (max_num_seqs * pages_per_seq >= stride) else 0
+    return stride if (total_pgs >= stride) else 0
 
 
 def _alias_w_post_buf(w1_buf, *, w_mode: str):
@@ -4759,12 +4762,12 @@ def resolve_step_c_rpa_plan(
         #   c8k s=3 g=4 (12 MiB: -19.9%/-18.6% at 64K/128K, -4.64% on K=2 B=64 256K), while
         #   B>=256 pps>272 keeps 0-ULP c16k s=2 g=4 unless explicitly opted into c8k.
         prefer_bd4_lc_c8k = (
-            (
-                eff_b >= 256
-                and pages_per_seq <= 272
-                and not (raw_toks & {"c16384", "c16k"})
+            kv_pack_bd4
+            and not (raw_toks & {"c16384", "c16k"})
+            and (
+                (eff_b >= 256 and pages_per_seq <= 272)
+                or (k2_fused and getattr(cfg_rpa, "quest_top_k", 0) > 0 and eff_b == 64)
             )
-            or (k2_fused and getattr(cfg_rpa, "quest_top_k", 0) > 0 and eff_b == 64)
         )
         bd4_lc_c16k = (
             kv_pack_bd4
@@ -4919,7 +4922,7 @@ def resolve_step_c_rpa_plan(
                     or (bd4_b16_short_c4k and cand_chunk == 4096)
                 )
                 else (
-                    3
+                    max(3, cfg_rpa.num_slots)
                     if (prefer_bd4_lc_c8k and cand_chunk == 8192 and "s2" not in raw_toks)
                     else cfg_rpa.num_slots
                 )
