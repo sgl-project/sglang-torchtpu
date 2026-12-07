@@ -1658,6 +1658,7 @@ def b1_moe_chip_sharded_jax(
         num_replicas=num_replicas,
         return_sharded=return_sharded,
         config=config,
+        interpret=interpret_mode,
     )
     v_w_pre_pair_buf = vmem((hidden, pre_pair_cols), w_pre_pair_w8k.dtype)
     v_w_router_buf = vmem((hidden, n_exp), w_router_km.dtype)

@@ -694,7 +694,11 @@ def default_sparse_decode_config(
     # whenever explicit LHS_FP8_MIN_M exceeds the maximum tile_m bucket.
     if w4a8_eligible and raw_min_m > w4a8_max_tile_m:
         w4a8_eligible = False
-    use_v_tm128 = (w4a8_eligible or ep == 8) and use_verify_tm128 and batch_size >= 256
+    use_v_tm128 = (
+        (w4a8_eligible or ep == 8 or (ep == 16 and batch_size >= 512))
+        and use_verify_tm128
+        and batch_size >= 256
+    )
     b128_w4a8 = w4a8_eligible and (batch_size == 128)
     if b128_w4a8 and eff_strip != "adaptive":
         # Shrink tile_m to 32 (fits <63.94 MiB VMEM on Step-B superkernel) and prefer
@@ -764,7 +768,7 @@ def default_sparse_decode_config(
         (
             (16, 64, 128)
             if (
-                (ep == 16 and lhs_fp8_mode_eff in ("statx", "perrow"))
+                (ep == 16 and (lhs_fp8_mode_eff in ("statx", "perrow") or batch_size >= 384))
                 or (ep == 8 and batch_size >= 384)
             )
             else (16, 32, 64, 128)
@@ -782,7 +786,14 @@ def default_sparse_decode_config(
     )
     lhs_fp8_min_m_eff = (
         (
-            128
+            32
+            if (
+                w4a8_eligible
+                and tile_m_large >= 128
+                and batch_size >= 512
+                and lhs_fp8_mode_eff in ("statx", "perrow")
+            )
+            else 128
             if (w4a8_eligible and tile_m_large >= 128)
             else (
                 32
@@ -2890,6 +2901,18 @@ def run_muse_sparse_experts_and_rs_from_vmem(
     exec_slot_smem = plan_res.exec_slot_smem
     w3_mask = plan_res.w3_mask
     tile_m = cfg.tile_m
+    if (
+        (not is_dense)
+        and ((not use_lhs_fp8) or (cfg.lhs_fp8_min_m > 0))
+        and (scale_block >= 256)
+        and lhs_2d_buf is not None
+        and int(lhs_2d_buf.shape[0]) == 1
+        and int(lhs_2d_buf.shape[1]) == 128
+        and cfg.norm_f32_stage
+        and (not cfg.loop32_in_tile)
+        and y_stage_buf is not None
+    ):
+        lhs_2d_buf = y_stage_buf.bitcast(jnp.bfloat16).at[pl.ds(0, tile_m), :]
     rows_per_rank = batch_size // ep
     is_b1_moe_b2 = x_is_3d or (on_experts_done_fn is not None)
     if cfg.nc1024_small_m is not None:
@@ -4644,8 +4667,11 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                     )
             else:
                 if can_direct_fp8_gather:
-                    _gather_rows_to_3d(base_pos, cur_rows)
-                    _copy_io_3d_to_lhs_2d_at(0, m_rows)
+                    if cfg.fast_gs and (tile_m >= 16) and (not cfg.loop32_in_tile):
+                        _gather_rows_to_3d(base_pos, cur_rows, direct_2d=True)
+                    else:
+                        _gather_rows_to_3d(base_pos, cur_rows)
+                        _copy_io_3d_to_lhs_2d_at(0, m_rows)
                 elif not eff_direct_2d:
                     _copy_io_3d_to_lhs_2d_at(0, m_rows)
             sq_sum = jnp.zeros((m_rows, 1), dtype=jnp.float32)
@@ -5323,9 +5349,14 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                     rs_chip_send[cs_slot] = pair_f32.astype(rs_chip_send.dtype)
 
             c_ssem = rs_chip_ssem.at[0] if use_batched_ssem else rs_chip_ssem.at[slot]
+            recv_slot = (
+                ((chip_rs - c_dyn) & jnp.int32(num_chips_rs - 1)) - jnp.int32(1)
+                if use_stagger_rs
+                else chip_rs
+            )
             op_c = pltpu.make_async_remote_copy(
                 rs_chip_send.at[cs_slot],
-                rs_chip_recv.at[chip_rs],
+                rs_chip_recv.at[recv_slot],
                 c_ssem,
                 rs_chip_rsem,
                 device_id={ep_axis_name: target_rank},
@@ -5370,19 +5401,16 @@ def run_muse_sparse_experts_and_rs_from_vmem(
             r0 = ci * red_rc
             acc = accum_3d[pl.ds(me * rows_per_rank + r0, red_rc), :, :]
             if use_stagger_rs:
-                chip_mask = jnp.int32(num_chips_rs - 1)
                 if rs_chip_fp8_sc > 0.0:
                     chip_acc = jnp.zeros_like(acc)
                     for slot in range(1, num_chips_rs):
-                        src_c = (chip_rs + jnp.int32(slot)) & chip_mask
-                        chip_acc = chip_acc + rs_chip_recv[src_c, pl.ds(r0, red_rc), :, :].astype(jnp.float32)
+                        chip_acc = chip_acc + rs_chip_recv[slot - 1, pl.ds(r0, red_rc), :, :].astype(jnp.float32)
                     if rs_chip_fp8_sc != 1.0:
                         chip_acc = chip_acc * jnp.float32(1.0 / rs_chip_fp8_sc)
                     acc = acc + chip_acc
                 else:
                     for slot in range(1, num_chips_rs):
-                        src_c = (chip_rs + jnp.int32(slot)) & chip_mask
-                        acc = acc + rs_chip_recv[src_c, pl.ds(r0, red_rc), :, :].astype(jnp.float32)
+                        acc = acc + rs_chip_recv[slot - 1, pl.ds(r0, red_rc), :, :].astype(jnp.float32)
             else:
                 inv_chip_sc = (
                     jnp.float32(1.0 / rs_chip_fp8_sc)
@@ -6231,6 +6259,7 @@ def build_muse_sparse_scratch_shapes(
     num_replicas: int,
     return_sharded: bool,
     config: SparseDecodeConfig,
+    interpret: bool = False,
 ) -> list:
     """Build exact Pallas scratch shapes matching ``_sparse_decode_kernel``."""
     vmem = pltpu.VMEM
@@ -6383,11 +6412,29 @@ def build_muse_sparse_scratch_shapes(
         if not return_sharded:
             scratch_shapes.append(vmem((batch_size, 32, 128), jnp.bfloat16))
     else:
+        use_direct_gs = bool(
+            config.fast_gs
+            and config.norm_f32_stage
+            and (not config.loop32_in_tile)
+            and (scale_block >= 256)
+            and (not use_bd)
+            and (not use_lhs_fp8)
+            and (tile_m >= 16)
+            and (min(config.m_buckets) >= 8)
+            and all((b % 8) == 0 for b in config.m_buckets)
+        )
+        alias_lhs_2d = bool(
+            (not interpret)
+            and use_lhs_2d
+            and (scale_block >= 256)
+            and config.norm_f32_stage
+            and (not config.loop32_in_tile)
+        )
         scratch_shapes.extend(
             [
                 vmem((batch_size, 32, 128), jnp.bfloat16),
-                vmem((tile_m, 32, 128), jnp.bfloat16),
-                vmem((tile_m, _H) if use_lhs_2d else (1, 128), jnp.bfloat16),
+                vmem((1, 128), jnp.bfloat16) if use_direct_gs else vmem((tile_m, 32, 128), jnp.bfloat16),
+                vmem((1, 128), jnp.bfloat16) if (alias_lhs_2d or not use_lhs_2d) else vmem((tile_m, _H), jnp.bfloat16),
                 vmem((tile_m, _I), jnp.bfloat16),
                 vmem((y_stage_rows, _H), y_dtype),
             ]
@@ -6450,7 +6497,7 @@ def build_muse_sparse_scratch_shapes(
             [
                 vmem((num_chips_rs, rows_per_owner, 32, 128), rs_wire_dtype),
                 vmem((send_slots, rows_per_owner, 32, 128), rs_chip_wire_dtype),
-                vmem((num_chips_rs, rows_per_owner, 32, 128), rs_chip_wire_dtype),
+                vmem((send_slots, rows_per_owner, 32, 128), rs_chip_wire_dtype),
                 sem((num_chips_rs,)),
                 sem((num_chips_rs,)),
                 sem((num_chips_rs,)),
@@ -6509,9 +6556,10 @@ def fused_decode_sparse_from_logits(
     if ep not in (8, 16):
         raise ValueError(f"Sparse fused decode supports ep in (8, 16), got {ep}")
     batch_size = x.shape[0]
-    if batch_size not in (8, 16, 32, 64, 128, 256, 384, 512):
+    valid_batches = (8, 16, 32, 64, 128, 256, 384, 512) if ep == 16 else (8, 16, 32, 64, 128, 256, 384)
+    if batch_size not in valid_batches:
         raise ValueError(
-            f"Sparse fused decode requires B in (8, 16, 32, 64, 128, 256, 384, 512), got {batch_size}"
+            f"Sparse fused decode requires B in {valid_batches}, got {batch_size}"
         )
     if return_sharded and batch_size < ep:
         raise ValueError(

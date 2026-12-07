@@ -322,6 +322,7 @@ def test_b1_moe_superkernel_interpret_parity(world_size: int, num_replicas: int,
             num_replicas=num_replicas,
             return_sharded=True,
             config=cfg_ref,
+            interpret=True,
         )
         v_sp = pl.BlockSpec(memory_space=pltpu.VMEM)
         h_sp = pl.BlockSpec(memory_space=pltpu.HBM)
@@ -911,7 +912,7 @@ def test_b1_moe_b2_superkernel_interpret_parity(
         scratch_shapes = build_muse_sparse_scratch_shapes(
             ep=world_size, batch_size=batch_size, scale_block=scale_block,
             s1_dtype=s1.dtype, s2_dtype=s2.dtype, num_replicas=num_replicas,
-            return_sharded=sharded_moe_in, config=cfg_ref,
+            return_sharded=sharded_moe_in, config=cfg_ref, interpret=True,
         )
         v_sp = pl.BlockSpec(memory_space=pltpu.VMEM)
         h_sp = pl.BlockSpec(memory_space=pltpu.HBM)
@@ -1988,7 +1989,7 @@ def _run_step_c_parity_and_aot(
         scratch_shapes = build_muse_sparse_scratch_shapes(
             ep=world_size, batch_size=batch_size, scale_block=scale_block,
             s1_dtype=s1.dtype, s2_dtype=s2.dtype, num_replicas=0,
-            return_sharded=sharded_moe_in, config=cfg,
+            return_sharded=sharded_moe_in, config=cfg, interpret=True,
         )
         v_sp, h_sp = pl.BlockSpec(memory_space=pltpu.VMEM), pl.BlockSpec(memory_space=pltpu.HBM)
 
@@ -2577,7 +2578,7 @@ def test_b16_replicated_b1_moe_b2_interpret_parity_and_tpu7x_aot(
         scratch_shapes = build_muse_sparse_scratch_shapes(
             ep=world_size, batch_size=batch_size, scale_block=scale_block,
             s1_dtype=s1.dtype, s2_dtype=s2.dtype, num_replicas=0,
-            return_sharded=False, config=cfg,
+            return_sharded=False, config=cfg, interpret=True,
         )
         v_sp, h_sp = pl.BlockSpec(memory_space=pltpu.VMEM), pl.BlockSpec(memory_space=pltpu.HBM)
 
@@ -3361,7 +3362,7 @@ def test_step_c_tp16_bd4_interpret_parity_and_tpu7x_aot():
         scratch_shapes = build_muse_sparse_scratch_shapes(
             ep=world_size, batch_size=batch_size, scale_block=scale_block,
             s1_dtype=s1.dtype, s2_dtype=s2.dtype, num_replicas=0,
-            return_sharded=sharded_moe_in, config=cfg,
+            return_sharded=sharded_moe_in, config=cfg, interpret=True,
         )
         v_sp, h_sp = pl.BlockSpec(memory_space=pltpu.VMEM), pl.BlockSpec(memory_space=pltpu.HBM)
 
@@ -3551,7 +3552,7 @@ def _make_standalone_step_a_ref_fn(*, world_size: int, scale_block: int, hidden:
         scratch_shapes = build_muse_sparse_scratch_shapes(
             ep=world_size, batch_size=batch_size, scale_block=scale_block,
             s1_dtype=s1.dtype, s2_dtype=s2.dtype, num_replicas=0,
-            return_sharded=ret_sh, config=cfg_ref,
+            return_sharded=ret_sh, config=cfg_ref, interpret=True,
         )
         v_sp = pl.BlockSpec(memory_space=pltpu.VMEM)
         h_sp = pl.BlockSpec(memory_space=pltpu.HBM)
@@ -5634,7 +5635,7 @@ def test_wave17_b1_moe_fnorm_replicated_b16_on_wait_parity_and_aot(ws: int, B: i
         sc = build_muse_sparse_scratch_shapes(
             ep=ws, batch_size=B, scale_block=scale_block,
             s1_dtype=s1.dtype, s2_dtype=s2.dtype, num_replicas=0,
-            return_sharded=False, config=cfg,
+            return_sharded=False, config=cfg, interpret=True,
         )
         v_sp, h_sp = pl.BlockSpec(memory_space=pltpu.VMEM), pl.BlockSpec(memory_space=pltpu.HBM)
 

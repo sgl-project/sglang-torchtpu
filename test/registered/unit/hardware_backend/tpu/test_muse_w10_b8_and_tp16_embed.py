@@ -215,6 +215,7 @@ def test_b1_moe_b2_replicated_b8_interpret_and_aot(world_size: int, row_mode: st
             num_replicas=0,
             return_sharded=False,
             config=cfg,
+            interpret=bool(ip_fast),
         )
         v_sp, h_sp = (
             pl.BlockSpec(memory_space=pltpu.VMEM),

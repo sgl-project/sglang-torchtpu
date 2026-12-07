@@ -99,10 +99,11 @@ def _zero_muse_sparse_buffers_only(
             accum_3d[pl.ds(batch_size, 1), :, :] = jnp.zeros(
                 (1, 32, 128), dtype=jnp.float32
             )
-        z_io_chunk = min(tile_m, 32)
-        z_io = jnp.zeros((z_io_chunk, 32, 128), dtype=jnp.bfloat16)
-        for r0 in range(0, tile_m, z_io_chunk):
-            io_3d_buf[pl.ds(r0, z_io_chunk), :, :] = z_io
+        if io_3d_buf is not None and io_3d_buf.ndim == 3 and int(io_3d_buf.shape[0]) >= tile_m:
+            z_io_chunk = min(tile_m, 32)
+            z_io = jnp.zeros((z_io_chunk, 32, 128), dtype=jnp.bfloat16)
+            for r0 in range(0, tile_m, z_io_chunk):
+                io_3d_buf[pl.ds(r0, z_io_chunk), :, :] = z_io
     else:
         zero_rc = min(batch_size, 8)
         zeros_acc = jnp.zeros((zero_rc, 32, 128), dtype=jnp.float32)
@@ -116,13 +117,14 @@ def _zero_muse_sparse_buffers_only(
             accum_3d[pl.ds(batch_size, 1), :, :] = jnp.zeros(
                 (1, 32, 128), dtype=jnp.float32
             )
-        zeros_io = jnp.zeros((8, 32, 128), dtype=jnp.bfloat16)
+        if io_3d_buf is not None and io_3d_buf.ndim == 3 and int(io_3d_buf.shape[0]) >= tile_m:
+            zeros_io = jnp.zeros((8, 32, 128), dtype=jnp.bfloat16)
 
-        def _zero_io_chunk(ci, _):
-            io_3d_buf[pl.ds(ci * 8, 8), :, :] = zeros_io
-            return _
+            def _zero_io_chunk(ci, _):
+                io_3d_buf[pl.ds(ci * 8, 8), :, :] = zeros_io
+                return _
 
-        lax.fori_loop(0, tile_m // 8, _zero_io_chunk, jnp.int32(0))
+            lax.fori_loop(0, tile_m // 8, _zero_io_chunk, jnp.int32(0))
 
 
 # Wave-59 3-scope (B>=256, r_pair>=32) static FP8 bridge scales:
@@ -3057,6 +3059,7 @@ def _prepare_chip_b1_moe_b2_setup(
         num_replicas=num_replicas,
         return_sharded=sharded_moe_in,
         config=config,
+        interpret=interpret_mode,
     )
     use_3d_x = config.row_mode != "dense"
     # Wave-54 (w70): L61 final_norm_only at B=128 uses 3-scope (when sharded_moe_in=True,
