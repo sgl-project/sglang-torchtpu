@@ -10326,74 +10326,57 @@ def _prefix_quest_score_kernel(
                         if n_pin_k > 0:
                             pin_mask = (pos_of_c < n_pin_k) & (wr_sl_g > 0)
                             sc_cur = jnp.where(pin_mask, jnp.float32(1e30), sc_cur)
-                        n_128 = out_w // 128
-                        lane_iota_2d = lax.broadcasted_iota(jnp.int32, (8, 128), 1)
-                        lane_iota_3d = lax.broadcasted_iota(
-                            jnp.int32, (8, n_128, 128), 2
-                        )
-                        blk_iota_3d = lax.broadcasted_iota(
-                            jnp.int32, (8, n_128, 128), 1
-                        )
                         out_u16_buf = jnp.zeros((8, 128), jnp.uint32)
                         pack_col_iota = lax.broadcasted_iota(jnp.int32, (8, 128), 1)
                         n_i32_gk = cdiv(topk_global_k, 2)
 
-                        def _pick_one(k_i, carry):
-                            sc_c, out_b = carry
-                            sc_3d = sc_c.reshape(8, n_128, 128)
-                            m_blk = jnp.max(sc_3d, axis=1)
-                            m_glob = jnp.broadcast_to(
-                                jnp.max(m_blk, axis=1, keepdims=True), (8, 128)
-                            )
-                            win_l = jnp.broadcast_to(
-                                jnp.min(
-                                    jnp.where(m_blk >= m_glob, lane_iota_2d, 128),
-                                    axis=1,
-                                    keepdims=True,
-                                ),
-                                (8, 128),
-                            )
-                            is_w = (
-                                sc_3d
-                                >= jnp.broadcast_to(m_glob[:, None, :], (8, n_128, 128))
-                            ) & (
-                                lane_iota_3d
-                                == jnp.broadcast_to(win_l[:, None, :], (8, n_128, 128))
-                            )
-                            win_b = jnp.min(
-                                jnp.where(is_w, blk_iota_3d, n_128), axis=1
-                            )
-                            wb_1 = jnp.broadcast_to(
-                                jnp.max(
-                                    jnp.where(lane_iota_2d == win_l, win_b, 0),
-                                    axis=1,
-                                    keepdims=True,
-                                ),
-                                (8, 128),
-                            )
-                            best_col = wb_1 * 128 + win_l
-                            best_col_full = jnp.broadcast_to(
-                                best_col[:, :1], (8, out_w)
-                            )
-                            sc_next = jnp.where(
-                                col_1x == best_col_full, jnp.float32(-1e30), sc_c
-                            )
-                            b_pg = lax.rem(best_col, q_buf_pg)
-                            b_si = best_col // q_buf_pg
-                            b_pos = b_pg * n_sub_q + b_si
-                            if n_sub_q == 4:
-                                b_bkv = (b_pos // bkv_p_sl).astype(jnp.uint32)
-                                b_sl = lax.rem(b_pos, bkv_p_sl).astype(jnp.uint32)
-                                p16 = b_bkv | (b_sl << jnp.uint32(8))
+                        if n_sub_q == 4:
+
+                            def _pick_one_n4(k_i, carry):
+                                sc_c, out_b = carry
+                                bc_s = jnp.argmax(sc_c, axis=1, keepdims=True)
+                                best_col_full = jnp.broadcast_to(bc_s, (8, out_w))
+                                sc_next = jnp.where(
+                                    col_1x == best_col_full, jnp.float32(-1e30), sc_c
+                                )
+                                best_col = jnp.broadcast_to(bc_s, (8, 128)).astype(
+                                    jnp.uint32
+                                )
                                 w_i = k_i >> 1
                                 sh_b = ((k_i & 1) * 16).astype(jnp.uint32)
                                 out_next = jnp.where(
                                     pack_col_iota == w_i,
-                                    out_b | (p16 << sh_b),
+                                    out_b | (best_col << sh_b),
                                     out_b,
                                 )
-                            else:
-                                base_pos = b_pos * 4
+                                return sc_next, out_next
+
+                            _, raw_cols_u32 = lax.fori_loop(
+                                0, n_pick, _pick_one_n4, (sc_cur, out_u16_buf)
+                            )
+
+                            def _col_to_p16(col_u32):
+                                col_i = col_u32.astype(jnp.int32)
+                                b_pg = lax.rem(col_i, q_buf_pg)
+                                b_si = col_i // q_buf_pg
+                                b_pos = b_pg * n_sub_q + b_si
+                                b_bkv = (b_pos // bkv_p_sl).astype(jnp.uint32)
+                                b_sl = lax.rem(b_pos, bkv_p_sl).astype(jnp.uint32)
+                                return b_bkv | (b_sl << jnp.uint32(8))
+
+                            p_lo = _col_to_p16(raw_cols_u32 & jnp.uint32(0xFFFF))
+                            p_hi = _col_to_p16(raw_cols_u32 >> jnp.uint32(16))
+                            final_u32 = p_lo | (p_hi << jnp.uint32(16))
+                        else:
+
+                            def _pick_one_n1(k_i, carry):
+                                sc_c, out_b = carry
+                                bc_s = jnp.argmax(sc_c, axis=1, keepdims=True)
+                                best_col_full = jnp.broadcast_to(bc_s, (8, out_w))
+                                sc_next = jnp.where(
+                                    col_1x == best_col_full, jnp.float32(-1e30), sc_c
+                                )
+                                base_pos = jnp.broadcast_to(bc_s, (8, 128)) * 4
                                 b_bkv = (base_pos // (bkv_p * 4)).astype(jnp.uint32)
                                 b_sl0 = lax.rem(base_pos, bkv_p * 4).astype(jnp.uint32)
                                 w0 = 2 * k_i
@@ -10413,11 +10396,11 @@ def _prefix_quest_score_kernel(
                                         out_b,
                                     ),
                                 )
-                            return sc_next, out_next
+                                return sc_next, out_next
 
-                        _, final_u32 = lax.fori_loop(
-                            0, n_pick, _pick_one, (sc_cur, out_u16_buf)
-                        )
+                            _, final_u32 = lax.fori_loop(
+                                0, n_pick, _pick_one_n1, (sc_cur, out_u16_buf)
+                            )
                         sc_vmem.bitcast(jnp.uint32)[:, :128] = final_u32
                         _async_copy(
                             sc_vmem.bitcast(jnp.int32).at[:, :128],
