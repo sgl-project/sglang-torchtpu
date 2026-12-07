@@ -11013,3 +11013,88 @@ def test_w75_c64k_smem_window_overflow_guard_and_aot():
     finally:
         jax.clear_caches()
         gc.collect()
+
+
+def test_w76_ai3_pallas_hist256_parity_and_aot():
+    """Verify AI-3 pallas_count_experts_256 race-free 0-ULP parity, zero HBM temp, and pipeline integration."""
+    import gc
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import (
+        pipeline as pl,
+        routing_pallas as rp,
+    )
+
+    rng = np.random.default_rng(76)
+    with jax.default_device(jax.devices("cpu")[0]):
+        for t_rows in (64, 512, 1536, 4096):
+            ids = rng.integers(0, 256, size=(t_rows, 8), dtype=np.int32)
+            mask = rng.random(size=(t_rows, 8)) > 0.45
+            exp_m = jnp.asarray(np.where(mask, ids, 256), dtype=jnp.int32)
+            ref = jnp.sum(
+                jax.nn.one_hot(ids, 256, dtype=jnp.int32)
+                * jnp.asarray(mask, jnp.int32)[:, :, None],
+                axis=(0, 1),
+            )
+            got = rp.pallas_count_experts_256(
+                exp_m,
+                interpret=pltpu.InterpretParams(
+                    detect_races=True, uninitialized_memory="nan"
+                ),
+            )
+            assert np.array_equal(np.asarray(got), np.asarray(ref)), f"Mismatch at T={t_rows}"
+
+    try:
+        with (
+            patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            tpu_info_for_cpu_export(),
+            jax.default_device(jax.devices("cpu")[0]),
+        ):
+            topo = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=1x1x1")
+            mesh = Mesh(np.array(topo.devices), ("model",))
+            sh_r = NamedSharding(mesh, P())
+            for t_rows in (512, 1536, 4096, 8192, 16384):
+                spec = jax.ShapeDtypeStruct((t_rows, 8), jnp.int32, sharding=sh_r)
+                comp = (
+                    jax.jit(
+                        lambda x: jax.shard_map(
+                            lambda a: rp.pallas_count_experts_256(a),
+                            mesh=mesh,
+                            in_specs=P(),
+                            out_specs=P(),
+                            check_vma=False,
+                        )(x)
+                    )
+                    .lower(spec)
+                    .compile()
+                )
+                ma = comp.memory_analysis()
+                assert ma.generated_code_size_in_bytes > 0
+                assert ma.temp_size_in_bytes == 0, f"Expected 0 HBM temp at T={t_rows}, got {ma.temp_size_in_bytes}"
+
+            # Verify _apply_prefill_topk_prune_strag emits pallas_hist256_n* without one_hot at T>=512.
+            cfg_j = jax.ShapeDtypeStruct((10,), jnp.float32, sharding=sh_r)
+            u8_s = jax.ShapeDtypeStruct((4096, 8), jnp.uint8, sharding=sh_r)
+            w_s = jax.ShapeDtypeStruct((4096, 8), jnp.bfloat16, sharding=sh_r)
+            jxp = str(
+                jax.make_jaxpr(
+                    lambda u, w, c: jax.shard_map(
+                        lambda uu, ww, cc: pl._apply_prefill_topk_prune_strag(
+                            uu, ww, cc, topk=8, ep_size=16, num_local_experts=16, axis_name="model", eplb_replicas=8,
+                        ),
+                        mesh=mesh,
+                        in_specs=(P(), P(), P()),
+                        out_specs=(P(), P(), P()),
+                        check_vma=False,
+                    )(u, w, c)
+                )(u8_s, w_s, cfg_j)
+            )
+            assert "pallas_hist256_n256" in jxp
+            assert "iota[dimension=2 shape=(4096,8,256)]" not in jxp
+    finally:
+        jax.clear_caches()
+        gc.collect()

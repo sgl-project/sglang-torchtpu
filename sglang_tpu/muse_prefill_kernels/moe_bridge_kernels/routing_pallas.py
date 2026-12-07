@@ -2345,3 +2345,93 @@ def pallas_bitonic_sort_decode_large_keys(
     if interpret is not False:
         call_kw["interpret"] = interpret
     return pl.pallas_call(_kern, **call_kw)(me_sp, x_2d).reshape(-1)
+
+
+def pallas_count_experts_256(
+    exp_masked: jax.Array,
+    *,
+    num_experts: int = 256,
+    interpret: bool | pltpu.InterpretParams = False,
+) -> jax.Array:
+    """Count active expert occurrences in ``0..num_experts-1`` via VMEM+MXU without HBM one-hot."""
+    if num_experts != 256:
+        raise ValueError(f"pallas_count_experts_256 requires num_experts=256, got {num_experts}")
+    flat = exp_masked.reshape(-1).astype(jnp.int32)
+    n_elem = int(flat.shape[0])
+    pad = (-n_elem) % (8 * LANE)
+    if pad > 0:
+        flat = jnp.pad(flat, (0, pad), constant_values=jnp.int32(num_experts))
+    n_rows = int(flat.shape[0]) // LANE
+    x_2d = flat.reshape(n_rows, LANE)
+    blk_rows = min(512, n_rows)
+    while n_rows % blk_rows != 0:
+        blk_rows //= 2
+    n_blks = n_rows // blk_rows
+    n_vregs = blk_rows // 8
+
+    def _hist_kernel(x_ref, out_ref, acc0_ref, acc1_ref):
+        row_iota_0 = lax.broadcasted_iota(jnp.int32, (LANE, LANE), 0)
+        row_iota_1 = row_iota_0 + jnp.int32(LANE)
+
+        @pl.when(pl.program_id(0) == 0)
+        def _init():
+            acc0_ref[:, :] = jnp.zeros((LANE, LANE), dtype=jnp.int32)
+            acc1_ref[:, :] = jnp.zeros((LANE, LANE), dtype=jnp.int32)
+
+        def _vreg_step(g, carry):
+            a0_c, a1_c = carry
+            x8 = x_ref[pl.ds(g * 8, 8), :]
+            for k in range(8):
+                v = x8[k : k + 1, :]
+                a0_c = a0_c + (v == row_iota_0).astype(jnp.int32)
+                a1_c = a1_c + (v == row_iota_1).astype(jnp.int32)
+            return a0_c, a1_c
+
+        a0, a1 = lax.fori_loop(
+            0, n_vregs, _vreg_step, (acc0_ref[:, :], acc1_ref[:, :])
+        )
+        acc0_ref[:, :] = a0
+        acc1_ref[:, :] = a1
+
+        @pl.when(pl.program_id(0) == n_blks - 1)
+        def _reduce():
+            ones = jnp.ones((LANE, LANE), dtype=jnp.bfloat16)
+            outs = []
+            for a_mat in (a0, a1):
+                lo = (a_mat & jnp.int32(127)).astype(jnp.bfloat16)
+                hi = lax.shift_right_logical(a_mat, jnp.int32(7)).astype(jnp.bfloat16)
+                cnt_col = (
+                    lax.shift_left(
+                        jnp.matmul(
+                            hi, ones, preferred_element_type=jnp.float32
+                        ).astype(jnp.int32),
+                        jnp.int32(7),
+                    )
+                    + jnp.matmul(
+                        lo, ones, preferred_element_type=jnp.float32
+                    ).astype(jnp.int32)
+                ).T
+                outs.append(cnt_col[:8, :])
+            out_ref[:, :] = jnp.concatenate(outs, axis=1)
+
+    call_kw = dict(
+        out_shape=jax.ShapeDtypeStruct((8, 256), jnp.int32),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            in_specs=[pl.BlockSpec((blk_rows, LANE), lambda i: (i, 0))],
+            out_specs=pl.BlockSpec((8, 256), lambda i: (0, 0)),
+            scratch_shapes=[
+                pltpu.VMEM((LANE, LANE), jnp.int32),
+                pltpu.VMEM((LANE, LANE), jnp.int32),
+            ],
+            grid=(n_blks,),
+        ),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            vmem_limit_bytes=32 * 1024 * 1024,
+        ),
+        name=f"pallas_hist256_n{n_rows}",
+    )
+    if interpret is not False:
+        call_kw["interpret"] = interpret
+    return pl.pallas_call(_hist_kernel, **call_kw)(x_2d)[0, :]

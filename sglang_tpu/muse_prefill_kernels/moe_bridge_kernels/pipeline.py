@@ -56,6 +56,7 @@ from .kernel_d import (
 )
 from .routing_pallas import (
     pallas_compact_local_packed_keys,
+    pallas_count_experts_256,
     pallas_global_local_pos,
     pallas_local_inv_perm_and_counts,
 )
@@ -2191,13 +2192,19 @@ def _apply_prefill_topk_prune_strag(
         else None
     )
     use_post_base_cnt = is_snap_mode | jnp.bool_(eplb_replicas > 0)
-    count_w = jnp.where(use_post_base_cnt, base_keep_sorted, jnp.bool_(True)).astype(
-        jnp.int32
-    )
-    loc_exp = jnp.sum(
-        jax.nn.one_hot(exp_sorted, num_exp, dtype=jnp.int32) * count_w[:, :, None],
-        axis=(0, 1),
-    )
+    count_w = jnp.where(use_post_base_cnt, base_keep_sorted, jnp.bool_(True))
+    _t_tok = int(tk_u8_all.shape[0])
+    if num_exp == 256 and _t_tok >= 512 and (_t_tok * topk) % 128 == 0:
+        loc_exp = pallas_count_experts_256(
+            jnp.where(count_w, exp_sorted, jnp.int32(num_exp)),
+            num_experts=num_exp,
+        )
+    else:
+        loc_exp = jnp.sum(
+            jax.nn.one_hot(exp_sorted, num_exp, dtype=jnp.int32)
+            * count_w.astype(jnp.int32)[:, :, None],
+            axis=(0, 1),
+        )
     glb_exp = jax.lax.psum(loc_exp, axis_name=axis_name)
 
     # @strag: path (EPLB water-fill aware when eplb_replicas > 0; bit-exact with pre-gmm-w64 when 0)
