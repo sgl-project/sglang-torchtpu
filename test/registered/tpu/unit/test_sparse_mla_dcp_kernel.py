@@ -33,6 +33,12 @@ import ml_dtypes
 import numpy as np
 
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.attention.pallas.mla_sparse.dcp_topk_compact_sc import (
+    dcp_topk_compact_sc,
+)
+from sglang_tpu.attention.pallas.mla_sparse.dcp_topk_compact_sc import (
+    supported as dcp_topk_compact_sc_supported,
+)
 from sglang_tpu.attention.pallas.mla_sparse.dcp_topk_compact_tc import (
     dcp_topk_compact_tc,
 )
@@ -401,6 +407,49 @@ class TestSparseMlaDcpKernel(CustomTestCase):
             )
             np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
             np.testing.assert_array_equal(np.asarray(got_owns), np.asarray(want_owns))
+
+    def test_dcp_topk_compact_sc_matches_localize_topk(self):
+        if not dcp_topk_compact_sc_supported((16, 256), page_size=_PAGE, dcp_size=4):
+            self.skipTest("SparseCore not available on this TPU")
+        rng = np.random.default_rng(78)
+        for num_tokens, width, out_width, dcp_size in (
+            (16, 256, 256, 4),
+            (64, 256, 384, 8),
+            (1, 256, 256, 8),
+        ):
+            with self.subTest(
+                num_tokens=num_tokens,
+                width=width,
+                out_width=out_width,
+                dcp_size=dcp_size,
+            ):
+                rows = rng.integers(-1, 4096, size=(num_tokens, width), dtype=np.int32)
+                rows[0, :] = -1
+                for rank in range(dcp_size):
+                    want, want_owns = localize_topk(
+                        jnp.asarray(rows),
+                        jnp.asarray(rank, jnp.int32),
+                        dcp_size=dcp_size,
+                        interleave_size=_PAGE,
+                    )
+                    want_np = np.asarray(want)
+                    if out_width > width:
+                        want_np = np.pad(
+                            want_np,
+                            ((0, 0), (0, out_width - width)),
+                            constant_values=-1,
+                        )
+                    got, got_owns = dcp_topk_compact_sc(
+                        jnp.asarray(rows),
+                        jnp.asarray([rank], jnp.int32),
+                        page_size=_PAGE,
+                        dcp_size=dcp_size,
+                        out_width=out_width,
+                    )
+                    np.testing.assert_array_equal(np.asarray(got), want_np)
+                    np.testing.assert_array_equal(
+                        np.asarray(got_owns), np.asarray(want_owns)
+                    )
 
 
 if __name__ == "__main__":

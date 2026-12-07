@@ -333,6 +333,9 @@ class TpuEnvs:
     # Wire dtype for DCP LSE-weighted attention reduce-scatter ("bf16" or "fp32").
     # LSE all-gather and weighting always stay in fp32.
     SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE = EnvStr("bf16")
+    # Backend for DCP top-k compaction:
+    # "tc" (TensorCore 2D Pallas VMEM kernel) or "sc" (SparseCore Pallas kernel).
+    SGLANG_TPU_DCP_TOPK_COMPACT_BACKEND = EnvStr("tc")
     # Pin each scheduler's main thread to one CPU of its rank's set and keep its
     # other threads off that physical core (hooks/cpu_pinning.py).
     SGLANG_TPU_ENABLE_SCHEDULER_THREAD_PINNING = EnvBool(False)
