@@ -1357,6 +1357,240 @@ class TestMuseFp8LmHead(unittest.TestCase):
                     np.testing.assert_array_equal(gi_np[row], gid[order])
             jax.clear_caches()
 
+    def test_w28_aj3_fp8_act_w8a8_imem_env_and_parity(self):
+        import functools
+        import os
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental import pallas as pl
+        from jax.experimental import topologies
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.kernels import fp8_lm_head_fused as lmh
+
+        # 1. Opt-in env default-OFF + op registration separation (_w8a8 suffix only when True).
+        self.assertFalse(bool(tpu_envs.SGLANG_TPU_MUSE_LM_HEAD_FP8_ACT.get()))
+        self.assertFalse(lmh._resolve_fp8_act(None))
+        with mock.patch.dict(os.environ, {"SGLANG_TPU_MUSE_LM_HEAD_FP8_ACT": "1"}):
+            self.assertTrue(lmh._resolve_fp8_act(None))
+        seen_names = []
+        with mock.patch.object(lmh, "_FP8_LM_HEAD_OPS", {}), mock.patch.object(
+            lmh, "_FUSED_TOPK_OPS", {}
+        ), mock.patch.object(lmh, "_GUMBEL_MAX_OPS", {}), mock.patch.object(
+            lmh,
+            "_get_tp_mesh",
+            side_effect=lambda ws: Mesh(
+                np.array(
+                    topologies.get_topology_desc(
+                        platform="tpu",
+                        topology_name=("tpu7x=2x2x1" if ws == 8 else "tpu7x=2x2x2"),
+                    ).devices
+                ).reshape(ws),
+                ("model",),
+            ),
+        ), mock.patch(
+            "sglang_tpu.pallas_jax_op.cpu_export_jax_op",
+            side_effect=lambda name, fn, **kw: seen_names.append(name) or fn,
+        ):
+            lmh.get_fp8_lm_head_zsp_op(fp8_act=False)
+            lmh.get_fp8_lm_head_zsp_op(fp8_act=True)
+            lmh.get_fp8_lm_head_distributed_topk_op(8, fp8_act=False)
+            lmh.get_fp8_lm_head_distributed_topk_op(8, fp8_act=True)
+            lmh.get_fp8_lm_head_gumbel_max_op(16, fp8_act=False)
+            lmh.get_fp8_lm_head_gumbel_max_op(16, fp8_act=True)
+        self.assertEqual(
+            seen_names,
+            [
+                "sglang_tpu_pallas::muse_fp8_lm_head_zsp_f32",
+                "sglang_tpu_pallas::muse_fp8_lm_head_zsp_w8a8_f32",
+                "sglang_tpu_pallas::muse_fp8_lm_head_dist_topk_tp8",
+                "sglang_tpu_pallas::muse_fp8_lm_head_dist_topk_w8a8_tp8",
+                "sglang_tpu_pallas::muse_fp8_lm_head_gumbel_max_tp16",
+                "sglang_tpu_pallas::muse_fp8_lm_head_gumbel_max_w8a8_tp16",
+            ],
+        )
+
+        # 2. TPU7x AOT HLO/IMEM checks for TP=8 & TP=16 W8A8 (B=64/384/512).
+        SD = jax.ShapeDtypeStruct
+        for ws, topo_name in ((8, "tpu7x=2x2x1"), (16, "tpu7x=2x2x2")):
+            topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+            mesh = Mesh(np.array(topo.devices).reshape(ws), ("model",))
+            lw = 25600 if ws == 8 else 12800
+            op = 25088 if ws == 8 else 12544
+            for b_aot in (64, 384, 512):
+                with jax.set_mesh(mesh):
+                    for fn_maker in (
+                        lambda _ws=ws, _lw=lw, _op=op: jax.shard_map(
+                            lambda x_, w_, s_: lmh.fp8_lm_head_argmax_jax(
+                                x_, w_, s_, world_size=_ws, local_width=_lw,
+                                org_vocab_size=200704, global_vocab_size=202048,
+                                org_vocab_padded_count=_op, logit_scale=0.5, tn=1024, fp8_act=True,
+                            ),
+                            mesh=mesh, in_specs=(P(), P(None, "model"), P(None, "model")),
+                            out_specs=(P(), P()), check_vma=False,
+                        ),
+                        lambda _ws=ws, _lw=lw, _op=op: jax.shard_map(
+                            lambda x_, w_, s_: lmh.fp8_lm_head_fused_topk64_jax(
+                                x_, w_, s_, world_size=_ws, local_width=_lw,
+                                org_vocab_size=200704, global_vocab_size=202048,
+                                org_vocab_padded_count=_op, k=64, logit_scale=0.5, tn=1024,
+                                use_xor_butterfly=True, use_pack_fold=(b_aot <= 64), fp8_act=True,
+                            ),
+                            mesh=mesh, in_specs=(P(), P(None, "model"), P(None, "model")),
+                            out_specs=(P(), P()), check_vma=False,
+                        ),
+                    ):
+                        comp = jax.jit(fn_maker()).trace(
+                            SD((b_aot, 8192), jnp.bfloat16, sharding=NamedSharding(mesh, P())),
+                            SD((8192, ws * lw), jnp.float8_e4m3fn, sharding=NamedSharding(mesh, P(None, "model"))),
+                            SD((1, ws * lw), jnp.float32, sharding=NamedSharding(mesh, P(None, "model"))),
+                        ).lower(lowering_platforms=("tpu",)).compile()
+                        ma = comp.memory_analysis()
+                        imem = int(getattr(ma, "generated_code_size_in_bytes", -1))
+                        temp = int(getattr(ma, "temp_size_in_bytes", -1))
+                        self.assertGreater(imem, 0)
+                        self.assertLess(imem, 2_500_000, f"ws={ws} B={b_aot}: IMEM {imem}")
+                        self.assertEqual(temp, 0)
+                        self.assertIn(f"f8e4m3fn[{b_aot},8192]", comp.as_text())
+                    comp_gm = jax.jit(
+                        jax.shard_map(
+                            lambda x_, w_, s_, t_, sd_: lmh.fp8_lm_head_gumbel_max_jax(
+                                x_, w_, s_, t_, sd_, world_size=ws, local_width=lw,
+                                org_vocab_size=200704, global_vocab_size=202048,
+                                org_vocab_padded_count=op, logit_scale=0.5, tn=1024, fp8_act=True,
+                            ),
+                            mesh=mesh, in_specs=(P(), P(None, "model"), P(None, "model"), P(), P()),
+                            out_specs=(P(), P()), check_vma=False,
+                        )
+                    ).trace(
+                        SD((b_aot, 8192), jnp.bfloat16, sharding=NamedSharding(mesh, P())),
+                        SD((8192, ws * lw), jnp.float8_e4m3fn, sharding=NamedSharding(mesh, P(None, "model"))),
+                        SD((1, ws * lw), jnp.float32, sharding=NamedSharding(mesh, P(None, "model"))),
+                        SD((b_aot,), jnp.float32, sharding=NamedSharding(mesh, P())),
+                        SD((1, 128), jnp.float32, sharding=NamedSharding(mesh, P())),
+                    ).lower(lowering_platforms=("tpu",)).compile()
+                    self.assertLess(int(getattr(comp_gm.memory_analysis(), "generated_code_size_in_bytes", -1)), 2_500_000)
+                    self.assertEqual(int(getattr(comp_gm.memory_analysis(), "temp_size_in_bytes", -1)), 0)
+            jax.clear_caches()
+
+        # 3. CPU Interpret (on_wait + detect_races) exact W8A8 parity for argmax/topk64/gumbel/zsp.
+        devs = list(jax.devices())
+        if len(devs) >= 8:
+            tp = 8
+            mesh = Mesh(np.array(devs[:tp]), ("model",))
+            ip_on_wait = pltpu.InterpretParams(
+                dma_execution_mode="on_wait", detect_races=True, uninitialized_memory="nan"
+            )
+            rng = np.random.default_rng(28003)
+            h, vl, vp = 128, 1280, 1536
+            op = vl - 128
+            aw = vl - op
+            vo = tp * op - 37
+            vg = vo + tp * aw - 11
+            w_np = rng.normal(0.0, 0.25, (h, tp * vp))
+            sc_np = np.abs(rng.normal(0.0, 0.1, (1, tp * vp))) + 0.05
+            w_f8 = jax.device_put(jnp.asarray(w_np, jnp.float8_e4m3fn), NamedSharding(mesh, P(None, "model")))
+            sc_j = jax.device_put(jnp.asarray(sc_np, jnp.float32), NamedSharding(mesh, P(None, "model")))
+            vg_m = np.zeros(tp * vp, dtype=bool)
+            gid = np.full(tp * vp, -1, dtype=np.int32)
+            for r in range(tp):
+                oc = max(0, min(op, vo - r * op))
+                ac = max(0, min(aw, vg - (vo + r * aw)))
+                vg_m[r * vp : r * vp + oc] = True
+                gid[r * vp : r * vp + oc] = r * op + np.arange(oc, dtype=np.int32)
+                vg_m[r * vp + op : r * vp + op + ac] = True
+                gid[r * vp + op : r * vp + op + ac] = vo + r * aw + np.arange(ac, dtype=np.int32)
+
+            orig_pallas_call = pl.pallas_call
+            try:
+                pl.pallas_call = functools.partial(orig_pallas_call, interpret=ip_on_wait)
+                for B in (64, 129):
+                    x_np = rng.normal(0.0, 0.8, (B, h))
+                    x_np[:, :4] *= 4.0
+                    x_j = jax.device_put(jnp.asarray(x_np, jnp.bfloat16), NamedSharding(mesh, P()))
+                    xq, xsc = lmh._quantize_act_fp8_per_row(x_j)
+                    l_w8a8 = (
+                        np.asarray(xq.astype(jnp.float32)) @ np.asarray(w_f8.astype(jnp.float32))
+                    ) * sc_np * 0.5 * np.asarray(xsc, np.float32)
+                    l_w8a8[:, ~vg_m] = -np.inf
+
+                    am_v, am_i = jax.jit(
+                        jax.shard_map(
+                            lambda x_, w_, s_: lmh.fp8_lm_head_distributed_topk_jax(
+                                x_, w_, s_, world_size=tp, local_width=vl,
+                                org_vocab_size=vo, global_vocab_size=vg,
+                                org_vocab_padded_count=op, k=1, logit_scale=0.5, fp8_act=True,
+                            ),
+                            mesh=mesh, in_specs=(P(), P(None, "model"), P(None, "model")),
+                            out_specs=(P(), P()), check_vma=False,
+                        )
+                    )(x_j, w_f8, sc_j)
+                    tk_v, tk_i = jax.jit(
+                        jax.shard_map(
+                            lambda x_, w_, s_: lmh.fp8_lm_head_distributed_topk_jax(
+                                x_, w_, s_, world_size=tp, local_width=vl,
+                                org_vocab_size=vo, global_vocab_size=vg,
+                                org_vocab_padded_count=op, k=64, logit_scale=0.5, tn=1024, fp8_act=True,
+                            ),
+                            mesh=mesh, in_specs=(P(), P(None, "model"), P(None, "model")),
+                            out_specs=(P(), P()), check_vma=False,
+                        )
+                    )(x_j, w_f8, sc_j)
+                    temps_np = np.where(np.arange(B) % 2 == 0, 0.0, 0.7).astype(np.float32)
+                    temps_j = jax.device_put(jnp.asarray(temps_np), NamedSharding(mesh, P()))
+                    seed_j = jax.device_put(jnp.ones((1, 128), jnp.float32) * 3.0, NamedSharding(mesh, P()))
+                    gm_v, gm_i = jax.jit(
+                        jax.shard_map(
+                            lambda x_, w_, s_, t_, sd_: lmh.fp8_lm_head_gumbel_max_jax(
+                                x_, w_, s_, t_, sd_, world_size=tp, local_width=vl,
+                                org_vocab_size=vo, global_vocab_size=vg,
+                                org_vocab_padded_count=op, logit_scale=0.5, tn=1024, fp8_act=True,
+                            ),
+                            mesh=mesh, in_specs=(P(), P(None, "model"), P(None, "model"), P(), P()),
+                            out_specs=(P(), P()), check_vma=False,
+                        )
+                    )(x_j, w_f8, sc_j, temps_j, seed_j)
+                    # Scaled Gumbel-max reference using quantized fp8 activations cast back to bf16
+                    t_eff = jnp.where(temps_j <= 1e-6, 0.0, temps_j / xsc[:, 0])
+                    gm_ref_v, gm_ref_i = jax.jit(
+                        jax.shard_map(
+                            lambda x_, w_, s_, t_, sd_: lmh.fp8_lm_head_gumbel_max_jax(
+                                x_, w_, s_, t_, sd_, world_size=tp, local_width=vl,
+                                org_vocab_size=vo, global_vocab_size=vg,
+                                org_vocab_padded_count=op, logit_scale=0.5, tn=1024, fp8_act=False,
+                            ),
+                            mesh=mesh, in_specs=(P(), P(None, "model"), P(None, "model"), P(), P()),
+                            out_specs=(P(), P()), check_vma=False,
+                        )
+                    )(xq.astype(jnp.bfloat16), w_f8, sc_j, t_eff, seed_j)
+
+                    av_np, ai_np = np.asarray(am_v, np.float32), np.asarray(am_i, np.int32)
+                    tv_np, ti_np = np.asarray(tk_v, np.float32), np.asarray(tk_i, np.int32)
+                    self.assertEqual(np.asarray(gm_i, np.int32).tolist(), np.asarray(gm_ref_i, np.int32).tolist())
+                    for row in range(B):
+                        order = np.lexsort((gid, -l_w8a8[row]))[:64]
+                        self.assertEqual(int(ai_np[row, 0]), int(gid[order[0]]))
+                        np.testing.assert_allclose(av_np[row, 0], l_w8a8[row, order[0]], rtol=1e-5, atol=1e-5)
+                        np.testing.assert_allclose(tv_np[row], l_w8a8[row, order], rtol=1e-5, atol=1e-5)
+                        if np.all(np.diff(l_w8a8[row, order]) < -1e-6):
+                            np.testing.assert_array_equal(ti_np[row], gid[order])
+                        if temps_np[row] == 0.0:
+                            np.testing.assert_allclose(float(gm_v[row, 0]), l_w8a8[row, order[0]], rtol=1e-5, atol=1e-5)
+                        else:
+                            np.testing.assert_allclose(float(gm_v[row, 0]), float(gm_ref_v[row, 0]), rtol=1e-5, atol=1e-5)
+
+                # Zero-spill zsp W8A8 with m=129 (m_pad=136 tail padding) vs XLA W8A8.
+                x_z = jax.device_put(jnp.asarray(rng.normal(0.0, 0.8, (129, h)), jnp.bfloat16), NamedSharding(mesh, P()))
+                w_z = jax.device_put(jnp.asarray(w_np[:, :vp], jnp.float8_e4m3fn), NamedSharding(mesh, P()))
+                sc_z = jax.device_put(jnp.asarray(sc_np[:, :vp], jnp.float32), NamedSharding(mesh, P()))
+                z_got = jax.jit(lambda a, b, c: lmh.fp8_lm_head_zsp_jax(a, b, c, logit_scale=0.5, tn=512, fp8_act=True))(x_z, w_z, sc_z)
+                z_ref = jax.jit(lambda a, b, c: lmh.fp8_lm_head_xla_jax(a, b, c, logit_scale=0.5, fp8_act=True))(x_z, w_z, sc_z)
+                np.testing.assert_allclose(np.asarray(z_got, np.float32), np.asarray(z_ref, np.float32), rtol=1e-5, atol=1e-5)
+            finally:
+                pl.pallas_call = orig_pallas_call
+            jax.clear_caches()
+
 
 if __name__ == "__main__":
     unittest.main()

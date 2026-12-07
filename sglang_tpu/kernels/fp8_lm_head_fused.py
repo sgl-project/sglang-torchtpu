@@ -38,10 +38,10 @@ SUPPORTED_WORLD_SIZES = frozenset((8, 16))
 MAX_DISTRIBUTED_TOP_K = 64
 
 _OPS_LOCK = Lock()
-_FP8_LM_HEAD_OPS: dict[tuple[bool, bool], Callable] = {}
-_FUSED_TOPK_OPS: dict[tuple[int, bool], Callable] = {}
+_FP8_LM_HEAD_OPS: dict[tuple[bool, bool, bool], Callable] = {}
+_FUSED_TOPK_OPS: dict[tuple[int, bool, bool], Callable] = {}
 _LOSSLESS_TOPK_OPS: dict[int, Callable] = {}
-_GUMBEL_MAX_OPS: dict[int, Callable] = {}
+_GUMBEL_MAX_OPS: dict[tuple[int, bool], Callable] = {}
 
 
 def _ceil_multiple(value: int, multiple: int) -> int:
@@ -753,6 +753,20 @@ def _fp8_lm_head_zsp_kernel(
         lax.fori_loop(0, n_m, _m_body, jnp.int32(0))
 
 
+def _quantize_act_fp8_per_row(x):
+    """Per-row dynamic FP8 quantization ``(m, h) -> (f8e4m3fn, f32[m, 1])``."""
+    import jax.numpy as jnp
+
+    x_f32 = x.astype(jnp.float32)
+    x_abs_max = jnp.max(jnp.abs(x_f32), axis=-1, keepdims=True)
+    x_scale = jnp.maximum(x_abs_max / jnp.float32(448.0), jnp.float32(1e-12))
+    inv_scale = jnp.float32(1.0) / x_scale
+    x_q = jnp.clip(
+        x_f32 * inv_scale, jnp.float32(-448.0), jnp.float32(448.0)
+    ).astype(jnp.float8_e4m3fn)
+    return x_q, x_scale
+
+
 def fp8_lm_head_zsp_jax(
     x,
     w8k,
@@ -761,6 +775,7 @@ def fp8_lm_head_zsp_jax(
     out_bf16: bool = False,
     logit_scale: float = 1.0,
     tn: int = 1024,
+    fp8_act: bool = False,
 ):
     """Zero-spill Pallas ``x [M, H] @ w8k [H, Vp] fp8 * scale [1, Vp] -> [M, Vp]``."""
     import jax
@@ -774,7 +789,11 @@ def fp8_lm_head_zsp_jax(
         raise ValueError(f"Expected w8k ({h}, 512*q), got {w8k.shape}")
     eff_tn = tn if (vp % tn == 0) else 512
     m_pad = m if (m <= 128 or m % 8 == 0) else _ceil_multiple(m, 8)
-    x_in = x.astype(jnp.bfloat16)
+    x_sc = None
+    if fp8_act:
+        x_in, x_sc = _quantize_act_fp8_per_row(x)
+    else:
+        x_in = x.astype(jnp.bfloat16)
     if m_pad > m:
         x_in = jnp.pad(x_in, ((0, m_pad - m), (0, 0)))
     out_dt = jnp.bfloat16 if out_bf16 else jnp.float32
@@ -793,9 +812,15 @@ def fp8_lm_head_zsp_jax(
             vmem_limit_bytes=(48 if m_pad > 256 else 32) * 1024**2,
             disable_bounds_checks=True,
         ),
-        name=f"muse_fp8_lm_head_zsp_{m_pad}x{h}x{vp}_tn{eff_tn}_{'bf16' if out_bf16 else 'f32'}",
+        name=(
+            f"muse_fp8_lm_head_zsp_{'w8a8_' if fp8_act else ''}"
+            f"{m_pad}x{h}x{vp}_tn{eff_tn}_{'bf16' if out_bf16 else 'f32'}"
+        ),
     )(x_in, w8k, scale.reshape(1, vp).astype(jnp.float32))
-    return out[:m] if m_pad > m else out
+    out = out[:m] if m_pad > m else out
+    if x_sc is not None:
+        out = (out.astype(jnp.float32) * x_sc).astype(out_dt)
+    return out
 
 
 def fp8_lm_head_xla_jax(
@@ -805,15 +830,22 @@ def fp8_lm_head_xla_jax(
     *,
     out_bf16: bool = False,
     logit_scale: float = 1.0,
+    fp8_act: bool = False,
 ):
-    """Native XLA mixed-precision ``bf16 @ fp8_e4m3fn * scale`` LM head."""
+    """Native XLA mixed-precision ``bf16 @ fp8_e4m3fn`` (or ``W8A8``) LM head."""
     import jax.numpy as jnp
 
-    acc = jnp.dot(x.astype(jnp.bfloat16), w8k, preferred_element_type=jnp.float32)
+    if fp8_act:
+        x_in, x_sc = _quantize_act_fp8_per_row(x)
+    else:
+        x_in, x_sc = x.astype(jnp.bfloat16), None
+    acc = jnp.dot(x_in, w8k, preferred_element_type=jnp.float32)
     s = scale.reshape(1, -1).astype(jnp.float32)
     if logit_scale != 1.0:
         s = s * jnp.float32(logit_scale)
     out = acc * s
+    if x_sc is not None:
+        out = out * x_sc
     return out.astype(jnp.bfloat16) if out_bf16 else out
 
 
@@ -1090,6 +1122,7 @@ def fp8_lm_head_argmax_jax(
     logit_scale: float = 1.0,
     tn: int = 1024,
     collective_id: int = _DEFAULT_COLLECTIVE_ID,
+    fp8_act: bool = False,
 ):
     """Single-kernel fused FP8 LM head + global exact argmax (``k=1``) with zero HBM logits."""
     import jax
@@ -1111,7 +1144,11 @@ def fp8_lm_head_argmax_jax(
     )
     use_vreg_carry = (bm_mxu <= 64 and b_pad == bm_mxu)
     pack_rows = (b_pad // 128) * 8 if b_pad >= 128 else 8
-    x_in = x.astype(jnp.bfloat16)
+    x_sc = None
+    if fp8_act:
+        x_in, x_sc = _quantize_act_fp8_per_row(x)
+    else:
+        x_in = x.astype(jnp.bfloat16)
     if b_pad > tokens:
         x_in = jnp.pad(x_in, ((0, b_pad - tokens), (0, 0)))
 
@@ -1161,7 +1198,7 @@ def fp8_lm_head_argmax_jax(
             collective_id=collective_id,
             disable_bounds_checks=True,
         ),
-        name=f"muse_fp8_lm_head_argmax_b{b_pad}_tp{world_size}_tn{eff_tn}",
+        name=f"muse_fp8_lm_head_argmax_{'w8a8_' if fp8_act else ''}b{b_pad}_tp{world_size}_tn{eff_tn}",
     )(x_in, w8k, scale.reshape(1, vp).astype(jnp.float32))
 
     if pack_rows == 8:
@@ -1175,6 +1212,8 @@ def fp8_lm_head_argmax_jax(
         out_i = jnp.concatenate(
             [packed_id[ch * 8, :] for ch in range(n_chunks)], axis=0
         )[:tokens].reshape(tokens, 1)
+    if x_sc is not None:
+        out_v = out_v * x_sc
     return out_v, out_i
 
 
@@ -1758,6 +1797,7 @@ def fp8_lm_head_fused_topk64_jax(
     use_xor_butterfly: bool = False,
     use_pack_fold: bool = True,
     collective_id: int = _DEFAULT_COLLECTIVE_ID + 2,
+    fp8_act: bool = False,
 ):
     """1-kernel fused FP8 LM head + exact global Top-K (``1 <= k <= 64``) with zero HBM logits."""
     import jax
@@ -1784,7 +1824,11 @@ def fp8_lm_head_fused_topk64_jax(
     bm_mxu = min(b_pad, 128)
     n_m = b_pad // bm_mxu
     eff_pack_fold = bool(use_pack_fold and bm_mxu < 128 and n_m == 1)
-    x_in = x.astype(jnp.bfloat16)
+    x_sc = None
+    if fp8_act:
+        x_in, x_sc = _quantize_act_fp8_per_row(x)
+    else:
+        x_in = x.astype(jnp.bfloat16)
     if b_pad > tokens:
         x_in = jnp.pad(x_in, ((0, b_pad - tokens), (0, 0)))
 
@@ -1841,12 +1885,15 @@ def fp8_lm_head_fused_topk64_jax(
             disable_bounds_checks=True,
         ),
         name=(
-            f"muse_fp8_lm_head_fused_topk64_b{b_pad}_tp{world_size}_tn{eff_tn}"
+            f"muse_fp8_lm_head_fused_topk64_{'w8a8_' if fp8_act else ''}b{b_pad}_tp{world_size}_tn{eff_tn}"
             f"{'_pf' if eff_pack_fold else ''}{'_xbf' if use_xor_butterfly else ''}"
         ),
     )(x_in, w8k, scale.reshape(1, vp).astype(jnp.float32))
 
-    return out_val[:tokens, :k], out_id[:tokens, :k]
+    top_v = out_val[:tokens, :k]
+    if x_sc is not None:
+        top_v = top_v * x_sc
+    return top_v, out_id[:tokens, :k]
 
 
 # =============================================================================
@@ -2771,6 +2818,7 @@ def fp8_lm_head_gumbel_max_jax(
     logit_scale: float = 1.0,
     tn: int | None = None,
     collective_id: int = _DEFAULT_COLLECTIVE_ID + 4,
+    fp8_act: bool = False,
 ):
     """Single-kernel fused FP8 LM head + exact on-device Gumbel-max categorical sampling."""
     import jax
@@ -2797,14 +2845,22 @@ def fp8_lm_head_gumbel_max_jax(
     )
     use_vreg_carry = (bm_mxu <= 64 and b_pad == bm_mxu)
     pack_rows = (b_pad // 128) * 8 if b_pad >= 128 else 8
-    x_in = x.astype(jnp.bfloat16)
+    x_sc = None
+    if fp8_act:
+        x_in, x_sc = _quantize_act_fp8_per_row(x)
+    else:
+        x_in = x.astype(jnp.bfloat16)
     t_col = temperatures.reshape(tokens, 1).astype(jnp.float32)
     if b_pad > tokens:
         x_in = jnp.pad(x_in, ((0, b_pad - tokens), (0, 0)))
         t_col = jnp.pad(t_col, ((0, b_pad - tokens), (0, 0)), constant_values=1.0)
+        if x_sc is not None:
+            x_sc = jnp.pad(x_sc, ((0, b_pad - tokens), (0, 0)), constant_values=1.0)
 
     is_greedy = t_col <= jnp.float32(1e-6)
     inv_t = jnp.where(is_greedy, jnp.float32(1.0), jnp.float32(1.0) / jnp.maximum(t_col, jnp.float32(1e-6)))
+    if x_sc is not None:
+        inv_t = inv_t * x_sc
     g_mask = jnp.where(is_greedy, jnp.float32(0.0), jnp.float32(1.0))
     inv_t_128 = jnp.broadcast_to(inv_t, (b_pad, 128))
     g_mask_128 = jnp.broadcast_to(g_mask, (b_pad, 128))
@@ -2856,7 +2912,7 @@ def fp8_lm_head_gumbel_max_jax(
             collective_id=collective_id,
             disable_bounds_checks=True,
         ),
-        name=f"muse_fp8_lm_head_gumbel_max_b{b_pad}_tp{world_size}_tn{eff_tn}",
+        name=f"muse_fp8_lm_head_gumbel_max_{'w8a8_' if fp8_act else ''}b{b_pad}_tp{world_size}_tn{eff_tn}",
     )(x_in, w8k, scale.reshape(1, vp).astype(jnp.float32), inv_t_128, g_mask_128, seed_in)
 
     if pack_rows == 8:
@@ -2888,6 +2944,7 @@ def fp8_lm_head_distributed_topk_jax(
     exact_tie_break: bool = True,
     tn: int | None = None,
     fast_topk: bool = False,
+    fp8_act: bool = False,
 ):
     """Single-kernel fused FP8 LM head + exact global Top-K (``k==1`` or ``1 < k <= 64``)."""
     if x.shape[0] <= 512:
@@ -2912,6 +2969,7 @@ def fp8_lm_head_distributed_topk_jax(
                 org_vocab_padded_count=org_vocab_padded_count,
                 logit_scale=logit_scale,
                 tn=eff_argmax_tn,
+                fp8_act=fp8_act,
             )
         # Preserve exact lowest-ID col-0 tie-breaking unless fast_topk is explicitly enabled;
         # Wave-17/19/37 silicon: tn=1024 (+tail512 on TP=16) cuts TP=8 B=1..256 and
@@ -2936,8 +2994,11 @@ def fp8_lm_head_distributed_topk_jax(
             exact_tie_break=eff_tie,
             use_xor_butterfly=eff_xor_bfly,
             use_pack_fold=small_b_fold,
+            fp8_act=fp8_act,
         )
-    local_logits = fp8_lm_head_zsp_jax(x, w8k, scale, out_bf16=False, logit_scale=logit_scale)
+    local_logits = fp8_lm_head_zsp_jax(
+        x, w8k, scale, out_bf16=False, logit_scale=logit_scale, fp8_act=fp8_act
+    )
     from sglang_tpu.kernels.distributed_topk import distributed_top_k as orig_dist_topk
 
     return orig_dist_topk(
@@ -2989,8 +3050,20 @@ def _get_tp_mesh(world_size: int):
     return get_pallas_mesh(("model",), (world_size,))
 
 
-def get_fp8_lm_head_zsp_op(*, out_bf16: bool = False, use_xla: bool = False) -> Callable:
-    key = (bool(out_bf16), bool(use_xla))
+def _resolve_fp8_act(fp8_act: bool | None) -> bool:
+    if fp8_act is not None:
+        return bool(fp8_act)
+    from sglang_tpu.envs import envs as tpu_envs
+
+    act_env = getattr(tpu_envs, "SGLANG_TPU_MUSE_LM_HEAD_FP8_ACT", None)
+    return bool(act_env is not None and act_env.get())
+
+
+def get_fp8_lm_head_zsp_op(
+    *, out_bf16: bool = False, use_xla: bool = False, fp8_act: bool | None = None
+) -> Callable:
+    eff_fp8_act = _resolve_fp8_act(fp8_act)
+    key = (bool(out_bf16), bool(use_xla), eff_fp8_act)
     op = _FP8_LM_HEAD_OPS.get(key)
     if op is not None:
         return op
@@ -3009,20 +3082,31 @@ def get_fp8_lm_head_zsp_op(*, out_bf16: bool = False, use_xla: bool = False) -> 
             ) -> jax.Array:
                 if use_xla:
                     return fp8_lm_head_xla_jax(
-                        x, w8k, scale, out_bf16=out_bf16, logit_scale=logit_scale
+                        x,
+                        w8k,
+                        scale,
+                        out_bf16=out_bf16,
+                        logit_scale=logit_scale,
+                        fp8_act=eff_fp8_act,
                     )
                 return fp8_lm_head_zsp_jax(
-                    x, w8k, scale, out_bf16=out_bf16, logit_scale=logit_scale
+                    x,
+                    w8k,
+                    scale,
+                    out_bf16=out_bf16,
+                    logit_scale=logit_scale,
+                    fp8_act=eff_fp8_act,
                 )
 
-            tag = f"{'xla' if use_xla else 'zsp'}_{'bf16' if out_bf16 else 'f32'}"
+            w8_sfx = "_w8a8" if eff_fp8_act else ""
+            tag = f"{'xla' if use_xla else 'zsp'}{w8_sfx}_{'bf16' if out_bf16 else 'f32'}"
             op = cpu_export_jax_op(f"sglang_tpu_pallas::muse_fp8_lm_head_{tag}", _wrapped)
             _FP8_LM_HEAD_OPS[key] = op
     return op
 
 
 def get_fp8_lm_head_distributed_topk_op(
-    world_size: int, *, fast_topk: bool | None = None
+    world_size: int, *, fast_topk: bool | None = None, fp8_act: bool | None = None
 ) -> Callable:
     if world_size not in SUPPORTED_WORLD_SIZES:
         raise ValueError(f"Unsupported world_size={world_size}")
@@ -3031,7 +3115,8 @@ def get_fp8_lm_head_distributed_topk_op(
 
         fast_env = getattr(tpu_envs, "SGLANG_TPU_MUSE_FAST_FUSED_LM_HEAD_TOPK", None)
         fast_topk = bool(fast_env is not None and fast_env.get())
-    key = (int(world_size), bool(fast_topk))
+    eff_fp8_act = _resolve_fp8_act(fp8_act)
+    key = (int(world_size), bool(fast_topk), eff_fp8_act)
     op = _FUSED_TOPK_OPS.get(key)
     if op is not None:
         return op
@@ -3070,6 +3155,7 @@ def get_fp8_lm_head_distributed_topk_op(
                     k=k,
                     logit_scale=logit_scale,
                     fast_topk=bool(fast_topk),
+                    fp8_act=eff_fp8_act,
                 )
 
             sharded = jax.shard_map(
@@ -3104,8 +3190,9 @@ def get_fp8_lm_head_distributed_topk_op(
                 )
 
             sfx = "_fast" if fast_topk else ""
+            w8_sfx = "_w8a8" if eff_fp8_act else ""
             op = cpu_export_jax_op(
-                f"sglang_tpu_pallas::muse_fp8_lm_head_dist_topk{sfx}_tp{world_size}",
+                f"sglang_tpu_pallas::muse_fp8_lm_head_dist_topk{sfx}{w8_sfx}_tp{world_size}",
                 _wrapped,
                 mesh=mesh,
                 input_partition_specs=in_specs,
@@ -3115,15 +3202,19 @@ def get_fp8_lm_head_distributed_topk_op(
     return op
 
 
-def get_fp8_lm_head_gumbel_max_op(world_size: int) -> Callable:
+def get_fp8_lm_head_gumbel_max_op(
+    world_size: int, *, fp8_act: bool | None = None
+) -> Callable:
     """Register 1-kernel fused FP8 LM head + on-device Gumbel-max categorical sampler."""
     if world_size not in SUPPORTED_WORLD_SIZES:
         raise ValueError(f"Unsupported world_size={world_size}")
-    op = _GUMBEL_MAX_OPS.get(world_size)
+    eff_fp8_act = _resolve_fp8_act(fp8_act)
+    key = (int(world_size), eff_fp8_act)
+    op = _GUMBEL_MAX_OPS.get(key)
     if op is not None:
         return op
     with _OPS_LOCK:
-        op = _GUMBEL_MAX_OPS.get(world_size)
+        op = _GUMBEL_MAX_OPS.get(key)
         if op is None:
             import jax
             from jax.sharding import PartitionSpec as P
@@ -3169,6 +3260,7 @@ def get_fp8_lm_head_gumbel_max_op(world_size: int) -> Callable:
                     global_vocab_size=global_vocab_size,
                     org_vocab_padded_count=org_vocab_padded_count,
                     logit_scale=logit_scale,
+                    fp8_act=eff_fp8_act,
                 )
 
             sharded = jax.shard_map(
@@ -3204,14 +3296,15 @@ def get_fp8_lm_head_gumbel_max_op(world_size: int) -> Callable:
                     logit_scale,
                 )
 
+            w8_sfx = "_w8a8" if eff_fp8_act else ""
             op = cpu_export_jax_op(
-                f"sglang_tpu_pallas::muse_fp8_lm_head_gumbel_max_tp{world_size}",
+                f"sglang_tpu_pallas::muse_fp8_lm_head_gumbel_max{w8_sfx}_tp{world_size}",
                 _wrapped,
                 mesh=mesh,
                 input_partition_specs=in_specs,
                 output_partition_specs=out_specs,
             )
-            _GUMBEL_MAX_OPS[world_size] = op
+            _GUMBEL_MAX_OPS[key] = op
     return op
 
 
