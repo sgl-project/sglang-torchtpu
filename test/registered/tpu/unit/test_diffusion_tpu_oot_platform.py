@@ -300,6 +300,7 @@ class TestWorkerRuntimePatches(CustomTestCase):
         from sglang_tpu.multimodal_gen import (
             lingbot_video_moe,
             noise,
+            qwen_image,
             qwen_image21,
             rope,
             wan_animate_2,
@@ -314,6 +315,7 @@ class TestWorkerRuntimePatches(CustomTestCase):
             patch.object(noise, "install") as noise_install,
             patch.object(qwen_image21, "install") as qwen_image21_install,
             patch.object(wan_animate_2, "install") as wan_animate_2_install,
+            patch.object(qwen_image, "install") as qwen_image_install,
             patch.object(lingbot_video_moe, "install") as lingbot_install,
         ):
             worker.install_runtime_patches()
@@ -323,6 +325,7 @@ class TestWorkerRuntimePatches(CustomTestCase):
         noise_install.assert_called_once_with()
         qwen_image21_install.assert_called_once_with()
         wan_animate_2_install.assert_called_once_with()
+        qwen_image_install.assert_called_once_with()
         lingbot_install.assert_called_once_with()
 
 

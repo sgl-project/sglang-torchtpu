@@ -38,6 +38,8 @@ from sglang_tpu.moe.pallas.fused_rs.gmm_fused_rs_nodedup import (
     gmm_v2_fused_rs as gmm_v2_fused_rs_nodedup,
 )
 from sglang_tpu.moe.pallas.fused_rs.post_combine import (
+    fused_post_combine,
+    supports_fused_post_combine,
     supports_twolevel_post_combine_scatter,
     twolevel_post_combine,
     twolevel_post_combine_scatter,
@@ -86,8 +88,8 @@ def _assert_fused_rs_smem_safe(size_m: int) -> None:
 # ============================================================================
 
 
-def _compute_rs_routing(topk_indices, *, num_experts, topk):
-    """Inline routing for the RS path. Computes:
+def _compute_rs_routing(topk_indices, *, num_experts, topk, group_sizes=None):
+    """Inline routing for the RS path (group_sizes: the caller's per-expert counts). Computes:
       - lhs_indices: int32[size_m] — gather indices (token ID per row)
       - group_sizes: int32[num_experts] — rows per expert
       - output_indices: int32[size_m] — = lhs_indices for EP
@@ -106,11 +108,12 @@ def _compute_rs_routing(topk_indices, *, num_experts, topk):
     """
     topk_indices_flat = topk_indices.flatten()
     topk_argsort_indices = jnp.argsort(topk_indices_flat)
-    expert_ids = jnp.arange(num_experts, dtype=jnp.int32)
-    group_sizes = jnp.sum(
-        (topk_indices_flat[:, None] == expert_ids[None, :]).astype(jnp.int32),
-        axis=0,
-    )
+    if group_sizes is None:
+        expert_ids = jnp.arange(num_experts, dtype=jnp.int32)
+        group_sizes = jnp.sum(
+            (topk_indices_flat[:, None] == expert_ids[None, :]).astype(jnp.int32),
+            axis=0,
+        )
     lhs_indices = topk_argsort_indices // topk
     topk_slot_indices = topk_argsort_indices % topk
     output_indices = lhs_indices
@@ -118,7 +121,12 @@ def _compute_rs_routing(topk_indices, *, num_experts, topk):
 
 
 def _compute_expert_tp_routing(
-    topk_indices: jax.Array, *, num_experts: int, topk: int, ep_size: int
+    topk_indices: jax.Array,
+    *,
+    num_experts: int,
+    topk: int,
+    ep_size: int,
+    group_sizes: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Expert-TP routing over virtual experts ``shard * E + expert``.
 
@@ -129,7 +137,7 @@ def _compute_expert_tp_routing(
     rows over ``ep_size`` times as many experts.
     """
     lhs_real, group_sizes_real, _, slot_real = _compute_rs_routing(
-        topk_indices, num_experts=num_experts, topk=topk
+        topk_indices, num_experts=num_experts, topk=topk, group_sizes=group_sizes
     )
     real_order = lhs_real * topk + slot_real  # flat (token, slot), expert-sorted
     shards = jnp.arange(ep_size, dtype=jnp.int32)
@@ -255,11 +263,20 @@ def moe_gmm_local_rs_nodedup(
     expert_tp: bool = False,
     fp4_w4a16: bool = False,
     allow_twolevel_rs: bool = False,
+    group_sizes: jax.Array | None = None,
+    fused_combine: bool = False,
 ) -> jax.Array:
     """Per-chip MoE using the nodedup gmm_fused_rs kernel.
 
     ``allow_twolevel_rs``: expert TP whose ranks 2c and 2c + 1 are one chip's two
     cores (see _ep_ranks_pair_cores).
+
+    group_sizes: expert TP, the caller's per-expert counts of topk_indices (ids outside
+    [0, E) counted as expert 0), e.g. summed over sequence-parallel ranks; its routing is
+    then equal on every rank, so SP off skips the rank-0 routing broadcast.
+
+    fused_combine: expert TP with a post-expert norm, outside the two-level path: ep sum,
+    norm and top-k combine in one Pallas pass (fused_post_combine) instead of XLA fusions.
 
     Sends every row to its (local_row, topk_slot) slot via ICI direct-write,
     then applies topk weights and reduces over the top_k dim post-kernel.
@@ -293,7 +310,7 @@ def moe_gmm_local_rs_nodedup(
     # fixed at its root cause:
     # https://github.com/sgl-project/sglang-torchtpu/issues/308
     # https://github.com/google-pytorch/torch_tpu/issues/2794
-    if not sp_enabled:
+    if not sp_enabled and group_sizes is None:
         route_source = my_id == 0
         routing = jnp.stack(
             (topk_indices.astype(jnp.bfloat16), topk_weights.astype(jnp.bfloat16)),
@@ -332,10 +349,16 @@ def moe_gmm_local_rs_nodedup(
     if expert_tp:
         lhs_indices, group_sizes, output_indices, topk_slot_indices = (
             _compute_expert_tp_routing(
-                topk_indices, num_experts=num_local_experts, topk=topk, ep_size=ep_size
+                topk_indices,
+                num_experts=num_local_experts,
+                topk=topk,
+                ep_size=ep_size,
+                group_sizes=group_sizes,
             )
         )
     else:
+        if group_sizes is not None:
+            raise ValueError("group_sizes is an expert-TP input")
         lhs_indices, group_sizes, output_indices, topk_slot_indices = (
             _compute_rs_routing(topk_indices, num_experts=num_experts, topk=topk)
         )
@@ -466,6 +489,28 @@ def moe_gmm_local_rs_nodedup(
             chunk_size=chunk_size,
             topk=topk,
             hidden_size=hidden_size,
+        )
+    if fused_combine:
+        if not (
+            expert_tp
+            and post_expert_norm_weight is not None
+            and supports_fused_post_combine(
+                out_buf, chunk_size, post_expert_norm_weight.shape[0]
+            )
+        ):
+            raise ValueError(
+                "fused_combine needs expert TP, a post-expert norm, the tiled output of an "
+                f"unpadded hidden and 8-row token blocks (chunk {chunk_size}, out "
+                f"{out_buf.shape})"
+            )
+        return fused_post_combine(
+            out_buf,
+            post_expert_norm_weight,
+            local_topk_weights,
+            chunk_size=chunk_size,
+            topk=topk,
+            ep_size=ep_size,
+            eps=1e-8,
         )
     if expert_tp and out_buf.ndim == 3:
         # Split rows only: the ep sum reads the kernel's tiled layout in place.
