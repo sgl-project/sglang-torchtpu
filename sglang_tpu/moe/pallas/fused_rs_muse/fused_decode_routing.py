@@ -566,15 +566,21 @@ def routing_scratch_shapes(
     *,
     topk: int = 8,
     num_experts: int = 256,
+    compact_pack: bool = False,
 ) -> RoutingScratch:
     """Return Pallas VMEM/SMEM scratch specs matching ``RoutingScratch``."""
     pack_rows = max(8, ((batch_size + 7) // 8) * 8)
+    smem_pack_rows = (
+        (pack_rows // 4)
+        if (compact_pack and pack_rows >= 32 and pack_rows % 4 == 0)
+        else pack_rows
+    )
     max_packed = max(128, batch_size * topk) + 1
     return RoutingScratch(
         counts_vmem=pltpu.VMEM((8, num_experts), jnp.int32),
         counts_smem=pltpu.SMEM((8, num_experts), jnp.int32),
         route_pack_vmem=pltpu.VMEM((pack_rows, 128), jnp.int32),
-        route_pack_smem=pltpu.SMEM((pack_rows, 128), jnp.int32),
+        route_pack_smem=pltpu.SMEM((smem_pack_rows, 128), jnp.int32),
         exec_expert_id=pltpu.SMEM((max_exec_experts + 1,), jnp.int32),
         exec_weight_src=pltpu.SMEM((max_exec_experts + 1,), jnp.int32),
         exec_weight_slot=pltpu.SMEM((max_exec_experts + 1,), jnp.int32),
@@ -989,6 +995,13 @@ def _route_vertical_lane_parallel(
     """
     use_tail_cap = free_rank_cap > 0 and free_tail_rows > 0 and free_tail_w > 0.0
     use_tile_snap = tile_snap_rows > 0 and tile_snap_w > 0.0
+    pack_smem_rows = int(scratch.route_pack_smem.shape[0])
+    pack_vmem_rows = int(scratch.route_pack_vmem.shape[0])
+    is_pack4 = (
+        (pack_smem_rows * 4 == pack_vmem_rows)
+        and (pack_vmem_rows % 32 == 0)
+        and (int(logits_ref.shape[0]) % 32 == 0)
+    )
     if free_params_ref is not None:
         eff_min_p = free_params_ref[0].astype(jnp.float32)
         eff_free_rows = jnp.maximum(jnp.int32(0), free_params_ref[1].astype(jnp.int32))
@@ -1346,12 +1359,18 @@ def _route_vertical_lane_parallel(
         if route_scale != 1.0:
             w_loc_norm_T = w_loc_norm_T * route_scale
         w_bits_T = lax.bitcast_convert_type(w_loc_norm_T, jnp.int32)
-        full_pack_T = jnp.concatenate(
-            [pack_ids_T, w_bits_T, jnp.zeros((96, 128), dtype=jnp.int32)], axis=0
-        )
-        scratch.route_pack_vmem[pl.ds(t0, chunk_rows), :] = jnp.transpose(full_pack_T)[
-            :chunk_rows, :
-        ]
+        if is_pack4:
+            pair_T = jnp.concatenate([pack_ids_T, w_bits_T], axis=0)
+            scratch.route_pack_vmem[pl.ds(t0 >> 2, chunk_rows // 4), :] = (
+                jnp.transpose(pair_T)[:chunk_rows, :].reshape(chunk_rows // 4, 128)
+            )
+        else:
+            full_pack_T = jnp.concatenate(
+                [pack_ids_T, w_bits_T, jnp.zeros((96, 128), dtype=jnp.int32)], axis=0
+            )
+            scratch.route_pack_vmem[pl.ds(t0, chunk_rows), :] = jnp.transpose(full_pack_T)[
+                :chunk_rows, :
+            ]
         return hi_64
 
     def _compute_free_masks(tot_all, drp_all, drp_tail_all=None, drp_snap_all=None):
@@ -1633,8 +1652,13 @@ def _route_vertical_lane_parallel(
     cp_counts = pltpu.make_async_copy(
         scratch.counts_vmem, scratch.counts_smem, dma_sem
     )
+    cp_src = (
+        scratch.route_pack_vmem.at[pl.ds(0, pack_smem_rows), :]
+        if is_pack4
+        else scratch.route_pack_vmem
+    )
     cp_pack = pltpu.make_async_copy(
-        scratch.route_pack_vmem, scratch.route_pack_smem, dma_sem
+        cp_src, scratch.route_pack_smem, dma_sem
     )
     cp_counts.start()
     cp_pack.start()
@@ -3152,21 +3176,38 @@ def pack_active_tokens_smem(
             scratch.packed_tok_w[pos] = w_val
             scratch.exec_write_ptr[k_val] = pos + jnp.int32(1)
 
+    pack_rows = max(8, ((batch_size + 7) // 8) * 8)
+    is_pack4 = (
+        (int(scratch.route_pack_smem.shape[0]) * 4 == pack_rows)
+        and (batch_size % 4 == 0)
+    )
     if batch_size % 4 == 0:
         # Pipeline independent SMEM reads (n_loc, cand0, w0, k0) across 4 tokens and
         # unroll j=0 under nq > 0, cutting pack overhead while preserving exact token order.
         def _scan_4tok(qi, _):
             t0 = qi * 4
-            ns = [scratch.route_pack_smem[t0 + q, 0] for q in range(4)]
+            ns = [
+                scratch.route_pack_smem[qi if is_pack4 else (t0 + q), (q * 32) if is_pack4 else 0]
+                for q in range(4)
+            ]
             c0s = [
                 jnp.where(
-                    ns[q] > 0, scratch.route_pack_smem[t0 + q, 1], jnp.int32(0)
+                    ns[q] > 0,
+                    scratch.route_pack_smem[
+                        qi if is_pack4 else (t0 + q),
+                        ((q * 32) if is_pack4 else 0) + 1,
+                    ],
+                    jnp.int32(0),
                 )
                 for q in range(4)
             ]
             w0s = [
                 lax.bitcast_convert_type(
-                    scratch.route_pack_smem[t0 + q, 16], jnp.float32
+                    scratch.route_pack_smem[
+                        qi if is_pack4 else (t0 + q),
+                        ((q * 32) if is_pack4 else 0) + 16,
+                    ],
+                    jnp.float32,
                 )
                 for q in range(4)
             ]
@@ -3176,16 +3217,19 @@ def pack_active_tokens_smem(
                 nq = ns[q]
 
                 @pl.when(nq > 0)
-                def _hit0(_t=t_q, _nq=nq, _k0=k0s[q], _w0=w0s[q]):
+                def _hit0(_t=t_q, _nq=nq, _k0=k0s[q], _w0=w0s[q], _qi=qi, _q=q):
                     _emit_hit(_t, _k0, _w0)
 
                     @pl.when(_nq > 1)
-                    def _hit_rest(__t=_t, __nq=_nq):
+                    def _hit_rest(__t=_t, __nq=_nq, __qi=_qi, __q=_q):
+                        r_idx = __qi if is_pack4 else __t
+                        c_off = (__q * 32) if is_pack4 else 0
+
                         def _sc_rest(j, _c):
-                            cand = scratch.route_pack_smem[__t, 1 + j]
+                            cand = scratch.route_pack_smem[r_idx, c_off + 1 + j]
                             k = scratch.cand_exec_idx[cand]
                             w_val = lax.bitcast_convert_type(
-                                scratch.route_pack_smem[__t, 16 + j],
+                                scratch.route_pack_smem[r_idx, c_off + 16 + j],
                                 jnp.float32,
                             )
                             _emit_hit(__t, k, w_val)

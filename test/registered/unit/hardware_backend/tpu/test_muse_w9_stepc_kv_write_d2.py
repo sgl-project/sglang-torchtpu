@@ -16711,10 +16711,14 @@ def test_wave73_w85_ag2_mbuckets_and_ag3_rs_fp8():
                 num_replicas=4, return_sharded=True, config=cfg,
             )
             rpr = B_s // ep_s
-            fp8_chip = [x for x in sc if getattr(x, "shape", None) == (ep_s // 2, rpr, 32, 128) and getattr(x, "dtype", None) == jnp.float8_e4m3fn]
+            fp8_send = [x for x in sc if getattr(x, "shape", None) == (ep_s // 2 - 1, rpr, 32, 128) and getattr(x, "dtype", None) == jnp.float8_e4m3fn]
+            fp8_recv = [x for x in sc if getattr(x, "shape", None) == (ep_s // 2, rpr, 32, 128) and getattr(x, "dtype", None) == jnp.float8_e4m3fn]
+            bf16_send = [x for x in sc if getattr(x, "shape", None) == (ep_s // 2 - 1, rpr, 32, 128) and getattr(x, "dtype", None) == jnp.bfloat16]
             bf16_chip = [x for x in sc if getattr(x, "shape", None) == (ep_s // 2, rpr, 32, 128) and getattr(x, "dtype", None) == jnp.bfloat16]
-            assert len(fp8_chip) == (2 if want_fp8 else 0)
-            assert len(bf16_chip) == (2 if want_fp8 else 4)  # rs_send_bf16 (w86 H1 half-sized) + rs_pair_recv stay bfloat16
+            assert len(fp8_send) == (1 if want_fp8 else 0)
+            assert len(fp8_recv) == (1 if want_fp8 else 0)
+            assert len(bf16_send) == (0 if want_fp8 else 1)  # w88 trimmed rs_chip_send when use_stagger_rs
+            assert len(bf16_chip) == (2 if want_fp8 else 3)  # rs_send_bf16 + rs_pair_recv (+ rs_chip_recv if bf16)
 
     # 3. Full K=60 superkernel trace check for S_rs=0.0, 1.0, 2.0 at TP=16 B=384.
     tpu_222 = topologies.get_topology_desc("tpu7x:2x2x2", platform="tpu").devices
@@ -16769,8 +16773,10 @@ def test_wave73_w85_ag2_mbuckets_and_ag3_rs_fp8():
         assert len(seen_cfg) == 1
         assert seen_cfg[0].m_buckets == (16, 64)
         assert seen_cfg[0].rs_stat_fp8_scale == float(rs_str)
-        fp8_slots = [x for x in seen_sc if getattr(x, "shape", None) == (8, 24, 32, 128) and getattr(x, "dtype", None) == jnp.float8_e4m3fn]
-        assert len(fp8_slots) == (2 if float(rs_str) > 0.0 else 0)
+        fp8_send_slots = [x for x in seen_sc if getattr(x, "shape", None) == (7, 24, 32, 128) and getattr(x, "dtype", None) == jnp.float8_e4m3fn]
+        fp8_recv_slots = [x for x in seen_sc if getattr(x, "shape", None) == (8, 24, 32, 128) and getattr(x, "dtype", None) == jnp.float8_e4m3fn]
+        assert len(fp8_send_slots) == (1 if float(rs_str) > 0.0 else 0)
+        assert len(fp8_recv_slots) == (1 if float(rs_str) > 0.0 else 0)
 
 
 def test_wave74_w86_half_rs_send_and_min_expert_rows():
@@ -16829,14 +16835,15 @@ def test_wave74_w86_half_rs_send_and_min_expert_rows():
                 num_replicas=4 if p_rs else 0, return_sharded=True, config=cfg,
             )
             rpr = B_s // ep_s
+            trim_bf16 = [x for x in sc if getattr(x, "shape", None) == (ep_s // 2 - 1, rpr, 32, 128) and getattr(x, "dtype", None) == jnp.bfloat16]
             half_bf16 = [x for x in sc if getattr(x, "shape", None) == (ep_s // 2, rpr, 32, 128) and getattr(x, "dtype", None) == jnp.bfloat16]
             full_bf16 = [x for x in sc if getattr(x, "shape", None) == (B_s, 32, 128) and getattr(x, "dtype", None) == jnp.bfloat16]
             if want_half:
-                assert len(half_bf16) == 4 and len(full_bf16) == 1
+                assert len(trim_bf16) == 1 and len(half_bf16) == 3 and len(full_bf16) == 1
             elif p_rs:
-                assert len(half_bf16) == 3 and len(full_bf16) == 2
+                assert len(trim_bf16) == 0 and len(half_bf16) == 3 and len(full_bf16) == 2
             else:
-                assert len(half_bf16) == 0 and len(full_bf16) == 2
+                assert len(trim_bf16) == 0 and len(half_bf16) == 0 and len(full_bf16) == 2
 
     # 2. MIN_EXPERT_ROWS env parsing & B>=256 gating.
     for raw_v, B_chk, want_v in (
@@ -16998,9 +17005,10 @@ def test_wave74_w86_half_rs_send_and_min_expert_rows():
                 mesh=mesh16, in_specs=(P(),) * len(args_kn), out_specs=(P(), P()), check_vma=False,
             )).trace(*args_kn)
         assert len(seen_cfg) == 1 and seen_cfg[0].min_expert_rows == int(mexp_str)
+        trim_slots = [x for x in seen_sc if getattr(x, "shape", None) == (7, 24, 32, 128) and getattr(x, "dtype", None) == jnp.bfloat16]
         half_slots = [x for x in seen_sc if getattr(x, "shape", None) == (8, 24, 32, 128) and getattr(x, "dtype", None) == jnp.bfloat16]
         full_slots = [x for x in seen_sc if getattr(x, "shape", None) == (384, 32, 128) and getattr(x, "dtype", None) == jnp.bfloat16]
-        assert len(half_slots) == 4 and len(full_slots) == 0
+        assert len(trim_slots) == 1 and len(half_slots) == 3 and len(full_slots) == 0
 
 
 def test_wave75_w87_dg16_fgs_ovl_and_score_gate():
@@ -17198,5 +17206,142 @@ def test_wave75_w87_dg16_fgs_ovl_and_score_gate():
             s((256, 4096), jnp.bfloat16),
             s((32, 4096, 8192), jnp.float8_e4m3fn), s((32, 8192), jnp.float32),
             s((32, 4096, 4096), jnp.float8_e4m3fn), s((32, 4096), jnp.float32),
+            s((1, 4096), jnp.bfloat16),
+        )
+
+
+def test_wave76_w88_direct_scatter_rs_trim_and_pack4():
+    """Verify w88: 0-ULP direct scatter, rs_chip_send trim, 4-token pack SMEM shrink (-192KiB), and B=512 trace."""
+    import os
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, PartitionSpec as P
+
+    from sglang_tpu.moe.pallas.fused_rs_muse import (
+        fused_decode_routing as fdr,
+        fused_decode_sparse as fds,
+    )
+
+    base_env = {
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_FAST": "1",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_GS": "1",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_STATIC_HOLDER_MASK": "1",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_RB16": "1",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_PAIR_RS": "1",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_SPARSE_BRIDGE64": "1",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_UNROLL_STRIPS": "1",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "0",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "1",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_STRIP_MODE": "adaptive",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_RS_FP8_SCALE": "0.0",
+    }
+
+    # 1. Config & scratch shapes: route_pack_smem 4x shrink (B>=128 route_fast) + B=512 route_chunk_rows=64 + rs_chip_send trim.
+    with mock.patch.dict(os.environ, base_env):
+        for B_s, ep_s, want_pack_rows, want_rcr, want_trim in (
+            (512, 16, 128, 64, True),
+            (384, 16, 96, 32, True),
+            (256, 8, 64, 32, True),
+            (128, 16, 32, 32, True),
+            (64, 16, 64, 64, True),
+            (64, 8, 64, 64, False),
+        ):
+            cfg = fds.default_sparse_decode_config(B_s, ep_s, 512)
+            assert cfg.route_chunk_rows == want_rcr, (B_s, ep_s, cfg.route_chunk_rows)
+            sc = fds.build_muse_sparse_scratch_shapes(
+                ep=ep_s, batch_size=B_s, scale_block=512,
+                s1_dtype=jnp.bfloat16, s2_dtype=jnp.bfloat16,
+                num_replicas=4, return_sharded=True, config=cfg,
+            )
+            rp_smem = [x for x in sc if getattr(x, "memory_space", None) == pltpu.SMEM and len(getattr(x, "shape", ())) == 2 and x.shape[1] == 128]
+            assert [x.shape for x in rp_smem] == [(want_pack_rows, 128)], (B_s, ep_s, rp_smem)
+            rpr = B_s // ep_s
+            sends = [x for x in sc if getattr(x, "shape", None) == (ep_s // 2 - 1, rpr, 32, 128)]
+            assert len(sends) == (1 if want_trim else 0)
+
+    # 2. Race-checked InterpretParams 0-ULP parity for 4-token packed SMEM routing vs standard layout (B=128).
+    B_r, e_loc_r = 128, 16
+    rng = np.random.default_rng(7601)
+    lg_np = rng.normal(0.0, 1.5, (B_r, 256)).astype(np.float32)
+    bs_np = rng.normal(0.0, 0.2, (1, 256)).astype(np.float32)
+    rep_np = np.array([17, 42, 99, 211], dtype=np.int32)
+    sup_np = np.zeros((e_loc_r,), dtype=np.int32)
+
+    def _run_route_pack(compact_pack: bool, free_rows: int):
+        sc_shapes = fdr.routing_scratch_shapes(B_r, e_loc_r + 4, compact_pack=compact_pack)
+        sem_shape = pltpu.SemaphoreType.DMA
+
+        def _k(lg_ref, bs_ref, sup_ref, rep_ref, o_n_ref, o_tok_ref, o_w_ref, sc, dma_sem):
+            me = jnp.int32(0)
+            fdr.route_topk_and_counts_in_kernel(
+                lg_ref, bs_ref, sc, dma_sem,
+                my_owner=me, e_per_owner=e_loc_r,
+                holder_cand_eids=tuple(rep_ref[s] for s in range(4)),
+                route_fast=True, free_max_rows=free_rows, free_max_w=0.35, free_min_slot=5,
+            )
+            n_ex = fdr.build_exec_plan_from_masks_smem(
+                me, e_loc_r, 4, sup_ref, rep_ref, sc, fast_plan=True,
+            )
+            fdr.pack_active_tokens_smem(B_r, sc, has_replicas=True, fast_gs=True)
+            o_n_ref[0] = n_ex
+            for i in range(int(sc.packed_tok_ids.shape[0])):
+                o_tok_ref[i] = sc.packed_tok_ids[i]
+                o_w_ref[i] = sc.packed_tok_w[i]
+
+        n_out = int(sc_shapes.packed_tok_ids.shape[0])
+        return pl.pallas_call(
+            lambda l, b, sr, rr, on, ot, ow, sc, sm: _k(l, b, sr, rr, on, ot, ow, sc, sm),
+            out_shape=(
+                jax.ShapeDtypeStruct((1,), jnp.int32),
+                jax.ShapeDtypeStruct((n_out,), jnp.int32),
+                jax.ShapeDtypeStruct((n_out,), jnp.float32),
+            ),
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=0,
+                in_specs=(
+                    pl.BlockSpec(memory_space=pltpu.VMEM),
+                    pl.BlockSpec(memory_space=pltpu.VMEM),
+                    pl.BlockSpec(memory_space=pltpu.SMEM),
+                    pl.BlockSpec(memory_space=pltpu.SMEM),
+                ),
+                out_specs=(
+                    pl.BlockSpec(memory_space=pltpu.SMEM),
+                    pl.BlockSpec(memory_space=pltpu.SMEM),
+                    pl.BlockSpec(memory_space=pltpu.SMEM),
+                ),
+                scratch_shapes=(sc_shapes, sem_shape),
+            ),
+            interpret=pltpu.InterpretParams(detect_races=True, uninitialized_memory="nan"),
+        )(jnp.asarray(lg_np), jnp.asarray(bs_np), jnp.asarray(sup_np), jnp.asarray(rep_np))
+
+    for fr in (0, 6):
+        n0, t0, w0 = _run_route_pack(False, fr)
+        n1, t1, w1 = _run_route_pack(True, fr)
+        assert int(n0[0]) == int(n1[0])
+        np.testing.assert_array_equal(np.asarray(t0), np.asarray(t1))
+        np.testing.assert_array_equal(np.asarray(w0), np.asarray(w1))
+
+    # 3. TPU7x B=512 standalone fused_decode_sparse_from_logits trace (verifies B=512 allowlist + compact_pack).
+    tpu_222 = topologies.get_topology_desc("tpu7x:2x2x2", platform="tpu").devices
+    mesh16 = Mesh(np.array(sorted(tpu_222, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    s = lambda sh, dt: jax.ShapeDtypeStruct(sh, dt)
+    with mock.patch.dict(os.environ, base_env):
+        jax.jit(jax.shard_map(
+            lambda rk, lg, bs, x, w1, s1, w2, s2, nw: fds.fused_decode_sparse_from_logits(
+                jnp.atleast_1d(rk), lg, bs, x, w1, s1, w2, s2, nw, ep=16, return_sharded=True,
+            ),
+            mesh=mesh16, in_specs=(P(),) * 9, out_specs=P(), check_vma=False,
+        )).trace(
+            s((1,), jnp.int32), s((512, 256), jnp.float32), s((1, 256), jnp.float32),
+            s((512, 4096), jnp.bfloat16),
+            s((16, 4096, 8192), jnp.float4_e2m1fn), s((16, 8, 8192), jnp.bfloat16),
+            s((16, 4096, 4096), jnp.float4_e2m1fn), s((16, 8, 4096), jnp.bfloat16),
             s((1, 4096), jnp.bfloat16),
         )
