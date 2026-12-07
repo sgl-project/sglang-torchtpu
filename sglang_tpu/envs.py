@@ -1529,6 +1529,8 @@ class TpuEnvs:
     # Wave-8 on-device Gumbel-max fused FP8 LM head for unconstrained temperature sampling
     # (exact multinomial categorical draw in 1 kernel with zero HBM logits & zero Top-64 sort).
     SGLANG_TPU_MUSE_FUSED_GUMBEL_MAX_LM_HEAD = EnvBool(False)
+    # Per-row dynamic FP8 activation quantization (W8A8 2x FP8xFP8 MXU) for fused FP8 LM head.
+    SGLANG_TPU_MUSE_LM_HEAD_FP8_ACT = EnvBool(False)
     # Muse Wave-7 prefill Kernel A1 dynamic per-row W8A8 FP8 (2x FP8xFP8 MXU with packed
     # hi+lo e4m3 row scale in cols 8192:8320, zero outlier clipping, and local_first SCAG overlap;
     # bypassed when A1_AG_UNDER_D=1).
