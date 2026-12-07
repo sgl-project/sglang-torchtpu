@@ -799,8 +799,8 @@ def fp8_lm_head_zsp_jax(
     if wk_h != h or vp % 512 != 0:
         raise ValueError(f"Expected w8k ({h}, 512*q), got {w8k.shape}")
     eff_tn = tn if (vp % tn == 0) else 512
-    if fp8_act and m < 8:
-        m_pad = 8
+    if fp8_act and m < 128:
+        m_pad = _ceil_multiple(m, 8)
     elif m <= 128:
         m_pad = m
     else:

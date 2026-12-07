@@ -571,3 +571,128 @@ def test_w28_w8_tp16_r8_ici_pipe_and_edge_aot():
         ma = comp.memory_analysis()
         imem_kb = getattr(ma, "generated_code_size_in_bytes", 0) / 1024.0
         assert 0.0 < imem_kb < 3300.0, f"Unexpected IMEM {imem_kb:.1f}KB for ws={ws} B={B}"
+
+
+def test_w30_tp8_b512_l0_edge():
+    """Verify AN-3 TP=8 B=512 fused L0 Interpret parity and TPU7x 2x2x1 AOT IMEM."""
+    import jax
+    from jax import lax
+    import jax.numpy as jnp
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, PartitionSpec as P
+
+    from sglang_tpu.muse_megakernel.decode.embed_l0_rpad_kernel import (
+        embed_l0_rpad_chip_sharded_jax,
+    )
+
+    devs = jax.devices("cpu")
+    if len(devs) >= 8:
+        ws, B, hidden, v_shard, phys = 8, 512, 1024, 20, 256
+        mesh_cpu = Mesh(np.array(devs[:ws]), ("model",))
+        ip = pltpu.InterpretParams(
+            dma_execution_mode="on_wait",
+            detect_races=True,
+            uninitialized_memory="nan",
+        )
+        in_sp = (
+            P(), P("model", None), P(), P("model", None), P(), P("model", None), P(),
+            P(), P(), P(), P(), P(), P(), P(),
+        )
+        out_sp = (P("model", None), P(), P())
+        rng = np.random.default_rng(20263001)
+        ids_np = rng.integers(0, ws * v_shard, size=(B,), dtype=np.int32)
+        emb_bf16 = jnp.asarray(
+            rng.standard_normal((ws * v_shard, hidden)) * 0.1, dtype=jnp.bfloat16
+        )
+        l0_gain = jnp.asarray(rng.uniform(0.8, 1.2, (hidden,)), dtype=jnp.float32)
+        w_qkv = jnp.asarray(
+            rng.standard_normal((ws * hidden, 1280)) * 0.05, dtype=jnp.float8_e4m3fn
+        )
+        s_qkv = jnp.full((1280,), 0.02, dtype=jnp.float32)
+        w_gate = jnp.asarray(
+            rng.standard_normal((ws * hidden, 1024)) * 0.05, dtype=jnp.float8_e4m3fn
+        )
+        s_gate = jnp.full((1024,), 0.02, dtype=jnp.float32)
+        cs = jnp.asarray(rng.standard_normal((B, 2, 128)) * 0.5, dtype=jnp.float32)
+        kv_c = jnp.asarray(
+            rng.standard_normal((B * 4, phys, 1, 4, 128)) * 0.05,
+            dtype=jnp.float8_e4m3fn,
+        )
+        kvl = jnp.full((B,), 64, dtype=jnp.int32)
+        pidx = jnp.arange(B * 4, dtype=jnp.int32)
+        cuq = jnp.arange(B + 1, dtype=jnp.int32)
+        cukv = jnp.arange(B + 1, dtype=jnp.int32) * 64
+        dist = jnp.asarray([B, B, B], dtype=jnp.int32)
+        ids_j = jnp.asarray(ids_np, dtype=jnp.int32)
+        args = (
+            ids_j, emb_bf16, l0_gain, w_qkv, s_qkv, w_gate, s_gate,
+            kv_c, kvl, pidx, cuq, cukv, dist, cs,
+        )
+
+        def _fus(ids, emb, gain, wq, sq, wg, sg, kvc, kl, pi, cq, ckv, dt, csin):
+            return embed_l0_rpad_chip_sharded_jax(
+                ids, emb, gain, wq, sq, wg, sg, kvc, kl, pi, cq, ckv, dt, csin,
+                world_size=ws, embed_eps=1e-5, l0_eps=1e-5, l0_scale_input=False,
+                qkv_norm_eps=1e-5, query_scale=1.0, k_scale=1.0, v_scale=1.0,
+                rpa_sm_scale=0.125, rpa_sliding_window=2049,
+                rpa_mode_str="w8,batchfull,g4k,foldcol,pbf16,batch2,swanoz",
+                kv_pack_dense2=True, kv_pack_bd4=False, skip_kv_write=True,
+                interpret=ip,
+            )
+
+        def _ref(i, e):
+            x = e[i].astype(jnp.float32)
+            return (
+                x * lax.rsqrt(jnp.mean(x * x, axis=-1, keepdims=True) + jnp.float32(1e-5))
+            ).astype(jnp.bfloat16).astype(jnp.float32)
+
+        with jax.set_mesh(mesh_cpu):
+            f_st, f_g, f_kv = jax.jit(
+                jax.shard_map(_fus, mesh=mesh_cpu, in_specs=in_sp, out_specs=out_sp, check_vma=False)
+            )(*args)
+        st_ref = np.asarray(jax.jit(_ref)(ids_j, emb_bf16), np.float32)
+        st_np = np.asarray(f_st, np.float32).reshape(4, 2, 128, hidden)
+        assert np.max(np.abs(st_np[:, 0] - st_np[:, 1])) == 0.0
+        assert np.max(np.abs(st_np[:, 0].reshape(B, hidden) - st_ref)) < 2e-2
+        assert np.all(np.isfinite(np.asarray(f_g, np.float32)))
+        assert np.all(np.isfinite(np.asarray(f_kv, np.float32)))
+
+    topo8 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu")
+    mesh8 = Mesh(np.array(topo8.devices), ("model",))
+    in_sp = (
+        P(), P("model", None), P(), P("model", None), P(), P("model", None), P(),
+        P(), P(), P(), P(), P(), P(), P(),
+    )
+    out_sp = (P("model", None), P(), P())
+    shapes = (
+        jax.ShapeDtypeStruct((512,), jnp.int32),
+        jax.ShapeDtypeStruct((8 * 32, 8192), jnp.bfloat16),
+        jax.ShapeDtypeStruct((8192,), jnp.float32),
+        jax.ShapeDtypeStruct((8 * 8192, 1280), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((1280,), jnp.float32),
+        jax.ShapeDtypeStruct((8 * 8192, 1024), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((1024,), jnp.float32),
+        jax.ShapeDtypeStruct((512 * 4, 256, 1, 4, 128), jnp.float8_e4m3fn),
+        jax.ShapeDtypeStruct((512,), jnp.int32),
+        jax.ShapeDtypeStruct((512 * 4,), jnp.int32),
+        jax.ShapeDtypeStruct((513,), jnp.int32),
+        jax.ShapeDtypeStruct((513,), jnp.int32),
+        jax.ShapeDtypeStruct((3,), jnp.int32),
+        jax.ShapeDtypeStruct((512, 2, 128), jnp.float32),
+    )
+    for rmode in ("w8,batchfull,g4k,foldcol,pbf16,batch2,swanoz", "w8,c1024,batchfull,dyn4k"):
+        with jax.set_mesh(mesh8):
+            comp = jax.jit(
+                jax.shard_map(
+                    lambda *xs, _m=rmode: embed_l0_rpad_chip_sharded_jax(
+                        *xs[:-1], cos_sin_step=xs[-1], world_size=8,
+                        rpa_sliding_window=2049, rpa_mode_str=_m,
+                        kv_pack_dense2=True, kv_pack_bd4=False, skip_kv_write=True,
+                    ),
+                    mesh=mesh8, in_specs=in_sp, out_specs=out_sp, check_vma=False,
+                )
+            ).lower(*shapes).compile(compiler_options={})
+        ma = comp.memory_analysis()
+        imem_kb = getattr(ma, "generated_code_size_in_bytes", 0) / 1024.0
+        assert 0.0 < imem_kb < 3300.0, f"Unexpected IMEM {imem_kb:.1f}KB for TP=8 B=512 mode={rmode}"

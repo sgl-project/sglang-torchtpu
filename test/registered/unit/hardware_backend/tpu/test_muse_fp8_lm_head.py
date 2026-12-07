@@ -1682,7 +1682,7 @@ class TestMuseFp8LmHead(unittest.TestCase):
         topo1 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=1x1x1")
         mesh1 = Mesh(np.array(topo1.devices[:1]).reshape(1), ("model",))
         with jax.set_mesh(mesh1):
-            for m in (8, 16, 24, 129, 256, 384):
+            for m in (8, 9, 16, 24, 129, 256, 384):
                 comp = jax.jit(
                     lambda x, w, s: lmh.fp8_lm_head_zsp_jax(
                         x, w, s, logit_scale=0.5, tn=1024, fp8_act=True
@@ -1694,6 +1694,8 @@ class TestMuseFp8LmHead(unittest.TestCase):
                 ).lower(lowering_platforms=("tpu",)).compile()
                 ma = comp.memory_analysis()
                 self.assertEqual(int(getattr(ma, "temp_size_in_bytes", -1)), 0, f"m={m}")
+                if m == 9:
+                    self.assertIn("muse_fp8_lm_head_zsp_w8a8_16x8192x25600", comp.as_text())
                 if m == 129:
                     self.assertIn("muse_fp8_lm_head_zsp_w8a8_192x8192x25600", comp.as_text())
         jax.clear_caches()
@@ -1712,7 +1714,7 @@ class TestMuseFp8LmHead(unittest.TestCase):
             orig_pallas_call = pl.pallas_call
             try:
                 pl.pallas_call = functools.partial(orig_pallas_call, interpret=ip_on_wait)
-                for m in (1, 16, 129):
+                for m in (1, 9, 16, 129):
                     x_z = jax.device_put(jnp.asarray(rng.normal(0.0, 0.8, (m, h)), jnp.bfloat16), NamedSharding(mesh, P()))
                     z_got = jax.jit(lambda a, b, c: lmh.fp8_lm_head_zsp_jax(a, b, c, logit_scale=0.5, tn=512, fp8_act=True))(x_z, w_z, sc_z)
                     z_ref = jax.jit(lambda a, b, c: lmh.fp8_lm_head_xla_jax(a, b, c, logit_scale=0.5, fp8_act=True))(x_z, w_z, sc_z)
