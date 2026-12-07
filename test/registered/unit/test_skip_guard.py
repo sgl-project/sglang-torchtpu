@@ -32,13 +32,7 @@ _UNITTEST_ALL_SKIPPED = """
         def test_b(self):
             pass
 
-        def test_chip_parallel_worker_env_pins_both_tpu_visible_vars(self):
-        env = _worker_env(2, "/tmp/w2")
-        self.assertEqual(env["TPU_VISIBLE_CHIPS"], "2")
-        self.assertEqual(env["TPU_VISIBLE_DEVICES"], "2")
-
-
-if __name__ == "__main__":
+    if __name__ == "__main__":
         unittest.main()
 """
 
@@ -306,6 +300,11 @@ class TestSkipGuard(CustomTestCase):
         for name, (hw, suites, expected) in cases.items():
             with self.subTest(name):
                 self.assertEqual(run_suite.fails_on_all_skipped(hw, suites), expected)
+
+    def test_chip_parallel_worker_env_pins_both_tpu_visible_vars(self):
+        env = _worker_env(2, "/tmp/w2")
+        self.assertEqual(env["TPU_VISIBLE_CHIPS"], "2")
+        self.assertEqual(env["TPU_VISIBLE_DEVICES"], "2")
 
 
 if __name__ == "__main__":
