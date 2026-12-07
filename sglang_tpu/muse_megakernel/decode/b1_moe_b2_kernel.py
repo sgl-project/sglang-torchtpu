@@ -3039,7 +3039,7 @@ def _prepare_chip_b1_moe_b2_setup(
         _, qkv_cols = next_w_qkv_w8k.shape
         _, gate_cols = next_w_gate_w8k.shape
 
-    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384, 512)
+    valid_rows = (32, 64, 128, 256, 384, 512) if world_size == 8 else (64, 128, 256, 384, 512)
     if (
         rows not in valid_rows
         or rows != n_chips * r_pair
@@ -5668,9 +5668,9 @@ def _packed_kv_write_fallback_eligible(
 ) -> bool:
     """Return True when packed VMEM fast KV writer constraints are NOT met."""
     is_packed_vmem = kv_pack_bd4 or kv_pack_dense2
-    # Packed BD4 writer fits up to B=512 (vb_packed=64 / seqblk_r=16 divide 512);
-    # packed D2 stays <= 384, and unpacked 512B stays capped at 256 tokens/seqs.
-    max_rows = 512 if kv_pack_bd4 else (384 if is_packed_vmem else 256)
+    # Packed BD4/D2 writers fit up to B=512 (vb_packed=64 / seqblk_r=16 divide 512);
+    # unpacked 512B stays capped at 256 tokens/seqs.
+    max_rows = 512 if is_packed_vmem else 256
     if t_tokens > max_rows or max_num_seqs > max_rows:
         return True
     if is_packed_vmem and (

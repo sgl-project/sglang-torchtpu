@@ -146,6 +146,10 @@ def _kn_chip_sharded_impl(
     outer_b2_nobar: bool,
     outer_b1_nobar: bool = False,
     outer_b1_nobar_tp8: bool = False,
+    alias_b3_rs2_b_unused: bool = False,
+    alias_b3_pre_my_in_w1: bool = False,
+    alias_b3_my_p_in_w1: bool = False,
+    scope_b3_kv_stage: bool = False,
     alias_b3_s3_moe_in_ffn: bool = False,
     tp2_wo_fp8_a2a: bool = False,
     compact_imem: bool = False,
@@ -428,7 +432,7 @@ def _kn_chip_sharded_impl(
     )
     vecs_vmem = next(it)  # (1, vec_cols) f32
     bias_vmem = next(it)  # (1, 256) f32
-    kv_stage_vmem = next(it)  # (B, 1, 4, 128) fp8
+    kv_stage_vmem = None if scope_b3_kv_stage else next(it)  # (B, 1, 4, 128) fp8
     kv_out_sem = next(it)  # sem((1,))
     eff_cs_vmem = next(it) if alloc_eff_cs else None
     if pg_swa_in_hbm or pg_ful_in_hbm:
@@ -1031,7 +1035,9 @@ def _kn_chip_sharded_impl(
             pre_st,
             quest_refs,
             hoisted_dma_sync: bool = False,
+            kv_stage_ref=None,
         ) -> None:
+            eff_kv_stage = kv_stage_vmem if kv_stage_ref is None else kv_stage_ref
             rpa_cfg = rpa_cfg_ful if is_full else rpa_cfg_swa
             rpa_one_blk = rpa_one_blk_ful if is_full else rpa_one_blk_swa
             rpa_grp_vec = rpa_grp_vec_ful if is_full else rpa_grp_vec_swa
@@ -1072,7 +1078,7 @@ def _kn_chip_sharded_impl(
                 kv_lens_ref=kv_lens_ref, page_indices_ref=pg_ref,
                 cu_q_lens_ref=cu_q_lens_ref, cu_kv_lens_ref=cu_kv_lens_ref,
                 distribution_ref=dist_ref, q_vmem_ref=q_for_rpa,
-                kv_merged_vmem_ref=kv_stage_vmem, gate_vmem_ref=rpad_gate_vmem,
+                kv_merged_vmem_ref=eff_kv_stage, gate_vmem_ref=rpad_gate_vmem,
                 kv_cache_hbm_ref=kv_hbm_ref, o_out_vmem_ref=out_gated_ref,
                 updated_kv_cache_hbm_ref=None, bkv_vmem_ref=bkv_vmem_ref,
                 state_vmem_ref=state_vmem_ref, o_vmem_ref=o_vmem_ref,
@@ -1095,10 +1101,10 @@ def _kn_chip_sharded_impl(
                 ),
             )
             if not hoisted_dma_sync:
-                pltpu.make_async_copy(kv_stage_vmem, out_kv_merged_hbm.at[li], kv_out_sem.at[0]).wait()
+                pltpu.make_async_copy(eff_kv_stage, out_kv_merged_hbm.at[li], kv_out_sem.at[0]).wait()
                 _wait_nxt_vecs_b3_dmas()
 
-        def _run_b3_split_rpad_only(*, is_full: bool) -> None:
+        def _run_b3_split_rpad_only(*, is_full: bool, hoisted_dma_sync: bool = False, kv_stage_ref=None) -> None:
             rpa_cfg = rpa_cfg_ful if is_full else rpa_cfg_swa
             rpa_one_blk = rpa_one_blk_ful if is_full else rpa_one_blk_swa
             rpa_grp_vec = rpa_grp_vec_ful if is_full else rpa_grp_vec_swa
@@ -1155,6 +1161,8 @@ def _kn_chip_sharded_impl(
                     init_sv_vmem_ref=init_sv_vmem_ref,
                     pre_st=pre_st,
                     quest_refs=quest_refs,
+                    hoisted_dma_sync=hoisted_dma_sync,
+                    kv_stage_ref=kv_stage_ref,
                 )
 
             pl.run_scoped(_b3_rpad_only, *s2_shapes[2:])
@@ -1202,10 +1210,21 @@ def _kn_chip_sharded_impl(
                     )
                     w_router_buf = next(s1_it)
                     if (outer_b1_nobar or alias_b3_s1_in_w1) and is_tp2_wo:
-                        # Under TP2_WO: on TP=16 (o_in=512, 2*rows<=1024), w1_buf[1] is outer (tier 0)
-                        # and dead from B2(li-1) in_ag through B1(li) c1a; on TP=8 (o_in=1024), use
-                        # dedicated compact outer scratch (send_half (rows,2048) + mate_recv (rows,1024)).
-                        own_half = next(s1_it)
+                        # Under TP2_WO: on TP=16 (o_in=512, 2*rows<=1024), wo_buf_outer uses w1_buf[0]
+                        # only, leaving outer w1_buf[1] (8 MiB) dead until _dag_b3(); on TP=8 (o_in=1024),
+                        # wo_buf_outer uses both w1_buf[0..1], so B>=512 aliases strictly local Scope-1
+                        # buffers inside dead s12 w2_buf ((512, 4096) u32 -> (1024, 4096) bf16).
+                        if (
+                            outer_b1_tp8_send is not None
+                            and msc_s12["w2_buf"].shape == (512, 4096)
+                            and (not interpret_mode)
+                            and (rows >= 512)
+                            and (2 * r_pair <= 1024)
+                        ):
+                            w2_bf = msc_s12["w2_buf"].bitcast(jnp.bfloat16)
+                            own_half = w2_bf.at[pl.ds(0, 2 * r_pair), :]
+                        else:
+                            own_half = next(s1_it)
                         if outer_b1_tp8_send is not None:
                             send_half = outer_b1_tp8_send
                             mate_recv_b1 = outer_b1_tp8_mate
@@ -1238,15 +1257,42 @@ def _kn_chip_sharded_impl(
                         rs1_a_s1 = next(s1_it)
                         rs1_b_s1 = next(s1_it)
                         rs2_a_s1 = next(s1_it)
-                    rs2_b_recv = next(s1_it)
-                    my_p = next(s1_it)
+                    if alias_b3_rs2_b_unused and is_tp2_wo and (not interpret_mode):
+                        rs2_b_recv = own_half.at[pl.ds(0, r_pair), pl.ds(0, half // 2)]
+                    else:
+                        rs2_b_recv = next(s1_it)
+                    if (
+                        alias_b3_my_p_in_w1
+                        and msc_s12["w2_buf"].shape == (512, 4096)
+                        and (not interpret_mode)
+                        and (4 * r_pair <= 1024)
+                    ):
+                        my_p = (
+                            msc_s12["w2_buf"]
+                            .bitcast(jnp.bfloat16)
+                            .at[pl.ds(3 * r_pair, r_pair), :]
+                        )
+                    else:
+                        my_p = next(s1_it)
                     rec_p = next(s1_it)
                     ffnp = next(s1_it)
                     exp3 = next(s1_it)
                     logits_vmem = next(s1_it)
                     sq_pa = next(s1_it)
                     rtrp = next(s1_it)
-                    pre_my = next(s1_it)
+                    if (
+                        alias_b3_pre_my_in_w1
+                        and msc_s12["w2_buf"].shape == (512, 4096)
+                        and (not interpret_mode)
+                        and (3 * r_pair <= 1024)
+                    ):
+                        pre_my = (
+                            msc_s12["w2_buf"]
+                            .bitcast(jnp.bfloat16)
+                            .at[pl.ds(2 * r_pair, r_pair), pl.ds(0, pre_pair_cols)]
+                        )
+                    else:
+                        pre_my = next(s1_it)
                     pre_mate = next(s1_it)
                     sq_pre = sq_pa if (not interpret_mode and r_pair != 8) else next(s1_it)
                     wo_buf = next(s1_it) if interpret_mode else wo_buf_outer
@@ -1597,7 +1643,8 @@ def _kn_chip_sharded_impl(
                         return (raw[0].astype(jnp.int32), raw[1].astype(jnp.int32), raw[2].astype(jnp.bool_))
 
                 def _b3_s3_y1(*sh_refs) -> None:
-                    rpad_q_vmem, rpad_gate_vmem, bkv_raw_ref = sh_refs
+                    rpad_q_vmem, rpad_gate_vmem, bkv_raw_ref = sh_refs[:3]
+                    eff_kv_stage = sh_refs[3] if scope_b3_kv_stage else kv_stage_vmem
                     b_has_rope = has_rope_any if need_dyn_cs else has_rope_swa
                     b_cs_ref = (eff_cs_vmem if alloc_eff_cs else cos_sin_ref) if b_has_rope else None
 
@@ -1648,7 +1695,7 @@ def _kn_chip_sharded_impl(
                             stream_chip_hbm, moe_dst_vmem, lay["w_post_hbm"], v["s_post"],
                             v["post_ff_gain"], v["pf_alpha"], v["pf_beta"], v["next_in_gain"],
                             lay["w_qkv_hbm"], v["next_s_qkv"], lay["w_gate_hbm"], v["next_s_gate"],
-                            b_cs_ref, out_stream_chip_hbm, rpad_q_vmem, kv_stage_vmem, rpad_gate_vmem,
+                            b_cs_ref, out_stream_chip_hbm, rpad_q_vmem, eff_kv_stage, rpad_gate_vmem,
                             w_post_outer, w_qkv_b2, w_gate_b2, s_buf, ffn_p_b2, next_in_b2,
                             qkv_b2, mate_tok_b2.at[pl.ds(0, rows_per_rank), :], moe_full_b2,
                             b2_scalar_dummy_post, my_p_b2, rec_p_b2, ffn_p_b2, b2_scalar_dummy_cols, None,
@@ -1689,7 +1736,7 @@ def _kn_chip_sharded_impl(
                             ),
                             **b2_compact_kw,
                         )
-                        pltpu.make_async_copy(kv_stage_vmem, out_kv_merged_hbm.at[li], kv_out_sem.at[0]).start()
+                        pltpu.make_async_copy(eff_kv_stage, out_kv_merged_hbm.at[li], kv_out_sem.at[0]).start()
                         return pre_h[0]
 
                     pre_st_norm = pl.run_scoped(_b2_y1_exec, *step_b3_scope3_shapes)
@@ -1706,7 +1753,7 @@ def _kn_chip_sharded_impl(
                                 cu_kv_lens_ref=cu_kv_lens_ref,
                                 distribution_ref=dist_swa_ref,
                                 q_vmem_ref=q_for_rpa,
-                                kv_merged_vmem_ref=kv_stage_vmem,
+                                kv_merged_vmem_ref=eff_kv_stage,
                                 gate_vmem_ref=rpad_gate_vmem,
                                 kv_cache_hbm_ref=kv_swa_bundle.at[_swa_kv_lid],
                                 o_out_vmem_ref=out_gated_ref,
@@ -1738,7 +1785,7 @@ def _kn_chip_sharded_impl(
                                 alt_source=_y3_alt_source,
                                 swabatch_thresh=_y3_sw_thresh,
                             )
-                            pltpu.make_async_copy(kv_stage_vmem, out_kv_merged_hbm.at[li], kv_out_sem.at[0]).wait()
+                            pltpu.make_async_copy(eff_kv_stage, out_kv_merged_hbm.at[li], kv_out_sem.at[0]).wait()
                             _wait_nxt_vecs_b3_dmas()
 
                         pl.run_scoped(_rp_in_y3, *step_c_scope2_swa[3:])
@@ -1789,6 +1836,7 @@ def _kn_chip_sharded_impl(
                                     pre_st=eff_pre,
                                     quest_refs=quest_refs,
                                     hoisted_dma_sync=True,
+                                    kv_stage_ref=eff_kv_stage,
                                 )
 
                             pl.run_scoped(_rp_in_y1, *s2_shapes[3:])
@@ -1799,13 +1847,136 @@ def _kn_chip_sharded_impl(
                             lambda _: _tail_y1(is_full=False),
                             None,
                         )
-                        pltpu.make_async_copy(kv_stage_vmem, out_kv_merged_hbm.at[li], kv_out_sem.at[0]).wait()
+                        pltpu.make_async_copy(eff_kv_stage, out_kv_merged_hbm.at[li], kv_out_sem.at[0]).wait()
                         _wait_nxt_vecs_b3_dmas()
 
-                pl.run_scoped(_b3_s3_y1, step_c_scope2_swa[0], step_c_scope2_swa[1], y1_bkv_alloc_sh)
+                _y1_kv_sc = (
+                    (pltpu.VMEM((rows, 1, 4, 128), jnp.float8_e4m3fn),)
+                    if scope_b3_kv_stage
+                    else ()
+                )
+                pl.run_scoped(
+                    _b3_s3_y1,
+                    step_c_scope2_swa[0],
+                    step_c_scope2_swa[1],
+                    y1_bkv_alloc_sh,
+                    *_y1_kv_sc,
+                )
                 return
 
-            def _run_b3_scope3(*, is_full: bool) -> None:
+            def _b3_b2_exec(
+                rpad_q_vmem,
+                rpad_gate_vmem,
+                bkv_vmem_ref,
+                *b2_refs,
+                branch_has_rope: bool,
+                branch_cs_ref,
+                with_bkv: bool,
+                start_bkv_fn=None,
+                use_bkv_in_ici: bool = False,
+                kv_stage_ref=None,
+            ):
+                eff_kv_stage = kv_stage_vmem if kv_stage_ref is None else kv_stage_ref
+                (
+                    next_in_b2, qkv_b2, moe_full_b2, mate_tok_b2,
+                    my_p_b2, rec_p_b2, ffn_p_b2, w_qkv_b2, w_gate_b2,
+                ) = _unpack_b3_s3_refs(b2_refs)
+                b2_core_fn(
+                    stream_chip_hbm, moe_dst_vmem, lay["w_post_hbm"], v["s_post"],
+                    v["post_ff_gain"], v["pf_alpha"], v["pf_beta"], v["next_in_gain"],
+                    lay["w_qkv_hbm"], v["next_s_qkv"], lay["w_gate_hbm"], v["next_s_gate"],
+                    branch_cs_ref, out_stream_chip_hbm, rpad_q_vmem, eff_kv_stage, rpad_gate_vmem,
+                    w_post_outer, w_qkv_b2, w_gate_b2, s_buf, ffn_p_b2, next_in_b2,
+                    qkv_b2, mate_tok_b2.at[pl.ds(0, rows_per_rank), :], moe_full_b2,
+                    b2_scalar_dummy_post, my_p_b2, rec_p_b2, ffn_p_b2, b2_scalar_dummy_cols, None,
+                    sems["w_post_sem"], sems["w_qkv_sem"], sems["w_gate_sem"],
+                    sems["s_in_sem"], sems["s_out_sem"], sems["c1a_send"], sems["c1a_recv"],
+                    sems["ag_log_send"], sems["ag_log_recv"],
+                    sems["ag_exp_d2d_send"], sems["ag_exp_d2d_recv"],
+                    sems["pre_send"], sems["pre_recv"],
+                    sems["ag_exp_send"], sems["ag_exp_recv"],
+                    sems["ag_log_send"], sems["ag_log_recv"],
+                    sems["c1c_send"], sems["c1c_recv"],
+                    world_size=world_size, sharded_moe_in=sharded_moe_in,
+                    post_ff_eps=post_ff_eps, post_ff_scale_input=post_ff_scale_input,
+                    next_in_eps=next_in_eps, next_in_scale_input=next_in_scale_input,
+                    fuse_qkv_epi=True, qkv_norm_eps=qkv_norm_eps, query_scale=query_scale,
+                    k_scale=k_scale, v_scale=v_scale, has_rope=branch_has_rope,
+                    interpret_mode=interpret_mode,
+                    skip_barrier_signal=outer_b2_nobar,
+                    skip_barrier_wait=outer_b2_nobar,
+                    skip_stream_load=True, skip_stream_store=True,
+                    prestarted_w_post_dma=True, prestarted_w_qkv_dma=step_b3_hoist_w_pre,
+                    prestarted_w_gate_dma=step_b3_hoist_w_gate, gate_dst_ref=rpad_gate_vmem,
+                    after_qkv_epi_fn=(None if (not with_bkv or use_bkv_in_ici) else start_bkv_fn),
+                    defer_stream_store_wait=True,
+                    during_in_ici_fn=(start_bkv_fn if (with_bkv and use_bkv_in_ici) else None),
+                    during_in_ici_early=(
+                        with_bkv and use_bkv_in_ici and world_size == 16 and r_pair >= 16 and rows < 256
+                    ),
+                    **(
+                        {"next_in_fp8_act_scale": next_in_fp8_act_scale}
+                        if next_in_fp8_act_scale is not None
+                        else {}
+                    ),
+                    **(
+                        {"rope_active": has_rope_li}
+                        if (need_dyn_cs and (not alloc_eff_cs) and branch_has_rope)
+                        else {}
+                    ),
+                    **b2_compact_kw,
+                )
+                pltpu.make_async_copy(eff_kv_stage, out_kv_merged_hbm.at[li], kv_out_sem.at[0]).start()
+
+            hoist_split_b2 = bool(
+                split_b2_rpad_swa
+                and split_b2_rpad_ful
+                and (not scoped_b3_wpre_active)
+                and (not alloc_eff_cs)
+                and (need_dyn_cs or (has_rope_swa == has_rope_ful))
+            )
+            if hoist_split_b2:
+                hoist_has_rope = has_rope_any if need_dyn_cs else has_rope_swa
+                hoist_cs_ref = cos_sin_ref if hoist_has_rope else None
+
+                def _exec_hoist_split(eff_kv_stage) -> None:
+                    pl.run_scoped(
+                        lambda *b2_r: _b3_b2_exec(
+                            rpad_q_outer,
+                            rpad_gate_outer,
+                            None,
+                            *b2_r,
+                            branch_has_rope=hoist_has_rope,
+                            branch_cs_ref=hoist_cs_ref,
+                            with_bkv=False,
+                            kv_stage_ref=eff_kv_stage,
+                        ),
+                        *step_b3_scope3_shapes,
+                    )
+                    _prestart_nxt_b3_dmas()
+                    if rpa_kv_pack_bd4:
+                        _q_roll_bd4_inplace(rpad_q_outer, interpret_mode=interpret_mode)
+                    lax.cond(
+                        is_full_li != 0,
+                        lambda _: _run_b3_split_rpad_only(
+                            is_full=True, hoisted_dma_sync=True, kv_stage_ref=eff_kv_stage
+                        ),
+                        lambda _: _run_b3_split_rpad_only(
+                            is_full=False, hoisted_dma_sync=True, kv_stage_ref=eff_kv_stage
+                        ),
+                        None,
+                    )
+                    pltpu.make_async_copy(eff_kv_stage, out_kv_merged_hbm.at[li], kv_out_sem.at[0]).wait()
+                    _wait_nxt_vecs_b3_dmas()
+
+                if scope_b3_kv_stage:
+                    pl.run_scoped(_exec_hoist_split, pltpu.VMEM((rows, 1, 4, 128), jnp.float8_e4m3fn))
+                else:
+                    _exec_hoist_split(kv_stage_vmem)
+                return
+
+            def _run_b3_scope3(*, is_full: bool, kv_stage_ref=None) -> None:
+                eff_kv_stage = kv_stage_vmem if kv_stage_ref is None else kv_stage_ref
                 branch_has_rope = (has_rope_ful if is_full else has_rope_swa) if not need_dyn_cs else has_rope_any
                 branch_cs_ref = (eff_cs_vmem if alloc_eff_cs else cos_sin_ref) if branch_has_rope else None
                 rpa_cfg = rpa_cfg_ful if is_full else rpa_cfg_swa
@@ -1851,11 +2022,7 @@ def _kn_chip_sharded_impl(
                     and not tp8_b3_after_qkv
                 )
 
-                def _b3_b2_exec(rpad_q_vmem, rpad_gate_vmem, bkv_vmem_ref, *b2_refs, with_bkv: bool):
-                    (
-                        next_in_b2, qkv_b2, moe_full_b2, mate_tok_b2,
-                        my_p_b2, rec_p_b2, ffn_p_b2, w_qkv_b2, w_gate_b2,
-                    ) = _unpack_b3_s3_refs(b2_refs)
+                def _b3_b2_in_scope3(rpad_q_vmem, rpad_gate_vmem, bkv_vmem_ref, *b2_refs, with_bkv: bool):
                     pre_h = []
 
                     def _start_bkv() -> None:
@@ -1875,68 +2042,34 @@ def _kn_chip_sharded_impl(
                             )
                         )
 
-                    b2_core_fn(
-                        stream_chip_hbm, moe_dst_vmem, lay["w_post_hbm"], v["s_post"],
-                        v["post_ff_gain"], v["pf_alpha"], v["pf_beta"], v["next_in_gain"],
-                        lay["w_qkv_hbm"], v["next_s_qkv"], lay["w_gate_hbm"], v["next_s_gate"],
-                        branch_cs_ref, out_stream_chip_hbm, rpad_q_vmem, kv_stage_vmem, rpad_gate_vmem,
-                        w_post_outer, w_qkv_b2, w_gate_b2, s_buf, ffn_p_b2, next_in_b2,
-                        qkv_b2, mate_tok_b2.at[pl.ds(0, rows_per_rank), :], moe_full_b2,
-                        b2_scalar_dummy_post, my_p_b2, rec_p_b2, ffn_p_b2, b2_scalar_dummy_cols, None,
-                        sems["w_post_sem"], sems["w_qkv_sem"], sems["w_gate_sem"],
-                        sems["s_in_sem"], sems["s_out_sem"], sems["c1a_send"], sems["c1a_recv"],
-                        sems["ag_log_send"], sems["ag_log_recv"],
-                        sems["ag_exp_d2d_send"], sems["ag_exp_d2d_recv"],
-                        sems["pre_send"], sems["pre_recv"],
-                        sems["ag_exp_send"], sems["ag_exp_recv"],
-                        sems["ag_log_send"], sems["ag_log_recv"],
-                        sems["c1c_send"], sems["c1c_recv"],
-                        world_size=world_size, sharded_moe_in=sharded_moe_in,
-                        post_ff_eps=post_ff_eps, post_ff_scale_input=post_ff_scale_input,
-                        next_in_eps=next_in_eps, next_in_scale_input=next_in_scale_input,
-                        fuse_qkv_epi=True, qkv_norm_eps=qkv_norm_eps, query_scale=query_scale,
-                        k_scale=k_scale, v_scale=v_scale, has_rope=branch_has_rope,
-                        interpret_mode=interpret_mode,
-                        skip_barrier_signal=outer_b2_nobar,
-                        skip_barrier_wait=outer_b2_nobar,
-                        skip_stream_load=True, skip_stream_store=True,
-                        prestarted_w_post_dma=True, prestarted_w_qkv_dma=step_b3_hoist_w_pre,
-                        prestarted_w_gate_dma=step_b3_hoist_w_gate, gate_dst_ref=rpad_gate_vmem,
-                        after_qkv_epi_fn=(None if (not with_bkv or use_bkv_in_ici) else _start_bkv),
-                        defer_stream_store_wait=True,
-                        during_in_ici_fn=(_start_bkv if (with_bkv and use_bkv_in_ici) else None),
-                        during_in_ici_early=(
-                            with_bkv and use_bkv_in_ici and world_size == 16 and r_pair >= 16 and rows < 256
-                        ),
-                        **(
-                            {"next_in_fp8_act_scale": next_in_fp8_act_scale}
-                            if next_in_fp8_act_scale is not None
-                            else {}
-                        ),
-                        **(
-                            {"rope_active": has_rope_li}
-                            if (need_dyn_cs and (not alloc_eff_cs) and branch_has_rope)
-                            else {}
-                        ),
-                        **b2_compact_kw,
+                    _b3_b2_exec(
+                        rpad_q_vmem,
+                        rpad_gate_vmem,
+                        bkv_vmem_ref,
+                        *b2_refs,
+                        branch_has_rope=branch_has_rope,
+                        branch_cs_ref=branch_cs_ref,
+                        with_bkv=with_bkv,
+                        start_bkv_fn=_start_bkv,
+                        use_bkv_in_ici=use_bkv_in_ici,
+                        kv_stage_ref=eff_kv_stage,
                     )
-                    pltpu.make_async_copy(kv_stage_vmem, out_kv_merged_hbm.at[li], kv_out_sem.at[0]).start()
                     return pre_h[0] if with_bkv else None
 
                 if split_lay:
                     rpad_q_vmem = rpad_q_outer
                     rpad_gate_vmem = rpad_gate_outer
                     pl.run_scoped(
-                        lambda *b2_r: _b3_b2_exec(rpad_q_vmem, rpad_gate_vmem, None, *b2_r, with_bkv=False),
+                        lambda *b2_r: _b3_b2_in_scope3(rpad_q_vmem, rpad_gate_vmem, None, *b2_r, with_bkv=False),
                         *step_b3_scope3_shapes,
                     )
                     if not scoped_b3_wpre_active:
-                        _run_b3_split_rpad_only(is_full=is_full)
+                        _run_b3_split_rpad_only(is_full=is_full, kv_stage_ref=eff_kv_stage)
                 elif split_b2_rpad_any:
                     # Reuse outer rpad_q_outer / rpad_gate_outer (-1.5 MiB VMEM on non-split branch).
                     def _b3_s3_reuse(bkv_vmem_ref) -> None:
                         pre_st = pl.run_scoped(
-                            lambda *b2_r: _b3_b2_exec(rpad_q_outer, rpad_gate_outer, bkv_vmem_ref, *b2_r, with_bkv=True),
+                            lambda *b2_r: _b3_b2_in_scope3(rpad_q_outer, rpad_gate_outer, bkv_vmem_ref, *b2_r, with_bkv=True),
                             *step_b3_scope3_shapes,
                         )
 
@@ -1956,6 +2089,7 @@ def _kn_chip_sharded_impl(
                                 init_sv_vmem_ref=init_sv_vmem_ref,
                                 pre_st=pre_st,
                                 quest_refs=quest_refs,
+                                kv_stage_ref=eff_kv_stage,
                             )
 
                         pl.run_scoped(_rp_in, *s2_shapes[3:])
@@ -1965,7 +2099,7 @@ def _kn_chip_sharded_impl(
                     def _b3_s3(*sh_refs) -> None:
                         rpad_q_vmem, rpad_gate_vmem, bkv_vmem_ref = sh_refs
                         pre_st = pl.run_scoped(
-                            lambda *b2_r: _b3_b2_exec(rpad_q_vmem, rpad_gate_vmem, bkv_vmem_ref, *b2_r, with_bkv=True),
+                            lambda *b2_r: _b3_b2_in_scope3(rpad_q_vmem, rpad_gate_vmem, bkv_vmem_ref, *b2_r, with_bkv=True),
                             *step_b3_scope3_shapes,
                         )
 
@@ -1985,18 +2119,30 @@ def _kn_chip_sharded_impl(
                                 init_sv_vmem_ref=init_sv_vmem_ref,
                                 pre_st=pre_st,
                                 quest_refs=quest_refs,
+                                kv_stage_ref=eff_kv_stage,
                             )
 
                         pl.run_scoped(_rp_in, *s2_shapes[3:])
 
                     pl.run_scoped(_b3_s3, *s2_shapes[:3])
 
-            lax.cond(
-                is_full_li != 0,
-                lambda _: _run_b3_scope3(is_full=True),
-                lambda _: _run_b3_scope3(is_full=False),
-                None,
-            )
+            if scope_b3_kv_stage:
+                def _run_s3_scoped(kv_st_ref) -> None:
+                    lax.cond(
+                        is_full_li != 0,
+                        lambda _: _run_b3_scope3(is_full=True, kv_stage_ref=kv_st_ref),
+                        lambda _: _run_b3_scope3(is_full=False, kv_stage_ref=kv_st_ref),
+                        None,
+                    )
+
+                pl.run_scoped(_run_s3_scoped, pltpu.VMEM((rows, 1, 4, 128), jnp.float8_e4m3fn))
+            else:
+                lax.cond(
+                    is_full_li != 0,
+                    lambda _: _run_b3_scope3(is_full=True),
+                    lambda _: _run_b3_scope3(is_full=False),
+                    None,
+                )
 
         if scoped_b3_wpre_active:
             pl.run_scoped(_exec_b3_body, scoped_b3_wpre_shape)
@@ -2245,6 +2391,11 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
     _plan_sig = inspect.signature(_build_rpad_scope_plan).parameters
     _k2f_kw = {"k2_fused": False} if "k2_fused" in _plan_sig else {}
     _has_plan_pg_hbm = "pg_in_hbm" in _plan_sig
+    _dual_kmm_kw = (
+        {"allow_dual_kmm_d2_large_b": (rows <= 512)}
+        if "allow_dual_kmm_d2_large_b" in _plan_sig
+        else {}
+    )
 
     def _resolve_swa_plan(pg_in_hbm: bool) -> dict:
         pg_kw = {"pg_in_hbm": pg_in_hbm} if _has_plan_pg_hbm else {}
@@ -2282,6 +2433,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             extra_smem_words=4 * k_layers,
             **_k2f_kw,
             **pg_kw,
+            **_dual_kmm_kw,
         )
 
     _pg_stride_fn = getattr(_mkb, "resolve_step_c_pg_hbm_stride", None)
@@ -2383,14 +2535,19 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         if any_pg_hbm
         else ()
     )
-    kn_extra_outer = (
-        vmem((1, int(vecs_stack.shape[2])), jnp.float32),  # vecs_vmem (1, v_cols)
-        vmem((1, _E_TOTAL), jnp.float32),  # bias_vmem (1, 256)
-        vmem((rows, 1, 4, 128), jnp.float8_e4m3fn),  # kv_stage_vmem
-        sem((1,)),  # kv_out_sem
-        *cs_vmem_shape,
-        *pg_hbm_outer,
-    )
+    def _mk_kn_extra_outer(scope_kv: bool) -> tuple:
+        return (
+            vmem((1, int(vecs_stack.shape[2])), jnp.float32),  # vecs_vmem (1, v_cols)
+            vmem((1, _E_TOTAL), jnp.float32),  # bias_vmem (1, 256)
+            *(
+                ()
+                if scope_kv
+                else (vmem((rows, 1, 4, 128), jnp.float8_e4m3fn),)  # kv_stage_vmem
+            ),
+            sem((1,)),  # kv_out_sem
+            *cs_vmem_shape,
+            *pg_hbm_outer,
+        )
 
     scoped_b3_wpre_shape = None
     if use_3scope:
@@ -2411,7 +2568,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 )
                 else 12
             )
-            return bkv_b > (20 if world_size == 16 else tp8_lim) * 1024**2
+            return bkv_b > (20 if world_size == 16 else (9 if rows >= 512 else tp8_lim)) * 1024**2
 
         split_b2_rpad_swa = _need_b3_split(plan_swa, phys_swa, kv_swa_bundle.dtype)
         split_b2_rpad_ful = _need_b3_split(plan_ful, phys_ful, kv_full_bundle.dtype)
@@ -2463,6 +2620,11 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and getattr(sp, "dtype", None) == jnp.uint32
             for sp in b3_outer_base[: st["step_b3_n_moe_outer"]]
         )
+        has_w2_8m_s12 = any(
+            getattr(sp, "shape", None) == (512, 4096)
+            and getattr(sp, "dtype", None) == jnp.uint32
+            for sp in st["step_b3_s12_shapes"]
+        )
         # w1_nobar: TP=16 (o_in=512, 2*rows<=1024) reuses dead outer w1_buf[1] (8 MiB);
         # TP=8 (o_in=1024, r_pair>=16 -> use_xy=True) uses compact outer send/mate buffers
         # ((rows, 2048) + (rows, 1024) bf16 = 1.5/2.25 MiB at B=256/384) and quiescent rs1_send/recv.
@@ -2486,13 +2648,72 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and (st["r_pair"] >= 16)
         )
         outer_b1_nobar = outer_b1_nobar_tp16 or outer_b1_nobar_tp8
+        alias_b3_rs2_b_unused = False
+        alias_b3_my_p_in_w1 = False
         if outer_b1_nobar and (not st["alias_b3_s1_in_w1"]):
             b1_pre_n = 1 if eff_b3_hoist_w_pre else 2
-            eff_b3_scope1_shapes = (
-                eff_b3_scope1_shapes[:b1_pre_n]
-                + (pltpu.VMEM((2 * st["r_pair"], 4096), jnp.bfloat16),)
-                + eff_b3_scope1_shapes[b1_pre_n + 6 :]
+            use_tp8_own_in_w1 = bool(
+                outer_b1_nobar_tp8
+                and has_w2_8m_s12
+                and (rows >= 512)
+                and (2 * st["r_pair"] <= 1024)
             )
+            if use_tp8_own_in_w1:
+                eff_b3_scope1_shapes = (
+                    eff_b3_scope1_shapes[:b1_pre_n]
+                    + eff_b3_scope1_shapes[b1_pre_n + 6 :]
+                )
+                rs2_b_idx = b1_pre_n
+            else:
+                eff_b3_scope1_shapes = (
+                    eff_b3_scope1_shapes[:b1_pre_n]
+                    + (pltpu.VMEM((2 * st["r_pair"], 4096), jnp.bfloat16),)
+                    + eff_b3_scope1_shapes[b1_pre_n + 6 :]
+                )
+                rs2_b_idx = b1_pre_n + 1
+            if (
+                outer_b1_nobar_tp8
+                and is_tp2_wo_kn
+                and (not st["interpret_mode"])
+                and rs2_b_idx < len(eff_b3_scope1_shapes)
+                and eff_b3_scope1_shapes[rs2_b_idx].shape == (st["r_pair"], st["hidden"] // 4)
+                and eff_b3_scope1_shapes[rs2_b_idx].dtype == jnp.bfloat16
+            ):
+                eff_b3_scope1_shapes = (
+                    eff_b3_scope1_shapes[:rs2_b_idx]
+                    + eff_b3_scope1_shapes[rs2_b_idx + 1 :]
+                )
+                alias_b3_rs2_b_unused = True
+                my_p_idx = rs2_b_idx
+            else:
+                my_p_idx = rs2_b_idx + 1
+            if (
+                use_tp8_own_in_w1
+                and (4 * st["r_pair"] <= 1024)
+                and my_p_idx < len(eff_b3_scope1_shapes)
+                and eff_b3_scope1_shapes[my_p_idx].shape == (st["r_pair"], st["hidden"] // 2)
+                and eff_b3_scope1_shapes[my_p_idx].dtype == jnp.bfloat16
+            ):
+                eff_b3_scope1_shapes = (
+                    eff_b3_scope1_shapes[:my_p_idx]
+                    + eff_b3_scope1_shapes[my_p_idx + 1 :]
+                )
+                alias_b3_my_p_in_w1 = True
+        alias_b3_pre_my_in_w1 = bool(
+            outer_b1_nobar_tp8
+            and has_w2_8m_s12
+            and (rows >= 512)
+            and (not st["alias_b3_s1_in_w1"])
+            and (3 * st["r_pair"] <= 1024)
+            and (pre_cols <= 4096)
+            and (pre_cols % 128 == 0)
+            and (len(eff_b3_scope1_shapes) >= 2)
+            and eff_b3_scope1_shapes[-2].shape == (st["r_pair"], pre_cols)
+            and eff_b3_scope1_shapes[-2].dtype == jnp.bfloat16
+            and eff_b3_scope1_shapes[-1].shape == (st["r_pair"], 128)
+        )
+        if alias_b3_pre_my_in_w1:
+            eff_b3_scope1_shapes = eff_b3_scope1_shapes[:-2] + (eff_b3_scope1_shapes[-1],)
         b1_tp8_outer = (
             (vmem((rows, o_in), jnp.bfloat16), vmem((rows, o_in), jnp.bfloat16))
             if outer_b1_nobar_tp8
@@ -2505,7 +2726,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and (
                 ((world_size == 16) and (rows <= 256) and (st["config"].tile_m < 128))
                 or (
-                    (rows <= 512)
+                    (rows <= (384 if world_size == 8 else 512))
                     and (st["next_in_fp8_act_scale"] is not None)
                     and (st["num_replicas"] <= 8)
                     and (max(plan_swa["slot_pg"], plan_ful["slot_pg"]) <= max_slot_pg_ob2)
@@ -2545,6 +2766,8 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         elif alias_b3_s3_moe_in_ffn:
             # TP=8 B2(r_pair>=48) consumes moe_full_b2+mate_tok_b2 before post_pair_full (ffn_p_b2).
             eff_b3_scope3_shapes = eff_b3_scope3_shapes[:2] + eff_b3_scope3_shapes[4:]
+        scope_b3_kv_stage = bool(scoped_b3_wpre_shape is None)
+        kn_extra_outer = _mk_kn_extra_outer(scope_b3_kv_stage)
         split_kn_outer = plan_swa["scope2_shapes"][:2] if (split_b2_rpad_swa or split_b2_rpad_ful) else ()
         outer_scratch = (
             *b3_outer_base,
@@ -2565,6 +2788,11 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
     else:
         outer_b1_nobar = False
         outer_b1_nobar_tp8 = False
+        alias_b3_rs2_b_unused = False
+        alias_b3_pre_my_in_w1 = False
+        alias_b3_my_p_in_w1 = False
+        scope_b3_kv_stage = False
+        kn_extra_outer = _mk_kn_extra_outer(False)
         alias_b3_s3_moe_in_ffn = False
         outer_b2_nobar = False
         scoped_2s_l2 = bool(st["scoped_2s_l2"])
@@ -2742,6 +2970,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         and (
             (rows <= 256)
             or ((rows <= 384) and (num_rep <= 8))
+            or ((world_size == 8) and (rows <= 512) and (num_rep <= 8))
             or (
                 (world_size == 16)
                 and (rows <= 512)
@@ -2848,6 +3077,10 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         outer_b2_nobar=outer_b2_nobar,
         outer_b1_nobar=outer_b1_nobar,
         outer_b1_nobar_tp8=outer_b1_nobar_tp8,
+        alias_b3_rs2_b_unused=alias_b3_rs2_b_unused,
+        alias_b3_pre_my_in_w1=alias_b3_pre_my_in_w1,
+        alias_b3_my_p_in_w1=alias_b3_my_p_in_w1,
+        scope_b3_kv_stage=scope_b3_kv_stage,
         alias_b3_s3_moe_in_ffn=alias_b3_s3_moe_in_ffn,
         tp2_wo_fp8_a2a=eff_tp2_wo_fp8_a2a,
         compact_imem=compact_imem_kn,
