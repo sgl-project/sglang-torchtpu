@@ -1395,6 +1395,7 @@ class TpuSRTPlatform(SRTPlatform):
         # Before the default backend below, so the error names what was passed.
         _validate_dsa(server_args, hf_config)
         if hf_config is not None:
+            # Before the KV dtype default below: it pins bf16 for its models.
             apply_dense_qsa_policy(server_args, hf_config)
 
         # Decode context parallelism runs on one backend only, so an unset
