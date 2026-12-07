@@ -56,6 +56,8 @@ from .kernel_d import (
 )
 from .routing_pallas import (
     pallas_compact_local_packed_keys,
+    pallas_count_experts_256,
+    pallas_count_ranks,
     pallas_global_local_pos,
     pallas_local_inv_perm_and_counts,
 )
@@ -500,7 +502,7 @@ def _sort_local_packed_lhs_indices(
     if (
         compact_mode == 1
         and topk == 8
-        and 65536 <= n_flat <= 524288
+        and 65536 <= n_flat <= 1048576
         and n_flat % (128 * 128) == 0
         and 0 < num_local_experts <= 120
     ):
@@ -517,6 +519,21 @@ def _sort_local_packed_lhs_indices(
             )
 
         def _sort_o32(_):
+            if int(o32.shape[0]) in (65536, 131072):
+                from .routing_pallas import pallas_bitonic_sort_decode_large_keys
+
+                raw_tok = pallas_bitonic_sort_decode_large_keys(
+                    o32,
+                    my_id,
+                    num_tokens=num_tokens,
+                    chunk_size=chunk_size,
+                    ep_size=ep_size,
+                    num_local_experts=num_local_experts,
+                    rotate_rs=rotate_rs,
+                )
+                if raw_tok.shape[0] < n_flat:
+                    return jnp.pad(raw_tok, (0, n_flat - raw_tok.shape[0]))
+                return raw_tok
             if int(o32.shape[0]) not in (16384, 32768):
                 return _decode_sorted(jnp.sort(o32))
             from sglang_tpu.kernels.xor1_bridge_all_gather import (
@@ -537,7 +554,7 @@ def _sort_local_packed_lhs_indices(
             return raw_tok
 
         def _sort_o_mid(_):
-            if int(o_mid.shape[0]) not in (65536, 131072):
+            if int(o_mid.shape[0]) not in (65536, 131072, 262144):
                 return _decode_sorted(jnp.sort(o_mid))
             from .routing_pallas import pallas_bitonic_sort_decode_large_keys
 
@@ -2195,13 +2212,19 @@ def _apply_prefill_topk_prune_strag(
         else None
     )
     use_post_base_cnt = is_snap_mode | jnp.bool_(eplb_replicas > 0)
-    count_w = jnp.where(use_post_base_cnt, base_keep_sorted, jnp.bool_(True)).astype(
-        jnp.int32
-    )
-    loc_exp = jnp.sum(
-        jax.nn.one_hot(exp_sorted, num_exp, dtype=jnp.int32) * count_w[:, :, None],
-        axis=(0, 1),
-    )
+    count_w = jnp.where(use_post_base_cnt, base_keep_sorted, jnp.bool_(True))
+    _t_tok = int(tk_u8_all.shape[0])
+    if num_exp == 256 and _t_tok >= 512 and (_t_tok * topk) % 128 == 0:
+        loc_exp = pallas_count_experts_256(
+            jnp.where(count_w, exp_sorted, jnp.int32(num_exp)),
+            num_experts=num_exp,
+        )
+    else:
+        loc_exp = jnp.sum(
+            jax.nn.one_hot(exp_sorted, num_exp, dtype=jnp.int32)
+            * count_w.astype(jnp.int32)[:, :, None],
+            axis=(0, 1),
+        )
     glb_exp = jax.lax.psum(loc_exp, axis_name=axis_name)
 
     # @strag: path (EPLB water-fill aware when eplb_replicas > 0; bit-exact with pre-gmm-w64 when 0)
@@ -2716,7 +2739,7 @@ def fused_moe_full_bridge_and_ffn(
                 pallas_sf_rt == 1
                 and int(envs.SGLANG_TPU_MUSE_KERNEL_COMPACT_LOCAL_SORT.get() or 0) == 1
                 and topk == 8
-                and 65536 <= (ep_size * t_local * topk) <= 524288
+                and 65536 <= (ep_size * t_local * topk) <= 1048576
                 and (ep_size * t_local * topk) % (128 * 128) == 0
                 and not (
                     _sf_scat == 2
@@ -3208,7 +3231,7 @@ def fused_moe_full_bridge_and_ffn(
                         or (
                             ep_size == 16
                             and (
-                                (_pipe_chunks_spec == "auto" and t_local <= 4096)
+                                (_pipe_chunks_spec == "auto" and t_local < 4096)
                                 or (
                                     not _pipe_chunks_spec
                                     and envs.SGLANG_TPU_MUSE_KERNEL_XOR1_AG_MOE.get()
@@ -3304,7 +3327,7 @@ def fused_moe_full_bridge_and_ffn(
             elif _pipe_chunks is not None:
                 _prep_rm = (
                     "bf16_hilo_pre"
-                    if router_mode == "bf16_hilo_pre"
+                    if router_mode in ("bf16_hilo_pre", "bf16_pre")
                     else router_mode
                 )
                 _b1_vecs_p, _bias_p, _w_hi_p, _ = prepare_b1_static_inputs(
@@ -4448,25 +4471,53 @@ def fused_moe_full_bridge_and_ffn(
                     )
                     else _size_m_p
                 )
-                if _smem_rows_p < _size_m_p:
+                if _smem_rows_p < _size_m_p and (
+                    _smem_rows_p < 131_072 or _size_m_p > 524_288
+                ):
                     _eff_n_loc_p = num_local_experts + eff_cm_slots_pipe
                     _eff_go_p = my_id * _eff_n_loc_p if eff_cm_pipe else go_val
-                    _, _gsz_p, _gst_p = precomputed_routing
-                    _loc_cnt_p = jnp.sum(
-                        jax.lax.dynamic_slice_in_dim(_gsz_p, _eff_go_p, _eff_n_loc_p)
-                    )
-                    _base_w_p = jnp.minimum(
-                        (_gst_p[0] // 128) * 128,
-                        jnp.int32(_size_m_p - _smem_rows_p),
-                    )
-                    _span_p = (_gst_p[0] + _loc_cnt_p) - _base_w_p
-                    _any_ovf_p = (
-                        jax.lax.psum(
-                            (_span_p > jnp.int32(_smem_rows_p)).astype(jnp.int32),
-                            axis_name=expert_axis,
+                    if ep_size in (8, 16) and _eff_n_loc_p > 0:
+                        _rank_cnts_p = pallas_count_ranks(
+                            global_topk_ids,
+                            ep_size=ep_size,
+                            num_local_experts=_eff_n_loc_p,
                         )
-                        > jnp.int32(0)
-                    )
+                        _zsr_env_p = getattr(
+                            envs, "SGLANG_TPU_MUSE_KERNEL_ZERO_SORT_ROUTING", None
+                        )
+                        _zero_lst_p = (
+                            bool(envs.SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL.get())
+                            or bool(_zsr_env_p is not None and _zsr_env_p.get())
+                        ) and (topk & (topk - 1)) == 0
+                        if _zero_lst_p:
+                            _span_all_p = _rank_cnts_p
+                        else:
+                            _gst_all_p = jnp.cumsum(_rank_cnts_p) - _rank_cnts_p
+                            _base_all_p = jnp.minimum(
+                                (_gst_all_p // 128) * 128,
+                                jnp.int32(_size_m_p - _smem_rows_p),
+                            )
+                            _span_all_p = (_gst_all_p + _rank_cnts_p) - _base_all_p
+                        _any_ovf_p = jnp.any(_span_all_p > jnp.int32(_smem_rows_p))
+                    else:
+                        _, _gsz_p, _gst_p = precomputed_routing
+                        _loc_cnt_p = jnp.sum(
+                            jax.lax.dynamic_slice_in_dim(
+                                _gsz_p, _eff_go_p, _eff_n_loc_p
+                            )
+                        )
+                        _base_w_p = jnp.minimum(
+                            (_gst_p[0] // 128) * 128,
+                            jnp.int32(_size_m_p - _smem_rows_p),
+                        )
+                        _span_p = (_gst_p[0] + _loc_cnt_p) - _base_w_p
+                        _any_ovf_p = (
+                            jax.lax.psum(
+                                (_span_p > jnp.int32(_smem_rows_p)).astype(jnp.int32),
+                                axis_name=expert_axis,
+                            )
+                            > jnp.int32(0)
+                        )
 
                     def _run_chunked_safe_moe():
                         c_sub = 256

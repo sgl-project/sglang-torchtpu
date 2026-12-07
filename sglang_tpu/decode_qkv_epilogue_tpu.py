@@ -268,6 +268,9 @@ def _resolve_decode_attn_backend(forward_batch: object):
 
 
 def _effective_decode_qkv_max_tokens() -> int:
+    b512_env = getattr(tpu_envs, "SGLANG_TPU_MUSE_DECODE_B512", None)
+    if b512_env is not None and b512_env.get():
+        return 512
     b384_env = getattr(tpu_envs, "SGLANG_TPU_MUSE_DECODE_B384", None)
     lift_env = getattr(tpu_envs, "SGLANG_TPU_MUSE_VERIFY_BRIDGE_LIFT", None)
     if (b384_env is not None and b384_env.get()) or (
@@ -290,6 +293,8 @@ def can_use_muse_decode_qkv_epilogue(
         return False
     if max_tokens is None:
         max_tokens = _effective_decode_qkv_max_tokens()
+        if qkv.ndim == 2 and qkv.shape[1] != 640:
+            max_tokens = min(max_tokens, 384)
     verify_ok = (
         forward_batch.forward_mode.is_target_verify()
         and tpu_envs.SGLANG_TPU_MUSE_KERNEL_VERIFY_RPA_FAST.get()

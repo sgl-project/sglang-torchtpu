@@ -34,6 +34,7 @@ from sglang_tpu.muse_megakernel.decode.b1_moe_b2_kernel import (
 )
 from sglang_tpu.muse_megakernel.decode.b1_moe_kernel import (
     b1_moe_chip_sharded_jax,
+    write_decode_kv_unified_6d_stack_jax,
 )
 from sglang_tpu.muse_megakernel.decode.embed_l0_rpad_kernel import (
     embed_l0_rpad_chip_sharded_jax,
@@ -55,6 +56,7 @@ _EMBED_L0_RPAD_B16_OPS: dict[tuple, Callable] = {}
 _STEP_C_KV_WRITE_OPS: dict[tuple[bool, bool], Callable] = {}
 _STEP_C_KV_WRITE_MULTI_6D_OPS: dict[tuple[bool, bool], Callable] = {}
 _STEP_C_KV_WRITE_MULTI_6D_LIST_OPS: dict[tuple[bool, bool], Callable] = {}
+_STEP_C_KV_WRITE_UNIFIED_6D_STACK_OPS: dict[tuple[int, int, int, bool, bool], Callable] = {}
 _STEP_C_KV_WRITE_MULTI_5D_OPS: dict[tuple[int, bool, bool], Callable] = {}
 _STEP_C_KV_WRITE_MULTI_5D_LIST_OPS: dict[tuple[int, bool, bool], Callable] = {}
 _STEP_C_QUEST_K_SUMMARY_OPS: dict[tuple[int, int, bool, bool], Callable] = {}
@@ -846,6 +848,7 @@ def _get_b1_moe_b2_rpad_k2_op(
     has_k_summary_b: bool = False,
     kv_pack_dense2: bool = False,
     kv_pack_bd4: bool = False,
+    allow_large_b: bool | None = None,
     rpa_mode_str_a: str = "",
     rpa_mode_str_b: str = "",
     rpa_sliding_window_a: int | None = None,
@@ -863,6 +866,7 @@ def _get_b1_moe_b2_rpad_k2_op(
     if kv_pack_bd4:
         kv_pack_dense2 = False
     eff_fn_b = bool(final_norm_only_b)
+    eff_allow_large_b = None if allow_large_b is None else bool(allow_large_b)
     eff_feps_b = float(final_eps_b) if eff_fn_b else 1e-5
     eff_fsc_b = bool(final_scale_input_b) if eff_fn_b else False
     eff_sw_a = (
@@ -915,6 +919,7 @@ def _get_b1_moe_b2_rpad_k2_op(
         bool(has_k_summary_b),
         bool(kv_pack_dense2),
         bool(kv_pack_bd4),
+        eff_allow_large_b,
         eff_rmode_a,
         eff_rmode_b,
         eff_sw_a,
@@ -1072,6 +1077,7 @@ def _get_b1_moe_b2_rpad_k2_op(
                     kv_pack_dense2=bool(kv_pack_dense2),
                     kv_pack_bd4=bool(kv_pack_bd4),
                     replica_cost_mode=str(replica_cost_mode),
+                    **({"allow_large_b": eff_allow_large_b} if eff_allow_large_b is not None else {}),
                     **(
                         {
                             "final_norm_only_b": True,
@@ -1089,6 +1095,7 @@ def _get_b1_moe_b2_rpad_k2_op(
             ltag = "_li" if has_layer_idx else ""
             qtag = f"{'_qa' if has_k_summary_a else ''}{'_qb' if has_k_summary_b else ''}"
             d2tag = "_bd4" if kv_pack_bd4 else ("_d2" if kv_pack_dense2 else "")
+            lbtag = "_lb" if eff_allow_large_b else ("_sb" if eff_allow_large_b is False else "")
             htag = (
                 f"{'_pgb' if has_page_indices_b else ''}"
                 f"{'_db' if has_distribution_b else ''}"
@@ -1106,7 +1113,7 @@ def _get_b1_moe_b2_rpad_k2_op(
             ).hexdigest()[:8]
             op_name = (
                 f"sglang_tpu_pallas::{op_prefix}_tp{world_size}_{rtag}_rep{num_replicas}"
-                f"_{replica_cost_mode}{stag}{ftag}{ltag}{qtag}{d2tag}{htag}{rpatag}{fntag}{swtag}_{cfg_sig}"
+                f"_{replica_cost_mode}{stag}{ftag}{ltag}{qtag}{d2tag}{lbtag}{htag}{rpatag}{fntag}{swtag}_{cfg_sig}"
             )
             op = _export_superkernel_op(
                 op_name,
@@ -1137,6 +1144,7 @@ def get_b1_moe_b2_rpad_k2_chip_sharded_op(
     has_k_summary_b: bool = False,
     kv_pack_dense2: bool = False,
     kv_pack_bd4: bool = False,
+    allow_large_b: bool | None = None,
     rpa_mode_str_a: str = "",
     rpa_mode_str_b: str = "",
     rpa_sliding_window_a: int | None = None,
@@ -1166,6 +1174,7 @@ def get_b1_moe_b2_rpad_k2_chip_sharded_op(
         has_k_summary_b=has_k_summary_b,
         kv_pack_dense2=kv_pack_dense2,
         kv_pack_bd4=kv_pack_bd4,
+        allow_large_b=allow_large_b,
         rpa_mode_str_a=rpa_mode_str_a,
         rpa_mode_str_b=rpa_mode_str_b,
         rpa_sliding_window_a=rpa_sliding_window_a,
@@ -1754,6 +1763,177 @@ def get_step_c_kv_write_multi_6d_list_op(
     )
 
 
+def get_step_c_kv_write_unified_6d_stack_op(
+    n_swa: int,
+    n_ful: int,
+    n_extra: int,
+    *,
+    kv_pack_dense2: bool = False,
+    kv_pack_bd4: bool = False,
+    has_k_summary: bool = False,
+) -> Callable:
+    """Return cached unified SWA+FULL Step (c) KV writer op reading ``kv_stack`` directly."""
+    n_swa_i, n_ful_i, n_extra_i = int(n_swa), int(n_ful), int(n_extra)
+    if n_swa_i < 1 or n_ful_i < 1:
+        raise ValueError(f"Expected n_swa >= 1 and n_ful >= 1, got {(n_swa_i, n_ful_i)}")
+    if not (0 <= n_extra_i <= 4):
+        raise ValueError(f"Expected 0 <= n_extra <= 4, got {n_extra_i}")
+    d2_key, bd4_key, suffix = _step_c_kv_write_tags(kv_pack_dense2, kv_pack_bd4)
+    has_ks_key = bool(has_k_summary)
+    if has_ks_key and not (d2_key or bd4_key):
+        raise ValueError("has_k_summary requires kv_pack_dense2 or kv_pack_bd4")
+    key = (
+        (n_swa_i, n_ful_i, n_extra_i, d2_key, bd4_key, True)
+        if has_ks_key
+        else (n_swa_i, n_ful_i, n_extra_i, d2_key, bd4_key)
+    )
+    op = _STEP_C_KV_WRITE_UNIFIED_6D_STACK_OPS.get(key)
+    if op is not None:
+        return op
+
+    with _B1_MOE_LOCK:
+        op = _STEP_C_KV_WRITE_UNIFIED_6D_STACK_OPS.get(key)
+        if op is None:
+            import jax
+            from torch_tpu._internal import pallas as _torch_pallas
+
+            from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+            op_name = (
+                f"sglang_tpu_pallas::muse_w26_step_c_write_kv_unified_6d_stack"
+                f"_s{n_swa_i}_f{n_ful_i}_e{n_extra_i}{suffix}"
+                f"{'_ksum' if has_ks_key else ''}"
+            )
+            extra_names = tuple(f"e{i}" for i in range(n_extra_i))
+            tail_names = (
+                "c_swa",
+                "c_ful",
+                *(("k_summary_root",) if has_ks_key else ()),
+                "kv_lens",
+                "pg_swa",
+                "pg_ful",
+                "cu_q_lens",
+                "cu_kv_lens",
+                "distribution",
+                "src_rows",
+                "layer_ids",
+            )
+            arg_names = ("kv_stack",) + extra_names + tail_names
+
+            def _wrapped_unified(*args):
+                kv_stack = args[0]
+                extra_kv = args[1 : 1 + n_extra_i]
+                rest = args[1 + n_extra_i :]
+                c_swa, c_ful = rest[0], rest[1]
+                ksum_arg = rest[2] if has_ks_key else None
+                (
+                    kv_lens,
+                    pg_swa,
+                    pg_ful,
+                    cu_q_lens,
+                    cu_kv_lens,
+                    distribution,
+                    src_rows,
+                    layer_ids,
+                ) = rest[3 if has_ks_key else 2 :]
+                return write_decode_kv_unified_6d_stack_jax(
+                    kv_stack,
+                    extra_kv,
+                    c_swa,
+                    c_ful,
+                    kv_lens,
+                    pg_swa,
+                    pg_ful,
+                    cu_q_lens,
+                    cu_kv_lens,
+                    distribution,
+                    src_rows,
+                    layer_ids,
+                    n_swa=n_swa_i,
+                    n_ful=n_ful_i,
+                    kv_pack_dense2=d2_key,
+                    kv_pack_bd4=bd4_key,
+                    assume_decode_q1=True,
+                    k_summary_root=ksum_arg,
+                )
+
+            ret_ann = (
+                tuple[(jax.Array, jax.Array, jax.Array)]  # type: ignore[valid-type]
+                if has_ks_key
+                else tuple[(jax.Array, jax.Array)]  # type: ignore[valid-type]
+            )
+            _wrapped_unified.__name__ = (
+                f"jax_uni_6d_s{n_swa_i}_f{n_ful_i}_e{n_extra_i}{'_ks' if has_ks_key else ''}"
+            )
+            _wrapped_unified.__signature__ = inspect.Signature(
+                parameters=[
+                    inspect.Parameter(nm, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=jax.Array)
+                    for nm in arg_names
+                ],
+                return_annotation=ret_ann,
+            )
+            _wrapped_unified.__annotations__ = {nm: jax.Array for nm in arg_names}
+            _wrapped_unified.__annotations__["return"] = ret_ann
+
+            c_swa_pos = 1 + n_extra_i
+            donated = (
+                (c_swa_pos, c_swa_pos + 1, c_swa_pos + 2)
+                if has_ks_key
+                else (c_swa_pos, c_swa_pos + 1)
+            )
+            aliases = (
+                {c_swa_pos: 0, c_swa_pos + 1: 1, c_swa_pos + 2: 2}
+                if has_ks_key
+                else {c_swa_pos: 0, c_swa_pos + 1: 1}
+            )
+            jax_kernel = _torch_pallas.custom_jax_kernel(
+                _wrapped_unified,
+                name=f"jax_{op_name}",
+                static_argnums=(),
+                donate_argnums=donated,
+                input_output_aliases=aliases,
+                warn_deprecated=False,
+            )
+
+            try:
+                torch._C._dispatch_key_for_device("tpu")
+                dev_types = ["tpu"]
+            except RuntimeError:
+                dev_types = None
+
+            def _op_impl(*args) -> None:
+                with tpu_info_for_cpu_export():
+                    jax_kernel(*args)
+
+            _op_impl.__name__ = (
+                f"step_c_kv_write_unified_6d_s{n_swa_i}_f{n_ful_i}_e{n_extra_i}"
+                f"{'_ks' if has_ks_key else ''}_op"
+            )
+            _op_impl.__signature__ = inspect.Signature(
+                parameters=[
+                    inspect.Parameter(nm, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=torch.Tensor)
+                    for nm in arg_names
+                ],
+                return_annotation=None,
+            )
+            _op_impl.__annotations__ = {nm: torch.Tensor for nm in arg_names}
+            _op_impl.__annotations__["return"] = None
+
+            uni_op = torch.library.custom_op(
+                op_name,
+                mutates_args=("c_swa", "c_ful", "k_summary_root") if has_ks_key else ("c_swa", "c_ful"),
+                device_types=dev_types,
+            )(_op_impl)
+
+            @uni_op.register_fake
+            def _(*args, **kwargs) -> None:
+                return None
+
+            _STEP_C_KV_WRITE_UNIFIED_6D_STACK_OPS[key] = uni_op
+            op = uni_op
+    return op
+
+
 def get_step_c_kv_write_multi_5d_op(
     num_layers: int,
     kv_pack_dense2: bool = False,
@@ -2136,6 +2316,13 @@ def get_step_c_quest_k_summary_op(
     return op
 
 
+def _resolve_entry_kv_4d(entry: tuple) -> torch.Tensor:
+    """Return the per-layer 4D KV tensor for ``entry``, slicing ``kv_stack`` only on fallback."""
+    if len(entry) >= 14 and entry[13] is not None:
+        return entry[7][int(entry[13])]
+    return entry[7]
+
+
 def _flush_quest_k_summaries(grp: list) -> None:
     """Issue one Quest ``k_summary`` update for the group's entries carrying ``e[12]``."""
     entries = [e for e in grp if len(e) >= 13 and e[12] is not None]
@@ -2148,7 +2335,7 @@ def _flush_quest_k_summaries(grp: list) -> None:
     if entries[0][6] is not None:
         # Bundle layout: every layer shares one root summary; e[6] is its page offset.
         get_step_c_quest_k_summary_op(len(entries), page_size, kv_pack_bd4=bd4, root=True)(
-            [e[7] for e in entries],
+            [_resolve_entry_kv_4d(e) for e in entries],
             entries[0][12],
             torch.cat([e[6].reshape(1) for e in entries]).to(torch.int32),
             kv_lens,
@@ -2159,7 +2346,7 @@ def _flush_quest_k_summaries(grp: list) -> None:
         )
         return
     get_step_c_quest_k_summary_op(len(entries), page_size, kv_pack_bd4=bd4)(
-        [e[7] for e in entries],
+        [_resolve_entry_kv_4d(e) for e in entries],
         *(e[12] for e in entries),
         kv_lens,
         page_indices,
@@ -2174,6 +2361,148 @@ def _step_c_kv_list_enabled() -> bool:
     from sglang_tpu.envs import envs as tpu_envs
 
     return bool(tpu_envs.SGLANG_TPU_MUSE_DECODE_STEP_C_KV_LIST48.get())
+
+
+def _try_flush_unified_6d_stack(groups: dict[tuple, list]) -> bool:
+    """Coalesce SWA+FULL 6D LayerMajor writes into one direct ``kv_stack`` launch when eligible."""
+    if len(groups) != 2:
+        return False
+    grp_list = list(groups.values())
+    g0, g1 = grp_list[0], grp_list[1]
+    if not g0 or not g1:
+        return False
+    for g in (g0, g1):
+        if len(g[0]) < 11 or not isinstance(g[0][10], tuple) or len(g[0][10]) < 2:
+            return False
+    sw0, sw1 = g0[0][10][1], g1[0][10][1]
+    if not isinstance(sw0, bool) or not isinstance(sw1, bool) or sw0 == sw1:
+        return False
+    s_grp, f_grp = (g0, g1) if sw0 else (g1, g0)
+
+    c_swa, kv_lens, pg_swa, cu_q_lens, cu_kv_lens, distribution, _, _, d2_0, bd4_0 = s_grp[0][:10]
+    c_ful, _, pg_ful = f_grp[0][0], f_grp[0][1], f_grp[0][2]
+    if c_swa is c_ful or c_swa.ndim != 6 or c_ful.ndim != 6:
+        return False
+    if c_swa.shape[2:] != c_ful.shape[2:] or c_swa.dtype != c_ful.dtype:
+        return False
+    d2_key, bd4_key, _ = _step_c_kv_write_tags(bool(d2_0), bool(bd4_0))
+    for g, ref_c, ref_pg in ((s_grp, c_swa, pg_swa), (f_grp, c_ful, pg_ful)):
+        for e in g:
+            if (
+                e[0] is not ref_c
+                or e[1] is not kv_lens
+                or e[2] is not ref_pg
+                or e[3] is not cu_q_lens
+                or e[4] is not cu_kv_lens
+                or e[5] is not distribution
+                or e[6] is None
+                or _step_c_kv_write_tags(bool(e[8]), bool(e[9]))[:2] != (d2_key, bd4_key)
+            ):
+                return False
+
+    all_entries = (*s_grp, *f_grp)
+    if not any(len(e) >= 14 and e[13] is not None for e in all_entries):
+        return False
+    kv_stack: Optional[torch.Tensor] = None
+    extra_kv: list[torch.Tensor] = []
+    raw_src: list[tuple[bool, int]] = []
+    for e in all_entries:
+        if len(e) >= 14 and e[13] is not None:
+            st = e[7]
+            st_idx = int(e[13])
+            if st.ndim != 5 or not (0 <= st_idx < int(st.shape[0])):
+                return False
+            if kv_stack is None:
+                kv_stack = st
+            elif st is not kv_stack:
+                return False
+            raw_src.append((True, st_idx))
+        else:
+            ekv = e[7]
+            if ekv.ndim != 4:
+                return False
+            ex_idx = -1
+            for idx, ex in enumerate(extra_kv):
+                if ex is ekv:
+                    ex_idx = idx
+                    break
+            if ex_idx < 0:
+                ex_idx = len(extra_kv)
+                extra_kv.append(ekv)
+            raw_src.append((False, ex_idx))
+    if kv_stack is None or kv_stack.shape[0] < 2 or len(extra_kv) > 4:
+        return False
+    if len(all_entries) > int(kv_stack.shape[0]) + len(extra_kv):
+        return False
+    t_tokens = int(kv_stack.shape[1])
+    if t_tokens < 8 or (t_tokens % 8) != 0:
+        return False
+    tail_shape = tuple(kv_stack.shape[2:])
+    if tail_shape != tuple(c_swa.shape[3:]) or kv_stack.dtype != c_swa.dtype:
+        return False
+    for ekv in extra_kv:
+        if tuple(ekv.shape) != (t_tokens, *tail_shape) or ekv.dtype != kv_stack.dtype:
+            return False
+
+    fused_ksum: Optional[torch.Tensor] = None
+    has_swa_ks = any(len(e) >= 13 and e[12] is not None for e in s_grp)
+    ful_ks_entries = [e for e in f_grp if len(e) >= 13 and e[12] is not None]
+    if not has_swa_ks and len(ful_ks_entries) == len(f_grp) and ful_ks_entries and (d2_key or bd4_key):
+        ks0 = ful_ks_entries[0][12]
+        if (
+            ks0.ndim == 3
+            and ks0.dtype == c_ful.dtype
+            and int(ks0.shape[2]) == 256
+            and int(ks0.shape[1]) in (1, 4, 8)
+            and all(e[12] is ks0 for e in ful_ks_entries)
+        ):
+            fused_ksum = ks0
+
+    key = (
+        (len(s_grp), len(f_grp), len(extra_kv), d2_key, bd4_key, True)
+        if fused_ksum is not None
+        else (len(s_grp), len(f_grp), len(extra_kv), d2_key, bd4_key)
+    )
+    compiler_mod = getattr(torch, "compiler", None)
+    if (
+        compiler_mod is not None
+        and compiler_mod.is_compiling()
+        and key not in _STEP_C_KV_WRITE_UNIFIED_6D_STACK_OPS
+    ):
+        return False
+
+    if fused_ksum is None:
+        _flush_quest_k_summaries(s_grp)
+        _flush_quest_k_summaries(f_grp)
+
+    n_stack = int(kv_stack.shape[0])
+    src_rows_list = [idx if is_st else (n_stack + idx) for is_st, idx in raw_src]
+    src_rows_t = torch.tensor(src_rows_list, dtype=torch.int32, device=kv_stack.device)
+    layer_ids = torch.cat([e[6].reshape(1) for e in all_entries], dim=0).to(torch.int32)
+    ks_tail = (fused_ksum,) if fused_ksum is not None else ()
+    get_step_c_kv_write_unified_6d_stack_op(
+        len(s_grp),
+        len(f_grp),
+        len(extra_kv),
+        kv_pack_dense2=d2_key,
+        kv_pack_bd4=bd4_key,
+        has_k_summary=(fused_ksum is not None),
+    )(
+        kv_stack,
+        *extra_kv,
+        c_swa,
+        c_ful,
+        *ks_tail,
+        kv_lens,
+        pg_swa,
+        pg_ful,
+        cu_q_lens,
+        cu_kv_lens,
+        distribution,
+        src_rows_t,
+        layer_ids,
+    )
+    return True
 
 
 def flush_pending_step_c_kv_writes(pending_writes: list) -> None:
@@ -2199,6 +2528,9 @@ def flush_pending_step_c_kv_writes(pending_writes: list) -> None:
         )
         groups.setdefault(key, []).append(entry)
 
+    if _try_flush_unified_6d_stack(groups):
+        return
+
     for grp in groups.values():
         # Quest summaries read only the new-KV rows, so they can go ahead of the KV writes.
         _flush_quest_k_summaries(grp)
@@ -2216,7 +2548,7 @@ def flush_pending_step_c_kv_writes(pending_writes: list) -> None:
         ) = grp[0][:10]
         if len(grp) == 1:
             get_step_c_kv_write_op(kv_pack_dense2=dense2, kv_pack_bd4=bd4)(
-                grp[0][7],
+                _resolve_entry_kv_4d(grp[0]),
                 kv_cache0,
                 kv_lens,
                 page_indices,
@@ -2230,7 +2562,7 @@ def flush_pending_step_c_kv_writes(pending_writes: list) -> None:
         if kv_layer_idx0 is not None:
             layer_ids = torch.cat([e[6].reshape(1) for e in grp], dim=0).to(torch.int32)
             get_step_c_kv_write_multi_6d_list_op(kv_pack_dense2=dense2, kv_pack_bd4=bd4)(
-                [e[7] for e in grp],
+                [_resolve_entry_kv_4d(e) for e in grp],
                 kv_cache0,
                 kv_lens,
                 page_indices,
@@ -2274,7 +2606,7 @@ def flush_pending_step_c_kv_writes(pending_writes: list) -> None:
         for ch in chunks:
             if len(ch) == 1:
                 get_step_c_kv_write_op(kv_pack_dense2=dense2, kv_pack_bd4=bd4)(
-                    ch[0][7],
+                    _resolve_entry_kv_4d(ch[0]),
                     ch[0][0],
                     kv_lens,
                     page_indices,
@@ -2287,7 +2619,7 @@ def flush_pending_step_c_kv_writes(pending_writes: list) -> None:
                 get_step_c_kv_write_multi_5d_list_op(
                     len(ch), kv_pack_dense2=dense2, kv_pack_bd4=bd4
                 )(
-                    [e[7] for e in ch],
+                    [_resolve_entry_kv_4d(e) for e in ch],
                     *(e[0] for e in ch),
                     kv_lens,
                     page_indices,
@@ -2299,7 +2631,7 @@ def flush_pending_step_c_kv_writes(pending_writes: list) -> None:
                 get_step_c_kv_write_multi_5d_op(
                     len(ch), kv_pack_dense2=dense2, kv_pack_bd4=bd4
                 )(
-                    *(e[7] for e in ch),
+                    *(_resolve_entry_kv_4d(e) for e in ch),
                     *(e[0] for e in ch),
                     kv_lens,
                     page_indices,
@@ -2765,6 +3097,7 @@ def prewarm_b1_moe_superkernel_ops(
     step_c_configs: Iterable[tuple] = (),
     step_c_k2_configs: Iterable[tuple] = (),
     step_c_kn_configs: Iterable[tuple] = (),
+    step_c_unified_configs: Iterable[tuple[int, int, int]] = (),
 ) -> None:
     """Eagerly register Step (a), Step (b), L61, B=16, Step (c), K=2, and K=N custom ops outside ``torch.compile``."""
     if world_size not in SUPPORTED_WORLD_SIZES:
@@ -2773,6 +3106,7 @@ def prewarm_b1_moe_superkernel_ops(
     step_c_list = list(step_c_configs)
     step_c_k2_list = list(step_c_k2_configs)
     step_c_kn_list = list(step_c_kn_configs)
+    step_c_uni_list = list(step_c_unified_configs)
     seen_b2: set[tuple] = set()
     seen_b1: set[tuple] = set()
     seen_b16: set[tuple] = set()
@@ -2920,6 +3254,23 @@ def prewarm_b1_moe_superkernel_ops(
                         get_step_c_kv_write_multi_6d_list_op(
                             kv_pack_dense2=eff_d2, kv_pack_bd4=eff_bd4
                         )
+                        for u_swa, u_ful, u_ext in step_c_uni_list:
+                            get_step_c_kv_write_unified_6d_stack_op(
+                                u_swa,
+                                u_ful,
+                                u_ext,
+                                kv_pack_dense2=eff_d2,
+                                kv_pack_bd4=eff_bd4,
+                            )
+                            if eff_hq and (eff_d2 or eff_bd4):
+                                get_step_c_kv_write_unified_6d_stack_op(
+                                    u_swa,
+                                    u_ful,
+                                    u_ext,
+                                    kv_pack_dense2=eff_d2,
+                                    kv_pack_bd4=eff_bd4,
+                                    has_k_summary=True,
+                                )
                     else:
                         for _k5 in (*range(2, 18), 29):
                             get_step_c_kv_write_multi_5d_op(

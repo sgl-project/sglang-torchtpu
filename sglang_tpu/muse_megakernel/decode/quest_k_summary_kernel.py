@@ -142,14 +142,37 @@ def update_quest_k_summary_multi_layer_jax(
     max_num_seqs = kv_lens.shape[0]
     num_page_indices = page_indices.shape[0]
     n_rows = min(t_tokens, max_num_seqs)
+    raw_meta_words = (
+        max_num_seqs
+        + num_page_indices
+        + 2 * (max_num_seqs + 1)
+        + distribution.shape[0]
+        + (0 if layer_page_offsets is None else n_layers)
+    )
+    scratch_smem_words = 3 * t_tokens + 2
+    pg_pre_gathered = (raw_meta_words + scratch_smem_words) * 4 > 400 * 1024
+    if pg_pre_gathered:
+        # 256K LC page tables (pps=544) exceed TPU7x's 445 KiB SMEM cliff / 1 MiB limit;
+        # pre-gather the 1 active last-page ID per sequence in JAX so SMEM stays <= 15 KiB.
+        pos_vec = jnp.maximum(kv_lens.reshape(-1).astype(jnp.int32)[:n_rows], 1) - 1
+        ckv_vec = cu_kv_lens.reshape(-1).astype(jnp.int32)[:n_rows]
+        pg_base_vec = (ckv_vec + (page_size - 1)) // page_size
+        eff_pg = page_indices.reshape(-1)[
+            jnp.clip(pg_base_vec + (pos_vec // page_size), 0, num_page_indices - 1)
+        ]
+        eff_n_pg = n_rows
+    else:
+        eff_pg = page_indices.reshape(-1)
+        eff_n_pg = num_page_indices
+
     off_pg = max_num_seqs
-    off_ckv = off_pg + num_page_indices + (max_num_seqs + 1)
+    off_ckv = off_pg + eff_n_pg + (max_num_seqs + 1)
     off_dist = off_ckv + (max_num_seqs + 1)
     off_lofs = off_dist + distribution.shape[0]
     meta_packed = jnp.concatenate(
         [
             kv_lens.reshape(-1),
-            page_indices.reshape(-1),
+            eff_pg,
             cu_q_lens.reshape(-1),
             cu_kv_lens.reshape(-1),
             distribution.reshape(-1),
@@ -181,11 +204,14 @@ def update_quest_k_summary_multi_layer_jax(
 
         def _gather_body(s, n_read):
             kv_len = meta_ref[s]
-            pos = kv_len - 1
-            seq_pg_base = (meta_ref[off_ckv + s] + (page_size - 1)) // page_size
-            pg = meta_ref[
-                off_pg + jnp.clip(seq_pg_base + pos // page_size, 0, num_page_indices - 1)
-            ]
+            if pg_pre_gathered:
+                pg = meta_ref[off_pg + s]
+            else:
+                pos = kv_len - 1
+                seq_pg_base = (meta_ref[off_ckv + s] + (page_size - 1)) // page_size
+                pg = meta_ref[
+                    off_pg + jnp.clip(seq_pg_base + pos // page_size, 0, eff_n_pg - 1)
+                ]
             pg = jnp.clip(pg, 0, n_pages - 1)
             active = kv_len > 0
             pg_smem[s] = jnp.where(active, pg, jnp.int32(-1))

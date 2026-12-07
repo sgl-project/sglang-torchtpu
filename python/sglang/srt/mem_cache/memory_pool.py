@@ -450,7 +450,7 @@ def write_req_to_token_table(
             ):
                 start, stop, _ = idx1.indices(r2t.shape[1])
                 n = stop - start
-                if n == values.shape[0] and n <= 65536:
+                if n == values.shape[0]:
                     if n > 0:
                         r2t_np[idx0, start:stop] = values.numpy()
                     wrote_fast = True

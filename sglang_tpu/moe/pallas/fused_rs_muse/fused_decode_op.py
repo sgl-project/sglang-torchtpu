@@ -21,6 +21,7 @@ SUPPORTED_SHARDED_FUSE_ALL_MODES = ("sparse", "sparse_v2", "sparse_fp8", "fp8_sp
 SUPPORTED_FULL_MOE_MODES = ("full", "stage_a", "stage_b")
 SUPPORTED_FUSE_ALL_BATCHES = (16, 32, 64, 128, 256)
 SUPPORTED_FUSE_ALL_BATCHES_B384 = (16, 32, 64, 128, 256, 384)
+SUPPORTED_FUSE_ALL_BATCHES_B512 = (16, 32, 64, 128, 256, 384, 512)
 SUPPORTED_FUSE_ALL_FP8_BATCHES = (16, 32, 64, 128)
 SUPPORTED_FUSE_ALL_BLOCKS = (16, 256, 512)
 SUPPORTED_REPLICA_SLOTS = (0, 1, 2, 4, 6, 8, 12, 16)
@@ -28,15 +29,17 @@ SUPPORTED_REPLICA_COST_MODES = ("active", "tiles", "weighted")
 
 
 def supported_fuse_all_batches(ep: int | None = None) -> tuple[int, ...]:
-    """Return active Muse fuse-all decode batch buckets (adds 8 under DECODE_B8, 384 under DECODE_B384)."""
+    """Return active Muse fuse-all decode batch buckets (adds 8 under DECODE_B8, 384 under B384, 512 for EP=16 under B512)."""
     from sglang_tpu.envs import envs as tpu_envs
 
+    b512_env = getattr(tpu_envs, "SGLANG_TPU_MUSE_DECODE_B512", None)
     b384_env = getattr(tpu_envs, "SGLANG_TPU_MUSE_DECODE_B384", None)
-    batches = (
-        SUPPORTED_FUSE_ALL_BATCHES_B384
-        if (b384_env is not None and b384_env.get())
-        else SUPPORTED_FUSE_ALL_BATCHES
-    )
+    if ep == 16 and b512_env is not None and b512_env.get():
+        batches = SUPPORTED_FUSE_ALL_BATCHES_B512
+    elif b384_env is not None and b384_env.get():
+        batches = SUPPORTED_FUSE_ALL_BATCHES_B384
+    else:
+        batches = SUPPORTED_FUSE_ALL_BATCHES
     b8_env = getattr(tpu_envs, "SGLANG_TPU_MUSE_KERNEL_DECODE_B8", None)
     if b8_env is not None and b8_env.get() and ep in (None, 8, 16):
         return (8, *batches)

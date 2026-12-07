@@ -99,10 +99,11 @@ def _zero_muse_sparse_buffers_only(
             accum_3d[pl.ds(batch_size, 1), :, :] = jnp.zeros(
                 (1, 32, 128), dtype=jnp.float32
             )
-        z_io_chunk = min(tile_m, 32)
-        z_io = jnp.zeros((z_io_chunk, 32, 128), dtype=jnp.bfloat16)
-        for r0 in range(0, tile_m, z_io_chunk):
-            io_3d_buf[pl.ds(r0, z_io_chunk), :, :] = z_io
+        if io_3d_buf is not None and io_3d_buf.ndim == 3 and int(io_3d_buf.shape[0]) >= tile_m:
+            z_io_chunk = min(tile_m, 32)
+            z_io = jnp.zeros((z_io_chunk, 32, 128), dtype=jnp.bfloat16)
+            for r0 in range(0, tile_m, z_io_chunk):
+                io_3d_buf[pl.ds(r0, z_io_chunk), :, :] = z_io
     else:
         zero_rc = min(batch_size, 8)
         zeros_acc = jnp.zeros((zero_rc, 32, 128), dtype=jnp.float32)
@@ -116,13 +117,14 @@ def _zero_muse_sparse_buffers_only(
             accum_3d[pl.ds(batch_size, 1), :, :] = jnp.zeros(
                 (1, 32, 128), dtype=jnp.float32
             )
-        zeros_io = jnp.zeros((8, 32, 128), dtype=jnp.bfloat16)
+        if io_3d_buf is not None and io_3d_buf.ndim == 3 and int(io_3d_buf.shape[0]) >= tile_m:
+            zeros_io = jnp.zeros((8, 32, 128), dtype=jnp.bfloat16)
 
-        def _zero_io_chunk(ci, _):
-            io_3d_buf[pl.ds(ci * 8, 8), :, :] = zeros_io
-            return _
+            def _zero_io_chunk(ci, _):
+                io_3d_buf[pl.ds(ci * 8, 8), :, :] = zeros_io
+                return _
 
-        lax.fori_loop(0, tile_m // 8, _zero_io_chunk, jnp.int32(0))
+            lax.fori_loop(0, tile_m // 8, _zero_io_chunk, jnp.int32(0))
 
 
 # Wave-59 3-scope (B>=256, r_pair>=32) static FP8 bridge scales:
@@ -450,21 +452,34 @@ def resolve_step_c_pg_hbm_stride(
     pages_per_seq: int,
     interpret: bool = False,
 ) -> int:
-    """Return 128-aligned SMEM group staging stride when large ``ring4k`` ``page_indices`` moves to HBM."""
+    """Return 128-aligned SMEM group staging stride when large ``page_indices`` moves to HBM."""
     from sglang_tpu.attention.pallas.rpa_v3_decode_fast import align_to
 
     cfg = plan["cfg"]
+    total_pgs = max_num_seqs * pages_per_seq
+    need_hbm = (
+        (max_num_seqs >= 128 and total_pgs > 24_000)
+        or (total_pgs > 75_000)
+        or (max_num_seqs >= 512 and pages_per_seq >= 128)
+    )
+    sh_grp = cfg.shared_group_size or (16 if cfg.loop_kind == "shared16" else 0)
+    swa_ok = cfg.loop_kind == "swabatch" and cfg.duo_sink_tokens == 0
+    ring_ok = cfg.loop_kind == "ring4k" and cfg.ring_group_size > 1
     if (
         interpret
-        or cfg.shared_group_size > 0
-        or cfg.loop_kind != "ring4k"
-        or cfg.ring_group_size <= 1
-        or max_num_seqs * pages_per_seq <= 75_000
+        or (not (ring_ok or sh_grp > 0 or swa_ok))
+        or (not need_hbm)
+        or (total_pgs % 128) != 0
     ):
         return 0
-    span_seqs = max(8 if plan.get("has_quest", False) else 4, cfg.ring_group_size)
+    span_seqs = max(
+        8 if (plan.get("has_quest", False) or swa_ok) else 4,
+        cfg.ring_group_size,
+        cfg.priv_group_size,
+        cfg.swabatch_group_size if swa_ok else 1,
+    )
     stride = align_to(span_seqs * pages_per_seq + 256, 128)
-    return stride if (max_num_seqs * pages_per_seq >= stride) else 0
+    return stride if (total_pgs >= stride) else 0
 
 
 def _alias_w_post_buf(w1_buf, *, w_mode: str):
@@ -2088,21 +2103,28 @@ def _b1_moe_b2_chip_sharded_impl(
                         rs2_a_s1 = next(s1_it)
                 elif alias_b3_s1_in_w1:
                     w1_bf = msc_s12["w1_buf"].at[1].bitcast(jnp.bfloat16)
-                    own_half = w1_bf.at[pl.ds(0, rows), :]
-                    send_half = w1_bf.at[pl.ds(rows, rows), :]
-                    mate_recv = next(s1_it)
-                    if use_xy:
-                        rs1_a_s1 = w1_bf.at[pl.ds(2 * rows, 2 * r_pair), pl.ds(0, half // 2)]
-                        rs1_b_s1 = w1_bf.at[pl.ds(2 * rows, 2 * r_pair), pl.ds(half // 2, half // 2)]
-                        rs2_a_s1 = next(s1_it)
-                    elif 2 * rows + 6 * r_pair <= 1024:
-                        rs1_a_s1 = w1_bf.at[pl.ds(2 * rows, 4 * r_pair), :]
-                        rs1_b_s1 = w1_bf.at[pl.ds(2 * rows + 4 * r_pair, 2 * r_pair), :]
-                        rs2_a_s1 = next(s1_it)
+                    if 2 * wo_hbm.shape[1] == hidden:
+                        # Keep own_half un-aliased in s1: w1_buf u32->bf16->f32 double-bitcast drifts.
+                        own_half = next(s1_it)
+                        send_half = w1_bf.at[pl.ds(0, rows), :]
+                        mate_recv = w1_bf.at[pl.ds(rows, rows), :]
+                        rs1_a_s1 = rs1_b_s1 = rs2_a_s1 = own_half
                     else:
-                        rs1_a_s1 = next(s1_it)
-                        rs1_b_s1 = next(s1_it)
-                        rs2_a_s1 = next(s1_it)
+                        own_half = w1_bf.at[pl.ds(0, rows), :]
+                        send_half = w1_bf.at[pl.ds(rows, rows), :]
+                        mate_recv = next(s1_it)
+                        if use_xy:
+                            rs1_a_s1 = w1_bf.at[pl.ds(2 * rows, 2 * r_pair), pl.ds(0, half // 2)]
+                            rs1_b_s1 = w1_bf.at[pl.ds(2 * rows, 2 * r_pair), pl.ds(half // 2, half // 2)]
+                            rs2_a_s1 = next(s1_it)
+                        elif 2 * rows + 6 * r_pair <= 1024:
+                            rs1_a_s1 = w1_bf.at[pl.ds(2 * rows, 4 * r_pair), :]
+                            rs1_b_s1 = w1_bf.at[pl.ds(2 * rows + 4 * r_pair, 2 * r_pair), :]
+                            rs2_a_s1 = next(s1_it)
+                        else:
+                            rs1_a_s1 = next(s1_it)
+                            rs1_b_s1 = next(s1_it)
+                            rs2_a_s1 = next(s1_it)
                 else:
                     own_half = next(s1_it)
                     send_half = next(s1_it)
@@ -3004,7 +3026,7 @@ def _prepare_chip_b1_moe_b2_setup(
         _, qkv_cols = next_w_qkv_w8k.shape
         _, gate_cols = next_w_gate_w8k.shape
 
-    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384)
+    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384, 512)
     if (
         rows not in valid_rows
         or rows != n_chips * r_pair
@@ -3093,6 +3115,7 @@ def _prepare_chip_b1_moe_b2_setup(
         num_replicas=num_replicas,
         return_sharded=sharded_moe_in,
         config=config,
+        interpret=interpret_mode,
     )
     use_3d_x = config.row_mode != "dense"
     # Wave-54 (w70): L61 final_norm_only at B=128 uses 3-scope (when sharded_moe_in=True,
@@ -3387,21 +3410,29 @@ def _prepare_chip_b1_moe_b2_setup(
                 if alias_fnorm_s1_in_w1
                 else (
                     [vmem((rows, half), jnp.bfloat16)]
-                    if ((final_norm_only and not interpret_mode) or alias_b3_s1_in_w1)
-                    else [
-                        vmem((rows, half), jnp.bfloat16),
-                        vmem((rows, half), jnp.bfloat16),
-                        vmem((rows, half), jnp.bfloat16),
-                    ]
+                    if (final_norm_only and not interpret_mode)
+                    else (
+                        [vmem((two_pair if is_tp2_wo_setup else rows, half), jnp.bfloat16)]
+                        if alias_b3_s1_in_w1
+                        else [
+                            vmem((rows, half), jnp.bfloat16),
+                            vmem((rows, half), jnp.bfloat16),
+                            vmem((rows, half), jnp.bfloat16),
+                        ]
+                    )
                 )
             ),
             *(
                 []
                 if alias_fnorm_s1_in_w1
                 else (
-                    v_rs_slice_shapes[2:]
-                    if (alias_b3_s1_in_w1 and (use_xy or (2 * rows + 6 * r_pair <= 1024)))
-                    else v_rs_slice_shapes
+                    []
+                    if (alias_b3_s1_in_w1 and is_tp2_wo_setup)
+                    else (
+                        v_rs_slice_shapes[2:]
+                        if (alias_b3_s1_in_w1 and (use_xy or (2 * rows + 6 * r_pair <= 1024)))
+                        else v_rs_slice_shapes
+                    )
                 )
             ),
             v_rs2_b,
@@ -3958,7 +3989,7 @@ def _step_c_max_bkv_rows(
     allow_large_b: bool,
     base_rows: int,
 ) -> int:
-    if not kv_pack_bd4 and eff_b in (128, 256, 384) and (not kv_pack_dense2 or allow_large_b):
+    if not kv_pack_bd4 and eff_b in (128, 256, 384, 512) and (not kv_pack_dense2 or allow_large_b):
         return _STEP_C_B128_MAX_BKV_ROWS
     return _STEP_C_LARGE_B_MAX_BKV_ROWS if eff_b > 64 else base_rows
 
@@ -4759,12 +4790,12 @@ def resolve_step_c_rpa_plan(
         #   c8k s=3 g=4 (12 MiB: -19.9%/-18.6% at 64K/128K, -4.64% on K=2 B=64 256K), while
         #   B>=256 pps>272 keeps 0-ULP c16k s=2 g=4 unless explicitly opted into c8k.
         prefer_bd4_lc_c8k = (
-            (
-                eff_b >= 256
-                and pages_per_seq <= 272
-                and not (raw_toks & {"c16384", "c16k"})
+            kv_pack_bd4
+            and not (raw_toks & {"c16384", "c16k"})
+            and (
+                (eff_b >= 256 and pages_per_seq <= 272)
+                or (k2_fused and getattr(cfg_rpa, "quest_top_k", 0) > 0 and eff_b == 64)
             )
-            or (k2_fused and getattr(cfg_rpa, "quest_top_k", 0) > 0 and eff_b == 64)
         )
         bd4_lc_c16k = (
             kv_pack_bd4
@@ -4919,7 +4950,7 @@ def resolve_step_c_rpa_plan(
                     or (bd4_b16_short_c4k and cand_chunk == 4096)
                 )
                 else (
-                    3
+                    max(3, cfg_rpa.num_slots)
                     if (prefer_bd4_lc_c8k and cand_chunk == 8192 and "s2" not in raw_toks)
                     else cfg_rpa.num_slots
                 )
@@ -5176,8 +5207,9 @@ def b1_moe_b2_rpad_chip_sharded_jax(
     rows = st["rows"]
     r_pair = st["r_pair"]
     hidden = st["hidden"]
-    if rows > 384:
-        raise ValueError(f"Step (c) requires B <= 384 to fit VMEM, got B={rows}")
+    max_step_c_rows = 512 if world_size == 16 else 384
+    if rows > max_step_c_rows:
+        raise ValueError(f"Step (c) requires B <= {max_step_c_rows} to fit VMEM, got B={rows}")
 
     eff_sw = None if (rpa_sliding_window is None or rpa_sliding_window <= 0) else int(rpa_sliding_window)
     kv_cache_flat = kv_cache_fused
@@ -5623,9 +5655,9 @@ def _packed_kv_write_fallback_eligible(
 ) -> bool:
     """Return True when packed VMEM fast KV writer constraints are NOT met."""
     is_packed_vmem = kv_pack_bd4 or kv_pack_dense2
-    # Packed (BD4/D2) writers are verified up to B=384 (vb_packed=64 / seqblk_r=16 divide 384);
-    # unpacked 512B stays capped at 256 tokens/seqs.
-    max_rows = 384 if is_packed_vmem else 256
+    # Packed BD4 writer fits up to B=512 (vb_packed=64 / seqblk_r=16 divide 512);
+    # packed D2 stays <= 384, and unpacked 512B stays capped at 256 tokens/seqs.
+    max_rows = 512 if kv_pack_bd4 else (384 if is_packed_vmem else 256)
     if t_tokens > max_rows or max_num_seqs > max_rows:
         return True
     if is_packed_vmem and (

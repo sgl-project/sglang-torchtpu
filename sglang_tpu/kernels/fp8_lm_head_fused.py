@@ -61,7 +61,9 @@ def _pad_batch_pow2(tokens: int) -> int:
         return 256
     if tokens <= 384:
         return 384
-    raise ValueError(f"Expected 1 <= tokens <= 384, got {tokens}")
+    if tokens <= 512:
+        return 512
+    raise ValueError(f"Expected 1 <= tokens <= 512, got {tokens}")
 
 
 def _entry_barrier_signal(me, world_size: int) -> None:
@@ -1292,14 +1294,26 @@ def _fp8_lm_head_fused_topk64_kernel(
     neg_inf_8 = jnp.full((8, 128), -jnp.inf, dtype=jnp.float32)
     max_i32_8 = jnp.full((8, 128), 0x7FFFFFFF, dtype=jnp.int32)
 
-    for im in range(n_m):
-        mb = im * 64
+    if n_m == 1:
         for k in range(8):
-            sl = pl.ds(mb + k * 8, 8)
+            sl = pl.ds(k * 8, 8)
             top_v_buf[sl, :] = neg_inf_8
             top_i_buf[sl, :] = max_i32_8
-        arg_v_buf[pl.ds(im * 8, 8), :] = neg_inf_8
-        arg_i_buf[pl.ds(im * 8, 8), :] = max_i32_8
+        arg_v_buf[pl.ds(0, 8), :] = neg_inf_8
+        arg_i_buf[pl.ds(0, 8), :] = max_i32_8
+    else:
+        def _init_m(im, _):
+            mb = pl.multiple_of(im * 64, 64)
+            for k in range(8):
+                sl = pl.ds(mb + k * 8, 8)
+                top_v_buf[sl, :] = neg_inf_8
+                top_i_buf[sl, :] = max_i32_8
+            a_sl = pl.ds(pl.multiple_of(im * 8, 8), 8)
+            arg_v_buf[a_sl, :] = neg_inf_8
+            arg_i_buf[a_sl, :] = max_i32_8
+            return jnp.int32(0)
+
+        lax.fori_loop(0, n_m, _init_m, jnp.int32(0))
 
     if n_grp > 1:
         bm_shift = bm_mxu.bit_length() - 1
@@ -1367,20 +1381,25 @@ def _fp8_lm_head_fused_topk64_kernel(
         cur_sn = 1024 if (b_pad >= 256 and cols_w % 1024 == 0) else 512
         cur_subs = cols_w // cur_sn
 
-        def _run_sub_m(c_sub, im_idx: int, *, do_mask: bool, do_pf_after_dot: bool):
+        def _run_sub_m(c_sub, im_idx, *, do_mask: bool, do_pf_after_dot):
             is_z = isinstance(c_sub, int) and c_sub == 0
             c_base = c_tile if is_z else (c_tile + c_sub)
             s_vec = scale_ref[0:1, pl.ds(c_base, cur_sn)]
             if logit_scale != 1.0:
                 s_vec = s_vec * jnp.float32(logit_scale)
-            r_m = im_idx * bm_mxu
-            m_base = im_idx * 64
-            a_base = im_idx * 8
+            r_m = pl.multiple_of(im_idx * bm_mxu, bm_mxu)
+            m_base = pl.multiple_of(im_idx * 64, 64)
+            a_base = pl.multiple_of(im_idx * 8, 8)
             rs_m = pl.ds(r_m, bm_mxu)
             w_sl = w_buf[slot, :, pl.ds(0, cur_sn)] if is_z else w_buf[slot, :, pl.ds(c_sub, cur_sn)]
             scaled = jnp.dot(x_ref[rs_m, :], w_sl, preferred_element_type=jnp.float32) * s_vec
-            if do_pf_after_dot:
-                _pf_next(tile_idx, slot, has_next_prefetch)
+            if isinstance(do_pf_after_dot, bool):
+                if do_pf_after_dot:
+                    _pf_next(tile_idx, slot, has_next_prefetch)
+            else:
+                @pl.when(do_pf_after_dot)
+                def _pf_traced():
+                    _pf_next(tile_idx, slot, has_next_prefetch)
 
             if n_grp > 1:
                 n_q_tot = cur_sn // 128
@@ -1433,11 +1452,30 @@ def _fp8_lm_head_fused_topk64_kernel(
                         )
 
         def _do_tile(do_m: bool):
-            for isub in range(cur_subs):
-                c_sub = 0 if isub == 0 else (isub * cur_sn)
-                for im_idx in range(n_m):
-                    is_last_dot = (isub == cur_subs - 1) and (im_idx == n_m - 1)
-                    _run_sub_m(c_sub, im_idx, do_mask=do_m, do_pf_after_dot=is_last_dot)
+            def _run_m_loop(c_sub, is_last_sub):
+                if n_m == 1:
+                    _run_sub_m(c_sub, 0, do_mask=do_m, do_pf_after_dot=is_last_sub)
+                else:
+                    def _im_body(im_idx, _):
+                        is_last = (
+                            (im_idx == (n_m - 1))
+                            if isinstance(is_last_sub, bool) and is_last_sub
+                            else (False if isinstance(is_last_sub, bool) else (is_last_sub & (im_idx == (n_m - 1))))
+                        )
+                        _run_sub_m(c_sub, im_idx, do_mask=do_m, do_pf_after_dot=is_last)
+                        return jnp.int32(0)
+
+                    lax.fori_loop(0, n_m, _im_body, jnp.int32(0))
+
+            if cur_subs == 1:
+                _run_m_loop(0, True)
+            else:
+                def _sub_body(isub, _):
+                    c_sub = pl.multiple_of(isub * cur_sn, cur_sn)
+                    _run_m_loop(c_sub, isub == (cur_subs - 1))
+                    return jnp.int32(0)
+
+                lax.fori_loop(0, cur_subs, _sub_body, jnp.int32(0))
             return None
 
         lax.cond(all_valid, lambda: _do_tile(False), lambda: _do_tile(True))
@@ -1471,8 +1509,8 @@ def _fp8_lm_head_fused_topk64_kernel(
         )
 
     # Convert local indices -> global IDs, fold batch lanes (n_grp > 1), enforce exact min-ID col 0!
-    for im in range(n_m):
-        mb = im * 64
+    def _epilogue_local_to_global(im, _=None):
+        mb = pl.multiple_of(im * 64, 64)
         for k in range(8):
             sl = pl.ds(mb + k * 8, 8)
             li = top_i_buf[sl, :]
@@ -1485,9 +1523,10 @@ def _fp8_lm_head_fused_topk64_kernel(
                 added_width=added_width,
             )
         if exact_tie_break:
-            av = arg_v_buf[pl.ds(im * 8, 8), :]
+            a_sl = pl.ds(pl.multiple_of(im * 8, 8), 8)
+            av = arg_v_buf[a_sl, :]
             ai_g = _map_local_to_global_id(
-                arg_i_buf[pl.ds(im * 8, 8), :],
+                arg_i_buf[a_sl, :],
                 me=me,
                 local_width=local_width,
                 org_vocab_size=org_vocab_size,
@@ -1495,8 +1534,8 @@ def _fp8_lm_head_fused_topk64_kernel(
                 added_width=added_width,
             )
             av, exact_gid = _v64_sublane_exact_argmax(av, ai_g)
-            arg_v_buf[pl.ds(im * 8, 8), :] = av
-            arg_i_buf[pl.ds(im * 8, 8), :] = exact_gid
+            arg_v_buf[a_sl, :] = av
+            arg_i_buf[a_sl, :] = exact_gid
 
         if n_grp > 1:
             sub_perm = jnp.bitwise_xor(
@@ -1531,7 +1570,13 @@ def _fp8_lm_head_fused_topk64_kernel(
                 sh //= 2
 
         if exact_tie_break:
-            _v64_inject_exact_col0(top_i_buf, mb, arg_i_buf[pl.ds(im * 8, 8), :])
+            _v64_inject_exact_col0(top_i_buf, mb, arg_i_buf[pl.ds(pl.multiple_of(im * 8, 8), 8), :])
+        return jnp.int32(0)
+
+    if n_m == 1:
+        _epilogue_local_to_global(0)
+    else:
+        lax.fori_loop(0, n_m, _epilogue_local_to_global, jnp.int32(0))
     if use_xor_butterfly:
         n_hops = 3 if world_size == 8 else 4
         z_idx = jnp.zeros((8, 128), dtype=jnp.int32)
@@ -1561,33 +1606,47 @@ def _fp8_lm_head_fused_topk64_kernel(
             op_i.start()
             op_v.wait()
             op_i.wait()
-            for im in range(n_m):
-                mb = im * 64
+
+            def _bfly_m(im, _, _hop=hop, _ml=me_lower):
+                mb = pl.multiple_of(im * 64, 64)
                 if exact_tie_break:
                     gm = jnp.take_along_axis(top_v_buf[pl.ds(mb, 8), :], z_idx, axis=0)
                     gi = jnp.take_along_axis(top_i_buf[pl.ds(mb, 8), :], z_idx, axis=0)
-                    pm = jnp.take_along_axis(recv_v_buf[hop, pl.ds(mb, 8), :], z_idx, axis=0)
-                    pi = jnp.take_along_axis(recv_i_buf[hop, pl.ds(mb, 8), :], z_idx, axis=0)
+                    pm = jnp.take_along_axis(recv_v_buf[_hop, pl.ds(mb, 8), :], z_idx, axis=0)
+                    pi = jnp.take_along_axis(recv_i_buf[_hop, pl.ds(mb, 8), :], z_idx, axis=0)
                     take = (pm > gm) | ((pm == gm) & (pi < gi))
                     ggid = jnp.where(take, pi, gi)
                 _v64_quad_merge_butterfly_hop_desc(
-                    recv_v_buf, recv_i_buf, hop, me_lower,
+                    recv_v_buf, recv_i_buf, _hop, _ml,
                     top_v_buf, top_i_buf, mb, work_v_buf, work_i_buf,
                 )
                 if exact_tie_break:
                     _v64_inject_exact_col0(top_i_buf, mb, ggid)
+                return jnp.int32(0)
 
-        for im in range(n_m):
-            mb = im * 64
+            if n_m == 1:
+                _bfly_m(0, jnp.int32(0))
+            else:
+                lax.fori_loop(0, n_m, _bfly_m, jnp.int32(0))
+
+        def _bfly_store_m(im, _=None):
+            mb = pl.multiple_of(im * 64, 64)
+            rm = pl.ds(pl.multiple_of(im * bm_mxu, bm_mxu), bm_mxu)
             blk_t_buf[pl.ds(0, 64), :] = top_v_buf[pl.ds(mb, 64), :]
             blk_t_buf[pl.ds(64, 64), :] = jnp.full((64, 128), -jnp.inf, dtype=jnp.float32)
             out_v = blk_t_buf[...].T
-            out_val_ref[pl.ds(im * bm_mxu, bm_mxu), :] = out_v[:bm_mxu, :]
+            out_val_ref[rm, :] = out_v[:bm_mxu, :]
 
             blk_i_buf[pl.ds(0, 64), :] = top_i_buf[pl.ds(mb, 64), :]
             blk_i_buf[pl.ds(64, 64), :] = jnp.full((64, 128), 0x7FFFFFFF, dtype=jnp.int32)
             out_i = blk_i_buf[...].T
-            out_id_ref[pl.ds(im * bm_mxu, bm_mxu), :] = out_i[:bm_mxu, :]
+            out_id_ref[rm, :] = out_i[:bm_mxu, :]
+            return jnp.int32(0)
+
+        if n_m == 1:
+            _bfly_store_m(0)
+        else:
+            lax.fori_loop(0, n_m, _bfly_store_m, jnp.int32(0))
         return
 
     send_v_buf[...] = top_v_buf[...]
@@ -1634,8 +1693,9 @@ def _fp8_lm_head_fused_topk64_kernel(
 
     # Canonical rank-0..W-1 in-VMEM zero-spill quad merge -> exact global Top-64 on all ranks!
     z_idx = jnp.zeros((8, 128), dtype=jnp.int32)
-    for im in range(n_m):
-        mb = im * 64
+
+    def _cyc_merge_m(im, _=None):
+        mb = pl.multiple_of(im * 64, 64)
         for k in range(8):
             sl = pl.ds(mb + k * 8, 8)
             top_v_buf[sl, :] = recv_v_buf[0, sl, :]
@@ -1660,15 +1720,22 @@ def _fp8_lm_head_fused_topk64_kernel(
         if exact_tie_break:
             _v64_inject_exact_col0(top_i_buf, mb, ggid)
 
+        rm = pl.ds(pl.multiple_of(im * bm_mxu, bm_mxu), bm_mxu)
         blk_t_buf[pl.ds(0, 64), :] = top_v_buf[pl.ds(mb, 64), :]
         blk_t_buf[pl.ds(64, 64), :] = jnp.full((64, 128), -jnp.inf, dtype=jnp.float32)
         out_v = blk_t_buf[...].T
-        out_val_ref[pl.ds(im * bm_mxu, bm_mxu), :] = out_v[:bm_mxu, :]
+        out_val_ref[rm, :] = out_v[:bm_mxu, :]
 
         blk_i_buf[pl.ds(0, 64), :] = top_i_buf[pl.ds(mb, 64), :]
         blk_i_buf[pl.ds(64, 64), :] = jnp.full((64, 128), 0x7FFFFFFF, dtype=jnp.int32)
         out_i = blk_i_buf[...].T
-        out_id_ref[pl.ds(im * bm_mxu, bm_mxu), :] = out_i[:bm_mxu, :]
+        out_id_ref[rm, :] = out_i[:bm_mxu, :]
+        return jnp.int32(0)
+
+    if n_m == 1:
+        _cyc_merge_m(0)
+    else:
+        lax.fori_loop(0, n_m, _cyc_merge_m, jnp.int32(0))
 
     for op in ag_ops:
         op.wait_send()
@@ -1860,14 +1927,26 @@ def _distributed_topk_vmem_ag_kernel(
     neg_inf_8 = jnp.full((8, 128), -jnp.inf, dtype=jnp.float32)
     max_i32_8 = jnp.full((8, 128), 0x7FFFFFFF, dtype=jnp.int32)
 
-    for im in range(n_m):
-        mb = im * 64
+    if n_m == 1:
         for k in range(8):
-            sl = pl.ds(mb + k * 8, 8)
+            sl = pl.ds(k * 8, 8)
             top_v_buf[sl, :] = neg_inf_8
             top_i_buf[sl, :] = max_i32_8
-        arg_v_buf[pl.ds(im * 8, 8), :] = neg_inf_8
-        arg_i_buf[pl.ds(im * 8, 8), :] = max_i32_8
+        arg_v_buf[pl.ds(0, 8), :] = neg_inf_8
+        arg_i_buf[pl.ds(0, 8), :] = max_i32_8
+    else:
+        def _init_m(im, _):
+            mb = pl.multiple_of(im * 64, 64)
+            for k in range(8):
+                sl = pl.ds(mb + k * 8, 8)
+                top_v_buf[sl, :] = neg_inf_8
+                top_i_buf[sl, :] = max_i32_8
+            a_sl = pl.ds(pl.multiple_of(im * 8, 8), 8)
+            arg_v_buf[a_sl, :] = neg_inf_8
+            arg_i_buf[a_sl, :] = max_i32_8
+            return jnp.int32(0)
+
+        lax.fori_loop(0, n_m, _init_m, jnp.int32(0))
 
     def _process_tile(tile_idx, slot: int, has_next_prefetch: bool) -> None:
         _wait_l(slot)
@@ -2811,7 +2890,7 @@ def fp8_lm_head_distributed_topk_jax(
     fast_topk: bool = False,
 ):
     """Single-kernel fused FP8 LM head + exact global Top-K (``k==1`` or ``1 < k <= 64``)."""
-    if x.shape[0] <= 384:
+    if x.shape[0] <= 512:
         if k == 1:
             eff_argmax_tn = (
                 2048

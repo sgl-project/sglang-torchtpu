@@ -733,3 +733,52 @@ def test_w70_quest_k_summary_nsub_tpu7x_aot_and_dynamo():
         for n in captured[0].graph.nodes
         if n.op == "call_function"
     )
+
+
+def test_w27_quest_k_summary_pg_pre_gather_lc544_aot():
+    """Verify standalone quest_k_summary pre-gathers pg_indices on 256K LC (B=256/384/512 pps=544) without SMEM OOM."""
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, PartitionSpec as P
+
+    from sglang_tpu.muse_megakernel.decode.quest_k_summary_kernel import (
+        update_quest_k_summary_multi_layer_jax,
+    )
+
+    tpu_devs = topologies.get_topology_desc("tpu7x:2x2x2", platform="tpu").devices
+    mesh = Mesh(np.array(tpu_devs[:1]), ("x",))
+    s = lambda sh, dt: jax.ShapeDtypeStruct(sh, dt)
+    for t_tokens in (256, 384, 512):
+        pps = 544
+        abs_args = (
+            tuple(s((t_tokens, 1, 4, 128), jnp.float8_e4m3fn) for _ in range(16)),
+            (s((65536, 4, 256), jnp.float8_e4m3fn),),
+            s((t_tokens,), jnp.int32),
+            s((t_tokens * pps,), jnp.int32),
+            s((t_tokens + 1,), jnp.int32),
+            s((t_tokens + 1,), jnp.int32),
+            s((3,), jnp.int32),
+            s((16,), jnp.int32),
+        )
+        with mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7):
+            comp = jax.jit(
+                jax.shard_map(
+                    lambda kvs, ss, kl, p, q, ck, d, lofs: update_quest_k_summary_multi_layer_jax(
+                        kvs, ss, kl, p, q, ck, d, page_size=512, kv_pack_bd4=True, layer_page_offsets=lofs,
+                    ),
+                    mesh=mesh,
+                    in_specs=(tuple(P() for _ in range(16)), (P(),), P(), P(), P(), P(), P(), P()),
+                    out_specs=(P(),),
+                    check_vma=False,
+                ),
+                donate_argnums=(1,),
+            ).lower(*abs_args).compile()
+        hlo = comp.as_text()
+        assert "StepC_quest_k_summary_l16_root_sub4_bd4" in hlo
+        tpu_calls = [ln for ln in hlo.splitlines() if 'custom_call_target="tpu_custom_call"' in ln]
+        assert len(tpu_calls) == 1
+        assert f"s32[{4 * t_tokens + 21}]" in tpu_calls[0]
+        assert f"s32[{t_tokens * pps}" not in tpu_calls[0]
