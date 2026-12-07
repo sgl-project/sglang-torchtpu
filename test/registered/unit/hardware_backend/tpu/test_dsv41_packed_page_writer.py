@@ -10,7 +10,13 @@ os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
 from sglang.test.ci.ci_register import register_tpu_ci  # noqa: E402
 
-register_tpu_ci(est_time=60, suite="stage-a-test-tpu-unit", chips=1)
+# Nightly only: ~106 s in the single-chip phase, too slow for the 45-minute TPU
+# PR gate (execution budget) on this branch.
+register_tpu_ci(
+    est_time=120,
+    suite="nightly-tpu-4-v7",
+    nightly=True,
+)
 
 import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
