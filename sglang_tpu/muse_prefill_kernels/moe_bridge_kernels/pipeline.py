@@ -2521,6 +2521,7 @@ def fused_moe_full_bridge_and_ffn(
     ep_tp2_mode: bool = False,
     causal_chunk_stream: bool = False,
     causal_chunk_spec: str = "",
+    stream_bf16: bool = False,
     topk_prune_cfg: jax.Array | None = None,
     ag_fp4_scale: float = 0.0,
 ) -> tuple[jax.Array, ...]:
@@ -3097,6 +3098,16 @@ def fused_moe_full_bridge_and_ffn(
             resolve_static_fp8_lhs_scale,
         )
 
+        _stream_bf16_env = getattr(
+            envs, "SGLANG_TPU_MUSE_KERNEL_PREFILL_STREAM_BF16", None
+        )
+        eff_stream_bf16 = bool(
+            stream_bf16
+            or (_stream_bf16_env is not None and _stream_bf16_env.get())
+        )
+        stream_s_b2 = (
+            stream_s.astype(jnp.bfloat16) if eff_stream_bf16 else stream_s
+        )
         hidden_states_scale = None
         _pq_lhs_raw = int(
             envs.SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8.get() or 0
@@ -3302,7 +3313,7 @@ def fused_moe_full_bridge_and_ffn(
                     local_topk_weights,
                 ) = pallas_fused_b1_b2_wpool_quant(
                     attn_s,
-                    stream_s,
+                    stream_s_b2,
                     a_attn,
                     b_attn,
                     pffn_w,
@@ -3315,6 +3326,7 @@ def fused_moe_full_bridge_and_ffn(
                     fp8_wpool=fp8_wp,
                     half_idx=None,
                     topk=topk,
+                    stream_bf16=eff_stream_bf16,
                     emit_fp8_gmm=True,
                     static_fp8_scale=(
                         _static_fp8_lhs_scale if _use_static_fp8_lhs else 0.0
@@ -3388,10 +3400,10 @@ def fused_moe_full_bridge_and_ffn(
                 off = 0
                 for idx, ck in enumerate(_pipe_chunks):
                     if idx == 0:
-                        att_in, st_in = attn_s, stream_s
+                        att_in, st_in = attn_s, stream_s_b2
                     else:
                         att_in, st_in, smid, _ = jax.lax.optimization_barrier(
-                            (attn_s, stream_s, smid, prev_i8)
+                            (attn_s, stream_s_b2, smid, prev_i8)
                         )
                     fp8_c, sc_c, smid_out, tk_u8_c, tk_w_c = (
                         pallas_fused_b1_b2_wpool_quant(
@@ -3412,6 +3424,7 @@ def fused_moe_full_bridge_and_ffn(
                             full_stream_mid=(idx == 0),
                             stream_mid_prev=smid,
                             topk=topk,
+                            stream_bf16=eff_stream_bf16,
                             emit_fp8_gmm=True,
                             static_fp8_scale=(
                                 _static_fp8_lhs_scale if _use_static_fp8_lhs else 0.0
@@ -3544,7 +3557,7 @@ def fused_moe_full_bridge_and_ffn(
                         local_topk_weights,
                     ) = pallas_fused_b1_b2_wpool_quant(
                         attn_s,
-                        stream_s,
+                        stream_s_b2,
                         a_attn,
                         b_attn,
                         pffn_w,
@@ -3557,6 +3570,7 @@ def fused_moe_full_bridge_and_ffn(
                         fp8_wpool=(fused_b1_b2_mode in (2, 4)),
                         half_idx=None,
                         topk=topk,
+                        stream_bf16=eff_stream_bf16,
                         emit_fp8_gmm=True,
                         static_fp8_scale=(
                             _static_fp8_lhs_scale if _use_static_fp8_lhs else 0.0
@@ -3576,7 +3590,7 @@ def fused_moe_full_bridge_and_ffn(
                         local_topk_weights,
                     ) = pallas_fused_b1_b2_wpool_quant(
                         attn_s,
-                        stream_s,
+                        stream_s_b2,
                         a_attn,
                         b_attn,
                         pffn_w,
@@ -3589,6 +3603,7 @@ def fused_moe_full_bridge_and_ffn(
                         fp8_wpool=(fused_b1_b2_mode in (2, 4)),
                         half_idx=None,
                         topk=topk,
+                        stream_bf16=eff_stream_bf16,
                     )
                 i8_all, local_topk_ids_u8 = jax.lax.optimization_barrier(
                     (i8_all, local_topk_ids_u8)
@@ -3704,7 +3719,7 @@ def fused_moe_full_bridge_and_ffn(
                     fp8_0, sc_0, smid_0, tk_u8_0, tk_w_0 = (
                         pallas_fused_b1_b2_wpool_quant(
                             attn_s,
-                            stream_s,
+                            stream_s_b2,
                             a_attn,
                             b_attn,
                             pffn_w,
@@ -3719,6 +3734,7 @@ def fused_moe_full_bridge_and_ffn(
                             row_range=(0, c0_tok) if _use_row_range else None,
                             full_stream_mid=True,
                             topk=topk,
+                            stream_bf16=eff_stream_bf16,
                             emit_fp8_gmm=True,
                             static_fp8_scale=(
                                 _static_fp8_lhs_scale if _use_static_fp8_lhs else 0.0
@@ -3734,7 +3750,7 @@ def fused_moe_full_bridge_and_ffn(
                     sc_0 = None
                     i8_0, smid_0, tk_u8_0, tk_w_0 = pallas_fused_b1_b2_wpool_quant(
                         attn_s,
-                        stream_s,
+                        stream_s_b2,
                         a_attn,
                         b_attn,
                         pffn_w,
@@ -3748,13 +3764,14 @@ def fused_moe_full_bridge_and_ffn(
                         half_idx=0,
                         full_stream_mid=True,
                         topk=topk,
+                        stream_bf16=eff_stream_bf16,
                     )
                 i8_0, smid_0, tk_u8_0, tk_w_0 = jax.lax.optimization_barrier(
                     (i8_0, smid_0, tk_u8_0, tk_w_0)
                 )
                 ag_i8_0 = _moe_b2_all_gather_local(i8_0)
                 attn_s_1, stream_s_1, smid_0_1, _ = jax.lax.optimization_barrier(
-                    (attn_s, stream_s, smid_0, i8_0)
+                    (attn_s, stream_s_b2, smid_0, i8_0)
                 )
                 if _b2_direct_fp8_2half:
                     fp8_1, sc_1, stream_shard_mid, tk_u8_1, tk_w_1 = (
@@ -3775,6 +3792,7 @@ def fused_moe_full_bridge_and_ffn(
                             row_range=(c0_tok, t_local) if _use_row_range else None,
                             stream_mid_prev=smid_0_1,
                             topk=topk,
+                            stream_bf16=eff_stream_bf16,
                             emit_fp8_gmm=True,
                             static_fp8_scale=(
                                 _static_fp8_lhs_scale if _use_static_fp8_lhs else 0.0
@@ -3805,6 +3823,7 @@ def fused_moe_full_bridge_and_ffn(
                             half_idx=1,
                             stream_mid_prev=smid_0_1,
                             topk=topk,
+                            stream_bf16=eff_stream_bf16,
                         )
                     )
                 local_topk_ids_u8 = jnp.concatenate([tk_u8_0, tk_u8_1], axis=0)
@@ -4719,6 +4738,15 @@ def fused_moe_full_bridge_and_ffn(
                 next_in_gather_static_fp8
                 and (d_opt_val > 0 or (causal_chunk_stream and d_layout == "4slab"))
             )
+            uses_native_4slab_d = (d_layout == "4slab") and not (
+                d_coal or d_ik_ag or has_w4_wu
+            )
+            if eff_stream_bf16:
+                if uses_native_4slab_d:
+                    if jnp.dtype(stream_shard_mid.dtype) != jnp.bfloat16:
+                        stream_shard_mid = stream_shard_mid.astype(jnp.bfloat16)
+                elif jnp.dtype(stream_shard_mid.dtype) != jnp.float32:
+                    stream_shard_mid = stream_shard_mid.astype(jnp.float32)
             d_fn = (
                 functools.partial(
                     pallas_combine_unpool_residual_nextnorm_4slab,
@@ -4727,6 +4755,7 @@ def fused_moe_full_bridge_and_ffn(
                     emit_fp8_attn_in=d_emit_fp8_attn_in,
                     emit_static_fp8_attn_in=eff_emit_static_fp8,
                     scrub_mxu_nan=(t_local < 256),
+                    stream_bf16=eff_stream_bf16,
                 )
                 if d_layout == "4slab"
                 else functools.partial(
@@ -4850,6 +4879,8 @@ def fused_moe_full_bridge_and_ffn(
                     b_ffn,
                     next_in_w,
                 )
+            if eff_stream_bf16 and not uses_native_4slab_d:
+                new_stream = new_stream.astype(jnp.bfloat16)
 
         if next_in_gather_rows:
             return (

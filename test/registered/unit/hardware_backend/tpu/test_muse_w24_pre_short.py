@@ -4842,6 +4842,389 @@ class TestMuseW24PreShort(unittest.TestCase):
             jax.clear_caches()
             gc.collect()
 
+    def test_w34_at2_prefill_stream_bf16_e2e_wiring(self):
+        """Verify AT-2 (PREFILL_STREAM_BF16) E2E wiring: entry_exit, pipeline, eplb, integration."""
+        import contextlib
+        import gc
+        from unittest import mock
+
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental import topologies
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        import numpy as np
+        import torch
+
+        from sglang_tpu.envs import envs
+        from sglang_tpu.muse_prefill_kernels import eplb, integration
+        from sglang_tpu.muse_prefill_kernels.attn_kernels import entry_exit
+        from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import pipeline
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+        from sglang_tpu.pallas_jax_op import _jax_placeholders
+
+        self.assertFalse(envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STREAM_BF16.get())
+
+        cpu_devs = jax.devices("cpu")
+        ip = pltpu.InterpretParams(
+            dma_execution_mode="on_wait",
+            detect_races=True,
+            uninitialized_memory="nan",
+        )
+        try:
+            # 1. entry_exit.sp_entry_col_a2a stream_bf16=True Interpret parity + AOT
+            self.assertGreaterEqual(len(cpu_devs), 8)
+            mesh_cpu = Mesh(np.array(cpu_devs[:8]), ("model",))
+            rng = np.random.default_rng(3402)
+            emb_col = jnp.asarray(
+                (rng.standard_normal((1024, 8192)) * 0.25).astype(np.float32),
+                jnp.bfloat16,
+            )
+            ids_np = rng.integers(0, 1000, size=(512,), dtype=np.int32)
+            ids_np[0] = -1
+            ids_np[-1] = 1005
+            ids = jnp.asarray(ids_np)
+            for aa2a in (True, False):
+                for s0 in (True, False):
+                    out_sp = P("model", None) if s0 else P()
+                    with self.subTest(entry_interp_aa2a=aa2a, start_is_zero=s0):
+                        with pltpu.force_tpu_interpret_mode(ip):
+                            got = jax.jit(
+                                jax.shard_map(
+                                    lambda x, e, _a=aa2a, _s=s0: entry_exit.sp_entry_col_a2a(
+                                        x,
+                                        e,
+                                        org_vocab_size=1000,
+                                        start_is_zero=_s,
+                                        tp_axis="model",
+                                        async_a2a=_a,
+                                        stream_bf16=True,
+                                    ),
+                                    mesh=mesh_cpu,
+                                    in_specs=(P(), P(None, "model")),
+                                    out_specs=out_sp,
+                                    check_vma=False,
+                                )
+                            )(ids, emb_col)
+                            ref = jax.jit(
+                                jax.shard_map(
+                                    lambda x, e, _a=aa2a, _s=s0: entry_exit.sp_entry_col_a2a(
+                                        x,
+                                        e,
+                                        org_vocab_size=1000,
+                                        start_is_zero=_s,
+                                        tp_axis="model",
+                                        async_a2a=_a,
+                                        stream_bf16=False,
+                                    ),
+                                    mesh=mesh_cpu,
+                                    in_specs=(P(), P(None, "model")),
+                                    out_specs=out_sp,
+                                    check_vma=False,
+                                )
+                            )(ids, emb_col)
+                        expected_dt = jnp.bfloat16 if s0 else jnp.float32
+                        self.assertEqual(got.dtype, expected_dt)
+                        ref_cmp = ref.astype(jnp.bfloat16) if s0 else ref
+                        np.testing.assert_array_equal(
+                            np.asarray(got, np.float32),
+                            np.asarray(ref_cmp, np.float32),
+                        )
+
+            # 2. integration._build_entry_op + integration._ops + eplb.build_eplb_moe_op
+            for topo_name, tp_ws, pipe_str in (
+                ("tpu7x=2x2x1", 8, "1024:512,512"),
+                ("tpu7x=2x2x2", 16, "auto"),
+            ):
+                with self.subTest(integration_topo=topo_name):
+                    topo = topologies.get_topology_desc(
+                        platform="tpu", topology_name=topo_name
+                    )
+                    mesh = Mesh(np.array(topo.devices).reshape(tp_ws), ("model",))
+                    integration._ops.cache_clear()
+                    integration._build_entry_op.cache_clear()
+                    with contextlib.ExitStack() as stack:
+                        for ctx in (
+                            envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STREAM_BF16.override(True),
+                            envs.SGLANG_TPU_MUSE_KERNEL_ENTRY_ASYNC_A2A.override(True),
+                            envs.SGLANG_TPU_MUSE_KERNEL_FUSED_B1_B2.override(4),
+                            envs.SGLANG_TPU_MUSE_KERNEL_B1_B2_FAST.override(True),
+                            envs.SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM.override(True),
+                            envs.SGLANG_TPU_MUSE_KERNEL_ROUTER_HILO_PRE.override(True),
+                            envs.SGLANG_TPU_MUSE_KERNEL_ROUTER_BF16.override(True),
+                            envs.SGLANG_TPU_MUSE_KERNEL_B2_STATIC_FP8_WPOOL.override(4.0),
+                            envs.SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8.override(6),
+                            envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS.override(8.0),
+                            envs.SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS.override(pipe_str),
+                            envs.SGLANG_TPU_MUSE_KERNEL_GMM_LAYOUT_DEQUANT.override(True),
+                            envs.SGLANG_TPU_MUSE_KERNEL_D_T128_FAST.override(True),
+                            envs.SGLANG_TPU_MUSE_KERNEL_D_MXU_COMBINE.override(True),
+                            envs.SGLANG_TPU_MUSE_KERNEL_D_OPT.override(3),
+                            envs.SGLANG_TPU_MUSE_KERNEL_D_FP8_UNPOOL.override(4096),
+                            envs.SGLANG_TPU_MUSE_KERNEL_D_SALU_OVERLAP.override(True),
+                            envs.SGLANG_TPU_MUSE_KERNEL_D_T64_C16.override(True),
+                            envs.SGLANG_TPU_MUSE_KERNEL_D_PREPACK_VECS.override(True),
+                            envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS.override("6.0"),
+                            mock.patch(
+                                "sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh",
+                                return_value=mesh,
+                            ),
+                            mock.patch(
+                                "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                                return_value="TPU v7",
+                            ),
+                            mock.patch(
+                                "sglang_tpu.attention.pallas.util.get_tpu_version",
+                                return_value=7,
+                            ),
+                            tpu_info_for_cpu_export(),
+                        ):
+                            stack.enter_context(ctx)
+                        entry_op = integration._build_entry_op(
+                            130000,
+                            start_is_zero=True,
+                            async_a2a=True,
+                            stream_bf16=True,
+                        )
+                        self.assertIn("_sbf16", entry_op._init_fn.name)
+                        entry_jm = _jax_placeholders(
+                            (
+                                torch.empty((16384,), dtype=torch.int32),
+                                torch.empty((131072, 8192 // tp_ws), dtype=torch.bfloat16),
+                            ),
+                            mesh=entry_op._init_fn.mesh,
+                            partition_specs=entry_op._init_fn.input_partition_specs,
+                        )
+                        with jax._src.config.export_ignore_forward_compatibility(True):
+                            entry_exp = entry_op._init_fn.exported(*entry_jm)
+                        self.assertEqual(
+                            entry_exp.out_avals[0].dtype, jnp.bfloat16
+                        )
+
+                        ops_sbf = integration._ops(
+                            8 if tp_ws == 16 else 16,
+                            1,
+                            "v10_sp",
+                            "v16",
+                            True,
+                            1e-8,
+                            a1_rpa_layout=True,
+                            router_hilo_pre=True,
+                            gmm_layout_deq=True,
+                            fp8_layers=True,
+                            d_tok_tile=128,
+                            d_prepack_vecs=True,
+                            d_fp8_unpool=4096,
+                            b1_b2_fast=True,
+                            causal_chunk_stream=True,
+                            causal_chunk_spec="1",
+                            d_opt=3,
+                            d_mxu_combine=True,
+                            router_bf16=True,
+                            b2_static_fp8_wpool=4.0,
+                            stream_bf16=True,
+                        )
+                        eplb_op = eplb.build_eplb_moe_op(
+                            h_q_local=8 if tp_ws == 16 else 16,
+                            h_kv_local=1,
+                            fused_glue=True,
+                            eplb_mode="q_block",
+                            eplb_calib=False,
+                            router_hilo_pre=True,
+                            router_bf16=True,
+                            d_tok_tile=128,
+                            op_extra_tag="_rbf16_wps4",
+                            causal_chunk_stream=True,
+                            causal_chunk_spec="1",
+                            stream_bf16=True,
+                        )
+                        self.assertIn("_sbf16", ops_sbf.moe_fp8._init_fn.name)
+                        self.assertIn("_sbf16", eplb_op._init_fn.name)
+
+                        n_loc = 256 // tp_ws
+                        moe_t_args = (
+                            torch.empty((1024, 8192), dtype=torch.bfloat16),
+                            torch.empty((1024, 8192), dtype=torch.bfloat16),
+                            torch.empty((8192,), dtype=torch.float32),
+                            torch.empty((8192,), dtype=torch.float32),
+                            torch.empty((8192,), dtype=torch.float32),
+                            torch.empty((16384, 256), dtype=torch.bfloat16),
+                            torch.empty((256,), dtype=torch.float32),
+                            torch.empty((8192, 4096), dtype=torch.float8_e4m3fn),
+                            torch.empty((4096,), dtype=torch.float32),
+                            torch.empty((4096,), dtype=torch.bfloat16),
+                            torch.empty((n_loc, 4096, 8192), dtype=torch.float8_e4m3fn),
+                            torch.empty((n_loc, 4096, 4096), dtype=torch.float8_e4m3fn),
+                            torch.empty((n_loc, 8, 8192), dtype=torch.float32),
+                            torch.empty((n_loc, 8, 4096), dtype=torch.float32),
+                            torch.empty((4096,), dtype=torch.bfloat16),
+                            torch.empty((1,), dtype=torch.int32),
+                            torch.empty((4096, 8192), dtype=torch.float8_e4m3fn),
+                            torch.empty((8, 8192), dtype=torch.float32),
+                            torch.empty((8192,), dtype=torch.float32),
+                            torch.empty((8192,), dtype=torch.float32),
+                            torch.empty((8192,), dtype=torch.float32),
+                            torch.empty((8192,), dtype=torch.float32),
+                        )
+                        for fn_obj in (ops_sbf.moe_fp8._init_fn, eplb_op._init_fn):
+                            jm = _jax_placeholders(
+                                moe_t_args,
+                                mesh=fn_obj.mesh,
+                                partition_specs=fn_obj.input_partition_specs,
+                            )
+                            with jax._src.config.export_ignore_forward_compatibility(True):
+                                exp_m = fn_obj.exported(*jm)
+                            self.assertEqual(exp_m.out_avals[0].dtype, jnp.bfloat16)
+                            mlir_m = exp_m.mlir_module()
+                            self.assertIn("_sbf16", mlir_m)
+
+            # 3. pipeline.fused_moe_full_bridge_and_ffn fallback paths (1pass, 2half, next_in_gather, w4_wunpool)
+            topo8 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1")
+            mesh8 = Mesh(np.array(topo8.devices).reshape(8), ("model",))
+            sd = jax.ShapeDtypeStruct
+            sh_tok8 = NamedSharding(mesh8, P("model"))
+            sh_rep8 = NamedSharding(mesh8, P())
+            sh_exp8 = NamedSharding(mesh8, P("model"))
+            for p_lbl, t_loc_p, pipe_p, next_g_p, w4_wu_p in (
+                ("1pass_t256", 256, "", 0, 0),
+                ("2half_nextg", 1024, "", 256, 0),
+                ("w4_wunpool_cast", 1024, "1024:512,512", 0, 256),
+            ):
+                with self.subTest(pipe_case=p_lbl):
+                    wu_dt = jnp.float4_e2m1fn if w4_wu_p > 0 else jnp.float8_e4m3fn
+                    wu_sc_shape = (16, 8192) if w4_wu_p > 0 else (8, 8192)
+                    with contextlib.ExitStack() as stack:
+                        for ctx in (
+                            envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STREAM_BF16.override(True),
+                            envs.SGLANG_TPU_MUSE_KERNEL_FUSED_B1_B2.override(4),
+                            envs.SGLANG_TPU_MUSE_KERNEL_B1_B2_FAST.override(True),
+                            envs.SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM.override(True),
+                            envs.SGLANG_TPU_MUSE_KERNEL_ROUTER_HILO_PRE.override(True),
+                            envs.SGLANG_TPU_MUSE_KERNEL_ROUTER_BF16.override(True),
+                            envs.SGLANG_TPU_MUSE_KERNEL_B2_STATIC_FP8_WPOOL.override(4.0),
+                            envs.SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8.override(6),
+                            envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS.override(8.0),
+                            envs.SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS.override(pipe_p),
+                            envs.SGLANG_TPU_MUSE_KERNEL_GMM_LAYOUT_DEQUANT.override(True),
+                            envs.SGLANG_TPU_MUSE_KERNEL_D_T128_FAST.override(True),
+                            envs.SGLANG_TPU_MUSE_KERNEL_D_MXU_COMBINE.override(True),
+                            envs.SGLANG_TPU_MUSE_KERNEL_D_OPT.override(3),
+                            envs.SGLANG_TPU_MUSE_KERNEL_D_FP8_UNPOOL.override(4096),
+                            envs.SGLANG_TPU_MUSE_KERNEL_D_SALU_OVERLAP.override(True),
+                            envs.SGLANG_TPU_MUSE_KERNEL_D_T64_C16.override(True),
+                            envs.SGLANG_TPU_MUSE_KERNEL_D_PREPACK_VECS.override(True),
+                            envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS.override("6.0"),
+                            envs.SGLANG_TPU_MUSE_KERNEL_W4_WUNPOOL.override(w4_wu_p),
+                            mock.patch(
+                                "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                                return_value="TPU v7",
+                            ),
+                            mock.patch(
+                                "sglang_tpu.attention.pallas.util.get_tpu_version",
+                                return_value=7,
+                            ),
+                            tpu_info_for_cpu_export(),
+                        ):
+                            stack.enter_context(ctx)
+                        def _call_pipe(
+                            *xs,
+                            _m=mesh8,
+                            _ng=next_g_p,
+                        ):
+                            return pipeline.fused_moe_full_bridge_and_ffn(
+                                *xs,
+                                mesh=_m,
+                                router_mode="bf16_pre",
+                                b2_layout="nstream",
+                                b2_two_half=True,
+                                b2_deq0_first=True,
+                                hoist_routing=True,
+                                d_layout="4slab",
+                                d_tok_tile=128,
+                                in_shard_map=True,
+                                b2_deq0_new_buffer=True,
+                                next_in_gather_rows=_ng,
+                                next_in_gather_static_fp8=True,
+                                stream_bf16=True,
+                            )
+
+                        traced_p = jax.jit(
+                            jax.shard_map(
+                                _call_pipe,
+                                mesh=mesh8,
+                                in_specs=(
+                                    P("model"),
+                                    P("model"),
+                                    P(),
+                                    P(),
+                                    P(),
+                                    P(),
+                                    P(),
+                                    P(),
+                                    P(),
+                                    P(),
+                                    P("model"),
+                                    P("model"),
+                                    P("model"),
+                                    P("model"),
+                                    P(),
+                                    P("model"),
+                                    P(),
+                                    P(),
+                                    P(),
+                                    P(),
+                                    P(),
+                                    P(),
+                                ),
+                                out_specs=(
+                                    (P("model"), P("model"), P("model"), P("model"), P())
+                                    if next_g_p > 0
+                                    else (P("model"), P("model"), P("model"), P("model"))
+                                ),
+                                check_vma=False,
+                            )
+                        ).trace(
+                            sd((8 * t_loc_p, 8192), jnp.bfloat16, sharding=sh_tok8),
+                            sd((8 * t_loc_p, 8192), jnp.bfloat16, sharding=sh_tok8),
+                            sd((8192,), jnp.float32, sharding=sh_rep8),
+                            sd((8192,), jnp.float32, sharding=sh_rep8),
+                            sd((8192,), jnp.float32, sharding=sh_rep8),
+                            sd((16384, 256), jnp.bfloat16, sharding=sh_rep8),
+                            sd((256,), jnp.float32, sharding=sh_rep8),
+                            sd((8192, 4096), jnp.float8_e4m3fn, sharding=sh_rep8),
+                            sd((4096,), jnp.float32, sharding=sh_rep8),
+                            sd((4096,), jnp.bfloat16, sharding=sh_rep8),
+                            sd((256, 4096, 8192), jnp.float8_e4m3fn, sharding=sh_exp8),
+                            sd((256, 4096, 4096), jnp.float8_e4m3fn, sharding=sh_exp8),
+                            sd((256, 8, 8192), jnp.float32, sharding=sh_exp8),
+                            sd((256, 8, 4096), jnp.float32, sharding=sh_exp8),
+                            sd((4096,), jnp.bfloat16, sharding=sh_rep8),
+                            sd((8,), jnp.int32, sharding=sh_exp8),
+                            sd((4096, 8192), wu_dt, sharding=sh_rep8),
+                            sd(wu_sc_shape, jnp.float32, sharding=sh_rep8),
+                            sd((8192,), jnp.float32, sharding=sh_rep8),
+                            sd((8192,), jnp.float32, sharding=sh_rep8),
+                            sd((8192,), jnp.float32, sharding=sh_rep8),
+                            sd((8192,), jnp.float32, sharding=sh_rep8),
+                        )
+                        self.assertEqual(traced_p.out_info[0].dtype, jnp.bfloat16)
+                        hlo_p = traced_p.lower(lowering_platforms=("tpu",)).as_text("stablehlo")
+                        if w4_wu_p == 0:
+                            self.assertIn("_sbf16", hlo_p)
+                        else:
+                            self.assertIn("pallas_d_rad_4slab", hlo_p)
+
+            # 4. torch.where zero-fill preserves bfloat16 dtype (exit/l61_prune)
+            st_bf16 = torch.ones((4, 8), dtype=torch.bfloat16)
+            mask = torch.tensor([True, False, True, False]).unsqueeze(1)
+            masked = torch.where(mask, st_bf16, st_bf16.new_zeros(()))
+            self.assertEqual(masked.dtype, torch.bfloat16)
+        finally:
+            integration._ops.cache_clear()
+            integration._build_entry_op.cache_clear()
+            jax.clear_caches()
+            gc.collect()
+
 
 if __name__ == "__main__":
     unittest.main()
