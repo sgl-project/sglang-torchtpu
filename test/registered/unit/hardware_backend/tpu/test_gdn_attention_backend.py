@@ -305,6 +305,45 @@ class TestGDNVerifyMetadata(CustomTestCase):
         self.assertIs(steps, steps_to_track)
 
 
+class TestGDNTracedForwardMetadata(CustomTestCase):
+    """direct_compile installs graph inputs for the eager metadata. A forward that
+    reads its state slots through forward_state_slots must see those inputs;
+    an eager slot tensor enters the trace as an unprovided argument."""
+
+    _backend = TestGDNVerifyMetadata._backend
+    _batch = TestGDNVerifyMetadata._batch
+
+    def test_state_slots_are_the_graph_inputs_while_tracing(self):
+        backend = self._backend(torch.zeros(3, dtype=torch.int32))
+        backend.init_forward_metadata(self._batch(ForwardMode.EXTEND))
+        eager = backend.traced_metadata()
+        traced = eager._replace(
+            state_indices=torch.tensor([5, 6, 7], dtype=torch.int32),
+            query_start_loc=torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+        )
+        with backend.bind_traced_metadata(traced):
+            self.assertEqual(
+                backend.forward_state_slots(2, None).working.tolist(), [5, 6]
+            )
+            self.assertIs(
+                backend.forward_metadata.query_start_loc, traced.query_start_loc
+            )
+        self.assertIs(backend.forward_metadata.mamba_cache_indices, eager.state_indices)
+
+    def test_verify_keeps_the_host_track_slots(self):
+        backend = self._backend(torch.zeros(3, dtype=torch.int32))
+        batch = self._batch(ForwardMode.TARGET_VERIFY)
+        host_track = torch.tensor([3, 4])
+        batch.mamba_track_indices = torch.tensor([3, 4, 0])
+        batch._tpu_mamba_tracking_cpu = {"mamba_track_indices": host_track}
+        backend.init_forward_metadata(batch)
+        traced = backend.traced_metadata()._replace(
+            state_indices=torch.tensor([5, 6, 7], dtype=torch.int32)
+        )
+        with backend.bind_traced_metadata(traced):
+            self.assertIs(backend.forward_metadata.mamba_track_indices, host_track)
+
+
 class TestGDNTrackEndForDecodeRowsRunAsExtend(CustomTestCase):
     """Under attention DP every rank pads to MAX_LEN, so when a peer rank
     prefills, this rank's decode batch runs as 1-token extends

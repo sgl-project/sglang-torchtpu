@@ -29,6 +29,7 @@ Sibling to :mod:`sglang_tpu.attention_pallas_rpa_v3`
 # jax.Array``); under PEP 563 those would be plain strings and validation would
 # reject them.
 
+import dataclasses
 import logging
 import weakref
 from collections.abc import Iterator
@@ -784,11 +785,32 @@ class TpuGDNAttnBackend(MambaAttnBackendBase):
     def bind_traced_metadata(self, metadata: GdnTracedMetadata) -> Iterator[None]:
         """Install graph inputs in place of the eager metadata while tracing."""
         previous = self.traced_metadata()
+        previous_forward_metadata = self.forward_metadata
         self._set_traced_metadata(metadata)
+        self.forward_metadata = self._traced_forward_metadata(previous, metadata)
         try:
             yield
         finally:
             self._set_traced_metadata(previous)
+            self.forward_metadata = previous_forward_metadata
+
+    def _traced_forward_metadata(
+        self, eager: GdnTracedMetadata, traced: GdnTracedMetadata
+    ) -> Optional[ForwardMetadata]:
+        """forward_metadata with the graph inputs for the eager tensors it shares;
+        forward_state_slots and state_tracking_indices read it in the forward."""
+        if self.forward_metadata is None:
+            return None
+        track = self.forward_metadata.mamba_track_indices
+        return dataclasses.replace(
+            self.forward_metadata,
+            query_start_loc=traced.query_start_loc,
+            mamba_cache_indices=traced.state_indices,
+            # A verify's host-derived track slots are no graph input; keep them.
+            mamba_track_indices=(
+                traced.track_indices if track is eager.track_indices else track
+            ),
+        )
 
     def _set_traced_metadata(self, metadata: GdnTracedMetadata) -> None:
         self._distribution = metadata.distribution
