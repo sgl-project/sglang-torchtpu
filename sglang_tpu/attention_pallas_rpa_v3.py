@@ -949,6 +949,9 @@ def _invoke_v3_kernel(
         topk_quest_env = getattr(
             envs, "SGLANG_TPU_RPA_V3_PREFILL_TOPK_QUEST", None
         )
+        topk_quest_intra_env = getattr(
+            envs, "SGLANG_TPU_RPA_V3_PREFILL_TOPK_QUEST_INTRA", None
+        )
         if (
             topk_slices > 0
             and is_lc_full
@@ -986,6 +989,10 @@ def _invoke_v3_kernel(
                 extra["_prefill_topk_global_k"] = topk_global_k_val
             if topk_quest_env is not None and topk_quest_env.get():
                 extra["_prefill_topk_quest"] = True
+                if topk_quest_intra_env is not None:
+                    extra["_prefill_topk_quest_intra"] = bool(
+                        topk_quest_intra_env.get()
+                    )
             if "kpool8" in eff_lc_toks:
                 topk_kpool = 8
             elif "kpool4" in eff_lc_toks:

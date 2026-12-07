@@ -192,12 +192,22 @@ def _dot_fp8_scaled_to_ref(
 
     x_is_packed_3d = len(x_ref.shape) == 3 and x_ref.dtype == jnp.int32
     # Saturate TPU7x's 256x256 MXU with 0 scf.for trips for B>=256 (rows>=256, %256==0,
-    # non-w8a8, 2D); widen rows==128 to bm=128 only for wide projections (n_cols>=2048, e.g. W_o)
-    # where halving x_ref VMEM re-reads outweighs 32-VREG pressure; narrow/smaller/3D keep bm<=64.
+    # non-w8a8, 2D); widen to bm=128 for wide 2D W_o (rows==128, n_cols>=2048) and 3D packed
+    # int32 FP8 (rows>=256, %128==0, n_cols<=1280); other narrow/smaller/3D shapes keep bm<=64.
     bm_cap = (
         256
         if (rows >= 256 and rows % 256 == 0 and w8a8_scale_ref is None and not x_is_packed_3d)
-        else (128 if (rows == 128 and n_cols >= 2048 and w8a8_scale_ref is None and not x_is_packed_3d) else 64)
+        else (
+            128
+            if (
+                w8a8_scale_ref is None
+                and (
+                    (rows == 128 and n_cols >= 2048 and not x_is_packed_3d)
+                    or (x_is_packed_3d and rows >= 256 and rows % 128 == 0 and n_cols <= 1280)
+                )
+            )
+            else 64
+        )
     )
     bm = _pick_strip(rows, bm_cap)
     # Use tn=1024 (bm<=16) / tn=512 (bm==32) so B<=32 LC decodes cut x_ref VMEM re-reads 2-4x
@@ -221,7 +231,7 @@ def _dot_fp8_scaled_to_ref(
         def _dot_tile(cn, tn: int):
             if x_is_packed_3d:
                 n_t = x_ref.shape[1]
-                kt = 2 if (n_t % 2 == 0) else 1
+                kt = 4 if (n_t % 4 == 0) else (2 if (n_t % 2 == 0) else 1)
                 k_step = kt * 512
                 acc = jnp.zeros((bm, tn), dtype=jnp.float32)
                 for t0 in range(0, n_t, kt):

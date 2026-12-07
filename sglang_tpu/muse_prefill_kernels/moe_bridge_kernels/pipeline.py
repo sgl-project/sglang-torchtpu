@@ -1015,6 +1015,7 @@ def reference_moe_bridge_and_ffn(
             expert_tp=False,
             fp4_w4a16=False,
             block_scatter=True,
+            smem_window_strag_pruned=False,
         )
 
         # 6. Option 3A wunpool + post_feedforward_layernorm (scale_input=True) + residual + next norm
@@ -1796,7 +1797,11 @@ def _resolve_b2_pipe_chunks(
         if t_local == 4096 and clean_l == "auto":
             return (512, 1536, 1536, 512)
         if t_local == 8192 and clean_l == "auto":
-            return (512, 3584, 3584, 512)
+            return (
+                (1024, 2048, 2048, 2048, 1024)
+                if ep_size <= 8
+                else (512, 1536, 3072, 2560, 512)
+            )
         if t_local >= 2560 and t_local % 512 == 0:
             rem = t_local - 1024
             mid = (1024,) * (rem // 1024) + ((512,) if (rem % 1024) else ())
@@ -3203,7 +3208,7 @@ def fused_moe_full_bridge_and_ffn(
                         or (
                             ep_size == 16
                             and (
-                                _pipe_chunks_spec == "auto"
+                                (_pipe_chunks_spec == "auto" and t_local <= 4096)
                                 or (
                                     not _pipe_chunks_spec
                                     and envs.SGLANG_TPU_MUSE_KERNEL_XOR1_AG_MOE.get()
@@ -4437,7 +4442,7 @@ def fused_moe_full_bridge_and_ffn(
                     fused_rs_smem_rows(_size_m_p, ep_size, False)
                     if (
                         precomputed_routing is not None
-                        and _size_m_p >= 524_289
+                        and _size_m_p >= 524_288
                         and t_local >= 256
                         and t_local % 256 == 0
                     )
@@ -4512,6 +4517,21 @@ def fused_moe_full_bridge_and_ffn(
                             inv_k = _compute_local_inv_perm(
                                 lids_k, ep_size * _eff_n_loc_p + (1 if _has_sentinel else 0)
                             )
+                            l_k_active = lids_k < (ep_size * _eff_n_loc_p)
+                            safe_k = min(1024, c_sub * topk)
+                            if _has_sentinel:
+                                safe_mask_k = (
+                                    jax.lax.shift_left(
+                                        jnp.int32(1),
+                                        jnp.int32(31) - jax.lax.clz(jnp.int32(safe_k)),
+                                    )
+                                    - jnp.int32(1)
+                                )
+                                pad_spread_k = (
+                                    jnp.arange(c_sub * topk, dtype=jnp.int32)
+                                    & safe_mask_k
+                                ).reshape(c_sub, topk)
+                                inv_k = jnp.where(l_k_active, inv_k, pad_spread_k)
                             raw_k = moe_gmm_local_rs_nodedup(
                                 hs_k,
                                 w1_l,
@@ -4545,11 +4565,8 @@ def fused_moe_full_bridge_and_ffn(
                                 static_fp8_lhs_scale=_eff_static_lhs,
                                 smem_window_strag_pruned=_smem_strag_pruned,
                             )
-                            act_k = jnp.sum(
-                                (lids_k < (ep_size * _eff_n_loc_p)).astype(jnp.int32)
-                            )
-                            safe_k = min(1024, raw_k.shape[0])
-                            if (not uses_4slab_scrub) or _has_topk_prune:
+                            act_k = jnp.sum(l_k_active.astype(jnp.int32))
+                            if (not uses_4slab_scrub) or _has_topk_prune or _has_sentinel:
                                 raw_k = jax.lax.cond(
                                     act_k < safe_k,
                                     lambda b: b.at[:safe_k].set(

@@ -350,6 +350,7 @@ def _resolve_quest_rpad_plan(
     extra_smem_words: int = 0,
     kv_pack_dense2: bool = False,
     kv_pack_bd4: bool = False,
+    pg_in_hbm: bool = False,
 ) -> dict:
     """Validate optional Quest ``k_summary`` and resolve SMEM offset + VMEM shapes."""
     from jax.experimental.pallas import tpu as pltpu
@@ -385,13 +386,14 @@ def _resolve_quest_rpad_plan(
     if has_quest:
         base_q_smem = quest_top_k if sh_grp > 0 else max_num_seqs * quest_top_k
         q_smem_words = base_q_smem * q_smem_mult
+        pg_smem_words = 0 if pg_in_hbm else max_num_seqs * pages_per_seq
         if (
-            max_num_seqs * pages_per_seq + extra_smem_words + smem_words + q_smem_words
+            pg_smem_words + extra_smem_words + smem_words + q_smem_words
         ) * 4 > 960 * 1024:
             if (
                 use_quest_sub
                 and (
-                    max_num_seqs * pages_per_seq
+                    pg_smem_words
                     + extra_smem_words
                     + smem_words
                     + base_q_smem
@@ -439,6 +441,30 @@ def _resolve_quest_rpad_plan(
         smem_words=smem_words,
         quest_vmem_shapes=quest_vmem_shapes,
     )
+
+
+def resolve_step_c_pg_hbm_stride(
+    plan: dict,
+    *,
+    max_num_seqs: int,
+    pages_per_seq: int,
+    interpret: bool = False,
+) -> int:
+    """Return 128-aligned SMEM group staging stride when large ``ring4k`` ``page_indices`` moves to HBM."""
+    from sglang_tpu.attention.pallas.rpa_v3_decode_fast import align_to
+
+    cfg = plan["cfg"]
+    if (
+        interpret
+        or cfg.shared_group_size > 0
+        or cfg.loop_kind != "ring4k"
+        or cfg.ring_group_size <= 1
+        or max_num_seqs * pages_per_seq <= 75_000
+    ):
+        return 0
+    span_seqs = max(8 if plan.get("has_quest", False) else 4, cfg.ring_group_size)
+    stride = align_to(span_seqs * pages_per_seq + 256, 128)
+    return stride if (max_num_seqs * pages_per_seq >= stride) else 0
 
 
 def _alias_w_post_buf(w1_buf, *, w_mode: str):
@@ -809,6 +835,9 @@ def _run_rpad_vmem_maybe_short(
     quest_words_vmem_ref=None,
     quest_dma_sem=None,
     quest_smem_base: int = 0,
+    pg_hbm_buf=None,
+    pg_hbm_meta=None,
+    pg_hbm_sem=None,
 ) -> None:
     """Execute VMEM RPAd core, dispatching in-kernel to ``short_cfg`` when active KV fits."""
     from jax.experimental import pallas as pl
@@ -830,6 +859,11 @@ def _run_rpad_vmem_maybe_short(
             and quest_words_vmem_ref is not None
             and quest_dma_sem is not None
         )
+        else {}
+    )
+    pg_hbm_kw = (
+        dict(pg_hbm_buf=pg_hbm_buf, pg_hbm_meta=pg_hbm_meta, pg_hbm_sem=pg_hbm_sem)
+        if pg_hbm_buf is not None
         else {}
     )
     common_kw = dict(
@@ -873,6 +907,7 @@ def _run_rpad_vmem_maybe_short(
             prestarted_bkv_state=prestarted_bkv_state,
             use_grp_vec=use_grp_vec,
             **quest_kw,
+            **pg_hbm_kw,
         )
         return
 
@@ -909,6 +944,7 @@ def _run_rpad_vmem_maybe_short(
             prestarted_bkv_state=prestarted_bkv_state,
             use_grp_vec=use_grp_vec,
             **quest_kw,
+            **pg_hbm_kw,
         )
 
 
@@ -4069,6 +4105,7 @@ def resolve_step_c_rpa_plan(
     world_size: int | None = None,
     k2_fused: bool = False,
     allow_b128_swa_g16: bool = False,
+    pg_in_hbm: bool = False,
 ):
     """Resolve Step (c) RPAd config, ``one_block_per_seq``, ``bkv_slot_pages``, and ``use_grp_vec``."""
     from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
@@ -4280,7 +4317,14 @@ def resolve_step_c_rpa_plan(
         )
         use_bd4_sh64_fp8_sub0 = (
             bool(cfg_rpa.shared_fp8_qkpv)
+            and (eff_b < 256 or k2_fused)
             and not (raw_toks & {"shsub1k", "shsub2k", "shsub512"})
+        )
+        use_bd4_sh64_fp8_sub2k = (
+            bool(cfg_rpa.shared_fp8_qkpv)
+            and eff_b >= 256
+            and (not k2_fused)
+            and not (raw_toks & {"shsub1k", "shsub512", "noshsub"})
         )
         eff_sub = (
             1024
@@ -4288,7 +4332,11 @@ def resolve_step_c_rpa_plan(
             else (
                 0
                 if use_bd4_sh64_fp8_sub0
-                else (min(cfg_rpa.sh_sub_chunk, 2048) if cfg_rpa.sh_sub_chunk > 0 else 0)
+                else (
+                    2048
+                    if use_bd4_sh64_fp8_sub2k
+                    else (min(cfg_rpa.sh_sub_chunk, 2048) if cfg_rpa.sh_sub_chunk > 0 else 0)
+                )
             )
         )
         if cfg_rpa.chunk_sz >= 16384 or eff_sub != cfg_rpa.sh_sub_chunk:
@@ -4312,6 +4360,7 @@ def resolve_step_c_rpa_plan(
         and 2 * cfg_rpa.max_ring_pages * phys_page_rows <= max_bkv_rows
     ):
         cfg_rpa = dataclasses.replace(cfg_rpa, num_slots=2)
+    pg_smem_words = 0 if pg_in_hbm else eff_seqs * pages_per_seq
     if (
         (not shared_bad)
         and sliding_window is None
@@ -4330,7 +4379,7 @@ def resolve_step_c_rpa_plan(
             c_ring_pgs = max(1, c_chunk // page_size)
             c_blks_4k = (max(pages_per_seq, 1) + c_ring_pgs - 1) // c_ring_pgs
             c_smem_bytes = (
-                eff_seqs * pages_per_seq + 2 + c_slots + 4 * eff_seqs * c_blks_4k
+                pg_smem_words + 2 + c_slots + 4 * eff_seqs * c_blks_4k
             ) * 4
             if (
                 c_slots * c_ring_pgs * phys_page_rows <= max_bkv_rows
@@ -4354,7 +4403,7 @@ def resolve_step_c_rpa_plan(
             cfg_rpa.max_ring_pages, 1
         )
         ring_smem_over = (
-            eff_seqs * pages_per_seq + 2 + cfg_rpa.num_slots + 4 * eff_seqs * blks_4k
+            pg_smem_words + 2 + cfg_rpa.num_slots + 4 * eff_seqs * blks_4k
         ) * 4 > 960 * 1024
     if (
         shared_bad
@@ -4706,10 +4755,22 @@ def resolve_step_c_rpa_plan(
         #   B=128 (-4.16%..-5.78%), and B=256 (-4.87%..-6.22%), while 8K/1K (pps<64) keeps c8k/c4k.
         # - BD4 B>=64 8K/1K (pps>=16): c8k s=3 g=4 (12 MiB) beats c4k by -8.1/-15.7/-31.2 us.
         # - D2 B=256 (pps>=16): c8k s=3 g=4 (24 MiB, 3-scope split) beats c4k g=2 by -86.94 us (-9.75%).
+        # - Wave-71 (w71): BD4 LC 64K/128K B>=256 (64<=pps<=272) & K=2 B=64 Quest promote
+        #   c8k s=3 g=4 (12 MiB: -19.9%/-18.6% at 64K/128K, -4.64% on K=2 B=64 256K), while
+        #   B>=256 pps>272 keeps 0-ULP c16k s=2 g=4 unless explicitly opted into c8k.
+        prefer_bd4_lc_c8k = (
+            (
+                eff_b >= 256
+                and pages_per_seq <= 272
+                and not (raw_toks & {"c16384", "c16k"})
+            )
+            or (k2_fused and getattr(cfg_rpa, "quest_top_k", 0) > 0 and eff_b == 64)
+        )
         bd4_lc_c16k = (
             kv_pack_bd4
             and eff_b >= 8
             and pages_per_seq >= 64
+            and (not prefer_bd4_lc_c8k)
             and not (raw_toks & {"c4096", "c4k", "c8192", "c8k", "ring4k", "ring8k", "s3", "s4"})
         )
         # Wave-30 (w46): BD4 8K/1K (16 <= pps < 64, B>=64) promotes c8k s=3 -> s=4 g=4 (16 MiB
@@ -4744,9 +4805,13 @@ def resolve_step_c_rpa_plan(
                 else _STEP_C_LARGE_B_RING_GRP_MAX_BKV_ROWS
             )
         elif kv_pack_dense2 and bool(allow_large_b) and eff_b >= 256:
-            # Wave-26 (w42): B>=256 D2 runs 3-scope split_b2_rpad (>10 MiB), unlocking c8k s=3 g=4
-            # (96*512 = 24 MiB bkv: -86.94 us/pair -9.75% = -1.30 ms/step vs s4 g2 c4k).
-            rg_limit = 96 * 512
+            # Wave-26/71 (w42/w71): B=256 (and K=2 B=384 split) D2 runs c8k s=3 g=4 (24 MiB),
+            # whereas K=60 B>=384 VMEM-OOMs (65.19M > 63.94M) with c8k and fits c4k s=3 g=4 (12 MiB).
+            rg_limit = (
+                (96 * 512)
+                if (eff_b == 256 or k2_fused)
+                else _STEP_C_LARGE_B_RING_GRP_MAX_BKV_ROWS
+            )
         elif kv_pack_dense2 and bool(allow_large_b) and eff_b == 128:
             # Wave-26/37 (w42/w53): B=128 D2 8K/1K (pps<64) & K=1 fit unsplit s=3 g=4 c4k (12 MiB);
             # TP=8 K=2 LC (pps>=64) uses defer_b2_weights to unlock c8k s=2 g=4 (64*512 = 16 MiB:
@@ -4767,6 +4832,7 @@ def resolve_step_c_rpa_plan(
         ring_cands = []
         d2_b256_c8k = (
             kv_pack_dense2
+            and (eff_b == 256 or k2_fused)
             and eff_b >= 256
             and bool(allow_large_b)
             and pages_per_seq >= 16
@@ -4821,7 +4887,10 @@ def resolve_step_c_rpa_plan(
                 slot_grp_pairs = ((4, 4), (3, 4), (cfg_rpa.num_slots, 2), (2, 4))
             elif bd4_8k_s4 and c_chunk == 8192:
                 slot_grp_pairs = ((4, 4), (3, 4), (cfg_rpa.num_slots, 2), (2, 4))
-            elif kv_pack_bd4 and eff_b >= 64 and cfg_rpa.num_slots >= 3:
+            elif kv_pack_bd4 and eff_b >= 64 and (
+                cfg_rpa.num_slots >= 3
+                or (prefer_bd4_lc_c8k and c_chunk == 8192 and "s2" not in raw_toks)
+            ):
                 slot_grp_pairs = ((3, 4), (cfg_rpa.num_slots, 4), (cfg_rpa.num_slots, 2), (2, 4))
             elif d2_b128_lc_c8k and c_chunk >= 8192:
                 slot_grp_pairs = ((2, 4), (3, 2))
@@ -4849,7 +4918,11 @@ def resolve_step_c_rpa_plan(
                     (bd4_8k_s4 and cand_chunk == 8192)
                     or (bd4_b16_short_c4k and cand_chunk == 4096)
                 )
-                else cfg_rpa.num_slots
+                else (
+                    3
+                    if (prefer_bd4_lc_c8k and cand_chunk == 8192 and "s2" not in raw_toks)
+                    else cfg_rpa.num_slots
+                )
             )
             if (
                 cand_slots > max_r_slots

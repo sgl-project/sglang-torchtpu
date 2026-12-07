@@ -1712,6 +1712,27 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             decode_req.kv_receiver, decode_req.req.build_rebootstrap_payload()
         )
 
+    def _transfer_queue_headroom(self) -> Optional[int]:
+        """Remaining TPU DecodeTransferQueue admission headroom, or None if uncapped."""
+        if not _is_tpu:
+            return None
+        cap = envs.SGLANG_TPU_DISAGG_DECODE_MAX_TRANSFER_REQUESTS.get()
+        if cap <= 0:
+            return None
+        disagg = get_disagg()
+        if (
+            getattr(self, "pp_size", 1) != 1
+            or getattr(self.scheduler, "enable_hisparse", False)
+            or getattr(disagg, "disaggregation_decode_host_receive_threshold", 1) != 1
+            or getattr(disagg, "disaggregation_decode_allocation_policy", "early")
+            != "early"
+        ):
+            return None
+        transfer_queue = getattr(self, "transfer_queue", None)
+        if transfer_queue is None:
+            return None
+        return max(0, cap - len(transfer_queue.queue))
+
     def can_preallocate_unheld(
         self,
         post_req_avail: int,
@@ -1734,6 +1755,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         meta_avail = self.req_to_metadata_buffer_idx_allocator.available_size()
         if meta_avail <= 0:
             return False
+        transfer_avail = self._transfer_queue_headroom()
+        if transfer_avail is not None and transfer_avail <= 0:
+            return False
         decode_radix_enabled = disagg.disaggregation_decode_enable_radix_cache
         unheld_f, held_f = full_budget
         unheld_s, held_s = swa_budget
@@ -1746,6 +1770,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         ps = self.token_to_kv_pool_allocator.page_size
         uses_swa = self._uses_swa_tail_prealloc()
         max_admit = min(post_req_avail, meta_avail)
+        if transfer_avail is not None:
+            max_admit = min(max_admit, transfer_avail)
         safe_any = False
         for decode_req in self.queue.items():
             if (
@@ -2059,12 +2085,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         disagg = get_disagg()
         host_recv_threshold = disagg.disaggregation_decode_host_receive_threshold
+        transfer_avail = self._transfer_queue_headroom()
         can_admit_slot = (
             self.req_to_metadata_buffer_idx_allocator.available_size() > 0
             and (
                 self.req_to_token_pool.available_size() > 0
                 or host_recv_threshold < 1
             )
+            and (transfer_avail is None or transfer_avail > 0)
         )
         has_ready = any(
             decode_req.waiting_for_input
@@ -2197,6 +2225,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 continue
 
             if self.req_to_metadata_buffer_idx_allocator.available_size() <= 0:
+                break
+
+            if transfer_avail is not None and len(preallocated_reqs) >= transfer_avail:
                 break
 
             if self.scheduler.enable_lora and not self.scheduler.can_schedule_lora_req(

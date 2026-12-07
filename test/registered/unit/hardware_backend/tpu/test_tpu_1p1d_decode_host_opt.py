@@ -7591,5 +7591,229 @@ class TestTpu1P1DWave36HostOpt(CustomTestCase):
         self.assertEqual(mock_ar.call_args.kwargs["op"], dist.ReduceOp.MIN)
 
 
+class TestTpu1P1DWave51TransferQueueCap(CustomTestCase):
+    def _make_queue(self, *, inflight=0, pending_count=0, pp_size=1, hisparse=False):
+        from sglang.srt.disaggregation.decode import DecodePreallocQueue
+        from sglang.srt.managers.req_types import FINISH_ABORT
+
+        pq = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        pq.pp_size = pp_size
+        pq.gloo_group = object()
+        pq.queue_lock = None
+        pq.transfer_queue = SimpleNamespace(
+            queue=[SimpleNamespace(host_staged=False) for _ in range(inflight)]
+        )
+        pq.req_to_metadata_buffer_idx_allocator = SimpleNamespace(
+            available_size=lambda: 64, alloc=lambda: 0
+        )
+        pq.req_to_token_pool = SimpleNamespace(available_size=lambda: 64)
+        pq.token_to_kv_pool_allocator = SimpleNamespace(
+            page_size=512,
+            pools_share_memory=False,
+            state=None,
+        )
+        pq.tree_cache = SimpleNamespace()
+        pq.draft_kv_ring = None
+        pq.scheduler = SimpleNamespace(
+            enable_priority_scheduling=False,
+            enable_hisparse=hisparse,
+            enable_lora=False,
+            enable_decode_hicache=False,
+            running_batch=SimpleNamespace(reqs=[]),
+            waiting_queue=[],
+            output_streamer=SimpleNamespace(stream_output=lambda *a, **k: None),
+            request_retirer=SimpleNamespace(
+                release=lambda req, checkpoint=False: pq.queue[:]
+                and pq.queue.__setitem__(
+                    slice(None), [d for d in pq.queue if d.req is not req]
+                )
+            ),
+        )
+        pq.retracted_queue = []
+        pq._resolve_pending_reqs = lambda: None
+        pq._update_handshake_waiters = lambda *a, **k: None
+        pq._uses_swa_tail_prealloc = lambda: False
+        pq._uses_swa_reservation = lambda: False
+        pq._allocatable_token_budgets = lambda **k: 10_000_000
+        pq._hicache_pending_restore_tokens = lambda: 0
+        pq._required_alloc_tokens = lambda fill_len, prefix_len=0: fill_len - prefix_len
+        pq._required_admission_tokens = lambda req, alloc, plen, ret: alloc + 512
+        pq._prealloc_demand = lambda req, tokens, **k: SimpleNamespace(tokens=tokens)
+        pq._prealloc_reservation_fits = lambda demand, **k: True
+        pq._release_cap_anchor = lambda: False
+        pq._pre_alloc = lambda *a, **k: None
+        pq._publish_destination = lambda **k: None
+        pq._defer_publish = False
+        pq._storage = lambda: None
+        pq.note_destinations_queued = lambda n: None
+
+        class _List(list):
+            def items(self):
+                return list(self)
+
+            def remove(self, item):
+                super().remove(item)
+
+        reqs = _List(
+            SimpleNamespace(
+                req=SimpleNamespace(
+                    rid=f"r{i}",
+                    finished_reason=None,
+                    origin_input_ids=[1] * 256,
+                    output_ids=[],
+                    sampling_params=SimpleNamespace(max_new_tokens=16),
+                    return_logprob=False,
+                    kv=SimpleNamespace(
+                        req_pool_idx=i, protect_prefix=lambda *a, **k: None
+                    ),
+                ),
+                waiting_for_input=True,
+                is_rebootstrap=False,
+                kv_receiver=SimpleNamespace(clear=lambda: None, abort=lambda: None),
+            )
+            for i in range(pending_count)
+        )
+        pq.queue = reqs
+        pq._FINISH_ABORT = FINISH_ABORT
+        return pq
+
+    def test_headroom_guards_and_default_off(self):
+        import sglang.srt.disaggregation.decode as decode_mod
+        from sglang.srt.environ import envs
+
+        pq = self._make_queue(inflight=2)
+        with (
+            patch.object(decode_mod, "_is_tpu", True),
+            patch.object(
+                decode_mod,
+                "get_disagg",
+                return_value=SimpleNamespace(
+                    disaggregation_decode_host_receive_threshold=1.0,
+                    disaggregation_decode_allocation_policy="early",
+                ),
+            ),
+        ):
+            # Default 0 disables the cap cleanly.
+            with envs.SGLANG_TPU_DISAGG_DECODE_MAX_TRANSFER_REQUESTS.override(0):
+                self.assertIsNone(pq._transfer_queue_headroom())
+            with envs.SGLANG_TPU_DISAGG_DECODE_MAX_TRANSFER_REQUESTS.override(5):
+                self.assertEqual(pq._transfer_queue_headroom(), 3)
+            with envs.SGLANG_TPU_DISAGG_DECODE_MAX_TRANSFER_REQUESTS.override(1):
+                self.assertEqual(pq._transfer_queue_headroom(), 0)
+                pq.pp_size = 2
+                self.assertIsNone(pq._transfer_queue_headroom())
+                pq.pp_size = 1
+                pq.scheduler.enable_hisparse = True
+                self.assertIsNone(pq._transfer_queue_headroom())
+                pq.scheduler.enable_hisparse = False
+
+        # Non-TPU never enables the cap.
+        with (
+            patch.object(decode_mod, "_is_tpu", False),
+            envs.SGLANG_TPU_DISAGG_DECODE_MAX_TRANSFER_REQUESTS.override(5),
+        ):
+            self.assertIsNone(pq._transfer_queue_headroom())
+
+    def test_move_preallocated_respects_transfer_cap_and_cleans_aborted(self):
+        import sglang.srt.disaggregation.decode as decode_mod
+        from sglang.srt.environ import envs
+        from sglang.srt.managers.req_types import FINISH_ABORT
+
+        pq = self._make_queue(inflight=1, pending_count=4)
+        aborted = SimpleNamespace(
+            req=SimpleNamespace(
+                rid="aborted",
+                finished_reason=FINISH_ABORT("cancelled"),
+                return_logprob=False,
+            ),
+            waiting_for_input=True,
+            kv_receiver=SimpleNamespace(clear=lambda: None),
+        )
+        pq.queue.insert(0, aborted)
+
+        with (
+            patch.object(decode_mod, "_is_tpu", True),
+            patch.object(
+                decode_mod,
+                "get_disagg",
+                return_value=SimpleNamespace(
+                    disaggregation_decode_host_receive_threshold=1.0,
+                    disaggregation_decode_allocation_policy="early",
+                    disaggregation_decode_enable_radix_cache=False,
+                ),
+            ),
+            patch.object(
+                decode_mod,
+                "get_memory",
+                return_value=SimpleNamespace(disable_radix_cache=True),
+            ),
+            patch.object(
+                decode_mod,
+                "move",
+                side_effect=lambda reqs, dst: (
+                    [pq.queue.remove(r) for r in reqs],
+                    dst.extend(reqs),
+                ),
+            ),
+            patch.object(decode_mod, "ensure_mamba_capacity", return_value=True) as mock_mamba,
+            envs.SGLANG_TPU_DISAGG_DECODE_MAX_TRANSFER_REQUESTS.override(2),
+        ):
+            admitted, failed = pq.move_preallocated(pq.transfer_queue.queue)
+            self.assertEqual([r.req.rid for r in failed], ["aborted"])
+            self.assertEqual([r.req.rid for r in admitted], ["r0"])
+            self.assertEqual(len(pq.transfer_queue.queue), 2)
+            self.assertEqual([r.req.rid for r in pq.queue], ["r1", "r2", "r3"])
+            # Loop broke before calling Mamba check on r1.
+            self.assertEqual(mock_mamba.call_count, 1)
+
+            # Second pass when already at cap: must return ([], []) without running budgets.
+            pq._allocatable_token_budgets = MagicMock(
+                side_effect=AssertionError("budget scan must not run at cap")
+            )
+            admitted2, failed2 = pq.move_preallocated(pq.transfer_queue.queue)
+            self.assertEqual(admitted2, [])
+            self.assertEqual(failed2, [])
+
+    def test_can_preallocate_unheld_checks_transfer_cap_before_early_return(self):
+        import sglang.srt.disaggregation.decode as decode_mod
+        from sglang.srt.environ import envs
+
+        pq = self._make_queue(inflight=2, pending_count=2)
+        with (
+            patch.object(decode_mod, "_is_tpu", True),
+            patch.object(
+                decode_mod,
+                "get_disagg",
+                return_value=SimpleNamespace(
+                    disaggregation_decode_host_receive_threshold=1.0,
+                    disaggregation_decode_enable_radix_cache=False,
+                    disaggregation_decode_allocation_policy="early",
+                ),
+            ),
+            envs.SGLANG_TPU_DISAGG_DECODE_MAX_TRANSFER_REQUESTS.override(2),
+        ):
+            # Even with held_f=0, held_s=0 and no radix cache, full transfer_queue returns False.
+            self.assertFalse(pq.can_preallocate_unheld(4, (4096, 0), (4096, 0)))
+
+        # With headroom=1 and radix cache, second request exceeding unheld does not block
+        # because max_admit is clamped to transfer_avail=1.
+        pq_radix = self._make_queue(inflight=1, pending_count=2)
+        pq_radix.queue[1].req.origin_input_ids = [1] * 2048
+        with (
+            patch.object(decode_mod, "_is_tpu", True),
+            patch.object(
+                decode_mod,
+                "get_disagg",
+                return_value=SimpleNamespace(
+                    disaggregation_decode_host_receive_threshold=1.0,
+                    disaggregation_decode_enable_radix_cache=True,
+                    disaggregation_decode_allocation_policy="early",
+                ),
+            ),
+            envs.SGLANG_TPU_DISAGG_DECODE_MAX_TRANSFER_REQUESTS.override(2),
+        ):
+            self.assertTrue(pq_radix.can_preallocate_unheld(4, (512, 0), (512, 0)))
+
+
 if __name__ == "__main__":
     unittest.main()

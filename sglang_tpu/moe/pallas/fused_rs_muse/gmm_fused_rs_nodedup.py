@@ -5911,7 +5911,7 @@ def gmm_v2_fused_rs(
     if smem_rows < size_m:
         _raw_base_w = (group_start[0] // _LOCAL_ROWS_ALIGN) * _LOCAL_ROWS_ALIGN
         _base_w = jnp.minimum(_raw_base_w, jnp.int32(size_m - smem_rows))
-        # CPU / mock-pallas guard for unit tests; live TPU enforces inside kernel_main_fused_rs with 0 us overhead.
+        # CPU / mock-pallas guard for unit tests; pipeline.py handles live TPU overflow via uniform psum cond fallback.
         if (
             group_start.shape[0] >= 2
             and envs.SGLANG_TPU_MUSE_KERNEL_DEBUG_COMPARE.get()

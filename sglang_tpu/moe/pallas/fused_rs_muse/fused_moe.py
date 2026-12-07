@@ -114,7 +114,21 @@ def fused_rs_m_supported(
         return (size_m // max(1, ep_size) + 128) < _FUSED_RS_MAX_SAFE_SIZE_M
     if size_m < _FUSED_RS_MAX_SAFE_SIZE_M:
         return fused_rs_smem_rows(size_m, ep_size, False) < _FUSED_RS_MAX_SAFE_SIZE_M
-    return bool(ep_size >= 16 and has_topk_prune and _env_has_bounded_topk_prune())
+    if not (ep_size >= 16 and has_topk_prune and _env_has_bounded_topk_prune()):
+        return False
+    # Dynamic f32 hidden_states_scale (512 KB SMEM) when pq>0 without fused/static B2 OOMs 1.00M SMEM.
+    pq_lhs_raw = int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8.get() or 0)
+    static_lhs = float(envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS.get() or 0.0)
+    pq_lhs_mode = (
+        (pq_lhs_raw if pq_lhs_raw > 0 else 6) if static_lhs > 0.0 else pq_lhs_raw
+    )
+    if pq_lhs_mode > 0:
+        fused_b1_b2 = int(envs.SGLANG_TPU_MUSE_KERNEL_FUSED_B1_B2.get() or 0)
+        if not (
+            fused_b1_b2 in (3, 4) or (fused_b1_b2 in (1, 2) and static_lhs > 0.0)
+        ):
+            return False
+    return True
 
 
 def _assert_fused_rs_smem_safe(
