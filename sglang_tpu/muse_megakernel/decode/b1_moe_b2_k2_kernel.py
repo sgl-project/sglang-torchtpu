@@ -540,15 +540,7 @@ def _q_roll_bd4_inplace(rpad_q_vmem, *, interpret_mode: bool) -> None:
     from jax.experimental.pallas import tpu as pltpu
 
     q_rows_tot = rpad_q_vmem.shape[0]
-    step_q = math.gcd(q_rows_tot, 16) if (not interpret_mode and q_rows_tot >= 64 and q_rows_tot % 16 == 0) else math.gcd(q_rows_tot, 8)
-    if (not interpret_mode) and (q_rows_tot >= 64) and (q_rows_tot % step_q == 0):
-        @pl.loop(0, q_rows_tot // step_q)
-        def _roll_loop(qi):
-            q_sl = pl.ds(pl.multiple_of(qi * step_q, 8), step_q)
-            q_lo_2d = rpad_q_vmem[q_sl, pl.ds(0, 8), :].reshape(step_q * 8, 128)
-            q_hi_2d = pltpu.roll(q_lo_2d, 64, axis=1)
-            rpad_q_vmem[q_sl, pl.ds(8, 8), :] = q_hi_2d.reshape(step_q, 8, 128)
-        return
+    step_q = math.gcd(q_rows_tot, 8)
     for q0 in range(0, q_rows_tot, step_q):
         q_sl = pl.ds(q0, step_q)
         q_lo_2d = rpad_q_vmem[q_sl, pl.ds(0, 8), :].reshape(step_q * 8, 128)
@@ -1894,10 +1886,12 @@ def _k2_chip_sharded_3scope_kernel(
     prestart_wo_a: bool,
     b1_core_fn,
     pre_exp_fp8_act_scale: float | None = None,
+    pre_exp_fp4_act_scale: float | None = None,
     next_in_fp8_act_scale: float | None = None,
     outer_b2_nobar: bool = False,
     alias_b3_s3_moe_in_ffn: bool = False,
     alias_b3_s1_in_w1: bool = False,
+    alias_b3_s1_tp8_b512: bool = False,
     step_b3_scope3_fnorm_shapes: tuple = (),
     final_norm_only_b: bool = False,
     final_eps_b: float = 1e-5,
@@ -2279,7 +2273,15 @@ def _k2_chip_sharded_3scope_kernel(
                     else next(s1_it)
                 )
                 w_router_buf = next(s1_it)
-                if alias_b3_s1_in_w1:
+                if alias_b3_s1_tp8_b512:
+                    w2_bf = msc_s12["w2_buf"].bitcast(jnp.bfloat16)
+                    own_half = w2_bf.at[pl.ds(0, 2 * r_pair), :]
+                    send_half = next(s1_it)
+                    mate_recv = next(s1_it)
+                    rs1_a_s1 = rs1_b_s1 = rs2_a_s1 = rs2_b_recv = own_half
+                    my_pair_bf16 = w2_bf.at[pl.ds(3 * r_pair, r_pair), :]
+                    recv_pair_bf16 = next(s1_it)
+                elif alias_b3_s1_in_w1:
                     w1_bf = msc_s12["w1_buf"].at[1].bitcast(jnp.bfloat16)
                     if is_tp2_wo:
                         # Keep own_half un-aliased in s1: w1_buf u32->bf16->f32 double-bitcast drifts.
@@ -2303,6 +2305,9 @@ def _k2_chip_sharded_3scope_kernel(
                             rs1_a_s1 = next(s1_it)
                             rs1_b_s1 = next(s1_it)
                             rs2_a_s1 = next(s1_it)
+                    rs2_b_recv = next(s1_it)
+                    my_pair_bf16 = next(s1_it)
+                    recv_pair_bf16 = next(s1_it)
                 else:
                     own_half = next(s1_it)
                     send_half = next(s1_it)
@@ -2310,15 +2315,21 @@ def _k2_chip_sharded_3scope_kernel(
                     rs1_a_s1 = next(s1_it)
                     rs1_b_s1 = next(s1_it)
                     rs2_a_s1 = next(s1_it)
-                rs2_b_recv = next(s1_it)
-                my_pair_bf16 = next(s1_it)
-                recv_pair_bf16 = next(s1_it)
+                    rs2_b_recv = next(s1_it)
+                    my_pair_bf16 = next(s1_it)
+                    recv_pair_bf16 = next(s1_it)
                 ffn_pair_buf = next(s1_it)
                 exp_3d_buf = next(s1_it)
                 logits_vmem = next(s1_it)
                 sq_pair_pa_buf = next(s1_it)
                 router_pair_buf = next(s1_it)
-                pre_my_half = next(s1_it)
+                pre_my_half = (
+                    msc_s12["w2_buf"]
+                    .bitcast(jnp.bfloat16)
+                    .at[pl.ds(2 * r_pair, r_pair), pl.ds(0, pre_pair_cols)]
+                    if alias_b3_s1_tp8_b512
+                    else next(s1_it)
+                )
                 pre_mate_half = next(s1_it)
                 sq_pair_pre_buf = sq_pair_pa_buf if (not interpret_mode and r_pair != 8) else next(s1_it)
                 use_pre_wo = prestarted_wo and (wo_buf_outer is not None) and (not interpret_mode)
@@ -2477,9 +2488,13 @@ def _k2_chip_sharded_3scope_kernel(
                     ),
                     out_expert_3d_ref=msc_s12["x_3d_buf"],
                     **(
-                        {"pre_exp_fp8_act_scale": pre_exp_fp8_act_scale}
-                        if pre_exp_fp8_act_scale is not None
-                        else {}
+                        {"pre_exp_fp4_act_scale": pre_exp_fp4_act_scale}
+                        if pre_exp_fp4_act_scale is not None
+                        else (
+                            {"pre_exp_fp8_act_scale": pre_exp_fp8_act_scale}
+                            if pre_exp_fp8_act_scale is not None
+                            else {}
+                        )
                     ),
                     **b1_extra,
                     **b1_compact_kw,
@@ -2593,9 +2608,16 @@ def _k2_chip_sharded_3scope_kernel(
                     write_output_ref=True,
                     on_experts_done_fn=_on_experts_done_b3,
                     **(
-                        {"x_3d_fp8_scale": pre_exp_fp8_act_scale}
-                        if pre_exp_fp8_act_scale is not None
-                        else {}
+                        {
+                            "x_3d_fp4_scale": pre_exp_fp4_act_scale,
+                            "x_3d_fp4_gain_ref": v["pre_exp_gain"],
+                        }
+                        if pre_exp_fp4_act_scale is not None
+                        else (
+                            {"x_3d_fp8_scale": pre_exp_fp8_act_scale}
+                            if pre_exp_fp8_act_scale is not None
+                            else {}
+                        )
                     ),
                 )
 
@@ -3246,6 +3268,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
     b1_core_fn=None,
     defer_b2_weights: bool | None = None,
     pre_exp_fp8_act_scale: float | None = None,
+    pre_exp_fp4_act_scale: float | None = None,
     next_in_fp8_act_scale: float | None = None,
     final_norm_only_b: bool = False,
     final_eps_b: float = 1e-5,
@@ -3272,6 +3295,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         else ("prestarted_wo_dma" in b1_sig_params)
     )
     b1_supports_fp8 = "pre_exp_fp8_act_scale" in b1_sig_params
+    b1_supports_fp4 = "pre_exp_fp4_act_scale" in b1_sig_params
     eff_prestart_wo = b1_supports_wo if prestart_wo is None else (bool(prestart_wo) and b1_supports_wo)
     eff_prestart_wo_a = (
         b1_supports_wo if prestart_wo_a is None else (bool(prestart_wo_a) and b1_supports_wo)
@@ -3434,6 +3458,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
                 0 if (pg_b_in is page_indices_a or use_hbm_b) else int(eff_pg_b.size)
             ),
             pg_in_hbm=use_hbm_a,
+            allow_dual_kmm_d2_large_b=(rows <= 512),
         )
         pb = (
             pa
@@ -3461,6 +3486,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
                     0 if (pg_b_in is page_indices_a or use_hbm_a) else int(eff_pg_a.size)
                 ),
                 pg_in_hbm=use_hbm_b,
+                allow_dual_kmm_d2_large_b=(rows <= 512),
             )
         )
         sa = (
@@ -3555,7 +3581,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
                 )
                 else 12
             )
-            limit_b = (20 if world_size == 16 else tp8_limit_mib) * 1024**2
+            limit_b = (20 if world_size == 16 else (9 if rows >= 512 else tp8_limit_mib)) * 1024**2
             return bkv_b > limit_b
 
         split_b2_rpad_a = _need_b3_split(plan_a, phys_a, kv_flat_a.dtype)
@@ -3646,6 +3672,62 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
                 )
             )
         )
+        eff_b3_s12_shapes = st["step_b3_s12_shapes"]
+        eff_pre_exp_fp4_scale = (
+            float(pre_exp_fp4_act_scale)
+            if (
+                pre_exp_fp4_act_scale is not None
+                and float(pre_exp_fp4_act_scale) > 0.0
+                and b1_supports_fp4
+                and (st["config"].row_mode != "dense")
+                and (not pre_exp_scale_input)
+                and st["hidden"] == 8192
+                and st["r_pair"] >= 16
+            )
+            else None
+        )
+        if eff_pre_exp_fp4_scale is not None:
+            eff_b3_s12_shapes = tuple(
+                vmem((rows, _H // 1024, 128), jnp.int32)
+                if (
+                    getattr(sp, "shape", None) in ((rows, 32, 128), (rows, _H // 512, 128))
+                    and getattr(sp, "dtype", None) in (jnp.bfloat16, jnp.int32)
+                )
+                else sp
+                for sp in eff_b3_s12_shapes
+            )
+        has_w2_8m_s12 = any(
+            getattr(sp, "shape", None) == (512, 4096)
+            and getattr(sp, "dtype", None) == jnp.uint32
+            for sp in eff_b3_s12_shapes
+        )
+        is_tp2_wo_k2 = 2 * int(wo_a.shape[1]) == st["hidden"]
+        b1_pre_n_k2 = 1 if eff_b3_hoist_w_pre else 2
+        alias_b3_s1_tp8_b512 = bool(
+            (world_size == 8)
+            and (rows >= 512)
+            and (not st["interpret_mode"])
+            and (not st["alias_b3_s1_in_w1"])
+            and st["sharded_moe_in"]
+            and is_tp2_wo_k2
+            and (o_in == 1024)
+            and (st["hidden"] == 8192)
+            and has_w2_8m_s12
+            and (4 * st["r_pair"] <= 1024)
+            and (len(eff_b3_scope1_shapes) >= b1_pre_n_k2 + 10)
+            and (eff_b3_scope1_shapes[-2].shape == (st["r_pair"], pre_cols))
+            and (eff_b3_scope1_shapes[-2].dtype == jnp.bfloat16)
+        )
+        if alias_b3_s1_tp8_b512:
+            eff_b3_scope1_shapes = (
+                eff_b3_scope1_shapes[:b1_pre_n_k2]
+                + (
+                    vmem((rows, 2 * o_in), jnp.bfloat16),
+                    vmem((rows, o_in), jnp.bfloat16),
+                )
+                + eff_b3_scope1_shapes[b1_pre_n_k2 + 8 : -2]
+                + (eff_b3_scope1_shapes[-1],)
+            )
         alias_b3_s3_moe_in_ffn = bool(
             (world_size == 8)
             and (not outer_b2_nobar)
@@ -4046,7 +4128,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
             **common_kw,
             step_b3_moe_scope_tier=st["step_b3_moe_scope_tier"],
             step_b3_n_moe_outer=st["step_b3_n_moe_outer"],
-            step_b3_s12_shapes=st["step_b3_s12_shapes"],
+            step_b3_s12_shapes=eff_b3_s12_shapes,
             step_b3_scope1_shapes=eff_b3_scope1_shapes,
             step_b3_scope2_shapes=st["step_b3_scope2_shapes"],
             step_b3_scope3_shapes=eff_b3_scope3_shapes,
@@ -4055,10 +4137,12 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
             split_b2_rpad_a=split_b2_rpad_a,
             split_b2_rpad_b=split_b2_rpad_b,
             pre_exp_fp8_act_scale=st["pre_exp_fp8_act_scale"],
+            pre_exp_fp4_act_scale=eff_pre_exp_fp4_scale,
             next_in_fp8_act_scale=st["next_in_fp8_act_scale"],
             outer_b2_nobar=outer_b2_nobar,
             alias_b3_s3_moe_in_ffn=alias_b3_s3_moe_in_ffn,
             alias_b3_s1_in_w1=st["alias_b3_s1_in_w1"],
+            alias_b3_s1_tp8_b512=alias_b3_s1_tp8_b512,
             step_b3_scope3_fnorm_shapes=fnorm_s3,
             final_norm_only_b=bool(final_norm_only_b),
             final_eps_b=float(final_eps_b),
