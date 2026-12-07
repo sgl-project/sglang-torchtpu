@@ -66,8 +66,9 @@ CONFIG["runtime_env"].update(
         "SGLANG_TPU_DSV41_FUSED_EP": "1",
         "SGLANG_SHARED_EXPERT_TP1": "1",
         # K32Z experts keep the checkpoint's FP4 codes and per-32 scales
-        # (lossless). "auto" pushes up to 1024 rows per rank and all-gathers
-        # above; rows without a tuned push recipe run the plain K32Z program.
+        # (lossless). "auto" pushes up to 1024 rows per rank (K512's push path,
+        # 128-row tiles; only the expert FFN differs) and all-gathers above
+        # (256-row tiles).
         "SGLANG_TPU_DSV41_EXPERT_FORMAT": "k32z",
         "SGLANG_TPU_DSV41_FUSED_EP_DISPATCH": "auto",
         # Spec-step host pipelining: upload the DSV4.1 metadata fields in one

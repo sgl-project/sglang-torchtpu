@@ -1473,7 +1473,7 @@ class TpuEnvs:
     SGLANG_TPU_DSV41_FUSED_EP_PUSH_SLIM_PREPUSH_BARRIER = EnvBool(True)
     # Pre-push counts and remote-row count built with the dispatch segments.
     SGLANG_TPU_DSV41_FUSED_EP_PUSH_FUSED_DISPATCH_META = EnvBool(True)
-    # Dispatch and shard tables in one TensorCore kernel (push plan_kernel.py).
+    # Dispatch and shard tables in one TensorCore kernel (push plan_kernel_k512.py).
     SGLANG_TPU_DSV41_FUSED_EP_PUSH_TABLE_KERNEL = EnvBool(True)
     # With TABLE_KERNEL and EXCHANGE_ROW_GATHER: build them inside the exchange.
     SGLANG_TPU_DSV41_FUSED_EP_PUSH_EXCHANGE_TABLES = EnvBool(True)

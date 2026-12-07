@@ -373,12 +373,11 @@ def test_decode_trims_push_options(monkeypatch):
 
     monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS", "32,16")
     monkeypatch.delenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_TRIMS", raising=False)
-    off = fe.push_options(fe.EXPERT_FORMAT_K512, 48)
+    off = fe.push_options(48)
     assert off["decode_trims"] is False and "decode_skip_rows" not in off
     monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_TRIMS", "1")
-    on = fe.push_options(fe.EXPERT_FORMAT_K512, 48)
+    on = fe.push_options(48)
     assert on["decode_trims"] is True and on["decode_skip_rows"] == (16, 32)
-    assert fe.push_options(fe.EXPERT_FORMAT_K32Z, 48) == fe.tuned_push_options(48)
 
 
 def test_hbm_staging_min_rows_gate(caplog):

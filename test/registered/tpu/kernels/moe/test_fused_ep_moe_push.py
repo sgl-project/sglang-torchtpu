@@ -1037,6 +1037,143 @@ def test_decode_trims_layer_is_bit_exact(shape):
     np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
 
 
+# --------------------------------------------------------------------------- #
+# K32Z on K512's push path: only the expert FFN differs.
+# --------------------------------------------------------------------------- #
+# Reduced expert dims whose chunk counts the served (3, 4) loop step divides
+# (gate/up 6 chunks, down 8), like the served 18 / 20.
+K32Z_SHAPE = dict(hidden=2048, inter=768)
+# name -> (local experts, rows per rank, top-k, FFN bodies looped). At 16 local
+# experts on EP8 (the DSpark draft MoE's layout) the push build loops its
+# bodies up to 64 rows per expert (host.K32Z_PUSH_DECODE_RUNG); elsewhere up
+# to 32. The 1024- and 2048-row cases are prefill buckets (the c4 recipe
+# pushes every bucket, its 2048-token prefill chunk per rank included); 48
+# local experts is the main MoE's layout on EP8.
+K32Z_PUSH_CASES = {
+    "g4_t16_looped": (4, 16, 6, True),
+    "g4_t64_unrolled": (4, 64, 6, False),
+    "g16_t320_looped": (16, 320, 3, True),
+    "g16_t384_unrolled": (16, 384, 3, False),
+    "g4_t1024_unrolled": (4, 1024, 6, False),
+    "g4_t2048_unrolled": (4, 2048, 6, False),
+    "g48_t2048_unrolled": (48, 2048, 6, False),
+}
+
+
+def _k32z_weights(mesh, seed, *, e_total, hidden, inter, bits=4):
+    """(w1, w2, w1_scale, w2_scale): the K32Z operands the serving loader
+    (sglang_tpu.dsv4_mxfp4_k32z) converts random checkpoint-form MXFP4
+    experts to (every code; per-32 E8M0 exponents within the fields' shifts),
+    in the kernel forms fused_ep_op serves: float4 codes [E, K, N] and flat
+    uint8 shift tables [E * rows, cols]."""
+    import torch
+
+    from sglang_tpu import dsv4_mxfp4_k32z as k32z_loader
+
+    rng = np.random.default_rng(seed)
+
+    def exponents(n, k, top):
+        base = rng.integers(116, 122, (e_total, n, 1))
+        return (base + rng.integers(0, top + 1, (e_total, n, k // 32))).astype(np.uint8)
+
+    ops = k32z_loader.convert_mxfp4_experts_to_k32z(
+        torch.from_numpy(
+            rng.integers(0, 256, (e_total, 2 * inter, hidden // 2), dtype=np.uint8)
+        ).view(torch.int8),
+        torch.from_numpy(exponents(2 * inter, hidden, 6)),
+        torch.from_numpy(
+            rng.integers(0, 256, (e_total, hidden, inter // 2), dtype=np.uint8)
+        ).view(torch.int8),
+        torch.from_numpy(exponents(hidden, inter, 13)),
+        gate_up_bits=bits,
+    )
+    shard = NamedSharding(mesh, P(AXIS))
+
+    def codes(q):
+        # Gmm-layout bytes [E, K/2, N] -> float4 [E, K, N]: the bitcast appends
+        # a minor axis holding the low nibble first, moved next to K.
+        e, kh, n = q.shape
+        pairs = lax.bitcast_convert_type(jnp.asarray(q.numpy()), jnp.float4_e2m1fn)
+        return jax.device_put(jnp.moveaxis(pairs, -1, 2).reshape(e, 2 * kh, n), shard)
+
+    def table(t):
+        e, rows, cols = t.shape
+        return jax.device_put(t.numpy().reshape(e * rows, cols), shard)
+
+    return codes(ops.w13), codes(ops.w2), table(ops.w13_shift), table(ops.w2_shift)
+
+
+def _roll_experts(weights):
+    """The operands of expert e moved to slot e + 1 (whole shift tables)."""
+    e_total = weights[0].shape[0]
+    return tuple(jnp.roll(w, w.shape[0] // e_total, axis=0) for w in weights)
+
+
+@pytest.mark.parametrize("case", sorted(K32Z_PUSH_CASES))
+def test_k32z_push_matches_all_gather(case):
+    """K32Z on K512's push path -- 128-row tiles, the served push options
+    (fused_ep.push_options) -- gives the K32Z all-gather layer's output at
+    its 256-row tiles bit for bit: the routing, tables, exchange and combine
+    around the same FFN arithmetic. The cases cover looped and unrolled FFN
+    bodies (host.k32z_push_roll_plan), the draft layout's 320-row decode and
+    the prefill buckets up to 2048 rows per rank included."""
+    from sglang_tpu.models.deepseek_v41 import fused_ep as fe
+    from sglang_tpu.moe.pallas.fused_moe_v2 import host
+
+    g_local, rows, topk, looped = K32Z_PUSH_CASES[case]
+    hidden, inter = K32Z_SHAPE["hidden"], K32Z_SHAPE["inter"]
+    e_total = EP * g_local
+    stride = host.ragged_stride_bound(EP * rows, topk, e_total, CAPACITY)
+    roll, _ = host.k32z_push_roll_plan(stride, EP, g_local, hidden, inter)
+    assert (roll != 0) == looped, (case, roll)
+
+    mesh = _mesh()
+    weights = _k32z_weights(mesh, 131, e_total=e_total, **K32Z_SHAPE)
+    x, gating = _inputs(mesh, 132, hidden=hidden, e_logical=e_total, tokens=EP * rows)
+    bias = jax.device_put(
+        np.random.default_rng(133).normal(0, 0.1, e_total).astype(np.float32),
+        NamedSharding(mesh, P()),
+    )
+    common = dict(
+        topk=topk,
+        renormalize=True,
+        mesh=mesh,
+        weight_format=WeightFormat.K32Z,
+        sharded_plan=True,
+        scoring_fn="sqrtsoftplus",
+        score_bias=bias,
+        routed_scaling_factor=2.5,
+        act_fn="silu_and_mul_with_clamp",
+    )
+    options = fe.push_options(g_local)
+
+    def push(x, gating, weights):
+        return fused_ep_moe_v2(
+            x,
+            *weights,
+            gating,
+            capacity=fe.CAPACITY,
+            dispatch="push",
+            push_options=options,
+            **common,
+        )
+
+    def all_gather(x, gating, weights):
+        return fused_ep_moe_v2(x, *weights, gating, capacity=fe.K32Z_CAPACITY, **common)
+
+    got, want, wrong = (
+        np.asarray(jax.jit(f, compiler_options=_AS_SERVED)(x, gating, w))
+        for f, w in (
+            (push, weights),
+            (all_gather, weights),
+            (push, _roll_experts(weights)),
+        )
+    )
+    assert np.isfinite(got.astype(np.float32)).all()
+    np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
+    assert _rel(got, wrong) > CONTROL_BOUND
+
+
 if __name__ == "__main__":
     import pytest
 

@@ -39,7 +39,8 @@ Layout facts:
   checkpoint's block-32 experts losslessly, no padding (``inter = 2304``):
   ``w1 [E, H, 2*inter]``, ``w2 [E, inter, H]`` float4 codes and uint8 shift
   tables flat ``[E * rows, cols]`` (``fused_moe_v2.host.k32z_table_geometry``).
-  The kernel runs 256-row tiles (:data:`K32Z_CAPACITY`).
+  The all-gather kernel runs 256-row tiles (:data:`K32Z_CAPACITY`); push runs
+  K512's push path at its 128-row tiles (:data:`CAPACITY`).
 * Bridge: a uint8 gmm-layout byte becomes two ``float4_e2m1fn`` elements on
   K. On the host this is a nibble split; in JAX,
   ``lax.bitcast_convert_type(u8, float4_e2m1fn)`` appends a minor axis with
@@ -145,7 +146,8 @@ def gmm_scale_to_kernel(
 def tuned_push_options(g_local: int) -> dict:
     """The tuned push options (the combined options of
     test_fused_ep_moe_push.py), with dispatch_ahead = the local experts per
-    rank. K32Z builds also get their per-bucket schedule from the push layer."""
+    rank. K32Z push builds take the same options as K512 (push_options), with
+    no per-bucket settings of their own."""
     return dict(
         sc_prepush=2,
         tc_exchange=True,
@@ -167,8 +169,9 @@ def tuned_push_options(g_local: int) -> dict:
     )
 
 
-# The K512 push build's fixed options over tuned_push_options: the V4.1
-# serving dispatch_ahead and the build's fast paths (push_fused_moe.layer_k512).
+# The push build's fixed options over tuned_push_options (either expert format:
+# K32Z runs K512's push path): the V4.1 serving dispatch_ahead and the build's
+# fast paths (push_fused_moe.layer_k512).
 K512_PUSH_OPTIONS = dict(
     dispatch_ahead=25,
     onehot_scale_slab=True,
@@ -177,7 +180,7 @@ K512_PUSH_OPTIONS = dict(
     decode_combine=True,
 )
 
-# The push knobs K512 push builds read from sglang_tpu.envs
+# The push knobs push builds (K512 and K32Z) read from sglang_tpu.envs
 # (SGLANG_TPU_DSV41_FUSED_EP_PUSH_<NAME>): tuned_push_options' keys with the
 # V4.1 serving defaults, plus the K512 build's tunable fast paths.
 PUSH_ENV_OPTIONS = (
@@ -210,7 +213,7 @@ def push_pad_buckets() -> tuple[int, ...]:
 
 
 def push_env_options() -> dict:
-    """The K512 push options: K512_PUSH_OPTIONS and the ones
+    """The push options (K512 and K32Z): K512_PUSH_OPTIONS and the ones
     SGLANG_TPU_DSV41_FUSED_EP_PUSH_<NAME> sets, plus shared_absmax_reuse while SGLANG_TPU_DSV41_FUSED_EP_SHARED_ABSMAX_REUSE is
     on (left out when off, so the default options are unchanged)."""
     from sglang_tpu.envs import envs as tpu_envs
@@ -232,15 +235,11 @@ def push_env_options() -> dict:
     return options
 
 
-def push_options(
-    expert_format: str, g_local: int, env_options: dict | None = None
-) -> dict:
-    """The push options of one build. K32Z: :func:`tuned_push_options`
-    unchanged (its program is upstream's). K512: the same keys plus the fast
-    paths, from ``env_options`` (default: :func:`push_env_options` now)."""
+def push_options(g_local: int, env_options: dict | None = None) -> dict:
+    """The push options of one build, either expert format (K32Z runs K512's
+    push path): :func:`tuned_push_options` plus the fast paths, from
+    ``env_options`` (default: :func:`push_env_options` now)."""
     options = tuned_push_options(g_local)
-    if expert_format == EXPERT_FORMAT_K32Z:
-        return options
     options.update(push_env_options() if env_options is None else env_options)
     return options
 
@@ -292,10 +291,12 @@ def make_fused_ep_moe(
     axis (see fused_ep_op.py). ``kernel_fn`` replaces ``fused_ep_moe_v2``
     (tests).
 
-    ``expert_format`` "k512" takes the FP4 block-512 operands at ``capacity``
-    (default :data:`CAPACITY`); "k32z" the K32Z operands at ``capacity``
-    (default :data:`K32Z_CAPACITY`), where ``logical_intermediate_size`` can
-    only be the operands' own (they carry no padding).
+    ``expert_format`` "k512" takes the FP4 block-512 operands; "k32z" the K32Z
+    operands, where ``logical_intermediate_size`` can only be the operands' own
+    (they carry no padding). ``capacity`` (the tile rows) defaults to
+    :data:`CAPACITY`, except that a K32Z shape that all-gathers runs
+    :data:`K32Z_CAPACITY`. K32Z push runs K512's push path, at most
+    :data:`CAPACITY` rows a tile.
 
     ``dispatch`` exchanges the tokens with :data:`DISPATCH` (all-gather, the
     default), "push" or "auto" (:func:`resolve_dispatch` on each traced
@@ -326,6 +327,18 @@ def make_fused_ep_moe(
         raise ValueError(f"ep={ep} but the mesh axis {axis!r} has {mesh_ep} devices")
     if kernel_fn is None:
         kernel_fn = package.fused_ep_moe_v2
+    # A traced shape that pushes takes push_capacity: K32Z push runs K512's
+    # push path, whose tables and combine kernels take 128-row tiles.
+    push_capacity = CAPACITY if capacity is None else capacity
+    if (
+        expert_format == EXPERT_FORMAT_K32Z
+        and dispatch != DISPATCH
+        and push_capacity > CAPACITY
+    ):
+        raise ValueError(
+            f"K32Z push runs K512's push path at tiles of at most {CAPACITY} "
+            f"rows; got capacity {push_capacity}"
+        )
     if expert_format == EXPERT_FORMAT_K512:
         weight_format = package.WeightFormat.FP4
         capacity = CAPACITY if capacity is None else capacity
@@ -342,19 +355,12 @@ def make_fused_ep_moe(
     # SwiGLU clamp limit), and the op returns shared + routed in one output,
     # the add folded into the combine. The routed scale is already applied
     # inside the kernel, so the fold's scale is 1.0 (an exact multiply).
-    if shared_limit is not None and (
-        expert_format != EXPERT_FORMAT_K512 or dispatch != DISPATCH_PUSH
-    ):
-        raise ValueError(
-            "the in-op shared expert needs expert_format='k512' and dispatch='push'"
-        )
-    # The K512 push knobs are read once, here, so every shape this builder
-    # traces uses the same options (they are not in the op's key).
-    env_options = (
-        push_env_options()
-        if expert_format == EXPERT_FORMAT_K512 and dispatch != DISPATCH
-        else None
-    )
+    if shared_limit is not None and dispatch != DISPATCH_PUSH:
+        raise ValueError("the in-op shared expert needs dispatch='push'")
+    # The push knobs (K512's, for either format) are read once, here, so every
+    # shape this builder traces uses the same options (they are not in the
+    # op's key).
+    env_options = push_env_options() if dispatch != DISPATCH else None
 
     def moe(
         x,
@@ -390,9 +396,7 @@ def make_fused_ep_moe(
         )
         push = {}
         if chosen == DISPATCH_PUSH:
-            push["push_options"] = push_options(
-                expert_format, w1.shape[0] // ep, env_options
-            )
+            push["push_options"] = push_options(w1.shape[0] // ep, env_options)
         if (shared is None) != (shared_limit is None):
             raise ValueError(
                 "pass the shared operands exactly when shared_limit is set"
@@ -411,7 +415,7 @@ def make_fused_ep_moe(
             topk=topk,
             renormalize=renormalize,
             mesh=mesh,
-            capacity=capacity,
+            capacity=push_capacity if chosen == DISPATCH_PUSH else capacity,
             weight_format=weight_format,
             rhs_qb=rhs_qb,
             act_fn=act_fn,
