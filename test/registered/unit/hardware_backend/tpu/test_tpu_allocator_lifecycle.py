@@ -444,6 +444,45 @@ class TestHostExtendAllocation(CustomTestCase):
         )
         self.assertEqual(host_return_allocators(object()), [])
 
+    def test_reclaim_for_prealloc_evicts_and_reports_shortfall(self):
+        from unittest.mock import MagicMock
+
+        from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+        from sglang.srt.mem_cache.capacity import reclaim_for_prealloc
+        from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+
+        kv_pool = MagicMock()
+        kv_pool.page_size = 16
+        alloc = PagedTokenToKVPoolAllocator(
+            size=64,
+            page_size=16,
+            dtype=torch.bfloat16,
+            device="cpu",
+            kvcache=kv_pool,
+            need_sort=False,
+        )
+        tree = MagicMock()
+        tree.supports_prefix_sharing.return_value = True
+
+        # Sufficient free capacity does not trigger eviction.
+        self.assertIsNone(reclaim_for_prealloc(tree, alloc, KVDemand(full_tokens=32)))
+        tree.evict_for_alloc.assert_not_called()
+
+        # Insufficient free capacity triggers eviction and succeeds when freed.
+        alloc.alloc(48)
+        self.assertEqual(alloc.available_size(), 16)
+        tree.evict_for_alloc.side_effect = lambda _d: alloc.free(
+            torch.arange(1, 33, dtype=torch.int64)
+        )
+        self.assertIsNone(reclaim_for_prealloc(tree, alloc, KVDemand(full_tokens=32)))
+        tree.evict_for_alloc.assert_called_once()
+
+        # Unmet demand returns a descriptive shortfall.
+        tree.evict_for_alloc.side_effect = None
+        err = reclaim_for_prealloc(tree, alloc, KVDemand(full_tokens=128))
+        self.assertIsNotNone(err)
+        self.assertIn("needed=128", err)
+
 
 if __name__ == "__main__":
     unittest.main()
