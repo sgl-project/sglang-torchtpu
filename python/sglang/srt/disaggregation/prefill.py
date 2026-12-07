@@ -491,6 +491,12 @@ class PrefillBootstrapQueue:
         # tensors (no cross-process device pointers), so hand it the pool.
         if hasattr(kv_manager, "attach_kv_pool"):
             kv_manager.attach_kv_pool(self.token_to_kv_pool)
+        # A manager that reads each pool's page layout also takes the draft pool
+        # whose tensors set_kv_caches registers.
+        if hasattr(kv_manager, "attach_draft_kv_pool"):
+            kv_manager.attach_draft_kv_pool(
+                self.draft_token_to_kv_pool if transfer_draft_cache else None
+            )
         # Pass KV pool tensor refs to the manager for GPU gather (staging mode)
         if (
             envs.SGLANG_DISAGG_STAGING_BUFFER.get()

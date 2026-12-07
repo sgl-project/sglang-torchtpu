@@ -1244,7 +1244,9 @@ class ModelRunner:
                 continue
             if isinstance(qp.quant_method, UnquantizedLinearMethod):
                 local = qp.weight.data
-                m.q_b_proj_qrep_weight = dcp_group.all_gather(local.contiguous(), dim=0)
+                m.q_b_proj_qrep_weight = dcp_group.all_gather(
+                    local.contiguous(), dim=0
+                ).clone()
                 # The local q_b_proj rows are this rank's slice of the replica;
                 # alias them so the replica does not double the q_b_proj
                 # footprint.
@@ -1253,13 +1255,15 @@ class ModelRunner:
                 qp.weight.data = m.q_b_proj_qrep_weight[r * rows : (r + 1) * rows]
             elif _is_block_fp8(qp):
                 m.q_b_proj_qrep = _gather_block_fp8_linear(qp, dcp_group)
+            elif _is_channelwise_fp8(qp):
+                m.q_b_proj_qrep = _gather_channelwise_fp8_linear(qp, dcp_group)
             else:
                 logger.warning("dcp_replicate_q_proj: skipping unsupported q-proj")
                 continue
-            m.w_kc_qrep = dcp_group.all_gather(w_kc, dim=0)
+            m.w_kc_qrep = dcp_group.all_gather(w_kc, dim=0).clone()
             w_vc = absorb_weight_16bit(m.w_vc, m.w_scale)
             if w_vc is not None:
-                m.w_vc_qrep = dcp_group.all_gather(w_vc, dim=0)
+                m.w_vc_qrep = dcp_group.all_gather(w_vc, dim=0).clone()
             n_prepared += 1
         logger.info(
             "dcp_replicate_q_proj: prepared full-head Q weights for %d MLA layers",
@@ -2784,11 +2788,52 @@ def _is_block_fp8(layer: torch.nn.Module) -> bool:
         and not method.use_mxfp8
         and not method.use_marlin
         and method.weight_block_size == [128, 128]
+        and getattr(layer, "weight_scale_inv", None) is not None
         and layer.weight.dtype == torch.float8_e4m3fn
         # An aiter-preshuffled weight is no longer row-major, so it cannot be
         # gathered along the output dim.
         and not getattr(layer, "aiter_bpreshuffled", False)
     )
+
+
+def _is_channelwise_fp8(layer: torch.nn.Module) -> bool:
+    from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
+    method = layer.quant_method
+    scale = getattr(layer, "weight_scale", None)
+    return (
+        isinstance(method, Fp8LinearMethod)
+        and not method.use_mxfp8
+        and not method.use_marlin
+        and getattr(layer, "weight_block_size", None) is None
+        and getattr(layer, "input_scale", None) is None
+        and getattr(layer, "bias", None) is None
+        and layer.weight.dtype == torch.float8_e4m3fn
+        and scale is not None
+        and scale.ndim == 2
+        and scale.shape == (layer.weight.shape[1], 1)
+        and not getattr(layer, "aiter_bpreshuffled", False)
+    )
+
+
+def _gather_channelwise_fp8_linear(layer: torch.nn.Module, group) -> torch.nn.Module:
+    """Gather a column-sharded channelwise-FP8 linear ([K, N_local] weight, [N_local, 1] scale)."""
+    orig_dtype = layer.weight.dtype
+    # Gather [N_local, K] along dim=0 and transpose back to [K, N] so the
+    # replicated weight matches the exact .t().contiguous() layout of the
+    # original channelwise-FP8 parameter (avoids per-step layout copies on TPU).
+    weight_nk = group.all_gather(
+        layer.weight.data.t().contiguous().view(torch.uint8), dim=0
+    ).view(orig_dtype)
+    weight = weight_nk.t().contiguous().clone()
+    scale = group.all_gather(layer.weight_scale.data.contiguous(), dim=0).clone()
+    replica = torch.nn.Module()
+    replica.weight = torch.nn.Parameter(weight, requires_grad=False)
+    replica.weight_scale = torch.nn.Parameter(scale, requires_grad=False)
+    replica.weight_block_size = None
+    replica.input_scale = None
+    replica.quant_method = layer.quant_method
+    return replica
 
 
 def _gather_block_fp8_linear(layer: torch.nn.Module, group) -> torch.nn.Module:

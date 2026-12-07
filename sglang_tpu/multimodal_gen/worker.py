@@ -13,6 +13,7 @@ def install_runtime_patches() -> None:
     from sglang_tpu.multimodal_gen import (
         hunyuan_image3,
         noise,
+        qwen_image,
         qwen_image21,
         rope,
         wan_animate_2,
@@ -39,6 +40,7 @@ def install_runtime_patches() -> None:
     minimax_h3_ulysses_overlap.install()
     qwen_image21.install()
     wan_animate_2.install()
+    qwen_image.install()
     hunyuan_image3.install()
 
     from sglang_tpu.multimodal_gen.minimax_h3 import (
@@ -47,6 +49,15 @@ def install_runtime_patches() -> None:
 
     if minimax_h3_text_warmup.requested():
         minimax_h3_text_warmup.install()
+
+    from sglang_tpu.envs import envs
+
+    # The kernel's hooks come from the sglang.multimodal_gen.plugins entry
+    # point; a worker that enables it without them refuses to start.
+    if envs.SGLANG_TPU_ENABLE_H3_MEGAKERNEL.get():
+        from sglang_tpu.multimodal_gen import hooks
+
+        hooks.require_h3_megakernel_hooks()
 
 
 def _wants_ulysses_overlap_flags() -> bool:
