@@ -158,9 +158,12 @@ def _kn_chip_sharded_impl(
     pg_swa_stride: int = 0,
     pg_ful_stride: int = 0,
     pre_exp_fp8_act_scale: float | None = None,
+    pre_exp_fp4_act_scale: float | None = None,
     next_in_fp8_act_scale: float | None = None,
     chip_pair_moe: bool = True,
     scoped_b3_wpre_shape=None,
+    pg_swa_input_hbm: bool | None = None,
+    swa_compact_w_pg: int | None = None,
 ) -> None:
     """Fused K-layer Step (c) chip-sharded kernel body inside ``@pl.loop(0, k_layers)``."""
     from jax import lax
@@ -204,8 +207,14 @@ def _kn_chip_sharded_impl(
     rep_meta_stack = next(it) if num_replicas > 0 else None  # (K, 4, tp * n_rep)
     spec_slot_stack = next(it) if has_spec_slot_arg else None  # (K,)
     free_params_stack = next(it) if has_free_params_arg else None  # (K, 4)
+    use_swa_compact = swa_compact_w_pg is not None
+    eff_pg_swa_input_hbm = (
+        bool(pg_swa_input_hbm)
+        if pg_swa_input_hbm is not None
+        else (pg_swa_in_hbm or use_swa_compact)
+    )
     kv_lens_ref = next(it)
-    pg_swa_smem_ref = next(it) if (not pg_swa_in_hbm) else None
+    pg_swa_smem_ref = next(it) if (not eff_pg_swa_input_hbm) else None
     pg_ful_smem_ref = next(it) if (not pg_ful_in_hbm) else None
     cu_q_lens_ref = next(it)
     cu_kv_lens_ref = next(it)
@@ -238,10 +247,8 @@ def _kn_chip_sharded_impl(
     else:
         rep_w1_stack = rep_s1_stack = rep_w2_stack = rep_s2_stack = None
 
-    pg_swa_hbm_ref = next(it) if pg_swa_in_hbm else None
+    pg_swa_hbm_ref = next(it) if eff_pg_swa_input_hbm else None
     pg_ful_hbm_ref = next(it) if pg_ful_in_hbm else None
-    pg_swa_ref = pg_swa_hbm_ref if pg_swa_in_hbm else pg_swa_smem_ref
-    pg_ful_ref = pg_ful_hbm_ref if pg_ful_in_hbm else pg_ful_smem_ref
     k_summary_ful_hbm = next(it) if (rpa_has_quest_swa or rpa_has_quest_ful) else None
 
     out_stream_chip_hbm = next(it)
@@ -435,14 +442,29 @@ def _kn_chip_sharded_impl(
     kv_stage_vmem = None if scope_b3_kv_stage else next(it)  # (B, 1, 4, 128) fp8
     kv_out_sem = next(it)  # sem((1,))
     eff_cs_vmem = next(it) if alloc_eff_cs else None
-    if pg_swa_in_hbm or pg_ful_in_hbm:
+    if pg_swa_in_hbm or pg_ful_in_hbm or use_swa_compact:
         pg_hbm_buf = next(it)
         pg_hbm_meta = next(it)
         pg_hbm_sem = next(it)
     else:
         pg_hbm_buf = pg_hbm_meta = pg_hbm_sem = None
-    eff_pg_swa_stride = pg_swa_stride if pg_swa_stride > 0 else (pg_hbm_buf.shape[0] // 2 if pg_swa_in_hbm else 0)
-    eff_pg_ful_stride = pg_ful_stride if pg_ful_stride > 0 else (pg_hbm_buf.shape[0] // 2 if pg_ful_in_hbm else 0)
+    swa_compact_smem = next(it) if use_swa_compact else None
+    pg_swa_ref = (
+        swa_compact_smem
+        if use_swa_compact
+        else (pg_swa_hbm_ref if pg_swa_in_hbm else pg_swa_smem_ref)
+    )
+    pg_ful_ref = pg_ful_hbm_ref if pg_ful_in_hbm else pg_ful_smem_ref
+    eff_pg_swa_stride = (
+        0
+        if (use_swa_compact or not pg_swa_in_hbm)
+        else (pg_swa_stride if pg_swa_stride > 0 else pg_hbm_buf.shape[0] // 2)
+    )
+    eff_pg_ful_stride = (
+        pg_ful_stride
+        if pg_ful_stride > 0
+        else (pg_hbm_buf.shape[0] // 2 if pg_ful_in_hbm else 0)
+    )
     rpad_q_outer = next(it) if split_b2_rpad_any else None
     rpad_gate_outer = next(it) if split_b2_rpad_any else None
     if (not use_3scope) and outer_2s_l2:
@@ -869,6 +891,7 @@ def _kn_chip_sharded_impl(
                         quest_kmm_vmem_ref=quest_refs[0], quest_sc_vmem_ref=quest_refs[1],
                         quest_words_vmem_ref=quest_refs[2], quest_dma_sem=quest_dma_sem,
                         quest_smem_base=rpa_q_smem_base,
+                        swa_compact_w_pg=(None if is_full else swa_compact_w_pg),
                         **_pg_hbm_call_kw(
                             eff_pg_ful_stride if is_full else eff_pg_swa_stride,
                             pg_hbm_buf, pg_hbm_meta, pg_hbm_sem,
@@ -893,6 +916,7 @@ def _kn_chip_sharded_impl(
                         init_sv_vmem_ref=init_sv_ref, use_grp_vec=rpa_grp_vec,
                         short_cfg=rpa_short_cfg, short_cap_tokens=rpa_short_cap,
                         short_meta_smem=short_meta_smem, skip_kv_write=True,
+                        swa_compact_w_pg=(None if is_full else swa_compact_w_pg),
                     )
 
                 if defer_b2_weights:
@@ -1095,6 +1119,7 @@ def _kn_chip_sharded_impl(
                 quest_kmm_vmem_ref=quest_refs[0], quest_sc_vmem_ref=quest_refs[1],
                 quest_words_vmem_ref=quest_refs[2], quest_dma_sem=quest_dma_sem,
                 quest_smem_base=rpa_q_smem_base,
+                swa_compact_w_pg=(None if is_full else swa_compact_w_pg),
                 **_pg_hbm_call_kw(
                     eff_pg_ful_stride if is_full else eff_pg_swa_stride,
                     pg_hbm_buf, pg_hbm_meta, pg_hbm_sem,
@@ -1150,6 +1175,7 @@ def _kn_chip_sharded_impl(
                     init_sv_vmem_ref=init_sv_vmem_ref, use_grp_vec=rpa_grp_vec,
                     short_cfg=rpa_short_cfg, short_cap_tokens=rpa_short_cap,
                     short_meta_smem=short_meta_smem, skip_kv_write=True,
+                    swa_compact_w_pg=(None if is_full else swa_compact_w_pg),
                 )
                 _b3_rpad_tail(
                     is_full=is_full,
@@ -1369,9 +1395,13 @@ def _kn_chip_sharded_impl(
                         out_expert_3d_ref=msc_s12["x_3d_buf"],
                         prestarted_wo_dma=(not interpret_mode),
                         **(
-                            {"pre_exp_fp8_act_scale": pre_exp_fp8_act_scale}
-                            if pre_exp_fp8_act_scale is not None
-                            else {}
+                            {"pre_exp_fp4_act_scale": pre_exp_fp4_act_scale}
+                            if pre_exp_fp4_act_scale is not None
+                            else (
+                                {"pre_exp_fp8_act_scale": pre_exp_fp8_act_scale}
+                                if pre_exp_fp8_act_scale is not None
+                                else {}
+                            )
                         ),
                         **({"tp2_wo_fp8_a2a": True} if tp2_wo_fp8_a2a else {}),
                         **b1_compact_kw,
@@ -1445,9 +1475,16 @@ def _kn_chip_sharded_impl(
                         wait_entry_barrier=False, write_output_ref=True,
                         on_experts_done_fn=_on_ed_b3,
                         **(
-                            {"x_3d_fp8_scale": pre_exp_fp8_act_scale}
-                            if pre_exp_fp8_act_scale is not None
-                            else {}
+                            {
+                                "x_3d_fp4_scale": pre_exp_fp4_act_scale,
+                                "x_3d_fp4_gain_ref": v["pre_exp_gain"],
+                            }
+                            if pre_exp_fp4_act_scale is not None
+                            else (
+                                {"x_3d_fp8_scale": pre_exp_fp8_act_scale}
+                                if pre_exp_fp8_act_scale is not None
+                                else {}
+                            )
                         ),
                     )
 
@@ -1557,6 +1594,7 @@ def _kn_chip_sharded_impl(
                     and (rpa_cfg_ful.duo_sink_tokens == 0)
                     and (not pg_ful_in_hbm)
                     and (not pg_swa_in_hbm)
+                    and (not use_swa_compact)
                     and (rpa_cfg_swa.swabatch_group_size * rpa_cfg_swa.max_ring_pages <= _bkv_swa_sp)
                 )
                 if can_share_swabatch_y3:
@@ -1637,6 +1675,7 @@ def _kn_chip_sharded_impl(
                             use_grp_vec=rpa_grp_vec, short_cfg=rpa_short_cfg,
                             short_cap_tokens=rpa_short_cap, short_meta_smem=short_meta_smem,
                             skip_kv_write=True,
+                            swa_compact_w_pg=(None if is_full else swa_compact_w_pg),
                         )
                         if raw is None or len(raw) == 0:
                             return (jnp.int32(0), jnp.int32(0), jnp.bool_(False))
@@ -2039,6 +2078,7 @@ def _kn_chip_sharded_impl(
                                 use_grp_vec=rpa_grp_vec, short_cfg=rpa_short_cfg,
                                 short_cap_tokens=rpa_short_cap, short_meta_smem=short_meta_smem,
                                 skip_kv_write=True,
+                                swa_compact_w_pg=(None if is_full else swa_compact_w_pg),
                             )
                         )
 
@@ -2178,6 +2218,33 @@ def _kn_chip_sharded_impl(
     # cannot race a lagging rank's prior-kernel w1_buf[1] allocation (overlapped under preload DMAs).
     if outer_b1_nobar:
         _signal_barrier(me, world_size)
+    if use_swa_compact:
+        from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
+            compact_swa_page_indices_smem,
+        )
+
+        phys_swa = kv_swa_bundle.shape[2]
+        rpa_page_size_swa = phys_swa * (
+            4 if rpa_kv_pack_bd4 else (2 if rpa_kv_pack_dense2 else 1)
+        )
+        compact_pg_buf = (
+            pg_hbm_buf
+            if (pg_swa_stride <= 0 or pg_swa_stride == pg_hbm_buf.shape[0] // 2)
+            else pg_hbm_buf.at[pl.ds(0, 2 * pg_swa_stride)]
+        )
+        compact_swa_page_indices_smem(
+            kv_lens_ref=kv_lens_ref,
+            page_indices_hbm_ref=pg_swa_hbm_ref,
+            cu_kv_lens_ref=cu_kv_lens_ref,
+            distribution_ref=dist_swa_ref,
+            compact_smem_ref=swa_compact_smem,
+            pg_hbm_buf=compact_pg_buf,
+            pg_hbm_meta=pg_hbm_meta,
+            pg_hbm_sem=pg_hbm_sem,
+            w_pg=swa_compact_w_pg,
+            page_size=rpa_page_size_swa,
+            sliding_window=rpa_sliding_window_swa,
+        )
     pltpu.make_async_copy(stream_chip_hbm, s_buf, sems["s_in_sem"].at[0]).wait()
     pltpu.make_async_copy(gated_in_ref, out_gated_ref, sems["w_pre_sem"].at[0]).wait()
     pltpu.make_async_copy(vecs_stack.at[0].at[pl.ds(0, 1), :], vecs_vmem, sems["s_out_sem"].at[0]).wait()
@@ -2268,6 +2335,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
     allow_large_b: bool | None = None,
     defer_b2_weights: bool | None = None,
     pre_exp_fp8_act_scale: float | None = None,
+    pre_exp_fp4_act_scale: float | None = None,
     next_in_fp8_act_scale: float | None = None,
     chip_pair_moe: bool = True,
     tp2_wo_fp8_a2a: bool | None = None,
@@ -2278,10 +2346,15 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
     from jax.experimental.pallas import tpu as pltpu
     from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
         align_to,
+        cdiv,
         get_shared_group_size,
+    )
+    from sglang_tpu.kernels.decode_collective_bridges_w8 import (
+        _run_chip_b1_vmem_core,
     )
     from sglang_tpu.moe.pallas.fused_rs_muse.fused_decode_sparse import (
         default_sparse_decode_config,
+        run_muse_sparse_experts_and_rs_from_vmem,
     )
 
     if world_size not in SUPPORTED_WORLD_SIZES:
@@ -2485,13 +2558,29 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 pg_ful_stride = cand_s
     else:
         pg_ful_stride = 0
-    if cand_pg_hbm_swa and pg_swa_stride == 0:
+    page_size_swa = phys_swa * (4 if kv_pack_bd4 else (2 if kv_pack_dense2 else 1))
+    swa_compact_w_pg_cand = (
+        cdiv(eff_sw_swa + page_size_swa - 1, page_size_swa)
+        if (eff_sw_swa is not None and page_size_swa > 0)
+        else 0
+    )
+    use_swa_compact = bool(
+        (pg_swa_stride > 0)
+        and (eff_sw_swa is not None)
+        and (plan_swa["cfg"].duo_sink_tokens == 0)
+        and (plan_swa["short_cfg"] is None)
+        and (swa_compact_w_pg_cand > 0)
+        and (pps_swa > swa_compact_w_pg_cand)
+    )
+    swa_compact_w_pg = swa_compact_w_pg_cand if use_swa_compact else None
+    if cand_pg_hbm_swa and (pg_swa_stride == 0 or use_swa_compact):
         plan_swa = _resolve_swa_plan(False)
     if cand_pg_hbm_ful and pg_ful_stride == 0:
         plan_ful = _resolve_ful_plan(False)
-    pg_swa_in_hbm = pg_swa_stride > 0
+    pg_swa_input_hbm = pg_swa_stride > 0
+    pg_swa_in_hbm = (pg_swa_stride > 0) and (not use_swa_compact)
     pg_ful_in_hbm = pg_ful_stride > 0
-    any_pg_hbm = pg_swa_in_hbm or pg_ful_in_hbm
+    any_pg_hbm = pg_swa_in_hbm or pg_ful_in_hbm or use_swa_compact
     max_pg_stride = max(pg_swa_stride, pg_ful_stride)
 
     vmem, hbm, smem, sem = st["vmem"], st["hbm"], pltpu.SMEM, st["sem"]
@@ -2535,6 +2624,11 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         if any_pg_hbm
         else ()
     )
+    swa_compact_outer = (
+        (smem((max_num_seqs * swa_compact_w_pg,), jnp.int32),)
+        if use_swa_compact
+        else ()
+    )
     def _mk_kn_extra_outer(scope_kv: bool) -> tuple:
         return (
             vmem((1, int(vecs_stack.shape[2])), jnp.float32),  # vecs_vmem (1, v_cols)
@@ -2547,6 +2641,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             sem((1,)),  # kv_out_sem
             *cs_vmem_shape,
             *pg_hbm_outer,
+            *swa_compact_outer,
         )
 
     scoped_b3_wpre_shape = None
@@ -2614,6 +2709,35 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             eff_b3_scope3_shapes = st["step_b3_scope3_shapes"]
             eff_b3_hoist_w_pre = bool(st["step_b3_hoist_w_pre"])
             eff_b3_hoist_w_gate = bool(st["step_b3_hoist_w_gate"])
+        eff_b3_s12_shapes = st["step_b3_s12_shapes"]
+        b1_supports_fp4 = "pre_exp_fp4_act_scale" in inspect.signature(_run_chip_b1_vmem_core).parameters
+        moe_supports_fp4 = (
+            "x_3d_fp4_scale" in inspect.signature(run_muse_sparse_experts_and_rs_from_vmem).parameters
+        )
+        eff_pre_exp_fp4_scale = (
+            float(pre_exp_fp4_act_scale)
+            if (
+                pre_exp_fp4_act_scale is not None
+                and float(pre_exp_fp4_act_scale) > 0.0
+                and b1_supports_fp4
+                and moe_supports_fp4
+                and (st["config"].row_mode != "dense")
+                and (not pre_exp_scale_input)
+                and st["hidden"] == 8192
+                and st["r_pair"] >= 16
+            )
+            else None
+        )
+        if eff_pre_exp_fp4_scale is not None:
+            eff_b3_s12_shapes = tuple(
+                vmem((rows, _H // 1024, 128), jnp.int32)
+                if (
+                    getattr(sp, "shape", None) in ((rows, 32, 128), (rows, _H // 512, 128))
+                    and getattr(sp, "dtype", None) in (jnp.bfloat16, jnp.int32)
+                )
+                else sp
+                for sp in eff_b3_s12_shapes
+            )
         is_tp2_wo_kn = 2 * int(wo_stack.shape[2]) == st["hidden"]
         has_w1_8m_outer = any(
             getattr(sp, "shape", None) == (2, 512, 4096)
@@ -2623,7 +2747,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         has_w2_8m_s12 = any(
             getattr(sp, "shape", None) == (512, 4096)
             and getattr(sp, "dtype", None) == jnp.uint32
-            for sp in st["step_b3_s12_shapes"]
+            for sp in eff_b3_s12_shapes
         )
         # w1_nobar: TP=16 (o_in=512, 2*rows<=1024) reuses dead outer w1_buf[1] (8 MiB);
         # TP=8 (o_in=1024, r_pair>=16 -> use_xy=True) uses compact outer send/mate buffers
@@ -2851,6 +2975,8 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             if (eff_defer_b2 or split_2s)
             else ()
         )
+        eff_b3_s12_shapes = st["step_b3_s12_shapes"]
+        eff_pre_exp_fp4_scale = None
         eff_b3_scope1_shapes = eff_b3_scope3_shapes = ()
         eff_b3_hoist_w_pre = eff_b3_hoist_w_gate = False
         if split_2s or eff_defer_b2:
@@ -2908,7 +3034,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         scalar_args.append(free_params_stack.astype(jnp.float32))
     scalar_args.extend([
         kv_lens,
-        *([] if pg_swa_in_hbm else [page_indices_swa]),
+        *([] if pg_swa_input_hbm else [page_indices_swa]),
         *([] if pg_ful_in_hbm else [page_indices_full]),
         cu_q_lens, cu_kv_lens, distribution_swa, distribution_full,
     ])
@@ -2919,7 +3045,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         + ((v_sp,) if use_cs else ())
         + (h_sp,) * 13  # wo, w_pre, w_rtr, w1, s1, w2, s2, w_post, w_qkv, w_gate, vecs, kv_swa, kv_ful
         + ((h_sp,) * 4 if num_rep > 0 else ())
-        + ((h_sp,) if pg_swa_in_hbm else ())
+        + ((h_sp,) if pg_swa_input_hbm else ())
         + ((h_sp,) if pg_ful_in_hbm else ())
         + ((h_sp,) if any_quest else ())
     )
@@ -2930,7 +3056,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
     ) + (
         (rep_w1_stack, rep_s1_stack, rep_w2_stack, rep_s2_stack) if num_rep > 0 else ()
     ) + (
-        (page_indices_swa,) if pg_swa_in_hbm else ()
+        (page_indices_swa,) if pg_swa_input_hbm else ()
     ) + (
         (page_indices_full,) if pg_ful_in_hbm else ()
     )
@@ -3067,7 +3193,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         step_c_scope2_ful=eff_scope2_ful,
         step_b3_moe_scope_tier=st["step_b3_moe_scope_tier"],
         step_b3_n_moe_outer=st["step_b3_n_moe_outer"],
-        step_b3_s12_shapes=st["step_b3_s12_shapes"],
+        step_b3_s12_shapes=eff_b3_s12_shapes,
         step_b3_scope1_shapes=eff_b3_scope1_shapes,
         step_b3_scope2_shapes=st["step_b3_scope2_shapes"],
         step_b3_scope3_shapes=eff_b3_scope3_shapes,
@@ -3086,9 +3212,14 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         compact_imem=compact_imem_kn,
         pg_ful_in_hbm=pg_ful_in_hbm,
         pg_swa_in_hbm=pg_swa_in_hbm,
+        pg_swa_input_hbm=pg_swa_input_hbm,
         pg_swa_stride=pg_swa_stride,
         pg_ful_stride=pg_ful_stride,
-        pre_exp_fp8_act_scale=st["pre_exp_fp8_act_scale"],
+        swa_compact_w_pg=swa_compact_w_pg,
+        pre_exp_fp8_act_scale=(
+            None if eff_pre_exp_fp4_scale is not None else st["pre_exp_fp8_act_scale"]
+        ),
+        pre_exp_fp4_act_scale=eff_pre_exp_fp4_scale,
         next_in_fp8_act_scale=st["next_in_fp8_act_scale"],
         chip_pair_moe=bool(chip_pair_moe),
         scoped_b3_wpre_shape=scoped_b3_wpre_shape,
