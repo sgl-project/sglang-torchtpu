@@ -33,6 +33,8 @@ from benchmark.tpu.recipe.configs.glm_5_3_flash.experimental.agentx_1m import (
 )
 from benchmark.tpu.recipe.configs.glm_5_3_flash.pd_pp8_tp8 import (
     DECODE_CONFIG as _BASE_DECODE,
+)
+from benchmark.tpu.recipe.configs.glm_5_3_flash.pd_pp8_tp8 import (
     PREFILL_CONFIG as _BASE_PREFILL,
 )
 
