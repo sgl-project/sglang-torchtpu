@@ -9728,14 +9728,6 @@ def _prefix_score_kernel(
                         x_tk = jnp.where(
                             tk_valid_mask, sc_f32, jnp.float32(-1e30)
                         )
-                        x_i32 = lax.bitcast_convert_type(x_tk, jnp.int32)
-                        s_ord = jnp.where(
-                            x_i32 >= 0, x_i32, x_i32 ^ jnp.int32(0x7FFFFFFF)
-                        )
-                        cur_k = (s_ord & jnp.int32(-256)) | (
-                            jnp.int32(255) - tk_iota_w
-                        )
-                        min_k = jnp.int32(-2147483648)
                         out_tk = jnp.zeros((8, 128), jnp.int32)
                         k_pack_cnt = (
                             max(topk_slices, topk_global_cand)
@@ -9749,22 +9741,28 @@ def _prefix_score_kernel(
                             ck, co = state
                             word = jnp.zeros((8,), jnp.uint32)
                             for b_i in range(n_pack_b):
-                                best = jnp.max(ck, axis=1)
-                                idx = jnp.int32(255) - (best & jnp.int32(0xFF))
+                                idx = jnp.argmax(ck, axis=1)
+                                if topk_global_cand > 0:
+                                    best_f = jnp.max(ck, axis=1)
+                                    x_i = lax.bitcast_convert_type(best_f, jnp.int32)
+                                    s_ord = jnp.where(
+                                        x_i >= 0, x_i, x_i ^ jnp.int32(0x7FFFFFFF)
+                                    )
+                                    co = jnp.where(
+                                        tk_iota_128
+                                        == (8 + w_idx * n_pack_b + b_i),
+                                        (s_ord & jnp.int32(-256))[:, None],
+                                        co,
+                                    )
                                 ck = jnp.where(
-                                    tk_iota_w == idx[:, None], min_k, ck
+                                    tk_iota_w == idx[:, None],
+                                    jnp.float32(-1e30),
+                                    ck,
                                 )
                                 word = word | (
                                     idx.astype(jnp.uint32)
                                     << jnp.uint32(8 * b_i)
                                 )
-                                if topk_global_cand > 0:
-                                    co = jnp.where(
-                                        tk_iota_128
-                                        == (8 + w_idx * n_pack_b + b_i),
-                                        (best & jnp.int32(-256))[:, None],
-                                        co,
-                                    )
                             co = jnp.where(
                                 tk_iota_128 == w_idx,
                                 word[:, None].astype(jnp.int32),
@@ -9772,19 +9770,13 @@ def _prefix_score_kernel(
                             )
                             return ck, co
 
-                        if n_tk_w <= 8:
-                            for w_idx in range(n_tk_w):
-                                cur_k, out_tk = _tk_word_1pass(
-                                    w_idx, (cur_k, out_tk)
-                                )
-                        else:
-                            _, out_tk = lax.fori_loop(
-                                0,
-                                n_tk_w,
-                                _tk_word_1pass,
-                                (cur_k, out_tk),
-                                unroll=False,
-                            )
+                        _, out_tk = lax.fori_loop(
+                            0,
+                            n_tk_w,
+                            _tk_word_1pass,
+                            (x_tk, out_tk),
+                            unroll=False,
+                        )
                         return out_tk
 
                     if (
