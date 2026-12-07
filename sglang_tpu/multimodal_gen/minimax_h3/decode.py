@@ -15,7 +15,10 @@ Runtime patch, tracked debt:
   answer each clip from the gathered units: slicing, assembly, blending and
   ``on_frames`` are the stock code, and every tile it slices is checked against
   the unit decoded for it, value for value. Each unit is one ``vae.decode``
-  call, as in the stock tiled decode, so the frames are bit-identical.
+  call, as in the stock tiled decode, so the frames are bit-identical; with
+  SGLANG_TPU_OPT_H3_VAE_DECODE_BATCH, on requests whose quality tier allows
+  the VAE fast path (minimax_h3/vae_opt.py), a rank decodes its units of a wave in
+  calls of several units, which moves rounding.
 - Upstream PR or issue: https://github.com/sgl-project/sglang/issues/55529
   (a tile decode schedule hook in the H3 video VAE).
 - Remove when: the H3 VAE's tiled decode schedules its units across clips or
@@ -56,6 +59,7 @@ def install(vae) -> None:
         from sglang.multimodal_gen.runtime.distributed import (
             get_decode_parallel_group_coordinator,
         )
+        from sglang_tpu.multimodal_gen.minimax_h3.vae_opt import decode_batch_units
 
         group = get_decode_parallel_group_coordinator()
         state = FlatDecodeState(
@@ -66,6 +70,7 @@ def install(vae) -> None:
             ),
             rank,
             lambda tensor: group.all_gather(tensor, separate_tensors=True),
+            batch=decode_batch_units(self),
         )
         self._tpu_flat_state = state
         try:
@@ -250,9 +255,11 @@ class FlatDecodeState:
 
     Each unit runs alone through ``vae.decode`` as in the stock tiled decode,
     and every rank's outputs come from equal-shape all-gathers, so the result
-    is bit-identical to the stock path. The tiles the stock code slices must
-    equal the decoded units: shapes are checked at once, values on the device
-    and read once after the decode (:meth:`finish`).
+    is bit-identical to the stock path; a larger ``batch`` decodes a rank's
+    units of a wave in calls of up to that many (minimax_h3/vae_opt.py
+    unit_calls), which moves only rounding. The tiles the stock code slices
+    must equal the decoded units: shapes are checked at once, values on the
+    device and read once after the decode (:meth:`finish`).
     """
 
     vae: object
@@ -260,6 +267,7 @@ class FlatDecodeState:
     waves: Sequence[Wave]
     rank: int
     all_gather: Callable[[torch.Tensor], Sequence[torch.Tensor]]
+    batch: int = 1  # units a decoder call takes (vae_opt.decode_batch_units)
     results: dict[int, torch.Tensor] = dataclasses.field(default_factory=dict)
     mismatches: list[torch.Tensor] = dataclasses.field(default_factory=list)
     wave: int = 0  # the next wave to decode
@@ -269,6 +277,9 @@ class FlatDecodeState:
     def _decode_wave(self, wave: Wave) -> None:
         # plan_waves deals every rank at least one unit of every wave.
         width = max(wave.counts)
+        if self.batch > 1:
+            self._gather(wave, self._decode_batched(wave, width))
+            return
         local = [self.vae.decode(self.plan.units[u]) for u in wave.units_of(self.rank)]
         if len(local) == width:
             stacked = torch.stack(local, dim=0)
@@ -277,9 +288,32 @@ class FlatDecodeState:
             torch.stack(local, dim=0, out=stacked[: len(local)])
             stacked[len(local) :].zero_()
         del local
+        self._gather(wave, stacked)
+
+    def _gather(self, wave: Wave, stacked: torch.Tensor) -> None:
         for src, tensors in enumerate(self.all_gather(stacked)):
             for k, unit in enumerate(wave.units_of(src)):
                 self.results[unit] = tensors[k]
+
+    def _decode_batched(self, wave: Wave, width: int) -> torch.Tensor:
+        """This rank's units of the wave in calls of up to ``batch`` units
+        (vae_opt.unit_calls), stacked [width, 1, ...] for the gather."""
+        from sglang_tpu.multimodal_gen.minimax_h3.vae_opt import unit_calls
+
+        mine = wave.units_of(self.rank)
+        stacked = None
+        latents = [self.plan.units[u] for u in mine]
+        for start, out in unit_calls(self.vae, latents, self.batch):
+            if stacked is None and out.shape[0] == width:
+                # One call holds the rank's whole wave: gather its output as is.
+                stacked = out.unsqueeze(1)
+                continue
+            if stacked is None:
+                stacked = out.new_empty((width, 1, *out.shape[1:]))
+            stacked[start : start + out.shape[0]].copy_(out.unsqueeze(1))
+        if len(mine) < width:
+            stacked[len(mine) :].zero_()
+        return stacked
 
     def next_clip_tiles(self, tiles, tile_indices) -> list[torch.Tensor]:
         """The stock tiled decode's ``_run_tile_tasks``: the next clip's decoded

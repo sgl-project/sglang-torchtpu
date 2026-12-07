@@ -22,16 +22,26 @@ Runtime patch, tracked debt:
     has 13, over int16 copies of the block weights that the fp16 weights then
     view (to_qkv's, w1's and w2's also as exact bf16 hi + lo where memory
     allows). It needs q/k norms that are parameter-free RMSNorms over 64-wide
-    heads (the flash kernel's fixed softmax shift).
+    heads (the flash kernel's fixed softmax shift);
+  - SGLANG_TPU_ENABLE_H3_VAE_BLOCK_COMPILE: each ViT block is torch.compiled
+    (static shapes, one graph); the blocks run eagerly again if a compiled
+    call raises;
+  - SGLANG_TPU_OPT_H3_VAE_DECODE_BATCH: a rank's units of a gather wave
+    (minimax_h3/decode.py) go through the decoder in near-equal calls of up to N
+    units, as far as free device memory covers; a call that raises, or whose
+    output raises when waited on, is redone unit by unit and ends batching for
+    the process.
 - Upstream PR or issue: none.
 - Remove when: torch_tpu has an fp16 flash SDPA at least as precise as its
   fp16 math path, XLA's fp16 dot runs at bf16 MXU speed with one rounding and
-  fuses the block's norms, RoPE and residual adds, and the H3 decoder disables
+  fuses the block's norms, RoPE and residual adds, VAEs have a platform compile
+  path that batches tiles within a memory budget, and the H3 decoder disables
   autocast for its projections on every device.
 """
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import types
 
@@ -59,11 +69,17 @@ FLASH_MAX_TOKENS = 2048
 
 @dataclasses.dataclass
 class FastPath:
-    """One installed VAE's gate and flags (read at install)."""
+    """One installed VAE's gate, flags (read at install) and compiled blocks."""
 
     gate: object
     fp32_projections: bool
     fused: bool
+    compile: bool = False
+    batch: int = 1
+    compiled_blocks: list | None = None
+    compile_tried: bool = False
+    # Whether the last gated decode ran the fused blocks: sizes batched calls.
+    last_fused: bool = False
 
 
 # While a gated vae.decode runs, the options it takes (module constants to
@@ -78,6 +94,9 @@ _fused_decoders: dict[int, bool] = {}
 # The least headroom under a decode stage's reserved peak seen so far, with the
 # weights unsplit (note_stage_room); None until a stage ran on a device.
 _stage_room = None
+# A batched call raised (its error): the rest of the process decodes unit by
+# unit. Only the message is kept, so no traceback holds the call's tensors.
+_batch_failed: list[str] = []
 _warned: set[str] = set()
 
 
@@ -93,8 +112,10 @@ def install(vae) -> FastPath | None:
         gate=VaeFastPathGate(),
         fp32_projections=bool(tpu_envs.SGLANG_TPU_ENABLE_H3_VAE_FP32_PROJECTIONS.get()),
         fused=bool(tpu_envs.SGLANG_TPU_OPT_H3_VAE_FUSED_LINEARS.get()),
+        compile=bool(tpu_envs.SGLANG_TPU_ENABLE_H3_VAE_BLOCK_COMPILE.get()),
+        batch=max(1, int(tpu_envs.SGLANG_TPU_OPT_H3_VAE_DECODE_BATCH.get() or 0)),
     )
-    if not (path.fp32_projections or path.fused):
+    if not (path.fp32_projections or path.fused or path.compile or path.batch > 1):
         return None
     # A gate of its own: the VAE's _sgl_gate also turns on the stock tiled
     # decode's CUDA batch caps (decoder_tile_batch, window_batch).
@@ -105,16 +126,23 @@ def install(vae) -> FastPath | None:
     if path.fp32_projections:
         for linear in (decoder.x_embedder, decoder.proj_out):
             linear.forward = types.MethodType(_projection_forward, linear)
-    if path.fused:
+    if path.fused or path.compile:
         decoder.forward_transformer_blocks = types.MethodType(
             forward_transformer_blocks, decoder
         )
+        decoder._sgl_tpu_fast_path = path
+    if path.fused:
         for block in decoder.transformer_blocks:
             block.forward = types.MethodType(_block_forward, block)
     logger.info(
-        "MiniMax H3 video VAE fast path: fp32 projections %s, fused ViT blocks %s "
-        "(requests at quality lossless or high)",
-        *("on" if on else "off" for on in (path.fp32_projections, path.fused)),
+        "MiniMax H3 video VAE fast path: fp32 projections %s, fused ViT blocks %s, "
+        "block compile %s, %d units a decoder call (requests at quality lossless "
+        "or high)",
+        *(
+            "on" if on else "off"
+            for on in (path.fp32_projections, path.fused, path.compile)
+        ),
+        path.batch,
         **_ALL_RANKS,
     )
     return path
@@ -132,7 +160,9 @@ def routed_decode(vae, z):
     path = fast_path_of(vae)
     if path is None:
         return type(vae).decode(vae, z)
-    fused = path.fused and _fused_wanted(vae, z)
+    fused = path.last_fused = path.fused and _fused_wanted(vae, z)
+    if path.compile and not path.compile_tried:
+        _compile_blocks(vae, path)
     previous = (_fp32_active, _fused_active)
     _fp32_active, _fused_active = path.fp32_projections, fused
     try:
@@ -151,23 +181,85 @@ def _projection_forward(linear, x):
     return torch.nn.Linear.forward(linear, x)
 
 
+# ---------------------------------------------------------------------------
+# Block compile
+# ---------------------------------------------------------------------------
+
+
+def _compile_blocks(vae, path: FastPath) -> None:
+    """Each ViT decoder block's ``_call_impl`` torch.compiled once: what
+    nn.Module.compile stores, kept here so that only gated decodes run it
+    ("exact" requests keep the eager blocks)."""
+    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+        is_layerwise_offloaded_module,
+    )
+    from sglang.multimodal_gen.runtime.platforms import current_platform
+
+    path.compile_tried = True
+    # Layerwise offload swaps block weights under hooks a compiled block bakes in.
+    if is_layerwise_offloaded_module(vae):
+        return
+    # Static shapes: a program per batch size. Not fullgraph, so that a variant
+    # past dynamo's recompile limit runs eagerly instead of raising (which
+    # would drop every compiled block for the process).
+    kwargs = {"backend": current_platform.get_compile_backend(), "dynamic": False}
+    blocks = list(vae.decoder.transformer_blocks)
+    path.compiled_blocks = [torch.compile(b._call_impl, **kwargs) for b in blocks]
+    logger.info(
+        "MiniMax H3 video VAE: compiling %d ViT decoder blocks",
+        len(blocks),
+        **_ALL_RANKS,
+    )
+
+
+def _run_blocks(decoder, hidden_states, rotary_pos_emb):
+    """The blocks through their compiled calls in a gated decode, else the
+    stock loop. A failed compiled call reruns eagerly; the compiles are
+    dropped only if that rerun works (an error the eager blocks raise too, such
+    as running out of memory at one batch size, is not the compile's)."""
+    path = getattr(decoder, "_sgl_tpu_fast_path", None)
+    compiled = path.compiled_blocks if path is not None and path.gate.enabled else None
+    stock = type(decoder).forward_transformer_blocks
+    if not compiled:
+        return stock(decoder, hidden_states, rotary_pos_emb)
+    error = None
+    try:
+        h = hidden_states
+        for call in compiled:
+            h = call(h, rotary_pos_emb)
+        return h
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    # Outside the handler: the failed call's tensors are released first. Blocks
+    # do not write their inputs, so the eager rerun starts clean. Its own errors
+    # raise at the wait (TPU defers them), before the compiles are dropped.
+    output = stock(decoder, hidden_states, rotary_pos_emb)
+    _wait_for(output)
+    path.compiled_blocks = None
+    logger.warning(
+        "MiniMax H3 compiled ViT decoder block failed (%s); decoding eagerly",
+        error,
+        **_ALL_RANKS,
+    )
+    return output
+
+
 def forward_transformer_blocks(decoder, hidden_states, rotary_pos_emb):
     """ViT3DDecoder.forward_transformer_blocks: when every block runs fused,
     the residual stream is padded to the fused rows and the qkv tables are made
-    once for all of them."""
-    stock = type(decoder).forward_transformer_blocks
+    once for all of them; the blocks run through :func:`_run_blocks`."""
     blocks = list(decoder.transformer_blocks)
     if not (
         _fused_active
         and blocks
         and all(fused_block_fits(b, hidden_states, rotary_pos_emb) for b in blocks)
     ):
-        return stock(decoder, hidden_states, rotary_pos_emb)
+        return _run_blocks(decoder, hidden_states, rotary_pos_emb)
     tokens = hidden_states.shape[1]
     rows = _fused_rows(tokens)
     rope = (*rotary_pos_emb[:2], fused_tables(rotary_pos_emb, rows))
     h = torch.nn.functional.pad(hidden_states, (0, 0, 0, rows - tokens))
-    return stock(decoder, h, rope)[:, :tokens]
+    return _run_blocks(decoder, h, rope)[:, :tokens]
 
 
 # ---------------------------------------------------------------------------
@@ -252,10 +344,11 @@ def _hold_fused_operands(vae, z) -> bool:
     tensor is a copy on TPU); an fp16 weight becomes a view of its buffer.
     to_qkv's, w1's and w2's weights are held as their exact bf16 hi and lo
     [2, n, k] instead (4 bytes a weight more) where a decode stage has left
-    room under its peak (:func:`note_stage_room`; before one has, room beside a
-    decoder call) and always off device, else split in each block program (one
-    block's copies at a time) where free memory takes that, or in the kernels:
-    the same output. to_qkv's bias is [8, heads * 64] (rows q, k, v, 0...).
+    room under its peak (:func:`note_stage_room`; before one has, room beside
+    the decoder call the batched decode plans) and always off device, else
+    split in each block program (one block's copies at a time) where free
+    memory takes that, or in the kernels: the same output. to_qkv's bias is
+    [8, heads * 64] (rows q, k, v, 0...).
     False if a bias is missing or an int16 copy of a non-fp16 weight does not
     fit."""
     from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
@@ -275,7 +368,7 @@ def _hold_fused_operands(vae, z) -> bool:
     room = peak_headroom_bytes(device)
     stage = _stage_room
     if stage is None and room is not None:
-        stage = room - unit_call_bytes(vae, z)
+        stage = room - decode_batch_units(vae) * unit_call_bytes(vae, z, fused=True)
     extra = sum(4 * m.weight.numel() for m in targets)
     split = room is None or min(stage, room) - extra >= SPLIT_RESERVE_BYTES
     stale = [
@@ -319,11 +412,14 @@ def _hold_fused_operands(vae, z) -> bool:
 
                 synchronize([m.h3_weight_bits, m.h3_bias_bits], wait=False)
     # One block's copies inside its program: room beside the batched call.
-    block = 4 * sum(m.weight.numel() for m in targets) // len(blocks)
-    free = free_device_bytes(device)
-    roomy = free is None or free >= block + DECODE_CALL_RESERVE_BYTES
-    for m in targets:
-        m._h3_split_in_graph = roomy and m.h3_weight_bits.dim() == 2
+    # Decided as the operands are held, not each decode: compiled blocks guard
+    # on it.
+    if stale:
+        block = 4 * sum(m.weight.numel() for m in targets) // len(blocks)
+        free = free_device_bytes(device)
+        roomy = free is None or free >= block + DECODE_CALL_RESERVE_BYTES
+        for m in targets:
+            m._h3_split_in_graph = roomy and m.h3_weight_bits.dim() == 2
     return True
 
 
@@ -456,7 +552,7 @@ def _block_forward(block, hidden_states, rotary_pos_emb=None):
 
 
 # ---------------------------------------------------------------------------
-# Device memory
+# Device memory and batched decoder calls
 # ---------------------------------------------------------------------------
 
 
@@ -488,11 +584,13 @@ def _warn_once(key: str, message: str, *args) -> None:
         logger.warning(message, *args, **_ALL_RANKS)
 
 
-def unit_call_bytes(vae, latent: torch.Tensor) -> int:
+def unit_call_bytes(vae, latent: torch.Tensor, fused: bool | None = None) -> int:
     """Device bytes one unit of ``latent``'s shape adds to a decoder call,
-    conservatively: two fp32 attention score buffers (none with the fused
-    blocks), the block's widest activations and the fp32 output with its
-    unpatchify copy. About 1.05e9 bytes for a 1344x768 unit, 0.23e9 fused."""
+    conservatively: two fp32 attention score buffers (none where the call runs
+    the fused blocks: ``fused``, by default as the last gated decode did, and
+    tokens the flash kernel takes), the block's widest activations and the
+    fp32 output with its unpatchify copy. About 1.05e9 bytes for a 1344x768
+    unit, 0.23e9 fused."""
     decoder = vae.decoder
     _, _, frames, height, width = latent.shape
     tokens = frames * height * width + int(decoder.num_register_tokens or 0) + 1
@@ -505,8 +603,112 @@ def unit_call_bytes(vae, latent: torch.Tensor) -> int:
     attn = blocks[0].attn
     inner = attn.attn_inner_dim
     ffn = blocks[0].ff.w1.out_features
-    path = getattr(vae, "_sgl_tpu_fast_path", None)
-    fused = path is not None and path.fused and _fused_decoders.get(id(vae))
+    if fused is None:
+        path = getattr(vae, "_sgl_tpu_fast_path", None)
+        fused = path is not None and path.last_fused
+    fused = fused and tokens <= FLASH_MAX_TOKENS
     scores = 0 if fused else 2 * attn.heads * tokens * tokens * 4
     activations = tokens * (26 * inner + 3 * ffn)
     return scores + activations + 2 * out
+
+
+def decode_batch_units(vae) -> int:
+    """Units a decoder call takes in a gated decode (1: one a call)."""
+    path = fast_path_of(vae)
+    if path is None or _batch_failed:
+        return 1
+    return path.batch
+
+
+def call_sizes(count: int, cap: int) -> list[int]:
+    """Near-equal decoder-call sizes of at most ``cap`` units covering ``count``."""
+    if count <= 0:
+        return []
+    cap = max(1, int(cap))
+    calls = -(-count // cap)
+    size, extra = divmod(count, calls)
+    return [size + 1] * extra + [size] * (calls - extra)
+
+
+def _fitting_units(vae, latent: torch.Tensor, planned: int) -> int:
+    """Up to ``planned`` units whose decoder call the free device memory covers."""
+    if planned <= 1:
+        return 1
+    free = free_device_bytes(latent.device)
+    if free is None:
+        return planned
+    per_unit = unit_call_bytes(vae, latent)
+    fits = max(1, (free - DECODE_CALL_RESERVE_BYTES) // per_unit)
+    if fits < planned:
+        _warn_once(
+            "memory",
+            "MiniMax H3 batched decode: %.1f GiB free covers %d of %d units "
+            "(%.2f GiB a unit + %.0f GiB reserve); decoding %d a call",
+            free / 2**30,
+            fits,
+            planned,
+            per_unit / 2**30,
+            DECODE_CALL_RESERVE_BYTES / 2**30,
+            min(fits, planned),
+        )
+    return int(min(fits, planned))
+
+
+def _wait_for(output: torch.Tensor) -> None:
+    """Wait for a decoder call's output on TPU, so that the call's errors raise
+    here. torch_tpu defers the call: a failed call (out of device memory, say)
+    raises where its output is waited on, then once more at the next
+    synchronization (its first failed op's error). That one is taken here too,
+    so that the reads after a failure start clean."""
+    if output.device.type != "tpu":
+        return
+    from torch_tpu._internal.sync.sync import synchronize
+
+    try:
+        synchronize([output], wait=True)
+    except Exception:
+        with contextlib.suppress(Exception):
+            torch.accelerator.synchronize()
+        raise
+
+
+def unit_calls(vae, latents, cap: int):
+    """Decode ``latents`` (one unit each, ``[1, C, T, h, w]``) in calls of up
+    to ``cap`` units; yield ``(index of the call's first unit, [n, ...]
+    output)``. Calls are near-equal splits of the units left
+    (:func:`call_sizes`), each capped by the free device memory
+    (:func:`_fitting_units`); a one-unit call is the stock ``vae.decode``. A
+    call of several units that raises, or whose output raises when waited on
+    (:func:`_wait_for`), is redone unit by unit, and later calls take one
+    unit."""
+    index = 0
+    count = len(latents)
+    while index < count:
+        cap = 1 if _batch_failed else cap
+        size = _fitting_units(vae, latents[index], call_sizes(count - index, cap)[0])
+        if size <= 1:
+            yield index, vae.decode(latents[index])
+            index += 1
+            continue
+        error = None
+        try:
+            output = vae.decode(torch.cat(list(latents[index : index + size]), dim=0))
+            _wait_for(output)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        if error is not None:
+            # Outside the handler: the failed call's tensors are released first.
+            _batch_failed.append(error)
+            logger.warning(
+                "MiniMax H3 batched decode of %d units failed (%s); decoding unit "
+                "by unit from here on",
+                size,
+                error,
+                **_ALL_RANKS,
+            )
+            for k in range(size):
+                yield index + k, vae.decode(latents[index + k])
+            index += size
+            continue
+        yield index, output
+        index += size
