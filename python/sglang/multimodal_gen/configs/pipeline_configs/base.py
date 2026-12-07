@@ -142,6 +142,8 @@ def maybe_unpad_latents(latents, batch):
 class PipelineConfig:
     """The base configuration class for a generation pipeline."""
 
+    # Pipelines whose model code shards with tensor parallelism on TPU set this.
+    supports_tpu_tensor_parallel: ClassVar[bool] = False
     native_only_components: ClassVar[tuple[str, ...]] = ()
     # Default task; supported_task_types is a model capability, not a user knob.
     task_type: ModelTaskType = ModelTaskType.I2I
@@ -660,6 +662,13 @@ class PipelineConfig:
         Override to suppress (return None) or modify the mask per model.
         """
         return text_inputs.get("attention_mask")
+
+    def get_text_encoder_position_ids(
+        self, text_inputs: dict, encoder_index: int, text_encoder
+    ) -> "torch.Tensor | None":
+        """Return position ids for ``text_encoder`` from the host tokenizer or
+        processor outputs, or None to let the encoder derive them."""
+        return None
 
     def build_text_conditioning_mask(
         self,
