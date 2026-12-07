@@ -228,13 +228,6 @@ class TpuFlywheelDsaAttnBackend(TpuPallasSparseMlaAttnBackend):
         # The attention token split runs the in-tree window kernel.
         self._attn_split_world = 0
 
-    def init_forward_metadata(self, forward_batch: ForwardBatch):
-        if forward_batch.forward_mode.is_mixed():
-            raise NotImplementedError(
-                "The flywheel DSA backend does not serve mixed batches."
-            )
-        super().init_forward_metadata(forward_batch)
-
     def _forward_mla(
         self,
         q: torch.Tensor,

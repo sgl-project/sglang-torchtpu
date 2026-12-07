@@ -235,13 +235,6 @@ class TpuFlywheelMlaAttnBackend(TpuPallasMlaAttnBackend):
     def _build_kernel_op(self):
         return _get_flywheel_mla_op()
 
-    def init_forward_metadata(self, forward_batch: ForwardBatch):
-        if forward_batch.forward_mode.is_mixed():
-            raise NotImplementedError(
-                "The flywheel MLA backend does not serve mixed batches."
-            )
-        super().init_forward_metadata(forward_batch)
-
     def _forward_mla(
         self,
         q: torch.Tensor,

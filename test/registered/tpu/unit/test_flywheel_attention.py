@@ -194,6 +194,17 @@ class TestFlywheelFusedCacheAttention(unittest.TestCase):
         )
         self.assertIsInstance(kernel, int)
 
+    def test_mixed_batch_decode_rows_last(self):
+        # A mixed batch runs as an extend: its prefill chunks first, then its
+        # running requests as one-token rows.
+        self._run_step(
+            is_decode=False,
+            q_lens=[200, 37, 1, 1, 1],
+            kv_lens=[600, 37, 129, 300, 2],
+            num_tokens=256,
+            bs=8,
+        )
+
     def test_extend_onto_cached_prefix(self):
         kernel = self._run_step(
             is_decode=False,

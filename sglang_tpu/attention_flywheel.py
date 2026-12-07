@@ -329,8 +329,6 @@ def validate_flywheel_server_args(cfg) -> None:
         "decode context parallelism": cfg.dcp_size > 1,
         "prefill context parallelism": cfg.attn_cp_size > 1,
         "DP attention": cfg.attn_dp_size > 1,
-        # A mixed batch puts its decode rows last; the decode kernel takes them first.
-        "--enable-mixed-chunk": cfg.enable_mixed_chunk,
         "hierarchical cache": cfg.enable_hierarchical_cache,
         "--enable-unified-memory": cfg.enable_unified_memory,
     }
@@ -424,11 +422,7 @@ class TpuFlywheelAttnBackend(BaseTpuPallasRpaAttnBackend):
         return run
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
-        if forward_batch.forward_mode.is_mixed():
-            raise NotImplementedError(
-                "The flywheel attention backend does not serve mixed batches: "
-                "their decode rows come last, and its decode kernel takes them first."
-            )
+        # A mixed batch runs as an extend: its decode rows are one-token rows.
         super().init_forward_metadata(forward_batch)
         base = self.forward_metadata
         self.forward_metadata = FlywheelForwardMetadata(
