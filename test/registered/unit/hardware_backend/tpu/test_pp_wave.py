@@ -486,6 +486,33 @@ class TestWaveAuxSlots(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "carries 8 aux columns, got 4"):
             wave.merge(tensors)
 
+    def test_an_mhc_wave_keeps_the_aux_slots_at_the_hidden_size(self):
+        """A model that hands on several mHC streams still captures one
+        hidden-size state per slot, the width warmup and the PP profile trace."""
+        wave = PPAuxWave(
+            rank=0,
+            size=3,
+            rows=ROWS,
+            hidden=4 * HIDDEN,
+            aux_hidden=HIDDEN,
+            num_aux=2,
+            dtype=torch.float32,
+            device=torch.device("cpu"),
+            launcher=lambda x: x,
+        )
+        warm = wave.warmup_tensors(ROWS)
+        self.assertEqual(warm["hidden_states"].shape, (ROWS, 4 * HIDDEN))
+        self.assertEqual(warm[AUX_HIDDEN_STATES_PROXY_KEY].shape, (ROWS, 2 * HIDDEN))
+        hidden, aux = wave.merge(
+            {
+                "hidden_states": torch.ones((ROWS, 4 * HIDDEN)),
+                "residual": torch.ones((ROWS, 4 * HIDDEN)),
+                AUX_HIDDEN_STATES_PROXY_KEY: torch.ones((ROWS, 2 * HIDDEN)),
+            }
+        )
+        self.assertEqual(hidden.shape, (ROWS, 4 * HIDDEN))
+        self.assertEqual(aux.shape, (ROWS, 2 * HIDDEN))
+
     def test_received_pieces_are_their_own_buffers(self):
         """torch_tpu hands a view of a shared buffer to an executable as the
         buffer's base, so a piece sliced out of one hand-off buffer fails at the
