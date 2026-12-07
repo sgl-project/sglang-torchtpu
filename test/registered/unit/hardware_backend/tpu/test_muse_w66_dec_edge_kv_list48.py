@@ -838,3 +838,225 @@ def test_dec_edge_w26_ops_routing_prewarm_and_fp_cache():
     assert res_kn is not None and res_kn[2] == 4
     assert seen_fp_arg == [fp_cached]
     assert len(pend_out) == 4 and all(e[7] is kv_ret and e[13] == i for i, e in enumerate(pend_out))
+
+
+def test_dec_edge_w27_unified_fused_ksum_parity_and_aot():
+    """Verify fused Quest k_summary inside write_decode_kv_unified_6d_stack_jax (interpret on_wait, AOT, ops routing)."""
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    import ml_dtypes
+    import torch
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, PartitionSpec as P
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from sglang_tpu.muse_megakernel.decode import b1_moe_ops
+    from sglang_tpu.muse_megakernel.decode.b1_moe_b2_kernel import write_decode_kv_multi_layer_jax
+    from sglang_tpu.muse_megakernel.decode.b1_moe_kernel import write_decode_kv_unified_6d_stack_jax
+    from sglang_tpu.muse_megakernel.decode.quest_k_summary_kernel import (
+        update_quest_k_summary_multi_layer_jax,
+    )
+
+    ip = pltpu.InterpretParams(dma_execution_mode="on_wait", detect_races=True, uninitialized_memory="nan")
+    f8 = ml_dtypes.float8_e4m3fn
+
+    for bd4, n_sub, B, n_live, cq_gap in (
+        (True, 4, 32, 19, False),
+        (True, 8, 16, 10, True),
+        (False, 4, 32, 32, False),
+        (True, 1, 16, 13, False),
+    ):
+        d2 = not bd4
+        pack = 4 if bd4 else 2
+        phys = 128 if bd4 else 256
+        psize = phys * pack
+        sub_toks = psize // n_sub
+        rng = np.random.default_rng(2700 + B + n_sub + (1 if bd4 else 0))
+        n_swa, n_ful, n_stack = 6, 4, 8
+        pps = 2
+        n_blk = B * pps + 8
+        kvl_np = np.zeros((B,), np.int32)
+        pat = np.array([1, sub_toks + 1, psize + 1, sub_toks, psize, 17, 300, 513], np.int32)
+        kvl_np[:n_live] = pat[np.arange(n_live) % len(pat)]
+        pg_s = rng.permutation(n_blk)[: B * pps].astype(np.int32)
+        pg_f = rng.permutation(n_blk)[: B * pps].astype(np.int32)
+        cq_np = (
+            np.array([0, 0, 1, 2, 2, 3, 4, 5, 6, 7, 8, 8, 8, 8, 8, 8, 8], np.int32)
+            if cq_gap
+            else np.concatenate([np.arange(n_live + 1), np.full((B - n_live,), n_live)], dtype=np.int32)
+        )
+        ckv = jnp.arange(B + 1, dtype=jnp.int32) * (pps * psize)
+        dist = jnp.asarray([n_live, n_live, n_live], dtype=jnp.int32)
+
+        cs = jax.lax.bitcast_convert_type(jnp.full((n_blk * n_swa, 1, phys, 1, 4, 128), 0x38, np.uint8), f8)
+        cf = jax.lax.bitcast_convert_type(jnp.full((n_blk * n_ful, 1, phys, 1, 4, 128), 0x38, np.uint8), f8)
+        ks_arr = jax.lax.bitcast_convert_type(jnp.asarray(rng.integers(0x20, 0x4E, size=(n_stack, B, 1, 4, 128), dtype=np.uint8)), f8)
+        e0 = jax.lax.bitcast_convert_type(jnp.asarray(rng.integers(0x20, 0x4E, size=(B, 1, 4, 128), dtype=np.uint8)), f8)
+        e1 = jax.lax.bitcast_convert_type(jnp.asarray(rng.integers(0x20, 0x4E, size=(B, 1, 4, 128), dtype=np.uint8)), f8)
+        ksum_np = rng.integers(0x20, 0x4E, size=(n_blk * n_ful, n_sub, 256), dtype=np.uint8)
+        for s in range(n_live):
+            if cq_np[s + 1] - cq_np[s] == 1 and kvl_np[s] > 0 and ((kvl_np[s] - 1) % sub_toks) == 0:
+                pos = int(kvl_np[s]) - 1
+                pg = int(pg_f[s * pps + pos // psize])
+                si = (pos % psize) // sub_toks
+                for fi in range(n_ful):
+                    ksum_np[pg + fi * n_blk, si, :] = 0x7F
+        ksum_0 = jax.lax.bitcast_convert_type(jnp.asarray(ksum_np), f8)
+        s_lofs = jnp.arange(n_swa, dtype=jnp.int32) * n_blk
+        f_lofs = jnp.arange(n_ful, dtype=jnp.int32) * n_blk
+        src_list = [n_stack] + list(range(n_stack)) + [n_stack + 1]
+        all_kv = tuple(ks_arr[i] for i in range(n_stack)) + (e0, e1)
+
+        ref_s = write_decode_kv_multi_layer_jax(
+            tuple(all_kv[i] for i in src_list[:n_swa]), cs, jnp.asarray(kvl_np), jnp.asarray(pg_s),
+            jnp.asarray(cq_np), ckv, dist, layer_ids=s_lofs, kv_pack_dense2=d2, kv_pack_bd4=bd4,
+            assume_decode_q1=True, interpret=ip,
+        )
+        ref_f = write_decode_kv_multi_layer_jax(
+            tuple(all_kv[i] for i in src_list[n_swa:]), cf, jnp.asarray(kvl_np), jnp.asarray(pg_f),
+            jnp.asarray(cq_np), ckv, dist, layer_ids=f_lofs, kv_pack_dense2=d2, kv_pack_bd4=bd4,
+            assume_decode_q1=True, interpret=ip,
+        )
+        if cq_gap:
+            ks_host = np.asarray(ksum_0).copy()
+            for s in range(n_live):
+                if cq_np[s + 1] - cq_np[s] != 1 or kvl_np[s] <= 0:
+                    continue
+                pos = int(kvl_np[s]) - 1
+                pg = int(pg_f[s * pps + pos // psize])
+                si = (pos % psize) // sub_toks
+                fr = (pos % sub_toks) == 0
+                for fi in range(n_ful):
+                    k = np.asarray(all_kv[src_list[n_swa + fi]])[cq_np[s], 0, 0, :].astype(np.float32)
+                    if bd4:
+                        k[64:] = k[:64]
+                    r = pg + fi * n_blk
+                    row = (
+                        np.concatenate([k, k])
+                        if fr
+                        else np.concatenate(
+                            [np.maximum(ks_host[r, si, :128].astype(np.float32), k), np.minimum(ks_host[r, si, 128:].astype(np.float32), k)]
+                        )
+                    )
+                    ks_host[r, si, :] = row.astype(f8)
+            ref_ks = jax.lax.bitcast_convert_type(jnp.asarray(ks_host.view(np.uint8)), f8)
+        else:
+            ref_ks = update_quest_k_summary_multi_layer_jax(
+                tuple(all_kv[i] for i in src_list[n_swa:]), (ksum_0,), jnp.asarray(kvl_np), jnp.asarray(pg_f),
+                jnp.asarray(cq_np), ckv, dist, page_size=psize, kv_pack_bd4=bd4, interpret=ip, layer_page_offsets=f_lofs,
+            )[0]
+
+        got_s, got_f, got_ks = write_decode_kv_unified_6d_stack_jax(
+            ks_arr, (e0, e1), cs, cf, jnp.asarray(kvl_np), jnp.asarray(pg_s), jnp.asarray(pg_f),
+            jnp.asarray(cq_np), ckv, dist, jnp.asarray(src_list, np.int32),
+            jnp.concatenate([s_lofs, f_lofs]),
+            n_swa=n_swa, n_ful=n_ful, kv_pack_dense2=d2, kv_pack_bd4=bd4,
+            assume_decode_q1=True, k_summary_root=ksum_0, interpret=ip,
+        )
+        assert np.array_equal(np.asarray(ref_s).view(np.uint8), np.asarray(got_s).view(np.uint8))
+        assert np.array_equal(np.asarray(ref_f).view(np.uint8), np.asarray(got_f).view(np.uint8))
+        assert np.array_equal(np.asarray(ref_ks).view(np.uint8), np.asarray(got_ks).view(np.uint8))
+
+    # TPU7x AOT B=384 (1K/8K1K) + B=256/384/512 (256K LC pps=544) with k_summary_root.
+    tpu_devs = topologies.get_topology_desc("tpu7x:2x2x2", platform="tpu").devices
+    mesh = Mesh(np.array(tpu_devs[:1]), ("x",))
+    for B_aot, pps_aot in ((384, 1), (256, 544), (384, 544), (512, 544)):
+        ks_s = jax.ShapeDtypeStruct((60, B_aot, 1, 4, 128), f8)
+        e0_s = jax.ShapeDtypeStruct((B_aot, 1, 4, 128), f8)
+        e1_s = jax.ShapeDtypeStruct((B_aot, 1, 4, 128), f8)
+        cs_s = jax.ShapeDtypeStruct((64 * 46, 1, 128, 1, 4, 128), f8)
+        cf_s = jax.ShapeDtypeStruct((64 * 16, 1, 128, 1, 4, 128), f8)
+        kr_s = jax.ShapeDtypeStruct((64 * 16, 4, 256), f8)
+        kvl_s = jax.ShapeDtypeStruct((B_aot,), jnp.int32)
+        pg_s = jax.ShapeDtypeStruct((B_aot * pps_aot,), jnp.int32)
+        cq_s = jax.ShapeDtypeStruct((B_aot + 1,), jnp.int32)
+        dist_s = jax.ShapeDtypeStruct((3,), jnp.int32)
+        srows_s = jax.ShapeDtypeStruct((62,), jnp.int32)
+        lids_s = jax.ShapeDtypeStruct((62,), jnp.int32)
+        with mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7):
+            comp = jax.jit(
+                jax.shard_map(
+                    lambda ks, e0, e1, cs, cf, kr, kl, ps, pf, cq, ck, dt, sr, li: write_decode_kv_unified_6d_stack_jax(
+                        ks, (e0, e1), cs, cf, kl, ps, pf, cq, ck, dt, sr, li,
+                        n_swa=46, n_ful=16, kv_pack_bd4=True, assume_decode_q1=True, k_summary_root=kr,
+                    ),
+                    mesh=mesh, in_specs=(P(),) * 14, out_specs=(P(), P(), P()), check_vma=False,
+                ),
+                donate_argnums=(3, 4, 5),
+            ).lower(ks_s, e0_s, e1_s, cs_s, cf_s, kr_s, kvl_s, pg_s, pg_s, cq_s, cq_s, dist_s, srows_s, lids_s).compile()
+        hlo = comp.as_text()
+        assert "StepC_write_kv_unified_6d_stack_bd4-p_512-s_46-f_16-e_2-ks4" in hlo
+        if pps_aot > 1:
+            assert f"s32[{2 * B_aot * pps_aot}" not in hlo
+
+    # Schema, FakeTensorMode, and torch.compile routing skipping _flush_quest_k_summaries.
+    fake_calls: list[tuple] = []
+    with (
+        mock.patch.dict(b1_moe_ops._STEP_C_KV_WRITE_UNIFIED_6D_STACK_OPS, {}, clear=True),
+        mock.patch(
+            "torch_tpu._internal.pallas.custom_jax_kernel",
+            side_effect=lambda fn, **kw: (fake_calls.append((kw["donate_argnums"], kw["input_output_aliases"], list(fn.__signature__.parameters))) or fn),
+        ),
+    ):
+        op_ks = b1_moe_ops.get_step_c_kv_write_unified_6d_stack_op(46, 16, 2, kv_pack_bd4=True, has_k_summary=True)
+        assert fake_calls[0][0] == (3, 4, 5)
+        assert fake_calls[0][1] == {3: 0, 4: 1, 5: 2}
+        assert "k_summary_root" in fake_calls[0][2]
+        with FakeTensorMode():
+            assert op_ks(
+                torch.empty((60, 64, 1, 4, 128), dtype=torch.float8_e4m3fn),
+                torch.empty((64, 1, 4, 128), dtype=torch.float8_e4m3fn),
+                torch.empty((64, 1, 4, 128), dtype=torch.float8_e4m3fn),
+                torch.empty((16, 46, 128, 1, 4, 128), dtype=torch.float8_e4m3fn),
+                torch.empty((16, 16, 128, 1, 4, 128), dtype=torch.float8_e4m3fn),
+                torch.empty((16, 4, 256), dtype=torch.float8_e4m3fn),
+                torch.empty((64,), dtype=torch.int32),
+                torch.empty((64,), dtype=torch.int32),
+                torch.empty((64,), dtype=torch.int32),
+                torch.empty((65,), dtype=torch.int32),
+                torch.empty((65,), dtype=torch.int32),
+                torch.empty((3,), dtype=torch.int32),
+                torch.empty((62,), dtype=torch.int32),
+                torch.empty((62,), dtype=torch.int32),
+            ) is None
+
+    c_swa = torch.zeros((8, 46, 128, 1, 4, 128), dtype=torch.float8_e4m3fn)
+    c_ful = torch.zeros((8, 16, 128, 1, 4, 128), dtype=torch.float8_e4m3fn)
+    k_root = torch.zeros((128, 4, 256), dtype=torch.float8_e4m3fn)
+    kvl = torch.zeros((64,), dtype=torch.int32)
+    pg_s = torch.zeros((64,), dtype=torch.int32)
+    pg_f = torch.zeros((64,), dtype=torch.int32)
+    cq = torch.arange(65, dtype=torch.int32)
+    ckv = torch.arange(65, dtype=torch.int32) * 512
+    dist = torch.tensor([64, 64, 64], dtype=torch.int32)
+    lids_s = [torch.tensor(i, dtype=torch.int32) for i in range(46)]
+    lids_f = [torch.tensor(i * 8, dtype=torch.int32) for i in range(16)]
+    swa_slots = [i for i in range(60) if (i % 4) != 2][:45]
+    ful_slots = [i for i in range(60) if i not in swa_slots][:15]
+    seen_ks_uni: list[tuple] = []
+
+    def _run_ks_flush(kv_st, e0_t, e1_t):
+        kv_mid, e0_mid, e1_mid = kv_st.clone(), e0_t.clone(), e1_t.clone()
+        pending = [(c_swa, kvl, pg_s, cq, ckv, dist, lids_s[0], e0_mid, False, True, (True, True, 0, False, True), 0)]
+        for oi, si in enumerate(swa_slots, start=1):
+            pending.append((c_swa, kvl, pg_s, cq, ckv, dist, lids_s[oi], kv_mid, False, True, (True, True, 0, False, True), oi, None, si))
+        for oi, si in enumerate(ful_slots):
+            pending.append((c_ful, kvl, pg_f, cq, ckv, dist, lids_f[oi], kv_mid, False, True, (True, False, -1, False, True), oi, k_root, si))
+        pending.append((c_ful, kvl, pg_f, cq, ckv, dist, lids_f[15], e1_mid, False, True, (True, False, -1, False, True), 61, k_root))
+        b1_moe_ops.flush_pending_step_c_kv_writes(pending)
+        return kv_mid[0, 0, 0, 0, 0]
+
+    torch._dynamo.reset()
+    with (
+        mock.patch.dict(b1_moe_ops._STEP_C_KV_WRITE_UNIFIED_6D_STACK_OPS, {(46, 16, 2, False, True, True): lambda *a: seen_ks_uni.append(a)}),
+        mock.patch.object(b1_moe_ops, "_flush_quest_k_summaries", side_effect=AssertionError("should fold k_summary into unified 6d")),
+    ):
+        torch.compile(_run_ks_flush, backend="eager", fullgraph=True)(
+            torch.zeros((60, 64, 1, 4, 128), dtype=torch.float8_e4m3fn),
+            torch.zeros((64, 1, 4, 128), dtype=torch.float8_e4m3fn),
+            torch.zeros((64, 1, 4, 128), dtype=torch.float8_e4m3fn),
+        )
+    assert len(seen_ks_uni) == 1 and seen_ks_uni[0][5] is k_root

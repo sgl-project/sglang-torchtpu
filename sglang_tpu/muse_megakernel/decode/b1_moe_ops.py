@@ -1763,6 +1763,7 @@ def get_step_c_kv_write_unified_6d_stack_op(
     *,
     kv_pack_dense2: bool = False,
     kv_pack_bd4: bool = False,
+    has_k_summary: bool = False,
 ) -> Callable:
     """Return cached unified SWA+FULL Step (c) KV writer op reading ``kv_stack`` directly."""
     n_swa_i, n_ful_i, n_extra_i = int(n_swa), int(n_ful), int(n_extra)
@@ -1771,7 +1772,14 @@ def get_step_c_kv_write_unified_6d_stack_op(
     if not (0 <= n_extra_i <= 4):
         raise ValueError(f"Expected 0 <= n_extra <= 4, got {n_extra_i}")
     d2_key, bd4_key, suffix = _step_c_kv_write_tags(kv_pack_dense2, kv_pack_bd4)
-    key = (n_swa_i, n_ful_i, n_extra_i, d2_key, bd4_key)
+    has_ks_key = bool(has_k_summary)
+    if has_ks_key and not (d2_key or bd4_key):
+        raise ValueError("has_k_summary requires kv_pack_dense2 or kv_pack_bd4")
+    key = (
+        (n_swa_i, n_ful_i, n_extra_i, d2_key, bd4_key, True)
+        if has_ks_key
+        else (n_swa_i, n_ful_i, n_extra_i, d2_key, bd4_key)
+    )
     op = _STEP_C_KV_WRITE_UNIFIED_6D_STACK_OPS.get(key)
     if op is not None:
         return op
@@ -1787,11 +1795,13 @@ def get_step_c_kv_write_unified_6d_stack_op(
             op_name = (
                 f"sglang_tpu_pallas::muse_w26_step_c_write_kv_unified_6d_stack"
                 f"_s{n_swa_i}_f{n_ful_i}_e{n_extra_i}{suffix}"
+                f"{'_ksum' if has_ks_key else ''}"
             )
             extra_names = tuple(f"e{i}" for i in range(n_extra_i))
             tail_names = (
                 "c_swa",
                 "c_ful",
+                *(("k_summary_root",) if has_ks_key else ()),
                 "kv_lens",
                 "pg_swa",
                 "pg_ful",
@@ -1806,9 +1816,10 @@ def get_step_c_kv_write_unified_6d_stack_op(
             def _wrapped_unified(*args):
                 kv_stack = args[0]
                 extra_kv = args[1 : 1 + n_extra_i]
+                rest = args[1 + n_extra_i :]
+                c_swa, c_ful = rest[0], rest[1]
+                ksum_arg = rest[2] if has_ks_key else None
                 (
-                    c_swa,
-                    c_ful,
                     kv_lens,
                     pg_swa,
                     pg_ful,
@@ -1817,7 +1828,7 @@ def get_step_c_kv_write_unified_6d_stack_op(
                     distribution,
                     src_rows,
                     layer_ids,
-                ) = args[1 + n_extra_i :]
+                ) = rest[3 if has_ks_key else 2 :]
                 return write_decode_kv_unified_6d_stack_jax(
                     kv_stack,
                     extra_kv,
@@ -1836,10 +1847,17 @@ def get_step_c_kv_write_unified_6d_stack_op(
                     kv_pack_dense2=d2_key,
                     kv_pack_bd4=bd4_key,
                     assume_decode_q1=True,
+                    k_summary_root=ksum_arg,
                 )
 
-            ret_ann = tuple[(jax.Array, jax.Array)]  # type: ignore[valid-type]
-            _wrapped_unified.__name__ = f"jax_uni_6d_s{n_swa_i}_f{n_ful_i}_e{n_extra_i}"
+            ret_ann = (
+                tuple[(jax.Array, jax.Array, jax.Array)]  # type: ignore[valid-type]
+                if has_ks_key
+                else tuple[(jax.Array, jax.Array)]  # type: ignore[valid-type]
+            )
+            _wrapped_unified.__name__ = (
+                f"jax_uni_6d_s{n_swa_i}_f{n_ful_i}_e{n_extra_i}{'_ks' if has_ks_key else ''}"
+            )
             _wrapped_unified.__signature__ = inspect.Signature(
                 parameters=[
                     inspect.Parameter(nm, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=jax.Array)
@@ -1851,12 +1869,22 @@ def get_step_c_kv_write_unified_6d_stack_op(
             _wrapped_unified.__annotations__["return"] = ret_ann
 
             c_swa_pos = 1 + n_extra_i
+            donated = (
+                (c_swa_pos, c_swa_pos + 1, c_swa_pos + 2)
+                if has_ks_key
+                else (c_swa_pos, c_swa_pos + 1)
+            )
+            aliases = (
+                {c_swa_pos: 0, c_swa_pos + 1: 1, c_swa_pos + 2: 2}
+                if has_ks_key
+                else {c_swa_pos: 0, c_swa_pos + 1: 1}
+            )
             jax_kernel = _torch_pallas.custom_jax_kernel(
                 _wrapped_unified,
                 name=f"jax_{op_name}",
                 static_argnums=(),
-                donate_argnums=(c_swa_pos, c_swa_pos + 1),
-                input_output_aliases={c_swa_pos: 0, c_swa_pos + 1: 1},
+                donate_argnums=donated,
+                input_output_aliases=aliases,
                 warn_deprecated=False,
             )
 
@@ -1870,7 +1898,10 @@ def get_step_c_kv_write_unified_6d_stack_op(
                 with tpu_info_for_cpu_export():
                     jax_kernel(*args)
 
-            _op_impl.__name__ = f"step_c_kv_write_unified_6d_s{n_swa_i}_f{n_ful_i}_e{n_extra_i}_op"
+            _op_impl.__name__ = (
+                f"step_c_kv_write_unified_6d_s{n_swa_i}_f{n_ful_i}_e{n_extra_i}"
+                f"{'_ks' if has_ks_key else ''}_op"
+            )
             _op_impl.__signature__ = inspect.Signature(
                 parameters=[
                     inspect.Parameter(nm, inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=torch.Tensor)
@@ -1883,7 +1914,7 @@ def get_step_c_kv_write_unified_6d_stack_op(
 
             uni_op = torch.library.custom_op(
                 op_name,
-                mutates_args=("c_swa", "c_ful"),
+                mutates_args=("c_swa", "c_ful", "k_summary_root") if has_ks_key else ("c_swa", "c_ful"),
                 device_types=dev_types,
             )(_op_impl)
 
@@ -2406,7 +2437,25 @@ def _try_flush_unified_6d_stack(groups: dict[tuple, list]) -> bool:
         if tuple(ekv.shape) != (t_tokens, *tail_shape) or ekv.dtype != kv_stack.dtype:
             return False
 
-    key = (len(s_grp), len(f_grp), len(extra_kv), d2_key, bd4_key)
+    fused_ksum: Optional[torch.Tensor] = None
+    has_swa_ks = any(len(e) >= 13 and e[12] is not None for e in s_grp)
+    ful_ks_entries = [e for e in f_grp if len(e) >= 13 and e[12] is not None]
+    if not has_swa_ks and len(ful_ks_entries) == len(f_grp) and ful_ks_entries and (d2_key or bd4_key):
+        ks0 = ful_ks_entries[0][12]
+        if (
+            ks0.ndim == 3
+            and ks0.dtype == c_ful.dtype
+            and int(ks0.shape[2]) == 256
+            and int(ks0.shape[1]) in (1, 4, 8)
+            and all(e[12] is ks0 for e in ful_ks_entries)
+        ):
+            fused_ksum = ks0
+
+    key = (
+        (len(s_grp), len(f_grp), len(extra_kv), d2_key, bd4_key, True)
+        if fused_ksum is not None
+        else (len(s_grp), len(f_grp), len(extra_kv), d2_key, bd4_key)
+    )
     compiler_mod = getattr(torch, "compiler", None)
     if (
         compiler_mod is not None
@@ -2415,24 +2464,28 @@ def _try_flush_unified_6d_stack(groups: dict[tuple, list]) -> bool:
     ):
         return False
 
-    _flush_quest_k_summaries(s_grp)
-    _flush_quest_k_summaries(f_grp)
+    if fused_ksum is None:
+        _flush_quest_k_summaries(s_grp)
+        _flush_quest_k_summaries(f_grp)
 
     n_stack = int(kv_stack.shape[0])
     src_rows_list = [idx if is_st else (n_stack + idx) for is_st, idx in raw_src]
     src_rows_t = torch.tensor(src_rows_list, dtype=torch.int32, device=kv_stack.device)
     layer_ids = torch.cat([e[6].reshape(1) for e in all_entries], dim=0).to(torch.int32)
+    ks_tail = (fused_ksum,) if fused_ksum is not None else ()
     get_step_c_kv_write_unified_6d_stack_op(
         len(s_grp),
         len(f_grp),
         len(extra_kv),
         kv_pack_dense2=d2_key,
         kv_pack_bd4=bd4_key,
+        has_k_summary=(fused_ksum is not None),
     )(
         kv_stack,
         *extra_kv,
         c_swa,
         c_ful,
+        *ks_tail,
         kv_lens,
         pg_swa,
         pg_ful,
@@ -3202,6 +3255,15 @@ def prewarm_b1_moe_superkernel_ops(
                                 kv_pack_dense2=eff_d2,
                                 kv_pack_bd4=eff_bd4,
                             )
+                            if eff_hq and (eff_d2 or eff_bd4):
+                                get_step_c_kv_write_unified_6d_stack_op(
+                                    u_swa,
+                                    u_ful,
+                                    u_ext,
+                                    kv_pack_dense2=eff_d2,
+                                    kv_pack_bd4=eff_bd4,
+                                    has_k_summary=True,
+                                )
                     else:
                         for _k5 in (*range(2, 18), 29):
                             get_step_c_kv_write_multi_5d_op(
