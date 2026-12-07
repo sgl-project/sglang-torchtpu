@@ -91,5 +91,40 @@ class TestFlywheelServerArgs(CustomTestCase):
         self.assertEqual(result.returncode, 0, result.stderr[-2000:])
 
 
+class TestFlywheelGdnOp(CustomTestCase):
+    def test_rejects_radix_snapshots_at_startup(self):
+        from sglang_tpu.attention_flywheel_gdn import build_flywheel_gdn_op
+
+        backend = types.SimpleNamespace(_extra_buffer_enabled=True)
+        with self.assertRaisesRegex(ValueError, "--disable-radix-cache"):
+            build_flywheel_gdn_op(backend)
+
+    def test_rejects_snapshots_and_verify_windows_per_call(self):
+        from unittest import mock
+
+        from sglang_tpu import attention_flywheel_gdn
+
+        calls = []
+        with mock.patch.object(
+            attention_flywheel_gdn,
+            "_register_flywheel_gdn_op",
+            return_value=lambda *args: calls.append(args),
+        ):
+            op = attention_flywheel_gdn.build_flywheel_gdn_op(
+                types.SimpleNamespace(_extra_buffer_enabled=False)
+            )
+        args = tuple(range(18))
+        op(*args, batched_only=True, prefill_only=False)
+        self.assertEqual(calls, [args])
+        for kwargs in (
+            {"track_indices": object()},
+            {"read_offsets": object()},
+            {"num_spec_tokens": 3},
+        ):
+            with self.subTest(kwargs=list(kwargs)):
+                with self.assertRaisesRegex(ValueError, "verify windows"):
+                    op(*args, **kwargs)
+
+
 if __name__ == "__main__":
     unittest.main()

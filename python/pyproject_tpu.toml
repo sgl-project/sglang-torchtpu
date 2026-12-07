@@ -114,7 +114,7 @@ ray = ["ray[default]>=2.54.0"]
 
 # Kernels for --attention-backend flywheel; pulled into dev_tpu so the TPU
 # test image runs its unit and e2e tests.
-flywheel = ["flywheel-tpu==0.4.1"]
+flywheel = ["flywheel-tpu==0.5.0"]
 
 tracing = [
   "opentelemetry-api",
