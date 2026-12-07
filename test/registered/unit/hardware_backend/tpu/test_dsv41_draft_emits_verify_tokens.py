@@ -28,7 +28,7 @@ from jax import tree_util
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu.compilation import slot_metadata
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.speculative import base_spec_worker as base
@@ -43,7 +43,7 @@ from sglang_tpu.experimental.speculative.spec_types import (
 from sglang_tpu.models.deepseek_v41 import draft_verify_tokens as dvt
 from sglang_tpu.models.deepseek_v41 import dspark, hooks
 
-register_cpu_ci(est_time=30, suite="base-a-test-cpu")
+register_tpu_ci(est_time=30, suite="stage-a-test-tpu-unit", chips=1)
 
 FLAG = tpu_envs.SGLANG_TPU_DSV41_DRAFT_EMITS_VERIFY_TOKENS
 GAMMA = 5

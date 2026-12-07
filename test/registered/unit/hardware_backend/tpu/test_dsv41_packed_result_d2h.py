@@ -29,7 +29,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers import utils as manager_utils
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu import result_copy_worker as rcw
 from sglang_tpu.compilation import spec_decode_compile_policy_dflash as dflash_policy
@@ -51,7 +51,7 @@ from sglang_tpu.experimental.speculative.spec_types import (
     VerifyRows,
 )
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_tpu_ci(est_time=15, suite="stage-a-test-tpu-unit", chips=1)
 
 FLAG = tpu_envs.SGLANG_TPU_DSV41_PACKED_RESULT_D2H
 BUCKETS = (1, 2, 4, 8, 16)

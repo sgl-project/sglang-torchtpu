@@ -15,10 +15,10 @@ import jax.numpy as jnp
 import numpy as np
 import torch
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_tpu_ci(est_time=15, suite="stage-a-test-tpu-unit", chips=1)
 
 
 class TestVocabParallelFp8(CustomTestCase):

@@ -23,7 +23,7 @@ import functools
 import pytest
 import torch
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
@@ -36,7 +36,7 @@ from sglang_tpu.experimental.speculative import (  # noqa: E402
     spec_utils,
 )
 
-register_cpu_ci(est_time=120, suite="stage-a-test-cpu")
+register_tpu_ci(est_time=120, suite="stage-a-test-tpu-unit", chips=1)
 
 FLAG = "SGLANG_TPU_DSV41_EAGER_INT32_INPUTS"
 

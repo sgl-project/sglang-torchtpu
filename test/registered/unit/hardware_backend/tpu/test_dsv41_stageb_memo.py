@@ -47,13 +47,13 @@ from torch.utils._pytree import tree_map
 
 from sglang.srt.compilation.compiled_op import _canonical_tensor, _specialization_key
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu.compilation import host_input_mirror, slot_metadata
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.speculative.idle_step import idle_step
 from sglang_tpu.models.deepseek_v41 import attention_backend as ab
 
-register_cpu_ci(est_time=40, suite="base-a-test-cpu")
+register_tpu_ci(est_time=40, suite="stage-a-test-tpu-unit", chips=1)
 
 SLOTS = 12
 MAX_CONTEXT = 1 << 15

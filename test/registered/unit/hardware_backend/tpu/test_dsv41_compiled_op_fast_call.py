@@ -32,7 +32,7 @@ import pytest
 import torch
 from torch.utils._pytree import tree_flatten, tree_map
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
@@ -77,7 +77,7 @@ if _CHILD:
 else:
     dc = SimpleNamespace(CompiledFunction=object)
 
-register_cpu_ci(est_time=30, suite="base-a-test-cpu")
+register_tpu_ci(est_time=30, suite="stage-a-test-tpu-unit", chips=1)
 
 # Held outside a module attribute too: HookRegistry's _propagate_patch rebinds
 # every module attribute that is the original.

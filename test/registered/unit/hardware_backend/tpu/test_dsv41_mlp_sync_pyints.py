@@ -40,14 +40,14 @@ from sglang.srt.managers.scheduler_components import dp_attn  # noqa: E402
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 from sglang.srt.plugins.hook_registry import HookType, _wrap_fn  # noqa: E402
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
-from sglang.test.ci.ci_register import register_cpu_ci  # noqa: E402
+from sglang.test.ci.ci_register import register_tpu_ci  # noqa: E402
 from sglang_tpu import dp_sync_shm  # noqa: E402
 from sglang_tpu.envs import envs as tpu_envs  # noqa: E402
 from sglang_tpu.hooks import dp_sync_shm as dp_sync_shm_hook  # noqa: E402
 from sglang_tpu.hooks import mlp_sync_pyints  # noqa: E402
 from sglang_tpu.models.deepseek_v41 import decoder_replay_sync  # noqa: E402
 
-register_cpu_ci(est_time=30, suite="base-a-test-cpu")
+register_tpu_ci(est_time=30, suite="stage-a-test-tpu-unit", chips=1)
 
 DP = 8
 _GROUP = object()  # the TP CPU group (an opaque key for the exchange doubles)

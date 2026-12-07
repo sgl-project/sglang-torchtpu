@@ -31,7 +31,7 @@ from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMod
 from sglang.srt.plugins.hook_registry import HookType, _wrap_fn
 from sglang.srt.runtime_context import get_context, get_flags, get_parallel
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.speculative import draft_forward
@@ -40,7 +40,7 @@ from sglang_tpu.hooks import mlp_sync_cache
 from sglang_tpu.hooks.fused_ep_live_rows import lower_local_count
 from sglang_tpu.models.deepseek_v41.fused_ep_op import set_live_verify_rows
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_tpu_ci(est_time=20, suite="stage-a-test-tpu-unit", chips=1)
 
 DP = 8
 ROWS = 6  # verify rows per request (DSpark block 5 + bonus)

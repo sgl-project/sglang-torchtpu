@@ -23,9 +23,9 @@ import unittest
 if "jax" not in sys.modules:
     os.environ["JAX_PLATFORMS"] = "cpu"
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 
-register_cpu_ci(est_time=300, suite="base-a-test-cpu")
+register_tpu_ci(est_time=300, suite="stage-a-test-tpu-unit", chips=1)
 
 _HAS_JAX = importlib.util.find_spec("jax") is not None
 # The commit this flag was added on; the inertness test skips without it.

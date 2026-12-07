@@ -39,7 +39,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu import fused_eager
 from sglang_tpu.compilation import compiled_forward_shim as shim
 from sglang_tpu.compilation import decoder_compile_policy as dcp
@@ -48,7 +48,7 @@ from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.hooks.fused_ep_live_rows import lower_local_count
 from sglang_tpu.models.deepseek_v41 import compile_policy
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_tpu_ci(est_time=20, suite="stage-a-test-tpu-unit", chips=1)
 
 _TPU = torch.device("meta")
 _VOCAB, _HIDDEN, _PAD_ID = 64, 8, 3

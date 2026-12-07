@@ -21,9 +21,9 @@ import textwrap
 import pytest
 import torch
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 
-register_cpu_ci(est_time=30, suite="base-a-test-cpu")
+register_tpu_ci(est_time=30, suite="stage-a-test-tpu-unit", chips=1)
 
 from sglang_tpu.models.deepseek_v41 import output_projection as oproj  # noqa: E402
 

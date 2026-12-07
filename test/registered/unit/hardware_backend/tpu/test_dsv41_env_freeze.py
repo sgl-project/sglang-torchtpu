@@ -53,12 +53,12 @@ from sglang.srt.environ import (
     _DeprecatedEnvFallback,
 )
 from sglang.srt.environ import envs as core_envs
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu import env_freeze
 from sglang_tpu.envs import TpuEnvs
 from sglang_tpu.envs import envs as tpu_envs
 
-register_cpu_ci(est_time=60, suite="base-a-test-cpu")
+register_tpu_ci(est_time=60, suite="stage-a-test-tpu-unit", chips=1)
 
 FLAG = "SGLANG_TPU_DSV41_FREEZE_ENV_READS"
 
