@@ -47,6 +47,7 @@ from sglang_tpu.hooks.encoder import (
 )
 from sglang_tpu.hooks.experimental_spec import hook_specs
 from sglang_tpu.hooks.expert_location import hook_specs as expert_location_hooks
+from sglang_tpu.hooks.fp4_kv_exact import hook_specs as fp4_kv_exact_hooks
 from sglang_tpu.hooks.glm5_next_vision import (
     attach_glm5_next_nextn_multimodal_forward,
     attach_glm5_next_vision_runner,
@@ -528,6 +529,8 @@ HOOKS.extend(dsv4_hooks())
 HOOKS.extend(host_padding_hooks())
 
 HOOKS.extend(qsa_dense_hooks())
+
+HOOKS.extend(fp4_kv_exact_hooks())
 
 HOOKS.extend(hicache_swa_metrics_hooks())
 

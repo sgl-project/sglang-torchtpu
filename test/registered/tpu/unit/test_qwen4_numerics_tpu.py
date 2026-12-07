@@ -73,6 +73,15 @@ def _kv_rows(tokens: int) -> torch.Tensor:
     return values.to(torch.bfloat16)
 
 
+def _tie_rows() -> torch.Tensor:
+    """Blocks holding every E2M1 midpoint times their E4M3 scale exactly."""
+    scales = torch.tensor([2.0**-9, 0.0390625, 0.875, 1.25, 3.25, 13.0, 104.0, 448.0])
+    midpoints = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0])
+    pattern = torch.cat([torch.tensor([6.0]), midpoints, -midpoints, torch.zeros(1)])
+    blocks = (scales[:, None] * pattern).repeat(2 * _HEAD_DIM // 128, 1)
+    return blocks.reshape(1, 2 * _HEAD_DIM).to(torch.bfloat16)
+
+
 @unittest.skipIf(_no_tpu(), "Requires torch_tpu / a TPU device")
 class TestQwen4NumericsTpu(CustomTestCase):
     def test_ngram_ids_match_cpu(self):
@@ -94,12 +103,16 @@ class TestQwen4NumericsTpu(CustomTestCase):
 
     def test_fp4_kv_round_trip_matches_cpu(self):
         """E2M1 values with E4M3 block scales, bit for bit, through the
-        model's dispatch (TPU must take the pure-torch path)."""
-        from sglang.srt.models.qwen4_exp import _kv_fp4_round_trip
+        model's dispatch with the TPU hook installed; ties go to even."""
+        from sglang.srt.models import qwen4_exp
+        from sglang_tpu.hooks.fp4_kv_exact import fake_quant_compressed_kv
 
-        rows = _kv_rows(512)
-        expected = _kv_fp4_round_trip(rows, _HEAD_DIM)
-        actual = _kv_fp4_round_trip(rows.to("tpu"), _HEAD_DIM).cpu()
+        rows = torch.cat([_kv_rows(512), _tie_rows()])
+        expected = qwen4_exp._kv_fp4_round_trip(rows, _HEAD_DIM)
+        with patch.object(
+            qwen4_exp, "fake_quant_compressed_kv", fake_quant_compressed_kv
+        ):
+            actual = qwen4_exp._kv_fp4_round_trip(rows.to("tpu"), _HEAD_DIM).cpu()
         self.assertTrue(
             torch.equal(actual.view(torch.int16), expected.view(torch.int16))
         )
