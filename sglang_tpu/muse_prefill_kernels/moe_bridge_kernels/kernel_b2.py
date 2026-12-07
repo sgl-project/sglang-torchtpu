@@ -1751,6 +1751,7 @@ def pallas_fused_b1_b2_wpool_quant(
     b2_vecs_prescaled: bool = False,
     static_wpool_fp8_scale: float | None = None,
     b2_wpool_vecs_prescaled: bool = False,
+    emit_nvfp4_static_scale: float = 0.0,
 ) -> tuple[jax.Array, ...]:
     """Single-launch fused Kernel B1 + VMEM-cached 32 MiB wpool_fp8 B2 + packed-bf16-scale quant.
 
@@ -1824,7 +1825,18 @@ def pallas_fused_b1_b2_wpool_quant(
                 f"static_fp8_scale must be in [0, 32], got {static_fp8_val}"
             )
     use_static_fp8 = bool(emit_fp8_gmm and static_fp8_val > 0.0)
+    emit_nvfp4_s = float(emit_nvfp4_static_scale)
+    if emit_nvfp4_s < 0.0 or emit_nvfp4_s > 6.0:
+        raise ValueError(
+            f"emit_nvfp4_static_scale must be in [0, 6.0], got {emit_nvfp4_s}"
+        )
+    use_nvfp4_e2m1 = bool(emit_nvfp4_s > 0.0)
+    if use_nvfp4_e2m1 and not use_static_fp8:
+        raise ValueError(
+            "emit_nvfp4_static_scale requires emit_fp8_gmm=True and static_fp8_scale > 0.0"
+        )
     k_grp = he_dim // LANE
+    out_grp = (k_grp // 2) if use_nvfp4_e2m1 else k_grp
     ag_ep_size = int(jax.lax.axis_size(ag_axis_name)) if ag_axis_name is not None else 1
     ag_waves = (
         resolve_b2_ag_wave_schedule(out_rows // LANE, ag_ep_size)
@@ -1854,6 +1866,7 @@ def pallas_fused_b1_b2_wpool_quant(
     prefer_bm128_dbl = bool(use_in_kernel_ag or (b2_dbl_enabled and (out_rows // LANE) >= 2))
     use_bm256 = bool(
         not prefer_bm128_dbl
+        and not use_nvfp4_e2m1
         and use_b12_fast
         and use_static_fp8
         and fp8_wpool
@@ -2313,7 +2326,7 @@ def pallas_fused_b1_b2_wpool_quant(
             x_slot = step % 2
             other_x_slot = 1 - x_slot
             me_ag = jax.lax.axis_index(ag_axis_name).astype(jnp.int32)
-            step_rows = bm * k_grp
+            step_rows = bm * out_grp
 
             # Wait prior-2 step on x_slot only when it belongs to the same wave
             # (steps from previous waves were already waited at their wave end).
@@ -2342,39 +2355,58 @@ def pallas_fused_b1_b2_wpool_quant(
             # Zero-spill 8-row x 512-col quantization into 3D-compatible [4096, 128] fp8 staging
             # (4 VREGs f32 compute + 8 VREGs fp8 concat = 12 <= 32 VREGs -> 0 VMEM spills).
             for m0 in range(0, bm, 8):
-                if use_static_fp8:
-                    inv_m = inv_rms_pe[m0 : m0 + 8, :]
+                if use_nvfp4_e2m1:
+                    inv_m_s = inv_rms_pe[m0 : m0 + 8, :] * jnp.float32(emit_nvfp4_s)
                     q_parts = [
                         jnp.clip(
                             u_scratch_ref[
                                 m0 : m0 + 8, kh * 512 : (kh + 1) * 512
                             ].astype(jnp.float32)
-                            * inv_m
-                            * b2_vecs_ref[1:2, kh * 512 : (kh + 1) * 512],
-                            -448.0,
-                            448.0,
+                            * inv_m_s,
+                            -6.0,
+                            6.0,
                         )
-                        .astype(jnp.float8_e4m3fn)
+                        .astype(jnp.float4_e2m1fn)
                         .reshape(8, 4, LANE)
                         for kh in range(he_dim // 512)
                     ]
+                    x_ag_buf_ref.bitcast(jnp.float4_e2m1fn)[
+                        x_slot, 0, pl.ds(m0 * k_grp, 8 * k_grp), :
+                    ] = jnp.concatenate(q_parts, axis=1).reshape(8 * k_grp, LANE)
                 else:
-                    inv_m = inv_fp8[m0 : m0 + 8, :]
-                    q_parts = [
-                        jnp.clip(
-                            u_scratch_ref[m0 : m0 + 8, kh * 512 : (kh + 1) * 512]
-                            * inv_m,
-                            -448.0,
-                            448.0,
-                        )
-                        .astype(jnp.float8_e4m3fn)
-                        .reshape(8, 4, LANE)
-                        for kh in range(he_dim // 512)
-                    ]
-                q_blk = jnp.concatenate(q_parts, axis=1)
-                x_ag_buf_ref[
-                    x_slot, 0, pl.ds(m0 * k_grp, 8 * k_grp), :
-                ] = q_blk.reshape(8 * k_grp, LANE)
+                    if use_static_fp8:
+                        inv_m = inv_rms_pe[m0 : m0 + 8, :]
+                        q_parts = [
+                            jnp.clip(
+                                u_scratch_ref[
+                                    m0 : m0 + 8, kh * 512 : (kh + 1) * 512
+                                ].astype(jnp.float32)
+                                * inv_m
+                                * b2_vecs_ref[1:2, kh * 512 : (kh + 1) * 512],
+                                -448.0,
+                                448.0,
+                            )
+                            .astype(jnp.float8_e4m3fn)
+                            .reshape(8, 4, LANE)
+                            for kh in range(he_dim // 512)
+                        ]
+                    else:
+                        inv_m = inv_fp8[m0 : m0 + 8, :]
+                        q_parts = [
+                            jnp.clip(
+                                u_scratch_ref[m0 : m0 + 8, kh * 512 : (kh + 1) * 512]
+                                * inv_m,
+                                -448.0,
+                                448.0,
+                            )
+                            .astype(jnp.float8_e4m3fn)
+                            .reshape(8, 4, LANE)
+                            for kh in range(he_dim // 512)
+                        ]
+                    q_blk = jnp.concatenate(q_parts, axis=1)
+                    x_ag_buf_ref[
+                        x_slot, 0, pl.ds(m0 * out_grp, 8 * out_grp), :
+                    ] = q_blk.reshape(8 * out_grp, LANE)
 
             pltpu.make_async_copy(
                 src_ref=x_ag_buf_ref.at[x_slot],
@@ -2488,29 +2520,52 @@ def pallas_fused_b1_b2_wpool_quant(
                     448.0,
                 ).astype(jnp.float8_e4m3fn)
         elif use_static_fp8:
-            # Direct 3D [bm, 32, 128] FP8 output using 32-row x 2048-col tiles:
-            # eliminates 4/L physical fp8 reshapes on chunked B2 while cutting IMEM (0-ULP).
+            # Direct 3D [bm, 32, 128] FP8 (or [bm, 16, 128] int8-packed e2m1) output:
+            # eliminates 4/L physical reshapes on chunked B2 while preserving async SC_AG.
             for m0 in range(0, bm, 32):
                 inv_m = inv_rms_pe[m0 : m0 + 32, :]
-                q_parts = [
-                    jnp.clip(
-                        u_scratch_ref[
-                            m0 : m0 + 32, kh * 2048 : (kh + 1) * 2048
-                        ].astype(jnp.float32)
-                        * inv_m
-                        * b2_vecs_ref[1:2, kh * 2048 : (kh + 1) * 2048],
-                        -448.0,
-                        448.0,
+                if use_nvfp4_e2m1:
+                    inv_m_s = inv_m * jnp.float32(emit_nvfp4_s)
+                    q_parts = [
+                        jnp.clip(
+                            u_scratch_ref[
+                                m0 : m0 + 32, kh * 2048 : (kh + 1) * 2048
+                            ].astype(jnp.float32)
+                            * inv_m_s,
+                            -6.0,
+                            6.0,
+                        )
+                        .astype(jnp.float4_e2m1fn)
+                        .reshape(32, 16, LANE)
+                        for kh in range(he_dim // 2048)
+                    ]
+                    x_moe_fp8_out_ref.bitcast(jnp.float4_e2m1fn)[
+                        pl.ds(m0, 32), :, :
+                    ] = (
+                        q_parts[0]
+                        if len(q_parts) == 1
+                        else jnp.concatenate(q_parts, axis=1)
                     )
-                    .astype(jnp.float8_e4m3fn)
-                    .reshape(32, 16, LANE)
-                    for kh in range(he_dim // 2048)
-                ]
-                x_moe_fp8_out_ref[pl.ds(m0, 32), :, :] = (
-                    q_parts[0]
-                    if len(q_parts) == 1
-                    else jnp.concatenate(q_parts, axis=1)
-                )
+                else:
+                    q_parts = [
+                        jnp.clip(
+                            u_scratch_ref[
+                                m0 : m0 + 32, kh * 2048 : (kh + 1) * 2048
+                            ].astype(jnp.float32)
+                            * inv_m
+                            * b2_vecs_ref[1:2, kh * 2048 : (kh + 1) * 2048],
+                            -448.0,
+                            448.0,
+                        )
+                        .astype(jnp.float8_e4m3fn)
+                        .reshape(32, 16, LANE)
+                        for kh in range(he_dim // 2048)
+                    ]
+                    x_moe_fp8_out_ref[pl.ds(m0, 32), :, :] = (
+                        q_parts[0]
+                        if len(q_parts) == 1
+                        else jnp.concatenate(q_parts, axis=1)
+                    )
         else:
             if emit_fp8_gmm:
                 if use_dbl_stream:
@@ -2618,14 +2673,14 @@ def pallas_fused_b1_b2_wpool_quant(
         if use_static_fp8:
             out_shape_b12: tuple[Any, ...] = (
                 jax.ShapeDtypeStruct(
-                    (ag_ep_size, out_rows * k_grp, LANE)
+                    (ag_ep_size, out_rows * out_grp, LANE)
                     if use_in_kernel_ag
                     else (
                         (out_rows, he_dim)
                         if use_2d_out
-                        else (out_rows, he_dim // LANE, LANE)
+                        else (out_rows, out_grp, LANE)
                     ),
-                    jnp.float8_e4m3fn,
+                    jnp.int8 if use_nvfp4_e2m1 else jnp.float8_e4m3fn,
                 ),
                 jax.ShapeDtypeStruct((smid_rows, h_dim), jnp.float32),
                 jax.ShapeDtypeStruct((out_rows, LANE), jnp.int32),
@@ -2638,7 +2693,7 @@ def pallas_fused_b1_b2_wpool_quant(
                     else (
                         pl.BlockSpec((bm, he_dim), lambda i: (i, 0))
                         if use_2d_out
-                        else pl.BlockSpec((bm, he_dim // LANE, LANE), lambda i: (i, 0, 0))
+                        else pl.BlockSpec((bm, out_grp, LANE), lambda i: (i, 0, 0))
                     )
                 ),
                 pl.BlockSpec(memory_space=pltpu.HBM),
@@ -2685,7 +2740,10 @@ def pallas_fused_b1_b2_wpool_quant(
 
     extra_scratch = (
         [
-            pltpu.VMEM((2, 1, bm * k_grp, LANE), jnp.float8_e4m3fn),
+            pltpu.VMEM(
+                (2, 1, bm * out_grp, LANE),
+                jnp.int8 if use_nvfp4_e2m1 else jnp.float8_e4m3fn,
+            ),
             pltpu.SemaphoreType.DMA((2,)),
             pltpu.SemaphoreType.DMA((ag_n_waves * ag_n_inter,)),
             pltpu.SemaphoreType.DMA((ag_n_waves * ag_n_inter,)),
@@ -2701,6 +2759,7 @@ def pallas_fused_b1_b2_wpool_quant(
         if use_static_wpool_fp8
         else ""
     )
+    nv4_sfx = f"_nv4i8s{int(round(emit_nvfp4_s * 100))}" if use_nvfp4_e2m1 else ""
     cparams_kw = dict(
         dimension_semantics=("arbitrary",),
         disable_bounds_checks=True,
@@ -2741,7 +2800,7 @@ def pallas_fused_b1_b2_wpool_quant(
         ),
         compiler_params=pltpu.CompilerParams(**cparams_kw),
         input_output_aliases=aliases,
-        name=f"pallas_fused_b1_b2_{router_mode}_{tag_fp8}{tag_half}_bm{bm}{f256_sfx}{dbl_sfx}{tag_out}{ag_sfx}{wps_sfx}",
+        name=f"pallas_fused_b1_b2_{router_mode}_{tag_fp8}{tag_half}_bm{bm}{f256_sfx}{dbl_sfx}{tag_out}{ag_sfx}{wps_sfx}{nv4_sfx}",
     )(
         attn_out_shard,
         stream_shard,
@@ -2759,7 +2818,7 @@ def pallas_fused_b1_b2_wpool_quant(
         if use_static_fp8:
             x_moe_fp8, stream_mid, ids_pad_out, ws_pad_out = res_b12
             if use_in_kernel_ag:
-                x_moe_fp8 = x_moe_fp8.reshape(ag_ep_size * out_rows, k_grp, LANE)
+                x_moe_fp8 = x_moe_fp8.reshape(ag_ep_size * out_rows, out_grp, LANE)
             elif use_2d_out:
                 x_moe_fp8 = x_moe_fp8.reshape(out_rows, he_dim // LANE, LANE)
             sc_out = None
