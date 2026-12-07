@@ -194,13 +194,18 @@ class TpuOOTPlatform(TpuPlatform):
     @classmethod
     def optimize_vae(cls, vae: torch.nn.Module) -> torch.nn.Module:
         vae = super().optimize_vae(vae)
-        # The MiniMax-H3 video VAE's decode schedule (minimax_h3/decode.py).
-        # Looked up only if its module is loaded: other models never import it.
+        # The MiniMax-H3 video VAE's decode schedule (minimax_h3/decode.py) and
+        # its quality-gated fast path (minimax_h3/vae_opt.py). Looked up only if
+        # its module is loaded: other models never import it.
         h3 = sys.modules.get("sglang.multimodal_gen.runtime.models.vaes.minimax_h3")
         if h3 is not None and type(vae) is h3.MiniMaxH3VideoVAE:
             from sglang_tpu.multimodal_gen.minimax_h3 import decode as minimax_h3_decode
+            from sglang_tpu.multimodal_gen.minimax_h3 import (
+                vae_opt as minimax_h3_vae_opt,
+            )
 
             minimax_h3_decode.install(vae)
+            minimax_h3_vae_opt.install(vae)
         return vae
 
     @classmethod

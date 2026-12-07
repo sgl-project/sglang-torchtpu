@@ -224,6 +224,18 @@ class TpuEnvs:
     # of MB.
     SGLANG_TPU_ENABLE_PROFILE_AUTO = EnvBool(False)
     SGLANG_TPU_PROFILE_AUTO_STEPS = EnvInt(5)
+    # MiniMax-H3 video VAE decode on TPU (multimodal_gen/minimax_h3/vae_opt.py),
+    # off by default; taken by requests whose quality tier allows the VAE fast
+    # path ("lossless", the default, and "high"; "exact" keeps the module
+    # path). Each moves rounding, at least as precise as the path it replaces.
+    # The ViT decoder's x_embedder and proj_out in fp32 outside autocast, as
+    # the released decoder runs them.
+    SGLANG_TPU_ENABLE_H3_VAE_FP32_PROJECTIONS = EnvBool(False)
+    # Each ViT decoder block as five Pallas calls (minimax_h3/kernels/vae_fused.py
+    # and the flash kernel of minimax_h3/kernels/vae_attention.py), f32 inside
+    # with one fp16 rounding where the stock block has 13; holds int16 (and,
+    # where memory allows, exact bf16 hi + lo) copies of the block weights.
+    SGLANG_TPU_OPT_H3_VAE_FUSED_LINEARS = EnvBool(False)
     # MiniMax-H3: prompt token counts whose length-shaped programs every rank
     # compiles at startup (multimodal_gen/minimax_h3/text_warmup.py), e.g.
     # "24-64" or "36-47,64": one synthetic t2va warmup request a length (a
