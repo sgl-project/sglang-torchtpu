@@ -378,6 +378,9 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
 
     def _init_dcp(self) -> None:
         """Build the DCP attention op; the base class set up the DCP group."""
+        from sglang.srt.runtime_context import get_parallel
+
+        self._dcp_replicate_q_proj = bool(get_parallel().dcp_replicate_q_proj)
         if self._dcp == 1:
             return
         if self._prefill_op is not None:
@@ -875,6 +878,11 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         **kwargs,
     ) -> torch.Tensor:
         md = self.forward_metadata
+        full_q_heads = layer.tp_q_head_num * self._dcp
+        q_replicated = (
+            getattr(self, "_dcp_replicate_q_proj", False)
+            and q.numel() == q.shape[0] * full_q_heads * layer.v_head_dim
+        )
         args = self._mla_kernel_args(
             q=q,
             k=k,
@@ -884,9 +892,13 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             k_rope=k_rope,
             kv_lens=md.dcp_kv_lens_global,
             page_indices=md.page_indices,
+            q_head_num=full_q_heads if q_replicated else layer.tp_q_head_num,
         )
         ql_nope, q_pe = args[0], args[1]
-        if self._zero_rope:
+        if q_replicated:
+            q_nope_all = ql_nope
+            q_pe_all = q_pe
+        elif self._zero_rope:
             q_nope_all = gather_heads(
                 ql_nope.contiguous(),
                 self._dcp_group,
@@ -914,7 +926,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             md.dcp_rank,
         )
         out, _ = cp_lse_ag_out_rs(
-            out.float(),
+            out,
             lse,
             self._dcp_group,
             self._dcp,

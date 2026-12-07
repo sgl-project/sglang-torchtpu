@@ -11,14 +11,21 @@ def install_runtime_patches() -> None:
     import torch
 
     from sglang_tpu.multimodal_gen import (
+        hunyuan_image3,
         joy_image,
-        minimax_h3,
-        minimax_h3_qk_norm_rope,
-        minimax_h3_ulysses_overlap,
+        lingbot_video_moe,
         noise,
+        qwen_image,
         qwen_image21,
         rope,
         wan_animate_2,
+    )
+    from sglang_tpu.multimodal_gen.minimax_h3 import patches as minimax_h3
+    from sglang_tpu.multimodal_gen.minimax_h3 import (
+        ulysses_overlap as minimax_h3_ulysses_overlap,
+    )
+    from sglang_tpu.multimodal_gen.minimax_h3.kernels import (
+        qk_norm_rope as minimax_h3_qk_norm_rope,
     )
     from sglang_tpu.patches import _register_aten_fallbacks
 
@@ -35,6 +42,25 @@ def install_runtime_patches() -> None:
     minimax_h3_ulysses_overlap.install()
     qwen_image21.install()
     wan_animate_2.install()
+    qwen_image.install()
+    hunyuan_image3.install()
+    lingbot_video_moe.install()
+
+    from sglang_tpu.multimodal_gen.minimax_h3 import (
+        text_warmup as minimax_h3_text_warmup,
+    )
+
+    if minimax_h3_text_warmup.requested():
+        minimax_h3_text_warmup.install()
+
+    from sglang_tpu.envs import envs
+
+    # The kernel's hooks come from the sglang.multimodal_gen.plugins entry
+    # point; a worker that enables it without them refuses to start.
+    if envs.SGLANG_TPU_ENABLE_H3_MEGAKERNEL.get():
+        from sglang_tpu.multimodal_gen import hooks
+
+        hooks.require_h3_megakernel_hooks()
     joy_image.install()
 
 
@@ -72,7 +98,7 @@ def apply_libtpu_flags() -> None:
     they run on TPU).
     """
     from sglang_tpu.env_override import _override_libtpu_flags
-    from sglang_tpu.multimodal_gen.minimax_h3_ulysses_overlap import LIBTPU_FLAGS
+    from sglang_tpu.multimodal_gen.minimax_h3.ulysses_overlap import LIBTPU_FLAGS
 
     if not _wants_ulysses_overlap_flags():
         return
