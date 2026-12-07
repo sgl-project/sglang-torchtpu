@@ -13607,6 +13607,176 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
             self.assertTrue(np.isfinite(o_smem[:n_act].astype(np.float32)).all(), lbl)
             self.assertTrue(np.array_equal(o_smem[:n_act].view(np.uint16), o_hbm[:n_act].view(np.uint16)), lbl)
 
+    def test_w76_quest_reg_scan_xslot_and_kmm2(self):
+        """Verify w76 cross-slot pg_hbm, any_non_q skip, reg-pos _scan_rg_t_pass, and n_kmm_slots=2."""
+        import jax
+        from jax import lax
+        import jax.numpy as jnp
+        from jax.experimental import pallas as pl
+        from jax.experimental.pallas import tpu as pltpu
+        from sglang_tpu.attention.pallas import rpa_v3_decode_fast as rpa_mod
+        from sglang_tpu.muse_megakernel.decode import b1_moe_b2_kernel as mkb
+
+        # 1. n_kmm_slots=2 policy across K=60 (extra_smem_words>=16) & K=2 (SH64 + K=2 D2 B>=384 stay 1 slot).
+        ks4 = jax.ShapeDtypeStruct((4096, 4, 256), jnp.float8_e4m3fn)
+        cfg_rg = rpa_mod.parse_decode_fast_config(
+            "tp16,w8,batchfull,g4k,foldcol,pbf16,batch2,batch4,quest_sub,quest48",
+            pages_per_seq=544, sliding_window=None,
+        )
+        cfg_sh, _, _, _, ok_sh = mkb.resolve_step_c_rpa_plan(
+            "tp16,w8,batchfull,shared64,shfp8,foldcol,pbf16,quest_sub,quest48",
+            sliding_window=None, pages_per_seq=544, phys_page_rows=128,
+            kv_pack_bd4=True, b_tokens=256, max_num_seqs=256,
+            shared_group_size=64, has_shared_prefix=True, allow_large_b=True, world_size=16,
+        )
+        self.assertTrue(ok_sh)
+        for lbl_p, cfg_p, B_p, d2_p, bd4_p, ex_smem, dual_d2, want_slots in (
+            ("k60_bd4_b384", cfg_rg, 384, False, True, 240, False, 2),
+            ("k60_d2_b384_dual_opt", cfg_rg, 384, True, False, 240, True, 2),
+            ("k2_bd4_b512", cfg_rg, 512, False, True, 0, False, 2),
+            ("k2_d2_b64", cfg_rg, 64, True, False, 0, False, 2),
+            ("k2_d2_b384_oom_guard", cfg_rg, 384, True, False, 0, False, 1),
+            ("k2_hybrid_d2_b384_ex1920", cfg_rg, 384, True, False, 1920, False, 1),
+            ("sh64_stay_1", cfg_sh, 256, False, True, 240, False, 1),
+        ):
+            qp = mkb._resolve_quest_rpad_plan(
+                ks4, rpa_cfg=cfg_p, sliding_window=None, pages_per_seq=544,
+                max_num_seqs=B_p, smem_words=400, extra_smem_words=ex_smem,
+                kv_pack_dense2=d2_p, kv_pack_bd4=bd4_p, pg_in_hbm=True,
+                allow_dual_kmm_d2_large_b=dual_d2,
+            )
+            self.assertEqual(qp["n_kmm_slots"], want_slots, lbl_p)
+
+        from unittest import mock
+
+        with mock.patch.object(mkb, "_rpa_quest_single_slot_ok", return_value=False):
+            qp_nosingle = mkb._resolve_quest_rpad_plan(
+                ks4, rpa_cfg=cfg_rg, sliding_window=None, pages_per_seq=544,
+                max_num_seqs=384, smem_words=400, extra_smem_words=0,
+                kv_pack_dense2=True, kv_pack_bd4=False, pg_in_hbm=True,
+            )
+            self.assertEqual(qp_nosingle["n_kmm_slots"], 2)
+
+        # 2. Race-checked Interpret 0-ULP parity (detect_races=True, uninitialized_memory="nan"):
+        #    - B=16 pps=12 qk=8 (n_bi_q=2): group 0 all quest (tpg=12 > 8, any_non_q=False), group 1 mixed (tpg=5 <= 8), pass-2 ties
+        #    - B=24 pps=12 qk=8 pg_stride=256 (n_bi_q=3): bi=0 loads slot 0, bi=1 alt-hits slot 0 while bi=2 [192,288) misses -> prefetches slot 1
+        ip_race = pltpu.InterpretParams(
+            dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan"
+        )
+        rng = np.random.default_rng(20267601)
+        pool_i, qk_i = 96, 8
+        for lbl, rm_i, phys_i, d2_i, bd4_i, ws_i, qh_out, B_i, pps_i, pg_stride, tpg_per_seq in (
+            (
+                "rg_bd4_w76",
+                "tp16,w8,batchfull,g4k,foldcol,pbf16,batch2,batch4,questsub8",
+                128, False, True, 16, 8, 16, 12, rpa_mod.align_to(8 * 12 + 128, 128),
+                [12, 12, 12, 12, 5, 12, 12, 12, 12, 8, 12, 4, 12, 12, 12, 12],
+            ),
+            (
+                "rg_d2_w76",
+                "tp8,w8,batchfull,g4k,foldcol,pbf16,batch2,batch4,questsub8",
+                256, True, False, 8, 16, 16, 12, rpa_mod.align_to(8 * 12 + 128, 128),
+                [12, 12, 12, 12, 5, 12, 12, 12, 12, 8, 12, 4, 12, 12, 12, 12],
+            ),
+            (
+                "rg_bd4_b24_n_bi3_alt_hit",
+                "tp16,w8,batchfull,g4k,foldcol,pbf16,batch2,batch4,questsub8",
+                128, False, True, 16, 8, 24, 12, 256,
+                [12] * 24,
+            ),
+        ):
+            cfg_i, ob_i, spg_i, gv_i, ok_i = mkb.resolve_step_c_rpa_plan(
+                rm_i, sliding_window=None, pages_per_seq=pps_i, phys_page_rows=phys_i,
+                kv_pack_dense2=d2_i, kv_pack_bd4=bd4_i, b_tokens=B_i, max_num_seqs=B_i,
+                allow_large_b=True, world_size=ws_i, k2_fused=True,
+            )
+            self.assertTrue(ok_i and gv_i, lbl)
+            self.assertEqual(cfg_i.quest_top_k, qk_i, lbl)
+            self.assertTrue(cfg_i.quest_subpage, lbl)
+            kvc_v = lax.bitcast_convert_type(
+                jnp.asarray(rng.integers(0x30, 0x3D, size=(pool_i, phys_i, 1, 4, 128), dtype=np.uint8)),
+                jnp.float8_e4m3fn,
+            )
+            ks_np = rng.integers(0x30, 0x3D, size=(pool_i, 4, 256), dtype=np.uint8)
+            # Make multiple physical pages identical in k_summary to exercise pass-2 tie scan.
+            ks_np[2:10] = ks_np[2:3]
+            ks_v = lax.bitcast_convert_type(jnp.asarray(ks_np), jnp.float8_e4m3fn)
+            pg_np = rng.integers(0, pool_i, size=(max(B_i * pps_i, 2 * pg_stride),), dtype=np.int32)
+            kvl_np = np.array([t * 512 - 19 for t in tpg_per_seq], dtype=np.int32)
+            cq_np = np.arange(B_i + 1, dtype=np.int32)
+            ckv_np = np.arange(B_i + 1, dtype=np.int32) * (pps_i * 512)
+            dt_np = np.array([B_i, B_i, B_i], dtype=np.int32)
+            q_v = jnp.asarray(rng.standard_normal((B_i, 16, 128)) * 0.2, jnp.bfloat16)
+            gt_v = jnp.asarray(rng.standard_normal((B_i, qh_out * 64)) * 0.2, jnp.bfloat16)
+            q_bpg = rpa_mod.align_to(pps_i, 128)
+
+            def _run_rg(use_hbm: bool, kmm_slots: int):
+                def _kern(*refs):
+                    it = iter(refs)
+                    kvl_r = next(it)
+                    pg_s = None if use_hbm else next(it)
+                    cq_r, ckv_r, dt_r = next(it), next(it), next(it)
+                    q_h, gt_h, kvc_h, ks_h = next(it), next(it), next(it), next(it)
+                    pg_u = next(it) if use_hbm else pg_s
+                    o_h = next(it)
+                    q_vm, gt_vm, kvm_vm, o_vm, bkv_vm, st_vm, oo_vm, isv_vm = (next(it) for _ in range(8))
+                    qk_vm, qsc_vm, qw_vm = next(it), next(it), next(it)
+                    w_sm = next(it)
+                    pg_hb, pg_hm, pg_hs = (next(it), next(it), next(it)) if use_hbm else (None, None, None)
+                    b_s, q_s = next(it), next(it)
+                    q_vm[...] = q_h[...]
+                    gt_vm[...] = gt_h[...]
+                    kvm_vm[...] = jnp.full_like(kvm_vm[...], jnp.float8_e4m3fn(0.05))
+                    isv_vm[...] = jnp.zeros_like(isv_vm[...])
+                    rpa_mod._run_rpad_vmem_core(
+                        kv_lens_ref=kvl_r, page_indices_ref=pg_u, cu_q_lens_ref=cq_r, cu_kv_lens_ref=ckv_r,
+                        distribution_ref=dt_r, q_vmem_ref=q_vm, kv_merged_vmem_ref=kvm_vm, gate_vmem_ref=gt_vm,
+                        kv_cache_hbm_ref=kvc_h, o_out_vmem_ref=oo_vm, updated_kv_cache_hbm_ref=None,
+                        bkv_vmem_ref=bkv_vm, state_vmem_ref=st_vm, o_vmem_ref=o_vm, kv_write_vmem_ref=None,
+                        init_sv_vmem_ref=isv_vm, written_cnt_smem_ref=w_sm, bkv_sems=b_s, cache_write_sem=None,
+                        sm_scale=128.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0, cfg=cfg_i,
+                        one_block_per_seq=ob_i, decode_query_size=1, in_kernel_pack2=True, has_gate=True,
+                        out_norm_eps=None, kv_pack_dense2=d2_i, kv_pack_bd4=bd4_i, interpret_mode=True,
+                        prestarted_bkv_state=None, use_grp_vec=gv_i, skip_kv_write=True,
+                        k_summary_hbm_ref=ks_h, quest_kmm_vmem_ref=qk_vm, quest_sc_vmem_ref=qsc_vm,
+                        quest_words_vmem_ref=qw_vm, quest_dma_sem=q_s,
+                        quest_smem_base=w_sm.shape[0] - B_i * qk_i * 4 - 4,
+                        pg_hbm_buf=pg_hb, pg_hbm_meta=pg_hm, pg_hbm_sem=pg_hs,
+                    )
+                    o_h[...] = oo_vm[...]
+
+                smem_w = 2 + cfg_i.num_slots + 4 * B_i * rpa_mod.cdiv(pps_i, cfg_i.max_ring_pages) + B_i * qk_i * 4 + 4
+                sc_h = [pltpu.SMEM((2 * pg_stride,), jnp.int32), pltpu.SMEM((4,), jnp.int32), pltpu.SemaphoreType.DMA((1,))] if use_hbm else []
+                sp_a = [jnp.asarray(kvl_np), *([] if use_hbm else [jnp.asarray(pg_np)]), jnp.asarray(cq_np), jnp.asarray(ckv_np), jnp.asarray(dt_np)]
+                h_a = [q_v, gt_v, kvc_v, ks_v] + ([jnp.asarray(pg_np)] if use_hbm else [])
+                in_s = [
+                    pl.BlockSpec(memory_space=pltpu.VMEM), pl.BlockSpec(memory_space=pltpu.VMEM),
+                    pl.BlockSpec(memory_space=pltpu.HBM), pl.BlockSpec(memory_space=pltpu.HBM),
+                ] + ([pl.BlockSpec(memory_space=pltpu.HBM)] if use_hbm else [])
+                scr_a = [
+                    pltpu.VMEM((B_i, 16, 128), jnp.bfloat16), pltpu.VMEM((B_i, qh_out * 64), jnp.bfloat16),
+                    pltpu.VMEM((B_i, 1, 4, 128), jnp.float8_e4m3fn), pltpu.VMEM((B_i, qh_out, 128), jnp.bfloat16),
+                    pltpu.VMEM((cfg_i.num_slots, spg_i, phys_i, 1, 4, 128), jnp.float8_e4m3fn),
+                    pltpu.VMEM((3, cfg_i.ring_group_size * qh_out, 128), jnp.float32), pltpu.VMEM((B_i, qh_out * 64), jnp.bfloat16),
+                    pltpu.VMEM((2, B_i, qh_out, 128), jnp.float32),
+                    pltpu.VMEM((kmm_slots, q_bpg, 4, 256), jnp.float8_e4m3fn), pltpu.VMEM((8, q_bpg * 4), jnp.float32),
+                    pltpu.VMEM((128, 128), jnp.int32), pltpu.SMEM((smem_w,), jnp.int32),
+                    *sc_h, pltpu.SemaphoreType.DMA((cfg_i.num_slots,)), pltpu.SemaphoreType.DMA((kmm_slots,)),
+                ]
+                return pl.pallas_call(
+                    _kern, out_shape=jax.ShapeDtypeStruct((B_i, qh_out * 64), jnp.bfloat16),
+                    grid_spec=pltpu.PrefetchScalarGridSpec(
+                        num_scalar_prefetch=len(sp_a), in_specs=in_s,
+                        out_specs=pl.BlockSpec(memory_space=pltpu.VMEM), scratch_shapes=scr_a,
+                    ),
+                    interpret=ip_race,
+                )(*sp_a, *h_a)
+
+            o_ref = np.asarray(_run_rg(False, 1))
+            o_w76 = np.asarray(_run_rg(True, 2))
+            self.assertTrue(np.isfinite(o_w76.astype(np.float32)).all(), lbl)
+            self.assertTrue(np.array_equal(o_ref.view(np.uint16), o_w76.view(np.uint16)), lbl)
+
 
 if __name__ == "__main__":
     unittest.main()

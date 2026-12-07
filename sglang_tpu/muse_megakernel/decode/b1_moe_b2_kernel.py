@@ -353,6 +353,7 @@ def _resolve_quest_rpad_plan(
     kv_pack_dense2: bool = False,
     kv_pack_bd4: bool = False,
     pg_in_hbm: bool = False,
+    allow_dual_kmm_d2_large_b: bool = False,
 ) -> dict:
     """Validate optional Quest ``k_summary`` and resolve SMEM offset + VMEM shapes."""
     from jax.experimental.pallas import tpu as pltpu
@@ -421,9 +422,15 @@ def _resolve_quest_rpad_plan(
         )
     vmem = pltpu.VMEM
     use_4d = _rpa_quest_uses_4d_slots()
-    # n_sub > 1 slots are n_sub x larger (1 MiB at 512 pages): one slot keeps K2 D2
-    # B=64 under the 63 MiB scoped VMEM cap (#13599) once the kernel supports it.
-    one_slot = sh_grp > 0 or (k_sum_in.shape[1] > 1 and _rpa_quest_single_slot_ok())
+    # n_sub > 1 slots are n_sub x larger (1 MiB at 512 pages): keep SH64 and D2 B>=384
+    # (which hits 63.30M in K=2 unless opted in) on 1 slot when 1-slot ring Quest is supported.
+    one_slot = sh_grp > 0 or (
+        k_sum_in.shape[1] > 1
+        and kv_pack_dense2
+        and max_num_seqs >= 384
+        and (not allow_dual_kmm_d2_large_b)
+        and _rpa_quest_single_slot_ok()
+    )
     n_kmm_slots = (1 if one_slot else 2) if use_4d else 1
     kmm_shape = (
         (n_kmm_slots, quest_buf_pg, k_sum_in.shape[1], 256)
