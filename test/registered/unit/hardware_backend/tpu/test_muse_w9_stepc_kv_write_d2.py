@@ -1553,7 +1553,8 @@ def test_wave11_step_c_rpa_plan_shared_and_large_b():
 
     assert tpu_envs.SGLANG_TPU_MUSE_MK_STEP_C_LARGE_B.default is False
 
-    # TP=16 B=256 BD4 SWA (batch4) upgrades from s4_b2 to s3_b4 (7,680 <= 8,192): keeps Step (c) ON at full b4.
+    # TP=16 B=256 BD4 SWA (batch4) promotes to g=8 s=4 (slot_pg=40 <= wide_grp_limit) under w80;
+    # explicit nobatch8 preserves the legacy s3_b4 fallback (num_slots=3, g=4, slot_pg=20).
     cfg_swa_256_bd4, _, slot_swa_256_bd4, grp_swa_256_bd4, ok_swa_256_bd4 = resolve_step_c_rpa_plan(
         "w8,s4,batchfull,g4k,foldcol,batch4",
         sliding_window=2049,
@@ -1564,8 +1565,20 @@ def test_wave11_step_c_rpa_plan_shared_and_large_b():
         max_num_seqs=256,
     )
     assert ok_swa_256_bd4 is True and grp_swa_256_bd4 is True
-    assert cfg_swa_256_bd4.num_slots == 3 and cfg_swa_256_bd4.swabatch_group_size == 4
-    assert slot_swa_256_bd4 == 20
+    assert cfg_swa_256_bd4.num_slots == 4 and cfg_swa_256_bd4.swabatch_group_size == 8
+    assert slot_swa_256_bd4 == 40
+    cfg_swa_256_nb8, _, slot_swa_256_nb8, grp_swa_256_nb8, ok_swa_256_nb8 = resolve_step_c_rpa_plan(
+        "w8,s4,batchfull,g4k,foldcol,batch4,nobatch8",
+        sliding_window=2049,
+        pages_per_seq=4,
+        phys_page_rows=128,
+        kv_pack_bd4=True,
+        b_tokens=256,
+        max_num_seqs=256,
+    )
+    assert ok_swa_256_nb8 is True and grp_swa_256_nb8 is True
+    assert cfg_swa_256_nb8.num_slots == 3 and cfg_swa_256_nb8.swabatch_group_size == 4
+    assert slot_swa_256_nb8 == 20
 
     # TP=8 B=128 DENSE2 stays gated to 2-Scope Step (b) by default (#4962/#5010); LARGE_B=1 unlocks
     # 40*512 bkv (SWA batch4 fits cleanly, while >40*512 SWA still refuses silent grp=1 downgrade).
@@ -3356,12 +3369,17 @@ def test_wave19_w33_swabatch_g16_g8_step_c_plan_and_aot():
             label, cfg.num_slots, cfg.swabatch_group_size, spg,
         )
 
-    # 2. Explicit batch4-only mode stays at swabatch_group_size == 4 across cand_w9_29 and dec-rpa-w30.
+    # 2. Explicit batch4-only BD4 B>=64 mode promotes to g=8 s=4 under w80 (#16374); nobatch8 stays (3, 4).
     cfg4, _, _, gv4, ok4 = mkb.resolve_step_c_rpa_plan(
         b4_only_mode, sliding_window=2049, pages_per_seq=8, phys_page_rows=128,
         kv_pack_bd4=True, b_tokens=256, max_num_seqs=256, allow_large_b=True,
     )
-    assert ok4 is True and gv4 is True and (cfg4.num_slots, cfg4.swabatch_group_size) == (3, 4)
+    assert ok4 is True and gv4 is True and (cfg4.num_slots, cfg4.swabatch_group_size) == (4, 8)
+    cfg4_nb8, _, _, gv4_nb8, ok4_nb8 = mkb.resolve_step_c_rpa_plan(
+        f"{b4_only_mode},nobatch8", sliding_window=2049, pages_per_seq=8, phys_page_rows=128,
+        kv_pack_bd4=True, b_tokens=256, max_num_seqs=256, allow_large_b=True,
+    )
+    assert ok4_nb8 is True and gv4_nb8 is True and (cfg4_nb8.num_slots, cfg4_nb8.swabatch_group_size) == (3, 4)
 
     # 3. TPU7x AOT <60/63 MiB for Step (c) wide swabatch g8 paths (incl. TP=16 B=128 & B=256 BD4 g8 s3 with _dfp).
     aot_cases = [
@@ -8602,8 +8620,8 @@ def test_wave40_w56_512b_sh16_unsplit_bd4_swa_g8_c16_aot():
     """Verify w56/w57:
     (1) TP=8 512B B=16 sh16 K=2 stays c=4096 s=4 (8 MiB unsplit, defer_b2=False; w57 reverted
         w56 c=8192 s=3 after live XProf #8544 +344..+402 us/step regression);
-    (2) TP=16 BD4 B>=64 K=2 SWA with live batch4 promotes g=4 -> g=8 s=4 (10 MiB, 0-ULP) when
-        unpaired, preserving K=1 and nobatch8/nobatch4/b1/b2/s2/s3 opt-outs;
+    (2) TP=16 BD4 B>=64 K=2 and K=1/KN SWA with live batch4 promotes g=4 -> g=8 s=4 (10 MiB, 0-ULP)
+        when unpaired, preserving nobatch8/nobatch4/b1/b2/s2/s3 opt-outs;
     (3) TP=16 BD4 B=16 K=2 non-LC (8 < pps < 64) w7auto promotes to ring4k c=4096 s=4 g=4
         (8 MiB, 0-ULP), preserving K=1, pps<=8, pps>=64, and w7auto/b1/nobatch4/noringgrp;
     (4) TPU7x <=63.94 MiB AOT + exact (defer_b2_weights, split_b2_rpad) spy across TP=8 & TP=16."""
@@ -8639,7 +8657,8 @@ def test_wave40_w56_512b_sh16_unsplit_bd4_swa_g8_c16_aot():
                     "shared16", 4096, 4, 8, True,
                 )
 
-    # 2. TP=16 BD4 B>=64 K=2 SWA (live batch4-only specs) -> g=8 s=4 (10 MiB); K=1 & opt-outs preserved.
+    # 2. TP=16 BD4 B>=64 K=2 and K=1/KN SWA (live batch4-only specs): B=64/128 -> g=8 s=4 (10 MiB);
+    # B=256 K=2 allow_large_b -> Wave-45 g=16 s=3 (80), nobatch16 -> g=8 s=4 (40); K=1 -> g=8 s=4; opt-outs preserved.
     for rm_swa in (rm_bd4_c64, rm_bd4_p0k):
         for b_sz in (64, 128, 256):
             cs, ob, spgs, gvs, oks = mkb.resolve_step_c_rpa_plan(
@@ -8647,14 +8666,21 @@ def test_wave40_w56_512b_sh16_unsplit_bd4_swa_g8_c16_aot():
                 kv_pack_bd4=True, b_tokens=b_sz, max_num_seqs=b_sz,
                 allow_large_b=(b_sz > 64), world_size=16, k2_fused=True,
             )
-            assert oks and ob and gvs and (cs.loop_kind, cs.num_slots, cs.swabatch_group_size, spgs) == (
-                "swabatch", 4, 8, 40,
-            )
+            want_plan = ("swabatch", 3, 16, 80) if b_sz == 256 else ("swabatch", 4, 8, 40)
+            assert oks and ob and gvs and (cs.loop_kind, cs.num_slots, cs.swabatch_group_size, spgs) == want_plan
+        cs_nb16, ob_nb16, spg_nb16, gv_nb16, ok_nb16 = mkb.resolve_step_c_rpa_plan(
+            f"{rm_swa},nobatch16", sliding_window=2048, pages_per_seq=8, phys_page_rows=128,
+            kv_pack_bd4=True, b_tokens=256, max_num_seqs=256,
+            allow_large_b=True, world_size=16, k2_fused=True,
+        )
+        assert ok_nb16 and ob_nb16 and gv_nb16 and (
+            cs_nb16.loop_kind, cs_nb16.num_slots, cs_nb16.swabatch_group_size, spg_nb16
+        ) == ("swabatch", 4, 8, 40)
     cs_k1, _, spg_k1, gv_k1, ok_k1 = mkb.resolve_step_c_rpa_plan(
         rm_bd4_c64, sliding_window=2048, pages_per_seq=8, phys_page_rows=128,
         kv_pack_bd4=True, b_tokens=64, max_num_seqs=64, world_size=16, k2_fused=False,
     )
-    assert ok_k1 and gv_k1 and (cs_k1.num_slots, cs_k1.swabatch_group_size, spg_k1) == (4, 4, 20)
+    assert ok_k1 and gv_k1 and (cs_k1.num_slots, cs_k1.swabatch_group_size, spg_k1) == (4, 8, 40)
     cs_nb8, _, spg_nb8, gv_nb8, ok_nb8 = mkb.resolve_step_c_rpa_plan(
         f"{rm_bd4_c64},nobatch8", sliding_window=2048, pages_per_seq=8, phys_page_rows=128,
         kv_pack_bd4=True, b_tokens=64, max_num_seqs=64, world_size=16, k2_fused=True,
@@ -9870,7 +9896,7 @@ def test_wave45_w61_bd4_ful_swa_g16_s3_and_tp8_512b_unsplit_15m_aot():
         kv_pack_dense2=False, kv_pack_bd4=True, b_tokens=256, max_num_seqs=256,
         allow_large_b=True, world_size=16, k2_fused=False,
     )
-    assert ok_k1 and gv_k1 and c_k1.swabatch_group_size == 4
+    assert ok_k1 and gv_k1 and c_k1.swabatch_group_size == 8 and c_k1.swabatch_group_size < 16
 
     for opt_rm, want_pair in [
         ("tp16,w8,noadapt,hoistkv,g4k,foldcol,batch4,nobatch16", (4, 8)),
