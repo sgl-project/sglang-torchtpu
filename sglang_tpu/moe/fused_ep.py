@@ -185,8 +185,10 @@ def unmet_global_requirements(
     """Process-wide conditions every fused EP layer relies on (empty when all
     hold): each rank brings its own rows and the kernel does the exchange.
 
-    Providers that supply per-layer static expert placement (``expert_slot``)
-    can pass ``require_trivial_expert_location=False``.
+    Runtime EPLB is always refused. A provider that passes the kernel a
+    per-layer ``expert_slot`` table built by :func:`expert_slot_table` passes
+    ``require_trivial_expert_location=False``: replica slots and a static
+    ``--init-expert-location`` are then allowed.
     """
     world = int(parallel.world_group.world_size)
     ep = int(parallel.moe_ep_size)
@@ -202,10 +204,7 @@ def unmet_global_requirements(
         ("pipeline parallel size 1", int(parallel.pp_size) == 1),
         ("attention context parallel size 1", int(parallel.attn_cp_size) == 1),
         ("no MoE all-to-all backend", a2a_backend.is_none()),
-        (
-            "EPLB and redundant experts off",
-            not moe_args.enable_eplb and not moe_args.ep_num_redundant_experts,
-        ),
+        ("EPLB off", not moe_args.enable_eplb),
         # A fused layer never runs the layer's TopK, so its routing reaches
         # neither the routed-experts capture nor the expert distribution
         # recorder: refuse both rather than return data without these layers.
@@ -222,12 +221,13 @@ def unmet_global_requirements(
     if require_trivial_expert_location:
         # Without an explicit expert_slot map, the relayout and the in-kernel
         # gating take physical expert e as logical expert e.
-        requirements.append(
+        requirements += [
+            ("no redundant experts", not moe_args.ep_num_redundant_experts),
             (
                 "--init-expert-location trivial (experts in logical order)",
                 moe_args.init_expert_location == "trivial",
-            )
-        )
+            ),
+        ]
     requirements.append(
         (
             "decoder SWA bounded replay off (it drops rows per layer)",
@@ -235,6 +235,59 @@ def unmet_global_requirements(
         )
     )
     return [name for name, met in requirements if not met]
+
+
+def expert_slot_replicas(metadata) -> int:
+    """The most physical slots any logical expert has in any layer of
+    ``metadata`` (an ``ExpertLocationMetadata``). One value for every layer, so
+    all placed layers share one op."""
+    return int((metadata.logical_to_all_physical_map_cpu >= 0).sum(dim=-1).max())
+
+
+def expert_slot_table(metadata, layer_id: int, replicas: int):
+    """The kernel's ``expert_slot`` for one layer: int32 CPU ``[E_logical,
+    replicas]``, each row the physical slots of that logical expert in ascending
+    order, then -1. It is the table SGLang's top-k remap reads; every slot it
+    lists is checked against ``physical_to_logical_map``, which the weight
+    loader fills the slots by.
+
+    Raises ``ValueError`` unless the table is a complete placement that is the
+    same on every EP rank.
+    """
+    import torch
+
+    table = metadata.logical_to_all_physical_map_cpu[layer_id]
+    held = metadata.physical_to_logical_map_cpu[layer_id]
+    valid = table >= 0
+    counts = valid.sum(dim=-1)
+    problems = []
+    if (counts == 0).any():
+        unplaced = torch.nonzero(counts == 0).flatten().tolist()
+        problems.append(
+            f"{len(unplaced)} logical experts have no slot (e.g. {unplaced[:5]})"
+        )
+    if (valid[:, 1:] & ~valid[:, :-1]).any():
+        problems.append("a slot follows the -1 padding of its row")
+    slots = table.clamp(0, held.numel() - 1).long()
+    experts = torch.arange(table.shape[0])[:, None]
+    if (valid & ((slots != table) | (held[slots] != experts))).any():
+        problems.append("a listed slot is out of range or holds another expert")
+    if int(counts.sum()) != metadata.num_physical_experts:
+        problems.append(
+            f"the rows list {int(counts.sum())} slots, expected "
+            f"{metadata.num_physical_experts} (a table narrowed per EP rank, or "
+            "an expert id outside the logical range)"
+        )
+    if int(counts.max()) > replicas:
+        problems.append(
+            f"a logical expert has {int(counts.max())} slots, more than {replicas}"
+        )
+    if problems:
+        raise ValueError(
+            f"expert location, layer {layer_id}: not a complete placement: "
+            + "; ".join(problems)
+        )
+    return table[:, :replicas].to(torch.int32).contiguous()
 
 
 def prepare_model_for_fused_ep(model) -> int:
