@@ -18,6 +18,7 @@ denoise step's DiT blocks as one Pallas megakernel call instead of compiled bloc
 | `ltx2.sh` | `Lightricks/LTX-2` | 8 | Ulysses 8 (32 heads) |
 | `pika_h3_flex.sh` | `Pika-Labs/Pika-H3-Flex` | 8 | Ulysses 8, LoRA adapters unmerged |
 | `qwen_image.sh` | `Qwen/Qwen-Image`, `Qwen/Qwen-Image-Edit-2511`, `FireRedTeam/FireRed-Image-Edit-1.1` | 1 or 8 | Ulysses = cores (24 heads) |
+| `lingbot_video_moe.sh` | `robbyant/lingbot-video-moe-30b-a3b` | 8 | Ulysses 8, serial CFG |
 | `wan_animate_2.sh` | `Wan-AI/Wan2.2-Animate-2-14B-Diffusers`, `Wan-AI/Wan2.2-Animate-2-14B-Distilled-Diffusers` | 8 | Ulysses 8 (base: CFG branches serial) |
 | `qwen_image21.sh` | `Qwen/Qwen-Image-2.1` | 1 or 8 | Ulysses = cores (32 heads) |
 | `vdn_h3.sh` | `OpenVDN/vdn-minimax-h3` | 8 | Ulysses 8 (`hybrid_window_attn_h3`) |
@@ -56,6 +57,7 @@ stage boundaries (otherwise queued denoising work is counted in the decode stage
 | Qwen-Image | T2I 1328x1328, 50 steps | 1 | 29.0 s | | | 70.1 GB |
 | Qwen-Image | T2I 1328x1328, 50 steps | 8 | 8.9 s | 0.172 s | 0.22 s | 70.1 GB |
 | Qwen-Image-Edit-2511 | Edit 1024x1024, 40 steps | 8 | 8.2 s | | | 64.8 GB |
+| LingBot-Video-MoE 30B-A3B | T2V 480x480, 81 frames, 40 steps, CFG 6 | 8 | 12.0 s | 0.266 s | 0.88 s | 61.0 GB |
 | Wan2.2-Animate-2-14B | 576x1024 budget, 24 driving frames (one clip), 40 steps | 8 | 23.6 s | 0.524 s | in loop | 43.0 GB |
 | Wan2.2-Animate-2-14B | 640x800 budget, 64 driving frames (two clips), 40 steps | 8 | 55.9 s | | in loop | 42.9 GB |
 | Wan2.2-Animate-2-14B | 720x1280 budget, 24 driving frames (one clip), 40 steps | 8 | 49.3 s | | in loop | 46.0 GB |
@@ -127,6 +129,10 @@ curl -s -X POST http://localhost:30000/v1/videos -H "Content-Type: application/j
   "num_inference_steps": 6, "seed": 42
 }'
 ```
+
+LingBot-Video-MoE (`lingbot_video_moe.sh`) takes the structured JSON caption of
+[docs/cookbook/diffusion/LingBot-Video](../../../docs/cookbook/diffusion/LingBot-Video/LingBot-Video-MoE.mdx)
+as the `prompt`, with `"size": "480x480", "num_frames": 81, "fps": 16`.
 
 VDN-H3 (`vdn_h3.sh`) takes MiniMax-H3's video request at its eight DiT forwards:
 

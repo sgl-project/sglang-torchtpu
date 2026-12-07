@@ -12,6 +12,7 @@ def install_runtime_patches() -> None:
 
     from sglang_tpu.multimodal_gen import (
         hunyuan_image3,
+        lingbot_video_moe,
         noise,
         qwen_image,
         qwen_image21,
@@ -42,6 +43,7 @@ def install_runtime_patches() -> None:
     wan_animate_2.install()
     qwen_image.install()
     hunyuan_image3.install()
+    lingbot_video_moe.install()
 
     from sglang_tpu.multimodal_gen.minimax_h3 import (
         text_warmup as minimax_h3_text_warmup,
