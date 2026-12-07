@@ -768,7 +768,11 @@ def default_sparse_decode_config(
         (
             (16, 64, 128)
             if (
-                (ep == 16 and (lhs_fp8_mode_eff in ("statx", "perrow") or batch_size >= 384))
+                (
+                    ep == 16
+                    and batch_size < 512
+                    and (lhs_fp8_mode_eff in ("statx", "perrow") or batch_size >= 384)
+                )
                 or (ep == 8 and batch_size >= 384)
             )
             else (16, 32, 64, 128)
@@ -1046,6 +1050,7 @@ def _fp4_gmm_chunked(
     skip_x_sc: bool = False,
     x_is_fp8: bool = False,
     is_w3: bool = False,
+    out_scale: float | None = None,
 ) -> jax.Array:
     """Compute ``x[0:m_rows, k_offset:k_offset+k_dim] @ w[:, n0:n0+nc]`` in FP32 over K256 chunks.
 
@@ -1056,6 +1061,7 @@ def _fp4_gmm_chunked(
     read_m = 16 if m_rows == 8 else m_rows
     use_w4a8 = block256 and ((lhs_sc_ref is not None) or x_is_fp8)
     apply_x_sc = block256 and (lhs_sc_ref is not None) and (not skip_x_sc)
+    out_sc_f32 = jnp.float32(out_scale) if (block256 and out_scale is not None) else None
     if is_w3 and block256:
         # Roll K256 chunks for Cold-W3 so extra W3 branches add ~240 KB/K2 IMEM.
         n_real_sb = k_dim // scale_block
@@ -1068,6 +1074,8 @@ def _fp4_gmm_chunked(
         for si in range(n_sub):
             col0 = n0 + si * sub_nc
             s_sub = s_ref[pl.ds(0, n_real_sb), pl.ds(col0, sub_nc)]
+            if out_sc_f32 is not None:
+                s_sub = s_sub.astype(jnp.float32) * out_sc_f32
             acc0 = (
                 init_acc[:, si * sub_nc : (si + 1) * sub_nc]
                 if init_acc is not None
@@ -1109,7 +1117,7 @@ def _fp4_gmm_chunked(
                 s_row = s_sub[0:1, :]
                 for r in range(1, n_real_sb):
                     s_row = jnp.where(sb_id == r, s_sub[r : r + 1, :], s_row)
-                return s_row.astype(jnp.float32)
+                return s_row if out_sc_f32 is not None else s_row.astype(jnp.float32)
 
             if k512_chain:
 
@@ -1154,7 +1162,12 @@ def _fp4_gmm_chunked(
             # Share each [8/16, 256] x (and W4A8 scale) load across both 512-col halves.
             s_halves = [
                 (
-                    s_ref[pl.ds(0, n_real_sb), pl.ds(n0 + si * sub_nc, sub_nc)]
+                    (
+                        s_ref[pl.ds(0, n_real_sb), pl.ds(n0 + si * sub_nc, sub_nc)].astype(jnp.float32)
+                        * out_sc_f32
+                        if out_sc_f32 is not None
+                        else s_ref[pl.ds(0, n_real_sb), pl.ds(n0 + si * sub_nc, sub_nc)]
+                    )
                     if can_hoist_s
                     else None
                 )
@@ -1200,11 +1213,16 @@ def _fp4_gmm_chunked(
                 real_sb = c_base // scale_block
                 for si in range(2):
                     col_i = n0 + si * sub_nc
-                    svi = (
-                        s_halves[si][real_sb : real_sb + 1, :]
-                        if s_halves[si] is not None
-                        else s_ref[pl.ds(real_sb, 1), pl.ds(col_i, sub_nc)]
-                    ).astype(jnp.float32)
+                    if s_halves[si] is not None:
+                        svi = (
+                            s_halves[si][real_sb : real_sb + 1, :]
+                            if out_sc_f32 is not None
+                            else s_halves[si][real_sb : real_sb + 1, :].astype(jnp.float32)
+                        )
+                    else:
+                        svi = s_ref[pl.ds(real_sb, 1), pl.ds(col_i, sub_nc)].astype(jnp.float32)
+                        if out_sc_f32 is not None:
+                            svi = svi * out_sc_f32
                     sci = blk_h[si] * svi
                     accs_h[si] = sci if accs_h[si] is None else accs_h[si] + sci
             return jnp.concatenate(accs_h, axis=1)
@@ -1212,7 +1230,11 @@ def _fp4_gmm_chunked(
         for si in range(n_sub):
             col0 = n0 + si * sub_nc
             s_sub = (
-                s_ref[pl.ds(0, n_real_sb), pl.ds(col0, sub_nc)]
+                (
+                    s_ref[pl.ds(0, n_real_sb), pl.ds(col0, sub_nc)].astype(jnp.float32) * out_sc_f32
+                    if out_sc_f32 is not None
+                    else s_ref[pl.ds(0, n_real_sb), pl.ds(col0, sub_nc)]
+                )
                 if can_hoist_s
                 else None
             )
@@ -1250,11 +1272,17 @@ def _fp4_gmm_chunked(
                     blk_acc = part if blk_acc is None else blk_acc + part
                 real_sb = c_base // scale_block
                 if s_sub is not None:
-                    s = s_sub[real_sb : real_sb + 1, :].astype(jnp.float32)
+                    s = (
+                        s_sub[real_sb : real_sb + 1, :]
+                        if out_sc_f32 is not None
+                        else s_sub[real_sb : real_sb + 1, :].astype(jnp.float32)
+                    )
                 else:
                     s = s_ref[pl.ds(real_sb, 1), pl.ds(col0, sub_nc)].astype(
                         jnp.float32
                     )
+                    if out_sc_f32 is not None:
+                        s = s * out_sc_f32
                 scaled = blk_acc * s
                 acc_si = scaled if acc_si is None else acc_si + scaled
             accs.append(acc_si)
@@ -1271,7 +1299,11 @@ def _fp4_gmm_chunked(
         and ((m_rows * nc) // 1024 <= 16 or nc <= 1024 or n_kc <= 8)
     )
     s_all = (
-        s_ref[pl.ds(0, n_sb), pl.ds(n0, nc)]
+        (
+            s_ref[pl.ds(0, n_sb), pl.ds(n0, nc)].astype(jnp.float32) * out_sc_f32
+            if out_sc_f32 is not None
+            else s_ref[pl.ds(0, n_sb), pl.ds(n0, nc)]
+        )
         if can_hoist_s
         else None
     )
@@ -1292,11 +1324,17 @@ def _fp4_gmm_chunked(
             )
             if s_all is not None:
                 sb_id = c0 // scale_block
-                s = s_all[sb_id : sb_id + 1, :].astype(jnp.float32)
+                s = (
+                    s_all[sb_id : sb_id + 1, :]
+                    if out_sc_f32 is not None
+                    else s_all[sb_id : sb_id + 1, :].astype(jnp.float32)
+                )
             else:
                 s = s_ref[pl.ds(c0 // scale_block, 1), pl.ds(n0, nc)].astype(
                     jnp.float32
                 )
+                if out_sc_f32 is not None:
+                    s = s * out_sc_f32
             if apply_x_sc:
                 x_sc = lhs_sc_ref[
                     pl.ds(0, read_m), pl.ds((b_off + b_id) * 128, 128)
@@ -2365,10 +2403,15 @@ def zero_and_pack_muse_sparse_from_vmem(
         and cfg.norm_f32_stage
         and (not cfg.loop32_in_tile)
         and plan_res.is_k256
-        and (not cfg.lhs_fp8)
+        and ((not cfg.lhs_fp8) or (getattr(cfg, "lhs_fp8_mode", "") == "statx"))
         and (tile_m >= 16)
         and (min(cfg.m_buckets) >= 8)
         and all((b % 8) == 0 for b in cfg.m_buckets)
+    )
+    has_io_3d = (
+        io_3d_buf is not None
+        and io_3d_buf.ndim == 3
+        and int(io_3d_buf.shape[0]) >= tile_m
     )
     if (cfg.fast_b64_epi_pro and batch_size <= 64) or (
         cfg.fast_gs and batch_size <= 256
@@ -2381,7 +2424,7 @@ def zero_and_pack_muse_sparse_from_vmem(
             accum_3d[pl.ds(batch_size, 1), :, :] = jnp.zeros(
                 (1, 32, 128), dtype=jnp.float32
             )
-        if not skip_zero_io:
+        if (not skip_zero_io) and has_io_3d:
             z_io_chunk = min(tile_m, 32)
             z_io = jnp.zeros((z_io_chunk, 32, 128), dtype=jnp.bfloat16)
             for r0 in range(0, tile_m, z_io_chunk):
@@ -2400,7 +2443,7 @@ def zero_and_pack_muse_sparse_from_vmem(
                 (1, 32, 128), dtype=jnp.float32
             )
 
-        if not skip_zero_io:
+        if (not skip_zero_io) and has_io_3d:
             zeros_io = jnp.zeros((8, 32, 128), dtype=jnp.bfloat16)
 
             def _zero_io_chunk(ci, _):
@@ -3018,6 +3061,13 @@ def run_muse_sparse_experts_and_rs_from_vmem(
         write_m = 16 if m_rows == 8 else m_rows
         lhs_eff = lhs_fp8_buf if eff_fp8 else x_src_ref
         sc_eff = lhs_sc_buf if eff_fp8 else None
+        fold_statx = is_statx
+        fuse_g2s_up = bool(is_up and fold_statx and (cfg.gmm2_stat_fp8_scale > 0.0))
+        out_sc = (
+            (statx_deq_scale * cfg.gmm2_stat_fp8_scale)
+            if fuse_g2s_up
+            else (statx_deq_scale if fold_statx else None)
+        )
 
         def _strip(j, carry):
             n0 = pl.multiple_of(j * nc, nc)
@@ -3041,8 +3091,9 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 skip_x_sc=is_perrow,
                 x_is_fp8=eff_fp8,
                 is_w3=is_w3,
+                out_scale=out_sc,
             )
-            if row_sc_x is not None:
+            if (row_sc_x is not None) and (not fold_statx):
                 res = res * row_sc_x
             if not is_up:
                 sg_bf = jax.nn.silu(res).astype(jnp.bfloat16)
@@ -3056,9 +3107,12 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 h_f32 = sg_read.astype(jnp.float32) * res
                 if eff_fp8 and is_k256 and (cfg.gmm2_stat_fp8_scale > 0.0):
                     fp8_m = max(32, m_rows)
-                    h_q = jnp.clip(
-                        h_f32 * jnp.float32(cfg.gmm2_stat_fp8_scale), -448.0, 448.0
-                    ).astype(jnp.float8_e4m3fn)
+                    h_scaled = (
+                        h_f32
+                        if fuse_g2s_up
+                        else (h_f32 * jnp.float32(cfg.gmm2_stat_fp8_scale))
+                    )
+                    h_q = jnp.clip(h_scaled, -448.0, 448.0).astype(jnp.float8_e4m3fn)
                     act_dst.bitcast(jnp.float8_e4m3fn)[pl.ds(0, fp8_m), col_out] = (
                         _pad_rows_to(h_q, fp8_m)
                     )
@@ -3112,6 +3166,8 @@ def run_muse_sparse_experts_and_rs_from_vmem(
         lhs_eff = lhs_fp8_buf if eff_fp8 else x_src_ref
         sc_eff = lhs_sc_buf if eff_fp8 else None
         half_k = _H // 2
+        fold_statx = is_statx
+        out_sc = statx_deq_scale if fold_statx else None
         if part_id == 0:
             def _strip_k0(j, carry):
                 n0 = pl.multiple_of(j * nc, nc)
@@ -3134,6 +3190,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                     hoist_x_m16=(use_hoist_x_m8 if m_rows == 8 else use_hoist_x_m16),
                     skip_x_sc=is_perrow,
                     x_is_fp8=eff_fp8,
+                    out_scale=out_sc,
                 )
                 acc_dst[pl.ds(0, m_rows), pl.ds(n0, nc)] = p0
                 return carry
@@ -3169,6 +3226,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 hoist_x_m16=(use_hoist_x_m8 if m_rows == 8 else use_hoist_x_m16),
                 skip_x_sc=is_perrow,
                 x_is_fp8=eff_fp8,
+                out_scale=out_sc,
             )
             u = _fp4_gmm_chunked(
                 lhs_eff,
@@ -3190,8 +3248,9 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 hoist_x_m16=(use_hoist_x_m8 if m_rows == 8 else use_hoist_x_m16),
                 skip_x_sc=is_perrow,
                 x_is_fp8=eff_fp8,
+                out_scale=out_sc,
             )
-            if row_sc_x is not None:
+            if (row_sc_x is not None) and (not fold_statx):
                 g = g * row_sc_x
                 u = u * row_sc_x
             h_f32 = (
@@ -3262,6 +3321,14 @@ def run_muse_sparse_experts_and_rs_from_vmem(
         up_base = width
         lhs_eff = lhs_fp8_buf if eff_fp8 else x_src_ref
         sc_eff = lhs_sc_buf if eff_fp8 else None
+        fold_statx = is_statx
+        fuse_g2s_up = bool(fold_statx and (cfg.gmm2_stat_fp8_scale > 0.0))
+        out_sc_g = statx_deq_scale if fold_statx else None
+        out_sc_u = (
+            (statx_deq_scale * cfg.gmm2_stat_fp8_scale)
+            if fuse_g2s_up
+            else out_sc_g
+        )
 
         def _strip(j, carry):
             n0 = pl.multiple_of(j * nc, nc)
@@ -3320,8 +3387,9 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                     hoist_x_m16=(use_hoist_x_m8 if m_rows == 8 else use_hoist_x_m16),
                     skip_x_sc=is_perrow,
                     x_is_fp8=eff_fp8,
+                    out_scale=out_sc_g,
                 )
-                if row_sc_x is not None:
+                if (row_sc_x is not None) and (not fold_statx):
                     g = g * row_sc_x
                 sg_bf = jax.nn.silu(g).astype(jnp.bfloat16)
                 act_dst[pl.ds(0, write_m), col_out] = _pad_rows_to(
@@ -3345,8 +3413,9 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                     hoist_x_m16=(use_hoist_x_m8 if m_rows == 8 else use_hoist_x_m16),
                     skip_x_sc=is_perrow,
                     x_is_fp8=eff_fp8,
+                    out_scale=out_sc_u,
                 )
-                if row_sc_x is not None:
+                if (row_sc_x is not None) and (not fold_statx):
                     u = u * row_sc_x
                 sg_read = act_dst[pl.ds(0, write_m), col_out]
                 if m_rows == 8:
@@ -3354,9 +3423,12 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 h_f32 = sg_read.astype(jnp.float32) * u
                 if eff_fp8 and is_k256 and (cfg.gmm2_stat_fp8_scale > 0.0):
                     fp8_m = max(32, m_rows)
-                    h_q = jnp.clip(
-                        h_f32 * jnp.float32(cfg.gmm2_stat_fp8_scale), -448.0, 448.0
-                    ).astype(jnp.float8_e4m3fn)
+                    h_scaled = (
+                        h_f32
+                        if fuse_g2s_up
+                        else (h_f32 * jnp.float32(cfg.gmm2_stat_fp8_scale))
+                    )
+                    h_q = jnp.clip(h_scaled, -448.0, 448.0).astype(jnp.float8_e4m3fn)
                     act_dst.bitcast(jnp.float8_e4m3fn)[pl.ds(0, fp8_m), col_out] = (
                         _pad_rows_to(h_q, fp8_m)
                     )
@@ -3737,18 +3809,87 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                     cat_i[:, 4:8, :], jnp.float8_e4m3fn
                 ).reshape(32, 2048)
 
-            _gather_fp8_blk(0, min(32, m_rows))
-            if m_rows > 32:
+            if m_rows < 32:
+                _gather_fp8_blk(0, m_rows)
+            else:
+                n32 = (cur_rows + 31) >> 5
 
-                @pl.when(cur_rows > 32)
-                def _gather_fp8_gt32():
-                    n32 = (cur_rows + 31) >> 5
+                def _blk32_all(q, _):
+                    _gather_fp8_blk(pl.multiple_of(q << 5, 32), 32)
+                    return _
 
-                    def _blk32_hi(q, _):
-                        _gather_fp8_blk(pl.multiple_of(q << 5, 32), 32)
-                        return _
+                lax.fori_loop(0, n32, _blk32_all, jnp.int32(0))
 
-                    lax.fori_loop(1, n32, _blk32_hi, jnp.int32(0))
+        use_direct_statx = bool(
+            use_lhs_fp8
+            and (not can_direct_fp8_gather)
+            and (not x3d_is_packed_fp8)
+            and (lhs_fp8_mode == "statx")
+            and cfg.fast_gs
+            and cfg.norm_f32_stage
+            and (not cfg.loop32_in_tile)
+            and (scale_block >= 256)
+            and (not use_bd)
+            and (tile_m >= 16)
+            and (min(cfg.m_buckets) >= 8)
+            and all((b % 8) == 0 for b in cfg.m_buckets)
+        )
+
+        _bf16_statx_cutoff = max(
+            (b for b in cfg.m_buckets if b < cfg.lhs_fp8_min_m), default=0
+        )
+        _fp8_statx_min_bkt = min(
+            (b for b in cfg.m_buckets if b >= cfg.lhs_fp8_min_m), default=0
+        )
+        hoist_direct_gather = bool(
+            (can_direct_fp8_gather or use_direct_statx)
+            and (not use_bd)
+            and (not cfg.loop32_in_tile)
+            and cfg.fast_gs
+            and (tile_m >= 16)
+            and (cfg.lhs_fp8_min_m > 0)
+            and (_fp8_statx_min_bkt >= 32)
+        )
+
+        @jax.named_scope("gather_bf16_statx_direct")
+        def _gather_bf16_statx_to_lhs(base_pos, cur_rows, m_rows: int, inv_sc_scalar: float):
+            max_pk = int(r_scratch.packed_tok_ids.shape[0])
+            safe_b = jnp.minimum(base_pos, jnp.int32(max_pk - 1))
+            inv_c = jnp.float32(inv_sc_scalar)
+
+            def _gather_statx_blk(r0, n_gather: int):
+                toks = [
+                    jnp.clip(
+                        r_scratch.packed_tok_ids[
+                            jnp.where((r0 + s) < cur_rows, base_pos + r0 + s, safe_b)
+                        ],
+                        jnp.int32(0),
+                        jnp.int32(batch_size - 1),
+                    )
+                    for s in range(n_gather)
+                ]
+                cat_valid = jnp.concatenate([x_3d_buf[pl.ds(t, 1), :, :] for t in toks], axis=0)
+                fp8_m = max(32, n_gather)
+                for h_idx in range(2):
+                    q_h = jnp.clip(
+                        cat_valid[:, pl.ds(h_idx * 16, 16), :].reshape(n_gather, 2048).astype(jnp.float32) * inv_c,
+                        -448.0,
+                        448.0,
+                    ).astype(jnp.float8_e4m3fn)
+                    lhs_fp8_buf[pl.ds(r0, fp8_m), pl.ds(h_idx * 2048, 2048)] = (
+                        _pad_rows_to(q_h, fp8_m) if n_gather < 32 else q_h
+                    )
+
+            if m_rows < 32:
+                _gather_statx_blk(0, m_rows)
+            else:
+                n32 = (cur_rows + 31) >> 5
+
+                def _blk32_all(q, _):
+                    _gather_statx_blk(pl.multiple_of(q << 5, 32), 32)
+                    return _
+
+                lax.fori_loop(0, n32, _blk32_all, jnp.int32(0))
 
         eff_direct_2d = bool(
             cfg.fast_gs
@@ -3765,6 +3906,22 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 max_pk = int(r_scratch.packed_tok_ids.shape[0])
                 safe_b = jnp.minimum(base_pos, jnp.int32(max_pk - 1))
 
+                def _write_direct_2d(row_dst, toks):
+                    n_tok = len(toks)
+                    if x3d_is_packed_fp8:
+                        cat_i = jnp.concatenate([x_3d_buf[pl.ds(t, 1), :, :] for t in toks], axis=0)
+                        sc_bf = jnp.bfloat16(statx_deq_scale)
+                        lhs_2d_buf[pl.ds(row_dst, n_tok), pl.ds(0, 2048)] = (
+                            pltpu.bitcast(cat_i[:, 0:4, :], jnp.float8_e4m3fn).astype(jnp.bfloat16) * sc_bf
+                        ).reshape(n_tok, 2048)
+                        lhs_2d_buf[pl.ds(row_dst, n_tok), pl.ds(2048, 2048)] = (
+                            pltpu.bitcast(cat_i[:, 4:8, :], jnp.float8_e4m3fn).astype(jnp.bfloat16) * sc_bf
+                        ).reshape(n_tok, 2048)
+                    else:
+                        x_cat = jnp.concatenate([x_3d_buf[pl.ds(t, 1), :, :] for t in toks], axis=0)
+                        lhs_2d_buf[pl.ds(row_dst, n_tok), pl.ds(0, 2048)] = x_cat[:, 0:16, :].reshape(n_tok, 2048)
+                        lhs_2d_buf[pl.ds(row_dst, n_tok), pl.ds(2048, 2048)] = x_cat[:, 16:32, :].reshape(n_tok, 2048)
+
                 @pl.when(cur_rows <= 8)
                 def _dg_le8():
                     ts8 = [
@@ -3777,9 +3934,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                         )
                         for s in range(8)
                     ]
-                    x8 = jnp.concatenate([_read_x3d_row(t) for t in ts8], axis=0)
-                    lhs_2d_buf[pl.ds(0, 8), pl.ds(0, 2048)] = x8[:, 0:16, :].reshape(8, 2048)
-                    lhs_2d_buf[pl.ds(0, 8), pl.ds(2048, 2048)] = x8[:, 16:32, :].reshape(8, 2048)
+                    _write_direct_2d(0, ts8)
 
                 if batch_size > 8:
 
@@ -3799,9 +3954,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                                 )
                                 for s in range(16)
                             ]
-                            x16 = jnp.concatenate([_read_x3d_row(t) for t in ts16], axis=0)
-                            lhs_2d_buf[pl.ds(i0, 16), pl.ds(0, 2048)] = x16[:, 0:16, :].reshape(16, 2048)
-                            lhs_2d_buf[pl.ds(i0, 16), pl.ds(2048, 2048)] = x16[:, 16:32, :].reshape(16, 2048)
+                            _write_direct_2d(i0, ts16)
                             return _
 
                         lax.fori_loop(0, n16, _dg_16, jnp.int32(0))
@@ -4651,29 +4804,32 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 return
 
             tile_fp8 = use_lhs_fp8 and (m_rows >= cfg.lhs_fp8_min_m)
-            if tile_fp8:
-                if can_direct_fp8_gather:
-                    _gather_fp8_to_lhs(base_pos, cur_rows, m_rows)
-                elif lhs_fp8_mode == "statx":
-                    _prequant_x_stat_3d(io_3d_buf, lhs_fp8_buf, m_rows, 1.0 / statx_deq_scale)
-                elif lhs_fp8_mode == "perrow":
-                    _prequant_lhs_row(
-                        io_3d_buf, lhs_fp8_buf, lhs_sc_buf, m_rows, x_is_3d=True, write_sc=True
-                    )
-                else:
-                    # Quantize directly from 3D io_3d_buf without copying [m_rows, 4096] via lhs_2d_buf.
-                    _prequant_lhs_k256(
-                        io_3d_buf, lhs_fp8_buf, lhs_sc_buf, m_rows, x_is_3d=True
-                    )
-            else:
-                if can_direct_fp8_gather:
-                    if cfg.fast_gs and (tile_m >= 16) and (not cfg.loop32_in_tile):
-                        _gather_rows_to_3d(base_pos, cur_rows, direct_2d=True)
+            if not hoist_direct_gather:
+                if tile_fp8:
+                    if can_direct_fp8_gather:
+                        _gather_fp8_to_lhs(base_pos, cur_rows, m_rows)
+                    elif use_direct_statx:
+                        _gather_bf16_statx_to_lhs(base_pos, cur_rows, m_rows, 1.0 / statx_deq_scale)
+                    elif lhs_fp8_mode == "statx":
+                        _prequant_x_stat_3d(io_3d_buf, lhs_fp8_buf, m_rows, 1.0 / statx_deq_scale)
+                    elif lhs_fp8_mode == "perrow":
+                        _prequant_lhs_row(
+                            io_3d_buf, lhs_fp8_buf, lhs_sc_buf, m_rows, x_is_3d=True, write_sc=True
+                        )
                     else:
-                        _gather_rows_to_3d(base_pos, cur_rows)
+                        # Quantize directly from 3D io_3d_buf without copying [m_rows, 4096] via lhs_2d_buf.
+                        _prequant_lhs_k256(
+                            io_3d_buf, lhs_fp8_buf, lhs_sc_buf, m_rows, x_is_3d=True
+                        )
+                else:
+                    if can_direct_fp8_gather or use_direct_statx:
+                        if cfg.fast_gs and (tile_m >= 16) and (not cfg.loop32_in_tile):
+                            _gather_rows_to_3d(base_pos, cur_rows, direct_2d=True)
+                        else:
+                            _gather_rows_to_3d(base_pos, cur_rows)
+                            _copy_io_3d_to_lhs_2d_at(0, m_rows)
+                    elif not eff_direct_2d:
                         _copy_io_3d_to_lhs_2d_at(0, m_rows)
-                elif not eff_direct_2d:
-                    _copy_io_3d_to_lhs_2d_at(0, m_rows)
             sq_sum = jnp.zeros((m_rows, 1), dtype=jnp.float32)
             eff_eps_std = jnp.float32(1e-8)
 
@@ -5095,7 +5251,24 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                     is_first_tile = tile_idx == 0
                     is_last_tile = tile_idx == (n_row_tiles - 1)
 
-                if not can_direct_fp8_gather:
+                if hoist_direct_gather:
+                    def _gather_direct_fp8():
+                        if can_direct_fp8_gather:
+                            _gather_fp8_to_lhs(base_pos, cur_rows, _fp8_statx_min_bkt)
+                        else:
+                            _gather_bf16_statx_to_lhs(
+                                base_pos, cur_rows, _fp8_statx_min_bkt, 1.0 / statx_deq_scale
+                            )
+
+                    if _bf16_statx_cutoff > 0:
+                        lax.cond(
+                            cur_rows <= _bf16_statx_cutoff,
+                            lambda: _gather_rows_to_3d(base_pos, cur_rows, direct_2d=True),
+                            _gather_direct_fp8,
+                        )
+                    else:
+                        _gather_direct_fp8()
+                elif (not can_direct_fp8_gather) and (not use_direct_statx):
                     _gather_rows_to_3d(base_pos, cur_rows, direct_2d=eff_direct_2d)
 
                 bd_args = (
@@ -6418,7 +6591,7 @@ def build_muse_sparse_scratch_shapes(
             and (not config.loop32_in_tile)
             and (scale_block >= 256)
             and (not use_bd)
-            and (not use_lhs_fp8)
+            and ((not use_lhs_fp8) or (getattr(config, "lhs_fp8_mode", "") == "statx"))
             and (tile_m >= 16)
             and (min(config.m_buckets) >= 8)
             and all((b % 8) == 0 for b in config.m_buckets)

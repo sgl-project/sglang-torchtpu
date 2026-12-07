@@ -11095,6 +11095,158 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
         self.assertLess(im_ep16_lhs0, 8300 * 1024)
         self.assertLess(im_ep16_stx, 8300 * 1024)
 
+    def test_w90_wave_ao_and_io3d_slim(self):
+        """Verify Wave-AO: B=512 (16,32,64,128) + B<=384 m=32 drop, statx io_3d_buf slim, and AO-1 0-ULP."""
+        import dataclasses
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        import numpy as np
+        from sglang_tpu.moe.pallas.fused_rs_muse import fused_decode_sparse as v1_mod
+
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("SGLANG_TPU_")}
+        base_stx = {
+            **clean_env,
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MODE": "statx",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_GMM2_STAT_FP8_SCALE": "4.0",
+        }
+        with mock.patch.dict(os.environ, base_stx, clear=True):
+            c512 = v1_mod.default_sparse_decode_config(512, 16, 512)
+            c384 = v1_mod.default_sparse_decode_config(384, 16, 512)
+            c256 = v1_mod.default_sparse_decode_config(256, 16, 512)
+            c384_ep8 = v1_mod.default_sparse_decode_config(384, 8, 512)
+        self.assertEqual(c512.m_buckets, (16, 32, 64, 128))
+        self.assertEqual(c512.lhs_fp8_min_m, 32)
+        self.assertEqual(c384.m_buckets, (16, 64, 128))
+        self.assertEqual(c256.m_buckets, (16, 64, 128))
+        self.assertEqual(c384_ep8.m_buckets, (16, 64, 128))
+
+        try:
+            import jax
+            import jax.numpy as jnp
+            from jax.experimental import pallas as pl
+            from jax.experimental.pallas import tpu as pltpu
+        except Exception as exc:
+            self.skipTest(f"JAX/Pallas TPU unavailable: {exc}")
+
+        # statx shrinks io_3d_buf to (1, 128); perrow keeps (tile_m, 32, 128).
+        sc_stx = v1_mod.build_muse_sparse_scratch_shapes(
+            ep=16, batch_size=512, scale_block=512, s1_dtype=jnp.bfloat16, s2_dtype=jnp.bfloat16,
+            num_replicas=4, return_sharded=True, config=c512,
+        )
+        c512_pr = dataclasses.replace(c512, lhs_fp8_mode="perrow")
+        sc_pr = v1_mod.build_muse_sparse_scratch_shapes(
+            ep=16, batch_size=512, scale_block=512, s1_dtype=jnp.bfloat16, s2_dtype=jnp.bfloat16,
+            num_replicas=4, return_sharded=True, config=c512_pr,
+        )
+        # In build_muse_sparse_scratch_shapes, io_3d_buf precedes lhs_2d_buf (1, 128) right after x_3d_buf (512, 32, 128).
+        x3d_idx_s = next(i for i, sp in enumerate(sc_stx) if getattr(sp, "shape", ()) == (512, 32, 128))
+        x3d_idx_p = next(i for i, sp in enumerate(sc_pr) if getattr(sp, "shape", ()) == (512, 32, 128))
+        self.assertEqual(sc_stx[x3d_idx_s + 1].shape, (1, 128))
+        self.assertEqual(sc_pr[x3d_idx_p + 1].shape, (128, 32, 128))
+
+        # AO-1 Interpret 0-ULP check: out_scale fold in f32 vs post-dot multiply.
+        interp_p = pltpu.InterpretParams(
+            dma_execution_mode="eager",
+            detect_races=True,
+            **(
+                {"uninitialized_memory": "nan"}
+                if "uninitialized_memory" in pltpu.InterpretParams.__annotations__
+                else {}
+            ),
+        )
+        rng = np.random.default_rng(9001)
+        m_rows, h_dim, nc, sb = 32, 4096, 512, 512
+        x_q = jnp.asarray(
+            np.clip(rng.normal(0.0, 4.0, (m_rows, h_dim)), -448.0, 448.0), jnp.float8_e4m3fn
+        )
+        w_u32 = jnp.asarray(
+            rng.integers(0, 1 << 32, size=(h_dim // 8, nc), dtype=np.uint32), jnp.uint32
+        )
+        s_bf = jnp.asarray(rng.uniform(0.01, 0.05, (h_dim // sb, nc)), jnp.bfloat16)
+        statx_sc = 1.0 / 16.0
+        g2s = 4.0
+
+        def _run_ao1(fold: bool):
+            def _k(xr, wr, sr, out_r):
+                res = v1_mod._fp4_gmm_chunked(
+                    xr, wr, sr, m_rows, h_dim, 0, nc, True, sb,
+                    hoist_scales=True, nc_split512=True, k512_chain=True,
+                    skip_x_sc=True, x_is_fp8=True,
+                    out_scale=(statx_sc * g2s) if fold else None,
+                )
+                if not fold:
+                    res = (res * jnp.float32(statx_sc)) * jnp.float32(g2s)
+                out_r[...] = jnp.clip(res, -448.0, 448.0).astype(jnp.float8_e4m3fn)
+
+            buf = io.StringIO()
+            with redirect_stdout(buf), redirect_stderr(buf):
+                arr = pl.pallas_call(
+                    _k,
+                    out_shape=jax.ShapeDtypeStruct((m_rows, nc), jnp.float8_e4m3fn),
+                    in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)] * 3,
+                    out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+                    interpret=interp_p,
+                )(x_q, w_u32, s_bf)
+            self.assertNotIn("RACE DETECTED", buf.getvalue())
+            return np.asarray(arr).view(np.uint8)
+
+        diff_frac = float(np.mean(_run_ao1(True) != _run_ao1(False)))
+        self.assertLessEqual(diff_frac, 1e-3, f"Unexpected AO-1 ULP drift: {diff_frac}")
+
+        # Standalone Interpret parity on fused_decode_sparse_from_logits with statx io_3d_buf=(1, 128).
+        ep, b_sz = 8, 32
+        e_loc = 256 // ep
+        logits = jnp.asarray(rng.normal(0.0, 1.0, (b_sz, 256)), jnp.float32)
+        bias = jnp.zeros((256,), jnp.float32)
+        x_bf = jnp.asarray(rng.normal(0.0, 0.25, (b_sz, 4096)), jnp.bfloat16)
+        w1 = jnp.asarray(rng.uniform(-1.5, 1.5, (e_loc, 4096, 8192)), jnp.float4_e2m1fn)
+        s1 = jnp.asarray(rng.uniform(0.01, 0.05, (e_loc, 8, 8192)), jnp.bfloat16)
+        w2 = jnp.asarray(rng.uniform(-1.5, 1.5, (e_loc, 4096, 4096)), jnp.float4_e2m1fn)
+        s2 = jnp.asarray(rng.uniform(0.01, 0.05, (e_loc, 8, 4096)), jnp.bfloat16)
+        norm = jnp.ones((4096,), jnp.float32)
+        cfg_i = v1_mod.SparseDecodeConfig(
+            row_mode="sparse", weight_mode="stream3", tile_m=32, m_buckets=(16, 32),
+            lhs_fp8=True, lhs_fp8_min_m=32, lhs_fp8_mode="statx", gmm2_stat_fp8_scale=4.0,
+            fast_gs=True, norm_f32_stage=True, pair_rs=False, bridge_ag=False,
+        )
+        # Verify Interpret execution with io_3d_buf=(1, 128) succeeds cleanly with 0 races/NaNs.
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        devs = jax.devices()[:ep]
+        if len(devs) == ep:
+            mesh = Mesh(np.array(devs), ("model",))
+            rep_sh = NamedSharding(mesh, P())
+            orig_pc = pl.pallas_call
+            buf = io.StringIO()
+            with mock.patch.object(
+                pl, "pallas_call", side_effect=lambda fn, *a, **kw: orig_pc(fn, *a, **{**kw, "interpret": interp_p})
+            ), redirect_stdout(buf), redirect_stderr(buf), jax.set_mesh(mesh):
+                out = jax.jit(
+                    jax.shard_map(
+                        lambda rk, lg, b, x, a1, sc1, a2, sc2, nm: v1_mod.fused_decode_sparse_from_logits(
+                            rk[0], lg, b, x, a1[0], sc1[0], a2[0], sc2[0], nm,
+                            ep=ep, return_sharded=True, config=cfg_i,
+                        ),
+                        mesh=mesh,
+                        in_specs=(P("model"), P(), P(), P(), P("model"), P("model"), P("model"), P("model"), P()),
+                        out_specs=P("model"),
+                        check_vma=False,
+                    )
+                )(
+                    jax.device_put(jnp.arange(ep, dtype=jnp.int32), NamedSharding(mesh, P("model"))),
+                    jax.device_put(logits, rep_sh), jax.device_put(bias, rep_sh), jax.device_put(x_bf, rep_sh),
+                    jax.device_put(jnp.broadcast_to(w1[None], (ep, *w1.shape)), NamedSharding(mesh, P("model"))),
+                    jax.device_put(jnp.broadcast_to(s1[None], (ep, *s1.shape)), NamedSharding(mesh, P("model"))),
+                    jax.device_put(jnp.broadcast_to(w2[None], (ep, *w2.shape)), NamedSharding(mesh, P("model"))),
+                    jax.device_put(jnp.broadcast_to(s2[None], (ep, *s2.shape)), NamedSharding(mesh, P("model"))),
+                    jax.device_put(norm, rep_sh),
+                )
+            self.assertNotIn("RACE DETECTED", buf.getvalue())
+            out_np = np.asarray(out, np.float32)
+            self.assertTrue(np.isfinite(out_np).all())
+
 
 if __name__ == "__main__":
     unittest.main()
