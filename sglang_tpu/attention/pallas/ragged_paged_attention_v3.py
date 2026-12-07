@@ -6515,13 +6515,17 @@ def _stationary_q_v2_process(
                     n_h_override: int | None = None,
                     h_base=0,
                 ):
-                    """Evaluate sparse on-demand 2-half-slice chunks over tq=256 Q cols."""
+                    """Evaluate sparse on-demand batched half-slice chunks over tq=256 Q cols."""
                     n_h_s = (
                         n_h_override
                         if n_h_override is not None
                         else prefix_topk_slices
                     )
-                    kv_sl = slice(kv_h, kv_h + 1)
+                    kv_sl = (
+                        pl.ds(kv_h, 1)
+                        if not isinstance(kv_h, int)
+                        else slice(kv_h, kv_h + 1)
+                    )
                     k_flat_s2 = (
                         None
                         if interpret
@@ -6529,23 +6533,35 @@ def _stationary_q_v2_process(
                             k_sub_ref.shape[1] * 128, 64
                         )
                     )
+                    step_b = (
+                        8
+                        if (
+                            not interpret
+                            and n_h_s >= 16
+                            and (n_h_s % 8) == 0
+                        )
+                        else 2
+                    )
 
-                    def _k_pair(b0):
+                    def _k_blk(b0):
                         hb0 = h_base + b0
                         if interpret:
                             return jnp.concatenate(
                                 [
-                                    k_sub_ref[kv_h, hb0],
-                                    k_sub_ref[kv_h, hb0 + 1],
+                                    k_sub_ref[kv_h, hb0 + j]
+                                    for j in range(step_b)
                                 ],
                                 axis=0,
                             )[None, :, :]
                         return k_flat_s2[
-                            pl.ds(pl.multiple_of(hb0 * 128, 128), 256)
+                            pl.ds(
+                                pl.multiple_of(hb0 * 128, 128),
+                                step_b * 128,
+                            )
                         ][None, :, :]
 
                     use_zskip = acc_init is None and n_h_s >= 4
-                    qk_cur = _kq_dot(_k_pair(0), qt_256)
+                    qk_cur = _kq_dot(_k_blk(0), qt_256)
                     acc_cur = (
                         jnp.zeros((1, 64, 256), jnp.float32)
                         if (acc_init is None and not use_zskip)
@@ -6556,30 +6572,35 @@ def _stationary_q_v2_process(
                         if (l_init is None and not use_zskip)
                         else l_init
                     )
-                    for b0 in range(2, n_h_s, 2):
-                        qk_nxt = _kq_dot(_k_pair(b0), qt_256)
-                        pb = b0 - 2
-                        for j in range(2):
-                            qk_j = qk_cur[:, j * 128 : (j + 1) * 128, :]
-                            p_j, ps_j, psc_j = _sm_eval_w(qk_j, "none", 256, None)
+
+                    def _accum_k_blk(qk_blk, pb, acc_c, l_c):
+                        for j in range(step_b):
+                            qk_j = qk_blk[:, j * 128 : (j + 1) * 128, :]
+                            p_j, ps_j, psc_j = _sm_eval_w(
+                                qk_j, "none", 256, None
+                            )
                             v_j = _vp_scaled(
-                                vt_sub_ref[kv_sl, h_base + pb + j], p_j, psc_j
+                                vt_sub_ref[kv_sl, h_base + pb + j],
+                                p_j,
+                                psc_j,
                             )
                             if use_zskip and pb == 0 and j == 0:
-                                l_cur = ps_j
-                                acc_cur = v_j
+                                l_c = ps_j
+                                acc_c = v_j
                             else:
-                                l_cur = l_cur + ps_j
-                                acc_cur = acc_cur + v_j
-                        qk_cur = qk_nxt
-                    pb = n_h_s - 2
-                    for j in range(2):
-                        qk_j = qk_cur[:, j * 128 : (j + 1) * 128, :]
-                        p_j, ps_j, psc_j = _sm_eval_w(qk_j, "none", 256, None)
-                        l_cur = l_cur + ps_j
-                        acc_cur = acc_cur + _vp_scaled(
-                            vt_sub_ref[kv_sl, h_base + pb + j], p_j, psc_j
+                                l_c = l_c + ps_j
+                                acc_c = acc_c + v_j
+                        return acc_c, l_c
+
+                    for b0 in range(step_b, n_h_s, step_b):
+                        qk_nxt = _kq_dot(_k_blk(b0), qt_256)
+                        acc_cur, l_cur = _accum_k_blk(
+                            qk_cur, b0 - step_b, acc_cur, l_cur
                         )
+                        qk_cur = qk_nxt
+                    acc_cur, l_cur = _accum_k_blk(
+                        qk_cur, n_h_s - step_b, acc_cur, l_cur
+                    )
                     return acc_cur, l_cur
 
                 tail_g8_active = (
@@ -6881,20 +6902,37 @@ def _stationary_q_v2_process(
                                 t_sl_p = pl.ds(
                                     pl.multiple_of(i256 * 256, 256), 256
                                 )
-                                for kv_h in range(sq_kv_heads):
+                                def _emit_glob_r_sl(kv_h, r_sl):
+                                    acc_8h, l_8h = _eval_od_256(
+                                        kv_h,
+                                        q_t_ref[r_sl, :, t_sl_p],
+                                        None,
+                                        None,
+                                        n_h_override=prefix_topk_global_k,
+                                    )
+                                    l_ref[r_sl, :, t_sl_p] = l_8h
+                                    acc_ref[r_sl, :, t_sl_p] = acc_8h
 
-                                    @pl.loop(0, 8, unroll=False)
-                                    def _glob_gqa_r(r_off):
-                                        r_sl = pl.ds(kv_h * 8 + r_off, 1)
-                                        acc_8h, l_8h = _eval_od_256(
-                                            kv_h,
-                                            q_t_ref[r_sl, :, t_sl_p],
-                                            None,
-                                            None,
-                                            n_h_override=prefix_topk_global_k,
+                                if sq_kv_heads == 1:
+                                    for r_off in range(8):
+                                        _emit_glob_r_sl(
+                                            0, slice(r_off, r_off + 1)
                                         )
-                                        l_ref[r_sl, :, t_sl_p] = l_8h
-                                        acc_ref[r_sl, :, t_sl_p] = acc_8h
+                                else:
+
+                                    @pl.loop(0, sq_kv_heads, unroll=False)
+                                    def _glob_kvh(kv_h):
+
+                                        @pl.loop(0, 4, unroll=False)
+                                        def _glob_gqa_r2(rg):
+                                            for sub_r in range(2):
+                                                _emit_glob_r_sl(
+                                                    kv_h,
+                                                    pl.ds(
+                                                        kv_h * 8 + rg * 2 + sub_r,
+                                                        1,
+                                                    ),
+                                                )
 
                     elif allow_sb4 or allow_sb2:
 
