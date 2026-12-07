@@ -184,9 +184,18 @@ def create_wave_backend(runner):
 
 @register_attention_backend("ascend")
 def create_ascend_backend(runner):
+    from sglang.srt.configs.model_config import get_dsa_index_kpool, is_deepseek_dsa
     from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
         AscendAttnBackend,
     )
+
+    config = runner.model_config.hf_config
+    if is_deepseek_dsa(config) and get_dsa_index_kpool(config) > 1:
+        from sglang.srt.hardware_backend.npu.attention.ascend_dsa_backend import (
+            AscendDSAAttnBackend,
+        )
+
+        return AscendDSAAttnBackend(runner)
 
     return AscendAttnBackend(runner)
 
@@ -637,7 +646,7 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
             or glm5_next_config(runner.model_config) is not None
         ):
             # Kimi-Linear and GLM-5.3 share the KDA layer.
-            if _is_npu and kimi_linear_config(runner.model_config) is not None:
+            if _is_npu:
                 from sglang.srt.hardware_backend.npu.attention.ascend_kda_backend import (
                     AscendKDAAttnBackend,
                     AscendKDAHybridLinearAttnBackend,

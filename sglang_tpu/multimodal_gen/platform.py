@@ -9,6 +9,7 @@ TPU behavior. ``is_tpu()`` stays true, so core TPU paths keep applying.
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
 
 import torch
@@ -31,7 +32,7 @@ _SPLASH_ATTN_BACKEND_CLS = (
     "sglang_tpu.multimodal_gen.tpu_splash_attn.TpuSplashAttentionBackend"
 )
 _HYBRID_WINDOW_ATTN_H3_BACKEND_CLS = (
-    "sglang_tpu.multimodal_gen.minimax_h3_vdn.TpuHybridWindowAttentionH3Backend"
+    "sglang_tpu.multimodal_gen.minimax_h3.vdn.TpuHybridWindowAttentionH3Backend"
 )
 
 
@@ -171,6 +172,15 @@ class TpuOOTPlatform(TpuPlatform):
                 "warmup cannot layerwise-offload the DiT); disabling it."
             )
         server_args.offload_during_compile = False
+        # This process sizes requests and the warmup, and runs no worker init.
+        from sglang.multimodal_gen.configs.pipeline_configs.lingbot_video_moe import (
+            LingBotVideoMoEPipelineConfig,
+        )
+
+        if isinstance(server_args.pipeline_config, LingBotVideoMoEPipelineConfig):
+            from sglang_tpu.multimodal_gen import lingbot_video_moe
+
+            lingbot_video_moe.install_server_patches()
         # This process sizes requests and runs no worker init.
         from sglang.multimodal_gen.configs.pipeline_configs.cosmos3 import (
             Cosmos3Config,
@@ -193,6 +203,28 @@ class TpuOOTPlatform(TpuPlatform):
         # turn a channels-last [1, 512, 128, 128] activation into [1, 32, 262144]),
         # and the other VAEs are untested under it.
         return False
+
+    @classmethod
+    def supports_host_video_encoder(cls) -> bool:
+        # A host copy of a TPU tensor waits for the ops that produce it.
+        return True
+
+    @classmethod
+    def optimize_vae(cls, vae: torch.nn.Module) -> torch.nn.Module:
+        vae = super().optimize_vae(vae)
+        # The MiniMax-H3 video VAE's decode schedule (minimax_h3/decode.py) and
+        # its quality-gated fast path (minimax_h3/vae_opt.py). Looked up only if
+        # its module is loaded: other models never import it.
+        h3 = sys.modules.get("sglang.multimodal_gen.runtime.models.vaes.minimax_h3")
+        if h3 is not None and type(vae) is h3.MiniMaxH3VideoVAE:
+            from sglang_tpu.multimodal_gen.minimax_h3 import decode as minimax_h3_decode
+            from sglang_tpu.multimodal_gen.minimax_h3 import (
+                vae_opt as minimax_h3_vae_opt,
+            )
+
+            minimax_h3_decode.install(vae)
+            minimax_h3_vae_opt.install(vae)
+        return vae
 
     @classmethod
     def runs_dit_attention_eager_under_compile(cls) -> bool:
