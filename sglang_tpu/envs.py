@@ -571,6 +571,15 @@ class TpuEnvs:
     # Muse Wave-8 HBM-wall breaker: dynamic Top-K routing (<0.5 = min normalized prob floor p_min,
     # e.g. 0.02; 0.5..1.0 = cumulative top-8 mass cap, e.g. 0.92; 0.0 = off).
     SGLANG_TPU_MUSE_DECODE_MIN_P_TOPK = EnvFloat(0.0)
+    # Opt-in whole-expert cold-burst skipping at large decode batches (B >= 256):
+    # >= 2 skips experts with cnt < min_expert_rows across all layers;
+    # <= -2 skips experts with cnt < abs(min_expert_rows) only on layers where free_params[0] > 0;
+    # 1 (or 0, -1) = off / 0-ULP.
+    SGLANG_TPU_MUSE_DECODE_MIN_EXPERT_ROWS = EnvInt(1)
+    # Opt-in score guard for MIN_EXPERT_ROWS at B >= 256: keeps rare cnt < |min_expert_rows|
+    # bursts whenever at least one kept token in that burst has normalized router weight >= tau
+    # (0.0 = off / unconditional cnt skip).
+    SGLANG_TPU_MUSE_DECODE_MIN_EXPERT_SCORE = EnvFloat(0.0)
     # Muse Wave-8 HBM-wall breaker: batch-coupled "free-an-expert" tail pruning ("rows[:max_w[:min_slot]]",
     # e.g. "2:0.06:5" drops trailing hits only when doing so frees all rows of that expert; "" = off).
     SGLANG_TPU_MUSE_DECODE_FREE_EXPERT_ROWS = EnvStr("")
@@ -624,6 +633,10 @@ class TpuEnvs:
     # 0.0 = off). Direct-writes static FP8 into act_2d_buf.bitcast(fp8), skipping _prequant_lhs_row
     # and applying exact eff_eps = 1e-8 * S_g2^2 in post_expert_norm.
     SGLANG_TPU_MUSE_KERNEL_DECODE_STATIC_FP8_GMM2_SCALE = EnvFloat(0.0)
+    # Opt-in static-FP8 MoE Phase-2 Reduce-Scatter wire scale S_rs (e.g. 1.0, 2.0, or 6.0;
+    # 0.0 = off). Compresses off-chip MoE RS wires (rs_chip_send/rs_chip_recv) to float8_e4m3fn
+    # when pair_rs=True and rows_per_rank >= 16 (at S_rs == 1.0, skips send/recv scale muls).
+    SGLANG_TPU_MUSE_KERNEL_DECODE_RS_FP8_SCALE = EnvFloat(0.0)
     # Muse Wave-7B: allow DECODE_REPLICA_SLOTS > 0 alongside PREFILL_EPLB_STATS_PATH when
     # PrefillEplbManager._refresh_decode_replicas keeps _fused_decode_rep_* synchronized.
     SGLANG_TPU_MUSE_KERNEL_DECODE_SYNC_PREFILL_EPLB = EnvBool(False)
@@ -631,6 +644,8 @@ class TpuEnvs:
     # (64 seqs x dq=6 DFlash d=6 verify & draft) across MuseSparkMoE fuse-all decode,
     # decode_norm_router, decode_qkv_epilogue, bridge_all_reduce, and DFlash FP8 draft.
     SGLANG_TPU_MUSE_DECODE_B384 = EnvBool(False)
+    # Muse decode AH-1: extend TP=16 decode fused batch cap to B=512 (default-OFF).
+    SGLANG_TPU_MUSE_DECODE_B512 = EnvBool(False)
     # Muse decode Quest page-summary KV selection: top-K Full-layer pages per seq
     # (0 = off, zero k_summary HBM allocation).
     SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K = EnvInt(0)
@@ -1657,6 +1672,8 @@ class TpuEnvs:
     SGLANG_TPU_MUSE_DECODE_STEP_C_K2 = EnvBool(True)
     # Wave-69 opt-in fused K=N Muse Spark decoder loop via @pl.loop(0, K) superkernel.
     SGLANG_TPU_MUSE_DECODE_STEP_C_KN = EnvBool(False)
+    # Opt-in FP8 all-to-all quantization inside TP2_WO Bridge 1b (requires r_pair % 32 == 0).
+    SGLANG_TPU_MUSE_DECODE_TP2_WO_FP8_A2A = EnvBool(False)
     # Opt-in layer-major 6D KV bundle (layer_num, num_blocks, ...) with zero-copy per-layer views.
     SGLANG_TPU_USE_LAYER_MAJOR_KV = EnvBool(False)
     # Wave-8 fuse decode QKV RMSNorm + RoPE + KV FP8 quant epilogue directly into Bridge 2b & L0.
@@ -1696,6 +1713,12 @@ class TpuEnvs:
     # (512,512,512) at 1536, (512,512,512,512) at 2048, (512,1024,...,512) at >=2560%512;
     # or explicit CSV) overlapping SparseCore AG_i8.
     SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS = EnvStr("")
+    # Wave-AK opt-in static FP8 wpool LHS scale inside pallas_fused_b1_b2_wpool_quant
+    # (e.g. 4.0 or 8.0; eliminates Pass 2 gain_s/abs/tree_max/amax/div and Pass 4 r_sc_x*w_sc).
+    SGLANG_TPU_MUSE_KERNEL_B2_STATIC_FP8_WPOOL = EnvFloat(0.0)
+    # Wave-AK opt-in pure bf16 prefill router inside pallas_fused_b1_b2_wpool_quant
+    # (keeps pre-split wrouter loading while skipping r_lo calculation & 2x router MXU dots).
+    SGLANG_TPU_MUSE_KERNEL_ROUTER_BF16 = EnvBool(False)
 
     @classmethod
     def names(cls) -> list[str]:

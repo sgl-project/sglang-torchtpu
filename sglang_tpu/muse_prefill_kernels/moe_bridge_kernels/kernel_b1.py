@@ -161,10 +161,11 @@ def pallas_postattn_res_prenorm_router_topk(
     use_b1_fast = bool(b1_fast_env is not None and b1_fast_env.get())
     # "bf16_hilo_pre": wrouter is the bf16 split already, [hi; lo] rows of [2 * H, E] (or [H, E] hi-only).
     hilo_pre = router_mode == "bf16_hilo_pre"
+    bf16_pre = router_mode == "bf16_pre"
     kernel_name = router_mode
-    prep_mode = "bf16_hilo_pre" if hilo_pre else router_mode
-    router_mode = "bf16_hilo" if hilo_pre else router_mode
-    skip_zero_wlo = hilo_pre and (use_b1_fast or wrouter.shape[0] == h_dim)
+    prep_mode = "bf16_hilo_pre" if (hilo_pre or bf16_pre) else router_mode
+    router_mode = "bf16" if bf16_pre else ("bf16_hilo" if hilo_pre else router_mode)
+    skip_zero_wlo = (hilo_pre or bf16_pre) and (use_b1_fast or wrouter.shape[0] == h_dim)
     assert t_local % bm == 0, f"t_local={t_local} must be divisible by bm={bm}"
     assert bm == LANE, (
         f"Kernel B1 requires bm == 128 for single-tile _topk_xpose, got bm={bm}"
@@ -391,10 +392,11 @@ def pallas_postattn_res_prenorm_router_topk_fp8(
     b1_fast_env = getattr(_envs, "SGLANG_TPU_MUSE_KERNEL_B1_B2_FAST", None)
     use_b1_fast = bool(b1_fast_env is not None and b1_fast_env.get())
     hilo_pre = router_mode == "bf16_hilo_pre"
+    bf16_pre = router_mode == "bf16_pre"
     kernel_name = router_mode
-    prep_mode = "bf16_hilo_pre" if hilo_pre else router_mode
-    router_mode = "bf16_hilo" if hilo_pre else router_mode
-    skip_zero_wlo = hilo_pre and (use_b1_fast or wrouter.shape[0] == h_dim)
+    prep_mode = "bf16_hilo_pre" if (hilo_pre or bf16_pre) else router_mode
+    router_mode = "bf16" if bf16_pre else ("bf16_hilo" if hilo_pre else router_mode)
+    skip_zero_wlo = (hilo_pre or bf16_pre) and (use_b1_fast or wrouter.shape[0] == h_dim)
     if bm is None:
         bm = 256 if (t_local >= 2048 and t_local % 256 == 0) else LANE
     assert t_local % bm == 0 and bm in (LANE, 256)

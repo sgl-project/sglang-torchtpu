@@ -1604,8 +1604,13 @@ class TestMuseW24PreShort(unittest.TestCase):
         self.assertEqual(_chunk_tags(hlo16_fused), set())
         self.assertIn("pallas_fused_b1_b2_", hlo16_fused)
 
+        # pre-gmm-w78 restricted _use_fused_b2_ag "auto" to t_local < 4096, so
+        # t_local == 4096 falls through to the 4-chunk pipe schedule (512, 1536, 1536, 512).
         hlo16_4k = _compile_moe("tpu7x=2x2x2", 16, 24, "auto", 4096)
-        self.assertEqual(_chunk_tags(hlo16_4k), set())
+        self.assertEqual(
+            _chunk_tags(hlo16_4k),
+            {"_r0_512_", "_r512_2048_", "_r2048_3584_", "_r3584_4096_"},
+        )
         self.assertIn("pallas_fused_b1_b2_", hlo16_4k)
 
     def test_w16_a1_ulysses_tp8_inline_gate_aot_and_interpret(self):
@@ -3908,6 +3913,535 @@ class TestMuseW24PreShort(unittest.TestCase):
                     op = getattr(ops_real, attr)
                     self.assertIsNotNone(op, msg=attr)
                     self.assertTrue(callable(op), msg=attr)
+
+    def test_w28_entry_fused_gather_a2a_norm_parity_and_aot(self):
+        """Verify pre-short-w28 AI-2 fused gather+A2A+RMSNorm: chunk helper, 8/16-dev Interpret, and TPU7x AOT."""
+        import gc
+        import os
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental import topologies
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        import numpy as np
+        from unittest import mock
+
+        from sglang_tpu.muse_prefill_kernels.attn_kernels import entry_exit
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        self.assertEqual(entry_exit._resolve_fused_gather_chunk_t(65536, 16), 65536)
+        self.assertEqual(entry_exit._resolve_fused_gather_chunk_t(98304, 16), 49152)
+        self.assertEqual(entry_exit._resolve_fused_gather_chunk_t(131072, 16), 65536)
+        self.assertEqual(entry_exit._resolve_fused_gather_chunk_t(262144, 16), 65536)
+        self.assertEqual(entry_exit._resolve_fused_gather_chunk_t(131072, 8), 65536)
+        self.assertEqual(entry_exit._resolve_fused_gather_chunk_t(2048, 16), 2048)
+        self.assertIsNone(entry_exit._resolve_fused_gather_chunk_t(1024, 16))
+        self.assertIsNone(entry_exit._resolve_fused_gather_chunk_t(512, 8))
+
+        cpu_devs = jax.devices("cpu")
+        ip = pltpu.InterpretParams(
+            dma_execution_mode="on_wait",
+            detect_races=True,
+            uninitialized_memory="nan",
+        )
+        try:
+            self.assertGreaterEqual(len(cpu_devs), 8)
+            rng = np.random.default_rng(2808)
+            # Cover fused gather (`v_rows >= 1024`) across tm=64/s0=False (sp_entry_col_a2a default g_batch)
+            # and tm=128/s0=True (direct g_batch=16 for fast Interpret), plus fallback paths (`t_shard < 128`
+            # and non-16-aligned `v_rows=20`).
+            interp_cases = [
+                (8, 1024, 1000, 1024, False, None),
+                (4, 1024, 1000, 1024, True, 16),
+                (8, 1024, 1000, 512, True, None),
+                (8, 20, 20, 2048, True, None),
+            ]
+            for tp_n, vocab, org_vocab, t_tot, s0, gb_ov in interp_cases:
+                mesh_cpu = Mesh(np.array(cpu_devs[:tp_n]), ("model",))
+                emb_col = jnp.asarray(
+                    (rng.standard_normal((vocab, 8192)) * 0.25).astype(np.float32),
+                    jnp.bfloat16,
+                )
+                ids_np = rng.integers(0, org_vocab, size=(t_tot,), dtype=np.int32)
+                ids_np[0] = -1
+                ids_np[7] = -99
+                ids_np[-1] = org_vocab + 3
+                ids = jnp.asarray(ids_np)
+                with self.subTest(tp=tp_n, vocab=vocab, t=t_tot, start_is_zero=s0, gb=gb_ov):
+                    out_sp = P("model", None) if s0 else P()
+                    with mock.patch.dict(
+                        os.environ, {"SGLANG_TPU_MUSE_KERNEL_ENTRY_ASYNC_A2A": "1"}
+                    ):
+                        with pltpu.force_tpu_interpret_mode(ip):
+                            def _run_cand(x, e, _tp=tp_n, _ov=org_vocab, _s0=s0, _gb=gb_ov):
+                                if _gb is None:
+                                    return entry_exit.sp_entry_col_a2a(
+                                        x, e, org_vocab_size=_ov, start_is_zero=_s0, tp_axis="model"
+                                    )
+                                nrm = entry_exit.pallas_entry_fused_gather_a2a_norm(
+                                    x,
+                                    e,
+                                    org_vocab_size=_ov,
+                                    tp_deg=_tp,
+                                    tp_axis="model",
+                                    out_dtype=jnp.float32 if _s0 else jnp.bfloat16,
+                                    g_batch=_gb,
+                                )
+                                return nrm.reshape(x.shape[0], e.shape[1]) if _s0 else nrm
+
+                            got = jax.jit(
+                                jax.shard_map(
+                                    _run_cand,
+                                    mesh=mesh_cpu,
+                                    in_specs=(P(), P(None, "model")),
+                                    out_specs=out_sp,
+                                    check_vma=False,
+                                )
+                            )(ids, emb_col)
+                    with mock.patch.dict(
+                        os.environ, {"SGLANG_TPU_MUSE_KERNEL_ENTRY_ASYNC_A2A": "0"}
+                    ):
+                        ref = jax.jit(
+                            jax.shard_map(
+                                lambda x, e: entry_exit.sp_entry_col_a2a(
+                                    x,
+                                    e,
+                                    org_vocab_size=org_vocab,
+                                    start_is_zero=s0,
+                                    tp_axis="model",
+                                ),
+                                mesh=mesh_cpu,
+                                in_specs=(P(), P(None, "model")),
+                                out_specs=out_sp,
+                                check_vma=False,
+                            )
+                        )(ids, emb_col)
+                    diff = float(
+                        np.max(np.abs(np.asarray(got, np.float32) - np.asarray(ref, np.float32)))
+                    )
+                    self.assertEqual(diff, 0.0)
+
+            for topo_name, tp_ws, t_list in (
+                ("tpu7x=2x2x1", 8, (8192, 32768, 65536, 131072)),
+                ("tpu7x=2x2x2", 16, (16384, 65536, 131072)),
+            ):
+                topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+                mesh = Mesh(np.array(topo.devices[:tp_ws]), ("model",))
+                sh_r = NamedSharding(mesh, P())
+                sh_emb = NamedSharding(mesh, P(None, "model"))
+                with (
+                    mock.patch(
+                        "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                        return_value="TPU v7",
+                    ),
+                    tpu_info_for_cpu_export(),
+                    jax.default_device(jax.devices("cpu")[0]),
+                ):
+                    for t_tot in t_list:
+                        with self.subTest(aot_topo=topo_name, t=t_tot):
+                            with mock.patch.dict(
+                                os.environ, {"SGLANG_TPU_MUSE_KERNEL_ENTRY_ASYNC_A2A": "1"}
+                            ):
+                                low = (
+                                    jax.jit(
+                                        jax.shard_map(
+                                            lambda x, e: entry_exit.sp_entry_col_a2a(
+                                                x,
+                                                e,
+                                                org_vocab_size=130000,
+                                                start_is_zero=True,
+                                                tp_axis="model",
+                                            ),
+                                            mesh=mesh,
+                                            in_specs=(P(), P(None, "model")),
+                                            out_specs=P("model", None),
+                                            check_vma=False,
+                                        )
+                                    )
+                                    .trace(
+                                        jax.ShapeDtypeStruct((t_tot,), jnp.int32, sharding=sh_r),
+                                        jax.ShapeDtypeStruct(
+                                            (131072, 8192), jnp.bfloat16, sharding=sh_emb
+                                        ),
+                                    )
+                                    .lower(lowering_platforms=("tpu",))
+                                )
+                            hlo = low.as_text("stablehlo")
+                            self.assertIn("pallas_embed_rmsnorm_bf16_a2a_tm128_gather", hlo)
+                            self.assertNotIn("pallas_embed_rmsnorm_bf16_a2a_tm128\"", hlo)
+                            comp = low.compile()
+                            imem = int(
+                                getattr(comp.memory_analysis(), "generated_code_size_in_bytes", -1)
+                            )
+                            self.assertGreater(imem, 0)
+                            n_chunks = t_tot // entry_exit._resolve_fused_gather_chunk_t(t_tot, tp_ws)
+                            self.assertLessEqual(
+                                imem, 2_500_000 * n_chunks, f"{topo_name} T={t_tot} imem={imem}"
+                            )
+        finally:
+            jax.clear_caches()
+            gc.collect()
+
+    def test_w29_ak1_ak3_b2_static_fp8_and_bf16_router(self):
+        """Verify AK-1 (static FP8 wpool LHS) and AK-3 (pure bf16 router) parity, race-safety, and AOT."""
+        import gc
+        from unittest import mock
+
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental import pallas as pl
+        from jax.experimental import topologies
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        import numpy as np
+        import torch
+
+        from sglang_tpu.envs import envs
+        from sglang_tpu.muse_prefill_kernels import eplb, integration
+        from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import (
+            kernel_b1,
+            kernel_b2,
+        )
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+        from sglang_tpu.pallas_jax_op import _jax_placeholders
+
+        def _cos(a, b):
+            af = np.asarray(a, dtype=np.float64).ravel()
+            bf = np.asarray(b, dtype=np.float64).ravel()
+            return float(np.dot(af, bf) / (np.linalg.norm(af) * np.linalg.norm(bf) + 1e-30))
+
+        rng = np.random.default_rng(292026)
+        t_loc, h_dim, he_dim, n_exp = 256, 8192, 4096, 256
+        attn = jnp.asarray((rng.standard_normal((t_loc, h_dim)) * 0.25).astype(np.float32), jnp.bfloat16)
+        stream = jnp.asarray(rng.standard_normal((t_loc, h_dim)) * 0.30, jnp.float32)
+        v8k = jnp.asarray(rng.uniform(0.5, 1.5, (h_dim,)), jnp.float32)
+        wr_f32 = jnp.asarray(rng.standard_normal((h_dim, n_exp)) * 0.05, jnp.float32)
+        wr_hi = wr_f32.astype(jnp.bfloat16)
+        wr_pre = jnp.concatenate([wr_hi, jnp.zeros_like(wr_hi)], axis=0)
+        eb = jnp.zeros((n_exp,), jnp.float32)
+        wp = jnp.asarray((rng.standard_normal((h_dim, he_dim)) * 0.2).astype(np.float32), jnp.float8_e4m3fn)
+        v4k = jnp.asarray(rng.uniform(0.5, 1.5, (he_dim,)), jnp.float32)
+        pe_w = jnp.asarray(rng.uniform(-0.8, 3.6, (he_dim,)), jnp.bfloat16)
+
+        with jax.default_device(jax.devices("cpu")[0]):
+            for bad_s in (-0.5, 64.0):
+                with self.assertRaises(ValueError):
+                    kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                        attn, stream, v8k, v8k, v8k, wr_pre, eb, wp, v4k, pe_w,
+                        router_mode="bf16_pre", fp8_wpool=True, emit_fp8_gmm=True,
+                        static_fp8_scale=8.0, static_wpool_fp8_scale=bad_s,
+                    )
+
+        interp = pltpu.InterpretParams(
+            dma_execution_mode="on_wait",
+            detect_races=True,
+            uninitialized_memory="nan",
+        )
+        real_pc = pl.pallas_call
+
+        def _interp_pc(*a, **kw):
+            kw.setdefault("interpret", interp)
+            return real_pc(*a, **kw)
+
+        try:
+            with (
+                envs.SGLANG_TPU_MUSE_KERNEL_B1_B2_FAST.override(True),
+                envs.SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM.override(True),
+                mock.patch.object(pl, "pallas_call", side_effect=_interp_pc),
+            ):
+                base = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                    attn, stream, v8k, v8k, v8k, wr_pre, eb, wp, v4k, pe_w,
+                    router_mode="bf16_hilo_pre", fp8_wpool=True, emit_fp8_gmm=True,
+                    static_fp8_scale=8.0, static_wpool_fp8_scale=0.0,
+                )
+                with self.subTest("ak3_bf16_pre_and_unsplit"):
+                    r_bf16_pre = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                        attn, stream, v8k, v8k, v8k, wr_pre, eb, wp, v4k, pe_w,
+                        router_mode="bf16_pre", fp8_wpool=True, emit_fp8_gmm=True,
+                        static_fp8_scale=8.0, static_wpool_fp8_scale=0.0,
+                    )
+                    r_bf16_raw = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                        attn, stream, v8k, v8k, v8k, wr_f32, eb, wp, v4k, pe_w,
+                        router_mode="bf16", fp8_wpool=True, emit_fp8_gmm=True,
+                        static_fp8_scale=8.0, static_wpool_fp8_scale=0.0,
+                    )
+                    np.testing.assert_array_equal(np.asarray(r_bf16_pre[0].astype(jnp.float32)), np.asarray(r_bf16_raw[0].astype(jnp.float32)))
+                    np.testing.assert_array_equal(np.asarray(r_bf16_pre[2]), np.asarray(base[2]))
+                    np.testing.assert_array_equal(np.asarray(r_bf16_pre[3]), np.asarray(r_bf16_raw[3]))
+                    self.assertGreater(_cos(r_bf16_pre[0].astype(jnp.float32), base[0].astype(jnp.float32)), 0.9999)
+                    self.assertGreater(_cos(r_bf16_pre[4].astype(jnp.float32), base[4].astype(jnp.float32)), 0.995)
+
+                with self.subTest("ak1_static_wpool_fp8_dbl_bm128_and_bm256"):
+                    for dbl_flag in (True, False):
+                        with envs.SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM.override(dbl_flag):
+                            r_ak1 = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                                attn, stream, v8k, v8k, v8k, wr_pre, eb, wp, v4k, pe_w,
+                                router_mode="bf16_pre", fp8_wpool=True, emit_fp8_gmm=True,
+                                static_fp8_scale=8.0, static_wpool_fp8_scale=4.0,
+                            )
+                        np.testing.assert_array_equal(np.asarray(r_ak1[2]), np.asarray(base[2]))
+                        self.assertGreater(_cos(r_ak1[0].astype(jnp.float32), base[0].astype(jnp.float32)), 0.998)
+                        self.assertGreater(_cos(r_ak1[4].astype(jnp.float32), base[4].astype(jnp.float32)), 0.995)
+
+                with self.subTest("ak1_row_range_b2_vecs_prescaled_pipe_chunks"):
+                    b1_v, bias_p, w_hi_p, _ = kernel_b1.prepare_b1_static_inputs(
+                        v8k, v8k, v8k, eb, wr_pre, router_mode="bf16_hilo_pre"
+                    )
+                    b2_v = kernel_b2.prepare_b2_static_inputs(v4k, pe_w)
+                    b2_v = b2_v.at[1].set((b2_v[1].astype(jnp.float32) * 8.0).astype(b2_v.dtype))
+                    c0 = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                        attn, stream, b1_v, v8k, v8k, w_hi_p, bias_p, wp, b2_v, pe_w,
+                        router_mode="bf16_pre", fp8_wpool=True, row_range=(0, 128),
+                        full_stream_mid=True, emit_fp8_gmm=True,
+                        static_fp8_scale=8.0, b2_vecs_prescaled=True,
+                        static_wpool_fp8_scale=4.0,
+                    )
+                    c1 = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                        attn, stream, b1_v, v8k, v8k, w_hi_p, bias_p, wp, b2_v, pe_w,
+                        router_mode="bf16_pre", fp8_wpool=True, row_range=(128, 256),
+                        stream_mid_prev=c0[2], emit_fp8_gmm=True,
+                        static_fp8_scale=8.0, b2_vecs_prescaled=True,
+                        static_wpool_fp8_scale=4.0,
+                    )
+                    full_ak1 = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                        attn, stream, v8k, v8k, v8k, wr_pre, eb, wp, v4k, pe_w,
+                        router_mode="bf16_pre", fp8_wpool=True, emit_fp8_gmm=True,
+                        static_fp8_scale=8.0, static_wpool_fp8_scale=4.0,
+                    )
+                    np.testing.assert_array_equal(
+                        np.asarray(jnp.concatenate([c0[0], c1[0]], axis=0).astype(jnp.float32)),
+                        np.asarray(full_ak1[0].astype(jnp.float32)),
+                    )
+                    np.testing.assert_array_equal(np.asarray(c1[2]), np.asarray(full_ak1[2]))
+                    np.testing.assert_array_equal(
+                        np.asarray(jnp.concatenate([c0[3], c1[3]], axis=0)),
+                        np.asarray(full_ak1[3]),
+                    )
+
+                with self.subTest("kernel_b1_bf16_pre"):
+                    b1_r = kernel_b1.pallas_postattn_res_prenorm_router_topk(
+                        attn, stream, v8k, v8k, v8k, wr_pre, eb, router_mode="bf16_pre"
+                    )
+                    b1_raw = kernel_b1.pallas_postattn_res_prenorm_router_topk(
+                        attn, stream, v8k, v8k, v8k, wr_f32, eb, router_mode="bf16"
+                    )
+                    np.testing.assert_array_equal(np.asarray(b1_r[0]), np.asarray(b1_raw[0]))
+                    np.testing.assert_array_equal(np.asarray(b1_r[2]), np.asarray(b1_raw[2]))
+
+            with self.subTest("integration_eplb_aot_and_mlir"):
+                for topo_name, tp_ws in (("tpu7x=2x2x1", 8), ("tpu7x=2x2x2", 16)):
+                    topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+                    mesh = Mesh(np.array(topo.devices).reshape(tp_ws), ("model",))
+                    integration._ops.cache_clear()
+                    with (
+                        envs.SGLANG_TPU_MUSE_KERNEL_FUSED_B1_B2.override(4),
+                        envs.SGLANG_TPU_MUSE_KERNEL_B1_B2_FAST.override(True),
+                        envs.SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM.override(True),
+                        envs.SGLANG_TPU_MUSE_KERNEL_ROUTER_HILO_PRE.override(True),
+                        envs.SGLANG_TPU_MUSE_KERNEL_ROUTER_BF16.override(True),
+                        envs.SGLANG_TPU_MUSE_KERNEL_B2_STATIC_FP8_WPOOL.override(4.0),
+                        envs.SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8.override(6),
+                        envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS.override(8.0),
+                        envs.SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS.override("1024:512,512"),
+                        envs.SGLANG_TPU_MUSE_KERNEL_GMM_LAYOUT_DEQUANT.override(True),
+                        mock.patch("sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh", return_value=mesh),
+                        mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+                        mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
+                        tpu_info_for_cpu_export(),
+                    ):
+                        ops_ak = integration._ops(
+                            8 if tp_ws == 16 else 16,
+                            1,
+                            "v10_sp",
+                            "v16",
+                            True,
+                            1e-8,
+                            a1_rpa_layout=True,
+                            router_hilo_pre=True,
+                            gmm_layout_deq=True,
+                            fp8_layers=True,
+                            b1_b2_fast=True,
+                            causal_chunk_stream=True,
+                            causal_chunk_spec="1",
+                            router_bf16=True,
+                            b2_static_fp8_wpool=4.0,
+                        )
+                        eplb_op = eplb.build_eplb_moe_op(
+                            h_q_local=8 if tp_ws == 16 else 16,
+                            h_kv_local=1,
+                            fused_glue=True,
+                            eplb_mode="q_block",
+                            eplb_calib=False,
+                            router_hilo_pre=True,
+                            router_bf16=True,
+                            op_extra_tag="_rbf16_wps4",
+                        )
+                        self.assertIn("_rbf16_wps4", ops_ak.moe_fp8._init_fn.name)
+                        self.assertIn("_rbf16_wps4", eplb_op._init_fn.name)
+                        n_loc = 256 // tp_ws
+                        moe_t_args = (
+                            torch.empty((1024, 8192), dtype=torch.bfloat16),
+                            torch.empty((1024, 8192), dtype=torch.float32),
+                            torch.empty((8192,), dtype=torch.float32),
+                            torch.empty((8192,), dtype=torch.float32),
+                            torch.empty((8192,), dtype=torch.float32),
+                            torch.empty((16384, 256), dtype=torch.bfloat16),
+                            torch.empty((256,), dtype=torch.float32),
+                            torch.empty((8192, 4096), dtype=torch.float8_e4m3fn),
+                            torch.empty((4096,), dtype=torch.float32),
+                            torch.empty((4096,), dtype=torch.bfloat16),
+                            torch.empty((n_loc, 4096, 8192), dtype=torch.float8_e4m3fn),
+                            torch.empty((n_loc, 4096, 4096), dtype=torch.float8_e4m3fn),
+                            torch.empty((n_loc, 8, 8192), dtype=torch.float32),
+                            torch.empty((n_loc, 8, 4096), dtype=torch.float32),
+                            torch.empty((4096,), dtype=torch.bfloat16),
+                            torch.empty((1,), dtype=torch.int32),
+                            torch.empty((4096, 8192), dtype=torch.float8_e4m3fn),
+                            torch.empty((8192,), dtype=torch.float32),
+                            torch.empty((8192,), dtype=torch.bfloat16),
+                            torch.empty((8192,), dtype=torch.float32),
+                            torch.empty((8192,), dtype=torch.float32),
+                            torch.empty((8192,), dtype=torch.float32),
+                        )
+                        for fn_obj in (ops_ak.moe_fp8._init_fn, eplb_op._init_fn):
+                            jm = _jax_placeholders(
+                                moe_t_args, mesh=fn_obj.mesh, partition_specs=fn_obj.input_partition_specs
+                            )
+                            with jax._src.config.export_ignore_forward_compatibility(True):
+                                mlir_m = fn_obj.exported(*jm).mlir_module()
+                            self.assertIn("pallas_fused_b1_b2_bf16_pre_fp8", mlir_m)
+                            self.assertIn("_wps4", mlir_m)
+        finally:
+            integration._ops.cache_clear()
+            jax.clear_caches()
+            gc.collect()
+
+    def test_w30_b2_pass3_rb128_sw512_parity_and_aot(self):
+        """Verify Pass 3 row_blk=128 strip_w=512 under bf16/bf16_pre (bm=128 & bm=256) race-safety & AOT."""
+        import gc
+        from unittest import mock
+
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental import pallas as pl
+        from jax.experimental import topologies
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        import numpy as np
+
+        from sglang_tpu.envs import envs
+        from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import (
+            kernel_b1,
+            kernel_b2,
+        )
+
+        rng = np.random.default_rng(302026)
+        t_loc, h_dim, he_dim, n_exp = 256, 8192, 4096, 256
+        attn = jnp.asarray((rng.standard_normal((t_loc, h_dim)) * 0.25).astype(np.float32), jnp.bfloat16)
+        stream = jnp.asarray(rng.standard_normal((t_loc, h_dim)) * 0.30, jnp.float32)
+        v8k = jnp.asarray(rng.uniform(0.5, 1.5, (h_dim,)), jnp.float32)
+        wr_hi = jnp.asarray((rng.standard_normal((h_dim, n_exp)) * 0.05).astype(np.float32), jnp.bfloat16)
+        wr_pre = jnp.concatenate([wr_hi, jnp.zeros_like(wr_hi)], axis=0)
+        eb = jnp.zeros((n_exp,), jnp.float32)
+        wp = jnp.asarray((rng.standard_normal((h_dim, he_dim)) * 0.2).astype(np.float32), jnp.float8_e4m3fn)
+        v4k = jnp.asarray(rng.uniform(0.5, 1.5, (he_dim,)), jnp.float32)
+        pe_w = jnp.asarray(rng.uniform(-0.8, 3.6, (he_dim,)), jnp.bfloat16)
+
+        interp = pltpu.InterpretParams(
+            dma_execution_mode="on_wait",
+            detect_races=True,
+            uninitialized_memory="nan",
+        )
+        real_pc = pl.pallas_call
+
+        def _interp_pc(*a, **kw):
+            kw.setdefault("interpret", interp)
+            return real_pc(*a, **kw)
+
+        try:
+            with (
+                envs.SGLANG_TPU_MUSE_KERNEL_B1_B2_FAST.override(True),
+                mock.patch.object(pl, "pallas_call", side_effect=_interp_pc),
+            ):
+                with envs.SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM.override(True):
+                    r_bm128 = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                        attn, stream, v8k, v8k, v8k, wr_pre, eb, wp, v4k, pe_w,
+                        router_mode="bf16_pre", fp8_wpool=True, emit_fp8_gmm=True,
+                        static_fp8_scale=8.0, static_wpool_fp8_scale=4.0,
+                    )
+                with envs.SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM.override(False):
+                    r_bm256 = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                        attn, stream, v8k, v8k, v8k, wr_pre, eb, wp, v4k, pe_w,
+                        router_mode="bf16_pre", fp8_wpool=True, emit_fp8_gmm=True,
+                        static_fp8_scale=8.0, static_wpool_fp8_scale=4.0,
+                    )
+                np.testing.assert_array_equal(
+                    np.asarray(r_bm128[0].astype(jnp.float32)),
+                    np.asarray(r_bm256[0].astype(jnp.float32)),
+                )
+                np.testing.assert_array_equal(np.asarray(r_bm128[2]), np.asarray(r_bm256[2]))
+                np.testing.assert_array_equal(np.asarray(r_bm128[3]), np.asarray(r_bm256[3]))
+                np.testing.assert_array_equal(
+                    np.asarray(r_bm128[4].astype(jnp.float32)),
+                    np.asarray(r_bm256[4].astype(jnp.float32)),
+                )
+                # Verify Pass 3 fp32 matmul equivalence against standalone kernel_b1 bf16_pre
+                b1_ref = kernel_b1.pallas_postattn_res_prenorm_router_topk(
+                    attn, stream, v8k, v8k, v8k, wr_pre, eb, router_mode="bf16_pre"
+                )
+                np.testing.assert_array_equal(np.asarray(r_bm128[2]), np.asarray(b1_ref[1]))
+                self.assertEqual(float(np.mean(np.asarray(r_bm128[3]) == np.asarray(b1_ref[2][:, :8]))), 1.0)
+
+            for topo_name, tp_ws, ck, ag_ax in (
+                ("tpu7x=2x2x1", 8, 8192, None),
+                ("tpu7x=2x2x2", 16, 4096, None),
+                ("tpu7x=2x2x2", 16, 4096, "model"),
+            ):
+                topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+                mesh = Mesh(np.array(topo.devices).reshape(tp_ws), ("model",))
+                in_sp = (P("model"), P("model"), P(), P(), P(), P(), P(), P(), P(), P())
+                sh_tok = NamedSharding(mesh, P("model"))
+                sh_rep = NamedSharding(mesh, P())
+                with (
+                    envs.SGLANG_TPU_MUSE_KERNEL_B1_B2_FAST.override(True),
+                    envs.SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM.override(True),
+                ):
+                    comp = (
+                        jax.jit(
+                            jax.shard_map(
+                                lambda oa, st, a, b, pf, wr_, eb_, wp_, wps, pew: kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                                    oa, st, a, b, pf, wr_, eb_, wp_, wps, pew,
+                                    router_mode="bf16_pre", fp8_wpool=True, emit_fp8_gmm=True,
+                                    static_fp8_scale=8.0, static_wpool_fp8_scale=4.0,
+                                    ag_axis_name=ag_ax,
+                                ),
+                                mesh=mesh,
+                                in_specs=in_sp,
+                                out_specs=P("model"),
+                                check_vma=False,
+                            )
+                        )
+                        .trace(
+                            jax.ShapeDtypeStruct((tp_ws * ck, h_dim), jnp.bfloat16, sharding=sh_tok),
+                            jax.ShapeDtypeStruct((tp_ws * ck, h_dim), jnp.float32, sharding=sh_tok),
+                            jax.ShapeDtypeStruct((h_dim,), jnp.float32, sharding=sh_rep),
+                            jax.ShapeDtypeStruct((h_dim,), jnp.float32, sharding=sh_rep),
+                            jax.ShapeDtypeStruct((h_dim,), jnp.float32, sharding=sh_rep),
+                            jax.ShapeDtypeStruct((2 * h_dim, n_exp), jnp.bfloat16, sharding=sh_rep),
+                            jax.ShapeDtypeStruct((n_exp,), jnp.float32, sharding=sh_rep),
+                            jax.ShapeDtypeStruct((h_dim, he_dim), jnp.float8_e4m3fn, sharding=sh_rep),
+                            jax.ShapeDtypeStruct((he_dim,), jnp.float32, sharding=sh_rep),
+                            jax.ShapeDtypeStruct((he_dim,), jnp.bfloat16, sharding=sh_rep),
+                        )
+                        .lower(lowering_platforms=("tpu",))
+                        .compile()
+                    )
+                imem = int(getattr(comp.memory_analysis(), "generated_code_size_in_bytes", -1))
+                self.assertGreater(imem, 0)
+                self.assertLess(imem, 2_000_000, f"{topo_name} ck={ck} ag={ag_ax} imem={imem}")
+        finally:
+            jax.clear_caches()
+            gc.collect()
 
 
 if __name__ == "__main__":

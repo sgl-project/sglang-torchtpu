@@ -1351,6 +1351,7 @@ def _prepare_rep_b16_setup(
         num_replicas=num_replicas,
         return_sharded=False,
         config=config,
+        interpret=interpret_mode,
     )
     use_3d_x = config.row_mode != "dense"
     weight_scratch = (

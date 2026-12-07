@@ -2708,6 +2708,7 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
                 num_replicas=num_replicas,
                 return_sharded=True,
                 config=cfg,
+                interpret=True,
             )
 
             def _run_parity(split_mode: bool):
@@ -3024,6 +3025,7 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
                 num_replicas=8,
                 return_sharded=cur_ret_sh,
                 config=cur_cfg,
+                interpret=True,
             )
             cur_shapes = (
                 jax.ShapeDtypeStruct((1,), jnp.int32),
@@ -3358,6 +3360,7 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
                 num_replicas=0,
                 return_sharded=True,
                 config=cfg_in,
+                interpret=True,
             )
             is_d = cfg_in.row_mode == "dense"
             has_fp = free_arr is not None
@@ -3879,7 +3882,7 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
                 sc = v1_mod.build_muse_sparse_scratch_shapes(
                     ep=ep, batch_size=cur_b, scale_block=scale_block,
                     s1_dtype=jnp.bfloat16, s2_dtype=jnp.bfloat16,
-                    num_replicas=0, return_sharded=True, config=cur_cfg,
+                    num_replicas=0, return_sharded=True, config=cur_cfg, interpret=True,
                 )
                 has_fp = fp_arr is not None
 
@@ -7814,7 +7817,7 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
         for tm, mode, min_m, exp_2d_rows, exp_sc_rows in (
             (64, "statx", 0, 1, 1),
             (128, "statx", 0, 1, 1),
-            (128, "statx", 128, 128, 1),
+            (128, "statx", 128, 1, 1),
             (64, "", 0, 1, 64),
             (64, "perrow", 0, 1, 64),
         ):
@@ -7841,6 +7844,16 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
             )
             self.assertEqual(msc["lhs_2d_buf"].shape[0], exp_2d_rows)
             self.assertEqual(msc["lhs_sc_buf"].shape[0], exp_sc_rows)
+            if min_m > 0:
+                sc_ip = v1_mod.build_muse_sparse_scratch_shapes(
+                    ep=16, batch_size=256, scale_block=512,
+                    s1_dtype=jnp.bfloat16, s2_dtype=jnp.bfloat16,
+                    num_replicas=0, return_sharded=True, config=cfg, interpret=True,
+                )
+                msc_ip = bmk._unpack_muse_sparse_scratch(
+                    iter(sc_ip), ep=16, scale_block=512, num_replicas=0, return_sharded=True, cfg=cfg
+                )
+                self.assertEqual(msc_ip["lhs_2d_buf"].shape[0], tm)
 
         interp_p = pltpu.InterpretParams(
             dma_execution_mode="on_wait",
@@ -7884,7 +7897,7 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
                 v1_mod.build_muse_sparse_scratch_shapes(
                     ep=1, batch_size=b_sz, scale_block=sb,
                     s1_dtype=jnp.bfloat16, s2_dtype=jnp.bfloat16,
-                    num_replicas=0, return_sharded=True, config=cfg,
+                    num_replicas=0, return_sharded=True, config=cfg, interpret=True,
                 )
             )
             tmp_map = bmk._unpack_muse_sparse_scratch(
@@ -8086,6 +8099,7 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
                     num_replicas=0,
                     return_sharded=True,
                     config=cfg16_l1,
+                    interpret=True,
                 )
             )
             idx16 = bmk._unpack_muse_sparse_scratch(

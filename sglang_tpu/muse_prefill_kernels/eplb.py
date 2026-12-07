@@ -969,6 +969,7 @@ def build_eplb_moe_op(
     eplb_calib: bool,
     skip_pad_tokens: bool = False,
     router_hilo_pre: bool = False,
+    router_bf16: bool = False,
     d_tok_tile: int = 64,
     op_extra_tag: str = "",
     axis_name: str = "model",
@@ -1034,7 +1035,11 @@ def build_eplb_moe_op(
             fused_moe_full_bridge_and_ffn(
                 *moe_xs,
                 mesh=mesh,
-                router_mode="bf16_hilo_pre" if router_hilo_pre else "bf16_hilo",
+                router_mode=(
+                    ("bf16_pre" if router_hilo_pre else "bf16")
+                    if router_bf16
+                    else ("bf16_hilo_pre" if router_hilo_pre else "bf16_hilo")
+                ),
                 b2_layout="nstream",
                 b2_two_half=True,
                 b2_deq0_first=True,

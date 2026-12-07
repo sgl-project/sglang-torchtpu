@@ -1749,6 +1749,8 @@ def pallas_fused_b1_b2_wpool_quant(
     ag_axis_name: str | None = None,
     ag_collective_id: int = 14,
     b2_vecs_prescaled: bool = False,
+    static_wpool_fp8_scale: float | None = None,
+    b2_wpool_vecs_prescaled: bool = False,
 ) -> tuple[jax.Array, ...]:
     """Single-launch fused Kernel B1 + VMEM-cached 32 MiB wpool_fp8 B2 + packed-bf16-scale quant.
 
@@ -1778,9 +1780,10 @@ def pallas_fused_b1_b2_wpool_quant(
     b12_fast_env = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_B1_B2_FAST", None)
     use_b12_fast = bool(b12_fast_env is not None and b12_fast_env.get())
     hilo_pre = router_mode == "bf16_hilo_pre"
-    prep_mode = "bf16_hilo_pre" if hilo_pre else router_mode
-    k_rmode = "bf16_hilo" if hilo_pre else router_mode
-    skip_zero_wlo = hilo_pre and (use_b12_fast or wrouter.shape[0] == h_dim)
+    bf16_pre = router_mode == "bf16_pre"
+    prep_mode = "bf16_hilo_pre" if (hilo_pre or bf16_pre) else router_mode
+    k_rmode = "bf16" if bf16_pre else ("bf16_hilo" if hilo_pre else router_mode)
+    skip_zero_wlo = (hilo_pre or bf16_pre) and (use_b12_fast or wrouter.shape[0] == h_dim)
     b1_vecs, bias_t_256x128, w_hi, w_lo = prepare_b1_static_inputs(
         alpha_attn,
         beta_attn,
@@ -1791,6 +1794,17 @@ def pallas_fused_b1_b2_wpool_quant(
     )
     if skip_zero_wlo:
         w_lo = jnp.zeros((8, num_experts), dtype=jnp.bfloat16)
+    if static_wpool_fp8_scale is None:
+        wp_env = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_B2_STATIC_FP8_WPOOL", None)
+        static_wpool_fp8_val = float(wp_env.get() or 0.0) if wp_env is not None else 0.0
+    else:
+        static_wpool_fp8_val = float(static_wpool_fp8_scale)
+    if static_wpool_fp8_val < 0.0 or static_wpool_fp8_val > 32.0:
+        raise ValueError(
+            f"static_wpool_fp8_scale must be in [0, 32], got {static_wpool_fp8_val}"
+        )
+    use_static_wpool_fp8 = bool(fp8_wpool and static_wpool_fp8_val > 0.0)
+    use_dyn_wpool_fp8 = bool(fp8_wpool and not use_static_wpool_fp8)
     if static_fp8_scale is None:
         if emit_fp8_gmm:
             from sglang_tpu.moe.pallas.fused_rs_muse.prefill_gmm_opts import (
@@ -1862,6 +1876,12 @@ def pallas_fused_b1_b2_wpool_quant(
                 b2_vecs.dtype
             )
         )
+    if use_static_wpool_fp8 and not b2_wpool_vecs_prescaled:
+        b2_vecs = b2_vecs.at[0].set(
+            (
+                b2_vecs[0].astype(jnp.float32) * jnp.float32(static_wpool_fp8_val)
+            ).astype(b2_vecs.dtype)
+        )
 
     num_steps = out_rows // bm
     use_dbl_stream = False if use_bm256 else (b2_dbl_enabled and num_steps >= 2)
@@ -1879,6 +1899,10 @@ def pallas_fused_b1_b2_wpool_quant(
     inv_he = 1.0 / float(he_dim)
     out_cols = he_dim + LANE
     r_dtype = jnp.float8_e4m3fn if fp8_wpool else jnp.bfloat16
+    inv_wpool_s = (1.0 / static_wpool_fp8_val) if use_static_wpool_fp8 else 1.0
+    eff_router_mult = router_multiplier * (
+        static_wpool_fp8_val if use_static_wpool_fp8 else 1.0
+    )
     use_axis1_top8 = (num_experts >= LANE) and (num_experts % LANE == 0)
     row_blk = 64
     bias_arg = (
@@ -2036,7 +2060,7 @@ def pallas_fused_b1_b2_wpool_quant(
                 else:
                     stream_buf_ref[_r0 : _r0 + row_blk, c0:c1] = smid_s
                 _sq_m = _sq_m + vpu_tree_sum_128(smid_s * smid_s)
-                if fp8_wpool:
+                if use_dyn_wpool_fp8:
                     gain_s = b1_vecs_ref[2:3, c0:c1]
                     _g_am = jnp.maximum(
                         _g_am, vpu_tree_max_128(jnp.abs(smid_s * gain_s))
@@ -2047,11 +2071,11 @@ def pallas_fused_b1_b2_wpool_quant(
                     + jnp.float32(rms_eps)
                 )
             )
-            if fp8_wpool:
+            if use_dyn_wpool_fp8:
                 g_amax_parts.append(jnp.max(_g_am, axis=1, keepdims=True))
 
         inv_rms_m = jnp.concatenate(inv_rms_m_parts, axis=0)
-        if fp8_wpool:
+        if use_dyn_wpool_fp8:
             r_amax = jnp.concatenate(g_amax_parts, axis=0) * inv_rms_m
             r_sc_x = jnp.where(
                 r_amax == 0,
@@ -2067,7 +2091,7 @@ def pallas_fused_b1_b2_wpool_quant(
             r_sc_x = None
             r_inv_sc = None
 
-        # Pass 3: 64-row zero-spill router_in materialization + router logits accumulation
+        # Pass 3: 64-row (or 128-row sw512 under bf16) zero-spill router_in + router logits
         if use_hbm_out:
 
             @pl.when(step > 0)
@@ -2080,27 +2104,39 @@ def pallas_fused_b1_b2_wpool_quant(
                     sem=dma_sems.at[2],
                 ).wait()
 
+        use_p3_bf16_fast = bool(
+            k_rmode == "bf16" and bm >= 128 and use_b12_fast and h_dim % 512 == 0
+        )
+        p3_rb = 128 if use_p3_bf16_fast else row_blk
+        p3_sw = 512 if use_p3_bf16_fast else strip_w
+        p3_ns = h_dim // p3_sw
         logits_parts = []
-        for _r0 in range(0, bm, row_blk):
-            _inv_m = inv_rms_m[_r0 : _r0 + row_blk, :]
-            _inv_sc = r_inv_sc[_r0 : _r0 + row_blk, :] if fp8_wpool else None
-            _lg = jnp.zeros((row_blk, num_experts), dtype=jnp.float32)
-            for s in range(num_strips):
-                c0, c1 = s * strip_w, (s + 1) * strip_w
+        for _r0 in range(0, bm, p3_rb):
+            _inv_m = inv_rms_m[_r0 : _r0 + p3_rb, :]
+            if use_static_wpool_fp8:
+                _inv_m = _inv_m * jnp.float32(inv_wpool_s)
+            _inv_sc = r_inv_sc[_r0 : _r0 + p3_rb, :] if use_dyn_wpool_fp8 else None
+            _lg = jnp.zeros((p3_rb, num_experts), dtype=jnp.float32)
+            for s in range(p3_ns):
+                c0, c1 = s * p3_sw, (s + 1) * p3_sw
                 smid_s = (
-                    stream_buf_ref[slot, _r0 : _r0 + row_blk, c0:c1]
+                    stream_buf_ref[slot, _r0 : _r0 + p3_rb, c0:c1]
                     if use_dbl_stream
-                    else stream_buf_ref[_r0 : _r0 + row_blk, c0:c1]
+                    else stream_buf_ref[_r0 : _r0 + p3_rb, c0:c1]
                 )
                 gain_s = b1_vecs_ref[2:3, c0:c1]
                 r_f32 = smid_s * _inv_m * gain_s
                 r_bf16 = r_f32.astype(jnp.bfloat16)
-                if fp8_wpool:
-                    r_scratch_ref[_r0 : _r0 + row_blk, c0:c1] = jnp.clip(
+                if use_static_wpool_fp8:
+                    r_scratch_ref[_r0 : _r0 + p3_rb, c0:c1] = jnp.clip(
+                        r_f32, -448.0, 448.0
+                    ).astype(jnp.float8_e4m3fn)
+                elif fp8_wpool:
+                    r_scratch_ref[_r0 : _r0 + p3_rb, c0:c1] = jnp.clip(
                         r_f32 * _inv_sc, -448.0, 448.0
                     ).astype(jnp.float8_e4m3fn)
                 else:
-                    r_scratch_ref[_r0 : _r0 + row_blk, c0:c1] = r_bf16
+                    r_scratch_ref[_r0 : _r0 + p3_rb, c0:c1] = r_bf16
 
                 if k_rmode == "fp32":
                     _lg = _lg + jnp.dot(
@@ -2118,7 +2154,7 @@ def pallas_fused_b1_b2_wpool_quant(
                             w_hi_sub,
                             preferred_element_type=jnp.float32,
                         )
-                        _lg = _lg + hl[:row_blk, :] + hl[row_blk:, :]
+                        _lg = _lg + hl[:p3_rb, :] + hl[p3_rb:, :]
                     else:
                         w_lo_sub = w_lo_ref[c0:c1, :]
                         _lg = (
@@ -2140,7 +2176,11 @@ def pallas_fused_b1_b2_wpool_quant(
                         preferred_element_type=jnp.float32,
                     )
             logits_parts.append(_lg)
-        logits = jnp.concatenate(logits_parts, axis=0)
+        logits = (
+            logits_parts[0]
+            if len(logits_parts) == 1
+            else jnp.concatenate(logits_parts, axis=0)
+        )
 
         # Async write stream_mid [128, 8192] to HBM overlapped under router top-8 + wpool MXU!
         pltpu.make_async_copy(
@@ -2150,7 +2190,7 @@ def pallas_fused_b1_b2_wpool_quant(
         ).start()
 
         # In-VMEM router sigmoid + top-8
-        sc = jax.nn.sigmoid(logits * jnp.float32(router_multiplier))
+        sc = jax.nn.sigmoid(logits * jnp.float32(eff_router_mult))
         if use_axis1_top8:
             cur = sc + bias_t_ref[0:1, :]
             iota_e = jax.lax.broadcasted_iota(jnp.int32, (bm, num_experts), 1)
@@ -2223,7 +2263,7 @@ def pallas_fused_b1_b2_wpool_quant(
                 preferred_element_type=jnp.float32,
             )
             w_sc = b2_vecs_ref[0:1, nc0:nc1]
-            if fp8_wpool:
+            if use_dyn_wpool_fp8:
                 u_bf16 = (acc * (r_sc_x * w_sc)).astype(jnp.bfloat16)
             else:
                 u_bf16 = (acc * w_sc).astype(jnp.bfloat16)
@@ -2656,6 +2696,11 @@ def pallas_fused_b1_b2_wpool_quant(
         else []
     )
     ag_sfx = f"_ag{ag_ep_size}_nw{ag_n_waves}" if use_in_kernel_ag else ""
+    wps_sfx = (
+        f"_wps{int(static_wpool_fp8_val) if static_wpool_fp8_val.is_integer() else str(static_wpool_fp8_val).replace('.', 'p')}"
+        if use_static_wpool_fp8
+        else ""
+    )
     cparams_kw = dict(
         dimension_semantics=("arbitrary",),
         disable_bounds_checks=True,
@@ -2696,7 +2741,7 @@ def pallas_fused_b1_b2_wpool_quant(
         ),
         compiler_params=pltpu.CompilerParams(**cparams_kw),
         input_output_aliases=aliases,
-        name=f"pallas_fused_b1_b2_{router_mode}_{tag_fp8}{tag_half}_bm{bm}{f256_sfx}{dbl_sfx}{tag_out}{ag_sfx}",
+        name=f"pallas_fused_b1_b2_{router_mode}_{tag_fp8}{tag_half}_bm{bm}{f256_sfx}{dbl_sfx}{tag_out}{ag_sfx}{wps_sfx}",
     )(
         attn_out_shard,
         stream_shard,

@@ -202,6 +202,7 @@ def _run_in_vmem_qkv_epilogue(
     v_scale: float,
     has_rope: bool,
     interpret_mode: bool,
+    rope_active=None,
 ) -> None:
     """Bit-exact in-VMEM fusion of ``decode_qkv_epilogue`` for ``TP=8`` (`1280`) and ``TP=16`` (`640`)."""
     import jax.numpy as jnp
@@ -272,6 +273,9 @@ def _run_in_vmem_qkv_epilogue(
 
     z_bf16 = jnp.zeros((tile_r, 128), jnp.bfloat16)
     z_u8 = jnp.zeros((tile_r, 128), jnp.uint8) if (interpret_mode or not is_tp8) else None
+    rope_on = (rope_active != 0) if (rope_active is not None and has_rope) else None
+    one_f32_128 = jnp.ones((tile_r, 128), jnp.float32) if rope_on is not None else None
+    zero_f32_128 = jnp.zeros((tile_r, 128), jnp.float32) if rope_on is not None else None
     kv_out_u32_ref = (
         None if interpret_mode else kv_out_vmem_ref.bitcast(jnp.uint32).reshape(b_rows, 128)
     )
@@ -282,6 +286,9 @@ def _run_in_vmem_qkv_epilogue(
         if has_rope:
             cos_128 = cos_sin_vmem_ref[rs, 0, :]
             sin_s128 = cos_sin_vmem_ref[rs, 1, :]
+            if rope_on is not None:
+                cos_128 = jnp.where(rope_on, cos_128, one_f32_128)
+                sin_s128 = jnp.where(rope_on, sin_s128, zero_f32_128)
         else:
             cos_128 = None
             sin_s128 = None
@@ -351,6 +358,7 @@ def _run_in_vmem_qkv_epilogue_dispatch(
     v_scale: float,
     has_rope: bool,
     interpret_mode: bool,
+    rope_active=None,
 ) -> None:
     """Dispatch `TP=8` (`qkv_cols=1280`) and `TP=16` (`qkv_cols=640`) QKV epilogue natively."""
     _run_in_vmem_qkv_epilogue(
@@ -364,6 +372,7 @@ def _run_in_vmem_qkv_epilogue_dispatch(
         v_scale=v_scale,
         has_rope=has_rope,
         interpret_mode=interpret_mode,
+        rope_active=rope_active,
     )
 
 
@@ -446,8 +455,9 @@ def fp8_dual_qkv_epi_gate_jax(
     rows, hidden = attn_in.shape
     qk, qkv_cols = w_qkv_w8k.shape
     gk, gate_cols = w_gate_w8k.shape
+    max_qkv_rows = 512 if (qkv_cols, gate_cols) == (640, 512) else 384
     if (
-        not (rows == 8 or (16 <= rows <= 384 and rows % 16 == 0))
+        not (rows == 8 or (16 <= rows <= max_qkv_rows and rows % 16 == 0))
         or (qkv_cols, gate_cols) not in ((1280, 1024), (640, 512))
         or qk != hidden
         or gk != hidden
@@ -1294,9 +1304,10 @@ def moe_to_attn_qkv_epi_bridge_jax(
     hidden = world_size * post_cols
     _, qkv_cols = next_w_qkv_w8k.shape
     _, gate_cols = next_w_gate_w8k.shape
+    max_epi_rows = 512 if world_size == 16 else 384
     if (
         world_size not in SUPPORTED_WORLD_SIZES
-        or not (rows == 8 or (16 <= rows <= 384 and rows % 16 == 0))
+        or not (rows == 8 or (16 <= rows <= max_epi_rows and rows % 16 == 0))
         or (qkv_cols, gate_cols) != ((1280, 1024) if world_size == 8 else (640, 512))
     ):
         raise ValueError("Unsupported moe_to_attn_qkv_epi shapes")
@@ -5922,7 +5933,7 @@ def decode_vocab_embed_chip_sharded_jax(
 
     rows = input_ids.shape[0]
     v_shard, hidden = embed_weight_shard.shape
-    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384)
+    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384, 512)
     if (
         world_size not in SUPPORTED_WORLD_SIZES
         or rows not in valid_rows
@@ -6759,15 +6770,27 @@ def _run_chip_b1_vmem_core(
             s_fp8 = send_half.bitcast(jnp.float8_e4m3fn)
             m_fp8 = mate_recv.bitcast(jnp.float8_e4m3fn)
             g_q_buf = s_fp8.at[pl.ds(0, rows), pl.ds(0, o_in)]
-            a2a_mine = s_fp8.at[pl.ds(0, rows), pl.ds(o_in, o_in)]
+            a2a_mine = (
+                s_fp8.at[pl.ds(0, rows), pl.ds(o_in, o_in)]
+                if int(s_fp8.shape[1]) >= 2 * o_in
+                else s_fp8.at[pl.ds(rows, rows), pl.ds(0, o_in)]
+            )
             a2a_mate = m_fp8.at[pl.ds(0, rows), pl.ds(0, o_in)]
         elif tp2_wo_fp8_a2a:
             g_q_buf = send_half.at[:, pl.ds(0, o_in)]
-            a2a_mine = send_half.at[:, pl.ds(o_in, o_in)]
+            a2a_mine = (
+                send_half.at[:, pl.ds(o_in, o_in)]
+                if send_half.shape[1] >= 2 * o_in
+                else send_half.at[:, pl.ds(0, o_in)]
+            )
             a2a_mate = mate_recv.at[:, pl.ds(0, o_in)]
         else:
             g_q_buf = gated_ref
-            a2a_mine = send_half.at[:, pl.ds(o_in, o_in)]
+            a2a_mine = (
+                send_half.at[:, pl.ds(o_in, o_in)]
+                if send_half.shape[1] >= 2 * o_in
+                else send_half.at[:, pl.ds(0, o_in)]
+            )
             a2a_mate = mate_recv.at[:, pl.ds(0, o_in)]
         acc_buf = (
             router_pair_buf.at[:, pl.ds(0, half)]
@@ -8126,7 +8149,7 @@ def attn_to_moe_chip_sharded_bridge_jax(
     _, pre_pair_cols = w_pre_pair_w8k.shape
     h_pre = 2 * pre_pair_cols
     _, n_exp = w_router_km.shape
-    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384)
+    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384, 512)
     if (
         rows not in valid_rows
         or rows != n_chips * r_pair
@@ -9324,6 +9347,7 @@ def _run_chip_b2_vmem_core(
     during_in_ici_early: bool = False,
     next_in_fp8_act_scale: float | None = None,
     compact_imem: bool = False,
+    rope_active=None,
 ) -> None:
     """Reusable VMEM-resident Wave-9 chip-sharded Bridge 2b core (`standalone` & `b1+MoE+b2`).
 
@@ -9570,6 +9594,7 @@ def _run_chip_b2_vmem_core(
             v_scale=v_scale,
             has_rope=has_rope,
             interpret_mode=interpret_mode,
+            rope_active=rope_active,
         )
     if not can_ov_gate:
         _dma_wait(w_gate_buf, w_gate_sem.at[0])
@@ -9702,7 +9727,7 @@ def moe_to_attn_chip_sharded_bridge_jax(
     _, post_cols = w_post_w8k.shape
     is_tp2_wpost = 2 * post_cols == hidden
     expected_in_r = rows // world_size if sharded_moe_in else rows
-    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384)
+    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384, 512)
     if (
         rows not in valid_rows
         or r_pair < 8
@@ -9999,7 +10024,7 @@ def moe_post_chip_sharded_final_norm_jax(
     _, post_cols = w_post_w8k.shape
     is_tp2_wpost = 2 * post_cols == hidden
     expected_in_r = rows // world_size if sharded_moe_in else rows
-    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384)
+    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384, 512)
     if (
         rows not in valid_rows
         or r_pair < 8
@@ -10113,7 +10138,7 @@ def ag_chip_sharded_capture_jax(
     r_pair, tot_cols = local_cap_bf16.shape
     n_chips = world_size // 2
     rows = n_chips * r_pair
-    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384)
+    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384, 512)
     half_cols = tot_cols // 2
     ag_w = min(half_cols, 1024 if r_pair <= 16 else 512) if tot_cols >= 256 else 0
     if (
