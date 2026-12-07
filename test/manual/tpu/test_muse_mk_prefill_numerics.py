@@ -182,8 +182,8 @@ def _sp_expert_refs(l: int, rank: int, kind: str, device: torch.device) -> list:
 
 def _sp_replicate_pool(runner, n_layers: int, pool: bool = True) -> None:
     """wpool / wunpool / wo replicated: every rank's slices side by side, their scales too."""
-    from sglang_tpu.muse_megakernel.common.consts import SMALL
-    from sglang_tpu.muse_megakernel.common.scratch import WEIGHT_NAMES
+    from sglang_tpu.megakernels.muse_megakernel.common.consts import SMALL
+    from sglang_tpu.megakernels.muse_megakernel.common.scratch import WEIGHT_NAMES
 
     names = list(WEIGHT_NAMES)
     sm = runner.weights[names.index("smalls")].cpu()
@@ -246,7 +246,7 @@ class _DeviceRef:
     EXPERT_CHUNK = 32  # experts dequantized per batched matmul
 
     def __init__(self, base, n_layers: int):
-        from sglang_tpu.muse_megakernel.common.scratch import WEIGHT_NAMES
+        from sglang_tpu.megakernels.muse_megakernel.common.scratch import WEIGHT_NAMES
 
         self.base, self.dev, self.rank = base, base.device, base.rank
         self.w = dict(zip(WEIGHT_NAMES, base.weights))
@@ -262,7 +262,7 @@ class _DeviceRef:
         ]
 
     def _row(self, l: int, name: str, n: int | None = None):
-        from sglang_tpu.muse_megakernel.common.consts import SMALL
+        from sglang_tpu.megakernels.muse_megakernel.common.consts import SMALL
 
         r = self.w["smalls"][l][SMALL[name]]
         return r if n is None else r[:n]
@@ -468,7 +468,7 @@ class _PrefillRunner:
         with_ref: bool = True,
         capture: tuple | None = None,
     ):
-        from sglang_tpu.muse_megakernel import ops
+        from sglang_tpu.megakernels.muse_megakernel import ops
 
         self.ops = ops
         self.base = M._Runner(ops, n_layers, global_layers, rank, max_position)
