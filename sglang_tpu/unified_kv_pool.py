@@ -16,7 +16,7 @@ import logging
 import math
 import sys
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -55,6 +55,22 @@ from sglang_tpu.kv_pool import (
 from sglang_tpu.tpu_dma_hicache import is_tpu_dma_hicache_backend
 
 logger = logging.getLogger(__name__)
+
+_shared_kv_spec_validators: Dict[type, Callable[[object], Optional[str]]] = {}
+
+
+def register_shared_kv_speculation(
+    algorithm_cls: type, validator: Callable[[object], Optional[str]]
+) -> None:
+    """Register speculation that borrows the target pool and allocator.
+
+    The validator returns an unsupported reason or None. Separate draft pools
+    need their own sizing and mapping support and must not use this registry.
+    """
+    previous = _shared_kv_spec_validators.get(algorithm_cls)
+    if previous is not None and previous is not validator:
+        raise ValueError(f"Shared KV speculation already registered: {algorithm_cls}")
+    _shared_kv_spec_validators[algorithm_cls] = validator
 
 
 def num_swa_groups(num_full_layers: int, num_swa_layers: int) -> int:
@@ -334,7 +350,18 @@ def _unsupported_reason(kvc) -> Optional[str]:
     disagg_backend = getattr(disagg, "disaggregation_transfer_backend", None)
     pool_cls = kvc._tpu_mha_pool_class()
     spec_algo = kvc.spec_algorithm
-    supported_spec = spec_algo.is_none() or _is_supported_draft_spec(spec_algo)
+    # Speculation that borrows the target pool and allocator (for example an
+    # out-of-tree algorithm that drafts in the target pool) registers a
+    # validator; it builds no separate draft pool.
+    shared_spec_validator = _shared_kv_spec_validators.get(type(spec_algo))
+    spec_reason = (
+        shared_spec_validator(kvc) if shared_spec_validator is not None else None
+    )
+    supported_spec = (
+        spec_algo.is_none()
+        or _is_supported_draft_spec(spec_algo)
+        or shared_spec_validator is not None
+    )
     draft_mc = _resolve_draft_model_config(kvc)
     draft_pool_cls = (
         _resolve_draft_attention_info(kvc, draft_mc)[1]
@@ -429,6 +456,7 @@ def _unsupported_reason(kvc) -> Optional[str]:
             "does not support speculative draft models whose sliding window exceeds "
             "the target sliding window.",
         ),
+        (spec_reason is not None, spec_reason or ""),
         (
             parallel.pp_size > 1 or kvc.pp_size > 1,
             "does not support pipeline parallelism.",

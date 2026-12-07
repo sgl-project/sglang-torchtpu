@@ -56,6 +56,7 @@ from sglang_tpu.kv_pool_host import (
     _TPU_UNIFIED_SWA_STRATEGY,
     TpuDMAUnifiedHostKVPool,
     register_unified_hicache_strategy,
+    unified_hicache_swa_share,
 )
 from sglang_tpu.tpu_dma_hicache import NOOP_EVENT
 from sglang_tpu.tpu_dma_hybrid_cache_controller import TpuDMAHybridCacheController
@@ -67,6 +68,7 @@ from sglang_tpu.unified_kv_pool import (
     TpuUnifiedSWATokenToKVPoolAllocator,
     UnifiedPageLayout,
     num_swa_groups,
+    register_shared_kv_speculation,
     unified_kv_pool_enabled,
     unified_kv_pool_requested,
 )
@@ -800,6 +802,40 @@ class TestTpuUnifiedSWAKVPoolWiring(unittest.TestCase):
                     tight_cfg.full_max_total_num_tokens, page_size=128
                 ),
             )
+
+    def test_shared_kv_speculation_registration(self):
+        from sglang.srt.speculative.spec_registry import CustomSpecAlgo
+        from sglang_tpu import unified_kv_pool
+
+        class SharedSpec(CustomSpecAlgo):
+            pass
+
+        base = self._make_mock_kvc()
+        base.spec_algorithm = SharedSpec("shared", MagicMock())
+        validator = MagicMock(return_value=None)
+        with patch.dict(unified_kv_pool._shared_kv_spec_validators, {}, clear=True):
+            with self._cfg_patches():
+                with self.assertRaisesRegex(
+                    ValueError, "does not support speculative_algorithm='shared'"
+                ):
+                    unified_kv_pool_enabled(base)
+                register_shared_kv_speculation(SharedSpec, validator)
+                register_shared_kv_speculation(SharedSpec, validator)
+                with self.assertRaisesRegex(ValueError, "already registered"):
+                    register_shared_kv_speculation(SharedSpec, lambda _: None)
+                # The draft borrows the target's pool; its worker builds none.
+                base.is_draft_worker = True
+                self.assertFalse(unified_kv_pool_enabled(base))
+                base.is_draft_worker = False
+                self.assertTrue(unified_kv_pool_enabled(base))
+                validator.assert_called_with(base)
+                validator.return_value = "requires shared geometry"
+                with self.assertRaisesRegex(ValueError, "shared geometry"):
+                    unified_kv_pool_enabled(base)
+                validator.return_value = None
+                base.pp_size = 2
+                with self.assertRaisesRegex(ValueError, "pipeline parallelism"):
+                    unified_kv_pool_enabled(base)
 
     def test_unsupported_configurations_rejected(self):
         from sglang.srt.arg_groups.model_override_base import resolving_view
@@ -1838,6 +1874,19 @@ class TestTpuUnifiedDMAHiCache(unittest.TestCase):
             self.assertEqual(
                 cache.host_pool_group.get_pool(PoolName.SWA).live_tokens(), 4
             )
+
+    def test_swa_share_keeps_the_device_window_to_full_ratio(self):
+        schedule = types.SimpleNamespace(swa_full_tokens_ratio=0.2)
+        with patch("sglang_tpu.kv_pool_host.get_schedule", return_value=schedule):
+            with tpu_envs.SGLANG_TPU_UNIFIED_HICACHE_SWA_SHARE.override(None):
+                share = unified_hicache_swa_share(3)
+                self.assertAlmostEqual(share, 0.375)
+                # The share leaves one window token per five full tokens, as r = 0.2.
+                windows = share / 3
+                self.assertAlmostEqual(windows / (1 - share), 0.2)
+                self.assertAlmostEqual(unified_hicache_swa_share(1), 0.2 / 1.2)
+            with tpu_envs.SGLANG_TPU_UNIFIED_HICACHE_SWA_SHARE.override(0.45):
+                self.assertEqual(unified_hicache_swa_share(3), 0.45)
 
     def test_hooks_register_installs_unified_hicache_strategy_on_tpu_only(self):
         saved_strategies = list(hybrid_pool_assembler._STRATEGIES)

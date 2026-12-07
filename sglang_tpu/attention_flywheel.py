@@ -33,8 +33,9 @@ from typing import TYPE_CHECKING, NamedTuple
 import numpy as np
 import torch
 
-from sglang.srt.configs.hybrid_arch import mambaish_config
+from sglang.srt.configs.hybrid_arch import hybrid_gdn_config, mambaish_config
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.runtime_context import get_memory
 from sglang_tpu.attention_pallas_rpa_base import (
     BaseTpuPallasRpaAttnBackend,
     PallasForwardMetadata,
@@ -495,8 +496,12 @@ def _check_model(model_runner: "ModelRunner") -> None:
         )
     if model_config.is_hybrid_swa:
         problems.append("hybrid sliding-window models are not supported")
-    if mambaish_config(model_config) is not None:
-        problems.append("hybrid linear-attention models are not supported")
+    if hybrid_gdn_config(model_config) is not None:
+        # flywheel's GDN kernel writes no radix cache snapshots.
+        if not get_memory().disable_radix_cache:
+            problems.append("hybrid GDN models need --disable-radix-cache")
+    elif mambaish_config(model_config) is not None:
+        problems.append("linear-attention layers other than GDN are not supported")
     if problems:
         raise ValueError(
             "--attention-backend flywheel cannot serve this model: "

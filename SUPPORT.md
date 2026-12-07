@@ -49,9 +49,11 @@ The tables below are the short view. The sections that follow give per-row topol
 | LTX-2 (diffusion) | bf16 | 1 host | Experimental |
 | Pika-H3-Flex (diffusion) | bf16 | 1 host | Experimental |
 | Qwen-Image, Qwen-Image-Edit (diffusion) | bf16 | 1 chip, 1 host | Experimental |
+| LingBot-Video-MoE 30B-A3B (diffusion) | bf16 | 1 host | Experimental |
 | Wan2.2-Animate-2-14B, Wan2.2-Animate-2-14B-Distilled (diffusion) | bf16 | 1 host | Experimental |
 | Qwen-Image-2.1 (diffusion) | bf16 | 1 chip, 1 host | Experimental |
 | VDN-H3, JoyAI-Echo, LTX-2.3, LTX-2.5 (diffusion) | bf16 | 1 host | Experimental |
+| HunyuanImage-3.0-Instruct (diffusion) | bf16 | 1 host | Experimental |
 
 ### Features
 
@@ -76,7 +78,7 @@ The tables below are the short view. The sections that follow give per-row topol
 | Runtime | torch.compile with the TPU backend, compile bundles, direct tracer, overlap scheduling | Supported |
 | Runtime | Out-of-tree plugin mode, zero-recompile serving check | Experimental |
 | Multimodal | Vision-language models (Qwen3-VL, Qwen3.5-VL, Kimi MoonViT, Gemma 4 vision) | Supported |
-| Generation | Diffusion (Wan2.2, Wan2.2-Animate-2, FLUX.2-klein, Z-Image-Turbo, LTX-2, Pika-H3-Flex, Qwen-Image, Qwen-Image-2.1, VDN-H3, JoyAI-Echo, LTX-2.3, LTX-2.5) | Experimental |
+| Generation | Diffusion (Wan2.2, Wan2.2-Animate-2, FLUX.2-klein, Z-Image-Turbo, LTX-2, Pika-H3-Flex, LingBot-Video-MoE, Qwen-Image, Qwen-Image-2.1, VDN-H3, JoyAI-Echo, LTX-2.3, LTX-2.5) | Experimental |
 | Serving | Prompt and input logprobs | Supported |
 | Serving | Structured output, function calling | Experimental |
 
@@ -118,12 +120,14 @@ All kernels are tuned for TPU7x. The Pallas kernels check for TPU v4 or newer, b
 | LTX-2 (diffusion) | bf16 | 1 host (Ulysses 8) | **Experimental** | Video and audio. Pallas splash attention, torch.compile. Launch script in [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
 | Pika-H3-Flex (diffusion) | bf16 | 1 host (Ulysses 8) | **Experimental** | Video and audio in six steps: t2va, fl2va and ref2va. MiniMax-H3 with Pika's LoRA adapters kept unmerged, their matmuls inside each compiled DiT block. Launch script in [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
 | Qwen-Image, Qwen-Image-Edit (diffusion) | bf16 | 1 chip; 1 host (Ulysses 8) | **Experimental** | Text-to-image and edit (Edit-2511, FireRed-Image-Edit-1.1). Pallas splash attention, torch.compile. Launch script in [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
+| LingBot-Video-MoE 30B-A3B (diffusion) | bf16 | 1 host (Ulysses 8) | **Experimental** | Text-to-video; routed experts on the Pallas fused MoE, joint sequence padded to a 512-token bucket. Pallas splash attention, regional torch.compile. Launch script in [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
 | Wan2.2-Animate-2-14B, Wan2.2-Animate-2-14B-Distilled (diffusion) | bf16 | 1 host (Ulysses 8) | **Experimental** | Reference image + motion video to video. The in-context self-attention runs on the Pallas flash kernel; per-block torch.compile. Launch script in [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
 | Qwen-Image-2.1 (diffusion) | bf16 | 1 chip; 1 host (Ulysses 8) | **Experimental** | Text-to-image and edit at every model-card size. Pallas splash attention, torch.compile. Launch script in [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
 | VDN-H3 (diffusion) | bf16 | 1 host (Ulysses 8) | **Experimental** | Video and audio, 8 NFE. Hybrid window softmax on the Pallas kernels, compiled per DiT block, and the Video DeltaNet branch. Launch script in [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
 | JoyAI-Echo (diffusion) | bf16 | 1 host (Ulysses 8) | **Experimental** | Distilled, unguided: video and audio in 8 steps, materialized through its model overlay. Each `/v1/videos` request is one shot; `sglang generate` with a prompt list carries the memory bank across shots and compiles once per memory-bank size. Pallas splash attention, torch.compile. Launch script in [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
 | LTX-2.3 (diffusion) | bf16 | 1 host (Ulysses 8) | **Experimental** | Text- and image-to-video with audio (one-stage `LTX2Pipeline`), materialized through its model overlay. Pallas splash attention, torch.compile. Launch script in [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
 | LTX-2.5 (diffusion) | bf16 | 1 host (Ulysses 8) | **Experimental** | Text- and image-to-video with audio; distilled and unguided, 8 steps. Pallas splash attention, torch.compile. Launch script in [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
+| HunyuanImage-3.0-Instruct (diffusion) | bf16 | 1 host (TP 8) | **Experimental** | 80B MoE transformer (13B active), text-to-image and reference-image editing. Experts on the Pallas fused MoE, tensor parallelism over the 8 cores. Launch script in [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
 | Llama, Qwen3 dense (other sizes), Qwen3-MoE (other sizes), Kimi-Linear | — | — | **Experimental** | Generic TPU path with no model-specific test. |
 
 ## Features
@@ -134,7 +138,7 @@ All kernels are tuned for TPU7x. The Pallas kernels check for TPU v4 or newer, b
 | --- | --- | --- | --- | --- |
 | Ragged paged attention v3 (`pallas_tpu_rpa_v3`, default) | CI | Nightly | **Optimized** | Fused 5-D KV pool, fp8 KV by default, attention sinks. |
 | Batched RPA (`pallas_tpu_rpa_batched`) | CI (unit, PCP e2e) | — | **Experimental** | Required backend for prefill and decode context parallel. No sinks, no spec decode. |
-| FlyWheel (`flywheel`) | CI (unit, Qwen3-0.6B e2e) | — | **Experimental** | flywheel-tpu kernels on the RPA fused pool, bf16 or fp8 KV. No sinks, sliding window, spec decode, MLA or hybrid models. |
+| FlyWheel (`flywheel`) | CI (unit, Qwen3-0.6B and Qwen3.5-0.8B e2e) | — | **Experimental** | flywheel-tpu kernels on the RPA fused pool, bf16 or fp8 KV; the GDN layers of hybrid models (Qwen3.5) too, with `--disable-radix-cache`. No sinks, sliding window, spec decode, MLA or other linear-attention layers. |
 | Paged MLA (`pallas_tpu_mla`) | CI (unit) | Nightly (DeepSeek) | **Supported** | Absorbed path. fp8 KV opt-in until accuracy is validated. |
 | GDN / hybrid linear attention | Nightly (Qwen3.5) | — | **Supported** | Mamba-style state pool; no host offload of GDN state. |
 | KDA (Kimi-K3) | CI (unit) | — | **Experimental** | Kernel tested; no real-weight e2e. |
@@ -203,7 +207,7 @@ All kernels are tuned for TPU7x. The Pallas kernels check for TPU v4 or newer, b
 | Feature | Single-host | Multi-host | Tier | Notes |
 | --- | --- | --- | --- | --- |
 | Vision-language (Qwen3-VL, Qwen3.5-VL, Kimi MoonViT, Gemma 4 vision) | Nightly (Qwen3-VL, Qwen3.5) | Nightly (Qwen3-VL PD) | **Supported** | Compiled vision encoders with shape buckets; host-side embedding scatter by default. |
-| Diffusion (Wan2.2, Wan2.2-Animate-2, FLUX.2-klein, Z-Image-Turbo, LTX-2, Pika-H3-Flex, Qwen-Image, Qwen-Image-2.1, VDN-H3, JoyAI-Echo, LTX-2.3, LTX-2.5) | Nightly (ext; Wan2.2-TI2V-5B on 1 core, SDPA) | Nightly (ext, collectives) | **Experimental** | Pallas splash attention (`--attention-backend tpu_splash_attn`; the default under `--ring-degree`, SDPA otherwise), torch.compile with the `tpu` backend, Ulysses and K/V all-gather ring sequence parallelism, spatial-parallel Wan VAE decode. Launch scripts and tpu7x numbers: [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
+| Diffusion (Wan2.2, Wan2.2-Animate-2, FLUX.2-klein, Z-Image-Turbo, LTX-2, Pika-H3-Flex, LingBot-Video-MoE, Qwen-Image, Qwen-Image-2.1, VDN-H3, JoyAI-Echo, LTX-2.3, LTX-2.5) | Nightly (ext; Wan2.2-TI2V-5B on 1 core, SDPA) | Nightly (ext, collectives) | **Experimental** | Pallas splash attention (`--attention-backend tpu_splash_attn`; the default under `--ring-degree`, SDPA otherwise), torch.compile with the `tpu` backend, Ulysses and K/V all-gather ring sequence parallelism, spatial-parallel Wan VAE decode. Launch scripts and tpu7x numbers: [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
 | Prompt and input logprobs | CI (0.6B) | — | **Supported** | Env-gated. Not under DP attention or PP. |
 | Structured output / grammar | — | — | **Experimental** | Works through the eager sampler path; excluded from the spec-decode fast path. No TPU test yet. |
 | Function calling | — | — | **Experimental** | Same as structured output. |

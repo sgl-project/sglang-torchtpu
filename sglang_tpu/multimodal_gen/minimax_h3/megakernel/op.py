@@ -61,7 +61,9 @@ STACK_KWARGS = types.MappingProxyType(
 # A structured op runs a static structure at these (devices, rows a device),
 # the row counts it was compiled and checked at (VMEM, loop sizes), and the
 # generic walk at any other.
-STRUCTURED_SHAPES = frozenset({(8, 4992), (8, 4864), (4, 9600), (2, 19456), (2, 19200)})
+STRUCTURED_SHAPES = frozenset(
+    {(16, 2432), (8, 4992), (8, 4864), (4, 9600), (2, 19456), (2, 19200)}
+)
 # Row counts a structured server pads to in place of padded_rows': 19,456
 # rows at 2 devices take 2,432-row query tiles, not 512-row ones.
 STRUCTURED_ROWS = {(2, 18944): 19456}
@@ -80,7 +82,9 @@ STRUCTURED_TILINGS = {
 # turns it off), uniform_adaln, zero_ahead, mask_scores, cast_first,
 # step_tables, slab_modulate (with uniform_adaln only); sum_vouch: sum_bounds
 # (the vouched op only). All but sum_vouch keep the bits.
-_ALL = frozenset({(8, 4864), (4, 9600), (2, 19456), (2, 19200)})
+# 16 x 2,432 rows (8 x 4,864's rows over 16 devices, the 56 heads padded to
+# 64: pack.padded_heads) takes 8 x 4,864's levers.
+_ALL = frozenset({(16, 2432), (8, 4864), (4, 9600), (2, 19456), (2, 19200)})
 LEVER_SHAPES = {
     **{
         lever: _ALL
@@ -97,9 +101,9 @@ LEVER_SHAPES = {
             "slab_modulate",
         )
     },
-    "epilogue_chunks": frozenset({(8, 4864), (2, 19456)}),
-    "wide_kv": frozenset({(8, 4864), (2, 19456), (2, 19200)}),
-    "wide_kv_online": frozenset({(8, 4864), (4, 9600), (2, 19456), (2, 19200)}),
+    "epilogue_chunks": frozenset({(16, 2432), (8, 4864), (2, 19456)}),
+    "wide_kv": frozenset({(16, 2432), (8, 4864), (2, 19456), (2, 19200)}),
+    "wide_kv_online": _ALL,
     "prefetch_down": frozenset({(4, 9600)}),
 }
 # sum_vouch: the margin (log2 units) inside kernel.sum_safe_heads' window a

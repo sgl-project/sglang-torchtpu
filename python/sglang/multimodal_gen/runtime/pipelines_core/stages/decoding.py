@@ -408,11 +408,11 @@ class DecodingStage(PipelineStage):
         ):
             return None
         save_file_path = streamed_video_output_path(
-            batch, server_args, int(batch.latents.shape[0])
+            batch, server_args, int(batch.latents.shape[0]), host_encoder=True
         )
         if save_file_path is None:
             return None
-        return EncodeWhileDecoding(save_file_path, batch)
+        return EncodeWhileDecoding(save_file_path, batch, host_encoder=True)
 
     @torch.no_grad()
     def forward(

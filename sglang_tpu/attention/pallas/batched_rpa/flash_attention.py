@@ -19,6 +19,7 @@ import jax.numpy as jnp
 from jax import lax
 
 from sglang_tpu.attention.pallas.batched_rpa import configs, utils
+from sglang_tpu.attention.pallas.batched_rpa.schedule import SmemWrapper
 
 LOG2E = 1.0 / math.log(2.0)
 
@@ -29,7 +30,7 @@ def flash_attention_qk_softmax(
     k: jax.Array,  # [B, KV, S, H] or [B, KV, H, S]
     m_prev: jax.Array,  # [KV, TQ, 128]
     l_prev: jax.Array,  # [KV, TQ, 128]
-    is_last_k: jax.Ref,  # [B]
+    is_last_k: SmemWrapper,  # [steps, B]
     *,
     processed_q_len: list[jax.Array],  # [B]
     processed_kv_len: list[jax.Array],  # [B]
@@ -202,7 +203,7 @@ def _softmax_stats(
     masks: list[jax.Array],  # B * ([KV, TQ, S] or [1, 1, S])
     m_prev: jax.Array,
     l_prev: jax.Array,
-    is_last_k: jax.Ref,
+    is_last_k: SmemWrapper,
     *,
     zero_masked: bool,
     cfgs: configs.RpaConfigs,
@@ -244,20 +245,28 @@ def _softmax_stats(
     if cfgs.serve.ones_v:
         # The PV matmul produces the row sums (ones rows in V); l is unused.
         b = qk.shape[0]
-        return p, alpha_list, m_prev, jnp.stack([l_prev] * b, axis=0), m_next
+        return p, alpha_list, m_prev, jnp.stack([l_prev] * b, axis=0), m_next, l_prev
     p_rowsum = jnp.sum(p, axis=-1, keepdims=True, dtype=cfgs.serve.dtype_out)
 
     l_next_list = []
     for b_idx in range(cfgs.block.batch_size):
         l_next_b = alpha_list[b_idx] * l_prev + p_rowsum[b_idx]
         l_next_list.append(l_next_b)
-        l_prev = l_next_b
+        if cfgs.fuse_accum:
+            # Reset with a select rather than relying on alpha == 0 (since
+            # 0 * NaN == NaN). In decode mode this stops a NaN in one
+            # sequence's KV cache from leaking into subsequent sequences in
+            # the batch. Prefill/mixed (`not cfgs.fuse_accum`) skips this
+            # select to avoid extra vector ops across `bq_c` query chunks.
+            l_prev = jnp.where(is_last_k[step, b_idx], 0.0, l_next_b)
+        else:
+            l_prev = l_next_b
 
     l_next = jnp.stack(l_next_list, axis=0)
 
-    # m_prev is the carry into the next step (reset after a last k block);
-    # m_next is each lane's running max, used by the sink term and the LSE.
-    return p, alpha_list, m_prev, l_next, m_next
+    # m_prev and l_prev are the carries into the next step (reset after a last
+    # k block); m_next is each lane's running max, used by the sink term and LSE.
+    return p, alpha_list, m_prev, l_next, m_next, l_prev
 
 
 def flash_attention_pv(
@@ -265,6 +274,8 @@ def flash_attention_pv(
     v: jax.Array,  # [B, KV, S, H] or [B, KV, H, S]
     alpha_list: list[jax.Array],  # B * [KV, TQ, 128]
     o_prev: jax.Array,  # [KV, TQ, H]
+    step: jax.Array,
+    is_last_k: SmemWrapper,  # [steps, B]
     cfgs: configs.RpaConfigs,
 ):
     """Flash attention kernel."""
@@ -302,7 +313,11 @@ def flash_attention_pv(
         alpha_b = utils.broadcast_minor(alpha_list[b_idx], o_prev.shape)
         o_next_b = alpha_b * o_prev + pv[b_idx]
         o_next_list.append(o_next_b)
-        o_prev = o_next_b
+        if cfgs.fuse_accum:
+            # Same select reset as l_prev in _softmax_stats.
+            o_prev = jnp.where(is_last_k[step, b_idx], 0.0, o_next_b)
+        else:
+            o_prev = o_next_b
     o_next = jnp.stack(o_next_list, axis=0)
 
-    return o_next
+    return o_next, o_prev
