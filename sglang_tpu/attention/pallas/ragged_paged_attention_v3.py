@@ -10477,6 +10477,7 @@ def _prefix_quest_score_kernel(
 
                     v_cols = cdiv(gq_sz, qstride)
                     c_ok_ch = c_iota < v_cols
+                    q_ok_8w = jnp.tile(c_ok_ch[:64, :], (1, 8))
                     sl_ok = (
                         (pg_iota_8 < wr_sl_g)
                         if n_sub_q == 1
@@ -10503,8 +10504,10 @@ def _prefix_quest_score_kernel(
                             )
                             qh_list.append(q_pair_t[:64, :])
                             qh_list.append(q_pair_t[64:, :])
-                        q_64_8w = jnp.concatenate(qh_list, axis=1).astype(
-                            jnp.float32
+                        q_64_8w = jnp.where(
+                            q_ok_8w,
+                            jnp.concatenate(qh_list, axis=1).astype(jnp.float32),
+                            jnp.float32(0.0),
                         )
                         amax = jnp.max(jnp.abs(q_64_8w))
                         q_inv = jnp.where(
