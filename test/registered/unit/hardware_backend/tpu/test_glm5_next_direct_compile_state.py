@@ -147,7 +147,9 @@ class TestHybridSplitPoolState(CustomTestCase):
         # mamba_pool is a view of the request table's state storage.
         req_pool.state = StateStorage.empty(req_pool.state_sub_pool)
         req_pool.mamba_pool = mamba
-        state = hybrid_linear_kv_pool_state(kv_pool=kv_pool, req_to_token_pool=req_pool)
+        state = hybrid_linear_kv_pool_state(
+            full_kv_pool=kv_pool.full_kv_pool, req_to_token_pool=req_pool
+        )
 
         expected = [*split.get_state(), *mamba.get_state()]
         self.assertEqual([id(t) for t in state.get_state()], [id(t) for t in expected])
