@@ -978,7 +978,10 @@ def _invoke_v3_kernel(
                 or "nokpool" in raw_all_toks
             ):
                 topk_kpool = 1
-            elif use_w9_preset and per_seq_kv_capacity >= 131072:
+            elif use_w9_preset and (
+                per_seq_kv_capacity >= 131072
+                or (topk_quest_intra_env is not None and topk_quest_intra_env.get())
+            ):
                 topk_kpool = 4
             else:
                 topk_kpool = 1
