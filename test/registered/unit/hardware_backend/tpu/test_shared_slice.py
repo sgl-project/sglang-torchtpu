@@ -2,7 +2,9 @@
 
 import json
 import os
+import sys
 import unittest
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -152,6 +154,177 @@ class TestSliceEnvironment(CustomTestCase):
                 ),
                 ("6", "6", "8", "8"),
             )
+
+    def test_enter_slice_env_on_a_further_host_keeps_the_host_device_index(self):
+        """Slice ranks come in blocks of TORCH_TPU_DEVICES_PER_HOST per host, so the device
+        torch_tpu pins to LOCAL_RANK is the slice rank modulo that; the slice rank itself
+        carries the host's offset."""
+        cases = [
+            # (offset, size, job rank, job size, devices per host)
+            #   -> (slice rank, local rank, local world size)
+            ((8, 16, 3, 8, "8"), ("11", "3", "8")),  # a TP8 engine on host 1
+            ((24, 32, 5, 8, "8"), ("29", "5", "8")),  # engine 1 of two, on host 3
+            ((120, 128, 7, 8, "8"), ("127", "7", "8")),  # engine 7's last rank
+            ((8, 16, 5, 8, "4"), ("13", "1", "4")),  # 4 devices per host: host 3
+            ((52, 64, 3, 4, "8"), ("55", "7", "8")),  # engine 5 of eight TP4s
+            ((17, 32, 0, 1, "8"), ("17", "1", "8")),  # a TP1 engine on host 2
+        ]
+        for (offset, size, job_rank, job_size, per_host), want in cases:
+            env = {
+                "RANK": str(job_rank),
+                "WORLD_SIZE": str(job_size),
+                "LOCAL_RANK": str(job_rank),
+                "LOCAL_WORLD_SIZE": str(job_size),
+                shared_slice.DEVICES_PER_HOST_ENV_VAR: per_host,
+            }
+            with (
+                self.subTest(offset=offset, job_rank=job_rank),
+                patch.dict(os.environ, env),
+            ):
+                job = shared_slice.enter_slice_env(
+                    shared_slice.SharedSlice(offset, size, "h", 1)
+                )
+                self.assertEqual(job, shared_slice.JobRank(job_rank, job_size))
+                self.assertEqual(
+                    (
+                        os.environ["RANK"],
+                        os.environ["LOCAL_RANK"],
+                        os.environ["WORLD_SIZE"],
+                        os.environ["LOCAL_WORLD_SIZE"],
+                    ),
+                    (want[0], want[1], str(size), want[2]),
+                )
+
+    def test_enter_slice_env_refuses_an_engine_past_the_slice(self):
+        """Checked before the env changes, so the worker fails at startup instead of waiting in
+        the slice builder for a peer that never comes."""
+        for offset, size, job_size in ((28, 32, 8), (-1, 8, 4), (0, 0, 1)):
+            env = {
+                "RANK": "0",
+                "WORLD_SIZE": str(job_size),
+                "LOCAL_RANK": "0",
+                "LOCAL_WORLD_SIZE": str(job_size),
+            }
+            with (
+                self.subTest(offset=offset, size=size, job_size=job_size),
+                patch.dict(os.environ, env),
+            ):
+                with self.assertRaisesRegex(ValueError, shared_slice.ENV_VAR):
+                    shared_slice.enter_slice_env(
+                        shared_slice.SharedSlice(offset, size, "h", 1)
+                    )
+                self.assertEqual(
+                    (os.environ["RANK"], os.environ["WORLD_SIZE"]), ("0", str(job_size))
+                )
+
+
+def _fake_torch_tpu(global_device_id):
+    distributed = ModuleType("torch_tpu._internal.distributed")
+    distributed.tpu_distributed = SimpleNamespace(
+        global_device_id=global_device_id,
+        create_process_group=lambda *args, **kwargs: object(),
+    )
+    return {
+        "torch_tpu": ModuleType("torch_tpu"),
+        "torch_tpu._internal": ModuleType("torch_tpu._internal"),
+        "torch_tpu._internal.distributed": distributed,
+    }
+
+
+class TestJoinAcrossHosts(CustomTestCase):
+    def _join(self, shared, env, store):
+        seen = {}
+
+        def global_device_id():
+            seen.update(
+                {k: os.environ[k] for k in ("RANK", "LOCAL_RANK", "WORLD_SIZE")}
+            )
+            return 77
+
+        with (
+            patch.dict(os.environ, env),
+            patch.dict(sys.modules, _fake_torch_tpu(global_device_id)),
+            patch.object(shared_slice.dist, "TCPStore", return_value=store),
+            patch.object(shared_slice, "PrefixStore", lambda prefix, s: s),
+            patch.object(shared_slice, "_state", shared_slice._State()),
+        ):
+            os.environ.pop(shared_slice.DEVICES_PER_HOST_ENV_VAR, None)
+            shared_slice.join(shared, shared_slice.enter_slice_env(shared))
+            after = {
+                k: os.environ[k]
+                for k in (
+                    "RANK",
+                    "LOCAL_RANK",
+                    "WORLD_SIZE",
+                    "LOCAL_WORLD_SIZE",
+                    "TORCH_TPU_JOB_DEVICE_IDS",
+                )
+            }
+            return seen, after, shared_slice.receiver(int(env["RANK"]))
+
+    def test_an_engine_on_a_further_host_joins_and_hears_from_its_posted_sender(self):
+        """Engine 1 of two TP8 engines (offset 24 of 32), TP rank 5 on host 3: the runtime starts
+        on device 5 of its host, the job's env comes back after the join, and the receiver
+        takes the sender the trainer posted for slice rank 29."""
+        store = _FakeStore()
+        for rank in range(32):
+            store.set(f"device:{rank}", str(1000 + rank))
+        store.set(shared_slice.source_rank_key(29), "13")
+        env = {
+            "RANK": "5",
+            "WORLD_SIZE": "8",
+            "LOCAL_RANK": "5",
+            "LOCAL_WORLD_SIZE": "8",
+        }
+        seen, after, receiver = self._join(
+            shared_slice.SharedSlice(24, 32, "h", 1), env, store
+        )
+        self.assertEqual(seen, {"RANK": "29", "LOCAL_RANK": "5", "WORLD_SIZE": "32"})
+        self.assertEqual(store.get("device:29"), b"77")
+        self.assertEqual(
+            after,
+            {
+                "RANK": "5",
+                "LOCAL_RANK": "5",
+                "WORLD_SIZE": "8",
+                "LOCAL_WORLD_SIZE": "8",
+                # the job's devices in job order, this worker's own among them
+                "TORCH_TPU_JOB_DEVICE_IDS": ",".join(
+                    "77" if r == 5 else str(1024 + r) for r in range(8)
+                ),
+            },
+        )
+        self.assertEqual((receiver._src_slice_rank, receiver._slice_rank), (13, 29))
+
+    def test_an_engine_over_two_hosts_gets_its_rank_within_the_host_back(self):
+        """A TP16 engine at offset 32 of 64, TP rank 10: device 2 of the engine's second host;
+        after the join LOCAL_RANK is the job's rank within its host and LOCAL_WORLD_SIZE one
+        host's devices, as monkey_patch_torch_tpu_env sets them."""
+        store = _FakeStore()
+        for rank in range(64):
+            store.set(f"device:{rank}", str(rank))
+        env = {
+            "RANK": "10",
+            "WORLD_SIZE": "16",
+            "LOCAL_RANK": "2",
+            "LOCAL_WORLD_SIZE": "8",
+        }
+        seen, after, _ = self._join(
+            shared_slice.SharedSlice(32, 64, "h", 1), env, store
+        )
+        self.assertEqual(seen, {"RANK": "42", "LOCAL_RANK": "2", "WORLD_SIZE": "64"})
+        self.assertEqual(
+            after,
+            {
+                "RANK": "10",
+                "LOCAL_RANK": "2",
+                "WORLD_SIZE": "16",
+                "LOCAL_WORLD_SIZE": "8",
+                "TORCH_TPU_JOB_DEVICE_IDS": ",".join(
+                    "77" if r == 42 else str(r) for r in range(32, 48)
+                ),
+            },
+        )
 
 
 class TestReceiverFactory(CustomTestCase):
