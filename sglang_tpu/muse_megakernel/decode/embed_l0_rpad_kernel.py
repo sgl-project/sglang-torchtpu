@@ -971,7 +971,7 @@ def _embed_l0_rpad_chip_sharded_kernel(
         bm_ov = _pick_strip(rows // 4, 64) if rows >= 64 else 0
         can_d2d2_qkv = (
             not interpret_mode
-            and (r_pair == 64 or (r_pair == 32 and rows == 256))
+            and (r_pair in (64, 128) or (r_pair == 32 and rows == 256))
             and rows >= 64
             and bm_ov == 64
             and half_h_s2 % 128 == 0
@@ -1687,11 +1687,11 @@ def embed_l0_rpad_chip_sharded_jax(
     collective_id: int = _W8_CID_BASE + 34,
     interpret: bool | object = False,
 ):
-    """Fused L0 chip-sharded megakernel (`TP=8 B in {32..384}`, `TP=16 B in {64..512}`)."""
+    """Fused L0 chip-sharded megakernel (`TP=8 B in {32..512}`, `TP=16 B in {64..512}`)."""
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
 
-    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384, 512)
+    valid_rows = (32, 64, 128, 256, 384, 512) if world_size == 8 else (64, 128, 256, 384, 512)
     st = _prepare_l0_rpad_common(
         input_ids, embed_weight_shard, l0_in_gain,
         l0_w_qkv_w8k, l0_s_qkv, l0_w_gate_w8k, l0_s_gate,
