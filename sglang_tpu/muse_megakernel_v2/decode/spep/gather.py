@@ -168,7 +168,8 @@ def gather_scratch(c: MKConfig, p: EPPlan) -> list:
 
 
 # below this many rows a step is latency-bound: the partner relay's extra hop costs more
-PAIR_AG_MIN_ROWS = 48
+# (measured with real routing, q8 decode: 16 rows +2-3% paired, 32 rows -1.5% / -2.5% at 0 / 128k)
+PAIR_AG_MIN_ROWS = 32
 
 
 def _pair_ag(c: MKConfig) -> bool:
