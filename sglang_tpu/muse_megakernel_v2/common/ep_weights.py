@@ -57,6 +57,22 @@ def ep_expert_refs(experts: torch.nn.Module) -> list[torch.Tensor]:
     ]
 
 
+def add_replica_slots(experts: torch.nn.Module, kind: str, slots: int) -> None:
+    """Append `slots` replica slots to converted EP experts, holding copies of own slot 0
+    until the online EPLB (common/eplb.py) loads replicas there."""
+    if not _is_ep_layout(experts):
+        raise NotImplementedError("experts not converted to the EP layout")
+    for name in ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale"):
+        mine = getattr(experts, name).data
+        # fp4 code pairs travel as u8 (the copy back into an fp4 buffer is a fresh leaf)
+        raw = mine.view(torch.uint8) if mine.dtype == torch.float4_e2m1fn_x2 else mine
+        new = torch.cat([raw, raw[:1].expand(slots, *raw.shape[1:])])
+        if name in ("w13_weight", "w2_weight") and kind == "fp4":
+            new = _materialize_packed_fp4(new)
+        _wait_for(new)
+        copy_or_rebind_param(experts, name, new)
+
+
 # ===== Helpers =====
 
 

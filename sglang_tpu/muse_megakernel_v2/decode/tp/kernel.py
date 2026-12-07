@@ -1580,7 +1580,9 @@ def megakernel_call(cfg: MKConfig, axis: str = "model", ep: EPHook | None = None
         if cfg.swa_window_table:
             pages_swa = pad_table(cfg, pages_swa)
         out = f(meta, pos, pages_full, pages_swa, emb, *weights, *experts, *kv)
-        return tuple(out[:3])
+        # EP gather arm with cfg.ep_stats: the per-layer expert slot counts ride after newkv
+        hits = [out[3 + i] for i, (n, _) in enumerate(hbm_scratch) if n == "eg_hits_h"]
+        return tuple(out[:3]) + tuple(hits)
 
     return call
 

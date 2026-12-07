@@ -74,6 +74,7 @@ from sglang_tpu.hooks.moe_topk import (
     biased_topk,
     register_router_topk,
 )
+from sglang_tpu.hooks.muse_eplb import run_muse_eplb
 from sglang_tpu.hooks.padded_logits_sampling import (
     hook_specs as padded_logits_sampling_hooks,
 )
@@ -98,6 +99,11 @@ logger = logging.getLogger(__name__)
 # (target, hook, hook_type) triples.
 
 HOOKS: list[tuple] = [
+    (
+        "sglang.srt.model_executor.model_runner.ModelRunner.forward",
+        run_muse_eplb,
+        HookType.AFTER,
+    ),
     (
         "sglang.srt.utils.common.set_gpu_proc_affinity",
         bind_rank_cpu_set,
