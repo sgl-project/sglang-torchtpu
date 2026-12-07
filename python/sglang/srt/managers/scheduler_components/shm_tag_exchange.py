@@ -369,6 +369,10 @@ class _LeaderLink:
         self.default_timeout_s = timeout_s
         self.sock.settimeout(timeout_s)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        try:
+            self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0x10)
+        except OSError:
+            pass
 
     def swap(self, payload: bytes, timeout_s: Optional[float] = None) -> bytes:
         use_timeout = timeout_s is not None and timeout_s > 0

@@ -73,6 +73,12 @@ def _validate_startup_cleanup_control(server_args, previous):
 
 # Default size for libtpu's premapped (pinned, DMA-mapped) host staging pool.
 _DEFAULT_TPU_PREMAPPED_BUFFER_SIZE = 4 * 1024 * 1024 * 1024  # 4 GiB
+_EFFECTIVE_TPU_PREMAPPED_BUFFER_BYTES: Optional[int] = None
+
+
+def get_tpu_premapped_buffer_bytes() -> Optional[int]:
+    """Return the premapped DMA host buffer size resolved at worker startup, if set."""
+    return _EFFECTIVE_TPU_PREMAPPED_BUFFER_BYTES
 # Flush torch_tpu's lazy host->device weight-copy graph once this much work accumulates,
 # so it materializes in chunks rather than all at once, which may cause HBM OOMs.
 _LOAD_WEIGHT_SYNC_BYTES = 2 << 30  # 2 GiB
@@ -1871,6 +1877,8 @@ class TpuSRTPlatform(SRTPlatform):
                 "TPU_PREMAPPED_BUFFER_SIZE", str(_DEFAULT_TPU_PREMAPPED_BUFFER_SIZE)
             )
             premapped_bytes = int(os.environ["TPU_PREMAPPED_BUFFER_SIZE"])
+            global _EFFECTIVE_TPU_PREMAPPED_BUFFER_BYTES
+            _EFFECTIVE_TPU_PREMAPPED_BUFFER_BYTES = premapped_bytes
             # Log the effective size so it's in hand when debugging KV-offload OOMs.
             logger.info(
                 "libtpu premapped host staging pool: %.2f GiB "
