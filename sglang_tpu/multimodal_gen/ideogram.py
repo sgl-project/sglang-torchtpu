@@ -85,7 +85,6 @@ class Layout(NamedTuple):
 
     cos: torch.Tensor  # [B, rows, 1, head_dim]
     sin: torch.Tensor
-    prompt_rows: torch.Tensor  # [B, rows, 1], the DiT dtype
     image_rows: torch.Tensor  # [B, rows, 1], bool
     keys: torch.Tensor  # int32 [0, real keys]
 
@@ -148,7 +147,6 @@ def _layout(model, position_ids, indicator, segment_ids, dtype, device) -> Layou
         tables = (
             cos.unsqueeze(2),
             sin.unsqueeze(2),
-            (rows == dit.LLM_TOKEN_INDICATOR).to(dtype).unsqueeze(-1),
             (rows == dit.OUTPUT_IMAGE_INDICATOR).unsqueeze(-1),
         )
         keys = torch.tensor([0, real], dtype=torch.int32)
@@ -219,16 +217,21 @@ def _dit_call(self, *args, **kwargs):
     sp = get_sp_world_size()
     rank = get_sp_parallel_rank() if sp > 1 else 0
     padded = layout.cos.shape[1] * sp
-    llm_features = kwargs["llm_features"]
-    # The prompt features are the same tensor at every step of a request.
-    llm_features = _cached(
-        (llm_features,),
+    # The stage projects the prompt features once per request
+    # (``project_llm_features``): the same tensor at every step.
+    llm_cond = kwargs.get("llm_cond")
+    if llm_cond is None:
+        llm_cond = self.project_llm_features(
+            kwargs["llm_features"], kwargs["indicator"]
+        )
+    llm_cond = _cached(
+        (llm_cond,),
         (sp, rank, padded, dtype),
-        lambda: _local(llm_features.to(dtype), padded, sp, rank),
+        lambda: _local(llm_cond.to(dtype), padded, sp, rank),
     )
     out = torch.nn.Module.__call__(
         self,
-        llm_features=llm_features,
+        llm_cond=llm_cond,
         x=_local(x.to(dtype), padded, sp, rank),
         # A fresh tensor: the stage's timestep is a view at the step's offset
         # into the schedule, and compiled programs specialize on the offset.
@@ -245,12 +248,13 @@ def _dit_call(self, *args, **kwargs):
 def forward(
     self,
     *,
-    llm_features,
     x,
     t,
     position_ids,
     segment_ids,
     indicator,
+    llm_features=None,
+    llm_cond=None,
     attn_mask=None,
     attn_mask_meta=None,
     tpu_layout: Layout | None = None,
@@ -260,29 +264,27 @@ def forward(
     if tpu_layout is None:
         return _STOCK_FORWARD(
             self,
-            llm_features=llm_features,
             x=x,
             t=t,
             position_ids=position_ids,
             segment_ids=segment_ids,
             indicator=indicator,
+            llm_features=llm_features,
+            llm_cond=llm_cond,
             attn_mask=attn_mask,
             attn_mask_meta=attn_mask_meta,
             **kwargs,
         )
     t = t.to(self.embed_image_indicator.weight.dtype)
-    prompt_rows = tpu_layout.prompt_rows
     image_rows = tpu_layout.image_rows.to(x.dtype)
-    llm_features = llm_features * prompt_rows
     x = x * image_rows
     x = self.input_proj(x) * image_rows
     t_cond = self.t_embedding(t)
     if t.dim() == 1:
         t_cond = t_cond.unsqueeze(1)
     adaln_input = F.silu(self.adaln_proj(t_cond))
-    llm_features = self.llm_cond_proj(self.llm_cond_norm(llm_features))
-    llm_features = llm_features * prompt_rows
-    h = x + llm_features
+    # The projected prompt rows; zero on image and padded rows.
+    h = x + llm_cond
     # The indicator embedding: row 1 for image rows, row 0 otherwise.
     table = self.embed_image_indicator.weight
     h = h + torch.where(tpu_layout.image_rows, table[1], table[0])

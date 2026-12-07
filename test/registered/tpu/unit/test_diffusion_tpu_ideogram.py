@@ -158,6 +158,19 @@ class TestIdeogramDiT(_TestBase):
             self.assertEqual(actual.shape, expected.shape)
             torch.testing.assert_close(actual, expected, atol=2e-5, rtol=1e-4)
 
+    def test_projected_prompt_matches_stock(self):
+        # The stage projects the prompt once per request and passes llm_cond.
+        model = _model()
+        kwargs = _inputs(37)
+        with torch.no_grad():
+            kwargs["llm_cond"] = model.project_llm_features(
+                kwargs.pop("llm_features"), kwargs["indicator"]
+            )
+        expected = _run(model, kwargs)
+        with _installed():
+            actual = _run(model, kwargs)
+        torch.testing.assert_close(actual, expected, atol=2e-5, rtol=1e-4)
+
     def test_unconditional_branch_matches_stock(self):
         # The unconditional transformer sees only the image rows.
         model = _model()
