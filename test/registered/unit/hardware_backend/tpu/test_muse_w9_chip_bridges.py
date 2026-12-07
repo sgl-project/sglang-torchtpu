@@ -11757,3 +11757,383 @@ def test_w72_ar1_tp16_b512_b2_qkv_overlap():
         im_ar1 = _compile_kn_aot(512, lhs_f, disable_r64_ov=False)
         assert im_ar1 <= im_base, f"Expected IMEM <= 0 for TP=16 B=512 lhs={lhs_f}: base={im_base}, ar1={im_ar1}"
     assert _compile_kn_aot(384, 1, disable_r64_ov=False) == _compile_kn_aot(384, 1, disable_r64_ov=True)
+
+
+def test_w73_b1_pre_exp_fp4_act_scale_parity_and_aot():
+    """Wave-AM-Dec (bridges-w73): s15d i32-packed e2m1 B1 Stage-5 parity (r_pair=16/48/64/128) & TPU7x AOT."""
+    jax = pytest.importorskip("jax")
+    if len(jax.devices("cpu")) < 16:
+        pytest.skip("Requires XLA_FLAGS=--xla_force_host_platform_device_count=16")
+    jnp = pytest.importorskip("jax.numpy")
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import sglang_tpu.kernels.decode_collective_bridges_w8 as w8
+
+    ip_race = pltpu.InterpretParams(detect_races=True, uninitialized_memory="nan")
+    rng = np.random.default_rng(7301)
+
+    def _cos(a, b):
+        af = a.astype(np.float64).ravel()
+        bf = b.astype(np.float64).ravel()
+        return float(np.dot(af, bf) / (np.linalg.norm(af) * np.linalg.norm(bf) + 1e-12))
+
+    def _unpack_i32_fp4(x_i32_all, act_scale: float, gain_np: np.ndarray | None):
+        f4_u = pl.pallas_call(
+            lambda xr, or_: or_.__setitem__(
+                ...,
+                pltpu.bitcast(xr[...], jnp.float4_e2m1fn).astype(jnp.bfloat16),
+            ),
+            out_shape=jax.ShapeDtypeStruct(
+                (x_i32_all.shape[0], x_i32_all.shape[1] * 8, 128), jnp.bfloat16
+            ),
+            interpret=ip_race,
+        )(x_i32_all)
+        arr = np.asarray(f4_u, dtype=np.float32).reshape(
+            x_i32_all.shape[0], x_i32_all.shape[1] * 1024
+        )
+        arr = arr / np.float32(act_scale)
+        if gain_np is not None:
+            arr = arr * gain_np.reshape(1, -1)
+        return arr
+
+    # 1. Negative guards: range, mutual exclusion with fp8, r_pair < 16, pre_pair_cols % 1024 != 0, > half.
+    def _dummy_b1_args(tp: int, b: int, h: int, h_pre: int):
+        r_pair = b // (tp // 2)
+        return (
+            jnp.zeros((r_pair, h), jnp.float32),
+            jnp.zeros((b, h), jnp.bfloat16),
+            jnp.zeros((h, h), jnp.float8_e4m3fn),
+            jnp.ones((h,), jnp.float32),
+            jnp.ones((h,), jnp.float32),
+            jnp.ones((h,), jnp.float32),
+            jnp.ones((h,), jnp.float32),
+            jnp.zeros((h, h_pre // 2), jnp.float8_e4m3fn),
+            jnp.ones((h_pre // 2,), jnp.float32),
+            jnp.zeros((h, 256), jnp.float32),
+            jnp.ones((h_pre,), jnp.float32),
+        )
+
+    with pytest.raises(ValueError, match="pre_exp_fp4_act_scale"):
+        w8.attn_to_moe_chip_sharded_bridge_jax(
+            *_dummy_b1_args(8, 64, 2048, 2048), world_size=8, pre_exp_fp4_act_scale=-0.1, interpret=ip_race,
+        )
+    with pytest.raises(ValueError, match="pre_exp_fp4_act_scale"):
+        w8.attn_to_moe_chip_sharded_bridge_jax(
+            *_dummy_b1_args(8, 64, 2048, 2048), world_size=8, pre_exp_fp4_act_scale=6.5, interpret=ip_race,
+        )
+    with pytest.raises(ValueError, match="Cannot specify both"):
+        w8.attn_to_moe_chip_sharded_bridge_jax(
+            *_dummy_b1_args(8, 64, 2048, 2048),
+            world_size=8, pre_exp_fp8_act_scale=1.0 / 16.0, pre_exp_fp4_act_scale=1.5, interpret=ip_race,
+        )
+    with pytest.raises(ValueError, match="Packed int32 FP4"):
+        w8.attn_to_moe_chip_sharded_bridge_jax(
+            *_dummy_b1_args(8, 32, 2048, 2048), world_size=8, pre_exp_fp4_act_scale=1.5, interpret=ip_race,
+        )
+    with pytest.raises(ValueError, match="Packed int32 FP4"):
+        w8.attn_to_moe_chip_sharded_bridge_jax(
+            *_dummy_b1_args(8, 64, 2048, 1024), world_size=8, pre_exp_fp4_act_scale=1.5, interpret=ip_race,
+        )
+    with pytest.raises(ValueError, match="Packed int32 FP4"):
+        w8.attn_to_moe_chip_sharded_bridge_jax(
+            *_dummy_b1_args(8, 64, 2048, 4096), world_size=8, pre_exp_fp4_act_scale=1.5, interpret=ip_race,
+        )
+
+    # 2. Race-detected Interpret parity across r_pair in {16, 48, 64, 128} + 0-ULP default=0.0 check.
+    mesh8 = Mesh(np.array(jax.devices()[:8]), ("model",))
+    mesh16 = Mesh(np.array(jax.devices()[:16]), ("model",))
+    h_itp, hpre_itp = 2048, 2048
+    sc_fp4 = 1.5
+    in_sp = (
+        P("model", None), P(None, "model"), P("model", None), P(), P(), P(), P(),
+        P(None, "model"), P("model"), P(), P(),
+    )
+    out_sp = (P("model", None), P("model", None), P("model", None))
+    for tp, b_tot, scale_in in ((8, 64, False), (16, 128, True), (16, 384, False), (8, 256, False), (8, 512, False)):
+        mesh = mesh8 if tp == 8 else mesh16
+        r_pair = b_tot // (tp // 2)
+        valid = b_tot - 1
+        st = (rng.standard_normal((b_tot, h_itp)) * 0.4).astype(np.float32)
+        st[-1, :] = np.nan
+        ga = (rng.standard_normal((b_tot, h_itp)) * 0.25).astype(np.float32)
+        ga[-1, :] = np.nan
+        st_sh = jnp.asarray(
+            np.concatenate([st[(r >> 1) * r_pair : ((r >> 1) + 1) * r_pair] for r in range(tp)], axis=0)
+        )
+        ga_bf = jnp.asarray(ga, dtype=jnp.bfloat16)
+        wo = jnp.asarray((rng.standard_normal((h_itp, h_itp)) * 0.04), dtype=jnp.float8_e4m3fn)
+        wos = jnp.asarray((np.abs(rng.standard_normal((h_itp,))) * 0.02 + 1e-3), dtype=jnp.float32)
+        a1 = jnp.asarray(np.ones((h_itp,), dtype=np.float32) * 0.95)
+        b1 = jnp.asarray(np.ones((h_itp,), dtype=np.float32) * 0.85)
+        pfg = jnp.asarray(np.ones((h_itp,), dtype=np.float32) * 1.05)
+        wpre = jnp.asarray((rng.standard_normal((h_itp, hpre_itp)) * 0.04), dtype=jnp.float8_e4m3fn)
+        spre = np.abs(rng.standard_normal((hpre_itp,))).astype(np.float32) * 0.02 + 1e-3
+        wpre_sh = jnp.concatenate(
+            [wpre[:, : hpre_itp // 2] if (r & 1) == 0 else wpre[:, hpre_itp // 2 :] for r in range(tp)],
+            axis=1,
+        )
+        spre_sh = jnp.asarray(
+            np.concatenate(
+                [spre[: hpre_itp // 2] if (r & 1) == 0 else spre[hpre_itp // 2 :] for r in range(tp)],
+                axis=0,
+            )
+        )
+        wr_dt = jnp.bfloat16 if tp == 16 else jnp.float32
+        wr = jnp.asarray((rng.standard_normal((h_itp, 256)) * 0.04), dtype=wr_dt)
+        peg_np = rng.uniform(0.7, 1.4, (hpre_itp,)).astype(np.float32)
+        peg = jnp.asarray(peg_np)
+        b1_args = (st_sh, ga_bf, wo, wos, a1, b1, pfg, wpre_sh, spre_sh, wr, peg)
+
+        st_ref, lg_ref, ex_bf = jax.shard_map(
+            lambda *a: w8.attn_to_moe_chip_sharded_bridge_jax(
+                *a, world_size=tp, pa_eps=1e-6, pre_ff_eps=1e-5, pre_ff_scale_input=False,
+                router_multiplier=0.5, pre_exp_eps=1e-5, pre_exp_scale_input=scale_in,
+                pre_exp_fp4_act_scale=0.0, interpret=ip_race,
+            ),
+            mesh=mesh, in_specs=in_sp, out_specs=out_sp, check_vma=False,
+        )(*b1_args)
+        st_fp4, lg_fp4, ex_i32 = jax.shard_map(
+            lambda *a: w8.attn_to_moe_chip_sharded_bridge_jax(
+                *a, world_size=tp, pa_eps=1e-6, pre_ff_eps=1e-5, pre_ff_scale_input=False,
+                router_multiplier=0.5, pre_exp_eps=1e-5, pre_exp_scale_input=scale_in,
+                pre_exp_fp4_act_scale=sc_fp4, interpret=ip_race,
+            ),
+            mesh=mesh, in_specs=in_sp, out_specs=out_sp, check_vma=False,
+        )(*b1_args)
+
+        np.testing.assert_array_equal(
+            np.asarray(st_fp4).reshape(tp, r_pair, h_itp)[:, : r_pair - 1],
+            np.asarray(st_ref).reshape(tp, r_pair, h_itp)[:, : r_pair - 1],
+        )
+        np.testing.assert_array_equal(
+            np.asarray(lg_fp4).reshape(tp, b_tot, 256)[:, :valid],
+            np.asarray(lg_ref).reshape(tp, b_tot, 256)[:, :valid],
+        )
+        assert ex_i32.dtype == jnp.int32
+        assert ex_i32.shape == (tp * b_tot, hpre_itp // 1024, 128)
+        ex_i32_np = np.asarray(ex_i32).reshape(tp, b_tot, hpre_itp // 1024, 128)
+        for r in range(1, tp):
+            np.testing.assert_array_equal(ex_i32_np[0, :valid], ex_i32_np[r, :valid])
+        ex_unp = _unpack_i32_fp4(
+            jnp.asarray(ex_i32_np[0]), sc_fp4, None if scale_in else peg_np
+        )
+        ex_bf_np = np.asarray(ex_bf, dtype=np.float32).reshape(tp, b_tot, hpre_itp)[0]
+        assert not np.isnan(ex_unp[:valid]).any()
+        cos_val = _cos(ex_unp[:valid], ex_bf_np[:valid])
+        assert cos_val > 0.96, f"tp={tp} B={b_tot} scale_in={scale_in} cos={cos_val}"
+
+    # 3. TPU7x full-scale H=8192, H_PRE=4096 AOT compile across r_pair in {16, 48, 64, 128}
+    h_full, hpre_full = 8192, 4096
+    for topo_name, tp, b_full in (
+        ("tpu7x=2x2x1", 8, 64),
+        ("tpu7x=2x2x1", 8, 256),
+        ("tpu7x=2x2x1", 8, 512),
+        ("tpu7x=2x2x2", 16, 128),
+        ("tpu7x=2x2x2", 16, 384),
+        ("tpu7x=2x2x2", 16, 512),
+    ):
+        topo_aot = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+        mesh_aot = Mesh(
+            np.array(
+                sorted(
+                    topo_aot.devices,
+                    key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip),
+                )
+            ),
+            ("model",),
+        )
+        r_pair = b_full // (tp // 2)
+        with jax.set_mesh(mesh_aot):
+            b1_specs = (
+                jax.ShapeDtypeStruct((tp * r_pair, h_full), jnp.float32, sharding=NamedSharding(mesh_aot, P("model", None))),
+                jax.ShapeDtypeStruct((b_full, h_full), jnp.bfloat16, sharding=NamedSharding(mesh_aot, P(None, "model"))),
+                jax.ShapeDtypeStruct((h_full, h_full), jnp.float8_e4m3fn, sharding=NamedSharding(mesh_aot, P("model", None))),
+                jax.ShapeDtypeStruct((h_full,), jnp.float32, sharding=NamedSharding(mesh_aot, P())),
+                jax.ShapeDtypeStruct((h_full,), jnp.float32, sharding=NamedSharding(mesh_aot, P())),
+                jax.ShapeDtypeStruct((h_full,), jnp.float32, sharding=NamedSharding(mesh_aot, P())),
+                jax.ShapeDtypeStruct((h_full,), jnp.float32, sharding=NamedSharding(mesh_aot, P())),
+                jax.ShapeDtypeStruct((h_full, tp * (hpre_full // 2)), jnp.float8_e4m3fn, sharding=NamedSharding(mesh_aot, P(None, "model"))),
+                jax.ShapeDtypeStruct((tp * (hpre_full // 2),), jnp.float32, sharding=NamedSharding(mesh_aot, P("model"))),
+                jax.ShapeDtypeStruct((h_full, 256), jnp.bfloat16 if tp == 16 else jnp.float32, sharding=NamedSharding(mesh_aot, P())),
+                jax.ShapeDtypeStruct((hpre_full,), jnp.float32, sharding=NamedSharding(mesh_aot, P())),
+            )
+            traced = jax.jit(
+                jax.shard_map(
+                    lambda *a: w8.attn_to_moe_chip_sharded_bridge_jax(
+                        *a, world_size=tp, pre_exp_fp4_act_scale=1.5, compact_imem=True,
+                    ),
+                    mesh=mesh_aot, in_specs=in_sp, out_specs=out_sp, check_vma=False,
+                )
+            ).trace(*b1_specs)
+            assert traced.out_info[2].shape == (tp * b_full, 4, 128)
+            assert traced.out_info[2].dtype == jnp.int32
+            comp = traced.lower(lowering_platforms=("tpu",)).compile()
+            assert "tpu_custom_call" in comp.as_text()
+            imem = int(getattr(comp.memory_analysis(), "generated_code_size_in_bytes", -1))
+            assert 0 < imem < 1_500_000, f"fp4 tp={tp} B={b_full} imem={imem}"
+
+
+def test_w73_an3_tp8_b512_bridges_aot():
+    """AN-3 (bridges-w73): verify TPU7x AOT compilation of all TP=8 B=512 (r_pair=128) bridge kernels."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import sglang_tpu.kernels.decode_collective_bridges_w8 as w8
+
+    topo = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1")
+    mesh8 = Mesh(
+        np.array(sorted(topo.devices, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))),
+        ("model",),
+    )
+    tp, b, h, h_pre, n_exp = 8, 512, 8192, 4096, 256
+    r_tok, r_pair = b // tp, b // (tp // 2)
+    qkv_c, gate_c = 1280, 1024
+    v_sh = 16384
+
+    def _s(shape, dtype, pspec=P()):
+        return jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh8, pspec))
+
+    def _compile(fn, in_sp, out_sp, specs, tag):
+        comp = (
+            jax.jit(jax.shard_map(fn, mesh=mesh8, in_specs=in_sp, out_specs=out_sp, check_vma=False))
+            .trace(*specs)
+            .lower(lowering_platforms=("tpu",))
+            .compile()
+        )
+        assert "tpu_custom_call" in comp.as_text(), f"{tag}: missing tpu_custom_call"
+        imem = int(getattr(comp.memory_analysis(), "generated_code_size_in_bytes", -1))
+        assert 0 < imem < 2_500_000, f"{tag}: imem={imem}"
+
+    with jax.set_mesh(mesh8):
+        # 1. L458: fp8_dual_qkv_epi_gate_jax (B=512, qkv=1280, gate=1024)
+        _compile(
+            lambda x, wq, sq, wg, sg, cs: w8.fp8_dual_qkv_epi_gate_jax(x, wq, sq, wg, sg, cs),
+            (P(), P(), P(), P(), P(), P()),
+            (P(), P(), P()),
+            (
+                _s((b, h), jnp.bfloat16),
+                _s((h, qkv_c), jnp.float8_e4m3fn),
+                _s((qkv_c,), jnp.float32),
+                _s((h, gate_c), jnp.float8_e4m3fn),
+                _s((gate_c,), jnp.float32),
+                _s((b, 2, 128), jnp.float32),
+            ),
+            "L458_dual_qkv_epi",
+        )
+
+        # 2. L1307: moe_to_attn_qkv_epi_bridge_jax (TP=8 B=512)
+        _compile(
+            lambda st, mo, wp, sp, pfg, a, b_, nig, wq, sq, wg, sg, cs: w8.moe_to_attn_qkv_epi_bridge_jax(
+                st, mo, wp, sp, pfg, a, b_, nig, wq, sq, wg, sg, cs, world_size=tp, sharded_moe_in=True,
+            ),
+            (P(), P("model", None), P(None, "model"), P("model"), P(), P(), P(), P(), P(), P(), P(), P(), P()),
+            (P(), P(), P(), P()),
+            (
+                _s((b, h), jnp.float32), _s((b, h_pre), jnp.bfloat16, P("model", None)),
+                _s((h_pre, h), jnp.float8_e4m3fn, P(None, "model")), _s((h,), jnp.float32, P("model")),
+                _s((h,), jnp.float32), _s((h,), jnp.float32), _s((h,), jnp.float32), _s((h,), jnp.float32),
+                _s((h, qkv_c), jnp.float8_e4m3fn), _s((qkv_c,), jnp.float32),
+                _s((h, gate_c), jnp.float8_e4m3fn), _s((gate_c,), jnp.float32),
+                _s((b, 2, 128), jnp.float32),
+            ),
+            "L1307_moe_to_attn_qkv_epi",
+        )
+
+        # 3. L2013: decode_vocab_embed_tok_sharded_jax (TP=8 B=512)
+        _compile(
+            lambda ids, ew, lg: w8.decode_vocab_embed_tok_sharded_jax(ids, ew, lg, world_size=tp),
+            (P(), P("model", None), P()),
+            (P("model", None), P()),
+            (_s((b,), jnp.int32), _s((tp * v_sh, h), jnp.bfloat16, P("model", None)), _s((h,), jnp.float32)),
+            "L2013_embed_tok",
+        )
+
+        # 4. L2830: attn_to_moe_tok_sharded_bridge_jax (TP=8 B=512, r16 router)
+        _compile(
+            lambda *a: w8.attn_to_moe_tok_sharded_bridge_jax(*a, world_size=tp),
+            (P("model", None), P(None, "model"), P("model", None), P(), P(), P(), P(), P(None, "model"), P("model"), P(), P()),
+            (P("model", None), P(), P()),
+            (
+                _s((tp * r_tok, h), jnp.float32, P("model", None)),
+                _s((b, h), jnp.bfloat16, P(None, "model")),
+                _s((h, h), jnp.float8_e4m3fn, P("model", None)),
+                _s((h,), jnp.float32), _s((h,), jnp.float32), _s((h,), jnp.float32), _s((h,), jnp.float32),
+                _s((h, tp * (h_pre // 2)), jnp.float8_e4m3fn, P(None, "model")),
+                _s((tp * (h_pre // 2),), jnp.float32, P("model")),
+                _s((h, n_exp), jnp.bfloat16), _s((h_pre,), jnp.float32),
+            ),
+            "L2830_b1_tok",
+        )
+
+        # 5. L5935: decode_vocab_embed_chip_sharded_jax (TP=8 B=512)
+        _compile(
+            lambda ids, ew, lg: w8.decode_vocab_embed_chip_sharded_jax(ids, ew, lg, world_size=tp),
+            (P(), P("model", None), P()),
+            (P("model", None), P()),
+            (_s((b,), jnp.int32), _s((tp * v_sh, h), jnp.bfloat16, P("model", None)), _s((h,), jnp.float32)),
+            "L5935_embed_chip",
+        )
+
+        # 6. L8203: attn_to_moe_chip_sharded_bridge_jax (TP=8 B=512, r16 router, bf16)
+        _compile(
+            lambda *a: w8.attn_to_moe_chip_sharded_bridge_jax(*a, world_size=tp, compact_imem=True),
+            (P("model", None), P(None, "model"), P("model", None), P(), P(), P(), P(), P(None, "model"), P("model"), P(), P()),
+            (P("model", None), P(), P()),
+            (
+                _s((tp * r_pair, h), jnp.float32, P("model", None)),
+                _s((b, h), jnp.bfloat16, P(None, "model")),
+                _s((h, h), jnp.float8_e4m3fn, P("model", None)),
+                _s((h,), jnp.float32), _s((h,), jnp.float32), _s((h,), jnp.float32), _s((h,), jnp.float32),
+                _s((h, tp * (h_pre // 2)), jnp.float8_e4m3fn, P(None, "model")),
+                _s((tp * (h_pre // 2),), jnp.float32, P("model")),
+                _s((h, n_exp), jnp.bfloat16), _s((h_pre,), jnp.float32),
+            ),
+            "L8203_b1_chip",
+        )
+
+        # 7. L9799: moe_to_attn_chip_sharded_bridge_jax (TP=8 B=512, tp2_wpost + fuse_qkv_epi, bf16 & fp8 next_in)
+        for ni_sc in (None, 1.0 / 32.0):
+            _compile(
+                lambda *a, _sc=ni_sc: w8.moe_to_attn_chip_sharded_bridge_jax(
+                    *a, world_size=tp, sharded_moe_in=True, fuse_qkv_epi=True,
+                    next_in_fp8_act_scale=_sc, compact_imem=True,
+                ),
+                (P("model", None), P("model", None), P(), P(), P(), P(), P(), P(), P(), P(), P(), P(), P()),
+                (P("model", None), P(), P(), P()),
+                (
+                    _s((tp * r_pair, h), jnp.float32, P("model", None)),
+                    _s((b, h_pre), jnp.bfloat16, P("model", None)),
+                    _s((h_pre, h_pre), jnp.float8_e4m3fn), _s((h_pre,), jnp.float32),
+                    _s((h,), jnp.float32), _s((h,), jnp.float32), _s((h,), jnp.float32), _s((h,), jnp.float32),
+                    _s((h, qkv_c), jnp.float8_e4m3fn), _s((qkv_c,), jnp.float32),
+                    _s((h, gate_c), jnp.float8_e4m3fn), _s((gate_c,), jnp.float32),
+                    _s((b, 2, 128), jnp.float32),
+                ),
+                f"L9799_b2_chip_ni{ni_sc}",
+            )
+
+        # 8. L10096: moe_post_chip_sharded_final_norm_jax (TP=8 B=512, tp2_wpost)
+        _compile(
+            lambda *a: w8.moe_post_chip_sharded_final_norm_jax(*a, world_size=tp, sharded_moe_in=True),
+            (P("model", None), P("model", None), P(), P(), P(), P(), P(), P()),
+            P(),
+            (
+                _s((tp * r_pair, h), jnp.float32, P("model", None)),
+                _s((b, h_pre), jnp.bfloat16, P("model", None)),
+                _s((h_pre, h_pre), jnp.float8_e4m3fn), _s((h_pre,), jnp.float32),
+                _s((h,), jnp.float32), _s((h,), jnp.float32), _s((h,), jnp.float32), _s((h,), jnp.float32),
+            ),
+            "L10096_fnorm_chip",
+        )
+
+        # 9. L10210: ag_chip_sharded_capture_jax (TP=8 B=512)
+        _compile(
+            lambda cap: w8.ag_chip_sharded_capture_jax(cap, world_size=tp),
+            (P("model", None),),
+            P(),
+            (_s((tp * r_pair, h), jnp.bfloat16, P("model", None)),),
+            "L10210_ag_cap_chip",
+        )

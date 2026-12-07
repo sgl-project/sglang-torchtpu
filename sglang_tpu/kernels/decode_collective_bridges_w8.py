@@ -455,7 +455,7 @@ def fp8_dual_qkv_epi_gate_jax(
     rows, hidden = attn_in.shape
     qk, qkv_cols = w_qkv_w8k.shape
     gk, gate_cols = w_gate_w8k.shape
-    max_qkv_rows = 512 if (qkv_cols, gate_cols) == (640, 512) else 384
+    max_qkv_rows = 512
     if (
         not (rows == 8 or (16 <= rows <= max_qkv_rows and rows % 16 == 0))
         or (qkv_cols, gate_cols) not in ((1280, 1024), (640, 512))
@@ -1304,7 +1304,7 @@ def moe_to_attn_qkv_epi_bridge_jax(
     hidden = world_size * post_cols
     _, qkv_cols = next_w_qkv_w8k.shape
     _, gate_cols = next_w_gate_w8k.shape
-    max_epi_rows = 512 if world_size == 16 else 384
+    max_epi_rows = 512
     if (
         world_size not in SUPPORTED_WORLD_SIZES
         or not (rows == 8 or (16 <= rows <= max_epi_rows and rows % 16 == 0))
@@ -1381,7 +1381,7 @@ def moe_to_attn_qkv_epi_bridge_jax(
             sem((n_chips - 1,)),
         ],
         compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=56 * 1024**2,
+            vmem_limit_bytes=(63 if (world_size == 8 and rows > 384) else 56) * 1024**2,
             collective_id=collective_id,
             disable_bounds_checks=True,
         ),
@@ -2010,7 +2010,7 @@ def decode_vocab_embed_tok_sharded_jax(
     v_shard, hidden = embed_weight_shard.shape
     if (
         world_size != 8
-        or rows not in (64, 128, 256, 384)
+        or rows not in (64, 128, 256, 384, 512)
         or v_shard < 16
         or v_shard % 2 != 0
         or hidden % 512 != 0
@@ -2827,7 +2827,7 @@ def attn_to_moe_tok_sharded_bridge_jax(
     _, pre_pair_cols = w_pre_pair_w8k.shape
     h_pre = 2 * pre_pair_cols
     _, n_exp = w_router_km.shape
-    if rows not in (64, 128, 256, 384) or rows != world_size * r_tok or r_tok % 8 != 0:
+    if rows not in (64, 128, 256, 384, 512) or rows != world_size * r_tok or r_tok % 8 != 0:
         raise ValueError(f"Unsupported token-sharded Bridge 1b shapes stream={stream_shard.shape}, gated={gated_attn.shape}")
     half = hidden // 2
     q_cols = half // 2
@@ -2906,7 +2906,11 @@ def attn_to_moe_tok_sharded_bridge_jax(
             sem((n_chips - 1,)),
         ],
         compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=58 * 1024**2,
+            vmem_limit_bytes=(
+                63
+                if (world_size == 8 and rows >= 512 and not is_r16)
+                else (60 if rows > 256 else 58)
+            ) * 1024**2,
             collective_id=collective_id,
             disable_bounds_checks=True,
         ),
@@ -5932,7 +5936,7 @@ def decode_vocab_embed_chip_sharded_jax(
 
     rows = input_ids.shape[0]
     v_shard, hidden = embed_weight_shard.shape
-    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384, 512)
+    valid_rows = (32, 64, 128, 256, 384, 512) if world_size == 8 else (64, 128, 256, 384, 512)
     if (
         world_size not in SUPPORTED_WORLD_SIZES
         or rows not in valid_rows
@@ -6658,6 +6662,7 @@ def _run_chip_b1_vmem_core(
     parallel_rs: bool | None = None,
     bug_c_oneshot: bool | None = None,
     pre_exp_fp8_act_scale: float | None = None,
+    pre_exp_fp4_act_scale: float = 0.0,
     tp2_wo_fp8_a2a: bool = False,
     tp2_wo_fp8_act_mult: float = _TP2_WO_FP8_A2A_ACT_MULT,
     interpret_mode: bool = False,
@@ -6686,10 +6691,47 @@ def _run_chip_b1_vmem_core(
     pre_pair_cols = w_pre_pair_hbm.shape[1]
     h_pre = 2 * pre_pair_cols
     half_tiles = pre_pair_cols // 128
-    is_packed_fp8_3d = out_expert_3d_ref is not None and out_expert_3d_ref.dtype == jnp.int32
-    if out_expert_3d_ref is not None and not is_packed_fp8_3d and (half_tiles % 16 != 0 or pre_pair_cols % 128 != 0):
+    fp4_act_scale = 0.0 if pre_exp_fp4_act_scale is None else float(pre_exp_fp4_act_scale)
+    if fp4_act_scale < 0.0 or fp4_act_scale > 6.0:
+        raise ValueError(
+            f"pre_exp_fp4_act_scale must be in [0, 6.0], got {fp4_act_scale}"
+        )
+    if fp4_act_scale > 0.0 and pre_exp_fp8_act_scale is not None:
+        raise ValueError(
+            "Cannot specify both pre_exp_fp8_act_scale and pre_exp_fp4_act_scale > 0"
+        )
+    if fp4_act_scale > 0.0 and (
+        out_expert_3d_ref is None or out_expert_3d_ref.dtype != jnp.int32
+    ):
+        raise ValueError(
+            "pre_exp_fp4_act_scale > 0 requires int32 out_expert_3d_ref"
+        )
+    is_packed_fp4_3d = (
+        out_expert_3d_ref is not None
+        and out_expert_3d_ref.dtype == jnp.int32
+        and fp4_act_scale > 0.0
+    )
+    is_packed_fp8_3d = (
+        out_expert_3d_ref is not None
+        and out_expert_3d_ref.dtype == jnp.int32
+        and fp4_act_scale == 0.0
+    )
+    is_packed_3d = is_packed_fp8_3d or is_packed_fp4_3d
+    if out_expert_3d_ref is not None and not is_packed_3d and (half_tiles % 16 != 0 or pre_pair_cols % 128 != 0):
         raise ValueError(
             f"out_expert_3d_ref requires pre_pair_cols multiple of 2048 (16*128), got {pre_pair_cols}"
+        )
+    if is_packed_fp4_3d and (
+        r_pair < 16
+        or r_pair % 16 != 0
+        or pre_pair_cols % 1024 != 0
+        or pre_pair_cols > half
+        or out_expert_3d_ref.shape != (rows, h_pre // 1024, 128)
+    ):
+        raise ValueError(
+            "Packed int32 FP4 out_expert_3d_ref requires r_pair>=16 (%16==0), "
+            f"pre_pair_cols%1024==0 (<=half), and shape (B, H_PRE//1024, 128), got r_pair={r_pair}, "
+            f"pre_pair_cols={pre_pair_cols}, out_shape={out_expert_3d_ref.shape}, act_scale={fp4_act_scale}"
         )
     if is_packed_fp8_3d and (
         r_pair < 16
@@ -6705,9 +6747,13 @@ def _run_chip_b1_vmem_core(
             f"pre_pair_cols={pre_pair_cols}, act_scale={pre_exp_fp8_act_scale}"
         )
     exp_dtype = (
-        jnp.float8_e4m3fn
-        if is_packed_fp8_3d
-        else (out_expert_3d_ref.dtype if out_expert_3d_ref is not None else out_expert_in_ref.dtype)
+        jnp.float4_e2m1fn
+        if is_packed_fp4_3d
+        else (
+            jnp.float8_e4m3fn
+            if is_packed_fp8_3d
+            else (out_expert_3d_ref.dtype if out_expert_3d_ref is not None else out_expert_in_ref.dtype)
+        )
     )
     n_exp = w_router_hbm.shape[1]
     n_chips = world_size // 2
@@ -7747,13 +7793,15 @@ def _run_chip_b1_vmem_core(
         # own half (`-50%` VPU), and launch half-col `ag_exp` ICI overlapped under `W_router`!
         rs_g = pl.ds(chip_r0, r_pair)
         ag_exp_dst = out_expert_3d_ref if out_expert_3d_ref is not None else out_expert_in_ref
-        if is_packed_fp8_3d:
-            # Lever 1 packed (B, H_PRE//512, 128) int32 FP8 half-token XOR=1 ag_exp (-50% ICI, -1.0 MiB VMEM).
+        if is_packed_3d:
+            # Lever 1 packed (B, H_PRE//512, 128) FP8 or (B, H_PRE//1024, 128) e2m1 int32 half-token XOR=1 ag_exp.
             half_r = r_pair // 2
-            half_bf16_tiles = half_tiles // 2
+            half_bf16_tiles = (half_tiles // 4) if is_packed_fp4_3d else (half_tiles // 2)
             half_bf16_cols = half_bf16_tiles * 128
-            inv_exp_mult = jnp.float32(1.0 / float(pre_exp_fp8_act_scale))
-            # Stage bit-packed fp8 via bf16 slices on my_pair_bf16 / recv_pair_bf16 (avoids Ref.bitcast in Interpret
+            inv_exp_mult = jnp.float32(
+                fp4_act_scale if is_packed_fp4_3d else (1.0 / float(pre_exp_fp8_act_scale))
+            )
+            # Stage bit-packed fp8/fp4 via bf16 slices on my_pair_bf16 / recv_pair_bf16 (avoids Ref.bitcast in Interpret
             # and preserves ffn_pair_buf for r_lhs when not run_early_router).
             keep_bf = my_pair_bf16.at[pl.ds(0, half_r), pl.ds(0, half_bf16_cols)]
             send_bf = my_pair_bf16.at[
@@ -7764,10 +7812,21 @@ def _run_chip_b1_vmem_core(
             is_even_side = side == jnp.int32(0)
 
             def _to_packed_bf16(vals_f32_3d, n_r: int):
+                if is_packed_fp4_3d:
+                    q4 = jnp.clip(
+                        vals_f32_3d, jnp.float32(-6.0), jnp.float32(6.0)
+                    ).astype(jnp.float4_e2m1fn)
+                    return pltpu.bitcast(q4, jnp.bfloat16).reshape(n_r, half_bf16_cols)
                 q8 = jnp.clip(
                     vals_f32_3d, jnp.float32(-448.0), jnp.float32(448.0)
                 ).astype(jnp.float8_e4m3fn)
                 return pltpu.bitcast(q8, jnp.bfloat16).reshape(n_r, half_bf16_cols)
+
+            def _scale_pre_exp_chunk(x_own, inv, c_own):
+                if is_packed_fp4_3d and not pre_exp_scale_input:
+                    return x_own * inv
+                g_own = pre_exp_gain_ref[0:1, c_own]
+                return (x_own * g_own) * inv if pre_exp_scale_input else (x_own * inv) * g_own
 
             if r_pair <= 64 and r_pair != 48:
                 p_blk = min(pre_pair_cols, 1024 if r_pair <= 16 else 512)
@@ -7801,8 +7860,7 @@ def _run_chip_b1_vmem_core(
                     c_l = pl.ds(c0, p_blk)
                     c_own = pl.ds(pl.multiple_of(own_pre_c0 + c0, 128), p_blk)
                     x_own = pre_f_chunks[idx_p] if r_pair in (8, 16) else pre_my_half[:, c_l].astype(jnp.float32)
-                    g_own = pre_exp_gain_ref[0:1, c_own]
-                    y_chunks_3d.append((x_own * g_own) * inv if pre_exp_scale_input else (x_own * inv) * g_own)
+                    y_chunks_3d.append(_scale_pre_exp_chunk(x_own, inv, c_own))
                 y_all_3d = jnp.concatenate(y_chunks_3d, axis=1).reshape(r_pair, half_tiles, 128)
                 top_bf = _to_packed_bf16(y_all_3d[:half_r, :, :], half_r)
                 bot_bf = _to_packed_bf16(y_all_3d[half_r:, :, :], half_r)
@@ -7853,8 +7911,7 @@ def _run_chip_b1_vmem_core(
                         c_l = pl.ds(c0, c_blk_pre)
                         c_own = pl.ds(pl.multiple_of(own_pre_c0 + c0, 128), c_blk_pre)
                         x_own = pre_my_half[rs_l, c_l].astype(jnp.float32)
-                        g_own = pre_exp_gain_ref[0:1, c_own]
-                        y_chunks_3d.append((x_own * g_own) * inv if pre_exp_scale_input else (x_own * inv) * g_own)
+                        y_chunks_3d.append(_scale_pre_exp_chunk(x_own, inv, c_own))
                     packed = _to_packed_bf16(
                         jnp.concatenate(y_chunks_3d, axis=1).reshape(bm_pre, half_tiles, 128), bm_pre
                     )
@@ -7900,12 +7957,7 @@ def _run_chip_b1_vmem_core(
                                 c_l = pl.ds(c0, c_blk_pre)
                                 c_own = pl.ds(pl.multiple_of(own_pre_c0 + c0, 128), c_blk_pre)
                                 x_own = pre_my_half[rs_l, c_l].astype(jnp.float32)
-                                g_own = pre_exp_gain_ref[0:1, c_own]
-                                y_chunks_3d.append(
-                                    (x_own * g_own) * inv
-                                    if pre_exp_scale_input
-                                    else (x_own * inv) * g_own
-                                )
+                                y_chunks_3d.append(_scale_pre_exp_chunk(x_own, inv, c_own))
                             packed = _to_packed_bf16(
                                 jnp.concatenate(y_chunks_3d, axis=1).reshape(cur_bm, half_tiles, 128),
                                 cur_bm,
@@ -8127,12 +8179,14 @@ def _attn_to_moe_chip_sharded_bridge_kernel(
     parallel_rs: bool | None = None,
     bug_c_oneshot: bool | None = None,
     pre_exp_fp8_act_scale: float | None = None,
+    pre_exp_fp4_act_scale: float = 0.0,
     tp2_wo_fp8_a2a: bool = False,
     interpret_mode: bool = False,
     compact_imem: bool = False,
 ) -> None:
     """Wave-9 Chip-Sharded Bridge 1b (`TP=8` & `TP=16`): 0 `op_pair`/`op_rpair`, 0 concat, 0 `scf.for`!"""
-    if pre_exp_fp8_act_scale is not None:
+    fp4_act_scale = 0.0 if pre_exp_fp4_act_scale is None else float(pre_exp_fp4_act_scale)
+    if pre_exp_fp8_act_scale is not None or fp4_act_scale > 0.0:
         core_args = (*args[:13], None, *args[14:])
         out_expert_3d_ref = args[13]
     else:
@@ -8151,6 +8205,7 @@ def _attn_to_moe_chip_sharded_bridge_kernel(
         parallel_rs=parallel_rs,
         bug_c_oneshot=bug_c_oneshot,
         pre_exp_fp8_act_scale=pre_exp_fp8_act_scale,
+        pre_exp_fp4_act_scale=fp4_act_scale,
         tp2_wo_fp8_a2a=tp2_wo_fp8_a2a,
         interpret_mode=interpret_mode,
         compact_imem=compact_imem,
@@ -8180,6 +8235,7 @@ def attn_to_moe_chip_sharded_bridge_jax(
     parallel_rs: bool | None = None,
     bug_c_oneshot: bool | None = None,
     pre_exp_fp8_act_scale: float | None = None,
+    pre_exp_fp4_act_scale: float = 0.0,
     tp2_wo_fp8_a2a: bool = False,
     compact_imem: bool = False,
     collective_id: int = _W8_CID_BASE + 8,
@@ -8200,7 +8256,7 @@ def attn_to_moe_chip_sharded_bridge_jax(
     _, pre_pair_cols = w_pre_pair_w8k.shape
     h_pre = 2 * pre_pair_cols
     _, n_exp = w_router_km.shape
-    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384, 512)
+    valid_rows = (32, 64, 128, 256, 384, 512) if world_size == 8 else (64, 128, 256, 384, 512)
     if (
         rows not in valid_rows
         or rows != n_chips * r_pair
@@ -8232,6 +8288,26 @@ def attn_to_moe_chip_sharded_bridge_jax(
                 f"stream={stream_chip.shape}, gated={gated_attn.shape}, wo={wo_w8k.shape}, "
                 f"fp8_a2a={tp2_wo_fp8_a2a}"
             )
+    fp4_act_scale = 0.0 if pre_exp_fp4_act_scale is None else float(pre_exp_fp4_act_scale)
+    if fp4_act_scale < 0.0 or fp4_act_scale > 6.0:
+        raise ValueError(
+            f"pre_exp_fp4_act_scale must be in [0, 6.0], got {fp4_act_scale}"
+        )
+    if fp4_act_scale > 0.0 and pre_exp_fp8_act_scale is not None:
+        raise ValueError(
+            "Cannot specify both pre_exp_fp8_act_scale and pre_exp_fp4_act_scale > 0"
+        )
+    if fp4_act_scale > 0.0 and (
+        r_pair < 16
+        or r_pair % 16 != 0
+        or pre_pair_cols % 1024 != 0
+        or pre_pair_cols > half
+    ):
+        raise ValueError(
+            "Packed int32 FP4 Bridge 1b requires r_pair>=16 (%16==0), "
+            f"pre_pair_cols%1024==0 (<=half), and pre_exp_fp4_act_scale>0, got r_pair={r_pair}, "
+            f"pre_pair_cols={pre_pair_cols}, act_scale={fp4_act_scale}"
+        )
     if pre_exp_fp8_act_scale is not None and (
         r_pair < 16
         or r_pair % 16 != 0
@@ -8249,11 +8325,12 @@ def attn_to_moe_chip_sharded_bridge_jax(
     use_xy = world_size == 8 and r_pair >= 16
     vmem, hbm, sem = pltpu.VMEM, pltpu.HBM, pltpu.SemaphoreType.DMA
     v_sp, h_sp = pl.BlockSpec(memory_space=vmem), pl.BlockSpec(memory_space=hbm)
-    exp_out_struct = (
-        jax.ShapeDtypeStruct((rows, h_pre // 512, 128), jnp.int32)
-        if pre_exp_fp8_act_scale is not None
-        else jax.ShapeDtypeStruct((rows, h_pre), jnp.bfloat16)
-    )
+    if fp4_act_scale > 0.0:
+        exp_out_struct = jax.ShapeDtypeStruct((rows, h_pre // 1024, 128), jnp.int32)
+    elif pre_exp_fp8_act_scale is not None:
+        exp_out_struct = jax.ShapeDtypeStruct((rows, h_pre // 512, 128), jnp.int32)
+    else:
+        exp_out_struct = jax.ShapeDtypeStruct((rows, h_pre), jnp.bfloat16)
 
     return _pallas_call_maybe_interpret(
         functools.partial(
@@ -8270,6 +8347,7 @@ def attn_to_moe_chip_sharded_bridge_jax(
             pre_exp_fp8_act_scale=(
                 None if pre_exp_fp8_act_scale is None else float(pre_exp_fp8_act_scale)
             ),
+            pre_exp_fp4_act_scale=fp4_act_scale,
             tp2_wo_fp8_a2a=bool(tp2_wo_fp8_a2a),
             interpret_mode=bool(interpret),
             compact_imem=bool(compact_imem),
@@ -8342,7 +8420,11 @@ def attn_to_moe_chip_sharded_bridge_jax(
             sem((n_chips - 1,)),
         ],
         compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=(60 if rows > 256 else 58) * 1024**2,
+            vmem_limit_bytes=(
+                63
+                if (world_size == 8 and rows >= 512 and not is_r16)
+                else (60 if rows > 256 else 58)
+            ) * 1024**2,
             collective_id=collective_id,
             disable_bounds_checks=True,
         ),
@@ -9796,7 +9878,7 @@ def moe_to_attn_chip_sharded_bridge_jax(
     _, post_cols = w_post_w8k.shape
     is_tp2_wpost = 2 * post_cols == hidden
     expected_in_r = rows // world_size if sharded_moe_in else rows
-    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384, 512)
+    valid_rows = (32, 64, 128, 256, 384, 512) if world_size == 8 else (64, 128, 256, 384, 512)
     if (
         rows not in valid_rows
         or r_pair < 8
@@ -10093,7 +10175,7 @@ def moe_post_chip_sharded_final_norm_jax(
     _, post_cols = w_post_w8k.shape
     is_tp2_wpost = 2 * post_cols == hidden
     expected_in_r = rows // world_size if sharded_moe_in else rows
-    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384, 512)
+    valid_rows = (32, 64, 128, 256, 384, 512) if world_size == 8 else (64, 128, 256, 384, 512)
     if (
         rows not in valid_rows
         or r_pair < 8
@@ -10207,7 +10289,7 @@ def ag_chip_sharded_capture_jax(
     r_pair, tot_cols = local_cap_bf16.shape
     n_chips = world_size // 2
     rows = n_chips * r_pair
-    valid_rows = (32, 64, 128, 256, 384) if world_size == 8 else (64, 128, 256, 384, 512)
+    valid_rows = (32, 64, 128, 256, 384, 512) if world_size == 8 else (64, 128, 256, 384, 512)
     half_cols = tot_cols // 2
     ag_w = min(half_cols, 1024 if r_pair <= 16 else 512) if tot_cols >= 256 else 0
     if (
