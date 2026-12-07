@@ -4361,13 +4361,13 @@ def resolve_step_c_rpa_plan(
         )
         use_bd4_sh64_fp8_sub0 = (
             bool(cfg_rpa.shared_fp8_qkpv)
+            and sh_grp <= 64
             and (eff_b < 256 or k2_fused)
             and not (raw_toks & {"shsub1k", "shsub2k", "shsub512"})
         )
         use_bd4_sh64_fp8_sub2k = (
             bool(cfg_rpa.shared_fp8_qkpv)
-            and eff_b >= 256
-            and (not k2_fused)
+            and (sh_grp > 64 or (eff_b >= 256 and (not k2_fused)))
             and not (raw_toks & {"shsub1k", "shsub512", "noshsub"})
         )
         eff_sub = (
@@ -4734,7 +4734,7 @@ def resolve_step_c_rpa_plan(
             target_g = 1 if ("nod2grp" in raw_toks) else 4
             target_s = (
                 4
-                if (eff_b == 16 and not (raw_toks & {"shared", "shared8", "shared16", "shared32", "shared64"}))
+                if (eff_b == 16 and not (raw_toks & {"shared", "shared8", "shared16", "shared32", "shared64", "shared128", "shared256"}))
                 else 3
             )
         elif eff_b == 8:
