@@ -132,6 +132,7 @@ class SparseDecodeConfig:
     gmm2_stat_fp8_scale: float = 0.0  # Wave-9.61: opt-in 0-VMEM static-FP8 GMM2 S_g2 (0 = off)
     rs_stat_fp8_scale: float = 0.0  # Wave-AG-3: opt-in static-FP8 MoE Phase-2 RS wire S_rs (0 = off)
     min_expert_rows: int = 1  # Wave-86: opt-in whole-expert cold-burst skip at B >= 256 (1 = off)
+    min_expert_score: float = 0.0  # Wave-87: opt-in min router weight guard for min_expert_rows (0 = off)
     debug_stop_after: str = ""  # "", "route", "plan", "pack", "experts", "rs"
 
 
@@ -372,6 +373,16 @@ def _read_min_expert_rows() -> int:
     return val if (val >= 2 or val <= -2) else 1
 
 
+def _read_min_expert_score() -> float:
+    """Read opt-in normalized router weight guard for ``min_expert_rows`` (0.0=off)."""
+    import math
+    from sglang_tpu.envs import envs
+
+    ev = getattr(envs, "SGLANG_TPU_MUSE_DECODE_MIN_EXPERT_SCORE", None)
+    val = float(ev.get()) if ev is not None else 0.0
+    return val if (math.isfinite(val) and val > 0.0) else 0.0
+
+
 def _read_sparse_env_overrides() -> (
     tuple[bool, bool, int, int, str, bool, bool, bool, float, int, float, int, int, str]
 ):
@@ -540,7 +551,7 @@ def default_sparse_decode_config(
         default=(
             scale_block >= 256
             and batch_size >= 32
-            and ((fast_b64 != 4) or (batch_size >= 128 and (batch_size // ep) <= 16))
+            and ((fast_b64 != 4) or (batch_size >= 128))
         )
     )
     use_verify_lhs_fp8, use_verify_tm128 = _read_verify_w4a8_knobs()
@@ -782,6 +793,12 @@ def default_sparse_decode_config(
         if raw_min_m < 0
         else raw_min_m
     )
+    mexp_val = _read_min_expert_rows() if batch_size >= 256 else 1
+    mexp_sc_val = (
+        _read_min_expert_score()
+        if (batch_size >= 256 and abs(mexp_val) >= 2)
+        else 0.0
+    )
     return SparseDecodeConfig(
         row_mode="sparse",
         # Use stream3 (1 contiguous 8 MiB W2 DMA, 3 DMAs/expert vs 4) at B >= 128 too:
@@ -800,7 +817,8 @@ def default_sparse_decode_config(
         lhs_fp8_mode=lhs_fp8_mode_eff,
         gmm2_stat_fp8_scale=gmm2_stat_sc if w4a8_eligible else 0.0,
         rs_stat_fp8_scale=_read_rs_stat_fp8_scale(),
-        min_expert_rows=_read_min_expert_rows() if batch_size >= 256 else 1,
+        min_expert_rows=mexp_val,
+        min_expert_score=mexp_sc_val,
         rs_wire_bf16=True,
         pair_rs=use_pair_rs,
         bridge_ag=(ep == 8) or use_ep16_bridge_ag,
@@ -2539,6 +2557,37 @@ def plan_and_prime_muse_sparse_from_vmem(
     gain_f32_buf[...] = norm_ref[...].reshape(1, _H).astype(jnp.float32) + 1.0
 
     # 2. In-kernel tie-exact routing.
+    from sglang_tpu.moe.pallas.fused_rs_muse.fused_decode_routing import (
+        _bridge1_prerouted_active,
+    )
+
+    raw_mexp = int(getattr(cfg, "min_expert_rows", 1))
+    rfast_eligible = (
+        bool(getattr(cfg, "route_fast", False))
+        and (not _bridge1_prerouted_active())
+        and (batch_size >= 8)
+        and ((batch_size <= 64 and batch_size % 8 == 0) or (batch_size % 64 == 0))
+    )
+    eff_min_exp_sc = (
+        float(getattr(cfg, "min_expert_score", 0.0))
+        if (
+            (not is_dense)
+            and (zero_and_pack or has_replicas)
+            and (abs(raw_mexp) >= 2)
+            and rfast_eligible
+        )
+        else 0.0
+    )
+    if (zero_and_pack or has_replicas) and (raw_mexp >= 2):
+        eff_min_exp_rows: int | jax.Array = raw_mexp
+    elif (zero_and_pack or has_replicas) and (raw_mexp <= -2) and (free_params_ref is not None):
+        eff_min_exp_rows = jnp.where(
+            free_params_ref[0] > jnp.float32(0.0),
+            jnp.int32(-raw_mexp),
+            jnp.int32(1),
+        )
+    else:
+        eff_min_exp_rows = 1
     if is_dense:
         route_dense_and_counts_in_kernel(
             logits_ref,
@@ -2604,6 +2653,7 @@ def plan_and_prime_muse_sparse_from_vmem(
             tile_snap_max_drop=cfg.tile_snap_max_drop,
             tile_snap_strag_ratio=cfg.tile_snap_strag_ratio,
             valid_tokens=valid_tokens,
+            min_expert_score=eff_min_exp_sc,
         )
         counts_smem = r_scratch.counts_smem
 
@@ -2613,17 +2663,6 @@ def plan_and_prime_muse_sparse_from_vmem(
         return None
 
     # 3. Fast SMEM execution plan (home + optional §4.5b replicas).
-    raw_mexp = int(getattr(cfg, "min_expert_rows", 1))
-    if (zero_and_pack or has_replicas) and (raw_mexp >= 2):
-        eff_min_exp_rows: int | jax.Array = raw_mexp
-    elif (zero_and_pack or has_replicas) and (raw_mexp <= -2) and (free_params_ref is not None):
-        eff_min_exp_rows = jnp.where(
-            free_params_ref[0] > jnp.float32(0.0),
-            jnp.int32(-raw_mexp),
-            jnp.int32(1),
-        )
-    else:
-        eff_min_exp_rows = 1
     if has_replicas:
         run_replica_planner_smem(
             me,
@@ -2663,6 +2702,7 @@ def plan_and_prime_muse_sparse_from_vmem(
                 spec_slot=spec_slot,
                 fast_plan=getattr(cfg, "fast_plan", False),
                 min_expert_rows=eff_min_exp_rows,
+                min_expert_score=eff_min_exp_sc,
             )
     else:
         if is_dense:
@@ -2684,6 +2724,7 @@ def plan_and_prime_muse_sparse_from_vmem(
                 spec_slot=spec_slot,
                 fast_plan=bool(getattr(cfg, "fast_plan", False)),
                 min_expert_rows=eff_min_exp_rows,
+                min_expert_score=eff_min_exp_sc,
             )
 
     if stop_stage == "plan":
@@ -3674,8 +3715,63 @@ def run_muse_sparse_experts_and_rs_from_vmem(
 
                     lax.fori_loop(1, n32, _blk32_hi, jnp.int32(0))
 
+        eff_direct_2d = bool(
+            cfg.fast_gs
+            and (tile_m >= 16)
+            and (not cfg.loop32_in_tile)
+            and (not use_bd)
+            and (not use_lhs_fp8)
+            and (not can_direct_fp8_gather)
+        )
+
         @jax.named_scope("gather_rows")
-        def _gather_rows_to_3d(base_pos, cur_rows):
+        def _gather_rows_to_3d(base_pos, cur_rows, direct_2d: bool = False):
+            if direct_2d:
+                max_pk = int(r_scratch.packed_tok_ids.shape[0])
+                safe_b = jnp.minimum(base_pos, jnp.int32(max_pk - 1))
+
+                @pl.when(cur_rows <= 8)
+                def _dg_le8():
+                    ts8 = [
+                        jnp.clip(
+                            r_scratch.packed_tok_ids[
+                                jnp.where(jnp.int32(s) < cur_rows, base_pos + s, safe_b)
+                            ],
+                            jnp.int32(0),
+                            jnp.int32(batch_size - 1),
+                        )
+                        for s in range(8)
+                    ]
+                    x8 = jnp.concatenate([_read_x3d_row(t) for t in ts8], axis=0)
+                    lhs_2d_buf[pl.ds(0, 8), pl.ds(0, 2048)] = x8[:, 0:16, :].reshape(8, 2048)
+                    lhs_2d_buf[pl.ds(0, 8), pl.ds(2048, 2048)] = x8[:, 16:32, :].reshape(8, 2048)
+
+                if batch_size > 8:
+
+                    @pl.when(cur_rows > 8)
+                    def _dg_gt8():
+                        n16 = (cur_rows + 15) >> 4
+
+                        def _dg_16(q, _):
+                            i0 = pl.multiple_of(q << 4, 16)
+                            ts16 = [
+                                jnp.clip(
+                                    r_scratch.packed_tok_ids[
+                                        jnp.where((i0 + s) < cur_rows, base_pos + i0 + s, safe_b)
+                                    ],
+                                    jnp.int32(0),
+                                    jnp.int32(batch_size - 1),
+                                )
+                                for s in range(16)
+                            ]
+                            x16 = jnp.concatenate([_read_x3d_row(t) for t in ts16], axis=0)
+                            lhs_2d_buf[pl.ds(i0, 16), pl.ds(0, 2048)] = x16[:, 0:16, :].reshape(16, 2048)
+                            lhs_2d_buf[pl.ds(i0, 16), pl.ds(2048, 2048)] = x16[:, 16:32, :].reshape(16, 2048)
+                            return _
+
+                        lax.fori_loop(0, n16, _dg_16, jnp.int32(0))
+
+                return
 
             if cfg.fast_gs:
                 max_pk = int(r_scratch.packed_tok_ids.shape[0])
@@ -4464,7 +4560,9 @@ def run_muse_sparse_experts_and_rs_from_vmem(
             else:
                 if can_direct_fp8_gather:
                     _gather_rows_to_3d(base_pos, cur_rows)
-                _copy_io_3d_to_lhs_2d_at(0, m_rows)
+                    _copy_io_3d_to_lhs_2d_at(0, m_rows)
+                elif not eff_direct_2d:
+                    _copy_io_3d_to_lhs_2d_at(0, m_rows)
             sq_sum = jnp.zeros((m_rows, 1), dtype=jnp.float32)
             eff_eps_std = jnp.float32(1e-8)
 
@@ -4882,7 +4980,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                     is_last_tile = tile_idx == (n_row_tiles - 1)
 
                 if not can_direct_fp8_gather:
-                    _gather_rows_to_3d(base_pos, cur_rows)
+                    _gather_rows_to_3d(base_pos, cur_rows, direct_2d=eff_direct_2d)
 
                 bd_args = (
                     k,
@@ -5027,7 +5125,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
             else:
                 hop_even = (3, 1, 2)
                 hop_odd = (3, 2, 1)
-            p1_slots = list(range(1, num_chips_rs)) + [0]
+            p1_slots = [0] + list(range(1, num_chips_rs))
             chip_slots = list(range(1, num_chips_rs))
 
             def _chip_for_p1(slot: int):
@@ -5051,7 +5149,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 return jnp.bitwise_xor(chip_rs, s_p2)
         else:
             p1_slots = (
-                list(range(1, num_chips_rs)) + [0]
+                [0] + list(range(1, num_chips_rs))
                 if use_stagger_rs
                 else range(num_chips_rs)
             )
@@ -5152,23 +5250,33 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                     _prep()
                     _op.start()
 
+        red_rc = min(rows_per_rank, 4)
         if use_stagger_rs:
             pltpu.make_async_copy(
                 rs_pair_recv.at[0], rs_pair_recv.at[0], rs_pair_rsem.at[0]
             ).wait()
+
+            def _preadd_pair0(ci, _):
+                r0 = ci * red_rc
+                r_me = me * rows_per_rank + r0
+                accum_3d[pl.ds(r_me, red_rc), :, :] = (
+                    accum_3d[pl.ds(r_me, red_rc), :, :]
+                    + rs_pair_recv[0, pl.ds(r0, red_rc), :, :].astype(jnp.float32)
+                )
+                return _
+
+            lax.fori_loop(0, rows_per_rank // red_rc, _preadd_pair0, jnp.int32(0))
+
         pltpu.make_async_copy(
             rs_chip_recv.at[pl.ds(0, num_chips_rs - 1)],
             rs_chip_recv.at[pl.ds(0, num_chips_rs - 1)],
             rs_chip_rsem,
         ).wait()
 
-        red_rc = min(rows_per_rank, 4)
-
         def _reduce_owner_paired(ci, _):
             r0 = ci * red_rc
             acc = accum_3d[pl.ds(me * rows_per_rank + r0, red_rc), :, :]
             if use_stagger_rs:
-                acc = acc + rs_pair_recv[0, pl.ds(r0, red_rc), :, :].astype(jnp.float32)
                 chip_mask = jnp.int32(num_chips_rs - 1)
                 if rs_chip_fp8_sc > 0.0:
                     chip_acc = jnp.zeros_like(acc)
@@ -6479,6 +6587,7 @@ def fused_decode_sparse_from_logits(
         f"{f'_sg2_{int(round(config.gmm2_stat_fp8_scale * 100))}' if config.gmm2_stat_fp8_scale > 0.0 else ''}"
         f"{f'_rsf_{int(round(config.rs_stat_fp8_scale * 100))}' if config.rs_stat_fp8_scale > 0.0 else ''}"
         f"{f'_mxrn{-config.min_expert_rows}' if config.min_expert_rows <= -2 else (f'_mxr{config.min_expert_rows}' if config.min_expert_rows >= 2 else '')}"
+        f"{f'_mxs_{int(round(config.min_expert_score * 100))}' if (config.min_expert_score > 0.0 and abs(config.min_expert_rows) >= 2) else ''}"
         f"{f'_lmm{config.lhs_fp8_min_m}' if (config.lhs_fp8 and config.lhs_fp8_min_m > 0) else ''}"
         f"{'_dfp' if has_free_params_arg else ''}"
     )

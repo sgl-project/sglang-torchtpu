@@ -576,6 +576,10 @@ class TpuEnvs:
     # <= -2 skips experts with cnt < abs(min_expert_rows) only on layers where free_params[0] > 0;
     # 1 (or 0, -1) = off / 0-ULP.
     SGLANG_TPU_MUSE_DECODE_MIN_EXPERT_ROWS = EnvInt(1)
+    # Opt-in score guard for MIN_EXPERT_ROWS at B >= 256: keeps rare cnt < |min_expert_rows|
+    # bursts whenever at least one kept token in that burst has normalized router weight >= tau
+    # (0.0 = off / unconditional cnt skip).
+    SGLANG_TPU_MUSE_DECODE_MIN_EXPERT_SCORE = EnvFloat(0.0)
     # Muse Wave-8 HBM-wall breaker: batch-coupled "free-an-expert" tail pruning ("rows[:max_w[:min_slot]]",
     # e.g. "2:0.06:5" drops trailing hits only when doing so frees all rows of that expert; "" = off).
     SGLANG_TPU_MUSE_DECODE_FREE_EXPERT_ROWS = EnvStr("")

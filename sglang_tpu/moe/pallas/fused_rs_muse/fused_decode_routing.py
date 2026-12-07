@@ -977,6 +977,7 @@ def _route_vertical_lane_parallel(
     tile_snap_max_drop: int = 0,
     tile_snap_strag_ratio: float = 0.0,
     valid_tokens: jax.Array | int | None = None,
+    min_expert_score: float = 0.0,
 ) -> None:
     """Zero-cross-lane-butterfly, 0.0-ULP bit-exact VPU router for E == 256.
 
@@ -1023,6 +1024,13 @@ def _route_vertical_lane_parallel(
         jnp.broadcast_to(jnp.where(eid >= 0, eid, jnp.int32(-1)), (1, 128))
         for eid in holder_cand_eids
     )
+    eff_exp_sc = (
+        float(min_expert_score)
+        if (e_per_owner + len(holder_cand_eids) <= 64)
+        else 0.0
+    )
+    use_sc_hi = eff_exp_sc > 0.0
+    iota_64 = lax.broadcasted_iota(jnp.int32, (64, 128), 0) if use_sc_hi else None
 
     def _load_256x128(t0: int, chunk_rows: int, add_bias: bool) -> tuple[jax.Array, jax.Array]:
         pad_v = neg_inf if add_bias else jnp.float32(0.0)
@@ -1302,6 +1310,13 @@ def _route_vertical_lane_parallel(
         pack_ids_T = jnp.zeros((16, 128), dtype=jnp.int32)
         w_loc_raw_T = jnp.zeros((16, 128), dtype=jnp.float32)
         loc_cnt_T = jnp.zeros((1, 128), dtype=jnp.int32)
+        hi_64 = jnp.zeros((64, 128), dtype=jnp.int32) if use_sc_hi else None
+        inv_ws = (route_scale / (w_sum_T + route_eps)) if use_sc_hi else None
+        valid_c_hi = (
+            (lax.broadcasted_iota(jnp.int32, (1, 128), 1) < chunk_rows)
+            if (use_sc_hi and chunk_rows < 128)
+            else None
+        )
 
         for b_T, w_T, k_T in zip(slot_bests, slot_ws, keep_flags):
             cand_T = jnp.where(
@@ -1314,6 +1329,11 @@ def _route_vertical_lane_parallel(
                     b_T == rv, jnp.int32(e_per_owner + r_slot), cand_T
                 )
             is_cand_T = k_T & (cand_T >= 0)
+            if hi_64 is not None:
+                is_hi = is_cand_T & ((w_T * inv_ws) >= jnp.float32(eff_exp_sc))
+                if valid_c_hi is not None:
+                    is_hi = is_hi & valid_c_hi
+                hi_64 = jnp.where(is_hi & (iota_64 == cand_T), jnp.int32(1), hi_64)
             id_row = jnp.int32(1) + loc_cnt_T
             pack_ids_T = jnp.where(is_cand_T & (row16 == id_row), cand_T, pack_ids_T)
             w_loc_raw_T = jnp.where(
@@ -1332,6 +1352,7 @@ def _route_vertical_lane_parallel(
         scratch.route_pack_vmem[pl.ds(t0, chunk_rows), :] = jnp.transpose(full_pack_T)[
             :chunk_rows, :
         ]
+        return hi_64
 
     def _compute_free_masks(tot_all, drp_all, drp_tail_all=None, drp_snap_all=None):
         bmask, tmask = _compute_load_aware_free_masks(
@@ -1409,7 +1430,7 @@ def _route_vertical_lane_parallel(
             )
         else:
             counts_acc = tot_all
-        _pack_vertical_chunk(0, batch_size, s_bests, s_ws, k_flags)
+        hi_64_all = _pack_vertical_chunk(0, batch_size, s_bests, s_ws, k_flags)
     else:
         chunks = [
             (t0, min(128, batch_size - t0)) for t0 in range(0, batch_size, 128)
@@ -1528,17 +1549,19 @@ def _route_vertical_lane_parallel(
                 res_ds if use_tile_snap else None,
             )
 
-            def _pass2_loop(ci, _):
+            def _pass2_loop(ci, hi_acc):
                 t0 = pl.multiple_of(ci * 128, 128)
                 s_bests, s_ws, k_flags, d_flags, dt_flags, ds_flags = _load_chunk_from_vmem(t0)
                 _apply_fmask_to_chunk(
                     s_bests, k_flags, d_flags, fm_lo, fm_hi, dt_flags, tm_lo, ds_flags, sm_lo
                 )
-                _pack_vertical_chunk(t0, 128, s_bests, s_ws, k_flags)
-                return _
+                hi_c = _pack_vertical_chunk(t0, 128, s_bests, s_ws, k_flags)
+                return (hi_acc | hi_c) if use_sc_hi else hi_acc
 
-            lax.fori_loop(0, n_chunks, _pass2_loop, jnp.int32(0))
+            init_hi = jnp.zeros((64, 128), dtype=jnp.int32) if use_sc_hi else jnp.int32(0)
+            hi_64_all = lax.fori_loop(0, n_chunks, _pass2_loop, init_hi)
         else:
+            hi_64_all = jnp.zeros((64, 128), dtype=jnp.int32) if use_sc_hi else None
             for t0, c_rows in chunks:
                 (
                     s_bests,
@@ -1562,7 +1585,9 @@ def _route_vertical_lane_parallel(
                     if can_cache_vmem:
                         _stash_chunk_to_vmem(t0, s_bests, s_ws, k_flags, d_flags, dt_flags, ds_flags)
                 else:
-                    _pack_vertical_chunk(t0, c_rows, s_bests, s_ws, k_flags)
+                    hi_c = _pack_vertical_chunk(t0, c_rows, s_bests, s_ws, k_flags)
+                    if use_sc_hi:
+                        hi_64_all = hi_64_all | hi_c
             if has_free:
                 counts_acc, fm_lo, fm_hi, tm_lo, sm_lo = _compute_free_masks(
                     tot_all, drp_all, drp_tail_all, drp_snap_all
@@ -1577,7 +1602,9 @@ def _route_vertical_lane_parallel(
                     _apply_fmask_to_chunk(
                         s_bests, k_flags, d_flags, fm_lo, fm_hi, dt_flags, tm_lo, ds_flags, sm_lo
                     )
-                    _pack_vertical_chunk(t0, c_rows, s_bests, s_ws, k_flags)
+                    hi_c = _pack_vertical_chunk(t0, c_rows, s_bests, s_ws, k_flags)
+                    if use_sc_hi:
+                        hi_64_all = hi_64_all | hi_c
             else:
                 counts_acc = tot_all
 
@@ -1586,16 +1613,23 @@ def _route_vertical_lane_parallel(
             precompute_imbalance_loads_vpu,
         )
 
-        scratch.counts_vmem[...] = precompute_imbalance_loads_vpu(
+        cnt_8 = precompute_imbalance_loads_vpu(
             counts_acc,
             num_owners=num_experts // e_per_owner,
             cost_mode=replica_cost_mode,
             tile_m=replica_tile_m,
         )
     else:
-        scratch.counts_vmem[...] = jnp.broadcast_to(
-            counts_acc, scratch.counts_vmem.shape
+        cnt_8 = jnp.broadcast_to(counts_acc, scratch.counts_vmem.shape)
+    if use_sc_hi and (hi_64_all is not None):
+        hi_128 = jnp.concatenate([hi_64_all, jnp.zeros((64, 128), dtype=jnp.int32)], axis=0)
+        hi_row_128 = jnp.sum(jnp.transpose(hi_128), axis=0, keepdims=True)
+        hi_row_256 = jnp.concatenate(
+            [hi_row_128, jnp.zeros((1, num_experts - 128), dtype=jnp.int32)], axis=1
         )
+        sub8 = lax.broadcasted_iota(jnp.int32, (8, num_experts), 0)
+        cnt_8 = jnp.where(sub8 == 7, hi_row_256, cnt_8)
+    scratch.counts_vmem[...] = cnt_8
     cp_counts = pltpu.make_async_copy(
         scratch.counts_vmem, scratch.counts_smem, dma_sem
     )
@@ -1642,6 +1676,7 @@ def route_topk_and_counts_in_kernel(
     tile_snap_max_drop: int = 0,
     tile_snap_strag_ratio: float = 0.0,
     valid_tokens: jax.Array | int | None = None,
+    min_expert_score: float = 0.0,
 ) -> None:
     """VPU-filtered top-k routing compacting local-candidate hits per token in VREGs.
 
@@ -1704,6 +1739,7 @@ def route_topk_and_counts_in_kernel(
             tile_snap_max_drop=tile_snap_max_drop,
             tile_snap_strag_ratio=tile_snap_strag_ratio,
             valid_tokens=valid_tokens,
+            min_expert_score=min_expert_score,
         )
         return
     use_tail_cap = free_rank_cap > 0 and free_tail_rows > 0 and free_tail_w > 0.0
@@ -2592,10 +2628,12 @@ def build_default_exec_plan_smem(
     spec_slot: jax.Array | None = None,
     fast_plan: bool = False,
     min_expert_rows: int | jax.Array = 1,
+    min_expert_score: float = 0.0,
 ) -> jax.Array:
     """Build compact active-expert plan in SMEM in ONLY ``e_per_owner`` (32) steps!"""
     del num_experts
     first = my_owner * e_per_owner
+    use_sc_gate = (float(min_expert_score) > 0.0) and (e_per_owner <= 64)
     min_exp_r = (
         max(1, min_expert_rows)
         if isinstance(min_expert_rows, int)
@@ -2607,7 +2645,8 @@ def build_default_exec_plan_smem(
             safe_sp = jnp.where(use_sp, spec_slot, jnp.int32(0))
             g_sp = first + safe_sp
             cnt_sp = scratch.counts_smem[0, g_sp]
-            act_sp = use_sp & (cnt_sp >= min_exp_r)
+            hi_sp = (scratch.counts_smem[7, safe_sp] > 0) if use_sc_gate else jnp.bool_(False)
+            act_sp = use_sp & (cnt_sp > 0) & ((cnt_sp >= min_exp_r) | hi_sp)
             scratch.exec_expert_id[0] = g_sp
             scratch.exec_weight_src[0] = jnp.int32(0)
             scratch.exec_weight_slot[0] = safe_sp
@@ -2625,7 +2664,8 @@ def build_default_exec_plan_smem(
             is_sp = use_sp & (jnp.int32(le) == safe_sp)
             g_e = first + jnp.int32(le)
             cnt = scratch.counts_smem[0, g_e]
-            active = (~is_sp) & (cnt >= min_exp_r)
+            hi_le = (scratch.counts_smem[7, le] > 0) if use_sc_gate else jnp.bool_(False)
+            active = (~is_sp) & (cnt > 0) & ((cnt >= min_exp_r) | hi_le)
             scratch.cand_exec_idx[le] = jnp.where(
                 is_sp,
                 jnp.where(act_sp, jnp.int32(0), jnp.int32(-1)),
@@ -2647,7 +2687,8 @@ def build_default_exec_plan_smem(
         safe_sp = jnp.where(use_sp, spec_slot, jnp.int32(0))
         g_sp = first + safe_sp
         cnt_sp = scratch.counts_smem[0, g_sp]
-        act_sp = use_sp & (cnt_sp >= min_exp_r)
+        hi_sp = (scratch.counts_smem[7, safe_sp] > 0) if use_sc_gate else jnp.bool_(False)
+        act_sp = use_sp & (cnt_sp > 0) & ((cnt_sp >= min_exp_r) | hi_sp)
 
         @pl.when(use_sp)
         def _init_sp_idx():
@@ -2674,7 +2715,8 @@ def build_default_exec_plan_smem(
         is_sp = use_sp & (le == safe_sp)
         g_e = first + le
         cnt = scratch.counts_smem[0, g_e]
-        active = (~is_sp) & (cnt >= min_exp_r)
+        hi_le = (scratch.counts_smem[7, le] > 0) if use_sc_gate else jnp.bool_(False)
+        active = (~is_sp) & (cnt > 0) & ((cnt >= min_exp_r) | hi_le)
         if spec_slot is not None:
 
             @pl.when(~is_sp)
@@ -2716,10 +2758,12 @@ def build_exec_plan_from_masks_smem(
     spec_slot: jax.Array | None = None,
     fast_plan: bool = False,
     min_expert_rows: int | jax.Array = 1,
+    min_expert_score: float = 0.0,
 ) -> jax.Array:
     """Build unified active-expert plan in ONLY ``e_per_owner + R`` (<= 36) steps!"""
     del num_experts
     first = my_owner * e_per_owner
+    use_sc_gate = (float(min_expert_score) > 0.0) and (e_per_owner + num_replicas <= 64)
     min_exp_r = (
         max(1, min_expert_rows)
         if isinstance(min_expert_rows, int)
@@ -2731,7 +2775,8 @@ def build_exec_plan_from_masks_smem(
             safe_sp = jnp.where(use_sp, spec_slot, jnp.int32(0))
             g_sp = first + safe_sp
             cnt_sp = scratch.counts_smem[0, g_sp]
-            keep_sp = use_sp & (cnt_sp >= min_exp_r) & (local_suppress_smem[safe_sp] == 0)
+            hi_sp = (scratch.counts_smem[7, safe_sp] > 0) if use_sc_gate else jnp.bool_(False)
+            keep_sp = use_sp & (cnt_sp > 0) & ((cnt_sp >= min_exp_r) | hi_sp) & (local_suppress_smem[safe_sp] == 0)
             scratch.exec_expert_id[0] = g_sp
             scratch.exec_weight_src[0] = jnp.int32(0)
             scratch.exec_weight_slot[0] = safe_sp
@@ -2749,7 +2794,8 @@ def build_exec_plan_from_masks_smem(
             is_sp = use_sp & (jnp.int32(le) == safe_sp)
             g_e = first + jnp.int32(le)
             cnt = scratch.counts_smem[0, g_e]
-            keep = (~is_sp) & (cnt >= min_exp_r) & (local_suppress_smem[le] == 0)
+            hi_le = (scratch.counts_smem[7, le] > 0) if use_sc_gate else jnp.bool_(False)
+            keep = (~is_sp) & (cnt > 0) & ((cnt >= min_exp_r) | hi_le) & (local_suppress_smem[le] == 0)
             scratch.cand_exec_idx[le] = jnp.where(
                 is_sp,
                 jnp.where(keep_sp, jnp.int32(0), jnp.int32(-1)),
@@ -2767,7 +2813,8 @@ def build_exec_plan_from_masks_smem(
             has_rep = g_e >= 0
             safe_e = jnp.where(has_rep, g_e, jnp.int32(0))
             cnt = jnp.where(has_rep, scratch.counts_smem[0, safe_e], jnp.int32(0))
-            active = has_rep & (cnt >= min_exp_r)
+            hi_r = (scratch.counts_smem[7, e_per_owner + slot] > 0) if use_sc_gate else jnp.bool_(False)
+            active = has_rep & (cnt > 0) & ((cnt >= min_exp_r) | hi_r)
             scratch.cand_exec_idx[e_per_owner + slot] = jnp.where(
                 active, k, jnp.int32(-1)
             )
@@ -2787,7 +2834,8 @@ def build_exec_plan_from_masks_smem(
         safe_sp = jnp.where(use_sp, spec_slot, jnp.int32(0))
         g_sp = first + safe_sp
         cnt_sp = scratch.counts_smem[0, g_sp]
-        keep_sp = use_sp & (cnt_sp >= min_exp_r) & (local_suppress_smem[safe_sp] == 0)
+        hi_sp = (scratch.counts_smem[7, safe_sp] > 0) if use_sc_gate else jnp.bool_(False)
+        keep_sp = use_sp & (cnt_sp > 0) & ((cnt_sp >= min_exp_r) | hi_sp) & (local_suppress_smem[safe_sp] == 0)
 
         @pl.when(use_sp)
         def _init_sp_mask_idx():
@@ -2814,7 +2862,8 @@ def build_exec_plan_from_masks_smem(
         is_sp = use_sp & (le == safe_sp)
         g_e = first + le
         cnt = scratch.counts_smem[0, g_e]
-        keep = (~is_sp) & (cnt >= min_exp_r) & (local_suppress_smem[le] == 0)
+        hi_le = (scratch.counts_smem[7, le] > 0) if use_sc_gate else jnp.bool_(False)
+        keep = (~is_sp) & (cnt > 0) & ((cnt >= min_exp_r) | hi_le) & (local_suppress_smem[le] == 0)
         if spec_slot is not None:
 
             @pl.when(~is_sp)
@@ -2847,7 +2896,8 @@ def build_exec_plan_from_masks_smem(
         has_rep = g_e >= 0
         safe_e = jnp.where(has_rep, g_e, jnp.int32(0))
         cnt = jnp.where(has_rep, scratch.counts_smem[0, safe_e], jnp.int32(0))
-        active = jnp.logical_and(has_rep, cnt >= min_exp_r)
+        hi_r = (scratch.counts_smem[7, e_per_owner + slot] > 0) if use_sc_gate else jnp.bool_(False)
+        active = jnp.logical_and(has_rep, (cnt > 0) & ((cnt >= min_exp_r) | hi_r))
         scratch.cand_exec_idx[e_per_owner + slot] = jnp.where(
             active, k, jnp.int32(-1)
         )
