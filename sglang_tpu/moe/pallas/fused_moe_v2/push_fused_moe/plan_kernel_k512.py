@@ -22,8 +22,7 @@ and v2's shard_* tables) whose fixed cost per op dominates; here they are
 one kernel over [ep, 128]-lane tiles (one sublane row per destination or
 source, local experts on lanes). Same integers as the XLA tables.
 
-The plan kernel layer_k512.py uses; the K32Z build keeps
-plan_kernel.py."""
+The plan kernel layer_k512.py uses, for every weight format."""
 
 import functools
 import logging
@@ -628,7 +627,7 @@ def build_exchange_rows_tables(
     single_barrier=False,
     scatter_rows=False,
 ):
-    """tc_exchange.build_tc_exchange_all_gather_rows' kernel that also builds
+    """tc_exchange_k512.build_tc_exchange_all_gather_rows' kernel that also builds
     build_push_tables' tables from the exchanged counts (words
     [count_at, count_at + e_total) of every rank's payload), while its row
     copies finish. fn(packed, rank, rows, idx, seg_start_local) ->

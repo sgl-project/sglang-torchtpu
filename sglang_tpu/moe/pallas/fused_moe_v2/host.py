@@ -1512,6 +1512,15 @@ K32Z_STREAMED_ROWS = 128
 K32Z_DECODE_ROLL = 2
 K32Z_DECODE_ROLL_FROM = 128
 K32Z_DECODE_STEP = (3, 4)
+# The push build's decode rung where it is not K32Z_RUNGS[0], per (ep, local
+# experts). V4.1's DSpark draft MoE at EP8 (128 experts, 16 per rank) serves 5
+# to 320 rows per rank (ragged rows up to 7,936). At 320 rows its unrolled
+# bodies made the program load an instruction overlay inside the routing
+# exchange (+21 us per call in the kernel bench); the looped bodies keep the
+# same main-kernel time and output bits at every draft serving state. So its
+# push builds count as decode builds up to 64 rows per expert
+# (k32z_push_roll_plan). All-gather builds keep K32Z_RUNGS[0].
+K32Z_PUSH_DECODE_RUNG = {(8, 16): 64}
 # Larger builds drop the rung bodies their buckets rarely run (each rung is
 # another copy of the FFN body in the program), and defer the return's drain
 # and push into the next visit's first tile. Ragged rows > ep * g_local * rows
@@ -1729,18 +1738,6 @@ def early_ship_pick(run_rows, expert_rows_aligned, *, ep, g_local, tile_m, shard
     )
 
 
-# A K32Z push build at these local rows per rank takes the plan's per-pair slab
-# rows from the exchange-table kernel (the push layer's slab-rows option). It
-# applies on the exchange-table plan path without x_tables only (8-256 here;
-# 512 / 1024 take x_tables). The same integers either way.
-K32Z_PUSH_SLAB_ROWS_TOKENS = (8, 16, 32, 64, 128, 256)
-
-
-def push_slab_rows_mode(*, k32z, t_local):
-    """Whether a push build takes the plan's slab rows from the table kernel."""
-    return bool(k32z) and t_local in K32Z_PUSH_SLAB_ROWS_TOKENS
-
-
 def early_ship_flag_row(pick, ep):
     """The count table's COUNT_ES_FLAG row, [1, ep] i32: the pick in lane 0."""
     lane0 = (jnp.arange(ep, dtype=jnp.int32) == 0).astype(jnp.int32)
@@ -1766,18 +1763,33 @@ def k32z_step_applies(step, hidden, inter):
     return (2 * inter // K32Z_CHUNK) % up == 0 and (hidden // K32Z_CHUNK) % down == 0
 
 
-def k32z_roll_plan(rows_alloc, ep, g_local, hidden=None, inter=None):
+def k32z_roll_plan(rows_alloc, ep, g_local, hidden=None, inter=None, decode_rung=None):
     """(k32z_ffn_roll, k32z_roll_from) a K32Z build takes at trace time: decode
-    builds loop their bodies from K32Z_DECODE_ROLL_FROM up, walking
+    builds (ragged rows <= ep * g_local * `decode_rung`, default
+    K32Z_RUNGS[0]) loop their bodies from K32Z_DECODE_ROLL_FROM up, walking
     K32Z_DECODE_STEP chunks a step where the shape (`hidden`, `inter`)
     divides its chunk counts, K32Z_DECODE_ROLL otherwise; every other build
     keeps the unrolled bodies."""
-    if rows_alloc <= ep * g_local * K32Z_DEFAULT_RUNGS[0]:
+    rung = K32Z_DEFAULT_RUNGS[0] if decode_rung is None else int(decode_rung)
+    if rows_alloc <= ep * g_local * rung:
         step = tuple(int(u) for u in K32Z_DECODE_STEP)
         if hidden is None or k32z_step_applies(step, hidden, inter):
             return (step if step[0] != step[1] else step[0]), K32Z_DECODE_ROLL_FROM
         return K32Z_DECODE_ROLL, K32Z_DECODE_ROLL_FROM
     return 0, 0
+
+
+def k32z_push_roll_plan(rows_alloc, ep, g_local, hidden=None, inter=None):
+    """k32z_roll_plan for a push build: the decode rung K32Z_PUSH_DECODE_RUNG
+    names for (ep, g_local), K32Z_RUNGS[0] elsewhere."""
+    return k32z_roll_plan(
+        rows_alloc,
+        ep,
+        g_local,
+        hidden,
+        inter,
+        decode_rung=K32Z_PUSH_DECODE_RUNG.get((int(ep), int(g_local))),
+    )
 
 
 def k32z_roll_steps(roll):

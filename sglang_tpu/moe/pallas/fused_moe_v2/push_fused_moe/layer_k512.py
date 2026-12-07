@@ -15,8 +15,9 @@
 # limitations under the License.
 """Push routed activations into expert slabs and combine their outputs.
 
-The push build run for every format but K32Z (see the
-package's fused_ep_moe_push); layer.py keeps the K32Z program unchanged."""
+The push build run for every format (see the package's fused_ep_moe_push).
+K32Z takes the same tables, exchange and combine; only its expert FFN (the
+K32Z kernel body and its shift-table operands) differs."""
 
 import functools
 import threading
@@ -33,6 +34,7 @@ from sglang_tpu.fp8_swiglu_mlp import (
     fp8_swiglu_mlp,
 )
 from sglang_tpu.fp8_swiglu_mlp import is_supported as shared_expert_fused
+from sglang_tpu.moe.pallas.fused_moe_v2 import host as _host
 from sglang_tpu.moe.pallas.fused_moe_v2.host import (
     HIDDEN_LANE_BLOCK,
     MAX_ROUTING_BLOCK,
@@ -47,6 +49,7 @@ from sglang_tpu.moe.pallas.fused_moe_v2.host import (
     align_up,
     build_routing_tables,
     fp4_scale_rows,
+    k32z_table_geometry,
     local_slab_rows,
     pair_block_hist,
     ragged_stride_bound,
@@ -453,7 +456,7 @@ def _scale_slab_onehot(slab_row, scale_bits, scale_rows):
     this shard to the sink row `shard_stride`, inside the slab's spare
     sublane: there the byte sums carry and differ from the scatter-add's
     (equally meaningless) sum, which is harmless only because nothing reads
-    that row (host.act_scale_slab_rows). plan_kernel._build_pair_tables builds the
+    that row (host.act_scale_slab_rows). plan_kernel_k512._build_pair_tables builds the
     same slab in-kernel by the same argument. On the SparseCore the scatter delays the
     pre-push queued behind it; here it is one small matmul in VMEM.
     """
@@ -479,9 +482,8 @@ _LAYER_SM_CACHE = {}
 _LAYER_SM_CACHE_LOCK = threading.Lock()
 
 
-# Kernel schedule options (push kernel.py) a K512 step with at least
-# `large_schedule_min_rows` rows per rank takes: the set upstream's K32Z schedule
-# runs at 1024 rows (layer.K32Z_PUSH_RECIPES). Every one leaves the output bits
+# Kernel schedule options (push kernel.py) a push step with at least
+# `large_schedule_min_rows` rows per rank takes. Every one leaves the output bits
 # unchanged; at t_local 2048 with skewed routing they cut the expert kernel ~11%
 # (per-source receive semaphores, per-tile early return, own rows read in place).
 LARGE_SCHEDULE = dict(early_ship=2, defer_push=True, run_sems=8, self_direct=True)
@@ -579,14 +581,14 @@ def fused_ep_moe_push(
     - split_exchange (with exchange_tables, exchange_row_gather and the
       in-op shared expert on its unfused path): run the shared expert's
       gate_up while the routing exchange's rows are in flight
-      (plan_kernel.build_exchange_rows_tables_split).
+      (plan_kernel_k512.build_exchange_rows_tables_split).
     - onehot_scale_slab: build the activation scale slab of a step with at
       most ONEHOT_SCALE_SLAB_MAX_PAIRS routed pairs on the TensorCore.
     - pair_kernel (with exchange_tables and kernel_plan_tables): build a
       decode-sized step's per-pair tables and scale slab in one kernel
-      (plan_kernel.build_pair_tables); wide_pair_kernel: build a larger
+      (plan_kernel_k512.build_pair_tables); wide_pair_kernel: build a larger
       step's per-pair tables and local sort in two kernels
-      (plan_kernel.build_pair_rows, build_local_ranks).
+      (plan_kernel_k512.build_pair_rows, build_local_ranks).
     - decode_combine (default on): combine a step of at most
       kernel.COMBINE_TOKENS tokens a shard in the one-pass decode kernel.
     - decode_trims (bit-exact; see _decode_trims): the decode combine skips
@@ -614,12 +616,15 @@ def fused_ep_moe_push(
     form = weight_form(weight_format)
     rhs_qb = QB4 if rhs_qb is None else int(rhs_qb)
     for name, w in (("w1", w1), ("w2", w2)):
+        # Against the format's own element type: K32Z's weights are float4
+        # like FP4's, which weight_format_of_dtype names FP4.
         actual = weight_format_of_dtype(w.dtype)
-        if actual != weight_format:
+        if jnp.dtype(w.dtype) != jnp.dtype(form.weight_dtype):
             raise ValueError(
                 f"weight format {weight_format!r} takes "
                 f"{jnp.dtype(form.weight_dtype).name} expert weights and "
                 f"{name} is {jnp.dtype(w.dtype).name}"
+                f"{f', which is the {actual!r} form' if actual else ''}"
             )
     if form.has_scales != (w1_scale is not None):
         raise ValueError(
@@ -671,7 +676,44 @@ def fused_ep_moe_push(
         and form.scale_layout == "per_contraction_block"
         and w1_scale.ndim == 2
     )
-    if pad_scale_rows:
+    # K32Z's shift tables come flat only, [E * rows, cols] uint8, whole u8
+    # sublane tiles per expert (so the per-expert view is a bitcast). The
+    # gate/up field width is whatever the table's columns say it is.
+    k32z_gate_up_bits = None
+    # How its FFN body walks the output chunks (host.k32z_push_roll_plan),
+    # keyed below like every other build choice.
+    k32z_ffn_roll = None
+    k32z_roll_from = 0
+    # Its scale mirrors' lane unit (host.K32Z_MIRROR_UNIT): at the 128-row
+    # tiles this build runs, one tile's scales are one 128-lane sublane, the
+    # mirror every K512 table and combine kernel here is written for.
+    mirror_unit = 0
+    k32z_rungs = None
+    if form.scale_layout == "column_shift":
+        cols1 = w1_scale.shape[-1] if w1_scale.ndim == 2 else -1
+        k32z_gate_up_bits = (cols1 * 8) // (2 * inter) if inter else 0
+        mirror_unit = _host.K32Z_MIRROR_UNIT
+        if _host.mirror_lanes(capacity, mirror_unit) != capacity:
+            raise ValueError(
+                f"K32Z push runs tiles of at most {mirror_unit} rows, one mirror "
+                f"sublane each; got capacity {capacity}"
+            )
+        k32z_rungs = (
+            None
+            if tuple(_host.K32Z_RUNGS) == _host.K32Z_DEFAULT_RUNGS
+            else tuple(_host.K32Z_RUNGS)
+        )
+        geo = k32z_table_geometry(hidden, inter, k32z_gate_up_bits)
+        for name, s, want in (
+            ("w1_scale", w1_scale, (e_total * geo.rows1, geo.cols1)),
+            ("w2_scale", w2_scale, (e_total * geo.rows2, geo.cols2)),
+        ):
+            if tuple(s.shape) != want or jnp.dtype(s.dtype) != jnp.dtype(jnp.uint8):
+                raise ValueError(
+                    f"{name} {jnp.dtype(s.dtype).name}{tuple(s.shape)} is not the "
+                    f"flat K32Z shift table uint8{want} the kernel takes"
+                )
+    elif pad_scale_rows:
         for name, s, k, n in (
             ("w1_scale", w1_scale, hidden, 2 * inter),
             ("w2_scale", w2_scale, inter, hidden),
@@ -785,6 +827,13 @@ def fused_ep_moe_push(
     hbm_staging = _resolve_hbm_staging(hbm_staging, t_local)
     # Every window past the last visit position issues the same program.
     dispatch_ahead = min(dispatch_ahead, g_local)
+    if k32z_gate_up_bits is not None:
+        # How the K32Z bodies walk their chunks, from this build's slab
+        # (host.k32z_push_roll_plan; no per-bucket settings); keyed below like
+        # the rest.
+        k32z_ffn_roll, k32z_roll_from = _host.k32z_push_roll_plan(
+            ragged_stride, ep, g_local, hidden, inter
+        )
     kfn = build_push_moe_kernel(
         g_local=g_local,
         capacity=capacity,
@@ -807,6 +856,19 @@ def fused_ep_moe_push(
         dispatch_ahead=dispatch_ahead,
         single_barrier=bool(single_barrier),
         **large_schedule_options(t_local, large_schedule_min_rows),
+        # K32Z's FFN body; passed only for K32Z, so other builds keep their key.
+        **(
+            {}
+            if k32z_gate_up_bits is None
+            else {
+                "k32z_gate_up_bits": k32z_gate_up_bits,
+                "k32z_ffn_roll": k32z_ffn_roll,
+                "k32z_roll_from": k32z_roll_from,
+                "mirror_unit": mirror_unit,
+                # Read at trace time; None where it is the default ladder.
+                "k32z_rungs": k32z_rungs,
+            }
+        ),
     )
 
     layout = _exchange_layout(t_local, topk, e_total, form.quantized_activations)
@@ -842,6 +904,11 @@ def fused_ep_moe_push(
             w2s_l = next(operands).reshape(
                 g_local, fp4_scale_rows(inter, rhs_qb, padded=True), hidden
             )
+        elif k32z_gate_up_bits is not None:
+            # The same for the K32Z shift tables: whole u8 sublane tiles.
+            geo = k32z_table_geometry(hidden, inter, k32z_gate_up_bits)
+            w1s_l = next(operands).reshape(g_local, geo.rows1, geo.cols1)
+            w2s_l = next(operands).reshape(g_local, geo.rows2, geo.cols2)
         else:
             w1s_l = next(operands) if form.has_scales else None
             w2s_l = next(operands) if form.has_scales else None
@@ -1640,6 +1707,17 @@ def fused_ep_moe_push(
     # default build keeps its key.
     if decode_trims:
         key += (("decode_trims", decode_skip_rows),)
+    if k32z_gate_up_bits is not None:
+        key += (
+            (
+                "k32z",
+                k32z_gate_up_bits,
+                k32z_ffn_roll,
+                k32z_roll_from,
+                mirror_unit,
+                k32z_rungs,
+            ),
+        )
     if decode_combine and decode_chunked_combine():
         key += (("decode_chunked", decode_chunked_min_rows()),)
     if shared_output_scale is not None:

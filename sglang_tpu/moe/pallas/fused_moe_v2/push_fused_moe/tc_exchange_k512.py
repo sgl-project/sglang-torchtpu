@@ -19,8 +19,7 @@ Each shard loops over its peers and issues remote copies. Rows use padded HBM
 slabs. All copies complete before return. Collective ID 2 is separate from
 MoE (0) and SparseCore (1).
 
-The TC exchange layer_k512.py uses; the K32Z build keeps
-tc_exchange.py."""
+The TC exchange layer_k512.py uses, for every weight format."""
 
 import functools
 import threading

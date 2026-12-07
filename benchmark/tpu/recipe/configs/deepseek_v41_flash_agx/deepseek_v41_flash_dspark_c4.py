@@ -86,6 +86,17 @@ CONFIG["runtime_env"]["LIBTPU_INIT_ARGS"] = (
 # SparseCore halt.
 CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_EP_DISPATCH"] = "push"
 CONFIG["runtime_env"]["SGLANG_TPU_FUSED_EP_V2_PLAN_KERNEL"] = "0"
+# K32Z experts on that push path (K512's push build; only the expert FFN
+# differs): the checkpoint's FP4 codes and per-32 scales, lossless (MoE output
+# rel-L2 to an f32 reference on the checkpoint weights 0.054 vs K512's 0.127),
+# routed weights 9.15% smaller per rank (KV pool 11.37M -> 13.66M tokens).
+# AgentX FAST c4 with both KV pools pinned to 11,337,728 tokens, only this
+# differs (one 1200 s window): paired median per-request interactivity 1.0064
+# [0.9983, 1.0119], paired p90 1.0117 [0.9866, 1.0489]. Decode cycle, 3
+# captures each: -3.0% (c1), +1.4% / -1.0% (c4, equal 64k contexts / skewed;
+# within the capture spread). Prefill TTFT (2K / 8K / 32K tokens) within 0.7%.
+# GSM8K-1319 real acceptance: 0.9704 vs 0.9651 (McNemar p = 0.167).
+CONFIG["runtime_env"]["SGLANG_TPU_DSV41_EXPERT_FORMAT"] = "k32z"
 # libtpu latency-hiding scheduler (round 6; c256 already has it);
 # changes compile caches.
 CONFIG["runtime_env"]["LIBTPU_INIT_ARGS"] += (

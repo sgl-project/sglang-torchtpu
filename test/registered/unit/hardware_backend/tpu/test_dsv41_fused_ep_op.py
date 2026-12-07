@@ -1295,21 +1295,19 @@ def test_set_live_verify_rows(monkeypatch):
     assert none.num_token_non_padded is None
 
 
-def test_push_options_k512_from_envs_k32z_unchanged(monkeypatch):
+def test_push_options_from_envs(monkeypatch):
+    """One set of push options for either expert format (K32Z push runs K512's
+    push path; test_make_fused_ep_moe_k32z_push_runs_k512_push_path checks the
+    builder hands both the same)."""
     for name in fe.PUSH_ENV_OPTIONS:
         monkeypatch.delenv(
             f"SGLANG_TPU_DSV41_FUSED_EP_PUSH_{name.upper()}", raising=False
         )
     tuned = fe.tuned_push_options(48)
-    # K32Z: upstream's options, byte for byte (its program is upstream's).
-    assert fe.push_options(fe.EXPERT_FORMAT_K32Z, 48) == tuned
-    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_COMBINE", "0")
-    assert fe.push_options(fe.EXPERT_FORMAT_K32Z, 48) == tuned
-    monkeypatch.delenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_COMBINE")
-    # K512: the same keys plus the fast paths; dispatch_ahead 25.
-    k512 = fe.push_options(fe.EXPERT_FORMAT_K512, 48)
-    assert set(k512) == set(tuned) | set(fe.PUSH_ENV_OPTIONS)
-    assert {k: v for k, v in k512.items() if k != "dispatch_ahead"} == {
+    # The tuned keys plus the fast paths; dispatch_ahead 25.
+    options = fe.push_options(48)
+    assert set(options) == set(tuned) | set(fe.PUSH_ENV_OPTIONS)
+    assert {k: v for k, v in options.items() if k != "dispatch_ahead"} == {
         **{k: v for k, v in tuned.items() if k != "dispatch_ahead"},
         "onehot_scale_slab": True,
         "pair_kernel": True,
@@ -1319,14 +1317,15 @@ def test_push_options_k512_from_envs_k32z_unchanged(monkeypatch):
         "split_exchange": False,
         "decode_trims": False,
     }
-    assert k512["dispatch_ahead"] == 25
+    assert options["dispatch_ahead"] == 25
     monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_DISPATCH_AHEAD", "48")
     monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAIR_KERNEL", "0")
-    k512 = fe.push_options(fe.EXPERT_FORMAT_K512, 48)
-    assert k512["dispatch_ahead"] == 48 and k512["pair_kernel"] is False
+    options = fe.push_options(48)
+    assert options["dispatch_ahead"] == 48 and options["pair_kernel"] is False
     monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_SPLIT_EXCHANGE", "1")
-    assert fe.push_options(fe.EXPERT_FORMAT_K512, 48)["split_exchange"] is True
-    assert "split_exchange" not in fe.push_options(fe.EXPERT_FORMAT_K32Z, 48)
+    assert fe.push_options(48)["split_exchange"] is True
+    # env_options replaces the env read (the builder reads it once).
+    assert fe.push_options(48, {"split_exchange": False})["split_exchange"] is False
 
 
 def _pad_key(fmt, dispatch, bound=0):
@@ -1350,7 +1349,10 @@ def test_push_pad_rows_buckets(monkeypatch):
     ]
     assert op_mod.push_pad_rows(6, _pad_key(k512, fe.DISPATCH)) == 6
     assert op_mod.push_pad_rows(6, (2, TOPK, True, SCALE, I, "ep")) == 6
-    assert op_mod.push_pad_rows(6, _pad_key(k32z, fe.DISPATCH_PUSH)) == 6
+    # K32Z push runs K512's push path and pads like it; its all-gather does not.
+    assert op_mod.push_pad_rows(6, _pad_key(k32z, fe.DISPATCH_PUSH)) == 16
+    assert op_mod.push_pad_rows(24, _pad_key(k32z, fe.DISPATCH_AUTO, 1024)) == 32
+    assert op_mod.push_pad_rows(6, _pad_key(k32z, fe.DISPATCH)) == 6
     assert op_mod.push_pad_rows(6, _pad_key(k512, fe.DISPATCH_AUTO, 1024)) == 16
     assert op_mod.push_pad_rows(6, _pad_key(k512, fe.DISPATCH_AUTO, 8)) == 6
     monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS", "")
@@ -1462,6 +1464,28 @@ def test_shared_inop_key_and_name():
         *base, dispatch=fe.DISPATCH_PUSH, placed=True, shared_limit=10.0
     )
     assert placed[10:] == (True, False, 10.0)
+
+
+def test_k32z_op_name_tile_rows():
+    """A K32Z op names the tile rows it runs: a push op K512's push tiles
+    (fe.CAPACITY); all-gather and auto their all-gather tiles
+    (fe.K32Z_CAPACITY; auto pushes at fe.CAPACITY)."""
+    base = (8, TOPK, True, SCALE, I, "ep")
+
+    def name(dispatch):
+        return op_mod._op_name(
+            *base,
+            expert_format=fe.EXPERT_FORMAT_K32Z,
+            gate_up_bits=4,
+            dispatch=dispatch,
+        )
+
+    assert name(fe.DISPATCH_PUSH).endswith(f"_k32z_g4_c{fe.CAPACITY}_push_ep")
+    assert name(fe.DISPATCH).endswith(f"_k32z_g4_c{fe.K32Z_CAPACITY}_ep")
+    assert name(fe.DISPATCH_AUTO).endswith(
+        f"_k32z_g4_c{fe.K32Z_CAPACITY}_auto{fe.PUSH_MAX_ROWS}_ep"
+    )
+    assert fe.CAPACITY != fe.K32Z_CAPACITY
 
 
 def test_shared_inop_forward_skips_the_outside_add(monkeypatch):
