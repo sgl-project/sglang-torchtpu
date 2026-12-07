@@ -5642,13 +5642,12 @@ def _ag_chip_sharded_half_col_xor1(
             else out_full_ref.at[pl.ds(chip_r0, r_pair), pl.ds(side_c0, half_h)]
         )
         ici_ops = []
-        for d in range(1, n_chips):
-            peer = me ^ jnp.int32(d << 1)
+        for idx, _, peer in _ortho_xor_hops(me, n_chips):
             op = pltpu.make_async_remote_copy(
                 ici_slice,
                 ici_slice,
-                ici_send.at[d - 1],
-                ici_recv.at[d - 1],
+                ici_send.at[idx],
+                ici_recv.at[idx],
                 device_id=(peer,),
                 device_id_type=pl.DeviceIdType.MESH,
             )
@@ -6111,6 +6110,34 @@ def _fori_col_spans(
         else:
             body_fn(base_off, cw)
         idx = run_end
+
+
+_TP2_WO_FP8_A2A_ACT_MULT = 16.0
+
+
+def _ortho_xor_hops(me, n_chips: int):
+    """Return core-orthogonal chip-XOR schedule ``((idx, d, peer), ...)`` for ``n_chips in (4, 8)``."""
+    import jax.numpy as jnp
+
+    if n_chips == 8:
+        hop_even = (7, 3, 5, 6, 4, 2, 1)
+        hop_odd = (4, 7, 2, 1, 3, 5, 6)
+    elif n_chips == 4:
+        hop_even = (3, 1, 2)
+        hop_odd = (3, 2, 1)
+    else:
+        return tuple((d - 1, jnp.int32(d), me ^ jnp.int32(d << 1)) for d in range(1, n_chips))
+    is_even = (me & jnp.int32(1)) == jnp.int32(0)
+    out = []
+    for idx, (de, do) in enumerate(zip(hop_even, hop_odd)):
+        if de == do:
+            d = jnp.int32(de)
+            peer = me ^ jnp.int32(de << 1)
+        else:
+            d = jnp.where(is_even, jnp.int32(de), jnp.int32(do))
+            peer = me ^ jnp.where(is_even, jnp.int32(de << 1), jnp.int32(do << 1))
+        out.append((idx, d, peer))
+    return tuple(out)
 
 
 def _tp16_parallel_xyz_rs(
@@ -6623,6 +6650,7 @@ def _run_chip_b1_vmem_core(
     bug_c_oneshot: bool | None = None,
     pre_exp_fp8_act_scale: float | None = None,
     tp2_wo_fp8_a2a: bool = False,
+    tp2_wo_fp8_act_mult: float = _TP2_WO_FP8_A2A_ACT_MULT,
     interpret_mode: bool = False,
     compact_imem: bool = False,
 ) -> None:
@@ -6768,12 +6796,13 @@ def _run_chip_b1_vmem_core(
             )
             a2a_mate = m_fp8.at[pl.ds(0, rows), pl.ds(0, o_in)]
         elif tp2_wo_fp8_a2a:
+            if int(send_half.shape[1]) < 2 * o_in:
+                raise ValueError(
+                    f"tp2_wo_fp8_a2a interpret mode requires send_half.shape[1] >= 2 * o_in "
+                    f"({2 * o_in}), got {send_half.shape}"
+                )
             g_q_buf = send_half.at[:, pl.ds(0, o_in)]
-            a2a_mine = (
-                send_half.at[:, pl.ds(o_in, o_in)]
-                if send_half.shape[1] >= 2 * o_in
-                else send_half.at[:, pl.ds(0, o_in)]
-            )
+            a2a_mine = send_half.at[:, pl.ds(o_in, o_in)]
             a2a_mate = mate_recv.at[:, pl.ds(0, o_in)]
         else:
             g_q_buf = gated_ref
@@ -6789,33 +6818,54 @@ def _run_chip_b1_vmem_core(
             else own_half.at[pl.ds(0, two_pair), :].bitcast(jnp.float32)
         )
 
-        if tp2_wo_fp8_a2a:
-            for c_id in range(n_chips):
-                rs_c = pl.ds(pl.multiple_of(c_id * r_pair, r_al_a2a), r_pair)
-                sl = gated_ref[pl.ds(pl.multiple_of(c_id * r_pair, 16), r_pair), :]
-                sl = jnp.clip(sl.astype(jnp.float32), -448.0, 448.0).astype(jnp.float8_e4m3fn)
-                if interpret_mode:
-                    sl = sl.astype(jnp.bfloat16)
-                g_q_buf[rs_c, :] = sl
-        my_sl = pl.ds(pl.multiple_of(chip * r_pair, r_al_a2a), r_pair)
-        a2a_mine[my_sl, :] = g_q_buf[my_sl, :]
+        def _quant_wo_slice(c_idx):
+            sl = gated_ref[pl.ds(pl.multiple_of(c_idx * r_pair, 16), r_pair), :]
+            sl = jnp.clip(
+                sl.astype(jnp.float32) * jnp.float32(tp2_wo_fp8_act_mult),
+                jnp.float32(-448.0),
+                jnp.float32(448.0),
+            ).astype(jnp.float8_e4m3fn)
+            return sl.astype(jnp.bfloat16) if interpret_mode else sl
 
+        my_sl = pl.ds(pl.multiple_of(chip * r_pair, r_al_a2a), r_pair)
         if not skip_barrier_wait:
+            if tp2_wo_fp8_a2a:
+                for c_id in range(n_chips):
+                    rs_c = pl.ds(pl.multiple_of(c_id * r_pair, r_al_a2a), r_pair)
+                    g_q_buf[rs_c, :] = _quant_wo_slice(c_id)
             _wait_barrier(world_size)
-        a2a_ops = []
-        for d in range(1, n_chips):
-            dst_chip = chip ^ jnp.int32(d)
-            peer = me ^ jnp.int32(d << 1)
-            op = pltpu.make_async_remote_copy(
-                g_q_buf.at[pl.ds(pl.multiple_of(dst_chip * r_pair, r_al_a2a), r_pair), :],
-                a2a_mine.at[my_sl, :],
-                ag_log_send.at[d - 1],
-                ag_log_recv.at[d - 1],
-                device_id=(peer,),
-                device_id_type=pl.DeviceIdType.MESH,
-            )
-            op.start()
-            a2a_ops.append(op)
+            a2a_ops = []
+            for idx, d, peer in _ortho_xor_hops(me, n_chips):
+                dst_chip = chip ^ d
+                op = pltpu.make_async_remote_copy(
+                    g_q_buf.at[pl.ds(pl.multiple_of(dst_chip * r_pair, r_al_a2a), r_pair), :],
+                    a2a_mine.at[my_sl, :],
+                    ag_log_send.at[idx],
+                    ag_log_recv.at[idx],
+                    device_id=(peer,),
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+                op.start()
+                a2a_ops.append(op)
+            a2a_mine[my_sl, :] = g_q_buf[my_sl, :]
+        else:
+            a2a_ops = []
+            for idx, d, peer in _ortho_xor_hops(me, n_chips):
+                dst_chip = chip ^ d
+                src_sl = pl.ds(pl.multiple_of(dst_chip * r_pair, r_al_a2a), r_pair)
+                if tp2_wo_fp8_a2a:
+                    g_q_buf[src_sl, :] = _quant_wo_slice(dst_chip)
+                op = pltpu.make_async_remote_copy(
+                    g_q_buf.at[src_sl, :],
+                    a2a_mine.at[my_sl, :],
+                    ag_log_send.at[idx],
+                    ag_log_recv.at[idx],
+                    device_id=(peer,),
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+                op.start()
+                a2a_ops.append(op)
+            a2a_mine[my_sl, :] = _quant_wo_slice(chip) if tp2_wo_fp8_a2a else g_q_buf[my_sl, :]
         for op in a2a_ops:
             op.wait()
         op_c1a = pltpu.make_async_remote_copy(
@@ -6856,6 +6906,8 @@ def _run_chip_b1_vmem_core(
                         if wo_scale_ref.ndim == 1
                         else wo_scale_ref[0:1, pl.ds(own_c0 + cn, 256)]
                     )
+                    if tp2_wo_fp8_a2a:
+                        sc = sc * jnp.float32(1.0 / tp2_wo_fp8_act_mult)
                     my_pair_bf16[:, c_sl] = (acc * sc).astype(my_pair_bf16.dtype)
             if ch + 2 < n_chunks:
                 nxt_ch = ch + 2
@@ -7261,7 +7313,7 @@ def _run_chip_b1_vmem_core(
                 router_pair_buf[:, c_oth] = rt
             ffn_pair_buf[:, c_own] = ro.astype(jnp.bfloat16)
             ffn_pair_buf[:, c_oth] = rt.astype(jnp.bfloat16)
-    elif r_pair <= 32 or r_pair == 48:
+    elif r_pair <= 64:
         c_blk = min(half, 1024 if r_pair <= 16 else 512)
         h_blk = min(hidden, 1024 if r_pair <= 16 else 512)
         own_sq = _reduce_range_step(
@@ -7440,7 +7492,7 @@ def _run_chip_b1_vmem_core(
 
     def _run_router_and_start_log_ag():
         _dma_wait(w_router_buf, w_router_sem.at[0])
-        if r_pair <= 64 and n_exp == 256:
+        if r_pair <= 128 and n_exp == 256:
             lg = jnp.dot(r_lhs[...], w_router_buf[...], preferred_element_type=jnp.float32)
             out_router_logits_ref[pl.ds(chip_r0, r_pair), :] = lg * rmul
         else:
@@ -7708,7 +7760,7 @@ def _run_chip_b1_vmem_core(
                 ).astype(jnp.float8_e4m3fn)
                 return pltpu.bitcast(q8, jnp.bfloat16).reshape(n_r, half_bf16_cols)
 
-            if r_pair <= 32:
+            if r_pair <= 64 and r_pair != 48:
                 p_blk = min(pre_pair_cols, 1024 if r_pair <= 16 else 512)
                 own_pre_sq = jnp.zeros((r_pair, 128), dtype=jnp.float32)
                 pre_f_chunks = []
@@ -7888,13 +7940,12 @@ def _run_chip_b1_vmem_core(
 
             my_i32_slice = out_expert_3d_ref.at[pl.ds(my_t0, half_r), :, :]
             ag_exp_ops = []
-            for d in range(1, n_chips):
-                peer = me ^ jnp.int32(d << 1)
+            for idx, _, peer in _ortho_xor_hops(me, n_chips):
                 op_e = pltpu.make_async_remote_copy(
                     my_i32_slice,
                     my_i32_slice,
-                    ag_exp_send.at[d - 1],
-                    ag_exp_recv.at[d - 1],
+                    ag_exp_send.at[idx],
+                    ag_exp_recv.at[idx],
                     device_id=(peer,),
                     device_id_type=pl.DeviceIdType.MESH,
                 )
@@ -7944,7 +7995,7 @@ def _run_chip_b1_vmem_core(
                 _dma_wait(out_stream_chip_hbm, s_out_sem.at[0])
             return
 
-        if r_pair <= 32:
+        if r_pair <= 64 and r_pair != 48:
             p_blk = min(pre_pair_cols, 1024 if r_pair <= 16 else 512)
             own_pre_sq = jnp.zeros((r_pair, 128), dtype=jnp.float32)
             pre_f_chunks = []
@@ -9012,8 +9063,9 @@ def _run_chip_sharded_post_fast_core(
                 ng = next_in_gain_ref[0:1, c_sl]
                 nn = (sv * ng) * inv_n if next_in_scale_input else (sv * inv_n) * ng
                 next_in_pair[:, c_sl] = nn.astype(jnp.bfloat16)
-    elif r_pair <= 32:
-        half_spans = _tile_spans(half_h, 1024)
+    elif r_pair <= 32 or r_pair == 64:
+        col_blk_epi = 1024 if r_pair <= 32 else 512
+        half_spans = _tile_spans(half_h, col_blk_epi)
 
         def _b_sq_step(off, cw, base_off, acc):
             c_sl = pl.ds(pl.multiple_of(base_off + off, 128), cw)
@@ -9053,26 +9105,11 @@ def _run_chip_sharded_post_fast_core(
                 idx = run_end
             return acc
 
-        lo_b_sq = _reduce_spans(
-            half_spans,
-            jnp.zeros((r_pair, 128), dtype=jnp.float32),
-            lambda off, cw, a: _b_sq_step(off, cw, 0, a),
-        )
-        hi_b_sq = _reduce_spans(
-            half_spans,
-            jnp.zeros((r_pair, 128), dtype=jnp.float32),
-            lambda off, cw, a: _b_sq_step(off, cw, half_h, a),
-        )
-        inv_b = lax.rsqrt(
-            jnp.sum(lo_b_sq + hi_b_sq, axis=-1, keepdims=True) * jnp.float32(1.0 / hidden)
-            + jnp.float32(post_ff_eps)
-        )
-
-        def _n_sq_step(off, cw, base_off, acc):
+        def _n_sq_step(off, cw, base_off, acc, inv_b_val):
             c_sl = pl.ds(pl.multiple_of(base_off + off, 128), cw)
             bc = post_pair_full[:, c_sl].astype(jnp.float32)
             bg = post_ff_gain_ref[0:1, c_sl]
-            bn = (bc * bg) * inv_b if post_ff_scale_input else (bc * inv_b) * bg
+            bn = (bc * bg) * inv_b_val if post_ff_scale_input else (bc * inv_b_val) * bg
             ns = pf_alpha_ref[0:1, c_sl] * s_buf[:, c_sl] + pf_beta_ref[0:1, c_sl] * bn
             if round_stream_bf16_for_norm:
                 ns = ns.astype(jnp.bfloat16).astype(jnp.float32)
@@ -9080,22 +9117,54 @@ def _run_chip_sharded_post_fast_core(
             nv = ns * next_in_gain_ref[0:1, c_sl] if next_in_scale_input else ns
             return acc + _fold_cols_to_128(nv * nv)
 
-        lo_n_sq = _reduce_spans(
-            half_spans,
-            jnp.zeros((r_pair, 128), dtype=jnp.float32),
-            lambda off, cw, a: _n_sq_step(off, cw, 0, a),
-        )
-        hi_n_sq = _reduce_spans(
-            half_spans,
-            jnp.zeros((r_pair, 128), dtype=jnp.float32),
-            lambda off, cw, a: _n_sq_step(off, cw, half_h, a),
-        )
+        if r_pair <= 32:
+            lo_b_sq = _reduce_spans(
+                half_spans,
+                jnp.zeros((r_pair, 128), dtype=jnp.float32),
+                lambda off, cw, a: _b_sq_step(off, cw, 0, a),
+            )
+            hi_b_sq = _reduce_spans(
+                half_spans,
+                jnp.zeros((r_pair, 128), dtype=jnp.float32),
+                lambda off, cw, a: _b_sq_step(off, cw, half_h, a),
+            )
+            inv_b = lax.rsqrt(
+                jnp.sum(lo_b_sq + hi_b_sq, axis=-1, keepdims=True) * jnp.float32(1.0 / hidden)
+                + jnp.float32(post_ff_eps)
+            )
+            lo_n_sq = _reduce_spans(
+                half_spans,
+                jnp.zeros((r_pair, 128), dtype=jnp.float32),
+                lambda off, cw, a: _n_sq_step(off, cw, 0, a, inv_b),
+            )
+            hi_n_sq = _reduce_spans(
+                half_spans,
+                jnp.zeros((r_pair, 128), dtype=jnp.float32),
+                lambda off, cw, a: _n_sq_step(off, cw, half_h, a, inv_b),
+            )
+            sum_n_sq = lo_n_sq + hi_n_sq
+        else:
+            full_spans = _tile_spans(hidden, col_blk_epi)
+            b_sq = _reduce_spans(
+                full_spans,
+                jnp.zeros((r_pair, 128), dtype=jnp.float32),
+                lambda off, cw, a: _b_sq_step(off, cw, 0, a),
+            )
+            inv_b = lax.rsqrt(
+                jnp.sum(b_sq, axis=-1, keepdims=True) * jnp.float32(1.0 / hidden)
+                + jnp.float32(post_ff_eps)
+            )
+            sum_n_sq = _reduce_spans(
+                full_spans,
+                jnp.zeros((r_pair, 128), dtype=jnp.float32),
+                lambda off, cw, a: _n_sq_step(off, cw, 0, a, inv_b),
+            )
 
         if on_stream_updated_fn is not None:
             on_stream_updated_fn()
 
         inv_n = lax.rsqrt(
-            jnp.sum(lo_n_sq + hi_n_sq, axis=-1, keepdims=True) * jnp.float32(1.0 / hidden)
+            jnp.sum(sum_n_sq, axis=-1, keepdims=True) * jnp.float32(1.0 / hidden)
             + jnp.float32(next_in_eps)
         )
         if out_next_full_ref is not None and (r_pair >= 16 or next_in_is_3d_i32):
