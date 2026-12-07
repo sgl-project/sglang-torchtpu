@@ -960,10 +960,12 @@ def _register_attention_backends() -> None:
 
 def _register_models() -> None:
     """Add the model implementations that only this package provides to the registry."""
-    from sglang.srt.models.registry import ModelRegistry
+    from sglang.srt.models.registry import ModelRegistry, import_model_classes
 
-    # Preserve the external-model fast path without importing unused catalogs.
-    ModelRegistry.register_lazy("sglang_tpu.models")
+    # Eager, in-tree class wins: the catalog also holds a TPU twin of an in-tree
+    # architecture, which the lazy duplicate check rejects on every catalog load.
+    for arch, cls in import_model_classes("sglang_tpu.models").items():
+        ModelRegistry.models.setdefault(arch, cls)
 
 
 def _resolve_num_hidden_layers(server_args) -> int:
