@@ -21,7 +21,7 @@ try:
 except Exception:  # pragma: no cover - host without the TPU stack
     _HAS_JAX = _HAS_TPU = False
 
-register_tpu_ci(est_time=240, suite="stage-a-test-tpu-unit", chips=1)
+register_tpu_ci(est_time=110, suite="stage-a-test-tpu-unit", chips=1)
 
 # 288 tensor-parallel experts of width 256 (one TP8 rank of a 2048-wide expert).
 HIDDEN, INTER, EXPERTS, TOPK, LIMIT = 4096, 256, 288, 8, 10.0

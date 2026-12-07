@@ -22,7 +22,7 @@ try:
 except Exception:  # pragma: no cover - non-TPU host
     _HAS_TPU = False
 
-register_tpu_ci(est_time=120, suite="stage-a-test-tpu-unit", chips=1)
+register_tpu_ci(est_time=30, suite="stage-a-test-tpu-unit", chips=1)
 
 # GLM-5.3-Flash KDA: heads of 128, short conv 4, bounded gate. A TP8 rank runs
 # 8 of the 64 heads; an attention-DP rank runs all 64.

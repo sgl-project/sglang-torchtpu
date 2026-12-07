@@ -19,7 +19,7 @@ import sys
 
 from sglang.test.ci.ci_register import register_tpu_ci
 
-register_tpu_ci(est_time=60, suite="stage-a-test-tpu-unit", chips=1)
+register_tpu_ci(est_time=140, suite="stage-a-test-tpu-unit", chips=1)
 
 # Standalone raw-JAX kernel test: select the physical backend before JAX loads.
 assert "jax" not in sys.modules

@@ -12,7 +12,7 @@ from sglang.test.test_utils import CustomTestCase
 
 # Each case is its own TP8 torchrun (weight prep plus two compiled token counts, ~100 s).
 register_tpu_ci(
-    est_time=450,
+    est_time=350,
     suite="nightly-tpu-4-v7",
     nightly=True,
     labels=["singlehost", "muse-spark-open-816b-a42b", "tp"],

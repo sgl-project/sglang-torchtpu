@@ -48,7 +48,7 @@ from sglang_tpu.multimodal_gen.minimax_h3 import vdn
 from sglang_tpu.multimodal_gen.platform import TpuOOTPlatform
 
 register_tpu_ci(
-    est_time=180,
+    est_time=40,
     suite="nightly-tpu-4-v7",
     nightly=True,
     labels=["singlehost", "diffusion"],

@@ -24,7 +24,7 @@ try:
 except ImportError:
     torch_tpu = None
 
-register_tpu_ci(est_time=180, suite="stage-a-test-tpu-unit", chips=1)
+register_tpu_ci(est_time=40, suite="stage-a-test-tpu-unit", chips=1)
 
 HC, HIDDEN = 4, 4096
 RMS_EPS, HC_EPS, ITERS = 1e-5, 1e-6, 20

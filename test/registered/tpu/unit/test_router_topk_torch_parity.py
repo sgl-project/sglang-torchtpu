@@ -4,7 +4,7 @@ Muse Spark's route through the op vs its sort path."""
 
 from sglang.test.ci.ci_register import register_tpu_ci
 
-register_tpu_ci(est_time=30, suite="stage-a-test-tpu-unit", chips=1)
+register_tpu_ci(est_time=100, suite="stage-a-test-tpu-unit", chips=1)
 
 import types
 import unittest

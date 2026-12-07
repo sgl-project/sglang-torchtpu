@@ -31,7 +31,7 @@ from sglang_tpu.rank_local import rank_slice
 from sglang_tpu.testing.spmd_safe import run_recipes, verify_startup
 
 register_tpu_ci(
-    est_time=240,
+    est_time=180,
     suite="stage-a-test-tpu-unit",
     chips=4,
     labels=["singlehost", "infra", "compile-tracer", "tp"],

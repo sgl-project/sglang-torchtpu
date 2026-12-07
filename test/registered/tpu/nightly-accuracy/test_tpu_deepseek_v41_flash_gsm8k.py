@@ -7,7 +7,7 @@ from sglang.test.tpu import DEEPSEEK_V41_FLASH, make_model_config
 from sglang.test.tpu.utils.accuracy_base import AccuracyTestCase, gate_server_failures
 
 register_tpu_ci(
-    est_time=5400,
+    est_time=2140,
     suite="nightly-tpu-accuracy-deepseek-v41-flash-gsm8k",
     nightly=True,
     labels=["singlehost", "deepseek-v4.1-flash", "accuracy"],
