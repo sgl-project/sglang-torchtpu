@@ -1,15 +1,11 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
 # SPDX-License-Identifier: Apache-2.0
-"""
-DiffGenerator module for sglang-diffusion.
-
-This module provides a consolidated interface for generating videos using
-diffusion models.
-"""
+"""Shared entrypoint helpers: build a Req from SamplingParams and materialize/save generated images, videos and actions."""
 
 import atexit
 import io
+import itertools
 import json
 import mmap
 import os
@@ -22,7 +18,7 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Callable, List, Optional, Sequence, Union
+from typing import Any, Callable, Iterable, List, Optional, Sequence, Union
 
 import imageio
 import imageio_ffmpeg
@@ -48,6 +44,10 @@ logger = init_logger(__name__)
 _MAX_CACHED_CUDA_VIDEO_BUFFER_BYTES = 1024 * 1024 * 1024
 _MAX_CUDA_VIDEO_CONVERSION_CHUNK_BYTES = 128 * 1024 * 1024
 _MAX_PARALLEL_CUDA_VIDEO_SAVES = 2
+# HostVideoEncoder copies converted frames to the host in batches of about
+# this many bytes (16 frames at 1344x768): on TPU every copy holds up the
+# decode, so a few large copies beat many small ones.
+_HOST_VIDEO_COPY_BYTES = 48 * 1024 * 1024
 _cuda_video_buffer_cache_lock = threading.Lock()
 _cached_cuda_video_buffer: "_CudaMemfdVideoBuffer | None" = None
 
@@ -257,10 +257,6 @@ def _normalize_audio_to_numpy(audio: Any) -> np.ndarray | None:
     # 2. Handle (C, L) -> (L, C)
     if audio_np.ndim == 2 and audio_np.shape[0] < audio_np.shape[1]:
         audio_np = audio_np.transpose(1, 0)
-
-    # 3. Final safety check: if still 2D and channels (dim 1) is huge, something is wrong
-    if audio_np.ndim == 2 and audio_np.shape[1] > 256 and audio_np.shape[0] == 1:
-        audio_np = audio_np.flatten()
 
     return audio_np
 
@@ -645,6 +641,170 @@ class CudaVideoEncoder:
         self._wav_path = None
 
 
+class HostVideoEncoder:
+    """Encode [3, T, H, W] frames in [0, 1] that are off CUDA to an MP4 as they arrive.
+
+    The MP4 is the one the save writes for such frames: ``write`` queues the
+    save's uint8 conversion on the frames' device, and a writer thread muxes the
+    audio as ``_try_save_video_with_audio`` does and runs ``_save_video_ffmpeg``
+    on the queued batches of ``_HOST_VIDEO_COPY_BYTES``, each copied to the
+    host at once.
+    """
+
+    @classmethod
+    def open(
+        cls,
+        save_file_path: str,
+        *,
+        device: torch.device,
+        height: int,
+        width: int,
+        fps: int,
+        num_frames: int,
+        element_size: int = 4,
+        audio: Any = None,
+        audio_sample_rate: Optional[int] = None,
+        output_compression: Optional[int] = None,
+        x264_preset: Optional[str] = None,
+        max_queued_frames: int = 0,
+    ) -> "HostVideoEncoder | None":
+        """Start the writer, or return None when this output cannot use the path."""
+        quality = output_compression / 10 if output_compression is not None else 5
+        if os.path.splitext(save_file_path)[1].lower() != ".mp4" or not (
+            1 <= quality <= 10
+        ):
+            return None
+        chunk_frames = _conversion_chunk_frames(
+            max(1, num_frames), height, width, element_size
+        )
+        copy_frames = max(1, _HOST_VIDEO_COPY_BYTES // (3 * height * width))
+        return cls(
+            save_file_path,
+            chunk_frames=chunk_frames,
+            copy_frames=copy_frames,
+            queued_batches=max(1, max_queued_frames // copy_frames),
+            save_args=(fps, num_frames, quality, x264_preset, audio, audio_sample_rate),
+        )
+
+    def __init__(
+        self,
+        save_file_path: str,
+        *,
+        chunk_frames: int,
+        copy_frames: int,
+        queued_batches: int,
+        save_args: tuple,
+    ):
+        self.save_file_path = save_file_path
+        self._chunk_frames = chunk_frames
+        self._copy_frames = copy_frames
+        self._batch: list[torch.Tensor] = []  # converted, not queued yet
+        self._batch_frames = 0
+        self._queue: queue.Queue = queue.Queue(maxsize=queued_batches)
+        self._error: BaseException | None = None
+        self._ended = False  # the writer took the end of the frames
+        self._aborted = False
+        self._finished = False
+        self._thread = threading.Thread(
+            target=self._save,
+            args=save_args,
+            name="sglang-video-encoder",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def write(self, frames: torch.Tensor) -> None:
+        """Queue [3, t, H, W] frames; raise once the encoder has failed."""
+        if frames.dim() == 3:
+            frames = frames.unsqueeze(1)
+        for start in range(0, int(frames.shape[1]), self._chunk_frames):
+            if self._error is not None:
+                raise RuntimeError("video encoder failed") from self._error
+            # _sample_to_uint8_frames' conversion, queued on the frames' device
+            chunk = frames[:, start : start + self._chunk_frames] * 255
+            chunk = chunk.clamp(0, 255).to(torch.uint8).permute(1, 2, 3, 0)
+            self._batch.append(chunk.contiguous())
+            self._batch_frames += int(chunk.shape[0])
+            if self._batch_frames >= self._copy_frames:
+                self._queue_batch()
+
+    def _queue_batch(self) -> None:
+        """Hand the converted frames to the writer as one host copy."""
+        batch, self._batch, self._batch_frames = self._batch, [], 0
+        if batch:
+            self._queue.put(batch[0] if len(batch) == 1 else torch.cat(batch))
+
+    def close(self) -> None:
+        """Finish the MP4; on failure clean up as ``abort`` does and raise."""
+        if self._finished:
+            return
+        try:
+            self._queue_batch()
+        except BaseException:
+            self.abort()
+            raise
+        self._stop()
+        if self._error is not None:
+            _remove_quietly(self.save_file_path)
+            raise RuntimeError("video encoder failed") from self._error
+
+    def abort(self) -> None:
+        """Stop the encode and remove the partial file."""
+        if self._finished:
+            return
+        self._aborted = True
+        self._stop()
+        _remove_quietly(self.save_file_path)
+
+    def _stop(self) -> None:
+        self._finished = True
+        self._batch = []  # an abort drops the frames not queued yet
+        # never blocks for good: the writer reads the queue up to its end
+        self._queue.put(None)
+        self._thread.join()
+
+    def _frames(self):
+        """The queued frames, each batch copied to the host."""
+        while (batch := self._queue.get()) is not None and not self._aborted:
+            frames = batch.cpu().numpy()
+            del batch
+            yield from frames
+        self._ended = batch is None
+        if self._aborted:
+            raise RuntimeError("video encode aborted")
+
+    def _save(self, fps, num_frames, quality, x264_preset, audio, audio_sample_rate):
+        wav_path = None
+        try:
+            audio_np = _normalize_audio_to_numpy(audio)
+            if audio_np is not None:
+                if scipy_wavfile is None:
+                    raise RuntimeError("scipy is required to mux audio into mp4")
+                with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+                    wav_path = f.name
+                sample_rate = _pick_audio_sample_rate(
+                    audio_np=audio_np,
+                    audio_sample_rate=audio_sample_rate,
+                    fps=fps,
+                    num_frames=num_frames,
+                )
+                scipy_wavfile.write(wav_path, sample_rate, audio_np)
+            _save_video_ffmpeg(
+                self.save_file_path,
+                self._frames(),
+                fps=fps,
+                quality=quality,
+                x264_preset=x264_preset,
+                audio_path=wav_path,
+            )
+        except BaseException as exc:
+            self._error = exc
+            while not self._ended:
+                self._ended = self._queue.get() is None
+        finally:
+            _remove_quietly(wav_path)
+
+
 def _try_save_cuda_video_direct(
     *,
     save_file_path: str,
@@ -872,18 +1032,21 @@ def _maybe_mux_audio_into_mp4(
 
 def _save_video_ffmpeg(
     save_file_path: str,
-    frames: list,
+    frames: Iterable[Any],
     *,
     fps: int,
     quality: float,
     x264_preset: Optional[str] = None,
     audio_path: Optional[str] = None,
 ) -> None:
-    if not frames:
+    # Any iterable: ffmpeg starts once the first frame is there.
+    frames = iter(frames)
+    first_frame = next(frames, None)
+    if first_frame is None:
         raise ValueError("video output requires at least one frame")
     if not 1 <= quality <= 10:
         raise ValueError("video quality must be between 1 and 10")
-    first_frame = np.asarray(frames[0])
+    first_frame = np.asarray(first_frame)
     height, width = first_frame.shape[:2]
     channels = first_frame.shape[2] if first_frame.ndim == 3 else 1
     pixel_format = {1: "gray", 3: "rgb24", 4: "rgba"}[channels]
@@ -931,7 +1094,7 @@ def _save_video_ffmpeg(
             stderr=stderr,
         ) as process:
             try:
-                for frame in frames:
+                for frame in itertools.chain([first_frame], frames):
                     frame = np.asarray(frame)
                     if frame.shape != first_frame.shape or frame.dtype != np.uint8:
                         raise ValueError(

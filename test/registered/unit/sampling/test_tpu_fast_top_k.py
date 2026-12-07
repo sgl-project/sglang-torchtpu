@@ -1323,6 +1323,7 @@ class TestTpuLmHeadRowBuckets(CustomTestCase):
         processor.rl_on_policy_target = None
         processor.do_tensor_parallel_all_gather_dp_attn = False
         processor.do_tensor_parallel_all_gather = False
+        processor.defer_verify_gather = False
         processor.logit_scale = None
         processor.final_logit_softcapping = 30.0
         processor.vocab_size = 32

@@ -32,9 +32,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     denoise_loop,
     packed_sequence,
 )
-from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages import (
-    comfyui_step,
-)
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.utils import torch_compile
 from sglang.multimodal_gen.test.single_test_file.component_accuracy.utils import (
@@ -43,7 +40,8 @@ from sglang.multimodal_gen.test.single_test_file.component_accuracy.utils import
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
-from sglang_tpu.multimodal_gen import minimax_h3, worker
+from sglang_tpu.multimodal_gen import worker
+from sglang_tpu.multimodal_gen.minimax_h3 import patches as minimax_h3
 from sglang_tpu.multimodal_gen.platform import TpuOOTPlatform
 
 register_tpu_ci(
@@ -162,8 +160,8 @@ def _tpu_compile_path():
     """The TPU worker's H3 patches and compile path, restored afterwards."""
     with contextlib.ExitStack() as stack:
         for target, name in (
-            (packed_sequence, "MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT"),
-            (comfyui_step, "MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT"),
+            # The ComfyUI layout pads through packed_sequence's function.
+            (packed_sequence, "minimax_h3_padded_seq_len"),
             (dit, "_minimax_h3_attention_core_bcg"),
             (dit.MiniMaxH3DiTModel, "_compile_conditions"),
             (dit.MiniMaxH3DiTModel, "_embed"),
