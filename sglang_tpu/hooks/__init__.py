@@ -107,6 +107,7 @@ from sglang_tpu.hooks.pp_output_copy import (
     send_copied_outputs,
     send_copied_prefill_outputs,
 )
+from sglang_tpu.hooks.qsa_dense import hook_specs as qsa_dense_hooks
 from sglang_tpu.hooks.routed_experts_capture import (
     device_cache_on_every_rank,
     skip_readback_without_host_cache,
@@ -525,6 +526,8 @@ HOOKS: list[tuple] = [
 HOOKS.extend(dsv4_hooks())
 
 HOOKS.extend(host_padding_hooks())
+
+HOOKS.extend(qsa_dense_hooks())
 
 HOOKS.extend(hicache_swa_metrics_hooks())
 
