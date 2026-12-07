@@ -11035,7 +11035,7 @@ def _ragged_paged_attention_kernel_loop(
         and not _sb_ring_covers_all
         and prefix_topk_ref is not None
         and cu_qgrps_ref is not None
-        and prefix_topk_slices in (2, 4, 8)
+        and prefix_topk_slices in (2, 4, 8, 12, 16)
         and prefix_topk_sink_slices > 0
         and prefix_static_sink_slices <= 0
         and sb_max_fit >= 1
@@ -17689,7 +17689,7 @@ def ragged_paged_attention(
             and not use_vt_fp8_v2
             and not debug_mode
             and _prefill_topk_in_kernel
-            and _prefill_topk_slices in (2, 4, 8)
+            and _prefill_topk_slices in (2, 4, 8, 12, 16)
             and (0 < _prefill_topk_sink_slices <= _prefill_topk_slices)
             and is_compact_2d_qkv
             and (page_size % 256 == 0)

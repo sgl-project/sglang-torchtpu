@@ -1010,7 +1010,22 @@ def _invoke_v3_kernel(
                 per_seq_kv_capacity >= 131072
                 or (topk_quest_intra_env is not None and topk_quest_intra_env.get())
             ):
-                topk_kpool = 4
+                eff_bkv_sz = int(extra["m_block_sizes"][1])
+                topk_quest_on = bool(extra.get("_prefill_topk_quest", False))
+                topk_quest_intra_on = bool(
+                    extra.get("_prefill_topk_quest_intra", False)
+                )
+                topk_kpool = (
+                    8
+                    if (
+                        eff_bkv_sz == 16384
+                        and (
+                            is_tp16_sq_target
+                            or not (topk_quest_on and topk_quest_intra_on)
+                        )
+                    )
+                    else 4
+                )
             else:
                 topk_kpool = 1
             if topk_kpool > 1:
