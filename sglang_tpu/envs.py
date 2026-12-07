@@ -146,7 +146,12 @@ class TpuEnvs:
     # Needs TPU, Ulysses over the whole world, ring 1, TP 1 and resident bf16
     # blocks (no FSDP, DiT offload, LoRA, Cache-DiT, Spectrum, AdaLN cache or
     # torch.compile); otherwise sglang's blocks run. The kernel takes over the
-    # blocks' projection weights at load.
+    # blocks' projection weights at load. On tpu7x: 1, 2 and 4 chips (Ulysses
+    # 2, 4 and 8) split the 56 heads; 8 chips (Ulysses 16, a 2x2x2 slice over
+    # two hosts) run them padded to 64 with zero-weight heads
+    # (minimax_h3/megakernel/pack.py padded_heads); sglang's blocks cannot
+    # split them 16 ways, so there a refused kernel fails startup. The launch
+    # recipe with each layout's options: benchmark/tpu/diffusion/minimax_h3.sh.
     SGLANG_TPU_ENABLE_H3_MEGAKERNEL = EnvBool(False)
     # H3 megakernel: rows a device the packed sequence pads to when a request
     # fits them (a multiple of 128). Unset: the kernel's padded_rows rule. With
@@ -190,8 +195,8 @@ class TpuEnvs:
     # grouping goes with the tiling, so it is a choice: at most one of
     # WIDE_KV: phase B moves and walks the keys two 2,048-key tiles at a time
     # (4,096-key DMAs and key steps, each run as the same 2,048- and 1,024-key
-    # sub-blocks) at 8 x 4,864, 2 x 19,456 and 2 x 19,200 rows: half the key
-    # steps, the same bits.
+    # sub-blocks) at 16 x 2,432, 8 x 4,864, 2 x 19,456 and 2 x 19,200 rows:
+    # half the key steps, the same bits.
     SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV = EnvBool(False)
     # WIDE_KV_ONLINE: the same for the online softmax only, also at 4 x 9,600
     # rows.
@@ -219,6 +224,18 @@ class TpuEnvs:
     # of MB.
     SGLANG_TPU_ENABLE_PROFILE_AUTO = EnvBool(False)
     SGLANG_TPU_PROFILE_AUTO_STEPS = EnvInt(5)
+    # MiniMax-H3 video VAE decode on TPU (multimodal_gen/minimax_h3/vae_opt.py),
+    # off by default; taken by requests whose quality tier allows the VAE fast
+    # path ("lossless", the default, and "high"; "exact" keeps the module
+    # path). Each moves rounding, at least as precise as the path it replaces.
+    # The ViT decoder's x_embedder and proj_out in fp32 outside autocast, as
+    # the released decoder runs them.
+    SGLANG_TPU_ENABLE_H3_VAE_FP32_PROJECTIONS = EnvBool(False)
+    # Each ViT decoder block as five Pallas calls (minimax_h3/kernels/vae_fused.py
+    # and the flash kernel of minimax_h3/kernels/vae_attention.py), f32 inside
+    # with one fp16 rounding where the stock block has 13; holds int16 (and,
+    # where memory allows, exact bf16 hi + lo) copies of the block weights.
+    SGLANG_TPU_OPT_H3_VAE_FUSED_LINEARS = EnvBool(False)
     # MiniMax-H3: prompt token counts whose length-shaped programs every rank
     # compiles at startup (multimodal_gen/minimax_h3/text_warmup.py), e.g.
     # "24-64" or "36-47,64": one synthetic t2va warmup request a length (a

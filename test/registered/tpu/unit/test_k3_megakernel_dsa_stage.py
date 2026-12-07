@@ -48,9 +48,9 @@ from sglang_tpu.attention.pallas.mla_sparse.kernel import (
     sparse_ragged_paged_attention,
 )
 from sglang_tpu.attention.pallas.util import quantize_fp8_ue8m0
-from sglang_tpu.k3_megakernel.config import Topology
-from sglang_tpu.k3_megakernel.kernel.stages import dsa as D
-from sglang_tpu.k3_megakernel.kernel.stages.mla import SM_SCALE, MlaStage
+from sglang_tpu.megakernels.k3_megakernel.config import Topology
+from sglang_tpu.megakernels.k3_megakernel.kernel.stages import dsa as D
+from sglang_tpu.megakernels.k3_megakernel.kernel.stages.mla import SM_SCALE, MlaStage
 
 H, DH, K = D.HEADS, D.HEAD_DIM, D.TOPK
 WEIGHT_SCALE = DH**-0.5

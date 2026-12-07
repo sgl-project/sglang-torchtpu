@@ -30,7 +30,7 @@ class TestSptpRpaSchedule(CustomTestCase):
         import numpy as np
 
         from sglang_tpu.attention.pallas.batched_rpa import schedule
-        from sglang_tpu.muse_megakernel.prefill.sptp import rpa
+        from sglang_tpu.megakernels.muse_megakernel.prefill.sptp import rpa
         from sglang_tpu.pallas_export import tpu_info_for_cpu_export
 
         with tpu_info_for_cpu_export():
