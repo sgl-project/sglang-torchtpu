@@ -1413,11 +1413,13 @@ def _kn_chip_sharded_impl(
                 if outer_b2_nobar:
                     next_in_b2 = outer_b2_next_in
                     qkv_b2 = next(b2_it)
-                    moe_full_b2 = next(b2_it)
+                    moe_full_b2 = None if alias_b3_s3_moe_in_ffn else next(b2_it)
                     mate_tok_b2 = outer_b2_mate_tok
                     my_p_b2 = next(b2_it)
                     rec_p_b2 = outer_b2_recv_pair
                     ffn_p_b2 = next(b2_it)
+                    if alias_b3_s3_moe_in_ffn:
+                        moe_full_b2 = ffn_p_b2.at[:, pl.ds(0, half)]
                 elif alias_b3_s3_moe_in_ffn:
                     next_in_b2 = next(b2_it)
                     qkv_b2 = next(b2_it)
@@ -2485,19 +2487,22 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             if outer_b1_nobar_tp8
             else ()
         )
+        max_slot_pg_ob2 = 20 if (world_size == 8 and rows > 256) else 64
         outer_b2_nobar = (
-            (world_size == 16)
+            (world_size in (8, 16))
             and (not st["interpret_mode"])
             and (
-                ((rows <= 256) and (st["config"].tile_m < 128))
+                ((world_size == 16) and (rows <= 256) and (st["config"].tile_m < 128))
                 or (
                     (rows <= 512)
                     and (st["next_in_fp8_act_scale"] is not None)
                     and (st["num_replicas"] <= 8)
-                    and (max(plan_swa["slot_pg"], plan_ful["slot_pg"]) <= 64)
+                    and (max(plan_swa["slot_pg"], plan_ful["slot_pg"]) <= max_slot_pg_ob2)
                     and (not any_quest)
-                    and (not split_b2_rpad_swa)
-                    and (not split_b2_rpad_ful)
+                    and (
+                        (world_size == 8 and (not kv_pack_bd4))
+                        or ((not split_b2_rpad_swa) and (not split_b2_rpad_ful))
+                    )
                     and (st["config"].tile_m <= 128)
                 )
             )
@@ -2505,7 +2510,6 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         b3_s3_outer_ici = ()
         alias_b3_s3_moe_in_ffn = bool(
             (world_size == 8)
-            and (not outer_b2_nobar)
             and (not st["interpret_mode"])
             and st["sharded_moe_in"]
             and (st["hidden"] == 8192)
@@ -2518,10 +2522,14 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 eff_b3_scope3_shapes[5],
             )
             eff_b3_scope3_shapes = (
-                eff_b3_scope3_shapes[1],
-                eff_b3_scope3_shapes[2],
-                eff_b3_scope3_shapes[4],
-                *eff_b3_scope3_shapes[6:],
+                (eff_b3_scope3_shapes[1], eff_b3_scope3_shapes[4], *eff_b3_scope3_shapes[6:])
+                if alias_b3_s3_moe_in_ffn
+                else (
+                    eff_b3_scope3_shapes[1],
+                    eff_b3_scope3_shapes[2],
+                    eff_b3_scope3_shapes[4],
+                    *eff_b3_scope3_shapes[6:],
+                )
             )
         elif alias_b3_s3_moe_in_ffn:
             # TP=8 B2(r_pair>=48) consumes moe_full_b2+mate_tok_b2 before post_pair_full (ffn_p_b2).
