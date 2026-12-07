@@ -38,6 +38,9 @@ class _FakeStore:
     def get(self, key):
         return self.values[key]
 
+    def check(self, keys):
+        return all(key in self.values for key in keys)
+
     def delete_key(self, key):
         del self.values[key]
 
@@ -171,6 +174,20 @@ class TestReceiverFactory(CustomTestCase):
             )
         self.assertIsInstance(receiver, WeightUpdateReceiver)
         self.assertEqual((receiver._src_slice_rank, receiver._slice_rank), (2, 6))
+
+    def test_receiver_takes_the_source_the_trainer_posted(self):
+        # a 2-rank trainer feeding a TP4 engine at slice ranks 2-5: TP rank 2 hears from slice rank 0
+        store = _FakeStore()
+        store.set(shared_slice.source_rank_key(4), "0")
+        with patch.object(
+            shared_slice,
+            "_state",
+            shared_slice._State(backend=object(), store=store, slice_rank=4),
+        ):
+            receiver = TpuSRTPlatform.create_weight_update_receiver(
+                None, shared_slice.BACKEND_NAME, tp_rank=2
+            )
+        self.assertEqual((receiver._src_slice_rank, receiver._slice_rank), (0, 4))
 
 
 if __name__ == "__main__":
