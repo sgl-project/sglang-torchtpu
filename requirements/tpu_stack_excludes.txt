@@ -10,4 +10,4 @@
 # points torch_tpu's pip hub at this lock's hub via override_repo.
 torch_tpu==0.2.0
 # Keep in sync with python/pyproject_tpu.toml (minimum >= dev20261110081704).
-tpu-sync-torch==0.0.1.dev20261112081648
+tpu-sync-torch==0.1.2.dev20261207081927
