@@ -11267,3 +11267,96 @@ def test_w77_pallas_count_ranks_and_zero_psum_ovf():
     finally:
         jax.clear_caches()
         gc.collect()
+
+
+def test_w78_compact_local_sort_1m_ep16():
+    """Verify EP=16 c128k (T_global=131,072, n_flat=1,048,576) compact local keys + large bitonic sort 0-ULP parity & AOT."""
+    import gc
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import (
+        pipeline as pl,
+        routing_pallas as rp,
+    )
+
+    rng = np.random.default_rng(78)
+    with jax.default_device(jax.devices("cpu")[0]):
+        interp = pltpu.InterpretParams(detect_races=True, uninitialized_memory="nan")
+        t_glob, ep, n_loc = 131072, 16, 20
+        ids = rng.integers(0, ep * n_loc, size=(t_glob, 8), dtype=np.int32)
+        ids[::17, 0] = ep * n_loc  # active sentinel test
+        for rot in (False, True):
+            for my_id_i in (0, 7):
+                go_v = jnp.int32(my_id_i * n_loc)
+                me_v = jnp.int32(my_id_i)
+                g_j = jnp.asarray(ids, dtype=jnp.int32)
+                o32, o_mid, tier = rp.pallas_compact_local_packed_keys(
+                    g_j, go_v, me_v, num_local_experts=n_loc, ep_size=ep, rotate_rs=rot, interpret=interp
+                )
+                assert int(tier) == 0, f"Expected tier=0 at T=131072 ep=16, got {int(tier)}"
+                got_lhs = rp.pallas_bitonic_sort_decode_large_keys(
+                    o32, me_v, num_tokens=t_glob, chunk_size=t_glob // ep, ep_size=ep, num_local_experts=n_loc, rotate_rs=rot, interpret=interp
+                )
+                got_lhs = jnp.pad(got_lhs, (0, t_glob * 8 - int(got_lhs.shape[0])))
+                # Also verify Tier-1 o_mid (262,144) bitonic sort decode
+                got_mid = rp.pallas_bitonic_sort_decode_large_keys(
+                    o_mid, me_v, num_tokens=t_glob, chunk_size=t_glob // ep, ep_size=ep, num_local_experts=n_loc, rotate_rs=rot, interpret=interp
+                )
+                got_mid = jnp.pad(got_mid, (0, t_glob * 8 - int(got_mid.shape[0])))
+                # Verify 0-ULP parity on all active local slots [:n_act] + safe zero-masked tail
+                with patch.dict(os.environ, {"SGLANG_TPU_MUSE_KERNEL_COMPACT_LOCAL_SORT": "0", "SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL": "1", "SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS": "2" if rot else "0"}):
+                    ref_lhs, gs_ref, _, _ = pl.compute_block_scatter_routing(
+                        g_j, go_v, me_v, ep_size=ep, num_local_experts=n_loc, topk=8, has_pad_sentinel=True
+                    )
+                n_act = int(jnp.sum(gs_ref))
+                got_lhs_np, got_mid_np, ref_np = np.asarray(got_lhs), np.asarray(got_mid), np.asarray(ref_lhs)
+                assert np.array_equal(got_lhs_np[:n_act], ref_np[:n_act]), f"Tier-0 mismatch rot={rot} my_id={my_id_i}"
+                assert np.all(got_lhs_np[n_act:] == 0)
+                assert np.array_equal(got_mid_np[:n_act], ref_np[:n_act]), f"Tier-1 mismatch rot={rot} my_id={my_id_i}"
+                assert np.all(got_mid_np[n_act:] == 0)
+
+    try:
+        with (
+            patch.dict(os.environ, {"SGLANG_TPU_MUSE_KERNEL_PALLAS_SORTFREE_ROUTING": "1", "SGLANG_TPU_MUSE_KERNEL_COMPACT_LOCAL_SORT": "1", "SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL": "1", "SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS": "2"}),
+            patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            tpu_info_for_cpu_export(),
+            jax.default_device(jax.devices("cpu")[0]),
+        ):
+            topo = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+            mesh = Mesh(np.array(topo.devices), ("model",))
+            sh_r = NamedSharding(mesh, P())
+            g_s = jax.ShapeDtypeStruct((131072, 8), jnp.int32, sharding=sh_r)
+            l_s = jax.ShapeDtypeStruct((8192, 8), jnp.int32, sharding=sh_r)
+            go_s = jax.ShapeDtypeStruct((), jnp.int32, sharding=sh_r)
+            me_s = jax.ShapeDtypeStruct((), jnp.int32, sharding=sh_r)
+
+            def _route_1m(g_, l_, go_, me_):
+                inv_p, gs, gstart, trecv, ck = rp.pallas_local_inv_perm_and_counts(
+                    l_, g_, go_, me_, ep_size=16, num_local_experts=20, total_id_buckets=321,
+                    has_pad_sentinel=True, zero_local_start=True, emit_compact_keys=True, compact_rotate_rs=True,
+                )
+                lhs, _, _, _ = pl.compute_block_scatter_routing(
+                    g_, go_, me_, ep_size=16, num_local_experts=20, topk=8, has_pad_sentinel=True, precomputed_counts=(gs, gstart, trecv, ck),
+                )
+                return lhs, inv_p
+
+            jxp_txt = str(jax.make_jaxpr(
+                lambda g_, l_, go_, me_: jax.shard_map(_route_1m, mesh=mesh, in_specs=(P(), P(), P(), P()), out_specs=(P(), P()), check_vma=False)(g_, l_, go_, me_)
+            )(g_s, l_s, go_s, me_s))
+            assert "pallas_moe_sortfree_route_ck_rrs" in jxp_txt
+            assert "pallas_bitonic_sort_decode_131072_rot" in jxp_txt
+            assert "pallas_bitonic_sort_decode_262144_rot" in jxp_txt
+            # Only the Tier-2 switch fallback branch contains a raw XLA sort
+            assert jxp_txt.count("sort[") == 1
+            comp = jax.jit(
+                lambda g_, l_, go_, me_: jax.shard_map(_route_1m, mesh=mesh, in_specs=(P(), P(), P(), P()), out_specs=(P(), P()), check_vma=False)(g_, l_, go_, me_)
+            ).lower(g_s, l_s, go_s, me_s).compile()
+            ma = comp.memory_analysis()
+            assert ma.generated_code_size_in_bytes > 0
+    finally:
+        jax.clear_caches()
+        gc.collect()

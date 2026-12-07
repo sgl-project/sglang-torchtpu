@@ -5430,6 +5430,9 @@ def test_w49_pipeline_b1_b2_in_kernel_xor1_ag_routing_and_fallback():
         assert sum(1 for l in eb.splitlines() if "f8e4m3fn" in l and "all-gather" in l) == 0
         assert sum(1 for l in eb.splitlines() if "f8e4m3fn" in l and "reshape(" in l) == 0
 
+    hlo16_4k = _compile_pipe("tpu7x=2x2x2", 16, 4096, "auto")
+    assert "_r0_512_" in hlo16_4k and "_r3584_4096_" in hlo16_4k and "_ag16_nw" not in hlo16_4k
+
     hlo16_leg = _compile_pipe("tpu7x=2x2x2", 16, 1536, "legacy")
     assert "_r0_256_" in hlo16_leg and "_r1280_1536_" in hlo16_leg and "_ag16_nw" not in hlo16_leg
 

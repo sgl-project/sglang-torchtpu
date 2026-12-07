@@ -502,7 +502,7 @@ def _sort_local_packed_lhs_indices(
     if (
         compact_mode == 1
         and topk == 8
-        and 65536 <= n_flat <= 524288
+        and 65536 <= n_flat <= 1048576
         and n_flat % (128 * 128) == 0
         and 0 < num_local_experts <= 120
     ):
@@ -519,6 +519,21 @@ def _sort_local_packed_lhs_indices(
             )
 
         def _sort_o32(_):
+            if int(o32.shape[0]) in (65536, 131072):
+                from .routing_pallas import pallas_bitonic_sort_decode_large_keys
+
+                raw_tok = pallas_bitonic_sort_decode_large_keys(
+                    o32,
+                    my_id,
+                    num_tokens=num_tokens,
+                    chunk_size=chunk_size,
+                    ep_size=ep_size,
+                    num_local_experts=num_local_experts,
+                    rotate_rs=rotate_rs,
+                )
+                if raw_tok.shape[0] < n_flat:
+                    return jnp.pad(raw_tok, (0, n_flat - raw_tok.shape[0]))
+                return raw_tok
             if int(o32.shape[0]) not in (16384, 32768):
                 return _decode_sorted(jnp.sort(o32))
             from sglang_tpu.kernels.xor1_bridge_all_gather import (
@@ -539,7 +554,7 @@ def _sort_local_packed_lhs_indices(
             return raw_tok
 
         def _sort_o_mid(_):
-            if int(o_mid.shape[0]) not in (65536, 131072):
+            if int(o_mid.shape[0]) not in (65536, 131072, 262144):
                 return _decode_sorted(jnp.sort(o_mid))
             from .routing_pallas import pallas_bitonic_sort_decode_large_keys
 
@@ -2720,7 +2735,7 @@ def fused_moe_full_bridge_and_ffn(
                 pallas_sf_rt == 1
                 and int(envs.SGLANG_TPU_MUSE_KERNEL_COMPACT_LOCAL_SORT.get() or 0) == 1
                 and topk == 8
-                and 65536 <= (ep_size * t_local * topk) <= 524288
+                and 65536 <= (ep_size * t_local * topk) <= 1048576
                 and (ep_size * t_local * topk) % (128 * 128) == 0
                 and not (
                     _sf_scat == 2
@@ -3212,7 +3227,7 @@ def fused_moe_full_bridge_and_ffn(
                         or (
                             ep_size == 16
                             and (
-                                _pipe_chunks_spec == "auto"
+                                (_pipe_chunks_spec == "auto" and t_local < 4096)
                                 or (
                                     not _pipe_chunks_spec
                                     and envs.SGLANG_TPU_MUSE_KERNEL_XOR1_AG_MOE.get()

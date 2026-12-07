@@ -2778,7 +2778,7 @@ def test_w49_bitonic_sort_decode_large_keys_parity_and_aot() -> None:
 
     # 1. Direct 64K & 128K bitonic sort + decode 0-ULP parity under race-detect Interpret.
     with _tpu7x_cpu_context(interpret=False):
-        with pytest.raises(ValueError, match="65536 or 131072"):
+        with pytest.raises(ValueError, match="65536, 131072, or 262144"):
             pallas_bitonic_sort_decode_large_keys(
                 jnp.zeros((32768,), dtype=jnp.int32),
                 jnp.int32(0),

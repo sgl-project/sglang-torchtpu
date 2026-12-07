@@ -18,7 +18,7 @@ def _compact_keys_cfg(
     """Resolve static tiling config for compact local packed key extraction."""
     n_flat = t_global * topk
     n_macro = n_flat // (LANE * LANE)
-    out_mid_rows = 512 if n_macro <= 16 else 1024
+    out_mid_rows = 512 if n_macro <= 16 else (1024 if n_macro <= 32 else 2048)
     r_keep1 = min(64, (out_mid_rows // n_macro) & ~7)
     assert r_keep1 >= 24 and r_keep1 % 8 == 0
     n_stage2_blks = out_mid_rows // LANE
@@ -30,7 +30,11 @@ def _compact_keys_cfg(
         )
         else 0
     )
-    out32_rows = 128 if (n_flat // ep_size) <= 12288 else 256
+    out32_rows = (
+        128
+        if (n_flat // ep_size) <= 12288
+        else (256 if n_macro <= 32 else 1024)
+    )
     if out32_rows == 128 and (n_macro * 32) <= 128:
         r_keep1 = 32
     r_keep2 = out32_rows // n_stage2_blks
@@ -1887,7 +1891,7 @@ def pallas_compact_local_packed_keys(
     assert 0 < num_local_experts <= 120
 
     n_macro = n_flat // (LANE * LANE)
-    out_mid_rows = 512 if n_macro <= 12 else 1024
+    out_mid_rows = 512 if n_macro <= 12 else (1024 if n_macro <= 32 else 2048)
     r_keep1 = min(64, (out_mid_rows // n_macro) & ~7)
     assert r_keep1 >= 24 and r_keep1 % 8 == 0
     n_stage2_blks = out_mid_rows // LANE
@@ -1899,7 +1903,11 @@ def pallas_compact_local_packed_keys(
         )
         else 0
     )
-    out32_rows = 128 if (n_flat // ep_size) <= 12288 else 256
+    out32_rows = (
+        128
+        if (n_flat // ep_size) <= 12288
+        else (256 if n_macro <= 32 else 1024)
+    )
     if out32_rows == 128 and (n_macro * 32) <= 128:
         r_keep1 = 32
     r_keep2 = out32_rows // n_stage2_blks
@@ -2238,8 +2246,8 @@ def pallas_bitonic_sort_decode_large_keys(
     )
 
     n = int(x_1d.shape[0])
-    if n not in (65536, 131072):
-        raise ValueError(f"Expected 65536 or 131072 compacted keys, got {n}")
+    if n not in (65536, 131072, 262144):
+        raise ValueError(f"Expected 65536, 131072, or 262144 compacted keys, got {n}")
     n_blks = n // 16384  # 4 for 64K, 8 for 128K
     log2_m = n_blks.bit_length() - 1
     x_2d = x_1d.reshape(n // LANE, LANE)
