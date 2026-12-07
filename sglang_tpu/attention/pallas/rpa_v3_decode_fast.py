@@ -2720,16 +2720,70 @@ def _run_rpad_vmem_core(
             probe=probe,
         )
 
+    if pg_hbm_buf is not None:
+        pg_hbm_meta[0] = -1
+        pg_hbm_meta[1] = -1
+        pg_hbm_meta[2] = -1
+        pg_hbm_meta[3] = -1
+        pg_stride = pg_hbm_buf.shape[0] // 2
+        if num_page_indices < pg_stride:
+            raise ValueError(
+                f"pg_hbm_buf stride {pg_stride} exceeds page_indices length {num_page_indices}"
+            )
+
+        def _ensure_pg_window(slot_idx, key_id, pb_start, span_words=None):
+            dst_off = pl.multiple_of(slot_idx * pg_stride, 128)
+            need_span = pg_stride if span_words is None else span_words
+            cached_off = pg_hbm_meta[2 + slot_idx]
+            out_of_win = (
+                (cached_off < 0)
+                | (pb_start < cached_off)
+                | (jnp.minimum(pb_start + need_span, num_page_indices) > cached_off + pg_stride)
+            )
+
+            @pl.when(out_of_win)
+            def _load_pg_win():
+                max_off = jnp.maximum((num_page_indices - pg_stride) & jnp.int32(~127), 0)
+                off_al = pl.multiple_of(jnp.clip(pb_start & jnp.int32(~127), 0, max_off), 128)
+                pltpu.make_async_copy(
+                    page_indices_ref.at[pl.ds(off_al, pg_stride)],
+                    pg_hbm_buf.at[pl.ds(dst_off, pg_stride)],
+                    pg_hbm_sem.at[0],
+                ).start()
+                pltpu.make_async_copy(
+                    page_indices_ref.at[pl.ds(off_al, pg_stride)],
+                    pg_hbm_buf.at[pl.ds(dst_off, pg_stride)],
+                    pg_hbm_sem.at[0],
+                ).wait()
+                pg_hbm_meta[slot_idx] = -1 if key_id is None else key_id
+                pg_hbm_meta[2 + slot_idx] = off_al
+
+            return dst_off, pg_hbm_meta[2 + slot_idx]
+
     def start_fetch_pages(seq_pg_base, n_pages, slot, *, use_quest_smem: bool | jax.Array = False, quest_off: int = 0):
+        pg_ref_use = page_indices_ref
+        n_pg_use = num_page_indices
+        pg_base_use = seq_pg_base
+        if pg_hbm_buf is not None:
+            is_raw_pg = (~jnp.asarray(use_quest_smem, dtype=jnp.bool_)) & (seq_pg_base >= 0)
+
+            @pl.when(is_raw_pg)
+            def _load_pg_win():
+                _ensure_pg_window(0, None, seq_pg_base, n_pages)
+
+            pg_ref_use = pg_hbm_buf.at[pl.ds(pl.multiple_of(0, 128), pg_stride)]
+            n_pg_use = pg_stride
+            pg_base_use = jnp.where(is_raw_pg, seq_pg_base - pg_hbm_meta[2], seq_pg_base)
+
         _start_fetch_bkv_pages(
-            seq_pg_base,
+            pg_base_use,
             n_pages,
             slot,
             kv_cache_hbm_ref=kv_cache_hbm_ref,
             bkv_vmem_ref=bkv_vmem_ref,
             bkv_sems=bkv_sems,
-            page_indices_ref=page_indices_ref,
-            num_page_indices=num_page_indices,
+            page_indices_ref=pg_ref_use,
+            num_page_indices=n_pg_use,
             cfg=cfg,
             interpret_mode=interpret_mode,
             probe=probe,
@@ -2969,12 +3023,12 @@ def _run_rpad_vmem_core(
 
     def _quest_score_to_row(
         seq_pg_base, valid_pgs, q_row_start, n_seqs_q, max_n_seqs_q: int, sublane_idx: int,
-        *, write_vmem: bool = True,
+        *, write_vmem: bool = True, pg_smem_ref=None, pg_smem_off=0,
     ):
         """DMAs k_summary for valid_pgs, scores Q_pn @ K_mm.T with std_norm, and writes row max into sublane_idx."""
         if not has_quest:
             return None
-        _quest_start_kmm_dma(0, seq_pg_base, valid_pgs)
+        _quest_start_kmm_dma(0, seq_pg_base, valid_pgs, pg_smem_ref=pg_smem_ref, pg_smem_off=pg_smem_off)
         return _quest_score_kmm_slot(
             0, valid_pgs, q_row_start, n_seqs_q, max_n_seqs_q, sublane_idx, write_vmem=write_vmem
         )
@@ -3155,7 +3209,10 @@ def _run_rpad_vmem_core(
             else:
                 written_cnt_smem_ref[smem_dst + top_k - n_tail_pg + ti_k] = pg_id
 
-    def _quest_extract_row(sublane_idx: int, seq_pg_base, valid_pgs, out_smem_off, *, tie_mask=None):
+    def _quest_extract_row(
+        sublane_idx: int, seq_pg_base, valid_pgs, out_smem_off,
+        *, tie_mask=None, pg_smem_ref=None, pg_smem_off=0,
+    ):
         """Extracts sink + bisect-packed middle + tail physical page/sub-page IDs for sublane_idx into SMEM."""
         if not has_quest:
             return
@@ -3168,7 +3225,7 @@ def _run_rpad_vmem_core(
         top_k_items = top_k * q_sub_mult
         n_sink_items = n_sink_pg * q_sub_mult
         target_k = (top_k - n_sink_pg - n_tail_pg) * q_sub_mult
-        _quest_init_sink_cursor(seq_pg_base, out_smem_off)
+        _quest_init_sink_cursor(seq_pg_base, out_smem_off, pg_smem_ref=pg_smem_ref, pg_smem_off=pg_smem_off)
 
         def _scan_t_pass(col_idx: int):
             wt = _quest_words_t_ref()
@@ -3188,7 +3245,10 @@ def _run_rpad_vmem_core(
 
                         @pl.when(wk != 0)
                         def _sw(_wk=wk, _wp=word_p):
-                            _quest_scan_word(_wk, tile_p0 + _wp, seq_pg_base, out_smem_off)
+                            _quest_scan_word(
+                                _wk, tile_p0 + _wp, seq_pg_base, out_smem_off,
+                                pg_smem_ref=pg_smem_ref, pg_smem_off=pg_smem_off,
+                            )
 
         def _scan_packed_words():
             @pl.loop(0, n_words)
@@ -3199,7 +3259,10 @@ def _run_rpad_vmem_core(
 
                 @pl.when(wv != 0)
                 def _scan_w():
-                    _quest_scan_word(wv, base_p, seq_pg_base, out_smem_off)
+                    _quest_scan_word(
+                        wv, base_p, seq_pg_base, out_smem_off,
+                        pg_smem_ref=pg_smem_ref, pg_smem_off=pg_smem_off,
+                    )
 
                 quest_words_vmem_ref[:, :] = _roll_lanes_fast(
                     quest_words_vmem_ref[:, :], 127, interpret_mode=interpret_mode
@@ -3220,22 +3283,32 @@ def _run_rpad_vmem_core(
                     _quest_pack_mask_to_words(tie_mask)
                     _scan_packed_words()
 
-        _quest_write_tail(seq_pg_base, valid_pgs, out_smem_off)
+        _quest_write_tail(seq_pg_base, valid_pgs, out_smem_off, pg_smem_ref=pg_smem_ref, pg_smem_off=pg_smem_off)
 
-    def _quest_select_pages(seq_pg_base, valid_pgs, q_row_start, n_seqs_q, max_n_seqs_q: int, out_smem_off):
+    def _quest_select_pages(
+        seq_pg_base, valid_pgs, q_row_start, n_seqs_q, max_n_seqs_q: int, out_smem_off,
+        *, pg_smem_ref=None, pg_smem_off=0,
+    ):
         """Selects top-K physical pages (or 4*top-K 128-tok sub-pages) via bisection + bit-pack."""
         if not has_quest:
             return
+        if pg_smem_ref is None and pg_hbm_buf is not None:
+            dst_q, pg_smem_off = _ensure_pg_window(0, None, seq_pg_base, valid_pgs)
+            pg_smem_ref = pg_hbm_buf.at[pl.ds(dst_q, pg_stride)]
         q_buf_items = quest_kmm_vmem_ref.shape[1] * q_sub_mult
         row_0 = _quest_score_to_row(
-            seq_pg_base, valid_pgs, q_row_start, n_seqs_q, max_n_seqs_q, 0, write_vmem=False
+            seq_pg_base, valid_pgs, q_row_start, n_seqs_q, max_n_seqs_q, 0,
+            write_vmem=False, pg_smem_ref=pg_smem_ref, pg_smem_off=pg_smem_off,
         )
         tie_m = _quest_bisect_and_pack(
             jnp.broadcast_to(valid_pgs, (8, q_buf_items)),
             raw_sc=jnp.broadcast_to(row_0, (8, q_buf_items)),
             two_pass=use_quest_sub,
         )
-        _quest_extract_row(0, seq_pg_base, valid_pgs, out_smem_off, tie_mask=tie_m)
+        _quest_extract_row(
+            0, seq_pg_base, valid_pgs, out_smem_off,
+            tie_mask=tie_m, pg_smem_ref=pg_smem_ref, pg_smem_off=pg_smem_off,
+        )
 
     def _store_kv_write_pair(w_idx, dst_pg, pair_r, packed_1x128):
         if interpret_mode:
@@ -3308,6 +3381,13 @@ def _run_rpad_vmem_core(
         @pl.when(active)
         def _():
             seq_base = _pow2_cdiv(cu_kv_lens_ref[seq], page_size)
+
+            def _kv_wr_pg(pg_off):
+                if pg_hbm_buf is not None:
+                    dst_w, off_w = _ensure_pg_window(0, None, pg_off, 1)
+                    return pg_hbm_buf[dst_w + jnp.clip(pg_off - off_w, 0, pg_stride - 1)]
+                return page_indices_ref[jnp.minimum(pg_off, num_page_indices - 1)]
+
             if kv_pack_bd4:
                 lane_lt_64 = lax.broadcasted_iota(jnp.int32, (1, 128), 1) < 64
                 u16_ev = [
@@ -3333,9 +3413,7 @@ def _run_rpad_vmem_core(
                 if dq == 1:
                     pos = kv_len - 1
                     pg_off = seq_base + _pow2_div(pos, page_size)
-                    dst_pg = page_indices_ref[
-                        jnp.minimum(pg_off, num_page_indices - 1)
-                    ]
+                    dst_pg = _kv_wr_pg(pg_off)
                     phys_r = _pow2_div(_pow2_mod(pos, page_size), 4)
                     slot4 = pos & 3
                     w_cur = written_cnt_smem_ref[0]
@@ -3426,9 +3504,7 @@ def _run_rpad_vmem_core(
                                 acc_u32,
                             )
                         pg_off = seq_base + _pow2_div(row_tok_base, page_size)
-                        dst_pg = page_indices_ref[
-                            jnp.minimum(pg_off, num_page_indices - 1)
-                        ]
+                        dst_pg = _kv_wr_pg(pg_off)
                         phys_r = _pow2_div(_pow2_mod(row_tok_base, page_size), 4)
                         w_cur = written_cnt_smem_ref[0]
                         _store_kv_write_pair(w_cur, dst_pg, phys_r, acc_u32)
@@ -3440,9 +3516,7 @@ def _run_rpad_vmem_core(
                 for j in range(dq):
                     pos = kv_len - dq + j
                     pg_off = seq_base + _pow2_div(pos, page_size)
-                    dst_pg = page_indices_ref[
-                        jnp.minimum(pg_off, num_page_indices - 1)
-                    ]
+                    dst_pg = _kv_wr_pg(pg_off)
                     pltpu.make_async_copy(
                         kv_merged_vmem_ref.at[pl.ds(q_row + j, 1)],
                         updated_kv_cache_hbm_ref.at[dst_pg, pl.ds(_pow2_mod(pos, page_size), 1)],
@@ -3468,9 +3542,7 @@ def _run_rpad_vmem_core(
                     j_e = 2 * p_i
                     pos_e = cache_kv + j_e
                     pg_off = seq_base + _pow2_div(pos_e, page_size)
-                    dst_pg = page_indices_ref[
-                        jnp.minimum(pg_off, num_page_indices - 1)
-                    ]
+                    dst_pg = _kv_wr_pg(pg_off)
                     pair_r = _pow2_div(_pow2_mod(pos_e, page_size), 2)
                     packed = (
                         u16_list[j_e] | (u16_list[j_e + 1] << jnp.uint32(16))
@@ -3485,7 +3557,7 @@ def _run_rpad_vmem_core(
                 w_cur = written_cnt_smem_ref[0]
                 pos_prev = cache_kv - 1
                 pg_off0 = seq_base + _pow2_div(pos_prev, page_size)
-                dst_pg0 = page_indices_ref[jnp.minimum(pg_off0, num_page_indices - 1)]
+                dst_pg0 = _kv_wr_pg(pg_off0)
                 pair_r0 = _pow2_div(_pow2_mod(pos_prev, page_size), 2)
                 if probe == "nodma":
                     prev_u16 = jnp.zeros((1, 128), jnp.uint32)
@@ -3533,9 +3605,7 @@ def _run_rpad_vmem_core(
                     j_e = 1 + 2 * t_i
                     pos_e = cache_kv + j_e
                     pg_off = seq_base + _pow2_div(pos_e, page_size)
-                    dst_pg = page_indices_ref[
-                        jnp.minimum(pg_off, num_page_indices - 1)
-                    ]
+                    dst_pg = _kv_wr_pg(pg_off)
                     pair_r = _pow2_div(_pow2_mod(pos_e, page_size), 2)
                     packed = (
                         u16_list[j_e] | (u16_list[j_e + 1] << jnp.uint32(16))
@@ -5565,36 +5635,6 @@ def _run_rpad_vmem_core(
         n_grp = cdiv(n_seqs, grp_sz)
         written_cnt_smem_ref[1] = 0
         use_quest_rg = has_quest and init_from_hoist and shared_pgs == 0
-        if pg_hbm_buf is not None:
-            pg_hbm_meta[0] = -1
-            pg_hbm_meta[1] = -1
-            pg_stride = pg_hbm_buf.shape[0] // 2
-            if num_page_indices < pg_stride:
-                raise ValueError(
-                    f"pg_hbm_buf stride {pg_stride} exceeds page_indices length {num_page_indices}"
-                )
-
-            def _ensure_pg_window(slot_idx, key_id, pb_start):
-                dst_off = pl.multiple_of(slot_idx * pg_stride, 128)
-
-                @pl.when(pg_hbm_meta[slot_idx] != key_id)
-                def _load_pg_win():
-                    max_off = jnp.maximum((num_page_indices - pg_stride) & jnp.int32(~127), 0)
-                    off_al = pl.multiple_of(jnp.clip(pb_start & jnp.int32(~127), 0, max_off), 128)
-                    pltpu.make_async_copy(
-                        page_indices_ref.at[pl.ds(off_al, pg_stride)],
-                        pg_hbm_buf.at[pl.ds(dst_off, pg_stride)],
-                        pg_hbm_sem.at[0],
-                    ).start()
-                    pltpu.make_async_copy(
-                        page_indices_ref.at[pl.ds(off_al, pg_stride)],
-                        pg_hbm_buf.at[pl.ds(dst_off, pg_stride)],
-                        pg_hbm_sem.at[0],
-                    ).wait()
-                    pg_hbm_meta[slot_idx] = key_id
-                    pg_hbm_meta[2 + slot_idx] = off_al
-
-                return dst_off, pg_hbm_meta[2 + slot_idx]
 
         if use_quest_rg:
             use_kmm_dbl = quest_kmm_vmem_ref.shape[0] >= 2
@@ -5605,7 +5645,10 @@ def _run_rpad_vmem_core(
                 q_buf_items = q_buf_pg * q_sub_mult
                 if pg_hbm_buf is not None:
                     _, _, _, _, _, _, pb0_bi = seq_info(base_seq + bi * 8)
-                    _, q_pg_off = _ensure_pg_window(0, -2 - bi, pb0_bi)
+                    last_bi = jnp.minimum(base_seq + bi * 8 + 7, base_seq + n_seqs - 1)
+                    _, _, _, _, _, tpg_l_bi, pb_l_bi = seq_info(last_bi)
+                    span_bi = jnp.clip(pb_l_bi + tpg_l_bi - pb0_bi, 1, pg_stride)
+                    _, q_pg_off = _ensure_pg_window(0, -2 - bi, pb0_bi, span_bi)
                     q_pg_win = pg_hbm_buf.at[pl.ds(0, pg_stride)]
                 else:
                     q_pg_win, q_pg_off = None, 0
@@ -5860,7 +5903,10 @@ def _run_rpad_vmem_core(
             n_phys_pages = kv_cache_hbm_ref.shape[0]
             if pg_hbm_buf is not None:
                 _, _, _, _, _, _, pb0_g = seq_info(base_seq + grp_sz * g_idx)
-                dst_off, pg_off_al = _ensure_pg_window(g_idx & 1, g_idx, pb0_g)
+                last_g = jnp.minimum(base_seq + grp_sz * g_idx + grp_sz - 1, base_seq + n_seqs - 1)
+                _, _, _, _, _, tpg_lg, pb_lg = seq_info(last_g)
+                span_g = jnp.clip(pb_lg + tpg_lg - pb0_g, 1, pg_stride)
+                dst_off, pg_off_al = _ensure_pg_window(g_idx & 1, g_idx, pb0_g, span_g)
 
                 def _read_pg(idx_g):
                     return pg_hbm_buf[dst_off + jnp.clip(idx_g - pg_off_al, 0, pg_stride - 1)]
