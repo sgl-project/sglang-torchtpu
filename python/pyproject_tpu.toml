@@ -85,7 +85,7 @@ dependencies = [
   # - jax and jaxlib must be compatible with libtpu.
   # - tpu-sync-torch's native extension links torch_tpu's per-torch-version
   #   glue library, so it must be upgraded and validated with torch_tpu.
-  "torch_tpu==0.3.0.dev20261207200533",
+  "torch_tpu==0.3.0",
   # PJRT raw-transfer / KV-cache DMA engine backing the raiden disaggregation
   # connector (sglang/srt/disaggregation/raiden/) and the raiden HiCache
   # transfer backend (sglang/srt/hardware_backend/tpu/raiden_transfer.py).

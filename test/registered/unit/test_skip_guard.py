@@ -14,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from sglang.test.ci import skip_guard
-from sglang.test.ci.chip_parallel import run_files_chip_parallel
+from sglang.test.ci.chip_parallel import _worker_env, run_files_chip_parallel
 from sglang.test.ci.ci_register import HWBackend, register_cpu_ci
 from sglang.test.ci.ci_utils import TestFile, run_unittest_files
 from sglang.test.test_utils import CustomTestCase
@@ -32,7 +32,13 @@ _UNITTEST_ALL_SKIPPED = """
         def test_b(self):
             pass
 
-    if __name__ == "__main__":
+        def test_chip_parallel_worker_env_pins_both_tpu_visible_vars(self):
+        env = _worker_env(2, "/tmp/w2")
+        self.assertEqual(env["TPU_VISIBLE_CHIPS"], "2")
+        self.assertEqual(env["TPU_VISIBLE_DEVICES"], "2")
+
+
+if __name__ == "__main__":
         unittest.main()
 """
 
