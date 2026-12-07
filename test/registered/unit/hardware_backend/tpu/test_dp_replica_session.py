@@ -459,8 +459,8 @@ def test_worker_prepares_replicas_at_every_tp_size(
     assert "SGLANG_TPU_PD_COLOCATED" not in os.environ
 
 
-def test_worker_binds_pipeline_stage_devices_engine_by_engine(monkeypatch):
-    cfg = SimpleNamespace(
+def _pp2_replicas_cfg():
+    return SimpleNamespace(
         dp_size=2,
         tp_size=2,
         ep_size=2,
@@ -476,7 +476,23 @@ def test_worker_binds_pipeline_stage_devices_engine_by_engine(monkeypatch):
         shared_experts_tp_size=None,
         dist_timeout=17,
     )
+
+
+def test_pipeline_replicas_need_the_buffered_hand_off(monkeypatch):
+    """The lockstep wave routes by session rank over one engine's mesh, which
+    the second replica's ranks lie outside."""
     monkeypatch.delenv("SGLANG_PLATFORM", raising=False)
+    monkeypatch.delenv("SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF", raising=False)
+    with pytest.raises(ValueError, match="SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF"):
+        dp_replicas.validate_dp_replicas(_pp2_replicas_cfg())
+    monkeypatch.setenv("SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF", "1")
+    dp_replicas.validate_dp_replicas(_pp2_replicas_cfg())
+
+
+def test_worker_binds_pipeline_stage_devices_engine_by_engine(monkeypatch):
+    cfg = _pp2_replicas_cfg()
+    monkeypatch.delenv("SGLANG_PLATFORM", raising=False)
+    monkeypatch.setenv("SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF", "1")
     monkeypatch.setattr("sglang_tpu.tpu_platform._resolving_view", lambda args: cfg)
     platform = TpuSRTPlatform()
     platform.prepare_worker(cfg, tp_rank=1, pp_rank=1, dp_rank=1)

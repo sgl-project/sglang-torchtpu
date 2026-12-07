@@ -108,6 +108,12 @@ def validate_dp_replicas(cfg) -> None:
             cfg.nnodes == 1 or envs.SGLANG_TPU_DP_REPLICA_SHAPE.get() is not None
         ),
         "PP stages on one host": cfg.pp_size == 1 or cfg.nnodes == 1,
+        # The lockstep wave permutes over a mesh of one engine's devices by
+        # session rank, which lies outside it for every replica after the
+        # first; the buffered hand-off sends by session rank.
+        "the buffered PP hand-off (SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF=1)": (
+            cfg.pp_size == 1 or envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get()
+        ),
         "devices from 0 (--base-gpu-id 0, --gpu-id-step 1)": (
             cfg.base_gpu_id == 0 and cfg.gpu_id_step == 1
         ),
