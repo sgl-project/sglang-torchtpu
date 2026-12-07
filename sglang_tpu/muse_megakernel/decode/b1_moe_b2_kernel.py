@@ -450,25 +450,27 @@ def resolve_step_c_pg_hbm_stride(
     pages_per_seq: int,
     interpret: bool = False,
 ) -> int:
-    """Return 128-aligned SMEM group staging stride when large ``ring4k`` or ``shared*`` ``page_indices`` moves to HBM."""
+    """Return 128-aligned SMEM group staging stride when large ``page_indices`` moves to HBM."""
     from sglang_tpu.attention.pallas.rpa_v3_decode_fast import align_to
 
     cfg = plan["cfg"]
     total_pgs = max_num_seqs * pages_per_seq
     need_hbm = (total_pgs > 75_000) or (max_num_seqs >= 512 and pages_per_seq >= 128)
     sh_grp = cfg.shared_group_size or (16 if cfg.loop_kind == "shared16" else 0)
+    swa_ok = cfg.loop_kind == "swabatch" and cfg.duo_sink_tokens == 0
+    ring_ok = cfg.loop_kind == "ring4k" and cfg.ring_group_size > 1
     if (
         interpret
-        or (cfg.loop_kind != "ring4k" and sh_grp == 0)
-        or (sh_grp == 0 and cfg.ring_group_size <= 1)
+        or (not (ring_ok or sh_grp > 0 or swa_ok))
         or (not need_hbm)
         or (total_pgs % 128) != 0
     ):
         return 0
     span_seqs = max(
-        8 if plan.get("has_quest", False) else 4,
+        8 if (plan.get("has_quest", False) or swa_ok) else 4,
         cfg.ring_group_size,
         cfg.priv_group_size,
+        cfg.swabatch_group_size if swa_ok else 1,
     )
     stride = align_to(span_seqs * pages_per_seq + 256, 128)
     return stride if (total_pgs >= stride) else 0

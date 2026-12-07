@@ -2174,6 +2174,7 @@ def _start_swabatch_group_dmas(
     sliding_window: int | None,
     duo_sink_tokens: int = 0,
     alt_source=None,
+    pg_off_base: int | jax.Array = 0,
 ):
     """Starts fixed-byte (group_sz * w_pg) HBM->VMEM page DMAs for one swabatch group."""
     sem = bkv_sems.at[slot]
@@ -2253,12 +2254,12 @@ def _start_swabatch_group_dmas(
         )
         seq_meta.append(((seq < n_active) & act, npg, pb))
 
-    def _issue_dmas(kv_hbm, pg_ref, max_pg_idx: int) -> None:
+    def _issue_dmas(kv_hbm, pg_ref, max_pg_idx: int, off_base=0) -> None:
         n_phys = kv_hbm.shape[0]
         safe_pg = jnp.clip(pg_ref[max_pg_idx], 0, n_phys - 1)
         sub_info = []
         for act_seq, npg, pb in seq_meta:
-            pb_safe = jnp.where(act_seq, jnp.clip(pb, 0, max_pg_idx), jnp.int32(0))
+            pb_safe = jnp.where(act_seq, jnp.clip(pb - off_base, 0, max_pg_idx), jnp.int32(0))
             pg0 = jnp.clip(pg_ref[pb_safe], 0, n_phys - 1)
             safe_pg = jnp.where(act_seq, pg0, safe_pg)
             sub_info.append((act_seq, npg, pb_safe, pg0))
@@ -2281,12 +2282,12 @@ def _start_swabatch_group_dmas(
         dyn_is_full, alt_kv_ref, alt_pg_ref, _ = alt_source
         lax.cond(
             dyn_is_full,
-            lambda _: _issue_dmas(alt_kv_ref, alt_pg_ref, int(alt_pg_ref.shape[0]) - 1),
-            lambda _: _issue_dmas(kv_cache_hbm_ref, page_indices_ref, num_page_indices - 1),
+            lambda _: _issue_dmas(alt_kv_ref, alt_pg_ref, int(alt_pg_ref.shape[0]) - 1, 0),
+            lambda _: _issue_dmas(kv_cache_hbm_ref, page_indices_ref, num_page_indices - 1, pg_off_base),
             None,
         )
     else:
-        _issue_dmas(kv_cache_hbm_ref, page_indices_ref, num_page_indices - 1)
+        _issue_dmas(kv_cache_hbm_ref, page_indices_ref, num_page_indices - 1, pg_off_base)
 
 
 def prepare_and_start_rpad_dmas(
@@ -2328,6 +2329,7 @@ def prepare_and_start_rpad_dmas(
         or not one_block_per_seq
         or cfg.shared_group_size > 0
         or cfg.loop_kind == "shared16"
+        or getattr(jax.typeof(page_indices_ref), "memory_space", None) == pltpu.HBM
     ):
         return None
     if cfg.loop_kind == "swabatch" and cfg.u4_flat:
@@ -7813,9 +7815,17 @@ def _run_rpad_vmem_core(
                 n_phys_pages = kv_cache_hbm_ref.shape[0]
 
                 def _start_s(pg_base, sl: int):
+                    pg_ref_u = page_indices_ref
+                    n_pg_u = num_page_indices
+                    pg_b_u = pg_base
+                    if pg_hbm_buf is not None:
+                        dst_u, off_u = _ensure_pg_window(0, None, pg_base, w_pg)
+                        pg_ref_u = pg_hbm_buf.at[pl.ds(dst_u, pg_stride)]
+                        n_pg_u = pg_stride
+                        pg_b_u = pg_base - off_u
                     for p_i in range(w_pg):
-                        pg_idx = jnp.clip(pg_base + p_i, 0, num_page_indices - 1)
-                        pg = jnp.clip(page_indices_ref[pg_idx], 0, n_phys_pages - 1)
+                        pg_idx = jnp.clip(pg_b_u + p_i, 0, n_pg_u - 1)
+                        pg = jnp.clip(pg_ref_u[pg_idx], 0, n_phys_pages - 1)
                         pltpu.make_async_copy(
                             kv_cache_hbm_ref.at[pl.ds(pg, 1)],
                             bkv_vmem_ref.at[sl, pl.ds(p_i, 1)],
@@ -7839,7 +7849,12 @@ def _run_rpad_vmem_core(
                         if not skip_kv_write and probe != "nokvwrite":
                             seq_base = _pow2_cdiv(cu_kv_lens_ref[seq], page_size)
                             pos = kvl - 1
-                            dst_pg = page_indices_ref[jnp.minimum(seq_base + _pow2_div(pos, page_size), num_page_indices - 1)]
+                            pg_off_u4 = seq_base + _pow2_div(pos, page_size)
+                            if pg_hbm_buf is not None:
+                                dst_u4, off_u4 = _ensure_pg_window(0, None, pg_off_u4, 1)
+                                dst_pg = pg_hbm_buf[dst_u4 + jnp.clip(pg_off_u4 - off_u4, 0, pg_stride - 1)]
+                            else:
+                                dst_pg = page_indices_ref[jnp.minimum(pg_off_u4, num_page_indices - 1)]
                             pltpu.make_async_copy(
                                 kv_merged_vmem_ref.at[pl.ds(q_r, 1)],
                                 updated_kv_cache_hbm_ref.at[dst_pg, pl.ds(_pow2_mod(pos, page_size), 1)],
@@ -8035,29 +8050,51 @@ def _run_rpad_vmem_core(
                 n_grp = (n_active + grp_sz - 1) // grp_sz
                 w_tok = w_pg * page_size
                 ahead_g = num_slots - 1
+
+                def _issue_swa_grp(g_idx, sl):
+                    pg_ref_swa = page_indices_ref
+                    n_pg_swa = num_page_indices
+                    pg_off_swa = 0
+                    if pg_hbm_buf is not None:
+                        _, _, _, _, _, _, pb0_s = seq_info(grp_sz * g_idx)
+                        mx_end_s = pb0_s + 1
+                        for sub in range(grp_sz):
+                            seq_sub = grp_sz * g_idx + sub
+                            _, act_sub, _, _, _, npg_sub, pb_sub = seq_info(seq_sub)
+                            mx_end_s = jnp.maximum(
+                                mx_end_s,
+                                pb_sub + jnp.where((seq_sub < n_active) & act_sub, npg_sub, jnp.int32(0)),
+                            )
+                        span_s = jnp.clip(mx_end_s - pb0_s, 1, pg_stride)
+                        dst_s, pg_off_swa = _ensure_pg_window(g_idx & 1, g_idx, pb0_s, span_s)
+                        pg_ref_swa = pg_hbm_buf.at[pl.ds(dst_s, pg_stride)]
+                        n_pg_swa = pg_stride
+                    _start_swabatch_group_dmas(
+                        g_idx,
+                        sl,
+                        w_pg,
+                        group_sz=grp_sz,
+                        n_active=n_active,
+                        kv_cache_hbm_ref=kv_cache_hbm_ref,
+                        bkv_vmem_ref=bkv_vmem_ref,
+                        bkv_sems=bkv_sems,
+                        kv_lens_ref=kv_lens_ref,
+                        page_indices_ref=pg_ref_swa,
+                        cu_q_lens_ref=cu_q_lens_ref,
+                        cu_kv_lens_ref=cu_kv_lens_ref,
+                        num_page_indices=n_pg_swa,
+                        page_size=page_size,
+                        sliding_window=eff_sw,
+                        duo_sink_tokens=duo_sink_tok,
+                        alt_source=alt_source,
+                        pg_off_base=pg_off_swa,
+                    )
+
                 if not bkv_prestarted:
                     for g_init in range(ahead_g):
                         @pl.when(g_init < n_grp)
                         def _(gi=g_init):
-                            _start_swabatch_group_dmas(
-                                gi,
-                                gi,
-                                w_pg,
-                                group_sz=grp_sz,
-                                n_active=n_active,
-                                kv_cache_hbm_ref=kv_cache_hbm_ref,
-                                bkv_vmem_ref=bkv_vmem_ref,
-                                bkv_sems=bkv_sems,
-                                kv_lens_ref=kv_lens_ref,
-                                page_indices_ref=page_indices_ref,
-                                cu_q_lens_ref=cu_q_lens_ref,
-                                cu_kv_lens_ref=cu_kv_lens_ref,
-                                num_page_indices=num_page_indices,
-                                page_size=page_size,
-                                sliding_window=eff_sw,
-                                duo_sink_tokens=duo_sink_tok,
-                                alt_source=alt_source,
-                            )
+                            _issue_swa_grp(gi, gi)
                 if not hoist_done_pre_wpg:
                     precompute_hoisted_new_kv()
 
@@ -8147,25 +8184,7 @@ def _run_rpad_vmem_core(
                     fut_g = g_i + ahead_g
                     @pl.when(fut_g < n_grp)
                     def _pf_grp():
-                        _start_swabatch_group_dmas(
-                            fut_g,
-                            fut_sl,
-                            w_pg,
-                            group_sz=grp_sz,
-                            n_active=n_active,
-                            kv_cache_hbm_ref=kv_cache_hbm_ref,
-                            bkv_vmem_ref=bkv_vmem_ref,
-                            bkv_sems=bkv_sems,
-                            kv_lens_ref=kv_lens_ref,
-                            page_indices_ref=page_indices_ref,
-                            cu_q_lens_ref=cu_q_lens_ref,
-                            cu_kv_lens_ref=cu_kv_lens_ref,
-                            num_page_indices=num_page_indices,
-                            page_size=page_size,
-                            sliding_window=eff_sw,
-                            duo_sink_tokens=duo_sink_tok,
-                            alt_source=alt_source,
-                        )
+                        _issue_swa_grp(fut_g, fut_sl)
 
                     dst = bkv_vmem_ref.at[sl, pl.ds(0, grp_sz * w_pg)]
                     pltpu.make_async_copy(dst, dst, bkv_sems.at[sl]).wait()
@@ -8215,7 +8234,12 @@ def _run_rpad_vmem_core(
                                 def _(s=seq, qr=q_r, kv=kvl):
                                     sb = _pow2_cdiv(cu_kv_lens_ref[s], page_size)
                                     pos = kv - 1
-                                    dp = page_indices_ref[jnp.minimum(sb + _pow2_div(pos, page_size), num_page_indices - 1)]
+                                    pg_off_sw = sb + _pow2_div(pos, page_size)
+                                    if pg_hbm_buf is not None:
+                                        dst_sw, off_sw = _ensure_pg_window(0, None, pg_off_sw, 1)
+                                        dp = pg_hbm_buf[dst_sw + jnp.clip(pg_off_sw - off_sw, 0, pg_stride - 1)]
+                                    else:
+                                        dp = page_indices_ref[jnp.minimum(pg_off_sw, num_page_indices - 1)]
                                     pltpu.make_async_copy(
                                         kv_merged_vmem_ref.at[pl.ds(qr, 1)],
                                         updated_kv_cache_hbm_ref.at[dp, pl.ds(_pow2_mod(pos, page_size), 1)],
