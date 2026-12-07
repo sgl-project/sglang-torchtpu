@@ -21,6 +21,7 @@ per (source, destination) one contiguous segment of slot rows; the y rows go bac
 from the expert loop (decode/spep/layer.py).
 """
 
+import math
 from typing import NamedTuple
 
 import jax
@@ -164,9 +165,49 @@ def plan(cnt_all, me, tp: int, el: int, n_chunks: int) -> A2APlan:
     )
 
 
-def padded_rows(pl_: A2APlan, sorted_ids) -> jax.Array:
-    """[P] the padded-layout row of each sorted pair (sorted_ids: its global expert)."""
-    return jnp.arange(sorted_ids.shape[0], dtype=jnp.int32) + pl_.send_shift[sorted_ids]
+def pair_rows(flat, pad_start, n_pad: int, k: int, block: int = 128):
+    """The dispatch / combine row maps without a sort.
+
+    flat [P] int32: each (row, slot) pair's global expert, row-major (pair p = row p // k);
+    pad_start [G] int32: the padded send-layout row of each expert's first pair. Returns prow
+    [P], the padded row of each pair (one expert's pairs in pair order, as a stable sort by
+    expert places them), and src [n_pad], the own row each padded send row carries (0 on
+    padding rows). A pair's rank among its expert's earlier pairs comes from one-hot blocks:
+    a strictly-lower-triangular dot per block of `block` pairs on the MXU plus an exclusive
+    cumsum of the block totals, so there is no serial counter chain."""
+    n_pairs, n_exp = flat.shape[0], pad_start.shape[0]
+    block = math.gcd(n_pairs, block)
+    nb = n_pairs // block
+    hot = flat.astype(jnp.int32)[:, None] == jnp.arange(n_exp, dtype=jnp.int32)[None, :]
+    hot3 = hot.reshape(nb, block, n_exp)
+    tri = (
+        jnp.arange(block, dtype=jnp.int32)[None, :]
+        < jnp.arange(block, dtype=jnp.int32)[:, None]
+    ).astype(jnp.bfloat16)  # [i, j] = j < i
+    within = jnp.einsum(
+        "ij,bje->bie",
+        tri,
+        hot3.astype(jnp.bfloat16),
+        preferred_element_type=jnp.float32,
+    ).astype(jnp.int32)  # earlier pairs of each expert inside the block (<= block - 1)
+    tot = hot3.sum(axis=1, dtype=jnp.int32)  # [nb, E]
+    before = jnp.cumsum(tot, axis=0) - tot  # earlier blocks' pairs per expert
+    rank_all = within + before[:, None, :] + pad_start.astype(jnp.int32)[None, None, :]
+    prow = jnp.sum(jnp.where(hot3, rank_all, 0), axis=2, dtype=jnp.int32).reshape(
+        n_pairs
+    )
+
+    # src: one XLA scatter (indices unique by construction); padding rows stay 0
+    src = (
+        jnp.zeros((n_pad,), jnp.int32)
+        .at[prow]
+        .set(
+            jnp.arange(n_pairs, dtype=jnp.int32) // k,
+            unique_indices=True,
+            mode="promise_in_bounds",
+        )
+    )
+    return prow, src
 
 
 def chunk_group_sizes(pl_: A2APlan, j: int, n_chunks: int):
@@ -199,6 +240,42 @@ def pack_rows(x8, s):
         ],
         axis=1,
     )
+
+
+def pack_rows_kernel(x8, s, tile: int = 256):
+    """pack_rows as one Pallas pass (unpack_rows' mirror): word i of a row holds the e4m3 bytes
+    of columns i, q + i, 2q + i, 3q + i (q = He / 4), then the f32 scale and lane padding. No
+    widened intermediate, and the result is not fusible into the send gather (so XLA can run
+    that gather on the DMA engines). Rows not a multiple of 32: pack_rows."""
+    n, he = x8.shape
+    q = he // 4
+    tile = math.gcd(n, tile)
+    if tile < 32:
+        return pack_rows(x8, s)
+
+    def kernel(x_ref, s_ref, o_ref):
+        w = None
+        for b in range(4):
+            byte = jax.lax.bitcast_convert_type(
+                x_ref[:, b * q : (b + 1) * q], jnp.uint8
+            ).astype(jnp.uint32)
+            w = byte if w is None else w | (byte << (8 * b))
+        o_ref[:, :q] = w
+        lane = jax.lax.broadcasted_iota(jnp.int32, (tile, LANE), 1)
+        sbits = pltpu.bitcast(s_ref[...], jnp.uint32)  # [tile, 1]
+        o_ref[:, q : q + LANE] = jnp.where(lane == 0, sbits, jnp.uint32(0))
+
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((n, row_words(he)), jnp.uint32),
+        grid=(n // tile,),
+        in_specs=[
+            pl.BlockSpec((tile, he), lambda i: (i, 0)),
+            pl.BlockSpec((tile, 1), lambda i: (i, 0)),
+        ],
+        out_specs=pl.BlockSpec((tile, row_words(he)), lambda i: (i, 0)),
+        name="sp_moe_pack",
+    )(x8, s.astype(jnp.float32))
 
 
 def unpack_rows(words, lo, hi, he: int):
