@@ -126,6 +126,15 @@ def test_small_rows_engagement_line(caplog):
     assert lines == ["[dsv41] site=qb_rope_small_rows tokens=12 used=True"]
 
 
+@pytest.fixture(autouse=True)
+def _fresh_dynamo():
+    """Each case compiles the same functions at a new shape. Without a reset the
+    parametrized cases pass dynamo's recompile limit (8), which fullgraph=True
+    turns into a hard failure."""
+    torch._dynamo.reset()
+    yield
+
+
 @pytest.mark.skipif(
     importlib.util.find_spec("torch_tpu") is None, reason="requires TorchTPU"
 )
@@ -179,7 +188,8 @@ def _check_qb_rope(tokens, packed, seed):
     generator = torch.Generator().manual_seed(seed)
     x = torch.randn(tokens, 1280, generator=generator).bfloat16()
     x[0] = 0
-    x[1] *= 1e-11
+    if tokens > 1:
+        x[1] *= 1e-11
     weight = (torch.randn(1280, 32768, generator=generator) * 28).to(
         torch.float8_e4m3fn
     )
@@ -189,7 +199,8 @@ def _check_qb_rope(tokens, packed, seed):
     if packed:
         table = table.reshape(-1, 128)
     positions = torch.randint(4096, (tokens,), generator=generator, dtype=torch.int32)
-    positions[:3] = torch.tensor([4095, 4094, 0])
+    edge = min(3, tokens)
+    positions[:edge] = torch.tensor([4095, 4094, 0][:edge])
     x, weight, scale, positions, table = (
         t.to("tpu") for t in (x, weight, scale, positions, table)
     )
