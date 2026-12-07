@@ -1089,7 +1089,7 @@ def sp_entry_col_a2a(
         chunk_t = (
             _resolve_fused_gather_chunk_t(t_total, tp_deg)
             if (
-                tp_deg > 1
+                tp_deg > 8
                 and h_col % 128 == 0
                 and embed_col_shard.dtype == jnp.bfloat16
                 and v_rows >= 1024
