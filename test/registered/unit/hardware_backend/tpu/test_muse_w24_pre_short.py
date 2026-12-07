@@ -3909,6 +3909,174 @@ class TestMuseW24PreShort(unittest.TestCase):
                     self.assertIsNotNone(op, msg=attr)
                     self.assertTrue(callable(op), msg=attr)
 
+    def test_w28_entry_fused_gather_a2a_norm_parity_and_aot(self):
+        """Verify pre-short-w28 AI-2 fused gather+A2A+RMSNorm: chunk helper, 8/16-dev Interpret, and TPU7x AOT."""
+        import gc
+        import os
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental import topologies
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        import numpy as np
+        from unittest import mock
+
+        from sglang_tpu.muse_prefill_kernels.attn_kernels import entry_exit
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        self.assertEqual(entry_exit._resolve_fused_gather_chunk_t(65536, 16), 65536)
+        self.assertEqual(entry_exit._resolve_fused_gather_chunk_t(98304, 16), 49152)
+        self.assertEqual(entry_exit._resolve_fused_gather_chunk_t(131072, 16), 65536)
+        self.assertEqual(entry_exit._resolve_fused_gather_chunk_t(262144, 16), 65536)
+        self.assertEqual(entry_exit._resolve_fused_gather_chunk_t(131072, 8), 65536)
+        self.assertEqual(entry_exit._resolve_fused_gather_chunk_t(2048, 16), 2048)
+        self.assertIsNone(entry_exit._resolve_fused_gather_chunk_t(1024, 16))
+        self.assertIsNone(entry_exit._resolve_fused_gather_chunk_t(512, 8))
+
+        cpu_devs = jax.devices("cpu")
+        ip = pltpu.InterpretParams(
+            dma_execution_mode="on_wait",
+            detect_races=True,
+            uninitialized_memory="nan",
+        )
+        try:
+            self.assertGreaterEqual(len(cpu_devs), 8)
+            rng = np.random.default_rng(2808)
+            # Cover fused gather (`v_rows >= 1024`) across tm=64/s0=False (sp_entry_col_a2a default g_batch)
+            # and tm=128/s0=True (direct g_batch=16 for fast Interpret), plus fallback paths (`t_shard < 128`
+            # and non-16-aligned `v_rows=20`).
+            interp_cases = [
+                (8, 1024, 1000, 1024, False, None),
+                (4, 1024, 1000, 1024, True, 16),
+                (8, 1024, 1000, 512, True, None),
+                (8, 20, 20, 2048, True, None),
+            ]
+            for tp_n, vocab, org_vocab, t_tot, s0, gb_ov in interp_cases:
+                mesh_cpu = Mesh(np.array(cpu_devs[:tp_n]), ("model",))
+                emb_col = jnp.asarray(
+                    (rng.standard_normal((vocab, 8192)) * 0.25).astype(np.float32),
+                    jnp.bfloat16,
+                )
+                ids_np = rng.integers(0, org_vocab, size=(t_tot,), dtype=np.int32)
+                ids_np[0] = -1
+                ids_np[7] = -99
+                ids_np[-1] = org_vocab + 3
+                ids = jnp.asarray(ids_np)
+                with self.subTest(tp=tp_n, vocab=vocab, t=t_tot, start_is_zero=s0, gb=gb_ov):
+                    out_sp = P("model", None) if s0 else P()
+                    with mock.patch.dict(
+                        os.environ, {"SGLANG_TPU_MUSE_KERNEL_ENTRY_ASYNC_A2A": "1"}
+                    ):
+                        with pltpu.force_tpu_interpret_mode(ip):
+                            def _run_cand(x, e, _tp=tp_n, _ov=org_vocab, _s0=s0, _gb=gb_ov):
+                                if _gb is None:
+                                    return entry_exit.sp_entry_col_a2a(
+                                        x, e, org_vocab_size=_ov, start_is_zero=_s0, tp_axis="model"
+                                    )
+                                nrm = entry_exit.pallas_entry_fused_gather_a2a_norm(
+                                    x,
+                                    e,
+                                    org_vocab_size=_ov,
+                                    tp_deg=_tp,
+                                    tp_axis="model",
+                                    out_dtype=jnp.float32 if _s0 else jnp.bfloat16,
+                                    g_batch=_gb,
+                                )
+                                return nrm.reshape(x.shape[0], e.shape[1]) if _s0 else nrm
+
+                            got = jax.jit(
+                                jax.shard_map(
+                                    _run_cand,
+                                    mesh=mesh_cpu,
+                                    in_specs=(P(), P(None, "model")),
+                                    out_specs=out_sp,
+                                    check_vma=False,
+                                )
+                            )(ids, emb_col)
+                    with mock.patch.dict(
+                        os.environ, {"SGLANG_TPU_MUSE_KERNEL_ENTRY_ASYNC_A2A": "0"}
+                    ):
+                        ref = jax.jit(
+                            jax.shard_map(
+                                lambda x, e: entry_exit.sp_entry_col_a2a(
+                                    x,
+                                    e,
+                                    org_vocab_size=org_vocab,
+                                    start_is_zero=s0,
+                                    tp_axis="model",
+                                ),
+                                mesh=mesh_cpu,
+                                in_specs=(P(), P(None, "model")),
+                                out_specs=out_sp,
+                                check_vma=False,
+                            )
+                        )(ids, emb_col)
+                    diff = float(
+                        np.max(np.abs(np.asarray(got, np.float32) - np.asarray(ref, np.float32)))
+                    )
+                    self.assertEqual(diff, 0.0)
+
+            for topo_name, tp_ws, t_list in (
+                ("tpu7x=2x2x1", 8, (8192, 32768, 65536, 131072)),
+                ("tpu7x=2x2x2", 16, (16384, 65536, 131072)),
+            ):
+                topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+                mesh = Mesh(np.array(topo.devices[:tp_ws]), ("model",))
+                sh_r = NamedSharding(mesh, P())
+                sh_emb = NamedSharding(mesh, P(None, "model"))
+                with (
+                    mock.patch(
+                        "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                        return_value="TPU v7",
+                    ),
+                    tpu_info_for_cpu_export(),
+                    jax.default_device(jax.devices("cpu")[0]),
+                ):
+                    for t_tot in t_list:
+                        with self.subTest(aot_topo=topo_name, t=t_tot):
+                            with mock.patch.dict(
+                                os.environ, {"SGLANG_TPU_MUSE_KERNEL_ENTRY_ASYNC_A2A": "1"}
+                            ):
+                                low = (
+                                    jax.jit(
+                                        jax.shard_map(
+                                            lambda x, e: entry_exit.sp_entry_col_a2a(
+                                                x,
+                                                e,
+                                                org_vocab_size=130000,
+                                                start_is_zero=True,
+                                                tp_axis="model",
+                                            ),
+                                            mesh=mesh,
+                                            in_specs=(P(), P(None, "model")),
+                                            out_specs=P("model", None),
+                                            check_vma=False,
+                                        )
+                                    )
+                                    .trace(
+                                        jax.ShapeDtypeStruct((t_tot,), jnp.int32, sharding=sh_r),
+                                        jax.ShapeDtypeStruct(
+                                            (131072, 8192), jnp.bfloat16, sharding=sh_emb
+                                        ),
+                                    )
+                                    .lower(lowering_platforms=("tpu",))
+                                )
+                            hlo = low.as_text("stablehlo")
+                            self.assertIn("pallas_embed_rmsnorm_bf16_a2a_tm128_gather", hlo)
+                            self.assertNotIn("pallas_embed_rmsnorm_bf16_a2a_tm128\"", hlo)
+                            comp = low.compile()
+                            imem = int(
+                                getattr(comp.memory_analysis(), "generated_code_size_in_bytes", -1)
+                            )
+                            self.assertGreater(imem, 0)
+                            n_chunks = t_tot // entry_exit._resolve_fused_gather_chunk_t(t_tot, tp_ws)
+                            self.assertLessEqual(
+                                imem, 2_500_000 * n_chunks, f"{topo_name} T={t_tot} imem={imem}"
+                            )
+        finally:
+            jax.clear_caches()
+            gc.collect()
+
 
 if __name__ == "__main__":
     unittest.main()
