@@ -1659,6 +1659,8 @@ class TpuEnvs:
     SGLANG_TPU_MUSE_DECODE_STEP_C_K2 = EnvBool(True)
     # Wave-69 opt-in fused K=N Muse Spark decoder loop via @pl.loop(0, K) superkernel.
     SGLANG_TPU_MUSE_DECODE_STEP_C_KN = EnvBool(False)
+    # Opt-in FP8 all-to-all quantization inside TP2_WO Bridge 1b (requires r_pair % 32 == 0).
+    SGLANG_TPU_MUSE_DECODE_TP2_WO_FP8_A2A = EnvBool(False)
     # Opt-in layer-major 6D KV bundle (layer_num, num_blocks, ...) with zero-copy per-layer views.
     SGLANG_TPU_USE_LAYER_MAJOR_KV = EnvBool(False)
     # Wave-8 fuse decode QKV RMSNorm + RoPE + KV FP8 quant epilogue directly into Bridge 2b & L0.

@@ -6761,15 +6761,27 @@ def _run_chip_b1_vmem_core(
             s_fp8 = send_half.bitcast(jnp.float8_e4m3fn)
             m_fp8 = mate_recv.bitcast(jnp.float8_e4m3fn)
             g_q_buf = s_fp8.at[pl.ds(0, rows), pl.ds(0, o_in)]
-            a2a_mine = s_fp8.at[pl.ds(0, rows), pl.ds(o_in, o_in)]
+            a2a_mine = (
+                s_fp8.at[pl.ds(0, rows), pl.ds(o_in, o_in)]
+                if int(s_fp8.shape[1]) >= 2 * o_in
+                else s_fp8.at[pl.ds(rows, rows), pl.ds(0, o_in)]
+            )
             a2a_mate = m_fp8.at[pl.ds(0, rows), pl.ds(0, o_in)]
         elif tp2_wo_fp8_a2a:
             g_q_buf = send_half.at[:, pl.ds(0, o_in)]
-            a2a_mine = send_half.at[:, pl.ds(o_in, o_in)]
+            a2a_mine = (
+                send_half.at[:, pl.ds(o_in, o_in)]
+                if send_half.shape[1] >= 2 * o_in
+                else send_half.at[:, pl.ds(0, o_in)]
+            )
             a2a_mate = mate_recv.at[:, pl.ds(0, o_in)]
         else:
             g_q_buf = gated_ref
-            a2a_mine = send_half.at[:, pl.ds(o_in, o_in)]
+            a2a_mine = (
+                send_half.at[:, pl.ds(o_in, o_in)]
+                if send_half.shape[1] >= 2 * o_in
+                else send_half.at[:, pl.ds(0, o_in)]
+            )
             a2a_mate = mate_recv.at[:, pl.ds(0, o_in)]
         acc_buf = (
             router_pair_buf.at[:, pl.ds(0, half)]
