@@ -255,7 +255,7 @@ def build_ep_moe(c: PFConfig, axis: str = "model"):
             y = expert_ffn(
                 c.expert_kinds[l],
                 a2a.unpack_rows(recv, lo, hi, He),
-                a2a.chunk_group_sizes(pln, j, n_chunks),
+                a2a.chunk_group_sizes(pln, j),
                 *experts[4 * unit_of[l][0] : 4 * unit_of[l][0] + 4],
                 unit_of[l][1],
                 lo,
