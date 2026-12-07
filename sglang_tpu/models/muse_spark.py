@@ -7878,6 +7878,12 @@ class MuseSparkTextModel(nn.Module):
             or ref_ful["rpa_mode_str"] not in kn_state["rm_ful_opts"]
         ):
             return None
+        from sglang_tpu.attention.pallas.rpa_v3_decode_fast import get_shared_group_size
+
+        for _ctx in (ref_swa, ref_ful):
+            _sh_req = get_shared_group_size(_ctx["rpa_mode_str"])
+            if int(_ctx["distribution"].shape[0]) > 3 and _sh_req > 0 and (n_tok % _sh_req) != 0:
+                return None
 
         k_sum_bundle = None
         if ful_ctx0 is not None and ful_ctx0.get("k_summary") is not None:
