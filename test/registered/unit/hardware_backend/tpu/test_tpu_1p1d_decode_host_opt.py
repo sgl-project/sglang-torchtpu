@@ -2136,6 +2136,7 @@ class TestTpu1P1DWave29HostOpt(CustomTestCase):
             remote_swa_endpoint={},
             remote_draft_endpoint={},
             remote_state_endpoint={},
+            remote_quest_endpoint={},
             page_tags={},
             reshard_meta={},
             reshard_sources={},
@@ -2443,6 +2444,7 @@ class TestTpu1P1DWave31HostOpt(CustomTestCase):
             remote_swa_blocks={},
             remote_swa_endpoint={},
             remote_draft_endpoint={},
+            remote_quest_endpoint={},
             remote_draft_swa_blocks={},
             remote_state_rows={},
             remote_state_endpoint={},
@@ -5213,14 +5215,24 @@ class TestTpu1P1DWave44HostOpt(CustomTestCase):
                 SchedulerDisaggregationDecodeMixin._should_defer_decode_transfer(sched)
             )
 
-        # 2 free slots, only 1 waiting -> must poll eagerly before run_batch!
+        # 2 free slots, only 1 waiting -> non-TPU polls eagerly; TPU (curr_alive > 0) still defers.
         sched, disagg = self._make_transfer_defer_sched(
             max_running_requests=4,
             running_reqs=[alive_req(), finished_req(), alive_req(), finished_req()],
             waiting_queue=["w1"],
         )
-        with patch.object(decode_mod, "get_disagg", return_value=disagg):
+        with (
+            patch.object(decode_mod, "_is_tpu", False),
+            patch.object(decode_mod, "get_disagg", return_value=disagg),
+        ):
             self.assertFalse(
+                SchedulerDisaggregationDecodeMixin._should_defer_decode_transfer(sched)
+            )
+        with (
+            patch.object(decode_mod, "_is_tpu", True),
+            patch.object(decode_mod, "get_disagg", return_value=disagg),
+        ):
+            self.assertTrue(
                 SchedulerDisaggregationDecodeMixin._should_defer_decode_transfer(sched)
             )
 
@@ -5379,7 +5391,7 @@ class TestTpu1P1DWave44HostOpt(CustomTestCase):
             ],
         )
 
-        # When a batch slot opens (1 alive req < max 2), move_transferred runs eagerly BEFORE run_batch.
+        # With curr_alive > 0 on TPU (1 alive req < max 2), move_transferred still defers behind launch.
         events.clear()
         sched.gracefully_exit = False
         sched.last_batch = None
@@ -5387,6 +5399,30 @@ class TestTpu1P1DWave44HostOpt(CustomTestCase):
         sched.running_batch = SimpleNamespace(
             is_empty=lambda: False, reqs=[alive_req]
         )
+        step[0] = 1
+        with (
+            patch.object(decode_mod, "_is_tpu", True),
+            patch.object(decode_mod, "get_disagg", return_value=disagg),
+        ):
+            SchedulerDisaggregationDecodeMixin.event_loop_overlap_disagg_decode(sched)
+
+        self.assertEqual(
+            events,
+            [
+                "on_batch_formed",
+                "run_batch",
+                "on_forward_launched",
+                "move_transferred",
+                "move_preallocated",
+            ],
+        )
+
+        # When running_batch is empty (curr_alive == 0), move_transferred runs eagerly BEFORE launch.
+        events.clear()
+        sched.gracefully_exit = False
+        sched.last_batch = None
+        sched.result_queue.clear()
+        sched.running_batch = SimpleNamespace(is_empty=lambda: True, reqs=[])
         step[0] = 1
         with (
             patch.object(decode_mod, "_is_tpu", True),
@@ -7291,6 +7327,10 @@ def _run_w32_hier_broadcast_worker(rank: int, init_file: str, out_q):
         with (
             envs.SGLANG_OPT_SCHEDULER_SHM_SYNC_LEADER_TCP.override(True),
             patch.object(socket, "gethostname", return_value=host_name),
+            patch(
+                "sglang.srt.utils.network.get_local_ip_auto",
+                return_value="127.0.0.1",
+            ),
         ):
             ex = HierTagExchange(world, "w32h")
         assert ex.link is not None or not ex.is_leader
