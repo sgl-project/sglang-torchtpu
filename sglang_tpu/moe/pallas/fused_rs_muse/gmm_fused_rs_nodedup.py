@@ -1259,6 +1259,7 @@ def kernel_main_fused_rs(
     tile_idx_smem_ref=None,
     static_fp8_lhs: bool = False,
     w4a8_k_chain: int = 0,
+    has_fp4_lhs: bool = False,
 ):
     """Fused gather + GMM1 + act + GMM2 + ICI direct-write kernel.
 
@@ -2380,7 +2381,9 @@ def kernel_main_fused_rs(
         _cfgs1 = dataclasses.replace(
             cfgs1, tiles=dataclasses.replace(cfgs1.tiles, tile_m=m_rows)
         )
-        k_cols = tile_k1 // num_lanes
+        k_cols = (
+            tile_k1 // (num_lanes * 2) if has_fp4_lhs else (tile_k1 // num_lanes)
+        )
         k_offset = k_id * k_cols
         _fast_lhs_q = (
             int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_FAST_LHS_QUANT.get() or 0)
@@ -2401,17 +2404,27 @@ def kernel_main_fused_rs(
             ].reshape(-1, dims.size_lhs_sublane, tile_k1)
         )
 
-        if has_ext_pq_lhs and n_id == 0 and k_id == 0:
+        if has_ext_pq_lhs and n_id == 0 and (
+            (not has_fp4_lhs and k_id == 0) or (has_fp4_lhs and num_k1 > 1)
+        ):
             from .prefill_gmm_opts import unpack_3d_pq_lhs_to_2d_fp8
 
             unpack_3d_pq_lhs_to_2d_fp8(
                 gathered_lhs_2x_ref.at[
                     sem_id, pl.ds(0, m_rows), pl.ds(k_offset, k_cols), :
                 ],
-                partial_out1_ref.at[pl.ds(0, m_rows), pl.ds(0, tile_k1)],
+                partial_out1_ref.at[
+                    pl.ds(0, m_rows),
+                    pl.ds(k_id * tile_k1 if has_fp4_lhs else 0, tile_k1),
+                ],
                 tile_m=m_rows,
                 tile_k=tile_k1,
                 via_bf16_xpose=(pq_lhs_mode == 2),
+                fp4_pew_ref=(
+                    w1_bias_ref.at[:, pl.ds(k_id * tile_k1, tile_k1)]
+                    if has_fp4_lhs
+                    else None
+                ),
             )
 
         def _run_inner1(w1_tile_sel, w1_sc_sel):
@@ -2444,7 +2457,10 @@ def kernel_main_fused_rs(
                 _num_n=num_n1,
                 fused_g2_amax_slot=_g2_amax_slot,
                 prequant_lhs_fp8_ref=(
-                    partial_out1_ref.at[pl.ds(0, m_rows), pl.ds(0, tile_k1)]
+                    partial_out1_ref.at[
+                        pl.ds(0, m_rows),
+                        pl.ds(k_id * tile_k1 if has_fp4_lhs else 0, tile_k1),
+                    ]
                     if (use_lhs_fp8_vmem or has_ext_pq_lhs)
                     else None
                 ),
@@ -4109,6 +4125,21 @@ def kernel_main_fused_rs(
                 pl.when(_tile_real > blockdiag_rows[-1])(_copy_lhs_2d_cache)
             elif use_lhs_2d_cache:
                 _copy_lhs_2d_cache()
+            elif has_fp4_lhs and num_k1 == 1 and not k256_tiles:
+                # Overlap FP4->FP8 LHS unpack directly behind in-flight W1 DMA before wait_w1_dma.
+                def _unpack_fp4_pre(m_rows):
+                    from .prefill_gmm_opts import unpack_3d_pq_lhs_to_2d_fp8
+
+                    unpack_3d_pq_lhs_to_2d_fp8(
+                        gathered_lhs_2x_ref.at[sem_id, pl.ds(0, m_rows), :, :],
+                        partial_out1_ref.at[pl.ds(0, m_rows), pl.ds(0, tile_k1)],
+                        tile_m=m_rows,
+                        tile_k=tile_k1,
+                        via_bf16_xpose=(pq_lhs_mode == 2),
+                        fp4_pew_ref=w1_bias_ref,
+                    )
+
+                _dispatch(_unpack_fp4_pre)
 
             if defer_writes and not _early_rs:
 
@@ -4818,6 +4849,7 @@ def kernel_main_fused_rs_fp8(
         "chipmate_xor",
         "hot_interleave",
         "static_fp8_lhs_scale",
+        "lhs_fp4_scale",
     ],
 )
 def gmm_v2_fused_rs(
@@ -4855,6 +4887,8 @@ def gmm_v2_fused_rs(
     hot_interleave: bool = False,
     hidden_states_scale: jax.Array | None = None,
     static_fp8_lhs_scale: float = 0.0,
+    lhs_fp4_scale: float = 0.0,
+    lhs_fp4_pew: jax.Array | None = None,
 ) -> jax.Array:
     """Fused gather + GMM1 + act + GMM2 + ICI direct-write.
 
@@ -4951,6 +4985,25 @@ def gmm_v2_fused_rs(
     from .prefill_gmm_opts import resolve_static_fp8_lhs_scale
 
     lhs_in_dtype = jnp.dtype(hidden_states.dtype)
+    if lhs_fp4_scale != 0.0:
+        if lhs_fp4_scale < 0.0:
+            raise ValueError(f"lhs_fp4_scale must be >= 0, got {lhs_fp4_scale}")
+        if lhs_in_dtype != jnp.int8 or hidden_states.ndim != 3:
+            raise ValueError(
+                f"lhs_fp4_scale={lhs_fp4_scale} requires 3D int8 packed NVFP4 hidden_states, "
+                f"got dtype={lhs_in_dtype}, shape={hidden_states.shape}"
+            )
+        if hidden_states_scale is not None or w1_bias is not None:
+            raise ValueError(
+                "lhs_fp4_scale does not support external hidden_states_scale or w1_bias"
+            )
+        if not is_quantized or fp8_direct_write or fp4_w4a16:
+            raise ValueError(
+                "lhs_fp4_scale requires quantized experts without fp8_direct_write or fp4_w4a16"
+            )
+    has_fp4_lhs = lhs_in_dtype == jnp.int8 and lhs_fp4_scale > 0.0
+    _lhs_sub_k_pack = 2 if has_fp4_lhs else 1
+    _lhs_sub_k_stride = num_lanes * _lhs_sub_k_pack
     has_ext_lhs_scales = (
         hidden_states_scale is not None and lhs_in_dtype == jnp.float8_e4m3fn
     )
@@ -4962,17 +5015,23 @@ def gmm_v2_fused_rs(
             envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS.get(),
         )
     )
+    if has_fp4_lhs and _raw_static_fp8_lhs <= 0.0:
+        _raw_static_fp8_lhs = resolve_static_fp8_lhs_scale(6, None)
     eff_static_fp8_lhs = (
         _raw_static_fp8_lhs
         if (
             _raw_static_fp8_lhs > 0.0
             and not has_ext_lhs_scales
-            and lhs_in_dtype == jnp.float8_e4m3fn
+            and (has_fp4_lhs or lhs_in_dtype == jnp.float8_e4m3fn)
             and is_quantized
-            and size_m > _BLOCKDIAG_MAX_SIZE_M
+            and (has_fp4_lhs or size_m > _BLOCKDIAG_MAX_SIZE_M)
             and not fp8_direct_write
             and not fp4_w4a16
-            and (static_fp8_lhs_scale != 0.0 or size_m >= _PREFILL_TILES_MIN_SIZE_M)
+            and (
+                has_fp4_lhs
+                or static_fp8_lhs_scale != 0.0
+                or size_m >= _PREFILL_TILES_MIN_SIZE_M
+            )
         )
         else 0.0
     )
@@ -5052,25 +5111,32 @@ def gmm_v2_fused_rs(
                 "tiled hidden_states must have the TPU lane dimension last, got "
                 f"{hidden_states.shape} with num_lanes={num_lanes}"
             )
-        tiled_k = hidden_states.shape[1] * num_lanes
+        tiled_k = hidden_states.shape[1] * _lhs_sub_k_stride
         if tiled_k < padded_k1:
             k_pad = padded_k1 - tiled_k
-            if k_pad % num_lanes:
+            if k_pad % _lhs_sub_k_stride:
                 raise ValueError(
-                    f"cannot pad tiled hidden_states by {k_pad}; num_lanes={num_lanes}"
+                    f"cannot pad tiled hidden_states by {k_pad}; stride={_lhs_sub_k_stride}"
                 )
             hidden_states = jnp.pad(
-                hidden_states, ((0, 0), (0, k_pad // num_lanes), (0, 0))
+                hidden_states, ((0, 0), (0, k_pad // _lhs_sub_k_stride), (0, 0))
             )
         elif tiled_k > padded_k1:
-            if padded_k1 % num_lanes:
+            if padded_k1 % _lhs_sub_k_stride:
                 raise ValueError(
-                    f"padded_k1 must be divisible by {num_lanes}, got {padded_k1}"
+                    f"padded_k1 must be divisible by {_lhs_sub_k_stride}, got {padded_k1}"
                 )
-            hidden_states = hidden_states[:, : padded_k1 // num_lanes, :]
+            hidden_states = hidden_states[:, : padded_k1 // _lhs_sub_k_stride, :]
     elif padded_k1 != size_k1:
         k_pad = padded_k1 - size_k1
         hidden_states = jnp.pad(hidden_states, ((0, 0), (0, k_pad)))
+    if has_fp4_lhs and (
+        padded_k1 % _lhs_sub_k_stride != 0 or tile_k1 % _lhs_sub_k_stride != 0
+    ):
+        raise ValueError(
+            f"lhs_fp4_scale requires padded_k1 ({padded_k1}) and tile_k1 ({tile_k1}) "
+            f"divisible by {_lhs_sub_k_stride}"
+        )
 
     # Pad N1 (and propagate to K2 since GMM2's K is GMM1's intermediate size).
     lead_pads = ((0, 0),) if stacked else ()
@@ -5212,8 +5278,17 @@ def gmm_v2_fused_rs(
             f"{lhs2_quant_block_size}"
         )
 
+    if has_fp4_lhs:
+        lhs1_quant_block_size = size_k1
+        fp8_w8a16 = False
+        if fp4_lhs_qbs < 0:
+            lhs2_quant_block_size = min(
+                256 if rhs2_quant_block_size < 512 else 512, size_k2
+            )
+
     compact_k256 = (
-        (
+        not has_fp4_lhs
+        and (
             size_m <= _BLOCKDIAG_MAX_SIZE_M
             or envs.SGLANG_TPU_MUSE_KERNEL_K256_PREFILL_TILES.get()
         )
@@ -5225,7 +5300,8 @@ def gmm_v2_fused_rs(
         and rhs2_quant_block_size == 256
     )
     k256_prefill_w4a16 = (
-        size_m > _BLOCKDIAG_MAX_SIZE_M
+        not has_fp4_lhs
+        and size_m > _BLOCKDIAG_MAX_SIZE_M
         and envs.SGLANG_TPU_MUSE_KERNEL_K256_PREFILL_TILES.get()
         and is_quantized
         and jnp.dtype(w1.dtype) == jnp.dtype(w2.dtype) == jnp.float4_e2m1fn
@@ -5250,8 +5326,11 @@ def gmm_v2_fused_rs(
                 if is_quantized
                 and not fp4_w4a16_eff
                 and not fp8_w8a16
-                and get_maybe_quantize_lhs(
-                    w1.dtype, rhs1_quant_block_size, lhs1_quant_block_size
+                and (
+                    has_fp4_lhs
+                    or get_maybe_quantize_lhs(
+                        w1.dtype, rhs1_quant_block_size, lhs1_quant_block_size
+                    )
                 )
                 else None
             ),
@@ -5343,6 +5422,7 @@ def gmm_v2_fused_rs(
     )
     use_w2_prequant_cache = (
         is_quantized
+        and not has_fp4_lhs
         and jnp.dtype(w2.dtype) == jnp.float4_e2m1fn
         and cfgs2.lhs_cfgs.quant_dtype is not None
         and rhs2_quant_block_size < 256
@@ -5451,6 +5531,11 @@ def gmm_v2_fused_rs(
         and cfgs2.lhs_cfgs.quant_dtype is not None
         and cfgs1.lhs_cfgs.quant_dtype == cfgs2.lhs_cfgs.quant_dtype
     )
+    if has_fp4_lhs and not use_lhs_fp8_cache:
+        raise ValueError(
+            "lhs_fp4_scale requires use_lhs_fp8_cache=True "
+            "(quantized experts supporting FP8 LHS cache)"
+        )
     _flq_val = (
         1
         if (
@@ -5582,7 +5667,7 @@ def gmm_v2_fused_rs(
             gm_id_to_m_offset=pltpu.SMEM((2,), jnp.int32),
         ),
         # gathered_lhs_2x_ref
-        pltpu.VMEM((2, tile_m, padded_k1 // num_lanes, num_lanes), lhs_in_dtype),
+        pltpu.VMEM((2, tile_m, padded_k1 // _lhs_sub_k_stride, num_lanes), lhs_in_dtype),
         # gmm1_out_ref (out_dtype or static FP8 intermediate for GMM2)
         pltpu.VMEM(
             (tile_m, size_n1 // 2 if act_fn else size_n1),
@@ -5763,7 +5848,21 @@ def gmm_v2_fused_rs(
 
     w1_scale_input = w1_scale if is_quantized else jnp.zeros((1, 1, 1, 1), jnp.float32)
     w2_scale_input = w2_scale if is_quantized else jnp.zeros((1, 1, 1, 1), jnp.float32)
-    w1_bias_input = w1_bias if has_bias else jnp.zeros((1, 1, 1), jnp.float32)
+    if has_fp4_lhs:
+        pew_1d = (
+            lhs_fp4_pew.reshape(size_k1).astype(jnp.float32) + jnp.float32(1.0)
+            if lhs_fp4_pew is not None
+            else jnp.ones((size_k1,), dtype=jnp.float32)
+        ) * jnp.float32(eff_static_fp8_lhs / lhs_fp4_scale)
+        if padded_k1 > size_k1:
+            pew_1d = jnp.concatenate(
+                [pew_1d, jnp.zeros(padded_k1 - size_k1, dtype=jnp.float32)]
+            )
+        w1_bias_input = jnp.broadcast_to(
+            pew_1d.astype(jnp.bfloat16)[None, :], (8, padded_k1)
+        )
+    else:
+        w1_bias_input = w1_bias if has_bias else jnp.zeros((1, 1, 1), jnp.float32)
     if use_in_kernel_pn:
         pnw_1d = post_expert_norm_weight.astype(jnp.float32) + 1.0
         if aligned_n2 > in_kernel_pn_size:
@@ -6081,9 +6180,14 @@ def gmm_v2_fused_rs(
             f"SGLANG_TPU_MUSE_KERNEL_BLOCKDIAG_MAX_ROWS must be 0 or one of {_BLOCKDIAG_ROWS}, "
             f"got {blockdiag_max_rows}"
         )
-    blockdiag_rows = tuple(r for r in _BLOCKDIAG_ROWS if r <= blockdiag_max_rows)
+    blockdiag_rows = (
+        ()
+        if has_fp4_lhs
+        else tuple(r for r in _BLOCKDIAG_ROWS if r <= blockdiag_max_rows)
+    )
     is_fp4_k256 = (
         is_quantized
+        and not has_fp4_lhs
         and jnp.dtype(w1.dtype) == jnp.dtype(w2.dtype) == jnp.float4_e2m1fn
         and rhs1_quant_block_size == 256
         and rhs2_quant_block_size == 256
@@ -6237,6 +6341,11 @@ def gmm_v2_fused_rs(
         if eff_static_fp8_gmm2 > 0.0
         else ""
     )
+    _fp4lhs_tag = (
+        f"-fp4lhs{int(lhs_fp4_scale) if float(lhs_fp4_scale).is_integer() else str(lhs_fp4_scale).replace('.', 'p')}"
+        if has_fp4_lhs
+        else ""
+    )
     _kc_tag = f"-kc{_w4a8_kc_eff}" if _w4a8_kc_eff > 0 else ""
     pallas_name = (
         f"gmm_v2_fused_rs-E_{size_group}-M_{size_m}"
@@ -6266,6 +6375,7 @@ def gmm_v2_fused_rs(
         f"{f'-ds{_dsilu_val}' if _dsilu_val > 0 else ''}"
         f"{f'-pql{_pq_lhs_env}' if _pq_lhs_env > 0 else ''}"
         f"{_slh_tag}"
+        f"{_fp4lhs_tag}"
         f"{_g2s_tag}"
         f"{f'-tlp{_tlp_val}k{_tlp_kstep}' if _tlp_val > 0 else ''}"
         f"{f'-sw{_sw_val}' if _sw_val > 0 else ''}"
@@ -6323,7 +6433,9 @@ def gmm_v2_fused_rs(
         pl.BlockSpec(memory_space=pltpu.HBM),  # w2
         pl.BlockSpec(memory_space=pltpu.HBM),  # w1_scale
         pl.BlockSpec(memory_space=pltpu.HBM),  # w2_scale
-        pl.BlockSpec(memory_space=pltpu.HBM),  # w1_bias
+        pl.BlockSpec(
+            memory_space=pltpu.VMEM if has_fp4_lhs else pltpu.HBM
+        ),  # w1_bias or fp4_pew_8
         pl.BlockSpec(
             memory_space=pltpu.VMEM if use_in_kernel_pn else pltpu.HBM
         ),  # w2_bias or pnw_8
@@ -6608,6 +6720,7 @@ def gmm_v2_fused_rs(
                 eo_refs=eo_bundle,
                 tile_idx_smem_ref=tile_idx_smem_r,
                 w4a8_k_chain=_w4a8_kc_eff,
+                has_fp4_lhs=has_fp4_lhs,
                 **kernel_kwargs,
             )
 
@@ -6634,7 +6747,10 @@ def gmm_v2_fused_rs(
 
     result = pl.pallas_call(
         functools.partial(
-            kernel_main_fused_rs, w4a8_k_chain=_w4a8_kc_eff, **kernel_kwargs
+            kernel_main_fused_rs,
+            w4a8_k_chain=_w4a8_kc_eff,
+            has_fp4_lhs=has_fp4_lhs,
+            **kernel_kwargs,
         ),
         out_shape=out_buf_init,
         grid_spec=pltpu.PrefetchScalarGridSpec(

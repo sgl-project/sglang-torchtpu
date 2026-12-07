@@ -324,15 +324,84 @@ def unpack_3d_pq_lhs_to_2d_fp8(
     tile_m: int,
     tile_k: int,
     via_bf16_xpose: bool = False,
+    fp4_pew_ref: Any = None,
 ):
-    """Unpack 3D `(M, K//128, 128) fp8` gather buffer -> 2D `(M, K) fp8` VMEM cache once per tile.
-
-    Slices full `(32, 32, 128)` FP8 sublane tiles (or `(32, 16, 128)` BF16 XLU tiles when
-    `via_bf16_xpose=True`) so TPU7x uses hardware XLU transpose instead of emitting
-    `106k` VALU `vrot.slane` instructions inside the strip loop.
-    """
+    """Unpack 3D `(M, K//128, 128) fp8` or packed NVFP4 `(M, K//256, 128) int8` -> 2D `(M, K) fp8`."""
     import jax.experimental.pallas as pl
     import jax.numpy as jnp
+
+    if fp4_pew_ref is not None:
+        from jax import lax
+        from jax.experimental.pallas import tpu as pltpu
+
+        n_lanes = lhs_3d_fp8_ref.shape[-1]
+        k_cols = tile_k // (n_lanes * 2)
+        k_sub_f4 = tile_k // n_lanes
+        m_ch = 32 if (tile_m >= 32 and tile_m % 32 == 0) else tile_m
+
+        def _unpack_chunk(m0):
+            if tile_k >= 2048 and tile_k % 2048 == 0:
+                for kh in range(tile_k // 2048):
+                    f4_h = pltpu.bitcast(
+                        lhs_3d_fp8_ref[
+                            pl.ds(m0, m_ch), pl.ds(kh * 8, 8), :
+                        ].reshape(m_ch * 8, n_lanes),
+                        jnp.float4_e2m1fn,
+                    )
+                    f8_h = (
+                        f4_h.astype(jnp.float8_e4m3fn)
+                        .astype(jnp.bfloat16)
+                        .reshape(m_ch, 2048)
+                    )
+                    if m_ch % 8 == 0:
+                        pew_h = fp4_pew_ref[:, pl.ds(kh * 2048, 2048)].astype(
+                            jnp.bfloat16
+                        )
+                        scaled_h = (
+                            f8_h.reshape(m_ch // 8, 8, 2048) * pew_h[None, :, :]
+                        ).reshape(m_ch, 2048)
+                    else:
+                        pew_h = fp4_pew_ref[0:1, pl.ds(kh * 2048, 2048)].astype(
+                            jnp.bfloat16
+                        )
+                        scaled_h = f8_h * pew_h
+                    dst_fp8_ref[pl.ds(m0, m_ch), pl.ds(kh * 2048, 2048)] = jnp.clip(
+                        scaled_h, -448.0, 448.0
+                    ).astype(jnp.float8_e4m3fn)
+            else:
+                f4_full = pltpu.bitcast(
+                    lhs_3d_fp8_ref[pl.ds(m0, m_ch), pl.ds(0, k_cols), :].reshape(
+                        m_ch * k_cols, n_lanes
+                    ),
+                    jnp.float4_e2m1fn,
+                )
+                f8_full = (
+                    f4_full.astype(jnp.float8_e4m3fn)
+                    .astype(jnp.bfloat16)
+                    .reshape(m_ch, tile_k)
+                )
+                if m_ch % 8 == 0:
+                    pew_full = fp4_pew_ref[:, pl.ds(0, tile_k)].astype(jnp.bfloat16)
+                    scaled_full = (
+                        f8_full.reshape(m_ch // 8, 8, tile_k) * pew_full[None, :, :]
+                    ).reshape(m_ch, tile_k)
+                else:
+                    pew_full = fp4_pew_ref[0:1, pl.ds(0, tile_k)].astype(jnp.bfloat16)
+                    scaled_full = f8_full * pew_full
+                dst_fp8_ref[pl.ds(m0, m_ch), pl.ds(0, tile_k)] = jnp.clip(
+                    scaled_full, -448.0, 448.0
+                ).astype(jnp.float8_e4m3fn)
+
+        if tile_m > m_ch and tile_m % m_ch == 0:
+            lax.fori_loop(
+                0,
+                tile_m // m_ch,
+                lambda mi, c: (_unpack_chunk(pl.multiple_of(mi * m_ch, m_ch)), c)[1],
+                0,
+            )
+        else:
+            _unpack_chunk(0)
+        return
 
     if via_bf16_xpose and tile_m % 32 == 0 and tile_k % 2048 == 0 and tile_k >= 2048:
         n_kh = tile_k // 2048
