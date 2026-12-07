@@ -467,10 +467,8 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
 # ---------------------------------------------------------------- prefill program
 # The grid collectives (common.coll.GridColl) route over a 2x2 grid of two-core chips.
 PREFILL_TP = 8
-# prefill/sptp's post-attention kernels tile 128 own rows per rank
+# the shared SP dense path's post-attention kernels tile 128 own rows per rank
 ROW_ALIGN = 128 * PREFILL_TP
-# the SP program has no row tiling: rows split evenly over tp ranks, 2+ rows each
-SP_ROW_ALIGN = 16
 
 
 class PFConfig(MuseGeometry, frozen=True, kw_only=True):
@@ -492,10 +490,9 @@ class PFConfig(MuseGeometry, frozen=True, kw_only=True):
             raise ValueError(
                 f"the Muse prefill program runs at TP {PREFILL_TP}, got {self.tp}"
             )
-        align = SP_ROW_ALIGN if self.sp else ROW_ALIGN
-        if self.rows % align:
+        if self.rows % ROW_ALIGN:
             raise ValueError(
                 f"{self.rows}-row extend step: the Muse prefill program needs multiples of "
-                f"{align} (tpu_compile_tokens)"
+                f"{ROW_ALIGN} (tpu_compile_tokens)"
             )
         return self

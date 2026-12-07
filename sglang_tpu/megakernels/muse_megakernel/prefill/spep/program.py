@@ -3,18 +3,15 @@
 
 Between layers rank m owns rows [m * Ts, (m + 1) * Ts) of the chunk (Ts = rows / tp). Per layer:
 
-    own rows --AG (e4m3 + row scale)--> attention on every row with this rank's heads
-      -> gated output of every row --a2a by row (e4m3 + row scale)--> own rows, every head
-      -> o proj on own rows (replicated wo) and the attention residual
-      -> router and replicated pool on own rows
+    own rows -> prefill/sptp's dense path (sptp/program.build_attention: qkvg with the AG,
+      attention, o gate, o proj with the a2a, router, replicated pool) -> own rows' expert input
       -> each (row, slot) --remote-DMA a2a (common/a2a.py: e4m3 + row scale, expert-grouped)--> its
          expert's rank (E / tp whole experts) -> grouped whole-expert FFN, streamed per expert
          chunk --remote-DMA a2a (bf16)--> the row owner
       -> post-expert norm, weighted sum, replicated unpool and FFN residual on own rows
 
-Dtypes: e4m3 activations (a row scale each) into every dense dot and the experts, bf16 q into
-attention; f32 at the norms and the residual; bf16 only for sums that feed a norm (the
-expert outputs, the unpool output).
+Dtypes: e4m3 activations (a row scale each) into the experts and the unpool; f32 at the norms
+and the residual; bf16 only for sums that feed a norm (the expert outputs, the unpool output).
 
 Weights: wqkvg is this rank's head slice; wo / wpool / wunpool are replicated ([qd * tp, H] /
 [H, He] / [He, H], scales over every column); a layer's experts are this rank's whole experts
@@ -25,30 +22,41 @@ sp_ep_layout decode/spep's (fp4 kperm / per-chunk [gate | up]).
 
 import jax
 import jax.numpy as jnp
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.megakernels.muse_megakernel.common import a2a
 from sglang_tpu.megakernels.muse_megakernel.common.config import PFConfig
 from sglang_tpu.megakernels.muse_megakernel.common.consts import LANE, small_row
-from sglang_tpu.megakernels.muse_megakernel.common.numerics import (
-    _rms,
-    _topk_iter,
-    heads_rms_xla,
-)
+from sglang_tpu.megakernels.muse_megakernel.common.numerics import _rms
 from sglang_tpu.megakernels.muse_megakernel.common.plan import expert_units, layer_units
-from sglang_tpu.megakernels.muse_megakernel.common.qkv import qkv_from_proj
 
 # dtype instances: RPA / gmm_v2 configs read .itemsize
 _F32, _BF16, _FP8 = (
     jnp.dtype(t) for t in (jnp.float32, jnp.bfloat16, jnp.float8_e4m3fn)
 )
 _FP8_MAX = 448.0
-# expert gmm tiles, swept on v7x (32 whole experts, ~5k rows; tile_m 128 re-read each expert's
-# weights per 128 rows): 256 / 4096 / 2048 ran 0.81 ms fp8, 0.96 ms fp4 vs 1.9 ms at 128 / 1024 /
-# 1024; 2048 / 4096 overflows VMEM on fp8
-EXPERT_TILES = (256, 4096, 2048)
-# local-expert chunks of the streamed MoE all-to-alls; 8 measured slower on v7x 4096 rows
-# (smaller gmm calls, more unpack block overlap outweigh the shorter exposed wait)
-N_CHUNKS = 4
+# expert gmm tiles (tm, tk, tn, row_level) per kind, swept on tpu7x 8192 / 4096 rows (group C):
+# tn 4096 halves lhs re-reads; row levels run a short body on ragged expert tails
+EXPERT_TILES = {"fp4": (320, 4096, 4096, 80), "fp8": (256, 4096, 4096, 64)}
+# few rows per expert want a small tile_m (swept on v7x, 6 layers, ctx 4096: R=64 rows 64 beat 256)
+SMALL_TILES = (64, 4096, 2048, 0)
+# local experts per chunk of the streamed MoE all-to-alls: small first / last chunks shorten the
+# exposed first arrival and last return; tpu7x 8192 / 4096 rows ms: (4, 8, 8, 8, 4) 156.7 / 93.4,
+# (6, 11, 10, 5) 157.3 / 91.5, (4, 11, 11, 6) 158.3 / 91.9, 4 x 8 158.9 / 93.6
+CHUNK_EXPERTS = (4, 8, 8, 8, 4)
+# post-expert norm + slot sum + e4m3 quantization: 0 XLA (bit-equal to v1), 1 one Pallas pass on
+# bf16 rows (group D), 2 one Pallas pass on the u32 row tiles (no bf16 copy; -9.8 ms vs 0 on tpu7x
+# 8192 rows). Pallas sums slots in order, XLA as a tree: 1 / 2 are not bit-equal.
+WSUM_MODE = 2
+WSUM_PALLAS = WSUM_MODE > 0
+WSUM_ROWS = 64
+# sp_ep_layout: w13 reads the receive row tiles and w2 writes the combine's u32 row tiles
+# (gmm_v2 lhs_row_scales / out_row_tiles): no repack / pack_y pass
+FUSED_RELAYOUT = True
+# FUSED_RELAYOUT w13 tiles at 1025..4096 rows: tm 256 beat 320 by 1.1 ms on tpu7x 4096 rows
+# (320 wins at 8192)
+FUSED_W13_TILES_4096 = {"fp4": (256, 4096, 2048, 64)}
 
 
 def _bf(x):
@@ -86,11 +94,6 @@ def _stacked_group_sizes(group_sizes, *, in_group, n_experts: int, n_rhs: int):
     return group_sizes
 
 
-def _counts(dest, n: int):
-    """[n] int32: how many of dest's entries equal each of 0..n-1."""
-    return jax.nn.one_hot(dest, n, dtype=jnp.int32).sum(axis=0)
-
-
 def _fp8_rows(x):
     """f32 rows -> (e4m3 rows, f32 [n, 1] scales): each row scaled to e4m3's range."""
     s = jnp.maximum(jnp.max(jnp.abs(x), axis=1, keepdims=True), 1e-30) / _FP8_MAX
@@ -102,58 +105,11 @@ def ag(x, axis: str = "model"):
     return jax.lax.all_gather(x, axis, axis=0, tiled=True)
 
 
-def to_owner(x, tp: int, axis: str = "model"):
-    """[T, d] (this rank's heads of every row) -> [T / tp, tp, d]: own rows, every rank's
-    heads in rank order. e4m3 travels as bytes."""
-    b = jax.lax.bitcast_convert_type(x, jnp.uint8) if x.dtype == _FP8 else x
-    b = jax.lax.all_to_all(b, axis, 0, 0, tiled=True).reshape(tp, x.shape[0] // tp, -1)
-    b = b.transpose(1, 0, 2)
-    return jax.lax.bitcast_convert_type(b, _FP8) if x.dtype == _FP8 else b
-
-
 def dense(x8, xs, w, sm, name: str, n: int):
     """e4m3 rows (row scales xs) @ an e4m3 K-major slab, times its per-output-channel
     scales -> f32."""
     y = jnp.dot(x8, w, preferred_element_type=_F32)
     return y * xs * small_row(sm, name + "_s")[:, :n]
-
-
-def attention(c: PFConfig, l, q, kvs, kv_pool, kv_lens, pf, psw, cu_q, dist):
-    from sglang_tpu.attention.pallas.batched_rpa import configs
-    from sglang_tpu.attention.pallas.batched_rpa.wrapper import (
-        ragged_paged_attention,
-    )
-
-    T, hd, kvd = c.rows, c.head_dim, c.kv_dim
-    is_global = l in c.global_layers
-    return ragged_paged_attention(
-        # bf16 q: the prefill RPA's transposed / ones-V tiles take no e4m3 q
-        q.astype(_BF16).reshape(T, c.q_heads, hd),
-        kvs[:, :kvd].astype(jnp.float8_e4m3fn).reshape(T, c.kv_heads, hd),
-        kvs[:, kvd:].astype(jnp.float8_e4m3fn).reshape(T, c.kv_heads, hd),
-        kv_pool,
-        kv_lens,
-        pf if is_global else psw,
-        cu_q,
-        dist,
-        sm_scale=c.attn_scale,
-        sliding_window=None if is_global else c.window,
-        k_scale=1.0,
-        v_scale=1.0,
-        kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
-    )
-
-
-def route(c: PFConfig, ffn, wrouter, sm):
-    """(ids, weights) [rows, top_k] of the given rows: sigmoid scores, top-k of the biased ones."""
-    ep = wrouter.shape[1]
-    sc = jax.nn.sigmoid(
-        jnp.dot(ffn, wrouter, preferred_element_type=_F32) * c.router_mult
-    )
-    ids, _ = _topk_iter(sc + small_row(sm, "expert_bias")[:, :ep], c.top_k)
-    ids = jnp.concatenate(ids, axis=1)
-    w = jnp.take_along_axis(sc, ids, axis=1)
-    return ids, w / (jnp.sum(w, axis=1, keepdims=True) + c.router_eps) * c.route_scale
 
 
 def residual(c: PFConfig, stream, sm, name: str, delta):
@@ -165,32 +121,45 @@ def residual(c: PFConfig, stream, sm, name: str, delta):
 def build_forward(c: PFConfig, axis: str = "model"):
     """prefill/sptp's (meta, pos, kv_lens, cu_q, dist, pf, psw, emb, *weights, *experts, *kv) ->
     (hidden, aux, *kv), computed in the sequence-parallel layout with an EP MoE."""
+    # sptp/program imports this module's helpers
+    from sglang_tpu.megakernels.muse_megakernel.prefill.sptp.program import (
+        build_attention,
+    )
     from sglang_tpu.moe.pallas.gmm_v2 import TileSizes, gmm_v2
 
     c.validate()
     if len(c.expert_kinds) != c.n_layers:
         raise ValueError(f"expert_kinds {c.expert_kinds}: one per layer needed")
-    L, T, tp, hd, K = c.n_layers, c.rows, c.tp, c.head_dim, c.top_k
+    L, T, tp, K = c.n_layers, c.rows, c.tp, c.top_k
     Ts, El = T // tp, c.n_experts // tp
-    H, He, qd, kvd = c.hidden, c.expert_hidden, c.q_dim, c.kv_dim
+    H, He = c.hidden, c.expert_hidden
     P = Ts * K  # (row, slot) pairs this rank routes
-    G = tp * El  # global experts
-    # every (source, expert) segment padded to a2a.SEG rows on both sides
-    Pp = P + G * (a2a.SEG - 1)  # padded send rows
-    # receive rows: every rank's every slot, padded (whole unpack blocks)
-    cap = T * K + G * (a2a.SEG - 1) + El * (a2a.GROUP_ALIGN - 1)
+    # receive rows: every rank's every slot, GROUP_ALIGN gaps, whole unpack blocks
+    cap = (
+        T * K + El * (a2a.GROUP_ALIGN - 1) + len(CHUNK_EXPERTS) * (a2a.UNPACK_ROWS - 1)
+    )
     cap = -(-cap // a2a.UNPACK_ROWS) * a2a.UNPACK_ROWS
-    xchg = a2a.exchange(tp, cap, Pp, He)
-    # decode-sized steps (swept on v7x, 6 layers, ctx 4096): few rows per expert want a small
-    # tile_m (R=16 / 64: 64 beat 256 by 12% / 4%), and at 16 rows the chunk pipeline has no
-    # transfer to hide (R=16: 1 chunk 0.48 vs 4 chunks 0.72 ms/layer; R=32 / 64: 4 chunks win)
-    expert_tiles = (64,) + EXPERT_TILES[1:] if T <= 1024 else EXPERT_TILES
+    chunk_experts = CHUNK_EXPERTS
+    if sum(chunk_experts) != El or He != a2a.X_SUB * LANE or P % a2a.SORT_ROWS:
+        raise ValueError(
+            f"EP a2a geometry: El {El} chunks {chunk_experts}, He {He}, {P} pairs"
+        )
+    bounds = tuple(sum(chunk_experts[:i]) for i in range(len(chunk_experts) + 1))
+    nc = len(chunk_experts)
+    # xe8 as row tiles when the pool writes them ([Ts, He / 128, 128]): one row DMA per pair
+    attn_layer = build_attention(c, axis, xe_tiles=True)
+    # few rows per expert want a small tile_m (swept on v7x, 6 layers, ctx 4096: R=64 rows 64
+    # beat 256 by 4%)
+    tiles_of = {k: SMALL_TILES if T <= 1024 else t for k, t in EXPERT_TILES.items()}
     unit_of = layer_units(c)
-    n_chunks = 1 if T <= 16 else N_CHUNKS
 
-    def expert_ffn(kind: str, x, group_sizes, w13, s13, w2, s2, in_group, lo, hi):
-        """silu(x @ gate) * (x @ up) @ w2 over rows grouped by local expert -> bf16 [cap, He].
-        gmm_v2 quantizes x and h to e4m3 (W4A8 / W8A8) and accumulates in f32.
+    def expert_ffn(
+        kind: str, x8, scale, group_sizes, w13, s13, w2, s2, in_group, lo, hi, yw
+    ):
+        """silu(x @ gate) * (x @ up) @ w2 over rows grouped by local expert -> bf16 [cap, He],
+        or with FUSED_RELAYOUT the u32 row tiles [cap, 16, 128] (a2a.pack_y) written into yw.
+        x8 / scale: the e4m3 receive row tiles and their row scales; gmm_v2 quantizes h to e4m3
+        (W4A8 / W8A8) and accumulates in f32.
 
         in_group: the layer's index in its stacked expert group (refs [n, E, ...]), or None;
         a stacked layer runs on the group's refs flattened to [n * E, ...]."""
@@ -203,7 +172,9 @@ def build_forward(c: PFConfig, axis: str = "model"):
         )
         group_offset = jnp.ones((1,), jnp.int32)
 
-        def gmm(lhs, rhs, scale, fuse_act=None):
+        expert_tiles = tiles_of[kind]
+
+        def gmm(lhs, rhs, scale, fuse_act=None, packed=False, tiles=expert_tiles, **kw):
             return gmm_v2(
                 lhs=lhs,
                 rhs=rhs,
@@ -217,74 +188,241 @@ def build_forward(c: PFConfig, axis: str = "model"):
                 maybe_quantize_lhs=True,
                 lhs_scale_per_row=True,
                 fuse_act=fuse_act,
-                tile_info=TileSizes(*expert_tiles),
+                tile_info=TileSizes(*tiles),
+                lhs_packed_rows=packed,
+                **kw,
             )
 
         if not c.sp_ep_layout:
             # silu(gate) * up in the w13 kernel's epilogue
+            x = a2a.unpack_rows(x8, scale, lo, hi)
             return gmm(gmm(x, w13, s13, fuse_act="silu"), w2, s2)
-        # decode EP layout: w13 columns are per-chunk [gate | up] (decode/spep chunk_cols, chunk
-        # = I / tp), which the fused silu cannot read; split them after an unfused gmm. Gate /
-        # up come out in w2's row order (kperm for fp4, natural for fp8).
-        h = gmm(x, w13, s13)
-        act = a2a.silu_mul_chunks(h, lo, hi, w13.shape[-1] // (2 * tp))
+        # decode EP layout: w13 reads the e4m3 rows (gmm_v2 packed rows, no requantization) and
+        # its columns are per-chunk [gate | up] (decode/spep chunk_cols, chunk = I / tp):
+        # silu(gate) * up in the epilogue over whole chunk pairs (output tile = half the rhs tile).
+        # Group C3's stream w13 (rolled column groups) ran 1.4 ms slower here: its gain is reading
+        # / quantizing the bf16 lhs once, and this lhs arrives quantized.
+        tiles = (*expert_tiles[:2], expert_tiles[2] // 2, expert_tiles[3])
+        chunk = w13.shape[-1] // (2 * tp)
+        if FUSED_RELAYOUT:
+            t13 = FUSED_W13_TILES_4096.get(kind, tiles) if 1024 < T <= 4096 else tiles
+            act = gmm(
+                x8, w13, s13, f"silu_chunks:{chunk}", tiles=t13,
+                lhs_row_scales=scale.reshape(-1, LANE),
+            )  # fmt: skip
+            # staged packing: -2.3 ms of w2 on tpu7x 8192 rows; fp8's 16 MiB rhs tiles leave no
+            # VMEM for it. A staged w13 prologue (whole-tile loads, in-register transpose) lost
+            # 1.7 / 3.7 ms at 4096 / 8192 rows.
+            return gmm(
+                act, w2, s2, out_row_tiles=True, out_prev=yw,
+                out_row_tiles_staged=kind == "fp4",
+            )  # fmt: skip
+        x = a2a.repack_rows(x8, scale, lo, hi)
+        act = gmm(x, w13, s13, f"silu_chunks:{chunk}", packed=True, tiles=tiles)
         return gmm(act, w2, s2)
 
     def moe(l, me, xe8, xs, ids, experts):
-        """Own rows' expert outputs [Ts, top_k, He] bf16: each (row, slot)'s e4m3 input (row
-        scale xs) to its expert's rank and back by streamed remote-DMA all-to-alls (common/a2a.py):
+        """Own rows' expert outputs [Ts, top_k, He] bf16: each (row, slot)'s e4m3 row (row scale
+        xs) to its expert's rank and back by streamed remote-DMA all-to-alls (common/a2a.py):
         chunk j's expert FFN runs while chunk j + 1 arrives and chunk j - 1 returns."""
-        flat = ids.reshape(P)
-        # by global expert: rank, then local expert
-        order = jnp.argsort(flat, stable=True)
-        sorted_ids = flat[order]
-        pln = a2a.plan(ag(_counts(sorted_ids, G)[None], axis), me, tp, El, n_chunks)
-        rows = a2a.padded_rows(pln, sorted_ids)
+        pln = a2a.plan(
+            ids.reshape(P),
+            me,
+            tp=tp,
+            el=El,
+            bounds=bounds,
+            gather=lambda x: ag(x, axis),
+        )
         me1 = me.reshape(1)
-        # padded send row -> own row; padding rows read row 0 and are never read back
-        src = (order // K)[jnp.zeros((Pp,), jnp.int32).at[rows].set(jnp.arange(P))]
-        send = a2a.pack_rows(xe8, xs)[src]
-        recv, *dsems = xchg.dispatch_send(pln.dispatch, me1, send)
-        back, csems, ccnts, ys = None, [], [], []
-        for j in range(n_chunks):
+        xs8, xs_sorted = a2a.sort_rows(
+            xe8.reshape(Ts, a2a.X_SUB, LANE), xs.reshape(Ts), pln.order // K
+        )
+        back_row = jax.ShapeDtypeStruct((a2a.Y_SUB, LANE), jnp.uint32)
+        recv, back, xs8, *dsems = a2a.dispatch(pln, bounds, me1, xs8, cap, Ts, back_row)
+        # under chunk 0's arrival
+        scale = a2a.recv_scales(
+            pln, cap, ag(xs_sorted[None], axis).reshape(-1), after=recv
+        )
+        yw = None
+        for j in range(nc):
             # chunk j's arrivals; the last wait also drains this rank's sends
-            sems, cnts, keep = [dsems[2 * j]], [pln.dispatch_counts[j, 0]], ()
-            if j == n_chunks - 1:
-                sems += dsems[1::2]
-                cnts += list(pln.dispatch_counts[:, 1])
-                keep = (send,)
-            recv = xchg.wait(recv, jnp.stack(cnts), sems, *keep)
+            # chunk 0's wait after the scales: they fill its arrival time
+            sems, cnts, held = [dsems[j]], [pln.recv_n[j]], (scale,) if j == 0 else ()
+            if j == nc - 1:
+                sems.append(dsems[nc])
+                cnts.append(jnp.sum(pln.sent_n))
+                held += (xs8,)
+            recv = a2a.wait_rows(recv, jnp.stack(cnts), sems, *held)
             lo, hi = pln.chunk_rows[j], pln.chunk_rows[j + 1]
             y = expert_ffn(
                 c.expert_kinds[l],
-                a2a.unpack_rows(recv, lo, hi, He),
-                a2a.chunk_group_sizes(pln, j, n_chunks),
+                recv,
+                scale,
+                a2a.chunk_group_sizes(pln, bounds, j),
                 *experts[4 * unit_of[l][0] : 4 * unit_of[l][0] + 4],
                 unit_of[l][1],
                 lo,
                 hi,
+                yw,
             )
-            tab = pln.combine[j : j + 1]
-            if back is None:
-                back, *cs = xchg.combine_first(tab, me1, y)
-            else:
-                back, *cs = xchg.combine_next(tab, me1, y, back)
+            # every chunk packs into the same [cap, 16, 128] buffer (one per chunk was ~0.5 GiB
+            # each at 8192 rows), the rows its combine sends; the last wait keeps it alive
+            yw = (
+                y
+                if FUSED_RELAYOUT and c.sp_ep_layout
+                else a2a.pack_y(y, lo, hi, prev=yw)
+            )
+            back, yw = a2a.combine(pln, bounds, j, me1, yw, Ts, back, *dsems[nc + 1 :])
             # pin the order: chunk j + 1's wait after chunk j's FFN and combine start
-            recv, back, dsems, cs = jax.lax.optimization_barrier(
-                (recv, back, dsems, cs)
+            recv, back, dsems, yw = jax.lax.optimization_barrier(
+                (recv, back, dsems, yw)
             )
-            csems += cs
-            ccnts += list(pln.combine_counts[j])
-            ys.append(y)
-        back = xchg.wait(back, jnp.stack(ccnts), csems, *ys)
-        y_own = back[rows[jnp.argsort(order)]]
-        return y_own.reshape(Ts, K, He)
+        cnts = jnp.stack([jnp.sum(pln.back_n), jnp.sum(pln.back_sent_n)])
+        back = a2a.wait_rows(back, cnts, dsems[nc + 1 :], yw)
+        # sorted rows back to pair order
+        if WSUM_MODE == 2:
+            # slot-major u32 row tiles: the wsum kernel unpacks them itself
+            return back[pln.inv.reshape(Ts, K).T.reshape(-1)]
+        y = a2a.unpack_y(back)
+        if WSUM_PALLAS:
+            # slot-major [K * Ts, He]: the Pallas wsum sums slots as whole row blocks
+            return y[pln.inv.reshape(Ts, K).T.reshape(-1)]
+        return y[pln.inv].reshape(Ts, K, He)
 
     def combine(y, tw, sm):
-        """u [Ts, He] f32: sum over slots of weight * norm(post_expert_w * y)."""
+        """(u8, u_s): e4m3 rows (row scales) of the sum over slots of weight *
+        norm(post_expert_w * y)."""
         post = small_row(sm, "post_expert_w")[0, :He]
+        if WSUM_MODE == 2:
+            return _wsum_tiles(y.reshape(K, Ts, a2a.Y_SUB, LANE), tw, post[None])
+        if WSUM_PALLAS:
+            return _wsum_pallas(y.reshape(K, Ts, He), tw, post[None])
         ynorm = _rms(y.astype(_F32) * post, c.post_eps)
-        return jnp.sum(ynorm * tw[:, :, None], axis=1)
+        return _fp8_rows(jnp.sum(ynorm * tw[:, :, None], axis=1))
+
+    def _wsum_tiles(yw, tw, post):
+        """_wsum_pallas on the slot-major u32 row tiles yw [K, Ts, 16, 128] (a2a.Y_SUB word order),
+        unpacking them in VMEM: no bf16 copy in HBM. All 32
+        column accumulators stay in vregs (spills included): an 8-row VMEM accumulator ran 1.21x
+        and per-half accumulators 1.19x slower on tpu7x."""
+        R, SUB, NS = WSUM_ROWS, 8, a2a.Y_SUB
+        if Ts % R:
+            raise ValueError(f"{Ts} own rows: a multiple of {R} needed")
+        tw3 = tw.astype(_F32).T.reshape(K, Ts, 1)
+
+        def kernel(y_ref, tw_ref, post_ref, u_ref, s_ref, q_ref):
+            y2 = y_ref.reshape(K * R * NS, LANE)
+            pw = [post_ref[:, j * LANE : (j + 1) * LANE] for j in range(2 * NS)]
+
+            def rows8(i, carry):
+                r0 = pl.multiple_of(i * SUB, SUB)
+                acc = [None] * (2 * NS)
+                for k in range(K):
+                    # column block 2j / 2j + 1: low / high halves of word j
+                    xs = []
+                    for j in range(NS):
+                        w = y2[pl.ds((k * R + r0) * NS + j, SUB, stride=NS), :]
+                        xs.append(pltpu.bitcast(w << 16, _F32))
+                        xs.append(pltpu.bitcast((w >> 16) << 16, _F32))
+                    xs = [x * pw[j] for j, x in enumerate(xs)]
+                    ss = xs[0] * xs[0]
+                    for x in xs[1:]:
+                        ss = ss + x * x
+                    ms = jnp.sum(ss, axis=-1, keepdims=True) * (1.0 / He)
+                    f = jax.lax.rsqrt(ms + c.post_eps) * tw_ref[k, pl.ds(r0, SUB), :]
+                    acc = [x * f if a is None else a + x * f for a, x in zip(acc, xs)]
+                m = jnp.abs(acc[0])
+                for a in acc[1:]:
+                    m = jnp.maximum(m, jnp.abs(a))
+                s = jnp.maximum(jnp.max(m, axis=1, keepdims=True), 1e-30) * (
+                    1.0 / _FP8_MAX
+                )
+                for j, a in enumerate(acc):
+                    q_ref[pl.ds(r0, SUB), j * LANE : (j + 1) * LANE] = a / s
+                s_ref[pl.ds(r0, SUB), :] = s
+                return carry
+
+            jax.lax.fori_loop(0, R // SUB, rows8, 0)
+            u_ref[...] = q_ref[...].astype(_FP8)
+
+        return pl.pallas_call(
+            kernel,
+            out_shape=(
+                jax.ShapeDtypeStruct((Ts, He), _FP8),
+                jax.ShapeDtypeStruct((Ts, 1), _F32),
+            ),
+            grid=(Ts // R,),
+            in_specs=[
+                pl.BlockSpec((K, R, NS, LANE), lambda i: (0, i, 0, 0)),
+                pl.BlockSpec((K, R, 1), lambda i: (0, i, 0)),
+                pl.BlockSpec((1, He), lambda i: (0, 0)),
+            ],
+            out_specs=(
+                pl.BlockSpec((R, He), lambda i: (i, 0)),
+                pl.BlockSpec((R, 1), lambda i: (i, 0)),
+            ),
+            scratch_shapes=[pltpu.VMEM((R, He), _F32)],
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("parallel",), vmem_limit_bytes=48 * 2**20
+            ),
+            name="sp_moe_wsum_tiles",
+        )(yw, tw3, post)
+
+    def _wsum_pallas(y3, tw, post):
+        """combine() in one pass over the slot-major y3 [K, Ts, He]: slots summed in order
+        0..K-1 (XLA sums them as a tree, so not bit-equal), quantized in place."""
+        R, SUB = WSUM_ROWS, 16  # bf16 rows: whole (16, 128) tiles
+        if Ts % R:
+            raise ValueError(f"{Ts} own rows: a multiple of {R} needed")
+        tw3 = tw.astype(_F32).T.reshape(K, Ts, 1)
+
+        def kernel(y_ref, tw_ref, post_ref, u_ref, s_ref, q_ref):
+            pw = post_ref[...]
+
+            def rows8(i, carry):
+                r0 = pl.multiple_of(i * SUB, SUB)
+                acc = None
+                for k in range(K):
+                    x = y_ref[k, pl.ds(r0, SUB), :].astype(_F32) * pw
+                    ms = jnp.sum(x * x, axis=-1, keepdims=True) * (1.0 / He)
+                    z = (
+                        x
+                        * jax.lax.rsqrt(ms + c.post_eps)
+                        * tw_ref[k, pl.ds(r0, SUB), :]
+                    )
+                    acc = z if acc is None else acc + z
+                s = jnp.maximum(jnp.max(jnp.abs(acc), axis=1, keepdims=True), 1e-30) * (
+                    1.0 / _FP8_MAX
+                )
+                q_ref[pl.ds(r0, SUB), :] = acc / s
+                s_ref[pl.ds(r0, SUB), :] = s
+                return carry
+
+            jax.lax.fori_loop(0, R // SUB, rows8, 0)
+            u_ref[...] = q_ref[...].astype(_FP8)
+
+        return pl.pallas_call(
+            kernel,
+            out_shape=(
+                jax.ShapeDtypeStruct((Ts, He), _FP8),
+                jax.ShapeDtypeStruct((Ts, 1), _F32),
+            ),
+            grid=(Ts // R,),
+            in_specs=[
+                pl.BlockSpec((K, R, He), lambda i: (0, i, 0)),
+                pl.BlockSpec((K, R, 1), lambda i: (0, i, 0)),
+                pl.BlockSpec((1, He), lambda i: (0, 0)),
+            ],
+            out_specs=(
+                pl.BlockSpec((R, He), lambda i: (i, 0)),
+                pl.BlockSpec((R, 1), lambda i: (i, 0)),
+            ),
+            scratch_shapes=[pltpu.VMEM((R, He), _F32)],
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("parallel",), vmem_limit_bytes=48 * 2**20
+            ),
+            name="sp_moe_wsum",
+        )(y3, tw3, post)
 
     def forward(
         meta,
@@ -313,40 +451,30 @@ def build_forward(c: PFConfig, axis: str = "model"):
         # the native decoder streams the bf16-rounded normalized embedding
         stream = _bf(_rms(own, c.rms_eps))
         aux = []
+        swa_tables = psw.reshape(c.n_swa_groups, -1)
         for l in range(L):
             sm = smalls[l]
-            a8, a_s = _fp8_rows(_rms(stream, c.rms_eps) * small_row(sm, "pre_attn_w"))
-            qkvg = dense(ag(a8, axis), ag(a_s, axis), wqkvg[l], sm, "wqkvg", c.qkvg_dim)
-            q, kvs, gate = qkv_from_proj(
-                c, qkvg, rope_rows if c.use_rope(l) else None, xla=True
-            )
-            o, kv[l] = attention(c, l, q, kvs, kv[l], kv_lens, pf, psw, cu_q, dist)
-            attn = heads_rms_xla(o.reshape(T, qd), c.q_heads, hd, c.rms_eps)
-            g8, g_s = _fp8_rows(jax.nn.sigmoid(gate.astype(_F32)) * attn)
-            # own rows' every head, then the o-proj on the whole wo: no partial sums
-            g = (to_owner(g8, tp, axis).astype(_F32) * to_owner(g_s, tp, axis)).reshape(
-                Ts, tp * qd
-            )
-            g8, g_s = _fp8_rows(g)
-            stream = residual(c, stream, sm, "attn", dense(g8, g_s, wo[l], sm, "wo", H))
-
-            ffn = _rms(stream, c.rms_eps) * small_row(sm, "pre_ffn_w")
-            ids, tw = route(c, ffn.astype(_BF16), wrouter[l], sm)
-            f8, f_s = _fp8_rows(ffn)
-            pooled = dense(f8, f_s, wpool[l], sm, "wpool", He)
-            xe8, xs = _fp8_rows(
-                _rms(pooled, c.rms_eps) * small_row(sm, "pre_expert_w")[:, :He]
-            )
-            u8, u_s = _fp8_rows(combine(moe(l, me, xe8, xs, ids, experts), tw, sm))
+            stream, ids, tw, xe8, xs = attn_layer(
+                l, me, stream, rope_rows, kv, kv_lens, pf, swa_tables, cu_q, dist, smalls,
+                wqkvg, wo, wrouter, wpool,
+            )  # fmt: skip
+            # lane-dense [k, Ts] / [1, Ts] kernel outputs -> per own row
+            ids, tw, xs = ids.T, tw.T, xs.reshape(Ts, 1)
+            u8, u_s = combine(moe(l, me, xe8, xs, ids, experts), tw, sm)
             # bf16: the unpool output feeds the post-FFN norm
             f = dense(u8, u_s, wunpool[l], sm, "wunpool", H).astype(_BF16)
             stream = residual(
                 c, stream, sm, "ffn", f.astype(_F32) * small_row(sm, "post_ffn_w")
             )
             if l in c.capture_layers:
-                aux.append(stream.astype(_BF16))
+                # gathered now (sptp's way), not all at the end
+                aux.append(ag(stream.astype(_BF16), axis))
         hidden = (_rms(stream.astype(_BF16), c.rms_eps) * final_norm[0]).astype(_BF16)
-        aux_out = jnp.concatenate(aux, axis=1) if aux else jnp.zeros((Ts, LANE), _BF16)
-        return (ag(hidden, axis), ag(aux_out, axis), *kv)
+        aux_out = (
+            jnp.concatenate(aux, axis=1)
+            if aux
+            else ag(jnp.zeros((Ts, LANE), _BF16), axis)
+        )
+        return (ag(hidden, axis), aux_out, *kv)
 
     return forward
