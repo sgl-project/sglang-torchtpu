@@ -404,10 +404,10 @@ def served_expert_refs(l: int, rank: int, device: torch.device) -> list:
     import types
 
     from sglang_tpu.fp4_moe import prepare_tpu_nvfp4_moe_weights
-    from sglang_tpu.moe.pallas import fused_moe_rs_op
-    from sglang_tpu.muse_megakernel.common.expert_requant import (
+    from sglang_tpu.megakernels.muse_megakernel.common.expert_requant import (
         requant_tpu_nvfp4_experts,
     )
+    from sglang_tpu.moe.pallas import fused_moe_rs_op
 
     slabs = [expert_slabs(l, rank, e, "fp4") for e in range(N_EXPERTS)]
     layer = torch.nn.Module()
@@ -445,7 +445,7 @@ def served_expert_refs(l: int, rank: int, device: torch.device) -> list:
 def ref_expert(l: int, rank: int, e: int, kind: str) -> tuple:
     """decode_expert of one rank's slice; --qblock-ref: the requantized weights the kernel
     reads (SGLANG_TPU_MUSE_MK_QBLOCK blocks, in kperm order with --ep, else natural order)."""
-    from sglang_tpu.muse_megakernel.common.ep_layout import kperm, qblock
+    from sglang_tpu.megakernels.muse_megakernel.common.ep_layout import kperm, qblock
 
     slabs = [t.to(_REF_DEVICE) for t in expert_slabs(l, rank, e, kind)]
     if not (_QBLOCK_REF and kind == "fp4"):
@@ -470,7 +470,11 @@ def ep_expert_slabs(l: int, rank: int, kind: str) -> list:
     every rank's intermediate slices of each expert side by side, the hidden rows in
     kperm order and, for fp4, the gate / up columns and w2's rows in kperm order; then
     w13's columns in chunk_cols order."""
-    from sglang_tpu.muse_megakernel.common.ep_layout import chunk_cols, kperm, qblock
+    from sglang_tpu.megakernels.muse_megakernel.common.ep_layout import (
+        chunk_cols,
+        kperm,
+        qblock,
+    )
 
     el, il, he = N_EXPERTS // TP, INTER_LOCAL, EXPERT_HIDDEN
     cc = torch.from_numpy(chunk_cols(2 * TP * il, il))
@@ -693,15 +697,19 @@ class _Runner:
         ]
 
     def _weights(self, max_position: int) -> list:
-        from sglang_tpu.muse_megakernel.common.consts import NEG, SMALL, SMALL_ROWS
-        from sglang_tpu.muse_megakernel.common.scratch import WEIGHT_NAMES
+        from sglang_tpu.megakernels.muse_megakernel.common.consts import (
+            NEG,
+            SMALL,
+            SMALL_ROWS,
+        )
+        from sglang_tpu.megakernels.muse_megakernel.common.scratch import WEIGHT_NAMES
 
         L = self.n_layers
         dense = [dense_layer(l, self.rank) for l in range(L)]
         if (
             _EP
         ):  # replicated pool / unpool: every rank's slices, the pooled width permuted
-            from sglang_tpu.muse_megakernel.common.ep_layout import kperm
+            from sglang_tpu.megakernels.muse_megakernel.common.ep_layout import kperm
 
             kp = torch.from_numpy(kperm(EXPERT_HIDDEN))
             for l in range(L):
@@ -747,7 +755,7 @@ class _Runner:
         return [by_name[n].to(self.device) for n in WEIGHT_NAMES]
 
     def experts(self, expert_group: int) -> list:
-        from sglang_tpu.muse_megakernel.common.plan import expert_units
+        from sglang_tpu.megakernels.muse_megakernel.common.plan import expert_units
 
         groups = self.ops.expert_groups_of(self.kinds, expert_group)
         self.mk.expert_groups = groups
@@ -1484,7 +1492,7 @@ def main() -> None:
     # The AOTAutograd key misses the kernel config the op picks while tracing: a persistent
     # entry (TORCHINDUCTOR_CACHE_DIR, /tmp/torchinductor_* by default) replays without tracing
     torch.compiler.config.force_disable_caches = True
-    from sglang_tpu.muse_megakernel import ops
+    from sglang_tpu.megakernels.muse_megakernel import ops
 
     cases = [CASES[c] for c in args.cases]
     base = dict(_parse_flag(f) for f in args.base_cfg)
