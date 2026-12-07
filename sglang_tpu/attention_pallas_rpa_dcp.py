@@ -22,6 +22,7 @@ step's K/V itself in every mode; nothing stages K/V outside it.
 
 import torch
 
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.pallas_export import tpu_info_for_cpu_export
 
 
@@ -357,6 +358,25 @@ def own_heads(x: torch.Tensor, world_size: int, dcp_rank: torch.Tensor) -> torch
     )
 
 
+_DCP_RS_DTYPES: dict[str, torch.dtype] = {
+    "bf16": torch.bfloat16,
+    "bfloat16": torch.bfloat16,
+    "fp32": torch.float32,
+    "float32": torch.float32,
+}
+
+
+def _resolve_rs_dtype() -> torch.dtype:
+    raw = tpu_envs.SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE.get().strip().lower()
+    dtype = _DCP_RS_DTYPES.get(raw)
+    if dtype is None:
+        raise ValueError(
+            "Unsupported SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE="
+            f"{raw!r}; expected one of {sorted(_DCP_RS_DTYPES)}."
+        )
+    return dtype
+
+
 def cp_lse_ag_out_rs(
     out: torch.Tensor,
     lse: torch.Tensor,
@@ -365,18 +385,23 @@ def cp_lse_ag_out_rs(
     dcp_rank: torch.Tensor,
     *,
     scatter_heads: bool = True,
+    rs_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Merge one partial ``(out [T, H, D] fp32, lse [T, H])`` per rank into the
+    """Merge one partial ``(out [T, H, D], lse [T, H])`` per rank into the
     group-wide result.
 
     Same protocol as ``layers.dcp.comm.cp_lse_ag_out_rs_mha``: all-gather the
-    LSEs, rescale the local output to the group-wide softmax, and reduce-scatter
-    across ranks (or all-reduce keeping all heads when ``scatter_heads=False``,
-    used by ring-mode PCP where every rank holds every head).
+    LSEs, rescale the local output to the group-wide softmax in fp32, and
+    reduce-scatter across ranks (or all-reduce keeping all heads when
+    ``scatter_heads=False``, used by ring-mode PCP where every rank holds every
+    head). ``rs_dtype`` defaults to ``SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE``
+    (``"bf16"``) to halve ICI wire bandwidth while keeping LSE math in fp32.
     """
     if world_size == 1:
         return out, lse
-    lse = lse.contiguous()
+    if rs_dtype is None:
+        rs_dtype = _resolve_rs_dtype()
+    lse = lse.to(torch.float32).contiguous()
     if _use_native_all_gather():
         lses = group.all_gather(lse.unsqueeze(0), dim=0)
     else:
@@ -389,7 +414,10 @@ def cp_lse_ag_out_rs(
     global_lse = torch.where(torch.isfinite(m), m_safe + torch.log(total), m)
 
     weight = torch.exp(lse - global_lse).unsqueeze(-1)
-    weighted = torch.where(weight > 0, out * weight, torch.zeros_like(out))
+    out_f32 = out.to(torch.float32)
+    weighted = torch.where(weight > 0, out_f32 * weight, torch.zeros_like(out_f32))
+    if rs_dtype is not None:
+        weighted = weighted.to(rs_dtype)
     if not scatter_heads:
         return group.all_reduce(weighted), global_lse
     out_own = group.reduce_scatter_along_dim(weighted, dim=1).contiguous()
