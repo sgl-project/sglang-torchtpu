@@ -2558,6 +2558,351 @@ class MuseW70K1QuestW21Test(unittest.TestCase):
                     self.assertLessEqual(imem_kb, 3266.0)
         jax.clear_caches()
 
+    def test_w70_write_kv_only_fast_and_tp8_bkv8k_p0(self):
+        from sglang_tpu.attention.pallas import ragged_paged_attention_v3 as rpa_v3_mod
+
+        rng = np.random.default_rng(7070)
+        interp_wait = pltpu.InterpretParams(
+            dma_execution_mode="on_wait",
+            detect_races=True,
+            uninitialized_memory="nan",
+        )
+
+        # 1. Interpret race + bit-exact parity for write_kv_only_rpa_v3 across
+        # (bd4 x compact_2d x n_sub x k_summary=None x unaligned prefix gap/tail).
+        ps = 512
+        for bd4 in (False, True):
+            pack_t = 4 if bd4 else 2
+            phys_r = ps // pack_t
+            h_cols = 128 if bd4 else 256
+            kv_lens_np = np.array([130 + 700, 512 + 1234, 1536], dtype=np.int32)
+            q_lens_np = np.array([700, 1234, 1536], dtype=np.int32)
+            pps = 8
+            n_s = 3
+            pg_idx = jnp.arange(n_s * pps, dtype=np.int32)
+            cu_q = jnp.array([0, 700, 1934, 3470], dtype=np.int32)
+            cu_kv = jnp.arange(n_s + 1, dtype=np.int32) * (pps * ps)
+            dist = jnp.array([0, 0, n_s], dtype=jnp.int32)
+            tot_q = 3470
+
+            for compact_2d in (True, False):
+                for n_sub in (1, 4):
+                    if compact_2d:
+                        kv_in = jnp.asarray(
+                            rng.normal(0.0, 0.2, (tot_q, h_cols)),
+                            dtype=jnp.float8_e4m3fn,
+                        )
+                    else:
+                        kv_in = jnp.asarray(
+                            rng.normal(0.0, 0.2, (tot_q, 1, 4, 128)),
+                            dtype=jnp.float8_e4m3fn,
+                        )
+                    kvc0_np = rng.normal(
+                        0.0, 0.1, (n_s * pps, phys_r, 1, 4, 128)
+                    ).astype(np.float32)
+                    kvc0 = jnp.asarray(kvc0_np, dtype=jnp.float8_e4m3fn)
+                    ks0 = jnp.zeros((n_s * pps, n_sub, 256), dtype=jnp.float8_e4m3fn)
+                    kvc_out, ks_out = rpa_v3_mod.write_kv_only_rpa_v3(
+                        kv_in,
+                        jnp.array(kvc0, copy=True),
+                        jnp.asarray(kv_lens_np),
+                        pg_idx,
+                        cu_q,
+                        cu_kv,
+                        dist,
+                        interpret=interp_wait,
+                        kv_pack_dense2=not bd4,
+                        kv_pack_bd4=bd4,
+                        k_summary=ks0,
+                        k_summary_mirror_64=bd4,
+                    )
+                    # Build exact scalar reference directly from unpacked fp8 KV bytes.
+                    if compact_2d:
+                        kv_u8_raw = np.asarray(
+                            jax.lax.bitcast_convert_type(kv_in, jnp.uint8)
+                        )
+                        k_dim = 64 if bd4 else 128
+                        k_u8 = kv_u8_raw[:, :k_dim]
+                        v_u8 = kv_u8_raw[:, k_dim:]
+                    else:
+                        kv_u8_raw = np.asarray(
+                            jax.lax.bitcast_convert_type(kv_in.reshape(tot_q, 4, 128), jnp.uint8)
+                        )
+                        k_dim = 64 if bd4 else 128
+                        k_u8 = kv_u8_raw[:, 0, :k_dim]
+                        v_u8 = kv_u8_raw[:, 1, :k_dim]
+                    kvc_ref_u8 = np.array(
+                        jax.lax.bitcast_convert_type(kvc0, jnp.uint8)
+                    ).reshape(n_s * pps, phys_r, 4, 128)
+                    for s_i in range(n_s):
+                        ql_s = int(q_lens_np[s_i])
+                        kvl_s = int(kv_lens_np[s_i])
+                        gap_s = kvl_s - ql_s
+                        qs_s = int(cu_q[s_i])
+                        pbase_s = int(cu_kv[s_i]) // ps
+                        for t_s in range(ql_s):
+                            pos = gap_s + t_s
+                            pg = pbase_s + pos // ps
+                            in_p = pos % ps
+                            if bd4:
+                                pr = in_p // 4
+                                s_slot = in_p % 4
+                                k_slot = 0 if s_slot < 2 else 2
+                                v_slot = 1 if s_slot < 2 else 3
+                                col_sl = slice(0, 64) if (s_slot % 2 == 0) else slice(64, 128)
+                                kvc_ref_u8[pg, pr, k_slot, col_sl] = k_u8[qs_s + t_s, :]
+                                kvc_ref_u8[pg, pr, v_slot, col_sl] = v_u8[qs_s + t_s, :]
+                            else:
+                                pr = in_p // 2
+                                s_slot = in_p % 2
+                                kvc_ref_u8[pg, pr, s_slot * 2, :] = k_u8[qs_s + t_s, :]
+                                kvc_ref_u8[pg, pr, s_slot * 2 + 1, :] = v_u8[qs_s + t_s, :]
+                        # Zero unused sub-row lanes on the final written physical row (trailing rows remain untouched).
+                        end_pos = kvl_s % ps
+                        if end_pos > 0:
+                            end_pg = pbase_s + kvl_s // ps
+                            end_z = ((end_pos + pack_t - 1) // pack_t) * pack_t
+                            for t_z in range(end_pos, end_z):
+                                if bd4:
+                                    pr = t_z // 4
+                                    s_slot = t_z % 4
+                                    k_slot = 0 if s_slot < 2 else 2
+                                    v_slot = 1 if s_slot < 2 else 3
+                                    col_sl = slice(0, 64) if (s_slot % 2 == 0) else slice(64, 128)
+                                    kvc_ref_u8[end_pg, pr, k_slot, col_sl] = 0
+                                    kvc_ref_u8[end_pg, pr, v_slot, col_sl] = 0
+                                else:
+                                    pr = t_z // 2
+                                    s_slot = t_z % 2
+                                    kvc_ref_u8[end_pg, pr, s_slot * 2, :] = 0
+                                    kvc_ref_u8[end_pg, pr, s_slot * 2 + 1, :] = 0
+                    kvc_got_u8 = np.asarray(
+                        jax.lax.bitcast_convert_type(kvc_out, jnp.uint8)
+                    ).reshape(n_s * pps, phys_r, 4, 128)
+                    self.assertEqual(int(np.sum(kvc_got_u8 != kvc_ref_u8)), 0)
+                    ks_f32 = np.asarray(ks_out, np.float32)
+                    self.assertTrue(bool(np.all(np.isfinite(ks_f32))))
+                    # Exact k_summary check on seq 2 full pages (off_lo=0, off_hi=512).
+                    sub_tok = ps // n_sub
+                    for pg, pos_lo in ((2 * pps, 0), (2 * pps + 1, ps), (2 * pps + 2, 2 * ps)):
+                        src_lo = int(cu_q[2]) + pos_lo
+                        blk = jnp.asarray(k_u8[src_lo : src_lo + ps, :k_dim])
+                        k_bf16_ref = (
+                            jax.lax.bitcast_convert_type(blk, jnp.float8_e4m3fn)
+                            .astype(jnp.bfloat16)
+                            .reshape(n_sub, sub_tok, k_dim)
+                        )
+                        k_hi_ref = jnp.max(k_bf16_ref, axis=1)
+                        k_lo_ref = jnp.min(k_bf16_ref, axis=1)
+                        k_fp8_ref_256 = (
+                            jnp.concatenate([k_hi_ref, k_hi_ref, k_lo_ref, k_lo_ref], axis=-1)
+                            if bd4
+                            else jnp.concatenate([k_hi_ref, k_lo_ref], axis=-1)
+                        ).astype(jnp.float8_e4m3fn)
+                        k_ref_u8_ks = np.asarray(
+                            jax.lax.bitcast_convert_type(k_fp8_ref_256, jnp.uint8)
+                        )
+                        ks_got_u8 = np.asarray(
+                            jax.lax.bitcast_convert_type(ks_out[pg], jnp.uint8)
+                        )
+                        self.assertEqual(int(np.sum(ks_got_u8 != k_ref_u8_ks)), 0)
+
+        # Also check k_summary=None and RpaCase.PREFILL fast write_kv_only_rpa_v3.
+        kvc_noks = rpa_v3_mod.write_kv_only_rpa_v3(
+            jnp.zeros((512, 128), jnp.float8_e4m3fn),
+            jnp.ones((4, 128, 1, 4, 128), jnp.float8_e4m3fn),
+            jnp.array([512], jnp.int32),
+            jnp.arange(4, dtype=jnp.int32),
+            jnp.array([0, 512], jnp.int32),
+            jnp.array([0, 4 * ps], jnp.int32),
+            jnp.array([0, 1, 1], jnp.int32),
+            interpret=interp_wait,
+            kv_pack_dense2=False,
+            kv_pack_bd4=True,
+            k_summary=None,
+            case=rpa_v3_mod.RpaCase.PREFILL,
+        )
+        self.assertTrue(bool(np.all(np.asarray(kvc_noks[0], np.float32) == 0.0)))
+
+        # 2. TPU7x AOT verification for TP=8 D2 p0 (bkv=8192 kpool4_only) vs gap>=16k (bkv=16384 quest_only).
+        try:
+            from jax._src import tpu_info as _tpu_info  # noqa: F401
+            from jax.experimental import topologies
+            from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+            topo = topologies.get_topology_desc(topology_name="tpu7x=2x2x1", platform="tpu")
+        except Exception:
+            return
+        sh = jax.sharding.SingleDeviceSharding(topo.devices[:1][0])
+        orig_pc = rpa_v3_mod.pl.pallas_call
+        cap_pcs = []
+
+        def _cap(fn, *args, **kwargs):
+            c = orig_pc(fn, *args, **kwargs)
+            kname = str(kwargs.get("name", "unknown"))
+
+            def _w(*ca):
+                s_args = jax.tree_util.tree_map(
+                    lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype, sharding=sh) if hasattr(x, "shape") else x,
+                    ca,
+                )
+                cap_pcs.append((kname, c, s_args))
+                return c(*ca)
+
+            return _w
+
+        opts_d2 = frozenset({
+            "stationary_q_m0_ring_fuse", "skip_empty_cdma", "prefix_fast",
+            "staged_qo", "gqa8", "fp8_qk", "bf16_pop", "sub8_l",
+            "mk128", "la2", "unroll_up", "bkv_full_unroll", "sb_od",
+        })
+        n_s_aot = 8
+        specs_d2 = [
+            jax.ShapeDtypeStruct((65536, 1024), jnp.bfloat16, sharding=sh),
+            jax.ShapeDtypeStruct((65536, 256), jnp.float8_e4m3fn, sharding=sh),
+            jax.ShapeDtypeStruct((2048, 256, 1, 4, 128), jnp.float8_e4m3fn, sharding=sh),
+            jax.ShapeDtypeStruct((n_s_aot,), jnp.int32, sharding=sh),
+            jax.ShapeDtypeStruct((n_s_aot * 544,), jnp.int32, sharding=sh),
+            jax.ShapeDtypeStruct((n_s_aot + 1,), jnp.int32, sharding=sh),
+            jax.ShapeDtypeStruct((n_s_aot + 1,), jnp.int32, sharding=sh),
+            jax.ShapeDtypeStruct((3,), jnp.int32, sharding=sh),
+            jax.ShapeDtypeStruct((2048, 4, 256), jnp.float8_e4m3fn, sharding=sh),
+        ]
+        with (
+            patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            patch.object(rpa_v3_mod.pl, "pallas_call", side_effect=_cap),
+            tpu_info_for_cpu_export(),
+        ):
+            jax.clear_caches()
+            with jax.set_mesh(jax.sharding.Mesh(topo.devices[:1], ("x",))):
+                _ = jax.jit(
+                    lambda q_, kv_, kvc_, kl_, pg_, cq_, ckv_, d_, ks_: rpa_v3_mod.ragged_paged_attention(
+                        q_, kv_, None, kvc_, kl_, pg_, cq_, ckv_, d_, None, None,
+                        sm_scale=0.125, m_block_sizes=(4096, 16384, 256, 512),
+                        _prefill_opts=opts_d2, _fused_out_pack=2, _prepared_inputs=True,
+                        _skip_decode=True, _a3_out_layout=True,
+                        _kv_pack_dense2=True, _kv_pack_bd4=False,
+                        _prefill_topk_slices=8, _prefill_topk_qstride=32,
+                        _prefill_topk_in_kernel=True, _prefill_topk_gqa_batch=8,
+                        _prefill_topk_k_pair=32, _prefill_topk_k1_bq=24576,
+                        _prefill_topk_sink_slices=2, _prefill_topk_tail_local=8192,
+                        _prefill_topk_kpool=4, _prefill_topk_global_k=32,
+                        _prefill_topk_quest=True, _prefill_topk_quest_intra=True,
+                        k_summary=ks_,
+                    )
+                ).lower(*specs_d2)
+            knames = {kn for kn, _, _ in cap_pcs}
+            self.assertTrue(any("bkv_8192_512" in kn and kn.endswith("-ptk_score") for kn in knames))
+            self.assertTrue(any("bkv_8192_512" in kn and "ptk_" not in kn for kn in knames))
+            self.assertFalse(any("bkv_8192_512" in kn and "ptk_quest" in kn for kn in knames))
+            self.assertTrue(any("bkv_16384_512" in kn and "-ptk_quest_n4" in kn for kn in knames))
+            self.assertTrue(any("bkv_16384_512" in kn and "ptk_" not in kn for kn in knames))
+            self.assertFalse(any("bkv_16384_512" in kn and kn.endswith("-ptk_score") for kn in knames))
+            seen_k = set()
+            for kname, pc_call, pc_args in cap_pcs:
+                if kname in seen_k:
+                    continue
+                seen_k.add(kname)
+                comp = jax.jit(pc_call).lower(*pc_args).compile()
+                imem_kb = int(comp.memory_analysis().generated_code_size_in_bytes) / 1024.0
+                print(f"[W70_IMEM] {kname}: {imem_kb:.1f} KB", flush=True)
+                self.assertLessEqual(imem_kb, 3266.0)
+
+            # Negative guard: gk=40 (>32) must stay at 16384 without bkv_8192_512.
+            cap_pcs.clear()
+            jax.clear_caches()
+            with jax.set_mesh(jax.sharding.Mesh(topo.devices[:1], ("x",))):
+                _ = jax.jit(
+                    lambda q_, kv_, kvc_, kl_, pg_, cq_, ckv_, d_, ks_: rpa_v3_mod.ragged_paged_attention(
+                        q_, kv_, None, kvc_, kl_, pg_, cq_, ckv_, d_, None, None,
+                        sm_scale=0.125, m_block_sizes=(4096, 16384, 256, 512),
+                        _prefill_opts=opts_d2, _fused_out_pack=2, _prepared_inputs=True,
+                        _skip_decode=True, _a3_out_layout=True,
+                        _kv_pack_dense2=True, _kv_pack_bd4=False,
+                        _prefill_topk_slices=8, _prefill_topk_qstride=32,
+                        _prefill_topk_in_kernel=True, _prefill_topk_gqa_batch=8,
+                        _prefill_topk_k_pair=32, _prefill_topk_k1_bq=24576,
+                        _prefill_topk_sink_slices=2, _prefill_topk_tail_local=8192,
+                        _prefill_topk_kpool=4, _prefill_topk_global_k=40,
+                        _prefill_topk_quest=True, _prefill_topk_quest_intra=True,
+                        k_summary=ks_,
+                    )
+                ).lower(*specs_d2)
+            self.assertFalse(any("bkv_8192_512" in kn for kn, _, _ in cap_pcs))
+        jax.clear_caches()
+
+        # 3. Regression test for #16124: 8192 <= gap < 16384 short chunks (max_tail_bkv == 1)
+        # must run k1 _ptk_score and pass quest_flags == [2] into bkv_8192_512 Stage-2.
+        def _spy_pc(fn, *args, **kwargs):
+            kname = str(kwargs.get("name", ""))
+            out_shape = kwargs.get("out_shape", ())
+
+            def _make_zeros(spec):
+                if isinstance(spec, (list, tuple)):
+                    return [_make_zeros(s) for s in spec]
+                return jnp.zeros(spec.shape, dtype=spec.dtype)
+
+            def _exec(*ca):
+                out = _make_zeros(out_shape)
+                if kname.endswith("-ptk_score"):
+                    return (
+                        [out[0].at[0, 0, 0, 0].set(jnp.int32(0x03020100))]
+                        if isinstance(out, list)
+                        else out
+                    )
+                if "ptk_" not in kname and "write_kv_only" not in kname:
+                    # Stage-2 scalar_prefetches: [10]=prefix_topk_packed, [11]=quest_flags.
+                    out[0] = (
+                        out[0]
+                        .at[0, 0]
+                        .set(ca[11][0].astype(out[0].dtype))
+                        .at[0, 1]
+                        .set(jnp.any(ca[10] != 0).astype(out[0].dtype))
+                    )
+                return out
+
+            return _exec
+
+        with (
+            patch.object(rpa_v3_mod, "get_tpu_version", return_value=6),
+            patch.object(rpa_v3_mod.pl, "pallas_call", side_effect=_spy_pc),
+        ):
+            q_s = jnp.zeros((8192, 1024), jnp.bfloat16)
+            kv_s = jnp.zeros((8192, 256), jnp.float8_e4m3fn)
+            kvc_s = jnp.zeros((128, 256, 1, 4, 128), jnp.float8_e4m3fn)
+            ks_s = jnp.zeros((128, 4, 256), jnp.float8_e4m3fn)
+            pg_s = jnp.arange(128, dtype=jnp.int32)
+            cq_s = jnp.array([0, 8192], jnp.int32)
+            ckv_s = jnp.array([0, 128 * 512], jnp.int32)
+            d_s = jnp.array([0, 0, 1], jnp.int32)
+            for ql_c, gap_c, tl_c, exp_qfl, exp_nz in (
+                (8192, 8192, 1024, 2, 1),
+                (8192, 12288, 8192, 2, 1),
+                (8192, 8192, 8192, 2, 1),
+                (8192, 0, 8192, 0, 0),
+                (8192, 16384, 8192, 0, 0),
+            ):
+                jax.clear_caches()
+                o_s, _, _ = jax.jit(
+                    lambda kl_in, _tl=tl_c: rpa_v3_mod.ragged_paged_attention(
+                        q_s, kv_s, None, kvc_s, kl_in, pg_s, cq_s, ckv_s, d_s, None, None,
+                        sm_scale=0.125, m_block_sizes=(4096, 16384, 256, 512),
+                        _prefill_opts=opts_d2, _fused_out_pack=2, _prepared_inputs=True,
+                        _skip_decode=True, _a3_out_layout=True,
+                        _kv_pack_dense2=True, _kv_pack_bd4=False,
+                        _prefill_topk_slices=8, _prefill_topk_qstride=32,
+                        _prefill_topk_in_kernel=True, _prefill_topk_gqa_batch=8,
+                        _prefill_topk_k_pair=32, _prefill_topk_k1_bq=24576,
+                        _prefill_topk_sink_slices=2, _prefill_topk_tail_local=_tl,
+                        _prefill_topk_kpool=4, _prefill_topk_global_k=32,
+                        _prefill_topk_quest=True, _prefill_topk_quest_intra=True,
+                        k_summary=ks_s,
+                    )
+                )(jnp.array([ql_c + gap_c], jnp.int32))
+                self.assertEqual(int(np.asarray(o_s[0, 0], np.float32)), exp_qfl)
+                self.assertEqual(int(np.asarray(o_s[0, 1], np.float32)), exp_nz)
+        jax.clear_caches()
+
 
 if __name__ == "__main__":
     unittest.main()
