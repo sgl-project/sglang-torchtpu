@@ -159,6 +159,7 @@ class TestLaunchBatchSampleStreamGating(CustomTestCase):
         br.future_indices = object()
         br.logits_output = None
         br.copy_to_cpu = MagicMock()
+        br.side_stream_done = None
         br.delay_sample_func = lambda: br  # must return the same result
         return br
 

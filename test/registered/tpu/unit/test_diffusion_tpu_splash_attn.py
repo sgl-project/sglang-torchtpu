@@ -14,8 +14,16 @@ SDPA.
 """
 
 from sglang.test.ci.ci_register import register_tpu_ci
+from sglang.test.ci.gate_matrix import sweep
 
-register_tpu_ci(est_time=300, suite="stage-a-test-tpu-unit", chips=1)
+register_tpu_ci(est_time=200, suite="stage-a-test-tpu-unit", chips=1)
+# The gate runs one live-length layout per feature; the nightly runs them all.
+register_tpu_ci(
+    est_time=300,
+    suite="nightly-tpu-4-v7",
+    nightly=True,
+    labels=["singlehost", "infra", "diffusion"],
+)
 
 import importlib.util
 import math
@@ -718,19 +726,29 @@ class TestTpuSplashAttentionNumerics(CustomTestCase):
         # S % 2048 = 1536 with the last live key in the ragged last KV block,
         # a sequence zero-padded to whole blocks (9728), one live row, and
         # sequences up to one 2048 block.
-        for total, used in (
-            (4608, 4388),
-            (4608, 4096),
-            (5120, 4900),
-            (5120, 5120),
-            (5632, 5412),
-            (5632, 4932),
-            (6144, 6144),
-            (9728, 9508),
-            (4608, 1),
-            (2048, 1828),
-            (1536, 1400),
-            (1024, 1024),
+        for total, used in sweep(
+            full=(
+                (4608, 4388),
+                (4608, 4096),
+                (5120, 4900),
+                (5120, 5120),
+                (5632, 5412),
+                (5632, 4932),
+                (6144, 6144),
+                (9728, 9508),
+                (4608, 1),
+                (2048, 1828),
+                (1536, 1400),
+                (1024, 1024),
+            ),
+            gate=(
+                (4608, 4388),
+                (4608, 4096),
+                (5120, 4900),
+                (5632, 5412),
+                (4608, 1),
+                (1536, 1400),
+            ),
         ):
             with self.subTest(total=total, used=used):
                 self._check_live_length(total, used)
