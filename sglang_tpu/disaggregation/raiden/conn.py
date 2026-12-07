@@ -870,6 +870,17 @@ class RaidenKVManager(
 
         other_slots = min(full_slots * other_slots_per_full_slot, ceiling)
         counts = [full_slots if is_full else other_slots for is_full in is_full_engine]
+        staging_bytes = sum(c * sb for c, sb in zip(counts, slot_bytes))
+        from sglang_tpu.disaggregation.raiden.pool_transfer import (
+            warn_if_staging_exceeds_premapped,
+        )
+        from sglang_tpu.tpu_platform import get_tpu_premapped_buffer_bytes
+
+        premapped_bytes = get_tpu_premapped_buffer_bytes()
+        if premapped_bytes is not None and premapped_bytes > 0:
+            warn_if_staging_exceeds_premapped(
+                staging_bytes=staging_bytes, premapped_bytes=premapped_bytes
+            )
         logger.info(
             "RaidenKVManager rank%d host staging | rank_budget=%.2fGB slots=%s "
             "layers=%s of %s",

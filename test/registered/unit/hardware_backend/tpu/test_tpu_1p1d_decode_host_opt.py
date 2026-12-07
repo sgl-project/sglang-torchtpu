@@ -8020,5 +8020,73 @@ class TestWave53PreallocRowSafePageTableCache(unittest.TestCase):
             self.assertEqual(m3.page_indices.tolist(), [1, 0, 0, 0, 2, 7, 0, 0])
 
 
+class TestWave54LeaderLinkTosAndPremappedWarn(unittest.TestCase):
+    def test_wave54_leader_link_sets_lowdelay_tos(self):
+        import socket
+        from sglang.srt.managers.scheduler_components import shm_tag_exchange as ste
+
+        fake_sock = MagicMock()
+        fake_sock.setsockopt.side_effect = [None, OSError("unsupported")]
+        with (
+            patch.object(ste.dist, "get_process_group_ranks", return_value=[0, 1]),
+            patch.object(ste.dist, "broadcast_object_list"),
+            patch.object(ste.socket, "create_connection", return_value=fake_sock),
+        ):
+            link = ste._LeaderLink(MagicMock(), first=False, timeout_s=5.0)
+        self.assertIs(link.sock, fake_sock)
+        fake_sock.setsockopt.assert_any_call(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        fake_sock.setsockopt.assert_any_call(socket.IPPROTO_IP, socket.IP_TOS, 0x10)
+
+    def test_wave54_raiden_size_host_staging_warns_above_premapped(self):
+        from sglang_tpu import tpu_platform
+        from sglang_tpu.disaggregation.raiden import conn as raiden_conn
+        from sglang_tpu.disaggregation.raiden import pool_transfer
+
+        mgr = object.__new__(raiden_conn.RaidenKVManager)
+        mgr._dynamic_host_staging = False
+        mgr._draft_kv_caches = ()
+        mgr._draft_is_swa = False
+        mgr._quest_kv_caches = ()
+        mgr.attn_tp_rank = 0
+        mgr.attn_tp_size = 8
+        mgr.attn_dp_size = 1
+        mgr.system_dp_size = 1
+        mgr.attn_cp_size = 1
+        mgr.pp_size = 1
+        mgr.server_args = SimpleNamespace(nnodes=1)
+        mgr._slot_ceiling = lambda: 64
+        mgr._rank_budget_bytes = lambda: 8 * 1024**3
+
+        fake_tensor = SimpleNamespace(nbytes=1024**3, shape=(1024,))
+        with (
+            patch.object(raiden_conn, "slot_host_bytes", return_value=256 * 1024**2),
+            patch.object(raiden_conn, "auto_rank_budget_bytes", return_value=8 * 1024**3),
+            patch.object(raiden_conn, "slots_within_budget", return_value=32),
+            patch.object(
+                tpu_platform,
+                "get_tpu_premapped_buffer_bytes",
+                side_effect=[4 * 1024**3, 10 * 1024**3, None],
+            ),
+            patch.object(
+                pool_transfer, "warn_if_staging_exceeds_premapped", return_value=True
+            ) as warn_mock,
+        ):
+            # 32 slots * 256 MiB = 8 GiB > 4 GiB premapped -> warns
+            mgr._size_host_staging([([fake_tensor], 16)], [1])
+            warn_mock.assert_called_once_with(
+                staging_bytes=8 * 1024**3, premapped_bytes=4 * 1024**3
+            )
+            # 10 GiB premapped -> called with 10 GiB (no warning condition)
+            warn_mock.reset_mock()
+            mgr._size_host_staging([([fake_tensor], 16)], [1])
+            warn_mock.assert_called_once_with(
+                staging_bytes=8 * 1024**3, premapped_bytes=10 * 1024**3
+            )
+            # None premapped -> skipped
+            warn_mock.reset_mock()
+            mgr._size_host_staging([([fake_tensor], 16)], [1])
+            warn_mock.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
