@@ -21,6 +21,7 @@ from sglang.srt.layers.dcp.layout import remap_dcp_sparse_indices
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.attention_pallas_mla_sparse import TpuPallasSparseMlaAttnBackend
 from sglang_tpu.attention_pallas_mla_sparse_dcp import index_page_indices
+from sglang_tpu.envs import envs as tpu_envs
 
 PAGE = 4  # tokens per page; the stripe unit
 
@@ -172,7 +173,9 @@ class TestForwardSparseMlaDcp(CustomTestCase):
             )
             return out.view(tokens, heads, dim)
 
-        for rank, got in enumerate(group.run(rank_main)):
+        with tpu_envs.SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE.override("fp32"):
+            results = group.run(rank_main)
+        for rank, got in enumerate(results):
             with self.subTest(rank=rank):
                 torch.testing.assert_close(
                     got.float(),
@@ -234,7 +237,9 @@ class TestForwardSparseMlaDcp(CustomTestCase):
             )
             return out.view(tokens, heads, dim)
 
-        for rank, got in enumerate(group.run(rank_main)):
+        with tpu_envs.SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE.override("fp32"):
+            results = group.run(rank_main)
+        for rank, got in enumerate(results):
             with self.subTest(rank=rank):
                 torch.testing.assert_close(
                     got.float(),
@@ -246,6 +251,124 @@ class TestForwardSparseMlaDcp(CustomTestCase):
         # second AG per rank is lse (last dim == heads * world).
         self.assertIn(dim, gathered_last_dims)
         self.assertNotIn(dim + rope_dim, gathered_last_dims)
+
+    def test_dcp_replicate_q_proj_skips_q_gather(self):
+        world, heads, dim, rope_dim, tokens, width = 4, 2, 10, 2, 5, 12
+        length = PAGE * world * 3
+        g = torch.Generator().manual_seed(2)
+        keys = torch.randn(length, dim, generator=g)
+        q_all = torch.randn(tokens, heads * world, dim, generator=g)
+        q_pe_all = torch.zeros(tokens, heads * world, rope_dim)
+        rows = torch.stack(
+            [torch.randperm(length, generator=g)[:width] for _ in range(tokens)]
+        ).to(torch.int32)
+        scale = 0.3
+        want, _ = _attend(q_all, keys, rows, scale)
+        group = _SumGroup(world)
+        gathered_shapes = []
+        seen_q_head_nums = []
+        orig_ag = group.all_gather
+
+        def tracking_ag(x, dim=-1):
+            gathered_shapes.append(tuple(x.shape))
+            return orig_ag(x, dim=dim)
+
+        group.all_gather = tracking_ag
+
+        def kernel(ql_nope, q_pe, *rest):
+            topk, rank_t = rest[-2], rest[-1]
+            self.assertEqual(tuple(ql_nope.shape), (tokens, heads * world, dim))
+            self.assertEqual(tuple(q_pe.shape), (tokens, heads * world, rope_dim))
+            rank = int(rank_t)
+            local = remap_dcp_sparse_indices(topk, world, rank, interleave_size=PAGE)
+            owns = (local >= 0).any(dim=1)
+            local[:, 0] = torch.where(owns, local[:, 0], 0)
+            out, lse = _attend(ql_nope, _stripe(keys, rank, world), local, scale)
+            return out, torch.where(owns[:, None], lse, float("-inf"))
+
+        def rank_main(rank):
+            def kernel_args(*, q_head_num=None, **_):
+                seen_q_head_nums.append(q_head_num)
+                return (q_all, q_pe_all) + ("indexer",) * 12
+
+            backend = SimpleNamespace(
+                _mla_kernel_args=kernel_args,
+                forward_metadata=SimpleNamespace(
+                    page_indices="latent stripe",
+                    dcp_kv_lens_global="global lens",
+                    dcp_rank=torch.tensor([rank], dtype=torch.int32),
+                ),
+                _dcp_op=kernel,
+                _dcp_group=group,
+                _dcp=world,
+                _zero_rope=False,
+                _dcp_replicate_q_proj=True,
+            )
+            layer = SimpleNamespace(tp_q_head_num=heads, v_head_dim=dim)
+            out = TpuPallasSparseMlaAttnBackend._forward_mla_dcp(
+                backend, q_all, None, layer, None, q_rope=q_pe_all, topk_indices=rows
+            )
+            return out.view(tokens, heads, dim)
+
+        with tpu_envs.SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE.override("fp32"):
+            results = group.run(rank_main)
+        for rank, got in enumerate(results):
+            with self.subTest(rank=rank):
+                torch.testing.assert_close(
+                    got.float(),
+                    want[:, rank * heads : (rank + 1) * heads],
+                    rtol=1e-5,
+                    atol=1e-5,
+                )
+        self.assertEqual(seen_q_head_nums, [heads * world] * world)
+        # Only LSE all-gather (1 per rank, last dim == heads * world); no Q gather.
+        self.assertEqual(len(gathered_shapes), world)
+        for shp in gathered_shapes:
+            self.assertEqual(shp[-1], heads * world)
+
+    def test_gather_channelwise_fp8_linear(self):
+        from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
+        from sglang.srt.model_executor.model_runner import (
+            _gather_channelwise_fp8_linear,
+            _is_block_fp8,
+            _is_channelwise_fp8,
+        )
+
+        world, k, n_local = 4, 32, 16
+        group = _SumGroup(world)
+        g = torch.Generator().manual_seed(3)
+        full_w = torch.randn(k, n_local * world, generator=g).to(torch.float8_e4m3fn)
+        full_s = torch.rand(n_local * world, 1, generator=g, dtype=torch.float32) + 0.1
+        method = Fp8LinearMethod(
+            Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
+        )
+
+        def rank_main(rank):
+            layer = torch.nn.Module()
+            layer.quant_method = method
+            layer.weight = torch.nn.Parameter(
+                full_w[:, rank * n_local : (rank + 1) * n_local].contiguous(),
+                requires_grad=False,
+            )
+            layer.weight_scale = torch.nn.Parameter(
+                full_s[rank * n_local : (rank + 1) * n_local].contiguous(),
+                requires_grad=False,
+            )
+            layer.weight_block_size = None
+            layer.input_scale = None
+            self.assertFalse(_is_block_fp8(layer))
+            self.assertTrue(_is_channelwise_fp8(layer))
+            return _gather_channelwise_fp8_linear(layer, group)
+
+        replicas = group.run(rank_main)
+        for rank, rep in enumerate(replicas):
+            with self.subTest(rank=rank):
+                self.assertIsNone(rep.weight._base)
+                self.assertIsNone(rep.weight_scale._base)
+                self.assertTrue(
+                    torch.equal(rep.weight.view(torch.uint8), full_w.view(torch.uint8))
+                )
+                torch.testing.assert_close(rep.weight_scale, full_s)
 
 
 class TestIndexPageIndices(CustomTestCase):

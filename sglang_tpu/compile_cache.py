@@ -89,6 +89,7 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         "SGLANG_TPU_KV_CHANNELS",
         # PP chunk scheduling; the token buckets it picks are graph shapes.
         "SGLANG_TPU_PP_CHUNK_SLACK",
+        "SGLANG_TPU_PP_CHUNK_TARGET_MS",
         "SGLANG_TPU_PP_DYNAMIC_CHUNKS",
         # PP buffered hand-off: how many sends a stage queues, on the host.
         "SGLANG_TPU_PP_BUFFERED_SEND_DEPTH",
@@ -106,6 +107,18 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         "SGLANG_TPU_VIT_PRECOMPILE_SIZES",
         # Host-side radix tree implementation.
         "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND",
+        # The MiniMax-H3 DiT megakernel (multimodal_gen/minimax_h3/megakernel/hook.py):
+        # its op runs eagerly (torch.compile is refused with it), and torch_tpu
+        # keys the op's executable by its program, not by these flags.
+        "SGLANG_TPU_ENABLE_H3_MEGAKERNEL",
+        "SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS",
+        "SGLANG_TPU_OPT_H3_MEGAKERNEL_SHARD_ADALN",
+        "SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE",
+        "SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH",
+        "SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING",
+        "SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH",
+        "SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV",
+        "SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV_ONLINE",
     }
 )
 
