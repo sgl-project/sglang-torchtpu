@@ -16,10 +16,10 @@ import msgspec
 import msgspec.structs
 
 import sglang.srt.server_args as server_args_module
-from sglang.srt.arg_groups import model_override_base
 from sglang.srt.arg_groups import (
     choices,
     hicache_hook,
+    model_override_base,
     parallel_hook,
     pd_disaggregation_hook,
     serving_hook,
