@@ -2250,21 +2250,28 @@ def _k2_chip_sharded_3scope_kernel(
                 w_router_buf = next(s1_it)
                 if alias_b3_s1_in_w1:
                     w1_bf = msc_s12["w1_buf"].at[1].bitcast(jnp.bfloat16)
-                    own_half = w1_bf.at[pl.ds(0, rows), :]
-                    send_half = w1_bf.at[pl.ds(rows, rows), :]
-                    mate_recv = next(s1_it)
-                    if use_xy:
-                        rs1_a_s1 = w1_bf.at[pl.ds(2 * rows, 2 * r_pair), pl.ds(0, half // 2)]
-                        rs1_b_s1 = w1_bf.at[pl.ds(2 * rows, 2 * r_pair), pl.ds(half // 2, half // 2)]
-                        rs2_a_s1 = next(s1_it)
-                    elif 2 * rows + 6 * r_pair <= 1024:
-                        rs1_a_s1 = w1_bf.at[pl.ds(2 * rows, 4 * r_pair), :]
-                        rs1_b_s1 = w1_bf.at[pl.ds(2 * rows + 4 * r_pair, 2 * r_pair), :]
-                        rs2_a_s1 = next(s1_it)
+                    if is_tp2_wo:
+                        # Keep own_half un-aliased in s1: w1_buf u32->bf16->f32 double-bitcast drifts.
+                        own_half = next(s1_it)
+                        send_half = w1_bf.at[pl.ds(0, rows), :]
+                        mate_recv = w1_bf.at[pl.ds(rows, rows), :]
+                        rs1_a_s1 = rs1_b_s1 = rs2_a_s1 = own_half
                     else:
-                        rs1_a_s1 = next(s1_it)
-                        rs1_b_s1 = next(s1_it)
-                        rs2_a_s1 = next(s1_it)
+                        own_half = w1_bf.at[pl.ds(0, rows), :]
+                        send_half = w1_bf.at[pl.ds(rows, rows), :]
+                        mate_recv = next(s1_it)
+                        if use_xy:
+                            rs1_a_s1 = w1_bf.at[pl.ds(2 * rows, 2 * r_pair), pl.ds(0, half // 2)]
+                            rs1_b_s1 = w1_bf.at[pl.ds(2 * rows, 2 * r_pair), pl.ds(half // 2, half // 2)]
+                            rs2_a_s1 = next(s1_it)
+                        elif 2 * rows + 6 * r_pair <= 1024:
+                            rs1_a_s1 = w1_bf.at[pl.ds(2 * rows, 4 * r_pair), :]
+                            rs1_b_s1 = w1_bf.at[pl.ds(2 * rows + 4 * r_pair, 2 * r_pair), :]
+                            rs2_a_s1 = next(s1_it)
+                        else:
+                            rs1_a_s1 = next(s1_it)
+                            rs1_b_s1 = next(s1_it)
+                            rs2_a_s1 = next(s1_it)
                 else:
                     own_half = next(s1_it)
                     send_half = next(s1_it)

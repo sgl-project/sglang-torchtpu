@@ -143,6 +143,7 @@ def _kn_chip_sharded_impl(
     step_b3_hoist_w_gate: bool,
     alias_b3_s1_in_w1: bool,
     outer_b2_nobar: bool,
+    outer_b1_nobar: bool = False,
     compact_imem: bool = False,
     pg_ful_in_hbm: bool = False,
     pre_exp_fp8_act_scale: float | None,
@@ -1171,7 +1172,16 @@ def _kn_chip_sharded_impl(
                         else next(s1_it)
                     )
                     w_router_buf = next(s1_it)
-                    if alias_b3_s1_in_w1:
+                    if (outer_b1_nobar or alias_b3_s1_in_w1) and is_tp2_wo:
+                        # Under TP2_WO on TP=16 (o_in=512, 2*rows<=1024), w1_buf[1] (8 MiB = 1024 rows)
+                        # is outer (tier 0) and dead from B2(li-1) in_ag through B1(li) c1a; keep own_half
+                        # un-aliased in s1 so acc_buf avoids Mosaic's u32->bf16->f32 double-bitcast bug.
+                        w1_bf = msc_s12["w1_buf"].at[1].bitcast(jnp.bfloat16)
+                        own_half = next(s1_it)
+                        send_half = w1_bf.at[pl.ds(0, rows), :]
+                        mate_recv_b1 = w1_bf.at[pl.ds(rows, rows), :]
+                        rs1_a_s1 = rs1_b_s1 = rs2_a_s1 = own_half
+                    elif alias_b3_s1_in_w1:
                         w1_bf = msc_s12["w1_buf"].at[1].bitcast(jnp.bfloat16)
                         own_half = w1_bf.at[pl.ds(0, rows), :]
                         send_half = w1_bf.at[pl.ds(rows, rows), :]
@@ -1252,13 +1262,15 @@ def _kn_chip_sharded_impl(
                         sems["rs3_send"], sems["rs3_recv"],
                         sems["c1c_send"], sems["c1c_recv"],
                         sems["pre_send"], sems["pre_recv"],
-                        sems["ag_exp_send"], sems["ag_exp_recv"],
+                        sems["ag_log_send"] if outer_b1_nobar else sems["ag_exp_send"],
+                        sems["ag_log_recv"] if outer_b1_nobar else sems["ag_exp_recv"],
                         sems["ag_exp_d2d_send"], sems["ag_exp_d2d_recv"],
-                        sems["ag_log_send"], sems["ag_log_recv"],
+                        sems["ag_exp_send"] if outer_b1_nobar else sems["ag_log_send"],
+                        sems["ag_exp_recv"] if outer_b1_nobar else sems["ag_log_recv"],
                         world_size=world_size, pa_eps=pa_eps, pre_ff_eps=pre_ff_eps,
                         pre_ff_scale_input=pre_ff_scale_input, router_multiplier=router_multiplier,
                         pre_exp_eps=pre_exp_eps, pre_exp_scale_input=pre_exp_scale_input,
-                        skip_barrier_signal=False, skip_barrier_wait=False,
+                        skip_barrier_signal=outer_b1_nobar, skip_barrier_wait=outer_b1_nobar,
                         skip_stream_load=True, skip_stream_store=True,
                         early_router_and_log_ag=True,
                         during_ag_exp_ici_fn=_dag_b3,
@@ -1946,10 +1958,16 @@ def _kn_chip_sharded_impl(
             wo_stack.at[0], wo_buf_outer, msc_outer["w1_sem"],
             own_c0=own_c0, other_c0=other_c0, half=half, is_tp2_wo=is_tp2_wo,
         )
+    # Sync once before @pl.loop(0, K) when outer_b1_nobar skips per-layer B1 barriers so li == 0
+    # cannot race a lagging rank's prior-kernel w1_buf[1] allocation (overlapped under preload DMAs).
+    if outer_b1_nobar:
+        _signal_barrier(me, world_size)
     out_gated_ref[...] = gated_in_ref[...]
     pltpu.make_async_copy(stream_chip_hbm, s_buf, sems["s_in_sem"].at[0]).wait()
     pltpu.make_async_copy(vecs_stack.at[0].at[pl.ds(0, 1), :], vecs_vmem, sems["s_out_sem"].at[0]).wait()
     pltpu.make_async_copy(vecs_stack.at[0].at[pl.ds(1, 1), pl.ds(0, _E_TOTAL)], bias_vmem, sems["w_router_sem"].at[0]).wait()
+    if outer_b1_nobar:
+        _wait_barrier(world_size)
 
     @pl.loop(0, k_layers)
     def _kn_loop(li):
@@ -2317,6 +2335,31 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             eff_b3_scope3_shapes = st["step_b3_scope3_shapes"]
             eff_b3_hoist_w_pre = bool(st["step_b3_hoist_w_pre"])
             eff_b3_hoist_w_gate = bool(st["step_b3_hoist_w_gate"])
+        is_tp2_wo_kn = 2 * int(wo_stack.shape[2]) == st["hidden"]
+        has_w1_8m_outer = any(
+            getattr(sp, "shape", None) == (2, 512, 4096)
+            and getattr(sp, "dtype", None) == jnp.uint32
+            for sp in b3_outer_base[: st["step_b3_n_moe_outer"]]
+        )
+        # w1_nobar: w1_buf[1] ((1024, 4096) bf16 = 8 MiB) is outer (tier 0) and causally quiescent
+        # after B2(li-1) in_ag, so send_half+mate_recv fit in w1_buf[1] for TP=16 o_in=512 (2*rows<=1024).
+        outer_b1_nobar = bool(
+            (world_size == 16)
+            and st["sharded_moe_in"]
+            and (not st["interpret_mode"])
+            and is_tp2_wo_kn
+            and (o_in == 512)
+            and (st["hidden"] == 8192)
+            and has_w1_8m_outer
+            and (2 * rows <= 1024)
+        )
+        if outer_b1_nobar and (not st["alias_b3_s1_in_w1"]):
+            b1_pre_n = 1 if eff_b3_hoist_w_pre else 2
+            eff_b3_scope1_shapes = (
+                eff_b3_scope1_shapes[:b1_pre_n]
+                + (pltpu.VMEM((2 * st["r_pair"], 4096), jnp.bfloat16),)
+                + eff_b3_scope1_shapes[b1_pre_n + 6 :]
+            )
         outer_b2_nobar = (
             (world_size == 16)
             and (not st["interpret_mode"])
@@ -2364,6 +2407,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         scoped_2s_l2 = False
         b2_ni_shape = ()
     else:
+        outer_b1_nobar = False
         outer_b2_nobar = False
         scoped_2s_l2 = bool(st["scoped_2s_l2"])
         b2_ni_shape = st["scoped_2s_l2_next_in_shape"]
@@ -2623,6 +2667,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         step_b3_hoist_w_gate=eff_b3_hoist_w_gate,
         alias_b3_s1_in_w1=st["alias_b3_s1_in_w1"],
         outer_b2_nobar=outer_b2_nobar,
+        outer_b1_nobar=outer_b1_nobar,
         compact_imem=compact_imem_kn,
         pg_ful_in_hbm=pg_ful_in_hbm,
         pre_exp_fp8_act_scale=st["pre_exp_fp8_act_scale"],
