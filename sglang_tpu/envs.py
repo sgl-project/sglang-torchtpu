@@ -677,8 +677,11 @@ class TpuEnvs:
     # Cap SWA resident host usage at this share of the TPU unified HiCache host
     # arena and reclaim Full KV before SWA below the cap (<= 0 disables the
     # policy and restores request-order reclaim; >= 1 disables the cap while
-    # keeping Full-first reclaim).
-    SGLANG_TPU_UNIFIED_HICACHE_SWA_SHARE = EnvFloat(0.3)
+    # keeping Full-first reclaim). Unset, the share keeps the device's
+    # window-to-full token ratio r (--swa-full-tokens-ratio), as the split
+    # native host pools do: g * r / (1 + g * r) for g SWA groups. A host hit
+    # needs the window at its match point, so a smaller share caps reuse.
+    SGLANG_TPU_UNIFIED_HICACHE_SWA_SHARE = EnvFloat(None)
 
     # Sampling
     # Keep the repetition-penalty state padded to the power-of-two logits row

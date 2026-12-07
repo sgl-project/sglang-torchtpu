@@ -56,6 +56,7 @@ from sglang_tpu.kv_pool_host import (
     _TPU_UNIFIED_SWA_STRATEGY,
     TpuDMAUnifiedHostKVPool,
     register_unified_hicache_strategy,
+    unified_hicache_swa_share,
 )
 from sglang_tpu.tpu_dma_hicache import NOOP_EVENT
 from sglang_tpu.tpu_dma_hybrid_cache_controller import TpuDMAHybridCacheController
@@ -1838,6 +1839,19 @@ class TestTpuUnifiedDMAHiCache(unittest.TestCase):
             self.assertEqual(
                 cache.host_pool_group.get_pool(PoolName.SWA).live_tokens(), 4
             )
+
+    def test_swa_share_keeps_the_device_window_to_full_ratio(self):
+        schedule = types.SimpleNamespace(swa_full_tokens_ratio=0.2)
+        with patch("sglang_tpu.kv_pool_host.get_schedule", return_value=schedule):
+            with tpu_envs.SGLANG_TPU_UNIFIED_HICACHE_SWA_SHARE.override(None):
+                share = unified_hicache_swa_share(3)
+                self.assertAlmostEqual(share, 0.375)
+                # The share leaves one window token per five full tokens, as r = 0.2.
+                windows = share / 3
+                self.assertAlmostEqual(windows / (1 - share), 0.2)
+                self.assertAlmostEqual(unified_hicache_swa_share(1), 0.2 / 1.2)
+            with tpu_envs.SGLANG_TPU_UNIFIED_HICACHE_SWA_SHARE.override(0.45):
+                self.assertEqual(unified_hicache_swa_share(3), 0.45)
 
     def test_hooks_register_installs_unified_hicache_strategy_on_tpu_only(self):
         saved_strategies = list(hybrid_pool_assembler._STRATEGIES)
