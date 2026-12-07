@@ -279,7 +279,9 @@ class DsaStage:
     early = True
 
     def begin(self, dsa, *, which, pages_ref, kv0):
-        from sglang_tpu.megakernels.k3_megakernel.kernel.stages.common import bind_stream
+        from sglang_tpu.megakernels.k3_megakernel.kernel.stages.common import (
+            bind_stream,
+        )
 
         mk = self._mk
         run = self.bind(mk["refs"], dsa.idx_caches, which, pages_ref)

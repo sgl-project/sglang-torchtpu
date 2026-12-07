@@ -531,7 +531,10 @@ class K3MegakernelRuntime:
     def _alloc_own_pools(self) -> None:
         import torch
 
-        from sglang_tpu.megakernels.k3_megakernel.model_io import page_table, state_shapes
+        from sglang_tpu.megakernels.k3_megakernel.model_io import (
+            page_table,
+            state_shapes,
+        )
 
         shapes = state_shapes(self.variants[0].kernel, self.spec, self.capacity)
         with _eager_now():

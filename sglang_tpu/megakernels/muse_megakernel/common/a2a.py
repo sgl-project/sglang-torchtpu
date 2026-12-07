@@ -425,7 +425,11 @@ def mk_exchange_counts(c: MKConfig, S: dict, me) -> None:
 def mk_dispatch(c: MKConfig, S: dict, me) -> None:
     """This rank's send segment for each destination d (ep_xs) into d's receive buffer
     (ep_xr) after the sources before this rank."""
-    from sglang_tpu.megakernels.muse_megakernel.decode.spep.route import T_DST, T_SEND, seg_dmas
+    from sglang_tpu.megakernels.muse_megakernel.decode.spep.route import (
+        T_DST,
+        T_SEND,
+        seg_dmas,
+    )
 
     tab = S["ep_tab_s"]
     recv, sent = S["ep_a2a_sems"].at[0], S["ep_a2a_sems"].at[1]
@@ -441,7 +445,10 @@ def mk_dispatch(c: MKConfig, S: dict, me) -> None:
 
 def mk_wait_dispatch(c: MKConfig, S: dict, me) -> None:
     """Waits for every source's segment into ep_xr and this rank's sends out of ep_xs."""
-    from sglang_tpu.megakernels.muse_megakernel.decode.spep.route import T_DMAS, seg_dmas
+    from sglang_tpu.megakernels.muse_megakernel.decode.spep.route import (
+        T_DMAS,
+        seg_dmas,
+    )
 
     tab = S["ep_tab_s"]
     wait_chunks(S["ep_xr"], S["ep_a2a_sems"].at[0], tab[T_DMAS, 0])

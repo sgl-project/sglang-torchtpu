@@ -147,11 +147,11 @@ def main() -> None:
     assert world == 8, f"TP8 expert TP, got {world} ranks"
 
     from sglang_tpu.fp4_moe import prepare_tpu_nvfp4_moe_weights, qblock_layout
-    from sglang_tpu.moe.pallas import fused_moe_rs_op
-    from sglang_tpu.moe.pallas.fused_moe_op import fused_moe_call
     from sglang_tpu.megakernels.muse_megakernel.common.expert_requant import (
         requant_tpu_nvfp4_experts,
     )
+    from sglang_tpu.moe.pallas import fused_moe_rs_op
+    from sglang_tpu.moe.pallas.fused_moe_op import fused_moe_call
 
     device = torch.device("tpu")
     layer = _checkpoint_layer(rank)

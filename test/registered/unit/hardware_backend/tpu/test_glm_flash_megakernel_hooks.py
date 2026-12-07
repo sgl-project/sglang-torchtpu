@@ -35,8 +35,8 @@ class TestServingGuards(CustomTestCase):
 class TestPoolBookkeeping(CustomTestCase):
     def test_record_bytes_match_the_pool_layout(self):
         """The kernel's record stride is the pool's: a mismatch reads the wrong pooled key."""
-        from sglang_tpu.megakernels.glm_flash_megakernel import layout as PL
         from sglang_tpu.kv_pool import TpuSplitMLATokenToKVPool
+        from sglang_tpu.megakernels.glm_flash_megakernel import layout as PL
 
         for d in (64, 128, 256):
             self.assertEqual(

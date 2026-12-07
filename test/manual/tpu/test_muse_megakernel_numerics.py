@@ -404,10 +404,10 @@ def served_expert_refs(l: int, rank: int, device: torch.device) -> list:
     import types
 
     from sglang_tpu.fp4_moe import prepare_tpu_nvfp4_moe_weights
-    from sglang_tpu.moe.pallas import fused_moe_rs_op
     from sglang_tpu.megakernels.muse_megakernel.common.expert_requant import (
         requant_tpu_nvfp4_experts,
     )
+    from sglang_tpu.moe.pallas import fused_moe_rs_op
 
     slabs = [expert_slabs(l, rank, e, "fp4") for e in range(N_EXPERTS)]
     layer = torch.nn.Module()
@@ -470,7 +470,11 @@ def ep_expert_slabs(l: int, rank: int, kind: str) -> list:
     every rank's intermediate slices of each expert side by side, the hidden rows in
     kperm order and, for fp4, the gate / up columns and w2's rows in kperm order; then
     w13's columns in chunk_cols order."""
-    from sglang_tpu.megakernels.muse_megakernel.common.ep_layout import chunk_cols, kperm, qblock
+    from sglang_tpu.megakernels.muse_megakernel.common.ep_layout import (
+        chunk_cols,
+        kperm,
+        qblock,
+    )
 
     el, il, he = N_EXPERTS // TP, INTER_LOCAL, EXPERT_HIDDEN
     cc = torch.from_numpy(chunk_cols(2 * TP * il, il))
@@ -693,7 +697,11 @@ class _Runner:
         ]
 
     def _weights(self, max_position: int) -> list:
-        from sglang_tpu.megakernels.muse_megakernel.common.consts import NEG, SMALL, SMALL_ROWS
+        from sglang_tpu.megakernels.muse_megakernel.common.consts import (
+            NEG,
+            SMALL,
+            SMALL_ROWS,
+        )
         from sglang_tpu.megakernels.muse_megakernel.common.scratch import WEIGHT_NAMES
 
         L = self.n_layers

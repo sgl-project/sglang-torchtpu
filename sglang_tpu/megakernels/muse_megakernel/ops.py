@@ -50,15 +50,23 @@ from sglang_tpu.megakernels.muse_megakernel.common.ep_weights import (
     convert_experts_to_ep,
     ep_expert_refs,
 )
-from sglang_tpu.megakernels.muse_megakernel.common.expert_requant import requant_tpu_nvfp4_experts
-from sglang_tpu.megakernels.muse_megakernel.common.moe_mode import MoeMode, resolve_moe_mode
+from sglang_tpu.megakernels.muse_megakernel.common.expert_requant import (
+    requant_tpu_nvfp4_experts,
+)
+from sglang_tpu.megakernels.muse_megakernel.common.moe_mode import (
+    MoeMode,
+    resolve_moe_mode,
+)
 from sglang_tpu.megakernels.muse_megakernel.common.plan import (
     expert_units,
     fit_ring_slots,
     fold_fits,
     n_expert_refs,
 )
-from sglang_tpu.megakernels.muse_megakernel.common.scratch import WEIGHT_NAMES, scratch_vmem_bytes
+from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
+    WEIGHT_NAMES,
+    scratch_vmem_bytes,
+)
 from sglang_tpu.megakernels.muse_megakernel.decode.spep.kernel import (
     EPArm,
     ep_arm,

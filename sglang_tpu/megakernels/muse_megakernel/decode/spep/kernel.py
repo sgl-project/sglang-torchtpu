@@ -5,7 +5,11 @@ on 32 whole experts per rank, and the layout of its weights. Two arms (config.ep
 on every rank, small steps)."""
 
 from sglang_tpu.megakernels.muse_megakernel.common.config import MKConfig
-from sglang_tpu.megakernels.muse_megakernel.decode.spep.config import EPArm, ep_arm, ep_mk_config
+from sglang_tpu.megakernels.muse_megakernel.decode.spep.config import (
+    EPArm,
+    ep_arm,
+    ep_mk_config,
+)
 from sglang_tpu.megakernels.muse_megakernel.decode.spep.gather import EPGatherExperts
 from sglang_tpu.megakernels.muse_megakernel.decode.spep.layer import EPExperts
 from sglang_tpu.megakernels.muse_megakernel.decode.tp.kernel import megakernel_call

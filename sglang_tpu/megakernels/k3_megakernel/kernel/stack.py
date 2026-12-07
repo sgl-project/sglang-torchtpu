@@ -46,7 +46,10 @@ from sglang_tpu.megakernels.k3_megakernel.kernel.collectives import (
     RowScatterSpec,
     entry_barrier,
 )
-from sglang_tpu.megakernels.k3_megakernel.kernel.stages.arena import Arena, storage_bytes
+from sglang_tpu.megakernels.k3_megakernel.kernel.stages.arena import (
+    Arena,
+    storage_bytes,
+)
 from sglang_tpu.megakernels.k3_megakernel.kernel.stages.attn_res import (
     MixOpts,
     aggregate_packed,
@@ -712,7 +715,9 @@ class StackKernel:
         if spec.dsa_layers:
             self.mla.score_f32 = True if mla_score_f32 is None else mla_score_f32
             if dsa_select:
-                from sglang_tpu.megakernels.k3_megakernel.kernel.stages.dsa import DsaStage
+                from sglang_tpu.megakernels.k3_megakernel.kernel.stages.dsa import (
+                    DsaStage,
+                )
 
                 self.dsa = DsaStage(
                     rows=self.R,

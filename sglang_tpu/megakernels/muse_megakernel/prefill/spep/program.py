@@ -29,7 +29,11 @@ import jax.numpy as jnp
 from sglang_tpu.megakernels.muse_megakernel.common import a2a
 from sglang_tpu.megakernels.muse_megakernel.common.config import PFConfig
 from sglang_tpu.megakernels.muse_megakernel.common.consts import LANE, small_row
-from sglang_tpu.megakernels.muse_megakernel.common.numerics import _rms, _topk_iter, heads_rms_xla
+from sglang_tpu.megakernels.muse_megakernel.common.numerics import (
+    _rms,
+    _topk_iter,
+    heads_rms_xla,
+)
 from sglang_tpu.megakernels.muse_megakernel.common.plan import expert_units, layer_units
 from sglang_tpu.megakernels.muse_megakernel.common.qkv import qkv_from_proj
 

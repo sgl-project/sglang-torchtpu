@@ -492,7 +492,9 @@ def load_stack(
     ``expert_cache`` (a directory) builds / reuses memmapped full expert families;
     ``routed_experts=False`` leaves the four expert families out (see ``stream_expert_layers``)."""
     from sglang_tpu.megakernels.k3_megakernel.kernel.stack import NORMS, pack_inputs
-    from sglang_tpu.megakernels.k3_megakernel.kernel.stages.dense_mlp import dense_channels
+    from sglang_tpu.megakernels.k3_megakernel.kernel.stages.dense_mlp import (
+        dense_channels,
+    )
 
     d, topo = spec.dims, spec.topo
     layout = MoeLayout(

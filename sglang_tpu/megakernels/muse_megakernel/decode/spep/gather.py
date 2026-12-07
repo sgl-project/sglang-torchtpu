@@ -28,7 +28,10 @@ from sglang_tpu.megakernels.muse_megakernel.common.config import MKConfig
 from sglang_tpu.megakernels.muse_megakernel.common.consts import LANE, SMALL, small_row
 from sglang_tpu.megakernels.muse_megakernel.common.hooks import EPLayerStep, EPOProjStep
 from sglang_tpu.megakernels.muse_megakernel.common.numerics import _rms
-from sglang_tpu.megakernels.muse_megakernel.common.packing import _pack_bf16x2, _unpack_bf16x2
+from sglang_tpu.megakernels.muse_megakernel.common.packing import (
+    _pack_bf16x2,
+    _unpack_bf16x2,
+)
 from sglang_tpu.megakernels.muse_megakernel.decode.spep import route
 from sglang_tpu.megakernels.muse_megakernel.decode.spep.config import (
     TP_SCRATCH_UNUSED,
@@ -38,7 +41,10 @@ from sglang_tpu.megakernels.muse_megakernel.decode.spep.config import (
     item_scratch,
     o_bufs,
 )
-from sglang_tpu.megakernels.muse_megakernel.decode.spep.dense import stream_matmul, stream_prefetch
+from sglang_tpu.megakernels.muse_megakernel.decode.spep.dense import (
+    stream_matmul,
+    stream_prefetch,
+)
 from sglang_tpu.megakernels.muse_megakernel.decode.spep.experts import item_sizes, sized
 from sglang_tpu.megakernels.muse_megakernel.decode.spep.layer import _phase, expert_loop
 

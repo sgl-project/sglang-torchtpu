@@ -26,7 +26,11 @@ from sglang_tpu.megakernels.muse_megakernel.common.consts import (
     PREFILL_ATTN_OUT_COLLECTIVE_ID,
     SMALL,
 )
-from sglang_tpu.megakernels.muse_megakernel.common.numerics import _heads_rms, _rms, _topk_iter
+from sglang_tpu.megakernels.muse_megakernel.common.numerics import (
+    _heads_rms,
+    _rms,
+    _topk_iter,
+)
 
 # One idle iteration after every stage: each stage's remote DMAs get two iterations to land.
 _GAP = 1

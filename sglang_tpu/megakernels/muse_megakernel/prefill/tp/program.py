@@ -10,7 +10,10 @@ from sglang_tpu.megakernels.muse_megakernel.common.config import (
 )
 from sglang_tpu.megakernels.muse_megakernel.common.consts import LANE, SMALL
 from sglang_tpu.megakernels.muse_megakernel.common.numerics import _rms
-from sglang_tpu.megakernels.muse_megakernel.common.plan import layer_units, n_expert_refs
+from sglang_tpu.megakernels.muse_megakernel.common.plan import (
+    layer_units,
+    n_expert_refs,
+)
 from sglang_tpu.megakernels.muse_megakernel.common.qkv import attention_inputs
 from sglang_tpu.megakernels.muse_megakernel.prefill.tp.attn_out import attn_out_call
 from sglang_tpu.megakernels.muse_megakernel.prefill.tp.post_moe import post_moe_call

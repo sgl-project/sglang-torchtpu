@@ -11,7 +11,9 @@ from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.megakernels.muse_megakernel import ops
 from sglang_tpu.megakernels.muse_megakernel.common.plan import layer_units
-from sglang_tpu.megakernels.muse_megakernel.prefill.spep.program import _stacked_group_sizes
+from sglang_tpu.megakernels.muse_megakernel.prefill.spep.program import (
+    _stacked_group_sizes,
+)
 
 register_tpu_ci(est_time=2, suite="stage-a-test-tpu-unit", chips=1)
 

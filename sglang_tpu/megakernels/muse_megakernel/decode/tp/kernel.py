@@ -129,7 +129,11 @@ from sglang_tpu.megakernels.muse_megakernel.common.trace import (
 )
 from sglang_tpu.megakernels.muse_megakernel.decode.tp import attn as untiled_attn
 from sglang_tpu.megakernels.muse_megakernel.decode.tp import moe as untiled_moe
-from sglang_tpu.megakernels.muse_megakernel.decode.tp import tiled_attn, tiled_layer, tiled_moe
+from sglang_tpu.megakernels.muse_megakernel.decode.tp import (
+    tiled_attn,
+    tiled_layer,
+    tiled_moe,
+)
 from sglang_tpu.megakernels.muse_megakernel.decode.tp.ctx import KernelCtx
 
 _PIPE_AG = {"o_ag": 0, "f": 1, "u": 2}

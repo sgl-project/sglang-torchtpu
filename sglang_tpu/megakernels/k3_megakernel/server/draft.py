@@ -692,7 +692,9 @@ class DraftModel:
             vs = lm_head.shape[0]
             base = _dot("bh,vh->bv", h, lm_head).astype(jnp.bfloat16)
         if MARKOV_KERNEL and jax.default_backend() != "cpu":
-            from sglang_tpu.megakernels.k3_megakernel.server.draft_kernels import markov_chain
+            from sglang_tpu.megakernels.k3_megakernel.server.draft_kernels import (
+                markov_chain,
+            )
 
             drafts = markov_chain(
                 base, w["m_w2t"], w["m_w1"], anchor, group=d.world, ndraft=self.ndraft

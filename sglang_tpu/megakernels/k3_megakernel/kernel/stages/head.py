@@ -15,7 +15,10 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.megakernels.k3_megakernel.config import Topology
-from sglang_tpu.megakernels.k3_megakernel.kernel.collectives import AllGather, AllGatherSpec
+from sglang_tpu.megakernels.k3_megakernel.kernel.collectives import (
+    AllGather,
+    AllGatherSpec,
+)
 
 _LANE = 128
 _BIG = 3.0e38

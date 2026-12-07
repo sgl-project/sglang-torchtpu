@@ -134,7 +134,10 @@ class GlmFlashMegakernel:
 
         from sglang.srt.runtime_context import get_parallel
         from sglang_tpu.attention_pallas_rpa_base import _get_pages_per_seq
-        from sglang_tpu.megakernels.glm_flash_megakernel.build import build_weights, slab_maps
+        from sglang_tpu.megakernels.glm_flash_megakernel.build import (
+            build_weights,
+            slab_maps,
+        )
         from sglang_tpu.megakernels.glm_flash_megakernel.config import Glm53FlashSpec
         from sglang_tpu.megakernels.glm_flash_megakernel.kernel import decode as D
         from sglang_tpu.megakernels.glm_flash_megakernel.kernel import runner as R

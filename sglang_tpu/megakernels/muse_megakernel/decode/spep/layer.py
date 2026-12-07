@@ -31,7 +31,10 @@ from sglang_tpu.megakernels.muse_megakernel.common.consts import (
 from sglang_tpu.megakernels.muse_megakernel.common.ep_layout import qblock
 from sglang_tpu.megakernels.muse_megakernel.common.hooks import EPLayerStep, EPOProjStep
 from sglang_tpu.megakernels.muse_megakernel.common.numerics import _rms
-from sglang_tpu.megakernels.muse_megakernel.common.packing import _pack_bf16x2, _unpack_bf16x2
+from sglang_tpu.megakernels.muse_megakernel.common.packing import (
+    _pack_bf16x2,
+    _unpack_bf16x2,
+)
 from sglang_tpu.megakernels.muse_megakernel.decode.spep import attn, route
 from sglang_tpu.megakernels.muse_megakernel.decode.spep.config import (
     DN_TN,
@@ -42,7 +45,10 @@ from sglang_tpu.megakernels.muse_megakernel.decode.spep.config import (
     ep_plan,
     ep_scratch,
 )
-from sglang_tpu.megakernels.muse_megakernel.decode.spep.dense import stream_matmul, stream_prefetch
+from sglang_tpu.megakernels.muse_megakernel.decode.spep.dense import (
+    stream_matmul,
+    stream_prefetch,
+)
 from sglang_tpu.megakernels.muse_megakernel.decode.spep.experts import (
     ChunkRefs,
     arm_index,
