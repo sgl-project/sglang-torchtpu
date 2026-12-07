@@ -2737,7 +2737,8 @@ class DeepseekV2AttentionMLA(
             q = self.q_b_proj_qrep.quant_method.apply(self.q_b_proj_qrep, x)
         else:
             q = torch.nn.functional.linear(x, self.q_b_proj_qrep_weight)
-        return q.view(-1, self.num_local_heads * self.dcp_size, self.qk_head_dim)
+        dcp_size = self.dcp_size if self.dcp_size > 1 else get_parallel().attn_dcp_size
+        return q.view(-1, self.num_local_heads * dcp_size, self.qk_head_dim)
 
     def q_b_proj_forward(self, q_lora: torch.Tensor) -> torch.Tensor:
         if self._use_min_latency_q_b_gemm is None:
