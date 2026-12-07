@@ -26,6 +26,7 @@ denoise step's DiT blocks as one Pallas megakernel call instead of compiled bloc
 | `joy_echo.sh` | `jdopensource/JoyAI-Echo` | 8 | Ulysses 8 (unguided, 32 heads) |
 | `ltx23.sh` | `Lightricks/LTX-2.3` | 8 | Ulysses 8 (32 heads) |
 | `ltx25.sh` | `Lightricks/LTX-2.5-Diffusers` | 8 | Ulysses 8 (unguided, 32 heads) |
+| `hunyuan_image3.sh` | `tencent/HunyuanImage-3.0-Instruct` | 8 | TP 8 |
 
 Override `NUM_GPUS`, `PARALLEL_ARGS`, `MODEL_ARGS`, `HOST` (default `127.0.0.1`) or `PORT` from the environment
 (an empty `PARALLEL_ARGS`/`MODEL_ARGS` drops the recipe's flags). Flags in `LIBTPU_INIT_ARGS` are kept; the clock and
@@ -75,6 +76,8 @@ stage boundaries (otherwise queued denoising work is counted in the decode stage
 | LTX-2.5 † | T2V+audio 960x544, 121 frames, 8 steps | 8 | 6.3 s | 0.186 s | 2.7 s | 83.2 GB |
 | LTX-2.5 † | T2V+audio 1280x704, 121 frames, 8 steps | 8 | 9.8 s | 0.248 s | 3.9 s | 84.7 GB |
 | LTX-2.5 † | T2V+audio 1920x1088, 121 frames, 8 steps | 8 | 22.0 s | 0.563 s | 12.0 s | 87.4 GB |
+| HunyuanImage-3.0-Instruct | T2I 1024x1024, 50 steps | 8 | 33.8 s | 0.665 s | 1.5 s | 57.7 GB |
+| HunyuanImage-3.0-Instruct | Edit 1024x1024 (one reference image), 50 steps | 8 | 37.4 s | 0.738 s | 1.5 s | 57.7 GB |
 
 Wan-Animate-2 rows use the CI inputs of `wan2_2_animate_2_14b_ref2v` (a 9:16 reference image and a 480x832 driving
 video at 16 fps, clip_len 37); the 64-frame video is that video looped. Each clip is VAE-decoded inside the denoising
@@ -91,6 +94,16 @@ curl -s -X POST http://localhost:30000/v1/images/generations -H "Content-Type: a
   "prompt": "A cinematic portrait of a red panda astronaut floating in space, highly detailed",
   "size": "1024x1024", "num_inference_steps": 9, "guidance_scale": 0.0, "seed": 42, "response_format": "b64_json"
 }' | python3 -c 'import base64, json, sys; open("out.png", "wb").write(base64.b64decode(json.load(sys.stdin)["data"][0]["b64_json"]))'
+```
+
+HunyuanImage-3.0-Instruct (`hunyuan_image3.sh`) also edits: `/v1/images/edits` takes the reference images as
+`image[]` parts (repeat it for several) and the defaults are 50 steps at guidance 2.5.
+
+```bash
+curl -s http://localhost:30000/v1/images/edits -F model=tencent/HunyuanImage-3.0-Instruct \
+  -F 'prompt=Change the background to a quiet seaside town; preserve the subject.' \
+  -F 'image[]=@reference.png' -F size=1024x1024 -F seed=42 -F response_format=b64_json \
+  | python3 -c 'import base64, json, sys; open("out.png", "wb").write(base64.b64decode(json.load(sys.stdin)["data"][0]["b64_json"]))'
 ```
 
 `/v1/videos` queues a job and returns its `id`; poll `GET /v1/videos/{id}` until `status` is `completed`, then
