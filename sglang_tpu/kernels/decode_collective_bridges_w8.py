@@ -202,6 +202,7 @@ def _run_in_vmem_qkv_epilogue(
     v_scale: float,
     has_rope: bool,
     interpret_mode: bool,
+    rope_active=None,
 ) -> None:
     """Bit-exact in-VMEM fusion of ``decode_qkv_epilogue`` for ``TP=8`` (`1280`) and ``TP=16`` (`640`)."""
     import jax.numpy as jnp
@@ -272,6 +273,9 @@ def _run_in_vmem_qkv_epilogue(
 
     z_bf16 = jnp.zeros((tile_r, 128), jnp.bfloat16)
     z_u8 = jnp.zeros((tile_r, 128), jnp.uint8) if (interpret_mode or not is_tp8) else None
+    rope_on = (rope_active != 0) if (rope_active is not None and has_rope) else None
+    one_f32_128 = jnp.ones((tile_r, 128), jnp.float32) if rope_on is not None else None
+    zero_f32_128 = jnp.zeros((tile_r, 128), jnp.float32) if rope_on is not None else None
     kv_out_u32_ref = (
         None if interpret_mode else kv_out_vmem_ref.bitcast(jnp.uint32).reshape(b_rows, 128)
     )
@@ -282,6 +286,9 @@ def _run_in_vmem_qkv_epilogue(
         if has_rope:
             cos_128 = cos_sin_vmem_ref[rs, 0, :]
             sin_s128 = cos_sin_vmem_ref[rs, 1, :]
+            if rope_on is not None:
+                cos_128 = jnp.where(rope_on, cos_128, one_f32_128)
+                sin_s128 = jnp.where(rope_on, sin_s128, zero_f32_128)
         else:
             cos_128 = None
             sin_s128 = None
@@ -351,6 +358,7 @@ def _run_in_vmem_qkv_epilogue_dispatch(
     v_scale: float,
     has_rope: bool,
     interpret_mode: bool,
+    rope_active=None,
 ) -> None:
     """Dispatch `TP=8` (`qkv_cols=1280`) and `TP=16` (`qkv_cols=640`) QKV epilogue natively."""
     _run_in_vmem_qkv_epilogue(
@@ -364,6 +372,7 @@ def _run_in_vmem_qkv_epilogue_dispatch(
         v_scale=v_scale,
         has_rope=has_rope,
         interpret_mode=interpret_mode,
+        rope_active=rope_active,
     )
 
 
@@ -9326,6 +9335,7 @@ def _run_chip_b2_vmem_core(
     during_in_ici_early: bool = False,
     next_in_fp8_act_scale: float | None = None,
     compact_imem: bool = False,
+    rope_active=None,
 ) -> None:
     """Reusable VMEM-resident Wave-9 chip-sharded Bridge 2b core (`standalone` & `b1+MoE+b2`).
 
@@ -9572,6 +9582,7 @@ def _run_chip_b2_vmem_core(
             v_scale=v_scale,
             has_rope=has_rope,
             interpret_mode=interpret_mode,
+            rope_active=rope_active,
         )
     if not can_ov_gate:
         _dma_wait(w_gate_buf, w_gate_sem.at[0])

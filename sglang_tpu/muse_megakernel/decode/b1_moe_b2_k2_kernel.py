@@ -1890,6 +1890,7 @@ def _k2_chip_sharded_3scope_kernel(
     compact_imem: bool = False,
     pg_stride_a: int = 0,
     pg_stride_b: int = 0,
+    cs_in_hbm: bool = False,
 ) -> None:
     """Pallas TPU kernel body for chip-sharded 3-scope K=2 Step (c) (``B = 256``)."""
     from jax.experimental import pallas as pl
@@ -2165,6 +2166,7 @@ def _k2_chip_sharded_3scope_kernel(
             ffn_pair_buf = next(s3_it)
         w_qkv_buf = w_qkv_outer if step_b3_hoist_w_pre else next(s3_it)
         w_gate_buf = w_gate_outer if step_b3_hoist_w_gate else next(s3_it)
+        cos_sin_s3 = next(s3_it) if cs_in_hbm else None
         return (
             next_in_vmem,
             qkv_vmem_b2,
@@ -2176,6 +2178,7 @@ def _k2_chip_sharded_3scope_kernel(
             None,
             w_qkv_buf,
             w_gate_buf,
+            cos_sin_s3,
         )
 
     def _run_layer_b3(
@@ -2670,7 +2673,13 @@ def _k2_chip_sharded_3scope_kernel(
                 exp_3d_buf,
                 w_qkv_buf,
                 w_gate_buf,
+                cos_sin_s3,
             ) = s3_base
+            if cs_in_hbm and has_rope:
+                cs_dma = pltpu.make_async_copy(cos_sin_ref, cos_sin_s3, s_in_sem.at[0])
+                cs_dma.start()
+                cs_dma.wait()
+            eff_cs_b2 = (cos_sin_s3 if cs_in_hbm else cos_sin_ref) if has_rope else None
             _run_chip_b2_vmem_core(
                 stream_chip_hbm,
                 moe_sh_vmem,
@@ -2684,7 +2693,7 @@ def _k2_chip_sharded_3scope_kernel(
                 v["next_s_qkv"],
                 lay["w_gate_hbm"],
                 v["next_s_gate"],
-                cos_sin_ref if has_rope else None,
+                eff_cs_b2,
                 out_stream_chip_hbm,
                 rpad_q_dst,
                 kv_merged_dst,
@@ -3368,19 +3377,8 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
     sh_grp_b = max_num_seqs // (dist_len_b - 3) if (dist_len_b > 3 and max_num_seqs % (dist_len_b - 3) == 0) else 0
 
     homo_swa_pair = (eff_sw_a is not None) and (eff_sw_b is not None or final_norm_only_b)
-    cand_pg_hbm_a = (
-        _HAS_PG_HBM_API
-        and (not interpret)
-        and (sh_grp_a == 0)
-        and (max_num_seqs * pps_a > 75_000)
-    )
-    cand_pg_hbm_b = (
-        _HAS_PG_HBM_API
-        and (not final_norm_only_b)
-        and (not interpret)
-        and (sh_grp_b == 0)
-        and (max_num_seqs * pps_b > 75_000)
-    )
+    cand_pg_hbm_a = _HAS_PG_HBM_API and (not interpret)
+    cand_pg_hbm_b = _HAS_PG_HBM_API and (not final_norm_only_b) and (not interpret)
 
     def _build_pair_plans(use_hbm_a: bool, use_hbm_b: bool):
         pa = _build_rpad_scope_plan(
@@ -3498,7 +3496,9 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
             else []
         ),
     ]
+    use_cs = bool(has_rope_a or eff_has_rope_b)
     use_3scope = bool(st["use_3scope"])
+    cs_in_hbm = bool(use_3scope and use_cs and (not st["interpret_mode"]) and (rows > 384))
     if use_3scope:
         def _need_b3_split(plan_d, phys_rows: int, kv_dtype) -> bool:
             if kv_pack_bd4:
@@ -3582,7 +3582,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
             and (
                 ((rows <= 256) and (st["config"].tile_m < 128))
                 or (
-                    (256 < rows <= 384)
+                    (256 < rows <= 512)
                     and (st["next_in_fp8_act_scale"] is not None)
                     and (st["num_replicas"] <= 8)
                     and (max(plan_a["slot_pg"], plan_b["slot_pg"]) <= 64)
@@ -3608,6 +3608,8 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
                 eff_b3_scope3_shapes[4],
                 *eff_b3_scope3_shapes[6:],
             )
+        if cs_in_hbm:
+            eff_b3_scope3_shapes = (*eff_b3_scope3_shapes, vmem((rows, 2, 128), jnp.float32))
         outer_scratch = (
             *b3_outer_base,
             *outer_rpad_meta,
@@ -3780,7 +3782,6 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
     if has_hetero_b_meta:
         scalar_args.append(eff_dist_b)
 
-    use_cs = bool(has_rope_a or eff_has_rope_b)
     if use_cs and cos_sin_step is None:
         raise ValueError("K=2 requires cos_sin_step when has_rope_a or has_rope_b is True")
     cs_in = (
@@ -3793,7 +3794,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
     ) + ((h_sp, h_sp, h_sp, h_sp) if num_rep > 0 else ())
     in_specs = (
         (h_sp, v_sp)
-        + ((v_sp,) if use_cs else ())
+        + (((h_sp if cs_in_hbm else v_sp),) if use_cs else ())
         + lay_specs
         + lay_specs
         + ((h_sp,) if has_quest_a else ())
@@ -3999,6 +4000,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
             final_scale_input_b=bool(final_scale_input_b),
             chip_pair_moe=bool(chip_pair_moe),
             compact_imem=compact_imem_k2,
+            cs_in_hbm=cs_in_hbm,
         )
     else:
         fnorm_2s = (vmem((rows, st["hidden"]), jnp.bfloat16),) if final_norm_only_b else ()

@@ -180,7 +180,7 @@ def test_ah1_tp16_b512_decode_pipeline_tpu7x_aot():
         (s((B,), jnp.int32), s((16384, 8192), jnp.bfloat16), s((8192,), jnp.float32)),
     )
 
-    # 2. K=60 (BD4, pps=32, lhs=1 statx & lhs=0 compact_imem) + guard outer_b2_nobar=False.
+    # 2. K=60 (BD4, pps=32, lhs=1 statx & lhs=0 compact_imem) + AI-6 outer_b2_nobar=True.
     K, k_swa, k_ful = 60, 45, 15
     args_kn = (
         s((1,), jnp.int32), s((r_pair, 8192), jnp.float32), s((B, o_in), jnp.bfloat16), s((K, 4), jnp.int32),
@@ -241,7 +241,7 @@ def test_ah1_tp16_b512_decode_pipeline_tpu7x_aot():
                 args_kn,
             )
         im_kb = comp_kn.generated_code_size_in_bytes / 1024.0
-        assert seen_kn == [(False, exp_ci, True, True)], f"lhs={lhs}: {seen_kn}"
+        assert seen_kn == [(True, exp_ci, True, True)], f"lhs={lhs}: {seen_kn}"
         if lhs == "0":
             assert im_kb < 4700.0, f"B=512 pps=32 expected no SMEM spill (<4700 KB IMEM), got {im_kb:.1f} KB"
 
