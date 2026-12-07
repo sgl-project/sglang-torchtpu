@@ -110,6 +110,7 @@ from sglang_tpu.hooks.pp_output_copy import (
 )
 from sglang_tpu.hooks.qsa_dense import hook_specs as qsa_dense_hooks
 from sglang_tpu.hooks.qwen4_ngram_shift import hook_specs as qwen4_ngram_shift_hooks
+from sglang_tpu.hooks.qwen4_ple_batch import hook_specs as qwen4_ple_batch_hooks
 from sglang_tpu.hooks.routed_experts_capture import (
     device_cache_on_every_rank,
     skip_readback_without_host_cache,
@@ -534,6 +535,8 @@ HOOKS.extend(qsa_dense_hooks())
 HOOKS.extend(fp4_kv_exact_hooks())
 
 HOOKS.extend(qwen4_ngram_shift_hooks())
+
+HOOKS.extend(qwen4_ple_batch_hooks())
 
 HOOKS.extend(hicache_swa_metrics_hooks())
 
