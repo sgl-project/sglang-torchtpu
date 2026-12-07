@@ -1067,15 +1067,10 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
         hidden_states = hidden_states.flatten(2, 3)
         hidden_states = hidden_states.to(query.dtype)
 
-        # Eager BF16 on CUDA/XPU: let the fused SwiGLU kernel write its columns
-        # directly into `gemm_input` instead of materializing a full-width cat.
-        # Under torch.compile or on other devices (e.g. TPU), fall through to
-        # torch.cat so the compiler gets a pure functional graph.
-        if (
-            not (self._enable_fp8_token_cat or self._enable_nvfp4_token_cat)
-            and not torch.compiler.is_compiling()
-            and (hidden_states.is_cuda or hidden_states.is_xpu)
-        ):
+        # BF16: build the output projection's [attn | mlp] input in place. SwiGLU
+        # writes its columns directly and only the narrower attention output is
+        # copied, instead of a full-width cat; the GEMM input is byte-identical.
+        if not (self._enable_fp8_token_cat or self._enable_nvfp4_token_cat):
             attn_dim = hidden_states.shape[-1]
             gemm_input = hidden_states.new_empty(
                 (*hidden_states.shape[:-1], attn_dim + mlp_hidden_states.shape[-1] // 2)
