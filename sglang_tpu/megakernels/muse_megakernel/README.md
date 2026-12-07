@@ -10,7 +10,7 @@ python benchmark/tpu/muse_megakernel/gen_diagrams.py
 
 Single-column views: [(1) Prefill TP](../../../assets/muse_megakernel/comm_prefill_tp.svg) · [(2) Prefill SP, o RS variant](../../../assets/muse_megakernel/comm_prefill_sp.svg) · [(3) Prefill SP](../../../assets/muse_megakernel/comm_prefill_sp_target.svg) · [(4) Decode TP](../../../assets/muse_megakernel/comm_decode_tp.svg) · [(5) Decode EP](../../../assets/muse_megakernel/comm_decode_ep_gather.svg) · [(6) EP target](../../../assets/muse_megakernel/comm_decode_ep_gather_target.svg) · [(7) Decode SP + EP](../../../assets/muse_megakernel/comm_decode_ep_a2a.svg) · [(8) SP + EP target](../../../assets/muse_megakernel/comm_decode_ep_a2a_target.svg) · [(9) SP + EP target, sliced pool / unpool](../../../assets/muse_megakernel/comm_decode_ep_a2a_sliced.svg)
 
-Columns (1), (3), (4), (5) and (7) show the code as it is; (5) and (7) are not wired for serving. (3) is the SP prefill program: a row all-to-all of the attention output back to the row owners, then the whole wo. (2) is the earlier SP variant with a bf16 o reduce-scatter instead, kept as the reference for (3). (6) and (8) are (5) and (7) under the dtype policy below. (9) is (8) with pool / unpool on column slices of the replicated weights; the decode a2a arm does this at R <= `SGLANG_TPU_MUSE_MK_EP_COL_POOL_MAX_ROWS`, with per-(source, destination) dispatch segments.
+(1) is the former TP prefill program (prefill/tp), kept as the reference; TP experts now prefill through [prefill/sptp](prefill/sptp/) (the dense path of (3), the expert-TP MoE of (1)). Columns (3), (4), (5) and (7) show the code as it is; (5) and (7) are not wired for serving. (3) is the SP prefill program: a row all-to-all of the attention output back to the row owners, then the whole wo. (2) is the earlier SP variant with a bf16 o reduce-scatter instead, kept as the reference for (3). (6) and (8) are (5) and (7) under the dtype policy below. (9) is (8) with pool / unpool on column slices of the replicated weights; the decode a2a arm does this at R <= `SGLANG_TPU_MUSE_MK_EP_COL_POOL_MAX_ROWS`, with per-(source, destination) dispatch segments.
 
 ## Notation
 
@@ -31,10 +31,9 @@ The diagrams color every dtype: <span style="color:#d1242f">**f32**</span>, <spa
 | env | Effect |
 |---|---|
 | `SGLANG_TPU_MUSE_MEGAKERNEL=1` | Enables the megakernel (decode) |
-| `SGLANG_TPU_MUSE_MK_PREFILL=1` | Extend / mixed steps use the prefill program (R must be a multiple of 128; KV pools must be fp8 e4m3 SEQ_ALONG_LANE) |
-| `SGLANG_TPU_MUSE_MK_PREFILL_SP=1` | Prefill uses SP + EP (3) instead of the default TP ([ops.py](ops.py): `PF_SP.build_forward if cfg.sp else PF.build_forward`); requires `MOE_MODE=ep` |
+| `SGLANG_TPU_MUSE_MK_PREFILL=1` | Extend steps use the prefill program: [prefill/sptp](prefill/sptp/) with TP experts (R a multiple of 1024, pure extend batches), prefill/spep with EP; KV pools must be fp8 e4m3 SEQ_ALONG_LANE |
+| `SGLANG_TPU_MUSE_MK_PREFILL_SP=1` | Prefill uses SP + EP (3) instead of prefill/sptp ([ops.py](ops.py) `_build_prefill_callable`); requires `MOE_MODE=ep` |
 | `SGLANG_TPU_MUSE_MK_SP_EP_LAYOUT=1` | (3) reads decode EP's weight layout, so prefill SP and decode EP share one copy of the weights (w13 then runs unfused: silu * up after the gmm) |
-| `SGLANG_TPU_MUSE_MK_PREFILL_FP8_GATHER=1` | Only affects the xe / u AG of (1), sending fp8 e4m3 + f32 block scales; (3) raises on it |
 | `SGLANG_TPU_MUSE_MOE_MODE` | (1) and (4) run `tp` (expert-TP); (3), (5), (7) need `ep`. Serving `from_model` still raises on `ep` (no EP weight load yet), so these are reachable only from kernel-level tests for now |
 | `SGLANG_TPU_MUSE_MK_EP_ARM` | EP decode paradigm: `gather` (default, (5)) or `a2a` ((7)) |
 | `SGLANG_TPU_MUSE_MK_EP_COL_POOL_MAX_ROWS` | a2a arm: column-sliced pool / unpool up to this many rows (default 16, 0 off) |
@@ -277,7 +276,7 @@ Both arms need replicated wpool / wunpool and 32 whole experts per rank. Serving
 | What | Where |
 |---|---|
 | Program selection, weight packing | [ops.py](ops.py) |
-| Prefill TP | [prefill/tp/program.py](prefill/tp/program.py), [attn_out.py](prefill/tp/attn_out.py), [post_moe.py](prefill/tp/post_moe.py) |
+| Prefill SP + TP | [prefill/sptp/program.py](prefill/sptp/program.py) (dense path as prefill/spep, expert-TP fused-RS MoE; [fused_rs_pair/](prefill/sptp/fused_rs_pair/) from 2048 rows), [rpa.py](prefill/sptp/rpa.py) |
 | Prefill SP + EP | [prefill/spep/program.py](prefill/spep/program.py), [common/a2a.py](common/a2a.py) (remote-DMA MoE a2a), [moe/pallas/gmm_v2.py](../../moe/pallas/gmm_v2.py) |
 | Decode TP | [decode/tp/kernel.py](decode/tp/kernel.py) (build, layer loop), [attn.py](decode/tp/attn.py) / [moe.py](decode/tp/moe.py) (untiled), [tiled_attn.py](decode/tp/tiled_attn.py) / [tiled_moe.py](decode/tp/tiled_moe.py) / [tiled_layer.py](decode/tp/tiled_layer.py) (row-tiled), [common/stream.py](common/stream.py), [common/plan.py](common/plan.py) |
 | Decode SP + EP | [decode/spep/](decode/spep/) (EPHook arms), [common/a2a.py](common/a2a.py), [common/ep_layout.py](common/ep_layout.py) (weight layout shared with prefill SP) |
@@ -307,4 +306,4 @@ Why the current design looks the way it does (2x2x1 single host, xprof device ti
 - **The expert lhs is fed as bf16 from `unpack_rows`.** gmm_v2's quantized-lhs path is faster than its unquantized one, and a u8 -> float8 bitcast of the dispatched rows is materialized by XLA over the whole receive buffer.
 - **Expert scales enter gmm_v2 as 4-D [E, K/block, 1, N].** 3-D scales are reshaped before the call; the relayout copy hides under the async row AG, so a second scale layout in the shared kernel does not pay.
 - **Per-head rms is one fused op in the XLA prefill path** (`numerics.heads_rms_xla`, bit-identical); the per-head slice / rms / concat form stays in the decode Pallas kernels, where a 3-D reshape costs a relayout.
-- **`fp8_gather` and W4A16 do not apply to SP + EP.** `SGLANG_TPU_MUSE_MK_PREFILL_FP8_GATHER` targets the TP prefill's xe / u all-gathers, and (3) raises if it is set; `w4a16_layers` routes TP prefill's fp4 layers to the fused-RS W4A16 kernel, while SP + EP always runs `gmm_v2`.
+- **W4A16 does not apply to SP + EP.** `w4a16_layers` routes prefill/sptp's fp4 layers to the fused-RS W4A16 kernel, while SP + EP always runs `gmm_v2`.
