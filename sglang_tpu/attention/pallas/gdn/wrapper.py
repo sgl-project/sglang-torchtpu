@@ -607,7 +607,9 @@ def fused_conv1d_gdn(
     act_in_dtype = qkv.dtype
     assert a.dtype == b.dtype == qkv.dtype == act_in_dtype
 
-    num_lanes = pltpu.get_tpu_info().num_lanes
+    tpu_info = pltpu.get_tpu_info()
+    num_lanes = tpu_info.num_lanes
+    num_sublanes = tpu_info.num_sublanes
     packing = 4 // act_in_dtype.itemsize
     # Preserve SGLang's ragged-prefill fix: the triangular inverse operates
     # on whole blocks. Packing alignment alone truncates a 40-token chunk.
@@ -632,13 +634,16 @@ def fused_conv1d_gdn(
             jnp.float32 if recurrent_state is None else recurrent_state.dtype
         ),
         num_lanes=num_lanes,
-        decode_vmem_limit_bytes=decode_vmem_limit_bytes,
-        mixed_vmem_limit_bytes=config.GDNConfig.get_vmem_limit_bytes(),
+        decode_vmem_limit_bytes=config.GDNConfig.get_tiling_vmem_limit_bytes(
+            window_size
+        ),
+        mixed_vmem_limit_bytes=config.GDNConfig.get_tiling_vmem_limit_bytes(),
         window_size=window_size,
         decode_tile_size=decode_tile_size,
         mixed_tile_size=mixed_tile_size,
         attention_mode=attention_mode,
         max_mixed_tile_size=max_mixed_tile_size,
+        num_sublanes=num_sublanes,
     )
     decode_state_out_buffers = 2
     if not pooled:
@@ -656,6 +661,7 @@ def fused_conv1d_gdn(
             kernel_size=kernel_size,
             window_size=window_size,
             attention_mode=attention_mode,
+            num_sublanes=num_sublanes,
         )
 
     batch_padding_size = padded_batch_size - batch_size

@@ -20,9 +20,11 @@ from pathlib import Path
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 
+# One eight-rank run of ~270 s on the whole host, too long for the PR gate.
 register_tpu_ci(
     est_time=600,
-    suite="stage-a-test-tpu-unit",
+    suite="nightly-tpu-4-v7",
+    nightly=True,
     chips=4,
     labels=["singlehost", "infra", "pd", "collectives"],
 )
