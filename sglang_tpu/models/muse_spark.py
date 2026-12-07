@@ -4420,6 +4420,8 @@ class MuseSparkDecoderLayer(nn.Module):
         kv_merged_c: torch.Tensor,
         next_layer_attn: MuseSparkAttention,
         pending_step_c_kv_writes: Optional[list],
+        *,
+        stack_layer_idx: Optional[int] = None,
     ) -> None:
         """Queue deferred Step (c) multi-layer KV write or flush single-layer write."""
         if pending_step_c_kv_writes is not None:
@@ -4451,6 +4453,11 @@ class MuseSparkDecoderLayer(nn.Module):
                 bool(bd4),
             )
             q_ksum = ctx.get("quest_k_summary_write")
+            tail = (
+                (q_ksum, int(stack_layer_idx))
+                if stack_layer_idx is not None
+                else (() if q_ksum is None else (q_ksum,))
+            )
             pending_step_c_kv_writes.append(
                 (
                     ctx["kv_cache"],
@@ -4465,7 +4472,7 @@ class MuseSparkDecoderLayer(nn.Module):
                     bd4,
                     grp_key,
                     int(next_layer_attn.attn.layer_id),
-                    *(() if q_ksum is None else (q_ksum,)),
+                    *tail,
                 )
             )
             return
@@ -4474,10 +4481,11 @@ class MuseSparkDecoderLayer(nn.Module):
             get_step_c_kv_write_op,
         )
 
+        kv_row = kv_merged_c[int(stack_layer_idx)] if stack_layer_idx is not None else kv_merged_c
         get_step_c_kv_write_op(
             kv_pack_dense2=ctx["dense2"], kv_pack_bd4=ctx["bd4"]
         )(
-            kv_merged_c,
+            kv_row,
             ctx["kv_cache"],
             ctx["kv_lens"],
             ctx["page_indices"],
@@ -7802,11 +7810,14 @@ class MuseSparkTextModel(nn.Module):
 
         fp_stack = None
         if kn_state["has_free_params"]:
-            fp_list = [self.layers[kn_start + i].mlp._free_params_for_batch(n_tok) for i in range(kn_k)]
-            if all(fp is not None for fp in fp_list):
-                fp_stack = torch.stack([fp.reshape(4).float() for fp in fp_list], dim=0).contiguous()
-            elif any(fp is not None for fp in fp_list):
-                return None
+            fp_stacks_by_b = kn_state.get("fp_stacks_by_b")
+            fp_stack = fp_stacks_by_b.get(n_tok) if fp_stacks_by_b is not None else None
+            if fp_stack is None:
+                fp_list = [self.layers[kn_start + i].mlp._free_params_for_batch(n_tok) for i in range(kn_k)]
+                if all(fp is not None for fp in fp_list):
+                    fp_stack = torch.stack([fp.reshape(4).float() for fp in fp_list], dim=0).contiguous()
+                elif any(fp is not None for fp in fp_list):
+                    return None
 
         ref_swa = swa_ctx0 if swa_ctx0 is not None else ful_ctx0
         ref_ful = ful_ctx0 if ful_ctx0 is not None else swa_ctx0
@@ -7892,7 +7903,11 @@ class MuseSparkTextModel(nn.Module):
         )
         for i in range(kn_k):
             MuseSparkDecoderLayer._enqueue_or_write_step_c_kv(
-                ctxs[i], kv_merged_stack[i], next_attns[i], pending_step_c_kv_writes
+                ctxs[i],
+                kv_merged_stack,
+                next_attns[i],
+                pending_step_c_kv_writes,
+                stack_layer_idx=i,
             )
         return next_stream, next_gated, kn_k
 
@@ -9849,6 +9864,25 @@ class MuseSparkForConditionalGeneration(nn.Module):
                         and step_c_cfgs
                         and eff_bridge_qkv_epi
                     )
+                    step_c_uni_cfgs: list[tuple[int, int, int]] = []
+                    if kn_state_obj is not None and l0_sa is not None:
+                        u_swa = sum(1 for r in kn_state_obj["expected_meta_rows"] if r[0] == 0)
+                        u_ful = sum(1 for r in kn_state_obj["expected_meta_rows"] if r[0] == 1)
+                        l0_sw = getattr(l0_sa.attn, "sliding_window_size", None)
+                        if l0_sw is not None and l0_sw > 0:
+                            u_swa += 1
+                        else:
+                            u_ful += 1
+                        if fnorm_k2_cfg is not None:
+                            if fnorm_k2_cfg[2] is not None:
+                                u_swa += 1
+                            else:
+                                u_ful += 1
+                        if u_swa >= 1 and u_ful >= 1:
+                            n_ext = 1 + (1 if fnorm_k2_cfg is not None else 0)
+                            step_c_uni_cfgs.append((u_swa, u_ful, n_ext))
+                            if n_ext != 1:
+                                step_c_uni_cfgs.append((u_swa, u_ful, 1))
                     prewarm_b1_moe_superkernel_ops(
                         warm_tp,
                         super_cfgs,
@@ -9864,6 +9898,11 @@ class MuseSparkForConditionalGeneration(nn.Module):
                         step_c_configs=step_c_cfgs,
                         step_c_k2_configs=step_c_k2_cfgs,
                         step_c_kn_configs=step_c_kn_cfgs,
+                        **(
+                            {"step_c_unified_configs": tuple(step_c_uni_cfgs)}
+                            if step_c_uni_cfgs
+                            else {}
+                        ),
                     )
                     if hetero_k2_cfgs or fnorm_k2_cfg is not None:
                         from sglang_tpu.muse_megakernel.decode.b1_moe_ops import (
@@ -10431,6 +10470,23 @@ class MuseSparkForConditionalGeneration(nn.Module):
                         )
                     )
 
+        fp_stacks_by_b: dict[int, torch.Tensor] = {}
+        if has_fp:
+            cand_batches = {8, 16, 32, 64, 128, 256, 384, 512}
+            for b_name in getattr(mlp0, "_buffers", ()):
+                if b_name.startswith("_fused_decode_free_params_b"):
+                    suffix = b_name[len("_fused_decode_free_params_b") :]
+                    if suffix.isdigit():
+                        cand_batches.add(int(suffix))
+            for b_tok in sorted(cand_batches):
+                fp_list = [lyr.mlp._free_params_for_batch(b_tok) for lyr in kn_layers]
+                if all(fp is not None for fp in fp_list):
+                    fp_b = torch.stack([fp.reshape(4).float() for fp in fp_list], dim=0).contiguous()
+                    self.model.register_buffer(
+                        f"_w76_kn_fp_stack_b{int(b_tok)}", fp_b, persistent=False
+                    )
+                    fp_stacks_by_b[int(b_tok)] = fp_b
+
         na0 = next_attns[0].attn
         kn_state = dict(
             tp=warm_tp,
@@ -10453,6 +10509,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
             vecs_stack=vecs_stack,
             rep_tail=rep_tail,
             spec_slot_stack=spec_slot_stack,
+            fp_stacks_by_b=fp_stacks_by_b,
             bf16_router=bf16_router,
             num_replicas=num_rep,
             has_spec_slot=has_spec,
