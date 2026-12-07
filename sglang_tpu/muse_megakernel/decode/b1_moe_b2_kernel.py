@@ -712,6 +712,7 @@ def _prepare_rpad_dmas_maybe_short(
     short_cap_tokens: int = 0,
     short_meta_smem=None,
     skip_kv_write: bool = True,
+    swa_compact_w_pg: int | None = None,
 ):
     """Pre-start RPAd DMAs, branching in-kernel to ``short_cfg`` when active full-attn KV fits."""
     from jax import lax
@@ -740,6 +741,7 @@ def _prepare_rpad_dmas_maybe_short(
             init_sv_vmem_ref=init_sv_vmem_ref,
             use_grp_vec=use_grp_vec,
             kv_pack_bd4=kv_pack_bd4,
+            swa_compact_w_pg=swa_compact_w_pg,
         )
 
     max_num_seqs = kv_lens_ref.shape[0]
@@ -809,6 +811,7 @@ def _prepare_rpad_dmas_maybe_short(
                 init_sv_vmem_ref=init_sv_vmem_ref,
                 use_grp_vec=use_grp_vec,
                 kv_pack_bd4=kv_pack_bd4,
+                swa_compact_w_pg=swa_compact_w_pg,
             )
 
         return ()
@@ -860,6 +863,7 @@ def _run_rpad_vmem_maybe_short(
     pg_hbm_buf=None,
     pg_hbm_meta=None,
     pg_hbm_sem=None,
+    swa_compact_w_pg: int | None = None,
 ) -> None:
     """Execute VMEM RPAd core, dispatching in-kernel to ``short_cfg`` when active KV fits."""
     from jax.experimental import pallas as pl
@@ -928,6 +932,7 @@ def _run_rpad_vmem_maybe_short(
             one_block_per_seq=one_block_per_seq,
             prestarted_bkv_state=prestarted_bkv_state,
             use_grp_vec=use_grp_vec,
+            swa_compact_w_pg=swa_compact_w_pg,
             **quest_kw,
             **pg_hbm_kw,
         )
@@ -965,6 +970,7 @@ def _run_rpad_vmem_maybe_short(
             one_block_per_seq=one_block_per_seq,
             prestarted_bkv_state=prestarted_bkv_state,
             use_grp_vec=use_grp_vec,
+            swa_compact_w_pg=swa_compact_w_pg,
             **quest_kw,
             **pg_hbm_kw,
         )
