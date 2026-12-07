@@ -298,14 +298,16 @@ class TestWorkerRuntimePatches(CustomTestCase):
         # torch_tpu has no kernel for (test_aten_fallbacks_tpu checks the kernel).
         from sglang_tpu import patches
         from sglang_tpu.multimodal_gen import (
-            minimax_h3,
+            lingbot_video_moe,
             noise,
+            qwen_image,
             qwen_image21,
             rope,
             sana_video,
             wan_animate_2,
             worker,
         )
+        from sglang_tpu.multimodal_gen.minimax_h3 import patches as minimax_h3
 
         with (
             patch.object(patches, "_register_aten_fallbacks") as aten_fallbacks,
@@ -314,6 +316,8 @@ class TestWorkerRuntimePatches(CustomTestCase):
             patch.object(noise, "install") as noise_install,
             patch.object(qwen_image21, "install") as qwen_image21_install,
             patch.object(wan_animate_2, "install") as wan_animate_2_install,
+            patch.object(qwen_image, "install") as qwen_image_install,
+            patch.object(lingbot_video_moe, "install") as lingbot_install,
             patch.object(sana_video, "install") as sana_video_install,
         ):
             worker.install_runtime_patches()
@@ -323,6 +327,8 @@ class TestWorkerRuntimePatches(CustomTestCase):
         noise_install.assert_called_once_with()
         qwen_image21_install.assert_called_once_with()
         wan_animate_2_install.assert_called_once_with()
+        qwen_image_install.assert_called_once_with()
+        lingbot_install.assert_called_once_with()
         sana_video_install.assert_called_once_with()
 
 

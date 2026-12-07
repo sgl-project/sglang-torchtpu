@@ -122,7 +122,7 @@ def _combine_arrivals_fs(
     applies; v2's XLA epilogue everywhere else."""
     t_local, topk = pos.shape
     recv_rows, lane_blocks, lanes = arrivals.shape
-    mirror_sublanes, tile_m = arrival_scales.shape
+    scale_rows, scale_lanes = arrival_scales.shape
     if not combine_step_tokens(t_local):
         return _combine_arrivals(
             arrivals, arrival_scales, pos, mirror_pos, topk_weights, out_dtype
@@ -130,7 +130,7 @@ def _combine_arrivals_fs(
     # A DMA does not clamp an out-of-range index the way a gather does.
     # Neither position is ever negative.
     rows = jnp.minimum(pos, recv_rows - 1)
-    scl = jnp.minimum(mirror_pos, mirror_sublanes * tile_m - 1)
+    scl = jnp.minimum(mirror_pos, scale_rows * scale_lanes - 1)
     combine = build_combine_kernel(
         fuse_scales=True,
         t_local=t_local,
