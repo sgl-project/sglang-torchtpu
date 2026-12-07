@@ -4365,10 +4365,13 @@ def resolve_step_c_rpa_plan(
             and (eff_b < 256 or k2_fused)
             and not (raw_toks & {"shsub1k", "shsub2k", "shsub512"})
         )
-        use_bd4_sh64_fp8_sub2k = (
+        # Wave-79 (w79): when full 8K chunk OOMs VMEM (Wave-AS sh_grp>64 or KN B>=256),
+        # sh_sub_chunk=4096 halves sub-chunk iterations vs 2048 while staying <= 63 MiB VMEM
+        # (-3.09 ms / -5.53% & -112 KB IMEM on KN60 B=256 256K Q48; -22.5..-116.6 us/L on Wave-AS).
+        use_bd4_sh64_fp8_sub4k = (
             bool(cfg_rpa.shared_fp8_qkpv)
             and (sh_grp > 64 or (eff_b >= 256 and (not k2_fused)))
-            and not (raw_toks & {"shsub1k", "shsub512", "noshsub"})
+            and not (raw_toks & {"shsub2k", "shsub1k", "shsub512", "noshsub"})
         )
         eff_sub = (
             1024
@@ -4377,8 +4380,8 @@ def resolve_step_c_rpa_plan(
                 0
                 if use_bd4_sh64_fp8_sub0
                 else (
-                    2048
-                    if use_bd4_sh64_fp8_sub2k
+                    4096
+                    if use_bd4_sh64_fp8_sub4k
                     else (min(cfg_rpa.sh_sub_chunk, 2048) if cfg_rpa.sh_sub_chunk > 0 else 0)
                 )
             )
