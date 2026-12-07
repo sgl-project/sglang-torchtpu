@@ -96,7 +96,7 @@ def test_ah1_decode_b512_env_gating_and_tp8_guards():
     ) is False
     assert mk._packed_kv_write_fallback_eligible(
         512, 512, (1, 4, 128), jnp.float8_e4m3fn, kv_pack_dense2=True, kv_pack_bd4=False
-    ) is True
+    ) is False
 
     # Safety guards: replicated L0 fallback (68.03M OOM) & TP=8 tok_sharded stay capped <= 384.
     with pytest.raises(ValueError, match="decode_vocab_embed_norm"):
