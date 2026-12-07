@@ -16354,7 +16354,7 @@ def test_wave68_w81_compact_imem_gating_and_compat():
         (16, 256, 32, 4, True),
         (8,  256, 32, 4, True),
         (8,  256, 5,  4, False),
-        (16, 384, 32, 6, False),
+        (16, 384, 32, 6, True),
         (16, 128, 32, 4, False),
     ):
         got_c, br_calls, low = _run_case(tp, B, pps, n_rep, with_compact_sig=True)
@@ -16461,11 +16461,11 @@ def test_wave69_w82_n8_nobar_and_b384_compact_imem():
     for tp, B, pps, n_rep, lhs, want_nobar, want_compact, do_aot in (
         (16, 384, 32, 4,  0, True,  True,  True),
         (16, 384, 5,  4,  0, True,  False, False),
-        (16, 384, 32, 4,  1, True,  False, False),
-        (16, 384, 32, 6,  0, True,  False, False),
-        (8,  384, 5,  4,  0, False, False, False),
+        (16, 384, 32, 4,  1, True,  True,  True),
+        (16, 384, 32, 6,  0, True,  True,  False),
+        (8,  384, 5,  4,  0, True,  False, False),
         (16, 256, 32, 8,  1, True,  True,  True),
-        (16, 384, 32, 8,  1, True,  False, False),
+        (16, 384, 32, 8,  1, True,  True,  False),
         (16, 384, 32, 12, 1, False, False, False),
     ):
         nb, ci = _run_w82(tp, B, pps, n_rep, lhs, compile_aot=do_aot)
@@ -18595,3 +18595,121 @@ def test_wave79_w90_aj2_tp8_outer_b2_nobar_and_sh64_guard():
             )
         assert (res is not None) is want_called
         assert len(kn_calls) == (1 if want_called else 0)
+
+
+def test_wave80_w91_wave_aq_b384_compact_imem():
+    """Verify w91 (Wave-AQ): compact_imem_kn=True for rows<=384, num_rep<=8, max_ring_pages>=16 (TP=8 & TP=16 statx/lhs0)."""
+    import gc
+    import os
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    from sglang_tpu.muse_megakernel.decode import (
+        b1_moe_b2_k2_kernel as mkk2,
+        b1_moe_b2_kn_kernel as mkkn,
+    )
+
+    tpu_221 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
+    mesh8 = Mesh(
+        np.array(sorted(tpu_221, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))),
+        ("model",),
+    )
+    tpu_222 = topologies.get_topology_desc("tpu7x:2x2x2", platform="tpu").devices
+    mesh16 = Mesh(
+        np.array(sorted(tpu_222, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))),
+        ("model",),
+    )
+    s = jax.ShapeDtypeStruct
+    orig_pc = pl.pallas_call
+
+    def _run(tp: int, B: int, pps_f: int, *, n_rep: int = 4, lhs: int = 1, compile_aot: bool = True):
+        mesh = mesh8 if tp == 8 else mesh16
+        bd4 = tp == 16
+        K, e_loc, phys = 60, 256 // tp, (128 if bd4 else 256)
+        r_pair = B // (tp // 2)
+        o_in, qkv_c, gate_c = 8192 // tp, (1280 if tp == 8 else 640), 8192 // tp
+        v_cols = (
+            (sum(w for _, _, w in mkk2.step_c_vecs_f32_layout(pre_cols=2048, post_cols=4096, qkv_cols=qkv_c, gate_cols=gate_c)) + 127)
+            // 128
+        ) * 128
+        rm = f"tp{tp},w8,batchfull,g4k,foldcol,pbf16,batch2,batch4,{'dense2,' if not bd4 else ''}swanoz"
+        args_kn = (
+            s((1,), jnp.int32), s((r_pair, 8192), jnp.float32), s((B, o_in), jnp.bfloat16), s((K, 4), jnp.int32),
+            s((B,), jnp.int32), s((B * 5,), jnp.int32), s((B * pps_f,), jnp.int32),
+            s((B + 1,), jnp.int32), s((B + 1,), jnp.int32), s((3,), jnp.int32), s((3,), jnp.int32),
+            s((K, 8192, 4096), jnp.float8_e4m3fn), s((K, 8192, 2048), jnp.float8_e4m3fn), s((K, 8192, 256), jnp.bfloat16),
+            s((K, e_loc, 4096, 8192), jnp.float4_e2m1fn), s((K, e_loc, 8, 8192), jnp.bfloat16),
+            s((K, e_loc, 4096, 4096), jnp.float4_e2m1fn), s((K, e_loc, 8, 4096), jnp.bfloat16),
+            s((K, 4096, 4096), jnp.float8_e4m3fn), s((K, 8192, qkv_c), jnp.float8_e4m3fn), s((K, 8192, gate_c), jnp.float8_e4m3fn),
+            s((K, 15, v_cols), jnp.float32), s((45, 516, phys, 1, 4, 128), jnp.float8_e4m3fn), s((15, 516, phys, 1, 4, 128), jnp.float8_e4m3fn),
+            s((B, 2, 128), jnp.float32), s((K, 4), jnp.float32),
+            s((K, n_rep, 4096, 8192), jnp.float4_e2m1fn), s((K, n_rep, 8, 8192), jnp.bfloat16),
+            s((K, n_rep, 4096, 4096), jnp.float4_e2m1fn), s((K, n_rep, 8, 4096), jnp.bfloat16),
+            s((K, 4, n_rep * tp), jnp.int32),
+        )
+        seen = []
+
+        def _spy_pc(fn, *pa, **pkw):
+            if hasattr(fn, "keywords") and "compact_imem" in fn.keywords:
+                seen.append(bool(fn.keywords["compact_imem"]))
+            return orig_pc(fn, *pa, **pkw)
+
+        env = {
+            "SGLANG_TPU_KV_PACK_DENSE2": "0" if bd4 else "1",
+            "SGLANG_TPU_KV_PACK_BD4": "1" if bd4 else "0",
+            "SGLANG_TPU_MUSE_MK_STEP_C_LARGE_B": "1",
+            "SGLANG_TPU_MUSE_KERNEL_COMPACT_FP4_QBLOCK": "512",
+            "SGLANG_TPU_MUSE_KERNEL_COMPACT_K256_SCALES": "1",
+            "SGLANG_TPU_MUSE_KERNEL_BLOCK256_SCALES": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_FAST": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_GS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_STATIC_HOLDER_MASK": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_RB16": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_PAIR_RS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_RETURN_SHARDED": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_SPARSE_BRIDGE64": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_B16_SPARSE": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_UNROLL_STRIPS": "0",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": str(lhs),
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MODE": "statx" if lhs else "",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_M": "32",
+        }
+        with mock.patch.dict(os.environ, env), mock.patch.object(pl, "pallas_call", side_effect=_spy_pc), jax.set_mesh(mesh):
+            sh = tuple(s(x.shape, x.dtype, sharding=NamedSharding(mesh, P())) for x in args_kn)
+            lowered = jax.jit(jax.shard_map(
+                lambda *a, _tp=tp, _bd4=bd4, _rm=rm: mkkn.b1_moe_b2_rpad_kn_chip_sharded_jax(
+                    *a[:24], cos_sin_step=a[24], free_params_stack=a[25],
+                    rep_w1_stack=a[26], rep_s1_stack=a[27], rep_w2_stack=a[28], rep_s2_stack=a[29],
+                    replica_meta_stack=a[30], world_size=_tp, has_rope_any=True, swa_has_rope=True, ful_has_rope=False,
+                    rpa_mode_str_swa=_rm, rpa_mode_str_ful=_rm,
+                    kv_pack_dense2=(not _bd4), kv_pack_bd4=_bd4,
+                    replica_cost_mode=("tiles" if _tp == 16 else "weighted"), allow_large_b=True,
+                )[:2],
+                mesh=mesh, in_specs=(P(),) * len(args_kn), out_specs=(P(), P()), check_vma=False,
+            )).lower(*sh)
+            im_kb = None
+            if compile_aot:
+                comp = lowered.compile()
+                im_kb = comp.memory_analysis().generated_code_size_in_bytes / 1024.0
+                assert im_kb > 0
+                del comp
+        jax.clear_caches()
+        gc.collect()
+        return seen[0], im_kb
+
+    ci16, im16 = _run(16, 384, 32, n_rep=4, lhs=1, compile_aot=True)
+    assert ci16 is True and im16 < 4300.0, (ci16, im16)
+    ci8, im8 = _run(8, 384, 32, n_rep=4, lhs=1, compile_aot=True)
+    assert ci8 is True and im8 < 3650.0, (ci8, im8)
+    assert _run(8,  384, 5,  n_rep=4, lhs=1, compile_aot=False)[0] is False
+    assert _run(16, 512, 32, n_rep=4, lhs=1, compile_aot=False)[0] is False
+    assert _run(16, 384, 32, n_rep=8, lhs=1, compile_aot=False)[0] is True
+    assert _run(16, 384, 32, n_rep=12, lhs=1, compile_aot=False)[0] is False

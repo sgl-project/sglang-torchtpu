@@ -2720,12 +2720,17 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
     )
     out_specs = (h_sp, v_sp, h_sp)
 
+    long_kv_kn = bool(
+        (max(plan_swa["cfg"].max_ring_pages, plan_ful["cfg"].max_ring_pages) >= 16)
+        or (max(pps_swa, pps_ful) >= 16)
+    )
     compact_imem_kn = bool(
         (not interpret)
         and use_3scope
-        and (max(plan_swa["cfg"].max_ring_pages, plan_ful["cfg"].max_ring_pages) >= 16)
+        and long_kv_kn
         and (
             (rows <= 256)
+            or ((rows <= 384) and (num_rep <= 8))
             or (
                 (world_size == 16)
                 and (rows <= 512)
