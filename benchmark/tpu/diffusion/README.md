@@ -5,7 +5,9 @@ All recipes use the Pallas splash attention backend, torch.compile with the `tpu
 text encoder, the highest TPU clock and a 65536 KiB scoped-VMEM limit for XLA fusions (`LIBTPU_INIT_ARGS`), the full
 64 MiB of per-core VMEM on tpu7x (3% faster denoise on Z-Image-Turbo than without it); see `launch.sh`. The Wan2.2
 recipe compiles per transformer block (`--regional-compile`), which keeps each block's collectives inside its program,
-and runs Ulysses across the two cores of a chip with a K/V all-gather ring across chips.
+and runs Ulysses across the two cores of a chip with a K/V all-gather ring across chips. The MiniMax-H3 recipe runs each
+denoise step's DiT blocks as one Pallas megakernel call instead of compiled blocks, on 1, 2 or 4 chips of a host or on
+8 chips of a 2x2x2 slice over two hosts.
 
 | Recipe | Model | Cores | Parallelism |
 | :--- | :--- | :---: | :--- |
@@ -15,12 +17,16 @@ and runs Ulysses across the two cores of a chip with a K/V all-gather ring acros
 | `wan22_a14b.sh` | `Wan-AI/Wan2.2-T2V-A14B-Diffusers`, `Wan-AI/Wan2.2-I2V-A14B-Diffusers` | 8 | CFG 2 x Ulysses 2 x ring 2 |
 | `ltx2.sh` | `Lightricks/LTX-2` | 8 | Ulysses 8 (32 heads) |
 | `pika_h3_flex.sh` | `Pika-Labs/Pika-H3-Flex` | 8 | Ulysses 8, LoRA adapters unmerged |
+| `qwen_image.sh` | `Qwen/Qwen-Image`, `Qwen/Qwen-Image-Edit-2511`, `FireRedTeam/FireRed-Image-Edit-1.1` | 1 or 8 | Ulysses = cores (24 heads) |
+| `lingbot_video_moe.sh` | `robbyant/lingbot-video-moe-30b-a3b` | 8 | Ulysses 8, serial CFG |
 | `wan_animate_2.sh` | `Wan-AI/Wan2.2-Animate-2-14B-Diffusers`, `Wan-AI/Wan2.2-Animate-2-14B-Distilled-Diffusers` | 8 | Ulysses 8 (base: CFG branches serial) |
 | `qwen_image21.sh` | `Qwen/Qwen-Image-2.1` | 1 or 8 | Ulysses = cores (32 heads) |
 | `vdn_h3.sh` | `OpenVDN/vdn-minimax-h3` | 8 | Ulysses 8 (`hybrid_window_attn_h3`) |
+| `minimax_h3.sh` | `MiniMaxAI/MiniMax-H3` | 2, 4, 8 or 16 (two hosts) | Ulysses = cores, DiT megakernel (56 heads, padded to 64 at 16) |
 | `joy_echo.sh` | `jdopensource/JoyAI-Echo` | 8 | Ulysses 8 (unguided, 32 heads) |
 | `ltx23.sh` | `Lightricks/LTX-2.3` | 8 | Ulysses 8 (32 heads) |
 | `ltx25.sh` | `Lightricks/LTX-2.5-Diffusers` | 8 | Ulysses 8 (unguided, 32 heads) |
+| `hunyuan_image3.sh` | `tencent/HunyuanImage-3.0-Instruct` | 8 | TP 8 |
 | `hy_nomas.sh` | `tencent/Hy-Nomas` | 4 or 1 | Ulysses = cores (16 heads) |
 
 Override `NUM_GPUS`, `PARALLEL_ARGS`, `MODEL_ARGS`, `HOST` (default `127.0.0.1`) or `PORT` from the environment
@@ -49,6 +55,10 @@ stage boundaries (otherwise queued denoising work is counted in the decode stage
 | Pika-H3-Flex | T2VA 1344x768, 5 s, 6 steps | 8 | 11.2 s | 1.14 s | 3.2 s | 83.4 GiB |
 | Pika-H3-Flex | FL2VA 1344x768 (first frame), 5 s, 6 steps | 8 | 12.0 s | 1.29 s | 3.2 s | 84.1 GiB |
 | Pika-H3-Flex | Ref2VA 1344x768 (2 images, video with audio), 5 s, 6 steps | 8 | 57.5 s | 5.65 s | 3.2 s | 93.0 GiB |
+| Qwen-Image | T2I 1328x1328, 50 steps | 1 | 29.0 s | | | 70.1 GB |
+| Qwen-Image | T2I 1328x1328, 50 steps | 8 | 8.9 s | 0.172 s | 0.22 s | 70.1 GB |
+| Qwen-Image-Edit-2511 | Edit 1024x1024, 40 steps | 8 | 8.2 s | | | 64.8 GB |
+| LingBot-Video-MoE 30B-A3B | T2V 480x480, 81 frames, 40 steps, CFG 6 | 8 | 12.0 s | 0.266 s | 0.88 s | 61.0 GB |
 | Wan2.2-Animate-2-14B | 576x1024 budget, 24 driving frames (one clip), 40 steps | 8 | 23.6 s | 0.524 s | in loop | 43.0 GB |
 | Wan2.2-Animate-2-14B | 640x800 budget, 64 driving frames (two clips), 40 steps | 8 | 55.9 s | | in loop | 42.9 GB |
 | Wan2.2-Animate-2-14B | 720x1280 budget, 24 driving frames (one clip), 40 steps | 8 | 49.3 s | | in loop | 46.0 GB |
@@ -67,6 +77,8 @@ stage boundaries (otherwise queued denoising work is counted in the decode stage
 | LTX-2.5 † | T2V+audio 960x544, 121 frames, 8 steps | 8 | 6.3 s | 0.186 s | 2.7 s | 83.2 GB |
 | LTX-2.5 † | T2V+audio 1280x704, 121 frames, 8 steps | 8 | 9.8 s | 0.248 s | 3.9 s | 84.7 GB |
 | LTX-2.5 † | T2V+audio 1920x1088, 121 frames, 8 steps | 8 | 22.0 s | 0.563 s | 12.0 s | 87.4 GB |
+| HunyuanImage-3.0-Instruct | T2I 1024x1024, 50 steps | 8 | 33.8 s | 0.665 s | 1.5 s | 57.7 GB |
+| HunyuanImage-3.0-Instruct | Edit 1024x1024 (one reference image), 50 steps | 8 | 37.4 s | 0.738 s | 1.5 s | 57.7 GB |
 | HY-Nomas | 2 events x 120 frames, 352x640, 8 steps each (17 DiT passes) | 4 | 3.45 s | 0.121 s | 0.90 s | 38.9 GB |
 | HY-Nomas | 2 events x 120 frames, 704x1280, 8 steps each (17 DiT passes) | 4 | 13.25 s | 0.469 s | 3.89 s | 53.0 GB |
 | HY-Nomas | 2 events x 120 frames, 352x640, 8 steps each (17 DiT passes) | 1 | 8.06 s | 0.243 s | 3.27 s | 53.9 GB |
@@ -86,6 +98,16 @@ curl -s -X POST http://localhost:30000/v1/images/generations -H "Content-Type: a
   "prompt": "A cinematic portrait of a red panda astronaut floating in space, highly detailed",
   "size": "1024x1024", "num_inference_steps": 9, "guidance_scale": 0.0, "seed": 42, "response_format": "b64_json"
 }' | python3 -c 'import base64, json, sys; open("out.png", "wb").write(base64.b64decode(json.load(sys.stdin)["data"][0]["b64_json"]))'
+```
+
+HunyuanImage-3.0-Instruct (`hunyuan_image3.sh`) also edits: `/v1/images/edits` takes the reference images as
+`image[]` parts (repeat it for several) and the defaults are 50 steps at guidance 2.5.
+
+```bash
+curl -s http://localhost:30000/v1/images/edits -F model=tencent/HunyuanImage-3.0-Instruct \
+  -F 'prompt=Change the background to a quiet seaside town; preserve the subject.' \
+  -F 'image[]=@reference.png' -F size=1024x1024 -F seed=42 -F response_format=b64_json \
+  | python3 -c 'import base64, json, sys; open("out.png", "wb").write(base64.b64decode(json.load(sys.stdin)["data"][0]["b64_json"]))'
 ```
 
 `/v1/videos` queues a job and returns its `id`; poll `GET /v1/videos/{id}` until `status` is `completed`, then
@@ -111,6 +133,10 @@ curl -s -X POST http://localhost:30000/v1/videos -H "Content-Type: application/j
   "num_inference_steps": 6, "seed": 42
 }'
 ```
+
+LingBot-Video-MoE (`lingbot_video_moe.sh`) takes the structured JSON caption of
+[docs/cookbook/diffusion/LingBot-Video](../../../docs/cookbook/diffusion/LingBot-Video/LingBot-Video-MoE.mdx)
+as the `prompt`, with `"size": "480x480", "num_frames": 81, "fps": 16`.
 
 HY-Nomas (`hy_nomas.sh`) takes the event requests and the realtime client of
 [its cookbook](../../../docs/cookbook/diffusion/HY-Nomas/HY-Nomas.mdx) unchanged: `/v1/videos` for jobs,

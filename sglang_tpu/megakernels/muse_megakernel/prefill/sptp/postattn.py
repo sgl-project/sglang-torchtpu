@@ -1,0 +1,598 @@
+# SPDX-License-Identifier: Apache-2.0
+"""SP + TP own-rows post-attention card as two Pallas kernels.
+
+A: the a2a'd gated attention rows -> row requant -> o proj (replicated wo, streamed by column
+block) -> attention residual -> pool input rms + e4m3, router and top-k.
+B: pool (replicated wpool, streamed) -> pre-expert rms + e4m3.
+
+All Ts own rows stay in VMEM so every weight byte is read once per layer. Two kernels so the
+ids / weights all-gather runs under B. Weights stay stacked [L, ...] and the layer comes in as a
+prefetched scalar: a per-layer slice passed to a custom call is materialized (64 MB for wo)."""
+
+import jax
+import jax.numpy as jnp
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+from sglang_tpu.megakernels.muse_megakernel.common.config import PFConfig
+from sglang_tpu.megakernels.muse_megakernel.common.consts import SMALL, SMALL_ROWS
+from sglang_tpu.megakernels.muse_megakernel.common.trace import _scope
+
+_F32, _BF16, _FP8 = jnp.float32, jnp.bfloat16, jnp.float8_e4m3fn
+_FP8_MAX = 448.0
+# router dot rows per pass: the N = E dot is bound by MXU weight loads, amortized over the rows
+_ROUTER_ROWS = 256
+
+
+def _router_rows(Ts: int) -> int:
+    """Router dot rows per pass: _ROUTER_ROWS, or the largest power-of-two divisor of Ts below."""
+    rr = min(_ROUTER_ROWS, Ts)
+    while Ts % rr:
+        rr //= 2
+    return rr
+
+
+def _row(sm_ref, name: str, lo, n: int):
+    i = SMALL[name]
+    return sm_ref[i : i + 1, pl.ds(lo, n)]
+
+
+# fp8 contraction depth per MXU pass (common/dots._fp8_dot)
+_KC = 512
+# o proj column tile, stream row chunk, stream chunks in flight + 1
+_TN, _RC, _NS = 512, 64, 4
+# pool column tile
+_POOL_TN = 1024
+
+
+def _dims(c: PFConfig):
+    """(Ts, tp, qd): own rows, ranks, one rank's head width (one K block of wo / wpool)."""
+    return c.rows // c.tp, c.tp, c.q_dim
+
+
+def oproj_a2a_call(c: PFConfig, n_router: int, collective_id: int, group: tuple = ()):
+    """The gated-output a2a and o proj of own rows: (lyr_me [2] i32 (layer, rank), g8 [qd, T]
+    e4m3 (this rank's heads of every row, rows in lanes: the o gate's layout), gs [1, T] f32
+    (their row scales), stream, smalls, wo, wrouter) -> (stream, ids [k, Tf] i32, tw [k, Tf]
+    f32, f8 [Ts, H] e4m3 pool input, fs [Ts, 1] f32).
+
+    Every rank DMAs rows [d * Ts, (d + 1) * Ts) to rank d's VMEM at the start; the o proj
+    walks wo by K block (one source rank's heads) from its own block on (nearest sources
+    first: partner core, then chip ^ 1, ^ 2, ^ 3), so each block's matmul runs while later
+    blocks land. Blocks land as [qd, Ts] and are transposed once per step. Each source block
+    keeps its own row scale (applied to its partial product): one e4m3 rounding of the gated
+    output. The pool input goes to wo's free first buffer as [Ts, H].
+    group (j, n): own rows [j * G, (j + 1) * G) of n groups (G = Ts / n; VMEM holds 512 rows):
+    stream is updated in place (aliased), ids / tw write their column block over the previous
+    group's outputs (call(..., prev=(ids, tw))), f8 / fs are the group's rows."""
+    tn, rc, ns = _TN, _RC, _NS
+    Tf, tp, qd = _dims(c)
+    gj, ng = group or (0, 1)
+    if Tf % ng or (ng > 1 and (Tf // ng) % 128):
+        raise ValueError(
+            f"{Tf} own rows do not split into {ng} groups of 128-row multiples"
+        )
+    Ts = Tf // ng
+    row0 = gj * Ts
+    H, E = c.hidden, n_router
+    if (
+        H % tn
+        or Ts % rc
+        or Ts % _router_rows(Ts)
+        or H != tp * qd
+        or qd % _KC
+        or tp & (tp - 1)
+    ):
+        raise ValueError(f"o proj tiles {tn} / {rc} do not fit H {H} Ts {Ts}")
+    act, f8_shape = (tp, qd, Ts), (Ts, H)
+    order = tuple(range(tp))
+
+    def peer_xor(r):
+        # order[r] for a traced step r
+        x = jnp.int32(0)
+        for k, v in enumerate(order):
+            x = jnp.where(r == k, v, x)
+        return x
+
+    def kernel(lm, *refs):
+        if ng > 1 and gj:
+            # the previous group's ids / tw: aliased to this call's outputs, never read
+            refs = refs[:6] + refs[8:]
+        (
+            g8_hbm, gs_hbm, st_hbm, sm_ref, wo_hbm, wr_hbm,
+            so_hbm, ids_ref, tw_ref, f8_hbm, fs_ref,
+            gq, gsr, big, wr, sbuf, obuf, sso, sem, rg, rs, sg, ss_, sin, sout,
+            wbuf, wsem,
+        ) = refs  # fmt: skip
+        # the pool input's buffer once the o proj is done: wo's first buffer as [Ts, H]
+        f8b = wbuf.at[0, pl.ds(0, Ts)]
+        r = pl.program_id(0)
+        me = lm[1]
+        # step r takes source m ^ r: own block, the partner core, then the other chips' cores
+        # nearest first (2 x 2 chips, 2 cores each: chip ^ 3 is the diagonal, two hops); rank m
+        # sends to m ^ 1, m ^ 2, ... in the same order
+        src = jnp.bitwise_xor(me, peer_xor(r))
+        wr_cp = pltpu.make_async_copy(wr_hbm.at[lm[0]], wr, sem.at[1])
+
+        def g8_rows(rows):
+            # rank d's rows of every head in the [qd, T] gate output
+            return g8_hbm.at[:, rows]
+
+        def src_row(d):
+            # rank d's rows of this group in the [.., T] gate output
+            return d * Tf + row0 if row0 else d * Tf
+
+        def sends(d):
+            rows = pl.ds(pl.multiple_of(src_row(d), 128 if ng > 1 else Ts), Ts)
+            return (
+                pltpu.make_async_remote_copy(
+                    g8_rows(rows), gq.at[me], sg.at[d], rg.at[me],
+                    device_id=(d,), device_id_type=pl.DeviceIdType.MESH,
+                ),
+                pltpu.make_async_remote_copy(
+                    gs_hbm.at[:, rows], gsr.at[me], ss_.at[d], rs.at[me],
+                    device_id=(d,), device_id_type=pl.DeviceIdType.MESH,
+                ),
+            )  # fmt: skip
+
+        def locals_(d):
+            rows = pl.ds(pl.multiple_of(src_row(d), 128 if ng > 1 else Ts), Ts)
+            return (
+                pltpu.make_async_copy(g8_rows(rows), gq.at[d], rg.at[d]),
+                pltpu.make_async_copy(gs_hbm.at[:, rows], gsr.at[d], rs.at[d]),
+            )
+
+        def wo_cp(step, slot):
+            # wo's K block of step's source, by hand: the first one loads under the barrier
+            k0 = pl.multiple_of(jnp.bitwise_xor(me, peer_xor(step)) * qd, qd)
+            return pltpu.make_async_copy(
+                wo_hbm.at[lm[0], pl.ds(k0, qd)], wbuf.at[slot], wsem.at[slot]
+            )
+
+        @pl.when(r == 0)
+        def _():
+            wo_cp(0, 0).start()
+            for cp in locals_(me):
+                cp.start()
+            # every peer is in this kernel (its gq free) before anyone writes into it
+            with _scope("pa_barrier"):
+                bar = pltpu.get_barrier_semaphore()
+                for p in range(tp):
+                    pl.semaphore_signal(
+                        bar, device_id=(p,), device_id_type=pl.DeviceIdType.MESH
+                    )
+                pl.semaphore_wait(bar, tp)
+            # every send at the start
+            for k in range(1, tp):
+                for cp in sends(jnp.bitwise_xor(me, order[k])):
+                    cp.start()
+            wo_cp(1, 1).start()
+            wr_cp.start()
+
+        @pl.when(jnp.logical_and(r >= 1, r + 1 < tp))
+        def _():
+            wo_cp(r + 1, (r + 1) % 2).start()
+
+        @pl.when(r < tp)
+        def _():
+            with _scope("pa_a2a_wait"):
+                for cp in locals_(src):
+                    cp.wait()
+                wo_cp(r, r % 2).wait()
+            wo_ref = wbuf.at[r % 2]
+            with _scope("pa_oproj"):
+                # src's row scales as a column
+                g_col = jnp.transpose(jnp.broadcast_to(gsr[src], (8, Ts)))[:, 0:1]
+
+                # the landed [qd, Ts] block transposed once per step (a transposed-lhs dot per
+                # N tile re-transposed it every time: 47 vs 42 us)
+                x_t = jnp.transpose(gq[src])
+
+                def block(n0, first=False):
+                    acc = None
+                    for k0 in range(0, qd, _KC):
+                        w_k = wo_ref[k0 : k0 + _KC, n0 : n0 + tn]
+                        part = jnp.dot(
+                            x_t[:, k0 : k0 + _KC], w_k, preferred_element_type=_F32
+                        )
+                        acc = part if acc is None else acc + part
+                    acc = acc * g_col
+                    return acc if first else big[:, n0 : n0 + tn] + acc
+
+                @pl.when(r == 0)
+                def _():
+                    for n0 in range(0, H, tn):
+                        big[:, n0 : n0 + tn] = block(n0, first=True)
+
+                @pl.when(jnp.logical_and(r > 0, r < tp - 1))
+                def _():
+                    for n0 in range(0, H, tn):
+                        big[:, n0 : n0 + tn] = block(n0)
+
+                # the last block: wo's column scales and the residual's row sums of squares under
+                # its matmuls
+                @pl.when(r == tp - 1)
+                def _():
+                    ss = jnp.zeros((Ts, 1), _F32)
+                    for n0 in range(0, H, tn):
+                        o = block(n0) * _row(sm_ref, "wo_s", n0, tn)
+                        big[:, n0 : n0 + tn] = o
+                        ss = ss + jnp.sum(o * o, axis=1, keepdims=True)
+                    sso[...] = ss
+
+        ep = _Epilogue(
+            c, Ts, rc, sm_ref, st_hbm, so_hbm, big, sbuf, obuf, sin, sout, row0
+        )
+
+        @pl.when(r == tp - 2)
+        def _():
+            ep.prefetch()
+
+        @pl.when(r == tp - 1)
+        def _():
+            ep.residual(
+                f8b, fs_ref, lambda rows: big[rows, :], lambda rows: sso[rows, :]
+            )
+            ep.route(f8b, f8_hbm, sem.at[0], wr, wr_cp, E, ids_ref, tw_ref)
+            for k in range(1, tp):
+                for cp in sends(jnp.bitwise_xor(me, order[k])):
+                    cp.wait_send()
+
+    anyspec = pl.BlockSpec(memory_space=pl.ANY)
+
+    def whole(*shape):
+        return pl.BlockSpec(shape, lambda r, lm: (0,) * len(shape))
+
+    in_specs = [
+        anyspec,
+        anyspec,
+        anyspec,
+        pl.BlockSpec((None, SMALL_ROWS, H), lambda r, lm: (lm[0], 0, 0)),
+        anyspec,
+        anyspec,
+    ]
+    k_top = c.top_k
+    if ng > 1:
+        # this group's column block of the full [k, Tf] ids / tw
+        col = pl.BlockSpec((k_top, Ts), lambda r, lm: (0, gj))
+        out_specs = [anyspec, col, col]
+    else:
+        out_specs = [anyspec, whole(k_top, Ts), whole(k_top, Ts)]
+    out_specs += [anyspec, whole(Ts, 1)]
+    out_shape = [
+        jax.ShapeDtypeStruct((Tf, H), _F32),
+        jax.ShapeDtypeStruct((k_top, Tf), jnp.int32),
+        jax.ShapeDtypeStruct((k_top, Tf), _F32),
+        jax.ShapeDtypeStruct(f8_shape, _FP8),
+        jax.ShapeDtypeStruct((Ts, 1), _F32),
+    ]
+    vmem, dma = pltpu.VMEM, pltpu.SemaphoreType.DMA
+    scratch = [
+        vmem(act, _FP8),
+        vmem((tp, 1, Ts), _F32),
+        vmem((Ts, H), _F32),
+        vmem((H, E), _BF16),
+        vmem((ns, rc, H), _F32),
+        vmem((2, rc, H), _F32),
+        vmem((Ts, 1), _F32),
+        dma((2,)),
+        dma((tp,)),
+        dma((tp,)),
+        dma((tp,)),
+        dma((tp,)),
+        dma((ns,)),
+        dma((2,)),
+        vmem((2, qd, H), _FP8),
+        dma((2,)),
+    ]
+    # stream in place; the previous group's ids / tw under this group's column block
+    grid_spec = pltpu.PrefetchScalarGridSpec(
+        num_scalar_prefetch=1,
+        grid=(tp,),
+        in_specs=in_specs + ([anyspec, anyspec] if ng > 1 and gj else []),
+        out_specs=tuple(out_specs),
+        scratch_shapes=scratch,
+    )
+    params = pltpu.CompilerParams(
+        dimension_semantics=("arbitrary",),
+        vmem_limit_bytes=62 * 2**20,
+        collective_id=collective_id,
+    )
+    aliases = {}
+    if ng > 1:
+        aliases = {3: 0}
+        if gj:
+            aliases.update({7: 1, 8: 2})
+    # served name (la7 / p0 / s4 / _t: all sends at the start, own pool kernel, [qd, T] input)
+    name = (
+        f"muse_sptp_pa_oproj_a2a_t{c.rows}_n{tn}_r{rc}_la7_p0_s{ns}"
+        f"_o{''.join(map(str, order))}_t"
+    )
+
+    def call(layer: int, me, g8, gs, stream, smalls, wo, wrouter, prev=()):
+        lm = jnp.stack([jnp.asarray(layer, jnp.int32), me.astype(jnp.int32)])
+        tag = f"_g{gj}of{ng}" if ng > 1 else ""
+        return pl.pallas_call(
+            kernel,
+            grid_spec=grid_spec,
+            out_shape=tuple(out_shape),
+            compiler_params=params,
+            input_output_aliases=aliases,
+            name=name + tag,
+        )(lm, g8, gs, stream, smalls, wo, wrouter, *prev)
+
+    return call
+
+
+def _kblk(ref, k0):
+    """K columns [k0, k0 + _KC) of a [rows, K] activation buffer."""
+    return ref[:, k0 : k0 + _KC]
+
+
+def _kstore(ref, rows, x):
+    """x [rc, H] into an activation buffer's rows."""
+    ref[rows, :] = x
+
+
+class _Epilogue:
+    """Kernel A's tail on the o proj rows in big: attention residual (stream in / out by row
+    chunk), pool input rms + e4m3 into gq, router input over big, router and top-k."""
+
+    def __init__(
+        self, c, Ts, rc, sm_ref, st_hbm, so_hbm, big, sbuf, obuf, sin, sout, row0=0
+    ):
+        self.c, self.Ts, self.rc, self.n_rc, self.row0 = c, Ts, rc, Ts // rc, row0
+        self.sm, self.st, self.so, self.big = sm_ref, st_hbm, so_hbm, big
+        self.sbuf, self.obuf, self.sin, self.sout = sbuf, obuf, sin, sout
+
+    def _rows(self, i):
+        r0 = i * self.rc
+        return pl.ds(r0 + self.row0 if self.row0 else r0, self.rc)
+
+    def cp_in(self, i, slot):
+        rows = self._rows(i)
+        return pltpu.make_async_copy(
+            self.st.at[rows], self.sbuf.at[slot], self.sin.at[slot]
+        )
+
+    def cp_out(self, i, slot):
+        rows = self._rows(i)
+        return pltpu.make_async_copy(
+            self.obuf.at[slot], self.so.at[rows], self.sout.at[slot]
+        )
+
+    def prefetch(self):
+        """The first sbuf slots - 1 stream chunks (the loop keeps that many in flight)."""
+        for i in range(min(self.sbuf.shape[0] - 1, self.n_rc)):
+            self.cp_in(i, i).start()
+
+    def residual(self, gq, fs_ref, o_rows, sso_rows):
+        """o_rows(rows) -> o [rc, H] f32; sso_rows(rows) -> its row sums of squares [rc, 1]."""
+        c, rc, n_rc, sm, big = self.c, self.rc, self.n_rc, self.sm, self.big
+        H = c.hidden
+        alpha = _row(sm, "attn_alpha", 0, H)
+        beta = _row(sm, "attn_beta", 0, H)
+        wf = _row(sm, "pre_ffn_w", 0, H)
+
+        ns = self.sbuf.shape[0]
+
+        def body(i, carry):
+            slot = i % 2
+            rows = pl.ds(pl.multiple_of(i * rc, rc), rc)
+
+            @pl.when(i + ns - 1 < n_rc)
+            def _():
+                self.cp_in(i + ns - 1, (i + ns - 1) % ns).start()
+
+            self.cp_in(i, i % ns).wait()
+
+            @pl.when(i >= 2)
+            def _():
+                self.cp_out(i - 2, slot).wait()
+
+            o = o_rows(rows)
+            ro = jax.lax.rsqrt(sso_rows(rows) * (1.0 / H) + c.post_eps)
+            new = alpha * self.sbuf[i % ns] + beta * (o * ro).astype(_BF16).astype(_F32)
+            self.obuf[slot] = new
+            self.cp_out(i, slot).start()
+            r = jax.lax.rsqrt(jnp.mean(new * new, axis=1, keepdims=True) + c.rms_eps)
+            # the router input (rms * pre_ffn_w) over o's dead rows
+            big[rows, :] = new * r * wf
+            # pool input: rms + e4m3 with the amax from the same pass (program._rms_fp8_rows)
+            mf = jnp.max(jnp.abs(new * wf), axis=1, keepdims=True)
+            fs = jnp.maximum(mf * r, 1e-30) / _FP8_MAX
+            fs_ref[rows, :] = fs
+            f8 = (new * (r / fs) * wf).astype(_FP8)
+            # gq is free after the o proj: the pool input by K block
+            _kstore(gq, rows, f8)
+            return carry
+
+        with _scope("pa_residual"):
+            jax.lax.fori_loop(0, n_rc, body, 0)
+
+    def route(self, gq, f8_hbm, f8_sem, wr, wr_cp, E, ids_ref, tw_ref):
+        c, Ts, big = self.c, self.Ts, self.big
+        f8_cp = None if f8_hbm is None else pltpu.make_async_copy(gq, f8_hbm, f8_sem)
+        if f8_cp is not None:
+            f8_cp.start()
+        wr_cp.wait()
+        bias = _row(self.sm, "expert_bias", 0, E)
+        rr = _router_rows(Ts)
+        with _scope("pa_router"):
+            for r0 in range(0, Ts, rr):
+                x = big[r0 : r0 + rr, :].astype(_BF16)
+                sc = jax.nn.sigmoid(
+                    jnp.dot(x, wr[...], preferred_element_type=_F32) * c.router_mult
+                )
+                ids, tw = _top_k(sc, bias, c.top_k, c.router_eps, c.route_scale)
+                ids_ref[:, r0 : r0 + rr] = ids
+                tw_ref[:, r0 : r0 + rr] = tw
+        if f8_cp is not None:
+            f8_cp.wait()
+        for i in range(max(self.n_rc - 2, 0), self.n_rc):
+            self.cp_out(i, i % 2).wait()
+
+
+def _top_k(sc, bias, k: int, eps: float, scale: float):
+    """spep's route on sigmoid scores sc [rows, E]: k rounds of the biased row max (ties to the
+    lower id) -> (ids i32, normalized weights f32) [k, rows]. Rows go to lanes (one transpose):
+    the rounds reduce over sublanes and the outputs are lane dense ([rows, k] outputs pad k to
+    128 lanes, and their all-gathers move the padding)."""
+    rows, E = sc.shape
+    st = jnp.transpose(sc)
+    b = jnp.transpose(sc + bias)
+    idx = jax.lax.broadcasted_iota(jnp.int32, (E, rows), 0).astype(_F32)
+    sub = jax.lax.broadcasted_iota(jnp.int32, (k, rows), 0)
+    ids = jnp.zeros((k, rows), _F32)
+    wts = jnp.zeros((k, rows), _F32)
+    for t in range(k):
+        m = jnp.max(b, axis=0, keepdims=True)
+        sel = jnp.min(jnp.where(b == m, idx, float(E)), axis=0, keepdims=True)
+        pick = idx == sel
+        wsel = jnp.sum(jnp.where(pick, st, 0.0), axis=0, keepdims=True)
+        ids = jnp.where(sub == t, sel, ids)
+        wts = jnp.where(sub == t, wsel, wts)
+        b = jnp.where(pick, -jnp.inf, b)
+    tw = wts / (jnp.sum(wts, axis=0, keepdims=True) + eps) * scale
+    return ids.astype(jnp.int32), tw
+
+
+def pool_call(c: PFConfig, group: tuple = (), xe3d: bool = False):
+    """(lyr [1] i32, f8 [Ts, H] e4m3, fs [Ts, 1] f32, smalls [L, 16, H], wpool [L, H, He] e4m3)
+    -> (xe8 [Ts, He] e4m3, xs [1, Ts] f32): pool, pre-expert rms + e4m3.
+    group (j, n): f8 / fs are row group j of n; xe8 / xs [.., Tf] get its block over the
+    previous group's outputs (call(..., prev=(xe8, xs))). xe3d: xe8 in the MoE's row-tiled
+    [.., He / 128, 128] layout (a row is one e4m3 tile), so no relayout follows its AG."""
+    tpn, rc = _POOL_TN, _RC
+    Tf = c.rows // c.tp
+    gj, ng = group or (0, 1)
+    Ts = Tf // ng
+    alias = bool(gj)
+    H, He = c.hidden, c.expert_hidden
+    nP = He // tpn
+    if He % tpn or Ts % rc:
+        raise ValueError(f"pool tiles {tpn} / {rc} do not fit He {He} Ts {Ts}")
+
+    def kernel(lyr, f8_ref, fs_ref, sm_ref, wp_ref, *refs):
+        xe_ref, xs_ref, pooled, ssq, amx, xsc = refs[-6:]
+        _pool_step(
+            c, pl.program_id(0), nP, tpn, rc, f8_ref, fs_ref, sm_ref, wp_ref, pooled,
+            ssq, amx, xsc, xe_ref, xs_ref,
+        )  # fmt: skip
+
+    def whole(*shape):
+        return pl.BlockSpec(shape, lambda p, lyr: (0,) * len(shape))
+
+    grid_spec = pltpu.PrefetchScalarGridSpec(
+        num_scalar_prefetch=1,
+        grid=(nP,),
+        in_specs=[
+            whole(Ts, H),
+            whole(Ts, 1),
+            pl.BlockSpec((None, SMALL_ROWS, H), lambda p, lyr: (lyr[0], 0, 0)),
+            pl.BlockSpec((None, H, tpn), lambda p, lyr: (lyr[0], 0, p)),
+        ]
+        + [pl.BlockSpec(memory_space=pl.ANY)] * (2 if alias else 0),
+        out_specs=(
+            (
+                pl.BlockSpec((Ts, He // 128, 128), lambda p, lyr: (gj, 0, 0))
+                if xe3d
+                else pl.BlockSpec((Ts, He), lambda p, lyr: (gj, 0)),
+                pl.BlockSpec((1, Ts), lambda p, lyr: (0, gj)),
+            )
+            if ng > 1
+            else (whole(Ts, He // 128, 128) if xe3d else whole(Ts, He), whole(1, Ts))
+        ),
+        scratch_shapes=[
+            pltpu.VMEM((Ts, He), _F32),
+            pltpu.VMEM((Ts, 1), _F32),
+            pltpu.VMEM((Ts, 1), _F32),
+            pltpu.VMEM((Ts, 1), _F32),
+        ],
+    )
+    params = pltpu.CompilerParams(
+        dimension_semantics=("arbitrary",), vmem_limit_bytes=60 * 2**20
+    )
+
+    def call(layer: int, f8, fs, smalls, wpool, prev=()):
+        tag = f"_g{gj}of{ng}" if ng > 1 else ""
+        return pl.pallas_call(
+            kernel,
+            grid_spec=grid_spec,
+            out_shape=(
+                jax.ShapeDtypeStruct((Tf, He // 128, 128) if xe3d else (Tf, He), _FP8),
+                jax.ShapeDtypeStruct((1, Tf), _F32),
+            ),
+            compiler_params=params,
+            input_output_aliases={5: 0, 6: 1} if alias else {},
+            # served name (_f: the [Ts, H] input)
+            name=f"muse_sptp_pa_pool_t{c.rows}_p{tpn}_f{tag}",
+        )(jnp.full((1,), layer, jnp.int32), f8, fs, smalls, wpool, *prev)
+
+    return call
+
+
+def _pool_step(c, p, nP, tpn, rc, f8_ref, fs_ref, sm_ref, wp_ref, pooled, ssq, amx, xsc, xe_ref, xs_ref):  # fmt: skip
+    """Pool column block p of nP (f8 [tp, Ts, qd] by K block) into pooled[:, p * tpn ...], the
+    pre-expert rms sums and amax; the last block quantizes the rows into xe_ref / xs_ref."""
+    Ts, H, He = pooled.shape[0], c.hidden, c.expert_hidden
+    n_rc = Ts // rc
+    with _scope("pa_pool"):
+        acc = None
+        for k0 in range(0, H, _KC):
+            part = jnp.dot(
+                _kblk(f8_ref, k0),
+                wp_ref[k0 : k0 + _KC, :],
+                preferred_element_type=_F32,
+            )
+            acc = part if acc is None else acc + part
+        lo = pl.multiple_of(p * tpn, tpn)
+        pb = acc * fs_ref[...] * _row(sm_ref, "wpool_s", lo, tpn)
+        pooled[:, pl.ds(lo, tpn)] = pb
+        ss = jnp.sum(pb * pb, axis=1, keepdims=True)
+        pe = _row(sm_ref, "pre_expert_w", lo, tpn)
+        mx = jnp.max(jnp.abs(pb * pe), axis=1, keepdims=True)
+
+        @pl.when(p == 0)
+        def _():
+            ssq[...] = ss
+            amx[...] = mx
+
+        @pl.when(p > 0)
+        def _():
+            ssq[...] += ss
+            amx[...] = jnp.maximum(amx[...], mx)
+
+    @pl.when(p == nP - 1)
+    def _():
+        with _scope("pa_xe_quant"):
+            r = jax.lax.rsqrt(ssq[...] * (1.0 / He) + c.rms_eps)
+            xs = jnp.maximum(amx[...] * r, 1e-30) / _FP8_MAX
+            xsc[...] = xs
+            # lane dense [1, Ts] (a [Ts, 1] output pads every row to 128 lanes)
+            xs_ref[...] = jnp.transpose(jnp.broadcast_to(xs, (Ts, 128)))[0:1]
+            pe = _row(sm_ref, "pre_expert_w", 0, He)
+
+            def body(i, carry):
+                rows = pl.ds(pl.multiple_of(i * rc, rc), rc)
+                f = jax.lax.rsqrt(ssq[rows, :] * (1.0 / He) + c.rms_eps)
+                f = f / xsc[rows, :]
+                x = pooled[rows, :He] * f * pe
+                if xe_ref.ndim == 3:
+                    # the MoE's tiled lhs layout [Ts, He / 128, 128]: each row one (32, 128)
+                    # e4m3 tile, 32 rows at a time by a major / sublane swap
+                    nb = He // 128
+                    for s0 in range(0, rc, 32):
+                        w = jnp.stack(
+                            [
+                                x[s0 : s0 + 32, j * 128 : (j + 1) * 128]
+                                for j in range(nb)
+                            ]
+                        )
+                        r32 = pl.ds(pl.multiple_of(i * rc + s0, 32), 32)
+                        xe_ref[r32] = pltpu.einshape("jrl->rjl", w).astype(_FP8)
+                else:
+                    xe_ref[rows, :] = x.astype(_FP8)
+                return carry
+
+            jax.lax.fori_loop(0, n_rc, body, 0)
