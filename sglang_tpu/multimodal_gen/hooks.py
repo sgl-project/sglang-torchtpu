@@ -21,6 +21,11 @@ H3_MEGAKERNEL_HOOKS = [
         HookType.AFTER,
     ),
     (
+        "sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3DiTModel._validate_ulysses_heads",
+        "allow_padded_heads",
+        HookType.AROUND,
+    ),
+    (
         "sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3DiTModel.validate_weight_update_source",
         "refuse_weight_updates",
         HookType.BEFORE,
