@@ -38,10 +38,10 @@ SUPPORTED_WORLD_SIZES = frozenset((8, 16))
 MAX_DISTRIBUTED_TOP_K = 64
 
 _OPS_LOCK = Lock()
-_FP8_LM_HEAD_OPS: dict[tuple[bool, bool, bool], Callable] = {}
-_FUSED_TOPK_OPS: dict[tuple[int, bool, bool], Callable] = {}
+_FP8_LM_HEAD_OPS: dict[tuple[bool, bool, bool, bool], Callable] = {}
+_FUSED_TOPK_OPS: dict[tuple[int, bool, bool, bool], Callable] = {}
 _LOSSLESS_TOPK_OPS: dict[int, Callable] = {}
-_GUMBEL_MAX_OPS: dict[tuple[int, bool], Callable] = {}
+_GUMBEL_MAX_OPS: dict[tuple[int, bool, bool], Callable] = {}
 
 
 def _ceil_multiple(value: int, multiple: int) -> int:
@@ -708,15 +708,19 @@ def _fp8_lm_head_zsp_kernel(
     x_ref,
     w_ref,
     s_ref,
-    o_ref,
-    *,
+    *rest,
     logit_scale: float,
+    has_x_scale: bool = False,
 ) -> None:
     """Zero-spill K-major FP8 LM head tile (``bm=256`` MXU saturation at ``M%256==0`` + ``sub1024``)."""
     import jax.numpy as jnp
     from jax import lax
     from jax.experimental import pallas as pl
 
+    if has_x_scale:
+        x_sc_ref, o_ref = rest
+    else:
+        (o_ref,) = rest
     m, _ = x_ref.shape
     tn = w_ref.shape[1]
     if m <= 256 and m % 256 == 0:
@@ -737,14 +741,21 @@ def _fp8_lm_head_zsp_kernel(
 
     def _m_body(im, _):
         rs = pl.ds(pl.multiple_of(im * bm, bm), bm)
+        row_sc = x_sc_ref[rs, :][:, 0:1] if has_x_scale else None
         if tn <= sn:
             acc = jnp.dot(x_ref[rs, :], w_ref[...], preferred_element_type=jnp.float32)
-            o_ref[rs, :] = (acc * scale_vec).astype(o_ref.dtype)
+            val = acc * scale_vec
+            if row_sc is not None:
+                val = val * row_sc
+            o_ref[rs, :] = val.astype(o_ref.dtype)
         else:
             for h in range(tn // sn):
                 cs = pl.ds(h * sn, sn)
                 acc = jnp.dot(x_ref[rs, :], w_ref[:, cs], preferred_element_type=jnp.float32)
-                o_ref[rs, cs] = (acc * scale_vec[:, cs]).astype(o_ref.dtype)
+                val = acc * scale_vec[:, cs]
+                if row_sc is not None:
+                    val = val * row_sc
+                o_ref[rs, cs] = val.astype(o_ref.dtype)
         return jnp.int32(0)
 
     if n_m == 1:
@@ -788,7 +799,12 @@ def fp8_lm_head_zsp_jax(
     if wk_h != h or vp % 512 != 0:
         raise ValueError(f"Expected w8k ({h}, 512*q), got {w8k.shape}")
     eff_tn = tn if (vp % tn == 0) else 512
-    m_pad = m if (m <= 128 or m % 8 == 0) else _ceil_multiple(m, 8)
+    if fp8_act and m < 8:
+        m_pad = 8
+    elif m <= 128:
+        m_pad = m
+    else:
+        m_pad = _ceil_multiple(m, 64)
     x_sc = None
     if fp8_act:
         x_in, x_sc = _quantize_act_fp8_per_row(x)
@@ -796,16 +812,27 @@ def fp8_lm_head_zsp_jax(
         x_in = x.astype(jnp.bfloat16)
     if m_pad > m:
         x_in = jnp.pad(x_in, ((0, m_pad - m), (0, 0)))
+        if x_sc is not None:
+            x_sc = jnp.pad(x_sc, ((0, m_pad - m), (0, 0)), constant_values=1.0)
     out_dt = jnp.bfloat16 if out_bf16 else jnp.float32
+    in_specs = [
+        pl.BlockSpec((m_pad, h), lambda j: (0, 0)),
+        pl.BlockSpec((h, eff_tn), lambda j: (0, j)),
+        pl.BlockSpec((1, eff_tn), lambda j: (0, j)),
+    ]
+    call_args = [x_in, w8k, scale.reshape(1, vp).astype(jnp.float32)]
+    if x_sc is not None:
+        in_specs.append(pl.BlockSpec((m_pad, 128), lambda j: (0, 0)))
+        call_args.append(jnp.broadcast_to(x_sc, (m_pad, 128)))
     out = pl.pallas_call(
-        functools.partial(_fp8_lm_head_zsp_kernel, logit_scale=float(logit_scale)),
+        functools.partial(
+            _fp8_lm_head_zsp_kernel,
+            logit_scale=float(logit_scale),
+            has_x_scale=(x_sc is not None),
+        ),
         out_shape=jax.ShapeDtypeStruct((m_pad, vp), out_dt),
         grid=(vp // eff_tn,),
-        in_specs=[
-            pl.BlockSpec((m_pad, h), lambda j: (0, 0)),
-            pl.BlockSpec((h, eff_tn), lambda j: (0, j)),
-            pl.BlockSpec((1, eff_tn), lambda j: (0, j)),
-        ],
+        in_specs=in_specs,
         out_specs=pl.BlockSpec((m_pad, eff_tn), lambda j: (0, j)),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
@@ -816,11 +843,8 @@ def fp8_lm_head_zsp_jax(
             f"muse_fp8_lm_head_zsp_{'w8a8_' if fp8_act else ''}"
             f"{m_pad}x{h}x{vp}_tn{eff_tn}_{'bf16' if out_bf16 else 'f32'}"
         ),
-    )(x_in, w8k, scale.reshape(1, vp).astype(jnp.float32))
-    out = out[:m] if m_pad > m else out
-    if x_sc is not None:
-        out = (out.astype(jnp.float32) * x_sc).astype(out_dt)
-    return out
+    )(*call_args)
+    return out[:m] if m_pad > m else out
 
 
 def fp8_lm_head_xla_jax(
@@ -3063,7 +3087,8 @@ def get_fp8_lm_head_zsp_op(
     *, out_bf16: bool = False, use_xla: bool = False, fp8_act: bool | None = None
 ) -> Callable:
     eff_fp8_act = _resolve_fp8_act(fp8_act)
-    key = (bool(out_bf16), bool(use_xla), eff_fp8_act)
+    explicit_fp8 = fp8_act is not None
+    key = (bool(out_bf16), bool(use_xla), eff_fp8_act, bool(explicit_fp8 and eff_fp8_act))
     op = _FP8_LM_HEAD_OPS.get(key)
     if op is not None:
         return op
@@ -3080,6 +3105,7 @@ def get_fp8_lm_head_zsp_op(
                 scale: jax.Array,
                 logit_scale: float,
             ) -> jax.Array:
+                use_w8a8 = eff_fp8_act and (explicit_fp8 or int(x.shape[0]) >= 128)
                 if use_xla:
                     return fp8_lm_head_xla_jax(
                         x,
@@ -3087,7 +3113,7 @@ def get_fp8_lm_head_zsp_op(
                         scale,
                         out_bf16=out_bf16,
                         logit_scale=logit_scale,
-                        fp8_act=eff_fp8_act,
+                        fp8_act=use_w8a8,
                     )
                 return fp8_lm_head_zsp_jax(
                     x,
@@ -3095,10 +3121,10 @@ def get_fp8_lm_head_zsp_op(
                     scale,
                     out_bf16=out_bf16,
                     logit_scale=logit_scale,
-                    fp8_act=eff_fp8_act,
+                    fp8_act=use_w8a8,
                 )
 
-            w8_sfx = "_w8a8" if eff_fp8_act else ""
+            w8_sfx = ("_w8a8" if explicit_fp8 else "_w8a8_auto") if eff_fp8_act else ""
             tag = f"{'xla' if use_xla else 'zsp'}{w8_sfx}_{'bf16' if out_bf16 else 'f32'}"
             op = cpu_export_jax_op(f"sglang_tpu_pallas::muse_fp8_lm_head_{tag}", _wrapped)
             _FP8_LM_HEAD_OPS[key] = op
@@ -3116,7 +3142,8 @@ def get_fp8_lm_head_distributed_topk_op(
         fast_env = getattr(tpu_envs, "SGLANG_TPU_MUSE_FAST_FUSED_LM_HEAD_TOPK", None)
         fast_topk = bool(fast_env is not None and fast_env.get())
     eff_fp8_act = _resolve_fp8_act(fp8_act)
-    key = (int(world_size), bool(fast_topk), eff_fp8_act)
+    explicit_fp8 = fp8_act is not None
+    key = (int(world_size), bool(fast_topk), eff_fp8_act, bool(explicit_fp8 and eff_fp8_act))
     op = _FUSED_TOPK_OPS.get(key)
     if op is not None:
         return op
@@ -3143,6 +3170,7 @@ def get_fp8_lm_head_distributed_topk_op(
                 k: int,
                 logit_scale: float,
             ) -> tuple[jax.Array, jax.Array]:
+                use_w8a8 = eff_fp8_act and (explicit_fp8 or int(x.shape[0]) > 16)
                 return fp8_lm_head_distributed_topk_jax(
                     x,
                     w8k,
@@ -3155,7 +3183,7 @@ def get_fp8_lm_head_distributed_topk_op(
                     k=k,
                     logit_scale=logit_scale,
                     fast_topk=bool(fast_topk),
-                    fp8_act=eff_fp8_act,
+                    fp8_act=use_w8a8,
                 )
 
             sharded = jax.shard_map(
@@ -3190,7 +3218,7 @@ def get_fp8_lm_head_distributed_topk_op(
                 )
 
             sfx = "_fast" if fast_topk else ""
-            w8_sfx = "_w8a8" if eff_fp8_act else ""
+            w8_sfx = ("_w8a8" if explicit_fp8 else "_w8a8_auto") if eff_fp8_act else ""
             op = cpu_export_jax_op(
                 f"sglang_tpu_pallas::muse_fp8_lm_head_dist_topk{sfx}{w8_sfx}_tp{world_size}",
                 _wrapped,
@@ -3209,7 +3237,8 @@ def get_fp8_lm_head_gumbel_max_op(
     if world_size not in SUPPORTED_WORLD_SIZES:
         raise ValueError(f"Unsupported world_size={world_size}")
     eff_fp8_act = _resolve_fp8_act(fp8_act)
-    key = (int(world_size), eff_fp8_act)
+    explicit_fp8 = fp8_act is not None
+    key = (int(world_size), eff_fp8_act, bool(explicit_fp8 and eff_fp8_act))
     op = _GUMBEL_MAX_OPS.get(key)
     if op is not None:
         return op
@@ -3248,6 +3277,7 @@ def get_fp8_lm_head_gumbel_max_op(
                 org_vocab_padded_count: int,
                 logit_scale: float,
             ) -> tuple[jax.Array, jax.Array]:
+                use_w8a8 = eff_fp8_act and (explicit_fp8 or int(x.shape[0]) > 16)
                 return fp8_lm_head_gumbel_max_jax(
                     x,
                     w8k,
@@ -3260,7 +3290,7 @@ def get_fp8_lm_head_gumbel_max_op(
                     global_vocab_size=global_vocab_size,
                     org_vocab_padded_count=org_vocab_padded_count,
                     logit_scale=logit_scale,
-                    fp8_act=eff_fp8_act,
+                    fp8_act=use_w8a8,
                 )
 
             sharded = jax.shard_map(
@@ -3296,7 +3326,7 @@ def get_fp8_lm_head_gumbel_max_op(
                     logit_scale,
                 )
 
-            w8_sfx = "_w8a8" if eff_fp8_act else ""
+            w8_sfx = ("_w8a8" if explicit_fp8 else "_w8a8_auto") if eff_fp8_act else ""
             op = cpu_export_jax_op(
                 f"sglang_tpu_pallas::muse_fp8_lm_head_gumbel_max{w8_sfx}_tp{world_size}",
                 _wrapped,
