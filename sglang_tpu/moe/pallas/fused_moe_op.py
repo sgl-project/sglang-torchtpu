@@ -888,7 +888,7 @@ def _fused_moe_jax(
             expert_group_offset=(
                 expert_group_offset if global_num_experts > num_experts else 0
             ),
-            global_num_experts=max(global_num_experts, num_experts),
+            global_num_experts=global_num_experts or num_experts,
             w_quant_bits=w_quant_bits,
         )
         if out is not None:

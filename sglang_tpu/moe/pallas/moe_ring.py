@@ -10,10 +10,9 @@ Where it sits among the MoE paths (`--moe-runner-backend`):
     the cost model below prefers it (EP = 1 or EP > 1): this kernel;
     otherwise: gmm_v2.
 
-At decode sizes a small batch touches many local experts with only a few rows
-each, so the time goes to
-reading each touched expert's weights from HBM, not to the matmuls. gmm_v2
-reads them one tile at a time. This kernel:
+For a small token batch (each touched local expert gets only a few rows), the
+time goes to reading each touched expert's weights from HBM, not to the matmuls.
+gmm_v2 reads them one tile at a time. This kernel:
 
   * keeps `slots` expert-sized buffers in VMEM and always has the next
     `slots - 1` experts' weights being copied in while it computes the current
@@ -599,10 +598,17 @@ def _expected_experts_with_rows(
     global_num_experts: int | None = None,
 ) -> list[float]:
     """Expected number of local experts routed c of the tokens, c = 0..tokens,
-    when every token picks topk distinct experts uniformly out of
-    global_num_experts (default num_experts): what the trace-time choice
-    assumes, since the real routing is only known at run time."""
-    total_experts = max(num_experts, global_num_experts or num_experts)
+    under uniform routing: what the trace-time choice assumes, since the real
+    routing is only known at run time.
+
+    Args:
+      tokens: T, input token count.
+      topk: k, distinct experts picked per token across all EP ranks.
+      num_experts: local experts stored on this rank.
+      global_num_experts: total experts across all EP ranks. None means EP = 1
+        (every expert is local, so global_num_experts == num_experts).
+    """
+    total_experts = global_num_experts or num_experts
     p = min(1.0, topk / total_experts)
     return [
         num_experts * math.comb(tokens, c) * p**c * (1.0 - p) ** (tokens - c)
@@ -717,7 +723,7 @@ def _gmm_cycles(
     owned rows. The cycle counts were read from their compiled schedules the
     same way as in _ring_cycles.
     """
-    total_experts = max(num_experts, global_num_experts or num_experts)
+    total_experts = global_num_experts or num_experts
     pairs = tokens * topk
     owned_pairs = pairs * num_experts / total_experts
     # gmm_v2's row tile: x_sorted's leading dim (pairs) rounded up to a power
@@ -813,11 +819,9 @@ def gmm_cost_cycles(
     global_num_experts: int | None = None,
 ) -> float:
     """Modelled cycles of the gmm_v2 path for the same call under uniform routing."""
-    missed = _expected_experts_with_rows(
-        tokens, topk, num_experts, global_num_experts
-    )[0]
+    ewr = _expected_experts_with_rows(tokens, topk, num_experts, global_num_experts)
     return _gmm_cycles(
-        num_experts - missed,
+        num_experts - ewr[0],
         tokens,
         topk,
         num_experts,
@@ -871,7 +875,7 @@ def maybe_moe_ring(
     clamp_limit = float(activation_name.split(":", 1)[1])
     tokens, hidden = hidden_states.shape
     num_experts, w1_k, two_n = w1.shape
-    total_experts = max(global_num_experts, num_experts)
+    total_experts = global_num_experts or num_experts
     if (
         no_combine
         or w_quant_bits
