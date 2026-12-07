@@ -153,9 +153,15 @@ class ParallelExecutor(PipelineExecutor):
                         except Exception as e:
                             obj_list = [False, e]
 
-                    # Send batch to other ranks
+                    # Send batch to other ranks. Under CFG parallel every rank of
+                    # CFG rank 0 ran the stage; only world rank 0 sends, since
+                    # the broadcast spans the world group, and every other rank
+                    # takes its result, including one whose own run raised.
                     broadcasted_list = broadcast_pyobj(
-                        obj_list, rank=rank, dist_group=group.cpu_group, src=0
+                        obj_list,
+                        rank=get_world_rank(),
+                        dist_group=group.cpu_group,
+                        src=0,
                     )
                     success, broadcasted_batch = broadcasted_list
 
@@ -164,7 +170,7 @@ class ParallelExecutor(PipelineExecutor):
                             raise RuntimeError("Error on rank 0") from broadcasted_batch
                         raise RuntimeError(f"Error on rank 0: {broadcasted_batch}")
 
-                    if rank != 0:
+                    if get_world_rank() != 0:
                         batch = broadcasted_batch
 
                     torch.distributed.barrier()
