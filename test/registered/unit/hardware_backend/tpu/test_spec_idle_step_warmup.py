@@ -294,19 +294,15 @@ def _configs():
     # The c4 recipes' form (packed window + step-start op), and the plain one.
     for pack, step_start in ((True, True), (False, False)):
         for int32 in (True, False):
-            for cache in (True, False):
-                yield pack, step_start, int32, cache
+            yield pack, step_start, int32
 
 
 class TestSpecIdleStepWarmup(CustomTestCase):
     def test_idle_builder_programs_warmed_at_every_reachable_bucket(self):
         for name, align in WORLDS:
-            for pack, step_start, int32, cache in _configs():
-                case = (name, pack, step_start, int32, cache)
-                with (
-                    tpu_envs.SGLANG_TPU_DSV41_EAGER_INT32_INPUTS.override(int32),
-                    tpu_envs.SGLANG_TPU_SPEC_IDLE_INPUT_CACHE.override(cache),
-                ):
+            for pack, step_start, int32 in _configs():
+                case = (name, pack, step_start, int32)
+                with tpu_envs.SGLANG_TPU_DSV41_EAGER_INT32_INPUTS.override(int32):
                     worker = _worker(align=align, pack=pack, step_start=step_start)
                     worker._idle_inputs = {}
                     warm = _warm_roots(worker)
@@ -337,7 +333,7 @@ class TestSpecIdleStepWarmup(CustomTestCase):
         _warmup_logical_bs_ops builds at every bucket, and _bucket_state submits
         it on its own, at both upload forms (exact bucket, padded)."""
         for attention_dp in (False, True):
-            for pack, step_start, int32, _ in _configs():
+            for pack, step_start, int32 in _configs():
                 case = (attention_dp, pack, step_start, int32)
                 with tpu_envs.SGLANG_TPU_DSV41_EAGER_INT32_INPUTS.override(int32):
                     worker = _worker(align=1, pack=pack, step_start=step_start)

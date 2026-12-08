@@ -84,7 +84,6 @@ apply_universal(
     CONFIG,
     name="c64",
     except_={
-        "SGLANG_TPU_SPEC_IDLE_INPUT_CACHE": "the idle-step input cache is not used at this concurrency",
         "SGLANG_TPU_EAGER_MODE": (
             "c64 keeps the eager host ops unfused (and so runs neither LAUNCH_PREP_CUT nor"
             " HOST_PAD_PREP, which need DEFER_AND_FUSE)"

@@ -80,13 +80,7 @@ CONFIG["runtime_env"]["SGLANG_TPU_SRPT_PREFILL_AGE_GUARD_S"] = "120"
 # The shared set includes the Rust TreeCore with REQUIRED=1 and the extension path in
 # the TPU image: on an older image this recipe fails at startup unless the .so is staged
 # in the payload and _EXTENSION overridden to /payload/<file>.
-apply_universal(
-    CONFIG,
-    name="c32",
-    except_={
-        "SGLANG_TPU_SPEC_IDLE_INPUT_CACHE": "the idle-step input cache is not used at this concurrency",
-    },
-)
+apply_universal(CONFIG, name="c32")
 
 # c32 additions, step 1: the c4 recipe's keys, as literal values, that c32 lacked (device ports + host items).
 # Left out: INGRESS_SHM and DIRECT_COMPILE_USE_FAST_RUNNER (added in step 2) and c4's LIBTPU SparseCore-offload

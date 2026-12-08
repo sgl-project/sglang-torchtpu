@@ -1107,26 +1107,72 @@ class TestExperimentalSpecHooks(CustomTestCase):
             ],
         )
 
-    def test_idle_input_cache_is_per_bucket_and_off_by_default(self):
-        """SGLANG_TPU_SPEC_IDLE_INPUT_CACHE reuses an idle rank's inputs per batch
-        bucket; reusing another bucket's would run the wrong shape and hang the
-        peers, and with the env off every step must build fresh inputs."""
-        from sglang_tpu.envs import envs as tpu_envs
+    def test_idle_inputs_are_reused_per_bucket_and_verify_width(self):
+        """An idle rank builds its inputs once per (batch bucket, verify width) and
+        reuses them on every later idle step; reusing another bucket's (or another
+        width's) would run the wrong shape and hang the peers."""
         from sglang_tpu.experimental.speculative.block_spec_worker import (
             TpuBlockSpecWorker,
         )
 
         worker = object.__new__(TpuBlockSpecWorker)
         worker._idle_inputs = {}
-        # The verify width is part of the cache key (adaptive workers change it).
+        builds = []
+        worker._build_idle_step_inputs = lambda padded_bs: (
+            builds.append(padded_bs) or object()
+        )
         worker.num_verify_rows = 4
-        worker._build_idle_step_inputs = lambda padded_bs: object()
-        with tpu_envs.SGLANG_TPU_SPEC_IDLE_INPUT_CACHE.override(False):
-            self.assertIsNot(worker._idle_step_inputs(4), worker._idle_step_inputs(4))
-        with tpu_envs.SGLANG_TPU_SPEC_IDLE_INPUT_CACHE.override(True):
-            four = worker._idle_step_inputs(4)
+        four = worker._idle_step_inputs(4)
+        for _ in range(3):
             self.assertIs(worker._idle_step_inputs(4), four)
-            self.assertIsNot(worker._idle_step_inputs(8), four)
+        eight = worker._idle_step_inputs(8)
+        self.assertIsNot(eight, four)
+        # Adaptive workers change the verify width: a new entry, the old one kept.
+        worker.num_verify_rows = 8
+        wide = worker._idle_step_inputs(4)
+        self.assertIsNot(wide, four)
+        worker.num_verify_rows = 4
+        self.assertIs(worker._idle_step_inputs(4), four)
+        self.assertEqual(builds, [4, 8, 4])
+
+    def test_idle_step_scope_covers_only_the_idle_forwards(self):
+        """The idle-step marker that lets the attention backend reuse metadata is
+        set only inside an idle rank's step: a busy step never sees it."""
+        from sglang_tpu.experimental.speculative import base_spec_worker as base
+        from sglang_tpu.experimental.speculative.idle_step import in_idle_step
+
+        seen = []
+        worker = SimpleNamespace(
+            _new_step_host_rows=lambda **_: seen.append(in_idle_step()),
+            _forward_idle_draft_verify=lambda **_: seen.append(in_idle_step()),
+        )
+        inputs = SimpleNamespace(
+            live_mask=None, verify_input=SimpleNamespace(), step_start=None
+        )
+        state = SimpleNamespace(
+            seq_lens=torch.zeros(4, dtype=torch.int64),
+            req_pool_indices=torch.zeros(4, dtype=torch.int64),
+        )
+        self.assertFalse(in_idle_step())
+        base.TpuSpecWorker._forward_idle_step(
+            worker, batch=None, state=state, inputs=inputs
+        )
+        # Host rows are built outside the marker, the forwards inside it.
+        self.assertEqual(seen, [False, True])
+        self.assertFalse(in_idle_step())
+
+        def fail(**_):
+            raise RuntimeError("forward failed")
+
+        worker._forward_idle_draft_verify = fail
+        with self.assertRaises(RuntimeError):
+            base.TpuSpecWorker._forward_idle_step(
+                worker, batch=None, state=state, inputs=inputs
+            )
+        # A failing idle forward leaves no marker or step state for the next step.
+        self.assertFalse(in_idle_step())
+        self.assertIsNone(worker._step_host_rows)
+        self.assertIsNone(worker._step_start)
 
     def test_target_token_sync_has_one_shape_on_every_dp_rank(self):
         """Every DP rank must issue extend's target-token sync at one shape; an idle

@@ -3261,10 +3261,13 @@ class DSV41TPUAttnBackend(AttentionBackend):
             host_input_mirror.release(forward_batch)
             return DSV41TPUForwardMetadata(**inputs)
         metadata = self._build_forward_metadata(forward_batch, slot_tables=None)
+        # Only metadata that is complete when built is reused: row fields that a
+        # later bind fills from rows_in_trace are not.
         if (
             metadata.tail is None
             and metadata.swa_window_plan is None
             and metadata.engram is None
+            and getattr(metadata, "rows_in_trace", None) is None
         ):
             self._idle_metadata_inputs[key] = {
                 name: getattr(metadata, name) for name in _METADATA_INPUT_FIELDS

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Marks an idle DP rank's all-padding spec step (TpuSpecWorker._forward_idle_step),
 whose forward inputs repeat per batch bucket, so an attention backend may reuse
-the metadata it built for the same shape (SGLANG_TPU_SPEC_IDLE_INPUT_CACHE)."""
+the metadata it built for the same shape."""
 
 from __future__ import annotations
 

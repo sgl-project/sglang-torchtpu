@@ -850,9 +850,6 @@ class TpuEnvs:
     # custom call each, on every busy cycle of the owner rank. Same values;
     # the worker checks at init that the KV pool and context fit int32.
     SGLANG_TPU_DSV41_EAGER_INT32_INPUTS = EnvBool(False)
-    # Reuse an idle DP rank's all-padding spec step inputs per batch bucket
-    # instead of rebuilding and uploading them every step (base_spec_worker.py).
-    SGLANG_TPU_SPEC_IDLE_INPUT_CACHE = EnvBool(False)
     # DSpark block spec worker (DeepSeek-V4.1): upload the verify window and the
     # committed base as one [pbs, 2 * cap + 1] int64 tensor (the base as its last
     # column) instead of two, and split it inside the compiled verify-row select

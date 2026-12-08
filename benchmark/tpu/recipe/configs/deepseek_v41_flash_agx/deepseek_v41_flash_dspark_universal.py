@@ -20,10 +20,8 @@ UNIVERSAL_RUNTIME_ENV: dict[str, str] = {
     # MLP-sync wait across DP ranks.
     "SGLANG_SET_CPU_AFFINITY": "1",
     # DP lockstep host overhead: MLP-sync rows through shared memory instead of
-    # gloo (identical rows), an idle DP rank's spec inputs and attention metadata
-    # reused per shape, DP token counts kept on device.
+    # gloo (identical rows), DP token counts kept on device.
     "SGLANG_TPU_DP_SYNC_SHM": "1",
-    "SGLANG_TPU_SPEC_IDLE_INPUT_CACHE": "1",
     "SGLANG_TPU_DP_COUNT_CACHE": "1",
     # Attention-DP device token counts built in the padding program.
     "SGLANG_TPU_FUSED_DP_COUNTS": "1",

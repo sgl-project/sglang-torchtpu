@@ -234,7 +234,7 @@ def _check_draft_lm_head_group(draft_model: nn.Module, *, attn_tp_size: int) -> 
 
 class _IdleStepInputs(NamedTuple):
     """An idle DP rank's all-padding step inputs at one batch bucket; read only
-    downstream, so SGLANG_TPU_SPEC_IDLE_INPUT_CACHE reuses them across steps."""
+    downstream, so they are reused across steps."""
 
     verify_input: TpuSpecVerifyInput
     # Distinct tensors: the dynamo tracer guards on aliased inputs.
@@ -816,7 +816,7 @@ class TpuSpecWorker(BaseSpecWorker):
         Its live mask is an eager op over the uploaded pool rows. Under
         EAGER_MODE=DEFER_AND_FUSE the device-filled mask the loop above warms
         fuses its fill, so it is a different program. Built and dropped: serving
-        still builds (and caches, SPEC_IDLE_INPUT_CACHE) its own inputs."""
+        still builds (and caches) its own inputs."""
         for pbs in bucket_sizes:
             materialize(self._build_idle_step_inputs(pbs).live_mask)
 
@@ -1941,8 +1941,10 @@ class TpuSpecWorker(BaseSpecWorker):
             self._forward_idle_step(batch=batch, state=state, inputs=inputs)
 
     def _idle_step_inputs(self, padded_bs: int) -> _IdleStepInputs:
-        if not tpu_envs.SGLANG_TPU_SPEC_IDLE_INPUT_CACHE.get():
-            return self._build_idle_step_inputs(padded_bs)
+        """An idle DP rank's inputs at this bucket, built once and reused: an
+        idle rank runs every step in lockstep with its peers, so rebuilding and
+        uploading them (and their forward metadata) each step would be a fixed
+        per-step host cost on every idle rank."""
         # The verify width is part of the rows' shape (adaptive workers change it).
         key = (padded_bs, self.num_verify_rows)
         inputs = self._idle_inputs.get(key)
@@ -1962,7 +1964,7 @@ class TpuSpecWorker(BaseSpecWorker):
         seq_lens = self._device_int_zeros(padded_bs)
         if self._step_start_rows and verify_input.verify_window_packed is not None:
             # The rows, the draft inputs and commit's ring rows of the idle step
-            # in one program; cached with the rows (SPEC_IDLE_INPUT_CACHE), so a
+            # in one program; cached with the rows, so a
             # steady idle step launches none of them.
             bonus_tokens = self._device_int_zeros(padded_bs)
             # Padded rows have req_pool_indices 0.
@@ -2027,14 +2029,9 @@ class TpuSpecWorker(BaseSpecWorker):
             verify_input=inputs.verify_input,
             seq_lens_cpu=torch.zeros(state.seq_lens.shape, dtype=torch.int64),
         )
-        scope = (
-            idle_step()
-            if tpu_envs.SGLANG_TPU_SPEC_IDLE_INPUT_CACHE.get()
-            else contextlib.nullcontext()
-        )
         self._step_start = inputs.step_start
         try:
-            with scope, host_input_memo.step_scope(inputs.verify_input):
+            with idle_step(), host_input_memo.step_scope(inputs.verify_input):
                 self._forward_idle_draft_verify(
                     batch=batch, state=state, inputs=inputs, idle_bucket=idle_bucket
                 )

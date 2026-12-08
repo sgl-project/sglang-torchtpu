@@ -86,7 +86,6 @@ apply_universal(
     except_={
         "SGLANG_TPU_DSV41_PUBLISH_CLAMP_PREFILL": _C16_PUBLISH_REASON,
         "SGLANG_TPU_DSV41_SWA_PUBLISH_PLAN": _C16_PUBLISH_REASON,
-        "SGLANG_TPU_SPEC_IDLE_INPUT_CACHE": "the idle-step input cache is not used at this concurrency",
     },
 )
 

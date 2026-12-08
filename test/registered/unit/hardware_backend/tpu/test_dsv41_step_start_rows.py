@@ -45,7 +45,6 @@ register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 FLAG = tpu_envs.SGLANG_TPU_DSV41_STEP_START_ROWS
 PACK = tpu_envs.SGLANG_TPU_DSV41_VERIFY_INPUT_PACK
 RING_ROWS = tpu_envs.SGLANG_TPU_SPEC_DEVICE_DRAFT_RING_ROWS
-IDLE_CACHE = tpu_envs.SGLANG_TPU_SPEC_IDLE_INPUT_CACHE
 BUCKETS = (1, 2, 4, 8)
 MASK_ID = 7
 HIDDEN = 4
@@ -306,7 +305,7 @@ def _busy_step(worker, batch, device_lens, bonus, *, pbs):
 
 
 def _idle_steps(worker, pbs, steps):
-    """The idle step builder (cached per bucket when SPEC_IDLE_INPUT_CACHE) and
+    """The idle step builder (cached per bucket) and
     _forward_idle_step, steps times."""
     for _ in range(steps):
         inputs = base.TpuSpecWorker._idle_step_inputs(worker, pbs)
@@ -334,12 +333,11 @@ def _assert_same(test, a, b, msg):
 
 
 @contextlib.contextmanager
-def _flags(on, *, ring=True, idle_cache=True):
+def _flags(on, *, ring=True):
     with (
         FLAG.override(on),
         PACK.override(True),
         RING_ROWS.override(ring),
-        IDLE_CACHE.override(idle_cache),
     ):
         yield
 
@@ -465,44 +463,35 @@ class StepStartRowsTest(CustomTestCase):
 
     def test_idle_bitwise_and_census(self):
         """The idle step builder: same rows, draft inputs and write rows as flag
-        off; with the idle input cache a steady idle step launches none of the
-        step-start ops (2 before: draft inputs + ring rows), without it 1 (3)."""
+        off; the idle inputs are cached per bucket, so a steady idle step launches
+        none of the step-start ops (2 before: draft inputs + ring rows)."""
         for swa in ("ring", "map", None):
             for pbs in BUCKETS:
-                for idle_cache in (True, False):
-                    got, census = {}, {}
-                    for on in (False, True):
-                        with _flags(on, idle_cache=idle_cache):
-                            worker = _worker(cap=4, width=4, swa=swa)
-                            first, steady = _Ops(), _Ops()
-                            with _serving(worker, first):
-                                _idle_steps(worker, pbs, 1)
-                            with _serving(worker, steady):
-                                _idle_steps(worker, pbs, 3)
-                        c = worker._cap
-                        got[on] = (c.draft_inputs, c.writes)
-                        census[on] = (first.names(), steady.names())
-                    msg = (swa, pbs, idle_cache)
-                    _assert_same(self, got[True], got[False], msg)
-                    off_first, off_steady = census[False]
-                    on_first, on_steady = census[True]
-                    tail = {"ring": ["draft_ring_rows"], "map": [], None: []}[swa]
-                    reselect = ["select_verify_rows_packed"] if swa == "map" else []
-                    self.assertEqual(
-                        on_first, ["select_step_rows_packed"] + reselect, msg
-                    )
-                    per_step_off = ["build_draft_block_inputs"] + tail + reselect
-                    self.assertEqual(
-                        off_first, ["select_verify_rows_packed"] + per_step_off, msg
-                    )
-                    if idle_cache:
-                        self.assertEqual(off_steady, per_step_off * 3, msg)
-                        self.assertEqual(on_steady, reselect * 3, msg)
-                    else:
-                        self.assertEqual(off_steady, off_first * 3, msg)
-                        self.assertEqual(
-                            on_steady, (["select_step_rows_packed"] + reselect) * 3, msg
-                        )
+                got, census = {}, {}
+                for on in (False, True):
+                    with _flags(on):
+                        worker = _worker(cap=4, width=4, swa=swa)
+                        first, steady = _Ops(), _Ops()
+                        with _serving(worker, first):
+                            _idle_steps(worker, pbs, 1)
+                        with _serving(worker, steady):
+                            _idle_steps(worker, pbs, 3)
+                    c = worker._cap
+                    got[on] = (c.draft_inputs, c.writes)
+                    census[on] = (first.names(), steady.names())
+                msg = (swa, pbs)
+                _assert_same(self, got[True], got[False], msg)
+                off_first, off_steady = census[False]
+                on_first, on_steady = census[True]
+                tail = {"ring": ["draft_ring_rows"], "map": [], None: []}[swa]
+                reselect = ["select_verify_rows_packed"] if swa == "map" else []
+                self.assertEqual(on_first, ["select_step_rows_packed"] + reselect, msg)
+                per_step_off = ["build_draft_block_inputs"] + tail + reselect
+                self.assertEqual(
+                    off_first, ["select_verify_rows_packed"] + per_step_off, msg
+                )
+                self.assertEqual(off_steady, per_step_off * 3, msg)
+                self.assertEqual(on_steady, reselect * 3, msg)
 
     def test_busy_launch_census(self):
         """Busy step with device ring rows: 3 step-start launches -> 1."""

@@ -301,7 +301,6 @@ def _serving(on: bool):
         stack.enter_context(
             tpu_envs.SGLANG_TPU_SPEC_PREBUILD_SLOT_METADATA.override(True)
         )
-        stack.enter_context(tpu_envs.SGLANG_TPU_SPEC_IDLE_INPUT_CACHE.override(True))
         # Device programs: the test's stand-ins on "meta" (compiled ops never run here).
         stack.enter_context(
             patch.object(bsw, "select_verify_rows", _select_verify_rows)

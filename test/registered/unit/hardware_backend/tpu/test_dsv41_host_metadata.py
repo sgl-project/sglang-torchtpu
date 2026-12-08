@@ -916,7 +916,7 @@ def _idle_verify_batch(pbs, rows_per_req=4):
 
 
 def test_idle_step_metadata_reuses_inputs_in_a_fresh_object():
-    """An idle DP rank's step (SGLANG_TPU_SPEC_IDLE_INPUT_CACHE) reuses the input
+    """An idle DP rank's step reuses the input
     leaves built for its shape, but in a new metadata object: layers fill scratch
     fields on it, which must not leak into the next forward."""
     from sglang_tpu.experimental.speculative.idle_step import idle_step
