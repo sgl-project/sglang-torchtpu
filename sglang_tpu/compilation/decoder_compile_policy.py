@@ -2729,10 +2729,9 @@ class Glm5NextVLDecoderTpuCompilePolicy(Qwen3VLDecoderTpuCompilePolicy):
     ``spmd_safe``: rank-dependent values reach the graph as inputs (the lifted
     rank for the DSA indexer split, MoE EP offsets, and vocab shards; attention
     rank tensors; per-rank weights and hybrid KV/KDA pools), matching
-    ``Glm5NextDecoderTpuCompilePolicy``. ``--enable-attn-tp-input-scattered`` is
-    not rank-uniform because scattered prefill slices rows at a per-rank
-    constant offset, so ``install()`` rejects combining it with
-    ``--use-spmd-compile``.
+    ``Glm5NextDecoderTpuCompilePolicy``. Scattered prefill
+    (``--enable-attn-tp-input-scattered``) selects each rank's rows with the
+    attn_tp rank tensor under ``--use-spmd-compile`` (``dp_attention.attn_tp_rows``).
     """
 
     spmd_safe = True
@@ -2760,17 +2759,6 @@ class Glm5NextVLDecoderTpuCompilePolicy(Qwen3VLDecoderTpuCompilePolicy):
                 False,
             )
         )
-        use_spmd_compile = bool(
-            get_exec().graph.use_spmd_compile
-            or getattr(self.model_runner.server_args, "use_spmd_compile", False)
-        )
-        if input_scattered_enabled and use_spmd_compile:
-            raise ValueError(
-                "GLM-5.3-Flash's multimodal model cannot combine "
-                "--enable-attn-tp-input-scattered with --use-spmd-compile on "
-                "TPU: scattered prefill slices rows at a per-rank constant "
-                "offset. Disable one of the two flags."
-            )
         if input_scattered_enabled and parallel.attn_tp_size != parallel.tp_size:
             raise NotImplementedError(
                 "GLM-5.3-Flash's multimodal model requires "

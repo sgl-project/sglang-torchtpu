@@ -1496,6 +1496,48 @@ def _dp_rank_slot_mask(dp_size: int, device: torch.device) -> torch.Tensor:
     return torch.arange(dp_size, device=device) == _rank_tensor("attn_dp", device)
 
 
+def _rank_rows_as_data(tensor: torch.Tensor, parts: int, rank: int) -> bool:
+    """Whether attn_tp_rows selects with the attn_tp rank tensor: under
+    --use-spmd-compile one program serves every rank, so the rank must reach it
+    as data. Elsewhere a constant slice (a view) is cheaper."""
+    if parts == 1 or tensor.shape[0] % parts:
+        return False
+    from sglang.srt.runtime_context import get_exec
+
+    if not get_exec().graph.use_spmd_compile:
+        return False
+    parallel = get_parallel()
+    # The tp-axis callers pass tp_size / tp_rank; they match the attn_tp rank
+    # tensor only when attention TP spans TP.
+    return parts == parallel.attn_tp_size and rank == parallel.attn_tp_rank
+
+
+def attn_tp_rows(tensor: torch.Tensor, parts: int, rank: int) -> torch.Tensor:
+    """``tensor.tensor_split(parts)[rank]`` for this attention-TP rank.
+
+    Under --use-spmd-compile the slice offset is the attn_tp rank tensor (a
+    runtime input), not a constant of the rank's program. The result is then a
+    copy, not a view: callers that write through the slice use attn_tp_rows_add_.
+    """
+    if not _rank_rows_as_data(tensor, parts, rank):
+        return tensor.tensor_split(parts)[rank]
+    index = _rank_tensor("attn_tp", tensor.device).reshape(1)
+    rows = tensor.unflatten(0, (parts, tensor.shape[0] // parts))
+    return rows.index_select(0, index).squeeze(0)
+
+
+def attn_tp_rows_add_(
+    tensor: torch.Tensor, parts: int, rank: int, value: torch.Tensor
+) -> None:
+    """``tensor.tensor_split(parts)[rank] += value``, rank as data like attn_tp_rows."""
+    if not _rank_rows_as_data(tensor, parts, rank):
+        tensor.tensor_split(parts)[rank].add_(value)
+        return
+    index = _rank_tensor("attn_tp", tensor.device).reshape(1)
+    rows = tensor.unflatten(0, (parts, tensor.shape[0] // parts))
+    rows.index_add_(0, index, value.unsqueeze(0).to(tensor.dtype))
+
+
 def attn_rank0_scale(ref: torch.Tensor) -> torch.Tensor:
     """0/1 scale that keeps only attention-TP rank 0's contribution.
 
