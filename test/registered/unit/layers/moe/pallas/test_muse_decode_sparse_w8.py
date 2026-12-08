@@ -7518,7 +7518,7 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
             c256_ep8 = v1_mod.default_sparse_decode_config(256, 8, 512)
             self.assertEqual(c128_ep8.tile_m, 64)
             self.assertEqual(c256_ep8.tile_m, 128)
-            self.assertEqual(c256_ep8.m_buckets, (16, 32, 64, 128))
+            self.assertEqual(c256_ep8.m_buckets, (16, 64, 128))
             self.assertTrue(c256_ep8.unroll_strips and not c256_ep8.strip_unroll_2x)
             self.assertIsNone(c256_ep8.nc1024_small_m)
             self.assertEqual(c256_ep8.lhs_fp8_mode, "")
@@ -11521,6 +11521,29 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
         import inspect
         src = inspect.getsource(v1_mod._fp4_gmm_chunked)
         self.assertIn("n_sub == 4 and m_rows == 8", src)
+
+    def test_w100_bf16_large_b_bucket_and_tile_policy(self):
+        """Verify LHS_FP8=0 large-B tile_m & m_buckets tuning preserves LHS_FP8=1 behavior."""
+        from sglang_tpu.moe.pallas.fused_rs_muse import fused_decode_sparse as v1_mod
+
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("SGLANG_TPU_")}
+        bf16_env = {
+            **clean_env,
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "0",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "1",
+        }
+        with mock.patch.dict(os.environ, bf16_env, clear=True):
+            c8_128 = v1_mod.default_sparse_decode_config(128, 8, 512)
+            c8_256 = v1_mod.default_sparse_decode_config(256, 8, 512)
+            c8_384 = v1_mod.default_sparse_decode_config(384, 8, 512)
+            c16_384 = v1_mod.default_sparse_decode_config(384, 16, 512)
+            c16_512 = v1_mod.default_sparse_decode_config(512, 16, 512)
+        self.assertEqual((c8_128.tile_m, c8_128.m_buckets), (64, (16, 64)))
+        self.assertEqual((c8_256.tile_m, c8_256.m_buckets), (128, (16, 64, 128)))
+        self.assertEqual((c8_384.tile_m, c8_384.m_buckets), (64, (16, 64)))
+        self.assertEqual((c16_384.tile_m, c16_384.m_buckets), (64, (16, 64)))
+        self.assertEqual((c16_512.tile_m, c16_512.m_buckets), (128, (16, 32, 64, 128)))
 
 
 if __name__ == "__main__":

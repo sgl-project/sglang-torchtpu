@@ -17197,13 +17197,15 @@ def test_wave73_w85_ag2_mbuckets_and_ag3_rs_fp8():
         c8_256 = fds.default_sparse_decode_config(256, 8, 512)
         assert c16_384.tile_m == 64 and c16_384.m_buckets == (16, 64)
         assert c16_256.tile_m == 64 and c16_256.m_buckets == (16, 32, 64)
-        assert c8_384.tile_m == 128 and c8_384.m_buckets == (16, 64, 128)
-        assert c8_256.tile_m == 128 and c8_256.m_buckets == (16, 32, 64, 128)
+        assert c8_384.tile_m == 64 and c8_384.m_buckets == (16, 64)
+        assert c8_256.tile_m == 128 and c8_256.m_buckets == (16, 64, 128)
         assert c16_384.rs_stat_fp8_scale == 0.0
 
     with mock.patch.dict(os.environ, {**base_env, "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "1", "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MODE": "statx"}):
         c16_stx = fds.default_sparse_decode_config(384, 16, 512)
+        c8_384_stx = fds.default_sparse_decode_config(384, 8, 512)
         assert c16_stx.tile_m == 128 and c16_stx.m_buckets == (16, 64, 128)
+        assert c8_384_stx.tile_m == 128 and c8_384_stx.m_buckets == (16, 64, 128)
 
     # 2. AG-3 scratch dtypes (Phase-2 rs_chip_send/recv only, rows_per_rank >= 16 guard).
     for rs_str, B_s, ep_s, want_fp8 in (
