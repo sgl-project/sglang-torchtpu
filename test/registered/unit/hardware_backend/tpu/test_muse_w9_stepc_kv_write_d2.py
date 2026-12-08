@@ -2606,7 +2606,7 @@ def test_wave17_step_c_ring_grp_and_priv_grp_aot_and_interpret():
         shared_group_size=64,
         has_shared_prefix=True,
     )
-    assert ok_sh_bd4 is True and (cfg_sh_bd4.priv_group_size, cfg_sh_bd4.priv_blk_pages, slot_sh_bd4) == (4, 8, 32)
+    assert ok_sh_bd4 is True and (cfg_sh_bd4.priv_group_size, cfg_sh_bd4.priv_blk_pages, slot_sh_bd4) == (2, 8, 16)
 
     cfg_sh_d2, _, slot_sh_d2, _, ok_sh_d2 = resolve_step_c_rpa_plan(
         "w8,c4096,shared64,coal,noz,pbf16,q1024,shfp8,batchfull,foldcol",
@@ -7213,8 +7213,8 @@ def test_wave32_w48_bd4_sh64_fp8_sub0_and_512b_b16_b8_shfp8_unsplit_aot():
     rm_512_fp8 = "w8,c4096,shared64,q256,shsplit,pbf16,batchfull,foldcol,noadapt,s4,shfp8"
     rm_512_bf16 = "w8,c4096,shared64,q256,shsplit,pbf16,batchfull,foldcol,noadapt,s4"
 
-    # 1. BD4 shared64 shfp8 resolves c=8192 s=3 sub=0 q=512 spg=32 across 64K/128K/256K;
-    #    explicit opt-outs (shsub2k/shsub1k/shsub4k/c16384), shfp8pv, and non-shfp8 (sub=1024) stay intact.
+    # 1. BD4 shared64 shfp8 resolves c=8192 s=3 sub=0 q=512 spg=16 priv_group=2 across 64K/128K/256K;
+    #    explicit opt-outs (shsub2k/shsub1k/shsub4k/c16384), shfp8pv, and non-shfp8 (sub=1024, spg=32) stay intact.
     for pps_bd4 in (136, 264, 520):
         c_fp8, _, spg_fp8, _, ok_fp8 = mkb.resolve_step_c_rpa_plan(
             rm_bd4_fp8, sliding_window=None, pages_per_seq=pps_bd4, phys_page_rows=128,
@@ -7224,7 +7224,7 @@ def test_wave32_w48_bd4_sh64_fp8_sub0_and_512b_b16_b8_shfp8_unsplit_aot():
         assert ok_fp8 and (
             c_fp8.loop_kind, c_fp8.num_slots, c_fp8.chunk_sz, c_fp8.sh_sub_chunk,
             c_fp8.shared_q_tile, bool(c_fp8.shared_fp8_qkpv), spg_fp8, c_fp8.priv_group_size,
-        ) == ("shared64", 3, 8192, 0, 512, True, 32, 4)
+        ) == ("shared64", 3, 8192, 0, 512, True, 16, 2)
 
     for opt_tok, want_c, want_sub in (
         ("shsub2k", 8192, 2048),
