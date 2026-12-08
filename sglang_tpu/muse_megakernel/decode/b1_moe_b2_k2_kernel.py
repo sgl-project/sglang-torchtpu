@@ -3285,6 +3285,20 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         if world_size != 16:
             raise ValueError(f"K=2 Step (c) kv_pack_bd4 requires world_size=16, got {world_size}")
         kv_pack_dense2 = False
+    if pre_exp_fp4_act_scale is not None:
+        fp4_val = float(pre_exp_fp4_act_scale)
+        if fp4_val < 0.0 or fp4_val > 6.0:
+            raise ValueError(
+                f"pre_exp_fp4_act_scale must be in [0, 6.0], got {fp4_val}"
+            )
+        if (
+            fp4_val > 0.0
+            and pre_exp_fp8_act_scale is not None
+            and float(pre_exp_fp8_act_scale) > 0.0
+        ):
+            raise ValueError(
+                "Cannot specify both pre_exp_fp8_act_scale and pre_exp_fp4_act_scale > 0"
+            )
     rows, o_in = gated_attn.shape
 
     eff_b1_core = _run_chip_b1_vmem_core if b1_core_fn is None else b1_core_fn
@@ -3296,6 +3310,9 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
     )
     b1_supports_fp8 = "pre_exp_fp8_act_scale" in b1_sig_params
     b1_supports_fp4 = "pre_exp_fp4_act_scale" in b1_sig_params
+    moe_supports_fp4 = (
+        "x_3d_fp4_scale" in inspect.signature(run_muse_sparse_experts_and_rs_from_vmem).parameters
+    )
     eff_prestart_wo = b1_supports_wo if prestart_wo is None else (bool(prestart_wo) and b1_supports_wo)
     eff_prestart_wo_a = (
         b1_supports_wo if prestart_wo_a is None else (bool(prestart_wo_a) and b1_supports_wo)
@@ -3679,6 +3696,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
                 pre_exp_fp4_act_scale is not None
                 and float(pre_exp_fp4_act_scale) > 0.0
                 and b1_supports_fp4
+                and moe_supports_fp4
                 and (st["config"].row_mode != "dense")
                 and (not pre_exp_scale_input)
                 and st["hidden"] == 8192
@@ -4136,7 +4154,9 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
             step_b3_hoist_w_gate=eff_b3_hoist_w_gate,
             split_b2_rpad_a=split_b2_rpad_a,
             split_b2_rpad_b=split_b2_rpad_b,
-            pre_exp_fp8_act_scale=st["pre_exp_fp8_act_scale"],
+            pre_exp_fp8_act_scale=(
+                None if eff_pre_exp_fp4_scale is not None else st["pre_exp_fp8_act_scale"]
+            ),
             pre_exp_fp4_act_scale=eff_pre_exp_fp4_scale,
             next_in_fp8_act_scale=st["next_in_fp8_act_scale"],
             outer_b2_nobar=outer_b2_nobar,

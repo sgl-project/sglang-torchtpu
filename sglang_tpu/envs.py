@@ -1676,6 +1676,9 @@ class TpuEnvs:
     SGLANG_TPU_MUSE_DECODE_STEP_C_KN = EnvBool(False)
     # Opt-in FP8 all-to-all quantization inside TP2_WO Bridge 1b (requires r_pair % 32 == 0).
     SGLANG_TPU_MUSE_DECODE_TP2_WO_FP8_A2A = EnvBool(False)
+    # Wave-AM-Dec opt-in packed INT4 (FP4 e2m1) Stage-5 ag_exp in 3-scope Step (c) (0.0 = off,
+    # keeping default pre_exp_fp8_act_scale / BF16 behavior; mutually exclusive with FP8).
+    SGLANG_TPU_MUSE_DECODE_PRE_EXP_FP4_SCALE = EnvFloat(0.0)
     # Opt-in layer-major 6D KV bundle (layer_num, num_blocks, ...) with zero-copy per-layer views.
     SGLANG_TPU_USE_LAYER_MAJOR_KV = EnvBool(False)
     # Wave-8 fuse decode QKV RMSNorm + RoPE + KV FP8 quant epilogue directly into Bridge 2b & L0.

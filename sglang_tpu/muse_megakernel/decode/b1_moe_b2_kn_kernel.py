@@ -2359,6 +2359,20 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
 
     if world_size not in SUPPORTED_WORLD_SIZES:
         raise ValueError(f"K=N superkernel requires world_size in {SUPPORTED_WORLD_SIZES}, got {world_size}")
+    if pre_exp_fp4_act_scale is not None:
+        fp4_val = float(pre_exp_fp4_act_scale)
+        if fp4_val < 0.0 or fp4_val > 6.0:
+            raise ValueError(
+                f"pre_exp_fp4_act_scale must be in [0, 6.0], got {fp4_val}"
+            )
+        if (
+            fp4_val > 0.0
+            and pre_exp_fp8_act_scale is not None
+            and float(pre_exp_fp8_act_scale) > 0.0
+        ):
+            raise ValueError(
+                "Cannot specify both pre_exp_fp8_act_scale and pre_exp_fp4_act_scale > 0"
+            )
     k_layers = int(wo_stack.shape[0])
     rows, o_in = gated_attn.shape
     raw_pre_cols = int(w_pre_stack.shape[2])
