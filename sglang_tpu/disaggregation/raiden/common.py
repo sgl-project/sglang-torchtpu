@@ -28,6 +28,7 @@ from sglang_tpu.disaggregation.raiden.pool_spans import (
 from sglang_tpu.disaggregation.raiden.serde import (
     BLOCK_MAJOR_KV_LAYOUT,
     PER_LAYER_KV_LAYOUT,
+    SPARSECORE_MLA_KV_LAYOUT,
 )
 from sglang_tpu.dsv4.dsv4_memory_pool import (
     _TPU_STATE_SLOT_STRIDE_PAGES,
@@ -161,6 +162,8 @@ def kv_layout_of(tensors: Sequence[torch.Tensor]) -> str:
     """The P/D layout tag of the registered full-attention KV tensors."""
     if any(len(tensor.shape) == _BLOCK_MAJOR_KV_RANK for tensor in tensors):
         return BLOCK_MAJOR_KV_LAYOUT
+    if any(getattr(tensor, "dtype", None) is torch.uint32 for tensor in tensors):
+        return SPARSECORE_MLA_KV_LAYOUT
     return PER_LAYER_KV_LAYOUT
 
 

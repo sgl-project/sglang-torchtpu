@@ -252,6 +252,154 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
             atol=2e-2,
         )
 
+    def test_sparsecore_paired_vperm_physical_matches_across_chunks(self):
+        """Four chunks (128, 128, 128, 64 tokens) of paired SparseCore gathers
+        (rows_per_dma=64, compact RoPE, vperm NoPE unpack, split-Q narrow output,
+        and physical top-k slots) match TensorCore logical attention."""
+        if jax.devices()[0].platform != "tpu":
+            self.skipTest("SparseCore cache-layout attention requires a TPU")
+        problem = _build_problem(
+            np.random.default_rng(20261117),
+            k_scale=1.0,
+            query_tokens=448,
+            topk=256,
+        )
+        problem["cu_q_lens"] = jnp.array([0, 448], jnp.int32)
+        kwargs = {
+            "sm_scale": 0.125,
+            "gather_and_attention_chunk_size": 128,
+            "attention_kernel_batch_size": 16,
+        }
+
+        tensorcore_out = sparse_mla.sparse_ragged_paged_attention(
+            problem["q"],
+            problem["tensorcore_nope"],
+            problem["tensorcore_rope"],
+            problem["topk"],
+            problem["page_table"],
+            problem["cu_q_lens"],
+            problem["distribution"],
+            **kwargs,
+        )
+        _, phys_topk = sparse_mla.prepare_gather_indices(
+            problem["topk"],
+            problem["page_table"],
+            problem["cu_q_lens"],
+            page_size=problem["sparsecore_nope"].shape[1],
+            total_num_pages=problem["sparsecore_nope"].shape[0],
+        )
+        phys_topk = jnp.where(problem["topk"] == -1, -1, phys_topk)
+        q_nope = problem["q"][..., :512]
+        q_rope = problem["q"][..., 512:]
+        raw_rope = np.asarray(problem["tensorcore_rope"]).reshape(
+            problem["tensorcore_rope"].shape[0], -1, 128
+        )[:, :, :ROPE_DIM]
+        compact_sc_rope = jnp.asarray(native_sc_cache_layout.pack_rope_packed(raw_rope))
+        sparsecore_out = sparse_mla.sparse_ragged_paged_attention(
+            q_nope,
+            problem["sparsecore_nope"],
+            compact_sc_rope,
+            phys_topk,
+            None,
+            problem["cu_q_lens"],
+            problem["distribution"],
+            cache_layout=sparse_mla.SPARSECORE_CACHE_LAYOUT,
+            # 64 x 256 rows of the last chunk split into 4 paired (128-row) owner batches.
+            sparsecore_atoms_per_batch=8,
+            compact_rope_output=True,
+            sparsecore_rows_per_dma=64,
+            sparsecore_pair_atoms=True,
+            nope_unpack="vperm",
+            narrow_output=True,
+            q_rope=q_rope,
+            **kwargs,
+        )
+        tensorcore_out, sparsecore_out = jax.block_until_ready(
+            (tensorcore_out, sparsecore_out)
+        )
+
+        np.testing.assert_allclose(
+            np.asarray(sparsecore_out, dtype=np.float32),
+            np.asarray(tensorcore_out[..., :512], dtype=np.float32),
+            rtol=2e-2,
+            atol=2e-2,
+        )
+
+        # Partial bucket (421 of 448 live): real rows match and padded tail is zeroed.
+        partial_cu_q = jnp.array([0, 421], jnp.int32)
+        partial_out = jax.block_until_ready(
+            sparse_mla.sparse_ragged_paged_attention(
+                q_nope,
+                problem["sparsecore_nope"],
+                compact_sc_rope,
+                phys_topk,
+                None,
+                partial_cu_q,
+                problem["distribution"],
+                cache_layout=sparse_mla.SPARSECORE_CACHE_LAYOUT,
+                sparsecore_atoms_per_batch=8,
+                compact_rope_output=True,
+                sparsecore_rows_per_dma=64,
+                sparsecore_pair_atoms=True,
+                nope_unpack="vperm",
+                narrow_output=True,
+                q_rope=q_rope,
+                **kwargs,
+            )
+        )
+        np.testing.assert_allclose(
+            np.asarray(partial_out[:421], dtype=np.float32),
+            np.asarray(tensorcore_out[:421, :, :512], dtype=np.float32),
+            rtol=2e-2,
+            atol=2e-2,
+        )
+        np.testing.assert_array_equal(
+            np.asarray(partial_out[421:], dtype=np.float32), 0.0
+        )
+
+        # Sub-8 query heads (H = 4, e.g. GLM-5.2 TP16 without DP attention):
+        # split-Q head padding + narrow lazy tail zeroing preserves real heads.
+        h4_tc, h4_sc = jax.block_until_ready(
+            (
+                sparse_mla.sparse_ragged_paged_attention(
+                    problem["q"][:, :4, :],
+                    problem["tensorcore_nope"],
+                    problem["tensorcore_rope"],
+                    problem["topk"],
+                    problem["page_table"],
+                    partial_cu_q,
+                    problem["distribution"],
+                    **kwargs,
+                ),
+                sparse_mla.sparse_ragged_paged_attention(
+                    q_nope[:, :4, :],
+                    problem["sparsecore_nope"],
+                    compact_sc_rope,
+                    phys_topk,
+                    None,
+                    partial_cu_q,
+                    problem["distribution"],
+                    cache_layout=sparse_mla.SPARSECORE_CACHE_LAYOUT,
+                    sparsecore_atoms_per_batch=8,
+                    compact_rope_output=True,
+                    sparsecore_rows_per_dma=64,
+                    sparsecore_pair_atoms=True,
+                    nope_unpack="vperm",
+                    narrow_output=True,
+                    q_rope=q_rope[:, :4, :],
+                    **kwargs,
+                ),
+            )
+        )
+        self.assertEqual(h4_sc.shape, (448, 4, 512))
+        np.testing.assert_allclose(
+            np.asarray(h4_sc[:421], dtype=np.float32),
+            np.asarray(h4_tc[:421, :, :512], dtype=np.float32),
+            rtol=2e-2,
+            atol=2e-2,
+        )
+        np.testing.assert_array_equal(np.asarray(h4_sc[421:], dtype=np.float32), 0.0)
+
     @parameterized.product(real_tokens=(1, 5, 16), return_lse=(False, True))
     def test_decode_bucket_real_rows_match_reference(self, real_tokens, return_lse):
         """The decode bucket (T=16, topk=2048) with only `real_tokens` live.

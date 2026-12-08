@@ -5,6 +5,7 @@ base tensors (no uint8 view), the per-tensor quantizer, and the backend's
 fp8 branch handing quantized latents plus one shared scale to the kernel op.
 """
 
+import contextlib
 import functools
 import unittest
 from types import SimpleNamespace
@@ -23,7 +24,9 @@ from sglang_tpu.attention_pallas_mla_sparse import (
 from sglang_tpu.attention_pallas_rpa_base import (
     _quantize_kv_to_fp8,
 )
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.kv_pool import (
+    TpuDcpSplitMLATokenToKVPool,
     TpuFusedMLATokenToKVPool,
     TpuSplitMLATokenToKVPool,
     _zeros_kv_buffer,
@@ -130,12 +133,103 @@ class TestZerosKvBuffer(CustomTestCase):
                     self.assertEqual(
                         pool.get_kv_size_bytes(),
                         TpuSplitMLATokenToKVPool.bytes_per_token(
-                            qk_rope_head_dim=qk_rope_head_dim, **kwargs
+                            qk_rope_head_dim=qk_rope_head_dim,
+                            page_size=pool.page_size,
+                            **kwargs,
                         )
                         * pool.num_pages
                         * pool.page_size
                         + placeholder_bytes,
                     )
+
+    def _split_pool(self, page_size=64, index_kpool=1):
+        return TpuSplitMLATokenToKVPool(
+            size=128,
+            page_size=page_size,
+            dtype=FP8,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            layer_num=2,
+            device="cpu",
+            enable_memory_saver=False,
+            index_head_dim=128,
+            index_key_layers=[True, True],
+            index_kpool=index_kpool,
+        )
+
+    def test_split_pool_sparsecore_layout_matches_the_kernel_specs(self):
+        from sglang_tpu.disaggregation.raiden.common import (
+            get_raiden_kv_caches,
+            kv_layout_of,
+        )
+        from sglang_tpu.disaggregation.raiden.serde import SPARSECORE_MLA_KV_LAYOUT
+        from sglang_tpu.mla_sparse_kv_spec import KVCacheLayout, split_mla_kv_specs
+
+        with tpu_envs.SGLANG_TPU_DSA_SPARSECORE_KV_CACHE.override(True):
+            pool = self._split_pool()
+            per_token = TpuSplitMLATokenToKVPool.bytes_per_token(
+                index_head_dim=128,
+                index_key_layers=[True, True],
+                index_kpool=1,
+                page_size=pool.page_size,
+            )
+        specs = split_mla_kv_specs(
+            pool.num_pages, pool.page_size, KVCacheLayout.SPARSECORE
+        )
+        for layer_id in range(2):
+            bufs = (pool.get_nope_cache(layer_id), pool.get_rope_cache(layer_id))
+            for buf, spec in zip(bufs, specs):
+                self.assertEqual(tuple(buf.shape), tuple(spec.shape))
+                self.assertEqual(buf.dtype, torch.uint32)
+                self.assertIsNone(buf._base)
+        self.assertEqual(
+            pool.get_kv_size_bytes(), per_token * pool.num_pages * pool.page_size
+        )
+        self.assertEqual(
+            kv_layout_of(get_raiden_kv_caches(pool).full), SPARSECORE_MLA_KV_LAYOUT
+        )
+
+    def test_split_pool_keeps_the_tensorcore_layout_outside_page_64_plain_dsa(self):
+        from sglang_tpu.disaggregation.raiden.common import (
+            get_raiden_kv_caches,
+            kv_layout_of,
+        )
+        from sglang_tpu.disaggregation.raiden.serde import PER_LAYER_KV_LAYOUT
+
+        cases = (
+            ("page 32", {"page_size": 32}, {}),
+            ("pooled indexer", {"index_kpool": 4}, {}),
+            (
+                "attention token split",
+                {},
+                {"SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT": True},
+            ),
+            ("env off", {}, {"SGLANG_TPU_DSA_SPARSECORE_KV_CACHE": False}),
+        )
+        for name, pool_kwargs, env in cases:
+            with self.subTest(name), contextlib.ExitStack() as stack:
+                for key, value in env.items():
+                    stack.enter_context(getattr(tpu_envs, key).override(value))
+                pool = self._split_pool(**pool_kwargs)
+                self.assertEqual(pool.get_nope_cache(0).dtype, torch.uint8)
+                self.assertEqual(
+                    kv_layout_of(get_raiden_kv_caches(pool).full), PER_LAYER_KV_LAYOUT
+                )
+                self.assertEqual(
+                    pool.get_kv_size_bytes(),
+                    TpuSplitMLATokenToKVPool.bytes_per_token(
+                        index_head_dim=128,
+                        index_key_layers=[True, True],
+                        index_kpool=pool._index_kpool,
+                        page_size=pool.page_size,
+                    )
+                    * pool.num_pages
+                    * pool.page_size,
+                )
+        # DCP > 1 also stays on the TensorCore layout (mla_sparse_dcp).
+        self.assertFalse(
+            TpuDcpSplitMLATokenToKVPool.sparsecore_kv_layout(64, 1, index_dcp=2)
+        )
 
 
 class TestQuantizeKvToFp8(CustomTestCase):
