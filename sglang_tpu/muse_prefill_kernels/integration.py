@@ -1143,6 +1143,7 @@ def _handles_a3_rows(kernels_obj, num_tokens: int, rows_per_rank: int) -> bool:
         ep_size,
         expert_tp=False,
         has_topk_prune=has_topk_prune,
+        allow_micro_chunk=True,
     ):
         return False
     from sglang_tpu.muse_prefill_kernels.causal_chunk_stream import (

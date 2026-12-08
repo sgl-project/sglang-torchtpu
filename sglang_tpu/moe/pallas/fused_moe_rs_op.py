@@ -270,6 +270,20 @@ def fused_moe_rs_call(
     )
 
 
+def fused_moe_rs_ep_max_tokens(
+    topk: int, world_size: int, *, muse_nvfp4: bool = False
+) -> int:
+    """Largest token count one non-expert-TP fused-RS call can route safely."""
+    max_routed = 524288 if muse_nvfp4 else (_FUSED_RS_MAX_SAFE_ROUTED_ROWS - 1)
+    routed_row_token_alignment = _FUSED_RS_ROUTED_ROW_ALIGNMENT // math.gcd(
+        _FUSED_RS_ROUTED_ROW_ALIGNMENT, topk
+    )
+    token_alignment = math.lcm(max(1, world_size), routed_row_token_alignment)
+    raw_max = max_routed // max(1, topk)
+    aligned = (raw_max // token_alignment) * token_alignment
+    return max(token_alignment, aligned)
+
+
 def fused_moe_rs_gather(
     *,
     hidden_states: torch.Tensor,
@@ -331,6 +345,93 @@ def fused_moe_rs_gather(
             "TPU fused-RS sharded output requires input rows divisible by "
             f"TP={world_size}, got {hidden_states.shape[0]}"
         )
+    if not expert_tp:
+        from sglang_tpu.envs import envs
+
+        fp4_dtype = getattr(torch, "float4_e2m1fn_x2", None)
+        is_muse_nvfp4 = (
+            bool(envs.SGLANG_TPU_MUSE_KERNEL_ENABLED.get())
+            and not fp4_w4a16
+            and (
+                (fp4_dtype is not None and w1.dtype == fp4_dtype)
+                or w1.dtype == torch.uint8
+            )
+        )
+        max_ep_tokens = fused_moe_rs_ep_max_tokens(
+            topk, world_size, muse_nvfp4=is_muse_nvfp4
+        )
+        padded_check = fused_moe_rs_padded_tokens(
+            hidden_states.shape[0], topk, world_size
+        )
+        if hidden_states.shape[0] > max_ep_tokens or (
+            padded_check * topk > (524288 if is_muse_nvfp4 else 262143)
+        ):
+            if keep_token_shard:
+                logical_rows = hidden_states.shape[0] // world_size
+                rows_per_part = max(1, max_ep_tokens // world_size)
+                if logical_rows > rows_per_part:
+                    hs_p = hidden_states.reshape(
+                        world_size, logical_rows, *hidden_states.shape[1:]
+                    )
+                    tw_p = topk_weights.reshape(
+                        world_size, logical_rows, *topk_weights.shape[1:]
+                    )
+                    id_p = topk_ids.reshape(
+                        world_size, logical_rows, *topk_ids.shape[1:]
+                    )
+                    chunks_out = []
+                    for start in range(0, logical_rows, rows_per_part):
+                        end = min(start + rows_per_part, logical_rows)
+                        chunks_out.append(
+                            fused_moe_rs_gather(
+                                hidden_states=hs_p[:, start:end].flatten(0, 1),
+                                w1=w1,
+                                w2=w2,
+                                w1_scale=w1_scale,
+                                w2_scale=w2_scale,
+                                topk_weights=tw_p[:, start:end].flatten(0, 1),
+                                topk_ids=id_p[:, start:end].flatten(0, 1),
+                                post_expert_norm_weight=post_expert_norm_weight,
+                                group_offset=group_offset,
+                                topk=topk,
+                                activation=activation,
+                                has_post_expert_norm=has_post_expert_norm,
+                                fp8_direct_write=fp8_direct_write,
+                                world_size=world_size,
+                                keep_token_shard=True,
+                                expert_tp=False,
+                                oneshot_rank=oneshot_rank,
+                                fp4_w4a16=fp4_w4a16,
+                            )
+                        )
+                    return torch.cat(chunks_out, dim=0)
+            else:
+                return torch.cat(
+                    [
+                        fused_moe_rs_gather(
+                            hidden_states=hidden_states[start : start + max_ep_tokens],
+                            w1=w1,
+                            w2=w2,
+                            w1_scale=w1_scale,
+                            w2_scale=w2_scale,
+                            topk_weights=topk_weights[start : start + max_ep_tokens],
+                            topk_ids=topk_ids[start : start + max_ep_tokens],
+                            post_expert_norm_weight=post_expert_norm_weight,
+                            group_offset=group_offset,
+                            topk=topk,
+                            activation=activation,
+                            has_post_expert_norm=has_post_expert_norm,
+                            fp8_direct_write=fp8_direct_write,
+                            world_size=world_size,
+                            keep_token_shard=False,
+                            expert_tp=False,
+                            oneshot_rank=oneshot_rank,
+                            fp4_w4a16=fp4_w4a16,
+                        )[: min(max_ep_tokens, hidden_states.shape[0] - start)]
+                        for start in range(0, hidden_states.shape[0], max_ep_tokens)
+                    ],
+                    dim=0,
+                )
 
     input_tokens = hidden_states.shape[0]
     padded_tokens = fused_moe_rs_padded_tokens(input_tokens, topk, world_size)
