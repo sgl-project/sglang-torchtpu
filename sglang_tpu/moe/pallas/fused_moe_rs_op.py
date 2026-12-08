@@ -111,10 +111,8 @@ def prepare_fused_moe_rs(layer: torch.nn.Module) -> None:
 
 @functools.cache
 def _get_mesh():
-    from torch_tpu._internal.pallas import get_pallas_mesh
-
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
-    return get_pallas_mesh(("data", "model"), (1, world_size))
+    return torch.tpu.pallas.get_pallas_mesh(("data", "model"), (1, world_size))
 
 
 def _build_fused_moe_rs_op():

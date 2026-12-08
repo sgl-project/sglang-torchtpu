@@ -321,9 +321,10 @@ def _default_pallas_mesh_to_engine(tp_group, tp_size: int) -> None:
     device group.
     Remove when: those kernels pass their TP group.
     """
-    from torch_tpu._internal import pallas
+    import torch
+    import torch_tpu  # noqa: F401
 
-    original = pallas.get_pallas_mesh
+    original = torch.tpu.pallas.get_pallas_mesh
 
     @functools.wraps(original)
     def get_pallas_mesh(axis_names, mesh_shape=None, process_group=None):
@@ -333,4 +334,4 @@ def _default_pallas_mesh_to_engine(tp_group, tp_size: int) -> None:
             process_group = tp_group
         return original(axis_names, mesh_shape, process_group)
 
-    pallas.get_pallas_mesh = get_pallas_mesh
+    torch.tpu.pallas.get_pallas_mesh = get_pallas_mesh

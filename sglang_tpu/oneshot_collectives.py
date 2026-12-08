@@ -17,9 +17,7 @@ _OPS_LOCK = Lock()
 
 @functools.cache
 def _get_mesh(world_size: int):
-    from torch_tpu._internal.pallas import get_pallas_mesh
-
-    return get_pallas_mesh(("model",), (world_size,))
+    return torch.tpu.pallas.get_pallas_mesh(("model",), (world_size,))
 
 
 def _build_all_gather_op(world_size: int) -> Callable:

@@ -753,9 +753,9 @@ def build_stack_op(
     from sglang_tpu.pallas_jax_op import cpu_export_jax_op
 
     if mesh is None:
-        from torch_tpu._internal.pallas import get_pallas_mesh
+        import torch
 
-        mesh = get_pallas_mesh((AXIS,), (devices,))
+        mesh = torch.tpu.pallas.get_pallas_mesh((AXIS,), (devices,))
     in_specs, out_specs = vouched_partition_specs() if vouched else partition_specs()
     return cpu_export_jax_op(
         op_name(

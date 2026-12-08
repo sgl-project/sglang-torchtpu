@@ -48,7 +48,7 @@ class TestPallasExportEnvironment(CustomTestCase):
             patch.object(
                 torch.distributed, "all_gather_object", side_effect=gather_verdicts
             ),
-            patch("torch_tpu._internal.pallas.get_pallas_mesh", return_value=mesh),
+            patch.object(torch.tpu.pallas, "get_pallas_mesh", return_value=mesh),
             patch("torch_tpu._internal.pallas.jax_op") as register,
         ):
             pp_wave.build_pp_wave(
@@ -97,7 +97,7 @@ class TestPallasExportEnvironment(CustomTestCase):
             patch.object(
                 torch.distributed, "all_gather_object", side_effect=gather_verdicts
             ),
-            patch("torch_tpu._internal.pallas.get_pallas_mesh", return_value=mesh),
+            patch.object(torch.tpu.pallas, "get_pallas_mesh", return_value=mesh),
             patch("torch_tpu._internal.pallas.jax_op") as register,
         ):
             wave = pp_wave.build_pp_wave(
@@ -123,6 +123,9 @@ class TestPallasExportEnvironment(CustomTestCase):
 
     @unittest.skipUnless(importlib.util.find_spec("torch_tpu"), "requires TorchTPU")
     def test_mesh_builders_use_native_mesh_unchanged(self):
+        import torch
+        import torch_tpu  # noqa: F401
+
         from sglang_tpu import distributed_topk_pallas
         from sglang_tpu.moe.pallas import fused_moe_rs_op
 
@@ -135,14 +138,7 @@ class TestPallasExportEnvironment(CustomTestCase):
             with (
                 self.subTest(axes=axes),
                 patch.dict(os.environ, {"WORLD_SIZE": "8"}),
-                patch.dict(
-                    sys.modules,
-                    {
-                        "torch_tpu._internal.pallas": SimpleNamespace(
-                            get_pallas_mesh=get_mesh
-                        )
-                    },
-                ),
+                patch.object(torch.tpu.pallas, "get_pallas_mesh", get_mesh),
             ):
                 builder.cache_clear()
                 try:
