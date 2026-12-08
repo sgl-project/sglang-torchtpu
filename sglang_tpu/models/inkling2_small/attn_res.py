@@ -11,13 +11,12 @@ weighted sum) and materializes the fp32 mixture.
 
 import functools
 from threading import Lock
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
-import jax
-import jax.numpy as jnp
 import torch
-from jax.experimental import pallas as pl
-from jax.experimental.pallas import tpu as pltpu
+
+if TYPE_CHECKING:
+    import jax
 
 # Residual blocks + partial + the attention output of a block-boundary layer.
 MAX_SOURCES = 10
@@ -36,6 +35,9 @@ def _kernel(
     eps_res: float,
     eps_norm: float,
 ):
+    import jax
+    import jax.numpy as jnp
+
     src_refs = refs[:n]
     pos = n
     add_ref = refs[pos] if has_addend else None
@@ -81,19 +83,24 @@ def _kernel(
 
 def attn_res_norm_jax(
     sources: list,
-    addend: Optional[jax.Array],
-    queries: jax.Array,
-    norm_weights: jax.Array,
+    addend: "Optional[jax.Array]",
+    queries: "jax.Array",
+    norm_weights: "jax.Array",
     *,
     normalize: bool,
     eps_res: float,
     eps_norm: float,
-) -> jax.Array:
+) -> "jax.Array":
     """[Q, T, H] bf16: RMSNorm_q(sum_i softmax_i(<s_i, q> * r_i) * (r_i *) s_i) per query row q.
 
     sources are bf16 [T, H]; addend (bf16 [T, H]) is added to the last source in fp32;
     queries are fp32 [Q, H] already scaled by H ** -0.5; norm_weights fp32 [Q, H].
     """
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
     tokens, hidden = sources[0].shape
     nq = queries.shape[0]
     n = len(sources)
@@ -132,6 +139,8 @@ def register_inkling2_attn_res_op():
     with _OP_LOCK:
         if _OP is not None:
             return _OP
+        import jax
+
         # Lazy: the kernel itself must import without torch_tpu (raw-JAX unit test).
         from sglang_tpu.pallas_jax_op import cpu_export_jax_op
 

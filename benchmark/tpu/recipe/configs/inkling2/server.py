@@ -1,8 +1,9 @@
 """Inkling-2-Small on one tpu7x host (4 chips, 8 TensorCores), tp8 / ep8.
 
 Text serving: NVFP4 routed experts on the fused reduce-scatter kernel, MXFP8
-layers as channelwise FP8, Pallas ragged paged attention with an FP8 KV cache,
-Pallas short convolutions, the full 1M-token window. Prefix cache off.
+experts loaded as 128x128 block FP8 (requantized to channelwise by the default
+--tpu-fp8-runtime), Pallas ragged paged attention with an FP8 KV cache, Pallas
+short convolutions, the full 1M-token window. Prefix cache off.
 
 Sample usage (from the repo root):
 
