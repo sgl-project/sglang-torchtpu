@@ -1142,7 +1142,7 @@ def _fp4_gmm_chunked(
         eff_sb = scale_block if k512_chain else _KC
         n_sb = k_dim // eff_sb
         n_real_sb = k_dim // scale_block
-        sub_nc = min(nc, 512) if (nc_split512 and m_rows > 8) else nc
+        sub_nc = min(nc, 512) if (nc_split512 and m_rows >= 8) else nc
         n_sub = nc // sub_nc
         can_hoist_s = (
             hoist_scales
@@ -1155,11 +1155,11 @@ def _fp4_gmm_chunked(
         b_off_s = k_offset // _KC
         if (
             hoist_x_m16
-            and n_sub == 2
+            and (n_sub == 2 or (n_sub == 4 and m_rows == 8))
             and sub_nc == 512
             and m_rows in (8, 16)
         ):
-            # Share each [8/16, 256] x (and W4A8 scale) load across both 512-col halves.
+            # Share each [8/16, 256] x (and W4A8 scale) load across 512-col sub-tiles (n_sub=4 only at m_rows=8).
             s_halves = [
                 (
                     (
@@ -1171,17 +1171,17 @@ def _fp4_gmm_chunked(
                     if can_hoist_s
                     else None
                 )
-                for si in range(2)
+                for si in range(n_sub)
             ]
             accs_h = [
                 init_acc[:, si * sub_nc : (si + 1) * sub_nc]
                 if init_acc is not None
                 else None
-                for si in range(2)
+                for si in range(n_sub)
             ]
             for sb_id in range(n_sb):
                 c_base = sb_id * eff_sb
-                blk_h: list[jax.Array | None] = [None, None]
+                blk_h: list[jax.Array | None] = [None] * n_sub
                 for ci in range(chunks_per_sb):
                     c0 = c_base + ci * _KC
                     x = x_2d_ref[pl.ds(0, x_read_m_s), pl.ds(k_offset + c0, _KC)]
@@ -1197,7 +1197,7 @@ def _fp4_gmm_chunked(
                     )
                     if x_sc is not None and m_rows == 8:
                         x_sc = x_sc[:8, :]
-                    for si in range(2):
+                    for si in range(n_sub):
                         col_i = n0 + si * sub_nc
                         wi = pltpu.bitcast(
                             w_ref[
@@ -1211,7 +1211,7 @@ def _fp4_gmm_chunked(
                             pi = pi * x_sc[:, 0:1]
                         blk_h[si] = pi if blk_h[si] is None else blk_h[si] + pi
                 real_sb = c_base // scale_block
-                for si in range(2):
+                for si in range(n_sub):
                     col_i = n0 + si * sub_nc
                     if s_halves[si] is not None:
                         svi = (

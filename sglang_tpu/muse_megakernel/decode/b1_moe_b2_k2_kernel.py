@@ -50,6 +50,7 @@ from sglang_tpu.moe.pallas.fused_rs_muse.fused_decode_routing import (
 )
 from sglang_tpu.moe.pallas.fused_rs_muse.fused_decode_sparse import (
     SparseDecodeConfig,
+    default_sparse_decode_config,
     plan_and_prime_muse_sparse_from_vmem,
     run_muse_sparse_experts_and_rs_from_vmem,
     zero_and_pack_muse_sparse_from_vmem,
@@ -3367,6 +3368,31 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         replica_meta_b=replica_meta_b,
     )
     eff_has_rope_b = bool(has_rope_b and not final_norm_only_b)
+    eff_cfg = config
+    if eff_cfg is None and rows <= 128:
+        # Keep 2-scope K=2 (e.g. L60+L61 w20_k2 at B<=128) rolled with nc=1024 small-M even when
+        # E2E passes DECODE_UNROLL_STRIPS=1 (-1,136.5 KB IMEM, -4.4..-19.9 us across 1K/8K/256K).
+        scale_block_k2 = _H // int(s1_a.shape[1])
+        base_cfg = default_sparse_decode_config(rows, world_size, scale_block_k2)
+        safe_wm = (
+            base_cfg.weight_mode
+            if base_cfg.weight_mode in ("stream3", "half_n")
+            else ("stream3" if rows <= 64 else "half_n")
+        )
+        k2_kw = {}
+        if hasattr(base_cfg, "nc1024_small_m"):
+            k2_kw["nc1024_small_m"] = True
+        if hasattr(base_cfg, "unroll_strips"):
+            k2_kw["unroll_strips"] = False
+        if hasattr(base_cfg, "strip_unroll_2x"):
+            k2_kw["strip_unroll_2x"] = False
+        eff_cfg = dataclasses.replace(
+            base_cfg,
+            weight_mode=safe_wm,
+            pair_rs=True,
+            bridge_ag=(world_size == 16) or base_cfg.bridge_ag,
+            **k2_kw,
+        )
     v_slices_a = {nm: v_a_2d[0, off : off + w] for nm, off, w in layout}
     st = _prepare_chip_b1_moe_b2_setup(
         rank,
@@ -3407,7 +3433,7 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
         free_params_a,
         world_size=world_size,
         fuse_qkv_epi=True,
-        config=config,
+        config=eff_cfg,
         interpret=interpret,
         has_rpad=True,
         pre_exp_fp8_act_scale=pre_exp_fp8_act_scale,
