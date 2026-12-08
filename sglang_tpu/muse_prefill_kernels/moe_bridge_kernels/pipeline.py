@@ -3381,7 +3381,6 @@ def fused_moe_full_bridge_and_ffn(
             and (_mc_c_tok * 2 == t_local)
             and (t_local >= 8192)
             and not _has_topk_prune
-            and not causal_chunk_stream
             and not ep_tp2_mode
             and not _b2_direct_fp8_1pass
             and _use_static_fp8_lhs
@@ -5054,6 +5053,20 @@ def fused_moe_full_bridge_and_ffn(
                         _h_tile_m = _query_kernel_tile_m(
                             _eff_n_loc_p, size_m_override=_size_m_mc
                         )
+                        if vt_arg is not None and causal_chunk_stream:
+                            from sglang_tpu.muse_prefill_kernels.causal_chunk_stream import (
+                                chunk_major_global_token_ids_jax,
+                                resolve_causal_chunks,
+                            )
+
+                            _ccs_chunks_w83 = resolve_causal_chunks(
+                                t_local, causal_chunk_spec
+                            )
+                            _ccs_tok_ids_2d = chunk_major_global_token_ids_jax(
+                                ep_size, _ccs_chunks_w83
+                            )
+                        else:
+                            _ccs_tok_ids_2d = None
 
                         def _prep_overlap_half(ag_hk, u8_lk, u8_gk, tw_lk, h_idx):
                             hs_k = ag_hk.reshape(ep_size * _mc_c_tok, k_grp, 128)
@@ -5061,16 +5074,25 @@ def fused_moe_full_bridge_and_ffn(
                             raw_gk = u8_gk.astype(jnp.int32)
                             if vt_arg is not None:
                                 _vt = vt_arg.reshape(-1)[0].astype(jnp.int32)
-                                _g_tok_ids = (
-                                    jnp.arange(ep_size, dtype=jnp.int32)[:, None] * t_local
-                                    + h_idx * _mc_c_tok
-                                    + jnp.arange(_mc_c_tok, dtype=jnp.int32)[None, :]
-                                ).reshape(-1, 1)
-                                _l_tok_ids = (
-                                    my_id * t_local
-                                    + h_idx * _mc_c_tok
-                                    + jnp.arange(_mc_c_tok, dtype=jnp.int32)
-                                )[:, None]
+                                if _ccs_tok_ids_2d is not None:
+                                    _h_ids_2d = _ccs_tok_ids_2d[
+                                        :, h_idx * _mc_c_tok : (h_idx + 1) * _mc_c_tok
+                                    ]
+                                    _g_tok_ids = _h_ids_2d.reshape(-1, 1)
+                                    _l_tok_ids = jax.lax.dynamic_slice_in_dim(
+                                        _h_ids_2d, my_id, 1, axis=0
+                                    ).reshape(_mc_c_tok, 1)
+                                else:
+                                    _g_tok_ids = (
+                                        jnp.arange(ep_size, dtype=jnp.int32)[:, None] * t_local
+                                        + h_idx * _mc_c_tok
+                                        + jnp.arange(_mc_c_tok, dtype=jnp.int32)[None, :]
+                                    ).reshape(-1, 1)
+                                    _l_tok_ids = (
+                                        my_id * t_local
+                                        + h_idx * _mc_c_tok
+                                        + jnp.arange(_mc_c_tok, dtype=jnp.int32)
+                                    )[:, None]
                                 g_act_k = _g_tok_ids < _vt
                                 l_act_k = _l_tok_ids < _vt
                             else:

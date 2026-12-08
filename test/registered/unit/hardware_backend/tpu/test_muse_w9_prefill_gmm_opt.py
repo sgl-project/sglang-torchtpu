@@ -12814,32 +12814,35 @@ def test_w82_c128k_2x64k_ag_overlap_and_half_d_contract() -> None:
                 sd((1,), jnp.int32, sharding=sh_r),
             ]
 
-        def _trace_fn(*xs):
-            return jax.shard_map(
-                lambda *a: pipeline.fused_moe_full_bridge_and_ffn(
-                    *a[:22],
+        def _trace_fn_cfg(ccs: bool, ccs_spec: str):
+            def _inner(*xs):
+                return jax.shard_map(
+                    lambda *a: pipeline.fused_moe_full_bridge_and_ffn(
+                        *a[:22],
+                        mesh=mesh16,
+                        router_mode="bf16_hilo_pre",
+                        b2_layout="nstream",
+                        b2_two_half=True,
+                        b2_deq0_first=True,
+                        hoist_routing=True,
+                        d_layout="4slab",
+                        d_tok_tile=128,
+                        d_fp8_unpool=True,
+                        in_shard_map=True,
+                        b2_deq0_new_buffer=True,
+                        valid_tokens=a[22],
+                        topk_prune_cfg=None,
+                        eplb_mode="q_block",
+                        causal_chunk_stream=ccs,
+                        causal_chunk_spec=ccs_spec,
+                    ),
                     mesh=mesh16,
-                    router_mode="bf16_hilo_pre",
-                    b2_layout="nstream",
-                    b2_two_half=True,
-                    b2_deq0_first=True,
-                    hoist_routing=True,
-                    d_layout="4slab",
-                    d_tok_tile=128,
-                    d_fp8_unpool=True,
-                    in_shard_map=True,
-                    b2_deq0_new_buffer=True,
-                    valid_tokens=a[22],
-                    topk_prune_cfg=None,
-                    eplb_mode="q_block",
-                    causal_chunk_stream=False,
-                    causal_chunk_spec="1",
-                ),
-                mesh=mesh16,
-                in_specs=in_sp,
-                out_specs=(P("model", None),) * 4,
-                check_vma=False,
-            )(*xs)
+                    in_specs=in_sp,
+                    out_specs=(P("model", None),) * 4,
+                    check_vma=False,
+                )(*xs)
+
+            return _inner
 
         with (
             mock.patch.dict(os.environ, env_w82),
@@ -12848,17 +12851,19 @@ def test_w82_c128k_2x64k_ag_overlap_and_half_d_contract() -> None:
             jax.default_device(jax.devices("cpu")[0]),
         ):
             sp128 = _specs_for(8192)
-            jxp128 = str(jax.make_jaxpr(_trace_fn)(*sp128))
-            assert "[16,262144,128]" not in jxp128
-            assert "[2,32768,32,128]" not in jxp128
-            assert jxp128.count("f8_e4m3fn[65536,32,128] = all_gather[") == 2
-            assert jxp128.count("name=pallas_d_combine_4slab") == 2
-            comp128 = jax.jit(_trace_fn).lower(*sp128).compile()
+            for ccs, ccs_spec in ((False, "1"), (True, "1"), (True, "2048,3072,3072")):
+                _tfn = _trace_fn_cfg(ccs, ccs_spec)
+                jxp128 = str(jax.make_jaxpr(_tfn)(*sp128))
+                assert "[16,262144,128]" not in jxp128
+                assert "[2,32768,32,128]" not in jxp128
+                assert jxp128.count("f8_e4m3fn[65536,32,128] = all_gather[") == 2
+                assert jxp128.count("name=pallas_d_combine_4slab") == 2
+            comp128 = jax.jit(_trace_fn_cfg(True, "1")).lower(*sp128).compile()
             assert comp128.memory_analysis().generated_code_size_in_bytes > 0
             del comp128
 
             sp64 = _specs_for(4096)
-            jxp64 = str(jax.make_jaxpr(_trace_fn)(*sp64))
+            jxp64 = str(jax.make_jaxpr(_trace_fn_cfg(False, "1"))(*sp64))
             assert jxp64.count("name=pallas_d_combine_4slab") == 1
     finally:
         jax.clear_caches()
