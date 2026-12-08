@@ -1107,8 +1107,14 @@ class TpuSpecWorker(BaseSpecWorker):
             draft_carry = None
         else:
             state = self.get_spec_state(batch)
+            b_tok = state.bonus_tokens
+            s_len = state.seq_lens
+            if b_tok is not None and b_tok.device != self.device:
+                b_tok = b_tok.to(self.device, non_blocking=True)
+            if s_len is not None and s_len.device != self.device:
+                s_len = s_len.to(self.device, non_blocking=True)
             bonus_tokens, seq_lens, draft_carry = pad_state_rows(
-                state.bonus_tokens, state.seq_lens, state.draft_carry, padded_bs
+                b_tok, s_len, state.draft_carry, padded_bs
             )
         h2d_cache = getattr(self, "_host_metadata_cache", None)
         if h2d_cache is None:
