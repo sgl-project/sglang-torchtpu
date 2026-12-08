@@ -192,74 +192,6 @@ def verify_hash_ids(
     )
 
 
-def mixed_hash_ids(
-    token_map: jax.Array,
-    limbs: jax.Array,
-    primes: jax.Array,
-    offsets: jax.Array,
-    history: jax.Array,
-    prompt_windows: jax.Array,
-    prompt_rows: jax.Array,
-    verify_req: jax.Array,
-    verify_tokens: jax.Array,
-    verify_lens: jax.Array,
-    positions: jax.Array,
-    out_loc: jax.Array,
-    *,
-    pad_id: int,
-    image_token_id: int | None,
-    mm_pad_shift: int,
-) -> jax.Array:
-    """INT32 [L, T * C] hash ids of a fused MIXED forward laid out as [prompt rows
-    | verify rows | padding] (SGLANG_TPU_DSV41_ENGRAM_DEVICE_HISTORY_MIXED), -1 for
-    padding; commits nothing.
-
-    Prompt rows (the first ``prompt_rows[0]``) hash their host token windows
-    ``prompt_windows`` [T, n] (newest first; rows past the prompt are ignored).
-    Verify request k's run is ``verify_tokens[k * R : k * R + verify_lens[k]]``
-    ([pbs * R], pbs >= 1; padded requests have length 0), hashed against
-    ``history[verify_req[k]]``, the history before this forward, at forward rows
-    ``prompt_rows[0] + k * R`` while those exist (as stage_mixed: prompt hashes,
-    then verify hashes, without the verify rows committing)."""
-    count = positions.shape[0]
-    pbs = verify_req.shape[0]
-    block = verify_tokens.shape[0] // pbs
-    start = prompt_rows[0]
-    vtokens, _, vinside = batch_windows(
-        jnp.take(history, verify_req, axis=0),
-        verify_tokens,
-        jnp.arange(pbs, dtype=jnp.int32) * block,
-        verify_lens,
-    )
-    # Forward row t holds verify row t - start (only live verify requests have
-    # rows: the token bucket's padding follows them, so index logically rather
-    # than placing a pbs * R block).
-    t = jnp.arange(count, dtype=jnp.int32)
-    is_prompt = t < start
-    v = t - start
-    in_verify = (v >= 0) & (v < pbs * block)
-    vi = jnp.clip(v, 0, pbs * block - 1)
-    tokens = jnp.where(
-        is_prompt[:, None],
-        prompt_windows,
-        jnp.where(in_verify[:, None], jnp.take(vtokens, vi, axis=0), 0),
-    )
-    live = (is_prompt | (in_verify & jnp.take(vinside, vi))) & (out_loc != 0)
-    hashed = hash_windows(
-        token_map,
-        limbs,
-        primes,
-        offsets,
-        tokens,
-        positions,
-        pad_id=pad_id,
-        image_token_id=image_token_id,
-        mm_pad_shift=mm_pad_shift,
-    )
-    hashed = jnp.where(live[:, None, None], hashed, -1)
-    return _layer_words(hashed)
-
-
 def write_history_rows(
     history: jax.Array, slots: jax.Array, rows: jax.Array
 ) -> jax.Array:
@@ -363,36 +295,6 @@ def _tpu_ops(
             **hash_static,
         )
 
-    def _mixed(
-        token_map: jax.Array,
-        limbs: jax.Array,
-        primes: jax.Array,
-        offsets: jax.Array,
-        history: jax.Array,
-        prompt_windows: jax.Array,
-        prompt_rows: jax.Array,
-        verify_req: jax.Array,
-        verify_tokens: jax.Array,
-        verify_lens: jax.Array,
-        positions: jax.Array,
-        out_loc: jax.Array,
-    ) -> jax.Array:
-        return mixed_hash_ids(
-            token_map,
-            limbs,
-            primes,
-            offsets,
-            history,
-            prompt_windows,
-            prompt_rows,
-            verify_req,
-            verify_tokens,
-            verify_lens,
-            positions,
-            out_loc,
-            **hash_static,
-        )
-
     def _commit(
         history: jax.Array,
         verify_ids: jax.Array,
@@ -421,7 +323,6 @@ def _tpu_ops(
             ("decode", _decode),
             ("extend", _extend),
             ("verify", _verify),
-            ("mixed", _mixed),
             ("commit", _commit),
             ("write", _write),
         )
@@ -440,7 +341,6 @@ def _cpu_ops(*, pad_row: int, pad_id: int, image_token_id: int | None):
             functools.partial(step_hash_ids, pad_row=pad_row, **hash_static)
         ),
         "verify": _cpu_op(functools.partial(verify_hash_ids, **hash_static)),
-        "mixed": _cpu_op(functools.partial(mixed_hash_ids, **hash_static)),
         "commit": _cpu_op(
             functools.partial(
                 commit_history_rows, pad_row=pad_row, mm_pad_shift=_MM_PAD_SHIFT_VALUE
@@ -490,21 +390,12 @@ class EngramDeviceHistory:
         )
         # Device constants, by (name, shape).
         self._constants: dict[tuple, torch.Tensor] = {}
-        # Verify rows per request of fused MIXED forwards, set by warm_mixed
-        # (SGLANG_TPU_DSV41_ENGRAM_DEVICE_HISTORY_MIXED); None when not served.
-        self._mixed_block: int | None = None
         self._async_upload = tpu_envs.SGLANG_TPU_DSV41_ENGRAM_ASYNC_UPLOAD.get()
         self._fused_casts = tpu_envs.SGLANG_TPU_DSV41_ENGRAM_FUSED_CASTS.get()
         # SGLANG_TPU_DSV41_ENGRAM_STAGE_COMPILED: a verify's casts and hash as one
         # compiled program; None when off.
-        # SGLANG_TPU_DSV41_ENGRAM_STAGE_LAYER_OUTPUTS: the program returns each
-        # layer's words as its own buffer (no unbind views after it).
         self._verify_program = (
-            _verify_stage_program(
-                self._ops["verify"],
-                _device_key(self.device),
-                tpu_envs.SGLANG_TPU_DSV41_ENGRAM_STAGE_LAYER_OUTPUTS.get(),
-            )
+            _verify_stage_program(self._ops["verify"], _device_key(self.device))
             if tpu_envs.SGLANG_TPU_DSV41_ENGRAM_STAGE_COMPILED.get()
             else None
         )
@@ -546,11 +437,22 @@ class EngramDeviceHistory:
 
     @property
     def history(self) -> torch.Tensor:
-        """The device ``hasher.history``; every op rebinds it to its result."""
+        """The device ``hasher.history``; every op rebinds it to its result.
+
+        ``pending_write`` (relay pad's held decode step,
+        SGLANG_TPU_DSV41_RELAY_AT_STEP_START) lands first, so every reader and
+        writer sees the history with its rows."""
+        pending = self.__dict__.get("pending_write")
+        if pending is not None:
+            pending()
         return self._hasher_ref().history
 
     @history.setter
     def history(self, value: torch.Tensor) -> None:
+        # Overwriting drops the old history: a pending write lands into it first.
+        pending = self.__dict__.get("pending_write")
+        if pending is not None:
+            pending()
         self._hasher_ref().history = value
 
     def _int32(self, t: torch.Tensor) -> torch.Tensor:
@@ -606,26 +508,9 @@ class EngramDeviceHistory:
             )
         if num_tokens == 0 or mode.is_idle():
             return self._padding_words(num_tokens)
-        mixed_rows = getattr(forward_batch, "mixed_host_rows", None)
-        if mixed_rows is not None:
-            return self._stage_mixed(forward_batch, mixed_rows, num_tokens)
-        if (
-            self._mixed_block is not None
-            and getattr(forward_batch, "mixed_verify", None) is not None
-        ):
-            # A fused MIXED forward without host rows (its precompile): the
-            # "mixed" op on all-padding rows, the same op and view layout as
-            # serving, instead of the extend op at shapes serving never uses.
-            return self._stage_mixed(
-                forward_batch, _empty_mixed_rows(self._mixed_block), num_tokens
-            )
         if mode.is_target_verify() and self._verify_program is not None:
             words = self._stage_verify_compiled(input_ids, forward_batch, num_tokens)
             if words is not None:
-                if self._verify_program.layer_outputs:
-                    # Already one own buffer per layer: no view of a joint output
-                    # for the forward's launch to materialize.
-                    return words
                 return tuple(words.unbind(0))
         req, ids, positions = self._stage_inputs(input_ids, forward_batch)
         if mode.is_target_verify():
@@ -693,13 +578,11 @@ class EngramDeviceHistory:
             _log_in_verify(False, why, num_tokens, bs)
             return None
         # Unreachable once the process is engaged: ragged layouts come only from
-        # a non-static SGLANG_RAGGED_VERIFY_MODE and mixed attributes only from a
+        # a non-static SGLANG_RAGGED_VERIFY_MODE and the mixed plan only from a
         # mixed-verify server (both decline above); a TARGET_VERIFY ForwardBatch
-        # never carries them otherwise (base_spec_worker sets them on the fused
-        # MIXED forward only).
+        # never carries them otherwise.
         assert (
             getattr(forward_batch, "ragged_verify_layout", None) is None
-            and getattr(forward_batch, "mixed_host_rows", None) is None
             and getattr(forward_batch, "mixed_verify", None) is None
         ), "a ragged or mixed TARGET_VERIFY reached the in-verify Engram stage"
         sources = (forward_batch.req_pool_indices, input_ids, forward_batch.positions)
@@ -791,9 +674,8 @@ class EngramDeviceHistory:
 
     def _stage_verify_compiled(
         self, input_ids: torch.Tensor, forward_batch, num_tokens: int
-    ) -> torch.Tensor | tuple[torch.Tensor, ...] | None:
-        """A verify's hash ids [L, T * C] (with STAGE_LAYER_OUTPUTS, a tuple of L
-        [T * C] buffers) from the compiled stage program
+    ) -> torch.Tensor | None:
+        """A verify's hash ids [L, T * C] from the compiled stage program
         (SGLANG_TPU_DSV41_ENGRAM_STAGE_COMPILED), or None for the eager path: a
         ragged layout, a source off this device (a compiled op never takes host
         tensors), or, once serving froze compilation, an input signature the
@@ -823,7 +705,7 @@ class EngramDeviceHistory:
             _log_stage_compiled(num_tokens, False, "unwarmed", key)
             return None
         starts, lens = self._verify_runs(forward_batch, num_tokens)
-        _log_stage_compiled(num_tokens, True, "", key, program.layer_outputs)
+        _log_stage_compiled(num_tokens, True, "", key)
         # compiled_op's _canonical_tensor: the executable binds the logical buffer.
         canonical = tuple(
             t if is_canonical else t.clone(memory_format=torch.contiguous_format)
@@ -839,128 +721,6 @@ class EngramDeviceHistory:
         only. A host or other-device source would copy inside the region."""
         want = _device_key(self.device)
         return want[0] == "tpu" and all(_device_key(t.device) == want for t in sources)
-
-    def _stage_mixed(
-        self, forward_batch, rows, num_tokens: int
-    ) -> tuple[torch.Tensor, ...]:
-        """A fused MIXED forward (mixed_step.MixedHostRows): the hash ids from the
-        "mixed" op, then the prompt requests' history tails through write_rows
-        (queued after it, so the verify rows hash the history before them); the
-        verify rows commit their accepted tokens later (commit_verify)."""
-        from sglang_tpu.models.deepseek_v41 import engram_host
-
-        if rows.prompt_rows or rows.verify_tokens is not None:
-            _log_mixed_engagement(num_tokens)
-        hasher = self._hasher_ref()
-        ngram = int(hasher.multipliers.shape[1])
-        n1 = ngram - 1
-        prompt_rows = rows.prompt_rows
-        windows = np.zeros((num_tokens, ngram), dtype=np.int64)
-        commit_slots, commit_rows = [], []
-        if prompt_rows:
-            inputs = engram_host.capture_inputs(
-                list(rows.prompt_reqs),
-                [int(s) for s in rows.prompt_starts],
-                [int(n) for n in rows.prompt_lengths],
-                ngram,
-            ).resolve(None)
-            assert inputs.tokens.shape[0] == prompt_rows, (
-                inputs.tokens.shape,
-                prompt_rows,
-            )
-            windows[:prompt_rows] = inputs.tokens
-            # The prompt rows' history commit (HostEngramCoordinator._commit_history):
-            # each request's last token's window, oldest first.
-            end, shifts = 0, np.arange(n1, dtype=np.int64)
-            for slot, length in zip(
-                rows.prompt_slots, rows.prompt_lengths, strict=True
-            ):
-                if int(length) <= 0:
-                    continue
-                end += int(length)
-                last = end - 1
-                tail = np.where(
-                    inputs.positions[last] >= shifts,
-                    np.minimum(inputs.tokens[last, :n1], _MM_PAD_SHIFT_VALUE),
-                    0,
-                )[::-1]
-                commit_slots.append(int(slot))
-                commit_rows.append(np.ascontiguousarray(tail))
-        windows = np.minimum(windows, _MM_PAD_SHIFT_VALUE)
-        block = int(rows.num_verify_rows)
-        verify_tokens = rows.verify_tokens
-        if verify_tokens is None:
-            # A prompt-only rank: one padded verify request, the signature
-            # warm_mixed compiles for every token bucket, from a cached device
-            # constant (no blocking host copy).
-            pbs = 1
-            vtokens = self._constant(
-                f"mixed_zero_verify_b{block}",
-                block,
-                lambda n: torch.zeros((n,), dtype=torch.int32),
-            )
-        else:
-            pbs = int(verify_tokens.shape[0]) // block
-            vtokens = self._tokens_int32(verify_tokens)
-        live = int(rows.verify_slots.shape[0])
-        req = torch.full((pbs,), self.pad_row, dtype=torch.int32)
-        req[:live] = rows.verify_slots.to(torch.int32)
-        lens = torch.zeros((pbs,), dtype=torch.int32)
-        lens[:live] = block
-        words = self._ops["mixed"](
-            *self._tables,
-            self.history,
-            self._upload_int32(torch.from_numpy(windows)),
-            self._upload_int32(torch.tensor([prompt_rows], dtype=torch.int32)),
-            self._upload_int32(req),
-            vtokens,
-            self._upload_int32(lens),
-            self._int32(forward_batch.positions),
-            self._int32(forward_batch.out_cache_loc),
-        )
-        if commit_slots:
-            # write_rows' padded op, through the non-blocking upload: a blocking
-            # host copy here would wait for the queued forward work.
-            size = 1 << (len(commit_slots) - 1).bit_length()
-            slots = torch.full((size,), self.history.shape[0], dtype=torch.int32)
-            slots[: len(commit_slots)] = torch.tensor(commit_slots, dtype=torch.int32)
-            tails = torch.zeros((size, n1), dtype=torch.int32)
-            tails[: len(commit_slots)] = torch.from_numpy(
-                np.stack(commit_rows).astype(np.int32)
-            )
-            self.history = self._ops["write"](
-                self.history, self._upload_int32(slots), self._upload_int32(tails)
-            )
-        return tuple(words.unbind(0))
-
-    def warm_mixed(self, cases, block: int) -> None:
-        """Compile the "mixed" op at every fused MIXED shape ``cases`` [(token
-        bucket, ext_cap, verify bucket)] (mixed_step.fused_compile_cases) with all
-        rows padding; the op commits nothing, so the history is untouched."""
-        n = int(self._hasher_ref().multipliers.shape[1])
-        self._mixed_block = int(block)
-        # The prompt-only rank's dummy verify tokens, created here (not while serving).
-        self._constant(
-            f"mixed_zero_verify_b{block}",
-            block,
-            lambda size: torch.zeros((size,), dtype=torch.int32),
-        )
-        # A prompt-only rank stages one padded verify request at every token bucket.
-        shapes = {(num_tokens, pbs) for num_tokens, _ext_cap, pbs in cases}
-        shapes |= {(num_tokens, 1) for num_tokens, _, _ in cases}
-        for num_tokens, pbs in sorted(shapes):
-            words = self._ops["mixed"](
-                *self._tables,
-                self.history,
-                self._upload_int32(torch.zeros((num_tokens, n), dtype=torch.int32)),
-                self._upload_int32(torch.zeros((1,), dtype=torch.int32)),
-                self._upload_int32(torch.full((pbs,), self.pad_row, dtype=torch.int32)),
-                self._upload_int32(torch.zeros((pbs * block,), dtype=torch.int32)),
-                self._upload_int32(torch.zeros((pbs,), dtype=torch.int32)),
-                self._upload_int32(torch.zeros((num_tokens,), dtype=torch.int32)),
-                self._upload_int32(torch.zeros((num_tokens,), dtype=torch.int32)),
-            )
-            del words
 
     def _verify_runs(
         self, forward_batch, num_tokens: int
@@ -1116,13 +876,11 @@ _COMPILED_COMMIT_LOGGED: set = set()
 
 
 @functools.cache
-def _verify_stage_program(
-    verify_op: Callable, device, layer_outputs: bool = False
-) -> "_VerifyStageProgram":
+def _verify_stage_program(verify_op: Callable, device) -> "_VerifyStageProgram":
     """The compiled verify stage of one "verify" hash op on one device (one per
     process, config and device on TPU, where _tpu_ops is cached), returning the
-    joint [L, T * C] words or (``layer_outputs``) one buffer per layer."""
-    return _VerifyStageProgram(verify_op, layer_outputs)
+    joint [L, T * C] words."""
+    return _VerifyStageProgram(verify_op)
 
 
 class _VerifyStageProgram:
@@ -1137,17 +895,10 @@ class _VerifyStageProgram:
     canonicalizes the three sources as compiled_op would), and the key is their
     shapes and dtypes. Off TPU or without --enable-torch-compile the function
     runs eagerly, as compiled_op does; on another tracer too (compiled_op would
-    use torch.compile there), and stage then keeps its eager path.
+    use torch.compile there), and stage then keeps its eager path."""
 
-    With ``layer_outputs`` (SGLANG_TPU_DSV41_ENGRAM_STAGE_LAYER_OUTPUTS) the
-    program returns a tuple of L [T * C] tensors, each layer's row of the words
-    copied out inside the program: every output leaf is its own executable
-    output, so the forward binds no view (stage's unbind of the joint output
-    left one, materialized by an eager as_strided program before the launch).
-    The values are the same rows."""
-
-    def __init__(self, verify_op: Callable, layer_outputs: bool = False) -> None:
-        def joint_words(
+    def __init__(self, verify_op: Callable) -> None:
+        def verify_stage_hash_ids(
             token_map: torch.Tensor,
             limbs: torch.Tensor,
             primes: torch.Tensor,
@@ -1172,42 +923,13 @@ class _VerifyStageProgram:
                 lens,
             )
 
-        def verify_stage_hash_ids(
-            token_map: torch.Tensor,
-            limbs: torch.Tensor,
-            primes: torch.Tensor,
-            offsets: torch.Tensor,
-            history: torch.Tensor,
-            req_pool_indices: torch.Tensor,
-            input_ids: torch.Tensor,
-            positions: torch.Tensor,
-            starts: torch.Tensor,
-            lens: torch.Tensor,
-        ) -> torch.Tensor | tuple[torch.Tensor, ...]:
-            words = joint_words(
-                token_map,
-                limbs,
-                primes,
-                offsets,
-                history,
-                req_pool_indices,
-                input_ids,
-                positions,
-                starts,
-                lens,
-            )
-            if layer_outputs:
-                return tuple(row.clone() for row in words.unbind(0))
-            return words
-
         # The casts and hash op ([L, T * C] words); traced into the verify forward
         # by SGLANG_TPU_DSV41_ENGRAM_STAGE_IN_VERIFY (VerifyStageInputs.words).
-        self.joint = joint_words
+        self.joint = verify_stage_hash_ids
         # The op's qualified custom-op name (cpu_export_jax_op; None for the CPU
         # stand-ins): unique per process and config, the same on every rank.
         self._identity = getattr(verify_op, "name", None)
         self.fn = verify_stage_hash_ids
-        self.layer_outputs = bool(layer_outputs)
         self._compiled = None
         # Signatures (history shape; each source's shape, dtype and canonical
         # layout) staged before serving froze compilation.
@@ -1215,13 +937,12 @@ class _VerifyStageProgram:
 
     def __repr__(self) -> str:
         # Rank- and run-independent: VerifyStageInputs carries the program as
-        # pytree aux data, which the verify's input treedef string prints. The
-        # in-verify trace uses ``joint`` only, so layer_outputs stays out.
+        # pytree aux data, which the verify's input treedef string prints.
         return f"_VerifyStageProgram({self._identity or 'local'})"
 
     def __eq__(self, other: object) -> bool:
         # Pytree aux equality: the same hash op (on TPU its qualified op name,
-        # which repr prints), whichever device or layer_outputs program holds it.
+        # which repr prints), whichever device's program holds it.
         if not isinstance(other, _VerifyStageProgram):
             return NotImplemented
         if self._identity is None or other._identity is None:
@@ -1235,7 +956,7 @@ class _VerifyStageProgram:
         """Whether calls run the direct_compile program (else ``fn`` eagerly)."""
         return self._compiled is not None or _direct_compile_active()
 
-    def __call__(self, *args: torch.Tensor) -> torch.Tensor | tuple[torch.Tensor, ...]:
+    def __call__(self, *args: torch.Tensor) -> torch.Tensor:
         if torch.compiler.is_compiling():
             return self.fn(*args)
         compiled = self._compiled
@@ -1293,8 +1014,7 @@ class VerifyStageInputs:
 
     def words(self) -> tuple[torch.Tensor, ...]:
         """Each Engram layer's staged words, as stage() returns them: the same
-        function as the separate program's, here inside the verify trace (no
-        executable boundary, so STAGE_LAYER_OUTPUTS' per-layer copies are moot)."""
+        function as the separate program's, here inside the verify trace."""
         return tuple(self.program.joint(*self.tensors).unbind(0))
 
 
@@ -1392,20 +1112,17 @@ def _serving_frozen() -> bool:
 _STAGE_COMPILED_LOGGED: set = set()
 
 
-def _log_stage_compiled(
-    rows: int, used: bool, why: str, key=None, layer_outputs: bool = False
-) -> None:
-    """Once per (rows, used, why, signature, outputs)."""
-    entry = (rows, used, why, key, layer_outputs)
+def _log_stage_compiled(rows: int, used: bool, why: str, key=None) -> None:
+    """Once per (rows, used, why, signature)."""
+    entry = (rows, used, why, key)
     if entry not in _STAGE_COMPILED_LOGGED:
         _STAGE_COMPILED_LOGGED.add(entry)
         log = logger.info if used or why != "unwarmed" else logger.warning
         log(
-            "[dsv41] site=engram_stage_compiled rows=%d used=%s%s%s%s",
+            "[dsv41] site=engram_stage_compiled rows=%d used=%s%s%s",
             rows,
             used,
             f" why={why}" if why else "",
-            " outputs=layers" if layer_outputs else "",
             "" if key is None else f" signature={key}",
         )
 
@@ -1443,32 +1160,6 @@ def _log_in_verify_views(bucket, warmed, served) -> None:
             served,
             warmed,
         )
-
-
-def _empty_mixed_rows(block: int):
-    """mixed_step.MixedHostRows-like rows of a fused MIXED forward with no prompt
-    and no verify requests: every row hashes to padding."""
-    from types import SimpleNamespace
-
-    return SimpleNamespace(
-        prompt_reqs=[],
-        prompt_starts=[],
-        prompt_lengths=[],
-        prompt_slots=[],
-        prompt_rows=0,
-        verify_tokens=None,
-        verify_slots=torch.zeros((0,), dtype=torch.int64),
-        num_verify_rows=block,
-    )
-
-
-_MIXED_LOGGED: set = set()
-
-
-def _log_mixed_engagement(rows: int) -> None:
-    if rows not in _MIXED_LOGGED:
-        _MIXED_LOGGED.add(rows)
-        logger.info("[dsv41] site=engram_device_history_mixed rows=%d used=True", rows)
 
 
 def _log_compiled_commit(rows: int) -> None:

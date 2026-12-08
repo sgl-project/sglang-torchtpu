@@ -14,7 +14,7 @@ word for word, so ``staged_lookup`` consumes either unchanged. An MXFP4
 shard is stored as int32 words (four little-endian bytes each) and looked up
 in words at every token count, so a column's payload and scales must be whole
 words; an FP8 shard stays uint8 and is looked up in bytes (on TPU7x the int32
-FP8 lookup cost ~0.6 ms more at every T <= 64).
+FP8 lookup is slower at every T <= 64).
 
 A negative hash id is a padding token: zero row bytes and the invalid scale,
 as ``pack_rows`` writes for tokens past the rank's count.
@@ -22,7 +22,10 @@ as ``pack_rows`` writes for tokens past the rank's count.
 Serving (SGLANG_TPU_DSV41_ENGRAM_HBM): ``prepare_engram_hbm`` uploads the shard
 at load and sets the embedding's ``tpu_hbm_op``; the host coordinator then
 stages that layer's int32 hash ids instead of packed rows. Every DP rank runs
-the op in each forward, an idle rank with only -1 rows.
+the op in each forward, an idle rank with only -1 rows. Under the TP8 layout
+(one attention group over the world) the ranks are the group's: each stages the
+same ids, so each owner serves every rank the same rows, the redundant form of
+the same exchange.
 """
 
 import functools
@@ -58,7 +61,7 @@ _UPLOAD_CHUNK_BYTES = 256 << 20
 # lane-dense in its row-major layout and a row gather reads one contiguous run.
 # An unpacked [rows, 32] / [rows, 2] int32 array gets the row dim minor (to
 # avoid padding 32 or 2 lanes to 128), which makes every gathered row strided:
-# ~3 ms per 49K-row gather at E2048 (j-9e11e9aa-b07c-4b79-86de).
+# a large gather becomes slow.
 _PACKED_LANES = 128
 
 
@@ -226,17 +229,24 @@ def make_lookup(
     packed: bool = False,
     sparse_core: bool = False,
     sc_min_tokens: int = 0,
+    spread_pad: bool = False,
+    glue_fuse: bool = False,
 ) -> Callable:
     """The SPMD lookup over ``mesh``: (hash ids [W*T, C] int32, tables, scales,
     ranks [W, 1] int32), all sharded on axis 0, -> packed rows
     [W * P * row_words] int32 sharded on axis 0, with ``P = padded_tokens``
     (default ``T``) per rank. Tables and scales are ``upload_shard``'s: with
     ``mxfp4`` int32 words of ``dim / 2`` bytes of E2M1 pairs and of the E8M0
-    scales, else uint8 ``dim`` FP8 bytes and scales."""
+    scales, else uint8 ``dim`` FP8 bytes and scales. ``glue_fuse`` (MXFP4,
+    SGLANG_TPU_DSV41_ENGRAM_GLUE_FUSE): the fourth operand is each rank's row
+    range ``[start, end)`` [W, 2] int32 instead of its rank (``row_range``), and
+    identity column tables become reshapes (``column_tables``)."""
     if packed and not mxfp4:
         raise ValueError("Packed Engram HBM shards are MXFP4 (int32 words) only")
     if sparse_core and not packed:
         raise ValueError("The SparseCore Engram gather reads packed shards")
+    if glue_fuse and not mxfp4:
+        raise ValueError("The Engram glue fuse lookup is MXFP4 (int32 words) only")
     if mxfp4:
         return _word_lookup(
             mesh,
@@ -248,6 +258,8 @@ def make_lookup(
             packed=packed,
             sparse_core=sparse_core,
             sc_min_tokens=sc_min_tokens,
+            spread_pad=spread_pad,
+            glue_fuse=glue_fuse,
         )
     return _byte_lookup(
         mesh,
@@ -270,6 +282,8 @@ def _word_lookup(
     packed: bool = False,
     sparse_core: bool = False,
     sc_min_tokens: int = 0,
+    spread_pad: bool = False,
+    glue_fuse: bool = False,
 ) -> Callable:
     """make_lookup over int32 word shards (MXFP4): tables [W*rows, row bytes / 4]
     int32, scales [W*rows, dim / block / 4] int32."""
@@ -296,9 +310,34 @@ def _word_lookup(
     assert row_words == num_cols * (raw_words + scale_words)
     slots_np, source_np = _column_tables(plan)
     ranges = np.array([plan.row_range(r) for r in range(world)], np.int32)
+    # Logical rows per packed lane row of the sparser table (the scales): a
+    # spread of this stride gives each pad slot a distinct lane row of both.
+    spread_stride = max(1, _PACKED_LANES // min(raw_words, scale_words))
+    spread_traced = set()
+    # column_tables: when every owner holds exactly P columns in order, both column tables
+    # are the identity and their gathers are reshapes (XLA does not prove a
+    # constant index table is an iota).
+    identity = (
+        glue_fuse
+        and num_cols == world * part
+        and bool((slots_np.ravel() == np.arange(num_cols)).all())
+        and bool((source_np == np.arange(num_cols)).all())
+    )
+    if glue_fuse:
+        from sglang_tpu.models.deepseek_v41 import engram_glue
+
+        engram_glue.log_part(
+            "column_tables",
+            identity,
+            "identity_columns" if identity else "uneven_columns",
+        )
+        engram_glue.log_part("row_range", True, "range_operand")
 
     def send_hashes(h):
         # [T, C] -> [W(owner), T, P]: each owner's columns, -1 in unused slots.
+        if identity:
+            ids = h.reshape(h.shape[0], world, part).transpose(1, 0, 2)
+            return jax.lax.all_to_all(ids, _AXIS, 0, 0, tiled=True)
         slots = jnp.asarray(slots_np)
         ids = jnp.take(h, jnp.maximum(slots, 0), axis=1)
         ids = jnp.where(slots[None] >= 0, ids, -1).transpose(1, 0, 2)
@@ -308,14 +347,42 @@ def _word_lookup(
         # [W(source), T, P] ids -> [W, T, P * (raw + scale words)]: each slot's
         # payload words then its scale words; a row this rank does not own (an
         # unused slot, a padding id) is zero payload and the invalid scale.
-        start, end = jnp.asarray(ranges)[me, 0], jnp.asarray(ranges)[me, 1]
+        if glue_fuse:
+            # row_range: the local [1, 2] range operand, kept as [1, 1] arrays that
+            # broadcast against ids: no scalar read out of a traced array (a
+            # vector-to-scalar round trip on TPU).
+            start, end = me[:, 0:1], me[:, 1:2]
+        else:
+            start, end = jnp.asarray(ranges)[me, 0], jnp.asarray(ranges)[me, 1]
         valid = ((ids >= start) & (ids < end))[..., None]
-        row = jnp.clip(ids - start, 0, plan.rows - 1).reshape(-1)
-        # The SparseCore gather has a fixed cost (~0.1 ms) and loses below ~256
-        # rows per rank on TPU (it wins from 256: 149 vs 250 us), so smaller
+        # The SparseCore gather has a fixed cost and loses below ~256 rows per
+        # rank on TPU (it wins from 256), so smaller
         # lookups (decode, small verify buckets) keep the TensorCore gather.
         # Static per program.
         sc_here = sparse_core and ids.shape[1] >= sc_min_tokens
+        if spread_pad:
+            # An idle source's -1 rows and unused slots would all clip to row 0,
+            # and gathers serialize repeated reads of one address: the
+            # SparseCore kernel, XLA's SparseCore offload and the TensorCore
+            # gather alike (one owner: 7/8 of the rows). Point each invalid slot
+            # at its own packed lane row of both tables; `valid` masks them.
+            if ids.shape[1] not in spread_traced:
+                # Once per traced bucket. The slots are this program's static
+                # count; how many are invalid depends on the step's owners.
+                spread_traced.add(ids.shape[1])
+                logger.info(
+                    "kernel engaged: site=dsv41_engram_spread_pad tokens=%d "
+                    "slots=%d stride=%d sc_eligible=%s",
+                    ids.shape[1],
+                    ids.size,
+                    spread_stride,
+                    bool(sc_here and packed),
+                )
+            spread = jnp.arange(ids.size, dtype=ids.dtype).reshape(ids.shape)
+            spread = (spread * spread_stride) % plan.rows
+            row = jnp.where(valid[..., 0], ids - start, spread).reshape(-1)
+        else:
+            row = jnp.clip(ids - start, 0, plan.rows - 1).reshape(-1)
         if packed:
             raw = gather_packed(table, row, raw_words, sc_here).reshape(
                 *ids.shape, raw_words
@@ -338,6 +405,8 @@ def _word_lookup(
         x = jax.lax.all_to_all(x, _AXIS, 0, 0, tiled=True)
         x = x.reshape(world, tokens, part, raw_words + scale_words)
         x = x.transpose(1, 0, 2, 3).reshape(tokens, world * part, -1)
+        if identity:
+            return x
         return jnp.take(x, jnp.asarray(source_np), axis=1)
 
     def pack_words(cols, out_tokens):
@@ -362,11 +431,12 @@ def _word_lookup(
 
     def local(h, table, scales, rank):
         # A rank operand: lax.axis_index lowers to partition-id, which the
-        # torch_tpu SPMD path rejects.
+        # torch_tpu SPMD path rejects. With glue_fuse it is the range [1, 2].
         out_tokens = h.shape[0] if padded_tokens is None else padded_tokens
         if h.shape[0] > out_tokens:
             raise ValueError("Engram hash rows exceed the padded token count")
-        words = owned_words(send_hashes(h), table, scales, rank[0, 0])
+        me = rank if glue_fuse else rank[0, 0]
+        words = owned_words(send_hashes(h), table, scales, me)
         return pack_words(to_columns(words, h.shape[0]), out_tokens)
 
     def lookup(h, table, scales, rank):
@@ -528,9 +598,12 @@ def build_lookup_op(
     packed: bool = False,
     sparse_core: bool = False,
     sc_min_tokens: int = 0,
+    spread_pad: bool = False,
+    glue_fuse: bool = False,
 ) -> Callable:
     """Torch op of ``make_lookup`` (``padded_tokens`` = the hash rows, padded
-    with -1); builds the mesh, so call it at load."""
+    with -1); builds the mesh, so call it at load. ``glue_fuse``: the fourth
+    operand is the rank's [1, 2] row range (``engram_host.hbm_lookup_operand``)."""
     import jax
     from jax.sharding import PartitionSpec as P
     from torch_tpu._internal.pallas import get_pallas_mesh
@@ -538,6 +611,11 @@ def build_lookup_op(
     from sglang_tpu.pallas_jax_op import cpu_export_jax_op
 
     mesh = get_pallas_mesh((_AXIS,), (plan.world,))
+    from sglang_tpu.models.deepseek_v41.fused_ep_mesh_check import check_pallas_mesh
+
+    check_pallas_mesh(
+        mesh, site="engram_hbm", whole_chips=False
+    )  # SGLANG_TPU_DSV41_FUSED_EP_MESH_CHECK
     fn = make_lookup(
         mesh,
         plan,
@@ -546,11 +624,15 @@ def build_lookup_op(
         packed=packed,
         sparse_core=sparse_core,
         sc_min_tokens=sc_min_tokens,
+        spread_pad=spread_pad,
+        glue_fuse=glue_fuse,
     )
     row_words = packed_row_words(plan.num_cols, dim, 1, mxfp4=mxfp4)
     # Every argument that changes the program is in the op name.
     fmt = (
         (f"mxfp4sc{sc_min_tokens}" if sparse_core else "mxfp4p" if packed else "mxfp4")
+        + ("s" if spread_pad else "")
+        + ("g" if glue_fuse else "")
         if mxfp4
         else "fp8"
     )
@@ -635,15 +717,9 @@ def check_mode_from_env() -> str:
     return mode
 
 
-def check_device_history(
-    *, max_tokens: int, largest_bucket: int, fused_mixed: bool
-) -> None:
+def check_device_history(*, max_tokens: int, largest_bucket: int) -> None:
     """The device-owned history (SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY) has no
-    host path: every token bucket must be served from HBM, and the fused mixed
-    prefill + verify forward is served only by the device mixed staging
-    (SGLANG_TPU_DSV41_ENGRAM_DEVICE_HISTORY_MIXED)."""
-    from sglang_tpu.envs import envs as tpu_envs
-
+    host path: every token bucket must be served from HBM."""
     if max_tokens < largest_bucket:
         raise ValueError(
             "SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY hashes every forward on the "
@@ -651,26 +727,29 @@ def check_device_history(
             f"SGLANG_TPU_DSV41_ENGRAM_HBM_MAX_TOKENS={max_tokens} is below the "
             f"largest token bucket {largest_bucket}; raise it to at least that"
         )
-    if fused_mixed and not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_DEVICE_HISTORY_MIXED.get():
-        raise ValueError(
-            "SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY serves the fused mixed "
-            "prefill + verify forward only with "
-            "SGLANG_TPU_DSV41_ENGRAM_DEVICE_HISTORY_MIXED=1; set it or unset "
-            "SGLANG_TPU_MIXED_VERIFY_FUSED"
-        )
 
 
 def check_parallel(
-    *, world: int, attn_tp_size: int, attn_dp_size: int, moe_ep_size: int, pp_size: int
+    *,
+    world: int,
+    attn_tp_size: int,
+    attn_dp_size: int,
+    moe_ep_size: int,
+    pp_size: int,
+    tp8_layout: bool = False,
 ) -> None:
-    """The lookup pairs one mesh position per attention-DP rank, all in lockstep."""
-    if not (
-        attn_tp_size == 1 and pp_size == 1 and attn_dp_size == moe_ep_size == world
-    ):
+    """The lookup pairs one mesh position per rank, all in lockstep: one per
+    attention-DP rank, or under the TP8 layout one per rank of the single
+    attention group, whose ranks all stage the same hash ids (each owner then
+    serves every rank the same rows)."""
+    dp_ranks = attn_tp_size == 1 and attn_dp_size == moe_ep_size == world
+    tp8_group = tp8_layout and attn_tp_size == world and attn_dp_size == 1
+    if pp_size != 1 or not (dp_ranks or tp8_group):
         raise ValueError(
             "SGLANG_TPU_DSV41_ENGRAM_HBM needs attention TP1 with attention DP = EP = "
-            f"world, got attn_tp={attn_tp_size} attn_dp={attn_dp_size} "
-            f"ep={moe_ep_size} pp={pp_size} world={world}"
+            "world, or the TP8 layout (attention TP = world, attention DP 1), got "
+            f"attn_tp={attn_tp_size} attn_dp={attn_dp_size} ep={moe_ep_size} "
+            f"pp={pp_size} world={world} tp8_layout={tp8_layout}"
         )
 
 
@@ -679,6 +758,7 @@ def _parallel_ranks() -> tuple[int, int]:
     import torch.distributed as dist
 
     from sglang.srt.runtime_context import get_parallel
+    from sglang_tpu.attn_tp_runtime import dsv41_tp8_layout_enabled
 
     parallel = get_parallel()
     world = dist.get_world_size()
@@ -688,6 +768,7 @@ def _parallel_ranks() -> tuple[int, int]:
         attn_dp_size=parallel.attn_dp_size,
         moe_ep_size=parallel.moe_ep_size,
         pp_size=parallel.pp_size,
+        tp8_layout=dsv41_tp8_layout_enabled(),
     )
     return world, dist.get_rank()
 
@@ -722,6 +803,7 @@ def attach_shard(
             "tables (int32 words); this table is FP8"
         )
     sc_min_tokens = tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_SC_MIN_TOKENS.get()
+    spread_pad = mxfp4 and bool(tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_SPREAD_PAD.get())
     if (
         sparse_core
         and tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_MAX_TOKENS.get() < sc_min_tokens
@@ -748,12 +830,48 @@ def attach_shard(
         torch.tensor([[rank]], dtype=torch.int32, device=device),
         persistent=False,
     )
+    # row_range (SGLANG_TPU_DSV41_ENGRAM_GLUE_FUSE): the MXFP4 word lookup takes the
+    # rank's row range as its operand; the FP8 byte lookup keeps the rank.
+    from sglang_tpu.models.deepseek_v41 import engram_glue
+
+    glue_fuse = mxfp4 and engram_glue.enabled()
+    if engram_glue.enabled() and not mxfp4:
+        engram_glue.log_part("row_range", False, "fp8_byte_lookup")
+    if glue_fuse:
+        embedding.register_buffer(
+            "tpu_hbm_range",
+            torch.tensor([plan.row_range(rank)], dtype=torch.int32, device=device),
+            persistent=False,
+        )
+    elif "tpu_hbm_range" in getattr(embedding, "_buffers", {}):
+        del embedding._buffers["tpu_hbm_range"]
     # Positional, so one op has one cache key (build_lookup_op).
     embedding.tpu_hbm_op = (
         build_op(
-            hash_index, plan, embedding.dim, mxfp4, True, sparse_core, sc_min_tokens
+            hash_index,
+            plan,
+            embedding.dim,
+            mxfp4,
+            packed,
+            sparse_core,
+            sc_min_tokens if sparse_core else 0,
+            spread_pad,
+            True,
+        )
+        if glue_fuse
+        else build_op(
+            hash_index,
+            plan,
+            embedding.dim,
+            mxfp4,
+            True,
+            sparse_core,
+            sc_min_tokens,
+            spread_pad,
         )
         if packed
+        else build_op(hash_index, plan, embedding.dim, mxfp4, False, False, 0, True)
+        if spread_pad
         else build_op(hash_index, plan, embedding.dim, mxfp4)
     )
     nbytes = table.nbytes + scales.nbytes
@@ -852,11 +970,13 @@ def _self_test_lookup(embedding, *, layer: int, plan: EngramShardPlan) -> None:
         tokens = max(tokens, sc_min)
     ids = sentinel_ids(plan, tokens)
     device = embedding.tpu_hbm_rank.device
+    from sglang_tpu.models.deepseek_v41.engram_host import hbm_lookup_operand
+
     got = embedding.tpu_hbm_op(
         torch.from_numpy(ids).to(device),
         embedding.tpu_hbm_table,
         embedding.tpu_hbm_scales,
-        embedding.tpu_hbm_rank,
+        hbm_lookup_operand(embedding),
     )
     check_sentinel_rows(
         got.cpu(),

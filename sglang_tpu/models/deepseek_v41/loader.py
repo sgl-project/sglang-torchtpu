@@ -33,10 +33,6 @@ _MTP_PREFIX = "mtp."
 _DSPARK_DRAFT_ARCH = "DeepseekV4ForCausalLMDSpark"
 
 
-# Prefix of a recipe placeholder for SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR.
-ENGRAM_TABLE_DIR_REQUIRED_PREFIX = "REQUIRED:"
-
-
 def engram_shard_of(
     shard_of: Mapping[str, str], tables: frozenset[str]
 ) -> Mapping[str, str]:
@@ -48,13 +44,6 @@ def engram_shard_of(
     table_dir = tpu_envs.SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR.get()
     if not table_dir:
         return shard_of
-    if table_dir.startswith(ENGRAM_TABLE_DIR_REQUIRED_PREFIX):
-        # A recipe placeholder: the recipe needs the table export and the
-        # environment did not provide it.
-        raise RuntimeError(
-            "SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR is not set; the recipe needs it: "
-            + table_dir[len(ENGRAM_TABLE_DIR_REQUIRED_PREFIX) :].strip()
-        )
     moved = dict(shard_of)
     for name in tables:
         moved[name] = posixpath.join(table_dir, posixpath.basename(shard_of[name]))
@@ -64,6 +53,20 @@ def engram_shard_of(
         sorted({moved[name] for name in tables}),
     )
     return moved
+
+
+def engram_quantize_online(hf_config) -> bool:
+    """Whether the Engram tables are requantized to MXFP4 while they load: the
+    model uses the MXFP4 table layout (quantization_config.engram_embed_quant =
+    "mxfp4") and reads the checkpoint's own tables (no ENGRAM_TABLE_DIR). A table
+    that is already MXFP4 in the checkpoint is copied as it is."""
+    from sglang.srt.layers.engram import _engram_table_is_mxfp4
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return (
+        _engram_table_is_mxfp4(hf_config)
+        and not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR.get()
+    )
 
 
 def is_bundled_dspark_draft(model_config) -> bool:
@@ -82,6 +85,9 @@ class DSV41RunaiModelStreamerLoader(EPLocalRunaiModelStreamerLoader):
     _hf_config = None
     # This EP rank while the target loads under SGLANG_TPU_DSV41_FUSED_EP_LAYOUT.
     _layout_rank = None
+    # The layout layers tag_target_layers placed (None: every listed layer); a
+    # listed layer left unplaced (the TP8 layout's hash-routed blocks) loads contiguous.
+    _placed_layers = None
     # The model being loaded; its shared Engram host tables take rows in place.
     _model = None
 
@@ -98,6 +104,7 @@ class DSV41RunaiModelStreamerLoader(EPLocalRunaiModelStreamerLoader):
 
             tagged = expert_layout.tag_target_layers(model, layout)
             self._layout_rank = int(get_parallel().moe_ep_rank)
+            self._placed_layers = expert_layout.placed_layers(model)
             logger.info(
                 "V4.1 expert layout %s: %d MoE layers placed (ep rank %d)",
                 expert_layout.layout_path(),
@@ -113,6 +120,10 @@ class DSV41RunaiModelStreamerLoader(EPLocalRunaiModelStreamerLoader):
         from sglang_tpu.models.deepseek_v41 import expert_layout
 
         layout = expert_layout.active_layout()
+        if self._placed_layers is not None:
+            # The weight loader stores an unplaced layer's experts contiguously,
+            # so it must fetch the contiguous ones too.
+            layout = {l: s for l, s in layout.items() if l in self._placed_layers}
         kept, skipped, local = set(), set(), set()
         for name in shard_of:
             keep = expert_layout.keep_expert(
@@ -168,9 +179,17 @@ class DSV41RunaiModelStreamerLoader(EPLocalRunaiModelStreamerLoader):
             tp_rank=parallel.tp_rank,
             tp_size=parallel.tp_size,
         )
+        online = bool(tables) and engram_quantize_online(self._hf_config)
         shard_of = engram_shard_of(shard_of, tables)
+        if online:
+            logger.info(
+                "V4.1 Engram tables: FP8 checkpoint rows requantized to MXFP4 while "
+                "loading (a table already MXFP4 is copied as it is)"
+            )
         shared = None if self._model is None else shared_table_rows(self._model, ranges)
-        rows = iter_row_tables(shard_of=shard_of, ranges=ranges, shared=shared)
+        rows = iter_row_tables(
+            shard_of=shard_of, ranges=ranges, shared=shared, mxfp4_online=online
+        )
         return streamed, rows
 
     def _draft_weights(self, source):

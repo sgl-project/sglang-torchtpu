@@ -168,6 +168,11 @@ def _projection_op(world: int, groups: Groups, width: int, out_features: int):
 
     # get_pallas_mesh is rank-aligned: mesh position i is distributed rank i.
     mesh = get_pallas_mesh((_AXIS,), (world,))
+    from sglang_tpu.models.deepseek_v41.fused_ep_mesh_check import check_pallas_mesh
+
+    check_pallas_mesh(
+        mesh, site="engram_columns", whole_chips=True
+    )  # SGLANG_TPU_DSV41_FUSED_EP_MESH_CHECK
     project = make_projection(mesh, groups)
 
     def _wrapped(x, w_cols, s_cols):

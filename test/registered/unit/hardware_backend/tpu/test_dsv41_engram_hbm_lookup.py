@@ -61,7 +61,8 @@ _CHECK = textwrap.dedent(
             flat[cells[r][1::2]] = -1
         return ids
 
-    def check(bounds, dim, tokens, padded, counts, mxfp4, packed=False, sc=False):
+    def check(bounds, dim, tokens, padded, counts, mxfp4, packed=False, sc=False,
+              spread=False):
         plan = engram_hbm.plan_shards(bounds, W)
         weight, scale = table(bounds, dim, mxfp4)
         ids = hashes(plan, tokens)
@@ -89,7 +90,7 @@ _CHECK = textwrap.dedent(
         put = lambda a, s: jax.device_put(a, NamedSharding(mesh, s))
         fn = jax.jit(engram_hbm.make_lookup(
             mesh, plan, dim=dim, padded_tokens=padded, mxfp4=mxfp4, packed=packed,
-            sparse_core=sc))
+            sparse_core=sc, spread_pad=spread))
         got = fn(
             put(sent.reshape(W * tokens, -1).astype(np.int32), P("model", None)),
             put(np.concatenate([s[0].numpy() for s in shards]), P("model", None)),
@@ -135,6 +136,11 @@ _CHECK = textwrap.dedent(
                     # this checks the plumbing; the kernel runs on TPU.
                     check(bounds, dim, tokens, padded, counts, mxfp4, packed=True,
                           sc=True)
+                    # Spread pad rows read other rows, which stay masked, on
+                    # every gather path.
+                    for packed, sc in ((False, False), (True, False), (True, True)):
+                        check(bounds, dim, tokens, padded, counts, mxfp4,
+                              packed=packed, sc=sc, spread=True)
 
     plan = engram_hbm.plan_shards(uneven, W)
     try:
@@ -271,6 +277,41 @@ _SC_SELECT_CHECK = textwrap.dedent(
                         return_value=types.SimpleNamespace(sparse_core=object())):
             jax.jit(fn).lower(put(np.zeros((W * tokens, 24), np.int32)), tab, sc, rk)
         assert len(calls) == want, (tokens, calls)
+
+    # Spread pad: an all-idle program (every hash row -1) sends the SparseCore
+    # N copies of lane row 0 unspread; spread, no lane row repeats more often
+    # than the wrap of N slots at the spread stride over the table forces.
+    seen = []
+    def ragged_gather_v2(x, idx, start, end):
+        calls.append(int(idx.shape[0]))
+        jax.debug.callback(lambda i: seen.append(np.asarray(i)), idx)
+        return jnp.take(x, idx, axis=0)
+    stub.ragged_gather_v2 = ragged_gather_v2
+    tokens = 16
+    # Nonzero, valid-looking shard words: every row a spread slot reads would
+    # leak into the output if the mask missed it.
+    tab_nz = put((np.arange(W * words[0] * 128, dtype=np.int32) % 997 + 1).reshape(-1, 128))
+    sc_nz = put((np.arange(W * swords[0] * 128, dtype=np.int32) % 97 + 1).reshape(-1, 128))
+    for spread in (False, True):
+        seen.clear()
+        fn = engram_hbm.make_lookup(mesh, plan, dim=256, mxfp4=True, packed=True,
+                                    sparse_core=True, spread_pad=spread)
+        with mock.patch("sglang_tpu.pallas_export.get_tpu_info_or_none",
+                        return_value=types.SimpleNamespace(sparse_core=object())):
+            out = jax.block_until_ready(jax.jit(fn)(
+                put(np.full((W * tokens, 24), -1, np.int32)), tab_nz, sc_nz, rk))
+        # Idle-rank -1 rows stay masked: zero payload words, invalid scale words.
+        out = np.asarray(out).reshape(W * tokens, 24 * (32 + 2))
+        assert (out[:, : 24 * 32] == 0).all() and (out[:, 24 * 32 :] == -1).all(), spread
+        assert len(seen) == 2 * W, len(seen)
+        n = seen[0].size
+        for idx in seen:
+            top = np.bincount(idx).max()
+            if spread:
+                stride = 128 // 2  # the scale table's rows per lane row
+                assert top <= -(-n * stride // plan.rows), (top, n, plan.rows)
+            else:
+                assert top == n and idx.max() == 0, (top, n)
     print("SC_SELECT_OK")
     """
 )

@@ -70,7 +70,8 @@ logger = logging.getLogger(__name__)
 ForwardBatch.tpu_engram_local_ids = None
 ForwardBatch.tpu_engram_staged = None
 # The HBM lookup op of an embedding engram_hbm.attach_shard put in HBM, with
-# its tpu_hbm_table / tpu_hbm_scales / tpu_hbm_rank buffers; None otherwise.
+# its tpu_hbm_table / tpu_hbm_scales / tpu_hbm_rank (and with the row-range operand, tpu_hbm_range)
+# buffers; None otherwise.
 EngramEmbedding.tpu_hbm_op = None
 
 _INVALID_SCALE = 255
@@ -422,65 +423,6 @@ def packed_row_words(
     return padded_tokens * (row_bytes // 4)
 
 
-# SGLANG_TPU_DSV41_ENGRAM_PACK_THREADS = N > 0: gathers of at least
-# SGLANG_TPU_DSV41_ENGRAM_PACK_THREADS_MIN_ROWS rows (extend-size chunks) use
-# torch.index_select on N intra-op threads instead of single-threaded NumPy:
-# a gather of random rows of the 92 GiB shmem table is TLB/DRAM-latency bound,
-# and parallel misses overlap. Small (verify) gathers keep the NumPy path,
-# whose per-call cost is fixed overhead. Threads inherit the rank's CPU set.
-_PACK_THREADS_STATE: dict[str, Any] = {"threads": None, "calls": 0, "ms": 0.0}
-
-
-def _pack_threads_config() -> tuple[int, int]:
-    from sglang_tpu.envs import envs
-
-    return (
-        int(envs.SGLANG_TPU_DSV41_ENGRAM_PACK_THREADS.get() or 0),
-        int(envs.SGLANG_TPU_DSV41_ENGRAM_PACK_THREADS_MIN_ROWS.get() or 0),
-    )
-
-
-def _engage_pack_threads(requested: int) -> int:
-    threads = _PACK_THREADS_STATE["threads"]
-    if threads is None:
-        import os
-
-        try:
-            cpus = len(os.sched_getaffinity(0))
-        except (AttributeError, OSError):
-            cpus = os.cpu_count() or 1
-        threads = max(1, min(requested, cpus))
-        if torch.get_num_threads() != threads:
-            torch.set_num_threads(threads)
-        _PACK_THREADS_STATE["threads"] = threads
-        logger.info(
-            "Engram pack threads engaged: %d intra-op threads (requested %d, "
-            "%d CPUs in this rank's affinity set)",
-            torch.get_num_threads(),
-            requested,
-            cpus,
-        )
-    return threads
-
-
-def _gather_rows_threaded(table: torch.Tensor, local: np.ndarray) -> np.ndarray:
-    """``np.take(table_bytes, local, axis=0)`` on torch's intra-op threads."""
-    import time
-
-    start = time.perf_counter()
-    out = torch.index_select(table, 0, torch.from_numpy(local)).numpy()
-    state = _PACK_THREADS_STATE
-    state["calls"] += 1
-    state["ms"] += (time.perf_counter() - start) * 1e3
-    if state["calls"] % 2000 == 0:
-        logger.info(
-            "Engram pack threads: %d large gathers, %.3f ms per gather",
-            state["calls"],
-            state["ms"] / state["calls"],
-        )
-    return out
-
-
 def pack_rows(
     weight: torch.Tensor,
     scale: torch.Tensor,
@@ -535,22 +477,10 @@ def pack_rows(
         local = indices.detach().numpy().astype(np.int64, copy=False) - row_start
         owned = (local >= 0) & (local < rows)
         local = np.clip(local, 0, rows - 1).reshape(-1)
-        threads, min_rows = _pack_threads_config()
-        threaded = threads > 0 and local.size >= max(min_rows, 1)
-        if threaded:
-            _engage_pack_threads(threads)
-            raw = _gather_rows_threaded(weight.detach().view(torch.uint8), local)
-        else:
-            raw = np.take(weight.detach().view(torch.uint8).numpy(), local, axis=0)
+        raw = np.take(weight.detach().view(torch.uint8).numpy(), local, axis=0)
         scales = np.take(scale.detach().view(torch.uint8).numpy(), local, axis=0)
         scales[~owned.reshape(-1)] = _INVALID_SCALE
-        if threaded:
-            # The interleave copy into the slot rows also on the intra-op threads.
-            torch.from_numpy(packed)[:tokens, :raw_bytes].copy_(
-                torch.from_numpy(raw).view(tokens, raw_bytes)
-            )
-        else:
-            packed[:tokens, :raw_bytes] = raw.reshape(tokens, raw_bytes)
+        packed[:tokens, :raw_bytes] = raw.reshape(tokens, raw_bytes)
         packed[:tokens, raw_bytes : raw_bytes + scale_bytes] = scales.reshape(
             tokens, scale_bytes
         )
@@ -916,11 +846,7 @@ class HostEngramCoordinator:
         return (tuple(requests), next_starts, list(lengths))
 
     def _reserve_upload(
-        self,
-        layer_index: int,
-        padded_tokens: int,
-        *,
-        avoid: PreparedEngramUpload | None = None,
+        self, layer_index: int, padded_tokens: int
     ) -> PreparedEngramUpload:
         by_tokens = self._uploads_by_layer[layer_index]
         slots = by_tokens.get(padded_tokens)
@@ -937,10 +863,6 @@ class HostEngramCoordinator:
                 for _ in range(2)
             ]
             by_tokens[padded_tokens] = slots
-        if avoid is not None:
-            # The other slot of the pair, even the last forward's: start() waits
-            # for that forward before overwriting it.
-            return next(slot for slot in slots if slot is not avoid)
         last = self._last_bucket_upload.get((layer_index, padded_tokens))
         return next(slot for slot in slots if slot is not last)
 
@@ -1488,145 +1410,6 @@ class HostEngramCoordinator:
         hashes[:, layers] = part
         return hashes
 
-    def stage_mixed(
-        self, padded_tokens: int, rows: Any
-    ) -> tuple[tuple[torch.Tensor, ...], list[PreparedEngramUpload], int]:
-        """Hash and stage a fused mixed prefill + verify forward (``rows``:
-        mixed_step.MixedHostRows): its prompt rows as an extend, with their
-        history commit now, then its verify rows as a verify, which commit
-        nothing here (DSpark's commit defers the accepted tokens' commit).
-
-        The next-chunk prefetch survives: a prompt part that is the prefetched
-        chunk takes its hashes and upload slots (the verify rows are packed into
-        them after the prompt rows); otherwise a prefetch on this bucket keeps
-        its slots and this forward stages through the other slot of the pair.
-        """
-        flush_engram_commits(self._hasher)
-        history = self._hasher.history
-        n1 = self.ngram - 1
-        if history is None or history.ndim != 2 or history.shape[1] != n1:
-            raise RuntimeError(
-                "Host Engram stages a fused mixed forward from EngramHasher.history."
-            )
-        self._discard_staged_uploads()
-        shape = self.tables["offsets"].shape
-        # Verify rows first: they read the history the prompt commit writes
-        # (other requests' slots).
-        verify_rows = rows.verify_rows
-        if verify_rows:
-            tokens = rows.verify_tokens.detach().to("cpu")[:verify_rows]
-            verify_hashes = hash_on_host(
-                verify_inputs_from_host(
-                    history,
-                    tokens,
-                    rows.verify_positions,
-                    rows.verify_slots,
-                    block=rows.num_verify_rows,
-                    ngram=self.ngram,
-                ),
-                **self.tables,
-                pad_id=self.pad_id,
-                image_token_id=self.image_token_id,
-            )
-        else:
-            verify_hashes = torch.empty((0, *shape), dtype=torch.int64)
-        requests = list(rows.prompt_reqs)
-        starts = [int(x) for x in rows.prompt_starts]
-        lengths = [int(x) for x in rows.prompt_lengths]
-        if any(
-            s + n > len(req.origin_input_ids) + len(req.output_ids)
-            for req, s, n in zip(requests, starts, lengths, strict=True)
-        ):
-            raise NotImplementedError(
-                "A fused mixed step requires host-resident prompt chunk tokens"
-            )
-        prefetched = self._prefetch
-        hit = (
-            prefetched is not None
-            and bool(requests)
-            and prefetched.matches(requests, starts, lengths, self.ngram)
-        )
-        reuse: dict[int, PreparedEngramUpload] | None = None
-        keep: _EngramPrefetch | None = None
-        if hit:
-            self._prefetch = None
-            prompt_inputs, prompt_hashes = prefetched.inputs, prefetched.hashes
-            if prefetched.padded_tokens == padded_tokens:
-                reuse = dict(prefetched.uploads)
-            else:
-                prefetched.discard()
-        else:
-            prompt_inputs = capture_inputs(
-                requests, starts, lengths, self.ngram
-            ).resolve(None)
-            prompt_hashes = hash_on_host(
-                prompt_inputs,
-                **self.tables,
-                pad_id=self.pad_id,
-                image_token_id=self.image_token_id,
-            )
-            if prefetched is not None and prefetched.padded_tokens == padded_tokens:
-                keep = prefetched
-        prompt_rows = int(prompt_hashes.shape[0])
-        hashes = torch.cat([prompt_hashes, verify_hashes])
-        if hashes.shape[0] > padded_tokens:
-            raise ValueError("Host Engram rows exceed the padded local token count")
-        # The prompt rows' history commit, as an extend's (stage_all).
-        row_end, commit = 0, []
-        for slot, length in zip(rows.prompt_slots, lengths, strict=True):
-            if length <= 0:
-                continue
-            row_end += length
-            commit.append((int(slot), row_end - 1))
-        self._step_inputs = prompt_inputs
-        self._history_commit = commit
-        self._commit_history()
-        self._step_inputs = None
-        # The next prompt chunk of an unfolded prompt part prefetches after the
-        # forward (finish_forward), as after an extend.
-        self._next_prompt_spec = (
-            self._next_prompt_prediction(requests, starts, lengths)
-            if requests and not rows.prompt_folded
-            else None
-        )
-        uploads: list[tuple[int, PreparedEngramUpload]] = []
-        for layer_index, _ in self.embeddings:
-            if reuse is not None:
-                upload = reuse[layer_index]
-                if verify_rows:
-                    words = self._layer_words(layer_index, 1)
-                    host = upload.acquire()
-                    self._fill_layer(
-                        layer_index,
-                        verify_hashes[:, layer_index],
-                        padded_tokens=verify_rows,
-                        out=host[
-                            prompt_rows * words : (prompt_rows + verify_rows) * words
-                        ],
-                    )
-                    upload.start()
-            else:
-                upload = self._reserve_upload(
-                    layer_index,
-                    padded_tokens,
-                    avoid=None if keep is None else keep.uploads.get(layer_index),
-                )
-                self._fill_layer(
-                    layer_index,
-                    hashes[:, layer_index],
-                    padded_tokens=padded_tokens,
-                    out=upload.acquire(),
-                )
-                upload.start()
-            uploads.append((layer_index, upload))
-        ordered: list[PreparedEngramUpload] = []
-        for layer_index, upload in uploads:
-            upload.activate()
-            self._active_uploads[layer_index] = upload
-            self._last_bucket_upload[(layer_index, padded_tokens)] = upload
-            ordered.append(upload)
-        return tuple(upload.device for upload in ordered), ordered, int(shape[1])
-
     def stage_from_hashes(
         self, hashes: torch.Tensor, padded_tokens: int
     ) -> tuple[tuple[torch.Tensor, ...], list[PreparedEngramUpload], int]:
@@ -1965,8 +1748,16 @@ def _hbm_packed_rows(embedding, hash_words: torch.Tensor, heads: int) -> torch.T
         hash_ids,
         embedding.tpu_hbm_table,
         embedding.tpu_hbm_scales,
-        embedding.tpu_hbm_rank,
+        hbm_lookup_operand(embedding),
     )
+
+
+def hbm_lookup_operand(embedding) -> torch.Tensor:
+    """The HBM lookup op's fourth operand, for every caller: the [1, 2] row range
+    when attach_shard built the range-operand op (ENGRAM_GLUE_FUSE, MXFP4),
+    else the [1, 1] rank."""
+    rng = getattr(embedding, "tpu_hbm_range", None)
+    return embedding.tpu_hbm_rank if rng is None else rng
 
 
 def collect_output_tensors(
@@ -2336,37 +2127,18 @@ def _to_host(t: torch.Tensor, non_blocking: bool) -> torch.Tensor:
 def _read_to_host(
     tensors: Sequence[torch.Tensor], *, non_blocking: bool = False
 ) -> list[torch.Tensor]:
-    """``tensors`` on the host, one read per dtype (concatenated on the device).
-
-    Without SGLANG_TPU_DSV41_ENGRAM_BATCH_INT64 only int32 joins a batch and
-    64-bit tensors are read one by one. A concatenation needs no cast, but if a
-    64-bit one fails to lower, that group falls back to separate reads."""
-    from sglang_tpu.envs import envs as tpu_envs
-
-    dtypes = (torch.int32, torch.int64)
-    if not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_BATCH_INT64.get():
-        dtypes = (torch.int32,)
+    """``tensors`` on the host; the int32 device ones in one read (concatenated
+    on the device), others one by one."""
     out: list = list(tensors)
-    for dtype in dtypes:
-        batch = [
-            i
-            for i, t in enumerate(tensors)
-            if t.device.type != "cpu" and t.dtype == dtype
-        ]
-        if len(batch) < 2:
-            continue
-        try:
-            flat = _to_host(
-                torch.cat([tensors[i].reshape(-1) for i in batch]), non_blocking
-            )
-        except RuntimeError:
-            if dtype == torch.int32:
-                raise
-            logger.warning(
-                "Engram read: the int64 batch failed; reading separately",
-                exc_info=True,
-            )
-            continue
+    batch = [
+        i
+        for i, t in enumerate(tensors)
+        if t.device.type != "cpu" and t.dtype == torch.int32
+    ]
+    if len(batch) > 1:
+        flat = _to_host(
+            torch.cat([tensors[i].reshape(-1) for i in batch]), non_blocking
+        )
         offset = 0
         for i in batch:
             n = tensors[i].numel()
