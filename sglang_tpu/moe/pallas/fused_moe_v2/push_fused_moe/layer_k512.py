@@ -931,7 +931,9 @@ def fused_ep_moe_push(
         )
     if small_rung_max_rows < 0:
         raise ValueError(f"small_rung_max_rows must be >= 0; got {small_rung_max_rows}")
-    if small_rung and t_local <= small_rung_max_rows:
+    # K32Z emits its own rung ladder (host.k32z_tile_height_rungs) and takes no
+    # override: the decode rung is a K512 ladder option, off for K32Z builds.
+    if small_rung and t_local <= small_rung_max_rows and k32z_gate_up_bits is None:
         height_rungs_override += int(small_rung) * SMALL_RUNG_UNIT
     if small_rung:
         # Engaged only when the rung changes the kernel's ladder (a rung equal
@@ -1889,6 +1891,11 @@ def fused_ep_moe_push(
         key += (("shared_absmax_reuse", True),)
     if w1_trim:
         key += (("w1_trim", True),)
+    # The large schedule changes the kernel's arguments (early ship, deferred
+    # push, run semaphores), so a cached closure must not cross it.
+    large = large_schedule_options(t_local, large_schedule_min_rows, ep)
+    if large:
+        key += (("large_schedule", tuple(sorted(large.items()))),)
     if pair_tables_v2_on():
         key += (("pair_tables_v2", True),)
     returns_shared = has_shared and shared_output_scale is None

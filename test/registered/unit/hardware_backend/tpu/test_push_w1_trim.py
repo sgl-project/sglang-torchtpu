@@ -421,3 +421,42 @@ def test_small_rung_refuses_negative_values(monkeypatch):
     """A negative SMALL_RUNG (or override) would encode a negative tile height."""
     with pytest.raises(ValueError, match="small_rung must be >= 0"):
         _op_jaxpr(16, False, monkeypatch, extra={SMALL: -16})
+
+
+def test_small_rung_is_off_for_k32z_builds():
+    """K32Z runs the K512 push path with its own rung ladder and refuses any tile
+    override: SMALL_RUNG (on in the DP8 recipes) must leave a K32Z decode build
+    alone instead of failing its trace."""
+    from sglang_tpu.moe.pallas.fused_moe_v2 import host
+
+    if len(jax.devices()) < EP:
+        pytest.skip(f"needs {EP} host devices (XLA_FLAGS set before jax import)")
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:EP]), ("ep",))
+    shard, rep = NamedSharding(mesh, P("ep")), NamedSharding(mesh, P())
+    inter = LOGICAL
+    geo = host.k32z_table_geometry(HID, inter)
+    e, t = EP * G, EP * 16
+    sds = jax.ShapeDtypeStruct
+    args = (
+        sds((t, HID), jnp.bfloat16, sharding=shard),
+        sds((t, e), jnp.float32, sharding=shard),
+        sds((e, HID, 2 * inter), jnp.float4_e2m1fn, sharding=shard),
+        sds((e, inter, HID), jnp.float4_e2m1fn, sharding=shard),
+        sds((e * geo.rows1, geo.cols1), jnp.uint8, sharding=shard),
+        sds((e * geo.rows2, geo.cols2), jnp.uint8, sharding=shard),
+        sds((e,), jnp.float32, sharding=rep),
+    )
+    with contextlib.ExitStack() as stack:
+        for name, value in {**RECIPE, SMALL: 16}.items():
+            stack.enter_context(getattr(tpu_envs, name).override(value))
+        stack.enter_context(_tpu7x())
+        layer_k512._LAYER_SM_CACHE.clear()
+        op = fe.make_fused_ep_moe(
+            mesh,
+            expert_format="k32z",
+            dispatch="push",
+            jit=False,
+            logical_intermediate_size=inter,
+        )
+        jax.make_jaxpr(op)(*args)
+        layer_k512._LAYER_SM_CACHE.clear()
