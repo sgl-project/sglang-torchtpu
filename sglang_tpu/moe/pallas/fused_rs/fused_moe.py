@@ -304,15 +304,17 @@ def moe_gmm_local_rs_nodedup(
     # slices forward. Altering this dataflow can halt the compiled graph. This
     # should not be interpreted as evidence that routing IDs differ across
     # ranks; the ablations establish a lowering dependency, not its root cause.
-    # The psum runs in f32: bf16 only represents expert IDs up to 256 exactly.
+    # bf16 represents expert IDs exactly only up to 256; larger counts psum in f32.
     # TODO: Remove this block once the mixed communicating-Pallas core halt is
     # fixed at its root cause:
     # https://github.com/sgl-project/sglang-torchtpu/issues/308
     # https://github.com/google-pytorch/torch_tpu/issues/2794
     if not sp_enabled and group_sizes is None:
         route_source = my_id == 0
+        id_range = num_local_experts if expert_tp else num_experts
+        route_dtype = jnp.float32 if id_range > 256 else jnp.bfloat16
         routing = jnp.stack(
-            (topk_indices.astype(jnp.float32), topk_weights.astype(jnp.float32)),
+            (topk_indices.astype(route_dtype), topk_weights.astype(route_dtype)),
             axis=-1,
         )
         routing = jax.lax.psum(
