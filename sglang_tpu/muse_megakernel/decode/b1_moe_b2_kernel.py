@@ -4838,6 +4838,12 @@ def resolve_step_c_rpa_plan(
             and (
                 (eff_b >= 256 and pages_per_seq <= 272)
                 or (k2_fused and getattr(cfg_rpa, "quest_top_k", 0) > 0 and eff_b == 64)
+                or (
+                    (not k2_fused)
+                    and 32 <= eff_b <= 64
+                    and (pages_per_seq * page_size) >= 65536
+                    and "s2" not in raw_toks
+                )
             )
         )
         bd4_lc_c16k = (
@@ -4939,7 +4945,7 @@ def resolve_step_c_rpa_plan(
             base_chunks = (4096, 8192)
         elif (
             kv_pack_bd4
-            and eff_b >= 64
+            and (eff_b >= 64 or prefer_bd4_lc_c8k)
             and pages_per_seq >= 16
             and (not explicit_ring_c4k)
         ) or d2_b256_c8k or d2_b8_b16_lc_c8k or d2_b128_lc_c8k:
@@ -4977,7 +4983,7 @@ def resolve_step_c_rpa_plan(
                 slot_grp_pairs = ((4, 4), (3, 4), (cfg_rpa.num_slots, 2), (2, 4))
             elif bd4_8k_s4 and c_chunk == 8192:
                 slot_grp_pairs = ((4, 4), (3, 4), (cfg_rpa.num_slots, 2), (2, 4))
-            elif kv_pack_bd4 and eff_b >= 64 and (
+            elif kv_pack_bd4 and (eff_b >= 64 or (prefer_bd4_lc_c8k and eff_b >= 32)) and (
                 cfg_rpa.num_slots >= 3
                 or (prefer_bd4_lc_c8k and c_chunk == 8192 and "s2" not in raw_toks)
             ):

@@ -8467,7 +8467,14 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
             kv_pack_bd4=True, b_tokens=64, max_num_seqs=64,
         )
         self.assertTrue(ok_stepc_lc)
-        self.assertEqual((cfg_stepc_lc.chunk_sz, cfg_stepc_lc.num_slots, cfg_stepc_lc.ring_group_size, slot_stepc_lc), (16384, 2, 4, 128))
+        self.assertEqual((cfg_stepc_lc.chunk_sz, cfg_stepc_lc.num_slots, cfg_stepc_lc.ring_group_size, slot_stepc_lc), (8192, 3, 4, 64))
+        cfg_stepc_lc_k2, _, slot_stepc_lc_k2, _, ok_stepc_lc_k2 = resolve_step_c_rpa_plan(
+            "tp16,w8,c1024,batchfull,dyn4k",
+            sliding_window=None, pages_per_seq=128, phys_page_rows=128,
+            kv_pack_bd4=True, b_tokens=64, max_num_seqs=64, k2_fused=True,
+        )
+        self.assertTrue(ok_stepc_lc_k2)
+        self.assertEqual((cfg_stepc_lc_k2.chunk_sz, cfg_stepc_lc_k2.num_slots, cfg_stepc_lc_k2.ring_group_size, slot_stepc_lc_k2), (16384, 2, 4, 128))
 
         # 2. Eager race + NaN + 0x7F KV-poison parity.
         rng = np.random.default_rng(20264201)
@@ -14594,7 +14601,9 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
         # 1. Planner & parse_decode_fast_config checks for live mode string vs explicit opt-outs.
         rm_live = "tp16,w8,c4096,shared64,q256,pbf16,batchfull,shfp8,foldcol,batch4,swanoz,noquest"
         for b_sz, pps_f, pg_hbm, want in (
-            (64, 544, False, ("ring4k", 16384, 2, 4)),
+            (32, 544, False, ("ring4k", 8192, 3, 4)),
+            (64, 544, False, ("ring4k", 8192, 3, 4)),
+            (64, 128, False, ("ring4k", 8192, 3, 4)),
             (128, 544, False, ("ring4k", 16384, 2, 4)),
             (256, 544, True, ("ring4k", 16384, 2, 4)),
             (384, 544, True, ("ring4k", 16384, 2, 4)),
@@ -14654,6 +14663,23 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
             )
             self.assertTrue(ok_opt)
             self.assertEqual(c_opt.chunk_sz, 4096, (rm_opt, pps_o))
+
+        c_opt16, _, _, _, ok_opt16 = mkb.resolve_step_c_rpa_plan(
+            f"{rm_live},c16384",
+            sliding_window=None,
+            pages_per_seq=544,
+            phys_page_rows=128,
+            kv_pack_bd4=True,
+            b_tokens=64,
+            max_num_seqs=64,
+            shared_group_size=0,
+            has_shared_prefix=False,
+            allow_large_b=False,
+            world_size=16,
+            k2_fused=False,
+        )
+        self.assertTrue(ok_opt16)
+        self.assertEqual((c_opt16.loop_kind, c_opt16.chunk_sz, c_opt16.num_slots, c_opt16.ring_group_size), ("ring4k", 16384, 2, 4))
 
         # 2. Race/NaN Interpret check for _stream_q_512 hoisted FP8 Q quantization across BD4 SH128/256 & D2 SH64.
         ip_race = pltpu.InterpretParams(
