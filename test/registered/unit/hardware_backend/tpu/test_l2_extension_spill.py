@@ -7,16 +7,13 @@ Real unified radix trees on fake host pools whose native transfers copy
 bytes; one prefill rank and one decode rank with a real slab agent.
 """
 
-import functools
 import unittest
-from contextlib import contextmanager
 from unittest.mock import patch
 
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
-from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
-from sglang_tpu.disaggregation.l2_extension import hooks, spill_engine
+from sglang_tpu.disaggregation.l2_extension import spill_engine
 from sglang_tpu.disaggregation.l2_extension.context import NodeHashes
 from sglang_tpu.disaggregation.l2_extension.remote_index import (
     RemoteIndex,
@@ -42,6 +39,7 @@ from sglang_tpu.testing.l2_extension import (
     FakeClock,
     FakeNetwork,
     bare_manager,
+    eviction_hook,
     fake_slab,
     host_only_path,
     prefill_extension,
@@ -177,20 +175,6 @@ class _Req:
         self.routing_key = None
 
 
-@contextmanager
-def _eviction_hook(cache, extension):
-    """The host-leaf eviction hook, installed for this test only."""
-    hooks._by_core[cache.tree_core] = extension
-    upstream = UnifiedTreeCore._evict_host_leaf
-
-    @functools.wraps(upstream)
-    def wrapped(core, node, *args, **kwargs):
-        return hooks._evict_host_leaf(upstream, core, node, *args, **kwargs)
-
-    with patch.object(UnifiedTreeCore, "_evict_host_leaf", wrapped):
-        yield
-
-
 class SpillFixture:
     page_size = 1
 
@@ -271,14 +255,14 @@ class TestSpillEngine(SpillFixture, CustomTestCase):
         self.step()
         self.settle_slab()
         self.step()
-        with _eviction_hook(self.cache, self.ext):
+        with eviction_hook(self.cache, self.ext):
             self.cache.evict_host(8)
         self.assertIsNotNone(root_node(self.cache, 100))
         self.assertEqual(self.ext.spill.stats["spilled_evicted_tokens"], 8)
         self.assertEqual(self.ext.spill.stats["evicted_unspilled_tokens"], 0)
 
     def test_eviction_without_a_decode_is_counted_lost_with_a_ghost(self):
-        with _eviction_hook(self.cache, self.ext):
+        with eviction_hook(self.cache, self.ext):
             self.cache.evict_host(8)
         self.assertEqual(self.ext.spill.stats["evicted_unspilled_no_grant"], 8)
         self.assertEqual(self.ext.ctx.policy.stats["ghosts"], 1)
@@ -286,7 +270,7 @@ class TestSpillEngine(SpillFixture, CustomTestCase):
     def test_leaf_in_flight_stays_in_host_ram(self):
         self.grant()
         self.step()
-        with _eviction_hook(self.cache, self.ext):
+        with eviction_hook(self.cache, self.ext):
             freed = self.cache.evict_host(16)
         self.assertEqual(freed, 0)
 
