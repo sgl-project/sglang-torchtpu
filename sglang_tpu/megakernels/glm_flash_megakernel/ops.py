@@ -356,8 +356,7 @@ class GlmFlashMegakernel:
                 table_pages=table_pages,
                 embed_2d=True,
                 km_tile=km_tile,
-                slots=2 if big else 4,
-                km_slots=2 if big else 3 if mid else 4,
+                km_slots=3 if big or mid else 4,
                 unroll_periods=unroll,
                 single_slab=big or mid,
                 context_parallel=self.cp,
@@ -366,6 +365,8 @@ class GlmFlashMegakernel:
                 raw_ring_pages_cnt=self.raw_ring_pages_cnt,
                 mla_shards=self.mla_shards,
                 index_shards=self.index_shards,
+                # One request: the per-request path (the batched one is slower there).
+                dsa_batch=not self.cp and b > 1,
             )
 
         self.cfgs = {b: cfg_for(b) for b in _buckets(self.call_req, batch_sizes)}

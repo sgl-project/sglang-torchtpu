@@ -3,6 +3,7 @@
 """GLM-5.3-Flash megakernel: served configs fit VMEM at tp8, and the split latent cache's
 ownership math matches serving's layout (host only)."""
 
+import dataclasses
 import itertools
 import json
 import math
@@ -115,12 +116,14 @@ class TestGlmFlashMegakernelConfig(CustomTestCase):
                     n_query=n_query,
                     n_req=n_req,
                     embed_2d=True,
-                    slots=2 if big else 4,
-                    km_slots=2 if big else 3 if mid else 4,
+                    slots=4,
+                    km_slots=3 if big or mid else 4,
                     single_slab=big or mid,
                     unroll_periods=big or (mid and n_query > 4),
                     context_parallel=shards > 1,
                     mla_shards=shards,
+                    # As served: batched, request-parallel DSA on a whole cache.
+                    dsa_batch=shards == 1 and n_req > 1,
                 )
                 shapes = D.scratch_shapes(spec, KernelLayout(spec, 8), cfg)
                 vmem = sum(
@@ -201,6 +204,12 @@ class TestGlmFlashMegakernelConfig(CustomTestCase):
         self.assertEqual(
             D.gather_dims(spec, D.KernelConfig(max_len=4096, n_query=9))[2], 38
         )
+        on = dict(dsa_batch=True)
+        cfg = D.KernelConfig(max_len=4096, n_query=4, n_req=4, **on)
+        self.assertTrue(D.dsa_rp(cfg, 8))
+        self.assertFalse(D.dsa_rp(dataclasses.replace(cfg, n_req=1), 8))
+        # More requests than chips (plain decode): every chip selects every request.
+        self.assertFalse(D.dsa_rp(D.KernelConfig(max_len=4096, n_req=16, **on), 8))
 
 
 if __name__ == "__main__":
