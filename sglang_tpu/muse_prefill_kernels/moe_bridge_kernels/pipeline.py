@@ -2704,17 +2704,185 @@ def fused_moe_full_bridge_and_ffn(
             and int(tkp_cfg.shape[0]) == 10
             and _env_has_bounded_topk_prune()
         )
+        from sglang_tpu.moe.pallas.fused_rs_muse.prefill_gmm_opts import (
+            resolve_static_fp8_lhs_scale,
+        )
+
+        _stream_bf16_env = getattr(
+            envs, "SGLANG_TPU_MUSE_KERNEL_PREFILL_STREAM_BF16", None
+        )
+        eff_stream_bf16 = bool(
+            stream_bf16
+            or (_stream_bf16_env is not None and _stream_bf16_env.get())
+        )
+        stream_s_b2 = (
+            stream_s.astype(jnp.bfloat16) if eff_stream_bf16 else stream_s
+        )
+        hidden_states_scale = None
+        _pq_lhs_raw = int(
+            envs.SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8.get() or 0
+        )
+        _static_fp8_lhs_scale = resolve_static_fp8_lhs_scale(
+            _pq_lhs_raw,
+            envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS.get(),
+        )
+        _pq_lhs_mode = (
+            (_pq_lhs_raw if _pq_lhs_raw > 0 else 6)
+            if _static_fp8_lhs_scale > 0.0
+            else _pq_lhs_raw
+        )
+        _min_pq_m = 8192 if _pq_lhs_mode >= 7 else 16384
+        _use_pq_lhs_fp8 = (
+            _pq_lhs_mode >= 1
+            and not ep_tp2_mode
+            and (ep_size * t_local * topk) >= _min_pq_m
+            and (
+                (
+                    jnp.dtype(w1_l.dtype) == jnp.float4_e2m1fn
+                    and int(envs.SGLANG_TPU_MUSE_KERNEL_FP4_LHS_QBS.get() or 0)
+                    >= he_dim
+                )
+                or (
+                    jnp.dtype(w1_l.dtype) == jnp.float8_e4m3fn
+                    and int(envs.SGLANG_TPU_MUSE_KERNEL_FP8_LHS_QBS.get() or 0)
+                    >= he_dim
+                )
+            )
+        )
+        _eff_ag_fp4_scale = float(ag_fp4_scale)
+        if _eff_ag_fp4_scale == 0.0:
+            _raw_ag_fp4 = float(
+                envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_AG_FP4.get() or 0.0
+            )
+            if _raw_ag_fp4 != 0.0:
+                _eff_ag_fp4_scale = _raw_ag_fp4
+        if _eff_ag_fp4_scale < 0.0:
+            raise ValueError(
+                f"ag_fp4_scale must be >= 0.0, got {_eff_ag_fp4_scale}"
+            )
+        _b2_fp4_kw = {}
+        if _eff_ag_fp4_scale > 0.0:
+            if (
+                "emit_nvfp4_static_scale"
+                not in inspect.signature(pallas_fused_b1_b2_wpool_quant).parameters
+            ):
+                raise ValueError(
+                    "ag_fp4_scale requires kernel_b2.pallas_fused_b1_b2_wpool_quant "
+                    "to accept emit_nvfp4_static_scale"
+                )
+            _b2_fp4_kw = {"emit_nvfp4_static_scale": _eff_ag_fp4_scale}
+            _use_pq_lhs_fp8 = not ep_tp2_mode
+            if _pq_lhs_mode < 5:
+                _pq_lhs_mode = _pq_lhs_raw if _pq_lhs_raw >= 5 else 6
+            if _static_fp8_lhs_scale <= 0.0:
+                _static_fp8_lhs_scale = resolve_static_fp8_lhs_scale(6, None)
+        _use_static_fp8_lhs = _use_pq_lhs_fp8 and _static_fp8_lhs_scale > 0.0
+        _b2_direct_fp8_1pass = _use_pq_lhs_fp8 and (
+            _pq_lhs_mode == 4
+            or (
+                _use_static_fp8_lhs
+                and (
+                    fused_b1_b2_mode in (1, 2)
+                    or (t_local % 256 != 0)
+                    or (t_local == 256)
+                    or (t_local == 512 and ep_size >= 16)
+                )
+            )
+        )
+        _b2_direct_fp8_2half = (
+            _use_pq_lhs_fp8
+            and not _b2_direct_fp8_1pass
+            and _pq_lhs_mode >= 5
+        )
+        _b2_pow2_env = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_B2_POW2_CHUNKS", None)
+        _use_b2_pow2 = bool(
+            _b2_direct_fp8_2half and _b2_pow2_env is not None and _b2_pow2_env.get()
+        )
+        _pipe_chunks_env = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS", None)
+        _pipe_chunks_raw = (
+            str(_pipe_chunks_env.get() or "").strip()
+            if _pipe_chunks_env is not None
+            else ""
+        )
+        _pipe_chunks_spec = _pipe_chunks_raw.lower()
+        _use_fused_b2_ag = bool(
+            fused_b1_b2_mode in (3, 4)
+            and not _b2_direct_fp8_1pass
+            and (t_local % 128 == 0)
+            and (
+                (
+                    _use_static_fp8_lhs
+                    and (
+                        _pipe_chunks_spec == "fused"
+                        or (
+                            ep_size == 16
+                            and (
+                                (_pipe_chunks_spec == "auto" and t_local < 4096)
+                                or (
+                                    not _pipe_chunks_spec
+                                    and envs.SGLANG_TPU_MUSE_KERNEL_XOR1_AG_MOE.get()
+                                    >= 2
+                                )
+                            )
+                        )
+                    )
+                )
+                or (
+                    _use_pq_lhs_fp8
+                    and _pq_lhs_mode >= 5
+                    and _pipe_chunks_spec == "fused"
+                )
+            )
+            and len(resolve_b2_ag_wave_schedule(t_local // 128, ep_size)) > 0
+        )
+        _pipe_chunks = (
+            None
+            if _use_fused_b2_ag
+            else (
+                _resolve_b2_pipe_chunks(_pipe_chunks_raw, t_local, ep_size=ep_size)
+                if (
+                    (_use_pq_lhs_fp8 and _pq_lhs_mode >= 5 and not _b2_direct_fp8_1pass)
+                    and fused_b1_b2_mode in (3, 4)
+                    and _pipe_chunks_env is not None
+                )
+                else None
+            )
+        )
+        _overlap_eligible_common = bool(
+            _pipe_chunks is not None
+            and not _has_topk_prune
+            and not ep_tp2_mode
+            and not _b2_direct_fp8_1pass
+            and _use_static_fp8_lhs
+        )
+        _use_c64k_2x_overlap = bool(
+            _overlap_eligible_common
+            and ep_size >= 16
+            and t_local == 4096
+            and next_in_gather_rows == 0
+        )
         _size_m_p = ep_size * t_local * topk
         _mc_n_chunks, _mc_c_tok = (
-            _resolve_moe_micro_chunks(t_local, ep_size, topk)
-            if (
-                not ep_tp2_mode
-                and _size_m_p > _MOE_MICRO_CHUNK_MAX_SAFE_M
-                and (ep_size < 16 or not _has_topk_prune)
+            (2, 2048)
+            if _use_c64k_2x_overlap
+            else (
+                _resolve_moe_micro_chunks(t_local, ep_size, topk)
+                if (
+                    not ep_tp2_mode
+                    and _size_m_p > _MOE_MICRO_CHUNK_MAX_SAFE_M
+                    and (ep_size < 16 or not _has_topk_prune)
+                )
+                else (1, t_local)
             )
-            else (1, t_local)
         )
         _needs_moe_micro_chunk = _mc_n_chunks > 1
+        _use_2x_ag_overlap = bool(
+            _overlap_eligible_common
+            and _needs_moe_micro_chunk
+            and _mc_n_chunks == 2
+            and (_mc_c_tok * 2 == t_local)
+            and ((t_local >= 8192) or _use_c64k_2x_overlap)
+        )
 
         def _query_kernel_tile_m(
             n_groups_q: int, size_m_override: int | None = None
@@ -3161,101 +3329,6 @@ def fused_moe_full_bridge_and_ffn(
                 half_idx=half_idx,
             )
 
-        from sglang_tpu.moe.pallas.fused_rs_muse.prefill_gmm_opts import (
-            resolve_static_fp8_lhs_scale,
-        )
-
-        _stream_bf16_env = getattr(
-            envs, "SGLANG_TPU_MUSE_KERNEL_PREFILL_STREAM_BF16", None
-        )
-        eff_stream_bf16 = bool(
-            stream_bf16
-            or (_stream_bf16_env is not None and _stream_bf16_env.get())
-        )
-        stream_s_b2 = (
-            stream_s.astype(jnp.bfloat16) if eff_stream_bf16 else stream_s
-        )
-        hidden_states_scale = None
-        _pq_lhs_raw = int(
-            envs.SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8.get() or 0
-        )
-        _static_fp8_lhs_scale = resolve_static_fp8_lhs_scale(
-            _pq_lhs_raw,
-            envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS.get(),
-        )
-        _pq_lhs_mode = (
-            (_pq_lhs_raw if _pq_lhs_raw > 0 else 6)
-            if _static_fp8_lhs_scale > 0.0
-            else _pq_lhs_raw
-        )
-        _min_pq_m = 8192 if _pq_lhs_mode >= 7 else 16384
-        _use_pq_lhs_fp8 = (
-            _pq_lhs_mode >= 1
-            and not ep_tp2_mode
-            and (ep_size * t_local * topk) >= _min_pq_m
-            and (
-                (
-                    jnp.dtype(w1_l.dtype) == jnp.float4_e2m1fn
-                    and int(envs.SGLANG_TPU_MUSE_KERNEL_FP4_LHS_QBS.get() or 0)
-                    >= he_dim
-                )
-                or (
-                    jnp.dtype(w1_l.dtype) == jnp.float8_e4m3fn
-                    and int(envs.SGLANG_TPU_MUSE_KERNEL_FP8_LHS_QBS.get() or 0)
-                    >= he_dim
-                )
-            )
-        )
-        _eff_ag_fp4_scale = float(ag_fp4_scale)
-        if _eff_ag_fp4_scale == 0.0:
-            _raw_ag_fp4 = float(
-                envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_AG_FP4.get() or 0.0
-            )
-            if _raw_ag_fp4 != 0.0:
-                _eff_ag_fp4_scale = _raw_ag_fp4
-        if _eff_ag_fp4_scale < 0.0:
-            raise ValueError(
-                f"ag_fp4_scale must be >= 0.0, got {_eff_ag_fp4_scale}"
-            )
-        _b2_fp4_kw = {}
-        if _eff_ag_fp4_scale > 0.0:
-            if (
-                "emit_nvfp4_static_scale"
-                not in inspect.signature(pallas_fused_b1_b2_wpool_quant).parameters
-            ):
-                raise ValueError(
-                    "ag_fp4_scale requires kernel_b2.pallas_fused_b1_b2_wpool_quant "
-                    "to accept emit_nvfp4_static_scale"
-                )
-            _b2_fp4_kw = {"emit_nvfp4_static_scale": _eff_ag_fp4_scale}
-            _use_pq_lhs_fp8 = not ep_tp2_mode
-            if _pq_lhs_mode < 5:
-                _pq_lhs_mode = _pq_lhs_raw if _pq_lhs_raw >= 5 else 6
-            if _static_fp8_lhs_scale <= 0.0:
-                _static_fp8_lhs_scale = resolve_static_fp8_lhs_scale(6, None)
-        _use_static_fp8_lhs = _use_pq_lhs_fp8 and _static_fp8_lhs_scale > 0.0
-        _b2_direct_fp8_1pass = _use_pq_lhs_fp8 and (
-            _pq_lhs_mode == 4
-            or (
-                _use_static_fp8_lhs
-                and (
-                    fused_b1_b2_mode in (1, 2)
-                    or (t_local % 256 != 0)
-                    or (t_local == 256)
-                    or (t_local == 512 and ep_size >= 16)
-                )
-            )
-        )
-        _b2_direct_fp8_2half = (
-            _use_pq_lhs_fp8
-            and not _b2_direct_fp8_1pass
-            and _pq_lhs_mode >= 5
-        )
-        _b2_pow2_env = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_B2_POW2_CHUNKS", None)
-        _use_b2_pow2 = bool(
-            _b2_direct_fp8_2half and _b2_pow2_env is not None and _b2_pow2_env.get()
-        )
-
         def _moe_b2_all_gather_local(arr):
             return _moe_b2_all_gather(
                 arr, axis_name=expert_axis, allow_auto=(not ep_tp2_mode)
@@ -3324,67 +3397,6 @@ def fused_moe_full_bridge_and_ffn(
                 hs_4d_in,
             )
 
-        _pipe_chunks_env = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS", None)
-        _pipe_chunks_raw = (
-            str(_pipe_chunks_env.get() or "").strip()
-            if _pipe_chunks_env is not None
-            else ""
-        )
-        _pipe_chunks_spec = _pipe_chunks_raw.lower()
-        _use_fused_b2_ag = bool(
-            fused_b1_b2_mode in (3, 4)
-            and not _b2_direct_fp8_1pass
-            and (t_local % 128 == 0)
-            and (
-                (
-                    _use_static_fp8_lhs
-                    and (
-                        _pipe_chunks_spec == "fused"
-                        or (
-                            ep_size == 16
-                            and (
-                                (_pipe_chunks_spec == "auto" and t_local < 4096)
-                                or (
-                                    not _pipe_chunks_spec
-                                    and envs.SGLANG_TPU_MUSE_KERNEL_XOR1_AG_MOE.get()
-                                    >= 2
-                                )
-                            )
-                        )
-                    )
-                )
-                or (
-                    _use_pq_lhs_fp8
-                    and _pq_lhs_mode >= 5
-                    and _pipe_chunks_spec == "fused"
-                )
-            )
-            and len(resolve_b2_ag_wave_schedule(t_local // 128, ep_size)) > 0
-        )
-        _pipe_chunks = (
-            None
-            if _use_fused_b2_ag
-            else (
-                _resolve_b2_pipe_chunks(_pipe_chunks_raw, t_local, ep_size=ep_size)
-                if (
-                    (_use_pq_lhs_fp8 and _pq_lhs_mode >= 5 and not _b2_direct_fp8_1pass)
-                    and fused_b1_b2_mode in (3, 4)
-                    and _pipe_chunks_env is not None
-                )
-                else None
-            )
-        )
-        _use_2x_ag_overlap = bool(
-            _pipe_chunks is not None
-            and _needs_moe_micro_chunk
-            and _mc_n_chunks == 2
-            and (_mc_c_tok * 2 == t_local)
-            and (t_local >= 8192)
-            and not _has_topk_prune
-            and not ep_tp2_mode
-            and not _b2_direct_fp8_1pass
-            and _use_static_fp8_lhs
-        )
         _w82_half_payload = None
         _w82_half_outs = None
         with jax.named_scope("stage1_2_kernel_b1_b2_and_overlapped_ag_routing"):
