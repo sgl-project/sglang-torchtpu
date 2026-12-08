@@ -73,18 +73,31 @@ def test_w91_qroll_wave_am_dec_and_tp8_b512_aot():
         logits_ref = args[12]
         logits_ref[0:8, :] = jnp.zeros((8, 256), dtype=jnp.float32)
         if out_expert_3d_ref is not None:
-            out_expert_3d_ref[0:8, :, :] = jnp.zeros((8, 4, 128), dtype=jnp.int32)
+            out_expert_3d_ref[0:8, :, :] = jnp.zeros(
+                (8, out_expert_3d_ref.shape[1], out_expert_3d_ref.shape[2]),
+                dtype=out_expert_3d_ref.dtype,
+            )
         if during_ag_exp_ici_fn is not None:
             during_ag_exp_ici_fn()
         if during_ag_exp_d2d2_fn is not None:
             during_ag_exp_d2d2_fn()
 
     sig_orig = inspect.signature(bw8._run_chip_b1_vmem_core)
-    _b1_fp4_stub.__signature__ = sig_orig.replace(
-        parameters=[
-            *sig_orig.parameters.values(),
-            inspect.Parameter("pre_exp_fp4_act_scale", inspect.Parameter.KEYWORD_ONLY, default=None),
-        ]
+    if "pre_exp_fp4_act_scale" in sig_orig.parameters:
+        _b1_fp4_stub.__signature__ = sig_orig
+    else:
+        _b1_fp4_stub.__signature__ = sig_orig.replace(
+            parameters=[
+                *sig_orig.parameters.values(),
+                inspect.Parameter("pre_exp_fp4_act_scale", inspect.Parameter.KEYWORD_ONLY, default=None),
+            ]
+        )
+
+    def _b1_no_fp4_stub(*args, **kwargs):
+        return _b1_fp4_stub(*args, **kwargs)
+
+    _b1_no_fp4_stub.__signature__ = sig_orig.replace(
+        parameters=[p for p in sig_orig.parameters.values() if p.name != "pre_exp_fp4_act_scale"]
     )
 
     def _aot_k2(
@@ -189,8 +202,11 @@ def test_w91_qroll_wave_am_dec_and_tp8_b512_aot():
     assert any(getattr(sp, "shape", None) == (384, 4, 128) and getattr(sp, "dtype", None) == jnp.int32 for sp in kw_fp4_384["step_b3_s12_shapes"])
 
     # Guard: without pre_exp_fp4_act_scale support on b1_core_fn, pre_exp_fp4_act_scale cleanly resolves to None.
-    kw_fp4_off, _ = _aot_k2(16, 512, False, True, None, 8, rm16, lhs_fp8=True, fp8_mode="statx", fp4_scale=1.5, use_fp4_stub=False)
+    orig_core = mkk2._run_chip_b1_vmem_core
+    with mock.patch.object(mkk2, "_run_chip_b1_vmem_core", _b1_no_fp4_stub):
+        kw_fp4_off, _ = _aot_k2(16, 512, False, True, None, 8, rm16, lhs_fp8=True, fp8_mode="statx", fp4_scale=1.5, use_fp4_stub=False)
     assert kw_fp4_off["pre_exp_fp4_act_scale"] is None
+    assert mkk2._run_chip_b1_vmem_core is orig_core
 
     # 3. K=2 & K=2 fnorm TP=8 B=512 AN-3 support (once b1_moe_b2_kernel valid_rows includes 512).
     if "valid_rows" in inspect.getsource(mk._prepare_chip_b1_moe_b2_setup) and "(32, 64, 128, 256, 384, 512)" in inspect.getsource(mk._prepare_chip_b1_moe_b2_setup):

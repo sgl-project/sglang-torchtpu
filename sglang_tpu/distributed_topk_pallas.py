@@ -146,7 +146,7 @@ def _max_fused_decode_rows(world_size: int) -> int:
 
     b512_env = getattr(tpu_envs, "SGLANG_TPU_MUSE_DECODE_B512", None)
     if (
-        world_size == 16
+        world_size in (8, 16)
         and b512_env is not None
         and b512_env.get()
         and _lm_head_supports_b512()

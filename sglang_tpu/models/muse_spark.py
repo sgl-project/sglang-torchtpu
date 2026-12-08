@@ -159,13 +159,14 @@ def _chip_sharded_decode_batches(
     superkernel: bool = True,
     include_tp16_b128: bool = True,
 ) -> tuple[int, ...]:
-    """Return supported chip-sharded decode batch sizes for ``tp`` (`B=512` TP=16 only)."""
+    """Return supported chip-sharded decode batch sizes for ``tp`` (`B=512` TP in (8, 16))."""
     if tp == 8:
+        tp8_b512 = (512,) if (allow_b512 and allow_b384) else ()
         if has_small_tp8_b32 and superkernel:
-            return (32, 64, 128, 256, 384) if allow_b384 else (32, 64, 128, 256)
+            return (32, 64, 128, 256, 384, *tp8_b512) if allow_b384 else (32, 64, 128, 256)
         if has_small_tp8_b32:
             return (32, 64, 256)
-        return (64, 128, 256, 384) if allow_b384 else (64, 128, 256)
+        return (64, 128, 256, 384, *tp8_b512) if allow_b384 else (64, 128, 256)
     if tp == 16:
         if superkernel:
             base: tuple[int, ...] = (64, 128, 256)
@@ -195,7 +196,7 @@ def _can_use_bridge_qkv_epi(
     qkv_dim = attn_mod.q_size + 2 * attn_mod.kv_size
     if max_tok is None:
         max_dec = _decode_max_tokens()
-        max_tok = max_dec if (qkv_dim == 640 or max_dec <= 384) else 384
+        max_tok = max_dec if (qkv_dim in (640, 1280) or max_dec <= 384) else 384
     verify_ok = forward_batch.forward_mode.is_target_verify() and bool(
         _env_get("SGLANG_TPU_MUSE_KERNEL_VERIFY_RPA_FAST", False)
     )
@@ -2393,7 +2394,7 @@ class MuseSparkMoE(nn.Module):
                 max_dec = _decode_max_tokens()
                 if max_dec >= 384:
                     fp8_batches = (*fp8_batches, 384)
-                if world == 16 and max_dec >= 512:
+                if world in (8, 16) and max_dec >= 512:
                     fp8_batches = (*fp8_batches, 512)
                 self._fused_decode_batches = fp8_batches
                 self._fused_decode_sharded_op = None
@@ -2573,7 +2574,7 @@ class MuseSparkMoE(nn.Module):
         ext_batches = base_batches
         if max_dec >= 384 and 384 not in ext_batches:
             ext_batches = (*ext_batches, 384)
-        if world == 16 and max_dec >= 512 and 512 not in ext_batches:
+        if world in (8, 16) and max_dec >= 512 and 512 not in ext_batches:
             ext_batches = (*ext_batches, 512)
         self._fused_decode_batches = (
             ext_batches
@@ -2714,7 +2715,7 @@ class MuseSparkMoE(nn.Module):
                         )
                     else:
                         k16_v2_b = (
-                            (32, 64, 128, 256, 384, *( (512,) if (world == 16 and _decode_max_tokens() >= 512) else () ))
+                            (32, 64, 128, 256, 384, *( (512,) if (world in (8, 16) and _decode_max_tokens() >= 512) else () ))
                             if _decode_max_tokens() >= 384
                             else (32, 64, 128, 256)
                         )
@@ -2886,6 +2887,7 @@ class MuseSparkMoE(nn.Module):
             or not decode
             or n_tok < self.tp_size
             or n_tok % self.tp_size != 0
+            or (n_tok == 512 and self.tp_size == 8)
             or n_tok not in self.__dict__.get("_fused_decode_batches", ())
         ):
             return False
@@ -3378,6 +3380,7 @@ class MuseSparkMoE(nn.Module):
             self._fused_decode_op is not None
             and decode
             and n_tok_in in batches
+            and not (n_tok_in == 512 and self.tp_size == 8)
             and can_dtype
             and (
                 not self.__dict__.get("_eplb_num_replicas", 0)
@@ -4196,7 +4199,7 @@ class MuseSparkDecoderLayer(nn.Module):
             or int(os.environ.get("WORLD_SIZE", str(tp))) != tp
         ):
             return 0, 0
-        if (not sharded_stream or tp != 16) and n_tok > 384:
+        if (not sharded_stream or tp not in (8, 16)) and n_tok > 384:
             return 0, 0
         if valid_small_rep and (
             mode not in (2, 3, 5)
@@ -4903,7 +4906,7 @@ class MuseSparkDecoderLayer(nn.Module):
         pending_step_c_kv_writes: Optional[list] = None,
     ):
         """Run fused Step (c) [+RPAd], Step (b) [b1+MoE+b2], or Step (a) [b1+MoE] (``L61``)."""
-        if not self._can_run_b1_moe_superkernel(n_tok, tp=tp, is_dec_step=is_dec_step):
+        if (tp == 8 and n_tok == 512) or not self._can_run_b1_moe_superkernel(n_tok, tp=tp, is_dec_step=is_dec_step):
             return None
         from sglang_tpu.muse_megakernel.decode.b1_moe_ops import (
             get_b1_moe_b2_chip_sharded_op,
@@ -7992,7 +7995,7 @@ class MuseSparkTextModel(nn.Module):
                 and bool(_env_get("SGLANG_TPU_MUSE_VERIFY_BRIDGE_LIFT", False))
             )
         )
-        max_emb_tok = 512 if (pallas_emb_tp == 16 and _decode_max_tokens() >= 512) else 384
+        max_emb_tok = 512 if (pallas_emb_tp in (8, 16) and _decode_max_tokens() >= 512) else 384
         can_pallas_embed = (
             pallas_emb_tp in (8, 16)
             and bool(self.__dict__.get("_w8_pallas_embed_enabled", False))
