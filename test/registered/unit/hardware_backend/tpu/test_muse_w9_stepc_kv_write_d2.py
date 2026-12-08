@@ -20324,3 +20324,60 @@ def test_wave84b_w95_tp16_b64_bd4_swabatch_s3(capsys):
     print(f"WAVE84B_TP16_B64_S3_0ULP_OK s4={im_s4:.1f}KB s3={im_s3:.1f}KB", flush=True)
     jax.clear_caches()
     gc.collect()
+
+
+def test_w83_d2_batchfull_batch2_promote_g4():
+    """Verify dec-rpa-w83 promotes legacy D2 batchfull+batch2 B>=64 specs to g=4 while honoring opt-outs."""
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_kernel as mkb
+
+    rm_live = "w8,batchfull,g4k,foldcol,pbf16,batch2,swanoz,noquest"
+    for B_u, pps_u, sw_u, want_loop in (
+        (64, 32, 2047, "swabatch"),
+        (64, 32, None, "ring4k"),
+        (64, 5, 2047, "swabatch"),
+        (64, 5, None, "swabatch"),
+        (384, 32, 2047, "swabatch"),
+        (384, 32, None, "ring4k"),
+    ):
+        cfg, ob, _, gv, ok = mkb.resolve_step_c_rpa_plan(
+            rm_live,
+            sliding_window=sw_u,
+            pages_per_seq=pps_u,
+            phys_page_rows=256,
+            kv_pack_dense2=True,
+            kv_pack_bd4=False,
+            b_tokens=B_u,
+            max_num_seqs=B_u,
+            allow_large_b=(B_u > 64),
+            world_size=8,
+        )
+        assert ok and gv, (B_u, pps_u, sw_u, ok, gv)
+        assert cfg.loop_kind == want_loop, (B_u, pps_u, sw_u, cfg)
+        if want_loop == "swabatch":
+            assert ob and cfg.swabatch_group_size == 4
+        else:
+            assert (not ob) and cfg.ring_group_size == 4
+
+    # Explicit opt-outs and B<64 stay at g=2 / g=1.
+    for rm_opt, B_o, sw_o, want_g in (
+        ("w8,noadapt,g4k,foldcol,batch2", 64, 2047, 2),
+        ("w8,batchfull,g4k,foldcol,pbf16,b2", 64, 2047, 2),
+        ("w8,batchfull,g4k,foldcol,pbf16,batch2,nod2grp", 64, 2047, 1),
+        ("w8,batchfull,g4k,foldcol,pbf16,batch2,noringgrp", 64, None, 1),
+        (rm_live, 32, 2047, 2),
+    ):
+        cfg_o, _, _, _, ok_o = mkb.resolve_step_c_rpa_plan(
+            rm_opt,
+            sliding_window=sw_o,
+            pages_per_seq=32,
+            phys_page_rows=256,
+            kv_pack_dense2=True,
+            kv_pack_bd4=False,
+            b_tokens=B_o,
+            max_num_seqs=B_o,
+            allow_large_b=False,
+            world_size=8,
+        )
+        assert ok_o, (rm_opt, B_o, sw_o)
+        got_g = cfg_o.swabatch_group_size if cfg_o.loop_kind == "swabatch" else cfg_o.ring_group_size
+        assert got_g == want_g, (rm_opt, B_o, sw_o, cfg_o, want_g)
