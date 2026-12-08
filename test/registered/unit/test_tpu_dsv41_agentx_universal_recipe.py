@@ -84,6 +84,11 @@ class TestUniversalRecipes(unittest.TestCase):
                     self.assertIsInstance(reason, str, key)
                     self.assertTrue(reason.strip(), key)
 
+    def test_c8_dp8_runs_k32z_experts(self):
+        # c8_dp8 builds on the c16 recipe and inherits the DP8 family's expert format.
+        env = _recipe("c8_dp8").CONFIG["runtime_env"]
+        self.assertEqual(env["SGLANG_TPU_DSV41_EXPERT_FORMAT"], "k32z")
+
     def test_exceptions_stay_out_of_the_config(self):
         for name in RECIPES:
             with self.subTest(recipe=name):

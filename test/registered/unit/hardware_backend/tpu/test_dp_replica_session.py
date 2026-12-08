@@ -14,6 +14,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.distributed import parallel_state
+from sglang.srt.runtime_context import restore_context, snapshot_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import publish_build_topology
 from sglang_tpu import dp_replicas
@@ -29,6 +30,16 @@ def reset_session(monkeypatch):
     monkeypatch.setenv("SGLANG_USE_MESSAGE_QUEUE_BROADCASTER", "0")
     monkeypatch.delenv("TPU_VISIBLE_DEVICES", raising=False)
     monkeypatch.delenv("TPU_WORKER_HOSTNAMES", raising=False)
+    # publish_build_topology publishes a topology and stamps the WORLD group
+    # process-wide; put the runtime context back after each test.
+    state = snapshot_context()
+    # The parallel stamp and overrides dicts are updated in place: keep copies.
+    state["__parallel__"] = {
+        k: dict(v) if isinstance(v, dict) else v
+        for k, v in state["__parallel__"].items()
+    }
+    yield
+    restore_context(state)
 
 
 # dp_replicas first: its own sglang import discovers the platform, which imports

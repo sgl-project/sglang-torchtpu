@@ -91,7 +91,6 @@ _CHECK = textwrap.dedent(
                                     rank, shard(w, P("model", None)), *tail_bf))
             agree = float((base_bf == got).mean())
             if bs == 5:
-                print("agree", fewer, drop, agree)
                 assert agree < 1.0, (fewer, drop)  # FP8 scoring changes drafts here
     print("MARKOV_FP8_OK")
     """
