@@ -12512,3 +12512,209 @@ def test_w80_unpruned_c128k_2x64k_micro_chunk_parity_and_aot() -> None:
         jax.config.update("jax_use_shardy_partitioner", orig_shardy)
         jax.clear_caches()
         gc.collect()
+
+
+def test_w81_eo4_static_fp8_pow2_b2_and_step_c_kn_fallback() -> None:
+    """Verify pre-gmm-w81:
+    1. AT-1 pow2 B2_PIPE resolver contract while preserving 'auto' schedules.
+    2. #16862 boundary NVFP4 & FP8 fused-RS weight resolution under STEP_C_KN=1 (0,) stubs.
+    3. TPU7x 2x2x2 AOT lowering of eo4 (R=6 + dual-fused GMM1 + inline RS) with static_fp8_lhs/gmm2.
+    """
+    import gc
+    from types import SimpleNamespace
+    from unittest import mock
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    import torch
+    import torch.nn as nn
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, PartitionSpec as P
+    from sglang_tpu import fp8_moe_fused_rs
+    from sglang_tpu.models.muse_spark import _HostQuantizedFp8MoEMethod
+    from sglang_tpu.moe.pallas.fused_rs_muse import fused_moe as fm
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import pipeline
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+    # 1. AT-1 pow2 B2_PIPE resolver.
+    assert pipeline._resolve_b2_pipe_chunks("pow2", 4096, ep_size=16) == (512, 1024, 2048, 512)
+    assert pipeline._resolve_b2_pipe_chunks("auto", 4096, ep_size=16) == (512, 1536, 1536, 512)
+    assert pipeline._resolve_b2_pipe_chunks("pow2", 8192, ep_size=16) == (512, 1024, 2048, 2048, 2048, 512)
+    assert pipeline._resolve_b2_pipe_chunks("pow2", 8192, ep_size=8) == (1024, 2048, 2048, 2048, 1024)
+
+    # 2. #16862 STEP_C_KN=1 (0,) stub dispatch & weight resolution.
+    fp4_dt = getattr(torch, "float4_e2m1fn_x2")
+    method = _HostQuantizedFp8MoEMethod.__new__(_HostQuantizedFp8MoEMethod)
+    method.handles_moe_reduction = True
+    method.moe_runner_config = SimpleNamespace(
+        activation="silu",
+        apply_router_weight_on_input=False,
+        no_combine=False,
+        gemm1_clamp_limit=None,
+    )
+    holder_fp4 = SimpleNamespace(_w76_kn_w13=torch.empty((2, 4, 8, 8), dtype=fp4_dt))
+    layer_nvfp4 = nn.Module()
+    layer_nvfp4.register_parameter("w13_weight", nn.Parameter(torch.empty((0,), dtype=fp4_dt), requires_grad=False))
+    layer_nvfp4.__dict__["_w76_kn_slices"] = {"w13_weight": (holder_fp4, "_w76_kn_w13", 0)}
+    seen_nvfp4 = {}
+    with mock.patch("sglang_tpu.fp4_moe.apply_tpu_nvfp4_moe", side_effect=lambda **kw: seen_nvfp4.update(kw) or "OK_FP4"):
+        out_fp4 = method.apply(layer_nvfp4, SimpleNamespace(hidden_states=torch.zeros((4, 8), dtype=torch.bfloat16)))
+    assert out_fp4 == "OK_FP4" and seen_nvfp4["use_fused_rs"] is True
+
+    holder_fp8 = SimpleNamespace(
+        _w76_kn_w1=torch.zeros((2, 4, 8, 8), dtype=torch.float8_e4m3fn),
+        _w76_kn_w2=torch.zeros((2, 4, 8, 8), dtype=torch.float8_e4m3fn),
+        _w76_kn_s1=torch.ones((2, 4, 2, 8), dtype=torch.float32),
+        _w76_kn_s2=torch.ones((2, 4, 2, 8), dtype=torch.float32),
+    )
+    layer_fp8 = nn.Module()
+    layer_fp8.moe_ep_size = 8
+    layer_fp8.moe_tp_size = 8
+    layer_fp8._tpu_fused_rs_group_offset = torch.zeros((1,), dtype=torch.int32)
+    layer_fp8.register_parameter("w13_weight", nn.Parameter(torch.empty((0,), dtype=torch.float8_e4m3fn), requires_grad=False))
+    layer_fp8.register_parameter("w2_weight", nn.Parameter(torch.empty((0,), dtype=torch.float8_e4m3fn), requires_grad=False))
+    layer_fp8.register_parameter("w13_weight_scale", nn.Parameter(torch.empty((0,), dtype=torch.float32), requires_grad=False))
+    layer_fp8.register_parameter("w2_weight_scale", nn.Parameter(torch.empty((0,), dtype=torch.float32), requires_grad=False))
+    layer_fp8.__dict__["_w76_kn_slices"] = {
+        "w13_weight": (holder_fp8, "_w76_kn_w1", 1),
+        "w2_weight": (holder_fp8, "_w76_kn_w2", 1),
+        "w13_weight_scale": (holder_fp8, "_w76_kn_s1", 1),
+        "w2_weight_scale": (holder_fp8, "_w76_kn_s2", 1),
+    }
+    got_gather = {}
+    fake_prep = SimpleNamespace(
+        dispatch_output=SimpleNamespace(
+            hidden_states=torch.zeros((16, 8), dtype=torch.bfloat16),
+            topk_output=(torch.ones((16, 4), dtype=torch.float32), torch.zeros((16, 4), dtype=torch.int32), None),
+        ),
+        plan=SimpleNamespace(keep_output_shard=False),
+        output_token_count=16,
+    )
+    with (
+        mock.patch("sglang_tpu.fp8_moe_fused_rs.prepare_fused_moe_sequence_parallel_input", return_value=fake_prep),
+        mock.patch("sglang_tpu.moe.pallas.fused_moe_rs_op.fused_moe_rs_gather", side_effect=lambda **kw: got_gather.update(kw) or torch.zeros((16, 8), dtype=torch.bfloat16)),
+    ):
+        fp8_moe_fused_rs._apply_fp8_fused_rs(layer=layer_fp8, dispatch_output=fake_prep.dispatch_output, activation="silu")
+    assert got_gather["w1"].ndim == 4 and got_gather["w1_scale"].ndim == 4
+    assert got_gather["group_offset"].tolist() == [0, 1]
+
+    # 3. TPU7x 2x2x2 AOT lowering of eo4 + static_fp8_lhs + static_fp8_gmm2.
+    env_eo4 = {
+        "SGLANG_TPU_MUSE_KERNEL_ENABLED": "1",
+        "SGLANG_TPU_MUSE_KERNEL_FUSED_GLUE": "1",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_LAYOUT_DEQUANT": "1",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_PACK_U16_LHS": "-1",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8": "6",
+        "SGLANG_TPU_MUSE_KERNEL_FP4_LHS_QBS": "4096",
+        "SGLANG_TPU_MUSE_KERNEL_FP8_LHS_QBS": "4096",
+        "SGLANG_TPU_MUSE_KERNEL_COMPACT_FP4_QBLOCK": "512",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_SCOPED_W4A8": "8",
+        "SGLANG_TPU_MUSE_KERNEL_FP4_ACC_MODE": "3",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N": "256",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_FAST_LHS_QUANT": "1",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW": "3",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_DIRECT_SILU": "1",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS": "8.0",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_GMM2_LHS": "4.0",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS": "6.0",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_WEIGHT_LOOKAHEAD": "2",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_GMM_TILES": "256,4096,4096,4096,4096,2,1",
+        "SGLANG_TPU_MUSE_KERNEL_PALLAS_SORTFREE_ROUTING": "1",
+        "SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL": "1",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_EXPERT_OUTER_FP8": "4",
+    }
+    try:
+        with (
+            mock.patch.dict(os.environ, env_eo4),
+            mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            tpu_info_for_cpu_export(),
+            jax.default_device(jax.devices("cpu")[0]),
+        ):
+            topo16 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+            mesh16 = Mesh(np.array(topo16.devices).reshape(16), ("model",))
+            sd = jax.ShapeDtypeStruct
+            fn_eo4 = jax.jit(jax.shard_map(
+                lambda hs, w1, w2, w1s, w2s, tw, gids, go, pnw: fm.moe_gmm_local_rs_nodedup(
+                    hs, w1, w1s, None, w2, w2s, None, None, None, go, tw, gids, pnw,
+                    activation="silu", topk=8, ep_size=16, ep_axis_name="model",
+                    has_post_norm=True, sp_enabled=True, return_tiled=True,
+                    block_scatter=True, return_raw_out_buf=True,
+                ),
+                mesh=mesh16,
+                in_specs=(P(), P("model"), P("model"), P("model"), P("model"), P("model", None), P(), P("model"), P()),
+                out_specs=P("model", None),
+                check_vma=False,
+            ))
+            comp = fn_eo4.lower(
+                sd((16 * 4096, 32, 128), jnp.float8_e4m3fn),
+                sd((16 * 24, 4096, 8192), jnp.float4_e2m1fn),
+                sd((16 * 24, 4096, 4096), jnp.float4_e2m1fn),
+                sd((16 * 24, 8, 8192), jnp.bfloat16),
+                sd((16 * 24, 8, 4096), jnp.bfloat16),
+                sd((16 * 4096, 8), jnp.bfloat16),
+                sd((16 * 4096, 8), jnp.int32),
+                sd((16,), jnp.int32),
+                sd((4096,), jnp.bfloat16),
+            ).compile()
+            assert comp.memory_analysis().generated_code_size_in_bytes > 0
+            del comp
+        # Regression checks (#16970):
+        # (a) Non-'silu' act_fn (e.g. clamped silu) with PREFILL_STATIC_FP8_GMM2_LHS > 0 must NOT enable static GMM2 FP8 or eo4 fallback.
+        with (
+            mock.patch.dict(os.environ, {**env_eo4, "SGLANG_TPU_MUSE_KERNEL_GMM_EXPERT_OUTER_FP8": "0"}),
+            mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            tpu_info_for_cpu_export(),
+            jax.default_device(jax.devices("cpu")[0]),
+        ):
+            jxp_clamp = str(
+                jax.make_jaxpr(
+                    lambda hs, w1, w2, w1s, w2s, tw, gids, go, pnw: fm.moe_gmm_local_rs_nodedup(
+                        hs, w1, w1s, None, w2, w2s, None, None, None, go, tw, gids, pnw,
+                        activation="silu_and_mul_clamp:7.0", topk=8, ep_size=16, ep_axis_name="model",
+                        has_post_norm=True, sp_enabled=True, return_tiled=True,
+                        block_scatter=True, return_raw_out_buf=True,
+                    )
+                )(
+                    sd((4096, 32, 128), jnp.float8_e4m3fn),
+                    sd((24, 4096, 8192), jnp.float4_e2m1fn),
+                    sd((24, 4096, 4096), jnp.float4_e2m1fn),
+                    sd((24, 8, 8192), jnp.bfloat16),
+                    sd((24, 8, 4096), jnp.bfloat16),
+                    sd((4096, 8), jnp.bfloat16),
+                    sd((16 * 4096, 8), jnp.int32),
+                    sd((1,), jnp.int32),
+                    sd((4096,), jnp.bfloat16),
+                )
+            )
+            assert "bf16[8,4096]" in jxp_clamp or "bf16[256,4096]" in jxp_clamp, "Non-silu must not switch gmm1_out_buf_dtype to fp8"
+        # (b) When _can_cache_full_expert is False (num_w1_bufs=1, num_w2_bufs=1 with 2048 tiles), eo4+static_fp8 must fall back to eo=0 (NOT eo=1).
+        with (
+            mock.patch.dict(os.environ, {**env_eo4, "SGLANG_TPU_MUSE_KERNEL_PREFILL_GMM_TILES": "256,4096,2048,4096,2048,1,1"}),
+            mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            tpu_info_for_cpu_export(),
+            jax.default_device(jax.devices("cpu")[0]),
+        ):
+            jxp_nocache = str(
+                jax.make_jaxpr(
+                    lambda hs, w1, w2, w1s, w2s, tw, gids, go, pnw: fm.moe_gmm_local_rs_nodedup(
+                        hs, w1, w1s, None, w2, w2s, None, None, None, go, tw, gids, pnw,
+                        activation="silu", topk=8, ep_size=16, ep_axis_name="model",
+                        has_post_norm=True, sp_enabled=True, return_tiled=True,
+                        block_scatter=True, return_raw_out_buf=True,
+                    )
+                )(
+                    sd((4096, 32, 128), jnp.float8_e4m3fn),
+                    sd((24, 4096, 8192), jnp.float4_e2m1fn),
+                    sd((24, 4096, 4096), jnp.float4_e2m1fn),
+                    sd((24, 8, 8192), jnp.bfloat16),
+                    sd((24, 8, 4096), jnp.bfloat16),
+                    sd((4096, 8), jnp.bfloat16),
+                    sd((16 * 4096, 8), jnp.int32),
+                    sd((1,), jnp.int32),
+                    sd((4096,), jnp.bfloat16),
+                )
+            )
+            assert "f8e4m3fn[4096,256]" not in jxp_nocache, "Must not fall back to eo=1 when static_fp8_lhs=True"
+    finally:
+        jax.clear_caches()
+        gc.collect()

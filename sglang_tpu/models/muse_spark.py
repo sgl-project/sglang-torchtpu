@@ -1749,8 +1749,11 @@ class _HostQuantizedFp8MoEMethod(Fp8MoEMethod):
                 }
             )
 
-    def forward_tpu(self, layer, dispatch_output):
-        if layer.w13_weight.dtype == torch.float4_e2m1fn_x2:
+    def _apply_boundary_nvfp4(self, layer, dispatch_output):
+        from sglang_tpu.fp8_moe import resolve_kn_weight
+
+        fp4_dtype = getattr(torch, "float4_e2m1fn_x2", None)
+        if fp4_dtype is not None and resolve_kn_weight(layer, "w13_weight").dtype == fp4_dtype:
             from sglang_tpu.fp4_moe import apply_tpu_nvfp4_moe
 
             return apply_tpu_nvfp4_moe(
@@ -1762,6 +1765,18 @@ class _HostQuantizedFp8MoEMethod(Fp8MoEMethod):
                 use_fused_rs=bool(self.handles_moe_reduction),
                 swiglu_limit=self.moe_runner_config.gemm1_clamp_limit,
             )
+        return None
+
+    def apply(self, layer: nn.Module, dispatch_output):
+        out = self._apply_boundary_nvfp4(layer, dispatch_output)
+        if out is not None:
+            return out
+        return super().apply(layer, dispatch_output)
+
+    def forward_tpu(self, layer, dispatch_output):
+        out = self._apply_boundary_nvfp4(layer, dispatch_output)
+        if out is not None:
+            return out
         return super().forward_tpu(layer, dispatch_output)
 
 

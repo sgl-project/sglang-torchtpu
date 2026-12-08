@@ -1801,7 +1801,7 @@ def _resolve_b2_pipe_chunks(
     clean_l = clean.lower()
     if not clean or clean_l == "fused":
         return None
-    if clean_l in ("auto", "legacy"):
+    if clean_l in ("auto", "legacy", "pow2"):
         if t_local == 256:
             return (128, 128)
         if t_local == 512:
@@ -1812,8 +1812,16 @@ def _resolve_b2_pipe_chunks(
             return (256, 512, 512, 256) if ep_size >= 16 else (512, 512, 512)
         if t_local == 2048:
             return (512, 512, 512, 512) if ep_size <= 8 else (512, 1024, 512)
+        if t_local == 4096 and clean_l == "pow2":
+            return (512, 1024, 2048, 512)
         if t_local == 4096 and clean_l == "auto":
             return (512, 1536, 1536, 512)
+        if t_local == 8192 and clean_l == "pow2":
+            return (
+                (1024, 2048, 2048, 2048, 1024)
+                if ep_size <= 8
+                else (512, 1024, 2048, 2048, 2048, 512)
+            )
         if t_local == 8192 and clean_l == "auto":
             return (
                 (1024, 2048, 2048, 2048, 1024)

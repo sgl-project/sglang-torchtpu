@@ -3416,6 +3416,9 @@ def kernel_main_fused_rs(
                     has_ext_pq_lhs=has_ext_pq_lhs,
                     lhs_row_scales_ref=lhs_row_scales_ref,
                     pq_lhs_mode=pq_lhs_mode,
+                    static_fp8_lhs=static_fp8_lhs,
+                    static_fp8_gmm2=(jnp.dtype(gmm1_out_ref.dtype) == jnp.float8_e4m3fn),
+                    fp4_pew_ref=(w1_bias_ref if has_fp4_lhs else None),
                 )
 
             return next_skip_out
@@ -5605,10 +5608,26 @@ def gmm_v2_fused_rs(
         if size_m > _BLOCKDIAG_MAX_SIZE_M
         else 0
     )
+    _can_cache_full_expert = num_w1_bufs >= (
+        _out_n1_full // tile_n1
+    ) and num_w2_bufs >= (size_n2 // tile_n2)
     _eo_raw_g2 = (
         int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_EXPERT_OUTER_FP8.get() or 0)
         if size_m > _BLOCKDIAG_MAX_SIZE_M
         else 0
+    )
+    _k256_prefill_g2 = (
+        rhs1_quant_block_size == 256
+        and envs.SGLANG_TPU_MUSE_KERNEL_K256_PREFILL_TILES.get()
+    )
+    _eo4_eligible_g2 = (
+        _eo_raw_g2 >= 4
+        and jnp.dtype(w1.dtype) == jnp.dtype(w2.dtype) == jnp.float4_e2m1fn
+        and not eff_hot_interleave
+        and not _k256_prefill_g2
+        and _can_cache_full_expert
+        and cfgs1.lhs_cfgs.quant_block_size == tile_k1
+        and cfgs2.lhs_cfgs.quant_block_size == tile_k2
     )
     eff_static_fp8_gmm2 = (
         _raw_static_fp8_gmm2
@@ -5620,10 +5639,10 @@ def gmm_v2_fused_rs(
             and not fp8_direct_write
             and not fp4_w4a16_eff
             and not fp8_w8a16
-            and _eo_raw_g2 == 0
             and act_fn == "silu"
             and not use_w2_prequant_cache
             and use_lhs_fp8_cache
+            and (_eo_raw_g2 == 0 or _eo4_eligible_g2)
             and padded_k1 == tile_k1
             and size_k2 == tile_k2 == (size_n1 // 2)
             and cfgs1.lhs_cfgs.quant_dtype is not None
@@ -6277,9 +6296,6 @@ def gmm_v2_fused_rs(
         else 0
     )
     _rb_active = _rb_val in (1, 3, 4) or (_rb_val == 2 and tile_m <= 128)
-    _can_cache_full_expert = num_w1_bufs >= (
-        _out_n1_full // tile_n1
-    ) and num_w2_bufs >= (size_n2 // tile_n2)
     eff_eo_mode = 0
     if (
         _eo_raw >= 1
@@ -6287,7 +6303,15 @@ def gmm_v2_fused_rs(
         and jnp.dtype(w1.dtype) == jnp.dtype(w2.dtype) == jnp.float4_e2m1fn
         and use_lhs_fp8_cache
         and not k256_tiles
-        and not has_static_fp8_lhs
+        and (
+            (not has_static_fp8_lhs and eff_static_fp8_gmm2 == 0.0)
+            or (
+                _eo_raw >= 4
+                and _can_cache_full_expert
+                and act_fn == "silu"
+                and not has_bias
+            )
+        )
         and not eff_hot_interleave
         and not fp8_direct_write
         and padded_k1 == tile_k1
@@ -6581,11 +6605,10 @@ def gmm_v2_fused_rs(
         elif eff_eo_mode >= 3:
             # Shrink unused single-tile VMEM buffers (gmm1_out_ref, tiled_out_2x_ref,
             # partial_out1_ref, partial_out2_ref) to 8 rows, freeing ~8 MiB VMEM.
-            ext_scratch[3] = pltpu.VMEM((8, _out_n1_full), out_dtype)
+            ext_scratch[3] = pltpu.VMEM((8, _out_n1_full), gmm1_out_buf_dtype)
             ext_scratch[5] = pltpu.VMEM((2, 8, aligned_n2), out_dtype)
             ext_scratch[7] = pltpu.VMEM((8, max_k_pq), cfgs1.lhs_cfgs.quant_dtype)
             ext_scratch[8] = pltpu.VMEM((1, 8, num_lanes), jnp.float32)
-            _eo3_w_cols = min(2048, max(tile_n1, tile_n2))
             _w1_eo_b = (
                 num_w1_bufs
                 * tile_k1
@@ -6593,7 +6616,16 @@ def gmm_v2_fused_rs(
                 * jax.dtypes.itemsize_bits(w1.dtype)
                 // 8
             )
-            _eo3_r = 5 if (tile_m <= 256 and _w1_eo_b <= 16 * 1024 * 1024) else 4
+            _eo3_w_cols = min(
+                1024 if _w1_eo_b > 16 * 1024 * 1024 else 2048,
+                max(tile_n1, tile_n2),
+            )
+            _need_eo_sc = not (has_static_fp8_lhs and eff_static_fp8_gmm2 > 0.0)
+            _eo3_r = (
+                (6 if not _need_eo_sc else 5)
+                if (tile_m <= 256 and _w1_eo_b <= 16 * 1024 * 1024)
+                else 4
+            )
             ext_scratch.extend(
                 [
                     pltpu.VMEM((max(tile_k1, tile_k2), _eo3_w_cols), jnp.float8_e4m3fn),
@@ -6602,7 +6634,12 @@ def gmm_v2_fused_rs(
                         jnp.float32,
                     ),
                     pltpu.VMEM((_eo3_r, tile_m, max_k_pq), jnp.float8_e4m3fn),
-                    pltpu.VMEM((_eo3_r, tile_m, num_lanes), jnp.float32),
+                    pltpu.VMEM(
+                        (_eo3_r, tile_m, num_lanes)
+                        if _need_eo_sc
+                        else (1, 8, num_lanes),
+                        jnp.float32,
+                    ),
                     pltpu.VMEM((_eo3_r, tile_m, _out_n1_full), out_dtype),
                 ]
             )
