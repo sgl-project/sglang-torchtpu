@@ -90,6 +90,23 @@ apply_universal(
     },
 )
 
+# Prefill order: shortest-prefill-first with aging 1.0 and up to 4 new requests
+# per prefill step; each rank's waiting prompts and its chunked prompt are ranked
+# by uncached tokens left (SRPT), so a short prompt runs before a long chunked
+# prefill on the same rank, which keeps its KV and resumes. A displaced chunked
+# prompt returns in the same pass when no launched step carries it (auto
+# release); the key ages with a 30 s time constant, and a prompt waiting over
+# 120 s is no longer displaced. SRPT refuses SGLANG_DP_ATTN_WORK_CAP, which c16
+# does not set. Set after apply_universal, so the SPF-coupled keys stay off: c16
+# runs this set as measured (under SRPT the SPF hold-back is bypassed anyway).
+CONFIG["server_args"]["prefill_max_requests"] = 4
+CONFIG["server_args"]["shortest_prefill_aging_factor"] = 1.0
+CONFIG["runtime_env"]["SGLANG_PREFILL_SPF"] = "1"
+CONFIG["runtime_env"]["SGLANG_TPU_SRPT_PREFILL"] = "1"
+CONFIG["runtime_env"]["SGLANG_TPU_SRPT_PREFILL_RELEASE_MODE"] = "auto"
+CONFIG["runtime_env"]["SGLANG_TPU_SRPT_PREFILL_AGED_KEY_TAU_S"] = "30"
+CONFIG["runtime_env"]["SGLANG_TPU_SRPT_PREFILL_AGE_GUARD_S"] = "120"
+
 # Combined c16 set (c16 only): device kernels, absmax reuse, router tile, small host changes
 # + the launch-prep cut / extend stage and sample cuts +
 # native launch path (MLP-sync caches, compiled tail, slot table, compiled device rows,

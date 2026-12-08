@@ -25,6 +25,9 @@ RECIPES = ("c4", "c16", "c32", "c64", "c128", "c256")
 OUT_OF_SCOPE = ("c1", "c4", "c8", "c8_dp8")
 # The universal-set check at c4 covers the DP8 c4 recipe, kept as dspark_c4_dp8 (it registers name "c4").
 RECIPE_MODULES = {"c4": "c4_dp8"}
+# Recipes that set SGLANG_PREFILL_SPF after apply_universal, so the SPF-coupled
+# keys stay off: c16 runs SRPT prefill without them.
+SPF_WITHOUT_COUPLED_KEYS = ("c16",)
 
 
 def _recipe(name):
@@ -62,6 +65,9 @@ class TestUniversalRecipes(unittest.TestCase):
             with self.subTest(recipe=name):
                 env = _recipe(name).CONFIG["runtime_env"]
                 spf = env.get("SGLANG_PREFILL_SPF") == "1"
+                if name in SPF_WITHOUT_COUPLED_KEYS:
+                    self.assertTrue(spf, name)
+                    spf = False
                 for key, value in universal.SPF_COUPLED_RUNTIME_ENV.items():
                     if spf:
                         self.assertEqual(env.get(key), value, key)
