@@ -337,7 +337,7 @@ def _unsupported_reason(kvc) -> Optional[str]:
     supported_spec = (
         spec_algo.is_none()
         or _is_supported_draft_spec(spec_algo)
-        or spec_algo.supports_unified_kv_pool()
+        or spec_algo.supports_tpu_unified_kv_pool()
     )
     draft_mc = _resolve_draft_model_config(kvc)
     draft_pool_cls = (

@@ -806,7 +806,7 @@ class TestTpuUnifiedSWAKVPoolWiring(unittest.TestCase):
         from sglang.srt.speculative.spec_registry import CustomSpecAlgo
 
         class OptedInSpec(CustomSpecAlgo):
-            def supports_unified_kv_pool(self):
+            def supports_tpu_unified_kv_pool(self):
                 return True
 
         base = self._make_mock_kvc()

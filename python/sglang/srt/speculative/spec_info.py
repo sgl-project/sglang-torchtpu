@@ -179,7 +179,7 @@ class SpeculativeAlgorithm(Enum):
         this algorithm. Plugin algorithms opt in by overriding this."""
         return self.is_none() or self.is_eagle3() or self.is_dflash()
 
-    def supports_unified_kv_pool(self) -> bool:
+    def supports_tpu_unified_kv_pool(self) -> bool:
         """Whether the TPU unified KV pool accepts this plugin algorithm.
         Plugin algorithms opt in by overriding this."""
         return False
