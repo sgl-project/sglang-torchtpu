@@ -1114,6 +1114,7 @@ def sparse_ragged_paged_attention(
     topk_cap: int | None = None,
     gather_rope: bool = True,
     kv_shards: tuple[int, int, int] | None = None,
+    kv_shard_role: jax.Array | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """MLA Ragged paged attention that supports mixed prefill and decode.
 
@@ -1293,7 +1294,9 @@ def sparse_ragged_paged_attention(
         cu_q_lens,
         page_size=page_size,
         total_num_pages=cache_kv_nope.shape[0],
-        kv_shards=kv_shards,
+        kv_shards=kv_shards
+        if kv_shard_role is None or kv_shards is None
+        else (kv_shards[0], kv_shard_role, kv_shards[2]),
     )
 
     # Rows the grid never reaches (padding past `batch_end`) keep this

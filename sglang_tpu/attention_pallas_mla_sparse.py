@@ -932,6 +932,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             metadata.cu_q_lens,
             metadata.distribution,
             raw_page_base,
+            self._mla_role_input(query.device),
             weight_scale,
             self._topk,
             kpool,
@@ -956,6 +957,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             kv_lens,
             metadata.cu_q_lens,
             metadata.distribution,
+            self._mla_role_input(picked.device),
             self._index_own_pools,
             self._topk,
             kpool,
@@ -1001,6 +1003,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             kv_lens,
             metadata.cu_q_lens,
             metadata.distribution,
+            self._mla_role_input(picked.device),
             self._index_own_pools,
             self._topk,
             kpool,
@@ -1220,6 +1223,17 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         out = oneshot_all_to_all(out.reshape(world, -1), world_size=world)
         return out.view(world * rows, heads, nope)[:num_tokens]
 
+    def _mla_role_input(self, device) -> torch.Tensor:
+        """This rank's share of the split caches as int32[1]: the lifted rank in
+        a rank-parameterized (SPMD) trace, else a constant of this rank's
+        program."""
+        from sglang_tpu.rank_local import traced_rank
+
+        rank = traced_rank(self.mla_role, group_size=self.mla_shards)
+        if rank is None:
+            return torch.full((1,), self.mla_role, dtype=torch.int32, device=device)
+        return rank.to(torch.int32).reshape(1)
+
     def _forward_mla_kv_shard(
         self,
         args: tuple,
@@ -1237,6 +1251,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
          page_indices, cu_q_lens, _cu_kv_lens, distribution, sm_scale, k_scale,
          _v_scale) = args  # fmt: skip
         group = self._mla_group
+        role = self._mla_role_input(ql_nope.device)
         op = self._kv_shard_owned_op if owned else self._kv_shard_op
         if owned and self._zero_rope:
             # A zero rope lane stays home.
@@ -1259,10 +1274,10 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             sm_scale,
             1.0 if k_scale is None else k_scale,
             self.mla_shards,
-            self.mla_role,
+            role,
             max(self._kpool, 1),
         )
-        return merge_kv_shards(out, lse, group, bf16_sum=bf16_sum)
+        return merge_kv_shards(out, lse, group, bf16_sum=bf16_sum, role=role)
 
     def _kv_cache_buffers(self, layer_id: int) -> tuple:
         # This backend's pool has two buffers per layer where the fused pool

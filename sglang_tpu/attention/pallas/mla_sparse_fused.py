@@ -304,7 +304,7 @@ def sparse_mla_attention_kv_shard(
     sm_scale: float,
     k_scale: float,
     shards: int,
-    role: int,
+    role: int | jax.Array,
     kpool: int = 1,
     zero_rope: bool = False,
     gather_chunk_tokens: int = DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE,
@@ -399,7 +399,8 @@ def sparse_mla_attention_kv_shard(
         gather_and_attention_chunk_size=chunk,
         gather_rope=not zero_rope,
         return_lse=True,
-        kv_shards=(shards, role, kpool),
+        kv_shards=(shards, 0, kpool),
+        kv_shard_role=jnp.asarray(role, jnp.int32),
     )
     return out[..., :NOPE_DIM], lse, cache_nope, cache_rope
 

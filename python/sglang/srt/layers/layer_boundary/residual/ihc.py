@@ -81,8 +81,10 @@ class IHCState:
     def slice_residual_attn_tp(self, residual):
         parallel = get_parallel()
         rank, size = parallel.attn_tp_rank, parallel.attn_tp_size
-        self.post_gate = self.post_gate.tensor_split(size)[rank]
-        return residual.tensor_split(size)[rank]
+        from sglang.srt.layers.dp_attention import attn_tp_rows
+
+        self.post_gate = attn_tp_rows(self.post_gate, size, rank)
+        return attn_tp_rows(residual, size, rank)
 
     def gather_residual_attn_tp(self, residual):
         raise NotImplementedError(

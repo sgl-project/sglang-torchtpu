@@ -61,6 +61,7 @@ from sglang.srt.layers.layer_boundary.layout import (
 )
 from sglang.srt.layers.layer_boundary.residual import ResidualUpdate
 from sglang.srt.layers.layer_boundary.residual.add_norm import PLAIN_ADD
+from sglang.srt.layers.dp_attention import attn_tp_rows
 from sglang.srt.layers.moe.utils import sum_post_experts_output
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_exec, get_parallel
@@ -81,18 +82,18 @@ def tp_reduce_scatter(
     output = hidden_states.new_empty(local_tokens, *hidden_states.shape[1:])
     parallel.tp_group.reduce_scatter_tensor(output, hidden_states)
     if residual is not None:
-        residual = residual.tensor_split(parallel.tp_size)[parallel.tp_rank]
+        residual = attn_tp_rows(residual, parallel.tp_size, parallel.tp_rank)
     return output, residual
 
 
 def tp_slice(hidden_states, residual):
     """The rows reduce-scatter would return, when the sum is already complete."""
     parallel = get_parallel()
-    hidden_states = hidden_states.tensor_split(parallel.tp_size)[
-        parallel.tp_rank
-    ].clone()
+    hidden_states = attn_tp_rows(
+        hidden_states, parallel.tp_size, parallel.tp_rank
+    ).clone()
     if residual is not None:
-        residual = residual.tensor_split(parallel.tp_size)[parallel.tp_rank]
+        residual = attn_tp_rows(residual, parallel.tp_size, parallel.tp_rank)
     return hidden_states, residual
 
 
@@ -405,7 +406,7 @@ def residual_slice_output(
     if sums:
         hidden_states, _ = tp_reduce_scatter(hidden_states, None)
     else:
-        hidden_states = hidden_states.tensor_split(parallel.tp_size)[parallel.tp_rank]
+        hidden_states = attn_tp_rows(hidden_states, parallel.tp_size, parallel.tp_rank)
     if not gathers_back:
         return hidden_states, residual
     local_states = update.update(hidden_states, residual)

@@ -828,8 +828,8 @@ def build_dsa_kpool_shard_ops(shards: int, role: int):
         kpool_merge_rows,
     )
 
-    local_name = f"sglang_tpu_pallas::dsa_kpool_topk_s{shards}r{role}"
-    merge_name = f"sglang_tpu_pallas::dsa_kpool_merge_s{shards}r{role}"
+    local_name = f"sglang_tpu_pallas::dsa_kpool_topk_s{shards}"
+    merge_name = f"sglang_tpu_pallas::dsa_kpool_merge_s{shards}"
 
     def _local(
         query: jax.Array,
@@ -844,6 +844,7 @@ def build_dsa_kpool_shard_ops(shards: int, role: int):
         cu_q_lens: jax.Array,
         distribution: jax.Array,
         raw_page_base: jax.Array,
+        role: jax.Array,
         weight_scale: float,
         topk: int,
         kpool: int,
@@ -867,7 +868,7 @@ def build_dsa_kpool_shard_ops(shards: int, role: int):
             topk=topk,
             kpool=kpool,
             shards=shards,
-            role=role,
+            role=role[0],
             decode_query_size=decode_query_size,
             max_query_length=max_query_length or None,
             raw_page_base=raw_page_base,
@@ -909,6 +910,7 @@ def build_dsa_kpool_shard_ops(shards: int, role: int):
         cu_q_lens: torch.Tensor,
         distribution: torch.Tensor,
         raw_page_base: torch.Tensor,
+        role: torch.Tensor,
         weight_scale: float,
         topk: int,
         kpool: int,
@@ -930,6 +932,7 @@ def build_dsa_kpool_shard_ops(shards: int, role: int):
                 cu_q_lens,
                 distribution,
                 raw_page_base,
+                role,
                 weight_scale,
                 topk,
                 kpool,
@@ -940,7 +943,7 @@ def build_dsa_kpool_shard_ops(shards: int, role: int):
         return picked, scores
 
     def _local_fake(query: torch.Tensor, *args, **kwargs):
-        topk, kpool = args[12:14]
+        topk, kpool = args[13:15]
         shape = (query.shape[0], topk // kpool)
         return (
             torch.empty(shape, dtype=torch.int32, device=query.device),
@@ -955,6 +958,7 @@ def build_dsa_kpool_shard_ops(shards: int, role: int):
         kv_lens: jax.Array,
         cu_q_lens: jax.Array,
         distribution: jax.Array,
+        role: jax.Array,
         own_pools: int,
         topk: int,
         kpool: int,
@@ -967,7 +971,7 @@ def build_dsa_kpool_shard_ops(shards: int, role: int):
             cu_q_lens,
             distribution,
             shards=shards,
-            role=role,
+            role=role[0],
             own_pools=own_pools,
             topk=topk,
             kpool=kpool,
@@ -988,6 +992,7 @@ def build_dsa_kpool_shard_ops(shards: int, role: int):
         kv_lens: torch.Tensor,
         cu_q_lens: torch.Tensor,
         distribution: torch.Tensor,
+        role: torch.Tensor,
         own_pools: int,
         topk: int,
         kpool: int,
@@ -1000,6 +1005,7 @@ def build_dsa_kpool_shard_ops(shards: int, role: int):
                 kv_lens,
                 cu_q_lens,
                 distribution,
+                role,
                 own_pools,
                 topk,
                 kpool,
@@ -1012,6 +1018,7 @@ def build_dsa_kpool_shard_ops(shards: int, role: int):
         kv_lens: torch.Tensor,
         cu_q_lens: torch.Tensor,
         distribution: torch.Tensor,
+        role: torch.Tensor,
         own_pools: int,
         topk: int,
         kpool: int,
@@ -1052,7 +1059,7 @@ def build_dsa_kpool_row_split_ops(shards: int, role: int):
     )
 
     cuts_name = f"sglang_tpu_pallas::dsa_kpool_cuts_s{shards}"
-    rows_name = f"sglang_tpu_pallas::dsa_kpool_cut_rows_s{shards}r{role}"
+    rows_name = f"sglang_tpu_pallas::dsa_kpool_cut_rows_s{shards}"
 
     def _cuts(slice_scores: jax.Array, n_pick: int) -> jax.Array:
         cuts = kpool_slice_cuts(slice_scores.reshape(shards, -1, n_pick))
@@ -1083,6 +1090,7 @@ def build_dsa_kpool_row_split_ops(shards: int, role: int):
         kv_lens: jax.Array,
         cu_q_lens: jax.Array,
         distribution: jax.Array,
+        role: jax.Array,
         own_pools: int,
         topk: int,
         kpool: int,
@@ -1096,7 +1104,7 @@ def build_dsa_kpool_row_split_ops(shards: int, role: int):
             cu_q_lens,
             distribution,
             shards=shards,
-            role=role,
+            role=role[0],
             own_pools=own_pools,
             topk=topk,
             kpool=kpool,
@@ -1118,6 +1126,7 @@ def build_dsa_kpool_row_split_ops(shards: int, role: int):
         kv_lens: torch.Tensor,
         cu_q_lens: torch.Tensor,
         distribution: torch.Tensor,
+        role: torch.Tensor,
         own_pools: int,
         topk: int,
         kpool: int,
@@ -1131,6 +1140,7 @@ def build_dsa_kpool_row_split_ops(shards: int, role: int):
                 kv_lens,
                 cu_q_lens,
                 distribution,
+                role,
                 own_pools,
                 topk,
                 kpool,
@@ -1144,6 +1154,7 @@ def build_dsa_kpool_row_split_ops(shards: int, role: int):
         kv_lens: torch.Tensor,
         cu_q_lens: torch.Tensor,
         distribution: torch.Tensor,
+        role: torch.Tensor,
         own_pools: int,
         topk: int,
         kpool: int,

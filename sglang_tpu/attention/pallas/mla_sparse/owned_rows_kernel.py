@@ -37,7 +37,8 @@ def _left(x, bit, width):
     return pltpu.roll(x, width - bit, 1)
 
 
-def _kernel(planes_ref, upper_ref, out_ref, *, page_size, sub, role):
+def _kernel(role_ref, planes_ref, upper_ref, out_ref, *, page_size, sub):
+    role = role_ref[0]
     group, _, pools = planes_ref.shape
     head = planes_ref[0]
     lane = lax.broadcasted_iota(jnp.int32, head.shape, 1)
@@ -70,14 +71,14 @@ def _kernel(planes_ref, upper_ref, out_ref, *, page_size, sub, role):
 
 
 @functools.partial(
-    jax.jit, static_argnames=("page_size", "shards", "role", "group", "out_width")
+    jax.jit, static_argnames=("page_size", "shards", "group", "out_width")
 )
 def owned_rows_kernel(
     rows: jax.Array,
     *,
     page_size: int,
     shards: int,
-    role: int,
+    role: int | jax.Array,
     group: int,
     out_width: int,
 ) -> jax.Array:
@@ -97,20 +98,24 @@ def owned_rows_kernel(
         tb //= 2
     # upper[i, j] = 1 for i <= j: dropped @ upper is the inclusive prefix count.
     upper = jnp.triu(jnp.ones((lane_pools, lane_pools), jnp.bfloat16))
+    role_arr = jnp.asarray(role, jnp.int32).reshape(1)
     out = pl.pallas_call(
-        functools.partial(
-            _kernel, page_size=page_size, sub=page_size // shards, role=role
-        ),
+        functools.partial(_kernel, page_size=page_size, sub=page_size // shards),
         out_shape=jax.ShapeDtypeStruct((group, num_tokens, out_pools), jnp.int32),
-        grid=(num_tokens // tb,),
-        in_specs=[
-            pl.BlockSpec((group, tb, lane_pools), lambda i: (0, i, 0)),
-            pl.BlockSpec(
-                (lane_pools, lane_pools), lambda i: (0, 0), pipeline_mode=pl.Buffered(1)
-            ),
-        ],
-        out_specs=pl.BlockSpec((group, tb, out_pools), lambda i: (0, i, 0)),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(num_tokens // tb,),
+            in_specs=[
+                pl.BlockSpec((group, tb, lane_pools), lambda i, r: (0, i, 0)),
+                pl.BlockSpec(
+                    (lane_pools, lane_pools),
+                    lambda i, r: (0, 0),
+                    pipeline_mode=pl.Buffered(1),
+                ),
+            ],
+            out_specs=pl.BlockSpec((group, tb, out_pools), lambda i, r: (0, i, 0)),
+        ),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
         name="dsa_owned_rows",
-    )(planes, upper)
+    )(role_arr, planes, upper)
     return out.transpose(1, 2, 0).reshape(num_tokens, out_pools * group)[:, :out_width]
