@@ -4,19 +4,33 @@
 size_tpu_dsa_kv_pool
   Why: DefaultPoolConfigurator sizes a DSA pool with the GPU layout (an
        FP8-scaled MLA latent and a 132-byte index key per layer). The TPU split
-       pool stores a rope row padded to one lane, a 256-byte index-key record
+       pool stores a rope row padded to one lane (none for a model without
+       rope dims), a 256-byte index-key record
        and, for a pooled indexer, a bf16 key + gate per token. Sized from free
        memory, the pool then oversubscribes HBM (2.1x for GLM-5.3-Flash) and the
        first compile runs out of memory.
   How: AFTER DefaultPoolConfigurator.__init__: when the platform's DSA pool is
        TpuSplitMLATokenToKVPool, recount the cell size from the pool's own
        bytes_per_token for the layers this runner allocates, plus the EAGLE /
-       MTP draft's layers the target reserves for.
+       MTP draft's layers the target reserves for on the stage that hosts the
+       draft (the last PP stage; every stage when pp_size == 1).
   Upstream PR or issue: sgl-project/sglang-torchtpu#1072.
   Remove when: the configurator asks the platform pool for its bytes per token.
 """
 
 from __future__ import annotations
+
+
+def _qk_rope_head_dim(model_config) -> int:
+    rope_dim = getattr(model_config, "qk_rope_head_dim", None)
+    if rope_dim is None:
+        hf_config = getattr(model_config, "hf_config", None)
+        rope_dim = getattr(hf_config, "qk_rope_head_dim", None)
+        if rope_dim is None:
+            text_config = getattr(hf_config, "text_config", None)
+            rope_dim = getattr(text_config, "qk_rope_head_dim", None)
+    # Default to a positive dim (budget the RoPE lane) if unspecified.
+    return 64 if rope_dim is None else int(rope_dim)
 
 
 def _split_pool_bytes(kvc, *, layer_ids, all_index_layers: bool) -> int:
@@ -25,6 +39,7 @@ def _split_pool_bytes(kvc, *, layer_ids, all_index_layers: bool) -> int:
         get_dsa_index_head_dim,
         get_dsa_index_kpool,
     )
+    from sglang.srt.platforms import current_platform
     from sglang_tpu.kv_pool import TpuSplitMLATokenToKVPool, kpool_raw_ring_pages
 
     hf_config = kvc.model_config.hf_config
@@ -38,6 +53,8 @@ def _split_pool_bytes(kvc, *, layer_ids, all_index_layers: bool) -> int:
         ],
         index_kpool=kpool,
         raw_ring=kpool_raw_ring_pages(page_size=1, kpool=kpool) > 0,
+        qk_rope_head_dim=_qk_rope_head_dim(kvc.model_config),
+        index_dcp=current_platform.get_dsa_kv_pool_cls().index_dcp_size(),
     )
 
 
@@ -51,6 +68,17 @@ def _attention_layer_ids(kvc):
     if mambaish := mambaish_config(kvc.model_config):
         return [i for i in mambaish.full_attention_layer_ids if i in owned]
     return owned
+
+
+def _hosts_draft(kvc) -> bool:
+    """Whether this runner's PP stage builds the draft worker and its KV pool.
+
+    Only the last stage does (EAGLEWorkerV2._hosts_draft; TpuPipelineStageWorker
+    serves the earlier stages of a PD prefill without a draft), so an earlier
+    stage must not charge the draft's bytes: the PP stages agree on the
+    smallest token count, and a phantom draft layer shrinks every stage.
+    """
+    return kvc.pp_size <= 1 or kvc.pp_group.is_last_rank
 
 
 def size_tpu_dsa_kv_pool(result: None, configurator, kvc, *args, **kwargs) -> None:
@@ -76,6 +104,7 @@ def size_tpu_dsa_kv_pool(result: None, configurator, kvc, *args, **kwargs) -> No
         (kvc.spec_algorithm.is_eagle() or kvc.spec_algorithm.is_standalone())
         and not kvc.is_draft_worker
         and draft_layers
+        and _hosts_draft(kvc)
     ):
         cell_size += _split_pool_bytes(
             kvc, layer_ids=range(int(draft_layers)), all_index_layers=True

@@ -9,6 +9,7 @@ TPU behavior. ``is_tpu()`` stays true, so core TPU paths keep applying.
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
 
 import torch
@@ -29,6 +30,9 @@ logger = init_logger(__name__)
 SPLASH_ATTN_BACKEND_NAME = "tpu_splash_attn"
 _SPLASH_ATTN_BACKEND_CLS = (
     "sglang_tpu.multimodal_gen.tpu_splash_attn.TpuSplashAttentionBackend"
+)
+_HYBRID_WINDOW_ATTN_H3_BACKEND_CLS = (
+    "sglang_tpu.multimodal_gen.minimax_h3.vdn.TpuHybridWindowAttentionH3Backend"
 )
 
 
@@ -99,10 +103,16 @@ class TpuOOTPlatform(TpuPlatform):
                 "per shape, or entirely off TPU v7x)."
             )
             return _SPLASH_ATTN_BACKEND_CLS
+        if selected_backend is AttentionBackendEnum.HYBRID_WINDOW_ATTN_H3:
+            # VDN-H3: the window softmax on the splash kernels, compiled per block.
+            return _HYBRID_WINDOW_ATTN_H3_BACKEND_CLS
         return super().get_attn_backend_cls_str(selected_backend, head_size, dtype)
 
     @classmethod
     def _init_worker_process(cls) -> None:
+        # Before the base class initializes the device, when libtpu reads
+        # LIBTPU_INIT_ARGS (its env dump lists these flags).
+        worker.apply_libtpu_flags()
         super()._init_worker_process()
         # The torch_tpu backend compiles static shapes only. The out-of-tree
         # compile path leaves dynamic=None, so keep a recompile for a new shape
@@ -131,13 +141,13 @@ class TpuOOTPlatform(TpuPlatform):
         # collectives in one program. A whole-DiT program needs too much
         # scratch, so only regions. The ranks must run identical programs: the
         # fused collectives otherwise hang or exchange the wrong data.
-        try:
-            from torch_tpu._internal.distributed.spmd_util import spmd_safe
-        except ImportError:
-            # A private API: without it, regions keep split collectives.
+        tpu_dist = getattr(getattr(torch, "tpu", None), "distributed", None)
+        spmd_safe = getattr(tpu_dist, "spmd_safe", None)
+        if spmd_safe is None:
+            # Older torch_tpu without spmd_safe: regions keep split collectives.
             logger.warning_once(
-                "torch_tpu has no spmd_safe; regional-compile programs keep "
-                "their collectives split."
+                "torch.tpu.distributed has no spmd_safe; regional-compile "
+                "programs keep their collectives split."
             )
             return None
 
@@ -147,6 +157,11 @@ class TpuOOTPlatform(TpuPlatform):
         return spmd_safe
 
     def apply_server_args_defaults(self, server_args) -> None:
+        # Pipeline configs validate the parallel layout here, in the launcher,
+        # before any worker installs its runtime patches.
+        from sglang_tpu.multimodal_gen import wan_animate_2
+
+        wan_animate_2.install_config()
         # The compile warmup layerwise-offloads the DiT, which TPU cannot run.
         if (
             server_args.is_arg_explicitly_set("offload_during_compile")
@@ -157,6 +172,15 @@ class TpuOOTPlatform(TpuPlatform):
                 "warmup cannot layerwise-offload the DiT); disabling it."
             )
         server_args.offload_during_compile = False
+        # This process sizes requests and the warmup, and runs no worker init.
+        from sglang.multimodal_gen.configs.pipeline_configs.lingbot_video_moe import (
+            LingBotVideoMoEPipelineConfig,
+        )
+
+        if isinstance(server_args.pipeline_config, LingBotVideoMoEPipelineConfig):
+            from sglang_tpu.multimodal_gen import lingbot_video_moe
+
+            lingbot_video_moe.install_server_patches()
 
     def supports_teacache_with_torch_compile(self) -> bool:
         # Every TeaCache state update is a full XLA recompile under the
@@ -169,6 +193,34 @@ class TpuOOTPlatform(TpuPlatform):
         # AutoencoderKL decoder (torch_tpu 0.2.0rc4, libtpu 0.0.50: view() cannot
         # turn a channels-last [1, 512, 128, 128] activation into [1, 32, 262144]),
         # and the other VAEs are untested under it.
+        return False
+
+    @classmethod
+    def supports_host_video_encoder(cls) -> bool:
+        # A host copy of a TPU tensor waits for the ops that produce it.
+        return True
+
+    @classmethod
+    def optimize_vae(cls, vae: torch.nn.Module) -> torch.nn.Module:
+        vae = super().optimize_vae(vae)
+        # The MiniMax-H3 video VAE's decode schedule (minimax_h3/decode.py) and
+        # its quality-gated fast path (minimax_h3/vae_opt.py). Looked up only if
+        # its module is loaded: other models never import it.
+        h3 = sys.modules.get("sglang.multimodal_gen.runtime.models.vaes.minimax_h3")
+        if h3 is not None and type(vae) is h3.MiniMaxH3VideoVAE:
+            from sglang_tpu.multimodal_gen.minimax_h3 import decode as minimax_h3_decode
+            from sglang_tpu.multimodal_gen.minimax_h3 import (
+                vae_opt as minimax_h3_vae_opt,
+            )
+
+            minimax_h3_decode.install(vae)
+            minimax_h3_vae_opt.install(vae)
+        return vae
+
+    @classmethod
+    def runs_dit_attention_eager_under_compile(cls) -> bool:
+        # The TPU attention path traces, and a compiled DiT block must stay
+        # one program (#1886); an eager attention island splits it.
         return False
 
     @classmethod

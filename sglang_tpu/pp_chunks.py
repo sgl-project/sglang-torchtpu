@@ -13,6 +13,8 @@ from statistics import median
 
 # Buckets below a quarter of the largest one are timed without a prefix only.
 _PREFIX_PROFILE_MIN_DIVISOR = 4
+# Float rounding allowed when a chunk is checked against the target.
+_FIT_TOLERANCE_MS = 1e-6
 
 
 def chunk_granularity(block_size: int, max_tokens: int, block_aligned: bool) -> int:
@@ -87,6 +89,38 @@ def profile_points(
     return points
 
 
+def stage_min_samples(
+    reports: list[tuple[int, list[tuple[int, int, float]]]],
+) -> list[list[tuple[int, int, float]]]:
+    """One sample list per pipeline stage from every rank's (stage, samples):
+    the fastest rank of a stage per point. The ranks of a stage meet in its
+    collectives, so a rank that launches late makes the others wait; the
+    shortest time is the step's own device time. The ranks of a stage must
+    time the same points."""
+    stages: dict[int, dict[tuple[int, int], float]] = {}
+    points: dict[int, set[tuple[int, int]]] = {}
+    for stage, samples in reports:
+        keys = {(int(tokens), int(prefix)) for tokens, prefix, _ in samples}
+        if points.setdefault(stage, keys) != keys:
+            raise ValueError(
+                f"the ranks of stage {stage} timed different points: "
+                f"{sorted(points[stage])} and {sorted(keys)}"
+            )
+        timed = stages.setdefault(stage, {})
+        for tokens, prefix, ms in samples:
+            key = (int(tokens), int(prefix))
+            timed[key] = min(timed.get(key, math.inf), float(ms))
+    return [
+        [(tokens, prefix, ms) for (tokens, prefix), ms in sorted(timed.items())]
+        for _, timed in sorted(stages.items())
+    ]
+
+
+def is_step_target_ms(value: float) -> bool:
+    """Whether ``value`` can be a fixed step target: positive and finite."""
+    return math.isfinite(value) and value > 0
+
+
 @dataclass
 class StepCostModel:
     """Per-stage step time in ms as a function of the step's shape."""
@@ -98,6 +132,8 @@ class StepCostModel:
     granularity: int
     # (pairs, bq, bkv) the attention kernel schedules per step, or None.
     schedule: tuple[int, int, int] | None = None
+    # Whether the quarter-step floor counts the tokens already in the step.
+    floor_counts_step: bool = False
 
     @classmethod
     def fit(
@@ -106,11 +142,20 @@ class StepCostModel:
         slack: float,
         granularity: int,
         schedule: tuple[int, int, int] | None = None,
+        target_ms: float | None = None,
     ) -> "StepCostModel":
         """``stage_samples`` holds one list of (tokens, prefix, ms) per
         stage. Every stage yields a ladder and a slope; the model keeps the
-        slowest ladder entry per bucket and the largest slope."""
-        if slack < 0:
+        slowest ladder entry per bucket and the largest slope. The target is
+        a prefix-free top-bucket step plus ``slack``. A fixed ``target_ms``
+        replaces it and ignores the slack; it is raised to the modeled
+        prefix-free top-bucket step (slowest ladder entry plus largest slope)
+        when that is slower, so a full chunk always fits. While ``target_ms``
+        covers that step, profiled costs never move the target, and a kernel
+        speedup that lowers the fitted ladder or slope never shrinks a chunk.
+        A fixed target also makes the quarter-step floor count the step's
+        tokens (see ``chunk``)."""
+        if target_ms is None and slack < 0:
             raise ValueError(f"the chunk slack must not be negative: {slack}")
         if not stage_samples:
             raise ValueError("no stage reported step timings")
@@ -150,8 +195,22 @@ class StepCostModel:
         attn = max(slopes)
         top = buckets[-1]
         full_step = linear[top] + attn * top * top / 2
+        if target_ms is None:
+            target = full_step * (1.0 + slack)
+        elif not is_step_target_ms(target_ms):
+            raise ValueError(
+                f"the chunk step target must be a positive number of ms: {target_ms}"
+            )
+        else:
+            target = max(float(target_ms), full_step)
         return cls(
-            buckets, linear, attn, full_step * (1.0 + slack), int(granularity), schedule
+            buckets,
+            linear,
+            attn,
+            target,
+            int(granularity),
+            schedule=schedule,
+            floor_counts_step=target_ms is not None,
         )
 
     def pairs(self, chunk: int, prefix: int) -> int:
@@ -184,13 +243,22 @@ class StepCostModel:
         that does not finish the request leaves the step total on a granule
         multiple and is at least a quarter of a step when the step has the
         room, since a run of tiny steps costs more than the balance it buys;
+        with ``floor_counts_step`` the floor applies to the step total
+        instead, so in a step that already holds a quarter step the chunk
+        takes only what the target leaves;
         ``step_limit`` keeps the step within a smaller bucket, and with a
         schedule capacity the chunk's attention pairs must fit beside the
         ``step_schedule`` pairs already in the step. 0 when nothing
         fits."""
         best = 0
         attn = self.attn_ms_per_token_pair
-        floor = min(remaining, self.buckets[-1] // 4)
+
+        def attn_ms(tokens: int) -> float:
+            return attn * (tokens * prefix + tokens * tokens / 2)
+
+        floor = self.buckets[-1] // 4
+        if self.floor_counts_step:
+            floor -= step_tokens
         for bucket in self.buckets:
             if step_limit is not None and bucket > step_limit:
                 continue
@@ -201,13 +269,17 @@ class StepCostModel:
             if spare < 0:
                 continue
             fit = min(remaining, room)
-            if attn > 0:
-                # attn * (x * prefix + x^2 / 2) <= spare
+            budget = spare + _FIT_TOLERANCE_MS
+            if attn_ms(fit) > budget:
+                # attn * (x * prefix + x^2 / 2) <= spare; the root can round an
+                # exact fit down by a token.
                 fit = min(
                     fit, int(-prefix + math.sqrt(prefix * prefix + 2 * spare / attn))
                 )
+                if attn_ms(fit + 1) <= budget:
+                    fit += 1
             if fit < remaining:
-                fit = min(max(fit, floor), room)
+                fit = min(max(fit, floor), remaining, room)
             if fit < remaining:
                 total = step_tokens + fit
                 fit = total - total % self.granularity - step_tokens
@@ -231,6 +303,8 @@ class StepCostModel:
         if self.schedule is not None:
             pairs, bq, bkv = self.schedule
             text += f", at most {pairs} attention pairs ({bq}x{bkv}) per step"
+        if self.floor_counts_step:
+            text += ", quarter-step floor counts the step's tokens"
         return text
 
 

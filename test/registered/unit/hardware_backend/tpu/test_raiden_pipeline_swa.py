@@ -22,7 +22,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from sglang.srt.disaggregation.utils import DisaggregationMode
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang_tpu.disaggregation.raiden import pool_side_engine as ps
 from sglang_tpu.disaggregation.raiden import pool_transfer as pl
@@ -1077,15 +1077,6 @@ def _initialize(groups, *, bounded_staging=True, real_budget=False):
         )
 
     native = {
-        "torch_tpu._internal.compile": SimpleNamespace(
-            tpu_torch_compile=SimpleNamespace(
-                get_device_layout_if_materialized=lambda t: (
-                    (3, 2, 1, 0),
-                    ((8, 128),),
-                    8,
-                )
-            )
-        ),
         "tpu_sync.api.torch.kv_cache_manager": SimpleNamespace(KVCacheManager=Engine),
         "tpu_sync.api.torch.reshard_client": SimpleNamespace(ReshardClient=client),
         "tpu_sync.api.torch.reshard_store": SimpleNamespace(
@@ -1100,12 +1091,23 @@ def _initialize(groups, *, bounded_staging=True, real_budget=False):
             )
         ),
     }
-    with patch.dict(sys.modules, native):
+    # CPU CI has no torch_tpu, so torch.tpu may not exist; create it.
+    fake_tpu = SimpleNamespace(
+        get_device_layout_if_materialized=lambda t: ((3, 2, 1, 0), ((8, 128),), 8)
+    )
+    with (
+        patch.dict(sys.modules, native),
+        patch.object(torch, "tpu", fake_tpu, create=True),
+    ):
         try:
             r.pipe = pl.RaidenPoolTransfer(manager, groups)
         except Exception as error:
             r.error = error
-    for pipe in (r.pipe, getattr(r.pipe, "side", None)):
+    for pipe in (
+        r.pipe,
+        getattr(r.pipe, "side", None),
+        getattr(r.pipe, "ring", None),
+    ):
         if pipe is not None and pipe.executor is not None:
             pipe.executor.shutdown(wait=False)
     return r
@@ -1169,6 +1171,94 @@ def test_hybrid_worker_builds_a_window_engine_beside_the_full_one():
     assert (pipe.admission.capacity, pipe.admission.swa_capacity) == (6 * 64, 4 * 3)
 
 
+class RawBuffer(Buffer):
+    """A page or ring tensor without a kv-head axis."""
+
+    def __init__(self, blocks):
+        self.shape = (blocks, 64, 128)
+
+
+def ring_groups(swa=1, ring=True):
+    """A split pool's latent pages and its raw rows, with ``ring`` in a ring
+    of 12 slots of 2 pages and else by page, with ``swa`` window layers."""
+    return SimpleNamespace(
+        full=[RawBuffer(5121), RawBuffer(24 if ring else 5121)],
+        swa=[Buffer(1297)] * swa,
+        full_layer_ids=[3, 3],
+        swa_layer_ids=list(range(swa)),
+        full_kinds=["mla.nope", "dsa.raw"],
+        full_shards=[1, 1],
+        full_ring=[0, 2 if ring else 0],
+        num_draft_full=0,
+        num_hidden_full=0,
+        num_draft_swa=0,
+    )
+
+
+def test_a_decode_with_a_raw_ring_builds_a_ring_engine():
+    """Pages of 5121 blocks, a ring of 24 and a window of 1297: three engines,
+    each over one block count. The ring engine has its own private store and
+    servers and the rank's ring port, stages one block per transfer, and its
+    unit carries the fingerprint of the full-attention unit, which covers the
+    ring's page layout as the producer's does."""
+    groups = ring_groups()
+    r = _initialize(groups)
+    assert r.error is None
+    full, ring, window = r.engines
+    assert [b.shape[0] for b in full["kv_caches"]] == [5121]
+    assert [b.shape[0] for b in ring["kv_caches"]] == [24]
+    assert [b.shape[0] for b in window["kv_caches"]] == [1297]
+    ports = [engine["local_control_port"] for engine in (full, ring, window)]
+    assert ports == [31000, 31008, 31002]
+    assert (full["private"], ring["private"], window["private"]) == (None, "1", "1")
+    assert r.stores == [
+        ("pipeline", None),
+        ("pipeline-swa", "1"),
+        ("pipeline-ring", "1"),
+    ]
+    assert ps._PRIVATE_WORKER_ENV not in os.environ
+    # One ring page per transfer with a twin.
+    assert (ring["max_blocks"], ring["num_slots"]) == (1, window["num_slots"])
+    controllers = {engine["raiden_controller_address"] for engine in r.engines}
+    assert len(controllers) == 3
+    pipe = r.pipe
+    assert [(p["tag"], p["storage_index"]) for p in pipe.pools] == [("mla.nope.l3", 0)]
+    assert [(p["tag"], p["storage_index"]) for p in pipe.ring.pools] == [
+        ("dsa.raw.l3", 0)
+    ]
+    assert pipe.tensors == groups.full[:1] and pipe.ring.tensors == groups.full[1:]
+    pipe.engine.register_pools.assert_called_once_with(
+        pipe.pools, staging_leases=6, staging_blocks_per_pool=[64]
+    )
+    pipe.ring.engine.register_pools.assert_called_once_with(
+        pipe.ring.pools, staging_leases=4, staging_blocks_per_pool=[1]
+    )
+    (fa_addr, fa_unit), (ring_addr, ring_unit), (swa_addr, swa_unit) = r.units
+    assert len({fa_addr, ring_addr, swa_addr}) == 3
+    assert ring_addr == pipe.ring.controller == ring_unit["unit"].job_replica_id
+    assert ring_unit["pool_manifest"] == pipe.ring.pools
+    assert ring_unit["transfer_rank"] == fa_unit["transfer_rank"] == 0
+    # As a producer stage's unit, which holds the raw rows by page.
+    stage = _initialize(ring_groups(ring=False))
+    assert stage.error is None, stage.error
+    assert (
+        ring_unit["layout_fingerprint"]
+        == fa_unit["layout_fingerprint"]
+        == stage.units[0][1]["layout_fingerprint"]
+    )
+    # The ring's staging comes out of the rank's budget with the window's.
+    _, fa_call = r.slot_calls
+    assert fa_call[3] == 4 * (
+        slot_host_bytes(groups.swa, 3) + slot_host_bytes(groups.full[1:], 1)
+    )
+
+
+def test_a_raw_ring_needs_a_second_engine():
+    r = _initialize(ring_groups(swa=0))
+    assert isinstance(r.error, NotImplementedError)
+    assert "no second engine" in str(r.error) and not r.engines
+
+
 @pytest.mark.parametrize("budget_mib, slots", [(128, (7, 7)), (143.75, (8, 7))])
 def test_window_engine_never_has_more_slots_than_the_full_attention_one(
     budget_mib, slots, monkeypatch
@@ -1211,11 +1301,20 @@ def test_full_attention_only_stage_is_unchanged():
 def test_workers_must_agree_with_rank_zero_on_the_window_engine(local_swa):
     pipe = object.__new__(pl.RaidenPoolTransfer)
     pipe.rank = 1
+    pipe.pools = [{}]
     pipe.manager = SimpleNamespace(
-        pp_size=2, attn_tp_size=1, local_ip="10.0.0.2", _control_port=31004
+        pp_size=2,
+        pp_rank=1,
+        attn_tp_size=1,
+        attn_tp_rank=0,
+        local_ip="10.0.0.2",
+        _control_port=31004,
     )
     rank0 = ("a:1", "b:2") if local_swa else ("a:1", "b:2", "c:3", "d:4")
-    group = SimpleNamespace(broadcast_object=lambda obj, src: rank0)
+    group = SimpleNamespace(
+        broadcast_object=lambda obj, src: rank0,
+        all_gather_object=lambda obj: [True, bool(obj)],
+    )
     native = {
         "tpu_sync.api.torch.reshard_store": SimpleNamespace(
             RaidenId=Mock(), ReshardStore=Mock()

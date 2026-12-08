@@ -104,7 +104,7 @@ def _apply(args):
     with (
         patch("sglang_tpu.patches._prepare_tpu_env") as prepare_tpu_env,
         patch(
-            "sglang.srt.utils.hf_transformers.config.get_config",
+            "sglang.srt.hf_transformers.config.get_config",
             return_value=SimpleNamespace(architectures=["GptOssForCausalLM"]),
         ),
     ):
@@ -174,9 +174,24 @@ class TestPipelineParallelValidation(CustomTestCase):
                 )
                 prepare_tpu_env.assert_called_once_with(16, setup_slicebuilder=True)
 
+    def test_accepts_tensor_parallel_quad_stages(self):
+        for ep_size in (1, 4):
+            with self.subTest(ep_size=ep_size):
+                prepare_tpu_env = _apply(
+                    _args(
+                        pp_size=2,
+                        tp_size=4,
+                        ep_size=ep_size,
+                        enable_torch_compile=True,
+                    )
+                )
+                prepare_tpu_env.assert_called_once_with(8, setup_slicebuilder=True)
+
     def test_rejects_unsupported_tensor_parallel_stages(self):
         for overrides in (
-            dict(tp_size=4),
+            dict(tp_size=8),
+            dict(tp_size=4, ep_size=2),
+            dict(tp_size=4, attn_dp_size=2),
             dict(tp_size=2, attn_dp_size=2),
             dict(tp_size=2, ep_size=4),
         ):
@@ -264,6 +279,7 @@ def _compat_cfg(**overrides):
         speculative_algorithm="EAGLE3",
         disable_overlap_schedule=True,
         enable_multi_layer_eagle=False,
+        scheduler_recv_interval=1,
     )
     defaults.update(overrides)
     return SimpleNamespace(**defaults)
@@ -319,10 +335,14 @@ class TestEagle3PipelineParallelCompat(CustomTestCase):
             envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
             envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
         ):
-            # Core's DFlash worker builds its draft on every stage.
-            with self.assertRaisesRegex(AssertionError, "only supports EAGLE"):
+            # Core now admits DFLASH PP prefill directly and rejects non-prefill.
+            check_pipeline_parallel_compat(
+                core_check_pipeline_parallel_compat, _compat_cfg(**cfg)
+            )
+            with self.assertRaisesRegex(AssertionError, "disaggregation-mode=prefill"):
                 check_pipeline_parallel_compat(
-                    core_check_pipeline_parallel_compat, _compat_cfg(**cfg)
+                    core_check_pipeline_parallel_compat,
+                    _compat_cfg(**{**cfg, "disaggregation_mode": "null"}),
                 )
 
     def test_stage_without_draft_skips_spec_op_precompile(self):

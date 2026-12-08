@@ -9,8 +9,8 @@ only the physical buffers for the shapes the V4.1 Pallas kernels read:
 - Main KV, kv_source layers: FP8 latent words int32 [R, 128] + fp32 scales [R];
   record = full_loc // r, R = ceil((full_size + 256) / 256) * (256 // r), so a main
   page holds 256 // r records and its id is the full page id.
-- Indexer K, kv_source layers: packed FP8 int32 [P * 33, 128] with
-  PackedFP8Layout(P, page_size=128); record = full_loc // r, P = R // 128.
+- Indexer K, kv_source layers: packed FP8 uint8 [P, 33, 4, 128] (fp8.pages);
+  record = full_loc // r, P = R // 128.
 
 The allocators reserve logical page 0, so SWA pages 0..3, main page 0 and the
 indexer pages of full page 0 are never written. Every buffer is a base tensor
@@ -21,61 +21,33 @@ from __future__ import annotations
 
 import inspect
 import logging
-from dataclasses import dataclass
+from functools import partial
 from typing import Mapping, Optional, Sequence, Tuple
 from unittest.mock import patch
 
 import torch
 
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
-from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import (
-    is_unified_kv_triton,
-)
+from sglang.srt.layers.attention.dsv4.unified_kv_gate import is_unified_kv_triton
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4IndexerPool,
     DeepSeekV4SingleKVPool,
     DeepSeekV4TokenToKVPool,
 )
+from sglang.srt.mem_cache.kv.memory import request_window as core_request_window
 from sglang.srt.mem_cache.memory_pool import get_tensor_size_bytes
-from sglang.srt.runtime_context import get_exec
+from sglang.srt.runtime_context import get_exec, get_schedule
 from sglang.srt.utils import ceil_div
 from sglang_tpu.dsv4.dsv4_memory_pool import _zeros_kv_buffer
-
-try:
-    from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.cache import (
-        PAGE_RECORDS,
-        PAGE_ROWS,
-        PackedFP8Layout,
-    )
-except ModuleNotFoundError as exc:
-    if exc.name != "jax" and not (exc.name or "").startswith("jax."):
-        raise
-    PAGE_RECORDS = 128
-    PAGE_ROWS = 33
-
-    @dataclass(frozen=True)
-    class PackedFP8Layout:  # type: ignore[no-redef]
-        """Pure-Python layout fallback when JAX is absent (CPU unit tests)."""
-
-        pages: int
-        page_stride: int = PAGE_ROWS
-        page_offset: int = 0
-        page_size: int = PAGE_RECORDS
-
-        @property
-        def page_rows(self) -> int:
-            return (PAGE_ROWS * self.page_size + PAGE_RECORDS - 1) // PAGE_RECORDS
-
-        def validate(self, bank_rows: Tuple[int, ...]) -> None:
-            if (
-                self.pages < 1
-                or self.page_stride < self.page_rows
-                or self.page_offset < 0
-                or len(bank_rows) != 1
-                or self.page_offset + self.pages * self.page_stride > bank_rows[0]
-            ):
-                raise ValueError("Packed FP8 page addresses exceed their owners")
-
+from sglang_tpu.kernels.index_selection.fp8.pages import WORD_BYTES, cache_shape
+from sglang_tpu.models.deepseek_v41.request_window import (
+    RESERVED_PAGES,
+    RING_PAGES,
+    RING_TOKENS,
+    DSV41TPURequestWindow,
+    ring_rows,
+    window_buffer_pages,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -84,13 +56,14 @@ FULL_PAGE_TOKENS = 256
 SWA_PAGE_TOKENS = 64
 LATENT_DIM = 512
 INDEX_HEAD_DIM = 128
+INDEX_PAGE_SIZE = 128
 WORD_LANES = 128
 
 SWA_BYTES_PER_TOKEN = LATENT_DIM * torch.bfloat16.itemsize
 # One 512 B FP8 record (448 e4m3 + 64 e8m0) plus its fp32 scale companion.
 MAIN_BYTES_PER_RECORD = WORD_LANES * 4 + 4
-# 128 FP8 values + one fp32 scale: 33 word rows per 128-record page.
-INDEX_BYTES_PER_RECORD = PAGE_ROWS * WORD_LANES * 4 // PAGE_RECORDS
+# 128 FP8 values + one fp32 scale.
+INDEX_BYTES_PER_RECORD = INDEX_HEAD_DIM + WORD_BYTES
 
 LOW_RATIOS = (1, 2)
 SUPPORTED_RATIOS = (0, *LOW_RATIOS)
@@ -107,7 +80,7 @@ def num_main_records(full_size: int, ratio: int) -> int:
 
 
 def num_index_pages(full_size: int, ratio: int) -> int:
-    return num_main_records(full_size, ratio) // PAGE_RECORDS
+    return num_main_records(full_size, ratio) // INDEX_PAGE_SIZE
 
 
 def uses_dsv41_pool(compress_ratios: Sequence[int]) -> bool:
@@ -207,7 +180,7 @@ class DSV41TPUMainKVPool(DeepSeekV4SingleKVPool):
 
 
 class DSV41TPUIndexerPool(DeepSeekV4IndexerPool):
-    """Per kv_source layer packed FP8 index keys int32 [P * 33, 128]."""
+    """Per kv_source layer packed FP8 index keys uint8 [P, 33, 4, 128]."""
 
     def __init__(
         self,
@@ -219,18 +192,12 @@ class DSV41TPUIndexerPool(DeepSeekV4IndexerPool):
         device: str,
         enable_memory_saver: bool,
     ):
-        assert index_head_dim == INDEX_HEAD_DIM, (
-            f"V4.1 packed FP8 index keys have {INDEX_HEAD_DIM} channels, "
-            f"got {index_head_dim}"
-        )
         self.ratio = ratio
-        self.layout = PackedFP8Layout(
-            num_index_pages(full_size, ratio), page_size=PAGE_RECORDS
-        )
+        self.num_pages = num_index_pages(full_size, ratio)
         super().__init__(
-            self.layout.pages * PAGE_RECORDS,
-            PAGE_RECORDS,
-            torch.int32,
+            self.num_pages * INDEX_PAGE_SIZE,
+            INDEX_PAGE_SIZE,
+            torch.uint8,
             index_head_dim,
             layer_num,
             device,
@@ -240,15 +207,18 @@ class DSV41TPUIndexerPool(DeepSeekV4IndexerPool):
         )
 
     def _create_buffer(self) -> None:
-        rows = self.layout.pages * self.layout.page_stride
-        self.layout.validate((rows,))
+        shape = cache_shape(self.num_pages, self.page_size, self.index_head_dim)
         self.index_k_with_scale_buffer = [
-            _zeros_kv_buffer((rows, WORD_LANES), torch.int32, self.device)
+            _zeros_kv_buffer(shape, torch.uint8, self.device)
             for _ in range(self.layer_num)
         ]
 
+    def contiguous_page_row_buffers(self) -> list[torch.Tensor]:
+        """Expose one row per physical index page for transfer registration."""
+        return [buf.view(buf.shape[0], -1) for buf in self.index_k_with_scale_buffer]
+
     def get_bytes_per_token(self) -> int:
-        return INDEX_BYTES_PER_RECORD
+        return self.index_head_dim + WORD_BYTES
 
     def get_kv_size_bytes(self) -> Tuple[int, int]:
         return int(get_tensor_size_bytes(self.index_k_with_scale_buffer)), 0
@@ -304,16 +274,41 @@ def _check_dsv41_pool_supported(
         ("HiSparse", enable_hisparse),
         ("unified_kv", is_unified_kv_triton()),
         (
-            "encoder SWA bounded replay (request window)",
-            exec_cfg.features.enable_encoder_swa_bounded_replay,
-        ),
-        (
             "--dsv4-attn-backend trtllm",
             exec_cfg.kernel.dsv4_attn_backend == "trtllm",
         ),
     ):
         if enabled:
             raise ValueError(f"DSV41TPUTokenToKVPool does not support {feature}")
+
+
+class _DSV41TPURequestWindowMemory:
+    """Built by the core pool constructor in place of ``RequestWindowMemory``:
+    the window is a ``DSV41TPURequestWindow`` over the pool's own SWA buffers."""
+
+    def __init__(self, pool, spec, *, dtype, device, enable_memory_saver=False):
+        def make_window_pool(size, layers):
+            return pool._make_kv_pool(
+                size=size,
+                page_size=spec.page_size,
+                dtype=dtype,
+                layer_num=layers,
+                device=device,
+                enable_memory_saver=enable_memory_saver,
+                global_page_size=spec.page_size,
+            )
+
+        self.view = DSV41TPURequestWindow(
+            make_window_pool,
+            num_slots=spec.num_slots,
+            layers=spec.layers,
+            page_size=spec.page_size,
+            capacity=spec.capacity,
+            workspace_rows=spec.workspace_rows,
+        )
+
+    def reset_rows(self, rows) -> None:
+        self.view.reset(rows)
 
 
 class DSV41TPUTokenToKVPool(DeepSeekV4TokenToKVPool):
@@ -352,28 +347,48 @@ class DSV41TPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         # The core constructor builds the SWA pool first, then the main-KV pools,
         # both through _make_kv_pool.
         self._swa_pool_pending = True
-        super().__init__(
-            compression_ratios=list(compression_ratios),
-            layer_num=layer_num,
-            page_size=page_size,
-            swa_page_size=swa_page_size,
-            qk_nope_head_dim=qk_nope_head_dim,
-            qk_rope_head_dim=qk_rope_head_dim,
-            indexer_head_dim=indexer_head_dim,
-            full_size=full_size,
-            start_layer=start_layer,
-            end_layer=end_layer,
-            enable_hisparse=False,
-            kv_layout=kv_layout,
-            **kwargs,
-        )
+        # Only register_mapping sets it; a request-window pool never gets one.
+        self.full_to_swa_index_mapping = None
+        # Under encoder replay the core constructor builds its request window,
+        # looked up at call time, instead of a paged SWA pool.
+        with patch.object(
+            core_request_window,
+            "RequestWindowMemory",
+            partial(_DSV41TPURequestWindowMemory, self),
+        ):
+            super().__init__(
+                compression_ratios=list(compression_ratios),
+                layer_num=layer_num,
+                page_size=page_size,
+                swa_page_size=swa_page_size,
+                qk_nope_head_dim=qk_nope_head_dim,
+                qk_rope_head_dim=qk_rope_head_dim,
+                indexer_head_dim=indexer_head_dim,
+                full_size=full_size,
+                start_layer=start_layer,
+                end_layer=end_layer,
+                enable_hisparse=False,
+                kv_layout=kv_layout,
+                **kwargs,
+            )
         assert not self._swa_pool_pending, "the core pool built no SWA pool"
+        if self.swa_req_ring_size is not None:
+            # The attention backend builds the draft's SWA table on the host.
+            self.swa_valid_from = torch.zeros(self.num_req_slots, dtype=torch.int64)
+        if self.request_window is not None:
+            swa_storage = "request window"
+        elif self.swa_req_ring_size is not None:
+            swa_storage = "draft ring"
+        else:
+            swa_storage = "paged"
         logger.info(
-            "DSV41 TPU pool: swa_pages64=%d, sources=%s, main_records=%s, index_pages=%s",
-            self.swa_kv_pool.num_pages,
+            "DSV41 TPU pool: swa_pages64=%d (%s), sources=%s, main_records=%s, "
+            "index_pages=%s",
+            self._swa_storage().num_pages,
+            swa_storage,
             self.sources_by_ratio,
             {r: p.num_records for r, p in self.kv_pools.items() if p is not None},
-            {r: p.layout.pages for r, p in self.index_pools.items()},
+            {r: p.num_pages for r, p in self.index_pools.items()},
         )
 
     # ------------------------------------------------------------------ #
@@ -402,7 +417,11 @@ class DSV41TPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         return total
 
     def get_kv_size_bytes(self) -> Tuple[int, int]:
-        pools = [self.swa_kv_pool, *self.kv_pools.values(), *self.index_pools.values()]
+        pools = [
+            self._swa_storage(),
+            *self.kv_pools.values(),
+            *self.index_pools.values(),
+        ]
         total = sum(pool.get_kv_size_bytes()[0] for pool in pools if pool is not None)
         total += sum(
             int(get_tensor_size_bytes(pool.kv_score_buffer.kv_score))
@@ -435,6 +454,11 @@ class DSV41TPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         assert global_page_size == FULL_PAGE_TOKENS
         if self._swa_pool_pending:
             self._swa_pool_pending = False
+            if self.swa_req_ring_size is not None:
+                # The draft ring takes the request window's layout: RING_PAGES
+                # pages per slot after the reserved ones (num_swa_pages64 adds them).
+                assert self.swa_req_ring_size <= RING_TOKENS, self.swa_req_ring_size
+                size = self.num_req_slots * RING_TOKENS
             return DSV41TPUSWAKVPool(
                 size=size,
                 layer_num=layer_num,
@@ -468,11 +492,14 @@ class DSV41TPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         enable_memory_saver: bool,
         force_fp4: bool = False,
         global_page_size: Optional[int] = None,
+        index_k_page8: bool = False,
     ) -> DSV41TPUIndexerPool:
         # The core page size (DSV41_INDEX_PAGE_SIZE) and fp4 choice are CUDA
         # DeepGEMM limits; the TPU kernels read packed FP8 pages of 128 records.
         del page_size, dtype, global_page_size
         assert force_fp4, "only the ratio-1/2 indexer pool exists on TPU V4.1"
+        # The page-8 index-K layout is a HIP (AITER) kernel option.
+        assert not index_k_page8, "the page-8 index-K pool is HIP-only"
         # The core sizes it (full_size + page_size) // ratio slots.
         ratio = (self.full_size + self.page_size) // size
         assert ratio in LOW_RATIOS and size * ratio == self.full_size + self.page_size
@@ -499,10 +526,34 @@ class DSV41TPUTokenToKVPool(DeepSeekV4TokenToKVPool):
     # Kernel buffer accessors (absolute layer ids)
     # ------------------------------------------------------------------ #
 
+    def set_swa_valid_from(self, slots: torch.Tensor, valid_from: torch.Tensor) -> None:
+        self.swa_valid_from[slots.cpu()] = valid_from.cpu()
+
+    def swa_ring_rows(
+        self,
+        *,
+        slots: torch.Tensor,
+        positions: torch.Tensor,
+        ends: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """int64 draft ring rows of (slot, position), broadcast. With ``ends`` (each
+        token's request end), -1 where a later token of one write takes the row."""
+        positions = positions.to(torch.int64)
+        rows = ring_rows(slots.to(torch.int64), positions)
+        if ends is None:
+            return rows
+        return torch.where(positions >= ends - RING_TOKENS, rows, -1)
+
     def get_swa_pages(self, layer_id: int) -> torch.Tensor:
         """bf16 [num_swa_pages64, 64, 512]."""
         self.wait_layer_transfer(layer_id)
-        return self.swa_kv_pool.kv_buffer[self._swa_local_layer_id(layer_id)]
+        return self._swa_storage().kv_buffer[self._swa_local_layer_id(layer_id)]
+
+    def _swa_storage(self) -> DSV41TPUSWAKVPool:
+        """The paged SWA pool, or the request window's buffers under encoder replay."""
+        if self.request_window is not None:
+            return self.request_window.state
+        return self.swa_kv_pool
 
     def _low_ratio_item(self, layer_id: int) -> Tuple[int, int]:
         item = self.layer_mapping[layer_id]
@@ -523,16 +574,10 @@ class DSV41TPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         return pool.kv_buffer[source_id], pool.scale_buffer[source_id]
 
     def get_index_k(self, layer_id: int) -> torch.Tensor:
-        """Packed FP8 int32 [P * 33, 128] of the layer's kv_source."""
+        """Packed FP8 uint8 [P, 33, 4, 128] of the layer's kv_source."""
         self.wait_layer_transfer(layer_id)
         ratio, source_id = self._low_ratio_item(layer_id)
         return self.index_pools[ratio].index_k_with_scale_buffer[source_id]
-
-    def index_k_layout(self, layer_id: int) -> Tuple[int, int, int, int]:
-        """PackedFP8Layout fields (pages, page_stride, page_offset, page_size)."""
-        ratio, _ = self._low_ratio_item(layer_id)
-        layout = self.index_pools[ratio].layout
-        return layout.pages, layout.page_stride, layout.page_offset, layout.page_size
 
     def main_page_records(self, layer_id: int) -> int:
         ratio, _ = self._low_ratio_item(layer_id)
@@ -551,7 +596,7 @@ class DSV41TPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         def add_list(owner, attr):
             slots.extend((owner, attr, i) for i in range(len(getattr(owner, attr))))
 
-        add_list(self.swa_kv_pool, "kv_buffer")
+        add_list(self._swa_storage(), "kv_buffer")
         for ratio in sorted(self.kv_pools):
             pool = self.kv_pools[ratio]
             if pool is not None:
@@ -598,6 +643,7 @@ def build_tpu_dsv41_kv_pool(original, kvc, *args, **kwargs):
     for a V4.1 model and reset ratio-2 pair state whenever a request slot is
     (re)allocated. Other DeepSeek-V4 models fall through to ``original``."""
     import sglang.srt.mem_cache.kv_cache_configurator as kvc_mod
+    from sglang_tpu.hooks.dsv4 import chain_on_alloc_rows
 
     # Keyed on the target's ratios, so a V4.1 draft worker gets this pool too.
     if not uses_dsv41_pool(kvc.model_config.compress_ratios):
@@ -608,17 +654,21 @@ def build_tpu_dsv41_kv_pool(original, kvc, *args, **kwargs):
         pool = core_build(kvc, *args, **kwargs)
     # The draft pool has only ratio-0 layers and shares this req pool.
     if not kvc.is_draft_worker:
-        kwargs["req_to_token_pool"].register_on_alloc_rows(pool.clear_request_slots)
+        chain_on_alloc_rows(kwargs["req_to_token_pool"], pool.clear_request_slots)
     return pool
 
 
 def get_tpu_dsv41_bytes_per_swa_token(original, configurator) -> float:
-    """AROUND DSV4PoolConfigurator._get_bytes_per_swa_token."""
+    """AROUND DSV4PoolConfigurator._get_bytes_per_swa_token. Under encoder replay
+    only the DSpark draft keeps paged SWA, priced at the TPU bf16 page row."""
     if not uses_dsv41_pool(configurator.stage_compress_ratios):
         return original(configurator)
-    return DSV41TPUTokenToKVPool.bytes_per_swa_token(
-        num_layers=configurator.num_layers_total
+    layers = (
+        configurator.paged_draft_layers
+        if configurator.encoder_replay
+        else configurator.num_layers_total
     )
+    return DSV41TPUTokenToKVPool.bytes_per_swa_token(num_layers=layers)
 
 
 def get_tpu_dsv41_bytes_per_full_token(original, configurator) -> float:
@@ -637,3 +687,97 @@ def get_tpu_dsv41_bytes_per_full_token(original, configurator) -> float:
         bytes_per_swa_token=configurator.bytes_per_swa_token,
         sources_by_ratio=configurator.stage_owner_layers,
     )
+
+
+def window_bytes(*, num_slots: int, chunk_tokens: int, num_layers: int) -> int:
+    """SWA bytes of the TPU request window (reserved pages, rings, workspace)."""
+    pages = window_buffer_pages(num_slots=num_slots, chunk_tokens=chunk_tokens)
+    return pages * SWA_PAGE_TOKENS * SWA_BYTES_PER_TOKEN * num_layers
+
+
+def init_tpu_dsv41_pool_configurator(original, configurator, kvc) -> None:
+    """AROUND DSV4PoolConfigurator.__init__: keep the DSpark draft's ring layer
+    count, which core computes as a local, for get_tpu_dsv41_swa_fixed_bytes."""
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import uses_draft_swa_ring
+
+    original(configurator, kvc)
+    draft_layers = 0
+    if configurator.encoder_replay and kvc.spec_algorithm.is_dspark():
+        draft_layers = int(kvc.spec_aux_config.dflash_draft_num_layers or 0)
+    # Same rule as core: a ring-kept draft is all the draft layers not paged.
+    configurator.draft_ring_layers = draft_layers if uses_draft_swa_ring() else 0
+    assert (
+        configurator.paged_draft_layers == draft_layers - configurator.draft_ring_layers
+    )
+
+
+def get_tpu_dsv41_swa_fixed_bytes(original, configurator) -> float:
+    """AROUND DSV4PoolConfigurator._get_swa_fixed_bytes: price the request window
+    as the TPU window's bf16 pages instead of core's FlashMLA-packed rows."""
+    fixed = original(configurator)
+    if (
+        not uses_dsv41_pool(configurator.stage_compress_ratios)
+        or not configurator.encoder_replay
+    ):
+        return fixed
+    tpu_window = window_bytes(
+        num_slots=configurator.requested_max_running_requests_per_worker + 1,
+        chunk_tokens=get_schedule().chunked_prefill_size,
+        num_layers=configurator.num_layers_total,
+    )
+    slots = configurator.requested_max_running_requests_per_worker + 1
+    draft_ring = (
+        (RESERVED_PAGES + RING_PAGES * slots)
+        * SWA_PAGE_TOKENS
+        * SWA_BYTES_PER_TOKEN
+        * configurator.draft_ring_layers
+    )
+    return fixed - configurator.request_window_bytes + tpu_window + draft_ring
+
+
+def derive_tpu_dsv41_pool_sizes(original, kvc, *, config):
+    """AROUND KVCacheConfigurator._derive_pool_sizes. Under encoder replay the core
+    sizes the paged SWA pool at 0 tokens (SWA lives in the request window), which
+    the TPU 8-page SWA floor refuses; skip the floor for that case only."""
+    import dataclasses
+
+    import msgspec
+
+    from sglang.srt.configs.model_config import is_deepseek_v4
+
+    # Wraps every model's sizing; ModelConfig sets compress_ratios only for V4.
+    if (
+        kvc.device != "tpu"
+        or not is_deepseek_v4(kvc.model_config.hf_config)
+        or not uses_dsv41_pool(kvc.model_config.compress_ratios)
+        or not get_exec().features.enable_encoder_swa_bounded_replay
+        or config.swa_max_total_num_tokens != 0
+    ):
+        return original(kvc, config=config)
+    sizes = original(
+        kvc, config=dataclasses.replace(config, swa_max_total_num_tokens=None)
+    )
+    return msgspec.structs.replace(sizes, swa_max_total_num_tokens=0)
+
+
+def build_tpu_dsv41_allocator(original, kvc, **kwargs):
+    """AROUND KVCacheConfigurator._build_token_to_kv_pool_allocator. A V4.1 pool
+    without a paged SWA side reaches the core PagedTokenToKVPoolAllocator arm,
+    whose alloc_extend/alloc_decode launch Triton; take the TPU paged allocator."""
+    import sglang.srt.mem_cache.kv_cache_configurator as kvc_mod
+    from sglang.srt.platforms import current_platform
+
+    pool = kwargs["token_to_kv_pool"]
+    if (
+        kvc.device != "tpu"
+        or kwargs["token_to_kv_pool_allocator"] is not None
+        or not isinstance(pool, DSV41TPUTokenToKVPool)
+        or pool.needs_paged_swa_allocator
+    ):
+        return original(kvc, **kwargs)
+    with patch.object(
+        kvc_mod,
+        "PagedTokenToKVPoolAllocator",
+        current_platform.get_paged_allocator_cls(),
+    ):
+        return original(kvc, **kwargs)

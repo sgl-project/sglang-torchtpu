@@ -11,6 +11,7 @@ import torch
 
 from sglang.srt.speculative.eagle_info import EagleDraftInput
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang_tpu import result_copy_worker
 from sglang_tpu.experimental.speculative.block_info import HostPaddedBlockDraftInput
 from sglang_tpu.result_copy_worker import (
     TpuAsyncCopyEvent,
@@ -141,7 +142,14 @@ def test_worker_preserves_context_and_serializes_copies(monkeypatch):
     def make_result(first):
         event = DelayedCopyEvent()
         event.transferred.set()
-        result = SimpleNamespace(copy_done=event, next_draft_input=None)
+        logits_output = SimpleNamespace(
+            next_token_top_logprobs_val=None,
+            next_token_top_logprobs_idx=None,
+            next_token_token_ids_logprobs_val=None,
+        )
+        result = SimpleNamespace(
+            copy_done=event, next_draft_input=None, logits_output=logits_output
+        )
 
         def copy_to_cpu(return_logprob, return_hidden_states):
             assert get_ident() != scheduler_thread
@@ -275,3 +283,36 @@ def test_view_tail_is_cloned_on_the_submitting_thread(monkeypatch):
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+def test_logprob_rows_reach_host_in_one_copy(monkeypatch):
+    """Decode top-k rows are views of one [bs, max_k] tensor; one copy must move them all,
+    since each TPU copy blocks. Rows that are not views of one tensor stay for copy_to_cpu."""
+    values = torch.arange(12, dtype=torch.float32).reshape(4, 3).clone()
+    rows = [values[i][:k] for i, k in enumerate([3, 0, 1, 2])]
+    copies = []
+    real_to = torch.Tensor.to
+
+    def to(self, *args, **kwargs):
+        copies.append(tuple(self.shape))
+        return real_to(self, *args, **kwargs).clone()
+
+    monkeypatch.setattr(torch.Tensor, "to", to)
+    host_rows = result_copy_worker._rows_to_host(rows)
+
+    assert copies == [(4, 3)]
+    for row, host_row in zip(rows, host_rows, strict=True):
+        assert torch.equal(row, host_row)
+
+    copies.clear()
+    host_rows = result_copy_worker._rows_to_host([values[0][:2], None, values[3]])
+    assert copies == [(4, 3)]
+    assert host_rows[1] is None
+    assert torch.equal(host_rows[2], values[3])
+
+    copies.clear()
+    separate = [torch.ones(2), torch.ones(3)]
+    advanced = [values[0, [0, 2]], values[1, [1]]]
+    for unchanged in (separate, advanced, [], [None]):
+        assert result_copy_worker._rows_to_host(unchanged) is unchanged
+    assert copies == []

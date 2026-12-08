@@ -82,7 +82,6 @@ def run_case(name):
     import torch
     import torch.distributed as dist
     import torch_tpu  # noqa: F401
-    from torch_tpu._internal.distributed import spmd_util
 
     dist.init_process_group(backend="tpu_dist")
     cpu_pg = dist.new_group(backend="gloo")
@@ -111,7 +110,7 @@ def run_case(name):
         dist.all_reduce(x, group=group)
         return x
 
-    spmd_ar = spmd_util.spmd_safe(_ar)
+    spmd_ar = torch.tpu.distributed.spmd_safe(_ar)
 
     def pair_all_reduce(i, tag, shape=(8, 128), safe=False):
         x = torch.full(shape, float(rank + i), device=dev)
@@ -187,15 +186,9 @@ def _worker(rank, name):
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--one":
         import portpicker
+        import torch
         import torch.multiprocessing as mp
-
-        try:  # The module moved between nightlies.
-            from torch_tpu._internal.distributed import distributed as environment
-        except ImportError:
-            try:
-                from torch_tpu._internal.distributed import environment
-            except ImportError:
-                from torch_tpu._internal.distributed.launchers import environment
+        import torch_tpu  # noqa: F401
 
         os.environ.pop("JOB_COMPLETION_INDEX", None)
         for k in (
@@ -206,7 +199,7 @@ def main():
             "MEGASCALE_COORDINATOR_ADDRESS",
         ):
             os.environ.pop(k, None)
-        environment.set_tpu_launch_env(nproc_per_node=8)
+        torch.tpu.distributed.set_tpu_launch_env(nproc_per_node=8)
         os.environ["MASTER_ADDR"] = "localhost"
         os.environ["MASTER_PORT"] = str(portpicker.pick_unused_port())
         mp.set_start_method("spawn", force=True)

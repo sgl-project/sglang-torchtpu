@@ -56,6 +56,47 @@ def _draft_tail(result: GenerationBatchResult) -> Optional[torch.Tensor]:
     return None
 
 
+def _rows_to_host(rows: list) -> list:
+    """Host rows for per-request views of one device tensor, from a single copy.
+
+    Decode top-k rows are `values[i][:k]` views of one [bs, max_k] tensor, and each
+    TPU copy blocks (no pinned host memory); copy_to_cpu then finds them on host.
+    """
+    tensors = [r for r in rows if torch.is_tensor(r)]
+    base = tensors[0]._base if tensors else None
+    if (
+        base is None
+        or not base.is_contiguous()
+        or any(t._base is not base for t in tensors)
+    ):
+        return rows
+    host = base.to("cpu")
+    offset = base.storage_offset()
+    return [
+        (
+            host.as_strided(r.shape, r.stride(), r.storage_offset() - offset)
+            if torch.is_tensor(r)
+            else r
+        )
+        for r in rows
+    ]
+
+
+def _logprob_rows_to_host(logits_output) -> None:
+    if logits_output.next_token_top_logprobs_val is not None:
+        logits_output.next_token_top_logprobs_val = _rows_to_host(
+            logits_output.next_token_top_logprobs_val
+        )
+    if logits_output.next_token_top_logprobs_idx is not None:
+        logits_output.next_token_top_logprobs_idx = _rows_to_host(
+            logits_output.next_token_top_logprobs_idx
+        )
+    if logits_output.next_token_token_ids_logprobs_val is not None:
+        logits_output.next_token_token_ids_logprobs_val = _rows_to_host(
+            logits_output.next_token_token_ids_logprobs_val
+        )
+
+
 class TPUAsyncCopyWorker:
     """Keep TPU buffer-materialization waits off the scheduler thread.
 
@@ -117,6 +158,8 @@ class TPUAsyncCopyWorker:
             # supports_kv_free_fence). The returned copy stays referenced by
             # the submission future.
             draft_tail = None if tail is None else tail.to("cpu", non_blocking=True)
+            if return_logprob:
+                _logprob_rows_to_host(result.logits_output)
             # copy_to_cpu calls result.copy_done.record() after issuing the copies.
             result.copy_to_cpu(return_logprob, return_hidden_states)
             return draft_tail

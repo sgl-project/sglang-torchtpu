@@ -378,6 +378,7 @@ def outer_kernel(
         "max_mixed_tile_size",
         "batched_only",
         "prefill_only",
+        "recurrent_scan",
         "zero_initialize_out",
         "compute_precision",
         "state_plan",
@@ -414,6 +415,7 @@ def fused_conv1d_gdn(
     num_spec_tokens: int = 0,
     batched_only: bool = False,
     prefill_only: bool = False,
+    recurrent_scan: bool = False,
     track_indices: jax.Array | None = None,
     track_end: jax.Array | None = None,
     zero_initialize_out: bool = True,
@@ -492,6 +494,8 @@ def fused_conv1d_gdn(
         batched_only: Run only the leading decode/verify segment.
         prefill_only: Run only PER_SEQ, leaving decode/verify checkpoints
             untouched. Mutually exclusive with batched_only.
+        recurrent_scan: Run the token-recurrent scan on every tile instead of
+            the chunked solve.
         packed_weights: KDA only, no conv bias: conv weight, dt_bias and a_log
             packed into one f32 array (kda_layout.kda_packed_weights_shape),
             used instead of `conv_weight` / `dt_bias` / `a_log`.
@@ -603,7 +607,9 @@ def fused_conv1d_gdn(
     act_in_dtype = qkv.dtype
     assert a.dtype == b.dtype == qkv.dtype == act_in_dtype
 
-    num_lanes = pltpu.get_tpu_info().num_lanes
+    tpu_info = pltpu.get_tpu_info()
+    num_lanes = tpu_info.num_lanes
+    num_sublanes = tpu_info.num_sublanes
     packing = 4 // act_in_dtype.itemsize
     # Preserve SGLang's ragged-prefill fix: the triangular inverse operates
     # on whole blocks. Packing alignment alone truncates a 40-token chunk.
@@ -628,14 +634,35 @@ def fused_conv1d_gdn(
             jnp.float32 if recurrent_state is None else recurrent_state.dtype
         ),
         num_lanes=num_lanes,
-        decode_vmem_limit_bytes=decode_vmem_limit_bytes,
-        mixed_vmem_limit_bytes=config.GDNConfig.get_vmem_limit_bytes(),
+        decode_vmem_limit_bytes=config.GDNConfig.get_tiling_vmem_limit_bytes(
+            window_size
+        ),
+        mixed_vmem_limit_bytes=config.GDNConfig.get_tiling_vmem_limit_bytes(),
         window_size=window_size,
         decode_tile_size=decode_tile_size,
         mixed_tile_size=mixed_tile_size,
         attention_mode=attention_mode,
         max_mixed_tile_size=max_mixed_tile_size,
+        num_sublanes=num_sublanes,
     )
+    decode_state_out_buffers = 2
+    if not pooled:
+        decode_state_out_buffers = tiling.calculate_decode_state_out_buffers(
+            tile_b=decode_tile_size,
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            conv_state_dim_size=conv_state.shape[-1],
+            act_out_dtype=act_out_dtype,
+            recurrent_state_dtype=recurrent_state.dtype,
+            num_lanes=num_lanes,
+            vmem_capacity_limit_bytes=decode_vmem_limit_bytes,
+            kernel_size=kernel_size,
+            window_size=window_size,
+            attention_mode=attention_mode,
+            num_sublanes=num_sublanes,
+        )
 
     batch_padding_size = padded_batch_size - batch_size
     num_v_padding_size = aligned_num_v_heads - n_v
@@ -691,9 +718,11 @@ def fused_conv1d_gdn(
             tile_size = mixed_tile_size
             # Prefill / mixed sequences keep a single state checkpoint.
             window_size = 1
+            state_out_buffers = 2
         else:
             tile_size = decode_tile_size
             window_size = num_spec_tokens + 1
+            state_out_buffers = decode_state_out_buffers
 
         cfg = config.GDNConfig(
             mode=mode,
@@ -701,6 +730,7 @@ def fused_conv1d_gdn(
             kernel_size=kernel_size,
             tile_size=tile_size,
             window_size=window_size,
+            recurrent_scan=recurrent_scan,
             dim_size=dim,
             num_kq_heads=n_kq,
             num_v_heads=n_v,
@@ -719,6 +749,7 @@ def fused_conv1d_gdn(
             ),
             state_plan=state_plan,
             packed_weights=packed_weights is not None,
+            state_out_buffers=state_out_buffers,
         )
 
         # Step 6: Metadata preprocessing. Will be executed multiple times per-layer

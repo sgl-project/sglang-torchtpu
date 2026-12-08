@@ -74,6 +74,18 @@ class TestDSV41TPUPoolState(CustomTestCase):
     def setUp(self):
         self.pool = _make_pool(self)
 
+    def test_registered_index_bytes_per_full_page(self):
+        """Transfer registration addresses the kernel's packed keys by full page."""
+        ptrs, sizes, item_sizes = self.pool.get_contiguous_buf_infos()
+        regions = dict(zip(ptrs, zip(sizes, item_sizes)))
+        for source in SOURCES:
+            keys = self.pool.get_index_k(source)
+            full_page_bytes = {1: 33_792, 2: 16_896}[RATIOS[source]]
+            with self.subTest(layer=source):
+                self.assertEqual(
+                    regions[keys.data_ptr()], (keys.nbytes, full_page_bytes)
+                )
+
     def test_state_covers_every_accessor_tensor(self):
         state_ids = {id(t) for t in self.pool.get_state()}
         missing = [

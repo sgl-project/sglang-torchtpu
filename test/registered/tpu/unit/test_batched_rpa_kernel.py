@@ -12,8 +12,17 @@ import unittest.mock
 import numpy as np
 
 from sglang.test.ci.ci_register import register_tpu_ci
+from sglang.test.ci.gate_matrix import full_matrix, sweep
 
-register_tpu_ci(est_time=480, suite="stage-a-test-tpu-unit", chips=1)
+register_tpu_ci(est_time=310, suite="stage-a-test-tpu-unit", chips=1)
+# Every geometry and tile variant is its own compile. The gate runs a subset
+# that still covers each feature; the nightly runs every case.
+register_tpu_ci(
+    est_time=560,
+    suite="nightly-tpu-4-v7",
+    nightly=True,
+    labels=["singlehost", "infra", "seq-along-lane"],
+)
 
 # This is a standalone raw-JAX kernel test, not a TorchTPU runtime process.
 # SGLang platform discovery selects CPU-only JAX for export, so select the
@@ -414,15 +423,18 @@ class TestBatchedRpaKernelPackedBatches(unittest.TestCase):
         np.testing.assert_array_equal(updated[~free_slots], expected_cache[~free_slots])
 
     def test_packed_extend_every_sequence(self):
-        for use_sink in (False, True):
-            for sliding_window in (None, 128):
-                with self.subTest(use_sink=use_sink, sliding_window=sliding_window):
-                    self._check(
-                        seqs=self.EXTEND_SEQS,
-                        padded_tokens=self.EXTEND_TOKENS,
-                        use_sink=use_sink,
-                        sliding_window=sliding_window,
-                    )
+        # The gate walks the diagonal of sink x window, which covers both on and off.
+        for use_sink, sliding_window in sweep(
+            full=((False, None), (False, 128), (True, None), (True, 128)),
+            gate=((False, None), (True, 128)),
+        ):
+            with self.subTest(use_sink=use_sink, sliding_window=sliding_window):
+                self._check(
+                    seqs=self.EXTEND_SEQS,
+                    padded_tokens=self.EXTEND_TOKENS,
+                    use_sink=use_sink,
+                    sliding_window=sliding_window,
+                )
 
     def test_packed_extend_sink_uses_final_max_across_lanes(self):
         """Small blocks over two lanes: a q block's running max moves between
@@ -462,18 +474,28 @@ class TestBatchedRpaKernelPackedBatches(unittest.TestCase):
             # 4 q heads fill only part of a sink row period.
             ("decode_sinks", decode_seqs, 8, True, True),
         )
-        for num_q_heads, head_dim in ((4, 128), (8, 64)):
-            for name, seqs, padded_tokens, decode, use_sink in cases:
-                with self.subTest(q_heads=num_q_heads, head_dim=head_dim, case=name):
-                    self._check(
-                        seqs=seqs,
-                        padded_tokens=padded_tokens,
-                        num_q_heads=num_q_heads,
-                        num_kv_heads=1,
-                        head_dim=head_dim,
-                        decode=decode,
-                        use_sink=use_sink,
-                    )
+        geometries = ((4, 128), (8, 64))
+        # The gate runs each case on one geometry, alternating, and each geometry twice.
+        runs = sweep(
+            full=[(geometry, case) for geometry in geometries for case in cases],
+            gate=[
+                (geometry, case)
+                for i, geometry in enumerate(geometries)
+                for case in cases[i::2]
+            ],
+        )
+        for (num_q_heads, head_dim), case in runs:
+            name, seqs, padded_tokens, decode, use_sink = case
+            with self.subTest(q_heads=num_q_heads, head_dim=head_dim, case=name):
+                self._check(
+                    seqs=seqs,
+                    padded_tokens=padded_tokens,
+                    num_q_heads=num_q_heads,
+                    num_kv_heads=1,
+                    head_dim=head_dim,
+                    decode=decode,
+                    use_sink=use_sink,
+                )
 
     def test_decode_batch_with_sinks_and_window(self):
         kv_lens = (1, 2, 127, 128, 129, 255, 256, 257, 511, 600, 1024, 1300, 2049)
@@ -506,6 +528,61 @@ class TestBatchedRpaKernelPackedBatches(unittest.TestCase):
                     sliding_window=sliding_window,
                 )
 
+    def test_repeated_decode_keeps_cached_keys(self):
+        """Decoding one step again and again, over a batch that needs more kernel
+        tiles than KV buffers, leaves every cached key and value as it was."""
+        import jax.numpy as jnp
+
+        from sglang_tpu.attention.pallas.batched_rpa import configs
+        from sglang_tpu.attention.pallas.batched_rpa.wrapper import (
+            ragged_paged_attention,
+        )
+
+        kv_layout = configs.KVLayout.SEQ_ALONG_LANE
+        num_q_heads, num_kv_heads, head_dim = 16, 8, 128
+        # 44 one-page KV blocks, 11 tiles of 4: rows on their first or second page.
+        kv_lens = (211,) * 4 + (354,) * 4 + (258,) * 4 + (279, 279, 279, 247, 279)
+        kv_lens += (247,) * 3 + (236,) * 4 + (246,) * 4 + (247,) * 4
+        num_seqs, pages_per_seq = len(kv_lens), 2
+        # Page 0 stays unused, as in the engine's pool.
+        num_pages = 1 + num_seqs * pages_per_seq
+        page_indices = np.arange(1, num_pages, dtype=np.int32)
+        page_indices = page_indices.reshape(num_seqs, pages_per_seq)
+        rng = np.random.default_rng(0)
+
+        def _values(*shape):
+            values = rng.standard_normal(shape, dtype=np.float32)
+            return _round_through(values, jnp.bfloat16)
+
+        fused = _values(num_pages, self.PAGE_SIZE, 2 * num_kv_heads, head_dim)
+        q = _values(num_seqs, num_q_heads, head_dim)
+        new_k = jnp.asarray(_values(num_seqs, num_kv_heads, head_dim), jnp.bfloat16)
+        new_v = jnp.asarray(_values(num_seqs, num_kv_heads, head_dim), jnp.bfloat16)
+        cache = _kv_cache_to_kernel(fused, jnp.bfloat16, kv_layout)
+        # A bad buffer order tears a page on about 1 call in 400 (measured on v7x);
+        # a torn page stays torn, so one check after 2000 calls sees it.
+        for _ in range(2000):
+            _, cache = ragged_paged_attention(
+                jnp.asarray(q, dtype=jnp.bfloat16),
+                new_k,
+                new_v,
+                cache,
+                jnp.asarray(kv_lens, dtype=jnp.int32),
+                jnp.asarray(page_indices.reshape(-1)),
+                jnp.arange(num_seqs + 1, dtype=jnp.int32),
+                jnp.asarray([0, 0, num_seqs], dtype=jnp.int32),
+                sm_scale=1.0 / math.sqrt(head_dim),
+                kv_layout=kv_layout,
+            )
+
+        updated = _kv_cache_from_kernel(cache, 2 * num_kv_heads, head_dim, kv_layout)
+        cached = np.zeros((num_pages, self.PAGE_SIZE), dtype=bool)
+        for row_pages, kv_len in zip(page_indices, kv_lens):
+            positions = np.arange(kv_len - 1)
+            pages = row_pages[positions // self.PAGE_SIZE]
+            cached[pages, positions % self.PAGE_SIZE] = True
+        np.testing.assert_array_equal(updated[cached], fused[cached])
+
     def test_seq_along_lane_packed_extend(self):
         for use_sink, sliding_window in ((False, None), (True, 128)):
             with self.subTest(use_sink=use_sink, sliding_window=sliding_window):
@@ -528,10 +605,9 @@ class TestBatchedRpaKernelPackedBatches(unittest.TestCase):
         )
 
     def test_fp8_packed_extend_with_sinks(self):
-        for sliding_window, seq_along_lane in (
-            (None, False),
-            (128, False),
-            (128, True),
+        for sliding_window, seq_along_lane in sweep(
+            full=((None, False), (128, False), (128, True)),
+            gate=((None, False), (128, True)),
         ):
             with self.subTest(
                 sliding_window=sliding_window, seq_along_lane=seq_along_lane
@@ -548,15 +624,20 @@ class TestBatchedRpaKernelPackedBatches(unittest.TestCase):
                 )
 
     def _check_prefill_tiles(self, variants):
-        """Runs the fp8 SEQ_ALONG_LANE extend batch under each (env, sliding windows) variant."""
+        """Runs the fp8 SEQ_ALONG_LANE extend batch under each (env, sliding windows,
+        (k_scale, v_scale)) variant."""
         import jax
 
         from sglang_tpu.envs import envs as tpu_envs
 
-        for env, windows in variants:
+        for env, windows, (k_scale, v_scale) in variants:
             for sliding_window in windows:
                 with (
-                    self.subTest(env=env, sliding_window=sliding_window),
+                    self.subTest(
+                        env=env,
+                        sliding_window=sliding_window,
+                        kv_scales=(k_scale, v_scale),
+                    ),
                     unittest.mock.patch.dict(os.environ, env),
                 ):
                     # The wrapper reads the flags while tracing; drop cached traces.
@@ -566,40 +647,384 @@ class TestBatchedRpaKernelPackedBatches(unittest.TestCase):
                         seqs=self.EXTEND_SEQS,
                         padded_tokens=self.EXTEND_TOKENS,
                         kv_dtype_name="float8_e4m3fn",
-                        k_scale=1.0,
-                        v_scale=1.0,
+                        k_scale=k_scale,
+                        v_scale=v_scale,
                         sliding_window=sliding_window,
                         seq_along_lane=True,
                     )
         jax.clear_caches()
 
+    @unittest.skipUnless(
+        full_matrix(), "nightly only; the gate runs the tiles combined, below"
+    )
     def test_seq_along_lane_softmax_variants(self):
-        """exp2 softmax, ones-in-V row sums and the full-tile mask skip, each alone."""
+        """exp2 softmax, ones-in-V row sums and the full-tile mask skip, each alone.
+
+        Ones-in-V also runs with a v scale other than 1, which must scale the output
+        but not the row sums riding in the accumulator."""
         # Each variant recompiles; the combination is covered by the transposed test.
         self._check_prefill_tiles(
             (
-                ({"SGLANG_TPU_RPA_EXP2_SOFTMAX": "1"}, (None,)),
-                ({"SGLANG_TPU_RPA_ONES_V": "1"}, (None,)),
-                ({"SGLANG_TPU_RPA_SKIP_FULL_TILE_MASK": "1"}, (None,)),
+                ({"SGLANG_TPU_RPA_EXP2_SOFTMAX": "1"}, (None,), (1.0, 1.0)),
+                ({"SGLANG_TPU_RPA_ONES_V": "1"}, (None,), (1.0, 1.0)),
+                ({"SGLANG_TPU_RPA_ONES_V": "1"}, (None,), (0.5, 0.25)),
+                ({"SGLANG_TPU_RPA_SKIP_FULL_TILE_MASK": "1"}, (None,), (1.0, 1.0)),
             )
         )
 
     def test_seq_along_lane_transposed(self):
-        """The transposed prefill tile (scores^T, split fp8 q), alone and with every other tile."""
+        """The transposed prefill tile (scores^T, split fp8 q), alone, with every other
+        tile, and with KV scales other than 1, which it must apply. The sequences end in
+        partial q blocks, whose padded compute blocks the tile skips."""
+        all_tiles = {
+            "SGLANG_TPU_RPA_TRANSPOSED": "1",
+            "SGLANG_TPU_RPA_SKIP_FULL_TILE_MASK": "1",
+            "SGLANG_TPU_RPA_EXP2_SOFTMAX": "1",
+            "SGLANG_TPU_RPA_ONES_V": "1",
+        }
+        scaled_all_tiles = (all_tiles, (None,), (0.5, 0.25))
+        # The tiles are opt-in flags; the gate runs them all at once with scales.
         self._check_prefill_tiles(
-            (
-                ({"SGLANG_TPU_RPA_TRANSPOSED": "1"}, (None,)),
-                (
-                    {
-                        "SGLANG_TPU_RPA_TRANSPOSED": "1",
-                        "SGLANG_TPU_RPA_SKIP_FULL_TILE_MASK": "1",
-                        "SGLANG_TPU_RPA_EXP2_SOFTMAX": "1",
-                        "SGLANG_TPU_RPA_ONES_V": "1",
-                    },
-                    (None, 128),
+            sweep(
+                full=(
+                    ({"SGLANG_TPU_RPA_TRANSPOSED": "1"}, (None,), (1.0, 1.0)),
+                    (all_tiles, (None, 128), (1.0, 1.0)),
+                    scaled_all_tiles,
                 ),
+                gate=(scaled_all_tiles,),
             )
         )
+
+
+@unittest.skipIf(not _has_jax_tpu(), "Requires JAX with a TPU device")
+class _TransposedOptInsCase(unittest.TestCase):
+    """The transposed prefill tile's ServingConfigs opt-ins, called on the kernel the
+    way a direct caller builds it (the wrapper does not set them): 16 q heads over 2
+    fp8 KV heads, head_dim 64, SEQ_ALONG_LANE, BLOCK:BLOCK blocks.
+
+    Sequences: a 512-aligned prefix (diagonal tiles at a static query - key offset,
+    multi-row blocks read wholly from the cache), an unaligned one and two ending in a
+    partial q block.
+    """
+
+    PAGE_SIZE = 256
+    NUM_Q_HEADS = 16
+    NUM_KV_HEADS = 2
+    HEAD_DIM = 64
+    BLOCK = 512
+    WINDOW = 1024
+    SEQS = ((1024, 1536), (300, 700), (0, 256), (2048, 512))
+    PADDED_TOKENS = 3072
+    # Logits have std 1 (no_max needs bounded scores) and fp8 KV.
+    TOLERANCE = 0.1
+    NO_MAX = {"no_max": True}
+    SKIP_PAD_Q = {**NO_MAX, "skip_pad_q": True}
+    TRI = {**SKIP_PAD_Q, "transposed_tri": True}
+    OUT_TOK = {**TRI, "transposed_out_tok": True}
+    ALL = {**OUT_TOK, "guard_new_kv": True}
+
+    @classmethod
+    def setUpClass(cls):
+        import jax.numpy as jnp
+
+        rng = np.random.default_rng(3)
+        prefix_lens = np.asarray([p for p, _ in cls.SEQS], dtype=np.int32)
+        q_lens = np.asarray([q for _, q in cls.SEQS], dtype=np.int32)
+        cls.kv_lens = prefix_lens + q_lens
+        cls.cu_q_lens = np.concatenate([[0], np.cumsum(q_lens)]).astype(np.int32)
+        num_seqs = len(cls.SEQS)
+        pages_per_seq = -(-int(cls.kv_lens.max()) // cls.PAGE_SIZE)
+        num_pages = (num_seqs + 1) * pages_per_seq
+        page_indices = rng.permutation(num_pages).astype(np.int32)
+        cls.page_indices = page_indices.reshape(num_seqs + 1, pages_per_seq)
+
+        fp8 = jnp.float8_e4m3fn
+        shape = (num_pages, cls.PAGE_SIZE, cls.NUM_KV_HEADS, cls.HEAD_DIM)
+        cache_k = _round_through(rng.standard_normal(shape, np.float32), fp8)
+        cache_v = _round_through(rng.standard_normal(shape, np.float32), fp8)
+        t = cls.PADDED_TOKENS
+        new_shape = (t, cls.NUM_KV_HEADS, cls.HEAD_DIM)
+        cls.new_k = _round_through(rng.standard_normal(new_shape, np.float32), fp8)
+        cls.new_v = _round_through(rng.standard_normal(new_shape, np.float32), fp8)
+        cls.q = _round_through(
+            rng.standard_normal((t, cls.NUM_Q_HEADS, cls.HEAD_DIM), np.float32),
+            jnp.bfloat16,
+        )
+        ref_k, ref_v = cache_k.copy(), cache_v.copy()
+        cls.live = np.zeros((num_pages, cls.PAGE_SIZE), dtype=bool)
+        for i in range(num_seqs):
+            positions = np.arange(cls.kv_lens[i])
+            pages = cls.page_indices[i, positions // cls.PAGE_SIZE]
+            slots = positions % cls.PAGE_SIZE
+            cls.live[pages, slots] = True
+            new = slice(prefix_lens[i], cls.kv_lens[i])
+            rows = slice(cls.cu_q_lens[i], cls.cu_q_lens[i + 1])
+            ref_k[pages[new], slots[new]] = cls.new_k[rows]
+            ref_v[pages[new], slots[new]] = cls.new_v[rows]
+        cls.cache_k, cls.cache_v, cls.ref_k, cls.ref_v = cache_k, cache_v, ref_k, ref_v
+
+    def _interleave(self, k, v):
+        return np.stack([k, v], axis=3).reshape(*k.shape[:2], -1, self.HEAD_DIM)
+
+    def _reference(self, sliding_window, k_scale, v_scale):
+        import jax.numpy as jnp
+
+        from sglang_tpu.attention.pallas.ragged_paged_attention_v3 import (
+            ref_ragged_paged_attention,
+        )
+
+        sm_scale = self.HEAD_DIM**-0.5
+        n = len(self.SEQS)
+        out = ref_ragged_paged_attention(
+            jnp.asarray(self.q[: self.cu_q_lens[-1]], dtype=jnp.float32),
+            jnp.asarray(self.ref_k, dtype=jnp.float8_e4m3fn),
+            jnp.asarray(self.ref_v, dtype=jnp.float8_e4m3fn),
+            jnp.asarray(self.kv_lens),
+            jnp.asarray(self.page_indices[:n]),
+            jnp.asarray(self.cu_q_lens),
+            jnp.asarray([n], dtype=jnp.int32),
+            sm_scale=sm_scale,
+            sliding_window=sliding_window,
+            k_scale=k_scale,
+            v_scale=v_scale,
+        )
+        return np.asarray(out.astype(jnp.float32))
+
+    def _configs(self, opts, sliding_window, k_scale, v_scale):
+        import dataclasses
+
+        import jax.numpy as jnp
+        from jax.experimental.pallas import tpu as pltpu
+
+        from sglang_tpu.attention.pallas.batched_rpa import configs, wrapper
+
+        fp8 = jnp.dtype(jnp.float8_e4m3fn)
+        layout = configs.KVLayout.SEQ_ALONG_LANE
+        n = len(self.SEQS)
+        t = self.PADDED_TOKENS
+        vmem = pltpu.get_tpu_info().vmem_capacity_bytes
+        model_cfgs = configs.ModelConfigs(
+            num_q_heads=self.NUM_Q_HEADS,
+            num_kv_heads=self.NUM_KV_HEADS,
+            head_dim=self.HEAD_DIM,
+            sliding_window=sliding_window,
+            sm_scale=self.HEAD_DIM**-0.5,
+            soft_cap=None,
+            mask_value=jnp.finfo(jnp.bfloat16).min,
+            has_attention_sink=False,
+        )
+        serve_cfgs = configs.ServingConfigs(
+            num_seqs=n + 1,
+            num_page_indices=self.page_indices.size,
+            total_q_tokens=t,
+            dtype_q=jnp.dtype(jnp.bfloat16),
+            dtype_kv=fp8,
+            dtype_out=jnp.dtype(jnp.bfloat16),
+            page_size=self.PAGE_SIZE,
+            scale_k=k_scale,
+            scale_v=v_scale,
+            kv_layout=layout,
+            skip_full_tile_mask=True,
+            transposed=True,
+            **opts,
+        )
+        _, prefill = wrapper.calculate_block_sizes(model_cfgs, serve_cfgs, vmem)
+        cfgs = configs.RpaConfigs(
+            block=dataclasses.replace(
+                prefill,
+                bq_sz=self.BLOCK,
+                bq_c_sz=math.gcd(self.BLOCK, prefill.bq_c_sz),
+                bkv_sz=self.BLOCK,
+            ),
+            model=model_cfgs,
+            serve=serve_cfgs,
+            vmem_limit_bytes=vmem,
+            mode=configs.RpaCase.MIXED,
+        )
+        self.assertTrue(cfgs.use_transposed)
+        return cfgs
+
+    def _run(self, opts, sliding_window, k_scale, v_scale):
+        """(output [tokens, q heads, head_dim] f32, cache as fused [pages, page, 2 KV, D])."""
+        import jax
+        import jax.numpy as jnp
+
+        from sglang_tpu.attention.pallas.batched_rpa import (
+            configs,
+            kernel,
+            schedule,
+            wrapper,
+        )
+
+        fp8 = jnp.dtype(jnp.float8_e4m3fn)
+        layout = configs.KVLayout.SEQ_ALONG_LANE
+        n = len(self.SEQS)
+        t = self.PADDED_TOKENS
+        cfgs = self._configs(opts, sliding_window, k_scale, v_scale)
+        serve_cfgs = cfgs.serve
+
+        kv_lens = np.zeros(n + 1, dtype=np.int32)
+        kv_lens[:n] = self.kv_lens
+        cu_q_lens = np.full(n + 2, self.cu_q_lens[-1], dtype=np.int32)
+        cu_q_lens[: n + 1] = self.cu_q_lens
+        # Every sequence in the MIXED range.
+        distribution = jnp.asarray([n, n, n], dtype=jnp.int32)
+
+        @jax.jit
+        def call(q, k, v, cache, kv_lens, page_indices, cu_q_lens):
+            q_hbm, new_kv = wrapper.prepare_inputs(
+                q,
+                k,
+                v,
+                q.dtype,
+                cache.dtype,
+                kv_layout=layout,
+                page_size=self.PAGE_SIZE,
+            )
+            sched = schedule.generate_rpa_metadata(
+                cu_q_lens,
+                kv_lens,
+                distribution,
+                cfgs=cfgs,
+                skip_kv_update=False,
+                cp_rank=None,
+                kv_lens_global=None,
+            )
+            o, cache, _ = kernel.rpa_kernel(
+                cu_q_lens,
+                kv_lens,
+                page_indices,
+                sched,
+                q_hbm,
+                new_kv,
+                cache,
+                None,
+                cfgs=cfgs,
+                lse_hbm=None,
+                cp_rank=None,
+                kv_lens_global=None,
+            )
+            if serve_cfgs.transposed_out_tok:
+                # KV head 0's slot holds the tokens' heads in order.
+                out = o[0].reshape(t, self.NUM_Q_HEADS, self.HEAD_DIM)
+            else:
+                g = self.NUM_Q_HEADS // self.NUM_KV_HEADS
+                out = wrapper.prepare_outputs(o)[:, :, :g, : self.HEAD_DIM]
+                out = out.swapaxes(0, 1).reshape(t, self.NUM_Q_HEADS, self.HEAD_DIM)
+            return out, cache
+
+        out, cache = call(
+            jnp.asarray(self.q, dtype=jnp.bfloat16),
+            jnp.asarray(self.new_k, dtype=fp8),
+            jnp.asarray(self.new_v, dtype=fp8),
+            _kv_cache_to_kernel(
+                self._interleave(self.cache_k, self.cache_v), fp8, layout
+            ),
+            jnp.asarray(kv_lens),
+            jnp.asarray(self.page_indices.reshape(-1)),
+            jnp.asarray(cu_q_lens),
+        )
+        out = np.asarray(out[: self.cu_q_lens[-1]].astype(jnp.float32))
+        cache = _kv_cache_from_kernel(
+            cache, 2 * self.NUM_KV_HEADS, self.HEAD_DIM, layout
+        )
+        return out, cache
+
+    def _check(self, arms, sliding_window, k_scale=1.0, v_scale=1.0):
+        """Each arm against the reference and its new KV in the cache; an arm marked
+        exact must also equal the arm before it bit for bit."""
+        expected_cache = self._interleave(self.ref_k, self.ref_v)
+        ref = self._reference(sliding_window, k_scale, v_scale)
+        prev = None
+        for name, opts, exact in arms:
+            with self.subTest(arm=name, sliding_window=sliding_window):
+                out, cache = self._run(opts, sliding_window, k_scale, v_scale)
+                err = np.abs(out - ref)
+                print(
+                    f"{self.id()} {name} window={sliding_window} max_diff={err.max():.4f}"
+                )
+                self.assertLess(float(err.max()), self.TOLERANCE)
+                np.testing.assert_array_equal(
+                    cache[self.live], expected_cache[self.live]
+                )
+                exact_prev, prev = prev, out
+                if exact:
+                    np.testing.assert_array_equal(out, exact_prev)
+
+
+class TestBatchedRpaTransposedOptIns(_TransposedOptInsCase):
+    def test_opt_ins_cumulative(self):
+        """Each opt-in on top of the previous ones; skip_pad_q, the token-major output
+        and guard_new_kv change no output bit."""
+        arms = (
+            ("default", {}, False),
+            ("no_max", self.NO_MAX, False),
+            ("skip_pad_q", self.SKIP_PAD_Q, True),
+            ("tri", self.TRI, False),
+            ("out_tok", self.OUT_TOK, True),
+            ("guard_new_kv", self.ALL, True),
+        )
+        # The gate runs the global layer; the window runs all at once below.
+        for sliding_window in sweep(full=(None, self.WINDOW), gate=(None,)):
+            self._check(arms, sliding_window)
+
+    def test_all_opt_ins_window_with_kv_scales(self):
+        self._check((("all", self.ALL, False),), self.WINDOW, k_scale=0.5, v_scale=0.25)
+
+    @unittest.skipUnless(full_matrix(), "nightly only")
+    def test_opt_ins_without_no_max(self):
+        """The ones that do not need no_max, alone on the shifted tile."""
+        self._check(
+            (
+                ("default", {}, False),
+                ("out_tok", {"transposed_out_tok": True}, True),
+                ("guard_new_kv", {"guard_new_kv": True}, True),
+            ),
+            None,
+        )
+
+    def test_skip_pad_q_and_tri_need_no_max(self):
+        import jax.numpy as jnp
+
+        from sglang_tpu.attention.pallas.batched_rpa import configs
+
+        for opt in ("skip_pad_q", "transposed_tri"):
+            with self.subTest(opt=opt), self.assertRaises(ValueError):
+                configs.ServingConfigs(
+                    num_seqs=1,
+                    page_size=256,
+                    total_q_tokens=256,
+                    num_page_indices=1,
+                    dtype_q=jnp.bfloat16,
+                    dtype_kv=jnp.bfloat16,
+                    dtype_out=jnp.bfloat16,
+                    **{opt: True},
+                )
+
+
+class TestBatchedRpaSkipPadQGate(_TransposedOptInsCase):
+    """skip_pad_q on 1024-query blocks (4 groups of 256): the first sequence's last block
+    holds 300 queries (at most half its groups live: the grouped tile), the second's 700
+    (more than half: the full tile). Both must match skip_pad_q off bit for bit."""
+
+    BLOCK = 1024
+    SEQS = ((1024, 1324), (0, 1724))
+    PADDED_TOKENS = 3072
+
+    def test_both_sides_of_the_gate(self):
+        from sglang_tpu.attention.pallas.batched_rpa import transposed
+
+        cfgs = self._configs(self.SKIP_PAD_Q, None, 1.0, 1.0)
+        self.assertTrue(transposed.skips_pad_q(cfgs))
+        self.assertTrue(300 <= transposed.skip_pad_q_max_rows(cfgs) < 700)
+        for sliding_window in (None, self.WINDOW):
+            self._check(
+                (
+                    ("skip_pad_q_off", self.NO_MAX, False),
+                    ("skip_pad_q", self.SKIP_PAD_Q, True),
+                ),
+                sliding_window,
+            )
 
 
 if __name__ == "__main__":
