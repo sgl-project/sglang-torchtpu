@@ -105,25 +105,224 @@ def test_small_verify_rows_need_the_flag():
         assert not admits(7) and not admits(48)
 
 
-def test_small_rows_engagement_line(caplog):
-    import logging
-
+def test_mid_rows_need_their_flags():
+    """SGLANG_TPU_DSV41_QB_ROPE_MID_ROWS_EXACT admits exactly 144/240 and
+    SGLANG_TPU_DSV41_QB_ROPE_MID_ROWS_48 exactly 48, each only with its own flag
+    (the small-row flag admits neither)."""
     from sglang_tpu.envs import envs as tpu_envs
-    from sglang_tpu.models.deepseek_v41.ops import qb_rope
 
     layer = _module()
     table = torch.empty(2**19, 128, device="meta")
-    x = torch.empty(12, 1280, device="meta", dtype=torch.bfloat16)
-    pos = torch.empty(12, device="meta", dtype=torch.int64)
-    qb_rope._LOGGED_SMALL_ROWS.clear()
-    with caplog.at_level(logging.INFO, logger=qb_rope.__name__):
-        with tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_SMALL_ROWS.override(True):
-            supports_qb_rope(layer, x, pos, table)
-            supports_qb_rope(layer, x, pos, table)  # logged once per bucket
-    lines = [
-        r.getMessage() for r in caplog.records if "qb_rope_small_rows" in r.getMessage()
-    ]
-    assert lines == ["[dsv41] site=qb_rope_small_rows tokens=12 used=True"]
+
+    def admits(tokens):
+        x = torch.empty(tokens, 1280, device="meta", dtype=torch.bfloat16)
+        pos = torch.empty(tokens, device="meta", dtype=torch.int64)
+        return supports_qb_rope(layer, x, pos, table)
+
+    from sglang_tpu.models.deepseek_v41.ops import qb_rope
+
+    qb_rope._LOGGED_SMALL_ROWS.clear()  # admits(6) below logs; keep test order free
+    qb_rope._LOGGED_MID_ROWS.clear()
+    exact = tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_MID_ROWS_EXACT
+    rows48 = tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_MID_ROWS_48
+    with tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_SMALL_ROWS.override(True):
+        with exact.override(False), rows48.override(False):
+            assert [admits(t) for t in (48, 144, 240, 96)] == [
+                False,
+                False,
+                False,
+                True,
+            ]
+    with exact.override(True), rows48.override(False):
+        assert [admits(t) for t in (48, 144, 240)] == [False, True, True]
+    with exact.override(False), rows48.override(True):
+        assert [admits(t) for t in (48, 144, 240)] == [True, False, False]
+    with exact.override(True), rows48.override(True):
+        assert all(admits(t) for t in (48, 144, 240, 96, 24))
+        assert not admits(6) and not admits(64) and not admits(47)
+
+
+def test_draft_rows_need_the_flag_and_a_draft_layer():
+    """SGLANG_TPU_DSV41_DRAFT_QB_ROPE admits 5/10 rows for DSpark draft stages only,
+    and only those prepared for the chip pair."""
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.models.deepseek_v41.ops import qb_rope
+
+    qb_rope._LOGGED_DRAFT_ROWS.clear()
+    from sglang_tpu.models.deepseek_v41.qb_rope_pair import IDS_ATTR
+
+    target = _module()
+    draft = type("DSparkAttention", (SimpleNamespace,), {})(**vars(_module()))
+    unpaired = type("DSparkAttention", (SimpleNamespace,), {})(**vars(_module()))
+    ids = torch.zeros(2, dtype=torch.int32, device="meta")
+    setattr(draft, IDS_ATTR, ids)
+    setattr(target, IDS_ATTR, ids)
+    table = torch.empty(2**19, 128, device="meta")
+
+    def admits(layer, tokens):
+        x = torch.empty(tokens, 1280, device="meta", dtype=torch.bfloat16)
+        pos = torch.empty(tokens, device="meta", dtype=torch.int64)
+        return supports_qb_rope(layer, x, pos, table)
+
+    flag = tpu_envs.SGLANG_TPU_DSV41_DRAFT_QB_ROPE
+    with flag.override(False):
+        assert not admits(draft, 5) and not admits(draft, 10) and admits(draft, 24)
+    with flag.override(True):
+        assert admits(draft, 5) and admits(draft, 10)
+        assert not admits(target, 5) and not admits(target, 10)  # target keeps its path
+        assert not admits(draft, 6) and not admits(draft, 15)
+        # No chip-pair ids (CHIP_SPLIT off or no pairs): the slower per-rank op is
+        # never chosen for the draft.
+        assert not admits(unpaired, 5) and not admits(unpaired, 10)
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("torch_tpu") is None, reason="requires TorchTPU"
+)
+@pytest.mark.parametrize("tokens", [48, 144, 240])
+def test_mid_rows_numerics_vs_unfused_and_oracle(tokens):
+    """144/240 (MID_ROWS_EXACT) are bitwise with the unfused path; 48 (MID_ROWS_48)
+    is not (its unfused FP8 GEMM lowers differently). Both TPU paths are compared
+    with a float64 staged reference of the served math (per-row E4M3 activation
+    quant as fp8_linear, channel-scaled FP8 weight, projection rounded to BF16, then
+    RoPE on the last 64 channels), separately on the RoPE and the NoPE channels and
+    per head (worst and mean head): the fused error must stay within 1.25x of the
+    unfused one in each."""
+    import torch_tpu  # noqa: F401 - registers the TPU device
+
+    from sglang_tpu.dsv4.dsv4_attention_backend import (
+        _register_rope_op,
+        apply_tpu_dsv4_rope,
+    )
+    from sglang_tpu.fp8_linear import apply_tpu_fp8_linear
+    from sglang_tpu.pallas_export import get_pallas_tpu_device_kind
+
+    if get_pallas_tpu_device_kind() != "TPU7x":
+        pytest.skip("requires TPU7x")
+    generator = torch.Generator().manual_seed(11)
+    x = torch.randn(tokens, 1280, generator=generator).bfloat16()
+    x[0] = 0  # zero and tiny rows exercise the activation-scale floor
+    x[1] *= 1e-11
+    weight = (torch.randn(1280, 32768, generator=generator) * 28).to(
+        torch.float8_e4m3fn
+    )
+    scale = torch.rand(32768, 1, generator=generator) * 0.03
+    angles = torch.randn(4096, 32, generator=generator)
+    table = torch.cat((angles.cos(), angles.sin()), dim=-1)
+    positions = torch.randint(4096, (tokens,), generator=generator, dtype=torch.int32)
+    args = tuple(t.to("tpu") for t in (x, weight, scale, positions, table))
+
+    def unfused(x, weight, scale, positions, table):
+        q = apply_tpu_fp8_linear(x, weight, scale).reshape(tokens, 64, 512)
+        return apply_tpu_dsv4_rope(q, positions, table)
+
+    _register_rope_op()
+    fused_op = register_qb_rope_op()
+    expected = torch.compile(unfused, backend="tpu", fullgraph=True, dynamic=False)(
+        *args
+    ).cpu()
+    actual = torch.compile(fused_op, backend="tpu", fullgraph=True, dynamic=False)(
+        *args
+    ).cpu()
+    bits = actual.view(torch.int16).int() - expected.view(torch.int16).int()
+    if tokens in (144, 240):
+        assert (bits == 0).all(), "MID_ROWS_EXACT buckets must match bit for bit"
+    # Direct fused-vs-unfused bound in BF16 ulps of max(|fused|, |unfused|, head
+    # RMS): the element's own ulp where it is large, the (row, head) RMS's ulp near
+    # zero, where cancellation makes per-element ulps meaningless.
+    a64, e64 = actual.double()[1:], expected.double()[1:]
+    rms = e64.pow(2).mean(dim=-1, keepdim=True).sqrt()
+    mag = torch.maximum(torch.maximum(a64.abs(), e64.abs()), rms).clamp_min(2.0**-126)
+    ulps = (a64 - e64).abs() / torch.exp2(torch.floor(torch.log2(mag)) - 7)
+    # Staged float64 reference of the served math.
+    xf = x.double()
+    x_scale = (xf.abs().amax(dim=1, keepdim=True) / 448.0).clamp_min(1e-12)
+    xq = (xf / x_scale).float().to(torch.float8_e4m3fn).double() * x_scale
+    q = (xq @ (weight.double() * scale.double().T)).bfloat16().double()
+    q = q.reshape(tokens, 64, 512)
+    rot = q[..., -64:].clone()
+    cos = table[positions.long(), :32].double()[:, None, :]
+    sin = table[positions.long(), 32:].double()[:, None, :]
+    even, odd = rot[..., 0::2], rot[..., 1::2]
+    q[..., -64:] = torch.stack(
+        (even * cos - odd * sin, even * sin + odd * cos), dim=-1
+    ).flatten(-2)
+    live = slice(
+        1, None
+    )  # row 0 (zero) is checked for exact zeros below; row 1 (tiny) is live
+
+    def rel(out, part):
+        o, r = out.double()[live][..., part], q[live][..., part]
+        return ((o - r).abs() / r.abs().clamp_min(1e-30)).median().item()
+
+    def per_head(out):
+        o, r = out.double()[live], q[live]
+        err = (o - r).abs().flatten(2).amax(dim=2)  # [rows, heads]
+        return err / r.abs().flatten(2).amax(dim=2).clamp_min(1e-30)
+
+    nope, rope = slice(0, 448), slice(448, 512)
+    stats = {
+        name: (rel(actual, part), rel(expected, part))
+        for name, part in (("nope", nope), ("rope", rope))
+    }
+    head_f, head_u = per_head(actual), per_head(expected)
+    print(
+        f"qb_rope mid rows tokens={tokens}: fused-vs-unfused differing="
+        f"{(bits != 0).float().mean().item():.4f} ulps p99.9="
+        f"{ulps.flatten().quantile(0.999).item():.2f} max={ulps.max().item():.2f} "
+        f"median rel err fused/unfused nope={stats['nope'][0]:.3e}/{stats['nope'][1]:.3e} "
+        f"rope={stats['rope'][0]:.3e}/{stats['rope'][1]:.3e} "
+        f"worst head rel err fused/unfused={head_f.max().item():.3e}/{head_u.max().item():.3e}"
+    )
+    # Positive control: a broken RoPE tail (zeroed) must fail the RoPE bound.
+    broken = actual.clone()
+    broken[..., 448:] = 0
+    assert rel(broken, rope) > stats["rope"][1] * 1.25 + 1e-4
+    assert torch.isfinite(actual.float()).all()
+    assert (actual[0] == 0).all(), "a zero row must project to zeros"
+    # Bounds ~1.5-2x the 48-row distribution observed on this seed (p99.9 3, max 9
+    # ulps); bitwise buckets read 0. A structural error is far outside: zeroing one
+    # channel in every head (positive control) is ~2^7 ulps on that column.
+    assert ulps.flatten().quantile(0.999).item() <= 4.0, ulps.flatten().quantile(0.999)
+    assert ulps.max().item() <= 16.0, ulps.max()
+    zeroed = a64.clone()
+    zeroed[..., 7] = 0
+    zeroed_ulps = (zeroed - e64).abs() / torch.exp2(
+        torch.floor(
+            torch.log2(
+                torch.maximum(torch.maximum(zeroed.abs(), e64.abs()), rms).clamp_min(
+                    2.0**-126
+                )
+            )
+        )
+        - 7
+    )
+    assert zeroed_ulps.max().item() > 16.0, zeroed_ulps.max()
+    for name, (rel_f, rel_u) in stats.items():
+        assert rel_f <= rel_u * 1.25 + 1e-4, (name, rel_f, rel_u)
+    # Per head, as envelopes (cell-by-cell comparison of two independently rounded
+    # errors is noise): a broken head (error ~1) fails both.
+    assert head_f.max() <= head_u.max() * 1.25 + 1e-3, (head_f.max(), head_u.max())
+    assert head_f.mean() <= head_u.mean() * 1.25, (head_f.mean(), head_u.mean())
+
+
+def test_head_shards_are_not_admitted():
+    """The fused kernel serves 64 local heads only: a column shard of wq_b (the
+    TP8 layout's 8 heads, or 32) takes the module's own forward."""
+    layer = _module()
+    linear = layer.wq_b
+    x = torch.empty(24, 1280, device="meta", dtype=torch.bfloat16)
+    pos = torch.empty(24, device="meta", dtype=torch.int64)
+    table = torch.empty(2**19, 128, device="meta")
+    for heads in (32, 8):
+        width = heads * 512
+        linear.output_size_per_partition = width
+        linear.weight = torch.empty(
+            1280, width, device="meta", dtype=torch.float8_e4m3fn
+        )
+        linear.weight_scale = torch.empty(width, 1, device="meta")
+        layer.n_local_heads = heads
+        assert not supports_qb_rope(layer, x, pos, table)
 
 
 @pytest.mark.skipif(
@@ -140,6 +339,9 @@ def test_small_rows_engagement_line(caplog):
         (12, True, 7, False),
         (24, False, 137, False),
         (96, True, 137, False),
+        # SGLANG_TPU_DSV41_DRAFT_QB_ROPE: the DSpark draft forwards (5 / 10 rows).
+        (5, False, 137, False),
+        (10, True, 7, False),
         # SGLANG_TPU_DSV41_QB_ROPE_ANY_ROWS: exact rows for ragged counts, incl.
         # a partial tile alone (6), whole + partial (12, 13), and over a block (45).
         (6, False, 137, True),
@@ -206,6 +408,8 @@ def _check_qb_rope(tokens, packed, seed):
     )
     actual = torch.compile(fused, backend="tpu", fullgraph=True, dynamic=False)(*args)
     torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
+    # Raw bits too (assert_close treats +0 and -0 as equal).
+    assert torch.equal(actual.cpu().view(torch.int16), expected.cpu().view(torch.int16))
 
 
 @pytest.mark.skipif(

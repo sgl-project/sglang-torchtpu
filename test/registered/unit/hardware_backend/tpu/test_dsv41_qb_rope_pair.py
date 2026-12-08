@@ -51,8 +51,9 @@ def test_pair_ids_and_rows():
 
 _MESH_SCRIPT = textwrap.dedent(
     """
-    import os
+    import os, sys
     os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
+    fused = len(sys.argv) > 1 and sys.argv[1] == "1"
     import jax, jax.numpy as jnp, numpy as np
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
     from sglang_tpu.kernels import chip_pair
@@ -136,16 +137,21 @@ def test_real_op_exports_for_tpu(monkeypatch):
         tpu_info = None
     if not hasattr(pltpu, "matmul_push_rhs") or tpu_info is None:
         pytest.skip(f"jax {jax.__version__}: the kernels target jax 0.11.2")
-    result = subprocess.run(
-        [sys.executable, "-c", _EXPORT_SCRIPT], capture_output=True, text=True
-    )
-    assert result.returncode == 0 and "OK" in result.stdout, result.stderr[-4000:]
+    for fused in ("0", "1", "2"):  # 2: the flat pair (QB_ROPE_PAIR_FLAT)
+        result = subprocess.run(
+            [sys.executable, "-c", _EXPORT_SCRIPT, fused],
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0 and "OK" in result.stdout, result.stderr[-4000:]
 
 
 _EXPORT_SCRIPT = textwrap.dedent(
     """
-    import os
+    import os, sys
     os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
+    fused = len(sys.argv) > 1 and sys.argv[1] in ("1", "2")
+    flat = len(sys.argv) > 1 and sys.argv[1] == "2"
     import jax, jax.numpy as jnp, numpy as np
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
     import sglang_tpu.pallas_export as pallas_export
@@ -154,7 +160,8 @@ _EXPORT_SCRIPT = textwrap.dedent(
     pallas_export.get_torch_tpu_device_kind = lambda: "TPU7x"
     W = 8
     mesh = Mesh(np.array(jax.devices()[:W]), (qp.AXIS,))
-    project, specs, _ = qp.make_projection(mesh, 1)
+    project, specs, _ = qp.make_projection(mesh, 1, fused=fused, flat=flat)
+    head_project, head_specs, _ = qp.make_projection(mesh, 1, True, fused=fused, flat=flat)
     for t in (6, 12, 16):
         shapes = [((W * t, 1280), jnp.bfloat16), ((W * 1280, 32768), jnp.float8_e4m3fn),
                   ((W * 32768,), jnp.float32), ((W * t,), jnp.int32),
@@ -165,8 +172,22 @@ _EXPORT_SCRIPT = textwrap.dedent(
             exp = jax.export.export(jax.jit(project), platforms=("tpu",))(*args)
         text = exp.mlir_module()
         assert "partition_id" not in text
-        for name in ("chip_pair_gather_rows", "chip_pair_swap_columns", "qb_rope_t"):
-            assert name in text, name
+        helpers = ("chip_pair_gather_rows", "chip_pair_swap_columns")
+        if flat:
+            # One grid-less flat call per core (no resident head: every pair streams).
+            assert "qb_rope_pair_flat_s8_h0" in text and "qb_rope_t" not in text
+            hargs = args + [jax.ShapeDtypeStruct((W * 1280, 4096), jnp.float8_e4m3fn,
+                                                 sharding=NamedSharding(mesh, head_specs[-1]))]
+            with tpu_info_for_cpu_export():
+                htext = jax.export.export(jax.jit(head_project), platforms=("tpu",))(
+                    *hargs).mlir_module()
+            assert "qb_rope_pair_flat_s8_h4" in htext  # 4 head pairs from the head
+        elif fused:
+            # One qb_rope call per core exchanges the rows and writes each owner's.
+            assert "_pair" in text and not any(h in text for h in helpers)
+        else:
+            for name in (*helpers, "qb_rope_t"):
+                assert name in text, name
         assert exp.out_avals[0].shape == (W * t, 64, 512)
     print("OK")
     """
@@ -180,7 +201,10 @@ def test_routing(monkeypatch):
         calls.append(args[0].shape[0])
         return "pair"
 
-    monkeypatch.setattr(qb_rope_pair, "register_op", lambda world, ndim: op)
+    built = []
+    monkeypatch.setattr(
+        qb_rope_pair, "register_op", lambda *a: built.append(a[2:]) or op
+    )
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 8)
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     layer = N()
@@ -198,6 +222,17 @@ def test_routing(monkeypatch):
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
     assert qb_rope_pair.maybe_project(layer, x, None, scale, None, None, True) is None
     assert calls == [6]
+    # (head, fused): no resident head here, SGLANG_TPU_DSV41_QB_ROPE_PAIR_FUSED off.
+    assert built == [(False, False)]
+    from sglang_tpu.envs import envs as tpu_envs
+
+    with tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_PAIR_FUSED.override(True):
+        monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+        assert (
+            qb_rope_pair.maybe_project(layer, x, None, scale, None, None, True)
+            == "pair"
+        )
+    assert built[-1] == (False, True)
 
 
 def test_pair_ids_checks_every_group():
@@ -227,7 +262,7 @@ def test_head_subset_validation():
         qb_rope.fused_qb_rope(x, w, s, rope, head_offset=off)
 
 
-def _prepare(monkeypatch, *, parallel, locations, enabled=True):
+def _prepare(monkeypatch, *, parallel, locations, enabled=True, draft=None):
     import types
 
     from sglang_tpu.envs import envs as tpu_envs
@@ -252,8 +287,20 @@ def _prepare(monkeypatch, *, parallel, locations, enabled=True):
             super().__init__()
             self.layers = torch.nn.ModuleList([MQALayer(), MQALayer()])
 
-    model = DeepseekV4ForCausalLM()
-    with tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_CHIP_SPLIT.override(enabled):
+    class DSparkAttention(MQALayer):
+        pass
+
+    class DeepseekV4ForCausalLMDSpark(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.stages = torch.nn.ModuleList([DSparkAttention(), DSparkAttention()])
+            self.other = MQALayer()  # not a draft stage: left alone
+
+    model = DeepseekV4ForCausalLM() if draft is None else DeepseekV4ForCausalLMDSpark()
+    with (
+        tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_CHIP_SPLIT.override(enabled),
+        tpu_envs.SGLANG_TPU_DSV41_DRAFT_QB_ROPE.override(bool(draft)),
+    ):
         n = qb_rope_pair.prepare_model(model)
     return n, built, model
 
@@ -264,7 +311,7 @@ def test_prepare_model(monkeypatch):
     n, built, model = _prepare(monkeypatch, parallel=dp8, locations=pairs)
     a, b = model.layers
     ids = getattr(a, qb_rope_pair.IDS_ATTR)
-    assert n == 2 and built == [(8, 1), (8, 1)]
+    assert n == 2 and built == [(8, 1, False, False), (8, 1, False, False)]
     assert ids is getattr(b, qb_rope_pair.IDS_ATTR)  # one shared tensor
     assert ids.tolist() == [2, 1] and ids.dtype == torch.int32  # rank 3
     assert qb_rope_pair.IDS_ATTR not in dict(a.state_dict())  # non-persistent
@@ -274,6 +321,42 @@ def test_prepare_model(monkeypatch):
     assert _prepare(monkeypatch, parallel=tp2, locations=pairs)[:2] == (0, [])
     off = _prepare(monkeypatch, parallel=dp8, locations=pairs, enabled=False)
     assert off[:2] == (0, [])
+
+
+def test_prepare_draft_model(monkeypatch):
+    """SGLANG_TPU_DSV41_DRAFT_QB_ROPE: the DSpark draft model's attention stages get
+    the shared ids (and only they); off, the draft model is left alone."""
+    dp8 = N(attn_dp_size=8, attn_tp_size=1, pp_size=1)
+    pairs = [((0, (c // 2,)), c % 2) for c in range(8)]
+    n, built, model = _prepare(monkeypatch, parallel=dp8, locations=pairs, draft=True)
+    a, b = model.stages
+    assert n == 2 and len(built) == 2
+    assert getattr(a, qb_rope_pair.IDS_ATTR) is getattr(b, qb_rope_pair.IDS_ATTR)
+    assert not hasattr(model.other, qb_rope_pair.IDS_ATTR)
+    off = _prepare(monkeypatch, parallel=dp8, locations=pairs, draft=False)
+    assert off[:2] == (0, []) and not hasattr(off[2].stages[0], qb_rope_pair.IDS_ATTR)
+    # Without CHIP_SPLIT the draft flag prepares nothing.
+    off2 = _prepare(
+        monkeypatch, parallel=dp8, locations=pairs, enabled=False, draft=True
+    )
+    assert off2[:2] == (0, [])
+
+
+def test_draft_pairs_only_at_its_block_rows(monkeypatch):
+    """A prepared draft stage pairs at 5 / 10 rows only; 6 / 12 keep the per-rank op."""
+    monkeypatch.setattr(qb_rope_pair, "register_op", lambda *a: lambda *ar: "pair")
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 8)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    layer = type("DSparkAttention", (N,), {})()
+    setattr(layer, qb_rope_pair.IDS_ATTR, torch.tensor([1, 0], dtype=torch.int32))
+    scale = torch.zeros(32768)
+    got = {
+        t: qb_rope_pair.maybe_project(
+            layer, torch.zeros(t, 1280), None, scale, None, None, True
+        )
+        for t in (5, 6, 10, 12)
+    }
+    assert got == {5: "pair", 6: None, 10: "pair", 12: None}
 
 
 def _ids_bound(tree: pathlib.Path, value: int) -> list[str]:
@@ -301,6 +384,118 @@ def test_collective_id_14_is_chip_pair_only():
     assert set(_ids_bound(ROOT, 14)) == {"kernels/chip_pair.py"}
     # Positive control: the scan sees the o-proj pair kernel's 13.
     assert "kernels/dsv41_output_projection_pair.py" in _ids_bound(ROOT, 13)
+
+
+def test_fused_path_passes_the_resident_head(monkeypatch):
+    """SGLANG_TPU_DSV41_QB_ROPE_PAIR_FUSED with QB_ROPE_RESIDENT_HEAD: the fused
+    call gets this half's head copy (v1's half call reads it the same way)."""
+    jnp = pytest.importorskip("jax.numpy")
+    from sglang_tpu.kernels import chip_pair
+    from sglang_tpu.models.deepseek_v41.kernels import qb_rope
+
+    seen = []
+
+    def fake(qr, weight, scale, rope, **kw):
+        seen.append({k: v for k, v in kw.items() if k != "pair_ids"})
+        return jnp.zeros((kw["pair_real"], 64, 512), jnp.bfloat16)
+
+    monkeypatch.setattr(qb_rope, "fused_qb_rope", fake)
+    monkeypatch.setattr(chip_pair, "pad_rows", lambda x, rows: x)
+    import sglang_tpu.dsv4.rope as rope_mod
+
+    monkeypatch.setattr(
+        rope_mod, "cos_sin_rows", lambda t, p: jnp.zeros((p.shape[0], 64))
+    )
+    x = jnp.zeros((6, 1280), jnp.bfloat16)
+    pos = jnp.zeros((6,), jnp.int32)
+    ids = jnp.asarray([1, 0], jnp.int32)
+    head = jnp.zeros((1280, 4096), jnp.float8_e4m3fn)
+    qb_rope_pair.project_q_pair_local(
+        x, None, jnp.zeros(4), pos, None, ids, head=head, fused=True
+    )
+    qb_rope_pair.project_q_pair_local(x, None, jnp.zeros(4), pos, None, ids, fused=True)
+    assert seen[0]["pair_real"] == 6 and seen[0]["head"] is head
+    assert "head" not in seen[1]
+
+
+def test_flat_path_passes_pair_flat(monkeypatch):
+    """SGLANG_TPU_DSV41_QB_ROPE_PAIR_FLAT: the fused call asks for the flat kernel;
+    off, the keyword is absent (the v3 call is unchanged)."""
+    jnp = pytest.importorskip("jax.numpy")
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.kernels import chip_pair
+    from sglang_tpu.models.deepseek_v41.kernels import qb_rope
+
+    seen = []
+
+    def fake(qr, weight, scale, rope, **kw):
+        seen.append(kw)
+        return jnp.zeros((kw["pair_real"], 64, 512), jnp.bfloat16)
+
+    monkeypatch.setattr(qb_rope, "fused_qb_rope", fake)
+    monkeypatch.setattr(chip_pair, "pad_rows", lambda x, rows: x)
+    import sglang_tpu.dsv4.rope as rope_mod
+
+    monkeypatch.setattr(
+        rope_mod, "cos_sin_rows", lambda t, p: jnp.zeros((p.shape[0], 64))
+    )
+    x = jnp.zeros((6, 1280), jnp.bfloat16)
+    pos = jnp.zeros((6,), jnp.int32)
+    ids = jnp.asarray([1, 0], jnp.int32)
+    for flat in (True, False):
+        qb_rope_pair.project_q_pair_local(
+            x, None, jnp.zeros(4), pos, None, ids, fused=True, flat=flat
+        )
+    assert seen[0].get("pair_flat") is True and "pair_flat" not in seen[1]
+    # The env needs the fused pair.
+    with tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_PAIR_FLAT.override(True):
+        with tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_PAIR_FUSED.override(False):
+            assert not qb_rope_pair.flat_enabled()
+        with tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_PAIR_FUSED.override(True):
+            assert qb_rope_pair.flat_enabled()
+    assert not qb_rope_pair.flat_enabled()
+
+
+def test_flat_pair_validation():
+    """The flat kernel needs staged <= output_slots < pairs and the scratch within
+    the config's VMEM limit."""
+    jnp = pytest.importorskip("jax.numpy")
+    import dataclasses
+
+    from sglang_tpu.models.deepseek_v41.kernels import qb_rope
+
+    qr = jnp.zeros((16, 1280), jnp.bfloat16)
+    w = jnp.zeros((1280, 32768), jnp.float8_e4m3fn)
+    s = jnp.zeros((32768,), jnp.float32)
+    rope = jnp.zeros((16, 64), jnp.float32)
+    ids = jnp.asarray([1, 0], jnp.int32)
+    config = qb_rope.default_config(32, 1280, 32)
+    head16 = jnp.zeros((1280, 16 * 1024), jnp.float8_e4m3fn)  # every pair staged
+    with pytest.raises(ValueError, match="staged"):
+        qb_rope._fused_pair_flat(qr, w, s, rope, ids, 6, 512, config, head16)
+    small = dataclasses.replace(config, vmem_limit_bytes=1 << 20)
+    with pytest.raises(ValueError, match="VMEM"):
+        qb_rope._fused_pair_flat(qr, w, s, rope, ids, 6, 512, small, None)
+
+
+def test_fused_pair_validation():
+    jnp = pytest.importorskip("jax.numpy")
+    from sglang_tpu.models.deepseek_v41.kernels import qb_rope
+
+    w = jnp.zeros((1280, 32768), jnp.float8_e4m3fn)
+    s = jnp.zeros((32768,), jnp.float32)
+    ids = jnp.asarray([1, 0], jnp.int32)
+    rope = jnp.zeros((16, 64), jnp.float32)
+    for qr_rows, real in ((16, None), (16, 0), (16, 17), (12, 6)):
+        with pytest.raises(ValueError):
+            qb_rope.fused_qb_rope(
+                jnp.zeros((qr_rows, 1280), jnp.bfloat16),
+                w,
+                s,
+                rope[:qr_rows],
+                pair_ids=ids,
+                pair_real=real,
+            )
 
 
 if __name__ == "__main__":

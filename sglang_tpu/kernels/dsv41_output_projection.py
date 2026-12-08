@@ -104,16 +104,23 @@ def _kernel(
     *refs,
     tokens: int,
     start: int | None,
+    masked: bool = False,
 ):
     # start None: grid step i covers rows i * tokens, found at run time, so
     # the full tiles share one body for any token count. A static start > 0
     # is the shorter remainder tile, which takes the full tiles' output as
     # an input aliased to its own; their rows pass through.
+    # masked (SGLANG_TPU_DSV41_OPROJ_ROW_MASK_IN_KERNEL): one more
+    # HBM input, valid [T, 1] int32, and its VMEM copy + DMA semaphore at the
+    # end of the scratch list; rows with valid == 0 store zeros.
+    valid = None
+    if masked:
+        valid, refs = refs[0], refs[1:]
     if start is None:
         start = pl.multiple_of(pl.program_id(0) * tokens, QUANT_ROWS)
     elif start:
         refs = refs[1:]
-    _tile(x, wa, sa, wb, sb, *refs, start=start, tokens=tokens)
+    _tile(x, wa, sa, wb, sb, *refs, start=start, tokens=tokens, valid=valid)
 
 
 def _tile(
@@ -142,9 +149,12 @@ def _tile(
     bsem,
     osem,
     ssem,
+    vv=None,  # [P, 1] int32, row validity (masked kernels only)
+    vsem=None,
     *,
     start: int | jax.Array,
     tokens: int,
+    valid=None,  # [T, 1] int32 in HBM (masked kernels only)
 ):
     rows_p = y.shape[0]
     groups = x.shape[1] // HEADS_PER_GROUP
@@ -194,6 +204,13 @@ def _tile(
 
     sa_copy = pltpu.make_async_copy(sa, sa_vmem, ssem.at[0])
     sb_copy = pltpu.make_async_copy(sb, sbv, ssem.at[1])
+    v_copy = (
+        None
+        if valid is None
+        else pltpu.make_async_copy(
+            valid.at[pl.ds(start, tokens)], vv.at[pl.ds(0, tokens)], vsem.at[0]
+        )
+    )
 
     # The quantized wo_a input alternates between two slots. Callers pass the
     # slot as a Python int: with a traced index the compiler cannot tell the
@@ -337,6 +354,12 @@ def _tile(
         for g in range(1, group_depth):
             x_copy(g, g).start()
         sb_copy.start()
+        if v_copy is not None:
+            if rows_p > tokens:
+                vv[pl.ds(tokens, rows_p - tokens)] = jnp.zeros(
+                    (rows_p - tokens, 1), vv.dtype
+                )
+            v_copy.start()
         for g in range(1, group_depth):
             wa_copy(g, g).start(priority=WEIGHT_PRIORITY)
         ya[...] = jnp.zeros(ya.shape, ya.dtype)
@@ -419,9 +442,11 @@ def _tile(
             r = pl.ds(m * QUANT_ROWS, QUANT_ROWS)
             block = (2 * mx + p) * MXU_TILE
             scale = sbv[aligned(i * WINDOW + block, MXU_TILE)][None, :]
-            ob[i % 2, r, pl.ds(block, MXU_TILE)] = ((z * xs[r]) * scale).astype(
-                out.dtype
-            )
+            val = ((z * xs[r]) * scale).astype(out.dtype)
+            if vv is not None:
+                # Padded rows store +0, as a masked_fill of the output does.
+                val = jnp.where(vv[r] != 0, val, jnp.zeros_like(val))
+            ob[i % 2, r, pl.ds(block, MXU_TILE)] = val
 
         mxu_matmul(
             lambda r, k: qb[r, k],
@@ -446,6 +471,8 @@ def _tile(
         xs[...] = jnp.where(s == 0, 1.0, s)
         wb_copy(0, 0).wait()
         sb_copy.wait()
+        if v_copy is not None:
+            v_copy.wait()
         for r in range(0, rows_p, QUANT_ROWS):
             rows = pl.ds(r, QUANT_ROWS)
             scale = xs[rows]
@@ -497,11 +524,13 @@ def _call(
     count: int,
     start: int | None,
     headroom: bool = False,
+    valid=None,
 ):
     """``count`` tiles of ``tokens`` rows as grid steps (start None), or one
     tile at a static ``start``, written into ``out`` (fresh when None).
     ``headroom`` (SGLANG_TPU_DSV41_DECODE_VMEM_SEAM): a single tile of up to
-    DECODE_TILE rows claims DECODE_VMEM_LIMIT_BYTES."""
+    DECODE_TILE rows claims DECODE_VMEM_LIMIT_BYTES. ``valid`` ([T, 1] int32):
+    rows with 0 store zeros (SGLANG_TPU_DSV41_OPROJ_ROW_MASK_IN_KERNEL)."""
     total, heads, head_dim = x.shape
     reduction, features = wa.shape
     width = features // (heads // HEADS_PER_GROUP)
@@ -512,11 +541,16 @@ def _call(
     rows = -(-tokens // QUANT_ROWS) * QUANT_ROWS
     group_depth, window_depth = GROUP_DEPTH, WINDOW_DEPTH
     hbm = pltpu.HBM
-    inputs = (x, wa, sa, wb, sb) + (() if out is None else (out,))
+    masked = valid is not None
+    inputs = (
+        (x, wa, sa, wb, sb)
+        + ((valid,) if masked else ())
+        + (() if out is None else (out,))
+    )
     inputs = tuple(pltpu.with_memory_space_constraint(a, hbm) for a in inputs)
     f32, fp8 = jnp.float32, wa.dtype
     return pl.pallas_call(
-        functools.partial(_kernel, tokens=tokens, start=start),
+        functools.partial(_kernel, tokens=tokens, start=start, masked=masked),
         out_shape=jax.ShapeDtypeStruct((padded, n), x.dtype),
         grid=(count,),
         in_specs=(pl.BlockSpec(memory_space=hbm),) * len(inputs),
@@ -539,8 +573,13 @@ def _call(
             pltpu.SemaphoreType.DMA((window_depth,)),
             pltpu.SemaphoreType.DMA((2,)),
             pltpu.SemaphoreType.DMA((2,)),
+        )
+        + (
+            (pltpu.VMEM((rows, 1), jnp.int32), pltpu.SemaphoreType.DMA((1,)))
+            if masked
+            else ()
         ),
-        input_output_aliases={} if out is None else {5: 0},
+        input_output_aliases={} if out is None else {len(inputs) - 1: 0},
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=decode_vmem_limit(tokens, count, headroom),

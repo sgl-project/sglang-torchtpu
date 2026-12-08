@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """One upload per dtype for a forward's host-built attention metadata.
 
-Each non-blocking host-to-device copy costs the host about 0.1 ms to issue, and
+Each non-blocking host-to-device copy has a fixed host cost to issue, and
 the DSV4.1 metadata made ~16 of them per forward, on the host path between two
 programs. ``pack_upload`` concatenates the host tensors of each dtype, uploads
 one buffer per dtype and returns the fields as views of those buffers.
@@ -46,7 +46,7 @@ def lift_views(values: Sequence[object]) -> Tuple[list, tuple, tuple]:
     Returns ``values`` with each contiguous view of a 1-D base replaced by None,
     the distinct bases, and per view ``(value index, leaf index, base index,
     offset, shape)``. TorchTPU materializes every view argument of an executable
-    on every call (~19 us each); the bases go in as plain arguments instead and
+    on every call; the bases go in as plain arguments instead and
     ``restore_views`` rebuilds the views inside the graph.
     """
     from jax import tree_util

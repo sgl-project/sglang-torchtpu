@@ -76,13 +76,15 @@ def csa2_pipeline(
     bounds retain their absolute positions, including future draft tokens.
 
     ``deep_gather`` selects the three-slot SparseCore gather
-    (``gather_csa2_kv_sc(deep=True)``).
+    (``gather_csa2_kv_sc(deep=True, live_rows=True)``).
     """
     if chunk_size < 1 or not q.shape[0]:
         raise ValueError("CSA2 pipeline requires nonempty queries and positive chunks")
     from sglang_tpu.envs import envs as tpu_envs
 
     exact_rows = tpu_envs.SGLANG_TPU_DSV41_CSA2_GATHER_EXACT_ROWS.get()
+    # The deep gather skips the gathers of all-padding query rows (same bits).
+    live_rows = bool(deep_gather)
     if records.shape != (q.shape[0], 512) or counts.shape != q.shape[:1]:
         raise ValueError("CSA2 pipeline requires [T,512] records and [T] counts")
     kwargs = dict(
@@ -95,7 +97,12 @@ def csa2_pipeline(
     )
     if q.shape[0] <= chunk_size:
         gathered_words, gathered_scales = gather_csa2_kv_sc(
-            words, scales, records, deep=deep_gather, exact_rows=exact_rows
+            words,
+            scales,
+            records,
+            deep=deep_gather,
+            exact_rows=exact_rows,
+            live_rows=live_rows,
         )
         output = csa2(
             q,
@@ -119,7 +126,12 @@ def csa2_pipeline(
     owners = None
     previous = None
     current = gather_csa2_kv_sc(
-        words, scales, records[:chunk_size], deep=deep_gather, exact_rows=exact_rows
+        words,
+        scales,
+        records[:chunk_size],
+        deep=deep_gather,
+        exact_rows=exact_rows,
+        live_rows=live_rows,
     )
     for offset in range(0, q.shape[0], chunk_size):
         end = min(offset + chunk_size, q.shape[0])
@@ -136,7 +148,12 @@ def csa2_pipeline(
             current, next_ids = jax.lax.optimization_barrier((current, next_ids))
         following = (
             gather_csa2_kv_sc(
-                words, scales, next_ids, deep=deep_gather, exact_rows=exact_rows
+                words,
+                scales,
+                next_ids,
+                deep=deep_gather,
+                exact_rows=exact_rows,
+                live_rows=live_rows,
             )
             if end < q.shape[0]
             else None

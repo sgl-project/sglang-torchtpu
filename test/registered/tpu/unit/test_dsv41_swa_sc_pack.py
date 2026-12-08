@@ -4,7 +4,7 @@ The writer gathers each written slot's low and high value rows by the indices
 `paged_swa._sc_pack_rows` plans, packs ``low | high << 16`` and applies the
 slot's BF16-half mask. That arithmetic is simulated here in plain JAX and must
 reproduce `_planned_prepare`'s words on every slot that writes, so the SC path
-writes the same words as the TensorCore path (the anvil A/B checks the kernel
+writes the same words as the TensorCore path (an on-device A/B checks the kernel
 itself bitwise on TPU). Runs on CPU.
 """
 
@@ -154,7 +154,7 @@ class SwaScPackKernelTest(CustomTestCase):
         )
         return jax.lax.bitcast_convert_type(jnp.asarray(bits), jnp.bfloat16)
 
-    def _run(self, records, banks):
+    def _run(self, records, banks, rolled=False):
         records = jnp.asarray(records, jnp.int32)
         values = _values(records.shape[0], 5)
         shapes = (PAGES,) if banks == 1 else (PAGES, PAGES - 3)
@@ -172,7 +172,11 @@ class SwaScPackKernelTest(CustomTestCase):
         old = paged_swa.write_swa_pages(
             jax.tree.map(jnp.copy, pages), records, values, prepared=prepared
         )
-        with tpu_envs.SGLANG_TPU_DSV41_SWA_SC_PACK.override(True):
+        with (
+            tpu_envs.SGLANG_TPU_DSV41_SWA_SC_PACK.override(True),
+            tpu_envs.SGLANG_TPU_DSV41_SWA_SC_PACK_ROLLED.override(rolled),
+        ):
+            # The flags are read at trace time; drop any trace of the other form.
             jax.clear_caches()
             new = paged_swa.write_swa_pages(
                 jax.tree.map(jnp.copy, pages), records, values, plan=plan
@@ -185,13 +189,21 @@ class SwaScPackKernelTest(CustomTestCase):
             )
 
     def test_record_patterns_one_bank(self):
-        for name, records in RECORD_CASES.items():
-            with self.subTest(case=name):
-                self._run(records, banks=1)
+        # SWA_SC_PACK_ROLLED (rolled lane loops) must write the same words.
+        for rolled in (False, True):
+            for name, records in RECORD_CASES.items():
+                with self.subTest(case=name, rolled=rolled):
+                    self._run(records, banks=1, rolled=rolled)
 
     def test_two_banks(self):
         cap = PAGES * PAGE
-        self._run(np.r_[np.arange(cap - 5, cap + 7), [PAGE + 1, -1]], banks=2)
+        for rolled in (False, True):
+            with self.subTest(rolled=rolled):
+                self._run(
+                    np.r_[np.arange(cap - 5, cap + 7), [PAGE + 1, -1]],
+                    banks=2,
+                    rolled=rolled,
+                )
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ warmup-end freeze):
 - the allow-list bakes the census families and keeps rank / layout tensors,
   experts, empty placeholders, host-resident and large tensors as inputs;
 - the trace reads constants whose values equal the inputs, and the launch binds
-  only the remaining inputs; one engagement line per executable;
+  only the remaining inputs;
 - refresh / release, compiling while released or before the weights loaded,
   and every online weight update path refuse;
 - the freeze check trips on an in-place write, a rebind and a `.data` copy;
@@ -44,7 +44,7 @@ _CHILD_FLAG = "--bake-child"
 
 # --- the model the child compiles ----------------------------------------------
 # (name, shape, dtype, bakes) per tensor of one layer. Shapes follow
-# h6/INPUT-CENSUS.md (per device, DP8/EP8).
+# a census of the executables' inputs (per device, DP8/EP8).
 _LAYER = (
     ("hc_attn_base", (24,), torch.float32, True),
     ("hc_attn_scale", (3,), torch.float32, True),
@@ -273,11 +273,13 @@ def _child_main() -> None:
 
     class _MemoryStore:
         def __init__(self):
-            self.graphs, self.requests = {}, []
+            self.graphs, self.requests, self.hits = {}, [], []
 
         def lookup(self, request):
             self.requests.append(request)
-            return self.graphs.get(request)
+            graph = self.graphs.get(request)
+            self.hits.append(graph is not None)
+            return graph
 
         def wants_record(self):
             return True
@@ -643,6 +645,128 @@ def _child_main() -> None:
             hooks=specs,
         )
     result["prepare"] = prepared
+
+    # 8. The TP8 layout (attention TP 8, MoE TP 2; graphs compiled per rank, the
+    # policy not spmd_safe): through prepare_direct_compile and direct_compile,
+    # two ranks with different shard values over one lowered-graph store (one
+    # host) each bake their own values; an spmd_safe policy under the same
+    # layout, or a TP policy outside it, bakes nothing.
+    from sglang_tpu import attn_tp_runtime
+
+    def tp8_policy(model, *, spmd_safe):
+        setattr(model, bsc.LOADED_ATTR, True)
+        return SimpleNamespace(
+            model_runner=SimpleNamespace(model=model, is_draft_worker=False),
+            name="target/forward",
+            spmd_safe=spmd_safe,
+            get_model_extra_tensor_attrs=lambda: (),
+            direct_compile_bake_constants=None,
+        )
+
+    tp8 = {}
+    baked_constants.reset()
+    bsc.reset_logged()
+    logging.getLogger(bsc.__name__).addHandler(_Capture())
+    logging.getLogger(bsc.__name__).setLevel(logging.INFO)
+    lines.clear()
+    store = _MemoryStore()
+    bsc.tp_sizes = lambda: (8, 2)
+    try:
+        with (
+            tpu_envs.SGLANG_TPU_DSV41_BAKE_SMALL_CONSTANTS.override(True),
+            mock.patch.object(
+                attn_tp_runtime, "dsv41_tp8_layout_enabled", lambda: True
+            ),
+            mock.patch.object(dc, "current_lowered_graph_store", return_value=store),
+        ):
+            for rank, seed in (("rank0", 11), ("rank1", 12)):
+                model, extras = build_model(seed=seed)
+                policy = tp8_policy(model, spmd_safe=False)
+                direct_tracer.prepare_direct_compile(policy)
+                before = len(traced)
+                constants.clear()
+                launches.clear()
+                compiled = compile_model(
+                    model,
+                    extras,
+                    policy.direct_compile_bake_constants,
+                    name="target/forward",
+                )
+                compiled(x)
+                artifact = next(iter(compiled.cache.values()))
+                baked_ids = {id(item.tensor) for item in artifact.baked_inputs}
+                tp8[rank] = dict(
+                    policy=policy.direct_compile_bake_constants is not None,
+                    refusal=getattr(model, "_derived_weight_cache_error", "") or "",
+                    baked=sorted(item.name for item in artifact.baked_inputs),
+                    traced=len(traced) > before,
+                    # Each constant is this rank's own tensor value.
+                    own_values=all(
+                        torch.equal(item.host, item.tensor.detach().cpu())
+                        for item in artifact.baked_inputs
+                    )
+                    and len(constants) == len(artifact.baked_inputs)
+                    # Every constant lowered into the graph equals, elementwise,
+                    # one of this rank's own baked tensors.
+                    and all(
+                        any(
+                            c.shape == item.tensor.shape
+                            and torch.equal(c, item.tensor.detach().cpu())
+                            for item in artifact.baked_inputs
+                        )
+                        for c in constants
+                    ),
+                    bound_baked=any(id(t) in baked_ids for t in launches[0]),
+                    bound=len(launches[0]),
+                    values=[c.float().sum().item() for c in constants],
+                )
+            # Rank 0 again (same shard values): a hit on its own stored graph,
+            # no new trace, no new record.
+            model, extras = build_model(seed=11)
+            policy = tp8_policy(model, spmd_safe=False)
+            direct_tracer.prepare_direct_compile(policy)
+            before, stored_before = len(traced), len(store.graphs)
+            compiled = compile_model(
+                model,
+                extras,
+                policy.direct_compile_bake_constants,
+                name="target/forward",
+            )
+            compiled(x)
+            tp8["rank0_again"] = dict(
+                hit=store.hits[-1] and store.requests[-1] == store.requests[0],
+                first_hits=store.hits[:2],
+                traced=len(traced) > before,
+                stored_new=len(store.graphs) - stored_before,
+            )
+            for arm, spmd_safe, layout in (
+                ("spmd_safe", True, True),
+                ("missing_spmd_safe", None, True),
+                ("not_tp8_layout", False, False),
+            ):
+                model, _ = build_model(seed=13)
+                policy = tp8_policy(model, spmd_safe=spmd_safe)
+                if spmd_safe is None:
+                    del policy.spmd_safe
+                with mock.patch.object(
+                    attn_tp_runtime, "dsv41_tp8_layout_enabled", lambda: layout
+                ):
+                    if spmd_safe is None:
+                        bsc.enable(policy)  # prepare_direct_compile logs spmd_safe
+                    else:
+                        direct_tracer.prepare_direct_compile(policy)
+                tp8[arm] = dict(
+                    policy=policy.direct_compile_bake_constants is not None,
+                    refusal=getattr(model, "_derived_weight_cache_error", None),
+                )
+    finally:
+        bsc.tp_sizes = lambda: (1, 1)
+    tp8["requests"] = len(store.requests)
+    tp8["requests_keys"] = [repr(r) for r in store.requests]
+    tp8["stored"] = len(store.graphs)
+    tp8["lines"] = [l for l in lines if "bake_small_constants" in l]
+    result["tp8"] = tp8
+    baked_constants.reset()
     print("RESULT " + json.dumps(result, default=str))
 
 
@@ -703,22 +827,6 @@ class TestBakeSmallConstantsCompile(CustomTestCase):
     def test_trace_reads_the_same_values(self):
         self.assertTrue(self.result["bake"]["same_outputs"])
 
-    def test_engagement_line_once_per_executable(self):
-        lines = [
-            l for l in self.result["bake"]["lines"] if "site=bake_small_constants" in l
-        ]
-        n = len(_EXPECTED_BAKED)
-        bound = self.result["bake"]["bound"]
-        self.assertEqual(len(lines), 1, lines)
-        self.assertRegex(
-            lines[0],
-            rf"^\[dsv41\] site=bake_small_constants used=True baked={n} bytes=\d+ "
-            rf"inputs={bound}/{bound + n} graph=",
-        )
-        sets = [l for l in self.result["bake"]["lines"] if "baked constants " in l]
-        self.assertEqual(len(sets), 1, sets)
-        self.assertRegex(sets[0], rf"count={n} bytes=\d+ digest=[0-9a-f]{{16}} rules=")
-
     def test_refresh_and_release_refuse(self):
         guards = self.result["guards"]
         for op in ("refresh", "release"):
@@ -761,6 +869,50 @@ class TestBakeSmallConstantsCompile(CustomTestCase):
         self.assertIsNotNone(spmd["other"])
         self.assertIn("input binding changed", spmd["other"])
         self.assertIn(bsc.FLAG, spmd["other"])
+
+    def test_tp8_layout_bakes_each_rank_its_own_values(self):
+        """TP8 layout (per-rank compile, spmd_safe False): prepare_direct_compile
+        bakes under attention TP 8 / MoE TP 2; each rank's graph holds its own
+        shard's values as constants (not bound), and the second rank misses the
+        first rank's stored graph (the store keys the values)."""
+        tp8 = self.result["tp8"]
+        r0, r1 = tp8["rank0"], tp8["rank1"]
+        for rank in (r0, r1):
+            self.assertTrue(rank["policy"])
+            self.assertTrue(rank["refusal"].startswith(bsc.REFUSAL))
+            self.assertTrue(rank["traced"])
+            self.assertTrue(rank["own_values"])
+            self.assertFalse(rank["bound_baked"])
+        self.assertEqual(r0["baked"], r1["baked"])
+        self.assertEqual(r0["baked"], self.result["bake"]["baked"])
+        self.assertNotEqual(r0["values"], r1["values"])
+        self.assertEqual(r0["bound"], r1["bound"])
+        # Rank 1 missed rank 0's entry; rank 0 again hit its own.
+        self.assertEqual((tp8["requests"], tp8["stored"]), (3, 2))
+        self.assertNotEqual(tp8["requests_keys"][0], tp8["requests_keys"][1])
+        again = tp8["rank0_again"]
+        self.assertTrue(again["hit"])
+        self.assertEqual(again["first_hits"], [False, False])
+        self.assertEqual(again["stored_new"], 0)
+        per_rank = [l for l in tp8["lines"] if "per_rank=True" in l]
+        self.assertEqual(
+            per_rank,
+            [
+                "[dsv41] site=bake_small_constants per_rank=True why=tp8_layout "
+                "attn_tp=8 moe_tp=2 graph=target/forward"
+            ],
+        )
+
+    def test_tp8_layout_shared_or_unknown_compile_does_not_bake(self):
+        """Under TP, an spmd_safe policy, one without spmd_safe, or a per-rank
+        policy outside the TP8 layout keeps every input (why=tp)."""
+        tp8 = self.result["tp8"]
+        for arm in ("spmd_safe", "missing_spmd_safe", "not_tp8_layout"):
+            with self.subTest(arm=arm):
+                self.assertFalse(tp8[arm]["policy"])
+                self.assertIsNone(tp8[arm]["refusal"])
+        tp_lines = [l for l in tp8["lines"] if "used=False why=tp " in l]
+        self.assertEqual(len(tp_lines), 3)
 
     def test_policy_and_tracer_wiring(self):
         self.assertEqual(self.result["policy_passes"], "the-policy")
@@ -960,7 +1112,7 @@ class TestAllowList(CustomTestCase):
 
 
 # Arity census: the bound inputs of the c4 verify and draft executables
-# (pair #2 j-94eb9b3f-79ee-4602-8e40, h6/INPUT-CENSUS.md: verify bound=1309 with
+# (verify bound=1309 with
 # 1222 model inputs, draft bound=165 with 135), modelled with the DSV4.1 runtime
 # names of the census families. The shapes are the census's per-device ones;
 # names the census could only infer (its "misc" rows) are modelled as not
@@ -1148,18 +1300,6 @@ class TestTargetOnly(CustomTestCase):
         (line,) = logs.output
         self.assertIn("used=False why=draft_program graph=draft/forward", line)
         self.assertIsNone(policy.direct_compile_bake_constants)
-
-    def test_said_once_per_graph_label(self):
-        from types import SimpleNamespace
-
-        runner = SimpleNamespace(model=torch.nn.Module(), is_draft_worker=True)
-        draft = SimpleNamespace(name="draft/forward", model_runner=runner)
-        other = SimpleNamespace(name="draft/kv", model_runner=runner)
-        self.assertEqual(len(self._enable(draft)), 1)
-        self.assertEqual(self._enable(draft), [])
-        self.assertEqual(len(self._enable(other)), 1)
-        bsc.reset_logged()
-        self.assertEqual(len(self._enable(draft)), 1)
 
 
 class TestRefusals(CustomTestCase):

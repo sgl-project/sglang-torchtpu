@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SGLANG_TPU_DSV41_CSA2_SHARED_ROPE_ROWS: the attention ops get the inverse-RoPE
-rotation built once per forward and RoPE table, and use it as is.
+"""The attention ops get the inverse-RoPE rotation built once per forward and
+RoPE table, and use it as is.
 
 - ops/csa2._inverse_rope returns a [T, 2, 128] rotation unchanged, and the
   rotation built from the table equals the one each op built itself (bitwise);
-- the backend builds it once per (forward metadata, table), and only with the
-  flag (otherwise the ops get the table, as before)."""
+- the backend builds it once per (forward metadata, table)."""
 
 import unittest
 from types import SimpleNamespace
@@ -34,8 +33,7 @@ class TestSharedRopeRows(CustomTestCase):
             np.asarray(again).view(np.uint32), np.asarray(built).view(np.uint32)
         )
 
-    def test_backend_builds_once_per_table_and_only_with_the_flag(self):
-        from sglang_tpu.envs import envs as tpu_envs
+    def test_backend_builds_once_per_table(self):
         from sglang_tpu.models.deepseek_v41.attention_backend import (
             DSV41TPUAttnBackend,
         )
@@ -50,13 +48,9 @@ class TestSharedRopeRows(CustomTestCase):
         cos_sin = DSV41TPUAttnBackend._attention_cos_sin
         metadata = SimpleNamespace(positions=torch.arange(6), inverse_rope={})
         t1, t2 = torch.zeros(4, 128), torch.ones(4, 128)
-        with tpu_envs.SGLANG_TPU_DSV41_CSA2_SHARED_ROPE_ROWS.override(False):
-            self.assertIs(cos_sin(backend, t1, metadata), t1)
-        self.assertEqual(calls, [])
-        with tpu_envs.SGLANG_TPU_DSV41_CSA2_SHARED_ROPE_ROWS.override(True):
-            a = cos_sin(backend, t1, metadata)
-            b = cos_sin(backend, t1, metadata)
-            c = cos_sin(backend, t2, metadata)
+        a = cos_sin(backend, t1, metadata)
+        b = cos_sin(backend, t1, metadata)
+        c = cos_sin(backend, t2, metadata)
         self.assertIs(a, b)
         self.assertIsNot(a, c)
         self.assertEqual(len(calls), 2)

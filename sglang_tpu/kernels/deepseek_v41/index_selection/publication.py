@@ -158,10 +158,8 @@ def candidate_block_scores(
     lengths = jnp.clip(lengths, 0, width)
     from sglang_tpu.envs import envs as tpu_envs
 
-    clamp = tpu_envs.SGLANG_TPU_DSV41_PUBLISH_CLAMP.get()
     table = dict(tuned_block_sizes.PUBLISH_BLOCK_MAX_CONFIG)
-    if clamp:
-        table.update(tuned_block_sizes.PUBLISH_BLOCK_MAX_CLAMPED_CONFIG)
+    table.update(tuned_block_sizes.PUBLISH_BLOCK_MAX_CLAMPED_CONFIG)
     config = None
     if (
         scores.dtype == jnp.float32
@@ -174,13 +172,10 @@ def candidate_block_scores(
         rows,
         width,
         config,
-        clamp
-        and (
-            tpu_envs.SGLANG_TPU_DSV41_PUBLISH_CLAMP_PREFILL.get()
-            or any(
-                key[1:] == (rows, width, block_size)
-                for key in tuned_block_sizes.PUBLISH_BLOCK_MAX_CLAMPED_CONFIG
-            )
+        tpu_envs.SGLANG_TPU_DSV41_PUBLISH_CLAMP_PREFILL.get()
+        or any(
+            key[1:] == (rows, width, block_size)
+            for key in tuned_block_sizes.PUBLISH_BLOCK_MAX_CLAMPED_CONFIG
         ),
     )
     if config is not None:
@@ -192,7 +187,7 @@ def candidate_block_scores(
         )
         prefill = tpu_envs.SGLANG_TPU_DSV41_PUBLISH_CLAMP_PREFILL.get()
         return _candidate_block_scores(
-            scores, lengths, block_size, config, clamp and (verify_tile or prefill)
+            scores, lengths, block_size, config, verify_tile or prefill
         )
     masked = jnp.where(jnp.arange(width)[None, :] < lengths[:, None], scores, -jnp.inf)
     reduced = (

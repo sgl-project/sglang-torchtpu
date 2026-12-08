@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Device contract behind SGLANG_TPU_DSV41_INDEXER_SC_OUTSIDE_COND.
+"""Device contract behind SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE.
 
 With the switch, the indexer select runs its scored path (dense scorer and
-SparseCore top-k) outside the short-batch lax.cond, on zero visible keys for
-short or ungrouped batches. The selected and published ids must be bitwise
-today's, for every rank kind, through the real kernels; and the compiled program
-must keep a SparseCore top-k outside its conditionals.
+SparseCore top-k) with no conditional, on zero visible keys for short batches.
+The selected and published ids must be bitwise the switch-off ones, for every
+rank kind of grouped rows, through the real kernels; and the compiled program
+must keep a SparseCore top-k outside any conditional.
 """
 
 import os
@@ -17,7 +17,7 @@ from sglang.test.ci.ci_register import register_tpu_ci
 register_tpu_ci(
     est_time=180,
     suite="stage-a-test-tpu-unit",
-    disabled="not yet run on a TPU; enable once it passes on anvil",
+    disabled="needs a TPU7x device run",
     chips=1,
     labels=["singlehost", "deepseek-v4.1-flash", "accuracy", "compile"],
 )
@@ -99,13 +99,13 @@ def _compiled(on, static, arrays):
     from sglang_tpu.envs import envs as tpu_envs
     from sglang_tpu.models.deepseek_v41.ops import indexer
 
-    with tpu_envs.SGLANG_TPU_DSV41_INDEXER_SC_OUTSIDE_COND.override(on):
+    with tpu_envs.SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE.override(on):
         # A fresh function per setting: the switch is read at trace time.
         return jax.jit(lambda *a: indexer._select(*a, *static)).lower(*arrays).compile()
 
 
 @pytest.mark.parametrize("publish", [False, True], ids=["plain", "publish"])
-@pytest.mark.parametrize("case", ["long", "short", "idle", "ungrouped"])
+@pytest.mark.parametrize("case", ["long", "short", "idle"])
 def test_selection_bitwise_identical(case, publish):
     if jax.default_backend() != "tpu":
         pytest.skip("SparseCore selection requires TPU")
@@ -163,7 +163,7 @@ def test_sparsecore_top_k_leaves_the_conditional():
     off = _top_k_starts(_compiled(False, static, arrays).as_text())
     on = _top_k_starts(_compiled(True, static, arrays).as_text())
     assert off[0] > 0 and off[1] == 0, off  # today: every top-k inside a cond
-    assert on[1] > 0, on  # the lifted top-k runs outside any conditional
+    assert on[1] > 0, on  # the top-k runs outside any conditional
 
 
 if __name__ == "__main__":

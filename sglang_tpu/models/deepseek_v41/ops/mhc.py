@@ -141,6 +141,41 @@ def refresh_shifted_mhc_after_direct_update(model, named_tensors):
             _refresh_packed_buffer(hc)
 
 
+def stops_before(next_boundary) -> bool:
+    """Whether ``next_boundary`` feeds the attention of the layer the decoder
+    replay bucket-0 fast path stops before (decoder_stop_layer): nothing reads
+    that boundary's next-layer gates or anything else computed for that layer."""
+    from sglang.srt.model_executor import forward_context
+
+    backend = getattr(forward_context._current, "attn_backend", None)
+    stop = getattr(backend, "decoder_stop_layer", None)
+    owner = getattr(next_boundary.norm, _OWNER, None)
+    if stop is None or owner is None or owner[1] != "attn_hc":
+        return False
+    layer = owner[0]()
+    # Draft stages number their layer_id from 0; the stop is a target layer.
+    return (
+        layer is not None
+        and not hasattr(layer, "stage_id")
+        and getattr(layer, "layer_id", None) == stop
+    )
+
+
+def gate_params(next_boundary, next_hc):
+    """``next_hc``'s gate scale and base for a fused boundary into it. When the
+    layer loop stops before that layer (stops_before), its gates are never read
+    and in-trace constants stand in: the parameters would be traced but dropped
+    by lowering as unread, and direct_compile would then retain every model
+    input. The other outputs do not depend on these values."""
+    if stops_before(next_boundary):
+        device = next_hc.scale.device
+        return (
+            torch.ones(next_hc.scale.shape, dtype=torch.float32, device=device),
+            torch.zeros(next_hc.base.shape, dtype=torch.float32, device=device),
+        )
+    return next_hc.scale, next_hc.base
+
+
 def fused_boundary(hc, y, residual, coefficients, next_boundary, next_hc):
     """Return the new residual and the next sublayer's input and triplet."""
     if y.device.type != "tpu" or y.dtype != torch.bfloat16:
@@ -172,14 +207,15 @@ def fused_boundary(hc, y, residual, coefficients, next_boundary, next_hc):
         return None
 
     pre, post, comb = coefficients
+    scale, base = gate_params(next_boundary, next_hc)
     updated, next_post, next_comb, normalized, next_pre = _shifted_op(
         y,
         residual.flatten(1),
         post,
         comb,
         packed,
-        next_hc.scale,
-        next_hc.base,
+        scale,
+        base,
         pre,
         next_boundary.norm.weight,
         next_hc.cfg.rms_eps,

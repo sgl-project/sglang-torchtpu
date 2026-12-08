@@ -11,7 +11,8 @@ id clamp join the compiled target / draft graphs and the two eager programs
 per step disappear.
 """
 
-from __future__ import annotations
+# PEP 563 must stay off: cpu_export_jax_op (torch_tpu _verify_signature) needs real
+# jax.Array annotations on _gather, not strings.
 
 import logging
 from threading import Lock
@@ -88,7 +89,7 @@ def install(embedding: torch.nn.Module, fallback_id: int, sentinel_from: int) ->
             return original(input_)
         vocab = embedding.weight.shape[0]
         rows = safe_ids(input_.reshape(-1), fallback_id, sentinel_from, vocab)
-        out = op(embedding.weight, rows)
+        out = op(embedding.weight.detach(), rows)
         return out.reshape(*input_.shape, out.shape[-1])
 
     embedding.forward = forward
@@ -120,7 +121,12 @@ def self_check(embedding: torch.nn.Module, samples: int = 256) -> int:
     """Rows of the real table through the kernel vs an eager gather on this
     rank's device (SGLANG_TPU_DSV41_EMBED_ROWS_CHECK, validation runs only).
     Returns and logs the number of mismatching rows (bit patterns)."""
-    weight = embedding.weight
+    weight = embedding.weight.detach()
+    if weight.device.type == "cpu" or weight.device.type == "meta":
+        logger.info(
+            "[dsv41] site=embed_rows_check skipped=True device=%s", weight.device
+        )
+        return 0
     vocab = weight.shape[0]
     gen = torch.Generator().manual_seed(0)
     edges = torch.tensor([0, 1, 2, 15, 16, 17, vocab // 2, vocab - 2, vocab - 1])

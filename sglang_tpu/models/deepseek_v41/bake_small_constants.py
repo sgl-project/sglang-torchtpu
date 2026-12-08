@@ -2,7 +2,7 @@
 
 The verify executable binds about 1309 PJRT arguments per launch, the draft
 about 165, and each costs host time on every launch. About 620 of the verify's
-model inputs are small static vectors (``h6/INPUT-CENSUS.md``): mHC base and
+model inputs are small static vectors (from a census of the executables' inputs): mHC base and
 scale, norm weights, attention sinks, per-channel weight scales, the router
 bias. With the flag on, the direct tracer builds those into every graph as
 constants (``direct_compile(bake_constants=...)``,
@@ -64,7 +64,7 @@ INCLUDE: tuple[tuple[str, re.Pattern], ...] = tuple(
 # expert weights, Engram tables, rope caches.
 EXCLUDE = re.compile(
     r"_fused_ep_|(^|\.)experts\.|rank|slot|layout|table|engram|kv_cache|kv_pool"
-    r"|_attn_sink_local|freqs|cos_sin|cos_cache|sin_cache",
+    r"|_attn_sink_local|attn_sink_row|freqs|cos_sin|cos_cache|sin_cache",
     re.IGNORECASE,
 )
 
@@ -152,6 +152,10 @@ def enable(policy) -> None:
     Not under attention or MoE TP > 1: TP-sharded scales (wq_b, wkv, wo_a,
     wo_b, the fused o-proj and shared-expert scales) differ across ranks, which
     shared compilation would reject at bind. Baking is then skipped, said once.
+    Except per rank (``_bakes_per_rank``): the DSV4.1 TP8 layout compiles each
+    rank's graphs on that rank (the policy is not spmd_safe, so no graph is
+    shared), so each rank bakes its own shard's values (the lowered-graph store
+    keys them by value too).
 
     Only on the target program, fail closed: the policy's ``model_runner``
     must say ``is_draft_worker is False``. A draft runner (``True``) or an
@@ -165,7 +169,18 @@ def enable(policy) -> None:
         _log_not_target(policy, why)
         return
     sizes = tp_sizes()
-    if sizes != (1, 1):
+    if sizes != (1, 1) and sizes is not None and _bakes_per_rank(policy):
+        key = str(getattr(policy, "name", "?"))
+        if key not in _per_rank_logged:
+            _per_rank_logged.add(key)
+            logger.info(
+                "[dsv41] site=bake_small_constants per_rank=True why=tp8_layout "
+                "attn_tp=%s moe_tp=%s graph=%s",
+                sizes[0],
+                sizes[1],
+                key,
+            )
+    elif sizes != (1, 1):
         why = "tp" if sizes is not None else "tp_unknown"
         attn_tp, moe_tp = sizes if sizes is not None else ("?", "?")
         logger.info(
@@ -184,18 +199,30 @@ def enable(policy) -> None:
     )
 
 
+def _bakes_per_rank(policy) -> bool:
+    """Under TP, whether ``policy``'s graphs are compiled on each rank from that
+    rank's own tensors, so per-rank constants are safe to bake: the DSV4.1 TP8
+    layout (dsv41_tp8_layout_enabled), whose policy declares spmd_safe False
+    (compile_policy._tp8_layout_compiles_per_rank), so direct_compile never
+    joins the shared SPMD compile (one owner's executable on every rank). Fail
+    closed: a policy without an explicit spmd_safe False does not qualify."""
+    if getattr(policy, "spmd_safe", True) is not False:
+        return False
+    from sglang_tpu.attn_tp_runtime import dsv41_tp8_layout_enabled
+
+    return dsv41_tp8_layout_enabled()
+
+
 def _not_target(policy) -> str | None:
     """None when ``policy`` is positively the target program, else why not.
 
-    History: under FEWER_COLLECTIVES the DSpark draft's Markov op took a w1
+    History: with fewer collectives the DSpark draft's Markov op took a w1
     slice operand that lowering discards, so every draft compile took
     ``direct_compile``'s retain-on-missing-input fallback. With baked constants
     that fallback dropped the baked placeholders, and with
     SGLANG_TPU_DSV41_DRAFT_EMITS_VERIFY_TOKENS libtpu aborted the draft block
-    compile ("has deferred argument cat.out[bs, 6]"; c4
-    j-09c7ae11-ffbf-45e2-9de3, c32 j-0cb203a0-44fd-46cd-b694).
-    SGLANG_TPU_DSV41_MARKOV_DROP_UNUSED_W1_SLICE (off by default) removes that
-    operand; this opt-out stays as a guard. The draft would bake 53 of its 135
+    compile ("has deferred argument cat.out[bs, 6]").
+    The Markov op no longer takes that operand; this opt-out stays as a guard. The draft would bake 53 of its 135
     model inputs; the target keeps baking its 738."""
     runner = getattr(policy, "model_runner", None)
     is_draft = getattr(runner, "is_draft_worker", None)
@@ -207,6 +234,8 @@ def _not_target(policy) -> str | None:
 
 
 _not_target_logged: set[tuple[str, str]] = set()
+# Graph labels whose per-rank bake (TP8 layout) was said.
+_per_rank_logged: set[str] = set()
 
 
 def _log_not_target(policy, why: str) -> None:
@@ -223,6 +252,7 @@ def _log_not_target(policy, why: str) -> None:
 def reset_logged() -> None:
     """Forget which engagement lines were said (tests)."""
     _not_target_logged.clear()
+    _per_rank_logged.clear()
 
 
 def refuse_online_updates(model) -> None:

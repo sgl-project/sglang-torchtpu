@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU tests: SGLANG_TPU_DSV41_SLOT_TABLE_CACHE reuses a DSV4.1 backend's prebuilt
-slot tables (host + upload) across spec steps while every value they are built
-from repeats, and skips torch.unique for distinct host slots. Everything runs
-through the public entries the spec worker uses (slot_metadata.prepare, then the
-backend's init_forward_metadata) and is compared with the env off: bitwise
-fields, the same in-forward aliasing, the same device-op stream minus uploads."""
+"""CPU tests: the slot-table cache reuses a DSV4.1 backend's prebuilt slot tables
+(host + upload) across spec steps while every value they are built from repeats,
+and skips torch.unique for distinct host slots. Everything runs through the
+public entries the spec worker uses (slot_metadata.prepare, then the backend's
+init_forward_metadata) and is compared with an uncached build (every step builds
+its tables, torch.unique always runs): bitwise fields, the same in-forward
+aliasing, the same device-op stream minus uploads."""
 
 import collections
 import contextlib
@@ -38,23 +39,28 @@ def _env(name, value):
     return patch.object(tpu_envs, name, SimpleNamespace(get=lambda v=value: v))
 
 
+def _uncached(cache, *, req_pool_indices, **build):
+    return ab.build_slot_tables(req_pool_indices=req_pool_indices, **build)
+
+
 def _c4_flags(cache: bool, **extra):
-    """The c4 recipe's flags on this path, plus the cache under test."""
+    """The c4 recipe's flags on this path; without ``cache`` every step builds
+    its tables (and torch.unique always runs)."""
     values = dict(
         SGLANG_TPU_SPEC_PREBUILD_SLOT_METADATA=True,
         SGLANG_TPU_SPEC_DEVICE_ROWS=True,
         SGLANG_TPU_DSV41_PACKED_METADATA=True,
-        SGLANG_TPU_DSV41_PACKED_ROW_UPLOAD=True,
-        SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE=True,
         SGLANG_TPU_DSV41_BOUNDED_SLOT_TABLES=True,
         SGLANG_TPU_DSV41_VERIFY_SWA_RING=True,
         SGLANG_TPU_DSV41_DEVICE_RING_TABLE=True,
-        SGLANG_TPU_DSV41_SLOT_TABLE_CACHE=cache,
     )
     values.update(extra)
     stack = contextlib.ExitStack()
     for k, v in values.items():
         stack.enter_context(_env(k, v))
+    if not cache:
+        stack.enter_context(patch.object(ab, "_cached_slot_tables", _uncached))
+        stack.enter_context(patch.object(ab, "_distinct_host_slots", lambda s: False))
     return stack
 
 
@@ -662,10 +668,9 @@ def test_distinct_fast_path_agrees_with_torch_unique(seed):
     n = rng.choice([0, 1, 2, 3, 4, 8, 64, 65, 100])
     values = [rng.randrange(0, max(2, n * rng.choice([1, 2, 8]))) for _ in range(n)]
     slots = torch.tensor(values, dtype=torch.int64)
-    with _env("SGLANG_TPU_DSV41_SLOT_TABLE_CACHE", False):
+    with patch.object(ab, "_distinct_host_slots", lambda s: False):
         off = ab._unique_rows(slots)
-    with _env("SGLANG_TPU_DSV41_SLOT_TABLE_CACHE", True):
-        on = ab._unique_rows(slots)
+    on = ab._unique_rows(slots)
     assert (off is None) == (on is None)
     if off is not None:
         assert all(torch.equal(a, b) for a, b in zip(off, on))
@@ -675,27 +680,6 @@ def test_distinct_fast_path_never_reads_a_device_vector():
     meta = torch.zeros(3, dtype=torch.int64, device="meta")
     assert not ab._distinct_host_slots(meta)
     assert ab._distinct_host_slots(torch.zeros(1, dtype=torch.int64, device="meta"))
-
-
-def test_off_path_builds_every_time_and_keeps_no_cache():
-    pool = Pool()
-    pool.grow(3, 300)
-    be = _backend(pool, draft=False)
-    with _c4_flags(False):
-        t1, _ = _step(be, pool, [300], [3])
-        t2, _ = _step(be, pool, [300], [3])
-    assert t1 is not t2
-    assert getattr(be, "_slot_table_cache", None) is None
-    assert sum(ab._SLOT_TABLE_CACHE_STATS.values()) == 0
-
-
-def test_engagement_line(caplog):
-    pool = Pool()
-    pool.grow(3, 300)
-    be = _backend(pool, draft=False)
-    with caplog.at_level("INFO"), _c4_flags(True):
-        _step(be, pool, [300], [3])
-    assert "site=slot_table_cache used=False hits=0 misses=1" in caplog.text
 
 
 def test_draft_and_target_backends_keep_separate_caches():

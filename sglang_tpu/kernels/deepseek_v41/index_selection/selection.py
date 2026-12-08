@@ -44,10 +44,37 @@ from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.sparse_logits import (
 )
 from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.tuned import (
     PACKED_FP8_MQA_CONFIG,
+    PACKED_FP8_PREFILL_QUERY_TILE,
     indexer_query_rows,
     paged_mqa_key_tile,
     topk_reconstruction_threshold,
 )
+
+
+@functools.cache
+def _log_prefill_query_tile(rows: int, chunk_rows: int, width: int) -> None:
+    # Engagement, once per traced shape.
+    import logging
+
+    logging.getLogger(__name__).info(
+        "[dsv41] site=idx_prefill_query_tile8 used=True rows=%d chunk_rows=%d width=%d",
+        rows,
+        chunk_rows,
+        width,
+    )
+
+
+def _prefill_query_tile() -> int:
+    """Dense-scorer query tile when the indexer scores in chunks (prefill-sized
+    steps). SGLANG_TPU_DSV41_IDX_PREFILL_QUERY_TILE8: 8
+    queries x 32 heads fill the MXU's 256 rows where the decode tile of 6 fills
+    192. The head-sum grouping follows the tile, so scores can differ in the
+    last BF16 bit. Read at trace time."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if tpu_envs.SGLANG_TPU_DSV41_IDX_PREFILL_QUERY_TILE8.get():
+        return PACKED_FP8_PREFILL_QUERY_TILE
+    return PACKED_FP8_MQA_CONFIG.query_tile
 
 
 def pipeline_score_topk_unrolled(
@@ -626,7 +653,9 @@ def _even_untiled_rows(tokens: int, limit: int) -> int | None:
     if not tpu_envs.SGLANG_TPU_DSV41_IDX_EVEN_ROWS.get():
         return None
     # Decode / verify programs only (extend programs keep today's split). An
-    # evened program keeps the decode tile of 6 (validated).
+    # evened program keeps the decode tile of 6 (validated), also when
+    # IDX_PREFILL_QUERY_TILE8 is on: that option then still applies to extend
+    # programs and to decode programs that cannot be evened.
     if tokens > tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS.get():
         _log_even_rows(tokens, limit, 0, None, "extend program")
         return None
@@ -774,10 +803,18 @@ def _select_fp8_indexer_jax(
         max(tokens, query_tile),
         max(query_tile, _INDEX_UNTILED_SCORE_ELEMENTS // capacity),
     )
+    evened = None
     if prefill_chunk_rows is None and rows < tokens:
         evened = _even_untiled_rows(tokens, rows)
         if evened is not None:
             rows = evened
+    # Steps scored in row chunks (prefill-sized; also the CPU-export serving
+    # path, which never sets prefill_chunk_rows) may take the prefill tile.
+    # An evened decode program keeps the decode tile.
+    if prefill_chunk_rows is not None or (rows < tokens and evened is None):
+        query_tile = _prefill_query_tile()
+        if query_tile != PACKED_FP8_MQA_CONFIG.query_tile:
+            _log_prefill_query_tile(int(tokens), int(rows), int(width))
     padded = (tokens + rows - 1) // rows * rows
     # Callers group each request's queries contiguously in ascending request
     # order; padding requests (-1) trail them. Clamping padding to the last
@@ -835,7 +872,7 @@ def _select_fp8_indexer_jax(
         and padded == tokens
     )
     chunk_rows = prefill_chunk_rows or indexer_query_rows(
-        tokens, query_tile, cpu_export=export_source
+        tokens, PACKED_FP8_MQA_CONFIG.query_tile, cpu_export=export_source
     )
     # Decode top-k scans only the blocks that can hold a winner. Publishing
     # layers rank the same SparseCore block maxima for their candidates.
@@ -1115,7 +1152,7 @@ def maxima_rows_allowed(tokens: int) -> bool:
     """SGLANG_TPU_DSV41_IDX_MAXIMA engages only for verify-sized programs: rows at
     most SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS (default 384 = 64 requests x 6).
     Extend programs (>= 512 rows) keep today's selection: there the scorer's
-    maxima store costs more than block top-k saves (c256 pair j-467e9414)."""
+    maxima store costs more than block top-k saves."""
     from sglang_tpu.envs import envs as tpu_envs
 
     if not tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA.get():
@@ -1175,7 +1212,7 @@ def select_fp8_indexer_jax(
     )
     capacity = (score_width + width - 1) // width * width
     chunk = max(
-        PACKED_FP8_MQA_CONFIG.query_tile,
+        _prefill_query_tile(),
         _INDEX_UNTILED_SCORE_ELEMENTS // max(capacity, 1),
     )
     if (
@@ -1240,28 +1277,13 @@ def prepare_fp8_candidates(
 
 
 def _branch_free_consumers(rows: int) -> bool:
-    """SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE_CONSUMERS, read at trace time, for
-    decode / verify programs only (at most IDX_MAXIMA_MAX_ROWS rows): a short
-    extend batch would otherwise pay a whole discarded scoring pass."""
+    """Whether consumer layers' prepared-candidate select runs with no
+    conditional (read at trace time): decode / verify programs only (at most
+    IDX_MAXIMA_MAX_ROWS rows), since a short extend batch would otherwise pay a
+    whole discarded scoring pass."""
     from sglang_tpu.envs import envs as tpu_envs
 
-    if not tpu_envs.SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE_CONSUMERS.get():
-        return False
-    used = 0 < rows <= tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS.get()
-    _log_branch_free_consumers(used, rows)
-    return used
-
-
-@functools.cache
-def _log_branch_free_consumers(used: bool, rows: int) -> None:
-    import logging
-
-    logging.getLogger(__name__).info(
-        "[indexer] site=dsv41_indexer_branch_free_consumers used=%s rows=%d%s",
-        used,
-        rows,
-        "" if used else " reason=extend program (rows above IDX_MAXIMA_MAX_ROWS)",
-    )
+    return 0 < rows <= tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS.get()
 
 
 def select_fp8_prepared(

@@ -36,7 +36,7 @@ def encode_csa2_kv(latent: jax.Array) -> tuple[jax.Array, jax.Array]:
     return jax.lax.bitcast_convert_type(words, jnp.int32), scales
 
 
-@functools.partial(jax.jit, static_argnames=("deep", "exact_rows"))
+@functools.partial(jax.jit, static_argnames=("deep", "exact_rows", "live_rows"))
 def gather_csa2_kv_sc(
     words: jax.Array | tuple[jax.Array, jax.Array],
     scales: jax.Array | tuple[jax.Array, jax.Array],
@@ -44,6 +44,7 @@ def gather_csa2_kv_sc(
     *,
     deep: bool = False,
     exact_rows: bool = False,
+    live_rows: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """SparseCore producer; invalid rows are zeroed once before any reuse.
 
@@ -53,6 +54,9 @@ def gather_csa2_kv_sc(
     512-id query row per vector subcore, padded to a whole wave of subcores;
     subcores past the last real row skip their gathers and writes, and the
     outputs are exactly ``records.size`` rows. The real rows are unchanged.
+    ``live_rows`` (deep only; csa2_pipeline's deep gather sets it): a query
+    row whose ids are all negative skips its gathers and writes zeroed staging
+    rows instead of gathered zero rows; the output bits are the same.
     """
     banks = words if isinstance(words, tuple) else (words,)
     scale_banks = scales if isinstance(scales, tuple) else (scales,)
@@ -69,6 +73,8 @@ def gather_csa2_kv_sc(
             raise ValueError("CSA2 scale banks must be nonempty FP32 [records]")
     if records.ndim != 2 or records.shape[1] != 512 or records.dtype != jnp.int32:
         raise ValueError("CSA2 selection IDs must be INT32 [T,512]")
+    if live_rows and not deep:
+        raise ValueError("live_rows requires the deep CSA2 gather")
     if not records.size:
         return jnp.zeros((*records.shape, 128), jnp.int32), jnp.zeros(
             records.shape, jnp.float32
@@ -76,9 +82,23 @@ def gather_csa2_kv_sc(
     if exact_rows and records.size % 16384:
         # 16,384 ids = a v7x subcore wave; an unpadded T runs the served program.
         _log_exact_rows(int(records.shape[0]))
+    if live_rows:
+        _log_live_rows(int(records.shape[0]))
     if deep:
-        return _gather_sc_banked_deep(banks, scale_banks, records, exact_rows)
+        return _gather_sc_banked_deep(
+            banks, scale_banks, records, exact_rows, live_rows
+        )
     return _gather_sc_banked(banks, scale_banks, records, exact_rows)
+
+
+@functools.cache
+def _log_live_rows(rows: int) -> None:
+    # Engagement, once per traced row count.
+    import logging
+
+    logging.getLogger(__name__).info(
+        "[csa2] SC gather live rows engaged: %d query rows", rows
+    )
 
 
 @functools.cache
@@ -242,7 +262,7 @@ def _gather_sc_banked(words, scales, records, exact_rows=False):
     )
 
 
-def _gather_sc_banked_deep(words, scales, records, exact_rows=False):
+def _gather_sc_banked_deep(words, scales, records, exact_rows=False, live_rows=False):
     """``_gather_sc_banked`` with three slots and DMA-zeroed invalid rows.
 
     The gather for step i + 2 is issued while step i's rows are written, so
@@ -304,10 +324,56 @@ def _gather_sc_banked_deep(words, scales, records, exact_rows=False):
         def outer(ids):
             unit = pl.program_id(0) * cores + core
             base = unit * subchunks * lanes
+            run = functools.partial(live_body if live_rows else body, ids, base)
             if exact_rows:
-                pl.when(unit < units)(functools.partial(body, ids, base))
+                pl.when(unit < units)(run)
             else:
-                body(ids, base)
+                run()
+
+        def live_body(ids, base):
+            # A dead row (every id negative) would gather one zero row per id;
+            # it writes zeroed staging rows instead. The row maximum is an
+            # elementwise max then lane extraction: this kernel keeps the SC
+            # layout passes, which reject tpu.all_reduce.
+            def lane_max(i, acc):
+                return jnp.maximum(acc, ids[pl.ds(i * lanes, lanes)])
+
+            acc = jax.lax.fori_loop(
+                0, subchunks, lane_max, jnp.full((lanes,), -1, jnp.int32)
+            )
+            top = acc[0]
+            for lane in range(1, lanes):
+                top = jnp.maximum(top, acc[lane])
+            live = top >= 0
+            pl.when(live)(functools.partial(body, ids, base))
+
+            @pl.when(jnp.logical_not(live))
+            def _():
+                # Zeros through the body's own VMEM -> HBM writes, all issued
+                # before any wait (a contiguous HBM -> HBM copy from the zero
+                # source is slower than gathering on v7x).
+                # A later live unit's gathers rewrite every staged row.
+                word_buf[0] = jnp.zeros(word_buf.shape[1:], word_buf.dtype)
+                scale_buf[0] = jnp.zeros(scale_buf.shape[1:], scale_buf.dtype)
+
+                def zeros(step, wait):
+                    # body()'s write(step), sourcing every step from zeroed slot 0.
+                    slot = step % slots
+                    for stream in range(streams):
+                        offset = base + (step * streams + stream) * lanes
+                        for src, dst in ((word_buf, word_out), (scale_buf, scale_out)):
+                            copy = pltpu.make_async_copy(
+                                src.at[0, stream],
+                                dst.at[pl.ds(offset, lanes)],
+                                write_sem.at[slot, stream],
+                            )
+                            if wait:
+                                copy.wait()
+                            else:
+                                copy.start()
+
+                jax.lax.fori_loop(0, steps, lambda i, _: zeros(i, False), None)
+                jax.lax.fori_loop(0, steps, lambda i, _: zeros(i, True), None)
 
         def body(ids, base):
 

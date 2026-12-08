@@ -9,20 +9,50 @@ import torch
 # different query values. Admit only the independently compared verify/prefill
 # buckets; small decode shapes also see little benefit.
 _VALIDATED_TOKENS = frozenset({24, 96, 192, 288, 384, 1024, 2048})
-# c4 verify buckets, admitted with SGLANG_TPU_DSV41_QB_ROPE_SMALL_ROWS (compared
+# Small verify buckets, admitted with SGLANG_TPU_DSV41_QB_ROPE_SMALL_ROWS (compared
 # bitwise with the unfused XLA path in test_dsv41_qb_rope, not with the
 # SGLANG_TPU_ENABLE_FP8_LINEAR_SMALL_M_KERNEL path).
 _SMALL_ROW_TOKENS = frozenset({6, 12})
+# Large per-rank decode buckets, admitted with SGLANG_TPU_DSV41_QB_ROPE_MID_ROWS_EXACT
+# (bitwise equal to the unfused path, test_dsv41_qb_rope).
+_MID_EXACT_TOKENS = frozenset({144, 240})
+# The 48-row decode bucket, admitted with SGLANG_TPU_DSV41_QB_ROPE_MID_ROWS_48:
+# rounding-level different from the unfused path (see above).
+_MID_48_TOKENS = frozenset({48})
+_MID_ROW_TOKENS = _MID_EXACT_TOKENS | _MID_48_TOKENS
+# DSpark draft forwards (one / two requests x the 5-token block per rank), admitted
+# for draft layers only with SGLANG_TPU_DSV41_DRAFT_QB_ROPE (bitwise with the
+# unfused path, test_dsv41_qb_rope).
+_DRAFT_ROW_TOKENS = frozenset({5, 10})
 
 
-def _admits_tokens(tokens: int) -> bool:
+def is_draft_attention(layer) -> bool:
+    return type(layer).__name__ == "DSparkAttention"
+
+
+def _has_pair_ids(layer) -> bool:
+    """Whether qb_rope_pair.prepare_model gave this layer its chip-pair ids."""
+    from sglang_tpu.models.deepseek_v41.qb_rope_pair import IDS_ATTR
+
+    return getattr(layer, IDS_ATTR, None) is not None
+
+
+def _admits_tokens(tokens: int, draft: bool = False, paired: bool = False) -> bool:
     if tokens in _VALIDATED_TOKENS:
         return True
     from sglang_tpu.envs import envs as tpu_envs
 
+    if draft and tokens in _DRAFT_ROW_TOKENS:
+        # Only where the chip pair engages: the per-rank fused op alone is slower
+        # than the draft's unfused wq_b + RoPE.
+        return tpu_envs.SGLANG_TPU_DSV41_DRAFT_QB_ROPE.get() and paired
+
+    if tokens in _SMALL_ROW_TOKENS:
+        return tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_SMALL_ROWS.get()
+    if tokens in _MID_EXACT_TOKENS:
+        return tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_MID_ROWS_EXACT.get()
     return (
-        tokens in _SMALL_ROW_TOKENS
-        and tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_SMALL_ROWS.get()
+        tokens in _MID_48_TOKENS and tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_MID_ROWS_48.get()
     )
 
 
@@ -80,6 +110,10 @@ def supports_qb_rope(layer, x, positions, table) -> bool:
     ):
         return False
     method = linear.quant_method
+    heads = layer.n_local_heads
+    if heads != 64:
+        return False
+    width = heads * 512
     if (
         linear.bias is not None
         or linear.gather_output
@@ -98,15 +132,16 @@ def supports_qb_rope(layer, x, positions, table) -> bool:
     ok = (
         weight.device == scale.device == positions.device == table.device == x.device
         and x.ndim == 2
-        and _admits_tokens(x.shape[0])
+        and _admits_tokens(
+            x.shape[0], draft=is_draft_attention(layer), paired=_has_pair_ids(layer)
+        )
         and x.shape[1] == 1280
         and x.dtype == torch.bfloat16
-        and layer.n_local_heads == 64
         and layer.head_dim == 512
-        and weight.shape == (1280, 32768)
+        and weight.shape == (1280, width)
         and weight.dtype == torch.float8_e4m3fn
         and weight.is_contiguous()
-        and scale.shape in ((32768,), (32768, 1))
+        and scale.shape in ((width,), (width, 1))
         and scale.dtype == torch.float32
         and positions.shape == (x.shape[0],)
         and positions.dtype in (torch.int32, torch.int64)
@@ -117,6 +152,10 @@ def supports_qb_rope(layer, x, positions, table) -> bool:
     )
     if x.ndim == 2 and x.shape[0] in _SMALL_ROW_TOKENS:
         _log_small_rows(int(x.shape[0]), bool(ok))
+    if x.ndim == 2 and x.shape[0] in _MID_ROW_TOKENS:
+        _log_mid_rows(int(x.shape[0]), bool(ok))
+    if x.ndim == 2 and x.shape[0] in _DRAFT_ROW_TOKENS and is_draft_attention(layer):
+        _log_draft_rows(int(x.shape[0]), bool(ok))
     return ok
 
 
@@ -132,4 +171,34 @@ def _log_small_rows(tokens: int, used: bool) -> None:
 
         logging.getLogger(__name__).info(
             "[dsv41] site=qb_rope_small_rows tokens=%d used=%s", *key
+        )
+
+
+_LOGGED_MID_ROWS: set = set()
+
+
+def _log_mid_rows(tokens: int, used: bool) -> None:
+    # Once per traced bucket: whether a 48/144/240-row bucket took the fused path.
+    key = (tokens, used)
+    if key not in _LOGGED_MID_ROWS:
+        _LOGGED_MID_ROWS.add(key)
+        import logging
+
+        logging.getLogger(__name__).info(
+            "[dsv41] site=qb_rope_mid_rows tokens=%d used=%s", *key
+        )
+
+
+_LOGGED_DRAFT_ROWS: set = set()
+
+
+def _log_draft_rows(tokens: int, used: bool) -> None:
+    # Once per traced bucket: whether a 5/10-row draft forward took the fused path.
+    key = (tokens, used)
+    if key not in _LOGGED_DRAFT_ROWS:
+        _LOGGED_DRAFT_ROWS.add(key)
+        import logging
+
+        logging.getLogger(__name__).info(
+            "[dsv41] site=qb_rope_draft_rows tokens=%d used=%s", *key
         )

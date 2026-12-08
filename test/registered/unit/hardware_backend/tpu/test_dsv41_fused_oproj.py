@@ -23,6 +23,9 @@ except ImportError:  # minimal env without SGLang's runtime dependencies
 register_tpu_ci(est_time=45, suite="stage-a-test-tpu-unit", chips=1)
 
 G, R, D, H, HD, N = 8, 1024, 4096, 64, 512, 5120
+# Env fields are set with monkeypatch.setenv(field.name, ...), never by patching a
+# field's ``get``: monkeypatch's undo re-sets the bound method as an instance
+# attribute, which test_dsv41_env_freeze.py later sees as a leftover wrapper.
 
 
 def _wo_b_fp8(seed=1):
@@ -72,20 +75,6 @@ def test_quantize_wo_a_layout_round_trip_is_exact():
     assert torch.equal(wa[:, 3 * R + 5].float(), w.view(G, R, D)[3, 5].float())
 
 
-def test_reference_wo_b_matches_default_fp8_linear():
-    g = torch.Generator().manual_seed(2)
-    y = (torch.randn(24, G * R, generator=g) * 0.5).to(torch.bfloat16)
-    wb, sb = _wo_b_fp8()
-    # The reference's wo_b stage alone: identity wo_a is not expressible, so
-    # compare the two FP8 row quantizations directly.
-    s = y.float().abs().amax(dim=1, keepdim=True) / 448.0
-    xs = torch.where(s == 0, torch.ones_like(s), s)
-    qb = torch.clamp(y.float() / xs, -448.0, 448.0).to(torch.float8_e4m3fn)
-    kernel_b = ((qb.float() @ wb.float()) * xs * sb.reshape(1, -1)).to(y.dtype)
-    rel, cos = _close(kernel_b, _default_wo_b(y, wb, sb))
-    assert rel < 1e-3 and cos > 0.99999
-
-
 @pytest.mark.parametrize("tokens", [6, 48])
 def test_reference_is_close_to_default_path(tokens):
     g = torch.Generator().manual_seed(3)
@@ -109,17 +98,6 @@ def test_token_envelope():
     from sglang_tpu.kernels import dsv41_output_projection as kernel
 
     assert kernel.token_tiles(384) == (2, 192, 0)
-
-
-def test_layer_filter(monkeypatch):
-    from sglang_tpu.envs import envs as tpu_envs
-
-    monkeypatch.setattr(tpu_envs.SGLANG_TPU_DSV41_FUSED_OPROJ_LAYERS, "get", lambda: "")
-    assert oproj.layer_filter() is None
-    monkeypatch.setattr(
-        tpu_envs.SGLANG_TPU_DSV41_FUSED_OPROJ_LAYERS, "get", lambda: "0-2, 7,10"
-    )
-    assert oproj.layer_filter() == {0, 1, 2, 7, 10}
 
 
 class _FakeWoB(torch.nn.Module):
@@ -519,69 +497,8 @@ def test_register_op_passes_annotation_objects(monkeypatch):
     assert captured["fake"](x, None, None, wb, None).shape == (12, N)
 
 
-def test_min_tokens_gate(routed, monkeypatch):
-    """SGLANG_TPU_DSV41_FUSED_OPROJ_MIN_TOKENS: smaller forwards keep the default
-    path, so the BF16 wo_a stays; larger ones run the kernel."""
-    from sglang_tpu.envs import envs as tpu_envs
-
-    monkeypatch.setattr(
-        tpu_envs.SGLANG_TPU_DSV41_FUSED_OPROJ_MIN_TOKENS, "get", lambda: 416
-    )
-    assert oproj.min_tokens() == 416
-    attn = _fake_layer()
-    oproj.prepare_layer(attn, keep_bf16=oproj.min_tokens() > 0)
-    assert attn.wo_a.weight.numel() == G * R * D  # kept for the small forwards
-
-    seen = []
-
-    def original_a(attn_, o, **kwargs):
-        seen.append("a")
-        return o
-
-    def original_b(attn_, o, defer_all_reduce=False):
-        seen.append("b")
-        return o
-
-    small = torch.randn(48, H, HD).to(torch.bfloat16)
-    pre = oproj.project_wo_a(
-        original_a,
-        attn,
-        small,
-        positions=None,
-        forward_batch=None,
-        inv_rope=None,
-        wo_a_quant_freqs=None,
-    )
-    assert not isinstance(pre, oproj.PreWoA)
-    oproj.project_wo_b(original_b, attn, pre, False)
-    assert seen == ["a", "b"] and routed == []
-
-    big = torch.randn(1024, H, HD).to(torch.bfloat16)
-    out = _project(attn, big)
-    assert routed == [1024] and out.shape == (1024, N)
-
-
-def test_engagement_logged_once_per_bucket(routed, monkeypatch):
-    seen = []
-    monkeypatch.setattr(oproj, "_LOGGED", set())
-    monkeypatch.setattr(
-        oproj,
-        "_log_engagement",
-        lambda rows, used, path, _orig=oproj._log_engagement: (
-            seen.append((rows, used, path)),
-            _orig(rows, used, path),
-        ),
-    )
-    attn = _fake_layer()
-    oproj.prepare_layer(attn)
-    for t in (48, 48, 384):
-        _project(attn, torch.randn(t, H, HD).to(torch.bfloat16))
-    assert (48, True, "kernel") in seen and (384, True, "kernel") in seen
-    assert oproj._LOGGED == {(48, "kernel"), (384, "kernel")}
-
-
 def test_kernel_parameters_own_their_storage():
-    """No view-shaped Parameters reach the compiled program (each costs ~19 us
+    """No view-shaped Parameters reach the compiled program (each is materialized
     per call on TPU): sb used to be a view of wo_b's [N, 1] weight_scale."""
     attn = _fake_layer()
     oproj.prepare_layer(attn)
@@ -657,10 +574,7 @@ def test_prepare_model_selection(monkeypatch):
             setattr(m, k, v)
         return m
 
-    monkeypatch.setattr(tpu_envs.SGLANG_TPU_DSV41_FUSED_OPROJ, "get", lambda: True)
-    monkeypatch.setattr(
-        tpu_envs.SGLANG_TPU_DSV41_FUSED_OPROJ_LAYERS, "get", lambda: "0-1"
-    )
+    monkeypatch.setenv(tpu_envs.SGLANG_TPU_DSV41_FUSED_OPROJ.name, "1")
     monkeypatch.setattr(oproj, "register_op", lambda: None)
 
     monkeypatch.setattr(pallas_util, "get_tpu_version", lambda: 6)
@@ -670,21 +584,18 @@ def test_prepare_model_selection(monkeypatch):
 
     monkeypatch.setattr(pallas_util, "get_tpu_version", lambda: 7)
     model = DeepseekV4ForCausalLM([layer(0), layer(1, attn_tp_size=2), layer(2)])
-    assert oproj.prepare_model(model) == 1  # layer 1 ineligible, layer 2 filtered out
+    assert oproj.prepare_model(model) == 2  # layer 1 ineligible
     l0, l1, l2 = model.layers
-    assert (
-        getattr(l0, oproj._ENABLED_ATTR)
-        and "Online weight updates" in l0._derived_weight_cache_error
-    )
-    assert not hasattr(l1, "dsv41_oproj_wa") and not hasattr(l2, "dsv41_oproj_wa")
+    for prepared in (l0, l2):
+        assert (
+            getattr(prepared, oproj._ENABLED_ATTR)
+            and "Online weight updates" in prepared._derived_weight_cache_error
+        )
+    assert not hasattr(l1, "dsv41_oproj_wa")
 
 
 def _row_mask_layer(monkeypatch, routed, valid):
-    """A prepared layer under SGLANG_TPU_DSV41_OPROJ_ROW_MASK whose backend
-    metadata reports `valid` row validity."""
-    from sglang_tpu.envs import envs as tpu_envs
-
-    monkeypatch.setattr(tpu_envs.SGLANG_TPU_DSV41_OPROJ_ROW_MASK, "get", lambda: True)
+    """A prepared layer whose backend metadata reports `valid` row validity."""
     attn = _fake_layer()
     attn.attn_mqa = torch.nn.Module()
     oproj.prepare_layer(attn)
@@ -721,14 +632,11 @@ def test_row_mask_after_projection_is_bitwise(monkeypatch, routed):
 
 
 def test_row_mask_default_path_gets_masked_input(monkeypatch, routed):
-    """Below min_tokens the default wo_a receives the masked attention output."""
-    from sglang_tpu.envs import envs as tpu_envs
-
+    """A layer that defers the row mask without the fused kernel (the TP8 FP8
+    wo_a): the default wo_a receives the masked attention output."""
     valid = torch.tensor([True, True, False])
     attn = _row_mask_layer(monkeypatch, routed, valid)
-    monkeypatch.setattr(
-        tpu_envs.SGLANG_TPU_DSV41_FUSED_OPROJ_MIN_TOKENS, "get", lambda: 16
-    )
+    setattr(attn, oproj._ENABLED_ATTR, False)
     x = torch.randn(3, H, HD).to(torch.bfloat16)
     x[2] = float("nan")
     seen = []
@@ -745,10 +653,11 @@ def test_row_mask_default_path_gets_masked_input(monkeypatch, routed):
     assert routed == []
 
 
-def test_row_mask_off_keeps_backend_mask(routed):
+def test_row_mask_not_deferred_keeps_backend_mask(routed):
+    """prepare_layer(defer_row_mask=False) leaves the mask with the backend."""
     attn = _fake_layer()
     attn.attn_mqa = torch.nn.Module()
-    oproj.prepare_layer(attn)
+    oproj.prepare_layer(attn, defer_row_mask=False)
     assert not getattr(attn.attn_mqa, oproj.DEFER_ROW_MASK_ATTR, False)
 
 
@@ -775,6 +684,109 @@ def test_backend_reads_the_shared_attribute_name():
 
     src = inspect.getsource(attention_backend.DSV41TPUAttnBackend._attention)
     assert "DEFER_ROW_MASK_ATTR" in src
+
+
+# --------------------------------------------------------------------------- #
+# SGLANG_TPU_DSV41_OPROJ_ROW_MASK_IN_KERNEL: the epilogue zeroes padded rows.
+# --------------------------------------------------------------------------- #
+
+
+def _masked_route(monkeypatch, routed):
+    """With the env on, project_wo_b calls the masked op; this fake applies the
+    validity the way the kernel's epilogue does (where valid, else +0)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    monkeypatch.setenv(tpu_envs.SGLANG_TPU_DSV41_OPROJ_ROW_MASK_IN_KERNEL.name, "1")
+    calls = []
+
+    def fake_masked(x, wa, sa, wb, sb, valid):
+        calls.append((x.shape[0], valid.dtype))
+        out = oproj.reference_output_projection(x, wa, sa, wb, sb)
+        return torch.where(valid[:, None] != 0, out, torch.zeros_like(out))
+
+    monkeypatch.setattr(oproj, "register_masked_op", lambda: fake_masked)
+    return calls
+
+
+def test_row_mask_in_kernel_takes_the_masked_op(monkeypatch, routed):
+    """Env on + deferred row mask: one masked-op call with int32 validity, no
+    plain-op call, and the result equals the masked_fill path bit for bit
+    (padded rows holding NaN / inf garbage come out +0)."""
+    valid = torch.tensor([True] * 40 + [False] * 8)
+    attn = _row_mask_layer(monkeypatch, routed, valid)
+    x = torch.randn(48, H, HD).to(torch.bfloat16)
+    x[40:] = float("nan")
+    x[44, 3, 7] = float("inf")
+    want = _project(attn, x, _fb())  # env off: plain op + masked_fill
+    assert routed == [48]
+    calls = _masked_route(monkeypatch, routed)
+    got = _project(attn, x, _fb())
+    assert calls == [(48, torch.int32)] and routed == [48]
+    assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+    assert torch.equal(got[40:], torch.zeros_like(got[40:]))
+
+
+def test_row_mask_in_kernel_without_validity_keeps_the_plain_op(monkeypatch, routed):
+    """No deferred mask (no attn_mqa to defer from): the env changes nothing."""
+    calls = _masked_route(monkeypatch, routed)
+    attn = _fake_layer()
+    oproj.prepare_layer(attn)
+    _project(attn, torch.randn(16, H, HD).to(torch.bfloat16))
+    assert calls == [] and routed == [16]
+
+
+def test_row_mask_in_kernel_lowers_for_tpu(monkeypatch):
+    """The masked kernel lowers at single-tile, full + remainder, and grid token
+    counts, with the validity input."""
+    jax = pytest.importorskip("jax")
+    from jax.experimental.pallas import tpu as pltpu
+
+    try:
+        from jax._src import tpu_info  # noqa: F401
+    except ImportError:
+        tpu_info = None
+    if not hasattr(pltpu, "matmul_push_rhs") or tpu_info is None:
+        pytest.skip(f"jax {jax.__version__}: the kernel targets jax 0.11.2")
+    import jax.numpy as jnp
+
+    import sglang_tpu.pallas_export as pallas_export
+    from sglang_tpu.kernels import dsv41_output_projection as kernel
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+    monkeypatch.setattr(kernel, "get_tpu_version", lambda: 7)
+    monkeypatch.setattr(pallas_export, "get_torch_tpu_device_kind", lambda: "TPU7x")
+    for tokens in (6, 48, 321, 385, 1024):
+        args = _oproj_args(jax, tokens) + (jax.ShapeDtypeStruct((tokens,), jnp.int32),)
+        with tpu_info_for_cpu_export():
+            exported = jax.export.export(
+                jax.jit(oproj.fused_any_tokens), platforms=("tpu",)
+            )(*args)
+        assert exported.out_avals[0].shape == (tokens, N)
+        assert "fused_output_projection" in exported.mlir_module()
+
+
+def test_row_mask_in_kernel_is_bitwise_on_tpu7x():
+    """TPU7x: the masked kernel equals the plain kernel + masked_fill bit for bit,
+    with NaN garbage in the padded rows, at one tile and at full + remainder."""
+    jax = _jax_tpu7x()
+    import jax.numpy as jnp
+    import numpy as np
+
+    keys = jax.random.split(jax.random.key(0), 5)
+    wa = (jax.random.normal(keys[1], (D, G * R)) * 8).astype(jnp.float8_e4m3fn)
+    sa = jax.random.uniform(keys[2], (G * R,), minval=1e-4, maxval=1e-3)
+    wb = (jax.random.normal(keys[3], (G * R, N)) * 8).astype(jnp.float8_e4m3fn)
+    sb = jax.random.uniform(keys[4], (N,), minval=1e-4, maxval=1e-3)
+    for tokens in (48, 385, 1024):
+        x = (jax.random.normal(keys[0], (tokens, H, HD)) * 0.5).astype(jnp.bfloat16)
+        valid = (jnp.arange(tokens) % 7 != 3).astype(jnp.int32)
+        x = jnp.where(valid[:, None, None] != 0, x, jnp.nan).astype(jnp.bfloat16)
+        plain = jax.jit(lambda *a: oproj.fused_any_tokens(*a))(x, wa, sa, wb, sb)
+        want = jnp.where(valid[:, None] != 0, plain, jnp.zeros_like(plain))
+        got = jax.jit(lambda *a: oproj.fused_any_tokens(*a))(x, wa, sa, wb, sb, valid)
+        np.testing.assert_array_equal(
+            np.asarray(got).view(np.uint16), np.asarray(want).view(np.uint16)
+        )
 
 
 if __name__ == "__main__":

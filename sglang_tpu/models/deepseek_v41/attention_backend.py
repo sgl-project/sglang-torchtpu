@@ -40,7 +40,16 @@ import contextlib
 import functools
 import logging
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Dict, NamedTuple, Optional, Sequence, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 import msgspec
 import torch
@@ -53,6 +62,7 @@ from sglang_tpu.compilation import host_input_mirror, slot_metadata
 from sglang_tpu.compilation.compiled_forward_shim import _REAL_B_KEY
 from sglang_tpu.experimental.speculative.idle_step import in_idle_step
 from sglang_tpu.fused_eager import fused_eager_ops, submit
+from sglang_tpu.models.deepseek_v41.attention_tp import check_local_heads
 from sglang_tpu.models.deepseek_v41.decoder_replay import (
     DecoderTail,
     TailView,
@@ -85,6 +95,7 @@ from sglang_tpu.models.deepseek_v41.request_window import (
     WindowPlan,
     decode_window_pages,
     extend_window_pages,
+    page_moves_enabled,
 )
 
 if TYPE_CHECKING:
@@ -193,6 +204,15 @@ class DSV41TPUForwardMetadata:
     # lookup (engram_host), carried here as graph inputs because the tracer
     # rebuilds ForwardBatch from its dataclass fields only. None otherwise.
     engram: Optional[tuple] = None
+    # SGLANG_TPU_DSV41_STEP_START_IN_DRAFT (draft_step_start.StepStartCarry): the
+    # busy step-start op's inputs, expanded inside the draft program's trace into
+    # this metadata's row fields (left None by the host build). A graph input only
+    # with the flag (_METADATA_INPUT_FIELDS); None otherwise.
+    step_start: Optional[Any] = None
+    # SGLANG_TPU_DSV41_STEP_START_IN_DRAFT (draft_step_start.RowsInTrace): the verify
+    # forward's row op inputs, expanded inside its own program (bind_forward_metadata)
+    # into the row fields; a graph input only with the flag.
+    rows_in_trace: Optional[Any] = None
     # Request-window row moves of an extend forward (history in, window out), or
     # the same moves as whole pages under SGLANG_TPU_DSV41_SWA_PAGE_MOVES.
     swa_window_plan: Optional[Union[WindowPlan, WindowPageMoves]] = None
@@ -225,8 +245,8 @@ class DSV41TPUForwardMetadata:
     # (ratio, index source layer) -> indexer_ops.prepare_candidates result,
     # gathered once and read by every candidate consumer of that source.
     prepared_candidates: Dict[tuple, tuple] = field(default_factory=dict)
-    # SGLANG_TPU_DSV41_CSA2_SHARED_ROPE_ROWS: the attention ops' [T, 2, 128]
-    # inverse-RoPE rotation per RoPE table, built once per forward.
+    # The attention ops' [T, 2, 128] inverse-RoPE rotation per RoPE table,
+    # built once per forward.
     inverse_rope: Dict[int, torch.Tensor] = field(default_factory=dict)
     # Gather group's first layer -> its gathered main KV (csa2_ops.attention with
     # keep_gathered), read by the group's later layers and dropped at its last.
@@ -259,6 +279,19 @@ _METADATA_INPUT_FIELDS = (
     "tail_gather",
     "tail_inverse",
 )
+
+
+def _step_start_in_draft_env() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_DSV41_STEP_START_IN_DRAFT.get())
+
+
+# The carry is a graph input only with the flag, read once at import: flag off,
+# the metadata pytree (and every program's inputs) is exactly as before.
+STEP_START_FIELDS_ON = _step_start_in_draft_env()
+if STEP_START_FIELDS_ON:
+    _METADATA_INPUT_FIELDS = _METADATA_INPUT_FIELDS + ("step_start", "rows_in_trace")
 
 
 def _fused_ep_enabled() -> bool:
@@ -359,8 +392,6 @@ def _host_extend_positions(
 
 
 def _extend_positions(forward_batch: ForwardBatch, num_tokens: int) -> torch.Tensor:
-    from sglang_tpu.envs import envs as tpu_envs
-
     # The compile policy's host mirror is the exact uploaded tensor: prefer it.
     # Positions derived from the extend length lists serve only batches it did
     # not mirror, as those lists can be stale where the mirror is not.
@@ -369,13 +400,6 @@ def _extend_positions(forward_batch: ForwardBatch, num_tokens: int) -> torch.Ten
     positions = _host_extend_positions(forward_batch, num_tokens)
     if positions is None:
         return _as_cpu_int64(forward_batch.positions, num_tokens)
-    if tpu_envs.SGLANG_TPU_DSV41_CHECK_HOST_POSITIONS.get():
-        read = _as_cpu_int64(forward_batch.positions, num_tokens)
-        if not torch.equal(read, positions):
-            raise AssertionError(
-                "DSV4.1 host extend positions differ from the device: "
-                f"host={positions.tolist()} device={read.tolist()}"
-            )
     return positions
 
 
@@ -397,29 +421,11 @@ def _host_or_read(forward_batch: ForwardBatch, name: str, length: int) -> torch.
     (``host_input_mirror``); that copy replaces the blocking device read. Fields it
     did not upload, or that changed since, are read from the device as before.
     """
-    from sglang_tpu.envs import envs as tpu_envs
-
     device_value = getattr(forward_batch, name)
     host_value = host_input_mirror.host_copy(forward_batch, name)
     if host_value is None:
         return _as_cpu_int64(device_value, length)
-    host_value = _as_cpu_int64(host_value, length)
-    if tpu_envs.SGLANG_TPU_DSV41_CHECK_HOST_METADATA.get():
-        read = _as_cpu_int64(device_value, length)
-        if not torch.equal(read, host_value):
-            raise AssertionError(
-                f"DSV4.1 host {name} differs from the device value: "
-                f"host={host_value.tolist()} device={read.tolist()}"
-            )
-        _HOST_CHECKS[name] = _HOST_CHECKS.get(name, 0) + 1
-        total = sum(_HOST_CHECKS.values())
-        if total == 1 or total % 1000 == 0:
-            logger.info("DSV4.1 host metadata matched the device: %s", _HOST_CHECKS)
-    return host_value
-
-
-# Host copies compared with the device under SGLANG_TPU_DSV41_CHECK_HOST_METADATA.
-_HOST_CHECKS: Dict[str, int] = {}
+    return _as_cpu_int64(host_value, length)
 
 
 def _request_token_counts(
@@ -458,7 +464,7 @@ def _unique_rows(req_pool_indices: torch.Tensor):
     """(unique slots, inverse) when padding repeats a slot (an extend's batch cap
     pads with slot 0), so row-wise tables are built once per distinct slot and
     expanded: exact, as each row depends on its slot only. None if all distinct."""
-    if _slot_table_cache() and _distinct_host_slots(req_pool_indices):
+    if _distinct_host_slots(req_pool_indices):
         _SLOT_TABLE_CACHE_STATS["unique_skipped"] += 1
         return None
     unique, inverse = torch.unique(req_pool_indices, return_inverse=True)
@@ -654,12 +660,6 @@ def _forward_kv_len_bound(
     return int(bound.max())
 
 
-def _packed_row_upload() -> bool:
-    from sglang_tpu.envs import envs as tpu_envs
-
-    return tpu_envs.SGLANG_TPU_DSV41_PACKED_ROW_UPLOAD.get()
-
-
 class SlotTables(msgspec.Struct, frozen=True):
     """Metadata of a forward that depends on its request slots, not its rows.
 
@@ -732,17 +732,6 @@ def _slot_table_columns(
     return columns, gathered, bound_tokens
 
 
-def _bounded_reference_tables(tables: SlotTables, **kwargs) -> Optional[SlotTables]:
-    """Host tables gathered to the same bound as ``tables`` (None if unbounded)."""
-    if tables.bound_tokens is None:
-        return None
-    return build_slot_tables(
-        req_pool_indices=tables.req_pool_indices,
-        kv_len_bound=tables.bound_tokens - FULL_PAGE_TOKENS,
-        **kwargs,
-    )
-
-
 def _full_page_columns(max_context_len: int) -> int:
     return max(1, -(-int(max_context_len) // FULL_PAGE_TOKENS))
 
@@ -813,13 +802,6 @@ def _matching_slot_tables(
     )
     bound = slot_tables.bound_tokens
     if ok and bound is not None and (kv_len_bound is None or kv_len_bound > bound):
-        from sglang_tpu.envs import envs as tpu_envs
-
-        if tpu_envs.SGLANG_TPU_DSV41_BOUNDED_SLOT_TABLES_CHECK.get():
-            raise AssertionError(
-                f"slot tables gathered for {bound} positions, the forward needs "
-                f"{kv_len_bound}"
-            )
         _SLOT_TABLE_USE["short"] += 1
         ok = False
     _SLOT_TABLE_USE["hit" if ok else "miss"] += 1
@@ -831,18 +813,6 @@ def _matching_slot_tables(
 
 # Prebuilt slot tables used / rebuilt (slots changed between prebuild and forward).
 _SLOT_TABLE_USE: Dict[str, int] = {"hit": 0, "miss": 0, "short": 0}
-
-
-def _slot_table_cache() -> bool:
-    from sglang_tpu.envs import envs as tpu_envs
-
-    return tpu_envs.SGLANG_TPU_DSV41_SLOT_TABLE_CACHE.get()
-
-
-def _slot_table_host_check() -> bool:
-    from sglang_tpu.envs import envs as tpu_envs
-
-    return tpu_envs.SGLANG_TPU_DSV41_SLOT_TABLE_HOST_CHECK.get()
 
 
 # Host slot vectors up to this length are checked for repeats in Python.
@@ -871,7 +841,7 @@ class _SlotTableEntry(NamedTuple):
     tables: SlotTables
     # _version of every tensor in ``tables`` when cached (in-place write guard).
     versions: tuple
-    # SLOT_TABLE_HOST_CHECK: ``starts`` as (NumPy dtype, one bytes string per
+    # ``starts`` as (NumPy dtype, one bytes string per
     # row), or None (the check then takes the torch gather).
     starts_rows: Optional[tuple] = None
 
@@ -935,7 +905,7 @@ def _slot_table_versions(tables: SlotTables) -> tuple:
     return tuple(t._version for t in _slot_table_tensors(tables))
 
 
-# SGLANG_TPU_DSV41_SLOT_TABLE_CACHE: entries per backend (LRU), and counters for the
+# The slot-table cache: entries per backend (LRU), and counters for the
 # engagement line. stale: same key, page starts changed (a page was added);
 # written: a cached tensor was written in place (never expected; rebuilt).
 _SLOT_TABLE_CACHE_CAPACITY = 8
@@ -946,7 +916,7 @@ _SLOT_TABLE_CACHE_STATS: Dict[str, int] = {
     "written": 0,
     "bypass": 0,
     "unique_skipped": 0,
-    # SLOT_TABLE_HOST_CHECK: lookups the NumPy view check decided, and lookups it
+    # Lookups the NumPy view check decided, and lookups it
     # handed to the torch gather check.
     "host_checked": 0,
     "host_fallback": 0,
@@ -1037,15 +1007,12 @@ def _cached_slot_tables(
     starts = None
     entry = cache.get(key)
     if entry is not None:
-        host_check = _slot_table_host_check()
-        same = (
-            _host_starts_equal(req_to_token, slots, gathered, entry)
-            if host_check
-            else None
-        )
+        # Compare the cached page starts with NumPy views of the host
+        # req_to_token rows (no copy, no torch dispatch); anything NumPy cannot
+        # alias takes the torch gather + torch.equal (same decisions).
+        same = _host_starts_equal(req_to_token, slots, gathered, entry)
         if same is None:
-            if host_check:
-                _SLOT_TABLE_CACHE_STATS["host_fallback"] += 1
+            _SLOT_TABLE_CACHE_STATS["host_fallback"] += 1
             starts = _gather_starts(req_to_token, req_pool_indices, gathered)
             same = torch.equal(entry.starts, starts)
         else:
@@ -1073,7 +1040,7 @@ def _cached_slot_tables(
         starts,
         tables,
         _slot_table_versions(tables),
-        _starts_rows(starts) if _slot_table_host_check() else None,
+        _starts_rows(starts),
     )
     if len(cache) > _SLOT_TABLE_CACHE_CAPACITY:
         cache.popitem(last=False)
@@ -1114,7 +1081,7 @@ def _device_rows_req_pool(
     """
     from sglang_tpu.envs import envs as tpu_envs
 
-    if _DEVICE_ROWS_OFF or not tpu_envs.SGLANG_TPU_SPEC_DEVICE_ROWS.get():
+    if not tpu_envs.SGLANG_TPU_SPEC_DEVICE_ROWS.get():
         return None
     if not forward_batch.forward_mode.is_target_verify():
         return None
@@ -1144,10 +1111,24 @@ def _device_row_metadata(
     device from its device positions and cache slots (no read back); the layout
     fields come from the host. None where the SWA table needs host rows.
 
-    ``plan_sink`` (SGLANG_TPU_DSV41_STAGEB_MEMO): filled with the compiled build's
-    plan when it serves this forward (the Stage B memo)."""
+    ``plan_sink`` (the device-row plan memo): filled with the compiled build's
+    plan when it serves this forward."""
+    if _carried_step_start(forward_batch) is not None:
+        # STEP_START_IN_DRAFT: the carried draft must take the compiled rows path
+        # (its program expands them); any other build is a wiring error, never a
+        # per-rank fallback around the draft's collectives.
+        def _fallback(why):
+            raise RuntimeError(
+                f"STEP_START_IN_DRAFT: carried draft forward cannot {why}"
+            )
+
+    else:
+
+        def _fallback(why):
+            return None
+
     if tables.swa_pages is None and request_window is None:
-        return None  # SWA table from a device full_to_swa mapping
+        return _fallback("use a device full_to_swa SWA table")
     # The step-varying gates first (cached layout or not): a forward that falls back
     # to the host build builds and uploads nothing here.
     columns = tables.full_pages.shape[1] * (FULL_PAGE_TOKENS // SWA_PAGE_TOKENS)
@@ -1157,7 +1138,7 @@ def _device_row_metadata(
     if tables.swa_pages is None and _attends_ring(forward_batch):
         bound = forward_batch.seq_lens_cpu
         if bound is None or int(bound.max()) > columns * SWA_PAGE_TOKENS:
-            return None  # a row may pass the SWA table: the host build checks it
+            return _fallback("pass the SWA table (host build)")
     elif tables.swa_pages is None:
         counts = _request_token_counts(forward_batch, req_pool_indices)
         if not _window_fits(
@@ -1166,9 +1147,8 @@ def _device_row_metadata(
             capacity_pages=request_window.workspace_pages,
             table_tokens=columns * SWA_PAGE_TOKENS,
         ):
-            return None
+            return _fallback("fit the request window")
     host_input_mirror.release(forward_batch)
-    packed = _packed_row_upload()
     layout = _cached_row_layout(
         forward_batch,
         req_pool_indices=req_pool_indices,
@@ -1176,7 +1156,6 @@ def _device_row_metadata(
         request_window=request_window,
         swa_ring_valid_from=swa_ring_valid_from,
         device=device,
-        packed=packed,
         counts=counts,
     )
     window, ring_columns = layout.window, layout.ring_columns
@@ -1192,12 +1171,11 @@ def _device_row_metadata(
             ),
         )
     if dev is None:
-        dev = _upload_metadata(layout.host, device=device, pack=packed)
+        dev = _upload_metadata(layout.host, device=device)
 
     if (
-        _device_rows_compiled()
         # The startup precompile warms draft-block and target-verify forwards only.
-        and forward_batch.forward_mode.is_target_verify()
+        forward_batch.forward_mode.is_target_verify()
         and _compiled_rows_device(forward_batch)
     ):
         if window:
@@ -1212,13 +1190,14 @@ def _device_row_metadata(
             )
             if metadata is not None:
                 return metadata
+    if _carried_step_start(forward_batch) is not None:
+        _fallback("take the compiled rows path (window / device rows off)")
     # One program, not ~60: past PJRT's 32 in-flight executions each small op
     # would block dispatch until the running forward ends (fused_eager.py).
     with fused_eager_ops(forward_batch.positions.device.type == "tpu") as fused:
-        if packed:
-            # One upload; the fields stay graph inputs of their own, as the host
-            # build (idle ranks) gives them, and the copies join this program.
-            dev = {k: v.clone() for k, v in dev.items()}
+        # The uploaded fields (_upload_metadata) stay graph inputs of their own, as
+        # the host build (idle ranks) gives them, and the copies join this program.
+        dev = {k: v.clone() for k, v in dev.items()}
         fields = _device_row_fields(
             forward_batch,
             dev=dev,
@@ -1251,7 +1230,7 @@ class _RowLayout(NamedTuple):
     ring: bool  # the ring branch, whose seq_lens bound is checked per forward
     columns: int
     ring_columns: int
-    # Uploaded host fields (SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE, packed upload only).
+    # Uploaded host fields (the row-layout cache's packed upload).
     dev: Optional[Dict[str, torch.Tensor]]
 
 
@@ -1345,13 +1324,11 @@ def _row_layout_key(
     )
 
 
-# SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE: key -> _RowLayout with its upload; bounded.
+# Row-layout cache: key -> _RowLayout with its packed upload; bounded.
 _ROW_LAYOUTS: "collections.OrderedDict[tuple, _RowLayout]" = collections.OrderedDict()
 _ROW_LAYOUT_CAPACITY = 16
 # [hits, misses] for the engagement line; hits since the last check (_CHECK_EVERY).
 _ROW_LAYOUT_STATS = [0, 0]
-_ROW_LAYOUT_UNPACKED_LOGGED: list = []
-_ROW_LAYOUT_SINCE_CHECK = [0]
 
 
 def _cached_row_layout(
@@ -1362,43 +1339,24 @@ def _cached_row_layout(
     request_window: Optional[DSV41TPURequestWindow],
     swa_ring_valid_from: Optional[torch.Tensor],
     device: torch.device,
-    packed: bool,
     counts: Optional[torch.Tensor] = None,
 ) -> _RowLayout:
-    """The forward's _RowLayout; with SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE and the packed
-    upload, reused with its upload while the layout inputs repeat (steady decode).
-    The packed upload's views are cloned per forward (_device_row_metadata), so each
+    """The forward's _RowLayout with its host fields uploaded (_upload_metadata:
+    small fields packed per dtype under SGLANG_TPU_DSV41_PACKED_METADATA, large
+    ones uploaded on their own), reused while the layout inputs repeat (steady
+    decode). The uploaded views are cloned per forward (_device_row_metadata), so each
     forward still gets graph inputs of its own; the cached ones are only read."""
-    from sglang_tpu.envs import envs as tpu_envs
-
     args = dict(
         req_pool_indices=req_pool_indices,
         tables=tables,
         request_window=request_window,
         swa_ring_valid_from=swa_ring_valid_from,
     )
-    if not tpu_envs.SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE.get():
-        return _build_row_layout(forward_batch, counts=counts, **args)
-    if not packed:
-        # The cache keeps only the packed upload; say so once in an ablation.
-        if not _ROW_LAYOUT_UNPACKED_LOGGED:
-            _ROW_LAYOUT_UNPACKED_LOGGED.append(True)
-            logger.info(
-                "[dsv41] site=row_layout_cache used=False "
-                "(needs SGLANG_TPU_DSV41_PACKED_ROW_UPLOAD)"
-            )
-        return _build_row_layout(forward_batch, counts=counts, **args)
     key = _row_layout_key(forward_batch, device=device, **args)
     layout = _ROW_LAYOUTS.get(key)
     if layout is not None:
         _ROW_LAYOUTS.move_to_end(key)
         _ROW_LAYOUT_STATS[0] += 1
-        every = tpu_envs.SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE_CHECK_EVERY.get()
-        if every > 0:
-            _ROW_LAYOUT_SINCE_CHECK[0] += 1
-            if _ROW_LAYOUT_SINCE_CHECK[0] >= every:
-                _ROW_LAYOUT_SINCE_CHECK[0] = 0
-                _check_row_layout(layout, _build_row_layout(forward_batch, **args))
         _log_row_layout_cache()
         return layout
     _ROW_LAYOUT_STATS[1] += 1
@@ -1413,24 +1371,6 @@ def _cached_row_layout(
         _ROW_LAYOUTS.popitem(last=False)
     _log_row_layout_cache()
     return layout
-
-
-def _check_row_layout(cached: _RowLayout, fresh: _RowLayout) -> None:
-    """SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE_CHECK_EVERY: a cache hit's layout equals a
-    fresh build of the same forward (key completeness)."""
-    same = (
-        cached.window == fresh.window
-        and cached.ring == fresh.ring
-        and cached.columns == fresh.columns
-        and cached.ring_columns == fresh.ring_columns
-        and torch.equal(cached.counts, fresh.counts)
-        and cached.host.keys() == fresh.host.keys()
-        and all(torch.equal(cached.host[k], fresh.host[k]) for k in fresh.host)
-    )
-    if not same:
-        raise AssertionError(
-            "DSV4.1 row-layout cache hit differs from a fresh build: the key misses an input"
-        )
 
 
 def _log_row_layout_cache() -> None:
@@ -1509,12 +1449,6 @@ def _device_row_fields(
         low_ratio=low_ratio,
         swa_window_plan=window_plan,
     )
-
-
-def _device_rows_compiled() -> bool:
-    from sglang_tpu.envs import envs as tpu_envs
-
-    return tpu_envs.SGLANG_TPU_DSV41_DEVICE_ROWS_COMPILED.get()
 
 
 def _compiled_rows_device(forward_batch: ForwardBatch) -> bool:
@@ -1668,6 +1602,152 @@ def _row_fields_op():
     return _ROW_FIELDS_OP
 
 
+# --- SGLANG_TPU_DSV41_STEP_START_ROW_FIELDS -----------------------------------------
+#
+# The spec worker's step-start op may also compute this step's draft and verify
+# row fields (_row_fields_tensors on its own positions / cache slots and a
+# predicted layout: the backend's last served buffers and layout string) and
+# offer them here. A forward takes an offer only for the very same input tensors
+# (positions, out_cache_loc and every buffer the same objects, buffers unwritten
+# since, the same layout string): then the offer IS the op's output on the same
+# inputs. Anything else launches the op as before (the fallback). Per backend:
+# the last served (buffers, versions, layout) and the forms served or warmed,
+# keyed by the positions' row count.
+
+# The backend whose forward metadata is being built (set only with the flag).
+_ROW_FIELDS_OWNER: list = [None]
+
+
+def _step_start_row_fields() -> bool:
+    """The flag with what it needs (STEP_START_ROWS computes the fields that
+    replace the compiled row op's): without it no step makes offers, so the
+    backend records nothing."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(
+        tpu_envs.SGLANG_TPU_DSV41_STEP_START_ROW_FIELDS.get()
+        and tpu_envs.SGLANG_TPU_DSV41_STEP_START_ROWS.get()
+    )
+
+
+def _buffer_versions(tensors: tuple) -> Optional[tuple]:
+    """Every tensor's _version, or None if any is an inference tensor (made
+    under torch.inference_mode: it has no version counter, so nothing about it
+    can be guarded and no offer involving it is made or taken).
+
+    Precondition of the guard: these tensors are written only through ops that
+    bump _version (no .data writes, no custom op writing an input it does not
+    declare, no compiled-op donation). The layout buffers are pack_upload /
+    _upload_metadata uploads that are only read afterwards (cloned or gathered,
+    never written); positions / out_cache_loc are the step-start op's fresh
+    outputs, read by the forward."""
+    if any(t.is_inference() for t in tensors):
+        return None
+    return tuple(t._version for t in tensors)
+
+
+def _row_fields(positions, out_cache_loc, buffers: tuple, layout: str):
+    """The compiled row op's output for these inputs: the step-start offer made
+    for these very tensors when it matches (STEP_START_ROW_FIELDS), else the op.
+    Records the call as the owner's last served layout for its row count."""
+    owner = _ROW_FIELDS_OWNER[0]
+    if owner is None:
+        return _row_fields_op()(positions, out_cache_loc, buffers, layout)
+    out = _take_row_fields_offer(owner, positions, out_cache_loc, buffers, layout)
+    if out is None:
+        out = _row_fields_op()(positions, out_cache_loc, buffers, layout)
+    if in_idle_step():
+        # An idle rank's first build per bucket: not a busy step's layout.
+        return out
+    rows = int(positions.shape[0])
+    state = owner.__dict__.setdefault("_row_fields_state", {"served": {}, "forms": {}})
+    versions = _buffer_versions(buffers)
+    if versions is None:
+        state["served"].pop(rows, None)  # unguardable buffers: never predicted
+    else:
+        state["served"][rows] = (buffers, versions, layout)
+    state["forms"].setdefault(rows, {})[
+        (tuple((tuple(b.shape), b.dtype, b.device) for b in buffers), layout)
+    ] = None
+    return out
+
+
+def _take_row_fields_offer(owner, positions, out_cache_loc, buffers, layout):
+    """The owner's pending offer if made for exactly these inputs, else None; any
+    pending offer is consumed (single use)."""
+    offer = owner.__dict__.pop("_row_fields_offer", None)
+    if offer is None:
+        return None
+    o_pos, o_loc, o_inputs, o_buffers, o_versions, o_layout, out = offer
+    same = (
+        o_pos is positions
+        and o_loc is out_cache_loc
+        and o_layout == layout
+        and len(o_buffers) == len(buffers)
+        and all(a is b for a, b in zip(o_buffers, buffers))
+        and _buffer_versions((positions, out_cache_loc)) == o_inputs
+        and _buffer_versions(buffers) == o_versions
+    )
+    _log_step_start_row_fields(same)
+    return out if same else None
+
+
+def predict_row_fields(backend, rows: int) -> Optional[Tuple[tuple, str]]:
+    """(buffers, layout) the backend last served a forward of ``rows`` position
+    rows with, if its buffers are unwritten since; else None."""
+    state = backend.__dict__.get("_row_fields_state")
+    served = None if state is None else state["served"].get(int(rows))
+    if served is None:
+        return None
+    buffers, versions, layout = served
+    if _buffer_versions(buffers) != versions:
+        return None
+    return buffers, layout
+
+
+def row_fields_forms(backend, rows: int) -> list:
+    """Every (buffer forms, layout) the backend served or warmed at ``rows``
+    position rows; a buffer form is (shape, dtype, device)."""
+    state = backend.__dict__.get("_row_fields_state")
+    return [] if state is None else list(state["forms"].get(int(rows), {}))
+
+
+def offer_row_fields(backend, positions, out_cache_loc, buffers, layout, out) -> bool:
+    """Offer ``out`` (_row_fields_tensors on these inputs) to the backend's next
+    row op call; it is taken only for these very inputs, all unwritten since.
+    Returns False (no offer: the forward launches its row op) when an input is
+    an inference tensor, whose writes cannot be detected."""
+    inputs = _buffer_versions((positions, out_cache_loc))
+    versions = _buffer_versions(tuple(buffers))
+    if inputs is None or versions is None:
+        backend.__dict__.pop("_row_fields_offer", None)
+        _log_step_start_row_fields(False)
+        return False
+    backend.__dict__["_row_fields_offer"] = (
+        positions,
+        out_cache_loc,
+        inputs,
+        tuple(buffers),
+        versions,
+        layout,
+        out,
+    )
+    return True
+
+
+_STEP_START_ROW_FIELDS_LOGGED: set = set()
+
+
+def _log_step_start_row_fields(taken: bool) -> None:
+    if taken not in _STEP_START_ROW_FIELDS_LOGGED:
+        _STEP_START_ROW_FIELDS_LOGGED.add(taken)
+        logger.info(
+            "[dsv41] site=step_start_row_fields offer_taken=%s%s",
+            taken,
+            "" if taken else " (the forward launched its row op)",
+        )
+
+
 # Engagement: one line per compiled specialization seen (rows, bs, ring, ratios,
 # layout specs), and one for the request-window forwards that keep the traced path.
 _COMPILED_ROWS_LOGGED: set = set()
@@ -1686,11 +1766,10 @@ def freeze_compiled_rows() -> None:
     if _COMPILED_ROWS_STATE[0]:
         return
     _COMPILED_ROWS_STATE[0] = True
-    if _device_rows_compiled():
-        logger.info(
-            "[dsv41] site=device_rows_compiled frozen warmed=%d",
-            len(_COMPILED_ROWS_WARM),
-        )
+    logger.info(
+        "[dsv41] site=device_rows_compiled frozen warmed=%d",
+        len(_COMPILED_ROWS_WARM),
+    )
 
 
 def _tensor_sig(t: torch.Tensor) -> tuple:
@@ -1726,8 +1805,8 @@ def _compiled_row_metadata(
     ring_columns: int,
     plan_sink: Optional[dict] = None,
 ) -> Optional[DSV41TPUForwardMetadata]:
-    """SGLANG_TPU_DSV41_DEVICE_ROWS_COMPILED: _device_row_metadata's non-window
-    build as one compiled op, keyed by the shapes, the layout's pack specs and the
+    """_device_row_metadata's non-window build as one compiled op (instead of ~60
+    deferred eager ops), keyed by the shapes, the layout's pack specs and the
     static branch values (ring width, ratios). Every output field is a tensor of
     its own like the traced build's; the slot tables' fields pass through. None
     (the caller traces) for a specialization first seen after warmup."""
@@ -1736,6 +1815,19 @@ def _compiled_row_metadata(
     key = _compiled_rows_key(
         forward_batch.positions, forward_batch.out_cache_loc, buffers, layout
     )
+    if _carried_step_start(forward_batch) is not None:
+        # The draft program computes these rows in its trace (no row op here).
+        if plan_sink is not None:
+            plan_sink.update(
+                compiled=True, buffers=buffers, layout_str=layout, rows_key=key
+            )
+        return _deferred_rows_metadata(forward_batch, tables, ratios, buffers, layout)
+    if _rows_in_trace(forward_batch):
+        if plan_sink is not None:
+            plan_sink.update(
+                compiled=True, buffers=buffers, layout_str=layout, rows_key=key
+            )
+        return _in_trace_rows_metadata(forward_batch, tables, ratios, buffers, layout)
     if _COMPILED_ROWS_STATE[0] and key not in _COMPILED_ROWS_WARM:
         # Not compiled at startup: the traced build instead of a new compiled
         # specialization (its fused program may still compile once, as with the
@@ -1750,7 +1842,7 @@ def _compiled_row_metadata(
                 key,
             )
         return None
-    out = _row_fields_op()(
+    out = (_row_fields if _ROW_FIELDS_OWNER[0] is not None else _row_fields_op())(
         forward_batch.positions,
         forward_batch.out_cache_loc,
         buffers,
@@ -1807,6 +1899,102 @@ def _compiled_rows_metadata(
     )
 
 
+def _carried_step_start(forward_batch):
+    """SGLANG_TPU_DSV41_STEP_START_IN_DRAFT: the draft batch's partial step-start
+    carry (relay args, relay key, shares, step args; block_spec_worker), or None."""
+    return getattr(forward_batch, "tpu_step_start", None)
+
+
+def _deferred_rows_metadata(
+    forward_batch, tables: SlotTables, ratios: tuple, buffers: tuple, layout: str
+) -> DSV41TPUForwardMetadata:
+    """The draft forward's metadata with its row fields left for its trace: the
+    carry (the step-start op's inputs + this forward's own layout buffers and
+    string, the exact row op inputs) goes on ``step_start``; compile_policy's
+    draft wrapper expands it before the model runs (draft_step_start.expand) and
+    fills these fields as _compiled_rows_metadata maps the row op's outputs. The
+    slot tables' fields pass through, as there."""
+    from sglang_tpu.models.deepseek_v41 import draft_step_start
+
+    relay_args, relay_key, shares, step_args = _carried_step_start(forward_batch)
+    carry = draft_step_start.StepStartCarry(
+        relay_args=relay_args,
+        relay_key=relay_key,
+        shares=shares,
+        step_args=step_args,
+        draft_buffers=buffers,
+        draft_layout=layout,
+    )
+    metadata = _compiled_rows_metadata(
+        tables, ratios, _DEFERRED_ROW_FIELDS(len(ratios))
+    )
+    metadata.step_start = carry
+    return metadata
+
+
+def _rows_in_trace(forward_batch) -> bool:
+    """SGLANG_TPU_DSV41_STEP_START_IN_DRAFT: the verify batch builds its rows in its
+    own program (block_spec_worker marks it)."""
+    return bool(getattr(forward_batch, "tpu_rows_in_trace", False))
+
+
+def _in_trace_rows_metadata(
+    forward_batch, tables: SlotTables, ratios: tuple, buffers: tuple, layout: str
+) -> DSV41TPUForwardMetadata:
+    """The verify forward's metadata with its row op inputs on ``rows_in_trace``
+    (expanded by bind_forward_metadata inside the verify program) and its row
+    fields left None: no row op and no offer here."""
+    from sglang_tpu.models.deepseek_v41 import draft_step_start
+
+    metadata = _compiled_rows_metadata(
+        tables, ratios, _DEFERRED_ROW_FIELDS(len(ratios))
+    )
+    metadata.rows_in_trace = draft_step_start.RowsInTrace(
+        forward_batch.positions, forward_batch.out_cache_loc, buffers, layout
+    )
+    return metadata
+
+
+def _DEFERRED_ROW_FIELDS(n_ratios: int) -> tuple:
+    """_row_fields_tensors' output shape with every tensor deferred (None)."""
+    return (None,) * 7 + (((None, None),) * n_ratios,) + (None, None)
+
+
+def fill_row_fields(metadata: DSV41TPUForwardMetadata, out: tuple) -> None:
+    """In the draft trace: set ``metadata``'s row fields from the row op's
+    outputs ``out`` (_row_fields_tensors), as _compiled_rows_metadata maps them;
+    the slot tables' fields (full pages, index pages, and swa_pages when the row
+    op gives none) stay."""
+    (
+        positions,
+        token_rows,
+        token_req_pool,
+        valid,
+        compress_valid,
+        out_cache_loc,
+        swa_pages,
+        low,
+        query_start_loc,
+        swa_minimum,
+    ) = out
+    metadata.positions = positions
+    metadata.token_rows = token_rows
+    metadata.token_req_pool = token_req_pool
+    metadata.valid = valid
+    metadata.compress_valid = compress_valid
+    metadata.out_cache_loc = out_cache_loc
+    if swa_pages is not None:
+        metadata.swa_pages = swa_pages
+    if len(low) != len(metadata.low_ratio):
+        raise RuntimeError("deferred row fields: ratio count mismatch")
+    metadata.low_ratio = {
+        r: LowRatioMetadata(out_loc=o, lengths=n, index_pages=meta.index_pages)
+        for (r, meta), (o, n) in zip(metadata.low_ratio.items(), low)
+    }
+    metadata.query_start_loc = query_start_loc
+    metadata.swa_minimum = swa_minimum
+
+
 def _metadata_leaves(fields: Dict[str, object]):
     """Every tensor in ``fields`` (through LowRatioMetadata / WindowPlan)."""
     for value in fields.values():
@@ -1817,54 +2005,6 @@ def _metadata_leaves(fields: Dict[str, object]):
                 yield from meta
         elif isinstance(value, (WindowPlan, WindowPageMoves)):
             yield from value
-
-
-def _check_device_rows(
-    metadata: DSV41TPUForwardMetadata, forward_batch: ForwardBatch, **kwargs
-) -> None:
-    """SGLANG_TPU_SPEC_DEVICE_ROWS_CHECK (debug; adds the length read back): build
-    the same forward's metadata on the host from read-back rows and raise if any
-    device-built field differs."""
-    global _DEVICE_ROWS_OFF
-    _DEVICE_ROWS_OFF = True
-    try:
-        reference = build_forward_metadata(forward_batch, **kwargs)
-    finally:
-        _DEVICE_ROWS_OFF = False
-    for name, got, want in _metadata_tensors(metadata, reference):
-        got, want = got.cpu(), want.cpu()
-        if got.dtype != want.dtype or not torch.equal(got, want):
-            raise AssertionError(
-                f"DSV4.1 device-built {name} differs from the host build: "
-                f"device={got.tolist()} host={want.tolist()}"
-            )
-    _DEVICE_ROW_CHECKS[0] += 1
-    if _DEVICE_ROW_CHECKS[0] == 1 or _DEVICE_ROW_CHECKS[0] % 1000 == 0:
-        logger.info(
-            "DSV4.1 device rows matched the host build: %d forwards",
-            _DEVICE_ROW_CHECKS[0],
-        )
-
-
-def _metadata_tensors(a: DSV41TPUForwardMetadata, b: DSV41TPUForwardMetadata):
-    """(name, a's tensor, b's tensor) over the host-built input fields."""
-    for name in _METADATA_INPUT_FIELDS:
-        x, y = getattr(a, name), getattr(b, name)
-        if isinstance(x, torch.Tensor):
-            yield name, x, y
-        elif isinstance(x, dict):
-            for ratio, meta in x.items():
-                for field_name, t, u in zip(meta._fields, meta, y[ratio]):
-                    yield f"{name}.{ratio}.{field_name}", t, u
-        elif isinstance(x, (WindowPlan, WindowPageMoves)):
-            for field_name, t, u in zip(x._fields, x, y):
-                yield f"{name}.{field_name}", t, u
-
-
-# Forwards whose device-built rows matched the host build (check mode).
-_DEVICE_ROW_CHECKS = [0]
-# Set while the check mode builds its host reference.
-_DEVICE_ROWS_OFF = False
 
 
 def _window_fits(
@@ -1906,11 +2046,15 @@ def build_forward_metadata(
 
     ``decoder_replay``: also build the decoder rows' metadata (``tail``).
     ``slot_tables``: tables prebuilt by ``build_slot_tables``, used if they match.
-    ``plan_sink``: filled with the compiled device-row build's plan (Stage B memo)."""
-    from sglang_tpu.envs import envs as tpu_envs
+    ``plan_sink``: filled with the compiled device-row build's plan (the device-row plan memo)."""
 
     bs = int(forward_batch.batch_size)
     device_slots = None if decoder_replay else _device_rows_req_pool(forward_batch, bs)
+    if device_slots is None and _carried_step_start(forward_batch) is not None:
+        raise RuntimeError(
+            "STEP_START_IN_DRAFT: carried draft forward has no device-row slots "
+            "(SPEC_DEVICE_ROWS path not taken)"
+        )
     if device_slots is not None:
         tables = _matching_slot_tables(
             slot_tables,
@@ -1940,30 +2084,6 @@ def build_forward_metadata(
             plan_sink=plan_sink,
         )
         if metadata is not None:
-            if tpu_envs.SGLANG_TPU_SPEC_DEVICE_ROWS_CHECK.get():
-                # Bounded tables hold the null page past their bound (never read),
-                # so the host reference is built on equally bounded tables.
-                _check_device_rows(
-                    metadata,
-                    forward_batch,
-                    slot_tables=_bounded_reference_tables(
-                        tables,
-                        req_to_token=req_to_token,
-                        full_to_swa_index_mapping=full_to_swa_index_mapping,
-                        request_window=request_window,
-                        swa_ring_valid_from=swa_ring_valid_from,
-                        max_context_len=max_context_len,
-                        low_ratios=low_ratios,
-                        device=device,
-                    ),
-                    req_to_token=req_to_token,
-                    full_to_swa_index_mapping=full_to_swa_index_mapping,
-                    request_window=request_window,
-                    swa_ring_valid_from=swa_ring_valid_from,
-                    max_context_len=max_context_len,
-                    low_ratios=low_ratios,
-                    device=device,
-                )
             return metadata
     num_tokens = forward_batch.positions.shape[0]
     positions = _extend_positions(forward_batch, num_tokens)
@@ -2070,7 +2190,6 @@ def _attach_tail_metadata(
         floors=swa_minimum,
         bucket=getattr(forward_batch, "decoder_rows_bucket", None),
         warmup=getattr(forward_batch, "decoder_replay_warmup", False),
-        whole_from=_mixed_verify_first_request(forward_batch),
     )
     req_pool_indices = tables.req_pool_indices
     tail_positions = positions[plan.gather]
@@ -2082,6 +2201,7 @@ def _attach_tail_metadata(
     )
     # The decoder rows share the full page table but take their own low ratios
     # and no draft ring.
+    reuse = _tail_reuses_index_pages(tables, decoder_low_ratios)
     tail_tables = _slot_tables(
         req_pool_indices=req_pool_indices,
         full_pages=tables.full_pages,
@@ -2089,9 +2209,28 @@ def _attach_tail_metadata(
         uses_window=request_window is not None,
         full_to_swa_index_mapping=full_to_swa_index_mapping,
         ring=False,
-        low_ratios=decoder_low_ratios,
+        low_ratios=() if reuse else decoder_low_ratios,
         device=device,
     )
+    if reuse:
+        # The same full pages and ratio give the main tables' index pages (read-only forward inputs, as full_pages).
+        tail_tables = msgspec.structs.replace(
+            tail_tables,
+            index_pages={r: tables.index_pages[r] for r in decoder_low_ratios},
+        )
+    # A tail that keeps no row: its request-window SWA table and page moves are
+    # constants of the shape, served from a per-shape upload cache.
+    zero_rows = plan.num_real == 0
+    if zero_rows and (
+        getattr(forward_batch, "decoder_replay_warmup", False)
+        or not _COMPILED_ROWS_STATE[0]
+    ):
+        # Startup (precompile, dummy and warmup batches) builds without the
+        # cache: it fills from serving forwards only. _COMPILED_ROWS_STATE[0]
+        # is set by freeze_compiled_rows, which the scheduler's
+        # on_warmup_complete calls once every warmup has run.
+        zero_rows = False
+        _count_tail_lean("warmup")
     metadata.tail_rows = int(plan.gather.shape[0])
     metadata.tail = _assemble_metadata(
         forward_batch=forward_batch,
@@ -2108,7 +2247,10 @@ def _attach_tail_metadata(
         request_window=request_window,
         full_to_swa_index_mapping=full_to_swa_index_mapping,
         device=device,
+        zero_rows=zero_rows,
     )
+    # After the window build, so the first counters line shows its miss.
+    _count_tail_lean("tail_tables_reused" if reuse else "tail_tables_rebuilt")
     put = {"tail_gather": plan.gather}
     if tail_gather_scatter_enabled():
         put["tail_inverse"] = tail_inverse_rows(
@@ -2116,28 +2258,6 @@ def _attach_tail_metadata(
         )
     for name, t in _upload_metadata(put, device=device).items():
         setattr(metadata, name, t)
-
-
-def _fused_mixed() -> bool:
-    from sglang_tpu.experimental.speculative.mixed_step import fused_mixed_forward
-
-    return fused_mixed_forward()
-
-
-def _mixed_verify_first_request(forward_batch: ForwardBatch) -> Optional[int]:
-    """A fused mixed forward's first verify request (its prompt requests come
-    first, mixed_step.build_mixed_layout), else None."""
-    if not forward_batch.forward_mode.is_mixed() or getattr(
-        forward_batch, "decoder_replay_warmup", False
-    ):
-        return None
-    host = getattr(forward_batch, "mixed_host_rows", None)
-    if host is None:
-        raise RuntimeError(
-            "Decoder replay of a MIXED forward needs its mixed host rows "
-            "(carry_mixed_fields)."
-        )
-    return len(host.prompt_reqs)
 
 
 def _token_rows(
@@ -2173,8 +2293,13 @@ def _assemble_metadata(
     request_window: Optional[DSV41TPURequestWindow],
     full_to_swa_index_mapping: Optional[torch.Tensor],
     device: torch.device,
+    zero_rows: bool = False,
 ) -> DSV41TPUForwardMetadata:
-    """Row metadata of one row set over its slot tables, uploaded."""
+    """Row metadata of one row set over its slot tables, uploaded.
+
+    ``zero_rows``: the row set keeps no
+    row, so its request-window SWA table and moves are constants of the shape,
+    served from _zero_row_window."""
     host = {
         "positions": positions,
         "query_start_loc": query_start_loc,
@@ -2186,12 +2311,13 @@ def _assemble_metadata(
         "swa_minimum": swa_minimum,
     }
     window_plan = None
+    cached_window = None
     if tables.swa_pages is None and request_window is None:
         host["swa_pages"] = _swa_page_table(
             tables.full_pages, full_to_swa_index_mapping
         )
     elif tables.swa_pages is None:
-        host["swa_pages"], window_plan = _window_swa_table(
+        window_args = dict(
             forward_batch=forward_batch,
             window=request_window,
             positions=positions,
@@ -2200,6 +2326,15 @@ def _assemble_metadata(
             minimum=swa_minimum,
             columns=tables.full_pages.shape[1] * (FULL_PAGE_TOKENS // SWA_PAGE_TOKENS),
         )
+        if zero_rows:
+            cached_window = _zero_row_window(
+                window_args,
+                counts=query_start_loc[1:] - query_start_loc[:-1],
+                device=device,
+                pack=_packs_rows(forward_batch),
+            )
+        if cached_window is None:
+            host["swa_pages"], window_plan = _window_swa_table(**window_args)
     for ratio in tables.index_pages:
         out_loc, lengths = _low_ratio_rows(
             ratio=ratio,
@@ -2220,7 +2355,11 @@ def _assemble_metadata(
         compress_valid=dev["compress_valid"],
         out_cache_loc=dev["out_cache_loc"],
         full_pages=tables.full_pages_device,
-        swa_pages=dev.get("swa_pages", tables.swa_pages),
+        swa_pages=(
+            cached_window[0]
+            if cached_window is not None
+            else dev.get("swa_pages", tables.swa_pages)
+        ),
         swa_minimum=dev["swa_minimum"],
         low_ratio={
             ratio: LowRatioMetadata(
@@ -2231,9 +2370,137 @@ def _assemble_metadata(
             for ratio, index_pages in tables.index_pages.items()
         },
         swa_window_plan=(
-            None if window_plan is None else _upload_window_plan(window_plan, device)
+            cached_window[1]
+            if cached_window is not None
+            else None
+            if window_plan is None
+            else _upload_window_plan(window_plan, device)
         ),
     )
+
+
+# =============================================================================
+# Lean decoder-replay tail metadata
+# =============================================================================
+
+_TAIL_LEAN_STATS: Dict[str, int] = {
+    "tail_tables_reused": 0,
+    "tail_tables_rebuilt": 0,
+    "peer_zero_row_cache_hits": 0,
+    "misses": 0,
+    "stale": 0,
+    "bypass": 0,
+    "warmup": 0,
+}
+_TAIL_LEAN_LOG_EVERY = 1 << 12
+# key -> (device swa_pages, device window plan, _version of each tensor).
+_ZERO_ROW_WINDOWS: "collections.OrderedDict[tuple, tuple]" = collections.OrderedDict()
+_ZERO_ROW_WINDOW_CAPACITY = 8
+
+
+def _reset_tail_metadata_lean() -> None:
+    """Tests: clear the cache and the counters."""
+    _ZERO_ROW_WINDOWS.clear()
+    for k in _TAIL_LEAN_STATS:
+        _TAIL_LEAN_STATS[k] = 0
+
+
+def _count_tail_lean(event: str) -> None:
+    _TAIL_LEAN_STATS[event] += 1
+    total = (
+        _TAIL_LEAN_STATS["tail_tables_reused"] + _TAIL_LEAN_STATS["tail_tables_rebuilt"]
+    )
+    if event.startswith("tail_tables") and (
+        total == 1 or total % _TAIL_LEAN_LOG_EVERY == 0
+    ):
+        logger.info(
+            "[dsv41] site=tail_metadata_lean used=True tail_tables_reused=%d "
+            "tail_tables_rebuilt=%d peer_zero_row_cache_hits=%d misses=%d "
+            "stale=%d bypass=%d warmup=%d",
+            *(_TAIL_LEAN_STATS[k] for k in _TAIL_LEAN_STATS),
+        )
+
+
+def _tail_reuses_index_pages(tables: SlotTables, decoder_low_ratios) -> bool:
+    """Whether the tail may take the main tables' index pages (built from the same
+    full pages the tail shares): the main tables hold every decoder ratio, and
+    each table uploads on its own rather than as a view of a packed upload, so
+    the tail's packed buffers and view offsets (lift_views) stay as built."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    packs = tpu_envs.SGLANG_TPU_DSV41_PACKED_METADATA.get()
+    for r in decoder_low_ratios:
+        t = tables.index_pages.get(r)
+        if t is None or (packs and t.numel() <= _PACK_MAX_NUMEL):
+            return False
+    return True
+
+
+def _zero_row_window(
+    window_args: dict, *, counts: torch.Tensor, device: torch.device, pack: bool
+) -> Optional[tuple]:
+    """(device swa_pages, device window plan) of a request-window row set that
+    keeps no row, from a per-shape upload cache; None when the table would be a
+    view of the packed upload (small tables: the pack layout must not change) or
+    the rows are not all empty.
+
+    With no row, extend_window_pages assigns no workspace page (an all-zero
+    table) and no request moves a row (every move unused), whatever the slots,
+    first positions and floors: the result is a function of the key. The
+    cached tensors are forward inputs only read; a moved _version rebuilds."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if bool((counts != 0).any()):
+        _count_tail_lean("bypass")
+        return None
+    forward_batch = window_args["forward_batch"]
+    window = window_args["window"]
+    columns = int(window_args["columns"])
+    bs = int(window_args["req_pool_indices"].shape[0])
+    if (
+        not forward_batch.forward_mode.is_extend()
+        or _attends_ring(forward_batch)
+        or (
+            pack
+            and tpu_envs.SGLANG_TPU_DSV41_PACKED_METADATA.get()
+            and bs * columns <= _PACK_MAX_NUMEL
+        )
+    ):
+        _count_tail_lean("bypass")
+        return None
+    key = (
+        str(device),
+        bs,
+        columns,
+        int(window.workspace_first_page),
+        int(window.workspace_pages),
+        getattr(window, "plan_requests", None),
+        page_moves_enabled(),
+        bool(tpu_envs.SGLANG_TPU_SPEC_DEVICE_ROWS.get()),
+    )
+    entry = _ZERO_ROW_WINDOWS.get(key)
+    if entry is not None:
+        pages, plan, versions = entry
+        if _zero_row_versions(pages, plan) == versions:
+            _ZERO_ROW_WINDOWS.move_to_end(key)
+            _count_tail_lean("peer_zero_row_cache_hits")
+            return pages, plan
+        _count_tail_lean("stale")
+        del _ZERO_ROW_WINDOWS[key]
+    _count_tail_lean("misses")
+    host_pages, host_plan = _window_swa_table(**window_args)
+    pages = host_pages.to(torch.int32).to(device=device, non_blocking=True)
+    plan = None if host_plan is None else _upload_window_plan(host_plan, device)
+    _ZERO_ROW_WINDOWS[key] = (pages, plan, _zero_row_versions(pages, plan))
+    if len(_ZERO_ROW_WINDOWS) > _ZERO_ROW_WINDOW_CAPACITY:
+        _ZERO_ROW_WINDOWS.popitem(last=False)
+    return pages, plan
+
+
+def _zero_row_versions(pages: torch.Tensor, plan) -> tuple:
+    if plan is None:
+        return (pages._version,)
+    return (pages._version, *(t._version for t in plan))
 
 
 def _upload_window_plan(plan, device: torch.device):
@@ -2291,17 +2558,11 @@ _PACK_MAX_NUMEL = 1 << 16
 
 
 # =============================================================================
-# Stage B memo (SGLANG_TPU_DSV41_STAGEB_MEMO)
+# Device-row plan memo: a spec draft / verify forward's device-row plan, reused
 # =============================================================================
 
 
-def _stageb_memo() -> bool:
-    from sglang_tpu.envs import envs as tpu_envs
-
-    return tpu_envs.SGLANG_TPU_DSV41_STAGEB_MEMO.get()
-
-
-class _StageBPlan(NamedTuple):
+class _RowPlan(NamedTuple):
     """What the compiled device-row build of one forward decided, apart from its
     positions and cache slots: reused while every input it was decided from
     repeats (DSV41TPUAttnBackend._memo_forward_metadata)."""
@@ -2328,45 +2589,52 @@ class _StageBPlan(NamedTuple):
     swa_values: Optional[tuple]
 
 
-# Plans per backend (LRU): a rank holds a few requests at c4, one plan per slot set
+# Plans per backend (LRU): a rank holding a few requests needs one plan per slot set
 # and bucket.
-_STAGEB_MEMO_CAPACITY = 8
-_STAGEB_MEMO_STATS: Dict[str, object] = {
+_ROW_PLAN_MEMO_CAPACITY = 8
+_ROW_PLAN_MEMO_STATS: Dict[str, object] = {
     "hit": 0,
     "miss": 0,
     # Forwards the memo does not apply to (not a spec draft / verify on prebuilt
-    # slot tables, or a check mode), and hits counted toward CHECK_EVERY.
+    # slot tables, or a check mode).
     "bypass": 0,
-    "checked": 0,
     "logged_hit": False,
+    # Reason of the most recent miss (the line reports it; it is not this event's).
+    "last_miss": "",
 }
 
 
-def _log_stageb_memo(used: bool, why: str) -> None:
-    s = _STAGEB_MEMO_STATS
+def _log_row_plan_memo(used: bool, why: str) -> None:
+    """Cumulative engagement line: used=True once any forward was served from the
+    memo, the running hit rate, and the latest miss reason. It is printed on the
+    first forward, the first hit and every 1000th forward; it no longer stamps the
+    outcome of whichever forward happens to trigger it (a sampled miss read as
+    "used=False" while most forwards hit)."""
+    s = _ROW_PLAN_MEMO_STATS
+    if not used:
+        s["last_miss"] = why
     total = s["hit"] + s["miss"]
     first_hit = used and not s["logged_hit"]
     if total == 1 or first_hit or total % 1000 == 0:
         s["logged_hit"] = s["logged_hit"] or used
         logger.info(
-            "[dsv41] site=stageb_memo used=%s why=%s hit=%d miss=%d",
-            used,
-            why,
+            "[dsv41] site=stageb_memo used=%s hit=%d miss=%d hit_rate=%.3f "
+            "last_miss=%s",
+            s["hit"] > 0,
             s["hit"],
             s["miss"],
+            s["hit"] / total if total else 0.0,
+            s["last_miss"] or "-",
         )
 
 
-def _stageb_flags() -> tuple:
+def _row_plan_flags() -> tuple:
     """The switches the compiled device-row build branches on (its plan is only
     reused under the same ones)."""
     from sglang_tpu.envs import envs as tpu_envs
 
     return (
         tpu_envs.SGLANG_TPU_SPEC_DEVICE_ROWS.get(),
-        tpu_envs.SGLANG_TPU_DSV41_PACKED_ROW_UPLOAD.get(),
-        tpu_envs.SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE.get(),
-        tpu_envs.SGLANG_TPU_DSV41_DEVICE_ROWS_COMPILED.get(),
         tpu_envs.SGLANG_TPU_DSV41_DEVICE_RING_TABLE.get(),
         tpu_envs.SGLANG_TPU_DSV41_VERIFY_SWA_RING.get(),
         tpu_envs.SGLANG_TPU_DSV41_PACKED_METADATA.get(),
@@ -2374,7 +2642,7 @@ def _stageb_flags() -> tuple:
     )
 
 
-def _stageb_key(
+def _row_plan_key(
     forward_batch: ForwardBatch,
     slot_tables: Optional[SlotTables],
     decoder_replay: bool,
@@ -2383,18 +2651,12 @@ def _stageb_key(
     plan's guarded objects that the device-row build reads up to the row op,
     except the KV-length bound (checked per forward). (None, None, why) for a
     forward the memo leaves to the full build."""
-    from sglang_tpu.envs import envs as tpu_envs
 
     if slot_tables is None:
         return None, None, "no_slot_tables"
     mode = forward_batch.forward_mode
     if decoder_replay or not mode.is_target_verify():
         return None, None, "mode"
-    if (
-        tpu_envs.SGLANG_TPU_SPEC_DEVICE_ROWS_CHECK.get()
-        or tpu_envs.SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE_CHECK_EVERY.get() > 0
-    ):
-        return None, None, "check_mode"
     bs = int(forward_batch.batch_size)
     slots = forward_batch.req_pool_indices_cpu
     if (
@@ -2425,7 +2687,7 @@ def _stageb_key(
         tuple(loc.shape),
         loc.dtype,
         loc.device,
-        _stageb_flags(),
+        _row_plan_flags(),
     )
     return key, host_slots, ""
 
@@ -2437,13 +2699,13 @@ def _swa_slot_values(swa: Optional[torch.Tensor], slots: tuple) -> Optional[tupl
     return tuple(values[s] for s in slots)
 
 
-def _stageb_plan_stale(
-    plan: _StageBPlan,
+def _row_plan_stale(
+    plan: _RowPlan,
     forward_batch: ForwardBatch,
     slot_tables: SlotTables,
     swa: Optional[torch.Tensor],
     slots: tuple,
-) -> Tuple[Optional[str], _StageBPlan]:
+) -> Tuple[Optional[str], _RowPlan]:
     """(why the plan cannot serve this forward or None, the plan to keep)."""
     if plan.tables is not slot_tables:
         # 3a gives a new object for any change of slots, page starts or gathered
@@ -2475,12 +2737,12 @@ def _stageb_plan_stale(
     return None, plan
 
 
-def _stageb_plan(
+def _recorded_row_plan(
     sink: dict,
     slot_tables: SlotTables,
     swa: Optional[torch.Tensor],
     slots: tuple,
-) -> Tuple[Optional[_StageBPlan], str]:
+) -> Tuple[Optional[_RowPlan], str]:
     """The plan a full build recorded in ``sink``, if reusable, else (None, why)."""
     if not sink.get("compiled"):
         return None, "not_compiled"
@@ -2491,7 +2753,7 @@ def _stageb_plan(
         return None, "layout_uncached"
     buffers = sink["buffers"]
     return (
-        _StageBPlan(
+        _RowPlan(
             tables=tables,
             table_versions=_slot_table_versions(tables),
             layout=sink["layout"],
@@ -2509,7 +2771,7 @@ def _stageb_plan(
     )
 
 
-def _stageb_servable(plan: _StageBPlan, forward_batch: ForwardBatch) -> bool:
+def _row_plan_servable(plan: _RowPlan, forward_batch: ForwardBatch) -> bool:
     """Whether the compiled row op may serve this forward with ``plan``: a device
     forward, and (after the startup freeze) a warmed specialization."""
     if not _compiled_rows_device(forward_batch):
@@ -2517,45 +2779,31 @@ def _stageb_servable(plan: _StageBPlan, forward_batch: ForwardBatch) -> bool:
     return not (_COMPILED_ROWS_STATE[0] and plan.rows_key not in _COMPILED_ROWS_WARM)
 
 
-def _stageb_run(
-    plan: _StageBPlan, forward_batch: ForwardBatch
+def _row_plan_run(
+    plan: _RowPlan, forward_batch: ForwardBatch
 ) -> Optional[DSV41TPUForwardMetadata]:
     """The forward's metadata from ``plan``: the row op on its positions and cache
     slots, as _compiled_row_metadata calls it; None if the op may not serve it."""
-    if not _stageb_servable(plan, forward_batch):
+    if _carried_step_start(forward_batch) is not None:
+        host_input_mirror.release(forward_batch)
+        return _deferred_rows_metadata(
+            forward_batch, plan.tables, plan.ratios, plan.buffers, plan.layout_str
+        )
+    if _rows_in_trace(forward_batch):
+        host_input_mirror.release(forward_batch)
+        return _in_trace_rows_metadata(
+            forward_batch, plan.tables, plan.ratios, plan.buffers, plan.layout_str
+        )
+    if not _row_plan_servable(plan, forward_batch):
         return None
     host_input_mirror.release(forward_batch)
-    out = _row_fields_op()(
+    out = (_row_fields if _ROW_FIELDS_OWNER[0] is not None else _row_fields_op())(
         forward_batch.positions,
         forward_batch.out_cache_loc,
         plan.buffers,
         plan.layout_str,
     )
     return _compiled_rows_metadata(plan.tables, plan.ratios, out)
-
-
-def _check_stageb_plan(cached: _StageBPlan, fresh: Optional[_StageBPlan]) -> None:
-    """SGLANG_TPU_DSV41_STAGEB_MEMO_CHECK_EVERY: a hit's plan equals the full
-    build's for the same forward."""
-    same = (
-        fresh is not None
-        and fresh.tables is cached.tables
-        and fresh.layout_str == cached.layout_str
-        and fresh.rows_key == cached.rows_key
-        and fresh.ratios == cached.ratios
-        and fresh.ring_gate_tokens == cached.ring_gate_tokens
-        and fresh.swa_values == cached.swa_values
-        and len(fresh.buffers) == len(cached.buffers)
-        and all(
-            a.dtype == b.dtype and torch.equal(a.cpu(), b.cpu())
-            for a, b in zip(fresh.buffers, cached.buffers)
-        )
-    )
-    if not same:
-        raise AssertionError(
-            "DSV4.1 Stage B memo hit differs from the full build: the key or a "
-            "guard misses an input"
-        )
 
 
 # =============================================================================
@@ -2570,14 +2818,14 @@ def _check_supported(config) -> None:
     from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
 
     parallel = get_parallel()
-    for name in ("pp_size", "attn_cp_size", "attn_dcp_size", "attn_tp_size"):
+    for name in ("pp_size", "attn_cp_size", "attn_dcp_size"):
         if getattr(parallel, name) != 1:
-            raise NotImplementedError(
-                f"DeepSeek-V4.1 TPU attention needs {name} == 1 "
-                "(attention TP1 per DP rank)"
-            )
+            raise NotImplementedError(f"DeepSeek-V4.1 TPU attention needs {name} == 1")
     spec = get_spec()
     algorithm = SpeculativeAlgorithm.from_string(spec.speculative_algorithm)
+    from sglang_tpu.models.deepseek_v41.attention_tp import check_attention_tp
+
+    check_attention_tp(config, parallel, dspark=algorithm.is_dspark())
     if not (algorithm.is_none() or algorithm.is_dspark()):
         raise NotImplementedError(
             f"DeepSeek-V4.1 TPU attention serves DSPARK speculation only, not {algorithm}"
@@ -2812,8 +3060,12 @@ class DSV41TPUAttnBackend(AttentionBackend):
         # sees the buffer it lifted, not a tensor captured at init.
         self.rope_owners: Dict[int, torch.nn.Module] = {}
         self.csa2_ops, self.indexer_ops = self._register_ops()
+        # The TP8 layout (SGLANG_TPU_DSV41_TP8_LAYOUT), read once: the per-call
+        # local-heads checks stay plain attributes.
+        from sglang_tpu.attn_tp_runtime import dsv41_tp8_layout_enabled
         from sglang_tpu.pallas_export import get_pallas_tpu_device_kind
 
+        self._attn_tp8 = dsv41_tp8_layout_enabled()
         self.qb_rope_op = (
             register_qb_rope_op()
             if torch.device(self.device).type == "tpu"
@@ -2886,6 +3138,11 @@ class DSV41TPUAttnBackend(AttentionBackend):
             attn = module._modules.get("attn_mqa")
             if attn is not None:
                 self.rope_owners[attn.layer_id] = module
+        # Attention TP: the per-rank sink slices as buffers, before the direct
+        # tracer discovers the model's inputs (a no-op off the TP8 layout).
+        from sglang_tpu.models.deepseek_v41.attention_tp import bind_local_attn_sinks
+
+        bind_local_attn_sinks(model)
 
     # ------------------------------------------------------------------ #
     # Runtime hooks (mirror DSV4TPUAttnBackend)
@@ -2927,25 +3184,12 @@ class DSV41TPUAttnBackend(AttentionBackend):
             )
         ):
             return
-        if _slot_table_cache():
-            cache = getattr(self, "_slot_table_cache", None)
-            if cache is None:
-                # Per backend: the draft's and the target's forwards keep their own.
-                cache = self._slot_table_cache = collections.OrderedDict()
-            self._slot_tables = _cached_slot_tables(
-                cache,
-                req_to_token=self.req_to_token,
-                req_pool_indices=req_pool_indices,
-                full_to_swa_index_mapping=self.token_to_kv_pool.full_to_swa_index_mapping,
-                request_window=self.request_window,
-                swa_ring_valid_from=self.token_to_kv_pool.swa_valid_from,
-                max_context_len=self.max_context_len,
-                low_ratios=self.low_ratios,
-                device=self.device,
-                kv_len_bound=kv_len_bound,
-            )
-            return
-        self._slot_tables = build_slot_tables(
+        cache = getattr(self, "_slot_table_cache", None)
+        if cache is None:
+            # Per backend: the draft's and the target's forwards keep their own.
+            cache = self._slot_table_cache = collections.OrderedDict()
+        self._slot_tables = _cached_slot_tables(
+            cache,
             req_to_token=self.req_to_token,
             req_pool_indices=req_pool_indices,
             full_to_swa_index_mapping=self.token_to_kv_pool.full_to_swa_index_mapping,
@@ -2963,6 +3207,16 @@ class DSV41TPUAttnBackend(AttentionBackend):
         (SGLANG_TPU_DSV41_ENGRAM_STAGE_IN_VERIFY) has them hashed here, inside
         the verify forward's trace, into the staged words its layers read."""
         with super().bind_forward_metadata(metadata, forward_mode):
+            rows = getattr(metadata, "rows_in_trace", None)
+            if rows is not None:
+                # STEP_START_IN_DRAFT: the verify's row fields, in its own program.
+                from sglang_tpu.models.deepseek_v41.compile_policy import (
+                    _log_traced_step_start,
+                )
+
+                _log_traced_step_start("verify", False, rows.layout)
+                fill_row_fields(metadata, rows.expand(_row_fields_tensors))
+                metadata.rows_in_trace = None
             if getattr(metadata, "engram", None) is None:
                 yield
                 return
@@ -2981,6 +3235,7 @@ class DSV41TPUAttnBackend(AttentionBackend):
         self.dp_rows_uniform = dp_rows_uniform(forward_batch)
         self.tail_source_kv_layer_id = None
         self.final_hc_state = None
+        self.decoder_stop_layer = None
         slot_tables, self._slot_tables = self._slot_tables, None
         mode = forward_batch.forward_mode
         if in_idle_step() and (mode.is_target_verify() or mode.is_decode()):
@@ -3019,12 +3274,42 @@ class DSV41TPUAttnBackend(AttentionBackend):
     def _build_forward_metadata(
         self, forward_batch: ForwardBatch, *, slot_tables: Optional[SlotTables]
     ) -> DSV41TPUForwardMetadata:
-        decoder_replay = self._uses_decoder_replay(forward_batch)
-        if _stageb_memo():
-            return self._memo_forward_metadata(
-                forward_batch, slot_tables=slot_tables, decoder_replay=decoder_replay
+        # SGLANG_TPU_DSV41_STEP_START_ROW_FIELDS, read on this backend's first
+        # build (process configuration).
+        on = self.__dict__.get("_row_fields_on")
+        if on is None:
+            on = self.__dict__["_row_fields_on"] = _step_start_row_fields()
+        if on:
+            return self._owned_build_forward_metadata(
+                forward_batch, slot_tables=slot_tables
             )
-        return self._full_forward_metadata(
+        # The plain build, inline (as _build_forward_metadata_inner) so the
+        # flag-off path makes no extra call.
+        decoder_replay = self._uses_decoder_replay(forward_batch)
+        return self._memo_forward_metadata(
+            forward_batch, slot_tables=slot_tables, decoder_replay=decoder_replay
+        )
+
+    def _owned_build_forward_metadata(
+        self, forward_batch: ForwardBatch, *, slot_tables: Optional[SlotTables]
+    ) -> DSV41TPUForwardMetadata:
+        """SGLANG_TPU_DSV41_STEP_START_ROW_FIELDS: the build with this backend
+        owning its row op calls (offers taken, served layouts recorded)."""
+        prior, _ROW_FIELDS_OWNER[0] = _ROW_FIELDS_OWNER[0], self
+        try:
+            return self._build_forward_metadata_inner(
+                forward_batch, slot_tables=slot_tables
+            )
+        finally:
+            _ROW_FIELDS_OWNER[0] = prior
+            # An offer this forward did not take is never taken later.
+            self.__dict__.pop("_row_fields_offer", None)
+
+    def _build_forward_metadata_inner(
+        self, forward_batch: ForwardBatch, *, slot_tables: Optional[SlotTables]
+    ) -> DSV41TPUForwardMetadata:
+        decoder_replay = self._uses_decoder_replay(forward_batch)
+        return self._memo_forward_metadata(
             forward_batch, slot_tables=slot_tables, decoder_replay=decoder_replay
         )
 
@@ -3058,24 +3343,24 @@ class DSV41TPUAttnBackend(AttentionBackend):
         slot_tables: Optional[SlotTables],
         decoder_replay: bool,
     ) -> DSV41TPUForwardMetadata:
-        """SGLANG_TPU_DSV41_STAGEB_MEMO: a spec draft / verify forward's metadata
+        """The device-row plan memo: a spec draft / verify forward's metadata
         from this backend's plan for its slots and bucket when every input the plan
         was decided from repeats, else the full build (recording its plan).
 
         Why reuse is exact: the full build up to the row op is a function of the
         memo key (mode, bucket rows, real rows, width, host slots, the batch
         tensors' shapes / dtypes / devices, the switches), the prebuilt slot
-        tables (the same object: SLOT_TABLE_CACHE returns a new one whenever the
+        tables (the same object: the slot-table cache returns a new one whenever the
         slots, page starts or gathered width change), the pool's ring floors of
         these slots (identity, _version, values) and the KV-length bound (checked
         here per forward against the tables' bound and the ring gate); the plan's
         uploads are only read (their _version is checked). Positions and cache
         slots go through the same row op call with the same layout inputs."""
-        memo = self.__dict__.get("_stageb_memo")
+        memo = self.__dict__.get("_row_plan_memo")
         if memo is None:
-            memo = self._stageb_memo = collections.OrderedDict()
-        stats = _STAGEB_MEMO_STATS
-        key, slots, why = _stageb_key(forward_batch, slot_tables, decoder_replay)
+            memo = self._row_plan_memo = collections.OrderedDict()
+        stats = _ROW_PLAN_MEMO_STATS
+        key, slots, why = _row_plan_key(forward_batch, slot_tables, decoder_replay)
         if key is None:
             stats["bypass"] += 1
             return self._full_forward_metadata(
@@ -3083,32 +3368,23 @@ class DSV41TPUAttnBackend(AttentionBackend):
             )
         swa = self.token_to_kv_pool.swa_valid_from
         plan = memo.get(key)
-        check = None
         if plan is None:
             why = "first"
         else:
-            why, plan = _stageb_plan_stale(plan, forward_batch, slot_tables, swa, slots)
-            if why is None and not _stageb_servable(plan, forward_batch):
+            why, plan = _row_plan_stale(plan, forward_batch, slot_tables, swa, slots)
+            if why is None and not _row_plan_servable(plan, forward_batch):
                 # The full build then takes (and logs) the traced path.
                 why = "unwarmed"
             if why is None:
-                from sglang_tpu.envs import envs as tpu_envs
-
-                every = tpu_envs.SGLANG_TPU_DSV41_STAGEB_MEMO_CHECK_EVERY.get()
-                stats["checked"] += 1
-                if every > 0 and stats["checked"] % every == 0:
-                    check, why = plan, "check"
-                else:
-                    metadata = _stageb_run(plan, forward_batch)
-                    if metadata is not None:
-                        memo[key] = plan
-                        memo.move_to_end(key)
-                        stats["hit"] += 1
-                        _log_stageb_memo(True, "hit")
-                        return metadata
-                    why = "unwarmed"
-            if check is None:
-                del memo[key]
+                metadata = _row_plan_run(plan, forward_batch)
+                if metadata is not None:
+                    memo[key] = plan
+                    memo.move_to_end(key)
+                    stats["hit"] += 1
+                    _log_row_plan_memo(True, "hit")
+                    return metadata
+                why = "unwarmed"
+            del memo[key]
         sink: dict = {}
         metadata = self._full_forward_metadata(
             forward_batch,
@@ -3116,23 +3392,15 @@ class DSV41TPUAttnBackend(AttentionBackend):
             decoder_replay=decoder_replay,
             plan_sink=sink,
         )
-        fresh, not_kept = _stageb_plan(sink, slot_tables, swa, slots)
-        if check is not None:
-            _check_stageb_plan(check, fresh)
-            # Keep the checked plan (with any refreshed floors _version), most recent.
-            memo[key] = check
-            memo.move_to_end(key)
-            stats["hit"] += 1
-            _log_stageb_memo(True, "check")
-            return metadata
+        fresh, not_kept = _recorded_row_plan(sink, slot_tables, swa, slots)
         if fresh is not None:
             memo[key] = fresh
-            if len(memo) > _STAGEB_MEMO_CAPACITY:
+            if len(memo) > _ROW_PLAN_MEMO_CAPACITY:
                 memo.popitem(last=False)
         else:
             why = f"{why}+{not_kept}"
         stats["miss"] += 1
-        _log_stageb_memo(False, why)
+        _log_row_plan_memo(False, why)
         return metadata
 
     def scheduled_decoder_rows(self, batch, *, folds: bool) -> int:
@@ -3145,12 +3413,10 @@ class DSV41TPUAttnBackend(AttentionBackend):
         return scheduled_decoder_rows(batch, folds=folds)
 
     def _uses_decoder_replay(self, forward_batch: ForwardBatch) -> bool:
-        # MIXED only as a fused prefill + verify forward (its verify requests
-        # keep every row); unfused MIXED is not served (validated at startup).
-        mode = forward_batch.forward_mode
+        # MIXED (prefill + decode rows) is not served (validated at startup).
         return (
             self.decoder_replay
-            and (mode == ForwardMode.EXTEND or (mode.is_mixed() and _fused_mixed()))
+            and forward_batch.forward_mode == ForwardMode.EXTEND
             and not getattr(forward_batch, "encoder_swa_replay", False)
         )
 
@@ -3173,6 +3439,9 @@ class DSV41TPUAttnBackend(AttentionBackend):
     # TAIL_AT_SOURCE bucket-0 fast path: the slot decoder_replay arms around its
     # truncated layer loop for the final HcState (record_final_hc_state).
     final_hc_state: Optional[list] = None
+    # Bucket-0 fast path: the layer the truncated loop stops before; the last
+    # boundary's gates for that layer's attention are never read.
+    decoder_stop_layer: Optional[int] = None
 
     @property
     def skips_decoder(self) -> bool:
@@ -3406,6 +3675,8 @@ class DSV41TPUAttnBackend(AttentionBackend):
             kv = layer.kv_norm(kv)
         if not kv_roped:
             kv = apply_rope(kv, positions, layer.freqs_cis)
+        if getattr(self, "_attn_tp8", False):
+            check_local_heads(q.shape[1], layer.n_local_heads, "prepare_mqa_qkv")
         if q_out is not None:
             q_out.copy_(q)
             q = q_out
@@ -3705,15 +3976,9 @@ class DSV41TPUAttnBackend(AttentionBackend):
     def _attention_cos_sin(
         self, table: torch.Tensor, metadata: DSV41TPUForwardMetadata
     ) -> torch.Tensor:
-        """The attention ops' ``cos_sin``: the RoPE table, or with
-        SGLANG_TPU_DSV41_CSA2_SHARED_ROPE_ROWS its inverse rotation at this
-        forward's positions, gathered once per table instead of in every op
-        Same values: the ops build exactly this from the
-        table."""
-        from sglang_tpu.envs import envs as tpu_envs
-
-        if not tpu_envs.SGLANG_TPU_DSV41_CSA2_SHARED_ROPE_ROWS.get():
-            return table
+        """The attention ops' ``cos_sin``: the RoPE table's inverse rotation at
+        this forward's positions, gathered once per table instead of in every
+        op. Same values: the ops build exactly this from the table."""
         key = id(table)
         rows = metadata.inverse_rope.get(key)
         if rows is None:
@@ -3773,6 +4038,8 @@ class DSV41TPUAttnBackend(AttentionBackend):
         returned kv; this backend always owns the SWA write."""
         if not q.shape[0]:
             return q.new_empty(q.shape[0], q.shape[1], layer.v_head_dim)
+        if getattr(self, "_attn_tp8", False):
+            check_local_heads(q.shape[1], layer.tp_q_head_num, "CSA2 attention")
         metadata = self.get_or_create_metadata(forward_batch)
         pool = self.token_to_kv_pool
         layer_id = layer.layer_id
@@ -3802,8 +4069,14 @@ class DSV41TPUAttnBackend(AttentionBackend):
                 records = torch.cat((records, plan.history_dst, plan.commit_dst))
             swa.copy_(self._publish_swa(metadata, swa, records, kv))
 
+        from sglang_tpu.models.deepseek_v41.attention_tp import SINK_ROW
+
+        row = getattr(layer, SINK_ROW, None)
         if attn_sink is None:
             sink = torch.zeros(q.shape[1], dtype=torch.float32, device=q.device)
+        elif row is not None and row.shape[-1] == q.shape[1]:
+            # SGLANG_TPU_DSV41_ATTN_SINK_ROW: the bound (1, heads) local sink.
+            sink = row
         else:
             sink = attn_sink[: q.shape[1]].float().contiguous()
         cos_sin = self._attention_cos_sin(

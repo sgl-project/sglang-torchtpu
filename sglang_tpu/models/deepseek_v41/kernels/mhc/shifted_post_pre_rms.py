@@ -69,6 +69,35 @@ def is_supported_shape(t: int, m: int, d: int) -> bool:
     return t > 0 and t % 16 == 0 and m == 4 and d == 5120
 
 
+_RESIDUAL_ALIAS_LOGGED: set = set()
+
+
+def _residual_alias(flat: jax.Array, rows_in: int, width: int) -> dict:
+    """SGLANG_TPU_DSV41_MHC_RESIDUAL_ALIAS: at decode shapes (rows_in, padded to
+    16, at most VMEM_SEAM_MAX_ROWS), write the updated residual into the incoming
+    residual's HBM buffer (input 1 -> output 0). Without it XLA can place the small
+    output in VMEM and evict it with a separate copy right after the call. Each
+    tile is read before its rows are written, so the update is the same bytes in
+    place (bitwise). Larger (prefill) residuals never fit VMEM: left unaliased, so
+    a caller that keeps the old residual pays no extra HBM copy there."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_MHC_RESIDUAL_ALIAS.get():
+        return {}
+    used = -(-rows_in // 16) * 16 <= VMEM_SEAM_MAX_ROWS
+    if (rows_in, used) not in _RESIDUAL_ALIAS_LOGGED:
+        _RESIDUAL_ALIAS_LOGGED.add((rows_in, used))
+        import logging
+
+        logging.getLogger(__name__).info(
+            "[dsv41] site=mhc_residual_alias rows=%d used=%s", rows_in, used
+        )
+    if not used:
+        return {}
+    assert flat.shape == (rows_in, width)
+    return {1: 0}
+
+
 def _token_tile(t: int) -> int:
     """Tokens per pipelined tile: 32-token mix groups, else 16 (T % 32 != 0)."""
     for tile in (128, 96, 32, 80, 48, 16):
@@ -560,6 +589,7 @@ def shifted_post_pre_rms(
                 else ()
             ),
         ],
+        input_output_aliases=_residual_alias(flat, rows_in, width),
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=tuning.vmem_limit_bytes,
             allow_input_fusion=(False, False, False, False, False, False)
@@ -732,7 +762,7 @@ def six_rows_mode(rows: int, path: str = "shifted") -> bool:
 
 # SGLANG_TPU_DSV41_DECODE_VMEM_SEAM: seams up to this many (16-padded) rows take
 # x unpinned. Matches the o-proj's DECODE_TILE: an unpinned seam without the
-# o-proj's VMEM headroom only moves the copies (x0.9936).
+# o-proj's VMEM headroom only moves the copies.
 VMEM_SEAM_MAX_ROWS = 64
 _VMEM_SEAM_LOGGED: set = set()
 

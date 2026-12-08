@@ -50,7 +50,6 @@ from sglang_tpu.models.deepseek_v41.request_window import (
     extend_batch_rows,
     ring_rows,
     window_buffer_pages,
-    window_chunk_tokens,
 )
 
 try:
@@ -122,6 +121,36 @@ def num_index_pages(full_size: int, ratio: int) -> int:
     return num_main_records(full_size, ratio) // PAGE_RECORDS
 
 
+# The SparseCore gathers these buffers; one tensor may not exceed 16 GiB (e.g.
+# s32[124245632, 128] = 63.6 GB fails in decoder warmup).
+SPARSECORE_TENSOR_BYTES_MAX = 16 << 30
+
+
+def check_sparsecore_tensor(
+    *, what: str, ratio: int, layers, full_size: int, rows_of, row_bytes: int
+) -> None:
+    """Raise before allocation if rows_of(full_size) rows of row_bytes exceed the
+    SparseCore per-tensor limit, naming the buffer, its source layers and the
+    largest pool (full_size, i.e. --max-total-tokens) that fits."""
+    rows = rows_of(full_size)
+    if rows * row_bytes <= SPARSECORE_TENSOR_BYTES_MAX:
+        return
+    lo, hi = 0, full_size
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if rows_of(mid) * row_bytes <= SPARSECORE_TENSOR_BYTES_MAX:
+            lo = mid
+        else:
+            hi = mid - 1
+    raise ValueError(
+        f"DSV4.1 {what} for compress ratio {ratio} (source layers "
+        f"{list(layers) if layers is not None else '?'}) would be {rows} rows x "
+        f"{row_bytes} B = {rows * row_bytes / 1e9:.1f} GB, over the SparseCore "
+        f"{SPARSECORE_TENSOR_BYTES_MAX >> 30} GiB per-tensor limit; the pool's "
+        f"full_size is {full_size} tokens: cap --max-total-tokens at {lo} or less"
+    )
+
+
 def uses_dsv41_pool(compress_ratios: Sequence[int]) -> bool:
     """Whether a DeepSeek-V4 family model needs this pool (ratio 1 or 2 layers)."""
     return any(ratio in LOW_RATIOS for ratio in compress_ratios)
@@ -181,9 +210,18 @@ class DSV41TPUMainKVPool(DeepSeekV4SingleKVPool):
         enable_memory_saver: bool,
         qk_nope_head_dim: int,
         qk_rope_head_dim: int,
+        source_layers=None,
     ):
         self.ratio = ratio
         self.num_records = num_main_records(full_size, ratio)
+        check_sparsecore_tensor(
+            what="main-record KV buffer",
+            ratio=ratio,
+            layers=source_layers,
+            full_size=full_size,
+            rows_of=lambda n: num_main_records(n, ratio),
+            row_bytes=WORD_LANES * 4,
+        )
         super().__init__(
             full_size // ratio,
             FULL_PAGE_TOKENS // ratio,
@@ -522,6 +560,7 @@ class DSV41TPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             enable_memory_saver=enable_memory_saver,
             qk_nope_head_dim=self.qk_nope_head_dim,
             qk_rope_head_dim=self.qk_rope_head_dim,
+            source_layers=(getattr(self, "sources_by_ratio", None) or {}).get(ratio),
         )
 
     def _make_indexer_pool(
@@ -618,8 +657,8 @@ class DSV41TPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         """KVHandback hook (KV swap): the compress-state rings are now executable
         outputs, whose form differs from the buffers the slot clear was
         precompiled on at construction; compile it again on them now (during
-        warmup) rather than on a request's first clear while serving (c256
-        pair #2: two post-ready tt_jit_index_copy_as_strided compiles).
+        warmup) rather than on a request's first clear while serving (otherwise
+        tt_jit_index_copy_as_strided compiles after the server is ready).
 
         Assumes every executable returns the rings in one form (their public
         shape/strides are checked by the swap; the internal form is not), and
@@ -887,7 +926,7 @@ def get_tpu_dsv41_swa_fixed_bytes(original, configurator) -> float:
         return fixed
     tpu_window = window_bytes(
         num_slots=configurator.requested_max_running_requests_per_worker + 1,
-        chunk_tokens=window_chunk_tokens(get_schedule().chunked_prefill_size),
+        chunk_tokens=get_schedule().chunked_prefill_size or 0,
         num_layers=configurator.num_layers_total,
     )
     slots = configurator.requested_max_running_requests_per_worker + 1

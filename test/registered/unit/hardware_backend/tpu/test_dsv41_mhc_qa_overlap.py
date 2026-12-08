@@ -1,22 +1,18 @@
-"""SGLANG_TPU_DSV41_MHC_QA_OVERLAP: off, the mHC boundaries lower to the base
-tree's programs (jaxpr and Mosaic bodies, source locations included); on, both
-G-B-lite paths trace and lower at every decode bucket and log their engagement.
-Device bitwise checks live in test/registered/tpu/unit/test_dsv41_shifted_mhc.py.
+"""The mHC boundary's qa overlap schedule (qa weight issued after the input
+copies, qa epilogue before the gate projection): both qa boundary paths trace
+and lower at every decode bucket, and only the boundary kernel's schedule moves
+against the plain schedule. Device bitwise checks live in
+test/registered/tpu/unit/test_dsv41_shifted_mhc.py.
 
     PYTHONPATH=<tree>/python:<tree> python -m pytest -q <this file>
 """
 
 import base64
-import contextlib
-import hashlib
 import importlib.util
 import json
 import os
 import re
-import shutil
-import subprocess
 import sys
-import tempfile
 import types
 import unittest
 
@@ -28,8 +24,6 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=300, suite="base-a-test-cpu")
 
 _HAS_JAX = importlib.util.find_spec("jax") is not None
-# The commit this flag was added on; the inertness test skips without it.
-BASE = "c45c3e542f"
 ROWS = (6, 12, 24, 48, 96)
 # (SIX_ROWS, DECODE_VMEM_SEAM) settings each bucket is lowered under.
 SEAM_MODES = ((False, False), (True, True))
@@ -103,22 +97,23 @@ def _fn(path):
     return lambda *a: qa._boundary_qa_rope(*a, *EPS, 1280, 1e-6)
 
 
-def _lowered(path, t, *, six, seam, overlap=None):
+def _lowered(path, t, *, six, seam, overlap=True):
     """(jaxpr, Mosaic kernel bodies with the tree root path normalized)."""
+    from unittest import mock
+
     import jax
 
     import sglang_tpu
     from sglang_tpu import pallas_export as pe
     from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.models.deepseek_v41 import qa_chain_op as qa
 
     root = os.path.dirname(os.path.dirname(os.path.abspath(sglang_tpu.__file__)))
+    mode = qa._qa_overlap_mode if overlap else (lambda chunks: False)
     with (
         tpu_envs.SGLANG_TPU_DSV41_MHC_SIX_ROWS.override(six),
         tpu_envs.SGLANG_TPU_DSV41_DECODE_VMEM_SEAM.override(seam),
-        # None leaves the flag to its default (the base tree has no flag).
-        contextlib.nullcontext()
-        if overlap is None
-        else tpu_envs.SGLANG_TPU_DSV41_MHC_QA_OVERLAP.override(overlap),
+        mock.patch.object(qa, "_qa_overlap_mode", mode),
         pe.tpu_info_for_cpu_export(),
     ):
         args = _args(t, path)
@@ -141,25 +136,6 @@ def _lowered(path, t, *, six, seam, overlap=None):
     return jaxpr, bodies
 
 
-def _digest(path, t, *, six, seam):
-    jaxpr, bodies = _lowered(path, t, six=six, seam=seam)
-    return [
-        hashlib.sha256(str(jaxpr).encode()).hexdigest(),
-        [hashlib.sha256(b).hexdigest() for b in bodies],
-    ]
-
-
-def _dump_off():
-    """{bucket: digest} of every boundary path with the flag off (its default)."""
-    out = {}
-    for six, seam in SEAM_MODES:
-        for path in ("shifted", "qa", "qa_rope"):
-            for t in ROWS:
-                key = f"{path} t={t} six={six} seam={seam}"
-                out[key] = _digest(path, t, six=six, seam=seam)
-    return out
-
-
 def _patched_device_kind():
     from unittest import mock
 
@@ -176,43 +152,6 @@ def _needs_jax_011(test):
 
 
 @unittest.skipUnless(_HAS_JAX, "requires JAX")
-class QaOverlapModeTest(unittest.TestCase):
-    def setUp(self):
-        _use_torch_tpu_stub(self)
-
-    def test_off_by_default_and_silent(self):
-        from sglang_tpu.envs import envs as tpu_envs
-        from sglang_tpu.models.deepseek_v41 import qa_chain_op as qa
-
-        qa._OVERLAP_LOGGED.clear()
-        with tpu_envs.SGLANG_TPU_DSV41_MHC_QA_OVERLAP.override(False):
-            with self.assertNoLogs(qa.__name__, level="INFO"):
-                self.assertFalse(qa._qa_overlap_mode(6, "boundary_qa", 7))
-
-    def test_logged_once_per_rows_and_path(self):
-        from sglang_tpu.envs import envs as tpu_envs
-        from sglang_tpu.models.deepseek_v41 import qa_chain_op as qa
-
-        qa._OVERLAP_LOGGED.clear()
-        with tpu_envs.SGLANG_TPU_DSV41_MHC_QA_OVERLAP.override(True):
-            with self.assertLogs(qa.__name__, level="INFO") as logs:
-                self.assertTrue(qa._qa_overlap_mode(6, "boundary_qa_rope", 7))
-                self.assertTrue(qa._qa_overlap_mode(6, "boundary_qa_rope", 7))
-                self.assertTrue(qa._qa_overlap_mode(6, "boundary_qa", 7))
-                # More weight chunks than the entry issues: keep today's epilogue.
-                self.assertFalse(qa._qa_overlap_mode(96, "boundary_qa", 9))
-        name = qa.__name__
-        self.assertEqual(
-            logs.output,
-            [
-                f"INFO:{name}:[dsv41] site=mhc_qa_overlap used=True rows=6 path=boundary_qa_rope",
-                f"INFO:{name}:[dsv41] site=mhc_qa_overlap used=True rows=6 path=boundary_qa",
-                f"INFO:{name}:[dsv41] site=mhc_qa_overlap used=False rows=96 path=boundary_qa why=chunks=9",
-            ],
-        )
-
-
-@unittest.skipUnless(_HAS_JAX, "requires JAX")
 class QaOverlapLoweringTest(unittest.TestCase):
     def setUp(self):
         _needs_jax_011(self)
@@ -221,97 +160,19 @@ class QaOverlapLoweringTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def test_on_lowers_every_bucket_and_logs(self):
-        from sglang_tpu.models.deepseek_v41 import qa_chain_op as qa
-
+    def test_lowers_every_bucket(self):
         for six, seam in SEAM_MODES:
             for path in ("qa", "qa_rope"):
                 for t in ROWS:
                     label = (path, t, six, seam)
-                    qa._OVERLAP_LOGGED.clear()
-                    with self.assertLogs(qa.__name__, level="INFO") as logs:
-                        on = _lowered(path, t, six=six, seam=seam, overlap=True)
+                    on = _lowered(path, t, six=six, seam=seam, overlap=True)
                     off = _lowered(path, t, six=six, seam=seam, overlap=False)
-                    site = "boundary_qa_rope" if path == "qa_rope" else "boundary_qa"
-                    site += "/six_rows" * (six and t in (6, 12, 24))
-                    site += "/vmem_seam" * (seam and t <= 64)
-                    self.assertIn(
-                        f"[dsv41] site=mhc_qa_overlap used=True rows={t} path={site}",
-                        "\n".join(logs.output),
-                        label,
-                    )
                     # Same outputs; only the boundary kernel's schedule moves.
                     self.assertEqual(len(on[1]), len(off[1]), label)
                     self.assertNotEqual(on[1][0], off[1][0], label)
                     self.assertEqual(on[1][1:], off[1][1:], label)
                     self.assertEqual(on[0].out_avals, off[0].out_avals, label)
 
-    def test_off_matches_the_base_tree(self):
-        """Flag off, every boundary path lowers byte for byte as on BASE, so the
-        line-number-carrying kernel sources did not shift."""
-        import sglang_tpu
-
-        here = os.path.dirname(os.path.dirname(sglang_tpu.__file__))
-        # Both trees at same-length paths: the kernel bodies carry them.
-        with tempfile.TemporaryDirectory() as scratch:
-            base_tree, head_tree = (os.path.join(scratch, n) for n in ("base", "head"))
-            shutil.copytree(
-                os.path.join(here, "sglang_tpu"),
-                os.path.join(head_tree, "sglang_tpu"),
-                ignore=shutil.ignore_patterns("__pycache__"),
-            )
-            os.makedirs(base_tree)
-            try:
-                archive = subprocess.run(
-                    ["git", "-C", here, "archive", BASE, "sglang_tpu"],
-                    capture_output=True,
-                    check=True,
-                    stdin=subprocess.DEVNULL,
-                    timeout=120,
-                ).stdout
-                subprocess.run(
-                    ["tar", "-x", "-C", base_tree],
-                    input=archive,
-                    check=True,
-                    timeout=120,
-                )
-            except (OSError, subprocess.SubprocessError):
-                self.skipTest(f"base tree {BASE} not available")
-            digests = [self._dump_in(tree) for tree in (base_tree, head_tree)]
-        self.assertEqual(len(digests[0]), 3 * len(ROWS) * len(SEAM_MODES))
-        for key, want in digests[0].items():
-            self.assertEqual(digests[1][key], want, key)
-
-    def _dump_in(self, tree):
-        """_dump_off in a fresh interpreter importing sglang_tpu from ``tree``."""
-        import sglang
-
-        env = dict(os.environ)
-        env["PYTHONPATH"] = os.pathsep.join(
-            [tree, os.path.dirname(os.path.dirname(sglang.__file__))]
-            + [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
-        )
-        env.pop("SGLANG_TPU_DSV41_MHC_QA_OVERLAP", None)
-        result = subprocess.run(
-            [sys.executable, os.path.abspath(__file__), "--dump-off"],
-            capture_output=True,
-            text=True,
-            env=env,
-            cwd=tempfile.gettempdir(),
-            stdin=subprocess.DEVNULL,
-            timeout=1200,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr[-4000:])
-        return json.loads(result.stdout.strip().splitlines()[-1])
-
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--dump-off"]:
-        import logging
-
-        logging.disable(logging.CRITICAL)
-        _stub_torch_tpu()
-        with _patched_device_kind():
-            print(json.dumps(_dump_off()))
-    else:
-        unittest.main()
+    unittest.main()

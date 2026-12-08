@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU tests: SGLANG_TPU_DSV41_SLOT_TABLE_HOST_CHECK decides SLOT_TABLE_CACHE's
-hit / stale with NumPy views of the host req_to_token rows instead of a torch
-gather + torch.equal, with decisions identical to the torch check.
+"""CPU tests: SLOT_TABLE_CACHE decides hit / stale with NumPy views of the host
+req_to_token rows instead of a torch gather + torch.equal, with decisions
+identical to the torch check.
 
 Equivalence is shown by lockstep replay: two backends share one host page table
-(the same req_to_token tensor), one with the host check off (today's torch
-check) and one with it on; every slot mutation the scheduler makes (append,
+(the same req_to_token tensor), one forced onto the torch check (the host check
+always falling back) and one with the host check; every slot mutation the scheduler makes (append,
 page added, free, slot reuse with other or identical pages, window slide,
 retract / abort with a cleared tail, a remapped page, req-pool index reuse and
 reordering, bucket padding, page-table swap, an in-place write on a cached
@@ -14,7 +14,9 @@ the public entry (slot_metadata.prepare, then init_forward_metadata). Per call
 the hit / miss / stale / written decision, which cached object is returned and
 the tables' values must match."""
 
+import contextlib
 import random
+from unittest import mock
 
 import pytest
 import torch
@@ -43,7 +45,14 @@ DECISIONS = ("written", "stale", "hit", "miss", "bypass")
 
 
 def _flags(host_check: bool):
-    return _c4_flags(True, SGLANG_TPU_DSV41_SLOT_TABLE_HOST_CHECK=host_check)
+    """The c4 flags; without ``host_check`` every lookup takes the torch check."""
+    stack = contextlib.ExitStack()
+    stack.enter_context(_c4_flags(True))
+    if not host_check:
+        stack.enter_context(
+            mock.patch.object(ab, "_host_starts_equal", lambda *a, **k: None)
+        )
+    return stack
 
 
 class _Lockstep:
@@ -83,6 +92,7 @@ class _Lockstep:
         host = {
             k: d_new.pop(k) for k in ("host_checked", "host_fallback") if k in d_new
         }
+        d_old.pop("host_fallback", None)  # every torch-check lookup
         assert d_old == d_new, (slots, seq_lens, d_old, d_new)
         assert p_old == p_new, (slots, seq_lens, p_old, p_new)
         _assert_same_tables(t_old, t_new)
@@ -362,24 +372,16 @@ def test_host_check_falls_back_when_it_cannot_alias():
     assert ab._host_starts_equal(r2t, (1, 2), 2, e._replace(starts_rows=None)) is None
 
 
-def test_off_is_inert_and_engagement_line(caplog):
+def test_engagement_line(caplog):
     import logging
 
     pool = Pool(seed=1)
     _admit(pool, 3, 500)
     be = _backend(pool, draft=False)
-    with _c4_flags(True):
-        for _ in range(3):
-            slot_metadata.prepare(be, torch.tensor([3]), kv_len_bound=500 + ROWS)
     s = ab._SLOT_TABLE_CACHE_STATS
-    assert s["host_checked"] == s["host_fallback"] == 0 and s["hit"] == 2
-    assert all(e.starts_rows is None for e in be._slot_table_cache.values())
-    be2 = _backend(pool, draft=False)
     with caplog.at_level(logging.INFO, logger=ab.logger.name), _flags(True):
-        for k in s:
-            s[k] = 0
         for _ in range(1000):
-            slot_metadata.prepare(be2, torch.tensor([3]), kv_len_bound=500 + ROWS)
+            slot_metadata.prepare(be, torch.tensor([3]), kv_len_bound=500 + ROWS)
     assert s["host_checked"] == 999 and s["hit"] == 999
     assert "site=slot_table_host_check used=True checked=999 fallback=0" in caplog.text
 

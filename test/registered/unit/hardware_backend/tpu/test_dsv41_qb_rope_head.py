@@ -194,7 +194,19 @@ def test_prepare_pair_half(monkeypatch, half, tpu7x):
         _bits(getattr(layer, qb_rope_head.PAIR_HEAD_ATTR)),
         _bits(layer.wq_b.weight[:, other : other + 4096]),
     )
-    assert built == [(8, 1, True)]
+    assert built == [(8, 1, True, False)]
+    # With QB_ROPE_PAIR_FUSED the head prepare registers the fused head variant,
+    # the one maybe_project calls.
+    built.clear()
+    fresh = DeepseekV4ForCausalLM()
+    for layer in fresh.layers:
+        layer.register_buffer(qb_rope_pair.IDS_ATTR, ids, persistent=False)
+    with (
+        tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_RESIDENT_HEAD.override(True),
+        tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_PAIR_FUSED.override(True),
+    ):
+        assert qb_rope_head.prepare_model(fresh) == 2
+    assert built == [(8, 1, True, True)]
 
 
 def test_env_off_builds_nothing():

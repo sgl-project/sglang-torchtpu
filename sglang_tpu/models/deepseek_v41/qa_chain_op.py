@@ -1,18 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
-"""G-B-lite: the MoE -> next attention mHC boundary with the next layer's
+"""The MoE -> next attention mHC boundary with the next layer's
 attention input chain (wqkv_a W8A8 + q/kv RMSNorm) fused into the same Pallas
 call (SGLANG_TPU_DSV41_MHC_QA_EPILOGUE).
 
 The mHC dispatch on ``deepseek_v4_mhc._post_fusion`` calls ``try_boundary_qa``
-first for single-tile row counts. It reuses #2411's packed mix-weight buffer
+first for single-tile row counts. It reuses the shifted-mHC packed mix-weight buffer
 and owner reference on the next norm (ops/mhc.py), runs the boundary kernel
 with the qa_chain epilogue (kernels/qa_chain.py), and stashes (q_lora, kv) for
 the next attention's ``prepare_mqa_qkv`` under the identity of the normed
 input it returns. kv RoPE stays the existing call there, or with
 SGLANG_TPU_DSV41_QA_KV_ROPE runs in the epilogue on the forward's positions and
 the attention's RoPE table (the same f32 math over the bf16 normed kv).
-
-c4 XProf (6 rows/rank, padded to 16): -0.41 ms per verify; GSM8K-1319 0.919.
 
 PEP 563 must stay off so cpu_export_jax_op sees real jax.Array annotations.
 """
@@ -36,7 +34,6 @@ _OP = None
 _ROPE_OP = None
 _OP_LOCK = Lock()
 _ENGAGEMENT_LOGGED: set = set()
-_OVERLAP_LOGGED: set = set()
 # id(normed attention input) -> (weakref to it, q_lora, kv): the boundary's
 # chain results, taken by that attention's prepare_mqa_qkv in the same trace.
 _PRECOMPUTED: dict = {}
@@ -47,8 +44,8 @@ def padded_rows(rows: int) -> int:
 
 
 def _log_engagement(rows: int, used: bool, why: str = "") -> None:
-    """Once per (rows, used, why): a shape gate falling back silently has hidden
-    a kernel arm before."""
+    """Once per (rows, used, why): a shape gate falling back silently has
+    hidden a kernel arm before."""
     key = (rows, used, why)
     if key not in _ENGAGEMENT_LOGGED:
         _ENGAGEMENT_LOGGED.add(key)
@@ -60,30 +57,14 @@ def _log_engagement(rows: int, used: bool, why: str = "") -> None:
         )
 
 
-def _qa_overlap_mode(rows: int, path: str, chunks: int) -> bool:
-    """SGLANG_TPU_DSV41_MHC_QA_OVERLAP, read at trace time. Logs once per
-    (rows, path) while the flag is on."""
+def _qa_overlap_mode(chunks: int) -> bool:
+    """Whether the boundary kernel issues the qa weight after the input copies
+    and runs the qa epilogue (all chunk waits, then its dots) before the gate
+    projection (bitwise identical). Needs every weight chunk issued at kernel
+    entry."""
     from sglang_tpu.models.deepseek_v41.kernels.qa_chain import DMA_DEPTH
 
-    if not tpu_envs.SGLANG_TPU_DSV41_MHC_QA_OVERLAP.get():
-        return False
-    # The wait-all epilogue needs every weight chunk issued at kernel entry.
-    used = chunks <= DMA_DEPTH
-    if (rows, path) not in _OVERLAP_LOGGED:
-        _OVERLAP_LOGGED.add((rows, path))
-        if used:
-            logger.info(
-                "[dsv41] site=mhc_qa_overlap used=%s rows=%d path=%s", used, rows, path
-            )
-        else:
-            logger.info(
-                "[dsv41] site=mhc_qa_overlap used=%s rows=%d path=%s why=chunks=%d",
-                used,
-                rows,
-                path,
-                chunks,
-            )
-    return used
+    return chunks <= DMA_DEPTH
 
 
 def _boundary_qa_body(
@@ -109,7 +90,7 @@ def _boundary_qa_body(
     rope_positions=None,
     rope_table=None,
 ):
-    """#2411's ``_shifted_jax`` plus the qa_chain epilogue, rows padded to 16.
+    """``shifted_post_pre_rms._shifted_jax`` plus the qa_chain epilogue, rows padded to 16.
     With ``rope_positions`` / ``rope_table`` the epilogue also RoPEs kv."""
     from sglang_tpu.models.deepseek_v41.kernels.mhc import shifted_post_pre_rms as mhc
     from sglang_tpu.models.deepseek_v41.kernels.qa_chain import (
@@ -122,11 +103,7 @@ def _boundary_qa_body(
     path = "boundary_qa_rope" if rope_table is not None else "boundary_qa"
     six_rows = mhc.six_rows_mode(t, path)
     unpinned = mhc.vmem_seam_mode(t if six_rows else rows, path)
-    overlap = _qa_overlap_mode(
-        t,
-        path + "/six_rows" * six_rows + "/vmem_seam" * unpinned,
-        qa_weight.shape[1] // CHUNK_N,
-    )
+    overlap = _qa_overlap_mode(qa_weight.shape[1] // CHUNK_N)
     if rows != t and not six_rows:
         # Zero rows stay finite (rsqrt(0 + eps) * 0) and are sliced off.
         y, residual, post, comb, pre = (
@@ -200,7 +177,7 @@ def _boundary_qa(
     q_rank: int,
     qa_eps: float,
 ) -> Tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
-    """#2411's ``_shifted_jax`` plus the qa_chain epilogue (kv without RoPE)."""
+    """``shifted_post_pre_rms._shifted_jax`` plus the qa_chain epilogue (kv without RoPE)."""
     return _boundary_qa_body(
         y,
         residual,
@@ -359,9 +336,11 @@ def register_boundary_qa_op() -> None:
 
 
 def _next_attention(next_boundary):
-    """(next HcSubLayer, its decoder's attention) from #2411's owner reference
-    on the next norm, or None. Resolved per call so direct compile sees the
-    live parameters."""
+    """(next HcSubLayer, its decoder's attention, qa weight [K, N] FP8, its
+    per-channel scale) from the shifted-mHC owner reference on the next norm
+    (ops/mhc.py), or None.
+    Target layers take their fused wqkv_a. Resolved per call so direct compile
+    sees the live parameters."""
     from sglang_tpu.models.deepseek_v41.ops import mhc as shifted
 
     owner = getattr(next_boundary.norm, shifted._OWNER, None)
@@ -371,9 +350,11 @@ def _next_attention(next_boundary):
     if layer is None:
         return None
     attn = layer._modules.get("self_attn")
-    if attn is None or "wqkv_a" not in attn._modules or not attn.fuse_wqa_wkv:
+    if attn is None:
         return None
-    return getattr(layer, owner[1]), attn
+    if "wqkv_a" not in attn._modules or not attn.fuse_wqa_wkv:
+        return None
+    return getattr(layer, owner[1]), attn, attn.wqkv_a.weight, attn.wqkv_a.weight_scale
 
 
 def try_boundary_qa(hc, y, residual, coefficients, next_boundary):
@@ -388,7 +369,7 @@ def try_boundary_qa(hc, y, residual, coefficients, next_boundary):
     if resolved is None:
         _log_engagement(rows, False, "layer")
         return None
-    next_hc, attn = resolved
+    next_hc, attn, weight, weight_scale = resolved
     from sglang_tpu.models.deepseek_v41.kernels.mhc.shifted_post_pre_rms import (
         _token_tile,
     )
@@ -396,7 +377,6 @@ def try_boundary_qa(hc, y, residual, coefficients, next_boundary):
     from sglang_tpu.models.deepseek_v41.ops import mhc as shifted
 
     packed = getattr(next_hc.norm, shifted._PACKED, None)
-    weight = attn.wqkv_a.weight
     padded = padded_rows(rows)
     if (
         rows == 0
@@ -411,7 +391,7 @@ def try_boundary_qa(hc, y, residual, coefficients, next_boundary):
         or next_hc.scale.dtype != torch.float32
         or next_hc.base.dtype != torch.float32
         or weight.dtype != torch.float8_e4m3fn
-        or attn.wqkv_a.weight_scale.numel() != weight.shape[1]
+        or weight_scale.numel() != weight.shape[1]
         or not supports(
             padded,
             weight.shape[0],
@@ -435,18 +415,19 @@ def try_boundary_qa(hc, y, residual, coefficients, next_boundary):
     if rope is not None and rope[0].shape[0] != rows:
         rope = None
     op, rope_args = (_op(), ()) if rope is None else (_rope_op(), rope)
+    scale, base = shifted.gate_params(next_boundary, next_hc)
     updated, next_post, next_comb, normalized, next_pre, q_lora, kv = op(
         y,
         residual.flatten(1),
         post,
         comb,
         packed,
-        next_hc.scale,
-        next_hc.base,
+        scale,
+        base,
         pre,
         next_boundary.norm.weight,
-        attn.wqkv_a.weight,
-        attn.wqkv_a.weight_scale,
+        weight,
+        weight_scale,
         attn.q_norm.weight,
         attn.kv_norm.weight,
         *rope_args,
@@ -458,7 +439,9 @@ def try_boundary_qa(hc, y, residual, coefficients, next_boundary):
         float(attn.eps),
     )
     _log_engagement(rows, True, "kv_rope" if rope is not None else "")
-    stash(normalized, q_lora, kv, roped=rope is not None)
+    # The bucket-0 loop stops before this attention: nobody takes the entry.
+    if not shifted.stops_before(next_boundary):
+        stash(normalized, q_lora, kv, roped=rope is not None)
     return HcState(
         updated.view_as(residual),
         pre,

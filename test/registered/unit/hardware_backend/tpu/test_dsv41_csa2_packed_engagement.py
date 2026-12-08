@@ -1,5 +1,5 @@
-"""SGLANG_TPU_DSV41_CSA2_PACKED_OPERANDS engagement: the CSA2 bridges read the flag at
-trace time and log site=csa2_packed_operands once per (call, rows, used)."""
+"""SGLANG_TPU_DSV41_CSA2_PACKED_OPERANDS: the CSA2 bridges read the flag at trace time;
+few-head full-T calls above the row cap take the unpacked form."""
 
 import unittest
 
@@ -12,20 +12,30 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class Csa2PackedEngagementTest(CustomTestCase):
-    def test_logged_once_per_call_rows_and_setting(self):
+    def test_few_heads_large_rows_take_the_unpacked_form(self):
+        """32 heads (attention TP2) above 512 rows: unpacked (the packed form's
+        staged metadata overflows scoped VMEM at a 16-row query block);
+        64 heads and small row counts keep the packed form; flag off stays off."""
         ops_csa2._PACKED_LOGGED.clear()
         flag = tpu_envs.SGLANG_TPU_DSV41_CSA2_PACKED_OPERANDS
-        with self.assertLogs(ops_csa2.__name__, "INFO") as logs:
-            with flag.override(True):
-                self.assertTrue(ops_csa2._packed_operands("swa", 24))
-                self.assertTrue(ops_csa2._packed_operands("swa", 24))
-                self.assertTrue(ops_csa2._packed_operands("gathered", 24))
-            with flag.override(False):
-                self.assertFalse(ops_csa2._packed_operands("swa", 24))
-        lines = [r for r in logs.output if "site=csa2_packed_operands" in r]
-        self.assertEqual(len(lines), 3, lines)
-        self.assertIn("call=swa rows=24 used=True", lines[0])
-        self.assertIn("call=swa rows=24 used=False", lines[2])
+        with flag.override(True):
+            self.assertFalse(ops_csa2._packed_operands("gathered", 1024, 32))
+            self.assertFalse(ops_csa2._packed_operands("gathered", 2048, 32))
+            self.assertTrue(ops_csa2._packed_operands("gathered", 512, 32))
+            self.assertTrue(ops_csa2._packed_operands("gathered", 24, 32))
+            self.assertTrue(ops_csa2._packed_operands("gathered", 1024, 64))
+            self.assertTrue(ops_csa2._packed_operands("gathered", 2048, 64))
+            self.assertTrue(ops_csa2._packed_operands("gathered", 2048))
+        with flag.override(False):
+            self.assertFalse(ops_csa2._packed_operands("gathered", 1024, 64))
+
+    def test_attend_gathered_passes_the_head_count(self):
+        """The full-T gathered call is the one that overflowed: it must give the
+        gate its head count."""
+        import inspect
+
+        src = inspect.getsource(ops_csa2._attend_gathered)
+        self.assertIn('_packed_operands("gathered", q.shape[0], q.shape[1])', src)
 
 
 if __name__ == "__main__":

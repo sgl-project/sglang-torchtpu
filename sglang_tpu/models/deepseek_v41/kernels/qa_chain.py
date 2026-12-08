@@ -38,8 +38,8 @@ from sglang_tpu.dsv4.rope import LANE, _cos_sin_lanes, _rotate_gptj
 MAX_TOKENS = 128
 # Column chunk of the streamed weight (lanes); N must be a multiple.
 CHUNK_N = 256
-# Weight chunks in flight. TPU XProf per call at c4: all 7 at entry 7.4 us,
-# 2 in flight 9.0 us (vs 4.9 us for the XLA wqkv_a linear alone).
+# Weight chunks in flight: issuing every chunk's DMA at entry beats a shallow
+# two-deep pipeline.
 DMA_DEPTH = 8
 _VMEM_LIMIT_BYTES = 48 * 1024 * 1024
 
@@ -146,7 +146,7 @@ def _grid_kernel(
     x_ref, w_ref, ws_ref, qn_ref, kvn_ref, cs_ref, q_ref, kv_ref, y_vmem, *, q_rank, eps
 ):
     """One CHUNK_N column tile per grid step; Pallas double-buffers the weight
-    tiles (fp8_linear_small_m's pipeline: 3.3 us at c4 on this shape). The
+    tiles (fp8_linear_small_m's pipeline). The
     norms and RoPE run once the last tile has landed."""
     j = pl.program_id(0)
     x_q, x_scale = _quantize(x_ref, w_ref.dtype)
@@ -230,7 +230,7 @@ def qa_chain_epilogue(
 ):
     """The chain as the mHC boundary's ``PostPreEpilogue`` on its VMEM value; it
     returns (q_lora, kv), kv RoPE'd when ``cos_sin`` rows are given. ``overlap``
-    waits all weight chunks, then runs the dots (SGLANG_TPU_DSV41_MHC_QA_OVERLAP)."""
+    waits all weight chunks, then runs the dots."""
     from sglang_tpu.models.deepseek_v41.kernels.mhc.shifted_post_pre_rms import (
         PostPreEpilogue,
     )

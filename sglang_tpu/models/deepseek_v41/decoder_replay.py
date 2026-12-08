@@ -110,12 +110,6 @@ def scheduled_decoder_rows(batch, *, folds: bool) -> int:
     if batch is None:
         return 0
     if getattr(batch, "mixed_verify", None) is not None:
-        from sglang_tpu.experimental.speculative.mixed_step import (
-            fused_mixed_forward,
-        )
-
-        if fused_mixed_forward():
-            return fused_mixed_decoder_rows(batch, folds=folds)
         # Run as halves, the prompt part's extend replays as any extend, and a
         # rank without one runs an idle extend.
         if not batch.forward_mode.is_extend():
@@ -125,21 +119,6 @@ def scheduled_decoder_rows(batch, *, folds: bool) -> int:
     if not batch.forward_mode.is_extend_without_speculative():
         return 0
     return scheduled_decoder_plan(batch, folds=folds).num_rows
-
-
-def fused_mixed_decoder_rows(batch, *, folds: bool) -> int:
-    """This rank's decoder rows of a fused mixed prefill + verify step: its
-    prompt part's rows as an extend plans them, plus every verify row (a verify
-    request keeps all its rows, ``plan_tail_rows``'s ``whole_from``)."""
-    from sglang.srt.speculative.mixed_verify import mixed_parts
-
-    plan = batch.mixed_verify
-    prompt, _ = mixed_parts(batch)
-    rows = plan.n_verify * plan.num_verify_rows
-    if prompt is not None and prompt.reqs:
-        folds = folds and getattr(prompt, "encoder_swa_reset", None) is not None
-        rows += scheduled_decoder_plan(prompt, folds=folds).num_rows
-    return rows
 
 
 def scheduled_decoder_plan(batch, *, folds: bool) -> DecoderRowPlan:
@@ -188,31 +167,106 @@ def decoder_rows_bucket(max_rows: int, token_bucket: int) -> int:
         return 0
     if max_rows > token_bucket:
         raise ValueError(f"{max_rows} decoder rows exceed the {token_bucket} bucket")
+    if decoder_tail_capped(token_bucket):
+        _check_tail_cap(max_rows, token_bucket)
     for bucket in DECODER_ROW_BUCKETS:
         if max_rows <= bucket < token_bucket:
             return bucket
     return token_bucket
 
 
-# A fused MIXED forward's decoder row buckets are this or its token bucket: each
-# decoder bucket is one more MIXED program per (verify bucket), and the 26-shape
-# grid of every DECODER_ROW_BUCKETS bucket OOM-killed warmup (j-881467b2).
-MIXED_DECODER_BUCKET = 256
+# SGLANG_TPU_DSV41_DECODER_TAIL_CAP: token buckets above the largest decoder
+# bucket (512) never run the full-width decoder bucket (decT). The decoder
+# layers' gathered candidate K (attention_backend._select_prepared) is ~4.33 MB
+# per decoder row: 2.2 GB at dec512, 8.86 GB at decT(2048), 17.7 GB at
+# decT(4096), over the SparseCore 16 GiB per-tensor cap. Each request keeps at
+# most DECODER_REPLAY_WINDOW decoder rows, so --prefill-max-requests <= 4 holds
+# a pure extend to 512 rows.
+DECODER_TAIL_CAP_MAX_PREFILL_REQUESTS = 4
 
 
-def mixed_decoder_rows_bucket(max_rows: int, token_bucket: int) -> int:
-    """The shared decoder row bucket of a fused MIXED forward."""
-    if max_rows > token_bucket:
-        raise ValueError(f"{max_rows} decoder rows exceed the {token_bucket} bucket")
-    return MIXED_DECODER_BUCKET if max_rows <= MIXED_DECODER_BUCKET else token_bucket
+def decoder_tail_cap_on() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_DSV41_DECODER_TAIL_CAP.get())
 
 
-def mixed_decoder_buckets(min_rows: int, token_bucket: int) -> List[int]:
-    """The decoder row buckets (``mixed_decoder_rows_bucket``) of a fused MIXED
-    forward whose busiest rank keeps between ``min_rows`` and ``token_bucket``
-    decoder rows."""
-    edges = sorted({min(MIXED_DECODER_BUCKET, token_bucket), token_bucket})
-    return [b for b in edges if b >= min_rows]
+def decoder_tail_capped(token_bucket: int) -> bool:
+    """Whether ``token_bucket`` runs without its decT bucket."""
+    return token_bucket > max(DECODER_ROW_BUCKETS) and decoder_tail_cap_on()
+
+
+def _check_tail_cap(max_rows: int, token_bucket: int) -> None:
+    cap = max(DECODER_ROW_BUCKETS)
+    if max_rows > cap:
+        raise RuntimeError(
+            f"DeepSeek-V4.1 decoder replay: {max_rows} decoder rows on the busiest "
+            f"rank at token bucket {token_bucket} exceed {cap}, the largest "
+            "decoder row bucket under SGLANG_TPU_DSV41_DECODER_TAIL_CAP (no "
+            f"full-width decoder bucket above {cap} tokens). Serve with "
+            f"--prefill-max-requests <= {DECODER_TAIL_CAP_MAX_PREFILL_REQUESTS} "
+            f"(each request keeps <= {DECODER_REPLAY_WINDOW} decoder rows). "
+            "Unsetting the gate restores the full-width decoder bucket, whose "
+            "candidate gather fails the SparseCore 16 GiB cap at 4096 tokens."
+        )
+
+
+def no_counts_decoder_rows_bucket(token_bucket: int) -> int:
+    """The shared decoder bucket of an extend without MLP-sync counts (a dummy
+    or warmup extend under DP; the counts are on every rank or none,
+    decoder_replay_sync): normally the token bucket, which holds any rank's
+    rows. Capped (SGLANG_TPU_DSV41_DECODER_TAIL_CAP), the largest
+    DECODER_ROW_BUCKETS bucket: compiled at every capped token bucket and the
+    same on every rank. A dummy rank keeps no real decoder row (plan_tail_rows:
+    its rows are invalid), a warmup's rows fill the bucket at most, and a real
+    rank's rows are <= 512 under the cap (plan_tail_rows raises otherwise).
+    Not 0: that skips the decoder layers, dropping any real rank's decoder
+    output instead of failing loudly."""
+    if decoder_tail_capped(token_bucket):
+        return max(DECODER_ROW_BUCKETS)
+    return token_bucket
+
+
+def check_decoder_tail_cap(
+    token_buckets: Sequence[int],
+    *,
+    prefill_max_requests: Optional[int],
+    max_decode_rows: Optional[int],
+) -> List[int]:
+    """Boot check of SGLANG_TPU_DSV41_DECODER_TAIL_CAP; returns the capped token
+    buckets. Every way a capped forward can keep decoder rows must stay <= 512:
+
+    - a pure extend: <= DECODER_REPLAY_WINDOW rows per request, so
+      ``prefill_max_requests`` (per DP rank, counting a continuing chunked
+      request) must be set and <= 4 (a mixed prefill + verify step runs its
+      halves as TARGET_VERIFY then a pure extend);
+    - a decode batch a peer's extend turns into an extend keeps one row per
+      request: ``max_decode_rows`` (None: no such conversion) must be <= 512.
+    """
+    if not decoder_tail_cap_on():
+        return []
+    capped = [t for t in token_buckets if decoder_tail_capped(t)]
+    if not capped:
+        return []
+    cap = max(DECODER_ROW_BUCKETS)
+    where = (
+        f"SGLANG_TPU_DSV41_DECODER_TAIL_CAP with token buckets {capped} "
+        f"(> {cap}, no full-width decoder bucket)"
+    )
+    limit = DECODER_TAIL_CAP_MAX_PREFILL_REQUESTS
+    if prefill_max_requests is None or prefill_max_requests > limit:
+        raise ValueError(
+            f"{where} needs --prefill-max-requests <= {limit} (each request keeps "
+            f"<= {DECODER_REPLAY_WINDOW} decoder rows, {cap} rows at most per "
+            f"extend), got {prefill_max_requests}"
+        )
+    if max_decode_rows is not None and max_decode_rows > cap:
+        raise ValueError(
+            f"{where}: a decode batch of up to {max_decode_rows} requests that a "
+            f"peer's extend turns into an extend keeps more than {cap} decoder "
+            "rows; lower the largest batch bucket"
+        )
+    return capped
 
 
 class TailRows(NamedTuple):
@@ -247,17 +301,12 @@ def plan_tail_rows(
     floors: torch.Tensor,
     bucket: Optional[int],
     warmup: bool = False,
-    whole_from: Optional[int] = None,
 ) -> TailRows:
     """``query_start_loc`` [B + 1], ``positions`` [T], ``valid`` [T] and
     ``floors`` [B] (the fold's SWA floor) are host tensors of the full batch.
     Only valid rows are decoder rows, so a DP rank materialized as a dummy
     extend runs the decoder on padding rows only. A ``warmup`` dummy compiles
-    the bucket's shape with padding rows only.
-
-    ``whole_from``: requests from this batch row on (a fused mixed forward's
-    verify requests) keep every row with their own floor as the replay start,
-    so their decoder layers attend as a plain TARGET_VERIFY's."""
+    the bucket's shape with padding rows only."""
     bs = query_start_loc.shape[0] - 1
     num_tokens = positions.shape[0]
     if warmup:
@@ -269,8 +318,7 @@ def plan_tail_rows(
             num_real=0,
         )
     counts = (query_start_loc[1:] - query_start_loc[:-1]).tolist()
-    whole = bs if whole_from is None else int(whole_from)
-    live = [b for b in range(min(bs, whole)) if counts[b] > 0]
+    live = [b for b in range(bs) if counts[b] > 0]
     starts = [int(positions[query_start_loc[b]]) for b in live]
     ext = [counts[b] for b in live]
     fills = fill_lens_or_ends(
@@ -285,9 +333,7 @@ def plan_tail_rows(
     rows: List[torch.Tensor] = []
     tail_counts = torch.zeros(bs, dtype=torch.int64)
     replay_starts = torch.zeros(bs, dtype=torch.int64)
-    kept_rows = list(zip(live, plan.kept, plan.replay_starts))
-    kept_rows += [(b, counts[b], int(floors[b])) for b in range(whole, bs) if counts[b]]
-    for b, kept, replay in kept_rows:
+    for b, kept, replay in zip(live, plan.kept, plan.replay_starts):
         end = int(query_start_loc[b + 1])
         idx = torch.arange(end - kept, end, dtype=torch.int64)
         idx = idx[valid[idx]]
@@ -501,6 +547,13 @@ def skip_empty_decoder(
     model.end_layer = min(end, start)
     write_source = getattr(model, "tail_writes_source_kv", False) and start < end
     captured = []
+    backend = get_attn_backend()
+    # The loop's last boundary still computes layer ``start``'s attention gates,
+    # which nothing reads here; the fused boundaries skip that layer's gate
+    # parameters (ops.mhc.gate_params), or lowering drops them as unread inputs and
+    # direct_compile retains every model input.
+    outer_stop = getattr(backend, "decoder_stop_layer", None)
+    backend.decoder_stop_layer = start if start < end else None
     try:
         if write_source:
             out = _run_capturing_final_state(
@@ -528,6 +581,7 @@ def skip_empty_decoder(
             )
     finally:
         model.end_layer = end
+        backend.decoder_stop_layer = outer_stop
     if write_source:
         # The tail starts at the last kv_source layer (TAIL_AT_SOURCE): core
         # writes that layer's compressed KV and index K for every row at the

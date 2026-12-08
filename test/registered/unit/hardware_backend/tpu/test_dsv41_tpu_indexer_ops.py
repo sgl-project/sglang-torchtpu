@@ -134,13 +134,7 @@ def test_maxima_rows_boundary_and_override(monkeypatch, tokens, limit, expected)
     assert selection.maxima_rows_allowed(tokens) is expected
 
 
-def test_maxima_max_rows_default_is_384():
-    from sglang_tpu.envs import envs as tpu_envs
-
-    assert tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS.default == 384
-
-
-# SGLANG_TPU_DSV41_INDEXER_SC_OUTSIDE_COND. The SparseCore selection needs a TPU,
+# SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE. The SparseCore selection needs a TPU,
 # so a JAX stand-in replaces select_fp8_indexer_jax; like the pipelined path, it
 # is wrong on ungrouped rows once query_start_loc is supplied.
 _PAGE, _TOPK, _BLOCK = 128, 512, 8
@@ -221,31 +215,6 @@ def _select_inputs(case, publish):
     )
 
 
-@pytest.mark.parametrize("publish", [False, True], ids=["plain", "publish"])
-@pytest.mark.parametrize("case", ["long", "short", "idle", "ungrouped"])
-def test_sc_outside_cond_selects_bitwise_like_the_cond(monkeypatch, case, publish):
-    """Every rank kind gets today's selected and published ids: long grouped
-    batches from the lifted path, short and idle batches every visible id, long
-    ungrouped batches today's scored path."""
-    from sglang_tpu.envs import envs as tpu_envs
-
-    monkeypatch.setattr(indexer, "select_fp8_indexer_jax", _stand_in_select)
-    args = _select_inputs(case, publish)
-    arrays, static = args[:7], args[7:]
-    switch = tpu_envs.SGLANG_TPU_DSV41_INDEXER_SC_OUTSIDE_COND
-    with switch.override(False):
-        want = jax.jit(lambda *a: indexer._select(*a, *static))(*arrays)
-    with switch.override(True):
-        got = jax.jit(lambda *a: indexer._select(*a, *static))(*arrays)
-        # Eagerly, so the stand-in checks the inputs every scoring call gets.
-        with jax.disable_jit():
-            eager = indexer._select(*args)
-    for w, g, e in zip(want, got, eager):
-        assert w.dtype == g.dtype
-        np.testing.assert_array_equal(np.asarray(w), np.asarray(g))
-        np.testing.assert_array_equal(np.asarray(w), np.asarray(e))
-
-
 def _top_k_outside_cond(jaxpr) -> bool:
     for eqn in jaxpr.eqns:
         if eqn.primitive.name == "top_k":
@@ -257,23 +226,23 @@ def _top_k_outside_cond(jaxpr) -> bool:
     return False
 
 
-def test_sc_outside_cond_keeps_the_selection_out_of_conds(monkeypatch):
-    """The point of the switch: the selection (the stand-in's top_k) is no
-    longer only inside a lax.cond, where XLA cannot overlap its waits."""
+def test_branch_free_keeps_the_selection_out_of_conds(monkeypatch):
+    """The selection (the stand-in's top_k) is no longer only inside a
+    lax.cond, where XLA cannot overlap its waits."""
     from sglang_tpu.envs import envs as tpu_envs
 
     monkeypatch.setattr(indexer, "select_fp8_indexer_jax", _stand_in_select)
     args = _select_inputs("long", True)
     arrays, static = args[:7], args[7:]
-    switch = tpu_envs.SGLANG_TPU_DSV41_INDEXER_SC_OUTSIDE_COND
+    switch = tpu_envs.SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE
     for on in (False, True):
         with switch.override(on):
             jaxpr = jax.make_jaxpr(lambda *a: indexer._select(*a, *static))(*arrays)
         assert _top_k_outside_cond(jaxpr.jaxpr) is on
 
 
-# SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE (with SC_OUTSIDE_COND): no conditional at
-# all in the select of plain and publishing layers; grouped rows by contract.
+# No conditional at all in the select of plain and publishing layers; grouped
+# rows by contract.
 @pytest.mark.parametrize("publish", [False, True], ids=["plain", "publish"])
 @pytest.mark.parametrize("case", ["long", "short", "idle", "holes"])
 def test_branch_free_selects_bitwise_like_the_cond(monkeypatch, case, publish):
@@ -284,11 +253,10 @@ def test_branch_free_selects_bitwise_like_the_cond(monkeypatch, case, publish):
     monkeypatch.setattr(indexer, "select_fp8_indexer_jax", _stand_in_select)
     args = _select_inputs(case, publish)
     arrays, static = args[:7], args[7:]
-    lifted = tpu_envs.SGLANG_TPU_DSV41_INDEXER_SC_OUTSIDE_COND
     free = tpu_envs.SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE
-    with lifted.override(False):
+    with free.override(False):
         want = jax.jit(lambda *a: indexer._select(*a, *static))(*arrays)
-    with lifted.override(True), free.override(True):
+    with free.override(True):
         got = jax.jit(lambda *a: indexer._select(*a, *static))(*arrays)
         with jax.disable_jit():
             eager = indexer._select(*args)
@@ -315,27 +283,20 @@ def _conds(jaxpr) -> int:
 @pytest.mark.parametrize("publish", [False, True], ids=["plain", "publish"])
 def test_branch_free_select_has_no_conditional(monkeypatch, publish):
     """The point of the switch: every conditional costs device time whether or not
-    its branch runs; SC_OUTSIDE_COND alone keeps a fallback one per layer."""
+    its branch runs."""
     from sglang_tpu.envs import envs as tpu_envs
 
     monkeypatch.setattr(indexer, "select_fp8_indexer_jax", _stand_in_select)
     args = _select_inputs("long", publish)
     arrays, static = args[:7], args[7:]
-    lifted = tpu_envs.SGLANG_TPU_DSV41_INDEXER_SC_OUTSIDE_COND
     free = tpu_envs.SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE
     counts = {}
-    for name, on_free in (("lifted", False), ("free", True)):
-        with lifted.override(True), free.override(on_free):
+    for on in (False, True):
+        with free.override(on):
             jaxpr = jax.make_jaxpr(lambda *a: indexer._select(*a, *static))(*arrays)
-        counts[name] = _conds(jaxpr.jaxpr)
-    assert counts["lifted"] >= 1
-    assert counts["free"] == 0
-
-
-def test_branch_free_default_off():
-    from sglang_tpu.envs import envs as tpu_envs
-
-    assert tpu_envs.SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE.default is False
+        counts[on] = _conds(jaxpr.jaxpr)
+    assert counts[False] >= 1
+    assert counts[True] == 0
 
 
 def test_branch_free_implies_sc_outside_cond_and_skips_extend_programs(monkeypatch):
@@ -353,8 +314,8 @@ def test_branch_free_implies_sc_outside_cond_and_skips_extend_programs(monkeypat
     assert not indexer._sc_outside_cond(consume=False, tokens=6, width=1024)
 
 
-# SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE_CONSUMERS: the prepared-candidate select
-# of consumer layers runs with no conditional.
+# Decode / verify programs: the prepared-candidate select of consumer layers
+# runs with no conditional; extend programs keep the cond.
 def _stand_in_scored(q, weights, lengths, gathered, topk, block_size, unordered, width):
     """Deterministic integer 'scores' -> top ids within each row's length (exact)."""
     rows = q.shape[0]
@@ -408,7 +369,6 @@ def _prepared_inputs(case):
     "case", ["long", "short", "idle", "at_topk", "above_topk", "holes"]
 )
 def test_branch_free_consumers_bitwise_like_the_cond(monkeypatch, case):
-    from sglang_tpu.envs import envs as tpu_envs
     from sglang_tpu.kernels.deepseek_v41.index_selection import selection
 
     monkeypatch.setattr(selection, "_score_and_select_candidates", _stand_in_scored)
@@ -418,48 +378,41 @@ def test_branch_free_consumers_bitwise_like_the_cond(monkeypatch, case):
             q, w, n, g, _TOPK, _BLOCK, True, width
         )
     )(q8, weights, lengths, gathered)
-    switch = tpu_envs.SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE_CONSUMERS
-    with switch.override(False):
-        want = run()
-    with switch.override(True):
-        got = run()
+    got = run()
+    monkeypatch.setattr(selection, "_branch_free_consumers", lambda rows: False)
+    want = run()
     assert want.dtype == got.dtype
     np.testing.assert_array_equal(np.asarray(want), np.asarray(got))
 
 
 def test_branch_free_consumers_have_no_conditional(monkeypatch):
-    from sglang_tpu.envs import envs as tpu_envs
     from sglang_tpu.kernels.deepseek_v41.index_selection import selection
 
     monkeypatch.setattr(selection, "_score_and_select_candidates", _stand_in_scored)
     q8, weights, lengths, gathered, width = _prepared_inputs("long")
-    switch = tpu_envs.SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE_CONSUMERS
-    assert switch.default is False
-    counts = {}
-    for on in (False, True):
-        with switch.override(on):
-            jaxpr = jax.make_jaxpr(
-                lambda q, w, n, g: selection.select_fp8_prepared(
-                    q, w, n, g, _TOPK, _BLOCK, True, width
-                )
-            )(q8, weights, lengths, gathered)
-        counts[on] = _conds(jaxpr.jaxpr)
-    assert counts[False] >= 1 and counts[True] == 0
+
+    def conds():
+        jaxpr = jax.make_jaxpr(
+            lambda q, w, n, g: selection.select_fp8_prepared(
+                q, w, n, g, _TOPK, _BLOCK, True, width
+            )
+        )(q8, weights, lengths, gathered)
+        return _conds(jaxpr.jaxpr)
+
+    assert conds() == 0
+    monkeypatch.setattr(selection, "_branch_free_consumers", lambda rows: False)
+    assert conds() >= 1
 
 
 def test_branch_free_consumers_decode_programs_only():
     from sglang_tpu.envs import envs as tpu_envs
     from sglang_tpu.kernels.deepseek_v41.index_selection import selection
 
-    switch = tpu_envs.SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE_CONSUMERS
     rows = tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS.get()
-    with switch.override(True):
-        assert selection._branch_free_consumers(6)
-        assert selection._branch_free_consumers(rows)
-        assert not selection._branch_free_consumers(rows + 1)
-        assert not selection._branch_free_consumers(0)
-    with switch.override(False):
-        assert not selection._branch_free_consumers(6)
+    assert selection._branch_free_consumers(6)
+    assert selection._branch_free_consumers(rows)
+    assert not selection._branch_free_consumers(rows + 1)
+    assert not selection._branch_free_consumers(0)
 
 
 # SGLANG_TPU_DSV41_IDX_EVEN_ROWS: decode programs above the untiled score cap
@@ -486,7 +439,7 @@ def test_even_untiled_rows(tokens, limit, chunk, want):
         assert tokens % got == 0 and got % chunk == 0 and got <= limit
 
 
-def test_even_rows_gate(monkeypatch):
+def test_even_rows_gate_and_tile8_coexist(monkeypatch):
     from sglang_tpu.envs import envs as tpu_envs
     from sglang_tpu.kernels.deepseek_v41.index_selection import selection
 
@@ -497,6 +450,9 @@ def test_even_rows_gate(monkeypatch):
         assert selection._even_untiled_rows(144, 128) is None
     with even.override(True):
         assert selection._even_untiled_rows(144, 128) == 48
-        # Never for extend programs.
+        # Also with the prefill tile-8 option (it keeps applying to extends);
+        # never for extend programs.
+        with tpu_envs.SGLANG_TPU_DSV41_IDX_PREFILL_QUERY_TILE8.override(True):
+            assert selection._even_untiled_rows(144, 128) == 48
         rows = tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS.get()
         assert selection._even_untiled_rows(rows + 96, 128) is None

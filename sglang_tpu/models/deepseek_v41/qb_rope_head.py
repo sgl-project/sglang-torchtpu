@@ -117,10 +117,19 @@ def prepare_model(model) -> int:
     if attr == PAIR_HEAD_ATTR:
         import torch.distributed as dist
 
-        from sglang_tpu.models.deepseek_v41.qb_rope_pair import register_op
+        from sglang_tpu.models.deepseek_v41.qb_rope_pair import (
+            fused_enabled,
+            register_op,
+        )
 
         # The pair op variant with the head builds the mesh: at load, every rank.
-        register_op(dist.get_world_size(), layers[0].wq_b.weight_scale.dim(), True)
+        # The variant maybe_project will call (QB_ROPE_PAIR_FUSED too), at load.
+        register_op(
+            dist.get_world_size(),
+            layers[0].wq_b.weight_scale.dim(),
+            True,
+            fused_enabled(),
+        )
     logger.info(
         "SGLANG_TPU_DSV41_QB_ROPE_RESIDENT_HEAD: wq_b head copies on %d layers "
         "(%s, +%.1f MB per rank)",

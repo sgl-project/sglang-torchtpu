@@ -64,6 +64,76 @@ def test_pair_max_rows_env():
                 oproj.pair_max_rows()
 
 
+def test_pair_wb_chunks_env():
+    from sglang_tpu.envs import envs as tpu_envs
+
+    assert oproj.pair_wb_chunks() == 1
+    for chunks in (2, 4, 8):
+        with tpu_envs.SGLANG_TPU_DSV41_OPROJ_PAIR_WB_CHUNKS.override(chunks):
+            assert oproj.pair_wb_chunks() == chunks
+    for bad in (0, 3, 16):
+        with tpu_envs.SGLANG_TPU_DSV41_OPROJ_PAIR_WB_CHUNKS.override(bad):
+            with pytest.raises(ValueError):
+                oproj.pair_wb_chunks()
+
+
+_WB_CHUNKS_LOWER_SCRIPT = textwrap.dedent(
+    """
+    import os
+    os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
+    import jax, jax.numpy as jnp, numpy as np
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import sglang_tpu.pallas_export as pallas_export
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+    from sglang_tpu.kernels import dsv41_output_projection_pair as kp
+    pallas_export.get_torch_tpu_device_kind = lambda: "TPU7x"
+    kp.is_pair_supported = lambda *a, **k: True  # the v7 check reads the device
+    W = 8
+    mesh = Mesh(np.array(jax.devices()[:W]), ("d",))
+    row = P("d", None)
+
+    def jaxpr(t, **kw):
+        def local(x, wa, sa, wb, sb, ids):
+            return kp.fused_output_projection_pair(
+                x, wa, sa.reshape(-1), wb, sb.reshape(-1), ids.reshape(-1), **kw)
+        f = jax.shard_map(local, mesh=mesh, in_specs=(P("d", None, None),) + (row,) * 5,
+                          out_specs=row, check_vma=False)
+        S = lambda shape, dt: jax.ShapeDtypeStruct(shape, dt, sharding=NamedSharding(
+            mesh, P("d", *([None] * (len(shape) - 1)))))
+        args = (S((W * t, 64, 512), jnp.bfloat16), S((W * 4096, 8192), jnp.float8_e4m3fn),
+                S((W, 8192), jnp.float32), S((W * 8192, 5120), jnp.float8_e4m3fn),
+                S((W, 5120), jnp.float32), S((W, 2), jnp.int32))
+        with tpu_info_for_cpu_export():
+            jax.jit(f).trace(*args).lower(lowering_platforms=("tpu",))  # Mosaic lowers
+            return str(jax.make_jaxpr(f)(*args))
+
+    for t in (16, 48):
+        off = jaxpr(t)
+        assert jaxpr(t, wb_chunks=1) == off  # 1 is the default kernel
+        for chunks in (2, 4, 8):
+            on = jaxpr(t, wb_chunks=chunks)
+            assert on != off and on.count("dma_wait") > off.count("dma_wait"), chunks
+    print("OK")
+    """
+)
+
+
+def test_wb_chunks_lower_for_tpu():
+    jax = pytest.importorskip("jax")
+    from jax.experimental.pallas import tpu as pltpu
+
+    try:
+        from jax._src import tpu_info  # noqa: F401
+    except ImportError:
+        tpu_info = None
+    if not hasattr(pltpu, "matmul_push_rhs") or tpu_info is None:
+        pytest.skip(f"jax {jax.__version__}: the kernel targets jax 0.11.2")
+    result = subprocess.run(
+        [sys.executable, "-c", _WB_CHUNKS_LOWER_SCRIPT], capture_output=True, text=True
+    )
+    assert result.returncode == 0 and "OK" in result.stdout, result.stderr[-4000:]
+
+
 def test_pair_ids_table():
     assert oproj.pair_ids_table(((0, 1), (2, 3))) == ((1, 0), (0, 1), (3, 0), (2, 1))
     # A chip whose core 0 sits at the higher mesh position.
@@ -263,18 +333,6 @@ def test_project_wo_b_routes_to_the_pair_op(monkeypatch):
     assert calls == [("fused", 6)]
 
 
-def test_pair_engagement_logged_once_per_row_count(monkeypatch):
-    lines = []
-    monkeypatch.setattr(oproj, "_LOGGED", set())
-    monkeypatch.setattr(oproj.logger, "info", lambda msg, *a: lines.append(msg % a))
-    for rows in (6, 6, 96):
-        oproj._log_pair_engagement(rows, rows <= 64, oproj.pair_rows(rows) or 0)
-    assert lines == [
-        "[dsv41] site=oproj_pair used=True rows=6 padded=16",
-        "[dsv41] site=oproj_pair used=False rows=96 padded=0",
-    ]
-
-
 def test_env_off_builds_nothing(monkeypatch):
     from sglang_tpu.envs import envs as tpu_envs
 
@@ -285,7 +343,7 @@ def test_env_off_builds_nothing(monkeypatch):
     assert built == []
 
 
-def _prepare_with(monkeypatch, *, parallel, locations, min_rows=0):
+def _prepare_with(monkeypatch, *, parallel, locations):
     import sys
     import types
 
@@ -294,7 +352,6 @@ def _prepare_with(monkeypatch, *, parallel, locations, min_rows=0):
 
     built = []
     monkeypatch.setattr(oproj, "register_pair_op", lambda *a: built.append(a))
-    monkeypatch.setattr(oproj, "min_tokens", lambda: min_rows)
     monkeypatch.setattr(engram_columns, "_rank_locations", lambda world: locations)
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda: len(locations))
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: 3)
@@ -308,8 +365,6 @@ def _prepare_with(monkeypatch, *, parallel, locations, min_rows=0):
 def test_prepare_pair_builds_or_logs_off(monkeypatch):
     from types import SimpleNamespace as N
 
-    from sglang_tpu.envs import envs as tpu_envs
-
     dp8 = N(attn_dp_size=8, attn_tp_size=1, pp_size=1)
     pairs = [((0, (c // 2,)), c % 2) for c in range(8)]
     ids, built = _prepare_with(monkeypatch, parallel=dp8, locations=pairs)
@@ -318,23 +373,8 @@ def test_prepare_pair_builds_or_logs_off(monkeypatch):
     # One core per chip (no pairs): off, not an exception.
     singles = [((0, (c,)), 0) for c in range(8)]
     assert _prepare_with(monkeypatch, parallel=dp8, locations=singles) == (None, [])
-    # A min-tokens gate above 64 rows leaves the pair kernel nothing to run.
-    assert _prepare_with(monkeypatch, parallel=dp8, locations=pairs, min_rows=416) == (
-        None,
-        [],
-    )
     tp2 = N(attn_dp_size=4, attn_tp_size=2, pp_size=1)
     assert _prepare_with(monkeypatch, parallel=tp2, locations=pairs) == (None, [])
-    # A min-tokens floor of 80 is above the default cap, not above a raised one.
-    assert _prepare_with(monkeypatch, parallel=dp8, locations=pairs, min_rows=80) == (
-        None,
-        [],
-    )
-    with tpu_envs.SGLANG_TPU_DSV41_OPROJ_PAIR_MAX_ROWS.override(96):
-        ids, built = _prepare_with(
-            monkeypatch, parallel=dp8, locations=pairs, min_rows=80
-        )
-    assert ids is not None and len(built) == 1
 
 
 def test_pair_split_reason():
@@ -380,10 +420,10 @@ _INKERNEL_PAD_SCRIPT = textwrap.dedent(
     def row_fn(x):
         return jnp.tile(x.reshape(x.shape[0], -1)[:, :8], (1, N // 8))
 
-    def fake_pair(x, wa, sa, wb, sb, ids, rows=None):
+    def fake_pair(x, wa, sa, wb, sb, ids, rows=None, **kw):
         # SGLANG_TPU_DSV41_OPROJ_PAIR_INKERNEL_PAD: the kernel gets the real rows
         # and the padded count; it returns the padded rows.
-        calls.append((x.shape[0], rows))
+        calls.append((x.shape[0], rows, kw.get("wb_chunks")))
         out = row_fn(x)
         if rows is not None:
             # (concatenate, not pad: the test asserts no pad op is left)
@@ -393,11 +433,11 @@ _INKERNEL_PAD_SCRIPT = textwrap.dedent(
 
     kp.fused_output_projection_pair = fake_pair
     mesh = Mesh(np.array(jax.devices()[:W]), (oproj.PAIR_AXIS,))
-    for inkernel in (True, False):
-        project, specs, _ = oproj.make_pair_projection(mesh, inkernel)
+    for inkernel, chunks in ((True, 1), (False, 1), (True, 4), (False, 4)):
+        project, specs, _ = oproj.make_pair_projection(mesh, inkernel, chunks)
         project = jax.jit(project)
         put = lambda a, spec: jax.device_put(a, NamedSharding(mesh, spec))
-        for t in (6, 12, 16):
+        for t in (6, 12, 16, 40, 60):
             calls.clear()
             x = jnp.asarray(np.random.default_rng(t).integers(1, 9, (W * t, 4, 8)), jnp.bfloat16)
             args = (put(x, specs[0]), put(jnp.zeros((W * 2, 4)), specs[1]),
@@ -408,6 +448,10 @@ _INKERNEL_PAD_SCRIPT = textwrap.dedent(
             np.testing.assert_array_equal(out, np.asarray(row_fn(x).astype(jnp.float32)))
             rows = oproj.pair_rows(t)
             text = project.lower(*args).as_text()
+            # SGLANG_TPU_DSV41_OPROJ_PAIR_WB_CHUNKS: chunked waits up to 48 rows only.
+            want = chunks if chunks > 1 and rows <= oproj.WB_CHUNKS_MAX_ROWS else None
+            assert [c[2] for c in calls] == [want], (t, calls)
+            calls[:] = [c[:2] for c in calls]
             if inkernel and rows != t:
                 # No XLA pad: the kernel gets the t real rows and the padded count.
                 assert calls == [(t, rows)], calls

@@ -213,7 +213,7 @@ def _indexer_inputs(tokens, width, rng, groups):
     return pool, table, requests, lengths, q, weights, layout_args
 
 
-def _select(env, clamp, inputs, tokens, width, publish):
+def _select(env, inputs, tokens, width, publish):
     pool, table, requests, lengths, q, weights, layout_args = inputs
     count = PUBLISH if publish else 0
 
@@ -236,10 +236,7 @@ def _select(env, clamp, inputs, tokens, width, publish):
             width,
         )
 
-    with (
-        tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA.override(env),
-        tpu_envs.SGLANG_TPU_DSV41_PUBLISH_CLAMP.override(clamp),
-    ):
+    with tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA.override(env):
         # A fresh function per setting: the env is read at trace time.
         return jax.jit(lambda *a: run(*a))(q, weights, jnp.asarray(lengths))
 
@@ -256,8 +253,8 @@ def _select(env, clamp, inputs, tokens, width, publish):
     ],
 )
 def test_indexer_env_matches_default(tokens, groups, width, publish):
-    """End to end through the dense scorer: same keys, same published blocks,
-    against both the plain and the publish-clamped default paths."""
+    """End to end through the dense scorer: same keys, same published blocks
+    as the default path."""
     _tpu()
     rng = np.random.default_rng(tokens + width)
     inputs = _indexer_inputs(tokens, width, rng, groups)
@@ -291,13 +288,11 @@ def test_indexer_env_matches_default(tokens, groups, width, publish):
             out.append(np.sort(scores[row, ids]))
         return out
 
-    new_sel, new_pub = _select(True, False, inputs, tokens, width, publish)
-    new_values = values(new_sel, "new")
-    for clamp in (False, True):
-        old_sel, old_pub = _select(False, clamp, inputs, tokens, width, publish)
-        for row, (a, b) in enumerate(zip(new_values, values(old_sel, "old"))):
-            np.testing.assert_array_equal(a, b, err_msg=f"clamp={clamp} row {row}")
-        _sets(new_pub, old_pub, f"published clamp={clamp}")
+    new_sel, new_pub = _select(True, inputs, tokens, width, publish)
+    old_sel, old_pub = _select(False, inputs, tokens, width, publish)
+    for row, (a, b) in enumerate(zip(values(new_sel, "new"), values(old_sel, "old"))):
+        np.testing.assert_array_equal(a, b, err_msg=f"row {row}")
+    _sets(new_pub, old_pub, "published")
 
 
 @pytest.mark.parametrize("width", [65536, 524288])

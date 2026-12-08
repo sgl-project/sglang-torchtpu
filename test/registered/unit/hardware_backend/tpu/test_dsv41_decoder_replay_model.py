@@ -102,6 +102,12 @@ class RefCsa2:
         return meta, torch.zeros(table.shape[0], 2, dtype=torch.int32), rows.int()
 
     @staticmethod
+    def inverse_rope(cos_sin, positions):
+        # The backend passes this to attention as cos_sin; the reference
+        # attention applies the inverse RoPE from the table itself.
+        return cos_sin
+
+    @staticmethod
     def publish_swa(pages, records, kv):
         out = pages.clone()
         flat = out.view(-1, out.shape[-1])

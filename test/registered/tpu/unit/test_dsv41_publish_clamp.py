@@ -1,4 +1,4 @@
-"""Indexer publication block maxima: the live-length clamp (SGLANG_TPU_DSV41_PUBLISH_CLAMP)
+"""Indexer publication block maxima: the live-length clamp
 is bitwise the unclamped Pallas kernel and the jnp reduce, with garbage past each length."""
 
 import os

@@ -19,21 +19,14 @@ import pytest  # noqa: E402
 from sglang_tpu.kernels.deepseek_v41.index_selection.fp8 import cache  # noqa: E402
 
 
-@pytest.mark.parametrize("runs", [False, True])
 @pytest.mark.parametrize("page_size", [64, 128, 256])
 @pytest.mark.parametrize("banks", [1, 2])
 @pytest.mark.parametrize(
     "pattern", ["prefill_runs", "shuffled_runs", "random", "decode_rows"]
 )
-def test_packed_page_writer_matches_scatter(
-    monkeypatch, runs, page_size, banks, pattern
-):
+def test_packed_page_writer_matches_scatter(page_size, banks, pattern):
     """The page writer (interpreted) is bitwise a per-word scatter, for runs of
     consecutive slots (prefill chunks), permuted runs and scattered slots."""
-    from sglang_tpu.envs import envs as tpu_envs
-
-    # Both writers (SGLANG_TPU_DSV41_IDX_KWRITE_RUNS off / on) are bitwise a scatter.
-    monkeypatch.setattr(tpu_envs.SGLANG_TPU_DSV41_IDX_KWRITE_RUNS, "get", lambda: runs)
     rng = np.random.default_rng(page_size * 7 + banks)
     fields = cache.PAGE_ROWS
     rows = (fields * page_size + 127) // 128

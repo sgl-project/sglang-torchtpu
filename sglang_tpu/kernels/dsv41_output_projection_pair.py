@@ -22,7 +22,7 @@ One kernel step holds at most MAX_TILE tokens in VMEM. Longer inputs
 last tile as a second, static call, each writing its rows of one shared
 output. Every quantization is per row, so tiling does not change any bits.
 
-glm-port addition: fused_output_projection_pair(rows=) takes unpadded rows (zero
+fused_output_projection_pair(rows=) takes unpadded rows (zero
 padding rows in VMEM).
 """
 
@@ -145,7 +145,7 @@ def _accumulators(chunks: int, block_pairs: int = 2):
     )
 
 
-def _mxu_matmul(accs, lhs, rhs, k_tiles, epilogue, quant=None):
+def _mxu_matmul(accs, lhs, rhs, k_tiles, epilogue, quant=None, rhs_ready=None):
     """lhs(rows, ks) @ rhs(ks, cols) over all row chunks.
 
     Every matmul is hand-scheduled, CSA2-style: with P block pairs
@@ -158,11 +158,15 @@ def _mxu_matmul(accs, lhs, rhs, k_tiles, epilogue, quant=None):
     epilogue(p, mx, m, value) consumes each popped [QUANT_ROWS, 256] block.
     quant(c), c in [0, chunks), is one vector work item; the items are
     spread evenly over the K-tile pairs of every block pair.
+    rhs_ready(p, kb), if given, runs before K tile kb of block pair p is
+    pushed (to wait for its weights).
     """
     block_pairs, chunks = len(accs[0]), len(accs[0][0])
     pairs = k_tiles // 2
 
     def push(p, kb, stage):
+        if rhs_ready is not None:
+            rhs_ready(p, kb)
         for mx in range(2):
             block = pl.ds((block_pairs * mx + p) * MXU_TILE, MXU_TILE)
             pltpu.matmul_push_rhs(
@@ -602,7 +606,7 @@ def token_tiles(total: int) -> tuple[int, int, int]:
 # rows fill the QUANT_ROWS accumulator tile a single core's rows pad to; up to
 # 64 (128 rows) the split kernel stays weight-stream bound (v7, 8 cores, us
 # per call replicated -> split: T48 29.5 -> 18.4, T64 28.9 -> 18.0). Above 64 it
-# still wins, by less (glm-port anvil, 4 distinct layers, served fused -> split:
+# still wins, by less (microbenchmark, 4 distinct layers, served fused -> split:
 # T96 28.7 -> 20.5, T112 29.1 -> 22.7), and 112 is the most that fits the 48 MiB
 # decode VMEM limit (T128 needs 48.06 MiB). The caller picks its cap below this.
 PAIR_MAX_ROWS = 112
@@ -611,6 +615,12 @@ PAIR_WINDOW = 512
 # wo_a step (the group's index in this core's half) at which each wo_b window
 # starts; the last index means just before the final group's matmul.
 PAIR_B_ISSUE = (1, 1, 2, 2, 3)
+# SGLANG_TPU_DSV41_OPROJ_PAIR_WB_CHUNKS:
+# each wo_b window streams as this many K-row chunks, and its matmul waits for
+# a chunk just before pushing that chunk's first K tile, so a window's matmul
+# runs behind its own copy instead of after it (window 0 also stops gating the
+# FP8 requantization). 1 = one copy per window, as before.
+PAIR_WB_CHUNK_CHOICES = (1, 2, 4, 8)
 # Barrier semaphore id: one per-process namespace shared by every collective
 # kernel (see the table in k3_megakernel/config.py); 13 is used by no other.
 PAIR_COLLECTIVE_ID = 13
@@ -658,16 +668,18 @@ def _pair_kernel(
     ob,  # [W, 2T, PAIR_WINDOW] bf16
     xsem,  # DMA [G]
     wsem,  # DMA [GROUP_DEPTH]
-    bsem,  # DMA [W]
+    bsem,  # DMA [W] (wb_chunks 1) or [W, wb_chunks]
     osem,  # DMA
     ssem,  # DMA [2]
     xrecv,  # DMA [G]: the mate's rows of group g
     yrecv,  # DMA: the mate's wo_a columns
     orecv,  # DMA: the mate's wo_b columns of this core's rows
     send,  # DMA: every copy to the mate
+    *,
+    wb_chunks=1,
 ):
     # tokens: this core's (padded) rows; real: the rows x holds. With real <
-    # tokens (glm-port: the caller's pad moved here) only the real rows are
+    # tokens only the real rows are
     # copied and sent, and xb's padding rows are zeroed in VMEM: a zero row
     # quantizes and projects to zero, as the padded input would.
     tokens = out.shape[0]
@@ -712,6 +724,16 @@ def _pair_kernel(
     def wb_copy(i):
         return pltpu.make_async_copy(
             wb.at[:, _aligned(col0 + i * window, window)], wbb.at[i], bsem.at[i]
+        )
+
+    chunk_rows = wbb.shape[1] // wb_chunks
+
+    def wb_chunk(i, c):
+        rows = _aligned(c * chunk_rows, chunk_rows)
+        return pltpu.make_async_copy(
+            wb.at[rows, _aligned(col0 + i * window, window)],
+            wbb.at[i, rows],
+            bsem.at[i, c],
         )
 
     def y_send(j):
@@ -773,7 +795,11 @@ def _pair_kernel(
     def issue_b(j):
         for i, at in enumerate(PAIR_B_ISSUE):
             if at == j:
-                wb_copy(i).start(priority=WEIGHT_PRIORITY)
+                if wb_chunks == 1:
+                    wb_copy(i).start(priority=WEIGHT_PRIORITY)
+                else:
+                    for c in range(wb_chunks):
+                        wb_chunk(i, c).start(priority=WEIGHT_PRIORITY)
 
     with jax.named_scope("op_start"):
         # Both cores must be inside this call before either writes to the
@@ -850,12 +876,23 @@ def _pair_kernel(
             scale = sbv[_aligned(col0 + i * window + block, MXU_TILE)][None, :]
             ob[i, r, pl.ds(block, MXU_TILE)] = ((z * xs[r]) * scale).astype(out.dtype)
 
+        rhs_ready = None
+        if wb_chunks > 1:
+            chunk_tiles = chunk_rows // MXU_TILE
+
+            def rhs_ready(p, kb):
+                # _mxu_matmul pushes all of block pair 0's K tiles, in order,
+                # before any later pair's: the first push of a chunk waits for it.
+                if p == 0 and kb % chunk_tiles == 0:
+                    wb_chunk(i, kb // chunk_tiles).wait()
+
         _mxu_matmul(
             tuple(a[:block_pairs] for a in accs),
             lambda r, k: qb[r, k],
             lambda k, c: wbb[i, k, c],
             qb.shape[1] // MXU_TILE,
             epilogue,
+            rhs_ready=rhs_ready,
         )
 
     with jax.named_scope("op_b_quant"):
@@ -874,7 +911,8 @@ def _pair_kernel(
         # _tile's op_b_quant.
         s = ya[...] * jnp.float32(1.0 / 448.0)
         xs[...] = jnp.where(s == 0, 1.0, s)
-        wb_copy(0).wait()
+        if wb_chunks == 1:
+            wb_copy(0).wait()
         sb_copy.wait()
         for r in range(0, rows_p, QUANT_ROWS):
             rows = pl.ds(r, QUANT_ROWS)
@@ -886,7 +924,7 @@ def _pair_kernel(
 
     for i in range(windows):
         with jax.named_scope("op_b_window"):
-            if i:
+            if i and wb_chunks == 1:
                 wb_copy(i).wait()
             project_b(i)
         out_copy(i).start()
@@ -903,7 +941,7 @@ def _pair_kernel(
             out_send(i).wait_send()
 
 
-@functools.partial(jax.jit, static_argnames=("rows",))
+@functools.partial(jax.jit, static_argnames=("rows", "wb_chunks"))
 def fused_output_projection_pair(
     x: jax.Array,  # [T, 64, 512] bf16, this core's rows (is_pair_supported)
     wa: jax.Array,  # [4096, 8192] fp8
@@ -911,7 +949,8 @@ def fused_output_projection_pair(
     wb: jax.Array,  # [8192, 5120] fp8
     sb: jax.Array,  # [5120] f32
     ids: jax.Array,  # [2] i32: the chip-mate's mesh index, this core's half
-    rows: int | None = None,  # padded rows when x holds fewer (glm-port)
+    rows: int | None = None,  # padded rows when x holds fewer
+    wb_chunks: int = 1,  # PAIR_WB_CHUNK_CHOICES; 1 = one copy per window
 ) -> jax.Array:
     """``fused_output_projection(x, ...)``, bit for bit, with the work split
     between this core and its chip-mate, which runs the same call on its own
@@ -932,13 +971,16 @@ def fused_output_projection_pair(
     assert n == 2 * windows * PAIR_WINDOW and PAIR_WINDOW % (2 * MXU_TILE) == 0
     assert len(PAIR_B_ISSUE) == windows and max(PAIR_B_ISSUE) < groups
     assert groups > 1
+    assert wb_chunks in PAIR_WB_CHUNK_CHOICES and k % (wb_chunks * MXU_TILE) == 0
     hbm = pltpu.HBM
     inputs = (x, wa, sa.reshape(1, features), wb, sb)
     inputs = tuple(pltpu.with_memory_space_constraint(a, hbm) for a in inputs)
     f32, fp8, dma = jnp.float32, wa.dtype, pltpu.SemaphoreType.DMA
     group_depth = min(GROUP_DEPTH, groups)
     return pl.pallas_call(
-        _pair_kernel,
+        _pair_kernel
+        if wb_chunks == 1
+        else functools.partial(_pair_kernel, wb_chunks=wb_chunks),
         out_shape=jax.ShapeDtypeStruct((tokens, n), x.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
@@ -959,7 +1001,7 @@ def fused_output_projection_pair(
                 pltpu.VMEM((windows, rows, PAIR_WINDOW), x.dtype),
                 dma((groups,)),
                 dma((group_depth,)),
-                dma((windows,)),
+                dma((windows,) if wb_chunks == 1 else (windows, wb_chunks)),
                 dma,
                 dma((2,)),
                 dma((groups,)),

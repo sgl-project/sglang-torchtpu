@@ -36,6 +36,48 @@ LANE = 128
 assert LANE == ROPE_LANES
 
 DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
+# SGLANG_TPU_DSV4_ROPE_VMEM_SIZED: the sized limit's floor and per-block margin.
+SIZED_VMEM_FLOOR_BYTES = 16 * 1024 * 1024
+_MIB = 1024 * 1024
+
+
+def _vmem_limit(block_shape, *itemsizes: int) -> int:
+    """The calls' scoped VMEM limit. Default: DEFAULT_VMEM_LIMIT_BYTES. With
+    SGLANG_TPU_DSV4_ROPE_VMEM_SIZED: twice the double-buffered blocks (one per
+    ``itemsizes`` entry: inputs and outputs) plus an f32 working copy of a block,
+    each block counted at its padded VMEM tile size, rounded up to a MiB, at least
+    SIZED_VMEM_FLOOR_BYTES. Read at trace time: set it at startup (jitted
+    wrappers keep the limit a shape was first traced with)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV4_ROPE_VMEM_SIZED.get():
+        return DEFAULT_VMEM_LIMIT_BYTES
+    # Physical VMEM tiles: the minor dim pads to 128 lanes and the second-minor to
+    # 32 rows (the fp8 sublane tile, the largest of f32 8 / bf16 16 / fp8 32).
+    dims = [int(dim) for dim in block_shape]
+    dims[-1] = -(-dims[-1] // 128) * 128
+    if len(dims) > 1:
+        dims[-2] = -(-dims[-2] // 32) * 32
+    block = 1
+    for dim in dims:
+        block *= dim
+    need = 2 * (sum(2 * block * size for size in itemsizes) + 4 * block)
+    need = -(-need // _MIB) * _MIB
+    limit = int(min(DEFAULT_VMEM_LIMIT_BYTES, max(SIZED_VMEM_FLOOR_BYTES, need)))
+    _log_sized(tuple(int(dim) for dim in block_shape), limit)
+    return limit
+
+
+@functools.cache
+def _log_sized(block_shape: tuple, limit: int) -> None:
+    """Trace-time engagement of SGLANG_TPU_DSV4_ROPE_VMEM_SIZED, once per block."""
+    import logging
+
+    logging.getLogger(__name__).info(
+        "[dsv4] site=rope_vmem_sized used=True block=%s limit_mib=%d",
+        "x".join(map(str, block_shape)),
+        limit // _MIB,
+    )
 
 
 def dtype_max(dtype: jnp.dtype) -> float:
@@ -72,10 +114,20 @@ class CosSinRef(pltpu.BufferedRef):
     """Per-token gather of ``cos_sin_cache`` rows into a ``(tile_n, rotary_dim)``."""
 
     tile_n: int = dataclasses.field(metadata=dict(static=True))
+    # The table is the batch's own rows (row i for token i, a pre-gathered
+    # lane-packed table), so one block copy replaces the per-token row copies
+    # and no positions operand is read.
+    contiguous: bool = dataclasses.field(default=False, metadata=dict(static=True))
 
     @classmethod
     def create(
-        cls, *, spec: pl.BlockSpec, dtype: jnp.dtype, buffer_count: int, tile_n: int
+        cls,
+        *,
+        spec: pl.BlockSpec,
+        dtype: jnp.dtype,
+        buffer_count: int,
+        tile_n: int,
+        contiguous: bool = False,
     ) -> "CosSinRef":
         standard_ref = pltpu.BufferedRef.create(
             spec=spec,
@@ -87,6 +139,7 @@ class CosSinRef(pltpu.BufferedRef):
         )
         return cls(
             tile_n=tile_n,
+            contiguous=contiguous,
             **{
                 f.name: getattr(standard_ref, f.name)
                 for f in dataclasses.fields(pltpu.BufferedRef)
@@ -98,13 +151,20 @@ class CosSinRef(pltpu.BufferedRef):
         src_ref: tuple[jax.Ref, jax.Ref],
         grid_indices: tuple[int | jax.Array, ...],
     ) -> None:
-        cos_sin_cache_ref, positions_ref = src_ref
         slot = self.current_copy_in_slot
         sem = self.sem_recvs.at[slot]
         pid = grid_indices[0]
 
         dest_ref = self.window_ref.at[slot]  # (tile_n, rotary_dim)
         width = self.window_ref.shape[-1]
+        if self.contiguous:
+            (cos_sin_cache_ref,) = src_ref
+            src = cos_sin_cache_ref.at[
+                pl.ds(pid * self.tile_n, self.tile_n), pl.ds(0, width)
+            ]
+            pltpu.make_async_copy(src, dest_ref, sem).start()
+            return
+        cos_sin_cache_ref, positions_ref = src_ref
 
         @pl.loop(0, self.tile_n, unroll=True)
         def _(i):
@@ -121,6 +181,12 @@ class CosSinRef(pltpu.BufferedRef):
         slot = self.current_wait_in_slot
         vmem_ref = self.window_ref.at[slot]
         pltpu.make_async_copy(vmem_ref, vmem_ref, self.sem_recvs.at[slot]).wait()
+
+
+def _cos_sin_src(cos_sin_cache_ref, positions_ref):
+    if positions_ref is None:
+        return (cos_sin_cache_ref,)
+    return (cos_sin_cache_ref, positions_ref)
 
 
 def _lane_gather(operand: jax.Array, indices: jax.Array) -> jax.Array:
@@ -174,16 +240,28 @@ def cos_sin_positions(cos_sin_cache: jax.Array) -> int:
 def _kernel_cos_sin(
     positions: jax.Array, cos_sin_cache: jax.Array
 ) -> tuple[jax.Array, jax.Array]:
-    """The ``(positions, table)`` pair the kernels' per-token row DMA reads.
+    """The ``(positions, table)`` pair the kernels' row DMA reads.
 
-    A lane-packed table is gathered to the batch's rows here, in XLA, and the
-    kernel reads row ``i`` for token ``i``; a whole-table Pallas operand would
-    be relayouted to row-major first. A plain table passes through.
+    A lane-packed table is gathered to the batch's rows here, in XLA (a
+    whole-table Pallas operand would be relayouted to row-major first); row
+    ``i`` is token ``i``, so the kernels copy the rows as one block and get no
+    positions (``None``). A plain table passes through with its positions.
     """
     if cos_sin_cache.shape[-1] != LANE:
         return positions, cos_sin_cache
-    rows = cos_sin_rows(cos_sin_cache, positions)
-    return jnp.arange(positions.shape[0], dtype=positions.dtype), rows
+    return None, cos_sin_rows(cos_sin_cache, positions)
+
+
+def _call_args(positions, x, cos_sin_cache, kernel):
+    """(kernel, num_scalar_prefetch, x's operand index, operands): without
+    positions the kernel gets ``None`` for its scalar-prefetch ref."""
+    if positions is None:
+
+        def no_prefetch(*refs):
+            return kernel(None, *refs)
+
+        return no_prefetch, 0, 0, (x, cos_sin_cache)
+    return kernel, 1, 1, (positions, x, cos_sin_cache)
 
 
 def _cos_sin_lanes(
@@ -307,7 +385,11 @@ def _kernel(
         index_map=lambda i: (i, 0),
     )
     cos_sin_alloc = CosSinRef.create(
-        spec=cos_sin_spec, dtype=cos_sin_dtype, buffer_count=2, tile_n=tile_n
+        spec=cos_sin_spec,
+        dtype=cos_sin_dtype,
+        buffer_count=2,
+        tile_n=tile_n,
+        contiguous=positions_ref is None,
     )
 
     if quant_dtype is None:
@@ -362,7 +444,7 @@ def _kernel(
     def _run(allocations):
         pipeline(
             *x_ref_args,
-            (cos_sin_cache_hbm_ref, positions_ref),
+            _cos_sin_src(cos_sin_cache_hbm_ref, positions_ref),
             *out_ref_args,
             allocations=allocations,
         )
@@ -430,7 +512,11 @@ def _qnorm_rope_kernel(
         index_map=lambda i: (i, 0),
     )
     cos_sin_alloc = CosSinRef.create(
-        spec=cos_sin_spec, dtype=cos_sin_dtype, buffer_count=2, tile_n=tile_n
+        spec=cos_sin_spec,
+        dtype=cos_sin_dtype,
+        buffer_count=2,
+        tile_n=tile_n,
+        contiguous=positions_ref is None,
     )
 
     pipeline = pltpu.emit_pipeline(
@@ -455,7 +541,7 @@ def _qnorm_rope_kernel(
     def _run(allocations):
         pipeline(
             x_hbm_ref,
-            (cos_sin_cache_hbm_ref, positions_ref),
+            _cos_sin_src(cos_sin_cache_hbm_ref, positions_ref),
             out_hbm_ref,
             allocations=allocations,
         )
@@ -528,8 +614,13 @@ def _rope_call(
         )
         input_output_aliases = {}
 
+    kernel, prefetch, x_index, operands = _call_args(
+        positions, x, cos_sin_cache, kernel
+    )
+    if input_output_aliases:
+        input_output_aliases = {x_index: 0}
     grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=1,
+        num_scalar_prefetch=prefetch,
         in_specs=(
             pl.BlockSpec(memory_space=pltpu.HBM),  # x
             pl.BlockSpec(memory_space=pltpu.HBM),  # cos_sin_cache
@@ -543,11 +634,16 @@ def _rope_call(
         grid_spec=grid_spec,
         input_output_aliases=input_output_aliases,
         compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=DEFAULT_VMEM_LIMIT_BYTES,
+            vmem_limit_bytes=_vmem_limit(
+                x_block_shape,
+                x.dtype.itemsize,
+                jnp.dtype(quant_dtype or x.dtype).itemsize,
+                *(() if quant_dtype is None else (4,)),
+            ),
             disable_bounds_checks=True,
         ),
         name=name,
-    )(positions, x, cos_sin_cache)
+    )(*operands)
 
 
 @functools.partial(
@@ -615,8 +711,11 @@ def qnorm_rope(
         cos_sin_dtype=cos_sin_cache.dtype,
     )
 
+    kernel, prefetch, x_index, operands = _call_args(
+        positions, x, cos_sin_cache, kernel
+    )
     grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=1,
+        num_scalar_prefetch=prefetch,
         in_specs=(
             pl.BlockSpec(memory_space=pltpu.HBM),  # x
             pl.BlockSpec(memory_space=pltpu.HBM),  # cos_sin_cache
@@ -628,13 +727,15 @@ def qnorm_rope(
         kernel,
         out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
         grid_spec=grid_spec,
-        input_output_aliases={1: 0},  # x (after the scalar prefetch) -> out
+        input_output_aliases={x_index: 0},  # x -> out
         compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=DEFAULT_VMEM_LIMIT_BYTES,
+            vmem_limit_bytes=_vmem_limit(
+                x_block_shape, x.dtype.itemsize, x.dtype.itemsize
+            ),
             disable_bounds_checks=True,
         ),
         name=name,
-    )(positions, x, cos_sin_cache)
+    )(*operands)
 
 
 @functools.partial(jax.jit, static_argnames=("inverse", "quant_dtype", "name"))

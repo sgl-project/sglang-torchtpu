@@ -254,6 +254,18 @@ def _csa2_kernel_impl(
     ) = scratch
     tokens, heads = positions_ref.shape[0], q_hbm.shape[1]
     bq = q_buf.shape[1]
+
+    def sink_column():
+        """The sink as a (heads, 1) column; a (1, heads) row operand is turned into
+        it here (one nonzero term per row: exact)."""
+        values = sink_ref[...]
+        if values.shape[0] == heads:
+            return values
+        rows = jax.lax.broadcasted_iota(jnp.int32, (heads, heads), 0)
+        cols = jax.lax.broadcasted_iota(jnp.int32, (heads, heads), 1)
+        row = jnp.broadcast_to(values, (heads, heads))
+        return jnp.sum(jnp.where(rows == cols, row, 0.0), axis=1, keepdims=True)
+
     batch = pages_ref.shape[1]
     cache_page_size = swa_hbm[0].shape[1]
     page_size = swa_buf.shape[-2]
@@ -671,7 +683,7 @@ def _csa2_kernel_impl(
                     qk_values[r] * factor,
                     -jnp.inf,
                 )
-                sink = sink_ref[...] * log2_e
+                sink = sink_column() * log2_e
                 swa_logits = swa_score_ref[i]
                 logits = jnp.concatenate((main_logits, swa_logits), axis=1)
                 maximum = jnp.maximum(sink, jnp.max(logits, axis=1, keepdims=True))
@@ -737,7 +749,7 @@ def _csa2_kernel_impl(
             if not first_tile:
                 finish(tile - 1, 1 - bank)
             swa_qk_pop(0, bq)
-            sink = sink_ref[...] * log2_e
+            sink = sink_column() * log2_e
             for r in indices:
                 swa_logits = swa_score_ref[r]
                 maximum = jnp.maximum(sink, jnp.max(swa_logits, axis=1, keepdims=True))
@@ -1033,6 +1045,7 @@ def _padding_dma() -> bool:
         "packed_operands",
         "ordered_prologue",
         "padding_dma",
+        "stream_metadata",
     ),
 )
 def csa2(
@@ -1058,6 +1071,7 @@ def csa2(
     packed_operands: bool = False,
     ordered_prologue: bool | None = None,
     padding_dma: bool | None = None,
+    stream_metadata: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Ragged CSA2 attention with FP32 scales and independent SWA visibility.
 
@@ -1082,6 +1096,11 @@ def csa2(
     the sink, RoPE rows and main scales in HBM; the kernel copies them into
     VMEM itself, so XLA stages one operand before the call instead of seven.
     Results are bitwise identical.
+
+    ``stream_metadata`` streams the RoPE rows and main scales per query tile
+    even when they would fit the resident budget below. Resident, they take
+    T x 3 KiB of scoped VMEM (main KV), which overflows at 4096 rows; streamed,
+    the kernel's VMEM does not grow with T. Results are bitwise identical.
     """
     has_main = main_kv is not None
     if has_main != (main_kv_scale is not None):
@@ -1146,6 +1165,12 @@ def csa2(
         main_lengths = jnp.zeros((tokens,), jnp.int32)
     elif main_lengths is None:
         main_lengths = jnp.minimum((positions + 1) // compress_ratio, 512)
+    # The kernel reads the sink as a (heads, 1) column. A (heads,) sink is reshaped
+    # here, a relayout copy per call unless XLA folds it into a constant. A
+    # (1, heads) row (SGLANG_TPU_DSV41_ATTN_SINK_ROW's per-rank buffer, whose
+    # natural layout needs no copy) is passed as is and turned into the column
+    # inside the kernel.
+    sink_operand = sink if sink.ndim == 2 else sink[:, None]
     main_specs = (
         (
             (main_kv, (tokens, 512, 128), jnp.int32),
@@ -1159,7 +1184,11 @@ def csa2(
         (starts, (batch + 1,), jnp.int32),
         (positions, (tokens,), jnp.int32),
         (main_lengths, (tokens,), jnp.int32),
-        (sink, (heads,), jnp.float32),
+        (
+            sink_operand,
+            (1, heads) if sink_operand.shape[0] == 1 else (heads, 1),
+            jnp.float32,
+        ),
         (rope_cache, (tokens, 2, 128), jnp.float32),
         (swa_metadata, swa_metadata.shape, jnp.int32),
     )
@@ -1200,7 +1229,10 @@ def csa2(
     # Reserve three quarters of VMEM for four Q/KV buffers, decoded KV,
     # probabilities and compiler temporaries. Large batches stream metadata.
     metadata_bytes = rope_cache.nbytes + (main_kv_scale.nbytes if has_main else 0)
-    resident_metadata = metadata_bytes <= pltpu.get_tpu_info().vmem_capacity_bytes // 4
+    resident_metadata = (
+        not stream_metadata
+        and metadata_bytes <= pltpu.get_tpu_info().vmem_capacity_bytes // 4
+    )
     staged_metadata = packed_operands and resident_metadata
     page_size = min(cache_page_size, 64)
     num_pages = 256 // page_size
@@ -1221,7 +1253,7 @@ def csa2(
         main_kv,
         main_kv_scale[:, None, :] if main_kv_scale is not None else None,
         banks,
-        sink[:, None],
+        sink_operand,
         rope_cache,
     )
     # Pin the attention output to HBM. As a plain ShapeDtypeStruct XLA may
@@ -1289,7 +1321,9 @@ def csa2(
                 pltpu.SemaphoreType.DMA((2,)),
                 pltpu.SemaphoreType.DMA((4,)),
                 pltpu.SMEM((tile_capacity * 3,), jnp.int32),
-                pltpu.VMEM((heads, 1), jnp.float32) if packed_operands else None,
+                pltpu.VMEM(sink_operand.shape, jnp.float32)
+                if packed_operands
+                else None,
                 pltpu.VMEM(rope_cache.shape, jnp.float32) if staged_metadata else None,
                 (
                     pltpu.VMEM((tokens, 1, 512), jnp.float32)

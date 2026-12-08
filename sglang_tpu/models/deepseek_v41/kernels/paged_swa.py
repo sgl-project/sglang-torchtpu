@@ -214,6 +214,24 @@ def _sc_pack(tokens: int) -> bool:
     return used
 
 
+_SC_PACK_ROLLED_LOGGED: set = set()
+
+
+def _sc_pack_rolled(slots: int) -> bool:
+    """SGLANG_TPU_DSV41_SWA_SC_PACK_ROLLED; logs once per padded slot count."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    used = bool(tpu_envs.SGLANG_TPU_DSV41_SWA_SC_PACK_ROLLED.get())
+    if (slots, used) not in _SC_PACK_ROLLED_LOGGED:
+        _SC_PACK_ROLLED_LOGGED.add((slots, used))
+        import logging
+
+        logging.getLogger(__name__).info(
+            "[dsv41] site=swa_sc_pack_rolled used=%s slots=%d", used, slots
+        )
+    return used
+
+
 def _sc_pack_rows(bank_plan, lanes, cores):
     """Per sorted slot: (destination pair or -1, BF16-half mask, low and high
     value rows), padded to whole writer blocks.
@@ -258,11 +276,97 @@ def _write_planned_sc(bank, bank_plan, wide, mesh, lanes, cores):
     """
     destinations, masks, low_rows, high_rows = _sc_pack_rows(bank_plan, lanes, cores)
     owner = jax.new_ref(bank)
+    # One writer block per subcore (grid 1), the only shape the SC pack serves
+    # (<= SC_PACK_MAX_ROWS records); a multi-step pipeline keeps the unrolled body.
+    rolled = destinations.shape[0] == lanes * cores and _sc_pack_rolled(
+        destinations.shape[0]
+    )
 
     def kernel(dst_ref, mask_ref, low_ref, high_ref, wide_ref, owner_ref, *scratch):
         old_ref, low_buf, high_buf, sem = scratch
         core = jax.lax.axis_index((mesh.core_axis_name, mesh.subcore_axis_name))
         cache = owner_ref.bitcast(jnp.int32)
+
+        def rolled_body(destinations_ref, masks_ref, lows_ref, highs_ref):
+            """SGLANG_TPU_DSV41_SWA_SC_PACK_ROLLED: the same gathers, reads, masked
+            word update and writes as `body`, with the per-lane work in rolled loops
+            (a lane's scalars read by a broadcast-index gather), so the SparseCore
+            program is a fraction of the 16x unrolled one and launches faster.
+
+            Lane i's write starts right after its own read-modify-write instead of
+            after every lane's read. Results are unchanged because no two slots
+            write one row: _plan_bank gives a pair row only to the first slot of
+            that pair after the sort (``boundary``), every other slot -1, so the
+            non-negative destinations of a call are unique."""
+            gathers = [
+                pltpu.make_async_copy(
+                    wide_ref.at[plsc.Indices(rows_ref[...])], buf, sem.at[lanes + k]
+                )
+                for k, (rows_ref, buf) in enumerate(
+                    ((lows_ref, low_buf), (highs_ref, high_buf))
+                )
+            ]
+            active = lows_ref[...][0] >= 0
+
+            def pick(ref, i):
+                return plsc.load_gather(ref, [jnp.full((lanes,), i, jnp.int32)])[0]
+
+            def cache_row(dst):
+                pair = jnp.maximum(dst, 0)
+                return cache.at[
+                    pair // cache.shape[1], pl.ds(pair % cache.shape[1], 1), :
+                ]
+
+            @pl.when(active)
+            def start_gathers():
+                for gather in gathers:
+                    gather.start()
+
+            def start_read(i):
+                dst = pick(destinations_ref, i)
+
+                @pl.when((dst >= 0) & (pick(masks_ref, i) != -1))
+                def start():
+                    pltpu.make_async_copy(
+                        cache_row(dst), old_ref.at[pl.ds(i, 1), :], sem.at[i]
+                    ).start()
+
+            def update_and_write(i):
+                dst, mask = pick(destinations_ref, i), pick(masks_ref, i)
+
+                @pl.when((dst >= 0) & (mask != -1))
+                def wait_read():
+                    pltpu.make_async_copy(
+                        cache_row(dst), old_ref.at[pl.ds(i, 1), :], sem.at[i]
+                    ).wait()
+
+                @pl.when(dst >= 0)
+                def write():
+                    rows = pl.ds(i, 1)
+                    word = low_buf[rows, :] | (high_buf[rows, :] << 16)
+                    old_ref[rows, :] = (old_ref[rows, :] & ~mask) | (word & mask)
+                    pltpu.make_async_copy(
+                        old_ref.at[rows, :], cache_row(dst), sem.at[i]
+                    ).start()
+
+            def wait_write(i):
+                dst = pick(destinations_ref, i)
+
+                @pl.when(dst >= 0)
+                def wait():
+                    pltpu.make_async_copy(
+                        old_ref.at[pl.ds(i, 1), :], cache_row(dst), sem.at[i]
+                    ).wait()
+
+            # A block that writes nothing (every block past the records at decode)
+            # skips the lane loops and their scalar gathers.
+            @pl.when(active)
+            def writing_block():
+                pl.loop(0, lanes)(start_read)
+                for gather in gathers:
+                    gather.wait()
+                pl.loop(0, lanes)(update_and_write)
+                pl.loop(0, lanes)(wait_write)
 
         def body(destinations_ref, masks_ref, lows_ref, highs_ref):
             destinations = destinations_ref[...]
@@ -338,7 +442,7 @@ def _write_planned_sc(bank, bank_plan, wide, mesh, lanes, cores):
                     write.wait()
 
         pltpu.emit_pipeline(
-            body,
+            rolled_body if rolled else body,
             grid=(destinations.shape[0] // (lanes * cores),),
             tiling=pltpu.Tiling.SPARSE_CORE,
             in_specs=tuple(
@@ -363,7 +467,7 @@ def _write_planned_sc(bank, bank_plan, wide, mesh, lanes, cores):
                 needs_layout_passes=True,
                 disable_bounds_checks=True,
             ),
-            name="write_swa_owned_pages_sc_pack",
+            name="write_swa_owned_pages_sc_pack" + ("_rolled" if rolled else ""),
         ),
     )(destinations, masks, low_rows, high_rows, wide, owner)
     return jax.freeze(owner)

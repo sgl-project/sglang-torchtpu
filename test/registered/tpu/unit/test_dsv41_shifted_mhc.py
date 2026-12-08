@@ -415,15 +415,15 @@ def _poison_vmem(megabytes=48):
     + [(48, True, False, True)],
 )
 def test_qa_overlap_is_bitwise_identical(tokens, rope, six_rows, seam, monkeypatch):
-    """SGLANG_TPU_DSV41_MHC_QA_OVERLAP only moves DMA issue points and where the
-    qa epilogue runs: _boundary_qa(_rope) returns the same bits as flag off.
-    The flag-on arm runs first, each after VMEM is poisoned, so a missing qa
+    """The qa overlap schedule only moves DMA issue points and where the qa
+    epilogue runs: _boundary_qa(_rope) returns the same bits as the plain
+    schedule. The overlap arm runs first, each after VMEM is poisoned, so a missing qa
     weight wait reads the poison rather than a stale copy of the weight."""
     if jax.default_backend() != "tpu" or "7" not in jax.devices()[0].device_kind:
         pytest.skip("TPU7x JAX backend (TPU CI)")
-    from sglang_tpu.envs import envs as tpu_envs
     from sglang_tpu.models.deepseek_v41 import qa_chain_op
 
+    overlap_mode = qa_chain_op._qa_overlap_mode
     monkeypatch.setenv("SGLANG_TPU_DSV41_MHC_SIX_ROWS", "1" if six_rows else "0")
     monkeypatch.setenv("SGLANG_TPU_DSV41_DECODE_VMEM_SEAM", "1" if seam else "0")
     args = _seam_inputs(tokens, qa=True)
@@ -439,10 +439,12 @@ def test_qa_overlap_is_bitwise_identical(tokens, rope, six_rows, seam, monkeypat
     outs = {}
     for on in (True, False):
         _poison_vmem()
-        with tpu_envs.SGLANG_TPU_DSV41_MHC_QA_OVERLAP.override(on):
-            outs[on] = jax.block_until_ready(
-                jax.jit(lambda *a: boundary(*a, *tail))(*args)
-            )
+        monkeypatch.setattr(
+            qa_chain_op,
+            "_qa_overlap_mode",
+            overlap_mode if on else (lambda chunks: False),
+        )
+        outs[on] = jax.block_until_ready(jax.jit(lambda *a: boundary(*a, *tail))(*args))
     for ref, got in zip(outs[False], outs[True], strict=True):
         assert ref.shape == got.shape and ref.dtype == got.dtype
         assert not np.isnan(np.asarray(ref, np.float32)).any()

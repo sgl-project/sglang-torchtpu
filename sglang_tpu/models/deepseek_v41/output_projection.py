@@ -19,10 +19,6 @@ runs the kernel (``fused_any_tokens``: the vendored tiling, including the
 ``MAX_TILE < T < TWO_TILE_MIN`` counts the vendored code leaves to a two-kernel chain, e.g.
 the 384-row bs64 verify). There is no per-call dequantization.
 
-``SGLANG_TPU_DSV41_FUSED_OPROJ_MIN_TOKENS`` gates the kernel to forwards of at
-least that many rows (e.g. 416: extend chunks only). Smaller forwards run the
-untouched default path, so the BF16 wo_a is then kept (+32 MiB FP8 per layer).
-
 ``SGLANG_TPU_DSV41_OPROJ_CHIP_SPLIT=1`` (with the fused kernel) runs forwards of
 at most 64 rows per rank through ``kernels/dsv41_output_projection_pair.py``:
 the two ranks on a chip each stream half of the weights for both cores' rows
@@ -58,7 +54,9 @@ FP8_MAX = 448.0
 _OP: Optional[Callable] = None
 _ENABLED_ATTR = "_dsv41_fused_oproj"
 # Set on a prepared layer's attn_mqa: the backend leaves padded output rows
-# unmasked and project_wo_a/_wo_b zero them (SGLANG_TPU_DSV41_OPROJ_ROW_MASK).
+# unmasked and project_wo_a/_wo_b zero them on the [T, 5120] projection result
+# (6.4x fewer bytes than the [T, 64, 512] attention output; rows project
+# independently, so this is bitwise).
 DEFER_ROW_MASK_ATTR = "_dsv41_defer_row_mask"
 _LOGGED: set = set()
 
@@ -97,39 +95,12 @@ def draft_enabled() -> bool:
     return bool(tpu_envs.SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ.get())
 
 
-def layer_filter() -> Optional[set[int]]:
-    """``SGLANG_TPU_DSV41_FUSED_OPROJ_LAYERS``: layer ids that use the kernel,
-    as ``"3"``, ``"0,5,7"`` or ``"0-3,10"``. Empty means every eligible layer."""
-    from sglang_tpu.envs import envs as tpu_envs
-
-    raw = (tpu_envs.SGLANG_TPU_DSV41_FUSED_OPROJ_LAYERS.get() or "").strip()
-    if not raw:
-        return None
-    ids: set[int] = set()
-    for part in raw.split(","):
-        part = part.strip()
-        if "-" in part:
-            lo, hi = (int(x) for x in part.split("-"))
-            ids.update(range(lo, hi + 1))
-        elif part:
-            ids.add(int(part))
-    return ids
-
-
-def min_tokens() -> int:
-    """``SGLANG_TPU_DSV41_FUSED_OPROJ_MIN_TOKENS``: forwards with fewer rows keep the
-    default wo_a/wo_b path (and the BF16 wo_a is kept for them). 0: every forward."""
-    from sglang_tpu.envs import envs as tpu_envs
-
-    return max(int(tpu_envs.SGLANG_TPU_DSV41_FUSED_OPROJ_MIN_TOKENS.get()), 0)
-
-
 def token_count_supported(tokens: int) -> bool:
     """Token counts routed to the kernel: every positive count.
 
     The vendored ``is_supported`` also excludes ``MAX_TILE < T < TWO_TILE_MIN``,
-    only because a two-kernel chain is about as fast there (T384 fused
-    64.3 us vs chain 63.3 us on v7). Our alternative there is a per-call FP8
+    only because a two-kernel chain is about as fast there. Our alternative
+    there is a per-call FP8
     dequantization, so ``fused_any_tokens`` runs those counts as two tiles.
     """
     return tokens > 0
@@ -154,10 +125,12 @@ def _decode_vmem_headroom(*, count: int, tokens: int, rest: int) -> bool:
     return True
 
 
-def fused_any_tokens(x, wa, sa, wb, sb):
+def fused_any_tokens(x, wa, sa, wb, sb, valid=None):
     """``fused_output_projection`` for any token count: the vendored kernel's own
     tiling (``token_tiles`` + ``_call``) without its token-range exclusion.
-    The weight/dtype contract is checked as in ``is_supported``."""
+    The weight/dtype contract is checked as in ``is_supported``. ``valid`` ([T]
+    int32, SGLANG_TPU_DSV41_OPROJ_ROW_MASK_IN_KERNEL): rows with 0 come out as
+    zeros, stored by the kernel's epilogue instead of a masked_fill pass."""
     from sglang_tpu.kernels import dsv41_output_projection as k
 
     if not (
@@ -175,6 +148,10 @@ def fused_any_tokens(x, wa, sa, wb, sb):
         raise ValueError("Fused output projection requires the DSv4.1 v7 contract")
     total = x.shape[0]
     sa = sa.reshape(1, wa.shape[1])
+    if valid is not None:
+        if valid.shape != (total,):
+            raise ValueError(f"row validity {valid.shape} != ({total},)")
+        valid = valid.astype("int32").reshape(total, 1)
     count, tokens, rest = k.token_tiles(total)
     headroom = _decode_vmem_headroom(count=count, tokens=tokens, rest=rest)
     out = None
@@ -190,6 +167,7 @@ def fused_any_tokens(x, wa, sa, wb, sb):
             count=count,
             start=None,
             headroom=headroom,
+            valid=valid,
         )
     if rest:
         start = count * tokens
@@ -204,6 +182,7 @@ def fused_any_tokens(x, wa, sa, wb, sb):
             count=1,
             start=start,
             headroom=headroom,
+            valid=valid,
         )
     return out[:total] if out.shape[0] != total else out
 
@@ -236,6 +215,46 @@ def register_op() -> Callable:
 
     op.register_fake(_fake)
     _OP = op
+    return op
+
+
+_MASKED_OP: Optional[Callable] = None
+
+
+def row_mask_in_kernel_enabled() -> bool:
+    """SGLANG_TPU_DSV41_OPROJ_ROW_MASK_IN_KERNEL: the fused
+    kernel's epilogue zeroes the padded rows instead of a masked_fill pass over
+    the [T, 5120] output."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_DSV41_OPROJ_ROW_MASK_IN_KERNEL.get())
+
+
+def register_masked_op() -> Callable:
+    """The fused op with a [T] int32 row-validity input; build before tracing."""
+    global _MASKED_OP
+    if _MASKED_OP is not None:
+        return _MASKED_OP
+
+    import jax
+
+    from sglang_tpu.pallas_jax_op import cpu_export_jax_op
+
+    def _op(x, wa, sa, wb, sb, valid):
+        return fused_any_tokens(x, wa, sa, wb, sb, valid)
+
+    _op.__annotations__ = {
+        **{name: jax.Array for name in ("x", "wa", "sa", "wb", "sb", "valid")},
+        "return": jax.Array,
+    }
+    op = cpu_export_jax_op("sglang_tpu_pallas::dsv41_fused_oproj_masked", _op)
+
+    def _fake(x, wa, sa, wb, sb, valid):
+        del wa, sa, sb, valid
+        return x.new_empty((x.shape[0], wb.shape[1]))
+
+    op.register_fake(_fake)
+    _MASKED_OP = op
     return op
 
 
@@ -303,7 +322,7 @@ def pair_ids_table(groups) -> tuple[tuple[int, int], ...]:
     return tuple(table[rank] for rank in range(len(table)))
 
 
-def project_pair_local(x, wa, sa, wb, sb, ids, inkernel_pad=False):
+def project_pair_local(x, wa, sa, wb, sb, ids, inkernel_pad=False, wb_chunks=1):
     """One rank's projection inside ``shard_map`` over ``PAIR_AXIS``: the pair
     kernel for rows ``pair_rows`` accepts (padded, then sliced back), else the
     fused kernel. Every rank runs the same row count (attention DP pads to the
@@ -317,17 +336,61 @@ def project_pair_local(x, wa, sa, wb, sb, ids, inkernel_pad=False):
 
     tokens = x.shape[0]
     rows = pair_rows(tokens)
+    if wb_chunks > 1:
+        used = rows is not None and rows <= WB_CHUNKS_MAX_ROWS
+        _log_wb_chunks(tokens, wb_chunks, used)
     if rows is None:
         return fused_any_tokens(x, wa, sa, wb, sb)
+    # SGLANG_TPU_DSV41_OPROJ_PAIR_WB_CHUNKS: chunked wo_b waits up to 48 rows.
+    chunk_kw = (
+        {"wb_chunks": wb_chunks} if wb_chunks > 1 and rows <= WB_CHUNKS_MAX_ROWS else {}
+    )
     if rows != tokens and inkernel_pad:
         # SGLANG_TPU_DSV41_OPROJ_PAIR_INKERNEL_PAD: the kernel copies the real
         # rows and zeroes its padding rows in VMEM (no XLA pad op; bitwise).
-        out = kp.fused_output_projection_pair(x, wa, sa, wb, sb, ids, rows=rows)
+        out = kp.fused_output_projection_pair(
+            x, wa, sa, wb, sb, ids, rows=rows, **chunk_kw
+        )
         return out[:tokens]
     if rows != tokens:
         x = jnp.pad(x, ((0, rows - tokens), (0, 0), (0, 0)))
-    out = kp.fused_output_projection_pair(x, wa, sa, wb, sb, ids)
+    out = kp.fused_output_projection_pair(x, wa, sa, wb, sb, ids, **chunk_kw)
     return out[:tokens] if rows != tokens else out
+
+
+# Rows per rank up to which SGLANG_TPU_DSV41_OPROJ_PAIR_WB_CHUNKS applies; larger
+# buckets keep one copy per window.
+WB_CHUNKS_MAX_ROWS = 48
+
+
+def _log_wb_chunks(tokens: int, chunks: int, used: bool) -> None:
+    # Engagement, once per traced row count (SGLANG_TPU_DSV41_OPROJ_PAIR_WB_CHUNKS).
+    key = ("oproj_pair_wb_chunks", tokens, used)
+    if key in _LOGGED:
+        return
+    _LOGGED.add(key)
+    logger.info(
+        "[dsv41] site=oproj_pair_wb_chunks used=%s rows=%d chunks=%d",
+        used,
+        tokens,
+        chunks,
+    )
+
+
+def pair_wb_chunks() -> int:
+    """SGLANG_TPU_DSV41_OPROJ_PAIR_WB_CHUNKS, or 1 when unset."""
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.kernels.dsv41_output_projection_pair import PAIR_WB_CHUNK_CHOICES
+
+    chunks = tpu_envs.SGLANG_TPU_DSV41_OPROJ_PAIR_WB_CHUNKS.get()
+    if chunks is None:
+        return 1
+    if chunks not in PAIR_WB_CHUNK_CHOICES:
+        raise ValueError(
+            f"SGLANG_TPU_DSV41_OPROJ_PAIR_WB_CHUNKS={chunks}: needs one of "
+            f"{PAIR_WB_CHUNK_CHOICES}"
+        )
+    return chunks
 
 
 def pair_inkernel_pad_enabled() -> bool:
@@ -336,7 +399,7 @@ def pair_inkernel_pad_enabled() -> bool:
     return bool(tpu_envs.SGLANG_TPU_DSV41_OPROJ_PAIR_INKERNEL_PAD.get())
 
 
-def make_pair_projection(mesh, inkernel_pad: bool = False):
+def make_pair_projection(mesh, inkernel_pad: bool = False, wb_chunks: int = 1):
     """The SPMD projection over ``mesh`` (axis ``PAIR_AXIS``): x [W*T, 64, 512],
     wa [W*4096, 8192], sa [W*8192], wb [W*8192, 5120], sb [W*5120], ids [W*2]
     (``pair_ids_table`` rows), all sharded on axis 0 -> [W*T, 5120].
@@ -356,7 +419,11 @@ def make_pair_projection(mesh, inkernel_pad: bool = False):
 
     def project(x, wa, sa, wb, sb, ids):
         return jax.shard_map(
-            functools.partial(project_pair_local, inkernel_pad=inkernel_pad),
+            functools.partial(
+                project_pair_local,
+                inkernel_pad=inkernel_pad,
+                **({"wb_chunks": wb_chunks} if wb_chunks > 1 else {}),
+            ),
             mesh=mesh,
             in_specs=specs,
             out_specs=rows2,
@@ -384,8 +451,14 @@ def register_pair_op(world: int, groups) -> Callable:
     # the same way). So the ids hold ranks, and the chip groups come from the
     # runtime's rank -> (chip, core) map.
     mesh = get_pallas_mesh((PAIR_AXIS,), (world,))
+    from sglang_tpu.models.deepseek_v41.fused_ep_mesh_check import check_pallas_mesh
+
+    check_pallas_mesh(
+        mesh, site="oproj_pair", whole_chips=True
+    )  # SGLANG_TPU_DSV41_FUSED_EP_MESH_CHECK
     inkernel_pad = pair_inkernel_pad_enabled()
-    project, in_specs, out_spec = make_pair_projection(mesh, inkernel_pad)
+    wb_chunks = pair_wb_chunks()
+    project, in_specs, out_spec = make_pair_projection(mesh, inkernel_pad, wb_chunks)
 
     def _op(x, wa, sa, wb, sb, ids):
         return project(x, wa, sa, wb, sb, ids)
@@ -396,7 +469,8 @@ def register_pair_op(world: int, groups) -> Callable:
     }
     op = cpu_export_jax_op(
         f"sglang_tpu_pallas::dsv41_fused_oproj_pair_w{world}"
-        + ("_inpad" if inkernel_pad else ""),
+        + ("_inpad" if inkernel_pad else "")
+        + (f"_wbc{wb_chunks}" if wb_chunks > 1 else ""),
         _op,
         mesh=mesh,
         input_partition_specs=in_specs,
@@ -410,9 +484,11 @@ def register_pair_op(world: int, groups) -> Callable:
     op.register_fake(_fake)
     logger.info(
         "SGLANG_TPU_DSV41_OPROJ_CHIP_SPLIT: output projection split over chip "
-        "pairs %s for forwards of <= %d rows per rank",
+        "pairs %s for forwards of <= %d rows per rank (wo_b chunks %d at <= %d)",
         groups,
         pair_max_rows(),
+        wb_chunks,
+        WB_CHUNKS_MAX_ROWS,
     )
     _PAIR_OP = op
     return op
@@ -443,12 +519,9 @@ def pair_split_reason(parallel, world: int) -> Optional[str]:
 PAIR_IDS_ATTR = "dsv41_oproj_pair_ids"
 
 
-def _prepare_pair(
-    device=None, *, min_rows: Optional[int] = None
-) -> Optional[torch.Tensor]:
+def _prepare_pair(device=None) -> Optional[torch.Tensor]:
     """Build the pair op when the env asks and the deployment allows it; returns
-    this rank's ids [2] i32 (chip-mate rank, half), or None. ``min_rows``: the
-    caller's fused-path floor (default: the target's ``min_tokens()``)."""
+    this rank's ids [2] i32 (chip-mate rank, half), or None."""
     if not pair_enabled():
         return None
     import torch.distributed as dist
@@ -461,13 +534,6 @@ def _prepare_pair(
 
     world = dist.get_world_size()
     reason = pair_split_reason(get_parallel(), world)
-    floor = min_tokens() if min_rows is None else min_rows
-    max_rows = pair_max_rows()
-    if reason is None and floor > max_rows:
-        reason = (
-            f"SGLANG_TPU_DSV41_FUSED_OPROJ_MIN_TOKENS {floor} keeps every "
-            f"forward of <= {max_rows} rows on the default path"
-        )
     groups = None
     if reason is None:
         try:
@@ -670,25 +736,22 @@ def _release(param: torch.nn.Parameter) -> None:
 def prepare_layer(
     attn: torch.nn.Module,
     *,
-    keep_bf16: bool = False,
     env: str = "SGLANG_TPU_DSV41_FUSED_OPROJ",
     defer_row_mask: bool = True,
 ) -> None:
-    """Requantize ``attn``'s wo_a for the kernel and release the BF16 copy, unless
-    ``keep_bf16`` (forwards below ``min_tokens`` still run the default wo_a)."""
+    """Requantize ``attn``'s wo_a for the kernel and release the BF16 copy."""
     wa, sa = quantize_wo_a(attn.wo_a.weight.data)
     attn.dsv41_oproj_wa = torch.nn.Parameter(wa, requires_grad=False)
     attn.dsv41_oproj_sa = torch.nn.Parameter(sa.contiguous(), requires_grad=False)
     # A plain [N] buffer built from a host copy of wo_b's [N, 1] scale, with nothing
-    # derived on device. A view argument to a compiled program costs ~19 us per call,
+    # derived on device. A view argument to a compiled program is materialized per call,
     # and under DEFER_AND_FUSE a device-side reshape + clone stays a deferred
     # as_strided over the [N, 1] scale that re-runs as its own eager program before
-    # every verify (~18 per c4 cycle).
+    # every verify.
     scale = attn.wo_b.weight_scale.data
     host = scale.to("cpu", torch.float32, copy=True).reshape(-1)
     attn.dsv41_oproj_sb = torch.nn.Parameter(host.to(scale.device), requires_grad=False)
-    if not keep_bf16:
-        _release(attn.wo_a.weight)
+    _release(attn.wo_a.weight)
     # The FP8 wo_a and the copied wo_b scale are derived at load; an in-place
     # weight update would not refresh them (and a released wo_a cannot take one).
     attn._derived_weight_cache_error = (
@@ -697,14 +760,8 @@ def prepare_layer(
         "scale. Restart without it to update weights."
     )
     setattr(attn, _ENABLED_ATTR, True)
-    if defer_row_mask and row_mask_enabled() and hasattr(attn, "attn_mqa"):
+    if defer_row_mask and hasattr(attn, "attn_mqa"):
         setattr(attn.attn_mqa, DEFER_ROW_MASK_ATTR, True)
-
-
-def row_mask_enabled() -> bool:
-    from sglang_tpu.envs import envs as tpu_envs
-
-    return bool(tpu_envs.SGLANG_TPU_DSV41_OPROJ_ROW_MASK.get())
 
 
 def _deferred_valid(attn, o, forward_batch) -> Optional[torch.Tensor]:
@@ -746,34 +803,29 @@ def prepare_model(model: torch.nn.Module) -> int:
         return 0
     if not _on_kernel_tpu("SGLANG_TPU_DSV41_FUSED_OPROJ"):
         return 0
-    wanted = layer_filter()
     layers = [m for m in model.modules() if _is_mqa_layer(m)]
     prepared, skipped, ready = 0, {}, []
     for attn in layers:
-        if wanted is not None and attn.layer_id not in wanted:
-            continue
         unmet = unmet_layer_requirements(attn)
         if unmet:
             skipped[attn.layer_id] = unmet
             continue
-        prepare_layer(attn, keep_bf16=min_tokens() > 0)
+        prepare_layer(attn)
         ready.append(attn)
         prepared += 1
     if prepared:
         register_op()
+        if row_mask_in_kernel_enabled():
+            register_masked_op()
         ids = _prepare_pair(ready[0].dsv41_oproj_wa.device)
         if ids is not None:
             for attn in ready:
                 attn.register_buffer(PAIR_IDS_ATTR, ids, persistent=False)
     logger.info(
         "SGLANG_TPU_DSV41_FUSED_OPROJ: %d of %d attention layers use the fused "
-        "wo_a+wo_b kernel%s%s.",
+        "wo_a+wo_b kernel.",
         prepared,
         len(layers),
-        "" if wanted is None else f" (layer filter {sorted(wanted)})",
-        f" for forwards of >= {min_tokens()} rows (BF16 wo_a kept)"
-        if min_tokens()
-        else "",
     )
     if skipped:
         first = next(iter(skipped.items()))
@@ -816,7 +868,7 @@ def prepare_draft_model(model: torch.nn.Module) -> int:
     for attn in layers:
         prepare_layer(attn, env=env, defer_row_mask=False)
     register_op()
-    ids = _prepare_pair(layers[0].dsv41_oproj_wa.device, min_rows=0)
+    ids = _prepare_pair(layers[0].dsv41_oproj_wa.device)
     if ids is not None:
         for attn in layers:
             attn.register_buffer(PAIR_IDS_ATTR, ids, persistent=False)
@@ -856,10 +908,8 @@ def project_wo_a(
 ):
     """AROUND MQALayer._project_wo_a: for a prepared layer, apply the inverse RoPE
     as the default TPU path does and defer wo_a to ``project_wo_b``."""
-    if getattr(attn, _ENABLED_ATTR, False) and o.shape[0] < min_tokens():
-        _log_engagement(int(o.shape[0]), False, "below_min_tokens")
     valid = _deferred_valid(attn, o, forward_batch)
-    if not getattr(attn, _ENABLED_ATTR, False) or o.shape[0] < min_tokens():
+    if not getattr(attn, _ENABLED_ATTR, False):
         if valid is not None:
             # The default path gets the attention output exactly as before.
             o = o.masked_fill(~valid[:, None, None], 0)
@@ -924,6 +974,15 @@ def project_wo_b(original, attn, o, defer_all_reduce: bool = False):
         _log_pair_engagement(int(tokens), rows is not None, rows or 0)
     if rows is not None:
         out = register_pair_op_cached()(*args, ids)
+    elif o.valid is not None and row_mask_in_kernel_enabled():
+        # The kernel's epilogue stores +0 for the padded rows: the same bits as
+        # the masked_fill below, without its read + write of [T, 5120].
+        _log_once(
+            ("oproj_row_mask_in_kernel", int(tokens)),
+            "[dsv41] site=oproj_row_mask_in_kernel used=True rows=%d",
+            int(tokens),
+        )
+        return register_masked_op()(*args, o.valid.to(torch.int32))
     else:
         out = register_op()(*args)
     if o.valid is not None:

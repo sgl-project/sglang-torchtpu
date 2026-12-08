@@ -23,9 +23,9 @@ PUBLISH_BLOCK_MAX_CONFIG = {
     (7, 256, 1 << 19, 8): (32, 4096),
     (7, 512, 1 << 18, 8): (32, 2048),
 }
-# Verify publishing tiles (pipelined chunk rows at the 1M width), served only with
-# the live-length clamp (SGLANG_TPU_DSV41_PUBLISH_CLAMP): unclamped they read the
-# full width and measured neutral against the jnp reduce.
+# Verify publishing tiles (pipelined chunk rows at the 1M width), always served with
+# the live-length clamp: unclamped they read the full width and measured neutral
+# against the jnp reduce.
 # Rows 6/12/24 (c4-style verify, ~85K live of 1M; v7x microbenchmark 2026-11-25, bit-exact):
 # 29.5 / 29.6 / 37.5 us vs 782 / 1414 / 523 us for the jnp reduce. Keep block
 # tiles <= 4096 from 48 rows up (8192 overflows scoped VMEM).

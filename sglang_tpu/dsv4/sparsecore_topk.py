@@ -891,7 +891,81 @@ def sparsecore_topk(
             else jnp.asarray(branch_max_len, jnp.int32)
         )
         branch = jnp.sum(jnp.asarray(widths, jnp.int32) < max_len)
-        return jax.lax.switch(branch, [_short(w) for w in widths] + [_long], None)
+        long_cap = _row_groups_cap(b)
+        p_long = _pick_partition(long_cap, n, k) if long_cap else 0
+        off = _row_groups_off_reason(
+            b, long_cap, branch_max_len, row_lengths, n, p_long
+        )
+        if off:
+            if off != "flag off":
+                _log_row_groups(b, n, k, long_cap, p_long, off)
+            return jax.lax.switch(branch, [_short(w) for w in widths] + [_long], None)
+        # SGLANG_TPU_SCTOPK_ROW_GROUPS: a batch with a few rows past the widest
+        # single-subcore slice, all within one window of <cap> consecutive rows,
+        # ranks that window alone at the full width (p > 1) and every other row
+        # unpartitioned at that slice width, instead of all rows at the full
+        # width. Long rows spread wider keep the full-width call. One more branch
+        # in the same switch, so still one conditional.
+        short_width = widths[-1]
+        is_long = row_lengths > short_width
+        long_rows = jnp.sum(is_long.astype(jnp.int32))
+
+        # The long rows must sit in one window of long_cap consecutive rows (a
+        # request's verify rows are adjacent): a contiguous slice, where a row
+        # gather of the [b, n] scores makes XLA split and copy all of them.
+        rows = jnp.arange(b, dtype=jnp.int32)
+        first_long = jnp.min(jnp.where(is_long, rows, b))
+        last_long = jnp.max(jnp.where(is_long, rows, -1))
+        window = jnp.minimum(first_long, b - long_cap)
+
+        def _grouped(_):
+            # The long_cap-row window holding every long row, ranked together;
+            # short rows ranked with long rows' lengths zeroed.
+            picked_long = jax.lax.dynamic_slice_in_dim(is_long, window, long_cap)
+            short = _sc_topk_direct(
+                scores[:, :short_width],
+                k,
+                jnp.where(is_long, 0, row_lengths),
+                p=1,
+                write_empty=write_empty_rows,
+                return_scores=return_scores,
+                scheduling_group_id=scheduling_group_id,
+            )
+            long = _sc_topk_direct(
+                jax.lax.dynamic_slice_in_dim(scores, window, long_cap),
+                k,
+                jnp.where(
+                    picked_long,
+                    jax.lax.dynamic_slice_in_dim(row_lengths, window, long_cap),
+                    0,
+                ),
+                p=p_long,
+                write_empty=write_empty_rows,
+                return_scores=return_scores,
+                scheduling_group_id=scheduling_group_id,
+            )
+
+            def merge(short_out, long_out):
+                here = jax.lax.dynamic_slice_in_dim(short_out, window, long_cap)
+                kept = jnp.where(picked_long[:, None], long_out, here)
+                return jax.lax.dynamic_update_slice_in_dim(
+                    short_out, kept, window, axis=0
+                )
+
+            if return_scores:
+                return merge(short[0], long[0]), merge(short[1], long[1])
+            return merge(short, long)
+
+        _log_row_groups(b, n, k, long_cap, p_long, "")
+        # Branches: the short widths, then grouped, then full width.
+        branch = jnp.where(
+            long_rows == 0,
+            branch,
+            jnp.where(last_long - first_long < long_cap, len(widths), len(widths) + 1),
+        )
+        return jax.lax.switch(
+            branch, [_short(w) for w in widths] + [_grouped, _long], None
+        )
 
     return _sc_topk_direct(
         scores,
@@ -902,6 +976,62 @@ def sparsecore_topk(
         return_scores=return_scores,
         scheduling_group_id=scheduling_group_id,
     )
+
+
+def _row_groups_cap(b: int) -> int:
+    """SGLANG_TPU_SCTOPK_ROW_GROUPS: at most this many long rows are ranked
+    apart from the rest; 0 (default) is off. Read at trace time."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    cap = int(tpu_envs.SGLANG_TPU_SCTOPK_ROW_GROUPS.get() or 0)
+    # Small batches keep the full-width call: there its cost is close to the
+    # two grouped calls' fixed cost.
+    return cap if 0 < cap < b and b >= ROW_GROUPS_MIN_ROWS else 0
+
+
+ROW_GROUPS_MIN_ROWS = 64
+
+
+_LOGGED_ROW_GROUPS = set()
+
+
+def _row_groups_off_reason(b, cap, branch_max_len, row_lengths, n, p_long) -> str:
+    """Why this traced shape keeps the per-row branches ('' when grouping is armed)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not int(tpu_envs.SGLANG_TPU_SCTOPK_ROW_GROUPS.get() or 0):
+        return "flag off"
+    if not cap:
+        return f"b<{ROW_GROUPS_MIN_ROWS} or cap>=b"
+    if branch_max_len is not None:
+        return "branch_max_len"
+    if row_lengths.shape != (b,):
+        return "row_lengths shape"
+    # The long group's partition must split rows into whole lanes.
+    if n % p_long or (n // p_long) % LANES:
+        return "lane split"
+    return ""
+
+
+def _log_row_groups(b: int, n: int, k: int, cap: int, p_long: int, reason: str) -> None:
+    """Engagement, once per traced shape: used=True means the grouped branch is
+    compiled in (whether a call takes it shows in XProf as the
+    sc_topk_direct_b<cap>_n<n> and b<b>_n<slice>_p1 pair vs b<b>_n<n>_p<p>)."""
+    key = (b, n, k, cap, p_long, reason)
+    if key not in _LOGGED_ROW_GROUPS:
+        _LOGGED_ROW_GROUPS.add(key)
+        import logging
+
+        logging.getLogger(__name__).info(
+            "[dsv41] site=sctopk_row_groups used=%s b=%d n=%d k=%d cap=%d p_long=%d%s",
+            not reason,
+            b,
+            n,
+            k,
+            cap,
+            p_long,
+            f" reason={reason}" if reason else "",
+        )
 
 
 def _short_rows_fast_path() -> bool:

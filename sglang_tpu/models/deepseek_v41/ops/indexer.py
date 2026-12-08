@@ -202,7 +202,6 @@ def _select(
             block_size=block_size,
             publish=publish,
             every_visible_id=every_visible_id,
-            scored=scored,
         )
     # Batch-wide short-context rule of the epic (`_all_indices_fit` statically,
     # `batch_max <= topk` at run time): every visible id, no scoring.
@@ -210,17 +209,13 @@ def _select(
 
 
 def _sc_outside_cond(*, consume: bool, tokens: int, width: int) -> bool:
-    """SGLANG_TPU_DSV41_INDEXER_SC_OUTSIDE_COND (or INDEXER_BRANCH_FREE, which
-    builds on it), for plain and publishing layers of decode / verify programs:
-    candidate consumers keep the cond, and so do programs above
-    IDX_MAXIMA_MAX_ROWS rows (extend), where a short batch would pay a whole
-    discarded scoring pass to save one conditional."""
+    """SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE, for plain and publishing layers of
+    decode / verify programs: candidate consumers keep the cond, and so do
+    programs above IDX_MAXIMA_MAX_ROWS rows (extend), where a short batch would
+    pay a whole discarded scoring pass to save one conditional."""
     from sglang_tpu.envs import envs as tpu_envs
 
-    if not (
-        tpu_envs.SGLANG_TPU_DSV41_INDEXER_SC_OUTSIDE_COND.get()
-        or tpu_envs.SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE.get()
-    ):
+    if not tpu_envs.SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE.get():
         return False
     reason = ""
     if consume:
@@ -240,15 +235,6 @@ def _log_sc_outside_cond(used: bool, tokens: int, width: int, reason: str) -> No
         width,
         f" reason={reason}" if reason else "",
     )
-
-
-def _branch_free() -> bool:
-    """SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE (implies INDEXER_SC_OUTSIDE_COND)."""
-    from sglang_tpu.envs import envs as tpu_envs
-
-    used = tpu_envs.SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE.get()
-    _log_branch_free(used)
-    return used
 
 
 @functools.cache
@@ -271,49 +257,42 @@ def _select_sc_outside_cond(
     block_size: int,
     publish: bool,
     every_visible_id,
-    scored,
 ) -> tuple[jax.Array, jax.Array]:
-    """`_select`'s result with the scored path's SparseCore top-k outside any
-    lax.cond, so XLA may overlap its waits with independent TensorCore work.
+    """`_select`'s result with no conditional: the scored path's SparseCore top-k
+    runs outside any lax.cond, so XLA may overlap its waits with independent
+    TensorCore work.
 
     The scored path runs unconditionally with an explicit query_start_loc
     (equal to the one it derives), which skips its grouped-rows cond. It scores
-    this rank's lengths only when the batch is long and grouped; otherwise zero
-    visible keys (no key tile is read) and its result is discarded. Every rank
-    gets exactly today's result: short batches every visible id, long grouped
-    batches this path (the same inputs as today's), and long ungrouped batches
-    today's scored path, behind a cond that only they enter.
+    this rank's lengths only when the batch is long; otherwise zero visible keys
+    (no key tile is read) and its result is discarded. Short batches get every
+    visible id. Requires grouped rows (each request contiguous, ascending), which
+    decode / verify batches satisfy.
     """
     rows = index_pages.shape[0]
     width = index_pages.shape[1] * layout_args[3]
     short = batch_max[0] <= topk
-    if _branch_free():
-        # Rows come request-contiguous in ascending order, but an invalid row
-        # (e.g. cache slot 0) is -1 in place. Such rows take the previous row's
-        # request (request 0 before the first one); their lengths are already 0,
-        # so they select nothing and the rows stay grouped.
-        live = (requests >= 0) & (requests < rows)
-        requests = jnp.maximum(
-            jax.lax.cummax(jnp.where(live, requests, -1), axis=0), 0
-        ).astype(requests.dtype)
-        # An invalid row can now share a query tile with live rows: zero its
-        # query and weights so no non-finite padding activation reaches the
-        # tile's shared head reduction.
-        q = jnp.where(live[:, None, None], q, 0).astype(q.dtype)
-        weights = jnp.where(live[:, None], weights, 0).astype(weights.dtype)
-        grouped = jnp.bool_(True)
-    else:
-        safe_requests = jnp.where(
-            requests >= 0, jnp.minimum(requests, rows - 1), rows - 1
-        )
-        grouped = jnp.all(safe_requests[1:] >= safe_requests[:-1])
-    long_grouped = jnp.logical_and(jnp.logical_not(short), grouped)
-    # Any other batch scores an all-padding view (every row request -1, length
+    _log_branch_free(True)
+    # Rows come request-contiguous in ascending order, but an invalid row
+    # (e.g. cache slot 0) is -1 in place. Such rows take the previous row's
+    # request (request 0 before the first one); their lengths are already 0,
+    # so they select nothing and the rows stay grouped.
+    live = (requests >= 0) & (requests < rows)
+    requests = jnp.maximum(
+        jax.lax.cummax(jnp.where(live, requests, -1), axis=0), 0
+    ).astype(requests.dtype)
+    # An invalid row can now share a query tile with live rows: zero its
+    # query and weights so no non-finite padding activation reaches the
+    # tile's shared head reduction.
+    q = jnp.where(live[:, None, None], q, 0).astype(q.dtype)
+    weights = jnp.where(live[:, None], weights, 0).astype(weights.dtype)
+    long = jnp.logical_not(short)
+    # A short batch scores an all-padding view (every row request -1, length
     # 0): its inputs keep the scorer's contracts (grouped rows, batch_max equal
     # to the longest length) and the result is discarded.
-    score_requests = jnp.where(long_grouped, requests, -1)
-    score_lengths = jnp.where(long_grouped, lengths, 0)
-    score_batch_max = jnp.where(long_grouped, batch_max, 0)
+    score_requests = jnp.where(long, requests, -1)
+    score_lengths = jnp.where(long, lengths, 0)
+    score_batch_max = jnp.where(long, batch_max, 0)
     q8, q_scales, _ = quantize_index_rows(q)
     masked_pages = _mask_pages_past_rows(
         index_pages, score_requests, score_lengths, layout_args[3]
@@ -339,31 +318,16 @@ def _select_sc_outside_cond(
         compact=_block_compact(),
     )
     selected = selected[:, :k] if _block_compact() else _compact(selected[:, :k])
-
-    def unused():
-        return (
-            jnp.full(selected.shape, -1, selected.dtype),
-            jnp.full(published.shape, -1, published.dtype),
-        )
-
     visible = every_visible_id()
-    if _branch_free():
-        # No fallback branch, no conditional. Invalid rows select and publish
-        # nothing, as today (their lengths are 0 on every path).
-        selected = jnp.where(live[:, None], jnp.where(short, visible[0], selected), -1)
-        if publish and candidates.shape[1] * block_size < width:
-            # Computed (publishing layers with filters); otherwise the buffer
-            # passes through unchanged, as today.
-            published = jnp.where(
-                live[:, None], jnp.where(short, visible[1], published), -1
-            )
-        return selected, published
-    long_ungrouped = jnp.logical_and(jnp.logical_not(short), jnp.logical_not(grouped))
-    fallback = jax.lax.cond(long_ungrouped, scored, unused)
-    return tuple(
-        jnp.where(short, v, jnp.where(grouped, s, f))
-        for v, s, f in zip(visible, (selected, published), fallback)
-    )
+    # Invalid rows select and publish nothing (their lengths are 0 on every path).
+    selected = jnp.where(live[:, None], jnp.where(short, visible[0], selected), -1)
+    if publish and candidates.shape[1] * block_size < width:
+        # Computed (publishing layers with filters); otherwise the buffer
+        # passes through unchanged.
+        published = jnp.where(
+            live[:, None], jnp.where(short, visible[1], published), -1
+        )
+    return selected, published
 
 
 def _prepare_candidates(

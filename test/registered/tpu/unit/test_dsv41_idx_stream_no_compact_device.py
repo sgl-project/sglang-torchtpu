@@ -190,7 +190,7 @@ def sort_count(compiled) -> int:
 
 
 # Score widths above one 64K K tile take the chunked prefill path (streaming top-k);
-# a 64K-wide layer takes block top-k, whose ids are already ascending (F3).
+# a 64K-wide layer takes block top-k, whose ids are already ascending.
 @pytest.mark.parametrize(
     "tokens,groups,width", [(2048, 1, 524288), (2048, 4, 524288), (1024, 2, 262144)]
 )
