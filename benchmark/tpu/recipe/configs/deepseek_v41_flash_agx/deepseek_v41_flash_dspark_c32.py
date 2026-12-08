@@ -62,6 +62,20 @@ CONFIG["runtime_env"]["SGLANG_TPU_SHARED_COMPILE_COST_PROFILE"] = "dsv41_flash_c
 CONFIG["server_args"]["tpu_compile_bs"] = [1, 2, 4, 8, 16, 32, 64]
 CONFIG["server_args"]["prefill_decode_interval"] = 28
 
+# Prefill order: shortest-prefill-first with aging 1.0 and up to 4 new requests
+# per prefill step, ranked by remaining uncached work (SRPT: two-pass release,
+# aged key 30 s, hard age guard 120 s), as c64. Set before apply_universal so the
+# SPF-coupled keys follow. Under SRPT the SPF hold-back and admission reserve are
+# bypassed.
+CONFIG["server_args"]["prefill_max_requests"] = 4
+CONFIG["server_args"]["shortest_prefill_aging_factor"] = 1.0
+CONFIG["runtime_env"]["SGLANG_PREFILL_SPF"] = "1"
+CONFIG["runtime_env"]["SGLANG_TPU_SPF_ADMISSION_RESERVE"] = "1"
+CONFIG["runtime_env"]["SGLANG_TPU_SRPT_PREFILL"] = "1"
+CONFIG["runtime_env"]["SGLANG_TPU_SRPT_PREFILL_RELEASE_MODE"] = "two_pass"
+CONFIG["runtime_env"]["SGLANG_TPU_SRPT_PREFILL_AGED_KEY_TAU_S"] = "30"
+CONFIG["runtime_env"]["SGLANG_TPU_SRPT_PREFILL_AGE_GUARD_S"] = "120"
+
 # Shared env set (deepseek_v41_flash_dspark_universal.py); c32 runs all of it.
 # The shared set includes the Rust TreeCore with REQUIRED=1 and the extension path in
 # the TPU image: on an older image this recipe fails at startup unless the .so is staged
@@ -163,7 +177,7 @@ CONFIG["runtime_env"].update(_C32_EMBED_AND_QB_ROPE)
 
 # c32 additions, step 5: c4 items c32 lacks (relay at step start, DP device-count cache, draft KV SWA plan, rolled
 # SWA SC pack), two bitwise c4 kernel changes (flat qb-rope chip-pair kernel, per-chunk o-proj wo_b waits) and
-# c64's exact push-MoE w1 trim. c64's scheduling route (SRPT / SPF / pdi-by-live) is not carried.
+# c64's exact push-MoE w1 trim. c64's pdi-by-live is not carried.
 _C32_RELAY_AND_KERNEL_KEYS = {
     "SGLANG_TPU_DSV41_RELAY_AT_STEP_START": "1",
     "SGLANG_TPU_DP_DEVICE_COUNTS_CACHE": "1",

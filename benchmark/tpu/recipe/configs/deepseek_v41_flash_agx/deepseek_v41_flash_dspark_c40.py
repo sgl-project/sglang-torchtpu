@@ -18,3 +18,17 @@ from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx.deepseek_v41_flash_dspa
 CONFIG = deepcopy(_C32)
 CONFIG["server_args"]["max_running_requests"] = 256
 # c40 inherits the full c32 config; the keys the c32 recipe drops (see there) stay dropped through the c32 import.
+# c40 keeps FCFS prefill: drop c32's SPF / SRPT prefill order and its coupled keys.
+for _key in ("prefill_max_requests", "shortest_prefill_aging_factor"):
+    CONFIG["server_args"].pop(_key)
+for _key in (
+    "SGLANG_PREFILL_SPF",
+    "SGLANG_TPU_SPF_HOLDBACK_FIX",
+    "SGLANG_TPU_CALC_PRIORITY_HELD_MATCH",
+    "SGLANG_TPU_SPF_ADMISSION_RESERVE",
+    "SGLANG_TPU_SRPT_PREFILL",
+    "SGLANG_TPU_SRPT_PREFILL_RELEASE_MODE",
+    "SGLANG_TPU_SRPT_PREFILL_AGED_KEY_TAU_S",
+    "SGLANG_TPU_SRPT_PREFILL_AGE_GUARD_S",
+):
+    CONFIG["runtime_env"].pop(_key)
