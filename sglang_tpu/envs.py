@@ -795,6 +795,9 @@ class TpuEnvs:
     # > 0 in (0, 32] e.g. 8.0 or 4.0 folds 1/S into w1_global_scale with zero row-scale AG/dequant;
     # GMM_PREQUANT_LHS_FP8=6 defaults this to 8.0 when unset).
     SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS = EnvFloat(0.0)
+    # Wave-AM zero-scale static e2m1 prefill AG -> gmm_v2 scale S (0.0 = off; e.g. 1.50
+    # packs unit-RMS B2 output into (M, 16, 128) int8 for 2x SC_AG and defers pe_w/S unpack into gmm_v2).
+    SGLANG_TPU_MUSE_KERNEL_PREFILL_AG_FP4 = EnvFloat(0.0)
     # Explicit static FP8 scale S for GMM1 -> GMM2 intermediate activation (0.0 = off;
     # > 0 in (0, 32] folds S into w1_global_scale up-proj and 1/S into w2_global_scale,
     # writing float8_e4m3fn gmm1_out_ref directly and bypassing GMM2 rowmax/quant/dequant).

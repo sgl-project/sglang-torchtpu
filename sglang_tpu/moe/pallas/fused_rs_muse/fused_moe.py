@@ -341,6 +341,8 @@ def moe_gmm_local_rs_nodedup(
     hidden_states_scale: jax.Array | None = None,
     static_fp8_lhs_scale: float = 0.0,
     smem_window_strag_pruned: bool | None = None,
+    lhs_fp4_scale: float = 0.0,
+    lhs_fp4_pew: jax.Array | None = None,
 ) -> jax.Array:
     """Per-chip MoE using the nodedup gmm_fused_rs kernel.
 
@@ -841,7 +843,13 @@ def moe_gmm_local_rs_nodedup(
         _caller_qbs = -_probe_qbs_f
     _out_dtype = (
         jnp.dtype(jnp.bfloat16)
-        if jnp.dtype(hidden_states_local.dtype) == jnp.float8_e4m3fn
+        if (
+            jnp.dtype(hidden_states_local.dtype) == jnp.float8_e4m3fn
+            or (
+                jnp.dtype(hidden_states_local.dtype) == jnp.int8
+                and lhs_fp4_scale > 0.0
+            )
+        )
         else hidden_states_local.dtype
     )
     block_sizes = _select_fused_rs_block_sizes(
@@ -926,6 +934,8 @@ def moe_gmm_local_rs_nodedup(
         hot_interleave=use_prefill_hi,
         hidden_states_scale=hidden_states_scale,
         static_fp8_lhs_scale=static_fp8_lhs_scale,
+        lhs_fp4_scale=lhs_fp4_scale,
+        lhs_fp4_pew=lhs_fp4_pew,
     )
     if return_raw_out_buf:
         return out_buf

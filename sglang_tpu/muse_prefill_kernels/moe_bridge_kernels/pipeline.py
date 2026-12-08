@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 
 import jax
 import jax.numpy as jnp
@@ -2521,6 +2522,7 @@ def fused_moe_full_bridge_and_ffn(
     causal_chunk_stream: bool = False,
     causal_chunk_spec: str = "",
     topk_prune_cfg: jax.Array | None = None,
+    ag_fp4_scale: float = 0.0,
 ) -> tuple[jax.Array, ...]:
     """End-to-end unified shard_map: Kernel B1 + Overlapped B2/AG/Routing + Kernel C + Kernel D.
 
@@ -3126,6 +3128,33 @@ def fused_moe_full_bridge_and_ffn(
                 )
             )
         )
+        _eff_ag_fp4_scale = float(ag_fp4_scale)
+        if _eff_ag_fp4_scale == 0.0:
+            _raw_ag_fp4 = float(
+                envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_AG_FP4.get() or 0.0
+            )
+            if _raw_ag_fp4 != 0.0:
+                _eff_ag_fp4_scale = _raw_ag_fp4
+        if _eff_ag_fp4_scale < 0.0:
+            raise ValueError(
+                f"ag_fp4_scale must be >= 0.0, got {_eff_ag_fp4_scale}"
+            )
+        _b2_fp4_kw = {}
+        if _eff_ag_fp4_scale > 0.0:
+            if (
+                "emit_nvfp4_static_scale"
+                not in inspect.signature(pallas_fused_b1_b2_wpool_quant).parameters
+            ):
+                raise ValueError(
+                    "ag_fp4_scale requires kernel_b2.pallas_fused_b1_b2_wpool_quant "
+                    "to accept emit_nvfp4_static_scale"
+                )
+            _b2_fp4_kw = {"emit_nvfp4_static_scale": _eff_ag_fp4_scale}
+            _use_pq_lhs_fp8 = not ep_tp2_mode
+            if _pq_lhs_mode < 5:
+                _pq_lhs_mode = _pq_lhs_raw if _pq_lhs_raw >= 5 else 6
+            if _static_fp8_lhs_scale <= 0.0:
+                _static_fp8_lhs_scale = resolve_static_fp8_lhs_scale(6, None)
         _use_static_fp8_lhs = _use_pq_lhs_fp8 and _static_fp8_lhs_scale > 0.0
         _b2_direct_fp8_1pass = _use_pq_lhs_fp8 and (
             _pq_lhs_mode == 4
@@ -3291,6 +3320,7 @@ def fused_moe_full_bridge_and_ffn(
                         _static_fp8_lhs_scale if _use_static_fp8_lhs else 0.0
                     ),
                     ag_axis_name=expert_axis,
+                    **_b2_fp4_kw,
                 )
                 local_topk_ids_u8, global_topk_u8, local_topk_weights = (
                     _finalize_topk_prune_and_ag(
@@ -3339,7 +3369,7 @@ def fused_moe_full_bridge_and_ffn(
                     else prepare_b2_static_inputs(wp_sc, pe_w)
                 )
                 _b2_prescaled_p = False
-                if _static_fp8_lhs_scale > 0.0:
+                if _static_fp8_lhs_scale > 0.0 and _eff_ag_fp4_scale <= 0.0:
                     _b2_vecs_p = _b2_vecs_p.at[1].set(
                         (
                             _b2_vecs_p[1].astype(jnp.float32)
@@ -3347,7 +3377,7 @@ def fused_moe_full_bridge_and_ffn(
                         ).astype(_b2_vecs_p.dtype)
                     )
                     _b2_prescaled_p = True
-                k_grp = he_dim // 128
+                k_grp = he_dim // (256 if _eff_ag_fp4_scale > 0.0 else 128)
                 fp8_wp = fused_b1_b2_mode == 4
                 ag_chunks = []
                 tk_u8_list = []
@@ -3383,7 +3413,11 @@ def fused_moe_full_bridge_and_ffn(
                             stream_mid_prev=smid,
                             topk=topk,
                             emit_fp8_gmm=True,
+                            static_fp8_scale=(
+                                _static_fp8_lhs_scale if _use_static_fp8_lhs else 0.0
+                            ),
                             b2_vecs_prescaled=_b2_prescaled_p,
+                            **_b2_fp4_kw,
                         )
                     )
                     smid = smid_out
@@ -3527,8 +3561,12 @@ def fused_moe_full_bridge_and_ffn(
                         static_fp8_scale=(
                             _static_fp8_lhs_scale if _use_static_fp8_lhs else 0.0
                         ),
+                        **_b2_fp4_kw,
                     )
-                    i8_all = fp8_all.reshape(t_local * (he_dim // 128), 128)
+                    i8_all = fp8_all.reshape(
+                        t_local * (he_dim // (256 if _eff_ag_fp4_scale > 0.0 else 128)),
+                        128,
+                    )
                 else:
                     sc_local_1d = None
                     (
@@ -3634,7 +3672,9 @@ def fused_moe_full_bridge_and_ffn(
                     precomputed_routing = None
                 if _b2_direct_fp8_1pass:
                     hidden_states = ag_i8.reshape(
-                        ep_size * t_local, he_dim // 128, 128
+                        ep_size * t_local,
+                        he_dim // (256 if _eff_ag_fp4_scale > 0.0 else 128),
+                        128,
                     )
                 elif _use_pq_lhs_fp8:
                     hidden_states, hidden_states_scale = (
@@ -3683,9 +3723,13 @@ def fused_moe_full_bridge_and_ffn(
                             static_fp8_scale=(
                                 _static_fp8_lhs_scale if _use_static_fp8_lhs else 0.0
                             ),
+                            **_b2_fp4_kw,
                         )
                     )
-                    i8_0 = fp8_0.reshape(c0_tok * (he_dim // 128), 128)
+                    i8_0 = fp8_0.reshape(
+                        c0_tok * (he_dim // (256 if _eff_ag_fp4_scale > 0.0 else 128)),
+                        128,
+                    )
                 else:
                     sc_0 = None
                     i8_0, smid_0, tk_u8_0, tk_w_0 = pallas_fused_b1_b2_wpool_quant(
@@ -3735,9 +3779,13 @@ def fused_moe_full_bridge_and_ffn(
                             static_fp8_scale=(
                                 _static_fp8_lhs_scale if _use_static_fp8_lhs else 0.0
                             ),
+                            **_b2_fp4_kw,
                         )
                     )
-                    i8_1 = fp8_1.reshape(c1_tok * (he_dim // 128), 128)
+                    i8_1 = fp8_1.reshape(
+                        c1_tok * (he_dim // (256 if _eff_ag_fp4_scale > 0.0 else 128)),
+                        128,
+                    )
                 else:
                     sc_1 = None
                     i8_1, stream_shard_mid, tk_u8_1, tk_w_1 = (
@@ -3833,7 +3881,7 @@ def fused_moe_full_bridge_and_ffn(
                 if _b2_direct_fp8_2half:
                     # Use 3D DUS even when c0_tok == c1_tok: XLA lowers FP8 jnp.concatenate
                     # on axis=1 to pad_maximum_fusion (pad(-448)->f32->max->fp8).
-                    k_grp = he_dim // 128
+                    k_grp = he_dim // (256 if _eff_ag_fp4_scale > 0.0 else 128)
                     hs_buf = jnp.empty(
                         (ep_size, t_local * k_grp, 128),
                         dtype=ag_i8_0.dtype,
@@ -4402,6 +4450,12 @@ def fused_moe_full_bridge_and_ffn(
                     if (_b2_direct_fp8_1pass or _b2_direct_fp8_2half or _use_fused_b2_ag)
                     else 0.0
                 )
+                _hs_is_fp4_lhs = (
+                    jnp.dtype(hidden_states.dtype) == jnp.int8
+                    and _eff_ag_fp4_scale > 0.0
+                )
+                _eff_lhs_fp4_scale = _eff_ag_fp4_scale if _hs_is_fp4_lhs else 0.0
+                _eff_lhs_fp4_pew = pe_w if _hs_is_fp4_lhs else None
 
                 def _run_1pass_moe():
                     ob = moe_gmm_local_rs_nodedup(
@@ -4436,6 +4490,8 @@ def fused_moe_full_bridge_and_ffn(
                         hidden_states_scale=hidden_states_scale,
                         static_fp8_lhs_scale=_eff_static_lhs,
                         smem_window_strag_pruned=_smem_strag_pruned,
+                        lhs_fp4_scale=_eff_lhs_fp4_scale,
+                        lhs_fp4_pew=_eff_lhs_fp4_pew,
                     )
                     if active_cnt_local is not None and (
                         (not uses_4slab_scrub) or _has_topk_prune
@@ -4522,8 +4578,9 @@ def fused_moe_full_bridge_and_ffn(
                     def _run_chunked_safe_moe():
                         c_sub = 256
                         n_sub = t_local // c_sub
+                        _hs_sub_k = int(hidden_states.shape[-2])
                         hs_5d = hidden_states.reshape(
-                            ep_size, n_sub, c_sub, he_dim // 128, 128
+                            ep_size, n_sub, c_sub, _hs_sub_k, 128
                         )
                         gids_4d = global_topk_ids.reshape(ep_size, n_sub, c_sub, topk)
                         lids_3d = local_topk_ids.reshape(n_sub, c_sub, topk)
@@ -4543,7 +4600,7 @@ def fused_moe_full_bridge_and_ffn(
                         def _sub_body(k, carry):
                             out_acc, inv_acc = carry
                             hs_k = hs_5d[:, k].reshape(
-                                ep_size * c_sub, he_dim // 128, 128
+                                ep_size * c_sub, _hs_sub_k, 128
                             )
                             gids_k = gids_4d[:, k].reshape(ep_size * c_sub, topk)
                             lids_k = lids_3d[k]
@@ -4615,6 +4672,8 @@ def fused_moe_full_bridge_and_ffn(
                                 hidden_states_scale=hs_sc_k,
                                 static_fp8_lhs_scale=_eff_static_lhs,
                                 smem_window_strag_pruned=_smem_strag_pruned,
+                                lhs_fp4_scale=_eff_lhs_fp4_scale,
+                                lhs_fp4_pew=_eff_lhs_fp4_pew,
                             )
                             act_k = jnp.sum(l_k_active.astype(jnp.int32))
                             if (not uses_4slab_scrub) or _has_topk_prune or _has_sentinel:
