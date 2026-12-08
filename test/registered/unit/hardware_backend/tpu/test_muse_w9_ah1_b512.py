@@ -477,7 +477,7 @@ def test_ah1_b512_non_chip_and_extend_guards_below_384():
         fb_dec = SimpleNamespace(forward_mode=ms_mod.ForwardMode.DECODE)
         assert lyr._active_fused_o_proj_ar_mode(512, fb_dec) == 0
         with mock.patch.dict(os.environ, {"WORLD_SIZE": "8"}):
-            assert lyr._active_w7_bridges(512, fb_dec, is_dec_step=True, next_input_layernorm=None, next_layer_attn=None, sharded_stream=True) == (0, 0)
+            assert lyr._active_w7_bridges(512, fb_dec, is_dec_step=True, next_input_layernorm=None, next_layer_attn=None, sharded_stream=False) == (0, 0)
         o_proj_tp16 = object.__new__(ms_mod.RowParallelLinear)
         torch.nn.Module.__init__(o_proj_tp16)
         o_proj_tp16.__dict__.update(
@@ -767,6 +767,79 @@ def test_an3_tp8_b512_dispatch_and_tpu7x_aot():
     moe._combine_slots = lambda x, _w: x
     out_moe = moe.forward(torch.zeros((512, 8192), dtype=torch.bfloat16), torch.zeros((512, 8192), dtype=torch.float32), decode=True)
     assert out_moe.shape == (512, 8192)
+
+    # 2b. MuseSparkDecoderLayer.forward(chip_sharded_stream=True) at TP=8 B=512 falls back cleanly through chip-sharded bridges.
+    from sglang_tpu.kernels import decode_collective_bridges_w8 as bw8_mod
+
+    o_proj_tp8 = object.__new__(ms_mod.RowParallelLinear)
+    torch.nn.Module.__init__(o_proj_tp8)
+    o_proj_tp8.__dict__.update(
+        tp_size=8, reduce_results=True, bias=None, use_dp_attention_reduce=False, use_decode_attn_tp=False, output_size=8192
+    )
+    lyr_fb = object.__new__(ms_mod.MuseSparkDecoderLayer)
+    torch.nn.Module.__init__(lyr_fb)
+    lyr_fb.__dict__.update(_decode_col_bridges=3, _w9_b1_moe_b2_superkernel=True, _w8_bridge_qkv_epi=False)
+    lyr_fb.self_attn = type("_SA", (SimpleNamespace,), {"__call__": lambda _s, *_a, **_kw: "GATED_OUT"})(
+        o_proj=o_proj_tp8,
+        _o_proj_w8k=torch.zeros((1, 2), dtype=torch.int8),
+        _o_proj_scale=torch.ones((1,), dtype=torch.float32),
+        _buffers={"_o_proj_w8k": torch.zeros((1, 2), dtype=torch.int8)},
+    )
+    seen_fb = []
+    def _fb_mlp(_hidden, _router, **kw):
+        seen_fb.append(("mlp", kw.get("return_sharded_moe_out"), kw.get("precomputed_moe_inputs")))
+        return torch.zeros((512, 4096), dtype=torch.bfloat16)
+
+    lyr_fb.mlp = type("_MLP", (SimpleNamespace,), {"__call__": staticmethod(_fb_mlp)})(
+        tp_size=8,
+        _buffers={
+            "_w7_wpre_w8k": torch.empty(0),
+            "_w7_wpost_w8k": torch.empty(0),
+            "_w7_spost": torch.ones((4096,), dtype=torch.float32),
+            "_w8_wpre_pair_w8k": torch.zeros((8192, 4096), dtype=torch.int8),
+            "_w8_spre_pair": torch.ones((4096,), dtype=torch.float32),
+            "_w9_wpost_pair_w8k": torch.zeros((4096, 4096), dtype=torch.int8),
+            "_w9_spost_pair": torch.ones((4096,), dtype=torch.float32),
+        },
+        _w7_wrouter_km=torch.zeros((8192, 256), dtype=torch.bfloat16),
+        _w8_wpre_pair_w8k=torch.zeros((8192, 4096), dtype=torch.int8),
+        _w9_wpost_pair_w8k=torch.zeros((4096, 4096), dtype=torch.int8),
+        router_multiplier=1.0,
+        fuses_pre_gather=lambda *_a, **_kw: False,
+        fuses_post_gather=lambda *_a, **_kw: False,
+        can_return_sharded_moe_out=lambda n_tok, **_kw: False,
+        pre_expert_norm=SimpleNamespace(eps=1e-5, scale_input=False, gain=lambda: torch.ones((8192,), dtype=torch.float32)),
+    )
+    lyr_fb.post_attention_layernorm = SimpleNamespace(eps=1e-5)
+    lyr_fb.post_attention_residual_gate = SimpleNamespace(alpha=torch.ones((1,)), beta=torch.ones((1,)))
+    lyr_fb.pre_feedforward_layernorm = SimpleNamespace(eps=1e-5, scale_input=False, gain=lambda: torch.ones((8192,), dtype=torch.float32))
+    lyr_fb.post_feedforward_layernorm = SimpleNamespace(eps=1e-5, scale_input=False, gain=lambda: torch.ones((8192,), dtype=torch.float32))
+    lyr_fb.post_feedforward_residual_gate = SimpleNamespace(alpha=torch.ones((1,)), beta=torch.ones((1,)))
+    next_ln_fb = SimpleNamespace(eps=1e-5, scale_input=False, gain=lambda: torch.ones((8192,), dtype=torch.float32))
+    next_attn_fb = _mk_sa(1)
+
+    with (
+        mock.patch.dict(os.environ, {"WORLD_SIZE": "8", "SGLANG_TPU_MUSE_DECODE_B512": "1", "SGLANG_TPU_MUSE_DECODE_B384": "1", "SGLANG_TPU_MUSE_DECODE_BRIDGE_MAX_TOKENS": "0"}),
+        mock.patch.object(ms_mod, "has_kn_weight", side_effect=lambda o, k: hasattr(o, k)),
+        mock.patch.object(ms_mod, "resolve_kn_weight", side_effect=lambda o, k: getattr(o, k)),
+        mock.patch.object(lyr_fb, "_can_run_b1_moe_superkernel", return_value=True),
+        mock.patch.object(b1_moe_ops, "get_b1_moe_b2_rpad_chip_sharded_op", side_effect=AssertionError("NO_SUPERKERNEL_AT_TP8_B512")),
+        mock.patch.object(bw8_mod, "get_attn_to_moe_chip_sharded_bridge_op", side_effect=lambda tp_a, **_kw: (seen_fb.append(("b1", tp_a)) or (lambda *_args: ("SH1", "LG", "EX")))),
+        mock.patch.object(bw8_mod, "get_moe_to_attn_chip_sharded_bridge_op", side_effect=lambda tp_a, **kw: (seen_fb.append(("b2", tp_a, kw.get("sharded_moe_in"), kw.get("fuse_qkv_epi"))) or (lambda *_args: ("SH2", "QKV", "G")))),
+    ):
+        assert lyr_fb._active_w7_bridges(512, fb_dec, is_dec_step=True, next_input_layernorm=None, next_layer_attn=None, sharded_stream=True) == (2, 1)
+        assert lyr_fb._active_w7_bridges(512, fb_dec, is_dec_step=True, next_input_layernorm=next_ln_fb, next_layer_attn=next_attn_fb, sharded_stream=True) == (2, 3)
+        assert lyr_fb._active_w7_bridges(512, fb_dec, is_dec_step=True, next_input_layernorm=next_ln_fb, next_layer_attn=next_attn_fb, sharded_stream=False) == (0, 0)
+        assert lyr_fb.forward(
+            torch.zeros((512,), dtype=torch.int32),
+            torch.zeros((128, 8192)),
+            fb_dec,
+            precomputed_attn_input=torch.zeros((512, 8192)),
+            next_input_layernorm=next_ln_fb,
+            next_layer_attn=next_attn_fb,
+            chip_sharded_stream=True,
+        ) == ("SH2", "QKV", "G")
+    assert seen_fb == [("b1", 8), ("mlp", False, ("LG", "EX")), ("b2", 8, False, False)]
 
     # 3. TPU7x (tpu7x:2x2x1) AOT compile across TP=8 B=512 L0, K=N, K=2 fnorm, and FP8 LM head.
     devs = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices

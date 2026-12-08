@@ -4199,7 +4199,7 @@ class MuseSparkDecoderLayer(nn.Module):
             or int(os.environ.get("WORLD_SIZE", str(tp))) != tp
         ):
             return 0, 0
-        if (not sharded_stream or tp != 16) and n_tok > 384:
+        if (not sharded_stream or tp not in (8, 16)) and n_tok > 384:
             return 0, 0
         if valid_small_rep and (
             mode not in (2, 3, 5)
