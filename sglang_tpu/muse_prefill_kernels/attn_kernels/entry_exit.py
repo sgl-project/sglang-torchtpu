@@ -1091,50 +1091,8 @@ def sp_entry_col_a2a(
             if (stream_bf16 or not start_is_zero)
             else jnp.float32
         )
-        chunk_t = (
-            _resolve_fused_gather_chunk_t(t_total, tp_deg)
-            if (
-                tp_deg > 8
-                and h_col % 128 == 0
-                and embed_col_shard.dtype == jnp.bfloat16
-                and v_rows >= 1024
-                and v_rows % 16 == 0
-            )
-            else None
-        )
-        if chunk_t is not None:
-            if chunk_t == t_total:
-                normed = pallas_entry_fused_gather_a2a_norm(
-                    input_ids,
-                    embed_col_shard,
-                    org_vocab_size=org_vocab_size,
-                    tp_deg=tp_deg,
-                    tp_axis=tp_axis,
-                    out_dtype=out_dt,
-                )
-            else:
-                n_chunks = t_total // chunk_t
-                c_shard = chunk_t // tp_deg
-                ids_c = input_ids.reshape(tp_deg, n_chunks, c_shard)
-                normed = jnp.concatenate(
-                    [
-                        pallas_entry_fused_gather_a2a_norm(
-                            ids_c[:, i, :].reshape(chunk_t),
-                            embed_col_shard,
-                            org_vocab_size=org_vocab_size,
-                            tp_deg=tp_deg,
-                            tp_axis=tp_axis,
-                            out_dtype=out_dt,
-                        )
-                        for i in range(n_chunks)
-                    ],
-                    axis=0,
-                )
-            if start_is_zero:
-                return normed.reshape(t_total, h_col)
-            return lax.all_gather(normed, axis_name=tp_axis, axis=0, tiled=True).astype(
-                jnp.float32
-            )
+        # XLA gather + fused async A2A/RMSNorm (`pallas_entry_fused_a2a_norm`) outperforms
+        # `pallas_entry_fused_gather_a2a_norm` on TP=16 across T=4K..128K (-11%..-21%, 0-ULP).
         valid = (input_ids >= 0) & (input_ids < org_vocab_size)
         safe_ids = jnp.where(valid, input_ids, 0)
         if (
