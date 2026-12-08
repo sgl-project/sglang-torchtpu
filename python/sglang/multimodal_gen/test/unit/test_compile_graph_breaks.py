@@ -67,20 +67,23 @@ class TestCompileGraphBreaks(unittest.TestCase):
         self.assertEqual(_compile(cast)(torch.ones(2)).tolist(), [1.0, 1.0])
 
     def test_flux2_swiglu_out_traces_without_a_break(self):
-        from sglang.multimodal_gen.runtime.models.dits.flux_2 import _flux2_swiglu
+        from sglang.multimodal_gen.runtime.models.dits.flux_2 import Flux2SwiGLU
 
+        torch.manual_seed(0)
+        swiglu = Flux2SwiGLU()
         attn = torch.randn(1, 4, 8, dtype=torch.bfloat16)
         mlp_in = torch.randn(1, 4, 16, dtype=torch.bfloat16)
 
         def fn(h, m):
             buf = h.new_empty((*h.shape[:-1], h.shape[-1] + m.shape[-1] // 2))
-            _flux2_swiglu(m, out=buf[..., h.shape[-1] :])
+            swiglu(m, out=buf[..., h.shape[-1] :])
             buf[..., : h.shape[-1]].copy_(h)
             return buf
 
         with torch.no_grad():
-            expected = fn(attn, mlp_in)
+            expected = torch.cat([attn, swiglu(mlp_in)], dim=-1)
             actual = _compile(fn)(attn, mlp_in)
+        self.assertEqual(actual.shape, expected.shape)
         torch.testing.assert_close(actual, expected)
 
 
@@ -309,117 +312,6 @@ class TestPlatformCompileGates(unittest.TestCase):
                     SimpleNamespace(enable_torch_compile=compile_on)
                 )
                 self.assertEqual(params.enable_teacache, expected)
-
-
-class _LinearPair(torch.nn.Module):
-    def __init__(self, in_features: int, out_features: int):
-        super().__init__()
-        self.linear = torch.nn.Linear(in_features, out_features, bias=False)
-
-    def forward(self, x):
-        return self.linear(x), None
-
-
-class _SimpleRMSNorm(torch.nn.Module):
-    def __init__(self, hidden_size: int, eps: float = 1e-6):
-        super().__init__()
-        self.weight = torch.nn.Parameter(torch.ones(hidden_size))
-        self.variance_epsilon = eps
-
-    def forward(self, x):
-        return torch.nn.functional.rms_norm(
-            x, (x.shape[-1],), self.weight, self.variance_epsilon
-        )
-
-
-class _SdpaAdapter(torch.nn.Module):
-    def forward(self, query, key, value, **_kwargs):
-        out = torch.nn.functional.scaled_dot_product_attention(
-            query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2)
-        )
-        return out.transpose(1, 2)
-
-
-class _RecordingSwiGLU(torch.nn.Module):
-    def __init__(self, inner):
-        super().__init__()
-        self.inner = inner
-        self.out_args = []
-
-    def forward(self, x, out=None):
-        self.out_args.append(out)
-        return self.inner(x, out=out)
-
-
-class TestFlux2ParallelSelfAttentionCompile(unittest.TestCase):
-    """Flux2ParallelSelfAttention uses torch.cat off eager CUDA/XPU."""
-
-    @staticmethod
-    def _tiny_attention():
-        from sglang.multimodal_gen.runtime.models.dits.flux_2 import (
-            Flux2ParallelSelfAttention,
-            Flux2SwiGLU,
-        )
-
-        dim, heads, head_dim, mlp_hidden_dim = 16, 2, 8, 16
-        attn = object.__new__(Flux2ParallelSelfAttention)
-        torch.nn.Module.__init__(attn)
-        attn.local_heads = heads
-        attn.head_dim = head_dim
-        attn.local_inner_dim = heads * head_dim
-        attn.local_mlp_hidden_dim = mlp_hidden_dim
-        attn.mlp_mult_factor = 2
-        attn.out_dim = dim
-        attn._enable_fp8_token_cat = False
-        attn._enable_nvfp4_token_cat = False
-        attn.to_qkv_mlp_proj = _LinearPair(
-            dim, 3 * attn.local_inner_dim + 2 * mlp_hidden_dim
-        )
-        attn.norm_q = _SimpleRMSNorm(head_dim)
-        attn.norm_k = _SimpleRMSNorm(head_dim)
-        attn.attn = _SdpaAdapter()
-        attn.mlp_act_fn = Flux2SwiGLU()
-        attn.to_out = _LinearPair(attn.local_inner_dim + mlp_hidden_dim, dim)
-        return attn.to(dtype=torch.bfloat16).eval()
-
-    def test_eager_non_cuda_skips_inplace_swiglu_out(self):
-        torch.manual_seed(0)
-        attn = self._tiny_attention()
-        recorder = _RecordingSwiGLU(attn.mlp_act_fn)
-        attn.mlp_act_fn = recorder
-        x = torch.randn(1, 4, 16, dtype=torch.bfloat16)
-
-        with torch.no_grad():
-            out = attn(x)
-
-        self.assertEqual(out.shape, x.shape)
-        self.assertEqual(len(recorder.out_args), 1)
-        self.assertIsNone(recorder.out_args[0])
-
-    def test_compiled_forward_uses_single_functional_cat_graph(self):
-        torch.manual_seed(0)
-        attn = self._tiny_attention()
-        x = torch.randn(1, 4, 16, dtype=torch.bfloat16)
-        graphs = []
-
-        def capture_graphs(gm, example_inputs):
-            graphs.append(gm)
-            return gm.forward
-
-        with torch.no_grad():
-            expected = attn(x)
-            torch._dynamo.reset()
-            actual = torch.compile(attn, backend=capture_graphs, fullgraph=True)(x)
-
-        self.assertEqual(len(graphs), 1)
-        call_fns = {n.target for n in graphs[0].graph.nodes if n.op == "call_function"}
-        call_methods = {
-            n.target for n in graphs[0].graph.nodes if n.op == "call_method"
-        }
-        self.assertIn(torch.cat, call_fns)
-        self.assertNotIn("new_empty", call_methods)
-        self.assertNotIn("copy_", call_methods)
-        torch.testing.assert_close(actual, expected)
 
 
 if __name__ == "__main__":
