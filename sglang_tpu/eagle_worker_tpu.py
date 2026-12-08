@@ -40,6 +40,13 @@ class TpuEagleDraftWorker(EagleDraftWorker):
     # The compiled draft loop, built on the first fused draft.
     _compiled_fused_steps = None
 
+    def init_lm_head(self):
+        super().init_lm_head()
+        if self.speculative_algorithm.is_eagle3() and self.hot_token_id is not None:
+            # Direct compile passes every tensor attribute of the draft model to its
+            # graphs, so the model's own CPU copy must move too (cloned: no aliasing).
+            self.draft_runner.model.hot_token_id = self.hot_token_id.clone()
+
     def _fused_draft_forward(self, forward_batch: ForwardBatch):
         """Run all draft steps in one compiled call."""
         spec_info: EagleDraftInput = forward_batch.spec_info
