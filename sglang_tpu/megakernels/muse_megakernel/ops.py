@@ -35,7 +35,6 @@ from sglang_tpu.megakernels.muse_megakernel.common import trace as mk_trace
 from sglang_tpu.megakernels.muse_megakernel.common.config import (
     PREFILL_TP,
     ROW_ALIGN,
-    SP_ROW_ALIGN,
     MKConfig,
     PFConfig,
 )
@@ -493,7 +492,7 @@ class MuseMegakernel(torch.nn.Module):
                 f"{PREFILL_TP}, got {parallel.tp_size}"
             )
         if prefill:
-            _check_prefill_setup(SP_ROW_ALIGN if ep else ROW_ALIGN)
+            _check_prefill_setup(ROW_ALIGN)
         geo = _ModelSpec(model, ep_ranks=parallel.moe_ep_size if ep else 1)
         decoder = model.model
         L, H = geo.n_layers, geo.hidden
@@ -1064,11 +1063,6 @@ class MuseMegakernel(torch.nn.Module):
                 "SGLANG_TPU_MUSE_MK_PREFILL_SP runs the MoE on whole experts (EP): it needs "
                 f"moe_mode ep, got {self.moe_mode}"
             )
-        if sp and unified_kv:
-            raise NotImplementedError(
-                "the sequence-parallel Muse prefill program does not read "
-                "TpuUnifiedSWAKVPool's shared KV buffers"
-            )
         kv_buf_map, swa_group_map = (
             unified_kv_maps(g.n_layers, g.global_layers) if unified_kv else ((), ())
         )
@@ -1114,16 +1108,15 @@ class MuseMegakernel(torch.nn.Module):
             return step_rows(num_tokens, self.tp_size, self.moe_mode) <= self.max_rows
         if self.prefill and mode.is_extend():
             # token buckets (tpu_compile_tokens) must tile the prefill kernels
-            align = SP_ROW_ALIGN if self.moe_mode == "ep" else ROW_ALIGN
-            if num_tokens % align:
+            if num_tokens % ROW_ALIGN:
                 raise ValueError(
                     f"{num_tokens}-token extend step: the Muse prefill program needs "
-                    f"multiples of {align} tokens (tpu_compile_tokens)"
+                    f"multiples of {ROW_ALIGN} tokens (tpu_compile_tokens)"
                 )
-            # prefill/sptp runs every sequence through one MIXED pass (no DECODE pass)
-            if self.moe_mode != "ep" and mode.is_mixed():
+            # the shared SP attention runs every sequence through one MIXED pass (no DECODE)
+            if mode.is_mixed():
                 raise NotImplementedError(
-                    f"prefill/sptp runs pure extend batches, got {mode}"
+                    f"the Muse prefill program runs pure extend batches, got {mode}"
                 )
             return True
         return False

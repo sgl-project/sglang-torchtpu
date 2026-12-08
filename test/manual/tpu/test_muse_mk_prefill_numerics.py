@@ -33,6 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_muse_megakernel_numerics as M  # noqa: E402
 
 from sglang_tpu.envs import envs as tpu_envs  # noqa: E402
+from sglang_tpu.megakernels.muse_megakernel.common.config import ROW_ALIGN  # noqa: E402
 
 TP = M.TP
 # Measured (block-256 experts): per-row errors up to 2.6% / 3.6% on fp4 / fp8 layers, means
@@ -58,8 +59,6 @@ class Case(msgspec.Struct, frozen=True):
     expert_group: int = 0
     # M.Case fields the reference reads
     kv: str = "sal_fp8"
-    # padded rows' multiple (ops ROW_ALIGN of prefill/sptp; 16: decode-shaped SP steps)
-    row_align: int = 1024
 
 
 CASES = {
@@ -80,14 +79,6 @@ CASES = {
         Case("pf_c1q4096_ctx128k", 1, 4096, (131072,)),
     )
 }
-# decode-shaped steps (one new token per request, 4096 cached) for the SP + EP decode target
-# (--sp with SGLANG_TPU_MUSE_MK_SP_O_RS=1): R rows = R requests
-CASES.update(
-    {
-        f"dec_r{r}": Case(f"dec_r{r}", r, 1, (4096,) * r, row_align=16)
-        for r in (16, 32, 48, 64, 128)
-    }
-)
 # (case, flag): reruns that must be bit-identical to the case's run
 DEFAULT_EXACT = (("pf_c1q384", "repeat"), ("pf_c1q384", "expert_group=2"))
 
@@ -95,7 +86,7 @@ DEFAULT_EXACT = (("pf_c1q384", "repeat"), ("pf_c1q384", "expert_group=2"))
 def step_inputs(case: Case) -> M.StepInputs:
     ps = M._PAGES[case.kv]
     n_live = case.n_req * case.q
-    rows = -(-n_live // case.row_align) * case.row_align
+    rows = -(-n_live // ROW_ALIGN) * ROW_ALIGN
     pps = -(-(max(case.ctx) + case.q) // ps)
     # SWA ring of more than window + chunk tokens: the chunk's writes never land on a key
     # that one of its queries still reads
@@ -703,7 +694,7 @@ def summarize(cases: list, n_layers: int, out_dir: str) -> bool:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    # default: every case the program runs (the dec_* steps are SP-only)
+    # default: every case
     ap.add_argument("--cases", nargs="*", default=None)
     ap.add_argument("--layers", type=int, default=5)
     ap.add_argument("--global-layers", default="1,4")
@@ -756,7 +747,7 @@ def main() -> None:
     torch._dynamo.config.cache_size_limit = 256
     torch.compiler.config.force_disable_caches = True
 
-    names = args.cases or [n for n in CASES if args.sp or not n.startswith("dec_")]
+    names = args.cases or list(CASES)
     cases = [CASES[c] for c in names]
     global_layers = tuple(int(x) for x in args.global_layers.split(",") if x)
     if rank == 0:
