@@ -58,6 +58,16 @@ class MessageTag(bytes, enum.Enum):
     # decode from before it drops the unknown tag; the push times out there.
     VICTIM_TAIL_PUSH = b"RAIDEN_VICTIM_TAIL_PUSH"
 
+    # L2 extension into decode DRAM (disaggregation/l2_extension/): the
+    # prefill owns every page's metadata, the decode only lends a slab.
+    L2EXT_GRANT_REQ = b"RAIDEN_L2EXT_GRANT_REQ"  # prefill -> decode: share, heartbeat
+    L2EXT_GRANT = b"RAIDEN_L2EXT_GRANT"  # decode -> prefill: the share, or why not
+    L2EXT_SPILL = b"RAIDEN_L2EXT_SPILL"  # prefill -> decode: read my pages into slots
+    L2EXT_SPILL_DONE = b"RAIDEN_L2EXT_SPILL_DONE"  # decode -> prefill: read settled
+    L2EXT_FILL = b"RAIDEN_L2EXT_FILL"  # prefill -> decode: register slots for my read
+    L2EXT_FILL_READY = b"RAIDEN_L2EXT_FILL_READY"  # decode -> prefill: registered
+    L2EXT_RELEASE = b"RAIDEN_L2EXT_RELEASE"  # prefill -> decode: drop my share
+
     # CommonKVReceiver owns this backend-independent positional message.
     ABORT = b"ABORT"  # decode -> prefill: room, decode ip, decode port
 
@@ -96,6 +106,9 @@ class PullReq(WireMessage, omit_defaults=True):
     # omitted on the wire, so a prefill from before these fields accepts a
     # decode with the switch off.
     kv_offload: bool = False
+    # Whether the decode runs with the L2 extension switched on; as
+    # kv_offload, for SGLANG_ENABLE_PREFILL_L2_EXTENSION.
+    l2_extension: bool = False
 
     def __post_init__(self) -> None:
         require_non_negative(self.room, "room")
@@ -204,6 +217,141 @@ class VictimAck(WireMessage, omit_defaults=True):
     prefix_missing: bool = False
 
 
+def _require_slots(name: str, slots: list[int], pages: list[int]) -> None:
+    if len(slots) != len(pages):
+        raise ValueError(
+            f"invalid {name}: {len(slots)} slots for {len(pages)} source pages"
+        )
+
+
+class L2ExtGrantReq(WireMessage):
+    """A prefill rank asks its peer decode rank for a share of the slab, and
+    renews it (every heartbeat repeats the request). ``prefill_epoch`` is the
+    prefill's incarnation, the same on all its ranks; a new epoch from the
+    same ``reply_endpoint`` fences the old one. ``format_tag`` names the model
+    and the page layout, which must match the decode's."""
+
+    TAG: ClassVar[bytes] = MessageTag.L2EXT_GRANT_REQ
+    prefill_epoch: int
+    reply_endpoint: str
+    format_tag: str
+
+    def __post_init__(self) -> None:
+        require_non_negative(self.prefill_epoch, "prefill_epoch")
+
+
+class L2ExtGrant(WireMessage, omit_defaults=True):
+    """The decode rank's share for the prefill rank: slab pages
+    [first_page, first_page + num_pages) of its full pool, and of its SWA pool
+    on a hybrid model. ``decode_epoch`` is the decode's incarnation, the same
+    on all its ranks; ``grant_epoch`` changes whenever this rank issues the
+    share anew, which invalidates what the prefill stored in it. A non-empty
+    ``refused`` gives no share. ``pd_in_flight`` reports the decode rank's P/D
+    receives in flight, for placement. ``decode_endpoint`` is the decode
+    rank's listener, which the request went to."""
+
+    TAG: ClassVar[bytes] = MessageTag.L2EXT_GRANT
+    prefill_epoch: int
+    decode_epoch: int
+    decode_endpoint: str
+    grant_epoch: int = 0
+    refused: str = ""
+    endpoint: str = ""
+    first_page: int = 0
+    num_pages: int = 0
+    swa_endpoint: str = ""
+    swa_first_page: int = 0
+    swa_num_pages: int = 0
+    pd_in_flight: int = 0
+
+    def __post_init__(self) -> None:
+        for name in (
+            "decode_epoch",
+            "first_page",
+            "num_pages",
+            "swa_first_page",
+            "swa_num_pages",
+        ):
+            require_non_negative(getattr(self, name), name)
+
+
+class L2ExtSpill(WireMessage, omit_defaults=True):
+    """Read the prefill rank's registered host ``pages`` (registered under
+    ``uuid`` on the host pool at ``endpoint``) into the slab ``slots`` of its
+    share; with the window pages of a hybrid model under the same uuid on the
+    SWA host pool. Answered with L2ExtSpillDone once the read settled."""
+
+    TAG: ClassVar[bytes] = MessageTag.L2EXT_SPILL
+    prefill_epoch: int
+    grant_epoch: int
+    seq: int
+    uuid: int
+    endpoint: str
+    pages: list[int]
+    slots: list[int]
+    swa_endpoint: str = ""
+    swa_pages: list[int] = msgspec.field(default_factory=list)
+    swa_slots: list[int] = msgspec.field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        require_non_negative(self.seq, "seq")
+        require_non_negative(self.uuid, "uuid")
+        _require_slots("slots", self.slots, self.pages)
+        _require_slots("swa_slots", self.swa_slots, self.swa_pages)
+        if not self.slots:
+            raise ValueError("invalid L2ExtSpill: no pages")
+
+
+class L2ExtSpillDone(WireMessage, omit_defaults=True):
+    """Whether the decode rank read the spilled pages into its slots. A
+    ``deferred`` spill was never started (pacing kept it queued past its
+    deadline): its slots were not written."""
+
+    TAG: ClassVar[bytes] = MessageTag.L2EXT_SPILL_DONE
+    seq: int
+    ok: bool
+    deferred: bool = False
+
+
+class L2ExtFill(WireMessage, omit_defaults=True):
+    """Register the slab ``slots`` (and ``swa_slots`` on the SWA pool, under
+    ``swa_uuid``) of the prefill rank's share as the source of its read."""
+
+    TAG: ClassVar[bytes] = MessageTag.L2EXT_FILL
+    prefill_epoch: int
+    grant_epoch: int
+    seq: int
+    uuid: int
+    slots: list[int]
+    swa_uuid: int = 0
+    swa_slots: list[int] = msgspec.field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        require_non_negative(self.seq, "seq")
+        require_non_negative(self.uuid, "uuid")
+        require_non_negative(self.swa_uuid, "swa_uuid")
+        if not self.slots:
+            raise ValueError("invalid L2ExtFill: no slots")
+        if bool(self.swa_slots) != bool(self.swa_uuid):
+            raise ValueError("invalid L2ExtFill: swa_slots need a swa_uuid")
+
+
+class L2ExtFillReady(WireMessage, omit_defaults=True):
+    """Whether the decode rank registered the slots of fill ``seq``."""
+
+    TAG: ClassVar[bytes] = MessageTag.L2EXT_FILL_READY
+    seq: int
+    ok: bool
+
+
+class L2ExtRelease(WireMessage):
+    """The prefill rank gives its share back (its incarnation ends)."""
+
+    TAG: ClassVar[bytes] = MessageTag.L2EXT_RELEASE
+    prefill_epoch: int
+    reply_endpoint: str
+
+
 class Blocks(WireMessage, omit_defaults=True):
     """Return symmetric-TP KV block locations and auxiliary data."""
 
@@ -272,6 +420,8 @@ class ReshardReq(WireMessage, omit_defaults=True):
     # Whether the decode runs with the KV offload to decode DRAM switched on;
     # the prefill fails the room when the switch is on on either side.
     kv_offload: bool = False
+    # As kv_offload, for the L2 extension.
+    l2_extension: bool = False
 
     def __post_init__(self) -> None:
         require_non_negative(self.room, "room")
