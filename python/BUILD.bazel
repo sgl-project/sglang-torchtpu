@@ -41,6 +41,7 @@ py_dist_info(
     entry_points = {
         "console_scripts": ["sglang = sglang.cli.main:main"],
         "sglang.srt.platforms": ["tpu = sglang.srt.hardware_backend.tpu:activate"],
+        "sglang.srt.plugins": ["tpu_hooks = sglang_tpu.hooks:register"],
     },
     package_name = "sglang",
     target_path = "python",
@@ -54,10 +55,14 @@ py_dist_info(
 # from the filesystem at import time -- ride along via data_files.
 py_library(
     name = "sglang",
-    srcs = ["//python/sglang:py_files"],
-    imports = ["."],
+    srcs = [
+        "//:tpu_py_files",
+        "//python/sglang:py_files",
+    ],
+    imports = [".", ".."],
     data = [
         ":dist_info",
+        "//:tpu_data_files",
         "//python/sglang:data_files",
     ],
     deps = [
@@ -66,10 +71,13 @@ py_library(
         "@sglang_pypi//anthropic",
         "@sglang_pypi//apache_tvm_ffi",
         "@sglang_pypi//av",
+        "@sglang_pypi//blake3",
         "@sglang_pypi//blobfile",
         "@sglang_pypi//cloudpickle",
         "@sglang_pypi//compressed_tensors",
         "@sglang_pypi//datasets",
+        "@sglang_pypi//decord2",
+        "@sglang_pypi//deepseek_recipe",
         "@sglang_pypi//dill",
         "@sglang_pypi//einops",
         "@sglang_pypi//fastapi",
@@ -78,6 +86,7 @@ py_library(
         "@sglang_pypi//grpcio",
         "@sglang_pypi//grpcio_health_checking",
         "@sglang_pypi//grpcio_reflection",
+        "@sglang_pypi//hf_transfer",
         "@sglang_pypi//httpx",
         "@sglang_pypi//huggingface_hub",
         "@sglang_pypi//interegular",
@@ -123,8 +132,6 @@ py_library(
         "@sglang_pypi//sentencepiece",
         "@sglang_pypi//setproctitle",
         "@sglang_pypi//setuptools",
-        "@sglang_pypi//smg_grpc_proto",
-        "@sglang_pypi//smg_grpc_servicer",
         "@sglang_pypi//soundfile",
         "@sglang_pypi//starlette",
         "@sglang_pypi//tabulate",
@@ -132,6 +139,7 @@ py_library(
         "@sglang_pypi//timm",
         "@sglang_pypi//tokenizers",
         "@sglang_pypi//torch",
+        "@sglang_pypi//torchao",
         "@sglang_pypi//torchvision",
         "@sglang_pypi//tqdm",
         "@sglang_pypi//transformers",
@@ -142,14 +150,15 @@ py_library(
         "@sglang_pypi//uvloop",
         "@sglang_pypi//xgrammar",
         "@sglang_pypi//xxhash",
+        "@sglang_pypi//zstandard",
         "@torch_tpu//shims/jax:pallas",
-        "@torch_tpu//torch_tpu",
+        "@torch_tpu//src/torch_tpu",
         # Pure-Python pallas package (torch_tpu._internal.pallas: __init__.py +
-        # pallas.py, which defines jax_op). The //torch_tpu aggregator only
+        # pallas.py, which defines jax_op). The //src/torch_tpu aggregator only
         # re-exports torch.tpu/xla modules and the pywrap only bundles the C++
         # extensions, so without this dep the pallas __init__/pallas.py never
         # reach runfiles and `from torch_tpu._internal.pallas import jax_op`
         # fails with "cannot import name 'jax_op' ... (unknown location)".
-        "@torch_tpu//torch_tpu/_internal/pallas",
+        "@torch_tpu//src/torch_tpu/_internal/pallas",
     ],
 )

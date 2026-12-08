@@ -10,7 +10,7 @@ py_test(
     size = "small",
     srcs = ["test_launch_server.py"],
     python_version = "3.12",
-    deps = [":launcher"],
+    deps = [":launcher_runtime"],
 )
 
 # Bazel supplies the telemetry workaround as a hermetically built dependency.
@@ -58,7 +58,7 @@ py_binary(
     python_version = "3.12",
     deps = [
         "//python:sglang",
-        "@torch_tpu//torch_tpu/csrc/common:pywrap_torch_tpu",
+        "@torch_tpu//csrc/common:pywrap_torch_tpu",
     ],
 )
 
