@@ -14828,6 +14828,95 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
             gc.collect()
             jax.clear_caches()
 
+    def test_w82_swabatch_nowpg1_gear_trim_0ulp(self):
+        """Verify dec-rpa-w82 _default_swabatch_thresh gear trim invariants, opt-outs, and 0-ULP parity."""
+        from unittest.mock import patch
+
+        from jax.experimental.pallas import tpu as pltpu
+        from sglang_tpu.attention.pallas import rpa_v3_decode_fast as rpa_mod
+
+        # 1. Exact pre-DMA / compute gear consistency & guard checks.
+        self.assertEqual(
+            rpa_mod._default_swabatch_thresh(
+                max_ring_pages=4, page_size=512, max_num_seqs=64, interpret_mode=False, swabatch_thresh=None,
+            ),
+            (1024, 1536, 2048, 3072),
+        )
+        self.assertIsNone(
+            rpa_mod._default_swabatch_thresh(
+                max_ring_pages=4, page_size=512, max_num_seqs=16, interpret_mode=False, swabatch_thresh=None,
+            )
+        )
+        self.assertIsNone(
+            rpa_mod._default_swabatch_thresh(
+                max_ring_pages=4, page_size=256, max_num_seqs=64, interpret_mode=False, swabatch_thresh=None,
+            )
+        )
+        self.assertIsNone(
+            rpa_mod._default_swabatch_thresh(
+                max_ring_pages=3, page_size=512, max_num_seqs=64, interpret_mode=False, swabatch_thresh=None,
+            )
+        )
+        self.assertIsNone(
+            rpa_mod._default_swabatch_thresh(
+                max_ring_pages=4, page_size=512, max_num_seqs=64, interpret_mode=True, swabatch_thresh=None,
+            )
+        )
+        self.assertEqual(
+            rpa_mod._default_swabatch_thresh(
+                max_ring_pages=4, page_size=512, max_num_seqs=64, interpret_mode=False, swabatch_thresh=(512, 1024),
+            ),
+            (512, 1024),
+        )
+
+        # 2. Eager race + NaN + 0x7F 0-ULP parity comparing legacy w_pg=1 gears vs nowpg1 on kvl <= 512.
+        B_t, pps_t, n_act_t = 64, 5, 60
+        rng = np.random.default_rng(20268201)
+        kvl_np = np.array([1 if i == 0 else [64, 256, 384, 512][i % 4] for i in range(B_t)], dtype=np.int32)
+        pg_mat = rng.permutation(B_t * pps_t).astype(np.int32).reshape(B_t, pps_t)
+        kvc_u8 = rng.integers(0x30, 0x3D, size=(B_t * pps_t + 4, 256, 1, 4, 128), dtype=np.uint8)
+        for s in range(B_t):
+            end_tok = max(int(kvl_np[s]) - 1, 0) if s < n_act_t else 0
+            hi_pg = end_tok // 512
+            for p in range(pps_t):
+                if p > hi_pg or s >= n_act_t:
+                    kvc_u8[pg_mat[s, p], :, :, :, :] = 0x7F
+                elif p == hi_pg:
+                    for t in range(end_tok % 512, 512):
+                        kvc_u8[pg_mat[s, p], t // 2, 0, (t % 2) * 2 :, :] = 0x7F
+        kvc = jax.lax.bitcast_convert_type(jnp.asarray(kvc_u8, jnp.uint8), jnp.float8_e4m3fn)
+        q_5d = jnp.asarray(rng.standard_normal((1, B_t, 8, 2, 128)) * 0.1, jnp.bfloat16)
+        km = jax.lax.bitcast_convert_type(
+            jnp.asarray(rng.integers(0x30, 0x3D, size=(B_t, 1, 4, 128), dtype=np.uint8), jnp.uint8),
+            jnp.float8_e4m3fn,
+        )
+        gt = jnp.asarray(rng.standard_normal((B_t, 1024)) * 0.1, jnp.bfloat16)
+        kvl = jnp.asarray(kvl_np, jnp.int32)
+        pg = jnp.asarray(pg_mat.reshape(-1), jnp.int32)
+        cq = jnp.asarray(np.concatenate([np.arange(n_act_t + 1), np.full((B_t - n_act_t,), n_act_t)], dtype=np.int32))
+        ckv = jnp.arange(B_t + 1, dtype=jnp.int32) * (pps_t * 512)
+        dt = jnp.asarray([n_act_t, n_act_t, n_act_t], jnp.int32)
+        ip_race = pltpu.InterpretParams(dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan")
+
+        with patch.object(rpa_mod, "_default_swabatch_thresh", return_value=(256, 512, 1024, 1536, 2048, 3072)):
+            o_ref, kv_ref = rpa_mod.run_decode_fast_rpa(
+                q_5d, km, None, kvc, kvl, pg, cq, ckv, dt,
+                sm_scale=128.0 ** -0.5, sliding_window=2047, k_scale=1.0, v_scale=1.0,
+                mode_str="tp8,w8,batchfull,g4k,foldcol,pbf16,batch2,batch4,dense2,swanoz,noquest",
+                decode_query_size=1, fused_out_pack=2, prepared_inputs=True, gate=gt,
+                out_norm_eps=1e-5, kv_pack_dense2=True, interpret=ip_race,
+            )
+        with patch.object(rpa_mod, "_default_swabatch_thresh", return_value=(1024, 1536, 2048, 3072)):
+            o_new, kv_new = rpa_mod.run_decode_fast_rpa(
+                q_5d, km, None, kvc, kvl, pg, cq, ckv, dt,
+                sm_scale=128.0 ** -0.5, sliding_window=2047, k_scale=1.0, v_scale=1.0,
+                mode_str="tp8,w8,batchfull,g4k,foldcol,pbf16,batch2,batch4,dense2,swanoz,noquest",
+                decode_query_size=1, fused_out_pack=2, prepared_inputs=True, gate=gt,
+                out_norm_eps=1e-5, kv_pack_dense2=True, interpret=ip_race,
+            )
+        self.assertTrue(np.array_equal(np.asarray(o_ref).view(np.uint16), np.asarray(o_new).view(np.uint16)))
+        self.assertTrue(np.array_equal(np.asarray(kv_ref).view(np.uint8), np.asarray(kv_new).view(np.uint8)))
+
 
 if __name__ == "__main__":
     unittest.main()
