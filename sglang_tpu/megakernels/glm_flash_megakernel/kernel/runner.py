@@ -143,6 +143,54 @@ def _scatter_index_rows(spec, cfg, meta, pos, tab, nraw, nrec, raw, rec, role=0)
     return raw_out, rec_out
 
 
+def step_inputs(
+    input_ids,
+    positions,
+    page_indices,
+    req_rows,
+    slot_map,
+    v2p,
+    read_offsets,
+    *,
+    q,
+    bucket,
+    pages_per_seq,
+    window_start,
+    checkpoint_width,
+    raw_ring_pages_cnt,
+    meta_head,
+):
+    """The kernel's int32 SMEM inputs for one call's n = len(req_rows) requests, padded to
+    `bucket` requests, from serving's tensors (any int dtype; `page_indices` may be longer
+    than n requests): `ops._step_inputs_op` inside the step's program."""
+    i32 = jnp.int32
+    n = req_rows.shape[0]
+
+    def pad(t, m):
+        return jnp.pad(t, (0, m - t.shape[0]))
+
+    req = req_rows.astype(i32)
+    # meta: n, reserved words up to meta_head, then each request's first raw-ring page.
+    head = jnp.zeros((meta_head,), i32).at[0].set(n)
+    meta = jnp.concatenate([head, pad(req * raw_ring_pages_cnt, bucket)])
+    tok = pad(input_ids.astype(i32), bucket * q)
+    pos = pad(positions.astype(i32).reshape(n, q)[:, 0], bucket)
+    tab = pad(page_indices[: n * pages_per_seq].astype(i32), bucket * pages_per_seq)
+    slots = slot_map.astype(i32)[req]
+    if v2p is not None:
+        slots = v2p.astype(i32)[slots]
+    if read_offsets is None:
+        # No checkpoint windows (no spec): the slot's own row is read and written.
+        srow, ckrow = slots, slots
+    else:
+        bases = window_start + jnp.maximum(req, 0) * checkpoint_width
+        offsets = read_offsets.astype(i32)[slots]
+        srow = jnp.where(offsets < 0, slots, bases + offsets)
+        steps = jnp.arange(checkpoint_width, dtype=i32)
+        ckrow = (bases[:, None] + steps[None, :]).reshape(-1)
+    return tok, pos, meta, tab, pad(srow, bucket), pad(ckrow, bucket * q)
+
+
 def make_decode(spec, layout, small_map, small_f32_map, mesh, cfg: D.KernelConfig):
     """`shard(step_inputs, init_streams, weights, pools, role) -> (logits, hidden,
     {nope, raw, records})`; logits are gathered to the full vocab. The KDA checkpoints are

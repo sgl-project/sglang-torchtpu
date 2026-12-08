@@ -5,8 +5,9 @@ Why: SGLANG_TPU_GLM_FLASH_MEGAKERNEL runs target decode steps (the MTP verify)
      as one Pallas call per device.
 How: AFTER TpuGraphRunner.__init__ builds the kernel on the target model and
      wraps the compiled model.forward, routing the steps it handles to the
-     kernel. The kernel reads and writes serving's pools in place, so the
-     attention metadata, verify commit and radix snapshots stay serving's.
+     kernel; MTP verifies it takes skip the forward (model.tpu_verify_kernel,
+     TpuSpecWorker._kernel_verify). The kernel reads and writes serving's pools
+     in place, so the verify commit and radix snapshots stay serving's.
 Upstream PR or issue: none (TPU-only kernel).
 Remove when: the megakernel is a seam of the model, or dropped.
 """
@@ -55,13 +56,17 @@ def route_glm_flash_megakernel(result: None, runner: Any, *args, **kwargs) -> No
     model._tpu_glm_flash_mk = mk
     _KERNELS.append(mk)
     compiled = model.forward
+    mk.wait_hicache_reload = getattr(compiled, "wait_for_hicache_reload", None)
 
     def forward(input_ids, positions, forward_batch, *args, **kwargs):
-        if mk.handles(forward_batch, input_ids):
+        # A verify run_verify declined is the model's; no second decision.
+        if not mk.take_declined() and mk.handles(forward_batch, input_ids):
             return mk.forward(input_ids, positions, forward_batch)
         return compiled(input_ids, positions, forward_batch, *args, **kwargs)
 
     if hasattr(compiled, "__signature__"):
         forward.__signature__ = compiled.__signature__
     model.forward = forward
+    # MTP verifies the kernel takes skip the forward (TpuSpecWorker.verify).
+    model.tpu_verify_kernel = mk
     return result
