@@ -53,7 +53,16 @@ from sglang_tpu.rust_tree_core import (
     register_rust_tpu_tree_cores,
 )
 
-register_tpu_ci(est_time=120, suite="stage-a-test-tpu-unit", chips=1)
+register_tpu_ci(
+    est_time=120,
+    suite="stage-a-test-tpu-unit",
+    chips=1,
+    disabled=(
+        "needs a Rust TreeCore extension with touch_match_path; TPU CI images "
+        "carry no Rust toolchain and their prebuilt extension predates it, so "
+        "every case skips"
+    ),
+)
 
 _ACCEL = torch.device("meta")
 
