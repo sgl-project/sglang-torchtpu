@@ -35,8 +35,9 @@ def expand_fp4_chunk_direct_fp8(
     rhs_qbs: int,
     packing: int,
     rhs_quant_dtype: Any,
+    dst_start_n: int = 0,
 ) -> None:
-    """Bit-exact `FP4 -> float8_e4m3fn` direct `vcvt` into `w_half_fp8_ref[0:tile_k, 0:chunk_cols]`.
+    """Bit-exact `FP4 -> float8_e4m3fn` direct `vcvt` into `w_half_fp8_ref[0:tile_k, dst_start_n:dst_start_n+chunk_cols]`.
 
     Uses `(rhs_qbs, strip_step)` chunks matching `scoped_w4a8_strip_acc` bitcast tiling
     (`<= 16` VREGs, 0 spills, ~1,033 LLO bundles per `4096x2048` half, 0-ULP parity).
@@ -57,7 +58,7 @@ def expand_fp4_chunk_direct_fp8(
             w_fp8 = (
                 pltpu.bitcast(raw_u32, rhs_quant_dtype) if packing > 1 else raw_u32
             ).astype(jnp.float8_e4m3fn)
-            w_half_fp8_ref[pl.ds(rk0, k_step), pl.ds(c0, cw)] = w_fp8
+            w_half_fp8_ref[pl.ds(rk0, k_step), pl.ds(dst_start_n + c0, cw)] = w_fp8
 
 
 def dot_unrolled_chunk_direct_w4a8(
@@ -74,6 +75,7 @@ def dot_unrolled_chunk_direct_w4a8(
     rhs_qbs: int,
     global_scale_val: Any,
     use_bf16_inner: bool = False,
+    skip_lhs_scale_mul: bool = False,
 ):
     """0-ULP bit-exact `FP8 x pre-unpacked FP8 -> F32` matmul with hoisted `[num_blocks, col_w]` RHS scales."""
     import jax.experimental.pallas as pl
@@ -119,13 +121,119 @@ def dot_unrolled_chunk_direct_w4a8(
             else:
                 sp = pop * rs_bf16.astype(jnp.float32)
             sub_h = sp if sub_h is None else sub_h + sp
-        s128 = lhs_sc_ref[pl.ds(m0, m_step), :].astype(jnp.float32)
-        if col_w > s128.shape[1] and col_w % s128.shape[1] == 0:
-            lhs_s = jnp.concatenate([s128] * (col_w // s128.shape[1]), axis=1)
+        if skip_lhs_scale_mul:
+            halves.append(sub_h.astype(jnp.float32) * global_scale_val)
         else:
-            lhs_s = s128[:, :col_w]
-        halves.append((sub_h.astype(jnp.float32) * lhs_s) * global_scale_val)
+            s128 = lhs_sc_ref[pl.ds(m0, m_step), :].astype(jnp.float32)
+            if col_w > s128.shape[1] and col_w % s128.shape[1] == 0:
+                lhs_s = jnp.concatenate([s128] * (col_w // s128.shape[1]), axis=1)
+            else:
+                lhs_s = s128[:, :col_w]
+            halves.append((sub_h.astype(jnp.float32) * lhs_s) * global_scale_val)
     return halves[0] if len(halves) == 1 else jnp.concatenate(halves, axis=0)
+
+
+def dot_unrolled_dual_direct_w4a8(
+    lhs_fp8_ref: Any,
+    lhs_sc_ref: Any,
+    w_half_fp8_ref: Any,
+    w_scale_ref: Any,
+    *,
+    src_gate_n: int,
+    src_up_n: int,
+    c0_g: int,
+    c0_u: int,
+    col_w: int,
+    m_rows: int,
+    tile_k: int,
+    rhs_qbs: int,
+    gs_gate_val: Any,
+    gs_up_val: Any,
+    use_bf16_inner: bool = False,
+    skip_lhs_scale_mul: bool = False,
+):
+    """Fused Gate+Up `FP8 x pre-unpacked FP8 -> (F32, F32)` sharing a single LHS VMEM read."""
+    import jax.experimental.pallas as pl
+    import jax.numpy as jnp
+
+    m_step = 128 if (m_rows >= 256 and m_rows % 128 == 0) else m_rows
+    num_r_blocks = tile_k // rhs_qbs
+    wg_n0 = src_gate_n + c0_g
+    wu_n0 = src_up_n + c0_g
+    scale_is_2d = len(w_scale_ref.shape) == 2
+    if num_r_blocks >= 8 and num_r_blocks % 8 == 0:
+        hoisted_rg = (
+            w_scale_ref[:, pl.ds(wg_n0, col_w)].astype(jnp.bfloat16)
+            if scale_is_2d
+            else w_scale_ref[:, :, pl.ds(wg_n0, col_w)]
+            .reshape(num_r_blocks, col_w)
+            .astype(jnp.bfloat16)
+        )
+        hoisted_ru = (
+            w_scale_ref[:, pl.ds(wu_n0, col_w)].astype(jnp.bfloat16)
+            if scale_is_2d
+            else w_scale_ref[:, :, pl.ds(wu_n0, col_w)]
+            .reshape(num_r_blocks, col_w)
+            .astype(jnp.bfloat16)
+        )
+    else:
+        hoisted_rg = hoisted_ru = None
+
+    halves_g = []
+    halves_u = []
+    for m0 in range(0, m_rows, m_step):
+        sub_g = None
+        sub_u = None
+        for rk0 in range(0, tile_k, rhs_qbs):
+            r_bid = rk0 // rhs_qbs
+            if hoisted_rg is not None:
+                rg_bf16 = hoisted_rg[r_bid : r_bid + 1, :]
+                ru_bf16 = hoisted_ru[r_bid : r_bid + 1, :]
+            elif scale_is_2d:
+                rg_bf16 = w_scale_ref[pl.ds(r_bid, 1), pl.ds(wg_n0, col_w)].astype(
+                    jnp.bfloat16
+                )
+                ru_bf16 = w_scale_ref[pl.ds(r_bid, 1), pl.ds(wu_n0, col_w)].astype(
+                    jnp.bfloat16
+                )
+            else:
+                rg_bf16 = (
+                    w_scale_ref[pl.ds(r_bid, 1), :, pl.ds(wg_n0, col_w)]
+                    .reshape(1, col_w)
+                    .astype(jnp.bfloat16)
+                )
+                ru_bf16 = (
+                    w_scale_ref[pl.ds(r_bid, 1), :, pl.ds(wu_n0, col_w)]
+                    .reshape(1, col_w)
+                    .astype(jnp.bfloat16)
+                )
+            x_sub = lhs_fp8_ref[pl.ds(m0, m_step), pl.ds(rk0, rhs_qbs)]
+            wg_sub = w_half_fp8_ref[pl.ds(rk0, rhs_qbs), pl.ds(c0_g, col_w)]
+            wu_sub = w_half_fp8_ref[pl.ds(rk0, rhs_qbs), pl.ds(c0_u, col_w)]
+            pop_g = jnp.matmul(x_sub, wg_sub, preferred_element_type=jnp.float32)
+            pop_u = jnp.matmul(x_sub, wu_sub, preferred_element_type=jnp.float32)
+            if use_bf16_inner:
+                sp_g = pop_g.astype(jnp.bfloat16) * rg_bf16
+                sp_u = pop_u.astype(jnp.bfloat16) * ru_bf16
+            else:
+                sp_g = pop_g * rg_bf16.astype(jnp.float32)
+                sp_u = pop_u * ru_bf16.astype(jnp.float32)
+            sub_g = sp_g if sub_g is None else sub_g + sp_g
+            sub_u = sp_u if sub_u is None else sub_u + sp_u
+        if skip_lhs_scale_mul:
+            halves_g.append(sub_g.astype(jnp.float32) * gs_gate_val)
+            halves_u.append(sub_u.astype(jnp.float32) * gs_up_val)
+        else:
+            s128 = lhs_sc_ref[pl.ds(m0, m_step), :].astype(jnp.float32)
+            if col_w > s128.shape[1] and col_w % s128.shape[1] == 0:
+                lhs_s = jnp.concatenate([s128] * (col_w // s128.shape[1]), axis=1)
+            else:
+                lhs_s = s128[:, :col_w]
+            halves_g.append((sub_g.astype(jnp.float32) * lhs_s) * gs_gate_val)
+            halves_u.append((sub_u.astype(jnp.float32) * lhs_s) * gs_up_val)
+    if len(halves_g) == 1:
+        return halves_g[0], halves_u[0]
+    return jnp.concatenate(halves_g, axis=0), jnp.concatenate(halves_u, axis=0)
 
 
 def expand_fp4_chunk_to_scaled_fp8(
@@ -324,6 +432,9 @@ def run_eo3_expert_batch(
     has_ext_pq_lhs: bool = False,
     lhs_row_scales_ref: Any = None,
     pq_lhs_mode: int = 0,
+    static_fp8_lhs: bool = False,
+    static_fp8_gmm2: bool = False,
+    fp4_pew_ref: Any = None,
 ) -> None:
     """Execute `batch_n` (`1..R`) consecutive tiles of `expert_id[gm_id]` in N-outer/M-inner order."""
     import jax
@@ -400,7 +511,15 @@ def run_eo3_expert_batch(
             cur_g,
             metadata_ref,
         )
-        if has_ext_pq_lhs:
+        if static_fp8_lhs:
+            unpack_3d_pq_lhs_to_2d_fp8(
+                gathered_lhs_2x_ref.at[cur_sem],
+                eo_lhs_fp8_4x_ref.at[t],
+                tile_m=tile_m,
+                tile_k=tile_k1,
+                fp4_pew_ref=fp4_pew_ref,
+            )
+        elif has_ext_pq_lhs:
             _n_sl_eo = metadata_ref.gm_id_to_group_id.shape[0]
             m_st_t = metadata_ref.gm_id_to_m_offset[cur_g]
             m_en_t = (
@@ -450,14 +569,77 @@ def run_eo3_expert_batch(
     max_w_cols = eo_w_half_fp8_ref.shape[1]
 
     # 2. GMM1: N-outer (expand W1_gate / W1_up ONCE per batch), M-inner (@pl.loop(0, batch_n)).
+    use_dual_gmm1 = direct_fp8_mode and max_w_cols >= 2 * strip_step
+    gmm1_w_cols = (max_w_cols // 2) if use_dual_gmm1 else max_w_cols
     for _n1 in range(num_n1):
 
         @pl.when(is_new_e)
         def _wait_w1(_b=_n1):
             wait_w1_dma_fn(_b)
 
-        for c_off in range(0, tile_n1, max_w_cols):
-            chunk_w = min(max_w_cols, tile_n1 - c_off)
+        for c_off in range(0, tile_n1, gmm1_w_cols):
+            chunk_w = min(gmm1_w_cols, tile_n1 - c_off)
+
+            if use_dual_gmm1:
+                expand_fp4_chunk_direct_fp8(
+                    w1_buf_ref.at[_n1],
+                    eo_w_half_fp8_ref,
+                    src_start_n=c_off,
+                    chunk_cols=chunk_w,
+                    strip_step=strip_step,
+                    tile_k=tile_k1,
+                    rhs_qbs=rhs1_qbs,
+                    packing=packing1,
+                    rhs_quant_dtype=rhs1_quant_dtype,
+                    dst_start_n=0,
+                )
+                expand_fp4_chunk_direct_fp8(
+                    w1_buf_ref.at[_n1],
+                    eo_w_half_fp8_ref,
+                    src_start_n=tile_n1 + c_off,
+                    chunk_cols=chunk_w,
+                    strip_step=strip_step,
+                    tile_k=tile_k1,
+                    rhs_qbs=rhs1_qbs,
+                    packing=packing1,
+                    rhs_quant_dtype=rhs1_quant_dtype,
+                    dst_start_n=gmm1_w_cols,
+                )
+
+                @pl.loop(0, batch_n)
+                def _gmm1_dual_batch(t, _n=_n1, _co=c_off, _cw=chunk_w):
+                    for s_n in range(0, _cw, strip_step):
+                        col_w = min(strip_step, _cw - s_n)
+                        out_col = pl.ds(_n * tile_n1 + _co + s_n, col_w)
+                        gate_acc, up_acc = dot_unrolled_dual_direct_w4a8(
+                            eo_lhs_fp8_4x_ref.at[t],
+                            eo_lhs_sc_4x_ref.at[0 if static_fp8_lhs else t],
+                            eo_w_half_fp8_ref,
+                            w1_scale_buf_ref.at[_n],
+                            src_gate_n=_co,
+                            src_up_n=tile_n1 + _co,
+                            c0_g=s_n,
+                            c0_u=gmm1_w_cols + s_n,
+                            col_w=col_w,
+                            m_rows=tile_m,
+                            tile_k=tile_k1,
+                            rhs_qbs=rhs1_qbs,
+                            gs_gate_val=gs_g_val,
+                            gs_up_val=gs_u_val,
+                            use_bf16_inner=use_bf16_inner,
+                            skip_lhs_scale_mul=static_fp8_lhs,
+                        )
+                        prod = jax.nn.silu(gate_acc) * up_acc
+                        if static_fp8_gmm2:
+                            eo_buf_4x_ref[t, :, out_col] = (
+                                jnp.clip(prod, -448.0, 448.0)
+                                .astype(jnp.float8_e4m3fn)
+                                .astype(out_dtype)
+                            )
+                        else:
+                            eo_buf_4x_ref[t, :, out_col] = prod.astype(out_dtype)
+
+                continue
 
             if direct_fp8_mode:
                 expand_fp4_chunk_direct_fp8(
@@ -495,7 +677,7 @@ def run_eo3_expert_batch(
                     if direct_fp8_mode:
                         gate_acc = dot_unrolled_chunk_direct_w4a8(
                             eo_lhs_fp8_4x_ref.at[t],
-                            eo_lhs_sc_4x_ref.at[t],
+                            eo_lhs_sc_4x_ref.at[0 if static_fp8_lhs else t],
                             eo_w_half_fp8_ref,
                             w1_scale_buf_ref.at[_n],
                             src_start_n=_co,
@@ -506,6 +688,7 @@ def run_eo3_expert_batch(
                             rhs_qbs=rhs1_qbs,
                             global_scale_val=gs_g_val,
                             use_bf16_inner=use_bf16_inner,
+                            skip_lhs_scale_mul=static_fp8_lhs,
                         )
                     else:
                         gate_acc = dot_unrolled_chunk_fp8(
@@ -559,7 +742,7 @@ def run_eo3_expert_batch(
                     if direct_fp8_mode:
                         up_acc = dot_unrolled_chunk_direct_w4a8(
                             eo_lhs_fp8_4x_ref.at[t],
-                            eo_lhs_sc_4x_ref.at[t],
+                            eo_lhs_sc_4x_ref.at[0 if static_fp8_lhs else t],
                             eo_w_half_fp8_ref,
                             w1_scale_buf_ref.at[_n],
                             src_start_n=tile_n1 + _co,
@@ -570,6 +753,7 @@ def run_eo3_expert_batch(
                             rhs_qbs=rhs1_qbs,
                             global_scale_val=gs_u_val,
                             use_bf16_inner=use_bf16_inner,
+                            skip_lhs_scale_mul=static_fp8_lhs,
                         )
                     else:
                         up_acc = dot_unrolled_chunk_fp8(
@@ -584,7 +768,15 @@ def run_eo3_expert_batch(
                             k_chunk=k_chunk,
                         )
                     gate_f32 = eo_buf_4x_ref[t, :, out_col].astype(jnp.float32)
-                    eo_buf_4x_ref[t, :, out_col] = (gate_f32 * up_acc).astype(out_dtype)
+                    prod = gate_f32 * up_acc
+                    if static_fp8_gmm2:
+                        eo_buf_4x_ref[t, :, out_col] = (
+                            jnp.clip(prod, -448.0, 448.0)
+                            .astype(jnp.float8_e4m3fn)
+                            .astype(out_dtype)
+                        )
+                    else:
+                        eo_buf_4x_ref[t, :, out_col] = prod.astype(out_dtype)
 
         @pl.when(jnp.logical_and(has_after, after_e != expert_id))
         def _prefetch_next_w1(_b=_n1):
@@ -593,19 +785,55 @@ def run_eo3_expert_batch(
     # 3. Interlude: quantize GMM1 output (bf16 -> fp8) for all batch_n tiles.
     @pl.loop(0, batch_n)
     def _quant_gmm2_lhs(t):
-        quantize_2d_lhs_tile_to_fp8(
-            eo_buf_4x_ref.at[t],
-            eo_lhs_fp8_4x_ref.at[t],
-            eo_lhs_sc_4x_ref.at[t],
-            tile_m=tile_m,
-            tile_k=tile_k2,
-        )
+        if static_fp8_gmm2:
+            m_qstep = 64 if tile_m % 64 == 0 else tile_m
+            for m0 in range(0, tile_m, m_qstep):
+                eo_lhs_fp8_4x_ref[t, pl.ds(m0, m_qstep), :] = eo_buf_4x_ref[
+                    t, pl.ds(m0, m_qstep), :
+                ].astype(jnp.float8_e4m3fn)
+        else:
+            quantize_2d_lhs_tile_to_fp8(
+                eo_buf_4x_ref.at[t],
+                eo_lhs_fp8_4x_ref.at[t],
+                eo_lhs_sc_4x_ref.at[t],
+                tile_m=tile_m,
+                tile_k=tile_k2,
+            )
 
     # 4. GMM2: N-outer (expand W2 ONCE per batch), M-inner (@pl.loop(0, batch_n)).
     gs_w2_val = (
         w2_gs_ref[expert_id].astype(jnp.float32) if has_w2_gs else jnp.float32(1.0)
     )
     pnw_full_bf16 = pnw_ref[...].astype(out_dtype) if pnw_ref is not None else None
+
+    def _flush_tile_rs(t):
+        g_t = gm_id + t
+        stg_t = g_t % 4
+        if defer_writes:
+            wait_staging_slot_writes_fn(stg_t)
+        y_bf16 = eo_buf_4x_ref[t][...]
+        if in_kernel_post_norm_size > 0:
+            y_f32 = y_bf16.astype(jnp.float32)
+            var = jnp.sum(y_f32 * y_f32, axis=1, keepdims=True) * (
+                1.0 / in_kernel_post_norm_size
+            )
+            if static_fp8_rs_scale > 0.0:
+                inv_rms_s = (
+                    jax.lax.rsqrt(var + 1e-8) * jnp.float32(static_fp8_rs_scale)
+                ).astype(out_dtype)
+                raw_out = jnp.clip(y_bf16 * inv_rms_s, -448.0, 448.0).astype(
+                    jnp.float8_e4m3fn
+                )
+            else:
+                raw_out = y_bf16 * jax.lax.rsqrt(var + 1e-8).astype(out_dtype)
+        else:
+            raw_out = y_bf16
+        scatter_staging_3x_ref[stg_t] = raw_out.reshape(
+            tile_m,
+            scatter_staging_3x_ref.shape[2],
+            scatter_staging_3x_ref.shape[3],
+        )
+        do_direct_write_fn(g_t, stg_t)
 
     for _n2 in range(num_n2):
 
@@ -616,6 +844,7 @@ def run_eo3_expert_batch(
         n_tile_off = _n2 * tile_n2
         for c_off in range(0, tile_n2, max_w_cols):
             chunk_w = min(max_w_cols, tile_n2 - c_off)
+            is_last_n2_chunk = _n2 == num_n2 - 1 and (c_off + chunk_w >= tile_n2)
 
             if direct_fp8_mode:
                 expand_fp4_chunk_direct_fp8(
@@ -646,7 +875,7 @@ def run_eo3_expert_batch(
                 )
 
             @pl.loop(0, batch_n)
-            def _gmm2_batch(t, _n=_n2, _nt_off=n_tile_off, _co=c_off, _cw=chunk_w):
+            def _gmm2_batch(t, _n=_n2, _nt_off=n_tile_off, _co=c_off, _cw=chunk_w, _is_last=is_last_n2_chunk):
                 for s_n in range(0, _cw, strip_step):
                     col_w = min(strip_step, _cw - s_n)
                     abs_n0 = _nt_off + _co + s_n
@@ -654,7 +883,7 @@ def run_eo3_expert_batch(
                     if direct_fp8_mode:
                         acc_n = dot_unrolled_chunk_direct_w4a8(
                             eo_lhs_fp8_4x_ref.at[t],
-                            eo_lhs_sc_4x_ref.at[t],
+                            eo_lhs_sc_4x_ref.at[0 if static_fp8_gmm2 else t],
                             eo_w_half_fp8_ref,
                             w2_scale_buf_ref.at[_n],
                             src_start_n=_co,
@@ -665,6 +894,7 @@ def run_eo3_expert_batch(
                             rhs_qbs=rhs2_qbs,
                             global_scale_val=gs_w2_val,
                             use_bf16_inner=use_bf16_inner,
+                            skip_lhs_scale_mul=static_fp8_gmm2,
                         )
                     else:
                         acc_n = dot_unrolled_chunk_fp8(
@@ -685,38 +915,11 @@ def run_eo3_expert_batch(
                             out_bf16.reshape(tile_m // 8, 8, col_w) * pnw_s[None, :, :]
                         ).reshape(tile_m, col_w)
                     eo_buf_4x_ref[t, :, out_col] = out_bf16
+                if _is_last:
+                    # Stream ICI reduce-scatter per tile as soon as its last N2 chunk lands,
+                    # overlapping tile t's network DMA with tile t+1..batch_n-1's GMM2 compute.
+                    _flush_tile_rs(t)
 
         @pl.when(jnp.logical_and(has_after, after_e != expert_id))
         def _prefetch_next_w2(_b=_n2):
             start_w2_dma_fn(_b, after_e, _b, 0)
-
-    # 5. Post-norm + static FP8 / BF16 staging + async ICI reduce-scatter for all batch_n tiles.
-    @pl.loop(0, batch_n)
-    def _flush_batch_rs(t):
-        g_t = gm_id + t
-        stg_t = g_t % 4
-        if defer_writes:
-            wait_staging_slot_writes_fn(stg_t)
-        y_bf16 = eo_buf_4x_ref[t][...]
-        if in_kernel_post_norm_size > 0:
-            y_f32 = y_bf16.astype(jnp.float32)
-            var = jnp.sum(y_f32 * y_f32, axis=1, keepdims=True) * (
-                1.0 / in_kernel_post_norm_size
-            )
-            if static_fp8_rs_scale > 0.0:
-                inv_rms_s = (
-                    jax.lax.rsqrt(var + 1e-8) * jnp.float32(static_fp8_rs_scale)
-                ).astype(out_dtype)
-                raw_out = jnp.clip(y_bf16 * inv_rms_s, -448.0, 448.0).astype(
-                    jnp.float8_e4m3fn
-                )
-            else:
-                raw_out = y_bf16 * jax.lax.rsqrt(var + 1e-8).astype(out_dtype)
-        else:
-            raw_out = y_bf16
-        scatter_staging_3x_ref[stg_t] = raw_out.reshape(
-            tile_m,
-            scatter_staging_3x_ref.shape[2],
-            scatter_staging_3x_ref.shape[3],
-        )
-        do_direct_write_fn(g_t, stg_t)

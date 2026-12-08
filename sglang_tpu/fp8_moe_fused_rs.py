@@ -281,24 +281,33 @@ def _apply_fp8_fused_rs(
         if post_expert_norm_weight is not None
         else x.new_zeros((1,))
     )
+    from sglang_tpu.fp8_moe import resolve_kn_moe_weights, resolve_kn_weight
+
     w1_scale = w2_scale = None
     if block_quantized:
-        w1_scale = layer.w13_weight_scale_inv
-        w2_scale = layer.w2_weight_scale_inv
-    elif layer.w13_weight.dtype == torch.float8_e4m3fn:
-        w1_scale = layer.w13_weight_scale
-        w2_scale = layer.w2_weight_scale
+        w1 = resolve_kn_weight(layer, "w13_weight")
+        w2 = resolve_kn_weight(layer, "w2_weight")
+        w1_scale = resolve_kn_weight(layer, "w13_weight_scale_inv")
+        w2_scale = resolve_kn_weight(layer, "w2_weight_scale_inv")
+        group_offset = layer._tpu_fused_rs_group_offset
+    else:
+        w1, w2, w1_scale_kn, w2_scale_kn, group_offset, is_kn_4d = (
+            resolve_kn_moe_weights(layer, layer._tpu_fused_rs_group_offset)
+        )
+        if w1.dtype == torch.float8_e4m3fn or is_kn_4d:
+            w1_scale = w1_scale_kn
+            w2_scale = w2_scale_kn
 
     result = fused_moe_rs_gather(
         hidden_states=x,
-        w1=layer.w13_weight,
-        w2=layer.w2_weight,
+        w1=w1,
+        w2=w2,
         w1_scale=w1_scale,
         w2_scale=w2_scale,
         topk_weights=topk_weights,
         topk_ids=topk_ids,
         post_expert_norm_weight=norm_weight,
-        group_offset=layer._tpu_fused_rs_group_offset,
+        group_offset=group_offset,
         topk=topk,
         activation=activation,
         has_post_expert_norm=has_post_expert_norm,
