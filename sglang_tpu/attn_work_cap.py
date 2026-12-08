@@ -22,8 +22,6 @@ running (decoding) requests; with no decoder anywhere nothing is capped.
 * A later request with less than one page of room waits for the next pass.
 * ``chunked_prefill_size``, ``max_prefill_tokens`` and the memory budget stay
   upper bounds: the cap only lowers a chunk.
-
-Modelled at c256 (cap 400M): p90 interactivity +13% at flat throughput.
 """
 
 from __future__ import annotations
