@@ -136,6 +136,17 @@ def _decode_max_tokens() -> int:
     return 256
 
 
+def _decode_pre_exp_fp4_scale() -> float:
+    """Return validated Wave-AM-Dec Stage-5 FP4 activation scale (0.0 disables)."""
+    raw = getattr(tpu_envs, "SGLANG_TPU_MUSE_DECODE_PRE_EXP_FP4_SCALE", None)
+    val = float(raw.get() or 0.0) if raw is not None else 0.0
+    if val < 0.0 or val > 6.0:
+        raise ValueError(
+            f"SGLANG_TPU_MUSE_DECODE_PRE_EXP_FP4_SCALE must be in [0.0, 6.0], got {val}"
+        )
+    return val
+
+
 def _decode_bridge_max_tokens() -> int:
     """Return max token rows eligible for Wave-7/8 decode collective bridges."""
     max_dec = _decode_max_tokens()
@@ -7599,6 +7610,7 @@ class MuseSparkTextModel(nn.Module):
             get_b1_moe_b2_rpad_k2_replicated_b16_op,
         )
 
+        fp4_scale = _decode_pre_exp_fp4_scale()
         op_fn = (
             get_b1_moe_b2_rpad_k2_replicated_b16_op
             if replicated
@@ -7626,6 +7638,11 @@ class MuseSparkTextModel(nn.Module):
             rpa_sliding_window_a=ctx_a["sw"],
             rpa_sliding_window_b=(None if is_fnorm_b else ctx_b["sw"]),
             scalar_cfg=scalar_cfg,
+            **(
+                {"pre_exp_fp4_act_scale": fp4_scale}
+                if (not replicated and fp4_scale > 0.0)
+                else {}
+            ),
             **(
                 {
                     "final_norm_only_b": True,
@@ -7919,6 +7936,7 @@ class MuseSparkTextModel(nn.Module):
             get_b1_moe_b2_rpad_kn_chip_sharded_op,
         )
 
+        fp4_scale = _decode_pre_exp_fp4_scale()
         op_kn = get_b1_moe_b2_rpad_kn_chip_sharded_op(
             tp,
             bf16_router=kn_state["bf16_router"],
@@ -7936,6 +7954,7 @@ class MuseSparkTextModel(nn.Module):
             rpa_mode_str_ful=ref_ful["rpa_mode_str"],
             rpa_sliding_window_swa=kn_state["sw_swa"],
             scalar_cfg=kn_state["scalar_cfg"],
+            **({"pre_exp_fp4_act_scale": fp4_scale} if fp4_scale > 0.0 else {}),
         )
 
         cs_tail = (cos_sin_step,) if has_rope_any else ()
@@ -9959,6 +9978,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
                             step_c_uni_cfgs.append((u_swa, u_ful, n_ext))
                             if n_ext != 1:
                                 step_c_uni_cfgs.append((u_swa, u_ful, 1))
+                    fp4_scale_pw = _decode_pre_exp_fp4_scale()
                     prewarm_b1_moe_superkernel_ops(
                         warm_tp,
                         super_cfgs,
@@ -9979,6 +9999,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
                             if step_c_uni_cfgs
                             else {}
                         ),
+                        **({"pre_exp_fp4_act_scale": fp4_scale_pw} if fp4_scale_pw > 0.0 else {}),
                     )
                     if hetero_k2_cfgs or fnorm_k2_cfg is not None:
                         from sglang_tpu.muse_megakernel.decode.b1_moe_ops import (
@@ -10031,7 +10052,14 @@ class MuseSparkForConditionalGeneration(nn.Module):
                                         if eff_b1_moe_b2_super and all_chip_sh_ready:
                                             for lb_k2 in (False, True):
                                                 get_b1_moe_b2_rpad_k2_chip_sharded_op(
-                                                    warm_tp, allow_large_b=lb_k2, **fnorm_kw
+                                                    warm_tp,
+                                                    allow_large_b=lb_k2,
+                                                    **(
+                                                        {"pre_exp_fp4_act_scale": fp4_scale_pw}
+                                                        if fp4_scale_pw > 0.0
+                                                        else {}
+                                                    ),
+                                                    **fnorm_kw,
                                                 )
                                         if all_rep_ready:
                                             get_b1_moe_b2_rpad_k2_replicated_b16_op(
@@ -10074,7 +10102,14 @@ class MuseSparkForConditionalGeneration(nn.Module):
                                     )
                                     for lb_k2 in (False, True):
                                         get_b1_moe_b2_rpad_k2_chip_sharded_op(
-                                            warm_tp, allow_large_b=lb_k2, **k2_kw
+                                            warm_tp,
+                                            allow_large_b=lb_k2,
+                                            **(
+                                                {"pre_exp_fp4_act_scale": fp4_scale_pw}
+                                                if fp4_scale_pw > 0.0
+                                                else {}
+                                            ),
+                                            **k2_kw,
                                         )
                                     if all_rep_ready:
                                         get_b1_moe_b2_rpad_k2_replicated_b16_op(
@@ -10135,6 +10170,11 @@ class MuseSparkForConditionalGeneration(nn.Module):
                                             rpa_sliding_window_a=sw_a,
                                             rpa_sliding_window_b=sw_b,
                                             scalar_cfg=sc_cfg,
+                                            **(
+                                                {"pre_exp_fp4_act_scale": fp4_scale_pw}
+                                                if fp4_scale_pw > 0.0
+                                                else {}
+                                            ),
                                         )
                 else:
                     can_fuse_l0_base = False

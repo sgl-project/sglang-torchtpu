@@ -857,6 +857,7 @@ def _get_b1_moe_b2_rpad_k2_op(
     final_norm_only_b: bool = False,
     final_eps_b: float = 1e-5,
     final_scale_input_b: bool = False,
+    pre_exp_fp4_act_scale: float | None = None,
 ) -> Callable:
     """Shared cached custom-op factory for K=2 fused two-layer Step (c) superkernels (<= 57 args)."""
     if world_size not in SUPPORTED_WORLD_SIZES:
@@ -865,6 +866,13 @@ def _get_b1_moe_b2_rpad_k2_op(
         )
     if kv_pack_bd4:
         kv_pack_dense2 = False
+    eff_fp4 = 0.0 if pre_exp_fp4_act_scale is None else float(pre_exp_fp4_act_scale)
+    if eff_fp4 < 0.0 or eff_fp4 > 6.0:
+        raise ValueError(f"pre_exp_fp4_act_scale must be in [0, 6.0], got {eff_fp4}")
+    if eff_fp4 > 0.0 and "pre_exp_fp4_act_scale" not in inspect.signature(jax_fn).parameters:
+        raise ValueError(
+            f"{op_prefix} does not support pre_exp_fp4_act_scale > 0, got {eff_fp4}"
+        )
     eff_fn_b = bool(final_norm_only_b)
     eff_allow_large_b = None if allow_large_b is None else bool(allow_large_b)
     eff_feps_b = float(final_eps_b) if eff_fn_b else 1e-5
@@ -928,6 +936,7 @@ def _get_b1_moe_b2_rpad_k2_op(
         eff_fn_b,
         eff_feps_b,
         eff_fsc_b,
+        eff_fp4,
     )
     op = cache.get(key)
     if op is not None:
@@ -1080,6 +1089,14 @@ def _get_b1_moe_b2_rpad_k2_op(
                     **({"allow_large_b": eff_allow_large_b} if eff_allow_large_b is not None else {}),
                     **(
                         {
+                            "pre_exp_fp4_act_scale": eff_fp4,
+                            "pre_exp_fp8_act_scale": None,
+                        }
+                        if eff_fp4 > 0.0
+                        else {}
+                    ),
+                    **(
+                        {
                             "final_norm_only_b": True,
                             "final_eps_b": eff_feps_b,
                             "final_scale_input_b": eff_fsc_b,
@@ -1106,11 +1123,17 @@ def _get_b1_moe_b2_rpad_k2_op(
                 f"_{f'sw{eff_sw_a}' if eff_sw_a > 0 else 'full'}"
                 f"_{'fnorm' if eff_fn_b else (f'sw{eff_sw_b}' if eff_sw_b > 0 else 'full')}"
             )
-            cfg_sig = hashlib.sha1(
-                repr(
-                    (eff_rmode_a, eff_rmode_b, sc_norm, eff_fn_b, eff_feps_b, eff_fsc_b)
-                ).encode("utf-8")
-            ).hexdigest()[:8]
+            sig_items: tuple = (
+                eff_rmode_a,
+                eff_rmode_b,
+                sc_norm,
+                eff_fn_b,
+                eff_feps_b,
+                eff_fsc_b,
+            )
+            if eff_fp4 > 0.0:
+                sig_items = (*sig_items, eff_fp4)
+            cfg_sig = hashlib.sha1(repr(sig_items).encode("utf-8")).hexdigest()[:8]
             op_name = (
                 f"sglang_tpu_pallas::{op_prefix}_tp{world_size}_{rtag}_rep{num_replicas}"
                 f"_{replica_cost_mode}{stag}{ftag}{ltag}{qtag}{d2tag}{lbtag}{htag}{rpatag}{fntag}{swtag}_{cfg_sig}"
@@ -1153,6 +1176,7 @@ def get_b1_moe_b2_rpad_k2_chip_sharded_op(
     final_norm_only_b: bool = False,
     final_eps_b: float = 1e-5,
     final_scale_input_b: bool = False,
+    pre_exp_fp4_act_scale: float | None = None,
 ) -> Callable:
     """Return cached TorchTPU custom op for K=2 chip-sharded 2-scope Step (c) superkernel."""
     return _get_b1_moe_b2_rpad_k2_op(
@@ -1183,6 +1207,7 @@ def get_b1_moe_b2_rpad_k2_chip_sharded_op(
         final_norm_only_b=final_norm_only_b,
         final_eps_b=final_eps_b,
         final_scale_input_b=final_scale_input_b,
+        pre_exp_fp4_act_scale=pre_exp_fp4_act_scale,
     )
 
 
@@ -1302,6 +1327,7 @@ def get_b1_moe_b2_rpad_kn_chip_sharded_op(
     rpa_mode_str_ful: str = "",
     rpa_sliding_window_swa: int | None = 2047,
     scalar_cfg: tuple = _K2_DEFAULT_SCALARS,
+    pre_exp_fp4_act_scale: float | None = None,
 ) -> Callable:
     """Return cached TorchTPU custom op for fused ``@pl.loop(0, K)`` Step (c) superkernel (<= 35 args)."""
     if world_size not in SUPPORTED_WORLD_SIZES:
@@ -1310,6 +1336,16 @@ def get_b1_moe_b2_rpad_kn_chip_sharded_op(
         )
     if kv_pack_bd4:
         kv_pack_dense2 = False
+    eff_fp4 = 0.0 if pre_exp_fp4_act_scale is None else float(pre_exp_fp4_act_scale)
+    if eff_fp4 < 0.0 or eff_fp4 > 6.0:
+        raise ValueError(f"pre_exp_fp4_act_scale must be in [0, 6.0], got {eff_fp4}")
+    kn_supports_fp4 = (
+        "pre_exp_fp4_act_scale" in inspect.signature(b1_moe_b2_rpad_kn_chip_sharded_jax).parameters
+    )
+    if eff_fp4 > 0.0 and not kn_supports_fp4:
+        raise ValueError(
+            f"muse_w75_kn_rpad does not support pre_exp_fp4_act_scale > 0, got {eff_fp4}"
+        )
     eff_sw_swa = (
         int(rpa_sliding_window_swa)
         if (rpa_sliding_window_swa is not None and int(rpa_sliding_window_swa) > 0)
@@ -1363,6 +1399,7 @@ def get_b1_moe_b2_rpad_kn_chip_sharded_op(
         eff_rmode_ful,
         eff_sw_swa,
         sc_norm,
+        eff_fp4,
     )
     op = _B1_MOE_B2_KN_RPAD_OPS.get(key)
     if op is not None:
@@ -1467,6 +1504,14 @@ def get_b1_moe_b2_rpad_kn_chip_sharded_op(
                     kv_pack_bd4=bool(kv_pack_bd4),
                     replica_cost_mode=str(replica_cost_mode),
                     allow_large_b=eff_allow_large_b,
+                    **(
+                        {
+                            "pre_exp_fp4_act_scale": eff_fp4,
+                            "pre_exp_fp8_act_scale": None,
+                        }
+                        if eff_fp4 > 0.0
+                        else {}
+                    ),
                 )
 
             rtag = "r16" if bf16_router else "r32"
@@ -1480,9 +1525,10 @@ def get_b1_moe_b2_rpad_kn_chip_sharded_op(
                 f"{int(eff_ful_rope) if eff_ful_rope is not None else 'd'}"
             )
             swtag = f"_{f'sw{eff_sw_swa}' if eff_sw_swa > 0 else 'full'}"
-            cfg_sig = hashlib.sha1(
-                repr((eff_rmode_swa, eff_rmode_ful, sc_norm)).encode("utf-8")
-            ).hexdigest()[:8]
+            kn_sig_items: tuple = (eff_rmode_swa, eff_rmode_ful, sc_norm)
+            if eff_fp4 > 0.0:
+                kn_sig_items = (*kn_sig_items, eff_fp4)
+            cfg_sig = hashlib.sha1(repr(kn_sig_items).encode("utf-8")).hexdigest()[:8]
             op_name = (
                 f"sglang_tpu_pallas::muse_w75_kn_rpad_tp{world_size}_{rtag}_rep{num_replicas}"
                 f"_{replica_cost_mode}{stag}{ftag}{qtag}{d2tag}{lbtag}{rpatag}{swtag}_{cfg_sig}"
@@ -3098,10 +3144,14 @@ def prewarm_b1_moe_superkernel_ops(
     step_c_k2_configs: Iterable[tuple] = (),
     step_c_kn_configs: Iterable[tuple] = (),
     step_c_unified_configs: Iterable[tuple[int, int, int]] = (),
+    pre_exp_fp4_act_scale: float | None = None,
 ) -> None:
     """Eagerly register Step (a), Step (b), L61, B=16, Step (c), K=2, and K=N custom ops outside ``torch.compile``."""
     if world_size not in SUPPORTED_WORLD_SIZES:
         return
+    eff_fp4 = 0.0 if pre_exp_fp4_act_scale is None else float(pre_exp_fp4_act_scale)
+    if eff_fp4 < 0.0 or eff_fp4 > 6.0:
+        raise ValueError(f"pre_exp_fp4_act_scale must be in [0, 6.0], got {eff_fp4}")
     cfgs = list(layer_configs)
     step_c_list = list(step_c_configs)
     step_c_k2_list = list(step_c_k2_configs)
@@ -3348,6 +3398,7 @@ def prewarm_b1_moe_superkernel_ops(
                             rpa_sliding_window_a=sw_a,
                             rpa_sliding_window_b=sw_b,
                             scalar_cfg=sc_cfg,
+                            **({"pre_exp_fp4_act_scale": eff_fp4} if eff_fp4 > 0.0 else {}),
                         )
                         if include_rep_b16:
                             get_b1_moe_b2_rpad_k2_replicated_b16_op(
@@ -3421,6 +3472,7 @@ def prewarm_b1_moe_superkernel_ops(
                         rpa_mode_str_ful=str(rm_ful),
                         rpa_sliding_window_swa=sw_swa,
                         scalar_cfg=sc_kn,
+                        **({"pre_exp_fp4_act_scale": eff_fp4} if eff_fp4 > 0.0 else {}),
                     )
     if include_fuse_l0 and step_c_list and bridge_qkv_epi:
         seen_l0: set[tuple] = set()
