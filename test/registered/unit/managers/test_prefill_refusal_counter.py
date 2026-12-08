@@ -16,13 +16,13 @@ import test_prefill_adder as _adder_tests
 
 from sglang.srt.managers.schedule_policy import AddReqResult
 from sglang.srt.plugins.hook_registry import HookRegistry, _propagate_patch
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu.envs import envs
 from sglang_tpu.hooks import HOOKS
 from sglang_tpu.hooks import attn_work_cap as cap_hooks
 from sglang_tpu.hooks import prefill_refusal_counter as prc
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_tpu_ci(est_time=5, suite="stage-a-test-tpu-unit", chips=1)
 
 PAGE = 256
 

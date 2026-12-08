@@ -11,7 +11,7 @@ import torch
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor import encoder_swa_replay
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.experimental.sampling.sampling_batch_info import (
     HostPaddedSamplingInfo,
@@ -21,7 +21,7 @@ from sglang_tpu.models.deepseek_v41.compile_policy import (
     DeepseekV4DecoderTpuCompilePolicy,
 )
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_tpu_ci(est_time=5, suite="stage-a-test-tpu-unit", chips=1)
 
 MAX_CTX = 2048
 HIDDEN = 8

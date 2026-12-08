@@ -15,12 +15,30 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu.experimental.sampling.sampling_batch_info import HostPaddedSamplingInfo
 from sglang_tpu.hooks.experimental_spec import sample_host_padded_grammar
 from sglang_tpu.sampler import TpuSampler
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_tpu_ci(est_time=10, suite="stage-a-test-tpu-unit", chips=1)
+
+
+@pytest.fixture(autouse=True)
+def _eager_scaling_penalties():
+    """Keep the penalty helper eager, as production TPU startup does.
+
+    It is a ``torch.compile(dynamic=True)`` function; on a TPU host the compile
+    backend is TPU-only and rejects ``dynamic=True`` and these CPU tensors."""
+    from sglang.srt.sampling import sampling_batch_info as sbi
+    from sglang.srt.sampling.penaltylib import repetition_penalty
+
+    compiled = repetition_penalty.apply_scaling_penalties
+    eager = getattr(compiled, "__wrapped__", compiled)
+    with (
+        mock.patch.object(repetition_penalty, "apply_scaling_penalties", eager),
+        mock.patch.object(sbi, "apply_scaling_penalties", eager),
+    ):
+        yield
 
 
 @pytest.mark.parametrize(

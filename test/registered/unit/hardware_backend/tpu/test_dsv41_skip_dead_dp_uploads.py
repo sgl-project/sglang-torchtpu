@@ -36,7 +36,7 @@ from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.plugins.hook_registry import HookType, _wrap_fn
 from sglang.srt.runtime_context import get_context, get_flags, get_parallel
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu.compilation.bucketer import Bucketer
 from sglang_tpu.compilation.compiled_forward_shim import _pad_forward_batch_inputs
 from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
@@ -46,7 +46,7 @@ from sglang_tpu.experimental.speculative.base_spec_worker import TpuSpecWorker
 from sglang_tpu.hooks import mlp_sync_cache
 from sglang_tpu.hooks import skip_dead_dp_uploads as hook
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_tpu_ci(est_time=20, suite="stage-a-test-tpu-unit", chips=1)
 
 DP = 8
 ROWS = 6  # verify rows per request (DSpark block 5 + bonus)

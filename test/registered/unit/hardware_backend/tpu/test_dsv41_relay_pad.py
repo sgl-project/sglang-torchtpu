@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
@@ -38,7 +38,7 @@ from sglang_tpu.experimental.speculative.spec_types import (
     TpuSpecVerifyInput,
 )
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_tpu_ci(est_time=20, suite="stage-a-test-tpu-unit", chips=1)
 
 POOL = 17  # request pool rows; row 0 is the reserved padding row
 BUCKET = 8

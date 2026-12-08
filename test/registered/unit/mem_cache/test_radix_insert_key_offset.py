@@ -58,7 +58,12 @@ def _run(flag: bool, seed: int, components):
     chunked prefill does) with prev_prefix_len, re-inserted on finish, with
     evictions in between."""
     rng = random.Random(seed)
-    with envs.SGLANG_OPT_RADIX_INSERT_KEY_OFFSET.override(flag):
+    # The Python TreeCore: _tree_snapshot walks its nodes (root_node / children),
+    # which the default Rust TreeCore adapter does not expose.
+    with (
+        envs.SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND.override("python"),
+        envs.SGLANG_OPT_RADIX_INSERT_KEY_OFFSET.override(flag),
+    ):
         with bench._suppress_logs():
             tree, alloc, rtp, make_req = bench.create_bench_cache(
                 kv_size=40_000,

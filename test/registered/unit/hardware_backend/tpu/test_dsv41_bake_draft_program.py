@@ -34,9 +34,9 @@ direct_compile imports torch_tpu, which CPU hosts lack: the checks run in a
 child interpreter that stubs it.
 """
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 
-register_cpu_ci(est_time=30, suite="base-a-test-cpu")
+register_tpu_ci(est_time=30, suite="stage-a-test-tpu-unit", chips=1)
 
 import functools
 import json

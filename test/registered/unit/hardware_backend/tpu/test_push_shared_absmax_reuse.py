@@ -166,7 +166,9 @@ def _op_jaxpr(rows, reuse, shared=True, extra=None):
             jx = jax.make_jaxpr(op)(*args)
         keys = list(layer_k512._LAYER_SM_CACHE)
         layer_k512._LAYER_SM_CACHE.clear()
-    return str(jx), keys
+    # Newer jax prints reduce_max[axes=(1,) out_sharding=None]; drop the default
+    # so the text checks below read the same on jax 0.10.2 and later.
+    return str(jx).replace(" out_sharding=None", ""), keys
 
 
 def _routed_absmax_var(lines):

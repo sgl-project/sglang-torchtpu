@@ -47,7 +47,7 @@ from test_dsv41_engram_stage_compiled import (
 )
 
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.models.deepseek_v41 import engram_device_history, engram_host
 from sglang_tpu.models.deepseek_v41.attention_backend import (
@@ -55,7 +55,13 @@ from sglang_tpu.models.deepseek_v41.attention_backend import (
     DSV41TPUForwardMetadata,
 )
 
-register_cpu_ci(est_time=60, suite="base-a-test-cpu")
+# Nightly only: ~97 s in the single-chip phase, too slow for the 45-minute
+# TPU PR gate (execution budget) on this branch.
+register_tpu_ci(
+    est_time=120,
+    suite="nightly-tpu-4-v7",
+    nightly=True,
+)
 
 
 @pytest.fixture(autouse=True)

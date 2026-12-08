@@ -9,12 +9,12 @@ import pytest
 import torch
 
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu import fused_eager
 from sglang_tpu.compilation import decoder_compile_policy as dcp
 from sglang_tpu.models.deepseek_v41 import compile_policy
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_tpu_ci(est_time=5, suite="stage-a-test-tpu-unit", chips=1)
 
 
 def _policy(calls, *, cut):

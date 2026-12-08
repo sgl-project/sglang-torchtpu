@@ -32,11 +32,11 @@ from test_dsv41_slot_table_cache import (  # noqa: F401  (autouse fixture)
     _verify_batch,
 )
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu.compilation import slot_metadata
 from sglang_tpu.models.deepseek_v41 import attention_backend as ab
 
-register_cpu_ci(est_time=40, suite="base-a-test-cpu")
+register_tpu_ci(est_time=40, suite="stage-a-test-tpu-unit", chips=1)
 
 # A stale or written entry also counts a miss (its rebuild): check those first.
 DECISIONS = ("written", "stale", "hit", "miss", "bypass")

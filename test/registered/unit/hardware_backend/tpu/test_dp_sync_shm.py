@@ -8,12 +8,12 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-register_cpu_ci(est_time=75, suite="base-a-test-cpu")
+register_tpu_ci(est_time=75, suite="stage-a-test-tpu-unit", chips=1)
 
 WORLD = 4
 STEPS = 200
@@ -24,7 +24,17 @@ def _row(rank: int, step: int, dtype: torch.dtype) -> torch.Tensor:
     return torch.arange(WIDTH, dtype=dtype) * (rank + 1) + step * 1000 + rank
 
 
+def _keep_off_tpu() -> None:
+    """These gloo workers only use the CPU. On a TPU runner torch loads torch_tpu
+    on import, and torch.distributed.barrier() calls torch._C._get_accelerator(),
+    which opens the TPU. Every worker inherits the same single pinned chip, so the
+    first one takes it and the others fail. Report no accelerator instead, so
+    barrier() picks the CPU as it does on a CPU-only host."""
+    torch._C._get_accelerator = lambda: torch.device("cpu")
+
+
 def _worker(rank: int, init_file: str, dtype: torch.dtype, out_dir: str) -> None:
+    _keep_off_tpu()
     # The reference must be the stock gloo exchange whatever the caller's env.
     os.environ.pop("SGLANG_TPU_DP_SYNC_SHM", None)
     dist.init_process_group(
@@ -74,6 +84,7 @@ def _worker(rank: int, init_file: str, dtype: torch.dtype, out_dir: str) -> None
 def _hook_worker(rank: int, init_file: str, out_dir: str) -> None:
     # Served path: the AROUND hook on exchange_sync_rows with the env on must take
     # the shared-memory exchange (original never called) and log engagement once.
+    _keep_off_tpu()
     os.environ["SGLANG_TPU_DP_SYNC_SHM"] = "1"
     dist.init_process_group(
         "gloo", init_method=f"file://{init_file}", rank=rank, world_size=WORLD
@@ -116,6 +127,7 @@ def _list_worker(rank: int, init_file: str, out_dir: str, eligible: bool) -> Non
     # List rows (hooks/mlp_sync_pyints.py) through the hook, interleaved with tensor
     # rows of the same width on one group: shared memory serves both from one
     # exchange; where it can't, both run the stock exchange.
+    _keep_off_tpu()
     os.environ["SGLANG_TPU_DP_SYNC_SHM"] = "1"
     dist.init_process_group(
         "gloo", init_method=f"file://{init_file}", rank=rank, world_size=WORLD

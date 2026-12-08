@@ -53,12 +53,12 @@ from sglang.srt.environ import (
     _DeprecatedEnvFallback,
 )
 from sglang.srt.environ import envs as core_envs
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu import env_freeze
 from sglang_tpu.envs import TpuEnvs
 from sglang_tpu.envs import envs as tpu_envs
 
-register_cpu_ci(est_time=60, suite="base-a-test-cpu")
+register_tpu_ci(est_time=60, suite="stage-a-test-tpu-unit", chips=1)
 
 FLAG = "SGLANG_TPU_DSV41_FREEZE_ENV_READS"
 
@@ -666,10 +666,16 @@ def _stageb_world():
         pool.advance(3, 4)
         host = torch.tensor([3])
         bound = SB._bound(pool, [3])
-        fbs = {
-            be: SB._spec_batch(pool, [3], w, draft=be is d)
-            for be, w in ((d, SB.DRAFT_W), (t, SB.VERIFY_W))
-        }
+        # Build the batches eagerly, as on a CPU host (the Stage B memo test's
+        # setting). On a TPU host their compiled helpers would otherwise read
+        # the unpublished exec config. Patching is_tpu (not the compile env)
+        # adds no env reads to the census; only prepare() and
+        # init_forward_metadata() are measured.
+        with patch.object(co, "is_tpu", lambda: False):
+            fbs = {
+                be: SB._spec_batch(pool, [3], w, draft=be is d)
+                for be, w in ((d, SB.DRAFT_W), (t, SB.VERIFY_W))
+            }
         metas, ns = [], 0
         with direct():
             for be in (d, t):

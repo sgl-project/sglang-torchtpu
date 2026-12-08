@@ -14,7 +14,7 @@ import torch
 from sglang.srt.disaggregation.base.conn import KVPoll, KVTransferMetric, StateType
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu import unified_kv_pool as ukp
 from sglang_tpu.disaggregation.raiden import common as r_common
 from sglang_tpu.disaggregation.raiden.host_pool import StagingAdmission
@@ -23,7 +23,7 @@ from sglang_tpu.disaggregation.raiden.sender import RaidenKVSender
 from sglang_tpu.disaggregation.raiden.serde import UNIFIED_SWA_KV_LAYOUT, ReshardReq
 from sglang_tpu.kv_pool import TpuBlockMajorMHATokenToKVPool
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_tpu_ci(est_time=3, suite="stage-a-test-tpu-unit", chips=1)
 
 
 def _load(path: pathlib.Path):

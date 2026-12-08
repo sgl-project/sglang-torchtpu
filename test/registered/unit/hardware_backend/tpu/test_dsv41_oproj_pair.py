@@ -21,9 +21,9 @@ import textwrap
 import pytest
 import torch
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 
-register_cpu_ci(est_time=30, suite="base-a-test-cpu")
+register_tpu_ci(est_time=30, suite="stage-a-test-tpu-unit", chips=1)
 
 from sglang_tpu.models.deepseek_v41 import output_projection as oproj  # noqa: E402
 
@@ -129,6 +129,7 @@ _MESH_SCRIPT = textwrap.dedent(
     """
     import os
     os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
+    os.environ["JAX_PLATFORMS"] = "cpu"  # the 8 fake devices are host CPU devices
     import jax, jax.numpy as jnp, numpy as np
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
     from sglang_tpu.kernels import dsv41_output_projection_pair as kp
@@ -368,6 +369,7 @@ _INKERNEL_PAD_SCRIPT = textwrap.dedent(
     """
     import os
     os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
+    os.environ["JAX_PLATFORMS"] = "cpu"  # the 8 fake devices are host CPU devices
     import jax, jax.numpy as jnp, numpy as np
     from jax.sharding import Mesh, NamedSharding
     from sglang_tpu.kernels import dsv41_output_projection_pair as kp

@@ -7,12 +7,12 @@ from unittest import mock
 
 import torch
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.speculative import base_spec_worker as bsw
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_tpu_ci(est_time=10, suite="stage-a-test-tpu-unit", chips=1)
 
 IDS = tpu_envs.SGLANG_TPU_DSV41_SIM_FIXED_TOKEN_IDS
 BUCKETS = (1, 2, 4, 8)

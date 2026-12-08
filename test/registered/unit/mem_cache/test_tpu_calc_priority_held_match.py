@@ -42,7 +42,7 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.tree_slots import tree_slots_of
 from sglang_tpu import calc_priority_held_match as held_mod
@@ -53,7 +53,16 @@ from sglang_tpu.rust_tree_core import (
     register_rust_tpu_tree_cores,
 )
 
-register_cpu_ci(est_time=120, suite="base-a-test-cpu")
+register_tpu_ci(
+    est_time=120,
+    suite="stage-a-test-tpu-unit",
+    chips=1,
+    disabled=(
+        "needs a Rust TreeCore extension with touch_match_path; TPU CI images "
+        "carry no Rust toolchain and their prebuilt extension predates it, so "
+        "every case skips"
+    ),
+)
 
 _ACCEL = torch.device("meta")
 

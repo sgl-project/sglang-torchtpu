@@ -17,10 +17,10 @@ from contextlib import ExitStack
 
 import torch
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu.envs import envs as tpu_envs
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_tpu_ci(est_time=15, suite="stage-a-test-tpu-unit", chips=1)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_kv_handback as base  # noqa: E402  (sibling module)

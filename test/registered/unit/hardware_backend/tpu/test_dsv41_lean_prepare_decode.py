@@ -21,7 +21,7 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
-from sglang.test.ci.ci_register import register_cpu_ci  # noqa: E402
+from sglang.test.ci.ci_register import register_tpu_ci  # noqa: E402
 from sglang_tpu.envs import envs as tpu_envs  # noqa: E402
 from sglang_tpu.experimental.speculative import draft_info as di  # noqa: E402
 from sglang_tpu.experimental.speculative.block_info import (  # noqa: E402
@@ -29,7 +29,7 @@ from sglang_tpu.experimental.speculative.block_info import (  # noqa: E402
 )
 from sglang_tpu.hooks import experimental_spec  # noqa: E402
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_tpu_ci(est_time=10, suite="stage-a-test-tpu-unit", chips=1)
 
 W = 6  # DSpark verify rows (gamma 5 + bonus)
 PAGE = 256

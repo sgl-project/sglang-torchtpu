@@ -11,9 +11,9 @@ child interpreter that stubs it, so no stub (or module bound to one) can leak
 into other tests in this process.
 """
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 
-register_cpu_ci(est_time=30, suite="base-a-test-cpu")
+register_tpu_ci(est_time=30, suite="stage-a-test-tpu-unit", chips=1)
 
 import json
 import os
