@@ -8,6 +8,7 @@ from array import array
 from types import SimpleNamespace
 
 import numpy as np
+import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -23,6 +24,12 @@ from sglang.srt.managers.io_struct import (
     msgpack_encode,
 )
 from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.scheduler_components.batch_result_processor import (
+    _decode_top_logprob_rows,
+)
+from sglang.srt.managers.scheduler_components.output_streamer import (
+    _pack_top_logprob_rows,
+)
 from sglang.srt.managers.scheduler_components.logprob_result_processor import (
     SchedulerLogprobResultProcessor,
 )
@@ -802,6 +809,88 @@ class TestBatchOutputTransport(CustomTestCase):
         output = self._flat_output()
         decoded = msgpack_decode(msgpack_encode(output))
         self._check_roundtrip(decoded, output)
+
+
+class TestDecodeTopLogprobArrays(CustomTestCase):
+    """Decode top-k rows travel from the scheduler to the tokenizer manager as
+    numpy arrays, and the responses must equal those built from Python lists."""
+
+    # Float32-exact, as production rows are float32.
+    _VALUES = np.array([[-0.5, -1.25], [-0.125, -2.5], [-0.25, -3.0]], np.float32)
+    _INDICES = np.array([[7, 9], [3, 4], [11, 2]], np.int64)
+
+    def _scheduler_chunk(self, as_array=True):
+        """One decode chunk as the scheduler stores and the streamer sends it."""
+        values = _decode_top_logprob_rows(list(torch.from_numpy(self._VALUES)))
+        indices = _decode_top_logprob_rows(list(torch.from_numpy(self._INDICES)))
+        return (
+            _pack_top_logprob_rows(values, as_array),
+            _pack_top_logprob_rows(indices, as_array),
+        )
+
+    def _convert(self, chunk, **obj_kwargs):
+        state = _make_state(return_logprob=True, top_logprobs_num=2, **obj_kwargs)
+        values, indices = chunk
+        recv_obj = SimpleNamespace(
+            input_token_logprobs_val=None,
+            input_token_logprobs_idx=None,
+            output_token_logprobs_val=[[-0.5] * len(values)],
+            output_token_logprobs_idx=[[1] * len(values)],
+            input_top_logprobs_val=None,
+            input_top_logprobs_val_flat=None,
+            input_top_logprobs_weights=None,
+            output_top_logprobs_val=[values],
+            output_top_logprobs_idx=[indices],
+            input_token_ids_logprobs_val=None,
+            output_token_ids_logprobs_val=None,
+        )
+        meta_info = {}
+        _TokenizerManagerStub().convert_logprob_style(
+            meta_info,
+            state,
+            top_logprobs_num=2,
+            token_ids_logprob=None,
+            return_text_in_logprobs=False,
+            recv_obj=recv_obj,
+            recv_obj_index=0,
+            finished=True,
+        )
+        return meta_info
+
+    def test_scheduler_sends_one_array_per_chunk(self):
+        values, indices = self._scheduler_chunk()
+        self.assertIsInstance(values, np.ndarray)
+        np.testing.assert_array_equal(pickle.loads(pickle.dumps(values)), self._VALUES)
+        np.testing.assert_array_equal(indices, self._INDICES)
+
+    def test_list_consumers_get_lists(self):
+        # Ragged rows, a device tensor, the msgpack IPC and the Rust frontend all
+        # need nested lists.
+        ragged = _decode_top_logprob_rows([torch.tensor([-0.5]), torch.tensor([])])
+        self.assertEqual(ragged, [[-0.5], []])
+        self.assertEqual(
+            self._scheduler_chunk(as_array=False)[0], self._VALUES.tolist()
+        )
+        mixed = [np.array([-0.5, -1.0], np.float32), np.array([-0.5], np.float32)]
+        self.assertEqual(_pack_top_logprob_rows(mixed, True), [[-0.5, -1.0], [-0.5]])
+
+    def test_flat_b64_response_matches_list_chunks(self):
+        flags = dict(
+            return_flat_raw_output_top_logprobs=True,
+            return_flat_raw_top_logprobs_b64=True,
+        )
+        dense = self._convert(self._scheduler_chunk(), **flags)
+        lists = self._convert((self._VALUES.tolist(), self._INDICES.tolist()), **flags)
+        self.assertIn("output_top_logprobs_val_flat_b64", dense)
+        for key in lists:
+            self.assertEqual(dense[key], lists[key], key)
+
+    def test_nested_response_matches_list_chunks(self):
+        dense = self._convert(self._scheduler_chunk())
+        lists = self._convert((self._VALUES.tolist(), self._INDICES.tolist()))
+        self.assertEqual(dense["output_top_logprobs"], lists["output_top_logprobs"])
+        self.assertIs(type(dense["output_top_logprobs"][0][0][0]), float)
+        self.assertIs(type(dense["output_top_logprobs"][0][0][1]), int)
 
 
 if __name__ == "__main__":
