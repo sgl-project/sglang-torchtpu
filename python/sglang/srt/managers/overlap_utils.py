@@ -418,6 +418,9 @@ class FutureMap:
         self.accept_tokens_buf: Optional[torch.Tensor] = None
         self.accept_lens_buf: Optional[torch.Tensor] = None
 
+        from sglang.srt.platforms import current_platform
+
+        self._use_overlap_streams = current_platform.supports_overlap_streams()
         self.publish_ready = None  # lazy device.Event(); only spec_v2 needs it
         # Debug consume-once state: armed by a recording publish, consumed by
         # resolve; arm/consume strictly alternate across all batch interleavings.
@@ -856,7 +859,11 @@ class FutureMap:
         if publish_confidence:
             self.confidence_relay.scatter(indices, confidence)
         # Only spec_v2 needs the event; it gates the seq_lens D2H on the private stream.
-        if self.spec_algo.is_some():
+        # Single-queue backends (supports_overlap_streams() == False) run publish and
+        # resolve on the default stream, so a same-stream Event.wait() is redundant and
+        # on torch_tpu 0.3.0 defers subsequent non-blocking H2D copies into the UAF
+        # path fixed by google-pytorch/torch_tpu#7376.
+        if self.spec_algo.is_some() and self._use_overlap_streams:
             if self.publish_ready is None:
                 self.publish_ready = torch.get_device_module(self.device).Event()
             self.publish_ready.record()
