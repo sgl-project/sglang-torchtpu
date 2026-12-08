@@ -21,7 +21,7 @@ E, EP, N, K = (
 
 
 def _model(precision, ep_rank):
-    import sglang_tpu.models.inkling2 as m
+    import sglang_tpu.models.inkling2_small.model as m
 
     self = types.SimpleNamespace(
         text_config=types.SimpleNamespace(n_routed_experts=E),

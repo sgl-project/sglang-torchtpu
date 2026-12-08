@@ -16,8 +16,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from sglang_tpu.inkling2_attn_res import attn_res_norm_jax
 from sglang_tpu.inkling2_sconv_prefill import sconv_taps_jax
+from sglang_tpu.models.inkling2_small.attn_res import attn_res_norm_jax
 
 H = 4608
 T = 512
