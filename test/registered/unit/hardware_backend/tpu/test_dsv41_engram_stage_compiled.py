@@ -651,7 +651,9 @@ def test_non_canonical_source_is_cloned_before_the_program():
         got = run.owner.stage(g.input_ids, g)
         (program,) = _FakeDirect.instances
         assert all(a.storage_offset() == 0 for a in program.args[-1])
-        assert all(a.is_contiguous() for a in program.args[-1])
+        # Row-major strides, as compiled_op canonicalizes (stride-based, so it
+        # reads the same for CPU and TPU tensors).
+        assert all(engram_device_history._is_canonical(a) for a in program.args[-1])
         assert len(run.owner._verify_program.warmed) == 2
     assert all(torch.equal(a, b) for a, b in zip(got, want, strict=True))
 
