@@ -225,7 +225,9 @@ without the host-to-host read API
 ([google/tpu-sync@32568d35](https://github.com/google/tpu-sync/commit/32568d35)
 or later), the offload above switched on too, and on the decode a slab size
 of 0. The prefill also refuses
-speculative decoding, `--sleep-on-idle`, optimistic prefill, a HiCache I/O
+speculative decoding whose drafter keeps KV of its own (a target-verified
+drafter that reads the target's pages is fine),
+`--sleep-on-idle`, optimistic prefill, a HiCache I/O
 backend other than raiden, an L3 storage backend, HiCache or the radix cache
 off, and the Rust radix tree. A pair fails its requests with the reason when
 the switch is on for one role only or when the roles differ in attention-TP
