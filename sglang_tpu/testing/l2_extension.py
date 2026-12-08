@@ -9,6 +9,7 @@ delivers each message straight to its endpoint's handlers.
 from __future__ import annotations
 
 import threading
+from contextlib import contextmanager
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
@@ -304,7 +305,7 @@ def prefill_extension(
         swa_host_pool=swa,
         window_pages=window_pages,
     )
-    return mgr, PrefillL2Extension(ctx)
+    return mgr, PrefillL2Extension(ctx, fill_timeout_s=300.0)
 
 
 def host_only_path(cache: Any, tokens: List[int], *, window_pages: int = 0):
@@ -327,3 +328,24 @@ def host_only_path(cache: Any, tokens: List[int], *, window_pages: int = 0):
         swa_indices=swa.alloc(window_pages * page) if window_pages else None,
     )
     return node_id
+
+
+@contextmanager
+def eviction_hook(cache: Any, extension: Any):
+    """The host-leaf eviction hook of l2_extension/hooks.py, installed for
+    the duration of the block only."""
+    import functools
+    from unittest.mock import patch
+
+    from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
+    from sglang_tpu.disaggregation.l2_extension import hooks
+
+    hooks._by_core[cache.tree_core] = extension
+    upstream = UnifiedTreeCore._evict_host_leaf
+
+    @functools.wraps(upstream)
+    def wrapped(core, node, *args, **kwargs):
+        return hooks._evict_host_leaf(upstream, core, node, *args, **kwargs)
+
+    with patch.object(UnifiedTreeCore, "_evict_host_leaf", wrapped):
+        yield
