@@ -19,10 +19,10 @@ from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx import (  # noqa: E402
 
 PACKAGE = "benchmark.tpu.recipe.configs.deepseek_v41_flash_agx"
 RECIPES = ("c4", "c16", "c32", "c64", "c128", "c256")
-# Per-c recipes outside the universal-set scope: c40 is an off-grid variant of c32; c4 and c8 are layout 2
+# Per-c recipes outside the universal-set scope: c4 and c8 are layout 2
 # (layout2_c4 / layout2_c8 + the layout-2 env), not built from the DP8 universal set; c1 is the c4 layout-2 recipe
 # sized for one request; c8_dp8 is the previous DP8 c8 recipe.
-OUT_OF_SCOPE = ("c1", "c4", "c8", "c8_dp8", "c40")
+OUT_OF_SCOPE = ("c1", "c4", "c8", "c8_dp8")
 # The universal-set check at c4 covers the DP8 c4 recipe, kept as dspark_c4_dp8 (it registers name "c4").
 RECIPE_MODULES = {"c4": "c4_dp8"}
 

@@ -188,8 +188,7 @@ _C32_RELAY_AND_KERNEL_KEYS = {
     "SGLANG_TPU_DSV41_FUSED_EP_W1_TRIM": "1",
 }
 CONFIG["runtime_env"].update(_C32_RELAY_AND_KERNEL_KEYS)
-# The exact keys the other recipes share with c4 stay off at c32 even if they enter the universal set. c40
-# inherits this through the c32 import.
+# The exact keys the other recipes share with c4 stay off at c32 even if they enter the universal set.
 for _key in (
     "SGLANG_TPU_DSV41_STEP_START_ROW_FIELDS",
     "SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAIR_TABLES_V2",

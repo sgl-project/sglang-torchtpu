@@ -717,7 +717,7 @@ def _verify_batch(pad_b: int, real_b: int) -> ForwardBatch:
 
 
 def _launch_between_clamp_and_embed(trace: _DeferredTrace, policy) -> None:
-    """The modelled trigger of DP8 c40's in-window split: a launch of the whole
+    """The modelled trigger of a DP8 in-window split: a launch of the whole
     deferred queue (another thread's launch or a host read) landing between the
     outside-graph embedding's id clamp and its gather: every live deferred op
     issued so far as one program (_DeferredTrace.drain, the D2H model)."""
@@ -855,7 +855,7 @@ def _warm_embed_path(path: str, pad_b: int):
 
 @pytest.fixture
 def _q5(monkeypatch):
-    """The DSV4.1 DSpark recipes' block width 5 (DP8 c40: draft q5, b1 ...)."""
+    """The DSV4.1 DSpark recipes' block width 5 (DP8: draft q5, b1 ...)."""
     monkeypatch.setitem(globals(), "_WIDTH", 5)
 
 
@@ -886,7 +886,7 @@ def test_without_the_clamp_cut_a_launch_between_compiles_unwarmed_programs(
 ):
     """Without the cut, warmup and a steady serving step fuse clamp and gather into
     one prep program; a launch between them in serving cuts it into a clamp
-    program and a gather program warmup never built (DP8 c40's in-window
+    program and a gather program warmup never built (a DP8 in-window
     ``where`` + ``copy__as_strided``)."""
     with patch.object(
         compile_policy.DeepseekV4DecoderTpuCompilePolicy,
