@@ -180,10 +180,9 @@ def config_for(conc, *, simulate_acceptance=True, spmd_compile=True):
     if p.track_interval is not None:
         args["mamba_track_interval"] = p.track_interval
     spmd = p.spmd_compile and spmd_compile
-    if p.shards == 1 or spmd:
-        # Scattered prefill input off: it slices rows at a rank offset, a constant of
-        # each rank's program, so SPMD cannot share it.
+    if p.shards == 1:
         args["enable_attn_tp_input_scattered"] = False
+    if p.shards == 1 or spmd:
         args["use_spmd_compile"] = spmd
     env.update(
         {
