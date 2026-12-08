@@ -14,7 +14,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from sglang.test.ci import skip_guard
-from sglang.test.ci.chip_parallel import _worker_env, run_files_chip_parallel
+from sglang.test.ci.chip_parallel import (
+    _devices_per_chip,
+    _worker_env,
+    run_files_chip_parallel,
+)
 from sglang.test.ci.ci_register import HWBackend, register_cpu_ci
 from sglang.test.ci.ci_utils import TestFile, run_unittest_files
 from sglang.test.test_utils import CustomTestCase
@@ -302,9 +306,35 @@ class TestSkipGuard(CustomTestCase):
                 self.assertEqual(run_suite.fails_on_all_skipped(hw, suites), expected)
 
     def test_chip_parallel_worker_env_pins_both_tpu_visible_vars(self):
-        env = _worker_env(2, "/tmp/w2")
-        self.assertEqual(env["TPU_VISIBLE_CHIPS"], "2")
-        self.assertEqual(env["TPU_VISIBLE_DEVICES"], "2")
+        env_1 = _worker_env(2, "/tmp/w2", devices_per_chip=1)
+        self.assertEqual(env_1["TPU_VISIBLE_CHIPS"], "2")
+        self.assertEqual(env_1["TPU_VISIBLE_DEVICES"], "2")
+        self.assertEqual(env_1["TPU_PROCESS_BOUNDS"], "1,1,1")
+        self.assertEqual(env_1["TPU_CHIPS_PER_PROCESS_BOUNDS"], "1,1,1")
+        self.assertEqual(env_1["ALLOW_MULTIPLE_LIBTPU_LOAD"], "1")
+
+        env_2 = _worker_env(2, "/tmp/w2", devices_per_chip=2)
+        self.assertEqual(env_2["TPU_VISIBLE_CHIPS"], "4")
+        self.assertEqual(env_2["TPU_VISIBLE_DEVICES"], "4")
+        self.assertEqual(env_2["TPU_HOST_BOUNDS"], "1,1,1,1")
+        self.assertEqual(env_2["TPU_CHIPS_PER_HOST_BOUNDS"], "1,1,1,1")
+        self.assertEqual(env_2["TPU_PROCESS_BOUNDS"], "1,1,1,1")
+        self.assertEqual(env_2["TPU_CHIPS_PER_PROCESS_BOUNDS"], "1,1,1,1")
+
+    def test_chip_parallel_devices_per_chip_detects_v7(self):
+        for name, device_id, expected in (
+            ("v7x", "0x0076", 2),
+            ("v8i", "0x0083", 2),
+            ("v6e", "0x006f", 1),
+        ):
+            with self.subTest(name):
+                pci_dir = self._dir / f"pci-{name}"
+                dev = pci_dir / "0000:00:04.0"
+                dev.mkdir(parents=True)
+                (dev / "vendor").write_text("0x1ae0\n")
+                (dev / "device").write_text(f"{device_id}\n")
+                self.assertEqual(_devices_per_chip(str(pci_dir)), expected)
+        self.assertEqual(_devices_per_chip(str(self._dir / "missing")), 1)
 
 
 if __name__ == "__main__":

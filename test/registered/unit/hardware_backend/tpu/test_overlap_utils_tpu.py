@@ -273,6 +273,12 @@ class TestDirectHandoff(CustomTestCase):
         self.assertIsNone(fm.dsa_topk_indices_buf)
         torch.testing.assert_close(fm.output_tokens_buf[indices], payload.bonus_tokens)
 
+    def test_publish_skips_same_stream_event_on_tpu(self):
+        fm, _, indices, _, seq_lens = make_case()
+        with patch("sglang.srt.managers.overlap_utils._is_tpu", True):
+            fm.publish(indices, seq_lens)
+        self.assertIsNone(fm.publish_ready)
+
 
 if __name__ == "__main__":
     unittest.main()
