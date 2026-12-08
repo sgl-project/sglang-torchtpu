@@ -91,6 +91,25 @@ def _common_requirements(*, role: str, scheduler: Any) -> list:
     ]
 
 
+def _draft_shares_target_kv(scheduler: Any) -> bool:
+    """Whether speculative decoding, if any, keeps no KV of its own: a
+    target-verified drafter with no separate draft pool and no HiCache draft
+    pools reads the target's pages, which are all a spill or fill moves."""
+    from sglang.srt.speculative.base_spec_worker import HiCacheDraftMode
+
+    algorithm = scheduler.spec_algorithm
+    if algorithm.is_none():
+        return True
+    worker = scheduler.draft_worker
+    return (
+        algorithm.supports_target_verify_for_draft()
+        and worker is not None
+        and worker.primary_draft_kv_pool is None
+        and worker.hicache_draft_plan.mode == HiCacheDraftMode.NONE
+        and not worker.hicache_draft_plan.device_pools
+    )
+
+
 def _prefill_requirements(*, scheduler: Any) -> list:
     from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -139,9 +158,10 @@ def _prefill_requirements(*, scheduler: Any) -> list:
             "--sleep-on-idle is not supported",
         ),
         (
-            # The draft KV's host copy would not travel with the pages.
-            scheduler.spec_algorithm.is_none(),
-            "speculative decoding is not supported on the prefill",
+            _draft_shares_target_kv(scheduler),
+            "speculative decoding on the prefill needs target-verified drafting "
+            "with no separate draft KV or HiCache draft pools (draft KV would "
+            "not travel with the pages)",
         ),
         (
             not hybrid_swa or int(server_args.page_size) > 1,
