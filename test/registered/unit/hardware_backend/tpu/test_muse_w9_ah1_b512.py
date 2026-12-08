@@ -718,6 +718,34 @@ def test_an3_tp8_b512_dispatch_and_tpu7x_aot():
     assert seen_k2 == [(8, True, True), ("wo_sum", 2, 2)]
     assert seen_kn == [(8, True), ("wo_stack_sum", 2)]
 
+    # 1b. Non-Step-C _try_b1_moe_superkernel must refuse TP=8 B=512 (AN-3 falls back cleanly).
+    with mock.patch.object(m.layers[0], "_can_run_b1_moe_superkernel", return_value=True):
+        assert (
+            m.layers[0]._try_b1_moe_superkernel(
+                positions=torch.zeros((512,), dtype=torch.int32),
+                stream=torch.zeros((64, 8192)),
+                attn_input=None,
+                forward_batch=fb_dec,
+                n_tok=512,
+                tp=8,
+                b2_kind=3,
+                is_dec_step=True,
+                pa_alpha_arg=torch.zeros((1,)),
+                pa_beta_arg=torch.zeros((1,)),
+                pre_ff_gain=torch.zeros((1,)),
+                pre_exp_gain=torch.zeros((1,)),
+                cos_sin_step=None,
+                cs_kw={},
+                precomputed_qkv_gate=None,
+                precomputed_prepared_qkvg=None,
+                precomputed_gated=None,
+                next_input_layernorm=None,
+                next_layer_attn=None,
+                final_layernorm=None,
+            )
+            is None
+        )
+
     # 2. MuseSparkMoE.forward non-superkernel fallback at TP=8 B=512 avoids fused_decode_sparse ValueError.
     moe = object.__new__(ms_mod.MuseSparkMoE)
     torch.nn.Module.__init__(moe)

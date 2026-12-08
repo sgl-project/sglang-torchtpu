@@ -4906,7 +4906,7 @@ class MuseSparkDecoderLayer(nn.Module):
         pending_step_c_kv_writes: Optional[list] = None,
     ):
         """Run fused Step (c) [+RPAd], Step (b) [b1+MoE+b2], or Step (a) [b1+MoE] (``L61``)."""
-        if not self._can_run_b1_moe_superkernel(n_tok, tp=tp, is_dec_step=is_dec_step):
+        if (tp == 8 and n_tok == 512) or not self._can_run_b1_moe_superkernel(n_tok, tp=tp, is_dec_step=is_dec_step):
             return None
         from sglang_tpu.muse_megakernel.decode.b1_moe_ops import (
             get_b1_moe_b2_chip_sharded_op,
