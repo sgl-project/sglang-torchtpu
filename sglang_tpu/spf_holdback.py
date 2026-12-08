@@ -219,7 +219,7 @@ def core_held(
 ) -> list:
     """The requests core's hold-back reserves for: the loop of
     SchedulePolicy.shortest_prefill_chunk_limit, line for line."""
-    from sglang.srt.managers.schedule_policy import _ceil_div
+    from sglang.srt.managers.schedule_policy import PrefillAdder, _ceil_div
 
     remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
     chunked_waited = max(0, processed_tokens - chunked_req.arrival_processed_tokens)
@@ -229,6 +229,8 @@ def core_held(
     for req in waiting_queue:
         work = policy._shortest_prefill_work(req)
         charge = _ceil_div(work, page_size) * page_size
+        cached = len(req.origin_input_ids) + len(req.output_ids) - work
+        charge += PrefillAdder._replay_len(req, cached)
         if (
             policy._shortest_prefill_rank(req, processed_tokens) >= chunked_rank
             or reserved + charge > budget - page_size

@@ -21,12 +21,6 @@ register_tpu_ci(
     nightly=True,
     labels=["singlehost", "infra"],
 )
-register_tpu_ci(
-    est_time=240,
-    suite="nightly-tpu-4-v7",
-    nightly=True,
-    labels=["singlehost", "infra"],
-)
 
 
 import json

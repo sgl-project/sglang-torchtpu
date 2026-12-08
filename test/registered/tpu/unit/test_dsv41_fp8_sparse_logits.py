@@ -15,12 +15,6 @@ register_tpu_ci(
     nightly=True,
     labels=["singlehost", "deepseek-v4.1-flash", "accuracy", "compile"],
 )
-register_tpu_ci(
-    est_time=150,
-    suite="nightly-tpu-4-v7",
-    nightly=True,
-    labels=["singlehost", "deepseek-v4.1-flash", "accuracy", "compile"],
-)
 
 os.environ.setdefault("JAX_PLATFORMS", "tpu")
 
