@@ -3048,5 +3048,154 @@ class MuseW70K1QuestW21Test(unittest.TestCase):
                     self.assertLessEqual(imem_kb, max_imem)
         jax.clear_caches()
 
+    def test_w31_quest_partial_qgrp_q_vmem_mask(self):
+        """w31: mask q_64_8w by c_ok_ch before amax so partial q_grp tail VMEM never poisons Quest."""
+        from sglang_tpu.attention.pallas import ragged_paged_attention_v3 as rpa_v3_mod
+
+        interp_nan = pltpu.InterpretParams(detect_races=True, uninitialized_memory="nan")
+        interp_zero = pltpu.InterpretParams(detect_races=True, uninitialized_memory="zero")
+        opts_d2 = frozenset({
+            "stationary_q_m0_ring_fuse", "skip_empty_cdma", "prefix_fast",
+            "staged_qo", "gqa8", "fp8_qk", "bf16_pop", "sub8_l",
+            "mk128", "la2", "unroll_up", "bkv_full_unroll", "sb_od",
+        })
+        opts_bd4 = opts_d2 | {"tp16_sq", "w9"}
+        rng = np.random.default_rng(3131)
+
+        bkv, bq, qs, tl, pps, n_s = 2048, 2048, 16, 512, 72, 2
+        for label, sq_h, bd4, opts_c in (
+            ("bd4", 1, True, opts_bd4),
+            ("d2", 2, False, opts_d2),
+        ):
+            phys_ps = 512 // (4 if bd4 else 2)
+            kvc0 = jnp.full((pps, phys_ps, 1, 4, 128), np.nan, dtype=jnp.float8_e4m3fn)
+            ks0 = jnp.full((pps, 4, 256), np.nan, dtype=jnp.float8_e4m3fn)
+            pg_t = jnp.tile(jnp.arange(pps, dtype=jnp.int32), n_s)
+            ckv_t = jnp.arange(n_s + 1, dtype=jnp.int32) * (pps * 512)
+            dist_t = jnp.array([0, 0, 1], jnp.int32)
+
+            kv_pref_np = rng.normal(0.0, 0.2, (4096, 128 * sq_h))
+            kv_pref_np[10 * 128 : 11 * 128, :16] = 4.0
+            kvc_wkv, ks_wkv = rpa_v3_mod.write_kv_only_rpa_v3(
+                jnp.asarray(kv_pref_np, jnp.float8_e4m3fn),
+                jnp.array(kvc0, copy=True),
+                jnp.array([4096, 0], jnp.int32),
+                pg_t,
+                jnp.array([0, 4096, 4096], jnp.int32),
+                ckv_t,
+                dist_t,
+                interpret=interp_nan,
+                kv_pack_dense2=not bd4,
+                kv_pack_bd4=bd4,
+                k_summary=jnp.array(ks0, copy=True),
+                k_summary_mirror_64=(sq_h == 1),
+            )
+
+            q_part_np = rng.normal(0.0, 0.2, (640, 512 * sq_h))
+            for qh in range(8 * sq_h):
+                q_part_np[:, qh * 64 : qh * 64 + 16] = 2.0
+            q_pad_np = np.zeros((2048, 512 * sq_h), dtype=np.float32)
+            q_pad_np[:640] = q_part_np
+            kv_c1_np = rng.normal(0.0, 0.2, (2048, 128 * sq_h))
+
+            def _run_case(q_arr_np, q_len_c, interp_c):
+                orig_pc = rpa_v3_mod.pl.pallas_call
+                cap = {}
+
+                def _cap(fn, *args, **kwargs):
+                    kn = str(kwargs.get("name", ""))
+                    c = orig_pc(fn, *args, **kwargs)
+                    if "ptk_quest_n4" in kn:
+                        def _w(*ca):
+                            res = c(*ca)
+                            jax.debug.callback(
+                                lambda a: cap.setdefault("sc", np.asarray(a, np.float32)),
+                                res[0],
+                            )
+                            return res
+                        return _w
+                    return c
+
+                with patch.object(rpa_v3_mod.pl, "pallas_call", side_effect=_cap):
+                    o_out, _, _ = rpa_v3_mod.ragged_paged_attention(
+                        jnp.asarray(q_arr_np, jnp.bfloat16),
+                        jnp.asarray(kv_c1_np[:q_len_c], jnp.float8_e4m3fn),
+                        None,
+                        jnp.array(kvc_wkv, copy=True),
+                        jnp.array([4096 + q_len_c, 0], jnp.int32),
+                        pg_t,
+                        jnp.array([0, q_len_c, q_len_c], jnp.int32),
+                        ckv_t,
+                        dist_t,
+                        None,
+                        None,
+                        sm_scale=0.125,
+                        m_block_sizes=(bq, bkv, 256, 512),
+                        _prefill_opts=opts_c,
+                        _fused_out_pack=sq_h,
+                        _prepared_inputs=True,
+                        _skip_decode=True,
+                        _a3_out_layout=True,
+                        _kv_pack_dense2=not bd4,
+                        _kv_pack_bd4=bd4,
+                        _interpret=interp_c,
+                        _prefill_topk_slices=4,
+                        _prefill_topk_qstride=qs,
+                        _prefill_topk_in_kernel=True,
+                        _prefill_topk_gqa_batch=8,
+                        _prefill_topk_k_pair=16 if bd4 else 32,
+                        _prefill_topk_k1_bq=bq,
+                        _prefill_topk_sink_slices=1,
+                        _prefill_topk_tail_local=tl,
+                        _prefill_topk_kpool=4,
+                        _prefill_topk_global_k=4,
+                        _prefill_topk_quest=True,
+                        _prefill_topk_quest_intra=True,
+                        k_summary=jnp.array(ks_wkv, copy=True),
+                    )
+                jax.effects_barrier()
+                self.assertIn("sc", cap, f"{label}: ptk_quest_n4 did not run")
+                return o_out, cap["sc"]
+
+            o_part_nan, sc_part_nan = _run_case(q_part_np, 640, interp_nan)
+            jax.clear_caches()
+            o_part_zero, sc_part_zero = _run_case(q_part_np, 640, interp_zero)
+            jax.clear_caches()
+            o_full_zero, sc_full_zero = _run_case(q_pad_np, 2048, interp_zero)
+            jax.clear_caches()
+            # Partial q_grp scores must be invariant between uninitialized_memory="nan" vs "zero"
+            # and bit-identical to explicitly zero-padded 2048 on valid prefix pages.
+            self.assertEqual(
+                float(np.max(np.abs(sc_part_nan[0, :sq_h, :7] - sc_part_zero[0, :sq_h, :7]))),
+                0.0,
+            )
+            self.assertEqual(
+                float(np.max(np.abs(sc_part_nan[0, :sq_h, :7] - sc_full_zero[0, :sq_h, :7]))),
+                0.0,
+            )
+            self.assertEqual(
+                int(np.sum(
+                    np.asarray(jax.lax.bitcast_convert_type(o_part_nan[:640], jnp.uint16))
+                    != np.asarray(jax.lax.bitcast_convert_type(o_part_zero[:640], jnp.uint16))
+                )),
+                0,
+            )
+            # Full group: nan vs zero must also be 0-ULP identical.
+            o_full_nan, sc_full_nan = _run_case(q_pad_np, 2048, interp_nan)
+            jax.clear_caches()
+            self.assertEqual(
+                float(np.max(np.abs(sc_full_nan[0, :sq_h, :7] - sc_full_zero[0, :sq_h, :7]))),
+                0.0,
+            )
+            self.assertEqual(
+                int(np.sum(
+                    np.asarray(jax.lax.bitcast_convert_type(o_full_nan, jnp.uint16))
+                    != np.asarray(jax.lax.bitcast_convert_type(o_full_zero, jnp.uint16))
+                )),
+                0,
+            )
+            jax.clear_caches()
+
+
 if __name__ == "__main__":
     unittest.main()
