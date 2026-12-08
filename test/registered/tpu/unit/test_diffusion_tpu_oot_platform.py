@@ -304,7 +304,6 @@ class TestWorkerRuntimePatches(CustomTestCase):
             qwen_image21,
             rope,
             wan_animate_2,
-            wan_vae,
             worker,
         )
         from sglang_tpu.multimodal_gen.minimax_h3 import patches as minimax_h3
@@ -318,7 +317,6 @@ class TestWorkerRuntimePatches(CustomTestCase):
             patch.object(wan_animate_2, "install") as wan_animate_2_install,
             patch.object(qwen_image, "install") as qwen_image_install,
             patch.object(lingbot_video_moe, "install") as lingbot_install,
-            patch.object(wan_vae, "install") as wan_vae_install,
         ):
             worker.install_runtime_patches()
         aten_fallbacks.assert_called_once_with()
@@ -329,7 +327,6 @@ class TestWorkerRuntimePatches(CustomTestCase):
         wan_animate_2_install.assert_called_once_with()
         qwen_image_install.assert_called_once_with()
         lingbot_install.assert_called_once_with()
-        wan_vae_install.assert_called_once_with()
 
 
 if __name__ == "__main__":

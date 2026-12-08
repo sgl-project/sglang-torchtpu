@@ -12,15 +12,16 @@ Runtime patch, tracked debt:
   size, about a fifth of an 832x480x81 decode; and the relayout copies
   XLA places around every convolution are slower on the SparseCores than on
   the TensorCores.
-- How: :func:`install` always replaces the mid-block attention's forward:
-  under a spatial-parallel decode every rank attends the whole gathered frame
-  and keeps its own rows, as the decode did before sglang#46149. With a Wan
-  VAE variable set it also wraps ``AutoencoderKLWan.decode``:
+- How: ``TpuOOTPlatform.optimize_vae`` calls :func:`install` on each loaded
+  ``AutoencoderKLWan``. It replaces the mid-block attention's forward: under a
+  spatial-parallel decode every rank attends the whole gathered frame and
+  keeps its own rows, as the decode did before sglang#46149. With a Wan VAE
+  variable set it also patches that VAE:
   ``SGLANG_TPU_OPT_WAN_VAE_CONV_OUT_CHANNELS`` runs the decoder's last
-  convolution with zero-padded weights at that many output channels and keeps
-  the first three: each kept channel sums the same products.
-  ``SGLANG_TPU_OPT_WAN_VAE_XLA_OPTIONS`` compiles the decode's programs, and
-  nothing else, with extra XLA options. With
+  convolution at that many output channels, its weights and bias zero-padded
+  at each call, and keeps the first three: each kept channel sums the same
+  products. ``SGLANG_TPU_OPT_WAN_VAE_XLA_OPTIONS`` compiles the VAE's
+  ``decode`` programs, and nothing else, with extra XLA options. With
   ``xla_tpu_enable_offloading_copy_to_sparsecore=false`` the relayout copies
   run on the TensorCores instead of the SparseCores: data movement only, so
   the decode is bitwise the same, and an 832x480x81 decode takes 12.5% less
@@ -38,7 +39,6 @@ import contextlib
 import functools
 import logging
 
-import torch
 import torch.nn.functional as F
 
 from sglang_tpu.envs import envs
@@ -94,33 +94,26 @@ def _xla_scope(options: dict[str, str] | None):
 def pad_conv_out(decoder, channels: int | None) -> None:
     """Run ``decoder.conv_out`` at ``channels`` output channels (None: stock).
 
-    The weights and bias are zero-padded to ``channels`` outputs, afresh on
-    every call (once a decode, so in-place weight updates carry over), and the
-    output is cut back to the real channels. Each kept channel is the same sum
-    of the same products.
+    Each call zero-pads the weight and bias it is passed (the module's own) to
+    ``channels`` outputs and cuts the output back to the real channels, so the
+    padding follows the module's device and dtype moves and in-place weight
+    updates, whoever calls it (``decode``, ``causal_decode`` or the decoder
+    itself). Each kept channel is the same sum of the same products.
     """
     conv = getattr(decoder, "conv_out", None)
     if conv is None or channels is None or conv.out_channels >= channels:
         return
-    weight, bias = conv.weight, conv.bias
-    with torch.no_grad():
-        padded = weight.new_zeros((channels, *weight.shape[1:]))
-        padded[: weight.shape[0]] = weight
-        conv._tpu_padded_weight = padded
-        conv._tpu_padded_bias = None
-        if bias is not None:
-            conv._tpu_padded_bias = bias.new_zeros(channels)
-            conv._tpu_padded_bias[: bias.shape[0]] = bias
     if "_conv_forward" in conv.__dict__:
         return
 
     def conv_forward(input, weight, bias):
         # nn.Conv3d.forward's call (zeros padding_mode), at the padded width.
+        extra = channels - weight.shape[0]
         out = F.conv3d(
             input,
-            conv._tpu_padded_weight,
+            F.pad(weight, (0, 0) * (weight.dim() - 1) + (0, extra)),
             # A caller that adds the bias itself passes None (skip_bias).
-            conv._tpu_padded_bias if bias is not None else None,
+            None if bias is None else F.pad(bias, (0, extra)),
             conv.stride,
             conv.padding,
             conv.dilation,
@@ -165,37 +158,33 @@ def install_full_frame_attention() -> None:
     setattr(attention, _FULL_FRAME_INSTALLED, True)
 
 
-def install() -> None:
-    """Wrap ``AutoencoderKLWan.decode`` when a Wan VAE variable is set.
+def install(vae) -> None:
+    """Patch a loaded ``AutoencoderKLWan`` (``TpuOOTPlatform.optimize_vae``).
 
-    The full-frame mid-block attention is installed in every case.
+    The full-frame mid-block attention is installed for every Wan VAE; with a
+    Wan VAE variable set, ``vae``'s decoder also runs the padded conv_out and
+    its ``decode`` the XLA options. Patching the same VAE again is a no-op.
     """
     install_full_frame_attention()
+    if getattr(vae, _INSTALLED, False):
+        return
     conv_out = conv_out_channels()
     options = xla_options()
-    if conv_out is None and not options:
-        return
-    from sglang.multimodal_gen.runtime.models.vaes import wanvae
-
-    cls = wanvae.AutoencoderKLWan
-    if getattr(cls, _INSTALLED, False):
-        return
-    torch_decode = cls.decode
-
-    @functools.wraps(torch_decode)
-    def decode(self, z, on_frames=None):
-        if conv_out is not None and getattr(self, "decoder", None) is not None:
-            pad_conv_out(self.decoder, conv_out)
-        with _xla_scope(options):
-            return torch_decode(self, z, on_frames=on_frames)
-
-    cls.decode = decode
-    setattr(cls, _INSTALLED, True)
-    if conv_out is not None:
+    if conv_out is not None and getattr(vae, "decoder", None) is not None:
+        pad_conv_out(vae.decoder, conv_out)
         logger.info(
             "Wan VAE decode: conv_out runs at %d output channels (zero-padded "
             "weights; the real channels are kept).",
             conv_out,
         )
     if options:
+        torch_decode = vae.decode
+
+        @functools.wraps(torch_decode)
+        def decode(z, on_frames=None):
+            with _xla_scope(options):
+                return torch_decode(z, on_frames=on_frames)
+
+        vae.decode = decode
         logger.info("Wan VAE decode: XLA options %s for its programs.", options)
+    setattr(vae, _INSTALLED, True)

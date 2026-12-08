@@ -65,20 +65,31 @@ def _latents(frames=6):
     return torch.randn(1, 4, frames, 4, 4, generator=torch.Generator().manual_seed(4))
 
 
+@contextlib.contextmanager
+def _no_options(options):
+    yield
+
+
+def _recording_conv3d(widths):
+    """F.conv3d, appending conv_out's output width (3 or 128) to ``widths``."""
+    conv3d = torch.nn.functional.conv3d
+
+    def recording(input, weight, *args, **kwargs):
+        if weight.shape[0] in (3, 128):  # conv_out's; the others are wider
+            widths.append(weight.shape[0])
+        return conv3d(input, weight, *args, **kwargs)
+
+    return recording
+
+
 class _WanVAECase(CustomTestCase):
-    """Restores AutoencoderKLWan.decode and WanAttentionBlock.forward."""
+    """Restores WanAttentionBlock.forward (the full-frame attention)."""
 
     def setUp(self):
-        cls = wanvae.AutoencoderKLWan
-        self._decode = cls.__dict__["decode"]
         self._attention_forward = wanvae.WanAttentionBlock.__dict__["forward"]
 
     def tearDown(self):
-        cls = wanvae.AutoencoderKLWan
-        cls.decode = self._decode
         wanvae.WanAttentionBlock.forward = self._attention_forward
-        if wan_vae._INSTALLED in cls.__dict__:
-            delattr(cls, wan_vae._INSTALLED)
         if wan_vae._FULL_FRAME_INSTALLED in wanvae.WanAttentionBlock.__dict__:
             delattr(wanvae.WanAttentionBlock, wan_vae._FULL_FRAME_INSTALLED)
 
@@ -136,13 +147,15 @@ class TestFullFrameAttention(_WanVAECase):
 
 class TestInstall(_WanVAECase):
     def test_unset_leaves_the_decode_alone(self):
+        vae = _tiny_vae()
         with (
             envs.SGLANG_TPU_OPT_WAN_VAE_CONV_OUT_CHANNELS.override(None),
             envs.SGLANG_TPU_OPT_WAN_VAE_XLA_OPTIONS.override(None),
         ):
-            wan_vae.install()
-        self.assertIs(wanvae.AutoencoderKLWan.__dict__["decode"], self._decode)
-        # Only the full-frame attention, which is installed in every case.
+            wan_vae.install(vae)
+        self.assertNotIn("decode", vars(vae))
+        self.assertNotIn("_conv_forward", vars(vae.decoder.conv_out))
+        # Only the full-frame attention, which every Wan VAE gets.
         self.assertIsNot(
             wanvae.WanAttentionBlock.__dict__["forward"], self._attention_forward
         )
@@ -151,19 +164,43 @@ class TestInstall(_WanVAECase):
         )
 
     def test_decode_is_wrapped_once_and_passes_on_frames_through(self):
-        vae = _tiny_vae()
+        vae, other = _tiny_vae(), _tiny_vae()
         z = _latents()
-        with envs.SGLANG_TPU_OPT_WAN_VAE_CONV_OUT_CHANNELS.override(128):
-            wan_vae.install()
-            wan_vae.install()  # idempotent: one wrapper
-        self.assertIs(wanvae.AutoencoderKLWan.decode.__wrapped__, self._decode)
+        with (
+            envs.SGLANG_TPU_OPT_WAN_VAE_CONV_OUT_CHANNELS.override(128),
+            envs.SGLANG_TPU_OPT_WAN_VAE_XLA_OPTIONS.override("x=1"),
+        ):
+            wan_vae.install(vae)
+            patched = (vars(vae)["decode"], vars(vae.decoder.conv_out)["_conv_forward"])
+            wan_vae.install(vae)  # idempotent: one wrapper
+        self.assertEqual(
+            (vars(vae)["decode"], vars(vae.decoder.conv_out)["_conv_forward"]), patched
+        )
+        self.assertIs(vae.decode.__wrapped__.__func__, wanvae.AutoencoderKLWan.decode)
+        # Only the VAE it was given.
+        self.assertNotIn("decode", vars(other))
+        self.assertNotIn("_conv_forward", vars(other.decoder.conv_out))
         frames = []
-        with torch.no_grad():
+        with (
+            patch.object(wan_vae, "_custom_compiler_options", _no_options),
+            torch.no_grad(),
+        ):
             out = vae.decode(z, on_frames=frames.append)
         # Each decoder call's final frames, once and in order: frame 0, then
         # two for each later latent frame (one temporal 2x upsample).
         self.assertEqual([f.shape[2] for f in frames], [1, 2, 2, 2, 2, 2])
         self.assertTrue(torch.equal(torch.cat(frames, dim=2), out))
+
+    def test_platform_installs_on_wan_vaes_only(self):
+        from sglang_tpu.multimodal_gen.platform import TpuOOTPlatform
+
+        vae, other = _tiny_vae(), torch.nn.Linear(2, 2)
+        with envs.SGLANG_TPU_OPT_WAN_VAE_CONV_OUT_CHANNELS.override(128):
+            for module in (vae, other):
+                self.assertIs(TpuOOTPlatform.optimize_vae(module), module)
+        self.assertTrue(vars(vae)[wan_vae._INSTALLED])
+        self.assertIn("_conv_forward", vars(vae.decoder.conv_out))
+        self.assertNotIn(wan_vae._INSTALLED, vars(other))
 
 
 class TestPaddedConvOut(_WanVAECase):
@@ -178,9 +215,9 @@ class TestPaddedConvOut(_WanVAECase):
         ):
             wan_vae.conv_out_channels()
 
-    def _install(self, channels=128):
+    def _install(self, vae, channels=128):
         with envs.SGLANG_TPU_OPT_WAN_VAE_CONV_OUT_CHANNELS.override(channels):
-            wan_vae.install()
+            wan_vae.install(vae)
 
     def test_padded_conv_out_honors_a_skipped_bias(self):
         vae = _tiny_vae()
@@ -203,30 +240,67 @@ class TestPaddedConvOut(_WanVAECase):
         z = _latents()
         with torch.no_grad():
             expected = vae.decode(z)
-        widths = []
+        self._install(vae)
+        conv = vae.decoder.conv_out
+        padded = []
         conv3d = torch.nn.functional.conv3d
 
-        def recording_conv3d(input, weight, *args, **kwargs):
+        def recording_conv3d(input, weight, bias=None, *args, **kwargs):
             if weight.shape[0] in (3, 128):  # conv_out's; the others are wider
-                widths.append(weight.shape[0])
-            return conv3d(input, weight, *args, **kwargs)
+                padded.append((weight, bias))
+            return conv3d(input, weight, bias, *args, **kwargs)
 
-        self._install()
-        conv_out = vae.decoder.conv_out
         with (
             patch.object(wan_vae.F, "conv3d", recording_conv3d),
             torch.no_grad(),
         ):
             actual = vae.decode(z)
-        # Every latent frame's call ran conv_out at 128 output channels.
-        self.assertEqual(widths, [128] * z.shape[2])
+        # Every latent frame's call ran conv_out at 128 output channels: its
+        # own weights and bias, then zeros.
+        self.assertEqual(len(padded), z.shape[2])
+        for weight, bias in padded:
+            self.assertEqual(weight.shape[0], 128)
+            self.assertTrue(torch.equal(weight[:3], conv.weight))
+            self.assertTrue(torch.equal(bias[:3], conv.bias))
+            self.assertEqual(int(weight[3:].count_nonzero()), 0)
+            self.assertEqual(int(bias[3:].count_nonzero()), 0)
         # The same products and sums, possibly in another order: CPU oneDNN
         # reorders this 8-channel input (the A14B conv_out, 96 channels, is
         # bitwise on CPU).
         torch.testing.assert_close(actual, expected, rtol=0, atol=1e-5)
-        self.assertEqual(conv_out._tpu_padded_weight.shape[0], 128)
-        self.assertEqual(int(conv_out._tpu_padded_weight[3:].count_nonzero()), 0)
-        self.assertEqual(int(conv_out._tpu_padded_bias[3:].count_nonzero()), 0)
+
+    def test_causal_decode_runs_padded(self):
+        # The decoder called without decode(): causal_decode's chunks, the
+        # feature cache carried between them.
+        vae, reference = _tiny_vae(), _tiny_vae()
+        self._install(vae)
+        z = _latents(frames=4)
+        widths = []
+        with torch.no_grad():
+            expected = [reference.causal_decode(c) for c in z.split(2, dim=2)]
+            with patch.object(wan_vae.F, "conv3d", _recording_conv3d(widths)):
+                actual = [vae.causal_decode(c) for c in z.split(2, dim=2)]
+        self.assertEqual(widths, [128] * z.shape[2])
+        for got, want in zip(actual, expected):
+            torch.testing.assert_close(got, want, rtol=0, atol=1e-5)
+
+    def test_padded_conv_out_follows_a_dtype_move(self):
+        # Decoded once, then moved: the padded weights are the module's own.
+        vae, reference = _tiny_vae(), _tiny_vae().double()
+        self._install(vae)
+        z = _latents(frames=2)
+        with torch.no_grad():
+            vae.decode(z)
+            vae.double()
+            for decode in ("decode", "causal_decode"):
+                with self.subTest(decode=decode):
+                    # Both return float32 frames.
+                    torch.testing.assert_close(
+                        getattr(vae, decode)(z.double()),
+                        getattr(reference, decode)(z.double()),
+                        rtol=0,
+                        atol=1e-6,
+                    )
 
     def test_unsharded_decode_of_a_spatial_parallel_decoder_runs_it_padded(self):
         # Inside disable_spatial_parallel_decode() (a latent with fewer rows
@@ -240,17 +314,10 @@ class TestPaddedConvOut(_WanVAECase):
         )
         z = _latents(frames=2)
         widths = []
-        conv3d = torch.nn.functional.conv3d
-
-        def recording_conv3d(input, weight, *args, **kwargs):
-            if weight.shape[0] in (3, 128):  # conv_out's; the others are wider
-                widths.append(weight.shape[0])
-            return conv3d(input, weight, *args, **kwargs)
-
         with parallel_conv.disable_spatial_parallel_decode(), torch.no_grad():
             expected = vae.decode(z)
-            self._install()
-            with patch.object(wan_vae.F, "conv3d", recording_conv3d):
+            self._install(vae)
+            with patch.object(wan_vae.F, "conv3d", _recording_conv3d(widths)):
                 actual = vae.decode(z)
         self.assertEqual(widths, [128] * z.shape[2])
         torch.testing.assert_close(actual, expected, rtol=0, atol=1e-5)
@@ -260,27 +327,26 @@ class TestPaddedConvOut(_WanVAECase):
         # under inference mode, which leaves the version counter alone): the
         # weights, and the bias alone.
         z = _latents(frames=3)
-        self._install()
         for name, update in (
             ("weight", lambda conv: conv.weight.data.copy_(conv.weight * 2)),
             ("bias", lambda conv: conv.bias.data.copy_(conv.bias + 1)),
         ):
             vae, reference = _tiny_vae(), _tiny_vae()
+            self._install(vae)
             with self.subTest(update=name), torch.no_grad():
                 vae.decode(z)
                 with torch.inference_mode():
                     update(vae.decoder.conv_out)
                 actual = vae.decode(z)
                 update(reference.decoder.conv_out)
-                # The decode wrapper is installed on the class: drop the
-                # override so the reference runs the stock 3-channel convolution.
-                expected = vae.decode.__wrapped__(reference, z)
                 # A stale padded copy would decode with the old weights.
-                torch.testing.assert_close(actual, expected, rtol=0, atol=1e-5)
+                torch.testing.assert_close(
+                    actual, reference.decode(z), rtol=0, atol=1e-5
+                )
 
     def test_narrower_target_leaves_conv_out_alone(self):
         vae = _tiny_vae()
-        self._install(channels=3)
+        self._install(vae, channels=3)
         with torch.no_grad():
             vae.decode(_latents(frames=2))
         self.assertNotIn("_conv_forward", vae.decoder.conv_out.__dict__)
@@ -321,7 +387,7 @@ class TestXlaOptions(_WanVAECase):
             return decoder_forward(x)
 
         with envs.SGLANG_TPU_OPT_WAN_VAE_XLA_OPTIONS.override("x=1"):
-            wan_vae.install()
+            wan_vae.install(vae)
         with (
             patch.object(wan_vae, "_custom_compiler_options", recording),
             patch.object(vae.decoder, "forward", forward),

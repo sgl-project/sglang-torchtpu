@@ -215,6 +215,13 @@ class TpuOOTPlatform(TpuPlatform):
 
             minimax_h3_decode.install(vae)
             minimax_h3_vae_opt.install(vae)
+        # The Wan VAE's full-frame mid-block attention and opt-in decode options
+        # (wan_vae.py), as the CUDA platform's maybe_optimize_wan_vae selects it.
+        wan = sys.modules.get("sglang.multimodal_gen.runtime.models.vaes.wanvae")
+        if wan is not None and isinstance(vae, wan.AutoencoderKLWan):
+            from sglang_tpu.multimodal_gen import wan_vae
+
+            wan_vae.install(vae)
         return vae
 
     @classmethod
