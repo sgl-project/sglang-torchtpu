@@ -151,6 +151,8 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             if self._sampled_drafts:
                 self._warmup_draft_sampling()
         self._warmup_extend_draft_inputs()
+        if self._block_draft_worker.seeds_draft_state:
+            self._warmup_draft_state()
         # The base snapshot ran before these block-draft warmups.
         snapshot_recompilation_baseline()
 
@@ -186,6 +188,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             draft_lattice,
             temperatures,
             top_ks,
+            state.req_pool_indices,
             target_candidates=bucket.target_candidates,
         )
         return DraftResult(
@@ -203,6 +206,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         draft_lattice: DraftLattice | None,
         temperatures: torch.Tensor,
         top_ks: torch.Tensor,
+        req_pool_indices: torch.Tensor,
         *,
         target_candidates: bool,
     ) -> SampledDrafts:
@@ -222,6 +226,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 bonus_tokens=bonus_tokens,
                 draft_lattice=draft_lattice,
                 sampler=sampling,
+                req_pool_indices=req_pool_indices,
             )
 
     def _sync_greedy_drafts(self, draft_tokens: torch.Tensor) -> torch.Tensor:
@@ -259,6 +264,14 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 cache_loc_2d=rows.cache_locs,
                 commit_lens=accept.accept_lens,
             )
+            if self._block_draft_worker.seeds_draft_state:
+                # Padded rows (last_steps -1) seed req pool row 0, which no request owns.
+                self._block_draft_worker.seed_draft_state(
+                    target_hidden=target_hidden,
+                    last_rows=accept.last_steps,
+                    stride=self.num_verify_rows,
+                    req_pool_indices=state.req_pool_indices,
+                )
         # As core DSparkWorkerV2: a verify forward commits nothing to the target's
         # per-request Engram history.
         ngram = self.target_worker.model_runner.ngram_embedding_manager
@@ -433,6 +446,8 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                     positions=positions,
                     cache_loc=cache_loc,
                 )
+                if self._block_draft_worker.seeds_draft_state and batch.reqs:
+                    self._seed_after_extend(batch, target_hidden)
         logits_output.hidden_states = None
         if not batch.reqs:
             return self._idle_extend_result(result)
@@ -446,6 +461,23 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         next_draft_input.kv_fence_tail = kv_fence_tail
         result.next_draft_input = next_draft_input
         return result
+
+    def _seed_after_extend(
+        self, batch: ScheduleBatch, target_hidden: torch.Tensor
+    ) -> None:
+        """Seed each request from its last prompt row, padded to the largest batch bucket."""
+        num_rows = self._bucket_sizes()[-1]
+        last_rows = torch.tensor(batch.extend_lens, dtype=torch.int64).cumsum(0) - 1
+        self._block_draft_worker.seed_draft_state(
+            target_hidden=target_hidden,
+            last_rows=padded_h2d(last_rows, num_rows, self.device),
+            stride=0,
+            req_pool_indices=padded_h2d(
+                batch.req_pool_indices_cpu[: len(batch.reqs)].to(torch.int64),
+                num_rows,
+                self.device,
+            ),
+        )
 
     def verify_top_k_width(self) -> int | None:
         # Negotiates on every TP rank here, at init, never inside a compiled verify.
@@ -630,6 +662,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                         draft_lattice,
                         temperatures,
                         top_ks,
+                        torch.zeros_like(bonus_tokens),
                         target_candidates=target_candidates,
                     )
                     torch.cat(
@@ -644,6 +677,36 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                         self._warmup_candidates_accept(
                             padded_bs, sampled.draft_tokens, sampled.draft_candidates
                         )
+
+    def _warmup_draft_state(self) -> None:
+        """Draft state seeds after extend (each token bucket) and commit (each batch bucket)."""
+        compile_policy = self.target_worker.model_runner.compile_policy
+        assert isinstance(compile_policy, DecoderTpuCompilePolicy)
+        assert compile_policy.t_bucketer is not None
+        batch_buckets = self._bucket_sizes()
+        cases = [
+            (tokens, batch_buckets[-1], 0)
+            for tokens in compile_policy.t_bucketer.buckets
+        ]
+        cases += [
+            (bs * self.num_verify_rows, bs, self.num_verify_rows)
+            for bs in batch_buckets
+        ]
+        width = self._draft_runner.compile_policy.dflash_target_hidden_size
+        with torch.no_grad(), self._block_draft_worker.draft_context():
+            for hidden_rows, num_rows, stride in cases:
+                rows = padded_h2d(
+                    torch.zeros((1,), dtype=torch.int64), num_rows, self.device
+                )
+                self._block_draft_worker.seed_draft_state(
+                    target_hidden=torch.zeros(
+                        (hidden_rows, width),
+                        dtype=self.target_worker.model_runner.dtype,
+                    ).to(self.device),
+                    last_rows=rows,
+                    stride=stride,
+                    req_pool_indices=rows,
+                )
 
     def _warmup_extend_draft_inputs(self) -> None:
         """extend's draft positions / cache_loc uploads at every token bucket."""
