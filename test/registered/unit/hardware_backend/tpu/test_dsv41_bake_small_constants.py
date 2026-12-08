@@ -805,6 +805,11 @@ class TestBakeAliasesAndPruning(CustomTestCase):
             "stages.0.self_attn.attn_sink: rebound", aliases["shared_draft_rebind"]
         )
 
+    @unittest.skipIf(
+        os.environ.get("SGLANG_PLATFORM", "").startswith("tpu"),
+        "on a TPU host the child's last-resort compile reaches the real TorchTPU "
+        "build_mlir, which rejects the CPU test tensors (needs owner follow-up)",
+    )
     def test_pruning_last_resort_drops_baked_placeholders(self):
         aliases = self.result["aliases"]
         self.assertIsNone(aliases["fallback_ok"])
