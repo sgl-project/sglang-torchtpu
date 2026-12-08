@@ -14,14 +14,15 @@ import textwrap
 import unittest
 from unittest import mock
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 
-register_cpu_ci(est_time=60, suite="base-a-test-cpu")
+register_tpu_ci(est_time=60, suite="stage-a-test-tpu-unit", chips=1)
 
 _CHECK = textwrap.dedent(
     """
     import os, re, sys
     os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
+    os.environ["JAX_PLATFORMS"] = "cpu"  # the 8 fake devices are host CPU devices
     import importlib.util
     import jax, jax.numpy as jnp, numpy as np
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
@@ -36,6 +37,8 @@ _CHECK = textwrap.dedent(
     mesh = Mesh(np.array(jax.devices()[:W]), ("model",))
     off = jax.jit(ms.make_markov(mesh, W, V, G))
     on = jax.jit(ms.make_markov(mesh, W, V, G, fewer=True))
+    # SGLANG_TPU_DSV41_MARKOV_DROP_UNUSED_W1_SLICE: no w1 slice operand.
+    on6 = jax.jit(ms.make_markov(mesh, W, V, G, fewer=True, drop=True))
     shard = lambda a, s: jax.device_put(a, NamedSharding(mesh, s))
     rng = np.random.default_rng(1)
     cases = [(1, ""), (2, ""), (3, "across"), (2, "within"), (2, "outside"), (2, "negzero"),
@@ -69,6 +72,9 @@ _CHECK = textwrap.dedent(
         want = np.asarray(off(*args))
         got = np.asarray(on(*args, shard(w1, P())))
         np.testing.assert_array_equal(got, want, err_msg=case)
+        args6 = args[:4] + args[5:] + (shard(w1, P()),)
+        got6 = np.asarray(on6(*args6))
+        np.testing.assert_array_equal(got6, want, err_msg=case + " drop")
         assert got.dtype == want.dtype == np.int32
         if case in ("across", "within"):
             assert int(got[0, 0]) == min(a, b), (case, got[0])
@@ -83,6 +89,9 @@ _CHECK = textwrap.dedent(
     ar_on, a2a_on = counts(on, *args, shard(w1, P()))
     assert ar_off >= G and ar_on == 0, (ar_off, ar_on)
     assert a2a_off == 2 + 2 * G and a2a_on == 2 + G, (a2a_off, a2a_on)
+    assert counts(on6, *args6) == (ar_on, a2a_on)
+    assert len(on6.lower(*args6).args_info[0]) == 6
+    assert len(on.lower(*args, shard(w1, P())).args_info[0]) == 7
     print("MARKOV_FEWER_OK", ar_off, a2a_off, ar_on, a2a_on)
     """
 )
@@ -148,25 +157,62 @@ class MarkovFewerCollectivesTest(unittest.TestCase):
         head.register_buffer(ms._RANK, torch.tensor([0], dtype=torch.int32))
         normed = torch.zeros(gamma, width)
         prev = torch.zeros(1, dtype=torch.int32)
-        for flag in (False, True):
-            calls = []
+        w1, w2, full = (
+            getattr(head, ms._W1),
+            getattr(head, ms._W2),
+            head.markov_w1.weight,
+        )
+        # (fewer, drop) -> (op key's drop, the operands after the head weight)
+        cases = {
+            (False, False): (False, [w1, w2]),
+            (False, True): (False, [w1, w2]),  # drop needs fewer
+            (True, False): (False, [w1, w2, full]),  # today's 7-operand op
+            (True, True): (True, [w2, full]),  # no slice
+        }
+        for (fewer, drop), (key_drop, tail) in cases.items():
+            with self.subTest(fewer=fewer, drop=drop):
+                calls = []
 
-            def build(*key):
-                calls.append(key)
-                return lambda *a: (calls.append(a), torch.zeros(1, gamma))[1]
+                def build(*key):
+                    calls.append(key)
+                    return lambda *a: (calls.append(a), torch.zeros(1, gamma))[1]
 
-            setattr(head, ms._FEWER, flag)
-            with (
-                mock.patch.object(ms, "_build_op", side_effect=build),
-                mock.patch("torch.distributed.get_world_size", return_value=world),
-            ):
-                out = ms.sharded_drafts(model, normed, prev)
-            self.assertEqual(out.dtype, torch.int64)
-            key, op_args = calls
-            self.assertEqual(key, (world, vocab, width, latent, gamma, flag))
-            self.assertEqual(len(op_args), 7 if flag else 6)
-            if flag:
-                self.assertIs(op_args[-1], head.markov_w1.weight)
+                setattr(head, ms._FEWER, fewer)
+                setattr(head, ms._DROP, drop)
+                with (
+                    mock.patch.object(ms, "_build_op", side_effect=build),
+                    mock.patch("torch.distributed.get_world_size", return_value=world),
+                ):
+                    out = ms.sharded_drafts(model, normed, prev)
+                self.assertEqual(out.dtype, torch.int64)
+                key, op_args = calls
+                self.assertEqual(
+                    key, (world, vocab, width, latent, gamma, fewer, key_drop)
+                )
+                self.assertIs(op_args[3], model.lm_head.weight)
+                self.assertEqual(len(op_args), 4 + len(tail))
+                for got, want in zip(op_args[4:], tail, strict=True):
+                    self.assertIs(got, want)
+
+    def test_drop_flag_needs_fewer_and_logs_once(self):
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.models.deepseek_v41 import markov_shard as ms
+
+        flag = tpu_envs.SGLANG_TPU_DSV41_MARKOV_DROP_UNUSED_W1_SLICE
+        ms._LOGGED.clear()
+        for on, fewer, used, why in (
+            (False, True, False, "flag_off"),
+            (True, False, False, "no_fewer"),
+            (True, True, True, "fewer_collectives"),
+        ):
+            with self.subTest(on=on, fewer=fewer), flag.override(on):
+                with self.assertLogs(ms.logger, "INFO") as logs:
+                    self.assertEqual(ms._drop_w1_slice(fewer), used)
+                    ms._drop_w1_slice(fewer)
+                    ms.logger.info("end")
+                lines = [l for l in logs.output if "markov_drop_w1_slice" in l]
+                self.assertEqual(len(lines), 1)
+                self.assertIn(f"used={used} why={why}", lines[0])
 
 
 if __name__ == "__main__":

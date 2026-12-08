@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import threading
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -17,6 +19,47 @@ from sglang.srt.runtime_context import (
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
 from sglang.srt.speculative.spec_utils import allocate_and_assign_decode_cache
 from sglang_tpu.dflash_utils_tpu import gather_dflash_candidate_window
+from sglang_tpu.envs import envs as tpu_envs
+
+logger = logging.getLogger(__name__)
+_log_lock = threading.Lock()
+_logged: set = set()
+
+
+def _lean_prepare() -> bool:
+    """SGLANG_TPU_DSV41_LEAN_PREPARE_DECODE, logged once per outcome."""
+    used = tpu_envs.SGLANG_TPU_DSV41_LEAN_PREPARE_DECODE.get()
+    if used not in _logged:
+        with _log_lock:
+            if used not in _logged:
+                _logged.add(used)
+                logger.info(
+                    "[dsv41] site=lean_prepare_decode used=%s why=%s",
+                    used,
+                    "python_ints_and_row_slices" if used else "env_off",
+                )
+    return used
+
+
+def _candidate_window_rows(req_to_token, rows, starts, width):
+    """gather_dflash_candidate_window from Python ints: one row slice per request,
+    stacked into a fresh [bs, width] int64 tensor (never a view of the pool).
+    None when any slice would leave the table (the gather then raises as before)."""
+    # Empty, mismatched, negative-width or off-host inputs take the original gather.
+    if (
+        not rows
+        or len(rows) != len(starts)
+        or width < 0
+        or req_to_token.device.type != "cpu"
+    ):
+        return None
+    num_rows, num_cols = req_to_token.shape
+    for row, start in zip(rows, starts):
+        if not (0 <= row < num_rows and 0 <= start and start + width <= num_cols):
+            return None
+    return torch.stack(
+        [req_to_token[row, start : start + width] for row, start in zip(rows, starts)]
+    ).to(torch.int64)
 
 
 @dataclass
@@ -74,6 +117,7 @@ class HostPaddedDraftInput(SpecInput):
             page_size=batch.token_to_kv_pool_allocator.page_size,
         )
         nxt_kv_lens_cpu = torch.tensor(nxt_kv_lens, dtype=torch.int32)
+        lean = _lean_prepare()
         # Reservations are page-aligned, so most steps need no new slot; then
         # the lookup, allocation and table write would all be empty.
         if num_needed_tokens > 0:
@@ -92,22 +136,33 @@ class HostPaddedDraftInput(SpecInput):
             req.kv.kv_allocated_len = max(req.kv.kv_allocated_len, nxt)
             req.decode_batch_idx += 1
 
-        committed_lens_cpu = torch.tensor(
-            [req.kv.kv_committed_len for req in batch.reqs], dtype=torch.int64
-        )
+        committed = [req.kv.kv_committed_len for req in batch.reqs]
+        committed_lens_cpu = torch.tensor(committed, dtype=torch.int64)
         batch.seq_lens_cpu = committed_lens_cpu
-        batch.seq_lens_sum = int(committed_lens_cpu.sum())
         self.nxt_kv_lens_cpu = nxt_kv_lens_cpu
-        self.nxt_kv_lens_sum = int(nxt_kv_lens_cpu.sum())
+        if lean:
+            # The same sums from the Python ints the tensors were built from.
+            batch.seq_lens_sum = sum(committed)
+            self.nxt_kv_lens_sum = sum(nxt_kv_lens)
+        else:
+            batch.seq_lens_sum = int(committed_lens_cpu.sum())
+            self.nxt_kv_lens_sum = int(nxt_kv_lens_cpu.sum())
         self._plan_verify_window(
             batch,
             bs=bs,
             block_size=verify_window_rows,
             committed_lens_cpu=committed_lens_cpu,
+            committed=committed if lean else None,
         )
 
     def _plan_verify_window(
-        self, batch: ScheduleBatch, *, bs: int, block_size: int, committed_lens_cpu
+        self,
+        batch: ScheduleBatch,
+        *,
+        bs: int,
+        block_size: int,
+        committed_lens_cpu,
+        committed: list[int] | None = None,
     ) -> None:
         # Kept on host: TpuSpecVerifyInput.from_batch uploads it at the forward's
         # bucket, which DP attention only fixes after this point.
@@ -116,21 +171,33 @@ class HostPaddedDraftInput(SpecInput):
             self.tpu_host_seq_lens_is_committed = False
             return
         # The 2 * block_size reservation above maps the whole window.
-        assert all(
-            int(committed_lens_cpu[i]) + 2 * block_size <= req.kv.kv_allocated_len
-            for i, req in enumerate(batch.reqs)
-        ), "TpuSpecWorker verify window needs two windows of reserved KV"
+        if committed is not None:
+            assert all(
+                length + 2 * block_size <= req.kv.kv_allocated_len
+                for length, req in zip(committed, batch.reqs)
+            ), "TpuSpecWorker verify window needs two windows of reserved KV"
+        else:
+            assert all(
+                int(committed_lens_cpu[i]) + 2 * block_size <= req.kv.kv_allocated_len
+                for i, req in enumerate(batch.reqs)
+            ), "TpuSpecWorker verify window needs two windows of reserved KV"
         req_pool_indices_cpu = batch.req_pool_indices_cpu[:bs].to(torch.int64)
-        self.tpu_verify_cache_candidates = (
-            gather_dflash_candidate_window(
+        candidates = None
+        if self.needs_verify_cache_locs and committed is not None:
+            candidates = _candidate_window_rows(
+                batch.req_to_token_pool.req_to_token,
+                req_pool_indices_cpu.tolist(),
+                committed,
+                2 * block_size,
+            )
+        if candidates is None and self.needs_verify_cache_locs:
+            candidates = gather_dflash_candidate_window(
                 batch.req_to_token_pool.req_to_token,
                 req_pool_indices_cpu,
                 committed_lens_cpu,
                 block_size,
             ).to(torch.int64)
-            if self.needs_verify_cache_locs
-            else None
-        )
+        self.tpu_verify_cache_candidates = candidates
         self.tpu_committed_lens = committed_lens_cpu
         self.tpu_req_pool_indices = req_pool_indices_cpu
         self.tpu_verify_window_rows = block_size

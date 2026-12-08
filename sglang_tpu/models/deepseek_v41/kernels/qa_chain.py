@@ -226,11 +226,11 @@ def qa_chain_epilogue(
     *,
     q_rank: int,
     eps: float,
+    overlap: bool = False,
 ):
-    """The chain as a ``PostPreEpilogue`` of the mHC boundary kernel: its weight
-    DMAs start at the boundary's entry and the chain reads the boundary's VMEM
-    value. The boundary then also returns (q_lora, kv); kv is RoPE'd only when
-    ``cos_sin`` rows are given."""
+    """The chain as the mHC boundary's ``PostPreEpilogue`` on its VMEM value; it
+    returns (q_lora, kv), kv RoPE'd when ``cos_sin`` rows are given. ``overlap``
+    waits all weight chunks, then runs the dots (SGLANG_TPU_DSV41_MHC_QA_OVERLAP)."""
     from sglang_tpu.models.deepseek_v41.kernels.mhc.shifted_post_pre_rms import (
         PostPreEpilogue,
     )
@@ -263,6 +263,22 @@ def qa_chain_epilogue(
             eps=eps,
         )
 
+    def run_wait_all(value_ref, in_refs, out_refs, scratch):
+        # The per-chunk ops of _chain in the same order; no DMA wait sits
+        # between two chunk dots, so the scheduler can interleave them.
+        w_hbm, ws_ref, qn_ref, kvn_ref, *rows = in_refs
+        cs_ref = rows[0] if rows else None
+        w_vmem, y_vmem, sems = scratch
+        copies = _weight_copies(w_hbm, w_vmem, sems)
+        assert len(copies) <= DMA_DEPTH, "start issues every chunk"
+        x_q, x_scale = _quantize(value_ref, w_vmem.dtype)
+        for copy in copies:
+            copy.wait()
+        for c in range(len(copies)):
+            cols = pl.ds(c * CHUNK_N, CHUNK_N)
+            y_vmem[:, cols] = _project(x_q, x_scale, w_vmem[:, cols], ws_ref[:, cols])
+        _finish(y_vmem, qn_ref, kvn_ref, cs_ref, *out_refs, q_rank=q_rank, eps=eps)
+
     return PostPreEpilogue(
         inputs=(
             pltpu.with_memory_space_constraint(weight, pltpu.HBM),
@@ -284,7 +300,8 @@ def qa_chain_epilogue(
             pltpu.SemaphoreType.DMA((n // CHUNK_N,)),
         ),
         start=start,
-        run=run,
+        run=run_wait_all if overlap else run,
+        overlap=overlap,
     )
 
 

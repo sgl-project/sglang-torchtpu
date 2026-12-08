@@ -15,7 +15,7 @@ os.environ.setdefault("JAX_PLATFORMS", "cpu")
 import numpy as np
 import torch
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.dsv4 import dsv4_memory_pool
 from sglang_tpu.dsv4.dsv4_memory_pool import (
@@ -28,7 +28,7 @@ from sglang_tpu.models.deepseek_v41.attention_backend import (
     rope_reference,
 )
 
-register_cpu_ci(est_time=60, suite="base-a-test-cpu")
+register_tpu_ci(est_time=60, suite="stage-a-test-tpu-unit", chips=1)
 
 _HAS_JAX = importlib.util.find_spec("jax") is not None
 

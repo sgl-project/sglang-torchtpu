@@ -42,6 +42,9 @@ K512_ONLY_OPTIONS = (
     "wide_pair_kernel",
     "decode_combine",
     "large_schedule_min_rows",
+    "decode_trims",
+    "decode_skip_rows",
+    "shared_absmax_reuse",
 )
 
 
@@ -85,7 +88,10 @@ PUSH_OPTIONS = (
     "wide_pair_kernel",
     "decode_combine",
     "large_schedule_min_rows",
+    "decode_trims",
+    "decode_skip_rows",
     "fuse_metadata",
+    "shared_absmax_reuse",
 )
 # K32Z builds on the exchange-table path also take the per-bucket schedule in
 # layer.K32Z_PUSH_RECIPES; it is chosen by the layer, not passed in.

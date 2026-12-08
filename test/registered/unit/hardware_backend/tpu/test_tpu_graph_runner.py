@@ -4,9 +4,9 @@ Mocks torch.compile and the tpu dynamo backend registration so the
 tests run on any machine without TPU hardware.
 """
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_tpu_ci(est_time=10, suite="stage-a-test-tpu-unit", chips=1)
 
 import inspect
 import unittest

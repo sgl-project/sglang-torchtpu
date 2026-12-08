@@ -21,6 +21,9 @@ from sglang_tpu.hooks.all_gather_via_all_reduce import (
 from sglang_tpu.hooks.attn_residual import register_attn_residual_ops
 from sglang_tpu.hooks.attn_tp import device_supports_input_scattered
 from sglang_tpu.hooks.attn_work_cap import hook_specs as attn_work_cap_hooks
+from sglang_tpu.hooks.compiled_op_fast_call import (
+    hook_specs as compiled_op_fast_call_hooks,
+)
 from sglang_tpu.hooks.config_probe_cache import hook_specs as config_probe_cache_hooks
 from sglang_tpu.hooks.cpu_pinning import bind_rank_cpu_set, pin_scheduler_main_thread
 from sglang_tpu.hooks.dflash_mla import (
@@ -93,6 +96,8 @@ from sglang_tpu.hooks.mhc import (
     wire_hc_ffn_post_pre,
 )
 from sglang_tpu.hooks.moe_fused_ep import hook_specs as moe_fused_ep_hooks
+from sglang_tpu.hooks.mlp_sync_cache import hook_specs as mlp_sync_cache_hooks
+from sglang_tpu.hooks.mlp_sync_pyints import hook_specs as mlp_sync_pyints_hooks
 from sglang_tpu.hooks.moe_topk import (
     biased_grouped_topk,
     biased_topk,
@@ -107,11 +112,21 @@ from sglang_tpu.hooks.pipeline_parallel import (
     skip_spec_op_precompile_without_draft,
 )
 from sglang_tpu.hooks.pp_buffered_kv_budget import reserve_pp_buffered_handoff
+from sglang_tpu.hooks.prefill_refusal_counter import (
+    hook_specs as prefill_refusal_counter_hooks,
+)
+from sglang_tpu.hooks.prefill_refusal_counter import (
+    inner_hook_specs as prefill_refusal_counter_inner_hooks,
+)
+from sglang_tpu.hooks.pysample import hook_specs as pysample_hooks
 from sglang_tpu.hooks.replay_chunk_fit import hook_specs as replay_chunk_fit_hooks
 from sglang_tpu.hooks.row_select import concat_rows as concat_merged_rows
 from sglang_tpu.hooks.row_select import select_rows as select_kept_rows
 from sglang_tpu.hooks.scheduler import initialize_dense_moe_config
 from sglang_tpu.hooks.server_prompt_ids import hook_specs as server_prompt_ids_hooks
+from sglang_tpu.hooks.skip_dead_dp_uploads import (
+    hook_specs as skip_dead_dp_uploads_hooks,
+)
 from sglang_tpu.hooks.spec_tp_sync import broadcast_undeferred, sampler_sync_undeferred
 from sglang_tpu.hooks.spec_worker import select_experimental_spec_worker
 from sglang_tpu.hooks.swa_miss_metrics import hook_specs as swa_miss_metrics_hooks
@@ -511,7 +526,11 @@ HOOKS.extend(dp_prompt_backlog_hooks())
 HOOKS.extend(server_prompt_ids_hooks())
 # Prefill attention-work cap while any DP rank decodes, and shortest-prefill-first
 # (pass-through unless SGLANG_DP_ATTN_WORK_CAP > 0 / SGLANG_PREFILL_SPF=1).
+# Before attn_work_cap: core's SPF hold-back limit, before the cap clips it.
+HOOKS.extend(prefill_refusal_counter_inner_hooks())
 HOOKS.extend(attn_work_cap_hooks())
+# After attn_work_cap: the refusal counter wraps it, so it sees the cap's refusals.
+HOOKS.extend(prefill_refusal_counter_hooks())
 # Shared-memory DP MLP-sync exchange (pass-through unless SGLANG_TPU_DP_SYNC_SHM).
 HOOKS.extend(dp_sync_shm_hooks())
 # Scheduler ingress: control-broadcast handshake via shm + one-poll idle drain check
@@ -520,6 +539,14 @@ HOOKS.extend(ingress_shm_hooks())
 # Fused EP verify: route only the live rows (pass-through unless
 # SGLANG_TPU_DSV41_FUSED_EP_LIVE_ROWS).
 HOOKS.extend(fused_ep_live_rows_hooks())
+# Spec verify MLP-sync prep without redundant uploads (only with
+# SGLANG_TPU_NATIVE_MLP_SYNC_CACHE).
+HOOKS.extend(mlp_sync_cache_hooks())
+# DSV4.1 spec forwards: skip the same-value DP-count uploads of prepare_mlp_sync_batch
+# (only with SGLANG_TPU_DSV41_SKIP_DEAD_DP_UPLOADS).
+HOOKS.extend(skip_dead_dp_uploads_hooks())
+# compiled_op serving-call fast path (only with SGLANG_TPU_DSV41_COMPILED_OP_FAST_CALL).
+HOOKS.extend(compiled_op_fast_call_hooks())
 # hybrid_arch.mambaish_config cached per model config (only with SGLANG_TPU_MAMBAISH_CONFIG_CACHE).
 HOOKS.extend(config_probe_cache_hooks())
 if envs.SGLANG_TPU_ENABLE_TRUE_ON_POLICY.get():
@@ -530,9 +557,15 @@ if envs.SGLANG_TPU_ENABLE_TRUE_ON_POLICY.get():
 
 # After dsv4_hooks: the V4.1 pool hooks must be the outer wrapper.
 HOOKS.extend(dsv41_hooks())
+# MLP-sync rows on Python ints (only with SGLANG_TPU_DSV41_MLP_SYNC_PYINTS). After
+# dsv41_hooks: it wraps decoder_replay_sync's AFTER hook on all_gather and sets
+# that hook's field itself.
+HOOKS.extend(mlp_sync_pyints_hooks())
 # DSV4.1 Rust TreeCore on the host (pass-through unless
 # SGLANG_TPU_DSV41_RUST_TREE_CORE).
 HOOKS.extend(rust_tree_core_hooks())
+# Run_batch stack sampler (opt-in diagnostic, SGLANG_TPU_DSV41_PYSAMPLE_HZ).
+HOOKS.extend(pysample_hooks())
 
 HOOKS.extend(moe_fused_ep_hooks())
 

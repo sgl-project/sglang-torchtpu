@@ -4,6 +4,7 @@ Unsupported sampling features retain the full-vocabulary PyTorch path."""
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import logging
 from dataclasses import replace
@@ -26,7 +27,7 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang_tpu.envs import envs
 from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
-from sglang_tpu.fused_eager import fused_eager_ops, submit
+from sglang_tpu.fused_eager import fused_eager_ops, submit, submit_pending
 from sglang_tpu.top_k import PallasDistributedTopKConfig
 
 logger = logging.getLogger(__name__)
@@ -373,6 +374,44 @@ def sample_exponential_race(probs: torch.Tensor, *, _warmup_async=False):
     return _compiled_sample_exponential_race(probs)
 
 
+# SGLANG_TPU_DSV41_LAUNCH_PREP_CUT: set by the V4.1 compile policy in the
+# deployment it validated (set_extend_sample_cut, per target policy); off, no cuts.
+_extend_sample_cut = False
+
+
+def set_extend_sample_cut(enabled: bool) -> None:
+    """Set by each target V4.1 policy at init, on or off (not an enable-only latch:
+    a later policy with the flag off must turn it off)."""
+    global _extend_sample_cut
+    _extend_sample_cut = bool(enabled)
+
+
+def extend_sample_cut_enabled() -> bool:
+    return _extend_sample_cut
+
+
+def warmup_sample_cut(sampler, sampling_info, logits_output):
+    """A sampling warmup's twin of serving's admission (the spec worker's sample
+    hook): its sample cuts the softmax when serving's would."""
+    if (
+        extend_sample_cut_enabled()
+        and isinstance(sampler, TpuSampler)
+        and sampler.admits_cut(sampling_info, logits_output)
+    ):
+        return sampler.cutting()
+    return contextlib.nullcontext()
+
+
+def cut_host_padded_probs(probs: torch.Tensor) -> None:
+    """Launch the temperature softmax that produced ``probs`` (the batch-bucket
+    rows of the forward's logits) as one program, keyed by the bucket. Under a
+    deferring eager mode it otherwise joins whatever else is pending at the draw
+    (the folded-row gather, the positions), a program per arrangement and live
+    request count that warmup never builds. The spec worker's extend sampling
+    warmup runs this same sampler, so it builds the program at every bucket."""
+    submit_pending((probs,))
+
+
 def warmup_sample_draw_rows(
     *, device: torch.device, row_buckets, vocab_size: int
 ) -> None:
@@ -538,6 +577,10 @@ class TpuSampler(Sampler):
     def __init__(self):
         super().__init__()
         self._device_params = _DeviceParamCache()
+        # SGLANG_TPU_DSV41_LAUNCH_PREP_CUT: set around one admitted sample
+        # (cutting(): the spec worker's sample hook in serving, warmup_cut() in its
+        # extend sampling warmup): it launches its softmax as its own program.
+        self.cut_this_sample = False
 
     def forward(
         self,
@@ -623,6 +666,49 @@ class TpuSampler(Sampler):
         self._sync_token_ids_across_tp(batch_next_token_ids, sampling_info)
         return batch_next_token_ids
 
+    @staticmethod
+    def admits_cut(sampling_info, logits_output) -> bool:
+        """Whether a sample's softmax may launch as its own program
+        (cut_host_padded_probs): only the sample warmup builds that program for, an
+        all-stochastic, temperature-only HOST_PADDED sample over the full
+        batch-bucket logits, its params already on the device (no greedy row,
+        top-k / top-p / min-p filter, penalty, logit bias, custom processor, seed,
+        grammar, sampling-mask or support-logprob capture)."""
+        logits = logits_output.next_token_logits
+        return (
+            sampling_info is not None
+            and is_host_padded(sampling_info)
+            and not sampling_info.sampling_params_on_cpu
+            and sampling_info.sampling_mask_batch_indices is None
+            and sampling_info.sampling_support_logprobs_capture_indices is None
+            and not sampling_info.grammars
+            and sampling_info.sampling_seed is None
+            and not sampling_info.is_any_greedy
+            and not sampling_info.need_top_k_sampling
+            and not sampling_info.need_top_p_sampling
+            and not sampling_info.need_min_p_sampling
+            and not sampling_info.has_custom_logit_processor
+            and sampling_info.logit_bias is None
+            and sampling_info.acc_additive_penalties is None
+            and sampling_info.acc_scaling_penalties is None
+            and not (
+                sampling_info.penalizer_orchestrator
+                and sampling_info.penalizer_orchestrator.is_required
+            )
+            and not logits_output.has_next_token_global_top_k
+            and isinstance(logits, torch.Tensor)
+            and logits.shape[0] == sampling_info.temperatures.shape[0]
+        )
+
+    @contextlib.contextmanager
+    def cutting(self):
+        """The samples inside cut their softmax (the caller checked admits_cut)."""
+        self.cut_this_sample = True
+        try:
+            yield
+        finally:
+            self.cut_this_sample = False
+
     def _sync_token_ids_across_tp(
         self, batch_next_token_ids: torch.Tensor, sampling_info: SamplingBatchInfo
     ):
@@ -660,6 +746,8 @@ class TpuSampler(Sampler):
         the sampled token, even though distributed TopK is disabled for them.
         """
 
+        if is_host_padded(sampling_info) and self.cut_this_sample:
+            cut_host_padded_probs(probs)
         capture_rows = sampling_info.sampling_mask_batch_indices
 
         if simple_sampling_case:

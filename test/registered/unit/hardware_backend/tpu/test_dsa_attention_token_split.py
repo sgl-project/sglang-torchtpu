@@ -7,11 +7,10 @@ rank ends with its heads' outputs for every token. The kernels on hardware:
 test/registered/tpu/unit/test_{oneshot_all_to_all,mla_sparse_prefill_window}.py.
 """
 
-from sglang.test.ci.ci_register import register_cpu_ci, register_tpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 
 # The q-block gate test needs JAX: it skips on the CPU runner and runs in the
 # TPU unit suite.
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 register_tpu_ci(est_time=20, suite="stage-a-test-tpu-unit", chips=1)
 
 import importlib.util

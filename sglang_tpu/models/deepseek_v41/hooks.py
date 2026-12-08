@@ -404,8 +404,23 @@ prepare_tpu_dsv41_fused_ep
   Upstream PR or issue: not filed.
   Remove when: the loader offers a platform step after quant-method weight
        processing.
+prepare_tpu_dsv41_engram_columns
+  (registered only with SGLANG_TPU_DSV41_ENGRAM_COLUMN_PARALLEL=1, see
+  engram_columns_hook_specs)
+  Why: in a decode step every attention-DP rank streams the whole FP8 Engram
+       wkv weight for a few rows; the chip's two cores can split its columns.
+       The per-channel FP8 weight exists only after the quant methods' weight
+       processing (same timing problem as the fused EP layout).
+  How: AFTER DefaultModelLoader.postprocess_weights copies this rank's column
+       slice of each Engram wkv into buffers and re-classes the layer as
+       ColumnSplitWkv, whose forward runs the chip-pair op for at most 32 rows
+       per rank. Bodies in sglang_tpu.models.deepseek_v41.engram_columns.
+  Upstream PR or issue: not filed.
+  Remove when: core grows a column-parallel seam for replicated linears.
 prepare_tpu_dsv41_fused_oproj, MQALayer._project_wo_a / _project_wo_b
-  (registered only with SGLANG_TPU_DSV41_FUSED_OPROJ=1, see fused_oproj_hook_specs)
+  (registered only with SGLANG_TPU_DSV41_FUSED_OPROJ=1, see fused_oproj_hook_specs;
+  SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ=1 alone registers only the prepare hook, which
+  then prepares the DSpark draft's stages for dspark_attention_forward)
   Why: the attention output projection runs wo_a (BF16 einsum) and wo_b (FP8
        linear) as two programs with the wo_a result round-tripping HBM. The
        fused kernel does both in one Pallas call and needs
@@ -438,6 +453,20 @@ cache_fn_parts, post_fusion
   Upstream PR or issue: not filed.
   Remove when: the mHC post fusion dispatches through a backend registry that
        sglang_tpu fills from init_backend().
+
+mark_weights_loaded, refuse_direct_load, refuse_weight_reset
+  (registered only with SGLANG_TPU_DSV41_BAKE_SMALL_CONSTANTS=1, see
+  bake_small_constants_hook_specs)
+  Why: baked graphs hold small model tensors' trace-time values, so baking must
+       wait for the real weights, and the writes that skip the
+       _derived_weight_cache_error check must be refused.
+  How: AFTER ModelRunner.load_model marks the model loaded; BEFORE
+       weight_updater._model_load_weights_direct and
+       WeightChecker._reset_tensors raise for a model with baked tensors.
+       Bodies in sglang_tpu.models.deepseek_v41.bake_small_constants.
+  Upstream PR or issue: not filed (DSV4.1 TPU launch-arity work, L2).
+  Remove when: ModelRunner exposes a weights-loaded state and both writers
+       check _unsupported_derived_weight_cache_error.
 """
 
 from __future__ import annotations
@@ -612,6 +641,20 @@ class _SlotsOnDevice:
         return self._table[key].to(torch.int64).to(self._device)
 
 
+def _host_pads_rows(batch) -> bool:
+    """SGLANG_TPU_DSV41_HOST_PAD_PREP with the prompt on the host: the folded
+    predecessor rows stay there too, as the unfolded rows do (the host-rows
+    hasher), and the device history pads them on the host to the bucket
+    (engram_device_history._extend_rows) instead of on the device per request
+    count."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return (
+        tpu_envs.SGLANG_TPU_DSV41_HOST_PAD_PREP.get()
+        and batch.input_ids.device.type == "cpu"
+    )
+
+
 def fold_tpu_dsv41_encoder_replay(original, *, batch, runner, rows):
     """AROUND encoder_swa_replay._fold_batch: fold on the scheduled tensors'
     devices and keep out_cache_loc's dtype."""
@@ -649,7 +692,7 @@ def fold_tpu_dsv41_encoder_replay(original, *, batch, runner, rows):
     folded = original(batch=scheduled, runner=view, rows=rows)
     folded.batch.out_cache_loc = folded.batch.out_cache_loc.to(loc.dtype)
     folded.batch.req_pool_indices = batch.req_pool_indices
-    if folded.batch.engram_history is not None:
+    if folded.batch.engram_history is not None and not _host_pads_rows(batch):
         folded.batch.engram_history = folded.batch.engram_history.to(
             runner.device, non_blocking=True
         )
@@ -1317,22 +1360,107 @@ def tpu_dsv41_fused_oproj_wo_b(original, attn, o, defer_all_reduce: bool = False
 
 
 def fused_oproj_hook_specs():
-    """The fused output projection, only when SGLANG_TPU_DSV41_FUSED_OPROJ=1.
-    Otherwise nothing is registered and the default path is untouched."""
+    """The fused output projection, only when SGLANG_TPU_DSV41_FUSED_OPROJ=1 (target)
+    or SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ=1 (DSpark draft, prepared at load and
+    routed by dspark_attention_forward). Otherwise nothing is registered."""
     from sglang.srt.plugins.hook_registry import HookType
     from sglang_tpu.envs import envs as tpu_envs
 
-    if not tpu_envs.SGLANG_TPU_DSV41_FUSED_OPROJ.get():
+    target = tpu_envs.SGLANG_TPU_DSV41_FUSED_OPROJ.get()
+    if not target and not tpu_envs.SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ.get():
         return []
+    prepare = (
+        "sglang.srt.model_loader.loader.DefaultModelLoader.postprocess_weights",
+        prepare_tpu_dsv41_fused_oproj,
+        HookType.AFTER,
+    )
+    if not target:
+        return [prepare]
     mqa = "sglang.srt.models.deepseek_v4.MQALayer"
+    return [
+        prepare,
+        (f"{mqa}._project_wo_a", tpu_dsv41_fused_oproj_wo_a, HookType.AROUND),
+        (f"{mqa}._project_wo_b", tpu_dsv41_fused_oproj_wo_b, HookType.AROUND),
+    ]
+
+
+def prepare_tpu_dsv41_engram_columns(result, model, target_device):
+    """AFTER DefaultModelLoader.postprocess_weights: give the eligible Engram
+    wkv projections their per-chip column slices."""
+    if target_device.type == "tpu":
+        from sglang_tpu.models.deepseek_v41.engram_columns import prepare_model
+
+        prepare_model(model)
+    return result
+
+
+def prepare_tpu_dsv41_qb_rope_pair(result, model, target_device):
+    """AFTER DefaultModelLoader.postprocess_weights: the qb_rope chip-pair op and
+    the target layers' pair ids."""
+    if target_device.type == "tpu":
+        from sglang_tpu.models.deepseek_v41.qb_rope_pair import prepare_model
+
+        prepare_model(model)
+    return result
+
+
+def qb_rope_pair_hook_specs():
+    """The qb_rope chip-pair split, only with SGLANG_TPU_DSV41_QB_ROPE_CHIP_SPLIT=1."""
+    from sglang.srt.plugins.hook_registry import HookType
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_CHIP_SPLIT.get():
+        return []
     return [
         (
             "sglang.srt.model_loader.loader.DefaultModelLoader.postprocess_weights",
-            prepare_tpu_dsv41_fused_oproj,
+            prepare_tpu_dsv41_qb_rope_pair,
             HookType.AFTER,
         ),
-        (f"{mqa}._project_wo_a", tpu_dsv41_fused_oproj_wo_a, HookType.AROUND),
-        (f"{mqa}._project_wo_b", tpu_dsv41_fused_oproj_wo_b, HookType.AROUND),
+    ]
+
+
+def prepare_tpu_dsv41_qb_rope_head(result, model, target_device):
+    """AFTER DefaultModelLoader.postprocess_weights, after the qb_rope pair
+    prepare: the target layers' wq_b resident-head copies."""
+    if target_device.type == "tpu":
+        from sglang_tpu.models.deepseek_v41.qb_rope_head import prepare_model
+
+        prepare_model(model)
+    return result
+
+
+def qb_rope_head_hook_specs():
+    """The qb_rope resident head, only with SGLANG_TPU_DSV41_QB_ROPE_RESIDENT_HEAD=1;
+    listed after ``qb_rope_pair_hook_specs`` (it reads the pair ids)."""
+    from sglang.srt.plugins.hook_registry import HookType
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_RESIDENT_HEAD.get():
+        return []
+    return [
+        (
+            "sglang.srt.model_loader.loader.DefaultModelLoader.postprocess_weights",
+            prepare_tpu_dsv41_qb_rope_head,
+            HookType.AFTER,
+        ),
+    ]
+
+
+def engram_columns_hook_specs():
+    """The chip-pair Engram wkv split, only with
+    SGLANG_TPU_DSV41_ENGRAM_COLUMN_PARALLEL=1."""
+    from sglang.srt.plugins.hook_registry import HookType
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_COLUMN_PARALLEL.get():
+        return []
+    return [
+        (
+            "sglang.srt.model_loader.loader.DefaultModelLoader.postprocess_weights",
+            prepare_tpu_dsv41_engram_columns,
+            HookType.AFTER,
+        ),
     ]
 
 
@@ -1387,6 +1515,14 @@ def fused_mhc_hook_specs():
             HookType.AROUND,
         ),
     ]
+
+
+def bake_small_constants_hook_specs():
+    """SGLANG_TPU_DSV41_BAKE_SMALL_CONSTANTS: the weights-loaded mark and the
+    refusals of the writes that bypass the online-update check."""
+    from sglang_tpu.models.deepseek_v41 import bake_small_constants
+
+    return bake_small_constants.hook_specs()
 
 
 def engram_hbm_hook_specs():
@@ -1627,7 +1763,11 @@ def hook_specs():
         *decoder_replay_sync.hook_specs(),
         *engram_flush_hook_specs(),
         *fused_oproj_hook_specs(),
+        *engram_columns_hook_specs(),
+        *qb_rope_pair_hook_specs(),
+        *qb_rope_head_hook_specs(),
         *dspark_markov_shard_hook_specs(),
         *fused_mhc_hook_specs(),
         *engram_hbm_hook_specs(),
+        *bake_small_constants_hook_specs(),
     ] + fused_ep_hook_specs()

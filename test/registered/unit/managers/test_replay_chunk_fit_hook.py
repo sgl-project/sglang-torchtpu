@@ -8,11 +8,11 @@ from test_prefill_adder import TestPrefillAdder
 
 from sglang.srt.plugins.hook_registry import HookRegistry, _propagate_patch
 from sglang.srt.runtime_context import get_context
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu.hooks import HOOKS
 from sglang_tpu.hooks.replay_chunk_fit import hook_specs
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_tpu_ci(est_time=3, suite="stage-a-test-tpu-unit", chips=1)
 
 
 def _apply(stack: ExitStack, hooks) -> None:

@@ -1565,6 +1565,9 @@ class Envs:
     # cached-prefix shapes. Validated at 98% GSM8K accuracy.
     SGLANG_TRITON_FP8_PREFILL_ATTN = EnvBool(True)
     SGLANG_ENABLE_TORCH_COMPILE = EnvBool(False)
+    # compiled_op: cache the canonical row-major strides per shape instead of
+    # rebuilding them for every tensor leaf of every call. Same pass/clone rule.
+    SGLANG_OPT_COMPILED_OP_STRIDE_CACHE = EnvBool(False)
     SGLANG_TORCH_DYNAMIC_SHAPE = EnvBool(False)
     # torch.compile backend for CPU graphs (defaults to "inductor"; "eager" or "aot_eager" for debugging)
     SGLANG_CPU_GRAPH_COMPILE_BACKEND = EnvStr("inductor")

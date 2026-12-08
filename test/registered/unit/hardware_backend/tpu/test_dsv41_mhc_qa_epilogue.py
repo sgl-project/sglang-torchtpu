@@ -11,12 +11,12 @@ from unittest import mock
 
 import torch
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.models.deepseek_v41 import qa_chain_op
 from sglang_tpu.models.deepseek_v41.ops import mhc as shifted
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_tpu_ci(est_time=15, suite="stage-a-test-tpu-unit", chips=1)
 
 
 def _seam(rows=6, owner_name="attn_hc", packed=True):

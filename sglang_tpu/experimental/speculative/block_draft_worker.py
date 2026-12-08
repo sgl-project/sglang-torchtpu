@@ -34,6 +34,7 @@ from sglang_tpu.experimental.speculative.dflash.draft_kv_ring import (
     DraftKvRingFloors,
 )
 from sglang_tpu.experimental.speculative.draft_worker import TpuDraftWorker
+from sglang_tpu.experimental.speculative.packed_result import pack_result_device
 from sglang_tpu.experimental.speculative.spec_ops import sample_tokens
 from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool
 
@@ -89,9 +90,12 @@ class TpuBlockDraftWorker(TpuDraftWorker):
     Attributes:
       block_width: Rows per request in the draft block forward [r, m, ..., m].
       mask_token_id: Token filling the block after the root token.
+      pack_result_d2h: Commit packs the result (SGLANG_TPU_DSV41_PACKED_RESULT_D2H);
+        set by the spec worker before the draft precompiles.
     """
 
     block_width: int
+    pack_result_d2h: bool = False
     mask_token_id: int
     # Set by alloc_memory_pool when the draft KV lives in a per-request ring.
     kv_ring: DraftKvRing | None = None
@@ -236,6 +240,8 @@ class TpuBlockDraftWorker(TpuDraftWorker):
         return None
 
     def precompile_draft(self) -> None:
+        # The policy exists only once init_cuda_graphs built it.
+        self._compile_policy().pack_result_d2h = self.pack_result_d2h
         self._compile_policy().precompile_draft(
             self.model_runner.attn_backend,
             kv_writer=self._write_draft_kv_eager,
@@ -250,18 +256,23 @@ class TpuBlockDraftWorker(TpuDraftWorker):
         cache_loc: torch.Tensor,
         cache_loc_2d: torch.Tensor | None = None,
         commit_lens: torch.Tensor | None = None,
+        pack_tokens: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Project target hidden into the draft context KV (extend: all rows; commit: accepted).
 
-        Returns the writer's kv_fence_tail.
+        Returns the writer's kv_fence_tail: with pack_tokens (commit's accept
+        tokens), the packed result (packed_result.pack_result_device).
         """
         # Pads to the warmed bucket, then runs the compiled _write_draft_kv_eager.
+        # pack_tokens is forwarded only when given: other calls keep their structure.
+        extra = {} if pack_tokens is None else {"pack_tokens": pack_tokens}
         tail = self._compile_policy().append_target_hidden_to_draft_kv_by_loc_tpu(
             target_hidden=target_hidden,
             cache_loc=cache_loc,
             positions=positions,
             cache_loc_2d=cache_loc_2d,
             commit_lens=commit_lens,
+            **extra,
         )
         assert tail is not None
         return tail
@@ -274,6 +285,30 @@ class TpuBlockDraftWorker(TpuDraftWorker):
         positions: torch.Tensor,
         cache_loc_2d: torch.Tensor | None = None,
         commit_lens: torch.Tensor | None = None,
+        pack_tokens: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        tail = self._write_draft_kv_tail(
+            target_hidden=target_hidden,
+            cache_loc=cache_loc,
+            positions=positions,
+            cache_loc_2d=cache_loc_2d,
+            commit_lens=commit_lens,
+        )
+        if pack_tokens is None:
+            return tail
+        # In this compiled program, after the KV write the tail reads: the packed
+        # result is the step's kv_fence_tail and its one D2H (packed_result.py).
+        assert commit_lens is not None
+        return pack_result_device(pack_tokens, commit_lens, tail)
+
+    def _write_draft_kv_tail(
+        self,
+        *,
+        target_hidden: torch.Tensor,
+        cache_loc: torch.Tensor,
+        positions: torch.Tensor,
+        cache_loc_2d: torch.Tensor | None,
+        commit_lens: torch.Tensor | None,
     ) -> torch.Tensor:
         kv_pool = self.model_runner.token_to_kv_pool
         if isinstance(kv_pool, DeepSeekV4TokenToKVPool):

@@ -20,7 +20,7 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import spec_prepare_for_decode
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase, enter_scope
 from sglang_tpu.envs import envs
 from sglang_tpu.experimental import register_host_batch_padder, uses_host_batch
@@ -43,7 +43,7 @@ from sglang_tpu.hooks.experimental_spec import (
 )
 from sglang_tpu.hooks.host_padding import hook_specs as host_padding_hooks
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_tpu_ci(est_time=10, suite="stage-a-test-tpu-unit", chips=1)
 
 
 class _LogprobBlockSpecWorker(TpuBlockSpecWorker):
@@ -1250,7 +1250,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
         worker = object.__new__(TpuBlockSpecWorker)
         worker._block_draft_worker = SimpleNamespace(kv_ring=None)
         greedy = torch.ones((4, 2), dtype=torch.int64)
-        worker._forward_draft_block = lambda **kwargs: (None, greedy, None)
+        worker._forward_draft_block = lambda **kwargs: (None, greedy, None, None)
         worker._sync_greedy_drafts = lambda tokens: tokens
         worker._sample_draft_block = lambda *args, **kwargs: SimpleNamespace(
             draft_tokens="sampled",

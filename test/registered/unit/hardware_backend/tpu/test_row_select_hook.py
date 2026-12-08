@@ -1,9 +1,9 @@
 """CPU contract for the row-selection hooks: the rows of plain indexing and of
 concatenation, gathered from rows padded to the request limit."""
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_tpu_ci(est_time=5, suite="stage-a-test-tpu-unit", chips=1)
 
 import contextlib
 import gc

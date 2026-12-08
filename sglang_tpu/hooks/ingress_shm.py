@@ -4,7 +4,7 @@
 Why: every scheduler pass, under DP attention, the control requests are broadcast from global
      rank 0 over the full tp_group with a plain gloo broadcast_pyobj
      (request_receiver._broadcast_reqs_across_ranks), nearly always an empty list. A CPU
-     microbench (8 ranks, dsv41-tp-continue/CTRL-BCAST-BENCH.md) measured ~580 us p50 per empty
+     microbench (8 ranks) measured ~580 us p50 per empty
      gloo broadcast vs ~6 us through the shared-memory size exchange. The core shm exchange
      (_broadcast_via_exchange) exists only in the non-DP-attention branch. Separately, TP0 drains
      its two zmq sockets with non-blocking recv loops that each end in a raised ZMQError.

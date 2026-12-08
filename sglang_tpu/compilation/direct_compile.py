@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import functools
 import inspect
+import itertools
 import logging
+import operator
 import pickle
 import time
 import types
@@ -37,7 +39,9 @@ from sglang_tpu.attention_flywheel import FlywheelForwardMetadata
 from sglang_tpu.attention_pallas_rpa_base import (
     PallasForwardMetadata,
 )
+from sglang_tpu.compilation import baked_constants
 from sglang_tpu.compilation.graph_identity import digest, graph_name
+from sglang_tpu.compilation.kv_handback import KVHandback
 from sglang_tpu.compilation.lowered_graph import (
     NO_CALLBACKS,
     LoweredGraph,
@@ -197,6 +201,7 @@ def direct_compile(
     ignored_argnames: tuple[str, ...] = (),
     prune_unused_inputs: bool = False,
     uses_rng: bool = False,
+    bake_constants: baked_constants.BakeConstants | None = None,
 ) -> CompiledFunction:
     """Compile and dispatch ``fn`` directly, without torch.compile's
     Dynamo or AOTAutograd.
@@ -272,6 +277,11 @@ def direct_compile(
     ``uses_rng`` lifts the default TPU generator state into an input/output pair.
     Tracing leaves the serving generator unchanged; execution advances it.
 
+    ``bake_constants`` (``baked_constants.BakeConstants``) builds the model
+    tensors it selects into each graph as compile-time constants, copied from
+    their values at trace time, so executables stop binding them. It requires
+    ``prune_unused_inputs``.
+
     `kv_pool` exposes every KV-cache Tensor through `get_state`; all of
     them are assumed to be mutated during inference and are copied back
     after execution. Explicit function inputs must be immutable.
@@ -312,8 +322,61 @@ def direct_compile(
         ignored_argnames=ignored_argnames,
         prune_unused_inputs=prune_unused_inputs,
         uses_rng=uses_rng,
+        bake_constants=bake_constants,
     )
     return functools.update_wrapper(compiled, fn)
+
+
+_CACHE_GENERATIONS = itertools.count(1)
+
+
+class _ArtifactCache(dict):
+    """CompiledFunction.cache: a dict that counts its mutations (``generation``),
+    so a call fast path holding artifacts (compiled_op's,
+    sglang_tpu/compilation/compiled_op_fast_call.py) sees any store, replacement
+    or removal. Lookups are plain dict lookups. Each mutation sets the count
+    before and after it, so a reader that snapshots the count mid-mutation is
+    invalidated by the second one. The values come from one process-wide
+    itertools.count (next() is atomic under the GIL): never reused, so concurrent
+    mutators cannot move a cache's count back to a value a reader saw. Unbound
+    ``dict`` methods called on it (``dict.update(cache, ...)``) bypass the count:
+    do not mutate it that way."""
+
+    generation = 0
+
+    def _mutate(self, method, *args, **kwargs):
+        self.generation = next(_CACHE_GENERATIONS)
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self.generation = next(_CACHE_GENERATIONS)
+
+    def __init__(self, *args, **kwargs):
+        self._mutate(dict.__init__, *args, **kwargs)
+
+    def __setitem__(self, key, value):
+        self._mutate(dict.__setitem__, key, value)
+
+    def __delitem__(self, key):
+        self._mutate(dict.__delitem__, key)
+
+    def __ior__(self, other):
+        return self._mutate(dict.__ior__, other)
+
+    def pop(self, *args):
+        return self._mutate(dict.pop, *args)
+
+    def popitem(self):
+        return self._mutate(dict.popitem)
+
+    def clear(self):
+        self._mutate(dict.clear)
+
+    def update(self, *args, **kwargs):
+        self._mutate(dict.update, *args, **kwargs)
+
+    def setdefault(self, key, default=None):
+        return self._mutate(dict.setdefault, key, default)
 
 
 def _input_spec(tensor: torch.Tensor) -> tuple:
@@ -347,10 +410,11 @@ class CompiledFunction:
         ignored_argnames: tuple[str, ...] = (),
         prune_unused_inputs: bool = False,
         uses_rng: bool = False,
+        bake_constants: baked_constants.BakeConstants | None = None,
     ) -> None:
         self.fn = fn
         self.specialization_key = specialization_key
-        self.cache: dict[Hashable, _CompiledArtifact] = {}
+        self.cache: dict[Hashable, _CompiledArtifact] = _ArtifactCache()
         self._signature = inspect.signature(fn)
         self._model = model
         self._model_extra_tensor_attrs = tuple(model_extra_tensor_attrs)
@@ -375,6 +439,13 @@ class CompiledFunction:
         self._ignored_argnames = ignored_argnames
         self._prune_unused_inputs = prune_unused_inputs
         self._uses_rng = uses_rng
+        if bake_constants is not None and (model is None or not prune_unused_inputs):
+            raise ValueError("bake_constants requires model and prune_unused_inputs")
+        self._bake_constants = bake_constants
+        self._logged_bake = False
+        # release_model_inputs ran and refresh_model_inputs has not: the model
+        # tensors may be freed or placeholders, so nothing may be baked.
+        self._model_inputs_released = False
         if spmd_safe and name is None:
             raise ValueError("spmd_safe=True requires passing name= to direct_compile")
         self._name = name
@@ -443,6 +514,8 @@ class CompiledFunction:
         their shape, dtype, device and device layout, so the caller can free and
         rebuild the parameters; refresh_model_inputs re-attaches them. "keep"
         inputs (the lifted rank) stay attached."""
+        self._refuse_if_baked("release_model_inputs")
+        self._model_inputs_released = True
         for artifact in self.cache.values():
             if (
                 artifact is None
@@ -474,6 +547,8 @@ class CompiledFunction:
         inputs that changed."""
         if self._model is None:
             return 0
+        self._refuse_if_baked("refresh_model_inputs")
+        self._model_inputs_released = False
         changed = 0
         for artifact in self.cache.values():
             if artifact is None or not artifact.model_input_sources:
@@ -510,6 +585,22 @@ class CompiledFunction:
                     full[index] = tensor
                     flat[index] = tensor
         return changed
+
+    def _refuse_if_baked(self, operation: str) -> None:
+        """Baked executables hold their tensors' trace-time values: rebinding or
+        freeing the tensors would leave them serving stale constants."""
+        baked = sum(
+            len(artifact.baked_inputs)
+            for artifact in self.cache.values()
+            if artifact is not None
+        )
+        if baked:
+            raise RuntimeError(
+                f"{operation}: {self._label_name} has executables holding {baked} "
+                f"baked model tensors as constants ({self._bake_constants.flag}), "
+                "which would keep serving the old values. Restart without "
+                f"{self._bake_constants.flag} to rebind model inputs."
+            )
 
     def _get_artifact(
         self,
@@ -608,6 +699,10 @@ class CompiledFunction:
         # Where each model input comes from, aligned with model_inputs, so a
         # compiled artifact can re-resolve them (refresh_model_inputs).
         model_input_sources: list[tuple] = []
+        # Every registered name, aliases included (registered_model_inputs
+        # keeps only each tensor's first): bake_constants selects and checks
+        # a tensor under all of them.
+        registered_aliases: list[tuple[str, int]] = []
         if self._model is not None:
             all_names_and_tensors = [
                 *self._model.named_parameters(remove_duplicate=False),
@@ -618,7 +713,9 @@ class CompiledFunction:
             for name, tensor in all_names_and_tensors:
                 tensor_id = id(tensor)
                 if tensor_id in tensor_indices:
+                    registered_aliases.append((name, tensor_indices[tensor_id]))
                     continue
+                registered_aliases.append((name, len(model_inputs)))
                 tensor_index = len(model_inputs)
                 tensor_indices[tensor_id] = tensor_index
                 model_inputs.append(tensor)
@@ -657,6 +754,17 @@ class CompiledFunction:
             rank_input_index = len(model_inputs)
             model_inputs.append(self._rank_input)
             model_input_sources.append(("keep",))
+
+        baked = (
+            self._select_baked(
+                registered_aliases,
+                extra_model_inputs,
+                model_inputs,
+            )
+            if self._bake_constants is not None
+            else ()
+        )
+        baked_indices = frozenset(item.index for item in baked)
 
         kv_pool_inputs = self._kv_pool.get_state() if self._kv_pool is not None else []
 
@@ -700,6 +808,7 @@ class CompiledFunction:
             flat_inputs=flat_inputs,
             rank_input_index=rank_input_index,
             model_input_sources=model_input_sources,
+            baked=baked,
         )
         tensor_inputs_traced_shapes = tuple(tuple(t.shape) for t in tensor_leaves)
 
@@ -725,6 +834,13 @@ class CompiledFunction:
                     tensor_paths=[
                         tree_util.keystr(path) for path in tensor_inputs_key_paths
                     ],
+                    # This rank's baked values: a shared executable holds its
+                    # owner's, so every rank must hold the same ones.
+                    **(
+                        {"baked": baked_constants.constants_digest(baked)}
+                        if baked
+                        else {}
+                    ),
                 )
             )
         if shared:
@@ -743,6 +859,7 @@ class CompiledFunction:
                     # bind() narrows these lists to the owner's live inputs; until
                     # then release/refresh update them in place.
                     unbound_inputs=(model_inputs, flat_inputs),
+                    baked_inputs=baked,
                 )
 
                 def bind(owner_interface: ExecutableInterface) -> None:
@@ -755,9 +872,17 @@ class CompiledFunction:
                         prune_unused_inputs=self._prune_unused_inputs,
                     )
                     if mismatch is not None:
+                        hint = (
+                            f" (the binding digest covers the {len(baked)} model "
+                            f"tensors {self._bake_constants.flag} bakes: this rank's "
+                            "values may differ from the owner's)"
+                            if baked
+                            else ""
+                        )
                         raise ValueError(
                             f"Shared TPU {mismatch}: graph={graph}, "
                             f"owner={submission.owner}, rank={spmd_compiler.rank}"
+                            f"{hint}"
                         )
                     artifact.model_inputs = tuple(
                         model_inputs[index] for index in owner_interface.model_indices
@@ -797,6 +922,13 @@ class CompiledFunction:
         # Step 2: We've figured out all of our args. Now, we can create
         # placeholders for them. These will all be inputs to the MLIR graph.
         graph_inputs = [tpu_torch_compile.placeholder_like(t) for t in flat_inputs]
+        # Baked model tensors trace as constants built from their host copies
+        # (outside the trace); their placeholders go unused and are pruned.
+        model_trace_values = list(graph_inputs[:model_input_count])
+        for item in baked:
+            model_trace_values[item.index] = tpu_torch_compile.make_constant_tensor(
+                item.host
+            )
         trace_inputs = list(graph_inputs)
         trace_leaves = [leaf for _, leaf in path_leaves]
 
@@ -868,9 +1000,16 @@ class CompiledFunction:
                 stack.enter_context(trace_rank(graph_inputs[rank_input_index]))
             if self._model is not None:
                 parameters_and_buffers = {
-                    name: graph_inputs[input_index]
+                    name: model_trace_values[input_index]
                     for name, input_index in registered_model_inputs
                 }
+                # tie_weights re-ties aliases to their first name's value;
+                # name every alias of a baked tensor explicitly as well.
+                parameters_and_buffers.update(
+                    (name, model_trace_values[input_index])
+                    for name, input_index in registered_aliases
+                    if input_index in baked_indices
+                )
                 # Need to temporarily yeet the placeholder params/buffers onto
                 # the nn.Modules
                 # Restore in LIFO order so shared module aliases do not retain
@@ -890,7 +1029,7 @@ class CompiledFunction:
                 # registered model state.
                 for parent, attr_name, input_index in extra_model_inputs:
                     previous_value = getattr(parent, attr_name)
-                    setattr(parent, attr_name, graph_inputs[input_index])
+                    setattr(parent, attr_name, model_trace_values[input_index])
                     stack.callback(setattr, parent, attr_name, previous_value)
             if self._kv_pool is not None:
                 previous_state = self._kv_pool.get_state()
@@ -970,8 +1109,36 @@ class CompiledFunction:
                     device_resident=tuple(
                         index
                         for index, tensor in enumerate(model_inputs[:model_input_count])
-                        if not _host_resident(tensor)
+                        if not _host_resident(tensor) and index not in baked_indices
                     ),
+                )
+            still_read = [
+                item.name for item in baked if item.index in live_model_indices
+            ]
+            if still_read and len(live_model_indices) == model_input_count:
+                # _retain_on_missing_input's last resort keeps every input,
+                # unused baked placeholders included: retry without those.
+                candidate = tuple(
+                    index for index in live_model_indices if index not in baked_indices
+                )
+                try:
+                    lowered = tpu_torch_compile.build_mlir(
+                        result_tensors,
+                        [graph_inputs[index] for index in candidate]
+                        + graph_inputs[model_input_count:],
+                    )
+                except RuntimeError as error:
+                    if "identified an argument that was not provided" not in str(error):
+                        raise
+                else:
+                    del lowered
+                    live_model_indices, still_read = candidate, []
+            if still_read:
+                # Something reached the tensor without going through the model
+                # (the trace swapped every registered name and extra path).
+                raise RuntimeError(
+                    f"{self._bake_constants.flag}: the graph still reads baked "
+                    f"model tensors through their inputs: {still_read[:8]}"
                 )
             retained_indices = (
                 *live_model_indices,
@@ -1106,7 +1273,69 @@ class CompiledFunction:
             pending_compile=pending_compile,
             rng_device=rng_device,
             traced_input_count=traced_input_count,
+            baked_inputs=baked,
         )
+
+    def _select_baked(
+        self,
+        registered_model_inputs: list[tuple[str, int]],
+        extra_model_inputs: list[tuple[object, str, int]],
+        model_inputs: list[torch.Tensor],
+    ) -> tuple[baked_constants.BakedInput, ...]:
+        """The model inputs this specialization holds as constants, in input
+        order. A tensor is selected by all of its names (every registered alias
+        and extra path), and copied to the host here, from its live value."""
+        policy = self._bake_constants
+        reason = (
+            "release_model_inputs ran without refresh_model_inputs"
+            if self._model_inputs_released
+            else policy.ready()
+        )
+        if reason is not None:
+            raise RuntimeError(
+                f"{policy.flag}: refusing to bake the model tensors of "
+                f"{self._label_name}: {reason}"
+            )
+        names: dict[int, list[str]] = {}
+        sources: dict[int, list[tuple]] = {}
+        for name, index in registered_model_inputs:
+            names.setdefault(index, []).append(name)
+            sources.setdefault(index, []).append(("module", self._model, name))
+        for path, (parent, attr_name, index) in zip(
+            self._model_extra_tensor_attrs, extra_model_inputs, strict=True
+        ):
+            names.setdefault(index, []).append(path)
+            sources.setdefault(index, []).append(("attr", parent, attr_name))
+        baked = []
+        for index in sorted(names):
+            rule = policy.select(tuple(names[index]), model_inputs[index])
+            if rule is not None:
+                baked.append(
+                    baked_constants.bake(
+                        index,
+                        names[index][0],
+                        rule,
+                        model_inputs[index],
+                        tuple(sources[index]),
+                        policy.flag,
+                    )
+                )
+        baked = tuple(baked)
+        if not self._logged_bake:
+            self._logged_bake = True
+            rules: dict[str, int] = {}
+            for item in baked:
+                rules[item.rule] = rules.get(item.rule, 0) + 1
+            logger.info(
+                "[direct_compile] baked constants %s: count=%d bytes=%d digest=%s "
+                "rules=%s",
+                self._label_name,
+                len(baked),
+                sum(item.nbytes for item in baked),
+                baked_constants.constants_digest(baked)[:16],
+                rules,
+            )
+        return baked
 
     def _store_identity(self, key: Hashable) -> str | None:
         """The identity the store keys a graph compiled without shared
@@ -1153,6 +1382,19 @@ class CompiledFunction:
             model_input_names.append((path, index))
         if bindings.rank_input_index is not None:
             first_names[bindings.rank_input_index] = "<rank>"
+        # Baked model tensors are graph constants too: their values (name,
+        # dtype, shape, bytes) key the stored executable.
+        baked_inputs = (
+            (
+                (
+                    "<baked-constants>",
+                    "sha256",
+                    baked_constants.constants_digest(bindings.baked),
+                ),
+            )
+            if bindings.baked
+            else ()
+        )
         return LoweredGraphRequest(
             name=self._name,
             graph=graph,
@@ -1170,7 +1412,8 @@ class CompiledFunction:
             static_inputs=tuple(
                 (tree_util.keystr(path), type(leaf).__qualname__, repr(leaf))
                 for path, leaf in bindings.static_leaves
-            ),
+            )
+            + baked_inputs,
             model_inputs=tuple(
                 zip(
                     [first_names[i] for i in range(len(bindings.model_inputs))],
@@ -1316,6 +1559,7 @@ class CompiledFunction:
             mutated_input_paths=mutated_input_paths,
             callbacks=callbacks,
             pending_compile=pending_compile,
+            baked_inputs=bindings.baked,
         )
 
 
@@ -1333,6 +1577,8 @@ class _InputBindings(NamedTuple):
     flat_inputs: list[torch.Tensor]
     rank_input_index: int | None
     model_input_sources: list[tuple]
+    # Model inputs held as constants (bake_constants), in input order.
+    baked: tuple = ()
 
 
 class _RecordingPendingCompile:
@@ -1563,6 +1809,12 @@ def _rebind_kv_enabled() -> bool:
     return tpu_envs.SGLANG_TPU_DIRECT_COMPILE_REBIND_KV.get()
 
 
+def _kv_swap_enabled() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return tpu_envs.SGLANG_TPU_DIRECT_COMPILE_KV_SWAP.get()
+
+
 def _fast_runner_enabled() -> bool:
     from sglang_tpu.envs import envs as tpu_envs
 
@@ -1571,6 +1823,38 @@ def _fast_runner_enabled() -> bool:
 
 # One engagement line per process and outcome.
 _LOGGED_FAST_RUNNER: set = set()
+
+
+def _prefix_cache_enabled() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return tpu_envs.SGLANG_TPU_DSV41_DIRECT_PREFIX_CACHE.get()
+
+
+def _leaf_getter(path: tree_util.KeyPath) -> Callable[[Any], Any]:
+    """_get_path(value, path) as one prebuilt callable: the same subscripts and
+    attribute reads, without re-dispatching on the key types every call."""
+    steps: list[Callable[[Any], Any]] = []
+    for key in path:
+        if isinstance(key, tree_util.SequenceKey):
+            steps.append(operator.itemgetter(key.idx))
+        elif isinstance(key, tree_util.DictKey):
+            steps.append(operator.itemgetter(key.key))
+        elif isinstance(key, tree_util.GetAttrKey) and "." not in key.name:
+            # attrgetter would split a dotted name into nested reads.
+            steps.append(operator.attrgetter(key.name))
+        else:
+            return functools.partial(_get_path, path=path)
+    if len(steps) == 1:
+        return steps[0]
+    chain = tuple(steps)
+
+    def get(value: Any) -> Any:
+        for step in chain:
+            value = step(value)
+        return value
+
+    return get
 
 
 _LAUNCH_LABEL_CHARS = 240
@@ -1616,6 +1900,9 @@ class _CompiledArtifact:
     unbound_inputs: tuple | None = None
     # Rebind the live KV-pool tensors to their donated outputs instead of copy_.
     rebind_kv: bool = field(default_factory=_rebind_kv_enabled)
+    # SGLANG_TPU_DIRECT_COMPILE_KV_SWAP: hand KV outputs back by swapping the
+    # pool's references when nothing else holds the old tensors (kv_handback.py).
+    kv_handback: Any | None = None
     logged_rebind: bool = False
     # Launch census, logged once at first execute (see _log_launch_inputs).
     launch_label: str = ""
@@ -1626,6 +1913,22 @@ class _CompiledArtifact:
     use_fast_runner: bool = field(default_factory=_fast_runner_enabled)
     fast_runner: Any | None = None
     fast_runner_executable: Any | None = None
+    # SGLANG_TPU_DSV41_DIRECT_PREFIX_CACHE: (model_inputs, tensor_inputs_key_paths,
+    # ((leaf getter, traced shape), ...)), rebuilt whenever either tuple is
+    # replaced (release/refresh_model_inputs, SPMD bind); outcomes logged once.
+    use_prefix_cache: bool = field(default_factory=_prefix_cache_enabled)
+    launch_plan: tuple | None = None
+    logged_prefix: set = field(default_factory=set)
+    # bake_constants: the model inputs this executable holds as constants.
+    baked_inputs: tuple = ()
+
+    def __post_init__(self) -> None:
+        if (
+            self.kv_handback is None
+            and _kv_swap_enabled()
+            and KVHandback.supported(self.kv_pool)
+        ):
+            self.kv_handback = KVHandback(self.kv_pool, rebind=self.rebind_kv)
 
     def wait_for_compile(self) -> None:
         if self.pending_compile is not None:
@@ -1679,6 +1982,19 @@ class _CompiledArtifact:
             "unknown" if flat is None else flat - bound,
         )
 
+    def _log_baked(self, bound: int) -> None:
+        """Once per executable: the model inputs it holds as constants."""
+        baked = len(self.baked_inputs)
+        logger.info(
+            "[dsv41] site=bake_small_constants used=True baked=%d bytes=%d "
+            "inputs=%d/%d graph=%s",
+            baked,
+            sum(item.nbytes for item in self.baked_inputs),
+            bound,
+            bound + baked,
+            self.launch_label or "?",
+        )
+
     def _input_names(
         self, inputs: Sequence[torch.Tensor], kv_pool_inputs: Sequence[torch.Tensor]
     ) -> list[str]:
@@ -1702,6 +2018,44 @@ class _CompiledArtifact:
         )
         names.extend(f"extra[{index}]" for index in range(len(inputs) - len(names)))
         return names
+
+    def _log_view_inputs(
+        self, inputs: Sequence[Any], kv_pool_inputs: Sequence[torch.Tensor]
+    ) -> None:
+        """SGLANG_TPU_DIRECT_COMPILE_LOG_VIEW_INPUTS, once per executable: the
+        bound inputs that are views, non-contiguous or offset. Each one can cost
+        an eager as_strided materialization before the launch; this names them."""
+        from sglang_tpu.envs import envs as tpu_envs
+
+        if not tpu_envs.SGLANG_TPU_DIRECT_COMPILE_LOG_VIEW_INPUTS.get():
+            return
+        views = [
+            (index, tensor)
+            for index, tensor in enumerate(inputs)
+            if isinstance(tensor, torch.Tensor)
+            and (
+                tensor._base is not None
+                or tensor.storage_offset() != 0
+                or not tensor.is_contiguous()
+            )
+        ]
+        names = self._input_names(inputs, kv_pool_inputs) if views else ()
+        logger.info(
+            "[direct_compile] view inputs graph=%s count=%d/%d %s",
+            self.launch_label or "?",
+            len(views),
+            len(inputs),
+            [
+                (
+                    names[index] if index < len(names) else f"#{index}",
+                    tuple(tensor.shape),
+                    tuple(tensor.stride()),
+                    int(tensor.storage_offset()),
+                    tensor._base is not None,
+                )
+                for index, tensor in views[:_EMPTY_NAMES_LOGGED]
+            ],
+        )
 
     def _log_empty_tensors(
         self,
@@ -1738,10 +2092,70 @@ class _CompiledArtifact:
             labels,
         )
 
-    def __call__(self, call: tuple[tuple[Any, ...], dict[str, Any]]) -> Any:
-        self.wait_for_compile()
-        kv_pool_inputs = self.kv_pool.get_state() if self.kv_pool is not None else []
-        inputs = [*self.model_inputs, *kv_pool_inputs]
+    def _prefix_skip_reason(self, model_inputs: Any) -> str | None:
+        """Why this launch cannot use the static prefix (None: it can)."""
+        if self.rng_device is not None:
+            return "rng_graph"
+        if self.released_input_specs is not None:
+            return "model_inputs_released"
+        if type(model_inputs) is not tuple:
+            return "model_inputs_not_tuple"
+        return None
+
+    def _launch_plan(self) -> tuple:
+        # Keyed on the leaf paths and traced shapes only. It holds no model
+        # input, so release/refresh never leave old weights pinned here.
+        plan = self.launch_plan
+        if (
+            plan is None
+            or plan[0] is not self.tensor_inputs_key_paths
+            or plan[1] is not self.tensor_inputs_traced_shapes
+        ):
+            plan = (
+                self.tensor_inputs_key_paths,
+                self.tensor_inputs_traced_shapes,
+                tuple(
+                    zip(
+                        map(_leaf_getter, self.tensor_inputs_key_paths),
+                        self.tensor_inputs_traced_shapes,
+                    )
+                ),
+            )
+            self.launch_plan = plan
+        return plan
+
+    @staticmethod
+    def _planned_tensor_inputs(call: Any, leaves: tuple) -> list | None:
+        """The per-call tensor leaves through prebuilt getters, with the same
+        type and shape checks as _append_tensor_inputs; None when any leaf
+        fails (that walk then raises its precise error)."""
+        values = []
+        for getter, traced_shape in leaves:
+            try:
+                value = getter(call)
+            except Exception:
+                return None
+            # torch.Size compares element-wise with the traced tuple.
+            if not _is_tpu_tensor(value) or value.shape != traced_shape:
+                return None
+            values.append(value)
+        return values
+
+    def _log_prefix(self, why: str | None, static: int, total: int) -> None:
+        outcome = (why is None, why)
+        if outcome in self.logged_prefix:
+            return
+        self.logged_prefix.add(outcome)
+        logger.info(
+            "[dsv41] site=direct_prefix_cache used=%s why=%s inputs=%d/%d graph=%s",
+            why is None,
+            why or "static_prefix_and_leaf_getters",
+            static,
+            total,
+            self.launch_label or "?",
+        )
+
+    def _append_tensor_inputs(self, call: Any, inputs: list) -> None:
         # Resolve explicit inputs by path, similar to Dynamo sources.
         for path, traced_shape in zip(
             self.tensor_inputs_key_paths, self.tensor_inputs_traced_shapes
@@ -1778,20 +2192,48 @@ class _CompiledArtifact:
                 )
             inputs.append(value)
 
+    def __call__(self, call: tuple[tuple[Any, ...], dict[str, Any]]) -> Any:
+        self.wait_for_compile()
+        kv_pool_inputs = self.kv_pool.get_state() if self.kv_pool is not None else []
+        # One snapshot of the model inputs per launch, as the list path takes.
+        model_inputs = self.model_inputs
+        why = self._prefix_skip_reason(model_inputs) if self.use_prefix_cache else None
+        if self.use_prefix_cache and why is None:
+            # The model-input tuple is the static prefix as is; only the KV state
+            # (re-read above) and the per-call leaves are new each launch.
+            _, _, planned = self._launch_plan()
+            leaves = self._planned_tensor_inputs(call, planned)
+            if leaves is None:
+                leaves = []
+                self._append_tensor_inputs(call, leaves)
+            inputs = model_inputs + tuple(kv_pool_inputs) + tuple(leaves)
+            del leaves
+            self._log_prefix(None, len(model_inputs), len(inputs))
+        else:
+            inputs = [*model_inputs, *kv_pool_inputs]
+            self._append_tensor_inputs(call, inputs)
+            if self.use_prefix_cache:
+                self._log_prefix(why, len(model_inputs), len(inputs))
+
         log_census = not self.logged_launch
         if log_census:
             self._log_launch_inputs(len(inputs), len(kv_pool_inputs))
+            if self.baked_inputs:
+                self._log_baked(len(inputs))
             self._log_empty_tensors(
                 "inputs", inputs, lambda: self._input_names(inputs, kv_pool_inputs)
             )
+            self._log_view_inputs(inputs, kv_pool_inputs)
 
         if self.rng_device is None:
             runner = self._fast_runner() if self.use_fast_runner else None
             if runner is not None:
                 # The argument form torch_tpu's own wrapper passes (a tuple).
-                outputs = runner(tuple(inputs))
+                outputs = runner(inputs if type(inputs) is tuple else tuple(inputs))
             else:
-                outputs = tpu_torch_compile.execute(self.executable, inputs)
+                outputs = tpu_torch_compile.execute(
+                    self.executable, inputs if type(inputs) is list else list(inputs)
+                )
         else:
             generator = torch.tpu.default_generators[self.rng_device.index or 0]
             with tpu_torch_compile.MultiGeneratorLocker([generator]):
@@ -1822,7 +2264,12 @@ class _CompiledArtifact:
         # Hand the updated KV state back to the live pool tensors.
         with torch.no_grad():
             kv_outputs = outputs[self.output_count :]
-            if self.rebind_kv:
+            if self.kv_handback is not None:
+                # The handback reads reference counts: drop this call's own
+                # second list of the pool tensors first.
+                del inputs
+                self.kv_handback(kv_pool_inputs, kv_outputs[: len(kv_pool_inputs)])
+            elif self.rebind_kv:
                 rebound = sum(
                     rebind_tensor(tensor, replacement)
                     for tensor, replacement in zip(kv_pool_inputs, kv_outputs)

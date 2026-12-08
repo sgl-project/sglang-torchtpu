@@ -24,14 +24,13 @@ class PostPreTuning(NamedTuple):
 class PostPreEpilogue(NamedTuple):
     """Work fused into the same call after the boundary's single token tile.
 
-    ``start(in_refs, out_refs, scratch_refs)`` runs at kernel entry (issue the
-    epilogue's DMAs so they overlap the boundary); ``run(value_ref, in_refs,
-    out_refs, scratch_refs)`` runs after the tile, with ``value_ref`` the VMEM
-    [T, D] bf16 collapsed value, RMS-normed only when ``norm_weight`` is given.
-    The ``*_refs`` are tuples in the order of ``inputs`` / ``out_shapes`` /
-    ``scratch_shapes``. ``start`` may touch only the epilogue's own refs, never
-    the boundary's buffers. Single tile means T <= 128 (``_token_tile``); larger
-    batches (extend chunks, replay tails) must call without an epilogue.
+    ``start(in_refs, out_refs, scratch_refs)`` issues the epilogue's DMAs at
+    kernel entry (``overlap``: after the tile's input copies, before the mix
+    weight's); ``run(value_ref, in_refs, out_refs, scratch_refs)`` runs after
+    the tile (``overlap``: before the gate projection), with ``value_ref`` the
+    VMEM [T, D] bf16 value, RMS-normed when ``norm_weight`` is given. ``*_refs``
+    follow ``inputs`` / ``out_shapes`` / ``scratch_shapes``; ``start`` touches
+    only the epilogue's refs. Single tile only: T <= 128 (``_token_tile``).
     """
 
     inputs: tuple
@@ -41,6 +40,7 @@ class PostPreEpilogue(NamedTuple):
     scratch_shapes: tuple
     start: Callable[..., Any]
     run: Callable[..., Any]
+    overlap: bool = False
 
 
 class GateInputMode(StrEnum):
@@ -94,6 +94,7 @@ def shifted_post_pre_rms(
     sinkhorn_repeat: int = 20,
     gate_input_mode: GateInputMode = GateInputMode.HBM,
     constrain_activations_to_hbm: bool = True,
+    unpinned_seam_inputs: bool = False,
     norm_weight: jax.Array | None = None,
     norm_eps: float = 1e-06,
     unpadded_gates: bool = False,
@@ -126,6 +127,9 @@ def shifted_post_pre_rms(
         single tile on zero-filled rows, so residual, value and gates come back
         ``logical_rows`` tall without wrapper pads or slices. Epilogue outputs
         stay at the padded tile.
+        ``unpinned_seam_inputs`` leaves ``x`` and the HBM-mode gates unconstrained,
+        so XLA can hand over a producer's VMEM output instead of evicting it
+        to HBM right before the call (an exposed copy at decode sizes).
     """
     rows_in, d = x.shape
     logical = logical_rows is not None
@@ -204,22 +208,22 @@ def shifted_post_pre_rms(
         epilogue_scratch,
         stage,
     ):
-        if epilogue is not None:
+        if epilogue is not None and not epilogue.overlap:
             epilogue.start(epilogue_in, epilogue_out, epilogue_scratch)
         if gate_input_mode == GateInputMode.HBM:
             por, cr, pr = gate_scratch
-            copy_pairs = [(poh, por), (ch, cr), (ph, pr), (wh, wr)]
+            pairs = [(poh, por), (ch, cr), (ph, pr), (wh, wr)]
         else:
             por, cr, pr = (poh, ch, ph)
-            copy_pairs = [(wh, wr)]
+            pairs = [(wh, wr)]
         norm_work_refs = norm_refs
         if norm_weight is not None:
-            copy_pairs.insert(-1, (norm_refs[0], norm_weight_scratch[0]))
+            pairs.insert(-1, (norm_refs[0], norm_weight_scratch[0]))
             norm_work_refs = norm_weight_scratch
-        copies = [
-            pltpu.make_async_copy(src, dst, sems.at[i])
-            for i, (src, dst) in enumerate(copy_pairs)
-        ]
+        copies = [pltpu.make_async_copy(*p, sems.at[i]) for i, p in enumerate(pairs)]
+        copies[-1] = _qa_overlap_mix_copy(
+            copies[-1], epilogue, output_v, epilogue_in, epilogue_out, epilogue_scratch
+        )
         for copy in copies[:-1]:
             copy.start()
 
@@ -484,7 +488,7 @@ def shifted_post_pre_rms(
             return unused
 
         jax.lax.fori_loop(0, num_tiles, body, None)
-        if epilogue is not None:
+        if epilogue is not None and not epilogue.overlap:
             epilogue.run(output_v.at[0], epilogue_in, epilogue_out, epilogue_scratch)
         for index in range(num_tiles - output_buffers, num_tiles):
             for copy in output_copies(index):
@@ -492,6 +496,8 @@ def shifted_post_pre_rms(
         store_projection(projection_buf[...], num_tiles - 1)
 
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    # The kernel only DMAs x (and HBM-mode gates), so they can live anywhere.
+    seam = pl.BlockSpec(memory_space=pl.ANY) if unpinned_seam_inputs else hbm
     gate_args = (post.reshape(rows_in, m).T, comb.transpose(1, 2, 0), pre.T)
     if gate_tokens != t and not logical:
         # load_gate reads whole 128-lane windows, including the final
@@ -501,10 +507,12 @@ def shifted_post_pre_rms(
             for gate in gate_args
         )
     if gate_input_mode == GateInputMode.HBM:
-        gate_spec = hbm
-        gate_args = tuple(
-            pltpu.with_memory_space_constraint(gate, pltpu.HBM) for gate in gate_args
-        )
+        gate_spec = seam
+        if not unpinned_seam_inputs:
+            gate_args = tuple(
+                pltpu.with_memory_space_constraint(gate, pltpu.HBM)
+                for gate in gate_args
+            )
         gate_scratch_shapes = tuple(
             pltpu.VMEM(gate.shape, gate.dtype) for gate in gate_args
         )
@@ -514,7 +522,7 @@ def shifted_post_pre_rms(
     epilogue_in = () if epilogue is None else tuple(epilogue.inputs)
     residual, value, mix_values, square, epilogue_results = pl.pallas_call(
         kernel,
-        in_specs=[hbm, hbm, gate_spec, gate_spec, gate_spec, hbm]
+        in_specs=[seam, hbm, gate_spec, gate_spec, gate_spec, hbm]
         + [tuple(pl.BlockSpec(memory_space=pltpu.HBM) for _ in norm_args)]
         + [() if epilogue is None else tuple(epilogue.in_specs)],
         out_specs=[hbm, hbm]
@@ -560,7 +568,7 @@ def shifted_post_pre_rms(
         ),
     )(
         pltpu.with_memory_space_constraint(x, pltpu.HBM)
-        if constrain_activations_to_hbm
+        if constrain_activations_to_hbm and not unpinned_seam_inputs
         else x,
         pltpu.with_memory_space_constraint(flat, pltpu.HBM)
         if constrain_activations_to_hbm
@@ -722,6 +730,33 @@ def six_rows_mode(rows: int, path: str = "shifted") -> bool:
     return used
 
 
+# SGLANG_TPU_DSV41_DECODE_VMEM_SEAM: seams up to this many (16-padded) rows take
+# x unpinned. Matches the o-proj's DECODE_TILE: an unpinned seam without the
+# o-proj's VMEM headroom only moves the copies (x0.9936).
+VMEM_SEAM_MAX_ROWS = 64
+_VMEM_SEAM_LOGGED: set = set()
+
+
+def vmem_seam_mode(rows: int, path: str = "shifted") -> bool:
+    """SGLANG_TPU_DSV41_DECODE_VMEM_SEAM: whether a seam of ``rows`` (the
+    kernel's x rows) runs with ``unpinned_seam_inputs``. Logs the decision once
+    per (path, rows) while the flag is on."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_DECODE_VMEM_SEAM.get():
+        return False
+    used = -(-rows // 16) * 16 <= VMEM_SEAM_MAX_ROWS
+    key = (path, rows)
+    if key not in _VMEM_SEAM_LOGGED:
+        _VMEM_SEAM_LOGGED.add(key)
+        import logging
+
+        logging.getLogger(__name__).info(
+            "decode_vmem_seam used=%s rows=%d path=%s", used, rows, path
+        )
+    return used
+
+
 def _shifted_jax(
     y: jax.Array,
     residual: jax.Array,
@@ -765,5 +800,32 @@ def _shifted_jax(
         unpadded_gates=True,
         early_prep=True,
         logical_rows=t if six_rows else None,
+        unpinned_seam_inputs=vmem_seam_mode(t if six_rows else rows, "shifted"),
     )
     return outs if rows == t or six_rows else tuple(o[:t] for o in outs)
+
+
+class _QaBeforeMixCopy(NamedTuple):
+    """The mix-weight copy of an ``overlap`` epilogue: ``start`` issues the
+    epilogue's DMAs first, ``wait`` runs the epilogue before the projection."""
+
+    copy: Any
+    epilogue: PostPreEpilogue
+    value_ref: Any
+    refs: tuple
+
+    def start(self):
+        self.epilogue.start(*self.refs)
+        self.copy.start()
+
+    def wait(self):
+        self.epilogue.run(self.value_ref, *self.refs)
+        self.copy.wait()
+
+
+def _qa_overlap_mix_copy(copy, epilogue, output_v, *refs):
+    # Hooked through the mix copy (started after the input copies, waited before
+    # the projection) so that, flag off, the kernel body keeps its source lines.
+    if epilogue is None or not epilogue.overlap:
+        return copy
+    return _QaBeforeMixCopy(copy, epilogue, output_v.at[0], refs)

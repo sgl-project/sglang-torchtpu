@@ -12,9 +12,9 @@ os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
 import pytest
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_tpu_ci(est_time=20, suite="stage-a-test-tpu-unit", chips=1)
 
 _HAS_JAX = importlib.util.find_spec("jax") is not None
 pytestmark = pytest.mark.skipif(not _HAS_JAX, reason="requires JAX")

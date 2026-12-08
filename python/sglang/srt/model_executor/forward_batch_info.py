@@ -179,6 +179,18 @@ def _host_ints_to_device(values: List[int], dtype: torch.dtype, device) -> torch
     return out[:n]
 
 
+def mlp_sync_host_counts(
+    values: List[int], dtype: Optional[torch.dtype], pin_memory: bool
+) -> torch.Tensor:
+    """The host source of ``prepare_mlp_sync_batch``'s padded DP-count copies.
+
+    The result is only read (as a ``copy_`` source), so a plugin may hand back a
+    cached tensor holding the same values; ``dtype`` None infers it, as
+    ``torch.tensor`` does.
+    """
+    return torch.tensor(values, dtype=dtype, pin_memory=pin_memory)
+
+
 def _kernel_writes_metadata(device) -> bool:
     """Whether kernels write the forward's small metadata instead of pinned
     host-to-device copies: SGLANG_ENABLE_MLP_SYNC_METADATA_FILL, on CUDA."""
@@ -2031,18 +2043,18 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             # this forward.
             write_host_ints((self.global_num_tokens_gpu,), (global_num_tokens,))
         else:
-            global_num_tokens_pinned = torch.tensor(
-                global_num_tokens, pin_memory=self.use_pin_memory
+            global_num_tokens_pinned = mlp_sync_host_counts(
+                global_num_tokens, None, self.use_pin_memory
             )
             self.global_num_tokens_gpu.copy_(
                 global_num_tokens_pinned, non_blocking=self.use_pin_memory
             )
         if _is_tpu and self.global_num_tokens_for_logprob_gpu is not None:
             self.global_num_tokens_for_logprob_gpu.copy_(
-                torch.tensor(
+                mlp_sync_host_counts(
                     self.global_num_tokens_for_logprob_cpu,
-                    dtype=self.global_num_tokens_for_logprob_gpu.dtype,
-                    pin_memory=self.use_pin_memory,
+                    self.global_num_tokens_for_logprob_gpu.dtype,
+                    self.use_pin_memory,
                 ),
                 non_blocking=self.use_pin_memory,
             )

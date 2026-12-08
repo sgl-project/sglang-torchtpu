@@ -264,6 +264,24 @@ def materialize_future_map(
     from sglang_tpu.compilation.recompilation_checker import (
         snapshot_recompilation_baseline,
     )
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.experimental.speculative import relay_pad
+
+    if tpu_envs.SGLANG_TPU_DSV41_RELAY_PAD.get():
+        # The TpuSpecWorker checked the deployment and configured the relay at init.
+        if not (is_experimental_spec(algorithm) and relay_pad.enabled()):
+            raise ValueError(
+                "SGLANG_TPU_DSV41_RELAY_PAD needs the TPU spec worker "
+                "(SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER) to serve this map"
+            )
+        result = relay_pad.PaddedSpecFutureMap(
+            result.device,
+            algorithm,
+            _req_to_token_pool(*args, **kwargs),
+            needs_cpu_seq_lens=result.needs_cpu_seq_lens,
+            needs_confidence_relay=result.needs_confidence_relay,
+            scratch=relay_pad.scratch_rows(),
+        )
 
     result.output_tokens_buf = _uploaded_zeros_like(result.output_tokens_buf)
     result.new_seq_lens_buf = _uploaded_zeros_like(result.new_seq_lens_buf)
@@ -271,6 +289,10 @@ def materialize_future_map(
     torch.accelerator.synchronize()
     snapshot_recompilation_baseline()
     return result
+
+
+def _req_to_token_pool(device, req_to_token_pool, *args, **kwargs):
+    return req_to_token_pool
 
 
 def _uploaded_zeros_like(buf: torch.Tensor) -> torch.Tensor:
@@ -337,7 +359,55 @@ def keep_host_padded_extend_outputs(original, forward_batch, logits_output):
     return result
 
 
+def _cuts_extend_sample(model_runner, logits_output, forward_batch) -> bool:
+    """SGLANG_TPU_DSV41_LAUNCH_PREP_CUT: a HOST_PADDED extend sample the cuts
+    admit (TpuSampler.admits_cut), with no logprobs, n-gram table, observer,
+    watermark or canary, and the host positions mirror."""
+    from sglang_tpu.sampler import TpuSampler
+
+    sampler = model_runner.sampler
+    return (
+        isinstance(sampler, TpuSampler)
+        and model_runner.sampling_observer is None
+        and model_runner.watermark_state is None
+        and model_runner.canary_manager is None
+        and forward_batch.forward_mode == ForwardMode.EXTEND
+        and not forward_batch.return_logprob
+        and forward_batch.ngram_embedding_info is None
+        # A fused step's prompt sample (_PromptSampleView) has no host mirror.
+        and isinstance(getattr(forward_batch, "seq_lens_cpu", None), torch.Tensor)
+        and sampler.admits_cut(forward_batch.sampling_info, logits_output)
+    )
+
+
+def _sample_extend_with_cuts(original, model_runner, logits_output, forward_batch):
+    """The extend's sample as programs keyed by buckets only: the forward's tail
+    (the folded-row hidden gather, at the token bucket) launches first, and the
+    sampling positions (seq_lens - 1) come from the host mirror: an unseeded draw
+    never reads them, and on the device they are a dead op keyed by the live
+    request count that joins the next program. The sampler cuts its softmax for
+    this sample (TpuSampler.cutting)."""
+    from sglang_tpu.fused_eager import submit_pending
+
+    submit_pending((logits_output.hidden_states,))
+    seq_lens = forward_batch.seq_lens
+    forward_batch.seq_lens = forward_batch.seq_lens_cpu
+    try:
+        with model_runner.sampler.cutting():
+            return original(model_runner, logits_output, forward_batch)
+    finally:
+        forward_batch.seq_lens = seq_lens
+
+
 def sample_host_padded_grammar(original, model_runner, logits_output, forward_batch):
+    from sglang_tpu import sampler as tpu_sampler
+
+    if tpu_sampler.extend_sample_cut_enabled() and _cuts_extend_sample(
+        model_runner, logits_output, forward_batch
+    ):
+        return _sample_extend_with_cuts(
+            original, model_runner, logits_output, forward_batch
+        )
     sampling_info = forward_batch.sampling_info
     if (
         sampling_info is None

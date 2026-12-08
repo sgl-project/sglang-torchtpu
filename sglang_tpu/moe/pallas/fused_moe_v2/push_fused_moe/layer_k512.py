@@ -58,7 +58,11 @@ from sglang_tpu.moe.pallas.fused_moe_v2.host import (
     weight_form,
     weight_format_of_dtype,
 )
-from sglang_tpu.moe.pallas.fused_moe_v2.kernel import combine_step_tokens, rowquant_fp8
+from sglang_tpu.moe.pallas.fused_moe_v2.kernel import (
+    combine_step_tokens,
+    rowquant_fp8,
+    rowquant_fp8_with_absmax,
+)
 from sglang_tpu.moe.pallas.fused_moe_v2.layer import (
     SCORING_FNS,
     _apply_scoring_fn,
@@ -130,6 +134,21 @@ def _log_shared_inop(rows: int, kernel: str, split: bool) -> None:
         )
 
 
+_SHARED_ABSMAX_LOGGED: set = set()
+
+
+def _log_shared_absmax_reuse(t_local: int, used: bool) -> None:
+    """Once per (t_local, used), at lowering: whether the in-op shared expert's
+    x quant took the routed rowquant's row absmax instead of reducing x again
+    (shared_absmax_reuse)."""
+    key = (t_local, used)
+    if key not in _SHARED_ABSMAX_LOGGED:
+        _SHARED_ABSMAX_LOGGED.add(key)
+        logger.info(
+            "[dsv41] site=shared_absmax_reuse used=%s t_local=%d", used, t_local
+        )
+
+
 _LOGGED_PATHS: set = set()
 # fp8_linear._quantize_activation_per_row's floor on the per-row activation scale.
 SERVING_ACT_SCALE_FLOOR = 1e-12
@@ -147,6 +166,72 @@ def _log_path(t_local: int, path: str, used: bool) -> None:
             path,
             "USED" if used else "not used",
         )
+
+
+_TRIMS_LOGGED: set = set()
+_STAGING_LOGGED: set = set()
+
+
+def _resolve_hbm_staging(hbm_staging, t_local: int) -> bool:
+    """The op's hbm_staging, turned off for push buckets below
+    SGLANG_TPU_DSV41_FUSED_EP_PUSH_HBM_STAGING_MIN_ROWS (same values, one hop less)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    staged = bool(hbm_staging)
+    min_rows = int(tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_PUSH_HBM_STAGING_MIN_ROWS.get())
+    if staged and min_rows and int(t_local) < min_rows:
+        staged = False
+        if int(t_local) not in _STAGING_LOGGED:
+            _STAGING_LOGGED.add(int(t_local))
+            logger.info("[moe] site=push_hbm_staging t=%d staged=False", int(t_local))
+    return staged
+
+
+def _log_decode_trims(t_local: int, parts: dict) -> None:
+    """Trace-time record, once per (t_local, parts), of which decode trims a
+    compiled bucket runs."""
+    key = (int(t_local),) + tuple(parts.values())
+    if key not in _TRIMS_LOGGED:
+        _TRIMS_LOGGED.add(key)
+        logger.info(
+            "push_decode_trims used=%s t=%d skip=%s fold=%s cumsum=%s payload_rows=%s",
+            any(parts.values()),
+            key[0],
+            parts["skip"],
+            parts["fold"],
+            parts["cumsum"],
+            parts["payload_rows"],
+        )
+
+
+def _decode_trims(
+    *,
+    t_local,
+    decode_skip_rows,
+    decode_combine,
+    has_fold,
+    wide_pairs,
+    split_shared,
+    pair_kernel_runs,
+):
+    """The decode trims one step of an op built with decode_trims runs. Every
+    one is bit-exact; each is a trace-time branch keyed by the op's decode_trims.
+
+    - skip: the one-pass decode combine fetches and sums only routed rows. At
+      the padded push buckets only: at a full bucket it costs more than it
+      saves (bench 4.16 -> 5.01 us at 16 of 16 live).
+    - fold: the skipping decode combine also applies the in-op shared add
+      (the full-loop kernel would have to mask every row, which lost at t48).
+    - cumsum: the local sort's segment ends as one masked sum (non-wide sort).
+    - payload_rows: the split exchange copies payload rows 0..1 into VMEM for
+      the pair kernel."""
+    one_pass = bool(decode_combine and decode_combine_applies(t_local))
+    return dict(
+        skip=one_pass and t_local in decode_skip_rows,
+        fold=one_pass and t_local in decode_skip_rows and has_fold,
+        cumsum=not wide_pairs,
+        payload_rows=bool(split_shared and pair_kernel_runs),
+    )
 
 
 # The standard logging.Logger has no warning_once; log each clamp once.
@@ -187,6 +272,14 @@ def decode_chunked_combine() -> bool:
     return bool(tpu_envs.SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED.get())
 
 
+def plan_flat_seg_on() -> bool:
+    """SGLANG_TPU_DSV41_PLAN_FLAT_SEG (plan_kernel_k512.flat_seg_tables), for
+    the layer cache key."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_DSV41_PLAN_FLAT_SEG.get())
+
+
 def decode_chunked_min_rows() -> int:
     """SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED_MIN_ROWS: the fewest rows a
     shard for which the chunked combine is used (default 128)."""
@@ -214,6 +307,9 @@ def _combine_arrivals_fs(
     out_dtype,
     decode=True,
     fold=None,
+    routes=None,
+    skip_unrouted=False,
+    fold_decode=False,
 ):
     """v2's `_combine_arrivals`, with the arrival-scale lookup done inside the
     combine kernel (see kernel._build_combine_fs_kernel) where that kernel
@@ -222,7 +318,12 @@ def _combine_arrivals_fs(
 
     `fold` = (keep [t_local] bool, addend [t_local, hidden], scale) returns
     kernel.fold_scaled_add(combined zeroed where not keep, addend, scale)
-    instead, inside the fs kernel where it applies."""
+    instead, inside the fs kernel where it applies, and inside the decode
+    combine with `fold_decode` and `skip_unrouted`.
+
+    `skip_unrouted` (decode combine only): tokens outside `routes` [t_local]
+    bool (fold's keep where given) fetch nothing and come out zero; the other
+    paths still read them, and their rows are left for the caller to zero."""
     t_local, topk = pos.shape
     recv_rows, lane_blocks, lanes = arrivals.shape
     mirror_sublanes, tile_m = arrival_scales.shape
@@ -234,6 +335,12 @@ def _combine_arrivals_fs(
         t_local, "decode_combine", bool(decode and decode_combine_applies(t_local))
     )
     if decode and decode_combine_applies(t_local):
+        # The trims' kwargs only when on, so the default build keeps its memo key.
+        trims = {}
+        if skip_unrouted:
+            trims["skip_unrouted"] = True
+        if fold is not None and fold_decode and skip_unrouted:
+            trims["out_scale"] = fold[2]
         combine = build_combine_decode_kernel(
             t_local=t_local,
             topk=topk,
@@ -241,8 +348,21 @@ def _combine_arrivals_fs(
             lane_blocks=lane_blocks,
             wire_dtype=arrivals.dtype,
             out_dtype=out_dtype,
+            **trims,
         )
-        combined = combine(arrivals, arrival_scales, scl, topk_weights, rows)
+        operands = (arrivals, arrival_scales, scl, topk_weights, rows)
+        if not trims:
+            combined = combine(*operands)
+            return combined if fold is None else _fold(combined, *fold)
+        if fold is not None:
+            keep = fold[0]
+        elif routes is not None:
+            keep = routes
+        else:
+            keep = jnp.ones((t_local,), jnp.bool_)
+        if "out_scale" in trims:
+            return combine(*operands, keep=keep, addend=fold[1])
+        combined = combine(*operands, keep=keep)
         return combined if fold is None else _fold(combined, *fold)
     if decode and decode_chunked_combine():
         chunked = decode_chunked_applies(t_local)
@@ -425,12 +545,15 @@ def fused_ep_moe_push(
     wide_pair_kernel=False,
     decode_combine=True,
     large_schedule_min_rows=0,
+    decode_trims=False,
+    decode_skip_rows=(),
     fuse_metadata=True,
     expert_slot=None,
     expert_load=None,
     shared_expert=None,
     shared_limit=None,
     shared_output_scale=None,
+    shared_absmax_reuse=False,
 ):
     """Push implementation of fused_ep_moe_v2's fused stage.
 
@@ -466,7 +589,14 @@ def fused_ep_moe_push(
       (plan_kernel.build_pair_rows, build_local_ranks).
     - decode_combine (default on): combine a step of at most
       kernel.COMBINE_TOKENS tokens a shard in the one-pass decode kernel.
+    - decode_trims (bit-exact; see _decode_trims): the decode combine skips
+      unrouted rows at the t_local buckets in decode_skip_rows and folds the
+      in-op shared add; the local sort's segment ends are one masked sum;
+      the split exchange copies the pair kernel's two payload rows.
     - fuse_metadata allows routing metadata fusion in its measured envelope.
+    - shared_absmax_reuse: the in-op shared expert's x quant (unfused path)
+      takes the routed rowquant's bf16 row absmax of the same rows instead of
+      reducing x again; its own scale math is kept, so it is bit-exact.
 
     The optional replicated FP8 shared_expert runs while pre-push is in
     flight; its output is returned separately, last. The caller owns the
@@ -478,6 +608,8 @@ def fused_ep_moe_push(
         raise ValueError(f"dispatch_ahead must be >= 1; got {dispatch_ahead}")
     if shared_limit is not None and shared_expert is None:
         raise ValueError("shared_limit requires shared_expert")
+    decode_trims = bool(decode_trims)
+    decode_skip_rows = tuple(sorted(int(r) for r in decode_skip_rows))
     del preprocess_topology
     form = weight_form(weight_format)
     rhs_qb = QB4 if rhs_qb is None else int(rhs_qb)
@@ -650,7 +782,7 @@ def fused_ep_moe_push(
         )
     height_rungs_override = int(height_rungs_override)
     tail_barrier = bool(tail_barrier)
-    hbm_staging = bool(hbm_staging)
+    hbm_staging = _resolve_hbm_staging(hbm_staging, t_local)
     # Every window past the last visit position issues the same program.
     dispatch_ahead = min(dispatch_ahead, g_local)
     kfn = build_push_moe_kernel(
@@ -678,6 +810,16 @@ def fused_ep_moe_push(
     )
 
     layout = _exchange_layout(t_local, topk, e_total, form.quantized_activations)
+    # compute_local's pair-kernel branch, given the exchange-table payload.
+    pair_kernel_runs = bool(
+        not wide_pairs
+        and kernel_plan_tables
+        and pair_kernel
+        and form.quantized_activations
+        and pair_tables_apply(
+            t_local, topk, layout[0], act_scale_slab_rows(ragged_stride)
+        )
+    )
 
     def exchange_all_gather(packed, rank_l):
         """The routing exchange all-gather of the flat i32 payload."""
@@ -721,8 +863,9 @@ def fused_ep_moe_push(
             operands,
         )
 
-    def quantize_local(x_l, rank_l, gate_l, hash_l):
-        """v2's: split this shard's rows out of a replica group, quantize."""
+    def quantize_local(x_l, rank_l, gate_l, hash_l, want_absmax=False):
+        """v2's: split this shard's rows out of a replica group, quantize.
+        `want_absmax` also returns the rows' bf16 absmax the quant reduced."""
         me = rank_l[0, 0]
         x_l = token_layout.split(x_l, me)
         gate_l = token_layout.split(gate_l, me, fill_value=-jnp.inf)
@@ -733,12 +876,15 @@ def fused_ep_moe_push(
             # Keep this boundary only for quantized replicated inputs.
             x_l = lax.optimization_barrier(x_l)
         rows_bf16 = x_l.astype(jnp.bfloat16)
-        if form.quantized_activations:
+        absmax_l = None
+        if want_absmax:
+            q_l, row_scale_l, absmax_l = rowquant_fp8_with_absmax(rows_bf16)
+        elif form.quantized_activations:
             q_l, row_scale_l = rowquant_fp8(rows_bf16)
         else:
             q_l, row_scale_l = rows_bf16, None
         q_l = q_l.reshape(t_local, hidden // HIDDEN_LANE_BLOCK, HIDDEN_LANE_BLOCK)
-        return gate_l, hash_l, q_l, row_scale_l
+        return gate_l, hash_l, q_l, row_scale_l, absmax_l
 
     def select_local(gate_l, hash_l, score_bias_l, row_scale_l, expert_slot_l, rank_l):
         """v2's: top-k, router weights, and this shard's routing payload."""
@@ -830,6 +976,7 @@ def fused_ep_moe_push(
         x_l=None,
         shared_fn=None,
         exchange_slab=None,
+        trims=None,
     ):
         """Dispatch tables, SparseCore pre-push, plan, kernel and combine.
 
@@ -1186,6 +1333,11 @@ def fused_ep_moe_push(
                 raise ValueError("the folded shared add needs unsplit token rows")
             fold = (row_routes.reshape(-1), shared_out[0], shared_output_scale)
             shared_out = ()
+        trim_kw = {}
+        if trims is not None and trims["skip"]:
+            trim_kw.update(routes=row_routes.reshape(-1), skip_unrouted=True)
+        if trims is not None and trims["fold"]:
+            trim_kw["fold_decode"] = True
         combined = _combine_arrivals_fs(
             arrivals,
             arrival_scales,
@@ -1195,6 +1347,7 @@ def fused_ep_moe_push(
             out_dtype,
             decode=decode_combine,
             fold=fold,
+            **trim_kw,
         )
         if fold is None:
             combined = jnp.where(row_routes, combined, jnp.zeros_like(combined))
@@ -1216,7 +1369,21 @@ def fused_ep_moe_push(
             shared_l,
             bias_it,
         ) = unpack_operands(scales_gating_biases)
-        gate_l, hash_l, q_l, row_scale_l = quantize_local(x_l, rank_l, gate_l, hash_l)
+        # The shared expert quantizes x_l itself; the routed rowquant reduces
+        # the same rows only when the split is the identity and x is bf16.
+        reuse_absmax = bool(
+            shared_absmax_reuse
+            and shared_l is not None
+            and form.quantized_activations
+            and len(token_layout.groups[0]) == 1
+            and x_l.dtype == jnp.bfloat16
+            and not shared_expert_fused(x_l, *shared_l)
+        )
+        if shared_absmax_reuse:
+            _log_shared_absmax_reuse(t_local, reuse_absmax)
+        gate_l, hash_l, q_l, row_scale_l, absmax_l = quantize_local(
+            x_l, rank_l, gate_l, hash_l, want_absmax=reuse_absmax
+        )
         topk_weights, packed, local_blocks, block_hist, row_routes, local_ranks = (
             select_local(
                 gate_l, hash_l, score_bias_l, row_scale_l, expert_slot_l, rank_l
@@ -1233,6 +1400,18 @@ def fused_ep_moe_push(
             and shared_l is not None
             and not shared_expert_fused(x_l, *shared_l)
         )
+        trims = None
+        if decode_trims:
+            trims = _decode_trims(
+                t_local=t_local,
+                decode_skip_rows=decode_skip_rows,
+                decode_combine=decode_combine,
+                has_fold=shared_output_scale is not None,
+                wide_pairs=wide_pairs,
+                split_shared=split_shared,
+                pair_kernel_runs=pair_kernel_runs,
+            )
+            _log_decode_trims(t_local, trims)
         if shared_l is not None:
             assert shared_limit is not None
             w13, s13, w2, s2 = shared_l
@@ -1241,6 +1420,8 @@ def fused_ep_moe_push(
                 if shared_scale_floor is None
                 else {"scale_floor": shared_scale_floor}
             )
+            # Only the first (x) quant: down quantizes the SwiGLU output.
+            x_kw = {} if absmax_l is None else {"x_absmax": absmax_l}
             _log_shared_inop(
                 int(x_l.shape[0]),
                 "pallas" if shared_expert_fused(x_l, *shared_l) else "xla",
@@ -1257,7 +1438,11 @@ def fused_ep_moe_push(
                     s2=s2,
                     limit=shared_limit,
                     **floor_kw,
+                    **x_kw,
                 )
+        cumsum_kw = {}
+        if trims is not None and trims["cumsum"]:
+            cumsum_kw["masked_cumsum"] = True
         if exchange_row_gather:
             # The sorted rows are copied by the exchange kernel itself.
             if wide_pairs:
@@ -1271,6 +1456,7 @@ def fused_ep_moe_push(
                         e_total=e_total,
                         topk=topk,
                         bf16_counts=bf16_sort_counts,
+                        **cumsum_kw,
                     )
             table_kw = dict(
                 ep=ep,
@@ -1285,13 +1471,15 @@ def fused_ep_moe_push(
                 scatter_rows=wide_pairs,
             )
             if split_shared:
+                if trims is not None and trims["payload_rows"]:
+                    table_kw["pair_rows_out"] = True
                 start, done = build_exchange_rows_tables_split(**table_kw)
                 handle = start(packed, rank_l[0, 0], q_l, tok)
                 # The shared expert's gate_up runs while the rows are in flight.
                 shared_in, handle = lax.optimization_barrier((shared_in, handle))
                 with jax.named_scope("moe_shared_expert"):
                     shared_in = fp8_swiglu_gate_up(
-                        shared_in, w13, s13, limit=shared_limit, **floor_kw
+                        shared_in, w13, s13, limit=shared_limit, **floor_kw, **x_kw
                     )
                 shared_in, handle = lax.optimization_barrier((shared_in, handle))
                 exchange, q_sorted, *pre_tables, exchange_slab = done(
@@ -1327,6 +1515,7 @@ def fused_ep_moe_push(
                     e_total=e_total,
                     topk=topk,
                     bf16_counts=bf16_sort_counts,
+                    **cumsum_kw,
                 )
         exchange, q_sorted, seg_start = lax.optimization_barrier(
             (exchange, q_sorted, seg_start)
@@ -1351,6 +1540,7 @@ def fused_ep_moe_push(
             shared_in,
             shared_fn,
             exchange_slab,
+            trims,
         )
 
     bias_args = tuple(b for b in (w1_bias, w2_bias) if b is not None)
@@ -1448,10 +1638,16 @@ def fused_ep_moe_push(
     )
     # Options added after the key above: appended only when on, so every
     # default build keeps its key.
+    if decode_trims:
+        key += (("decode_trims", decode_skip_rows),)
     if decode_combine and decode_chunked_combine():
         key += (("decode_chunked", decode_chunked_min_rows()),)
     if shared_output_scale is not None:
         key += (("shared_output_scale", float(shared_output_scale)),)
+    if shared_absmax_reuse:
+        key += (("shared_absmax_reuse", True),)
+    if plan_flat_seg_on():
+        key += (("plan_flat_seg", True),)
     returns_shared = has_shared and shared_output_scale is None
     out_specs = (
         (P(ax),) + ((P(),) if has_expert_load else ()) + ((P(ax),) * returns_shared)

@@ -41,6 +41,7 @@ from sglang.srt.mem_cache.memory_pool import get_tensor_size_bytes
 from sglang.srt.runtime_context import get_exec, get_schedule
 from sglang.srt.utils import ceil_div
 from sglang_tpu.dsv4.dsv4_memory_pool import _zeros_kv_buffer
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.models.deepseek_v41.request_window import (
     RESERVED_PAGES,
     RING_PAGES,
@@ -613,14 +614,34 @@ class DSV41TPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             )
             kv_score.index_copy_(0, rows, cleared.expand(rows.shape[0], -1))
 
-    def precompile_request_slot_clear(self) -> None:
-        """Compile the slot clear at every bucket on slot 0, before serving."""
+    def after_first_kv_swap(self) -> None:
+        """KVHandback hook (KV swap): the compress-state rings are now executable
+        outputs, whose form differs from the buffers the slot clear was
+        precompiled on at construction; compile it again on them now (during
+        warmup) rather than on a request's first clear while serving (c256
+        pair #2: two post-ready tt_jit_index_copy_as_strided compiles).
+
+        Assumes every executable returns the rings in one form (their public
+        shape/strides are checked by the swap; the internal form is not), and
+        runs once even if a ring fell back on the first swapping call."""
+        self.precompile_request_slot_clear(flush=True)
+
+    def precompile_request_slot_clear(self, flush: bool = False) -> None:
+        """Compile the slot clear at every bucket on slot 0, before serving.
+
+        ``flush`` launches each bucket's clear before the next, so under
+        DEFER_AND_FUSE each bucket gets its own program (as at construction)
+        instead of one fused program serving never runs."""
         pools = self._ring_pools()
         if pools is None:
             return
         bucket = 1
         while bucket <= self._max_clear_slots():
             self._clear_ring_rows(pools, [0] * bucket)
+            if flush:
+                from sglang_tpu.fused_eager import submit
+
+                submit(pool.kv_score_buffer.kv_score for pool in pools)
             bucket *= 2
 
     # ------------------------------------------------------------------ #
@@ -716,14 +737,35 @@ class DSV41TPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 slots.append((pool.kv_score_buffer, "kv_score", None))
         return slots
 
+    # direct_compile's KV swap (kv_handback.py): get_state builds a fresh list
+    # and set_state only stores each tensor in its slot. Every state tensor is a
+    # base buffer read through the getters per forward; nothing else keeps one
+    # across steps on today's path.
+    supports_kv_swap = True
+
+    def _state_slots_for_swap(self) -> list[tuple[object, str, Optional[int]]]:
+        """``_state_slots``, cached with SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_LEAN.
+
+        The pools are built at init and their buffer lists are only updated in
+        place; the one owner that changes is the SWA storage (the request window
+        under encoder replay), so the cache is keyed on it."""
+        if not tpu_envs.SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_LEAN.get():
+            return self._state_slots()
+        swa = self._swa_storage()
+        cached = getattr(self, "_swap_slots_cache", None)
+        if cached is None or cached[0] is not swa:
+            cached = (swa, self._state_slots())
+            self._swap_slots_cache = cached
+        return cached[1]
+
     def get_state(self) -> list[torch.Tensor]:
         return [
             getattr(owner, attr) if index is None else getattr(owner, attr)[index]
-            for owner, attr, index in self._state_slots()
+            for owner, attr, index in self._state_slots_for_swap()
         ]
 
     def set_state(self, state: list[torch.Tensor]) -> None:
-        slots = self._state_slots()
+        slots = self._state_slots_for_swap()
         if len(state) != len(slots):
             raise ValueError(
                 f"DSV41TPUTokenToKVPool.set_state expects {len(slots)} tensors, "

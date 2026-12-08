@@ -21,7 +21,8 @@ vocabulary differed in its last bits; softmax and log_softmax stay outside).
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Iterable, Iterator
+import functools
+from collections.abc import Callable, Iterable, Iterator
 
 import torch
 
@@ -64,3 +65,39 @@ def submit(tensors: Iterable[object]) -> None:
         from torch_tpu._internal.sync.sync import synchronize
 
         synchronize(pending, wait=False)
+
+
+@functools.cache
+def _is_materializing() -> Callable[[torch.Tensor], bool] | None:
+    try:
+        from torch_tpu._internal.sync.sync import is_materializing
+    except ImportError:  # a host without TorchTPU has no deferred tensors
+        return None
+    return is_materializing
+
+
+def pending(tensors: Iterable[object]) -> list[torch.Tensor]:
+    """The TPU tensors of ``tensors`` whose program has not launched yet: deferred
+    results. A buffer (an upload, a launched program's output) is not pending,
+    and neither is an empty tensor (a deferred constant, never a program)."""
+    tpu = [
+        tensor
+        for tensor in tensors
+        if isinstance(tensor, torch.Tensor)
+        and tensor.device.type == "tpu"
+        and tensor.numel() > 0
+    ]
+    is_materializing = _is_materializing() if tpu else None
+    if is_materializing is None:
+        return []
+    return [tensor for tensor in tpu if not is_materializing(tensor)]
+
+
+def submit_pending(tensors: Iterable[object]) -> bool:
+    """``submit`` only the deferred tensors of ``tensors``; no call into TorchTPU
+    when none is (``synchronize`` awaits its materialization worker even for
+    buffers). Returns whether it launched a program."""
+    deferred = pending(tensors)
+    if deferred:
+        submit(deferred)
+    return bool(deferred)

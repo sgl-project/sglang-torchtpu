@@ -196,17 +196,26 @@ class HostCoreMixin:
 
 
 _core_class = None
+_held_core_class = None
 
 
 def rust_tpu_core_class():
     """`RustTpuTreeCore`; the adapter imports the extension, which loads or
-    builds it, so only once selected."""
-    global _core_class
+    builds it, so only once selected. With SGLANG_TPU_CALC_PRIORITY_HELD_MATCH=1,
+    the subclass that holds calc_priority matches
+    (sglang_tpu/calc_priority_held_match.py)."""
+    global _core_class, _held_core_class
     if _core_class is None:
         from sglang.srt.mem_cache.rust_tree_core.adapter import RustUnifiedTreeCore
 
         _core_class = type("RustTpuTreeCore", (HostCoreMixin, RustUnifiedTreeCore), {})
-    return _core_class
+    if not tpu_envs.SGLANG_TPU_CALC_PRIORITY_HELD_MATCH.get():
+        return _core_class
+    if _held_core_class is None:
+        from sglang_tpu.calc_priority_held_match import HeldMatchMixin
+
+        _held_core_class = type("RustTpuTreeCore", (HeldMatchMixin, _core_class), {})
+    return _held_core_class
 
 
 def _engagement_line(core, params: CacheInitParams, backend: str) -> None:
@@ -275,6 +284,7 @@ def resolve_rust_tpu_backend(original, name: str, params: CacheInitParams) -> st
 
 def hook_specs():
     from sglang.srt.plugins.hook_registry import HookType
+    from sglang_tpu.calc_priority_held_match import hook_specs as held_match_hook_specs
 
     return [
         (
@@ -283,4 +293,4 @@ def hook_specs():
             resolve_rust_tpu_backend,
             HookType.AROUND,
         ),
-    ]
+    ] + held_match_hook_specs()

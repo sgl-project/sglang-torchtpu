@@ -73,6 +73,26 @@ class ShmRowExchange:
             torch.from_numpy(self._rows[slot].copy())
         )
 
+    def exchange_list(self, row: list) -> list:
+        """``exchange`` on Python ints: this rank's ``row`` in, every rank's row out
+        (a list of lists, group-rank order). The same block, slots and step
+        sequence as ``exchange``, so calls of the two kinds share one exchange."""
+        if len(row) != self._width:
+            raise ValueError(
+                f"DP sync row has {len(row)} values, the exchange {self._width}"
+            )
+        step = self._step + 1
+        slot = step & 1
+        # Write first: a row numpy rejects (overflow, bad type) raises before this
+        # rank's step advances, so its sequence stays in line with its peers.
+        self._rows[slot, self._rank] = row
+        self._step = step
+        self._seq[slot, self._rank] = step
+        self._wait_all(slot=slot, step=step)
+        # tolist() copies the slot before this rank publishes again, and no peer
+        # rewrites it before then.
+        return self._rows[slot].tolist()
+
     def _wait_all(self, *, slot: int, step: int) -> None:
         seq = self._seq[slot]
         spins = 0
@@ -159,10 +179,29 @@ class ShmExchangeRegistry:
     def get(
         self, *, group: torch.distributed.ProcessGroup, local_row: torch.Tensor
     ) -> Optional[ShmRowExchange]:
-        # Every input to this decision is uniform across the group, so all ranks
-        # reach the collectives below together.
         if local_row.device.type != "cpu":
             return None
+        return self._resolve(group, local_row.numel(), local_row.dtype)
+
+    def get_rows(
+        self,
+        *,
+        group: torch.distributed.ProcessGroup,
+        width: int,
+        dtype: torch.dtype = torch.int64,
+    ) -> Optional[ShmRowExchange]:
+        """``get`` for a list row (hooks/mlp_sync_pyints.py): the same exchange for
+        the same (group, width, dtype), looked up before any group query."""
+        exchange = self._exchanges.get((id(group), width, dtype))
+        if exchange is not None and self._groups.get(id(group)) is group:
+            return exchange  # built on this eligible group of 2+ ranks
+        return self._resolve(group, width, dtype)
+
+    def _resolve(
+        self, group: torch.distributed.ProcessGroup, width: int, dtype: torch.dtype
+    ) -> Optional[ShmRowExchange]:
+        # Every input to this decision is uniform across the group, so all ranks
+        # reach the collectives below together.
         if torch.distributed.get_world_size(group) < 2:
             return None
         group_key = id(group)
@@ -176,12 +215,10 @@ class ShmExchangeRegistry:
                 )
         if not self._eligible[group_key]:
             return None
-        key = (group_key, local_row.numel(), local_row.dtype)
+        key = (group_key, width, dtype)
         exchange = self._exchanges.get(key)
         if exchange is None:
-            exchange = ShmRowExchange(
-                group=group, width=local_row.numel(), dtype=local_row.dtype
-            )
+            exchange = ShmRowExchange(group=group, width=width, dtype=dtype)
             self._exchanges[key] = exchange
             # Engagement line, once per (group, width, dtype): from here every
             # exchange_sync_rows call on this group goes through shared memory.
@@ -190,7 +227,13 @@ class ShmExchangeRegistry:
                 "width=%d dtype=%s",
                 torch.distributed.get_world_size(group),
                 torch.distributed.get_rank(group),
-                local_row.numel(),
-                local_row.dtype,
+                width,
+                dtype,
             )
         return exchange
+
+    def serves(self, group: torch.distributed.ProcessGroup) -> Optional[bool]:
+        """Whether shared memory serves ``group``: None until a ``get`` decided it."""
+        if self._groups.get(id(group)) is not group:
+            return None
+        return self._eligible.get(id(group))

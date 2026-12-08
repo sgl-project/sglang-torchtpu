@@ -38,13 +38,13 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.mixed_verify import MixedVerifyPlan
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu.compilation.bucketer import Bucketer
 from sglang_tpu.experimental.speculative import mixed_step
 from sglang_tpu.experimental.speculative.base_spec_worker import TpuSpecWorker
 from sglang_tpu.experimental.speculative.host_verify_rows import HostVerifyRows
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_tpu_ci(est_time=20, suite="stage-a-test-tpu-unit", chips=1)
 
 DP = 4
 R = 3  # verify rows per request
@@ -257,6 +257,8 @@ def _policy(runner):
     policy.is_v41 = True
     policy._engram_hasher = None
     policy._embeds_outside_graph = True
+    policy._embed_rows_pending = False  # EMBED_ROWS off (set by __init__)
+    policy._embed_rows_max_tokens = 0
     policy.is_draft_worker = False
     policy.draft_token_num = R
     return policy

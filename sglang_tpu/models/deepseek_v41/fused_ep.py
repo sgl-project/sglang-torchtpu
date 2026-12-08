@@ -195,17 +195,35 @@ PUSH_ENV_OPTIONS = (
     "decode_combine",
     "large_schedule_min_rows",
     "split_exchange",
+    "decode_trims",
 )
 
 
-def push_env_options() -> dict:
-    """The K512 push options SGLANG_TPU_DSV41_FUSED_EP_PUSH_<NAME> sets."""
+def push_pad_buckets() -> tuple[int, ...]:
+    """SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS' buckets, ascending."""
     from sglang_tpu.envs import envs as tpu_envs
 
-    return {
+    spec = tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS.get() or ""
+    return tuple(sorted(int(b) for b in spec.replace(" ", "").split(",") if b))
+
+
+def push_env_options() -> dict:
+    """The K512 push options SGLANG_TPU_DSV41_FUSED_EP_PUSH_<NAME> sets, plus
+    shared_absmax_reuse while SGLANG_TPU_DSV41_FUSED_EP_SHARED_ABSMAX_REUSE is
+    on (left out when off, so the default options are unchanged)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    options = {
         name: getattr(tpu_envs, f"SGLANG_TPU_DSV41_FUSED_EP_PUSH_{name.upper()}").get()
         for name in PUSH_ENV_OPTIONS
     }
+    if options["decode_trims"]:
+        # The decode combine's unrouted-row skip runs only at the buckets
+        # push_pad_rows pads up to: a full bucket pays for it (+0.85 us at 16/16).
+        options["decode_skip_rows"] = push_pad_buckets()
+    if tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_SHARED_ABSMAX_REUSE.get():
+        options["shared_absmax_reuse"] = True
+    return options
 
 
 def push_options(
