@@ -100,6 +100,11 @@ from sglang_tpu.hooks.pipeline_parallel import (
     skip_spec_op_precompile_without_draft,
 )
 from sglang_tpu.hooks.pp_buffered_kv_budget import reserve_pp_buffered_handoff
+from sglang_tpu.hooks.pp_output_copy import (
+    copy_outputs_at_launch,
+    send_copied_outputs,
+    send_copied_prefill_outputs,
+)
 from sglang_tpu.hooks.row_select import concat_rows as concat_merged_rows
 from sglang_tpu.hooks.row_select import select_rows as select_kept_rows
 from sglang_tpu.hooks.scheduler import initialize_dense_moe_config
@@ -115,6 +120,10 @@ from sglang_tpu.hooks.twolevel_allreduce import (
 )
 from sglang_tpu.kv_pool_host import register_unified_hicache_strategy
 from sglang_tpu.models.deepseek_v41.hooks import hook_specs as dsv41_hooks
+from sglang_tpu.models.inkling2_small.hooks import (
+    inkling2_attn_backend,
+    inkling2_swa_kv_pool,
+)
 from sglang_tpu.rl.fp8_reload import hook_specs as fp8_reload_hooks
 
 logger = logging.getLogger(__name__)
@@ -130,6 +139,16 @@ def _select_tpu_ep_local_runai_loader(result, load_config, model_config=None):
 # (target, hook, hook_type) triples.
 
 HOOKS: list[tuple] = [
+    (
+        "sglang.srt.layers.attention.attention_registry.attn_backend_wrapper",
+        inkling2_attn_backend,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator._build_hybrid_swa_kv_pool",
+        inkling2_swa_kv_pool,
+        HookType.AROUND,
+    ),
     (
         "sglang.srt.utils.process.set_gpu_proc_affinity",
         bind_rank_cpu_set,
@@ -178,6 +197,21 @@ HOOKS: list[tuple] = [
     (
         "sglang.srt.managers.scheduler.Scheduler.precompile_tpu_spec_ops",
         skip_spec_op_precompile_without_draft,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.managers.scheduler.Scheduler._pp_launch_batch",
+        copy_outputs_at_launch,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.managers.scheduler.Scheduler._pp_send_output_to_next_stage",
+        send_copied_outputs,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.managers.scheduler.Scheduler._pp_pd_send_deferred_output",
+        send_copied_prefill_outputs,
         HookType.AROUND,
     ),
     (

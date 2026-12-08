@@ -252,15 +252,15 @@ def _eager_now():
     """Run each torch_tpu op as it comes (sglang serves with DEFER_AND_FUSE, which fuses the
     weight uploads into graphs that hold extra full-size copies)."""
     import torch
-    from torch_tpu._internal import execution_mode
+    import torch_tpu  # noqa: F401
 
-    old = execution_mode.eager_mode
-    execution_mode.eager_mode = execution_mode.EagerMode.DEFER_NEVER
+    old = torch.tpu.eager_mode
+    torch.tpu.eager_mode = torch.tpu.EagerMode.DEFER_NEVER
     try:
         yield
     finally:
         torch.accelerator.synchronize()
-        execution_mode.eager_mode = old
+        torch.tpu.eager_mode = old
 
 
 # StackKernel options serving accepts from SGLANG_TPU_K3_MEGAKERNEL_KERNEL_OPTS: schedule and

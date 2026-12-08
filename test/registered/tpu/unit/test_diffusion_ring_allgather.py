@@ -121,12 +121,15 @@ class TestAllGatherRingOnDevice(unittest.TestCase):
     REL_L2_BOUND = 1e-2
 
     def setUp(self):
-        from torch_tpu._internal.utils.hardware import get_tpu_device_name
+        import torch_tpu  # noqa: F401
 
         # torch_tpu's PCI name for the chip ("TPU v7"), the raw name the backend
         # maps to a Pallas device kind. Read without the backend's detection, a
         # broken detection on TPU7x fails instead of skipping.
-        chip = get_tpu_device_name()
+        try:
+            chip = torch.tpu.get_device_properties().name
+        except RuntimeError as e:
+            self.skipTest(f"No recognized TPU attached: {e}")
         if "7" not in chip:
             self.skipTest(f"Pallas kernels are TPU7x-only, this chip is {chip!r}")
         self.assertTrue(

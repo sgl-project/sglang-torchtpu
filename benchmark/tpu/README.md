@@ -240,12 +240,13 @@ EXTRA_ARGS="--sampling-backend pytorch --watchdog-timeout 3600" \
 
 With a positive `--chunked-prefill-size`, the stages profile their forward
 costs at startup and size each prefill step from the slowest stage: the step
-is bounded by the pending prompt tokens divided by the stage count, by a
-fixed compute-time budget, and by the batched attention kernel's schedule
-capacity, so few requests get small steps and later chunks of a long prompt
-shrink with their attention cost. `SGLANG_TPU_PP_DYNAMIC_CHUNKS=0` keeps
-fixed token budgets; `SGLANG_TPU_PP_CHUNK_SLACK` (default `0.1`) is the slack
-above the profiled full-step time. Per profiled point the fit keeps the
+is bounded by the pending prompt tokens divided by the stage count and the
+spread (below), by a fixed compute-time budget, and by the batched attention
+kernel's schedule capacity, so few requests get small steps and later chunks
+of a long prompt shrink with their attention cost.
+`SGLANG_TPU_PP_DYNAMIC_CHUNKS=0` keeps fixed token budgets;
+`SGLANG_TPU_PP_CHUNK_SLACK` (default `0.1`) is the slack above the profiled
+full-step time. Per profiled point the fit keeps the
 fastest device of each stage, then the slowest stage. `SGLANG_TPU_PP_CHUNK_TARGET_MS`
 sets the step target in ms instead, raised to the modeled prefix-free top-bucket
 step when that is slower, and ignores the slack. While the value covers that step,
@@ -258,6 +259,11 @@ With a fixed target the quarter-step chunk floor also counts the tokens
 already in the step, so a first chunk behind another request's last chunk takes
 only what the target leaves. Startup fails on every rank if the ranks disagree
 on the value.
+`SGLANG_TPU_PP_CHUNK_SPREAD` (default `2`, finite, at least `1`) divides the
+pending share further while the pending work is under one full step per stage,
+so a lightly loaded pipeline runs more, smaller steps and each request crosses
+the stages sooner; from one full step per stage up, every step takes the
+largest bucket. `1` keeps one step per stage at every load.
 
 ## Notes
 

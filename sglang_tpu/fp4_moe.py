@@ -29,6 +29,7 @@ from sglang_tpu.fused_rs_sequence_parallel import (
     prepare_fused_moe_sequence_parallel_input,
     prepare_tpu_fused_rs_post_expert_norm,
 )
+from sglang_tpu.moe.activation import pallas_moe_activation
 from sglang_tpu.moe.ep_rank import mask_tpu_moe_non_local_experts, traced_moe_ep_rank
 from sglang_tpu.moe.pallas.fused_moe_op import fused_moe_call
 
@@ -179,8 +180,9 @@ def unmet_tpu_nvfp4_fused_rs_requirements(
         (
             "silu or clamped SwiGLU activation",
             # The fused GMM also implements canonical clamped SwiGLU
-            # (swigluoai, as in GPT-OSS), so such layers can use fused-RS.
-            runner_config.activation in ("silu", "silu_and_mul_clamp", "swigluoai"),
+            # (swigluoai, as in GPT-OSS) and SiTU, so such layers can use fused-RS.
+            runner_config.activation
+            in ("silu", "silu_and_mul_clamp", "swigluoai", "situ"),
         ),
         (
             "router weight not applied on input",
@@ -366,6 +368,7 @@ def apply_tpu_nvfp4_moe(
         if activation != "silu":
             raise ValueError("TPU clamped MoE requires silu activation")
         activation = f"silu_and_mul_clamp:{float(swiglu_limit)}"
+    activation = pallas_moe_activation(activation, layer)
 
     qblock = qblock_layout(layer)
     if qblock and not use_fused_rs:
