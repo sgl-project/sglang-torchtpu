@@ -1571,13 +1571,28 @@ class TpuEnvs:
     # hooks/dp_prompt_backlog.py). 0 disables. m > 0: leave the stock rank when its
     # backlog exceeds the least backlogged rank's by more than m x the prompt.
     SGLANG_TPU_DP_PROMPT_BACKLOG_MARGIN = EnvFloat(0.0)
+    # DeepSeek-V4.1 chat prompts: token ids of each text segment between recipe's
+    # special tokens come from a bounded LRU keyed by the exact segment text, so a
+    # multi-turn request tokenizes only its new text (bitwise-identical ids;
+    # models/deepseek_v41/segment_token_cache.py). Read when the plugin hooks are
+    # built; False registers nothing. A startup self-check or the version gate
+    # can still turn it off (logged as site=segment_token_cache used=False).
+    SGLANG_TPU_DSV41_SEGMENT_TOKEN_CACHE = EnvBool(False)
+    # Cache budgets: cached token ids, and segment text (key) bytes. An entry above
+    # 1/8 of either budget is encoded but never cached.
+    SGLANG_TPU_DSV41_SEGMENT_TOKEN_CACHE_MAX_TOKENS = EnvInt(8 * 1024 * 1024)
+    SGLANG_TPU_DSV41_SEGMENT_TOKEN_CACHE_MAX_KEY_BYTES = EnvInt(64 * 1024 * 1024)
+    # Keep the cache on with a `tokenizers` / deepseek-recipe version (or without
+    # Tokenizer.encode_batch_fast) the exactness suite was not run on.
+    SGLANG_TPU_DSV41_SEGMENT_TOKEN_CACHE_ALLOW_UNVALIDATED = EnvBool(False)
     # DeepSeek-V4.1 chat prompts: encode each long text segment as pieces cut where
     # the pre-tokenizer provably splits (a newline followed by an ASCII letter), all
     # pieces in one encode_batch_fast call, so one long prompt encodes on several
     # cores instead of one (bitwise-identical ids; parallel_prompt_encode.py). A
     # version gate and a startup self-check can still turn it off (logged as
-    # site=parallel_prompt_encode used=False). Read when the plugin hooks are built;
-    # False registers nothing.
+    # site=parallel_prompt_encode used=False). With SGLANG_TPU_DSV41_SEGMENT_TOKEN_CACHE
+    # it runs inside the segment cache's proxy (segment_token_cache.py). Read when
+    # the plugin hooks are built; False registers nothing.
     SGLANG_TPU_DSV41_PARALLEL_PROMPT_ENCODE = EnvBool(False)
     # Target piece size in characters: a piece ends at the first safe cut at or
     # after this many characters (a segment with no such cut stays whole).

@@ -796,7 +796,12 @@ def hook_specs():
     from sglang.srt.plugins.hook_registry import HookType
     from sglang_tpu.envs import envs as tpu_envs
 
-    if not tpu_envs.SGLANG_TPU_DSV41_PARALLEL_PROMPT_ENCODE.get():
+    # With SGLANG_TPU_DSV41_SEGMENT_TOKEN_CACHE, segment_token_cache.py's proxy
+    # serves the split encode together with the cache.
+    if (
+        not tpu_envs.SGLANG_TPU_DSV41_PARALLEL_PROMPT_ENCODE.get()
+        or tpu_envs.SGLANG_TPU_DSV41_SEGMENT_TOKEN_CACHE.get()
+    ):
         return []
     return [
         (

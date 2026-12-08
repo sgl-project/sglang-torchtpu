@@ -142,6 +142,9 @@ from sglang_tpu.models.deepseek_v41.hooks import hook_specs as dsv41_hooks
 from sglang_tpu.models.deepseek_v41.parallel_prompt_encode import (
     hook_specs as dsv41_parallel_prompt_encode_hooks,
 )
+from sglang_tpu.models.deepseek_v41.segment_token_cache import (
+    hook_specs as dsv41_segment_token_cache_hooks,
+)
 from sglang_tpu.rust_tree_core import hook_specs as rust_tree_core_hooks
 from sglang_tpu.rust_tree_core import register_rust_tpu_tree_cores
 
@@ -534,6 +537,9 @@ HOOKS.extend(dp_prompt_backlog_hooks())
 # DSV4.1 chat prompts: parallel prompt encode (only with
 # SGLANG_TPU_DSV41_PARALLEL_PROMPT_ENCODE).
 HOOKS.extend(dsv41_parallel_prompt_encode_hooks())
+# DSV4.1 chat prompts: per-text-segment token-id cache, with parallel prompt
+# encode inside it when both are set (only with SGLANG_TPU_DSV41_SEGMENT_TOKEN_CACHE).
+HOOKS.extend(dsv41_segment_token_cache_hooks())
 # Prefill attention-work cap while any DP rank decodes, and shortest-prefill-first
 # (pass-through unless SGLANG_DP_ATTN_WORK_CAP > 0 / SGLANG_PREFILL_SPF=1).
 HOOKS.extend(attn_work_cap_hooks())
