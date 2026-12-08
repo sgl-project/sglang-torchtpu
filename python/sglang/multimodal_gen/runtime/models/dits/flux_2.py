@@ -442,10 +442,14 @@ def _flux2_swiglu(x: torch.Tensor, out: Optional[torch.Tensor] = None) -> torch.
     """
     if out is None:
         return _flux2_swiglu_impl(x, None)
+    if torch.compiler.is_compiling():
+        # data_ptr() below breaks the graph and leaves an eager full-width copy;
+        # a traced copy_ lets Inductor write the SwiGLU result into the slice.
+        half = x.shape[-1] // 2
+        out.copy_(F.silu(x[..., :half]) * x[..., half:])
+        return out
     result = _flux2_swiglu_impl(x, out)
-    # Object identity avoids a Dynamo graph break; fused_packed_silu_mul_bitexact
-    # returns `out` directly when written in place.
-    if result is not out:
+    if result.data_ptr() != out.data_ptr():
         out.copy_(result)
     return out
 
