@@ -719,6 +719,16 @@ class TpuEnvs:
     # Both roles: spills start only while this rank has at most this many P/D
     # KV transfers in flight.
     SGLANG_L2_EXT_SPILL_PD_QUEUE_MAX = EnvInt(1)
+    # Prefill: tokens at the cold end of the host tier kept already copied to
+    # the decodes, so eviction never waits for a spill. About two minutes of
+    # host evictions at the 17K tokens/s measured on rc-1.
+    SGLANG_L2_EXT_SPILL_AHEAD_TOKENS = EnvInt(2_000_000)
+    # Prefill: host pages spills may hold locked at once; unset is 5% of the
+    # host pool.
+    SGLANG_L2_EXT_SPILL_MAX_INFLIGHT_PAGES = EnvInt(None)
+    # Prefill: which cold runs to spill, all | static | adaptive
+    # (l2_extension/spill_policy.py).
+    SGLANG_L2_EXT_SPILL_POLICY = EnvStr("adaptive")
     # Muse expert layout for the megakernel: tp | ep | auto
     # (auto: ep when the server's EP size > 1). muse_megakernel/common/moe_mode.py.
     SGLANG_TPU_MUSE_MOE_MODE = EnvStr("auto")
