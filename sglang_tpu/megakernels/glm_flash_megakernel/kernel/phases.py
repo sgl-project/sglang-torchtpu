@@ -278,6 +278,7 @@ def topk_bisect(
     rows=None,
     score_iters=40,
     base=0,
+    shard_pool=None,
 ):
     """Threshold search for the top-k of each query over the [Q, T, P] score ref,
     chunk_tiles tiles at a time; pass 1 writes -inf over ineligible and stale pools.
@@ -318,7 +319,14 @@ def topk_bisect(
     def p_range(c, acc):
         n, lo, hi = acc
         s = scr[:, rows(c), :]
-        gidx = ((c * CT + t_iota) * P + c_iota)[None]
+        local_idx = (c * CT + t_iota) * P + c_iota
+        if shard_pool is not None:
+            me_s, rpp_own, rpp_full = shard_pool
+            gidx = (
+                (local_idx // rpp_own) * rpp_full + me_s * rpp_own + (local_idx % rpp_own)
+            )[None]
+        else:
+            gidx = local_idx[None]
         elig = (((gidx + 1) * kp - 1) <= qpos) & jnp.isfinite(s)
         if bounds is not None:
             elig = elig & in_rows(c)

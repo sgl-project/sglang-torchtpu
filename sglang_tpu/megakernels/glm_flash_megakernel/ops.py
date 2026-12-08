@@ -102,11 +102,14 @@ def require_expert_tp(ep_size: int) -> None:
         )
 
 
-_MAX_ROWS = 16
+_MAX_ROWS = 128
 
 
-def _buckets(max_req: int) -> list[int]:
-    """Request-count buckets 1, 2, 4, ... up to max_req."""
+def _buckets(max_req: int, batch_sizes=None) -> list[int]:
+    """Request-count buckets: the server's decode batch sizes up to max_req (a step
+    pads to the next one, as the model path does), else 1, 2, 4, ... max_req."""
+    if batch_sizes:
+        return sorted({min(b, max_req) for b in batch_sizes if b >= 1} | {max_req})
     out, b = [], 1
     while b < max_req:
         out.append(b)
@@ -125,6 +128,7 @@ class GlmFlashMegakernel:
         backend,
         call_rows: int | None = None,
         max_requests: int | None = None,
+        batch_sizes: list[int] | None = None,
     ):
         import jax
         from jax.sharding import NamedSharding
@@ -160,6 +164,24 @@ class GlmFlashMegakernel:
         self._full, self._lin = full, backend.linear_attn_backend
         self._pool = full.token_to_kv_pool
         self.raw_ring_pages_cnt = full.raw_ring_pages_cnt
+        # A split latent cache: the kernel reads share `me` on chip `me` (mesh = tp rank).
+        self.mla_shards = getattr(full, "mla_shards", 1)
+        if self.mla_shards not in (1, tp):
+            raise ValueError(
+                f"the megakernel needs the latent cache whole or split across all {tp} "
+                f"ranks, not {self.mla_shards}"
+            )
+        if self.mla_shards > 1 and full.mla_role != rank:
+            raise ValueError(
+                f"tp rank {rank} holds latent share {full.mla_role}; the kernel "
+                "reads share = mesh position = tp rank"
+            )
+        self.index_shards = getattr(full, "_index_shards", getattr(self._pool, "index_shards", 1))
+        if self.index_shards not in (1, self.mla_shards):
+            raise ValueError(
+                f"GLM-Flash megakernel: index_shards must be 1 or mla_shards ({self.mla_shards}), "
+                f"not {self.index_shards}"
+            )
         self._meta_head = D.META_RAW_BASE
         self._req_pool = self._lin.req_to_token_pool
         self._mamba = self._req_pool.mamba_pool
@@ -169,9 +191,9 @@ class GlmFlashMegakernel:
         max_len = -(-max_len // D.KernelConfig.attn_tile) * D.KernelConfig.attn_tile
         self.max_len = max_len
         self.pages_per_seq = table_pages
-        # 16 rows is the largest bucket that fits tpu7x's 64 MiB VMEM with 256-column
-        # dense tiles (128-column tiles are wrong below 32 rows, 2026-11-12); a recipe's
-        # larger cap does not build an unusable bucket, steps past it run on the model.
+        # Up to 128 rows (e.g. 32 requests x Q=4) fit tpu7x's 64 MiB VMEM and 1 MiB SMEM
+        # with 256-column dense tiles (128-column tiles are wrong below 32 rows, 2026-11-12);
+        # a recipe's larger cap does not build an unusable bucket, steps past it run on the model.
         if max_rows > _MAX_ROWS:
             logger.info(
                 "GLM-Flash megakernel: max rows %d capped at %d (VMEM)",
@@ -197,9 +219,10 @@ class GlmFlashMegakernel:
             # Measured at tp8 / 1M (tpu7x, 64 MiB): 16 rows overflow by 1.2 MiB with a
             # 4-slot expert ring and fit with 3; 8 rows fit with 4; 32 rows need the lean form.
             # Context parallel adds ~5 MiB: 16 rows then also need the 3-slot dense ring and
-            # one slab (67.75 MiB with both at 4 / 2).
+            # one slab (67.75 MiB with both at 4 / 2). 9 rows (MTP K=8) overflow by 3.4 MiB
+            # with the deep rings (its DSA buffers scale with the queries): lean above 8 rows.
             big = b * n_query > 16
-            mid = b * n_query == 16
+            mid = 8 < b * n_query <= 16
             return D.KernelConfig(
                 max_len=max_len,
                 n_query=n_query,
@@ -208,17 +231,19 @@ class GlmFlashMegakernel:
                 table_pages=table_pages,
                 embed_2d=True,
                 km_tile=km_tile,
-                slots=3 if (big or mid) else 4,
-                prefetch=1 if (big or mid) else 2,
+                slots=3 if big else 4,
+                prefetch=1 if big else 2,
                 km_slots=2 if big else 3 if mid else 4,
-                km_issue=1 if (big or mid) else 2,
+                km_issue=1 if big else 2,
                 unroll_periods=big,
                 single_slab=big or mid,
                 context_parallel=True,  # DSA phase split by score rows across the tp chips
                 raw_ring_pages_cnt=self.raw_ring_pages_cnt,
+                mla_shards=self.mla_shards,
+                index_shards=self.index_shards,
             )
 
-        self.cfgs = {b: cfg_for(b) for b in _buckets(self.call_req)}
+        self.cfgs = {b: cfg_for(b) for b in _buckets(self.call_req, batch_sizes)}
         cfg0 = next(iter(self.cfgs.values()))
         weights = build_weights(model, spec, layout, cfg0, tp, rank)
         # Packing leaves dtype and shape views, which every call would re-materialise.
@@ -244,18 +269,30 @@ class GlmFlashMegakernel:
             "conv": [self._lin._layer_state(L).conv[0] for L in spec.kda_layers],
         }
         self.pool_list = [p for n in R.POOL_ORDER for p in self.pools[n]]
+        if self.pools["nope"][0].shape[1] != page_size // self.mla_shards:
+            raise ValueError(
+                f"nope pool {tuple(self.pools['nope'][0].shape)}: expected "
+                f"{page_size // self.mla_shards} tokens of every page per rank"
+            )
+        exp_rec_rows = (page_size // spec.index_kpool // 4) // self.index_shards
+        if self.pools["records"][0].shape[1] != exp_rec_rows:
+            raise ValueError(
+                f"records pool {tuple(self.pools['records'][0].shape)}: expected "
+                f"{exp_rec_rows} rows/page for index_shards={self.index_shards}"
+            )
         k_scales = []
         for L in spec.dsa_layers:
             attn = getattr(model.model.layers[L].self_attn, "attn_mqa", None)
             ks = getattr(attn, "k_scale_float", None)
             k_scales.append(1.0 if ks is None else float(ks))
         self.k_scales = torch.tensor(k_scales, dtype=torch.float32, device=device)
+        self.role_tensor = torch.tensor([rank], dtype=torch.int32, device=device)
 
         n_dsa, n_kda = len(spec.dsa_layers), len(spec.kda_layers)
         nw, n_moe = len(R.PACKED_ORDER), len(self.experts) // len(R.EXPERT_LISTS)
         n_pool = 3 * n_dsa + 2 * n_kda
-        # tok, pos, meta, tab, srow, ckrow, k_scales, init_streams
-        n_lead = 8
+        # tok, pos, meta, tab, srow, ckrow, k_scales, init_streams, role_tensor
+        n_lead = 9
 
         def export(name, fn, in_specs, out_specs, donate=(), aliases=None):
             out_sh = tuple(NamedSharding(mesh, s) for s in out_specs)
@@ -282,7 +319,7 @@ class GlmFlashMegakernel:
                 run = R.make_decode(spec, layout, small_map, small_f32_map, mesh, cfg)
             pspec = [s for n in R.POOL_ORDER for s in run.pspec[n]]
 
-            def step(tok, pos, meta, tab, srow, ckrow, ks, init, *rest, run=run):
+            def step(tok, pos, meta, tab, srow, ckrow, ks, init, role_arr, *rest, run=run):
                 ws = dict(zip(R.PACKED_ORDER, rest[:nw]))
                 pools, i = {}, nw
                 for n in R.POOL_ORDER:
@@ -293,13 +330,13 @@ class GlmFlashMegakernel:
                 for j, n in enumerate(R.EXPERT_LISTS):
                     ws[n] = list(experts[j * n_moe : (j + 1) * n_moe])
                 logits, hidden, new = run.shard(
-                    tok, pos, meta, tab, srow, ckrow, ks, init, ws, pools
+                    tok, pos, meta, tab, srow, ckrow, ks, init, ws, pools, role_arr
                 )
                 return (logits, hidden) + tuple(p for n in R.POOL_ORDER for p in new[n])
 
             in_specs = (
                 [P()] * 7
-                + [P(None, None)]
+                + [P(None, None), P(D.AXIS)]
                 + [run.wspec[n] for n in R.PACKED_ORDER]
                 + pspec
                 + [s for n in R.EXPERT_LISTS for s in run.wspec[n]]
@@ -421,6 +458,7 @@ class GlmFlashMegakernel:
                     ckrow,
                     self.k_scales,
                     self.init_streams[b],
+                    self.role_tensor,
                 )
                 out = self.calls[b](
                     *inputs, *self.weights, *self.pool_list, *self.experts
@@ -463,6 +501,7 @@ class GlmFlashMegakernel:
             ckrow,
             self.k_scales,
             self.init_streams[bucket],
+            self.role_tensor,
         )
 
     def _decode_snapshot(self, forward_batch):
