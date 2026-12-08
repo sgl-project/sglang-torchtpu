@@ -7,9 +7,11 @@ checked byte for byte.
 """
 
 import unittest
+from types import SimpleNamespace
 
 import msgspec
 
+from sglang.srt.speculative.base_spec_worker import HiCacheDraftMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.disaggregation.l2_extension import decode_slab
@@ -379,6 +381,26 @@ class TestStartupValidation(CustomTestCase):
     def test_decode_without_a_slab_size_is_refused(self):
         with self.assertRaisesRegex(UnsupportedL2ExtensionConfig, "SIZE_GB"):
             validate_l2_engine_as(supported_engine(), role="decode")
+
+    def _with_drafter(self, *, draft_pool=None, plan_mode=HiCacheDraftMode.NONE):
+        engine = supported_engine()
+        engine.scheduler.spec_algorithm = SimpleNamespace(
+            is_none=lambda: False, supports_target_verify_for_draft=lambda: True
+        )
+        engine.scheduler.draft_worker = SimpleNamespace(
+            primary_draft_kv_pool=draft_pool,
+            hicache_draft_plan=SimpleNamespace(mode=plan_mode, device_pools=()),
+        )
+        return engine
+
+    def test_prefill_drafter_that_reads_the_target_kv_is_accepted(self):
+        """SBD-style drafting keeps no KV of its own, so moving the target's
+        pages moves everything a resumed request needs."""
+        validate_l2_engine_as(self._with_drafter())
+
+    def test_prefill_drafter_with_its_own_kv_is_refused(self):
+        with self.assertRaisesRegex(UnsupportedL2ExtensionConfig, "draft KV"):
+            validate_l2_engine_as(self._with_drafter(draft_pool=object()))
 
     def test_prefill_without_hicache_is_refused(self):
         engine = supported_engine()
