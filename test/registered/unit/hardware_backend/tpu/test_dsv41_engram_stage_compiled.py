@@ -13,8 +13,8 @@ Runs the device ops on JAX's CPU backend; the program runs through a recording
 stand-in for direct_compile."""
 
 import contextlib
-import os
 import logging
+import os
 import random
 from types import SimpleNamespace
 from unittest.mock import patch
