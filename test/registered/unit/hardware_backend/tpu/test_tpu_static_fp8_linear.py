@@ -18,7 +18,7 @@ from unittest import mock
 import torch
 from torch import nn
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.fp8_linear import (
@@ -26,7 +26,7 @@ from sglang_tpu.fp8_linear import (
     quantize_rmsnorm_fed_weight,
 )
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_tpu_ci(est_time=10, suite="stage-a-test-tpu-unit", chips=1)
 
 FP8_MAX = torch.finfo(torch.float8_e4m3fn).max
 K, N = 512, 256

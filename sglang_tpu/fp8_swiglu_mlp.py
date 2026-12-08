@@ -55,15 +55,15 @@ def _get_max_min(target_dtype):
         return jnp.iinfo(target_dtype).max, jnp.iinfo(target_dtype).min
 
 
-def _quantize_block(data, axis, target_dtype, scale_floor=None):
+def _quantize_block(data, axis, target_dtype, scale_floor=None, abs_max=None):
     """Calculates scale and quantizes a block of data. With `scale_floor` the
     scale is max(amax / dtype_max, scale_floor), the serving dense FP8 linear's
-    per-row activation scale (fp8_linear._quantize_activation_per_row)."""
-    abs_max = jnp.max(
-        jnp.abs(data),
-        axis=axis,
-        keepdims=True,
-    )
+    per-row activation scale (fp8_linear._quantize_activation_per_row).
+    `abs_max`: max(|data|) along `axis` (keepdims), if the caller has it."""
+    if abs_max is None:
+        # The one reduction a caller holding these same row maxima skips.
+        abs_max = jnp.max(jnp.abs(data), axis=axis, keepdims=True)
+
     dtype_max, dtype_min = _get_max_min(target_dtype)
     scale = abs_max / dtype_max
     if scale_floor is None:
@@ -79,7 +79,7 @@ def _quantize_block(data, axis, target_dtype, scale_floor=None):
 
 
 def xla_quantized_matmul(
-    x: jax.Array, w_q: jax.Array, w_scale: jax.Array, scale_floor=None
+    x: jax.Array, w_q: jax.Array, w_scale: jax.Array, scale_floor=None, x_absmax=None
 ):
     """The unfused reference: full-row activation quantization to w_q's dtype,
     an (m, k) @ (k, n) contraction, then the row and column scales.
@@ -91,7 +91,7 @@ def xla_quantized_matmul(
     if jnp.issubdtype(w_q.dtype, jnp.integer):
         acc_dtype = jnp.int32
     x_q, x_scale = _quantize_block(
-        x, axis=-1, target_dtype=w_q.dtype, scale_floor=scale_floor
+        x, axis=-1, target_dtype=w_q.dtype, scale_floor=scale_floor, abs_max=x_absmax
     )
     out = jax.lax.dot_general(
         x_q,
@@ -426,9 +426,11 @@ def fp8_swiglu_mlp(
     *,
     limit: float,
     scale_floor: float | None = None,
+    x_absmax: jax.Array | None = None,
 ) -> jax.Array:
     """``down(silu_and_mul_with_clamp(gate_up(x)))``; one kernel when qualified.
-    `scale_floor`: see fused_shared_expert.
+    `scale_floor`: see fused_shared_expert. `x_absmax`: see fp8_swiglu_gate_up;
+    only the unfused form reads it (the one kernel reduces its own rows).
 
     The token count is concrete only during JAX lowering, so the shape
     dispatch lives here; other shapes run the same ops unfused.
@@ -438,7 +440,9 @@ def fp8_swiglu_mlp(
             x, w13, s13, w2, s2, limit=limit, scale_floor=scale_floor
         )
     return fp8_swiglu_down(
-        fp8_swiglu_gate_up(x, w13, s13, limit=limit, scale_floor=scale_floor),
+        fp8_swiglu_gate_up(
+            x, w13, s13, limit=limit, scale_floor=scale_floor, x_absmax=x_absmax
+        ),
         w2,
         s2,
         scale_floor=scale_floor,
@@ -452,11 +456,25 @@ def fp8_swiglu_gate_up(
     *,
     limit: float,
     scale_floor: float | None = None,
+    x_absmax: jax.Array | None = None,
 ) -> jax.Array:
     """The first half of fp8_swiglu_mlp's unfused form: the activated
-    gate_up projection, for callers that run work between the halves."""
+    gate_up projection, for callers that run work between the halves.
+
+    `x_absmax`: ``jnp.max(jnp.abs(x), axis=-1, keepdims=True)`` in x's dtype,
+    when the caller already reduced it. The x quant then skips that reduction
+    and keeps its own scale math, so the output is bitwise the same."""
+    if x_absmax is not None and (
+        x_absmax.shape != x.shape[:-1] + (1,) or x_absmax.dtype != x.dtype
+    ):
+        raise ValueError(
+            f"x_absmax must be {jnp.dtype(x.dtype).name}{x.shape[:-1] + (1,)}; "
+            f"got {jnp.dtype(x_absmax.dtype).name}{tuple(x_absmax.shape)}"
+        )
     gate, up = jnp.split(
-        xla_quantized_matmul(x, w13, s13, scale_floor=scale_floor), 2, axis=-1
+        xla_quantized_matmul(x, w13, s13, scale_floor=scale_floor, x_absmax=x_absmax),
+        2,
+        axis=-1,
     )
     return silu_and_mul_with_clamp(gate, up, limit)
 

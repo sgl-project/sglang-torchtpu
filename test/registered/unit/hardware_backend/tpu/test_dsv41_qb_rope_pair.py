@@ -1,0 +1,313 @@
+# SPDX-License-Identifier: Apache-2.0
+"""SGLANG_TPU_DSV41_QB_ROPE_CHIP_SPLIT: Q-B + RoPE split over each chip's two
+ranks (models/deepseek_v41/qb_rope_pair.py, kernels/chip_pair.py).
+
+- the SPMD op's layout end to end on a CPU mesh: the exchanges emulated with
+  grouped all-gathers (their contract: own rows at ``half * T``, columns
+  swapped back by half) and qb_rope emulated per head (honouring the head
+  offset), the result equals the whole per-rank projection for every rank,
+  including padded row counts; the per-rank ids decide the halves;
+- the lowering has no partition_id (the serving SPMD compile refuses it);
+- with jax 0.11.2: the real op exports for TPU with both exchange kernels;
+- eligibility, routing and the off paths; collective id 14 is used only by
+  chip_pair (positive control on the scan)."""
+
+import ast
+import pathlib
+import subprocess
+import sys
+import textwrap
+from types import SimpleNamespace as N
+
+import pytest
+import torch
+
+from sglang.test.ci.ci_register import register_tpu_ci
+
+register_tpu_ci(est_time=30, suite="stage-a-test-tpu-unit", chips=1)
+
+from sglang_tpu.kernels import chip_pair  # noqa: E402
+from sglang_tpu.models.deepseek_v41 import qb_rope_pair  # noqa: E402
+
+ROOT = pathlib.Path(chip_pair.__file__).resolve().parents[1]
+
+
+def test_pair_ids_and_rows():
+    groups = ((0, 1), (3, 2))
+    assert chip_pair.pair_ids(groups, 0) == (1, 0)
+    assert chip_pair.pair_ids(groups, 2) == (3, 1)
+    with pytest.raises(ValueError):
+        chip_pair.pair_ids(((0, 1, 2, 3),), 0)
+    assert [qb_rope_pair.padded_rows(t) for t in (0, 1, 6, 12, 16, 17, 24)] == [
+        None,
+        16,
+        16,
+        16,
+        16,
+        None,
+        None,
+    ]
+
+
+_MESH_SCRIPT = textwrap.dedent(
+    """
+    import os
+    os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
+    os.environ["JAX_PLATFORMS"] = "cpu"  # the 8 fake devices are host CPU devices
+    import jax, jax.numpy as jnp, numpy as np
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from sglang_tpu.kernels import chip_pair
+    from sglang_tpu.models.deepseek_v41 import qb_rope_pair as qp
+    from sglang_tpu.models.deepseek_v41.kernels import qb_rope
+
+    W, K, H, D = 8, 16, qp.HEADS, 8
+    groups = ((1, 0), (2, 3), (4, 5), (7, 6))
+    pairs = [chip_pair.pair_ids(groups, r) for r in range(W)]
+    split = [list(g) for g in groups]
+
+    def gather(xs, ids):
+        # Contract: [2T] rows, this core's at half * T (member order = half).
+        out = []
+        for x in xs:
+            both = jax.lax.all_gather(x, qp.AXIS, axis_index_groups=split)
+            out.append(both.reshape((-1,) + x.shape[1:]))
+        return tuple(out)
+
+    def swap(y, ids):
+        t = y.shape[0] // 2
+        both = jax.lax.all_gather(y, qp.AXIS, axis_index_groups=split)  # [2, 2T, W..]
+        half = ids[1]
+        mine = jax.lax.dynamic_slice_in_dim(both, half * t, t, axis=1)  # [2, T, W..]
+        return jnp.concatenate([mine[0], mine[1]], axis=1)
+
+    def fake_qb(x, w, s, rope, *, exact_rows, heads=None, head_offset=None):
+        # Per head h: a per-row function of x, w's head-h columns and rope.
+        heads = heads or w.shape[1] // D
+        off = 0 if head_offset is None else head_offset
+        wh = jax.lax.dynamic_slice_in_dim(w, off * D, heads * D, axis=1)
+        sh = jax.lax.dynamic_slice_in_dim(s, off * D, heads * D, axis=0)
+        y = (x.astype(jnp.float32) @ wh) * sh + rope[:, :1]
+        return y.reshape(x.shape[0], heads, D).astype(jnp.bfloat16)
+
+    chip_pair.pair_gather_rows = gather
+    chip_pair.pair_swap_columns = swap
+    qb_rope.fused_qb_rope = fake_qb
+    mesh = Mesh(np.array(jax.devices()[:W]), (qp.AXIS,))
+    project, specs, _ = qp.make_projection(mesh, 1)
+    project = jax.jit(project)
+    put = lambda a, spec: jax.device_put(a, NamedSharding(mesh, spec))
+    rng = np.random.default_rng(0)
+    w = jnp.asarray(rng.integers(-3, 4, (K, H * D)), jnp.float32)
+    s = jnp.asarray(rng.integers(1, 4, (H * D,)), jnp.float32)
+    table = jnp.asarray(rng.integers(0, 5, (128, 64)), jnp.float32)
+    ids = jnp.asarray(pairs, jnp.int32).reshape(-1)
+    for t in (6, 12, 16):
+        x = jnp.asarray(rng.integers(-4, 5, (W * t, K)), jnp.bfloat16)
+        pos = jnp.asarray(rng.integers(0, 128, (W * t,)), jnp.int32)
+        args = (put(x, specs[0]), put(jnp.tile(w, (W, 1)), specs[1]),
+                put(jnp.tile(s, W), specs[2]), put(pos, specs[3]),
+                put(jnp.tile(table, (W, 1)), specs[4]), put(ids, specs[5]))
+        out = np.asarray(project(*args).astype(jnp.float32))
+        assert out.shape == (W * t, H, D), out.shape
+        from sglang_tpu.dsv4.rope import cos_sin_rows
+        ref = np.asarray(fake_qb(x, w, s, cos_sin_rows(table, pos),
+                                 exact_rows=True).astype(jnp.float32))
+        np.testing.assert_array_equal(out, ref)
+        assert "partition_id" not in project.lower(*args).as_text()
+    print("OK")
+    """
+)
+
+
+def test_spmd_layout_matches_the_whole_projection():
+    pytest.importorskip("jax")
+    result = subprocess.run(
+        [sys.executable, "-c", _MESH_SCRIPT], capture_output=True, text=True
+    )
+    assert result.returncode == 0 and "OK" in result.stdout, result.stderr[-4000:]
+
+
+def test_real_op_exports_for_tpu(monkeypatch):
+    jax = pytest.importorskip("jax")
+    from jax.experimental.pallas import tpu as pltpu
+
+    try:
+        from jax._src import tpu_info  # noqa: F401
+    except ImportError:
+        tpu_info = None
+    if not hasattr(pltpu, "matmul_push_rhs") or tpu_info is None:
+        pytest.skip(f"jax {jax.__version__}: the kernels target jax 0.11.2")
+    result = subprocess.run(
+        [sys.executable, "-c", _EXPORT_SCRIPT], capture_output=True, text=True
+    )
+    assert result.returncode == 0 and "OK" in result.stdout, result.stderr[-4000:]
+
+
+_EXPORT_SCRIPT = textwrap.dedent(
+    """
+    import os
+    os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
+    os.environ["JAX_PLATFORMS"] = "cpu"  # the 8 fake devices are host CPU devices
+    import jax, jax.numpy as jnp, numpy as np
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import sglang_tpu.pallas_export as pallas_export
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+    from sglang_tpu.models.deepseek_v41 import qb_rope_pair as qp
+    pallas_export.get_torch_tpu_device_kind = lambda: "TPU7x"
+    W = 8
+    mesh = Mesh(np.array(jax.devices()[:W]), (qp.AXIS,))
+    project, specs, _ = qp.make_projection(mesh, 1)
+    for t in (6, 12, 16):
+        shapes = [((W * t, 1280), jnp.bfloat16), ((W * 1280, 32768), jnp.float8_e4m3fn),
+                  ((W * 32768,), jnp.float32), ((W * t,), jnp.int32),
+                  ((W * 4096, 64), jnp.float32), ((W * 2,), jnp.int32)]
+        args = [jax.ShapeDtypeStruct(s, d, sharding=NamedSharding(mesh, sp))
+                for (s, d), sp in zip(shapes, specs)]
+        with tpu_info_for_cpu_export():
+            exp = jax.export.export(jax.jit(project), platforms=("tpu",))(*args)
+        text = exp.mlir_module()
+        assert "partition_id" not in text
+        for name in ("chip_pair_gather_rows", "chip_pair_swap_columns", "qb_rope_t"):
+            assert name in text, name
+        assert exp.out_avals[0].shape == (W * t, 64, 512)
+    print("OK")
+    """
+)
+
+
+def test_routing(monkeypatch):
+    calls = []
+
+    def op(*args):
+        calls.append(args[0].shape[0])
+        return "pair"
+
+    monkeypatch.setattr(qb_rope_pair, "register_op", lambda world, ndim: op)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 8)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    layer = N()
+    x = torch.zeros(6, 1280)
+    scale = torch.zeros(32768)
+    # No ids buffer: the per-rank op.
+    assert qb_rope_pair.maybe_project(layer, x, None, scale, None, None, True) is None
+    setattr(layer, qb_rope_pair.IDS_ATTR, torch.tensor([1, 0], dtype=torch.int32))
+    assert qb_rope_pair.maybe_project(layer, x, None, scale, None, None, True) == "pair"
+    big = torch.zeros(24, 1280)
+    assert qb_rope_pair.maybe_project(layer, big, None, scale, None, None, True) is None
+    # Rows not uniform across ranks (rank-global info): the per-rank op.
+    assert qb_rope_pair.maybe_project(layer, x, None, scale, None, None, False) is None
+    # An eager forward (rank-local rows possible): the per-rank op.
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
+    assert qb_rope_pair.maybe_project(layer, x, None, scale, None, None, True) is None
+    assert calls == [6]
+
+
+def test_pair_ids_checks_every_group():
+    # A rank on a well-formed chip must still refuse when another chip is not a
+    # pair, so every rank reaches the same verdict.
+    with pytest.raises(ValueError):
+        chip_pair.pair_ids(((0, 1), (2,)), 0)
+
+
+def test_head_subset_validation():
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+
+    from sglang_tpu.models.deepseek_v41.kernels import qb_rope
+
+    x = jnp.zeros((16, 1280), jnp.bfloat16)
+    w = jnp.zeros((1280, 32768), jnp.float8_e4m3fn)
+    s = jnp.zeros((32768,), jnp.float32)
+    rope = jnp.zeros((16, 64), jnp.float32)
+    off = jnp.int32(0)
+    for heads in (0, 31, 66):
+        with pytest.raises(ValueError):
+            qb_rope.fused_qb_rope(x, w, s, rope, heads=heads, head_offset=off)
+    with pytest.raises(ValueError):  # a subset without an offset
+        qb_rope.fused_qb_rope(x, w, s, rope, heads=32)
+    with pytest.raises(ValueError):  # an offset without a subset
+        qb_rope.fused_qb_rope(x, w, s, rope, head_offset=off)
+
+
+def _prepare(monkeypatch, *, parallel, locations, enabled=True):
+    import types
+
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.models.deepseek_v41 import engram_columns
+
+    built = []
+    monkeypatch.setattr(qb_rope_pair, "register_op", lambda *a: built.append(a))
+    monkeypatch.setattr(engram_columns, "_rank_locations", lambda world: locations)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: len(locations))
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 3)
+    ctx = types.ModuleType("sglang.srt.runtime_context")
+    ctx.get_parallel = lambda: parallel
+    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", ctx)
+
+    class MQALayer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.wq_b = N(weight=torch.zeros(1), weight_scale=torch.zeros(32768))
+
+    class DeepseekV4ForCausalLM(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList([MQALayer(), MQALayer()])
+
+    model = DeepseekV4ForCausalLM()
+    with tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_CHIP_SPLIT.override(enabled):
+        n = qb_rope_pair.prepare_model(model)
+    return n, built, model
+
+
+def test_prepare_model(monkeypatch):
+    dp8 = N(attn_dp_size=8, attn_tp_size=1, pp_size=1)
+    pairs = [((0, (c // 2,)), c % 2) for c in range(8)]
+    n, built, model = _prepare(monkeypatch, parallel=dp8, locations=pairs)
+    a, b = model.layers
+    ids = getattr(a, qb_rope_pair.IDS_ATTR)
+    assert n == 2 and built == [(8, 1), (8, 1)]
+    assert ids is getattr(b, qb_rope_pair.IDS_ATTR)  # one shared tensor
+    assert ids.tolist() == [2, 1] and ids.dtype == torch.int32  # rank 3
+    assert qb_rope_pair.IDS_ATTR not in dict(a.state_dict())  # non-persistent
+    singles = [((0, (c,)), 0) for c in range(8)]
+    assert _prepare(monkeypatch, parallel=dp8, locations=singles)[:2] == (0, [])
+    tp2 = N(attn_dp_size=4, attn_tp_size=2, pp_size=1)
+    assert _prepare(monkeypatch, parallel=tp2, locations=pairs)[:2] == (0, [])
+    off = _prepare(monkeypatch, parallel=dp8, locations=pairs, enabled=False)
+    assert off[:2] == (0, [])
+
+
+def _ids_bound(tree: pathlib.Path, value: int) -> list[str]:
+    found = []
+    for path in tree.rglob("*.py"):
+        mod = ast.parse(path.read_text())
+        for node in ast.walk(mod):
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                targets = (
+                    node.targets if isinstance(node, ast.Assign) else [node.target]
+                )
+                if any(
+                    isinstance(t, ast.Name) and t.id.endswith("COLLECTIVE_ID")
+                    for t in targets
+                ) and isinstance(node.value, ast.Constant):
+                    if node.value.value == value:
+                        found.append(str(path.relative_to(tree)))
+            elif isinstance(node, ast.keyword) and node.arg == "collective_id":
+                if isinstance(node.value, ast.Constant) and node.value.value == value:
+                    found.append(str(path.relative_to(tree)))
+    return found
+
+
+def test_collective_id_14_is_chip_pair_only():
+    assert set(_ids_bound(ROOT, 14)) == {"kernels/chip_pair.py"}
+    # Positive control: the scan sees the o-proj pair kernel's 13.
+    assert "kernels/dsv41_output_projection_pair.py" in _ids_bound(ROOT, 13)
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

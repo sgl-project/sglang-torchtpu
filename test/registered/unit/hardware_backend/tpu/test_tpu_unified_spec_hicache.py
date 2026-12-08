@@ -23,7 +23,7 @@ from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative import base_spec_worker as bsw
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm as SA
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu import kv_pool_host as kph
 from sglang_tpu import unified_kv_pool as ukp
 from sglang_tpu.hooks import draft_kv_pool as dkp_hooks
@@ -31,7 +31,7 @@ from sglang_tpu.kv_pool import TpuBlockMajorMHATokenToKVPool, TpuFusedMHATokenTo
 from sglang_tpu.tpu_dma_hicache import page_major_tensors as pm_tensors
 from sglang_tpu.tpu_dma_hybrid_cache_controller import TpuDMAHybridCacheController
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_tpu_ci(est_time=3, suite="stage-a-test-tpu-unit", chips=1)
 
 
 def _load(rel: str):

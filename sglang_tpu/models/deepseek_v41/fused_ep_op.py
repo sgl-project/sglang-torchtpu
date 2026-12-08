@@ -135,8 +135,10 @@ W1, W2, W1_SCALE, W2_SCALE, RANK = (
     "_fused_ep_w2_scale",
     "_fused_ep_rank",
 )
-# int32 [E, 1] logical -> physical slot table of a placed layer (expert_layout).
+# int32 [E, R] logical -> physical slot table of a placed layer (expert_layout).
 EXPERT_SLOT = "_fused_ep_expert_slot"
+# The same table with each expert's home copy only (replica layouts).
+EXPERT_SLOT_HOME = "_fused_ep_expert_slot_home"
 
 _DEFAULT_MESH_AXIS = "ep"
 _EXPERTS_PER_CHUNK = 8
@@ -871,6 +873,23 @@ def _expert_layout_ok(experts, hidden: int, logical: int) -> bool:
     return _gmm_fp4_layout(experts, hidden, logical)
 
 
+def _local_experts_match(moe: torch.nn.Module, ep: int) -> bool:
+    """n_local x EP == n_routed, or a placed layer holds its layout's slots
+    (a replica layout lists more than n_routed / EP a rank)."""
+    from sglang_tpu.models.deepseek_v41 import expert_layout
+
+    n_local = int(getattr(moe.experts, "num_local_experts", -1))
+    layout = expert_layout.active_layout()
+    layer_id = int(getattr(moe.experts, "layer_id", moe.layer_id))
+    if (
+        layout is not None
+        and getattr(moe.experts, expert_layout.LAYOUT_RANK_ATTR, None) is not None
+        and layer_id in layout
+    ):
+        return n_local == expert_layout.slots_per_shard(layout, layer_id)
+    return n_local * int(ep) == int(moe.config.n_routed_experts)
+
+
 def unmet_layer_requirements(
     moe: torch.nn.Module, *, ep: int, multimodal_enabled: Optional[bool]
 ) -> list[str]:
@@ -915,7 +934,7 @@ def unmet_layer_requirements(
         ),
         (
             "routed experts split evenly over EP",
-            int(getattr(experts, "num_local_experts", -1)) * ep == n_routed,
+            _local_experts_match(moe, ep),
         ),
         (
             "layer not prepared for fused_moe_decode",
@@ -997,14 +1016,24 @@ def prepare_moe_layer_for_fused_ep(
             "loaded in layout order; draft layers must load in logical order"
         )
     if placed:
-        filled = getattr(moe.experts, expert_layout.FILLED_ATTR, set())
         n_local = int(moe.experts.num_local_experts)
-        if int(placed_rank) != int(ep_rank) or len(filled) != n_local:
+        missing = expert_layout.unfilled(moe.experts, n_local)
+        if int(placed_rank) != int(ep_rank) or missing:
             raise ValueError(
-                f"expert layout: MoE layer {getattr(moe, 'layer_id', '?')} loaded "
-                f"{len(filled)} of {n_local} layout slots (loader rank "
+                f"expert layout: MoE layer {getattr(moe, 'layer_id', '?')} left "
+                f"layout slots unloaded {missing} of {n_local} (loader rank "
                 f"{placed_rank}, ep rank {ep_rank})"
             )
+    layer_id = getattr(moe.experts, "layer_id", getattr(moe, "layer_id", None))
+    replicas = placed and expert_layout.slots_per_shard(
+        expert_layout.active_layout(), layer_id
+    ) > int(config.n_routed_experts) // int(ep)
+    if replicas and expert_layout.routing_mode() == "gate":
+        # Router columns can't hold an expert twice: top-k would pick both.
+        raise ValueError(
+            f"expert layout: layer {layer_id} has replica slots, which need "
+            "SGLANG_TPU_DSV41_FUSED_EP_LAYOUT_ROUTING=slot"
+        )
     if placed and expert_layout.routing_mode() == "gate":
         # Router columns in slot order: the kernel routes physical ids itself.
         expert_layout.permute_router_to_slots(
@@ -1072,12 +1101,18 @@ def prepare_moe_layer_for_fused_ep(
         experts.register_buffer(name, tensor, persistent=False)
     experts.register_buffer(RANK, rank, persistent=False)
     if placed:
-        table = expert_layout.expert_slot_table(
-            expert_layout.active_layout(),
-            getattr(experts, "layer_id", getattr(moe, "layer_id", None)),
-            int(config.n_routed_experts),
-        )
+        layout = expert_layout.active_layout()
+        n_routed = int(config.n_routed_experts)
+        table = expert_layout.expert_slot_table(layout, layer_id, n_routed)
         experts.register_buffer(EXPERT_SLOT, table.to(device), persistent=False)
+        # Same width, home copies only: buckets below REPLICA_MIN_ROWS route
+        # as the permutation would (a split decode expert costs both owners a visit).
+        home = expert_layout.expert_slot_table(
+            layout, layer_id, n_routed, home_only=True
+        )
+        experts.register_buffer(EXPERT_SLOT_HOME, home.to(device), persistent=False)
+        if replicas:
+            _log_replica_layer(layer_id, int(table.shape[1]))
 
     setattr(moe, _KEY_ATTR, key)
     setattr(moe, _RANK_ATTR, int(ep_rank))
@@ -1487,12 +1522,48 @@ def apply_fused_ep(
     # one has 13: (..., placed, with_load, shared_limit).
     placed, with_load = key[10:12] if len(key) >= 12 else (False, False)
     if placed:
-        args.append(getattr(experts, EXPERT_SLOT))
+        args.append(getattr(experts, _slot_table_name(moe, hidden_states.shape[0])))
     if with_load:
         raise NotImplementedError("expert_load needs the routed-count diagnostic")
     if key_has_shared(key):
         args.extend(shared_inop_operands(moe))
     return op(*args)
+
+
+def _slot_table_name(moe: torch.nn.Module, rows: int) -> str:
+    """The replica table for calls of at least REPLICA_MIN_ROWS rows a rank
+    (prefill; any dispatch), else the home table; one table for a permutation."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    table = getattr(moe.experts, EXPERT_SLOT)
+    if table.shape[1] == 1:
+        return EXPERT_SLOT
+    min_rows = tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_REPLICA_MIN_ROWS.get()
+    return EXPERT_SLOT if 0 < min_rows <= rows else EXPERT_SLOT_HOME
+
+
+# Smallest REPLICA_MIN_ROWS a replica layout accepts (0 = home copies only):
+# decode / verify buckets must route home copies, since splitting a decode
+# expert's 1-2 rows over two owners costs both a visit (c256 measured +5-15 us
+# per layer at 96 rows). Above every served decode bucket (<= 96 rows a rank).
+REPLICA_MIN_ROWS_FLOOR = 256
+
+
+def _log_replica_layer(layer_id, width: int) -> None:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    min_rows = tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_REPLICA_MIN_ROWS.get()
+    if 0 < min_rows < REPLICA_MIN_ROWS_FLOOR:
+        raise ValueError(
+            f"SGLANG_TPU_DSV41_FUSED_EP_REPLICA_MIN_ROWS={min_rows}: decode buckets "
+            f"must route home copies; use 0 or >= {REPLICA_MIN_ROWS_FLOOR}"
+        )
+    logger.info(
+        "[dsv41] site=fused_ep_replicas layer=%s copies=%d replica_min_rows=%d",
+        layer_id,
+        width,
+        tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_REPLICA_MIN_ROWS.get(),
+    )
 
 
 def key_has_shared(key: tuple) -> bool:
@@ -1571,15 +1642,11 @@ def push_pad_rows(t_local: int, key: tuple, *, log: bool = True) -> int:
     dispatch, bound = key[8], key[9]
     if dispatch == fe.DISPATCH:
         return t_local
-    from sglang_tpu.envs import envs as tpu_envs
-
-    spec = tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS.get() or ""
-    buckets = sorted(int(b) for b in spec.replace(" ", "").split(",") if b)
-    bigger = [b for b in buckets if b >= t_local]
+    bigger = [b for b in fe.push_pad_buckets() if b >= t_local]
     rows = bigger[0] if bigger else t_local
     if dispatch == fe.DISPATCH_AUTO and rows > bound:
         return t_local  # auto all-gathers this shape
-    if log and rows != t_local:
+    if log:
         _log_pad_once(t_local, rows)
     return rows
 
@@ -1619,10 +1686,11 @@ def _log_draft_engagement(
 def _log_draft_forward_once(
     moe: torch.nn.Module, forward_batch, *, t_local: int, key: tuple
 ) -> None:
-    """Eager forwards only (log_draft_programs logs the compiled ones): under
-    torch.compile, logging and the module-level set would break the graph or
-    guard on the set."""
-    if torch.compiler.is_compiling():
+    """Skipped only under Dynamo, where logging and the module-level set would
+    break the graph or guard on the set. direct_compile sets torch.compiler's
+    is_compiling flag while it traces the served forward, so that check would
+    silence the line there."""
+    if torch.compiler.is_dynamo_compiling():
         return
     if (moe.layer_id, t_local) in _DRAFT_LOGGED:
         return
@@ -1643,12 +1711,20 @@ def _log_draft_forward_once(
 
 
 def _log_pad_once(t_local: int, rows: int) -> None:
-    # Eager forwards only, as _log_draft_forward_once.
-    if torch.compiler.is_compiling():
+    # Skipped only under Dynamo, as _log_draft_forward_once.
+    if torch.compiler.is_dynamo_compiling():
         return
     if t_local not in _PAD_LOGGED:
         _PAD_LOGGED.add(t_local)
-        logger.info("push MoE pad rows: t_local=%d -> %d", t_local, rows)
+        logger.info(
+            "[moe] site=push_pad_rows used=%s t_local=%d rows=%d%s",
+            rows != t_local,
+            t_local,
+            rows,
+            ""
+            if rows != t_local
+            else " reason=no larger PAD_ROWS bucket or t_local in the set",
+        )
 
 
 def forward_fused_ep_moe(

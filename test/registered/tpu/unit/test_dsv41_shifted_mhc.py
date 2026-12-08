@@ -17,10 +17,12 @@ from sglang_tpu.models.deepseek_v41.kernels.mhc import shifted_post_pre_rms as k
 from sglang_tpu.models.deepseek_v41.ops import mhc as ops
 from sglang_tpu.pallas_export import get_pallas_tpu_device_kind
 
+# Nightly only: ~71 s in the single-chip phase, too slow for the 45-minute
+# TPU PR gate (execution budget) on this branch.
 register_tpu_ci(
-    est_time=300,
-    suite="stage-a-test-tpu-unit",
-    chips=1,
+    est_time=90,
+    suite="nightly-tpu-4-v7",
+    nightly=True,
     labels=["singlehost", "deepseek-v4.1-flash", "accuracy", "compile"],
 )
 
@@ -279,3 +281,174 @@ def test_unsupported_token_bucket_falls_back(tpu, tokens):
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
+
+
+def _seam_inputs(tokens, qa, seed=7):
+    keys = jax.random.split(jax.random.key(seed), 12)
+    normal = jax.random.normal
+    args = (
+        (normal(keys[0], (tokens, D)) * 0.5).astype(jnp.bfloat16),
+        (normal(keys[1], (tokens, M * D)) * 0.5).astype(jnp.bfloat16),
+        jax.nn.sigmoid(normal(keys[2], (tokens, M))) * 2,
+        jax.nn.softmax(normal(keys[3], (tokens, M, M)), axis=-1),
+        (normal(keys[4], (M * D, 128)) * 0.01).astype(jnp.bfloat16),
+        jnp.array([0.1, 0.2, 0.3], jnp.float32),
+        normal(keys[5], (M * (M + 2),)) * 0.1,
+        jax.nn.sigmoid(normal(keys[6], (tokens, M))) + HC_EPS,
+        (1 + 0.1 * normal(keys[7], (D,))).astype(jnp.bfloat16),
+    )
+    if qa:
+        args += (
+            (normal(keys[8], (D, 1792)) * 8).astype(jnp.float8_e4m3fn),
+            jax.random.uniform(keys[9], (1792,), minval=1e-4, maxval=1e-3),
+            1 + 0.1 * normal(keys[10], (1280,)),
+            1 + 0.1 * normal(keys[11], (512,)),
+        )
+    return args
+
+
+def _seam_chain(qa, *args):
+    """Three chained seams: each takes the previous value, residual and gates."""
+    from sglang_tpu.models.deepseek_v41 import qa_chain_op
+
+    y, residual, post, comb, packed, scale, base, pre, norm = args[:9]
+    results = []
+    for _ in range(3):
+        if qa:
+            outs = qa_chain_op._boundary_qa(
+                y,
+                residual,
+                post,
+                comb,
+                packed,
+                scale,
+                base,
+                pre,
+                norm,
+                *args[9:],
+                RMS_EPS,
+                HC_EPS,
+                SINKHORN_ITERS,
+                NORM_EPS,
+                1280,
+                1e-6,
+            )
+        else:
+            outs = kernel._shifted_jax(
+                y,
+                residual,
+                post,
+                comb,
+                packed,
+                scale,
+                base,
+                pre,
+                norm,
+                RMS_EPS,
+                HC_EPS,
+                SINKHORN_ITERS,
+                NORM_EPS,
+            )
+        residual, post, comb, y, pre = outs[:5]
+        results.extend(outs)
+    return results
+
+
+@pytest.mark.parametrize(
+    "tokens,six_rows,qa",
+    [(t, False, False) for t in (16, 48, 64)]
+    + [(t, True, qa) for t in (6, 12, 24) for qa in (False, True)]
+    + [(t, False, True) for t in (16, 48)],
+)
+def test_unpinned_seam_inputs_are_bitwise_identical(tokens, six_rows, qa, monkeypatch):
+    """SGLANG_TPU_DSV41_DECODE_VMEM_SEAM only moves x's memory space: three
+    chained seams return the same bits as the HBM-pinned form."""
+    if jax.default_backend() != "tpu" or "7" not in jax.devices()[0].device_kind:
+        pytest.skip("TPU7x JAX backend (TPU CI)")
+    from sglang_tpu.envs import envs as tpu_envs
+
+    monkeypatch.setenv("SGLANG_TPU_DSV41_MHC_SIX_ROWS", "1" if six_rows else "0")
+    args = _seam_inputs(tokens, qa)
+    outs = []
+    for on in (False, True):
+        with tpu_envs.SGLANG_TPU_DSV41_DECODE_VMEM_SEAM.override(on):
+            outs.append(jax.jit(lambda *a: _seam_chain(qa, *a))(*args))
+    for ref, got in zip(*outs, strict=True):
+        assert ref.shape == got.shape and ref.dtype == got.dtype
+        np.testing.assert_array_equal(
+            np.ascontiguousarray(ref).view(np.uint8),
+            np.ascontiguousarray(got).view(np.uint8),
+        )
+
+
+def _poison_vmem(megabytes=48):
+    """Fill most of VMEM with 0x11 bytes (finite in fp8 e4m3fn, bf16 and f32), so
+    a later kernel that reads a weight chunk it never waited for computes on
+    them instead of the bytes an earlier kernel left at the same offset."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    rows, block = megabytes * 1024 * 1024 // (128 * 4), 512
+
+    def kernel(out_ref, scratch):
+        def fill(i, carry):
+            scratch[pl.ds(i * block, block), :] = jnp.full(
+                (block, 128), 0x11111111, jnp.int32
+            )
+            return carry
+
+        jax.lax.fori_loop(0, rows // block, fill, 0)
+        out_ref[...] = scratch[pl.ds(rows - 8, 8), :]
+
+    pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((8, 128), jnp.int32),
+        scratch_shapes=[pltpu.VMEM((rows, 128), jnp.int32)],
+        compiler_params=pltpu.CompilerParams(
+            vmem_limit_bytes=(megabytes + 8) * 1024 * 1024
+        ),
+    )().block_until_ready()
+
+
+@pytest.mark.parametrize(
+    "tokens,rope,six_rows,seam",
+    [(t, rope, False, False) for t in (6, 12, 24, 48, 96) for rope in (False, True)]
+    + [(t, rope, True, True) for t in (6, 12, 24) for rope in (False, True)]
+    + [(48, True, False, True)],
+)
+def test_qa_overlap_is_bitwise_identical(tokens, rope, six_rows, seam, monkeypatch):
+    """SGLANG_TPU_DSV41_MHC_QA_OVERLAP only moves DMA issue points and where the
+    qa epilogue runs: _boundary_qa(_rope) returns the same bits as flag off.
+    The flag-on arm runs first, each after VMEM is poisoned, so a missing qa
+    weight wait reads the poison rather than a stale copy of the weight."""
+    if jax.default_backend() != "tpu" or "7" not in jax.devices()[0].device_kind:
+        pytest.skip("TPU7x JAX backend (TPU CI)")
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.models.deepseek_v41 import qa_chain_op
+
+    monkeypatch.setenv("SGLANG_TPU_DSV41_MHC_SIX_ROWS", "1" if six_rows else "0")
+    monkeypatch.setenv("SGLANG_TPU_DSV41_DECODE_VMEM_SEAM", "1" if seam else "0")
+    args = _seam_inputs(tokens, qa=True)
+    if rope:
+        keys = jax.random.split(jax.random.key(11), 2)
+        angles = jax.random.uniform(keys[0], (4096, 32), maxval=6.3)
+        args += (
+            jax.random.randint(keys[1], (tokens,), 0, 4096, jnp.int32),
+            jnp.concatenate([jnp.cos(angles), jnp.sin(angles)], axis=1),
+        )
+    boundary = qa_chain_op._boundary_qa_rope if rope else qa_chain_op._boundary_qa
+    tail = (RMS_EPS, HC_EPS, SINKHORN_ITERS, NORM_EPS, 1280, 1e-6)
+    outs = {}
+    for on in (True, False):
+        _poison_vmem()
+        with tpu_envs.SGLANG_TPU_DSV41_MHC_QA_OVERLAP.override(on):
+            outs[on] = jax.block_until_ready(
+                jax.jit(lambda *a: boundary(*a, *tail))(*args)
+            )
+    for ref, got in zip(outs[False], outs[True], strict=True):
+        assert ref.shape == got.shape and ref.dtype == got.dtype
+        assert not np.isnan(np.asarray(ref, np.float32)).any()
+        np.testing.assert_array_equal(
+            np.ascontiguousarray(ref).view(np.uint8),
+            np.ascontiguousarray(got).view(np.uint8),
+        )

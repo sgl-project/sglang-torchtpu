@@ -10,7 +10,7 @@ import torch.nn.functional as F
 from PIL import Image
 
 from sglang.srt.configs.muse_spark import MuseSparkVisionConfig
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu.models.muse_spark_vision import (
     _patch_grid_positions,
     prepare_vision_input,
@@ -21,7 +21,7 @@ from sglang_tpu.multimodal.muse_spark_processor import (
     preprocess_image,
 )
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_tpu_ci(est_time=10, suite="stage-a-test-tpu-unit", chips=1)
 
 
 class TestMuseVision(unittest.TestCase):

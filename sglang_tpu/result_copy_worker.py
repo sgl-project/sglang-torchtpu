@@ -1,13 +1,21 @@
 from __future__ import annotations
 
+import logging
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Optional
 
 import torch
 
-from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.managers.utils import GenerationBatchResult, _async_d2h
 from sglang.srt.speculative.eagle_info import EagleDraftInput
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.speculative.draft_info import HostPaddedDraftInput
+from sglang_tpu.experimental.speculative.packed_result import (
+    PackedResult,
+    copy_packed_result,
+)
+
+logger = logging.getLogger(__name__)
 
 
 class TpuAsyncCopyEvent:
@@ -65,6 +73,15 @@ class TPUAsyncCopyWorker:
 
     def __init__(self, copy_draft_tail: bool = False) -> None:
         self.copy_draft_tail = copy_draft_tail
+        # SGLANG_TPU_SYNC_DRAFT_TAIL_D2H: read once per worker; the tail copy blocks
+        # the copy thread, so a failed transfer raises into copy_done.synchronize()
+        # (query() reports a failed submission as done so its caller synchronizes and
+        # sees the error; KvFreeFence.on_forward_done synchronizes before releasing).
+        self.sync_draft_tail = (
+            copy_draft_tail and tpu_envs.SGLANG_TPU_SYNC_DRAFT_TAIL_D2H.get()
+        )
+        if self.sync_draft_tail:
+            logger.info("[tpu] site=sync_draft_tail_d2h used=True")
         self.device_module = torch.get_device_module("tpu")
         self.device_index = torch.accelerator.current_device_index()
         # TPU events track work by stream. Keep copy events from capturing
@@ -85,13 +102,17 @@ class TPUAsyncCopyWorker:
         Consumers must call result.copy_done.synchronize() before reading the results.
         """
         event = result.copy_done
+        # SGLANG_TPU_DSV41_PACKED_RESULT_D2H: the packed result is also the tail.
+        packed = getattr(result, "_tpu_packed_result", None)
         tail = _draft_tail(result) if self.copy_draft_tail else None
+        if packed is not None:
+            tail = None
         if tail is not None and tail._base is not None:
             # A view of a pool the next step donates: clone it here, on the scheduler's
             # stream ahead of that step, so the copy thread never reads a donated buffer.
             tail = tail.clone()
         submitted = self.executor.submit(
-            self._copy, result, tail, return_logprob, return_hidden_states
+            self._copy, result, tail, return_logprob, return_hidden_states, packed
         )
         result.copy_done = TpuAsyncCopyEvent(event, submitted)
 
@@ -106,17 +127,38 @@ class TPUAsyncCopyWorker:
         tail: Optional[torch.Tensor],
         return_logprob: bool,
         return_hidden_states: bool,
+        packed: Optional[PackedResult] = None,
     ) -> Optional[torch.Tensor]:
         with (
             torch.accelerator.device_index(self.device_index),
             self.device_module.stream(self.stream),
         ):
+            if packed is not None:
+                # One D2H and one record. The packed tensor is the commit's KV
+                # fence tail, so copy_done covers that write as the tail copy did.
+                host = copy_packed_result(
+                    result,
+                    packed,
+                    return_logprob,
+                    return_hidden_states,
+                    d2h=_async_d2h,
+                )
+                if host is not None:
+                    return host
+                # Fields the pack lacks: copy unpacked, the packed tensor as tail.
+                # Whole (R * W + R + 1 int64s at most), not a slice: an eager
+                # device slice here would be an unwarmed serving program.
+                tail = packed.tensor if self.copy_draft_tail else None
             # EAGLE draft-extend runs after verify and writes draft KV; copying
             # one of its outputs makes copy_done cover it. The fence rejects
             # algorithms whose KV writes follow every copied tensor (see
             # supports_kv_free_fence). The returned copy stays referenced by
             # the submission future.
-            draft_tail = None if tail is None else tail.to("cpu", non_blocking=True)
+            draft_tail = (
+                None
+                if tail is None
+                else tail.to("cpu", non_blocking=not self.sync_draft_tail)
+            )
             # copy_to_cpu calls result.copy_done.record() after issuing the copies.
             result.copy_to_cpu(return_logprob, return_hidden_states)
             return draft_tail

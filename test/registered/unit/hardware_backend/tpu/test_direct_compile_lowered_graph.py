@@ -110,15 +110,19 @@ def _shared_compiler(rank=0, size=2):
     compiler.group = None
     compiler.rank = rank
     compiler.size = size
+    compiler.global_rank = rank
+    compiler.world_size = size
     compiler.verify_spmd_safe = False
     compiler.submissions = {}
     compiler.mlirs = {}
     compiler.argument_layouts = {}
-    compiler._estimate = None
+    compiler._profile = None  # no trace-cost profile: round-robin owners
+    compiler._planned_owner = {}
     compiler._estimated_load = [0.0] * size
     compiler.trace_seconds = {}
     compiler.directory = None
     compiler._serializer = None
+    compiler._verification_group = None
     return compiler
 
 

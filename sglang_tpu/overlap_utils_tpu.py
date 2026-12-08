@@ -209,6 +209,13 @@ def resolve_device_accept_seq_lens_tpu(
 ) -> bool:
     if resolve_direct_handoff_tpu(future_map, batch):
         return True
+    from sglang_tpu.experimental.speculative.relay_pad import PaddedSpecFutureMap
+
+    if isinstance(future_map, PaddedSpecFutureMap) and future_map.defers_resolve(batch):
+        # SGLANG_TPU_DSV41_RELAY_PAD: the worker gathers its bucket state itself;
+        # a live-count gather would compile per request count.
+        batch.seq_lens = None
+        return True
     if uses_host_batch(batch) and _keeps_committed_host_lens(batch.spec_info):
         # The verify window was planned from the committed host lengths; reading
         # the published lengths back would reintroduce the sync it avoids.

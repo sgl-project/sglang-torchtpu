@@ -8,6 +8,7 @@ imported. libtpu reads ``LIBTPU_INIT_ARGS`` at load time.
 from __future__ import annotations
 
 import os
+import threading
 
 from sglang_tpu._logging import get_logger
 
@@ -121,6 +122,99 @@ def _set_renamed_compilation_cache_envs() -> list[str]:
     return added
 
 
+_FORI_REMAINDER_NEEDLE = "elif has_dynamic_remainder:"
+_FORI_REMAINDER_FIX = "elif has_dynamic_remainder and unroll != 1:"
+_FORI_LOCK = threading.Lock()
+
+
+def _install_fori_no_remainder() -> tuple[str, bool]:
+    """Install the edited lowering: ("" if in effect else why not, whether this
+    call decided it). A decision is kept on the lowering module per original
+    function, so repeated calls neither redo the work nor log again.
+
+    Every step is guarded: an optional optimization must never fail startup.
+    The function and the marker change only after the rebuilt function exists
+    and still reads ``unroll``, so a renamed parameter can't fail at trace time.
+    """
+    try:
+        import __future__
+
+        import inspect
+        import textwrap
+
+        from jax._src.pallas.mosaic import lowering
+
+        if getattr(lowering, "_sglang_tpu_fori_no_remainder", False):
+            return "", False
+        original = lowering._lower_jaxpr_to_for_loop
+        failed = getattr(lowering, "_sglang_tpu_fori_failed", None)
+        if failed is not None and failed[0] is original:
+            return failed[1], False
+    except Exception as error:  # noqa: BLE001 - JAX unavailable or moved
+        return f"{type(error).__name__}: {error}"[:200], True
+    try:
+        lines, first_line = inspect.getsourcelines(original)
+        source = textwrap.dedent("".join(lines))
+        if source.count(_FORI_REMAINDER_NEEDLE) != 1:
+            raise ValueError("lowering source changed")
+        namespace: dict = {}
+        exec(  # noqa: S102 - JAX's own function source, one guarded edit
+            compile(
+                # Leading newlines keep tracebacks on lowering.py's own lines.
+                "\n" * (first_line - 1)
+                + source.replace(_FORI_REMAINDER_NEEDLE, _FORI_REMAINDER_FIX),
+                getattr(lowering, "__file__", None) or "<pallas mosaic lowering>",
+                "exec",
+                flags=__future__.annotations.compiler_flag,
+                dont_inherit=True,
+            ),
+            lowering.__dict__,
+            namespace,
+        )
+        rebuilt = namespace["_lower_jaxpr_to_for_loop"]
+        if "unroll" not in rebuilt.__code__.co_varnames:
+            raise ValueError("lowering no longer has an unroll local")
+    except Exception as error:  # noqa: BLE001 - any failure leaves JAX untouched
+        reason = f"{type(error).__name__}: {error}"[:200]
+        lowering._sglang_tpu_fori_failed = (original, reason)
+        return reason, True
+    lowering._lower_jaxpr_to_for_loop = rebuilt
+    lowering._sglang_tpu_fori_no_remainder = True
+    return "", True
+
+
+def apply_pallas_fori_no_remainder() -> bool:
+    """SGLANG_TPU_PALLAS_FORI_NO_REMAINDER: drop the dead fori_loop remainder.
+
+    JAX 0.11's Pallas Mosaic lowering (``_lower_jaxpr_to_for_loop``) emits a
+    remainder ``scf.for`` for every dynamic-bound ``fori_loop``, also at
+    ``unroll=1``, where the main loop covers every trip and the remainder runs
+    zero times but carries a second copy of the body into the kernel. The
+    function is re-built from its own source with the remainder gated on
+    ``unroll != 1``; results are bit-identical. Must run before any Pallas
+    kernel is traced: apply_tpu_env_overrides (every process) and the CPU
+    export (pallas_export.tpu_info_for_cpu_export) call it; repeat calls are
+    cheap and silent. Logs once and leaves JAX untouched if the source no
+    longer matches (a JAX change). Returns whether the patch is in effect when
+    the env is on; with the env off it returns False and touches nothing (an
+    already-installed patch stays for the process lifetime).
+    """
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_PALLAS_FORI_NO_REMAINDER.get():
+        return False
+    with _FORI_LOCK:
+        reason, decided = _install_fori_no_remainder()
+    if decided:
+        logger.info(
+            "[dsv41] site=pallas_fori_no_remainder used=%s pid=%d%s",
+            not reason,
+            os.getpid(),
+            f" reason={reason}" if reason else "",
+        )
+    return not reason
+
+
 def apply_tpu_env_overrides() -> None:
     """Apply TPU env overrides."""
     os.environ.setdefault("TORCH_TPU_ALLOW_LEGACY_DEVICE_APIS", "1")
@@ -146,6 +240,8 @@ def apply_tpu_env_overrides() -> None:
         logger.debug(
             "TPU env_override: LIBTPU_INIT_ARGS already has the override flags"
         )
+    # Last: env and LIBTPU flags are final before JAX is imported (env on only).
+    apply_pallas_fori_no_remainder()
 
 
 def apply_small_kv_pool_vmem_prefetch_override(

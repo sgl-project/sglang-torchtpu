@@ -765,6 +765,36 @@ def _push_gathered(idx, me, kw):
     )
 
 
+@pytest.mark.parametrize("n", [1, 7, 72, 384])
+def test_cumsum_small_equals_jnp_cumsum(n):
+    """SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_TRIMS' masked-sum segment ends
+    equal jnp.cumsum (the drafter's 72 experts and the target's 384)."""
+    counts = jnp.asarray(np.random.default_rng(n).integers(0, 97, n), jnp.int32)
+    got = push_host._cumsum_small(counts)
+    assert got.dtype == jnp.int32
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(jnp.cumsum(counts)))
+
+
+@pytest.mark.parametrize(
+    "t_local,topk,e_total", [(16, 6, 384), (48, 6, 384), (16, 3, 72)]
+)
+def test_local_sort_masked_cumsum_is_the_same_sort(t_local, topk, e_total):
+    """local_sort_tokens with masked_cumsum: the same rows and segment starts,
+    pairs routed nowhere included."""
+    rng = np.random.default_rng(t_local + e_total)
+    pairs = np.stack([rng.permutation(e_total)[:topk] for _ in range(t_local)])
+    pairs[rng.random(t_local) < 0.3] = e_total
+    pairs = jnp.asarray(pairs.reshape(-1), jnp.int32)
+    counts = jnp.asarray(
+        np.bincount(np.asarray(pairs), minlength=e_total + 1)[:e_total]
+    )
+    kw = dict(e_total=e_total, topk=topk, bf16_counts=True)
+    want = push_host.local_sort_tokens(pairs, counts, **kw)
+    got = push_host.local_sort_tokens(pairs, counts, masked_cumsum=True, **kw)
+    for a, b in zip(got, want):
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+
 @pytest.mark.parametrize("n,scale_rows", [(768, 11), (3072, 11), (4096, 21)])
 def test_push_scale_slab_onehot_equals_the_scatter(n, scale_rows):
     """The one-hot scale slab is the drop-mode scatter-add bit for bit when
@@ -862,6 +892,17 @@ def test_push_pair_tables_kernel_matches_the_xla_plan(t_local, topk, skew):
         np.testing.assert_array_equal(
             np.asarray(slab).view(np.int32).reshape(-1), np.asarray(want_slab)
         )
+        # SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_TRIMS' split exchange hands the
+        # kernel only the payload's rows 0..1: the same outputs, bit for bit.
+        cut = build_pair_tables(
+            out[:, :2], *tables, jnp.int32(me), ep=ep, t_local=t_local,
+            topk=topk, block=kw["block"], e_total=e_total,
+            scale_rows=scale_rows, interpret=True,
+        )  # fmt: skip
+        for a, b in zip(cut, (pos, mir, slab)):
+            np.testing.assert_array_equal(
+                np.asarray(a).view(np.int32), np.asarray(b).view(np.int32)
+            )
 
 
 # Prefill-sized steps: the served mixed step (t_local 1024), a step whose

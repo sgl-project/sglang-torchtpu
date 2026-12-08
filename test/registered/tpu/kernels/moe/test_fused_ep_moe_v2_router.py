@@ -139,6 +139,30 @@ def test_the_bias_moves_the_selection_and_not_the_weights(interpret):
     )
 
 
+@pytest.mark.parametrize("rows", [1024, 2048])
+def test_single_row_tile_selection_matches_the_256_row_tiles(
+    rows, interpret, monkeypatch
+):
+    """The push layers' 256-row request at 1024 and 2048 rows runs one row tile
+    (_SELECTOR_ROW_TILES); each row's selection is independent of the tiling,
+    so ids and weights equal the 256-row grid's bit for bit, NaN rows and ties
+    included."""
+    monkeypatch.setenv("SGLANG_TPU_DSV41_ROUTER_1024_ROW_TILE", "1")
+    assert (
+        router_ops._selector_row_tiles((rows, 384, 6, 256))[(rows, 384, 6, 256)] == rows
+    )
+    scores = _scores(rows, seed=rows, experts=384)
+    scores[::97] = np.nan
+    scores[1::89, [5, 200, 383]] = 2.0
+    weights = _scores(rows, seed=rows + 1, experts=384)
+    got = _select(scores, weights, topk=6, block_rows=256, interpret=interpret)
+    monkeypatch.setattr(router_ops, "_SELECTOR_ROW_TILES", {})
+    monkeypatch.setattr(router_ops, "_SELECTOR_ROW_TILES_1024", {})
+    want = _select(scores, weights, topk=6, block_rows=256, interpret=interpret)
+    for a, b in zip(got, want):
+        np.testing.assert_array_equal(a.view(np.uint32), b.view(np.uint32))
+
+
 @pytest.mark.parametrize("separate_weights,partial_nan", [(False, False), (True, True)])
 def test_ties_choose_lowest_expert_across_lane_boundaries(
     separate_weights, partial_nan, interpret
@@ -419,3 +443,32 @@ if __name__ == "__main__":
     import pytest
 
     sys.exit(pytest.main([__file__]))
+
+
+def test_the_1024_row_tile_is_opt_in(monkeypatch):
+    """Off by default, so the stack bisect can switch it off; 2048 is unchanged."""
+    monkeypatch.delenv("SGLANG_TPU_DSV41_ROUTER_1024_ROW_TILE", raising=False)
+    key = (1024, 384, 6, 256)
+    assert key not in router_ops._selector_row_tiles(key)
+    assert router_ops._selector_row_tiles(key)[(2048, 384, 6, 256)] == 2048
+
+
+def test_the_1024_row_tile_logs_used_once_per_shape(monkeypatch, caplog):
+    """The stack's arm logs need one used=bool line per traced shape."""
+    monkeypatch.setenv("SGLANG_TPU_DSV41_ROUTER_1024_ROW_TILE", "1")
+    monkeypatch.setattr(router_ops, "_ROW_TILE_LOGGED", set())
+    caplog.set_level("INFO", logger=router_ops.logger.name)
+    for key in [(1024, 384, 6, 256), (1024, 384, 6, 256), (512, 384, 6, 256)]:
+        router_ops._selector_row_tiles(key)
+    lines = [
+        r.getMessage()
+        for r in caplog.records
+        if "router_1024_row_tile" in r.getMessage()
+    ]
+    assert len(lines) == 2
+    assert lines[0].endswith(
+        "[dsv41] site=router_1024_row_tile used=True t_local=1024 experts=384 topk=6"
+    )
+    assert lines[1].endswith(
+        "[dsv41] site=router_1024_row_tile used=False t_local=512 experts=384 topk=6"
+    )

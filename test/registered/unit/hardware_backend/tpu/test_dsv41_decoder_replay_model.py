@@ -21,9 +21,15 @@ how many rows share the call; the TPU kernels' row independence is the TPU
 correctness run's business.
 """
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 
-register_cpu_ci(est_time=480, suite="base-a-test-cpu")
+# Nightly only: ~386 s in the single-chip phase, too slow for the 45-minute TPU
+# PR gate (execution budget) on this branch.
+register_tpu_ci(
+    est_time=480,
+    suite="nightly-tpu-4-v7",
+    nightly=True,
+)
 
 import contextlib
 import functools

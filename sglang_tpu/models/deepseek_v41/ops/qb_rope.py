@@ -26,12 +26,45 @@ def _admits_tokens(tokens: int) -> bool:
     )
 
 
-@functools.cache
 def register_qb_rope_op():
-    from sglang_tpu.models.deepseek_v41.kernels.qb_rope import project_q
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return _register_qb_rope_op(tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_ANY_ROWS.get())
+
+
+def register_qb_rope_head_op():
+    """The per-rank op that also takes the resident head (a sixth input), or None
+    without SGLANG_TPU_DSV41_QB_ROPE_RESIDENT_HEAD."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_RESIDENT_HEAD.get():
+        return None
+    return _register_qb_rope_op(
+        tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_ANY_ROWS.get(), head=True
+    )
+
+
+@functools.cache
+def _register_qb_rope_op(any_rows: bool, head: bool = False):
+    # One op per variant: the export cache is keyed by the op and its input
+    # signature, so a flag read during tracing would reuse the other variant.
+    from sglang_tpu.models.deepseek_v41.kernels import qb_rope
     from sglang_tpu.pallas_jax_op import cpu_export_jax_op
 
-    return cpu_export_jax_op("sglang_tpu::dsv41_project_q_rope", project_q)
+    if head:
+        if any_rows:
+            return cpu_export_jax_op(
+                "sglang_tpu::dsv41_project_q_rope_any_rows_head",
+                qb_rope.project_q_any_rows_head,
+            )
+        return cpu_export_jax_op(
+            "sglang_tpu::dsv41_project_q_rope_head", qb_rope.project_q_head
+        )
+    if any_rows:
+        return cpu_export_jax_op(
+            "sglang_tpu::dsv41_project_q_rope_any_rows", qb_rope.project_q_any_rows
+        )
+    return cpu_export_jax_op("sglang_tpu::dsv41_project_q_rope", qb_rope.project_q)
 
 
 def supports_qb_rope(layer, x, positions, table) -> bool:

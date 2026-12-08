@@ -1,5 +1,6 @@
 import sys
 import threading
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
 from contextlib import contextmanager
 from threading import Event, get_ident
@@ -11,6 +12,7 @@ import torch
 
 from sglang.srt.speculative.eagle_info import EagleDraftInput
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.speculative.block_info import HostPaddedBlockDraftInput
 from sglang_tpu.result_copy_worker import (
     TpuAsyncCopyEvent,
@@ -271,6 +273,126 @@ def test_view_tail_is_cloned_on_the_submitting_thread(monkeypatch):
     assert clone_threads == [threading.current_thread()]
     view_tail.to.assert_not_called()
     assert tail is draft_tail
+
+
+def _fake_tpu_device(monkeypatch):
+    device_module = SimpleNamespace(
+        Stream=Mock(),
+        stream=lambda value: contextmanager(lambda: (yield))(),
+    )
+    monkeypatch.setattr(torch, "get_device_module", Mock(return_value=device_module))
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(
+        torch.accelerator,
+        "device_index",
+        lambda value: contextmanager(lambda: (yield))(),
+    )
+
+
+class _BoolEvent:
+    """A device event with real bool query(): unrecorded reports done, as on TPU."""
+
+    def __init__(self):
+        self.records = 0
+
+    def record(self):
+        self.records += 1
+
+    def synchronize(self):
+        pass
+
+    def query(self):
+        return True
+
+
+def _tail_result(tail):
+    draft_input = HostPaddedBlockDraftInput(
+        bonus_tokens=torch.zeros(1), new_seq_lens=torch.zeros(1)
+    )
+    draft_input.kv_fence_tail = tail
+    result = SimpleNamespace(copy_done=_BoolEvent(), next_draft_input=draft_input)
+    result.copy_to_cpu = lambda *args: result.copy_done.record()
+    return result
+
+
+@pytest.mark.parametrize("sync", [False, True])
+def test_sync_draft_tail_env_selects_the_tail_copy_mode(monkeypatch, sync):
+    """SGLANG_TPU_SYNC_DRAFT_TAIL_D2H: the tail copy blocks the copy thread
+    (non_blocking=False); unset keeps the non_blocking copy. Through submit()."""
+    _fake_tpu_device(monkeypatch)
+    tail = Mock(_base=None)
+    tail.to.return_value = host = object()
+    result = _tail_result(tail)
+    with tpu_envs.SGLANG_TPU_SYNC_DRAFT_TAIL_D2H.override(sync):
+        worker = TPUAsyncCopyWorker(copy_draft_tail=True)
+    try:
+        worker.submit(result, return_logprob=False, return_hidden_states=False)
+        assert result.copy_done.submitted.result(timeout=5) is host
+    finally:
+        worker.close()
+    tail.to.assert_called_once_with("cpu", non_blocking=not sync)
+    assert result.copy_done.event.records == 1
+    assert result.copy_done.query() is True
+
+
+def test_sync_draft_tail_failure_reaches_the_consumer(monkeypatch):
+    """A failed synchronous tail copy fails copy_done (query done, synchronize
+    raises) instead of letting the record cover an unconfirmed KV write."""
+    _fake_tpu_device(monkeypatch)
+    tail = Mock(_base=None)
+    tail.to.side_effect = RuntimeError("D2H failed")
+    result = _tail_result(tail)
+    with tpu_envs.SGLANG_TPU_SYNC_DRAFT_TAIL_D2H.override(True):
+        worker = TPUAsyncCopyWorker(copy_draft_tail=True)
+    try:
+        worker.submit(result, return_logprob=False, return_hidden_states=False)
+        done = result.copy_done
+        with pytest.raises(RuntimeError, match="D2H failed"):
+            done.submitted.result(timeout=5)
+        # query() reports the failed submission as done (a bool) so the caller
+        # synchronizes, which raises; the event was never recorded.
+        assert done.query() is True
+        with pytest.raises(RuntimeError, match="D2H failed"):
+            done.synchronize()
+        assert done.event.records == 0
+    finally:
+        worker.close()
+
+
+def test_failed_tail_copy_holds_pages_in_the_kv_free_fence(monkeypatch):
+    """The KV free fence's on_forward_done synchronizes copy_done before releasing,
+    so a failed synchronous tail copy raises there instead of freeing pages."""
+    from sglang_tpu.kv_free_fence import KVFreeFence
+
+    _fake_tpu_device(monkeypatch)
+    tail = Mock(_base=None)
+    tail.to.side_effect = RuntimeError("D2H failed")
+    result = _tail_result(tail)
+    with tpu_envs.SGLANG_TPU_SYNC_DRAFT_TAIL_D2H.override(True):
+        worker = TPUAsyncCopyWorker(copy_draft_tail=True)
+    try:
+        worker.submit(result, return_logprob=False, return_hidden_states=False)
+        fence = SimpleNamespace(
+            _in_flight=deque([(1, None, result)]),
+            _release=Mock(),
+            _maybe_log_stats=Mock(),
+            _formed=1,
+        )
+        with pytest.raises(RuntimeError, match="D2H failed"):
+            KVFreeFence.on_forward_done(fence, result)
+        fence._release.assert_not_called()
+    finally:
+        worker.close()
+
+
+def test_sync_draft_tail_needs_copy_draft_tail(monkeypatch):
+    _fake_tpu_device(monkeypatch)
+    with tpu_envs.SGLANG_TPU_SYNC_DRAFT_TAIL_D2H.override(True):
+        worker = TPUAsyncCopyWorker(copy_draft_tail=False)
+    try:
+        assert worker.sync_draft_tail is False
+    finally:
+        worker.close()
 
 
 if __name__ == "__main__":

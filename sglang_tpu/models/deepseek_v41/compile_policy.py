@@ -35,23 +35,37 @@ its dataclass fields only. V4.1's graphs are ``spmd_safe``.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import logging
 from collections.abc import Callable
 from typing import Any
 
 import torch
+from torch.utils._pytree import tree_leaves
 
+from sglang.srt.layers.cp.base import get_cp_strategy
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_forward_context
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
 from sglang.srt.runtime_context import get_parallel
-from sglang_tpu.compilation.compiled_forward_shim import CompiledForwardShim
-from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
+from sglang_tpu.compilation.compiled_forward_shim import (
+    _BS_FIELDS,
+    _DP_COUNT_FIELDS,
+    _TOKEN_FIELDS,
+    CompiledForwardShim,
+)
+from sglang_tpu.compilation.decoder_compile_policy import (
+    DecoderTpuCompilePolicy,
+    derive_local_num_token_non_padded,
+    dummy_mrope_positions,
+)
 from sglang_tpu.compilation.pending_call import PendingCall
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
-from sglang_tpu.fused_eager import fused_eager_ops, submit
-from sglang_tpu.models.deepseek_v41 import engram_host
+from sglang_tpu.fused_eager import fused_eager_ops, submit, submit_pending
+from sglang_tpu.models.deepseek_v41 import embed_rows_in_graph, engram_host
 
 logger = logging.getLogger(__name__)
 
@@ -239,14 +253,29 @@ class _EngramCompiledForwardShim(CompiledForwardShim):
     ) -> Any:
         """A forward whose Engram ids are hashed (and committed) on the device
         from the device-owned history (engram_device_history), in one op queued
-        ahead of it: no host staging, upload slot or consumer event."""
+        ahead of it: no host staging, upload slot or consumer event. Under
+        SGLANG_TPU_DSV41_ENGRAM_STAGE_IN_VERIFY a verify stages its hash inputs
+        instead, and the verify forward hashes them in its own program."""
         saved_ids = forward_batch.tpu_engram_local_ids
         saved_staged = forward_batch.tpu_engram_staged
         with torch.no_grad():
-            staged = owner.stage(input_ids, forward_batch)
+            staged = owner.stage_in_verify(input_ids, forward_batch)
+            num_staged = owner.num_layers
+            if staged is None:
+                staged = owner.stage(input_ids, forward_batch)
+                num_staged = len(staged)
         local_ids = engram_host.local_row_ids(
-            int(input_ids.shape[0]), len(staged), owner.num_cols, input_ids.device
+            int(input_ids.shape[0]), num_staged, owner.num_cols, input_ids.device
         )
+        if (
+            self.policy._extend_stage_cut
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+        ):
+            # SGLANG_TPU_DSV41_EXTEND_STAGE_CUT: an extend's hash and its history
+            # commit as one program here, in warmup and serving alike, not joined
+            # to whatever the forward's execute (serving) or warmup's input sync
+            # finds pending. The verify stage is left to its compiled stage.
+            submit_pending(tree_leaves((staged, local_ids, owner.history)))
         forward_batch.tpu_engram_staged = staged
         forward_batch.tpu_engram_local_ids = local_ids
         try:
@@ -330,6 +359,240 @@ def _log_id_clamp(rows: int, used: bool) -> None:
         )
 
 
+# What a forward's prep produces that the compiled forward takes: the padded
+# token and batch fields, the DP counts, the local non-padded count and the
+# embedding. Not orig_seq_lens (direct compile ignores it) nor the host mirror.
+_PREP_OUTPUT_FIELDS = (
+    *_TOKEN_FIELDS,
+    *(f for f in _BS_FIELDS if f not in ("orig_seq_lens", "req_pool_indices_cpu")),
+    *_DP_COUNT_FIELDS,
+    "num_token_non_padded",
+)
+
+
+def _launch_prep_tensors(forward_batch: Any) -> list:
+    """The prep outputs of ``forward_batch`` (_PREP_OUTPUT_FIELDS), with the
+    spec_info hidden states the token padding pads."""
+    out = [getattr(forward_batch, name, None) for name in _PREP_OUTPUT_FIELDS]
+    out.append(getattr(forward_batch.spec_info, "hidden_states", None))
+    return out
+
+
+def _tensor_attrs(obj: Any) -> dict[str, torch.Tensor]:
+    """The tensor attributes of a batch or spec_info (a slotted dataclass too)."""
+    if obj is None:
+        return {}
+    if dataclasses.is_dataclass(obj) and not hasattr(obj, "__dict__"):
+        items = ((f.name, getattr(obj, f.name)) for f in dataclasses.fields(obj))
+    else:
+        items = vars(obj).items()
+    return {name: v for name, v in items if isinstance(v, torch.Tensor)}
+
+
+# The fields a HOST_PADDED extend hands the prep on the host (the prompt tokens
+# with SGLANG_TPU_DSV41_HOST_PAD_PREP; the rest by the spec worker's placement).
+_HOST_PADDED_EXTEND_FIELDS = (
+    "input_ids",
+    "positions",
+    "out_cache_loc",
+    "extend_seq_lens",
+    "extend_prefix_lens",
+    "extend_start_loc",
+)
+
+
+def _to_host(t: torch.Tensor) -> torch.Tensor:
+    """A dummy field's host copy (startup only: it waits for the device)."""
+    return t.to("cpu")
+
+
+def _on_device(t: Any) -> bool:
+    return isinstance(t, torch.Tensor) and t.device.type != "cpu"
+
+
+def _host_mirror_of(mirror: Any, t: torch.Tensor) -> bool:
+    return (
+        isinstance(mirror, torch.Tensor)
+        and mirror.device.type == "cpu"
+        and mirror.shape == t.shape
+    )
+
+
+# The deployment SGLANG_TPU_DSV41_LAUNCH_PREP_CUT / _HOST_PAD_PREP are proven for
+# (the DSpark recipes): warmup's prep replay matches serving's there only.
+_SERVED_DP = 8
+
+
+# Host tensors a HOST_PAD_PREP extend keeps on the batch, consumed before the
+# compiled forward (not graph inputs).
+_HOST_PAD_PREP_HOST_FIELDS = (
+    "forward_batch.engram_history",
+    "forward_batch.encoder_swa_row_floor",
+    "forward_batch.encoder_swa_compress_rows",
+)
+
+
+def _deployment_refusals(
+    *, is_v41: bool, spec_algorithm: Any, is_draft_worker: bool
+) -> list[str]:
+    """Why this server is not the DSpark DP8 deployment the DSV4.1 flags serve:
+    DeepSeek-V4.1 with DSpark on the TPU spec worker, attention DP 8 with
+    attention TP 1 (MoE EP 8 on the target), no PP, no CP, no mixed chunk (no
+    MIXED forward), no disaggregation. Empty when it is."""
+    from sglang.srt.layers.dp_attention import deployment_attn_dp_size
+    from sglang.srt.runtime_context import get_disagg, get_schedule
+    from sglang_tpu.experimental import is_experimental_spec
+
+    parallel = get_parallel()
+    dp = deployment_attn_dp_size()
+    reasons = [
+        (not is_v41, "the model is not DeepSeek-V4.1"),
+        (
+            get_disagg().disaggregation_mode != "null",
+            "disaggregated serving is on",
+        ),
+        (
+            spec_algorithm is None
+            or not spec_algorithm.is_dspark()
+            or not is_experimental_spec(spec_algorithm),
+            "speculative decoding is not DSpark on the TPU spec worker "
+            "(SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER)",
+        ),
+        (
+            dp != _SERVED_DP or parallel.tp_size != dp,
+            f"attention is not DP {_SERVED_DP} with attention TP 1 "
+            f"(tp {parallel.tp_size}, attention DP {dp})",
+        ),
+        (
+            not is_draft_worker and parallel.moe_ep_size != parallel.tp_size,
+            f"MoE is not EP {parallel.tp_size} (EP {parallel.moe_ep_size})",
+        ),
+        (parallel.pp_size != 1, "pipeline parallelism is on"),
+        (parallel.attn_cp_size != 1, "context parallelism is on"),
+        (
+            get_schedule().enable_mixed_chunk
+            or tpu_envs.SGLANG_TPU_MIXED_VERIFY_FUSED.get(),
+            "mixed chunk (MIXED forwards) is on",
+        ),
+    ]
+    return [reason for failed, reason in reasons if failed]
+
+
+def _check_prep_flags_config(
+    *,
+    is_v41: bool,
+    tracer: str,
+    spec_algorithm: Any,
+    is_draft_worker: bool,
+    launch_prep_cut: bool,
+    host_pad_prep: bool,
+) -> None:
+    """Refuse SGLANG_TPU_DSV41_LAUNCH_PREP_CUT / _HOST_PAD_PREP outside the served
+    configuration: DeepSeek-V4.1 with DSpark on the TPU spec worker, attention DP 8
+    with attention TP 1 (MoE EP 8 on the target), no PP, no CP, no mixed chunk (no
+    MIXED forward), the direct tracer, no disaggregation, and the cut only together
+    with host padding. Elsewhere warmup
+    and serving reach the cut with different programs (device padding at live
+    shapes, host-built mixed steps), so the flags would only add launches."""
+    refused = _deployment_refusals(
+        is_v41=is_v41, spec_algorithm=spec_algorithm, is_draft_worker=is_draft_worker
+    )
+    reasons = [
+        (tracer != "direct", f"the compile tracer is {tracer!r}, not 'direct'"),
+        (
+            launch_prep_cut and not host_pad_prep,
+            "SGLANG_TPU_DSV41_LAUNCH_PREP_CUT needs SGLANG_TPU_DSV41_HOST_PAD_PREP",
+        ),
+        (
+            not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY.get(),
+            "the Engram device history is off (SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY)",
+        ),
+    ]
+    refused += [reason for failed, reason in reasons if failed]
+    if refused:
+        raise ValueError(
+            "SGLANG_TPU_DSV41_LAUNCH_PREP_CUT / SGLANG_TPU_DSV41_HOST_PAD_PREP serve "
+            "only the DSpark DP8 deployment; refused because "
+            + "; ".join(refused)
+            + ". Unset them."
+        )
+
+
+def check_relay_pad_config(*, model_runner: Any, carries_draft_state: bool) -> None:
+    """Refuse SGLANG_TPU_DSV41_RELAY_PAD outside the DSpark DP8 deployment the prep
+    flags serve (the direct tracer, the Engram device history, no Engram verify
+    split), with overlap scheduling and no static-verify relay
+    (SGLANG_OPT_DSV41_DSPARK_POST_FOLD) or per-request draft carry: the padded relay
+    replaces only the FutureMap rows that worker's decode reads, and its decode
+    launch takes the device history's commit."""
+    from sglang.srt.environ import envs as core_envs
+    from sglang.srt.runtime_context import get_exec, get_schedule
+
+    refused = _deployment_refusals(
+        is_v41=is_deepseek_v41(model_runner),
+        spec_algorithm=model_runner.spec_algorithm,
+        is_draft_worker=model_runner.is_draft_worker,
+    )
+    tracer = get_exec().graph.tpu_compile_tracer
+    reasons = [
+        (tracer != "direct", f"the compile tracer is {tracer!r}, not 'direct'"),
+        (
+            not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY.get(),
+            "the Engram device history is off (SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY)",
+        ),
+        (
+            not core_envs.SGLANG_ENABLE_TORCH_COMPILE.get(),
+            "torch compile is off (the relay runs as compiled ops)",
+        ),
+        (get_schedule().disable_overlap_schedule, "overlap scheduling is off"),
+        (
+            core_envs.SGLANG_OPT_DSV41_DSPARK_POST_FOLD.get(),
+            "SGLANG_OPT_DSV41_DSPARK_POST_FOLD is on",
+        ),
+        (carries_draft_state, "the draft relays a per-request carry"),
+    ]
+    refused += [reason for failed, reason in reasons if failed]
+    if refused:
+        raise ValueError(
+            "SGLANG_TPU_DSV41_RELAY_PAD serves only the DSpark DP8 deployment; "
+            "refused because " + "; ".join(refused) + ". Unset it."
+        )
+
+
+def _refuse_relay_pad_off_spec_worker(spec_algorithm: Any) -> None:
+    """SGLANG_TPU_DSV41_RELAY_PAD engages only through the TPU spec worker
+    (check_relay_pad_config); any other V4.1 server would ignore it silently."""
+    from sglang_tpu.experimental import is_experimental_spec
+
+    if tpu_envs.SGLANG_TPU_DSV41_RELAY_PAD.get() and (
+        spec_algorithm is None or not is_experimental_spec(spec_algorithm)
+    ):
+        raise ValueError(
+            "SGLANG_TPU_DSV41_RELAY_PAD needs the TPU spec worker "
+            "(SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER); unset it."
+        )
+
+
+def _warmup_derived_fields(forward_batch: Any) -> tuple[str, ...]:
+    """The dummy batch fields serving derives right before the prep instead of
+    receiving them: the local non-padded count (from the global one, when the
+    batch has it) and the MROPE positions (from the positions)."""
+    derived = ["mrope_positions"]
+    if forward_batch.global_num_token_non_padded is not None:
+        derived.append("num_token_non_padded")
+    return tuple(derived)
+
+
+def _warmup_source_tensors(forward_batch: Any) -> list:
+    """The dummy batch's source fields: every tensor attribute of the batch and of
+    its spec_info that serving receives as a buffer (everything but the derived
+    fields)."""
+    derived = _warmup_derived_fields(forward_batch)
+    out = [v for name, v in _tensor_attrs(forward_batch).items() if name not in derived]
+    out += _tensor_attrs(forward_batch.spec_info).values()
+    return out
+
+
 def _fuses_id_clamp(forward_batch: ForwardBatch) -> bool:
     """SGLANG_TPU_DSV41_FUSED_ID_CLAMP, for a mode with a fixed token count per
     request: a fused program is keyed by its live shapes (compiled_forward_shim's
@@ -358,6 +621,12 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
     every rank with no error. V4 was not verified and keeps the defaults.
     """
 
+    # SGLANG_TPU_DSV41_LAUNCH_PREP_CUT / _HOST_PAD_PREP, read once in __init__.
+    _launch_prep_cut = False
+    _extend_sample_cut = False
+    _extend_stage_cut = False
+    _host_pad_prep = False
+
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.is_v41 = is_deepseek_v41(self.model_runner)
@@ -371,6 +640,52 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
             else None
         )
         self._embeds_outside_graph = get_parallel().attn_dp_size > 1
+        # SGLANG_TPU_DSV41_EMBED_ROWS: decode / verify-sized graphs (at most
+        # SGLANG_TPU_DSV41_EMBED_ROWS_MAX_TOKENS padded tokens) embed with the
+        # exact row-DMA gather instead (embed_rows_in_graph); extends keep the
+        # eager lookup, where the per-row kernel is slower than XLA's gather.
+        self._embed_rows_max_tokens = 0
+        self._embed_rows_pending = (
+            self._embeds_outside_graph and tpu_envs.SGLANG_TPU_DSV41_EMBED_ROWS.get()
+        )
+        self._install_embed_rows()
+        _refuse_relay_pad_off_spec_worker(self.model_runner.spec_algorithm)
+        self._launch_prep_cut = tpu_envs.SGLANG_TPU_DSV41_LAUNCH_PREP_CUT.get()
+        self._host_pad_prep = tpu_envs.SGLANG_TPU_DSV41_HOST_PAD_PREP.get()
+        self._extend_sample_cut = tpu_envs.SGLANG_TPU_DSV41_EXTEND_SAMPLE_CUT.get()
+        self._extend_stage_cut = tpu_envs.SGLANG_TPU_DSV41_EXTEND_STAGE_CUT.get()
+        if (self._extend_sample_cut or self._extend_stage_cut) and not (
+            self._launch_prep_cut and self._host_pad_prep
+        ):
+            raise ValueError(
+                "SGLANG_TPU_DSV41_EXTEND_SAMPLE_CUT / SGLANG_TPU_DSV41_EXTEND_STAGE_CUT "
+                "need SGLANG_TPU_DSV41_LAUNCH_PREP_CUT and "
+                "SGLANG_TPU_DSV41_HOST_PAD_PREP. Unset them."
+            )
+        if self._launch_prep_cut or self._host_pad_prep:
+            _check_prep_flags_config(
+                is_v41=self.is_v41,
+                tracer=self.tracer,
+                spec_algorithm=self.model_runner.spec_algorithm,
+                is_draft_worker=self.model_runner.is_draft_worker,
+                launch_prep_cut=self._launch_prep_cut,
+                host_pad_prep=self._host_pad_prep,
+            )
+            # Engagement lines (one per policy: target and draft on each rank).
+            logger.info(
+                "[tpu] site=launch_prep cut=%s host_pad=%s draft=%s used=True",
+                self._launch_prep_cut,
+                self._host_pad_prep,
+                self.model_runner.is_draft_worker,
+            )
+            if self._extend_sample_cut and not self.model_runner.is_draft_worker:
+                # After the refusal check; the base policy started it off.
+                from sglang_tpu.sampler import set_extend_sample_cut
+
+                set_extend_sample_cut(True)
+                logger.info("[tpu] site=extend_sample_cut used=True")
+            if self._extend_stage_cut and self._engram_hasher is not None:
+                logger.info("[tpu] site=extend_stage_cut used=True")
 
     def _install_forward_shim(
         self,
@@ -419,6 +734,14 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
         return largest
 
     def _embed_outside_graph(self, forward_batch: ForwardBatch) -> None:
+        self._install_embed_rows()
+        ids = forward_batch.input_ids
+        if (
+            forward_batch.input_embeds is None
+            and isinstance(ids, torch.Tensor)
+            and 0 < ids.shape[0] <= self._embed_rows_max_tokens
+        ):
+            embed_rows_in_graph.log_in_graph(int(ids.shape[0]))
         model = self.model_runner.model
         has_mm_inputs = (
             not self.model_runner.is_draft_worker
@@ -431,22 +754,16 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
         if (
             not self._embeds_outside_graph
             or forward_batch.input_embeds is not None
+            or (
+                isinstance(forward_batch.input_ids, torch.Tensor)
+                and 0 < forward_batch.input_ids.shape[0] <= self._embed_rows_max_tokens
+            )
             or has_mm_inputs
             or not isinstance(forward_batch.input_ids, torch.Tensor)
             or forward_batch.input_ids.is_cuda
         ):
             return
-        config = self.model_runner.model_config.hf_config
-        image_token_id = (
-            config.image_token_id
-            if config.model_type == "deepseek_v41" and config.vision_n_layers > 0
-            else None
-        )
-        fallback_id = (
-            image_token_id
-            if image_token_id is not None and 0 <= image_token_id < config.vocab_size
-            else config.engram_pad_token_id
-        )
+        fallback_id, _ = self._embed_clamp()
         ids = forward_batch.input_ids
         with torch.no_grad():
             # The gather stays a program of its own: only the integer clamp fuses.
@@ -544,12 +861,174 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
         return (*key, getattr(attention_metadata, "tail_rows", None))
 
     def prepare_forward_batch(self, forward_batch: ForwardBatch) -> None:
+        if self._host_pad_prep:
+            self._host_extend_rows(forward_batch)
         super().prepare_forward_batch(forward_batch)
         self._pick_decoder_rows_bucket(forward_batch)
         # Enqueue outside-graph embedding on TPU before attention planning and
         # host Engram staging so the TPU gather overlaps with overlap-token
         # resolution and NumPy row packing.
         self._embed_outside_graph(forward_batch)
+        if self._launch_prep_cut:
+            self.cut_launch_prep(forward_batch)
+
+    def cut_launch_prep(self, forward_batch: Any) -> None:
+        """SGLANG_TPU_DSV41_LAUNCH_PREP_CUT: launch the forward's prep (the local
+        non-padded count, the padding, DP counts and embedding) as one program now.
+        Under a deferring eager mode it otherwise joins whatever else is pending at
+        the forward's execute (a host read in between splits it differently each
+        time), so serving compiled one program per arrangement and bucket after
+        warmup. Only the outputs still deferred are submitted: none, no call."""
+        submit_pending(_launch_prep_tensors(forward_batch))
+
+    def _materialize_warmup_inputs(self, forward_batch: ForwardBatch) -> None:
+        """Place precompile's dummy fields as serving's arrive.
+
+        - SGLANG_TPU_DSV41_HOST_PAD_PREP: an extend serving pads on the host has
+          its host fields moved there (_warms_host_padded).
+        - SGLANG_TPU_DSV41_LAUNCH_PREP_CUT: the dummy fields are device ops (zeros
+          / full / ones); under a deferring eager mode they would fold into the prep
+          program as constants, where serving's are buffers. Launch the source
+          fields only: the derived ones are rebuilt from them after the DP metadata
+          (_replay_warmup_derivations), as serving derives them."""
+        if self._host_pad_prep and self._warms_host_padded(forward_batch):
+            for name in _HOST_PADDED_EXTEND_FIELDS:
+                value = getattr(forward_batch, name)
+                if isinstance(value, torch.Tensor):
+                    setattr(forward_batch, name, _to_host(value))
+            if self._engram_hasher is not None:
+                # Serving's predecessor rows reach the device history on the host
+                # (hooks: the host-rows hasher, the fold): the same branch.
+                n1 = self._engram_hasher.max_ngram_size - 1
+                forward_batch.engram_history = torch.zeros(
+                    (int(forward_batch.seq_lens.shape[0]), n1), dtype=torch.int32
+                )
+        if self._launch_prep_cut:
+            submit_pending(_warmup_source_tensors(forward_batch))
+
+    def _warms_host_padded(self, forward_batch: ForwardBatch) -> bool:
+        """Whether serving keeps this dummy's prompt on the host: a target extend,
+        when a spec worker serves (every batch it serves is HOST_PADDED) and no
+        context parallelism is configured (tpu_platform._dsv41_host_pads_prompt)."""
+        from sglang_tpu.experimental import is_experimental_spec
+
+        return (
+            forward_batch.forward_mode == ForwardMode.EXTEND
+            and not self.model_runner.is_draft_worker
+            and is_experimental_spec(self.model_runner.spec_algorithm)
+            and get_cp_strategy() is None
+        )
+
+    def _is_host_padded_batch(self, forward_batch: ForwardBatch) -> bool:
+        return super()._is_host_padded_batch(forward_batch) or self._host_pads_prompt(
+            forward_batch
+        )
+
+    def _host_pads_prompt(self, forward_batch: ForwardBatch) -> bool:
+        """SGLANG_TPU_DSV41_HOST_PAD_PREP: the extend's prompt is on the host, put
+        there by the scheduler (tpu_platform._dsv41_host_pads_prompt) or by
+        precompile (_materialize_warmup_inputs). The runner keys on that placement,
+        not on the sampling info: whatever batch the scheduler left on the host (a
+        prefill-only one without HOST_PADDED sampling too) has its host fields and
+        DP counts uploaded at the bucket. __init__ refused every other deployment;
+        a host prompt from any other path fails here."""
+        if not (
+            self._host_pad_prep
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and isinstance(forward_batch.input_ids, torch.Tensor)
+            and forward_batch.input_ids.device.type == "cpu"
+        ):
+            return False
+        if self.model_runner.is_draft_worker or get_cp_strategy() is not None:
+            raise RuntimeError(
+                "SGLANG_TPU_DSV41_HOST_PAD_PREP: a host prompt reached a draft or "
+                "context-parallel extend, which the scheduler never leaves there"
+            )
+        return True
+
+    def _host_extend_rows(self, forward_batch: ForwardBatch) -> None:
+        """SGLANG_TPU_DSV41_HOST_PAD_PREP: a HOST_PADDED extend's per-request rows
+        that arrive on the device at the live request count (the scheduler uploads
+        seq_lens and req_pool_indices) are taken from their host mirrors, which hold
+        the same values, so the shim pads them on the host and uploads the bucket.
+        orig_seq_lens has no mirror and no reader past this point (direct compile
+        ignores it): dropped instead of padded."""
+        if forward_batch.forward_mode != ForwardMode.EXTEND or not (
+            self._is_host_padded_batch(forward_batch)
+        ):
+            return
+        seq_lens, mirror = forward_batch.seq_lens, forward_batch.seq_lens_cpu
+        if (
+            _on_device(seq_lens)
+            and _host_mirror_of(mirror, seq_lens)
+            and int(mirror.sum()) == forward_batch.seq_lens_sum
+        ):
+            forward_batch.seq_lens = mirror.to(seq_lens.dtype)
+        rows, mirror = (
+            forward_batch.req_pool_indices,
+            forward_batch.req_pool_indices_cpu,
+        )
+        if _on_device(rows) and _host_mirror_of(mirror, rows):
+            forward_batch.req_pool_indices = mirror.to(rows.dtype)
+        if self.tracer == "direct" and _on_device(forward_batch.orig_seq_lens):
+            forward_batch.orig_seq_lens = None
+
+    def _replay_warmup_derivations(self, forward_batch: ForwardBatch) -> None:
+        """SGLANG_TPU_DSV41_LAUNCH_PREP_CUT: derive the fields serving derives
+        between its DP metadata and the prep, in serving's order, so they join the
+        prep program as serving's do:
+        - the MROPE positions (ForwardBatch.init_new / compute_spec_mrope_positions);
+        - a verify's live rows (the spec worker's _build_verify_batch:
+          set_live_verify_rows, every dummy row live), then the local non-padded
+          count from the global one (ModelRunner._prepare_eager_forward_batch),
+          which init_new leaves unset."""
+        if not self._launch_prep_cut:
+            return
+        if forward_batch.mrope_positions is not None:
+            forward_batch.mrope_positions = dummy_mrope_positions(
+                forward_batch.positions, forward_batch.forward_mode
+            )
+        if forward_batch.global_num_token_non_padded is None:
+            return
+        forward_batch.num_token_non_padded = None
+        if forward_batch.forward_mode.is_target_verify():
+            from sglang_tpu.models.deepseek_v41.fused_ep_op import (
+                set_live_verify_rows,
+            )
+
+            set_live_verify_rows(forward_batch, int(forward_batch.input_ids.shape[0]))
+        derive_local_num_token_non_padded(forward_batch)
+
+    def _ignored_argnames(self) -> tuple[str, ...]:
+        # SGLANG_TPU_DSV41_HOST_PAD_PREP: an extend's Engram predecessor rows stay on
+        # the host; the device history's stage consumes them before the compiled
+        # forward (which reads the staged ids, never the rows), so they are not a
+        # graph input. direct_compile rejects a host tensor among its inputs.
+        # Overrides _ignored_argnames, not _extra_ignored_argnames: the speculative
+        # mixins composed in front of this policy (tpu_graph_runner's
+        # _augment_spec_policy) define _extra_ignored_argnames without super().
+        # A folded extend's encoder-SWA row floor and kept rows are host tensors too
+        # under the flag (the fold builds them beside the host prompt); the
+        # attention metadata and the decoder-row plan read them on the host only.
+        names = super()._ignored_argnames()
+        if self._host_pad_prep:
+            names = (*names, *_HOST_PAD_PREP_HOST_FIELDS)
+        return names
+
+    def materialize_dp_idle_extend(
+        self, forward_batch: ForwardBatch, num_tokens: int
+    ) -> bool:
+        if not super().materialize_dp_idle_extend(forward_batch, num_tokens):
+            return False
+        if self._host_pad_prep and self._engram_hasher is not None:
+            # SGLANG_TPU_DSV41_HOST_PAD_PREP: host predecessor rows, as the busy
+            # ranks' and warmup's, so the device history takes their branch (host
+            # pad, bucket upload) instead of an unwarmed history gather. The dummy
+            # request sits in pool row 0 (padding) and its outputs are discarded.
+            forward_batch.engram_history = torch.zeros(
+                (1, self._engram_hasher.max_ngram_size - 1), dtype=torch.int32
+            )
+        return True
 
     def _dp_idle_extend_device(self, forward_batch: ForwardBatch) -> torch.device:
         # An idle DP rank's dummy request spans the busiest rank's live tokens;
@@ -561,6 +1040,42 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
             return torch.device("cpu")
         return super()._dp_idle_extend_device(forward_batch)
 
+    def _install_embed_rows(self) -> None:
+        """SGLANG_TPU_DSV41_EMBED_ROWS, once the embedding module exists (a DSpark
+        draft shares the target's, bound after construction): retried before
+        each forward until installed."""
+        if not self._embed_rows_pending:
+            return
+        model = self.model_runner.model
+        embedding = (
+            model.embed_tokens
+            if isinstance(model, DeepseekV4ForCausalLMDSpark)
+            else model.get_input_embeddings()
+        )
+        if embedding is None:
+            return
+        self._embed_rows_pending = False
+        fallback_id, sentinel_from = self._embed_clamp()
+        if embed_rows_in_graph.install(embedding, fallback_id, sentinel_from):
+            self._embed_rows_max_tokens = (
+                tpu_envs.SGLANG_TPU_DSV41_EMBED_ROWS_MAX_TOKENS.get()
+            )
+
+    def _embed_clamp(self) -> tuple[int, int]:
+        """(fallback id, first sentinel id) of the token-id clamp before embedding."""
+        config = self.model_runner.model_config.hf_config
+        image_token_id = (
+            config.image_token_id
+            if config.model_type == "deepseek_v41" and config.vision_n_layers > 0
+            else None
+        )
+        fallback_id = (
+            image_token_id
+            if image_token_id is not None and 0 <= image_token_id < config.vocab_size
+            else config.engram_pad_token_id
+        )
+        return fallback_id, engram_host._MM_PAD_SHIFT_VALUE
+
     def _embed(self, input_ids: torch.Tensor) -> torch.Tensor:
         model = self.model_runner.model
         if isinstance(model, DeepseekV4ForCausalLMDSpark):
@@ -569,6 +1084,45 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
                 model.embed_tokens(input_ids).unsqueeze(1).repeat(1, model.hc_mult, 1)
             )
         return model.get_input_embeddings()(input_ids)
+
+    def precompile(self) -> list[PendingCall]:
+        pending = super().precompile()
+        if self._extend_sample_cut and not self.model_runner.is_draft_worker:
+            pending.append(PendingCall(self._warm_folded_row_gather))
+        return pending
+
+    def _warm_folded_row_gather(self) -> None:
+        """SGLANG_TPU_DSV41_LAUNCH_PREP_CUT: the folded-row hidden gather of an
+        extend (hooks.drop_tpu_dsv41_folded_rows) at every extend token bucket, cut
+        as the extend's sample cuts it (experimental_spec._sample_extend_with_cuts):
+        op-level, through the same hook, on a buffer of the DSpark target hidden's
+        shape (one hidden_size slot per captured layer)."""
+        from types import SimpleNamespace
+
+        from sglang_tpu.models.deepseek_v41 import hooks
+
+        layers = self.model_runner.model.model.dspark_layers_to_capture
+        if not layers:
+            return
+        width = len(layers) * self.model_runner.model_config.hf_config.hidden_size
+        device = self.model_runner.device
+        with torch.no_grad():
+            for tokens in sorted({t for t, _ in self._extend_compile_shapes()}):
+                output = SimpleNamespace(
+                    hidden_states=torch.zeros(
+                        (tokens, width), dtype=self.model_runner.dtype
+                    ).to(device),
+                    hidden_states_token_indices=None,
+                    last_hidden_states=None,
+                )
+                folded = SimpleNamespace(
+                    keep_rows=torch.arange(tokens, dtype=torch.int64),
+                    num_rows=tokens,
+                )
+                hooks.drop_tpu_dsv41_folded_rows(
+                    None, logits_output=output, folded=folded
+                )
+                submit_pending((output.hidden_states,))
 
     def _supports_async_warmup(self) -> bool:
         # The DSpark draft forward is one compiled program (no eager logits
@@ -606,13 +1160,26 @@ def _carrying_engram(run):
                 "before the compiled forward to carry the staged Engram rows"
             )
         staged = forward_batch.tpu_engram_staged
-        metadata.engram = (
-            forward_batch.tpu_engram_local_ids,
-            tuple(
+        carried_whole = getattr(staged, "carried_whole", False)
+        if not carried_whole:
+            staged = tuple(
                 item if isinstance(item, torch.Tensor) else tuple(item)
                 for item in staged
-            ),
-        )
-        return run(input_ids, positions, forward_batch, *args, **kwargs)
+            )
+        # else engram_device_history.VerifyStageInputs (STAGE_IN_VERIFY), which
+        # the backend's bind_forward_metadata expands inside the trace.
+        metadata.engram = (forward_batch.tpu_engram_local_ids, staged)
+        if not carried_whole:
+            return run(input_ids, positions, forward_batch, *args, **kwargs)
+        out = None
+        try:
+            out = run(input_ids, positions, forward_batch, *args, **kwargs)
+            return out
+        finally:
+            # The launch holds its inputs: drop the carried stage inputs (the
+            # pre-commit history among them) so they do not outlive it. A deferred
+            # warmup call still reads them at wait().
+            if not isinstance(out, PendingCall):
+                metadata.engram = None
 
     return carried

@@ -27,7 +27,7 @@ from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
 from sglang.srt.layers.logprob_processor import input_logprob_chunk_bounds
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.plugins.hook_registry import HookType, _wrap_fn
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.logprob_test_utils import (
     CpuDefaultDeviceMixin,
     chunked_input_logprob_processor,
@@ -39,7 +39,7 @@ from sglang_tpu.envs import envs
 from sglang_tpu.hooks import logprob_grid as hooks
 from sglang_tpu.hooks.logprob_grid import logprob_grid_cuts
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_tpu_ci(est_time=15, suite="stage-a-test-tpu-unit", chips=1)
 
 GRID = 2048
 CHUNK = 2048  # SGLANG_LOGPROB_CHUNK_SIZE

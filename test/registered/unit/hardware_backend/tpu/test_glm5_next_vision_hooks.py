@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """GLM-5.3-Flash TPU vision hooks (sglang_tpu/hooks/glm5_next_vision.py)."""
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_tpu_ci(est_time=10, suite="stage-a-test-tpu-unit", chips=1)
 
 import inspect
 import pkgutil

@@ -22,6 +22,10 @@ import torch
 
 from sglang_tpu.models.deepseek_v41.attention_backend import apply_rope
 
+# Set on the draft model by TpuBlockSpecWorker under
+# SGLANG_TPU_DSV41_DRAFT_EMITS_VERIFY_TOKENS (draft_verify_tokens.mark).
+EMITS_VERIFY_TOKENS_ATTR = "_dsv41_draft_emits_verify_tokens"
+
 
 def serves_dspark_draft() -> bool:
     """Whether the forward runs on the CSA2 backend these draft pieces call into."""
@@ -49,6 +53,10 @@ def dspark_attention_forward(attn, positions, hidden_states, forward_batch):
         attn_sink=attn._local_attn_sink(),
     )
     o = o[:, : attn.n_local_heads]
+    from sglang_tpu.models.deepseek_v41 import output_projection
+
+    if output_projection.is_prepared(attn):
+        return output_projection.project_draft(attn, o, forward_batch)
     num_tokens = o.shape[0]
     groups = attn.n_local_groups
     o = o.reshape(num_tokens, groups, -1)
@@ -96,7 +104,8 @@ def tpu_compute_base_logits(
 def greedy_markov_drafts(
     model, hidden_states: torch.Tensor, input_ids: torch.Tensor, *, width: int
 ) -> torch.Tensor:
-    """[bs, gamma] greedy drafts from the [bs * width, H] block hidden.
+    """[bs, gamma] greedy drafts from the [bs * width, H] block hidden: int64,
+    or int32 under SGLANG_TPU_DSV41_EAGER_INT32_INPUTS (the carried dtype).
 
     The Markov embedding is a one-hot matmul instead of a gather: an unsharded
     BF16 table gathered inside the TP1/DP8 compiled graph returns wrong rows,
@@ -110,12 +119,15 @@ def greedy_markov_drafts(
     head = model.markov_head
     vocab = head.vocab_size
     prev = input_ids.view(bs, width)[:, 0].to(torch.int32)
+    from sglang_tpu.experimental.speculative.spec_utils import spec_int_dtype
     from sglang_tpu.models.deepseek_v41 import markov_shard
+
+    out_dtype = spec_int_dtype()
 
     rows = draft_hidden.reshape(bs * gamma, -1)
     if markov_shard.applies(model, bs):
         normed = model.stages[-1].norm(model.collapse_hc_head(rows))
-        return markov_shard.sharded_drafts(model, normed, prev)
+        return markov_shard.sharded_drafts(model, normed, prev, out_dtype=out_dtype)
     base_logits, _ = model.compute_base_logits(rows)
     base_logits = base_logits[..., :vocab].float().view(bs, gamma, vocab)
     w1 = head.markov_w1.weight[:vocab]
@@ -128,7 +140,7 @@ def greedy_markov_drafts(
         bias = (latent.to(w2.dtype) @ w2.T).float()
         prev = torch.argmax(base_logits[:, step] + bias, dim=-1).to(torch.int32)
         drafts.append(prev)
-    return torch.stack(drafts, dim=1).to(torch.int64)
+    return torch.stack(drafts, dim=1).to(out_dtype)
 
 
 def shifted_draft_forward(model, input_ids, positions, forward_batch, input_embeds):
@@ -155,7 +167,9 @@ def shifted_draft_forward(model, input_ids, positions, forward_batch, input_embe
 
 def dspark_forward(original, model, input_ids, positions, forward_batch, *args, **kw):
     """``DeepseekV4ForCausalLMDSpark.forward`` plus the in-graph greedy drafts
-    TpuBlockSpecWorker reads from ``next_draft_tokens``."""
+    TpuBlockSpecWorker reads from ``next_draft_tokens``; with
+    SGLANG_TPU_DSV41_DRAFT_EMITS_VERIFY_TOKENS (the worker marks the model) a
+    traced block draft also returns the verify tokens (draft_verify_tokens)."""
     out = original(model, input_ids, positions, forward_batch, *args, **kw)
     hidden = out.hidden_states
     if hidden is not None and hidden.numel():
@@ -163,6 +177,16 @@ def dspark_forward(original, model, input_ids, positions, forward_batch, *args, 
         out.next_draft_tokens = greedy_markov_drafts(
             model, hidden, input_ids, width=width
         )
+        if getattr(model, EMITS_VERIFY_TOKENS_ATTR, False):
+            from sglang_tpu.models.deepseek_v41 import draft_verify_tokens
+
+            out = draft_verify_tokens.attach(
+                out,
+                input_ids,
+                out.next_draft_tokens,
+                width=width,
+                forward_batch=forward_batch,
+            )
     return out
 
 

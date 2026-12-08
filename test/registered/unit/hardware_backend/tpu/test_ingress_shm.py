@@ -6,9 +6,9 @@ hooks registered from hook_specs() and applied by HookRegistry. Every rank must 
 work + control lists with the flag on and off; with the flag on, empty control broadcasts use no
 gloo collective. One-poll drain: real zmq PUSH/PULL sockets through _pull_raw_reqs."""
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 
-register_cpu_ci(est_time=60, suite="base-a-test-cpu")
+register_tpu_ci(est_time=60, suite="stage-a-test-tpu-unit", chips=1)
 
 import datetime
 import os
@@ -24,9 +24,21 @@ _SMALL = ["ctrl-a", {"k": 1}]
 _LARGE = ["x" * 200_000, list(range(5000))]
 
 
+def _keep_off_tpu() -> None:
+    """These gloo workers only use the CPU. On a TPU runner torch loads torch_tpu
+    on import, and torch.distributed.barrier() calls torch._C._get_accelerator(),
+    which opens the TPU. Every worker inherits the same single pinned chip, so the
+    first one takes it and the others fail. Report no accelerator instead, so
+    barrier() picks the CPU as it does on a CPU-only host."""
+    import torch
+
+    torch._C._get_accelerator = lambda: torch.device("cpu")
+
+
 def _worker(rank, init_file, mode, out):
     import torch.distributed as dist
 
+    _keep_off_tpu()
     os.environ["TORCH_DISTRIBUTED_DEFAULT_TIMEOUT"] = "60"
     os.environ["SGLANG_TPU_INGRESS_SHM"] = "1" if mode != "off" else "0"
     dist.init_process_group(

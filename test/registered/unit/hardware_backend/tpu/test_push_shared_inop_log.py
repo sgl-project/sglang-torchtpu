@@ -18,14 +18,14 @@ if "jax" not in sys.modules:
 import pytest
 
 try:
-    from sglang.test.ci.ci_register import register_cpu_ci
+    from sglang.test.ci.ci_register import register_tpu_ci
 except ImportError:  # minimal env without SGLang's runtime dependencies
 
-    def register_cpu_ci(*_args, **_kwargs):
+    def register_tpu_ci(*_args, **_kwargs):
         return None
 
 
-register_cpu_ci(est_time=5, suite="stage-a-test-cpu")
+register_tpu_ci(est_time=5, suite="stage-a-test-tpu-unit", chips=1)
 
 jax = pytest.importorskip("jax")
 

@@ -17,7 +17,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.plugins.hook_registry import HookRegistry, _propagate_patch
 from sglang.srt.runtime_context import get_schedule
 from sglang.srt.sampling.sampling_params import SamplingParams
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu import attn_work_cap as awc
 from sglang_tpu import spf_holdback as spf
@@ -27,7 +27,7 @@ from sglang_tpu.hooks import attn_work_cap as hooks
 from sglang_tpu.hooks.attn_work_cap import hook_specs
 from sglang_tpu.hooks.replay_chunk_fit import hook_specs as replay_chunk_fit_hooks
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_tpu_ci(est_time=5, suite="stage-a-test-tpu-unit", chips=1)
 
 W = 400_000_000
 PAGE = 256

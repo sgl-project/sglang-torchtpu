@@ -161,7 +161,11 @@ def _inverse_rope(cos_sin: jax.Array, positions: jax.Array) -> jax.Array:
 
     Q and K carry RoPE; out = conj(e^{i theta}) * o on each interleaved pair
     of the last 64 features. The first 64 of the 128 pass through.
+    A ``[T, 2, 128]`` ``cos_sin`` is this rotation already (``inverse_rope``,
+    built once per forward under SGLANG_TPU_DSV41_CSA2_SHARED_ROPE_ROWS).
     """
+    if cos_sin.ndim == 3:
+        return cos_sin.astype(jnp.float32)
     clipped = jnp.clip(positions, 0, cos_sin_positions(cos_sin) - 1)
     rows = cos_sin_rows(cos_sin, clipped).astype(jnp.float32)
     half = ROPE_DIM // 2
@@ -472,6 +476,10 @@ def _fake_write_rows(rows, *args):
     return torch.empty_like(rows)
 
 
+def _fake_inverse_rope(cos_sin, positions):
+    return cos_sin.new_empty((positions.shape[0], 2, 128), dtype=torch.float32)
+
+
 def _fake_attend(q, *args):
     return torch.empty_like(q)
 
@@ -498,6 +506,7 @@ _DEFINITIONS = {
     "write_rows": (_write_rows, _fake_write_rows, (0,)),
     "attend_swa": (_attend_swa, _fake_attend, ()),
     "attend_swa_non_causal": (_attend_swa_non_causal, _fake_attend, ()),
+    "inverse_rope": (_inverse_rope, _fake_inverse_rope, ()),
     "attend_main": (_attend_main, _fake_attend, ()),
     "attend_main_extend": (_attend_main_extend, _fake_attend, ()),
     "gather_attend_main": (_gather_attend_main, _fake_gather_attend, ()),
@@ -622,6 +631,12 @@ def write_rows(
     return _op("write_rows")(rows, _i32(slots), values, after)
 
 
+def inverse_rope(cos_sin: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    """CSA2's ``[T, 2, 128]`` inverse-RoPE rotation at ``positions``; passed as
+    ``cos_sin`` to the attention ops, which then use it as is."""
+    return _op("inverse_rope")(cos_sin, _i32(positions))
+
+
 def attention(
     q: torch.Tensor,
     swa_pages: torch.Tensor,
@@ -663,10 +678,16 @@ def attention(
     """
     if not q.shape[0]:
         return torch.empty_like(q)
-    if cos_sin.dim() != 2 or cos_sin.shape[1] not in (ROPE_DIM, 2 * ROPE_DIM):
+    table = cos_sin.dim() == 2 and cos_sin.shape[1] in (ROPE_DIM, 2 * ROPE_DIM)
+    # SGLANG_TPU_DSV41_CSA2_SHARED_ROPE_ROWS passes ``inverse_rope``'s rotation
+    # at these positions instead of the table.
+    rotation = tuple(cos_sin.shape) == (positions.shape[0], 2, 128)
+    if not (table or rotation):
         raise ValueError(
-            f"cos_sin must be [max_position, {ROPE_DIM}] or lane-packed "
-            f"[ceil(max_position / 2), {2 * ROPE_DIM}]"
+            f"cos_sin must be [max_position, {ROPE_DIM}], lane-packed "
+            f"[ceil(max_position / 2), {2 * ROPE_DIM}], or inverse_rope's "
+            f"[{positions.shape[0]}, 2, 128] at these positions; got "
+            f"{tuple(cos_sin.shape)}"
         )
     if swa_bounds is not None and main is not None:
         raise ValueError("non-causal SWA bounds serve ratio-0 layers without main KV")

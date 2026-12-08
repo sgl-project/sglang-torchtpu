@@ -373,16 +373,30 @@ def _select_verify_cache_locs(
       Slot ids, [bs, block_size].
     """
     device = candidates.device
+    rows = torch.arange(candidates.shape[0], device=device, dtype=torch.int64)
+    arange = torch.arange(block_size, device=device, dtype=torch.int64)
+    raw = seq_lens.to(torch.int64) - committed_lens.to(torch.int64)
+    if _row_guards():
+        # SGLANG_TPU_SPEC_ROW_GUARDS: a row outside [0, window - block] would
+        # select slots it doesn't own; it writes nothing (cache_loc 0, the padding
+        # marker) rather than being clamped onto an earlier slot.
+        limit = candidates.shape[1] - block_size
+        assert limit >= 0, (candidates.shape, block_size)
+        inside = (raw >= 0) & (raw <= limit)
+        columns = raw.clamp(0, limit)[:, None] + arange
+        locs = candidates[rows[:, None], columns]
+        return torch.where(inside[:, None], locs, torch.zeros_like(locs))
     # Binds only on the zero-filled bucket-padding rows; live rows stay inside
     # [0, capacity] by the one-commit lag, even after a shorter adaptive step.
-    offsets = (seq_lens.to(torch.int64) - committed_lens.to(torch.int64)).clamp_(
-        0, candidates.shape[1] // 2
-    )
-    columns = offsets[:, None] + torch.arange(
-        block_size, device=device, dtype=torch.int64
-    )
-    rows = torch.arange(candidates.shape[0], device=device, dtype=torch.int64)
+    offsets = raw.clamp_(0, candidates.shape[1] // 2)
+    columns = offsets[:, None] + arange
     return candidates[rows[:, None], columns]
+
+
+def _row_guards() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_SPEC_ROW_GUARDS.get())
 
 
 def build_dflash_draft_block(
