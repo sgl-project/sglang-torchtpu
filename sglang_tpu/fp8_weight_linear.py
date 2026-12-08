@@ -17,7 +17,6 @@ import torch
 import torch.nn.functional as F
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
-from torch_tpu._internal import pallas
 
 from sglang.srt.layers.linear import LinearBase
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
@@ -70,7 +69,9 @@ def get_fp8_matmul_op():
     global _OP
     with _OP_LOCK:
         if _OP is None:
-            op = pallas.jax_op("sglang_tpu_pallas::fp8_weight_matmul", _fp8_matmul_jax)
+            op = torch.tpu.pallas.jax_op(
+                "sglang_tpu_pallas::fp8_weight_matmul", _fp8_matmul_jax
+            )
 
             def _fake(x: torch.Tensor, w8k: torch.Tensor, scale: torch.Tensor):
                 del scale

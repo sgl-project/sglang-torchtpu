@@ -49,14 +49,6 @@ def _runtime(backend="pallas_tpu_fused_rs", pp_size=1, ep_size=1):
             stack.enter_context(patch(target, return_value=value))
         stack.enter_context(patch.dict(os.environ, WORLD_SIZE=str(2 * pp_size)))
         # Only TPU compilation is replaced. Layout and ownership preparation run.
-        stack.enter_context(
-            patch.dict(
-                "sys.modules",
-                {"torch_tpu._internal.pallas": SimpleNamespace(jax_op=None)},
-            )
-        )
-        # The sys.modules patch drops modules first imported inside it, so resolve
-        # the live module; Python 3.10's patch("a.b.c") can hit a stale a.b.
         for module, name in (
             ("sglang_tpu.moe.pallas.fused_moe_rs_op", "_build_fused_moe_rs_op"),
             ("sglang_tpu.oneshot_collectives", "get_oneshot_all_gather_op"),

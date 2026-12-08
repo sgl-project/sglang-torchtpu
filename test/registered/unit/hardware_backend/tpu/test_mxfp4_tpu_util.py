@@ -6,7 +6,6 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 register_tpu_ci(est_time=10, suite="stage-a-test-tpu-unit", chips=1)
 
 import importlib.util
-import sys
 import types
 import unittest
 from unittest import mock
@@ -191,29 +190,17 @@ class TestIntermediatePadding(CustomTestCase):
         ``pad_size_n_to_fewest_tiles``."""
         from sglang_tpu import pallas_export
 
-        # fused_moe_op imports torch_tpu at module scope; stub it when
-        # running on a CPU host that has JAX but not torch_tpu.
-        stubs = {}
-        if importlib.util.find_spec("torch_tpu") is None:
-            for mod in (
-                "torch_tpu",
-                "torch_tpu._internal",
-                "torch_tpu._internal.pallas",
-            ):
-                stubs[mod] = types.SimpleNamespace(jax_op=None)
-
-        with mock.patch.dict(sys.modules, stubs):
-            with mock.patch.object(
-                pallas_export, "get_torch_tpu_device_kind", return_value="TPU v7"
-            ):
-                # GPT-OSS TP1 (hidden = inter = 2880) pads to 3072 on tpu7x
-                # (64 MiB VMEM), for both swiglu_oai/swigluoai and situ.
-                for act in ("swigluoai", "swiglu_oai", "situ"):
-                    with self.subTest(chip="TPU v7", activation=act):
-                        self.assertEqual(
-                            mxfp4_tpu_util._gmm_padded_intermediate(2880, 2880, act),
-                            3072,
-                        )
+        with mock.patch.object(
+            pallas_export, "get_torch_tpu_device_kind", return_value="TPU v7"
+        ):
+            # GPT-OSS TP1 (hidden = inter = 2880) pads to 3072 on tpu7x
+            # (64 MiB VMEM), for both swiglu_oai/swigluoai and situ.
+            for act in ("swigluoai", "swiglu_oai", "situ"):
+                with self.subTest(chip="TPU v7", activation=act):
+                    self.assertEqual(
+                        mxfp4_tpu_util._gmm_padded_intermediate(2880, 2880, act),
+                        3072,
+                    )
                 # End-to-end through prepare_tpu_mxfp4_moe_weights without
                 # mocking _gmm_padded_intermediate (HIDDEN=64, INTER=96 -> 128).
                 layer = _fake_layer(2)

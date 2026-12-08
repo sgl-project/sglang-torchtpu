@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Shared by the true on-policy kernels: op registration, row block sizing, flag refusal."""
 
-from torch_tpu._internal import pallas as _torch_pallas
+import torch
 
 
 def register(name, fn):
-    return _torch_pallas.jax_op(f"sglang_tpu_true_on_policy::{name}", fn)
+    return torch.tpu.pallas.jax_op(f"sglang_tpu_true_on_policy::{name}", fn)
 
 
 def row_block(m, cap, floor):

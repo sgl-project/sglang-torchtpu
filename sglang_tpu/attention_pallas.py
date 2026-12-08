@@ -63,8 +63,6 @@ def _get_flash_op(causal: bool, sm_scale: float):
     if op is not None:
         return op
 
-    from torch_tpu._internal import pallas
-
     def _jax_flash(q, k, v):
         # q, k, v: [batch, num_heads, seq_len, head_dim].
         return flash_attention(
@@ -90,7 +88,7 @@ def _get_flash_op(causal: bool, sm_scale: float):
     op_name = f"sglang_tpu::flash_attn_c{int(causal)}_s{key[1]!r}".replace(
         ".", "_"
     ).replace("-", "m")
-    op = pallas.jax_op(op_name, _jax_flash)
+    op = torch.tpu.pallas.jax_op(op_name, _jax_flash)
 
     def _fake_flash(q, k, v):
         return torch.empty_like(q)
@@ -114,8 +112,6 @@ def _get_paged_op(pages_per_compute_block: int):
     if op is not None:
         return op
 
-    from torch_tpu._internal import pallas
-
     def _jax_paged(q, k_pages, v_pages, lengths, page_indices):
         return paged_attention(
             q,
@@ -136,7 +132,7 @@ def _get_paged_op(pages_per_compute_block: int):
     }
 
     op_name = f"sglang_tpu::paged_attn_ppb{pages_per_compute_block}"
-    op = pallas.jax_op(op_name, _jax_paged)
+    op = torch.tpu.pallas.jax_op(op_name, _jax_paged)
 
     def _fake_paged(q, k_pages, v_pages, lengths, page_indices):
         return torch.empty_like(q)
@@ -516,8 +512,6 @@ def _get_vision_flash_op(sm_scale: float):
     if op is not None:
         return op
 
-    from torch_tpu._internal import pallas
-
     if band_skip:
 
         def _jax_vision_flash(q, k, v, seg_ids):
@@ -571,7 +565,7 @@ def _get_vision_flash_op(sm_scale: float):
     if band_skip:
         op_name += "_bs"
     op_name = op_name.replace(".", "_").replace("-", "m")
-    op = pallas.jax_op(op_name, _jax_vision_flash)
+    op = torch.tpu.pallas.jax_op(op_name, _jax_vision_flash)
 
     def _fake_vision_flash(q, k, v, seg_ids):
         return torch.empty_like(q)
@@ -698,8 +692,6 @@ def _get_vision_splash_op(sm_scale: float):
     if op is not None:
         return op
 
-    from torch_tpu._internal import pallas
-
     def _jax_vision_splash(q, k, v, segment_ids):
         return _vision_splash_attention(q, k, v, segment_ids, sm_scale=sm_scale)
 
@@ -712,7 +704,7 @@ def _get_vision_splash_op(sm_scale: float):
     }
 
     op_name = f"sglang_tpu::vision_splash_s{key!r}".replace(".", "_").replace("-", "m")
-    op = pallas.jax_op(op_name, _jax_vision_splash)
+    op = torch.tpu.pallas.jax_op(op_name, _jax_vision_splash)
 
     def _fake_vision_splash(q, k, v, segment_ids):
         return torch.empty_like(q)

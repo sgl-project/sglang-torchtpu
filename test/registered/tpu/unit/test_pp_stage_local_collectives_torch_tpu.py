@@ -333,7 +333,7 @@ def _stage_mesh_ring(stage: int, stage_size: int, group):
             call, mesh=mesh, in_specs=(spec,), out_specs=spec, check_vma=False
         )(x)
 
-    return tpu_pallas.jax_op(
+    return torch.tpu.pallas.jax_op(
         f"pp_stage_guard::ring_s{stage}",
         fn,
         mesh=mesh,

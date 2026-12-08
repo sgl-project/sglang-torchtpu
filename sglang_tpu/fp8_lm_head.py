@@ -25,7 +25,6 @@ def _build_op():
     import jax.numpy as jnp
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
-    from torch_tpu._internal import pallas
 
     def logits_kernel(x_ref, w_ref, s_ref, o_ref):
         o_ref[...] = (
@@ -52,7 +51,7 @@ def _build_op():
             ),
         )(x.astype(jnp.bfloat16), w8k, scale)
 
-    op = pallas.jax_op("sglang_tpu_pallas::fp8_lm_head", fp8_head_jax)
+    op = torch.tpu.pallas.jax_op("sglang_tpu_pallas::fp8_lm_head", fp8_head_jax)
 
     def _fake(x: torch.Tensor, w8k: torch.Tensor, scale: torch.Tensor):
         del scale

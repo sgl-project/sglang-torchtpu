@@ -61,7 +61,7 @@ def _gdn_decode_step_op():
     """The engine kernel on its decode path: one token of one request, state slot 1."""
     import jax
     import jax.numpy as jnp
-    from torch_tpu._internal import pallas
+    import torch
 
     from sglang_tpu.attention.pallas.gdn import fused_conv1d_gdn
     from sglang_tpu.pallas_export import tpu_info_for_cpu_export
@@ -101,7 +101,9 @@ def _gdn_decode_step_op():
             )
         return conv_state, recurrent_state, out
 
-    return pallas.jax_op("sglang_tpu_true_on_policy_test::gdn_decode_step", decode_step)
+    return torch.tpu.pallas.jax_op(
+        "sglang_tpu_true_on_policy_test::gdn_decode_step", decode_step
+    )
 
 
 @unittest.skipIf(not _TPU, "needs a TPU")
