@@ -10,11 +10,13 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import msgspec
+
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import host_page_ids
-from sglang_tpu.disaggregation.l2_extension import hooks
+from sglang_tpu.disaggregation.l2_extension import fill_path, hooks, spill_engine
 from sglang_tpu.testing.decode_dram_offload import (
     FULL,
     HYBRID_PAGE,
@@ -59,6 +61,10 @@ class FillFixture:
     slab_swa_pages = 0
 
     def setUp(self):
+        # Scan for candidates in every step, not every few.
+        scans = patch.object(spill_engine, "_SCAN_INTERVAL_STEPS", 1)
+        scans.start()
+        self.addCleanup(scans.stop)
         self.network = FakeNetwork()
         self.transfers = ByteTransfers()
         self.clock = FakeClock()
@@ -224,6 +230,38 @@ class TestFill(FillFixture, CustomTestCase):
         self.step(req)
         self.assertEqual(self.host.used, used - 8)
         self.assertFalse(self.ext.fill.holds_work())
+
+    def test_decode_that_never_answers_is_given_up_on_quickly(self):
+        """A restarted or unreachable decode must not hold the request for the
+        whole fill timeout."""
+        self.spill_all_and_evict()
+        self.network.down.add(self.decode.l2_extension_channel.reply_endpoint())
+        req = _req(self.a + [1, 2])
+        self.step(req)
+        self.assertTrue(self.channel.fill_open_locked(ROOM))
+        fill = self.ext.fill._fills[ROOM]
+        fill.opened_at -= fill_path._ANSWER_TIMEOUT_S + 1
+        self.step(req)
+        self.assertEqual(self.ext.fill._fills, {})
+        self.assertFalse(self.channel.fill_open_locked(ROOM))
+
+    def test_share_issued_anew_before_the_read_gives_the_fill_up(self):
+        """The decode registered the slots of the share the FILL named; a
+        read through the new share's base would ask for other blocks."""
+        self.spill_all_and_evict()
+        req = _req(self.a + [1, 2])
+        self.step(req)
+        self.slab.step()
+        endpoint = self.decode.l2_extension_channel.reply_endpoint()
+        grant, at = self.channel._grants[endpoint]
+        self.channel._grants[endpoint] = (
+            msgspec.structs.replace(grant, grant_epoch=grant.grant_epoch + 2),
+            at,
+        )
+        self.step(req)
+        self.assertEqual(self.ext.fill._fills, {})
+        self.assertEqual(self.ext.fill.stats["failed"], 1)
+        self.assertEqual(self.host.transfer.reads, {})
 
     def test_failed_metadata_restore_inserts_nothing(self):
         self.spill_all_and_evict()

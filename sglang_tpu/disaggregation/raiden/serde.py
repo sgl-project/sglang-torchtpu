@@ -279,11 +279,13 @@ class L2ExtSpill(WireMessage, omit_defaults=True):
     """Read the prefill rank's registered host ``pages`` (registered under
     ``uuid`` on the host pool at ``endpoint``) into the slab ``slots`` of its
     share; with the window pages of a hybrid model under the same uuid on the
-    SWA host pool. Answered with L2ExtSpillDone once the read settled."""
+    SWA host pool. Answered at ``reply_endpoint`` with L2ExtSpillDone once the
+    read settled, or at once when the decode cannot take it."""
 
     TAG: ClassVar[bytes] = MessageTag.L2EXT_SPILL
     prefill_epoch: int
     grant_epoch: int
+    reply_endpoint: str
     seq: int
     uuid: int
     endpoint: str
@@ -315,11 +317,13 @@ class L2ExtSpillDone(WireMessage, omit_defaults=True):
 
 class L2ExtFill(WireMessage, omit_defaults=True):
     """Register the slab ``slots`` (and ``swa_slots`` on the SWA pool, under
-    ``swa_uuid``) of the prefill rank's share as the source of its read."""
+    ``swa_uuid``) of the prefill rank's share as the source of its read; always
+    answered at ``reply_endpoint``."""
 
     TAG: ClassVar[bytes] = MessageTag.L2EXT_FILL
     prefill_epoch: int
     grant_epoch: int
+    reply_endpoint: str
     seq: int
     uuid: int
     slots: list[int]

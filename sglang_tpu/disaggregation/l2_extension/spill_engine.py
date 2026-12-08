@@ -61,8 +61,12 @@ MAX_BATCH = 8
 # first once the SWA host pool could take only this many more windows, since
 # window pressure evicts whole host leaves too.
 _SWA_PRESSURE_WINDOWS = 8
-# Arbitrary: host leaves one scan looks at, at most.
+# Arbitrary: host leaves one scan looks at, at most, and bootstrap steps
+# between scans; a scan orders every host leaf.
 _SCAN_LIMIT = 4096
+_SCAN_INTERVAL_STEPS = 8
+# Arbitrary: steps between rechecks of a decode only some ranks hold.
+_PARTIAL_RECHECK_STEPS = 64
 # Spilled leaves take access stamps counting up from here, so they stay older
 # than any live node (the tree's counter starts at 0) yet never tie.
 _SPILLED_STAMP_BASE = -1.0e15
@@ -107,6 +111,9 @@ class _Spill(msgspec.Struct):
     swa_slots: List[int]
     locks: List[Any]
     started_at: float
+    # The node's access stamp when the spill started; a local hit since then
+    # keeps the node off the front of the eviction order.
+    accessed_at: float
     metadata: List[bytes] = msgspec.field(default_factory=list)
     swa_metadata: List[bytes] = msgspec.field(default_factory=list)
     read_ids: List[str] = msgspec.field(default_factory=list)
@@ -167,6 +174,8 @@ class PrefillSpillEngine:
             weakref.WeakKeyDictionary()
         )
         self._loads: Dict[int, int] = {}
+        self._steps = 0
+        self._agree_steps = 0
         self.stats = dict.fromkeys(
             (
                 "spills",
@@ -218,7 +227,9 @@ class PrefillSpillEngine:
         a ghost of a lost one for the adaptive policy."""
         hashes = self._hashes.of(node)
         tokens = len(node.key.token_ids)
+        placed_on = 0
         if hashes is not None and hashes[1] and self._index.contains(hashes[1]):
+            placed_on = self._index.decode_of(hashes[1][0])
             self.stats["spilled_evicted_tokens"] += tokens
             stamp = self._spilled_stamp.get(node)
             if stamp is not None and node.last_access_time != stamp:
@@ -243,9 +254,14 @@ class PrefillSpillEngine:
                     now=self._ctx.clock.now,
                 )
         self._policy.inherit(node)
-        served = self._served_by.get(node)
-        if served is not None and node.parent is not None:
-            self._served_by.setdefault(node.parent, served)
+        # The parent is the run's next leaf: it goes where the run went, so a
+        # resume through both reads from one decode.
+        served = placed_on or self._served_by.get(node)
+        if served and node.parent is not None:
+            if placed_on:
+                self._served_by[node.parent] = placed_on
+            else:
+                self._served_by.setdefault(node.parent, served)
 
     # ----- the step ---------------------------------------------------------------
 
@@ -274,7 +290,13 @@ class PrefillSpillEngine:
         row += [int(now - q.since > self._quarantine_s) for q in self._quarantine]
         low, high = self._lockstep.min_max(row)
         self._ctx.clock.now = low[0]
-        changed = high[1]
+        self._agree_steps += 1
+        # A decode only some ranks hold is rechecked now and then even when no
+        # view changed, so its shares can be given back.
+        changed = high[1] or (
+            self._registry.has_partial()
+            and self._agree_steps % _PARTIAL_RECHECK_STEPS == 0
+        )
         pos = 2
         self._loads = dict(zip(decodes, high[pos : pos + len(decodes)]))
         pos += len(decodes)
@@ -287,7 +309,7 @@ class PrefillSpillEngine:
         expired = low[pos:]
         self._release_quarantine([bool(x) for x in expired])
         if changed:
-            self._apply_decode_changes(*self._registry.resync())
+            self._apply_decode_changes(*self._registry.resync(now=low[0]))
 
     def _local_outcome(self, spill: _Spill, now: float) -> List[int]:
         """[settled, stored, timed out] on this rank. Settled once the decode
@@ -325,7 +347,9 @@ class PrefillSpillEngine:
                     swa_metadata=spill.swa_metadata,
                 )
             )
-            self._mark_evict_first(candidate.node)
+            node = candidate.node
+            if node.last_access_time == spill.accessed_at and node.evicted:
+                self._mark_evict_first(node)
             self.stats["spills"] += 1
             self.stats["spilled_tokens"] += len(candidate.hashes) * self._page_size
             self.stats["spilled_no_window"] += int(
@@ -395,6 +419,9 @@ class PrefillSpillEngine:
         """Reduction 2: start the batch every rank proposed alike."""
         if not self._registry.agreed:
             return
+        self._steps += 1
+        if self._steps % _SCAN_INTERVAL_STEPS:
+            return
         ready = self._channel.pd_transfers_in_flight() <= self._pd_queue_max
         candidates = self._propose() if ready else []
         if not ready:
@@ -439,7 +466,8 @@ class PrefillSpillEngine:
                 continue
             first_page, node_hashes = hashes
             path_tokens = (first_page + len(node_hashes)) * self._page_size
-            if self._index.contains(node_hashes):
+            stored = self._index.contains(node_hashes)
+            if stored and self._index.resumes_at(node_hashes[-1]):
                 frontier += len(node.key.token_ids)
                 continue
             if not self._policy.eligible(
@@ -448,7 +476,9 @@ class PrefillSpillEngine:
                 continue
             frontier += len(node.key.token_ids)
             candidate = self._candidate(node, first_page, node_hashes, path_tokens)
-            if candidate is None:
+            # Stored already, but with no window at this node's end: spilled
+            # again only to add that resume point, if host RAM still has it.
+            if candidate is None or (stored and not candidate.swa_pages):
                 continue
             cost = len(candidate.pages) + len(candidate.swa_pages)
             if cost > budget:
@@ -557,6 +587,7 @@ class PrefillSpillEngine:
                 swa_slots=slots[1],
                 locks=lock_host_path(self._cache, candidate.node),
                 started_at=time.monotonic(),
+                accessed_at=candidate.node.last_access_time,
             )
             self._spills[seq] = spill
             spills.append(spill)
@@ -600,6 +631,7 @@ class PrefillSpillEngine:
             L2ExtSpill(
                 prefill_epoch=self._ctx.prefill_epoch,
                 grant_epoch=peer[1].grant_epoch,
+                reply_endpoint=self._channel.reply_endpoint(),
                 seq=spill.seq,
                 uuid=_spill_uuid(self._ctx.prefill_epoch, spill.seq),
                 endpoint=self._channel.host_control_address(),

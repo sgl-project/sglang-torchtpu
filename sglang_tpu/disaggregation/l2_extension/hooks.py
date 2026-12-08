@@ -171,7 +171,9 @@ def attach_prefill_extension(
     fill_timeout = tpu_envs.SGLANG_L2_EXT_FILL_TIMEOUT_S.get()
     extension = PrefillL2Extension(
         ctx,
-        fill_timeout_s=bootstrap_timeout if fill_timeout is None else fill_timeout,
+        # Half the bootstrap timeout: a held request must leave bootstrap well
+        # before the decode's waiting timeout, whose clock starts no later.
+        fill_timeout_s=bootstrap_timeout / 2 if fill_timeout is None else fill_timeout,
     )
     cache.cache_controller.l2_extension = extension
     _by_core[cache.tree_core] = extension
