@@ -350,9 +350,6 @@ def _unsupported_reason(kvc) -> Optional[str]:
     disagg_backend = getattr(disagg, "disaggregation_transfer_backend", None)
     pool_cls = kvc._tpu_mha_pool_class()
     spec_algo = kvc.spec_algorithm
-    # Speculation that borrows the target pool and allocator (for example an
-    # out-of-tree algorithm that drafts in the target pool) registers a
-    # validator; it builds no separate draft pool.
     shared_spec_validator = _shared_kv_spec_validators.get(type(spec_algo))
     spec_reason = (
         shared_spec_validator(kvc) if shared_spec_validator is not None else None
