@@ -1,0 +1,241 @@
+"""Test doubles for the prefill L2 extension into decode DRAM.
+
+Shared by the unit tests of ``sglang_tpu/disaggregation/l2_extension`` and of
+its raiden channel. The native transfers here move real bytes between page
+arrays, so a spill and a fill can be checked end to end; the network
+delivers each message straight to its endpoint's handlers.
+"""
+
+from __future__ import annotations
+
+import threading
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import torch
+
+from sglang_tpu.disaggregation.l2_extension.decode_slab import DecodeL2Slab, SlabPool
+from sglang_tpu.disaggregation.raiden.conn import RaidenKVManager
+from sglang_tpu.disaggregation.raiden.l2_extension_channel import L2ExtensionChannel
+from sglang_tpu.disaggregation.raiden.state import PrefillState
+
+
+class FakeClock:
+    def __init__(self, now: float = 1000.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class ByteTransfers:
+    """Every fake host pool by its control endpoint, so a read finds the
+    registration it names."""
+
+    def __init__(self) -> None:
+        self.by_endpoint: Dict[str, FakeByteTransfer] = {}
+
+
+class FakeByteTransfer:
+    """A raiden host pool of ``num_pages`` pages of ``page_bytes`` bytes. A
+    registration serves reads of exactly its pages under its uuid; reads
+    complete when the test calls ``complete_reads``, which copies the bytes."""
+
+    def __init__(
+        self, network: ByteTransfers, endpoint: str, num_pages: int, page_bytes: int = 8
+    ) -> None:
+        self.endpoint = endpoint
+        self.pages = torch.zeros(num_pages, page_bytes, dtype=torch.uint8)
+        self.results: Dict[str, Optional[str]] = {}
+        self.registrations: Dict[int, Tuple[str, List[int]]] = {}
+        self.reads: Dict[str, dict] = {}
+        self.register_error: Optional[Exception] = None
+        self.read_error: Optional[Exception] = None
+        self._network = network
+        network.by_endpoint[endpoint] = self
+
+    def host_control_address(self, local_ip: str) -> str:
+        return self.endpoint
+
+    def register_read(self, req_id: str, uuid: int, block_ids: List[int]) -> None:
+        if self.register_error is not None:
+            raise self.register_error
+        if req_id in self.results:
+            raise ValueError(f"Raiden transfer request already tracked: {req_id}")
+        self.registrations[uuid] = (req_id, list(block_ids))
+        self.results[req_id] = None
+
+    def start_read(
+        self,
+        req_id: str,
+        uuid: int,
+        remote_endpoint: str,
+        remote_block_ids: List[int],
+        local_block_ids: List[int],
+    ) -> None:
+        if self.read_error is not None:
+            raise self.read_error
+        if req_id in self.results:
+            raise ValueError(f"Raiden transfer request already tracked: {req_id}")
+        self.reads[req_id] = dict(
+            uuid=uuid,
+            remote_endpoint=remote_endpoint,
+            remote=list(remote_block_ids),
+            local=list(local_block_ids),
+        )
+        self.results[req_id] = None
+
+    def complete_reads(self, *, fail: bool = False) -> None:
+        """Settle every read in flight: copy the registered source pages, and
+        settle the source's registration too."""
+        for req_id, read in list(self.reads.items()):
+            if self.results[req_id] is not None:
+                continue
+            source = self._network.by_endpoint.get(read["remote_endpoint"])
+            registered = (
+                None if source is None else source.registrations.get(read["uuid"])
+            )
+            ok = not fail and registered is not None and registered[1] == read["remote"]
+            if ok:
+                self.pages[read["local"]] = source.pages[read["remote"]]
+            self.results[req_id] = "received" if ok else "failed"
+            if registered is not None:
+                source.results[registered[0]] = "sent" if ok else "failed"
+                del source.registrations[read["uuid"]]
+
+    def expire_registrations(self) -> None:
+        """Raiden expires a registration nobody read at its deadline."""
+        for uuid, (req_id, _) in list(self.registrations.items()):
+            self.results[req_id] = "failed"
+            del self.registrations[uuid]
+
+    def poll_transfer(self, req_id: str) -> Optional[str]:
+        return self.results[req_id]
+
+    def forget_transfer(self, req_id: str) -> None:
+        if self.results[req_id] is None:
+            raise RuntimeError(f"Cannot forget active Raiden transfer: {req_id}")
+        del self.results[req_id]
+        self.reads.pop(req_id, None)
+
+
+def host_pool_on(transfer: FakeByteTransfer):
+    """A HiCache host pool double (page size 1) whose native transfer is
+    ``transfer``."""
+    from sglang_tpu.testing.decode_dram_offload import FakeHostPool
+
+    pool = FakeHostPool(len(transfer.pages))
+    pool.transfer = transfer
+    return pool
+
+
+class FakeNetwork:
+    """Delivers a message to the handlers of the listener it is sent to."""
+
+    def __init__(self) -> None:
+        self.handlers: Dict[str, Dict[bytes, Callable]] = {}
+        self.sent: List[Tuple[str, Any]] = []
+        self.down: set = set()
+
+    def deliver(self, endpoint: str, frames: List[bytes]) -> None:
+        self.sent.append((endpoint, frames))
+        if endpoint in self.down:
+            return
+        handlers = self.handlers.get(endpoint)
+        if handlers is not None:
+            handlers[bytes(frames[0])](frames)
+
+
+def bare_manager(*, network: FakeNetwork, ip: str, port: int, clock=None):
+    """A RaidenKVManager with only what the L2 channel touches, its listener
+    at ``tcp://ip:port`` on ``network``."""
+    mgr = RaidenKVManager.__new__(RaidenKVManager)
+    mgr.attn_tp_rank = 0
+    mgr.local_ip = ip
+    mgr.rank_port = port
+    mgr._state_lock = threading.Lock()
+    mgr._aborted = {}
+    mgr._prefill = PrefillState(announce_pages=1)
+    mgr._decode = None
+    mgr._send_reads = {}
+    mgr._monotonic = clock or FakeClock()
+    mgr._send_multipart_locked = network.deliver
+    mgr.l2_extension_channel = L2ExtensionChannel(mgr)
+    endpoint = mgr.l2_extension_channel.reply_endpoint()
+    network.handlers[endpoint] = mgr.l2_extension_channel.message_handlers()
+    return mgr
+
+
+def fake_slab(
+    *,
+    network: FakeNetwork,
+    transfers: ByteTransfers,
+    clock: FakeClock,
+    channel: L2ExtensionChannel,
+    full_pages: int = 16,
+    swa_pages: int = 0,
+    shares: int = 2,
+    format_tag: str = "model@/abc",
+    pd_in_flight: Callable[[], int] = lambda: 0,
+    rx_bytes_per_s: float = 1e12,
+    epoch: int = 0xD1,
+) -> DecodeL2Slab:
+    """A decode slab over fake byte pools, bound to ``channel``."""
+    host = channel._mgr.local_ip
+    full = FakeByteTransfer(transfers, f"{host}:9100", full_pages)
+    swa = FakeByteTransfer(transfers, f"{host}:9101", swa_pages) if swa_pages else None
+    slab = DecodeL2Slab(
+        full=SlabPool(
+            transfer=full, num_pages=full_pages, page_bytes=8, endpoint=full.endpoint
+        ),
+        swa=SlabPool(
+            transfer=swa, num_pages=swa_pages, page_bytes=8, endpoint=swa.endpoint
+        )
+        if swa is not None
+        else None,
+        shares=shares,
+        decode_epoch=epoch,
+        decode_endpoint=channel.reply_endpoint(),
+        format_tag=format_tag,
+        send=channel.send,
+        pd_in_flight=pd_in_flight,
+        rx_bytes_per_s=rx_bytes_per_s,
+        pd_queue_max=1,
+        clock=clock,
+    )
+    channel.bind_slab(slab)
+    return slab
+
+
+def validate_l2_engine_as(engine: Any, role: str = "prefill") -> None:
+    """Run the L2 extension's startup checks on a ``supported_engine()``
+    double (decode_dram_offload testing)."""
+    from contextlib import ExitStack
+    from unittest.mock import patch
+
+    from sglang_tpu.disaggregation.l2_extension import startup_validation
+
+    with ExitStack() as stack:
+        for name in ("memory", "disagg", "device", "parallel"):
+            stack.enter_context(
+                patch(
+                    f"sglang.srt.runtime_context.get_{name}",
+                    return_value=getattr(engine, name),
+                )
+            )
+        stack.enter_context(
+            patch(
+                "sglang.srt.configs.hybrid_arch.mambaish_config",
+                return_value=engine.mambaish,
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                startup_validation,
+                "_missing_tpu_sync_host_api",
+                return_value=engine.missing_api,
+            )
+        )
+        startup_validation.validate_engine_args(role=role, scheduler=engine.scheduler)

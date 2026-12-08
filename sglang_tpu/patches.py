@@ -999,6 +999,23 @@ def _patch_prefill_kv_offload_to_decode_dram() -> None:
     dram_offload_hooks.install()
 
 
+def _patch_prefill_l2_extension() -> None:
+    """Extend each prefill's HiCache L2 (host) tier into decode host RAM.
+
+    Why: core has no disaggregation queue/cache lifecycle extension yet.
+    How: install the small wrappers listed in
+    disaggregation/l2_extension/hooks.py (``_patch_targets``).
+    Upstream PR or issue: none yet; tracked with the hooks module.
+    Remove when: equivalent lifecycle callbacks are available upstream.
+    """
+    # Off: not even the modules' imports.
+    if not envs.SGLANG_ENABLE_PREFILL_L2_EXTENSION.get():
+        return
+    from sglang_tpu.disaggregation.l2_extension import hooks
+
+    hooks.install()
+
+
 def _patch_raiden_raw_ring_page() -> None:
     """Name a decode request's raw ring page for the Raiden pool transfer.
 
@@ -1134,6 +1151,7 @@ def apply_tpu_patches() -> None:
     _patch_hicache_async_ready_counts()
     _patch_pd_decode_async_prefill_info()
     _patch_prefill_kv_offload_to_decode_dram()
+    _patch_prefill_l2_extension()
     _patch_raiden_raw_ring_page()
     from sglang_tpu.benchmark_batch_gate import install as install_benchmark_batch_gate
 

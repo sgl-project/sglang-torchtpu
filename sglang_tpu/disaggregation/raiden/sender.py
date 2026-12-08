@@ -23,6 +23,7 @@ import zmq
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.common.conn import CommonKVSender, KVTransferError
 from sglang_tpu.disaggregation.raiden import dram_offload_channel as raiden_offload
+from sglang_tpu.disaggregation.raiden import l2_extension_channel as raiden_l2
 from sglang_tpu.disaggregation.raiden.chunk_plan import (
     chunk_pull_window,
     whole_pull_registration,
@@ -113,7 +114,7 @@ class RaidenSenderMixin:
         # without the offload and never say so.
         switch_mismatch = raiden_offload.peer_switch_mismatch(
             decode_enabled=req.kv_offload
-        )
+        ) or raiden_l2.l2_switch_mismatch(decode_enabled=req.l2_extension)
         with self._state_lock:
             failed_reason = self._tombstone_reason_locked(room)
             if failed_reason is None and switch_mismatch is not None:
@@ -523,6 +524,11 @@ class RaidenSenderMixin:
                 and self.dram_offload_channel.prefix_pull_open_locked(room)
             ):
                 return False
+            if (
+                self.l2_extension_channel is not None
+                and self.l2_extension_channel.fill_open_locked(room)
+            ):
+                return False
             current = self.request_status.get(room)
             if current == KVPoll.Bootstrapping:
                 self.update_status(room, KVPoll.WaitingForInput)
@@ -844,7 +850,9 @@ class RaidenSenderMixin:
                 reason=reason,
             )
             return
-        reason = raiden_offload.resharding_refusal(decode_enabled=req.kv_offload)
+        reason = raiden_offload.resharding_refusal(
+            decode_enabled=req.kv_offload
+        ) or raiden_l2.l2_resharding_refusal(decode_enabled=req.l2_extension)
         if reason is not None:
             # A decode at another attention TP cannot take host pages rank to
             # rank; serving it without the offload would hide that.
