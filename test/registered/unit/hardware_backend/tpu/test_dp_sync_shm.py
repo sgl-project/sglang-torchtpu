@@ -127,6 +127,7 @@ def _list_worker(rank: int, init_file: str, out_dir: str, eligible: bool) -> Non
     # List rows (hooks/mlp_sync_pyints.py) through the hook, interleaved with tensor
     # rows of the same width on one group: shared memory serves both from one
     # exchange; where it can't, both run the stock exchange.
+    _keep_off_tpu()
     os.environ["SGLANG_TPU_DP_SYNC_SHM"] = "1"
     dist.init_process_group(
         "gloo", init_method=f"file://{init_file}", rank=rank, world_size=WORLD
