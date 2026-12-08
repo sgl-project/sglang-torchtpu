@@ -27,7 +27,13 @@ def _topk_kernel(
     renormalize: bool,
     eps: float,
     scale: float,
+    prescored: bool = False,
+    with_choice: bool = False,
 ):
+    """``with_choice`` (SGLANG_TPU_DSV41_ROUTER_TOPK_CHOICE): ``bias_ref`` is the
+    caller's [T, E] f32 choice to rank on, and ``logits_ref`` its prescored
+    scores; the weights are the scores at the picked ids (what a gather of them
+    returns), the ids those of ranking the choice."""
     import jax
     import jax.numpy as jnp
 
@@ -42,15 +48,12 @@ def _topk_kernel(
             renormalize=renormalize,
             eps=eps,
             scale=scale,
+            prescored=prescored,
+            with_choice=with_choice,
         )
     logits = logits_ref[...]
-    # sigmoid in f32, rounded to the logits dtype like torch's bf16 sigmoid.
-    scores = (
-        (1.0 / (1.0 + jnp.exp(-logits.astype(jnp.float32))))
-        .astype(logits.dtype)
-        .astype(jnp.float32)
-    )
-    choice = scores + bias_ref[...].reshape(1, -1).astype(jnp.float32)
+    scores = _scores(logits, prescored)
+    choice = _choice(scores, bias_ref, with_choice)
     tokens, experts = choice.shape
     lane = jnp.broadcast_to(
         jnp.arange(experts, dtype=jnp.int32)[None, :], (tokens, experts)
@@ -78,7 +81,7 @@ def _topk_kernel(
             w = jax.lax.bitcast_convert_type((best & 0xFFFF) << 16, jnp.float32)
         else:
             idx = jnp.min(jnp.where(choice == m, lane, experts), axis=-1, keepdims=True)
-            w = jnp.sum(jnp.where(lane == idx, scores, 0.0), axis=-1, keepdims=True)
+            w = _pick(scores, lane == idx, with_choice)
         ids = jnp.where(col == r, idx, ids)
         weights = jnp.where(col == r, w, weights)
         choice = jnp.where(lane == idx, neg, choice)
@@ -89,8 +92,58 @@ def _topk_kernel(
     ids_ref[...] = ids
 
 
+def _pick(scores, hit, bit_exact: bool, axis: int = -1):
+    """The score at the one hit lane of each row (keepdims). ``bit_exact``
+    (with_choice): select and reduce the int32 bit patterns, so the value is the
+    score's very bits (a gather's: -0.0, NaN payloads and subnormals kept); else
+    the f32 sum with zeros, as before."""
+    import jax
+    import jax.numpy as jnp
+
+    if not bit_exact:
+        return jnp.sum(jnp.where(hit, scores, 0.0), axis=axis, keepdims=True)
+    bits = jax.lax.bitcast_convert_type(scores, jnp.int32)
+    picked = jnp.sum(jnp.where(hit, bits, 0), axis=axis, keepdims=True)
+    return jax.lax.bitcast_convert_type(picked, jnp.float32)
+
+
+def _choice(scores, bias_ref, with_choice: bool):
+    """The f32 values ranked: the caller's [T, E] choice, or scores + the [E] bias."""
+    import jax.numpy as jnp
+
+    if with_choice:
+        return bias_ref[...].astype(jnp.float32)
+    return scores + bias_ref[...].reshape(1, -1).astype(jnp.float32)
+
+
+def _scores(logits, prescored: bool):
+    """f32 scores. ``prescored``: the input already holds the caller's scores
+    (e.g. torch's sqrtsoftplus, computed by the exact torch ops the generic top-k
+    runs), taken as is; else sigmoid in f32, rounded to the logits dtype like
+    torch's bf16 sigmoid."""
+    import jax.numpy as jnp
+
+    if prescored:
+        return logits.astype(jnp.float32)
+    return (
+        (1.0 / (1.0 + jnp.exp(-logits.astype(jnp.float32))))
+        .astype(logits.dtype)
+        .astype(jnp.float32)
+    )
+
+
 def _topk_kernel_1tok(
-    logits_ref, bias_ref, w_ref, ids_ref, *, k, renormalize, eps, scale
+    logits_ref,
+    bias_ref,
+    w_ref,
+    ids_ref,
+    *,
+    k,
+    renormalize,
+    eps,
+    scale,
+    prescored=False,
+    with_choice=False,
 ):
     """One token: the top-k by rank instead of k rounds of argmax-and-mask.
 
@@ -106,12 +159,8 @@ def _topk_kernel_1tok(
     experts = logits_ref.shape[1]
     tiles = experts // 128
     logits = logits_ref[...]
-    scores = (
-        (1.0 / (1.0 + jnp.exp(-logits.astype(jnp.float32))))
-        .astype(logits.dtype)
-        .astype(jnp.float32)
-    )
-    choice = scores + bias_ref[...].reshape(1, -1).astype(jnp.float32)
+    scores = _scores(logits, prescored)
+    choice = _choice(scores, bias_ref, with_choice)
     # choice[j] down the sublanes, broadcast across the lanes: [E, 128].
     col = jnp.transpose(jnp.broadcast_to(choice, (8, experts)))[:, 0:1]
     col = jnp.broadcast_to(col, (experts, 128))
@@ -137,11 +186,7 @@ def _topk_kernel_1tok(
     hit = jnp.broadcast_to(rank, (kp, experts)) == slot
     expert = jax.lax.broadcasted_iota(jnp.int32, (kp, experts), 1)
     ids_c = jnp.sum(jnp.where(hit, expert, 0), axis=1, keepdims=True)  # [kp, 1]
-    w_c = jnp.sum(
-        jnp.where(hit, jnp.broadcast_to(scores, (kp, experts)), 0.0),
-        axis=1,
-        keepdims=True,
-    )
+    w_c = _pick(jnp.broadcast_to(scores, (kp, experts)), hit, with_choice, axis=1)
     ids = jnp.transpose(jnp.broadcast_to(ids_c, (kp, 128)))[0:1, 0:k]
     weights = jnp.transpose(jnp.broadcast_to(w_c, (kp, 128)))[0:1, 0:k]
     if renormalize:
@@ -159,8 +204,13 @@ def router_topk_jax(
     eps: float,
     scale: float,
     interpret: bool = False,
+    prescored: bool = False,
+    choice=None,
 ):
-    """logits: [T, E]; bias: [E] f32. Returns (f32 weights [T, k], i32 ids [T, k])."""
+    """logits: [T, E] (``prescored``: the scores themselves); bias: [E] f32.
+    Returns (f32 weights [T, k], i32 ids [T, k]). ``choice`` ([T, E] f32,
+    with prescored scores and no renormalization): rank on it instead of
+    scores + bias; the weights are the scores at the picked ids."""
     import jax
     import jax.numpy as jnp
     from jax.experimental import pallas as pl
@@ -168,9 +218,41 @@ def router_topk_jax(
 
     tokens, experts = logits.shape
     full = lambda shape: pl.BlockSpec(shape, lambda i: (0,) * len(shape))
+    if choice is not None:
+        if not prescored or renormalize or choice.shape != (tokens, experts):
+            raise ValueError("choice needs prescored scores, no renorm, [T, E]")
+        return pl.pallas_call(
+            functools.partial(
+                _topk_kernel,
+                k=k,
+                renormalize=False,
+                eps=eps,
+                scale=scale,
+                prescored=True,
+                with_choice=True,
+            ),
+            out_shape=(
+                jax.ShapeDtypeStruct((tokens, k), jnp.float32),
+                jax.ShapeDtypeStruct((tokens, k), jnp.int32),
+            ),
+            grid=(1,),
+            in_specs=[full((tokens, experts)), full((tokens, experts))],
+            out_specs=(full((tokens, k)), full((tokens, k))),
+            compiler_params=pltpu.CompilerParams(
+                vmem_limit_bytes=4 * 1024 * 1024,
+                allow_input_fusion=[True, True],
+            ),
+            interpret=interpret,
+            name=f"router_topk_{k}_of_{experts}_choice",
+        )(logits, choice.astype(jnp.float32))
     return pl.pallas_call(
         functools.partial(
-            _topk_kernel, k=k, renormalize=renormalize, eps=eps, scale=scale
+            _topk_kernel,
+            k=k,
+            renormalize=renormalize,
+            eps=eps,
+            scale=scale,
+            prescored=prescored,
         ),
         out_shape=(
             jax.ShapeDtypeStruct((tokens, k), jnp.float32),
@@ -186,5 +268,5 @@ def router_topk_jax(
             allow_input_fusion=[True, False],
         ),
         interpret=interpret,
-        name=f"router_topk_{k}_of_{experts}",
+        name=f"router_topk_{k}_of_{experts}{'_prescored' if prescored else ''}",
     )(logits, bias.reshape(experts).astype(jnp.float32))

@@ -58,6 +58,10 @@ GEOMETRIES = [
     pytest.param(8, 64, 64, 10, id="decode_t64_ep8_g64"),
     pytest.param(8, 512, 64, 10, id="prefill_t512_ep8_g64"),
     pytest.param(4, 128, 32, 8, id="ep4_g32_topk8"),
+    # DeepSeek-V4.1 EP16 (2x2x2): 24 home slots, 28 with 4 replica spares.
+    pytest.param(16, 16, 28, 6, id="ep16_t16_g28_topk6"),
+    pytest.param(16, 96, 28, 6, id="ep16_t96_g28_topk6"),
+    pytest.param(16, 192, 28, 6, id="ep16_t192_g28_topk6"),
 ]
 
 
@@ -822,13 +826,18 @@ def test_push_scale_slab_onehot_equals_the_scatter(n, scale_rows):
     )
 
 
+@pytest.mark.parametrize("v2", [False, True], ids=["v1", "v2"])
 @pytest.mark.parametrize("skew", [False, True], ids=["uniform", "skewed"])
 @pytest.mark.parametrize("t_local,topk", [(16, 6), (16, 8), (8, 6)])
-def test_push_pair_tables_kernel_matches_the_xla_plan(t_local, topk, skew):
+@pytest.mark.parametrize("ep,g_local", [(8, 48), (16, 28)])
+def test_push_pair_tables_kernel_matches_the_xla_plan(
+    ep, g_local, t_local, topk, skew, v2, monkeypatch
+):
     """plan_kernel.build_pair_tables (interpret mode), fed the exchanged
     payload and the table kernel's plan tables, gives routing_pairs_from_tables'
     pos and mirror_pos and the drop-mode scale-slab scatter exactly, at the
-    served decode geometry (ep 8, 48 slots), rows routed nowhere included."""
+    served decode geometries (ep 8 / 48 slots; ep 16 / 28 slots with 4 spares),
+    rows routed nowhere included."""
     from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.layer_k512 import (
         _exchange_layout,
         _pack_routing_exchange,
@@ -839,7 +848,9 @@ def test_push_pair_tables_kernel_matches_the_xla_plan(t_local, topk, skew):
         pair_tables_apply,
     )
 
-    ep, g_local = 8, 48
+    monkeypatch.setenv(
+        "SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAIR_TABLES_V2", "1" if v2 else "0"
+    )
     idx, kw = _push_routing(ep, t_local, g_local, topk, skew=skew, seed=17 + topk)
     e_total = kw["e_total"]
     layout = _exchange_layout(t_local, topk, e_total, True)
@@ -911,24 +922,40 @@ PUSH_WIDE_GEOMETRIES = [
     pytest.param(8, 1024, 48, 6, 256, id="ep8_t1024_g48"),
     pytest.param(8, 512, 48, 4, 128, id="ep8_t512_g48_topk4_block128"),
     pytest.param(4, 128, 50, 8, 256, id="ep4_t128_g50_topk8"),
+    pytest.param(16, 1024, 28, 6, 256, id="ep16_t1024_g28"),
+    pytest.param(16, 2048, 28, 6, 256, id="ep16_t2048_g28"),
+    # The 4096-row extend bucket: 24576 pairs, the cap.
+    pytest.param(8, 4096, 48, 6, 256, id="ep8_t4096_g48"),
+    pytest.param(16, 4096, 28, 6, 256, id="ep16_t4096_g28"),
 ]
-PUSH_WIDE_MODES = ["uniform", "skewed", "one_expert", "mostly_nowhere"]
+PUSH_WIDE_MODES = [
+    "uniform",
+    "skewed",
+    "one_expert",
+    "one_expert_all",
+    "mostly_nowhere",
+    "all_nowhere",
+]
 
 
 def _push_wide_routing(ep, t_local, g_local, topk, block, mode, seed):
     """_push_routing's ids and kwargs (with routing block `block`), plus
-    degenerate routings: every pair on one expert, or most rows routed
-    nowhere."""
+    degenerate routings: every pair on one expert (with 5 % routed nowhere,
+    or all live: ranks and sorted rows reach n - 1), or most or all rows
+    routed nowhere (nowhere's segment starts at 0 or the last routed row)."""
     idx, kw = _push_routing(
         ep, t_local, g_local, topk, skew=mode == "skewed", seed=seed
     )
     kw["block"] = block
     rng = np.random.default_rng(seed + 1)
-    if mode == "one_expert":
+    if mode.startswith("one_expert"):
         idx[:] = rng.integers(0, kw["e_total"])
-        idx[rng.random(idx.shape[0]) < 0.05] = kw["e_total"]
+        if mode == "one_expert":
+            idx[rng.random(idx.shape[0]) < 0.05] = kw["e_total"]
     elif mode == "mostly_nowhere":
         idx[rng.random(idx.shape[0]) < 0.8] = kw["e_total"]
+    elif mode == "all_nowhere":
+        idx[:] = kw["e_total"]
     return idx, kw
 
 
@@ -958,7 +985,7 @@ def test_push_local_ranks_kernel_matches_the_local_sort(
         want_tok, want_seg = push_host.local_sort_tokens(
             local, want_counts, e_total=e_total, topk=topk
         )
-        if mode == "one_expert":
+        if mode.startswith("one_expert"):
             # A token selecting one expert topk times breaks the count path's
             # premise (top-k ids are distinct); the argsort path takes it.
             want_tok = push_host._sorted_tokens_by_argsort(
@@ -1015,7 +1042,10 @@ def test_push_pair_rows_kernel_matches_the_xla_plan(
     out = jnp.pad(jnp.stack(payload), ((0, 0), (0, rows * 128 - layout[2])))
     out = out.reshape(ep, rows, 128)
     counts = _push_counts(idx, ep, t_local, e_total)
-    for me in (0, ep - 1):
+    # Ranks 0 and ep - 1, and the hot expert's owner when one expert takes
+    # every pair (its slab rows reach the largest offsets).
+    hot = int(idx.min()) // g_local if mode.startswith("one_expert") else 0
+    for me in sorted({0, ep - 1, min(hot, ep - 1)}):
         gathered = _push_gathered(idx, me, kw)
         seg_start = jnp.asarray(np.cumsum(counts[me]) - counts[me])
         tables = build_push_tables(
@@ -1065,6 +1095,13 @@ def test_push_pair_kernels_admit_only_their_sizes():
     assert not wide_pair_tables_apply(288, 6, 64)  # not whole [8, 128] tiles
     assert not wide_pair_tables_apply(16384, 6, 256)  # rows overflow 16 bits
     assert WIDE_PAIRS_MAX < 1 << 15
+    # The 4096-row extend bucket (24576 pairs, the cap) is admitted; the next
+    # whole tile past it is not.
+    assert WIDE_PAIRS_MAX == 24576
+    assert wide_pair_tables_apply(4096, 6, 256)
+    assert wide_pair_tables_apply(2048, 8, 256)  # 16384 pairs
+    assert not wide_pair_tables_apply(3200, 8, 256)  # 25600 pairs
+    assert not wide_pair_tables_apply(5120, 6, 256)  # 30720 pairs
 
 
 def test_push_combine_paths_by_token_count():
@@ -1113,3 +1150,151 @@ def test_push_routes_k32z_to_upstream_layer_and_the_rest_to_k512(monkeypatch):
     for name in push.K512_ONLY_OPTIONS:
         with pytest.raises(ValueError, match="not available for K32Z"):
             push.fused_ep_moe_push(1, weight_format=WeightFormat.K32Z, **{name: True})
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "uniform",
+        "skewed",
+        "one_expert_all",
+        "mostly_nowhere",
+        "all_nowhere",
+        "chunk_edges",
+    ],
+)
+@pytest.mark.parametrize("t_local", [6, 12, 16, 21])
+@pytest.mark.parametrize(
+    "ep,g_local,topk",
+    [(8, 48, 6), (16, 28, 6), (8, 48, 8), (8, 9, 6)],
+    ids=["ep8_g48", "ep16_g28", "ep8_g48_topk8", "ep8_g9_one_chunk"],
+)
+def test_push_pair_tables_v2_equals_v1(ep, g_local, topk, t_local, mode, monkeypatch):
+    """The sublane-reduction pair kernel (SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAIR_TABLES_V2)
+    gives v1's pos, mirror_pos and scale slab bit for bit, at the c4 decode
+    buckets (6, 12) and the kernel's top-6 edge (21 rows, 126 pairs), every pair
+    on one expert, mostly or all rows routed nowhere; on every 4th shard and the
+    hot expert's owner."""
+    from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import plan_kernel_k512 as pk
+    from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.layer_k512 import (
+        _exchange_layout,
+        _pack_routing_exchange,
+    )
+
+    if t_local * topk > 128:
+        pytest.skip("past the pair kernel (t_local * topk <= 128)")
+    idx, kw = _push_routing(
+        ep, t_local, g_local, topk, skew=mode == "skewed", seed=t_local
+    )
+    e_total = kw["e_total"]
+    rng = np.random.default_rng(t_local + 1)
+    if mode == "one_expert_all":
+        idx[:] = rng.integers(0, e_total)
+    elif mode == "mostly_nowhere":
+        idx[rng.random(idx.shape[0]) < 0.8] = e_total
+    elif mode == "all_nowhere":
+        idx[:] = e_total
+    elif mode == "chunk_edges":
+        # Experts on both sides of every 128-lane table chunk, the first and
+        # last expert and the nowhere sentinel (e_total), mixed in each row.
+        chunks = -(-e_total // 128)
+        edges = {0, e_total - 1, e_total}
+        edges |= {
+            e
+            for c in range(1, chunks + 1)
+            for e in (128 * c - 1, 128 * c)
+            if e < e_total
+        }
+        idx[:] = rng.choice(np.asarray(sorted(edges), dtype=idx.dtype), size=idx.shape)
+    layout = _exchange_layout(t_local, topk, e_total, True)
+    scale_rows = host.act_scale_slab_rows(kw["shard_stride"])
+    assert pk.pair_tables_apply(t_local, topk, layout[0], scale_rows)
+    bits = rng.integers(-(2**31), 2**31, (ep, t_local), dtype=np.int64).astype(np.int32)
+    # Row-scale bit patterns of NaN, +-inf and -0.0 ride the slab as raw words.
+    special = np.array([np.nan, np.inf, -np.inf, -0.0], np.float32).view(np.int32)
+    bits[0, : min(4, t_local)] = special[: min(4, t_local)]
+    bits = jnp.asarray(bits)
+    blocks = idx.reshape(ep, t_local * topk // kw["block"], kw["block"])
+    counts = _push_counts(idx, ep, t_local, e_total)
+    payload = jnp.stack(
+        [
+            _pack_routing_exchange(
+                jnp.asarray(blocks[s].reshape(-1)), bits[s], counts[s], layout
+            )
+            for s in range(ep)
+        ]
+    )
+    rows = -(-layout[2] // 128)
+    out = jnp.pad(payload, ((0, 0), (0, rows * 128 - layout[2]))).reshape(ep, rows, 128)
+    hot = int(idx.min()) // g_local if mode == "one_expert_all" else 0
+    for me in sorted({*range(0, ep, 4), ep - 1, min(hot, ep - 1)}):
+        gathered = _push_gathered(idx, me, kw)
+        seg_start = jnp.asarray(np.cumsum(counts[me]) - counts[me])
+        tables = pk.build_push_tables(
+            gathered.rows_by_dest, seg_start, jnp.int32(me), ep=ep, n_pre=2,
+            tile_m=kw["tile_m"], interpret=True,
+        )[8]  # fmt: skip
+        got = {}
+        for v2 in ("0", "1"):
+            monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAIR_TABLES_V2", v2)
+            got[v2] = pk.build_pair_tables(
+                out, *tables, jnp.int32(me), ep=ep, t_local=t_local, topk=topk,
+                block=kw["block"], e_total=e_total, scale_rows=scale_rows,
+                interpret=True,
+            )  # fmt: skip
+        for a, b in zip(got["0"], got["1"]):
+            np.testing.assert_array_equal(
+                np.asarray(a).view(np.int32), np.asarray(b).view(np.int32)
+            )
+
+
+@pytest.mark.parametrize("skew", [False, True], ids=["uniform", "skewed"])
+@pytest.mark.parametrize(
+    "ep,g_local,t_local,topk",
+    [
+        # The served decode geometry (one-row dispatch meta).
+        (8, 48, 16, 6),
+        # One core's local MoE partial (layout 2: a chip's 96 local experts,
+        # no exchange) and the widest meta the table kernel takes: the dispatch
+        # meta spans two 128-word rows once 2g + 3 > 128.
+        (1, 96, 16, 1),
+        (1, 96, 48, 6),
+        (1, 125, 64, 6),
+    ],
+)
+def test_push_table_kernel_matches_the_host_dispatch_tables(
+    ep, g_local, t_local, topk, skew
+):
+    """plan_kernel.build_push_tables (interpret mode) gives
+    host.push_dispatch_tables' (seg, meta, my_visit, counts_sc) exactly on
+    every shard, including past one 128-word meta row (g > 62)."""
+    from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.plan_kernel_k512 import (
+        build_push_tables,
+    )
+
+    idx, kw = _push_routing(ep, t_local, g_local, topk, skew=skew, seed=5 + g_local)
+    e_total = kw["e_total"]
+    counts = _push_counts(idx, ep, t_local, e_total)
+    for me in sorted({0, ep // 2, ep - 1}):
+        gathered = _push_gathered(idx, me, kw)
+        rows_by_dest = gathered.rows_by_dest
+        seg_start = jnp.asarray(np.cumsum(counts[me]) - counts[me])
+        runs = push_host.run_tables(rows_by_dest)
+        want_seg, want_meta, _, want_visit, want_sc = push_host.push_dispatch_tables(
+            runs[3], runs[2], rows_by_dest, jnp.int32(me), seg_start,
+            e_total=e_total, ep=ep, n_pre=2,
+        )  # fmt: skip
+        seg, meta, visit, counts_sc, *_ = build_push_tables(
+            rows_by_dest, seg_start, jnp.int32(me), ep=ep, n_pre=2,
+            tile_m=kw["tile_m"], interpret=True,
+        )  # fmt: skip
+        assert meta.shape == (2 * g_local + 3,)
+        for got, want in (
+            (seg, want_seg),
+            (meta, want_meta),
+            (visit, want_visit),
+            (counts_sc, want_sc),
+        ):
+            np.testing.assert_array_equal(
+                np.asarray(got).reshape(-1), np.asarray(want).reshape(-1)
+            )

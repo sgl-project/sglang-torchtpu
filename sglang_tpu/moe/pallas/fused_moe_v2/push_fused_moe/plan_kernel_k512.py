@@ -45,29 +45,13 @@ from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import tc_exchange_k512 a
 LANES = 128
 
 logger = logging.getLogger(__name__)
-_FLAT_SEG_LOGGED: set = set()
 
 
 def flat_seg_tables(ep: int, g: int) -> bool:
-    """SGLANG_TPU_DSV41_PLAN_FLAT_SEG: the table kernels write the dispatch
-    segment table as 3 * g * ep flat words (128-word aligned rows only), so no
-    XLA relayout reshape follows the call. Read at trace time; logs once per
-    (ep, g) while the flag is on."""
-    from sglang_tpu.envs import envs as tpu_envs
-
-    if not tpu_envs.SGLANG_TPU_DSV41_PLAN_FLAT_SEG.get():
-        return False
-    used = (g * ep) % LANES == 0
-    if (ep, g) not in _FLAT_SEG_LOGGED:
-        _FLAT_SEG_LOGGED.add((ep, g))
-        logger.info(
-            "[dsv41] site=plan_flat_seg used=%s ep=%d g=%d%s",
-            used,
-            ep,
-            g,
-            "" if used else " why=unaligned",
-        )
-    return used
+    """Whether the table kernels write the dispatch segment table as
+    3 * g * ep flat words, so no XLA relayout reshape follows the call. Needs
+    128-word aligned rows; otherwise the [3, g, ep] store stays."""
+    return (g * ep) % LANES == 0
 
 
 def _lane_excl_cumsum(x):
@@ -223,11 +207,19 @@ def _tables(r3, seg3, me, *, ep, g, n_pre, tile_m, light_prepush=0):
         vec = jnp.where(lane1 == j, val, vec)
     counts_sc = vec
     # meta = [0 x (g + 1), recv (g), n_remote, n_sent], laid out as in
-    # host.push_dispatch_segments.
+    # host.push_dispatch_segments: one 128-word row, or two once 2g + 3 words
+    # pass it (g > 62, e.g. one core's 96 local experts). Word w of row k is
+    # lane w - 128k; the roll by g + 1 puts recv[w - g - 1] on that lane in
+    # both rows (w - g - 1 < 128).
     recv_shift = pltpu.roll(recv, g + 1, 1)
-    meta = jnp.where((lane1 > g) & (lane1 <= 2 * g), recv_shift, 0)
-    meta = jnp.where(lane1 == 2 * g + 1, n_remote, meta)
-    meta = jnp.where(lane1 == 2 * g + 2, n_sent, meta)
+    meta = []
+    for k in range(_meta_rows(g)):
+        # Row 0 as before (one-row meta keeps the pre-two-row program text).
+        w = lane1 + k * LANES if k else lane1
+        m = jnp.where((w > g) & (w <= 2 * g), recv_shift, 0)
+        m = jnp.where(w == 2 * g + 1, n_remote, m)
+        meta.append(jnp.where(w == 2 * g + 2, n_sent, m))
+    meta = meta[0] if len(meta) == 1 else jnp.concatenate(meta, 0)
 
     # Shard tables, [e, d] after the transposes.
     true_rows_t = _transpose(r_dme)  # [e, s] = r3[s, me, e]
@@ -358,8 +350,8 @@ def build_push_tables(rows_by_dest, seg_start_local, me, *, ep, n_pre, tile_m,
     """
     e_total = rows_by_dest.shape[1]
     g = e_total // ep
-    if g > LANES or ep > LANES or 2 * g + 3 > LANES:
-        raise ValueError(f"the table kernel takes g_local, ep <= {LANES}")
+    if g > LANES or ep > LANES or _meta_rows(g) > 2:
+        raise ValueError(f"the table kernel takes g_local <= 125, ep <= {LANES}")
     r3 = jnp.pad(
         rows_by_dest.astype(jnp.int32).reshape(ep, ep, g),
         ((0, 0), (0, 0), (0, LANES - g)),
@@ -370,6 +362,11 @@ def build_push_tables(rows_by_dest, seg_start_local, me, *, ep, n_pre, tile_m,
         ep, g, int(n_pre), int(tile_m), bool(interpret), int(light_prepush), flat_seg
     )(me_arr, r3, _seg3(seg_start_local, ep, g))
     return _unpack_tables(outs, flat_seg)
+
+
+def _meta_rows(g):
+    """128-word rows of the dispatch meta (2g + 3 words)."""
+    return -(-(2 * g + 3) // LANES)
 
 
 def _small_sizes(g):
@@ -396,7 +393,12 @@ def _store_tables(t, outs, *, ep, g, flat_seg=False):
         for k, part in enumerate(t["seg"]):
             seg_o[k] = part[:g, :ep]
     for o, part, n in zip(small_o, t["small"], _small_sizes(g)):
-        o[...] = part[0, :n]
+        if n <= LANES:  # one row: the store form from before the two-row meta
+            o[...] = part[0, :n]
+            continue
+        for r in range(-(-n // LANES)):  # the meta spans two rows
+            w = min(LANES, n - r * LANES)
+            o[pl.ds(r * LANES, w)] = part[r, :w]
     for o, part in zip(kt_o, t["kernel_tables"]):
         o[...] = part[:g, :ep]
     counts_o[...] = t["counts"][:8, :ep]
@@ -635,8 +637,8 @@ def build_exchange_rows_tables(
     (exchange, rows[idx], *build_push_tables(...)); with `scatter_rows`, idx
     is build_local_ranks' row map and the rows are the ones it maps."""
     g = e_total // ep
-    if g > LANES or ep > LANES or 2 * g + 3 > LANES:
-        raise ValueError(f"the table kernel takes g_local, ep <= {LANES}")
+    if g > LANES or ep > LANES or _meta_rows(g) > 2:
+        raise ValueError(f"the table kernel takes g_local <= 125, ep <= {LANES}")
     return _build_exchange_rows_tables(
         ep,
         width,
@@ -823,8 +825,8 @@ def build_exchange_rows_tables_split(
     The handle holds buffers peers are still writing: it is opaque, and goes
     to done once and to nothing else (a copy of it would read rows mid-flight)."""
     g = e_total // ep
-    if g > LANES or ep > LANES or 2 * g + 3 > LANES:
-        raise ValueError(f"the table kernel takes g_local, ep <= {LANES}")
+    if g > LANES or ep > LANES or _meta_rows(g) > 2:
+        raise ValueError(f"the table kernel takes g_local <= 125, ep <= {LANES}")
     if pair_rows_out and not scatter_rows and tx._slab_rows(width) < 2:
         # done DMAs payload rows 0..1 with bounds checks off.
         raise ValueError("pair_rows_out needs a slab of at least 2 rows")
@@ -971,6 +973,180 @@ def _build_pair_tables(ep, g, t_local, topk, block, e_total, scale_rows, interpr
     )
 
 
+@functools.cache
+def _build_pair_tables_sublane_reduce(
+    ep, g, t_local, topk, block, e_total, scale_rows, interpret
+):
+    """_build_pair_tables' outputs, bit for bit, with every reduction over
+    sublanes: pairs ride the lanes and each per-pair value is a [1, 128] row,
+    so the counts and lookups are sublane sums (VPU adds) instead of
+    _build_pair_tables' lane reductions (XLU vadd.xlane), which form one serial
+    chain on the kernel's critical path. The tables (pairs, run base,
+    row-scale bits, receive / mirror bases) are transposed once each, and the
+    scale-slab one-hot contracts a transposed right-hand side."""
+    n = t_local * topk
+    a_rows = -(-4 * scale_rows // 16) * 16
+    n_chunks = -(-e_total // LANES)
+
+    def kernel(me_sm, out_hbm, rb_ref, mb_ref, run_ref, pos_o, mir_o, slab_o,
+               pay_vm, slab_vm, sem):  # fmt: skip
+        i32, bf16, f32 = jnp.int32, jnp.bfloat16, jnp.float32
+        me = me_sm[0]
+        cp = pltpu.make_async_copy(out_hbm.at[:, pl.ds(0, 2), :], pay_vm, sem)
+        cp.start()
+        cp.wait()
+        pairs = pay_vm[:, 0, :]  # [s, q]
+        sbits = pay_vm[:, 1, :]  # [s, t]
+        shape = (LANES, LANES)
+        sub = lax.broadcasted_iota(i32, shape, 0)  # q', expert, token or lane l
+        lane = lax.broadcasted_iota(i32, shape, 1)  # the pair q
+        earlier = sub < lane  # [q', q]: q' before q
+        row8 = lax.broadcasted_iota(i32, (ep, LANES), 0)
+        pairs_t = _transpose(pairs)  # [q', s]
+        sbits_t = _transpose(sbits)  # [t, s]
+        run_t = _transpose(run_ref[...])  # [e local, s]
+
+        def lanes_of(col):
+            return jnp.broadcast_to(col, shape)
+
+        def rows_of(row):
+            return jnp.broadcast_to(row, shape)
+
+        def sub_sum(x):
+            return jnp.sum(x, 0, keepdims=True)
+
+        def lookup_t(table_t, c, idx_row, offset=0):
+            """Column c of a transposed table at sublane idx_row[q] - offset, as
+            [1, q]; 0 where that falls off the column."""
+            return sub_sum(
+                _sel(sub == rows_of(idx_row - offset), lanes_of(table_t[:, c : c + 1]))
+            )
+
+        sub_c = lax.broadcasted_iota(i32, (_align(n_chunks, 8), LANES), 0)
+
+        def chunks_t(ref):
+            """[1, 128 * n_chunks] -> [e % 128, chunk], via a whole-vreg tile
+            (no unaligned sublane concatenate)."""
+            row = ref[...]
+            tile = jnp.zeros(sub_c.shape, i32)
+            for c in range(n_chunks):
+                tile = jnp.where(sub_c == c, row[:, c * LANES : (c + 1) * LANES], tile)
+            return _transpose(tile)
+
+        # This shard's own pairs: arrival row and mirror position. A pair
+        # routed nowhere keeps the plan's rank within its routing block.
+        e_me = sub_sum(_sel(row8 == me, pairs))  # [1, q]
+        e_me_col = _transpose(jnp.broadcast_to(e_me, (8, LANES)))[:, :1]  # [q', 1]
+        same_me = (lanes_of(e_me_col) == rows_of(e_me)) & earlier
+        before = sub_sum(same_me.astype(i32))
+        blk = pow2_shift(block, "the routing block")
+        same_block = (sub >> blk) == (lane >> blk)
+        in_block = sub_sum((same_me & same_block).astype(i32))
+        rb_t, mb_t = chunks_t(rb_ref), chunks_t(mb_ref)
+        base = sum(lookup_t(rb_t, c, e_me, c * LANES) for c in range(n_chunks))
+        mbase = sum(lookup_t(mb_t, c, e_me, c * LANES) for c in range(n_chunks))
+        routed = (e_me >= 0) & (e_me < e_total)
+        pos_o[...] = jnp.where(routed, base + before, in_block)
+        mir_o[...] = jnp.where(routed, mbase + before, in_block)
+
+        # The scale slab, as _build_pair_tables builds it.
+        first = me * g
+        token_of = (lane >= sub * topk) & (lane < (sub + 1) * topk)  # [t, q]
+        r_a = lax.broadcasted_iota(i32, (a_rows, LANES), 0)
+        byte_of = sum((r_a >= b * scale_rows).astype(i32) for b in range(1, 4))
+        hi_of = r_a - byte_of * scale_rows
+        lane1 = lane[:1]
+        acc = jnp.zeros((a_rows, LANES), f32)
+        for s in range(ep):
+            e_s = pairs[s : s + 1]  # [1, q]
+            loc = e_s - first
+            mine = (loc >= 0) & (loc < g) & (lane1 < n)
+            rank = sub_sum(
+                ((lanes_of(pairs_t[:, s : s + 1]) == rows_of(e_s)) & earlier).astype(
+                    i32
+                )
+            )
+            row = lookup_t(run_t, s, loc) + rank
+            row = jnp.where(mine, row, scale_rows * LANES)  # off the slab: dropped
+            bits = sub_sum(_sel(token_of, lanes_of(sbits_t[:, s : s + 1])))  # [1, q]
+            hi = row >> 7
+            lo = row & (LANES - 1)
+            byte = jnp.zeros((a_rows, LANES), i32)
+            for b in range(4):
+                byte = jnp.where(
+                    byte_of == b,
+                    jnp.broadcast_to((bits >> (8 * b)) & 255, (a_rows, LANES)),
+                    byte,
+                )
+            a = _sel(
+                (hi_of == jnp.broadcast_to(hi, (a_rows, LANES)))
+                & (r_a < 4 * scale_rows),
+                byte,
+            )
+            onehot_t = (sub == rows_of(lo)).astype(bf16)  # [lane l, q]
+            acc = acc + lax.dot_general(
+                a.astype(bf16),
+                onehot_t,
+                (((1,), (1,)), ((), ())),
+                preferred_element_type=f32,
+            )
+        words = acc.astype(i32)
+        w = words[0:scale_rows]
+        for b in range(1, 4):
+            w = w | (words[b * scale_rows : (b + 1) * scale_rows] << (8 * b))
+        slab_vm[...] = lax.bitcast_convert_type(w, f32)
+        out = pltpu.make_async_copy(slab_vm, slab_o, sem)
+        out.start()
+        out.wait()
+
+    vmem = pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM)
+    hbm = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
+    return pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=[hbm, vmem, vmem, vmem],
+            out_specs=(vmem, vmem, hbm),
+            scratch_shapes=(
+                pltpu.VMEM((ep, 2, LANES), jnp.int32),
+                pltpu.VMEM((scale_rows, LANES), jnp.float32),
+                pltpu.SemaphoreType.DMA,
+            ),
+            grid=(),
+        ),
+        out_shape=(
+            jax.ShapeDtypeStruct((1, LANES), jnp.int32),
+            jax.ShapeDtypeStruct((1, LANES), jnp.int32),
+            jax.ShapeDtypeStruct((scale_rows, LANES), jnp.float32),
+        ),
+        interpret=interpret,
+        name=f"moe_push_pair_tables_v2_ep{ep}_t{t_local}_k{topk}",
+    )
+
+
+_PAIR_V2_LOGGED = set()
+
+
+def pair_tables_v2_on() -> bool:
+    """SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAIR_TABLES_V2 (read at trace time)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAIR_TABLES_V2.get())
+
+
+def _pair_tables_v2_applies(ep, t_local, topk) -> bool:
+    """v2 where the env is on and the source rows tile whole vregs (ep % 8 == 0;
+    its [ep, 128] tables are transposed as is); logs once per shape."""
+    used = pair_tables_v2_on() and ep % 8 == 0
+    if pair_tables_v2_on() and (ep, t_local, topk) not in _PAIR_V2_LOGGED:
+        _PAIR_V2_LOGGED.add((ep, t_local, topk))
+        logger.info(
+            "[dsv41] site=pair_tables_v2 used=%s ep=%d t_local=%d topk=%d",
+            used, ep, t_local, topk,
+        )  # fmt: skip
+    return used
+
+
 def build_pair_tables(
     exchange_out, recv_base, mirror_base, run_base, me, *, ep, t_local, topk,
     block, e_total, scale_rows, interpret=False,
@@ -986,9 +1162,12 @@ def build_pair_tables(
     f32 [scale_rows, 128])."""
     g = e_total // ep
     pad = (-e_total) % LANES
-    call = _build_pair_tables(
-        ep, g, t_local, topk, block, e_total, scale_rows, interpret
+    build = (
+        _build_pair_tables_sublane_reduce
+        if _pair_tables_v2_applies(ep, t_local, topk)
+        else _build_pair_tables
     )
+    call = build(ep, g, t_local, topk, block, e_total, scale_rows, interpret)
     # No with_memory_space_constraint on the payload or the slab (unlike the
     # decode combine): pinning them made the kernel wait on the payload's HBM
     # read (layer bench: 3.3 vs 1.95 us).
@@ -1009,8 +1188,10 @@ def build_pair_tables(
 
 # Largest step build_local_ranks / build_pair_rows take: their words pack
 # a pair's sorted row or rank in 16 bits (below 2**15, so the sign is clear),
-# and they unroll one loop body per 1024 pairs.
-WIDE_PAIRS_MAX = 1 << 14
+# and they unroll one loop body per 1024 pairs. 24576 is a 4096-row DSV4.1
+# extend at top-6; any n <= 2**15 packs, but larger steps make the rowmap
+# exchange far slower per layer, so they stay off until that is understood.
+WIDE_PAIRS_MAX = 24576
 
 
 def wide_pair_tables_apply(t_local, topk, block):

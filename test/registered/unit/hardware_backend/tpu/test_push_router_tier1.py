@@ -1,11 +1,10 @@
-"""CPU checks for SGLANG_TPU_DSV41_PLAN_FLAT_SEG (default off): the K512 push
-table kernels write the dispatch segment table as 3 * g * ep flat words, so the
-[3, g, ep] -> flat XLA relayout after the call is gone; every table is the
-same, word for word.
+"""CPU checks for the K512 push table kernels' flat segment table: they write
+the dispatch segment table as 3 * g * ep flat words, so no [3, g, ep] -> flat
+XLA relayout follows the call; every table is the same, word for word, as the
+[3, g, ep] store.
 
 Through the production op (fused_ep.make_fused_ep_moe, k512 push, the c4/c32
-recipe's push envs): env off traces the base tree's program and adds no layer
-cache key; env on adds its key and logs its engagement line once. The table
+recipe's push envs) the traced program has no seg relayout. The table
 kernel's bitwise check runs in interpret mode; the exchange-table kernels
 share the same store code and need a TPU.
 
@@ -13,8 +12,6 @@ share the same store code and need a TPU.
 """
 
 import contextlib
-import hashlib
-import logging
 import os
 import sys
 import types
@@ -78,15 +75,6 @@ RECIPE = {
     "SGLANG_TPU_FUSED_EP_V2_PLAN_KERNEL": False,
     "SGLANG_TPU_FUSED_EP_V2_COMBINE_FUSE_SCALES": True,
     "SGLANG_TPU_FUSED_MOE_SC_GATHER_MIN_ROWS": 1024,
-}
-FLAT = "SGLANG_TPU_DSV41_PLAN_FLAT_SEG"
-# sha256[:16] of the env-off jaxpr (no shared expert, sqrtsoftplus scoring),
-# recorded from the base tree (combined c4899823ad) with jax 0.10.2, per op
-# rows a shard (T6/T12 -> 16, T24 -> 32, T48).
-BASE_JAXPR_SHA = {
-    16: "230f4d99902feca0",
-    32: "48c93fb4c71be9f5",
-    48: "8d191a285d06ea2b",
 }
 
 
@@ -162,36 +150,20 @@ def _op_jaxpr(rows, envs):
 # --------------------------------------------------------------------------- #
 # Through the production op.
 # --------------------------------------------------------------------------- #
-@pytest.mark.parametrize("rows", sorted(BASE_JAXPR_SHA))
-def test_env_off_traces_the_base_program(rows):
-    """Both off: no layer key entry, and (jax 0.10.2) the base tree's jaxpr."""
-    off, keys = _op_jaxpr(rows, {FLAT: False})
-    assert not any("plan_flat_seg" in str(k) for k in keys)
-    if not jax.__version__.startswith("0.10.2"):
-        pytest.skip(f"hashes recorded with jax 0.10.2, have {jax.__version__}")
-    assert hashlib.sha256(off.encode()).hexdigest()[:16] == BASE_JAXPR_SHA[rows]
-
-
 def _seg_reshapes(jaxpr: str) -> int:
     """XLA reshapes of a table to its 1152 flat seg words (3 x 48 x 8)."""
     return jaxpr.count("i32[1152] = reshape[dimensions=None new_sizes=(1152,)")
 
 
 @pytest.mark.parametrize("rows", [16, 32])
-def test_flat_seg_drops_the_seg_relayout(rows, caplog):
-    """On: the table kernel returns i32[1152] directly (no [3, 48, 8] reshape
-    after it), the layer key carries the option, the line is logged once."""
-    plan_kernel_k512._FLAT_SEG_LOGGED.clear()
-    off, _ = _op_jaxpr(rows, {FLAT: False})
-    with caplog.at_level(logging.INFO):
-        on, keys = _op_jaxpr(rows, {FLAT: True})
+def test_flat_seg_drops_the_seg_relayout(rows, monkeypatch):
+    """The table kernel returns i32[1152] directly: no [3, 48, 8] reshape
+    after it, where the [3, g, ep] store needs one."""
+    on, _ = _op_jaxpr(rows, {})
+    monkeypatch.setattr(plan_kernel_k512, "flat_seg_tables", lambda ep, g: False)
+    off, _ = _op_jaxpr(rows, {})
     assert _seg_reshapes(off) >= 1
     assert _seg_reshapes(on) == 0
-    assert any(("plan_flat_seg", True) in k for k in keys)
-    lines = [
-        r.getMessage() for r in caplog.records if "site=plan_flat_seg" in r.getMessage()
-    ]
-    assert lines == ["[dsv41] site=plan_flat_seg used=True ep=8 g=48"]
 
 
 # --------------------------------------------------------------------------- #
@@ -231,7 +203,9 @@ def _flatten(tree):
 @pytest.mark.parametrize("skew", [False, True], ids=["uniform", "skewed"])
 @pytest.mark.parametrize("t_local,topk", [(16, 6), (32, 6), (8, 6)])
 @pytest.mark.parametrize("light_prepush", [0, 2])
-def test_flat_seg_tables_are_the_same_words(t_local, topk, skew, light_prepush):
+def test_flat_seg_tables_are_the_same_words(
+    t_local, topk, skew, light_prepush, monkeypatch
+):
     """build_push_tables (interpret mode) with the flat seg store: every
     output equal, the seg words in the [3, g, ep] form's reshape(-1) order."""
     counts = _routing(t_local, topk, skew, seed=t_local * 7 + topk + skew)
@@ -239,14 +213,16 @@ def test_flat_seg_tables_are_the_same_words(t_local, topk, skew, light_prepush):
         seg_start = jnp.asarray(np.cumsum(counts[me]) - counts[me])
         outs = {}
         for flat in (False, True):
-            with tpu_envs.SGLANG_TPU_DSV41_PLAN_FLAT_SEG.override(flat):
-                outs[flat] = _flatten(
-                    plan_kernel_k512.build_push_tables(
-                        jnp.asarray(counts), seg_start, jnp.int32(me), ep=EP,
-                        n_pre=2, tile_m=128, interpret=True,
-                        light_prepush=light_prepush,
-                    )
-                )  # fmt: skip
+            monkeypatch.setattr(
+                plan_kernel_k512, "flat_seg_tables", lambda ep, g, flat=flat: flat
+            )
+            outs[flat] = _flatten(
+                plan_kernel_k512.build_push_tables(
+                    jnp.asarray(counts), seg_start, jnp.int32(me), ep=EP,
+                    n_pre=2, tile_m=128, interpret=True,
+                    light_prepush=light_prepush,
+                )
+            )  # fmt: skip
         assert outs[True][0].shape == (3 * G * EP,)
         assert len(outs[False]) == len(outs[True])
         for a, b in zip(outs[False], outs[True]):
@@ -254,25 +230,10 @@ def test_flat_seg_tables_are_the_same_words(t_local, topk, skew, light_prepush):
             np.testing.assert_array_equal(a, b)
 
 
-def test_flat_seg_needs_lane_aligned_words(caplog):
-    """g * ep not a multiple of 128: the [3, g, ep] store stays (logged)."""
-    plan_kernel_k512._FLAT_SEG_LOGGED.clear()
-    with (
-        tpu_envs.SGLANG_TPU_DSV41_PLAN_FLAT_SEG.override(True),
-        caplog.at_level(logging.INFO),
-    ):
-        assert plan_kernel_k512.flat_seg_tables(8, 48)
-        assert not plan_kernel_k512.flat_seg_tables(8, 5)
-        assert not plan_kernel_k512.flat_seg_tables(8, 5)
-    lines = [
-        r.getMessage() for r in caplog.records if "site=plan_flat_seg" in r.getMessage()
-    ]
-    assert lines == [
-        "[dsv41] site=plan_flat_seg used=True ep=8 g=48",
-        "[dsv41] site=plan_flat_seg used=False ep=8 g=5 why=unaligned",
-    ]
-    with tpu_envs.SGLANG_TPU_DSV41_PLAN_FLAT_SEG.override(False):
-        assert not plan_kernel_k512.flat_seg_tables(8, 48)
+def test_flat_seg_needs_lane_aligned_words():
+    """g * ep not a multiple of 128: the [3, g, ep] store stays."""
+    assert plan_kernel_k512.flat_seg_tables(8, 48)
+    assert not plan_kernel_k512.flat_seg_tables(8, 5)
 
 
 if __name__ == "__main__":

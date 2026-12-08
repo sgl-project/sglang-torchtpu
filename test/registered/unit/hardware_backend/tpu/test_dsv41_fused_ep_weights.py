@@ -491,14 +491,14 @@ def test_make_fused_ep_moe_reads_push_envs_once(monkeypatch):
     seen = []
 
     def fake_kernel(x, w1, w2, w1_scale, w2_scale, gating, **kwargs):
-        seen.append((x.shape[0], kwargs["push_options"]["dispatch_ahead"]))
+        seen.append((x.shape[0], kwargs["push_options"]["early_scale_scatter"]))
         return jnp.zeros_like(x)
 
     mesh = _cpu_mesh(8)
     ep = mesh.shape["ep"]
-    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_DISPATCH_AHEAD", "25")
+    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_EARLY_SCALE_SCATTER", "1")
     moe = fe.make_fused_ep_moe(mesh, kernel_fn=fake_kernel, dispatch="push")
-    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_DISPATCH_AHEAD", "48")
+    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_EARLY_SCALE_SCATTER", "0")
 
     def call(rows):
         tokens = rows * ep
@@ -514,7 +514,7 @@ def test_make_fused_ep_moe_reads_push_envs_once(monkeypatch):
 
     call(6)
     call(7)
-    assert [a for _, a in seen] == [25, 25]
+    assert [a for _, a in seen] == [1, 1]
 
 
 def test_make_fused_ep_moe_shared_inop_passes_the_shared_expert(monkeypatch):

@@ -31,6 +31,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from sglang_tpu.moe.pallas.fused_moe_v2.kernel import mesh_device_id
+
 LANES = 128
 SUBLANES = 8
 COLLECTIVE_ID = 2
@@ -53,7 +55,7 @@ def _double_barrier(ep, me, single=False):
             pl.semaphore_signal(
                 sem,
                 inc=1,
-                device_id=(lax.rem(me + i, ep),),
+                device_id=mesh_device_id(lax.rem(me + i, ep)),
                 device_id_type=pl.DeviceIdType.MESH,
             )
             return c
@@ -164,7 +166,7 @@ def _exchange_start(
             dst_ref=mine,
             send_sem=send_sem,
             recv_sem=recv_sem,
-            device_id=(dest,),
+            device_id=mesh_device_id(dest),
             device_id_type=pl.DeviceIdType.MESH,
         ).start()
         return c

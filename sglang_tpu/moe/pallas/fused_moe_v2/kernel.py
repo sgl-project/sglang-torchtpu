@@ -61,6 +61,49 @@ AXIS = "d"
 QCHUNK = 512
 # Output columns the four-bit FFN contracts at a time.
 FP4_OUTPUT_CHUNK = 256
+# A logical intermediate trim is whole 128-lane tiles: a width that is not a
+# multiple of FP4_OUTPUT_CHUNK ends inside one chunk, which is cut there.
+LOGICAL_TRIM_GRAIN = 128
+
+
+# --------------------------------------------------------------------------- #
+# MESH device ids on a mesh with more axes than the EP one.
+# --------------------------------------------------------------------------- #
+_MESH_ID_AXIS = threading.local()
+# The id axis the process's kernels were first built under: the builder caches
+# do not key on it, so one process uses one form.
+_MESH_ID_AXIS_BUILT: list = []
+
+
+def mesh_device_id(peer):
+    """The MESH device id of EP peer `peer`: ``(peer,)`` on a 1-D mesh; under
+    ``mesh_id_axis(axis)`` ``{axis: peer}``, the other mesh axes this device's
+    own coordinates (a local op embedded in a program over more devices)."""
+    axis = getattr(_MESH_ID_AXIS, "axis", None)
+    if not _MESH_ID_AXIS_BUILT:
+        _MESH_ID_AXIS_BUILT.append(axis)
+    elif _MESH_ID_AXIS_BUILT[0] != axis:
+        raise RuntimeError(
+            f"push kernels built with MESH id axis {_MESH_ID_AXIS_BUILT[0]!r} and "
+            f"{axis!r} in one process: the kernel caches do not key on it"
+        )
+    return (peer,) if axis is None else {axis: peer}
+
+
+class mesh_id_axis:  # noqa: N801 (a context manager used like a function)
+    """Trace the kernels inside with ``{axis: peer}`` MESH device ids."""
+
+    def __init__(self, axis):
+        self.axis = axis
+
+    def __enter__(self):
+        self.saved = getattr(_MESH_ID_AXIS, "axis", None)
+        _MESH_ID_AXIS.axis = self.axis
+
+    def __exit__(self, *exc):
+        _MESH_ID_AXIS.axis = self.saved
+
+
 # How many tile heights the FFN body is emitted at, where it is emitted at
 # more than one. A tile runs the smallest rung that covers its live rows, so
 # an expert's short tail tile stops computing a full tile_m of rows nothing
@@ -419,14 +462,11 @@ def expert_ffn_blockscale(
         chunks = []
         for n_start in range(0, n_out, FP4_OUTPUT_CHUNK):
             n_end = min(n_start + FP4_OUTPUT_CHUNK, n_out)
-            if (
-                not down
-                and logical_intermediate_size is not None
-                and (
-                    logical_intermediate_size <= n_start < inter
-                    or inter + logical_intermediate_size <= n_start
-                )
-            ):
+            live_end = n_end
+            if not down and logical_intermediate_size is not None:
+                half_start = 0 if n_start < inter else inter
+                live_end = min(n_end, half_start + logical_intermediate_size)
+            if live_end <= n_start:
                 chunks.append(jnp.zeros((lhs.shape[0], n_end - n_start), jnp.float32))
                 continue
             acc = None
@@ -434,19 +474,21 @@ def expert_ffn_blockscale(
                 active_k = qb
                 if down and logical_intermediate_size is not None:
                     active_k = min(qb, logical_intermediate_size - b * qb)
-                    rhs = rhs_block(b, n_start, n_end, block_rows=active_k)
+                    rhs = rhs_block(b, n_start, live_end, block_rows=active_k)
                 else:
-                    rhs = rhs_block(b, n_start, n_end)
+                    rhs = rhs_block(b, n_start, live_end)
                 part = lax.dot_general(
                     lhs[:, b * qb : b * qb + active_k],
                     rhs,
                     DN,
                     preferred_element_type=jnp.float32,
                 )
-                part = part * scales[b : (b + 1), n_start:n_end]
+                part = part * scales[b : (b + 1), n_start:live_end]
                 acc = part if acc is None else acc + part
             assert acc is not None
             chunks.append(acc)
+            if live_end < n_end:
+                chunks.append(jnp.zeros((lhs.shape[0], n_end - live_end), jnp.float32))
         return jnp.concatenate(chunks, axis=-1)
 
     acc1 = contract(act_q, w1_block, w1s_blocks, n_blocks1, 2 * inter)
@@ -913,7 +955,7 @@ def _all_pairs_barrier(ep):
         pl.semaphore_signal(
             barrier_sem,
             inc=1,
-            device_id=(jnp.int32(i),),
+            device_id=mesh_device_id(jnp.int32(i)),
             device_id_type=pl.DeviceIdType.MESH,
         )
     pl.semaphore_wait(barrier_sem, ep)
@@ -924,7 +966,7 @@ def _all_pairs_barrier(ep):
             pl.semaphore_signal(
                 second,
                 inc=1,
-                device_id=(jnp.int32(i),),
+                device_id=mesh_device_id(jnp.int32(i)),
                 device_id_type=pl.DeviceIdType.MESH,
             )
         pl.semaphore_wait(second, ep)
@@ -2137,7 +2179,7 @@ def _build_fused_ep_moe_kernel(
                             dst_ref=recv_hbm.at[pl.ds(dst_row, true_here)],
                             send_sem=send_sems.at[parity],
                             recv_sem=recv_sem,
-                            device_id=(jnp.int32(d),),
+                            device_id=mesh_device_id(jnp.int32(d)),
                             device_id_type=pl.DeviceIdType.MESH,
                         ).start()
 
@@ -2164,7 +2206,7 @@ def _build_fused_ep_moe_kernel(
                                 dst_ref=rscl_hbm.at[pl.ds(dst_sub, 1)],
                                 send_sem=send_scl_sems.at[parity],
                                 recv_sem=recv_scl_sem,
-                                device_id=(jnp.int32(d),),
+                                device_id=mesh_device_id(jnp.int32(d)),
                                 device_id_type=pl.DeviceIdType.MESH,
                             ).start()
 
@@ -2204,7 +2246,7 @@ def _build_fused_ep_moe_kernel(
                                     dst_ref=rscl_hbm.at[pl.ds(dst_unit, 1)],
                                     send_sem=send_scl_sems.at[parity],
                                     recv_sem=recv_scl_sem,
-                                    device_id=(jnp.int32(d),),
+                                    device_id=mesh_device_id(jnp.int32(d)),
                                     device_id_type=pl.DeviceIdType.MESH,
                                 ).start()
 
@@ -2737,7 +2779,7 @@ def _build_fused_ep_moe_kernel(
                         ],
                         send_sem=send_sem,
                         recv_sem=recv_sem,
-                        device_id=(jnp.int32(d),),
+                        device_id=mesh_device_id(jnp.int32(d)),
                         device_id_type=pl.DeviceIdType.MESH,
                     ).start()
 
@@ -2752,7 +2794,7 @@ def _build_fused_ep_moe_kernel(
                     dst_ref=rscl_hbm.at[pl.ds(dst_sub, n_sub)],
                     send_sem=send_scl_sem,
                     recv_sem=recv_scl_sem,
-                    device_id=(jnp.int32(d),),
+                    device_id=mesh_device_id(jnp.int32(d)),
                     device_id_type=pl.DeviceIdType.MESH,
                 ).start()
 

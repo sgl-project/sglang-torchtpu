@@ -22,6 +22,7 @@ module does not redefine -- the expert FFN bodies, the wire epilogue, the
 barrier, the table counts -- is v2's, imported unchanged.
 """
 
+import functools
 import threading
 from typing import cast
 
@@ -46,6 +47,7 @@ from sglang_tpu.moe.pallas.fused_moe_v2.kernel import (
     _REF_BITCAST_JAX_VERSION,
     ACT_FNS,
     COLLECTIVE_ID,
+    LOGICAL_TRIM_GRAIN,
     N_PREFETCH,
     N_PUSH_TABLES,
     N_SCALE_TABLES,
@@ -67,6 +69,7 @@ from sglang_tpu.moe.pallas.fused_moe_v2.kernel import (
     k32z_block_readers,
     k32z_chunk_decoders,
     k32z_fill_colscale,
+    mesh_device_id,
     wire_row_and_scale,
 )
 
@@ -112,7 +115,7 @@ def _entry_barrier_first_phase(ep):
         pl.semaphore_signal(
             barrier_sem,
             inc=1,
-            device_id=(jnp.int32(i),),
+            device_id=mesh_device_id(jnp.int32(i)),
             device_id_type=pl.DeviceIdType.MESH,
         )
     pl.semaphore_wait(barrier_sem, ep)
@@ -151,6 +154,7 @@ def _build_push_moe_kernel(
     run_sems=0,
     self_direct=False,
     x_dup_unroll=0,
+    w1_trim=0,
 ):
     """Build the pallas_call and the function that invokes it.
 
@@ -168,8 +172,7 @@ def _build_push_moe_kernel(
     position per visit; a value of g_local or more pushes everything there),
     and waits an expert's semaphore for its pair count before loading its
     first tile. Tiles then read their rows as one contiguous slab copy, so no
-    token-gather table exists. Only data movement changes: same rows, same
-    math as the all-gather build.
+    token-gather table exists. Only data movement differs from the all-gather build.
 
     `pad_scale_rows` takes the four-bit scale tables as [G, rows, N] with
     rows = host.fp4_scale_rows(K, rhs_qb, padded=True): K / rhs_qb blocks
@@ -323,16 +326,17 @@ def _build_push_moe_kernel(
         or has_w1_bias
         or effective_inter <= 0
         or effective_inter >= inter
-        or effective_inter % 256
+        or effective_inter % LOGICAL_TRIM_GRAIN
         or inter - effective_inter >= rhs_qb
     ):
         raise ValueError(
             "logical intermediate optimization requires FP4/G512, no W1 bias, "
-            "a positive 256-aligned logical size, and less than one trailing G512 block"
+            f"a positive {LOGICAL_TRIM_GRAIN}-aligned logical size, and less than "
+            "one trailing G512 block"
         )
     # This is the last N column read, not the end of the physical allocation.
     w1_last_valid_column = inter + effective_inter
-
+    _w1_slab_copy(w1_trim, inter, effective_inter)  # refuse a bad w1_trim here
     # The weight prefetch distance and the slot count it needs are chosen
     # below, once the shapes they are sized against have been checked: they
     # are a property of THIS build and not of the process, so everything
@@ -534,7 +538,7 @@ def _build_push_moe_kernel(
     height_rungs = (
         host.k32z_tile_height_rungs(tile_m, k32z_rungs)
         if k32z
-        else tile_height_rungs(tile_m, height_rungs_override)
+        else ladder_with_small_rung(tile_m, height_rungs_override)
     )
     # K32Z visits whose first tile is taller than this wait both weight slabs
     # at their head (host.K32Z_STREAMED_ROWS for the default ladder, else the
@@ -562,7 +566,14 @@ def _build_push_moe_kernel(
     # deferring a wait one visit is worth nothing once the wait is gone.
     # The bound is in tiles, so a K32Z build (256-row tiles) ships from
     # out_vm up to twice the rows a 128-row build does, as v2's does.
-    push_from_vmem = not hbm_staging and ragged_rows_alloc <= ep * g_local * tile_m
+    #
+    # At ep 1 every run is the own-destination one, and the two-hop path moves
+    # it HBM -> HBM (contrib -> recv), which a TensorCore DMA does far below
+    # HBM -> VMEM bandwidth: for large steps that copy is the whole cost. There
+    # the tile always ships from out_vm (bitwise the same arrivals).
+    push_from_vmem = not hbm_staging and (
+        ep == 1 or ragged_rows_alloc <= ep * g_local * tile_m
+    )
     run_sems = int(run_sems)
     self_direct = bool(self_direct)
     x_dup_unroll = int(x_dup_unroll)
@@ -874,7 +885,7 @@ def _build_push_moe_kernel(
             copy.wait()
 
         def w1_copy(expert, slot):
-            """The gate/up weight slab of `expert`, into weight slot `slot`."""
+            _slot_copy = _w1_slab_copy(w1_trim, inter, effective_inter)  # w1_trim
             return _slot_copy(w1_hbm.at[expert], w1_vm, w1_sems, slot)
 
         def w2_copy(expert, slot):
@@ -984,7 +995,7 @@ def _build_push_moe_kernel(
                             dst_ref=dst,
                             send_sem=dsend_sem,
                             recv_sem=dsems.at[el] if not run_sems else rs_sem(el),
-                            device_id=(dest,),
+                            device_id=mesh_device_id(dest),
                             device_id_type=pl.DeviceIdType.MESH,
                         ).start(priority=0)
 
@@ -1536,7 +1547,7 @@ def _build_push_moe_kernel(
                                 dst_ref=recv_hbm.at[pl.ds(dst_row, true_here)],
                                 send_sem=send_sems.at[parity],
                                 recv_sem=recv_sem,
-                                device_id=(jnp.int32(d),),
+                                device_id=mesh_device_id(jnp.int32(d)),
                                 device_id_type=pl.DeviceIdType.MESH,
                             ).start()
 
@@ -1561,7 +1572,7 @@ def _build_push_moe_kernel(
                                     dst_ref=rscl_hbm.at[pl.ds(dst_sub, 1)],
                                     send_sem=send_scl_sems.at[parity],
                                     recv_sem=recv_scl_sem,
-                                    device_id=(jnp.int32(d),),
+                                    device_id=mesh_device_id(jnp.int32(d)),
                                     device_id_type=pl.DeviceIdType.MESH,
                                 ).start()
 
@@ -1601,7 +1612,7 @@ def _build_push_moe_kernel(
                                     dst_ref=rscl_hbm.at[pl.ds(dst_unit, 1)],
                                     send_sem=send_scl_sems.at[parity],
                                     recv_sem=recv_scl_sem,
-                                    device_id=(jnp.int32(d),),
+                                    device_id=mesh_device_id(jnp.int32(d)),
                                     device_id_type=pl.DeviceIdType.MESH,
                                 ).start()
 
@@ -2111,7 +2122,7 @@ def _build_push_moe_kernel(
                         dst_ref=recv_hbm.at[pl.ds(dst_row + into, n_true)],
                         send_sem=send_sem,
                         recv_sem=recv_sem,
-                        device_id=(jnp.int32(d),),
+                        device_id=mesh_device_id(jnp.int32(d)),
                         device_id_type=pl.DeviceIdType.MESH,
                     ).start()
 
@@ -2120,7 +2131,7 @@ def _build_push_moe_kernel(
                     dst_ref=rscl_hbm.at[pl.ds(dst_sub, n_sub)],
                     send_sem=send_scl_sem,
                     recv_sem=recv_scl_sem,
-                    device_id=(jnp.int32(d),),
+                    device_id=mesh_device_id(jnp.int32(d)),
                     device_id_type=pl.DeviceIdType.MESH,
                 ).start()
 
@@ -2169,7 +2180,7 @@ def _build_push_moe_kernel(
                         ],
                         send_sem=send_sem,
                         recv_sem=recv_sem,
-                        device_id=(jnp.int32(d),),
+                        device_id=mesh_device_id(jnp.int32(d)),
                         device_id_type=pl.DeviceIdType.MESH,
                     ).start()
 
@@ -2182,7 +2193,7 @@ def _build_push_moe_kernel(
                     dst_ref=rscl_hbm.at[pl.ds(dst_sub, n_sub)],
                     send_sem=send_scl_sem,
                     recv_sem=recv_scl_sem,
-                    device_id=(jnp.int32(d),),
+                    device_id=mesh_device_id(jnp.int32(d)),
                     device_id_type=pl.DeviceIdType.MESH,
                 ).start()
 
@@ -2456,7 +2467,7 @@ def _build_push_moe_kernel(
             f"{es_tag}"
             f"{f'_rs{run_sems}' if run_sems else ''}"
             f"{'_sd' if self_direct else ''}"
-            f"{f'_xu{x_dup_unroll}' if x_dup_unroll else ''}"
+            f"{f'_xu{x_dup_unroll}' if x_dup_unroll else ''}{'_w1t' if w1_trim else ''}"
         )
         return pl.pallas_call(
             kernel,
@@ -3144,8 +3155,8 @@ def _build_combine_fs_fold_kernel(
         pos = flat(pos, jnp.int32)
         scales = arrival_scales.astype(jnp.float32).reshape(-1)
         if pregather:
-            # One XLA gather of t x topk scales; the kernel reads them per block.
-            scl_table = flat(scales[scl.astype(jnp.int32)], jnp.float32)
+            # One gather of t x topk scales; the kernel reads them per block.
+            scl_table = flat(pregather_scales(scales, scl), jnp.float32)
             sp = (pos,)
         else:
             scl_table = flat(scl, jnp.int32)
@@ -3172,13 +3183,71 @@ _COMBINE_CACHE = {}
 _COMBINE_CACHE_LOCK = threading.Lock()
 
 
+def sc_pregather_enabled() -> bool:
+    """SGLANG_TPU_FUSED_EP_COMBINE_SC_PREGATHER (read when the call is traced)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_FUSED_EP_COMBINE_SC_PREGATHER.get())
+
+
+def pregather_scales(scales, scl):
+    """scales[scl] shaped like scl: the fs combine's pre-gathered build. With
+    SGLANG_TPU_FUSED_EP_COMBINE_SC_PREGATHER the same XLA gather is placed on the
+    SparseCore for this op only (jax compute_on "tpu_sparsecore"), whatever
+    --xla_tpu_offload_gather_to_sparsecore says for the rest of the program; the
+    gather and its index handling are unchanged, so the values are the same.
+    An untargeted CPU (tests) keeps the plain gather."""
+    from sglang_tpu.pallas_export import get_tpu_info_or_none
+
+    idx = scl.astype(jnp.int32)
+    if not sc_pregather_enabled():
+        return scales[idx]
+    info = get_tpu_info_or_none()
+    used = idx.size > 0 and info is not None and info.sparse_core is not None
+    _log_sc_pregather(tuple(idx.shape), scales.size, used)
+    if not used:
+        return scales[idx]
+    return _on_sparse_core(lambda s, i: s[i])(scales, idx)
+
+
+@functools.cache
+def _log_sc_pregather(slots, mirror, used):
+    # Engagement, once per traced shape. Placement itself is only visible in the
+    # served program (gather_offload_async_* ops in XProf / the HLO dump).
+    logger.info(
+        "[dsv41] site=fs_combine_sc_pregather slots=%s mirror=%d used=%s",
+        slots,
+        mirror,
+        used,
+    )
+
+
+def _on_sparse_core(fn):
+    """fn placed on the SparseCore: jax.experimental.compute_on is a context
+    manager around a jitted call up to jax 0.11.0 and a function transform
+    (compute_type, out_memory_spaces) after it."""
+    import inspect
+
+    from jax.experimental.compute_on import compute_on
+
+    if "out_memory_spaces" in inspect.signature(compute_on).parameters:
+        return compute_on(
+            fn, compute_type="tpu_sparsecore", out_memory_spaces=jax.memory.Space.Device
+        )
+
+    def placed(*args):
+        with compute_on("tpu_sparsecore"):
+            return jax.jit(fn)(*args)
+
+    return placed
+
+
 def combine_smem_budget_bytes() -> int:
     """SGLANG_TPU_FUSED_EP_COMBINE_SMEM_BUDGET (read when the call is traced, so a
     change needs a retrace): the scalar-memory footprint
     (scalar prefetch + SMEM staging) above which the fs combine takes its
     pre-gathered-scale build. Measured cliff on tpu7x: between ~616 KB (fine)
-    and ~633 KB (each per-slot SMEM read ~150x slower; served T4096 _fs_add
-    15.4 ms/call vs 0.11 ms). 0 disables the guard."""
+    and ~633 KB (each per-slot SMEM read ~150x slower). 0 disables the guard."""
     from sglang_tpu.envs import envs as tpu_envs
 
     return int(tpu_envs.SGLANG_TPU_FUSED_EP_COMBINE_SMEM_BUDGET.get())
@@ -3188,12 +3257,29 @@ def _guarded_combine(kwargs, out_scale, primary):
     """`primary` while its SMEM footprint fits the budget (byte-identical to the
     unguarded build), else the pre-gathered-scale fold build (fold or not)."""
     safe = []
+    logged = set()
+    logged_lock = threading.Lock()
 
     def fn(arrivals, arrival_scales, scl, topk_weights, pos, keep=None, addend=None):
         budget = combine_smem_budget_bytes()
-        over = budget > 0 and (
-            primary_smem_bytes(primary, kwargs, out_scale, arrival_scales.size) > budget
-        )
+        need = primary_smem_bytes(primary, kwargs, out_scale, arrival_scales.size)
+        over = budget > 0 and need > budget
+        # Engagement, once per (mirror size, budget, route) per build (locked:
+        # concurrent traces may share the memoized closure); trace-time, so ranks
+        # loading cached programs print nothing. used=True: the pre-gathered-scale
+        # build replaced the primary.
+        key = (arrival_scales.size, budget, over)
+        with logged_lock:
+            first = key not in logged
+            logged.add(key)
+        if first:
+            logger.info(
+                "site=combine_smem_guard used=%s t_local=%d smem=%d budget=%d",
+                over,
+                kwargs["t_local"],
+                need,
+                budget,
+            )
         if not over:
             if out_scale is None:
                 return primary(arrivals, arrival_scales, scl, topk_weights, pos)
@@ -3310,8 +3396,8 @@ def _build_combine_decode_kernel(
     hidden = lane_blocks * HIDDEN_LANE_BLOCK
     fold = out_scale is not None
     if fold and not skip_unrouted:
-        # Masking every token's row in the full loop instead cost more than the
-        # fold saved (kernel A/B, t48: combine +1.54 us vs the 0.90 us XLA add).
+        # Masking every token's row in the full loop instead costs more than the
+        # fold saves over the separate XLA add.
         raise ValueError("out_scale needs skip_unrouted")
     has_keep = skip_unrouted
 
@@ -3675,3 +3761,88 @@ def build_combine_decode_kernel(**kwargs):
                 fn = _build_combine_decode_kernel(**kwargs)
                 _COMBINE_CACHE[key] = fn
     return fn
+
+
+class _TrimmedSlabCopy:
+    """Two copies on one semaphore, started and waited as one (see
+    _w1_slab_copy)."""
+
+    def __init__(self, copies):
+        self.copies = copies
+
+    def start(self, **kwargs):
+        for copy in self.copies:
+            copy.start(**kwargs)
+
+    def wait(self):
+        for copy in self.copies:
+            copy.wait()
+
+
+def _w1_slab_copy(w1_trim, inter, logical):
+    """The slab copy the push kernel's w1_copy issues: `_slot_copy` itself
+    unless `w1_trim` (SGLANG_TPU_DSV41_FUSED_EP_W1_TRIM; the logical
+    intermediate size, 0 = off) is set.
+
+    With w1_trim the FP4 gate/up slab [K / 8, 2 * inter] streams only columns
+    [0, logical) of the gate half and [inter, inter + logical) of the up half,
+    as two copies on the slot's semaphore (DeepSeek-V4.1: 2304 of 2560 per half,
+    1.31 MB less per expert visit). The padded columns are never read:
+    expert_ffn_blockscale computes no output column at or past the logical
+    size, so the VMEM there (whatever an earlier expert left) never
+    reaches a matmul and the result is the full-slab build's bit for bit.
+    start() and wait() take both descriptors, so every place that starts or
+    waits a slab keeps its byte count.
+
+    Off, w1_copy's traced line calls `_slot_copy` exactly as before, so the
+    default (and K32Z) program keeps every source location.
+    """
+    if isinstance(w1_trim, bool) or not isinstance(w1_trim, int):
+        raise ValueError(f"w1_trim must be an int (0 = off); got {w1_trim!r}")
+    if not w1_trim:
+        return _slot_copy
+    # The columns expert_ffn_blockscale elides: whole 128-lane tiles from the
+    # logical size, in halves that start on an output chunk.
+    if (
+        w1_trim != logical
+        or not 0 < logical < inter
+        or logical % LOGICAL_TRIM_GRAIN
+        or inter % 256
+    ):
+        raise ValueError(
+            f"w1_trim={w1_trim} needs the build's logical intermediate size "
+            f"({logical}, in (0, inter={inter}), {LOGICAL_TRIM_GRAIN}-aligned; "
+            "inter 256-aligned)"
+        )
+
+    def copy(src, vm, sems, slot):
+        return _TrimmedSlabCopy(
+            tuple(
+                pltpu.make_async_copy(
+                    src.at[:, pl.ds(c0, logical)],
+                    vm.at[slot, :, pl.ds(c0, logical)],
+                    sems.at[slot],
+                )
+                for c0 in (0, inter)
+            )
+        )
+
+    return copy
+
+
+# A small decode rung below the ladder (SGLANG_TPU_DSV41_FUSED_EP_PUSH_SMALL_RUNG),
+# carried in height_rungs_override as small * SMALL_RUNG_UNIT + rungs so the
+# kernel signature (and every line above, see the import note) stays put.
+SMALL_RUNG_UNIT = 1000
+
+
+def ladder_with_small_rung(tile_m, override=0):
+    """tile_height_rungs(tile_m, override % SMALL_RUNG_UNIT), with the rung
+    override // SMALL_RUNG_UNIT prepended when it is a whole number of ROWBLK
+    below the ladder's first rung (a decode visit of a few rows then runs a
+    tile that tall; same rows, same FFN body, bit-exact)."""
+    small, rungs = divmod(int(override), SMALL_RUNG_UNIT)
+    ladder = tile_height_rungs(tile_m, rungs)
+    if 0 < small < ladder[0] and small % ROWBLK == 0:
+        return (small,) + ladder
+    return ladder

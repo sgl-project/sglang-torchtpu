@@ -135,10 +135,8 @@ W1, W2, W1_SCALE, W2_SCALE, RANK = (
     "_fused_ep_w2_scale",
     "_fused_ep_rank",
 )
-# int32 [E, R] logical -> physical slot table of a placed layer (expert_layout).
+# int32 [E, 1] logical -> physical slot table of a placed layer (expert_layout).
 EXPERT_SLOT = "_fused_ep_expert_slot"
-# The same table with each expert's home copy only (replica layouts).
-EXPERT_SLOT_HOME = "_fused_ep_expert_slot_home"
 
 _DEFAULT_MESH_AXIS = "ep"
 _EXPERTS_PER_CHUNK = 8
@@ -182,7 +180,7 @@ def check_dsv41_fused_ep_env() -> None:
                 "SGLANG_TPU_DSV41_DRAFT_FUSED_EP=1 needs SGLANG_TPU_DSV41_FUSED_EP=1."
             )
         # Unmasked, the drafter's padding rows all route to the same top-k
-        # experts (kernel A/B j-1def2a85: +27 us per draft layer at c256).
+        # experts, which overloads those experts' shards in every draft layer.
         if not tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_LIVE_ROWS.get():
             raise ValueError(
                 "SGLANG_TPU_DSV41_DRAFT_FUSED_EP=1 needs "
@@ -529,6 +527,12 @@ def _build_op(
     shared_limit: float = 0.0,
 ) -> Callable:
     mesh = _get_mesh(ep, axis_name)
+    if dispatch != fe.DISPATCH:  # push peers are addressed by Mosaic MESH position
+        from sglang_tpu.models.deepseek_v41.fused_ep_mesh_check import (
+            check_pallas_mesh,
+        )
+
+        check_pallas_mesh(mesh, site="fused_ep", whole_chips=True)
     fn, in_specs, out_specs = _make_jax_fn(
         mesh,
         ep,
@@ -874,19 +878,8 @@ def _expert_layout_ok(experts, hidden: int, logical: int) -> bool:
 
 
 def _local_experts_match(moe: torch.nn.Module, ep: int) -> bool:
-    """n_local x EP == n_routed, or a placed layer holds its layout's slots
-    (a replica layout lists more than n_routed / EP a rank)."""
-    from sglang_tpu.models.deepseek_v41 import expert_layout
-
+    """n_local x EP == n_routed."""
     n_local = int(getattr(moe.experts, "num_local_experts", -1))
-    layout = expert_layout.active_layout()
-    layer_id = int(getattr(moe.experts, "layer_id", moe.layer_id))
-    if (
-        layout is not None
-        and getattr(moe.experts, expert_layout.LAYOUT_RANK_ATTR, None) is not None
-        and layer_id in layout
-    ):
-        return n_local == expert_layout.slots_per_shard(layout, layer_id)
     return n_local * int(ep) == int(moe.config.n_routed_experts)
 
 
@@ -1025,15 +1018,6 @@ def prepare_moe_layer_for_fused_ep(
                 f"{placed_rank}, ep rank {ep_rank})"
             )
     layer_id = getattr(moe.experts, "layer_id", getattr(moe, "layer_id", None))
-    replicas = placed and expert_layout.slots_per_shard(
-        expert_layout.active_layout(), layer_id
-    ) > int(config.n_routed_experts) // int(ep)
-    if replicas and expert_layout.routing_mode() == "gate":
-        # Router columns can't hold an expert twice: top-k would pick both.
-        raise ValueError(
-            f"expert layout: layer {layer_id} has replica slots, which need "
-            "SGLANG_TPU_DSV41_FUSED_EP_LAYOUT_ROUTING=slot"
-        )
     if placed and expert_layout.routing_mode() == "gate":
         # Router columns in slot order: the kernel routes physical ids itself.
         expert_layout.permute_router_to_slots(
@@ -1105,14 +1089,6 @@ def prepare_moe_layer_for_fused_ep(
         n_routed = int(config.n_routed_experts)
         table = expert_layout.expert_slot_table(layout, layer_id, n_routed)
         experts.register_buffer(EXPERT_SLOT, table.to(device), persistent=False)
-        # Same width, home copies only: buckets below REPLICA_MIN_ROWS route
-        # as the permutation would (a split decode expert costs both owners a visit).
-        home = expert_layout.expert_slot_table(
-            layout, layer_id, n_routed, home_only=True
-        )
-        experts.register_buffer(EXPERT_SLOT_HOME, home.to(device), persistent=False)
-        if replicas:
-            _log_replica_layer(layer_id, int(table.shape[1]))
 
     setattr(moe, _KEY_ATTR, key)
     setattr(moe, _RANK_ATTR, int(ep_rank))
@@ -1374,13 +1350,16 @@ def set_live_verify_rows(forward_batch, live_tokens: int) -> None:
     rank) to experts. Live requests come first, so their rows are the prefix
     [0, live_tokens). The DP row counts stay physical: every rank still runs the
     same bucket, only the routing mask changes. A no-op unless fused EP is on and
-    the batch carries the count (attention TP 1, so local == global).
+    the batch carries the count (attention TP 1, so local == global). The TP8 layout's
+    local MoE (SGLANG_TPU_DSV41_LOCAL_EXPERT_LIVE_ROWS) takes the same tag.
     """
-    if not is_dsv41_fused_ep_enabled():
-        return
     from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.models.deepseek_v41 import local_expert_moe
 
-    if tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_LIVE_ROWS.get():
+    local_expert_live = local_expert_moe.live_rows_enabled()
+    if not is_dsv41_fused_ep_enabled() and not local_expert_live:
+        return
+    if local_expert_live or tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_LIVE_ROWS.get():
         # The local count does not exist yet here (ModelRunner.forward derives it
         # from the global one later), so keep the live count on the batch for
         # apply_live_verify_rows, which sets the local count in that derivation.
@@ -1522,48 +1501,12 @@ def apply_fused_ep(
     # one has 13: (..., placed, with_load, shared_limit).
     placed, with_load = key[10:12] if len(key) >= 12 else (False, False)
     if placed:
-        args.append(getattr(experts, _slot_table_name(moe, hidden_states.shape[0])))
+        args.append(getattr(experts, EXPERT_SLOT))
     if with_load:
         raise NotImplementedError("expert_load needs the routed-count diagnostic")
     if key_has_shared(key):
         args.extend(shared_inop_operands(moe))
     return op(*args)
-
-
-def _slot_table_name(moe: torch.nn.Module, rows: int) -> str:
-    """The replica table for calls of at least REPLICA_MIN_ROWS rows a rank
-    (prefill; any dispatch), else the home table; one table for a permutation."""
-    from sglang_tpu.envs import envs as tpu_envs
-
-    table = getattr(moe.experts, EXPERT_SLOT)
-    if table.shape[1] == 1:
-        return EXPERT_SLOT
-    min_rows = tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_REPLICA_MIN_ROWS.get()
-    return EXPERT_SLOT if 0 < min_rows <= rows else EXPERT_SLOT_HOME
-
-
-# Smallest REPLICA_MIN_ROWS a replica layout accepts (0 = home copies only):
-# decode / verify buckets must route home copies, since splitting a decode
-# expert's 1-2 rows over two owners costs both a visit (c256 measured +5-15 us
-# per layer at 96 rows). Above every served decode bucket (<= 96 rows a rank).
-REPLICA_MIN_ROWS_FLOOR = 256
-
-
-def _log_replica_layer(layer_id, width: int) -> None:
-    from sglang_tpu.envs import envs as tpu_envs
-
-    min_rows = tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_REPLICA_MIN_ROWS.get()
-    if 0 < min_rows < REPLICA_MIN_ROWS_FLOOR:
-        raise ValueError(
-            f"SGLANG_TPU_DSV41_FUSED_EP_REPLICA_MIN_ROWS={min_rows}: decode buckets "
-            f"must route home copies; use 0 or >= {REPLICA_MIN_ROWS_FLOOR}"
-        )
-    logger.info(
-        "[dsv41] site=fused_ep_replicas layer=%s copies=%d replica_min_rows=%d",
-        layer_id,
-        width,
-        tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_REPLICA_MIN_ROWS.get(),
-    )
 
 
 def key_has_shared(key: tuple) -> bool:

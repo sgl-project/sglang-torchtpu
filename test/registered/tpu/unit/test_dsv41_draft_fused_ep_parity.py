@@ -51,8 +51,8 @@ EP, G, TOPK = 8, 16, 3
 E = EP * G
 HID, INTER, LOGICAL, LIMIT, SCALE = 5120, 2560, 2304, 10.0, 1.5
 # The kernel quantizes each token to FP8 (e4m3) ahead of the expert matmuls:
-# A kernel A/B (j-037cc991) measured 0.051-0.058 on every tie-free row, uniformly, push
-# and all-gather alike. A misrouted row is >= MISROUTED_MIN off (checked below).
+# on TPU that puts every tie-free row about 0.05-0.06 off, uniformly, push and
+# all-gather alike. A misrouted row is >= MISROUTED_MIN off (checked below).
 RTOL_ROW, ATOL_RMS, MISROUTED_MIN = 0.08, 0.5, 0.3
 PATTERNS = {
     "c256_skew": (80, [80, 40, 26, 20, 13, 10, 8, 8]),

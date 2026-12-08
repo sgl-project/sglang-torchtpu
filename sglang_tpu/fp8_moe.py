@@ -286,6 +286,16 @@ def prepare_tpu_fp8_moe_weights(
         if defer_to_fused_ep(layer):
             return
         prepare_tpu_dsv4_mxfp4_moe_weights(layer)
+        from sglang_tpu.models.deepseek_v41 import local_expert_moe
+
+        if local_expert_moe.is_enabled():
+            parallel = get_parallel()
+            local_expert_moe.prepare_layer(
+                layer,
+                ep_size=parallel.moe_ep_size,
+                pp_size=parallel.pp_size,
+                moe_args=get_exec().moe,
+            )
         return
 
     layer.weight_block_size = weight_block_size if block_quant else None
@@ -382,6 +392,20 @@ def apply_tpu_fp8_moe(
         raise NotImplementedError(
             "Fused shared experts are not supported on the TPU MoE path."
         )
+
+    from sglang_tpu.models.deepseek_v41 import local_expert_moe
+
+    if getattr(layer, local_expert_moe.READY_ATTR, False):
+        output = local_expert_moe.apply(
+            layer,
+            x,
+            topk_weights,
+            topk_ids,
+            activation=activation,
+            swiglu_limit=swiglu_limit,
+            no_combine=no_combine,
+        )
+        return StandardCombineInput(hidden_states=output)
 
     w1_scale = layer.w13_weight_scale_inv if block_quant else layer.w13_weight_scale
     w2_scale = layer.w2_weight_scale_inv if block_quant else layer.w2_weight_scale

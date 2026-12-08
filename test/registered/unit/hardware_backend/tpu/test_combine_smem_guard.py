@@ -1,6 +1,6 @@
 """CPU tests for the fs combine's scalar-memory guard (SGLANG_TPU_FUSED_EP_COMBINE_SMEM_BUDGET).
 
-The served T4096 `_fs_add` combine took 15.4 ms per call instead of ~0.11 ms: its whole scale
+The T4096 `_fs_add` combine was two orders of magnitude slower than expected: its whole scale
 mirror (f32[123520]) rode scalar prefetch and the scalar-memory footprint crossed a cliff
 (~616-633 KB on tpu7x). Over the budget the call now takes a pre-gathered-scale build (the
 slot's scale staged per block like the weights). These tests check that build is bitwise
@@ -181,7 +181,7 @@ def test_pregather_build_is_bitwise_with_and_without_the_fold(t):
 
 
 def test_footprint_matches_the_served_t4096_cliff():
-    """Served operand sizes from the j-f4594b2e HLO dump: mirror f32[123520] at t4096
+    """Served operand sizes from the HLO dump: mirror f32[123520] at t4096
     (483 x 128 at t2048). The fold build is over the 512 KiB default, t2048 is far under."""
     kw = dict(KW, t_local=4096, hidden=5120, lane_blocks=40)
     with _tpu7x():

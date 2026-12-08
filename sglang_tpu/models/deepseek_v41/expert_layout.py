@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Static expert placement for DeepSeek-V4.1 fused EP: a per-layer permutation
-of the routed experts over the EP ranks, optionally with replica slots.
+of the routed experts over the EP ranks.
 
 SGLANG_TPU_DSV41_FUSED_EP_LAYOUT names a JSON file (expert_placements
 format)::
@@ -9,11 +9,8 @@ format)::
      "layers": {"<layer id>": [[48 logical expert ids of rank 0], ..., [rank 7]]}}
 
 Physical slot ``r * slots + j`` of a listed layer holds logical expert
-``layers[l][r][j]``; unlisted layers keep the contiguous order. Each shard's
-first ``experts / shards`` entries are its home experts (together a
-permutation); a shard may list more, replica copies of experts it does not
-hold yet, every shard of a layer the same length. Replicas need "slot"
-routing: the kernel splits an expert's rows over its copies (_to_slots). The target
+``layers[l][r][j]``; unlisted layers keep the contiguous order. The shards of a
+layer hold ``experts / shards`` experts each, together a permutation. The target
 model's loader reads each rank's listed experts (``keep_expert``) and its
 FusedMoE layers store them in that slot order (``place_expert_ids``, AROUND
 FusedMoE._weight_loader_expert_ids); fused EP then passes the kernel the
@@ -39,8 +36,6 @@ logger = logging.getLogger(__name__)
 LAYOUT_RANK_ATTR = "_dsv41_layout_rank"
 # Local slots each tagged layer has received a routed-expert tensor for.
 FILLED_ATTR = "_dsv41_layout_filled"
-# Per-expert tensors a tagged layer must see written for every slot.
-EXPECTED_ATTR = "_dsv41_layout_expected"
 
 _LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 _EXPERT_RE = re.compile(r"^(.*)\.experts\.(\d+)\.")
@@ -71,74 +66,62 @@ def _read(path: str) -> Layout:
 
 
 def active_layout() -> Optional[Layout]:
-    """The layout to load and route with. Only fused EP places experts by it
-    (place_expert_ids is a fused EP hook), so without SGLANG_TPU_DSV41_FUSED_EP
-    the loader must keep the contiguous experts and the layout is ignored."""
+    """The layout to load and route with. Fused EP and the TP8 layout's local MoE
+    (SGLANG_TPU_DSV41_LOCAL_EXPERT_MOE) place experts by it (they register
+    place_expert_ids); otherwise the loader must keep the contiguous experts
+    and the layout is ignored."""
     from sglang_tpu.envs import envs as tpu_envs
 
     path = layout_path()
     if path is None:
         return None
-    if not tpu_envs.SGLANG_TPU_DSV41_FUSED_EP.get():
+    if not (
+        tpu_envs.SGLANG_TPU_DSV41_FUSED_EP.get()
+        or tpu_envs.SGLANG_TPU_DSV41_LOCAL_EXPERT_MOE.get()
+    ):
         _warn_layout_ignored(path)
         return None
     return _read(path)
+
+
+def local_expert_placement() -> bool:
+    """The layout is placed for the TP8 layout's local MoE (not fused EP): a
+    permutation only, routed by permuting the router columns ("gate")."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return (
+        layout_path() is not None
+        and not tpu_envs.SGLANG_TPU_DSV41_FUSED_EP.get()
+        and bool(tpu_envs.SGLANG_TPU_DSV41_LOCAL_EXPERT_MOE.get())
+    )
 
 
 @functools.cache
 def _warn_layout_ignored(path: str) -> None:
     logger.warning(
         "SGLANG_TPU_DSV41_FUSED_EP_LAYOUT=%s ignored: expert layouts need "
-        "SGLANG_TPU_DSV41_FUSED_EP=1",
+        "SGLANG_TPU_DSV41_FUSED_EP=1 or SGLANG_TPU_DSV41_LOCAL_EXPERT_MOE=1",
         path,
     )
 
 
-# Copies of one expert a replica layout may list (its table is [E, MAX_COPIES]
-# at most); arbitrary, any small bound keeps the table narrow.
-MAX_COPIES = 4
-
-
 def validate(layout: Layout, n_experts: int, ep: int) -> None:
-    """Each listed layer: ``ep`` shards of equal length, whose first
-    ``n_experts / ep`` entries hold every logical expert exactly once; any
-    further entries are replicas, at most one copy of an expert per shard and
-    ``MAX_COPIES`` copies in all."""
+    """Each listed layer: ``ep`` shards of ``n_experts / ep`` entries that hold
+    every logical expert exactly once."""
     if n_experts % ep:
         raise ValueError(f"{n_experts} experts do not divide EP {ep}")
     per = n_experts // ep
-    widths = {len(shards[0]) for shards in layout.values() if shards}
-    if len(widths) > 1:
-        # Every placed layer shares one op shape (g_local = slots).
-        raise ValueError(
-            f"expert layout: shards differ in length across layers {sorted(widths)}"
-        )
     for layer, shards in layout.items():
         slots = len(shards[0]) if shards else 0
-        if len(shards) != ep or slots < per or any(len(s) != slots for s in shards):
+        if len(shards) != ep or slots != per or any(len(s) != slots for s in shards):
             raise ValueError(
                 f"expert layout layer {layer}: expected {ep} shards of {per} "
                 f"slots, got {[len(s) for s in shards]}"
             )
-        if sorted(e for s in shards for e in s[:per]) != list(range(n_experts)):
+        if sorted(e for s in shards for e in s) != list(range(n_experts)):
             raise ValueError(
-                f"expert layout layer {layer}: the first {per} slots of its "
-                f"shards are not a permutation of {n_experts} experts"
-            )
-        copies = [0] * n_experts
-        for r, shard in enumerate(shards):
-            if len(set(shard)) != slots:
-                raise ValueError(
-                    f"expert layout layer {layer}: shard {r} lists an expert twice"
-                )
-            for e in shard:
-                if not 0 <= e < n_experts:
-                    raise ValueError(f"expert layout layer {layer}: expert {e}")
-                copies[e] += 1
-        if max(copies) > MAX_COPIES:
-            raise ValueError(
-                f"expert layout layer {layer}: an expert has more than "
-                f"{MAX_COPIES} copies"
+                f"expert layout layer {layer}: its shards are not a permutation "
+                f"of {n_experts} experts"
             )
 
 
@@ -151,40 +134,15 @@ def rank_experts(layout: Layout, layer: int, rank: int) -> Optional[list[int]]:
     return None if shards is None else shards[rank]
 
 
-def max_copies(layout: Layout) -> int:
-    """The widest expert's copy count over all listed layers: every placed
-    layer's table takes this width, so all layers share one op shape."""
-    widest = 1
-    for shards in layout.values():
-        counts: dict[int, int] = {}
-        for shard in shards:
-            for e in shard:
-                counts[e] = counts.get(e, 0) + 1
-        widest = max(widest, max(counts.values()))
-    return widest
-
-
-def expert_slot_table(
-    layout: Layout, layer: int, n_experts: int, *, home_only: bool = False
-) -> torch.Tensor:
-    """int32 [E, R]: the physical slots of each logical expert, home first,
-    then its replicas in rank order, -1 past its copies (kernel
-    ``expert_slot``; R = max_copies(layout), 1 for a permutation). ``home_only`` keeps the width
-    and leaves only the home column, so routing matches the permutation."""
+def expert_slot_table(layout: Layout, layer: int, n_experts: int) -> torch.Tensor:
+    """int32 [E, 1]: the physical slot of each logical expert (kernel
+    ``expert_slot``)."""
     shards = layout[int(layer)]
-    slots, per = len(shards[0]), n_experts // len(shards)
-    copies: list[list[int]] = [[] for _ in range(n_experts)]
+    slots = len(shards[0])
+    table = torch.full((n_experts, 1), -1, dtype=torch.int32)
     for r, shard in enumerate(shards):
-        for j, e in enumerate(shard[:per]):
-            copies[e].insert(0, r * slots + j)
-    for r, shard in enumerate(shards):
-        for j, e in enumerate(shard[per:], start=per):
-            copies[e].append(r * slots + j)
-    width = max_copies(layout)
-    table = torch.full((n_experts, width), -1, dtype=torch.int32)
-    for e, c in enumerate(copies):
-        for k, slot in enumerate(c[:1] if home_only else c):
-            table[e, k] = slot
+        for j, e in enumerate(shard):
+            table[e, 0] = r * slots + j
     return table
 
 
@@ -259,85 +217,114 @@ def tag_target_layers(model: torch.nn.Module, layout: Layout) -> int:
         if tpu_envs.SGLANG_TPU_DSV41_DRAFT_FUSED_EP.get()
         else set()
     )
-    # Replica layers must be ones fused EP runs: a hash-routed or NextN block
-    # keeps gmm_v2, which reads neither the grown slots nor the slot table.
+    # Hash-routed and NextN blocks keep gmm_v2.
     gmm_blocks = {
         id(m.experts)
         for m in model.modules()
         if getattr(m, "experts", None) is not None
         and (getattr(m, "is_hash", False) or getattr(m, "is_nextn", False))
     }
+    local_expert = local_expert_placement()
+    if local_expert and routing_mode() != "gate":
+        # The local MoE takes the router's ids as given; only permuted router
+        # columns turn them into physical slots.
+        raise ValueError(
+            "expert layout under SGLANG_TPU_DSV41_LOCAL_EXPERT_MOE needs "
+            "SGLANG_TPU_DSV41_FUSED_EP_LAYOUT_ROUTING=gate"
+        )
     targets = [
         m
         for m in model.modules()
         if isinstance(m, FusedMoE)
         and int(m.layer_id) in layout
         and id(m) not in draft_experts
+        # TP8 layout: hash-routed and NextN blocks route by ids no router column
+        # gives (the hash table), so they keep the logical order.
+        and not (local_expert and id(m) in gmm_blocks)
     ]
     if targets:
-        # Whole-file rules (one slot count for all layers) before any layer moves.
+        # Whole-file rules before any layer moves.
         validate(layout, int(targets[0].num_experts), int(targets[0].moe_ep_size))
-    # Every refusal runs before the first layer is grown or tagged.
+    # Every refusal runs before the first layer is tagged.
     for m in targets:
-        slots = slots_per_shard(layout, int(m.layer_id))
-        replicas = slots * int(m.moe_ep_size) > int(m.num_experts)
-        if replicas:
-            if id(m) in gmm_blocks:
-                raise ValueError(
-                    f"expert layout: layer {m.layer_id} is hash-routed or NextN "
-                    "and runs gmm_v2; replica slots need a fused EP layer"
-                )
-            if routing_mode() != "slot":
-                raise ValueError(
-                    f"expert layout: layer {m.layer_id} has replica slots, which "
-                    "need SGLANG_TPU_DSV41_FUSED_EP_LAYOUT_ROUTING=slot"
-                )
         ep = int(m.moe_ep_size)
         validate({int(m.layer_id): layout[int(m.layer_id)]}, int(m.num_experts), ep)
         if getattr(m, "num_fused_shared_experts", 0):
             raise ValueError("expert layout: fused shared experts are not supported")
     for m in targets:
-        slots = slots_per_shard(layout, int(m.layer_id))
-        expected = {"w13_weight", "w2_weight"}
-        if slots * int(m.moe_ep_size) > int(m.num_experts):
-            grown = grow_local_experts(m, slots)
-            # Checkpoint-backed tensors only: the loader writes Parameters;
-            # buffers and plain tensors keep their grown copies of row 0.
-            expected |= {
-                n for n in grown if n in dict(m.named_parameters(recurse=False))
-            }
         setattr(m, LAYOUT_RANK_ATTR, int(m.moe_ep_rank))
         setattr(m, FILLED_ATTR, {})
-        setattr(m, EXPECTED_ATTR, frozenset(expected))
     return len(targets)
 
 
-def grow_local_experts(moe: torch.nn.Module, slots: int) -> list[str]:
-    """Before loading: give a FusedMoE layer ``slots`` local expert slots (a
-    replica layout lists more than experts / EP per rank). Every per-expert
-    tensor (dim 0 == the local expert count) gets fresh rows of the same dtype
-    and device; the loader fills each slot, which prepare checks. Returns the
-    grown tensor names (each must then be written for every slot)."""
-    n = int(moe.num_local_experts)
-    if slots < n:
-        raise ValueError(f"expert layout: {slots} slots < {n} local experts")
-    names = ["w13_weight", "w2_weight"] + [
-        name for name, _ in moe.named_per_expert_tensors(n)
+def placed_layers(model: torch.nn.Module) -> frozenset[int]:
+    """Layer ids of the FusedMoE layers tag_target_layers placed."""
+    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+
+    return frozenset(
+        int(m.layer_id)
+        for m in model.modules()
+        if isinstance(m, FusedMoE) and getattr(m, LAYOUT_RANK_ATTR, None) is not None
+    )
+
+
+# Set on a router once permute_local_expert_routers has put its columns in slot order.
+LOCAL_EXPERT_ROUTER_PERMUTED_ATTR = "_dsv41_local_expert_router_permuted"
+
+
+def permute_local_expert_routers(model: torch.nn.Module) -> int:
+    """After loading, under the TP8 layout's placement: every MoE block whose experts
+    the loader stored in layout order gets its router columns and score bias in
+    physical-slot order ("gate" routing), once; refuses a layer with unloaded
+    slots. Returns the number of routers permuted."""
+    if not local_expert_placement():
+        return 0
+    layout = active_layout()
+    count = 0
+    routed = set()
+    for block in model.modules():
+        experts = getattr(block, "experts", None)
+        gate = getattr(block, "gate", None)
+        if experts is None or gate is None:
+            continue
+        rank = getattr(experts, LAYOUT_RANK_ATTR, None)
+        if rank is None:
+            continue
+        routed.add(id(experts))
+        if getattr(gate, LOCAL_EXPERT_ROUTER_PERMUTED_ATTR, False):
+            continue
+        missing = unfilled(experts, int(experts.num_local_experts))
+        if missing:
+            raise ValueError(
+                f"expert layout: MoE layer {experts.layer_id} left layout slots "
+                f"unloaded {missing} (loader rank {rank})"
+            )
+        permute_router_to_slots(gate, physical_order(layout, int(experts.layer_id)))
+        setattr(gate, LOCAL_EXPERT_ROUTER_PERMUTED_ATTR, True)
+        count += 1
+    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+
+    orphans = [
+        int(m.layer_id)
+        for m in model.modules()
+        if isinstance(m, FusedMoE)
+        and getattr(m, LAYOUT_RANK_ATTR, None) is not None
+        and id(m) not in routed
     ]
-    for name in names:
-        old = getattr(moe, name)
-        # The new rows start as copies of row 0 as created, so any padding the
-        # quant method pre-filled keeps its value in every slot.
-        spare = old[:1].expand((slots - n,) + tuple(old.shape[1:]))
-        moe.replace_expert_tensor(name, torch.cat([old, spare]).contiguous())
-    moe.num_local_experts = slots
-    moe._num_local_routed = slots
-    moe.moe_runner_config.num_local_experts = slots
-    dispatcher = getattr(moe, "dispatcher", None)
-    if dispatcher is not None:
-        dispatcher.num_local_experts = slots
-        dispatcher.num_local_routed_experts = slots
-    return names
+    if orphans:
+        # Placed experts whose router this pass cannot reach would route
+        # logical ids over physical slots.
+        raise ValueError(
+            f"expert layout: placed MoE layers {orphans} have no router "
+            "(block.gate) to permute"
+        )
+    if count:
+        logger.info(
+            "[dsv41] site=local_expert_layout used=True routers=%d layout=%s",
+            count,
+            layout_path(),
+        )
+    return count
 
 
 def place_expert_ids(original, moe, param, expert_id):
@@ -375,11 +362,9 @@ def _slot_of(moe, experts, expert_id, name):
 def unfilled(moe, n_local: int) -> dict[str, str]:
     """Tagged tensors whose slots the loader did not all write equally often
     (every slot of a tensor takes the same checkpoint pieces, e.g. both w13
-    halves); the expected tensors must appear. Empty when all is filled."""
+    halves); w13 and w2 must appear. Empty when all is filled."""
     filled = getattr(moe, FILLED_ATTR, {})
-    names = (
-        set(filled) | set(getattr(moe, EXPECTED_ATTR, ())) | {"w13_weight", "w2_weight"}
-    )
+    names = set(filled) | {"w13_weight", "w2_weight"}
     bad = {}
     for name in sorted(names):
         counts = [filled.get(name, {}).get(slot, 0) for slot in range(n_local)]

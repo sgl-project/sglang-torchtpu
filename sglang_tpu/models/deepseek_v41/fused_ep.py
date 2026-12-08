@@ -167,17 +167,22 @@ def tuned_push_options(g_local: int) -> dict:
     )
 
 
+# The K512 push build's fixed options over tuned_push_options: the V4.1
+# serving dispatch_ahead and the build's fast paths (push_fused_moe.layer_k512).
+K512_PUSH_OPTIONS = dict(
+    dispatch_ahead=25,
+    onehot_scale_slab=True,
+    pair_kernel=True,
+    wide_pair_kernel=True,
+    decode_combine=True,
+)
+
 # The push knobs K512 push builds read from sglang_tpu.envs
 # (SGLANG_TPU_DSV41_FUSED_EP_PUSH_<NAME>): tuned_push_options' keys with the
-# measured V4.1 serving defaults (dispatch_ahead 25), plus the K512 build's fast
-# paths (push_fused_moe.layer_k512).
+# V4.1 serving defaults, plus the K512 build's tunable fast paths.
 PUSH_ENV_OPTIONS = (
-    "sc_prepush",
     "tc_exchange",
     "tail_barrier",
-    "onehot_slots",
-    "hbm_staging",
-    "dispatch_ahead",
     "matmul_scale_repeat",
     "exchange_row_gather",
     "bf16_sort_counts",
@@ -186,13 +191,10 @@ PUSH_ENV_OPTIONS = (
     "table_kernel",
     "exchange_tables",
     "kernel_plan_tables",
-    "light_prepush",
+    "small_rung",
+    "small_rung_max_rows",
     "single_barrier",
     "early_scale_scatter",
-    "onehot_scale_slab",
-    "pair_kernel",
-    "wide_pair_kernel",
-    "decode_combine",
     "large_schedule_min_rows",
     "split_exchange",
     "decode_trims",
@@ -208,18 +210,22 @@ def push_pad_buckets() -> tuple[int, ...]:
 
 
 def push_env_options() -> dict:
-    """The K512 push options SGLANG_TPU_DSV41_FUSED_EP_PUSH_<NAME> sets, plus
-    shared_absmax_reuse while SGLANG_TPU_DSV41_FUSED_EP_SHARED_ABSMAX_REUSE is
+    """The K512 push options: K512_PUSH_OPTIONS and the ones
+    SGLANG_TPU_DSV41_FUSED_EP_PUSH_<NAME> sets, plus shared_absmax_reuse while SGLANG_TPU_DSV41_FUSED_EP_SHARED_ABSMAX_REUSE is
     on (left out when off, so the default options are unchanged)."""
     from sglang_tpu.envs import envs as tpu_envs
 
-    options = {
-        name: getattr(tpu_envs, f"SGLANG_TPU_DSV41_FUSED_EP_PUSH_{name.upper()}").get()
+    options = dict(K512_PUSH_OPTIONS)
+    options.update(
+        (
+            name,
+            getattr(tpu_envs, f"SGLANG_TPU_DSV41_FUSED_EP_PUSH_{name.upper()}").get(),
+        )
         for name in PUSH_ENV_OPTIONS
-    }
+    )
     if options["decode_trims"]:
         # The decode combine's unrouted-row skip runs only at the buckets
-        # push_pad_rows pads up to: a full bucket pays for it (+0.85 us at 16/16).
+        # push_pad_rows pads up to: a full bucket pays for the skip check.
         options["decode_skip_rows"] = push_pad_buckets()
     if tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_SHARED_ABSMAX_REUSE.get():
         options["shared_absmax_reuse"] = True
@@ -266,6 +272,7 @@ def make_fused_ep_moe(
     dispatch: str = DISPATCH,
     push_max_rows: int = PUSH_MAX_ROWS,
     shared_limit: float | None = None,
+    axis_name: str | None = None,
 ):
     """Return ``(x, gating, w1, w2, w1_scale, w2_scale, score_bias[, rank]) -> out``.
 
@@ -306,8 +313,13 @@ def make_fused_ep_moe(
         raise ValueError(f"dispatch must be one of {DISPATCHES}, got {dispatch!r}")
     if dispatch == DISPATCH_AUTO and push_max_rows < 1:
         raise ValueError(f"push_max_rows must be >= 1, got {push_max_rows}")
-    (axis,) = mesh.axis_names
+    if axis_name is None:
+        (axis,) = mesh.axis_names
+    else:
+        axis = axis_name
     mesh_ep = mesh.shape[axis]
+    # A mesh with more axes: a push op addressing peers along `axis` alone.
+    axis_kw = {} if len(mesh.axis_names) == 1 else {"axis_name": axis}
     if ep is None:
         ep = mesh_ep
     if ep != mesh_ep:
@@ -356,10 +368,18 @@ def make_fused_ep_moe(
         expert_slot=None,
         expert_load=None,
         shared=None,
+        topk_ids=None,
+        topk_weights=None,
     ):
         # Static placement (expert_slot) and load accounting (expert_load) only
         # when given, so the default call is unchanged.
         placement = {}
+        if topk_ids is not None:
+            # Precomputed routing (ids, and optionally weights used as given):
+            # e.g. one core's local partial of a layer routed over all experts.
+            placement["hash_topk_ids"] = topk_ids
+            if topk_weights is not None:
+                placement["hash_topk_weights"] = topk_weights.astype(jnp.float32)
         if expert_slot is not None:
             placement["expert_slot"] = expert_slot
         if expert_load is not None:
@@ -406,6 +426,7 @@ def make_fused_ep_moe(
             dispatch=chosen,
             **placement,
             **push,
+            **axis_kw,
         )
 
     return jax.jit(moe) if jit else moe

@@ -14,6 +14,7 @@ selected set differs from the sort only on exactly tied scores.
 
 # PEP 563 must stay off so cpu_export_jax_op sees real jax.Array annotations.
 
+import functools
 from threading import Lock
 from typing import Callable
 
@@ -25,8 +26,14 @@ MAX_TOKENS = 64
 # 896) and GLM-5.3-Flash (top-8 of 288). Other sigmoid routers (e.g. Kimi-K2.x
 # with 384) keep the sort until they are measured.
 VALIDATED_NUM_EXPERTS = frozenset({288, 896})
+# sqrtsoftplus routers (prescored kernel input): DeepSeek-V4.1's 384 experts,
+# behind SGLANG_TPU_DSV41_ROUTER_TOPK_384.
+SQRTSOFTPLUS_NUM_EXPERTS = frozenset({384})
 
 _OP: list = []
+# SGLANG_TPU_DSV41_ROUTER_TOPK_CHOICE: the kernel ranking a caller's [T, E] choice
+# and returning the scores at the picked ids (vision_topk_around).
+_CHOICE_OP: list = []
 _OP_LOCK = Lock()
 # Plain bool: Dynamo traces the eligibility check.
 _OP_READY = False
@@ -45,10 +52,13 @@ def _build_op() -> Callable:
         renormalize: bool,
         eps: float,
         scale: float,
+        prescored: bool,
     ) -> tuple[jax.Array, jax.Array]:
-        return router_topk_jax(logits, bias, k, renormalize, eps, scale)
+        return router_topk_jax(
+            logits, bias, k, renormalize, eps, scale, prescored=prescored
+        )
 
-    def _fake(logits, bias, k, renormalize, eps, scale):
+    def _fake(logits, bias, k, renormalize, eps, scale, prescored):
         t = logits.shape[0]
         return (
             logits.new_empty((t, k), dtype=torch.float32),
@@ -58,6 +68,41 @@ def _build_op() -> Callable:
     op = cpu_export_jax_op("sglang_tpu_pallas::router_topk", _wrapped)
     op.register_fake(_fake)
     return op
+
+
+def _build_choice_op() -> Callable:
+    import jax
+
+    from sglang_tpu.kernels.router_topk import router_topk_jax
+    from sglang_tpu.pallas_jax_op import cpu_export_jax_op
+
+    def _wrapped(
+        scores: jax.Array, choice: jax.Array, k: int
+    ) -> tuple[jax.Array, jax.Array]:
+        bias = jax.numpy.zeros((scores.shape[1],), jax.numpy.float32)
+        return router_topk_jax(
+            scores, bias, k, False, 0.0, 1.0, prescored=True, choice=choice
+        )
+
+    def _fake(scores, choice, k):
+        t = scores.shape[0]
+        return (
+            scores.new_empty((t, k), dtype=torch.float32),
+            scores.new_empty((t, k), dtype=torch.int32),
+        )
+
+    op = cpu_export_jax_op("sglang_tpu_pallas::router_topk_choice", _wrapped)
+    op.register_fake(_fake)
+    return op
+
+
+def choice_enabled() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(
+        tpu_envs.SGLANG_TPU_DSV41_ROUTER_TOPK_384.get()
+        and tpu_envs.SGLANG_TPU_DSV41_ROUTER_TOPK_CHOICE.get()
+    )
 
 
 def register_router_topk_op() -> None:
@@ -71,6 +116,8 @@ def register_router_topk_op() -> None:
     with _OP_LOCK:
         if not _OP:
             _OP.append(_build_op())
+        if choice_enabled() and not _CHOICE_OP:
+            _CHOICE_OP.append(_build_choice_op())
         _OP_READY = True
 
 
@@ -91,6 +138,36 @@ def _eligible(gating_output, correction_bias, topk, num_fused_shared_experts) ->
     )
 
 
+def _sqrtsoftplus_eligible(
+    gating_output, correction_bias, topk, num_fused_shared_experts
+) -> bool:
+    """SGLANG_TPU_DSV41_ROUTER_TOPK_384: a decode-sized sqrtsoftplus router of 384
+    experts. torch computes the scores (the same ops biased_topk_impl runs), so the
+    biased choice is exact when torch's scores + bias promotes to f32: an f32 bias,
+    or f32 scores (DeepSeek-V4.1 keeps its bias in bf16 next to f32 logits)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(
+        tpu_envs.SGLANG_TPU_DSV41_ROUTER_TOPK_384.get()
+        and _OP_READY
+        and num_fused_shared_experts == 0
+        and correction_bias is not None
+        and correction_bias.dim() == 1
+        and gating_output.dim() == 2
+        and correction_bias.numel() == gating_output.shape[1]
+        and correction_bias.device == gating_output.device
+        and gating_output.dtype in (torch.float32, torch.bfloat16)
+        and correction_bias.dtype in (torch.float32, torch.bfloat16)
+        and (
+            correction_bias.dtype == torch.float32
+            or gating_output.dtype == torch.float32
+        )
+        and 0 < gating_output.shape[0] <= MAX_TOKENS
+        and gating_output.shape[1] in SQRTSOFTPLUS_NUM_EXPERTS
+        and 0 < topk <= 128
+    )
+
+
 def _run(
     gating_output,
     correction_bias,
@@ -98,6 +175,7 @@ def _run(
     renormalize,
     routed_scaling_factor,
     apply_routed_scaling_factor_on_output,
+    prescored=False,
 ):
     from sglang.srt.layers.moe.topk import _RENORMALIZE_SUM_EPSILON
 
@@ -115,6 +193,7 @@ def _run(
         bool(renormalize),
         float(_RENORMALIZE_SUM_EPSILON),
         scale,
+        bool(prescored),
     )
 
 
@@ -186,6 +265,28 @@ def biased_topk_around(
     apply_routed_scaling_factor_on_output=False,
 ):
     """AROUND hook for ``topk.biased_topk_impl``."""
+    if (
+        scoring_func == "sqrtsoftplus"
+        and expert_location_dispatch_info is None
+        # The kernel scales only inside its renormalization: an unnormalized
+        # router that scales its output keeps the sort.
+        and (renormalize or not apply_routed_scaling_factor_on_output)
+        and _sqrtsoftplus_eligible(
+            gating_output, correction_bias, topk, num_fused_shared_experts
+        )
+    ):
+        # The scores exactly as biased_topk_impl computes them; the kernel takes
+        # the biased choice, k argmax rounds, the gather and the renorm.
+        scores = torch.nn.functional.softplus(gating_output).sqrt()
+        return _run(
+            scores,
+            correction_bias,
+            topk,
+            renormalize,
+            routed_scaling_factor,
+            apply_routed_scaling_factor_on_output,
+            prescored=True,
+        )
     if (
         scoring_func == "sigmoid"
         and expert_location_dispatch_info is None
@@ -284,3 +385,145 @@ def biased_grouped_topk_around(
         routed_scaling_factor,
         apply_routed_scaling_factor_on_output,
     )
+
+
+@functools.cache
+def _log_vision_site(used: bool, why: str, rows: int) -> None:
+    """Trace-time engagement of SGLANG_TPU_DSV41_ROUTER_TOPK_384 on vision_topk, once
+    per (used, why, rows): every boot with the env proves whether it engaged."""
+    import logging
+
+    logging.getLogger(__name__).info(
+        "[dsv41] site=router_topk_384 used=%s why=%s rows=%d", used, why, rows
+    )
+
+
+def _vision_refusal(logits, topk_routed) -> str | None:
+    """Why a decode-sized 384-expert vision router cannot take the kernel, or None
+    (its scores are f32, so the choice is too; checked again after the add)."""
+    if not _OP_READY:
+        return "op_unregistered"
+    if logits.dim() != 2 or logits.shape[1] not in SQRTSOFTPLUS_NUM_EXPERTS:
+        return "experts"
+    if not 0 < logits.shape[0] <= MAX_TOKENS:
+        return f"rows_over_{MAX_TOKENS}"
+    if not 0 < topk_routed <= 128:
+        return "topk"
+    return None
+
+
+def vision_topk_around(
+    original,
+    moe,
+    logits,
+    input_ids,
+    num_token_non_padded=None,
+    expert_location_dispatch_info=None,
+):
+    """AROUND hook for ``vl_routing.vision_topk``, DeepSeek-V4.1's router for every
+    non-hash MoE layer (its gate carries ``e_score_correction_bias_vl``).
+
+    Its non-CUDA path ranks ``scores + bias`` (bias picked per row: text or image
+    token) with torch.topk, which lowers to XLA's sort. Under the env, the same f32
+    choice, computed by the same torch ops, goes to the kernel as prescored scores
+    with a zero bias (adding +0.0 changes no f32 value's order); only the ids are
+    taken from the kernel, and every later step (weight gather, shared slots,
+    renormalization, padding) runs the original's code on them. Same picks as
+    torch.topk except on exactly tied choices (the kernel takes the lowest id) and
+    on non-finite choices (ranked lowest here, so ids stay valid and distinct)."""
+    from sglang.srt.eplb.expert_location_dispatch import (
+        transform_select_experts_inputs,
+    )
+    from sglang.srt.layers.moe.topk import (
+        _RENORMALIZE_SUM_EPSILON,
+        StandardTopKOutput,
+        routing_simulation_enabled,
+    )
+    from sglang.srt.layers.moe.utils import get_moe_a2a_backend
+    from sglang.srt.multimodal.dsv41 import vl_routing
+    from sglang.srt.utils import is_cuda
+    from sglang_tpu.envs import envs as tpu_envs
+
+    def keep(why=None):
+        if why is not None:
+            # Prefill-sized calls log one line for all their row counts.
+            rows = -1 if why.startswith("rows_over") else int(logits.shape[0])
+            _log_vision_site(False, why, rows)
+        return original(
+            moe, logits, input_ids, num_token_non_padded, expert_location_dispatch_info
+        )
+
+    if not tpu_envs.SGLANG_TPU_DSV41_ROUTER_TOPK_384.get():
+        return keep()
+    bound, dispatch_info = moe.topk.routing_inputs()
+    non_padded = bound if num_token_non_padded is None else num_token_non_padded
+    dispatch = (
+        dispatch_info
+        if expert_location_dispatch_info is None
+        else expert_location_dispatch_info
+    )
+    config = moe.topk.topk_config
+    topk_routed = config.top_k - config.num_shared_topk_slots
+    if is_cuda():
+        return keep("cuda")
+    if dispatch is not None:
+        return keep("expert_location_dispatch")
+    if get_moe_a2a_backend().is_megamoe():
+        return keep("mega_moe")
+    if routing_simulation_enabled():
+        return keep("routing_simulation")
+    refusal = _vision_refusal(logits, topk_routed)
+    if refusal is not None:
+        return keep(refusal)
+    logits, correction_bias = transform_select_experts_inputs(
+        logits, moe.gate.e_score_correction_bias, dispatch
+    )
+    scores = torch.nn.functional.softplus(logits.float()).sqrt()
+    if input_ids is None:
+        bias = correction_bias
+    else:
+        bias = torch.where(
+            (input_ids == moe.config.image_token_id)[:, None],
+            moe.gate.e_score_correction_bias_vl,
+            correction_bias,
+        )
+    choice = scores + bias
+    if choice.dtype != torch.float32:
+        # An f64 bias would rank in f64; the kernel ranks f32.
+        return keep(f"choice_{str(choice.dtype).removeprefix('torch.')}")
+    # The kernel needs finite choices (a NaN matches no maximum, a -inf one ties
+    # the picked mask): non-finite entries rank as the lowest finite value, so every
+    # row still gets distinct valid ids (padded rows are masked later). Identity on
+    # finite rows; fuses into the kernel's input.
+    floor = torch.finfo(torch.float32).min
+    choice = torch.nan_to_num(choice, nan=floor, posinf=-floor, neginf=floor)
+    if _CHOICE_OP:
+        # The kernel ranks the choice and returns the scores at the picked ids:
+        # what scores.gather(-1, ids) gives, bit for bit.
+        _log_vision_site(True, "kernel_choice", int(choice.shape[0]))
+        weights, ids = _CHOICE_OP[0](scores.contiguous(), choice, topk_routed)
+        indices = ids.long()
+    else:
+        _log_vision_site(True, "kernel", int(choice.shape[0]))
+        zero = torch.zeros(choice.shape[1], dtype=torch.float32, device=choice.device)
+        _, ids = _OP[0](choice, zero, topk_routed, False, 0.0, 1.0, True)
+        indices = ids.long()
+        # From here on, vision_topk's own torch path on the kernel's ids.
+        weights = scores.gather(-1, indices)
+    routed_sum = weights.sum(-1, keepdim=True, dtype=torch.float32)
+    if config.num_shared_topk_slots:
+        shared_ids = logits.shape[-1] + torch.arange(
+            config.num_shared_topk_slots, device=indices.device, dtype=indices.dtype
+        )
+        indices = torch.cat([indices, shared_ids.expand(indices.shape[0], -1)], dim=-1)
+        weights = torch.nn.functional.pad(weights, (0, config.num_shared_topk_slots))
+        weights[:, topk_routed:] = routed_sum / config.routed_scaling_factor
+    if config.renormalize and config.top_k > 1:
+        weights = weights / (routed_sum + _RENORMALIZE_SUM_EPSILON)
+    if config.apply_routed_scaling_factor_on_output:
+        weights = weights * config.routed_scaling_factor
+    weights, indices = weights.float(), indices.int()
+    weights, indices = vl_routing._finish_vision_topk(
+        moe, logits, weights, indices, non_padded, dispatch
+    )
+    return StandardTopKOutput(weights, indices, logits)

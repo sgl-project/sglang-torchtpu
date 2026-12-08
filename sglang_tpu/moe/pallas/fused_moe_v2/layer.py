@@ -558,6 +558,8 @@ def fused_ep_moe_v2(
     shared_expert=None,
     shared_limit=None,
     shared_output_scale=None,
+    hash_topk_weights=None,
+    axis_name=None,
 ):
     """Run fused EP MoE with all-gather or push dispatch.
 
@@ -609,6 +611,10 @@ def fused_ep_moe_v2(
     )
     if push_kw is None and shared_output_scale is not None:
         raise ValueError('shared_output_scale needs dispatch="push"')
+    if push_kw is None and hash_topk_weights is not None:
+        raise ValueError('hash_topk_weights needs dispatch="push"')
+    if push_kw is None and axis_name is not None:
+        raise ValueError('axis_name (a multi-axis mesh) needs dispatch="push"')
     if push_kw is not None:
         from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import fused_ep_moe_push
 
@@ -636,6 +642,7 @@ def fused_ep_moe_v2(
             scoring_fn=scoring_fn,
             score_bias=score_bias,
             hash_topk_ids=hash_topk_ids,
+            hash_topk_weights=hash_topk_weights,
             routed_scaling_factor=routed_scaling_factor,
             token_replica_groups=token_replica_groups,
             logical_intermediate_size=logical_intermediate_size,
@@ -649,6 +656,7 @@ def fused_ep_moe_v2(
                 if shared_output_scale is None
                 else {"shared_output_scale": shared_output_scale}
             ),
+            **({} if axis_name is None else {"axis_name": axis_name}),
             **push_kw,
         )
     form = weight_form(weight_format)

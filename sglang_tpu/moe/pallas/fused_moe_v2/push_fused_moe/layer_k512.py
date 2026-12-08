@@ -60,6 +60,7 @@ from sglang_tpu.moe.pallas.fused_moe_v2.host import (
 )
 from sglang_tpu.moe.pallas.fused_moe_v2.kernel import (
     combine_step_tokens,
+    mesh_id_axis,
     rowquant_fp8,
     rowquant_fp8_with_absmax,
 )
@@ -84,6 +85,7 @@ from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.host import (
     run_tables,
 )
 from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.kernel import (
+    SMALL_RUNG_UNIT,
     build_combine_decode_chunked_kernel,
     build_combine_decode_kernel,
     build_combine_fs_kernel,
@@ -92,6 +94,7 @@ from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.kernel import (
     decode_combine_applies,
     fold_scaled_add,
     fs_combine_chunk,
+    ladder_with_small_rung,
 )
 from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.plan_kernel_k512 import (
     build_exchange_rows_tables,
@@ -101,6 +104,7 @@ from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.plan_kernel_k512 import (
     build_pair_tables,
     build_push_tables,
     pair_tables_apply,
+    pair_tables_v2_on,
     wide_pair_tables_apply,
 )
 from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.routing import prepare_routing
@@ -165,6 +169,26 @@ def _log_path(t_local: int, path: str, used: bool) -> None:
             key[0],
             path,
             "USED" if used else "not used",
+        )
+
+
+_SMALL_RUNG_LOGGED: set = set()
+
+
+def _log_small_rung(t_local: int, small_rung: int, max_rows: int, used: bool) -> None:
+    """Trace-time record, once per (t_local, small_rung, max_rows, used), of
+    whether a compiled bucket's push kernel runs the small decode rung
+    (SGLANG_TPU_DSV41_FUSED_EP_PUSH_SMALL_RUNG, gated to steps of at most
+    max_rows rows per rank)."""
+    key = (int(t_local), int(small_rung), int(max_rows), bool(used))
+    if key not in _SMALL_RUNG_LOGGED:
+        _SMALL_RUNG_LOGGED.add(key)
+        logger.info(
+            "[moe] site=push_small_rung used=%s t_local=%d rung=%d max_rows=%d",
+            key[3],
+            key[0],
+            key[1],
+            key[2],
         )
 
 
@@ -272,12 +296,37 @@ def decode_chunked_combine() -> bool:
     return bool(tpu_envs.SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED.get())
 
 
-def plan_flat_seg_on() -> bool:
-    """SGLANG_TPU_DSV41_PLAN_FLAT_SEG (plan_kernel_k512.flat_seg_tables), for
-    the layer cache key."""
+def _nowhere_slots_read_a_routed_row(pos, mirror_pos, topk_idx, e_total):
+    """[t, topk] arrival rows with each nowhere slot (id e_total) of a routed
+    row pointed at the row's first routed slot. Its weight is zero, and a
+    written row times zero is zero, where an unwritten one may be NaN."""
+    routed = topk_idx < e_total
+    first = jnp.argmax(routed, axis=1)[:, None]
+
+    def fill(table):
+        return jnp.where(routed, table, jnp.take_along_axis(table, first, axis=1))
+
+    return fill(pos), fill(mirror_pos)
+
+
+def w1_trim_on() -> bool:
+    """SGLANG_TPU_DSV41_FUSED_EP_W1_TRIM, for the layer cache key."""
     from sglang_tpu.envs import envs as tpu_envs
 
-    return bool(tpu_envs.SGLANG_TPU_DSV41_PLAN_FLAT_SEG.get())
+    return bool(tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_W1_TRIM.get())
+
+
+def w1_trim_columns(weight_format, inter, logical_intermediate_size) -> int:
+    """The push kernel's w1_trim: the logical intermediate size when the env is
+    on and the build streams padded FP4 gate/up columns it never reads, else 0."""
+    if not (
+        w1_trim_on()
+        and weight_format == WeightFormat.FP4
+        and logical_intermediate_size is not None
+        and int(logical_intermediate_size) < inter
+    ):
+        return 0
+    return int(logical_intermediate_size)
 
 
 def decode_chunked_min_rows() -> int:
@@ -484,12 +533,25 @@ _LAYER_SM_CACHE_LOCK = threading.Lock()
 # runs at 1024 rows (layer.K32Z_PUSH_RECIPES). Every one leaves the output bits
 # unchanged; at t_local 2048 with skewed routing they cut the expert kernel ~11%
 # (per-source receive semaphores, per-tile early return, own rows read in place).
+# Steps of at most this many rows per rank (decode buckets) take small_rung;
+# larger steps fill whole tiles, so the extra rung would only grow the program.
+SMALL_RUNG_MAX_ROWS = 64
+
 LARGE_SCHEDULE = dict(early_ship=2, defer_push=True, run_sems=8, self_direct=True)
 
 
-def large_schedule_options(t_local, min_rows):
-    """LARGE_SCHEDULE when 0 < min_rows <= t_local, else no options."""
-    return dict(LARGE_SCHEDULE) if min_rows and t_local >= min_rows else {}
+def large_schedule_options(t_local, min_rows, ep=8):
+    """LARGE_SCHEDULE when 0 < min_rows <= t_local, else no options. Its
+    per-source-group run semaphores need ep split into power-of-two groups
+    of run_sems; below that (ep = 1: a core's local partial) they are off,
+    as layer.py's recipe does."""
+    if not (min_rows and t_local >= min_rows):
+        return {}
+    opts = dict(LARGE_SCHEDULE)
+    groups = opts["run_sems"]
+    if ep % groups or (ep // groups) & (ep // groups - 1):
+        opts["run_sems"] = 0
+    return opts
 
 
 def fused_ep_moe_push(
@@ -522,8 +584,12 @@ def fused_ep_moe_push(
     logical_intermediate_size=None,
     preprocess_topology=None,
     sc_prepush=2,
+    hash_topk_weights=None,
+    axis_name=None,
     tc_exchange=False,
     height_rungs_override=0,
+    small_rung=0,
+    small_rung_max_rows=SMALL_RUNG_MAX_ROWS,
     tail_barrier=True,
     onehot_slots=False,
     hbm_staging=False,
@@ -566,6 +632,9 @@ def fused_ep_moe_push(
     - tc_exchange: remote-DMA routing exchange; exchange_row_gather also
       gathers sorted activations and requires tc_exchange.
     - height_rungs_override: tile ladder size (0 selects the default);
+      small_rung: a decode rung below the ladder (rows; 0 off), emitted only
+      for steps of at most small_rung_max_rows rows per rank;
+      small_rung_max_rows: that gate (default SMALL_RUNG_MAX_ROWS);
       tail_barrier, single_barrier and slim_prepush_barrier control barriers.
     - hbm_staging: stage result tiles in the HBM contribution slab.
     - onehot_slots, matmul_scale_repeat and bf16_sort_counts replace index
@@ -597,6 +666,13 @@ def fused_ep_moe_push(
     - shared_absmax_reuse: the in-op shared expert's x quant (unfused path)
       takes the routed rowquant's bf16 row absmax of the same rows instead of
       reducing x again; its own scale math is kept, so it is bit-exact.
+
+    Routing input: the routed top-k ids of a row must be distinct (the local
+    sort's count path assumes it). "Nowhere" (id e_total) fills only a whole
+    row (a padding row), except with hash_topk_weights: then any slot may
+    route nowhere with weight 0 (a caller masking picks per slot, e.g. layout
+    2's local partial). hash_topk_weights (with hash_topk_ids) are used as
+    the top-k weights as given: no scoring, renormalisation or routed scaling.
 
     The optional replicated FP8 shared_expert runs while pre-push is in
     flight; its output is returned separately, last. The caller owns the
@@ -693,7 +769,16 @@ def fused_ep_moe_push(
                     f"{name} layout {tuple(s.shape)} is not the "
                     f"{form.scale_layout} form the kernel takes"
                 )
-    (ax,) = mesh.axis_names
+    if axis_name is None:
+        (ax,) = mesh.axis_names
+    elif axis_name in mesh.axis_names:
+        # The other axes hold independent copies (a local op inside a program
+        # over more devices): the kernels address peers along `ax` only.
+        ax = axis_name
+    else:
+        raise ValueError(
+            f"axis_name {axis_name!r} is not a mesh axis {mesh.axis_names}"
+        )
     ep = mesh.shape[ax]
     if mesh_ep_ranks is not None:
         mesh_ep_ranks = tuple(int(r) for r in mesh_ep_ranks)
@@ -755,6 +840,20 @@ def fused_ep_moe_push(
             f"hash_topk_ids must be integer expert ids [{x.shape[0]}, {topk}]; "
             f"got {hash_topk_ids.dtype}{tuple(hash_topk_ids.shape)}"
         )
+    # Precomputed top-k weights beside the precomputed ids (a caller that routed
+    # over a larger expert set, e.g. one core's local partial of a layer whose
+    # top-k ran over all experts): used as given, no scoring, renormalisation or
+    # routed scaling here. A pair routed nowhere (id e_total) carries nothing.
+    has_hash_weights = hash_topk_weights is not None
+    if has_hash_weights and (
+        not has_hash_ids
+        or hash_topk_weights.shape != (x.shape[0], topk)
+        or not jnp.issubdtype(hash_topk_weights.dtype, jnp.floating)
+    ):
+        raise ValueError(
+            f"hash_topk_weights needs hash_topk_ids and must be float [{x.shape[0]}, {topk}]; "
+            f"got {hash_topk_weights.dtype}{tuple(hash_topk_weights.shape)}"
+        )
     # Visit positions [0, n_pre) go out on the SparseCore before the kernel;
     # at least one, so the kernel always starts on rows that have landed.
     n_pre = int(sc_prepush)
@@ -781,10 +880,34 @@ def fused_ep_moe_push(
             "exchange_row_gather needs the TensorCore exchange (tc_exchange)"
         )
     height_rungs_override = int(height_rungs_override)
+    small_rung = int(small_rung)
+    small_rung_max_rows = int(small_rung_max_rows)
+    if small_rung < 0 or not 0 <= height_rungs_override < SMALL_RUNG_UNIT:
+        raise ValueError(
+            f"small_rung must be >= 0 and height_rungs_override in "
+            f"[0, {SMALL_RUNG_UNIT}); got {small_rung}, {height_rungs_override}"
+        )
+    if small_rung_max_rows < 0:
+        raise ValueError(f"small_rung_max_rows must be >= 0; got {small_rung_max_rows}")
+    if small_rung and t_local <= small_rung_max_rows:
+        height_rungs_override += int(small_rung) * SMALL_RUNG_UNIT
+    if small_rung:
+        # Engaged only when the rung changes the kernel's ladder (a rung equal
+        # to the default first rung, or not a whole ROWBLK below it, does not).
+        rungs = height_rungs_override % SMALL_RUNG_UNIT
+        _log_small_rung(
+            t_local,
+            small_rung,
+            small_rung_max_rows,
+            ladder_with_small_rung(capacity, height_rungs_override)
+            != ladder_with_small_rung(capacity, rungs),
+        )
     tail_barrier = bool(tail_barrier)
-    hbm_staging = _resolve_hbm_staging(hbm_staging, t_local)
+    # ep 1 ships every tile from VMEM (push kernel: no HBM -> HBM self-hop).
+    hbm_staging = _resolve_hbm_staging(hbm_staging, t_local) and ep > 1
     # Every window past the last visit position issues the same program.
     dispatch_ahead = min(dispatch_ahead, g_local)
+    w1_trim = w1_trim_columns(weight_format, inter, logical_intermediate_size)
     kfn = build_push_moe_kernel(
         g_local=g_local,
         capacity=capacity,
@@ -806,8 +929,12 @@ def fused_ep_moe_push(
         hbm_staging=hbm_staging,
         dispatch_ahead=dispatch_ahead,
         single_barrier=bool(single_barrier),
-        **large_schedule_options(t_local, large_schedule_min_rows),
+        **large_schedule_options(t_local, large_schedule_min_rows, ep),
+        # Only when on, so every default build keeps its memo key and name.
+        **({"w1_trim": w1_trim} if w1_trim else {}),
     )
+    if w1_trim_on():
+        _log_path(t_local, "w1_trim", bool(w1_trim))
 
     layout = _exchange_layout(t_local, topk, e_total, form.quantized_activations)
     # compute_local's pair-kernel branch, given the exchange-table payload.
@@ -847,6 +974,7 @@ def fused_ep_moe_push(
             w2s_l = next(operands) if form.has_scales else None
         gate_l = next(operands)
         hash_l = next(operands) if has_hash_ids else None
+        hash_w_l = next(operands) if has_hash_weights else None
         score_bias_l = next(operands) if has_score_bias else None
         expert_slot_l = next(operands) if has_expert_slot else None
         expert_load_l = next(operands) if has_expert_load else None
@@ -855,7 +983,7 @@ def fused_ep_moe_push(
             w1s_l,
             w2s_l,
             gate_l,
-            hash_l,
+            (hash_l, hash_w_l),
             score_bias_l,
             expert_slot_l,
             expert_load_l,
@@ -886,7 +1014,9 @@ def fused_ep_moe_push(
         q_l = q_l.reshape(t_local, hidden // HIDDEN_LANE_BLOCK, HIDDEN_LANE_BLOCK)
         return gate_l, hash_l, q_l, row_scale_l, absmax_l
 
-    def select_local(gate_l, hash_l, score_bias_l, row_scale_l, expert_slot_l, rank_l):
+    def select_local(
+        gate_l, hash_l, score_bias_l, row_scale_l, expert_slot_l, rank_l, hash_w_l=None
+    ):
         """v2's: top-k, router weights, and this shard's routing payload."""
         me = rank_l[0, 0]
         if row_bias:
@@ -895,9 +1025,19 @@ def fused_ep_moe_push(
         select_rows = MAX_ROUTING_BLOCK
         while t_local % select_rows:
             select_rows //= 2
+        slot_nowhere = None
         if hash_l is not None:
             topk_idx = hash_l.astype(jnp.int32)
-            topk_weights = jnp.take_along_axis(scores, topk_idx, axis=-1)
+            if hash_w_l is not None:
+                # Per-slot nowhere: a logical id e_logical (= e_total unplaced).
+                # Mapped to slot 0 until restored below, and weighed 0.
+                slot_nowhere = topk_idx >= e_logical
+                topk_idx = jnp.where(slot_nowhere, 0, topk_idx)
+                topk_weights = jnp.where(
+                    slot_nowhere, 0.0, hash_w_l.astype(jnp.float32)
+                )
+            else:
+                topk_weights = jnp.take_along_axis(scores, topk_idx, axis=-1)
             if expert_slot_l is not None:
                 topk_idx = _to_slots(
                     topk_idx, expert_slot_l, me * t_local, onehot=onehot_slots
@@ -920,12 +1060,20 @@ def fused_ep_moe_push(
         topk_idx = _relabel_expert_ids_to_mesh_order(
             topk_idx, g_local=g_local, mesh_ep_ranks=mesh_ep_ranks
         )
+        if slot_nowhere is not None:
+            # A pick routed nowhere stays nowhere (the relabel and the slot map
+            # would make it a duplicate of a real expert).
+            topk_idx = jnp.where(slot_nowhere, jnp.int32(e_total), topk_idx)
         # A row carrying no real score routes nowhere (see v2).
         row_routes = _row_routes(scores, gate_l)
-        if renormalize:
+        if slot_nowhere is not None:
+            # So does one whose every pick is nowhere, whatever its gating: it
+            # has no arrival row to read.
+            row_routes = row_routes & jnp.any(~slot_nowhere, axis=-1, keepdims=True)
+        if renormalize and hash_w_l is None:
             denom = jnp.maximum(topk_weights.sum(axis=-1, keepdims=True), 1e-20)
             topk_weights = topk_weights / jnp.where(row_routes, denom, 1.0)
-        if routed_scaling_factor != 1.0:
+        if routed_scaling_factor != 1.0 and hash_w_l is None:
             topk_weights = topk_weights * jnp.float32(routed_scaling_factor)
         topk_weights = jnp.where(row_routes, topk_weights, 0.0)
         topk_idx = jnp.where(row_routes, topk_idx, jnp.int32(e_total))
@@ -1318,6 +1466,10 @@ def fused_ep_moe_push(
                 (me * t_local, 0),
                 (t_local, topk),
             )
+        if has_hash_weights:
+            pos, mirror_pos = _nowhere_slots_read_a_routed_row(
+                pos, mirror_pos, local_blocks.reshape(t_local, topk), e_total
+            )
         # A row that routed nowhere read arrival rows nobody wrote; its weight is
         # zero, but zero times an unwritten NaN is not: such rows are zeroed.
         fold = None
@@ -1362,7 +1514,7 @@ def fused_ep_moe_push(
             w1s_l,
             w2s_l,
             gate_l,
-            hash_l,
+            (hash_l, hash_w_l),
             score_bias_l,
             expert_slot_l,
             expert_load_l,
@@ -1384,9 +1536,17 @@ def fused_ep_moe_push(
         gate_l, hash_l, q_l, row_scale_l, absmax_l = quantize_local(
             x_l, rank_l, gate_l, hash_l, want_absmax=reuse_absmax
         )
+        if hash_w_l is not None:
+            hash_w_l = token_layout.split(hash_w_l, rank_l[0, 0])
         topk_weights, packed, local_blocks, block_hist, row_routes, local_ranks = (
             select_local(
-                gate_l, hash_l, score_bias_l, row_scale_l, expert_slot_l, rank_l
+                gate_l,
+                hash_l,
+                score_bias_l,
+                row_scale_l,
+                expert_slot_l,
+                rank_l,
+                hash_w_l=hash_w_l,
             )
         )
         pre_tables = None
@@ -1550,7 +1710,9 @@ def fused_ep_moe_push(
     if rank is None:
         rank = jnp.arange(ep, dtype=jnp.int32).reshape(ep, 1)
     score_bias_args = (score_bias,) if has_score_bias else ()
-    hash_args = (hash_topk_ids,) if has_hash_ids else ()
+    hash_args = ((hash_topk_ids,) if has_hash_ids else ()) + (
+        (hash_topk_weights,) if has_hash_weights else ()
+    )
     # Replicated like the score bias: indexed by global expert / slot id.
     expert_slot_args = (expert_slot,) if has_expert_slot else ()
     expert_load_args = (expert_load,) if has_expert_load else ()
@@ -1605,6 +1767,7 @@ def fused_ep_moe_push(
         has_score_bias and cast(jax.Array, score_bias).dtype,
         row_bias,
         has_hash_ids and cast(jax.Array, hash_topk_ids).dtype,
+        has_hash_weights and cast(jax.Array, hash_topk_weights).dtype,
         has_expert_slot and tuple(cast(jax.Array, expert_slot).shape),
         has_expert_load,
         float(routed_scaling_factor),
@@ -1646,8 +1809,10 @@ def fused_ep_moe_push(
         key += (("shared_output_scale", float(shared_output_scale)),)
     if shared_absmax_reuse:
         key += (("shared_absmax_reuse", True),)
-    if plan_flat_seg_on():
-        key += (("plan_flat_seg", True),)
+    if w1_trim:
+        key += (("w1_trim", True),)
+    if pair_tables_v2_on():
+        key += (("pair_tables_v2", True),)
     returns_shared = has_shared and shared_output_scale is None
     out_specs = (
         (P(ax),) + ((P(),) if has_expert_load else ()) + ((P(ax),) * returns_shared)
@@ -1658,8 +1823,15 @@ def fused_ep_moe_push(
         with _LAYER_SM_CACHE_LOCK:
             sm = _LAYER_SM_CACHE.get(key)
             if sm is None:
+                body = local_fn
+                if len(mesh.axis_names) > 1:
+
+                    def body(*a):
+                        with mesh_id_axis(ax):
+                            return local_fn(*a)
+
                 sm = jax.shard_map(
-                    local_fn,
+                    body,
                     mesh=mesh,
                     in_specs=in_specs,
                     out_specs=out_specs,
