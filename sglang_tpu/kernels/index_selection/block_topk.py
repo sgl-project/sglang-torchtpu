@@ -150,9 +150,9 @@ class Radix:
             )
 
 
-def default_blocks(k: int, lanes: int, forced: bool = True) -> int:
-    """Lane-aligned blocks whose maxima give k true keys; a forced block adds one."""
-    return pl.cdiv(k + forced, lanes) * lanes
+def default_blocks(k: int, lanes: int) -> int:
+    """Lane-aligned blocks whose maxima give k true keys; +1 covers forced/unmasked tail."""
+    return pl.cdiv(k + 1, lanes) * lanes
 
 
 def _length_words(rows: int) -> int:
@@ -244,7 +244,9 @@ def block_topk(
         or top_blocks % lanes
     ):
         raise ValueError("Unsupported block top-k shapes or dtypes")
-    blocks = default_blocks(k, lanes, forced=force_last_block)
+    # Always reserve an extra block so an unmasked partial tail (or forced last block)
+    # never leaves fewer than k valid candidates, matching is_supported().
+    blocks = default_blocks(k, lanes)
     candidates = blocks * block_size
     block_width = pl.cdiv(pl.cdiv(width, block_size), alignment) * alignment
     lengths = jnp.clip(lengths.astype(jnp.int32), 0, width)

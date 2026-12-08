@@ -32,11 +32,26 @@ class StreamingTopKConfig:
     bitonic_ids: bool = False
 
 
-# (generation, score width, topk): measured scan, bootstrap and output sorting.
-STREAMING_TOPK_CONFIG = {
-    (7, width, 512): StreamingTopKConfig(4, 8, True)
-    for width in (16384, 32768, 49408, 98816)
-}
+# Unrolled bitonic merge exceeds SparseCore's 8144-bundle IMEM limit above 32 vectors.
+_MAX_BITONIC_VECTORS = 32
+
+
+def _streaming_topk_config(
+    generation: int, width: int, k: int, lanes: int
+) -> StreamingTopKConfig:
+    """Resolve SparseCore scan/bootstrap/bitonic config for a score-width and top-k.
+
+    Args:
+        generation: TPU generation number.
+        width: Score row width in key tokens.
+        k: Top-k winners per row in elements.
+        lanes: SparseCore vector lane count.
+    """
+    vectors = k // lanes
+    if generation >= 7 and width >= 16384 and k >= lanes and k % lanes == 0:
+        bitonic = vectors <= _MAX_BITONIC_VECTORS and (vectors & (vectors - 1)) == 0
+        return StreamingTopKConfig(4, 8, bitonic)
+    return StreamingTopKConfig()
 
 
 def topk_reconstruction_threshold(k: int) -> int:
@@ -104,9 +119,7 @@ def _block_visit_order(num_blocks: int) -> tuple[int, int, int]:
 
 
 def _buffer_sizes(k, width, block_size, threshold, mapping_width, info, sc):
-    config = STREAMING_TOPK_CONFIG.get(
-        (info.generation, width, k), StreamingTopKConfig()
-    )
+    config = _streaming_topk_config(info.generation, width, k, sc.num_lanes)
     output_width = pl.cdiv(k, info.num_lanes) * info.num_lanes
     bootstrap_width = min(block_size, config.bootstrap_multiplier * k)
     chunk_size = math.gcd(block_size, bootstrap_width)
@@ -252,11 +265,11 @@ def streaming_topk(
         )
         width += padding
     info = plsc.get_sparse_core_info()
-    config = STREAMING_TOPK_CONFIG.get(
-        (pltpu.get_tpu_info().generation, valid_width, k), StreamingTopKConfig()
+    lanes = info.num_lanes
+    config = _streaming_topk_config(
+        pltpu.get_tpu_info().generation, valid_width, k, lanes
     )
     loop_unroll = config.loop_unroll
-    lanes = info.num_lanes
     if any(n % lanes for n in (k, block_size, reconstruct_threshold)):
         raise ValueError("k, block_size and reconstruct_threshold must be lane-aligned")
     has_lengths = valid_lengths is not None
