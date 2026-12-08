@@ -85,6 +85,10 @@ from sglang_tpu.hooks.kimi_k3_vision import (
     encode_with_k3_vision_runner,
     pass_through_projected_features,
 )
+from sglang_tpu.hooks.lean_batch_copy import hook_specs as lean_batch_copy_hooks
+from sglang_tpu.hooks.lean_forward_isolation import (
+    hook_specs as lean_forward_isolation_hooks,
+)
 from sglang_tpu.hooks.logprob_grid import hook_specs as logprob_grid_hooks
 from sglang_tpu.hooks.metrics_offloop import hook_specs as metrics_offloop_hooks
 from sglang_tpu.hooks.mhc import (
@@ -100,33 +104,30 @@ from sglang_tpu.hooks.moe_topk import (
     biased_grouped_topk,
     biased_topk,
     register_router_topk,
+    vision_topk,
 )
 from sglang_tpu.hooks.mtp_fusion_proj import shard_nextn_eh_proj
 from sglang_tpu.hooks.padded_logits_sampling import (
     hook_specs as padded_logits_sampling_hooks,
 )
+from sglang_tpu.hooks.pdi_by_live import hook_specs as pdi_by_live_hooks
 from sglang_tpu.hooks.pipeline_parallel import (
     check_pipeline_parallel_compat,
     skip_spec_op_precompile_without_draft,
 )
 from sglang_tpu.hooks.pp_buffered_kv_budget import reserve_pp_buffered_handoff
-from sglang_tpu.hooks.prefill_refusal_counter import (
-    hook_specs as prefill_refusal_counter_hooks,
-)
-from sglang_tpu.hooks.prefill_refusal_counter import (
-    inner_hook_specs as prefill_refusal_counter_inner_hooks,
-)
 from sglang_tpu.hooks.pysample import hook_specs as pysample_hooks
 from sglang_tpu.hooks.replay_chunk_fit import hook_specs as replay_chunk_fit_hooks
 from sglang_tpu.hooks.row_select import concat_rows as concat_merged_rows
 from sglang_tpu.hooks.row_select import select_rows as select_kept_rows
 from sglang_tpu.hooks.scheduler import initialize_dense_moe_config
-from sglang_tpu.hooks.server_prompt_ids import hook_specs as server_prompt_ids_hooks
 from sglang_tpu.hooks.skip_dead_dp_uploads import (
     hook_specs as skip_dead_dp_uploads_hooks,
 )
 from sglang_tpu.hooks.spec_tp_sync import broadcast_undeferred
 from sglang_tpu.hooks.spec_worker import select_experimental_spec_worker
+from sglang_tpu.hooks.spf_age_guard import hook_specs as spf_age_guard_hooks
+from sglang_tpu.hooks.srpt_prefill import hook_specs as srpt_prefill_hooks
 from sglang_tpu.hooks.swa_miss_metrics import hook_specs as swa_miss_metrics_hooks
 from sglang_tpu.hooks.twolevel_allreduce import all_reduce as twolevel_all_reduce
 from sglang_tpu.hooks.twolevel_allreduce import (
@@ -135,8 +136,12 @@ from sglang_tpu.hooks.twolevel_allreduce import (
 from sglang_tpu.hooks.twolevel_allreduce import (
     row_parallel_linear_forward as twolevel_row_parallel_linear_forward,
 )
+from sglang_tpu.inbatch_prefix_trim import hook_specs as inbatch_prefix_trim_hooks
 from sglang_tpu.kv_pool_host import register_unified_hicache_strategy
 from sglang_tpu.models.deepseek_v41.hooks import hook_specs as dsv41_hooks
+from sglang_tpu.models.deepseek_v41.parallel_prompt_encode import (
+    hook_specs as dsv41_parallel_prompt_encode_hooks,
+)
 from sglang_tpu.rust_tree_core import hook_specs as rust_tree_core_hooks
 from sglang_tpu.rust_tree_core import register_rust_tpu_tree_cores
 
@@ -420,6 +425,11 @@ HOOKS: list[tuple] = [
         HookType.AROUND,
     ),
     (
+        "sglang.srt.multimodal.dsv41.vl_routing.vision_topk",
+        vision_topk,
+        HookType.AROUND,
+    ),
+    (
         "sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator._tpu_mha_pool_class",
         draft_mha_pool_class,
         HookType.AROUND,
@@ -498,6 +508,10 @@ HOOKS: list[tuple] = [
 
 HOOKS.extend(dsv4_hooks())
 
+# Cheaper ScheduleBatch.copy snapshot (opt-in SGLANG_TPU_LEAN_BATCH_COPY). Registered
+# before every other ScheduleBatch.copy hook (host_padding, dsv41 decoder fields: AFTER),
+# so it wraps the bare upstream copy and their callbacks still run on its result.
+HOOKS.extend(lean_batch_copy_hooks())
 HOOKS.extend(host_padding_hooks())
 
 HOOKS.extend(hicache_swa_metrics_hooks())
@@ -513,17 +527,23 @@ HOOKS.extend(padded_logits_sampling_hooks())
 HOOKS.extend(logprob_grid_hooks())
 
 HOOKS.extend(replay_chunk_fit_hooks())
+HOOKS.extend(inbatch_prefix_trim_hooks())
 # DP routing by pending uncached prompt tokens (pass-through unless
 # SGLANG_TPU_DP_PROMPT_BACKLOG_MARGIN > 0).
 HOOKS.extend(dp_prompt_backlog_hooks())
-HOOKS.extend(server_prompt_ids_hooks())
+# DSV4.1 chat prompts: parallel prompt encode (only with
+# SGLANG_TPU_DSV41_PARALLEL_PROMPT_ENCODE).
+HOOKS.extend(dsv41_parallel_prompt_encode_hooks())
 # Prefill attention-work cap while any DP rank decodes, and shortest-prefill-first
 # (pass-through unless SGLANG_DP_ATTN_WORK_CAP > 0 / SGLANG_PREFILL_SPF=1).
-# Before attn_work_cap: core's SPF hold-back limit, before the cap clips it.
-HOOKS.extend(prefill_refusal_counter_inner_hooks())
 HOOKS.extend(attn_work_cap_hooks())
-# After attn_work_cap: the refusal counter wraps it, so it sees the cap's refusals.
-HOOKS.extend(prefill_refusal_counter_hooks())
+# Shortest-remaining-first prefill (pass-through unless SGLANG_TPU_SRPT_PREFILL):
+# outer to attn_work_cap on the SPF chunk limit, so it replaces the hold-back
+# hooks above.
+HOOKS.extend(srpt_prefill_hooks())
+# SPF age promotion (pass-through unless SGLANG_TPU_SPF_AGE_GUARD_S > 0 and SRPT off).
+HOOKS.extend(spf_age_guard_hooks())
+HOOKS.extend(pdi_by_live_hooks())
 # Shared-memory DP MLP-sync exchange (pass-through unless SGLANG_TPU_DP_SYNC_SHM).
 HOOKS.extend(dp_sync_shm_hooks())
 # Scheduler ingress: control-broadcast handshake via shm + one-poll idle drain check
@@ -551,6 +571,8 @@ HOOKS.extend(mlp_sync_pyints_hooks())
 # DSV4.1 Rust TreeCore on the host (pass-through unless
 # SGLANG_TPU_DSV41_RUST_TREE_CORE).
 HOOKS.extend(rust_tree_core_hooks())
+# Cheaper Scheduler._forward_isolation (opt-in SGLANG_TPU_LEAN_FORWARD_ISOLATION).
+HOOKS.extend(lean_forward_isolation_hooks())
 # Run_batch stack sampler (opt-in diagnostic, SGLANG_TPU_DSV41_PYSAMPLE_HZ).
 HOOKS.extend(pysample_hooks())
 

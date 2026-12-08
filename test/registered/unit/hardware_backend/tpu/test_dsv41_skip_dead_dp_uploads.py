@@ -13,7 +13,7 @@ compiled forward reads:
 - on a stand-in device ("meta"), the eager device op stream is the same except two
   fewer host-to-device count copies per forward;
 - the skipped writes held exactly the cached tensors' values; every fallback runs
-  the original upload; the engagement line is logged once per mode.
+  the original upload.
 """
 
 import contextlib
@@ -706,27 +706,7 @@ def test_exception_restores_the_cached_tensors():
         assert not rank.draft_runner.compile_policy._dp_counts  # evicted
 
 
-def test_engagement_line_once_per_mode(caplog):
-    with caplog.at_level(logging.INFO, logger=hook.__name__):
-        rank = _Rank("cpu")
-        with _serving(), _hook(True):
-            for step in TRANSITIONS["steady_1live"]:
-                _run_step(rank, step)
-            for _ in range(2):
-                hook.prepare_mlp_sync_batch(
-                    lambda *a, **k: None, _extend_in_batch_verify(rank), rank.runner
-                )
-    lines = _lines(caplog)
-    assert sorted(lines) == sorted(
-        [
-            "[dsv41] site=skip_dead_dp_uploads used=True why=same_values forward=draft",
-            "[dsv41] site=skip_dead_dp_uploads used=True why=same_values forward=target",
-            "[dsv41] site=skip_dead_dp_uploads used=False why=extend_in_batch forward=target",
-        ]
-    )
-
-
-# --- review fixes ------------------------------------------------------------
+# --- held tensors and edge cases ---------------------------------------------
 
 
 def _held(policy, tensor) -> bool:

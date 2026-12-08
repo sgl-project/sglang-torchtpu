@@ -6,6 +6,7 @@ register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
 import json
 import os
+import sys
 import tempfile
 import time
 import unittest
@@ -462,6 +463,157 @@ class TestPySample(unittest.TestCase):
         cycles = [c for r in recs for c in r["cycles"]]
         self.assertEqual([c[3] for c in cycles], [1] * 5)
         ps._CFG["loop"] = 0
+
+    def test_prepare_only_registers_only_prepare_for_extend(self):
+        from sglang_tpu.hooks import pysample as ps
+
+        saved = dict(ps._CFG)
+        self.addCleanup(ps._CFG.update, saved)
+        with patch.dict(
+            os.environ,
+            {
+                "SGLANG_TPU_DSV41_PYSAMPLE_HZ": "100",
+                "SGLANG_TPU_DSV41_PYSAMPLE_LOOP": "1",
+                "SGLANG_TPU_DSV41_PYSAMPLE_PREPARE_ONLY": "1",
+            },
+        ):
+            names = [s[0] for s in ps.hook_specs()]
+        self.assertEqual(
+            names,
+            ["sglang.srt.managers.schedule_batch.ScheduleBatch.prepare_for_extend"],
+        )
+        self.assertEqual(ps._CFG["loop"], 0)  # prepare-only wins over LOOP
+        with patch.dict(
+            os.environ,
+            {
+                "SGLANG_TPU_DSV41_PYSAMPLE_HZ": "0",
+                "SGLANG_TPU_DSV41_PYSAMPLE_PREPARE_ONLY": "1",
+            },
+        ):
+            self.assertEqual(ps.hook_specs(), [])  # needs HZ > 0
+        from sglang.srt.managers.schedule_batch import ScheduleBatch
+
+        self.assertTrue(callable(ScheduleBatch.prepare_for_extend))  # target exists
+
+    def _prepare_mode(self, ps, out):
+        _reset(ps, hz=500, out=out)
+        ps._CFG["prepare_only"] = 1
+
+        def done():
+            ps._CFG["prepare_only"] = 0
+            ps._GEN[0] += 1  # retire this test's sampler / drain threads
+
+        self.addCleanup(done)
+
+    def _records(self, out):
+        with open(os.path.join(out, f"pysample-{os.getpid()}.jsonl")) as fh:
+            return [json.loads(l) for l in fh]
+
+    def test_prepare_only_tags_and_samples_only_inside_short_calls(self):
+        """Short all-Python prepares get samples and work outside prepare gets none;
+        the GIL switch interval is lowered only while inside a sampled prepare."""
+        from sglang_tpu.hooks import pysample as ps
+
+        out = tempfile.mkdtemp()
+        self._prepare_mode(ps, out)
+        before = sys.getswitchinterval()
+        for n in (1, 3, 12) * 50:
+            result = ps.sampled_prepare_for_extend(
+                lambda b: busy_python_work(2) and "prepared", _batch(n, extend=True)
+            )
+            self.assertEqual(result, "prepared")
+            busy_python_work(2)  # outside prepare
+        self.assertEqual(sys.getswitchinterval(), before)  # restored
+        seen = []
+        ps.sampled_prepare_for_extend(
+            lambda b: seen.append(sys.getswitchinterval()), _batch(1)
+        )
+        self.assertEqual(len(seen), 1)  # lowered only inside prepare (stored in us)
+        self.assertAlmostEqual(seen[0], ps._PREPARE_SWITCH_S, places=9)
+        broken = SimpleNamespace(reqs=None)
+        ps.sampled_prepare_for_extend(lambda b: None, broken)
+        time.sleep(0.8)
+        recs = self._records(out)
+        cycles = [c for r in recs for c in r["cycles"]]
+        self.assertEqual(sorted({c[3] for c in cycles}), [121, 123, 128, 129])
+        samples = [s for r in recs for s in r["samples"]]
+        inside = sum(s[2] for s in samples if s[0] in (121, 123, 128))
+        self.assertGreater(inside, 20)  # 150 x 2 ms calls at 500 Hz
+        self.assertTrue(all(120 <= s[0] <= 129 for s in samples))  # nothing outside
+        self.assertTrue(all("loop_cycles" not in r for r in recs))
+
+    def test_prepare_only_failures_pass_through(self):
+        from sglang_tpu.hooks import pysample as ps
+
+        out = tempfile.mkdtemp()
+        self._prepare_mode(ps, out)
+
+        def boom(b):
+            raise ValueError("prepare failed")
+
+        with self.assertRaisesRegex(ValueError, "prepare failed"):
+            ps.sampled_prepare_for_extend(boom, _batch(2, extend=True))
+        self.assertEqual(ps._IN_RB[0], 0)
+        calls = []
+        with patch.object(ps.time, "thread_time_ns", side_effect=OSError("clock")):
+            ps.sampled_prepare_for_extend(lambda b: calls.append(b), _batch(1))
+        self.assertEqual(len(calls), 1)  # a failing entry clock still runs it once
+
+    def test_switch_interval_only_lowered_and_concurrent_writer_kept(self):
+        from sglang_tpu.hooks import pysample as ps
+
+        out = tempfile.mkdtemp()
+        self._prepare_mode(ps, out)
+        before = sys.getswitchinterval()
+        self.addCleanup(sys.setswitchinterval, before)
+        sys.setswitchinterval(0.0001)  # already below the prepare value: untouched
+        seen = []
+        ps.sampled_prepare_for_extend(
+            lambda b: seen.append(sys.getswitchinterval()), _batch(1)
+        )
+        self.assertAlmostEqual(seen[0], 0.0001, places=9)
+        self.assertAlmostEqual(sys.getswitchinterval(), 0.0001, places=9)
+        sys.setswitchinterval(0.005)
+        ps.sampled_prepare_for_extend(lambda b: sys.setswitchinterval(0.009), _batch(1))
+        self.assertAlmostEqual(sys.getswitchinterval(), 0.009, places=9)  # kept
+        sys.setswitchinterval(0.005)
+
+        def nested(b):
+            ps.sampled_prepare_for_extend(lambda bb: None, b)
+            seen.append(sys.getswitchinterval())
+
+        ps.sampled_prepare_for_extend(nested, _batch(1))
+        self.assertAlmostEqual(
+            seen[-1], ps._PREPARE_SWITCH_S, places=9
+        )  # inner left it
+        self.assertAlmostEqual(sys.getswitchinterval(), 0.005, places=9)
+
+    def test_after_fork_handler_resets_the_init_lock(self):
+        from sglang_tpu.hooks import pysample as ps
+
+        held = ps._START_LOCK
+        held.acquire()  # as if another thread forked during _start
+        try:
+            ps._after_fork_in_child()
+            self.assertIsNot(ps._START_LOCK, held)
+            self.assertTrue(ps._START_LOCK.acquire(blocking=False))
+            ps._START_LOCK.release()
+            self.assertIsNone(ps._TID[0])
+        finally:
+            held.release()
+
+    def test_fork_reset_drops_parent_records(self):
+        from sglang_tpu.hooks import pysample as ps
+
+        out = tempfile.mkdtemp()
+        self._prepare_mode(ps, out)
+        ps.sampled_prepare_for_extend(lambda b: None, _batch(1))
+        ps._CYCLES.append((0, 1, 0, 121, 0, 1))  # a parent record still pending
+        ps._IN_RB[0] = 121
+        ps._PID[0] = -1  # as seen from a forked child
+        ps.sampled_prepare_for_extend(lambda b: None, _batch(1))
+        self.assertEqual(ps._IN_RB[0], 0)
+        self.assertTrue(all(c[0] != 0 for c in ps._CYCLES))
 
     def test_samples_attribute_busy_vs_blocked_and_flush(self):
         from sglang_tpu.hooks import pysample as ps

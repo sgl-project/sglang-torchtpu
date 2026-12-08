@@ -85,7 +85,10 @@ def make_router(controller: Any) -> Optional[PromptBacklogRouter]:
         margin=margin,
         override_routed=envs.SGLANG_TPU_DP_PROMPT_BACKLOG_ROUTED.get(),
         continuation_margin=envs.SGLANG_TPU_DP_PROMPT_BACKLOG_CONTINUATION_MARGIN.get(),
-        capacity_blocks=max(1 << 10, 4 * pool // 1024),
+        capacity_blocks=max(
+            1 << 10,
+            int(envs.SGLANG_TPU_DP_PROMPT_BACKLOG_INDEX_POOL_MULT.get() * pool) // 1024,
+        ),
         log_interval=get_observability().decode_log_interval,
     )
     logger.info(
@@ -203,7 +206,7 @@ def sock_send(original, sock, obj, *args, **kwargs):
     ctl = ctx.controller
     stock = next((i for i, w in enumerate(ctl.workers) if w is sock), None)
     router = ctl._tpu_backlog_router
-    if stock is None or router is None:
+    if stock is None:
         return original(sock, obj, *args, **kwargs)
     input_ids, n = _prompt_tokens(obj)
     routed = getattr(obj, "routed_dp_rank", None) is not None

@@ -235,9 +235,7 @@ class _Arm:
         return out
 
     def calc(self, processed):
-        order = self.policy.calc_priority(
-            list(self.queue), processed_tokens=processed, allow_match_memo=True
-        )
+        order = self.policy.calc_priority(list(self.queue), processed_tokens=processed)
         snap = [
             (
                 r.rid,
@@ -401,9 +399,6 @@ class TestHeldMatchDifferential(CustomTestCase):
         with (
             _scoped(),
             envs.SGLANG_OPT_PREFIX_MATCH_NO_COPY.override(True),
-            envs.SGLANG_OPT_RADIX_MATCH_MEMO.override(True),
-            envs.SGLANG_OPT_TREE_MATCH_REUSE.override(True),
-            tpu_envs.SGLANG_TPU_CALC_PRIORITY_HELD_MATCH_VERIFY.override(True),
         ):
             for seed in range(int(os.environ.get("HELD_MATCH_SEEDS", "12"))):
                 counts, reorders = run_differential(self, seed)
@@ -414,7 +409,6 @@ class TestHeldMatchDifferential(CustomTestCase):
         self.assertGreater(totals.get("reused", 0), 500, totals)
         self.assertGreater(totals.get("rewalked", 0), 100, totals)
         self.assertGreater(totals.get("dropped_insert", 0), 10, totals)
-        self.assertEqual(totals.get("verified"), totals.get("reused"), totals)
 
     def test_page16_tight_pool(self):
         with _scoped(), envs.SGLANG_OPT_PREFIX_MATCH_NO_COPY.override(True):
@@ -634,17 +628,6 @@ class TestHeldMatchInvalidation(CustomTestCase):
         self.on.calc(0)
         self.assertNotIn("reused", self.counts())
         self.assertIn("backfill_missing_hash_values", self.on.state.drop_reasons)
-
-    def test_verify_mode_catches_an_in_place_token_edit(self):
-        # Outside the contract (token arrays are never edited in place); the
-        # debug check must catch it.
-        self.both(lambda a: a.insert_tokens(self.base))
-        self.enqueue("r", self.base + [99] * 6)
-        self.on.state.verify = True
-        self.on.calc(0)
-        self.on.queue[0].origin_input_ids[self.page] = 999
-        with self.assertRaisesRegex(AssertionError, "stale"):
-            self.on.calc(0)
 
     def test_short_keys_pass_through(self):
         self.enqueue("r", [1, 2])  # shorter than a page: no walk, no touch

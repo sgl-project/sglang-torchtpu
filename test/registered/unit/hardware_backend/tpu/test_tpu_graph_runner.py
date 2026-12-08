@@ -139,6 +139,17 @@ class TestTpuGraphRunner(CustomTestCase):
         register_patcher = patch("sglang_tpu.patches._register_tpu_compile_backend")
         self.mock_register = register_patcher.start()
         self.addCleanup(register_patcher.stop)
+        # The core-boundary table annotates whichever core model modules are in
+        # sys.modules, so the result would depend on what earlier tests imported
+        # (importing sglang_tpu.hooks loads glm5_next, whose policy needs torch_tpu).
+        # test_tpu_core_compile_annotations covers it.
+        enter_scope(
+            self,
+            patch(
+                "sglang_tpu.graph_runner.tpu_graph_runner."
+                "annotate_core_compile_boundaries"
+            ),
+        )
         self.mock_cache_key = enter_scope(
             self,
             patch(

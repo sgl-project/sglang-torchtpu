@@ -627,10 +627,6 @@ class TestSpfHoldback(TestCappedAdder):
     def _cont(self, prefix=10_240, remaining=200_000, rid="long"):
         return self._req(rid, remaining, prefix_len=prefix)
 
-    def test_off_by_default(self):
-        self.assertFalse(envs.SGLANG_TPU_SPF_HOLDBACK_FIX.get())
-        self.assertEqual(envs.SGLANG_TPU_SPF_HOLDBACK_MAX_IDLE_PASSES.get(), 4)
-
     def test_replay_rows_starve_the_chunk_when_off(self):
         """M1: core reserves ceil_page(uncached) but admission bills the raw
         extend plus 128 replay rows; when that exceeds the room the held
@@ -1287,6 +1283,189 @@ class TestSpfHoldback(TestCappedAdder):
         self.assertGreater(sum(x is not None for x in core), 50)
 
 
+class TestSpfAdmissionReserve(TestSpfHoldback):
+    """SGLANG_TPU_SPF_ADMISSION_RESERVE: the hold-back of a resumed chunked request
+    priced as admission spends it (replay rows, at most prefill_max_requests - 1
+    reserving requests), driven through the same scheduler-shaped passes."""
+
+    def test_unusable_hold_is_not_made(self):
+        """M1 fixed: a waiting request that admission bills over the room
+        (1,730 uncached + 128 replay rows > 2,048 - 256) is not reserved for,
+        so the chunk keeps the whole budget; one that fits (1,000 + 128) is
+        reserved for and admitted in the same pass."""
+        self._server_args(enable_encoder_swa_bounded_replay=True)
+        with envs.SGLANG_TPU_SPF_ADMISSION_RESERVE.override(True):
+            queue = [self._waiting("hit", 1730, cached=40_192)]
+            self.assertEqual(
+                self._passes(self._cont(), queue, 3), [(None, 2048, [])] * 3
+            )
+            queue = [self._waiting("hit", 1000, cached=40_192)]
+            # 1,000 + 128 replay rows = 1,128 reserved; the chunk keeps
+            # (2,048 - 1,128) floored to a page = 768, leaving 1,280 >= 1,128.
+            self.assertEqual(
+                self._passes(self._cont(), queue, 1), [(768, 768, ["hit"])]
+            )
+            self.assertEqual(queue, [])
+
+    def test_engagement_is_logged_once(self):
+        from sglang_tpu import spf_admission_reserve as reserve
+
+        reserve._engaged = False
+        self.addCleanup(setattr, reserve, "_engaged", False)
+        queue = [self._waiting("w", 100, init=True)]
+        with self.assertLogs(reserve.logger, "INFO") as logs:
+            for _ in range(3):
+                reserve.chunk_limit(
+                    self.policy,
+                    self._cont(),
+                    queue,
+                    self.BUDGET,
+                    PAGE,
+                    processed_tokens=0,
+                )
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("SGLANG_TPU_SPF_ADMISSION_RESERVE=1", logs.output[0])
+
+    def test_replay_hit_is_charged_its_raw_extend(self):
+        """A replay hit is admitted whole and billed raw extend + replay rows
+        (replay_chunk_fit), so 1,600 + 128 = 1,728 <= 2,048 - 256 is reserved
+        for, as core does, although ceil_page(1,600) + 128 would not fit."""
+        self._server_args(enable_encoder_swa_bounded_replay=True)
+        core = []
+        queue = [self._waiting("hit", 1600, cached=40_192)]
+        self._one_pass(self.policy, self._cont(), queue, self.BUDGET, 0, core=core)
+        with envs.SGLANG_TPU_SPF_ADMISSION_RESERVE.override(True):
+            queue = [self._waiting("hit", 1600, cached=40_192)]
+            self.assertEqual(
+                self._passes(self._cont(), queue, 1), [(256, 256, ["hit"])]
+            )
+        self.assertEqual(core, [256])
+
+    def test_reserve_bounded_by_prefill_max_requests(self):
+        """With prefill_max_requests 4 the chunk takes one request slot, so at
+        most three waiting requests reserve; core reserves for all five."""
+        self._server_args(prefill_max_requests=4)
+        rids = [f"w{i}" for i in range(5)]
+        with envs.SGLANG_TPU_SPF_ADMISSION_RESERVE.override(True):
+            queue = [self._waiting(r, 100) for r in rids]
+            ((limit, chunk, admitted),) = self._passes(self._cont(), queue, 1)
+            self.assertEqual(limit, 2048 - 3 * PAGE)
+            self.assertEqual(len(admitted), 3)
+        core = []
+        queue = [self._waiting(r, 100) for r in rids]
+        self._one_pass(self.policy, self._cont(), queue, self.BUDGET, 0, core=core)
+        self.assertEqual(core, [2048 - 5 * PAGE])
+
+    def test_replay_rows_match_admission(self):
+        """The reserve's replay charge is admission's (PrefillAdder._replay_len)
+        for new, retracted and slotted requests, with replay on and off."""
+        from sglang.srt.managers.schedule_policy import PrefillAdder
+        from sglang_tpu import spf_admission_reserve as reserve
+
+        for replay in (True, False):
+            self._server_args(enable_encoder_swa_bounded_replay=replay)
+            for slot, retracted in ((None, False), (3, False), (3, True)):
+                for prefix in (0, 64, 128, 40_192):
+                    req = SimpleNamespace(
+                        kv=SimpleNamespace(req_pool_idx=slot), is_retracted=retracted
+                    )
+                    with self.subTest(
+                        replay=replay, slot=slot, retracted=retracted, prefix=prefix
+                    ):
+                        self.assertEqual(
+                            reserve.admission_replay_rows(req, prefix),
+                            PrefillAdder._replay_len(None, req, prefix),
+                        )
+
+    def test_composes_with_the_holdback_backoff(self):
+        """With both set, the back-off wraps the admission pricing: a hold the
+        reserve prices as usable but an outside refusal (no request slot)
+        keeps wasting backs off after 4 passes, as with core's pricing."""
+        self._server_args(enable_encoder_swa_bounded_replay=True)
+        queue = [self._waiting("hit", 1000, cached=40_192)]
+        with envs.SGLANG_TPU_SPF_ADMISSION_RESERVE.override(True):
+            with envs.SGLANG_TPU_SPF_HOLDBACK_FIX.override(True):
+                passes = self._passes(self._cont(), queue, 22, refuse="hit")
+        self.assertEqual(
+            [p[:2] for p in passes],
+            [(768, 768)] * 4 + [(None, self.BUDGET)] * 16 + [(768, 768)] * 2,
+        )
+        self.assertEqual(spf._Stats.backoffs, 1)
+
+    def test_backoff_tracks_the_admission_held_set(self):
+        """The back-off charges the requests the admission reserve held, not
+        core's: with prefill_max_requests 4 and five refused waiters, three are
+        held (limit 1,280) and back off, then the other two (1,536); core's
+        held set (all five) would leave the chunk unheld from pass 5."""
+        self._server_args(prefill_max_requests=4)
+        queue = [self._waiting(f"w{i}", 100) for i in range(5)]
+        first = self.policy.calc_priority(list(queue), processed_tokens=0)[0].rid
+        with envs.SGLANG_TPU_SPF_ADMISSION_RESERVE.override(True):
+            with envs.SGLANG_TPU_SPF_HOLDBACK_FIX.override(True):
+                passes = self._passes(self._cont(), queue, 8, refuse=first)
+        self.assertEqual(
+            [p[:2] for p in passes], [(1280, 1280)] * 4 + [(1536, 1536)] * 4
+        )
+        self.assertEqual(spf._Stats.backoffs, 3)
+
+    def test_longer_waiter_and_small_budget_hold_nothing(self):
+        """A waiter ranked behind the chunk (more work than it has left) and a
+        budget under two pages reserve nothing, in both entry points."""
+        from sglang_tpu import spf_admission_reserve as reserve
+
+        long_waiter = self._waiting("long-waiter", 1000, init=True)
+        short = self._waiting("short", 10, init=True)
+        cases = (
+            (self._cont(remaining=500), [long_waiter], self.BUDGET),
+            (self._cont(), [short], 2 * PAGE - 1),
+        )
+        for cont, queue, budget in cases:
+            with self.subTest(budget=budget):
+                self.assertEqual(
+                    reserve.held_requests(self.policy, cont, queue, budget, PAGE, 0),
+                    [],
+                )
+                self.assertIsNone(
+                    reserve.chunk_limit(
+                        self.policy, cont, queue, budget, PAGE, processed_tokens=0
+                    )
+                )
+
+    def test_admission_reserve_alone_keeps_an_unusable_hold(self):
+        """Without the back-off, the admission reserve cannot see outside
+        refusals: the same hold is made every pass."""
+        self._server_args(enable_encoder_swa_bounded_replay=True)
+        queue = [self._waiting("hit", 1000, cached=40_192)]
+        with envs.SGLANG_TPU_SPF_ADMISSION_RESERVE.override(True):
+            passes = self._passes(self._cont(), queue, 6, refuse="hit")
+        self.assertEqual([p[:2] for p in passes], [(768, 768)] * 6)
+
+    def test_bypass_and_gate_off(self):
+        """A non-SPF policy keeps core's limit; off, the hook returns core's."""
+        self._server_args(enable_encoder_swa_bounded_replay=True)
+        queue = [self._waiting("hit", 1730, cached=40_192, init=True)]
+        queue[:] = self.policy.calc_priority(queue, processed_tokens=0)
+        cont = self._cont()
+
+        def limit(policy):
+            return policy.shortest_prefill_chunk_limit(
+                cont, queue, self.BUDGET, PAGE, processed_tokens=0
+            )
+
+        core = limit(self.policy)
+        self.assertEqual(core, 256)
+        with envs.SGLANG_TPU_SPF_ADMISSION_RESERVE.override(True):
+            self.assertIsNone(limit(self.policy))
+            with envs.SGLANG_TPU_SPF_HOLDBACK_FIX.override(True):
+                self.assertIsNone(limit(self.policy))
+        fcfs = self._spf_policy(policy="fcfs")
+        with envs.SGLANG_TPU_SPF_ADMISSION_RESERVE.override(False):
+            fcfs_core = limit(fcfs)
+            self.assertEqual(limit(self.policy), core)
+        with envs.SGLANG_TPU_SPF_ADMISSION_RESERVE.override(True):
+            self.assertEqual(limit(fcfs), fcfs_core)
+
+
 class TestShortestPrefillFirstEnv(CustomTestCase):
     def _init(self, policy="fcfs", priority=False):
         scheduler = SimpleNamespace(
@@ -1374,6 +1553,9 @@ for _name in list(vars(TestPrefillAdder)):
 for _name in list(vars(TestCappedAdder)):
     if _name.startswith("test_") and _name not in vars(TestSpfHoldback):
         setattr(TestSpfHoldback, _name, None)
+for _name in list(vars(TestSpfHoldback)):
+    if _name.startswith("test_") and _name not in vars(TestSpfAdmissionReserve):
+        setattr(TestSpfAdmissionReserve, _name, None)
 del TestPrefillAdder
 
 

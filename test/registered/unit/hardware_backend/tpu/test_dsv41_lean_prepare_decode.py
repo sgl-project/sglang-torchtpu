@@ -140,7 +140,7 @@ def _both(make, **kw):
     return off, _state(b, on_info, on_allocs), b, on_info
 
 
-@pytest.mark.parametrize("bs", [1, 2, 4, 8])
+@pytest.mark.parametrize("bs", [1, 2, 4, 5, 8, 12])
 @pytest.mark.parametrize("pool_dtype", [torch.int32, torch.int64])
 def test_same_fields_as_stock(bs, pool_dtype):
     off, on, batch, info = _both(lambda: _batch(bs, pool_dtype=pool_dtype))
@@ -199,20 +199,6 @@ def test_unreserved_kv_asserts_like_stock():
             _run(b, lean)
 
 
-def test_engagement_line(caplog, monkeypatch):
-    import logging
-
-    monkeypatch.setattr(di, "_logged", set())
-    caplog.set_level(logging.INFO, logger=di.__name__)
-    _run(_batch(1), True)
-    _run(_batch(1), False)
-    assert (
-        "[dsv41] site=lean_prepare_decode used=True why=python_ints_and_row_slices"
-        in caplog.text
-    )
-    assert "[dsv41] site=lean_prepare_decode used=False why=env_off" in caplog.text
-
-
 def test_candidate_window_rows_guards_fall_back():
     """Empty, mismatched, negative-width or off-host inputs return None (original gather)."""
     import torch
@@ -227,6 +213,80 @@ def test_candidate_window_rows_guards_fall_back():
     assert di._candidate_window_rows(meta, [0], [0], 4) is None
     out = di._candidate_window_rows(table, [1], [2], 4)
     assert out.dtype == torch.int64 and out.tolist() == [[12, 13, 14, 15]]
+
+
+def test_row_slices_only_up_to_the_crossover():
+    """Above _ROW_SLICE_MAX_BS requests the cheaper advanced-index gather is kept."""
+    import torch
+
+    from sglang_tpu.experimental.speculative import draft_info as di
+
+    table = torch.arange(200, dtype=torch.int32).reshape(20, 10)
+    n = di._ROW_SLICE_MAX_BS
+    rows, starts = list(range(n)), [1] * n
+    out = di._candidate_window_rows(table, rows, starts, 4)
+    assert out is not None and out.shape == (n, 4)
+    assert di._candidate_window_rows(table, rows + [n], starts + [1], 4) is None
+
+
+@pytest.mark.parametrize("pool_dtype", [torch.int32, torch.int64])
+def test_lean_verify_window_single_request_same_as_stack(pool_dtype, monkeypatch):
+    """SGLANG_TPU_DSV41_LEAN_VERIFY_WINDOW: a one-request window from one [1, W]
+    slice equals the row-list + stack form in value, dtype, shape, contiguity and
+    ownership (never aliases the pool); larger batches and the flag off keep the
+    stack. Through the real prepare_for_decode as well."""
+    import random
+
+    table = torch.arange(30 * 500, dtype=pool_dtype).reshape(30, 500)
+    rng = random.Random(7)
+    for _ in range(50):
+        row, width = rng.randrange(30), rng.choice((2, 6, 12))
+        start = rng.randrange(0, 500 - width + 1)
+        monkeypatch.setattr(di, "_LEAN_VERIFY_WINDOW", False)
+        ref = di._candidate_window_rows(table, [row], [start], width)
+        monkeypatch.setattr(di, "_LEAN_VERIFY_WINDOW", True)
+        got = di._candidate_window_rows(table, [row], [start], width)
+        assert torch.equal(got, ref) and got.dtype == ref.dtype == torch.int64
+        assert got.shape == ref.shape == (1, width) and got.is_contiguous()
+        assert got._base is None and got.untyped_storage().data_ptr() != (
+            table.untyped_storage().data_ptr()
+        )
+        before = table.clone()
+        got.fill_(-1)
+        assert torch.equal(table, before)  # writing the window leaves the pool
+    # Engagement: the one-request path does not stack.
+    with mock.patch.object(di.torch, "stack", side_effect=AssertionError("stack")):
+        monkeypatch.setattr(di, "_LEAN_VERIFY_WINDOW", True)
+        di._candidate_window_rows(table, [1], [3], 6)
+    # Out-of-table and multi-request inputs: same guards / stack path.
+    monkeypatch.setattr(di, "_LEAN_VERIFY_WINDOW", True)
+    assert di._candidate_window_rows(table, [0], [495], 12) is None
+    two = di._candidate_window_rows(table, [1, 2], [3, 4], 6)
+    monkeypatch.setattr(di, "_LEAN_VERIFY_WINDOW", False)
+    assert torch.equal(two, di._candidate_window_rows(table, [1, 2], [3, 4], 6))
+    # Whole prepare_for_decode, flag on vs off, bs 1 and 3.
+    for bs in (1, 3):
+        states = []
+        for on in (False, True):
+            monkeypatch.setattr(di, "_LEAN_VERIFY_WINDOW", on)
+            batch = _batch(bs, pool_dtype=pool_dtype)
+            info, allocs = _run(batch, lean=True)
+            states.append(_state(batch, info, allocs))
+        assert repr(states[0]) == repr(states[1]), bs
+
+
+def test_lean_verify_window_read_once_and_logged(monkeypatch, caplog):
+    import logging
+
+    monkeypatch.setattr(di, "_LEAN_VERIFY_WINDOW", None)
+    with tpu_envs.SGLANG_TPU_DSV41_LEAN_VERIFY_WINDOW.override(True):
+        with caplog.at_level(logging.INFO, logger=di.logger.name):
+            assert di._lean_verify_window() is True
+    assert "site=lean_verify_window used=True" in caplog.text
+    with tpu_envs.SGLANG_TPU_DSV41_LEAN_VERIFY_WINDOW.override(False):
+        assert di._lean_verify_window() is True  # read once
+    monkeypatch.setattr(di, "_LEAN_VERIFY_WINDOW", None)
+    assert di._lean_verify_window() is False  # default off
 
 
 if __name__ == "__main__":

@@ -20,7 +20,10 @@ How: pass-through unless SGLANG_DP_ATTN_WORK_CAP > 0 (cap) or
     SGLANG_TPU_SPF_HOLDBACK_FIX=1 core's shortest-prefill-first hold-back
     inside that limit backs off from a request it kept reserving for without
     admitting it (sglang_tpu/spf_holdback.py; other policies and priority
-    scheduling keep core's hold-back).
+    scheduling keep core's hold-back). SGLANG_TPU_SPF_ADMISSION_RESERVE=1
+    prices that hold-back as admission spends it (replay rows, at most
+    prefill_max_requests - 1 reservers; sglang_tpu/spf_admission_reserve.py);
+    with both set, the back-off wraps the admission pricing.
   * AROUND PrefillAdder.add_one_req lowers chunk_tokens_cap to the cap (core
     ends the pass after a capped request is cut), or refuses a request that
     gets no cut unit (page and truncation alignment) of room after the pass's
@@ -48,7 +51,7 @@ import math
 from contextlib import contextmanager
 
 from sglang.srt.plugins.hook_registry import HookType
-from sglang_tpu import spf_holdback
+from sglang_tpu import spf_admission_reserve, spf_holdback
 from sglang_tpu.attn_work_cap import (
     batch_shows_decode,
     capped_chunk_tokens,
@@ -129,17 +132,31 @@ def cap_prefill_pass(original, scheduler, *args, **kwargs):
 def cap_resumed_chunk(
     original, policy, chunked_req, waiting_queue, budget, page_size, **kwargs
 ):
-    if spf_holdback.enabled() and not spf_holdback.bypassed(policy):
-        limit = spf_holdback.chunk_limit(
-            original,
-            policy,
-            chunked_req,
-            waiting_queue,
-            budget,
-            page_size,
-            cap=_Pass.cap,
-            **kwargs,
-        )
+    admission_reserve = spf_admission_reserve.enabled()
+    if (admission_reserve or spf_holdback.enabled()) and not spf_holdback.bypassed(
+        policy
+    ):
+        inner = spf_admission_reserve.chunk_limit if admission_reserve else original
+        if spf_holdback.enabled():
+            limit = spf_holdback.chunk_limit(
+                inner,
+                policy,
+                chunked_req,
+                waiting_queue,
+                budget,
+                page_size,
+                cap=_Pass.cap,
+                held_requests=(
+                    spf_admission_reserve.held_requests
+                    if admission_reserve
+                    else spf_holdback.core_held
+                ),
+                **kwargs,
+            )
+        else:
+            limit = inner(
+                policy, chunked_req, waiting_queue, budget, page_size, **kwargs
+            )
     else:
         limit = original(
             policy, chunked_req, waiting_queue, budget, page_size, **kwargs

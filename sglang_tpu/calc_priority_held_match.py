@@ -4,10 +4,9 @@
 Why: shortest-prefill-first (DSV4.1 c256, SGLANG_PREFILL_SPF=1) re-matches every
      waiting request in every SchedulePolicy.calc_priority pass. On the Rust
      TreeCore each match copies the request's whole prompt into the binding
-     and walks it natively (~0.8 ms per 250K-token request in the CPU replay),
-     so the pass costs ~q x 0.8 ms at the extend boundary.
-     The Python-only held-match reuse (SGLANG_OPT_TREE_MATCH_REUSE) does not
-     run on the Rust core. Between two passes a waiting request's match almost
+     and walks it natively, so the pass cost grows with the number of waiting
+     requests times their prompt length at the extend boundary.
+     Between two passes a waiting request's match almost
      never changes: other requests' inserts extend their own sessions.
 How: the TPU Rust core (RustTpuTreeCore) keeps, per waiting request, the
      result of its last match in a calc_priority pass. In the next pass the
@@ -27,10 +26,8 @@ How: the TPU Rust core (RustTpuTreeCore) keeps, per waiting request, the
        * any other native call drops every held match.
      A key is the same when it is the same token array object with the same
      length (token arrays are never edited in place; multimodal requests, which
-     may be, are not held: the radix match memo's contract). No hold is taken
+     may be, are not held). No hold is taken
      or reused while an insert is suspended between its native steps.
-     SGLANG_TPU_CALC_PRIORITY_HELD_MATCH_VERIFY=1 checks every reuse against a
-     read-only native walk and raises on a mismatch (debug).
      Only on a FULL-only, unigram, non-HiCache tree, and only with an extension
      that has touch_match_path; otherwise the core matches as before (logged).
      An AROUND hook on SchedulePolicy.calc_priority scopes the pass and drops
@@ -196,9 +193,6 @@ class HeldMatchState:
         self.passes = 0
         self.counts = collections.Counter()
         self.drop_reasons = collections.Counter()
-        from sglang_tpu.envs import envs
-
-        self.verify = envs.SGLANG_TPU_CALC_PRIORITY_HELD_MATCH_VERIFY.get()
 
     # ---- tree changes ----------------------------------------------------
 
@@ -274,17 +268,6 @@ class HeldMatchState:
         except Exception:  # noqa: BLE001 - a removed node id does not resolve
             return False
 
-    def _verify(self, h: _Hold, key) -> None:
-        """SGLANG_TPU_CALC_PRIORITY_HELD_MATCH_VERIFY: a read-only native walk
-        (no split, no touch) must end where the held match ends."""
-        matched, node, _ = self.core.match_full_device_prefix(key)
-        if (matched, node) != (h.matched, h.node):
-            raise AssertionError(
-                f"held calc_priority match is stale: held ({h.matched}, {h.node}),"
-                f" tree ({matched}, {node})"
-            )
-        self.counts["verified"] += 1
-
     def match(self, params, walk):
         """match_prefix inside a calc_priority pass: the held result when it
         still holds, else ``walk(params)`` (held for the next pass)."""
@@ -318,8 +301,6 @@ class HeldMatchState:
                 and (h.evict_seq == self.evict_seq or self._alive(h.node))
             ):
                 h.evict_seq = self.evict_seq
-                if self.verify:
-                    self._verify(h, key)
                 self.core._binding.touch_match_path(h.node)
                 self.counts["reused"] += 1
                 return h.result._replace(

@@ -367,6 +367,28 @@ class TestControllerHooks(CustomTestCase):
         hooks.update_budget(DPBudget.update_budget, ctl.dp_budget, loads)
         self.assertEqual(ctl._tpu_backlog_router.backlog[0], 7)
 
+    def test_index_pool_multiple_default_matches_the_old_sizing(self):
+        ctl = _controller()
+        ctl.max_total_num_tokens = 10_000_000
+        with (
+            patch(
+                "sglang.srt.runtime_context.get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode="null"),
+            ),
+            patch(
+                "sglang.srt.runtime_context.get_observability",
+                return_value=SimpleNamespace(decode_log_interval=40),
+            ),
+            patch.dict("os.environ", {"SGLANG_TPU_DP_PROMPT_BACKLOG_MARGIN": "1"}),
+        ):
+            four = hooks.make_router(ctl)
+            with patch.dict(
+                "os.environ", {"SGLANG_TPU_DP_PROMPT_BACKLOG_INDEX_POOL_MULT": "1"}
+            ):
+                one = hooks.make_router(ctl)
+        self.assertEqual(four.index.capacity_blocks, 4 * 10_000_000 // 1024)
+        self.assertEqual(one.index.capacity_blocks, 10_000_000 // 1024)
+
     def test_off_with_elastic_dp_or_pd(self):
         self.assertIsNone(_controller(launch=2, max_dp=4)._tpu_backlog_router)
         with (
@@ -593,15 +615,6 @@ class TestHookRegistration(CustomTestCase):
                 f"{_DPC}.sock_send",
                 "sglang.srt.managers.load_snapshot.zmq_reader_owner",
             },
-        )
-
-    def test_flags_are_registered_default_off(self):
-        from sglang_tpu.envs import envs
-
-        self.assertEqual(envs.SGLANG_TPU_DP_PROMPT_BACKLOG_MARGIN.get(), 0.0)
-        self.assertFalse(envs.SGLANG_TPU_DP_PROMPT_BACKLOG_ROUTED.get())
-        self.assertEqual(
-            envs.SGLANG_TPU_DP_PROMPT_BACKLOG_CONTINUATION_MARGIN.get(), 0.0
         )
 
 

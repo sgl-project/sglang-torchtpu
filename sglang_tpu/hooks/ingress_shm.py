@@ -3,9 +3,9 @@
 
 Why: every scheduler pass, under DP attention, the control requests are broadcast from global
      rank 0 over the full tp_group with a plain gloo broadcast_pyobj
-     (request_receiver._broadcast_reqs_across_ranks), nearly always an empty list. A CPU
-     microbench (8 ranks) measured ~580 us p50 per empty
-     gloo broadcast vs ~6 us through the shared-memory size exchange. The core shm exchange
+     (request_receiver._broadcast_reqs_across_ranks), nearly always an empty list. An empty
+     gloo broadcast costs about two orders of magnitude more than the shared-memory size
+     exchange. The core shm exchange
      (_broadcast_via_exchange) exists only in the non-DP-attention branch. Separately, TP0 drains
      its two zmq sockets with non-blocking recv loops that each end in a raised ZMQError.
 How (both only with SGLANG_TPU_INGRESS_SHM set; unset = no hook registered):
@@ -60,9 +60,9 @@ def _exchange_for(group) -> Optional[object]:
 
         exchange = None
         # Both inputs are identical on every member, so all members pick the same transport.
-        if not get_device().sleep_on_idle and all(
-            in_the_same_node_as(group, source_rank=0)
-        ):
+        if get_device().sleep_on_idle:
+            pass
+        elif all(in_the_same_node_as(group, source_rank=0)):
             from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
                 ShmTagExchange,
             )
@@ -112,7 +112,8 @@ def broadcast_pyobj_ctrl(original, data, rank, dist_group=None, src=0, *args, **
     is_src = rank == src
     # 0 = the source's list is empty (no gloo collective); 1 = run the stock broadcast.
     flag = int(not (isinstance(data, list) and not data)) if is_src else 0
-    if exchange.allgather([flag])[0][0] == 0:
+    got = exchange.allgather([flag])[0][0]
+    if got == 0:
         return data if is_src else []
     return original(data, rank, dist_group, src, *args, **kwargs)
 

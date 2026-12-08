@@ -267,9 +267,11 @@ def chunk_limit(
     page_size: int,
     *,
     cap: int = 0,
+    held_requests=core_held,
     **kwargs,
 ) -> Optional[int]:
-    """Core's hold-back over the waiting queue less the requests backing off."""
+    """``original``'s hold-back over the waiting queue less the requests backing
+    off; ``held_requests`` names the requests ``original`` reserved for."""
     max_idle = envs.SGLANG_TPU_SPF_HOLDBACK_MAX_IDLE_PASSES.get()
     if max_idle <= 0:
         return original(policy, chunked_req, waiting_queue, budget, page_size, **kwargs)
@@ -310,7 +312,7 @@ def chunk_limit(
     if limit is None or limit >= unheld_chunk(chunked_req, budget, page_size, cap):
         return limit
     _Stats.holdback_passes += 1
-    held = core_held(
+    held = held_requests(
         policy,
         chunked_req,
         view,

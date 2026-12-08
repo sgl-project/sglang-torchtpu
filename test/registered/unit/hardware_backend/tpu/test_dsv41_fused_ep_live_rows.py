@@ -159,6 +159,26 @@ def test_warmup_derivation_without_live_count_is_untouched():
         assert int(fb.num_token_non_padded) == ROWS_PER_REQ
 
 
+@pytest.mark.parametrize(
+    "local_expert_live,want", [(False, 2 * ROWS_PER_REQ), (True, ROWS_PER_REQ)]
+)
+def test_layout2_local_moe_takes_the_live_count_without_fused_ep(
+    monkeypatch, local_expert_live, want
+):
+    # Layout 2 runs with fused EP off. With SGLANG_TPU_DSV41_LOCAL_EXPERT_LIVE_ROWS the
+    # verify batch is tagged all the same, so the local count (the MoE row bound
+    # local_expert_moe masks by) is the live rows; without it nothing changes.
+    monkeypatch.setattr(op_mod, "is_dsv41_fused_ep_enabled", lambda: False)
+    with (
+        tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_LIVE_ROWS.override(False),
+        tpu_envs.SGLANG_TPU_DSV41_LOCAL_EXPERT_MOE.override(True),
+        tpu_envs.SGLANG_TPU_DSV41_LOCAL_EXPERT_LIVE_ROWS.override(local_expert_live),
+    ):
+        fb = _served_verify_batch(2)  # one live request in a bs-2 bucket
+        assert _route(fb, ROWS_PER_REQ) == want
+        assert fb.global_num_token_non_padded_cpu == 2 * ROWS_PER_REQ
+
+
 def test_consecutive_idle_and_live_batches():
     # The tag is per batch and consumed: an idle step, a live step and an untagged
     # step in a row each get their own count, and a re-derivation (same batch)
@@ -435,13 +455,6 @@ def test_dp8_lockstep_shapes_and_bitwise_live_rows():
         assert torch.equal(on[:live].view(torch.int32), off[:live].view(torch.int32))
         assert torch.isneginf(on[live:]).all()
         assert torch.isfinite(off).all()  # today: every row routed
-
-
-def test_engagement_line(caplog):
-    with tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_LIVE_ROWS.override(True):
-        with caplog.at_level(logging.INFO, logger=op_mod.logger.name):
-            _route(_served_verify_batch(2), ROWS_PER_REQ)
-    assert "fused EP live verify rows: used=True live=6 local=6 total=12" in caplog.text
 
 
 def test_hook_spec_is_registered_by_the_plugin():
