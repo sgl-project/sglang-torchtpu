@@ -80,7 +80,7 @@ RECIPE = {
     "SGLANG_TPU_FUSED_EP_V2_COMBINE_FUSE_SCALES": True,
     "SGLANG_TPU_FUSED_MOE_SC_GATHER_MIN_ROWS": 1024,
 }
-# sha256[:16] of the env-off jaxpr, recorded from a7d51e38d8 with the push
+# sha256[:16] of the env-off jaxpr, recorded with the push split exchange and
 # decode trims on (now always on) and jax 0.10.2, per op rows a shard
 # (T6/T12 -> 16, T24 -> 32, T48).
 BASE_JAXPR_SHA = {

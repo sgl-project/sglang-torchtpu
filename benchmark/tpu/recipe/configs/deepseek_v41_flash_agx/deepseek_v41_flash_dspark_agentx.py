@@ -35,7 +35,7 @@ CONFIG["server_args"].update(
     }
 )
 # K512 experts for the per-concurrency recipes (the base DSpark recipe defaults
-# to K32Z; the DP8 c16 to c256 recipes set K32Z again); each per-concurrency
+# to K32Z; the DP8 c8_dp8 and c16 to c256 recipes set K32Z again); each per-concurrency
 # recipe picks its MoE dispatch.
 CONFIG["runtime_env"]["SGLANG_TPU_DSV41_EXPERT_FORMAT"] = "k512"
 # Draft MoE packed-FP4 down projection on gmm_v2's calculate_tiling instead of

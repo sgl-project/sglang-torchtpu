@@ -1495,7 +1495,7 @@ class TpuEnvs:
     # reduction over sublanes (bitwise; the default pair kernel's lane reductions
     # form one serial XLU chain). Engaged builds log "site=pair_tables_v2 used=True".
     SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAIR_TABLES_V2 = EnvBool(False)
-    # K512 push steps with at least this many rows per rank take upstream's K32Z
+    # Fused EP push steps (either expert format) with at least this many rows per rank take upstream's K32Z
     # 1024-row kernel schedule (push layer_k512.LARGE_SCHEDULE; bit-exact). 0: off.
     SGLANG_TPU_DSV41_FUSED_EP_PUSH_LARGE_SCHEDULE_MIN_ROWS = EnvInt(0)
     # Router top-k: run a 1024-row push step in one row tile (bitwise).
@@ -1510,17 +1510,17 @@ class TpuEnvs:
     # position i not the runtime's device for rank i, not world-sized) or a chip-grouped
     # site's mesh splits a chip. A non-ascending placement is valid and only logged.
     SGLANG_TPU_DSV41_FUSED_EP_MESH_CHECK = EnvInt(0)
-    # K512 push only: comma-separated local row buckets (e.g. "16,32,48"). A layer
+    # Fused EP push (either expert format): comma-separated local row buckets (e.g. "16,32,48"). A layer
     # whose t_local is below the largest bucket and not in the set runs the push op
     # on the smallest bucket >= t_local; the extra rows get -inf logits (routed
     # nowhere, zero output) and are sliced off. Empty keeps the unbucketed shapes.
     SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS = EnvStr("")
-    # K512 push only: run the replicated shared expert inside the push op (FP8
+    # Fused EP push (either expert format): run the replicated shared expert inside the push op (FP8
     # per-channel gate/up and down, the SwiGLU clamp) and fold the shared add
     # into the combine, instead of adding the TP1
     # shared expert outside the op. Needs SGLANG_TPU_DSV41_FUSED_EP_DISPATCH=push.
     SGLANG_TPU_DSV41_FUSED_EP_PUSH_SHARED_INOP = EnvBool(False)
-    # K512 push with the in-op shared expert on its unfused path: its x quant
+    # Fused EP push with the in-op shared expert on its unfused path: its x quant
     # takes the routed rowquant's bf16 row absmax of the same rows instead of
     # reducing x again (push option shared_absmax_reuse; bit-exact).
     SGLANG_TPU_DSV41_FUSED_EP_SHARED_ABSMAX_REUSE = EnvBool(False)

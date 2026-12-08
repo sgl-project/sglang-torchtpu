@@ -370,6 +370,8 @@ def _iter_table_chunks(jobs: list, spec: dict, deadline: float):
                 )
             seen.add((i, index))
             yield i, starts[i][index], data
+        if len(seen) != total:
+            raise EOFError(f"Run:AI stream ended after {len(seen)} of {total} chunks")
 
 
 def _iter_chunks(path, src, nbytes, chunk, spec, deadline):

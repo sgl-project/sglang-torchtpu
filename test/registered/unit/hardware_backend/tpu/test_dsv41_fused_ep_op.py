@@ -1303,6 +1303,11 @@ def test_push_options_from_envs(monkeypatch):
         monkeypatch.delenv(
             f"SGLANG_TPU_DSV41_FUSED_EP_PUSH_{name.upper()}", raising=False
         )
+    for name in (
+        "SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS",
+        "SGLANG_TPU_DSV41_FUSED_EP_SHARED_ABSMAX_REUSE",
+    ):
+        monkeypatch.delenv(name, raising=False)
     tuned = fe.tuned_push_options(48)
     # Either format: the tuned keys plus the fast paths; dispatch_ahead 25.
     options = fe.push_options(48)
