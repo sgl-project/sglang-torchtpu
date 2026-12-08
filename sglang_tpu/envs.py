@@ -1727,6 +1727,9 @@ class TpuEnvs:
     # Wave-AK opt-in pure bf16 prefill router inside pallas_fused_b1_b2_wpool_quant
     # (keeps pre-split wrouter loading while skipping r_lo calculation & 2x router MXU dots).
     SGLANG_TPU_MUSE_KERNEL_ROUTER_BF16 = EnvBool(False)
+    # Wave-AP opt-in native bfloat16 residual stream across prefill MusePrefillKernels
+    # (sp_entry -> B2 -> Kernel D -> L61/exit; halves stream HBM traffic & saves 8 MiB B2 VMEM).
+    SGLANG_TPU_MUSE_KERNEL_PREFILL_STREAM_BF16 = EnvBool(False)
 
     @classmethod
     def names(cls) -> list[str]:

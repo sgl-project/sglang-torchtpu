@@ -1065,6 +1065,7 @@ def sp_entry_col_a2a(
     start_is_zero: bool = True,
     tp_axis: str = "model",
     async_a2a: bool = False,
+    stream_bf16: bool = False,
 ) -> jax.Array:
     """Column-sharded `[V, H / tp]` embedding lookup + `lax.all_to_all` + sharded `embed_norm`.
 
@@ -1085,7 +1086,11 @@ def sp_entry_col_a2a(
     if use_async_a2a:
         tp_deg = 8192 // h_col
         t_shard = t_total // tp_deg
-        out_dt = jnp.float32 if start_is_zero else jnp.bfloat16
+        out_dt = (
+            jnp.bfloat16
+            if (stream_bf16 or not start_is_zero)
+            else jnp.float32
+        )
         chunk_t = (
             _resolve_fused_gather_chunk_t(t_total, tp_deg)
             if (
@@ -1179,7 +1184,9 @@ def sp_entry_col_a2a(
         )
         normed_bf16 = rms_normalize_fp32(embed_shard, eps=1e-5).astype(jnp.bfloat16)
     if start_is_zero:
-        return normed_bf16.astype(jnp.float32).reshape(t_total, h_col)
+        return (
+            normed_bf16 if stream_bf16 else normed_bf16.astype(jnp.float32)
+        ).reshape(t_total, h_col)
     return lax.all_gather(normed_bf16, axis_name=tp_axis, axis=0, tiled=True).astype(
         jnp.float32
     )

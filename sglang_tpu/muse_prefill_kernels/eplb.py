@@ -979,6 +979,7 @@ def build_eplb_moe_op(
     causal_chunk_spec: str = "",
     topk_prune: bool = False,
     stack_4d: bool = False,
+    stream_bf16: bool = False,
 ):
     """Export a dedicated Torch custom op for prefill MoE when EPLB or skip-pad is enabled.
 
@@ -1023,7 +1024,8 @@ def build_eplb_moe_op(
     )
     ccs_op_sfx = ccs_sfx if (ccs_sfx and ccs_sfx not in op_extra_tag) else ""
     stack_sfx = "_4d" if stack_4d else ""
-    op_name = f"sglang_tpu_pallas::muse_prefill_moe{stack_sfx}{glue}{op_extra_tag}{ccs_op_sfx}{eplb_sfx}{spad_sfx}{cal_sfx}{tkp_sfx}_q{h_q_local}_kv{h_kv_local}"
+    sbf16_sfx = "_sbf16" if (stream_bf16 and "_sbf16" not in op_extra_tag) else ""
+    op_name = f"sglang_tpu_pallas::muse_prefill_moe{stack_sfx}{glue}{op_extra_tag}{sbf16_sfx}{ccs_op_sfx}{eplb_sfx}{spad_sfx}{cal_sfx}{tkp_sfx}_q{h_q_local}_kv{h_kv_local}"
     has_real_tok_arg = eplb_calib or skip_pad_tokens
 
     def _moe_body(*xs):
@@ -1055,6 +1057,7 @@ def build_eplb_moe_op(
                 causal_chunk_stream=causal_chunk_stream,
                 causal_chunk_spec=causal_chunk_spec,
                 topk_prune_cfg=tkp_arg,
+                stream_bf16=stream_bf16,
             )
         )
         if rows0:

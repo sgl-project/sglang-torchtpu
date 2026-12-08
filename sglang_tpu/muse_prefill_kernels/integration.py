@@ -941,7 +941,10 @@ def _a3_body(
 
 @functools.cache
 def _build_entry_op(
-    org_vocab_size: int, start_is_zero: bool, async_a2a: bool = False
+    org_vocab_size: int,
+    start_is_zero: bool,
+    async_a2a: bool = False,
+    stream_bf16: bool = False,
 ):
     import jax
     from jax.sharding import PartitionSpec as P
@@ -960,6 +963,7 @@ def _build_entry_op(
             start_is_zero=start_is_zero,
             tp_axis=_AXIS,
             async_a2a=async_a2a,
+            stream_bf16=stream_bf16,
         )
 
     fn = jax.shard_map(
@@ -969,7 +973,11 @@ def _build_entry_op(
         out_specs=P(_AXIS),
         check_vma=False,
     )
-    mode_tag = ("s0" if start_is_zero else "rep") + ("_aa2a" if async_a2a else "")
+    mode_tag = (
+        ("s0" if start_is_zero else "rep")
+        + ("_aa2a" if async_a2a else "")
+        + ("_sbf16" if (start_is_zero and stream_bf16) else "")
+    )
 
     def entry(input_ids: jax.Array, embed_col: jax.Array) -> jax.Array:
         return fn(input_ids, embed_col)
@@ -1211,6 +1219,7 @@ def _ops(
     topk_prune: bool = False,
     router_bf16: bool = False,
     b2_static_fp8_wpool: float = 0.0,
+    stream_bf16: bool = False,
 ) -> _Ops:
     """Per-rank torch ops: every tensor is this rank's block (P("model") on dim 0)."""
     import jax
@@ -1524,6 +1533,7 @@ def _ops(
             ep_tp2_mode=ep_tp2_mode,
             causal_chunk_stream=causal_chunk_stream,
             causal_chunk_spec=causal_chunk_spec,
+            stream_bf16=stream_bf16,
             topk_prune_cfg=tkp_arg,
         )
         # AG_UNDER_D: (stream, the next layer's gathered A1 part 0, its other rows).
@@ -1676,6 +1686,7 @@ def _ops(
         + ("_tkp" if topk_prune else "")
         + ("_rbf16" if router_bf16_eff else "")
         + (f"_wps{b2_swp_tag}" if b2_swp_tag else "")
+        + ("_sbf16" if stream_bf16 else "")
     )
     fp8_tiles_tag = tpu_envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_FP8_GMM_TILES.get().replace(
         ",", "_"
@@ -3691,6 +3702,7 @@ class MusePrefillKernels(torch.nn.Module):
         super().__init__()
         attn = decoder.layers[start].self_attn
         self.start, self.end = start, end
+        self._all_layers_on_kernels = end == len(decoder.layers)
         self.tp_size, self.tp_rank = tp_size, tp_rank
         self.ep_tp2_mode = ep_tp2_mode
         self.finer_buckets = _env_bool("SGLANG_TPU_MUSE_KERNEL_FINER_PREFILL_BUCKETS")
@@ -3808,6 +3820,9 @@ class MusePrefillKernels(torch.nn.Module):
             tpu_envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_TOPK_PRUNE.get() or ""
         ).strip()
         self.topk_prune_enabled = bool(self.topk_prune_spec)
+        self.stream_bf16 = bool(
+            tpu_envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STREAM_BF16.get()
+        )
         self.ops = _ops(
             attn.num_heads,
             attn.num_kv_heads,
@@ -3861,6 +3876,7 @@ class MusePrefillKernels(torch.nn.Module):
             b2_static_fp8_wpool=float(
                 tpu_envs.SGLANG_TPU_MUSE_KERNEL_B2_STATIC_FP8_WPOOL.get() or 0.0
             ),
+            stream_bf16=self.stream_bf16,
         )
         self.a3_kdeep_wo = int(
             tpu_envs.SGLANG_TPU_MUSE_KERNEL_A3_KDEEP_WO.get() or 0
@@ -3958,6 +3974,7 @@ class MusePrefillKernels(torch.nn.Module):
                 org_vocab,
                 start_is_zero=(start == 0),
                 async_a2a=_env_bool("SGLANG_TPU_MUSE_KERNEL_ENTRY_ASYNC_A2A"),
+                stream_bf16=self.stream_bf16,
             )
         self.rope_op = None
         self.rope_own_op = None
@@ -4395,6 +4412,8 @@ class MusePrefillKernels(torch.nn.Module):
                 )
         if stream_shard is None:
             stream_shard = rank_slice(stream, 0, self.tp_size, self.tp_rank)
+        if self.stream_bf16 and stream_shard.dtype != torch.bfloat16:
+            stream_shard = stream_shard.to(torch.bfloat16)
         if chunk_metas is None:
             if self.rope_own_op is not None and not self._a1_skip:
                 pos_own = rank_slice(positions, 0, self.tp_size, self.tp_rank)
@@ -4556,9 +4575,11 @@ class MusePrefillKernels(torch.nn.Module):
             local_rows = torch.where(
                 in_range.unsqueeze(1),
                 stream_shard.index_select(0, local_idx),
-                0.0,
+                stream_shard.new_zeros(()),
             )
             out_exit = self.ops.sum_stream(local_rows)
+            if self.stream_bf16 and not self._all_layers_on_kernels:
+                out_exit = out_exit.float()
             if trap_ctx is not None:
                 ext_lens = getattr(forward_batch, "extend_seq_lens", None)
                 exit_mask = (
@@ -4594,6 +4615,8 @@ class MusePrefillKernels(torch.nn.Module):
             out_full = self._gather(stream_shard)
             if inv_cm_perm is not None:
                 out_full = out_full.index_select(0, inv_cm_perm)
+        if self.stream_bf16 and not self._all_layers_on_kernels:
+            out_full = out_full.float()
         if trap_ctx is not None:
             _record_nan_trap(
                 trap_ctx,
@@ -4803,7 +4826,7 @@ class MusePrefillKernels(torch.nn.Module):
         local_rows = torch.where(
             in_range.unsqueeze(1),
             stream_shard.index_select(0, local_idx),
-            0.0,
+            stream_shard.new_zeros(()),
         )
         residual_bs = self.ops.sum_stream(local_rows)
         residual_128 = torch.nn.functional.pad(residual_bs, (0, 0, 0, pad_bs - bs))
@@ -4954,7 +4977,7 @@ class MusePrefillKernels(torch.nn.Module):
                 loc_rows = torch.where(
                     in_r.unsqueeze(1),
                     moe_out_shard.index_select(0, loc_i),
-                    0.0,
+                    moe_out_shard.new_zeros(()),
                 )
                 out_l61 = self.ops.sum_stream(loc_rows)
             if trap_ctx is not None:
@@ -6541,6 +6564,7 @@ class MusePrefillKernels(torch.nn.Module):
                     )
                 )(float(tpu_envs.SGLANG_TPU_MUSE_KERNEL_B2_STATIC_FP8_WPOOL.get() or 0.0))
             )
+            + ("_sbf16" if self.stream_bf16 else "")
         )
         fp8_tiles_tag = (
             tpu_envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_FP8_GMM_TILES.get().replace(
@@ -6567,6 +6591,7 @@ class MusePrefillKernels(torch.nn.Module):
             causal_chunk_stream=self.causal_chunk_stream,
             causal_chunk_spec=self.causal_chunk_spec,
             topk_prune=self.topk_prune_enabled,
+            stream_bf16=self.stream_bf16,
         )
         self.eplb_moe_op = build_moe_op(op_extra_tag=eplb_extra)
         self.eplb_moe_4d_op = build_moe_op(op_extra_tag=eplb_extra, stack_4d=True)
