@@ -9687,6 +9687,12 @@ def test_w67_fused_rs_m_supported_c128k_unlock_and_guards():
     with mock.patch.dict(os.environ, {}, clear=False):
         os.environ.pop("SGLANG_TPU_MUSE_KERNEL_PREFILL_TOPK_PRUNE", None)
         os.environ.pop("SGLANG_TPU_MUSE_L61_PRUNE", None)
+        # Clean unpruned (#16701) TP=16 c128k (M=1,048,576) unlocks via 2x64K MoE micro-chunking.
+        assert (
+            MusePrefillKernels.handles(_kern(16, "1"), batch, 131072, capturing=False)
+            is True
+        )
+        # Stale prune_spec with empty env still fails closed.
         assert (
             MusePrefillKernels.handles(
                 _kern(16, "1", prune_spec=strag_0_60), batch, 131072, capturing=False

@@ -108,12 +108,38 @@ def fused_rs_m_supported(
     *,
     expert_tp: bool = False,
     has_topk_prune: bool = True,
+    allow_micro_chunk: bool = False,
+    topk: int = 8,
 ) -> bool:
     """Return True if ``gmm_v2_fused_rs`` supports ``size_m`` safely under current env."""
     if expert_tp:
         return (size_m // max(1, ep_size) + 128) < _FUSED_RS_MAX_SAFE_SIZE_M
     if size_m < _FUSED_RS_MAX_SAFE_SIZE_M:
         return fused_rs_smem_rows(size_m, ep_size, False) < _FUSED_RS_MAX_SAFE_SIZE_M
+    if (
+        allow_micro_chunk
+        and not has_topk_prune
+        and not (envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_TOPK_PRUNE.get() or "").strip()
+        and ep_size >= 8
+        and topk > 0
+        and size_m % (ep_size * topk) == 0
+    ):
+        t_local = size_m // (ep_size * topk)
+        max_safe_m = _FUSED_RS_MAX_SAFE_SIZE_M - 1
+        min_chunks = (size_m + max_safe_m - 1) // max_safe_m
+        for n_c in range(min_chunks, t_local // 128 + 1):
+            if t_local % n_c == 0:
+                c_tok = t_local // n_c
+                chunk_m = ep_size * c_tok * topk
+                if (
+                    c_tok >= 128
+                    and c_tok % 128 == 0
+                    and chunk_m < _FUSED_RS_MAX_SAFE_SIZE_M
+                    and fused_rs_smem_rows(chunk_m, ep_size, False)
+                    < _FUSED_RS_MAX_SAFE_SIZE_M
+                ):
+                    return True
+        return False
     if not (ep_size >= 16 and has_topk_prune and _env_has_bounded_topk_prune()):
         return False
     # Dynamic f32 hidden_states_scale (512 KB SMEM) when pq>0 without fused/static B2 OOMs 1.00M SMEM.
