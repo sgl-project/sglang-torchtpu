@@ -1,6 +1,7 @@
 import contextlib
 import unittest
 from concurrent.futures import Future
+from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -18,6 +19,7 @@ from sglang.srt.disaggregation.decode import (
     _PendingPublish,
 )
 from sglang.srt.disaggregation.decode_hicache_mixin import (
+    DecodePrefixMatch,
     HiCacheRestoreGatedKVReceiver,
     HiCacheRestoreResult,
 )
@@ -30,7 +32,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
-from sglang.srt.runtime_context import publish, reset_context
+from sglang.srt.runtime_context import get_disagg, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, decode_queue, leaving_retirer
@@ -579,6 +581,42 @@ class TestDeferredDestinationPublish(CustomTestCase):
         self.assertFalse(decode_req.awaiting_publish)
         self.assertEqual(queue._pending_publish, [])
         self.assertFalse(queue.has_published_destinations)
+
+    def test_new_request_reclaims_evictable_pages_before_taking_a_slot(self):
+        """A decode radix cache credits evictable pages to a full-attention
+        admission; a reclaim shortfall must reject the request before _pre_alloc."""
+        receiver = _PollingReceiver()
+        receiver.abort = MagicMock()
+        decode_req = self._decode_req(receiver)
+        decode_req.req.return_logprob = False
+        queue = self._deferring_queue([decode_req])
+        queue._match_prefix_and_lock = MagicMock(
+            return_value=DecodePrefixMatch(
+                prefix_indices=torch.empty(0, dtype=torch.int64),
+                l2_host_hit_length=0,
+                l3_storage_hit_length=0,
+                last_device_node=None,
+            )
+        )
+        queue._reclaim_prealloc_capacity = MagicMock(
+            return_value="KV eviction insufficient: needed=8, available=4"
+        )
+        with (
+            get_disagg().override(disaggregation_decode_enable_radix_cache=True),
+            patch("sglang.srt.disaggregation.decode.prepare_abort") as abort,
+        ):
+            self.assertEqual(
+                queue.move_preallocated(queue.transfer_queue.queue),
+                ([], [decode_req]),
+            )
+
+        queue._reclaim_prealloc_capacity.assert_called_once()
+        queue._pre_alloc.assert_not_called()
+        self.assertEqual(
+            abort.call_args.kwargs["status_code"], HTTPStatus.SERVICE_UNAVAILABLE
+        )
+        receiver.abort.assert_called_once()
+        self.assertTrue(receiver.clear_called)
 
     def test_draft_ring_floor_resets_only_for_a_fake_transfer(self):
         def acquire(reqs):
