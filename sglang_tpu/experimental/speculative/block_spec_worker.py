@@ -12,12 +12,16 @@ extend: target forward on new prompt tokens, inject every row's target feature
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import itertools
 import logging
 import sys
+from collections.abc import Callable
+from typing import Any
 
 import torch
+from torch.utils._pytree import tree_flatten, tree_map
 
 from sglang.srt.compilation.compiled_op import warmup_compiled_op
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -47,12 +51,14 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
 from sglang_tpu.compilation import slot_metadata
 from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
+from sglang_tpu.compilation.pending_call import PendingCall
 from sglang_tpu.compilation.recompilation_checker import (
     snapshot_recompilation_baseline,
 )
-from sglang_tpu.experimental.speculative import relay_pad
+from sglang_tpu.experimental.speculative import relay_pad, spec_ops
 from sglang_tpu.experimental.speculative.base_spec_worker import (
     TpuSpecWorker,
+    _warm_execute,
 )
 from sglang_tpu.experimental.speculative.block_draft_worker import (
     DraftLattice,
@@ -72,6 +78,7 @@ from sglang_tpu.experimental.speculative.spec_ops import (
     TARGET_CANDIDATES,
     build_draft_block_inputs,
     draft_ring_rows,
+    fused_accept_warm_args,
     select_step_rows_packed,
     select_verify_rows,
     select_verify_rows_packed,
@@ -81,6 +88,7 @@ from sglang_tpu.experimental.speculative.spec_types import (
     BucketState,
     CommitResult,
     DraftResult,
+    PendingAccept,
     SpecState,
     StepStartRows,
     TpuSpecVerifyInput,
@@ -107,7 +115,7 @@ logger = logging.getLogger(__name__)
 
 
 def freeze_dsv41_compiled_rows() -> None:
-    """SGLANG_TPU_DSV41_DEVICE_ROWS_COMPILED: no specialization after startup (a
+    """The DSV4.1 compiled device-row op: no specialization after startup (a
     no-op unless the DSV4.1 attention backend is loaded)."""
     backend = sys.modules.get("sglang_tpu.models.deepseek_v41.attention_backend")
     if backend is not None:
@@ -176,6 +184,75 @@ def _relay_step(
     return owner, op, args
 
 
+def _held_relay_step(
+    hasher,
+    *,
+    prev_bonus_tokens: torch.Tensor,
+    accept: AcceptResult,
+    req_pool_indices: torch.Tensor,
+    index: torch.Tensor,
+) -> tuple:
+    """(history owner, commit, mm_pad_shift, args) of _relay_step's relay for
+    PaddedSpecFutureMap.defer_decode_step (RELAY_AT_STEP_START): its arguments
+    but the history and the buffers, which are read when it runs."""
+    from sglang_tpu.models.deepseek_v41.engram_host import (
+        _MM_PAD_SHIFT_VALUE,
+        device_history,
+    )
+
+    owner = device_history(hasher)
+    args = (
+        prev_bonus_tokens,
+        accept.accept_tokens,
+        req_pool_indices,
+        accept.accept_lens,
+        index,
+        accept.next_seq_lens,
+        accept.bonus_tokens,
+    )
+    return owner, owner.commit_op, _MM_PAD_SHIFT_VALUE, args
+
+
+def _share_held_relay(relay, held: tuple, step_args: tuple) -> tuple:
+    """(relay args, shares, commit, mm_pad_shift) of the held relay ``held``
+    beside ``step_args``: its inputs with the step-start's tensors shared out
+    (relay_pad.share_step_args)."""
+    owner, commit, mm_pad_shift, args = held
+    relay_args, shares = relay_pad.share_step_args(
+        relay.relay_inputs(owner, args), step_args
+    )
+    return relay_args, shares, commit, mm_pad_shift
+
+
+def _relay_step_key(commit, mm_pad_shift: int, op_args: tuple) -> tuple:
+    """relay_step_rows_op(commit, mm_pad_shift)'s specialization as compiled_op
+    keys it: the op (one per commit and shift: the commit callable itself, as
+    relay_step_rows_op's cache keys it), then every leaf's shape, dtype and
+    device (non-tensors by value). The structure is fixed but for the ring (None
+    or a tuple of ints) and shares, both seen in the leaves."""
+    leaves, _ = tree_flatten(op_args)
+    return (
+        commit,
+        int(mm_pad_shift),
+        len(leaves),
+        tuple(
+            (tuple(v.shape), v.dtype, str(v.device))
+            if isinstance(v, torch.Tensor)
+            else (type(v).__name__, v)
+            for v in leaves
+        ),
+    )
+
+
+def _busy_decode(batch: ScheduleBatch) -> bool:
+    """forward_batch_generation takes _forward_decode (a busy decode step)."""
+    return (
+        getattr(batch, "mixed_verify", None) is None
+        and not (batch.forward_mode.is_extend() or batch.is_extend_in_batch)
+        and not batch.forward_mode.is_idle()
+    )
+
+
 def _host_seq_lens(batch: ScheduleBatch) -> torch.Tensor | None:
     """The extend's seq lens on the host: the tensor itself, or its host mirror
     when it matches (shape, and sum when the batch records one); else None."""
@@ -204,6 +281,45 @@ def _log_extend_relay_fallback() -> None:
         )
 
 
+def _materialize_warm_args(args) -> None:
+    """Launch every still-deferred program behind a warmup's TPU tensors and
+    join, before direct_compile's precompile traverses them. Precompile aborts
+    on a deferred argument (torch_tpu traversal.cc BuildGraphKey "Check failed:
+    maybe_deferred_op != nullptr" / "has deferred argument ...": a warmup
+    crash under SGLANG_TPU_EAGER_MODE=DEFER_AND_FUSE). Warmup
+    only; a no-op off TPU."""
+    from sglang_tpu import fused_eager
+
+    leaves = [
+        x
+        for x in tree_flatten(args)[0]
+        if isinstance(x, torch.Tensor) and x.device.type == "tpu"
+    ]
+    if leaves:
+        fused_eager.submit(leaves)
+        torch.accelerator.synchronize()
+
+
+def _warm_op(op: Callable, *args: Any, **kwargs: Any) -> None:
+    """warmup_compiled_op, then one execute when the step-op warmups execute
+    (base_spec_worker._warm_execute)."""
+    warmup_compiled_op(op, *args, **kwargs)
+    _warm_execute(op, *args, **kwargs)
+
+
+@contextlib.contextmanager
+def _undeferred():
+    """Eager ops in the block run at once (DEFER_NEVER): warm args built here are
+    buffers, never deferred programs. A host without TorchTPU: unchanged."""
+    try:
+        from torch_tpu._internal import execution_mode
+    except ImportError:
+        yield
+        return
+    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_NEVER):
+        yield
+
+
 class TpuBlockSpecWorker(TpuSpecWorker):
     # step, the idle step and commit's SWA re-select take select_verify_rows_packed.
     # Not inherited (_verify_input_pack_decision): a subclass opts in itself.
@@ -216,6 +332,18 @@ class TpuBlockSpecWorker(TpuSpecWorker):
     # (_step_start_rows_decision): a subclass opts in itself.
     _supports_step_start_rows = True
     _supports_eager_int32 = True
+    # SGLANG_TPU_DSV41_RELAY_AT_STEP_START: commit holds the relay for the next
+    # busy step's step-start op. Not inherited (_relay_at_step_start_decision).
+    _supports_relay_at_step_start = True
+    # SGLANG_TPU_DSV41_STEP_START_ROW_FIELDS: the step-start op also computes the
+    # draft / verify row fields. Not inherited (_step_start_row_fields_decision).
+    _supports_step_start_row_fields = True
+    # SGLANG_TPU_DSV41_STEP_START_IN_DRAFT: the busy step-start op runs
+    # inside the draft program. Not inherited (_step_start_in_draft_decision).
+    _supports_step_start_in_draft = True
+    # SGLANG_TPU_DSV41_ACCEPT_IN_WRITER: commit realises a PendingAccept in its
+    # draft KV writer. Not inherited (_accept_in_writer_decision).
+    _supports_accept_in_writer = True
 
     def __init__(
         self,
@@ -263,6 +391,9 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         # set above). The draft's precompile (init_cuda_graphs) then warms the
         # verify KV append with commit's pack_tokens, the only form serving calls.
         draft_worker.pack_result_d2h = self._packed_result_d2h
+        # SGLANG_TPU_DSV41_ACCEPT_IN_WRITER, fixed per process (after the packed
+        # result decision it needs); _fused_accept_variant_of decides per step.
+        self._accept_in_writer = _accept_in_writer_decision(self)
         # SGLANG_TPU_SPEC_COMPILED_TAIL is fixed for the process: read once here,
         # not in every commit() (off-path inertness).
         from sglang_tpu.envs import envs as tpu_envs
@@ -278,9 +409,31 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         # Fixed for the process and alike on every rank: env flags and the
         # worker type only (after the base decided _verify_input_pack).
         self._step_start_rows = _step_start_rows_decision(self)
+        # SGLANG_TPU_DSV41_RELAY_AT_STEP_START, fixed per process, and the
+        # merged op's warm set (frozen once init_cuda_graphs' warmups ran).
+        self._relay_at_step_start = _relay_at_step_start_decision(self)
+        self._relay_step_warm: set = set()
+        self._relay_step_frozen = False
+        # STEP_START_IN_DRAFT: the carry forms (step-start part) compiled at startup.
+        self._step_start_in_draft_warm: set = set()
+        self._step_start_in_draft_frozen = False
+        # SGLANG_TPU_DSV41_STEP_START_ROW_FIELDS, fixed per process, and its
+        # merged op's warm set (frozen with the above).
+        self._step_start_row_fields = _step_start_row_fields_decision(self)
+        # SGLANG_TPU_DSV41_STEP_START_IN_DRAFT, fixed per process (after the two
+        # decisions it requires).
+        self._step_start_in_draft = _step_start_in_draft_decision(self)
+        self._step_fields_warm: set = set()
+        self._step_fields_frozen = False
         # Whether the step-start op also returns commit's draft ring rows: the
         # draft pool exists only from init_cuda_graphs (_init_step_start_ring).
         self._step_start_ring = False
+
+    def forward_batch_generation(self, batch: ScheduleBatch, *args, **kwargs):
+        if getattr(self, "_relay_at_step_start", False) and not _busy_decode(batch):
+            # Only a busy step's step-start op takes the held relay.
+            relay_pad.land_held()
+        return super().forward_batch_generation(batch, *args, **kwargs)
 
     def init_cuda_graphs(self) -> None:
         self._check_int32_limits()
@@ -306,17 +459,39 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         self._warmup_folded_drop_draft_kv()
         if not is_pp_non_decode:
             self._warmup_engram_commit_ids()
-        if _fused_mixed() and self._dp_attention:
-            self._warmup_mixed_fused()
+        if not is_pp_non_decode and getattr(self, "_step_start_row_fields", False):
+            # After the draft / verify precompile, whose row op calls recorded
+            # the layouts this warms.
+            self._warmup_step_start_row_fields()
+        if not is_pp_non_decode and self._accept_in_writer:
+            # After the base warmups built the simulated tensors and the verify caps.
+            self._warmup_fused_accept_writer()
+        if not is_pp_non_decode and getattr(self, "_step_start_in_draft", False):
+            # After the draft / verify precompile (the layouts its forms take).
+            self._warmup_step_start_in_draft()
         # The base snapshot ran before these block-draft warmups.
-        if self._relay_pad:
-            # Relay pad's compiled-op warmups compile asynchronously: wait first.
+        self._snapshot_block_warmups()
+        # Startup compilation (target verify + draft block) is complete: DSV4.1's
+        # compiled device rows serve only the keys compiled so far.
+        # RELAY_AT_STEP_START: the warmups never hold a relay; land any before
+        # the freezes below, so serving starts clean.
+        if getattr(self, "_relay_at_step_start", False):
+            relay_pad.land_held()
+        freeze_dsv41_compiled_rows()
+        # RELAY_AT_STEP_START serves only the merged specializations warmed above.
+        self._relay_step_frozen = True
+        # STEP_START_IN_DRAFT likewise serves only the carry forms warmed above.
+        self._step_start_in_draft_frozen = True
+        self._step_fields_frozen = True
+
+    def _snapshot_block_warmups(self) -> None:
+        """The recompilation baseline after the block-draft warmups. Relay pad's
+        and STEP_START_ROW_FIELDS' compiled-op warmups compile asynchronously:
+        wait for them first, or the baseline would precede their compiles."""
+        if self._relay_pad or getattr(self, "_step_fields_warmed", False):
             self._snapshot_warm_baseline()
         else:
             snapshot_recompilation_baseline()
-        # Startup compilation (target verify + draft block) is complete: DSV4.1's
-        # compiled device rows serve only the keys compiled so far.
-        freeze_dsv41_compiled_rows()
 
     def draft(
         self,
@@ -444,6 +619,8 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         logits_output: LogitsProcessorOutput,
         accept: AcceptResult,
     ) -> CommitResult:
+        """``accept`` may also be a PendingAccept (SGLANG_TPU_DSV41_ACCEPT_IN_WRITER,
+        as in TpuSpecWorker.commit): the draft-KV writer then computes it."""
         target_hidden = logits_output.hidden_states
         assert target_hidden is not None
         assert target_hidden.shape[0] == rows.cache_locs.numel(), (
@@ -487,21 +664,34 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 self.num_verify_rows,
             )
         # Padded rows commit 0 tokens, so the writer skips them.
+        realised = None
         with self._block_draft_worker.draft_context():
-            kv_fence_tail = self._block_draft_worker.write_draft_kv(
-                target_hidden=target_hidden,
-                positions=rows.flat_positions,
-                cache_loc=rows.flat_cache_locs,
-                cache_loc_2d=rows.cache_locs,
-                commit_lens=accept.accept_lens,
-                # The tail is then the packed result (packed_result.py); idle
-                # steps pass them too, so the writer keeps one form per bucket.
-                **(
-                    {"pack_tokens": accept.accept_tokens}
-                    if self._packed_result_d2h
-                    else {}
-                ),
-            )
+            if isinstance(accept, PendingAccept):
+                # SGLANG_TPU_DSV41_ACCEPT_IN_WRITER: the writer computes the accept
+                # first, in its program; everything below reads the realised one.
+                kv_fence_tail, realised = self._block_draft_worker.write_draft_kv(
+                    target_hidden=target_hidden,
+                    positions=rows.flat_positions,
+                    cache_loc=rows.flat_cache_locs,
+                    cache_loc_2d=rows.cache_locs,
+                    accept_plan=accept,
+                )
+                accept = realised
+            else:
+                kv_fence_tail = self._block_draft_worker.write_draft_kv(
+                    target_hidden=target_hidden,
+                    positions=rows.flat_positions,
+                    cache_loc=rows.flat_cache_locs,
+                    cache_loc_2d=rows.cache_locs,
+                    commit_lens=accept.accept_lens,
+                    # The tail is then the packed result (packed_result.py); idle
+                    # steps pass them too, so the writer keeps one form per bucket.
+                    **(
+                        {"pack_tokens": accept.accept_tokens}
+                        if self._packed_result_d2h
+                        else {}
+                    ),
+                )
         # As core DSparkWorkerV2: a verify forward commits nothing to the target's
         # per-request Engram history.
         ngram = self.target_worker.model_runner.ngram_embedding_manager
@@ -514,18 +704,30 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             # which write the history's pad row alone: it skips both.
             if verify_input.seq_lens_cpu.shape[0] > 0:
                 relay = relay_pad.served_map()
-                relay.decode_step(
-                    *_relay_step(
-                        ngram.engram_hasher,
-                        relay,
-                        prev_bonus_tokens=state.bonus_tokens,
-                        accept=accept,
-                        req_pool_indices=state.req_pool_indices,
-                        index=self._relay_rows(
-                            batch, state.seq_lens.shape[0], verify_input
-                        ),
+                index = self._relay_rows(batch, state.seq_lens.shape[0], verify_input)
+                if getattr(self, "_relay_at_step_start", False):
+                    # Held for the next busy step's step-start op; any earlier
+                    # reader of the buffers or the history lands it first.
+                    relay.defer_decode_step(
+                        *_held_relay_step(
+                            ngram.engram_hasher,
+                            prev_bonus_tokens=state.bonus_tokens,
+                            accept=accept,
+                            req_pool_indices=state.req_pool_indices,
+                            index=index,
+                        )
                     )
-                )
+                else:
+                    relay.decode_step(
+                        *_relay_step(
+                            ngram.engram_hasher,
+                            relay,
+                            prev_bonus_tokens=state.bonus_tokens,
+                            accept=accept,
+                            req_pool_indices=state.req_pool_indices,
+                            index=index,
+                        )
+                    )
         elif owner is not None:
             # The device-owned history is all the deferred-commit hook would touch.
             owner.commit_accepted(
@@ -548,6 +750,10 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             seq_lens=accept.next_seq_lens,
             req_pool_indices=state.req_pool_indices,
         )
+        if realised is not None:
+            return CommitResult(
+                state=next_state, kv_fence_tail=kv_fence_tail, accept=realised
+            )
         return CommitResult(state=next_state, kv_fence_tail=kv_fence_tail)
 
     def _warmup_device_draft_ring_rows(self) -> None:
@@ -573,7 +779,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                     flat_cache_locs=zeros(padded_bs * width),
                 )
                 slots = torch.zeros((padded_bs,), dtype=torch.int64, device=self.device)
-                warmup_compiled_op(draft_ring_rows, rows, slots, *_ring_constants())
+                _warm_op(draft_ring_rows, rows, slots, *_ring_constants())
 
     def _check_int32_limits(self) -> None:
         """EAGER_INT32_INPUTS: the largest value each int32 tensor holds fits
@@ -599,6 +805,30 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         self._step_start_ring = _device_draft_ring_rows(self._block_draft_worker)
         _log_step_start_rows(True, f"block_worker ring_rows={self._step_start_ring}")
 
+    def _step_start_args(
+        self,
+        verify_window_packed: torch.Tensor,
+        seq_lens: torch.Tensor,
+        *,
+        bonus_tokens: torch.Tensor,
+        live_mask: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        width: int | None = None,
+    ) -> tuple:
+        """select_step_rows_packed's positional arguments."""
+        ring = self._step_start_ring
+        return (
+            verify_window_packed,
+            seq_lens,
+            self.num_verify_rows if width is None else width,
+            bonus_tokens,
+            live_mask,
+            self._mask_token_id,
+            self._draft_block_width,
+            req_pool_indices if ring else None,
+            _ring_constants() if ring else None,
+        )
+
     def _select_step_start_rows(
         self,
         verify_window_packed: torch.Tensor,
@@ -621,6 +851,424 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             _ring_constants() if ring else None,
         )
 
+    def _before_step_without_step_start(self) -> None:
+        # RELAY_AT_STEP_START: no step-start op takes the held relay this step.
+        if getattr(self, "_relay_at_step_start", False):
+            relay_pad.land_held()
+
+    def _select_busy_step_start_rows(
+        self,
+        verify_window_packed: torch.Tensor,
+        seq_lens: torch.Tensor,
+        *,
+        bonus_tokens: torch.Tensor,
+        live_mask: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+    ) -> StepStartRows:
+        """The busy step's step-start op, with RELAY_AT_STEP_START's held relay
+        (relay_step_rows_op) and / or STEP_START_ROW_FIELDS' draft and verify
+        row fields (step_start_fields_op) in the same program."""
+        if getattr(self, "_step_start_in_draft", False):
+            # STEP_START_IN_DRAFT: no program here; the draft program runs it.
+            deferred = self._deferred_step_start(
+                verify_window_packed,
+                seq_lens,
+                bonus_tokens=bonus_tokens,
+                live_mask=live_mask,
+                req_pool_indices=req_pool_indices,
+            )
+            key = _carry_step_key(deferred.carry)
+            if not self._step_start_in_draft_frozen:
+                return deferred
+            if key in self._step_start_in_draft_warm:
+                _count_step_start_in_draft(True, deferred.relay is not None)
+                return deferred
+            # A carry form not compiled at startup (e.g. another held relay's
+            # commit op or shares): this step takes the separate step-start op,
+            # warmed as with the flag off. Host values only, so rank-identical.
+            _log_step_start_in_draft_unwarmed(key)
+            _count_step_start_in_draft(False, deferred.relay is not None)
+        relay_flag = getattr(self, "_relay_at_step_start", False)
+        fields_flag = getattr(self, "_step_start_row_fields", False)
+        if not relay_flag and not fields_flag:
+            return self._select_step_start_rows(
+                verify_window_packed,
+                seq_lens,
+                bonus_tokens=bonus_tokens,
+                live_mask=live_mask,
+                req_pool_indices=req_pool_indices,
+            )
+        kwargs = dict(
+            bonus_tokens=bonus_tokens,
+            live_mask=live_mask,
+            req_pool_indices=req_pool_indices,
+        )
+        relay = relay_pad.served_map() if relay_flag else None
+        held = None if relay is None else relay.held()
+        fields = (
+            self._predicted_step_row_fields(seq_lens.shape[0]) if fields_flag else None
+        )
+        if held is None and fields is None:
+            return self._select_step_start_rows(
+                verify_window_packed, seq_lens, **kwargs
+            )
+        step_args = self._step_start_args(verify_window_packed, seq_lens, **kwargs)
+        # Before any path (merged or apart): no host tensor reaches an op, and a
+        # held relay stays held if one is offered.
+        step_tensors = [t for t in step_args if isinstance(t, torch.Tensor)]
+        if relay is not None:
+            relay.require_device(*step_tensors)
+        else:
+            _require_device(self.device, step_tensors)
+        if fields is not None:
+            start = self._step_start_with_fields(relay, held, step_args, fields)
+            if start is not None:
+                return start
+        if held is None:
+            return self._select_step_start_rows(
+                verify_window_packed, seq_lens, **kwargs
+            )
+        relay_args, shares, commit, mm_pad_shift = _share_held_relay(
+            relay, held, step_args
+        )
+        op_args = (relay_args, shares, step_args)
+        key = _relay_step_key(commit, mm_pad_shift, op_args)
+        if self._relay_step_frozen and key not in self._relay_step_warm:
+            # Not compiled at startup: the relay and the step-start op apart.
+            _log_relay_at_step_start(False, f"unwarmed shares={shares}")
+            relay.land_held()
+            return self._select_step_start_rows(
+                verify_window_packed, seq_lens, **kwargs
+            )
+        op = relay_pad.relay_step_rows_op(commit, mm_pad_shift)
+        start = relay.step_start_with_held(op, op_args)
+        if not self._relay_step_frozen:
+            self._relay_step_warm.add(key)
+        _log_relay_at_step_start(True, f"step_start shares={shares}")
+        return start
+
+    def _deferred_step_start(
+        self,
+        verify_window_packed: torch.Tensor,
+        seq_lens: torch.Tensor,
+        *,
+        bonus_tokens: torch.Tensor,
+        live_mask: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+    ) -> DeferredStepStart:
+        """STEP_START_IN_DRAFT: the step-start op's inputs for the draft program
+        (the held relay's, deduplicated against the step-start's, if one is held;
+        left held until the draft launch has taken them). Its ``rows`` is None:
+        step() takes the rows from the draft program's outputs."""
+        step_args = self._step_start_args(
+            verify_window_packed,
+            seq_lens,
+            bonus_tokens=bonus_tokens,
+            live_mask=live_mask,
+            req_pool_indices=req_pool_indices,
+        )
+        _require_device(
+            self.device, [t for t in step_args if isinstance(t, torch.Tensor)]
+        )
+        relay = relay_pad.served_map() if self._relay_at_step_start else None
+        held = None if relay is None else relay.held()
+        if held is None:
+            return DeferredStepStart((None, None, "", step_args), relay=None)
+        relay_args, shares, commit, mm_pad_shift = _share_held_relay(
+            relay, held, step_args
+        )
+        relay.require_device(
+            *(
+                t
+                for t in torch.utils._pytree.tree_leaves(relay_args)
+                if isinstance(t, torch.Tensor)
+            )
+        )
+        return DeferredStepStart(
+            (relay_args, (commit, mm_pad_shift), shares, step_args), relay=relay
+        )
+
+    def _warmup_step_start_in_draft(self) -> None:
+        """STEP_START_IN_DRAFT: compile, per bucket, the carried draft program
+        (without and, with RELAY_AT_STEP_START, with a held relay, in serving's
+        argument forms) and the verify program building its rows in its trace
+        (every served logits mode), and keep each bucket's draft placeholders.
+        Compiled, not run (the policies' warmup calls)."""
+        draft_policy = self._block_draft_worker._compile_policy()
+        target_policy = self._compile_policy()
+        width = self._draft_block_width
+        warmed = 0
+        pending: list = []
+        with _undeferred():
+            for padded_bs in self._bucket_sizes():
+                plain = self._plain_step_start_warm_args(padded_bs)
+                template = spec_ops.select_step_rows_packed.__wrapped__(*plain)
+                self._remember_draft_placeholders(padded_bs, width, template)
+                carries = [(None, None, "", plain)]
+                if getattr(self, "_relay_at_step_start", False):
+                    held, step_args = self._held_step_start_warm_args(padded_bs)
+                    relay_args, shares, commit, mm_pad_shift = _share_held_relay(
+                        self._relay_warmup_map(), held, step_args
+                    )
+                    carries.append(
+                        (relay_args, (commit, mm_pad_shift), shares, step_args)
+                    )
+                for carry in carries:
+                    _materialize_warm_args(carry)
+                    self._step_start_in_draft_warm.add(_carry_step_key(carry))
+                    pending.append(
+                        draft_policy._run_one(
+                            num_tokens=padded_bs * width,
+                            bs=padded_bs,
+                            mode=ForwardMode.TARGET_VERIFY,
+                            capture_hidden_mode=CaptureHiddenMode.NULL,
+                            spec_info=make_draft_block_spec_info(
+                                draft_token_num=width, device=self.device
+                            ),
+                            attn_backend=self._draft_runner.attn_backend,
+                            batch_attrs={"tpu_step_start": carry},
+                        )
+                    )
+                    warmed += 1
+                for mode in target_policy.target_verify_logits_output_modes():
+                    pending.append(
+                        target_policy._run_one(
+                            num_tokens=padded_bs * target_policy.draft_token_num,
+                            bs=padded_bs,
+                            mode=ForwardMode.TARGET_VERIFY,
+                            logits_output_mode=mode,
+                            capture_hidden_mode=CaptureHiddenMode.FULL,
+                            spec_info=target_policy.make_verify_spec_info(),
+                            batch_attrs={"tpu_rows_in_trace": True},
+                        )
+                    )
+                    warmed += 1
+        for call in pending:
+            if isinstance(call, PendingCall):
+                call.wait()
+        _log_step_start_in_draft_warm(warmed)
+
+    def _draft_block_placeholders(self, padded_bs: int, width: int):
+        """STEP_START_IN_DRAFT: per-bucket DraftBlockInputs of the step-start op's
+        output forms (zeros, allocated once at warmup): the carried draft batch's
+        fields, which its program replaces with the in-graph step-start's."""
+        cache = self.__dict__.setdefault("_draft_placeholders", {})
+        inputs = cache.get((padded_bs, width))
+        if inputs is None:
+            raise RuntimeError(
+                f"STEP_START_IN_DRAFT: no draft placeholders for bucket {padded_bs} "
+                "(not warmed at startup)"
+            )
+        return inputs
+
+    def _remember_draft_placeholders(self, padded_bs: int, width: int, start) -> None:
+        """Keep zeros of a step-start op output's draft inputs as this bucket's
+        placeholders (shape, dtype and device only)."""
+        cache = self.__dict__.setdefault("_draft_placeholders", {})
+        if (padded_bs, width) not in cache:
+            cache[(padded_bs, width)] = tree_map(torch.zeros_like, start.draft_inputs)
+
+    def _land_draft_step_start(self, logits_output) -> None:
+        """STEP_START_IN_DRAFT, after the carried draft launch: the step-start
+        outputs the draft program returned become this step's (self._step_start:
+        the rows verify and commit take), and a relay it ran is taken from the
+        held slot exactly once, its history and buffers rebound from the outputs
+        (as relay_pad.step_start_with_held does)."""
+        from sglang_tpu.models.deepseek_v41 import draft_verify_tokens
+
+        deferred = self._step_start
+        out = draft_verify_tokens.step_start_of(logits_output)
+        if out is None:
+            raise RuntimeError(
+                "STEP_START_IN_DRAFT: the carried draft returned no step-start outputs"
+            )
+        relayed, start = out
+        if (relayed is None) != (deferred.relay is None):
+            raise RuntimeError(
+                "STEP_START_IN_DRAFT: relay outputs do not match the carry"
+            )
+        if relayed is not None:
+            if deferred.relay.held() is None:
+                # Something landed the held relay between the step start and the
+                # draft launch: the draft ran it again on its pre-landing inputs.
+                raise RuntimeError(
+                    "STEP_START_IN_DRAFT: the carried relay was landed before the "
+                    "draft launch"
+                )
+            owner = deferred.relay._take_held().history_owner
+            history, seq_buf, tok_buf = relayed
+            owner.history = history
+            deferred.relay.new_seq_lens_buf = seq_buf
+            deferred.relay.output_tokens_buf = tok_buf
+        self._step_start = start
+
+    def _predicted_step_row_fields(self, padded_bs: int) -> tuple | None:
+        """STEP_START_ROW_FIELDS: ((buffers, layout) of the draft forward, the
+        same of the verify forward) as each backend last served them at this
+        bucket, or None if either has none (a fresh layout)."""
+        backend = sys.modules.get(_DSV41_BACKEND)
+        if backend is None:
+            return None
+        draft = backend.predict_row_fields(
+            self._draft_runner.attn_backend, padded_bs * self._draft_block_width
+        )
+        if draft is None:
+            return None
+        verify = backend.predict_row_fields(
+            self.target_worker.model_runner.attn_backend,
+            padded_bs * self.num_verify_rows,
+        )
+        return None if verify is None else (draft, verify)
+
+    def _step_start_fields_args(self, relay, held, step_args, fields) -> tuple:
+        """(op, key, op_args) of step_start_fields_op for this step."""
+        backend = sys.modules[_DSV41_BACKEND]
+        if held is not None:
+            relay_args, shares, commit, mm_pad_shift = _share_held_relay(
+                relay, held, step_args
+            )
+            relay_fn = relay_pad.decode_relay_op(commit, mm_pad_shift).__wrapped__
+        else:
+            relay_args, shares, relay_fn = None, "", None
+        op_args = (relay_args, shares, step_args, *fields)
+        op = spec_ops.step_start_fields_op(relay_fn, backend._row_fields_tensors)
+        return op, _relay_step_key(relay_fn, 0, op_args), op_args
+
+    def _step_start_with_fields(self, relay, held, step_args, fields):
+        """STEP_START_ROW_FIELDS: the step-start op (with the held relay, if
+        any) also computes both forwards' row fields and offers them to the
+        backends; None (the caller runs the op without them) for a
+        specialization warmup did not compile."""
+        op, key, op_args = self._step_start_fields_args(relay, held, step_args, fields)
+        if self._step_fields_frozen and key not in self._step_fields_warm:
+            _log_step_start_row_fields(False, "unwarmed")
+            return None
+        _require_device(
+            self.device,
+            [t for t in tree_flatten(op_args)[0] if isinstance(t, torch.Tensor)],
+        )
+        if held is not None:
+            start, draft_out, verify_out = relay.step_start_with_held(op, op_args)
+        else:
+            _, start, draft_out, verify_out = op(*op_args)
+        if not self._step_fields_frozen:
+            self._step_fields_warm.add(key)
+        backend = sys.modules[_DSV41_BACKEND]
+        (draft_buffers, draft_layout), (verify_buffers, verify_layout) = fields
+        block, rows = start.draft_inputs, start.rows
+        backend.offer_row_fields(
+            self._draft_runner.attn_backend,
+            block.positions,
+            block.cache_locs,
+            draft_buffers,
+            draft_layout,
+            draft_out,
+        )
+        backend.offer_row_fields(
+            self.target_worker.model_runner.attn_backend,
+            rows.flat_positions,
+            rows.flat_cache_locs,
+            verify_buffers,
+            verify_layout,
+            verify_out,
+        )
+        _log_step_start_row_fields(True, f"step_start relay={held is not None}")
+        return start
+
+    def _warmup_step_start_row_fields(self) -> None:
+        """STEP_START_ROW_FIELDS: compile step_start_fields_op per bucket for
+        every draft x verify row-field form the backends served at startup (their
+        precompile), without and (RELAY_AT_STEP_START) with the held relay, in
+        serving's forms; record the keys. Compiled, not run."""
+        backend = sys.modules.get(_DSV41_BACKEND)
+        with _undeferred():
+            warmed = self._warmup_step_start_row_fields_body(backend)
+        self._step_fields_warmed = warmed > 0
+        _log_step_start_row_fields(warmed > 0, f"warmed={warmed}")
+
+    def _warmup_step_start_row_fields_body(self, backend) -> int:
+        warmed = 0
+        for padded_bs in self._bucket_sizes() if backend is not None else ():
+            draft_forms = backend.row_fields_forms(
+                self._draft_runner.attn_backend, padded_bs * self._draft_block_width
+            )
+            verify_forms = backend.row_fields_forms(
+                self.target_worker.model_runner.attn_backend,
+                padded_bs * self.num_verify_rows,
+            )
+            for draft_form, verify_form in itertools.product(draft_forms, verify_forms):
+                fields = tuple(
+                    (
+                        tuple(
+                            torch.zeros(shape, dtype=dtype, device=device)
+                            for shape, dtype, device in buffer_forms
+                        ),
+                        layout,
+                    )
+                    for buffer_forms, layout in (draft_form, verify_form)
+                )
+                forms = [(None, self._plain_step_start_warm_args(padded_bs))]
+                if getattr(self, "_relay_at_step_start", False):
+                    held, step_args = self._held_step_start_warm_args(padded_bs)
+                    forms.append((held, step_args))
+                for held, step_args in forms:
+                    op, key, op_args = self._step_start_fields_args(
+                        self._relay_warmup_map() if held is not None else None,
+                        held,
+                        step_args,
+                        fields,
+                    )
+                    _materialize_warm_args(op_args)
+                    _warm_op(op, *op_args)
+                    self._step_fields_warm.add(key)
+                    warmed += 1
+        return warmed
+
+    def _plain_step_start_warm_args(self, padded_bs: int) -> tuple:
+        """select_step_rows_packed's arguments as a step with no held relay
+        passes them (separate buffers)."""
+
+        def zeros(*shape, dtype=None):
+            dtype = spec_int_dtype() if dtype is None else dtype
+            return torch.zeros(shape, dtype=dtype, device=self.device)
+
+        return self._step_start_args(
+            zeros(padded_bs, 2 * self.verify_window_rows + 1),
+            zeros(padded_bs),
+            bonus_tokens=zeros(padded_bs),
+            live_mask=torch.ones((padded_bs,), dtype=torch.bool, device=self.device),
+            req_pool_indices=zeros(padded_bs, dtype=torch.int64),
+        )
+
+    def _held_step_start_warm_args(self, padded_bs: int, width: int | None = None):
+        """(held relay tuple, step-start args) of a steady busy step: its carried
+        seq lens, bonus tokens and pool rows are the held step's own accept
+        outputs and rows (shared by identity)."""
+        ngram = self.target_worker.model_runner.ngram_embedding_manager
+        relay = self._relay_warmup_map()
+        accept = self._warmup_accept(padded_bs, self.num_verify_rows)
+        rows = self._device_zeros(padded_bs)
+        held = _held_relay_step(
+            ngram.engram_hasher,
+            prev_bonus_tokens=self._device_int_zeros(padded_bs),
+            accept=accept,
+            req_pool_indices=rows,
+            index=relay.write_index(torch.ones((1,), dtype=torch.int64), padded_bs),
+        )
+        step_args = self._step_start_args(
+            torch.zeros(
+                (padded_bs, 2 * self.verify_window_rows + 1),
+                dtype=spec_int_dtype(),
+                device=self.device,
+            ),
+            accept.next_seq_lens,
+            bonus_tokens=accept.bonus_tokens,
+            live_mask=torch.ones((padded_bs,), dtype=torch.bool, device=self.device),
+            req_pool_indices=rows,
+            width=width,
+        )
+        return held, step_args
+
     def _warmup_step_start_rows(self, padded_bs: int, width: int) -> None:
         # The busy step's and the idle builder's forms: window, lengths and bonus
         # in the carried dtype (spec_int_dtype), int64 pool rows (separate
@@ -630,7 +1278,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             return torch.zeros(shape, dtype=dtype, device=self.device)
 
         ring = self._step_start_ring
-        warmup_compiled_op(
+        _warm_op(
             select_step_rows_packed,
             zeros(padded_bs, 2 * self.verify_window_rows + 1),
             zeros(padded_bs),
@@ -641,6 +1289,66 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             self._draft_block_width,
             zeros(padded_bs, dtype=torch.int64) if ring else None,
             _ring_constants() if ring else None,
+        )
+        if getattr(self, "_relay_at_step_start", False):
+            self._warmup_relay_step_start(padded_bs, width)
+
+    def _warmup_relay_step_start(self, padded_bs: int, width: int) -> None:
+        """RELAY_AT_STEP_START: compile the held relay + step-start op at
+        padded_bs x width in a steady busy step's form (its carried seq lens,
+        bonus tokens and pool rows are the held step's own accept outputs and
+        rows, shared by identity) and record its key; serving takes only
+        recorded keys. Compiled, not run."""
+        relay = self._relay_warmup_map()
+        held, step_args = self._held_step_start_warm_args(padded_bs, width)
+        relay_args, shares, commit, mm_pad_shift = _share_held_relay(
+            relay, held, step_args
+        )
+        op_args = (relay_args, shares, step_args)
+        _materialize_warm_args(op_args)
+        _warm_op(relay_pad.relay_step_rows_op(commit, mm_pad_shift), *op_args)
+        self._relay_step_warm.add(_relay_step_key(commit, mm_pad_shift, op_args))
+
+    def _warmup_fused_accept_writer(self) -> None:
+        """SGLANG_TPU_DSV41_ACCEPT_IN_WRITER: the draft KV writer's fused-accept
+        forms, exactly the predicate's warm set (_fused_accept_warm_set). The
+        packed writer form stays warmed (draft precompile) for idle steps and
+        the accepts that do not fuse. Warm args as serving's
+        (spec_ops.fused_accept_warm_args, the worker's own forced-correct and
+        verify-cap tensors), built undeferred and materialised before the
+        precompile (_materialize_warm_args)."""
+        if get_disagg().disaggregation_mode == "prefill":
+            return  # a PD prefill server never verifies
+        forms = self._fused_accept_warm_set()
+        if not forms:
+            # Enabled, but no accept this server runs fuses (e.g. fixed-token
+            # simulation, or SIM_ACCEPT_COMPILED off): serving keeps the op.
+            logger.info("[dsv41] site=accept_in_writer warmed=0 forms=[]")
+            return
+        vocab_size = self.target_worker.model_runner.model_config.vocab_size
+
+        def build(variant: str, pbs: int) -> tuple[torch.Tensor, ...]:
+            # Built per form inside the precompile loop, so only one bucket's
+            # warm logits ([pbs * W, vocab] float32) is live at a time.
+            return fused_accept_warm_args(
+                variant,
+                pbs=pbs,
+                width=self.num_verify_rows,
+                vocab_size=vocab_size,
+                device=self.device,
+                forced_correct=self._simulated_correct.get((pbs, 0)),
+                num_verify_drafts=self._all_drafts[pbs],
+            )
+
+        with torch.no_grad(), _undeferred():
+            with self._block_draft_worker.draft_context():
+                self._block_draft_worker._compile_policy().precompile_draft_append_kv_fused_accept(
+                    forms, build, materialize=_materialize_warm_args
+                )
+        logger.info(
+            "[dsv41] site=accept_in_writer warmed=%d forms=%s",
+            len(forms),
+            forms,
         )
 
     def _draft_swa_candidates(
@@ -666,14 +1374,17 @@ class TpuBlockSpecWorker(TpuSpecWorker):
     def extend(
         self, batch: ScheduleBatch, *, pp_proxy_tensors: PPProxyTensors | None
     ) -> GenerationBatchResult:
-        result = self.target_worker.forward_batch_generation(
-            batch,
-            capture_hidden_mode=CaptureHiddenMode.FULL,
-            pp_proxy_tensors=pp_proxy_tensors,
-        )
+        with self.target_draws():
+            result = self.target_worker.forward_batch_generation(
+                batch,
+                capture_hidden_mode=CaptureHiddenMode.FULL,
+                pp_proxy_tensors=pp_proxy_tensors,
+            )
         relayed = False
         relayed_seq_lens = None
         if self._relay_pad:
+            tp_draws = getattr(self, "_tp_target_draws", False)
+            digest = getattr(self, "_extend_digest", None)
             synced = self._sync_target_tokens_at_cap(result.next_token_ids)
             if batch.reqs:
                 # The carried dtype at the cap (int64, int32 with
@@ -681,6 +1392,11 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 # cast the tokens at the live request count. An idle extend
                 # relays nothing: no cast (its launches stay flag off's).
                 synced = synced.to(self._spec_int_dtype)
+                if tp_draws:
+                    # TP-deterministic draws (the TP8 layout): the draw tail,
+                    # fold, pad and cast end here as one program, as
+                    # _warm_tp_extend_draw warms them.
+                    self._submit_tp_extend(synced, digest)
                 # The cap tokens' relay: one compiled op (scatter_bucket_rows).
                 relayed_seq_lens = self._relay_extend(batch, synced)
                 relayed = relayed_seq_lens is not None
@@ -745,15 +1461,15 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         return seq_lens[:live_rows]
 
     def _write_extend_draft_kv(
-        self, batch: ScheduleBatch | None, target_hidden: torch.Tensor
+        self, batch: ScheduleBatch, target_hidden: torch.Tensor
     ) -> torch.Tensor:
         """Inject an extend's [token bucket, F] target hidden into the draft
-        context KV; returns the kv_fence_tail. ``batch`` None or without
-        requests: all rows are padding (a DP rank without prompts)."""
+        context KV; returns the kv_fence_tail. ``batch`` without requests: all
+        rows are padding (a DP rank without prompts)."""
         # finalize keeps HOST_PADDED hidden at the token bucket; pad the host rows to
         # match and upload once. Padded rows write slot 0, like the target forward.
         padded_rows = target_hidden.shape[0]
-        if batch is None or not batch.reqs:
+        if not batch.reqs:
             # A DP-attention rank without prompts (DP padding relabels its batch)
             # still issues the draft KV write; all its rows are padding.
             compile_policy = self.target_worker.model_runner.compile_policy
@@ -819,23 +1535,6 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         result.next_draft_input = next_draft_input
         return result
 
-    def inject_mixed_prompt(
-        self, prompt: ScheduleBatch | None, target_hidden: torch.Tensor
-    ) -> torch.Tensor:
-        # The prompt rows of the MIXED forward, folded replay rows dropped, at the
-        # prompt's extend token bucket: as extend's write after drop_folded_rows.
-        if self.ships_pd_hidden:
-            raise NotImplementedError("A PD prefill server does not run mixed steps.")
-        return self._write_extend_draft_kv(prompt, target_hidden)
-
-    def mixed_prompt_result(
-        self,
-        prompt: ScheduleBatch,
-        result: GenerationBatchResult,
-        kv_fence_tail: torch.Tensor,
-    ) -> GenerationBatchResult:
-        return self._extend_result(prompt, result, kv_fence_tail)
-
     def _skip_rows_below_decoder_replay(
         self, batch: ScheduleBatch, positions: torch.Tensor, ring_rows: torch.Tensor
     ) -> torch.Tensor:
@@ -843,7 +1542,6 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         replay start hold no values (the target decoder skipped them); they are
         never in a draft window, and are not written to the ring either."""
         backend = self.target_worker.model_runner.attn_backend
-        # A fused mixed step's prompt part replays as its extend would.
         if (
             not getattr(backend, "decoder_replay", False)
             or batch.forward_mode != ForwardMode.EXTEND
@@ -949,7 +1647,12 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         padded_bs = state.seq_lens.shape[0]
         width = self._draft_block_width
         start = self._step_start
-        if start is not None and start.rows is rows:
+        carried = isinstance(start, DeferredStepStart)
+        if carried:
+            # STEP_START_IN_DRAFT: the draft program builds its inputs itself;
+            # the batch holds same-form placeholders (draft_step_start).
+            inputs = self._draft_block_placeholders(padded_bs, width)
+        elif start is not None and start.rows is rows:
             # Built with these rows at step start (select_step_rows_packed).
             inputs = start.draft_inputs
         else:
@@ -989,7 +1692,10 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 spec_info=self._draft_block_spec_info,
                 capture_hidden_mode=CaptureHiddenMode.NULL,
                 host_rows=host_rows,
+                **({"step_start_carry": start.carry} if carried else {}),
             )
+        if carried:
+            self._land_draft_step_start(logits_output)
         hidden = logits_output.hidden_states
         draft_tokens = logits_output.next_draft_tokens
         if hidden is None or draft_tokens is None:
@@ -1166,7 +1872,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             req_pool_indices=self._device_zeros(padded_bs),
             index=relay.write_index(torch.ones((1,), dtype=torch.int64), padded_bs),
         )
-        warmup_compiled_op(op, *args)
+        _warm_op(op, *args)
 
     def _warmup_folded_drop_draft_kv(self) -> None:
         """A folded encoder-replay extend hands the draft KV writer hidden rows
@@ -1208,99 +1914,6 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                         target_hidden=gathered, positions=positions, cache_loc=cache_loc
                     )
 
-    def _warmup_mixed_fused(self) -> None:
-        """The eager ops around a fused mixed step's MIXED forward (the forward
-        itself warms in the target policy's precompile), at every (token
-        bucket, verify bucket) it can run: the logits index upload and the
-        verify-token splice, the prompt / verify logits rows, the verify and
-        prompt hidden gathers and the prompt's draft KV write at its extend
-        bucket (never a fine bucket)."""
-        from sglang.srt.speculative.mixed_verify import mixed_verify_enabled
-        from sglang_tpu.experimental.speculative import mixed_step
-
-        if not mixed_verify_enabled():
-            return
-        runner = self.target_worker.model_runner
-        compile_policy = runner.compile_policy
-        assert isinstance(compile_policy, DecoderTpuCompilePolicy)
-        t_bucketer = compile_policy.t_bucketer
-        assert t_bucketer is not None
-        R = self.num_verify_rows
-        cap = compile_policy._extend_compile_cap()
-        vocab_size = runner.model_config.vocab_size
-        hidden_size = (
-            self._block_draft_worker._compile_policy().dflash_target_hidden_size
-        )
-        loc_dtype = compile_policy.live_cache_loc_dtype()
-        device = self.device
-
-        def upload(t: torch.Tensor) -> torch.Tensor:
-            return t.to(device, non_blocking=True)
-
-        cases = mixed_step.fused_compile_cases(
-            t_bucketer, compile_policy.b_bucketer, get_parallel().attn_tp_size
-        )
-        self._warmup_engram_device_history_mixed(cases)
-        with torch.no_grad():
-            for num_tokens, ext_cap, pbs in cases:
-                num_logit_rows = ext_cap + R * pbs
-                upload(torch.zeros((num_logit_rows,), dtype=torch.int64)).cpu()
-                ids = upload(torch.zeros((num_tokens,), dtype=torch.int64))
-                verify_tokens = torch.zeros(
-                    (pbs * R,), dtype=self._spec_int_dtype, device=device
-                )
-                mixed_step.splice_verify_tokens(
-                    ids,
-                    verify_tokens,
-                    upload(mixed_step.splice_index(num_tokens, 0, pbs * R)),
-                ).cpu()
-                logits = upload(
-                    torch.zeros((num_logit_rows, vocab_size), dtype=torch.float32)
-                )
-                logits[:cap].clone().cpu()
-                logits[ext_cap:].clone().cpu()
-                hidden = upload(
-                    torch.zeros((num_tokens, hidden_size), dtype=runner.dtype)
-                )
-                hidden[
-                    upload(mixed_step.verify_hidden_index(0, pbs, R, num_tokens))
-                ].cpu()
-                for rows in {
-                    mixed_step.inject_bucket(t_bucketer, n)
-                    for n in t_bucketer.buckets
-                    if ext_cap <= n <= num_tokens
-                }:
-                    gathered = hidden[
-                        upload(
-                            mixed_step.prompt_hidden_index(None, 0, rows, num_tokens)
-                        )
-                    ]
-                    with self._block_draft_worker.draft_context():
-                        self._block_draft_worker.write_draft_kv(
-                            target_hidden=gathered,
-                            positions=upload(torch.zeros((rows,), dtype=torch.int64)),
-                            cache_loc=upload(torch.zeros((rows,), dtype=loc_dtype)),
-                        )
-
-    def _warmup_engram_device_history_mixed(self, cases) -> None:
-        """The device Engram history's "mixed" op at every fused MIXED shape
-        (SGLANG_TPU_DSV41_ENGRAM_DEVICE_HISTORY_MIXED), so a fused mixed step
-        compiles nothing while serving."""
-        from sglang_tpu.envs import envs as tpu_envs
-
-        if not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_DEVICE_HISTORY_MIXED.get():
-            return
-        ngram = self.target_worker.model_runner.ngram_embedding_manager
-        if ngram is None or ngram.engram_hasher is None:
-            return
-        from sglang_tpu.models.deepseek_v41.engram_host import device_history
-
-        owner = device_history(ngram.engram_hasher)
-        if owner is None:
-            return
-        with torch.no_grad():
-            owner.warm_mixed(cases, self.num_verify_rows)
-
     # FIXME(junyanxu): metrics_reporter calls this on every DSPARK decode log;
     # report the block-accept estimate once the confidence budget is ported.
     def block_accept_estimate_log_suffix(self) -> str | None:
@@ -1334,6 +1947,279 @@ def _step_start_rows_decision(worker) -> bool:
         return True
     _log_step_start_rows(used, why)
     return used
+
+
+_RELAY_AT_STEP_START_LOGGED: set = set()
+
+
+def _relay_at_step_start_decision(worker) -> bool:
+    """SGLANG_TPU_DSV41_RELAY_AT_STEP_START for this worker, fixed per process: a
+    class declaring support in its own body, with RELAY_PAD (the relay it holds)
+    and STEP_START_ROWS (the op that takes it); the flag is read first (flag off
+    logs nothing) and each outcome is logged once."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_RELAY_AT_STEP_START.get():
+        return False
+    if not vars(type(worker)).get("_supports_relay_at_step_start", False):
+        used, why = False, f"unsupported_worker={type(worker).__name__}"
+    elif not worker._relay_pad:
+        used, why = False, "relay_pad_off"
+    elif not worker._step_start_rows:
+        used, why = False, "step_start_rows_off"
+    else:
+        used, why = True, "block_worker"
+    _log_relay_at_step_start(used, why)
+    return used
+
+
+def _log_relay_at_step_start(used: bool, why: str) -> None:
+    """[dsv41] site=relay_at_step_start, once per (used, why)."""
+    if (used, why) not in _RELAY_AT_STEP_START_LOGGED:
+        _RELAY_AT_STEP_START_LOGGED.add((used, why))
+        logger.info("[dsv41] site=relay_at_step_start used=%s why=%s", used, why)
+
+
+_ACCEPT_IN_WRITER_LOGGED: set = set()
+
+
+def _accept_in_writer_decision(worker) -> bool:
+    """SGLANG_TPU_DSV41_ACCEPT_IN_WRITER for this worker, fixed per process: a
+    class declaring support in its own body, with PACKED_RESULT_D2H (the writer
+    then already returns the packed result) and no linear attention (it reads
+    the accept before commit's writer); the flag is read first (flag off logs
+    nothing), each outcome logged once. Per step, _fused_accept_variant_of
+    decides which accepts fuse. With the TP rank check on (interval > 0, more
+    than one TP rank) it stays on and gates per step: a rank-check step runs
+    the standalone accept, which the digest reads before commit
+    (TpuSpecWorker._rank_check_due); the log line then says tp8_per_step=True."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_ACCEPT_IN_WRITER.get():
+        return False
+    if not vars(type(worker)).get("_supports_accept_in_writer", False):
+        used, why = False, f"unsupported_worker={type(worker).__name__}"
+    elif not worker._packed_result_d2h:
+        used, why = False, "packed_result_d2h_off"
+    elif worker._target_has_linear_attn:
+        used, why = False, "linear_attn"
+    elif worker._rank_check_runs() and worker._rank_check_interval == 1:
+        # Every step checks, so every step would take the unfused accept: the
+        # fused writers would only cost warmup and HBM.
+        used, why = False, "rank_check_every_step"
+    elif worker._rank_check_runs():
+        used, why = True, "block_worker tp8_per_step=True"
+    else:
+        used, why = True, "block_worker"
+    if (used, why) not in _ACCEPT_IN_WRITER_LOGGED:
+        _ACCEPT_IN_WRITER_LOGGED.add((used, why))
+        logger.info("[dsv41] site=accept_in_writer used=%s why=%s", used, why)
+    return used
+
+
+_DSV41_BACKEND = "sglang_tpu.models.deepseek_v41.attention_backend"
+_STEP_START_ROW_FIELDS_LOGGED: set = set()
+
+
+def _step_start_row_fields_decision(worker) -> bool:
+    """SGLANG_TPU_DSV41_STEP_START_ROW_FIELDS for this worker, fixed per process:
+    a class declaring support in its own body, with STEP_START_ROWS (the op that
+    computes them, replacing the compiled row op's); the flag is read first (flag off logs nothing), each outcome logged once."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_STEP_START_ROW_FIELDS.get():
+        return False
+    if not vars(type(worker)).get("_supports_step_start_row_fields", False):
+        used, why = False, f"unsupported_worker={type(worker).__name__}"
+    elif not worker._step_start_rows:
+        used, why = False, "step_start_rows_off"
+    else:
+        used, why = True, "block_worker"
+    _log_step_start_row_fields(used, why)
+    return used
+
+
+class DeferredStepStart:
+    """STEP_START_IN_DRAFT: a busy step's step-start, deferred to the draft
+    program. ``carry`` = (relay args or None, (commit, mm_pad_shift) or None,
+    shares, step-start args), the attention backend's tpu_step_start; ``relay``
+    = the served relay map holding the relay it carries, or None. ``rows`` is
+    None until the draft program returns them."""
+
+    __slots__ = ("carry", "relay")
+    rows = None
+
+    def __init__(self, carry: tuple, *, relay):
+        self.carry = carry
+        self.relay = relay
+
+
+_STEP_START_IN_DRAFT_LOGGED: set = set()
+
+
+def _step_start_in_draft_decision(worker) -> bool:
+    """SGLANG_TPU_DSV41_STEP_START_IN_DRAFT for this worker, fixed per process and
+    rank-identical (flags and the tracer only): the class declares support in its
+    own body; STEP_START_ROWS and STEP_START_ROW_FIELDS are on (the bodies it
+    folds); SPEC_DEVICE_ROWS is on (the forwards build their rows from device
+    positions / slots, which become in-graph values); the direct tracer compiles
+    the draft. The flag is read first (flag
+    off logs nothing); each outcome is logged once."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_STEP_START_IN_DRAFT.get():
+        return False
+    if not vars(type(worker)).get("_supports_step_start_in_draft", False):
+        used, why = False, f"unsupported_worker={type(worker).__name__}"
+    elif not worker._step_start_rows:
+        used, why = False, "step_start_rows_off"
+    elif not getattr(worker, "_step_start_row_fields", False):
+        used, why = False, "step_start_row_fields_off"
+    elif not tpu_envs.SGLANG_TPU_SPEC_DEVICE_ROWS.get():
+        used, why = False, "spec_device_rows_off"
+    elif _compile_tracer() != "direct":
+        used, why = False, f"tracer={_compile_tracer()}"
+    elif _attn_dp_size() != 1:
+        # Under attention DP the embedding runs outside the graph on the batch's
+        # input ids, which are placeholders here (the draft program builds them).
+        used, why = False, f"attn_dp_size={_attn_dp_size()}"
+    elif not _backend_carries_step_start():
+        # The metadata fields are fixed when attention_backend is imported: the
+        # flag set later would drop the carry from every program's inputs.
+        used, why = False, "backend_imported_flag_off"
+    elif _window_build(worker):
+        # A request-window forward that does not attend the slot rings takes the
+        # traced window build, which a carried draft cannot (and must not fall
+        # back per step around its collectives).
+        used, why = False, "request_window_without_verify_swa_ring"
+    else:
+        used, why = True, "block_worker"
+    if (used, why) not in _STEP_START_IN_DRAFT_LOGGED:
+        _STEP_START_IN_DRAFT_LOGGED.add((used, why))
+        logger.info("[dsv41] site=step_start_in_draft used=%s why=%s", used, why)
+    return used
+
+
+def _carry_step_key(carry: tuple) -> tuple:
+    """The step-start part of a carry's draft specialization key (relay op, pad
+    shift, shares, static argument values and tensor signatures): known at the step
+    start, before the draft forward adds its row-field buffers and layout."""
+    from sglang_tpu.models.deepseek_v41 import draft_step_start
+
+    relay_args, relay_key, shares, step_args = carry
+    return draft_step_start.key(
+        draft_step_start.StepStartCarry(
+            relay_args=relay_args,
+            relay_key=relay_key,
+            shares=shares,
+            step_args=step_args,
+            draft_buffers=(),
+            draft_layout="",
+        )
+    )
+
+
+_STEP_START_IN_DRAFT_UNWARMED: set = set()
+
+
+def _log_step_start_in_draft_unwarmed(key: tuple) -> None:
+    if key not in _STEP_START_IN_DRAFT_UNWARMED:
+        _STEP_START_IN_DRAFT_UNWARMED.add(key)
+        logger.warning(
+            "[dsv41] site=step_start_in_draft used=False reason=unwarmed key=%s "
+            "(this form takes the separate step-start op)",
+            key,
+        )
+
+
+def _backend_carries_step_start() -> bool:
+    from sglang_tpu.models.deepseek_v41 import attention_backend
+
+    return bool(getattr(attention_backend, "STEP_START_FIELDS_ON", False))
+
+
+def _window_build(worker) -> bool:
+    """Whether the draft-block / verify forwards (TARGET_VERIFY) can take the
+    request-window row build: a request window without VERIFY_SWA_RING. Static
+    (the pools and a flag), so rank-identical."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if tpu_envs.SGLANG_TPU_DSV41_VERIFY_SWA_RING.get():
+        return False
+    runners = (worker._draft_runner, worker.target_worker.model_runner)
+    return any(
+        getattr(r.attn_backend, "request_window", None) is not None for r in runners
+    )
+
+
+# Serving steps (after the startup freeze): [carried, carried with a held relay,
+# apart (unwarmed form)].
+_STEP_START_IN_DRAFT_COUNTS = [0, 0, 0]
+_STEP_START_IN_DRAFT_LOG_EVERY = 4096
+
+
+def _count_step_start_in_draft(carried: bool, held: bool) -> None:
+    """Per busy step: the step-start ran inside the draft program (carried) or
+    as its own program (apart). Logged at the first serving step and every
+    _STEP_START_IN_DRAFT_LOG_EVERY steps after (host counters only)."""
+    counts = _STEP_START_IN_DRAFT_COUNTS
+    if carried:
+        counts[0] += 1
+        counts[1] += held
+    else:
+        counts[2] += 1
+    total = counts[0] + counts[2]
+    if total == 1 or total % _STEP_START_IN_DRAFT_LOG_EVERY == 0:
+        logger.info(
+            "[dsv41] site=step_start_in_draft served steps=%d carried=%d "
+            "carried_held=%d apart=%d",
+            total,
+            counts[0],
+            counts[1],
+            counts[2],
+        )
+
+
+def _log_step_start_in_draft_warm(warmed: int) -> None:
+    logger.info("[dsv41] site=step_start_in_draft used=True why=warmed=%d", warmed)
+
+
+def _attn_dp_size() -> int:
+    from sglang.srt.runtime_context import get_parallel
+
+    return int(get_parallel().attn_dp_size)
+
+
+def _compile_tracer() -> str:
+    """The tracer compiling the forwards: 'direct' only with torch compile on (as
+    attention_backend's direct-trace check reads it)."""
+    from sglang.srt.runtime_context import get_exec
+
+    graph = get_exec().graph
+    if not graph.enable_torch_compile:
+        return "eager"
+    return str(graph.tpu_compile_tracer)
+
+
+def _log_step_start_row_fields(used: bool, why: str) -> None:
+    if (used, why) not in _STEP_START_ROW_FIELDS_LOGGED:
+        _STEP_START_ROW_FIELDS_LOGGED.add((used, why))
+        logger.info("[dsv41] site=step_start_row_fields used=%s why=%s", used, why)
+
+
+def _require_device(device, tensors) -> None:
+    """Every compiled-op input on ``device`` (a host tensor would compile its
+    own program at serve time)."""
+    want = torch.device(device)
+    for tensor in tensors:
+        got = tensor.device
+        if got.type != want.type or (
+            got.index is not None and want.index is not None and got.index != want.index
+        ):
+            raise ValueError(
+                f"a host tensor reached a step-start compiled op ({got}, worker "
+                f"on {want}); upload it first"
+            )
 
 
 def _log_step_start_rows(used: bool, why: str) -> None:
@@ -1389,9 +2275,3 @@ def _extend_ring_rows(*, ring_pool, batch: ScheduleBatch, positions: torch.Tenso
         torch.tensor(batch.prefix_lens, dtype=torch.int64) + lens, lens
     )
     return ring_pool.swa_ring_rows(slots=slots, positions=positions, ends=ends)
-
-
-def _fused_mixed() -> bool:
-    from sglang_tpu.experimental.speculative.mixed_step import fused_mixed_forward
-
-    return fused_mixed_forward()

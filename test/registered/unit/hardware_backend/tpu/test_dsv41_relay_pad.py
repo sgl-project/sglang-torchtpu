@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from torch.overrides import TorchFunctionMode
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import maybe_stub_sgl_kernel
@@ -100,25 +101,33 @@ def _seed(future_map, values):
     future_map.output_tokens_buf[:POOL] = values + 1000
 
 
+class _IndexOpRecorder(TorchFunctionMode):
+    def __init__(self, calls):
+        super().__init__()
+        self.calls = calls
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if func is torch.Tensor.index_copy_:
+            index, source = args[2], args[3]
+            self.calls.append(("index_copy", int(index.shape[0]), int(source.shape[0])))
+        elif func is torch.Tensor.__getitem__:
+            key = args[1]
+            if isinstance(key, torch.Tensor) and key.dtype == torch.int64:
+                self.calls.append(("index", int(key.shape[0])))
+        return func(*args, **kwargs)
+
+
 @contextlib.contextmanager
 def _index_ops():
-    """Records (op, index rows) of every index_copy_ and tensor gather by index."""
+    """Records (op, index rows) of every index_copy_ and tensor gather by index.
+
+    A TorchFunctionMode, not patch.object(torch.Tensor, "__getitem__"): setting and
+    deleting that dunder on the class leaves CPython's sq_item slot filled, so every
+    tensor then passes PySequence_Check and torch.tensor() of a list of 0-d tensors
+    fails in later tests of the same process (test_native_mlp_sync_cache)."""
     calls = []
-    real_copy, real_getitem = torch.Tensor.index_copy_, torch.Tensor.__getitem__
-
-    def index_copy_(self, dim, index, source):
-        calls.append(("index_copy", int(index.shape[0]), int(source.shape[0])))
-        return real_copy(self, dim, index, source)
-
-    def getitem(self, key):
-        if isinstance(key, torch.Tensor) and key.dtype == torch.int64:
-            calls.append(("index", int(key.shape[0])))
-        return real_getitem(self, key)
-
-    with (
-        patch.object(torch.Tensor, "index_copy_", index_copy_),
-        patch.object(torch.Tensor, "__getitem__", getitem),
-    ):
+    with _IndexOpRecorder(calls):
         yield calls
 
 
@@ -996,30 +1005,31 @@ def _deployment(**over):
     from sglang_tpu.models.deepseek_v41 import compile_policy
 
     values = dict(
+        tp=8,
         ep=8,
         pp=1,
         cp=1,
-        mixed_fused=False,
         dp=8,
         disagg="null",
         mixed=False,
         overlap_off=False,
         tracer="direct",
         history=True,
+        hbm="all",
+        tp_draws=True,
         post_fold=False,
         compile=True,
     )
     values.update(over)
     parallel = SimpleNamespace(
-        tp_size=8,
+        tp_size=values["tp"],
         moe_ep_size=values["ep"],
         pp_size=values["pp"],
         attn_cp_size=values["cp"],
-        attn_dp_size=8,
+        attn_dp_size=values["dp"],
     )
     return [
         patch.object(compile_policy, "get_parallel", lambda: parallel),
-        tpu_envs.SGLANG_TPU_MIXED_VERIFY_FUSED.override(values["mixed_fused"]),
         patch(
             "sglang.srt.layers.dp_attention.deployment_attn_dp_size",
             lambda: values["dp"],
@@ -1043,6 +1053,8 @@ def _deployment(**over):
         ),
         patch("sglang_tpu.experimental.is_experimental_spec", lambda algo: True),
         tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY.override(values["history"]),
+        tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM.override(values["hbm"]),
+        tpu_envs.SGLANG_TPU_SPEC_TARGET_TP_DETERMINISTIC.override(values["tp_draws"]),
         core_envs.SGLANG_OPT_DSV41_DSPARK_POST_FOLD.override(values["post_fold"]),
         core_envs.SGLANG_ENABLE_TORCH_COMPILE.override(values["compile"]),
     ]
@@ -1073,6 +1085,8 @@ def test_refused_outside_the_served_deployment():
         (_runner(dspark=False), False, {}, "not DSpark"),
         (None, True, {}, "per-request carry"),
         (None, False, {"dp": 4}, "attention is not DP 8"),
+        # DP 16 admits the launch-prep flags, not the relay pad (unchecked there).
+        (None, False, {"dp": 16, "tp": 16, "ep": 16}, "attention is not DP 8 with"),
         (None, False, {"overlap_off": True}, "overlap scheduling is off"),
         (None, False, {"mixed": True}, "mixed chunk"),
         (None, False, {"disagg": "decode"}, "disaggregated"),
@@ -1083,10 +1097,117 @@ def test_refused_outside_the_served_deployment():
         (None, False, {"ep": 4}, "MoE is not EP 8"),
         (None, False, {"pp": 2}, "pipeline parallelism"),
         (None, False, {"cp": 2}, "context parallelism"),
-        (None, False, {"mixed_fused": True}, "mixed chunk"),
     ]:
         with pytest.raises(ValueError, match=reason):
             check(runner, carries, **over)
+
+
+@pytest.mark.parametrize(
+    "history,hbm,admitted",
+    [
+        # Engram HBM + the device history (as layout 2 runs it): admitted.
+        (True, "all", True),
+        (True, "first", True),
+        # Host Engram (ENGRAM_HBM off), with or without the history flag, or HBM
+        # without the history: refused, the relay needs the device verify commit.
+        (False, "off", False),
+        (True, "off", False),
+        (False, "all", False),
+    ],
+)
+@pytest.mark.parametrize("ep", [4, 8])
+def test_tp8_layout_relay_pad_needs_the_device_history(history, hbm, admitted, ep):
+    """The shared whitelist (compile_policy._attn_tp_host_cut_layout) admits the
+    TP8 layout (tp 8, attention DP 1) for the relay pad exactly when the Engram
+    device history serves it (ENGRAM_HBM on and ENGRAM_HBM_DEVICE_HISTORY), at
+    layout 2's EP 4 and at EP 8. With host Engram the relay pad stays refused
+    with its own reason (its decode launch takes the device history's verify
+    commit), and the deployment reasons as before; without the TP8 layout flag
+    the TP8 shape is refused whatever the history."""
+    from sglang_tpu import attn_tp_runtime
+    from sglang_tpu.models.deepseek_v41 import compile_policy
+
+    def check(tp8_layout=True):
+        with contextlib.ExitStack() as stack:
+            for p in _deployment(dp=1, tp=8, ep=ep, history=history, hbm=hbm):
+                stack.enter_context(p)
+            stack.enter_context(
+                patch.object(
+                    attn_tp_runtime, "dsv41_tp8_layout_enabled", lambda: tp8_layout
+                )
+            )
+            compile_policy.check_relay_pad_config(
+                model_runner=_runner(), carries_draft_state=False
+            )
+
+    if admitted:
+        check()
+    else:
+        with pytest.raises(ValueError, match="need the relay pad") as refused:
+            check()
+        message = str(refused.value)
+        assert "only with the Engram device history" in message
+        assert "verify commit" in message and "EAGER_INT32_INPUTS" in message
+        # The deployment rules refuse the layout too (as before this change).
+        assert "attention is not DP 8" in message
+        assert ("MoE is not EP 8" in message) is (ep == 4)
+    with pytest.raises(ValueError, match="attention is not DP 8") as refused:
+        check(tp8_layout=False)
+    assert "only with the Engram device history" not in str(refused.value)
+
+
+@pytest.mark.parametrize("ep", [4, 8])
+def test_tp8_layout_relay_pad_needs_tp_draws(ep):
+    """With the device history but without SGLANG_TPU_SPEC_TARGET_TP_DETERMINISTIC
+    the TP8 relay pad is refused (its extend relays the TP-deterministic draw's cap rows);
+    DP8 never reads the TP-deterministic flag."""
+    from sglang_tpu import attn_tp_runtime
+    from sglang_tpu.models.deepseek_v41 import compile_policy
+
+    with contextlib.ExitStack() as stack:
+        for p in _deployment(dp=1, tp=8, ep=ep, tp_draws=False):
+            stack.enter_context(p)
+        stack.enter_context(
+            patch.object(attn_tp_runtime, "dsv41_tp8_layout_enabled", lambda: True)
+        )
+        with pytest.raises(ValueError, match="TP-deterministic extend draws") as r:
+            compile_policy.check_relay_pad_config(
+                model_runner=_runner(), carries_draft_state=False
+            )
+    assert "attention is not DP" not in str(r.value)
+    with contextlib.ExitStack() as stack:
+        for p in _deployment(tp_draws=False):
+            stack.enter_context(p)
+        compile_policy.check_relay_pad_config(
+            model_runner=_runner(), carries_draft_state=False
+        )
+
+
+def test_dp8_relay_admission_never_reads_the_tp8_history_predicate():
+    """DP8 (attention TP 1) admits the relay pad without consulting the TP8 relay
+    predicate (byte-identical DP8 admission)."""
+    from sglang_tpu.models.deepseek_v41 import compile_policy
+
+    with contextlib.ExitStack() as stack:
+        for p in _deployment(hbm="off"):
+            stack.enter_context(p)
+        stack.enter_context(
+            patch.object(
+                compile_policy,
+                "_tp8_engram_device_history",
+                side_effect=AssertionError("consulted"),
+            )
+        )
+        stack.enter_context(
+            patch.object(
+                compile_policy,
+                "_attn_tp_host_cut_layout",
+                side_effect=AssertionError("consulted"),
+            )
+        )
+        compile_policy.check_relay_pad_config(
+            model_runner=_runner(), carries_draft_state=False
+        )
 
 
 if __name__ == "__main__":

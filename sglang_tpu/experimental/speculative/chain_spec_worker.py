@@ -306,11 +306,12 @@ class TpuChainSpecWorker(TpuSpecWorker):
     def extend(
         self, batch: ScheduleBatch, *, pp_proxy_tensors: PPProxyTensors | None
     ) -> GenerationBatchResult:
-        result = self.target_worker.forward_batch_generation(
-            batch,
-            capture_hidden_mode=CaptureHiddenMode.FULL,
-            pp_proxy_tensors=pp_proxy_tensors,
-        )
+        with self.target_draws():
+            result = self.target_worker.forward_batch_generation(
+                batch,
+                capture_hidden_mode=CaptureHiddenMode.FULL,
+                pp_proxy_tensors=pp_proxy_tensors,
+            )
         result.next_token_ids = self.sync_target_tokens(result.next_token_ids)
         if not batch.reqs:
             # A DP-attention rank without prompts (DP padding relabels its batch)

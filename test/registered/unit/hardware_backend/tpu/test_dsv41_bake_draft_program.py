@@ -3,30 +3,27 @@
 block program, through the DSV4.1 direct tracer's public entry
 (``direct_tracer.prepare_direct_compile``) and ``direct_compile``.
 
-History (why the draft opts out of L2): with
-SGLANG_TPU_DSV41_DSPARK_MARKOV_FEWER_COLLECTIVES, the Markov op took the w1
+History (why the draft opts out of L2): with fewer collectives, the Markov op took the w1
 slice (``_tpu_markov_w1_slice``, 16160x256 bf16 on DP8) as an operand it never
 reads; MLIR lowering discards it while the deferred traversal still requires
 it, so every draft block compile took direct_compile's retain-on-missing-input
-fallback. Without L2 that fallback retains every model input (boots, c4 pair
-#6). With L2 on the draft it retained only the device inputs, dropping the
+fallback. Without L2 that fallback retains every model input (the server boots).
+With L2 on the draft it retained only the device inputs, dropping the
 baked placeholders, and libtpu aborted the draft block compile of the program
-emitting the verify tokens (P1a, ``verify_tokens_of`` = ``cat``): "has deferred
-argument cat.out[bs, 6]" (c4 j-09c7ae11-ffbf-45e2-9de3, c32
-j-0cb203a0-44fd-46cd-b694). SGLANG_TPU_DSV41_MARKOV_DROP_UNUSED_W1_SLICE (off
-by default) now removes that operand; the draft opt-out stays as a guard.
+emitting the verify tokens (DRAFT_EMITS_VERIFY_TOKENS, ``verify_tokens_of`` = ``cat``): "has deferred
+argument cat.out[bs, 6]". The Markov op no longer takes that operand; the
+draft opt-out stays as a guard.
 
 Here the stand-in lowering reproduces the discarded operand with a real
 StableHLO module (argument uses), so the real ``_live_model_input_indices``,
 ``_retain_on_missing_input`` and the baked-placeholder retry run, for every
 draft block bucket the c4 and c32 recipes warm (bs 1..64, width 5, verify rows
 bs x 6):
-- flag on, draft policy: no baking (engagement line ``used=False
-  why=draft_program`` once per graph); env off: the every-input fallback, as
+- flag on, draft policy: no baking; env off: the every-input fallback, as
   without the flag; env on: plain pruning (the slice alone), no fallback;
 - flag on, target policy: still bakes (a clean target-like graph);
 - the abort's precondition with the opt-out disabled and the env off: the
-  fallback drops the baked placeholders (with and without the P1a output);
+  fallback drops the baked placeholders (with and without the verify-tokens output);
   with the env on the baked draft prunes normally;
 - flag off and env off: every model input, in registration order.
 
@@ -272,13 +269,13 @@ def _child_main() -> None:
         )
         head.register_buffer("_tpu_markov_rank", torch.zeros(1, dtype=torch.int32))
         head.vocab_size = vocab_shard * 8
-        setattr(head, ms._FEWER, True)  # DSPARK_MARKOV_FEWER_COLLECTIVES
+        setattr(head, ms._FEWER, True)  # fewer collectives
         model.gamma = GAMMA
         setattr(model, bsc.LOADED_ATTR, True)
         return model
 
     def markov_op(*operands):
-        """The FEWER_COLLECTIVES Markov op as lowered: it reads every operand
+        """The fewer-collectives Markov op as lowered: it reads every operand
         except a w1 slice handed to it (only its shape is read in the JAX body,
         and keep_unused keeps it an operand; lowering drops its uses)."""
         w1_slice = getattr(markov_head_in_trace[0], ms._W1)
@@ -322,7 +319,7 @@ def _child_main() -> None:
             drafts = ms.sharded_drafts(model, normed, prev)
             if not emits_verify_tokens:
                 return (drafts,)
-            # P1a: the draft program also returns verify_tokens_of(r, drafts).
+            # DRAFT_EMITS_VERIFY_TOKENS: the draft program also returns verify_tokens_of(r, drafts).
             bonus = input_ids.reshape(bs, WIDTH)[:, 0]
             return (drafts, verify_tokens_of(bonus, drafts))
 
@@ -373,7 +370,7 @@ def _child_main() -> None:
         """prepare_direct_compile + direct_compile as the DSV4.1 policy does,
         then the draft block warmup of every bucket."""
         model = build_draft()
-        # SGLANG_TPU_DSV41_MARKOV_DROP_UNUSED_W1_SLICE, as prepare_markov_shard sets it.
+        # drop=False: the pre-fix op that still took the unread w1 slice.
         setattr(model.markov_head, ms._DROP, drop)
         policy = policy_for(model, draft=draft)
         with tpu_envs.SGLANG_TPU_DSV41_BAKE_SMALL_CONSTANTS.override(flag):
@@ -465,7 +462,6 @@ def _child_main() -> None:
 
     result = dict(
         draft=warm_buckets(draft=True, drop=True),
-        draft_again=warm_buckets(draft=True, drop=True),
         draft_baked=warm_buckets(draft=True, opt_out=False, drop=True),
         draft_baked_no_p1a=warm_buckets(
             draft=True, emits=False, opt_out=False, drop=True
@@ -474,7 +470,6 @@ def _child_main() -> None:
         draft_baked_env_off=warm_buckets(draft=True, opt_out=False),
         draft_baked_env_off_no_p1a=warm_buckets(draft=True, emits=False, opt_out=False),
         target=warm_buckets(draft=False, target=True),
-        opt_out_lines=[l for l in all_lines if "why=draft_program" in l],
     )
     all_lines.clear()
     result.update(
@@ -536,7 +531,7 @@ class TestBakeDraftProgram(CustomTestCase):
                 self.assertEqual(bucket["bound"], bucket["traversal_inputs"])
 
     def test_env_off_takes_the_every_input_fallback(self):
-        # MARKOV_DROP_UNUSED_W1_SLICE off: as today without L2 (c4 pair #6: boots).
+        # The pre-fix op (drop=False): the every-input fallback without L2.
         arm = self.result["draft_env_off"]
         for bucket in self._buckets("draft_env_off"):
             with self.subTest(bs=bucket["bs"]):
@@ -560,18 +555,10 @@ class TestBakeDraftProgram(CustomTestCase):
                         bucket["model_inputs"], total - bucket["baked"] - 1
                     )
 
-    def test_opt_out_line_once_per_graph(self):
-        self.assertEqual(len(self.result["opt_out_lines"]), 1)
-        self.assertIn(
-            "site=bake_small_constants used=False why=draft_program "
-            "graph=draft/forward",
-            self.result["opt_out_lines"][0],
-        )
-
     def test_baked_draft_env_off_drops_baked_placeholders(self):
-        # The abort's precondition (c4 j-09c7ae11, c32 j-0cb203a0): the draft
+        # The abort's precondition: the draft
         # bakes, the fallback retains only the device inputs, and the traversal
-        # gets none of the baked placeholders, with (P1a) and without the
+        # gets none of the baked placeholders, with (DRAFT_EMITS_VERIFY_TOKENS) and without the
         # verify-rows cat output.
         for arm, p1a in (
             ("draft_baked_env_off", True),
@@ -610,7 +597,7 @@ class TestBakeDraftProgram(CustomTestCase):
                 )
 
     def test_l2_off_env_off_input_list_unchanged(self):
-        # L2 off, MARKOV_DROP_UNUSED_W1_SLICE off: every model input, in
+        # L2 off, pre-fix op (drop=False): every model input, in
         # registration order, as before either change.
         arm = self.result["flag_off_draft"]
         for bucket in self._buckets("flag_off_draft"):

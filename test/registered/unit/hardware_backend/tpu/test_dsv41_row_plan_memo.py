@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU tests: SGLANG_TPU_DSV41_STAGEB_MEMO reuses a DSpark draft / verify forward's
+"""CPU tests: the device-row plan memo reuses a DSpark draft / verify forward's
 device-row plan (matched slot tables, row layout and upload, the row op's lifted
 inputs and specialization) across steps.
 
@@ -13,8 +13,7 @@ c4 switches on this path are on in both arms (device rows compiled, row layout
 cache, packed uploads, bounded and cached slot tables, verify SWA ring with the
 device ring table).
 
-- flag off: the memo is never consulted;
-- flag on: every metadata field bitwise equal to the flag-off build (dtype,
+- with the memo: every metadata field bitwise equal to the full build (dtype,
   shape, strides, offset, base, aliasing) over randomized multi-step sequences
   with appends, page boundaries, ring slides, retraction, slot reuse (ABA, with
   and without the same pages), bucket changes, idle <-> busy and extends in
@@ -23,8 +22,7 @@ device ring table).
 - invalidation: each guard (tables object, written tables / uploads, ring floors,
   KV-length bound, unwarmed key, check modes) sends the forward to the full
   build; a mutation check shows the differential catches a dropped guard;
-- STAGEB_MEMO_CHECK_EVERY re-derives hits and raises on a corrupted plan;
-- engagement line;
+- the engagement line counts cumulatively;
 - a host microbench (``-k microbench -s``) prints init_forward_metadata us off/on.
 
 Off TPU the compiled op runs its function eagerly (compiled_op), so the tests
@@ -76,24 +74,33 @@ C4_FLAGS = dict(
     SGLANG_TPU_SPEC_PREBUILD_SLOT_METADATA=True,
     SGLANG_TPU_SPEC_DEVICE_ROWS=True,
     SGLANG_TPU_DSV41_PACKED_METADATA=True,
-    SGLANG_TPU_DSV41_PACKED_ROW_UPLOAD=True,
-    SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE=True,
     SGLANG_TPU_DSV41_BOUNDED_SLOT_TABLES=True,
     SGLANG_TPU_DSV41_VERIFY_SWA_RING=True,
     SGLANG_TPU_DSV41_DEVICE_RING_TABLE=True,
-    SGLANG_TPU_DSV41_DEVICE_ROWS_COMPILED=True,
-    SGLANG_TPU_DSV41_SLOT_TABLE_CACHE=True,
     SGLANG_TPU_DSV41_LIFT_PACKED_VIEWS=True,
 )
 
 
+def _full_build(self, forward_batch, *, slot_tables, decoder_replay):
+    return self._full_forward_metadata(
+        forward_batch, slot_tables=slot_tables, decoder_replay=decoder_replay
+    )
+
+
+def _no_memo():
+    """Every forward takes the full build (the memo is never consulted)."""
+    return patch.object(ab.DSV41TPUAttnBackend, "_memo_forward_metadata", _full_build)
+
+
 def _flags(memo: bool, **extra):
-    values = dict(C4_FLAGS, SGLANG_TPU_DSV41_STAGEB_MEMO=memo)
+    values = dict(C4_FLAGS)
     values.update(extra)
     stack = contextlib.ExitStack()
     for k, v in values.items():
         stack.enter_context(_env(k, v))
     stack.enter_context(patch.object(ab, "_compiled_rows_device", return_value=True))
+    if not memo:
+        stack.enter_context(_no_memo())
     return stack
 
 
@@ -103,9 +110,9 @@ def _reset():
     ab._COMPILED_ROWS_LOGGED.clear()
     ab._COMPILED_ROWS_WARM.clear()
     ab._COMPILED_ROWS_STATE[:] = [False, 0]
-    for k in ("hit", "miss", "bypass", "checked"):
-        ab._STAGEB_MEMO_STATS[k] = 0
-    ab._STAGEB_MEMO_STATS["logged_hit"] = False
+    for k in ("hit", "miss", "bypass"):
+        ab._ROW_PLAN_MEMO_STATS[k] = 0
+    ab._ROW_PLAN_MEMO_STATS["logged_hit"] = False
 
 
 @pytest.fixture(autouse=True)
@@ -358,7 +365,7 @@ def _replay(events, memo, seed=0, **extra):
                 metas.extend(_idle(draft_be, target_be, e[1]))
             elif kind == "step":
                 metas.extend(_step(pool, draft_be, target_be, e[1]))
-    return metas, rec.keys, dict(ab._STAGEB_MEMO_STATS)
+    return metas, rec.keys, dict(ab._ROW_PLAN_MEMO_STATS)
 
 
 def _leaves(meta):
@@ -412,24 +419,6 @@ def _assert_runs_equal(off, on):
         _assert_same(a, b, where=f"forward {i}")
     # The same row-op calls with the same specializations, in order.
     assert k_off == k_on
-
-
-# --------------------------------------------------------------------------
-# Off is inert
-# --------------------------------------------------------------------------
-
-
-def test_flag_off_never_consults_the_memo():
-    boom = AssertionError("memo consulted with the flag off")
-    with (
-        patch.object(ab, "_stageb_key", side_effect=boom),
-        patch.object(
-            ab.DSV41TPUAttnBackend, "_memo_forward_metadata", side_effect=boom
-        ),
-    ):
-        metas, keys, stats = _replay(_events(0, 30), memo=False)
-    assert metas and keys
-    assert stats["hit"] == stats["miss"] == stats["bypass"] == 0
 
 
 # --------------------------------------------------------------------------
@@ -496,9 +485,9 @@ def test_extend_in_between_is_not_memoized():
                     encoder_swa_row_floor=None,
                     spec_info=None,
                 )
-                bypass = ab._STAGEB_MEMO_STATS["bypass"]
+                bypass = ab._ROW_PLAN_MEMO_STATS["bypass"]
                 draft_be.init_forward_metadata(ext)
-                assert ab._STAGEB_MEMO_STATS["bypass"] == bypass + 1
+                assert ab._ROW_PLAN_MEMO_STATS["bypass"] == bypass + 1
     for i, (a, b) in enumerate(zip(off[0], on_metas)):
         _assert_same(a, b, where=f"forward {i}")
 
@@ -559,7 +548,7 @@ def test_every_serving_specialization_was_warmed():
                 _step(pool, draft_be, target_be, e[1])
     assert ab._COMPILED_ROWS_STATE[1] == 0  # no unwarmed fallback
     assert rec.keys and set(rec.keys) <= warm
-    assert ab._STAGEB_MEMO_STATS["hit"] > 0
+    assert ab._ROW_PLAN_MEMO_STATS["hit"] > 0
 
 
 # --------------------------------------------------------------------------
@@ -571,9 +560,9 @@ def _two_steps(pool, draft_be, target_be, slots, between=None):
     _step(pool, draft_be, target_be, slots)
     if between is not None:
         between()
-    before = dict(ab._STAGEB_MEMO_STATS)
+    before = dict(ab._ROW_PLAN_MEMO_STATS)
     out = _step(pool, draft_be, target_be, slots)
-    after = ab._STAGEB_MEMO_STATS
+    after = ab._ROW_PLAN_MEMO_STATS
     return out, after["hit"] - before["hit"], after["miss"] - before["miss"]
 
 
@@ -616,9 +605,9 @@ def test_guard_sends_the_forward_to_the_full_build(event):
         _step(pool, d, t, slots)
         between()
         off_pool = pool  # the full build of the same state, memo off
-        before = dict(ab._STAGEB_MEMO_STATS)
+        before = dict(ab._ROW_PLAN_MEMO_STATS)
         on = _step(pool, d, t, slots)
-        hits = ab._STAGEB_MEMO_STATS["hit"] - before["hit"]
+        hits = ab._ROW_PLAN_MEMO_STATS["hit"] - before["hit"]
     # valid_from moves only the draft's ring floors (the target has none).
     expect_hits = 1 if event == "valid_from" else 0
     assert hits == expect_hits
@@ -652,27 +641,27 @@ def test_written_upload_is_not_reused():
     pool, d, t = _fresh_pair()
     with _flags(True), _recording():
         _step(pool, d, t, [4])
-        plan = next(iter(d._stageb_memo.values()))
+        plan = next(iter(d._row_plan_memo.values()))
         plan.buffers[0].add_(0)  # an in-place write: same values, new _version
-        before = ab._STAGEB_MEMO_STATS["hit"]
+        before = ab._ROW_PLAN_MEMO_STATS["hit"]
         _step(pool, d, t, [4])
-    assert ab._STAGEB_MEMO_STATS["hit"] - before == 1  # the target only
+    assert ab._ROW_PLAN_MEMO_STATS["hit"] - before == 1  # the target only
 
 
 def test_kv_bound_past_the_tables_takes_the_full_build():
     """A forward whose length bound passes the tables' gathered bound falls back
-    (the full build rebuilds, or raises with BOUNDED_SLOT_TABLES_CHECK)."""
+    (the full build rebuilds)."""
     pool, d, t = _fresh_pair()
     with _flags(True), _recording():
         _step(pool, d, t, [4])
-        tables = d._stageb_memo[next(iter(d._stageb_memo))].tables
+        tables = d._row_plan_memo[next(iter(d._row_plan_memo))].tables
         fb = _spec_batch(pool, [4], DRAFT_W, draft=True)
         fb.seq_lens_cpu = torch.tensor([tables.bound_tokens + 1])
         slot_metadata.prepare(d, torch.tensor([4]), kv_len_bound=_bound(pool, [4]))
-        before = dict(ab._STAGEB_MEMO_STATS)
+        before = dict(ab._ROW_PLAN_MEMO_STATS)
         d.init_forward_metadata(fb)
-    assert ab._STAGEB_MEMO_STATS["hit"] == before["hit"]
-    assert ab._STAGEB_MEMO_STATS["miss"] == before["miss"] + 1
+    assert ab._ROW_PLAN_MEMO_STATS["hit"] == before["hit"]
+    assert ab._ROW_PLAN_MEMO_STATS["miss"] == before["miss"] + 1
 
 
 def test_unwarmed_key_after_freeze_falls_back():
@@ -681,31 +670,9 @@ def test_unwarmed_key_after_freeze_falls_back():
         _step(pool, d, t, [4])
         ab.freeze_compiled_rows()
         ab._COMPILED_ROWS_WARM.clear()  # as if the key had never been compiled
-        with patch.object(ab, "_stageb_run", side_effect=AssertionError("served")):
+        with patch.object(ab, "_row_plan_run", side_effect=AssertionError("served")):
             _step(pool, d, t, [4])
     assert ab._COMPILED_ROWS_STATE[1] == 2  # both took the traced build, logged
-
-
-@pytest.mark.parametrize(
-    "flag",
-    [
-        "SGLANG_TPU_SPEC_DEVICE_ROWS_CHECK",
-        "SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE_CHECK_EVERY",
-    ],
-)
-def test_check_modes_bypass(flag):
-    pool, d, t = _fresh_pair()
-    value = 1 if flag.endswith("EVERY") else True
-    with (
-        _flags(True, **{flag: value}),
-        _recording(),
-        patch.object(ab, "_check_device_rows"),
-        patch.object(ab, "_check_row_layout"),
-    ):
-        _step(pool, d, t, [4])
-        _step(pool, d, t, [4])
-    s = ab._STAGEB_MEMO_STATS
-    assert s["hit"] == s["miss"] == 0 and s["bypass"] == 4
 
 
 # --------------------------------------------------------------------------
@@ -719,7 +686,7 @@ def test_differential_catches_a_dropped_guard():
     events = [("admit", 3, 3000), ("advance", 3, 2), ("step", [3])]
     events += [("reuse", 3, 9000, False), ("advance", 3, 2), ("step", [3])]
     off = _replay(events, memo=False)
-    with patch.object(ab, "_stageb_plan_stale", lambda plan, *a, **k: (None, plan)):
+    with patch.object(ab, "_row_plan_stale", lambda plan, *a, **k: (None, plan)):
         broken = _replay(events, memo=True)
     with pytest.raises(AssertionError):
         _assert_runs_equal(off, broken)
@@ -727,37 +694,28 @@ def test_differential_catches_a_dropped_guard():
 
 
 # --------------------------------------------------------------------------
-# Check mode and engagement
+# Engagement
 # --------------------------------------------------------------------------
 
 
-def test_check_every_rederives_hits():
-    events = _events(5)
-    off = _replay(events, memo=False, seed=5)
-    on = _replay(events, memo=True, seed=5, SGLANG_TPU_DSV41_STAGEB_MEMO_CHECK_EVERY=1)
-    _assert_runs_equal(off, on)
+def test_engagement_line_is_cumulative_not_the_sampled_event(caplog):
+    """A miss that lands on a sampled (every-1000th) forward must not read used=False."""
+    from sglang_tpu.models.deepseek_v41 import attention_backend as ab
 
-
-def test_check_every_raises_on_a_corrupted_plan():
-    pool, d, t = _fresh_pair()
-    with (
-        _flags(True, SGLANG_TPU_DSV41_STAGEB_MEMO_CHECK_EVERY=1),
-        _recording(),
-    ):
-        _step(pool, d, t, [4])
-        key = next(iter(d._stageb_memo))
-        d._stageb_memo[key] = d._stageb_memo[key]._replace(layout_str="ring=1;ratios=")
-        with pytest.raises(AssertionError, match="Stage B memo hit differs"):
-            _step(pool, d, t, [4])
-
-
-def test_engagement_line(caplog):
-    pool, d, t = _fresh_pair()
-    with _flags(True), _recording(), caplog.at_level("INFO"):
-        _step(pool, d, t, [4])
-        _step(pool, d, t, [4])
-    assert "[dsv41] site=stageb_memo used=False why=first hit=0 miss=1" in caplog.text
-    assert "[dsv41] site=stageb_memo used=True why=hit hit=1 miss=2" in caplog.text
+    s = ab._ROW_PLAN_MEMO_STATS
+    saved = dict(s)
+    try:
+        s.update(hit=959, miss=40, logged_hit=True, last_miss="")
+        s["miss"] += 1  # the 1000th forward is a miss
+        with caplog.at_level("INFO"):
+            ab._log_row_plan_memo(False, "tables")
+        assert (
+            "[dsv41] site=stageb_memo used=True hit=959 miss=41 hit_rate=0.959 "
+            "last_miss=tables" in caplog.text
+        )
+    finally:
+        s.clear()
+        s.update(saved)
 
 
 # --------------------------------------------------------------------------
@@ -821,26 +779,27 @@ def test_microbench_host_us(capsys):
         stack.enter_context(patch.object(ab, "_ROW_FIELDS_OP", None))
         for block in range(steps // 25):
             for memo in (False, True):
-                os.environ["SGLANG_TPU_DSV41_STAGEB_MEMO"] = "1" if memo else "0"
                 pool, (d, t) = pools[memo], pairs[memo]
-                for _ in range(25):
-                    pool.advance(3, 4)
-                    host = torch.tensor([3])
-                    bound = _bound(pool, [3])
-                    for be, kind, width in (
-                        (d, "draft", DRAFT_W),
-                        (t, "verify", VERIFY_W),
-                    ):
-                        slot_metadata.prepare(
-                            be, host, reuse=be is t, kv_len_bound=bound
-                        )
-                        fb = _spec_batch(pool, [3], width, draft=be is d)
-                        with direct():
-                            t0 = time.perf_counter_ns()
-                            be.init_forward_metadata(fb)
-                            dt = time.perf_counter_ns() - t0
-                        if block:
-                            times[(kind, memo)].append(dt)
+                arm = contextlib.nullcontext() if memo else _no_memo()
+                with arm:
+                    for _ in range(25):
+                        pool.advance(3, 4)
+                        host = torch.tensor([3])
+                        bound = _bound(pool, [3])
+                        for be, kind, width in (
+                            (d, "draft", DRAFT_W),
+                            (t, "verify", VERIFY_W),
+                        ):
+                            slot_metadata.prepare(
+                                be, host, reuse=be is t, kv_len_bound=bound
+                            )
+                            fb = _spec_batch(pool, [3], width, draft=be is d)
+                            with direct():
+                                t0 = time.perf_counter_ns()
+                                be.init_forward_metadata(fb)
+                                dt = time.perf_counter_ns() - t0
+                            if block:
+                                times[(kind, memo)].append(dt)
     with capsys.disabled():
         total = {False: 0.0, True: 0.0}
         for kind in ("draft", "verify"):
@@ -854,9 +813,9 @@ def test_microbench_host_us(capsys):
         print(
             f"[stageb_memo bench] per cycle: off {total[False]:.1f} us, on "
             f"{total[True]:.1f} us, saved {total[False] - total[True]:.1f} us; "
-            f"stats {ab._STAGEB_MEMO_STATS}"
+            f"stats {ab._ROW_PLAN_MEMO_STATS}"
         )
-    assert ab._STAGEB_MEMO_STATS["hit"] > 0
+    assert ab._ROW_PLAN_MEMO_STATS["hit"] > 0
 
 
 def test_differential_catches_a_dropped_floor_guard():
@@ -865,14 +824,14 @@ def test_differential_catches_a_dropped_floor_guard():
     events = [("admit", 3, 3000), ("advance", 3, 2), ("step", [3])]
     events += [("reuse", 3, 3004, True), ("advance", 3, 2), ("step", [3])]
     off = _replay(events, memo=False)
-    real = ab._stageb_plan_stale
+    real = ab._row_plan_stale
 
     def no_floor_guard(plan, fb, tables, swa, slots):
         if swa is not None:
             plan = plan._replace(swa_version=swa._version)
         return real(plan, fb, tables, swa, slots)
 
-    with patch.object(ab, "_stageb_plan_stale", no_floor_guard):
+    with patch.object(ab, "_row_plan_stale", no_floor_guard):
         broken = _replay(events, memo=True)
     assert broken[2]["hit"] >= 1
     with pytest.raises(AssertionError):
@@ -887,12 +846,12 @@ def test_target_without_a_usable_bound_takes_the_full_build(bound):
     pool, d, t = _fresh_pair()
     with _flags(True), _recording():
         _step(pool, d, t, [4])
-        plan = t._stageb_memo[next(iter(t._stageb_memo))]
+        plan = t._row_plan_memo[next(iter(t._row_plan_memo))]
         assert plan.ring_gate_tokens is not None
         if bound == "ring_gate":
             # A plan with a ring gate below the bound (a narrower table).
-            key = next(iter(t._stageb_memo))
-            t._stageb_memo[key] = plan._replace(
+            key = next(iter(t._row_plan_memo))
+            t._row_plan_memo[key] = plan._replace(
                 ring_gate_tokens=pool.seq[4], tables=plan.tables
             )
         host = torch.tensor([4])
@@ -900,74 +859,37 @@ def test_target_without_a_usable_bound_takes_the_full_build(bound):
         fb = _spec_batch(pool, [4], VERIFY_W, draft=False)
         if bound == "missing":
             fb.seq_lens_cpu = None
-        before = dict(ab._STAGEB_MEMO_STATS)
-        with patch.object(ab, "_stageb_run", side_effect=AssertionError("served")):
+        before = dict(ab._ROW_PLAN_MEMO_STATS)
+        with patch.object(ab, "_row_plan_run", side_effect=AssertionError("served")):
             try:
                 t.init_forward_metadata(fb)
             except AssertionError:
                 raise
             except Exception:
                 pass  # the full build's own handling of a missing bound
-    assert ab._STAGEB_MEMO_STATS["hit"] == before["hit"]
+    assert ab._ROW_PLAN_MEMO_STATS["hit"] == before["hit"]
 
 
 # --------------------------------------------------------------------------
-# Review fixes: check mode preconditions, LIFT_PACKED_VIEWS in the key,
-# no spec_info
+# Review fixes: LIFT_PACKED_VIEWS in the key, no spec_info
 # --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("why", ["unwarmed", "not_device"])
-def test_check_every_falls_back_where_the_op_may_not_serve(why):
-    """CHECK_EVERY takes the same preconditions as a hit: an unwarmed key after
-    the freeze, or a forward the compiled op does not serve, falls back to the
-    full build (no false mismatch) and matches the flag-off build."""
-    pool, d, t = _fresh_pair()
-    with _flags(True, SGLANG_TPU_DSV41_STAGEB_MEMO_CHECK_EVERY=1), _recording():
-        _step(pool, d, t, [4])
-        if why == "unwarmed":
-            ab.freeze_compiled_rows()
-            ab._COMPILED_ROWS_WARM.clear()
-            on = _step(pool, d, t, [4])
-        else:
-            with patch.object(ab, "_compiled_rows_device", return_value=False):
-                on = _step(pool, d, t, [4])
-    s = ab._STAGEB_MEMO_STATS
-    assert s["checked"] == 0 and s["hit"] == 0
-    _reset()
-    ref_pool = Pool(0)
-    ref_pool.admit(4, 3000)
-    ctx = (
-        patch.object(ab, "_compiled_rows_device", return_value=False)
-        if why == "not_device"
-        else contextlib.nullcontext()
-    )
-    with _flags(False), _recording(), ctx:
-        ref_d, ref_t = _backend(ref_pool, True), _backend(ref_pool, False)
-        _step(ref_pool, ref_d, ref_t, [4])
-        if why == "unwarmed":
-            ab.freeze_compiled_rows()
-            ab._COMPILED_ROWS_WARM.clear()
-        ref = _step(ref_pool, ref_d, ref_t, [4])
-    for a, b in zip(ref, on):
-        _assert_same(a, b, where=why)
-
-
-def test_check_hit_keeps_the_refreshed_plan_most_recent():
-    """A check hit stores the plan it checked (floors _version refreshed after a
-    write to another slot) and moves it to the LRU end."""
+def test_hit_keeps_the_refreshed_plan_most_recent():
+    """A hit stores the plan it served (floors _version refreshed after a write
+    to another slot) and moves it to the LRU end."""
     pool, d, t = _fresh_pair()
     pool.admit(6, 2000)
-    with _flags(True, SGLANG_TPU_DSV41_STAGEB_MEMO_CHECK_EVERY=1), _recording():
+    with _flags(True), _recording():
         _step(pool, d, t, [4])
         _step(pool, d, t, [6])  # a second plan, now the most recent
         pool.valid_from[torch.tensor([9])] = torch.tensor([5])
-        _step(pool, d, t, [4])  # check hit on the first plan
-    key = next(reversed(d._stageb_memo))
+        _step(pool, d, t, [4])  # hit on the first plan
+    key = next(reversed(d._row_plan_memo))
     assert key[4] == (4,)
-    plan = d._stageb_memo[key]
+    plan = d._row_plan_memo[key]
     assert plan.swa_version == pool.valid_from._version
-    assert ab._STAGEB_MEMO_STATS["hit"] == 2  # draft + target, both checked
+    assert ab._ROW_PLAN_MEMO_STATS["hit"] == 2  # draft + target
 
 
 def test_lift_packed_views_is_part_of_the_key():
@@ -975,10 +897,10 @@ def test_lift_packed_views_is_part_of_the_key():
     with _flags(True), _recording():
         _step(pool, d, t, [4])
         with _env("SGLANG_TPU_DSV41_LIFT_PACKED_VIEWS", False):
-            before = dict(ab._STAGEB_MEMO_STATS)
+            before = dict(ab._ROW_PLAN_MEMO_STATS)
             on = _step(pool, d, t, [4])
-            assert ab._STAGEB_MEMO_STATS["hit"] == before["hit"]
-            assert ab._STAGEB_MEMO_STATS["miss"] == before["miss"] + 2
+            assert ab._ROW_PLAN_MEMO_STATS["hit"] == before["hit"]
+            assert ab._ROW_PLAN_MEMO_STATS["miss"] == before["miss"] + 2
     with _flags(False, SGLANG_TPU_DSV41_LIFT_PACKED_VIEWS=False), _recording():
         ref = _step(pool, _backend(pool, True), _backend(pool, False), [4])
     for a, b in zip(ref, on):
@@ -1004,16 +926,16 @@ def test_verify_without_spec_info_bypasses():
             except Exception as e:  # the full build's own handling
                 return None, type(e)
             finally:
-                run.stats = dict(ab._STAGEB_MEMO_STATS)
+                run.stats = dict(ab._ROW_PLAN_MEMO_STATS)
 
     off = run(False)
-    with patch.object(ab, "_stageb_plan_stale", side_effect=AssertionError):
+    with patch.object(ab, "_row_plan_stale", side_effect=AssertionError):
         on = run(True)
     assert run.stats["bypass"] == 1 and run.stats["hit"] == run.stats["miss"] == 0
     assert off[1] == on[1]
     if off[0] is not None:
         _assert_same(off[0], on[0])
-    assert ab._stageb_key(
+    assert ab._row_plan_key(
         FB(
             forward_mode=ForwardMode.TARGET_VERIFY,
             batch_size=1,

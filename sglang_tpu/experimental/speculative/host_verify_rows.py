@@ -55,7 +55,7 @@ def host_verify_rows(
     from sglang_tpu.dflash_utils_tpu import _select_verify_cache_locs
 
     # The device selector's math, uncompiled: the same function the compiled op
-    # wraps, so the mirror follows SGLANG_TPU_SPEC_ROW_GUARDS exactly. Never the
+    # wraps, so the mirror follows it exactly. Never the
     # @compiled_op itself: on TPU it would compile a host-tensor specialization at
     # serving time (fail_on_recompile).
     steps = torch.arange(num_rows, dtype=torch.int64)

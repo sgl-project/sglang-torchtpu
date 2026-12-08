@@ -327,6 +327,330 @@ class TestBucketPicker(CustomTestCase):
         self.assertIsNone(self._pick(dp=8, rows=[3] * 8, mode=ForwardMode.DECODE))
 
 
+class TestDecoderTailCap(CustomTestCase):
+    """SGLANG_TPU_DSV41_DECODER_TAIL_CAP: no full-width decoder bucket (decT)
+    above 512 tokens. Serving picks go through the policy's prepare_forward_batch
+    (the base bucketing stood in by a pad to the DP-shared token bucket) and are
+    compared against the warmup grid _precompile_extend builds."""
+
+    BUCKETS = [512, 1024, 2048, 4096]
+    ALL = ("dec0", "dec128", "dec256", "dec512", "decT")
+
+    def setUp(self):
+        from sglang_tpu.models.deepseek_v41 import compile_policy
+
+        # One engagement line per process: let each test see its own.
+        compile_policy._LOGGED_DECODER_TAIL_CAP = False
+
+    def _gate(self, on: bool):
+        from sglang_tpu.envs import envs as tpu_envs
+
+        return tpu_envs.SGLANG_TPU_DSV41_DECODER_TAIL_CAP.override(on)
+
+    def _policy(self, *, b_max=64):
+        from sglang_tpu.compilation.bucketer import Bucketer
+        from sglang_tpu.models.deepseek_v41 import compile_policy
+
+        policy = object.__new__(compile_policy.DeepseekV4DecoderTpuCompilePolicy)
+        policy.model_runner = SimpleNamespace(
+            attn_backend=SimpleNamespace(decoder_replay=True),
+            is_draft_worker=False,
+            model=SimpleNamespace(vision=None),
+        )
+        policy.t_bucketer = Bucketer(name="Token", buckets=list(self.BUCKETS))
+        policy.b_bucketer = Bucketer(name="Bs", buckets=[1, b_max])
+        policy._embeds_outside_graph = False
+        policy._embed_rows_pending = False  # EMBED_ROWS off (set by __init__)
+        policy._embed_rows_max_tokens = 0
+        return policy
+
+    def _dp(self, size):
+        from unittest.mock import patch
+
+        from sglang_tpu.models.deepseek_v41 import compile_policy
+
+        return patch.object(
+            compile_policy,
+            "get_parallel",
+            return_value=SimpleNamespace(attn_dp_size=size),
+        )
+
+    # ------------------------------------------------------------ warmup grid
+
+    def _extend_grid(self) -> set:
+        """(token bucket, variant) pairs _precompile_extend warms."""
+        from unittest.mock import MagicMock, patch
+
+        from sglang.srt.model_executor.forward_batch_info import LogitsOutputMode
+        from sglang.srt.runtime_context import get_parallel
+        from sglang_tpu.compilation import decoder_compile_policy
+
+        policy = self._policy()
+        policy._extend_compile_cases = lambda: [
+            (t, 64, ForwardMode.EXTEND) for t in self.BUCKETS
+        ]
+        policy._extend_cp_compile_items = lambda: []
+        policy._warmup_logits_output_modes = lambda bs: (LogitsOutputMode.FULL_VOCAB,)
+        policy._run_one = MagicMock(return_value=None)
+        policy._record_compile_step = lambda pending_call, **kw: pending_call
+        with (
+            patch.object(
+                decoder_compile_policy, "_get_hbm_usage_mb", return_value=None
+            ),
+            get_parallel().override(tp_rank=1),
+        ):
+            policy._precompile_extend()
+        return {
+            (c.kwargs["num_tokens"], c.kwargs["variant"])
+            for c in policy._run_one.call_args_list
+        }
+
+    def _extend_full_grid(self) -> set:
+        """(token bucket, variant) pairs the spec target's EXTEND(FULL) warms."""
+        from unittest.mock import MagicMock, patch
+
+        from sglang.srt.runtime_context import get_parallel
+        from sglang_tpu.compilation import spec_decode_compile_policy as spec
+
+        policy = self._policy()
+        policy._extend_compile_cap = lambda: 64
+        policy.make_null_spec_info = lambda: None
+        policy._run_one = MagicMock(return_value=None)
+        with (
+            patch.object(spec, "_get_hbm_usage_mb", return_value=None),
+            get_parallel().override(tp_rank=1),
+        ):
+            spec.BaseSpecDecodeCompilePolicyMixin._precompile_extend_full(policy)
+        return {
+            (c.kwargs["num_tokens"], c.kwargs["variant"])
+            for c in policy._run_one.call_args_list
+        }
+
+    def test_gate_off_warms_dect_everywhere(self):
+        want = {(t, v) for t in self.BUCKETS for v in self.ALL}
+        with self._gate(False):
+            self.assertEqual(self._extend_grid(), want)
+            self.assertEqual(self._extend_full_grid(), want)
+
+    def test_gate_on_drops_dect_above_512(self):
+        want = {(t, v) for t in self.BUCKETS for v in self.ALL} - {
+            (1024, "decT"),
+            (2048, "decT"),
+            (4096, "decT"),
+        }
+        with self._gate(True):
+            self.assertEqual(self._extend_grid(), want)
+            self.assertEqual(self._extend_full_grid(), want)
+
+    # ---------------------------------------------------- serving preparation
+
+    def _prepare(self, policy, fb, *, dp):
+        """DeepseekV4DecoderTpuCompilePolicy.prepare_forward_batch with the base
+        bucketing replaced by a pad to the DP-shared token bucket."""
+        from unittest.mock import patch
+
+        from sglang_tpu.compilation.decoder_compile_policy import (
+            DecoderTpuCompilePolicy,
+        )
+
+        def pad(self, forward_batch):
+            counts = getattr(forward_batch, "global_num_tokens_cpu", None) or [
+                int(forward_batch.input_ids.shape[0])
+            ]
+            t = self.t_bucketer.next_bucket(max(counts))
+            ids = forward_batch.input_ids
+            forward_batch.input_ids = torch.cat([ids, ids.new_zeros(t - ids.shape[0])])
+
+        with (
+            patch.object(DecoderTpuCompilePolicy, "prepare_forward_batch", pad),
+            self._dp(dp),
+        ):
+            policy.prepare_forward_batch(fb)
+        t = int(fb.input_ids.shape[0])
+        bucket = fb.decoder_rows_bucket
+        if bucket is None:
+            return (t, None)
+        return (t, "decT" if bucket == t else f"dec{bucket}")
+
+    def _extend(self, lens, *, rows, global_tokens=None):
+        """A real rank's extend batch: fresh prompts of ``lens`` tokens."""
+        total = sum(lens)
+        return SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            decoder_rows_bucket=None,
+            global_decoder_rows=rows,
+            global_num_tokens_cpu=global_tokens,
+            input_ids=torch.zeros(total, dtype=torch.int64),
+            input_embeds=None,
+            extend_prefix_lens_cpu=[0] * len(lens),
+            extend_seq_lens_cpu=list(lens),
+            encoder_swa_row_floor=None,
+            decoder_fill_lens=None,
+        )
+
+    def _idle_rank(self, policy, *, rows, global_tokens):
+        """An idle DP rank, materialized as the one-request dummy extend
+        (forward_batch_info: relabel to EXTEND, then the policy's
+        materialize_dp_idle_extend)."""
+        fb = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            decoder_rows_bucket=None,
+            global_decoder_rows=rows,
+            global_num_tokens_cpu=global_tokens,
+            seq_lens=torch.empty((0,), dtype=torch.int64),
+            seq_lens_cpu=None,
+            input_ids=torch.empty((0,), dtype=torch.int64),
+            input_embeds=None,
+            out_cache_loc=None,
+            req_pool_indices=None,
+            sampling_info=None,
+        )
+        self.assertTrue(policy.materialize_dp_idle_extend(fb, max(global_tokens)))
+        return fb
+
+    def _dp_pair(self, lens, *, with_counts):
+        from sglang_tpu.models.deepseek_v41.decoder_replay import (
+            DECODER_REPLAY_WINDOW,
+        )
+
+        policy = self._policy()
+        tokens = [sum(lens), 0]
+        rows = (
+            [sum(min(n, DECODER_REPLAY_WINDOW) for n in lens), 0]
+            if with_counts
+            else None
+        )
+        real = self._prepare(
+            policy, self._extend(lens, rows=rows, global_tokens=tokens), dp=2
+        )
+        idle = self._prepare(
+            policy, self._idle_rank(policy, rows=rows, global_tokens=tokens), dp=2
+        )
+        return real, idle
+
+    def test_gate_on_dp_pair_signatures_are_warmed(self):
+        with self._gate(True):
+            grid = self._extend_grid()
+            cases = {
+                # 4 prompts at 4096: 4 x 128 rows.
+                (1500, 1500, 900, 100): (4096, "dec512"),
+                (3000, 900): (4096, "dec256"),
+                (1800,): (2048, "dec128"),
+                (700, 200): (1024, "dec256"),
+                (300, 100): (512, "dec256"),
+            }
+            for lens, want in cases.items():
+                for with_counts in (True, False):
+                    with self.subTest(lens=lens, with_counts=with_counts):
+                        real, idle = self._dp_pair(lens, with_counts=with_counts)
+                        self.assertEqual(real, idle)
+                        self.assertIn(real, grid)
+                        if with_counts:
+                            self.assertEqual(real, want)
+                        else:
+                            # No counts on any rank: 512, or the token bucket
+                            # when that is <= 512.
+                            t = want[0]
+                            self.assertEqual(
+                                real, (t, "decT" if t <= 512 else "dec512")
+                            )
+
+    def test_gate_off_dp_pair_unchanged(self):
+        with self._gate(False):
+            self.assertEqual(
+                self._dp_pair((1500, 1500, 900, 100), with_counts=True),
+                ((4096, "dec512"),) * 2,
+            )
+            self.assertEqual(
+                self._dp_pair((1500, 1500, 900, 100), with_counts=False),
+                ((4096, "decT"),) * 2,
+            )
+            policy = self._policy()
+            fb = self._extend([1000] * 4, rows=[640, 0], global_tokens=[4000, 0])
+            self.assertEqual(self._prepare(policy, fb, dp=2), (4096, "decT"))
+
+    def test_gate_on_rows_over_512_raise(self):
+        with self._gate(True):
+            policy = self._policy()
+            fb = self._extend([800] * 5, rows=[640, 0], global_tokens=[4000, 0])
+            with self.assertRaisesRegex(
+                RuntimeError,
+                r"640 decoder rows .* token bucket 4096 .*"
+                r"SGLANG_TPU_DSV41_DECODER_TAIL_CAP.*--prefill-max-requests <= 4"
+                r".*restores the full-width decoder bucket",
+            ):
+                self._prepare(policy, fb, dp=2)
+            # 2048 is capped too: no decT for 600 rows.
+            fb = self._extend([400] * 5, rows=[600, 0], global_tokens=[2000, 0])
+            with self.assertRaises(RuntimeError):
+                self._prepare(policy, fb, dp=2)
+
+    def test_gate_on_without_dp_counts_this_ranks_rows(self):
+        """attn DP 1: no MLP-sync counts; the rank plans its own rows
+        (_local_decoder_rows)."""
+        with self._gate(True):
+            grid = self._extend_grid()
+            policy = self._policy()
+            sig = self._prepare(policy, self._extend([1000] * 4, rows=None), dp=1)
+            self.assertEqual(sig, (4096, "dec512"))
+            self.assertIn(sig, grid)
+            sig = self._prepare(policy, self._extend([1000, 50], rows=None), dp=1)
+            self.assertEqual(sig, (2048, "dec256"))
+            with self.assertRaises(RuntimeError):
+                self._prepare(policy, self._extend([700] * 5, rows=None), dp=1)
+        with self._gate(False):
+            sig = self._prepare(policy, self._extend([700] * 5, rows=None), dp=1)
+            self.assertEqual(sig, (4096, "decT"))
+
+    def test_mixed_runs_no_decoder_replay(self):
+        """A MIXED forward runs no decoder replay; the mixed verify step runs its
+        halves as TARGET_VERIFY and a pure extend (base_spec_worker._forward_mixed)."""
+        with self._gate(True):
+            fb = self._extend([1000] * 4, rows=[700, 0], global_tokens=[4000, 0])
+            fb.forward_mode = ForwardMode.MIXED
+            self.assertEqual(self._prepare(self._policy(), fb, dp=2), (4096, None))
+
+    # ------------------------------------------------------------ boot check
+
+    def _boot(self, *, pmr, mixed_verify=False, dp=8, b_max=64):
+        from unittest.mock import patch
+
+        from sglang.srt.runtime_context import get_context
+
+        policy = self._policy(b_max=b_max)
+        with (
+            get_context().override_server_args(prefill_max_requests=pmr),
+            patch(
+                "sglang.srt.speculative.mixed_verify.mixed_verify_enabled",
+                return_value=mixed_verify,
+            ),
+            self._dp(dp),
+        ):
+            policy._check_decoder_tail_cap()
+
+    def test_boot_check(self):
+        with self._gate(False):
+            self._boot(pmr=None, mixed_verify=True, b_max=1024)
+        with self._gate(True):
+            self._boot(pmr=4)
+            self._boot(pmr=1, mixed_verify=True)
+            self._boot(pmr=4, mixed_verify=True, b_max=1024)
+            self._boot(pmr=4, dp=1, b_max=1024)
+            for pmr in (None, 5):
+                with (
+                    self.subTest(pmr=pmr),
+                    self.assertRaisesRegex(ValueError, r"--prefill-max-requests <= 4"),
+                ):
+                    self._boot(pmr=pmr)
+            with self.assertRaisesRegex(ValueError, "decode batch of up to 1024"):
+                self._boot(pmr=4, b_max=1024)
+
+    def test_boot_check_skips_uncapped_grids(self):
+        with self._gate(True):
+            self.BUCKETS = [256, 512]
+            self._boot(pmr=None, mixed_verify=True, b_max=1024)
+
+
 class TestDecoderTail(CustomTestCase):
     def test_rows_then_core_scatter_restores_kept_rows(self):
         from sglang.srt.models.deepseek_v4 import _scatter_tail_rows
@@ -996,13 +1320,10 @@ class TestWindowRecordsUnique(CustomTestCase):
                 self.assertEqual(n, commits)
 
 
-class TestStageBGates(CustomTestCase):
-    """Mixed prefill + verify steps: decoder replay on the prompt half's extend; a
-    fused forward replays its prompt rows and keeps every verify row."""
+class TestMixedVerifyGates(CustomTestCase):
+    """Mixed prefill + verify steps: decoder replay on the prompt half's extend."""
 
     def test_mixed_step_decoder_rows(self):
-        from sglang_tpu.envs import envs as tpu_envs
-
         batch = _scheduled([0, 0], [200, 50], [True, True], [200, 50])
         plain = scheduled_decoder_rows(batch, folds=True)
         self.assertGreater(plain, 0)
@@ -1017,64 +1338,6 @@ class TestStageBGates(CustomTestCase):
         # rank's extend half is idle.
         self.assertEqual(scheduled_decoder_rows(batch, folds=True), plain)
         self.assertEqual(scheduled_decoder_rows(decode, folds=True), 0)
-        # One fused forward: the prompt's replay rows plus every verify row.
-        with tpu_envs.SGLANG_TPU_MIXED_VERIFY_FUSED.override(True):
-            self.assertEqual(scheduled_decoder_rows(batch, folds=True), plain + 18)
-            self.assertEqual(scheduled_decoder_rows(decode, folds=True), 24)
-
-    def test_fused_tail_keeps_whole_verify_requests(self):
-        """Prompt requests plan as an extend; verify requests (from ``whole_from``)
-        keep every valid row, floored at their own floor, never at fill - 128."""
-        # Prompt: 200 rows of a 200-token fill; verify: 2 requests x 6 rows at
-        # positions 500.. and 900..; then a padding request.
-        counts = torch.tensor([200, 6, 6, 0])
-        qsl = torch.nn.functional.pad(torch.cumsum(counts, 0), (1, 0))
-        positions = torch.cat(
-            [torch.arange(0, 200), torch.arange(500, 506), torch.arange(900, 906)]
-        )
-        valid = torch.ones(212, dtype=torch.bool)
-        valid[-1] = False  # a verify row without a slot is not a decoder row
-        from sglang_tpu.envs import envs as tpu_envs
-
-        with tpu_envs.SGLANG_TPU_DSV41_DECODER_REPLAY_ROWS.override("prompt"):
-            plan = plan_tail_rows(
-                fill_lens=[200, 506, 906, 0],
-                query_start_loc=qsl,
-                positions=positions,
-                valid=valid,
-                floors=torch.tensor([0, 0, 3, 0]),
-                bucket=256,
-                whole_from=1,
-            )
-        self.assertEqual(plan.counts.tolist(), [128, 6, 5, 0])
-        self.assertEqual(plan.replay_starts.tolist(), [72, 0, 3, 0])
-        self.assertEqual(plan.num_real, 139)
-        self.assertEqual(
-            plan.gather[: plan.num_real].tolist(),
-            list(range(72, 200)) + list(range(200, 206)) + list(range(206, 211)),
-        )
-
-    def test_mixed_decoder_buckets(self):
-        from sglang_tpu.models.deepseek_v41.decoder_replay import (
-            mixed_decoder_buckets,
-            mixed_decoder_rows_bucket,
-        )
-
-        # Two decoder buckets per fused MIXED shape: 256 or the token bucket.
-        self.assertEqual(mixed_decoder_rows_bucket(6, 1024), 256)
-        self.assertEqual(mixed_decoder_rows_bucket(256, 1024), 256)
-        self.assertEqual(mixed_decoder_rows_bucket(257, 1024), 1024)
-        with self.assertRaises(ValueError):
-            mixed_decoder_rows_bucket(1025, 1024)
-        self.assertEqual(mixed_decoder_buckets(6, 1024), [256, 1024])
-        self.assertEqual(mixed_decoder_buckets(300, 1024), [1024])
-        self.assertEqual(mixed_decoder_buckets(6, 128), [128])
-        # Exactly the buckets the rule picks over that row range.
-        for lo, t in ((6, 1024), (198, 1024), (102, 1152), (6, 256)):
-            self.assertEqual(
-                mixed_decoder_buckets(lo, t),
-                sorted({mixed_decoder_rows_bucket(r, t) for r in range(lo, t + 1)}),
-            )
 
     def test_draft_ring_mask_on_mixed_prompt(self):
         from sglang_tpu.experimental.speculative.block_spec_worker import (
@@ -1099,10 +1362,6 @@ class TestStageBGates(CustomTestCase):
         with tpu_envs.SGLANG_TPU_DSV41_DECODER_REPLAY_ROWS.override("prompt"):
             halves = worker._skip_rows_below_decoder_replay(batch, pos, rows)
             self.assertEqual(int((halves < 0).sum()), 72)
-            # The fused forward replays the prompt part as its extend would.
-            with tpu_envs.SGLANG_TPU_MIXED_VERIFY_FUSED.override(True):
-                fused = worker._skip_rows_below_decoder_replay(batch, pos, rows)
-                self.assertEqual(int((fused < 0).sum()), 72)
         batch.mixed_verify = None
         batch.forward_mode = ForwardMode.MIXED
         self.assertIs(worker._skip_rows_below_decoder_replay(batch, pos, rows), rows)
@@ -1268,10 +1527,6 @@ class TestTpuStartupRules(CustomTestCase):
         ):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 backend._check_decoder_replay(SimpleNamespace(**{**vars(cfg), **bad}))
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestTailStart(CustomTestCase):
@@ -1584,3 +1839,7 @@ class TestTailAtSource(CustomTestCase):
         be._decoder_tail = None
         be.exit_late_layer_tail((be.forward_metadata, None), SimpleNamespace())
         self.assertIsNone(be.tail_source_kv_layer_id)
+
+
+if __name__ == "__main__":
+    unittest.main()

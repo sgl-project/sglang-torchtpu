@@ -2756,10 +2756,8 @@ def _assert_hbm_matches_host(host_staged, hbm_staged, host_embed, embed, real_ro
 @pytest.mark.parametrize("mxfp4", [False, True], ids=["fp8", "mxfp4"])
 def test_hbm_layer_stages_hash_ids_and_looks_up_the_host_rows(mxfp4):
     """With layer 0 in HBM, every staging path (extend, next-chunk prefetch,
-    fallback hashes, a fused mixed step appending verify rows to a prefetched
-    slot) stages its hash ids, and the lookup returns the host path's rows, for
-    FP8 and MXFP4 tables."""
-    from sglang_tpu.experimental.speculative.mixed_step import MixedHostRows
+    fallback hashes) stages its hash ids, and the lookup returns the host path's
+    rows, for FP8 and MXFP4 tables."""
     from sglang_tpu.models.deepseek_v41.engram_host import staged_lookup
 
     host, hbm, host_embed, embed = _hbm_twin(mxfp4)
@@ -2798,28 +2796,6 @@ def test_hbm_layer_stages_hash_ids_and_looks_up_the_host_rows(mxfp4):
         staged.append([t.clone() for t in out])
         coordinator.record_consumers(uploads, [torch.tensor([2])])
     _assert_hbm_matches_host(*staged, host_embed, embed, real_rows=5)
-
-    # Chunk [12:18] was prefetched at bucket 16: the verify rows land after it.
-    staged = []
-    for coordinator in (host, hbm):
-        prefetch = coordinator._prefetch
-        assert prefetch is not None and prefetch.starts == [12]
-        rows = MixedHostRows(
-            prompt_reqs=list(prefetch.requests),
-            prompt_starts=[12],
-            prompt_lengths=[6],
-            prompt_slots=[2],
-            prompt_folded=False,
-            verify_tokens=torch.tensor([5, 6, 7, 1]),
-            verify_positions=torch.tensor([20, 21, 22, 23]),
-            verify_slots=torch.tensor([3, 4]),
-            num_verify_rows=2,
-        )
-        out, uploads, _ = coordinator.stage_mixed(16, rows)
-        assert out[0] is prefetch.uploads[0].device
-        staged.append([t.clone() for t in out])
-        coordinator.record_consumers(uploads, [torch.tensor([3])])
-    _assert_hbm_matches_host(*staged, host_embed, embed, real_rows=10)
 
 
 def test_engram_hbm_off_leaves_host_staging_unchanged(monkeypatch):
@@ -2871,6 +2847,12 @@ def test_engram_hbm_refuses_unsupported_layouts(monkeypatch):
     ):
         with pytest.raises(ValueError, match="attention TP1"):
             engram_hbm.check_parallel(**{**ok, **bad})
+    # The TP8 layout: one attention group over the world, any EP (layout 2: EP4).
+    tp8 = dict(world=8, attn_tp_size=8, attn_dp_size=1, moe_ep_size=4, pp_size=1)
+    engram_hbm.check_parallel(**tp8, tp8_layout=True)
+    for bad in (dict(tp8_layout=False), dict(attn_tp_size=4), dict(pp_size=2)):
+        with pytest.raises(ValueError, match="TP8 layout"):
+            engram_hbm.check_parallel(**{**tp8, "tp8_layout": True, **bad})
     with pytest.raises(ValueError, match="'off', 'first' or 'all'"):
         engram_hbm.hbm_hash_indices("last", (0, 1))
 

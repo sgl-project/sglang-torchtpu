@@ -50,10 +50,13 @@ class CommitResult(NamedTuple):
       state: The advanced SpecState.
       kv_fence_tail: A small device tensor computed after the step's last KV
         write; the TPU KV free fence's result copy waits on it.
+      accept: The AcceptResult the commit realised from a PendingAccept
+        (SGLANG_TPU_DSV41_ACCEPT_IN_WRITER); None when verify returned it.
     """
 
     state: SpecState
     kv_fence_tail: torch.Tensor
+    accept: AcceptResult | None = None
 
 
 def map_carry(carry: Any, fn: Callable[[torch.Tensor], torch.Tensor]) -> Any:
@@ -174,6 +177,24 @@ class AcceptResult(NamedTuple):
     window_seq_lens: torch.Tensor
     live_mask: torch.Tensor
     last_steps: torch.Tensor
+
+
+class PendingAccept(NamedTuple):
+    """An accept verify left for commit's draft KV writer to compute in its own
+    program (SGLANG_TPU_DSV41_ACCEPT_IN_WRITER); only step() asks verify for one.
+
+    Attributes:
+      variant: spec_ops.FUSED_ACCEPT key, a static element of the writer's key.
+      inputs: The standalone accept op's tensor arguments, in its order;
+        live_mask (the bucket's) last.
+    """
+
+    variant: str
+    inputs: tuple[torch.Tensor, ...]
+
+    @property
+    def live_mask(self) -> torch.Tensor:
+        return self.inputs[-1]
 
 
 class DraftBlockInputs(NamedTuple):

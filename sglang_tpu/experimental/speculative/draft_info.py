@@ -41,13 +41,32 @@ def _lean_prepare() -> bool:
     return used
 
 
+_LEAN_VERIFY_WINDOW = None
+
+
+def _lean_verify_window() -> bool:
+    """SGLANG_TPU_DSV41_LEAN_VERIFY_WINDOW, read once, logged once."""
+    global _LEAN_VERIFY_WINDOW
+    if _LEAN_VERIFY_WINDOW is None:
+        _LEAN_VERIFY_WINDOW = bool(tpu_envs.SGLANG_TPU_DSV41_LEAN_VERIFY_WINDOW.get())
+        logger.info("[dsv41] site=lean_verify_window used=%s", _LEAN_VERIFY_WINDOW)
+    return _LEAN_VERIFY_WINDOW
+
+
+# Row slices + stack cost grows per request on the host; the advanced-index
+# gather is flat, so larger batches keep the gather.
+_ROW_SLICE_MAX_BS = 4
+
+
 def _candidate_window_rows(req_to_token, rows, starts, width):
     """gather_dflash_candidate_window from Python ints: one row slice per request,
     stacked into a fresh [bs, width] int64 tensor (never a view of the pool).
-    None when any slice would leave the table (the gather then raises as before)."""
-    # Empty, mismatched, negative-width or off-host inputs take the original gather.
+    None when any slice would leave the table (the gather then raises as before),
+    and for batches above _ROW_SLICE_MAX_BS, where the gather is cheaper."""
+    # Empty, mismatched, negative-width, off-host or large inputs take the gather.
     if (
         not rows
+        or len(rows) > _ROW_SLICE_MAX_BS
         or len(rows) != len(starts)
         or width < 0
         or req_to_token.device.type != "cpu"
@@ -57,6 +76,14 @@ def _candidate_window_rows(req_to_token, rows, starts, width):
     for row, start in zip(rows, starts):
         if not (0 <= row < num_rows and 0 <= start and start + width <= num_cols):
             return None
+    if len(rows) == 1 and _lean_verify_window():
+        # One request: a [1, width] slice of the table, cast (or cloned) into a
+        # fresh int64 tensor; same values, shape, dtype and ownership as the stack.
+        row, start = rows[0], starts[0]
+        window = req_to_token[row : row + 1, start : start + width]
+        if window.dtype == torch.int64:
+            return window.clone(memory_format=torch.contiguous_format)
+        return window.to(torch.int64, memory_format=torch.contiguous_format)
     return torch.stack(
         [req_to_token[row, start : start + width] for row, start in zip(rows, starts)]
     ).to(torch.int64)

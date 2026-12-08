@@ -26,8 +26,7 @@ upper bound on its flushes), host->device uploads and device reads.
 - exactness: tokens, accept lengths, Engram history, draft KV writes and the
   verify inputs are identical on vs off, with the c4 set on in both arms;
 - no serving specialization of a relay-family compiled op that warmup did not
-  build (frozen after warmup);
-- engagement line.
+  build (frozen after warmup).
 """
 
 from __future__ import annotations
@@ -35,13 +34,13 @@ from __future__ import annotations
 import collections
 import contextlib
 import functools
-import logging
 import os
 import sys
 import weakref
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 from torch.overrides import TorchFunctionMode
 from torch.utils._pytree import tree_flatten, tree_map
@@ -89,16 +88,14 @@ NGRAM = 2  # Engram history columns (n - 1)
 MASK_ID = VOCAB - 1
 
 # The c4 set's switches this path reads (recipe deepseek_v41_flash_dspark_c4.py +
-# set #9 profile overrides). BAKE_SMALL_CONSTANTS / MARKOV_DROP_UNUSED_W1_SLICE
-# and SKIP_DEAD_DP_UPLOADS act inside the model forwards (stubbed here); they are
+# the run's profile overrides). BAKE_SMALL_CONSTANTS and SKIP_DEAD_DP_UPLOADS act inside the model forwards (stubbed here); they are
 # set so that any read on this path sees the c4 value.
 C4_SET = {
     "SGLANG_TPU_DSV41_LEAN_PREPARE_DECODE": True,
     "SGLANG_TPU_DSV41_PACKED_RESULT_D2H": True,
     "SGLANG_TPU_DSV41_BAKE_SMALL_CONSTANTS": True,
-    "SGLANG_TPU_DSV41_MARKOV_DROP_UNUSED_W1_SLICE": True,
-    "SGLANG_TPU_DSV41_DRAFT_EMITS_VERIFY_TOKENS": True,  # P1a
-    "SGLANG_TPU_DSV41_ENGRAM_STAGE_IN_VERIFY": True,  # P1b
+    "SGLANG_TPU_DSV41_DRAFT_EMITS_VERIFY_TOKENS": True,
+    "SGLANG_TPU_DSV41_ENGRAM_STAGE_IN_VERIFY": True,
     "SGLANG_TPU_DSV41_ENGRAM_STAGE_COMPILED": True,
     "SGLANG_TPU_DSV41_SKIP_DEAD_DP_UPLOADS": True,  # P3'
     "SGLANG_TPU_DSV41_VERIFY_INPUT_PACK": True,
@@ -446,7 +443,7 @@ def stub_draft_forward(bonus, seq_lens, live_mask, req_pool_indices, history, bl
 
 @compiled_op()
 def stub_verify_forward(tokens, positions, cache_locs, req_pool_indices, history):
-    """The target verify forward: logits of _next_token (P1b: the Engram history
+    """The target verify forward: logits of _next_token (ENGRAM_STAGE_IN_VERIFY: the Engram history
     is read inside the verify program), hidden of the tokens."""
     rows = req_pool_indices.repeat_interleave(W)
     hist = history.sum(dim=1)[rows]
@@ -524,11 +521,14 @@ class _Req:
 
 
 class _World:
-    """One DP rank: the scheduler's batches, FutureMap and the spec worker."""
+    """One DP rank: the scheduler's batches, FutureMap and the spec worker
+    (``tp8``: one rank of the TP8 layout instead: attention DP 1, no DP
+    attention, no DP peers)."""
 
-    def __init__(self, relay_on: bool, census: _Census):
+    def __init__(self, relay_on: bool, census: _Census, *, tp8: bool = False):
         self.relay_on = relay_on
         self.census = census
+        self.tp8 = tp8
         req_to_token = (
             torch.arange(POOL, dtype=torch.int64)[:, None] * COLS
             + torch.arange(COLS, dtype=torch.int64)[None, :]
@@ -572,9 +572,8 @@ class _World:
         w._step_host_rows = None
         w._target_has_linear_attn = False
         w._rank_check_interval = 0
-        w._mixed_prompt = None
-        w._dp_attention = True
-        w._attn_tp_size = 1
+        w._dp_attention = not self.tp8
+        w._attn_tp_size = 8 if self.tp8 else 1
         w._verify_top_k_width = None
         w._sampled_drafts = False
         w._simulate_acc_len = 0
@@ -585,6 +584,9 @@ class _World:
         w._verify_ct = 0
         w._spec_algorithm = _DSPARK
         w._relay_pad = tpu_envs.SGLANG_TPU_DSV41_RELAY_PAD.get()
+        w._fresh_relay_rows = (
+            tpu_envs.SGLANG_TPU_SPEC_FRESH_RELAY_ROWS.get() and not w._relay_pad
+        )
         w._verify_input_pack = base_spec_worker._verify_input_pack_decision(w)
         w._spec_int_dtype = spec_int_dtype()
         w._packed_result_d2h = tpu_envs.SGLANG_TPU_DSV41_PACKED_RESULT_D2H.get()
@@ -864,7 +866,8 @@ class _World:
         return batch
 
     def _forward(self, batch, peer_max, phase="forward"):
-        batch.global_num_tokens = [len(batch.reqs), peer_max]
+        # The TP8 layout has no DP attention: no synced DP sizes.
+        batch.global_num_tokens = None if self.tp8 else [len(batch.reqs), peer_max]
         future_indices = batch.req_pool_indices
         on_publish = (
             functools.partial(self.future_map.publish, future_indices)
@@ -1113,7 +1116,57 @@ def _script():
     return steps
 
 
-def _run(relay_on: bool, *, flags=None, script=None, step_start_rows=False):
+def _tp8_script():
+    """(label, step) pairs of the TP8 layout (attention DP 1): every rank runs
+    the whole batch, so there is no idle rank, no idle extend and no bucket
+    change by a peer; bucket changes come from the batch itself (extends,
+    merges, finishes, retraction and re-admission into freed pool rows)."""
+    reqs = {i: _Req(i, prompt_len=40 + 9 * i, max_new=60 + 13 * i) for i in range(1, 7)}
+    steps = [
+        ("extend_first", lambda w: w.extend([reqs[1]])),
+        ("decode_first_miss", lambda w: w.decode()),
+        ("decode_hit", lambda w: w.decode()),
+        ("decode_hit", lambda w: w.decode()),
+        ("extend_merge", lambda w: w.extend([reqs[2], reqs[3]])),
+        ("decode_merge_miss", lambda w: w.decode()),
+        ("decode_hit", lambda w: w.decode()),
+        ("retract_filter_miss", lambda w: w.decode(retracted=(reqs[2],))),
+        ("decode_hit", lambda w: w.decode()),
+        ("readmit_retracted", lambda w: w.extend([reqs[2], reqs[4]])),
+        ("decode_readmit_miss", lambda w: w.decode()),
+    ]
+    steps += [("decode_run", lambda w: w.decode())] * 30
+    steps += [
+        ("extend_more", lambda w: w.extend([reqs[5], reqs[6]])),
+        ("decode_bucket_up", lambda w: w.decode()),
+    ]
+    steps += [("decode_run", lambda w: w.decode())] * 60
+    return steps
+
+
+def _tp_draws(world):
+    """SGLANG_TPU_SPEC_TARGET_TP_DETERMINISTIC on the world's worker as
+    TpuSpecWorker.__init__ sets it up under the TP8 layout (one group of eight,
+    no DP attention): the extend counter and rolling digest, the rank check on,
+    and SpecTpSync with every site enabled, recording each broadcast on
+    world.broadcasts."""
+    w = world.worker
+    world.broadcasts = []
+    w._tp_target_draws = True
+    w._extend_draws = 0
+    w._extend_digest = torch.zeros((), dtype=torch.int64).to(DEV)
+    w._fold_next_extend = False
+    w._rank_check_interval = 256
+    w._tp_group = SimpleNamespace(world_size=1)  # the rank check's gather: skipped
+    w._tp_sync = SimpleNamespace(
+        sync=lambda site, t: world.broadcasts.append(site) or t,
+        enabled=lambda site: True,
+    )
+
+
+def _run(relay_on: bool, *, flags=None, script=None, step_start_rows=False, tp8=False):
+    """One arm over ``script`` (default: the c4 script; ``tp8``: the TP8 layout's
+    world with TP-deterministic draws and _tp8_script)."""
     flags = dict(C4_SET if flags is None else flags)
     flags["SGLANG_TPU_DSV41_RELAY_PAD"] = relay_on
     flags["SGLANG_TPU_DSV41_STEP_START_ROWS"] = step_start_rows
@@ -1159,11 +1212,36 @@ def _run(relay_on: bool, *, flags=None, script=None, step_start_rows=False):
             )
         )
         stack.enter_context(patch.object(bsw, "_host_seq_lens", _host_seq_lens_tpu))
+        if tp8:
+            from sglang_tpu import attn_tp_runtime
+
+            stack.enter_context(
+                patch.object(attn_tp_runtime, "dsv41_tp8_layout_enabled", lambda: True)
+            )
+            stack.enter_context(get_parallel().override(attn_dp_rank=0))
         census = stack.enter_context(_census())
-        world = _World(relay_on, census)
+        world = _World(relay_on, census, tp8=tp8)
+        if tp8:
+            _tp_draws(world)
+            # The extend draw's one-program ends (fused_eager.submit_pending),
+            # recorded (not a launch kind: the queued ops before it are one
+            # program under DEFER_AND_FUSE) with copies of what they launch.
+            world.submits = []
+
+            def submit_pending(tensors):
+                with census.suppressed():
+                    copies = [t.clone() for t in tensors]
+                census.record("submit", "submit_pending", _sig(copies))
+                world.submits.append((census.step, copies))
+                return False
+
+            stack.enter_context(
+                patch.object(base_spec_worker, "submit_pending", submit_pending)
+            )
         world.warmup()
         outputs = []
-        for index, (label, step) in enumerate(script or _script()):
+        default_script = _tp8_script() if tp8 else _script()
+        for index, (label, step) in enumerate(script or default_script):
             census.step = (index, label)
             step(world)
             outputs.append(world.snapshot())
@@ -1226,6 +1304,191 @@ def test_outputs_identical_with_the_c4_set():
     assert int(off_snaps[-1][0].abs().sum()) > 0
 
 
+# --- the TP8 layout (layout 2: attention DP 1, TP-deterministic draws) ---------------
+#
+# One rank of the TP8 layout with the Engram device history: no DP attention, the
+# prompt's first token drawn TP-deterministically (no SPEC_TARGET broadcast, the
+# tokens folded into the rank-check digest), relay pad on vs off with the c4 set.
+
+
+@functools.cache
+def _tp8_runs():
+    return _run(False, tp8=True), _run(True, tp8=True)
+
+
+def test_tp8_layout_relay_outputs_identical_without_a_target_broadcast():
+    """Tokens, accept lengths, Engram history, draft KV writes and verify inputs
+    are identical relay on vs off at every step; neither arm broadcasts
+    SPEC_TARGET (the relay's extend sync, _sync_target_tokens_at_cap, draws like
+    the plain sync); both fold every extend's first tokens into the same nonzero
+    digest and consume the fold flag."""
+    (off_world, _, off_snaps), (on_world, _, on_snaps) = _tp8_runs()
+    assert off_world.log == on_world.log
+    decode_outs = [e for e in off_world.log if e[0] == "decode_out"]
+    assert len(decode_outs) > 60
+    assert len({n for e in decode_outs for n in e[3]}) > 2  # accept lengths vary
+    for step, ((h_off, kv_off), (h_on, kv_on)) in enumerate(zip(off_snaps, on_snaps)):
+        assert torch.equal(h_off, h_on), step
+        assert torch.equal(kv_off, kv_on), step
+    assert int(off_snaps[-1][0].abs().sum()) > 0
+    from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
+
+    target = SpecTpSyncSite.SPEC_TARGET
+    assert target not in off_world.broadcasts and target not in on_world.broadcasts
+    assert off_world.broadcasts == on_world.broadcasts
+    off, on = off_world.worker, on_world.worker
+    extends = sum(1 for e in off_world.log if e[0] == "extend_out")
+    assert off._extend_draws == on._extend_draws == extends > 0
+    assert int(on._extend_digest) == int(off._extend_digest) != 0
+    assert not on._fold_next_extend and not off._fold_next_extend
+
+
+def test_tp8_layout_extend_ends_its_draw_program_like_warmup():
+    """Every busy extend ends its draw program with ONE submit, as
+    _warm_tp_extend_draw ends warmup's: relay on, the cap tokens (exactly
+    [cap], the carried dtype: the drawn tokens, then zeros) and the digest; relay
+    off, sync_target_tokens' [tokens, digest]. The digests launched are equal."""
+    (off_world, _, _), (on_world, _, _) = _tp8_runs()
+    extends = [e for e in off_world.log if e[0] == "extend_out"]
+    # The extends' submits (relay off, a decode's bucket miss also submits its
+    # live mask: _bucket_state, a bool tensor alone).
+    serve = [
+        [
+            w
+            for w in world.submits
+            if w[0] is not None and not (len(w[1]) == 1 and w[1][0].dtype == torch.bool)
+        ]
+        for world in (off_world, on_world)
+    ]
+    assert len(serve[0]) == len(serve[1]) == len(extends)
+    for (step_off, off), (step_on, on), (_, rids, tokens) in zip(*serve, extends):
+        assert step_off == step_on and len(off) == len(on) == 2
+        cap_tokens = on[0]
+        assert (
+            tuple(cap_tokens.shape) == (CAP,) and cap_tokens.dtype == spec_int_dtype()
+        )
+        assert cap_tokens[: len(rids)].tolist() == tokens
+        assert not cap_tokens[off[0].shape[0] :].any()
+        assert torch.equal(off[1], on[1])
+
+
+def test_tp8_layout_census_never_rises():
+    """Decode steps: never a launch more relay on. Extend steps: the relay's
+    scatter replaces the two live-count FutureMap stores; its only extra eager op
+    is the pad of the drawn tokens to the cap rows (the plain pair sync does not
+    pad at attention DP 1), queued before the draw program's submit, so it is
+    part of that one program, not a launch (the test's meta-device mirror of the
+    host seq lens, _host_seq_lens_tpu, is a test artifact)."""
+    rises = _rises(_tp8_runs())
+    (_, _, _), (_, on, _) = _tp8_runs()
+    on_steps = _per_step(on)
+    for step, (_, _, extra) in rises.items():
+        assert "extend" in step[1] or "readmit" in step[1], (step, extra)
+        assert extra == {
+            ("eager", "pad"): 1,
+            ("eager", "empty"): 1,
+            ("compiled", "scatter_bucket_rows"): 1,
+        }, (step, extra)
+        events = on_steps[step]
+        names = [(e[1], e[2]) for e in events]
+        pad = names.index(("eager", "pad"))
+        submit = names.index(("submit", "submit_pending"))
+        assert pad < submit < names.index(("compiled", "scatter_bucket_rows"))
+        # No eager op between the pad and the submit but the carried-dtype cast.
+        between = [n for n in names[pad + 1 : submit] if n[0] == "eager"]
+        assert between in ([], [("eager", "to")]), (step, between)
+        counts = collections.Counter(names)
+        assert counts[("eager", "index_copy_")] == 0, (step, counts)
+
+
+def test_tp8_layout_serving_relay_programs_were_warmed_per_bucket():
+    """Every relay-family compiled op serving runs at the TP8 layout was built by
+    warmup at its bucket (decode_relay_step over the device history's commit,
+    gather_bucket_rows, scatter_bucket_rows at the extend cap); relay on runs
+    no live-count relay op (no eager index_copy_ / gather / mask) at any decode."""
+    (_, off, _), (_, on, _) = _tp8_runs()
+    for census in (off, on):
+        served = collections.defaultdict(set)
+        for step, phase, kind, name, key, site in census.events:
+            if kind == "compiled" and phase != "warmup" and step is not None:
+                served[name].add(key)
+        for name in RELAY_FAMILY:
+            missing = served.get(name, set()) - census.warm.get(name, set())
+            assert not missing, (name, missing)
+    on_steps = _per_step(on)
+    buckets = set()
+    for step, events in on_steps.items():
+        family = _relay_family(events)
+        if "extend" not in step[1] and "readmit" not in step[1]:
+            assert not [f for f in family if f.startswith("eager:")], (step, family)
+        for phase, kind, name, key, site in events:
+            if kind == "compiled" and name == "decode_relay_step":
+                buckets.add(key)
+    # Buckets 1, 2 and 4 reached (the c4 world's batch buckets up to 4 requests).
+    assert len(buckets) >= 3, buckets
+    on_ops = {e[3] for e in on.events if e[2] == "compiled" and e[0] is not None}
+    assert {"decode_relay_step", "gather_bucket_rows", "scatter_bucket_rows"} <= on_ops
+
+
+# The per-bucket step ops whose first serving launch must not be the executable's
+# first execute (base_spec_worker._warm_execute).
+STEP_OPS = (
+    "select_verify_rows_packed",
+    "select_verify_rows",
+    "select_step_rows_packed",
+    "build_verify_tokens",
+    "pad_state_rows",
+    "live_result_rows",
+    "draft_ring_rows",
+    "gather_bucket_rows",
+    "scatter_bucket_rows",
+    "decode_relay_step",
+)
+
+
+def _executed(census, *, warmup: bool) -> dict:
+    """{op: keys} of the compiled-op launches (executes, not precompiles) in the
+    warmup phase or in serving."""
+    out = collections.defaultdict(set)
+    for step, phase, kind, name, key, site in census.events:
+        if kind != "compiled":
+            continue
+        if warmup and phase == "warmup" and step is None:
+            out[name].add(key)
+        elif not warmup and phase != "warmup" and step is not None:
+            out[name].add(key)
+    return out
+
+
+def test_tp8_layout_warmup_executes_every_served_step_op_key():
+    """The TP8 layout (warmup always executes the step ops there):
+    every step op key serving launches, relay on and off, was executed (not only
+    compiled) at warmup on the same input forms, so no serving launch is an
+    executable's first execute (a phase-start stall)."""
+    for _, census, _ in _tp8_runs():
+        warm, served = _executed(census, warmup=True), _executed(census, warmup=False)
+        checked = 0
+        for name in STEP_OPS:
+            missing = served.get(name, set()) - warm.get(name, set())
+            assert not missing, (name, missing)
+            checked += len(served.get(name, ()))
+        assert checked >= 6, served.keys()
+    on = _tp8_runs()[1][1]
+    assert {"decode_relay_step", "gather_bucket_rows", "scatter_bucket_rows"} <= set(
+        _executed(on, warmup=True)
+    )
+
+
+def test_warmup_execute_is_off_outside_the_tp8_layout():
+    """DP8: the step-op warmups only compile (the verify-rows op is executed by
+    the existing accept warmup chain either way)."""
+    (_, off, _), (_, on, _) = _runs()
+    compile_only = set(STEP_OPS) - {"select_verify_rows_packed"}
+    for census in (off, on):
+        warm = _executed(census, warmup=True)
+        assert not any(warm.get(name) for name in compile_only), dict(warm)
+
+
 def _rises(runs=None):
     (_, off, _), (_, on, _) = runs or _runs()
     off_steps, on_steps = _per_step(off), _per_step(on)
@@ -1286,33 +1549,6 @@ def test_busy_steady_relay_family_4_to_1_and_idle_minus_2():
     assert seen["hit"] > 50 and seen["miss"] >= 8 and seen["idle"] >= 5, seen
 
 
-def test_launch_census_report(capsys):
-    """Per-case census (printed; run with -s)."""
-    (_, off, _), (_, on, _) = _runs()
-    off_steps, on_steps = _per_step(off), _per_step(on)
-    rows = collections.OrderedDict()
-    for step in off_steps:
-        label = step[1]
-        lo, ln = _launches(off_steps[step]), _launches(on_steps[step])
-        rows.setdefault(label, []).append(
-            (
-                len(lo),
-                len(ln),
-                _relay_family(off_steps[step]),
-                _relay_family(on_steps[step]),
-            )
-        )
-    with capsys.disabled():
-        print("\ncase | n | launches off -> on (min..max) | relay family off -> on")
-        for label, values in rows.items():
-            off_counts = [v[0] for v in values]
-            on_counts = [v[1] for v in values]
-            print(
-                f"{label} | {len(values)} | {min(off_counts)}..{max(off_counts)} -> "
-                f"{min(on_counts)}..{max(on_counts)} | {values[0][2]} -> {values[0][3]}"
-            )
-
-
 def test_no_new_relay_family_specializations_after_warmup():
     (_, off, _), (_, on, _) = _runs()
     for census in (off, on):
@@ -1327,50 +1563,7 @@ def test_no_new_relay_family_specializations_after_warmup():
     assert {"decode_relay_step", "gather_bucket_rows", "scatter_bucket_rows"} <= on_ops
 
 
-def _relay_pad_lines(caplog):
-    return [
-        r.getMessage().split("] ", 1)[-1]
-        if r.getMessage().startswith("[TPU]")
-        else r.getMessage()
-        for r in caplog.records
-        if "site=relay_pad" in r.getMessage()
-    ]
-
-
-def test_engagement_lines(caplog):
-    """[dsv41] site=relay_pad used=... why=...: once at init (with the original
-    [tpu] line for existing greps), then once per outcome of the decode resolve
-    (deferred_resolve on this path)."""
-    relay_pad._reset_for_tests()
-    with caplog.at_level(logging.INFO):
-        _run(True)
-    assert _relay_pad_lines(caplog) == [
-        "[tpu] site=relay_pad used=True",
-        "[dsv41] site=relay_pad used=True why=bucket_relay",
-        "[dsv41] site=relay_pad used=True why=deferred_resolve",
-    ]
-
-
-def test_prefill_input_resolution_logs_no_used_false(caplog):
-    """A prefill reaches the padded map's resolve with spec_info None (and an
-    idle extend with no rows): nothing to resolve, so no used=False line."""
-    req = _Req(1, prompt_len=40, max_new=8)
-    script = [
-        ("extend_first", lambda w: w.extend([req], peer_max=1)),
-        ("idle_extend_peer", lambda w: w.extend([], peer_max=2)),
-    ]
-    relay_pad._reset_for_tests()
-    with caplog.at_level(logging.INFO):
-        _run(True, script=script)
-    lines = _relay_pad_lines(caplog)
-    assert not [line for line in lines if "used=False" in line], lines
-    assert lines == [
-        "[tpu] site=relay_pad used=True",
-        "[dsv41] site=relay_pad used=True why=bucket_relay",
-    ]
-
-
-# --- RELAY_PAD + STEP_START_ROWS together (set #10 items A + B) ---------------------
+# --- RELAY_PAD + STEP_START_ROWS together ---------------------------------------
 #
 # Both edit TpuBlockSpecWorker.commit / step: the step-start op builds the verify
 # rows, the draft block inputs and commit's draft ring rows from the bucket state
@@ -1450,21 +1643,6 @@ def test_joint_busy_and_cached_idle_cycles():
         assert on_n == off_n - 4, (step, off_n, on_n)
 
 
-def test_joint_census_report(capsys):
-    counts = _joint_cycle_counts()
-    (_, _, _), (_, on, _) = _joint_runs()
-    with capsys.disabled():
-        print("\njoint (both off -> both on) launches per step")
-        for kind, values in counts.items():
-            offs_ = collections.Counter(v[0] for v in values)
-            ons_ = collections.Counter(v[1] for v in values)
-            print(f"{kind} | n={len(values)} | off {dict(offs_)} -> on {dict(ons_)}")
-        on_steps = _per_step(on)
-        for step in on_steps:
-            if step[1] in ("decode_hit", "idle_decode"):
-                print(step, [e[2] for e in _launches(on_steps[step])])
-
-
 def test_joint_no_new_specializations_after_warmup():
     (_, off, _), (_, on, _) = _joint_runs()
     for census, names in (
@@ -1488,24 +1666,270 @@ def test_joint_no_new_specializations_after_warmup():
     assert not on_served & set(REPLACED_BY_STEP_START), on_served
 
 
-def test_joint_engagement_lines(caplog):
-    relay_pad._reset_for_tests()
-    with caplog.at_level(logging.INFO):
-        _run(True, step_start_rows=True)
-    lines = [
-        r.getMessage().split("] ", 1)[-1]
-        if r.getMessage().startswith("[TPU]")
-        else r.getMessage()
-        for r in caplog.records
-        if "site=relay_pad" in r.getMessage()
-        or "site=step_start_rows" in r.getMessage()
+# --- SGLANG_TPU_SPEC_FRESH_RELAY_ROWS (relay pad off, DP8 c128/c256) -------------------
+#
+# DP8 c256 (relay pad off, --enable-mixed-chunk)
+# compiled tt_jit_index_copy_as_strided while serving: one parameter of int64[16] or
+# int64[24] (the step bucket), at aten.index_copy_((65,), 0, (k,), (k,)) in
+# FutureMap._store <- stash, k = 4, 6, 8, 13: the eager store materializing a [:k]
+# view of the [padded_bs] bonus tokens (_pack_decode_result) at a bucket a DP peer
+# enlarged past the rank's own (pad_bs(k) < padded_bs). Warmup builds that view
+# program only at the rank's own bucket (the to_copy_as_strided family). Which flush
+# materializes the view on its own (vs fusing it into the store) is TorchTPU
+# scheduling the CPU census cannot model, so these tests pin the input form instead:
+# with the flag no publish / stash ever receives a view, and every store input form
+# and live_relay_rows key served was built by the warmup.
+
+# A c256 shape: a rank's own bucket below the bucket its DP peers set.
+FRESH_BUCKETS = (1, 2, 4, 8, 16, 24)
+FRESH_POOL = 33
+FRESH_CAP = 24
+
+# The DSV4.1 DP8 c256 recipe's switches on this path (relay pad off, STEP_START_ROWS).
+C256_SET = {
+    name: value
+    for name, value in C4_SET.items()
+    if name
+    not in (
+        "SGLANG_TPU_DSV41_PACKED_RESULT_D2H",
+        "SGLANG_TPU_DSV41_ENGRAM_STAGE_IN_VERIFY",
+    )
+}
+
+
+def _fresh_script():
+    """(label, step) pairs reaching (live, bucket) pairs like the diagnostic's:
+    (6, 16) and (13, 24) (peer-enlarged), (19, 24), then every live count 1..8
+    under a bucket-16 peer; extends, merges, retraction, bucket moves by a peer."""
+    reqs = {
+        i: _Req(i, prompt_len=30 + 7 * i, max_new=400 + 11 * i) for i in range(1, 20)
+    }
+
+    def retract(*ids):
+        return tuple(reqs[i] for i in ids)
+
+    steps = [
+        ("extend_6", lambda w: w.extend([reqs[i] for i in range(1, 7)], peer_max=6)),
+        ("decode_6_at_16", lambda w: w.decode(peer_max=12)),
+        ("decode_6_at_16_hit", lambda w: w.decode(peer_max=12)),
+        ("bucket_24_by_peer", lambda w: w.decode(peer_max=20)),
+        ("bucket_8_own", lambda w: w.decode(peer_max=1)),
+        ("extend_merge_4", lambda w: w.extend([reqs[i] for i in range(7, 11)], 9)),
+        ("decode_10_at_24", lambda w: w.decode(peer_max=20)),
+        ("extend_merge_4b", lambda w: w.extend([reqs[i] for i in range(11, 15)], 9)),
+        ("extend_merge_5", lambda w: w.extend([reqs[i] for i in range(15, 20)], 9)),
+        ("decode_19_at_24", lambda w: w.decode(peer_max=19)),
+        ("decode_19_hit", lambda w: w.decode(peer_max=19)),
+        ("filter_13_at_24", lambda w: w.decode(20, retracted=retract(*range(14, 20)))),
+        ("decode_13_hit", lambda w: w.decode(peer_max=20)),
+        ("bucket_16_by_peer", lambda w: w.decode(peer_max=13)),
+        ("decode_13_own", lambda w: w.decode(peer_max=1)),
+        ("filter_8_at_16", lambda w: w.decode(12, retracted=retract(*range(9, 14)))),
     ]
-    assert lines == [
-        "[tpu] site=relay_pad used=True",
-        "[dsv41] site=relay_pad used=True why=bucket_relay",
-        "[dsv41] site=step_start_rows used=True why=block_worker ring_rows=True",
-        "[dsv41] site=relay_pad used=True why=deferred_resolve",
-    ], lines
+    for live in range(7, 0, -1):
+        steps.append(
+            (
+                f"filter_{live}_at_16",
+                functools.partial(
+                    lambda w, gone: w.decode(16, retracted=retract(gone)), gone=live + 1
+                ),
+            )
+        )
+        steps.append((f"decode_{live}_hit", lambda w: w.decode(peer_max=16)))
+    steps += [("decode_run", lambda w: w.decode(peer_max=16))] * 4
+    return steps
+
+
+def _form(t: torch.Tensor) -> tuple:
+    """A store input's form: an own buffer, or a view (base shape, offset, shape)."""
+    if t._base is not None or t.storage_offset() != 0 or not t.is_contiguous():
+        base = t._base if t._base is not None else t
+        return ("view", tuple(base.shape), t.storage_offset(), tuple(t.shape), t.dtype)
+    return ("own", tuple(t.shape), t.dtype)
+
+
+_STORE = FutureMap._store
+
+
+def _fresh_run(fresh: bool, *, int32: bool = False):
+    """The c256 path (relay pad off) over _fresh_script, recording every FutureMap
+    store: (step, phase, buffer, index form, value form, values)."""
+    stores = []
+    holder = {}
+
+    def store(self, buf, indices, values):
+        census = holder.get("census")
+        role = (
+            "seq_lens"
+            if buf is self.new_seq_lens_buf
+            else "tokens"
+            if buf is self.output_tokens_buf
+            else "other"
+        )
+        if census is not None:
+            with census.paused():
+                stores.append(
+                    (
+                        census.step,
+                        census.phase,
+                        role,
+                        _form(indices),
+                        _form(values),
+                        indices.tolist(),
+                        values.tolist(),
+                    )
+                )
+        return _STORE(self, buf, indices, values)
+
+    def entry(role, real):
+        # The value as the scheduler hands it to publish / stash, before their
+        # cast to the buffer dtype (EAGER_INT32_INPUTS casts there, eagerly).
+        def call(self, future_indices, value, *args, **kwargs):
+            census = holder.get("census")
+            tensor = value if role == "seq_lens" else value.bonus_tokens
+            if census is not None and future_indices.shape[0] > 0:
+                stores.append(
+                    (census.step, f"{census.phase}:entry", role, None, _form(tensor))
+                )
+            return real(self, future_indices, value, *args, **kwargs)
+
+        return call
+
+    real_census = _census
+
+    @contextlib.contextmanager
+    def recording_census():
+        with real_census() as census:
+            holder["census"] = census
+            yield census
+
+    flags = dict(C256_SET)
+    flags["SGLANG_TPU_SPEC_FRESH_RELAY_ROWS"] = fresh
+    flags["SGLANG_TPU_DSV41_EAGER_INT32_INPUTS"] = int32
+    module = sys.modules[__name__]
+    with (
+        patch.object(module, "BUCKETS", FRESH_BUCKETS),
+        patch.object(module, "POOL", FRESH_POOL),
+        patch.object(module, "CAP", FRESH_CAP),
+        patch.object(_Hasher, "pad_row", FRESH_POOL),
+        patch.object(module, "_census", recording_census),
+        patch.object(FutureMap, "_store", store),
+        patch.object(FutureMap, "publish", entry("seq_lens", FutureMap.publish)),
+        patch.object(FutureMap, "stash", entry("tokens", FutureMap.stash)),
+    ):
+        world, census, outputs = _run(
+            False, flags=flags, script=_fresh_script(), step_start_rows=True
+        )
+    return world, census, outputs, stores
+
+
+@functools.cache
+def _fresh_runs(int32: bool = False):
+    return _fresh_run(False, int32=int32), _fresh_run(True, int32=int32)
+
+
+def _serving(stores, *, entries=False):
+    return [
+        s
+        for s in stores
+        if s[0] is not None
+        and not s[1].startswith("warmup")
+        and s[1].endswith(":entry") == entries
+    ]
+
+
+def _view_entry_forms(stores):
+    return {
+        (s[2], s[4][1], s[4][3])
+        for s in _serving(stores, entries=True)
+        if s[4][0] == "view"
+    }
+
+
+@pytest.mark.parametrize("int32", [False, True])
+def test_fresh_relay_rows_hand_no_view_to_a_futuremap_store(int32):
+    (_, _, _, off), (_, _, _, on) = _fresh_runs(int32)
+    # Off: the diagnostic's forms, [:k] views of a peer-enlarged [padded_bs]
+    # (int64: straight into the store's index_copy_; int32: into its cast).
+    off_views = _view_entry_forms(off)
+    pairs = [(6, 16), (13, 24), (10, 24), (19, 24), *((k, 16) for k in range(1, 9))]
+    for k, bucket in pairs:
+        assert ("tokens", (bucket,), (k,)) in off_views, (k, bucket, off_views)
+        assert ("seq_lens", (bucket,), (k,)) in off_views, (k, bucket, off_views)
+    # On: every decode step's publish / stash value (and index) is an own buffer.
+    # (An extend publishes batch.seq_lens, a [:bs] view of the batch padding at
+    # the rank's own bucket: unchanged, as the warmup's extend relays build it.)
+    decode = [s for s in _serving(on) if not s[0][1].startswith("extend")]
+    entries = [
+        s for s in _serving(on, entries=True) if not s[0][1].startswith("extend")
+    ]
+    assert len(decode) > 50 and len(entries) == len(decode)
+    bad = [s[:5] for s in decode if s[3][0] != "own" or s[4][0] != "own"]
+    bad += [s[:5] for s in entries if s[4][0] != "own"]
+    assert not bad, bad[:5]
+
+
+@pytest.mark.parametrize("int32", [False, True])
+def test_fresh_relay_rows_served_store_forms_and_ops_were_warmed(int32):
+    (_, _, _, _), (_, census, _, stores) = _fresh_runs(int32)
+    # The decode steps' stores (the extend's are not this flag's).
+    warm = {s[2:5] for s in stores if s[1] in ("warmup", "warmup:entry")}
+    served = {
+        s[2:5]
+        for s in _serving(stores) + _serving(stores, entries=True)
+        if not s[0][1].startswith("extend")
+    }
+    assert served and not served - warm, sorted(served - warm, key=repr)
+    keys = collections.defaultdict(set)
+    for step, phase, kind, name, key, site in census.events:
+        if kind == "compiled" and phase != "warmup" and step is not None:
+            keys[name].add(key)
+    assert keys["live_relay_rows"], dict(keys)
+    assert "live_result_rows" not in keys
+    for name in ("live_relay_rows", "pad_state_rows"):
+        missing = keys[name] - census.warm[name]
+        assert not missing, (name, missing)
+
+
+@pytest.mark.parametrize("int32", [False, True])
+def test_fresh_relay_rows_same_values_and_launches(int32):
+    (w_off, c_off, snaps_off, s_off), (w_on, c_on, snaps_on, s_on) = _fresh_runs(int32)
+    assert w_off.log == w_on.log
+    lives = {len(e[1]) for e in w_off.log if e[0] == "decode_out"}
+    assert {*range(1, 9), 10, 13, 19} <= lives, lives
+    for step, ((h0, kv0), (h1, kv1)) in enumerate(zip(snaps_off, snaps_on)):
+        assert torch.equal(h0, h1), step
+        assert torch.equal(kv0, kv1), step
+    # The same stores, in order, with the same rows and values.
+    assert [(s[0], s[1], s[2], s[5], s[6]) for s in _serving(s_off)] == [
+        (s[0], s[1], s[2], s[5], s[6]) for s in _serving(s_on)
+    ]
+    # One live rows program for another: no step launches more.
+    per_off, per_on = _per_step(c_off), _per_step(c_on)
+    assert per_off.keys() == per_on.keys()
+    for step in per_off:
+        n_off = len(_launches(per_off[step]))
+        n_on = len(_launches(per_on[step]))
+        assert n_on == n_off, (step, n_off, n_on)
+    # No eager op key the flag-off arm or the warmup never ran.
+    eager = lambda c: {  # noqa: E731
+        (name, key)
+        for step, phase, kind, name, key, site in c.events
+        if kind == "eager" and step is not None and phase != "warmup"
+    }
+    new = eager(c_on) - eager(c_off) - {(n, k) for n, k in c_on.eager_warm}
+    assert not new, sorted(new, key=repr)
+
+
+def test_fresh_relay_rows_off_arm_and_ignored_with_relay_pad():
+    (_, c_off, _, _), _ = _fresh_runs(False)
+    served = {e[3] for e in c_off.events if e[2] == "compiled" and e[0] is not None}
+    assert "live_relay_rows" not in served and "live_result_rows" in served
+    flags = dict(C4_SET)
+    flags["SGLANG_TPU_SPEC_FRESH_RELAY_ROWS"] = True
+    world, census, _ = _run(True, flags=flags)
+    assert not world.worker._fresh_relay_rows
+    assert "live_relay_rows" not in {e[3] for e in census.events if e[2] == "compiled"}
 
 
 if __name__ == "__main__":

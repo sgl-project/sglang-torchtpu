@@ -353,24 +353,6 @@ def test_flag_off_is_inert():
     assert not dvt._LOGGED
 
 
-def test_dynamic_attribute_would_be_dropped():
-    """Why the carrier is a declared field: an undeclared attribute on the
-    registered LogitsProcessorOutput does not survive the output flattening."""
-    out = LogitsProcessorOutput(next_token_logits=None, hidden_states=torch.ones(2))
-    out.verify_tokens = torch.arange(3)
-    leaves, treedef = tree_util.tree_flatten(out)
-    back = tree_util.tree_unflatten(treedef, leaves)
-    assert not hasattr(back, "verify_tokens")
-    carried = dvt.DSparkDraftOutput(
-        next_token_logits=None,
-        hidden_states=torch.ones(2),
-        dsv41_verify_tokens=torch.arange(3),
-    )
-    leaves, treedef = tree_util.tree_flatten(carried)
-    back = tree_util.tree_unflatten(treedef, leaves)
-    assert torch.equal(back.dsv41_verify_tokens, torch.arange(3))
-
-
 def _verify_cycle(worker, bucket, rows, verify_input, seen):
     """One busy-rank cycle through TpuSpecWorker.verify (target forward stubbed)."""
 
@@ -592,23 +574,6 @@ def test_fallback_shape_and_dtype(caplog):
         "[dsv41] site=draft_emits_verify_tokens used=False why=shape bucket=4",
         "[dsv41] site=draft_emits_verify_tokens used=False why=dtype bucket=4",
     ]
-
-
-def test_engagement_line_once_per_bucket(caplog):
-    """used=True once per bucket however many steps, logged on the host; the
-    traced forward logs nothing (no Python side effect while tracing)."""
-    caplog.set_level(logging.INFO, logger=LOGGER)
-    gen = torch.Generator().manual_seed(9)
-    runner = _DraftRunner(_Model(sample_from_anchor=True))
-    worker = _worker(runner, width=GAMMA, on=True)
-    for pbs in (2, 4, 2, 4, 2):
-        bucket, rows, verify_input = _random_bucket(gen, pbs, GAMMA)
-        worker.draft(None, bucket, rows, verify_input)
-    assert _pick_why(caplog) == [
-        "[dsv41] site=draft_emits_verify_tokens used=True why=draft_program bucket=2",
-        "[dsv41] site=draft_emits_verify_tokens used=True why=draft_program bucket=4",
-    ]
-    assert len([r for r in caplog.records if r.name == LOGGER]) == 2
 
 
 def test_dynamo_fullgraph_trace_keeps_plain_output(caplog):
@@ -833,7 +798,7 @@ def test_flag_off_never_imports_the_module():
         w._init_draft_verify_tokens()
         assert w._emits_verify_tokens() is False
         assert not hasattr(model, dspark.EMITS_VERIFY_TOKENS_ATTR)
-        dspark.greedy_markov_drafts = lambda m, h, i, width: torch.zeros((2, 5), dtype=torch.int64)
+        dspark.greedy_markov_drafts = lambda m, h, i, width, **kw: torch.zeros((2, 5), dtype=torch.int64)
         orig = lambda m, i, p, fb: LogitsProcessorOutput(
             next_token_logits=None, hidden_states=torch.ones(10, 4))
         fb = types.SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY,

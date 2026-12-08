@@ -162,6 +162,82 @@ def test_engagement_line_names_a_region_that_did_not_defer(caplog):
     ]
 
 
+@pytest.mark.parametrize("draft", [False, True], ids=("target", "dspark_draft"))
+@pytest.mark.parametrize(
+    "mode", [ForwardMode.TARGET_VERIFY, ForwardMode.DECODE, ForwardMode.EXTEND]
+)
+@pytest.mark.parametrize("fused_clamp", [False, True])
+def test_launch_prep_cut_launches_the_clamp_alone_with_unchanged_values(
+    mode, draft, fused_clamp
+):
+    # SGLANG_TPU_DSV41_LAUNCH_PREP_CUT under a recipe's global DEFER_AND_FUSE (the
+    # region does not defer): the clamped ids are launched on their own before
+    # the gather reads them; the embeddings are the clamped ids' rows.
+    events = []
+
+    @contextlib.contextmanager
+    def already_deferring(enabled=True):
+        yield False
+
+    recorder = _Recorder()
+    policy, table = _policy(recorder)
+    policy._launch_prep_cut = True
+    want = table(torch.tensor(_SAFE_IDS))
+    if draft:
+        hc_mult = 3
+        model = SimpleNamespace(embed_tokens=table, hc_mult=hc_mult, vision=None)
+        policy.model_runner.model = model
+        want = want.unsqueeze(1).repeat(1, hc_mult, 1)
+    embed = policy._embed
+
+    def recorded_embed(ids):
+        events.append(("embed", ids.clone()))
+        return embed(ids)
+
+    policy._embed = recorded_embed
+    forward_batch = SimpleNamespace(
+        input_ids=torch.tensor(_IDS),
+        input_embeds=None,
+        mm_inputs=None,
+        forward_mode=mode,
+    )
+    with (
+        tpu_envs.SGLANG_TPU_DSV41_FUSED_ID_CLAMP.override(fused_clamp),
+        patch.object(DecoderTpuCompilePolicy, "prepare_forward_batch"),
+        patch.object(compile_policy, "fused_eager_ops", already_deferring),
+        patch.object(
+            compile_policy,
+            "submit_pending",
+            lambda t: events.append(("launch", *(x.clone() for x in t))),
+        ),
+        patch.object(compile_policy, "DeepseekV4ForCausalLMDSpark", SimpleNamespace)
+        if draft
+        else contextlib.nullcontext(),
+    ):
+        policy._embed_outside_graph(forward_batch)
+
+    assert [e[0] for e in events] == ["launch", "embed"]
+    assert torch.equal(events[0][1], torch.tensor(_SAFE_IDS))
+    assert torch.equal(events[1][1], torch.tensor(_SAFE_IDS))
+    assert torch.equal(forward_batch.input_embeds, want)
+
+
+def test_clamp_is_not_cut_without_launch_prep_cut():
+    # The flag off: no launch (the prep keeps its program boundaries).
+    launches = []
+
+    @contextlib.contextmanager
+    def already_deferring(enabled=True):
+        yield False
+
+    with patch.object(compile_policy, "submit_pending", launches.append):
+        recorder, forward_batch, want = _prepare(
+            ForwardMode.TARGET_VERIFY, enabled=True, region=already_deferring
+        )
+    assert launches == []
+    assert torch.equal(forward_batch.input_embeds, want)
+
+
 if __name__ == "__main__":
     import sys
 

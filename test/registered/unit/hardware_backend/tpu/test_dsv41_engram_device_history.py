@@ -489,8 +489,8 @@ def test_idle_and_padded_rows_commit_only_to_the_pad_row():
 
 def test_device_history_checks_and_default_off():
     """The mode needs ENGRAM_HBM=all and MAX_TOKENS at or above the largest
-    bucket (checked when the compile policy installs), refuses the fused mixed
-    forward; off, the coordinator keeps the host history and the host path."""
+    bucket (checked when the compile policy installs); off, the coordinator
+    keeps the host history and the host path."""
     from sglang_tpu.envs import envs as tpu_envs
     from sglang_tpu.models.deepseek_v41 import engram_hbm
     from sglang_tpu.models.deepseek_v41.compile_policy import (
@@ -500,13 +500,7 @@ def test_device_history_checks_and_default_off():
     with pytest.raises(ValueError, match="ENGRAM_HBM=all"):
         engram_hbm.check_mode(mode="first", device_hash=True, device_history=True)
     engram_hbm.check_mode(mode="all", device_hash=True, device_history=True)
-    engram_hbm.check_device_history(
-        max_tokens=8192, largest_bucket=8192, fused_mixed=False
-    )
-    with pytest.raises(ValueError, match="MIXED_VERIFY_FUSED"):
-        engram_hbm.check_device_history(
-            max_tokens=8192, largest_bucket=8192, fused_mixed=True
-        )
+    engram_hbm.check_device_history(max_tokens=8192, largest_bucket=8192)
     policy = object.__new__(DeepseekV4DecoderTpuCompilePolicy)
     policy.t_bucketer = SimpleNamespace(max_val=8192)
     policy.b_bucketer = SimpleNamespace(max_val=64)

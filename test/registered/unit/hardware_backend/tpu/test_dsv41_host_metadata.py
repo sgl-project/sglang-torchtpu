@@ -236,7 +236,8 @@ def test_slot_tables_are_reused_only_when_asked():
     )
     prepare = ab.DSV41TPUAttnBackend.prepare_slot_tables
     slots = torch.tensor([3, 1])
-    with patch.object(ab, "build_slot_tables", side_effect=build):
+    # The slot-table cache is out of scope here: every lookup builds.
+    with patch.object(ab, "_cached_slot_tables", lambda cache, **kw: build(**kw)):
         prepare(backend, slots)
         prepare(backend, slots, reuse=True)
         assert len(builds) == 1
@@ -378,14 +379,14 @@ def test_device_rows_compute_no_int64_on_the_device(layout):
     assert mode.ops == []
 
 
-@pytest.mark.parametrize("packed_rows", [False, True])
-def test_device_rows_feed_the_graph_the_same_input_form_as_host_rows(packed_rows):
+@pytest.mark.parametrize("ring", [False, True])
+def test_device_rows_feed_the_graph_the_same_input_form_as_host_rows(ring):
     """Active ranks build a spec forward's rows on the device, idle ranks on the
     host, and both run the same compiled forward. TorchTPU compiles a view input
     as its whole base buffer, so a packed host field or an aliased one failed
     the idle rank's verify (RuntimeProgramInputMismatch): with device rows, every
     row field must be its own tensor in both builds, also when the device build
-    uploads its host rows as one packed buffer."""
+    uploads its host rows as one packed buffer (with or without the verify ring)."""
     slot_fields = {"full_pages", "swa_pages"}
     seq_lens, slots = [4096, 98310, 17], [1, 2, 3]
     kw = dict(
@@ -402,11 +403,10 @@ def test_device_rows_feed_the_graph_the_same_input_form_as_host_rows(packed_rows
     on = SimpleNamespace(get=lambda: True)
     device_fb = _verify_batch(seq_lens, slots)
     device_fb.req_pool_indices_cpu = torch.tensor(slots, dtype=torch.int64)
-    flag = SimpleNamespace(get=lambda: packed_rows)
+    flag = SimpleNamespace(get=lambda: ring)
     with (
         patch.object(tpu_envs, "SGLANG_TPU_SPEC_DEVICE_ROWS", on),
         patch.object(tpu_envs, "SGLANG_TPU_DSV41_PACKED_METADATA", on),
-        patch.object(tpu_envs, "SGLANG_TPU_DSV41_PACKED_ROW_UPLOAD", flag),
         patch.object(tpu_envs, "SGLANG_TPU_DSV41_VERIFY_SWA_RING", flag),
     ):
         builds = {"host": _verify_batch(seq_lens, slots), "device": device_fb}
@@ -496,43 +496,11 @@ def test_bounded_slot_tables_keep_every_readable_page():
     assert ab._matching_slot_tables(bounded, **match, kv_len_bound=1280) is bounded
     assert ab._matching_slot_tables(bounded, **match, kv_len_bound=1281) is None
     assert ab._matching_slot_tables(bounded, **match, kv_len_bound=None) is None
-    with patch.object(tpu_envs, "SGLANG_TPU_DSV41_BOUNDED_SLOT_TABLES_CHECK", on):
-        with pytest.raises(AssertionError, match="gathered for 1280 positions"):
-            ab._matching_slot_tables(bounded, **match, kv_len_bound=1281)
     # A bound past the context gathers every column: the full table, no bound.
     with patch.object(tpu_envs, "SGLANG_TPU_DSV41_BOUNDED_SLOT_TABLES", on):
         near = ab.build_slot_tables(**kw, kv_len_bound=MAX_CONTEXT + 3)
     assert near.bound_tokens is None
     assert torch.equal(near.full_pages, full.full_pages)
-
-
-def test_device_rows_check_accepts_bounded_slot_tables():
-    """The device-rows check builds its host reference on equally bounded tables:
-    slots whose req_to_token rows still map pages past the bound (a reused slot)
-    are not a mismatch, since those columns are never read."""
-    slots = torch.tensor([1, 2, 3])
-    fb = _verify_batch([4096, 98310, 17], [1, 2, 3])
-    fb.req_pool_indices_cpu = slots.clone()
-    kw = dict(
-        req_to_token=_req_to_token(),
-        full_to_swa_index_mapping=None,
-        request_window=None,
-        swa_ring_valid_from=None,
-        max_context_len=MAX_CONTEXT,
-        low_ratios=ab.LOW_RATIOS,
-        device=torch.device("cpu"),
-    )
-    on = SimpleNamespace(get=lambda: True)
-    with (
-        patch.object(tpu_envs, "SGLANG_TPU_SPEC_DEVICE_ROWS", on),
-        patch.object(tpu_envs, "SGLANG_TPU_SPEC_DEVICE_ROWS_CHECK", on),
-        patch.object(tpu_envs, "SGLANG_TPU_DSV41_BOUNDED_SLOT_TABLES", on),
-    ):
-        bounded = ab.build_slot_tables(
-            **kw, req_pool_indices=slots, kv_len_bound=98310 + 12
-        )
-        assert bounded.bound_tokens is not None
-        ab.build_forward_metadata(fb, **kw, slot_tables=bounded)
 
 
 def test_slot_table_bound_of_an_idle_dp_rank():
@@ -598,42 +566,6 @@ def test_ring_verify_keeps_the_swa_table_bound():
         assert meta.swa_window_plan is None
         with pytest.raises(RuntimeError, match="past the SWA table"):
             ab.build_forward_metadata(_verify_batch([4093, 17], [1, 2]), **kw)
-
-
-def test_device_rows_check_mode_catches_a_wrong_field():
-    """SGLANG_TPU_SPEC_DEVICE_ROWS_CHECK passes matching device rows and raises,
-    naming the field, when a device-built field differs from the host build."""
-    from sglang_tpu.models.deepseek_v41 import device_rows
-
-    def batch():
-        fb = _verify_batch([4096, 98310, 17], [1, 2, 3])
-        fb.req_pool_indices_cpu = torch.tensor([1, 2, 3], dtype=torch.int64)
-        return fb
-
-    kw = dict(
-        req_to_token=_req_to_token(),
-        full_to_swa_index_mapping=None,
-        request_window=None,
-        swa_ring_valid_from=None,
-        max_context_len=MAX_CONTEXT,
-        low_ratios=ab.LOW_RATIOS,
-        device=torch.device("cpu"),
-    )
-    on = SimpleNamespace(get=lambda: True)
-    real = device_rows.low_ratio_rows
-
-    def off_by_one(**kwargs):
-        out_loc, lengths = real(**kwargs)
-        return out_loc, lengths + 1
-
-    with (
-        patch.object(tpu_envs, "SGLANG_TPU_SPEC_DEVICE_ROWS", on),
-        patch.object(tpu_envs, "SGLANG_TPU_SPEC_DEVICE_ROWS_CHECK", on),
-    ):
-        ab.build_forward_metadata(batch(), **kw)
-        with patch.object(device_rows, "low_ratio_rows", side_effect=off_by_one):
-            with pytest.raises(AssertionError, match="lengths"):
-                ab.build_forward_metadata(batch(), **kw)
 
 
 def test_device_window_pages_match_the_host_loop():
@@ -739,35 +671,6 @@ def test_stale_length_lists_do_not_matter():
     fb.extend_prefix_lens_cpu = [0] * len(fb.extend_prefix_lens_cpu)
     _upload(fb)
     _assert_same(_metadata(fb), reference)
-
-
-def test_check_mode_counts_matches():
-    ab._HOST_CHECKS.clear()
-    fb = BATCHES["multi"]()
-    _upload(fb, device="cpu")
-    with patch.object(
-        tpu_envs,
-        "SGLANG_TPU_DSV41_CHECK_HOST_METADATA",
-        SimpleNamespace(get=lambda: True),
-    ):
-        _metadata(fb)
-    assert ab._HOST_CHECKS == {name: 1 for name in UPLOADED}
-
-
-def test_check_mode_catches_a_mismatch():
-    fb = BATCHES["multi"]()
-    _upload(fb, device="cpu")
-    # Pair a wrong host copy with the batch's current device tensor.
-    host_input_mirror.record_upload(
-        fb, "req_pool_indices", torch.tensor([7, 7, 7]), fb.req_pool_indices
-    )
-    with patch.object(
-        tpu_envs,
-        "SGLANG_TPU_DSV41_CHECK_HOST_METADATA",
-        SimpleNamespace(get=lambda: True),
-    ):
-        with pytest.raises(AssertionError, match="req_pool_indices"):
-            _metadata(fb)
 
 
 # ----------------------------------------------------------------------------
@@ -958,25 +861,6 @@ def test_records_survive_the_dp_padding(extra_rows):
     _assert_same(_metadata(fb), _metadata(reference_fb))
 
 
-def test_engram_commits_flush_only_where_the_length_read_synced():
-    """The early Engram flush may run only after a real length read: on an idle DP
-    rank (host lengths, no read) it would add a blocking device read."""
-    from unittest.mock import MagicMock
-
-    from sglang_tpu.models.deepseek_v41 import engram_host
-    from sglang_tpu.models.deepseek_v41.hooks import (
-        tpu_dsv41_flush_engram_at_length_read,
-    )
-
-    rows = object()
-    for seq_lens_cpu, flushed in ((None, True), (torch.zeros(2), False)):
-        step = SimpleNamespace(_seq_lens_cpu=seq_lens_cpu)
-        with patch.object(engram_host, "flush_all_engram_commits", MagicMock()) as f:
-            out = tpu_dsv41_flush_engram_at_length_read(lambda s: rows, step)
-        assert out is rows
-        assert f.called == flushed
-
-
 def test_spec_worker_builds_host_rows_only_for_a_consumer():
     from sglang_tpu.experimental.speculative.block_spec_worker import (
         TpuBlockSpecWorker,
@@ -1100,20 +984,28 @@ if __name__ == "__main__":
 def _row_layout_cache():
     ab._ROW_LAYOUTS.clear()
     ab._ROW_LAYOUT_STATS[:] = [0, 0]
-    ab._ROW_LAYOUT_SINCE_CHECK[0] = 0
     yield
     ab._ROW_LAYOUTS.clear()
 
 
-def _flags(**values):
+def _uncached_layout(forward_batch, *, device, counts=None, **args):
+    """The plain build: no row-layout cache (the caller uploads the host rows)."""
+    return ab._build_row_layout(forward_batch, counts=counts, **args)
+
+
+def _flags(cache=True, **values):
+    """Env patches for the device-row path; ``cache=False`` bypasses the
+    row-layout cache (every forward builds and uploads its layout)."""
     on = SimpleNamespace(get=lambda: True)
     names = dict(
         SGLANG_TPU_SPEC_DEVICE_ROWS=on,
         SGLANG_TPU_DSV41_PACKED_METADATA=on,
-        SGLANG_TPU_DSV41_PACKED_ROW_UPLOAD=on,
     )
     names.update({k: SimpleNamespace(get=lambda v=v: v) for k, v in values.items()})
-    return [patch.object(tpu_envs, k, v) for k, v in names.items()]
+    patches = [patch.object(tpu_envs, k, v) for k, v in names.items()]
+    if not cache:
+        patches.append(patch.object(ab, "_cached_row_layout", _uncached_layout))
+    return patches
 
 
 def _spec_kw(layout, valid_from=None):
@@ -1145,7 +1037,7 @@ def _spec_kw(layout, valid_from=None):
 def test_row_layout_cache_matches_the_uncached_build_over_steps(
     _row_layout_cache, layout, ring, device_table
 ):
-    """SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE reuses a spec forward's host row layout and its
+    """The row-layout cache reuses a spec forward's host row layout and its
     upload while the batch layout repeats: across steps whose positions move (the
     step-varying part, never cached), a slot reused by a new request (its ring
     valid_from changes) and a layout change, every metadata field equals the
@@ -1167,8 +1059,7 @@ def test_row_layout_cache_matches_the_uncached_build_over_steps(
             fb = _verify_batch(seq_lens, slots)
             fb.req_pool_indices_cpu = torch.tensor(slots, dtype=torch.int64)
             flags = _flags(
-                SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE=cached,
-                SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE_CHECK_EVERY=1 if cached else 0,
+                cache=cached,
                 SGLANG_TPU_DSV41_VERIFY_SWA_RING=ring,
                 SGLANG_TPU_DSV41_DEVICE_RING_TABLE=device_table,
             )
@@ -1245,35 +1136,10 @@ def test_row_layout_key_moves_with_every_layout_input(_row_layout_cache):
     ]
 
 
-def test_row_layout_check_raises_on_a_stale_hit(_row_layout_cache):
-    """_CHECK_EVERY rebuilds a hit's layout and raises if it differs from the cache."""
-    import contextlib
-
-    seq_lens, slots = [4096, 17], [1, 2]
-    with contextlib.ExitStack() as stack:
-        for f in _flags(
-            SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE=True,
-            SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE_CHECK_EVERY=1,
-        ):
-            stack.enter_context(f)
-        for _ in range(2):
-            fb = _verify_batch(seq_lens, slots)
-            fb.req_pool_indices_cpu = torch.tensor(slots, dtype=torch.int64)
-            ab.build_forward_metadata(fb, **_spec_kw("request_window"))
-        ((key, layout),) = ab._ROW_LAYOUTS.items()
-        stale = dict(layout.host, host_rows=layout.host["host_rows"] + 1)
-        ab._ROW_LAYOUTS[key] = layout._replace(host=stale)
-        fb = _verify_batch(seq_lens, slots)
-        fb.req_pool_indices_cpu = torch.tensor(slots, dtype=torch.int64)
-        with pytest.raises(AssertionError, match="key misses an input"):
-            ab.build_forward_metadata(fb, **_spec_kw("request_window"))
-
-
 def test_row_layout_cache_gates_slot_ownership_eviction_and_bypass(_row_layout_cache):
     """A cached layout still falls back when the step's lengths pass the SWA table
     (nothing is built or cached for a rejected forward); a cached entry keeps its own
-    copy of the slots the caller later reuses in place; the cache is bounded; and
-    without the packed row upload nothing is cached."""
+    copy of the slots the caller later reuses in place; and the cache is bounded."""
     import contextlib
 
     def build(seq_lens, slots, **flags):
@@ -1281,8 +1147,6 @@ def test_row_layout_cache_gates_slot_ownership_eviction_and_bypass(_row_layout_c
         fb.req_pool_indices_cpu = torch.tensor(slots, dtype=torch.int64)
         with contextlib.ExitStack() as stack:
             for f in _flags(
-                SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE=True,
-                SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE_CHECK_EVERY=1,
                 SGLANG_TPU_DSV41_VERIFY_SWA_RING=True,
                 **flags,
             ):
@@ -1308,8 +1172,6 @@ def test_row_layout_cache_gates_slot_ownership_eviction_and_bypass(_row_layout_c
     fb.req_pool_indices_cpu = slots
     with contextlib.ExitStack() as stack:
         for f in _flags(
-            SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE=True,
-            SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE_CHECK_EVERY=1,
             SGLANG_TPU_DSV41_VERIFY_SWA_RING=True,
         ):
             stack.enter_context(f)
@@ -1317,16 +1179,15 @@ def test_row_layout_cache_gates_slot_ownership_eviction_and_bypass(_row_layout_c
             fb, **dict(_spec_kw("verify_ring"), max_context_len=4096)
         )
     slots[0] = 3
-    build([4000, 17], [1, 2])  # a hit on the original layout: the check must pass
+    ((layout,),) = [list(ab._ROW_LAYOUTS.values())]
+    assert layout.host["req_pool_indices"].tolist() == [1, 2]
+    build([4000, 17], [1, 2])  # a hit on the original layout
+    assert ab._ROW_LAYOUT_STATS[0] == 1
 
     for i in range(ab._ROW_LAYOUT_CAPACITY + 4):
         build([4000, 17], [1 + i % 7, 2])
         build([4000, 17], [2, 1 + i % 7])
     assert len(ab._ROW_LAYOUTS) <= ab._ROW_LAYOUT_CAPACITY
-
-    ab._ROW_LAYOUTS.clear()
-    build([4000, 17], [1, 2], SGLANG_TPU_DSV41_PACKED_ROW_UPLOAD=False)
-    assert not ab._ROW_LAYOUTS
 
 
 @pytest.mark.parametrize("cache", [False, True])
@@ -1345,7 +1206,7 @@ def test_window_forward_counts_requests_once(_row_layout_cache, cache):
 
     seq_lens, slots = [4096, 17], [1, 2]
     with contextlib.ExitStack() as stack:
-        for f in _flags(SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE=cache):
+        for f in _flags(cache=cache):
             stack.enter_context(f)
         stack.enter_context(patch.object(ab, "_request_token_counts", counted))
         for _ in range(2):

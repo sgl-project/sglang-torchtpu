@@ -26,11 +26,26 @@ class _Embedding(torch.nn.Module):
 
 
 class TestEmbedRows(CustomTestCase):
-    def test_flag_default_off(self):
-        from sglang_tpu.envs import envs as tpu_envs
+    def test_gather_signature_passes_the_export_check(self):
+        """cpu_export_jax_op refuses string annotations (torch_tpu
+        _verify_signature: only jax.Array / POD types); a module-level
+        `from __future__ import annotations` turned them into strings and the
+        op failed at server boot. Mimic that check."""
+        import inspect as _inspect
 
-        self.assertFalse(tpu_envs.SGLANG_TPU_DSV41_EMBED_ROWS.default)
-        self.assertEqual(tpu_envs.SGLANG_TPU_DSV41_EMBED_ROWS_MAX_TOKENS.default, 384)
+        import jax
+
+        from sglang_tpu.models.deepseek_v41 import embed_rows_in_graph as m
+
+        sig = _inspect.signature(m._gather, follow_wrapped=False)
+        for name, param in sig.parameters.items():
+            self.assertIs(param.annotation, jax.Array, name)
+        self.assertIs(sig.return_annotation, jax.Array)
+        try:
+            from torch_tpu._internal.pallas import pallas as pallas_impl
+        except ImportError:
+            return
+        pallas_impl._verify_signature(sig)
 
     def test_safe_ids_match_the_eager_clamp(self):
         from sglang_tpu.models.deepseek_v41.embed_rows_in_graph import safe_ids

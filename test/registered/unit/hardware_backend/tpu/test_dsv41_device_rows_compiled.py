@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU tests: SGLANG_TPU_DSV41_DEVICE_ROWS_COMPILED builds a DSV4.1 spec forward's
-position-dependent metadata (_device_row_metadata, non-window) as one compiled op
-instead of ~60 deferred eager ops. Through the public entries (the backend's
-init_forward_metadata / build_forward_metadata) with the env off vs on: every
+"""CPU tests: a DSV4.1 spec forward's position-dependent metadata
+(_device_row_metadata, non-window) is built as one compiled op instead of ~60
+deferred eager ops. Through the public entries (the backend's
+init_forward_metadata / build_forward_metadata), traced build vs compiled op: every
 field bitwise, the same tensor form and aliasing, the op called once per forward
 with canonical inputs only (the compiled-op wrapper copies nothing outside it),
 and every serving specialization equal to one the startup precompile's dummy
 forward (the real _DummyForwardBatchFields) already compiles.
 
 Off TPU the compiled op runs its function eagerly (compiled_op), so the CPU tests
-patch _compiled_rows_device to take the compiled branch."""
+patch _compiled_rows_device to take the compiled branch (False: the traced
+build, as off TPU or without the direct tracer)."""
 
 import contextlib
 import inspect
@@ -55,18 +56,17 @@ def _flags(compiled: bool, **extra):
         SGLANG_TPU_SPEC_PREBUILD_SLOT_METADATA=True,
         SGLANG_TPU_SPEC_DEVICE_ROWS=True,
         SGLANG_TPU_DSV41_PACKED_METADATA=True,
-        SGLANG_TPU_DSV41_PACKED_ROW_UPLOAD=True,
-        SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE=True,
         SGLANG_TPU_DSV41_BOUNDED_SLOT_TABLES=True,
         SGLANG_TPU_DSV41_VERIFY_SWA_RING=True,
         SGLANG_TPU_DSV41_DEVICE_RING_TABLE=True,
-        SGLANG_TPU_DSV41_DEVICE_ROWS_COMPILED=compiled,
     )
     values.update(extra)
     stack = contextlib.ExitStack()
     for k, v in values.items():
         stack.enter_context(_env(k, v))
-    stack.enter_context(patch.object(ab, "_compiled_rows_device", return_value=True))
+    stack.enter_context(
+        patch.object(ab, "_compiled_rows_device", return_value=compiled)
+    )
     return stack
 
 
@@ -276,15 +276,9 @@ def _recording():
 # --------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("row_cache", [False, True])
-@pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("kind", list(LAYOUTS))
-def test_fields_bitwise_off_vs_on(kind, packed, row_cache):
+def test_fields_bitwise_off_vs_on(kind):
     extra = dict(LAYOUTS[kind][1])
-    extra.update(
-        SGLANG_TPU_DSV41_PACKED_ROW_UPLOAD=packed,
-        SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE=row_cache and packed,
-    )
     width = 5 if LAYOUTS[kind][0] else 6
     steps = [([4096, 9831, 17, 0], [1, 2, 3, 0])] * 2 + [
         ([4100, 9835, 21, 0], [1, 2, 3, 0])
@@ -375,16 +369,6 @@ def test_randomized_differential(seed, kind):
             metas[compiled] = [_forward(be, _spec_batch(*s, width)) for s in steps]
     for off, on in zip(metas[False], metas[True]):
         _assert_same(off, on)
-
-
-def test_engagement_line(caplog):
-    with _flags(True), caplog.at_level("INFO"):
-        _forward(_backend("draft_ring"), _spec_batch([300], [4], 5))
-    # The full specialization: every tensor's shape / dtype / device + layout.
-    assert "site=device_rows_compiled used=True positions=((5,)" in caplog.text
-    assert "buffers=(((9,), 'torch.int32', 'cpu'),) layout=ring=0;ratios=;" in (
-        caplog.text
-    )
 
 
 def test_env_off_never_calls_the_op():
@@ -761,40 +745,6 @@ def test_unwarmed_bucket_after_freeze_takes_the_traced_build(kind, caplog):
     assert ab._COMPILED_ROWS_STATE[1] == 1
     assert "used=False reason=unwarmed" in caplog.text
     assert len(ab._COMPILED_ROWS_WARM) == 2
-
-
-def test_unwarmed_layout_after_freeze_takes_the_traced_build():
-    """A packed-buffer layout not seen at startup (here the unpacked row upload:
-    other buffers) also takes the traced build after the freeze."""
-    width = 6
-    kind = "verify_ring_device_table"
-    with _flags(True), _recording() as rec:
-        _forward(_backend(kind), _warmup_batch(2, width, torch.int64), prepare=False)
-        ab.freeze_compiled_rows()
-        warmed = len(rec.keys)
-    ab._ROW_LAYOUTS.clear()
-    with (
-        _flags(
-            True,
-            SGLANG_TPU_DSV41_PACKED_ROW_UPLOAD=False,
-            SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE=False,
-        ),
-        _recording() as rec2,
-    ):
-        on = _forward(
-            _backend(kind), _spec_batch([300, 0], [4, 0], width, loc_dtype=torch.int64)
-        )
-    assert not rec2.keys and len(rec.keys) == warmed
-    with _flags(
-        False,
-        SGLANG_TPU_DSV41_PACKED_ROW_UPLOAD=False,
-        SGLANG_TPU_DSV41_ROW_LAYOUT_CACHE=False,
-    ):
-        off = _forward(
-            _backend(kind), _spec_batch([300, 0], [4, 0], width, loc_dtype=torch.int64)
-        )
-    _assert_same(off, on)
-    assert ab._COMPILED_ROWS_STATE[1] == 1
 
 
 def test_warmed_key_matches_compiled_op_specialization():

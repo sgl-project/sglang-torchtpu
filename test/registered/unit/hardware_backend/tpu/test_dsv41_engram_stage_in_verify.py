@@ -71,10 +71,9 @@ def _fresh_programs():
     engram_device_history._verify_stage_program.cache_clear()
 
 
-def _run(in_verify, *, layer_outputs=False, **kw):
+def _run(in_verify, **kw):
     with (
         tpu_envs.SGLANG_TPU_DSV41_ENGRAM_STAGE_COMPILED.override(True),
-        tpu_envs.SGLANG_TPU_DSV41_ENGRAM_STAGE_LAYER_OUTPUTS.override(layer_outputs),
         tpu_envs.SGLANG_TPU_DSV41_ENGRAM_STAGE_IN_VERIFY.override(in_verify),
     ):
         return _Run(**kw)
@@ -329,20 +328,19 @@ def _assert_same(trace_off, trace_on):
         assert torch.equal(h_off, h_on), (i, op)
 
 
-@pytest.mark.parametrize("layer_outputs", [False, True])
 @pytest.mark.parametrize("seed", range(8))
-def test_randomized_differential_vs_the_separate_stage_program(seed, layer_outputs):
+def test_randomized_differential_vs_the_separate_stage_program(seed):
     """8 seeds x 24 random ops (admit, extend, decode, verify + commit, finish,
-    idle, bucket changes), STAGE_LAYER_OUTPUTS off and on: every staged id and
+    idle, bucket changes): every staged id and
     the history after every op are bit-identical to today's separate compiled
     stage; the separate stage runs once per verify off and never on, so each
     verify takes 2 launches off and 1 on."""
     script = _no_ragged(_script(seed))
     with _compiled_ops_active():
-        off = _Harness(_run(False, layer_outputs=layer_outputs))
+        off = _Harness(_run(False))
         trace_off, launches_off = _replay(off, script)
         _FakeDirect.instances = []
-        on = _Harness(_run(True, layer_outputs=layer_outputs))
+        on = _Harness(_run(True))
         trace_on, launches_on = _replay(on, script)
         assert _FakeDirect.instances == []  # no separate stage program built
     _assert_same(trace_off, trace_on)
@@ -648,7 +646,7 @@ def test_unreachable_contract_asserts():
         reqs = _two_reqs(harness.run)
         blocks = [[1, 4, 6, 2], [MM, 0, 5, 3]]
         harness(_verify_batch(reqs, blocks, 2))
-        for attr in ("ragged_verify_layout", "mixed_verify", "mixed_host_rows"):
+        for attr in ("ragged_verify_layout", "mixed_verify"):
             fb = _verify_batch(reqs, blocks, 2)
             setattr(fb, attr, object())
             with pytest.raises(AssertionError, match="ragged or mixed"):
@@ -711,27 +709,6 @@ def test_needs_stage_compiled():
         pytest.raises(ValueError, match="needs SGLANG_TPU_DSV41_ENGRAM_STAGE_COMPILED"),
     ):
         _Run()
-
-
-def test_engagement_line_once_per_bucket(caplog):
-    with (
-        _compiled_ops_active(),
-        caplog.at_level(logging.INFO, logger=engram_device_history.__name__),
-    ):
-        harness = _Harness(_run(True))
-        reqs = _two_reqs(harness.run)
-        blocks = [[1, 4, 6, 2], [MM, 0, 5, 3]]
-        for pad_b in (2, 2, 4, 2, 4):
-            harness(_verify_batch(reqs, blocks, pad_b))
-    lines = [
-        r.getMessage()
-        for r in caplog.records
-        if "site=engram_stage_in_verify" in r.getMessage()
-    ]
-    assert lines == [
-        "[dsv41] site=engram_stage_in_verify used=True bucket=8 bs=2",
-        "[dsv41] site=engram_stage_in_verify used=True bucket=16 bs=4",
-    ]
 
 
 def test_default_off_is_inert(caplog):
@@ -802,12 +779,12 @@ def test_stage_inputs_pytree_keys_and_aux():
 
 def test_program_identity_follows_the_op_name():
     """Aux equality: programs over the same named hash op (TPU) compare and hash
-    equal whatever their device or layer_outputs, and repr prints the name only;
+    equal whatever their device, and repr prints the name only;
     the CPU stand-ins (no name) are equal only to themselves."""
     named = SimpleNamespace(name="sglang_tpu_pallas::dsv41_engram_dh_verify_x")
     other = SimpleNamespace(name="sglang_tpu_pallas::dsv41_engram_dh_verify_y")
     make = engram_device_history._VerifyStageProgram
-    a, b = make(named, False), make(named, True)
+    a, b = make(named), make(named)
     assert a == b and hash(a) == hash(b) and repr(a) == repr(b)
     assert repr(a) == f"_VerifyStageProgram({named.name})"
     assert a != make(other)
@@ -857,17 +834,6 @@ def test_carrying_drops_the_stage_inputs_after_the_launch():
         with pytest.raises(RuntimeError, match="launch"):
             _carrying_engram(boom)(fb.input_ids, fb.positions, fb)
         assert backend.forward_metadata.engram is None
-
-
-def test_log_dedup_includes_the_batch_bucket(caplog):
-    with caplog.at_level(logging.INFO, logger=engram_device_history.__name__):
-        for bs in (2, 2, 4):
-            engram_device_history._log_in_verify(True, "", 8, bs)
-    lines = [r.getMessage() for r in caplog.records]
-    assert lines == [
-        "[dsv41] site=engram_stage_in_verify used=True bucket=8 bs=2",
-        "[dsv41] site=engram_stage_in_verify used=True bucket=8 bs=4",
-    ]
 
 
 if __name__ == "__main__":

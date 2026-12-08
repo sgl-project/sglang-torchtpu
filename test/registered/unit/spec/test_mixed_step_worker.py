@@ -188,22 +188,6 @@ def test_idle_like_carries_the_dp_sync_fields():
     assert idle.global_decoder_rows == [0, 128, 0]
 
 
-def test_row_cap_slack_and_fine_bucket():
-    t = SimpleNamespace(
-        max_val=2048,
-        next_bucket=lambda n: next(b for b in (512, 1024, 1152, 1280, 2048) if b >= n),
-    )
-    slack = mixed_step.row_cap_from_bucketer(t, fine=False)
-    fine = mixed_step.row_cap_from_bucketer(t, fine=True)
-    assert slack(896) == 1024 and slack(300) == 512
-    assert fine(896) == 1152  # the next bucket is 128 rows wider
-    assert fine(1100) == 1280  # 1152 -> 1280 is 128 wider too
-    coarse = SimpleNamespace(
-        max_val=2048, next_bucket=lambda n: next(b for b in (512, 1024, 2048) if b >= n)
-    )
-    assert mixed_step.row_cap_from_bucketer(coarse, fine=True)(896) == 1024
-
-
 if __name__ == "__main__":
     import sys
 

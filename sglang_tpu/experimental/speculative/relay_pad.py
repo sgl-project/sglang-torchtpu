@@ -30,9 +30,11 @@ at every bucket (and the cap) with warmup_compiled_op.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import weakref
 from collections.abc import Callable
+from typing import Any, NamedTuple
 
 import torch
 
@@ -96,12 +98,61 @@ def served_map() -> PaddedSpecFutureMap:
     return future_map
 
 
+def land_held() -> None:
+    """RELAY_AT_STEP_START: run the served map's held relay now, if any."""
+    future_map = _served() if _served is not None else None
+    if future_map is not None:
+        future_map.land_held()
+
+
 def _reset_for_tests() -> None:
     configure(None)
     _engagement_logged.clear()
 
 
+class DeferredRelay(NamedTuple):
+    """A held decode-step relay (PaddedSpecFutureMap.defer_decode_step)."""
+
+    # The device Engram history whose pending_write lands the relay.
+    history_owner: Any
+    # The history's compiled commit op and the multimodal pad shift
+    # (decode_relay_op's static arguments).
+    commit: Callable
+    mm_pad_shift: int
+    # decode_relay_step's tensor arguments but the history and the two buffers.
+    args: tuple
+
+
 class PaddedSpecFutureMap(FutureMap):
+    # SGLANG_TPU_DSV41_RELAY_AT_STEP_START: a busy step's held relay (see
+    # defer_decode_step). The relay buffers are properties: reading either one
+    # runs the held relay first, so no reader sees them without its rows.
+    _held: DeferredRelay | None = None
+    _keep_held = False
+
+    @property
+    def new_seq_lens_buf(self) -> torch.Tensor:
+        self._land_held()
+        return self._seq_buf
+
+    @new_seq_lens_buf.setter
+    def new_seq_lens_buf(self, value: torch.Tensor) -> None:
+        # Rebinding drops the old buffer: a held relay lands into it first.
+        if self._held is not None:
+            self.land_held()
+        self._seq_buf = value
+
+    @property
+    def output_tokens_buf(self) -> torch.Tensor:
+        self._land_held()
+        return self._tok_buf
+
+    @output_tokens_buf.setter
+    def output_tokens_buf(self, value: torch.Tensor) -> None:
+        if self._held is not None:
+            self.land_held()
+        self._tok_buf = value
+
     def __init__(
         self,
         device,
@@ -211,6 +262,114 @@ class PaddedSpecFutureMap(FutureMap):
         history, self.new_seq_lens_buf, self.output_tokens_buf = op(*args)
         history_owner.history = history
 
+    # --- RELAY_AT_STEP_START: the held decode step --------------------------------
+
+    def defer_decode_step(
+        self, history_owner, commit: Callable, mm_pad_shift: int, args: tuple
+    ) -> None:
+        """Hold a decode step's relay (decode_relay_op(commit, mm_pad_shift) on
+        ``args``: decode_relay_step's arguments but the history and the two
+        buffers, which are read when it runs) for the next busy step's
+        step-start op. A read of either relay buffer or of the device Engram
+        history (``history_owner.pending_write``) runs it on its own first."""
+        self.require_device(*args)
+        self.land_held()
+        self._held = DeferredRelay(history_owner, commit, mm_pad_shift, args)
+        # A history read always lands it (land_held ignores _keeping_held).
+        history_owner.pending_write = self.land_held
+
+    def held(self) -> DeferredRelay | None:
+        """The held relay, or None."""
+        return self._held
+
+    def _take_held(self) -> DeferredRelay:
+        held, self._held = self._held, None
+        assert held is not None
+        held.history_owner.pending_write = None
+        return held
+
+    def land_held(self) -> None:
+        """Run the held relay now (on its own), if any."""
+        prior, self._keep_held = self._keep_held, False
+        try:
+            self._land_held()
+        finally:
+            self._keep_held = prior
+
+    def _land_held(self) -> None:
+        """Run the held relay as its own compiled op (decode_step), if any."""
+        if self._held is None or self._keep_held:
+            return
+        owner, commit, mm_pad_shift, args = self._take_held()
+        self.decode_step(
+            owner, decode_relay_op(commit, mm_pad_shift), self.relay_inputs(owner, args)
+        )
+
+    def relay_inputs(self, history_owner, args: tuple) -> tuple:
+        """decode_relay_step's ten arguments for a held relay's ``args``: the
+        current history and buffers inserted."""
+        prev, accept_tokens, rows, commit_lens, index, seq_lens, bonus = args
+        # The current history without landing the held relay (pending_write).
+        pending = history_owner.__dict__.pop("pending_write", None)
+        try:
+            history = history_owner.history
+        finally:
+            if pending is not None:
+                history_owner.pending_write = pending
+        return (
+            history,
+            prev,
+            accept_tokens,
+            rows,
+            commit_lens,
+            self._seq_buf,
+            self._tok_buf,
+            index,
+            seq_lens,
+            bonus,
+        )
+
+    def step_start_with_held(self, op: Callable, op_args: tuple):
+        """Run the held relay inside a step-start op (relay_step_rows_op's, on
+        ``op_args``, whose first element is the relay's own inputs); rebinds
+        the history and both buffers as decode_step does and returns the
+        step-start output."""
+        leaves = torch.utils._pytree.tree_leaves(op_args)
+        self.require_device(*(t for t in leaves if isinstance(t, torch.Tensor)))
+        owner = self._take_held().history_owner
+        (history, seq_buf, tok_buf), *rest = op(*op_args)
+        owner.history = history
+        self.new_seq_lens_buf, self.output_tokens_buf = seq_buf, tok_buf
+        # The step-start output (and any further outputs of the op).
+        return rest[0] if len(rest) == 1 else tuple(rest)
+
+    @contextlib.contextmanager
+    def _keeping_held(self, keep: bool):
+        """Within: buffer reads leave the held relay held (``keep``)."""
+        prior, self._keep_held = self._keep_held, self._keep_held or keep
+        try:
+            yield
+        finally:
+            self._keep_held = prior
+
+    def publish(self, future_indices, new_seq_lens, confidence=None) -> None:
+        if self._held is None or new_seq_lens is not self._written_seq_lens:
+            return super().publish(future_indices, new_seq_lens, confidence)
+        # Publishing the rows the held relay writes skips its store (_store):
+        # nothing reads the buffers, so the relay stays held.
+        with self._keeping_held(True):
+            super().publish(future_indices, new_seq_lens, confidence)
+
+    def stash(self, future_indices, payload) -> None:
+        if (
+            self._held is None
+            or getattr(payload, "bonus_tokens", None) is not self._written_bonus
+            or self.need_topk
+        ):
+            return super().stash(future_indices, payload)
+        with self._keeping_held(True):
+            super().stash(future_indices, payload)
+
     def gather_bucket(
         self, index: torch.Tensor, req_pool_indices: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -233,12 +392,19 @@ class PaddedSpecFutureMap(FutureMap):
     def _store(
         self, buf: torch.Tensor, indices: torch.Tensor, values: torch.Tensor
     ) -> None:
-        if buf is self.new_seq_lens_buf and values is self._written_seq_lens:
+        seq_buf, tok_buf = self._seq_buf, self._tok_buf
+        if buf is seq_buf and values is self._written_seq_lens:
             self._written_seq_lens = None
             return
-        if buf is self.output_tokens_buf and values is self._written_bonus:
+        if buf is tok_buf and values is self._written_bonus:
             self._written_bonus = None
             return
+        if self._held is not None and (buf is seq_buf or buf is tok_buf):
+            # A real store into a relay buffer: the held relay lands first (its
+            # rows before these), then the store goes to the rebound buffer.
+            is_seq = buf is seq_buf
+            self.land_held()
+            buf = self._seq_buf if is_seq else self._tok_buf
         super()._store(buf, indices, values)
 
     def defers_resolve(self, batch) -> bool:
@@ -350,3 +516,57 @@ def decode_relay_op(commit: Callable[..., torch.Tensor], mm_pad_shift: int):
         return (history, *_scatter(seq_buf, tok_buf, index, seq_lens, bonus_tokens))
 
     return decode_relay_step
+
+
+@functools.cache
+def relay_step_rows_op(commit: Callable[..., torch.Tensor], mm_pad_shift: int):
+    """SGLANG_TPU_DSV41_RELAY_AT_STEP_START: one compiled op running a held
+    decode step's relay (decode_relay_op(commit, mm_pad_shift)'s function) and
+    then the next step's select_step_rows_packed, built once per (commit,
+    mm_pad_shift).
+
+    Both bodies are the separate ops' own functions on the same values, so every
+    output is theirs bitwise; the relay reads only its own inputs (the history,
+    the buffers and the held step's accept rows), not the step-start's outputs.
+    ``shares`` names relay inputs that are the very tensors of step-start
+    arguments (index into ``step_args``; a hit step's carried state is the held
+    step's accept output), so no tensor is passed twice. Returns
+    ((history, seq_buf, tok_buf), StepStartRows)."""
+    from sglang_tpu.experimental.speculative.spec_ops import select_step_rows_packed
+
+    relay_fn = decode_relay_op(commit, mm_pad_shift).__wrapped__
+    step_fn = select_step_rows_packed.__wrapped__
+
+    @compiled_op()
+    def relay_step_rows_packed(
+        relay_args: tuple, shares: str, step_args: tuple
+    ) -> tuple:
+        relayed = relay_fn(*unshare_step_args(relay_args, shares, step_args))
+        return relayed, step_fn(*step_args)
+
+    return relay_step_rows_packed
+
+
+def unshare_step_args(relay_args: tuple, shares: str, step_args: tuple) -> list:
+    """share_step_args' inverse: the relay's full argument list."""
+    args = list(relay_args)
+    if shares:
+        for spec in shares.split(","):
+            at, source = spec.split("=")
+            args.insert(int(at), step_args[int(source)])
+    return args
+
+
+def share_step_args(relay_args: tuple, step_args: tuple) -> tuple[tuple, str]:
+    """(relay args without the tensors that are step-start arguments, shares):
+    relay_step_rows_op's dedup of its two argument lists, by identity."""
+    kept, shares = [], []
+    for at, value in enumerate(relay_args):
+        source = None
+        if isinstance(value, torch.Tensor):
+            source = next((i for i, arg in enumerate(step_args) if arg is value), None)
+        if source is None:
+            kept.append(value)
+        else:
+            shares.append(f"{at}={source}")
+    return tuple(kept), ",".join(shares)

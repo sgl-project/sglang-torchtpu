@@ -374,7 +374,7 @@ def _cuts_extend_sample(model_runner, logits_output, forward_batch) -> bool:
         and forward_batch.forward_mode == ForwardMode.EXTEND
         and not forward_batch.return_logprob
         and forward_batch.ngram_embedding_info is None
-        # A fused step's prompt sample (_PromptSampleView) has no host mirror.
+        # A batch without host sequence lengths has no host mirror.
         and isinstance(getattr(forward_batch, "seq_lens_cpu", None), torch.Tensor)
         and sampler.admits_cut(forward_batch.sampling_info, logits_output)
     )
@@ -399,8 +399,32 @@ def _sample_extend_with_cuts(original, model_runner, logits_output, forward_batc
         forward_batch.seq_lens = seq_lens
 
 
+def _tp_draw_reads_no_positions(model_runner, forward_batch) -> bool:
+    """An extend sample inside the spec worker's target_draws() (TP-deterministic
+    draws: the hashed race, keyed by step and stream only) that reads no sampling
+    positions: unseeded, no logprobs, n-gram table, observer, watermark, canary or
+    recorded greedy graph, with the host positions mirror."""
+    from sglang_tpu import sampler as tpu_sampler
+
+    sampling_info = forward_batch.sampling_info
+    return (
+        tpu_sampler._TP_DRAW is not None
+        and forward_batch.forward_mode == ForwardMode.EXTEND
+        and sampling_info is not None
+        and sampling_info.sampling_seed is None
+        and not forward_batch.return_logprob
+        and forward_batch.ngram_embedding_info is None
+        and model_runner.sampling_observer is None
+        and model_runner.watermark_state is None
+        and model_runner.canary_manager is None
+        and getattr(model_runner, "uocr_greedy_graph", None) is None
+        and isinstance(getattr(forward_batch, "seq_lens_cpu", None), torch.Tensor)
+    )
+
+
 def sample_host_padded_grammar(original, model_runner, logits_output, forward_batch):
     from sglang_tpu import sampler as tpu_sampler
+    from sglang_tpu.fused_eager import submit_pending
 
     if tpu_sampler.extend_sample_cut_enabled() and _cuts_extend_sample(
         model_runner, logits_output, forward_batch
@@ -408,6 +432,46 @@ def sample_host_padded_grammar(original, model_runner, logits_output, forward_ba
         return _sample_extend_with_cuts(
             original, model_runner, logits_output, forward_batch
         )
+    if (
+        tpu_sampler.extend_sample_cut_enabled()
+        and forward_batch.forward_mode == ForwardMode.EXTEND
+        and not getattr(model_runner, "is_draft_worker", False)
+    ):
+        # An extend the cuts don't admit (greedy, seeded, filtered) still launches
+        # the forward's tail first: a folded-replay extend's hidden gather
+        # (hooks.drop_tpu_dsv41_folded_rows, at the token bucket; warmed per bucket
+        # by the policy's _warm_folded_row_gather) would otherwise join an eager
+        # draw (greedy's argmax) and the relay pad's cast as one serving-only
+        # program per (token bucket, batch bucket). A no-op without replay.
+        submit_pending((logits_output.hidden_states,))
+    if _tp_draw_reads_no_positions(model_runner, forward_batch):
+        # The forward's tail first, as _sample_extend_with_cuts launches it: a
+        # folded-replay extend's hidden gather (hooks.drop_tpu_dsv41_folded_rows,
+        # at the token bucket; warmed per bucket by the policy's
+        # _warm_folded_row_gather) would otherwise join the draw + fold program at
+        # every prefix-hit extend. A no-op when the
+        # hidden is the forward's own buffer (no replay).
+        submit_pending((logits_output.hidden_states,))
+        # ModelRunner.sample's positions (seq_lens - 1) from the host mirror, as
+        # _sample_extend_with_cuts takes them: the hashed draw never reads them, and
+        # on the device the subtraction stays live through the sampler, so the
+        # compiled draw's input materialization launched it with the temperature
+        # softmax: a serving-only program per bucket that the extend sampling
+        # warmup (the sampler with constant positions) never builds.
+        seq_lens = forward_batch.seq_lens
+        forward_batch.seq_lens = forward_batch.seq_lens_cpu
+        try:
+            return _sample_live_grammar_rows(
+                original, model_runner, logits_output, forward_batch
+            )
+        finally:
+            forward_batch.seq_lens = seq_lens
+    return _sample_live_grammar_rows(
+        original, model_runner, logits_output, forward_batch
+    )
+
+
+def _sample_live_grammar_rows(original, model_runner, logits_output, forward_batch):
     sampling_info = forward_batch.sampling_info
     if (
         sampling_info is None
@@ -572,16 +636,14 @@ def hook_specs():
     from sglang.srt.plugins.hook_registry import HookType
 
     schedule = "sglang.srt.managers.schedule_batch.ScheduleBatch."
-    from sglang_tpu.experimental.speculative.mixed_step import (
-        carry_mixed_fields,
-        execute_fused_mixed,
+    from sglang_tpu.models.deepseek_v41.draft_step_start import (
+        carry_batch_attrs as carry_step_start_attrs,
     )
 
     eager = "sglang.srt.model_executor.runner.eager_runner.EagerRunner."
     hooks = [
-        # Fused mixed prefill + verify forwards (SGLANG_TPU_MIXED_VERIFY_FUSED).
-        (eager + "load_batch", carry_mixed_fields, HookType.AFTER),
-        (eager + "execute", execute_fused_mixed, HookType.AROUND),
+        # SGLANG_TPU_DSV41_STEP_START_IN_DRAFT's draft carry / verify rows mark.
+        (eager + "load_batch", carry_step_start_attrs, HookType.AFTER),
         (
             "sglang.srt.arg_groups.kimi_k3_hook.apply_kimi_k3_spec_backend_defaults",
             kimi_spec_defaults,

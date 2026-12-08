@@ -187,13 +187,12 @@ class BaseSpecDecodeCompilePolicyMixin:
         assert self.t_bucketer is not None
         assert self.b_bucketer is not None
         bs = self._extend_compile_cap()
-        variants = self._extend_serving_variants()
         valid_shapes = [
             (t, bs, has_spec_info, variant)
             for t in self.t_bucketer.buckets
             if t >= bs
             for has_spec_info in (False, True)
-            for variant in variants
+            for variant in self._extend_serving_variants_at(t)
         ]
         logger.info(
             "[spec compile policy] EXTEND(FULL): %d shapes (bs=%d, token_buckets=%s, "
@@ -201,7 +200,11 @@ class BaseSpecDecodeCompilePolicyMixin:
             len(valid_shapes),
             bs,
             list(self.t_bucketer.buckets),
-            list(variants),
+            {
+                t: list(self._extend_serving_variants_at(t))
+                for t in self.t_bucketer.buckets
+                if t >= bs
+            },
         )
         compile_range = (
             tqdm.tqdm(

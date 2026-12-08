@@ -115,7 +115,6 @@ class _Worker(TpuSpecWorker):
         self._step_host_rows = None
         self._target_has_linear_attn = False
         self._rank_check_interval = 0
-        self._mixed_prompt = None
         self._bsearch_filtering = True
         self._dp_attention = True
         self._idle_inputs = {}
@@ -836,16 +835,6 @@ def test_numpy_write_mid_step_drops_the_memo():
     assert host_input_memo.stats()["stale"] == 1
     assert got == _answers(vi, worker)
     assert got[1][4] == 100 + 2 * WINDOW
-
-
-def test_engagement_line(caplog):
-    sched = _Sched(3)
-    sched.admit(1)
-    worker = _Worker()
-    worker.pbs_plan = 1
-    with _serving(True), caplog.at_level(logging.INFO):
-        worker.forward_batch_generation(sched.batch(worker))
-    assert "site=spec_host_input_memo used=True steps=1" in caplog.text
 
 
 def test_metadata_swaps_mid_step_drop_the_memo():

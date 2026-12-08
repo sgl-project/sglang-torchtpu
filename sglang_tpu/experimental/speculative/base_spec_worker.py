@@ -27,7 +27,7 @@ when the batch composition changes; only the scheduler-facing result is live bs.
 from __future__ import annotations
 
 import contextlib
-import copy
+import functools
 import itertools
 from abc import abstractmethod
 from collections.abc import Callable, Sequence
@@ -135,6 +135,7 @@ from sglang_tpu.experimental.speculative.spec_ops import (
     accept_top_k_candidates_step,
     build_verify_tokens,
     finalize_accept,
+    live_relay_rows,
     live_result_rows,
     pad_state_rows,
     select_verify_rows,
@@ -148,6 +149,7 @@ from sglang_tpu.experimental.speculative.spec_types import (
     BucketState,
     CommitResult,
     DraftResult,
+    PendingAccept,
     SpecState,
     StepStartRows,
     TpuSpecVerifyInput,
@@ -161,7 +163,7 @@ from sglang_tpu.experimental.speculative.spec_utils import (
     padded_h2d,
     spec_int_dtype,
 )
-from sglang_tpu.fused_eager import fused_eager_ops, submit
+from sglang_tpu.fused_eager import submit_pending
 from sglang_tpu.mamba_pool import (
     TpuMambaPool,
     committed_read_offsets,
@@ -182,30 +184,6 @@ logger = get_logger(__name__)
 
 # apply_dflash_simulated_acceptance's fixed_token_id, so both paths emit the same tokens.
 _SIMULATED_TOKEN = 100
-
-
-def simulated_token_ids() -> list[int]:
-    """SGLANG_TPU_DSV41_SIM_FIXED_TOKEN_IDS as a list of token ids (diagnostic); empty or
-    unset -> [_SIMULATED_TOKEN]. Rejects anything that is not a non-negative integer."""
-    raw = (tpu_envs.SGLANG_TPU_DSV41_SIM_FIXED_TOKEN_IDS.get() or "").strip()
-    if not raw:
-        return [_SIMULATED_TOKEN]
-    ids = []
-    for part in raw.split(","):
-        part = part.strip()
-        if not (part.isascii() and part.isdigit()):
-            raise ValueError(
-                f"SGLANG_TPU_DSV41_SIM_FIXED_TOKEN_IDS={raw!r}: {part!r} is not a token id"
-            )
-        ids.append(int(part))
-    return ids
-
-
-def simulated_token_grid(rows: int, slots: int, ids: list[int]) -> list[list[int]]:
-    """Token ids for `rows` x `slots` commit positions, cycling `ids` row-major
-    (slot `slots - 1` is the bonus position)."""
-    n = len(ids)
-    return [[ids[(r * slots + c) % n] for c in range(slots)] for r in range(rows)]
 
 
 # The target sampler compiles one filter program per need_* combination.
@@ -270,6 +248,55 @@ class _IdleStepInputs(NamedTuple):
     step_start: StepStartRows | None = None
 
 
+def drafts_sample(dp_attention: bool) -> bool:
+    """Whether the drafts sample (else greedy, sampled requests taking the
+    target-only accept). Greedy under DP attention, and under the DSV4.1 TP8
+    layout (no DP attention): the DSpark Markov head has no sampled-block path,
+    and a sampled draft would draw from each rank's own RNG."""
+    if dp_attention:
+        return False
+    from sglang_tpu.attn_tp_runtime import dsv41_tp8_layout_enabled
+
+    return not dsv41_tp8_layout_enabled()
+
+
+def _warm_executes() -> bool:
+    """Under the DSV4.1 TP8 layout the step-op warmups also execute each op once."""
+    from sglang_tpu.attn_tp_runtime import dsv41_tp8_layout_enabled
+
+    return dsv41_tp8_layout_enabled()
+
+
+def _warm_execute(op: Callable, *args: Any, **kwargs: Any) -> None:
+    """Execute compiled op ``op`` once on its warm arguments (after the warmup
+    queue compiled it: queued behind the precompile), output dropped, when
+    _warm_executes. warmup_compiled_op only compiles: serving's first launch of
+    a bucket was then the executable's first execute, a one-time cost on the
+    serving thread (at each phase's first verify, the first launches of
+    pad_state_rows / select_step_rows_packed / build_verify_tokens).
+    The ops take no donated input and return fresh buffers, so executing them on
+    scratch (or live, read-only) inputs changes no state."""
+    if not _warm_executes():
+        return
+    from sglang_tpu.compilation.pending_call import PendingCall
+    from sglang_tpu.compilation.warmup_queue import current_warmup_queue
+
+    def run() -> None:
+        op(*args, **kwargs)
+
+    queue = current_warmup_queue()
+    if queue is None:
+        run()
+    else:
+        queue.calls.append(PendingCall(run))
+
+
+def _warm_op(op: Callable, *args: Any, **kwargs: Any) -> None:
+    """warmup_compiled_op, then _warm_execute."""
+    warmup_compiled_op(op, *args, **kwargs)
+    _warm_execute(op, *args, **kwargs)
+
+
 class TpuSpecWorker(BaseSpecWorker):
     """Speculative decoding as draft -> verify -> commit.
 
@@ -285,6 +312,8 @@ class TpuSpecWorker(BaseSpecWorker):
     supports_additive_penalties = False
     # SGLANG_TPU_DSV41_RELAY_PAD, read once in __init__ (relay_pad.py).
     _relay_pad = False
+    # SGLANG_TPU_SPEC_FRESH_RELAY_ROWS without the relay pad, read once in __init__.
+    _fresh_relay_rows = False
     # SGLANG_TPU_DSV41_VERIFY_INPUT_PACK: worker classes whose serving path takes
     # select_verify_rows_packed opt in, each in its own class body (not
     # inherited); the decision is read once in __init__.
@@ -293,6 +322,13 @@ class TpuSpecWorker(BaseSpecWorker):
     # SGLANG_TPU_DSV41_PACKED_RESULT_D2H (packed_result.py), decided in __init__:
     # true only for a worker whose commit returns the packed kv_fence_tail.
     _packed_result_d2h = False
+    # SGLANG_TPU_DSV41_ACCEPT_IN_WRITER, decided in __init__ by a worker whose
+    # commit computes a PendingAccept in its draft KV writer (TpuBlockSpecWorker);
+    # only step() then asks verify() to defer the accept (_fused_accept_variant).
+    _accept_in_writer = False
+    # Verify steps that would fuse but ran the standalone accept because the TP
+    # rank check reads the accept before commit on that step (_rank_check_due).
+    _accept_in_writer_rank_check_steps = 0
     # SGLANG_TPU_DSV41_STEP_START_ROWS, decided in __init__ by a worker that
     # implements _select_step_start_rows (TpuBlockSpecWorker). _step_start holds
     # the running step's StepStartRows (step / idle step), None outside one.
@@ -346,12 +382,7 @@ class TpuSpecWorker(BaseSpecWorker):
         # Ranks that share one batch: the attention-TP group under DP attention.
         self._tp_group = get_dp_tp_group()
         self._tp_sync = SpecTpSync(self._tp_group)
-        from sglang_tpu.experimental.speculative import mixed_step
-
         self._mixed_steps = 0
-        # A fused mixed step's prompt part while its verify half runs; the verify
-        # forward then runs as the step's one MIXED forward (_forward_target_verify).
-        self._mixed_prompt: mixed_step.MixedPromptPart | None = None
         self._rank_check_interval = tpu_envs.SGLANG_TPU_SPEC_RANK_CHECK_INTERVAL.get()
         self._block_verification = tpu_envs.SGLANG_TPU_SPEC_BLOCK_VERIFICATION.get()
         self._verify_ct = 0
@@ -362,12 +393,15 @@ class TpuSpecWorker(BaseSpecWorker):
             raise NotImplementedError(
                 "TpuSpecWorker does not support mixed prefill/decode DP steps."
             )
-        self._attn_tp_size = parallel.attn_tp_size
+        # Request alignment multiple under attention TP (1 under the DSV4.1 TP8 layout).
+        from sglang_tpu.attn_tp_runtime import attn_tp_request_align
+
+        self._attn_tp_size = attn_tp_request_align(parallel.attn_tp_size)
         self._verify_top_k_width = self.verify_top_k_width()
         # An idle DP rank mirrors its peers' draft syncs without knowing whether they
         # sample; greedy drafts sync one [pbs, gamma] int64 either way, and sampled
         # requests take the target-only accept, as TPU EAGLE does.
-        self._sampled_drafts = not self._dp_attention
+        self._sampled_drafts = drafts_sample(self._dp_attention)
         if self._dp_attention:
             _check_draft_lm_head_group(
                 draft_worker.model_runner.model, attn_tp_size=parallel.attn_tp_size
@@ -380,6 +414,20 @@ class TpuSpecWorker(BaseSpecWorker):
         self._step_host_rows: StepHostRows | None = None
         # hash_uniforms counter; every TP rank advances it identically, once per sampled step.
         self._rng_step = torch.zeros((1,), dtype=torch.int64).to(self.device)
+        # SGLANG_TPU_SPEC_TARGET_TP_DETERMINISTIC (the DSV4.1 TP8 layout): extend
+        # draws the prompt's first token from hash uniforms keyed by
+        # this counter and the DP group, so every rank of the TP group agrees without
+        # the SPEC_TARGET broadcast. Every rank of a group runs the same extends, so
+        # the counters stay equal.
+        self._tp_target_draws = self._tp_deterministic_target()
+        self._extend_draws = 0
+        # Off (the default): no device digest, no per-extend context manager.
+        self._extend_digest = (
+            torch.zeros((), dtype=torch.int64).to(self.device)
+            if self._tp_target_draws
+            else None
+        )
+        self._fold_next_extend = False
         self._accept_threshold_single = get_spec().speculative_accept_threshold_single
         self._accept_threshold_acc = get_spec().speculative_accept_threshold_acc
         # Filled per batch bucket once the target compile policy exists.
@@ -400,7 +448,7 @@ class TpuSpecWorker(BaseSpecWorker):
         self._simulate_real_tokens = SIMULATE_ACC_TOKEN_MODE == "real-draft-token"
         # Filled per batch bucket in init_cuda_graphs when simulating.
         self._simulated_drafts: dict[int, torch.Tensor] = {}
-        self._simulated_bonus: dict[tuple[int, int], torch.Tensor] = {}
+        self._simulated_bonus: dict[int, torch.Tensor] = {}
         # Per (batch bucket, forced num_correct_drafts).
         self._simulated_correct: dict[tuple[int, int], torch.Tensor] = {}
         self._sim_accept_logged: set[tuple[int, bool]] = set()
@@ -408,6 +456,9 @@ class TpuSpecWorker(BaseSpecWorker):
         # Built in init_cuda_graphs: the target KV pool it pages after does not exist yet.
         self._pd_hidden_pool: PdHiddenPool | None = None
         self._relay_pad = tpu_envs.SGLANG_TPU_DSV41_RELAY_PAD.get()
+        self._fresh_relay_rows = (
+            tpu_envs.SGLANG_TPU_SPEC_FRESH_RELAY_ROWS.get() and not self._relay_pad
+        )
         if self._relay_pad:
             from sglang_tpu.models.deepseek_v41.compile_policy import (
                 check_relay_pad_config,
@@ -600,29 +651,17 @@ class TpuSpecWorker(BaseSpecWorker):
         # Uploaded once, so each round only picks one (values stay data,
         # never baked into a program).
         buckets = self._b_bucketer().buckets
-        ids = simulated_token_ids()
-        if ids != [_SIMULATED_TOKEN]:
-            logger.info(
-                "[dsv41] site=sim_fixed_token_ids used=True ids=%s (DIAGNOSTIC)", ids
-            )
-        grids = {
-            pbs: simulated_token_grid(pbs, self.num_drafts + 1, ids) for pbs in buckets
-        }
-        # Built from lists (canonical strides). The bonus lands right after the accepted
-        # drafts, so it takes the id of commit position n for n accepted drafts: the
-        # committed stream is grid[r][:n + 1] whatever the drawn accept length.
         self._simulated_drafts = {
-            pbs: torch.tensor(
-                [row[: self.num_drafts] for row in grids[pbs]], dtype=spec_int_dtype()
+            pbs: torch.full(
+                (pbs, self.num_drafts), _SIMULATED_TOKEN, dtype=spec_int_dtype()
             ).to(self.device)
             for pbs in buckets
         }
         self._simulated_bonus = {
-            (pbs, n): torch.tensor(
-                [row[n] for row in grids[pbs]], dtype=spec_int_dtype()
-            ).to(self.device)
+            pbs: torch.full((pbs,), _SIMULATED_TOKEN, dtype=spec_int_dtype()).to(
+                self.device
+            )
             for pbs in buckets
-            for n in range(self.num_verify_rows)
         }
         self._simulated_correct = {
             (pbs, n): torch.full((pbs,), n, dtype=spec_int_dtype()).to(self.device)
@@ -689,7 +728,7 @@ class TpuSpecWorker(BaseSpecWorker):
             for bs in () if self._relay_pad else live_sizes:
                 # _bucket_state pads the relayed live state to each bucket it can run.
                 for padded_bs in self._decode_buckets_for(bs):
-                    warmup_compiled_op(
+                    _warm_op(
                         pad_state_rows,
                         torch.zeros((bs,), dtype=torch.int64, device=self.device),
                         torch.zeros((bs,), dtype=torch.int64, device=self.device),
@@ -705,11 +744,22 @@ class TpuSpecWorker(BaseSpecWorker):
                 materialize(
                     torch.zeros((pbs,), dtype=torch.int64, device=self.device) != 0
                 )
+                # ... which serving holds as an upload (the scheduler's rows or
+                # padded_h2d's): under EAGER_MODE=DEFER_AND_FUSE the mask over a
+                # device fill above fuses the fill, a different program, so warm
+                # the bare mask over an uploaded buffer too (_bucket_state ends
+                # it there).
+                materialize(
+                    torch.zeros((pbs,), dtype=torch.int64).to(
+                        self.device, non_blocking=True
+                    )
+                    != 0
+                )
             for width, pbs in itertools.product(self.verify_widths(), bucket_sizes):
                 # The generic spec-op context only knows the active width. The
                 # worker owns the full-capacity candidate shape used in serving.
                 if self._verify_input_pack:
-                    warmup_compiled_op(
+                    _warm_op(
                         select_verify_rows_packed,
                         torch.zeros(
                             (pbs, 2 * self.verify_window_rows + 1),
@@ -723,7 +773,7 @@ class TpuSpecWorker(BaseSpecWorker):
                         # Busy and idle steps' step-start op, at this bucket x width.
                         self._warmup_step_start_rows(pbs, width)
                 else:
-                    warmup_compiled_op(
+                    _warm_op(
                         select_verify_rows,
                         torch.zeros(
                             (pbs, 2 * self.verify_window_rows),
@@ -734,9 +784,41 @@ class TpuSpecWorker(BaseSpecWorker):
                         torch.zeros((pbs,), dtype=int_dtype, device=self.device),
                         width,
                     )
+                if _warm_executes():
+                    # verify()'s build_verify_tokens (precompiled by the generic
+                    # spec-op warmup, in these forms), executed once here too.
+                    _warm_op(
+                        build_verify_tokens,
+                        torch.zeros((pbs,), dtype=int_dtype, device=self.device),
+                        torch.zeros(
+                            (pbs, width - 1), dtype=int_dtype, device=self.device
+                        ),
+                    )
                 # Eager ops compile per input layout, so bump finalize_accept's output.
-                next_seq_lens = self._warmup_accept(pbs, width).next_seq_lens
+                accept = self._warmup_accept(pbs, width)
+                next_seq_lens = accept.next_seq_lens
                 materialize((next_seq_lens + width).to(torch.int32))
+                if self._rank_check_runs():
+                    # The rank check's digest and its host read, at this bucket.
+                    self._rank_check_digest(accept).cpu()
+            if self._dp_attention:
+                # After the step-start op warmups above, which the builder calls.
+                self._warmup_idle_step_inputs(bucket_sizes, materialize)
+
+    def _warmup_idle_step_inputs(
+        self,
+        bucket_sizes: Sequence[int],
+        materialize: Callable[[torch.Tensor], None],
+    ) -> None:
+        """The idle step builder itself at every bucket: an idle DP rank runs
+        whichever bucket its peers agree on (_forward_idle_decode).
+
+        Its live mask is an eager op over the uploaded pool rows. Under
+        EAGER_MODE=DEFER_AND_FUSE the device-filled mask the loop above warms
+        fuses its fill, so it is a different program. Built and dropped: serving
+        still builds (and caches, SPEC_IDLE_INPUT_CACHE) its own inputs."""
+        for pbs in bucket_sizes:
+            materialize(self._build_idle_step_inputs(pbs).live_mask)
 
     def _warmup_accept(self, padded_bs: int, width: int) -> AcceptResult:
         """finalize_accept outputs at padded_bs, the inputs eager consumers see while serving."""
@@ -818,9 +900,13 @@ class TpuSpecWorker(BaseSpecWorker):
         rows: VerifyRows,
         verify_input: TpuSpecVerifyInput,
         logits_output: LogitsProcessorOutput,
-        accept: AcceptResult,
+        accept: AcceptResult | PendingAccept,
     ) -> CommitResult:
         """Commit the accepted tokens: advance the prefix, update the draft context.
+
+        accept is a PendingAccept only for a worker that sets _accept_in_writer
+        (SGLANG_TPU_DSV41_ACCEPT_IN_WRITER); its commit realises it and returns
+        it as CommitResult.accept.
 
         Why: the next draft must condition on the committed tokens' target
         features (DFlash/DSpark inject them into draft KV, EAGLE3 carries them).
@@ -900,12 +986,17 @@ class TpuSpecWorker(BaseSpecWorker):
         verify_input: TpuSpecVerifyInput,
         *,
         grammar_barrier: Callable[[], None] | None = None,
-    ) -> tuple[LogitsProcessorOutput, AcceptResult]:
+        defer_accept: bool = False,
+    ) -> tuple[LogitsProcessorOutput, AcceptResult | PendingAccept]:
         """Score [r, d] with the target in one forward and accept losslessly.
 
         The returned LogitsProcessorOutput holds [pbs * (N + 1), ...] verify rows:
         next_token_logits is p (or its distributed top-k when the accept reads only
         that), hidden_states is the target feature phi.
+
+        defer_accept (step() only, SGLANG_TPU_DSV41_ACCEPT_IN_WRITER): when the
+        accept may run inside commit's draft KV writer (_fused_accept_variant),
+        return a PendingAccept with its inputs instead; commit realises it.
         """
         # Ahead of the verify's first read of the draft, which waits for the draft;
         # a draft worker may have built them already, before its length read.
@@ -939,30 +1030,213 @@ class TpuSpecWorker(BaseSpecWorker):
                 else self._step_host_rows.verify_rows()
             ),
         )
+        if defer_accept:
+            variant = self._fused_accept_variant(bucket, draft_result, logits_output)
+            if variant is not None and not self._rank_check_due():
+                # Not a rank-check step: the check only counts this verify.
+                self._count_unchecked_verify()
+                return logits_output, self._pending_accept(
+                    variant, bucket, draft_result, logits_output
+                )
+            if variant is not None:
+                # A rank-check step (under TP): the digest reads the accept
+                # before commit, so this step runs the standalone accept op.
+                self._accept_in_writer_rank_check_steps += 1
+                logger.info(
+                    "[dsv41] site=accept_in_writer rank_check_unfused_steps=%d "
+                    "verify_step=%d",
+                    self._accept_in_writer_rank_check_steps,
+                    self._verify_ct + 1,
+                )
         accept = self._accept(bucket, draft_result, logits_output)
         self._check_rank_agreement(accept)
         return logits_output, accept
 
+    def _fused_accept_variant(
+        self,
+        bucket: BucketState,
+        draft_result: DraftResult,
+        logits_output: LogitsProcessorOutput,
+    ) -> str | None:
+        """The fused accept variant serving's step runs for this verify, or None
+        (the standalone accept op); _fused_accept_variant_of on this step.
+
+        Every input is shared by the TP group (the bucket, the batch's sampling
+        kind, the logits form the verify asked for, static config), so all
+        ranks pick the same writer program. A verify whose logits form is not
+        the requested one would make that choice rank-local: hard fail."""
+        has_top_k = bool(logits_output.has_next_token_global_top_k)
+        variant = self._fused_accept_variant_of(
+            padded_bs=int(draft_result.draft_tokens.shape[0]),
+            has_top_k=has_top_k,
+            greedy=bucket.temperatures is None or bucket.top_ks is None,
+        )
+        # Only a step that would take a fused writer under TP needs the form
+        # check (DP8 and unfusable steps keep their control flow unchanged).
+        if (
+            variant is not None
+            and self._rank_check_runs()
+            and has_top_k
+            != (
+                self._verify_logits_output_mode(bucket, draft_result)
+                is LogitsOutputMode.DISTRIBUTED_TOP_K
+            )
+        ):
+            raise RuntimeError(
+                "ACCEPT_IN_WRITER: the verify's logits form (top-k="
+                f"{has_top_k}) is not the one it requested"
+            )
+        return variant
+
+    def _fused_accept_variant_of(
+        self, *, padded_bs: int, has_top_k: bool, greedy: bool
+    ) -> str | None:
+        """The one predicate of SGLANG_TPU_DSV41_ACCEPT_IN_WRITER: it decides at
+        runtime (_fused_accept_variant) and builds the writer's warm set
+        (_fused_accept_warm_set). Mirrors _accept's dispatch: the variant
+        (spec_ops.FUSED_ACCEPT) of the compiled accept op _accept would call, when
+        that op is deterministic (no rng_step) and nothing reads the accept
+        before commit's writer; else None.
+
+        Gates: the worker's decision (env, opt-in, PACKED_RESULT_D2H); no
+        linear attention (its commit reads the accept first); compiled
+        simulation (SIM_ACCEPT_COMPILED) for the simulated
+        variants. Idle steps never verify, so never fuse. The TP rank check is
+        a per-step gate in verify (_rank_check_due), not part of the predicate:
+        both forms are warmed at every bucket.
+        """
+        if not self._accept_in_writer or self._target_has_linear_attn:
+            return None
+        if self._simulate_acc_len > 0:
+            if not self._simulate_real_tokens:
+                return None  # fixed-token simulation: finalize_accept
+            if not self._sim_accept_compiled(padded_bs):
+                return None
+            return "sim_top_k" if has_top_k else "sim_logits"
+        if not greedy:
+            return None  # sampled / filtered / target-only / candidates: rng_step
+        if has_top_k:
+            return "greedy_top_k"
+        # _accept's greedy (temperatures or top_ks None) is wider than the
+        # verify's (temperatures None): with top-k negotiated, a full-vocab
+        # verify of an _accept-greedy batch keeps accept_greedy_step (warmed by
+        # its own op), so greedy_logits fuses only without negotiated top-k.
+        if self._verify_top_k_width is not None:
+            return None
+        return "greedy_logits"
+
+    def _fused_accept_warm_set(self) -> list[tuple[str, int]]:
+        """Every (variant, bucket) _fused_accept_variant can return while serving:
+        the predicate over each bucket and each batch kind (greedy or not, with
+        draft candidates or not), its top-k as the verify reads it
+        (_verify_reads_top_k)."""
+        forms = set()
+        for pbs in self._b_bucketer().buckets:
+            for greedy, candidates in itertools.product((True, False), repeat=2):
+                variant = self._fused_accept_variant_of(
+                    padded_bs=pbs,
+                    has_top_k=self._verify_reads_top_k(
+                        greedy=greedy, candidates=candidates
+                    ),
+                    greedy=greedy,
+                )
+                if variant is not None:
+                    forms.add((variant, pbs))
+        return sorted(forms, key=lambda f: (f[1], f[0]))
+
+    def _pending_accept(
+        self,
+        variant: str,
+        bucket: BucketState,
+        draft_result: DraftResult,
+        logits_output: LogitsProcessorOutput,
+    ) -> PendingAccept:
+        """The inputs _accept would pass that variant's op, in its order (the same
+        tensors; the simulated sampler drawn once, as _accept draws it)."""
+        draft_tokens = draft_result.draft_tokens
+        bs, n = draft_tokens.shape
+        forced = ()
+        if variant.startswith("sim_"):
+            forced = (self._simulated_accept(bs)[0],)
+            rows = bs * (n + 1)
+        else:
+            rows = bs * self.num_verify_rows
+        if variant.endswith("_top_k"):
+            target = logits_output.next_token_global_top_k_token_ids
+            assert target.shape == (rows, TARGET_CANDIDATES), target.shape
+        else:
+            target = logits_output.next_token_logits
+            assert target.shape[0] == rows, target.shape
+        return PendingAccept(
+            variant=variant,
+            inputs=(
+                target,
+                draft_tokens,
+                *forced,
+                draft_result.num_verify_drafts,
+                bucket.state.seq_lens,
+                bucket.live_mask,
+            ),
+        )
+
+    def _rank_check_digest(self, accept: AcceptResult) -> torch.Tensor:
+        """The rank check's device digest (int64 [3] or [5]); warmed at every verify
+        bucket (_warmup_logical_bs_ops), since its eager ops compile per shape."""
+        fields = [
+            self._rng_step.view(()),
+            accept.accept_tokens.sum(),
+            accept.next_seq_lens.sum(),
+        ]
+        if getattr(self, "_tp_target_draws", False):
+            # TP-deterministic first tokens: the extend count and the rolling digest
+            # of every extend's sampled tokens since startup.
+            fields += [
+                torch.tensor(self._extend_draws, dtype=torch.int64).to(
+                    self._rng_step.device
+                ),
+                self._extend_digest.view(()),
+            ]
+        return torch.stack([f.to(torch.int64) for f in fields])
+
+    def _rank_check_runs(self) -> bool:
+        return bool(
+            getattr(self, "_rank_check_interval", 0) > 0
+            and self._tp_group.world_size > 1
+        )
+
+    def _rank_check_due(self) -> bool:
+        """Whether this step's verify is a rank-check step: the next
+        _check_rank_agreement call digests. From the verify count every TP rank
+        advances in lockstep (one per verify), never from local data, so all
+        ranks of the group agree on it each step."""
+        return (
+            self._rank_check_runs()
+            and (self._verify_ct + 1) % self._rank_check_interval == 0
+        )
+
+    def _count_unchecked_verify(self) -> None:
+        """_check_rank_agreement's count for a verify that is not a rank-check
+        step and has no realised accept (SGLANG_TPU_DSV41_ACCEPT_IN_WRITER), so
+        the check runs on the same verify steps as without the fused writer."""
+        if self._rank_check_runs():
+            assert not self._rank_check_due()
+            self._verify_ct += 1
+
     def _check_rank_agreement(self, accept: AcceptResult) -> None:
         """Raise if TP ranks committed different tokens; nothing broadcasts them."""
-        if self._rank_check_interval <= 0 or self._tp_group.world_size == 1:
+        if not self._rank_check_runs():
             return
         self._verify_ct += 1
         if self._verify_ct % self._rank_check_interval:
             return
-        digest = torch.stack(
-            [
-                self._rng_step.view(()),
-                accept.accept_tokens.sum(),
-                accept.next_seq_lens.sum(),
-            ]
-        ).cpu()
+        digest = self._rank_check_digest(accept).cpu()
         gathered = [torch.empty_like(digest) for _ in range(self._tp_group.world_size)]
         torch.distributed.all_gather(gathered, digest, group=self._tp_group.cpu_group)
         if any(not torch.equal(g, gathered[0]) for g in gathered):
             raise RuntimeError(
                 f"TP ranks diverged at verify step {self._verify_ct}: "
-                f"[rng_step, sum(accept_tokens), sum(next_seq_lens)] per rank = "
+                f"[rng_step, sum(accept_tokens), sum(next_seq_lens)(, extend_draws, "
+                f"extend_digest)] per rank = "
                 f"{[g.tolist() for g in gathered]}"
             )
 
@@ -970,13 +1244,21 @@ class TpuSpecWorker(BaseSpecWorker):
         self, bucket: BucketState, draft_result: DraftResult
     ) -> LogitsOutputMode:
         """DISTRIBUTED_TOP_K when the accept reads only the target's top-k (greedy or candidates)."""
-        if self._verify_top_k_width is None:
-            return LogitsOutputMode.FULL_VOCAB
-        # A simulated accept reads no logits; keep serving's mode so the benchmark
-        # pays the same logits traffic as production.
-        if bucket.temperatures is None or draft_result.draft_candidates is not None:
+        if self._verify_reads_top_k(
+            greedy=bucket.temperatures is None,
+            candidates=draft_result.draft_candidates is not None,
+        ):
             return LogitsOutputMode.DISTRIBUTED_TOP_K
         return LogitsOutputMode.FULL_VOCAB
+
+    def _verify_reads_top_k(self, *, greedy: bool, candidates: bool) -> bool:
+        """_verify_logits_output_mode's rule: a negotiated top-k width and a greedy
+        batch or draft candidates."""
+        if self._verify_top_k_width is None:
+            return False
+        # A simulated accept reads no logits; keep serving's mode so the benchmark
+        # pays the same logits traffic as production.
+        return greedy or candidates
 
     def _accept(
         self,
@@ -1199,14 +1481,14 @@ class TpuSpecWorker(BaseSpecWorker):
     def _simulated_accept(
         self, padded_bs: int
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Forced num_correct_drafts, bonus_tokens and draft_tokens, the fixed simulated ids (SGLANG_TPU_DSV41_SIM_FIXED_TOKEN_IDS, default _SIMULATED_TOKEN)."""
+        """Forced num_correct_drafts, bonus_tokens and draft_tokens, all _SIMULATED_TOKEN."""
         # Host CPU RNG, seeded alike on every rank, as in apply_dflash_simulated_acceptance.
         commit_len = sample_simulated_acc_len(
             self._simulate_acc_len, SIMULATE_ACC_METHOD, self.num_verify_rows
         )
         return (
             self._simulated_correct[(padded_bs, commit_len - 1)],
-            self._simulated_bonus[(padded_bs, commit_len - 1)],
+            self._simulated_bonus[padded_bs],
             self._simulated_drafts[padded_bs],
         )
 
@@ -1222,7 +1504,7 @@ class TpuSpecWorker(BaseSpecWorker):
         if self._step_start_rows and verify_input.verify_window_packed is not None:
             # The draft inputs and commit's ring rows come with the rows, from
             # one program; draft() and commit() take them for these rows only.
-            self._step_start = self._select_step_start_rows(
+            self._step_start = self._select_busy_step_start_rows(
                 verify_input.verify_window_packed,
                 bucket.state.seq_lens,
                 bonus_tokens=bucket.state.bonus_tokens,
@@ -1230,19 +1512,24 @@ class TpuSpecWorker(BaseSpecWorker):
                 req_pool_indices=bucket.state.req_pool_indices,
             )
             rows = self._step_start.rows
-        elif self._verify_input_pack and verify_input.verify_window_packed is not None:
-            rows = select_verify_rows_packed(
-                verify_input.verify_window_packed,
-                bucket.state.seq_lens,
-                self.num_verify_rows,
-            )
         else:
-            rows = select_verify_rows(
-                verify_input.verify_cache_candidates,
-                verify_input.committed_lens,
-                bucket.state.seq_lens,
-                self.num_verify_rows,
-            )
+            self._before_step_without_step_start()
+            if (
+                self._verify_input_pack
+                and verify_input.verify_window_packed is not None
+            ):
+                rows = select_verify_rows_packed(
+                    verify_input.verify_window_packed,
+                    bucket.state.seq_lens,
+                    self.num_verify_rows,
+                )
+            else:
+                rows = select_verify_rows(
+                    verify_input.verify_cache_candidates,
+                    verify_input.committed_lens,
+                    bucket.state.seq_lens,
+                    self.num_verify_rows,
+                )
         try:
             self._step_host_rows = self._new_step_host_rows(
                 seq_lens=bucket.state.seq_lens, verify_input=verify_input
@@ -1250,6 +1537,12 @@ class TpuSpecWorker(BaseSpecWorker):
             try:
                 with host_input_memo.step_scope(verify_input):
                     draft_result = self.draft(batch, bucket, rows, verify_input)
+                    if rows is None:
+                        # SGLANG_TPU_DSV41_STEP_START_IN_DRAFT: the draft program
+                        # ran the step-start op and returned the rows; the verify
+                        # builds its row fields in its own program.
+                        rows = self._step_start.rows
+                        self._rows_in_trace_step = True
                     logits_output, accept = self.verify(
                         batch,
                         bucket,
@@ -1257,9 +1550,12 @@ class TpuSpecWorker(BaseSpecWorker):
                         draft_result,
                         verify_input,
                         grammar_barrier=grammar_barrier,
+                        # SGLANG_TPU_DSV41_ACCEPT_IN_WRITER only: off, the call is as before.
+                        **({"defer_accept": True} if self._accept_in_writer else {}),
                     )
             finally:
                 self._step_host_rows = None
+                self._rows_in_trace_step = False
             if self._target_has_linear_attn:
                 self._commit_linear_attn_states(
                     batch=batch,
@@ -1270,6 +1566,10 @@ class TpuSpecWorker(BaseSpecWorker):
             committed = self.commit(
                 batch, bucket.state, rows, verify_input, logits_output, accept
             )
+            if isinstance(accept, PendingAccept):
+                # Realised by commit's draft KV writer: the step's AcceptResult.
+                accept = committed.accept
+                assert accept is not None
         finally:
             self._step_start = None
         return committed, logits_output, accept
@@ -1286,6 +1586,15 @@ class TpuSpecWorker(BaseSpecWorker):
         """The step-start op (SGLANG_TPU_DSV41_STEP_START_ROWS) on device inputs;
         only a worker that sets _step_start_rows implements it."""
         raise NotImplementedError(type(self).__name__)
+
+    def _before_step_without_step_start(self) -> None:
+        """step() runs no step-start op this step (a worker may finish work held
+        for it first)."""
+
+    def _select_busy_step_start_rows(self, *args, **kwargs) -> StepStartRows:
+        """step()'s step-start op (the idle step builder calls
+        _select_step_start_rows itself); a worker may run more work in it."""
+        return self._select_step_start_rows(*args, **kwargs)
 
     def _warmup_step_start_rows(self, padded_bs: int, width: int) -> None:
         """Warm _select_step_start_rows at one bucket x verify width."""
@@ -1412,16 +1721,6 @@ class TpuSpecWorker(BaseSpecWorker):
         self._mixed_steps += 1
         if verify is not None and verify is not batch:
             self._check_supported(batch=verify, pp_proxy_tensors=None)
-        from sglang_tpu.experimental.speculative.mixed_step import fused_mixed_forward
-
-        if fused_mixed_forward():
-            return self._forward_mixed_fused(
-                batch,
-                prompt=prompt,
-                verify=verify,
-                grammar_barrier=grammar_barrier,
-                on_publish_verify=on_publish_verify,
-            )
         sync = verify_sync_fields(plan)
         if verify is not None:
             with overridden_fields(verify, **sync):
@@ -1453,315 +1752,6 @@ class TpuSpecWorker(BaseSpecWorker):
             on_publish_verify(verify_result.new_seq_lens)
         result.mixed_verify_result = verify_result
         return result
-
-    def _forward_mixed_fused(
-        self,
-        batch: ScheduleBatch,
-        *,
-        prompt: ScheduleBatch | None,
-        verify: ScheduleBatch | None,
-        grammar_barrier: Callable[[], None] | None,
-        on_publish_verify: Callable[[torch.Tensor], None] | None,
-    ) -> GenerationBatchResult:
-        """A mixed prefill + verify DP step as one fused MIXED forward.
-
-        The prompt part is stashed on the worker and the verify half runs as
-        today (draft at the plan's verify bucket, accept, commit); its target
-        forward (_forward_target_verify, on real and idle ranks alike) runs the
-        MIXED forward holding the prompt rows too and hands verify() only the
-        verify rows. Then every rank syncs the prompt's sampled tokens and
-        writes the prompt's draft KV (zero rows / padding rows without a
-        prompt), as the extend of a Stage A step would. Every rank issues: the
-        draft's collectives at pad_bv, one MIXED target forward, the accept,
-        the SPEC_TARGET sync, the draft KV writes.
-
-        Returns as _forward_mixed: the prompt part's extend result with the
-        verify part's decode result as ``mixed_verify_result``, the verify-only
-        rank's decode result, or an idle result.
-        """
-        from sglang_tpu.experimental.speculative import mixed_step
-
-        plan = batch.mixed_verify
-        if prompt is not None and prompt.has_grammar and grammar_barrier is not None:
-            grammar_barrier()
-        part = mixed_step.MixedPromptPart(
-            plan=plan, prompt=prompt, sync_fields=mixed_step.mixed_sync_fields(batch)
-        )
-        sync = mixed_step.verify_sync_fields(plan)
-        self._mixed_prompt = part
-        try:
-            if verify is not None:
-                with overridden_fields(verify, **sync):
-                    verify_result = self._forward_decode(
-                        verify, grammar_barrier=grammar_barrier
-                    )
-            else:
-                verify_result = None
-                # MIXED needs a verifying rank, so the verify bucket is never empty.
-                self._forward_idle_decode(mixed_step.idle_like(batch, **sync))
-        finally:
-            self._mixed_prompt = None
-        if not part.ran:
-            raise RuntimeError("A fused mixed step ran no MIXED target forward.")
-        result = self._finish_mixed_prompt(part)
-        if verify_result is None:
-            return result if result is not None else self._idle_result()
-        if result is None:
-            # Verify-only rank: the batch is the running decode batch itself.
-            return verify_result
-        if on_publish_verify is not None:
-            on_publish_verify(verify_result.new_seq_lens)
-        result.mixed_verify_result = verify_result
-        return result
-
-    def _forward_mixed_target(
-        self,
-        part,
-        *,
-        batch: ScheduleBatch,
-        bucket_state: SpecState,
-        verify_tokens: torch.Tensor,
-        rows: VerifyRows,
-        verify_input: TpuSpecVerifyInput,
-        spec_info: SpecInput,
-        logits_output_mode: LogitsOutputMode,
-        host_rows: HostVerifyRows | None,
-    ) -> LogitsProcessorOutput:
-        """The fused step's one MIXED target forward, in place of its verify forward.
-
-        ``batch`` is the verify part (or the idle stand-in), with the bucket
-        state and rows the verify forward would take. Returns the verify rows'
-        outputs in the TARGET_VERIFY layout verify() expects:
-        next_token_logits [pbs * R, V] (logits rows [ext_cap, L)) and
-        hidden_states [pbs * R, H] (rows after the folded prompt rows); keeps
-        the prompt's logits rows [0, ext_cap) and draft-inject hidden on ``part``.
-        """
-        from sglang.srt.model_executor.encoder_swa_replay import (
-            fold_encoder_swa_replay,
-        )
-        from sglang.srt.runtime_context import get_exec
-        from sglang_tpu.compilation.compiled_forward_shim import mixed_verify_caps
-        from sglang_tpu.experimental.speculative import mixed_step
-
-        if logits_output_mode is not LogitsOutputMode.FULL_VOCAB:
-            # DP attention gathers full logits (_forward_idle_verify).
-            raise NotImplementedError("A fused mixed step verifies on full logits.")
-        if self._target_has_linear_attn:
-            raise NotImplementedError(
-                "A fused mixed step does not track linear-attention checkpoints."
-            )
-        if part.ran:
-            raise RuntimeError("A fused mixed step ran a second target forward.")
-        runner = self.target_worker.model_runner
-        policy = self._compile_policy()
-        plan = part.plan
-        R = self.num_verify_rows
-        ext_cap, pad_bv = mixed_verify_caps(plan, policy.t_bucketer, policy.b_bucketer)
-        pbs = int(bucket_state.seq_lens.shape[0])
-        if pbs != pad_bv:
-            raise RuntimeError(
-                f"Fused mixed step: verify bucket {pbs} differs from the plan's {pad_bv}."
-            )
-        if host_rows is None:
-            # No host-mirror consumer: read the device rows (a sync).
-            host_rows = HostVerifyRows(
-                positions=rows.flat_positions.to("cpu", torch.int64),
-                out_cache_loc=rows.flat_cache_locs.to("cpu", torch.int64),
-                req_pool_indices=verify_input.req_pool_indices_cpu.to(torch.int64),
-            )
-        prompt = part.prompt
-        folded = None
-        if prompt is not None and get_exec().features.enable_encoder_swa_bounded_replay:
-            if not runner.attn_backend.folds_encoder_swa_replay:
-                raise NotImplementedError(
-                    "A fused mixed step needs the folded encoder SWA replay."
-                )
-            # As tp_worker's extend: fold the prompt part once (it resets the
-            # placed requests' windows). The host Engram path hashes the folded
-            # rows itself, so the fold skips the history upload.
-            scheduled = copy.copy(prompt)
-            scheduled.engram_history = None
-            folded = fold_encoder_swa_replay(self.target_worker, scheduled)
-        part.folded = folded
-        n_verify = len(batch.reqs)
-        mixed_spec = mixed_step.make_mixed_verify_input(
-            positions=torch.zeros((0,), dtype=torch.int64), num_verify_rows=R
-        )
-        layout = mixed_step.build_mixed_layout(
-            base=batch,
-            prompt=prompt,
-            folded=folded,
-            host_rows=mixed_step.HostRows(*host_rows),
-            n_verify=n_verify,
-            verify_reqs=batch.reqs,
-            verify_tokens=verify_tokens,
-            num_verify_rows=R,
-            ext_cap=ext_cap,
-            pad_bv=pad_bv,
-            out_cache_loc_dtype=policy.live_cache_loc_dtype(),
-            spec_info=mixed_spec,
-        )
-        mixed_spec.positions = layout.positions
-        mixed_spec.verify_tokens = verify_tokens
-        mixed_spec.verify_row_start = layout.prompt_rows
-        mixed_spec.num_verify_tokens = layout.verify_rows
-        merged = layout.batch
-        # The step's MLP-synced counts (prompt + replay + verify rows per rank):
-        # the shim picks the token bucket from them and the batch rows from the plan.
-        for name, value in part.sync_fields.items():
-            setattr(merged, name, value)
-        forward_batch = ForwardBatch.init_new(
-            merged,
-            runner,
-            capture_hidden_mode=CaptureHiddenMode.FULL,
-            return_hidden_states_before_norm=False,
-        )
-        # Attributes, not fields: the compiled pytree never carries them.
-        forward_batch.mixed_verify = plan
-        forward_batch.mixed_host_rows = layout.host_rows
-        if layout.row_floor is not None:
-            forward_batch.encoder_swa_row_floor = layout.row_floor
-            forward_batch.encoder_swa_compress_rows = layout.compress_rows
-        index = layout.logits_index.to(self.device, non_blocking=True)
-        # A ForwardBatch field, so the direct tracer lifts it as a graph input.
-        forward_batch.logit_rows = index
-        mixed_spec.logits_select_index = index
-        mixed_spec.keep_outputs_padded = True
-        forward_batch.logits_output_mode = LogitsOutputMode.FULL_VOCAB
-        if layout.real_rows != forward_batch.global_num_token_non_padded_cpu:
-            # The idle rank's dummy verify request: its rows are padding.
-            if forward_batch.global_num_token_non_padded is not None:
-                forward_batch.global_num_token_non_padded = torch.tensor(
-                    layout.real_rows, dtype=torch.int32
-                ).to(self.device, non_blocking=True)
-            forward_batch.global_num_token_non_padded_cpu = layout.real_rows
-        mixed_spec.bind(forward_batch, self.device)
-        target_out = self.target_worker.forward_batch_generation(
-            batch=None,
-            forward_batch=forward_batch,
-            is_verify=True,
-            skip_attn_backend_init=False,
-        )
-        part.ran = True
-        if not mixed_spec.finished:
-            # The policy never handed the padded batch back (record_padding): the
-            # verify rows would have run on placeholder tokens.
-            raise RuntimeError("Fused mixed step: the verify tokens were not spliced.")
-        logits_output = target_out.logits_output
-        logits = logits_output.next_token_logits
-        hidden = logits_output.hidden_states
-        num_logit_rows = ext_cap + R * pad_bv
-        if logits is None or logits.shape[0] != num_logit_rows:
-            raise RuntimeError(
-                f"Fused mixed step: {None if logits is None else logits.shape[0]} "
-                f"logits rows, expected {num_logit_rows} (keep the L rows unpadded)."
-            )
-        if hidden is None:
-            raise RuntimeError("Fused mixed step requires full target hidden capture.")
-        forward_rows = int(hidden.shape[0])
-        # Fresh tensors in the layout the accept and the sampler were warmed with:
-        # the prompt rows at the extend cap (_warmup_extend_sampling), the verify
-        # rows at the verify bucket.
-        n_prompt = 0 if prompt is None else int(prompt.extend_num_tokens)
-        # Uploads first: they stay out of the fused split program below.
-        verify_index = mixed_step.verify_hidden_index(
-            layout.prompt_rows, pbs, R, forward_rows
-        ).to(self.device, non_blocking=True)
-        prompt_index = mixed_step.prompt_hidden_index(
-            folded,
-            n_prompt,
-            mixed_step.inject_rows(plan, policy.t_bucketer, ext_cap),
-            forward_rows,
-        ).to(self.device, non_blocking=True)
-        # The output split as one program, not one per op (fused_eager.py): its
-        # shapes are bucketed (ext_cap, pad_bv, forward rows, inject rows).
-        with fused_eager_ops(logits.device.type == "tpu") as fused:
-            part.prompt_logits = logits[: policy._extend_compile_cap()].clone()
-            verify_logits = logits[ext_cap:].clone()
-            verify_hidden = hidden[verify_index]
-            part.prompt_hidden = hidden[prompt_index]
-        if fused:
-            submit(
-                (part.prompt_logits, verify_logits, verify_hidden, part.prompt_hidden)
-            )
-        # The verify forward's batch state, as _prepare_verify_forward_batch leaves it.
-        batch.out_cache_loc = rows.flat_cache_locs
-        batch.input_ids = verify_tokens
-        batch.spec_info = spec_info
-        batch.forward_mode = (
-            ForwardMode.IDLE
-            if batch.forward_mode.is_idle()
-            else ForwardMode.TARGET_VERIFY
-        )
-        return LogitsProcessorOutput(
-            next_token_logits=verify_logits, hidden_states=verify_hidden
-        )
-
-    def _finish_mixed_prompt(self, part) -> GenerationBatchResult | None:
-        """The prompt half of a fused step after its MIXED forward, on every rank:
-        sample the prompt's last rows and sync them (SPEC_TARGET), write the
-        prompt rows' draft KV, and build the prompt's extend result (None
-        without a prompt)."""
-        prompt = part.prompt
-        if prompt is None:
-            # Enter the peers' sync and draft KV write at the same shapes.
-            self.sync_target_tokens(self._device_zeros(0))
-            self.inject_mixed_prompt(None, part.prompt_hidden)
-            return None
-        bs = len(prompt.reqs)
-        logits_output, next_token_ids = self._sample_mixed_prompt(part)
-        next_token_ids = self.sync_target_tokens(next_token_ids)[:bs]
-        kv_fence_tail = self.inject_mixed_prompt(prompt, part.prompt_hidden)
-        result = GenerationBatchResult(
-            logits_output=logits_output,
-            next_token_ids=next_token_ids,
-            can_run_cuda_graph=False,
-        )
-        return self.mixed_prompt_result(prompt, result, kv_fence_tail)
-
-    def _sample_mixed_prompt(self, part) -> tuple[LogitsProcessorOutput, torch.Tensor]:
-        """The prompt requests' sampled tokens from their logits rows, as extend
-        samples them (ModelRunner.sample at the batch bucket off the cap rows)."""
-        prompt = part.prompt
-        logits = part.prompt_logits
-        rows = self._pad_bs(len(prompt.reqs))
-        logits_output = LogitsProcessorOutput(
-            next_token_logits=logits if rows == logits.shape[0] else logits[:rows]
-        )
-        sample_view = _PromptSampleView(
-            sampling_info=prompt.sampling_info,
-            seq_lens=prompt.seq_lens,
-            req_pool_indices=prompt.req_pool_indices,
-            forward_mode=ForwardMode.EXTEND,
-        )
-        next_token_ids = self.target_worker.model_runner.sample(
-            logits_output, sample_view
-        )
-        return logits_output, next_token_ids
-
-    def inject_mixed_prompt(
-        self, prompt: ScheduleBatch | None, target_hidden: torch.Tensor
-    ) -> torch.Tensor:
-        """Seed the draft context with a fused step's prompt rows, as extend does
-        (padding rows only without a prompt); returns the kv_fence_tail.
-
-        Why: the fused step's MIXED forward replaces the prompt's extend forward,
-        whose draft seeding the algorithm owns.
-        """
-        raise NotImplementedError(
-            f"{type(self).__name__} does not run fused mixed prefill + verify steps."
-        )
-
-    def mixed_prompt_result(
-        self,
-        prompt: ScheduleBatch,
-        result: GenerationBatchResult,
-        kv_fence_tail: torch.Tensor,
-    ) -> GenerationBatchResult:
-        """The prompt part's extend result (next_draft_input, new_seq_lens)."""
-        raise NotImplementedError(
-            f"{type(self).__name__} does not run fused mixed prefill + verify steps."
-        )
 
     def _forward_decode(
         self, batch: ScheduleBatch, *, grammar_barrier: Callable[[], None] | None = None
@@ -1892,6 +1882,10 @@ class TpuSpecWorker(BaseSpecWorker):
             )
             # The plan pads with the reserved pool row 0, which no live request holds.
             live_mask = req_pool_indices != 0
+            # Its own program, the bare mask over the uploaded rows that
+            # _warmup_logical_bs_ops warms per bucket; left queued it would join
+            # whatever the next flush takes.
+            submit_pending((live_mask,))
         return BucketState(
             key=batch.req_pool_indices,
             state=SpecState(
@@ -2033,12 +2027,9 @@ class TpuSpecWorker(BaseSpecWorker):
             verify_input=inputs.verify_input,
             seq_lens_cpu=torch.zeros(state.seq_lens.shape, dtype=torch.int64),
         )
-        # A fused mixed step's target forward carries this rank's prompt rows, so
-        # its forwards are not all padding.
         scope = (
             idle_step()
             if tpu_envs.SGLANG_TPU_SPEC_IDLE_INPUT_CACHE.get()
-            and self._mixed_prompt is None
             else contextlib.nullcontext()
         )
         self._step_start = inputs.step_start
@@ -2163,17 +2154,121 @@ class TpuSpecWorker(BaseSpecWorker):
                     self._rng_step,
                 )
 
+    def _tp_deterministic_target(self) -> bool:
+        """SGLANG_TPU_SPEC_TARGET_TP_DETERMINISTIC under the DSV4.1 TP8 layout
+        (one TP group of eight, no DP attention). Every rank of the group holds the
+        same logits (the vocab-parallel head returns them to all), draws the
+        prompt's first token from the same hash uniforms and skips the SPEC_TARGET
+        broadcast."""
+        from sglang_tpu.attn_tp_runtime import dsv41_tp8_layout_enabled
+        from sglang_tpu.envs import envs as tpu_envs
+
+        on = bool(
+            tpu_envs.SGLANG_TPU_SPEC_TARGET_TP_DETERMINISTIC.get()
+            and self._tp_group.world_size > 1
+            and dsv41_tp8_layout_enabled()
+        )
+        if on and not tpu_envs.SGLANG_TPU_ENABLE_BSEARCH_SAMPLING.get():
+            raise ValueError(
+                "SGLANG_TPU_SPEC_TARGET_TP_DETERMINISTIC needs "
+                "SGLANG_TPU_ENABLE_BSEARCH_SAMPLING=1: the sort-based fallback draws "
+                "with the device RNG"
+            )
+        return on
+
+    def target_draws(self):
+        """Around the extend target sampling: with group-deterministic
+        targets, the sampler draws hash uniforms keyed by this worker's extend counter
+        and its DP group (both identical on every rank of the TP group); otherwise a
+        no-op context."""
+        if not getattr(self, "_tp_target_draws", False):
+            return contextlib.nullcontext()
+        return self._tp_target_draws_ctx()
+
+    @contextlib.contextmanager
+    def _tp_target_draws_ctx(self):
+        from sglang.srt.runtime_context import get_parallel
+        from sglang_tpu.sampler import tp_deterministic_draws
+
+        step = self._extend_draws
+        self._extend_draws += 1
+        # Only tokens drawn here fold into the rank-check digest (warmup's fold is
+        # rolled back: _warm_tp_extend_draw).
+        self._fold_next_extend = True
+        # Streams 0-2 are the spec ops' (draft / accept / bonus); 3 + 8 * dp_rank
+        # keeps every DP group's draws distinct (the TP8 layout's one group is 3).
+        with tp_deterministic_draws(step, 3 + 8 * int(get_parallel().attn_dp_rank)):
+            yield
+
+    @staticmethod
+    def _fold_extend_digest(
+        digest: torch.Tensor, next_token_ids: torch.Tensor
+    ) -> torch.Tensor:
+        """``digest`` with the tokens folded in. Hash each (token, position):
+        order-sensitive and collision-resistant, reduced mod 2^31 - 1 into the
+        rolling digest. Eager: warmed per extend row count (_warmup_extend_sampling)."""
+        from sglang_tpu.sampler import _fmix32
+
+        pos = torch.arange(
+            next_token_ids.numel(), dtype=torch.int32, device=next_token_ids.device
+        )
+        h = _fmix32(next_token_ids.to(torch.int32) * 1663821227 + pos * -1640531535)
+        return (digest * 1000003 + (h.to(torch.int64) & 0xFFFFFFFF).sum()) % 2147483647
+
     def sync_target_tokens(self, next_token_ids: torch.Tensor) -> torch.Tensor:
         """extend()'s sync of the target's sampled tokens."""
+        if getattr(self, "_tp_target_draws", False):
+            # Every rank of the TP group drew the same tokens (target_draws); no
+            # rank broadcasts, so every rank skips the collective alike. The tokens fold
+            # into a rolling digest the rank check compares, so a divergent first
+            # token stays visible after its request finishes.
+            digest = getattr(self, "_extend_digest", None)
+            self._fold_tp_extend_digest(next_token_ids)
+            # End the program here, where _warm_tp_extend_draw ends warmup's: the
+            # draw's tail (and the fold, with the rank check on) as one launch.
+            # Without it the next flush takes them together with whatever serving
+            # queues next (serving compiles at buckets 1/2/4).
+            self._submit_tp_extend(next_token_ids, digest)
+            return next_token_ids
         if not self._dp_attention:
             return self._tp_sync.sync(SpecTpSyncSite.SPEC_TARGET, next_token_ids)
         return self._sync_target_tokens_at_cap(next_token_ids)[
             : next_token_ids.shape[0]
         ]
 
+    def _fold_tp_extend_digest(self, next_token_ids: torch.Tensor) -> bool:
+        """Group-deterministic targets: consume the fold flag target_draws armed and,
+        with the rank check on, fold the sampled tokens (at the batch bucket, as
+        sampled) into the rolling extend digest. An idle rank's empty host rows
+        (both members idle alike) fold nothing. Returns whether it folded."""
+        fold, self._fold_next_extend = self._fold_next_extend, False
+        if (
+            fold
+            and self._rank_check_interval > 0
+            and next_token_ids.numel()
+            and next_token_ids.device == self._extend_digest.device
+        ):
+            self._extend_digest = self._fold_extend_digest(
+                self._extend_digest, next_token_ids
+            )
+            return True
+        return False
+
     def _sync_target_tokens_at_cap(self, next_token_ids: torch.Tensor) -> torch.Tensor:
         """The synced tokens before sync_target_tokens trims them: the extend cap
-        rows under DP attention, else the sampled rows."""
+        rows under DP attention or group-deterministic targets, else the sampled
+        rows."""
+        if getattr(self, "_tp_target_draws", False):
+            # Every rank of the TP group drew these tokens (target_draws; the TP8
+            # layout): no broadcast;
+            # they fold into the rank-check digest as in sync_target_tokens, and
+            # return padded to the extend cap (the relay pad's rows; an idle rank's
+            # empty host rows become host zeros [cap]).
+            self._fold_tp_extend_digest(next_token_ids)
+            cap = self._compile_policy()._extend_compile_cap()
+            return torch.nn.functional.pad(
+                next_token_ids, (0, cap - next_token_ids.shape[0])
+            )
         if not self._dp_attention:
             return self._tp_sync.sync(SpecTpSyncSite.SPEC_TARGET, next_token_ids)
         # Every DP rank must issue the collective at one shape; an idle rank has no rows.
@@ -2181,6 +2276,23 @@ class TpuSpecWorker(BaseSpecWorker):
         rows = next_token_ids.shape[0]
         padded = torch.nn.functional.pad(next_token_ids, (0, cap - rows))
         return self._tp_sync.sync(SpecTpSyncSite.SPEC_TARGET, padded)
+
+    def _submit_tp_extend(
+        self, tokens: torch.Tensor, digest_before: torch.Tensor | None
+    ) -> list[torch.Tensor]:
+        """Group-deterministic targets: end the extend's draw program where
+        _warm_tp_extend_draw ends warmup's, at ``tokens`` (the relay pad's cap
+        tokens in the carried dtype) and, when the sync folded them (the digest is
+        no longer ``digest_before``), the rolling digest: one launch, so the next
+        flush (the relay scatter's compiled-op inputs, or a host upload) never
+        takes them with whatever serving queues in between. Returns the
+        launched tensors."""
+        outputs = [tokens]
+        digest = getattr(self, "_extend_digest", None)
+        if digest is not digest_before:
+            outputs.append(digest)
+        submit_pending(outputs)
+        return outputs
 
     def _device_zeros(self, rows: int) -> torch.Tensor:
         """[rows] int64 zeros by a warmed H2D copy; a device fill compiles per shape."""
@@ -2197,6 +2309,35 @@ class TpuSpecWorker(BaseSpecWorker):
 
     def _pad_bs(self, bs: int) -> int:
         return self._b_bucketer().next_bucket(bs)
+
+    def _relay_extend_tokens(self, next_token_ids: torch.Tensor) -> torch.Tensor:
+        """Relay pad's extend tokens (block extend): the synced cap rows in the
+        carried dtype."""
+        return self._sync_target_tokens_at_cap(next_token_ids).to(spec_int_dtype())
+
+    def _warm_tp_extend_draw(
+        self,
+        materialize: Callable[[torch.Tensor], None],
+        sample: Callable[[], torch.Tensor],
+        sync: Callable[[torch.Tensor], torch.Tensor],
+    ) -> None:
+        """Serving's TP-deterministic extend at one warmup shape: ``sample`` inside
+        target_draws() (the hashed race on this DP group's stream), then ``sync`` of
+        its tokens, which folds them into the rank-check digest (target_draws arms
+        the fold). The synced tokens and, when it folded, the digest launch as ONE
+        program (submit_pending through the last of them, as serving's next flush
+        takes every op issued before it), then are copied out: the draw's tail,
+        the fold and the sync's pad / cast compile here together rather than at
+        the first prompt. Then restores the extend counter, the digest and the fold
+        flag: warmup's draws never reach the rank check."""
+        saved = (self._extend_draws, self._extend_digest, self._fold_next_extend)
+        try:
+            with self.target_draws():
+                tokens = sample()
+            for output in self._submit_tp_extend(sync(tokens), saved[1]):
+                materialize(output)
+        finally:
+            self._extend_draws, self._extend_digest, self._fold_next_extend = saved
 
     def _warmup_extend_sampling(self) -> None:
         """Extend samples at the batch bucket off the extend cap rows; warm every variant."""
@@ -2238,28 +2379,86 @@ class TpuSpecWorker(BaseSpecWorker):
                         )
                         # The softmax cut serving's sample hook makes, when it would.
                         with warmup_sample_cut(runner.sampler, info, logits_output):
-                            next_token_ids = runner.sampler(
-                                logits_output,
-                                info,
-                                False,
-                                None,
-                                None,
-                                torch.zeros(
+                            # Positions as serving passes them: a cut sample takes the
+                            # host mirror (_sample_extend_with_cuts; an unseeded draw
+                            # reads none). An unread device fill would join the cut
+                            # softmax as an extra output, a program serving never runs.
+                            positions = torch.zeros((rows,), dtype=torch.int64)
+                            if not getattr(runner.sampler, "cut_this_sample", False):
+                                positions = torch.zeros(
                                     (rows,), dtype=torch.int64, device=self.device
-                                ),
+                                )
+                            next_token_ids = runner.sampler(
+                                logits_output, info, False, None, None, positions
                             )
+                            # Dead at the sampler's return, as serving's argument:
+                            # a live fill would join the draw's tail program.
+                            del positions
+                        tp_draws = getattr(self, "_tp_target_draws", False)
                         if self._relay_pad:
                             # Relay pad's extend takes the cap tokens in the carried
                             # dtype (block extend): serving's producer program,
                             # launched whole.
+                            materialize(self._relay_extend_tokens(next_token_ids))
+                            if not tp_draws:
+                                continue
+                        else:
+                            # extend() broadcasts these tokens; the collective
+                            # compiles per shape.
+                            materialize(self.sync_target_tokens(next_token_ids))
+                        if tp_draws and self._rank_check_interval > 0:
+                            # Serving folds the drawn tokens into the rank-check digest
+                            # (sync_target_tokens skips it in warmup): its eager ops here.
                             materialize(
-                                self._sync_target_tokens_at_cap(next_token_ids).to(
-                                    spec_int_dtype()
+                                self._fold_extend_digest(
+                                    self._extend_digest, next_token_ids
                                 )
                             )
-                            continue
-                        # extend() broadcasts these tokens; the collective compiles per shape.
-                        materialize(self.sync_target_tokens(next_token_ids))
+                        # Serving draws these rows from hash uniforms (target_draws)
+                        # and folds them into the rank-check digest (relay pad: on
+                        # the way to the cap tokens in the carried dtype): compile
+                        # them here, not at the first prompt. Positions both ways
+                        # serving passes them: device (seq_lens - 1) and host (the
+                        # sample hook's host positions for a TP-deterministic draw that reads
+                        # none). A device fill fuses into an eager draw (greedy's
+                        # argmax), so the host form compiles a program of its own
+                        # (seen at the first extends at bs 2 / 3).
+                        for positions in (
+                            (
+                                torch.zeros(
+                                    (rows,), dtype=torch.int64, device=self.device
+                                ),
+                                torch.zeros((rows,), dtype=torch.int64),
+                            )
+                            if tp_draws
+                            else ()
+                        ):
+                            self._warm_tp_extend_draw(
+                                materialize,
+                                functools.partial(
+                                    runner.sampler,
+                                    LogitsProcessorOutput(
+                                        next_token_logits=self._warmup_extend_logits(
+                                            cap, rows, vocab_size
+                                        )
+                                    ),
+                                    self._warmup_sampling_info(
+                                        pbs,
+                                        vocab_size,
+                                        params_on_cpu=params_on_cpu,
+                                        **variant,
+                                    ),
+                                    False,
+                                    None,
+                                    None,
+                                    positions,
+                                ),
+                                (
+                                    self._relay_extend_tokens
+                                    if self._relay_pad
+                                    else self.sync_target_tokens
+                                ),
+                            )
             if self._dp_attention:
                 # A DP rank without prompts syncs no rows.
                 materialize(
@@ -2267,6 +2466,16 @@ class TpuSpecWorker(BaseSpecWorker):
                         torch.zeros((0,), dtype=torch.int64, device=self.device)
                     )
                 )
+            cap_tokens = None
+            if self._relay_pad:
+                # Relay pad's extend trims the launched cap tokens (carried dtype)
+                # to the sampled, then the live rows, and the scheduler copies
+                # them out: a slice of a materialized buffer, not of a pending
+                # fill (e.g. s32 cap -> bs 2, or s32[4] -> s32[3] / s32[2]).
+                cap_tokens = torch.zeros(
+                    (cap,), dtype=self._spec_int_dtype, device=self.device
+                )
+                submit_pending((cap_tokens,))
             for bs in extend_sizes:
                 # The shim pads the device-resident extend bs fields (seq_lens,
                 # req_pool_indices int64; orig_seq_lens int32) to the cap.
@@ -2284,6 +2493,9 @@ class TpuSpecWorker(BaseSpecWorker):
                     materialize(
                         torch.zeros((rows,), dtype=torch.int64, device=self.device)[:bs]
                     )
+                if cap_tokens is not None:
+                    for rows in {self._pad_bs(bs), cap}:
+                        materialize(cap_tokens[:rows][:bs])
                 if eager_logits and self._pad_bs(bs) != bs:
                     materialize(
                         torch.nn.functional.pad(
@@ -2416,6 +2628,29 @@ class TpuSpecWorker(BaseSpecWorker):
                         self.verify_widths(), self._decode_buckets_for(bs)
                     ):
                         accept = self._warmup_accept(padded_bs, width)
+                        if self._fresh_relay_rows:
+                            # _pack_decode_result's fresh rows (live_relay_rows at a
+                            # padded bucket), built and relayed as serving does.
+                            _, _, bonus_tokens, seq_lens = self._live_relay_rows(
+                                accept,
+                                SpecState(
+                                    bonus_tokens=accept.bonus_tokens,
+                                    seq_lens=accept.next_seq_lens,
+                                    req_pool_indices=indices,
+                                ),
+                                bs,
+                            )
+                            relays.append(
+                                (
+                                    bonus_tokens,
+                                    seq_lens,
+                                    map_carry(
+                                        self.make_dummy_carry(padded_bs),
+                                        lambda t: t[:bs],
+                                    ),
+                                )
+                            )
+                            continue
                         relays.append(
                             (
                                 accept.bonus_tokens[:bs],
@@ -2483,9 +2718,10 @@ class TpuSpecWorker(BaseSpecWorker):
                 for width, padded_bs in itertools.product(
                     self.verify_widths(), self._decode_buckets_for(bs)
                 ):
-                    if padded_bs != bs:
-                        # _pack_decode_result's rows.
-                        warmup_compiled_op(
+                    if padded_bs != bs and not self._fresh_relay_rows:
+                        # _pack_decode_result's rows (live_relay_rows instead ran
+                        # in the relay loop above, on finalize_accept's outputs).
+                        _warm_op(
                             live_result_rows,
                             torch.zeros(
                                 (padded_bs, width),
@@ -2530,7 +2766,7 @@ class TpuSpecWorker(BaseSpecWorker):
             for pbs in self._b_bucketer().buckets:
                 # The read index in the relay's dtype (spec_int_dtype); int64
                 # pool rows.
-                warmup_compiled_op(
+                _warm_op(
                     relay_pad.gather_bucket_rows,
                     *bufs,
                     torch.zeros((pbs,), dtype=relay.int_dtype).to(
@@ -2540,7 +2776,7 @@ class TpuSpecWorker(BaseSpecWorker):
                 )
             # The write index, the extend's host seq lens and the synced tokens
             # cast at the cap (block extend), all in the relay's dtype.
-            warmup_compiled_op(
+            _warm_op(
                 relay_pad.scatter_bucket_rows,
                 *bufs,
                 *(
@@ -2700,6 +2936,9 @@ class TpuSpecWorker(BaseSpecWorker):
                 forward_batch,
                 verify_input.seq_lens_cpu.shape[0] * self.num_verify_rows,
             )
+        if mode.is_target_verify() and getattr(self, "_rows_in_trace_step", False):
+            # STEP_START_IN_DRAFT: the verify's rows in its own program.
+            forward_batch.tpu_rows_in_trace = True
         return forward_batch
 
     def _prepare_verify_forward_batch(
@@ -2748,20 +2987,6 @@ class TpuSpecWorker(BaseSpecWorker):
         logits_output_mode: LogitsOutputMode,
         host_rows: HostVerifyRows | None = None,
     ) -> LogitsProcessorOutput:
-        mixed_prompt = getattr(self, "_mixed_prompt", None)
-        if mixed_prompt is not None:
-            # A fused mixed step: this verify runs as the step's MIXED forward.
-            return self._forward_mixed_target(
-                mixed_prompt,
-                batch=batch,
-                bucket_state=bucket_state,
-                verify_tokens=verify_tokens,
-                rows=rows,
-                verify_input=verify_input,
-                spec_info=spec_info,
-                logits_output_mode=logits_output_mode,
-                host_rows=host_rows,
-            )
         verify_forward_batch = self._build_verify_batch(
             batch=batch,
             bucket_state=bucket_state,
@@ -2794,6 +3019,28 @@ class TpuSpecWorker(BaseSpecWorker):
             return accept.accept_tokens.reshape(-1), accept.accept_lens
         return live_result_rows(accept.accept_tokens, accept.accept_lens, bs)
 
+    @staticmethod
+    def _live_relay_rows(
+        accept: AcceptResult, next_state: SpecState, bs: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """_live_result_rows plus the relayed [bs] bonus tokens and new seq lens,
+        none of them a view (SGLANG_TPU_SPEC_FRESH_RELAY_ROWS): a full bucket
+        passes its tensors as they are, a padded one cuts all four in one program."""
+        if accept.accept_lens.shape[0] == bs:
+            return (
+                accept.accept_tokens.reshape(-1),
+                accept.accept_lens,
+                next_state.bonus_tokens,
+                next_state.seq_lens,
+            )
+        return live_relay_rows(
+            accept.accept_tokens,
+            accept.accept_lens,
+            next_state.bonus_tokens,
+            next_state.seq_lens,
+            bs,
+        )
+
     def _pack_decode_result(
         self,
         *,
@@ -2803,8 +3050,14 @@ class TpuSpecWorker(BaseSpecWorker):
         accept: AcceptResult,
     ) -> GenerationBatchResult:
         # The scheduler relays and accounts per live request, so cut the bucket rows here.
-        next_token_ids, accept_lens = self._live_result_rows(accept, bs)
-        new_seq_lens = next_state.seq_lens[:bs]
+        if self._fresh_relay_rows:
+            next_token_ids, accept_lens, bonus_tokens, new_seq_lens = (
+                self._live_relay_rows(accept, next_state, bs)
+            )
+        else:
+            next_token_ids, accept_lens = self._live_result_rows(accept, bs)
+            bonus_tokens = next_state.bonus_tokens[:bs]
+            new_seq_lens = next_state.seq_lens[:bs]
         logits_output.trim_next_token_outputs(bs * self.num_verify_rows)
         return GenerationBatchResult(
             logits_output=logits_output,
@@ -2813,7 +3066,7 @@ class TpuSpecWorker(BaseSpecWorker):
             block_accept_lens=accept_lens,
             next_draft_input=self.state_to_spec_info(
                 SpecState(
-                    bonus_tokens=next_state.bonus_tokens[:bs],
+                    bonus_tokens=bonus_tokens,
                     seq_lens=new_seq_lens,
                     req_pool_indices=next_state.req_pool_indices[:bs],
                     draft_carry=map_carry(next_state.draft_carry, lambda t: t[:bs]),
@@ -2931,22 +3184,3 @@ def _sampled_row_filters(sampling_info: SamplingBatchInfo) -> dict[str, bool]:
         and not need_min_p
         and bool((top_ks[sampled] <= TARGET_CANDIDATES).all()),
     }
-
-
-class _PromptSampleView:
-    """The fields ModelRunner.sample reads, for a fused step's prompt sampling
-    (no ForwardBatch of the prompt alone exists)."""
-
-    return_logprob = False
-    top_logprobs_nums = None
-    token_ids_logprobs = None
-    positions = None
-    ngram_embedding_info = None
-    watermark_prompt_tail_ids = None
-    watermark_context_hash_history = None
-
-    def __init__(self, *, sampling_info, seq_lens, req_pool_indices, forward_mode):
-        self.sampling_info = sampling_info
-        self.seq_lens = seq_lens
-        self.req_pool_indices = req_pool_indices
-        self.forward_mode = forward_mode

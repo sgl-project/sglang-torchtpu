@@ -3,7 +3,7 @@ verify window and the committed base as one [pbs, 2 * cap + 1] tensor, split
 inside select_verify_rows_packed. Through the public entries (from_batch ->
 TpuSpecWorker.step, the idle step builder, TpuBlockSpecWorker.commit's SWA
 re-select) on CPU: flag off is inert; flag on gives select_verify_rows' rows
-bitwise over randomized batches (row guards on/off, SWA paths); one H2D fewer
+bitwise over randomized batches (rows outside their window, SWA paths); one H2D fewer
 per busy step; every serving specialization is one the worker's startup warmup
 already built (one per bucket x width); unsupported workers fall back, logged.
 
@@ -39,7 +39,6 @@ from sglang_tpu.experimental.speculative.spec_types import (
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
 FLAG = tpu_envs.SGLANG_TPU_DSV41_VERIFY_INPUT_PACK
-GUARDS = tpu_envs.SGLANG_TPU_SPEC_ROW_GUARDS
 RING_ROWS = tpu_envs.SGLANG_TPU_SPEC_DEVICE_DRAFT_RING_ROWS
 BUCKETS = (1, 2, 4, 8)
 
@@ -154,6 +153,8 @@ def _worker(cls=bsw.TpuBlockSpecWorker, *, cap, opt_in=None):
     w.device = torch.device("cpu")
     w.num_verify_rows = cap
     w._verify_input_pack = base._verify_input_pack_decision(w)
+    # No DP attention: the warmup does not build idle step inputs.
+    w._dp_attention = False
     w._step_host_rows = None
     w._new_step_host_rows = lambda **kw: None
     return w
@@ -247,8 +248,8 @@ def _rows_equal(test, a, b, msg):
 
 
 @contextlib.contextmanager
-def _flags(pack, guards=False):
-    with FLAG.override(pack), GUARDS.override(guards):
+def _flags(pack):
+    with FLAG.override(pack):
         yield
 
 
@@ -284,14 +285,14 @@ class VerifyInputPackTest(CustomTestCase):
             pbs = BUCKETS[trial % 4]
             bs = rng.randrange(1, pbs + 1)
             cap = rng.choice((2, 4, 6))
-            guards = bool(trial % 2)
+            outside = bool(trial % 2)
             batch, device_lens = _plan(rng, bs=bs, pbs=pbs, cap=cap)
-            if guards and bs > 1:
-                # A row outside its window writes nothing under the guards.
+            if outside and bs > 1:
+                # A row outside its window (clamped onto the window's end).
                 device_lens[0] += 2 * cap
             got = {}
             for pack in (False, True):
-                with _flags(pack, guards):
+                with _flags(pack):
                     worker = _worker(cap=cap)
                     ops = _Ops()
                     with ops.patch(base):
@@ -314,27 +315,20 @@ class VerifyInputPackTest(CustomTestCase):
                         self.assertEqual(
                             vi.verify_window_packed.shape, (pbs, 2 * cap + 1)
                         )
-            _rows_equal(self, got[True], got[False], (trial, pbs, bs, cap, guards))
+            _rows_equal(self, got[True], got[False], (trial, pbs, bs, cap, outside))
 
-    def test_packed_op_with_live_mask_and_guards(self):
+    def test_packed_op_matches_unpacked(self):
         gen = torch.Generator().manual_seed(2)
         for pbs in BUCKETS:
             for cap in (2, 6):
                 cand = torch.randint(0, 10**6, (pbs, 2 * cap), generator=gen)
                 committed = torch.randint(0, 9000, (pbs,), generator=gen)
                 seq = committed + torch.randint(-2, 2 * cap + 2, (pbs,), generator=gen)
-                live = torch.rand(pbs, generator=gen) > 0.3
                 packed = torch.cat([cand, committed[:, None]], dim=1)
-                for guards in (False, True):
-                    with GUARDS.override(guards):
-                        for kwargs in ({}, {"live_mask": live}, {"num_rows": cap - 1}):
-                            want = spec_ops.select_verify_rows(
-                                cand, committed, seq, **kwargs
-                            )
-                            got = spec_ops.select_verify_rows_packed(
-                                packed, seq, **kwargs
-                            )
-                            _rows_equal(self, got, want, (pbs, cap, guards, kwargs))
+                for kwargs in ({}, {"num_rows": cap - 1}):
+                    want = spec_ops.select_verify_rows(cand, committed, seq, **kwargs)
+                    got = spec_ops.select_verify_rows_packed(packed, seq, **kwargs)
+                    _rows_equal(self, got, want, (pbs, cap, kwargs))
 
     def test_idle_step_rows_equal(self):
         for pbs in BUCKETS:

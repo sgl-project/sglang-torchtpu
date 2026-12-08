@@ -1303,12 +1303,14 @@ def test_push_options_k512_from_envs_k32z_unchanged(monkeypatch):
     tuned = fe.tuned_push_options(48)
     # K32Z: upstream's options, byte for byte (its program is upstream's).
     assert fe.push_options(fe.EXPERT_FORMAT_K32Z, 48) == tuned
-    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_COMBINE", "0")
+    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_TAIL_BARRIER", "1")
     assert fe.push_options(fe.EXPERT_FORMAT_K32Z, 48) == tuned
-    monkeypatch.delenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_COMBINE")
+    monkeypatch.delenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_TAIL_BARRIER")
     # K512: the same keys plus the fast paths; dispatch_ahead 25.
     k512 = fe.push_options(fe.EXPERT_FORMAT_K512, 48)
-    assert set(k512) == set(tuned) | set(fe.PUSH_ENV_OPTIONS)
+    assert set(k512) == set(tuned) | set(fe.PUSH_ENV_OPTIONS) | set(
+        fe.K512_PUSH_OPTIONS
+    )
     assert {k: v for k, v in k512.items() if k != "dispatch_ahead"} == {
         **{k: v for k, v in tuned.items() if k != "dispatch_ahead"},
         "onehot_scale_slab": True,
@@ -1318,12 +1320,12 @@ def test_push_options_k512_from_envs_k32z_unchanged(monkeypatch):
         "large_schedule_min_rows": 0,
         "split_exchange": False,
         "decode_trims": False,
+        "small_rung": 0,
+        "small_rung_max_rows": 64,
     }
     assert k512["dispatch_ahead"] == 25
-    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_DISPATCH_AHEAD", "48")
-    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAIR_KERNEL", "0")
-    k512 = fe.push_options(fe.EXPERT_FORMAT_K512, 48)
-    assert k512["dispatch_ahead"] == 48 and k512["pair_kernel"] is False
+    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_EARLY_SCALE_SCATTER", "1")
+    assert fe.push_options(fe.EXPERT_FORMAT_K512, 48)["early_scale_scatter"] == 1
     monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_SPLIT_EXCHANGE", "1")
     assert fe.push_options(fe.EXPERT_FORMAT_K512, 48)["split_exchange"] is True
     assert "split_exchange" not in fe.push_options(fe.EXPERT_FORMAT_K32Z, 48)
@@ -1419,6 +1421,12 @@ def test_push_large_schedule_options():
     assert L.large_schedule_options(2048, 1024) == dict(
         early_ship=2, defer_push=True, run_sems=8, self_direct=True
     )
+    # EP16 splits into two groups of 8; ep 1 (a core's local partial) cannot,
+    # so its run semaphores are off and the rest of the schedule stays.
+    assert L.large_schedule_options(2048, 1024, 16) == L.LARGE_SCHEDULE
+    assert L.large_schedule_options(2048, 1024, 1) == dict(
+        early_ship=2, defer_push=True, run_sems=0, self_direct=True
+    )
 
 
 def test_push_options_accept_every_env_forwarded_option():
@@ -1429,7 +1437,7 @@ def test_push_options_accept_every_env_forwarded_option():
     from sglang_tpu.moe.pallas.fused_moe_v2 import layer as v2
     from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import PUSH_OPTIONS
 
-    forwarded = set(fused_ep.PUSH_ENV_OPTIONS)
+    forwarded = set(fused_ep.PUSH_ENV_OPTIONS) | set(fused_ep.K512_PUSH_OPTIONS)
     assert "large_schedule_min_rows" in forwarded
     assert forwarded <= set(PUSH_OPTIONS), sorted(forwarded - set(PUSH_OPTIONS))
     options = {name: 0 for name in forwarded}
@@ -1638,24 +1646,15 @@ def test_layout_tagging_unchanged_with_the_draft_switch_off(monkeypatch):
         assert getattr(m.experts, el.LAYOUT_RANK_ATTR) == 1
 
 
-def test_replica_layout_refused_before_load(monkeypatch):
-    """Replica slots only on fused EP layers with slot routing, refused at
-    tagging (before any slot is grown or loaded): a NextN block keeps gmm_v2,
-    and gate routing can't hold an expert twice."""
-    from sglang_tpu.envs import envs as tpu_envs
+def test_layout_with_spare_slots_refused_before_load(monkeypatch):
+    """A layout that lists more slots than experts / EP per rank is refused at
+    tagging, before any layer is tagged."""
     from sglang_tpu.models.deepseek_v41 import expert_layout as el
 
     target, draft, other, model = _layout_model(monkeypatch)
-    replica = {0: [[5, 0, 7, 2, 6], [1, 6, 3, 4, 5]]}
-    with tpu_envs.SGLANG_TPU_DSV41_DRAFT_FUSED_EP.override(False):
-        with pytest.raises(ValueError, match="hash-routed or NextN"):
-            el.tag_target_layers(torch.nn.ModuleList([draft]), replica)
-    with (
-        tpu_envs.SGLANG_TPU_DSV41_DRAFT_FUSED_EP.override(True),
-        tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_LAYOUT_ROUTING.override("gate"),
-    ):
-        with pytest.raises(ValueError, match="LAYOUT_ROUTING=slot"):
-            el.tag_target_layers(model, replica)
+    spares = {0: [[5, 0, 7, 2, 6], [1, 6, 3, 4, 5]]}
+    with pytest.raises(ValueError, match="2 shards of 4"):
+        el.tag_target_layers(model, spares)
     assert not hasattr(target.experts, el.LAYOUT_RANK_ATTR)
 
 

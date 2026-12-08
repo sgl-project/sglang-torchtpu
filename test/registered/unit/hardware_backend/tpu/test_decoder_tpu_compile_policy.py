@@ -3740,6 +3740,49 @@ class TestDpSyncNumTokens(_SpecPolicyTestCase):
         self.assertEqual(counts, [8, 0])
         self.assertEqual(logprob_counts, [8, 0])
 
+    def test_dsv41_tp8_layout_aligns_no_counts(self):
+        # Under SGLANG_TPU_DSV41_TP8_LAYOUT every rank holds every row: no alignment.
+        policy = _make_policy()
+        from sglang_tpu import attn_tp_runtime
+
+        with (
+            tpu_envs.SGLANG_TPU_DSV41_TP8_LAYOUT.override(True),
+            patch.object(attn_tp_runtime, "_serves_dsv41", return_value=True),
+            patch.object(
+                attn_tp_runtime,
+                "_parallel",
+                return_value=SimpleNamespace(
+                    attn_tp_size=8,
+                    tp_size=8,
+                    attn_dp_size=1,
+                    dp_size=1,
+                    attn_dp_enabled=False,
+                    pp_size=1,
+                ),
+            ),
+        ):
+            counts, logprob_counts = policy.get_dp_padded_token_counts(
+                SimpleNamespace(),
+                policy.model_runner,
+                [5],
+                [5],
+                attn_tp_size=8,
+                cp_align_size=1,
+            )
+        self.assertEqual(counts, [5])
+        self.assertEqual(logprob_counts, [5])
+        # Off the layout the same call aligns to 8 as before.
+        counts, logprob_counts = policy.get_dp_padded_token_counts(
+            SimpleNamespace(),
+            policy.model_runner,
+            [5],
+            [5],
+            attn_tp_size=8,
+            cp_align_size=1,
+        )
+        self.assertEqual(counts, [8])
+        self.assertEqual(logprob_counts, [8])
+
     def test_fixed_width_spec_skips_generic_alignment_and_uses_shared_bucket(self):
         policy = _make_spec_policy(bs_buckets=(1, 4, 8, 16))
         forward_batch = SimpleNamespace(

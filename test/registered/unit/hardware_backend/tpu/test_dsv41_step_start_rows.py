@@ -4,7 +4,7 @@ block inputs and commit's draft ring rows, instead of select_verify_rows_packed,
 build_draft_block_inputs and draft_ring_rows. Through the public entries
 (TpuSpecWorker.step -> draft -> verify -> commit, and the idle step builder ->
 _forward_idle_step) on CPU: flag off is inert; flag on gives the three ops'
-values bitwise over randomized batches (pbs 1-8, widths, row guards on/off, the
+values bitwise over randomized batches (pbs 1-8, widths, rows outside their window, the
 SWA ring / re-select / target-slot paths, idle); the launch census goes 3 -> 1
 per busy step and 2 -> 0 per steady cached idle step; every serving
 specialization is one the startup warmup built; the engagement line.
@@ -44,7 +44,6 @@ register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
 FLAG = tpu_envs.SGLANG_TPU_DSV41_STEP_START_ROWS
 PACK = tpu_envs.SGLANG_TPU_DSV41_VERIFY_INPUT_PACK
-GUARDS = tpu_envs.SGLANG_TPU_SPEC_ROW_GUARDS
 RING_ROWS = tpu_envs.SGLANG_TPU_SPEC_DEVICE_DRAFT_RING_ROWS
 IDLE_CACHE = tpu_envs.SGLANG_TPU_SPEC_IDLE_INPUT_CACHE
 BUCKETS = (1, 2, 4, 8)
@@ -155,11 +154,12 @@ def _worker(*, cap, width, swa, cls=bsw.TpuBlockSpecWorker):
     w._step_host_rows = None
     w._new_step_host_rows = lambda **kw: None
     w._relay_pad = False
+    # No DP attention: the warmup does not build idle step inputs.
+    w._dp_attention = False
     w._packed_result_d2h = False
     w._compiled_tail_flag = False
     w._target_has_linear_attn = False
     w._sampled_drafts = False
-    w._mixed_prompt = None
     w._idle_inputs = {}
     w._all_drafts = {
         pbs: torch.full((pbs,), cap - 1, dtype=torch.int32) for pbs in BUCKETS
@@ -250,7 +250,7 @@ def _serving(worker, ops):
         yield
 
 
-def _plan(rng, *, bs, pbs, cap, guards):
+def _plan(rng, *, bs, pbs, cap, outside):
     """A planned decode batch: host window and committed base for bs live rows,
     device lengths one commit ahead, random bonus tokens."""
     committed = torch.tensor([rng.randrange(0, 5000) for _ in range(bs)])
@@ -278,8 +278,8 @@ def _plan(rng, *, bs, pbs, cap, guards):
     device_lens = torch.zeros(pbs, dtype=torch.int64)
     lead = torch.tensor([rng.randrange(0, cap + 1) for _ in range(bs)])
     device_lens[:bs] = committed + lead
-    if guards and bs > 1:
-        # A row outside its window writes nothing under the guards.
+    if outside and bs > 1:
+        # A row outside its window (clamped onto the window's end).
         device_lens[0] += 2 * cap
     bonus = torch.zeros(pbs, dtype=torch.int64)
     bonus[:bs] = torch.tensor([rng.randrange(1, 10**5) for _ in range(bs)])
@@ -334,11 +334,10 @@ def _assert_same(test, a, b, msg):
 
 
 @contextlib.contextmanager
-def _flags(on, *, ring=True, guards=False, idle_cache=True):
+def _flags(on, *, ring=True, idle_cache=True):
     with (
         FLAG.override(on),
         PACK.override(True),
-        GUARDS.override(guards),
         RING_ROWS.override(ring),
         IDLE_CACHE.override(idle_cache),
     ):
@@ -363,7 +362,7 @@ class StepStartRowsTest(CustomTestCase):
                 worker = _worker(cap=4, width=4, swa=swa)
             self.assertFalse(worker._step_start_rows)
             self.assertFalse(worker._step_start_ring)
-            batch, lens, bonus = _plan(rng, bs=2, pbs=4, cap=4, guards=False)
+            batch, lens, bonus = _plan(rng, bs=2, pbs=4, cap=4, outside=False)
             busy, idle = _Ops(), _Ops()
             with _flags(False):
                 with _serving(worker, busy):
@@ -391,14 +390,14 @@ class StepStartRowsTest(CustomTestCase):
             bs = rng.randrange(1, pbs + 1)
             cap = rng.choice((2, 4, 6))
             width = rng.randrange(1, cap + 1)
-            guards = bool((trial // 4) % 2)
+            outside = bool((trial // 4) % 2)
             swa = swas[(trial // 8) % 4]
             ring_flag = swa != "ring-off"
             pool = "ring" if swa in ("ring", "ring-off") else swa
-            batch, lens, bonus = _plan(rng, bs=bs, pbs=pbs, cap=cap, guards=guards)
+            batch, lens, bonus = _plan(rng, bs=bs, pbs=pbs, cap=cap, outside=outside)
             got = {}
             for on in (False, True):
-                with _flags(on, ring=ring_flag, guards=guards):
+                with _flags(on, ring=ring_flag):
                     worker = _worker(cap=cap, width=width, swa=pool)
                     # PACKED_RESULT_D2H: commit's writer also packs the result.
                     worker._packed_result_d2h = trial % 3 == 0
@@ -411,7 +410,7 @@ class StepStartRowsTest(CustomTestCase):
                     self.assertEqual(ops.names()[0], "select_step_rows_packed")
                     self.assertNotIn("build_draft_block_inputs", ops.names())
                     self.assertNotIn("draft_ring_rows", ops.names())
-            msg = (trial, pbs, bs, cap, width, guards, swa)
+            msg = (trial, pbs, bs, cap, width, outside, swa)
             _assert_same(self, got[True], got[False], msg)
             self.assertEqual(len(got[True][2]), 1, msg)
 
@@ -430,43 +429,39 @@ class StepStartRowsTest(CustomTestCase):
                     live = slots != 0
                     bonus = torch.randint(0, 10**5, (pbs,), generator=gen)
                     packed = torch.cat([cand, committed[:, None]], dim=1)
-                    for guards in (False, True):
-                        with GUARDS.override(guards):
-                            rows = spec_ops.select_verify_rows_packed(packed, seq, cap)
-                            block = spec_ops.build_draft_block_inputs(
-                                bonus, rows, seq, live, MASK_ID, width
-                            )
-                            ring = spec_ops.draft_ring_rows(rows, slots, *consts)
-                            out = spec_ops.select_step_rows_packed(
-                                packed,
-                                seq,
-                                cap,
-                                bonus,
-                                live,
-                                MASK_ID,
-                                width,
-                                slots,
-                                consts,
-                            )
-                            plain = spec_ops.select_step_rows_packed(
-                                packed, seq, cap, bonus, live, MASK_ID, width
-                            )
-                        msg = (pbs, cap, width, guards)
-                        _assert_same(self, out.rows, rows, msg)
-                        _assert_same(self, out.draft_inputs, block, msg)
-                        _assert_same(self, out.ring_rows, ring, msg)
-                        self.assertIsNone(plain.ring_rows)
-                        _assert_same(self, plain.rows, rows, msg)
-                        _assert_same(self, plain.draft_inputs, block, msg)
-                        # Target and ring locations stay distinct leaves; no leaf
-                        # repeats another group's buffer, even eagerly.
-                        groups = (out.rows, out.draft_inputs, out.ring_rows)
-                        ptrs = [
-                            {t.untyped_storage().data_ptr() for t in g} for g in groups
-                        ]
-                        for i in range(3):
-                            for j in range(i + 1, 3):
-                                self.assertFalse(ptrs[i] & ptrs[j], (msg, i, j))
+                    rows = spec_ops.select_verify_rows_packed(packed, seq, cap)
+                    block = spec_ops.build_draft_block_inputs(
+                        bonus, rows, seq, live, MASK_ID, width
+                    )
+                    ring = spec_ops.draft_ring_rows(rows, slots, *consts)
+                    out = spec_ops.select_step_rows_packed(
+                        packed,
+                        seq,
+                        cap,
+                        bonus,
+                        live,
+                        MASK_ID,
+                        width,
+                        slots,
+                        consts,
+                    )
+                    plain = spec_ops.select_step_rows_packed(
+                        packed, seq, cap, bonus, live, MASK_ID, width
+                    )
+                    msg = (pbs, cap, width)
+                    _assert_same(self, out.rows, rows, msg)
+                    _assert_same(self, out.draft_inputs, block, msg)
+                    _assert_same(self, out.ring_rows, ring, msg)
+                    self.assertIsNone(plain.ring_rows)
+                    _assert_same(self, plain.rows, rows, msg)
+                    _assert_same(self, plain.draft_inputs, block, msg)
+                    # Target and ring locations stay distinct leaves; no leaf
+                    # repeats another group's buffer, even eagerly.
+                    groups = (out.rows, out.draft_inputs, out.ring_rows)
+                    ptrs = [{t.untyped_storage().data_ptr() for t in g} for g in groups]
+                    for i in range(3):
+                        for j in range(i + 1, 3):
+                            self.assertFalse(ptrs[i] & ptrs[j], (msg, i, j))
 
     def test_idle_bitwise_and_census(self):
         """The idle step builder: same rows, draft inputs and write rows as flag
@@ -513,7 +508,7 @@ class StepStartRowsTest(CustomTestCase):
         """Busy step with device ring rows: 3 step-start launches -> 1."""
         rng = random.Random(3)
         for pbs in BUCKETS:
-            batch, lens, bonus = _plan(rng, bs=pbs, pbs=pbs, cap=4, guards=False)
+            batch, lens, bonus = _plan(rng, bs=pbs, pbs=pbs, cap=4, outside=False)
             names = {}
             for on in (False, True):
                 with _flags(on):
@@ -575,7 +570,7 @@ class StepStartRowsTest(CustomTestCase):
                             worker.num_verify_rows = width
                             for bs in sorted({1, pbs}):
                                 batch, lens, bonus = _plan(
-                                    rng, bs=bs, pbs=pbs, cap=6, guards=False
+                                    rng, bs=bs, pbs=pbs, cap=6, outside=False
                                 )
                                 ops = _Ops()
                                 with _serving(worker, ops):
@@ -675,7 +670,7 @@ class StepStartRowsTest(CustomTestCase):
         """draft() and commit() take the step-start outputs only for the rows
         they were built with; other rows run the separate ops."""
         rng = random.Random(6)
-        batch, lens, bonus = _plan(rng, bs=2, pbs=2, cap=4, guards=False)
+        batch, lens, bonus = _plan(rng, bs=2, pbs=2, cap=4, outside=False)
         with _flags(True):
             worker = _worker(cap=4, width=4, swa="ring")
             vi = TpuSpecVerifyInput.from_batch(batch, 4, 2, pack_window=True)

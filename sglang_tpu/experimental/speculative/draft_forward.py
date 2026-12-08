@@ -61,6 +61,7 @@ def forward_draft_rows(
     capture_hidden_mode: CaptureHiddenMode,
     publish_dsa_topk: bool = False,
     host_rows: HostVerifyRows | None = None,
+    step_start_carry: tuple | None = None,
 ) -> LogitsProcessorOutput:
     """Draft forward of width rows per request, offset rows past seq_lens, at the batch bucket.
 
@@ -113,6 +114,10 @@ def forward_draft_rows(
         reuse_dsa_topk_indices=publish_dsa_topk,
     )
     record_host_rows(forward_batch, host_rows)
+    if step_start_carry is not None:
+        # SGLANG_TPU_DSV41_STEP_START_IN_DRAFT: the attention backend's draft
+        # metadata takes it (deferred rows); the draft program expands it.
+        forward_batch.tpu_step_start = step_start_carry
     set_bucket_dp_metadata(
         forward_batch,
         runner=draft_runner,
