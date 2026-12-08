@@ -852,20 +852,6 @@ class Envs:
     # On a PD decode server, a preallocation pass that has reserved nothing
     # releases them until its next request fits.
     SGLANG_OPT_SWA_CAP_MEDIA_ANCHORS = EnvInt(0)
-    # Memoize the per-request token comparisons of the scheduler's priority-time
-    # radix match (mem_cache/match_memo.py). Exact: the match still runs in full.
-    SGLANG_OPT_RADIX_MATCH_MEMO = EnvBool(False)
-    # With the memo on, recompute every memo hit and assert it agrees.
-    SGLANG_OPT_RADIX_MATCH_MEMO_VERIFY = EnvBool(False)
-    # Reuse a request's last radix match while every tree entry its walk read is
-    # unchanged (priority-time match, then admission, then later rounds): the walk
-    # is skipped and its side effects replayed. Exact; unified tree core only.
-    SGLANG_OPT_TREE_MATCH_REUSE = EnvBool(False)
-    # With match reuse on, validate each held step by node identity (the child still
-    # has that parent and is still registered) instead of re-hashing its page key in
-    # the parent's children dict. Exact: a child entry changes only by a split (which
-    # re-parents the old child) or a leaf removal (which unregisters it).
-    SGLANG_OPT_TREE_MATCH_REUSE_IDENTITY_CHECK = EnvBool(False)
     # CAP for requests without media (they have no media anchor, and their reuse
     # is an exact repeat of the whole prompt, which needs the prompt-end window):
     # "release" (the CAP behaviour above), "skip" (keep the prompt-end window
@@ -1835,10 +1821,6 @@ class Envs:
     # (non-overlap schedule, no DP attention).
     SGLANG_ENABLE_PP_SPEC = EnvBool(False)
     SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION = EnvBool(False)
-    # Mixed prefill + verify DP steps (Stage A, unfused): the step's verify round
-    # counts as one of the prefill_decode_interval decode steps after it, so the
-    # decode cadence per prefill matches a server without mixed steps.
-    SGLANG_MIXED_VERIFY_PDI_CREDIT = EnvBool(False)
     # Capture the per-replay attention-metadata prep (init_forward_metadata_out_graph)
     # into a small CUDA graph, collapsing its host dispatch cost to one launch.
     # Experimental; auto-falls back to eager if the backend's prep is not capturable.

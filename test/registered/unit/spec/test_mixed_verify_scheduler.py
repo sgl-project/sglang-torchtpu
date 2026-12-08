@@ -38,7 +38,7 @@ class FakeBatch:
         return self._bs
 
 
-def _sched(retract_to=None, fused=True, row_cap=None, updated=None, skip=False):
+def _sched(retract_to=None, updated=None, skip=False):
     def update_running_batch(batch):
         if updated is not None:
             updated.append(batch)
@@ -56,8 +56,6 @@ def _sched(retract_to=None, fused=True, row_cap=None, updated=None, skip=False):
 
     return SimpleNamespace(
         update_running_batch=update_running_batch,
-        mixed_verify_fused=fused,
-        _mixed_verify_row_cap=row_cap,
         num_verify_rows=ROWS,
         dp_attn_adapter=SimpleNamespace(
             maybe_prepare_mlp_sync_batch=sync,
@@ -136,26 +134,6 @@ def test_gather_bounds_verify_by_running_count_then_retracts():
     assert ret is running and ret.batch_size() == 2
 
 
-def test_fused_step_without_slack_runs_the_prompt_alone():
-    new = FakeBatch(ForwardMode.EXTEND, bs=1, extend_tokens=1024)
-    running = FakeBatch(ForwardMode.DECODE, bs=4)
-    updated = []
-    # 1024 + 4 x 6 rows exceed the 1024 bucket: no mixing, decode waits.
-    ret, run = _step(
-        ([1024, 0], [4, 2]), new, running, row_cap=lambda p: 1024, updated=updated
-    )
-    assert ret is new and ret.mixed_verify is None and run is running
-    assert updated == []  # the running batch is not prepared for decode
-
-
-def test_fused_step_mixes_into_slack():
-    new = FakeBatch(ForwardMode.EXTEND, bs=1, extend_tokens=768)
-    running = FakeBatch(ForwardMode.DECODE, bs=4)
-    ret, _ = _step(([768, 0], [4, 2]), new, running, row_cap=lambda p: 1024)
-    assert ret is new and ret.mixed_verify is not None
-    assert ret.mixed_verify_batch is running and ret.mixed_verify.n_verify == 4
-
-
 def test_prefill_only_running_batch_does_not_verify():
     new = FakeBatch(ForwardMode.EXTEND, bs=1, extend_tokens=256)
     running = FakeBatch(ForwardMode.EXTEND, bs=3, prefill_only=True)
@@ -167,54 +145,40 @@ def test_prefill_only_running_batch_does_not_verify():
 
 
 @pytest.mark.parametrize(
-    "mixed_chunk,stage_b,fused,expect",
+    "mixed_chunk,mixed_verify,expect",
     [
-        (False, False, False, 0),
-        (True, False, False, 4),
-        # Fused verify rows use only the prompt step's slack.
-        (True, True, True, 0),
+        (False, False, 0),
+        (True, False, 4),
         # Verify forward then extend forward: the prompt keeps the whole chunk.
-        (True, True, False, 0),
+        (True, True, 0),
     ],
 )
-def test_mixed_decode_tokens_budget(mixed_chunk, stage_b, fused, expect):
+def test_mixed_decode_tokens_budget(mixed_chunk, mixed_verify, expect):
     self = SimpleNamespace(
         is_mixed_chunk=mixed_chunk,
         num_verify_rows=ROWS,
-        enable_mixed_verify=stage_b,
-        mixed_verify_fused=fused,
+        enable_mixed_verify=mixed_verify,
     )
     assert Scheduler._mixed_decode_tokens(self, 4) == expect
 
 
-def _plan(n_verify, prompt=0, fused=True):
-    return mv.MixedVerifyPlan(
-        prompt, n_verify, ROWS, (prompt,), (n_verify,), fused=fused
-    )
+def _plan(n_verify, prompt=0):
+    return mv.MixedVerifyPlan(prompt, n_verify, ROWS, (prompt,), (n_verify,))
 
 
 def test_mlp_sync_tokens():
+    # The count sizes the extend half: prompt tokens only, 0 on a verify-only rank.
     ext = FakeBatch(ForwardMode.EXTEND, bs=2, extend_tokens=1000)
     assert _mixed_verify_num_tokens(ext, 1000) == 1000
     ext.mixed_verify = _plan(4, 1000)
-    assert _mixed_verify_num_tokens(ext, 1000 + 128) == 1000 + 128 + 24
+    assert _mixed_verify_num_tokens(ext, 1000 + 128) == 1000 + 128
     dec = FakeBatch(ForwardMode.DECODE, bs=3)
     dec.mixed_verify = _plan(3)
-    assert _mixed_verify_num_tokens(dec, 3) == 18
+    assert _mixed_verify_num_tokens(dec, 3) == 0
     idle = FakeBatch(ForwardMode.IDLE)
     idle.mixed_verify = _plan(0)
     assert _mixed_verify_num_tokens(idle, 0) == 0
     assert _mixed_verify_num_tokens(None, 0) == 0
-
-
-def test_mlp_sync_tokens_unfused():
-    # The count sizes the extend half: prompt tokens only, 0 on a verify-only rank.
-    ext = FakeBatch(ForwardMode.EXTEND, bs=2, extend_tokens=1000)
-    ext.mixed_verify = _plan(4, 1000, fused=False)
-    assert _mixed_verify_num_tokens(ext, 1000 + 128) == 1000 + 128
-    dec = FakeBatch(ForwardMode.DECODE, bs=3)
-    dec.mixed_verify = _plan(3, fused=False)
-    assert _mixed_verify_num_tokens(dec, 3) == 0
 
 
 def test_relay_and_copy_of_the_verify_part():
@@ -238,7 +202,7 @@ def test_relay_and_copy_of_the_verify_part():
         Scheduler._relay_and_copy_mixed_verify(self, verify, None)
 
 
-def test_fused_mixed_steps_do_not_arm_the_prefill_decode_interval():
+def test_mixed_steps_arm_the_prefill_decode_interval():
     def sched():
         return SimpleNamespace(
             prefill_decode_interval=4,
@@ -251,14 +215,10 @@ def test_fused_mixed_steps_do_not_arm_the_prefill_decode_interval():
     s = sched()
     Scheduler._arm_prefill_decode_interval(s, ext)
     assert s._prefill_decode_interval_remaining == 4  # a plain extend arms it
-    ext.mixed_verify = _plan(2, 512, fused=True)
+    ext.mixed_verify = _plan(2, 512)
     s = sched()
     Scheduler._arm_prefill_decode_interval(s, ext)
-    assert s._prefill_decode_interval_remaining == 0  # a fused mixed step does not
-    ext.mixed_verify = _plan(2, 512, fused=False)
-    s = sched()
-    Scheduler._arm_prefill_decode_interval(s, ext)
-    assert s._prefill_decode_interval_remaining == 4  # Stage A halves still arm it
+    assert s._prefill_decode_interval_remaining == 4  # a mixed step's halves arm it
 
 
 def test_update_running_batch_none_skips_this_steps_verify():
@@ -274,12 +234,12 @@ def test_update_running_batch_none_skips_this_steps_verify():
     # MIXED step, a rank with a prompt.
     new = FakeBatch(ForwardMode.EXTEND, bs=1, extend_tokens=512)
     running = FakeBatch(ForwardMode.DECODE, bs=4)
-    ret, run = _step(([512, 0], [4, 2]), new, running, skip=True, fused=False)
+    ret, run = _step(([512, 0], [4, 2]), new, running, skip=True)
     assert run is running and ret is new and ret.mixed_verify_batch is None
     assert ret.mixed_verify.n_verify == 0 and running.mixed_verify is None
     # MIXED step, a verify-only rank.
     running = FakeBatch(ForwardMode.DECODE, bs=2)
-    ret, run = _step(([1024, 0], [0, 2]), None, running, skip=True, fused=False)
+    ret, run = _step(([1024, 0], [0, 2]), None, running, skip=True)
     assert run is running and ret.forward_mode.is_idle()
     assert ret.mixed_verify is not None and ret.mixed_verify.n_verify == 0
 

@@ -430,6 +430,17 @@ class Req(ReqDllmMixin):
 
     # The scheduler list holding the request; `ReqList` keeps it.
     owner_list: Optional[ReqList] = None
+    # A mid-prefill request returned to the waiting queue
+    # (Scheduler.requeue_partial_prefill) keeps its computed prefix locked in
+    # the tree until it is admitted again or ends: the lock, its computed
+    # prefix_len when locked (which can include a sub-page tail the tree does
+    # not key), and by how much the re-admission match fell short of that.
+    retained_prefix_lock: Optional[Any] = None
+    retained_prefix_depth: int = 0
+    retained_prefix_shortfall: int = 0
+    # The prompt it computed before it was requeued: the first re-admission
+    # does not log it as a prefix-cache hit.
+    requeued_computed_len: int = 0
 
     def __init__(
         self,
@@ -2556,12 +2567,12 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # Only calculate cached_tokens once. Once retracted, the 'retracted_stain'
             # flag will always True
             if not req.retracted_stain:
-                new_cached = pre_len - req.already_computed
-                if req.is_dllm():
-                    # Denoising revisits the current block while only earlier
-                    # blocks are a reusable prefix. Recomputing that block must
-                    # not subtract its size from cross-request cache hits.
-                    new_cached = max(0, new_cached)
+                # Recomputing tokens below req.already_computed records no
+                # negative cache hit: dLLM denoising revisits the current block
+                # while only earlier blocks are cached, and a request requeued
+                # mid-prefill (Scheduler.requeue_partial_prefill) can rematch
+                # fewer tokens than it computed.
+                new_cached = max(0, pre_len - req.already_computed)
                 req.cached_tokens += new_cached
 
                 # Calculate detailed breakdown of cached tokens by source (for HiCache)
@@ -2583,7 +2594,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                     )
                     req._cache_breakdown_computed = True
 
-                req.already_computed = seq_len
+                req.already_computed = max(req.already_computed, seq_len)
             req.is_retracted = False
 
             if get_exec().mamba.enable_mamba_extra_buffer:

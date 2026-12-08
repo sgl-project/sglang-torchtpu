@@ -692,8 +692,8 @@ def scheduler_replay(test, backend_b, seed, rounds=60, page=4, sessions=10, admi
             queue_b.append(b.make_req(rid, list(ctx[s]), t))
         # calc_priority returns the admission order (it sorts a copy); the
         # memo is on, as on the regular prefill path.
-        order_a = a.policy.calc_priority(queue_a, allow_match_memo=True)
-        order_b = b.policy.calc_priority(queue_b, allow_match_memo=True)
+        order_a = a.policy.calc_priority(queue_a)
+        order_b = b.policy.calc_priority(queue_b)
         ids_a, ids_b = [r.rid for r in order_a], [r.rid for r in order_b]
         test.assertEqual(ids_a, ids_b, f"seed {seed} round {rnd}: served order")
         reordered += ids_a != [r.rid for r in queue_a]
@@ -742,12 +742,9 @@ def scheduler_replay(test, backend_b, seed, rounds=60, page=4, sessions=10, admi
 @unittest.skipIf(_SKIP, _SKIP or "")
 class TestRustTpuSchedulerReplay(CustomTestCase):
     def test_served_order_matches_with_dsv41_match_options(self):
-        # The DSV4.1 c256 recipe's match options; the Rust core ignores the
-        # Python-only ones (memo, held-match reuse), so results must agree.
+        # The DSV4.1 c256 recipe's match options.
         with (
             envs.SGLANG_OPT_PREFIX_MATCH_NO_COPY.override(True),
-            envs.SGLANG_OPT_RADIX_MATCH_MEMO.override(True),
-            envs.SGLANG_OPT_TREE_MATCH_REUSE.override(True),
         ):
             for seed in range(2):
                 trace = scheduler_replay(self, RUST_TPU_BACKEND, seed)

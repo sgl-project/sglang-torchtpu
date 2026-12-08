@@ -60,37 +60,18 @@ def _make_running_batch(batch_size: int, *, prefill_only: bool = False):
 
 
 class TestMixedVerifyArming(unittest.TestCase):
-    """Mixed prefill + verify steps: a fused step arms nothing; a Stage A step arms
-    the full interval, or one decode step less under SGLANG_MIXED_VERIFY_PDI_CREDIT
-    (its verify round counts as one)."""
+    """A mixed prefill + verify step (a verify forward, then an extend) arms the
+    full interval."""
 
-    def _arm_mixed(self, scheduler, *, fused: bool):
+    def test_arming(self):
+        scheduler = _make_scheduler(interval=4, min_bs=0)
         scheduler._arm_prefill_decode_interval(
             SimpleNamespace(
                 forward_mode=SimpleNamespace(is_extend=lambda: True),
                 is_extend_in_batch=True,
-                mixed_verify=SimpleNamespace(fused=fused),
+                mixed_verify=SimpleNamespace(),
             )
         )
-
-    def test_arming(self):
-        from sglang.srt.environ import envs
-
-        for credit, fused, want in (
-            (False, False, 4),
-            (True, False, 3),
-            (False, True, 0),
-            (True, True, 0),
-        ):
-            with self.subTest(credit=credit, fused=fused):
-                scheduler = _make_scheduler(interval=4, min_bs=0)
-                with envs.SGLANG_MIXED_VERIFY_PDI_CREDIT.override(credit):
-                    self._arm_mixed(scheduler, fused=fused)
-                self.assertEqual(scheduler._prefill_decode_interval_remaining, want)
-        # A plain extend arms the full interval either way.
-        scheduler = _make_scheduler(interval=4, min_bs=0)
-        with envs.SGLANG_MIXED_VERIFY_PDI_CREDIT.override(True):
-            _arm(scheduler)
         self.assertEqual(scheduler._prefill_decode_interval_remaining, 4)
 
 

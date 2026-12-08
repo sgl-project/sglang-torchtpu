@@ -621,20 +621,16 @@ def extend_mlp_rows(batch, model_runner) -> int:
 
 
 def _mixed_verify_num_tokens(local_batch, num_tokens: int) -> int:
-    """MLP-sync token count of a mixed prefill + verify step's batch: the forward
-    also holds the verify rows of this rank's decoding requests (a decode batch
-    holds only those). Other batches keep num_tokens."""
-    plan = getattr(local_batch, "mixed_verify", None)
-    if plan is None or local_batch.forward_mode.is_idle():
-        return num_tokens
-    if not plan.fused:
-        # Run as a verify forward then an extend forward: this count sizes the
-        # extend, which a rank without prompt joins idle.
-        return 0 if local_batch.forward_mode.is_decode() else num_tokens
-    verify_rows = plan.n_verify * plan.num_verify_rows
-    if local_batch.forward_mode.is_decode():
-        return verify_rows
-    return num_tokens + verify_rows
+    """MLP-sync token count of a mixed prefill + verify step's batch. The step
+    runs as a verify forward then an extend forward: this count sizes the
+    extend, which a rank without prompt (a decode batch) joins idle. Other
+    batches keep num_tokens."""
+    if (
+        getattr(local_batch, "mixed_verify", None) is not None
+        and local_batch.forward_mode.is_decode()
+    ):
+        return 0
+    return num_tokens
 
 
 def prepare_mlp_sync_batch_raw(

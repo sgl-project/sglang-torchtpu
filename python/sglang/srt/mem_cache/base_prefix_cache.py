@@ -87,14 +87,6 @@ class MatchPrefixParams:
     # prefill. Python UnifiedTreeCore only.
     ignore_swa_kv_miss: bool = False
 
-    # Per-request memo of the walk's pure token comparisons (match_memo.py);
-    # only for keys built from req.origin_input_ids + req.output_ids. Python
-    # UnifiedTreeCore only; other trees ignore it. Kept out of repr/compare:
-    # it is rank-local and the rank-consensus checker compares params by repr.
-    match_memo: Optional[Any] = dataclasses.field(
-        default=None, repr=False, compare=False
-    )
-
 
 @dataclasses.dataclass
 class InsertParams:
@@ -548,10 +540,6 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
     @abstractmethod
     def match_prefix(self, params: MatchPrefixParams) -> MatchResult:
         pass
-
-    def supports_match_memo(self) -> bool:
-        """Whether match_prefix honours MatchPrefixParams.match_memo."""
-        return False
 
     def supports_fast_match_prefix(self) -> bool:
         return False

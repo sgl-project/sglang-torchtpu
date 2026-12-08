@@ -31,6 +31,7 @@ from typing import (
     Any,
     Deque,
     Dict,
+    Iterable,
     List,
     Optional,
     Sequence,
@@ -362,6 +363,8 @@ from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard
 from sglang.srt.mem_cache.capacity import shares_memory
 from sglang.srt.mem_cache.common import (
     checkpoint_kv_cache,
+    release_retained_prefix_lock,
+    retain_prefix_lock,
     storage_prefetch_end,
 )
 from sglang.srt.mem_cache.events import KvEventLoraNames
@@ -425,7 +428,6 @@ from sglang.srt.speculative.mixed_verify import (
     check_mixed_verify_limits,
     gather_mixed_counts,
     global_step_kind,
-    mixed_step_fits,
     mixed_verify_enabled,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -558,7 +560,6 @@ class Scheduler(
     # Mixed prefill + verify DP steps (sglang.srt.speculative.mixed_verify);
     # set in init_chunked_prefill.
     enable_mixed_verify: bool = False
-    mixed_verify_fused: bool = False
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
     _last_empty_schedule_decision: Optional[Tuple[int, ...]] = None
@@ -1546,16 +1547,6 @@ class Scheduler(
         # Rows per verify request in a mixed prefill + verify DP step.
         self.num_verify_rows = get_spec().speculative_num_draft_tokens or 1
         self.enable_mixed_verify = mixed_verify_enabled()
-        self.mixed_verify_fused = (
-            self.enable_mixed_verify and current_platform.spec_mixed_verify_fused()
-        )
-        self._mixed_verify_row_cap = (
-            current_platform.spec_mixed_verify_row_cap(
-                self.server_args, self.model_config.context_len
-            )
-            if self.mixed_verify_fused
-            else None
-        )
         if self.enable_mixed_verify:
             check_mixed_verify_limits(
                 chunk_budget=self.chunked_prefill_size, overlap=self.enable_overlap
@@ -1625,12 +1616,6 @@ class Scheduler(
     def _arm_prefill_decode_interval(self, batch: Optional[ScheduleBatch]) -> None:
         if self.prefill_decode_interval == 0 or batch is None:
             return
-        plan = getattr(batch, "mixed_verify", None)
-        if plan is not None and plan.fused:
-            # A fused mixed prefill + verify step advances decode itself: forcing
-            # decode-only steps after it would only delay prompts. Every DP rank
-            # of a MIXED step holds the plan, so they agree.
-            return
 
         # DP attention synchronizes this flag across ranks. This keeps every
         # rank on the same prefill/decode cadence even when only one rank has
@@ -1641,11 +1626,7 @@ class Scheduler(
             else batch.forward_mode.is_extend()
         )
         if is_extend:
-            interval = self.prefill_decode_interval
-            if plan is not None and envs.SGLANG_MIXED_VERIFY_PDI_CREDIT.get():
-                # The mixed step already ran a verify round (Stage A).
-                interval -= 1
-            self._prefill_decode_interval_remaining = interval
+            self._prefill_decode_interval_remaining = self.prefill_decode_interval
 
     def init_metrics_reporter(self) -> None:
         # Override point for deployments that need a specialized reporter.
@@ -4877,19 +4858,6 @@ class Scheduler(
         )
         global_prompt, global_verify = gather_mixed_counts(prompt_rows, n_verify_bound)
         kind = global_step_kind(global_prompt, global_verify)
-        if (
-            kind is StepKind.MIXED
-            and self.mixed_verify_fused
-            and not mixed_step_fits(
-                global_prompt,
-                global_verify,
-                self.num_verify_rows,
-                self._mixed_verify_row_cap,
-            )
-        ):
-            # No slack for the verify rows in the prompt step's shape: the prompt
-            # step runs alone and decode waits, as without mixing.
-            kind = StepKind.EXTEND
 
         verify_batch = None
         if kind is not StepKind.EXTEND and can_verify:
@@ -4915,7 +4883,6 @@ class Scheduler(
                 num_verify_rows=self.num_verify_rows,
                 global_prompt_rows=tuple(global_prompt),
                 global_verify_bs=tuple(global_verify),
-                fused=self.mixed_verify_fused,
             )
             if new_batch is not None:
                 ret = new_batch
@@ -4973,14 +4940,11 @@ class Scheduler(
 
     def _mixed_decode_tokens(self, running_bs: int) -> int:
         """Chunk-budget tokens the running requests take in a mixed step: one
-        per request for a mixed chunk, their verify rows in a mixed prefill +
-        verify DP step (mixed_verify.prompt_token_budget; startup
-        check_mixed_verify_limits keeps the prompt share positive)."""
+        per request for a mixed chunk, none in a mixed prefill + verify DP step."""
         if not self.is_mixed_chunk:
             return 0
         if self.enable_mixed_verify:
-            # Verify rows take a separate forward, or only the prompt step's
-            # slack (mixed_step_fits): the prompt keeps the whole chunk.
+            # Verify rows take a separate forward: the prompt keeps the whole chunk.
             return 0
         return running_bs
 
@@ -5011,6 +4975,50 @@ class Scheduler(
             res = min(res, row_budget // beam_width)
 
         return res
+
+    def _prefill_admission_candidates(
+        self, adder: PrefillAdder, bounded_active: bool
+    ) -> Iterable[Req]:
+        """The waiting requests a prefill pass tries, in order, with ``adder``.
+
+        Override point for platform / plugin admission policies: an override
+        may also configure ``adder`` for the pass (`skip_on_misfit_rids`,
+        `chunked_req_limit`)."""
+        if bounded_active:
+            return self.policy.admission_candidates(self.waiting_queue)
+        return self.waiting_queue
+
+    def requeue_partial_prefill(self, req: Req) -> None:
+        """Return the chunked request to the waiting queue mid-prefill.
+
+        Its computed prefix stays in the tree under a lock it holds while it
+        waits (`retain_prefix_lock`), its row goes back, and its next admission
+        matches the prefix and resumes. Preconditions: ``req`` is
+        ``self.chunked_req`` and no launched step still carries it
+        (``inflight_steps == 0``). It keeps its queue-entry time and arrival
+        counter: it is the same request, not a new arrival. The lock is
+        released when it is admitted again
+        (`PrefillAdder._commit_prefill_admission`) or when it ends."""
+        assert req is self.chunked_req, f"{req.rid} is not the chunked request"
+        assert req.inflight_steps == 0, f"{req.rid} has a step in flight"
+        retain_prefix_lock(req, self.tree_cache)
+        resumable = self.request_retirer.retract(req, offload_kv=False)
+        assert resumable, f"{req.rid} cannot resume by re-prefill"
+        # Not an out-of-memory retraction: it keeps its retraction count, stain
+        # and cached-token watermark, so the tokens it computes after resuming
+        # are first-attempt work; only the prefix it computed itself is no
+        # cache hit on re-admission (requeued_computed_len). Load reports see
+        # the prefix it keeps until it is matched again.
+        computed = req.prefix_len
+        kept = (req.retraction_count, req.retracted_stain, req.already_computed)
+        req.reset_for_retract()
+        req.retraction_count, req.retracted_stain, req.already_computed = kept
+        req.requeued_computed_len = computed
+        req.num_matched_prefix_tokens = req.retained_prefix_depth
+        req.storage_prefetch_retry_attempts = 0
+        req.storage_prefetch_last_match_len = None
+        req.staged_prefetch_plan = None
+        move([req], self.waiting_queue)
 
     def _dynamic_first_chunk_cap(self, req: Req) -> Optional[int]:
         # Predicted first-chunk size for a request behind a cached prefix, or None.
@@ -5120,10 +5128,6 @@ class Scheduler(
             # request clears the flag elsewhere, so admission would stay shut.
             running_batch.batch_is_full = False
 
-        if len(self.waiting_queue) == 0:
-            # No priority pass runs on an empty queue: release the memos of
-            # requests that left it (SGLANG_OPT_RADIX_MATCH_MEMO).
-            self.policy.drop_match_memos()
         if (
             running_batch.batch_is_full or len(self.waiting_queue) == 0
         ) and self.chunked_req is None:
@@ -5177,7 +5181,6 @@ class Scheduler(
                     if self.disagg_prefill_bootstrap_queue is not None
                     else []
                 ),
-                allow_match_memo=True,
             )
         )
 
@@ -5261,7 +5264,9 @@ class Scheduler(
         # add_chunked_req parks a next chunk that does not fit: it returns the
         # request without adding it to the batch.
         memory_blocked = (
-            self.chunked_req is not None and self.chunked_req not in adder.can_run_list
+            self.chunked_req is not None
+            and self.chunked_req not in adder.can_run_list
+            and not adder.chunked_req_policy_parked
         )
 
         if self.enable_lora:
@@ -5294,19 +5299,18 @@ class Scheduler(
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
         # A parked chunk found no budget in this pass: admit no one ahead of it,
-        # so no batch carries a chunked request it does not run.
+        # so no batch carries a chunked request it does not run. One a caller's
+        # policy parked (`PrefillAdder.park_chunked_req`) lets the others in.
         chunk_parked = (
-            self.chunked_req is not None and self.chunked_req not in adder.can_run_list
+            self.chunked_req is not None
+            and self.chunked_req not in adder.can_run_list
+            and not adder.chunked_req_policy_parked
         )
         # Requests no memory will ever come back for; aborted after the loop.
         unschedulable: List[Req] = []
         # Get requests from the waiting queue to a new prefill batch
         bounded_active = self.policy._bounded_active
-        candidates = (
-            self.policy.admission_candidates(self.waiting_queue)
-            if bounded_active
-            else self.waiting_queue
-        )
+        candidates = self._prefill_admission_candidates(adder, bounded_active)
         for req in candidates:
             if bounded_active and not self.policy.allows_admission(req):
                 break
@@ -5430,6 +5434,12 @@ class Scheduler(
                     # keep the request queued forever.
                     unschedulable.append(req)
                     continue
+                if (
+                    res == AddReqResult.OTHER
+                    and not added
+                    and req.rid in adder.skip_on_misfit_rids
+                ):
+                    continue
                 break
 
         for req in unschedulable:
@@ -5479,10 +5489,6 @@ class Scheduler(
         # Every other request of the batch comes from the waiting queue.
         admitted = [req for req in can_run_list if req is not resumed_req]
         self.invariant_checker.check_admitted(admitted)
-        for req in admitted:
-            # The priority-time match memo only serves waiting requests; drop
-            # its references to tree keys.
-            self.policy.invalidate_match_cache(req)
         new_chunked_req = adder.new_chunked_req
         if new_chunked_req is not None:
             # Update chunked prefill
@@ -5512,7 +5518,8 @@ class Scheduler(
             self.model_config,
             self.enable_overlap,
             self.spec_algorithm,
-            chunked_req=self.chunked_req,
+            # Pass the chunked request only when it runs a chunk in this batch.
+            chunked_req=(self.chunked_req if self.chunked_req in can_run_set else None),
         )
 
         # A parked chunked request runs no chunk in this batch.
@@ -6938,6 +6945,11 @@ class Scheduler(
                         "window waited for the previous one.",
                     },
                 )
+            # A paused flush keeps the waiting queue: a request requeued
+            # mid-prefill drops its prefix lock before the tree it points into
+            # goes, and re-prefills from scratch.
+            for req in self.waiting_queue:
+                release_retained_prefix_lock(req, self.tree_cache)
             self.tree_cache.reset()
             self.req_to_token_pool.clear()
             self.token_to_kv_pool_allocator.clear()

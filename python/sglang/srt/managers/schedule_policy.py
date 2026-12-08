@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import logging
 import math
-import weakref
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
@@ -70,10 +69,10 @@ from sglang.srt.mem_cache.capacity import capacity_decision, create_prefill_budg
 from sglang.srt.mem_cache.common import (
     _req_radix_key,
     match_kv_cache,
+    release_retained_prefix_lock,
     req_prefix_token_ids,
     touch_waiting_prefix,
 )
-from sglang.srt.mem_cache.match_memo import get_match_memo, invalidate_match_memo
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey, TreeNode
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor import encoder_swa_replay
@@ -252,16 +251,6 @@ class SchedulePolicy:
         self.priority_sign = 1 if schedule_low_priority_values_first else -1
         self.shortest_prefill_aging_factor = shortest_prefill_aging_factor
         self._shortest_prefill_calls = 0
-        # Requests holding a radix match memo (SGLANG_OPT_RADIX_MATCH_MEMO), by
-        # id, weakly (a finished request is not kept alive here): a request that
-        # leaves the waiting queue by any path (admission, abort, dLLM staging,
-        # policy fallback) drops its memo at the next priority pass or when the
-        # queue empties. Until then the retention is bounded by the last pass's
-        # queue (its path edges).
-        self._match_memo_reqs: weakref.WeakValueDictionary[int, Req] = (
-            weakref.WeakValueDictionary()
-        )
-        self._match_memo_use = False
         self._waiting_prefix_refresh_calls = 0
 
         # It is used to find the matching prefix for in-batch prefix caching.
@@ -273,19 +262,9 @@ class SchedulePolicy:
         running_batch: Optional[ScheduleBatch] = None,
         processed_tokens: int = 0,
         bootstrap_queue: Iterable[Req] = (),
-        allow_match_memo: bool = False,
     ) -> List[Req]:
-        """The waiting requests in the order the policy admits them.
-
-        ``allow_match_memo``: the caller drops a request's memo when it leaves
-        the queue (the regular prefill path); other callers never get one."""
+        """The waiting requests in the order the policy admits them."""
         waiting_queue = list(waiting)
-        # Memo lifetime follows the whole waiting queue (bounded LPM matches it
-        # in two cohorts).
-        self._match_memo_use = (
-            self._sync_match_memos(waiting_queue if allow_match_memo else [])
-            and allow_match_memo
-        )
         if self._bounded_active or (
             len(waiting_queue) > WAITING_QUEUE_PREFIX_MATCH_MAX
             and self._bounded_lpm_enabled
@@ -349,8 +328,6 @@ class SchedulePolicy:
             )
 
         policy = self._determine_active_policy(waiting_queue)
-        if self._match_memo_reqs and not isinstance(policy, CacheAwarePolicy):
-            self.drop_match_memos()
 
         # Cache-agnostic policies sort without matching; match anyway so the load
         # snapshot sees num_matched_prefix_tokens. Decode never prefills.
@@ -587,18 +564,12 @@ class SchedulePolicy:
     ) -> Set[int]:
         temporary_deprioritized: Set[int] = set()
         self.waiting_queue_radix_tree.reset()
-        use_memo = getattr(self, "_match_memo_use", False)
 
         for r in waiting_queue:
             prefix_ids = req_prefix_token_ids(r)
             extra_key = r.extra_key
             cache_salt = r.cache_salt
-            match_result = match_kv_cache(
-                r,
-                self.tree_cache,
-                prefix_ids,
-                match_memo=get_match_memo(r) if use_memo else None,
-            )
+            match_result = match_kv_cache(r, self.tree_cache, prefix_ids)
 
             # NOTE(sang): This logic is for in-batch prefix caching;
             # If there are more than 1 request that have small matching prefix from
@@ -639,39 +610,6 @@ class SchedulePolicy:
                         )
                     )
         return temporary_deprioritized
-
-    def _sync_match_memos(self, waiting_queue: List[Req]) -> bool:
-        """Drop the memos of requests no longer waiting and register this
-        pass's; False when the memo is off or the tree cannot use it."""
-        live = {id(r): r for r in waiting_queue}
-        for key, req in list(self._match_memo_reqs.items()):
-            if key not in live:
-                invalidate_match_memo(req)
-        supports = getattr(self.tree_cache, "supports_match_memo", None)
-        use = bool(
-            envs.SGLANG_OPT_RADIX_MATCH_MEMO.get()
-            and supports is not None
-            and supports()
-        )
-        # Held radix matches (SGLANG_OPT_TREE_MATCH_REUSE) leave with the queue too.
-        track = use or envs.SGLANG_OPT_TREE_MATCH_REUSE.get()
-        self._match_memo_reqs = weakref.WeakValueDictionary(live if track else {})
-        return use
-
-    def drop_match_memos(self) -> None:
-        """Drop every tracked request's memo (a pass that does not match, or
-        an empty queue)."""
-        if not self._match_memo_reqs:
-            return
-        for req in list(self._match_memo_reqs.values()):
-            invalidate_match_memo(req)
-        self._match_memo_reqs = weakref.WeakValueDictionary()
-
-    @staticmethod
-    def invalidate_match_cache(req: Req) -> None:
-        """Drop the request's match memo (SGLANG_OPT_RADIX_MATCH_MEMO). Always
-        safe: the memo only caches token comparisons, so matches stay exact."""
-        invalidate_match_memo(req)
 
     def poll_storage_prefetches(self, waiting_queue: Iterable[Req]) -> None:
         """Observe finished storage prefetches before ranking. Completion is
@@ -990,6 +928,8 @@ class PrefillAdder:
         self.new_token_ratio = new_token_ratio
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
+        # A caller's chunk cap for the chunked request; 0 parks it for this pass
+        # (`park_chunked_req`), None leaves the budget's own limit.
         self.chunked_req_limit: Optional[int] = None
         self.dllm_config = dllm_config
         # Mamba checkpoints only land on page-aligned chunk ends.
@@ -1024,6 +964,14 @@ class PrefillAdder:
         # The unfinished chunked request could not run this pass; only one is
         # tracked, and others would take its room, so none is admitted.
         self.chunked_req_waits = False
+        # A caller's policy held the unfinished chunked request out of this
+        # pass (a chunk limit of 0, `park_chunked_req`); unlike a request that
+        # waits for memory, waiting requests are still admitted around it.
+        self.chunked_req_policy_parked = False
+        self.policy_parked_req: Optional[Req] = None
+        # Waiting requests a caller's policy passes over, instead of ending the
+        # pass, when they fail to fit the pass's budget (AddReqResult.OTHER).
+        self.skip_on_misfit_rids: Set[str] = set()
         self.log_hit_tokens = 0
         self.reprocessed_log_hit_tokens = 0
         self.log_device_hit_tokens = 0
@@ -1273,6 +1221,7 @@ class PrefillAdder:
         admitted_chunk_limit: Optional[int] = None,
         cached_tokens: Optional[int] = None,
         reuses_kv: bool = False,
+        requeued_computed_len: int = 0,
     ):
         """Charge one admitted request against the prefill budgets.
 
@@ -1334,12 +1283,22 @@ class PrefillAdder:
             # Earlier chunks already accounted for this prefix; do not log
             # it again as prefix-cache hits. KV reservation above keeps it.
             prefix_len = 0
+        # A request requeued mid-prefill matches the prefix it computed itself:
+        # no cache hit (``requeued_computed_len``, Req.requeued_computed_len); the
+        # part of this extend it had computed before (a tail the tree could not
+        # key) is reprocessed input, the rest first-attempt work.
+        recomputed = min(
+            raw_extend_input_len, max(0, requeued_computed_len - prefix_len)
+        )
+        prefix_len = max(0, prefix_len - requeued_computed_len)
         self.log_hit_tokens += prefix_len
         self.log_input_tokens += raw_extend_input_len
         self.log_replay_tokens += replay_len
         if retracted_stain:
             self.reprocessed_log_hit_tokens += prefix_len
             self.reprocessed_log_input_tokens += raw_extend_input_len
+        else:
+            self.reprocessed_log_input_tokens += recomputed
 
     def _replay_len(self, req: Req, prefix_len: int) -> int:
         if (
@@ -1604,11 +1563,32 @@ class PrefillAdder:
     @capacity_decision
     def add_chunked_req(self, req: Req):
         """Add the unfinished chunked request's next chunk; returns it while it is
-        unfinished. Returned but not added, it waits and closes this pass."""
+        unfinished. Returned but not added, it waits and closes this pass. A
+        chunk limit of 0 (only a caller's policy sets it) parks it instead."""
+        if self.chunked_req_limit == 0:
+            return self.park_chunked_req(req)
         result = self._add_chunked_req(req)
         if result is req and not any(r is req for r in self.can_run_list):
             self.chunked_req_waits = True
         return result
+
+    def park_chunked_req(self, req: Req) -> Req:
+        """Hold the unfinished chunked request out of this pass by policy.
+
+        It runs no chunk and keeps its row; the memory budget reserves what it
+        needs to resume (``pend_parked_chunk``; each budget backend decides
+        how much), so the requests admitted around it cannot take that
+        memory."""
+        self.memory_budget.pend_parked_chunk(
+            len(req.full_untruncated_fill_ids) - req.prefix_len,
+            min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS),
+            chunk_limit=self.rem_chunk_tokens,
+            cached_tokens=req.prefix_len,
+            extra_tokens=self.per_req_token_overhead,
+        )
+        self.chunked_req_policy_parked = True
+        self.policy_parked_req = req
+        return req
 
     def _add_chunked_req(self, req: Req):
         if self.dllm_config is not None:
@@ -1828,6 +1808,9 @@ class PrefillAdder:
                     add_req_state(r)
             for r in self.can_run_list:
                 add_req_state(r)
+            # A policy-parked chunked request still decodes after it resumes.
+            if self.policy_parked_req is not None:
+                add_req_state(self.policy_parked_req)
             self.req_states.sort(key=lambda x: x[0])
         else:
             add_req_state(req, insert_sort=True)
@@ -2328,9 +2311,13 @@ class PrefillAdder:
         assert req.prefix_len == admission.prefix_len
         req.extend_end = admission.prefix_len + admission.extend_len
         req.lock = self.tree_cache.lock(req.last_node)
+        # A request requeued mid-prefill now holds its prefix through req.lock.
+        release_retained_prefix_lock(req, self.tree_cache)
         self.can_run_list.append(req)
         if admission.is_chunked:
             self.new_chunked_req = req
+        # Set on the instance only by Scheduler.requeue_partial_prefill.
+        requeued_computed_len = vars(req).get("requeued_computed_len", 0)
         self._update_prefill_budget(
             admission.prefix_len,
             admission.extend_len,
@@ -2355,8 +2342,13 @@ class PrefillAdder:
                 else 0
             ),
             admitted_chunk_limit=admission.chunk_limit,
+            requeued_computed_len=requeued_computed_len,
         )
-        self._account_prefill_cache_admission(req, admission.prefix_len)
+        self._account_prefill_cache_admission(
+            req, max(0, admission.prefix_len - requeued_computed_len)
+        )
+        if requeued_computed_len:
+            req.requeued_computed_len = 0
 
     def preempt_to_schedule(self, req: Req) -> bool:
         """

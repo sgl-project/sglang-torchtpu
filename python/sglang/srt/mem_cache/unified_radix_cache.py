@@ -743,13 +743,6 @@ class UnifiedRadixCache(BasePrefixCache):
         ).page_aligned(self.page_size)
         return self.linker.skip_offload_prefix(len(skip_key))
 
-    def supports_match_memo(self) -> bool:
-        from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
-            UnifiedTreeCore,
-        )
-
-        return isinstance(self.tree_core, UnifiedTreeCore)
-
     def supports_fast_match_prefix(self) -> bool:
         return self.tree_core.supports_fast_match_prefix()
 

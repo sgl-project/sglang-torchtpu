@@ -12,8 +12,8 @@ from sglang.srt.mem_cache.common import (
     backup_kv_cache,
     discard_kv_cache_backup,
     release_kv_cache,
+    release_retained_prefix_lock,
 )
-from sglang.srt.mem_cache.match_memo import invalidate_match_memo
 from sglang.srt.runtime_context import get_disagg
 
 logger = logging.getLogger(__name__)
@@ -97,9 +97,9 @@ class RequestRetirer:
         prefill abort whose sender has not drained yet)."""
         _leave_owner_list(req)
         record_exit(req, "release")
-        # Every ended request, admitted or not, drops its match memo and held radix
-        # matches (SGLANG_OPT_TREE_MATCH_REUSE), which pin tree nodes and tensors.
-        invalidate_match_memo(req)
+        # A request requeued mid-prefill that ends before re-admission still
+        # holds its retained prefix lock.
+        release_retained_prefix_lock(req, self.tree_cache)
         if isinstance(req.finished_reason, FINISH_ABORT):
             self._detach(req)
             # A checkpoint hands the KV to the cache, whose store settles the attempt.
