@@ -1519,11 +1519,14 @@ class TpuSRTPlatform(SRTPlatform):
 
     def supports_mamba_prefix_cache(self, model_config) -> bool:
         from sglang.srt.configs.hybrid_arch import hybrid_gdn_config, hybrid_kda_config
+        from sglang_tpu.models.inkling2_small.hooks import is_inkling2
 
         # GDN and KDA run the same kernel and pass it the same snapshot plan.
+        # So does the Inkling2 sconv backend (conv-only state).
         return (
             hybrid_gdn_config(model_config) is not None
             or hybrid_kda_config(model_config) is not None
+            or is_inkling2(model_config.hf_config)
         )
 
     def validate_mamba_prefix_cache(self, view, hf_config=None) -> None:

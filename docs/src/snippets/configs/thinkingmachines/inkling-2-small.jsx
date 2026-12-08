@@ -185,7 +185,7 @@ export const config = {
     },
 
     // ----- Card: "Hierarchical KV Cache" -----
-    // The TPU7x recipe runs without the prefix cache, so it has no KV offload.
+    // TPU7x has no KV offload for this model yet.
     hicache: {
       excludesHw: ["tpu7x"],
       backends: [
@@ -828,7 +828,6 @@ export const config = {
         "--chunked-prefill-size 8192",
         "--max-running-requests 64",
         "--mem-fraction-static 0.85",
-        "--disable-radix-cache",
         "--mamba-track-interval 512",
         "--max-mamba-cache-size 352",
         "--swa-full-tokens-ratio 0.05",
@@ -875,7 +874,6 @@ export const config = {
         "--chunked-prefill-size 8192",
         "--max-running-requests 64",
         "--mem-fraction-static 0.85",
-        "--disable-radix-cache",
         "--mamba-track-interval 512",
         "--max-mamba-cache-size 352",
         "--swa-full-tokens-ratio 0.05",

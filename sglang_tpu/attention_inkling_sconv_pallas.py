@@ -33,12 +33,13 @@ def build_sconv_pallas_op():
         sconv(x, conv_state, weight, query_start_loc, state_indices,
               distribution, seq_lens, dyn=None, read_offsets=None,
               use_residual=True, batched_only=False, prefill_only=False,
-              num_spec_tokens=0) -> y
+              num_spec_tokens=0, track_indices=None, track_end=None) -> y
 
     ``x`` is ``[T, dim]``; ``conv_state`` ``[slots, K - 1, 1, dim]`` is updated in
     place. Static ``weight`` is ``[dim, (1,) K]`` (oldest tap first); with
     ``dyn`` (``[T, n_heads, K]``, lag 0 = current token) ``weight`` is the
     lag-major static part ``[K, dim]``. Returns ``y`` ``[T, dim]`` in x.dtype.
+    ``track_indices`` / ``track_end`` are the GDN op's radix snapshot plan.
     """
     global _PALLAS_SCONV_OP
     if _PALLAS_SCONV_OP is not None:
@@ -67,6 +68,8 @@ def build_sconv_pallas_op():
         batched_only: bool,
         prefill_only: bool,
         num_spec_tokens: int,
+        track_indices: Optional[jax.Array],
+        track_end: Optional[jax.Array],
     ) -> tuple[jax.Array, jax.Array]:
         # Slot 0 is the null slot; the DP-attention pad sentinel -1 maps there.
         state_indices = jax.numpy.maximum(state_indices, 0)
@@ -82,6 +85,8 @@ def build_sconv_pallas_op():
                 seq_lens,
                 dyn,
                 read_offsets,
+                track_indices,
+                track_end,
                 use_residual=use_residual,
                 num_spec_tokens=num_spec_tokens,
                 batched_only=batched_only,
@@ -115,6 +120,8 @@ def build_sconv_pallas_op():
         batched_only: bool = False,
         prefill_only: bool = False,
         num_spec_tokens: int = 0,
+        track_indices: Optional[torch.Tensor] = None,
+        track_end: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         args = (
             x,
@@ -130,6 +137,8 @@ def build_sconv_pallas_op():
             batched_only,
             prefill_only,
             num_spec_tokens,
+            track_indices,
+            track_end,
         )
         # The CPU-export guard is a jit cache key; enter it only when compiling.
         key = tuple(
@@ -162,6 +171,8 @@ def build_sconv_pallas_op():
         batched_only: bool = False,
         prefill_only: bool = False,
         num_spec_tokens: int = 0,
+        track_indices: Optional[torch.Tensor] = None,
+        track_end: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         return torch.empty_like(x)
 
@@ -218,6 +229,8 @@ class TpuInklingSconvBackend(TpuGDNAttnBackend):
             batched_only=self._is_decode,
             prefill_only=not self._is_decode,
             num_spec_tokens=self._num_spec_tokens,
+            track_indices=self._track_indices,
+            track_end=self._track_end,
         )
 
     def forward_decode(self, *args, **kwargs):
