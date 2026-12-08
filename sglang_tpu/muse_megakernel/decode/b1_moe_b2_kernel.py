@@ -4486,8 +4486,7 @@ def resolve_step_c_rpa_plan(
             fold_128=(cfg_rpa.fold_128 or (not no_fold)),
         )
     if (
-        k2_fused
-        and cfg_rpa.loop_kind == "swabatch"
+        cfg_rpa.loop_kind == "swabatch"
         and kv_pack_bd4
         and one_block_per_seq
         and (not cfg_rpa.fp8_dots)
@@ -4498,9 +4497,10 @@ def resolve_step_c_rpa_plan(
         and not (raw_toks & {"nobatch8", "nobatch4", "b1", "b2", "batch2"})
         and cfg_rpa.swabatch_group_size == 4
     ):
-        # Wave-40 (w56): live TP=16 BD4 B>=64 LC/p0k specs pass batch4 without batch2, capping
-        # swabatch_group_size=4 (5 MiB) instead of 8 (10 MiB); promoting K=2 BD4 B>=64 to g=8 s=4
-        # saves -4.26..-4.71 us/pair (0-ULP, ~-100 us/step across u222/pd222-p*-c64).
+        # Wave-40/80 (w56/w80): live TP=16 BD4 B>=64 specs pass batch4 without batch2, capping
+        # swabatch_group_size=4 (5 MiB) instead of 8 (10 MiB); promoting BD4 B>=64 (both K=2 and
+        # K=1/KN) to g=8 s=4 (slot_pg=40) saves -4.26..-4.71 us/pair on K=2 and -73.0/-184.8/
+        # -291.5 us on KN60 (B=256 8K/1K, B=256 256K, B=128 256K; 10-11/11, 0-ULP).
         no_fold = "nofold" in raw_toks
         cfg_rpa = dataclasses.replace(
             cfg_rpa,

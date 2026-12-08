@@ -3196,8 +3196,8 @@ def test_write_decode_kv_merged_packed_smem_and_bd4_interpret_races_and_tpu7x_ao
         b_tokens=64,
         max_num_seqs=64,
     )
-    assert (one_blk_bd4, slot_pg_bd4, use_grp_bd4, ok_bd4) == (True, 20, True, True)
-    assert cfg_bd4.swabatch_group_size == 4
+    assert (one_blk_bd4, slot_pg_bd4, use_grp_bd4, ok_bd4) == (True, 40, True, True)
+    assert cfg_bd4.swabatch_group_size == 8
 
     captured = {}
     orig_cjk = _torch_pallas.custom_jax_kernel
