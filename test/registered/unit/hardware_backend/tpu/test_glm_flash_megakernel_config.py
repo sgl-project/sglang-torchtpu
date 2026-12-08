@@ -102,23 +102,23 @@ class TestGlmFlashMegakernelConfig(CustomTestCase):
         from sglang_tpu.megakernels.glm_flash_megakernel.layout import KernelLayout
 
         spec = _spec()
-        # The served buckets: plain decode, the NEXTN-3 verify up to 128 rows, and the
+        # The served buckets: plain decode, the NEXTN-3 verify up to 32 rows, and the
         # NEXTN-8 verify (9 rows); each with the latent cache whole or split over tp8.
-        cases = ((1, 1), (1, 16), (4, 1), (4, 16), (4, 32), (9, 1))
+        cases = ((1, 1), (1, 16), (1, 32), (4, 1), (4, 4), (4, 8), (9, 1))
         for (n_query, n_req), shards in itertools.product(cases, (1, 8)):
             with self.subTest(n_query=n_query, n_req=n_req, shards=shards):
+                # As ops.cfg_for builds them.
                 big = n_query * n_req > 16
+                mid = 8 < n_query * n_req <= 16
                 cfg = D.KernelConfig(
                     max_len=16384,
                     n_query=n_query,
                     n_req=n_req,
                     embed_2d=True,
-                    slots=3 if big else 4,
-                    prefetch=1 if big else 2,
-                    km_slots=2 if big else 4,
-                    km_issue=1 if big else 2,
-                    single_slab=big,
-                    unroll_periods=big,
+                    slots=2 if big else 4,
+                    km_slots=2 if big else 3 if mid else 4,
+                    single_slab=big or mid,
+                    unroll_periods=big or (mid and n_query > 4),
                     context_parallel=shards > 1,
                     mla_shards=shards,
                 )
@@ -135,8 +135,6 @@ class TestGlmFlashMegakernelConfig(CustomTestCase):
                 )
                 self.assertLessEqual(vmem, _VMEM_BYTES)
                 self.assertLessEqual(smem, 2**20)
-                self.assertLessEqual(cfg.km_issue, cfg.km_slots - 1)
-                self.assertLessEqual(cfg.prefetch, cfg.slots - 2)
         with self.assertRaises(ValueError):
             D.KernelConfig(max_len=1000)  # not a multiple of attn_tile
 
@@ -150,7 +148,10 @@ class TestGlmFlashMegakernelConfig(CustomTestCase):
             from sglang_tpu.attention.pallas.mla_sparse.kv_shard import own_page_slots
         except ImportError:
             self.skipTest("kv_shard not present on this branch")
-        from sglang_tpu.megakernels.glm_flash_megakernel.layout import pool_block_row, pool_owner
+        from sglang_tpu.megakernels.glm_flash_megakernel.layout import (
+            pool_block_row,
+            pool_owner,
+        )
 
         ps, kp, block = 128, 4, 16
         for shards in (1, 2, 4, 8):

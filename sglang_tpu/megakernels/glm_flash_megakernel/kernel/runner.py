@@ -51,6 +51,8 @@ PACKED_ORDER = [n for n in WEIGHT_ORDER if n not in EXPERT_LISTS]
 
 # Serving's per-layer pools, in the order the kernel takes them (one array per layer).
 POOL_ORDER = ("nope", "raw", "records", "temporal", "conv")
+# The pools the step returns (donated); the megakernel writes the KDA pools in place.
+OUT_POOLS = ("nope", "raw", "records")
 
 # K-major packed weights ([L, slots, rows, cols]) hold each rank's blocks on the slot axis.
 _REPLICATED = {
@@ -142,36 +144,32 @@ def _scatter_index_rows(spec, cfg, meta, pos, tab, nraw, nrec, raw, rec, role=0)
 
 
 def make_decode(spec, layout, small_map, small_f32_map, mesh, cfg: D.KernelConfig):
-    """`shard(step_inputs, init_streams, weights, pools) -> (logits, hidden, pools)`; logits are gathered to the full vocab."""
+    """`shard(step_inputs, init_streams, weights, pools, role) -> (logits, hidden,
+    {nope, raw, records})`; logits are gathered to the full vocab. The KDA checkpoints are
+    written into the input pools in place (not outputs)."""
     tp = layout.tp
     slab = D.SlabIndex(small_map, small_f32_map, spec)
     kernel = D.build(spec, layout, cfg, slab)
-    write_rows = row_write_call(spec, cfg)
+    write_rows = row_write_call(spec, cfg, tp)
     n_dsa, n_kda = len(spec.dsa_layers), len(spec.kda_layers)
     n_moe = sum(t == "sparse" for t in spec.mlp_layer_types)
     n_w = len(PACKED_ORDER)
     n_pool = 3 * n_dsa + 2 * n_kda
     R, Q, B = cfg.rows, cfg.n_query, cfg.n_req
     H = spec.hidden_size
-    hkda, dh = spec.linear_num_heads // tp, spec.linear_head_dim
-    k1, qsh = spec.linear_conv_kernel_dim - 1, spec.kda_qkv_dim // tp
     rec_bytes = PL.record_bytes(spec.index_head_dim)
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     anyspace = pl.BlockSpec(memory_space=pl.ANY)
-    # tok, pos, meta, tab (HBM), srow, k_scales, init_streams (HBM)
-    in_specs = (
-        [smem, smem, smem, anyspace, smem, smem, anyspace]
-        + [anyspace] * (n_w + n_pool + len(EXPERT_LISTS) * n_moe)
+    # tok, pos, meta, tab (HBM), srow, ckrow, k_scales, init_streams (HBM)
+    in_specs = [smem, smem, smem, anyspace, smem, smem, smem, anyspace] + [anyspace] * (
+        n_w + n_pool + len(EXPERT_LISTS) * n_moe
     )
     out_shape = (
         jax.ShapeDtypeStruct((R, layout.vocab_padded // tp), jnp.bfloat16),
-        jax.ShapeDtypeStruct((R * spec.hc_mult, H), jnp.bfloat16),
         jax.ShapeDtypeStruct((R, H), jnp.bfloat16),
         jax.ShapeDtypeStruct((n_dsa, R, spec.kv_lora_rank), jnp.bfloat16),
         jax.ShapeDtypeStruct((n_dsa, R, 2 * spec.index_head_dim), jnp.bfloat16),
         jax.ShapeDtypeStruct((n_dsa, B, 8, spec.index_head_dim), jnp.float32),
-        jax.ShapeDtypeStruct((n_kda, R, hkda, dh, dh), jnp.float32),
-        jax.ShapeDtypeStruct((n_kda, R, k1, 1, 3 * qsh), jnp.float32),
     )
     out_specs = (anyspace,) * len(out_shape)
     call = pl.pallas_call(
@@ -184,17 +182,42 @@ def make_decode(spec, layout, small_map, small_f32_map, mesh, cfg: D.KernelConfi
         name=f"glm_flash_mk_r{R}_q{Q}",
     )
 
-    def body(tok, pos, meta, tab, srow, ckrow, k_scales, init_streams, warrays, pools, role_arr):
+    def body(
+        tok,
+        pos,
+        meta,
+        tab,
+        srow,
+        ckrow,
+        k_scales,
+        init_streams,
+        warrays,
+        pools,
+        role_arr,
+    ):
         ws = [warrays[n] for n in PACKED_ORDER]
         ps = [p for n in POOL_ORDER for p in pools[n]]
         experts = [w for n in EXPERT_LISTS for w in warrays[n]]
-        tab_2d = tab.reshape(B, cfg.pages_per_seq)
+        # [n_req, 1, pages]: a request's row is a leading index, no tiled squeeze.
+        tab_2d = tab.reshape(B, 1, cfg.pages_per_seq)
         out = call(
-            tok, pos, meta, tab_2d, srow, k_scales, init_streams, *ws, *ps, *experts
+            tok,
+            pos,
+            meta,
+            tab_2d,
+            srow,
+            ckrow,
+            k_scales,
+            init_streams,
+            *ws,
+            *ps,
+            *experts,
         )
-        logits, _, hidden, nkv, nraw, npk, recur, conv = out
+        logits, hidden, nkv, nraw, npk = out
         # Vocab shards gathered here: one program instead of a separate collective launch.
         logits = jax.lax.all_gather(logits, D.AXIS, axis=1, tiled=True)
+        # f32 as the model path returns them: serving's accept programs are compiled for it.
+        logits = logits.astype(jnp.float32)
         # fp8 bytes as the nope pool holds them: kv / k_scale per layer.
         nkv8 = (nkv.astype(jnp.float32) / k_scales[:, None, None]).astype(
             jnp.float8_e4m3fn
@@ -217,27 +240,11 @@ def make_decode(spec, layout, small_map, small_f32_map, mesh, cfg: D.KernelConfi
             pools["records"],
             role=role_arr[0],
         )
-        written = write_rows(
-            meta, pos, tab_2d, ckrow, nkv8, conv, *pools["nope"], *pools["conv"]
-        )
-        nope_out, conv_out = written[:n_dsa], written[n_dsa:]
-        # KDA temporal checkpoints (17 MB per row) go in as XLA scatters on the
-        # donated pools: an in-kernel HBM->HBM DMA runs at ~33 GB/s on v7x, 2 ms per 4 rows.
-        live = jnp.arange(R, dtype=jnp.int32) // Q < meta[0]
-        ck = jnp.where(live, ckrow, -1)
-        temporal_out = [
-            pools["temporal"][k].at[ck].set(recur[k], mode="drop") for k in range(n_kda)
-        ]
+        nope_out = write_rows(meta, pos, tab_2d, nkv8, *pools["nope"])
         return (
             logits,
             hidden,
-            {
-                "nope": list(nope_out),
-                "raw": raw_out,
-                "records": rec_out,
-                "temporal": temporal_out,
-                "conv": list(conv_out),
-            },
+            {"nope": list(nope_out), "raw": raw_out, "records": rec_out},
         )
 
     wspec = {n: weight_spec(n) for n in PACKED_ORDER}
@@ -246,6 +253,7 @@ def make_decode(spec, layout, small_map, small_f32_map, mesh, cfg: D.KernelConfi
         n: [_POOL_SPECS[n]] * (n_dsa if n in ("nope", "raw", "records") else n_kda)
         for n in POOL_ORDER
     }
+    out_pspec = {n: pspec[n] for n in OUT_POOLS}
     shard = jax.shard_map(
         body,
         mesh=mesh,
@@ -262,7 +270,7 @@ def make_decode(spec, layout, small_map, small_f32_map, mesh, cfg: D.KernelConfi
             pspec,
             P(D.AXIS),
         ),
-        out_specs=(P(None, None), P(None, None), pspec),
+        out_specs=(P(None, None), P(None, None), out_pspec),
         check_vma=False,
     )
     return _Step(shard=shard, wspec=wspec, pspec=pspec)

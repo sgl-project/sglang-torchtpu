@@ -266,6 +266,9 @@ def select_top_k_mask_3d(scores, k, *, score_iters=40, index_iters=24):
     return strict | (tie & (idx < jhi))
 
 
+BISECT_UNROLL = 4
+
+
 def topk_bisect(
     scr,
     *,
@@ -278,7 +281,6 @@ def topk_bisect(
     rows=None,
     score_iters=40,
     base=0,
-    shard_pool=None,
 ):
     """Threshold search for the top-k of each query over the [Q, T, P] score ref,
     chunk_tiles tiles at a time; pass 1 writes -inf over ineligible and stale pools.
@@ -319,14 +321,7 @@ def topk_bisect(
     def p_range(c, acc):
         n, lo, hi = acc
         s = scr[:, rows(c), :]
-        local_idx = (c * CT + t_iota) * P + c_iota
-        if shard_pool is not None:
-            me_s, rpp_own, rpp_full = shard_pool
-            gidx = (
-                (local_idx // rpp_own) * rpp_full + me_s * rpp_own + (local_idx % rpp_own)
-            )[None]
-        else:
-            gidx = local_idx[None]
+        gidx = ((c * CT + t_iota) * P + c_iota)[None]
         elig = (((gidx + 1) * kp - 1) <= qpos) & jnp.isfinite(s)
         if bounds is not None:
             elig = elig & in_rows(c)
@@ -355,9 +350,18 @@ def topk_bisect(
         return a if bounds is None else a & in_rows(c)
 
     def count_above(t):
-        return jax.lax.fori_loop(
-            c_lo, c_hi, lambda c, acc: acc + count(above(c, t)), zero
-        )
+        if CT % 8:
+            return jax.lax.fori_loop(
+                c_lo, c_hi, lambda c, acc: acc + count(above(c, t)), zero
+            )
+
+        # Per-sublane partial counts across chunks (vreg adds), one cross-lane reduce at the end.
+        def body(c, acc):
+            a = above(c, t).astype(i32)
+            return acc + jnp.sum(a.reshape(Q, CT // 8, 8, P), axis=1)
+
+        part = jax.lax.fori_loop(c_lo, c_hi, body, jnp.zeros((Q, 8, P), i32))
+        return jnp.sum(part, axis=(1, 2), keepdims=True)
 
     # Invariant: count(s > lo) = c_lo >= want > c_hi = count(s > hi).
     def more(st):
@@ -366,17 +370,24 @@ def topk_bisect(
 
     def step(st):
         i, lo, hi, c_lo, c_hi = st
-        mid = 0.5 * (lo + hi)
-        cnt = count_above(mid)
-        up = cnt >= want
-        return (
-            i + 1,
-            jnp.where(up, mid, lo),
-            jnp.where(up, hi, mid),
-            jnp.where(up, cnt, c_lo),
-            jnp.where(up, c_hi, cnt),
-        )
+        # Halvings per loop test (one vector -> scalar sync); past convergence they keep
+        # count(s > lo) == want, so the selected set is unchanged.
+        for _ in range(BISECT_UNROLL):
+            mid = 0.5 * (lo + hi)
+            cnt = count_above(mid)
+            up = cnt >= want
+            lo, hi, c_lo, c_hi = (
+                jnp.where(up, mid, lo),
+                jnp.where(up, hi, mid),
+                jnp.where(up, cnt, c_lo),
+                jnp.where(up, c_hi, cnt),
+            )
+        return i + BISECT_UNROLL, lo, hi, c_lo, c_hi
 
+    if score_iters % BISECT_UNROLL:
+        raise ValueError(
+            f"score_iters={score_iters} must be a multiple of {BISECT_UNROLL}"
+        )
     _, lo, hi, c_lo, c_hi = jax.lax.while_loop(more, step, (0, lo, hi, n_elig, zero))
     exact = c_lo == want
     hi = jnp.where(exact, lo, hi)
@@ -680,9 +691,11 @@ def sort_ascending(xs):
     return jnp.stack(xs)
 
 
-def route_experts_ids(x, gate_w, bias, *, top_k, norm_topk_prob, routed_scaling_factor):
+def route_experts_ids(
+    x, gate_w, bias, *, top_k, norm_topk_prob, routed_scaling_factor, logits=None
+):
     """`route_experts` plus the chosen ids ascending, as `mask_to_indices` returns them."""
-    logits = matvec_bf16(x, gate_w)
+    logits = matvec_bf16(x, gate_w) if logits is None else logits
     scores = jax.nn.sigmoid(logits)
     choice = scores + bias.reshape(1, -1)
     mask, picks = _top_k_small(choice, top_k)
@@ -692,9 +705,11 @@ def route_experts_ids(x, gate_w, bias, *, top_k, norm_topk_prob, routed_scaling_
     return mask, w * routed_scaling_factor, sort_ascending(picks)
 
 
-def route_experts(x, gate_w, bias, *, top_k, norm_topk_prob, routed_scaling_factor):
+def route_experts(
+    x, gate_w, bias, *, top_k, norm_topk_prob, routed_scaling_factor, logits=None
+):
     """One token -> (mask [1, E] bool, weights [1, E] float32 zero off-mask)."""
-    logits = matvec_bf16(x, gate_w)
+    logits = matvec_bf16(x, gate_w) if logits is None else logits
     scores = jax.nn.sigmoid(logits)
     choice = scores + bias.reshape(1, -1)
     mask = select_top_k_mask_small(choice, top_k)
@@ -828,11 +843,17 @@ def indexer_pool_keys(ik, ig, ape, pos, kpool):
 
 def indexer_scores(iq, head_w, pool_keys, scale):
     """iq [Hi, Dh], head_w [Hi] or block-diagonal [B, Hi], pool_keys [P, Dh] -> [1 or B, P]."""
-    sc = jax.lax.dot_general(
-        iq, pool_keys, (((1,), (1,)), ((), ())), preferred_element_type=F32
-    )
+    # Two bf16 MXU passes instead of an f32 matmul: pooled keys are fp8 * 2^e (exact in
+    # bf16), and iq as a bf16 hi + lo pair keeps ~16 bits.
+    keys = pool_keys.astype(BF16)
+    hi = iq.astype(BF16)
+    lo = (iq - hi.astype(F32)).astype(BF16)
+    dn = (((1,), (1,)), ((), ()))
+    sc = jax.lax.dot_general(hi, keys, dn, preferred_element_type=F32)
+    sc = sc + jax.lax.dot_general(lo, keys, dn, preferred_element_type=F32)
     sc = jax.nn.relu(sc * scale)
+    # Weighted sum over each query's heads on the VPU (head_w is block-diagonal).
     hw = head_w if head_w.ndim == 2 else head_w.reshape(1, -1)
-    return jax.lax.dot_general(
-        hw, sc, (((1,), (0,)), ((), ())), preferred_element_type=F32
-    )
+    n_q = hw.shape[0]
+    w = jnp.sum(hw, axis=0).reshape(-1, 1)
+    return jnp.sum((sc * w).reshape(n_q, -1, sc.shape[1]), axis=1)

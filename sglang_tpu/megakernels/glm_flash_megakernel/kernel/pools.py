@@ -54,6 +54,15 @@ def nope_page(pool, page, page_size):
     return pool.bitcast(U32).at[page].reshape(page_size, NOPE_BYTES // WORD_BYTES)
 
 
+def record_pages(pool, page, n, records_per_page, record_bytes):
+    """HBM ref of `n` consecutive pages' pooled records as `u32 [n * records/4, record_bytes]`."""
+    return (
+        pool.bitcast(U32)
+        .at[pl.ds(page, n)]
+        .reshape(n * records_per_page // WORD_BYTES, record_bytes)
+    )
+
+
 def record_page(pool, page, records_per_page, record_bytes):
     """HBM ref of one page's pooled records as `u32 [records/4, record_bytes]`."""
     return (
