@@ -10,14 +10,24 @@ from __future__ import annotations
 
 import threading
 from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from unittest.mock import Mock
 
 import torch
 
 from sglang_tpu.disaggregation.l2_extension.decode_slab import DecodeL2Slab, SlabPool
 from sglang_tpu.disaggregation.raiden.conn import RaidenKVManager
 from sglang_tpu.disaggregation.raiden.l2_extension_channel import L2ExtensionChannel
+from sglang_tpu.disaggregation.raiden.serde import PullReq
 from sglang_tpu.disaggregation.raiden.state import PrefillState
+from sglang_tpu.testing.decode_dram_offload import (
+    PAGE,
+    ROOM,
+    FakeHostPool,
+    _bare_decode_manager,
+    _bare_prefill_manager,
+)
 
 
 class FakeClock:
@@ -125,8 +135,6 @@ class FakeByteTransfer:
 def host_pool_on(transfer: FakeByteTransfer):
     """A HiCache host pool double (page size 1) whose native transfer is
     ``transfer``."""
-    from sglang_tpu.testing.decode_dram_offload import FakeHostPool
-
     pool = FakeHostPool(len(transfer.pages))
     pool.transfer = transfer
     return pool
@@ -349,3 +357,43 @@ def eviction_hook(cache: Any, extension: Any):
 
     with patch.object(UnifiedTreeCore, "_evict_host_leaf", wrapped):
         yield
+
+
+# ---------------------------------------------------------------------------
+# The raiden channel on bare P/D managers
+# ---------------------------------------------------------------------------
+
+
+def with_l2_extension(mgr):
+    """Switch the extension on for a bare manager (decode_dram_offload
+    testing's): its channel, as the manager's __init__ builds it."""
+    mgr.local_ip = "10.0.0.2"
+    mgr.rank_port = 5555
+    mgr._send_multipart_locked = Mock()
+    mgr.l2_extension_channel = L2ExtensionChannel(mgr)
+    mgr._message_handlers.update(mgr.l2_extension_channel.message_handlers())
+    return mgr
+
+
+def l2_prefill_manager(*, l2_extension: bool = True):
+    mgr = _bare_prefill_manager()
+    if l2_extension:
+        return with_l2_extension(mgr)
+    mgr._send_multipart_locked = Mock()
+    return mgr
+
+
+def l2_decode_manager():
+    mgr = with_l2_extension(_bare_decode_manager())
+    mgr.kv_args = SimpleNamespace(page_size=PAGE)
+    return mgr
+
+
+def l2_pull_req(*, l2_extension: bool = False):
+    return PullReq(
+        room=ROOM,
+        decode_ip="10.0.0.2",
+        decode_port=5555,
+        decode_pages=4,
+        l2_extension=l2_extension,
+    ).to_frames()

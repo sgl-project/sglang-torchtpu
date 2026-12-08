@@ -397,6 +397,11 @@ class DecodeL2Slab:
                 spill.grant_epoch,
             )
             self.stats["spill_failed"] += 1
+            # Never started, so no slot was written.
+            self._send(
+                spill.reply_endpoint,
+                L2ExtSpillDone(seq=spill.seq, ok=False, deferred=True),
+            )
             return
         if (
             self._absolute(share, spill.slots, swa=False) is None
@@ -519,6 +524,7 @@ class DecodeL2Slab:
                 "[l2-ext] slab: fill %d of an unknown or fenced share, refused",
                 fill.seq,
             )
+            self._send(fill.reply_endpoint, L2ExtFillReady(seq=fill.seq, ok=False))
             return
         full_ids = self._absolute(share, fill.slots, swa=False)
         swa_ids = self._absolute(share, fill.swa_slots, swa=True)

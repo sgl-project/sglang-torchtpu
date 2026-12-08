@@ -733,7 +733,8 @@ class TpuEnvs:
     # pages past its local cache; below it, recomputing beats the round trip.
     SGLANG_L2_EXT_FILL_MIN_PAGES = EnvInt(4)
     # Prefill: how long a request may wait in bootstrap for its fill; unset
-    # is the bootstrap timeout.
+    # is half the bootstrap timeout. Keep it below the decode's
+    # SGLANG_DISAGGREGATION_WAITING_TIMEOUT.
     SGLANG_L2_EXT_FILL_TIMEOUT_S = EnvFloat(None)
     # Muse expert layout for the megakernel: tp | ep | auto
     # (auto: ep when the server's EP size > 1). muse_megakernel/common/moe_mode.py.
