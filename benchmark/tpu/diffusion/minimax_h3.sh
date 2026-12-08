@@ -14,14 +14,22 @@ export MODEL="${MODEL:-MiniMaxAI/MiniMax-H3}"
 export NUM_GPUS="${NUM_GPUS:-8}"
 export PARALLEL_ARGS="${PARALLEL_ARGS---ulysses-degree ${NUM_GPUS} --tp-size 1}"
 export MODEL_ARGS="${MODEL_ARGS---model-variant fl2va --dit-cpu-offload false --dit-layerwise-offload false --use-fsdp-inference false --vae-cpu-offload false --performance-mode speed --warmup-mode off --disable-conditioning-cache}"
-# Each layout's rows a device (the packed sequence's padding), tiling bounds and key grouping.
+# Each layout's rows a device (the packed sequence's padding), tiling bounds and key grouping. At 1, 2 and 4 chips:
+# SUM_VOUCH (the tried heads certified by their own softmax row sums), 160-row epilogue passes at 1 and 2 chips,
+# 4,864-row query tiles over 1,024-key sub-blocks at 4 chips; at 1 and 2 chips the VAE decodes up to 4 units a call.
 nnodes=1
 node_args=()
 case "${NUM_GPUS}" in
-  2) layout=(SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS=19200 SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING=key_tile=0+block_q=3840
-       SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV_ONLINE=1) ;;
-  4) layout=(SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING=block_q=3840+split_q_tiles=1 SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV_ONLINE=1) ;;
-  8) layout=(SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS=4864 SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV=1) ;;
+  2) layout=(SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS=19200
+       SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING=key_tile=0+block_q=3840+epilogue_rows=160
+       SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV_ONLINE=1 SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH=1
+       SGLANG_TPU_OPT_H3_VAE_DECODE_BATCH=4) ;;
+  4) layout=(SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING=block_q=3840+split_q_tiles=1+epilogue_rows=160
+       SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV_ONLINE=1 SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH=1
+       SGLANG_TPU_OPT_H3_VAE_DECODE_BATCH=4) ;;
+  8) layout=(SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS=4864
+       SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING=block_q=4864+block_kv_compute=1024+block_kv_compute_online=512
+       SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH=1) ;;
   16)
     layout=(SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS=2432 SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV=1)
     nnodes=2
@@ -35,12 +43,15 @@ esac
 #   max; each step checks its own peaks on the device and recomputes with the proven layers if a head is out;
 # - TEXT_WARMUP_LENGTHS: startup compiles every prompt length of 1-128 tokens at the 1344x768, 5 s canvas;
 #   SHARD_EMBEDDING: each rank then embeds only its own rows;
+# - the video VAE's TPU decode (multimodal_gen/minimax_h3/vae_opt.py): x_embedder and proj_out in fp32, each ViT
+#   block as five Pallas calls, each block torch.compiled;
 # - TORCH_TPU_DEVICES_PER_HOST: the TensorCores each host runs ranks on;
 # - IMAGEIO_FFMPEG_NO_PREVENT_SIGINT: imageio spawns ffmpeg without forking the multi-GB worker.
 for knob in SGLANG_TPU_ENABLE_H3_MEGAKERNEL=1 SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE=1 \
     SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH=1 "${layout[@]}" SGLANG_TPU_OPT_H3_TEXT_WARMUP_LENGTHS=1-128 \
-    SGLANG_TPU_OPT_H3_SHARD_EMBEDDING=1 TORCH_TPU_DEVICES_PER_HOST=$((NUM_GPUS / nnodes)) \
-    IMAGEIO_FFMPEG_NO_PREVENT_SIGINT=1; do
+    SGLANG_TPU_OPT_H3_SHARD_EMBEDDING=1 SGLANG_TPU_ENABLE_H3_VAE_FP32_PROJECTIONS=1 \
+    SGLANG_TPU_OPT_H3_VAE_FUSED_LINEARS=1 SGLANG_TPU_ENABLE_H3_VAE_BLOCK_COMPILE=1 \
+    TORCH_TPU_DEVICES_PER_HOST=$((NUM_GPUS / nnodes)) IMAGEIO_FFMPEG_NO_PREVENT_SIGINT=1; do
   [[ -v "${knob%%=*}" ]] || export "${knob}"
 done
 # torch.compile off (after launch.sh's --enable-torch-compile): the kernel replaces the blocks it compiles.
