@@ -96,5 +96,50 @@ def test_block_topk(rows, width, distribution, publish):
             np.testing.assert_array_equal(np.asarray(result[1])[row], expected)
 
 
+@pytest.mark.parametrize(
+    "rows,width,distribution",
+    [
+        (32, 49408, "random"),
+        (32, 49408, "relu"),
+        (32, 49408, "signed_zero"),
+        (32, 49408, "masked"),
+        (32, 49408, "unmasked_tail"),
+        (32, 524288, "random"),
+    ],
+)
+def test_block_topk_unpublished_matches_exact_top_k(rows, width, distribution):
+    if jax.default_backend() != "tpu":
+        pytest.skip("SparseCore top-k requires TPU")
+    if not is_supported(rows, width, K, BLOCK):
+        pytest.skip("Block maxima of this width do not fit SparseCore VMEM")
+    rng = np.random.default_rng(37)
+    base_dist = "random" if distribution == "unmasked_tail" else distribution
+    scores = _scores(base_dist, rows, width, rng)
+    lengths = (
+        np.resize(LENGTHS, rows)
+        if width == LENGTHS[-1]
+        else rng.integers(0, width + 1, rows)
+    ).astype(np.int32)
+    tail_fill = np.float32(1e6) if distribution == "unmasked_tail" else -np.inf
+    scores[np.arange(width)[None, :] >= lengths[:, None]] = tail_fill
+    selected = np.asarray(
+        block_topk(
+            jnp.asarray(scores),
+            jnp.asarray(lengths),
+            k=K,
+            block_size=BLOCK,
+            top_blocks=0,
+            force_last_block=False,
+        )
+    )
+    for row, length in enumerate(lengths):
+        positions = np.flatnonzero(scores[row, :length] > -np.inf)
+        values = scores[row, positions]
+        order = np.lexsort((positions, np.signbit(values), -values))[:K]
+        expected = np.full(K, -1, np.int32)
+        expected[: order.size] = np.sort(positions[order])
+        np.testing.assert_array_equal(selected[row], expected)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))
