@@ -179,6 +179,11 @@ def _child_main() -> None:
     ttc.async_traverse_and_compile = mock.MagicMock(name="async_compile")
     ttc.execute = execute
     ttc.LoadedExecutableWithMetadata = type("Loaded", (), {})
+    # On a TPU host this file's own `import torch` has already loaded the real
+    # torch_tpu, so the stub finder above never runs and ttc is the real module.
+    # Stand in for build_mlir as the stub does on a CPU host: the real one only
+    # accepts TPU tensors, and these checks run on CPU tensors.
+    ttc.build_mlir = mock.MagicMock(name="build_mlir")
     dc._is_tpu_tensor = lambda value: isinstance(value, torch.Tensor)
 
     def live_model_input_indices(result, inputs, count, device_resident=None):
@@ -805,11 +810,6 @@ class TestBakeAliasesAndPruning(CustomTestCase):
             "stages.0.self_attn.attn_sink: rebound", aliases["shared_draft_rebind"]
         )
 
-    @unittest.skipIf(
-        os.environ.get("SGLANG_PLATFORM", "").startswith("tpu"),
-        "on a TPU host the child's last-resort compile reaches the real TorchTPU "
-        "build_mlir, which rejects the CPU test tensors (needs owner follow-up)",
-    )
     def test_pruning_last_resort_drops_baked_placeholders(self):
         aliases = self.result["aliases"]
         self.assertIsNone(aliases["fallback_ok"])
