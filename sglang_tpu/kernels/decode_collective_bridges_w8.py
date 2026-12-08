@@ -1438,16 +1438,17 @@ def _lookup_local_vocab_rows_in_kernel(
     tail_r0 = v_shard & ~7
     tail_len = v_shard - tail_r0
     max_r0 = tail_r0 - 16
-    row_iota_16 = lax.broadcasted_iota(jnp.int32, (16, _COL_STRIP), 0)
+    c_blk = 1024 if (hidden % 1024 == 0) else (512 if (hidden % 512 == 0) else _COL_STRIP)
+    row_iota_16 = lax.broadcasted_iota(jnp.int32, (16, c_blk), 0)
 
     def _grp_body(g0):
         def _zero_grp():
             _fori_strips(
                 hidden,
-                _COL_STRIP,
+                c_blk,
                 lambda c0: partial_emb_buf.__setitem__(
-                    (pl.ds(g0, 16), pl.ds(c0, _COL_STRIP)),
-                    jnp.zeros((16, _COL_STRIP), dtype=jnp.bfloat16),
+                    (pl.ds(g0, 16), pl.ds(c0, c_blk)),
+                    jnp.zeros((16, c_blk), dtype=jnp.bfloat16),
                 ),
             )
 
@@ -1497,25 +1498,23 @@ def _lookup_local_vocab_rows_in_kernel(
 
                     lax.cond(in_r, _issue, lambda: None)
 
+            _zero_grp()
             for k in range(16):
                 valid_k = (g0 + k) < actual_rows
                 safe_idx = jnp.minimum(g0 + k, actual_rows - 1)
                 tid = input_ids_smem[safe_idx]
                 in_r = valid_k & (tid >= v_start) & (tid < v_end)
-                if tail_len == 0:
-                    lax.cond(
-                        in_r,
-                        lambda kk=k: pltpu.make_async_copy(
+                loc_id = jnp.where(in_r, tid - v_start, jnp.int32(0))
+
+                def _extract_k(kk=k, lid=loc_id):
+                    if tail_len == 0:
+                        pltpu.make_async_copy(
                             slot_2d_buf.at[pl.ds(kk * 16, 16), :],
                             slot_2d_buf.at[pl.ds(kk * 16, 16), :],
                             row_sems.at[kk],
-                        ).wait(),
-                        lambda: None,
-                    )
-                else:
-                    loc_id = jnp.where(in_r, tid - v_start, jnp.int32(0))
-
-                    def _wait_k(lid=loc_id, kk=k):
+                        ).wait()
+                        eff_r0 = jnp.minimum((lid >> jnp.int32(4)) << jnp.int32(4), jnp.int32(max_r0))
+                    else:
                         in_tail = lid >= jnp.int32(tail_r0)
                         lax.cond(
                             in_tail,
@@ -1530,37 +1529,32 @@ def _lookup_local_vocab_rows_in_kernel(
                                 row_sems.at[kk],
                             ).wait(),
                         )
+                        eff_r0 = jnp.where(
+                            in_tail,
+                            jnp.int32(tail_r0),
+                            jnp.minimum((lid >> jnp.int32(4)) << jnp.int32(4), jnp.int32(max_r0)),
+                        )
+                    sub_r = lid - eff_r0
 
-                    lax.cond(in_r, _wait_k, lambda: None)
+                    def _cp(c0):
+                        c_sl = pl.ds(c0, c_blk)
+                        blk = slot_2d_buf[pl.ds(kk * 16, 16), c_sl].astype(jnp.float32)
+                        row_b = jnp.broadcast_to(
+                            jnp.sum(
+                                jnp.where(row_iota_16 == sub_r, blk, 0.0),
+                                axis=0,
+                                keepdims=True,
+                            ),
+                            (16, c_blk),
+                        ).astype(jnp.bfloat16)
+                        cur = partial_emb_buf[pl.ds(g0, 16), c_sl]
+                        partial_emb_buf[pl.ds(g0, 16), c_sl] = jnp.where(
+                            row_iota_16 == kk, row_b, cur
+                        )
 
-            def _col_body(c0):
-                c_sl = pl.ds(c0, _COL_STRIP)
-                acc = jnp.zeros((16, _COL_STRIP), dtype=jnp.float32)
-                for k in range(16):
-                    valid_k = (g0 + k) < actual_rows
-                    safe_idx = jnp.minimum(g0 + k, actual_rows - 1)
-                    tid = input_ids_smem[safe_idx]
-                    in_r = valid_k & (tid >= v_start) & (tid < v_end)
-                    loc_id = jnp.where(in_r, tid - v_start, jnp.int32(0))
-                    eff_r0 = jnp.where(
-                        (loc_id >= jnp.int32(tail_r0)) if tail_len != 0 else jnp.bool_(False),
-                        jnp.int32(tail_r0),
-                        jnp.minimum((loc_id >> jnp.int32(4)) << jnp.int32(4), jnp.int32(max_r0)),
-                    )
-                    sub_r = loc_id - eff_r0
-                    blk = slot_2d_buf[pl.ds(k * 16, 16), c_sl].astype(jnp.float32)
-                    row_b = jnp.broadcast_to(
-                        jnp.sum(
-                            jnp.where(row_iota_16 == sub_r, blk, 0.0),
-                            axis=0,
-                            keepdims=True,
-                        ),
-                        (16, _COL_STRIP),
-                    )
-                    acc = jnp.where((row_iota_16 == k) & in_r, row_b, acc)
-                partial_emb_buf[pl.ds(g0, 16), c_sl] = acc.astype(jnp.bfloat16)
+                    _fori_strips(hidden, c_blk, _cp)
 
-            _fori_strips(hidden, _COL_STRIP, _col_body)
+                lax.cond(in_r, _extract_k, lambda: None)
 
         any_hit = jnp.bool_(False)
         for k in range(16):
@@ -5748,11 +5742,12 @@ def _decode_embed_chip_sharded_kernel(
     )
     _wait_barrier(world_size)
 
+    emb_c_blk = 1024 if (r_pair <= 16 and hidden % 1024 == 0) else 512
     if r_pair == 8:
         for p in range(n_chips // 2):
             r16 = pl.ds(16 * p, 16)
-            for c0 in range(0, hidden, 512):
-                c_sl = pl.ds(c0, 512)
+            for c0 in range(0, hidden, emb_c_blk):
+                c_sl = pl.ds(c0, emb_c_blk)
                 blk16 = partial_emb_buf[r16, c_sl]
                 emb_3d_buf[2 * p, :, c_sl] = blk16[0:8, :]
                 emb_3d_buf[2 * p + 1, :, c_sl] = blk16[8:16, :]
@@ -5771,8 +5766,8 @@ def _decode_embed_chip_sharded_kernel(
             c_ici.append(op)
         for op in c_ici:
             op.wait()
-        for c0 in range(0, hidden, 512):
-            c_sl = pl.ds(c0, 512)
+        for c0 in range(0, hidden, emb_c_blk):
+            c_sl = pl.ds(c0, emb_c_blk)
             tot_pair = emb_3d_buf[chip, :, c_sl].astype(jnp.float32)
             for slot in range(n_chips - 1):
                 tot_pair = tot_pair + ici_pair_recv[slot, :, c_sl].astype(jnp.float32)
@@ -5795,8 +5790,8 @@ def _decode_embed_chip_sharded_kernel(
             c_ici.append(op)
         for op in c_ici:
             op.wait()
-        for c0 in range(0, hidden, 512):
-            c_sl = pl.ds(c0, 512)
+        for c0 in range(0, hidden, emb_c_blk):
+            c_sl = pl.ds(c0, emb_c_blk)
             tot_pair = partial_emb_buf[pl.ds(chip_r0, r_pair), c_sl].astype(jnp.float32)
             for slot in range(n_chips - 1):
                 tot_pair = tot_pair + ici_pair_recv[slot, :, c_sl].astype(jnp.float32)
