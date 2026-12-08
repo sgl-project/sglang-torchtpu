@@ -33,7 +33,7 @@ PAGE, TOPK, BLOCK = 128, 512, 8
 
 
 def _pool(pages, rng):
-    from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.cache import (
+    from sglang_tpu.kernels.index_selection.fp8.cache import (
         PAGE_ROWS,
         PackedFP8Layout,
         quantize_index_rows,

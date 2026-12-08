@@ -370,7 +370,7 @@ def _stand_in_scored(q, weights, lengths, gathered, topk, block_size, unordered,
 
 
 def _prepared_inputs(case):
-    from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.cache import (
+    from sglang_tpu.kernels.index_selection.fp8.cache import (
         quantize_index_rows,
     )
 
@@ -410,7 +410,7 @@ def _prepared_inputs(case):
 )
 def test_branch_free_consumers_bitwise_like_the_cond(monkeypatch, case):
     from sglang_tpu.envs import envs as tpu_envs
-    from sglang_tpu.kernels.deepseek_v41.index_selection import selection
+    from sglang_tpu.models.deepseek_v41.kernels.index_candidates import selection
 
     monkeypatch.setattr(selection, "_score_and_select_candidates", _stand_in_scored)
     q8, weights, lengths, gathered, width = _prepared_inputs(case)
@@ -430,7 +430,7 @@ def test_branch_free_consumers_bitwise_like_the_cond(monkeypatch, case):
 
 def test_branch_free_consumers_have_no_conditional(monkeypatch):
     from sglang_tpu.envs import envs as tpu_envs
-    from sglang_tpu.kernels.deepseek_v41.index_selection import selection
+    from sglang_tpu.models.deepseek_v41.kernels.index_candidates import selection
 
     monkeypatch.setattr(selection, "_score_and_select_candidates", _stand_in_scored)
     q8, weights, lengths, gathered, width = _prepared_inputs("long")
@@ -450,7 +450,7 @@ def test_branch_free_consumers_have_no_conditional(monkeypatch):
 
 def test_branch_free_consumers_decode_programs_only():
     from sglang_tpu.envs import envs as tpu_envs
-    from sglang_tpu.kernels.deepseek_v41.index_selection import selection
+    from sglang_tpu.models.deepseek_v41.kernels.index_candidates import selection
 
     switch = tpu_envs.SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE_CONSUMERS
     rows = tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS.get()
@@ -477,7 +477,7 @@ def test_branch_free_consumers_decode_programs_only():
     ],
 )
 def test_even_untiled_rows(tokens, limit, chunk, want):
-    from sglang_tpu.kernels.deepseek_v41.index_selection.selection import (
+    from sglang_tpu.models.deepseek_v41.kernels.index_candidates.selection import (
         even_untiled_rows,
     )
 
@@ -489,7 +489,7 @@ def test_even_untiled_rows(tokens, limit, chunk, want):
 
 def test_even_rows_gate(monkeypatch):
     from sglang_tpu.envs import envs as tpu_envs
-    from sglang_tpu.kernels.deepseek_v41.index_selection import selection
+    from sglang_tpu.models.deepseek_v41.kernels.index_candidates import selection
 
     monkeypatch.setattr(selection, "indexer_query_rows", lambda tokens, tile: 48)
     even = tpu_envs.SGLANG_TPU_DSV41_IDX_EVEN_ROWS
