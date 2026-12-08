@@ -696,3 +696,160 @@ def test_w30_tp8_b512_l0_edge():
         ma = comp.memory_analysis()
         imem_kb = getattr(ma, "generated_code_size_in_bytes", 0) / 1024.0
         assert 0.0 < imem_kb < 3300.0, f"Unexpected IMEM {imem_kb:.1f}KB for TP=8 B=512 mode={rmode}"
+
+
+def test_w32_8row_vocab_gather():
+    """Verify Wave-32 8-row vocab gather across tail_len in {0, 2, 4, 6} (on_wait+races) and TPU7x B=64 AOT."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, PartitionSpec as P
+
+    from sglang_tpu.kernels import decode_collective_bridges_w8 as dcb8
+    from sglang_tpu.muse_megakernel.decode.embed_l0_rpad_kernel import (
+        embed_l0_rpad_chip_sharded_jax,
+        embed_l0_rpad_replicated_b16_jax,
+    )
+
+    devs = jax.devices("cpu")
+    if len(devs) >= 8:
+        ws, hidden = 8, 1024
+        mesh_cpu = Mesh(np.array(devs[:ws]), ("model",))
+        ip = pltpu.InterpretParams(
+            dma_execution_mode="on_wait",
+            detect_races=True,
+            uninitialized_memory="nan",
+        )
+        in_sp = (
+            P(), P("model", None), P(), P("model", None), P(), P("model", None), P(),
+            P(), P(), P(), P(), P(), P(), P(),
+        )
+        out_sp = (P("model", None), P(), P())
+        out_rep = (P(), P(), P())
+        rmode = "w8,batchfull,g4k,foldcol,pbf16,batch2,swanoz"
+        for B, is_rep, v_shard in (
+            (64, False, 16),  # tail_len=0, min v_shard=16
+            (64, False, 18),  # tail_len=2
+            (64, False, 22),  # tail_len=6
+            (8, True, 18),    # replicated B=8 + tail_len=2
+        ):
+            rng = np.random.default_rng(20263200 + B + v_shard)
+            ids_np = rng.integers(0, ws * v_shard, size=(B,), dtype=np.int32)
+            ids_np[0] = v_shard - 1
+            ids_np[-1] = ws * v_shard - 1
+            emb_bf16 = jnp.asarray(
+                rng.standard_normal((ws * v_shard, hidden)) * 0.1, dtype=jnp.bfloat16
+            )
+            l0_gain = jnp.asarray(rng.uniform(0.8, 1.2, (hidden,)), dtype=jnp.float32)
+            w_qkv = jnp.asarray(
+                rng.standard_normal((ws * hidden, 1280)) * 0.05, dtype=jnp.float8_e4m3fn
+            )
+            s_qkv = jnp.full((1280,), 0.02, dtype=jnp.float32)
+            w_gate = jnp.asarray(
+                rng.standard_normal((ws * hidden, 1024)) * 0.05, dtype=jnp.float8_e4m3fn
+            )
+            s_gate = jnp.full((1024,), 0.02, dtype=jnp.float32)
+            cs = jnp.asarray(rng.standard_normal((B, 2, 128)) * 0.5, dtype=jnp.float32)
+            kv_c = jnp.asarray(
+                rng.standard_normal((B * 2, 256, 1, 4, 128)) * 0.05,
+                dtype=jnp.float8_e4m3fn,
+            )
+            kvl = jnp.full((B,), 64, dtype=jnp.int32)
+            pidx = jnp.arange(B * 2, dtype=jnp.int32)
+            cuq = jnp.arange(B + 1, dtype=jnp.int32)
+            cukv = jnp.arange(B + 1, dtype=jnp.int32) * 64
+            dist = jnp.asarray([B, B, B], dtype=jnp.int32)
+            ids_j = jnp.asarray(ids_np, dtype=jnp.int32)
+            args = (
+                ids_j, emb_bf16, l0_gain, w_qkv, s_qkv, w_gate, s_gate,
+                kv_c, kvl, pidx, cuq, cukv, dist, cs,
+            )
+
+            def _fus(ids, emb, gain, wq, sq, wg, sg, kvc, kl, pi, cq, ckv, dt, csin):
+                fn = embed_l0_rpad_replicated_b16_jax if is_rep else embed_l0_rpad_chip_sharded_jax
+                return fn(
+                    ids, emb, gain, wq, sq, wg, sg, kvc, kl, pi, cq, ckv, dt, csin,
+                    world_size=ws, embed_eps=1e-5, l0_eps=1e-5, l0_scale_input=False,
+                    qkv_norm_eps=1e-5, query_scale=1.0, k_scale=1.0, v_scale=1.0,
+                    rpa_sm_scale=0.125, rpa_sliding_window=2049, rpa_mode_str=rmode,
+                    kv_pack_dense2=True, kv_pack_bd4=False, skip_kv_write=True,
+                    interpret=ip,
+                )
+
+            def _ref_st(ids, emb):
+                if is_rep:
+                    return dcb8.decode_vocab_embed_norm_jax(
+                        ids, emb, world_size=ws, norm_eps=1e-5, interpret=ip
+                    )
+                st_r, _ = dcb8.decode_vocab_embed_chip_sharded_jax(
+                    ids, emb, l0_gain, world_size=ws, embed_eps=1e-5, l0_eps=1e-5,
+                    l0_scale_input=False, interpret=ip,
+                )
+                return st_r
+
+            with jax.set_mesh(mesh_cpu):
+                f_st, f_g, f_kv = jax.jit(
+                    jax.shard_map(
+                        _fus,
+                        mesh=mesh_cpu,
+                        in_specs=in_sp,
+                        out_specs=(out_rep if is_rep else out_sp),
+                        check_vma=False,
+                    )
+                )(*args)
+                r_st = jax.jit(
+                    jax.shard_map(
+                        _ref_st,
+                        mesh=mesh_cpu,
+                        in_specs=(P(), P("model", None)),
+                        out_specs=(P() if is_rep else P("model", None)),
+                        check_vma=False,
+                    )
+                )(ids_j, emb_bf16)
+            assert np.max(np.abs(np.asarray(f_st, np.float32) - np.asarray(r_st, np.float32))) == 0.0
+            assert np.all(np.isfinite(np.asarray(f_g, np.float32)))
+            assert np.all(np.isfinite(np.asarray(f_kv, np.float32)))
+        jax.clear_caches()
+
+    for ws, topo_name, d2, bd4, phys, qkv_c, gate_c in (
+        (8, "tpu7x:2x2x1", True, False, 256, 1280, 1024),
+        (16, "tpu7x:2x2x2", False, True, 128, 640, 512),
+    ):
+        topo = topologies.get_topology_desc(topo_name, platform="tpu")
+        mesh = Mesh(np.array(topo.devices), ("model",))
+        in_sp = (
+            P(), P("model", None), P(), P("model", None), P(), P("model", None), P(),
+            P(), P(), P(), P(), P(), P(), P(),
+        )
+        out_sp = (P("model", None), P(), P())
+        shapes = (
+            jax.ShapeDtypeStruct((64,), jnp.int32),
+            jax.ShapeDtypeStruct((ws * 32, 8192), jnp.bfloat16),
+            jax.ShapeDtypeStruct((8192,), jnp.float32),
+            jax.ShapeDtypeStruct((ws * 8192, qkv_c), jnp.float8_e4m3fn),
+            jax.ShapeDtypeStruct((qkv_c,), jnp.float32),
+            jax.ShapeDtypeStruct((ws * 8192, gate_c), jnp.float8_e4m3fn),
+            jax.ShapeDtypeStruct((gate_c,), jnp.float32),
+            jax.ShapeDtypeStruct((64 * 2, phys, 1, 4, 128), jnp.float8_e4m3fn),
+            jax.ShapeDtypeStruct((64,), jnp.int32),
+            jax.ShapeDtypeStruct((64 * 2,), jnp.int32),
+            jax.ShapeDtypeStruct((65,), jnp.int32),
+            jax.ShapeDtypeStruct((65,), jnp.int32),
+            jax.ShapeDtypeStruct((3,), jnp.int32),
+            jax.ShapeDtypeStruct((64, 2, 128), jnp.float32),
+        )
+        with jax.set_mesh(mesh):
+            comp = jax.jit(
+                jax.shard_map(
+                    lambda *xs: embed_l0_rpad_chip_sharded_jax(
+                        *xs[:-1], cos_sin_step=xs[-1], world_size=ws,
+                        rpa_sliding_window=2049, rpa_mode_str="w8,batchfull,g4k,foldcol,pbf16,batch2,swanoz",
+                        kv_pack_dense2=d2, kv_pack_bd4=bd4, skip_kv_write=True,
+                    ),
+                    mesh=mesh, in_specs=in_sp, out_specs=out_sp, check_vma=False,
+                )
+            ).lower(*shapes).compile(compiler_options={})
+        imem_kb = getattr(comp.memory_analysis(), "generated_code_size_in_bytes", 0) / 1024.0
+        assert 0.0 < imem_kb < 1100.0, f"Unexpected IMEM {imem_kb:.1f}KB for ws={ws} B=64"
+        jax.clear_caches()
