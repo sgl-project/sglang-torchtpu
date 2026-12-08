@@ -50,7 +50,13 @@ from sglang.test.ci.ci_register import register_tpu_ci
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.models.deepseek_v41 import engram_device_history
 
-register_tpu_ci(est_time=40, suite="stage-a-test-tpu-unit", chips=1)
+# Nightly only: ~118 s in the single-chip phase, too slow for the 45-minute
+# TPU PR gate (execution budget) on this branch.
+register_tpu_ci(
+    est_time=150,
+    suite="nightly-tpu-4-v7",
+    nightly=True,
+)
 
 
 @pytest.fixture(autouse=True)

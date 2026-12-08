@@ -17,10 +17,12 @@ from sglang_tpu.models.deepseek_v41.kernels.mhc import shifted_post_pre_rms as k
 from sglang_tpu.models.deepseek_v41.ops import mhc as ops
 from sglang_tpu.pallas_export import get_pallas_tpu_device_kind
 
+# Nightly only: ~71 s in the single-chip phase, too slow for the 45-minute
+# TPU PR gate (execution budget) on this branch.
 register_tpu_ci(
-    est_time=300,
-    suite="stage-a-test-tpu-unit",
-    chips=1,
+    est_time=90,
+    suite="nightly-tpu-4-v7",
+    nightly=True,
     labels=["singlehost", "deepseek-v4.1-flash", "accuracy", "compile"],
 )
 

@@ -23,10 +23,12 @@ differ; nothing reads them.
 
 from sglang.test.ci.ci_register import register_tpu_ci
 
+# Nightly only: ~73 s in the single-chip phase, too slow for the 45-minute
+# TPU PR gate (execution budget) on this branch.
 register_tpu_ci(
-    est_time=60,
-    suite="stage-a-test-tpu-unit",
-    chips=1,
+    est_time=90,
+    suite="nightly-tpu-4-v7",
+    nightly=True,
     labels=["singlehost", "infra"],
 )
 

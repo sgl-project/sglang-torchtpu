@@ -55,7 +55,13 @@ from sglang_tpu.models.deepseek_v41.attention_backend import (
     DSV41TPUForwardMetadata,
 )
 
-register_tpu_ci(est_time=60, suite="stage-a-test-tpu-unit", chips=1)
+# Nightly only: ~97 s in the single-chip phase, too slow for the 45-minute
+# TPU PR gate (execution budget) on this branch.
+register_tpu_ci(
+    est_time=120,
+    suite="nightly-tpu-4-v7",
+    nightly=True,
+)
 
 
 @pytest.fixture(autouse=True)
