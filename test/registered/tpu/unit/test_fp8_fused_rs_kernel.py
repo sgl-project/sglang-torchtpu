@@ -12,9 +12,8 @@ from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.ci.gate_matrix import full_matrix, sweep
 from sglang.test.test_utils import CustomTestCase
 
-# Each case is its own TP8 torchrun at ~21s. The gate runs five of the eight;
-# the nightly adds the cases another gate case already passes through.
-register_tpu_ci(est_time=105, suite="stage-a-test-tpu-unit", chips=4)
+# Nightly only: ~97 s in the whole-host phase, too slow for the 45-minute TPU
+# PR gate (execution budget) on this branch.
 register_tpu_ci(est_time=170, suite="nightly-tpu-4-v7", nightly=True)
 
 

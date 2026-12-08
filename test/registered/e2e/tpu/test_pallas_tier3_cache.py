@@ -15,7 +15,14 @@ from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_tpu_ci(est_time=85, suite="stage-a-test-tpu-unit", chips=4)
+# Nightly only: ~81 s in the whole-host phase, too slow for the 45-minute TPU
+# PR gate (execution budget) on this branch.
+register_tpu_ci(
+    est_time=85,
+    suite="nightly-tpu-4-v7",
+    nightly=True,
+    labels=["singlehost", "infra"],
+)
 
 _CACHE_LOGGING = (
     "compilation_cache=2,tier2_compilation_cache=2,tier3_compilation_cache=2"
