@@ -47,6 +47,8 @@ from sglang.srt.runtime_context import (
     get_memory,
     mamba_cache_chunk_size,
 )
+from sglang_tpu.attention_flywheel import FLYWHEEL_BACKEND
+from sglang_tpu.attention_flywheel_gdn import build_flywheel_gdn_op
 from sglang_tpu.mamba_pool import AT_SLOT
 
 if TYPE_CHECKING:
@@ -452,8 +454,11 @@ class TpuGDNAttnBackend(MambaAttnBackendBase):
         super().__init__(model_runner)
         # Build (and JAX-export) the custom op eagerly at construction time so
         # the heavyweight export does not happen inside a torch.compile trace.
-        self._op = build_gdn_pallas_op()
         self._extra_buffer_enabled = get_exec().mamba.enable_mamba_extra_buffer
+        if model_runner.decode_attention_backend_str == FLYWHEEL_BACKEND:
+            self._op = build_flywheel_gdn_op(self)
+        else:
+            self._op = build_gdn_pallas_op()
         mamba_pool = self.req_to_token_pool.mamba_pool
         if mamba_pool.checkpoint_width > 1:
             # Verify windows are indexed by request pool row; a larger request
