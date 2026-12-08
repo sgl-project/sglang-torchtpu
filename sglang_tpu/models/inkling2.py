@@ -47,7 +47,6 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.inkling_common.sconv import SconvType
 from sglang.srt.runtime_context import get_parallel
 from sglang_tpu.compilation.hybrid_linear_direct_compile import ConvStateModule
-from sglang_tpu.envs import envs
 from sglang_tpu.inkling2_attn_res import (
     attn_res_norm_tpu,
     register_inkling2_attn_res_op,
@@ -172,10 +171,7 @@ class Inkling2AttnRes(nn.Module):
         )
         self.output_query = nn.Parameter(torch.zeros(h), requires_grad=False)
         # The kernel implements the RMSNorm without a pre-affine scale.
-        self.use_pallas = (
-            envs.SGLANG_TPU_INKLING2_ATTN_RES_PALLAS.get()
-            and not config.pre_norm_pre_affine
-        )
+        self.use_pallas = not config.pre_norm_pre_affine
         if self.use_pallas:
             register_inkling2_attn_res_op()
 
