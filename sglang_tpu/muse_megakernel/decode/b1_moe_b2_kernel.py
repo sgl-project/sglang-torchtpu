@@ -4805,6 +4805,23 @@ def resolve_step_c_rpa_plan(
         # - Wave-71 (w71): BD4 LC 64K/128K B>=256 (64<=pps<=272) & K=2 B=64 Quest promote
         #   c8k s=3 g=4 (12 MiB: -19.9%/-18.6% at 64K/128K, -4.64% on K=2 B=64 256K), while
         #   B>=256 pps>272 keeps 0-ULP c16k s=2 g=4 unless explicitly opted into c8k.
+        has_shared_tok = bool(
+            raw_toks
+            & {
+                "shared",
+                "shared8",
+                "shared16",
+                "shared32",
+                "shared64",
+                "shared128",
+                "shared256",
+            }
+        )
+        explicit_ring_c4k = (
+            ("c4k" in raw_toks)
+            or ("ringc4096" in raw_toks)
+            or (("c4096" in raw_toks) and (("ring4k" in raw_toks) or (not has_shared_tok)))
+        )
         prefer_bd4_lc_c8k = (
             kv_pack_bd4
             and not (raw_toks & {"c16384", "c16k"})
@@ -4818,7 +4835,8 @@ def resolve_step_c_rpa_plan(
             and eff_b >= 8
             and pages_per_seq >= 64
             and (not prefer_bd4_lc_c8k)
-            and not (raw_toks & {"c4096", "c4k", "c8192", "c8k", "ring4k", "ring8k", "s3", "s4"})
+            and (not explicit_ring_c4k)
+            and not (raw_toks & {"c8192", "c8k", "ring4k", "ring8k", "s3", "s4"})
         )
         # Wave-30 (w46): BD4 8K/1K (16 <= pps < 64, B>=64) promotes c8k s=3 -> s=4 g=4 (16 MiB
         # unsplit: -1.25..-1.47 us on B=256 & -0.40..-0.61 us on B=64 at k=8704/9216, 0-ULP).
@@ -4827,13 +4845,15 @@ def resolve_step_c_rpa_plan(
             and eff_b >= 64
             and 16 <= pages_per_seq < 64
             and cfg_rpa.num_slots >= 3
-            and not (raw_toks & {"c4096", "c4k", "s2", "s3"})
+            and (not explicit_ring_c4k)
+            and not (raw_toks & {"s2", "s3"})
         )
         d2_b8_b16_lc_c8k = (
             kv_pack_dense2
             and (eff_b == 8 or (eff_b == 16 and sliding_window is not None))
             and pages_per_seq >= 64
-            and not (raw_toks & {"c4096", "c4k", "ring4k"})
+            and (not explicit_ring_c4k)
+            and ("ring4k" not in raw_toks)
             and not getattr(cfg_rpa, "quest_top_k", 0)
         )
         d2_b128_lc_c8k = (
@@ -4843,7 +4863,8 @@ def resolve_step_c_rpa_plan(
             and eff_b == 128
             and bool(allow_large_b)
             and pages_per_seq >= 64
-            and not (raw_toks & {"c4096", "c4k", "ring4k", "s3", "s4"})
+            and (not explicit_ring_c4k)
+            and not (raw_toks & {"ring4k", "s3", "s4"})
         )
         if eff_b > 64 and kv_pack_bd4:
             rg_limit = (
@@ -4883,8 +4904,7 @@ def resolve_step_c_rpa_plan(
             and eff_b >= 256
             and bool(allow_large_b)
             and pages_per_seq >= 16
-            and ("c4096" not in raw_toks)
-            and ("c4k" not in raw_toks)
+            and (not explicit_ring_c4k)
         )
         bd4_b16_short_c4k = (
             kv_pack_bd4
@@ -4911,8 +4931,7 @@ def resolve_step_c_rpa_plan(
             kv_pack_bd4
             and eff_b >= 64
             and pages_per_seq >= 16
-            and ("c4096" not in raw_toks)
-            and ("c4k" not in raw_toks)
+            and (not explicit_ring_c4k)
         ) or d2_b256_c8k or d2_b8_b16_lc_c8k or d2_b128_lc_c8k:
             base_chunks = (8192, 4096)
         else:
