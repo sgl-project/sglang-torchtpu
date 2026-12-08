@@ -611,35 +611,34 @@ class TestHooks(CustomTestCase):
                 self.assertNotEqual(compile_cache.tpu_kernel_inputs_digest(), base)
 
     def test_worker_requires_the_hooks_when_enabled(self):
+        import ast
         import inspect
 
         from sglang_tpu import patches
         from sglang_tpu.multimodal_gen import worker
 
-        # Every install the worker makes, stubbed: a real one patches sglang for
-        # the rest of the process.
-        installs = (
-            "rope",
-            "noise",
-            "qwen_image",
-            "qwen_image21",
-            "wan_animate_2",
-            "minimax_h3.patches",
-            "minimax_h3.text_warmup",
-            "minimax_h3.ulysses_overlap",
-            "minimax_h3.kernels.qk_norm_rope",
-        )
-        source = inspect.getsource(worker.install_runtime_patches)
-        self.assertEqual(source.count(".install()"), len(installs))
+        # Stub every install the worker makes, found from its own source: a real
+        # one patches sglang for the rest of the process.
+        tree = ast.parse(inspect.getsource(worker.install_runtime_patches))
+        imported = {
+            alias.asname or alias.name: f"{node.module}.{alias.name}"
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom)
+            for alias in node.names
+        }
+        installs = [
+            imported[node.value.id]
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Attribute) and node.attr == "install"
+        ]
+        self.assertIn("sglang_tpu.multimodal_gen.rope", installs)
 
         def install(wan_on: bool) -> None:
             with contextlib.ExitStack() as stack:
                 stack.enter_context(patch.object(patches, "_register_aten_fallbacks"))
                 stack.enter_context(patch.object(torch, "set_float32_matmul_precision"))
                 for name in installs:
-                    module = importlib.import_module(
-                        f"sglang_tpu.multimodal_gen.{name}"
-                    )
+                    module = importlib.import_module(name)
                     stack.enter_context(patch.object(module, "install"))
                 stack.enter_context(
                     envs.SGLANG_TPU_ENABLE_WAN_MEGAKERNEL.override(wan_on)
