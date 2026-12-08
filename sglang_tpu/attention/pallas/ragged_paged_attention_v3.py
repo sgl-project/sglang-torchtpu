@@ -34,6 +34,17 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from sglang_tpu.attention.pallas.rpa_rel_bias import (
+    REL_LANES,
+    add_rel_bias,
+    build_rel_window_table,
+    pack_rel_lanes,
+    ref_rel_bias,
+    rel_block_sizes,
+    rel_sub_tile,
+    rel_window_width,
+    token_sink_rows,
+)
 from sglang_tpu.attention.pallas.util import (
     align_to,
     cdiv,
@@ -109,6 +120,9 @@ def ref_ragged_paged_attention(
     v_scale: float | None = None,
     xai_temperature_len: float | None = None,
     attention_sink: jax.Array | float | None = None,
+    rel_r: jax.Array | None = None,  # [padded_num_tokens, num_q_heads, rel_dim]
+    rel_proj: jax.Array | None = None,  # [rel_dim, extent]
+    token_sink: jax.Array | None = None,  # [padded_num_tokens, num_q_heads]
 ):
     """Reference implementation for ragged paged attention."""
     if not causal and custom_mask is not None:
@@ -151,6 +165,13 @@ def ref_ragged_paged_attention(
         v = jnp.repeat(v, num_query_per_kv, axis=1)
         attn = jnp.einsum("qhd,khd->hqk", q, k, preferred_element_type=jnp.float32)
         attn *= sm_scale
+        if rel_proj is not None:
+            attn += ref_rel_bias(
+                rel_r[q_start:q_end],
+                rel_proj,
+                q_pos=(kv_len - q_len) + jnp.arange(q_len),
+                kv_len=kv_len,
+            )
         q_span = (kv_len - q_len) + jax.lax.broadcasted_iota(jnp.int32, attn.shape, 1)
         kv_span = jax.lax.broadcasted_iota(jnp.int32, attn.shape, 2)
         if causal:
@@ -182,14 +203,17 @@ def ref_ragged_paged_attention(
             attn = attn * xai_temperature_reg[None, :, None]
 
         attn += jnp.where(mask, mask_value, 0.0)
-        if attention_sink is not None:
-            sink = jnp.asarray(attention_sink, dtype=jnp.float32)
-            if sink.ndim == 0:
-                sink = jnp.full((num_q_heads,), sink)
-            sink_logits = jnp.broadcast_to(
-                sink.reshape(num_q_heads, 1, 1),
-                (num_q_heads, q_len, 1),
-            )
+        if attention_sink is not None or token_sink is not None:
+            if token_sink is not None:
+                sink_logits = token_sink[q_start:q_end].astype(jnp.float32).T[..., None]
+            else:
+                sink = jnp.asarray(attention_sink, dtype=jnp.float32)
+                if sink.ndim == 0:
+                    sink = jnp.full((num_q_heads,), sink)
+                sink_logits = jnp.broadcast_to(
+                    sink.reshape(num_q_heads, 1, 1),
+                    (num_q_heads, q_len, 1),
+                )
             attn = jnp.concatenate([sink_logits, attn], axis=-1)
             attn = jax.nn.softmax(attn, axis=-1).astype(v.dtype)
             attn = attn[..., 1:]
@@ -343,8 +367,10 @@ def _ragged_paged_attention_kernel_loop(
     custom_mask_ref,  # [flatten_total_kv_len, head_dim] or None
     zero_mask_ref,  # [bkv_sz, head_dim] or None
     attention_sink_ref,  # [actual_num_kv_heads, num_q_heads_per_kv_head, 128] or None
+    rel_table_ref,  # [REL_LANES, 2 * rel_window + rel_extent] bf16 or None
+    o_init_hbm_ref,  # o_hbm_ref alias in rel-lane mode, else None; never read
     # Output
-    o_hbm_ref,  # same shape as q_hbm_ref
+    o_hbm_ref,  # q_hbm_ref shape, last dim head_dim
     updated_kv_cache_hbm_ref,  # same shape as kv_cache_hbm_ref
     # Scratch
     bkvmask_ref,  # [2, bq_sz, bkv_sz, head_dim] or None
@@ -355,6 +381,8 @@ def _ragged_paged_attention_kernel_loop(
     l_ref,  # [actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, 128]
     m_ref,  # [actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, 128]
     acc_ref,  # [actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, head_dim]
+    rel_g_ref,  # [rel_window // 128, actual_bq_csz * num_q_heads_per_kv_head, 128] f32 or None
+    rel_bias_ref,  # [cdiv(rel_csz, 128), actual_bq_csz * num_q_heads_per_kv_head, 128] f32 or None
     *,
     causal: bool = True,
     sm_scale: float,
@@ -373,10 +401,17 @@ def _ragged_paged_attention_kernel_loop(
     case: RpaCase = RpaCase.MIXED,
     skip_kv_mask: bool = False,
     sliding_window_chunk_skip: bool = True,
+    rel_extent: int | None = None,
+    rel_window: int | None = None,
+    token_sink: bool = False,
     debug_mode: bool = False,
 ):
-    assert q_hbm_ref.shape == o_hbm_ref.shape
-    assert q_hbm_ref.shape[-1] == kv_cache_hbm_ref.shape[-1]
+    use_rel_lanes = rel_extent is not None or token_sink
+    head_dim = kv_cache_hbm_ref.shape[-1]
+    q_dim = q_hbm_ref.shape[-1]
+    assert q_dim == head_dim + (REL_LANES if use_rel_lanes else 0)
+    assert q_hbm_ref.shape[:-1] == o_hbm_ref.shape[:-1]
+    assert o_hbm_ref.shape[-1] == head_dim
 
     use_causal_mask = causal
     if case == RpaCase.DECODE and static_q_len == 1:
@@ -390,7 +425,7 @@ def _ragged_paged_attention_kernel_loop(
         max_num_tokens,
         num_q_heads_per_kv_head_per_packing,
         q_packing,
-        head_dim,
+        _,
     ) = q_hbm_ref.shape
     (
         total_num_pages,
@@ -405,12 +440,14 @@ def _ragged_paged_attention_kernel_loop(
     q_dtype = q_hbm_ref.dtype
     kv_dtype = kv_cache_hbm_ref.dtype
     assert o_hbm_ref.dtype == q_dtype
+    assert not (token_sink and attention_sink_ref is not None)
     assert get_dtype_packing(q_dtype) == q_packing
     assert get_dtype_packing(kv_dtype) == kv_packing
     assert head_dim % 128 == 0
     assert bkv_sz % page_size == 0
     assert bkv_sz % bkv_csz == 0, f"bkv_sz={bkv_sz} not divisible by bkv_csz={bkv_csz}"
     bkv_p = bkv_sz // page_size
+    rel_csz = rel_sub_tile(bkv_csz) if rel_extent is not None else None
     start_seq_idx, end_seq_idx = case.get_range(distribution_ref)
 
     q_start = cu_q_lens_ref[seq_idx]
@@ -449,13 +486,14 @@ def _ragged_paged_attention_kernel_loop(
         effective_kv_len,
         xai_temperature_reg=None,
         custom_mask_data=None,
+        rel_r=None,  # [actual_bq_csz * num_q_heads_per_kv_head, REL_LANES]
     ):
         assert len(q.shape) == 2
         assert q.shape[0] % num_q_heads_per_kv_head == 0
         assert q.shape[1] == head_dim
         actual_bq_csz = q.shape[0] // num_q_heads_per_kv_head
-        assert k.shape == (bkv_csz, head_dim)
-        assert v.shape == (bkv_csz, head_dim)
+        assert k.shape[1] == head_dim
+        assert v.shape == k.shape
         assert l_ref.shape == (actual_bq_csz * num_q_heads_per_kv_head, 128)
         assert m_ref.shape == (actual_bq_csz * num_q_heads_per_kv_head, 128)
         assert k.dtype == v.dtype
@@ -483,6 +521,21 @@ def _ragged_paged_attention_kernel_loop(
         # xai temperature scaling
         if xai_temperature_reg is not None:
             s = s * xai_temperature_reg[:, None]
+
+        if rel_r is not None:
+            s = add_rel_bias(
+                s,
+                rel_r,
+                table_ref=rel_table_ref,
+                g_ref=rel_g_ref,
+                bias_ref=rel_bias_ref,
+                q_pos0=processed_q_len.astype(jnp.int32),
+                k_pos0=processed_kv_len.astype(jnp.int32),
+                abq=actual_bq_csz,
+                qpkv=num_q_heads_per_kv_head,
+                extent=rel_extent,
+                window=rel_window,
+            )
 
         if soft_cap is not None:
             s = soft_cap * jnp.tanh(s / soft_cap)
@@ -542,9 +595,8 @@ def _ragged_paged_attention_kernel_loop(
     ):
         assert len(p.shape) == 2
         assert p.shape[0] % num_q_heads_per_kv_head == 0
-        assert p.shape[1] == bkv_csz
         actual_bq_csz = p.shape[0] // num_q_heads_per_kv_head
-        assert v.shape == (bkv_csz, head_dim)
+        assert v.shape == (p.shape[1], head_dim)
         assert exp_m_diff.shape == (actual_bq_csz * num_q_heads_per_kv_head, 128)
         assert o_ref.shape == (actual_bq_csz * num_q_heads_per_kv_head, head_dim)
         pv = jnp.matmul(p, v, preferred_element_type=jnp.float32)
@@ -820,7 +872,7 @@ def _ragged_paged_attention_kernel_loop(
         q_ref = (
             bq_x2_ref.bitcast(jnp.uint32)
             .at[bq_sem_idx, kv_head_idx]
-            .reshape(bq_sz * num_q_heads_per_kv_head_per_packing, head_dim)
+            .reshape(bq_sz * num_q_heads_per_kv_head_per_packing, q_dim)
         )
         start *= num_q_heads_per_kv_head_per_packing
         sz *= num_q_heads_per_kv_head_per_packing
@@ -872,18 +924,11 @@ def _ragged_paged_attention_kernel_loop(
         return jnp.logical_and(mask, new_mask)
 
     def process(static_q_len=None):
+        actual_bq_sz, actual_bq_csz = _q_tile_rows(bq_sz, bq_csz, static_q_len)
         if static_q_len is None:
-            actual_bq_sz = bq_sz
             num_bq = cdiv(q_len, actual_bq_sz)
         else:
-            actual_bq_sz = min(bq_sz, static_q_len)
             num_bq = cdiv(static_q_len, actual_bq_sz)
-
-        # A short static width may not divide the compute tile; snap up to the
-        # width rather than to a divisor, which can collapse to single rows.
-        actual_bq_csz = min(bq_csz, actual_bq_sz)
-        if actual_bq_sz % actual_bq_csz != 0:
-            actual_bq_csz = actual_bq_sz
 
         def get_next_bq_ids(seq_idx, bq_idx, bq_sem_idx):
             next_bq_idx = bq_idx + 1
@@ -934,6 +979,10 @@ def _ragged_paged_attention_kernel_loop(
                     m_ref.at[kv_head_idx, pl.ds(lm_start, lm_size)][...] = (
                         sink_tiled.astype(out_dtype)
                     )
+            elif token_sink:
+                # m is seeded from the query lanes once this bq has arrived.
+                m_ref[...] = jnp.full_like(m_ref, -jnp.inf)
+                l_ref[...] = jnp.full_like(l_ref, 1.0)
             else:
                 l_ref[...] = jnp.full_like(l_ref, 0.0)
                 m_ref[...] = jnp.full_like(m_ref, -jnp.inf)
@@ -1013,6 +1062,13 @@ def _ragged_paged_attention_kernel_loop(
                 @pl.when(bkv_idx == start_bkv_idx)
                 def wait_cur_bq():
                     wait_fetch_bq(seq_idx, bq_idx, bq_sem_idx)
+                    if token_sink:
+                        lm_size = actual_bq_sz * num_q_heads_per_kv_head
+                        for kv_head_idx in range(actual_num_kv_heads):
+                            rows = load_bq(bq_sem_idx, kv_head_idx, 0, actual_bq_sz)
+                            m_ref.at[kv_head_idx, pl.ds(0, lm_size)][...] = (
+                                token_sink_rows(rows[:, head_dim:]).astype(out_dtype)
+                            )
 
                 # Wait for cur bkv
                 offset, update_sz = wait_fetch_bkv(seq_idx, bkv_idx, bkv_sem_idx)
@@ -1099,44 +1155,91 @@ def _ragged_paged_attention_kernel_loop(
                                     q_head_start : q_head_start + q_head_sz
                                 ]
 
-                            for kv_head_idx in range(actual_num_kv_heads):
-                                bk_c, bv_c = load_bkv(
-                                    bkv_sem_idx,
-                                    kv_head_idx,
-                                    bkv_start,
-                                    bkv_csz,
-                                )
-                                bq_c = load_bq(
-                                    bq_sem_idx, kv_head_idx, bq_start, actual_bq_csz
-                                )
-
-                                lm_slice_start = bq_start * num_q_heads_per_kv_head
-                                lm_slice_size = actual_bq_csz * num_q_heads_per_kv_head
-                                lm_slice = (
-                                    kv_head_idx,
-                                    pl.ds(lm_slice_start, lm_slice_size),
-                                )
-
-                                cur_p, cur_v, cur_exp_m_diff = (
-                                    flash_attention_step1_qk_softmax(
-                                        bq_c,
-                                        bk_c,
-                                        bv_c,
-                                        l_ref.at[lm_slice],
-                                        m_ref.at[lm_slice],
-                                        processed_q_len=processed_q_len + bq_start,
-                                        processed_kv_len=processed_kv_len + bkv_start,
-                                        effective_kv_len=effective_kv_len,
-                                        xai_temperature_reg=cur_xai_temp,
-                                        custom_mask_data=cur_mask_data,
+                            def compute_tile(*, with_rel_bias):
+                                # A tile that needs the bias is walked in
+                                # rel_csz-key sub-tiles; others stay whole.
+                                sub_csz = rel_csz if with_rel_bias else bkv_csz
+                                for kv_head_idx in range(actual_num_kv_heads):
+                                    bq_c = load_bq(
+                                        bq_sem_idx, kv_head_idx, bq_start, actual_bq_csz
                                     )
+                                    rel_r_c = None
+                                    if use_rel_lanes:
+                                        if with_rel_bias:
+                                            rel_r_c = bq_c[:, head_dim:]
+                                        bq_c = bq_c[:, :head_dim]
+
+                                    lm_slice_start = bq_start * num_q_heads_per_kv_head
+                                    lm_slice_size = (
+                                        actual_bq_csz * num_q_heads_per_kv_head
+                                    )
+                                    lm_slice = (
+                                        kv_head_idx,
+                                        pl.ds(lm_slice_start, lm_slice_size),
+                                    )
+
+                                    for sub_start in range(0, bkv_csz, sub_csz):
+                                        bk_c, bv_c = load_bkv(
+                                            bkv_sem_idx,
+                                            kv_head_idx,
+                                            bkv_start + sub_start,
+                                            sub_csz,
+                                        )
+                                        sub_mask_data = cur_mask_data
+                                        if (
+                                            sub_mask_data is not None
+                                            and sub_csz < bkv_csz
+                                        ):
+                                            sub_mask_data = cur_mask_data[
+                                                :, sub_start : sub_start + sub_csz
+                                            ]
+                                        cur_p, cur_v, cur_exp_m_diff = (
+                                            flash_attention_step1_qk_softmax(
+                                                bq_c,
+                                                bk_c,
+                                                bv_c,
+                                                l_ref.at[lm_slice],
+                                                m_ref.at[lm_slice],
+                                                processed_q_len=processed_q_len
+                                                + bq_start,
+                                                processed_kv_len=processed_kv_len
+                                                + bkv_start
+                                                + sub_start,
+                                                effective_kv_len=effective_kv_len,
+                                                xai_temperature_reg=cur_xai_temp,
+                                                custom_mask_data=sub_mask_data,
+                                                rel_r=rel_r_c,
+                                            )
+                                        )
+                                        flash_attention_step2_pv(
+                                            cur_p,
+                                            cur_v,
+                                            cur_exp_m_diff,
+                                            acc_ref.at[lm_slice],
+                                        )
+
+                            if rel_extent is None:
+                                compute_tile(with_rel_bias=False)
+                            else:
+                                # The bias is zero on a tile whose every
+                                # (query, key) distance lies outside
+                                # [0, extent); at long context that is nearly
+                                # every tile, and add_rel_bias costs more than
+                                # the attention itself.
+                                q_pos0 = processed_q_len + bq_start
+                                k_pos0 = processed_kv_len + bkv_start
+                                tile_in_extent = jnp.logical_and(
+                                    q_pos0 + actual_bq_csz - 1 >= k_pos0,
+                                    q_pos0 - k_pos0 - bkv_csz + 1 < rel_extent,
                                 )
-                                flash_attention_step2_pv(
-                                    cur_p,
-                                    cur_v,
-                                    cur_exp_m_diff,
-                                    acc_ref.at[lm_slice],
-                                )
+
+                                @pl.when(tile_in_extent)
+                                def _():
+                                    compute_tile(with_rel_bias=True)
+
+                                @pl.when(jnp.logical_not(tile_in_extent))
+                                def _():
+                                    compute_tile(with_rel_bias=False)
 
             # Load acc and calculate final output.
             acc = acc_ref[...]
@@ -1195,6 +1298,17 @@ def _ragged_paged_attention_kernel_loop(
             wait_update_kv_cache(bkv_sem_idx=i)
 
     ### ------- Kernel end ------- ###
+
+
+def _q_tile_rows(bq_sz, bq_csz, static_q_len):
+    """Query rows per block and per compute tile for a static or dynamic q_len."""
+    actual_bq_sz = bq_sz if static_q_len is None else min(bq_sz, static_q_len)
+    # A short static width may not divide the compute tile; snap up to the
+    # width rather than to a divisor, which can collapse to single rows.
+    actual_bq_csz = min(bq_csz, actual_bq_sz)
+    if actual_bq_sz % actual_bq_csz != 0:
+        actual_bq_csz = actual_bq_sz
+    return actual_bq_sz, actual_bq_csz
 
 
 def has_bank_conflicts(stride, distance=24, num_banks=32):
@@ -1393,6 +1507,9 @@ def static_validate_inputs(
     vmem_limit_bytes: int | None = None,
     skip_kv_mask: bool = False,
     attention_sink=None,
+    rel_r=None,
+    rel_proj=None,
+    token_sink=None,
 ):
     """Validate inputs to the RPA kernel statically."""
     q, k, v = queries, keys, values
@@ -1497,6 +1614,28 @@ def static_validate_inputs(
     if vmem_limit_bytes is not None and vmem_limit_bytes <= 0:
         raise ValueError(f"{vmem_limit_bytes=} must be positive.")
 
+    if (rel_r is None) != (rel_proj is None):
+        raise ValueError("rel_r and rel_proj must be given together.")
+    if rel_proj is not None:
+        if rel_r.shape[:2] != q.shape[:2] or rel_r.shape[2] != rel_proj.shape[0]:
+            raise ValueError(f"Mismatched {rel_r.shape=}, {rel_proj.shape=}.")
+        if rel_proj.shape[1] % 128 != 0:
+            raise ValueError(
+                f"{rel_proj.shape[1]=} (extent) must be a multiple of 128."
+            )
+        if soft_cap is not None or xai_temperature_len is not None:
+            raise ValueError(
+                "rel bias does not compose with soft_cap or xai temperature."
+            )
+        for block_sizes in (d_block_sizes, p_block_sizes, m_block_sizes):
+            if block_sizes is not None:
+                rel_sub_tile(block_sizes[3])  # raises when bkv_csz cannot be tiled
+    if token_sink is not None:
+        if token_sink.shape != q.shape[:2]:
+            raise ValueError(f"Expected {token_sink.shape=} to be {q.shape[:2]}.")
+        if attention_sink is not None:
+            raise ValueError("token_sink and attention_sink are exclusive.")
+
     del sm_scale
     del mask_value
     del q_scale
@@ -1504,7 +1643,6 @@ def static_validate_inputs(
     del v_scale
     del xai_temperature_len
     del skip_kv_mask
-    del attention_sink
 
 
 def dynamic_validate_inputs(
@@ -1806,6 +1944,9 @@ def ragged_paged_attention(
     distribution: jax.Array,  # i32[3]
     custom_mask: jax.Array | None,
     attention_sink: jax.Array | None = None,
+    rel_r: jax.Array | None = None,  # [max_num_tokens, actual_num_q_heads, rel_dim]
+    rel_proj: jax.Array | None = None,  # [rel_dim, extent]
+    token_sink: jax.Array | None = None,  # [max_num_tokens, actual_num_q_heads]
     *,
     causal: int = 1,
     sm_scale: float = 1.0,
@@ -1845,6 +1986,12 @@ def ragged_paged_attention(
       distribution: (i, j, k) decode/prefill/mixed sequence ranges.
       custom_mask: custom attention mask for speculative decoding.
       attention_sink: per-head sink logits for streaming inference.
+      rel_r: per-token query features of a learned relative-position bias,
+        pre-multiplied by sm_scale; requires ``rel_proj``.
+      rel_proj: bias table ``[rel_dim, extent]``; distance ``d`` in
+        ``[0, extent)`` adds ``rel_r[i, h] . rel_proj[:, d]`` to the score.
+      token_sink: per-token, per-head sink logits; exclusive with
+        ``attention_sink``.
       causal: 1 for causal mask. 0 for non-causal: apply ``custom_mask`` when
         given, else attend bidirectionally (every query sees all ``kv_lens``
         keys, still subject to ``sliding_window``).
@@ -1902,13 +2049,24 @@ def ragged_paged_attention(
         vmem_limit_bytes=vmem_limit_bytes,
         skip_kv_mask=skip_kv_mask,
         attention_sink=attention_sink,
+        rel_r=rel_r,
+        rel_proj=rel_proj,
+        token_sink=token_sink,
     )
 
     actual_num_q_heads = q.shape[1]
     actual_head_dim = q.shape[2]
     actual_num_kv_heads = k.shape[1]
     actual_num_q_heads_per_kv_head = actual_num_q_heads // actual_num_kv_heads
+    # The bias and per-token sinks ride in REL_LANES extra lanes of every query row.
+    use_rel_lanes = rel_proj is not None or token_sink is not None
+    rel_extent = None if rel_proj is None else rel_proj.shape[1]
 
+    if use_rel_lanes:
+        q = jnp.pad(
+            q, ((0, 0), (0, 0), (0, align_to(actual_head_dim, 128) - actual_head_dim))
+        )
+        q = pack_rel_lanes(q, rel_r, token_sink)
     q, kv, attention_sink = prepare_inputs(q, k, v, attention_sink)
     kv_cache_fused_processed = prepare_kv_cache_fused(kv_cache_fused)
 
@@ -1917,8 +2075,10 @@ def ragged_paged_attention(
         max_num_tokens,
         num_q_heads_per_kv_head_per_q_packing,
         q_packing,
-        head_dim,
+        q_dim,
     ) = q.shape
+    head_dim = kv_cache_fused_processed.shape[-1]
+    o_shape = (*q.shape[:-1], head_dim)
     page_size = kv_cache_fused_processed.shape[1]
     num_kv_heads_x2_per_kv_packing = kv_cache_fused_processed.shape[2]
     max_num_seqs = kv_lens.shape[0]
@@ -1959,6 +2119,7 @@ def ragged_paged_attention(
     def run_rpa_kernel(
         q,
         kv_cache,
+        o_init=None,  # rel-lane mode: previous output, aliased to this output
         *,
         bq_sz,
         bkv_sz,
@@ -1982,7 +2143,22 @@ def ragged_paged_attention(
                 if attention_sink is not None
                 else None
             ),  # attention_sink
+            (
+                pl.BlockSpec(memory_space=pltpu.VMEM)
+                if rel_extent is not None
+                else None
+            ),  # rel_table
+            (pl.BlockSpec(memory_space=pltpu.HBM) if use_rel_lanes else None),  # o_init
         ]
+        rel_window = None
+        rel_table = None
+        # The bias scratch holds one compute tile of query rows, as process() sizes it.
+        rel_bq_csz = _q_tile_rows(bq_sz, bq_csz, static_q_len)[1]
+        if rel_extent is not None:
+            rel_window = rel_window_width(
+                bkv_csz=rel_sub_tile(bkv_csz), bq_csz=rel_bq_csz
+            )
+            rel_table = build_rel_window_table(rel_proj, window=rel_window)
 
         out_specs = [
             pl.BlockSpec(memory_space=pltpu.HBM),
@@ -2004,6 +2180,12 @@ def ragged_paged_attention(
         )
 
         bo_double_buf = bq_double_buf
+        if use_rel_lanes:
+            # q carries the rel lanes; the output does not.
+            bo_double_buf = pltpu.VMEM(
+                (2, actual_num_kv_heads, bq_sz, *o_shape[2:]),
+                q.dtype,
+            )
 
         if not use_custom_mask:
             bkvmask_double_buf = None
@@ -2033,6 +2215,26 @@ def ragged_paged_attention(
             l_scratch,
             m_scratch,
             acc_scratch,
+            (
+                pltpu.VMEM(
+                    (rel_window // 128, rel_bq_csz * num_q_heads_per_kv_head, 128),
+                    jnp.float32,
+                )
+                if rel_extent is not None
+                else None
+            ),  # rel_g, lane-fold-major
+            (
+                pltpu.VMEM(
+                    (
+                        cdiv(rel_sub_tile(bkv_csz), 128),
+                        rel_bq_csz * num_q_heads_per_kv_head,
+                        128,
+                    ),
+                    jnp.float32,
+                )
+                if rel_extent is not None
+                else None
+            ),  # rel_bias, lane-fold-major
         ]
 
         scalar_prefetches = (
@@ -2045,6 +2247,10 @@ def ragged_paged_attention(
             init_sem_ids,
             init_bo_ids,
             init_bkv_update_ids,
+        )
+        # Alias indices count only the inputs actually passed (None is dropped).
+        o_init_input_idx = len(scalar_prefetches) + sum(
+            spec is not None for spec in in_specs[:-1]
         )
 
         scope_name = (
@@ -2075,6 +2281,9 @@ def ragged_paged_attention(
                 case=case,
                 skip_kv_mask=skip_kv_mask,
                 sliding_window_chunk_skip=_sliding_window_chunk_skip,
+                rel_extent=rel_extent,
+                rel_window=rel_window,
+                token_sink=token_sink is not None,
                 debug_mode=debug_mode,
             ),
             grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -2092,19 +2301,26 @@ def ragged_paged_attention(
             ),
             out_shape=(
                 [
-                    pltpu.HBM(shape=q.shape, dtype=q.dtype),
+                    pltpu.HBM(shape=o_shape, dtype=q.dtype),
                     pltpu.HBM(shape=kv_cache.shape, dtype=kv_cache.dtype),
                 ]
                 if tpu_version >= 7
                 else [
-                    jax.ShapeDtypeStruct(shape=q.shape, dtype=q.dtype),
+                    jax.ShapeDtypeStruct(shape=o_shape, dtype=q.dtype),
                     jax.ShapeDtypeStruct(shape=kv_cache.shape, dtype=kv_cache.dtype),
                 ]
             ),
-            input_output_aliases={
-                9: 0,  # q -> output
-                11: 1,  # kv_cache -> updated_kv_cache
-            },
+            input_output_aliases=(
+                {
+                    o_init_input_idx: 0,  # o_init -> output; q is wider than it
+                    11: 1,  # kv_cache -> updated_kv_cache
+                }
+                if use_rel_lanes
+                else {
+                    9: 0,  # q -> output
+                    11: 1,  # kv_cache -> updated_kv_cache
+                }
+            ),
             name=scope_name,
         )
 
@@ -2113,7 +2329,7 @@ def ragged_paged_attention(
         if tpu_version >= 7:
 
             @jax.jit
-            def run(scalar_prefetches, q, kv, kv_cache):
+            def run(scalar_prefetches, q, kv, kv_cache, o_init):
                 return kernel(
                     *scalar_prefetches,
                     pltpu.with_memory_space_constraint(q, pltpu.HBM),
@@ -2126,11 +2342,17 @@ def ragged_paged_attention(
                     ),
                     zero_mask,
                     attention_sink,
+                    rel_table,
+                    (
+                        pltpu.with_memory_space_constraint(o_init, pltpu.HBM)
+                        if o_init is not None
+                        else o_init
+                    ),
                 )
 
         else:
 
-            def run(scalar_prefetches, q, kv, kv_cache):
+            def run(scalar_prefetches, q, kv, kv_cache, o_init):
                 return kernel(
                     *scalar_prefetches,
                     q,
@@ -2139,13 +2361,15 @@ def ragged_paged_attention(
                     custom_mask,
                     zero_mask,
                     attention_sink,
+                    rel_table,
+                    o_init,
                 )
 
-        return run(scalar_prefetches, q, kv, kv_cache)
+        return run(scalar_prefetches, q, kv, kv_cache, o_init)
 
     def _prepare_block_sizes(block_sizes, case):
         if block_sizes is None:
-            return get_default_block_sizes(
+            sizes = get_default_block_sizes(
                 q.dtype,
                 kv_cache_fused_processed.dtype,
                 actual_num_q_heads,
@@ -2161,6 +2385,11 @@ def ragged_paged_attention(
                 sliding_window=sliding_window,
                 decode_query_size=decode_query_size,
             )
+            if rel_extent is not None:
+                sizes["bkv_sz"], sizes["bkv_csz"] = rel_block_sizes(
+                    sizes["bkv_sz"], sizes["bkv_csz"]
+                )
+            return sizes
 
         return {
             "bq_sz": block_sizes[0],
@@ -2185,35 +2414,32 @@ def ragged_paged_attention(
     if chunk_prefill_size is None:
         distribution = distribution.at[1].set(distribution[0])
 
-    # Decode-only
-    q, kv_cache_fused_processed = run_rpa_kernel(
-        q,
-        kv_cache_fused_processed,
-        **_prepare_block_sizes(d_block_sizes, RpaCase.DECODE),
-        static_q_len=decode_query_size,
-        case=RpaCase.DECODE,
-    )
-
+    cases = [(RpaCase.DECODE, d_block_sizes, decode_query_size)]
     if chunk_prefill_size is not None:
-        # Prefill-only
-        q, kv_cache_fused_processed = run_rpa_kernel(
+        cases.append((RpaCase.PREFILL, p_block_sizes, chunk_prefill_size))
+    cases.append((RpaCase.MIXED, m_block_sizes, None))
+
+    # Each case writes only its own sequences' rows; the output buffer is
+    # threaded through the calls. Without rel lanes, q itself is that buffer.
+    out = jnp.zeros(o_shape, q.dtype) if use_rel_lanes else None
+    for case, block_sizes, static_q_len in cases:
+        o, kv_cache_fused_processed = run_rpa_kernel(
             q,
             kv_cache_fused_processed,
-            **_prepare_block_sizes(p_block_sizes, RpaCase.PREFILL),
-            static_q_len=chunk_prefill_size,
-            case=RpaCase.PREFILL,
+            out,
+            **_prepare_block_sizes(block_sizes, case),
+            static_q_len=static_q_len,
+            case=case,
         )
-    # Mixed
-    q, kv_cache_fused_processed = run_rpa_kernel(
-        q,
-        kv_cache_fused_processed,
-        **_prepare_block_sizes(m_block_sizes, RpaCase.MIXED),
-        static_q_len=None,
-        case=RpaCase.MIXED,
-    )
+        if use_rel_lanes:
+            out = o
+        else:
+            q = o
+    if not use_rel_lanes:
+        out = q
 
     return (
-        prepare_outputs(q, actual_num_q_heads_per_kv_head, actual_head_dim),
+        prepare_outputs(out, actual_num_q_heads_per_kv_head, actual_head_dim),
         prepare_updated_kv_cache_fused(
             kv_cache_fused_processed, actual_num_kv_heads, actual_head_dim
         ),
