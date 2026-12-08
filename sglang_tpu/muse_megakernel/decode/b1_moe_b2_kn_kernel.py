@@ -1849,14 +1849,39 @@ def _kn_chip_sharded_impl(
                             if rpa_short_cfg is not None:
                                 eff_pre = () if rpa_one_blk else None
                             else:
-                                is_swab_pre = (
-                                    (rpa_cfg.loop_kind == "swabatch")
-                                    and (not getattr(rpa_cfg, "u4_flat", False))
-                                    and rpa_one_blk
-                                    and (rpa_cfg.shared_group_size == 0)
-                                    and (not (pg_ful_in_hbm if is_full else pg_swa_in_hbm))
+                                from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
+                                    _uses_ring4k_group,
                                 )
-                                eff_pre = pre_st_norm if is_swab_pre else None
+
+                                can_pre = (
+                                    rpa_one_blk
+                                    and (rpa_cfg.shared_group_size == 0)
+                                    and (rpa_cfg.loop_kind != "shared16")
+                                    and (not (pg_ful_in_hbm if is_full else pg_swa_in_hbm))
+                                    and (
+                                        not (
+                                            rpa_cfg.loop_kind == "swabatch"
+                                            and getattr(rpa_cfg, "u4_flat", False)
+                                        )
+                                    )
+                                    and (
+                                        not _uses_ring4k_group(
+                                            rpa_cfg,
+                                            decode_query_size=1,
+                                            kv_pack_dense2=rpa_kv_pack_dense2,
+                                            kv_pack_bd4=rpa_kv_pack_bd4,
+                                            probe=None,
+                                            b_tokens=rows,
+                                            max_num_seqs=kv_lens_ref.shape[0],
+                                        )
+                                    )
+                                )
+                                if not can_pre:
+                                    eff_pre = None
+                                elif rpa_cfg.loop_kind == "swabatch":
+                                    eff_pre = pre_st_norm
+                                else:
+                                    eff_pre = ()
 
                             def _rp_in_y1(*tail_refs) -> None:
                                 r_it = iter(tail_refs)
@@ -2470,12 +2495,13 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         else {}
     )
 
-    def _resolve_swa_plan(pg_in_hbm: bool) -> dict:
+    def _resolve_swa_plan(pg_in_hbm: bool, *, mode_override: str | None = None) -> dict:
         pg_kw = {"pg_in_hbm": pg_in_hbm} if _has_plan_pg_hbm else {}
         return _build_rpad_scope_plan(
             world_size=world_size, rows=rows, qkv_cols=qkv_cols, max_num_seqs=max_num_seqs,
             pages_per_seq=pps_swa, phys_page_rows=phys_swa, kv_dtype=kv_swa_bundle.dtype,
-            sliding_window=eff_sw_swa, rpa_mode_str=eff_mode_swa,
+            sliding_window=eff_sw_swa,
+            rpa_mode_str=(eff_mode_swa if mode_override is None else mode_override),
             kv_pack_dense2=kv_pack_dense2, kv_pack_bd4=kv_pack_bd4,
             shared_group_size=sh_grp_swa, has_shared_prefix=has_sh_swa,
             allow_large_b=allow_large_b, replicated=False,
@@ -2491,12 +2517,13 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         else k_summary_full
     )
 
-    def _resolve_ful_plan(pg_in_hbm: bool) -> dict:
+    def _resolve_ful_plan(pg_in_hbm: bool, *, mode_override: str | None = None) -> dict:
         pg_kw = {"pg_in_hbm": pg_in_hbm} if _has_plan_pg_hbm else {}
         return _build_rpad_scope_plan(
             world_size=world_size, rows=rows, qkv_cols=qkv_cols, max_num_seqs=max_num_seqs,
             pages_per_seq=pps_ful, phys_page_rows=phys_ful, kv_dtype=kv_full_bundle.dtype,
-            sliding_window=None, rpa_mode_str=rpa_mode_str_ful,
+            sliding_window=None,
+            rpa_mode_str=(rpa_mode_str_ful if mode_override is None else mode_override),
             kv_pack_dense2=kv_pack_dense2, kv_pack_bd4=kv_pack_bd4,
             shared_group_size=sh_grp_ful, has_shared_prefix=has_sh_ful,
             allow_large_b=allow_large_b, replicated=False,
@@ -2577,6 +2604,41 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         plan_swa = _resolve_swa_plan(False)
     if cand_pg_hbm_ful and pg_ful_stride == 0:
         plan_ful = _resolve_ful_plan(False)
+
+    def _has_slot_override(rm_str: str) -> bool:
+        for tok in rm_str.split(","):
+            tl = tok.strip().lower()
+            if (len(tl) >= 2 and tl[0] == "s" and tl[1:].isdigit()) or tl.startswith("slots"):
+                return True
+        return False
+
+    # TP=16 BD4 B<=64 1K (pps<=8): both SWA & Full run g>=8 swabatch; s3 trims 4->3 slots
+    # (-288.5 KB IMEM, -330 us 11/11, 0-ULP) while leaving 8K/256K ring4k (pps>8) at s4.
+    if (
+        world_size == 16
+        and rows <= 64
+        and kv_pack_bd4
+        and pps_swa <= 8
+        and pps_ful <= 8
+        and pg_swa_stride == 0
+        and pg_ful_stride == 0
+        and (not _has_slot_override(rpa_mode_str_swa))
+        and (not _has_slot_override(rpa_mode_str_ful))
+        and plan_swa["one_blk"]
+        and plan_ful["one_blk"]
+        and plan_swa["cfg"].loop_kind == "swabatch"
+        and plan_ful["cfg"].loop_kind == "swabatch"
+        and plan_swa["cfg"].swabatch_group_size >= 8
+        and plan_ful["cfg"].swabatch_group_size >= 8
+        and plan_swa["cfg"].num_slots == 4
+        and plan_ful["cfg"].num_slots == 4
+    ):
+        plan_swa = _resolve_swa_plan(
+            False, mode_override=(f"{eff_mode_swa},s3" if eff_mode_swa else "s3")
+        )
+        plan_ful = _resolve_ful_plan(
+            False, mode_override=(f"{rpa_mode_str_ful},s3" if rpa_mode_str_ful else "s3")
+        )
     pg_swa_input_hbm = pg_swa_stride > 0
     pg_swa_in_hbm = (pg_swa_stride > 0) and (not use_swa_compact)
     pg_ful_in_hbm = pg_ful_stride > 0
