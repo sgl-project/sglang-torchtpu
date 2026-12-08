@@ -41,14 +41,11 @@ CONFIG["server_args"].update(
         "tpu_compile_bs": [1, 8, 16, 32, 64],
         "tpu_compile_tokens": [1024, 2048, 4096, 8192],
         "reasoning_parser": "inkling",
-        "tool_call_parser": "inkling",
+        "tool_call_parser": "inkling2",
     }
 )
 CONFIG["runtime_env"].update(
     {
         "LIBTPU_INIT_ARGS": "--xla_tpu_user_reserved_hbm_bytes=8589934592",
-        "SGLANG_TPU_INKLING2_NVFP4_EXPERTS": "1",
-        "SGLANG_TPU_FUSED_MOE_PERMUTE_DENSE_THRESHOLD": "1024",
-        "SGLANG_TPU_FUSED_MOE_SC_GATHER_MIN_ROWS": "1024",
     }
 )

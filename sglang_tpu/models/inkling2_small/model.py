@@ -22,11 +22,6 @@ from torch import nn
 
 from sglang.srt.configs.inkling2 import Inkling2MMConfig, Inkling2ModelConfig
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
-from sglang.srt.layers.layer_boundary.ops import (
-    _dp_scatter_step,
-    dp_gather,
-    to_dp_local,
-)
 from sglang.srt.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
@@ -60,9 +55,6 @@ logger = logging.getLogger(__name__)
 _QKVR_PROJECTIONS = ("wq_du", "wk_dv", "wv_dv", "wr_du", "gate_attn", "attn_sink_proj")
 _ATTN_RES_EPS = 1e-6
 _L2_CLIP_EPS = 1e-6
-# Prefill-sized batches route 1/tp of the rows per rank; below this the gather costs more.
-# Arbitrary; measured only at 8192.
-_SHARDED_ROUTE_MIN_TOKENS = 1024
 
 
 def _rms(x: torch.Tensor, eps: float) -> torch.Tensor:
@@ -415,14 +407,12 @@ class Inkling2Attention(nn.Module):
             parallel_group="attn_tp",
             prefix=add_prefix("qkvr", prefix),
         )
-        # Under DP attention the sum stays inside this DP group's attention-TP ranks.
         self.wo_ud = RowParallelLinear(
             heads * self.head_dim,
             config.hidden_size,
             bias=False,
             reduce_results=True,
             parallel_group="attn_tp",
-            use_dp_attention_reduce=is_dp_attention_enabled(),
             prefix=add_prefix("wo_ud", prefix),
         )
         rel_extent = config.sliding_window_size if is_local else config.rel_extent
@@ -536,10 +526,6 @@ class Inkling2MoE(nn.Module):
         self, config: Inkling2ModelConfig, layer_id: int, quant_config, prefix: str
     ):
         super().__init__()
-        if config.n_shared_experts:
-            raise NotImplementedError(
-                "Inkling2 shared experts are not served on TPU yet"
-            )
         self.num_experts = config.n_routed_experts
         self.top_k = config.num_experts_per_tok
         self.route_scale = config.route_scale
@@ -552,12 +538,6 @@ class Inkling2MoE(nn.Module):
         )
         self.selection_bias = nn.Parameter(
             torch.zeros(self.num_experts, dtype=torch.float32), requires_grad=False
-        )
-        # A buffer (graph input) keeps the rank out of the traced graph.
-        self.register_buffer(
-            "_route_rank",
-            torch.tensor([get_parallel().attn_tp_rank], dtype=torch.int32),
-            persistent=False,
         )
         self.experts = FusedMoE(
             num_experts=self.num_experts,
@@ -589,30 +569,10 @@ class Inkling2MoE(nn.Module):
             router_logits=logits,
         )
 
-    def _route_sharded(self, x: torch.Tensor) -> StandardTopKOutput:
-        """_route on this rank's 1/tp of the rows, gathered: routing is per row, so bit-identical."""
-        group = get_parallel().attn_tp_group
-        rows = x.shape[0] // group.world_size
-        mine = (
-            x.view(group.world_size, rows, x.shape[-1])
-            .index_select(0, self._route_rank)
-            .squeeze(0)
-        )
-        topk = self._route(mine)
-        return StandardTopKOutput(
-            topk_weights=group.all_gather(topk.topk_weights, dim=0),
-            topk_ids=group.all_gather(topk.topk_ids, dim=0),
-            router_logits=None,
-        )
-
     def forward(
         self, x: torch.Tensor, num_token_non_padded: Optional[torch.Tensor]
     ) -> torch.Tensor:
-        tp = get_parallel().attn_tp_size
-        if tp > 1 and x.shape[0] >= _SHARDED_ROUTE_MIN_TOKENS and x.shape[0] % tp == 0:
-            topk = self._route_sharded(x)
-        else:
-            topk = self._route(x)
+        topk = self._route(x)
         if num_token_non_padded is not None:
             # Bucket-padding rows hold stale values; under EP they must not reach the experts.
             pad = (torch.arange(x.shape[0], device=x.device) >= num_token_non_padded)[
@@ -679,17 +639,7 @@ class Inkling2DecoderLayer(nn.Module):
             )
         attention = self.attn_sconv(self.attn(sources, positions, forward_batch))
         mlp_input = state.mlp_input_normed(self.layer_id, attention, self.mlp_norm)
-        if is_dp_attention_enabled():
-            # Experts run on every DP group's tokens; sconv state is per request, so scatter back first.
-            # Gathered padding rows are zero, so no pad mask (the local count would mask other groups).
-            moe_out = to_dp_local(
-                _dp_scatter_step,
-                forward_batch,
-                self.mlp(dp_gather(mlp_input, forward_batch), None),
-            )
-        else:
-            moe_out = self.mlp(mlp_input, forward_batch.num_token_non_padded)
-        mlp = self.mlp_sconv(moe_out)
+        mlp = self.mlp_sconv(self.mlp(mlp_input, forward_batch.num_token_non_padded))
         state.finalize_layer(self.layer_id, attention, mlp)
 
 
@@ -700,7 +650,6 @@ class Inkling2TextModel(nn.Module):
         self.embed_tokens = VocabParallelEmbedding(
             config.padded_vocab_size,
             config.hidden_size,
-            use_attn_tp_group=is_dp_attention_enabled(),
             prefix=add_prefix("embed_tokens", prefix),
         )
         self.embed_norm = Inkling2RMSNorm(config.hidden_size, config.rms_norm_eps)
@@ -719,9 +668,6 @@ class Inkling2TextModel(nn.Module):
             pre_affine=config.final_norm_pre_affine,
             out_dtype=torch.bfloat16,
         )
-        # Draft features: the residual partial entering each listed layer; the layer
-        # count stands for the final-norm hidden.
-        self.layers_to_capture: list[int] = []
 
     def embed(self, input_ids):
         return self.embed_norm(self.embed_tokens(input_ids))
@@ -729,16 +675,9 @@ class Inkling2TextModel(nn.Module):
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
         hidden = self.embed(input_ids) if input_embeds is None else input_embeds
         state = _AttnResState(self.attn_res, hidden)
-        captures = []
-        for i, layer in enumerate(self.layers):
-            if i in self.layers_to_capture:
-                captures.append(state.partial.to(torch.bfloat16))
+        for layer in self.layers:
             layer(state, positions, forward_batch)
-        hidden = self.norm(state.output())
-        if not self.layers_to_capture:
-            return hidden
-        captures.append(hidden)
-        return hidden, captures
+        return self.norm(state.output())
 
 
 class _NormalizedEmbedding(nn.Module):
@@ -785,9 +724,6 @@ class _Inkling2LogitsProcessor(LogitsProcessor):
 class Inkling2ForConditionalGeneration(nn.Module):
     """Inkling2 on TPU: text decoder."""
 
-    # Decode and verify embed inside the compiled decoder graph.
-    decode_embeds_in_language_model = True
-
     def __init__(self, config: Inkling2MMConfig, quant_config=None, prefix: str = ""):
         super().__init__()
         if quant_config is not None and not isinstance(
@@ -798,6 +734,8 @@ class Inkling2ForConditionalGeneration(nn.Module):
             raise ValueError(
                 "Inkling2 attention residuals do not support pipeline parallelism"
             )
+        if is_dp_attention_enabled():
+            raise ValueError("Inkling2 on TPU does not support DP attention yet")
         text = config.text_config
         self.config, self.text_config, self.quant_config = config, text, quant_config
         self.llm = Inkling2TextModel(text, quant_config, add_prefix("llm", prefix))
@@ -819,34 +757,11 @@ class Inkling2ForConditionalGeneration(nn.Module):
     def get_attention_sliding_window_size(self) -> int:
         return self.text_config.sliding_window_size - 1
 
-    @property
-    def capture_aux_hidden_states(self) -> bool:
-        return bool(self.llm.layers_to_capture)
-
-    def set_dspark_layers_to_capture(self, layer_ids: list[int]) -> None:
-        num_layers = len(self.llm.layers)
-        if (
-            not layer_ids
-            or layer_ids != sorted(set(layer_ids))
-            or layer_ids[0] < 0
-            or layer_ids[-1] != num_layers
-        ):
-            raise ValueError(
-                "Inkling2 draft feature layers must be sorted, unique, and end "
-                f"with {num_layers}, the post-final-norm hidden state"
-            )
-        self.llm.layers_to_capture = list(layer_ids[:-1])
-
     def _forward_text(
         self, input_ids, positions, forward_batch: ForwardBatch, input_embeds=None
     ):
         hidden = self.llm(input_ids, positions, forward_batch, input_embeds)
-        aux = None
-        if self.capture_aux_hidden_states:
-            hidden, aux = hidden
-        return self.logits_processor(
-            input_ids, hidden, self.lm_head, forward_batch, aux
-        )
+        return self.logits_processor(input_ids, hidden, self.lm_head, forward_batch)
 
     @torch.no_grad()
     def forward(
@@ -865,13 +780,12 @@ class Inkling2ForConditionalGeneration(nn.Module):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
         params = dict(self.named_parameters())
-        num_layers = self.text_config.num_hidden_layers
         loaded: set[str] = set()
         for checkpoint_name, tensor in weights:
             if checkpoint_name.startswith("model.visual."):
                 continue
             name = _param_name(checkpoint_name)
-            if name is None or _beyond_layers(name, num_layers):
+            if name is None:
                 continue
             for shard, projection in enumerate(_QKVR_PROJECTIONS):
                 if f".attn.{projection}." in name:
@@ -912,21 +826,10 @@ class Inkling2ForConditionalGeneration(nn.Module):
         )
         # Narrow to this rank's experts first: the conversions below then touch 1/EP of the stack.
         tensor = _ep_slice(tensor, self.text_config.n_routed_experts)
-        if (
-            precision == "fp8_block"
-        ):  # stored ready to use: FP8 weights and their block scales
-            _copy_expert_slice(params[name], tensor)
-            loaded.add(name)
-            return
         if precision == "nvfp4_packed":
             self._load_packed_nvfp4(params, prefix, leaf, tensor, loaded)
             return
-        if precision == "nvfp4":
-            dequantized = self._take_nvfp4(prefix, leaf, tensor)
-            if dequantized is None:
-                return
-            leaf, tensor = dequantized
-        elif precision == "mxfp8":
+        if precision == "mxfp8":
             # Weight and its UE8M0 scale may arrive in either order.
             self._pending[name] = tensor
             weight_leaf = leaf.removesuffix("_scale")
@@ -942,7 +845,7 @@ class Inkling2ForConditionalGeneration(nn.Module):
         target = prefix + leaf
         if leaf.startswith("w13"):
             tensor = _deinterleave_gate_up(tensor)
-        if precision in ("nvfp4", "mxfp8"):
+        if precision == "mxfp8":
             tensor, scale_inv = _quant_block_fp8(tensor)
             _copy_expert_slice(params[target + "_scale_inv"], scale_inv)
             loaded.add(target + "_scale_inv")
@@ -971,21 +874,6 @@ class Inkling2ForConditionalGeneration(nn.Module):
         _copy_expert_slice(params[prefix + leaf], tensor)
         loaded.add(prefix + leaf)
 
-    def _take_nvfp4(self, prefix, leaf, tensor):
-        """(weight leaf, BF16 [E, N, K]) once weight, block scale, amax and denominator arrived."""
-        weight_leaf = leaf.split("_weight", 1)[0] + "_weight"
-        self._pending[prefix + leaf] = tensor
-        parts = [
-            prefix + weight_leaf + s
-            for s in ("", "_scale", "_amax", "_outer_scale_denominator")
-        ]
-        if any(p not in self._pending for p in parts):
-            return None
-        weight, scale, amax, den = (self._pending.pop(p) for p in parts)
-        return weight_leaf, _dequant_nvfp4(
-            weight, scale, amax.float() / den.float().reshape(-1)[0]
-        )
-
 
 def _param_name(checkpoint_name: str) -> Optional[str]:
     """Model parameter for a checkpoint tensor, None for the vision tower."""
@@ -997,17 +885,6 @@ def _param_name(checkpoint_name: str) -> Optional[str]:
     name = name.replace("llm.embed.weight", "llm.embed_tokens.weight")
     name = name.replace(".mlp.gate.bias", ".mlp.selection_bias")
     return name
-
-
-def _beyond_layers(name: str, num_layers: int) -> bool:
-    """Tensors of layers cut by a num_hidden_layers override."""
-    if ".layers." in name:
-        return int(name.split(".layers.", 1)[1].split(".", 1)[0]) >= num_layers
-    if ".attn_res.attn_queries." in name:  # attn_queries.{i} belongs to layer i + 1
-        return int(name.rsplit(".", 1)[1]) + 1 >= num_layers
-    if ".attn_res.mlp_queries." in name:
-        return int(name.rsplit(".", 1)[1]) >= num_layers
-    return False
 
 
 def _is_derived_param(name: str) -> bool:
@@ -1042,36 +919,6 @@ def _dequant_mxfp8(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     """FP8 E4M3 [E, N, K] with UE8M0 scales [E, N, K/32] -> BF16."""
     factor = torch.exp2(scale.to(torch.float32) - 127.0)
     w = weight.to(torch.float32).unflatten(-1, (-1, 32)) * factor.unsqueeze(-1)
-    return w.flatten(-2).to(torch.bfloat16)
-
-
-_E2M1 = (
-    0.0,
-    0.5,
-    1.0,
-    1.5,
-    2.0,
-    3.0,
-    4.0,
-    6.0,
-    -0.0,
-    -0.5,
-    -1.0,
-    -1.5,
-    -2.0,
-    -3.0,
-    -4.0,
-    -6.0,
-)
-
-
-def _dequant_nvfp4(
-    weight: torch.Tensor, scale: torch.Tensor, global_scale: torch.Tensor
-) -> torch.Tensor:
-    """Packed E2M1 [E, N, K/2] (low nibble first), FP8 block-16 scales [E, N, K/16] -> BF16."""
-    codes = torch.stack((weight & 0xF, weight >> 4), -1).flatten(-2).long()
-    vals = torch.tensor(_E2M1)[codes].unflatten(-1, (-1, 16))
-    w = vals * scale.float().unsqueeze(-1) * global_scale.reshape(-1, 1, 1, 1)
     return w.flatten(-2).to(torch.bfloat16)
 
 

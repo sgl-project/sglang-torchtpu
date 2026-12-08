@@ -28,7 +28,7 @@ def _model(precision, ep_rank):
         quant_config=types.SimpleNamespace(expert_precision=lambda prefix: precision),
         _pending={},
     )
-    for fn in ("_load_experts", "_load_packed_nvfp4", "_take_nvfp4"):
+    for fn in ("_load_experts", "_load_packed_nvfp4"):
         setattr(
             self,
             fn,
