@@ -326,7 +326,6 @@ def create_flashmla_backend(runner):
 
 @register_attention_backend("fa3")
 def create_flashattention_v3_backend(runner):
-
     major, minor = get_device_capability()
     if not _is_musa:
         assert (
@@ -633,11 +632,17 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
                 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
                     ShortConvHybridAttnBackend,
                 )
-                from sglang.srt.layers.attention.linear.short_conv_backend import (
-                    ShortConvAttnBackend,
-                )
 
-                linear_attn_backend = ShortConvAttnBackend(runner)
+                if is_tpu():
+                    from sglang_tpu.attention_short_conv import TpuShortConvAttnBackend
+
+                    linear_attn_backend = TpuShortConvAttnBackend(runner)
+                else:
+                    from sglang.srt.layers.attention.linear.short_conv_backend import (
+                        ShortConvAttnBackend,
+                    )
+
+                    linear_attn_backend = ShortConvAttnBackend(runner)
                 hybrid_backend_cls = ShortConvHybridAttnBackend
             else:
                 linear_attn_backend = Mamba2AttnBackend(runner)
