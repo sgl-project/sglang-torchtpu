@@ -158,6 +158,11 @@ class RequestTable:
             self.req_index_to_mamba_index_mapping = torch.zeros(
                 self._num_rows, dtype=torch.int32, device=device
             )
+            self.req_index_to_mamba_index_mapping_cpu: Optional[torch.Tensor] = (
+                torch.zeros(self._num_rows, dtype=torch.int32, device="cpu")
+                if str(device) == "cpu"
+                else None
+            )
             if tracking.extra_buffer:
                 # int64, as the slot tensors written into it.
                 self.req_index_to_mamba_ping_pong_track_buffer_mapping = torch.zeros(
@@ -289,6 +294,8 @@ class RequestTable:
         # The generation stays monotonic across a reset.
         if self.holds_state_slots:
             self.req_index_to_mamba_index_mapping.zero_()
+            if getattr(self, "req_index_to_mamba_index_mapping_cpu", None) is not None:
+                self.req_index_to_mamba_index_mapping_cpu.zero_()
             if self.enable_mamba_extra_buffer:
                 self.req_index_to_mamba_ping_pong_track_buffer_mapping.zero_()
         for hook in self._clear_hooks:

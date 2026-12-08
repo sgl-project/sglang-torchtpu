@@ -130,6 +130,7 @@ from sglang_tpu.experimental.speculative.spec_ops import (
     accept_top_k_candidates_step,
     build_verify_tokens,
     finalize_accept,
+    gather_future_bucket_state,
     live_result_rows,
     pad_state_rows,
     rank_digest,
@@ -150,6 +151,7 @@ from sglang_tpu.experimental.speculative.spec_utils import (
     pad_rows,
     padded_h2d,
 )
+from sglang_tpu.host_metadata_cache import HostMetadataCache
 from sglang_tpu.mamba_pool import (
     TpuMambaPool,
     committed_read_offsets,
@@ -276,6 +278,7 @@ class TpuSpecWorker(BaseSpecWorker):
             mambaish_config(target_worker.model_runner.model_config) is not None
         )
         self._bucket: BucketState | None = None
+        self._host_metadata_cache = HostMetadataCache()
         # hash_uniforms counter; every TP rank advances it identically, once per sampled step.
         self._rng_step = torch.zeros((1,), dtype=torch.int64).to(self.device)
         self._accept_threshold_single = get_spec().speculative_accept_threshold_single
@@ -602,7 +605,7 @@ class TpuSpecWorker(BaseSpecWorker):
             + [
                 ((pbs,), dtype)
                 for pbs in bucket_sizes
-                for dtype in (torch.int64, torch.int32, torch.float32)
+                for dtype in (torch.int64, torch.int32, torch.float32, torch.bool)
             ]
             + [((pbs, 1), torch.float32) for pbs in bucket_sizes]
             + [
@@ -1162,7 +1165,11 @@ class TpuSpecWorker(BaseSpecWorker):
     def _forward_decode(
         self, batch: ScheduleBatch, *, grammar_barrier: Callable[[], None] | None = None
     ) -> GenerationBatchResult:
-        bs = batch.seq_lens.shape[0]
+        bs = (
+            batch.seq_lens.shape[0]
+            if batch.seq_lens is not None
+            else batch.seq_lens_cpu.shape[0]
+        )
         self._activate_draft_steps(bs)
         padded_bs = self._decode_bucket(batch, bs)
         verify_input = TpuSpecVerifyInput.from_batch(
@@ -1221,7 +1228,6 @@ class TpuSpecWorker(BaseSpecWorker):
             and bucket.state.seq_lens.shape[0] == padded_bs
         ):
             return bucket
-        state = self.get_spec_state(batch)
         req_pool_indices = verify_input.req_pool_indices
         assert req_pool_indices.dtype == batch.req_pool_indices.dtype
         sampling_info = batch.sampling_info
@@ -1229,9 +1235,37 @@ class TpuSpecWorker(BaseSpecWorker):
         sampled = not sampling_info.is_all_greedy
         # Host rows padded to the local bucket; DP attention may run a larger one.
         params = sampling_info.host_params_at(padded_bs) if sampled else {}
-        bonus_tokens, seq_lens, draft_carry = pad_state_rows(
-            state.bonus_tokens, state.seq_lens, state.draft_carry, padded_bs
+        spec_info = getattr(batch, "spec_info", None)
+        deferred_fm = (
+            spec_info.tpu_deferred_future_map
+            if isinstance(spec_info, HostPaddedDraftInput)
+            else None
         )
+        if deferred_fm is not None:
+            spec_info.tpu_deferred_future_map = None
+            bonus_tokens, seq_lens = gather_future_bucket_state(
+                deferred_fm.output_tokens_buf,
+                deferred_fm.new_seq_lens_buf,
+                req_pool_indices,
+            )
+            draft_carry = None
+        else:
+            state = self.get_spec_state(batch)
+            bonus_tokens, seq_lens, draft_carry = pad_state_rows(
+                state.bonus_tokens, state.seq_lens, state.draft_carry, padded_bs
+            )
+        h2d_cache = getattr(self, "_host_metadata_cache", None)
+        if h2d_cache is None:
+            h2d_cache = HostMetadataCache()
+            self._host_metadata_cache = h2d_cache
+        # The plan pads with the reserved pool row 0, which no live request holds.
+        req_pool_indices_cpu = getattr(verify_input, "req_pool_indices_cpu", None)
+        if req_pool_indices_cpu is not None and req_pool_indices_cpu.device.type == "cpu":
+            live_mask = h2d_cache.get_by_value(
+                "live_mask", req_pool_indices_cpu != 0, self.device
+            )
+        else:
+            live_mask = req_pool_indices != 0
         return BucketState(
             key=batch.req_pool_indices,
             state=SpecState(
@@ -1240,21 +1274,28 @@ class TpuSpecWorker(BaseSpecWorker):
                 req_pool_indices=req_pool_indices,
                 draft_carry=draft_carry,
             ),
-            # The plan pads with the reserved pool row 0, which no live request holds.
-            live_mask=req_pool_indices != 0,
+            live_mask=live_mask,
             temperatures=(
-                params["temperatures"].view(-1).to(self.device, non_blocking=True)
+                h2d_cache.get_by_value(
+                    "temperatures", params["temperatures"].view(-1), self.device
+                )
                 if sampled
                 else None
             ),
             top_ks=(
-                params["top_ks"].to(self.device, non_blocking=True) if sampled else None
+                h2d_cache.get_by_value("top_ks", params["top_ks"], self.device)
+                if sampled
+                else None
             ),
             top_ps=(
-                params["top_ps"].to(self.device, non_blocking=True) if sampled else None
+                h2d_cache.get_by_value("top_ps", params["top_ps"], self.device)
+                if sampled
+                else None
             ),
             min_ps=(
-                params["min_ps"].to(self.device, non_blocking=True) if sampled else None
+                h2d_cache.get_by_value("min_ps", params["min_ps"], self.device)
+                if sampled
+                else None
             ),
             **(_sampled_row_filters(sampling_info) if sampled else {}),
         )
@@ -1304,7 +1345,15 @@ class TpuSpecWorker(BaseSpecWorker):
     ) -> None:
         """The active step's forwards and syncs in order on idle rows: draft, verify, commit."""
         # Padded rows have req_pool_indices 0; no temperatures means the greedy draft.
-        live_mask = state.req_pool_indices != 0
+        h2d_cache = getattr(self, "_host_metadata_cache", None)
+        if h2d_cache is None:
+            h2d_cache = HostMetadataCache()
+            self._host_metadata_cache = h2d_cache
+        live_mask = h2d_cache.get_by_layout(
+            ("idle_live_mask", state.req_pool_indices.shape[0]),
+            lambda: torch.zeros(state.req_pool_indices.shape[0], dtype=torch.bool),
+            state.req_pool_indices.device,
+        )
         idle_bucket = BucketState(
             key=state.req_pool_indices,
             state=state,
@@ -1589,6 +1638,13 @@ class TpuSpecWorker(BaseSpecWorker):
             self.device, runner.spec_algorithm, runner.req_to_token_pool
         )
         with torch.no_grad():
+            for pbs in self._b_bucketer().buckets:
+                warmup_compiled_op(
+                    gather_future_bucket_state,
+                    future_map.output_tokens_buf,
+                    future_map.new_seq_lens_buf,
+                    torch.zeros((pbs,), dtype=torch.int64).to(self.device),
+                )
             for bs in range(1, max_bs + 1):
                 indices = torch.zeros((bs,), dtype=torch.int64).to(self.device)
                 # Decode relays [:bs] views of finalize_accept's outputs at each bucket

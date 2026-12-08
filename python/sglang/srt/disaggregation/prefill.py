@@ -1895,15 +1895,21 @@ class SchedulerDisaggregationPrefillMixin:
                 state_ids = self.token_to_kv_pool_allocator.state_ids(
                     self.req_to_token_pool.state_sub_pool
                 )
-                return [
-                    state_ids.ids(
-                        self.req_to_token_pool.req_index_to_mamba_index_mapping[
-                            req.kv.req_pool_idx
-                        ]
+                mapping_cpu = (
+                    None
+                    if state_ids.read_v2p is not None
+                    else getattr(
+                        self.req_to_token_pool,
+                        "req_index_to_mamba_index_mapping_cpu",
+                        None,
                     )
-                    .cpu()
-                    .numpy()
-                ]
+                )
+                mapping = (
+                    mapping_cpu
+                    if mapping_cpu is not None
+                    else self.req_to_token_pool.req_index_to_mamba_index_mapping
+                )
+                return [state_ids.ids(mapping[req.kv.req_pool_idx]).cpu().numpy()]
 
             def _swa_payload(sub_pool=None):
                 storage = kv_storage_of(

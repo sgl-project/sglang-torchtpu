@@ -22,7 +22,11 @@ if TYPE_CHECKING:
 
 
 def write_mamba_index_mapping(
-    mapping: torch.Tensor, rows: List[int], mamba_indices: Optional[torch.Tensor]
+    mapping: torch.Tensor,
+    rows: List[int],
+    mamba_indices: Optional[torch.Tensor],
+    *,
+    cpu_mapping: Optional[torch.Tensor] = None,
 ) -> None:
     """``mapping[rows] = mamba_indices`` without making the host wait.
 
@@ -42,13 +46,21 @@ def write_mamba_index_mapping(
         # Device rows: indexing a device tensor with a Python list syncs the host.
         row_ids = async_h2d(rows, dtype=torch.int64, device=mapping.device)
         mapping[row_ids] = mamba_indices.to(device=mapping.device, dtype=mapping.dtype)
+        if cpu_mapping is not None and rows:
+            cpu_mapping[rows] = mamba_indices.to(
+                device="cpu", dtype=cpu_mapping.dtype
+            )
         return
     num_rows = mapping.shape[0]
     index = torch.zeros(num_rows, dtype=torch.int64)
     values = torch.zeros(num_rows, dtype=mapping.dtype)
     if rows:
-        index[: len(rows)] = torch.tensor(rows, dtype=torch.int64)
-        values[: len(rows)] = mamba_indices.to(dtype=mapping.dtype)
+        row_t = torch.tensor(rows, dtype=torch.int64)
+        val_t = mamba_indices.to(dtype=mapping.dtype)
+        index[: len(rows)] = row_t
+        values[: len(rows)] = val_t
+        if cpu_mapping is not None:
+            cpu_mapping[row_t] = val_t
     mapping.index_copy_(
         0,
         index.to(mapping.device, non_blocking=True),
@@ -220,7 +232,10 @@ class StateStorage:
             else torch.stack([req.kv.mamba_pool_idx for req in reqs])
         )
         write_mamba_index_mapping(
-            table.req_index_to_mamba_index_mapping, rows, mamba_indices
+            table.req_index_to_mamba_index_mapping,
+            rows,
+            mamba_indices,
+            cpu_mapping=getattr(table, "req_index_to_mamba_index_mapping_cpu", None),
         )
         if tracking:
             ping_pong_tensor = (

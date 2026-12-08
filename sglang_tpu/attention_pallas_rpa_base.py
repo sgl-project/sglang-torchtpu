@@ -1277,12 +1277,17 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             query_lens=query_lens,
         )
 
-        # Gather only the strided page-slot columns [bs, pages_per_seq] (one
-        # slot per page), not the full [bs, max_ctx] row.
-        page_cols = self._host_page_columns(pages_per_seq, self._page_stride)
-        per_seq = req_to_token[req_pool_indices[:, None], page_cols[None, :]]
-        page_indices = (per_seq // self._page_stride).to(torch.int32)
-        page_indices = page_indices.reshape(bs * pages_per_seq).contiguous()
+        # Share the page-table gather + H2D across backends on the same
+        # req_to_token_pool (e.g. target verify and draft steps): when
+        # req_to_token._version and req_pool_indices are unchanged, reuse both
+        # CPU and device page_indices in O(bs) without re-gathering or H2D.
+        page_indices, page_indices_dev = self._get_page_indices_metadata(
+            req_to_token=req_to_token,
+            req_pool_indices=req_pool_indices,
+            bs=bs,
+            pages_per_seq=pages_per_seq,
+            device=device,
+        )
 
         # Sliding-window attention uses a separate KV pool. Translate full-pool
         # page indices through the CPU mapping before uploading or reusing them.
@@ -1315,9 +1320,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             kv_lens_pending=kv_lens_pending,
             cu_q_lens=cu_q_lens,
             cu_kv_lens=cu_kv_lens,
-            page_indices=self._value_metadata(
-                name="page_indices", value=page_indices, device=device
-            ),
+            page_indices=page_indices_dev,
             distribution=distribution,
             active_num_tokens=active_num_tokens,
             swa_page_indices=swa_page_indices,
@@ -1327,6 +1330,66 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             decode_query_size=decode_query_size,
             segments=segments,
         )
+
+    def _get_page_indices_metadata(
+        self,
+        *,
+        req_to_token: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        bs: int,
+        pages_per_seq: int,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build or reuse CPU and device ``page_indices`` across shared-pool backends."""
+        if self._host_metadata_cache is None:
+            page_cols = self._host_page_columns(pages_per_seq, self._page_stride)
+            per_seq = req_to_token[req_pool_indices[:, None], page_cols[None, :]]
+            page_indices = (
+                (per_seq // self._page_stride)
+                .to(torch.int32)
+                .reshape(bs * pages_per_seq)
+                .contiguous()
+            )
+            return page_indices, page_indices.to(device, non_blocking=True)
+
+        shared = getattr(self.req_to_token_pool, "_tpu_page_indices_cache", None)
+        if shared is None:
+            shared = {}
+            self.req_to_token_pool._tpu_page_indices_cache = shared
+
+        pool_key = (id(req_to_token), pages_per_seq, self._page_stride, str(device))
+        entry = shared.get(pool_key)
+        table_ver = req_to_token._version
+        if entry is not None:
+            cached_ver, cached_rows, cached_cpu, cached_dev, h2d_cache = entry
+            if (
+                cached_ver == table_ver
+                and cached_rows.shape == req_pool_indices.shape
+                and torch.equal(cached_rows, req_pool_indices)
+            ):
+                return cached_cpu, cached_dev
+        else:
+            h2d_cache = HostMetadataCache()
+
+        page_cols = self._host_page_columns(pages_per_seq, self._page_stride)
+        per_seq = req_to_token[req_pool_indices[:, None], page_cols[None, :]]
+        page_indices = (
+            (per_seq // self._page_stride)
+            .to(torch.int32)
+            .reshape(bs * pages_per_seq)
+            .contiguous()
+        )
+        page_indices_dev = h2d_cache.get_by_value(
+            "page_indices", page_indices, device
+        )
+        shared[pool_key] = (
+            table_ver,
+            req_pool_indices.clone(),
+            page_indices,
+            page_indices_dev,
+            h2d_cache,
+        )
+        return page_indices, page_indices_dev
 
     def _host_page_columns(self, pages_per_seq: int, page_size: int) -> torch.Tensor:
         """Cached ``[pages_per_seq]`` req_to_token columns, one per page."""
