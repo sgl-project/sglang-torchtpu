@@ -13,8 +13,8 @@ Every point runs fp8 weights and KV with 128-token pages and 4096-token prefill
 chunks, MTP (topk 1) at InferenceX's golden acceptance length, the MoE ring kernel
 with decode on the model path (megakernel off), and a raiden host tier that also holds
 KDA states, with a KDA checkpoint at every prefill chunk. c32 also splits the
-index-key cache, with libtpu's SparseCore all-gather offload off (SPARSE_CORE_FIX),
-and drops the KDA checkpoints taken during decode.
+index-key cache under one SPMD program (--use-spmd-compile), and drops the KDA
+checkpoints taken during decode.
 """
 
 import argparse
@@ -30,7 +30,9 @@ CONTEXT_LENGTH = 1048576
 # (speculative_num_steps; K + 1 draft tokens), SPEED-Bench coding, thinking on.
 GOLDEN_AL = {1: 1.86, 2: 2.52, 3: 3.00, 4: 3.35, 5: 3.60, 6: 3.79, 7: 3.93, 8: 3.99}
 
-# The SparseCore-offloaded all-gathers return wrong data in the index-split decode graph.
+# The SparseCore-offloaded all-gathers return wrong data when the ranks run different
+# programs (google-pytorch/torch_tpu#7450), as the split cache's ranks do
+# without --use-spmd-compile.
 SPARSE_CORE_FIX = " --xla_tpu_enable_sparse_core_collective_offload_all_gather=false"
 
 
@@ -48,7 +50,7 @@ class Profile(NamedTuple):
     state_ratio: float | None = None  # host KDA states, x KDA slots (None: host_ratio)
     track_interval: int | None = None  # decode tokens per KDA checkpoint (None: 256)
     compile_bs: tuple[int, ...] | None = None  # decode buckets (None: 1..running)
-    spmd_compile: bool = False  # unsplit cache only: compile once, broadcast the result
+    spmd_compile: bool = False  # compile once on one rank, broadcast the result
 
 
 PROFILES = {
@@ -113,6 +115,9 @@ PROFILES = {
         track_interval=CONTEXT_LENGTH,
         # Host RAM grows with every decode program: 1..32 does not fit.
         compile_bs=(*range(1, 21), 24, 28, 32),
+        # One program on every rank: the split's per-rank programs broke libtpu's
+        # SparseCore all-gather offload.
+        spmd_compile=True,
     ),
 }
 
@@ -122,7 +127,7 @@ MEASURED = {
     4: "C4u_c4_real_l3_ring_full",
     8: "K2ts_c8_real_l3_ring_full",
     16: "C16_S2ts_kda1400_bf16_real_l3_ring_full",
-    32: "R10_c32_mr32_combo_real_l3_ring_full_ixsplit",
+    32: "R11_c32_mr32_combo_real_l3_ring_full_ixsplit_spmd",
 }
 
 
@@ -174,10 +179,12 @@ def config_for(conc, *, simulate_acceptance=True, spmd_compile=True):
     )
     if p.track_interval is not None:
         args["mamba_track_interval"] = p.track_interval
-    if p.shards == 1:
-        # Unsplit cache: scattered prefill input off (SPMD slices rows at a rank offset).
+    spmd = p.spmd_compile and spmd_compile
+    if p.shards == 1 or spmd:
+        # Scattered prefill input off: it slices rows at a rank offset, a constant of
+        # each rank's program, so SPMD cannot share it.
         args["enable_attn_tp_input_scattered"] = False
-        args["use_spmd_compile"] = p.spmd_compile and spmd_compile
+        args["use_spmd_compile"] = spmd
     env.update(
         {
             "SGLANG_TIMEOUT_KEEP_ALIVE": "900",  # outlast the client's pooled connections
@@ -205,7 +212,8 @@ def config_for(conc, *, simulate_acceptance=True, spmd_compile=True):
     if p.index_split:
         assert p.shards == 8, "the index split's exact prefill exchange needs 8 shards"
         env["SGLANG_TPU_DSA_INDEX_KV_SHARD"] = "1"
-        env["LIBTPU_INIT_ARGS"] += SPARSE_CORE_FIX
+        if not spmd:  # per-rank programs: keep the offload off
+            env["LIBTPU_INIT_ARGS"] += SPARSE_CORE_FIX
     if p.state_ratio is not None:
         env["SGLANG_TPU_HICACHE_STATE_RATIO"] = str(p.state_ratio)
     if schedule:
