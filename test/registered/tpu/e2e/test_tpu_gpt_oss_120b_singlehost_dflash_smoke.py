@@ -99,6 +99,9 @@ LAUNCH_ENV = {
         "--speculative-algorithm DFLASH "
         f"--speculative-draft-model-path {DRAFT_MODEL_PATH} "
         f"--speculative-dflash-block-size {DFLASH_BLOCK_SIZE} "
+        # The request-features gate sends grammar requests; the recipe defaults
+        # to --grammar-backend none, and the last flag wins.
+        "--grammar-backend xgrammar "
         "--enable-custom-logit-processor"
     ),
 }
