@@ -55,6 +55,9 @@ CONFIG["runtime_env"]["LIBTPU_INIT_ARGS"] += (
     " --xla_tpu_enable_latency_hiding_scheduler=true"
 )
 CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_EP_DISPATCH"] = "push"
+# K32Z experts (the checkpoint's FP4 codes and per-32 scales, lossless) on the
+# K512 push path; overrides the AgentX base's K512.
+CONFIG["runtime_env"]["SGLANG_TPU_DSV41_EXPERT_FORMAT"] = "k32z"
 
 # Host-path keys (per-c, not universal; see the universal file): scheduler
 # ingress under DP attention as a control-broadcast handshake through shared memory

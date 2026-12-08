@@ -79,6 +79,9 @@ CONFIG["runtime_env"]["LIBTPU_INIT_ARGS"] += (
     " --xla_mosaic_unsafe_allow_multicore_remote_dma=true"
 )
 CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_EP_DISPATCH"] = "push"
+# K32Z experts (the checkpoint's FP4 codes and per-32 scales, lossless) on the
+# K512 push path; overrides the AgentX base's K512.
+CONFIG["runtime_env"]["SGLANG_TPU_DSV41_EXPERT_FORMAT"] = "k32z"
 # Scheduling: 18 verify rounds per prefill step instead of 17.
 CONFIG["server_args"]["prefill_decode_interval"] = 17
 
