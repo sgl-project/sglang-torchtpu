@@ -222,7 +222,26 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         swa_tokens = self.swa_page_size * sum(
             1 for r in requests if r.kv.kv_committed_len % self.swa_page_size == 0
         )
-        self.evict_to_free_tokens(tree_cache, max(num_tokens, swa_tokens))
+        if (
+            tree_cache is not None
+            and tree_cache.supports_prefix_sharing()
+            and (
+                self.full_available_size() < num_tokens
+                or self.swa_available_size() < swa_tokens
+            )
+        ):
+            from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+
+            # Each pool evicts only its own shortfall: a step that crosses a
+            # window page only must not evict reusable full-attention prefixes.
+            tree_cache.evict_for_alloc(
+                KVDemand(
+                    full_tokens=num_tokens,
+                    window_tokens={
+                        name: swa_tokens for name in self.window_pool_names()
+                    },
+                )
+            )
         return (
             self.full_available_size() >= num_tokens
             and self.swa_available_size() >= swa_tokens
@@ -1119,6 +1138,13 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
 
 def is_swa_req_ring(allocator) -> bool:
     return isinstance(allocator, SWATokenToKVPoolAllocator) and allocator.swa_req_ring
+
+
+def finer_window_pages(allocator) -> bool:
+    """Whether ``allocator`` pages its window pool finer than its full pool."""
+    return (
+        isinstance(allocator, SWATokenToKVPoolAllocator) and allocator.finer_swa_pages
+    )
 
 
 def window_page_size_of(allocator) -> int:

@@ -796,12 +796,13 @@ class KVCacheConfigurator:
     def _check_finer_swa_page(self, swa_page_size: int) -> None:
         """Refuse what a window page finer than the full page does not handle.
 
-        The radix tree keeps, locks and evicts a prefix's window KV in whole
-        full pages; speculative decoding allocates window rows with the full
-        side; a streaming-session rewind keeps its partial full page and reuses
-        the row without the window pages past it; P/D transfers register the
-        window buffer at the full page; the tail release has no rank-local
-        conversion for CP-sharded padded rows.
+        Only the unified radix tree on its Python core aligns a request's window
+        cursor to its full page before an insert; host and external tiers copy
+        window KV in full pages; speculative decoding allocates window rows with
+        the full side; a streaming-session rewind keeps its partial full page
+        and reuses the row without the window pages past it; P/D transfers
+        register the window buffer at the full page; the tail release has no
+        rank-local conversion for CP-sharded padded rows.
         """
         what = f"SWA page {swa_page_size} finer than the full page"
         if swa_page_size % self.swa_widening:
@@ -814,8 +815,23 @@ class KVCacheConfigurator:
             raise ValueError(f"{what} does not support --disaggregation-mode")
         if is_cp_sharded_padded():
             raise ValueError(f"{what} does not support a CP-sharded padded KV layout")
-        if not get_memory().disable_radix_cache:
-            raise ValueError(f"{what} requires --disable-radix-cache")
+        memory = get_memory()
+        if not memory.disable_radix_cache:
+            tiers = {
+                "--enable-hierarchical-cache": memory.enable_hierarchical_cache,
+                "--enable-lmcache": memory.enable_lmcache,
+                "--enable-flexkv": memory.enable_flexkv,
+                "--enable-unified-cache-external-linker": (
+                    memory.enable_unified_cache_external_linker
+                ),
+                "--enable-session-radix-cache": memory.enable_session_radix_cache,
+                "--radix-cache-backend": bool(memory.radix_cache_backend),
+            }
+            for flag, enabled in tiers.items():
+                if enabled:
+                    raise ValueError(
+                        f"{what} does not support {flag} with the radix cache on"
+                    )
         if get_spec().speculative_algorithm is not None:
             raise ValueError(f"{what} does not support speculative decoding")
         if get_serving().enable_streaming_session:

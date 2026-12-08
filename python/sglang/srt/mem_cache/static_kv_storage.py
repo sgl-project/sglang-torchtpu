@@ -453,6 +453,7 @@ class StaticKVStorage:
         eviction_interval: int = 1,
         tracking: Optional[TrackingAdvance] = None,
         window_sub_pool: Optional[str] = None,
+        retire_page_size: Optional[int] = None,
     ) -> None:
         if tracking is not None:
             advance_tracking(self, req, tracking)
@@ -465,7 +466,7 @@ class StaticKVStorage:
             req,
             frontier,
             sliding_window_size=window,
-            page_size=window_page_size_of(self._allocator),
+            page_size=retire_page_size or window_page_size_of(self._allocator),
             req_to_token_pool=self.requests,
             token_to_kv_pool_allocator=self._allocator,
             supports_prefix_sharing=shares_prefixes,

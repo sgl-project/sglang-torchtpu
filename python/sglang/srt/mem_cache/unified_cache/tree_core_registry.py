@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache.allocator.swa import finer_window_pages
 from sglang.srt.mem_cache.kv.plan import (
     TREE_STATE,
     TREE_TOKEN,
@@ -103,6 +104,10 @@ def _python_only_reason(params: CacheInitParams, name: str) -> Optional[str]:
         return "the configured components require the Python TreeCore"
     if params.component_registry_override:
         return "custom components require the Python TreeCore"
+    if finer_window_pages(params.token_to_kv_pool_allocator):
+        # SWAComponent aligns a request's window cursor to the tree page before
+        # an insert; a native core asserts on the finer cursor.
+        return "an SWA pool paged finer than the full page requires the Python TreeCore"
     if not any(slot.family == TREE_WINDOW for slot in params.tree_slots or ()):
         return None
     features = _TREE_CORE_FEATURES.get(name, frozenset())

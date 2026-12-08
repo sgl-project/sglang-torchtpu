@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 
+from sglang.srt.mem_cache.allocator.swa import finer_window_pages
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams, EvictResult
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.radix_cache import RadixCache
@@ -21,6 +22,13 @@ class PureSWARadixCache(RadixCache):
     """
 
     def __init__(self, params: CacheInitParams):
+        if not params.disable and finer_window_pages(params.token_to_kv_pool_allocator):
+            # Only UnifiedRadixCache aligns a request's window cursor to the
+            # tree page before an insert.
+            raise ValueError(
+                "a pure sliding-window model with an SWA pool paged finer than "
+                "the full page requires --disable-radix-cache"
+            )
         super().__init__(params)
         self.sliding_window_size = params.sliding_window_size
 

@@ -395,12 +395,23 @@ class TestSWAWindowPage(CustomTestCase):
             padded=False,
             swa_page=512,
             widening=4,
+            **memory,
         ):
+            memory = {
+                "disable_radix_cache": radix_off,
+                "enable_hierarchical_cache": False,
+                "enable_lmcache": False,
+                "enable_flexkv": False,
+                "enable_unified_cache_external_linker": False,
+                "enable_session_radix_cache": False,
+                "radix_cache_backend": None,
+                **memory,
+            }
             with mock.patch.multiple(
                 kvc_module,
                 get_disagg=lambda: SimpleNamespace(disaggregation_mode=pd),
                 is_cp_sharded_padded=lambda: padded,
-                get_memory=lambda: SimpleNamespace(disable_radix_cache=radix_off),
+                get_memory=lambda: SimpleNamespace(**memory),
                 get_spec=lambda: SimpleNamespace(speculative_algorithm=algorithm),
                 get_serving=lambda: SimpleNamespace(enable_streaming_session=streaming),
             ):
@@ -414,8 +425,16 @@ class TestSWAWindowPage(CustomTestCase):
                     configurator._check_finer_swa_page(swa_page)
 
         check()
+        check(radix_off=False)
         for kwargs, message in (
-            ({"radix_off": False}, "--disable-radix-cache"),
+            (
+                {"radix_off": False, "enable_hierarchical_cache": True},
+                "--enable-hierarchical-cache",
+            ),
+            (
+                {"radix_off": False, "radix_cache_backend": "custom"},
+                "--radix-cache-backend",
+            ),
             ({"algorithm": "EAGLE"}, "speculative decoding"),
             ({"streaming": True}, "--enable-streaming-session"),
             ({"pd": "decode"}, "--disaggregation-mode"),

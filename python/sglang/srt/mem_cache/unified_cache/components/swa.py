@@ -5,6 +5,10 @@ from typing import TYPE_CHECKING, Callable, Optional, Sequence
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache.allocator.swa import (
+    finer_window_pages,
+    window_page_size_of,
+)
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
     IncLockRefResult,
@@ -20,7 +24,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransferResult,
 )
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
-from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
+from sglang.srt.mem_cache.kv.plan import TREE_STATE, TREE_WINDOW
 from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeComponentDeviceSlot,
     FreeComponentHostSlot,
@@ -46,6 +50,7 @@ from sglang.srt.mem_cache.unified_cache.components.base import (
     next_component_uuid,
     windows_stand_alone,
 )
+from sglang.srt.utils.common import ceil_align
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
@@ -93,6 +98,15 @@ class SWAComponent(TreeComponent):
         )
         if slot.window is None or slot.window <= 0:
             raise ValueError("SWAComponent requires a positive window in its slot")
+        if finer_window_pages(params.token_to_kv_pool_allocator) and any(
+            s.family == TREE_STATE for s in params.tree_slots or ()
+        ):
+            # Finish rounds the window cursor up to a tree page, past the
+            # checkpoint - window floor a state checkpoint's match needs live.
+            raise ValueError(
+                "a window page finer than the tree page does not support a "
+                "tree that caches recurrent states"
+            )
 
         super().__init__(cache, params, slot)
         # The host pool of the slot's HiCache copies: the window sub-pool's
@@ -120,6 +134,9 @@ class SWAComponent(TreeComponent):
         self.full_window_pages = (
             self.sliding_window_size + params.page_size - 1
         ) // params.page_size
+        # The window pool pages finer than the tree, so a request retires its
+        # window to the tree page wherever an insert reads its cursor.
+        self._finer_window_pages = finer_window_pages(params.token_to_kv_pool_allocator)
         # HiCache state: set to host SWA pool when HiCache enabled
         self._swa_kv_pool_host = None
         # The running device-eviction walk's leaf-collapse mode.
@@ -1035,9 +1052,10 @@ class SWAComponent(TreeComponent):
     ) -> Optional[int]:
         # Unfinished requests can already have an SWA-evicted prefix; preserve
         # that boundary so insertion creates a tombstone instead of live SWA KV.
-        insert_params.set_evicted_seqlen(
-            self.component_type, req.kv.get_evicted_seqlen(self.window_sub_pool)
-        )
+        window_start = req.kv.get_evicted_seqlen(self.window_sub_pool)
+        if self._finer_window_pages and is_finished:
+            window_start = self._retire_to_tree_page(req, token_ids_len=token_ids_len)
+        insert_params.set_evicted_seqlen(self.component_type, window_start)
         if (
             self.demotes_final_windows or self.cap_media_anchors
         ) and req.swa_stale_window_floor is None:
@@ -1062,6 +1080,40 @@ class SWAComponent(TreeComponent):
         insert_params.swa_branching_seqlen = branching_seqlen
         return effective_cache_len
 
+    def _retire_to_tree_page(self, req: Req, *, token_ids_len: int) -> int:
+        """The window cursor a finished request's insert reads, on a tree page.
+
+        Decode retires the window in finer pages, so the cursor may stop inside
+        a tree page. The request reads no more of its window: free its live rows
+        up to the next tree page the insert reaches, or up to the insert's end
+        when fewer than a window of rows would stay live past a retired gap (a
+        match cannot end on such a leaf). Past the insert, the request keeps its cursor and
+        the release frees those rows.
+        """
+        assert req.kv.window_evict_floor <= req.kv.cache_protected_len, (
+            "a window page finer than the tree page does not support "
+            "prefill-aware sliding windows"
+        )
+        page_size = self.tree_core.page_size
+        window_page_size = window_page_size_of(self.cache.token_to_kv_pool_allocator)
+        lo = max(
+            req.kv.get_evicted_seqlen(self.window_sub_pool),
+            req.kv.window_dead_lo(window_page_size),
+        )
+        end = token_ids_len // page_size * page_size
+        hi = ceil_align(lo, page_size)
+        if (
+            req.kv.cache_protected_len < lo < end
+            and end - hi < self.sliding_window_size
+        ):
+            # Retired rows sit below lo, so the leaf's live run starts at hi.
+            hi = end
+        if lo < hi <= end:
+            rows = self.cache.req_to_token_pool.req_to_token[req.kv.req_pool_idx, lo:hi]
+            self.cache.token_to_kv_pool_allocator.free_swa_segment(rows, start_pos=lo)
+            req.kv.set_evicted_seqlen(self.window_sub_pool, hi)
+        return hi
+
     def _free_out_of_window_slots(self, req: Req, pre_len: int) -> None:
         if self.sliding_window_size is None:
             return
@@ -1083,6 +1135,11 @@ class SWAComponent(TreeComponent):
             retain_floor=retain_floor,
             window_sub_pool=self.window_sub_pool,
             shares_prefixes=True,
+            # An unfinished insert reads the cursor while the request still
+            # needs its window, so the cursor must already sit on a tree page.
+            retire_page_size=self.tree_core.page_size
+            if self._finer_window_pages
+            else None,
         )
 
     def free_out_of_window_slots(
