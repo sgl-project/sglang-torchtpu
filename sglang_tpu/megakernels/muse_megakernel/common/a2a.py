@@ -95,6 +95,14 @@ _SEM = pl.BlockSpec(memory_space=pltpu.SEMAPHORE)
 _SMEM = pl.BlockSpec(memory_space=pltpu.SMEM)
 
 
+def _in_hbm(x):
+    """x pinned to HBM: DMAs outlive the kernels, and the compiler may otherwise move a small
+    buffer through VMEM between them (a copy the in-flight DMAs never see)."""
+    if isinstance(x, jax.ShapeDtypeStruct):
+        return pltpu.HBM(shape=x.shape, dtype=x.dtype)
+    return pltpu.with_memory_space_constraint(x, pltpu.HBM)
+
+
 def _exclusive_cumsum(x, axis: int = 0):
     return jnp.cumsum(x, axis=axis) - x
 
@@ -278,7 +286,8 @@ def sort_rows(x8, xs, rows):
     ts = x8.shape[0]
     p = rows.shape[0]
     b = SORT_ROWS
-    sb = UNPACK_ROWS  # shuffle block
+    # shuffle block: a 1024-row chunk leaves 128 own rows per rank at tp=8
+    sb = min(UNPACK_ROWS, ts)
     if p % b or ts % sb or x8.shape[1:] != (X_SUB, LANE):
         raise ValueError(
             f"{p} pairs / rows {x8.shape}: [k * {b}] / [k * {sb}, {X_SUB}, {LANE}]"
@@ -646,9 +655,9 @@ def dispatch(pl_: A2APlan, bounds, me, xs8, cap: int, max_seg: int, back_row):
     return pl.pallas_call(
         kernel,
         out_shape=(
-            jax.ShapeDtypeStruct((cap,) + xs8.shape[1:], xs8.dtype),
-            jax.ShapeDtypeStruct((n_pairs,) + back_row.shape, back_row.dtype),
-            jax.ShapeDtypeStruct(xs8.shape, xs8.dtype),
+            _in_hbm(jax.ShapeDtypeStruct((cap,) + xs8.shape[1:], xs8.dtype)),
+            _in_hbm(jax.ShapeDtypeStruct((n_pairs,) + back_row.shape, back_row.dtype)),
+            _in_hbm(jax.ShapeDtypeStruct(xs8.shape, xs8.dtype)),
         )
         + (pltpu.SemaphoreType.DMA(()),) * (nc + 3),
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -693,8 +702,8 @@ def combine(pl_: A2APlan, bounds, j: int, me, yw, max_seg: int, back, recv, sent
     return pl.pallas_call(
         kernel,
         out_shape=(
-            jax.ShapeDtypeStruct(back.shape, back.dtype),
-            jax.ShapeDtypeStruct(yw.shape, yw.dtype),
+            _in_hbm(jax.ShapeDtypeStruct(back.shape, back.dtype)),
+            _in_hbm(jax.ShapeDtypeStruct(yw.shape, yw.dtype)),
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
@@ -704,10 +713,11 @@ def combine(pl_: A2APlan, bounds, j: int, me, yw, max_seg: int, back, recv, sent
         # yw comes back aliased: the buffer the DMAs read, to keep until the last wait
         input_output_aliases={3: 0, 2: 1},
         # the mesh for remote DMAs comes with a collective id; no barrier is taken
+        # no has_side_effects: the exported serving program's SPMD partitioner rejects a
+        # side-effecting custom call without a sharding; the outputs feed the last wait
         compiler_params=pltpu.CompilerParams(
             collective_id=SP_COMBINE_COLLECTIVE_ID,
             allow_collective_id_without_custom_barrier=True,
-            has_side_effects=True,
         ),
         name="sp_moe_combine",
     )(pl_.comb_seg, me, yw, back, recv, sent)
@@ -741,17 +751,16 @@ def wait_rows(out, counts, sems, *keep):
 
     return pl.pallas_call(
         kernel,
-        out_shape=jax.ShapeDtypeStruct(out.shape, out.dtype),
+        out_shape=_in_hbm(jax.ShapeDtypeStruct(out.shape, out.dtype)),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             in_specs=[_HBM] + [_SEM] * m + [_HBM] * len(keep),
             out_specs=_HBM,
         ),
         input_output_aliases={1: 0},
-        # keep operands are never read: side effects stop XLA dropping them (and their lifetime)
-        compiler_params=pltpu.CompilerParams(has_side_effects=True),
+        # keep operands are never read: as operands they stay alive until this wait runs
         name="sp_moe_wait",
-    )(counts, out, *sems, *keep)
+    )(counts, out, *sems, *map(_in_hbm, keep))
 
 
 # ===== decode megakernel (decode/spep) =====

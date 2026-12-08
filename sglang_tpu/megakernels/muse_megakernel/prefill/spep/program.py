@@ -213,9 +213,10 @@ def build_forward(c: PFConfig, axis: str = "model"):
             # staged packing: -2.3 ms of w2 on tpu7x 8192 rows; fp8's 16 MiB rhs tiles leave no
             # VMEM for it. A staged w13 prologue (whole-tile loads, in-register transpose) lost
             # 1.7 / 3.7 ms at 4096 / 8192 rows.
+            # out_row_tiles needs tile_n == size_n: SMALL_TILES (rows <= 1024) splits the columns
             return gmm(
                 act, w2, s2, out_row_tiles=True, out_prev=yw,
-                out_row_tiles_staged=kind == "fp4",
+                out_row_tiles_staged=kind == "fp4", tiles=EXPERT_TILES[kind],
             )  # fmt: skip
         x = a2a.repack_rows(x8, scale, lo, hi)
         act = gmm(x, w13, s13, f"silu_chunks:{chunk}", packed=True, tiles=tiles)
