@@ -212,6 +212,18 @@ def resolve_device_accept_seq_lens_tpu(
     if uses_host_batch(batch) and _keeps_committed_host_lens(batch.spec_info):
         # The verify window was planned from the committed host lengths; reading
         # the published lengths back would reintroduce the sync it avoids.
+        if (
+            is_experimental_chain(future_map.spec_algo)
+            and not future_map.need_topk
+            and not future_map.need_hidden_states
+            and batch.seq_lens_cpu is not None
+        ):
+            # Defer both FutureMap gathers (seq_lens + bonus_tokens) so
+            # _bucket_state executes them fused with padding at [padded_bs].
+            batch.spec_info.tpu_deferred_future_map = future_map
+            future_map.tpu_handed_off_draft = batch.spec_info
+            batch.seq_lens = batch.seq_lens_cpu
+            return True
         batch.seq_lens = future_map.new_seq_lens_buf[batch.spec_info.future_indices]
         return True
     # Candidate locations gate device routing. This also resolves the spec

@@ -2281,11 +2281,21 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             state_ids = self.token_to_kv_pool_allocator.state_ids(
                 self.req_to_token_pool.state_sub_pool
             )
-            indices = state_ids.ids(
-                self.req_to_token_pool.req_index_to_mamba_index_mapping[
-                    decode_req.req.kv.req_pool_idx
-                ]
+            mapping_cpu = (
+                None
+                if non_blocking_metadata or state_ids.read_v2p is not None
+                else getattr(
+                    self.req_to_token_pool,
+                    "req_index_to_mamba_index_mapping_cpu",
+                    None,
+                )
             )
+            mapping = (
+                mapping_cpu
+                if mapping_cpu is not None
+                else self.req_to_token_pool.req_index_to_mamba_index_mapping
+            )
+            indices = state_ids.ids(mapping[decode_req.req.kv.req_pool_idx])
             return [indices if non_blocking_metadata else indices.cpu().numpy()]
 
         def _swa_payload(sub_pool=None):
