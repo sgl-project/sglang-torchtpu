@@ -175,22 +175,37 @@ def build_disagg_eagle_input(
     )
 
     assert is_experimental_chain(batch.spec_algorithm), batch.spec_algorithm
+    reset_checkpoints = True
     if pd_decode_draft_prefill():
         # The draft prompt pass writes the draft KV and the carry.
         get_pd_draft_prefiller()(batch)
     else:
         dsa_topk = [req.output_dsa_topk_indices for req in batch.reqs]
-        get_pd_carry_seeder()(
-            batch.req_pool_indices_cpu,
-            torch.stack([req.hidden_states_tensor for req in batch.reqs]),
-            # With index sharing the prefill ships each request's DSA top-k too.
-            torch.stack(dsa_topk) if all(t is not None for t in dsa_topk) else None,
-        )
+        mamba_slots_cpu = _pd_checkpoint_slots_cpu(batch)
+        seeder = get_pd_carry_seeder()
+        if mamba_slots_cpu is not None:
+            seeder(
+                batch.req_pool_indices_cpu,
+                torch.stack([req.hidden_states_tensor for req in batch.reqs]),
+                # With index sharing the prefill ships each request's DSA top-k too.
+                torch.stack(dsa_topk) if all(t is not None for t in dsa_topk) else None,
+                mamba_slots_cpu=mamba_slots_cpu,
+            )
+            reset_checkpoints = False
+        else:
+            seeder(
+                batch.req_pool_indices_cpu,
+                torch.stack([req.hidden_states_tensor for req in batch.reqs]),
+                # With index sharing the prefill ships each request's DSA top-k too.
+                torch.stack(dsa_topk) if all(t is not None for t in dsa_topk) else None,
+            )
     draft_input = HostPaddedChainDraftInput(
         bonus_tokens=last_tokens_tensor,
         new_seq_lens=batch.seq_lens.to(torch.int64),
     )
-    return _relay_disagg_seed(batch, draft_input, future_map)
+    return _relay_disagg_seed(
+        batch, draft_input, future_map, reset_checkpoints=reset_checkpoints
+    )
 
 
 def build_disagg_block_input(
@@ -222,13 +237,22 @@ def build_disagg_block_input(
 
 
 def _relay_disagg_seed(
-    batch: ScheduleBatch, draft_input: HostPaddedDraftInput, future_map: FutureMap
+    batch: ScheduleBatch,
+    draft_input: HostPaddedDraftInput,
+    future_map: FutureMap,
+    *,
+    reset_checkpoints: bool = True,
 ) -> HostPaddedDraftInput:
     """Publish and stash the seed by pool row, as core's PD seed builders do."""
     from sglang.srt.managers.overlap_utils import RelayPayload
 
     assert batch.enable_overlap
-    _reset_pd_checkpoints(batch)
+    if reset_checkpoints:
+        _reset_pd_checkpoints(batch)
+    if batch.req_pool_indices.device.type == "cpu":
+        batch.req_pool_indices = batch.req_pool_indices.to(
+            batch.device, non_blocking=True
+        )
     draft_input.future_indices = batch.req_pool_indices
     future_map.publish(draft_input.future_indices, batch.seq_lens)
     future_map.stash(
@@ -237,21 +261,27 @@ def _relay_disagg_seed(
     return draft_input
 
 
-def _reset_pd_checkpoints(batch: ScheduleBatch) -> None:
-    # The transferred GDN state lands in each slot's own row, but a reused decode
-    # slot keeps its previous read offset; prebuilt skips extend's reset.
+def _pd_checkpoint_slots_cpu(batch: ScheduleBatch) -> torch.Tensor | None:
+    """CPU mamba slot IDs to reset for a PD prebuilt batch, or None."""
     from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
     from sglang_tpu.mamba_pool import TpuMambaPool
 
     pool = batch.req_to_token_pool
     if not isinstance(pool, HybridReqToTokenPool):
-        return
+        return None
     mamba_pool = pool.mamba_pool
     assert isinstance(mamba_pool, TpuMambaPool), type(mamba_pool)
-    if mamba_pool.checkpoint_read_offsets is not None:
-        mamba_pool.clear_slots(
-            torch.stack([req.kv.mamba_pool_idx.reshape(()) for req in batch.reqs])
-        )
+    if mamba_pool.checkpoint_read_offsets is None:
+        return None
+    return torch.stack([req.kv.mamba_pool_idx.reshape(()) for req in batch.reqs])
+
+
+def _reset_pd_checkpoints(batch: ScheduleBatch) -> None:
+    # The transferred GDN state lands in each slot's own row, but a reused decode
+    # slot keeps its previous read offset; prebuilt skips extend's reset.
+    slots = _pd_checkpoint_slots_cpu(batch)
+    if slots is not None:
+        batch.req_to_token_pool.mamba_pool.clear_slots(slots)
 
 
 def materialize_future_map(
