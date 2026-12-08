@@ -2076,6 +2076,27 @@ def _duo_san_bounds(
     )
 
 
+def _default_swabatch_thresh(
+    *,
+    max_ring_pages: int,
+    page_size: int,
+    max_num_seqs: int,
+    interpret_mode: bool,
+    swabatch_thresh: tuple[int, ...] | None,
+) -> tuple[int, ...] | None:
+    """Drops the ``<=512``-token gear for ``B >= 32`` 512B ``>=4``-page swabatch windows."""
+    if swabatch_thresh is not None:
+        return swabatch_thresh
+    if (
+        (not interpret_mode)
+        and (page_size >= 512)
+        and (max_ring_pages >= 4)
+        and (max_num_seqs >= 32)
+    ):
+        return (1024, 1536, 2048, 3072)
+    return None
+
+
 def _dispatch_swabatch_w_pg(
     max_re_b,
     *,
@@ -2566,13 +2587,20 @@ def prepare_and_start_rpad_dmas(
             else:
                 _prep_single()
 
+        eff_swabatch_thresh = _default_swabatch_thresh(
+            max_ring_pages=cfg.max_ring_pages,
+            page_size=page_size,
+            max_num_seqs=max_num_seqs,
+            interpret_mode=interpret_mode,
+            swabatch_thresh=swabatch_thresh,
+        )
         _dispatch_swabatch_w_pg(
             max_re_b,
             max_ring_pages=cfg.max_ring_pages,
             page_size=page_size,
             run_fn=_prep_swa,
             bypass_gears=(duo_sink_tok > 0),
-            swabatch_thresh=swabatch_thresh,
+            swabatch_thresh=eff_swabatch_thresh,
         )
         return (max_re_b, min_pg_b, all_act_b)
 
@@ -9437,13 +9465,20 @@ def _run_rpad_vmem_core(
             else:
                 _run_swa_single()
 
+        eff_swabatch_thresh = _default_swabatch_thresh(
+            max_ring_pages=max_ring_pages,
+            page_size=page_size,
+            max_num_seqs=max_num_seqs,
+            interpret_mode=interpret_mode,
+            swabatch_thresh=swabatch_thresh,
+        )
         _dispatch_swabatch_w_pg(
             max_re_b,
             max_ring_pages=max_ring_pages,
             page_size=page_size,
             run_fn=_run_swa_fixed_pages,
             bypass_gears=(duo_sink_tok > 0),
-            swabatch_thresh=swabatch_thresh,
+            swabatch_thresh=eff_swabatch_thresh,
         )
     elif one_block_per_seq:
         num_ahead = num_slots - 1
