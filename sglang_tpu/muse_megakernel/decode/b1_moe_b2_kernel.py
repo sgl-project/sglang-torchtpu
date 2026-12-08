@@ -4466,22 +4466,32 @@ def resolve_step_c_rpa_plan(
     # us/pair vs g=1).
     if (
         cfg_rpa.loop_kind == "swabatch"
-        and (not kv_pack_dense2)
-        and (not kv_pack_bd4)
+        and (
+            (
+                (not kv_pack_dense2)
+                and (not kv_pack_bd4)
+                and eff_b >= 32
+                and not (raw_toks & {"nobatch4", "b1"})
+            )
+            or (
+                kv_pack_dense2
+                and cfg_rpa.batch_full
+                and eff_b >= 64
+                and not (raw_toks & {"nobatch4", "b1", "b2", "nod2grp"})
+            )
+        )
         and one_block_per_seq
         and (not cfg_rpa.fp8_dots)
-        and eff_b >= 32
         and eff_b == eff_seqs
         and sh_grp == 0
         and cfg_rpa.num_slots >= 3
-        and ("nobatch4" not in raw_toks)
-        and ("b1" not in raw_toks)
         and cfg_rpa.swabatch_group_size < 4
     ):
         no_fold = "nofold" in raw_toks
         cfg_rpa = dataclasses.replace(
             cfg_rpa,
             swabatch_group_size=4,
+            dense2_group=(cfg_rpa.dense2_group or kv_pack_dense2),
             fold_col=(cfg_rpa.fold_col or (not no_fold)),
             fold_128=(cfg_rpa.fold_128 or (not no_fold)),
         )
@@ -4943,6 +4953,20 @@ def resolve_step_c_rpa_plan(
             and ("s3" not in raw_toks)
             and ("s4" not in raw_toks)
         )
+        if (
+            kv_pack_dense2
+            and cfg_rpa.batch_full
+            and eff_b >= 64
+            and cfg_rpa.ring_group_size == 2
+            and not (raw_toks & {"nobatch4", "b1", "b2", "noringgrp"})
+        ):
+            no_fold = "nofold" in raw_toks
+            cfg_rpa = dataclasses.replace(
+                cfg_rpa,
+                ring_group_size=4,
+                fold_col=(cfg_rpa.fold_col or (not no_fold)),
+                fold_128=(cfg_rpa.fold_128 or (not no_fold)),
+            )
         for c_chunk in base_chunks:
             if c_chunk < page_size or (c_chunk % page_size) != 0:
                 continue
