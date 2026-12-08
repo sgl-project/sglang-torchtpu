@@ -239,3 +239,91 @@ def validate_l2_engine_as(engine: Any, role: str = "prefill") -> None:
             )
         )
         startup_validation.validate_engine_args(role=role, scheduler=engine.scheduler)
+
+
+def prefill_extension(
+    *,
+    cache: Any,
+    network: FakeNetwork,
+    transfers: ByteTransfers,
+    page_size: int = 1,
+    policy: str = "all",
+    format_tag: str = "model@/abc",
+    epoch: int = 0xABC,
+):
+    """A single-rank prefill extension on a fixture cache (decode_dram_offload
+    testing's ``full_cache`` / ``hybrid_cache``): its host pools copy real
+    bytes, and its channel listens at tcp://10.0.0.1:4000 on ``network``."""
+    from sglang_tpu.disaggregation.decode_dram_offload import radix_host_ops
+    from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import (
+        RankLockstep,
+    )
+    from sglang_tpu.disaggregation.l2_extension.context import (
+        AgreedClock,
+        NodeHashes,
+        PrefillL2Context,
+    )
+    from sglang_tpu.disaggregation.l2_extension.decode_registry import (
+        DecodeRegistry,
+    )
+    from sglang_tpu.disaggregation.l2_extension.hooks import PrefillL2Extension
+    from sglang_tpu.disaggregation.l2_extension.remote_index import RemoteIndex
+    from sglang_tpu.disaggregation.l2_extension.spill_policy import (
+        SpillFilter,
+        SpillPolicy,
+    )
+
+    mgr = bare_manager(network=network, ip="10.0.0.1", port=4000)
+    channel = mgr.l2_extension_channel
+    host = radix_host_ops.anchor_host_pool(cache)
+    swa = radix_host_ops.swa_host_pool(cache)
+    host.transfer = FakeByteTransfer(transfers, "10.0.0.1:7000", host.page_num)
+    if swa is not None:
+        swa.transfer = FakeByteTransfer(transfers, "10.0.0.1:7001", swa.page_num)
+    channel.bind_host_pools(host, swa)
+    lockstep = RankLockstep()
+    window_pages = radix_host_ops.window_tokens(cache, page_size) // page_size
+    ctx = PrefillL2Context(
+        cache=cache,
+        host_pool=host,
+        page_size=page_size,
+        channel=channel,
+        lockstep=lockstep,
+        registry=DecodeRegistry(
+            channel=channel,
+            lockstep=lockstep,
+            prefill_epoch=epoch,
+            format_tag=format_tag,
+            clock=mgr._monotonic,
+        ),
+        index=RemoteIndex(window_pages=window_pages),
+        policy=SpillFilter(policy=SpillPolicy(policy), page_size=page_size),
+        hashes=NodeHashes(cache=cache, page_size=page_size),
+        clock=AgreedClock(),
+        prefill_epoch=epoch,
+        swa_host_pool=swa,
+        window_pages=window_pages,
+    )
+    return mgr, PrefillL2Extension(ctx)
+
+
+def host_only_path(cache: Any, tokens: List[int], *, window_pages: int = 0):
+    """Insert ``tokens`` as a host-only path, as a fill or an evicted branch
+    leaves it, with the window of its last ``window_pages`` pages in the SWA
+    host pool; returns its last node id."""
+    from array import array
+
+    from sglang.srt.mem_cache.radix_cache import RadixKey
+    from sglang_tpu.disaggregation.decode_dram_offload import radix_host_ops
+
+    page = cache.page_size
+    host = radix_host_ops.anchor_host_pool(cache)
+    swa = radix_host_ops.swa_host_pool(cache)
+    node_id, _ = radix_host_ops.insert_host_prefix(
+        cache,
+        RadixKey(array("q", tokens)),
+        host.alloc(len(tokens)),
+        page,
+        swa_indices=swa.alloc(window_pages * page) if window_pages else None,
+    )
+    return node_id
