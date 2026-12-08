@@ -1195,8 +1195,16 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             )
             return buffer if buffered else buffer[: shape[0]]
 
+        hidden_shape = (num_tokens, transfer_size)
+        # A tile-ordered hand-off delivers the activation in its wire shape.
+        if buffered and getattr(self.model_runner.model, "pp_wire_tiles", False):
+            from sglang_tpu import pp_wire
+
+            hidden_shape = (
+                pp_wire.proxy_wire_shape(num_tokens, transfer_size) or hidden_shape
+            )
         proxy = {
-            "hidden_states": zeros((num_tokens, transfer_size), transfer_dtype),
+            "hidden_states": zeros(hidden_shape, transfer_dtype),
             "residual": zeros((num_tokens, transfer_size), transfer_dtype),
         }
         # Serving hands the aux capture slots on with the activations, so
