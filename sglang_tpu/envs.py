@@ -368,6 +368,13 @@ class TpuEnvs:
     # Dev only: with the megakernel on, keep sglang's decoder layers (and its prefill path) for
     # A/B comparisons; the default lets the kernel own the decoder weights.
     SGLANG_TPU_K3_MEGAKERNEL_KEEP_SGLANG_WEIGHTS = EnvBool(False)
+    # While requests decode, a waiting prefill waits up to this many scheduler
+    # rounds in a row (each prefill batch stops every decoding request; rounds
+    # keep TP ranks in step), rounds that do not count down
+    # --prefill-decode-interval. It trades the waiting request's time to first
+    # token for the decoding requests' inter-token latency
+    # (hooks/k3_program.py, k3_program_prefill_wait). 0: off.
+    SGLANG_TPU_K3_PROGRAM_PREFILL_WAIT_ROUNDS = EnvInt(0)
 
     # Host padding is unconditional; this routes speculative batches to the
     # experimental spec worker, which keeps their metadata on the host as well.
