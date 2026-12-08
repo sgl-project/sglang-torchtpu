@@ -329,10 +329,7 @@ class _Exported:
 @pytest.fixture
 def cpu_op(monkeypatch):
     """Patch torch_tpu's mesh and export; returns the exports made."""
-    try:
-        ref.import_fused_moe_v2(isolated=True)
-    except Exception as exc:  # pragma: no cover - environment dependent
-        pytest.skip(f"fused_moe_v2 does not import here: {exc!r}")
+    ref.import_fused_moe_v2(isolated=True)
     exports = []
     meshes = {}
 
@@ -495,7 +492,7 @@ def test_placed_layer_equals_the_unplaced_one(cpu_op, case):
     assert placed.exported.name == op_mod._op_name(*key)
     for moe in placed.moes:
         assert getattr(moe, op_mod._KEY_ATTR) == key
-        assert op_mod.key_is_placed(key)
+        assert op_mod.is_placed(moe.experts)
     # The kernel gets the table with every copy of each expert.
     (call,) = placed.kernel.calls
     np.testing.assert_array_equal(np.asarray(call["expert_slot"]), spec["table"])
@@ -514,7 +511,7 @@ def test_placed_layer_registers_the_slot_table(no_op_build, case):
     assert set(buffers) == UNPLACED_BUFFERS | {op_mod.EXPERT_SLOT}
     assert buffers[op_mod.EXPERT_SLOT].dtype == torch.int32
     np.testing.assert_array_equal(buffers[op_mod.EXPERT_SLOT].numpy(), spec["table"])
-    assert op_mod.key_is_placed(getattr(moe, op_mod._KEY_ATTR))
+    assert op_mod.is_placed(moe.experts)
 
 
 def test_replica_slots_without_metadata_are_refused():
@@ -539,17 +536,34 @@ def test_layer_that_does_not_load_by_the_metadata_stays_unplaced(
     no_op_build, published
 ):
     """Draft layers (and every layer without metadata) keep the unplaced key,
-    op name and buffers of a server without expert location."""
+    op name and buffers of a server without expert location, also with a
+    layer id the expert location does not list."""
     if published:
-        publish(CASES["replica-last-slot"]["layout"])
+        publish(CASES["replica-last-slot"]["layout"])  # one row: layer 0
     gate, shared = _parts(torch.float32)
-    moe = _moe(_gmm_prepared(E, H, IP), gate, shared, count=2)
+    moe = _moe(_gmm_prepared(E, H, IP), gate, shared, count=2, layer_id=3)
     assert _prepare(moe)
     assert set(dict(moe.experts.named_buffers())) == UNPLACED_BUFFERS
     key = getattr(moe, op_mod._KEY_ATTR)
     assert key == (2, TOPK, True, SCALE, I, "ep", "all_gather", (), 0)
-    assert not op_mod.key_is_placed(key)
+    assert not op_mod.is_placed(moe.experts)
     assert op_mod._op_name(*key) == NAME_EP2
+
+
+def test_layer_without_a_row_in_the_location_is_refused():
+    """A file that lists fewer layers than load by it: core would load the
+    unlisted layer in logical order, and it would run unplaced."""
+    spec = CASES["permutation"]
+    publish(spec["layout"])  # one row: layer 0
+    gate, shared = _parts(torch.float32)
+    order = _rank_orders(spec)[0]
+    moe = _placed_moe(_gmm_prepared(E, H, IP), gate, shared, order, layer_id=1)
+    (unmet,) = op_mod.unmet_layer_requirements(moe, ep=2, multimodal_enabled=False)
+    assert unmet == "a row for this layer in --init-expert-location"
+    with pytest.raises(ValueError, match="MoE layer 1 cannot run fused EP"):
+        _prepare(moe)
+    assert not getattr(moe, op_mod.READY_ATTR, False)
+    assert moe.experts.w13_weight.numel() > 0  # nothing was converted
 
 
 def test_incomplete_table_is_refused_before_any_conversion(no_op_build):

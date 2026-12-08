@@ -185,10 +185,10 @@ def unmet_global_requirements(
     """Process-wide conditions every fused EP layer relies on (empty when all
     hold): each rank brings its own rows and the kernel does the exchange.
 
-    Runtime EPLB is always refused. A provider that passes the kernel a
-    per-layer ``expert_slot`` table built by :func:`expert_slot_table` passes
-    ``require_trivial_expert_location=False``: replica slots and a static
-    ``--init-expert-location`` are then allowed.
+    Runtime EPLB and ``--ep-dispatch-algorithm fake`` are always refused. A
+    provider that passes the kernel a per-layer ``expert_slot`` table built by
+    :func:`expert_slot_table` passes ``require_trivial_expert_location=False``:
+    replica slots and a static ``--init-expert-location`` are then allowed.
     """
     world = int(parallel.world_group.world_size)
     ep = int(parallel.moe_ep_size)
@@ -216,6 +216,13 @@ def unmet_global_requirements(
             "--expert-distribution-recorder-mode unset (fused layers record no "
             "routing)",
             moe_args.expert_distribution_recorder_mode is None,
+        ),
+        # ``fake`` asks that TopK for random router logits and a zeroed
+        # correction bias; the kernel gates on the model's own.
+        (
+            "--ep-dispatch-algorithm other than fake (fused layers keep the "
+            "model's router logits and correction bias)",
+            moe_args.ep_dispatch_algorithm != "fake",
         ),
     ]
     if require_trivial_expert_location:

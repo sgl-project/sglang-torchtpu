@@ -85,7 +85,8 @@ the replicated int32 ``[E, R]`` logical -> physical slot table (``expert_slot``)
 cut from the same expert location metadata the loader read; the kernel splits
 the rows of an expert over its slots. Gate logits, the score bias and the top-k
 stay in logical order. Layers that do not load by the metadata (draft layers)
-keep the unplaced op, its name and its cache key.
+keep the unplaced op, its name and its cache key; a layer that loads by it and
+has no row in it is refused.
 """
 
 import contextlib
@@ -201,10 +202,10 @@ def _op_name(
     )
 
 
-def key_is_placed(key: tuple) -> bool:
-    """Whether an op key (``_get_op`` arguments) is a placed op's: the nine
-    fields of an unplaced key plus ``True``."""
-    return len(key) > 9 and bool(key[9])
+def is_placed(experts: torch.nn.Module) -> bool:
+    """Whether a prepared layer's op takes the ``expert_slot`` table: only a
+    placed layer registers the ``EXPERT_SLOT`` buffer."""
+    return getattr(experts, EXPERT_SLOT, None) is not None
 
 
 def _make_jax_fn(
@@ -541,15 +542,12 @@ def _gmm_fp4_layout(experts, hidden: int, logical: int) -> bool:
 
 def _placing_metadata(moe: torch.nn.Module):
     """The global expert location metadata when ``moe`` loads by it (its experts
-    sit in physical slot order), else None."""
+    sit in physical slot order), else None: a draft layer, or no metadata."""
     if not getattr(moe.experts, "uses_expert_location", False):
         return None
     from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
 
-    metadata = get_global_expert_location_metadata()
-    if metadata is None or int(moe.layer_id) >= metadata.num_layers:
-        return None
-    return metadata
+    return get_global_expert_location_metadata()
 
 
 def unmet_layer_requirements(
@@ -611,6 +609,12 @@ def unmet_layer_requirements(
         (
             slots_requirement,
             int(getattr(experts, "num_local_experts", -1)) * ep == n_slots,
+        ),
+        (
+            # Core loads a layer the expert location does not list in logical
+            # order (its fallback for draft layers): it would run unplaced.
+            "a row for this layer in --init-expert-location",
+            metadata is None or int(moe.layer_id) < metadata.num_layers,
         ),
         (
             "layer not prepared for fused_moe_decode",
@@ -783,7 +787,7 @@ def prepare_model_for_fused_ep(model: torch.nn.Module, *, impl: FusedEpImpl) -> 
             ep_rank,
             len(layers) - len(prepared),
         )
-        placed = [m for m in prepared if key_is_placed(getattr(m, _KEY_ATTR))]
+        placed = [m for m in prepared if is_placed(m.experts)]
         if placed:
             logger.info(
                 "Expert location: %d of %d prepared layers take an expert_slot "
@@ -885,7 +889,7 @@ def apply_fused_ep(
         moe.gate.e_score_correction_bias,
         _rank_operand(experts, getattr(moe, _RANK_ATTR), key[0]),
     ]
-    if key_is_placed(key):
+    if is_placed(experts):
         args.append(getattr(experts, EXPERT_SLOT))
     return op(*args)
 

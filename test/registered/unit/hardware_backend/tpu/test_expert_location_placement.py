@@ -44,6 +44,7 @@ _metadata = expert_location_metadata
 def _admission_args(**moe_args):
     values = dict(
         enable_eplb=False,
+        ep_dispatch_algorithm=None,
         ep_num_redundant_experts=0,
         expert_distribution_recorder_mode=None,
         init_expert_location="trivial",
@@ -78,6 +79,22 @@ def test_runtime_eplb_is_always_refused(require_trivial):
         require_trivial_expert_location=require_trivial,
     )
     assert unmet == ["EPLB off"]
+
+
+@pytest.mark.parametrize("require_trivial", [True, False])
+def test_fake_dispatch_is_always_refused(require_trivial):
+    """``fake`` randomizes the logits in the layer's TopK, which a fused layer
+    never runs; ``dynamic`` (resolved for a static location) is served."""
+
+    def unmet(algorithm):
+        return fused_ep.unmet_global_requirements(
+            *_admission_args(ep_dispatch_algorithm=algorithm),
+            require_trivial_expert_location=require_trivial,
+        )
+
+    (refusal,) = unmet("fake")
+    assert refusal.startswith("--ep-dispatch-algorithm other than fake")
+    assert unmet("dynamic") == []
 
 
 def test_static_location_needs_the_flag():
