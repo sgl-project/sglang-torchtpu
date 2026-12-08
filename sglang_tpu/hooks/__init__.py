@@ -115,6 +115,10 @@ from sglang_tpu.hooks.twolevel_allreduce import (
 )
 from sglang_tpu.kv_pool_host import register_unified_hicache_strategy
 from sglang_tpu.models.deepseek_v41.hooks import hook_specs as dsv41_hooks
+from sglang_tpu.models.inkling2_small.hooks import (
+    inkling2_attn_backend,
+    inkling2_swa_kv_pool,
+)
 from sglang_tpu.rl.fp8_reload import hook_specs as fp8_reload_hooks
 
 logger = logging.getLogger(__name__)
@@ -130,6 +134,16 @@ def _select_tpu_ep_local_runai_loader(result, load_config, model_config=None):
 # (target, hook, hook_type) triples.
 
 HOOKS: list[tuple] = [
+    (
+        "sglang.srt.layers.attention.attention_registry.attn_backend_wrapper",
+        inkling2_attn_backend,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator._build_hybrid_swa_kv_pool",
+        inkling2_swa_kv_pool,
+        HookType.AROUND,
+    ),
     (
         "sglang.srt.utils.process.set_gpu_proc_affinity",
         bind_rank_cpu_set,
