@@ -18,6 +18,7 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 from jax import lax
+from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.kernels import scheduling_group
@@ -163,6 +164,61 @@ class TileBlocks:
     rows: Callable[..., jax.Array]
 
 
+@dataclass(frozen=True)
+class _BlockTopKPlan:
+    """Decode block-maxima selection plan resolved from SparseCore VMEM capacity."""
+
+    block_size: int
+    maxima_block: int
+    given_maxima: bool
+    top_blocks: int
+    publish_maxima: bool
+
+
+def _resolve_block_topk_plan(
+    chunk_rows: int, capacity: int, topk: int, blocks: TileBlocks | None
+) -> _BlockTopKPlan | None:
+    """Pick resident or given-maxima block top-k parameters that fit SparseCore VMEM."""
+    with_blocks = blocks is not None
+    maxima_block = blocks.block_size if with_blocks else _BLOCK_TOPK_BLOCK
+    top_blocks = blocks.count if with_blocks else 0
+    if block_topk.is_supported(
+        chunk_rows,
+        capacity,
+        topk,
+        maxima_block,
+        top_blocks=top_blocks,
+        resident_only=True,
+    ):
+        return _BlockTopKPlan(
+            block_size=maxima_block,
+            maxima_block=maxima_block,
+            given_maxima=False,
+            top_blocks=top_blocks,
+            publish_maxima=False,
+        )
+    sizes = (maxima_block, 2 * maxima_block) if with_blocks else (maxima_block,)
+    for size in sizes:
+        if block_topk.is_supported(
+            chunk_rows,
+            capacity,
+            topk,
+            size,
+            given_maxima=True,
+            maxima_block=maxima_block,
+            publish_maxima=top_blocks,
+            top_blocks=top_blocks,
+        ):
+            return _BlockTopKPlan(
+                block_size=size,
+                maxima_block=maxima_block,
+                given_maxima=True,
+                top_blocks=top_blocks,
+                publish_maxima=with_blocks,
+            )
+    return None
+
+
 def _topk_from_scores(
     scores: jax.Array,
     lengths: jax.Array,
@@ -285,13 +341,14 @@ def _select_topk_indices(
         # Attention re-sorts the records; skip ID tie-breaks and output sorting.
         unordered=unordered,
     )
-    # Decode top-k scans only the blocks that can hold a winner. Callers asking
-    # for top blocks rank the same SparseCore block maxima for them.
-    select_block = blocks.block_size if with_blocks else _BLOCK_TOPK_BLOCK
-    block_select = (
-        stream_select
-        and prefill_chunk_rows is None
-        and block_topk.is_supported(chunk_rows, capacity, topk, select_block)
+    # Decode and serial-chunk top-k scan only the blocks that can hold a winner;
+    # non-resident rows consume packed dense block_maxima (folded by 2x if needed).
+    use_pipeline = stream_select and chunk_rows <= rows and padded == tokens
+    tile_rows = chunk_rows if use_pipeline else rows
+    plan = (
+        _resolve_block_topk_plan(tile_rows, capacity, topk, blocks)
+        if (stream_select and prefill_chunk_rows is None)
+        else None
     )
 
     def score(start, rows, inputs, *, pipelined, group=None):
@@ -302,11 +359,10 @@ def _select_topk_indices(
             if shared
             else (jax.lax.dynamic_slice_in_dim(x, start, rows) for x in inputs)
         )
+        reuse_keys = prefill_chunk_rows is not None and capacity == key_tile
         # Pipelined tiles inline inside the outer model jit so scheduling
         # metadata reaches the Pallas call instead of the inner jit boundary.
         scorer = fp8_paged_mqa_logits.__wrapped__ if pipelined else fp8_paged_mqa_logits
-        # Block top-k and block publication callbacks may read the full score row.
-        full_row_consumer = with_blocks or (pipelined and block_select)
         scores = scorer(
             queries,
             cache,
@@ -321,59 +377,38 @@ def _select_topk_indices(
             query_size=query_tile,
             query_start=start if shared else 0,
             query_count=rows,
-            reuse_keys=prefill_chunk_rows is not None and capacity == key_tile,
-            skip_tail_padding=stream_select and not full_row_consumer,
+            reuse_keys=reuse_keys,
+            block_maxima=(
+                plan.maxima_block
+                if (plan is not None and plan.given_maxima)
+                else 0
+            ),
         )
         return scheduling_group.tag(scores, group)
 
-    def select_serial():
-        output = jnp.full((padded, min(topk, width)), -1, jnp.int32)
-        if with_blocks:
-            output = (output, jnp.full((padded, blocks.count), -1, jnp.int32))
-        # Unroll SparseCore calls to avoid XLA loop lowering failures;
-        # barriers bound score-buffer lifetimes.
-        for index in range(padded // rows):
-            start, output = jax.lax.optimization_barrier(
-                (jnp.int32(index * rows), output)
-            )
-            scores = score(start, rows, inputs, pipelined=False)
-            row_lengths = jax.lax.dynamic_slice_in_dim(inputs[2], start, rows)
-            if not stream_select:
-                selected = _topk_from_scores(
-                    scores,
-                    row_lengths,
-                    topk,
-                    blocks=blocks,
-                )
-            else:
-                selected = select_topk(scores, valid_lengths=row_lengths)
-                if with_blocks:
-                    selected = (selected, blocks.rows(scores, row_lengths))
-            output = jax.tree.map(
-                lambda dst, src: jax.lax.dynamic_update_slice_in_dim(
-                    dst, src, start, axis=0
-                ),
-                output,
-                selected,
-            )
-        return jax.tree.map(lambda x: x[:tokens], output)
-
-    if not stream_select or chunk_rows > rows or padded != tokens:
-        return select_serial()
-
     def select(tile, scores, group):
         row_lengths = jax.lax.dynamic_slice_in_dim(
-            inputs[2], tile * chunk_rows, chunk_rows
+            inputs[2], tile * tile_rows, tile_rows
         )
-        if block_select:
-            # One SparseCore pass ranks the block maxima for both outputs.
+        if not stream_select:
+            return _topk_from_scores(
+                scores,
+                row_lengths,
+                topk,
+                blocks=blocks,
+            )
+        if plan is not None:
+            scores, maxima = scores if plan.given_maxima else (scores, None)
             return block_topk.block_topk(
                 scores,
                 row_lengths,
                 k=topk,
-                block_size=select_block,
-                top_blocks=blocks.count if with_blocks else 0,
+                block_size=plan.block_size,
+                top_blocks=plan.top_blocks,
                 force_last_block=with_blocks and blocks.force_last_block,
+                maxima=maxima,
+                maxima_block=plan.maxima_block,
+                publish_maxima=plan.publish_maxima,
                 scheduling_group_id=group,
             )
         selected = select_topk(
@@ -385,38 +420,55 @@ def _select_topk_indices(
 
     def write(tile, selected, output):
         update = functools.partial(
-            jax.lax.dynamic_update_slice_in_dim, start_index=tile * chunk_rows, axis=0
+            jax.lax.dynamic_update_slice_in_dim, start_index=tile * tile_rows, axis=0
         )
         return jax.tree.map(update, output, selected)
 
-    def select_pipelined():
-        # Score tiles may split a request; the kernel resumes it mid-group.
-        output = jnp.full((tokens, topk), -1, jnp.int32)
+    def finalize(output):
+        output = jax.tree.map(lambda x: x[:tokens], output)
         if with_blocks:
-            output = (output, jnp.full((tokens, blocks.count), -1, jnp.int32))
-        selected = pipeline_score_topk(
-            padded // chunk_rows,
-            lambda tile: tile * chunk_rows,
-            lambda start, group: score(
-                start, chunk_rows, inputs, pipelined=True, group=group
-            ),
-            select,
-            write,
-            output,
-            bound_lifetimes=prefill_chunk_rows is not None or with_blocks,
-        )
-        if with_blocks:
-            selected, top_blocks = selected
+            selected, top_blocks = output
             top_blocks = jnp.where(valid_requests[:, None], top_blocks, -1)
-        # Batch-wide short-context bypass: every visible key, as in the reference.
-        # A select rather than a cond keeps the scoring path free of branches.
-        short = jnp.minimum(batch_max.max(), width) <= topk
-        ids = jnp.arange(topk, dtype=jnp.int32)
-        visible = jnp.where(ids < lengths[:tokens, None], ids, -1)
-        selected = jnp.where(short, visible, selected)
+        else:
+            selected = output
+        if stream_select:
+            # Batch-wide short-context bypass: every visible key, as in the reference.
+            # A select rather than a cond keeps the scoring path free of branches.
+            short = jnp.minimum(batch_max.max(), width) <= topk
+            ids = jnp.arange(topk, dtype=jnp.int32)
+            visible = jnp.where(ids < lengths[:tokens, None], ids, -1)
+            selected = jnp.where(short, visible, selected)
         return (selected, top_blocks) if with_blocks else selected
 
-    return select_pipelined()
+    output = jnp.full((padded, min(topk, width)), -1, jnp.int32)
+    if with_blocks:
+        output = (output, jnp.full((padded, blocks.count), -1, jnp.int32))
+
+    if not use_pipeline:
+        # Unroll SparseCore calls to avoid XLA loop lowering failures;
+        # barriers bound score-buffer lifetimes.
+        for index in range(padded // tile_rows):
+            start, output = jax.lax.optimization_barrier(
+                (jnp.int32(index * tile_rows), output)
+            )
+            scores = score(start, tile_rows, inputs, pipelined=False)
+            selected = select(index, scores, None)
+            output = write(index, selected, output)
+        return finalize(output)
+
+    # Score tiles may split a request; the kernel resumes it mid-group.
+    selected = pipeline_score_topk(
+        padded // tile_rows,
+        lambda tile: tile * tile_rows,
+        lambda start, group: score(
+            start, tile_rows, inputs, pipelined=True, group=group
+        ),
+        select,
+        write,
+        output,
+        bound_lifetimes=prefill_chunk_rows is not None or with_blocks,
+    )
+    return finalize(selected)
 
 
 def select_topk_indices(

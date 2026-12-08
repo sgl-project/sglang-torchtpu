@@ -19,6 +19,3 @@ PACKED_FP8_PREPARED_PREFIX_TOKENS = 4096
 # 128 divides tokens * 2 * 2048 blocks over 32 subcores: no 8.25 GiB output slice.
 # On v7, 128 vs. 64 tied in prefill and at 128 decode groups, but was 4% slower at 32.
 PAGED_MQA_GATHER_CONFIG = {8: (128, 3)}
-
-# (generation, queries, token-score width, block size): (rows, output blocks).
-PUBLISH_BLOCK_MAX_CONFIG = {(7, 96, 98816, 8): (96, 1024)}
