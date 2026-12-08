@@ -61,10 +61,17 @@ class TestFp32MoeScales(unittest.TestCase):
         np.testing.assert_array_equal(zeros, np.zeros(partial.shape))
 
     def test_loader_preserves_fp32_scale_values(self):
-        for enabled in [False, True]:
+        for fp32_scales, fused_v2 in [
+            (False, False),
+            (True, False),
+            (False, True),
+        ]:
             ns = {
                 "torch": torch,
-                "envs": NS(SGLANG_TPU_FP8_MOE_FP32_SCALES=NS(get=lambda: enabled)),
+                "envs": NS(
+                    SGLANG_TPU_FP8_MOE_FP32_SCALES=NS(get=lambda v=fp32_scales: v),
+                    SGLANG_TPU_USE_FUSED_EP_MOE_V2=NS(get=lambda v=fused_v2: v),
+                ),
             }
             extract(
                 "sglang_tpu/fp8_moe.py",
@@ -75,7 +82,9 @@ class TestFp32MoeScales(unittest.TestCase):
                 [[1.001, 0.5001, 0.2501, 0.1251]], dtype=torch.float32
             )
             result = ns["_to_tpu_fp8_moe_scale_layout"](original, 4)
-            expected_dtype = torch.float32 if enabled else torch.bfloat16
+            expected_dtype = (
+                torch.float32 if (fp32_scales or fused_v2) else torch.bfloat16
+            )
             self.assertEqual(result.dtype, expected_dtype)
             torch.testing.assert_close(
                 result.reshape(1, 4), original.to(expected_dtype), rtol=0, atol=0
