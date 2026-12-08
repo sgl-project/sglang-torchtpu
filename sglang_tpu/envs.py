@@ -729,6 +729,12 @@ class TpuEnvs:
     # Prefill: which cold runs to spill, all | static | adaptive
     # (l2_extension/spill_policy.py).
     SGLANG_L2_EXT_SPILL_POLICY = EnvStr("adaptive")
+    # Prefill: fill only when decode DRAM resumes a prompt at least this many
+    # pages past its local cache; below it, recomputing beats the round trip.
+    SGLANG_L2_EXT_FILL_MIN_PAGES = EnvInt(4)
+    # Prefill: how long a request may wait in bootstrap for its fill; unset
+    # is the bootstrap timeout.
+    SGLANG_L2_EXT_FILL_TIMEOUT_S = EnvFloat(None)
     # Muse expert layout for the megakernel: tp | ep | auto
     # (auto: ep when the server's EP size > 1). muse_megakernel/common/moe_mode.py.
     SGLANG_TPU_MUSE_MOE_MODE = EnvStr("auto")

@@ -3,9 +3,11 @@
 patches.py).
 
 The prefill's HiCache controller holds the extension (``l2_extension``, set by
-``attach_prefill_extension``): the spill engine keeps the cold end of its host
-tier copied to the decodes (spill_engine.py), driven around each step of the
-bootstrap queue, and the host-leaf eviction tells it what left. The decode
+``attach_prefill_extension``), driven around each step of the bootstrap queue:
+the spill engine keeps the cold end of its host tier copied to the decodes
+(spill_engine.py), and the host-leaf eviction tells it what left; the fill
+path reads a returning prompt's pages back before the request leaves
+bootstrap (fill_path.py). The decode
 builds its slab with its transfer manager and takes no further part: its agent
 thread serves the prefills (decode_slab.py).
 
@@ -31,6 +33,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
     anchor_host_pool,
+    deletion_orphans_host_only_child,
     swa_host_pool,
     window_tokens,
 )
@@ -42,6 +45,7 @@ from sglang_tpu.disaggregation.l2_extension.context import (
 )
 from sglang_tpu.disaggregation.l2_extension.decode_registry import DecodeRegistry
 from sglang_tpu.disaggregation.l2_extension.decode_slab import build_decode_slab
+from sglang_tpu.disaggregation.l2_extension.fill_path import PrefillFillPath
 from sglang_tpu.disaggregation.l2_extension.page_format import format_tag
 from sglang_tpu.disaggregation.l2_extension.remote_index import RemoteIndex
 from sglang_tpu.disaggregation.l2_extension.spill_engine import PrefillSpillEngine
@@ -76,9 +80,11 @@ class _RequestNote(msgspec.Struct, frozen=True):
 class PrefillL2Extension:
     """The prefill's end, driven around each step of the bootstrap queue."""
 
-    def __init__(self, ctx: PrefillL2Context) -> None:
+    def __init__(self, ctx: PrefillL2Context, *, fill_timeout_s: float) -> None:
         self.ctx = ctx
         self.spill = PrefillSpillEngine(ctx)
+        self.fill = PrefillFillPath(ctx, timeout_s=fill_timeout_s)
+        ctx.channel.hold_rooms_for_fill(fill_timeout_s)
         # Request -> its note, until the request is cached.
         self._notes: weakref.WeakKeyDictionary[Any, _RequestNote] = (
             weakref.WeakKeyDictionary()
@@ -107,19 +113,21 @@ class PrefillL2Extension:
 
     def holds_work(self) -> bool:
         """Transfers in flight the engine must settle before it is idle."""
-        return self.spill.has_spills_in_flight()
+        return self.spill.has_spills_in_flight() or self.fill.holds_work()
 
     def settle(self) -> None:
         """A tick that does not step the bootstrap queue (a paused engine, a
         memory release) still settles the transfers in flight."""
+        self.fill.free_settled_landings()
         self.spill.advance(serving=False)
 
     def release_all(self) -> None:
+        self.fill.release_all()
         self.spill.release_all()
 
 
 def attach_prefill_extension(
-    *, cache: Any, channel: Any, scheduler: Any
+    *, cache: Any, channel: Any, scheduler: Any, bootstrap_timeout: float
 ) -> PrefillL2Extension:
     """Extend ``cache``'s L2 tier into the decodes' slabs, over ``channel``."""
     host_pool, swa_pool = anchor_host_pool(cache), swa_host_pool(cache)
@@ -160,7 +168,11 @@ def attach_prefill_extension(
         swa_host_pool=swa_pool,
         window_pages=window_pages,
     )
-    extension = PrefillL2Extension(ctx)
+    fill_timeout = tpu_envs.SGLANG_L2_EXT_FILL_TIMEOUT_S.get()
+    extension = PrefillL2Extension(
+        ctx,
+        fill_timeout_s=bootstrap_timeout if fill_timeout is None else fill_timeout,
+    )
     cache.cache_controller.l2_extension = extension
     _by_core[cache.tree_core] = extension
     logger.info("[l2-ext] prefill epoch %x, window %d pages", epoch, window_pages)
@@ -187,6 +199,7 @@ def _prefill_init_kv_manager(upstream: Callable, queue: Any) -> Any:
         cache=scheduler.tree_cache,
         channel=manager.l2_extension_channel,
         scheduler=scheduler,
+        bootstrap_timeout=manager.bootstrap_timeout,
     )
     return manager
 
@@ -201,11 +214,14 @@ def _move_bootstrapped(upstream: Callable, queue: Any, *args, **kwargs) -> Any:
         or not scheduler.running_batch.is_empty()
     )
     extension.spill.advance(serving=serving)
+    extension.fill.advance(queue.queue, waiting_reqs=scheduler.waiting_queue)
     bootstrapped = upstream(queue, *args, **kwargs)
-    # Core all-reduces the polls, so every rank bootstraps the same requests
-    # in a step.
+    # Core all-reduces the polls, so every rank bootstraps and drops the same
+    # requests in a step and the tree inserts below are in step.
     for req in bootstrapped:
+        extension.fill.insert_filled_prefix(req)
         extension.note_bootstrapped(req)
+    extension.fill.drop_departed(queue.queue)
     return bootstrapped
 
 
@@ -229,6 +245,16 @@ def _evict_host_leaf(upstream: Callable, core: Any, node: Any, *args, **kwargs):
         except Exception:  # noqa: BLE001 - accounting must not break eviction
             logger.exception("L2 extension eviction accounting failed")
     return upstream(core, node, *args, **kwargs)
+
+
+def _evict_device_leaf(upstream: Callable, cache: Any, node_id: Any, tracker: Any):
+    """Wraps ``UnifiedRadixCache._evict_device_leaf``: skip a node id the
+    walk deleted earlier in the same walk, and keep an unbacked leaf on the
+    device while its deletion would orphan a host-only child (a fill's
+    landing can leave one)."""
+    if deletion_orphans_host_only_child(cache, node_id) in (None, True):
+        return None
+    return upstream(cache, node_id, tracker)
 
 
 def _reset_cache(upstream: Callable, cache: Any) -> Any:
@@ -326,6 +352,7 @@ def _patch_targets() -> tuple[tuple[Any, str, Callable], ...]:
         (UnifiedRadixCache, "reset", _reset_cache),
         (UnifiedRadixCache, "checkpoint", _checkpoint),
         (UnifiedTreeCore, "_evict_host_leaf", _evict_host_leaf),
+        (UnifiedRadixCache, "_evict_device_leaf", _evict_device_leaf),
         (PrefillBootstrapQueue, "_init_kv_manager", _prefill_init_kv_manager),
         (PrefillBootstrapQueue, "move_bootstrapped", _move_bootstrapped),
         (
