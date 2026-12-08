@@ -222,14 +222,16 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
     ) -> bool:
         """Whether a decode-node preallocation is admitted (``admission``,
         with its decode reservation) and its rows (``take``) can be taken
-        now. Separate buffers hold the room their budgets count, so nothing
-        is reclaimed here: admission is the whole answer."""
-        return self.prealloc_fits(
+        now. The budgets credit what ``evictable`` could free, so the take is
+        reclaimed before admitting; a shortfall leaves nothing changed."""
+        if not self.prealloc_fits(
             admission,
             evictable=evictable,
             full_budget_tokens=full_budget_tokens,
             window_budget_tokens=window_budget_tokens,
-        )
+        ):
+            return False
+        return self.reclaim_for_prealloc(tree_cache, take) is None
 
     def get_extend_allocation_demand(
         self,

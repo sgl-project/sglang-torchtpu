@@ -651,6 +651,82 @@ class TestDeferredDestinationPublish(CustomTestCase):
         # Prompt plus all outputs but the pending decode input.
         queue.draft_kv_ring.reset_floor.assert_called_once_with(3, 9)
 
+    def test_resume_reclaims_evictable_pages_before_taking_a_slot(self):
+        """A separate-pool budget credits evictable radix pages; resume must
+        free them before _pre_alloc, and keep the request queued if it cannot."""
+        from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
+        from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+
+        for pages_freed_by_eviction, resumes in ((1, True), (0, False)):
+            with self.subTest(pages_freed_by_eviction=pages_freed_by_eviction):
+                allocator = PagedTokenToKVPoolAllocator(
+                    size=64,
+                    page_size=16,
+                    dtype=torch.bfloat16,
+                    device="cpu",
+                    kvcache=SimpleNamespace(page_size=16),
+                    need_sort=False,
+                )
+                cached = allocator.alloc(48)
+                tree_cache = MagicMock()
+                tree_cache.supports_prefix_sharing.return_value = True
+                tree_cache.full_evictable_size.return_value = 48
+                tree_cache.evict_for_alloc.side_effect = lambda _demand: allocator.free(
+                    cached[: 16 * pages_freed_by_eviction]
+                )
+                # 31 prompt + 2 written outputs = 32 tokens, two pages; 16 are free.
+                req = FakeReq(
+                    rid="r",
+                    is_retracted=True,
+                    origin_input_ids=[0] * 31,
+                    output_ids=[1, 2],
+                    kv=SimpleNamespace(req_pool_idx=3),
+                )
+                queue = object.__new__(DecodePreallocQueue)
+                queue.retracted_queue = IndexedReqList(ListKind.PD_RETRACTED)
+                move([req], queue.retracted_queue)
+                queue.req_to_token_pool = SimpleNamespace(available_size=lambda: 4)
+                queue.token_to_kv_pool_allocator = allocator
+                queue.tree_cache = tree_cache
+                queue.scheduler = SimpleNamespace(enable_overlap=False)
+                queue.draft_kv_ring = None
+                queue._uses_swa_reservation = MagicMock(return_value=False)
+                queue._allocatable_token_budgets = MagicMock(return_value=64)
+                queue._prealloc_required = MagicMock(return_value=(32, {}))
+                queue._pending_state_slots = MagicMock(return_value=0)
+                queue._prealloc_demand = MagicMock(
+                    side_effect=lambda _req, tokens, **_: KVDemand(full_tokens=tokens)
+                )
+                queue._pre_alloc = MagicMock(
+                    side_effect=lambda _req: self.assertGreaterEqual(
+                        allocator.available_size(), 32
+                    )
+                )
+                with (
+                    patch(
+                        "sglang.srt.disaggregation.decode.ensure_mamba_capacity",
+                        return_value=True,
+                    ),
+                    patch("sglang.srt.disaggregation.decode.restore_kv_cache"),
+                    patch(
+                        "sglang.srt.disaggregation.decode.get_disagg",
+                        return_value=SimpleNamespace(
+                            disaggregation_decode_retraction_backup="cpu_tensor"
+                        ),
+                    ),
+                ):
+                    resumed = queue.move_resumed(IndexedReqList(ListKind.WAITING))
+
+                tree_cache.evict_for_alloc.assert_called_once()
+                if resumes:
+                    self.assertEqual(resumed, [req])
+                    queue._pre_alloc.assert_called_once_with(req)
+                else:
+                    self.assertEqual(resumed, [])
+                    self.assertTrue(req.is_retracted)
+                    self.assertIn(req, list(queue.retracted_queue))
+                    queue._pre_alloc.assert_not_called()
+
     def test_deferred_publish_waits_for_a_page_move_since_its_allocation(self):
         """A page move between the allocation and the deferred publish rebinds
         the destination ids on the schedule stream, so the publish reads them
