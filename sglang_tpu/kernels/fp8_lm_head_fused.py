@@ -3170,7 +3170,7 @@ def get_fp8_lm_head_distributed_topk_op(
                 k: int,
                 logit_scale: float,
             ) -> tuple[jax.Array, jax.Array]:
-                use_w8a8 = eff_fp8_act and (explicit_fp8 or int(x.shape[0]) > 16)
+                use_w8a8 = eff_fp8_act and (explicit_fp8 or int(x.shape[0]) >= 128)
                 return fp8_lm_head_distributed_topk_jax(
                     x,
                     w8k,
@@ -3277,7 +3277,7 @@ def get_fp8_lm_head_gumbel_max_op(
                 org_vocab_padded_count: int,
                 logit_scale: float,
             ) -> tuple[jax.Array, jax.Array]:
-                use_w8a8 = eff_fp8_act and (explicit_fp8 or int(x.shape[0]) > 16)
+                use_w8a8 = eff_fp8_act and (explicit_fp8 or int(x.shape[0]) >= 128)
                 return fp8_lm_head_gumbel_max_jax(
                     x,
                     w8k,
@@ -3364,14 +3364,27 @@ def get_lossless_distributed_topk_vmem_ag_op(world_size: int) -> Callable:
                 org_vocab_padded_count: int,
                 k: int,
             ) -> tuple[jax.Array, jax.Array]:
+                local_width = int(local_logits.shape[1])
+                if int(k) == 1:
+                    return distributed_top_k_fast_jax(
+                        local_logits,
+                        world_size=world_size,
+                        local_width=local_width,
+                        org_vocab_size=org_vocab_size,
+                        global_vocab_size=global_vocab_size,
+                        org_vocab_padded_count=org_vocab_padded_count,
+                        k=1,
+                        exact_tie_break=True,
+                    )
                 return distributed_topk_vmem_ag_jax(
                     local_logits,
                     world_size=world_size,
-                    local_width=int(local_logits.shape[1]),
+                    local_width=local_width,
                     org_vocab_size=org_vocab_size,
                     global_vocab_size=global_vocab_size,
                     org_vocab_padded_count=org_vocab_padded_count,
                     k=k,
+                    use_xor_butterfly=True,
                 )
 
             sharded = jax.shard_map(
