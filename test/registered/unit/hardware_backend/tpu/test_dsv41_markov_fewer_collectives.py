@@ -1,5 +1,4 @@
-"""SGLANG_TPU_DSV41_DSPARK_MARKOV_FEWER_COLLECTIVES: the sharded DSpark Markov
-drafts with the latent row read from the replicated w1 (no per-step psum) and one
+"""The sharded DSpark Markov drafts with the latent row read from the replicated w1 (no per-step psum) and one
 packed (max, argmax) all-to-all per step are bitwise equal to the default sharded
 drafts on CPU for finite tables (bf16 and fp32 w2), including ties, ids outside
 the vocabulary and -0.0 table entries; the compiled program has no all-reduce and
@@ -16,12 +15,17 @@ from unittest import mock
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=60, suite="base-a-test-cpu")
+register_cpu_ci(est_time=120, suite="base-a-test-cpu")
 
 _CHECK = textwrap.dedent(
     """
     import os, re, sys
-    os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
+    os.environ["JAX_PLATFORMS"] = "cpu"
+    _flags = os.environ.get("XLA_FLAGS", "").split()
+    os.environ["XLA_FLAGS"] = " ".join(
+        [f for f in _flags if not f.startswith("--xla_force_host_platform_device_count")]
+        + ["--xla_force_host_platform_device_count=16"]
+    )
     import importlib.util
     import jax, jax.numpy as jnp, numpy as np
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
@@ -32,11 +36,11 @@ _CHECK = textwrap.dedent(
     sys.modules["torch"].Tensor = object
     spec.loader.exec_module(ms)
 
-    W, V, D, R, G = 8, 64, 32, 16, 3
+    W, V, D, R, G = int(sys.argv[2]), 64, 32, 16, 3
     mesh = Mesh(np.array(jax.devices()[:W]), ("model",))
     off = jax.jit(ms.make_markov(mesh, W, V, G))
     on = jax.jit(ms.make_markov(mesh, W, V, G, fewer=True))
-    # SGLANG_TPU_DSV41_MARKOV_DROP_UNUSED_W1_SLICE: no w1 slice operand.
+    # drop (as served): no w1 slice operand.
     on6 = jax.jit(ms.make_markov(mesh, W, V, G, fewer=True, drop=True))
     shard = lambda a, s: jax.device_put(a, NamedSharding(mesh, s))
     rng = np.random.default_rng(1)
@@ -111,32 +115,30 @@ def _module_path():
 
 class MarkovFewerCollectivesTest(unittest.TestCase):
     def test_bitwise_equal_to_default_sharded_drafts(self):
-        proc = subprocess.run(
-            [sys.executable, "-c", _CHECK, _module_path()],
-            capture_output=True,
-            text=True,
-            timeout=600,
-            stdin=subprocess.DEVNULL,
-        )
-        self.assertIn("MARKOV_FEWER_OK", proc.stdout, proc.stderr[-3000:])
+        for world in (8, 16):  # EP8 (one host) and EP16 (2x2x2) ranks
+            with self.subTest(world=world):
+                proc = subprocess.run(
+                    [sys.executable, "-c", _CHECK, _module_path(), str(world)],
+                    capture_output=True,
+                    text=True,
+                    timeout=600,
+                    stdin=subprocess.DEVNULL,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr[-3000:])
+                self.assertIn("MARKOV_FEWER_OK", proc.stdout, proc.stderr[-3000:])
 
     def test_non_finite_w1_keeps_the_psum_path(self):
         import torch
 
-        from sglang_tpu.envs import envs as tpu_envs
         from sglang_tpu.models.deepseek_v41 import markov_shard as ms
 
         w1 = torch.randn(16, 4, dtype=torch.bfloat16)
-        flag = tpu_envs.SGLANG_TPU_DSV41_DSPARK_MARKOV_FEWER_COLLECTIVES
-        with flag.override(False):
-            self.assertFalse(ms._fewer_collectives(w1))
-        with flag.override(True):
-            self.assertTrue(ms._fewer_collectives(w1))
-            for bad in (float("nan"), float("inf"), float("-inf")):
-                w = w1.clone()
-                w[7, 1] = bad
-                self.assertFalse(ms._fewer_collectives(w), bad)
-            self.assertFalse(ms._fewer_collectives(w1.float()))
+        self.assertTrue(ms._fewer_collectives(w1))
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            w = w1.clone()
+            w[7, 1] = bad
+            self.assertFalse(ms._fewer_collectives(w), bad)
+        self.assertFalse(ms._fewer_collectives(w1.float()))
 
     def test_public_entry_routes_the_live_w1_only_when_enabled(self):
         import torch
@@ -186,32 +188,12 @@ class MarkovFewerCollectivesTest(unittest.TestCase):
                 self.assertEqual(out.dtype, torch.int64)
                 key, op_args = calls
                 self.assertEqual(
-                    key, (world, vocab, width, latent, gamma, fewer, key_drop)
+                    key, (world, vocab, width, latent, gamma, fewer, key_drop, False)
                 )
                 self.assertIs(op_args[3], model.lm_head.weight)
                 self.assertEqual(len(op_args), 4 + len(tail))
                 for got, want in zip(op_args[4:], tail, strict=True):
                     self.assertIs(got, want)
-
-    def test_drop_flag_needs_fewer_and_logs_once(self):
-        from sglang_tpu.envs import envs as tpu_envs
-        from sglang_tpu.models.deepseek_v41 import markov_shard as ms
-
-        flag = tpu_envs.SGLANG_TPU_DSV41_MARKOV_DROP_UNUSED_W1_SLICE
-        ms._LOGGED.clear()
-        for on, fewer, used, why in (
-            (False, True, False, "flag_off"),
-            (True, False, False, "no_fewer"),
-            (True, True, True, "fewer_collectives"),
-        ):
-            with self.subTest(on=on, fewer=fewer), flag.override(on):
-                with self.assertLogs(ms.logger, "INFO") as logs:
-                    self.assertEqual(ms._drop_w1_slice(fewer), used)
-                    ms._drop_w1_slice(fewer)
-                    ms.logger.info("end")
-                lines = [l for l in logs.output if "markov_drop_w1_slice" in l]
-                self.assertEqual(len(lines), 1)
-                self.assertIn(f"used={used} why={why}", lines[0])
 
 
 if __name__ == "__main__":

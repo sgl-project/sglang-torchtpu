@@ -56,6 +56,9 @@ class DSparkDraftOutput(LogitsProcessorOutput):
     """A DSpark draft block output carrying the flat [pbs * (gamma + 1)] verify tokens."""
 
     dsv41_verify_tokens: Optional[torch.Tensor] = None
+    # SGLANG_TPU_DSV41_STEP_START_IN_DRAFT: (relayed history / buffers or None,
+    # StepStartRows) of the step-start op the draft program ran (draft_step_start).
+    dsv41_step_start: Optional[Any] = None
 
 
 # As direct_compile registers LogitsProcessorOutput: the field becomes a graph output.
@@ -97,6 +100,26 @@ def attach(
     return DSparkDraftOutput(
         **fields, dsv41_verify_tokens=verify_tokens_of(bonus, draft_tokens)
     )
+
+
+def with_step_start(out: Any, value: Any) -> Any:
+    """``out`` as a ``DSparkDraftOutput`` that also returns ``value`` (the carried
+    step-start's outputs; draft_step_start). Called only inside a carried draft
+    trace, so the field is always a graph output there."""
+    if type(out) is not LogitsProcessorOutput and not isinstance(
+        out, DSparkDraftOutput
+    ):
+        raise TypeError(f"carried draft output is a {type(out).__name__}")
+    fields = {f.name: getattr(out, f.name) for f in dataclasses.fields(out) if f.init}
+    fields["dsv41_step_start"] = value
+    return DSparkDraftOutput(**fields)
+
+
+def step_start_of(logits_output: Any) -> Optional[Any]:
+    """The step-start outputs a carried draft forward returned, or None."""
+    if isinstance(logits_output, DSparkDraftOutput):
+        return logits_output.dsv41_step_start
+    return None
 
 
 def emitted(logits_output: Any) -> Optional[torch.Tensor]:

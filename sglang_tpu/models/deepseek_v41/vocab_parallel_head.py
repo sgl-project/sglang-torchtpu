@@ -22,6 +22,15 @@ the prompt-logprob gather after a compiled prefill (compiled_forward_shim) is
 one, so serving prompt logprobs needs the whole head (the TPU spec workers
 reject logprobs outright).
 
+TP8 layout (sglang_tpu.attn_tp_runtime.dsv41_tp8_layout_enabled, tp 8 without
+DP attention): the server runs without --enable-dp-lm-head, so core loads the
+head 8-way over the full TP group, rank r holding vocab rows [r*V/W, (r+1)*V/W)
+exactly as the split above (no ownership remap). Every rank holds the same rows,
+and the head scores rank 0's rows only and returns their logits to all 8 ranks:
+rank 0 decides the logits inside the head's compiled op (an in-graph
+broadcast), so greedy and same-seed sampling commit the same tokens on every
+rank, at the same head bytes and FLOPs per rank.
+
 Ported from vllm-torchtpu models/vllm/deepseek_v41/common/vocab_parallel_head.py.
 """
 
@@ -47,19 +56,26 @@ class VocabParallelLMHead(ParallelLMHead):
     the whole vocab the logits cover.
     """
 
-    head_op: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+    # None once VOCAB_PARALLEL_FP8_DROP_BF16 dropped the BF16 slice.
+    head_op: "Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None"
     full_vocab: int
 
 
-def make_head(mesh, world: int, vocab: int):
+def make_head(mesh, world: int, vocab: int, tp: int = 1):
     """The SPMD head over ``mesh``: (rows [W*T, D] bf16, weight [V, D] bf16),
-    both sharded on axis 0, -> logits [W*T, V] bf16 sharded on axis 0."""
+    both sharded on axis 0, -> logits [W*T, V] bf16 sharded on axis 0.
+
+    ``tp`` > 1: mesh ranks ``g*tp .. g*tp + tp-1`` are one attention-TP group
+    holding the same rows; only the group's first rank's rows are scored, and
+    every rank of the group gets that group's logits."""
     import jax
     import jax.numpy as jnp
     from jax.sharding import PartitionSpec as P
 
     assert vocab % world == 0, f"vocab {vocab} is not divisible by {world} ranks"
+    assert tp >= 1 and world % tp == 0, f"attention TP {tp} does not divide {world}"
     shard = vocab // world
+    groups = world // tp
 
     def local(x, w):
         rows, width = x.shape
@@ -71,16 +87,23 @@ def make_head(mesh, world: int, vocab: int):
         every = jax.lax.all_to_all(
             copies.reshape(world * rows, width), _AXIS, 0, 0, tiled=True
         )
+        if tp > 1:
+            # One row set per group: its TP rank 0's (a static slice, no rank).
+            every = every.reshape(world, rows, width)[::tp].reshape(
+                groups * rows, width
+            )
         part = jax.lax.dot_general(
             every,
             w,
             (((1,), (1,)), ((), ())),
             preferred_element_type=jnp.float32,
         ).astype(jnp.bfloat16)
+        part = part.reshape(groups, rows, shard)
+        if tp > 1:
+            # Each group's block to every TP slot of the group, in rank order.
+            part = jnp.repeat(part, tp, axis=0)
         # [owner rank, T, V/W] -> [vocab slice, T, V/W] -> [T, V].
-        mine = jax.lax.all_to_all(
-            part.reshape(world, rows, shard), _AXIS, 0, 0, tiled=True
-        )
+        mine = jax.lax.all_to_all(part, _AXIS, 0, 0, tiled=True)
         return jnp.transpose(mine, (1, 0, 2)).reshape(rows, vocab)
 
     def head(x, w):
@@ -107,18 +130,24 @@ def _quantize_rows_fp8(x):
     return (values / scale[:, None]).astype(jnp.float8_e4m3fn), scale
 
 
-def make_head_fp8(mesh, world: int, vocab: int):
+def make_head_fp8(mesh, world: int, vocab: int, tp: int = 1):
     """``make_head`` over an FP8 e4m3 vocab slice with one FP32 scale per vocab
     row (quantized at load): each rank quantizes its own head rows to FP8 with a
     per-row scale before the exchange, scores FP8 x FP8 into FP32 and applies
     both scales (SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8).
-    (rows [W*T, D] bf16, weight [V, D] fp8, scale [V] f32) -> [W*T, V] bf16."""
+    (rows [W*T, D] bf16, weight [V, D] fp8, scale [V] f32) -> [W*T, V] bf16.
+
+    ``tp`` > 1: as in ``make_head``, only each attention-TP group's first rank's
+    rows (and their scales) are scored, and every rank of the group gets that
+    group's logits."""
     import jax
     import jax.numpy as jnp
     from jax.sharding import PartitionSpec as P
 
     assert vocab % world == 0, f"vocab {vocab} is not divisible by {world} ranks"
+    assert tp >= 1 and world % tp == 0, f"attention TP {tp} does not divide {world}"
     shard = vocab // world
+    groups = world // tp
 
     def local(x, w, w_scale):
         rows, width = x.shape
@@ -129,6 +158,12 @@ def make_head_fp8(mesh, world: int, vocab: int):
         )
         scales = jnp.broadcast_to(x_scale[None], (world, rows)).reshape(-1)
         every_scale = jax.lax.all_to_all(scales, _AXIS, 0, 0, tiled=True)
+        if tp > 1:
+            # One row set per group: its TP rank 0's (a static slice, no rank).
+            every = every.reshape(world, rows, width)[::tp].reshape(
+                groups * rows, width
+            )
+            every_scale = every_scale.reshape(world, rows)[::tp].reshape(-1)
         part = jax.lax.dot_general(
             every,
             w,
@@ -136,9 +171,11 @@ def make_head_fp8(mesh, world: int, vocab: int):
             preferred_element_type=jnp.float32,
         )
         part = (part * every_scale[:, None] * w_scale[None, :]).astype(jnp.bfloat16)
-        mine = jax.lax.all_to_all(
-            part.reshape(world, rows, shard), _AXIS, 0, 0, tiled=True
-        )
+        part = part.reshape(groups, rows, shard)
+        if tp > 1:
+            # Each group's block to every TP slot of the group, in rank order.
+            part = jnp.repeat(part, tp, axis=0)
+        mine = jax.lax.all_to_all(part, _AXIS, 0, 0, tiled=True)
         return jnp.transpose(mine, (1, 0, 2)).reshape(rows, vocab)
 
     def head(x, w, w_scale):
@@ -153,8 +190,9 @@ def make_head_fp8(mesh, world: int, vocab: int):
     return head
 
 
+# ``tp`` is required (no default), as for ``_build_head_op``.
 @functools.cache
-def _build_head_op_fp8(world: int, vocab: int, width: int) -> Callable:
+def _build_head_op_fp8(world: int, vocab: int, width: int, tp: int) -> Callable:
     """The torch op of ``make_head_fp8``; built at load time like ``_build_head_op``."""
     import jax
     from jax.sharding import PartitionSpec as P
@@ -163,13 +201,20 @@ def _build_head_op_fp8(world: int, vocab: int, width: int) -> Callable:
     from sglang_tpu.pallas_jax_op import cpu_export_jax_op
 
     mesh = get_pallas_mesh((_AXIS,), (world,))
-    head = make_head_fp8(mesh, world, vocab)
+    from sglang_tpu.models.deepseek_v41.fused_ep_mesh_check import check_pallas_mesh
+
+    check_pallas_mesh(
+        mesh, site="vocab_head_fp8", whole_chips=False
+    )  # SGLANG_TPU_DSV41_FUSED_EP_MESH_CHECK
+    head = make_head_fp8(mesh, world, vocab, tp)
 
     def _wrapped(x: jax.Array, w: jax.Array, w_scale: jax.Array) -> jax.Array:
         return head(x, w, w_scale)
 
     return cpu_export_jax_op(
-        f"sglang_tpu_pallas::dsv41_vocab_parallel_head_fp8_w{world}_v{vocab}_d{width}",
+        # Attention TP in the name (TP1 keeps its name, so its export is unchanged).
+        f"sglang_tpu_pallas::dsv41_vocab_parallel_head_fp8_w{world}"
+        f"{f'_t{tp}' if tp > 1 else ''}_v{vocab}_d{width}",
         _wrapped,
         mesh=mesh,
         input_partition_specs=(P(_AXIS, None), P(_AXIS, None), P(_AXIS)),
@@ -190,8 +235,10 @@ def quantize_slice_fp8(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
     return (values / scale[:, None]).to(torch.float8_e4m3fn), scale
 
 
+# ``tp`` is required (no default): functools.cache keys a defaulted and an
+# explicit 1 differently, and both would register the same op name.
 @functools.cache
-def _build_head_op(world: int, vocab: int, width: int) -> Callable:
+def _build_head_op(world: int, vocab: int, width: int, tp: int) -> Callable:
     """The torch op of ``make_head``; builds the mesh, so call it at load time on
     every rank, never first inside a trace."""
     import jax
@@ -202,13 +249,20 @@ def _build_head_op(world: int, vocab: int, width: int) -> Callable:
 
     # get_pallas_mesh is rank-aligned: mesh position i is distributed rank i.
     mesh = get_pallas_mesh((_AXIS,), (world,))
-    head = make_head(mesh, world, vocab)
+    from sglang_tpu.models.deepseek_v41.fused_ep_mesh_check import check_pallas_mesh
+
+    check_pallas_mesh(
+        mesh, site="vocab_head", whole_chips=False
+    )  # SGLANG_TPU_DSV41_FUSED_EP_MESH_CHECK
+    head = make_head(mesh, world, vocab, tp)
 
     def _wrapped(x: jax.Array, w: jax.Array) -> jax.Array:
         return head(x, w)
 
     return cpu_export_jax_op(
-        f"sglang_tpu_pallas::dsv41_vocab_parallel_head_w{world}_v{vocab}_d{width}",
+        # Attention TP in the name (TP1 keeps its name, so its export is unchanged).
+        f"sglang_tpu_pallas::dsv41_vocab_parallel_head_w{world}"
+        f"{f'_t{tp}' if tp > 1 else ''}_v{vocab}_d{width}",
         _wrapped,
         mesh=mesh,
         input_partition_specs=(P(_AXIS, None), P(_AXIS, None)),
@@ -216,8 +270,17 @@ def _build_head_op(world: int, vocab: int, width: int) -> Callable:
     )
 
 
-def whole_head_reason(*, model, lm_head, parallel, world_size: int) -> str | None:
-    """Why the target's ``lm_head`` must stay whole, or None to split it."""
+def whole_head_reason(
+    *, model, lm_head, parallel, world_size: int, attn_tp: bool = False
+) -> str | None:
+    """Why the target's ``lm_head`` must stay whole, or None to split it.
+
+    ``attn_tp``: the DeepSeek-V4.1 TP8 layout is on; the head then arrives
+    sharded 8-way over the full TP group (no --enable-dp-lm-head)."""
+    if attn_tp:
+        return _attn_tp_head_reason(
+            model=model, lm_head=lm_head, parallel=parallel, world_size=world_size
+        )
     if parallel.attn_dp_size <= 1 or parallel.attn_tp_size != 1:
         return (
             "it needs attention DP at attention TP 1, got attn_dp_size "
@@ -254,6 +317,82 @@ def whole_head_reason(*, model, lm_head, parallel, world_size: int) -> str | Non
     return None
 
 
+def _drop_bf16_slice() -> bool:
+    """SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8_DROP_BF16 (with VOCAB_PARALLEL_FP8): free the
+    BF16 vocab slice. Only with SGLANG_TPU_DSV41_MARKOV_FP8_HEAD, which moves its last
+    reader (the DSpark Markov head) to the FP8 slice; logged once."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    flag = tpu_envs.SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8_DROP_BF16.get()
+    markov = tpu_envs.SGLANG_TPU_DSV41_MARKOV_FP8_HEAD.get()
+    used = bool(flag and markov)
+    why = (
+        "flag_off"
+        if not flag
+        else ("markov_fp8_head" if markov else "markov_reads_bf16")
+    )
+    if why not in _LOGGED_DROP:
+        _LOGGED_DROP.add(why)
+        logger.info("[dsv41] site=vocab_fp8_drop_bf16 used=%s why=%s", used, why)
+    return used
+
+
+_LOGGED_DROP: set = set()
+
+
+def _attn_tp_head_reason(*, model, lm_head, parallel, world_size: int) -> str | None:
+    """whole_head_reason under attention TP (the TP8 layout): the head
+    must be core's 8-way split over the full TP group, which is the
+    vocab-parallel ownership."""
+    if parallel.attn_dp_size * parallel.attn_tp_size != world_size:
+        return (
+            f"attention TP needs attn_dp_size x attn_tp_size == {world_size}; got "
+            f"{parallel.attn_dp_size} x {parallel.attn_tp_size}"
+        )
+    if parallel.enable_dp_lm_head:
+        return (
+            "attention TP runs without --enable-dp-lm-head (the head must be "
+            "split over the full TP group, not the attention-TP group)"
+        )
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if tpu_envs.SGLANG_TPU_ENABLE_PROMPT_LOGPROB.get():
+        # Prompt logprobs run the head eagerly on the ranks that need them only;
+        # the split head's collectives would hang (module docstring), and under
+        # attention TP there is no whole-head fallback.
+        return "prompt logprobs (SGLANG_TPU_ENABLE_PROMPT_LOGPROB) need the whole head"
+    if parallel.tp_size != world_size or parallel.pp_size != 1:
+        return (
+            f"its mesh spans the world of {world_size} ranks in rank order; got "
+            f"tp_size {parallel.tp_size} pp_size {parallel.pp_size}"
+        )
+    if type(lm_head) is not ParallelLMHead:
+        return f"the head is a {type(lm_head).__name__}, not a plain ParallelLMHead"
+    if lm_head is model.model.embed_tokens:
+        return "the head is tied to the input embedding"
+    pair_group = bool(getattr(lm_head, "use_attn_tp_group", False))
+    if lm_head.tp_size != world_size or pair_group:
+        return (
+            f"it needs the head split over all {world_size} ranks; got tp_size "
+            f"{lm_head.tp_size} (attention-TP group: {pair_group})"
+        )
+    if not isinstance(lm_head.quant_method, UnquantizedEmbeddingMethod):
+        return "the head is quantized"
+    if lm_head.bias is not None:
+        return "the head has a bias"
+    if model.logits_processor.use_fp32_lm_head:
+        return "the logits processor projects in FP32"
+    weight = lm_head.weight
+    shard = weight.shape[0]
+    if weight.dtype != torch.bfloat16 or shard * world_size != lm_head.org_vocab_size:
+        return (
+            f"it needs an unpadded BF16 vocab split {world_size} ways; got "
+            f"{tuple(weight.shape)} {weight.dtype} per rank, org vocab "
+            f"{lm_head.org_vocab_size}"
+        )
+    return None
+
+
 def shard_lm_head(model) -> bool:
     """Keep only this rank's vocab slice of ``model.lm_head`` where the head can
     be split; returns whether it was split. Run before the KV pool is sized and
@@ -261,32 +400,78 @@ def shard_lm_head(model) -> bool:
     import torch.distributed as dist
 
     from sglang.srt.runtime_context import get_parallel
+    from sglang_tpu.attn_tp_runtime import dsv41_tp8_layout_enabled
 
     lm_head = model.lm_head
     world = dist.get_world_size()
+    parallel = get_parallel()
+    # The TP8 layout: the head arrives split over the full TP group.
+    attn_tp = dsv41_tp8_layout_enabled()
     reason = whole_head_reason(
-        model=model, lm_head=lm_head, parallel=get_parallel(), world_size=world
+        model=model,
+        lm_head=lm_head,
+        parallel=parallel,
+        world_size=world,
+        attn_tp=attn_tp,
     )
     if reason is not None:
         logger.info("DeepSeek-V4.1 LM head kept whole: %s", reason)
         return False
     rank = dist.get_rank()
-    vocab, width = lm_head.weight.shape
-    shard = vocab // world
-    op = _build_head_op(world, vocab, width)
-    piece = lm_head.weight.data[rank * shard : (rank + 1) * shard].clone()
+    from sglang_tpu.envs import envs as tpu_envs
+
+    fp8 = tpu_envs.SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8.get()
+    if attn_tp:
+        # Core already loaded this rank's slice: tp_rank r holds rows [r*shard, ...).
+        if lm_head.tp_rank != rank:
+            raise RuntimeError(
+                f"DeepSeek-V4.1 attention TP head: TP rank {lm_head.tp_rank} is not "
+                f"distributed rank {rank}; the vocab ownership would not match the mesh"
+            )
+        shard, width = lm_head.weight.shape
+        vocab = shard * world
+        piece = lm_head.weight.data
+        tp = parallel.attn_tp_size
+    else:
+        vocab, width = lm_head.weight.shape
+        shard = vocab // world
+        piece = lm_head.weight.data[rank * shard : (rank + 1) * shard].clone()
+        tp = 1
+    drop = fp8 and _drop_bf16_slice()
+    # With the BF16 slice dropped nothing reads the BF16 op: do not build it.
+    op = None if drop else _build_head_op(world, vocab, width, tp)
     lm_head.__class__ = VocabParallelLMHead
     lm_head.weight = torch.nn.Parameter(piece, requires_grad=False)
     lm_head.head_op = op
     lm_head.full_vocab = vocab
-    from sglang_tpu.envs import envs as tpu_envs
 
-    if tpu_envs.SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8.get():
-        # The BF16 slice stays: the DSpark Markov head reads it (markov_shard).
+    if fp8:
         w8, scale = quantize_slice_fp8(piece)
         lm_head.register_buffer("weight_fp8", w8, persistent=False)
         lm_head.register_buffer("weight_fp8_scale", scale, persistent=False)
-        lm_head.head_op_fp8 = _build_head_op_fp8(world, vocab, width)
+        lm_head.head_op_fp8 = _build_head_op_fp8(world, vocab, width, tp)
+        # The BF16 slice stays only for the DSpark Markov head; with its FP8 head
+        # every reader takes the FP8 slice, and dropping it frees HBM for the KV pool.
+        if drop:
+            freed = piece.numel() * piece.element_size()
+            # A 1-row placeholder, not 0 rows: compiled programs still take the
+            # parameter as an input, and a 0-element [0, D] tensor lowers to bf16[0]
+            # with a rank-2 layout that XLA rejects at boot.
+            lm_head.weight = torch.nn.Parameter(
+                piece.new_zeros((1, width)), requires_grad=False
+            )
+            del piece
+            # The FP8 buffers are not persistent: an export would save no LM head.
+            lm_head._weight_export_error = (
+                "Weight export is not supported with "
+                "SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8_DROP_BF16: the LM head keeps "
+                "only its FP8 slice. Restart without it to export weights."
+            )
+            logger.info(
+                "[dsv41] site=vocab_fp8_drop_bf16 rank=%d freed_mb=%.1f",
+                rank,
+                freed / 2**20,
+            )
         # An in-place update of the BF16 slice would not reach the FP8 copy:
         # the weight updater refuses up front (every rank alike).
         lm_head._derived_weight_cache_error = (
@@ -301,14 +486,67 @@ def shard_lm_head(model) -> bool:
             shard,
             width,
         )
+    if attn_tp:
+        # Every reader now sees a whole-vocab head (the class contract) and no
+        # logits gather: the op already returns [T, V] on each rank.
+        lm_head.tp_size = 1
+        lm_head.tp_rank = 0
+        lm_head.enable_tp = False
+        lm_head.use_attn_tp_group = False
+        lm_head.tp_group = None
+        lm_head.num_embeddings_per_partition = vocab
+        lm_head.num_org_embeddings_per_partition = vocab
+        processor = model.logits_processor
+        processor.do_tensor_parallel_all_gather = False
+        processor.do_tensor_parallel_all_gather_dp_attn = False
     logger.info(
-        "DeepSeek-V4.1 LM head vocab-parallel: rank %d holds vocab rows [%d, %d) of %d",
+        "DeepSeek-V4.1 LM head vocab-parallel: rank %d holds vocab rows [%d, %d) of %d "
+        "(attention TP %d)",
         rank,
         rank * shard,
         (rank + 1) * shard,
         vocab,
+        tp,
     )
     return True
+
+
+def check_attn_tp_head_split(model) -> None:
+    """Under attention TP (the TP8 layout), raise unless a DeepSeek-V4.1
+    target's LM head is the vocab-parallel one. Runs after any loader
+    (TPUPlatform.post_load_model), before the KV pool is sized: the load_weights
+    hook does not run for every loader (dummy, sharded-state, remote), so a head
+    still unsplit here is split first (with the vocab-parallel switch on); an
+    unsplit 8-way head would reach core's logits gather."""
+    from sglang_tpu.attn_tp_runtime import dsv41_tp8_layout_enabled
+
+    config = getattr(model, "config", None)
+    if (
+        type(model).__name__ != "DeepseekV4ForCausalLM"
+        or getattr(config, "model_type", None) != "deepseek_v41"
+        or not dsv41_tp8_layout_enabled()
+    ):
+        return
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if (
+        not isinstance(getattr(model, "lm_head", None), VocabParallelLMHead)
+        and tpu_envs.SGLANG_TPU_ENABLE_DSV41_VOCAB_PARALLEL_HEAD.get()
+    ):
+        # A loader that skips load_weights (dummy, sharded-state, remote) left
+        # the head as core built it; split it here, once.
+        if not shard_lm_head(model):
+            raise RuntimeError(
+                "DeepSeek-V4.1 TP8 layout needs the vocab-parallel LM head, and the "
+                "head could not be split (see the 'LM head kept whole' log line)"
+            )
+    if not isinstance(getattr(model, "lm_head", None), VocabParallelLMHead):
+        raise RuntimeError(
+            "DeepSeek-V4.1 attention TP needs the vocab-parallel LM head; the "
+            f"loaded target has {type(getattr(model, 'lm_head', None)).__name__} "
+            "(set SGLANG_TPU_ENABLE_DSV41_VOCAB_PARALLEL_HEAD=1 and load through "
+            "DeepseekV4ForCausalLM.load_weights)"
+        )
 
 
 def vocab_parallel_logits(
@@ -320,5 +558,10 @@ def vocab_parallel_logits(
         _log_fp8_rows(int(hidden.shape[0]))
         return op_fp8(
             hidden.to(torch.bfloat16), lm_head.weight_fp8, lm_head.weight_fp8_scale
+        )
+    if lm_head.head_op is None:
+        raise RuntimeError(
+            "The LM head's BF16 vocab slice was dropped "
+            "(SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8_DROP_BF16) but its FP8 op is missing"
         )
     return lm_head.head_op(hidden.to(torch.bfloat16), lm_head.weight)

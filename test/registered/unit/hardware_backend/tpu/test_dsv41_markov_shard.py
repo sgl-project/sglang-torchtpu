@@ -10,12 +10,17 @@ import unittest
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=60, suite="base-a-test-cpu")
+register_cpu_ci(est_time=120, suite="base-a-test-cpu")
 
 _CHECK = textwrap.dedent(
     """
     import os, sys
-    os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
+    os.environ["JAX_PLATFORMS"] = "cpu"
+    _flags = os.environ.get("XLA_FLAGS", "").split()
+    os.environ["XLA_FLAGS"] = " ".join(
+        [f for f in _flags if not f.startswith("--xla_force_host_platform_device_count")]
+        + ["--xla_force_host_platform_device_count=16"]
+    )
     import importlib.util
     import jax, jax.numpy as jnp, numpy as np
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
@@ -26,7 +31,7 @@ _CHECK = textwrap.dedent(
     sys.modules["torch"].Tensor = object
     spec.loader.exec_module(ms)
 
-    W, V, D, R, G = 8, 64, 32, 16, 3
+    W, V, D, R, G = int(sys.argv[2]), 64, 32, 16, 3
 
     def reference(x, prev, w, w1, w2, bs):
         # greedy_markov_drafts: head logits rounded to bf16, one-hot w1 row,
@@ -45,7 +50,7 @@ _CHECK = textwrap.dedent(
     mesh = Mesh(np.array(jax.devices()[:W]), ("model",))
     fn = jax.jit(ms.make_markov(mesh, W, V, G))
     rng = np.random.default_rng(0)
-    for bs, tie in ((1, None), (2, None), (3, "across"), (2, "within")):
+    for bs, tie in ((1, None), (2, None), (3, "across"), (2, "within"), (2, "halves")):
         x = jnp.asarray(rng.standard_normal((W * bs * G, D)), jnp.bfloat16)
         w = jnp.asarray(rng.standard_normal((V, D)) * 0.1, jnp.bfloat16)
         w1 = jnp.asarray(rng.standard_normal((V, R)), jnp.bfloat16)
@@ -55,7 +60,10 @@ _CHECK = textwrap.dedent(
             # bias except two identical rows dominating everything else.
             w = jnp.zeros_like(w)
             w2 = jnp.zeros_like(w2)
-            a, b = (5, 5 + 2 * (V // W)) if tie == "across" else (V // W + 1, V // W + 3)
+            # "halves": the last row of the lower half and the first of the upper (at W = 16,
+            # rank 7 vs rank 8: the two hosts of a 2x2x2 slice).
+            a, b = {"across": (5, 5 + 2 * (V // W)), "within": (V // W + 1, V // W + 3),
+                    "halves": (V // 2 - 1, V // 2)}[tie]
             w2 = w2.at[a].set(1.0).at[b].set(1.0)
             w1 = jnp.abs(w1)
         prev = jnp.asarray(rng.integers(0, V, W * bs), jnp.int32)
@@ -87,13 +95,17 @@ class MarkovShardTest(unittest.TestCase):
             "deepseek_v41",
             "markov_shard.py",
         )
-        proc = subprocess.run(
-            [sys.executable, "-c", _CHECK, os.path.abspath(path)],
-            capture_output=True,
-            text=True,
-            timeout=600,
-        )
-        self.assertIn("MARKOV_SHARD_OK", proc.stdout, proc.stderr[-3000:])
+        for world in (8, 16):  # EP8 (one host) and EP16 (2x2x2) ranks
+            with self.subTest(world=world):
+                proc = subprocess.run(
+                    [sys.executable, "-c", _CHECK, os.path.abspath(path), str(world)],
+                    capture_output=True,
+                    text=True,
+                    timeout=600,
+                    stdin=subprocess.DEVNULL,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr[-3000:])
+                self.assertIn("MARKOV_SHARD_OK", proc.stdout, proc.stderr[-3000:])
 
     def test_direct_update_refreshes_slices_in_place(self):
         import torch

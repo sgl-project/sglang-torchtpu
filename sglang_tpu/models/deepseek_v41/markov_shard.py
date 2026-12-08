@@ -4,7 +4,7 @@ ranks (SGLANG_TPU_DSV41_DSPARK_MARKOV_SHARD).
 
 ``dspark.greedy_markov_drafts`` reads the whole Markov tables at every draft
 step: the w1 row lookup is a one-hot matmul over the full vocab and the bias is
-``latent @ w2.T`` (2 x ~66 MB per step, ~0.3 ms a cycle at c4/c32), after the
+``latent @ w2.T`` (2 x ~66 MB per step), after the
 vocab-parallel head has already all-to-all'd full-vocab logits back to every
 rank. Here, as the vocab-parallel head does for the logits, rank i holds vocab
 rows [i*V/W, (i+1)*V/W) of the head, w1 and w2, and every rank works on every
@@ -13,10 +13,9 @@ rank's rows:
 1. gather every rank's draft rows and anchor ids;
 2. score them against the local head slice, once for all gamma steps;
 3. per step: the owner of each previous token contributes its w1 row (local
-   one-hot, psum -> the exact latent; with
-   SGLANG_TPU_DSV41_DSPARK_MARKOV_FEWER_COLLECTIVES every rank reads the row
-   from the full w1 it already holds, and the (value, index) gathers below are
-   one packed all-to-all), every rank adds its slice of the bias
+   one-hot, psum -> the exact latent; for a finite BF16 w1 every rank instead
+   reads the row from the full w1 it already holds, and the (value, index)
+   gathers below are one packed all-to-all), every rank adds its slice of the bias
    and takes its local argmax, and the (value, index) pairs are gathered; the
    global pick is the largest value, ties to the lowest rank, i.e. the lowest
    vocab index, as torch.argmax's first maximum;
@@ -47,16 +46,141 @@ _RANK = "_tpu_markov_rank"
 _FEWER = "_tpu_markov_fewer"
 _DROP = "_tpu_markov_drop_w1_slice"
 _LOGGED: set = set()
+# MARKOV_LIVE_ROWS compacts only at per-rank buckets of at least this many requests.
+_LIVE_ROWS_MIN_BS = 16
+# MARKOV_FP8_PRE_GATHER quantizes before the row gather only at buckets of at least this.
+_PRE_GATHER_MIN_BS = 16
+
+
+def _rows_fp8(x):
+    """Per-row FP8 e4m3 with an FP32 scale, as vocab_parallel_head._quantize_rows_fp8
+    (the target FP8 head's row quantizer; a unit test pins the two equal). Kept here
+    so this module stays loadable without the sglang imports of that one."""
+    import jax.numpy as jnp
+
+    values = x.astype(jnp.float32)
+    scale = jnp.maximum(jnp.max(jnp.abs(values), axis=-1) / 448.0, 1e-12)
+    return (values / scale[:, None]).astype(jnp.float8_e4m3fn), scale
+
+
+def _pack_anchor_row(prev, width: int):
+    """MARKOV_TAIL_LEAN_ANCHORS: [bs] int32 anchor ids -> one [1, width] uint16 row,
+    each id as its two u16 halves (a bitcast: every bit pattern survives; no float
+    conversion can touch them), zero padded."""
+    import jax
+    import jax.numpy as jnp
+
+    bs = prev.shape[0]
+    assert prev.dtype == jnp.int32, prev.dtype
+    assert 2 * bs <= width, (bs, width)
+    halves = jax.lax.bitcast_convert_type(prev, jnp.uint16).reshape(1, 2 * bs)
+    return jnp.pad(halves, ((0, 0), (0, width - 2 * bs)))
+
+
+def _unpack_anchor_row(row, bs: int):
+    """The inverse of _pack_anchor_row: [..., width] uint16 -> [..., bs] int32."""
+    import jax
+    import jax.numpy as jnp
+
+    halves = row[..., : 2 * bs].reshape(*row.shape[:-1], bs, 2)
+    return jax.lax.bitcast_convert_type(halves, jnp.int32)
+
+
+def _pick_global(values, indices):
+    """MARKOV_TAIL_LEAN_PICK: the id ``indices[argmax(values, axis=0)]`` as one reduce.
+
+    The comparator is jax.lax.argmax's own (_ArgMinMaxReducer(gt), the deployed
+    reducer): the first operand's value is picked when it is larger or NaN, its
+    position when its value is picked or the values are equal and its position is
+    lower. Positions are the axis-0 iota argmax compares (the gather's mesh-axis
+    order, not the rank buffer), and the vocab id rides with the position, so the
+    pair stays the argmax's and its take. The identity (-inf, INT32_MAX) never wins a
+    tie, so it cannot surface an id; argmax's (-inf, 0) identity can only tie to
+    position 0, which the true argmax returns then anyway (every value -inf)."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+
+    assert indices.dtype == jnp.int32, indices.dtype
+    pos = jax.lax.broadcasted_iota(jnp.int32, values.shape, 0)
+    big = np.array(np.iinfo(np.int32).max, np.int32)
+
+    def reducer(op, acc):
+        op_val, op_pos, op_id = op
+        acc_val, acc_pos, acc_id = acc
+        pick_val = jax.lax.bitwise_or(
+            jax.lax.gt(op_val, acc_val), jax.lax.ne(op_val, op_val)
+        )
+        pick_pos = jax.lax.bitwise_or(
+            pick_val,
+            jax.lax.bitwise_and(
+                jax.lax.eq(op_val, acc_val), jax.lax.lt(op_pos, acc_pos)
+            ),
+        )
+        return (
+            jax.lax.select(pick_val, op_val, acc_val),
+            jax.lax.select(pick_pos, op_pos, acc_pos),
+            jax.lax.select(pick_pos, op_id, acc_id),
+        )
+
+    _, _, ids = jax.lax.reduce(
+        (values, pos, indices),
+        (np.array(-np.inf, values.dtype), big, big),
+        reducer,
+        (0,),
+    )
+    return ids
+
+
+def _not_compiling() -> bool:
+    """False only while Dynamo (torch.compile) traces: a logger call there is a
+    graph break. The direct tracer (tpu_compile_tracer=direct) also reports
+    torch.compiler.is_compiling(), but runs Python, so it must still log."""
+    import torch
+
+    compiler = getattr(torch, "compiler", None)  # absent in torch-free JAX hosts
+    dynamo = getattr(compiler, "is_dynamo_compiling", None)
+    return dynamo is None or not dynamo()
+
+
+def _log_once(key, msg: str, *args) -> None:
+    if key not in _LOGGED:
+        _LOGGED.add(key)
+        logger.info(msg, *args)
+
+
+def _log_tail(part: str, used: bool, why: str, bs: int) -> None:
+    if _not_compiling():
+        _log_once(
+            ("tail_lean", part, used, why, bs),
+            "[dsv41] site=markov_tail_lean part=%s used=%s why=%s rows=%d",
+            part,
+            used,
+            why,
+            bs,
+        )
 
 
 def make_markov(
-    mesh, world: int, vocab: int, gamma: int, fewer: bool = False, drop: bool = False
+    mesh,
+    world: int,
+    vocab: int,
+    gamma: int,
+    fewer: bool = False,
+    drop: bool = False,
+    fp8: bool = False,
+    step_major: bool = False,
+    live_rows: bool = False,
+    fp8_pre_gather: bool = False,
+    row_all_gather: bool = False,
+    tail_lean_anchors: bool = False,
+    tail_lean_pick: bool = False,
 ):
     """The SPMD drafts over ``mesh``: (normed rows [W*bs*gamma, D] bf16, anchor
     ids [W*bs] int32, rank [W] int32, head [V, D], w1 [V, R], w2 [V, R]), all
     sharded on axis 0, -> drafts [W*bs, gamma] int32 sharded on axis 0.
 
-    ``fewer`` (SGLANG_TPU_DSV41_DSPARK_MARKOV_FEWER_COLLECTIVES): a 7th input, the
+    ``fewer`` (fewer collectives; prepare_markov_shard's choice): a 7th input, the
     full w1 [V, R] replicated on every rank. Each step's latent row is a local
     gather from it instead of the one-owner psum, and the step's (max, argmax)
     exchange packs both into one all-to-all. For a finite w1 the drafts are bitwise
@@ -65,12 +189,41 @@ def make_markov(
     downstream can tell apart. A non-finite w1 would not be (0 * inf is NaN in the
     one-hot dot); prepare_markov_shard keeps the psum path then.
 
-    ``drop`` (with ``fewer``; SGLANG_TPU_DSV41_MARKOV_DROP_UNUSED_W1_SLICE): the
+    ``drop`` (with ``fewer``; always at serving): the
     w1 slice, which the fewer drafts never read, is not an input (x, prev, rank,
     head, w2, w1_full). Kept as an operand, lowering discards its uses while the
     deferred traversal still references it, so every DSpark draft block compile
     took direct_compile's retain-on-missing-input fallback. Same body, one
-    argument fewer: the drafts are identical."""
+    argument fewer: the drafts are identical.
+
+    ``live_rows`` (SGLANG_TPU_DSV41_MARKOV_LIVE_ROWS): the caller marks dead rows
+    with anchor id -1. At a per-rank bucket of at least _LIVE_ROWS_MIN_BS, when the
+    gathered live rows fit in half of the W*bs rows, only those are scored (live
+    rows first, then distinct dead rows up to the static half) and the drafts are
+    scattered back; otherwise every row is scored. The live count is computed from
+    the gathered ids, so it is the same on every rank and lax.cond takes one branch
+    everywhere (its collectives pair). Each live row runs the same dot products and
+    argmax as the full path. Live drafts are bitwise equal on CPU (every form) and
+    on TPU at large per-rank decode buckets (fewer + step-major, BF16 and FP8 heads, both
+    branches); as for the sharded head itself, a TPU near-tie is not guaranteed.
+    Dead rows' drafts are unused.
+
+    ``fp8_pre_gather`` (SGLANG_TPU_DSV41_MARKOV_FP8_PRE_GATHER, with ``fp8``): each
+    rank quantizes its own rows (per row FP8 + FP32 scale, the same function the
+    scoring applies after the gather) and exchanges those, so the row gather moves
+    half the bytes; drafts are bitwise unchanged (per-row quantization commutes with
+    moving rows). ``row_all_gather`` (SGLANG_TPU_DSV41_MARKOV_ROW_ALL_GATHER): the
+    row gather is one tiled all_gather instead of W broadcast copies through an
+    all_to_all (same rows, same order).
+
+    ``tail_lean_anchors`` (SGLANG_TPU_DSV41_MARKOV_TAIL_LEAN_ANCHORS): on the plain
+    BF16 row gather, each rank's anchor ids ride as one extra row (_pack_anchor_row;
+    the rows travel as their u16 bit patterns) instead of their own all-to-all.
+    Under fp8_pre_gather (at its buckets) or row_all_gather the anchors keep their
+    own gather. ``tail_lean_pick`` (SGLANG_TPU_DSV41_MARKOV_TAIL_LEAN_PICK): each
+    step's global pick is one reduce (_pick_global) instead of argmax +
+    take_along_axis. Both move or select the same bits: the drafts are identical.
+    """
     import jax
     import jax.numpy as jnp
     from jax.sharding import PartitionSpec as P
@@ -86,20 +239,76 @@ def make_markov(
         every = jax.lax.all_to_all(flat, _AXIS, 0, 0, tiled=True)
         return every.reshape(world, *v.shape)
 
-    def local(x, prev, rank, w, w1, w2, w1_full=None):
-        rows, width = x.shape
-        bs = prev.shape[0]
-        every = gather(x).reshape(world * rows, width)
-        prev = gather(prev).reshape(world * bs)
-        # As the vocab-parallel head: FP32 dot rounded once to BF16, then FP32.
-        base = (
-            jax.lax.dot_general(
-                every, w, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+    def gather_rows(v):
+        """Every rank's rows ``v`` [rows, ...], rank-major: [W * rows, ...]."""
+        if row_all_gather:
+            return jax.lax.all_gather(v, _AXIS, axis=0, tiled=True)
+        return gather(v).reshape(world * v.shape[0], *v.shape[1:])
+
+    def take(every, sel):
+        if isinstance(every, tuple):
+            return tuple(e[sel] for e in every)
+        return every[sel]
+
+    def score(every, prev, rank, w, w1, w2, w1_full):
+        """[n, gamma] drafts of the gathered rows ``every`` [n, gamma, D] (or,
+        under fp8_pre_gather, their FP8 rows [n, gamma, D] and FP32 scales
+        [n, gamma]) and their anchor ids ``prev`` [n]."""
+        quantized = None
+        if isinstance(every, tuple):
+            q8, qs = every
+            n, _, width = q8.shape
+            if step_major:
+                q8, qs = q8.transpose(1, 0, 2), qs.transpose(1, 0)
+            quantized = (q8.reshape(n * gamma, width), qs.reshape(n * gamma))
+            every = None
+        else:
+            n, _, width = every.shape
+            every = every.reshape(n * gamma, width)
+        if step_major and every is not None:
+            # SGLANG_TPU_DSV41_MARKOV_STEP_MAJOR: score the rows in (step, row) order,
+            # so each draft step reads one contiguous [W*bs, shard] block of base.
+            # In (row, step) order every step slices a strided middle axis, and at
+            # the 16-request bucket XLA relayouts each slice (a SparseCore
+            # data-format call plus copies). Same per-row dot products.
+            every = (
+                every.reshape(n, gamma, width)
+                .transpose(1, 0, 2)
+                .reshape(n * gamma, width)
             )
-            .astype(jnp.bfloat16)
-            .astype(jnp.float32)
-        )
-        base = base.reshape(world * bs, gamma, shard)
+        if fp8:
+            # SGLANG_TPU_DSV41_MARKOV_FP8_HEAD: the FP8 slice the target head
+            # scores (make_head_fp8): rows quantized per row, FP8 x FP8 into
+            # FP32, both scales, rounded once to BF16 (its values exactly).
+            w8, w_scale = w
+            if quantized is not None:
+                x8, x_scale = quantized
+            else:
+                x8, x_scale = _rows_fp8(every)
+            part = jax.lax.dot_general(
+                x8, w8, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+            )
+            base = (
+                (part * x_scale[:, None] * w_scale[None, :])
+                .astype(jnp.bfloat16)
+                .astype(jnp.float32)
+            )
+        else:
+            # As the vocab-parallel head: FP32 dot rounded once to BF16, then FP32.
+            base = (
+                jax.lax.dot_general(
+                    every,
+                    w,
+                    (((1,), (1,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+                .astype(jnp.bfloat16)
+                .astype(jnp.float32)
+            )
+        if step_major:
+            base = base.reshape(gamma, n, shard)
+        else:
+            base = base.reshape(n, gamma, shard)
         offset = rank[0] * shard
         lanes = jnp.arange(shard, dtype=jnp.int32)
         drafts = []
@@ -139,7 +348,7 @@ def make_markov(
                 .astype(w2.dtype)
                 .astype(jnp.float32)
             )
-            score = base[:, step] + bias
+            score = (base[step] if step_major else base[:, step]) + bias
             value = jnp.max(score, axis=-1)
             index = jnp.argmax(score, axis=-1).astype(jnp.int32) + offset
             if w1_full is not None:
@@ -152,17 +361,101 @@ def make_markov(
                 indices = every[:, 1]
             else:
                 values, indices = gather(value), gather(index)
-            best = jnp.argmax(values, axis=0)  # first maximum: the lowest rank
-            prev = jnp.take_along_axis(indices, best[None], axis=0)[0]
+            if tail_lean_pick:
+                prev = _pick_global(values, indices)
+            else:
+                best = jnp.argmax(values, axis=0)  # first maximum: the lowest rank
+                prev = jnp.take_along_axis(indices, best[None], axis=0)[0]
             drafts.append(prev)
-        mine = jnp.stack(drafts, axis=1)
+        return jnp.stack(drafts, axis=1)
+
+    def local(x, prev, rank, w, w1, w2, w1_full=None):
+        rows, width = x.shape
+        bs = prev.shape[0]
+        nb = world * bs
+        # Below a 16-request bucket the gather is small and the extra scale
+        # exchange doesn't pay.
+        pre = fp8 and fp8_pre_gather and bs >= _PRE_GATHER_MIN_BS
+        lean = False
+        if tail_lean_anchors:
+            if pre:
+                why = "fp8_pre_gather"
+            elif row_all_gather:
+                why = "row_all_gather"
+            elif jnp.dtype(x.dtype).itemsize != 2:
+                why = f"rows_{jnp.dtype(x.dtype).name}"
+            elif 2 * bs > width:
+                why = "width"
+            else:
+                lean, why = True, "plain_gather"
+            _log_tail("anchors", lean, why, bs)
+        if tail_lean_pick:
+            _log_tail("pick", True, "on", bs)
+        if pre:
+            # Each rank's rows quantized where they live; the FP8 bytes travel as
+            # uint8 (a bit pattern, exact) beside the FP32 per-row scales.
+            q8, qs = _rows_fp8(x)
+            q8 = gather_rows(jax.lax.bitcast_convert_type(q8, jnp.uint8))
+            q8 = jax.lax.bitcast_convert_type(q8, jnp.float8_e4m3fn)
+            every = (q8.reshape(nb, gamma, width), gather_rows(qs).reshape(nb, gamma))
+        elif row_all_gather:
+            every = gather_rows(x).reshape(nb, gamma, width)
+        elif lean:
+            # The rows as u16 bit patterns plus one row of this rank's anchor ids,
+            # in the one all-to-all; sliced apart and bitcast back after it.
+            bits = jnp.concatenate(
+                [
+                    jax.lax.bitcast_convert_type(x, jnp.uint16),
+                    _pack_anchor_row(prev, width),
+                ]
+            )
+            got = gather(bits)  # [W, rows + 1, width]
+            every = jax.lax.bitcast_convert_type(got[:, :rows], x.dtype).reshape(
+                nb, gamma, width
+            )
+            ids = _unpack_anchor_row(got[:, rows], bs).reshape(nb)
+        else:
+            # Flag off: exactly the original expression (keeps the exported IR, and
+            # so the native cache key, unchanged).
+            every = gather(x).reshape(nb, gamma, width)
+        prev = ids if lean else gather(prev).reshape(nb)
+        cap = nb // 2 if live_rows and bs >= _LIVE_ROWS_MIN_BS else 0
+        if not cap:
+            mine = score(every, prev, rank, w, w1, w2, w1_full)
+        else:
+            n_live = jnp.sum((prev >= 0).astype(jnp.int32))
+
+            def compact(operands):
+                every, prev = operands
+                # Live rows first, then the dead rows, each in row order; built
+                # here so the full branch pays only for the count.
+                live = prev >= 0
+                pos = jnp.where(
+                    live,
+                    jnp.cumsum(live.astype(jnp.int32)) - 1,
+                    n_live + jnp.cumsum((~live).astype(jnp.int32)) - 1,
+                )
+                order = (
+                    jnp.zeros((nb,), jnp.int32)
+                    .at[pos]
+                    .set(jnp.arange(nb, dtype=jnp.int32))
+                )
+                sel = order[:cap]
+                part = score(take(every, sel), prev[sel], rank, w, w1, w2, w1_full)
+                return jnp.zeros((nb, gamma), part.dtype).at[sel].set(part)
+
+            def full(operands):
+                every, prev = operands
+                return score(every, prev, rank, w, w1, w2, w1_full)
+
+            mine = jax.lax.cond(n_live <= cap, compact, full, (every, prev))
         return jax.lax.dynamic_slice(mine, (rank[0] * bs, 0), (bs, gamma))
 
     specs = (
         P(_AXIS, None),
         P(_AXIS),
         P(_AXIS),
-        P(_AXIS, None),
+        (P(_AXIS, None), P(_AXIS)) if fp8 else P(_AXIS, None),
         P(_AXIS, None),
         P(_AXIS, None),
     )
@@ -208,13 +501,202 @@ def make_markov(
     return drafts
 
 
-def _fewer_collectives(w1: torch.Tensor) -> bool:
-    """Whether the fewer-collectives drafts apply: the flag is on and w1 is finite
-    (the condition for them to equal the psum path); decided once at load."""
+def _build_op_fp8(
+    mesh,
+    fn,
+    world,
+    vocab,
+    width,
+    rank_dim,
+    gamma,
+    fewer,
+    drop,
+    step_major=False,
+    live_rows=False,
+    fp8_pre_gather=False,
+    row_all_gather=False,
+    tail_lean_anchors=False,
+    tail_lean_pick=False,
+):
+    """``_build_op`` for the FP8 head: ``w`` is the FP8 [V, D] slice and ``w_scale``
+    its FP32 [V] per-row scales (the target head's buffers)."""
+    import jax
+    from jax.sharding import PartitionSpec as P
+
+    from sglang_tpu.pallas_jax_op import cpu_export_jax_op
+
+    row, vec = P(_AXIS, None), P(_AXIS)
+    name = (
+        (
+            f"sglang_tpu_pallas::dsv41_dspark_markov_w{world}_v{vocab}_d{width}"
+            f"_r{rank_dim}_g{gamma}_f8"
+        )
+        + ("_sm" if step_major else "")
+        + ("_lr" if live_rows else "")
+        + ("_pq" if fp8_pre_gather else "")
+        + ("_ag" if row_all_gather else "")
+        + ("_la" if tail_lean_anchors else "")
+        + ("_lp" if tail_lean_pick else "")
+    )
+    out = (P(_AXIS, None),)
+    if fewer and drop:
+
+        def _wrapped_dropped(
+            x: jax.Array,
+            prev: jax.Array,
+            rank: jax.Array,
+            w: jax.Array,
+            w_scale: jax.Array,
+            w2: jax.Array,
+            w1_full: jax.Array,
+        ) -> jax.Array:
+            return fn(x, prev, rank, (w, w_scale), w2, w1_full)
+
+        specs = (row, vec, vec, row, vec, row, P())
+        return cpu_export_jax_op(
+            name + "_fc6",
+            _wrapped_dropped,
+            mesh=mesh,
+            input_partition_specs=specs,
+            output_partition_specs=out,
+        )
+    if fewer:
+
+        def _wrapped_fewer(
+            x: jax.Array,
+            prev: jax.Array,
+            rank: jax.Array,
+            w: jax.Array,
+            w_scale: jax.Array,
+            w1: jax.Array,
+            w2: jax.Array,
+            w1_full: jax.Array,
+        ) -> jax.Array:
+            return fn(x, prev, rank, (w, w_scale), w1, w2, w1_full)
+
+        specs = (row, vec, vec, row, vec, row, row, P())
+        return cpu_export_jax_op(
+            name + "_fc",
+            _wrapped_fewer,
+            mesh=mesh,
+            input_partition_specs=specs,
+            output_partition_specs=out,
+        )
+
+    def _wrapped(
+        x: jax.Array,
+        prev: jax.Array,
+        rank: jax.Array,
+        w: jax.Array,
+        w_scale: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+    ) -> jax.Array:
+        return fn(x, prev, rank, (w, w_scale), w1, w2)
+
+    specs = (row, vec, vec, row, vec, row, row)
+    return cpu_export_jax_op(
+        name,
+        _wrapped,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=out,
+    )
+
+
+def _step_major() -> bool:
+    """SGLANG_TPU_DSV41_MARKOV_STEP_MAJOR; logged once."""
     from sglang_tpu.envs import envs as tpu_envs
 
-    if not tpu_envs.SGLANG_TPU_DSV41_DSPARK_MARKOV_FEWER_COLLECTIVES.get():
-        return False
+    used = bool(tpu_envs.SGLANG_TPU_DSV41_MARKOV_STEP_MAJOR.get())
+    _log_once(("step_major", used), "[dsv41] site=markov_step_major used=%s", used)
+    return used
+
+
+def _live_rows() -> bool:
+    """SGLANG_TPU_DSV41_MARKOV_LIVE_ROWS; logged once."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    used = bool(tpu_envs.SGLANG_TPU_DSV41_MARKOV_LIVE_ROWS.get())
+    _log_once(("live_rows", used), "[dsv41] site=markov_live_rows_flag used=%s", used)
+    return used
+
+
+def _live_kwargs() -> dict:
+    """The _build_op keyword for MARKOV_LIVE_ROWS: present only when on, so the
+    flag-off cache key (and op) stay exactly as without the flag."""
+    return {"live_rows": True} if _live_rows() else {}
+
+
+def _row_kwargs(fp8: bool) -> dict:
+    """The _build_op keywords for MARKOV_FP8_PRE_GATHER (FP8 head only) and
+    MARKOV_ROW_ALL_GATHER: present only when on (flag-off keys unchanged); logged
+    once per value."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    out = {}
+    pre = bool(tpu_envs.SGLANG_TPU_DSV41_MARKOV_FP8_PRE_GATHER.get())
+    if pre and fp8:
+        out["fp8_pre_gather"] = True
+    if tpu_envs.SGLANG_TPU_DSV41_MARKOV_ROW_ALL_GATHER.get():
+        out["row_all_gather"] = True
+    all_gather = out.get("row_all_gather", False)
+    _log_once(
+        ("row_gather", pre, bool(fp8), all_gather),
+        "[dsv41] site=markov_row_gather fp8_pre_gather=%s (fp8_head=%s) all_gather=%s",
+        bool(pre and fp8),
+        bool(fp8),
+        all_gather,
+    )
+    return out
+
+
+def _tail_lean_kwargs() -> dict:
+    """The _build_op keywords for MARKOV_TAIL_LEAN (_ANCHORS / _PICK sub-switches):
+    present only when on (flag-off keys unchanged); logged once per value. Per-bucket
+    engagement is logged where the op traces (site=markov_tail_lean ... rows=)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_MARKOV_TAIL_LEAN.get():
+        return {}
+    out = {}
+    for part, kw, env in (
+        (
+            "anchors",
+            "tail_lean_anchors",
+            tpu_envs.SGLANG_TPU_DSV41_MARKOV_TAIL_LEAN_ANCHORS,
+        ),
+        ("pick", "tail_lean_pick", tpu_envs.SGLANG_TPU_DSV41_MARKOV_TAIL_LEAN_PICK),
+    ):
+        if env.get():
+            out[kw] = True
+        elif _not_compiling():
+            _log_once(
+                ("tail_lean_off", part),
+                "[dsv41] site=markov_tail_lean part=%s used=False why=sub_switch_off",
+                part,
+            )
+    return out
+
+
+def _fp8_head(model) -> bool:
+    """SGLANG_TPU_DSV41_MARKOV_FP8_HEAD with the target's FP8 vocab slice present
+    (VOCAB_PARALLEL_FP8); logged once."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    flag = tpu_envs.SGLANG_TPU_DSV41_MARKOV_FP8_HEAD.get()
+    has = getattr(getattr(model, "lm_head", None), "weight_fp8", None) is not None
+    used = bool(flag and has)
+    why = "flag_off" if not flag else ("fp8_slice" if has else "no_vocab_parallel_fp8")
+    _log_once(
+        ("fp8", used, why), "[dsv41] site=markov_fp8_head used=%s why=%s", used, why
+    )
+    return used
+
+
+def _fewer_collectives(w1: torch.Tensor) -> bool:
+    """Whether the fewer-collectives drafts apply: w1 is a finite BF16 table
+    (the condition for them to equal the psum path); decided once at load."""
     # A BF16 one-hot product is exact on the MXU; an FP32 table would be rounded
     # by the default-precision dot but not by the gather.
     if w1.dtype != torch.bfloat16:
@@ -226,20 +708,6 @@ def _fewer_collectives(w1: torch.Tensor) -> bool:
     return False
 
 
-def _drop_w1_slice(fewer: bool) -> bool:
-    """Whether the fewer op drops its unread w1 slice operand (decided once at
-    load, logged once)."""
-    from sglang_tpu.envs import envs as tpu_envs
-
-    flag = tpu_envs.SGLANG_TPU_DSV41_MARKOV_DROP_UNUSED_W1_SLICE.get()
-    used = bool(flag and fewer)
-    why = "flag_off" if not flag else ("fewer_collectives" if fewer else "no_fewer")
-    if ("drop", used, why) not in _LOGGED:
-        _LOGGED.add(("drop", used, why))
-        logger.info("[dsv41] site=markov_drop_w1_slice used=%s why=%s", used, why)
-    return used
-
-
 @functools.cache
 def _build_op(
     world: int,
@@ -249,9 +717,23 @@ def _build_op(
     gamma: int,
     fewer: bool,
     drop: bool,
+    fp8: bool = False,
+    step_major: bool = False,
+    live_rows: bool = False,
+    fp8_pre_gather: bool = False,
+    row_all_gather: bool = False,
+    tail_lean_anchors: bool = False,
+    tail_lean_pick: bool = False,
 ) -> Callable:
     """The torch op of ``make_markov``; builds the mesh, so call it at load.
-    Each form has its own op name: ``_fc`` (7 operands), ``_fc6`` (``drop``)."""
+    Each form has its own op name: ``_fc`` (7 operands), ``_fc6`` (``drop``);
+    ``fp8`` (MARKOV_FP8_HEAD) adds ``_f8`` and a head-scale operand after ``w``;
+    ``step_major`` (MARKOV_STEP_MAJOR) adds ``_sm``. Callers pass it only when True
+    (never an explicit False), so the flag-off cache key stays the 8-tuple.
+    ``live_rows`` (MARKOV_LIVE_ROWS) adds ``_lr``, ``fp8_pre_gather``
+    (MARKOV_FP8_PRE_GATHER, FP8 head only) ``_pq`` and ``row_all_gather``
+    (MARKOV_ROW_ALL_GATHER) ``_ag``, ``tail_lean_anchors`` / ``tail_lean_pick``
+    (MARKOV_TAIL_LEAN) ``_la`` / ``_lp``; each is passed only when True, as a keyword."""
     import jax
     from jax.sharding import PartitionSpec as P
     from torch_tpu._internal.pallas import get_pallas_mesh
@@ -259,7 +741,45 @@ def _build_op(
     from sglang_tpu.pallas_jax_op import cpu_export_jax_op
 
     mesh = get_pallas_mesh((_AXIS,), (world,))
-    fn = make_markov(mesh, world, vocab, gamma, fewer, drop and fewer)
+    from sglang_tpu.models.deepseek_v41.fused_ep_mesh_check import check_pallas_mesh
+
+    check_pallas_mesh(
+        mesh, site="markov", whole_chips=False
+    )  # SGLANG_TPU_DSV41_FUSED_EP_MESH_CHECK
+    fp8_pre_gather = bool(fp8_pre_gather and fp8)
+    fn = make_markov(
+        mesh,
+        world,
+        vocab,
+        gamma,
+        fewer,
+        drop and fewer,
+        fp8,
+        step_major,
+        live_rows,
+        fp8_pre_gather,
+        row_all_gather,
+        tail_lean_anchors,
+        tail_lean_pick,
+    )
+    if fp8:
+        return _build_op_fp8(
+            mesh,
+            fn,
+            world,
+            vocab,
+            width,
+            rank_dim,
+            gamma,
+            fewer,
+            drop,
+            step_major,
+            live_rows,
+            fp8_pre_gather,
+            row_all_gather,
+            tail_lean_anchors,
+            tail_lean_pick,
+        )
     specs = (
         P(_AXIS, None),
         P(_AXIS),
@@ -269,6 +789,16 @@ def _build_op(
         P(_AXIS, None),
     )
     name = f"sglang_tpu_pallas::dsv41_dspark_markov_w{world}_v{vocab}_d{width}_r{rank_dim}_g{gamma}"
+    if step_major:
+        name += "_sm"
+    if live_rows:
+        name += "_lr"
+    if row_all_gather:
+        name += "_ag"
+    if tail_lean_anchors:
+        name += "_la"
+    if tail_lean_pick:
+        name += "_lp"
     if fewer and drop:
 
         def _wrapped_dropped(
@@ -362,15 +892,53 @@ def prepare_markov_shard(model) -> bool:
     )
     fewer = _fewer_collectives(w1.data)
     setattr(head, _FEWER, fewer)
-    drop = _drop_w1_slice(fewer)
+    # The fewer op never reads the w1 slice, so it is not an operand: kept, the
+    # discarded operand sends every draft block compile to direct_compile's
+    # retain-on-missing-input fallback.
+    drop = fewer
     setattr(head, _DROP, drop)
     lm_width = int(model.config.hidden_size)
-    _build_op(world, vocab, lm_width, int(w1.shape[1]), int(model.gamma), fewer, drop)
+    # At load the draft does not hold the target's (vocab-parallel) head yet, so
+    # pre-build from the flags; serve time checks the slice itself (_fp8_head).
+    fp8 = bool(
+        tpu_envs.SGLANG_TPU_DSV41_MARKOV_FP8_HEAD.get()
+        and tpu_envs.SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8.get()
+    )
+    step_major = _step_major()
+    _build_op(
+        world,
+        vocab,
+        lm_width,
+        int(w1.shape[1]),
+        int(model.gamma),
+        fewer,
+        drop,
+        fp8,
+        # Only when on: the default key (and op) stay exactly as without the flag.
+        *((True,) if step_major else ()),
+        **_live_kwargs(),
+        **_row_kwargs(fp8),
+        **_tail_lean_kwargs(),
+    )
     logger.info(
         "DSpark Markov shard: rank %d holds vocab rows [%d, %d) of w1/w2",
         rank,
         rows.start,
         rows.stop,
+    )
+    # Per-rank load-time engagement: the trace-time lines (site=dspark_markov_shard,
+    # markov_fp8_head) come only from the rank that traces the draft programs under
+    # shared compile, so every rank also states the op it built here.
+    logger.info(
+        "[dsv41] site=markov_shard_load rank=%d fewer=%s drop_w1_slice=%s fp8_head_prebuilt=%s "
+        "step_major=%s live_rows=%s tail_lean=%s",
+        rank,
+        fewer,
+        drop,
+        fp8,
+        step_major,
+        _live_rows(),
+        sorted(_tail_lean_kwargs()),
     )
     return True
 
@@ -379,9 +947,17 @@ def applies(model, bs: int) -> bool:
     """Whether the sharded drafts serve this draft call; logged once per bs."""
     from sglang_tpu.models.deepseek_v41.vocab_parallel_head import VocabParallelLMHead
 
-    used = isinstance(model.lm_head, VocabParallelLMHead) and (
-        getattr(model.markov_head, _W1, None) is not None
-    )
+    sharded = getattr(model.markov_head, _W1, None) is not None
+    used = isinstance(model.lm_head, VocabParallelLMHead) and sharded
+    if sharded and not used:
+        from sglang_tpu.attn_tp_runtime import dsv41_tp8_layout_enabled
+
+        if dsv41_tp8_layout_enabled():
+            raise RuntimeError(
+                "DeepSeek-V4.1 attention TP (the TP8 layout): the sharded DSpark "
+                "Markov drafts need "
+                f"the vocab-parallel LM head, got {type(model.lm_head).__name__}"
+            )
     key = (int(bs), used)
     if key not in _LOGGED:
         _LOGGED.add(key)
@@ -401,9 +977,14 @@ def sharded_drafts(
     prev: torch.Tensor,
     *,
     out_dtype: "torch.dtype | None" = None,
+    live: "torch.Tensor | None" = None,
 ) -> torch.Tensor:
     """[bs, gamma] drafts (out_dtype, default int64) from this rank's normed [bs * gamma, D]
-    rows and [bs] int32 anchor ids; call only where ``applies``."""
+    rows and [bs] int32 anchor ids; call only where ``applies``.
+
+    ``live`` ([bs] bool, the block draft's live rows): under MARKOV_LIVE_ROWS the
+    dead rows' anchor ids become -1, which the op reads as dead (their drafts are
+    unused). Without it every row counts as live, so the op scores all rows."""
     import torch.distributed as dist
 
     head = model.markov_head
@@ -412,6 +993,13 @@ def sharded_drafts(
     drop = fewer and bool(getattr(head, _DROP, False))
     # drop: the fewer op never reads the slice, so it is not even touched here.
     w1 = head.markov_w1.weight if drop else getattr(head, _W1)
+    fp8 = _fp8_head(model)
+    if not fp8 and getattr(lm_head, "head_op", True) is None:
+        raise RuntimeError(
+            "The DSpark Markov head needs the BF16 vocab slice, which "
+            "SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8_DROP_BF16 dropped; keep "
+            "SGLANG_TPU_DSV41_MARKOV_FP8_HEAD on with it"
+        )
     op = _build_op(
         dist.get_world_size(),
         int(head.vocab_size),
@@ -420,21 +1008,41 @@ def sharded_drafts(
         int(model.gamma),
         fewer,
         drop,
+        fp8,
+        *((True,) if _step_major() else ()),
+        **_live_kwargs(),
+        **_row_kwargs(fp8),
+        **_tail_lean_kwargs(),
     )
     x, prev, rank = (
         normed.to(torch.bfloat16),
         prev.to(torch.int32),
         getattr(head, _RANK),
     )
+    if _live_rows():
+        rows = int(prev.shape[0])
+        cap = dist.get_world_size() * rows // 2 if rows >= _LIVE_ROWS_MIN_BS else 0
+        _log_once(
+            ("live_rows_site", rows, live is not None),
+            "[dsv41] site=markov_live_rows rows=%d cap=%d live_mask=%s used=%s",
+            rows,
+            cap,
+            live is not None,
+            bool(cap and live is not None),
+        )
+        # Mask only where the op compacts: smaller buckets keep the plain ids.
+        if cap and live is not None:
+            prev = torch.where(live, prev, torch.full_like(prev, -1))
+    # MARKOV_FP8_HEAD: the target's FP8 slice and its per-row scales replace the
+    # BF16 slice (one extra operand after it).
+    heads = (lm_head.weight_fp8, lm_head.weight_fp8_scale) if fp8 else (lm_head.weight,)
     # The full w1 is the live table itself: weight updates in place reach it.
     if drop:
-        out = op(x, prev, rank, lm_head.weight, getattr(head, _W2), w1)
+        out = op(x, prev, rank, *heads, getattr(head, _W2), w1)
     elif fewer:
-        out = op(
-            x, prev, rank, lm_head.weight, w1, getattr(head, _W2), head.markov_w1.weight
-        )
+        out = op(x, prev, rank, *heads, w1, getattr(head, _W2), head.markov_w1.weight)
     else:
-        out = op(x, prev, rank, lm_head.weight, w1, getattr(head, _W2))
+        out = op(x, prev, rank, *heads, w1, getattr(head, _W2))
     return out.to(torch.int64 if out_dtype is None else out_dtype)
 
 
@@ -474,5 +1082,24 @@ def tpu_dsv41_dspark_refresh_markov_after_direct_update(result, model, named_ten
 
 def tpu_dsv41_dspark_prepare_markov_after_load(result, model, *args, **kwargs):
     """AFTER DeepseekV4ForCausalLMDSpark.post_load_weights."""
-    prepare_markov_shard(model)
+    from sglang_tpu.attn_tp_runtime import dsv41_tp8_layout_enabled
+    from sglang_tpu.models.deepseek_v41.vocab_parallel_head import VocabParallelLMHead
+
+    ready = prepare_markov_shard(model)
+    # The draft's head is attached after its own load (lm_head None here); then
+    # applies() checks it at the first draft call.
+    if (
+        ready
+        and model.lm_head is not None
+        and dsv41_tp8_layout_enabled()
+        and not isinstance(model.lm_head, VocabParallelLMHead)
+    ):
+        # Under attention TP (the TP8 layout) the sharded Markov op scores
+        # against the head's global-rank vocab slice; a head that was not split
+        # has none.
+        raise RuntimeError(
+            "DeepSeek-V4.1 attention TP (the TP8 layout): the sharded DSpark "
+            "Markov drafts need "
+            f"the vocab-parallel LM head, got {type(model.lm_head).__name__}"
+        )
     return result

@@ -328,8 +328,7 @@ def _validate_prefill_context_parallel(server_args: ServerArgs) -> None:
 
 def _dsv41_host_pads_prompt(batch) -> bool:
     """SGLANG_TPU_DSV41_HOST_PAD_PREP: a DeepSeek-V4.1 spec-worker (HOST_PADDED)
-    extend keeps its prompt tokens on the host until the decoder pads them, as a
-    fused mixed step's prompt does (mixed_step.build_mixed_layout)."""
+    extend keeps its prompt tokens on the host until the decoder pads them."""
     from sglang.srt.layers.cp.base import get_cp_strategy
     from sglang.srt.model_executor.forward_mode import ForwardMode
     from sglang_tpu.envs import envs as tpu_envs
@@ -1666,18 +1665,6 @@ class TpuSRTPlatform(SRTPlatform):
 
         return is_experimental_spec(SpeculativeAlgorithm.from_string(algorithm))
 
-    def spec_mixed_verify_row_cap(self, server_args, context_len: int):
-        from sglang_tpu.experimental.speculative.mixed_step import mixed_row_cap
-
-        return mixed_row_cap(server_args, context_len)
-
-    def spec_mixed_verify_fused(self) -> bool:
-        from sglang_tpu.experimental.speculative.mixed_step import (
-            fused_mixed_forward,
-        )
-
-        return fused_mixed_forward()
-
     def supports_spec_mixed_verify_dp(self, algorithm: str) -> bool:
         # Mixed prefill + verify DP steps are served by the experimental block
         # worker for DSpark only.
@@ -1927,6 +1914,16 @@ class TpuSRTPlatform(SRTPlatform):
         # Always flush when /get_internal_state is queried so post-forward eager
         # ops (e.g. TpuSampler, FutureMap) after the final forward step are captured.
         return get_recompilation_counters(flush=True)
+
+    def post_load_model(self, model) -> None:
+        super().post_load_model(model)
+        # DeepSeek-V4.1 TP8 layout: the vocab-parallel head must have engaged
+        # whatever loader ran (no-op otherwise).
+        from sglang_tpu.models.deepseek_v41.vocab_parallel_head import (
+            check_attn_tp_head_split,
+        )
+
+        check_attn_tp_head_split(model)
 
     def prepare_model_parallel_groups(self) -> None:
         from sglang.srt.runtime_context import get_parallel
