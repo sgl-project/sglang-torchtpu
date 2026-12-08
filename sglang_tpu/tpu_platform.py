@@ -581,8 +581,9 @@ def _validate_pipeline_parallel_args(server_args: ServerArgs) -> None:
     and pin the scheduler order the stage hand-off needs.
 
     Every device is one process, and a stage is one device, a tensor-parallel
-    pair (--tp-size 2 with --attn-cp-size 1) or one prefill context-parallel
-    group (--tp-size equal to --attn-cp-size). Activations move over
+    pair or quad (--tp-size 2 or 4 with --attn-cp-size 1) or one prefill
+    context-parallel group (--tp-size equal to --attn-cp-size). Only the pair
+    has run on TPU; the quad is admitted on the same terms. Activations move over
     ICI as one collective-permute launched by every stage in lockstep, so a
     stage's forward waits on launches the other stages issue at the top of
     their next iteration. The scheduler must therefore receive and forward
@@ -615,19 +616,19 @@ def _validate_pipeline_parallel_args(server_args: ServerArgs) -> None:
         declare_resolution(
             server_args, "tpu.apply_server_args_defaults", pp_async_batch_depth=1
         )
-    stage_is_tp_pair = (
-        cfg.tp_size == 2
+    stage_is_tp_group = (
+        cfg.tp_size in (2, 4)
         and cfg.attn_cp_size == 1
         and cfg.attn_dp_size == 1
-        and cfg.ep_size in (1, 2)
+        and cfg.ep_size in (1, cfg.tp_size)
     )
-    if cfg.tp_size > 1 and cfg.attn_cp_size != cfg.tp_size and not stage_is_tp_pair:
+    if cfg.tp_size > 1 and cfg.attn_cp_size != cfg.tp_size and not stage_is_tp_group:
         raise NotImplementedError(
             "Pipeline parallelism on TPU requires --tp-size 1, a tensor-parallel "
-            "pair (--tp-size 2 with --attn-cp-size 1, --ep-size 1 or 2, "
-            "no DP attention) or --attn-cp-size equal to --tp-size (got --tp-size "
-            f"{cfg.tp_size} with --attn-cp-size {cfg.attn_cp_size} and --pp-size "
-            f"{pp})."
+            "pair or quad (--tp-size 2 or 4 with --attn-cp-size 1, --ep-size 1 "
+            "or equal to --tp-size, no DP attention) or --attn-cp-size equal to "
+            f"--tp-size (got --tp-size {cfg.tp_size} with --attn-cp-size "
+            f"{cfg.attn_cp_size}, --ep-size {cfg.ep_size} and --pp-size {pp})."
         )
     if cfg.dcp_size > 1:
         raise NotImplementedError(
@@ -855,11 +856,18 @@ def _validate_kpool_raw_ring(cfg) -> None:
 
     if not tpu_envs.SGLANG_TPU_DSA_KPOOL_RAW_RING.get():
         return
-    if cfg.disaggregation_mode != "null":
+    # The Raiden pool transfer lands a decode request's open pool in its ring
+    # (pool_spans.last_page_spans); other transfers move pages only.
+    if cfg.disaggregation_mode != "null" and not (
+        cfg.disaggregation_mode == "decode"
+        and cfg.disaggregation_transfer_backend == "raiden"
+        and tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()
+    ):
         raise ValueError(
             "SGLANG_TPU_DSA_KPOOL_RAW_RING does not support --disaggregation-mode "
-            f"{cfg.disaggregation_mode!r}: a P/D transfer moves pages, and the "
-            "ring's raw rows are not paged."
+            f"{cfg.disaggregation_mode!r} except a decode with "
+            "SGLANG_RAIDEN_PIPELINE_TRANSFER: a P/D transfer moves pages, and "
+            "the ring's raw rows are not paged."
         )
     if cfg.enable_prefill_cp:
         raise ValueError(
@@ -1188,11 +1196,6 @@ def _validate_sparse_mla_decode_context_parallel(cfg) -> None:
         raise ValueError(
             "--enable-mixed-chunk is not supported with "
             "--decode-context-parallel-size > 1 and pallas_tpu_mla_sparse."
-        )
-    if cfg.dcp_replicate_q_proj:
-        raise ValueError(
-            "--dcp-replicate-q-proj is not supported with pallas_tpu_mla_sparse: "
-            "the backend gathers the DCP group's query heads itself."
         )
     if cfg.kv_cache_dtype not in ("fp8", "fp8_e4m3"):
         raise ValueError(

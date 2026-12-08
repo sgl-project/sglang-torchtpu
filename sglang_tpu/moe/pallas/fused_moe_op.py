@@ -842,6 +842,48 @@ def _fused_moe_jax(
                 hidden_size=hidden_size,
             ).astype(out_dtype)
 
+    # 2..N tokens with combine (speculative verify) on the same packed MXFP4
+    # experts: the few-token variant streams each distinct local hit expert once
+    # for every row; the decode MoE is bound by the experts' weights, not rows.
+    # Off by default (0); read it before importing the kernel module.
+    few_token_max = tpu_envs.SGLANG_TPU_FEW_TOKEN_MOE_MAX_TOKENS.get()
+    if 1 < m <= few_token_max and not no_combine:
+        from sglang_tpu.moe.pallas import single_token_moe
+
+        if (
+            m <= single_token_moe.FEW_TOKENS_MAX
+            and single_token_moe.validated(
+                hidden_size,
+                w1.shape[2] // 2,
+                global_num_experts or num_experts,
+                topk,
+                activation_name,
+            )
+            and single_token_moe.eligible(
+                hidden_states,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                w1_bias,
+                w2_bias,
+                w1_channel_scale,
+                w2_channel_scale,
+            )
+        ):
+            return single_token_moe.few_token_moe(
+                hidden_states,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                topk_ids,
+                topk_weights,
+                offset=(expert_group_offset if global_num_experts > num_experts else 0),
+                act=_fuse_act_name(activation_name),
+                hidden_size=hidden_size,
+            ).astype(out_dtype)
+
     # uint8 rhs = packed FP4 (2 float4 codes/byte along K); gmm_v2 unpacks to
     # float4_e2m1fn in-kernel when told packed_fp4=True (real K = shape[1] * 2).
     # Block size (32 MXFP4, 512 NVFP4) is data-driven from the scale.

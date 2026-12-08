@@ -93,7 +93,7 @@ class TestUnifiedSpecRaidenPD(_raiden_ut.RaidenRendezvousTestCase):
                     progressed = True
 
     def test_draft_engine_rendezvous_whole_and_chunked(self):
-        self.assertEqual(r_common.PORTS_PER_RANK, 8)
+        self.assertEqual(r_common.PORTS_PER_RANK, 10)
         bm_t, bm_a = _hc_ut.make_target()
         bm_d = _hc_ut.attach_draft(
             bm_a, (), (0, 1), pool_cls=TpuBlockMajorMHATokenToKVPool

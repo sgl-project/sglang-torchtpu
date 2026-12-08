@@ -38,6 +38,8 @@ def _clear_replaced_param(module: torch.nn.Module, name: str) -> None:
     old = param.data
     param.data = torch.empty(0, dtype=old.dtype, device=old.device)
     _free_replaced_storage(old, param.data)
+    # Kept off the module so a weight reload re-registers this object, loader included.
+    module.__dict__.setdefault("_tpu_parked_params", {})[name] = param
     setattr(module, name, None)
 
 

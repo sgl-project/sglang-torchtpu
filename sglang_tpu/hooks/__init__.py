@@ -141,6 +141,7 @@ from sglang_tpu.kv_pool_host import register_unified_hicache_strategy
 from sglang_tpu.models.deepseek_v41.hooks import hook_specs as dsv41_hooks
 from sglang_tpu.rust_tree_core import hook_specs as rust_tree_core_hooks
 from sglang_tpu.rust_tree_core import register_rust_tpu_tree_cores
+from sglang_tpu.rl.fp8_reload import hook_specs as fp8_reload_hooks
 
 logger = logging.getLogger(__name__)
 
@@ -549,6 +550,8 @@ HOOKS.extend(skip_dead_dp_uploads_hooks())
 HOOKS.extend(compiled_op_fast_call_hooks())
 # hybrid_arch.mambaish_config cached per model config (only with SGLANG_TPU_MAMBAISH_CONFIG_CACHE).
 HOOKS.extend(config_probe_cache_hooks())
+HOOKS.extend(fp8_reload_hooks())
+
 if envs.SGLANG_TPU_ENABLE_TRUE_ON_POLICY.get():
     # Imported only with the mode on: the package registers its Pallas kernels at import.
     from sglang_tpu.rl.true_on_policy.hooks import hook_specs as true_on_policy_hooks

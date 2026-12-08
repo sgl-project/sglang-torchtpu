@@ -1194,13 +1194,11 @@ class TestTpuPlatformDecodeContextParallel(CustomTestCase):
             attention_backend="pallas_tpu_mla_sparse", kv_cache_dtype="fp8_e4m3"
         )
         self._validate(self._args(**sparse))
+        self._validate(self._args(**sparse, dcp_replicate_q_proj=True))
         self._assert_refused(
             "(?i)kv[-_ ]cache[-_ ]dtype", **{**sparse, "kv_cache_dtype": "bfloat16"}
         )
         self._assert_refused("(?i)mixed[-_ ]chunk", **sparse, enable_mixed_chunk=True)
-        self._assert_refused(
-            "(?i)replicate[-_ ]q[-_ ]proj", **sparse, dcp_replicate_q_proj=True
-        )
         for flag in (
             "SGLANG_TPU_GLM_FLASH_MEGAKERNEL",
             "SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT",
