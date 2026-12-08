@@ -589,6 +589,7 @@ def parse_decode_fast_config(
         and "b8" not in toks_cfg
         and "batch16" not in toks_cfg
         and "b16" not in toks_cfg
+        and "nobatch8" not in toks_cfg
     )
     swabatch_group_size = (
         1
@@ -598,7 +599,12 @@ def parse_decode_fast_config(
             if (
                 "batch16" in toks_cfg
                 or "b16" in toks_cfg
-                or ((auto_swa_grp or auto_swa_b2b4) and b_tokens >= 64 and kv_pack_bd4)
+                or (
+                    (auto_swa_grp or auto_swa_b2b4)
+                    and "nobatch8" not in toks_cfg
+                    and b_tokens >= 64
+                    and kv_pack_bd4
+                )
             )
             else (
                 8
@@ -607,6 +613,7 @@ def parse_decode_fast_config(
                     or "b8" in toks_cfg
                     or (
                         (auto_swa_grp or auto_swa_b2b4)
+                        and "nobatch8" not in toks_cfg
                         and b_tokens >= 32
                         and (
                             kv_pack_bd4
