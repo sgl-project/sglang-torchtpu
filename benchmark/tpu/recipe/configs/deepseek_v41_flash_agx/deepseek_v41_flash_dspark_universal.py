@@ -114,8 +114,7 @@ UNIVERSAL_RUNTIME_ENV: dict[str, str] = {
     "SGLANG_TPU_DSV41_FUSED_EP_PUSH_SHARED_INOP": "1",
     # Chunked one-pass decode combine, only at >= 128 rows a shard (bitwise).
     "SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED": "1",
-    # Fused EP push: split exchange + padded push rows (bitwise on live rows).
-    "SGLANG_TPU_DSV41_FUSED_EP_PUSH_SPLIT_EXCHANGE": "1",
+    # Fused EP push: padded push rows (bitwise on live rows).
     "SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS": "16,32",
     # Fused MoE: SparseCore gather only from 1024 routed rows (smaller buckets use
     # the TensorCore gather, which is faster there). Row-gated per bucket (the same

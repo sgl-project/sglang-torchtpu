@@ -73,7 +73,6 @@ from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import layer_k512  # noqa
 EP, HID, INTER, SH_INTER, G = 8, 5120, 2560, 2304, 48
 # The universal decode recipe's push envs around the op (c4/c32).
 RECIPE = {
-    "SGLANG_TPU_DSV41_FUSED_EP_PUSH_SPLIT_EXCHANGE": True,
     "SGLANG_TPU_DSV41_FUSED_EP_PUSH_SHARED_INOP": True,
     "SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED": True,
     "SGLANG_TPU_DSV41_FUSED_EP_PUSH_LARGE_SCHEDULE_MIN_ROWS": 1024,
@@ -81,12 +80,13 @@ RECIPE = {
     "SGLANG_TPU_FUSED_EP_V2_COMBINE_FUSE_SCALES": True,
     "SGLANG_TPU_FUSED_MOE_SC_GATHER_MIN_ROWS": 1024,
 }
-# sha256[:16] of the env-off jaxpr, recorded from the base tree (18e74e51a4)
-# with jax 0.10.2, per op rows a shard (T6/T12 -> 16, T24 -> 32, T48).
+# sha256[:16] of the env-off jaxpr, recorded from a7d51e38d8 with the push
+# decode trims on (now always on) and jax 0.10.2, per op rows a shard
+# (T6/T12 -> 16, T24 -> 32, T48).
 BASE_JAXPR_SHA = {
-    16: "769743c1d4694374",
-    32: "9bbf78c5eedd035e",
-    48: "5032e014afd7bde3",
+    16: "773178eab5a3e7f1",
+    32: "953223044a2c2976",
+    48: "d8731e3c3fc34203",
 }
 REUSE = "SGLANG_TPU_DSV41_FUSED_EP_SHARED_ABSMAX_REUSE"
 
@@ -123,7 +123,7 @@ def _tpu7x():
                 setattr(m, n, v)
 
 
-def _op_jaxpr(rows, reuse, shared=True, extra=None):
+def _op_jaxpr(rows, reuse, shared=True):
     """The production op's jaxpr at `rows` a shard, the recipe's envs set."""
     if len(jax.devices()) < EP:
         pytest.skip(f"needs {EP} host devices (XLA_FLAGS set before jax import)")
@@ -149,7 +149,7 @@ def _op_jaxpr(rows, reuse, shared=True, extra=None):
         sds((HID,), jnp.float32, sharding=rep),
     )
     with contextlib.ExitStack() as stack:
-        for name, value in {**RECIPE, **(extra or {}), REUSE: reuse}.items():
+        for name, value in {**RECIPE, REUSE: reuse}.items():
             stack.enter_context(getattr(tpu_envs, name).override(value))
         stack.enter_context(_tpu7x())
         layer_k512._LAYER_SM_CACHE.clear()
@@ -308,13 +308,12 @@ def test_shared_absmax_must_match_x():
 
 
 @pytest.mark.parametrize("rows", [16, 32])
-def test_reuse_with_decode_trims_on_still_reads_the_routed_absmax(rows):
-    """With the decode trims (in-kernel shared add) also on, the shared x quant
-    still reads the routed absmax: one bf16 row reduction fewer than trims alone,
-    and both options sit in the layer key."""
-    trims = {"SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_TRIMS": True}
-    off, _ = _op_jaxpr(rows, False, extra=trims)
-    on, keys = _op_jaxpr(rows, True, extra=trims)
+def test_reuse_with_decode_trims_still_reads_the_routed_absmax(rows):
+    """With the decode trims (in-kernel shared add), the shared x quant still
+    reads the routed absmax: one bf16 row reduction fewer than trims alone, and
+    both options sit in the layer key."""
+    off, _ = _op_jaxpr(rows, False)
+    on, keys = _op_jaxpr(rows, True)
     assert any(("shared_absmax_reuse", True) in k for k in keys)
     assert any("decode_trims" in str(k) for k in keys)
     assert on.count("reduce_max[axes=(1,)]") == off.count("reduce_max[axes=(1,)]") - 1

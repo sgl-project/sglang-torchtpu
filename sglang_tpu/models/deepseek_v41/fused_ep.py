@@ -171,13 +171,16 @@ def tuned_push_options(g_local: int) -> dict:
 
 # The push build's fixed options over tuned_push_options (either expert format:
 # K32Z runs K512's push path): the V4.1 serving dispatch_ahead and the build's
-# fast paths (push_fused_moe.layer_k512).
+# fast paths (push_fused_moe.layer_k512). split_exchange and decode_trims are
+# bit-exact; decode_trims' unrouted-row skip runs at push_pad_buckets().
 K512_PUSH_OPTIONS = dict(
     dispatch_ahead=25,
     onehot_scale_slab=True,
     pair_kernel=True,
     wide_pair_kernel=True,
     decode_combine=True,
+    split_exchange=True,
+    decode_trims=True,
 )
 
 # The push knobs push builds (K512 and K32Z) read from sglang_tpu.envs
@@ -199,8 +202,6 @@ PUSH_ENV_OPTIONS = (
     "single_barrier",
     "early_scale_scatter",
     "large_schedule_min_rows",
-    "split_exchange",
-    "decode_trims",
 )
 
 
@@ -226,10 +227,9 @@ def push_env_options() -> dict:
         )
         for name in PUSH_ENV_OPTIONS
     )
-    if options["decode_trims"]:
-        # The decode combine's unrouted-row skip runs only at the buckets
-        # push_pad_rows pads up to: a full bucket pays for the skip check.
-        options["decode_skip_rows"] = push_pad_buckets()
+    # The decode combine's unrouted-row skip runs only at the buckets
+    # push_pad_rows pads up to: a full bucket pays for the skip check.
+    options["decode_skip_rows"] = push_pad_buckets()
     if tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_SHARED_ABSMAX_REUSE.get():
         options["shared_absmax_reuse"] = True
     return options

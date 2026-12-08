@@ -90,7 +90,6 @@ for _key in (
     "SGLANG_TPU_DSV41_CSA2_ORDERED_PROLOGUE",
     "SGLANG_TPU_DSV41_CSA2_PADDING_DMA",
     "SGLANG_TPU_DSV41_ENGRAM_FUSED_CASTS",
-    "SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_TRIMS",
     "SGLANG_TPU_DSV41_FUSED_EP_SHARED_ABSMAX_REUSE",
     "SGLANG_TPU_SPEC_HOST_INPUT_MEMO",
     "SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE",
@@ -108,7 +107,7 @@ CONFIG["runtime_env"]["SGLANG_TPU_SCTOPK_ROW_GROUPS"] = "16"
 CONFIG["server_args"]["prefill_max_requests"] = 4
 CONFIG["server_args"]["shortest_prefill_aging_factor"] = 1.0
 # c128 additions, step 2: host-path keys that run under mixed chunk, Markov step-major and the decode VMEM
-# seam; PUSH_SPLIT_EXCHANGE and SHIFTED_MHC_MIN_ROWS leave the universal exception list above. All bitwise or
+# seam; SHIFTED_MHC_MIN_ROWS leaves the universal exception list above. All bitwise or
 # placement-only.
 for _key in (
     "SGLANG_TPU_DSV41_DIRECT_PREFIX_CACHE",

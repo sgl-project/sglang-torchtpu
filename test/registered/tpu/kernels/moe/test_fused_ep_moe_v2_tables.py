@@ -765,7 +765,7 @@ def _push_gathered(idx, me, kw):
 
 @pytest.mark.parametrize("n", [1, 7, 72, 384])
 def test_cumsum_small_equals_jnp_cumsum(n):
-    """SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_TRIMS' masked-sum segment ends
+    """The push decode trims' masked-sum segment ends
     equal jnp.cumsum (the drafter's 72 experts and the target's 384)."""
     counts = jnp.asarray(np.random.default_rng(n).integers(0, 97, n), jnp.int32)
     got = push_host._cumsum_small(counts)
@@ -897,7 +897,7 @@ def test_push_pair_tables_kernel_matches_the_xla_plan(
         np.testing.assert_array_equal(
             np.asarray(slab).view(np.int32).reshape(-1), np.asarray(want_slab)
         )
-        # SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_TRIMS' split exchange hands the
+        # The push decode trims' split exchange hands the
         # kernel only the payload's rows 0..1: the same outputs, bit for bit.
         cut = build_pair_tables(
             out[:, :2], *tables, jnp.int32(me), ep=ep, t_local=t_local,

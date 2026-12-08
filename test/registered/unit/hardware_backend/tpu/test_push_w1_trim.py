@@ -73,7 +73,6 @@ EP, HID, INTER, LOGICAL, SH_INTER, G = 8, 5120, 2560, 2304, 2304, 48
 # The universal decode recipe's push envs around the op (c4/c32), as in
 # test_push_shared_absmax_reuse.py.
 RECIPE = {
-    "SGLANG_TPU_DSV41_FUSED_EP_PUSH_SPLIT_EXCHANGE": True,
     "SGLANG_TPU_DSV41_FUSED_EP_PUSH_SHARED_INOP": True,
     "SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED": True,
     "SGLANG_TPU_DSV41_FUSED_EP_PUSH_LARGE_SCHEDULE_MIN_ROWS": 1024,

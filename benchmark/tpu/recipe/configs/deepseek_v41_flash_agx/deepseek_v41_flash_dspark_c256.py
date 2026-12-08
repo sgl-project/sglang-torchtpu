@@ -122,7 +122,6 @@ apply_universal(
 # SPF-coupled set) + the device kernels that engage at c256 + small host changes.
 CONFIG["runtime_env"].update(
     {
-        "SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_TRIMS": "1",
         "SGLANG_TPU_DSV41_FUSED_EP_SHARED_ABSMAX_REUSE": "1",
         "SGLANG_TPU_DSV41_CSA2_ORDERED_PROLOGUE": "1",
         "SGLANG_TPU_DSV41_CSA2_PADDING_DMA": "1",

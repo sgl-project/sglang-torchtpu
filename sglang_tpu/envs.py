@@ -1450,10 +1450,9 @@ class TpuEnvs:
     SGLANG_TPU_DSV41_MHC_RESIDUAL_ALIAS = EnvBool(False)
     # K512 push dispatch knobs (moe/pallas/fused_moe_v2/push_fused_moe), read once
     # per op build for the shapes that push (SGLANG_TPU_DSV41_FUSED_EP_DISPATCH
-    # push, or auto's push shapes); K32Z builds ignore them. Defaults are the
+    # push, or auto's push shapes; K32Z builds run K512's push path). Defaults are the
     # DSV4.1 serving configuration (TC exchange on); the fixed options
-    # are fused_ep.K512_PUSH_OPTIONS. The in-op shared expert and the split
-    # exchange around it are not offered: the shared expert runs outside the op.
+    # are fused_ep.K512_PUSH_OPTIONS.
     # Routing exchange as a TensorCore remote-DMA kernel, not XLA's all-gather.
     SGLANG_TPU_DSV41_FUSED_EP_PUSH_TC_EXCHANGE = EnvBool(True)
     # Keep the expert kernel's closing all-pairs barrier.
@@ -1499,9 +1498,6 @@ class TpuEnvs:
     # K512 push steps with at least this many rows per rank take upstream's K32Z
     # 1024-row kernel schedule (push layer_k512.LARGE_SCHEDULE; bit-exact). 0: off.
     SGLANG_TPU_DSV41_FUSED_EP_PUSH_LARGE_SCHEDULE_MIN_ROWS = EnvInt(0)
-    # K512 push with the in-op shared expert on its unfused path: run the shared
-    # gate_up while the routing exchange's rows are in flight (bit-exact).
-    SGLANG_TPU_DSV41_FUSED_EP_PUSH_SPLIT_EXCHANGE = EnvBool(False)
     # Router top-k: run a 1024-row push step in one row tile (bitwise).
     SGLANG_TPU_DSV41_ROUTER_1024_ROW_TILE = EnvBool(False)
     # K512 push, FP4 experts with a logical intermediate size below the padded
@@ -1519,10 +1515,6 @@ class TpuEnvs:
     # on the smallest bucket >= t_local; the extra rows get -inf logits (routed
     # nowhere, zero output) and are sliced off. Empty keeps the unbucketed shapes.
     SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS = EnvStr("")
-    # K512 push decode trims (bit-exact): at PAD_ROWS buckets the one-pass decode combine skips
-    # unrouted rows; it folds the in-op shared add; the local sort's segment ends
-    # are one masked sum; the split exchange copies the pair kernel's payload rows.
-    SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_TRIMS = EnvBool(False)
     # K512 push only: run the replicated shared expert inside the push op (FP8
     # per-channel gate/up and down, the SwiGLU clamp) and fold the shared add
     # into the combine, instead of adding the TP1

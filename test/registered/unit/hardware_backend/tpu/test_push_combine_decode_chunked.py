@@ -170,7 +170,7 @@ def test_env_on_96_rows_traces_the_base_program():
     assert h128 != BASE_JAXPR_SHA[128]
 
 
-# SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_TRIMS: the one-pass decode combine's
+# The push decode trims (layer_k512 decode_trims): the one-pass decode combine's
 # unrouted-row skip and in-kernel shared add, run in Pallas interpret mode
 # through _combine_arrivals_fs; the TPU twin is test_decode_trims_combine_*
 # (test/registered/tpu/kernels/moe/test_fused_ep_moe_push.py).
@@ -367,17 +367,16 @@ def test_decode_trims_gate_boundary():
 
 
 def test_decode_trims_push_options(monkeypatch):
-    """Env off: the option is False and decode_skip_rows absent, so the layer
-    key is the default build's. On: the skip buckets are PAD_ROWS'."""
+    """The push options always carry decode_trims; the skip buckets are
+    PAD_ROWS', ascending (none without PAD_ROWS)."""
     from sglang_tpu.models.deepseek_v41 import fused_ep as fe
 
     monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS", "32,16")
-    monkeypatch.delenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_TRIMS", raising=False)
-    off = fe.push_options(48)
-    assert off["decode_trims"] is False and "decode_skip_rows" not in off
-    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_TRIMS", "1")
     on = fe.push_options(48)
     assert on["decode_trims"] is True and on["decode_skip_rows"] == (16, 32)
+    monkeypatch.delenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS")
+    unpadded = fe.push_options(48)
+    assert unpadded["decode_trims"] is True and unpadded["decode_skip_rows"] == ()
 
 
 def test_hbm_staging_min_rows_gate(caplog):

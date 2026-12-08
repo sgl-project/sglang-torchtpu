@@ -907,7 +907,7 @@ def test_served_dims_wide_pair_kernel_is_bit_exact():
         np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
 
 
-# SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_TRIMS (layer_k512._decode_trims).
+# The push decode trims (layer_k512._decode_trims).
 @pytest.mark.parametrize("skip,fold", [(True, False), (True, True)])
 @pytest.mark.parametrize(
     "t_local,topk,n_valid",
@@ -1070,7 +1070,6 @@ K32Z_PUSH_CASES = {
 DSPARK_PUSH_ENV = {
     "SGLANG_TPU_DSV41_FUSED_EP_PUSH_HBM_STAGING_MIN_ROWS": "33",
     "SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS": "16,32",
-    "SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_TRIMS": "1",
     "SGLANG_TPU_DSV41_FUSED_EP_PUSH_LARGE_SCHEDULE_MIN_ROWS": "1024",
 }
 

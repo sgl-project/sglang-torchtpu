@@ -1308,7 +1308,7 @@ def test_push_options_from_envs(monkeypatch):
     options = fe.push_options(48)
     assert set(options) == set(tuned) | set(fe.PUSH_ENV_OPTIONS) | set(
         fe.K512_PUSH_OPTIONS
-    )
+    ) | {"decode_skip_rows"}
     assert {k: v for k, v in options.items() if k != "dispatch_ahead"} == {
         **{k: v for k, v in tuned.items() if k != "dispatch_ahead"},
         "onehot_scale_slab": True,
@@ -1316,16 +1316,15 @@ def test_push_options_from_envs(monkeypatch):
         "wide_pair_kernel": True,
         "decode_combine": True,
         "large_schedule_min_rows": 0,
-        "split_exchange": False,
-        "decode_trims": False,
+        "split_exchange": True,
+        "decode_trims": True,
+        "decode_skip_rows": (),
         "small_rung": 0,
         "small_rung_max_rows": 64,
     }
     assert options["dispatch_ahead"] == 25
     monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_EARLY_SCALE_SCATTER", "1")
     assert fe.push_options(48)["early_scale_scatter"] == 1
-    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_SPLIT_EXCHANGE", "1")
-    assert fe.push_options(48)["split_exchange"] is True
     # env_options replaces the env read (the builder reads it once).
     assert fe.push_options(48, {"split_exchange": False})["split_exchange"] is False
 
