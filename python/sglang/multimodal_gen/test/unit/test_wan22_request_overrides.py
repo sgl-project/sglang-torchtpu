@@ -5,11 +5,14 @@ request's ``flow_shift`` the schedule of a server started at it (or refuses it
 where the scheduler takes none), and ``DenoisingStage._handle_boundary_ratio``
 moves the expert switch."""
 
+import asyncio
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import httpx
 import torch
+from fastapi import FastAPI
 
 from sglang.multimodal_gen.configs.pipeline_configs.wan import Wan2_2_T2V_A14B_Config
 from sglang.multimodal_gen.configs.sample.lingbot_world import (
@@ -22,6 +25,7 @@ from sglang.multimodal_gen.configs.sample.wan import (
     Wan2_2_T2V_A14B_SamplingParam,
     Wan2_2_TI2V_5B_SamplingParam,
 )
+from sglang.multimodal_gen.runtime.entrypoints.openai import video_api
 from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
     VideoGenerationsRequest,
 )
@@ -102,7 +106,7 @@ class TestWan22RequestOverrides(CustomTestCase):
         self.assertEqual(SamplingParams(flow_shift=5).flow_shift, 5)
 
     def test_the_stage_refuses_a_flow_shift_set_after_the_params_are_built(self):
-        # The video API sets a diffusers_kwargs flow_shift on the built request.
+        # A flow_shift set on the request after its params are built.
         batch = _request(num_inference_steps=40)
         batch.flow_shift = float("nan")
         with (
@@ -112,6 +116,66 @@ class TestWan22RequestOverrides(CustomTestCase):
             self.assertRaisesRegex(ValueError, "flow_shift"),
         ):
             _stage().forward(batch, _ARGS)
+
+    def test_the_video_api_refuses_an_invalid_diffusers_kwargs_flow_shift(self):
+        # /v1/videos checks a diffusers_kwargs flow_shift before the request is
+        # prepared or queued (400), and hands a valid one to the request.
+        prepared = []
+
+        class Sampling:
+            def prepare_video_request_for_queue(self, batch):
+                prepared.append(batch.flow_shift)
+                raise ValueError("stop after the preparation")
+
+            def cleanup_video_request(self, batch):
+                pass
+
+        sampling = Sampling()
+        app = FastAPI()
+        app.include_router(video_api.router)
+
+        async def post(flow_shift):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+                base_url="http://test",
+            ) as client:
+                return await client.post(
+                    "/v1/videos",
+                    json={
+                        "prompt": "a fox",
+                        "diffusers_kwargs": {"flow_shift": flow_shift},
+                    },
+                )
+
+        server_args = SimpleNamespace(
+            input_save_path=None, output_path=None, served_model_name="test"
+        )
+        with (
+            patch.object(video_api, "get_global_server_args", return_value=server_args),
+            patch.object(
+                video_api, "resolve_sampling_params_cls", return_value=SamplingParams
+            ),
+            patch.object(
+                video_api, "_build_video_sampling_params", return_value=sampling
+            ),
+            patch.object(
+                video_api,
+                "prepare_request",
+                side_effect=lambda **_: SimpleNamespace(
+                    sampling_params=sampling, extra={}
+                ),
+            ),
+        ):
+            for flow_shift in (0.0, -1.0, True, "5"):
+                with self.subTest(flow_shift=flow_shift):
+                    response = asyncio.run(post(flow_shift))
+                    self.assertEqual(response.status_code, 400)
+                    self.assertIn(
+                        "diffusers_kwargs.flow_shift", response.json()["detail"]
+                    )
+            self.assertEqual(prepared, [])
+            asyncio.run(post(5))
+        self.assertEqual(prepared, [5.0])
 
     def test_dual_expert_wan22_configs_take_boundary_ratio_from_a_request(self):
         request = VideoGenerationsRequest(prompt="a fox in snow", boundary_ratio=0.9)
