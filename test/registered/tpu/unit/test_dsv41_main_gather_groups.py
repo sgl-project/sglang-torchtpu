@@ -10,7 +10,9 @@ first layer to its last. Runs on the host; JAX comes with the TPU stack.
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.models.deepseek_v41.attention_backend import (
@@ -18,7 +20,12 @@ from sglang_tpu.models.deepseek_v41.attention_backend import (
     main_gather_groups,
 )
 
-register_tpu_ci(est_time=10, suite="stage-a-test-tpu-unit", chips=1)
+register_tpu_ci(
+    est_time=10,
+    suite="stage-a-test-tpu-unit",
+    chips=1,
+    labels=["singlehost", "deepseek-v4.1-flash", "compile"],
+)
 
 # DeepSeek-V4.1-Flash text config: 40 layers + 3 MTP (ratio 0).
 V41_RATIOS = [0, 0] + [2] * 18 + [1] * 20 + [0, 0, 0]
@@ -59,6 +66,52 @@ class _RecordingOps:
     def attention_gathered(self, q, gathered, **_):
         self.reads[q] = gathered
         return q
+
+
+class TestCandidateGatherConfig(CustomTestCase):
+    def test_block_size_at_backend_init(self):
+        """Only a worker that gathers candidate blocks needs a supported size."""
+        config = SimpleNamespace(
+            compress_ratios=[1, 1],
+            index_source_layer_ids=[0, 1],
+            candidate_source_layer_id=0,
+            candidate_topk_blocks=128,
+            candidate_block_size=16,
+            sliding_window=128,
+            head_dim=512,
+            index_topk=512,
+        )
+        runner = SimpleNamespace(
+            model=None,
+            model_config=SimpleNamespace(hf_text_config=config, context_len=4096),
+            device="cpu",
+            req_to_token_pool=SimpleNamespace(req_to_token=None),
+            token_to_kv_pool=SimpleNamespace(
+                request_window=None,
+                layer_mapping=[0, 1],
+                source_layer_of=lambda layer: layer,
+                index_source=lambda layer: (1, layer),
+            ),
+            is_draft_worker=False,
+        )
+        with (
+            get_context().override_server_args(),
+            patch.object(
+                DSV41TPUAttnBackend,
+                "_register_ops",
+                return_value=(SimpleNamespace(MAX_SELECTED=512), None),
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, "candidate_block_size=16"):
+                DSV41TPUAttnBackend(runner)
+            config.candidate_block_size = 8
+            DSV41TPUAttnBackend(runner)
+            config.candidate_block_size = 16
+            config.candidate_topk_blocks = 0
+            DSV41TPUAttnBackend(runner)
+            config.candidate_topk_blocks = 128
+            config.candidate_source_layer_id = 1  # No later consumer.
+            DSV41TPUAttnBackend(runner)
 
 
 class TestMainGatherGroups(CustomTestCase):
