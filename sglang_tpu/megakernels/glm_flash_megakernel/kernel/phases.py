@@ -411,6 +411,9 @@ def topk_bisect(
     score_iters=40,
     base=0,
     sub_tiles=None,
+    pool_of=None,
+    qpos=None,
+    limit=None,
 ):
     """Threshold search for the top-k of each query over the [Q, T, P] score ref,
     chunk_tiles tiles at a time; pass 1 writes -inf over ineligible and stale pools.
@@ -420,7 +423,10 @@ def topk_bisect(
     chunk_tiles): the chip's contiguous share. Returns (lo, hi, need): count(s > hi) <= k
     <= count(s > lo), and `need` ties in (lo, hi] still to take, lowest index first.
     base: tile index of the ref's first row (a multiple of chunk_tiles).
-    sub_tiles: the last partial chunk in sub_tiles-row pieces (whole ref, no owner)."""
+    sub_tiles: the last partial chunk in sub_tiles-row pieces (whole ref, no owner).
+    pool_of: the global pool id of each ref position (default: the position).
+    qpos / limit: [Q, 1, 1] per-row position (default p + row) and tile count (rows of
+    several requests in one ref); tiles past a row's limit are ineligible."""
     Q, T, P = scr.shape
     CT = chunk_tiles
     if T % CT:
@@ -449,7 +455,8 @@ def topk_bisect(
         c_hi = jnp.maximum(c_lo, jnp.minimum(n_chunks, (bounds[1] + CT - 1) // CT))
     ax = (1, 2)
     i32 = jnp.int32
-    qpos = p + jax.lax.broadcasted_iota(i32, (Q, 1, 1), 0)
+    if qpos is None:
+        qpos = p + jax.lax.broadcasted_iota(i32, (Q, 1, 1), 0)
     t_iota = jax.lax.broadcasted_iota(i32, (CT, P), 0)
     c_iota = jax.lax.broadcasted_iota(i32, (CT, P), 1)
     zero = jnp.zeros((Q, 1, 1), i32)
@@ -468,7 +475,11 @@ def topk_bisect(
         n, lo, hi = acc
         s = scr[:, rows(c), :]
         gidx = ((c * CT + t_iota) * P + c_iota)[None]
+        if pool_of is not None:
+            gidx = pool_of(gidx)
         elig = (((gidx + 1) * kp - 1) <= qpos) & jnp.isfinite(s)
+        if limit is not None:
+            elig = elig & ((c * CT + t_iota)[None] < limit)
         if bounds is not None:
             elig = elig & in_rows(c)
         if owner is not None:
@@ -554,17 +565,21 @@ def topk_write(
     within=False,
     base=0,
     sub_tiles=None,
+    keep=False,
 ):
     """0/1 masks into `msk` from the scores in `scr` (msk may be scr: in place):
     s > hi, plus the first `need` ties in (lo, hi] by pool index. Only a chunk holding
     more ties than remain searches for the index bound; Mosaic has no vector-valued
     cond, so it rewrites the rows. within=True keeps only pools already set in `msk`:
     a threshold found over a subset of the scores must not admit scores outside it.
-    base: tile index of the refs' first row (a multiple of chunk_tiles)."""
+    base: tile index of the refs' first row (a multiple of chunk_tiles).
+    keep: write the selected pools' scores and -inf elsewhere instead of 0/1 masks."""
     Q, T, P = scr.shape
     CT = chunk_tiles
+    if keep and within:
+        raise ValueError("keep writes -inf outside the set: within is implied")
     if sub_tiles is not None:
-        if rows is not None or within:  # and base 0
+        if rows is not None or within or keep:  # and base 0
             raise ValueError("sub_tiles needs the whole ref")
         return _write_sub(
             scr,
@@ -595,9 +610,9 @@ def topk_write(
         t = c * CT + t_iota
         return ((t >= bounds[0]) & (t < bounds[1]))[None]
 
-    def put(c, m, old):
+    def put(c, m, old, s):
         """Write the chunk's masks; another chip's tiles keep theirs."""
-        m = m.astype(F32)
+        m = jnp.where(m, s, -jnp.inf) if keep else m.astype(F32)
         msk[:, rows(c), :] = m if bounds is None else jnp.where(in_rows(c), m, old)
 
     def rows(c):
@@ -619,7 +634,7 @@ def topk_write(
             tie = tie & (old > 0.5)
         n_tie = count(tie)
         left = need - taken
-        put(c, strict | tie, old)
+        put(c, strict | tie, old, s)
 
         @pl.when(jnp.max(jnp.where(n_tie > left, 1, 0)) > 0)
         def _():
@@ -632,7 +647,7 @@ def topk_write(
             _, jhi = jax.lax.fori_loop(
                 0, local_iters, halve, (zero, jnp.full_like(zero, CT * P))
             )
-            put(c, strict | (tie & (l_iota < jhi)), old)
+            put(c, strict | (tie & (l_iota < jhi)), old, s)
 
         return taken + jnp.minimum(n_tie, left)
 

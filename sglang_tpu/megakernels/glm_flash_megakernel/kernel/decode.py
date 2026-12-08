@@ -103,9 +103,12 @@ class KernelConfig:
     # Ranks the sparse-MLA latent cache is split across (SGLANG_TPU_DSA_MLA_KV_SHARDS): rank r
     # holds token offsets [r * P/C, (r + 1) * P/C) of every page. 1: whole; else tp (CP).
     mla_shards: int = 1
-    # Ranks the pooled indexer's record cache is split across (SGLANG_TPU_DSA_INDEX_KV_SHARD):
-    # 1 = replicated; tp = rank r holds the pools for its own mla_shards offsets of every page.
+    # Ranks the pooled index-key cache is split across (SGLANG_TPU_DSA_INDEX_KV_SHARD): rank r
+    # holds the records of the pools at its latent offsets of every page. 1: whole; else tp.
     index_shards: int = 1
+    # Split index keys, 2+ requests: every request's local top-k and the global cut at once
+    # (one score exchange per layer) while each holds at most this many local score rows.
+    cp_batch_rows: int = 0
     # K-major weight tile width; the packed weights are shared by every bucket, so
     # a server sets it once (None: 512 for a one-row kernel, else 256).
     km_tile: int | None = None
@@ -319,9 +322,28 @@ def q_rows(cfg: KernelConfig) -> int:
 
 
 def cp_pads(cfg: KernelConfig) -> int:
-    """CP exchange pads: queries, selected scores, attention partials, and with a split
-    latent cache the selected-pool lists."""
-    return 4 if cfg.mla_shards > 1 else 3
+    """CP exchange pads: queries, selected scores, attention partials, with a split
+    latent cache the selected-pool lists, and with cp_batch every request's scores."""
+    return 5 if cp_batched(cfg) else 4 if cfg.mla_shards > 1 else 3
+
+
+def cp_batched(cfg: KernelConfig) -> bool:
+    return cfg.index_shards > 1 and cfg.cp_batch_rows > 0 and cfg.n_req > 1
+
+
+def scan_tiles(cfg: KernelConfig) -> int:
+    """Local record tiles fetched per ring slot and scored in one pass."""
+    return 4 if cp_batched(cfg) else 1
+
+
+def cb_dims(spec, layout, cfg: KernelConfig):
+    """cp_batch: (rows of the batched score refs, requests x queries padded to 8; local
+    score rows they hold)."""
+    nr = cfg.max_len // (spec.index_kpool * POOL_ROW)
+    held = min(cfg.cp_batch_rows, score_rows(nr, layout.tp, cfg))
+    if cfg.index_shards > 1:  # a chip's rows at max_len, in 8-row tiles
+        held = min(held, -(-nr // cfg.index_shards // 8) * 8)
+    return -(-cfg.rows // 8) * 8, held
 
 
 def list_rows(spec, cfg: KernelConfig) -> int:
@@ -352,7 +374,7 @@ def scratch_shapes(spec, layout, cfg: KernelConfig):
     L = cfg.max_len
     R, Q, B = cfg.rows, cfg.n_query, cfg.n_req
     QR = q_rows(cfg)
-    split = cfg.mla_shards > 1
+    split = cfg.mla_shards > 1 and cfg.index_shards == 1
     TK = cfg.attn_tile
     PT = TK // kp
     slab_rows = layout.small_rows()
@@ -365,6 +387,8 @@ def scratch_shapes(spec, layout, cfg: KernelConfig):
     BT = dsa_batched(cfg)
     RQ = dsa_rp(cfg, tp)
     NQB, NLB = nqb_rows(spec, layout, cfg, 16), nqb_rows(spec, layout, cfg, 8)
+    CB = cp_batched(cfg)
+    RB, CBR = cb_dims(spec, layout, cfg)
     KG = kda_group(cfg)
     # Positional: the order must match the kernel's scratch arguments.
     return [
@@ -391,7 +415,14 @@ def scratch_shapes(spec, layout, cfg: KernelConfig):
         pltpu.VMEM((2, k1, 1, 3 * qsh) if not KG else (1, 1, 1, 128), F32),
         # One group of gathered nope word rows, and one tile of pooled records.
         pltpu.VMEM((arena_rows(spec, layout, cfg), 128), F32),
-        pltpu.VMEM((cfg.rec_slots, PT // PL.WORD_BYTES, PL.record_bytes(idh)), u32),
+        pltpu.VMEM(
+            (
+                cfg.rec_slots,
+                scan_tiles(cfg) * PT // PL.WORD_BYTES,
+                PL.record_bytes(idh),
+            ),
+            u32,
+        ),
         pltpu.VMEM((32, 2 * idh), BF16),
         # Scores / selection mask: one row per 128 pools, whatever the scan tile.
         pltpu.VMEM((Q, score_rows(L // (kp * POOL_ROW), tp, cfg), POOL_ROW), F32),
@@ -456,8 +487,10 @@ def scratch_shapes(spec, layout, cfg: KernelConfig):
         pltpu.VMEM((B, QR, hkda), F32),
         pltpu.SemaphoreType.DMA,
         pltpu.SemaphoreType.DMA,
-        pltpu.SemaphoreType.DMA,
-        pltpu.SemaphoreType.DMA,
+        # Collective send / receive semaphores per (reduce-scatter, all-gather, one-shot) and
+        # parity: byte counts of a peer's next round must not satisfy this round's waits.
+        pltpu.SemaphoreType.DMA((3, 2)),
+        pltpu.SemaphoreType.DMA((3, 2)),
         pltpu.SemaphoreType.DMA((KM_SLOTS,)),
         pltpu.SemaphoreType.DMA((S,)),
         pltpu.SemaphoreType.DMA((S,)),
@@ -505,8 +538,9 @@ def scratch_shapes(spec, layout, cfg: KernelConfig):
         # The page table staged from HBM into SMEM: every request's when the step's DSA reads
         # across requests (staged once), else one request's (32 KiB at L=1M, O(1) in B).
         pltpu.SMEM((B if tab_whole(cfg) else 1, cfg.pages_per_seq), jnp.int32),
-        # Small constant-size VMEM staging buffers for HBM I/O (o_npk, and unaligned streams).
-        pltpu.VMEM((8, idh), F32),
+        # Small constant-size VMEM staging buffers for HBM I/O (o_npk, and unaligned streams);
+        # cp_batch keeps every request's closing-pool keys here for its batched scoring.
+        pltpu.VMEM((B if cp_batched(cfg) else 1, 8, idh), F32),
         pltpu.VMEM((min(R * spec.hc_mult, 8), H) if (R % 8 != 0) else (1, 128), BF16),
         pltpu.VMEM(
             ((R * spec.hc_mult) % 8, H)
@@ -537,6 +571,11 @@ def scratch_shapes(spec, layout, cfg: KernelConfig):
         pltpu.VMEM((2, tp, NQB, kvl) if RQ else (1, 1, 16, 128), BF16),
         pltpu.VMEM((2, tp, NLB, kvl) if RQ else (1, 1, 8, 128), F32),
         pltpu.VMEM((tp * NLB, kvl) if RQ else (8, 128), F32),
+        # cp_batch: every request's local scores, then its selected scores with -inf elsewhere
+        # (rows b * Q + qi), their selected scores to send, and every chip's copy (two parities).
+        pltpu.VMEM((RB, CBR, POOL_ROW) if CB else (1, 8, 128), F32),
+        pltpu.VMEM((RB, hsh) if CB else (8, 128), F32),
+        pltpu.VMEM((2, tp, RB, hsh) if CB else (1, 1, 8, 128), F32),
         # Batched KDA: each request's conv window (K-1 state rows, then its Q new rows; a
         # query's conv checkpoint is K-1 consecutive rows), and per row (token-major, then
         # request) q, k, v, decay, beta as [heads, head_dim] tiles.
@@ -558,7 +597,7 @@ def nqb_rows(spec, layout, cfg, tile):
 
 def tab_whole(cfg) -> bool:
     """Whether the step stages every request's page table (DSA reads across requests)."""
-    return dsa_batched(cfg)
+    return dsa_batched(cfg) or cp_batched(cfg)
 
 
 def dsa_batched(cfg) -> bool:
@@ -621,13 +660,17 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
     MS = cfg.mla_shards
     TABW = tab_whole(cfg)
     SUB = ps // MS  # tokens of every page a rank's nope pool holds
-    if cfg.index_shards > 1:
-        raise ValueError("a split index-key cache needs the split-key DSA path")
     if MS > 1 and (not cfg.context_parallel or MS != tp):
         raise ValueError(
             f"a latent cache split {MS} ways needs context parallel DSA over all {tp} chips"
         )
     pools_sub, pools_pg = SUB // kp, ps // kp
+    IS = cfg.index_shards > 1
+    if IS and (cfg.index_shards != MS or MS != tp):
+        raise ValueError(
+            f"an index-key cache split {cfg.index_shards} ways needs the latent cache "
+            f"split the same {tp} ways"
+        )
     if MS > 1 and (
         ps % MS
         or SUB % BLOCK_ROWS
@@ -767,6 +810,9 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
         qx,
         lx,
         lstg,
+        bscr,
+        bsrc,
+        bx,
         cwin,
         kpre,
     ):
@@ -852,7 +898,11 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
             dst = rsb.at[par, me, :, pl.ds(lo - d * hsh, hi - lo)]
             local = pltpu.make_async_copy(src, dst, sem)
             remote = pltpu.make_async_remote_copy(
-                src_ref=src, dst_ref=dst, send_sem=ssem, recv_sem=rsem, device_id=d
+                src_ref=src,
+                dst_ref=dst,
+                send_sem=ssem.at[0, par],
+                recv_sem=rsem.at[0, par],
+                device_id=d,
             )
             pl.when(me == d)(local.start)
             pl.when(me != d)(remote.start)
@@ -880,8 +930,8 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                     pltpu.make_async_remote_copy(
                         src_ref=src,
                         dst_ref=agb.at[par, me],
-                        send_sem=ssem,
-                        recv_sem=rsem,
+                        send_sem=ssem.at[1, par],
+                        recv_sem=rsem.at[1, par],
                         device_id=jax.lax.rem(me + d, tp),
                     )
                 )
@@ -905,8 +955,8 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                 remote = pltpu.make_async_remote_copy(
                     src_ref=sendb,
                     dst_ref=osb.at[par, me],
-                    send_sem=ssem,
-                    recv_sem=rsem,
+                    send_sem=ssem.at[2, par],
+                    recv_sem=rsem.at[2, par],
                     device_id=d,
                 )
                 pl.when(me == d)(local.start)
@@ -948,6 +998,14 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
             n = cpctr[pad]
             par = jax.lax.rem(n, dst.shape[0])  # pads with one slot never alternate
             cpctr[pad] = n + 1
+            cps = cp_exchange_copies(src_of, dst, pad, par)
+            for d, local, remote in cps:
+                pl.when(me == d)(local.start)
+                pl.when(me != d)(remote.start)
+            return par, cps
+
+        def cp_exchange_copies(src_of, dst, pad, par):
+            """The round's copies on pad `pad`, parity `par` (rebuilt to wait a round later)."""
             cps = []
             for d in range(tp):
                 src = src_of(d)
@@ -961,10 +1019,8 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                     recv_sem=cpsem.at[pad, par, 2],
                     device_id=d,
                 )
-                pl.when(me == d)(local.start)
-                pl.when(me != d)(remote.start)
                 cps.append((d, local, remote))
-            return par, cps
+            return cps
 
         S = cfg.slots if cfg.ring else 1
 
@@ -1571,6 +1627,27 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
             raise ValueError(f"attn_tile={TK} must be a multiple of {TKR}")
         MR = TK // TKR  # score rows per scan tile
         TPG = TK // ps  # pages per attention tile
+        # Split index keys: this chip scores its own OWN pools of every page; its local pool
+        # l is global pool (l // OWN) * RPP + me * OWN + l % OWN (pool_owner's offsets).
+        OWN = RPP // cfg.index_shards
+        TPGL = PT // OWN  # pages per local record tile
+        RT = PT // PL.WORD_BYTES  # record word rows per tile; a slot holds scan_tiles
+        if IS and (OWN != PL.WORD_BYTES or TPGL % 8 or MR != 1):
+            raise ValueError(
+                f"split index keys need one word row of pools per page and page, got "
+                f"{OWN} pools per page share, {TPGL} pages per tile"
+            )
+
+        def glob_pool(lp):
+            """Global pool id of this chip's local pool lp."""
+            return (lp // OWN) * RPP + me * OWN + lp % OWN
+
+        def n_own_pools(n, chip=None):
+            """This chip's (or `chip`'s) local pools among global pools [0, n)."""
+            chip = me if chip is None else chip
+            full = n // RPP
+            return full * OWN + jnp.clip(n - full * RPP - chip * OWN, 0, OWN)
+
         if Q + kp + 15 > 32:
             raise ValueError(f"n_query={Q}: the pools closed this step span > 32 rows")
         if Q > 16:
@@ -1622,7 +1699,7 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                     def whole():
                         pltpu.make_async_copy(
                             PL.record_pages(p_rec[d], pgs[0], TPG, RPP, rec_bytes),
-                            rkw.at[slot],
+                            rkw.at[slot, pl.ds(0, RT)],
                             sgrp.at[6 + slot],
                         ).start()
 
@@ -1636,6 +1713,34 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
 
                     pl.when(run)(whole)
                     pl.when(jnp.logical_not(run))(per_page)
+
+                PL.dispatch(d_i, n_dsa, issue)
+
+            def rec_fetch_own(b, t, slot, row0=0):
+                """Split index keys: this chip's local record tile t (its OWN pools of each of
+                TPGL pages, one word row per page) into rkw[slot] from word row row0: one DMA
+                when the tile's pages are consecutive in the pool, else one per page."""
+
+                def issue(d):
+                    pgs = [page(b, t * TPGL + i) for i in range(TPGL)]
+                    whole = pgs[0] >= 0
+                    for i in range(1, TPGL):
+                        whole = whole & (pgs[i] == pgs[0] + i)
+
+                    def dma(lo, n):
+                        pltpu.make_async_copy(
+                            PL.record_pages(p_rec[d], pgs[lo], n, OWN, rec_bytes),
+                            rkw.at[slot, pl.ds(row0 + lo, n)],
+                            sgrp.at[6 + slot],
+                        ).start()
+
+                    pl.when(whole)(lambda: dma(0, TPGL))
+
+                    @pl.when(jnp.logical_not(whole))
+                    def _():
+                        # A DMA a page: per-chunk run tests cost more than they save.
+                        for i in range(TPGL):
+                            dma(i, 1)
 
                 PL.dispatch(d_i, n_dsa, issue)
 
@@ -1807,12 +1912,18 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
             # scr / msk hold rows [base, base + LR): the chunk-aligned start of the share.
             LR = score_rows(NR, tp, cfg)
             base = [jnp.int32(0)]
+            # The mask ref compaction and the new rows read, its rows and selection threshold
+            # (cp_batch: bscr, selected scores with -inf elsewhere).
+            mref = [msk, LR, 0.5]
             # dsa_batch: the last partial top-k chunk in 8-row pieces.
             SUBT = 8 if BT and RCH % 8 == 0 else None
 
             def own_rows_for(n_rows):
                 """CP: chip me owns rows [me * RC, me * RC + RC) of the request's n_rows,
                 RC = n_rows / tp rounded up to the 8-row compaction block."""
+                if IS:  # every local row is this chip's; n_rows counts local rows
+                    own[0], own[1], base[0] = jnp.int32(0), n_rows, jnp.int32(0)
+                    return
                 if CP:
                     RC = ((n_rows + tp - 1) // tp + 7) // 8 * 8
                     if "bigrc" in MK_ABL:  # ablation: chip 0 owns every row
@@ -1828,6 +1939,10 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                 (lambda r: (r >= own[0]) & (r < own[1])) if CP else (lambda r: True)
             )
             own_rows = (lambda: (own[0], own[1])) if CP else (lambda: None)
+
+            def own_pool(g):
+                """Split index keys: whether this chip holds global pool g."""
+                return pool_owner(g, RPP, OWN) == me
 
             def fresh_pool_keys(b, r0, p, last):
                 """Rotated keys of the pools this step closes, from the raw rows before `p`
@@ -1867,8 +1982,9 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                     for i in range(NFP)
                 ]
                 pk8 = jnp.concatenate(keys + [jnp.zeros((8 - NFP, idh), F32)], axis=0)
-                stg_npk[...] = pk8
-                _dma(stg_npk, o_npk.at[d_i, b], sem)
+                slot_k = b if cp_batched(cfg) else 0
+                stg_npk[slot_k] = pk8
+                _dma(stg_npk.at[slot_k], o_npk.at[d_i, b], sem)
                 return fp0, fresh, keys
 
             GS, GR, NG = gather_dims(spec, cfg)
@@ -1887,6 +2003,37 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
             glane = jax.lax.broadcasted_iota(jnp.int32, (1, GR), 1)
             i32 = jnp.int32
             CAND = 16  # selected pools placed per round; a round straddles at most one group
+            if PR != 128 or TB > 8:
+                raise ValueError("pack_rows needs 128-lane rows, <= 8 per block")
+
+            def pack_rows(sel, val, base):
+                """Each row's selected lanes of a [TB, PR] block, packed in lane order and
+                rotated to start at lane off % PR, where off = base + the selected count of
+                the rows above (row-major slots off .. off + cnt - 1). Returns (values, off,
+                cnt, block total in every lane); lanes outside a row's run hold stale values."""
+                s32 = sel.astype(i32)
+                pre = s32
+                for sh in (1, 2, 4, 8, 16, 32, 64):
+                    pre = pre + jnp.where(lane8 >= sh, pltpu.roll(pre, sh, 1), 0)
+                cnt = jnp.broadcast_to(pre[:, PR - 1 : PR], (TB, PR))
+                rp = cnt
+                for sh in (1, 2, 4):
+                    if sh < TB:
+                        rp = rp + jnp.where(sub >= sh, pltpu.roll(rp, sh, 0), 0)
+                off = base + rp - cnt
+                # Each selected lane moves down by the unselected lanes before it, one shift
+                # bit per pass, low bits first: no two lanes ever land on one.
+                d = jnp.where(sel, lane8 - (pre - s32), -1)
+                v = val
+                for sh in (1, 2, 4, 8, 16, 32, 64):
+                    ds = pltpu.roll(d, PR - sh, 1)  # lane l holds lane l + sh
+                    mv = (ds >= 0) & ((ds & sh) != 0)
+                    v = jnp.where(mv, pltpu.roll(v, PR - sh, 1), v)
+                    d = jnp.where(mv, ds, jnp.where((d & sh) != 0, -1, d))
+                o = off & (PR - 1)
+                for sh in (1, 2, 4, 8, 16, 32, 64):
+                    v = jnp.where((o & sh) != 0, pltpu.roll(v, sh, 1), v)
+                return v, off, cnt, rp[TB - 1 : TB, :]
 
             def compact(p, nts):
                 """Selected pools of every query, in pool order, into gidx (and gsm unless
@@ -1897,18 +2044,21 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                 def rows(k):
                     return pl.ds(pl.multiple_of(k * TB - base[0], TB), TB)
 
-                def block(k, carry):
-                    cur, nxt, base, g = carry
+                def entries(k):
+                    """Block k's selected lanes and their entries."""
                     t0 = k * TB
                     qb = jnp.zeros((TB, PR), i32)
                     for q in range(Q):
-                        qb = qb | ((msk[q, rows(k), :] > 0.5).astype(i32) << q)
+                        qb = qb | ((mref[0][q, rows(k), :] > mref[2]).astype(i32) << q)
                     pid = (t0 + sub) * PR + lane8
+                    if IS:  # entries carry global pool ids; the tail is local only to its holder
+                        pid = glob_pool(pid)
                     sel = (qb != 0) & ((t0 + sub) < nts)
                     if spec.index_kpool_always_select_tail:
                         # The open tail pool holds tokens before p that every query attends;
                         # context parallel: only the chip owning p's tile gathers it.
-                        sel = sel | ((pid == c_tail) & (p % kp > 0) & own_row(p // TKR))
+                        tail_own = True if IS else own_row(p // TKR)
+                        sel = sel | ((pid == c_tail) & (p % kp > 0) & tail_own)
                     if PBK:
                         # One entry per gathered block (pools 2i, 2i + 1 on even lanes):
                         # (block << 2Q | odd pool's bits << Q | even pool's bits).
@@ -1920,60 +2070,75 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                         )
                         qb = qb | (qb_hi << Q)
                         pid = pid // PPB
-                    s32 = sel.astype(i32)
-                    pre = s32
-                    for sh in (1, 2, 4, 8, 16, 32, 64):
-                        pre = pre + jnp.where(lane8 >= sh, pltpu.roll(pre, sh, 1), 0)
-                    rs = jnp.broadcast_to(pre[:, PR - 1 : PR], (TB, PR))
-                    rp = rs
-                    for sh in (1, 2, 4):
-                        if sh < TB:
-                            rp = rp + jnp.where(sub >= sh, pltpu.roll(rp, sh, 0), 0)
-                    rank = (
-                        pre - s32 + rp - rs
-                    )  # block-local order of each selected pool
-                    n_blk = jnp.sum(s32)
-                    val = (pid << QS) | qb
+                    return sel, (pid << QS) | qb
 
-                    def more(st):
-                        return st[2] < n_blk
+                def place(packed, base, cur):
+                    """A packed block's gidx rows from row base // GS: (rows, rows complete,
+                    first row, the new partial row)."""
+                    v, off, cnt, n_blk = packed
+                    e = (lane8 - off) & (PR - 1)
+                    g0 = base // GS
+                    # Rows g0 .. g0 + 8 of gidx: a block holds at most 8 * PR entries.
+                    rel = jnp.where(e < cnt, ((off + e) >> 7) - g0, -1)
+                    outs = [
+                        jnp.max(jnp.where(rel == j, v, 0), axis=0, keepdims=True)
+                        for j in range(TB + 1)
+                    ]
+                    outs[0] = jnp.maximum(cur, outs[0])
+                    n_full = (base + n_blk) // GS - g0
+                    cur = sum(jnp.where(n_full == j, outs[j], 0) for j in range(TB + 1))
+                    return outs, n_full, g0, cur
 
-                    def place(st):
-                        cur, nxt, done, base, g = st
-                        for j in range(CAND):
-                            hit = sel & (rank == done + j)
-                            v = jnp.sum(jnp.where(hit, val, 0))
-                            s_rel = base + done + j - g * GS
-                            cur = jnp.where(lane == s_rel, v, cur)
-                            nxt = jnp.where(lane == s_rel - GS, v, nxt)
-                        done = jnp.minimum(done + CAND, n_blk)
-                        # Flush a filled group; CAND slots never pass a second boundary.
-                        full = base + done >= (g + 1) * GS
+                def store(outs, n_full, g0):
+                    for j in range(TB):
 
-                        @pl.when(full)
-                        def _():
-                            gidx[pl.ds(g, 1), :] = cur
+                        @pl.when(j < n_full)
+                        def _(j=j):
+                            gidx[pl.ds(g0 + j, 1), :] = outs[j]
 
-                        cur = jnp.where(full, nxt, cur)
-                        nxt = jnp.where(full, jnp.zeros_like(nxt), nxt)
-                        g = jnp.where(full, g + 1, g)
-                        return cur, nxt, done, base, g
+                NB = 4  # blocks per step: independent chains; the roll latency overlaps
 
-                    cur, nxt, _, base, g = jax.lax.while_loop(
-                        more, place, (cur, nxt, jnp.int32(0), base, g)
-                    )
-                    return cur, nxt, base + n_blk, g
+                def steps(n, k0):
+                    """A loop step of n blocks from k0 + n * kn as independent chains, each
+                    offset by the totals before it (vectors); stores after all of them (no
+                    branch between)."""
+
+                    def step(kn, carry):
+                        # cur: gidx row base // GS so far, zeros past base.
+                        cur, base = carry
+                        packed, b_vec = [], base
+                        for i in range(n):
+                            sel, val = entries(k0 + n * kn + i)
+                            v, off, cnt, tot = pack_rows(sel, val, b_vec)
+                            packed.append((v, off, cnt, tot))
+                            b_vec = b_vec + tot
+                        placed = []
+                        for v, off, cnt, tot in packed:
+                            n_blk = jnp.max(tot)
+                            outs, full, g0, cur = place((v, off, cnt, n_blk), base, cur)
+                            placed.append((outs, full, g0))
+                            base = base + n_blk
+                        for outs, full, g0 in placed:
+                            store(outs, full, g0)
+                        return cur, base
+
+                    return step
 
                 zrow = jnp.zeros((1, GS), i32)
                 k_lo = own[0] // TB
                 k_hi = jnp.maximum(
                     k_lo, jnp.minimum((nts + TB - 1) // TB, (own[1] + TB - 1) // TB)
                 )
-                cur, _, n_sel, g = jax.lax.fori_loop(
-                    k_lo, k_hi, block, (zrow, zrow, jnp.int32(0), jnp.int32(0))
+                # Whole NB-block steps, then the remaining blocks one at a time.
+                n_nb = (k_hi - k_lo) // NB
+                carry = jax.lax.fori_loop(
+                    0, n_nb, steps(NB, k_lo), (zrow, jnp.int32(0))
                 )
-                gidx[pl.ds(g, 1), :] = cur
-                if MS == 1:
+                k_1 = k_lo + NB * n_nb
+                cur, n_sel = jax.lax.fori_loop(0, k_hi - k_1, steps(1, k_1), carry)
+                gidx[pl.ds(n_sel // GS, 1), :] = cur
+                # Split index keys: the selection is already this chip's own.
+                if MS == 1 or IS:
                     to_smem()
                 return n_sel
 
@@ -2047,9 +2212,44 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
 
             UNSEL = -1e30  # exact in bf16, so the exchange carries it unchanged
 
-            def compact_scores(q, n_rows):
-                """Query q's selected scores (own rows), in pool order, as one [1, hsh] row;
-                unfilled lanes hold UNSEL (scores are finite and far above it)."""
+            def put_scores(dst, n_rows, m_ref=None, s_ref=None, thr=0.5):
+                """Every query's selected scores into dst's rows 0 .. Q - 1 ([1, hsh] each).
+                Split index keys with at most hsh / PR local rows: the masked rows
+                themselves (the cut reads the scores as a multiset, so no compaction).
+                A pool is selected where m_ref > thr."""
+                m_ref = msk if m_ref is None else m_ref
+                s_ref = scr if s_ref is None else s_ref
+
+                def compacted():
+                    for q, row in enumerate(compact_scores(n_rows, m_ref, s_ref, thr)):
+                        dst[pl.ds(q, 1), :] = row
+
+                if not IS:
+                    compacted()
+                    return
+                NGRP = hsh // PR
+
+                def direct():
+                    for q in range(Q):
+                        dst[pl.ds(q, 1), :] = jnp.concatenate(
+                            [
+                                jnp.where(
+                                    (m_ref[q, pl.ds(r, 1), :] > thr) & (r < n_rows),
+                                    s_ref[q, pl.ds(r, 1), :],
+                                    UNSEL,
+                                )
+                                for r in range(NGRP)
+                            ],
+                            axis=1,
+                        )
+
+                pl.when(n_rows <= NGRP)(direct)
+                pl.when(n_rows > NGRP)(compacted)
+
+            def compact_scores(n_rows, m_ref, s_ref, thr):
+                """Each query's selected scores (own rows), in pool order, as one [1, hsh]
+                row; unfilled lanes hold UNSEL (scores are finite and far above it). The
+                queries run as independent chains in one block loop."""
                 NGRP = hsh // PR  # 128-lane groups in the row
                 if hsh % PR or selk > hsh:
                     raise ValueError(
@@ -2059,59 +2259,63 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                 def rows(k):
                     return pl.ds(pl.multiple_of(k * TB - base[0], TB), TB)
 
-                def block(k, carry):
-                    grp, base = carry
-                    t0 = k * TB
-                    sel = (msk[q, rows(k), :] > 0.5) & ((t0 + sub) < n_rows)
-                    val = scr[q, rows(k), :]
-                    s32 = sel.astype(i32)
-                    pre = s32
-                    for sh in (1, 2, 4, 8, 16, 32, 64):
-                        pre = pre + jnp.where(lane8 >= sh, pltpu.roll(pre, sh, 1), 0)
-                    rs = jnp.broadcast_to(pre[:, PR - 1 : PR], (TB, PR))
-                    rp = rs
-                    for sh in (1, 2, 4):
-                        if sh < TB:
-                            rp = rp + jnp.where(sub >= sh, pltpu.roll(rp, sh, 0), 0)
-                    rank = pre - s32 + rp - rs
-                    n_blk = jnp.sum(s32)
-
-                    def more(st):
-                        return st[1] < n_blk
-
-                    def place(st):
-                        grp, done, base = st
-                        grp = list(grp)
-                        for j in range(CAND):
-                            hit = sel & (rank == done + j)
-                            v = jnp.sum(jnp.where(hit, val, 0.0))
-                            s_abs = base + done + j
-                            gi, li = s_abs // PR, s_abs % PR
-                            for gg in range(NGRP):
-                                grp[gg] = jnp.where(
-                                    (lane == li) & (gi == gg), v, grp[gg]
-                                )
-                        return tuple(grp), jnp.minimum(done + CAND, n_blk), base
-
-                    grp, _, base = jax.lax.while_loop(
-                        more, place, (grp, jnp.int32(0), base)
+                def merge(grp, packed):
+                    """Fold a packed block into the query's output groups."""
+                    v, off, cnt = packed
+                    # Row r's run now starts at lane off % PR; its slots are off + e.
+                    e = (lane8 - off) & (PR - 1)
+                    slot = jnp.where(e < cnt, off + e, -1)
+                    return tuple(
+                        jnp.maximum(
+                            grp[gg],
+                            jnp.max(
+                                jnp.where((slot >> 7) == gg, v, UNSEL),
+                                axis=0,
+                                keepdims=True,
+                            ),
+                        )
+                        for gg in range(NGRP)
                     )
-                    return grp, base + n_blk
+
+                def blocks(n, k0):
+                    """A loop step of n blocks from k0 + n * kn for every query: n * Q
+                    independent chains."""
+
+                    def step(kn, carry):
+                        out = []
+                        for q, (grp, b_q) in enumerate(carry):
+                            for i in range(n):
+                                k = k0 + n * kn + i
+                                sel = (m_ref[q, rows(k), :] > thr) & (
+                                    (k * TB + sub) < n_rows
+                                )
+                                v, off, cnt, tot = pack_rows(
+                                    sel, s_ref[q, rows(k), :], b_q
+                                )
+                                grp = merge(grp, (v, off, cnt))
+                                b_q = b_q + tot
+                            out.append((grp, b_q))
+                        return tuple(out)
+
+                    return step
 
                 init = tuple(jnp.full((1, PR), UNSEL, F32) for _ in range(NGRP))
                 k_lo = own[0] // TB
                 k_hi = jnp.maximum(
                     k_lo, jnp.minimum((n_rows + TB - 1) // TB, (own[1] + TB - 1) // TB)
                 )
-                grp, _ = jax.lax.fori_loop(k_lo, k_hi, block, (init, jnp.int32(0)))
-                return jnp.concatenate(list(grp), axis=1)
+                zero = jnp.zeros((1, PR), i32)  # slots filled so far, in every lane
+                # Block pairs, then the last block alone when the count is odd.
+                n_2 = (k_hi - k_lo) // 2
+                res = jax.lax.fori_loop(0, n_2, blocks(2, k_lo), ((init, zero),) * Q)
+                k_1 = k_lo + 2 * n_2
+                res = jax.lax.fori_loop(0, k_hi - k_1, blocks(1, k_1), res)
+                return [jnp.concatenate(list(grp), axis=1) for grp, _ in res]
 
             def merge_topk(b, p, n_rows):
                 """Context parallel: exchange every chip's selected scores, find the global
                 top-k threshold per query, and rewrite this chip's mask to its share."""
-                lane_h = jax.lax.broadcasted_iota(jnp.int32, (1, H), 1)
-                for q in range(Q):
-                    cpscsrc[pl.ds(q, 1), :] = compact_scores(q, n_rows)
+                put_scores(cpscsrc, n_rows)
                 par = cp_exchange(lambda d: cpscsrc, cpsc, 1)
                 # [Q, H]: query q's row holds chip c's selected scores at lanes c*hsh. All
                 # queries bisect together; a query whose count is reached stops moving.
@@ -2124,6 +2328,31 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                     ],
                     axis=0,
                 )
+                lo, hi_, quota = global_cut(g)
+                los = [lo[q] for q in range(Q)]
+                his = [hi_[q] for q in range(Q)]
+                needs = [quota[q] for q in range(Q)]
+
+                def stack(vs):
+                    return jnp.stack([jnp.reshape(v, (1, 1)) for v in vs], axis=0)
+
+                K.topk_write(
+                    scr,
+                    msk,
+                    lo=stack(los),
+                    hi=stack(his),
+                    need=stack(needs),
+                    n_tiles=n_rows,
+                    chunk_tiles=RCH,
+                    rows=own_rows(),
+                    within=True,
+                    base=base[0],
+                )
+
+            def global_cut(g):
+                """[R, tp * hsh] every chip's selected scores (chip c at lanes c * hsh) -> per
+                row (lo, hi, quota) [R, 1]: this chip keeps s > hi and its first quota ties."""
+                lane_h = jax.lax.broadcasted_iota(jnp.int32, (1, H), 1)
                 valid = g > 0.5 * UNSEL
                 want = jnp.minimum(
                     jnp.sum(valid.astype(i32), axis=1, keepdims=True), selk
@@ -2164,36 +2393,19 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                 before = jnp.sum((tie & (chip < me)).astype(i32), axis=1, keepdims=True)
                 mine = jnp.sum((tie & (chip == me)).astype(i32), axis=1, keepdims=True)
                 quota = jnp.clip(need - before, 0, mine)
-                los = [lo[q] for q in range(Q)]
-                his = [hi_[q] for q in range(Q)]
-                needs = [quota[q] for q in range(Q)]
-
-                def stack(vs):
-                    return jnp.stack([jnp.reshape(v, (1, 1)) for v in vs], axis=0)
-
-                K.topk_write(
-                    scr,
-                    msk,
-                    lo=stack(los),
-                    hi=stack(his),
-                    need=stack(needs),
-                    n_tiles=n_rows,
-                    chunk_tiles=RCH,
-                    rows=own_rows(),
-                    within=True,
-                    base=base[0],
-                )
+                return lo, hi_, quota
 
             def gather_group(b, g, slot, n_sel):
-                """DMA the group's selected pools (8-row blocks) into kvw[slot]; slots past
-                the count refetch the group's first pool so the byte-counted wait matches.
-                A split cache holds the pool's block at its row in this chip's share."""
-                fill = gsm[g, 0] >> QS
+                """DMA the group's selected pools (8-row blocks) into kvw[slot], entries past
+                n_sel not fetched. A split cache holds the pool's block at its row in this
+                chip's share."""
+
+                n_here = jnp.minimum(n_sel - g * GS, GS)
+                UN = 4  # entries per loop step: independent address chains overlap
 
                 def issue(d):
-                    def one(s, c):
-                        v = gsm[g, s] >> QS
-                        pid = jnp.where(g * GS + s < n_sel, v, fill)
+                    def one(s):
+                        pid = gsm[g, s] >> QS
                         pg = page(b, pid // PPP)
                         off = pl.multiple_of(pool_block_row(pid, kp, ps, SUB, BR), BR)
                         pltpu.make_async_copy(
@@ -2201,23 +2413,37 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                             kvw.at[slot, pl.ds(pl.multiple_of(s * BR, BR), BR)],
                             sgrp.at[4 + slot],
                         ).start()
+
+                    def quad(i, c):
+                        for j in range(UN):
+                            one(i * UN + j)
                         return c
 
-                    jax.lax.fori_loop(0, GS, one, 0)
+                    def tail(s, c):
+                        one(s)
+                        return c
+
+                    n_q = n_here // UN
+                    jax.lax.fori_loop(0, n_q, quad, 0)
+                    jax.lax.fori_loop(n_q * UN, n_here, tail, 0)
 
                 PL.dispatch(d_i, n_dsa, issue)
+
+            def index_q(b, r0):
+                """Request b's indexer queries [Q * hi, idh] and head weights for scoring."""
+                iq_cat = iqb[pl.ds(pl.multiple_of(r0 * hi, hi), Q * hi), :]
+                hw_q = hwb[b, pl.ds(0, Q), :]
+                if Q == 1:
+                    return iq_cat, hw_q
+                hcol = jax.lax.broadcasted_iota(jnp.int32, (Q, Q * hi), 1)
+                hrow = jax.lax.broadcasted_iota(jnp.int32, (Q, Q * hi), 0)
+                hw_blk = jnp.where(hcol // hi == hrow, jnp.tile(hw_q, (1, Q)), 0.0)
+                return iq_cat, hw_blk.astype(F32)
 
             def select(b, r0, p, last, fp0, fresh, keys):
                 """Top-k pool mask of each query into `scr`, scoring the pooled records."""
                 nts = last // TK + 1
-                iq_cat = iqb[pl.ds(pl.multiple_of(r0 * hi, hi), Q * hi), :]
-                hw_q = hwb[b, pl.ds(0, Q), :]
-                if Q > 1:
-                    hcol = jax.lax.broadcasted_iota(jnp.int32, (Q, Q * hi), 1)
-                    hrow = jax.lax.broadcasted_iota(jnp.int32, (Q, Q * hi), 0)
-                    hw_blk = jnp.where(
-                        hcol // hi == hrow, jnp.tile(hw_q, (1, Q)), 0.0
-                    ).astype(F32)
+                iq_cat, hw_blk = index_q(b, r0)
                 # Context parallel: this chip scans the tiles of its row range; j indexes them.
                 if CP and MR != 1:
                     raise ValueError("context_parallel needs attn_tile == kpool * 128")
@@ -2225,9 +2451,10 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                 n_scan = (
                     jnp.maximum(0, jnp.minimum(nts, own[1]) - own[0]) if CP else nts
                 )
+                fetch = rec_fetch_own if IS else rec_fetch
                 if not BT:
                     for j in range(RS - 1):
-                        pl.when(j < n_scan)(lambda j=j: rec_fetch(b, t_of(j), j))
+                        pl.when(j < n_scan)(lambda j=j: fetch(b, t_of(j), j))
                 g0 = dsm[b] if BT else None
 
                 def score_tile(j, c):
@@ -2239,7 +2466,7 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                         G = g0 + j
                         g_ring = jnp.logical_not(use_rp) if RPX else True
                         slot = jax.lax.rem(jnp.where(g_ring, G, j) if RPX else G, RS)
-                        PL.wait_dma(rkw.at[slot], sgrp.at[6 + slot])
+                        PL.wait_dma(rkw.at[slot, pl.ds(0, RT)], sgrp.at[6 + slot])
                         pl.when(g_ring & (G + RS - 1 < dsm[B]))(
                             lambda: rec_fetch_g(G + RS - 1)
                         )
@@ -2251,21 +2478,19 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                             )
                     else:
                         slot = jax.lax.rem(j, RS)
-                        PL.wait_dma(rkw.at[slot], sgrp.at[6 + slot])
+                        PL.wait_dma(rkw.at[slot, pl.ds(0, RT)], sgrp.at[6 + slot])
 
                         @pl.when(j + RS - 1 < n_scan)
                         def _():
-                            rec_fetch(b, t_of(j + RS - 1), jax.lax.rem(j + RS - 1, RS))
+                            fetch(b, t_of(j + RS - 1), jax.lax.rem(j + RS - 1, RS))
 
-                    pk = PL.unpack_records(rkw[slot], idh)
+                    pk = PL.unpack_records(rkw[slot, pl.ds(0, RT)], idh)
                     for i in range(NFP):
-                        pk = jnp.where(
-                            (pcol + t * PT == fp0 + i) & (i < fresh), keys[i], pk
-                        )
-                    if Q > 1:
-                        sc = K.indexer_scores(iq_cat, hw_blk, pk, idh**-0.5)
-                    else:
-                        sc = K.indexer_scores(iq_cat, hw_q, pk, idh**-0.5)
+                        lp = pcol + t * PT
+                        # Split index keys: the closing pool's local row, if this chip's.
+                        hit = (glob_pool(lp) if IS else lp) == fp0 + i
+                        pk = jnp.where(hit & (i < fresh), keys[i], pk)
+                    sc = K.indexer_scores(iq_cat, hw_blk, pk, idh**-0.5)
                     r0 = pl.multiple_of(t * MR, MR) if MR > 1 else t - base[0]
                     scr[:, pl.ds(r0, MR), :] = sc.reshape(Q, MR, PR)
                     return c
@@ -2273,7 +2498,8 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                 with _scope("dsa_scores"):
                     jax.lax.fori_loop(0, n_scan, score_tile, 0)
                 # Chunked over the score scratch: whole-context values spill ~30 MiB at 1M.
-                n_rows = last // TKR + 1
+                # Split index keys: the local rows (rows past them hold stale masks).
+                n_rows = own[1] if IS else last // TKR + 1
                 sc_topk = _scope("dsa_topk")
                 sc_topk.__enter__()
                 lo, hi_, need = K.topk_bisect(
@@ -2286,6 +2512,7 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                     rows=own_rows(),
                     base=base[0],
                     sub_tiles=SUBT,
+                    pool_of=glob_pool if IS else None,
                 )
                 K.topk_write(
                     scr,
@@ -2307,16 +2534,14 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
             def new_hit(qi, i, p):
                 """Whether query qi selected the pool of the step's new row i (local mask)."""
                 ti, ci = (p + i) // TKR, ((p + i) % TKR) // kp
-                return (
-                    jnp.sum(
-                        jnp.where(
-                            lane == ci,
-                            msk[qi, pl.ds(jnp.clip(ti - base[0], 0, LR - 1), 1), :],
-                            0.0,
-                        )
-                    )
-                    > 0.5
-                ) & own_row(ti)  # the mask row is current only on its owner
+                owner = own_row(ti)  # the mask row is current only on its owner
+                if IS:
+                    gp = (p + i) // kp
+                    lp = (gp // RPP) * OWN + gp % OWN
+                    ti, ci, owner = lp // PR, lp % PR, own_pool(gp)
+                row = mref[0][qi, pl.ds(jnp.clip(ti - base[0], 0, mref[1] - 1), 1), :]
+                hit = jnp.where((lane == ci) & (row > mref[2]), 1.0, 0.0)
+                return (jnp.sum(hit) > 0.5) & owner
 
             def allowed_new(p, tok_ids):
                 """[Q, 16] f32 0/1 mask of each query over the step's own new rows."""
@@ -2330,7 +2555,9 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                         tail_count = jax.lax.rem(p_q + 1, kp)
                         tail_lo = p_q + 1 - tail_count
                         sel = sel | ((tok_ids >= tail_lo) & (tail_count > 0))
-                    sel = sel & (tok_ids <= p_q) & own_row(tok_ids // TKR)
+                    # Each new row once: on its pool's holder, or its tile's owner.
+                    mine = own_pool(tok_ids // kp) if IS else own_row(tok_ids // TKR)
+                    sel = sel & (tok_ids <= p_q) & mine
                     rows.append(jnp.where(sel, 1.0, 0.0).astype(F32))
                 return jnp.concatenate(rows, axis=0) if Q > 1 else rows[0]
 
@@ -2426,6 +2653,17 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
 
             def attend(b, r0, p, n_sel):
                 """Online softmax over the request's selected pools, then its own new rows."""
+                part = attend_partials(b, r0, p, n_sel)
+                if BT:
+                    return
+                m_f, l_f, a_f = part
+                if CP:
+                    with _scope("dsa_merge_attn"):
+                        l_f, a_f = merge_attn(b, m_f, l_f, a_f, n_sel)
+                attend_out(b, l_f, a_f)
+
+            def attend_partials(b, r0, p, n_sel):
+                """Request b's (m, l, acc) over this chip's selected pools and new rows."""
                 n_groups = (n_sel + GS - 1) // GS
                 if CP:
                     with _scope("dsa_share_q"):
@@ -2438,29 +2676,38 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                     q_bf = q_absorbed(b).astype(BF16)  # rows h * Q + qi
 
                 pl.when(n_groups > 0)(lambda: gather_group(b, 0, 0, n_sel))
+                rowi = jax.lax.broadcasted_iota(jnp.int32, (GR, 1), 0)
 
                 def step(carry, kvt_b, allowed):
                     return online_step(q_bf, carry, kvt_b, allowed)
 
                 def attend_group(g, carry):
                     slot = jax.lax.rem(g, 2)
-                    PL.wait_dma(kvw.at[slot], sgrp.at[4 + slot])
+                    n_here = jnp.minimum(n_sel - g * GS, GS)
+                    # Byte-counted waits for n_here blocks, in power-of-two pieces.
+                    for k in range(GS.bit_length()):
+                        n = 1 << k
+                        pl.when((n_here & n) != 0)(
+                            lambda n=n: PL.wait_dma(
+                                kvw.at[slot, pl.ds(0, n * BR)], sgrp.at[4 + slot]
+                            )
+                        )
 
                     @pl.when(g + 1 < n_groups)
                     def _():
                         gather_group(b, g + 1, 1 - slot, n_sel)
 
-                    kvt_b = PL.unpack_nope(kvw[slot])
+                    # Rows past the fetched blocks are stale VMEM: zero words are 0.0 in fp8.
+                    words = jnp.where(rowi < n_here * BR, kvw[slot], jnp.uint32(0))
+                    kvt_b = PL.unpack_nope(words)
                     return step(carry, kvt_b, heads(allowed_group(p, g, n_sel)))
 
                 with _scope("dsa_attend"):
                     carry = jax.lax.fori_loop(0, n_groups, attend_group, attend_init())
-                m_f, l_f, a_f = attend_new_rows(b, p, q_bf, carry)
-                if BT:
-                    return
-                if CP:
-                    with _scope("dsa_merge_attn"):
-                        l_f, a_f = merge_attn(b, m_f, l_f, a_f, n_sel)
+                return attend_new_rows(b, p, q_bf, carry)
+
+            def attend_out(b, l_f, a_f):
+                """Request b's attention rows of this chip's heads (through kv_b) into attb."""
                 outs = []
                 for h in range(nh):
                     lat = a_f[h * Q : (h + 1) * Q] / (l_f[h * Q : (h + 1) * Q] + 1e-30)
@@ -2770,24 +3017,23 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                 with _scope("dsa_xl"):
                     return cp_exchange(lambda d: lstg.at[pl.ds(d * nhQ, nhQ)], lx, 1)
 
-            def merge_attn(b, m_f, l_f, a_f, n_sel=None):
-                """Context parallel: send each head owner its (acc, m, l) partials over this
-                chip's context share; merge the eight partials of own heads here -> (den, num)."""
-                AR = cp_att_rows(nh, Q)
+            def att_lanes():
                 rr = jax.lax.broadcasted_iota(jnp.int32, (nhQ, PR), 0)
                 ll = jax.lax.broadcasted_iota(jnp.int32, (nhQ, PR), 1)
+                return rr, ll
+
+            def att_src(d):
+                """Staged partials for chip d's heads."""
+                return cpsrc.at[:, pl.ds(d * kvl, kvl)]
+
+            def stage_partials(m_f, l_f, a_f):
+                """Each head owner's (acc, m, l) partials over this chip's share into cpsrc."""
+                rr, ll = att_lanes()
                 zpad = jnp.zeros((1, kvl - PR), F32)
 
                 def as_row(col):  # [nhQ, 1] -> [1, kvl], value i at lane i
                     r = jnp.sum(jnp.where(ll == rr, col, 0.0), axis=0, keepdims=True)
                     return jnp.concatenate([r, zpad], axis=1)
-
-                def as_col(row):  # [1, PR] lanes -> [nhQ, 1]
-                    return jnp.sum(
-                        jnp.where(ll == rr, jnp.broadcast_to(row, (nhQ, PR)), 0.0),
-                        axis=1,
-                        keepdims=True,
-                    )
 
                 zrows = jnp.zeros((6, kvl), F32)
                 for c in range(tp):
@@ -2798,6 +3044,43 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                     cpsrc[pl.ds(nhQ, 8), cols] = jnp.concatenate(
                         [as_row(m_f[rows]), as_row(l_f[rows]), zrows], axis=0
                     )
+
+            def merge_partials(par):
+                """The eight chips' partials of own heads from cpatt[par] -> (den, num)."""
+                rr, ll = att_lanes()
+
+                def as_col(row):  # [1, PR] lanes -> [nhQ, 1]
+                    return jnp.sum(
+                        jnp.where(ll == rr, jnp.broadcast_to(row, (nhQ, PR)), 0.0),
+                        axis=1,
+                        keepdims=True,
+                    )
+
+                ms = [
+                    as_col(cpatt[par, d, pl.ds(nhQ, 1), pl.ds(0, PR)])
+                    for d in range(tp)
+                ]
+                ls = [
+                    as_col(cpatt[par, d, pl.ds(nhQ + 1, 1), pl.ds(0, PR)])
+                    for d in range(tp)
+                ]
+                M = ms[0]
+                for d in range(1, tp):
+                    M = jnp.maximum(M, ms[d])
+                shift = jnp.where(jnp.isfinite(M), M, 0.0)
+                den = jnp.zeros((nhQ, 1), F32)
+                num = jnp.zeros((nhQ, kvl), F32)
+                for d in range(tp):
+                    w = jnp.exp(ms[d] - shift)
+                    den = den + w * ls[d]
+                    num = num + w * cpatt[par, d, pl.ds(0, nhQ), :]
+                return den, num
+
+            def merge_attn(b, m_f, l_f, a_f, n_sel=None):
+                """Context parallel: send each head owner its (acc, m, l) partials over this
+                chip's context share; merge the eight partials of own heads here -> (den, num)."""
+                AR = cp_att_rows(nh, Q)
+                stage_partials(m_f, l_f, a_f)
                 if (
                     "noxchg" in MK_ABL
                 ):  # ablation: own heads' rows, no exchange (exact only
@@ -2824,7 +3107,7 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                         cpsrc[pl.ds(nhQ, 8), pl.ds(c * kvl, kvl)] = jnp.full(
                             (8, kvl), 1.0, F32
                         ) * (me * 10 + c + 100 * d_i).astype(F32)  # + layer
-                par = cp_exchange(lambda d: cpsrc.at[:, pl.ds(d * kvl, kvl)], cpatt, 2)
+                par = cp_exchange(att_src, cpatt, 2)
                 if (
                     "dumpx" in MK_ABL
                 ):  # debug: received m rows of request 0 -> its new-KV rows
@@ -2922,25 +3205,7 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                     def _():
                         o_nkv[d_i, pl.ds(0, 1), pl.ds(0, PR)] = out.astype(BF16)
 
-                ms = [
-                    as_col(cpatt[par, d, pl.ds(nhQ, 1), pl.ds(0, PR)])
-                    for d in range(tp)
-                ]
-                ls = [
-                    as_col(cpatt[par, d, pl.ds(nhQ + 1, 1), pl.ds(0, PR)])
-                    for d in range(tp)
-                ]
-                M = ms[0]
-                for d in range(1, tp):
-                    M = jnp.maximum(M, ms[d])
-                shift = jnp.where(jnp.isfinite(M), M, 0.0)
-                den = jnp.zeros((nhQ, 1), F32)
-                num = jnp.zeros((nhQ, kvl), F32)
-                for d in range(tp):
-                    w = jnp.exp(ms[d] - shift)
-                    den = den + w * ls[d]
-                    num = num + w * cpatt[par, d, pl.ds(0, nhQ), :]
-                return den, num
+                return merge_partials(par)
 
             def per_req(b, carry):
                 r0 = pl.multiple_of(b * Q, Q)
@@ -2949,16 +3214,222 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                     _dma(tab_ref.at[b], tab_sm.at[pl.ds(0, 1)], sem)
                 p = pos_ref[b]
                 last = p + Q - 1
-                own_rows_for(last // TKR + 1)
+                n_rows = last // TKR + 1
+                # Split index keys: this chip's local rows of the pools up to last's.
+                own_rows_for(
+                    (n_own_pools(last // kp + 1) + PR - 1) // PR if IS else n_rows
+                )
                 fp0, fresh, keys = fresh_pool_keys(b, r0, p, last)
                 select(b, r0, p, last, fp0, fresh, keys)
                 with _scope("dsa_compact"):
-                    n_sel = compact(p, last // TKR + 1)
-                if MS > 1:
+                    n_sel = compact(p, own[1] if IS else n_rows)
+                if MS > 1 and not IS:
                     with _scope("dsa_route"):
                         n_sel = route(n_sel)
                 attend(b, r0, p, n_sel)
                 return carry
+
+            CB = cp_batched(cfg)
+            RB, CBR = cb_dims(spec, layout, cfg)
+            # Chunk rows: an [RB, CBT, PR] f32 chunk is ~32 vregs, in 8-row tiles dividing CBR.
+            CBT = max(
+                [c for c in range(8, CBR + 1, 8) if CBR % c == 0 and c <= 256 // RB]
+                or [8]
+            )
+            if CB and (CBR % CBT or CBR % TB or CBR > LR):
+                raise ValueError(f"cp_batch_rows {CBR}: not whole {CBT}-row chunks")
+            SG = scan_tiles(cfg)
+            if CB and CBR % SG:
+                raise ValueError(f"cp_batch_rows {CBR}: not whole {SG}-tile groups")
+
+            def cb_rows(b, chip=None):
+                """Split index keys: request b's score rows here (or on `chip`)."""
+                n = (pos_ref[b] + Q - 1) // kp + 1
+                return (n_own_pools(n, chip) + PR - 1) // PR
+
+            def cb_request(G):
+                """The live request of global scan group G (request b's first is dsm[b])."""
+                b = jnp.int32(0)
+                for bb in range(1, B):
+                    b = b + (G >= dsm[bb]).astype(jnp.int32)
+                return b
+
+            def cb_select():
+                """cp_batch: every live request's local top-k at once, then the global cut of
+                all of them from one exchange of their selected scores: bscr keeps the
+                selected pools' scores, -inf elsewhere."""
+                # The ring walks groups of SG local tiles; request b's first group is dsm[b].
+                tot, n_max = jnp.int32(0), jnp.int32(0)
+                for b in range(B):
+                    dsm[b] = tot
+                    nb = jnp.where(b < n_live, cb_rows(b), 0)
+                    tot, n_max = tot + (nb + SG - 1) // SG, jnp.maximum(n_max, nb)
+                dsm[B] = tot
+
+                def n_tiles_g(G, b):
+                    """Tiles of request b's group G - dsm[b] that hold its records."""
+                    return jnp.minimum(cb_rows(b) - (G - dsm[b]) * SG, SG)
+
+                def fetch_g(G):
+                    b = cb_request(G)
+                    t0, slot = (G - dsm[b]) * SG, jax.lax.rem(G, RS)
+
+                    # One tile's DMA code in a loop, not SG unrolled copies (smaller code).
+                    def tile(j, c):
+                        rec_fetch_own(b, t0 + j, slot, row0=j * RT)
+                        return c
+
+                    jax.lax.fori_loop(0, n_tiles_g(G, b), tile, 0)
+
+                # Records of the first tiles stream in while the closing pools' keys form.
+                for j in range(RS - 1):
+                    pl.when(j < tot)(lambda j=j: fetch_g(jnp.int32(j)))
+
+                def keys_b(b, c):
+                    p = pos_ref[b]
+                    fresh_pool_keys(b, pl.multiple_of(b * Q, Q), p, p + Q - 1)
+                    return c
+
+                with _scope("dsa_keys"):
+                    jax.lax.fori_loop(0, n_live, keys_b, 0)
+                pcol_g = jax.lax.broadcasted_iota(jnp.int32, (SG * PT, 1), 0)
+
+                def score_g(G, c):
+                    b = cb_request(G)
+                    t0 = (G - dsm[b]) * SG
+                    n_t, slot = n_tiles_g(G, b), jax.lax.rem(G, RS)
+                    with _scope("dsa_sc_wait"):
+                        for j in range(SG):  # byte-counted: one tile's bytes per wait
+                            pl.when(j < n_t)(
+                                lambda: PL.wait_dma(
+                                    rkw.at[slot, pl.ds(0, RT)], sgrp.at[6 + slot]
+                                )
+                            )
+                    with _scope("dsa_sc_fetch"):
+                        pl.when(G + RS - 1 < tot)(lambda: fetch_g(G + RS - 1))
+
+                    def score(n):
+                        """Scores of the slot's first n tiles into request b's rows."""
+                        pk = PL.unpack_records(rkw[slot, pl.ds(0, n * RT)], idh)
+                        col = pcol_g[: n * PT]
+                        if n > 1:  # tiles past the request's last hold stale VMEM
+                            pk = jnp.where(col < n_t * PT, pk, 0.0)
+                        fp0, fresh = PL.closing_pools(pos_ref[b], Q, kp)
+                        gp = glob_pool(col + t0 * PT)
+                        for i in range(NFP):
+                            key = stg_npk[b, pl.ds(i, 1), :]
+                            pk = jnp.where((gp == fp0 + i) & (i < fresh), key, pk)
+                        iq_cat, hw_blk = index_q(b, pl.multiple_of(b * Q, Q))
+                        sc = K.indexer_scores(iq_cat, hw_blk, pk, idh**-0.5)
+                        for j in range(n):
+                            bscr[pl.ds(b * Q, Q), pl.ds(t0 + j, 1), :] = sc[
+                                :, j * PR : (j + 1) * PR
+                            ].reshape(Q, 1, PR)
+
+                    if SG == 1:
+                        score(1)
+                    else:  # a one-tile group (short request) scores one tile only
+                        pl.when(n_t == 1)(lambda: score(1))
+                        pl.when(n_t > 1)(lambda: score(SG))
+                    return c
+
+                with _scope("dsa_scores"):
+                    jax.lax.fori_loop(0, tot, score_g, 0)
+                row = jax.lax.broadcasted_iota(jnp.int32, (RB, 1, 1), 0)
+                qpos, lim = row % Q, jnp.zeros((RB, 1, 1), jnp.int32)
+                for b in range(B):
+                    on = row // Q == b
+                    qpos = qpos + jnp.where(on, pos_ref[b], 0)
+                    lim = jnp.where(on & (b < n_live), cb_rows(b), lim)
+                with _scope("dsa_topk"):
+                    lo, hi_, need = K.topk_bisect(
+                        bscr,
+                        k=selk,
+                        p=0,
+                        kp=kp,
+                        n_tiles=n_max,
+                        chunk_tiles=CBT,
+                        pool_of=glob_pool,
+                        qpos=qpos,
+                        limit=lim,
+                    )
+                    K.topk_write(
+                        bscr,
+                        bscr,
+                        lo=lo,
+                        hi=hi_,
+                        need=need,
+                        n_tiles=n_max,
+                        chunk_tiles=CBT,
+                        keep=True,
+                    )
+                with _scope("dsa_merge_topk"):
+                    bsrc[...] = jnp.full(bsrc.shape, UNSEL, F32)
+
+                    def scores_b(b, c):
+                        own_rows_for(cb_rows(b))
+                        r0 = b * Q
+                        put_scores(
+                            bsrc.at[pl.ds(r0, Q)],
+                            own[1],
+                            bscr.at[pl.ds(r0, Q)],
+                            bscr.at[pl.ds(r0, Q)],
+                            -jnp.inf,
+                        )
+                        return c
+
+                    with _scope("dsa_mt_pack"):
+                        jax.lax.fori_loop(0, n_live, scores_b, 0)
+                    with _scope("dsa_mt_xchg"):
+                        par = cp_exchange(lambda d: bsrc, bx, 4)
+                    with _scope("dsa_mt_cut"):
+                        g = jnp.concatenate([bx[par, d] for d in range(tp)], axis=1)
+                        lo, hi_, quota = global_cut(g)
+                    with _scope("dsa_mt_write"):
+                        K.topk_write(
+                            bscr,
+                            bscr,
+                            lo=lo.reshape(RB, 1, 1),
+                            hi=hi_.reshape(RB, 1, 1),
+                            need=quota.reshape(RB, 1, 1),
+                            n_tiles=n_max,
+                            chunk_tiles=CBT,
+                            keep=True,
+                        )
+
+            def cb_attend_overlap(b, carry):
+                """cp_batch: request b's selection from bscr and its attention, with request
+                b - 1's partials in flight meanwhile (merged after b's attention)."""
+                r0 = pl.multiple_of(b * Q, Q)
+                p = pos_ref[b]
+                own_rows_for(cb_rows(b))
+                mref[:] = [bscr.at[pl.ds(r0, Q)], CBR, -jnp.inf]
+                with _scope("dsa_compact"):
+                    n_sel = compact(p, own[1])
+                m_f, l_f, a_f = attend_partials(b, r0, p, n_sel)
+                mref[:] = [msk, LR, 0.5]
+                pl.when(b > 0)(lambda: cb_merge_prev(b - 1))
+                stage_partials(m_f, l_f, a_f)
+                cp_exchange_start(att_src, cpatt, 2)
+                return carry
+
+            def cb_merge_prev(b):
+                """Wait the last partials round (request b's), merge, write b's rows."""
+                with _scope("dsa_merge_attn"):
+                    par = jax.lax.rem(cpctr[2] - 1, cpatt.shape[0])
+                    cp_exchange_wait(cp_exchange_copies(att_src, cpatt, 2, par))
+                    den, num = merge_partials(par)
+                attend_out(b, den, num)
+
+            def cb_all():
+                cb_select()
+                jax.lax.fori_loop(0, n_live, cb_attend_overlap, 0)
+                cb_merge_prev(n_live - 1)
+                for b in range(1, B):
+                    # Rows of requests past the live count stay finite.
+                    @pl.when(b >= n_live)
+                    def _(b=b):
+                        attb[b] = jnp.zeros(attb.shape[1:], attb.dtype)
 
             if BT:
                 # Waits every live request's raw rows (one semaphore, byte-counted).
@@ -3001,6 +3472,19 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                         w_vc = kvb[pl.ds(h * per + qk, vd), :]
                         outs.append(dot(lat_h, w_vc, ((1,), (1,))) * ks)
                     att_rows = jnp.concatenate(outs, axis=1).astype(BF16)
+            elif CB:
+                # Batched while every live request's rows on chip 0 (the most) fit the
+                # batched refs: one path on all chips, as the paths' exchanges differ.
+                fits = jnp.bool_(True)
+                for b in range(B):
+                    fits = fits & ((b >= n_live) | (cb_rows(b, 0) <= CBR))
+                pl.when(fits)(cb_all)
+
+                @pl.when(jnp.logical_not(fits))
+                def _():
+                    jax.lax.fori_loop(0, B, per_req, 0)
+
+                att_rows = rows_from(attb)
             else:
                 jax.lax.fori_loop(0, B, per_req, 0)
                 att_rows = rows_from(attb)
@@ -3368,12 +3852,12 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
         if n_dsa_run < n_dsa:
             sendb[:, pl.ds(0, kvl)] = jnp.zeros((R, kvl), BF16)
             sendb[:, pl.ds(kvl, 2 * idh)] = jnp.zeros((R, 2 * idh), BF16)
-            stg_npk[...] = jnp.zeros((8, idh), F32)
+            stg_npk[0] = jnp.zeros((8, idh), F32)
             for d in range(n_dsa_run, n_dsa):
                 _dma(sendb.at[:, pl.ds(0, kvl)], o_nkv.at[d], sem)
                 _dma(sendb.at[:, pl.ds(kvl, 2 * idh)], o_nraw.at[d], sem)
                 for b in range(B):
-                    _dma(stg_npk, o_npk.at[d, b], sem)
+                    _dma(stg_npk.at[0], o_npk.at[d, b], sem)
         n_dense = min(spec.first_k_dense_replace, n_layers)
         # No next_kda: the dense MLP occupies the K-major ring.
         for L in range(n_dense):

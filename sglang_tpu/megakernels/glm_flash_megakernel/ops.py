@@ -365,6 +365,8 @@ class GlmFlashMegakernel:
                 raw_ring_pages_cnt=self.raw_ring_pages_cnt,
                 mla_shards=self.mla_shards,
                 index_shards=self.index_shards,
+                # cp_batch holds every local row of max_len.
+                cp_batch_rows=(1 << 20) if self.index_shards > 1 and b > 1 else 0,
                 # One request: the per-request path (the batched one is slower there).
                 dsa_batch=not self.cp and b > 1,
             )

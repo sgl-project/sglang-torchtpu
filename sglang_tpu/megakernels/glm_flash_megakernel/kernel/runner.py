@@ -111,7 +111,8 @@ def weight_spec(name: str) -> P:
 
 def _scatter_index_rows(spec, cfg, meta, pos, tab, nraw, nrec, raw, rec, role=0):
     """Write the step's raw index rows and the records of the pools it closes with
-    XLA scatters (sub-tile slices a DMA cannot address); dropped rows get page -1."""
+    XLA scatters (sub-tile slices a DMA cannot address); dropped rows get a page past
+    the pool. A split index-key cache takes a record only on the rank holding its pool."""
     R, Q, B = cfg.rows, cfg.n_query, cfg.n_req
     ps, kp, pps = cfg.page_size, spec.index_kpool, cfg.pages_per_seq
     r = jnp.arange(R, dtype=jnp.int32)
@@ -129,13 +130,16 @@ def _scatter_index_rows(spec, cfg, meta, pos, tab, nraw, nrec, raw, rec, role=0)
         live & (qi < fresh), tab[b * pps + jnp.minimum(ptok // ps, pps - 1)], -1
     )
     ri = (ptok % ps) // kp
+    if cfg.index_shards > 1:
+        own = ps // kp // cfg.index_shards  # pools per page per rank
+        rpage = jnp.where(ri // own == role, rpage, -1)
+        ri = ri % own
+    # mode="drop" drops a page past the pool; a negative page would wrap to the last one.
+    tpage = jnp.where(tpage < 0, raw[0].shape[0], tpage)
+    rpage = jnp.where(rpage < 0, rec[0].shape[0], rpage)
     raw_out = [
         raw[d].at[tpage, tok % ps].set(nraw[d], mode="drop") for d in range(len(raw))
     ]
-    if cfg.index_shards > 1:
-        rpp_own = (ps // kp) // cfg.index_shards
-        rpage = jnp.where((ri // rpp_own) == role, rpage, -1)
-        ri = ri % rpp_own
     rec_out = [
         rec[d].at[rpage, ri // 4, ri % 4].set(nrec[d], mode="drop")
         for d in range(len(rec))
