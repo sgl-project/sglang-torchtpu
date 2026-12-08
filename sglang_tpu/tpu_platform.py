@@ -959,11 +959,12 @@ def _register_attention_backends() -> None:
 
 
 def _register_models() -> None:
-    """Add the model implementations that only this package provides to the registry."""
-    from sglang.srt.models.registry import ModelRegistry
+    """Register this package's models over core's same-named ones (e.g. Muse Spark)."""
+    from sglang.srt.models.registry import ModelRegistry, import_model_classes
 
-    # Preserve the external-model fast path without importing unused catalogs.
-    ModelRegistry.register_lazy("sglang_tpu.models")
+    # Same precedence as SGLANG_EXTERNAL_MODEL_PACKAGE: wins the resolve fast path
+    # and the default-catalog merge, without importing the core catalog.
+    ModelRegistry.models.update(import_model_classes("sglang_tpu.models", strict=True))
 
 
 def _resolve_num_hidden_layers(server_args) -> int:
@@ -1793,6 +1794,11 @@ class TpuSRTPlatform(SRTPlatform):
 
     def is_pin_memory_available(self, device=None) -> bool:
         return False
+
+    def supports_async_d2h_without_pinned_memory(self) -> bool:
+        # torch_tpu as pinned in python/pyproject_tpu.toml keeps an async D2H
+        # copy's source and destination alive until the copy completes.
+        return True
 
     def supports_decode_context_parallel(self) -> bool:
         return True

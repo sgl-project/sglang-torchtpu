@@ -26,9 +26,9 @@ the regression.
 """
 
 import importlib.util
+import json
 import os
 import re
-import shlex
 import signal
 import subprocess
 import sys
@@ -86,13 +86,17 @@ _INIT_HINT = (
     "is not the stage-program regression this test guards against. Check the "
     "tpu_dist runtime init (e.g. START_SESSION failures)."
 )
-# torch_tpu launchers that print the TORCH_TPU_* launch env for a single host,
-# newest first. singlehost_wrapper was removed from torch_tpu on 2026-09-24 and
-# environment was renamed to distributed in 0.2.1.
-_LAUNCH_ENV_MODULES = (
-    "torch_tpu._internal.distributed.distributed",
-    "torch_tpu._internal.distributed.environment",
-    "torch_tpu._internal.distributed.launchers.singlehost_wrapper",
+_LAUNCH_ENV_PREFIX = "TPU_LAUNCH_ENV_JSON="
+_LAUNCH_ENV_SCRIPT = (
+    "import json, os, torch, torch_tpu; "
+    "torch.tpu.distributed.set_tpu_launch_env(); "
+    "sb = os.environ['TORCH_TPU_SLICEBUILDER_ADDRESSES']; "
+    "world = len(sb.split(',')); "
+    f"print({_LAUNCH_ENV_PREFIX!r} + json.dumps({{"
+    "'TORCH_TPU_TOPOLOGY': os.environ.get('TORCH_TPU_TOPOLOGY', ''), "
+    "'TORCH_TPU_SLICEBUILDER_ADDRESSES': sb, "
+    "'WORLD_SIZE': str(world)"
+    "}))"
 )
 _LAUNCH_ENV_KEYS = {
     "TORCH_TPU_TOPOLOGY",
@@ -125,11 +129,8 @@ def _device_count() -> int:
 
 
 def _launch_env(env: dict[str, str]) -> dict[str, str]:
-    module = next((m for m in _LAUNCH_ENV_MODULES if _has_module(m)), None)
-    if module is None:
-        raise AssertionError(f"torch_tpu has none of {_LAUNCH_ENV_MODULES}")
     completed = subprocess.run(
-        [sys.executable, "-m", module],
+        [sys.executable, "-c", _LAUNCH_ENV_SCRIPT],
         capture_output=True,
         check=False,
         env=env,
@@ -137,15 +138,19 @@ def _launch_env(env: dict[str, str]) -> dict[str, str]:
         timeout=60,
     )
     if completed.returncode != 0:
-        raise AssertionError(f"{module} failed:\n{completed.stderr}")
-    # torch_tpu also prints banners on stdout, so keep only the keys we need.
-    launch_env = {}
+        raise AssertionError(
+            f"torch.tpu.distributed.set_tpu_launch_env failed:\n{completed.stderr}"
+        )
+    # torch_tpu also prints banners on stdout, so parse only our tagged line.
+    launch_env: dict[str, str] = {}
     for line in completed.stdout.splitlines():
-        key, separator, value = line.removeprefix("export ").partition("=")
-        if separator and key in _LAUNCH_ENV_KEYS:
-            launch_env[key] = shlex.split(value)[0]
+        if line.startswith(_LAUNCH_ENV_PREFIX):
+            launch_env = json.loads(line.removeprefix(_LAUNCH_ENV_PREFIX))
+            break
     if launch_env.keys() != _LAUNCH_ENV_KEYS:
-        raise AssertionError(f"incomplete launch env from {module}: {launch_env}")
+        raise AssertionError(
+            f"incomplete launch env from set_tpu_launch_env: {launch_env}"
+        )
     return launch_env
 
 
@@ -343,7 +348,7 @@ def _run_case(case: str, stage_size: int, group, rank: int, world_size: int):
     would hang the others instead of reporting."""
     import torch
     import torch.distributed as dist
-    from torch_tpu._internal.distributed import spmd_util
+    import torch_tpu  # noqa: F401
 
     stage = rank // stage_size
     stage_ranks = range(stage * stage_size, (stage + 1) * stage_size)
@@ -386,7 +391,7 @@ def _run_case(case: str, stage_size: int, group, rank: int, world_size: int):
             return gathered.view(stage_size, *y.shape).sum(0)
 
         compiled = torch.compile(
-            spmd_util.spmd_safe(forward), backend="tpu", fullgraph=True
+            torch.tpu.distributed.spmd_safe(forward), backend="tpu", fullgraph=True
         )
         for i in range(launches):
             x = torch.full((8, 128), float(rank + i), device=device)

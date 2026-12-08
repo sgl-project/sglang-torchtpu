@@ -165,9 +165,7 @@ class Transport:
 
     def fence(self) -> Any:
         """A device event for all work submitted so far."""
-        from torch_tpu._internal.stream.streams import TpuEvent
-
-        event = TpuEvent()
+        event = torch.tpu.Event()
         event.record()
         return event
 
