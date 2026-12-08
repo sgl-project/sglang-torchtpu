@@ -873,34 +873,120 @@ def create_allocs(
     if cfg.state_out_buffers != cfg.num_buffers and cfg.state_plan is not None:
         raise ValueError("state_out_buffers applies to dense states only.")
 
-    b_alloc = create_input_alloc(
-        metadata_ref, b_ref, _activation_shape(cfg, cfg.aligned_num_v_heads), cfg
-    )
+    qkv_shape = (cfg.seq_tile_size, cfg.chunk_size, 1, cfg.dim_size)
+    b_shape = (cfg.seq_tile_size, cfg.chunk_size, 1, cfg.aligned_num_v_heads)
     # Same shape as b under GDN; under KDA the gate is per-channel, so it is
     # d_k times wider (see GDNConfig.gate_dim).
-    a_alloc = create_input_alloc(
-        metadata_ref, a_ref, _activation_shape(cfg, cfg.aligned_gate_dim), cfg
+    a_shape = (cfg.seq_tile_size, cfg.chunk_size, 1, cfg.aligned_gate_dim)
+
+    out_shape = (
+        cfg.seq_tile_size,
+        cfg.chunk_size,
+        cfg.num_v_heads,
+        cfg.v_head_dim,
+    )
+
+    pipeline_mode = pl.Buffered(buffer_count=cfg.num_buffers, use_lookahead=False)
+
+    block_spec_partial = functools.partial(
+        pl.BlockSpec,
+        memory_space=pltpu.VMEM,
+        index_map=lambda i: (i,),
+        pipeline_mode=pipeline_mode,
+    )
+
+    qkv_spec = block_spec_partial(block_shape=qkv_shape)
+    b_spec = block_spec_partial(block_shape=b_shape)
+    a_spec = block_spec_partial(block_shape=a_shape)
+    in_buffered_partial = functools.partial(
+        InBufferedRef.input,
+        buffer_count=pipeline_mode.buffer_count,
+        use_lookahead=pipeline_mode.use_lookahead,
+        cfg=cfg,
+        metadata_ref=metadata_ref,
+    )
+    qkv_alloc = in_buffered_partial(spec=qkv_spec, dtype_or_type=qkv_ref)
+    b_alloc = in_buffered_partial(spec=b_spec, dtype_or_type=b_ref)
+    a_alloc = in_buffered_partial(spec=a_spec, dtype_or_type=a_ref)
+
+    out_alloc = OutBufferedRef.output(
+        spec=block_spec_partial(block_shape=out_shape),
+        dtype_or_type=out_ref,
+        buffer_count=pipeline_mode.buffer_count,
+        use_lookahead=pipeline_mode.use_lookahead,
+        cfg=cfg,
+        metadata_ref=metadata_ref,
     )
 
     if cfg.state_plan is None:
-        qkv_alloc, out_alloc, conv_in_alloc, conv_out_alloc = create_conv_allocs(
-            metadata_ref, qkv_ref, out_ref, conv_state_ref, cfg
+        # Initial state needs only 1 slot per sequence; output holds one
+        # checkpoint per window position (1 without speculative decoding).
+        conv_in_shape = (
+            cfg.seq_tile_size,
+            1,
+            cfg.prev_kernel_size,
+            1,
+            cfg.dim_size,
         )
-        recurrent_in_alloc, recurrent_out_alloc = create_dense_state_allocs(
-            metadata_ref,
-            recurrent_state_ref,
-            (cfg.num_v_heads, cfg.kq_head_dim, cfg.v_head_dim),
-            cfg,
+        recurrent_in_shape = (
+            cfg.seq_tile_size,
+            1,
+            cfg.num_v_heads,
+            cfg.kq_head_dim,
+            cfg.v_head_dim,
+        )
+        conv_out_shape = (
+            cfg.seq_tile_size,
+            cfg.window_size,
+            cfg.prev_kernel_size,
+            1,
+            cfg.dim_size,
+        )
+        recurrent_out_shape = (
+            cfg.seq_tile_size,
+            cfg.window_size,
+            cfg.num_v_heads,
+            cfg.kq_head_dim,
+            cfg.v_head_dim,
+        )
+        state_in_partial = functools.partial(
+            StateInBufferedRef.input,
+            buffer_count=pipeline_mode.buffer_count,
+            use_lookahead=pipeline_mode.use_lookahead,
+            cfg=cfg,
+            metadata_ref=metadata_ref,
+        )
+        conv_in_alloc = state_in_partial(
+            spec=block_spec_partial(block_shape=conv_in_shape),
+            dtype_or_type=conv_state_ref,
+        )
+        recurrent_in_alloc = state_in_partial(
+            spec=block_spec_partial(block_shape=recurrent_in_shape),
+            dtype_or_type=recurrent_state_ref,
+        )
+        state_out_partial = functools.partial(
+            StateOutBufferedRef.output,
+            buffer_count=cfg.state_out_buffers,
+            use_lookahead=pipeline_mode.use_lookahead,
+            cfg=cfg,
+            metadata_ref=metadata_ref,
+        )
+        state_out_mode = pl.Buffered(
+            buffer_count=cfg.state_out_buffers, use_lookahead=False
+        )
+        conv_out_alloc = state_out_partial(
+            spec=block_spec_partial(
+                block_shape=conv_out_shape, pipeline_mode=state_out_mode
+            ),
+            dtype_or_type=conv_state_ref,
+        )
+        recurrent_out_alloc = state_out_partial(
+            spec=block_spec_partial(
+                block_shape=recurrent_out_shape, pipeline_mode=state_out_mode
+            ),
+            dtype_or_type=recurrent_state_ref,
         )
     else:
-        qkv_alloc, out_alloc = _qkv_out_allocs(metadata_ref, qkv_ref, out_ref, cfg)
-        pipeline_mode = _pipeline_mode(cfg)
-        block_spec_partial = functools.partial(
-            pl.BlockSpec,
-            memory_space=pltpu.VMEM,
-            index_map=lambda i: (i,),
-            pipeline_mode=pipeline_mode,
-        )
         # Both state regions stream from/to the one external source ref
         # (passed as both state refs); the tiles keep the source's raw
         # block layout and vmem_ldst applies the typed region view. Like

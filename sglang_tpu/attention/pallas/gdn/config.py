@@ -249,6 +249,10 @@ class GDNConfig:
 
     def get_metadata(self) -> dict[str, str | int | float]:
         cfgs_dict = dataclasses.asdict(self)
+        if not self.conv_only:
+            # GDN / KDA kernels keep the metadata they had before the sconv fields.
+            for name in ("conv_only", "use_residual", "output_scale", "dynamic"):
+                del cfgs_dict[name]
         ret = {}
         for path, val in jax.tree_util.tree_leaves_with_path(cfgs_dict):
             key = jax.tree_util.keystr(path, simple=True, separator=".")
