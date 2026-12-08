@@ -1057,6 +1057,71 @@ class TestParallelPromptEncode(_Base):
                             len(ppe.hook_specs()), int(parallel and not cache)
                         )
 
+    def test_registered_hooks_install_one_proxy(self):
+        """The hooks both modules register, run as the plugin would: one proxy
+        (or none) over the native encoding, and reference ids, in every flag
+        combination."""
+        from sglang_tpu.models.deepseek_v41 import parallel_prompt_encode as ppe
+
+        proxies = (seg.CachedPromptEncoding, ppe.ParallelPromptEncoding)
+        rng = random.Random(31)
+        pieces = _pieces(self.added, rng)
+        payload = {
+            "messages": [
+                {"role": "user", "content": _long_text(rng, pieces, 3000)},
+                {"role": "assistant", "content": _long_text(rng, pieces, 500)},
+                {"role": "user", "content": _long_text(rng, pieces, 2000)},
+            ]
+        }
+        expected_type = {
+            (False, False): None,
+            (False, True): ppe.ParallelPromptEncoding,
+            (True, False): seg.CachedPromptEncoding,
+            (True, True): seg.CachedPromptEncoding,
+        }
+        for (cache, parallel), want in expected_type.items():
+            with self.subTest(cache=cache, parallel=parallel):
+                overrides = [
+                    tpu_envs.SGLANG_TPU_DSV41_SEGMENT_TOKEN_CACHE.override(cache),
+                    tpu_envs.SGLANG_TPU_DSV41_PARALLEL_PROMPT_ENCODE.override(parallel),
+                    tpu_envs.SGLANG_TPU_DSV41_PARALLEL_PROMPT_ENCODE_CHUNK_CHARS.override(
+                        64
+                    ),
+                    tpu_envs.SGLANG_TPU_DSV41_SEGMENT_TOKEN_CACHE_ALLOW_UNVALIDATED.override(
+                        True
+                    ),
+                ]
+                seg._STATES.clear()
+                getattr(ppe, "_STATES", {}).clear()
+                try:
+                    for override in overrides:
+                        override.__enter__()
+                    hooks = [hook for _, hook, _ in seg.hook_specs() + ppe.hook_specs()]
+
+                    def init(recipe, *args, **kwargs):
+                        _ORIGINAL_INIT(recipe, *args, **kwargs)
+                        for hook in hooks:
+                            hook(None, recipe, *args, **kwargs)
+
+                    with mock.patch.object(renderer.DeepSeekRecipe, "__init__", init):
+                        adapter = _adapter(self.hf)
+                finally:
+                    for override in reversed(overrides):
+                        override.__exit__(None, None, None)
+                encoding = adapter.deepseek_recipe._encoding
+                if want is None:
+                    self.assertNotIsInstance(encoding, proxies)
+                else:
+                    self.assertIs(type(encoding), want)
+                    self.assertNotIsInstance(encoding._inner, proxies)
+                for thinking in (False, True):
+                    self.assertEqual(
+                        _encode(adapter, payload, thinking),
+                        _encode(self.ref, payload, thinking),
+                    )
+                seg._STATES.clear()
+                getattr(ppe, "_STATES", {}).clear()
+
     def test_cut_lemma_on_the_tokenizer(self):
         """encode(text) == encode(text[:p]) + encode(text[p:]) at every safe cut p,
         on the sanitized plain tokenizer the proxy encodes with."""
