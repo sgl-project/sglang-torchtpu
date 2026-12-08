@@ -2426,13 +2426,23 @@ def _try_flush_unified_6d_stack(groups: dict[tuple, list]) -> bool:
     s_grp, f_grp = (g0, g1) if sw0 else (g1, g0)
 
     c_swa, kv_lens, pg_swa, cu_q_lens, cu_kv_lens, distribution, _, _, d2_0, bd4_0 = s_grp[0][:10]
-    c_ful, _, pg_ful = f_grp[0][0], f_grp[0][1], f_grp[0][2]
+    c_ful, _, pg_ful, f_dist = f_grp[0][0], f_grp[0][1], f_grp[0][2], f_grp[0][5]
     if c_swa is c_ful or c_swa.ndim != 6 or c_ful.ndim != 6:
         return False
     if c_swa.shape[2:] != c_ful.shape[2:] or c_swa.dtype != c_ful.dtype:
         return False
+    if f_dist is not distribution and not (
+        distribution.ndim == 1
+        and f_dist.ndim == 1
+        and int(distribution.shape[0]) == 3
+        and int(f_dist.shape[0]) > 3
+    ):
+        return False
     d2_key, bd4_key, _ = _step_c_kv_write_tags(bool(d2_0), bool(bd4_0))
-    for g, ref_c, ref_pg in ((s_grp, c_swa, pg_swa), (f_grp, c_ful, pg_ful)):
+    for g, ref_c, ref_pg, ref_dist in (
+        (s_grp, c_swa, pg_swa, distribution),
+        (f_grp, c_ful, pg_ful, f_dist),
+    ):
         for e in g:
             if (
                 e[0] is not ref_c
@@ -2440,7 +2450,7 @@ def _try_flush_unified_6d_stack(groups: dict[tuple, list]) -> bool:
                 or e[2] is not ref_pg
                 or e[3] is not cu_q_lens
                 or e[4] is not cu_kv_lens
-                or e[5] is not distribution
+                or e[5] is not ref_dist
                 or e[6] is None
                 or _step_c_kv_write_tags(bool(e[8]), bool(e[9]))[:2] != (d2_key, bd4_key)
             ):
