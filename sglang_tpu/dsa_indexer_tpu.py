@@ -31,17 +31,21 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang_tpu.attention_pallas_mla_sparse import TpuPallasSparseMlaAttnBackend
 
-_PALLAS_DSA_INDEX_TOPK_OP = None
+_PALLAS_DSA_INDEX_TOPK_OPS: dict[bool, object] = {}
 _PALLAS_DSA_KPOOL_TOPK_OP = None
 _PALLAS_DSA_KPOOL_TOPK_SPLIT_OP = None
 _PALLAS_DSA_KPOOL_EXPAND_OP = None
 
 
-def build_dsa_index_topk_op():
-    """Register the indexer step as a torch custom op, once per process."""
-    global _PALLAS_DSA_INDEX_TOPK_OP
-    if _PALLAS_DSA_INDEX_TOPK_OP is not None:
-        return _PALLAS_DSA_INDEX_TOPK_OP
+def build_dsa_index_topk_op(output_physical_slots: bool = False):
+    """Register the indexer step as a torch custom op, once per mode.
+
+    ``output_physical_slots`` emits flat cache slots (``page * page_size +
+    offset``) instead of sequence-local positions; it changes the compiled body,
+    so it gets a distinct custom-op name.
+    """
+    if output_physical_slots in _PALLAS_DSA_INDEX_TOPK_OPS:
+        return _PALLAS_DSA_INDEX_TOPK_OPS[output_physical_slots]
 
     import jax  # noqa: F401  (force loud failure if JAX is missing)
     from torch_tpu._internal import pallas as _torch_pallas
@@ -49,6 +53,8 @@ def build_dsa_index_topk_op():
     from sglang_tpu.attention.pallas.dsa_index_topk import dsa_indexer_step
 
     op_name = "sglang_tpu_pallas::dsa_index_topk"
+    if output_physical_slots:
+        op_name += "_phys"
 
     # custom_jax_kernel reads this function's signature: every tensor has to
     # be a positional parameter annotated ``jax.Array``. The JAX step has
@@ -83,6 +89,7 @@ def build_dsa_index_topk_op():
             decode_query_size=decode_query_size,
             segments=segments,
             key_store=key_store,
+            output_physical_slots=output_physical_slots,
         )
 
     (cache_argnum,) = argnums(_wrapped, "cache_k")
@@ -168,15 +175,15 @@ def build_dsa_index_topk_op():
 
     custom_op.register_fake(_fake_impl)
 
-    _PALLAS_DSA_INDEX_TOPK_OP = custom_op
+    _PALLAS_DSA_INDEX_TOPK_OPS[output_physical_slots] = custom_op
     return custom_op
 
 
-_PALLAS_DSA_INDEX_TOPK_SPLIT_OP = None
+_PALLAS_DSA_INDEX_TOPK_SPLIT_OPS: dict[bool, object] = {}
 
 
-def build_dsa_index_topk_split_op():
-    """Register the token-split indexer step as a torch custom op, once.
+def build_dsa_index_topk_split_op(output_physical_slots: bool = False):
+    """Register the token-split indexer step as a torch custom op, once per mode.
 
     DSA indexer token split: same as ``dsa_index_topk`` (it stores
     the keys of every token), but it scores and selects only the query rows
@@ -186,9 +193,8 @@ def build_dsa_index_topk_split_op():
     separate op, so the default path's op and its compiled programs do not
     change.
     """
-    global _PALLAS_DSA_INDEX_TOPK_SPLIT_OP
-    if _PALLAS_DSA_INDEX_TOPK_SPLIT_OP is not None:
-        return _PALLAS_DSA_INDEX_TOPK_SPLIT_OP
+    if output_physical_slots in _PALLAS_DSA_INDEX_TOPK_SPLIT_OPS:
+        return _PALLAS_DSA_INDEX_TOPK_SPLIT_OPS[output_physical_slots]
 
     import jax  # noqa: F401  (force loud failure if JAX is missing)
     from torch_tpu._internal import pallas as _torch_pallas
@@ -196,6 +202,8 @@ def build_dsa_index_topk_split_op():
     from sglang_tpu.attention.pallas.dsa_index_topk import dsa_indexer_step
 
     op_name = "sglang_tpu_pallas::dsa_index_topk_split"
+    if output_physical_slots:
+        op_name += "_phys"
 
     # Positional jax.Array tensors, as in build_dsa_index_topk_op.
     def _wrapped(
@@ -231,6 +239,7 @@ def build_dsa_index_topk_split_op():
             segments=segments,
             key_store=key_store,
             row_count=row_count,
+            output_physical_slots=output_physical_slots,
         )
 
     (cache_argnum,) = argnums(_wrapped, "cache_k")
@@ -315,7 +324,7 @@ def build_dsa_index_topk_split_op():
 
     custom_op.register_fake(_fake_impl)
 
-    _PALLAS_DSA_INDEX_TOPK_SPLIT_OP = custom_op
+    _PALLAS_DSA_INDEX_TOPK_SPLIT_OPS[output_physical_slots] = custom_op
     return custom_op
 
 

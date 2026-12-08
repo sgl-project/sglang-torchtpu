@@ -38,6 +38,7 @@ from sglang_tpu.attention_pallas_mla_sparse_dcp import (
     build_sparse_mla_dcp_op,
     index_page_indices,
 )
+from sglang_tpu.attention_pallas_rpa_base import _get_pages_per_seq
 from sglang_tpu.attention_pallas_rpa_dcp import cp_lse_ag_out_rs, gather_heads
 from sglang_tpu.dsa_indexer_tpu import (
     build_dsa_index_topk_op,
@@ -84,6 +85,7 @@ def _build_pallas_sparse_mla_kernel_op(
     gather_chunk_tokens: Optional[int] = None,
     zero_rope: bool = False,
     window: bool = False,
+    topk_is_physical: bool = False,
 ):
     """Register the sparse MLA step as a torch custom op, once per process.
 
@@ -99,8 +101,14 @@ def _build_pallas_sparse_mla_kernel_op(
     ``window`` (SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT) builds
     ``sparse_mla_prefill_window`` instead: the queries and rows are one window
     of the batch, and the ``cu_kv_lens`` slot carries the window's cu_q_lens.
+
+    ``topk_is_physical`` takes the top-k rows as flat cache slots (emitted by a
+    physical-slot indexer) and skips the TensorCore page-table lookup; off by
+    default.
     """
-    key = (qblock_kpool, gather_chunk_tokens, zero_rope, window)
+    if topk_is_physical and qblock_kpool != 0:
+        raise ValueError("topk_is_physical is not supported with q-block prefill")
+    key = (qblock_kpool, gather_chunk_tokens, zero_rope, window, topk_is_physical)
     if key in _PALLAS_SPARSE_MLA_OPS:
         return _PALLAS_SPARSE_MLA_OPS[key]
 
@@ -131,6 +139,10 @@ def _build_pallas_sparse_mla_kernel_op(
         # No rope cache write or read: a different body, so a different name.
         op_name += "_zero_rope"
         chunk_kwargs["zero_rope"] = True
+    if topk_is_physical:
+        # Flat-slot rows, no page-table lookup: a different body, so a different name.
+        op_name += "_phys"
+        chunk_kwargs["topk_is_physical"] = True
 
     # custom_jax_kernel reads this function's signature: every tensor has to
     # be a positional parameter annotated ``jax.Array``. The JAX step cannot be
@@ -169,6 +181,7 @@ def _build_pallas_sparse_mla_kernel_op(
                 topk_indices,
                 sm_scale=sm_scale,
                 k_scale=k_scale,
+                topk_is_physical=topk_is_physical,
             )
         if qblock_kpool == 1:
             return sparse_mla_prefill_fused_tokens(
@@ -340,6 +353,54 @@ def _assemble_split_rows(
     return (buf - 1).reshape(world * local_rows.shape[0], local_rows.shape[1])
 
 
+# Mirrors QBLOCK_TOKENS_MAX_PAGES_PER_SEQ in mla_sparse_fused.py without
+# importing JAX / torch_tpu on CPU-only hosts.
+_PLAIN_QBLOCK_MAX_PAGES_PER_SEQ = 256
+
+
+def _plain_qblock_reachable(page_size: int, pages_per_seq: int) -> bool:
+    """Whether any prefill batch can take ``sparse_mla_prefill_qblock_tokens``."""
+    return (
+        page_size > 0
+        and page_size % 128 == 0
+        and (page_size & (page_size - 1)) == 0
+        and 0 < pages_per_seq <= _PLAIN_QBLOCK_MAX_PAGES_PER_SEQ
+    )
+
+
+def _physical_topk_supported(
+    *,
+    enabled: bool,
+    kpool: int,
+    dcp_size: int,
+    page_size: int,
+    pages_per_seq: int,
+    qblock_prefill: bool,
+    return_indexer_topk: bool,
+    disagg_speculative: bool,
+) -> bool:
+    """Whether the plain DSA indexer can emit flat physical KV cache slots.
+
+    Disabled when a consumer requires sequence-local positions: the pooled
+    indexer (kpool > 1), decode context parallelism, reachable query-blocked
+    prefill (pages_per_seq <= 256 and page_size % 128 == 0), RL top-k capture,
+    or disaggregated P/D speculative top-k seeding.
+    """
+    qblock_blocks_physical = qblock_prefill and (
+        kpool > 1 or _plain_qblock_reachable(page_size, pages_per_seq)
+    )
+    return (
+        enabled
+        and kpool == 1
+        and dcp_size == 1
+        and page_size > 0
+        and (page_size & (page_size - 1)) == 0
+        and not qblock_blocks_physical
+        and not return_indexer_topk
+        and not disagg_speculative
+    )
+
+
 def _split_pool(pool):
     """The TPU split MLA pool behind a hybrid linear-attention model's pool."""
     from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
@@ -352,6 +413,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
 
     # Set by _build_kernel_op under the q-block opt-in.
     _prefill_op = None
+    _physical_topk = False
     runs_own_dcp_forward = True
 
     def __init__(
@@ -361,6 +423,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         # Set before super().__init__(), which calls _build_kernel_op().
         self._kpool = get_dsa_index_kpool(hf_config)
         self._zero_rope = _has_zero_rope(hf_config)
+        self._physical_topk = self._resolve_physical_topk(model_runner)
         super().__init__(model_runner, speculative_step_id)
         self._topk = get_dsa_index_topk(hf_config)
         self.raw_ring_pages_cnt = 0
@@ -371,10 +434,63 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             self.raw_ring_pages_cnt = pool.raw_ring_pages_cnt
             pool.attach_raw_ring(self.req_to_token_pool.req_to_token.shape[0])
         else:
-            self._index_topk_op = build_dsa_index_topk_op()
+            self._index_topk_op = build_dsa_index_topk_op(
+                output_physical_slots=self._physical_topk
+            )
         self._init_indexer_token_split()
         self._init_attention_token_split()
         self._init_dcp()
+
+    def _resolve_physical_topk(self, model_runner: "ModelRunner") -> bool:
+        from sglang.srt.mem_cache.allocation_sizing import (
+            get_req_to_token_extra_context_len,
+        )
+        from sglang.srt.runtime_context import (
+            get_context,
+            get_disagg,
+            get_exec,
+            get_parallel,
+        )
+        from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
+
+        ctx = get_context()
+        server_args = getattr(model_runner, "server_args", None)
+        spec_algo = getattr(model_runner, "spec_algorithm", None)
+        disagg_mode = (
+            get_disagg().disaggregation_mode
+            if ctx.is_config_namespace_published("disagg")
+            else (getattr(server_args, "disaggregation_mode", "null") or "null")
+        )
+        return_indexer_topk = (
+            bool(get_exec().features.enable_return_indexer_topk)
+            if ctx.is_config_namespace_published("exec")
+            else bool(getattr(server_args, "enable_return_indexer_topk", False))
+        )
+        dcp_size = get_parallel().attn_dcp_size
+        page_size = model_runner.page_size
+        page_stride = page_size * max(1, dcp_size)
+        max_context_len = (
+            model_runner.model_config.context_len + get_req_to_token_extra_context_len()
+        )
+        pages_per_seq = (
+            _get_pages_per_seq(max_context_len, page_stride) if page_stride > 0 else 0
+        )
+        return _physical_topk_supported(
+            enabled=tpu_envs.SGLANG_TPU_DSA_PHYSICAL_TOPK.get(),
+            kpool=self._kpool,
+            dcp_size=dcp_size,
+            page_size=page_size,
+            pages_per_seq=pages_per_seq,
+            qblock_prefill=tpu_envs.SGLANG_TPU_ENABLE_QBLOCK_SPARSE_MLA_PREFILL.get(),
+            return_indexer_topk=(
+                return_indexer_topk or get_global_indexer_capturer() is not None
+            ),
+            disagg_speculative=(
+                disagg_mode != "null"
+                and spec_algo is not None
+                and not spec_algo.is_none()
+            ),
+        )
 
     def _init_dcp(self) -> None:
         """Build the DCP attention op; the base class set up the DCP group."""
@@ -427,7 +543,10 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         from sglang_tpu.oneshot_collectives import get_oneshot_all_to_all_op
 
         get_oneshot_all_to_all_op(world)  # build before torch.compile traces
-        self._window_op = _build_pallas_sparse_mla_kernel_op(window=True)
+        self._window_op = _build_pallas_sparse_mla_kernel_op(
+            window=True,
+            topk_is_physical=getattr(self, "_physical_topk", False),
+        )
         self._attn_split_world = world
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
@@ -510,7 +629,9 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             self._index_topk_split_op = build_dsa_kpool_topk_split_op()
             self._kpool_expand_op = build_dsa_kpool_expand_op()
         else:
-            self._index_topk_split_op = build_dsa_index_topk_split_op()
+            self._index_topk_split_op = build_dsa_index_topk_split_op(
+                output_physical_slots=getattr(self, "_physical_topk", False)
+            )
 
     def _indexer_split_rows(self, forward_batch: ForwardBatch, num_tokens: int) -> int:
         """Rows per rank for the indexer token split, or 0 to run unsplit.
@@ -587,9 +708,21 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         # per-query kernel.
         self._prefill_op = None
         zero_rope = self._zero_rope
+        physical_topk = getattr(self, "_physical_topk", False)
         if not tpu_envs.SGLANG_TPU_ENABLE_QBLOCK_SPARSE_MLA_PREFILL.get():
-            return _build_pallas_sparse_mla_kernel_op(zero_rope=zero_rope)
+            return _build_pallas_sparse_mla_kernel_op(
+                zero_rope=zero_rope,
+                topk_is_physical=physical_topk,
+            )
         if self._kpool == 1:
+            if physical_topk:
+                # Plain-DSA q-block prefill is statically unreachable here
+                # (pages_per_seq > 256 or page_size not a multiple of 128), so
+                # prefill stays on the physical-slot per-query kernel.
+                return _build_pallas_sparse_mla_kernel_op(
+                    zero_rope=zero_rope,
+                    topk_is_physical=True,
+                )
             # Plain DSA: token-bitmap q-block prefill. Its fallback (short or
             # long-context batches) and the decode op keep the default chunk.
             self._prefill_op = _build_pallas_sparse_mla_kernel_op(1)
