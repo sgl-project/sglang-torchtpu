@@ -166,7 +166,14 @@ def merge_kv_shards(
     shards = group.world_size
     num_tokens, group_heads, dim = out.shape
     heads = group_heads // shards
-    lse_all = group.all_gather(lse.unsqueeze(0), dim=0)  # [shards, T, Hg]
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if tpu_envs.SGLANG_TPU_DSA_MLA_KV_SHARD_AR_GATHER.get():
+        from sglang_tpu.all_gather_via_all_reduce import gather_dim_via_all_reduce
+
+        lse_all = gather_dim_via_all_reduce(group, lse.unsqueeze(0))
+    else:
+        lse_all = group.all_gather(lse.unsqueeze(0), dim=0)  # [shards, T, Hg]
     m = lse_all.amax(dim=0)
     m = torch.where(torch.isfinite(m), m, torch.zeros_like(m))
     weights = torch.exp(lse_all - m)  # 0 for a rank with no candidate
