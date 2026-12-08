@@ -9367,7 +9367,7 @@ def _select_b2_qkv_d2d2_overlap(
 ):
     """Select half-K ``W_qkv`` overlap under ``op_d2d2`` -> ``(vmem_cols, bm, tn)``.
 
-    On ``TP=8 B in {128, 256}`` (``world_size == 8`` and ``r_pair in (32, 64)``) and
+    On ``TP=8 B in {128, 256, 384, 512}`` (``world_size == 8`` and ``r_pair in (32, 64, 96, 128)``) and
     ``TP=16 B in {128, 256, 384, 512}`` (``world_size == 16`` and ``r_pair in (16, 32, 48, 64)``), overlaps the
     first half-K (``side_k0 : side_k0 + H/2``) of ``W_qkv`` (`1024` cols on ``TP=8``, `512` of
     `640` cols on ``TP=16``) on the MXU underneath ``op_d2d2`` (``next_in_vmem[:, side_k0:+H/2]``
@@ -9375,7 +9375,8 @@ def _select_b2_qkv_d2d2_overlap(
     partial accumulators into causally dead ``post_pair_full.bitcast(f32)`` (``(r_pair // 2, H)
     f32`` = exact ``(rows, 1024)`` on ``TP=8`` / ``(rows, 512)`` on ``TP=16`` capacity with
     ``bm = 32`` at ``r_pair == 16`` / ``bm = 64`` at ``r_pair == 32`` / ``bm = 128`` at
-    ``r_pair == 64``, ``n_sub = 4`` slices per strip, ``0`` extra VMEM). ``B <= 64`` stays on
+    ``r_pair in (64, 128)``, ``n_sub = 4`` (``2`` at ``r_pair == 128``) slices per strip,
+    ``0`` extra VMEM). ``B <= 64`` stays on
     ``_dot_fp8_scaled_to_ref``. Callers must pass a non-aliased root ``post_pair_full`` ref (the
     ``is`` guards below do not inspect ``.at[]`` views).
     """
@@ -9384,7 +9385,7 @@ def _select_b2_qkv_d2d2_overlap(
     if (
         interpret_mode
         or world_size not in (8, 16)
-        or (world_size == 8 and r_pair not in (32, 64, 96))
+        or (world_size == 8 and r_pair not in (32, 64, 96, 128))
         or (world_size == 16 and r_pair not in (16, 32, 48, 64))
         or hidden % 256 != 0
         or qkv_cols < 256
@@ -9669,7 +9670,7 @@ def _run_chip_b2_vmem_core(
                                     acc_g0[s_i * r_sub_b2 : (s_i + 1) * r_sub_b2, :]
                                 )
 
-            _fori_range_step(rows, bm_qkv_b2, _d2d2_row, compact_imem=(compact_imem or r_pair == 64), align=16)
+            _fori_range_step(rows, bm_qkv_b2, _d2d2_row, compact_imem=(compact_imem or r_pair in (64, 128)), align=16)
 
         d2d2_cb = _during_d2d2_qkv
     else:
@@ -9727,7 +9728,7 @@ def _run_chip_b2_vmem_core(
                     qkv_dst[rs, c_sl] = (acc * _col_scale_2d(next_s_qkv_ref, c_sl, cw)).astype(qkv_dst.dtype)
                     cn += cw
 
-        _fori_range_step(rows, bm_qkv_b2, _trail_qkv_row, compact_imem=(compact_imem or r_pair == 64), align=16)
+        _fori_range_step(rows, bm_qkv_b2, _trail_qkv_row, compact_imem=(compact_imem or r_pair in (64, 128)), align=16)
     else:
         _dot_fp8_scaled_to_ref(
             next_in_vmem, w_qkv_buf, next_s_qkv_ref, 0, qkv_dst, 0,
@@ -9782,7 +9783,7 @@ def _run_chip_b2_vmem_core(
             _trail_gate_half(mps_f32, 0)
             _trail_gate_half(ccb_f32, half_gate)
 
-        _fori_range_step(rows, bm_qkv_b2, _trail_gate_row, compact_imem=compact_imem, align=16)
+        _fori_range_step(rows, bm_qkv_b2, _trail_gate_row, compact_imem=(compact_imem or r_pair == 128), align=16)
     else:
         _dot_fp8_scaled_to_ref(
             next_in_vmem, w_gate_buf, next_s_gate_ref, 0, gate_dst, 0,
