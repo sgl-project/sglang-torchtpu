@@ -497,6 +497,23 @@ def parse_decode_fast_config(
     explicit_streamdyn = "streamdyn" in toks_cfg
     explicit_ring8k = "ring8k" in toks_cfg
     explicit_ring4k = "ring4k" in toks_cfg or explicit_ring8k
+    has_shared_tok = bool(
+        toks_cfg
+        & {
+            "shared",
+            "shared8",
+            "shared16",
+            "shared32",
+            "shared64",
+            "shared128",
+            "shared256",
+        }
+    )
+    explicit_ring_c4k = (
+        ("c4k" in toks_cfg)
+        or ("ringc4096" in toks_cfg)
+        or (("c4096" in toks_cfg) and (explicit_ring4k or not has_shared_tok))
+    )
     explicit_multiq = "multiq" in toks_cfg
     explicit_dyn_chunk = (
         (2048 if "dyn2k" in toks_cfg else (4096 if "dyn4k" in toks_cfg else 0))
@@ -792,7 +809,8 @@ def parse_decode_fast_config(
                 and b_tokens is not None
                 and 8 <= b_tokens <= 64
                 and kv_cap_tokens >= 65536
-                and not (toks_cfg & {"c4096", "c8192", "ring8k", "s3", "s4"})
+                and not explicit_ring_c4k
+                and not (toks_cfg & {"c8192", "ring8k", "s3", "s4"})
             )
             use_bd4_8k = (
                 kv_pack_bd4
@@ -801,7 +819,7 @@ def parse_decode_fast_config(
                 and b_tokens is not None
                 and b_tokens >= 8
                 and kv_cap_tokens > 4096
-                and "c4096" not in toks_cfg
+                and not explicit_ring_c4k
             )
             use_d2_lc_8k = (
                 kv_pack_dense2
@@ -810,7 +828,7 @@ def parse_decode_fast_config(
                 and batch_full
                 and "g4k" not in toks_cfg
                 and kv_cap_tokens > 20480
-                and "c4096" not in toks_cfg
+                and not explicit_ring_c4k
             )
             use_ring8k = explicit_ring8k or use_bd4_8k or use_d2_lc_8k
             num_slots = (
@@ -912,6 +930,10 @@ def parse_decode_fast_config(
                     )
                     and parsed_c == 1024
                     and ("w8" in toks_cfg or "w7" in toks_cfg)
+                ) or (
+                    loop_kind == "ring4k"
+                    and parsed_c == 4096
+                    and not explicit_ring_c4k
                 ) or (
                     loop_kind.startswith("shared")
                     and (
@@ -6934,6 +6956,8 @@ def _run_rpad_vmem_core(
             vmem_sanitized: bool = False,
             q_vmem_row=None,
             q_heads: int | None = None,
+            q_in_vmem_ref=None,
+            q_deq_vmem_ref=None,
         ):
             eff_width = max_ring_rows if blk_width is None else blk_width
             heads = q.shape[0] if q_heads is None else q_heads
@@ -7450,28 +7474,42 @@ def _run_rpad_vmem_core(
 
             if q_vmem_row is not None:
                 seqs_per_qt = q_tile // q_head_rows
+                st_qt = seqs_per_qt * q_out_head_rows
 
                 @pl.loop(0, heads // q_tile)
                 def _q_tile_lp(qi):
                     q0_v = qi * q_tile
 
                     def _run_qt():
-                        q_raw_t = q_vmem_ref[
-                            pl.ds(q_vmem_row + qi * seqs_per_qt, seqs_per_qt), :, :
-                        ].reshape(q_tile, 128)
-                        if cfg.shared_fp8_qkpv:
-                            q_in_t, _, q_deq_t = _quant_q_tile_fp8(q_raw_t)
-                            if kv_pack_bd4 and q_head_rows == 16:
-                                q_deq_t = q_deq_t.reshape(
-                                    seqs_per_qt, 2, 8, 128
-                                )[:, 0].reshape(seqs_per_qt * 8, 128)
+                        if q_in_vmem_ref is not None and q_deq_vmem_ref is not None:
+                            q_in_t = q_in_vmem_ref[
+                                pl.ds(pl.multiple_of(q0_v, q_tile), q_tile), :
+                            ]
+                            q_deq_t = q_deq_vmem_ref[
+                                pl.ds(pl.multiple_of(qi * st_qt, st_qt), st_qt), :
+                            ]
                             _accum_q_tile(
                                 q0_v,
                                 q_tile_in=q_in_t,
                                 eff_sc_in=q_deq_t * jnp.float32(exp2_scale),
                             )
                         else:
-                            _accum_q_tile(q0_v, q_tile_in=q_raw_t)
+                            q_raw_t = q_vmem_ref[
+                                pl.ds(q_vmem_row + qi * seqs_per_qt, seqs_per_qt), :, :
+                            ].reshape(q_tile, 128)
+                            if cfg.shared_fp8_qkpv:
+                                q_in_t, _, q_deq_t = _quant_q_tile_fp8(q_raw_t)
+                                if kv_pack_bd4 and q_head_rows == 16:
+                                    q_deq_t = q_deq_t.reshape(
+                                        seqs_per_qt, 2, 8, 128
+                                    )[:, 0].reshape(seqs_per_qt * 8, 128)
+                                _accum_q_tile(
+                                    q0_v,
+                                    q_tile_in=q_in_t,
+                                    eff_sc_in=q_deq_t * jnp.float32(exp2_scale),
+                                )
+                            else:
+                                _accum_q_tile(q0_v, q_tile_in=q_raw_t)
 
                     if active_heads is not None:
                         @pl.when(active_heads > q0_v)
@@ -7502,6 +7540,8 @@ def _run_rpad_vmem_core(
             n_pages=None,
             q_vmem_row=None,
             q_heads: int | None = None,
+            q_in_vmem_ref=None,
+            q_deq_vmem_ref=None,
         ):
             cands = (512, 1024, 2048) if tight_priv else (2048,)
             tail_widths = [
@@ -7535,6 +7575,8 @@ def _run_rpad_vmem_core(
                         vmem_sanitized=use_san,
                         q_vmem_row=q_vmem_row,
                         q_heads=q_heads,
+                        q_in_vmem_ref=q_in_vmem_ref,
+                        q_deq_vmem_ref=q_deq_vmem_ref,
                     )
 
                 prev_w = tw
@@ -7552,6 +7594,8 @@ def _run_rpad_vmem_core(
             quest_off: int = 0,
             q_vmem_row=None,
             q_heads: int | None = None,
+            q_in_vmem_ref=None,
+            q_deq_vmem_ref=None,
         ):
             n_pages = cdiv(end_token, page_size) - first_page
             n_blocks = cdiv(n_pages, max_ring_pages)
@@ -7614,6 +7658,8 @@ def _run_rpad_vmem_core(
                         q_exp2_sc=q_exp2_sc,
                         q_vmem_row=q_vmem_row,
                         q_heads=q_heads,
+                        q_in_vmem_ref=q_in_vmem_ref,
+                        q_deq_vmem_ref=q_deq_vmem_ref,
                     )
 
                 @pl.when(valid < max_ring_rows)
@@ -7628,6 +7674,8 @@ def _run_rpad_vmem_core(
                         tight_priv=False,
                         q_vmem_row=q_vmem_row,
                         q_heads=q_heads,
+                        q_in_vmem_ref=q_in_vmem_ref,
+                        q_deq_vmem_ref=q_deq_vmem_ref,
                     )
 
             last_slot = jnp.maximum(n_blocks - 1, 0) % num_slots
@@ -7948,23 +7996,57 @@ def _run_rpad_vmem_core(
                     and (512 % q_head_rows == 0)
                     and ((group * q_head_rows) % 512 == 0)
                 )
-                if _stream_q_512:
+                if _stream_q_512 and cfg.shared_fp8_qkpv:
                     _n_qt_sh = (group * q_head_rows) // 512
                     _seqs_per_qt_sh = 512 // q_head_rows
                     _st_qt_sh = _seqs_per_qt_sh * q_out_head_rows
-                    if cfg.shared_fp8_qkpv:
+
+                    def _run_stream_q_fp8_hoisted(q_in_vm, q_deq_vm):
                         @pl.loop(0, _n_qt_sh)
                         def _scale_m_in(qi):
                             q_t = q_vmem_ref[
                                 pl.ds(first_row + qi * _seqs_per_qt_sh, _seqs_per_qt_sh), :, :
                             ].reshape(512, 128)
-                            _, q_gain_t, _ = _quant_q_tile_fp8(q_t)
+                            q_in_t, q_gain_t, q_deq_t = _quant_q_tile_fp8(q_t)
                             if kv_pack_bd4 and q_head_rows == 16:
                                 q_gain_t = q_gain_t.reshape(
                                     _seqs_per_qt_sh, 2, 8, 128
                                 )[:, 0].reshape(_st_qt_sh, 128)
+                                q_deq_t = q_deq_t.reshape(
+                                    _seqs_per_qt_sh, 2, 8, 128
+                                )[:, 0].reshape(_st_qt_sh, 128)
+                            q_in_vm[pl.ds(pl.multiple_of(qi * 512, 512), 512), :] = q_in_t
                             lt = pl.ds(pl.multiple_of(qi * _st_qt_sh, _st_qt_sh), _st_qt_sh)
+                            q_deq_vm[lt, :] = q_deq_t
                             state_vmem_ref[0, lt, :] = state_vmem_ref[0, lt, :] * q_gain_t
+
+                        consume(
+                            None,
+                            0,
+                            first_base,
+                            0,
+                            eff_shared * page_size,
+                            active_heads=active_h,
+                            use_quest_smem=use_quest_sh,
+                            q_vmem_row=first_row,
+                            q_heads=group * q_head_rows,
+                            q_in_vmem_ref=q_in_vm,
+                            q_deq_vmem_ref=q_deq_vm,
+                        )
+
+                        @pl.loop(0, _n_qt_sh)
+                        def _scale_m_out(qi):
+                            lt = pl.ds(pl.multiple_of(qi * _st_qt_sh, _st_qt_sh), _st_qt_sh)
+                            state_vmem_ref[0, lt, :] = (
+                                state_vmem_ref[0, lt, :] * q_deq_vm[lt, :]
+                            )
+
+                    pl.run_scoped(
+                        _run_stream_q_fp8_hoisted,
+                        pltpu.VMEM((group * q_head_rows, 128), jnp.float8_e4m3fn),
+                        pltpu.VMEM((group * q_out_head_rows, 128), jnp.float32),
+                    )
+                elif _stream_q_512:
                     consume(
                         None,
                         0,
@@ -7976,19 +8058,6 @@ def _run_rpad_vmem_core(
                         q_vmem_row=first_row,
                         q_heads=group * q_head_rows,
                     )
-                    if cfg.shared_fp8_qkpv:
-                        @pl.loop(0, _n_qt_sh)
-                        def _scale_m_out(qi):
-                            q_t = q_vmem_ref[
-                                pl.ds(first_row + qi * _seqs_per_qt_sh, _seqs_per_qt_sh), :, :
-                            ].reshape(512, 128)
-                            _, _, q_deq_t = _quant_q_tile_fp8(q_t)
-                            if kv_pack_bd4 and q_head_rows == 16:
-                                q_deq_t = q_deq_t.reshape(
-                                    _seqs_per_qt_sh, 2, 8, 128
-                                )[:, 0].reshape(_st_qt_sh, 128)
-                            lt = pl.ds(pl.multiple_of(qi * _st_qt_sh, _st_qt_sh), _st_qt_sh)
-                            state_vmem_ref[0, lt, :] = state_vmem_ref[0, lt, :] * q_deq_t
                 elif cfg.shared_fp8_qkpv:
                     q = q_vmem_ref[pl.ds(first_row, group), :, :].reshape(group * q_head_rows, 128)
                     q_in, q_gain_128, q_deq_128 = _quant_q_tile_fp8(q)
