@@ -3374,6 +3374,20 @@ def fused_moe_full_bridge_and_ffn(
                 else None
             )
         )
+        _use_2x_ag_overlap = bool(
+            _pipe_chunks is not None
+            and _needs_moe_micro_chunk
+            and _mc_n_chunks == 2
+            and (_mc_c_tok * 2 == t_local)
+            and (t_local >= 8192)
+            and not _has_topk_prune
+            and not causal_chunk_stream
+            and not ep_tp2_mode
+            and not _b2_direct_fp8_1pass
+            and _use_static_fp8_lhs
+        )
+        _w82_half_payload = None
+        _w82_half_outs = None
         with jax.named_scope("stage1_2_kernel_b1_b2_and_overlapped_ag_routing"):
             if _use_fused_b2_ag:
                 fp8_wp = fused_b1_b2_mode == 4
@@ -3463,24 +3477,13 @@ def fused_moe_full_bridge_and_ffn(
                     _b2_prescaled_p = True
                 k_grp = he_dim // (256 if _eff_ag_fp4_scale > 0.0 else 128)
                 fp8_wp = fused_b1_b2_mode == 4
-                ag_chunks = []
-                tk_u8_list = []
-                tk_w_list = []
-                mb_list = []
-                smid = None
-                prev_i8 = None
-                off = 0
-                for idx, ck in enumerate(_pipe_chunks):
-                    if idx == 0:
-                        att_in, st_in = attn_s, stream_s_b2
-                    else:
-                        att_in, st_in, smid, _ = jax.lax.optimization_barrier(
-                            (attn_s, stream_s_b2, smid, prev_i8)
-                        )
-                    fp8_c, sc_c, smid_out, tk_u8_c, tk_w_c = (
-                        pallas_fused_b1_b2_wpool_quant(
-                            att_in,
-                            st_in,
+                if _use_2x_ag_overlap:
+                    # Unrolled 2x64K pipeline: launch unchunked SparseCore AG_H1 before MoE(H0)
+                    # so AG_H1 overlaps inside gmm_v2(H0) with 0 DUS and 0 262K HBM stitch.
+                    def _b2_and_ag_half(att_h, st_h, off_st, off_en, smid_prev, *, is_first):
+                        fp8_h, _, smid_h, tk_u8_h, tk_w_h = pallas_fused_b1_b2_wpool_quant(
+                            att_h,
+                            st_h,
                             _b1_vecs_p,
                             b_attn,
                             pffn_w,
@@ -3492,121 +3495,187 @@ def fused_moe_full_bridge_and_ffn(
                             router_mode=router_mode,
                             fp8_wpool=fp8_wp,
                             half_idx=None,
-                            row_range=(off, off + ck),
-                            full_stream_mid=(idx == 0),
-                            stream_mid_prev=smid,
+                            row_range=(off_st, off_en),
+                            full_stream_mid=is_first,
+                            stream_mid_prev=smid_prev,
                             topk=topk,
                             stream_bf16=eff_stream_bf16,
                             emit_fp8_gmm=True,
-                            static_fp8_scale=(
-                                _static_fp8_lhs_scale if _use_static_fp8_lhs else 0.0
-                            ),
+                            static_fp8_scale=_static_fp8_lhs_scale,
                             b2_vecs_prescaled=_b2_prescaled_p,
                             **_b2_fp4_kw,
                         )
+                        i8_h = fp8_h if fp8_h.ndim == 3 else fp8_h.reshape((off_en - off_st) * k_grp, 128)
+                        i8_h, smid_h, tk_u8_h, tk_w_h = jax.lax.optimization_barrier(
+                            (i8_h, smid_h, tk_u8_h, tk_w_h)
+                        )
+                        g_u8_h = jax.lax.all_gather(
+                            tk_u8_h, axis_name=expert_axis, axis=0, tiled=True
+                        )
+                        ag_h = _moe_b2_all_gather_local(i8_h)
+                        return i8_h, smid_h, (ag_h, tk_u8_h, g_u8_h, tk_w_h)
+
+                    _half_t = _mc_c_tok
+                    i8_0, smid_0, _h0_pkt = _b2_and_ag_half(
+                        attn_s, stream_s_b2, 0, _half_t, None, is_first=True
                     )
-                    smid = smid_out
-                    i8_c = (
-                        fp8_c
-                        if (sc_c is None and fp8_c.ndim == 3)
-                        else fp8_c.reshape(ck * k_grp, 128)
+                    att_1, st_1, smid_0, _ = jax.lax.optimization_barrier(
+                        (attn_s, stream_s_b2, smid_0, i8_0)
                     )
-                    if sc_c is not None:
-                        i8_c, smid, tk_u8_c, tk_w_c, sc_c = jax.lax.optimization_barrier(
-                            (i8_c, smid, tk_u8_c, tk_w_c, sc_c)
+                    _, stream_shard_mid, _h1_pkt = _b2_and_ag_half(
+                        att_1, st_1, _half_t, t_local, smid_0, is_first=False
+                    )
+                    _w82_half_payload = (_h0_pkt, _h1_pkt)
+                    hidden_states = None
+                    hidden_states_scale = None
+                    local_topk_ids = global_topk_ids = inv_perm_c = None
+                    local_topk_weights = active_cnt_local = pipe_cm_plan = None
+                    local_t_recv = precomputed_routing = None
+                else:
+                    ag_chunks = []
+                    tk_u8_list = []
+                    tk_w_list = []
+                    mb_list = []
+                    smid = None
+                    prev_i8 = None
+                    off = 0
+                    for idx, ck in enumerate(_pipe_chunks):
+                        if idx == 0:
+                            att_in, st_in = attn_s, stream_s_b2
+                        else:
+                            att_in, st_in, smid, _ = jax.lax.optimization_barrier(
+                                (attn_s, stream_s_b2, smid, prev_i8)
+                            )
+                        fp8_c, sc_c, smid_out, tk_u8_c, tk_w_c = (
+                            pallas_fused_b1_b2_wpool_quant(
+                                att_in,
+                                st_in,
+                                _b1_vecs_p,
+                                b_attn,
+                                pffn_w,
+                                _w_hi_p,
+                                _bias_p,
+                                wp_fp8,
+                                _b2_vecs_p,
+                                pe_w,
+                                router_mode=router_mode,
+                                fp8_wpool=fp8_wp,
+                                half_idx=None,
+                                row_range=(off, off + ck),
+                                full_stream_mid=(idx == 0),
+                                stream_mid_prev=smid,
+                                topk=topk,
+                                stream_bf16=eff_stream_bf16,
+                                emit_fp8_gmm=True,
+                                static_fp8_scale=(
+                                    _static_fp8_lhs_scale if _use_static_fp8_lhs else 0.0
+                                ),
+                                b2_vecs_prescaled=_b2_prescaled_p,
+                                **_b2_fp4_kw,
+                            )
+                        )
+                        smid = smid_out
+                        i8_c = (
+                            fp8_c
+                            if (sc_c is None and fp8_c.ndim == 3)
+                            else fp8_c.reshape(ck * k_grp, 128)
+                        )
+                        if sc_c is not None:
+                            i8_c, smid, tk_u8_c, tk_w_c, sc_c = jax.lax.optimization_barrier(
+                                (i8_c, smid, tk_u8_c, tk_w_c, sc_c)
+                            )
+                        else:
+                            i8_c, smid, tk_u8_c, tk_w_c = jax.lax.optimization_barrier(
+                                (i8_c, smid, tk_u8_c, tk_w_c)
+                            )
+                        prev_i8 = i8_c
+                        if tkp_cfg is not None and int(tkp_cfg.shape[0]) != 10:
+                            tk_u8_c, tk_w_c, mb_c = _apply_prefill_topk_prune_chunk(
+                                tk_u8_c, tk_w_c, tkp_cfg, topk=topk
+                            )
+                            mb_list.append(mb_c)
+                        tk_u8_list.append(tk_u8_c)
+                        tk_w_list.append(tk_w_c)
+                        if idx == len(_pipe_chunks) - 1:
+                            # Queue tiny global_topk_u8 AllGather ahead of final B2 data AG so
+                            # _finish_stage2_routing overlaps behind ag_last instead of stalling on FIFO.
+                            local_topk_ids_u8 = jnp.concatenate(tk_u8_list, axis=0)
+                            local_topk_weights = jnp.concatenate(tk_w_list, axis=0)
+                            if tkp_cfg is not None:
+                                if int(tkp_cfg.shape[0]) == 10:
+                                    (
+                                        local_topk_ids_u8,
+                                        local_topk_weights,
+                                        mb_all,
+                                    ) = _apply_prefill_topk_prune_strag(
+                                        local_topk_ids_u8,
+                                        local_topk_weights,
+                                        tkp_cfg,
+                                        topk=topk,
+                                        ep_size=ep_size,
+                                        num_local_experts=num_base_local,
+                                        axis_name=expert_axis,
+                                        eplb_replicas=_eplb_rep_prune,
+                                    )
+                                else:
+                                    mb_all = jnp.concatenate(mb_list, axis=0)
+                                local_topk_ids_u8 = _pack_topk_keep_for_ag(
+                                    local_topk_ids_u8,
+                                    mb_all,
+                                    t_local=t_local,
+                                    topk=topk,
+                                )
+                            global_topk_u8 = jax.lax.all_gather(
+                                local_topk_ids_u8, axis_name=expert_axis, axis=0, tiled=True
+                            )
+                        ag_c = _moe_b2_all_gather_local(i8_c)
+                        ag_chunks.append((off, ck, ag_c, sc_c))
+                        off += ck
+                    stream_shard_mid = smid
+                    if ag_chunks[0][3] is not None:
+                        sc_local = jnp.empty((t_local,), dtype=ag_chunks[0][3].dtype)
+                        for off_c, _, _, sc_v in ag_chunks:
+                            sc_local = jax.lax.dynamic_update_slice(
+                                sc_local, sc_v, (off_c,)
+                            )
+                        hidden_states_scale = jax.lax.all_gather(
+                            sc_local, axis_name=expert_axis, axis=0, tiled=True
+                        ).reshape(-1)
+                    else:
+                        hidden_states_scale = None
+                    local_topk_ids_u8_b, global_topk_u8_b, _ = jax.lax.optimization_barrier(
+                        (local_topk_ids_u8, global_topk_u8, prev_i8)
+                    )
+                    (
+                        raw_local_topk_ids,
+                        local_topk_ids,
+                        global_topk_ids,
+                        inv_perm_c,
+                        local_topk_weights,
+                        active_cnt_local,
+                        pipe_cm_plan,
+                        local_t_recv,
+                        precomputed_routing,
+                        hs_4d,
+                    ) = _finish_stage2_routing(
+                        local_topk_ids_u8_b, global_topk_u8_b, local_topk_weights, None
+                    )
+                    if len(ag_chunks) == 1:
+                        hidden_states = ag_chunks[0][2].reshape(
+                            ep_size * t_local, k_grp, 128
                         )
                     else:
-                        i8_c, smid, tk_u8_c, tk_w_c = jax.lax.optimization_barrier(
-                            (i8_c, smid, tk_u8_c, tk_w_c)
+                        hs_buf = jnp.empty(
+                            (ep_size, t_local * k_grp, 128),
+                            dtype=ag_chunks[0][2].dtype,
                         )
-                    prev_i8 = i8_c
-                    if tkp_cfg is not None and int(tkp_cfg.shape[0]) != 10:
-                        tk_u8_c, tk_w_c, mb_c = _apply_prefill_topk_prune_chunk(
-                            tk_u8_c, tk_w_c, tkp_cfg, topk=topk
-                        )
-                        mb_list.append(mb_c)
-                    tk_u8_list.append(tk_u8_c)
-                    tk_w_list.append(tk_w_c)
-                    if idx == len(_pipe_chunks) - 1:
-                        # Queue tiny global_topk_u8 AllGather ahead of final B2 data AG so
-                        # _finish_stage2_routing overlaps behind ag_last instead of stalling on FIFO.
-                        local_topk_ids_u8 = jnp.concatenate(tk_u8_list, axis=0)
-                        local_topk_weights = jnp.concatenate(tk_w_list, axis=0)
-                        if tkp_cfg is not None:
-                            if int(tkp_cfg.shape[0]) == 10:
-                                (
-                                    local_topk_ids_u8,
-                                    local_topk_weights,
-                                    mb_all,
-                                ) = _apply_prefill_topk_prune_strag(
-                                    local_topk_ids_u8,
-                                    local_topk_weights,
-                                    tkp_cfg,
-                                    topk=topk,
-                                    ep_size=ep_size,
-                                    num_local_experts=num_base_local,
-                                    axis_name=expert_axis,
-                                    eplb_replicas=_eplb_rep_prune,
-                                )
-                            else:
-                                mb_all = jnp.concatenate(mb_list, axis=0)
-                            local_topk_ids_u8 = _pack_topk_keep_for_ag(
-                                local_topk_ids_u8,
-                                mb_all,
-                                t_local=t_local,
-                                topk=topk,
+                        for off_c, ck_c, ag_c, _ in ag_chunks:
+                            hs_buf = jax.lax.dynamic_update_slice(
+                                hs_buf,
+                                ag_c.reshape(ep_size, ck_c * k_grp, 128),
+                                (0, off_c * k_grp, 0),
                             )
-                        global_topk_u8 = jax.lax.all_gather(
-                            local_topk_ids_u8, axis_name=expert_axis, axis=0, tiled=True
-                        )
-                    ag_c = _moe_b2_all_gather_local(i8_c)
-                    ag_chunks.append((off, ck, ag_c, sc_c))
-                    off += ck
-                stream_shard_mid = smid
-                if ag_chunks[0][3] is not None:
-                    sc_local = jnp.empty((t_local,), dtype=ag_chunks[0][3].dtype)
-                    for off_c, _, _, sc_v in ag_chunks:
-                        sc_local = jax.lax.dynamic_update_slice(
-                            sc_local, sc_v, (off_c,)
-                        )
-                    hidden_states_scale = jax.lax.all_gather(
-                        sc_local, axis_name=expert_axis, axis=0, tiled=True
-                    ).reshape(-1)
-                else:
-                    hidden_states_scale = None
-                local_topk_ids_u8_b, global_topk_u8_b, _ = jax.lax.optimization_barrier(
-                    (local_topk_ids_u8, global_topk_u8, prev_i8)
-                )
-                (
-                    raw_local_topk_ids,
-                    local_topk_ids,
-                    global_topk_ids,
-                    inv_perm_c,
-                    local_topk_weights,
-                    active_cnt_local,
-                    pipe_cm_plan,
-                    local_t_recv,
-                    precomputed_routing,
-                    hs_4d,
-                ) = _finish_stage2_routing(
-                    local_topk_ids_u8_b, global_topk_u8_b, local_topk_weights, None
-                )
-                if len(ag_chunks) == 1:
-                    hidden_states = ag_chunks[0][2].reshape(
-                        ep_size * t_local, k_grp, 128
-                    )
-                else:
-                    hs_buf = jnp.empty(
-                        (ep_size, t_local * k_grp, 128),
-                        dtype=ag_chunks[0][2].dtype,
-                    )
-                    for off_c, ck_c, ag_c, _ in ag_chunks:
-                        hs_buf = jax.lax.dynamic_update_slice(
-                            hs_buf,
-                            ag_c.reshape(ep_size, ck_c * k_grp, 128),
-                            (0, off_c * k_grp, 0),
-                        )
-                    hidden_states = hs_buf.reshape(ep_size * t_local, k_grp, 128)
+                        hidden_states = hs_buf.reshape(ep_size * t_local, k_grp, 128)
             elif (
                 (fused_b1_b2_mode in (1, 2) and (t_local % 128 == 0))
                 or (
@@ -4550,8 +4619,13 @@ def fused_moe_full_bridge_and_ffn(
                     if (_b2_direct_fp8_1pass or _b2_direct_fp8_2half or _use_fused_b2_ag)
                     else 0.0
                 )
+                _hs_dt_chk = (
+                    _w82_half_payload[0][0].dtype
+                    if _w82_half_payload is not None
+                    else hidden_states.dtype
+                )
                 _hs_is_fp4_lhs = (
-                    jnp.dtype(hidden_states.dtype) == jnp.int8
+                    jnp.dtype(_hs_dt_chk) == jnp.int8
                     and _eff_ag_fp4_scale > 0.0
                 )
                 _eff_lhs_fp4_scale = _eff_ag_fp4_scale if _hs_is_fp4_lhs else 0.0
@@ -4817,39 +4891,10 @@ def fused_moe_full_bridge_and_ffn(
                     )
 
                 if _needs_moe_micro_chunk:
-                    _hs_mc_k = int(hidden_states.shape[-2])
                     _size_m_mc = ep_size * _mc_c_tok * topk
                     _smem_rows_mc = fused_rs_smem_rows(_size_m_mc, ep_size, False)
-                    hs_mc_5d = hidden_states.reshape(
-                        ep_size, _mc_n_chunks, _mc_c_tok, _hs_mc_k, 128
-                    )
-                    gids_mc_4d = global_topk_ids.reshape(
-                        ep_size, _mc_n_chunks, _mc_c_tok, topk
-                    )
-                    lids_mc_3d = local_topk_ids.reshape(
-                        _mc_n_chunks, _mc_c_tok, topk
-                    )
-                    tw_mc_3d = local_topk_weights.reshape(
-                        _mc_n_chunks, _mc_c_tok, topk
-                    )
-                    hs_sc_mc_3d = (
-                        hidden_states_scale.reshape(ep_size, _mc_n_chunks, _mc_c_tok)
-                        if hidden_states_scale is not None
-                        else None
-                    )
 
-                    def _prepare_mc_chunk(k):
-                        hs_k = hs_mc_5d[:, k].reshape(
-                            ep_size * _mc_c_tok, _hs_mc_k, 128
-                        )
-                        gids_k = gids_mc_4d[:, k].reshape(ep_size * _mc_c_tok, topk)
-                        lids_k = lids_mc_3d[k]
-                        tw_k = tw_mc_3d[k]
-                        hs_sc_k = (
-                            hs_sc_mc_3d[:, k].reshape(ep_size * _mc_c_tok)
-                            if hs_sc_mc_3d is not None
-                            else None
-                        )
+                    def _build_mc_routing(gids_k, lids_k, c_tok_k):
                         cm_plan_k = None
                         if eff_cm_pipe:
                             _tile_m_mc = _query_kernel_tile_m(_eff_n_loc_p, _size_m_mc)
@@ -4889,11 +4934,11 @@ def fused_moe_full_bridge_and_ffn(
                                 )
                                 cm_plan_k = _cm_all_k[my_id, :2]
                             lids_k = jax.lax.dynamic_slice_in_dim(
-                                gids_k, my_id * _mc_c_tok, _mc_c_tok, axis=0
+                                gids_k, my_id * c_tok_k, c_tok_k, axis=0
                             )
                         _pallas_counts_slot[0] = None
                         _n_buckets_k = ep_size * _eff_n_loc_p + (1 if _has_sentinel else 0)
-                        if _can_use_pallas_sf(_eff_n_loc_p, t_local_in=_mc_c_tok):
+                        if _can_use_pallas_sf(_eff_n_loc_p, t_local_in=c_tok_k):
                             inv_k = _run_pallas_local_inv_perm(
                                 lids_k,
                                 gids_k,
@@ -4901,7 +4946,7 @@ def fused_moe_full_bridge_and_ffn(
                                 _eff_n_loc_p,
                                 total_id_buckets=_n_buckets_k,
                                 has_pad_sentinel_in=_has_sentinel,
-                                t_local_in=_mc_c_tok,
+                                t_local_in=c_tok_k,
                             )
                         else:
                             inv_k = _compute_local_inv_perm(lids_k, _n_buckets_k)
@@ -4934,7 +4979,7 @@ def fused_moe_full_bridge_and_ffn(
                         if _has_sentinel:
                             l_k_active = lids_k < (ep_size * _eff_n_loc_p)
                             act_k = jnp.sum(l_k_active.astype(jnp.int32))
-                            safe_mc = min(1024, _mc_c_tok * topk)
+                            safe_mc = min(1024, c_tok_k * topk)
                             safe_mask_mc = (
                                 jax.lax.shift_left(
                                     jnp.int32(1),
@@ -4943,64 +4988,27 @@ def fused_moe_full_bridge_and_ffn(
                                 - jnp.int32(1)
                             )
                             pad_spread_mc = (
-                                jnp.arange(_mc_c_tok * topk, dtype=jnp.int32)
+                                jnp.arange(c_tok_k * topk, dtype=jnp.int32)
                                 & safe_mask_mc
-                            ).reshape(_mc_c_tok, topk)
+                            ).reshape(c_tok_k, topk)
                             inv_k = jnp.where(l_k_active, inv_k, pad_spread_mc)
-                        return hs_k, tw_k, gids_k, lids_k, trecv_k, precomp_k, cm_plan_k, hs_sc_k, act_k, inv_k
+                        return gids_k, lids_k, trecv_k, precomp_k, cm_plan_k, act_k, inv_k
 
-                    def _mc_1pass_shape():
-                        (
-                            hs_0,
-                            tw_0,
-                            gids_0,
-                            _lids_0,
-                            trecv_0,
-                            precomp_0,
-                            cm_plan_0,
-                            hs_sc_0,
-                            act_0,
-                            inv_0,
-                        ) = _prepare_mc_chunk(jnp.int32(0))
-                        return _call_moe_gmm(
-                            hs_0,
-                            tw_0,
-                            gids_0,
-                            trecv_0,
-                            precomp_0,
-                            cm_plan_0,
-                            hs_sc_0,
-                            act_0,
-                            inv_0,
-                            strag_pruned_in=False,
-                        )
-
-                    _mc_shape_struct = jax.eval_shape(_mc_1pass_shape)[0]
-                    _out_dtype_mc = _mc_shape_struct.dtype
-                    _mc_tail_shape = _mc_shape_struct.shape[1:]
-                    out_mc_init = jnp.zeros(
-                        (_mc_n_chunks, _mc_c_tok * topk, *_mc_tail_shape),
-                        dtype=_out_dtype_mc,
-                    )
-                    inv_mc_init = jnp.zeros(
-                        (_mc_n_chunks, _mc_c_tok, topk), dtype=jnp.int32
-                    )
-
-                    def _mc_body(k, carry):
-                        out_acc, inv_acc = carry
-                        (
-                            hs_k,
-                            tw_k,
-                            gids_k,
-                            lids_k,
-                            trecv_k,
-                            precomp_k,
-                            cm_plan_k,
-                            hs_sc_k,
-                            act_k,
-                            inv_k,
-                        ) = _prepare_mc_chunk(k)
-
+                    def _exec_mc_chunk(
+                        hs_k,
+                        tw_k,
+                        gids_k,
+                        lids_k,
+                        trecv_k,
+                        precomp_k,
+                        cm_plan_k,
+                        hs_sc_k,
+                        act_k,
+                        inv_k,
+                        c_tok_k: int,
+                        out_dtype_k,
+                        tail_shape_k: tuple[int, ...],
+                    ):
                         def _run_mc_1pass():
                             return _call_moe_gmm(
                                 hs_k,
@@ -5017,15 +5025,15 @@ def fused_moe_full_bridge_and_ffn(
 
                         if (
                             precomp_k is not None
-                            and _mc_c_tok >= 256
-                            and _mc_c_tok % 256 == 0
+                            and c_tok_k >= 256
+                            and c_tok_k % 256 == 0
                             and _smem_rows_mc < _size_m_mc
                             and (_smem_rows_mc < 131_072 or _size_m_mc > 524_288)
                         ):
                             _any_ovf_k = _check_smem_window_ovf(
                                 gids_k, precomp_k, _size_m_mc, _smem_rows_mc
                             )
-                            raw_k, inv_k_out = jax.lax.cond(
+                            return jax.lax.cond(
                                 _any_ovf_k,
                                 lambda: _run_chunked_safe_moe_on(
                                     hs_k,
@@ -5034,27 +5042,245 @@ def fused_moe_full_bridge_and_ffn(
                                     tw_k,
                                     hs_sc_k,
                                     cm_plan_k,
-                                    _mc_c_tok,
-                                    _out_dtype_mc,
-                                    _mc_tail_shape,
+                                    c_tok_k,
+                                    out_dtype_k,
+                                    tail_shape_k,
                                 ),
                                 _run_mc_1pass,
                             )
-                        else:
-                            raw_k, inv_k_out = _run_mc_1pass()
-                        out_acc = out_acc.at[k].set(raw_k)
-                        inv_acc = inv_acc.at[k].set(
-                            inv_k_out + k * jnp.int32(_mc_c_tok * topk)
-                        )
-                        return out_acc, inv_acc
+                        return _run_mc_1pass()
 
-                    out_mc_f, inv_mc_f = jax.lax.fori_loop(
-                        0, _mc_n_chunks, _mc_body, (out_mc_init, inv_mc_init)
-                    )
-                    out_buf_3d = out_mc_f.reshape(
-                        t_local * topk, *_mc_tail_shape
-                    )
-                    inv_perm_c = inv_mc_f.reshape(t_local, topk)
+                    if _w82_half_payload is not None:
+                        _h_tile_m = _query_kernel_tile_m(
+                            _eff_n_loc_p, size_m_override=_size_m_mc
+                        )
+
+                        def _prep_overlap_half(ag_hk, u8_lk, u8_gk, tw_lk, h_idx):
+                            hs_k = ag_hk.reshape(ep_size * _mc_c_tok, k_grp, 128)
+                            raw_lk = u8_lk.astype(jnp.int32)
+                            raw_gk = u8_gk.astype(jnp.int32)
+                            if vt_arg is not None:
+                                _vt = vt_arg.reshape(-1)[0].astype(jnp.int32)
+                                _g_tok_ids = (
+                                    jnp.arange(ep_size, dtype=jnp.int32)[:, None] * t_local
+                                    + h_idx * _mc_c_tok
+                                    + jnp.arange(_mc_c_tok, dtype=jnp.int32)[None, :]
+                                ).reshape(-1, 1)
+                                _l_tok_ids = (
+                                    my_id * t_local
+                                    + h_idx * _mc_c_tok
+                                    + jnp.arange(_mc_c_tok, dtype=jnp.int32)
+                                )[:, None]
+                                g_act_k = _g_tok_ids < _vt
+                                l_act_k = _l_tok_ids < _vt
+                            else:
+                                g_act_k = None
+                                l_act_k = None
+                            if eplb_mode and eplb_mode != "off" and num_local_experts > num_base_local:
+                                _sent_b = jnp.int32(ep_size * num_base_local)
+                                _mg = jnp.where(g_act_k, raw_gk, _sent_b) if g_act_k is not None else raw_gk
+                                _ml = jnp.where(l_act_k, raw_lk, _sent_b) if l_act_k is not None else raw_lk
+                                g_ids_k, l_ids_k = remap_zeroglue_virtual_ids(
+                                    _mg,
+                                    my_id,
+                                    ep_size=ep_size,
+                                    num_local_experts=num_local_experts,
+                                    num_base_local=num_base_local,
+                                    mode=eplb_mode,
+                                    quantum=_h_tile_m,
+                                )
+                            else:
+                                _sent = jnp.int32(ep_size * num_local_experts)
+                                g_ids_k = jnp.where(g_act_k, raw_gk, _sent) if g_act_k is not None else raw_gk
+                                l_ids_k = jnp.where(l_act_k, raw_lk, _sent) if l_act_k is not None else raw_lk
+                            if _has_sentinel:
+                                _sent_eff = jnp.int32(ep_size * _eff_n_loc_p)
+                                g_ids_k = jnp.where(g_act_k, g_ids_k, _sent_eff)
+                                l_ids_k = jnp.where(l_act_k, l_ids_k, _sent_eff)
+                                tw_k = jnp.where(l_act_k, tw_lk, jnp.bfloat16(0.0))
+                            else:
+                                tw_k = tw_lk
+                            g_ids_k, l_ids_k, trecv_k, precomp_k, cm_plan_k, act_k, inv_k = (
+                                _build_mc_routing(g_ids_k, l_ids_k, _mc_c_tok)
+                            )
+                            return hs_k, tw_k, g_ids_k, l_ids_k, trecv_k, precomp_k, cm_plan_k, act_k, inv_k
+
+                        def _ov_1pass_shape():
+                            hs_0, tw_0, gids_0, _, trecv_0, precomp_0, cm_0, act_0, inv_0 = (
+                                _prep_overlap_half(*_w82_half_payload[0], 0)
+                            )
+                            return _call_moe_gmm(
+                                hs_0,
+                                tw_0,
+                                gids_0,
+                                trecv_0,
+                                precomp_0,
+                                cm_0,
+                                None,
+                                act_0,
+                                inv_0,
+                                strag_pruned_in=False,
+                            )
+
+                        _ov_shape_s = jax.eval_shape(_ov_1pass_shape)[0]
+                        _ov_out_dt = _ov_shape_s.dtype
+                        _ov_tail_sh = _ov_shape_s.shape[1:]
+
+                        hs_0, tw_m0, gids_0, lids_0, trecv_0, precomp_0, cm_0, act_0, inv_0 = (
+                            _prep_overlap_half(*_w82_half_payload[0], 0)
+                        )
+                        out_h0, inv_h0 = _exec_mc_chunk(
+                            hs_0, tw_m0, gids_0, lids_0, trecv_0, precomp_0, cm_0, None, act_0, inv_0,
+                            _mc_c_tok, _ov_out_dt, _ov_tail_sh,
+                        )
+                        out_h0, inv_h0, tw_m0, ag_h1_r, u8_g1_r = jax.lax.optimization_barrier(
+                            (out_h0, inv_h0, tw_m0, _w82_half_payload[1][0], _w82_half_payload[1][2])
+                        )
+                        hs_1, tw_m1, gids_1, lids_1, trecv_1, precomp_1, cm_1, act_1, inv_1 = (
+                            _prep_overlap_half(
+                                ag_h1_r, _w82_half_payload[1][1], u8_g1_r, _w82_half_payload[1][3], 1
+                            )
+                        )
+                        out_h1, inv_h1 = _exec_mc_chunk(
+                            hs_1, tw_m1, gids_1, lids_1, trecv_1, precomp_1, cm_1, None, act_1, inv_1,
+                            _mc_c_tok, _ov_out_dt, _ov_tail_sh,
+                        )
+                        local_topk_weights = jnp.concatenate([tw_m0, tw_m1], axis=0)
+                        raw_local_topk_ids = jnp.concatenate(
+                            [
+                                _w82_half_payload[0][1].astype(jnp.int32),
+                                _w82_half_payload[1][1].astype(jnp.int32),
+                            ],
+                            axis=0,
+                        )
+                        if next_in_gather_rows == 0:
+                            _w82_half_outs = (
+                                (out_h0, inv_h0, tw_m0),
+                                (out_h1, inv_h1, tw_m1),
+                            )
+                            out_buf_3d = None
+                            inv_perm_c = None
+                        else:
+                            out_buf_3d = jnp.concatenate([out_h0, out_h1], axis=0)
+                            inv_perm_c = jnp.concatenate(
+                                [inv_h0, inv_h1 + jnp.int32(_mc_c_tok * topk)], axis=0
+                            )
+                    else:
+                        _hs_mc_k = int(hidden_states.shape[-2])
+                        hs_mc_5d = hidden_states.reshape(
+                            ep_size, _mc_n_chunks, _mc_c_tok, _hs_mc_k, 128
+                        )
+                        gids_mc_4d = global_topk_ids.reshape(
+                            ep_size, _mc_n_chunks, _mc_c_tok, topk
+                        )
+                        lids_mc_3d = local_topk_ids.reshape(
+                            _mc_n_chunks, _mc_c_tok, topk
+                        )
+                        tw_mc_3d = local_topk_weights.reshape(
+                            _mc_n_chunks, _mc_c_tok, topk
+                        )
+                        hs_sc_mc_3d = (
+                            hidden_states_scale.reshape(ep_size, _mc_n_chunks, _mc_c_tok)
+                            if hidden_states_scale is not None
+                            else None
+                        )
+
+                        def _prepare_mc_chunk(k):
+                            hs_k = hs_mc_5d[:, k].reshape(
+                                ep_size * _mc_c_tok, _hs_mc_k, 128
+                            )
+                            gids_k = gids_mc_4d[:, k].reshape(ep_size * _mc_c_tok, topk)
+                            lids_k = lids_mc_3d[k]
+                            tw_k = tw_mc_3d[k]
+                            hs_sc_k = (
+                                hs_sc_mc_3d[:, k].reshape(ep_size * _mc_c_tok)
+                                if hs_sc_mc_3d is not None
+                                else None
+                            )
+                            gids_k, lids_k, trecv_k, precomp_k, cm_plan_k, act_k, inv_k = (
+                                _build_mc_routing(gids_k, lids_k, _mc_c_tok)
+                            )
+                            return hs_k, tw_k, gids_k, lids_k, trecv_k, precomp_k, cm_plan_k, hs_sc_k, act_k, inv_k
+
+                        def _mc_1pass_shape():
+                            (
+                                hs_0,
+                                tw_0,
+                                gids_0,
+                                _lids_0,
+                                trecv_0,
+                                precomp_0,
+                                cm_plan_0,
+                                hs_sc_0,
+                                act_0,
+                                inv_0,
+                            ) = _prepare_mc_chunk(jnp.int32(0))
+                            return _call_moe_gmm(
+                                hs_0,
+                                tw_0,
+                                gids_0,
+                                trecv_0,
+                                precomp_0,
+                                cm_plan_0,
+                                hs_sc_0,
+                                act_0,
+                                inv_0,
+                                strag_pruned_in=False,
+                            )
+
+                        _mc_shape_struct = jax.eval_shape(_mc_1pass_shape)[0]
+                        _out_dtype_mc = _mc_shape_struct.dtype
+                        _mc_tail_shape = _mc_shape_struct.shape[1:]
+                        out_mc_init = jnp.zeros(
+                            (_mc_n_chunks, _mc_c_tok * topk, *_mc_tail_shape),
+                            dtype=_out_dtype_mc,
+                        )
+                        inv_mc_init = jnp.zeros(
+                            (_mc_n_chunks, _mc_c_tok, topk), dtype=jnp.int32
+                        )
+
+                        def _mc_body(k, carry):
+                            out_acc, inv_acc = carry
+                            (
+                                hs_k,
+                                tw_k,
+                                gids_k,
+                                lids_k,
+                                trecv_k,
+                                precomp_k,
+                                cm_plan_k,
+                                hs_sc_k,
+                                act_k,
+                                inv_k,
+                            ) = _prepare_mc_chunk(k)
+                            raw_k, inv_k_out = _exec_mc_chunk(
+                                hs_k,
+                                tw_k,
+                                gids_k,
+                                lids_k,
+                                trecv_k,
+                                precomp_k,
+                                cm_plan_k,
+                                hs_sc_k,
+                                act_k,
+                                inv_k,
+                                _mc_c_tok,
+                                _out_dtype_mc,
+                                _mc_tail_shape,
+                            )
+                            out_acc = out_acc.at[k].set(raw_k)
+                            inv_acc = inv_acc.at[k].set(
+                                inv_k_out + k * jnp.int32(_mc_c_tok * topk)
+                            )
+                            return out_acc, inv_acc
+
+                        out_mc_f, inv_mc_f = jax.lax.fori_loop(
+                            0, _mc_n_chunks, _mc_body, (out_mc_init, inv_mc_init)
+                        )
+                        out_buf_3d = out_mc_f.reshape(
+                            t_local * topk, *_mc_tail_shape
+                        )
+                        inv_perm_c = inv_mc_f.reshape(t_local, topk)
                 else:
 
                     def _run_1pass_moe():
@@ -5217,6 +5443,37 @@ def fused_moe_full_bridge_and_ffn(
                     gather_static_fp8=next_in_gather_static_fp8,
                     prefer_unsplit_xor1=prefer_unsplit_xor1,
                 )
+            elif _w82_half_outs is not None:
+                (out_h0_d, inv_h0_d, tw_m0_d), (out_h1_d, inv_h1_d, tw_m1_d) = (
+                    _w82_half_outs
+                )
+                ns_0, ni_0 = d_fn(
+                    out_h0_d,
+                    inv_h0_d,
+                    tw_m0_d,
+                    stream_shard_mid[:_mc_c_tok],
+                    wu_fp8,
+                    wu_sc,
+                    post_ffn_w,
+                    a_ffn,
+                    b_ffn,
+                    next_in_w,
+                )
+                ns_0, ni_0 = jax.lax.optimization_barrier((ns_0, ni_0))
+                ns_1, ni_1 = d_fn(
+                    out_h1_d,
+                    inv_h1_d,
+                    tw_m1_d,
+                    stream_shard_mid[_mc_c_tok:],
+                    wu_fp8,
+                    wu_sc,
+                    post_ffn_w,
+                    a_ffn,
+                    b_ffn,
+                    next_in_w,
+                )
+                new_stream = jnp.concatenate([ns_0, ns_1], axis=0)
+                next_attn_in = jnp.concatenate([ni_0, ni_1], axis=0)
             elif d_two_half:
                 half_tok = t_local // 2
                 ns_0, ni_0 = d_fn(

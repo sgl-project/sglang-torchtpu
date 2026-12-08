@@ -12464,9 +12464,16 @@ def test_w80_unpruned_c128k_2x64k_micro_chunk_parity_and_aot() -> None:
             sd((8192,), jnp.bfloat16, sharding=sh_r16),
             sd((1,), jnp.int32, sharding=sh_r16),
         ]
-        for static_lhs, use_vt in (("8.0", True), ("0.0", False)):
+        for static_lhs, pql_mode, use_vt in (("8.0", "6", True), ("0.0", "5", False)):
             with (
-                patch.dict(os.environ, {**env_c128k, "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS": static_lhs}),
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        **env_c128k,
+                        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS": static_lhs,
+                        "SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8": pql_mode,
+                    },
+                ),
                 patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
                 tpu_info_for_cpu_export(),
                 jax.default_device(jax.devices("cpu")[0]),
@@ -12499,8 +12506,12 @@ def test_w80_unpruned_c128k_2x64k_micro_chunk_parity_and_aot() -> None:
                     check_vma=False,
                 )(*xs)
                 jxp_txt = str(jax.make_jaxpr(fn_use)(*specs_use))
-                assert "[2,32768,32,128]" in jxp_txt, f"Expected 2x64K micro-chunk buffer (static={static_lhs}, vt={use_vt})"
-                assert "[2,4096,8]" in jxp_txt, f"Expected 2x64K inv_perm buffer (static={static_lhs}, vt={use_vt})"
+                if static_lhs == "8.0":
+                    assert "[16,262144,128]" not in jxp_txt, "Unrolled 2x64K static FP8 must skip 262K DUS stitch"
+                    assert "[2,32768,32,128]" not in jxp_txt, "Unrolled 2x64K static FP8 must skip 537MB out_mc_init"
+                else:
+                    assert "[2,32768,32,128]" in jxp_txt, f"Expected 2x64K micro-chunk buffer (static={static_lhs}, vt={use_vt})"
+                    assert "[2,4096,8]" in jxp_txt, f"Expected 2x64K inv_perm buffer (static={static_lhs}, vt={use_vt})"
                 assert "[16,2048,32,128]" in jxp_txt, f"Expected per-64K chunk overflow fallback (static={static_lhs}, vt={use_vt})"
                 assert jxp_txt.count("psum[") == 0, f"Unexpected psum in unpruned c128k: {jxp_txt.count('psum[')}"
                 comp = jax.jit(fn_use).lower(*specs_use).compile()
@@ -12715,6 +12726,140 @@ def test_w81_eo4_static_fp8_pow2_b2_and_step_c_kn_fallback() -> None:
                 )
             )
             assert "f8e4m3fn[4096,256]" not in jxp_nocache, "Must not fall back to eo=1 when static_fp8_lhs=True"
+    finally:
+        jax.clear_caches()
+        gc.collect()
+
+
+def test_w82_c128k_2x64k_ag_overlap_and_half_d_contract() -> None:
+    """Verify pre-gmm-w82:
+    1. c128k (t_local=8192, EP=16, static FP8 LHS, B2_PIPE_CHUNKS=auto) activates unrolled
+       2x64K (unchunked AG_H0/AG_H1, AG_H1 || gmm_v2(H0), per-half pallas_D) with 0 262K DUS,
+       0 537MB out_mc_init, and clean TPU7x 2x2x2 AOT compile.
+    2. c64k (t_local=4096, EP=16) stays on 1x64K untouched (no 2x32K split).
+    """
+    import gc
+    from unittest import mock
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import pipeline
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+    env_w82 = {
+        "SGLANG_TPU_MUSE_KERNEL_ENABLED": "1",
+        "SGLANG_TPU_MUSE_KERNEL_FUSED_GLUE": "1",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_EPLB_MODE": "q_block",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_EPLB_REPLICAS": "8",
+        "SGLANG_TPU_MUSE_KERNEL_SKIP_PAD_MOE_TOKENS": "1",
+        "SGLANG_TPU_MUSE_KERNEL_FUSED_B1_B2": "4",
+        "SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS": "auto",
+        "SGLANG_TPU_MUSE_KERNEL_D_LAYOUT": "4slab",
+        "SGLANG_TPU_MUSE_KERNEL_D_OPT": "3",
+        "SGLANG_TPU_MUSE_KERNEL_D_T128_FAST": "1",
+        "SGLANG_TPU_MUSE_KERNEL_D_TOK_TILE": "128",
+        "SGLANG_TPU_MUSE_KERNEL_D_FP8_UNPOOL": "4096",
+        "SGLANG_TPU_MUSE_KERNEL_D_MXU_COMBINE": "1",
+        "SGLANG_TPU_MUSE_KERNEL_D_SALU_OVERLAP": "1",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_PACK_U16_LHS": "-1",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8": "6",
+        "SGLANG_TPU_MUSE_KERNEL_FP4_LHS_QBS": "4096",
+        "SGLANG_TPU_MUSE_KERNEL_FP8_LHS_QBS": "4096",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS": "8.0",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS": "6.0",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_TOPK_PRUNE": "",
+        "SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL": "1",
+        "SGLANG_TPU_MUSE_KERNEL_PALLAS_SORTFREE_ROUTING": "1",
+        "SGLANG_TPU_MUSE_KERNEL_COMPACT_LOCAL_SORT": "1",
+    }
+    try:
+        topo16 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+        mesh16 = Mesh(np.array(topo16.devices), ("model",))
+        sh_r = NamedSharding(mesh16, P())
+        sh_m = NamedSharding(mesh16, P("model"))
+        sh_m0 = NamedSharding(mesh16, P("model", None))
+        sd = jax.ShapeDtypeStruct
+        ep, e_loc = 16, 24
+        in_sp = (
+            P("model", None), P("model", None), *((P(),) * 8),
+            *((P("model"),) * 4), P(), P("model"), *((P(),) * 7),
+        )
+
+        def _specs_for(t_loc: int):
+            return [
+                sd((ep * t_loc, 8192), jnp.bfloat16, sharding=sh_m0),
+                sd((ep * t_loc, 8192), jnp.float32, sharding=sh_m0),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.bfloat16, sharding=sh_r),
+                sd((8192, 256), jnp.bfloat16, sharding=sh_r),
+                sd((256,), jnp.float32, sharding=sh_r),
+                sd((8192, 4096), jnp.float8_e4m3fn, sharding=sh_r),
+                sd((4096,), jnp.float32, sharding=sh_r),
+                sd((4096,), jnp.bfloat16, sharding=sh_r),
+                sd((ep * e_loc, 4096, 8192), jnp.float4_e2m1fn, sharding=sh_m),
+                sd((ep * e_loc, 4096, 4096), jnp.float4_e2m1fn, sharding=sh_m),
+                sd((ep * e_loc, 8, 8192), jnp.bfloat16, sharding=sh_m),
+                sd((ep * e_loc, 8, 4096), jnp.bfloat16, sharding=sh_m),
+                sd((4096,), jnp.bfloat16, sharding=sh_r),
+                sd((ep,), jnp.int32, sharding=sh_m),
+                sd((4096, 8192), jnp.float8_e4m3fn, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.bfloat16, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.float32, sharding=sh_r),
+                sd((8192,), jnp.bfloat16, sharding=sh_r),
+                sd((1,), jnp.int32, sharding=sh_r),
+            ]
+
+        def _trace_fn(*xs):
+            return jax.shard_map(
+                lambda *a: pipeline.fused_moe_full_bridge_and_ffn(
+                    *a[:22],
+                    mesh=mesh16,
+                    router_mode="bf16_hilo_pre",
+                    b2_layout="nstream",
+                    b2_two_half=True,
+                    b2_deq0_first=True,
+                    hoist_routing=True,
+                    d_layout="4slab",
+                    d_tok_tile=128,
+                    d_fp8_unpool=True,
+                    in_shard_map=True,
+                    b2_deq0_new_buffer=True,
+                    valid_tokens=a[22],
+                    topk_prune_cfg=None,
+                    eplb_mode="q_block",
+                    causal_chunk_stream=False,
+                    causal_chunk_spec="1",
+                ),
+                mesh=mesh16,
+                in_specs=in_sp,
+                out_specs=(P("model", None),) * 4,
+                check_vma=False,
+            )(*xs)
+
+        with (
+            mock.patch.dict(os.environ, env_w82),
+            mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            tpu_info_for_cpu_export(),
+            jax.default_device(jax.devices("cpu")[0]),
+        ):
+            sp128 = _specs_for(8192)
+            jxp128 = str(jax.make_jaxpr(_trace_fn)(*sp128))
+            assert "[16,262144,128]" not in jxp128
+            assert "[2,32768,32,128]" not in jxp128
+            assert jxp128.count("f8_e4m3fn[65536,32,128] = all_gather[") == 2
+            assert jxp128.count("name=pallas_d_combine_4slab") == 2
+            comp128 = jax.jit(_trace_fn).lower(*sp128).compile()
+            assert comp128.memory_analysis().generated_code_size_in_bytes > 0
+            del comp128
+
+            sp64 = _specs_for(4096)
+            jxp64 = str(jax.make_jaxpr(_trace_fn)(*sp64))
+            assert jxp64.count("name=pallas_d_combine_4slab") == 1
     finally:
         jax.clear_caches()
         gc.collect()
