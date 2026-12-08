@@ -329,7 +329,9 @@ class TestExperimentalSpecHooks(CustomTestCase):
             SimpleNamespace(device="cpu"),
             None,
             None,
-            SimpleNamespace(is_encoder_decoder=False, vocab_size=32),
+            SimpleNamespace(
+                is_encoder_decoder=False, vocab_size=32, token_id_vocab_size=32
+            ),
             enable_overlap=overlap,
             spec_algorithm=spec_algorithm,
         )

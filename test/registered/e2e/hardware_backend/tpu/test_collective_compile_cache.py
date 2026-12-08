@@ -74,9 +74,10 @@ class TestCollectiveCompileCache(unittest.TestCase):
     def test_cache_survives_rank_permutation(self):
         if importlib.util.find_spec("torch_tpu") is None:
             self.skipTest("requires TorchTPU and a dedicated TPU host")
-        from torch_tpu._internal.utils import hardware
+        import torch
+        import torch_tpu  # noqa: F401
 
-        if hardware.get_tpu_device_count() < 2:
+        if torch.accelerator.device_count() < 2:
             self.skipTest("requires at least two TPU devices")
 
         source = Path(__file__).resolve().parents[5] / "sglang_tpu/compile_cache.py"

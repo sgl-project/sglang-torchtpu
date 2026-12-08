@@ -1479,6 +1479,10 @@ class TpuSRTPlatform(SRTPlatform):
             )
 
             return TpuModelOptMixedPrecisionConfig
+        if quantization == "inkling2":
+            from sglang_tpu.models.inkling2_small.quant import TpuInkling2QuantConfig
+
+            return TpuInkling2QuantConfig
         return None
 
     def get_mha_kv_pool_cls(self) -> type:
@@ -2097,9 +2101,9 @@ class TpuSRTPlatform(SRTPlatform):
 
     def get_device_name(self, device_id: int = 0) -> str:
         try:
-            from torch_tpu._internal.utils import hardware
+            import torch_tpu  # noqa: F401
 
-            return hardware.get_tpu_device_name()
+            return torch.tpu.get_device_properties().name
         except Exception:
             return "tpu"
 
