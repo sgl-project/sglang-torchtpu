@@ -774,9 +774,8 @@ def _validate_mla_kv_shards(cfg, hf_config) -> None:
             tpu_envs.SGLANG_TPU_GLM_FLASH_MEGAKERNEL.get()
             and (shards != tp or (cfg.page_size or 0) // shards % 16 != 0)
         ),
-        # A rank's share is a compile-time constant of its program; one shared
-        # program would make every rank attend rank 0's share.
-        "--use-spmd-compile": cfg.use_spmd_compile,
+        # --use-spmd-compile is fine: the share reaches every kv-shard op as the
+        # lifted rank input (TpuPallasSparseMlaAttnBackend._mla_role_input).
         # Storage takes an MLA pool as rank-identical and writes rank 0's share only.
         "--hicache-storage-backend": cfg.hicache_storage_backend is not None,
     }

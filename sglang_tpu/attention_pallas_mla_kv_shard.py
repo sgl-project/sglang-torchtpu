@@ -63,7 +63,7 @@ def build_kv_shard_attention_op(
         sm_scale: float,
         k_scale: float,
         shards: int,
-        role: int,
+        role: jax.Array,
         kpool: int,
     ):
         return sparse_mla_attention_kv_shard(
@@ -81,7 +81,7 @@ def build_kv_shard_attention_op(
             sm_scale=sm_scale,
             k_scale=k_scale,
             shards=shards,
-            role=role,
+            role=role[0],
             kpool=kpool,
             zero_rope=zero_rope,
             gather_chunk_tokens=gather_chunk_tokens,
@@ -94,7 +94,7 @@ def build_kv_shard_attention_op(
         _wrapped,
         name=f"jax_{op_name}",
         static_argnums=argnums(
-            _wrapped, "sm_scale", "k_scale", "shards", "role", "kpool"
+            _wrapped, "sm_scale", "k_scale", "shards", "kpool"
         ),
         donate_argnums=(nope_argnum, rope_argnum),
         input_output_aliases={nope_argnum: 2, rope_argnum: 3},
@@ -119,7 +119,7 @@ def build_kv_shard_attention_op(
         sm_scale: float,
         k_scale: float,
         shards: int,
-        role: int,
+        role: torch.Tensor,
         kpool: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         with tpu_info_for_cpu_export():
@@ -156,7 +156,11 @@ def build_kv_shard_attention_op(
 
 
 def merge_kv_shards(
-    out: torch.Tensor, lse: torch.Tensor, group, bf16_sum: bool = False
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    group,
+    bf16_sum: bool = False,
+    role: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Merge the group's partials (each rank: ``out`` [T, Hg, D] for all group
     heads, ``lse`` f32[T, Hg], -inf where it held no candidate) into this rank's
@@ -170,7 +174,13 @@ def merge_kv_shards(
     m = lse_all.amax(dim=0)
     m = torch.where(torch.isfinite(m), m, torch.zeros_like(m))
     weights = torch.exp(lse_all - m)  # 0 for a rank with no candidate
-    mine = weights[group.rank_in_group] / weights.sum(dim=0).clamp_min(1e-30)
+    # ``role``: this rank's index in the group as data (SPMD-safe), else a constant.
+    own = (
+        weights[group.rank_in_group]
+        if role is None
+        else weights.index_select(0, role.reshape(1).long())[0]
+    )
+    mine = own / weights.sum(dim=0).clamp_min(1e-30)
     held = torch.isfinite(lse).unsqueeze(-1)
     partial = torch.where(held, out.float(), torch.zeros((), device=out.device))
     partial = partial * mine.unsqueeze(-1)

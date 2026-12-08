@@ -499,9 +499,10 @@ class TestSplitValidator(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "SGLANG_TPU_GLM_FLASH_MEGAKERNEL"):
             self._validate(self._cfg(page_size=64), megakernel=True)  # 8-token shares
 
-    def test_refuses_a_shared_spmd_program(self):
-        with self.assertRaisesRegex(ValueError, "--use-spmd-compile"):
-            self._validate(self._cfg(use_spmd_compile=True))
+    def test_admits_a_shared_spmd_program(self):
+        # The share index reaches every kv-shard op as a traced rank input,
+        # so one SPMD executable serves every rank.
+        self._validate(self._cfg(use_spmd_compile=True))
 
     def test_refuses_storage_that_writes_rank_0s_share_only(self):
         with self.assertRaisesRegex(ValueError, "--hicache-storage-backend"):
