@@ -31,3 +31,6 @@ CONFIG["runtime_env"].update(
 )
 # Draft step-start rows built inside the draft program (bitwise).
 CONFIG["runtime_env"]["SGLANG_TPU_DSV41_STEP_START_IN_DRAFT"] = "1"
+# Prompt segment token cache: each text segment between the chat template's special tokens takes its token ids from
+# an LRU keyed by the exact segment text, so a multi-turn request tokenizes only its new text (bitwise).
+CONFIG["runtime_env"]["SGLANG_TPU_DSV41_SEGMENT_TOKEN_CACHE"] = "1"
