@@ -701,6 +701,24 @@ class TpuEnvs:
     # offload does not support are refused at startup
     # (disaggregation/decode_dram_offload/startup_validation.py).
     SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM = EnvBool(False)
+    # Extend each prefill's HiCache L2 (host) tier into decode host RAM, one
+    # switch on both roles: the prefill spills its coldest host pages into a
+    # slab on the decodes and refills from it on a miss
+    # (disaggregation/l2_extension/). Settings it does not support are
+    # refused at startup (l2_extension/startup_validation.py).
+    SGLANG_ENABLE_PREFILL_L2_EXTENSION = EnvBool(False)
+    # Decode: host RAM of the slab, in decimal GB per rank; split between the
+    # full-attention and sliding-window pages as their device pools are.
+    SGLANG_L2_EXT_DECODE_SIZE_GB = EnvFloat(0.0)
+    # Decode: equal shares the slab is split into, one per prefill that may
+    # use it; set it to the number of prefill instances.
+    SGLANG_L2_EXT_DECODE_SHARES = EnvInt(1)
+    # Decode: cap on spill reads into the slab, in MB/s per host. A higher
+    # cap spills more of the host evictions at some cost to P/D latency.
+    SGLANG_L2_EXT_SPILL_RX_LIMIT_MBPS = EnvFloat(500.0)
+    # Both roles: spills start only while this rank has at most this many P/D
+    # KV transfers in flight.
+    SGLANG_L2_EXT_SPILL_PD_QUEUE_MAX = EnvInt(1)
     # Muse expert layout for the megakernel: tp | ep | auto
     # (auto: ep when the server's EP size > 1). muse_megakernel/common/moe_mode.py.
     SGLANG_TPU_MUSE_MOE_MODE = EnvStr("auto")

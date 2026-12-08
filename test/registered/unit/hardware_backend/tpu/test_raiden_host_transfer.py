@@ -136,13 +136,15 @@ class TestHostControlPortRace(RaidenHostTransferFixture, CustomTestCase):
         ):
             ports = list(raiden_transfer.host_control_port_candidates())
         base = 31000 + raiden_transfer.HOST_POOL_CONTROL_PORT_OFFSET
-        self.assertEqual(ports, [base + 3 * 2, 50001, 50002])
+        per_rank = raiden_transfer.HOST_POOLS_PER_RANK
+        self.assertEqual(ports, [base + 3 * per_rank, 50001, 50002])
         self.assertGreater(ports[0], 31000 + 8 * 6)
-        self.assertLess(base + 7 * 2 + 1, 32768)
+        self.assertLess(base + 8 * per_rank - 1, 32768)
 
     def test_each_host_pool_of_a_rank_gets_its_own_port(self) -> None:
         """The native server binds a port another manager of the process already
-        serves; a hybrid model's full and window pools must not share one."""
+        serves; a hybrid model's full and window pools, of HiCache and of the
+        L2 extension slab, must not share one."""
         with (
             patch("sglang_tpu.raiden_transfer.get_free_port", return_value=50001),
             patch(
@@ -152,10 +154,10 @@ class TestHostControlPortRace(RaidenHostTransferFixture, CustomTestCase):
             patch.object(raiden_transfer, "_host_pools_built", 0),
         ):
             firsts = [
-                next(raiden_transfer.host_control_port_candidates()) for _ in range(3)
+                next(raiden_transfer.host_control_port_candidates()) for _ in range(5)
             ]
-        base = 31000 + raiden_transfer.HOST_POOL_CONTROL_PORT_OFFSET
-        self.assertEqual(firsts, [base + 2, base + 3, 50001])
+        base = 31000 + raiden_transfer.HOST_POOL_CONTROL_PORT_OFFSET + 4
+        self.assertEqual(firsts, [base, base + 1, base + 2, base + 3, 50001])
 
 
 # ---- Lower-priority cases: less common paths, wire round trips, wording ----

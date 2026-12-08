@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 import os
 import time
-from typing import TYPE_CHECKING, Any, List, Literal
+from typing import TYPE_CHECKING, Any, List, Literal, Optional
 
 from sglang.srt.distributed.parallel_state import get_tensor_model_parallel_rank
 from sglang.srt.utils.network import get_free_port
@@ -106,8 +106,9 @@ class RaidenFutureEvent:
 # Above every rank's Raiden KV port block on the node (PORTS_PER_RANK ports
 # per worker, well under 64 workers).
 HOST_POOL_CONTROL_PORT_OFFSET = PORTS_PER_RANK * 64
-# A rank's full KV pool, and the sliding-window pool of a hybrid model.
-HOST_POOLS_PER_RANK = 2
+# A rank's full KV pool and the sliding-window pool of a hybrid model, for
+# HiCache and for the decode slab of the L2 extension.
+HOST_POOLS_PER_RANK = 4
 _host_pools_built = 0
 
 
@@ -151,6 +152,8 @@ class RaidenKVTransfer:
         device_pool: TpuFusedMHATokenToKVPool,
         num_host_pages: int,
         draft_pools: tuple = (),
+        *,
+        serve_host_reads: Optional[bool] = None,
     ) -> None:
         from tpu_sync.api.torch.kv_cache_manager import KVCacheManager
 
@@ -198,11 +201,16 @@ class RaidenKVTransfer:
                 unsafe_skip_buffer_lock=True,
             )
 
-        # The Python host-pool constructor treats zero as cache-only. Victim
-        # transfers need a positive control port on the existing HiCache pool;
-        # allocating another manager would serve different host memory.
+        # The Python host-pool constructor treats zero as cache-only. Host
+        # reads by a peer (the decode DRAM offload, the L2 extension) need a
+        # positive control port on the pool whose memory they read.
+        if serve_host_reads is None:
+            serve_host_reads = (
+                envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM.get()
+                or envs.SGLANG_ENABLE_PREFILL_L2_EXTENSION.get()
+            )
         self._host_control_port = 0
-        if not envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM.get():
+        if not serve_host_reads:
             self._mgr = build(0)
         else:
             tried: List[int] = []
