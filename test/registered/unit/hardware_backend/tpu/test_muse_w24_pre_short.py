@@ -4067,15 +4067,9 @@ class TestMuseW24PreShort(unittest.TestCase):
                                     .lower(lowering_platforms=("tpu",))
                                 )
                             hlo = low.as_text("stablehlo")
-                            if tp_ws > 8:
-                                self.assertIn("pallas_embed_rmsnorm_bf16_a2a_tm128_gather", hlo)
-                                self.assertNotIn("pallas_embed_rmsnorm_bf16_a2a_tm128\"", hlo)
-                                n_chunks = t_tot // entry_exit._resolve_fused_gather_chunk_t(t_tot, tp_ws)
-                                max_imem = 2_500_000 * n_chunks
-                            else:
-                                self.assertIn("pallas_embed_rmsnorm_bf16_a2a_tm128", hlo)
-                                self.assertNotIn("pallas_embed_rmsnorm_bf16_a2a_tm128_gather", hlo)
-                                max_imem = 2_500_000
+                            self.assertIn("pallas_embed_rmsnorm_bf16_a2a_tm128", hlo)
+                            self.assertNotIn("pallas_embed_rmsnorm_bf16_a2a_tm128_gather", hlo)
+                            max_imem = 2_500_000
                             comp = low.compile()
                             imem = int(
                                 getattr(comp.memory_analysis(), "generated_code_size_in_bytes", -1)
