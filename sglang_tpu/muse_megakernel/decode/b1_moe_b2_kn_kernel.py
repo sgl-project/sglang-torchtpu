@@ -2664,11 +2664,16 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and plan_swa["one_blk"]
             and plan_swa["cfg"].loop_kind == "swabatch"
             and plan_swa["cfg"].swabatch_group_size >= 8
-            and plan_swa["cfg"].num_slots == 4
+            and plan_swa["cfg"].num_slots in (3, 4)
         ):
+            _w98_swa_base = ",".join(
+                t
+                for t in (p.strip() for p in eff_mode_swa.split(","))
+                if t and t.lower() not in ("batch2", "b2")
+            )
             plan_swa = _resolve_swa_plan(
                 bool(pg_swa_stride > 0 and not use_swa_compact),
-                mode_override=(f"{eff_mode_swa},nobatch8,s3" if eff_mode_swa else "nobatch8,s3"),
+                mode_override=(f"{_w98_swa_base},nobatch8,s3" if _w98_swa_base else "nobatch8,s3"),
             )
         if (
             16 <= pps_ful < 64
