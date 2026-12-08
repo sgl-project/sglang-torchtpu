@@ -1567,3 +1567,144 @@ def test_w47_host_padded_sampling_info_on_device_cache():
     out3 = info.on_device()
     assert torch.allclose(out3.temperatures[:2], torch.full((2, 1), 0.7))
     assert out3.temperatures is not out1.temperatures
+
+
+def test_w46_c384_cont_steps_small_turnover_defer_and_prelaunch_metadata_skip():
+    """Verify small steady-state turnover (<=1/16 free slots with waiting_queue==0)
+    does not break cont_steps bursts on transfer/prealloc queues, and TPU defer_prealloc
+    skips redundant pre-launch publish_pending_metadata() when transfer_deferred holds."""
+    from sglang.srt.disaggregation import decode as disagg_decode
+
+    def _make_req(finishing=False):
+        return SimpleNamespace(
+            beam_group=None,
+            grammar=None,
+            return_sampling_mask=False,
+            to_finish=None,
+            finished=lambda: False,
+            _tpu_piggybacked_prefill=False,
+            inflight_steps=1 if finishing else 0,
+            next_output_finishes_by_length=(lambda f=finishing: f),
+        )
+
+    def _make_sched(reqs, *, max_reqs=384, waiting=0, prealloc=0, transfer=0, retracted=0):
+        sched = object.__new__(Scheduler)
+        sched._num_continuous_decode_steps = 4
+        sched.is_generation = True
+        sched.gracefully_exit = False
+        sched.pause_state = SimpleNamespace(paused=False)
+        sched.spec_algorithm = SimpleNamespace(is_none=lambda: True)
+        sched.require_mlp_sync = False
+        sched.dllm_config = None
+        sched.enable_hisparse = False
+        sched.uocr_runtime = None
+        sched.decode_offload_manager = None
+        sched.chunked_reqs = []
+        sched.max_running_requests = max_reqs
+        sched.enable_skip_finishing_decode = True
+        sched.waiting_queue = [object()] * waiting
+        sched.disagg_decode_prealloc_queue = SimpleNamespace(
+            queue=[object()] * prealloc,
+            retracted_queue=[object()] * retracted,
+        )
+        sched.disagg_decode_transfer_queue = SimpleNamespace(queue=[object()] * transfer)
+        rb = SimpleNamespace(
+            reqs=list(reqs),
+            batch_is_full=False,
+            forward_mode=ForwardMode.DECODE,
+            is_prefill_only=False,
+            has_grammar=False,
+            is_empty=lambda: len(rb.reqs) == 0,
+            sampling_info=None,
+            check_decode_mem=lambda: True,
+            prepare_for_decode=lambda: None,
+        )
+        rb.filter_batch = lambda reqs_to_exclude=(): setattr(
+            rb, "reqs", [r for r in rb.reqs if id(r) not in set(map(id, reqs_to_exclude))]
+        )
+        sched.running_batch = rb
+        sched.new_token_ratio_tracker = SimpleNamespace(decay_step=lambda: None)
+        sched.ngram_embedding_manager = SimpleNamespace(
+            prepare_for_forward=lambda b, chunked_req=None: b
+        )
+        return sched, rb
+
+    with patch("sglang.srt.managers.scheduler.get_parallel", return_value=SimpleNamespace(pp_size=1)), \
+         patch("sglang.srt.managers.scheduler.get_exec", return_value=SimpleNamespace(mamba=SimpleNamespace(enable_mamba_extra_buffer=False))):
+        # Small turnover at c384 (383/384, waiting=0, transfer=12): stays in burst!
+        s1, rb1 = _make_sched([_make_req() for _ in range(383)], max_reqs=384, waiting=0, transfer=12)
+        assert s1._can_continue_decode_burst(rb1, 1, is_disagg_decode=True) is True
+        # Ready waiting_queue > 0 ALWAYS breaks burst immediately!
+        s1.waiting_queue = [object()]
+        assert s1._can_continue_decode_burst(rb1, 1, is_disagg_decode=True) is False
+        # Retracted queue ALWAYS breaks burst immediately!
+        s1.waiting_queue = []
+        s1.disagg_decode_prealloc_queue.retracted_queue = [object()]
+        assert s1._can_continue_decode_burst(rb1, 1, is_disagg_decode=True) is False
+        # Larger underfill (> 1/16 free slots = >24 of 384 -> <=359) breaks to refill!
+        s2, rb2 = _make_sched([_make_req() for _ in range(359)], max_reqs=384, waiting=0, transfer=1)
+        assert s2._can_continue_decode_burst(rb2, 1, is_disagg_decode=True) is False
+        # Finishing req in-flight with waiting=0 at 384->383 stays in burst!
+        s3, rb3 = _make_sched(
+            [_make_req() for _ in range(383)] + [_make_req(finishing=True)],
+            max_reqs=384,
+            waiting=0,
+            transfer=8,
+        )
+        assert s3._next_continuous_decode_batch(rb3, is_disagg_decode=True) is rb3
+        assert len(rb3.reqs) == 383
+
+    # Verify process_decode_queue skips redundant pre-launch publish_pending_metadata
+    # when TPU defer_prealloc=True and _should_defer_decode_transfer() is True.
+    def _run_pdq(*, is_tpu_val: bool, defer_prealloc: bool, alive: int):
+        pub_meta_calls = [0]
+        active_reqs = [SimpleNamespace(finished=lambda: False) for _ in range(alive)]
+        sched = SimpleNamespace(
+            scheduler_stage_metrics=None,
+            enable_decode_hicache=False,
+            tree_cache=SimpleNamespace(linker=None),
+            disagg_decode_prealloc_queue=SimpleNamespace(
+                publish_pending_destinations=lambda: None,
+                move_resumed=lambda _wq: None,
+                retracted_queue=[],
+                queue=[],
+            ),
+            disagg_decode_transfer_queue=SimpleNamespace(
+                resolve_deferred_releases=lambda: None,
+                publish_pending_metadata=lambda: pub_meta_calls.__setitem__(0, pub_meta_calls[0] + 1),
+                queue=[object()],
+            ),
+            waiting_queue=[],
+            req_to_token_pool=SimpleNamespace(size=384, available_size=lambda: 10),
+            max_running_requests=384,
+            enable_hisparse=False,
+            enable_priority_scheduling=False,
+            last_batch=None,
+            should_process_last_batch_early=lambda _b: False,
+            grammar_manager=SimpleNamespace(has_waiting_grammars=lambda: False),
+            running_batch=SimpleNamespace(
+                reqs=active_reqs,
+                beam_tail=None,
+                is_empty=lambda: len(active_reqs) == 0,
+            ),
+            _move_transferred_requests=lambda: None,
+            _preallocate_new_requests=lambda: None,
+        )
+        for r in active_reqs:
+            r.sampling_params = SimpleNamespace(n=1)
+        disagg_ok = SimpleNamespace(
+            disaggregation_decode_enable_offload_kvcache=False,
+            disaggregation_decode_polling_interval=4,
+            disaggregation_decode_host_receive_threshold=1,
+        )
+        with patch.object(disagg_decode, "get_disagg", return_value=disagg_ok), \
+             patch.object(disagg_decode, "_is_tpu", is_tpu_val):
+            disagg_decode.SchedulerDisaggregationDecodeMixin.process_decode_queue(
+                sched, defer_prealloc=defer_prealloc
+            )
+        return pub_meta_calls[0], getattr(sched, "_transfer_deferred", False)
+
+    assert _run_pdq(is_tpu_val=True, defer_prealloc=True, alive=383) == (0, True)
+    assert _run_pdq(is_tpu_val=True, defer_prealloc=True, alive=0) == (1, False)
+    assert _run_pdq(is_tpu_val=False, defer_prealloc=True, alive=383) == (1, False)
+    assert _run_pdq(is_tpu_val=True, defer_prealloc=False, alive=383) == (1, False)

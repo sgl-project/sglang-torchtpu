@@ -2999,17 +2999,28 @@ class Scheduler(
     ) -> bool:
         """Whether queued requests need outer-loop admission (retraction, free slot, or KV room)."""
         max_reqs = getattr(self, "max_running_requests", None)
-        has_free_slot = (
-            max_reqs is None or max_reqs <= 0 or len(running_batch.reqs) < max_reqs
-        )
+        running_cnt = len(running_batch.reqs)
+        has_free_slot = max_reqs is None or max_reqs <= 0 or running_cnt < max_reqs
         if is_disagg_decode:
             if len(getattr(self.disagg_decode_prealloc_queue, "retracted_queue", ())) > 0:
                 return True
-            return has_free_slot and (
-                len(self.waiting_queue) > 0
-                or len(self.disagg_decode_prealloc_queue.queue) > 0
+            if not has_free_slot:
+                return False
+            if len(self.waiting_queue) > 0:
+                return True
+            # When waiting_queue is empty and the batch is still near capacity
+            # (<= 1/16 free slots, e.g. c384 single-slot turnover every ~2.7 steps),
+            # let the current burst finish before polling prealloc/transfer queues so
+            # cont_steps>1 does not collapse to 1 on steady-state turnover.
+            pending_inflight = (
+                len(self.disagg_decode_prealloc_queue.queue) > 0
                 or len(self.disagg_decode_transfer_queue.queue) > 0
             )
+            if not pending_inflight:
+                return False
+            if max_reqs is not None and max_reqs > 0:
+                return (max_reqs - running_cnt) > max(1, max_reqs // 16)
+            return True
         return len(self.waiting_queue) > 0 and (
             not running_batch.batch_is_full and has_free_slot
         )
