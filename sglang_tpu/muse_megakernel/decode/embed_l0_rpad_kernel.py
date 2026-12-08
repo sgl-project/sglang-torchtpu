@@ -48,11 +48,11 @@ def _align_to(x: int, a: int) -> int:
     return ((x + a - 1) // a) * a
 
 
-def _lookup_local_vocab_rows_fast_16row(
+def _lookup_local_vocab_rows_fast_8row(
     input_ids_smem,
     embed_hbm,
     partial_emb_buf,
-    slot_2d_buf,
+    slot_3d_buf,
     row_sems,
     hit_smem,
     *,
@@ -60,10 +60,10 @@ def _lookup_local_vocab_rows_fast_16row(
     actual_rows: int,
     interpret_mode: bool = False,
 ) -> None:
-    """Fast compacted 16-row HBM-DMA vocab gather with a continuous 8-slot circular ring.
+    """Fast compacted 8-row HBM-DMA vocab gather with a continuous 8-slot circular ring.
 
     Compacts local vocab hits ``(row_idx, local_id)`` into SMEM and keeps all 8 DMA
-    slots (``slot_2d_buf`` ``128 x H``) continuously saturated across the full batch
+    slots (``slot_3d_buf`` ``8 x 8 x H``) continuously saturated across the full batch
     instead of draining every 16-row group, with ``tail_len in {0, 2, 4, 6}`` support.
     """
     from jax import lax
@@ -76,8 +76,9 @@ def _lookup_local_vocab_rows_fast_16row(
     v_end = v_start + jnp.int32(v_shard)
     tail_r0 = v_shard & ~7
     tail_len = v_shard - tail_r0
-    max_r0 = tail_r0 - 16
+    max_r0 = tail_r0 - 8
     col_w = 2048 if (hidden % 2048 == 0 and not interpret_mode) else (1024 if (hidden % 1024 == 0) else (512 if (hidden % 512 == 0) else _COL_STRIP))
+    row_iota_8 = lax.broadcasted_iota(jnp.int32, (8, col_w), 0)
     row_iota_16 = lax.broadcasted_iota(jnp.int32, (16, col_w), 0)
 
     zero_r = 64 if (pad_rows % 64 == 0 and not interpret_mode) else (32 if (pad_rows % 32 == 0 and not interpret_mode) else 16)
@@ -103,12 +104,12 @@ def _lookup_local_vocab_rows_fast_16row(
         lid = hit_smem[h_idx * 2 + 1]
         if tail_len == 0:
             br = pl.multiple_of(
-                jnp.minimum((lid >> jnp.int32(4)) << jnp.int32(4), jnp.int32(max_r0)),
+                jnp.minimum((lid >> jnp.int32(3)) << jnp.int32(3), jnp.int32(max_r0)),
                 8,
             )
             pltpu.make_async_copy(
-                embed_hbm.at[pl.ds(br, 16), :],
-                slot_2d_buf.at[pl.ds(kk * 16, 16), :],
+                embed_hbm.at[pl.ds(br, 8), :],
+                slot_3d_buf.at[kk],
                 row_sems.at[kk],
             ).start()
         else:
@@ -117,23 +118,23 @@ def _lookup_local_vocab_rows_fast_16row(
             def _t():
                 if interpret_mode:
                     for c0 in range(0, hidden, col_w):
-                        slot_2d_buf[
-                            pl.ds(kk * 16, 16), pl.ds(c0, col_w)
-                        ] = jnp.zeros((16, col_w), dtype=jnp.bfloat16)
+                        slot_3d_buf[kk, :, pl.ds(c0, col_w)] = jnp.zeros(
+                            (8, col_w), dtype=jnp.bfloat16
+                        )
                 pltpu.make_async_copy(
                     embed_hbm.at[pl.ds(tail_r0, tail_len), :],
-                    slot_2d_buf.at[pl.ds(kk * 16, tail_len), :],
+                    slot_3d_buf.at[kk, pl.ds(0, tail_len), :],
                     row_sems.at[kk],
                 ).start()
 
             def _b():
                 br = pl.multiple_of(
-                    jnp.minimum((lid >> jnp.int32(4)) << jnp.int32(4), jnp.int32(max_r0)),
+                    jnp.minimum((lid >> jnp.int32(3)) << jnp.int32(3), jnp.int32(max_r0)),
                     8,
                 )
                 pltpu.make_async_copy(
-                    embed_hbm.at[pl.ds(br, 16), :],
-                    slot_2d_buf.at[pl.ds(kk * 16, 16), :],
+                    embed_hbm.at[pl.ds(br, 8), :],
+                    slot_3d_buf.at[kk],
                     row_sems.at[kk],
                 ).start()
 
@@ -144,25 +145,25 @@ def _lookup_local_vocab_rows_fast_16row(
         lid = hit_smem[h_idx * 2 + 1]
         if tail_len == 0:
             pltpu.make_async_copy(
-                slot_2d_buf.at[pl.ds(kk * 16, 16), :],
-                slot_2d_buf.at[pl.ds(kk * 16, 16), :],
+                slot_3d_buf.at[kk],
+                slot_3d_buf.at[kk],
                 row_sems.at[kk],
             ).wait()
             eff_r0 = jnp.minimum(
-                (lid >> jnp.int32(4)) << jnp.int32(4), jnp.int32(max_r0)
+                (lid >> jnp.int32(3)) << jnp.int32(3), jnp.int32(max_r0)
             )
         else:
             in_tail = lid >= jnp.int32(tail_r0)
             lax.cond(
                 in_tail,
                 lambda: pltpu.make_async_copy(
-                    slot_2d_buf.at[pl.ds(kk * 16, tail_len), :],
-                    slot_2d_buf.at[pl.ds(kk * 16, tail_len), :],
+                    slot_3d_buf.at[kk, pl.ds(0, tail_len), :],
+                    slot_3d_buf.at[kk, pl.ds(0, tail_len), :],
                     row_sems.at[kk],
                 ).wait(),
                 lambda: pltpu.make_async_copy(
-                    slot_2d_buf.at[pl.ds(kk * 16, 16), :],
-                    slot_2d_buf.at[pl.ds(kk * 16, 16), :],
+                    slot_3d_buf.at[kk],
+                    slot_3d_buf.at[kk],
                     row_sems.at[kk],
                 ).wait(),
             )
@@ -170,7 +171,7 @@ def _lookup_local_vocab_rows_fast_16row(
                 in_tail,
                 jnp.int32(tail_r0),
                 jnp.minimum(
-                    (lid >> jnp.int32(4)) << jnp.int32(4), jnp.int32(max_r0)
+                    (lid >> jnp.int32(3)) << jnp.int32(3), jnp.int32(max_r0)
                 ),
             )
         sub_r = lid - eff_r0
@@ -180,11 +181,11 @@ def _lookup_local_vocab_rows_fast_16row(
             else pl.multiple_of((dst_r >> jnp.int32(4)) << jnp.int32(4), 16)
         )
         dst_mask = row_iota_16 == (dst_r & jnp.int32(15))
-        src_mask = row_iota_16 == sub_r
+        src_mask = row_iota_8 == sub_r
         z_bf16 = jnp.bfloat16(0.0)
         for c0 in range(0, hidden, col_w):
             c_sl = pl.ds(c0, col_w)
-            blk = slot_2d_buf[pl.ds(kk * 16, 16), c_sl]
+            blk = slot_3d_buf[kk, :, c_sl]
             row_b = jnp.broadcast_to(
                 jnp.sum(jnp.where(src_mask, blk, z_bf16), axis=0, keepdims=True),
                 (16, col_w),
@@ -595,18 +596,18 @@ def _embed_l0_rpad_chip_sharded_kernel(
     def _scope1_embed(*s1_refs) -> None:
         (
             partial_emb_buf,
-            slot_2d_buf,
+            slot_3d_buf,
             ici_pair_recv,
             my_pair_bf16,
             mate_pair_bf16,
             emb_3d_buf,
             hit_smem,
         ) = s1_refs
-        _lookup_local_vocab_rows_fast_16row(
+        _lookup_local_vocab_rows_fast_8row(
             input_ids_smem,
             embed_hbm,
             partial_emb_buf,
-            slot_2d_buf,
+            slot_3d_buf,
             row_sems,
             hit_smem,
             me=me,
@@ -1175,7 +1176,7 @@ def _embed_l0_rpad_replicated_b16_kernel(
     out_kv_or_cache_ref = next(it)
     # Scratch
     partial_emb_buf = next(it)
-    slot_2d_buf = next(it)
+    slot_3d_buf = next(it)
     mate_buf = next(it)
     ici_buf = next(it)
     s_out_buf = next(it)
@@ -1212,11 +1213,11 @@ def _embed_l0_rpad_replicated_b16_kernel(
 
     _signal_barrier(me, world_size)
 
-    _lookup_local_vocab_rows_fast_16row(
+    _lookup_local_vocab_rows_fast_8row(
         input_ids_smem,
         embed_hbm,
         partial_emb_buf,
-        slot_2d_buf,
+        slot_3d_buf,
         row_sems,
         hit_smem,
         me=me,
@@ -1717,7 +1718,7 @@ def embed_l0_rpad_chip_sharded_jax(
 
     scope1_shapes = (
         vmem((rows, hidden), jnp.bfloat16),  # partial_emb_buf
-        vmem((128, hidden), jnp.bfloat16),  # slot_2d_buf (8 sems x 16 rows)
+        vmem((8, 8, hidden), jnp.bfloat16),  # slot_3d_buf (8 sems x 8 rows)
         vmem((n_chips - 1, r_pair, hidden), jnp.bfloat16),  # ici_pair_recv
         vmem((r_pair, hidden), jnp.bfloat16),  # my_pair_bf16
         vmem((r_pair, hidden), jnp.bfloat16),  # mate_pair_bf16
@@ -1903,7 +1904,7 @@ def embed_l0_rpad_replicated_b16_jax(
 
     scratch_shapes = [
         vmem((pad_rows, hidden), jnp.bfloat16),  # partial_emb_buf
-        vmem((128, hidden), jnp.bfloat16),  # slot_2d_buf (8 sems x 16 rows)
+        vmem((8, 8, hidden), jnp.bfloat16),  # slot_3d_buf (8 sems x 8 rows)
         vmem((rows, hidden), jnp.bfloat16),  # mate_buf
         vmem((n_chips - 1, rows, hidden), jnp.bfloat16),  # ici_buf
         vmem((rows, hidden), jnp.float32),  # s_out_buf
