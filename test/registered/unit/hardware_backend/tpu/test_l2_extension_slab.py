@@ -30,7 +30,9 @@ from sglang_tpu.disaggregation.raiden.serde import (
     L2ExtSpillDone,
 )
 from sglang_tpu.envs import envs as tpu_envs
-from sglang_tpu.testing.decode_dram_offload import supported_engine
+from sglang_tpu.testing.decode_dram_offload import (
+    supported_engine,
+)
 from sglang_tpu.testing.l2_extension import (
     ByteTransfers,
     FakeByteTransfer,
@@ -94,6 +96,7 @@ class SlabFixture:
         spill = L2ExtSpill(
             prefill_epoch=PREFILL_EPOCH,
             grant_epoch=grant.grant_epoch,
+            reply_endpoint="tcp://10.0.0.1:4000",
             seq=seq,
             uuid=100 + seq,
             endpoint=self.host.endpoint,
@@ -204,6 +207,7 @@ class TestSlabSpills(SlabFixture, CustomTestCase):
         spill = L2ExtSpill(
             prefill_epoch=7,
             grant_epoch=grant.grant_epoch,
+            reply_endpoint=other.l2_extension_channel.reply_endpoint(),
             seq=1,
             uuid=5,
             endpoint=self.host.endpoint,
@@ -221,13 +225,16 @@ class TestSlabSpills(SlabFixture, CustomTestCase):
         self.assertEqual(self.channel.spill_done(1), L2ExtSpillDone(seq=1, ok=False))
         self.assertEqual(self.slab_pools()[0].reads, {})
 
-    def test_spill_of_an_unknown_grant_starts_no_read(self):
+    def test_spill_of_an_unknown_grant_starts_no_read_and_is_answered(self):
         """A share issued anew (or fenced) must not take writes meant for the
-        old one."""
+        old one, and the prefill must learn at once that its slots were not
+        written."""
         grant = self.ask_grant()
         self.spill(msgspec.structs.replace(grant, grant_epoch=12345))
         self.assertEqual(self.slab_pools()[0].reads, {})
-        self.assertEqual(self.slab.stats["spill_failed"], 1)
+        self.assertEqual(
+            self.channel.spill_done(1), L2ExtSpillDone(seq=1, ok=False, deferred=True)
+        )
 
     def test_spill_waits_while_the_rank_receives_pd_kv(self):
         grant = self.ask_grant()
@@ -286,6 +293,7 @@ class TestSlabFills(SlabFixture, CustomTestCase):
         fill = L2ExtFill(
             prefill_epoch=PREFILL_EPOCH,
             grant_epoch=grant.grant_epoch,
+            reply_endpoint="tcp://10.0.0.1:4000",
             seq=seq,
             uuid=500 + seq,
             slots=list(slots),
@@ -302,6 +310,12 @@ class TestSlabFills(SlabFixture, CustomTestCase):
         self.assertTrue(self.channel.fill_ready(9))
         full, _ = self.slab_pools()
         self.assertEqual(full.registrations[509], ("l2f:abc:9", [0, 1]))
+
+    def test_fill_of_an_unknown_grant_is_refused_at_once(self):
+        """A restarted decode must not leave a request waiting for its fill."""
+        grant = self.ask_grant()
+        self.fill(msgspec.structs.replace(grant, grant_epoch=12345))
+        self.assertIs(self.channel.fill_ready(9), False)
 
     def test_fill_outside_the_share_is_refused(self):
         grant = self.ask_grant()
@@ -374,6 +388,8 @@ class TestStartupValidation(CustomTestCase):
         ):
             validate_l2_engine_as(engine)
 
+
+class TestBothOffloads(CustomTestCase):
     def test_both_offload_switches_are_refused(self):
         with tpu_envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM.override(True):
             with self.assertRaisesRegex(UnsupportedL2ExtensionConfig, "set one only"):

@@ -93,9 +93,10 @@ class FillPlan(msgspec.Struct, frozen=True):
 
 class _Share:
     """This prefill's slots on one decode: free lists and segments in least
-    recently used order."""
+    recently used order. ``generation`` tells shares of one decode apart."""
 
-    def __init__(self, num_pages: int, swa_num_pages: int) -> None:
+    def __init__(self, num_pages: int, swa_num_pages: int, generation: int) -> None:
+        self.generation = generation
         self.num_pages = num_pages
         self.swa_num_pages = swa_num_pages
         self.free = list(range(num_pages))
@@ -112,6 +113,7 @@ class RemoteIndex:
         self._window_pages = window_pages
         self._pages: Dict[int, Tuple[Segment, int]] = {}
         self._shares: Dict[int, _Share] = {}
+        self._generations = 0
         self.stats = dict.fromkeys(
             ("remote_evicted_segments", "never_filled_segments", "dropped_segments"),
             0,
@@ -123,7 +125,8 @@ class RemoteIndex:
         return list(self._shares)
 
     def add_decode(self, decode: int, *, num_pages: int, swa_num_pages: int) -> None:
-        self._shares[decode] = _Share(num_pages, swa_num_pages)
+        self._generations += 1
+        self._shares[decode] = _Share(num_pages, swa_num_pages, self._generations)
 
     def drop_decode(self, decode: int) -> int:
         """Forget everything stored on ``decode``; returns its segments."""
@@ -136,10 +139,10 @@ class RemoteIndex:
         return len(share.segments)
 
     def share_id(self, decode: int) -> Optional[int]:
-        """Identity of this prefill's current share on ``decode``: slots of an
-        older share must not be freed into a newer one."""
+        """Generation of this prefill's current share on ``decode``, never
+        reused: slots of an older share must not be freed into a newer one."""
         share = self._shares.get(decode)
-        return None if share is None else id(share)
+        return None if share is None else share.generation
 
     def clear_segments(self, decode: int) -> None:
         """Forget every segment on ``decode`` and free its slots; slots held
@@ -209,18 +212,36 @@ class RemoteIndex:
     def contains(self, hashes: Sequence[int]) -> bool:
         return all(h in self._pages for h in hashes)
 
+    def resumes_at(self, end_hash: int) -> bool:
+        """Whether a prompt can resume where the page ``end_hash`` ends: a
+        segment ends there, with its window on a hybrid model."""
+        entry = self._pages.get(end_hash)
+        if entry is None:
+            return False
+        if not self._window_pages:
+            return True
+        segment, offset = entry
+        return offset == len(segment.hashes) - 1 and len(segment.swa_slots) == min(
+            segment.end_page, self._window_pages
+        )
+
+    def decode_of(self, page_hash: int) -> int:
+        """The decode holding the page; 0 if none does."""
+        entry = self._pages.get(page_hash)
+        return 0 if entry is None else entry[0].decode
+
     def touch(self, segments: Sequence[Segment]) -> None:
         for segment in segments:
             share = self._shares.get(segment.decode)
             if share is not None and id(segment) in share.segments:
                 share.segments.move_to_end(id(segment))
 
-    def unindex_pages(self, hashes: Sequence[int]) -> None:
-        """Forget pages that are local again: the tier is exclusive."""
-        for h in hashes:
-            entry = self._pages.pop(h, None)
-            if entry is not None:
-                self._release_page(entry[0])
+    def drop_segments(self, segments: Sequence[Segment]) -> None:
+        """Forget segments whose pages are local again: the tier is exclusive.
+        Whole segments go, since the part of one before a fill's first page
+        is local too and could not be resumed from on its own."""
+        for segment in segments:
+            self._unindex(segment)
 
     def _release_page(self, segment: Segment) -> None:
         segment.live -= 1

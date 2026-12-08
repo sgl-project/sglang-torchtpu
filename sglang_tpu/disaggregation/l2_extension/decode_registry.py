@@ -38,6 +38,12 @@ _STALE_S = 6 * HEARTBEAT_S
 # Arbitrary: a decode endpoint that never granted a share in ten minutes is
 # dropped (scaled-down or replaced decodes).
 _FORGET_S = 600.0
+# Arbitrary: a decode on which only some ranks hold a share for this long
+# (prefills raced for too few shares) is given back by those ranks, which
+# then wait _BACKOFF_S plus up to as much again, by incarnation, before
+# asking again, so racing prefills stop colliding.
+_PARTIAL_RELEASE_S = 60
+_BACKOFF_S = 120.0
 
 
 class AgreedDecode(msgspec.Struct, frozen=True):
@@ -71,6 +77,10 @@ class DecodeRegistry:
         self._published: Dict[int, Tuple[int, int, int]] = {}
         self._agreed_grants: List[Dict[int, int]] = []
         self.agreed: Dict[int, AgreedDecode] = {}
+        # Decode -> agreed time since when only some ranks hold a share on it.
+        self._partial_since: Dict[int, int] = {}
+        # Endpoint -> local time before which this rank does not ask it.
+        self._backoff_until: Dict[str, float] = {}
 
     def learn(self, endpoint: Optional[str]) -> None:
         """A decode rank this rank's P/D traffic reached; asked at once."""
@@ -90,7 +100,9 @@ class DecodeRegistry:
                 del self._endpoints[endpoint]
                 self._channel.forget_grant(endpoint)
                 continue
-            if now - asked_at >= HEARTBEAT_S:
+            if now - asked_at >= HEARTBEAT_S and now >= self._backoff_until.get(
+                endpoint, 0.0
+            ):
                 self._endpoints[endpoint] = (learned_at, now)
                 self._ask(endpoint)
 
@@ -129,10 +141,16 @@ class DecodeRegistry:
         """Whether this rank's view differs from the one it last agreed on."""
         return self._local_table() != self._published
 
-    def resync(self) -> Tuple[List[int], List[AgreedDecode]]:
+    def has_partial(self) -> bool:
+        """Whether some decode is held by only some ranks; the same on every
+        rank, as of the last agreement."""
+        return bool(self._partial_since)
+
+    def resync(self, *, now: int) -> Tuple[List[int], List[AgreedDecode]]:
         """Every rank, in the same step: agree on the usable decodes. Returns
         the decodes whose stored pages are gone (left, or a share issued anew
-        on some rank) and the decodes that start empty."""
+        on some rank) and the decodes that start empty. ``now`` is the agreed
+        clock."""
         table = self._local_table()
         tables = [table]
         group = self._lockstep._group
@@ -170,7 +188,42 @@ class DecodeRegistry:
         self.agreed = agreed
         self._agreed_grants = grants
         self._published = table
+        self._release_partial(tables, common=set(common), now=now)
         return dropped, added
+
+    def _release_partial(self, tables: List[dict], *, common: set, now: int) -> None:
+        """Give back the shares of decodes only some ranks have held for too
+        long: such a share serves nothing, and it may be the one another
+        prefill's ranks miss."""
+        partial = set().union(*(set(t) for t in tables)) - common
+        self._partial_since = {
+            decode: self._partial_since.get(decode, now) for decode in partial
+        }
+        live = self._live_grants()
+        for decode, since in list(self._partial_since.items()):
+            if now - since < _PARTIAL_RELEASE_S:
+                continue
+            del self._partial_since[decode]
+            if decode not in live:
+                continue
+            endpoint, _ = live[decode]
+            logger.warning(
+                "[l2-ext] decode %x: only some ranks of this prefill hold a share "
+                "after %ds; giving this rank's back (raise "
+                "SGLANG_L2_EXT_DECODE_SHARES to the number of prefills)",
+                decode,
+                now - since,
+            )
+            self._channel.send(
+                endpoint,
+                L2ExtRelease(
+                    prefill_epoch=self._prefill_epoch,
+                    reply_endpoint=self._channel.reply_endpoint(),
+                ),
+            )
+            self._channel.forget_grant(endpoint)
+            jitter = (self._prefill_epoch % 1000) / 1000 * _BACKOFF_S
+            self._backoff_until[endpoint] = self._clock() + _BACKOFF_S + jitter
 
     def peer(self, decode: int) -> Optional[Tuple[str, L2ExtGrant]]:
         """This rank's endpoint and share on ``decode``, if still live."""

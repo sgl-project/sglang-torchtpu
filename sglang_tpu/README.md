@@ -170,6 +170,88 @@ export TPU_RAIDEN_PREFILL_{HANDSHAKE_ACK_READ,FINAL_ACK_READ,PAYLOAD_READ,HANDSH
 export TPU_RAIDEN_DECODE_{HANDSHAKE_READ,PAYLOAD_READ,ACK_WRITE,PAYLOAD_WRITE}_TIMEOUT_S=60
 ```
 
+## Prefill L2 extension into decode DRAM
+
+An alternative to the offload above, with its own switch (the two cannot be
+on together). Each prefill's HiCache host (L2) tier spills its coldest pages
+into host RAM lent by the decodes and reads them back when a prompt returns. The tier is
+exclusive: a page lives in the prefill's own host pool or in decode RAM, so
+the prefill's effective L2 is its own pool plus its share of every decode's
+slab. The prefill owns all metadata (which page is where); a decode only
+lends RAM, with no tree, no index and no scheduler involvement, and its own
+prefix cache is a separate choice.
+
+- A decode rank builds a standalone raiden host pool, the slab, split into
+  equal shares, one per prefill. One agent thread per rank serves the peer
+  prefill ranks: it grants shares, reads spilled pages into them and
+  registers them for fills.
+- The prefill keeps the coldest `SGLANG_L2_EXT_SPILL_AHEAD_TOKENS` of its host
+  leaves already spilled, so eviction never waits for a copy: a spilled leaf
+  is evicted first and stays reachable through the prefill's index. A run
+  goes to the decode that served the session while it has room. Which runs
+  are spilled is set by `SGLANG_L2_EXT_SPILL_POLICY`: `all`, `static` (a
+  conversation that has returned), or `adaptive` (also the classes of runs
+  that came back after being evicted unspilled).
+- When a prompt resumes at least `SGLANG_L2_EXT_FILL_MIN_PAGES` pages deeper
+  from decode RAM than from the prefill's own cache, the request waits in
+  bootstrap while the prefill reads those pages into its host pool, then is
+  admitted normally. A fill that does not finish within
+  `SGLANG_L2_EXT_FILL_TIMEOUT_S` (half the bootstrap timeout by default) is
+  given up and the prompt is computed.
+- Spills yield to P/D transfers: a decode rank starts a spill read only while
+  it has at most `SGLANG_L2_EXT_SPILL_PD_QUEUE_MAX` P/D receives in flight and
+  under `SGLANG_L2_EXT_SPILL_RX_LIMIT_MBPS` per host, and a prefill rank starts
+  spills only while its own P/D sends are within the same bound. Fills read in
+  the direction P/D leaves idle.
+
+Enable HiCache on the prefill with `--enable-hierarchical-cache
+--hicache-io-backend raiden`, then set the switch on both roles and size the
+decode slab:
+
+```bash
+# Both roles.
+SGLANG_ENABLE_PREFILL_L2_EXTENSION=1
+# Decode: slab RAM per rank, in decimal GB, and the number of prefills.
+SGLANG_L2_EXT_DECODE_SIZE_GB=48
+SGLANG_L2_EXT_DECODE_SHARES=3
+```
+
+Unsupported settings are refused, never run without the extension. An engine
+stops at start, naming the setting, with: a GDN/Mamba model or a hybrid
+sliding-window model with compressed window state, the unified KV pool,
+pipeline parallelism or (on the decode) the Raiden pipeline transfer, context
+or data parallelism, a transfer backend other than raiden, a tpu-sync build
+without the host-to-host read API
+([google/tpu-sync@32568d35](https://github.com/google/tpu-sync/commit/32568d35)
+or later), the offload above switched on too, and on the decode a slab size
+of 0. The prefill also refuses
+speculative decoding, `--sleep-on-idle`, optimistic prefill, a HiCache I/O
+backend other than raiden, an L3 storage backend, HiCache or the radix cache
+off, and the Rust radix tree. A pair fails its requests with the reason when
+the switch is on for one role only or when the roles differ in attention-TP
+size (resharding).
+
+On a hybrid sliding-window model (GPT-OSS) a spilled run carries the window
+that ends at its end, when the prefill's SWA host pool still holds it; a run
+spilled without one is no resume point (counted as `spilled_no_window`). Such
+a model needs `--page-size` above 1.
+
+Every grant is bound to the model path and revision and to the page layout,
+so a decode serving another model refuses it. A decode restart or a lapsed
+share only costs misses: the prefill drops what it stored there. The
+counters (spill coverage of host evictions, fills, ghost hits, remote use)
+are in the periodic `[l2-ext]` log lines of both roles.
+
+The Raiden socket I/O timeouts default to disabled, and the native session
+deadline does not interrupt a blocked TCP operation: without them, a peer
+host that vanishes mid-transfer without closing its connections keeps this
+engine's pages pinned and the engine non-idle. Set them on both roles:
+
+```bash
+export TPU_RAIDEN_PREFILL_{HANDSHAKE_ACK_READ,FINAL_ACK_READ,PAYLOAD_READ,HANDSHAKE_WRITE,PAYLOAD_WRITE}_TIMEOUT_S=60
+export TPU_RAIDEN_DECODE_{HANDSHAKE_READ,PAYLOAD_READ,ACK_WRITE,PAYLOAD_WRITE}_TIMEOUT_S=60
+```
+
 ## Muse Spark multimodal
 
 `models/muse_spark.py` is the text decoder; `models/muse_spark_omni.py` adds the

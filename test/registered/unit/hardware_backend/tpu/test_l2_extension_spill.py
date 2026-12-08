@@ -26,6 +26,7 @@ from sglang_tpu.disaggregation.l2_extension.spill_policy import (
     SpillFilter,
     SpillPolicy,
 )
+from sglang_tpu.disaggregation.raiden.serde import L2ExtRelease
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.testing.decode_dram_offload import (
     HYBRID_PAGE,
@@ -112,15 +113,25 @@ class TestRemoteIndex(CustomTestCase):
         self.assertTrue(index.contains(self.hashes[4:6]))
         self.assertIsNone(index.alloc(1, 2, 0))
 
-    def test_unindexed_pages_free_their_segment_once_all_are_gone(self):
+    def test_newer_pages_free_an_older_segment_once_all_are_overwritten(self):
         index = RemoteIndex(window_pages=0)
-        index.add_decode(1, num_pages=3, swa_num_pages=0)
-        index.alloc(1, 3, 0)
+        index.add_decode(1, num_pages=5, swa_num_pages=0)
+        index.alloc(1, 5, 0)
         index.commit(_segment(1, 0, self.hashes[0:3]))
-        index.unindex_pages(self.hashes[0:2])
+        index.commit(_segment(1, 0, self.hashes[0:2], slots=(3, 4)))
         self.assertEqual(index.free_pages(1), (0, 0))
-        index.unindex_pages(self.hashes[2:3])
-        self.assertEqual(index.free_pages(1), (3, 0))
+        index.commit(_segment(1, 2, self.hashes[2:3], slots=(4,)))
+        self.assertEqual(index.free_pages(1)[0], 3)
+
+    def test_share_of_a_readded_decode_is_never_mistaken_for_the_old_one(self):
+        """Slots of a dropped share must not be freed into its successor,
+        even when the successor reuses the same memory."""
+        index = RemoteIndex(window_pages=0)
+        index.add_decode(1, num_pages=4, swa_num_pages=0)
+        old = index.share_id(1)
+        index.drop_decode(1)
+        index.add_decode(1, num_pages=4, swa_num_pages=0)
+        self.assertNotEqual(index.share_id(1), old)
 
 
 class TestNodeHashes(CustomTestCase):
@@ -179,6 +190,10 @@ class SpillFixture:
     page_size = 1
 
     def setUp(self):
+        # Scan for candidates in every step, not every few.
+        scans = patch.object(spill_engine, "_SCAN_INTERVAL_STEPS", 1)
+        scans.start()
+        self.addCleanup(scans.stop)
         self.network = FakeNetwork()
         self.transfers = ByteTransfers()
         self.clock = FakeClock()
@@ -261,6 +276,19 @@ class TestSpillEngine(SpillFixture, CustomTestCase):
         self.assertEqual(self.ext.spill.stats["spilled_evicted_tokens"], 8)
         self.assertEqual(self.ext.spill.stats["evicted_unspilled_tokens"], 0)
 
+    def test_leaf_hit_during_its_spill_keeps_its_place_in_the_lru(self):
+        """A fresh local hit must not be thrown out first because a spill of
+        the node settled after it."""
+        self.grant()
+        self.ext.spill._spill_ahead = 8
+        self.step()
+        node = root_node(self.cache, 100)
+        node.last_access_time = 1e9
+        self.settle_slab()
+        self.step()
+        self.assertEqual(self.ext.spill.stats["spills"], 1)
+        self.assertEqual(node.last_access_time, 1e9)
+
     def test_eviction_without_a_decode_is_counted_lost_with_a_ghost(self):
         with eviction_hook(self.cache, self.ext):
             self.cache.evict_host(8)
@@ -331,6 +359,25 @@ class TestSpillEngine(SpillFixture, CustomTestCase):
         self.assertEqual(self.ext.ctx.index.num_segments(), 0)
         self.assertEqual(self.ext.spill.stats["decodes_dropped"], 1)
 
+    def test_share_only_some_ranks_hold_is_given_back_and_not_asked_again(self):
+        """Prefills racing for too few shares must not each keep part of a
+        decode for ever: then no prefill can use it."""
+        self.grant()
+        registry = self.ext.ctx.registry
+        decode = registry.decode_of(self.decode_endpoint)
+        mine = registry._local_table()
+        # This rank holds a share; another rank does not.
+        registry._release_partial([mine, {}], common=set(), now=0)
+        self.assertTrue(registry.has_partial())
+        registry._release_partial([mine, {}], common=set(), now=61)
+        self.assertIsNone(registry.peer(decode))
+        released = L2ExtRelease.from_frames(self.network.sent[-1][1])
+        self.assertEqual(released.prefill_epoch, 0xABC)
+        sent = len(self.network.sent)
+        self.mgr._monotonic.advance(60)
+        registry.heartbeat()
+        self.assertEqual(len(self.network.sent), sent)
+
     def test_reset_with_spills_in_flight_is_refused(self):
         self.grant()
         self.step()
@@ -366,6 +413,60 @@ class TestHybridSpill(SpillFixture, CustomTestCase):
         plan = self.ext.ctx.index.lookup(hashes, first_page=2, min_end_page=3)
         self.assertEqual((plan.end_page, len(plan.swa_slots)), (4, 2))
         self.assertEqual(self.ext.spill.stats["spilled_no_window"], 0)
+
+    def test_stored_run_without_its_window_is_spilled_again_to_add_it(self):
+        """Pages already in decode DRAM with no window at the node's end are
+        no resume point; host RAM still has the window, so it is spilled."""
+        self.grant()
+        self.ext.spill._apply_decode_changes(*self.ext.ctx.registry.resync(now=0))
+        leaf = next(iter(self.cache.tree_core.evictable_host_leaves))
+        first_page, hashes = self.ext.ctx.hashes.of(leaf)
+        decode = next(iter(self.ext.ctx.index.decodes()))
+        slots, _ = self.ext.ctx.index.alloc(decode, len(hashes), 0)
+        self.ext.ctx.index.commit(
+            Segment(
+                decode=decode,
+                first_page=first_page,
+                hashes=hashes,
+                slots=slots,
+                swa_slots=[],
+                metadata=[],
+                swa_metadata=[],
+            )
+        )
+        self.step()
+        spill = next(iter(self.ext.spill._spills.values()))
+        self.assertIs(spill.candidate.node, leaf)
+        self.assertEqual(len(spill.swa_slots), 2)
+
+    def test_parent_follows_the_run_to_the_decode_its_leaf_went_to(self):
+        """A resume reads every page of a run from one decode, so the parent
+        must not go to the serving decode when the leaf could not."""
+        small = bare_manager(network=self.network, ip="10.0.0.3", port=5000)
+        small_slab = fake_slab(
+            network=self.network,
+            transfers=self.transfers,
+            clock=self.clock,
+            channel=small.l2_extension_channel,
+            full_pages=8,
+            swa_pages=1,
+            shares=1,
+            epoch=0xD2,
+        )
+        self.ext.ctx.registry.learn(small.l2_extension_channel.reply_endpoint())
+        small_slab.step()
+        self.grant()
+        leaf = next(iter(self.cache.tree_core.evictable_host_leaves))
+        # Served by the small decode, whose share cannot take the leaf's window.
+        self.ext.spill.note_served(leaf, 0xD2)
+        self.step()
+        self.assertEqual(next(iter(self.ext.spill._spills.values())).decode, 0xD1)
+        self.settle_slab()
+        self.step()
+        with eviction_hook(self.cache, self.ext):
+            self.cache.evict_host(2 * HYBRID_PAGE)
+        self.step()
+        self.assertEqual(next(iter(self.ext.spill._spills.values())).decode, 0xD1)
 
 
 if __name__ == "__main__":

@@ -57,7 +57,7 @@ from sglang_tpu.disaggregation.l2_extension.remote_index import (
     chain_root,
 )
 from sglang_tpu.disaggregation.raiden.l2_extension_channel import fill_req_id
-from sglang_tpu.disaggregation.raiden.serde import L2ExtFill
+from sglang_tpu.disaggregation.raiden.serde import L2ExtFill, L2ExtGrant
 from sglang_tpu.envs import envs as tpu_envs
 
 logger = logging.getLogger(__name__)
@@ -65,6 +65,9 @@ logger = logging.getLogger(__name__)
 # Arbitrary: the share of the prefill's host pool that landings of fills in
 # flight may hold, leaving the rest for the prefill's own backups.
 _MAX_INFLIGHT_POOL_FRACTION = 0.5
+# Arbitrary, far past one message round trip: a decode that has not answered
+# a FILL by then (restarted, unreachable) is given up on.
+_ANSWER_TIMEOUT_S = 10.0
 
 
 def _fill_uuid(prefill_epoch: int, seq: int, *, swa: bool) -> int:
@@ -80,9 +83,9 @@ class _Fill(msgspec.Struct):
     seq: int
     room: int
     plan: FillPlan
-    # Prompt page hashes of the filled pages, dropped from the index once
-    # they are local.
-    hashes: List[int]
+    # This rank's share the FILL went to, whose base the read adds to the
+    # slots; None when no FILL went out (no share, or the send failed).
+    grant: Optional[L2ExtGrant]
     # Host KV indices of the prefill's own prefix the fill joins; ``locks``
     # host-lock that path until the insert.
     have_indices: Any
@@ -225,6 +228,11 @@ class PrefillFillPath:
             return [0, 0, -1, 0]
         if not fill.started:
             ready = self._channel.fill_ready(fill.seq)
+            if ready is None and (
+                fill.grant is None or now - fill.opened_at > _ANSWER_TIMEOUT_S
+            ):
+                # No answer will come: refused on this rank, so on every rank.
+                return [1, 0, 0, 0]
             return [int(ready is not None), int(bool(ready)), 0, 0]
         done = self._channel.poll_host_reads(fill.read_ids)
         return [0, 0, int(done is not None), int(done is True)]
@@ -262,7 +270,7 @@ class PrefillFillPath:
             self.stats["over_budget"] += 1
             self._channel.resolve_fill(room)
             return
-        self._open(req, plan, hashes, have=have)
+        self._open(req, plan, have=have)
 
     def _within_budget(self, plan: FillPlan) -> bool:
         page = self._page_size
@@ -274,7 +282,7 @@ class PrefillFillPath:
             <= self._max_inflight_swa_tokens
         )
 
-    def _open(self, req: Any, plan: FillPlan, hashes: List[int], *, have: int) -> None:
+    def _open(self, req: Any, plan: FillPlan, *, have: int) -> None:
         page = self._page_size
         key = prefix_radix_key(req=req, num_tokens=plan.end_page * page)
         node, _, have_indices = host_backed_prefix(self._cache, key, have * page, page)
@@ -287,7 +295,7 @@ class PrefillFillPath:
             seq=self._next_seq,
             room=req.bootstrap_room,
             plan=plan,
-            hashes=hashes[plan.first_page : plan.end_page],
+            grant=None,
             have_indices=have_tensor[: have * page],
             locks=lock_host_path(self._cache, node),
             opened_at=time.monotonic(),
@@ -297,25 +305,29 @@ class PrefillFillPath:
             segment.pins += 1
         self._index.touch(plan.segments)
         self._fills[fill.room] = fill
-        # A rank whose decode share is gone sends nothing; its missing answer
-        # times the fill out on every rank.
+        # A rank whose decode share is gone sends nothing, and every rank
+        # gives the fill up in the next step.
         peer = self._ctx.registry.peer(plan.decode)
-        if peer is not None:
-            endpoint, grant = peer
-            self._channel.send_fill(
-                endpoint,
-                L2ExtFill(
-                    prefill_epoch=self._ctx.prefill_epoch,
-                    grant_epoch=grant.grant_epoch,
-                    seq=fill.seq,
-                    uuid=_fill_uuid(self._ctx.prefill_epoch, fill.seq, swa=False),
-                    slots=plan.slots,
-                    swa_uuid=_fill_uuid(self._ctx.prefill_epoch, fill.seq, swa=True)
-                    if plan.swa_slots
-                    else 0,
-                    swa_slots=plan.swa_slots,
-                ),
-            )
+        if peer is None:
+            return
+        endpoint, grant = peer
+        sent = self._channel.send_fill(
+            endpoint,
+            L2ExtFill(
+                prefill_epoch=self._ctx.prefill_epoch,
+                grant_epoch=grant.grant_epoch,
+                reply_endpoint=self._channel.reply_endpoint(),
+                seq=fill.seq,
+                uuid=_fill_uuid(self._ctx.prefill_epoch, fill.seq, swa=False),
+                slots=plan.slots,
+                swa_uuid=_fill_uuid(self._ctx.prefill_epoch, fill.seq, swa=True)
+                if plan.swa_slots
+                else 0,
+                swa_slots=plan.swa_slots,
+            ),
+        )
+        if sent:
+            fill.grant = grant
 
     def _start_agreed_reads(self, fills: List[_Fill]) -> None:
         """Reserve landing pages and start the reads of fills every rank's
@@ -363,9 +375,11 @@ class PrefillFillPath:
         registered: the full pages, then the window of a hybrid model."""
         fill.started = True
         peer = self._ctx.registry.peer(fill.plan.decode)
-        if peer is None:
+        grant = fill.grant
+        # The decode registered the slots of the share the FILL named; a share
+        # issued anew since would place them elsewhere.
+        if peer is None or grant is None or peer[1].grant_epoch != grant.grant_epoch:
             return False
-        _, grant = peer
         parts = [(False, grant.endpoint, fill.plan.slots, fill.new_indices)]
         if fill.plan.swa_slots:
             parts.append(
@@ -436,7 +450,7 @@ class PrefillFillPath:
             self.stats["failed"] += 1
             return False
         # The pages are local again: the tier is exclusive.
-        self._index.unindex_pages(fill.hashes)
+        self._index.drop_segments(fill.plan.segments)
         swa_tokens = len(fill.plan.swa_slots) * page
         self._pins[req.bootstrap_room] = _FilledPin(
             req=req,
