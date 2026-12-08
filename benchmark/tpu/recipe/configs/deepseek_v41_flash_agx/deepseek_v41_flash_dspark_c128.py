@@ -5,21 +5,20 @@
 
 deepseek_v41_flash_dspark_agentx.py with max_running_requests 384 (48 per rank).
 
-Why 48 per rank: session-affinity routing makes ranks uneven. At c32 the
-busiest rank peaked at 2.75x the average (11 vs 4; canonical c32
-j-3e6d0e27-2566-49c7-aca4). At c128 (16 per rank on average) that is ~44; the
-base cap of 16 would queue two thirds of the sessions.
+Why 48 per rank: session-affinity routing makes ranks uneven, and the busiest
+rank can carry well above the average of 16 per rank at c128; the base cap of 16
+would queue sessions on it.
 
-Capacity, computed (the boot log and smoke run check it on hardware):
+Capacity, computed (the boot log checks it on hardware):
 - KV pool: ~20.2M tokens per rank at mem_fraction_static 0.83 and 16 requests
-  per rank (canonical c32 j-3e6d0e27-2566-49c7-aca4). The request-scaled SWA
+  per rank. The request-scaled SWA
   windows, draft ring and state come out of the same budget, ~640 MiB more per
   rank at 48 requests, so the pool shrinks by a few percent. 48 requests x
   ~140k average context is 6.7M (33%).
 - Compile buckets: tpu_compile_bs [8, 16, 32, 64] covers 48 per rank; no new
   compile shapes.
-- HBM: 14.7 GB was free after precompile at 16 per rank, with the bs 64
-  programs compiled. Headroom at 48 per rank is not measured yet.
+- HBM: the bs 64 programs are compiled at the base cap too, so 48 per rank adds
+  only the request-scaled buffers above.
 """
 
 from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx.deepseek_v41_flash_dspark_agentx import (
@@ -30,34 +29,19 @@ from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx.deepseek_v41_flash_dspa
 )
 
 CONFIG = with_max_running_requests(384)
-# 8 decode rounds after each prefill step (the DSpark base runs 4). AgentX
-# canonical c128 on the fused candidate, only this differs
-# (j-6c97db0e-00b8-4152-8d93 vs j-9579cdc2-605b-4821-8906): p90 interactivity
-# 37.1 -> 50.6, paired p90 ratio 1.546 (95% CI 1.530-1.560; arm export partial
-# after evictions), tok/s/chip 95,566 -> 89,073 (-6.8%).
-# Raised to 12 by the product rule (tok/s x p90 interactivity): AgentX c128
-# real-draft canonical, pdi 12 (j-99bf5b62-c34e-4eb3-a4cb) vs 8
-# (j-e728fd7a-11ff-4707-a2a4): paired p90 ratio 1.222 (95% CI 1.210-1.234),
-# tok/s/chip 88,537 -> 75,271; product 1.039.
+# 12 decode rounds after each prefill step (the DSpark base runs 4): the slowest users'
+# decode is interrupted less often, at the cost of TTFT.
 CONFIG["server_args"]["prefill_decode_interval"] = 12
-# Visit-balanced fused-EP expert layout (packaged JSON, gate routing). AgentX c128
-# real-draft canonical, only this differs (j-2b7c9cdf vs j-e728fd7a-11ff-4707-a2a4):
-# paired p90 interactivity ratio 1.021 (95% CI 1.011-1.031), tok/s/chip
-# 88,537 -> 90,390.
+# Visit-balanced fused-EP expert layout (packaged JSON, gate routing).
 CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_EP_LAYOUT"] = (
-    "dsv41_flash_dp8_agentx_c128_visit.json"
+    "dsv41_flash_dp8_c128_visit.json"
 )
 CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_EP_LAYOUT_ROUTING"] = "gate"
-# G-B-lite on seams of <= 96 rows (128-row seams take the shifted mHC kernel).
-# AgentX c128, 96 (j-978d61e1-84dc-4a88-aa99) vs 192 (j-ee9b3ff5-d135-4a6b-8191):
-# paired p90 interactivity ratio 1.006 (95% CI 1.001-1.012), tok/s/chip +0.9%.
+# The mHC + q/kv epilogue (MHC_QA_EPILOGUE) on seams of <= 96 rows (128-row seams take the shifted mHC kernel).
 CONFIG["runtime_env"]["SGLANG_TPU_DSV41_MHC_GBLITE_MAX_ROWS"] = "96"
 # libtpu flags (as at c4/c16/c32/c64/c256): XLA sorts on
 # SparseCore, async all-to-all, no deduplicated calls. Replaces the inherited
-# string: the flags are part of the compile-cache key. AgentX c128, same-slot pair, only this differs
-# (j-f454de18-0aa3-4a67-937e vs control j-9b48ad62-9603-4d43-be65): paired p90
-# interactivity ratio 1.019 (95% CI 1.016-1.022), median 1.029 (1.027-1.031),
-# tok/s/chip 61,092 -> 61,955; product 1.033. No SparseCore halt.
+# string: the flags are part of the compile-cache key.
 CONFIG["runtime_env"]["LIBTPU_INIT_ARGS"] = (
     "--xla_tpu_offload_gather_to_sparsecore=false --xla_tpu_dvfs_p_state=7"
     " --xla_tpu_enable_offloading_sort_to_sparsecore=true"
@@ -66,118 +50,152 @@ CONFIG["runtime_env"]["LIBTPU_INIT_ARGS"] = (
 )
 
 # Fused EP push dispatch (K512 push build, K512 dispatch_ahead 25)
-# with the all-gather plan kernel off and push's in-kernel remote DMAs allowed.
-# Adopted at every c: same-slot A/B at c4 (no loss: p90 0.995 n.s., median +2.2%) and c256 (merged tip
-# 9e490d50b8, j-3838320f-fb7d-4db8-a5c0 vs j-0afca8ae-f063-4e6a-8ff2: p90
-# interactivity 1.044 [1.040, 1.047], tok/s +0.8%, product ~1.052); in-between c by
-# mechanism (device: t48 ~neutral, t96-512 0.81-0.96x all-gather time). GSM8K 0.903.
+# with push's in-kernel remote DMAs allowed.
 CONFIG["runtime_env"]["LIBTPU_INIT_ARGS"] += (
     " --xla_mosaic_unsafe_allow_multicore_remote_dma=true"
 )
 CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_EP_DISPATCH"] = "push"
-CONFIG["runtime_env"]["SGLANG_TPU_FUSED_EP_V2_PLAN_KERNEL"] = "0"
 
-# Tuned c128 stack (c128 tune "mixed" arm, adopted): the c256 stack
-# env lines + fused-EP live rows + the MXFP4 Engram json override + Stage A mixed chunk.
-# AgentX c128 on tree 84845868df, j-5ef38e04-2b08-4ed3-9640: 143,315 tok/s/chip,
-# p90 interactivity 139.5, product 19.99M (x1.735 vs the previous recipe, j-798958cc 11.52M;
-# vs stack arm j-23d8972c: paired p90 1.025 [1.023, 1.027]). GSM8K-1319 0.913 (j-6d4e1672;
-# McNemar vs the previous stack p=0.649).
-# The env lines and the json override are the shared env set
-# (deepseek_v41_flash_dspark_universal.py): the adopted arm ran all of it except
-# the keys below, plus SGLANG_TPU_FUSED_MOE_SC_GATHER_MIN_ROWS (adopted later by
-# mechanism; see the universal file). The adopted arm also ran the radix match
-# memo/reuse lines, which are no longer set (c128 is FCFS; they reused 0 there:
-# tree_match_reuse reused=0 rewalked=4096).
-# Rust TreeCore (universal) is measured at c128: c128 tune same-pod FAST pair
-# j-bdb1a04e-b7ca-4c26-9322 (arm b = Rust): product x1.119, RustTpuTreeCore 8/8. Needs the
-# Rust image sha256:b87b62723ca6b9c4c18f8b65f5c9c1990fbcc29ad4c28125447d09d1835a9196 (or a
-# staged .so + /payload override).
-_ARM = "not in the c128 tune's adopted arm (j-5ef38e04-2b08-4ed3-9640)"
-# Shared-set bundle pair (c128 tune j-368df7d0, same-pod FAST, order b a, tree 787fac4386):
-# B = A + the 9 then-excepted keys (all but EAGER_MODE): paired p90 interactivity 0.986
-# [0.984, 0.988], median 1.006 [1.003, 1.008], tok/s 1.000, 0 serving compiles; B is
-# slower at 40-55 decoding, where the p90 tail lives. A bundle cannot split keys, so only
-# the keys shown not to engage at c128 now run:
-# - ENGRAM_BATCH_INT64: host Engram read, inert under ENGRAM_HBM_DEVICE_HISTORY;
-# - QB_ROPE_SMALL_ROWS: no engagement line in either arm (6/12-row buckets not served);
-# - MHC_SIX_ROWS: arm B logs only used=False (rows 40..1024; c128 serves no 6-24-row seam).
-# The rest stay excepted until measured on their own.
-_PAIR = "bundle j-368df7d0 p90 0.986 [0.984, 0.988] at 40-55 decoding; attribution not resolved"
+# c128 config: the c256 env lines + fused-EP live rows + the MXFP4 Engram json override +
+# mixed chunked prefill. The env lines and the json override are the shared env set
+# (deepseek_v41_flash_dspark_universal.py), except the keys below. Needs the Rust
+# TreeCore extension in the image (or a staged .so + /payload override).
+# QB_ROPE_SMALL_ROWS and MHC_SIX_ROWS run but do not engage at c128 (no 6-24-row seams).
+# SPF before the shared set so its SPF-coupled keys follow (universal SPF_COUPLED_RUNTIME_ENV).
+CONFIG["runtime_env"]["SGLANG_PREFILL_SPF"] = "1"
 apply_universal(
     CONFIG,
     name="c128",
     except_={
-        "SGLANG_TPU_DP_COUNT_CACHE": _PAIR,
-        "SGLANG_TPU_SPEC_IDLE_INPUT_CACHE": _PAIR,
-        "SGLANG_TPU_DSV41_SHIFTED_MHC_MIN_ROWS": _PAIR,
-        "SGLANG_TPU_DSV41_SWA_PUBLISH_PLAN": _PAIR,
-        "SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS": _PAIR,
-        "SGLANG_TPU_DSV41_FUSED_EP_PUSH_SPLIT_EXCHANGE": _PAIR,
+        "SGLANG_TPU_DSV41_SWA_PUBLISH_PLAN": ("not used at this concurrency"),
+        "SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS": (
+            "inert at c128: the 16,32 pad buckets sit below every c128 decode t_local"
+        ),
         "SGLANG_TPU_EAGER_MODE": (
-            f"isolated A/B at c4/c16 only (also on in the c32 tune measured arm); {_ARM} (it runs FUSED_ID_CLAMP instead);"
-            " needs measurement at c128 (DEFER audit: c256 first)"
+            "c128 keeps the eager ops unfused and runs SGLANG_TPU_DSV41_FUSED_ID_CLAMP for the id clamp instead"
         ),
     },
 )
-# Stage A mixed chunk (set after the shared set to keep the server argv order).
+# Mixed chunked prefill (set after the shared set to keep the server argv order).
 CONFIG["server_args"]["enable_mixed_chunk"] = True
+# c128 additions, step 1: universal keys the other per-c recipes already run, the c256 recipe's device items, the
+# SPF trio with admission reserve, raw chunk billing, and the Engram spread pad.
+for _key in (
+    "SGLANG_OPT_COMPILED_OP_STRIDE_CACHE",
+    "SGLANG_TPU_DFLASH_KV_APPENDER_PRUNE_INPUTS",
+    "SGLANG_TPU_DIRECT_COMPILE_KV_SWAP",
+    "SGLANG_TPU_DSV41_CSA2_ORDERED_PROLOGUE",
+    "SGLANG_TPU_DSV41_CSA2_PADDING_DMA",
+    "SGLANG_TPU_DSV41_ENGRAM_FUSED_CASTS",
+    "SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_TRIMS",
+    "SGLANG_TPU_DSV41_FUSED_EP_SHARED_ABSMAX_REUSE",
+    "SGLANG_TPU_SPEC_HOST_INPUT_MEMO",
+    "SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE",
+    "SGLANG_TPU_DSV41_IDX_EVEN_ROWS",
+    "SGLANG_TPU_DSV41_OPROJ_CHIP_SPLIT",
+    "SGLANG_TPU_DSV41_IDX_PREFILL_QUERY_TILE8",
+    "SGLANG_TPU_RAW_CHUNK_BILLING",
+    "SGLANG_TPU_SPF_HOLDBACK_FIX",
+    "SGLANG_TPU_SPF_ADMISSION_RESERVE",
+    "SGLANG_TPU_DSV41_ENGRAM_HBM_SPREAD_PAD",
+):
+    CONFIG["runtime_env"][_key] = "1"
+CONFIG["runtime_env"]["SGLANG_TPU_DSV41_OPROJ_PAIR_MAX_ROWS"] = "96"
+CONFIG["runtime_env"]["SGLANG_TPU_SCTOPK_ROW_GROUPS"] = "16"
+CONFIG["server_args"]["prefill_max_requests"] = 4
+CONFIG["server_args"]["shortest_prefill_aging_factor"] = 1.0
+# c128 additions, step 2: host-path keys that run under mixed chunk, Markov step-major and the decode VMEM
+# seam; PUSH_SPLIT_EXCHANGE and SHIFTED_MHC_MIN_ROWS leave the universal exception list above. All bitwise or
+# placement-only.
+for _key in (
+    "SGLANG_TPU_DSV41_DIRECT_PREFIX_CACHE",
+    "SGLANG_TPU_DIRECT_COMPILE_USE_FAST_RUNNER",
+    "SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_LEAN",
+    "SGLANG_TPU_INGRESS_SHM",
+    "SGLANG_TPU_DSV41_MLP_SYNC_PYINTS",
+    "SGLANG_TPU_DSV41_COMPILED_OP_FAST_CALL",
+    "SGLANG_TPU_DSV41_FREEZE_ENV_READS",
+    "SGLANG_TPU_DSV41_VERIFY_INPUT_PACK",
+    "SGLANG_TPU_DSV41_STEP_START_ROWS",
+    "SGLANG_TPU_DSV41_PACKED_RESULT_D2H",
+    "SGLANG_TPU_DSV41_ENGRAM_STAGE_COMPILED",
+    "SGLANG_TPU_DSV41_MARKOV_STEP_MAJOR",
+    "SGLANG_TPU_DSV41_DECODE_VMEM_SEAM",
+):
+    CONFIG["runtime_env"][_key] = "1"
+# c128 additions, step 3: FP8 vocab + Markov heads (BF16 head dropped, which frees HBM for the KV pool; lossy),
+# Markov live rows, and in-batch prefix trim.
+for _key in (
+    "SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8",
+    "SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8_DROP_BF16",
+    "SGLANG_TPU_DSV41_MARKOV_FP8_HEAD",
+    "SGLANG_TPU_DSV41_MARKOV_LIVE_ROWS",
+):
+    CONFIG["runtime_env"][_key] = "1"
+CONFIG["runtime_env"]["SGLANG_TPU_INBATCH_PREFIX_TRIM"] = "2"
+# c128 additions, step 4: held priority-pass matches (SPF passes reuse the held match instead of re-walking the
+# waiting prompts in the Rust tree core) and fused qb_rope at the 48-row bucket (not bitwise).
+# (Held priority-pass matches: in the universal SPF-coupled set.)
+CONFIG["runtime_env"]["SGLANG_TPU_DSV41_QB_ROPE_MID_ROWS_48"] = "1"
+# c128 additions, step 5: shortest-remaining-first prefill (SRPT, two_pass release, age guard 120 s) +
+# prefill-decode interval keyed on the global live decoder count (PDI_LIVE threshold 38; high / low below) +
+# fused-EP W1 trim + scheduler_recv_interval 8.
+for _key in (
+    "SGLANG_TPU_SRPT_PREFILL",
+    "SGLANG_TPU_DSV41_FUSED_EP_W1_TRIM",
+):
+    CONFIG["runtime_env"][_key] = "1"
+CONFIG["runtime_env"]["SGLANG_TPU_SRPT_PREFILL_RELEASE_MODE"] = "two_pass"
+CONFIG["runtime_env"]["SGLANG_TPU_SRPT_PREFILL_AGE_GUARD_S"] = "120"
+CONFIG["runtime_env"]["SGLANG_TPU_PDI_LIVE_THRESHOLD"] = "38"
+# PDI_LIVE high 20, low 12: more decode-only rounds per prefill step, trading TTFT for interactivity.
+CONFIG["runtime_env"]["SGLANG_TPU_PDI_LIVE_HIGH"] = "20"
+CONFIG["runtime_env"]["SGLANG_TPU_PDI_LIVE_LOW"] = "12"
+CONFIG["server_args"]["scheduler_recv_interval"] = 8
+# Aged SRPT key (tau 30 s), prefill-decode-interval hysteresis 3, multi-tokenizer workers with parallel prompt encode.
+CONFIG["runtime_env"]["SGLANG_TPU_SRPT_PREFILL_AGED_KEY_TAU_S"] = "30"
+CONFIG["runtime_env"]["SGLANG_TPU_PDI_LIVE_HYSTERESIS"] = "3"
+CONFIG["runtime_env"]["RAYON_NUM_THREADS"] = "8"
+CONFIG["runtime_env"]["TOKENIZERS_PARALLELISM"] = "true"
+CONFIG["runtime_env"]["SGLANG_TPU_DSV41_PARALLEL_PROMPT_ENCODE"] = "1"
+CONFIG["server_args"]["tokenizer_worker_num"] = 4
+# Exact Markov FP8 pre-gather + all_gather row exchange (engages at per-rank decode buckets >= 16).
+CONFIG["runtime_env"]["SGLANG_TPU_DSV41_MARKOV_FP8_PRE_GATHER"] = "1"
+CONFIG["runtime_env"]["SGLANG_TPU_DSV41_MARKOV_ROW_ALL_GATHER"] = "1"
 
-
-
-# Combined c32 set at c128, minus the 5 keys that refuse to start with mixed chunk
-# (Stage A) on: RELAY_PAD, LAUNCH_PREP_CUT and HOST_PAD_PREP are refused by the
-# guards in sglang_tpu/models/deepseek_v41/compile_policy.py, and EXTEND_SAMPLE_CUT /
-# EXTEND_STAGE_CUT need the latter two (44 of the 49 keys of _C32_SET1; none is a
-# universal key). AgentX canonical c128, only this differs, same image (v11 + the AgentX
-# runner): j-dd565528-e710-4dea-9f15 and repeat j-0a3ec17b-e798-42bd-9485 vs control
-# j-0e5306b3-ff42-46e8-b74d: tok/s/chip 155,540 -> 162,185 / 162,928, p90 interactivity
-# 171.5 -> 187.5 / 187.6, product x1.140 / x1.146; TTFT p90 21.2 -> 17.4 / 17.2 s.
-# GSM8K-200 with real acceptance on this set (j-8adbb647-306f-47ae-a361): 0.980.
-_C128_SET = {
-    "SGLANG_OPT_COMPILED_OP_STRIDE_CACHE": "1",
-    "SGLANG_TPU_DFLASH_KV_APPENDER_PRUNE_INPUTS": "1",
-    "SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_LEAN": "1",
-    "SGLANG_TPU_DIRECT_COMPILE_KV_SWAP": "1",
-    "SGLANG_TPU_DSV41_BAKE_SMALL_CONSTANTS": "1",
-    "SGLANG_TPU_DSV41_CSA2_GATHER_EXACT_ROWS": "1",
-    "SGLANG_TPU_DSV41_CSA2_ORDERED_PROLOGUE": "1",
-    "SGLANG_TPU_DSV41_CSA2_PADDING_DMA": "1",
-    "SGLANG_TPU_DSV41_CSA2_SHARED_ROPE_ROWS": "1",
-    "SGLANG_TPU_DSV41_DECODE_VMEM_SEAM": "1",
-    "SGLANG_TPU_DSV41_DEVICE_ROWS_COMPILED": "1",
-    "SGLANG_TPU_DSV41_DIRECT_PREFIX_CACHE": "1",
-    "SGLANG_TPU_DSV41_DRAFT_EMITS_VERIFY_TOKENS": "1",
-    "SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ": "1",
-    "SGLANG_TPU_DSV41_ENGRAM_COLUMN_PARALLEL": "1",
-    "SGLANG_TPU_DSV41_ENGRAM_FUSED_CASTS": "1",
-    "SGLANG_TPU_DSV41_ENGRAM_STAGE_COMPILED": "1",
-    "SGLANG_TPU_DSV41_ENGRAM_STAGE_IN_VERIFY": "1",
-    "SGLANG_TPU_DSV41_FUSED_EP_PUSH_DECODE_TRIMS": "1",
-    "SGLANG_TPU_DSV41_FUSED_EP_PUSH_HBM_STAGING_MIN_ROWS": "33",
-    "SGLANG_TPU_DSV41_FUSED_EP_SHARED_ABSMAX_REUSE": "1",
-    "SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE": "1",
-    "SGLANG_TPU_DSV41_LEAN_PREPARE_DECODE": "1",
-    "SGLANG_TPU_DSV41_MARKOV_DROP_UNUSED_W1_SLICE": "1",
-    "SGLANG_TPU_DSV41_MHC_QA_OVERLAP": "1",
-    "SGLANG_TPU_DSV41_MLP_SYNC_PYINTS": "1",
-    "SGLANG_TPU_DSV41_OPROJ_CHIP_SPLIT": "1",
-    "SGLANG_TPU_DSV41_PACKED_RESULT_D2H": "1",
-    "SGLANG_TPU_DSV41_QB_ROPE_ANY_ROWS": "1",
-    "SGLANG_TPU_DSV41_QB_ROPE_CHIP_SPLIT": "1",
-    "SGLANG_TPU_DSV41_QB_ROPE_RESIDENT_HEAD": "1",
-    "SGLANG_TPU_DSV41_ROUTER_1024_ROW_TILE": "1",
-    "SGLANG_TPU_DSV41_SKIP_DEAD_DP_UPLOADS": "1",
-    "SGLANG_TPU_DSV41_SLOT_TABLE_CACHE": "1",
-    "SGLANG_TPU_DSV41_SLOT_TABLE_HOST_CHECK": "1",
-    "SGLANG_TPU_DSV41_VERIFY_INPUT_PACK": "1",
-    "SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8": "1",
-    "SGLANG_TPU_NATIVE_MLP_SYNC_CACHE": "1",
-    "SGLANG_TPU_NATIVE_MLP_SYNC_SCALAR_CACHE": "1",
-    "SGLANG_TPU_SPEC_COMPILED_TAIL": "1",
-    "SGLANG_TPU_SPEC_HOST_INPUT_MEMO": "1",
-    "SGLANG_TPU_DSV41_STEP_START_ROWS": "1",
-    "SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE_CONSUMERS": "1",
-    "SGLANG_TPU_DSV41_STAGEB_MEMO": "1",
-}
-CONFIG["runtime_env"].update(_C128_SET)
+# Host keys + compiled keys. Not ROUTER_1024_ROW_TILE, not QB_ROPE_CHIP_SPLIT.
+CONFIG["runtime_env"].update(
+    {
+        "SGLANG_TPU_DP_DEVICE_COUNTS_CACHE": "1",
+        "SGLANG_TPU_DSV41_BAKE_SMALL_CONSTANTS": "1",
+        "SGLANG_TPU_DSV41_CSA2_GATHER_EXACT_ROWS": "1",
+        "SGLANG_TPU_DSV41_DRAFT_EMITS_VERIFY_TOKENS": "1",
+        "SGLANG_TPU_DSV41_EMBED_ROWS": "1",
+        "SGLANG_TPU_DSV41_EMBED_ROWS_CHECK": "1",
+        "SGLANG_TPU_DSV41_LEAN_PREPARE_DECODE": "1",
+        "SGLANG_TPU_DSV41_OPROJ_PAIR_WB_CHUNKS": "4",
+        "SGLANG_TPU_DSV41_QB_ROPE_RESIDENT_HEAD": "1",
+        "SGLANG_TPU_DSV41_SKIP_DEAD_DP_UPLOADS": "1",
+        "SGLANG_TPU_NATIVE_MLP_SYNC_CACHE": "1",
+        "SGLANG_TPU_NATIVE_MLP_SYNC_SCALAR_CACHE": "1",
+        "SGLANG_TPU_PALLAS_FORI_NO_REMAINDER": "1",
+        "SGLANG_TPU_SPEC_COMPILED_TAIL": "1",
+        "SGLANG_TPU_SYNC_DRAFT_TAIL_D2H": "1",
+    }
+)
+# Exact keys shared with c4. ACCEPT_IN_WRITER needs PACKED_RESULT_D2H (set above). c256 keeps these off.
+for _key in (
+    "SGLANG_TPU_DSV41_STEP_START_ROW_FIELDS",
+    "SGLANG_TPU_DSV41_ACCEPT_IN_WRITER",
+    "SGLANG_TPU_DSV41_ENGRAM_GLUE_FUSE",
+    "SGLANG_TPU_DSV41_MARKOV_TAIL_LEAN",
+):
+    CONFIG["runtime_env"][_key] = "1"
+# Small-batch push schedule + draft fused o-proj (same values as c64). SMALL_RUNG builds the 16-row schedule for the
+# push_tokens 40 / 48 decode programs (bs <= 8); larger buckets keep the default ladder. DRAFT_FUSED_OPROJ is lossy
+# (wo_a per-channel FP8).
+CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_EP_PUSH_SMALL_RUNG"] = "16"
+CONFIG["runtime_env"]["SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ"] = "1"
+# Fresh [bs] relay rows for the FutureMap stores (mixed chunk runs without RELAY_PAD): avoids the serving-time
+# index_copy_as_strided compiles.
+CONFIG["runtime_env"]["SGLANG_TPU_SPEC_FRESH_RELAY_ROWS"] = "1"

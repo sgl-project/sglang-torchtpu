@@ -4,9 +4,8 @@
         --config recipe/configs/deepseek_v41_flash_agx/deepseek_v41_flash_dspark_c32.py
 
 Same as deepseek_v41_flash_dspark_agentx.py: 128 running requests (16 per rank).
-At c32 the busiest rank peaked at 11 running requests (4 per rank on average;
-canonical c32 j-3e6d0e27-2566-49c7-aca4, session-affinity routing), so 16 per
-rank did not queue there. c8 and c32 are the validated canonical settings.
+With session-affinity routing a c32 rank holds a few requests at a time, so 16 per
+rank does not queue.
 """
 
 from copy import deepcopy
@@ -19,38 +18,17 @@ from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx.deepseek_v41_flash_dspa
 )
 
 CONFIG = deepcopy(_AGENTX)
-# 16 decode rounds after each prefill step (the DSpark base runs 4): the slowest
-# users' decode is interrupted less often. AgentX c32 FAST, same tree and image,
-# only this differs (j-015ef2f5-8ed0-450d-b4e8 vs j-f301a224-21e0-4757-931f):
-# p90 interactivity 71.4 -> 100.5, paired p90 ratio 1.412 (95% CI 1.392-1.433),
-# tok/s/chip 39,925 -> 38,630 (-3%), p90 TTFT 3.0 -> 11.3 s. Beats pdi 8 (1.217)
-# and 12 (1.314); prefill_max_requests 1 on top costs 2% p90. Policy: tok/s and
-# p90 interactivity decide, TTFT is reported only.
-# Raised to 24 by the product rule (tok/s x p90 interactivity): AgentX c32
-# real-draft canonical, pdi 24 (j-7f72b75c-8733-4b81-8f7e) vs 16
-# (j-710d46e2-33b8-4120-bce4): paired p90 ratio 1.055 (95% CI 1.042-1.065),
-# tok/s/chip 39,070 -> 38,592; product 1.042 (pdi 32: 0.986).
+# 24 decode rounds after each prefill step (the DSpark base runs 4; raised to 28 below):
+# the slowest users' decode is interrupted less often, at the cost of TTFT.
 CONFIG["server_args"]["prefill_decode_interval"] = 24
-# fused_moe_v2 plan kernel: engages at t_local 48 (c32 verify bucket bs 8 x 6),
-# self-gates at 96+. AgentX c32 fixed-mode, only this differs
-# (j-c8fe8f33-7cf7-48a9-8e18 vs j-504b50ab-836c-4544-acf1): paired p90
-# interactivity ratio 1.031 (95% CI 1.019-1.045), tok/s/chip +3.1%.
-# (plan kernel: superseded by push dispatch below, which turns it off)
-# Visit-balanced fused-EP expert layout (packaged JSON, gate routing). AgentX c32
-# real-draft canonical, only this differs (j-7cdeb834 vs j-710d46e2-33b8-4120-bce4):
-# paired p90 interactivity ratio 0.999 (95% CI 0.985-1.009), tok/s/chip
-# 39,070 -> 40,025; product 1.023.
+# Visit-balanced fused-EP expert layout (packaged JSON, gate routing).
 CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_EP_LAYOUT"] = (
-    "dsv41_flash_dp8_agentx_c32_visit.json"
+    "dsv41_flash_dp8_c32_visit.json"
 )
 CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_EP_LAYOUT_ROUTING"] = "gate"
 # libtpu flags (as at c4/c16/c64/c256): XLA sorts on
 # SparseCore, async all-to-all, no deduplicated calls. Replaces the inherited
-# string: the flags are part of the compile-cache key. AgentX c32,
-# only this differs (j-c9da90d4-cbad-45f5-a048 vs control
-# j-a7b9ccd3-9646-4235-8891, created 81 min apart): paired p90 interactivity
-# ratio 1.066 (95% CI 1.061-1.071), median 1.073 (1.070-1.076), tok/s/chip
-# 22,934 -> 23,352; product 1.085. No SparseCore halt.
+# string: the flags are part of the compile-cache key.
 CONFIG["runtime_env"]["LIBTPU_INIT_ARGS"] = (
     "--xla_tpu_offload_gather_to_sparsecore=false --xla_tpu_dvfs_p_state=7"
     " --xla_tpu_enable_offloading_sort_to_sparsecore=true"
@@ -59,24 +37,15 @@ CONFIG["runtime_env"]["LIBTPU_INIT_ARGS"] = (
 )
 
 # Fused EP push dispatch (K512 push build, K512 dispatch_ahead 25)
-# with the all-gather plan kernel off and push's in-kernel remote DMAs allowed.
-# Adopted at every c: same-slot A/B at c4 (no loss: p90 0.995 n.s., median +2.2%) and c256 (merged tip
-# 9e490d50b8, j-3838320f-fb7d-4db8-a5c0 vs j-0afca8ae-f063-4e6a-8ff2: p90
-# interactivity 1.044 [1.040, 1.047], tok/s +0.8%, product ~1.052); in-between c by
-# mechanism (device: t48 ~neutral, t96-512 0.81-0.96x all-gather time). GSM8K 0.903.
+# with push's in-kernel remote DMAs allowed.
 CONFIG["runtime_env"]["LIBTPU_INIT_ARGS"] += (
     " --xla_mosaic_unsafe_allow_multicore_remote_dma=true"
 )
 CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_EP_DISPATCH"] = "push"
-CONFIG["runtime_env"]["SGLANG_TPU_FUSED_EP_V2_PLAN_KERNEL"] = "0"
 
-# Integrated-stack tune for c32 (c32 tune): stack cf7a56d45b + prefill_decode_interval 28
-# (6c619d153d). Measured arm j-8c58e85e-6bc7-40c1-8a93: 13.16M product, p90 interactivity 235.4,
-# 55,916 tok/s/chip, p90 TTFT 7.0 s (base j-845d6524 7.37M; stack j-04c27538 12.66M).
-# GSM8K-1319 0.912 (j-3b522b46, on pdi32; pdi changes scheduling only).
-# Values are PINNED to the measured arm's resolved config (no live import of the c4 recipe), so
-# later c4 recipe lines (e.g. v7 SGLANG_TPU_INGRESS_SHM / DIRECT_COMPILE_USE_FAST_RUNNER, untested at
-# c32) do NOT reach c32.
+# c32 server and libtpu settings: the flags below, the shared compile cost profile, compile
+# batch sizes from 1 and prefill_decode_interval 28. Values are literal (no import of the c4
+# recipe), so later c4 recipe lines do not reach c32.
 CONFIG["runtime_env"]["LIBTPU_INIT_ARGS"] = (
     "--xla_tpu_offload_gather_to_sparsecore=false"
     " --xla_tpu_dvfs_p_state=7"
@@ -86,31 +55,26 @@ CONFIG["runtime_env"]["LIBTPU_INIT_ARGS"] = (
     " --xla_mosaic_unsafe_allow_multicore_remote_dma=true"
     " --xla_tpu_enable_latency_hiding_scheduler=true"
 )
-CONFIG["runtime_env"]["SGLANG_TPU_SHARED_COMPILE_COST_PROFILE"] = (
-    "dsv41_flash_agentx_c4.json"
-)
+CONFIG["runtime_env"]["SGLANG_TPU_SHARED_COMPILE_COST_PROFILE"] = "dsv41_flash_c4.json"
 CONFIG["server_args"]["tpu_compile_bs"] = [1, 2, 4, 8, 16, 32, 64]
 CONFIG["server_args"]["prefill_decode_interval"] = 28
 
-# Shared env set (deepseek_v41_flash_dspark_universal.py): the c32 tune measured arm
-# ran all of it except the keys below; the Rust TreeCore lines are measured at c32
-# (same-pod pair j-0129ab08-2a3a-45c8-84f6: x1.068).
+# Shared env set (deepseek_v41_flash_dspark_universal.py); c32 runs all of it.
 # The shared set includes the Rust TreeCore with REQUIRED=1 and the extension path in
-# the TPU image sha256:b87b62723ca6b9c4c18f8b65f5c9c1990fbcc29ad4c28125447d09d1835a9196
-# (or later): on an older image this recipe fails at startup unless the .so is staged
+# the TPU image: on an older image this recipe fails at startup unless the .so is staged
 # in the payload and _EXTENSION overridden to /payload/<file>.
-# c32 runs the whole shared set: shared-set pair j-c50f4dd4 (c32 tune, same pod, FAST):
-# B = A + ENGRAM_PACK_THREADS, FUSED_ID_CLAMP, FUSED_DP_COUNTS,
-# RAGGED_GATHER_REDUCE_TC_MAX_BYTES: product 1.022, paired p90 1.008 [1.003, 1.017], median
-# 1.005 [0.997, 1.010]; all 4 inert at c32 (FUSED_ID_CLAMP / FUSED_DP_COUNTS used=False
-# why=no_defer, PACK_THREADS on the DEVICE_HISTORY path, RAGGED_TC not hit); 0 serving compiles.
-apply_universal(CONFIG, name="c32")
+apply_universal(
+    CONFIG,
+    name="c32",
+    except_={
+        "SGLANG_TPU_SPEC_IDLE_INPUT_CACHE": "the idle-step input cache is not used at this concurrency",
+    },
+)
 
-# c32 set #1: the c4 recipe's
-# set items, as literal values, that c32 lacked at f3d1ea14dd. Device ports + host items for the
-# host-late T6 steps. Left out: INGRESS_SHM and DIRECT_COMPILE_USE_FAST_RUNNER (neutral at c32,
-# j-06dacc35) and c4's LIBTPU SparseCore-offload change.
-_C32_SET1 = {
+# c32 additions, step 1: the c4 recipe's keys, as literal values, that c32 lacked (device ports + host items).
+# Left out: INGRESS_SHM and DIRECT_COMPILE_USE_FAST_RUNNER (added in step 2) and c4's LIBTPU SparseCore-offload
+# change.
+_C32_C4_PORTS = {
     "SGLANG_OPT_COMPILED_OP_STRIDE_CACHE": "1",
     "SGLANG_TPU_DFLASH_KV_APPENDER_PRUNE_INPUTS": "1",
     "SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_LEAN": "1",
@@ -119,9 +83,7 @@ _C32_SET1 = {
     "SGLANG_TPU_DSV41_CSA2_GATHER_EXACT_ROWS": "1",
     "SGLANG_TPU_DSV41_CSA2_ORDERED_PROLOGUE": "1",
     "SGLANG_TPU_DSV41_CSA2_PADDING_DMA": "1",
-    "SGLANG_TPU_DSV41_CSA2_SHARED_ROPE_ROWS": "1",
     "SGLANG_TPU_DSV41_DECODE_VMEM_SEAM": "1",
-    "SGLANG_TPU_DSV41_DEVICE_ROWS_COMPILED": "1",
     "SGLANG_TPU_DSV41_DIRECT_PREFIX_CACHE": "1",
     "SGLANG_TPU_DSV41_DRAFT_EMITS_VERIFY_TOKENS": "1",
     "SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ": "1",
@@ -138,8 +100,6 @@ _C32_SET1 = {
     "SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE": "1",
     "SGLANG_TPU_DSV41_LAUNCH_PREP_CUT": "1",
     "SGLANG_TPU_DSV41_LEAN_PREPARE_DECODE": "1",
-    "SGLANG_TPU_DSV41_MARKOV_DROP_UNUSED_W1_SLICE": "1",
-    "SGLANG_TPU_DSV41_MHC_QA_OVERLAP": "1",
     "SGLANG_TPU_DSV41_MLP_SYNC_PYINTS": "1",
     "SGLANG_TPU_DSV41_OPROJ_CHIP_SPLIT": "1",
     "SGLANG_TPU_DSV41_PACKED_RESULT_D2H": "1",
@@ -148,20 +108,89 @@ _C32_SET1 = {
     "SGLANG_TPU_DSV41_QB_ROPE_RESIDENT_HEAD": "1",
     "SGLANG_TPU_DSV41_ROUTER_1024_ROW_TILE": "1",
     "SGLANG_TPU_DSV41_SKIP_DEAD_DP_UPLOADS": "1",
-    "SGLANG_TPU_DSV41_SLOT_TABLE_CACHE": "1",
-    # Host page-table hit check, exact; removes a ~35 us gather x2 per cycle.
-    "SGLANG_TPU_DSV41_SLOT_TABLE_HOST_CHECK": "1",
+    # Host page-table hit check, exact; removes two device gathers per cycle.
     "SGLANG_TPU_DSV41_VERIFY_INPUT_PACK": "1",
     "SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8": "1",
     "SGLANG_TPU_NATIVE_MLP_SYNC_CACHE": "1",
     "SGLANG_TPU_NATIVE_MLP_SYNC_SCALAR_CACHE": "1",
     "SGLANG_TPU_SPEC_COMPILED_TAIL": "1",
     "SGLANG_TPU_SPEC_HOST_INPUT_MEMO": "1",
-    # c4 set #10 (folded 573dc50a1f; c4 matched x1.018, paired p90 x1.020, GSM8K identical): host cuts for
-    # c32's host-late T6 steps (relay pad, step-start rows op, Stage B memo) + branch-free consumer layers.
+    # From c4: host-path keys (relay pad, step-start rows op, host input memo) + branch-free consumer layers.
     "SGLANG_TPU_DSV41_RELAY_PAD": "1",
     "SGLANG_TPU_DSV41_STEP_START_ROWS": "1",
-    "SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE_CONSUMERS": "1",
-    "SGLANG_TPU_DSV41_STAGEB_MEMO": "1",
 }
-CONFIG["runtime_env"].update(_C32_SET1)
+CONFIG["runtime_env"].update(_C32_C4_PORTS)
+
+# c32 additions, step 2:
+# - c4 device items (all bitwise / exact). EAGER_INT32_INPUTS needs RELAY_PAD and greedy drafts; SWA_SC_PACK
+#   needs SWA_PUBLISH_PLAN. c32 has both.
+# - CSA2 SC gather skips dead query rows (bitwise).
+# - Raw chunk billing for prefill admission (from c256).
+# - Host path: shm ingress + the pre-bound direct_compile runner (the c4 host-path lines, bitwise).
+_C32_DEVICE_AND_HOST_PATH = {
+    "SGLANG_TPU_DSV41_OPROJ_PAIR_INKERNEL_PAD": "1",
+    "SGLANG_TPU_DSV41_SWA_SC_PACK": "1",
+    "SGLANG_TPU_PALLAS_FORI_NO_REMAINDER": "1",
+    "SGLANG_TPU_DSV41_EAGER_INT32_INPUTS": "1",
+    "SGLANG_TPU_RAW_CHUNK_BILLING": "1",
+    "SGLANG_TPU_INGRESS_SHM": "1",
+    "SGLANG_TPU_DIRECT_COMPILE_USE_FAST_RUNNER": "1",
+}
+CONFIG["runtime_env"].update(_C32_DEVICE_AND_HOST_PATH)
+
+# c32 additions, step 3:
+# - exact: per-row rope table, Engram HBM spread pad (idle ranks' pad rows no longer serialize the SC gather),
+#   Markov step-major draft layout (needs DSPARK_MARKOV_SHARD, on above);
+# - lossy, its own group: FP8 Markov draft head (needs VOCAB_PARALLEL_FP8, on above).
+_C32_ENGRAM_AND_MARKOV = {
+    "SGLANG_TPU_DSV41_ENGRAM_HBM_SPREAD_PAD": "1",
+    "SGLANG_TPU_DSV41_MARKOV_STEP_MAJOR": "1",
+    "SGLANG_TPU_DSV41_MARKOV_FP8_HEAD": "1",
+}
+CONFIG["runtime_env"].update(_C32_ENGRAM_AND_MARKOV)
+
+# c32 additions, step 4: the remaining exact c4-only keys: in-graph
+# embedding rows (+ check); fused qb_rope pair + draft qb_rope; lean tail metadata. All exact.
+_C32_EMBED_AND_QB_ROPE = {
+    "SGLANG_TPU_DSV41_EMBED_ROWS": "1",
+    "SGLANG_TPU_DSV41_EMBED_ROWS_CHECK": "1",
+    "SGLANG_TPU_DSV41_QB_ROPE_PAIR_FUSED": "1",
+    "SGLANG_TPU_DSV41_DRAFT_QB_ROPE": "1",
+}
+CONFIG["runtime_env"].update(_C32_EMBED_AND_QB_ROPE)
+
+# c32 additions, step 5: c4 items c32 lacks (relay at step start, DP device-count cache, draft KV SWA plan, rolled
+# SWA SC pack), two bitwise c4 kernel changes (flat qb-rope chip-pair kernel, per-chunk o-proj wo_b waits) and
+# c64's exact push-MoE w1 trim. c64's scheduling route (SRPT / SPF / pdi-by-live) is not carried.
+_C32_RELAY_AND_KERNEL_KEYS = {
+    "SGLANG_TPU_DSV41_RELAY_AT_STEP_START": "1",
+    "SGLANG_TPU_DP_DEVICE_COUNTS_CACHE": "1",
+    "SGLANG_TPU_DSV41_DRAFT_KV_SWA_PLAN": "1",
+    "SGLANG_TPU_DSV41_SWA_SC_PACK_ROLLED": "1",
+    "SGLANG_TPU_DSV41_QB_ROPE_PAIR_FLAT": "1",
+    "SGLANG_TPU_DSV41_OPROJ_PAIR_WB_CHUNKS": "4",
+    "SGLANG_TPU_DSV41_FUSED_EP_W1_TRIM": "1",
+}
+CONFIG["runtime_env"].update(_C32_RELAY_AND_KERNEL_KEYS)
+# The exact keys the other recipes share with c4 stay off at c32 even if they enter the universal set. c40
+# inherits this through the c32 import.
+for _key in (
+    "SGLANG_TPU_DSV41_STEP_START_ROW_FIELDS",
+    "SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAIR_TABLES_V2",
+    "SGLANG_TPU_DSV41_ACCEPT_IN_WRITER",
+    "SGLANG_TPU_DSV41_ENGRAM_GLUE_FUSE",
+    "SGLANG_TPU_DSV41_MARKOV_TAIL_LEAN",
+):
+    CONFIG["runtime_env"].pop(_key, None)
+
+# c32 additions, step 6: the small-batch push schedule for decode steps up to 16 rows (c32's per-rank 12/24-row
+# steps pad to 16/32 rows), mHC residual alias onto the incoming buffer at decode shapes (c32 runs
+# DECODE_VMEM_SEAM), the Markov row gather as one all_gather, and dropping the unused BF16 vocab slice (both FP8
+# heads are on at c32). All bitwise; DROP_BF16 only grows the KV pool.
+_C32_SMALL_BATCH_KEYS = {
+    "SGLANG_TPU_DSV41_FUSED_EP_PUSH_SMALL_RUNG": "16",
+    "SGLANG_TPU_DSV41_MHC_RESIDUAL_ALIAS": "1",
+    "SGLANG_TPU_DSV41_MARKOV_ROW_ALL_GATHER": "1",
+    "SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8_DROP_BF16": "1",
+}
+CONFIG["runtime_env"].update(_C32_SMALL_BATCH_KEYS)

@@ -18,13 +18,18 @@ from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx import (  # noqa: E402
 )
 
 PACKAGE = "benchmark.tpu.recipe.configs.deepseek_v41_flash_agx"
-RECIPES = ("c4", "c8", "c16", "c32", "c64", "c128", "c256")
-# Per-c recipes outside the universal-set scope (not a sweep point).
-OUT_OF_SCOPE = ()
+RECIPES = ("c4", "c16", "c32", "c64", "c128", "c256")
+# Per-c recipes outside the universal-set scope: c40 is an off-grid variant of c32; c4 and c8 are layout 2
+# (layout2_c4 / layout2_c8 + the layout-2 env), not built from the DP8 universal set; c1 is the c4 layout-2 recipe
+# sized for one request; c8_dp8 is the previous DP8 c8 recipe.
+OUT_OF_SCOPE = ("c1", "c4", "c8", "c8_dp8", "c40")
+# The universal-set check at c4 covers the DP8 c4 recipe, kept as dspark_c4_dp8 (it registers name "c4").
+RECIPE_MODULES = {"c4": "c4_dp8"}
 
 
 def _recipe(name):
-    return importlib.import_module(f"{PACKAGE}.deepseek_v41_flash_dspark_{name}")
+    module = RECIPE_MODULES.get(name, name)
+    return importlib.import_module(f"{PACKAGE}.deepseek_v41_flash_dspark_{module}")
 
 
 class TestUniversalRecipes(unittest.TestCase):
@@ -46,10 +51,11 @@ class TestUniversalRecipes(unittest.TestCase):
     def test_every_per_c_recipe_is_in_scope_or_listed(self):
         recipe_dir = ROOT / PACKAGE.replace(".", "/")
         found = {
-            p.stem.rsplit("_", 1)[1]
+            p.stem.removeprefix("deepseek_v41_flash_dspark_")
             for p in recipe_dir.glob("deepseek_v41_flash_dspark_c*.py")
         }
-        self.assertEqual(found, set(RECIPES) | set(OUT_OF_SCOPE))
+        expected = {RECIPE_MODULES.get(n, n) for n in RECIPES} | set(OUT_OF_SCOPE)
+        self.assertEqual(found, expected)
 
     def test_spf_coupled_keys_follow_spf(self):
         for name in RECIPES:
@@ -69,17 +75,6 @@ class TestUniversalRecipes(unittest.TestCase):
             with self.subTest(recipe=name):
                 excepted = keys & set(universal.UNIVERSAL_EXCEPTIONS[name])
                 self.assertIn(excepted, (set(), keys))
-
-    def test_v7_host_cuts_are_per_c(self):
-        v7 = ("SGLANG_TPU_INGRESS_SHM", "SGLANG_TPU_DIRECT_COMPILE_USE_FAST_RUNNER")
-        for key in v7:
-            self.assertNotIn(key, universal.UNIVERSAL_RUNTIME_ENV)
-        for name in RECIPES:
-            with self.subTest(recipe=name):
-                env = _recipe(name).CONFIG["runtime_env"]
-                on = name in ("c4", "c8", "c16", "c256")
-                for key in v7:
-                    self.assertEqual(env.get(key) == "1", on, key)
 
     def test_every_exception_has_a_reason(self):
         for name in RECIPES:

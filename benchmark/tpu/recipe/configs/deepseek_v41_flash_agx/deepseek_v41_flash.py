@@ -33,11 +33,10 @@ CONFIG["server_args"].update(
         "attention_backend": "dsv4",
         "page_size": 256,
         "kv_cache_dtype": "bfloat16",
-        # Served AgentX traces at 1M (prompts up to 507k tokens) with a 21.1M-token
-        # KV pool per worker and ~13 GB HBM left after precompile.
+        # AgentX prompts reach ~1M tokens.
         "context_length": 1048576,
         # Global values, divided by attn_dp_size (8): 64 requests and 1024
-        # prefill tokens per worker, as in the 1M AgentX runs.
+        # prefill tokens per worker.
         "max_running_requests": 512,
         "chunked_prefill_size": 8192,
         # Per scheduler step, not divided by attn_dp_size.
@@ -71,8 +70,8 @@ CONFIG["runtime_env"].update(
         "TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS": "false",
         "OMP_NUM_THREADS": "4",
         # The checker syncs before a compiled call whenever its tier-1 miss counter
-        # moved, waiting out the in-flight program: 0.6-10.7 ms per DSpark decode
-        # step in probes. Set it to "1" to find serving-time recompiles.
+        # moved, waiting out the in-flight program, which stalls each DSpark decode
+        # step. Set it to "1" to find serving-time recompiles.
         "SGLANG_TPU_CHECK_RECOMPILATION": "0",
         # One Engram table in host memory, shared by the 8 ranks.
         "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE": "1",

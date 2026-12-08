@@ -135,7 +135,6 @@ def _artifact(case, flag):
             tensor_inputs_traced_shapes=shapes,
             output_treespec=tree_util.tree_structure(0),
             output_count=1,
-            rebind_kv=False,
         )
 
 

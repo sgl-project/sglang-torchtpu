@@ -6,22 +6,11 @@
 The deepseek_v41_flash.py deployment with DSpark on the
 experimental TPU spec worker: the target and draft graphs are traced by the
 direct tracer and each compiled once on an owner rank (--use-spmd-compile).
-The draft's MoE shards over the target's EP8 group (~1.6 GB/device).
-VERIFY_SPMD_SAFE=1 passed on all 8 ranks for the target graphs; the four
-draft block graphs share the compile too, and every rank's accept length
-matched the per-rank compile (4.2-4.6).
-
-Measured at 103k on one tpu7x-8 with MODEL=gs://... (weights and Engram
-streamed from object storage, tokenizer from a local copy), cold compile
-caches: ready in 10.5 min; 1024 in / 1024 out random-ids c64 1782 tok/s and
-c128 2999 tok/s at accept length 4.3-4.4.
-
-At 1M with the radix cache and SWA bounded replay: ready in 12 min, 18.5M-token
-KV pool per worker, ~15.8 GB HBM left after precompile. GSM8K 1319 (5-shot,
-c128) 0.906 at accept length 3.5 (0.911 with 2048 prefill tokens per worker,
-the same as at 103k without the radix cache). AgentX traces with 128 running
-requests, accept length simulated at 3.51: c8 6179 and c32 12348 output
-tok/s/chip.
+The draft's MoE shards over the target's EP8 group (~1.6 GB/device). The
+target graphs and the four draft block graphs are SPMD-safe
+(VERIFY_SPMD_SAFE=1 checks every rank), so they share the owner-rank compile.
+MODEL may point at object storage (gs://...); weights and Engram tables stream
+from it.
 """
 
 import os
@@ -42,13 +31,9 @@ CONFIG["server_args"].update(
         # ~280 MB short of HBM at load; 0.83 loads every graph.
         "mem_fraction_static": 0.83,
         # Under attention DP any rank's prefill chunk stalls all 8 ranks' spec
-        # decode. The prefill delayer batched lone prefills (random 1k/1k c64:
-        # 1004 -> 1900 tok/s) but on AgentX it only adds TTFT: it holds a lone
-        # request up to 30 passes, re-matching its prefix each pass. Instead,
-        # run 4 decode rounds after each prefill step. AgentX FAST, same pod
-        # (j-1b901cb8-32f5-4331-ba04), vs delayer on: c32 +30% tok/s, +160%
-        # p90 interactivity, p90 TTFT +10%; c8 +4% tok/s, -6% p90, p90 TTFT
-        # -30%.
+        # decode. The prefill delayer holds a lone request up to 30 passes,
+        # re-matching its prefix each pass, which only adds TTFT on agentic
+        # traffic. Instead, run 4 decode rounds after each prefill step.
         "enable_prefill_delayer": False,
         "prefill_decode_interval": 4,
         # Keeps only request-owned SWA windows, so prefix hits replay the
@@ -92,19 +77,11 @@ CONFIG["runtime_env"].update(
         "SGLANG_TPU_DSV41_PACKED_METADATA": "1",
         "SGLANG_TPU_SPEC_PREBUILD_SLOT_METADATA": "1",
         "SGLANG_TPU_SPEC_DEVICE_ROWS": "1",
-        # direct_compile: rebind the live KV-pool tensors to the forward's donated
-        # outputs instead of copying them back (host saving; bit-identical).
-        "SGLANG_TPU_DIRECT_COMPILE_REBIND_KV": "1",
-        # Skip re-validating prompt ids the server itself rendered (host ingest; exact).
-        "SGLANG_TPU_SKIP_SERVER_PROMPT_VOCAB_CHECK": "1",
-        # DSpark verify attends the request-window SWA rings directly (exact):
-        # products c4 1.032, c32 1.093, c256 1.182.
+        # DSpark verify attends the request-window SWA rings directly (exact).
         "SGLANG_TPU_DSV41_VERIFY_SWA_RING": "1",
         # mHC flat stream collapse: sum the four column slices instead of an FP32
         # [T, 4, D] reduce (bitwise).
         "SGLANG_TPU_DSV41_MHC_FLAT_COLLAPSE": "1",
-        # Spec device rows: one packed host-to-device copy per metadata build (exact).
-        "SGLANG_TPU_DSV41_PACKED_ROW_UPLOAD": "1",
     }
 )
 
