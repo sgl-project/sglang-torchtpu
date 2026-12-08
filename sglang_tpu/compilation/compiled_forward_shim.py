@@ -9,6 +9,7 @@ padded decoder outputs back to real request shapes.
 
 from __future__ import annotations
 
+import collections
 import functools
 import inspect
 import time
@@ -281,31 +282,10 @@ def _dp_attn_select_bucket_shape(
         or forward_batch.forward_mode.is_draft_extend_v2()
     )
 
-    mixed_verify = getattr(forward_batch, "mixed_verify", None)
     group_is_decode = is_decode or (
         is_idle and not getattr(forward_batch, "is_extend_in_batch", False)
     )
-    if mixed_verify is not None:
-        # A mixed prefill + verify step (sglang.srt.speculative.mixed_verify),
-        # checked first because a verify-only or idle rank joins it too: the
-        # extend cap of prompt requests plus the verify request bucket every
-        # rank derives from the gathered counts. The plan is an attribute the
-        # spec worker sets on the batch, not a dataclass field, so the compiled
-        # pytree never carries it.
-        from sglang_tpu.experimental.speculative.mixed_step import (
-            mixed_min_token_rows,
-        )
-
-        pad_b = _mixed_verify_batch_rows(mixed_verify, t_bucketer, b_bucketer)
-        pad_t = t_bucketer.next_bucket(
-            max(
-                real_q,
-                max_tokens_per_rank,
-                pad_b,
-                min(mixed_min_token_rows(), t_bucketer.max_val),
-            )
-        )
-    elif group_is_decode:
+    if group_is_decode:
         # Decode runs one query token per sequence, so the token axis equals
         # the batch axis and both pad with the bs bucketer (decode graphs are
         # precompiled at (bs, bs) shapes). pad_b also uses max_tokens_per_rank
@@ -333,30 +313,6 @@ def _dp_attn_select_bucket_shape(
         pad_b = _extend_batch_cap(t_bucketer, b_bucketer)
         pad_t = t_bucketer.next_bucket(max(real_q, max_tokens_per_rank, pad_b))
     return pad_t, pad_b
-
-
-def mixed_verify_caps(
-    plan, t_bucketer: Bucketer, b_bucketer: Bucketer
-) -> tuple[int, int]:
-    """(prompt request cap, verify request bucket) of a mixed prefill + verify
-    forward under attention DP, the same on every rank. The prompt cap is the
-    DP-attention extend cap (no --prefill-max-requests cap, as DP extends pad)."""
-    from sglang.srt.runtime_context import get_parallel
-    from sglang.srt.speculative.mixed_verify import verify_bucket
-
-    pad_bv = verify_bucket(
-        plan.global_verify_bs,
-        attn_tp_size=get_parallel().attn_tp_size,
-        b_bucket=b_bucketer.next_bucket,
-    )
-    return _extend_batch_cap(t_bucketer, b_bucketer), pad_bv
-
-
-def _mixed_verify_batch_rows(plan, t_bucketer: Bucketer, b_bucketer: Bucketer) -> int:
-    """Batch rows of a mixed prefill + verify forward: the prompt cap, then the
-    verify request bucket."""
-    ext_cap, pad_bv = mixed_verify_caps(plan, t_bucketer, b_bucketer)
-    return ext_cap + pad_bv
 
 
 def _dp_attn_apply_bucket_metadata(
@@ -409,14 +365,67 @@ def _dp_attn_device_counts(forward_batch) -> None:
         else forward_batch.seq_lens.device
     )
     counts = forward_batch.global_num_tokens_cpu
+    rows = forward_batch.global_num_tokens_for_logprob_cpu
+    if envs.SGLANG_TPU_DP_DEVICE_COUNTS_CACHE.get():
+        forward_batch.global_num_tokens_gpu = _cached_device_counts(
+            "tokens", len(counts), counts[0], device
+        )
+        if rows is not None:
+            forward_batch.global_num_tokens_for_logprob_gpu = _cached_device_counts(
+                "logprob", len(rows), rows[0], device
+            )
+        return
     forward_batch.global_num_tokens_gpu = torch.full(
         (len(counts),), counts[0], dtype=torch.int64, device=device
     )
-    rows = forward_batch.global_num_tokens_for_logprob_cpu
     if rows is not None:
         forward_batch.global_num_tokens_for_logprob_gpu = torch.full(
             (len(rows),), rows[0], dtype=torch.int64, device=device
         )
+
+
+# SGLANG_TPU_DP_DEVICE_COUNTS_CACHE: (field, dp, count, device) -> (tensor,
+# its _version when cached). Per field: equal counts (a verify's tokens and
+# logprob rows) stay two tensors (the tracer's alias guard). LRU-bounded.
+#
+# Sharing is safe because every consumer only reads these tensors: DP gather /
+# scatter offsets (layers/dp_attention.py: cumsum, indexing), logits metadata
+# (layers/logits_processor.py: cumsum, indexing) and the compiled forwards,
+# which take them as plain inputs (direct_compile donates only the KV-pool
+# inputs, direct_compile.py donated_inputs); decoder_swa_bounded_replay rebinds
+# the field to a new tensor instead of writing it. The only in-place writer,
+# prepare_mlp_sync_batch's copy (forward_batch_info.py), writes the policy's
+# tensors before the shim replaces them. The _version check is retrospective
+# (a later lookup never reuses a written tensor), not write protection for a
+# forward already holding it.
+_DEVICE_COUNTS: collections.OrderedDict[tuple, tuple[torch.Tensor, int]] = (
+    collections.OrderedDict()
+)
+_MAX_DEVICE_COUNTS = 64
+_DEVICE_COUNTS_LOGGED: list = []
+
+
+def _cached_device_counts(field: str, dp: int, count: int, device) -> torch.Tensor:
+    """[dp] int64 ``count`` on ``device``, uploaded once per key: the values a
+    device fill (torch.full) gives, in a buffer of its own that every forward of
+    the bucket reads. A tensor written in place since (its _version moved) is
+    never reused."""
+    key = (field, int(dp), int(count), str(device))
+    hit = _DEVICE_COUNTS.get(key)
+    if hit is not None and hit[0]._version == hit[1]:
+        _DEVICE_COUNTS.move_to_end(key)
+        return hit[0]
+    _DEVICE_COUNTS.pop(key, None)
+    while len(_DEVICE_COUNTS) >= _MAX_DEVICE_COUNTS:
+        _DEVICE_COUNTS.popitem(last=False)
+    # A normal tensor even under inference mode: it keeps a version counter.
+    with torch.inference_mode(False):
+        tensor = upload(torch.full((int(dp),), int(count), dtype=torch.int64), device)
+    _DEVICE_COUNTS[key] = (tensor, tensor._version)
+    if not _DEVICE_COUNTS_LOGGED:
+        _DEVICE_COUNTS_LOGGED.append(True)
+        logger.info("site=dp_device_counts_cache used=True")
+    return tensor
 
 
 def _dp_attn_compute_padding(
@@ -816,8 +825,13 @@ def _pad_batch_fields(
     # prompt lengths would make one per combination, which warm-up cannot cover.
     fuse = _fuses_padding(forward_batch.forward_mode)
     assert fuse or not dp_device_counts
+    # SGLANG_TPU_DP_DEVICE_COUNTS_CACHE: cached counts (an upload on a miss)
+    # are taken before the region, as other uploads are.
+    cached_counts = dp_device_counts and envs.SGLANG_TPU_DP_DEVICE_COUNTS_CACHE.get()
+    if cached_counts:
+        _dp_attn_device_counts(forward_batch)
     with fused_eager_ops(fuse) as fused:
-        if dp_device_counts:
+        if dp_device_counts and not cached_counts:
             _dp_attn_device_counts(forward_batch)
         if pad_t is not None:
             _pad_token_fields(forward_batch, pad_t, is_draft_extend_v2)
@@ -1500,6 +1514,7 @@ def reconcile_tpu_batch_limits(
     max_running_requests: int | None,
     attn_dp_size: int = 1,
     attn_tp_size: int = 1,
+    server_args: Any = None,
 ) -> tuple[int, Optional[List[int]], int]:
     """Make the TPU compile grid cover scheduler concurrency without dead shapes.
 
@@ -1539,7 +1554,15 @@ def reconcile_tpu_batch_limits(
     if per_worker_mrr is None:
         per_worker_mrr = tcmb
         max_running_requests = tcmb * attn_dp_size
-    per_worker_rows = ceil_align(per_worker_mrr, attn_tp_size)
+    from sglang_tpu.attn_tp_runtime import attn_tp_request_align
+
+    # At argument resolution (server_args given) the runtime parallel namespace
+    # is not published yet: align to the attention-TP size (the TP8 layout is
+    # decided at runtime).
+    align = (
+        attn_tp_size if server_args is not None else attn_tp_request_align(attn_tp_size)
+    )
+    per_worker_rows = ceil_align(per_worker_mrr, align)
     tcmb = max(tcmb, per_worker_rows)
 
     if tpu_compile_bs and max(tpu_compile_bs) < per_worker_rows:
@@ -1602,23 +1625,4 @@ def build_bucketers(
             name="BatchSizeBucketer", min_val=1, max_val=max_b, power=2
         )
 
-    from sglang.srt.speculative.mixed_verify import mixed_verify_enabled
-
-    if mixed_verify_enabled():
-        check_mixed_verify_grid(token_bucketer, bs_bucketer)
     return token_bucketer, bs_bucketer
-
-
-def check_mixed_verify_grid(t_bucketer: Bucketer, b_bucketer: Bucketer) -> None:
-    """A mixed prefill + verify forward pads its batch dim to the prompt cap plus
-    up to the largest batch bucket of verify requests, and its token dim to at
-    least that; the token grid must reach it."""
-    ext_cap = _extend_batch_cap(t_bucketer, b_bucketer)
-    rows = ext_cap + b_bucketer.max_val
-    if rows > t_bucketer.max_val:
-        raise ValueError(
-            f"Mixed prefill + verify DP steps pad the batch to {rows} rows "
-            f"(extend cap {ext_cap} + batch bucket {b_bucketer.max_val}), above "
-            f"the largest token bucket {t_bucketer.max_val}; raise the prefill "
-            "token ceiling or lower the batch buckets"
-        )

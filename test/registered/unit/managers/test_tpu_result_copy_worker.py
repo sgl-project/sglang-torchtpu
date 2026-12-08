@@ -99,17 +99,6 @@ def test_query_reports_failed_submission_as_done():
     assert not event.waiting.is_set()
 
 
-def test_worker_error_reaches_consumer_before_event_wait():
-    event = DelayedCopyEvent()
-    submitted = Future()
-    submitted.set_exception(RuntimeError("copy submission failed"))
-    completion = TpuAsyncCopyEvent(event, submitted)
-
-    with pytest.raises(RuntimeError, match="copy submission failed"):
-        completion.synchronize()
-    assert not event.waiting.is_set()
-
-
 def test_worker_preserves_context_and_serializes_copies(monkeypatch):
     scheduler_thread = get_ident()
     private_stream = object()
@@ -393,6 +382,95 @@ def test_sync_draft_tail_needs_copy_draft_tail(monkeypatch):
         assert worker.sync_draft_tail is False
     finally:
         worker.close()
+
+
+def _packed_result():
+    """A result carrying a packed D2H (SGLANG_TPU_DSV41_PACKED_RESULT_D2H)."""
+    result = SimpleNamespace(copy_done=_BoolEvent(), next_draft_input=None)
+    result._tpu_packed_result = SimpleNamespace(tensor=Mock(_base=None))
+    result.copy_to_cpu = lambda *args: result.copy_done.record()
+    return result
+
+
+@pytest.mark.parametrize("sync", [False, True])
+def test_packed_result_copy_honours_sync_draft_tail(monkeypatch, sync):
+    """The packed tensor is the KV-fence tail when a result is packed, so under
+    SGLANG_TPU_SYNC_DRAFT_TAIL_D2H it is copied with the blocking D2H, like the
+    unpacked tail; unset keeps the non-blocking one."""
+    import sglang_tpu.result_copy_worker as rcw
+
+    _fake_tpu_device(monkeypatch)
+    used = {}
+
+    def fake_copy_packed(result, packed, return_logprob, return_hidden_states, d2h):
+        used["d2h"] = d2h
+        host = d2h(packed.tensor)
+        result.copy_done.record()
+        return host
+
+    monkeypatch.setattr(rcw, "copy_packed_result", fake_copy_packed)
+    result = _packed_result()
+    tensor = result._tpu_packed_result.tensor
+    tensor.to.return_value = host = object()
+    monkeypatch.setattr(rcw, "_async_d2h", lambda t: t.to("cpu", non_blocking=True))
+    with tpu_envs.SGLANG_TPU_SYNC_DRAFT_TAIL_D2H.override(sync):
+        worker = TPUAsyncCopyWorker(copy_draft_tail=True)
+    try:
+        worker.submit(result, return_logprob=False, return_hidden_states=False)
+        assert result.copy_done.submitted.result(timeout=5) is host
+    finally:
+        worker.close()
+    assert (used["d2h"] is rcw._sync_d2h) == sync
+    tensor.to.assert_called_once_with("cpu", non_blocking=not sync)
+    assert result.copy_done.event.records == 1
+
+
+def test_packed_sync_copy_failure_reaches_the_consumer(monkeypatch):
+    """A failed synchronous packed copy fails copy_done, as the tail copy does."""
+    _fake_tpu_device(monkeypatch)
+    result = _packed_result()
+    result._tpu_packed_result.tensor.to.side_effect = RuntimeError("D2H failed")
+    with tpu_envs.SGLANG_TPU_SYNC_DRAFT_TAIL_D2H.override(True):
+        worker = TPUAsyncCopyWorker(copy_draft_tail=True)
+    try:
+        worker.submit(result, return_logprob=False, return_hidden_states=False)
+        with pytest.raises(RuntimeError, match="D2H failed"):
+            result.copy_done.submitted.result(timeout=5)
+        assert result.copy_done.query() is True
+        with pytest.raises(RuntimeError, match="D2H failed"):
+            result.copy_done.synchronize()
+    finally:
+        worker.close()
+    assert result.copy_done.event.records == 0  # never recorded over the failure
+
+
+@pytest.mark.parametrize("copy_draft_tail", [False, True])
+@pytest.mark.parametrize("sync", [False, True])
+def test_packed_fallback_copies_the_tail_with_the_sync_policy(
+    monkeypatch, copy_draft_tail, sync
+):
+    """Fields the pack lacks (logprobs): the result is copied unpacked and the
+    packed tensor goes as the tail, blocking iff the sync policy is on; with no
+    fence the tail is not copied."""
+    _fake_tpu_device(monkeypatch)
+    result = _packed_result()
+    result.logits_output = SimpleNamespace(next_token_logprobs=torch.zeros(1))
+    tensor = result._tpu_packed_result.tensor
+    tensor.to.return_value = host = object()
+    with tpu_envs.SGLANG_TPU_SYNC_DRAFT_TAIL_D2H.override(sync):
+        worker = TPUAsyncCopyWorker(copy_draft_tail=copy_draft_tail)
+    try:
+        worker.submit(result, return_logprob=True, return_hidden_states=False)
+        got = result.copy_done.submitted.result(timeout=5)
+    finally:
+        worker.close()
+    if copy_draft_tail:
+        assert got is host
+        tensor.to.assert_called_once_with("cpu", non_blocking=not sync)
+    else:
+        assert got is None
+        tensor.to.assert_not_called()
+    assert result.copy_done.event.records == 1
 
 
 if __name__ == "__main__":

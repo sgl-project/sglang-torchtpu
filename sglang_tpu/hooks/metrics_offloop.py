@@ -3,8 +3,8 @@
 
 Why: core mounts prometheus_client's make_asgi_app with a MultiProcessCollector. Its handler merges every
      process's .db file and encodes the exposition synchronously inside the async handler, so the uvicorn
-     loop that streams tokens stalls for the whole render: 56-96 ms per scrape on DSV4.1 AgentX at c4,
-     which delays the final chunks of a stream and costs up to ~6% p90 interactivity.
+     loop that streams tokens stalls for the whole render (tens of milliseconds per scrape), which
+     delays the final chunks of a stream.
 How: AROUND server_utils.add_prometheus_middleware mounts an ASGI app that hands each scrape to one
      standalone helper process (sglang_tpu/metrics_render_helper.py: stdlib + prometheus_client only,
      rendering with prometheus_client's own _bake_output) and

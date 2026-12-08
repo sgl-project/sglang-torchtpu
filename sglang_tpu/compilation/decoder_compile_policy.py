@@ -596,6 +596,10 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         attn_tp_size: int,
         cp_align_size: int,
     ) -> tuple[list[int], list[int]]:
+        # The DSV4.1 TP8 layout runs replicated rows on every rank: no TP alignment.
+        from sglang_tpu.attn_tp_runtime import attn_tp_request_align
+
+        attn_tp_size = attn_tp_request_align(attn_tp_size)
         (
             global_num_tokens,
             global_num_tokens_for_logprob,
@@ -1647,6 +1651,11 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         """Every input signature serving hands the extend graph, for each warmup grid."""
         return self._extend_input_variants()
 
+    def _extend_serving_variants_at(self, num_tokens: int) -> tuple[str, ...]:
+        """The serving variants warmed at one token bucket (all of them unless a
+        model drops some at large buckets)."""
+        return self._extend_serving_variants()
+
     def _extend_cp_compile_items(self) -> list[tuple[int, int, ForwardMode, str, Any]]:
         """Warmup items of the context-parallel extend family.
 
@@ -1679,7 +1688,7 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             # Mixed steps take the plain signature (decoder replay variants are
             # pure extends only).
             for variant in (
-                self._extend_serving_variants()
+                self._extend_serving_variants_at(num_tokens)
                 if mode == ForwardMode.EXTEND
                 else ("plain",)
             )
@@ -1873,11 +1882,15 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         attn_backend: Any | None = None,
         profile_prefix: int | None = None,
         publish_dsa_topk: bool = False,
+        batch_attrs: dict | None = None,
     ) -> PendingCall | float | None:
         """Run one warmup, defer async execution, or time synchronous profiling.
 
         publish_dsa_topk traces a draft forward that leaves its DSA top-k in
-        spec_info (forward_draft_rows' flag of the same name).
+        spec_info (forward_draft_rows' flag of the same name). batch_attrs: extra
+        attributes set on the warmup batch before its attention metadata is
+        built, as serving sets them (e.g. SGLANG_TPU_DSV41_STEP_START_IN_DRAFT's
+        tpu_step_start / tpu_rows_in_trace).
         """
         self._compiled_extend_variants.add(variant)
         args, kwargs = self._make_warmup_inputs(
@@ -1939,6 +1952,8 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             args = (forward_batch.input_ids, forward_batch.positions, *args[2:])
         forward_batch.logits_output_mode = logits_output_mode
 
+        for name, value in (batch_attrs or {}).items():
+            setattr(forward_batch, name, value)
         forward_attn_backend = attn_backend or self.model_runner.attn_backend
         forward_attn_backend.init_forward_metadata(forward_batch)
 
@@ -2042,11 +2057,15 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         prepare_mlp_sync_batch writes the counts in place; at this uniform MAX_LEN
         bucket, without attention TP/CP alignment, it writes the same values, so
         SGLANG_TPU_DP_COUNT_CACHE keeps one tensor per (field, counts). Per field:
-        one tensor passed as both counts would trip the tracer's alias guard."""
+        one tensor passed as both counts would trip the tracer's alias guard.
+        The DSV4.1 TP8 layout aligns nothing (attn_tp_request_align() == 1), so
+        the cache stays valid there too."""
+        from sglang_tpu.attn_tp_runtime import attn_tp_request_align
+
         parallel = get_parallel()
         if (
             not tpu_envs.SGLANG_TPU_DP_COUNT_CACHE.get()
-            or parallel.attn_tp_size != 1
+            or attn_tp_request_align(parallel.attn_tp_size) != 1
             or parallel.attn_cp_size != 1
         ):
             return self._upload_dp_counts(counts)

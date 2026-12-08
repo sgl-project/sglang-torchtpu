@@ -1457,13 +1457,6 @@ class TestDirectCompile(CustomTestCase):
     def test_preserves_all_model_inputs_by_default_on_tpu(self):
         self._check_model_input_pruning_on_tpu()
 
-    @unittest.skipUnless(_TPU_AVAILABLE, "requires TPU")
-    def test_rebound_kv_state_matches_copy_back_on_tpu(self):
-        """The live pool tensor, rebound to the donated output each call, holds
-        the same values across calls and specializations as the copy_ path."""
-        with tpu_envs.SGLANG_TPU_DIRECT_COMPILE_REBIND_KV.override(True):
-            self._check_model_input_pruning_on_tpu(prune_unused_inputs=True)
-
     def _check_model_input_pruning_on_tpu(self, **compile_options):
         prune_unused_inputs = compile_options.get("prune_unused_inputs", False)
         model = _ModelWithUnusedInputs(device="tpu")
@@ -1993,7 +1986,7 @@ class TestFastRunner(CustomTestCase):
         """SGLANG_TPU_DIRECT_COMPILE_USE_FAST_RUNNER launches through the pre-bound
         runner, never execute, and every output, KV-pool update and callback value
         is bitwise identical to the execute path over repeated calls and shapes,
-        including an async-warmed (late-resolved) executable and KV rebinding."""
+        including an async-warmed (late-resolved) executable."""
         compiler = direct_compile.tpu_torch_compile
 
         def build():
@@ -2024,11 +2017,10 @@ class TestFastRunner(CustomTestCase):
         g = torch.Generator().manual_seed(0)
         values = [torch.randn((bs, 2), generator=g) for bs in (1, 4, 1, 4, 2)]
         runs = {}
-        for rebind, fast in ((r, f) for r in (False, True) for f in (False, True)):
+        for fast in (False, True):
             with (
                 torch.no_grad(),
                 tpu_envs.SGLANG_TPU_DIRECT_COMPILE_USE_FAST_RUNNER.override(fast),
-                tpu_envs.SGLANG_TPU_DIRECT_COMPILE_REBIND_KV.override(rebind),
                 patch.object(compiler, "execute", wraps=compiler.execute) as execute,
             ):
                 compiled, pool, callbacks = build()
@@ -2039,7 +2031,7 @@ class TestFastRunner(CustomTestCase):
                 for value in values[1:]:
                     outs.append(compiled(value.to("tpu")).cpu())
                     pools.append(pool.value.cpu())
-                runs[rebind, fast] = (outs, pools, [c.cpu() for c in callbacks])
+                runs[fast] = (outs, pools, [c.cpu() for c in callbacks])
                 if fast:
                     execute.assert_not_called()
                     self.assertTrue(
@@ -2047,13 +2039,10 @@ class TestFastRunner(CustomTestCase):
                     )
                 else:
                     self.assertEqual(execute.call_count, len(values))
-        for rebind in (False, True):
-            for slow, fast in zip(runs[rebind, False], runs[rebind, True]):
-                self.assertEqual(len(slow), len(fast))
-                for a, b in zip(slow, fast):
-                    self.assertTrue(
-                        torch.equal(a.view(torch.int32), b.view(torch.int32))
-                    )
+        for slow, fast in zip(runs[False], runs[True]):
+            self.assertEqual(len(slow), len(fast))
+            for a, b in zip(slow, fast):
+                self.assertTrue(torch.equal(a.view(torch.int32), b.view(torch.int32)))
 
 
 if __name__ == "__main__":

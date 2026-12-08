@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU check of SGLANG_TPU_DIRECT_COMPILE_KV_SWAP through _CompiledArtifact's public
 call: KV outputs reach the pool by reference swap for tensors only the pool
-holds (the real caller's reference structure, not a unit fake), rebind for an
-outside holder, and the pool values equal the REBIND_KV path's after several
+holds (the real caller's reference structure, not a unit fake), copy_ for an
+outside holder, and the pool values equal the copy_ path's after several
 steps. Runs in a child interpreter that stubs torch_tpu (see the launch-census
 test for why).
 """
@@ -68,8 +68,7 @@ _CHILD = textwrap.dedent(
             self.buffers = list(state)
 
     def artifact(pool, swap):
-        with tpu_envs.SGLANG_TPU_DIRECT_COMPILE_KV_SWAP.override(swap), \
-             tpu_envs.SGLANG_TPU_DIRECT_COMPILE_REBIND_KV.override(True):
+        with tpu_envs.SGLANG_TPU_DIRECT_COMPILE_KV_SWAP.override(swap):
             return dc._CompiledArtifact(
                 executable=object(),
                 model_inputs=(torch.zeros(1),),
@@ -102,7 +101,7 @@ _CHILD = textwrap.dedent(
             "holder_is_pool": holder is pool.buffers[2],
             "sets": pool.sets,
             "handback": None if a.kv_handback is None else
-                [a.kv_handback.swapped, a.kv_handback.rebound, a.kv_handback.copied],
+                [a.kv_handback.swapped, a.kv_handback.copied],
         }
     print("RESULT " + json.dumps(result))
     """
@@ -135,19 +134,19 @@ class TestDirectCompileKVSwap(CustomTestCase):
         super().setUpClass()
         cls.result = _run_child()
 
-    def test_swap_matches_rebind_values(self):
+    def test_swap_matches_copy_values(self):
         off, on = self.result["False"], self.result["True"]
         self.assertEqual(on["values"], off["values"])
         self.assertEqual(on["holder"], off["holder"])
 
     def test_swap_engages_through_the_public_call(self):
         on = self.result["True"]
-        # 5 steps x 6 tensors: the held one rebinds, the rest swap.
-        self.assertEqual(on["handback"], [25, 5, 0])
+        # 5 steps x 6 tensors: the held one copies, the rest swap.
+        self.assertEqual(on["handback"], [25, 5])
         self.assertEqual(on["sets"], 5)
         self.assertTrue(on["holder_is_pool"])
 
-    def test_off_keeps_the_rebind_path(self):
+    def test_off_keeps_the_copy_path(self):
         off = self.result["False"]
         self.assertIsNone(off["handback"])
         self.assertEqual(off["sets"], 0)

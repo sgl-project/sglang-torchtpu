@@ -91,7 +91,6 @@ _CHILD = textwrap.dedent(
                 tensor_inputs_traced_shapes=((3,),),
                 output_treespec=tree_util.tree_structure(0),
                 output_count=1,
-                rebind_kv=False,
             )
 
     def run(a, times):

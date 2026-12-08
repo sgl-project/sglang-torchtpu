@@ -3,8 +3,8 @@
 
 Why: every serving call of a compiled_op helper binds the signature,
      canonicalises each tensor leaf, builds the direct_compile specialization key
-     and looks the artifact up: ≈70–110 µs of host Python per call, ≈6 calls per
-     busy decode cycle on every rank (h6 SET12-HOST item #1, cop_bench).
+     and looks the artifact up: tens of microseconds of host Python per call,
+     several calls per busy decode cycle on every rank.
 How: REPLACE on sglang.srt.compilation.compiled_op.compiled_op_fast_call, the
      core seam the compiled_op wrapper consults on serving calls of the direct
      tracer; registered only with the env set (off: the seam returns None).

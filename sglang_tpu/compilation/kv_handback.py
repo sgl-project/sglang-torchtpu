@@ -1,11 +1,11 @@
 """Hand a compiled step's donated KV outputs back to the KV pool.
 
-``rebind_tensor`` points each live pool tensor at its output through ``.data``,
-so every holder of the old tensor object sees the update. On TPU that costs
-~17-20 us of dispatch per tensor (the busy c4 rank spends ~1.1 ms per cycle on
-~60 of them). When nothing but the pool holds the old tensor, nobody can observe
-its identity, and replacing the pool's own reference (``set_state``) is the same
-update with no tensor op at all.
+``copy_`` writes each output into its live pool tensor, so every holder of the
+old tensor object sees the update. On TPU each copy costs a dispatch, and a
+decode cycle hands back dozens of KV tensors. When nothing
+but the pool holds the old tensor, nobody can observe its identity, and
+replacing the pool's own reference (``set_state``) is the same update with no
+tensor op at all.
 
 Only pools that opt in (``supports_kv_swap = True``) take it: ``get_state``
 must return a fresh list and ``set_state`` must only store the given tensors in
@@ -21,8 +21,7 @@ calibrated on exactly that contract. Per tensor, the swap needs:
   storage offset, device and inference flag, so the pool keeps the layout the
   executable was traced on.
 
-Anything else falls back to the caller's path for that tensor (``rebind_tensor``
-or ``copy_``). Either way the pool ends up holding the same values. Holders the
+Anything else falls back to ``copy_`` for that tensor. Either way the pool ends up holding the same values. Holders the
 interpreter cannot see (weak references, C++-side TensorImpl holders) are out of
 scope: DSV4.1's pool has none on today's path (audited for the opt-in).
 """
@@ -37,8 +36,6 @@ from collections.abc import Sequence
 
 import torch
 
-from sglang_tpu.compilation.tensor_rebind import rebind_tensor
-
 logger = logging.getLogger(__name__)
 
 # References to an old tensor while ``_unheld`` inspects it when only the pool
@@ -52,8 +49,7 @@ _LOG_EVERY = 2000
 
 # Per pool, shared by every handback (one per compiled executable) on it:
 # slot -> (weakref to the output a handback installed, that output's storage).
-# Shared so that one handback's fallback (a .data rebind keeps the tensor but
-# swaps its storage) invalidates the entry for all of them. Only a weak
+# Shared so that one handback's fallback invalidates the entry for all of them. Only a weak
 # reference: no storage or tensor is kept alive, so donation and buffer
 # lifetimes are as without the cache.
 _INSTALLED: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
@@ -145,7 +141,7 @@ def _forget(installed: dict, index: int):
 
 
 class KVHandback:
-    """Per-pool handback with fast (reference swap) / fallback (rebind) counts.
+    """Per-pool handback with fast (reference swap) / fallback (copy_) counts.
 
     A slot's first swap by this handback runs the full ``_unheld`` check (form
     and holders). The handbacks on a pool share a weak reference to the output
@@ -155,7 +151,7 @@ class KVHandback:
     a tensor replaced from outside, a new executable) runs the full check.
     """
 
-    def __init__(self, pool, *, rebind: bool = True, lean: bool | None = None) -> None:
+    def __init__(self, pool, *, lean: bool | None = None) -> None:
         self.pool = pool
         if lean is None:
             from sglang_tpu.envs import envs as tpu_envs
@@ -174,14 +170,10 @@ class KVHandback:
         self.guard_ns = 0
         self.set_state_ns = 0
         self.fast_checks = 0
-        # Fallback for tensors that cannot swap: rebind_tensor, or copy_ when
-        # SGLANG_TPU_DIRECT_COMPILE_REBIND_KV is off (the caller's own path).
-        self.rebind = rebind
         self.calls = 0
         # This handback already passed its first swap to _after_first_swap.
         self._after_swap_done = False
         self.swapped = 0
-        self.rebound = 0
         self.copied = 0
 
     @staticmethod
@@ -226,12 +218,8 @@ class KVHandback:
                 self.swapped += 1
             else:
                 installed.pop(index, None)
-                if self.rebind and rebind_tensor(tensor, update):
-                    self.rebound += 1
-                else:
-                    if not self.rebind:
-                        tensor.copy_(update)
-                    self.copied += 1
+                tensor.copy_(update)
+                self.copied += 1
             del tensor, known
         if swap:
             start = time.perf_counter_ns()
@@ -269,12 +257,8 @@ class KVHandback:
                 self.swapped += 1
             else:
                 installed.pop(index, None)
-                if self.rebind and rebind_tensor(tensor, update):
-                    self.rebound += 1
-                else:
-                    if not self.rebind:
-                        tensor.copy_(update)
-                    self.copied += 1
+                tensor.copy_(update)
+                self.copied += 1
             del tensor, known
         middle = time.perf_counter_ns()
         self.guard_ns += middle - start
@@ -291,12 +275,11 @@ class KVHandback:
         if self.calls == 1 or self.calls % _LOG_EVERY == 0:
             logger.info(
                 "[direct_compile] KV handback pool=%s calls=%d swapped=%d "
-                "rebound=%d copied=%d fast_checks=%d guard_us_per_call=%.1f "
+                "copied=%d fast_checks=%d guard_us_per_call=%.1f "
                 "set_state_us_per_call=%.1f lean=%s",
                 type(self.pool).__name__,
                 self.calls,
                 self.swapped,
-                self.rebound,
                 self.copied,
                 self.fast_checks,
                 self.guard_ns / 1e3 / self.calls,

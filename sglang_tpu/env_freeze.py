@@ -2,7 +2,7 @@
 """Serve hot ``EnvField.get()`` reads from a validated memo after warmup.
 
 ``EnvField.get`` looks the variable up in ``os.environ`` and parses it on
-every call (about 1-2 us). A busy DSV4.1 decode cycle makes 60 or more such
+every call. A busy DSV4.1 decode cycle makes dozens of such
 reads (slot-table prepare, Stage B, the spec-worker step, compiled-op
 wrappers, direct_compile launches).
 

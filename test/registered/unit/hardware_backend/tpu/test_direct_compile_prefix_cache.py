@@ -138,7 +138,6 @@ _CHILD = textwrap.dedent(
                     ("module", "lin.weight"), ("module", "scale"),
                     ("attr", helper, "table"), ("keep",),
                 ),
-                rebind_kv=False,
             )
         a.launch_label = arm
         if rng:

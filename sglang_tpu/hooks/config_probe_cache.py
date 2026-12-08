@@ -3,9 +3,8 @@
 
 Why: ForwardBatch.prepare_mlp_sync_batch calls hybrid_arch.mambaish_config on every
      forward. The probe walks the mamba2 / GDN / KDA / lightning / linear-attention
-     configs through get_hf_text_config and HF PretrainedConfig.__getattribute__: on a
-     DSV4.1 c4 spec step about 0.3-0.4 ms of the live rank's host time (xprof python
-     tracer), for a value fixed once the model config is built.
+     configs through get_hf_text_config and HF PretrainedConfig.__getattribute__ on
+     every spec step's host path, for a value fixed once the model config is built.
 How: AROUND hybrid_arch.mambaish_config (the registry rebinds every module's import):
      the result per (model_config, hf_config) identity, computed on the first call.
      Registered only with the env set; off, the probe is untouched.

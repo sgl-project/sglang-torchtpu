@@ -28,6 +28,7 @@ from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang_tpu.envs import envs
 from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
 from sglang_tpu.fused_eager import fused_eager_ops, submit, submit_pending
+from sglang_tpu.host_upload import upload
 from sglang_tpu.top_k import PallasDistributedTopKConfig
 
 logger = logging.getLogger(__name__)
@@ -356,11 +357,75 @@ def _sample_exponential_race(probs: torch.Tensor) -> torch.Tensor:
 
 
 _compiled_sample_exponential_race = compiled_op(uses_rng=True)(_sample_exponential_race)
+
+# TP-deterministic draws (SGLANG_TPU_SPEC_TARGET_TP_DETERMINISTIC): while set, the
+# exponential race takes hash-based uniforms keyed by (step, stream) instead of the
+# device RNG, so every attention-TP rank of a DP group draws the same tokens.
+_TP_DRAW: Optional[tuple[int, int]] = None
+
+
+@contextlib.contextmanager
+def tp_deterministic_draws(step: int, stream: int):
+    """Within this block, sample_exponential_race draws from
+    hash_uniforms(step, stream) (no device RNG)."""
+    global _TP_DRAW
+    previous, _TP_DRAW = _TP_DRAW, (int(step), int(stream))
+    try:
+        yield
+    finally:
+        _TP_DRAW = previous
+
+
+def _fmix32(x: torch.Tensor) -> torch.Tensor:
+    # spec_ops._fmix32 (MurmurHash3's finalizer on int32 lanes of uint32 bits).
+    x = x ^ ((x >> 16) & 0xFFFF)
+    x = x * -2048144789  # 0x85EBCA6B as int32
+    x = x ^ ((x >> 13) & 0x7FFFF)
+    x = x * -1028477387  # 0xC2B2AE35 as int32
+    return x ^ ((x >> 16) & 0xFFFF)
+
+
+def _hashed_race(probs: torch.Tensor, step: torch.Tensor, stream: torch.Tensor):
+    """The exponential race on uniforms hashed from (step, stream, element index):
+    spec_ops.hash_uniforms with the stream as a tensor, so one compiled program
+    serves every step and DP group. The race runs in float32."""
+    key = _fmix32(
+        step.view(1).to(torch.int32) * -1640531535  # 0x9E3779B1
+        + stream.view(1).to(torch.int32) * 2135587861  # 0x7F4A7C15
+    )
+    index = torch.arange(probs.numel(), dtype=torch.int32, device=probs.device)
+    bits = _fmix32(_fmix32(index * 1663821227 + key) ^ key)  # 0x632BE5AB
+    u = (((bits >> 8) & 0xFFFFFF).to(torch.float32) * (1.0 / (1 << 24))).view(
+        probs.shape
+    )
+    e = torch.log(u.clamp_min(torch.finfo(torch.float32).tiny)).neg_()
+    return torch.argmax(probs.float() / e, dim=-1).to(torch.int32)
+
+
+_compiled_hashed_race = compiled_op()(_hashed_race)
+
+
+def _sample_exponential_race_hashed(
+    probs: torch.Tensor, step: int, stream: int
+) -> torch.Tensor:
+    """The TP-deterministic draw: step and stream are uploaded as tensors so the
+    compiled race is reused across steps and DP groups."""
+    # Non-blocking: a blocking upload waits for every queued program (the whole
+    # extend forward), stalling the host before the post-forward launches.
+    step_t = upload(torch.tensor([step], dtype=torch.int64), probs.device)
+    stream_t = upload(torch.tensor([stream], dtype=torch.int64), probs.device)
+    if torch.compiler.is_compiling() or probs.device.type != "tpu":
+        return _hashed_race(probs, step_t, stream_t)
+    return _compiled_hashed_race(probs, step_t, stream_t)
+
+
 _warmed_sampling_draws: set[tuple[torch.Size, torch.dtype, torch.device]] = set()
 
 
 @functools.wraps(_sample_exponential_race)
 def sample_exponential_race(probs: torch.Tensor, *, _warmup_async=False):
+    if _TP_DRAW is not None and not _warmup_async:
+        return _sample_exponential_race_hashed(probs, *_TP_DRAW)
     if torch.compiler.is_compiling():
         return _sample_exponential_race(probs)
     key = (probs.shape, probs.dtype, probs.device)
@@ -831,6 +896,14 @@ class TpuSampler(Sampler):
                 )
             )
 
+        if _TP_DRAW is not None and sampling_info.sampling_seed is None:
+            # This sort-based fallback draws with torch.multinomial (device RNG), which
+            # tp_deterministic_draws cannot key: refuse rather than diverge.
+            raise RuntimeError(
+                "SGLANG_TPU_SPEC_TARGET_TP_DETERMINISTIC reached the sort-based "
+                "sampling fallback (device RNG); it needs "
+                "SGLANG_TPU_ENABLE_BSEARCH_SAMPLING=1"
+            )
         # Seeded (deterministic) sampling keeps the sort-based reference path.
         sample_result = top_k_top_p_min_p_sampling_from_probs_torch(
             probs,

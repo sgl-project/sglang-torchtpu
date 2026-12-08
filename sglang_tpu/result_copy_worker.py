@@ -18,6 +18,12 @@ from sglang_tpu.experimental.speculative.packed_result import (
 logger = logging.getLogger(__name__)
 
 
+def _sync_d2h(tensor: torch.Tensor) -> torch.Tensor:
+    """Blocking device-to-host copy (SGLANG_TPU_SYNC_DRAFT_TAIL_D2H): a failed
+    transfer raises on the copy thread instead of only being logged."""
+    return tensor.to("cpu", non_blocking=False)
+
+
 class TpuAsyncCopyEvent:
     """Like torch.cuda.Event(), but for an async copy.
 
@@ -135,13 +141,15 @@ class TPUAsyncCopyWorker:
         ):
             if packed is not None:
                 # One D2H and one record. The packed tensor is the commit's KV
-                # fence tail, so copy_done covers that write as the tail copy did.
+                # fence tail, so copy_done covers that write as the tail copy did;
+                # under SGLANG_TPU_SYNC_DRAFT_TAIL_D2H it is copied synchronously,
+                # like the tail, so a failed transfer fails copy_done.
                 host = copy_packed_result(
                     result,
                     packed,
                     return_logprob,
                     return_hidden_states,
-                    d2h=_async_d2h,
+                    d2h=_sync_d2h if self.sync_draft_tail else _async_d2h,
                 )
                 if host is not None:
                     return host

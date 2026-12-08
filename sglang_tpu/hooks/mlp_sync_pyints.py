@@ -7,8 +7,8 @@ Why: with spec decoding and attention DP, get_next_batch_to_run gathers the
      builds a local and a fallback tensor, appends the DSV4.1 decoder-rows column
      with torch.cat, repeats the fallback into the global buffer, moves the row
      through numpy into shared memory and back, and reads every field with a
-     column slice plus min/max/tolist: about 0.17 ms of host glue per gather around
-     8 rows of 15 small ints (c4 pair #5 loop read, CPU microbench).
+     column slice plus min/max/tolist: a lot of host glue per gather around
+     8 rows of 15 small ints.
 How: registered only with the env set; off, nothing is registered.
      AROUND MLPSyncBatchInfo.all_gather, on the DP-attention CPU-group gather that
      the shared-memory exchange serves (attention TP 1, CP 1, no WORLD all-reduce):

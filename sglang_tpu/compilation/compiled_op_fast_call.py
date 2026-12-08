@@ -4,8 +4,8 @@
 Each serving call of a ``compiled_op`` helper binds the signature, applies the
 defaults, canonicalises every tensor leaf (``tree_map``), builds the
 direct_compile specialization key (a pytree TreeSpec plus one tuple per leaf)
-and looks the artifact up: ≈70–110 µs of host Python per call on the c4 shapes,
-≈6 calls per busy decode cycle.
+and looks the artifact up: tens of microseconds of host Python per call, several
+calls per busy decode cycle.
 
 This module maps a cheap one-pass fingerprint of the raw ``(args, kwargs)`` to
 what the generic path computed for the first call with that fingerprint:

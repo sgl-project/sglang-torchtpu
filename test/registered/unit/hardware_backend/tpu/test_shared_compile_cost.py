@@ -246,7 +246,7 @@ class TestPackagedProfiles(CustomTestCase):
     def test_a_packaged_profile_loads_by_name_and_plans_every_graph(self):
         env = "SGLANG_TPU_SHARED_COMPILE_COST_PROFILE"
         names = sorted(p.name for p in shared_compile_cost.PACKAGED_DIR.glob("*.json"))
-        self.assertIn("dsv41_flash_agentx_c4.json", names)
+        self.assertIn("dsv41_flash_c4.json", names)
         for name in names:
             with self.subTest(name=name), patch.dict(os.environ, {env: name}):
                 profile, digest = shared_compile_cost.profile_from_env()

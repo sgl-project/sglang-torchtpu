@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU checks for the KV handback by pool reference swap (kv_handback.py).
 
-The swap path must leave the pool with exactly the values the rebind path
+The swap path must leave the pool with exactly the values the copy_ path
 leaves, and must never take a tensor whose identity something outside the pool
 can observe: an extra reference, a view of it, a pool slot that is itself a
 view, or a replacement of another form. Outputs are fresh tensors each step,
@@ -17,7 +17,6 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.compilation import kv_handback
 from sglang_tpu.compilation.kv_handback import KVHandback
-from sglang_tpu.compilation.tensor_rebind import rebind_tensor
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -45,9 +44,9 @@ def _fresh_outputs(state, step):
     return [t.detach().clone() * 0.5 + step for t in state]
 
 
-def _rebind_reference(state, outputs):
+def _copy_reference(state, outputs):
     for tensor, update in zip(state, outputs):
-        rebind_tensor(tensor, update)
+        tensor.copy_(update)
 
 
 class TestKVHandback(CustomTestCase):
@@ -68,7 +67,7 @@ class TestKVHandback(CustomTestCase):
         finally:
             kv_handback._unheld = original
         self.assertEqual(seen, [kv_handback._OWN_REFS])
-        self.assertEqual(handback.rebound, 1)
+        self.assertEqual(handback.copied, 1)
 
     def test_fast_path_refcount_constant(self):
         seen = []
@@ -109,7 +108,7 @@ class TestKVHandback(CustomTestCase):
         view = pool.buffers[1][2:4]  # a view: only the storage count sees it
         handback(pool.get_state(), [torch.full((8,), 2.0), torch.full((8,), 2.0)])
         self.assertEqual(handback.swapped, 2)
-        self.assertEqual(handback.rebound + handback.copied, 2)
+        self.assertEqual(handback.copied, 2)
         self.assertIs(pool.buffers[0], holder)
         self.assertTrue(torch.equal(holder, torch.full((8,), 2.0)))
         self.assertTrue(torch.equal(view, torch.full((2,), 2.0)))
@@ -118,15 +117,15 @@ class TestKVHandback(CustomTestCase):
         handback(pool.get_state(), [torch.full((8,), 3.0), torch.full((8,), 3.0)])
         self.assertEqual(handback.swapped, 4)
 
-    def test_another_handbacks_rebind_invalidates_the_fast_check(self):
-        # Artifact A installs; artifact B falls back (.data rebind:
-        # same tensor, new storage); a view then exists while no outside Python
-        # holder does. A must not trust its old storage object.
+    def test_another_handbacks_fallback_invalidates_the_fast_check(self):
+        # Artifact A installs; artifact B falls back (copy_); a view then
+        # exists while no outside Python holder does. A must take the full
+        # check and see the view.
         pool = _Pool([torch.zeros(8)])
         a, b = KVHandback(pool), KVHandback(pool)
         a(pool.get_state(), [torch.ones(8)])
         holder = pool.buffers[0]
-        b(pool.get_state(), [torch.full((8,), 2.0)])  # rebinds: holder held
+        b(pool.get_state(), [torch.full((8,), 2.0)])  # copies: holder held
         with torch.inference_mode():
             view = pool.buffers[0][2:4]
         del holder
@@ -176,13 +175,13 @@ class TestKVHandback(CustomTestCase):
         for got, want in zip(pool.buffers, outputs):
             self.assertIs(got, want)
 
-    def test_held_tensor_is_rebound_and_the_holder_sees_the_update(self):
+    def test_held_tensor_is_copied_and_the_holder_sees_the_update(self):
         pool = _Pool([torch.zeros(8) for _ in range(3)])
         holder = pool.buffers[1]
         handback = KVHandback(pool)
         outputs = [torch.full((8,), 7.0) for _ in range(3)]
         handback(pool.get_state(), outputs)
-        self.assertEqual((handback.swapped, handback.rebound), (2, 1))
+        self.assertEqual((handback.swapped, handback.copied), (2, 1))
         self.assertIs(pool.buffers[1], holder)
         self.assertTrue(torch.equal(holder, outputs[1]))
 
@@ -192,7 +191,7 @@ class TestKVHandback(CustomTestCase):
         handback = KVHandback(pool)
         handback(pool.get_state(), [torch.ones(8)])
         self.assertEqual(handback.swapped, 0)
-        # rebind_tensor copies when a view shares the storage: the view sees it.
+        # copy_ writes into the shared storage: the view sees it.
         self.assertTrue(torch.equal(view, torch.ones(2)))
 
     def test_view_slot_and_form_changes_fall_back(self):
@@ -239,7 +238,7 @@ class TestKVHandback(CustomTestCase):
         slots = [id(t) for t in pool.buffers]  # ids: a reference would block the swap
         handback(pool.get_state(), outputs)
         # Only the same-form output swaps; the others keep their slot tensor and
-        # take the caller's path (rebind_tensor here), with the same values.
+        # take copy_, with the same values.
         self.assertEqual(handback.swapped, 1)
         self.assertEqual(id(pool.buffers[0]), slots[0])
         self.assertEqual(id(pool.buffers[1]), slots[1])
@@ -277,25 +276,25 @@ class TestKVHandback(CustomTestCase):
             kv_handback._storage_unshared = original
         self.assertEqual(handback.swapped, 0)
 
-    def test_rebind_off_falls_back_to_copy(self):
+    def test_fallback_copies_into_the_holders_storage(self):
         pool = _Pool([torch.zeros(4), torch.zeros(4)])
         holder = pool.buffers[0]
         storage = holder.untyped_storage().data_ptr()
-        handback = KVHandback(pool, rebind=False)
+        handback = KVHandback(pool)
         handback(pool.get_state(), [torch.ones(4), torch.ones(4)])
         self.assertEqual((handback.swapped, handback.copied), (1, 1))
-        # copy_ keeps the holder's own storage (no .data swap).
+        # copy_ keeps the holder's own storage.
         self.assertEqual(holder.untyped_storage().data_ptr(), storage)
         self.assertTrue(torch.equal(holder, torch.ones(4)))
 
     def test_after_first_swap_hook_runs_once_per_pool(self):
         """A pool's after_first_kv_swap runs once, after the first call that
         swaps (e.g. DSV4.1 recompiles its slot clear on executable outputs during
-        warmup), and not on calls that only rebind."""
+        warmup), and not on calls that only copy."""
         pool = _Pool([torch.zeros(4)])
         calls = []
         pool.after_first_kv_swap = lambda: calls.append(1)
-        held = pool.buffers[0]  # an outside holder: the first call rebinds
+        held = pool.buffers[0]  # an outside holder: the first call copies
         handback = KVHandback(pool)
         handback(pool.get_state(), [torch.ones(4)])
         self.assertEqual((handback.swapped, calls), (0, []))
@@ -312,9 +311,9 @@ class TestKVHandback(CustomTestCase):
         with self.assertRaises(ValueError):
             KVHandback(pool)(pool.get_state(), [])
 
-    def test_randomized_differential_against_rebind(self):
+    def test_randomized_differential_against_copy(self):
         """Random holders, views and view slots over many steps: the swap path
-        leaves pool values and every holder's values equal to the rebind path."""
+        leaves pool values and every holder's values equal to the copy_ path."""
         rng = random.Random(1234)
         for trial in range(40):
             n = rng.randint(1, 9)
@@ -355,7 +354,7 @@ class TestKVHandback(CustomTestCase):
                 handback(state, outputs)
                 del state
                 ref_state = ref_pool.get_state()
-                _rebind_reference(ref_state, _fresh_outputs(ref_state, step))
+                _copy_reference(ref_state, _fresh_outputs(ref_state, step))
                 del ref_state
                 for a, b in zip(swap_pool.buffers, ref_pool.buffers):
                     self.assertTrue(torch.equal(a, b), f"trial {trial} step {step}")

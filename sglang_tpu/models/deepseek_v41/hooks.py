@@ -106,6 +106,9 @@ tpu_dsv41_engram_gate
   How: AROUND engram_gate keeps the original on CUDA; elsewhere computes the
        same gate via engram_host.signed_sqrt (int32 sign-bit check so -0.0
        preserves its sign, matching copysign), then the core's image-token mask.
+       With SGLANG_TPU_DSV41_ENGRAM_GLUE_FUSE it reads the q * k product from
+       the owning module's load-time buffer (engram_glue); the post-load,
+       direct-update, custom-loader and weight-reset hooks above refresh it.
   Upstream PR or issue: not filed (V4.1 TPU bring-up, PR1).
   Remove when: TorchTPU implements aten::copysign or engram_gate avoids it.
 
@@ -174,8 +177,12 @@ fold_tpu_dsv41_encoder_replay
        returns int64 slots on out_cache_loc's device, with out_cache_loc cast to
        int64 once up front and the slots read from req_pool_indices_cpu; then
        casts the folded out_cache_loc back to the scheduled dtype and moves
-       scheduled_row and the Engram history to the runner's device, where the
-       original places them. keep_rows and row_floor stay on the host: the
+       scheduled_row to the runner's device, where the original places it. The
+       Engram predecessor rows stay on the host when the Engram device history
+       consumes them (or with host padding): it pads host rows to the request
+       bucket and uploads them, as the unfolded rows; device rows at the live
+       request count would compile a pad program per count while serving.
+       keep_rows and row_floor stay on the host: the
        attention metadata reads them there, and a device copy at the live row
        count would cost a readback per extend.
   Upstream PR or issue: not filed (V4.1 TPU bring-up, PR3).
@@ -320,17 +327,6 @@ tpu_dsv41_carry_mirrored_padding
   Remove when: the padding returns a field unchanged when it has nothing to
        append, and records follow the fields they describe.
 
-tpu_dsv41_flush_engram_at_length_read
-  (registered only with SGLANG_TPU_DSV41_FLUSH_ENGRAM_AT_LENGTH_READ=1)
-  Why: the queued Engram verify commits read the previous verify's outputs back.
-       Flushed at the next verify's staging, they are the first device read
-       after the draft launch; there the host has to wait for the draft.
-  How: AFTER StepHostRows._build reads the step's sequence lengths (which
-       already waited for the previous verify), apply the queue then; the
-       verify staging finds it empty. Commit order is unchanged.
-  Upstream PR or issue: not filed (V4.1 TPU serving).
-  Remove when: the Engram history lives on the device and commits in-graph.
-
 tpu_dsv41_carry_mirror_to_loaded_batch
   Why: host_input_mirror ties its records to the ForwardBatch object, and on
        TPU EagerRunner.load_batch hands the forward a dataclasses.replace copy;
@@ -364,7 +360,7 @@ tpu_dsv41_dspark_prepare_markov_after_load (markov_shard.py)
   (registered only with SGLANG_TPU_DSV41_DSPARK_MARKOV_SHARD=1)
   Why: the TPU greedy Markov drafts read both ~66 MB Markov tables at every
        draft step (one-hot w1 lookup over the whole vocab, full w2 bias),
-       ~0.3 ms a cycle at c4/c32 (drafter audit); core's TP-sharded path assumes
+       a full-table stream on every cycle; core's TP-sharded path assumes
        TP rows and NCCL, not attention DP with a vocab-parallel head.
   How: AFTER the draft's post_load_weights: slice this rank's vocab rows of
        w1/w2 into buffers and build the SPMD op greedy_markov_drafts calls.
@@ -417,6 +413,7 @@ prepare_tpu_dsv41_engram_columns
        per rank. Bodies in sglang_tpu.models.deepseek_v41.engram_columns.
   Upstream PR or issue: not filed.
   Remove when: core grows a column-parallel seam for replicated linears.
+
 prepare_tpu_dsv41_fused_oproj, MQALayer._project_wo_a / _project_wo_b
   (registered only with SGLANG_TPU_DSV41_FUSED_OPROJ=1, see fused_oproj_hook_specs;
   SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ=1 alone registers only the prepare hook, which
@@ -434,25 +431,17 @@ prepare_tpu_dsv41_fused_oproj, MQALayer._project_wo_a / _project_wo_b
   Upstream PR or issue: not filed.
   Remove when: core grows an output-projection seam for fused kernels.
 
-cache_fn_parts, post_fusion
-  (registered only with SGLANG_TPU_DSV41_FUSED_MHC=1, see fused_mhc_hook_specs)
-  Why: the V4.1 mHC post-pre step (post, collapse with the lagged pre, next input
-       RMSNorm, next coefficients) picks its fused kernels in
-       deepseek_v4_mhc._post_fusion by GPU platform checks and has no backend
-       seam; on TPU it runs the torch post, then the combine, norm and
-       _mix_stats_impl as separate XLA ops. The TPU Pallas post-pre kernel
-       (sglang_tpu/kernels/mhc_v41.py) must stay out of core.
-  How: AFTER DeepseekV4DecoderLayerBase.refresh_mhc_norm_weight_cache splits
-       each hyper-connection's fp32 fn into bf16 parts once (layer buffers)
-       and builds the kernel's custom op before any trace. AROUND
-       deepseek_v4_mhc._post_fusion is called with a next boundary, at
-       least SGLANG_TPU_DSV41_FUSED_MHC_MIN_TOKENS rows and the kernel's
-       shapes to the kernel and returns HcState(streams, pre, HcNormed,
-       next coefficients), as the core's fused boundaries do; everything else
-       calls the original. Bodies in sglang_tpu.models.deepseek_v41.fused_mhc.
-  Upstream PR or issue: not filed.
-  Remove when: the mHC post fusion dispatches through a backend registry that
-       sglang_tpu fills from init_backend().
+prepare_tpu_dsv41_tp8_wo_a, MQALayer._project_wo_a
+  (registered only with SGLANG_TPU_DSV41_TP8_WO_A_FP8=1, see tp8_wo_a_hook_specs)
+  Why: under the DSV4.1 TP8 layout each rank's one-group wo_a runs as a BF16 einsum
+       (8.4 MB per layer); the fused
+       o-proj kernel needs 8 groups per call.
+  How: AFTER DefaultModelLoader.postprocess_weights requantizes the TP8 target
+       layers' wo_a to per-channel FP8 and releases the BF16 copy; AROUND
+       _project_wo_a applies the inverse RoPE and runs the TPU dense FP8 linear.
+       Bodies in sglang_tpu.models.deepseek_v41.tp8_wo_a.
+  Upstream PR or issue: not filed (DSV4.1 TP8 layout).
+  Remove when: core runs an FP8 wo_a on TPU, or the fused o-proj admits one group.
 
 mark_weights_loaded, refuse_direct_load, refuse_weight_reset
   (registered only with SGLANG_TPU_DSV41_BAKE_SMALL_CONSTANTS=1, see
@@ -586,9 +575,9 @@ def check_tpu_dsv41_decoder_replay(cfg) -> None:
     """TPU rules of --enable-decoder-swa-bounded-replay beyond core's.
 
     The backend plans decoder rows for pure extends only, so mixed chunks are out,
-    except mixed prefill + verify steps under DSpark and attention DP (Stage B,
-    sglang.srt.speculative.mixed_verify), whose MIXED forward runs every layer on
-    every row (decoder replay applies to their pure extend steps only). The radix
+    except mixed prefill + verify steps under DSpark and attention DP
+    (sglang.srt.speculative.mixed_verify), which run a TARGET_VERIFY then a pure
+    extend (decoder replay applies to the pure extend only). The radix
     cache would hand a hit decoder SWA rows that were never computed (only each
     earlier request's tail ran the decoder), so it needs encoder SWA replay, which
     keeps no SWA in the cache and rebuilds the window.
@@ -613,8 +602,8 @@ def check_tpu_dsv41_decoder_replay(cfg) -> None:
 
 
 def _mixed_verify_config(cfg) -> bool:
-    """Stage B's server configuration (mixed_verify_enabled reads the published
-    runtime context, which the validator runs before)."""
+    """The mixed prefill + verify server configuration (mixed_verify_enabled
+    reads the published runtime context, which the validator runs before)."""
     from sglang.srt.platforms import current_platform
     from sglang.srt.runtime_context import attn_dp_enabled_of
 
@@ -655,6 +644,21 @@ def _host_pads_rows(batch) -> bool:
     )
 
 
+def _device_history_owns_rows(runner) -> bool:
+    """Whether the Engram device history (engram_device_history) consumes this
+    runner's extend predecessor rows. Its stage pads host rows to the extend's
+    request bucket on the host and uploads them (_extend_rows), as the unfolded
+    rows arrive (the host-rows hasher); rows already on the device are padded
+    there, at the live request count: a new_zeros + cat program per request
+    count and a clamp_max at the bucket, compiled while serving (one set per
+    folded extend of 1..4 requests)."""
+    from sglang_tpu.models.deepseek_v41 import engram_host
+
+    model = getattr(runner.model, "model", None)
+    hasher = getattr(model, "engram_hasher", None)
+    return hasher is not None and engram_host.device_history(hasher) is not None
+
+
 def fold_tpu_dsv41_encoder_replay(original, *, batch, runner, rows):
     """AROUND encoder_swa_replay._fold_batch: fold on the scheduled tensors'
     devices and keep out_cache_loc's dtype."""
@@ -689,10 +693,26 @@ def fold_tpu_dsv41_encoder_replay(original, *, batch, runner, rows):
             )
         ),
     )
+    host_rows = batch.engram_history is not None and (
+        _host_pads_rows(batch) or _device_history_owns_rows(runner)
+    )
+    if host_rows:
+        # Built on the host below instead of uploaded at the live request count.
+        scheduled.engram_history = None
     folded = original(batch=scheduled, runner=view, rows=rows)
     folded.batch.out_cache_loc = folded.batch.out_cache_loc.to(loc.dtype)
     folded.batch.req_pool_indices = batch.req_pool_indices
-    if folded.batch.engram_history is not None and not _host_pads_rows(batch):
+    if host_rows:
+        from sglang.srt.model_executor import encoder_swa_replay
+
+        # The original's rows (each request's n - 1 tokens before its folded
+        # start), on the host: the device history pads them to the bucket there.
+        folded.batch.engram_history = encoder_swa_replay._engram_history(
+            reqs=batch.reqs,
+            starts=folded.batch.prefix_lens,
+            runner=SimpleNamespace(model=runner.model, device=torch.device("cpu")),
+        )
+    elif folded.batch.engram_history is not None:
         folded.batch.engram_history = folded.batch.engram_history.to(
             runner.device, non_blocking=True
         )
@@ -883,6 +903,9 @@ def tpu_dsv41_hc_combine(original, x_flat, pre, hc, out_dtype):
 
 
 def tpu_dsv41_prepare_shifted_mhc(result, model, is_nextn=False, weight_names=None):
+    from sglang_tpu.models.deepseek_v41.engram_glue import prepare_gate_weights
+
+    prepare_gate_weights(model)  # SGLANG_TPU_DSV41_ENGRAM_GLUE_FUSE
     if not is_nextn:
         from sglang_tpu.models.deepseek_v41.ops.mhc import prepare_shifted_mhc
 
@@ -892,17 +915,21 @@ def tpu_dsv41_prepare_shifted_mhc(result, model, is_nextn=False, weight_names=No
 def tpu_dsv41_prepare_dspark_shifted_mhc(
     result, model, is_nextn=False, weight_names=None
 ):
+    from sglang_tpu.models.deepseek_v41.engram_glue import prepare_gate_weights
     from sglang_tpu.models.deepseek_v41.ops.mhc import prepare_shifted_mhc
 
+    prepare_gate_weights(model)  # SGLANG_TPU_DSV41_ENGRAM_GLUE_FUSE
     prepare_shifted_mhc(model.stages, draft=True, weight_names=weight_names)
 
 
 def tpu_dsv41_refresh_shifted_mhc_after_direct_update(result, model, named_tensors):
+    from sglang_tpu.models.deepseek_v41.engram_glue import refresh_gate_weights
     from sglang_tpu.models.deepseek_v41.ops.mhc import (
         refresh_shifted_mhc_after_direct_update,
     )
 
     refresh_shifted_mhc_after_direct_update(model, named_tensors)
+    refresh_gate_weights(model)  # gate product buffers, if any
 
 
 def tpu_dsv41_guard_shifted_mhc_custom_loader(
@@ -919,18 +946,27 @@ def tpu_dsv41_guard_shifted_mhc_custom_loader(
                 False,
                 "Custom weight loaders cannot refresh TPU shifted mHC weights.",
             )
+        result = original(updater, named_tensors, load_format)
+        from sglang_tpu.models.deepseek_v41.engram_glue import refresh_gate_weights
+
+        # Gate product buffers are refused when a custom loader is configured
+        # at load; refresh any that exist anyway.
+        refresh_gate_weights(updater.get_model())
+        return result
     return original(updater, named_tensors, load_format)
 
 
 def tpu_dsv41_exclude_packed_mhc_from_weight_checks(original, checker):
+    from sglang_tpu.models.deepseek_v41.engram_glue import GATE_WEIGHT
     from sglang_tpu.models.deepseek_v41.ops.mhc import _PACKED
 
     for name, tensor in original(checker):
-        if name.rsplit(".", 1)[-1] != _PACKED:
+        if name.rsplit(".", 1)[-1] not in (_PACKED, GATE_WEIGHT):
             yield name, tensor
 
 
 def tpu_dsv41_refresh_shifted_mhc_after_weight_reset(result, checker, *args, **kwargs):
+    from sglang_tpu.models.deepseek_v41.engram_glue import refresh_gate_weights
     from sglang_tpu.models.deepseek_v41.ops.mhc import (
         _refresh_packed_buffer,
         packed_mhc_sublayers,
@@ -938,6 +974,7 @@ def tpu_dsv41_refresh_shifted_mhc_after_weight_reset(result, checker, *args, **k
 
     for hc in packed_mhc_sublayers(checker._get_model()):
         _refresh_packed_buffer(hc)
+    refresh_gate_weights(checker._get_model())
 
 
 def tpu_dsv41_shifted_mhc(original, hc, y, residual, coefficients, next):
@@ -977,6 +1014,25 @@ def tpu_dsv41_shifted_draft_forward(
     return original(model, input_ids, positions, forward_batch, input_embeds)
 
 
+def _fused_engram_gate(x, kv, q_weight, k_weight, eps, clamp_value, weight):
+    """The TP8 split gate, else the fused prefill gate, when its hooks are on and
+    it admits this call; None otherwise (before the image-token mask)."""
+    out = None
+    if _ENGRAM_TP8_SPLIT[0]:
+        from sglang_tpu.models.deepseek_v41 import engram_tp8_split
+
+        # A kv of an eighth of the width is a TP8 split wkv's column slice.
+        out = engram_tp8_split.gate(
+            x, kv, q_weight, k_weight, eps, clamp_value, weight=weight
+        )
+    if out is None and _ENGRAM_PREFILL_GATE[0]:
+        from sglang_tpu.models.deepseek_v41 import engram_prefill_gate
+
+        if not engram_prefill_gate._DISABLED[0]:
+            out = engram_prefill_gate.gate(x, kv, weight, eps, clamp_value)
+    return out
+
+
 def tpu_dsv41_engram_gate(
     original,
     x,
@@ -996,9 +1052,26 @@ def tpu_dsv41_engram_gate(
     from sglang_tpu.models.deepseek_v41.engram_host import signed_sqrt
 
     hc_mult, dim = x.shape[-2:]
+    weight = None
+    from sglang_tpu.models.deepseek_v41 import engram_glue
+
+    if engram_glue.enabled():
+        # The module's load-time gate product buffer (same f32 product).
+        weight = engram_glue.gate_weight_for(q_weight, k_weight)
+        engram_glue.log_part(
+            "gate_product",
+            weight is not None,
+            "buffer" if weight is not None else "no_buffer",
+        )
+    if weight is None:
+        weight = q_weight.float() * k_weight.float()
+    out = _fused_engram_gate(x, kv, q_weight, k_weight, eps, clamp_value, weight)
+    if out is not None:
+        if input_ids is not None:
+            out = torch.where((input_ids == image_token_id)[:, None, None], x, out)
+        return out
     key, value = kv.split([hc_mult * dim, dim], dim=-1)
     key = key.float().unflatten(-1, (hc_mult, dim))
-    weight = q_weight.float() * k_weight.float()
     h = x.float()
     rstd = torch.rsqrt(h.square().mean(-1) + eps) * torch.rsqrt(
         key.square().mean(-1) + eps
@@ -1176,15 +1249,31 @@ def tpu_dsv41_vocab_parallel_load_weights(original, model, weights, *args, **kwa
             "Cannot reload weights: the LM head is vocab-parallel and holds only "
             "this rank's vocab rows"
         )
+    from sglang_tpu.attn_tp_runtime import dsv41_tp8_layout_enabled
+
     result = original(model, weights, *args, **kwargs)
     is_nextn = kwargs.get("is_nextn", args[0] if args else False)
     if (
-        not torch.cuda.is_available()
-        and not is_nextn
-        and model.config.model_type == "deepseek_v41"
-        and tpu_envs.SGLANG_TPU_ENABLE_DSV41_VOCAB_PARALLEL_HEAD.get()
+        torch.cuda.is_available()
+        or is_nextn
+        or model.config.model_type != "deepseek_v41"
     ):
-        shard_lm_head(model)
+        return result
+    # The TP8 layout: the head arrives split over the full TP group.
+    tp8 = dsv41_tp8_layout_enabled()
+    split_on = tpu_envs.SGLANG_TPU_ENABLE_DSV41_VOCAB_PARALLEL_HEAD.get()
+    if tp8 and not split_on:
+        # Fail closed: without the split the head stays 8-way sharded and core's
+        # logits gather would hand every rank one vocab shard's logits.
+        raise RuntimeError(
+            "DeepSeek-V4.1 attention TP needs the vocab-parallel LM head: set "
+            "SGLANG_TPU_ENABLE_DSV41_VOCAB_PARALLEL_HEAD=1"
+        )
+    if split_on and not shard_lm_head(model) and tp8:
+        raise RuntimeError(
+            "DeepSeek-V4.1 attention TP needs the vocab-parallel LM head, and the "
+            "head could not be split (see the 'LM head kept whole' log line)"
+        )
     return result
 
 
@@ -1228,18 +1317,6 @@ def tpu_dsv41_carry_mirror_to_loaded_batch(
     loaded = original(runner, forward_batch, *args, **kwargs)
     host_input_mirror.carry_batch(forward_batch, loaded)
     return loaded
-
-
-def tpu_dsv41_flush_engram_at_length_read(original, step_rows, *args, **kwargs):
-    """AROUND StepHostRows._build: flush the Engram commits after the length read."""
-    from sglang_tpu.models.deepseek_v41 import engram_host
-
-    # Idle DP ranks pass host lengths and read nothing; a flush there would add a wait.
-    synced = step_rows._seq_lens_cpu is None
-    rows = original(step_rows, *args, **kwargs)
-    if synced and rows is not None:
-        engram_host.flush_all_engram_commits()
-    return rows
 
 
 def tpu_dsv41_defer_engram_commit(
@@ -1337,6 +1414,42 @@ def fused_ep_hook_specs():
     return specs
 
 
+def permute_tpu_dsv41_local_expert_routers(result, model, target_device):
+    """AFTER DefaultModelLoader.postprocess_weights: under the TP8 layout's expert
+    placement, the placed layers' router columns in physical-slot order."""
+    from sglang_tpu.models.deepseek_v41 import expert_layout
+
+    expert_layout.permute_local_expert_routers(model)
+    return result
+
+
+def local_expert_layout_hook_specs():
+    """The TP8 layout's static expert placement (SGLANG_TPU_DSV41_LOCAL_EXPERT_MOE with
+    SGLANG_TPU_DSV41_FUSED_EP_LAYOUT, fused EP off): the loader stores each
+    rank's layout experts in slot order and the routers are permuted after."""
+    from sglang.srt.plugins.hook_registry import HookType
+    from sglang_tpu.models.deepseek_v41.expert_layout import (
+        local_expert_placement,
+        place_expert_ids,
+    )
+
+    if not local_expert_placement():
+        return []
+    return [
+        (
+            "sglang.srt.layers.moe.fused_moe_triton.layer.FusedMoE."
+            "_weight_loader_expert_ids",
+            place_expert_ids,
+            HookType.AROUND,
+        ),
+        (
+            "sglang.srt.model_loader.loader.DefaultModelLoader.postprocess_weights",
+            permute_tpu_dsv41_local_expert_routers,
+            HookType.AFTER,
+        ),
+    ]
+
+
 def prepare_tpu_dsv41_fused_oproj(result, model, target_device):
     """AFTER DefaultModelLoader.postprocess_weights: requantize the eligible V4.1
     attention layers' wo_a for the fused output-projection kernel."""
@@ -1381,6 +1494,106 @@ def fused_oproj_hook_specs():
         prepare,
         (f"{mqa}._project_wo_a", tpu_dsv41_fused_oproj_wo_a, HookType.AROUND),
         (f"{mqa}._project_wo_b", tpu_dsv41_fused_oproj_wo_b, HookType.AROUND),
+    ]
+
+
+def prepare_tpu_dsv41_tp8_wo_a(result, model, target_device):
+    """AFTER DefaultModelLoader.postprocess_weights: requantize the TP8 layout's
+    wo_a to FP8 (SGLANG_TPU_DSV41_TP8_WO_A_FP8)."""
+    if target_device.type == "tpu":
+        from sglang_tpu.models.deepseek_v41.tp8_wo_a import prepare_model
+
+        prepare_model(model)
+    return result
+
+
+def tpu_dsv41_tp8_wo_a(original, attn, o, **kwargs):
+    from sglang_tpu.models.deepseek_v41.tp8_wo_a import project_wo_a
+
+    return project_wo_a(original, attn, o, **kwargs)
+
+
+def tp8_wo_a_hook_specs():
+    """The TP8 FP8 wo_a, only when SGLANG_TPU_DSV41_TP8_WO_A_FP8=1."""
+    from sglang.srt.plugins.hook_registry import HookType
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_TP8_WO_A_FP8.get():
+        return []
+    return [
+        (
+            "sglang.srt.model_loader.loader.DefaultModelLoader.postprocess_weights",
+            prepare_tpu_dsv41_tp8_wo_a,
+            HookType.AFTER,
+        ),
+        (
+            "sglang.srt.models.deepseek_v4.MQALayer._project_wo_a",
+            tpu_dsv41_tp8_wo_a,
+            HookType.AROUND,
+        ),
+    ]
+
+
+# SGLANG_TPU_DSV41_ENGRAM_TP8_SPLIT, read once when the hooks are built (plain list:
+# the gate hook's check is a Python constant under the tracers).
+_ENGRAM_TP8_SPLIT = [False]
+
+
+def prepare_tpu_dsv41_engram_tp8_split(result, model, target_device):
+    """AFTER DefaultModelLoader.postprocess_weights: give the TP8 layout's Engram wkv
+    projections their per-block column slices and build the split gate op."""
+    if target_device.type == "tpu":
+        from sglang_tpu.models.deepseek_v41.engram_tp8_split import prepare_model
+
+        prepare_model(model)
+    return result
+
+
+def engram_tp8_split_hook_specs():
+    """The TP8 layout's Engram wkv split, only with SGLANG_TPU_DSV41_ENGRAM_TP8_SPLIT=1."""
+    from sglang.srt.plugins.hook_registry import HookType
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_TP8_SPLIT.get():
+        return []
+    _ENGRAM_TP8_SPLIT[0] = True
+    return [
+        (
+            "sglang.srt.model_loader.loader.DefaultModelLoader.postprocess_weights",
+            prepare_tpu_dsv41_engram_tp8_split,
+            HookType.AFTER,
+        ),
+    ]
+
+
+# SGLANG_TPU_DSV41_ENGRAM_PREFILL_GATE, read once when the hooks are built.
+_ENGRAM_PREFILL_GATE = [False]
+
+
+def prepare_tpu_dsv41_engram_prefill_gate(result, model, target_device):
+    """AFTER DefaultModelLoader.postprocess_weights: build the fused prefill gate
+    op for the model's Engram constants."""
+    if target_device.type == "tpu":
+        from sglang_tpu.models.deepseek_v41.engram_prefill_gate import prepare_model
+
+        prepare_model(model)
+    return result
+
+
+def engram_prefill_gate_hook_specs():
+    """The fused Engram prefill gate, only with SGLANG_TPU_DSV41_ENGRAM_PREFILL_GATE=1."""
+    from sglang.srt.plugins.hook_registry import HookType
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_PREFILL_GATE.get():
+        return []
+    _ENGRAM_PREFILL_GATE[0] = True
+    return [
+        (
+            "sglang.srt.model_loader.loader.DefaultModelLoader.postprocess_weights",
+            prepare_tpu_dsv41_engram_prefill_gate,
+            HookType.AFTER,
+        ),
     ]
 
 
@@ -1492,31 +1705,6 @@ def dspark_markov_shard_hook_specs():
     ]
 
 
-def fused_mhc_hook_specs():
-    """The fused mHC post-pre hooks, only when SGLANG_TPU_DSV41_FUSED_MHC=1. Otherwise
-    nothing is registered and the default path is untouched."""
-    from sglang.srt.plugins.hook_registry import HookType
-    from sglang_tpu.envs import envs as tpu_envs
-
-    if not tpu_envs.SGLANG_TPU_DSV41_FUSED_MHC.get():
-        return []
-    from sglang_tpu.models.deepseek_v41.fused_mhc import cache_fn_parts, post_fusion
-
-    return [
-        (
-            "sglang.srt.models.deepseek_v4.DeepseekV4DecoderLayerBase"
-            ".refresh_mhc_norm_weight_cache",
-            cache_fn_parts,
-            HookType.AFTER,
-        ),
-        (
-            "sglang.srt.models.deepseek_v4_mhc._post_fusion",
-            post_fusion,
-            HookType.AROUND,
-        ),
-    ]
-
-
 def bake_small_constants_hook_specs():
     """SGLANG_TPU_DSV41_BAKE_SMALL_CONSTANTS: the weights-loaded mark and the
     refusals of the writes that bypass the online-update check."""
@@ -1545,28 +1733,12 @@ def engram_hbm_hook_specs():
     ]
 
 
-def engram_flush_hook_specs():
-    """The early Engram commit flush, only with SGLANG_TPU_DSV41_FLUSH_ENGRAM_AT_LENGTH_READ=1."""
-    from sglang.srt.plugins.hook_registry import HookType
-    from sglang_tpu.envs import envs as tpu_envs
-
-    if not tpu_envs.SGLANG_TPU_DSV41_FLUSH_ENGRAM_AT_LENGTH_READ.get():
-        return []
-    return [
-        (
-            "sglang_tpu.experimental.speculative.host_verify_rows.StepHostRows._build",
-            tpu_dsv41_flush_engram_at_length_read,
-            HookType.AROUND,
-        ),
-    ]
-
-
 def hook_specs():
     from sglang.srt.plugins.hook_registry import HookType
 
     # Declares the ForwardBatch fields the Engram hooks read.
     from sglang_tpu.models.deepseek_v41 import engram_host  # noqa: F401
-    from sglang_tpu.models.deepseek_v41 import decoder_replay_sync
+    from sglang_tpu.models.deepseek_v41 import attention_tp, decoder_replay_sync
 
     kvc = "sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator"
     cfg = "sglang.srt.model_executor.pool_configurator.DSV4PoolConfigurator"
@@ -1761,13 +1933,17 @@ def hook_specs():
             HookType.AROUND,
         ),
         *decoder_replay_sync.hook_specs(),
-        *engram_flush_hook_specs(),
         *fused_oproj_hook_specs(),
+        *tp8_wo_a_hook_specs(),
         *engram_columns_hook_specs(),
+        *engram_tp8_split_hook_specs(),
+        *engram_prefill_gate_hook_specs(),
         *qb_rope_pair_hook_specs(),
         *qb_rope_head_hook_specs(),
         *dspark_markov_shard_hook_specs(),
-        *fused_mhc_hook_specs(),
         *engram_hbm_hook_specs(),
         *bake_small_constants_hook_specs(),
-    ] + fused_ep_hook_specs()
+        *attention_tp.hook_specs(),
+        *fused_ep_hook_specs(),
+        *local_expert_layout_hook_specs(),
+    ]

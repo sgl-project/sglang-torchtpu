@@ -58,7 +58,6 @@ from sglang_tpu.compilation.spmd_compiler import (
     load_serialized_executable,
     serialize_executable,
 )
-from sglang_tpu.compilation.tensor_rebind import rebind_tensor
 from sglang_tpu.compilation.warmup_queue import (
     current_lowered_graph_store,
     current_warmup_queue,
@@ -1765,12 +1764,6 @@ def _tensor_specs(tensors: Sequence[torch.Tensor]) -> tuple[InputSpec, ...]:
     )
 
 
-def _rebind_kv_enabled() -> bool:
-    from sglang_tpu.envs import envs as tpu_envs
-
-    return tpu_envs.SGLANG_TPU_DIRECT_COMPILE_REBIND_KV.get()
-
-
 def _kv_swap_enabled() -> bool:
     from sglang_tpu.envs import envs as tpu_envs
 
@@ -1860,12 +1853,9 @@ class _CompiledArtifact:
     # SPMD consumer before bind(): (model_inputs, flat_inputs) lists its bind
     # closure reads; their model-input entries are released/refreshed in place.
     unbound_inputs: tuple | None = None
-    # Rebind the live KV-pool tensors to their donated outputs instead of copy_.
-    rebind_kv: bool = field(default_factory=_rebind_kv_enabled)
     # SGLANG_TPU_DIRECT_COMPILE_KV_SWAP: hand KV outputs back by swapping the
     # pool's references when nothing else holds the old tensors (kv_handback.py).
     kv_handback: Any | None = None
-    logged_rebind: bool = False
     # Launch census, logged once at first execute (see _log_launch_inputs).
     launch_label: str = ""
     traced_input_count: int | None = None
@@ -1890,7 +1880,7 @@ class _CompiledArtifact:
             and _kv_swap_enabled()
             and KVHandback.supported(self.kv_pool)
         ):
-            self.kv_handback = KVHandback(self.kv_pool, rebind=self.rebind_kv)
+            self.kv_handback = KVHandback(self.kv_pool)
 
     def wait_for_compile(self) -> None:
         if self.pending_compile is not None:
@@ -2231,18 +2221,6 @@ class _CompiledArtifact:
                 # second list of the pool tensors first.
                 del inputs
                 self.kv_handback(kv_pool_inputs, kv_outputs[: len(kv_pool_inputs)])
-            elif self.rebind_kv:
-                rebound = sum(
-                    rebind_tensor(tensor, replacement)
-                    for tensor, replacement in zip(kv_pool_inputs, kv_outputs)
-                )
-                if not self.logged_rebind:
-                    self.logged_rebind = True
-                    logger.info(
-                        "[direct_compile] rebound %d of %d KV-pool tensors",
-                        rebound,
-                        len(kv_pool_inputs),
-                    )
             else:
                 for tensor, replacement in zip(kv_pool_inputs, kv_outputs):
                     tensor.copy_(replacement)
@@ -2352,9 +2330,8 @@ def _retain_on_missing_input(
     Deferred traversal needs an input that lowering discarded. Before retaining
     every model input, retain every DEVICE-resident one and drop only the
     host-resident tensors: retaining those put the DSV4.1 host Engram tables
-    (2 x 91.6 GB) into the MK in-graph decode program (in-graph A/B
-    j-2f53d616-de96-470d-99b3: CompileTimeHbmOom, 432 GB of HLO temporaries;
-    the same signature as the direct-r6c 430 GB OOM).
+    (2 x 91.6 GB) into an in-graph decode program, which then fails with
+    CompileTimeHbmOom (hundreds of GB of HLO temporaries).
     """
     reason = str(error).splitlines()[0][:300] if str(error) else type(error).__name__
     if device_resident is not None and len(device_resident) < model_input_count:

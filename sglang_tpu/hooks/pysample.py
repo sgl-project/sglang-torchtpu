@@ -51,8 +51,21 @@ Loop phases (SGLANG_TPU_DSV41_PYSAMPLE_LOOP=1, only with HZ > 0; off = unchanged
      exchange_sync_rows frame (the blocking gather is the leaf under it).
      The sampler starts on a rank's first wrapped call, so in loop mode every rank
      (also ones that never get a request) is sampled from its first ingest_requests.
+Prepare only (SGLANG_TPU_DSV41_PYSAMPLE_PREPARE_ONLY=1, with HZ > 0; LOOP is forced
+     off): only ScheduleBatch.prepare_for_extend is wrapped (tag 120 + min(requests, 8),
+     128 = 8+, 129 = request count unreadable; cycle records in "cycles"), so stacks
+     are taken only inside the extend-boundary prepare. Inside a sampled prepare
+     the GIL switch interval is lowered to _PREPARE_SWITCH_S (restored on exit unless
+     another thread changed it) so short calls get sampler ticks. Sample shares find
+     candidate functions; they can be position-biased, so confirm a shortlisted
+     function with targeted timing before pricing it. The
+     sampler thread keeps waking (it takes no stack outside prepare) and the drain
+     writes every FLUSH seconds. The label is the torch.distributed rank when known,
+     else "tp=?" (map the pid with the server log). Not with other gc.callbacks users
+     (e.g. SGLANG_LOG_GC): _start refuses. PYSAMPLE_DUTY measures the
+     sampler-tick cost only; the wrapper's fixed cost needs an HZ=0 run.
 Upstream PR or issue: none (diagnostic).
-Remove when: the c4 host-loop attribution is done.
+Remove when: no longer needed for scheduler host-loop profiling.
 """
 
 from __future__ import annotations
@@ -81,6 +94,7 @@ _DRAINS: collections.deque = collections.deque(
 _CFG = {
     "hz": 0,
     "loop": 0,
+    "prepare_only": 0,
     "on": 0,
     "off": 0,
     "out": "/tmp",
@@ -89,6 +103,23 @@ _CFG = {
     "t0": 0,
 }
 _FAILED = [False]
+_START_LOCK = threading.Lock()  # cold path only: the first wrapped call per process
+# Prepare-only: GIL switch interval while inside a sampled prepare. CPython's default
+# 5 ms lets short all-Python calls go unsampled and biases ticks toward GIL-releasing
+# code; 200 us samples short calls more often.
+_PREPARE_SWITCH_S = 0.0002
+
+
+def _after_fork_in_child() -> None:
+    # A fork while another thread held the init lock would leave it locked forever.
+    global _START_LOCK
+    _START_LOCK = threading.Lock()
+    _TID[0] = None
+    _IN_RB[0] = 0
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)
 _GEN = [0]  # a restart (tests) retires the previous threads
 _PID = [0]
 
@@ -250,6 +281,13 @@ def _start(scheduler) -> None:
         label = f"tp={scheduler.tp_rank} dp={getattr(scheduler, 'dp_rank', None)}"
     except Exception:  # noqa: BLE001
         label = "tp=?"
+        try:
+            import torch.distributed as dist
+
+            if dist.is_initialized():
+                label = f"rank={dist.get_rank()}"
+        except Exception:  # noqa: BLE001
+            pass
     pid = os.getpid()
     os.makedirs(_CFG["out"], exist_ok=True)
     _GEN[0] += 1
@@ -318,6 +356,35 @@ def sampled_ingest_requests(original, scheduler, *args, **kwargs):
     return _sampled_loop(60, original, scheduler, args, kwargs)
 
 
+def sampled_prepare_for_extend(original, batch, *args, **kwargs):
+    """AROUND ScheduleBatch.prepare_for_extend (prepare-only mode): tag 120 + requests."""
+    if not _ready(None):
+        return original(batch, *args, **kwargs)
+    try:
+        tag = 120 + min(len(batch.reqs), 8)
+    except Exception:  # noqa: BLE001
+        tag = 129
+    # Only lower it (never raise a smaller interval, nested calls change nothing), and
+    # restore only if nobody else changed it meanwhile.
+    old = mine = None
+    try:
+        cur = sys.getswitchinterval()
+        if cur > _PREPARE_SWITCH_S:
+            sys.setswitchinterval(_PREPARE_SWITCH_S)
+            old, mine = cur, sys.getswitchinterval()
+    except Exception:  # noqa: BLE001 - sample with the current interval
+        old = None
+    try:
+        return _run_tagged(tag, _CYCLES, original, (batch,) + args, kwargs)
+    finally:
+        if old is not None:
+            try:
+                if sys.getswitchinterval() == mine:
+                    sys.setswitchinterval(old)
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def _sampled_loop(base, original, scheduler, args, kwargs):
     if not _ready(scheduler):
         return original(scheduler, *args, **kwargs)
@@ -331,13 +398,18 @@ def _ready(scheduler) -> bool:
     tid = _TID[0]
     if tid is not None and _PID[0] != os.getpid():
         tid = _TID[0] = None  # forked after start: the threads did not survive
-        _LAST[0] = None  # nor the parent's loop state
+        _LAST[0] = None  # nor the parent's loop state or records
         _LIVE[0] = 0
+        _IN_RB[0] = 0
+        for q in (_SAMPLES, _CYCLES, _LOOP_CYCLES, _DRAINS):
+            q.clear()
     if tid is None:
         if _FAILED[0]:
             return False
         try:
-            _start(scheduler)
+            with _START_LOCK:
+                if _TID[0] is None:
+                    _start(scheduler)
         except Exception as e:  # noqa: BLE001
             _FAILED[0] = True
             try:
@@ -377,8 +449,11 @@ def _duty_code(t0: int, t1: int) -> int:
 
 
 def _run_tagged(tag, records, original, args, kwargs, live=0):
-    t0 = time.perf_counter_ns()
-    c0 = time.thread_time_ns()
+    try:
+        t0 = time.perf_counter_ns()
+        c0 = time.thread_time_ns()
+    except Exception:  # noqa: BLE001 - a failing clock must not skip the call
+        return original(*args, **kwargs)
     k0 = _TICKS[0]
     outer = (
         _IN_RB[0],
@@ -433,6 +508,11 @@ def configure() -> int:
         if hz <= 0:
             return 0
         _CFG["loop"] = 1 if tpu_envs.SGLANG_TPU_DSV41_PYSAMPLE_LOOP.get() else 0
+        _CFG["prepare_only"] = (
+            1 if tpu_envs.SGLANG_TPU_DSV41_PYSAMPLE_PREPARE_ONLY.get() else 0
+        )
+        if _CFG["prepare_only"]:
+            _CFG["loop"] = 0
         duty = (tpu_envs.SGLANG_TPU_DSV41_PYSAMPLE_DUTY.get() or "0,0").split(",")
         _CFG.update(
             hz=min(hz, 500),
@@ -451,6 +531,14 @@ def hook_specs():
 
     if not configure():
         return []  # default: nothing registered
+    if _CFG["prepare_only"]:
+        return [
+            (
+                "sglang.srt.managers.schedule_batch.ScheduleBatch.prepare_for_extend",
+                sampled_prepare_for_extend,
+                HookType.AROUND,
+            )
+        ]
     return [
         (
             "sglang.srt.managers.scheduler.Scheduler.run_batch",

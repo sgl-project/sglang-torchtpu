@@ -5,7 +5,7 @@ spec forward (SGLANG_TPU_DSV41_SKIP_DEAD_DP_UPLOADS).
 Why: at c4 every spec forward (draft and verify, on every DP rank) runs
      ForwardBatch.prepare_mlp_sync_batch, whose two in-place copy_ calls upload the
      padded DP counts into global_num_tokens_gpu / global_num_tokens_for_logprob_gpu:
-     two s64[8] host-to-device transfers, 91-118 us per forward on the host plane.
+     two s64[8] host-to-device transfers per forward on the host plane.
      Under SGLANG_TPU_DP_COUNT_CACHE those two fields are the compile policy's cached
      per-(field, counts) tensors (set_dp_attention_metadata), which already hold the
      counts the copies write: at the uniform MAX_LEN bucket without attention TP/CP

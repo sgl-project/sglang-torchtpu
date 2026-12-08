@@ -422,7 +422,7 @@ class MuseMegakernel(torch.nn.Module):
             tpu_envs.SGLANG_TPU_MUSE_MK_KPERM,
             tpu_envs.SGLANG_TPU_NVFP4_E4M3_SCALES,
         ):
-            # kernel-level only (anvil / numerics): serving weight load has no such layout
+            # kernel-level only (microbenchmarks / numerics): serving weight load has no such layout
             if env.get():
                 raise NotImplementedError(
                     f"{env.name}: not supported by the Muse megakernel"
@@ -1283,14 +1283,14 @@ _OPT_ALIASED_VMEM_LIMIT = 62 * 2**20
 _TILED_VPADS_VMEM_BUDGET = 50 * 2**20
 # 128 rows of 8 (P/D decode cc16): the depth-3, 5-slot VMEM-Y plan declares 48.28 MiB, but its
 # LLO temporaries take scoped VMEM to 62.08 MiB, over the 62 MiB limit. Under 48 MiB the
-# planner takes the depth-3, 3-slot plan (43.53 MiB): 42.3/67.1 ms at 16k/512k (anvil).
+# planner takes the depth-3, 3-slot plan (43.53 MiB): 42.3/67.1 ms at 16k/512k (microbenchmark).
 _TILED_VPADS_SMALL_VMEM_BUDGET = 48 * 2**20
 _TILED_VY2_VMEM_BUDGET = 50 * 2**20
 _ATTN_HOIST_GLOBAL_MIN_POS = 262144
 # Past this, pages_swa stays in HBM and each step reads only the requests' windows of it.
 # Whole tables that still fit SMEM are slow: at 1M context q8 cc20/cc24 (640/768 KiB) ran
 # 10.8-16.9x slower than with the window table (bit-identical outputs); cc4-cc12 (<=384
-# KiB) cost 0-1.1% with it (anvil A/B, device time).
+# KiB) cost 0-1.1% with it (microbenchmark A/B, device time).
 _SMEM_PAGE_TABLES_BUDGET = 512 * 2**10
 # A VMEM-Y row-tiled plan squeezed to a 2-slot ring has no prefetch room, and its LLO spill
 # slots overflow VMEM (cc28 x q8: 49.5 MiB scratch + 16.2 MiB spills > 63.9 MiB); the

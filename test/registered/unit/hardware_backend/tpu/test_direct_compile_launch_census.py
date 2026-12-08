@@ -90,7 +90,6 @@ _CHILD = textwrap.dedent(
             tensor_inputs_traced_shapes=tuple((3,) for _ in range(tensors)),
             output_treespec=tree_util.tree_structure(0),
             output_count=1,
-            rebind_kv=False,
             traced_input_count=traced,
         )
         a.launch_label = label
