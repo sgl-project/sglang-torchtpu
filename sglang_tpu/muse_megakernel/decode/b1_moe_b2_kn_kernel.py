@@ -2612,14 +2612,17 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 return True
         return False
 
-    # TP=16 BD4 B<=64 1K (pps<=8): both SWA & Full run g>=8 swabatch; s3 trims 4->3 slots
-    # (-288.5 KB IMEM, -330 us 11/11, 0-ULP) while leaving 8K/256K ring4k (pps>8) at s4.
+    # TP=16 BD4 B in [32, 64]:
+    # - 1K (pps<=5): both SWA & Full run g>=8 swabatch; s3 trims 4->3 slots (-288.5 KB, -337 us).
+    # - Live 16K/8K/256K (pps>5): SWA g=4 s=3 (nobatch8,s3) + Full 8K/16K (16<=pps<64) ring4k s=3
+    #   cuts K=60 IMEM by -552..-701 KB (4925->4224 KB), winning 1K (-258 us 11/11), 8K (-457 us 10/11),
+    #   and 256K (-116 us 10/11) at 0-ULP while keeping ring4k LC (pps>=64) untouched.
     if (
         world_size == 16
         and rows <= 64
         and kv_pack_bd4
-        and pps_swa <= 8
-        and pps_ful <= 8
+        and pps_swa <= 5
+        and pps_ful <= 5
         and pg_swa_stride == 0
         and pg_ful_stride == 0
         and (not _has_slot_override(rpa_mode_str_swa))
@@ -2639,6 +2642,30 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         plan_ful = _resolve_ful_plan(
             False, mode_override=(f"{rpa_mode_str_ful},s3" if rpa_mode_str_ful else "s3")
         )
+    elif world_size == 16 and 32 <= rows <= 64 and kv_pack_bd4:
+        if (
+            eff_sw_swa is not None
+            and (not _has_slot_override(rpa_mode_str_swa))
+            and not (swa_toks & {"batch8", "b8", "nobatch8"})
+            and plan_swa["one_blk"]
+            and plan_swa["cfg"].loop_kind == "swabatch"
+            and plan_swa["cfg"].swabatch_group_size >= 8
+            and plan_swa["cfg"].num_slots == 4
+        ):
+            plan_swa = _resolve_swa_plan(
+                bool(pg_swa_stride > 0 and not use_swa_compact),
+                mode_override=(f"{eff_mode_swa},nobatch8,s3" if eff_mode_swa else "nobatch8,s3"),
+            )
+        if (
+            16 <= pps_ful < 64
+            and (not _has_slot_override(rpa_mode_str_ful))
+            and plan_ful["cfg"].loop_kind == "ring4k"
+            and plan_ful["cfg"].num_slots == 4
+        ):
+            plan_ful = _resolve_ful_plan(
+                bool(pg_ful_stride > 0),
+                mode_override=(f"{rpa_mode_str_ful},s3" if rpa_mode_str_ful else "s3"),
+            )
     pg_swa_input_hbm = pg_swa_stride > 0
     pg_swa_in_hbm = (pg_swa_stride > 0) and (not use_swa_compact)
     pg_ful_in_hbm = pg_ful_stride > 0

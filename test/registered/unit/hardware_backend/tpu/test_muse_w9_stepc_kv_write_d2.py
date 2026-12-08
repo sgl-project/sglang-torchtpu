@@ -20181,20 +20181,26 @@ def test_wave84b_w95_tp16_b64_bd4_swabatch_s3(capsys):
     assert kw_s4["rpa_cfg_swa"].num_slots == 4 and kw_s4["rpa_cfg_ful"].num_slots == 4
     assert im_s3 <= 4350.0 and (im_s4 - im_s3) >= 150.0, (im_s3, im_s4)
 
-    # Scopes unaffected: 8K/1K (pps_ful=18), 256K (pps_ful=544), B=256, and TP=8 D2.
+    # w96: 8K/1K (pps_ful=18) uses SWA g=4 s=3 + Ful s=3; 256K (pps_ful=544) uses SWA g=4 s=3 + Ful untouched;
+    # B=256 and TP=8 D2 stay untouched; explicit batch8,s4 opts out cleanly.
     kw_8k, _ = _run_kn(16, 64, 18, 18)
     kw_256k, _ = _run_kn(16, 64, 544, 544)
+    kw_opt, _ = _run_kn(16, 64, 32, 32, extra_tok="batch8,s4")
     kw_256, _ = _run_kn(16, 256, 5, 5)
     kw_tp8, _ = _run_kn(8, 64, 5, 5)
     rm16 = "tp16,w8,c4096,shared64,q256,pbf16,batchfull,shfp8,foldcol,batch4,swanoz,noquest"
-    base_8k_f = mkk2._build_rpad_scope_plan(
-        world_size=16, rows=64, qkv_cols=640, max_num_seqs=64, pages_per_seq=18,
+    base_256k_f = mkk2._build_rpad_scope_plan(
+        world_size=16, rows=64, qkv_cols=640, max_num_seqs=64, pages_per_seq=544,
         phys_page_rows=128, kv_dtype=jnp.float8_e4m3fn, sliding_window=None,
         rpa_mode_str=rm16, kv_pack_dense2=False, kv_pack_bd4=True, shared_group_size=0,
         has_shared_prefix=False, allow_large_b=False, replicated=False, short_full_cap=0, k_summary=None,
     )
-    assert kw_8k["rpa_cfg_swa"].num_slots == 4 and kw_8k["rpa_cfg_ful"].num_slots == base_8k_f["cfg"].num_slots
-    assert kw_256k["rpa_cfg_swa"].num_slots == 4 and kw_256k["rpa_cfg_ful"].num_slots == 3
+    assert kw_8k["rpa_cfg_swa"].swabatch_group_size == 4 and kw_8k["rpa_cfg_swa"].num_slots == 3
+    assert kw_8k["rpa_cfg_ful"].num_slots == 3
+    assert kw_256k["rpa_cfg_swa"].swabatch_group_size == 4 and kw_256k["rpa_cfg_swa"].num_slots == 3
+    assert kw_256k["rpa_cfg_ful"].num_slots == base_256k_f["cfg"].num_slots
+    assert kw_opt["rpa_cfg_swa"].swabatch_group_size == 8 and kw_opt["rpa_cfg_swa"].num_slots == 4
+    assert kw_opt["rpa_cfg_ful"].num_slots == 4
     assert kw_256["rpa_cfg_swa"].num_slots == 4 and kw_256["rpa_cfg_ful"].num_slots == 4
     assert kw_tp8["rpa_cfg_swa"].num_slots == 4 and kw_tp8["rpa_cfg_ful"].num_slots == 4
 
