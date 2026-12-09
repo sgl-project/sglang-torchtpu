@@ -4566,18 +4566,33 @@ def resolve_step_c_rpa_plan(
         )
         # Wave-30 (w46): on TP=16 BD4 B>=64, g8 s4 (10 MiB bkv) beats g8 s3 across B=64 (-0.69 us
         # -0.17%) & B=256 (-1.33 us -0.18%, 0-ULP); on TP=16 512B B=256, g4 s4 (20 MiB bkv, unsplit
-        # via deferred state+o+init_sv) beats g4 s3 by -2.18 us (-0.31%, 0-ULP); on TP=8 D2 B>=64,
-        # g4 s4 (10 MiB bkv) beats g8 s3/s2 across B=64..256 while preserving explicit batch8/b8.
+        # via deferred state+o+init_sv) beats g4 s3 by -2.18 us (-0.31%, 0-ULP); on TP=8 D2 B in [64, 384)
+        # (and B>=384 on 1K pps<=5 or LC pps>=64), g4 s4 (10 MiB bkv) beats g8 s3/s2 across B=64..256
+        # and avoids the 1K >4096 KB IMEM cliff (+670 us w/ su2_T), while B>=384 8K/16K (5 < pps < 64)
+        # unlocks g8 s2 (-440.1 us standalone / -465.7 us w/ w100+su2_T, 17/17, 0-ULP) and explicit batch8/b8 is preserved.
         d2_prefer_g4_s4 = (
             kv_pack_dense2
-            and eff_b >= 64
+            and (64 <= eff_b < 384 or (eff_b >= 384 and not (5 < pages_per_seq < 64)))
             and ("batch8" not in raw_toks)
             and ("b8" not in raw_toks)
+        )
+        # Wave-101: on TP=16 BD4 B=128 K>2 (not k2_fused), pps>5 SWA g=4 s=3 (cuts 4888->4273 KB
+        # on 8K with Full c8k s=3 for -195.9 us 14/17 and -291.6 us 16/17 on 256K, 0-ULP).
+        bd4_kn_b128_swa_b4s3 = (
+            (not k2_fused)
+            and kv_pack_bd4
+            and eff_b == 128
+            and (sliding_window is not None)
+            and pages_per_seq > 5
+            and one_block_per_seq
+            and cfg_rpa.num_slots >= 3
+            and not (raw_toks & {"batch8", "b8", "s4"})
         )
         bd4_swa_s4 = (
             kv_pack_bd4
             and eff_b >= 64
             and cfg_rpa.num_slots >= 3
+            and (not bd4_kn_b128_swa_b4s3)
             and ("s3" not in raw_toks)
             and ("s2" not in raw_toks)
         )
@@ -4617,7 +4632,7 @@ def resolve_step_c_rpa_plan(
         grp_cands = []
         grp_order = (
             (4, 2)
-            if d2_prefer_g4_s4
+            if (d2_prefer_g4_s4 or bd4_kn_b128_swa_b4s3)
             else ((16, 8, 4, 2) if bd4_b256_swa_g16 else (8, 4, 2))
         )
         for g in grp_order:
@@ -4646,15 +4661,19 @@ def resolve_step_c_rpa_plan(
                 )
             ):
                 slot_opts = (
-                    (4, 3)
-                    if u512_b256_s4
-                    else ((cfg_rpa.num_slots, 3) if cfg_rpa.num_slots > 3 else (cfg_rpa.num_slots,))
+                    (3,)
+                    if bd4_kn_b128_swa_b4s3
+                    else (
+                        (4, 3)
+                        if u512_b256_s4
+                        else ((cfg_rpa.num_slots, 3) if cfg_rpa.num_slots > 3 else (cfg_rpa.num_slots,))
+                    )
                 )
             else:
                 slot_opts = (cfg_rpa.num_slots,)
             max_g_slots = (
                 3
-                if (bd4_b256_swa_g16 and g == 16)
+                if ((bd4_b256_swa_g16 and g == 16) or (bd4_kn_b128_swa_b4s3 and g == 4))
                 else (
                     4
                     if ((bd4_swa_s4 and g == 8) or (u512_b256_s4 and g == 4))
@@ -4667,7 +4686,7 @@ def resolve_step_c_rpa_plan(
         for cand_slots, cand_grp in grp_cands:
             max_c_slots = (
                 3
-                if (bd4_b256_swa_g16 and cand_grp == 16)
+                if ((bd4_b256_swa_g16 and cand_grp == 16) or (bd4_kn_b128_swa_b4s3 and cand_grp == 4))
                 else (
                     4
                     if ((bd4_swa_s4 and cand_grp == 8) or (u512_b256_s4 and cand_grp == 4))
@@ -4854,11 +4873,13 @@ def resolve_step_c_rpa_plan(
             and (not explicit_ring_c4k)
             and not (raw_toks & {"c8192", "c8k", "ring4k", "ring8k", "s3", "s4"})
         )
-        # Wave-30 (w46): BD4 8K/1K (16 <= pps < 64, B>=64) promotes c8k s=3 -> s=4 g=4 (16 MiB
-        # unsplit: -1.25..-1.47 us on B=256 & -0.40..-0.61 us on B=64 at k=8704/9216, 0-ULP).
+        # Wave-30/101 (w46/w101): BD4 8K/1K (16 <= pps < 64, B>=64) promotes c8k s=3 -> s=4 g=4
+        # (16 MiB unsplit: -1.25..-1.47 us on B=256 & -0.40..-0.61 us on B=64 at k=8704/9216, 0-ULP),
+        # while TP=16 BD4 B=128 K>2 (not k2_fused) keeps c8k s=3 g=4 (-195.9 us / -615.5 KB w/ SWA b4s3).
         bd4_8k_s4 = (
             kv_pack_bd4
             and eff_b >= 64
+            and (eff_b != 128 or k2_fused)
             and 16 <= pages_per_seq < 64
             and cfg_rpa.num_slots >= 3
             and (not explicit_ring_c4k)

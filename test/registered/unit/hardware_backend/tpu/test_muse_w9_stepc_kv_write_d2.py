@@ -6714,13 +6714,20 @@ def test_wave30_w46_deferred_rpad_tail_planner_and_5d_seqblk():
     rm_512 = "w8,batchfull,g4k,foldcol,pbf16,batch4"
     rm_sh64 = "w8,batchfull,shared64,g4k,foldcol,batch2,batch4"
 
-    # 2a. BD4 SWA B=64/128/256 -> (s=4, g=8, spg=40); s3 opt-out & B=32 stay s=3.
-    for B_s in (64, 128, 256):
+    # 2a. BD4 SWA B=64/256 & K=2 B=128 -> (s=4, g=8, spg=40); K>2 B=128 (k2_fused=False) -> (3, 4, 20);
+    #     s3 opt-out & B=32 stay s=3/g=4.
+    for B_s, k2_f, want_plan in (
+        (64, False, (4, 8, 40)),
+        (128, False, (3, 4, 20)),
+        (128, True, (4, 8, 40)),
+        (256, False, (4, 8, 40)),
+    ):
         c, ob, spg, gv, ok = mkb.resolve_step_c_rpa_plan(
             rm_bd4, sliding_window=2049, pages_per_seq=8, phys_page_rows=128,
             kv_pack_bd4=True, b_tokens=B_s, max_num_seqs=B_s, allow_large_b=(B_s > 64),
+            k2_fused=k2_f,
         )
-        assert ok and ob and gv and (c.num_slots, c.swabatch_group_size, spg) == (4, 8, 40)
+        assert ok and ob and gv and (c.num_slots, c.swabatch_group_size, spg) == want_plan
     c_opt, _, _, _, ok_opt = mkb.resolve_step_c_rpa_plan(
         f"{rm_bd4},s3", sliding_window=2049, pages_per_seq=8, phys_page_rows=128,
         kv_pack_bd4=True, b_tokens=256, max_num_seqs=256, allow_large_b=True,
@@ -6749,13 +6756,15 @@ def test_wave30_w46_deferred_rpad_tail_planner_and_5d_seqblk():
     )
     assert ok_512_128 and gv_512_128 and (c_512_128.num_slots, c_512_128.swabatch_group_size, spg_512_128) == (3, 4, 20)
 
-    # 2c. BD4 8K1K Full (16 <= pps < 64, B=64/128/256) -> (s=4, c=8192, g=4, spg=64); s3 & LC (pps>=64) preserved.
-    for B_f in (64, 128, 256):
+    # 2c. BD4 8K1K Full (16 <= pps < 64, B=64/256 & K=2 B=128) -> (s=4, c=8192, g=4, spg=64);
+    #     K>2 B=128 (not k2_fused) -> (s=3, c=8192, g=4, spg=64); s3 & LC (pps>=64) preserved.
+    for B_f, k2_f, want_s in ((64, False, 4), (128, False, 3), (128, True, 4), (256, False, 4)):
         cf, obf, spgf, gvf, okf = mkb.resolve_step_c_rpa_plan(
             rm_bd4, sliding_window=None, pages_per_seq=33, phys_page_rows=128,
             kv_pack_bd4=True, b_tokens=B_f, max_num_seqs=B_f, allow_large_b=(B_f > 64),
+            k2_fused=k2_f,
         )
-        assert okf and (not obf) and gvf and (cf.num_slots, cf.chunk_sz, cf.ring_group_size, spgf) == (4, 8192, 4, 64)
+        assert okf and (not obf) and gvf and (cf.num_slots, cf.chunk_sz, cf.ring_group_size, spgf) == (want_s, 8192, 4, 64)
     cf_s3, _, _, _, okf_s3 = mkb.resolve_step_c_rpa_plan(
         f"{rm_bd4},s3", sliding_window=None, pages_per_seq=33, phys_page_rows=128,
         kv_pack_bd4=True, b_tokens=256, max_num_seqs=256, allow_large_b=True,
@@ -20395,3 +20404,64 @@ def test_w83_d2_batchfull_batch2_promote_g4():
         assert ok_o, (rm_opt, B_o, sw_o)
         got_g = cfg_o.swabatch_group_size if cfg_o.loop_kind == "swabatch" else cfg_o.ring_group_size
         assert got_g == want_g, (rm_opt, B_o, sw_o, cfg_o, want_g)
+
+
+def test_w101_tp8_b384_g8s3_and_tp16_b128_kn_b4s3_c8s3():
+    """Verify w101: TP=8 B=384 8K/16K unlocks g=8 s=2 SWA (1K/256K keep g=4 s=4) and TP=16 B=128 K>2 selects SWA g=4 s=3 + Full c8k s=3."""
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_kernel as mkb
+
+    rm_tp8 = "w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4,swanoz,noquest"
+    c8_384, ob8, spg8, gv8, ok8 = mkb.resolve_step_c_rpa_plan(
+        rm_tp8, sliding_window=2047, pages_per_seq=20, phys_page_rows=256,
+        kv_pack_dense2=True, b_tokens=384, max_num_seqs=384, allow_large_b=True, world_size=8, k2_fused=False,
+    )
+    assert ok8 and ob8 and gv8 and (c8_384.loop_kind, c8_384.num_slots, c8_384.swabatch_group_size, spg8) == ("swabatch", 2, 8, 40)
+    # 1K (pps<=5) and 256K (pps>=64) preserve g=4 s=4 on TP=8 B=384; B<=256 D2 SWA stays g=4 s=4.
+    c8_384_1k, _, spg384_1k, _, ok384_1k = mkb.resolve_step_c_rpa_plan(
+        "w8,batchfull,g4k,foldcol,pbf16,batch4,s4,swanoz,noquest", sliding_window=2047, pages_per_seq=5, phys_page_rows=256,
+        kv_pack_dense2=True, b_tokens=384, max_num_seqs=384, allow_large_b=True, world_size=8, k2_fused=False,
+    )
+    c8_384_lc, _, spg384_lc, _, ok384_lc = mkb.resolve_step_c_rpa_plan(
+        rm_tp8, sliding_window=2047, pages_per_seq=512, phys_page_rows=256,
+        kv_pack_dense2=True, b_tokens=384, max_num_seqs=384, allow_large_b=True, world_size=8, k2_fused=False,
+    )
+    assert ok384_1k and (c8_384_1k.num_slots, c8_384_1k.swabatch_group_size, spg384_1k) == (4, 4, 20)
+    assert ok384_lc and (c8_384_lc.num_slots, c8_384_lc.swabatch_group_size, spg384_lc) == (3, 4, 20)
+    c8_256, _, spg256, _, ok256 = mkb.resolve_step_c_rpa_plan(
+        rm_tp8, sliding_window=2047, pages_per_seq=20, phys_page_rows=256,
+        kv_pack_dense2=True, b_tokens=256, max_num_seqs=256, allow_large_b=True, world_size=8, k2_fused=False,
+    )
+    assert ok256 and (c8_256.num_slots, c8_256.swabatch_group_size, spg256) == (4, 4, 20)
+
+    rm_tp16 = "tp16,w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4,swanoz,noquest"
+    c16_s, ob16_s, spg16_s, gv16_s, ok16_s = mkb.resolve_step_c_rpa_plan(
+        rm_tp16, sliding_window=2047, pages_per_seq=20, phys_page_rows=128,
+        kv_pack_bd4=True, b_tokens=128, max_num_seqs=128, allow_large_b=True, world_size=16, k2_fused=False,
+    )
+    c16_f, ob16_f, spg16_f, gv16_f, ok16_f = mkb.resolve_step_c_rpa_plan(
+        rm_tp16, sliding_window=None, pages_per_seq=20, phys_page_rows=128,
+        kv_pack_bd4=True, b_tokens=128, max_num_seqs=128, allow_large_b=True, world_size=16, k2_fused=False,
+    )
+    assert ok16_s and ob16_s and gv16_s and (c16_s.num_slots, c16_s.swabatch_group_size, spg16_s) == (3, 4, 20)
+    assert ok16_f and (not ob16_f) and gv16_f and (c16_f.num_slots, c16_f.chunk_sz, c16_f.ring_group_size, spg16_f) == (3, 8192, 4, 64)
+    # 256K Full preserves c=16384 s=2, 1K (pps<=5) preserves g=8 s=4, and k2_fused=True preserves SWA g=8 s=4 + Full s=4.
+    c16_lc, _, spg16_lc, _, ok16_lc = mkb.resolve_step_c_rpa_plan(
+        rm_tp16, sliding_window=None, pages_per_seq=512, phys_page_rows=128,
+        kv_pack_bd4=True, b_tokens=128, max_num_seqs=128, allow_large_b=True, world_size=16, k2_fused=False,
+    )
+    c16_1k, _, spg16_1k, _, ok16_1k = mkb.resolve_step_c_rpa_plan(
+        "w8,batchfull,g4k,foldcol,batch8,s4,swanoz,noquest", sliding_window=2047, pages_per_seq=5, phys_page_rows=128,
+        kv_pack_bd4=True, b_tokens=128, max_num_seqs=128, allow_large_b=True, world_size=16, k2_fused=False,
+    )
+    c16_k2_s, _, _, _, _ = mkb.resolve_step_c_rpa_plan(
+        rm_tp16, sliding_window=2047, pages_per_seq=20, phys_page_rows=128,
+        kv_pack_bd4=True, b_tokens=128, max_num_seqs=128, allow_large_b=True, world_size=16, k2_fused=True,
+    )
+    c16_k2_f, _, _, _, _ = mkb.resolve_step_c_rpa_plan(
+        rm_tp16, sliding_window=None, pages_per_seq=20, phys_page_rows=128,
+        kv_pack_bd4=True, b_tokens=128, max_num_seqs=128, allow_large_b=True, world_size=16, k2_fused=True,
+    )
+    assert ok16_lc and (c16_lc.num_slots, c16_lc.chunk_sz, spg16_lc) == (2, 16384, 128)
+    assert ok16_1k and (c16_1k.num_slots, c16_1k.swabatch_group_size, spg16_1k) == (4, 8, 40)
+    assert (c16_k2_s.num_slots, c16_k2_s.swabatch_group_size) == (4, 8)
+    assert (c16_k2_f.num_slots, c16_k2_f.chunk_sz) == (4, 8192)
