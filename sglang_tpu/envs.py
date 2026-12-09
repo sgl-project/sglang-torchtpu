@@ -718,9 +718,9 @@ class TpuEnvs:
     # > 0: megakernel sliding-window layers on SEQ_ALONG_LANE pools use KV chunks of this many
     # tokens (a divisor of the 2 * inter_local-token chunk); their 2048-token window gains nothing.
     SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS = EnvInt(0)
-    # Megakernel attention: a softmax stream past the request's last chunk skips its iteration
-    # (MKConfig.attn_skip_idle_streams); and, with SWA chunks set, a full-attention layer's last
-    # chunk is masked by key column only (MKConfig.attn_col_mask).
+    # Megakernel attention: SGLANG_TPU_MUSE_MK_ATTN_SKIP_IDLE is ignored (decode/tp always
+    # computes stream b masked); with SWA chunks set, a full-attention layer's last chunk is
+    # masked by key column only (MKConfig.attn_col_mask).
     SGLANG_TPU_MUSE_MK_ATTN_SKIP_IDLE = EnvBool(False)
     SGLANG_TPU_MUSE_MK_ATTN_COL_MASK = EnvBool(False)
     # pages_swa windows DMA'd into SMEM instead of the whole table: "auto" (when the two page
@@ -798,8 +798,6 @@ class TpuEnvs:
     # a2a arm: up to this many rows, pool / unpool read a 1/tp column slice of the weights for
     # every row (8 instead of 64 MiB per layer); above it, gathering every row costs more. 0: off.
     SGLANG_TPU_MUSE_MK_EP_COL_POOL_MAX_ROWS = EnvInt(16)
-    # EP megakernel without Pallas bounds checks.
-    SGLANG_TPU_EP_NO_BOUNDS = EnvBool(False)
     # Decode megakernels (TP and EP): rows up to which global-layer chunk loops are hoisted
     # per global layer. 0 (default): one shared loop with tree-walk KV refill, which keeps
     # the loops in IMEM overlays (q8 32k: TP -3 to -6.5%); 64 restores the previous hoisting.

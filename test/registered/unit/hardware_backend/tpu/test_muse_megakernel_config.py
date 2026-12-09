@@ -115,21 +115,16 @@ class TestMuseMegakernelConfig(CustomTestCase):
             self.assertEqual(ops.step_rows(tokens, 8, "ep"), rows)
 
     def test_folded_verify_steps_keep_a_deep_enough_ring(self):
-        # <=16 rows and 24 rows at q <= 4 fit the 10-slot ring unaliased in 48 MiB;
-        # 24 rows at q >= 5 and 32-row steps turn on pad/ysend aliasing + packed xfull
-        # so they also keep the full 10-slot folded ring inside 50 MiB.
-        cfg_24_q4 = _config(_megakernel(), 4, 6, **_FP8_SAL)
-        self.assertEqual(cfg_24_q4.ring_slots, 10)
-        self.assertFalse(
-            cfg_24_q4.alias_oy or cfg_24_q4.alias_p or cfg_24_q4.xfull_packed
-        )
-        self.assertLessEqual(scratch_vmem_bytes(cfg_24_q4), ops._SCRATCH_VMEM_BUDGET)
-        for q, n_req in ((8, 3), (6, 4), (8, 4), (4, 8)):
+        # With the dedicated fp8 KV ring (kv_ring_fp8), 24- and 32-row SAL fp8 verify
+        # steps turn on pad/ysend aliasing + packed xfull to keep a 6-slot folded ring
+        # inside the 50 MiB aliased budget.
+        for q, n_req in ((4, 6), (8, 3), (6, 4), (8, 4), (4, 8)):
             with self.subTest(q=q, n_req=n_req):
                 cfg = _config(_megakernel(), q, n_req, **_FP8_SAL)
+                self.assertTrue(cfg.kv_ring_fp8)
                 self.assertTrue(cfg.fold_f and cfg.fold_o)
                 self.assertTrue(fold_fits(cfg))
-                self.assertEqual(cfg.ring_slots, 10)
+                self.assertEqual(cfg.ring_slots, 6)
                 self.assertTrue(cfg.alias_oy and cfg.alias_p and cfg.xfull_packed)
                 self.assertLessEqual(scratch_vmem_bytes(cfg), ops._OPT_BASE_VMEM_BUDGET)
 
@@ -139,7 +134,7 @@ class TestMuseMegakernelConfig(CustomTestCase):
         self.assertEqual(cfg_24.expert_split, 0)
         self.assertEqual(cfg_24.compact_arms, (1, 2, 4))
         self.assertEqual(cfg_24.swa_chunk_pages, 2)
-        self.assertTrue(cfg_24.attn_skip_idle_streams and cfg_24.attn_col_mask)
+        self.assertTrue(cfg_24.attn_col_mask)
         cfg_32 = _config(_megakernel(expert_groups=groups), 4, 8, **_FP8_SAL)
         self.assertEqual(cfg_32.expert_split, 4)
         self.assertEqual(cfg_32.compact_rows, 8)
@@ -158,6 +153,9 @@ class TestMuseMegakernelConfig(CustomTestCase):
                     )
                     self.assertEqual(cfg.row_tile, 16)
                     self.assertEqual(cfg.rows % 16, 0)
+                    self.assertEqual(
+                        cfg.kv_ring_fp8, cfg.rows <= ops._KV_RING_FP8_MAX_ROWS
+                    )
                     if cfg.rows < 128:
                         self.assertTrue(cfg.fold_f and cfg.fold_o)
                     else:
@@ -189,6 +187,7 @@ class TestMuseMegakernelConfig(CustomTestCase):
                 with self.subTest(q=q, n_req=n_req, **pool):
                     cfg = _raw_config(_megakernel(moe_mode="ep"), q, n_req, **pool)
                     self.assertEqual(cfg.row_tile, 16)
+                    self.assertFalse(cfg.kv_ring_fp8)
                     ep_mk_config(cfg).validate()
 
     def test_expert_groups_of(self):

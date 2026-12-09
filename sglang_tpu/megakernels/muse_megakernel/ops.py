@@ -732,6 +732,7 @@ class MuseMegakernel(torch.nn.Module):
             # SAL chunks are one expert w13 slot row of tokens (the ring is a view of those slots)
             chunk_pages=chunk_pages,
             swa_chunk_pages=swa_chunk_pages,
+            allow_kv_ring_fp8=self.moe_mode != "ep" and rows <= _KV_RING_FP8_MAX_ROWS,
             swa_window_table=_swa_window_table(
                 kv_sal, n_page_entries, 1 + (max(swa_group_map) if swa_group_map else 0)
             ),
@@ -750,8 +751,6 @@ class MuseMegakernel(torch.nn.Module):
             attn_streams=_ATTN_STREAMS[
                 ("sal_fp8" if kv_sal_fp8 else "sal") if kv_sal else "fused"
             ],
-            attn_skip_idle_streams=opt
-            or tpu_envs.SGLANG_TPU_MUSE_MK_ATTN_SKIP_IDLE.get(),
             attn_col_mask=bool(swa_chunk_pages)
             and (opt or tpu_envs.SGLANG_TPU_MUSE_MK_ATTN_COL_MASK.get()),
             fold_attn_scale=(opt or tpu_envs.SGLANG_TPU_MK_FOLD_ATTN_SCALE.get())
@@ -1362,6 +1361,9 @@ _TILED_VPADS_VMEM_BUDGET = 50 * 2**20
 # planner takes the depth-3, 3-slot plan (43.53 MiB): 42.3/67.1 ms at 16k/512k (anvil).
 _TILED_VPADS_SMALL_VMEM_BUDGET = 48 * 2**20
 _TILED_VY2_VMEM_BUDGET = 50 * 2**20
+# Dedicated page-shaped fp8 KV ring (8 MiB at depth 3): above 64 rows it evicts
+# VMEM-Y2 / folds on large-row TP plans (e.g. q8 r80..r256).
+_KV_RING_FP8_MAX_ROWS = 64
 _ATTN_HOIST_GLOBAL_MIN_POS = 262144
 # Past this, pages_swa stays in HBM and each step reads only the requests' windows of it.
 # Whole tables that still fit SMEM are slow: at 1M context q8 cc20/cc24 (640/768 KiB) ran
