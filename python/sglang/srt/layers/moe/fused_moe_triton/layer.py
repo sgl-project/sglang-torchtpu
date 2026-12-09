@@ -1704,6 +1704,13 @@ class FusedMoE(torch.nn.Module):
             else SHARD_ID_TO_SHARDED_DIM_TRANSPOSE[shard_id]
         )
 
+        # a fused checkpoint tensor holds every routed expert; under EP keep this rank's
+        if loaded_weight.shape[0] != expert_data.shape[0]:
+            start, _ = local_routed_expert_range(
+                self._expert_storage_rank, self._num_local_routed
+            )
+            loaded_weight = loaded_weight.narrow(0, start, self._num_local_routed)
+
         # Case model weights
         if "weight" in weight_name:
             self._load_model_weight_or_group_weight_scale(
