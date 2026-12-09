@@ -1,0 +1,2 @@
+# Pin this standalone extension's dependencies even though the repository ignores locks.
+!Cargo.lock

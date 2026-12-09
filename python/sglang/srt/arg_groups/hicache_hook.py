@@ -309,6 +309,7 @@ def resolve_layout_io_compatibility(server_args: Any):
             attention_backends=attention_backends_of(cfg),
             use_mla=use_mla_backend(server_args),
             hybrid_linear=mambaish_config(model_config_of(server_args)) is not None,
+            storage_backend=cfg.hicache_storage_backend,
         )
 
         if (
@@ -325,14 +326,6 @@ def resolve_layout_io_compatibility(server_args: Any):
                 "share the full-size pool), or without "
                 "--enable-hierarchical-cache."
             )
-
-    if tpu_dma and cfg.hicache_storage_backend is not None:
-        raise ValueError(
-            f"{cfg.hicache_io_backend} io backend supports only L2 (TPU<->host) "
-            "offload and has no L3 storage path. Remove --hicache-storage-backend "
-            f"({cfg.hicache_storage_backend!r}) or choose a different "
-            "--hicache-io-backend."
-        )
 
     if cfg.hicache_mem_layout == "page_unified":
         # page_unified is only ever driven by the kernel backend's relayout

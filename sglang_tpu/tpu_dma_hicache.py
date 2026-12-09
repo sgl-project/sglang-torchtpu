@@ -56,6 +56,19 @@ class TpuDMAKVTransfer(Protocol):
         until the event is done.
         """
 
+    def read_page(self, host_page: int) -> bytes:
+        """Synchronously snapshot one host page for L3, in page_major_tensors order.
+
+        The controller keeps the source allocated and waits for D2H completion.
+        Required only for engines used with an L3 storage backend.
+        """
+
+    def write_page(self, host_page: int, payload: bytes) -> None:
+        """Synchronously restore one complete host page before its H2D can start.
+
+        Required only for engines used with an L3 storage backend.
+        """
+
 
 def page_major_tensors(device_pool) -> list:
     """The device tensors a page of ``device_pool`` spans, each indexed by page on dim 0.
@@ -79,15 +92,25 @@ def page_major_tensors(device_pool) -> list:
 
 
 def register_tpu_dma_hicache_backend(
-    name: str, factory: Callable[[Any, int], TpuDMAKVTransfer]
+    name: str,
+    factory: Callable[[Any, int], TpuDMAKVTransfer],
+    *,
+    supports_l3: bool = False,
 ) -> None:
     """Register ``factory(device_pool, num_host_pages)`` as engine ``name``.
 
+    ``supports_l3`` promises the engine implements ``read_page`` / ``write_page``.
     Raises ``ValueError`` if ``name`` is already registered.
     """
     if name in _ENGINES:
         raise ValueError(f"TPU DMA HiCache backend {name!r} is already registered")
     _ENGINES[name] = factory
+    if supports_l3:
+        _L3_ENGINES.add(name)
+
+
+def tpu_dma_hicache_supports_l3(io_backend: str | None) -> bool:
+    return io_backend in _L3_ENGINES
 
 
 def is_tpu_dma_hicache_backend(io_backend: str | None) -> bool:
@@ -151,6 +174,7 @@ class CombinedFutureEvent:
 
 
 _ENGINES: dict[str, Callable[[Any, int], TpuDMAKVTransfer]] = {}
+_L3_ENGINES: set[str] = set()
 
 
 def _raiden(
@@ -165,4 +189,4 @@ def _raiden(
     )
 
 
-register_tpu_dma_hicache_backend("raiden", _raiden)
+register_tpu_dma_hicache_backend("raiden", _raiden, supports_l3=True)
