@@ -98,6 +98,8 @@ class SparseDecodeConfig:
     k512_chain: bool = False  # opt-in: chain K256 MXU FP32 dots across scale_block=512 before 1x VPU scale
     unroll_strips: bool = False  # opt-in: Python-unroll n_strips <= 4 to avoid Ghostfish sbr MXU drains
     strip_unroll_2x: bool = False  # 2x-unroll inside lax.fori_loop for n_strips >= 4 (low IMEM)
+    unroll_m16_gmm1: bool = False  # opt-in: Python-unroll n_strips <= 4 at m_rows <= 16 in gmm1
+    unroll_m16_gmm2: bool = False  # opt-in: Python-unroll n_strips <= 4 at m_rows <= 16 in gmm2
     route_rb16_mode: int = 0  # 0 = cand_w8_zi rb=64 routing; 1 = 2-pass rb=16; 2 = 2-pass rb=16 unrolled
     route_fast: bool = False  # opt-in: [256, 128] vertical lane-parallel VPU routing (0 cross-lane butterflies!)
     fast_plan: int = 0  # 0 = stock; 1 = branchless 0-scf.if planner; 2 = 1 + unrolled k_rep<=64
@@ -695,7 +697,11 @@ def default_sparse_decode_config(
     if w4a8_eligible and raw_min_m > w4a8_max_tile_m:
         w4a8_eligible = False
     use_v_tm128 = (
-        (w4a8_eligible or ep == 8 or (ep == 16 and batch_size >= 512))
+        (
+            w4a8_eligible
+            or (ep == 8 and (batch_size != 384 or use_verify_lhs_fp8))
+            or (ep == 16 and batch_size >= 512)
+        )
         and use_verify_tm128
         and batch_size >= 256
     )
@@ -773,7 +779,7 @@ def default_sparse_decode_config(
                     and batch_size < 512
                     and (lhs_fp8_mode_eff in ("statx", "perrow") or batch_size >= 384)
                 )
-                or (ep == 8 and batch_size >= 384)
+                or (ep == 8 and batch_size >= (256 if not use_verify_lhs_fp8 else 384))
             )
             else (16, 32, 64, 128)
         )
@@ -783,7 +789,10 @@ def default_sparse_decode_config(
             if (b128_w4a8 and not b128_tm64)
             else (
                 (16, 64)
-                if (ep == 16 and not w4a8_eligible and batch_size >= 384)
+                if (
+                    (ep == 16 and not w4a8_eligible and batch_size >= 128)
+                    or (ep == 8 and (not use_verify_lhs_fp8) and batch_size in (128, 384))
+                )
                 else (16, 32, 64)
             )
         )
@@ -814,6 +823,17 @@ def default_sparse_decode_config(
         if (batch_size >= 256 and abs(mexp_val) >= 2)
         else 0.0
     )
+    bf16_u4_ok = (
+        (fast_b64 == 4)
+        and (not w4a8_eligible)
+        and (scale_block >= 256)
+        and (ep in (8, 16))
+    )
+    use_u4_gmm1 = bf16_u4_ok and (ep == 8) and (batch_size == 256)
+    use_u4_gmm2 = bf16_u4_ok and (
+        ((ep == 8) and (batch_size in (128, 384)))
+        or ((ep == 16) and (batch_size in (256, 384)))
+    )
     return SparseDecodeConfig(
         row_mode="sparse",
         # Use stream3 (1 contiguous 8 MiB W2 DMA, 3 DMAs/expert vs 4) at B >= 128 too:
@@ -827,6 +847,8 @@ def default_sparse_decode_config(
         k256_dual_mode="hybrid",
         nc1024_small_m=nc1024_small_m_def,
         strip_unroll_2x=use_strip_u2,
+        unroll_m16_gmm1=use_u4_gmm1,
+        unroll_m16_gmm2=use_u4_gmm2,
         lhs_fp8=w4a8_eligible,
         lhs_fp8_min_m=lhs_fp8_min_m_eff,
         lhs_fp8_mode=lhs_fp8_mode_eff,
@@ -2985,14 +3007,21 @@ def run_muse_sparse_experts_and_rs_from_vmem(
     use_hoist_x_m16 = is_k256
     use_hoist_x_m8 = is_k256
 
-    def _strip_unroll_limit(m_rows: int) -> int:
-        return 4 if cfg.unroll_strips else 2
+    def _strip_unroll_limit(m_rows: int, unroll_m16: bool = False) -> int:
+        return 4 if (cfg.unroll_strips or (unroll_m16 and m_rows <= 16)) else 2
 
-    def _run_strip_loop(n_strips: int, m_rows: int, step_fn, init_carry, compact: bool = False):
+    def _run_strip_loop(
+        n_strips: int,
+        m_rows: int,
+        step_fn,
+        init_carry,
+        compact: bool = False,
+        unroll_m16: bool = False,
+    ):
         if compact:
             # Rolled strip loop keeps the extra Cold-W3 GMM variants small in IMEM.
             return lax.fori_loop(0, n_strips, step_fn, init_carry)
-        max_unr = _strip_unroll_limit(m_rows)
+        max_unr = _strip_unroll_limit(m_rows, unroll_m16)
         if n_strips <= max_unr:
             carry = init_carry
             for jj in range(n_strips):
@@ -3137,7 +3166,9 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                     )
             return carry
 
-        _run_strip_loop(width // nc, m_rows, _strip, 0, compact=is_w3)
+        _run_strip_loop(
+            width // nc, m_rows, _strip, 0, compact=is_w3, unroll_m16=cfg.unroll_m16_gmm1
+        )
 
     @jax.named_scope("gmm1_k2")
     def _run_k2_proj_half(
@@ -3284,7 +3315,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 )
             return carry
 
-        _run_strip_loop(_I // nc, m_rows, _strip_k1, 0)
+        _run_strip_loop(_I // nc, m_rows, _strip_k1, 0, unroll_m16=cfg.unroll_m16_gmm1)
 
     @jax.named_scope("gmm1")
     def _run_gmm1_slice(
@@ -3452,7 +3483,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                     )
             return carry
 
-        _run_strip_loop(width // nc, m_rows, _strip, 0)
+        _run_strip_loop(width // nc, m_rows, _strip, 0, unroll_m16=cfg.unroll_m16_gmm1)
 
     @jax.named_scope("gmm2")
     def _run_gmm2_slice(
@@ -3561,7 +3592,14 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 )
             return sq_acc
 
-        out_sq = _run_strip_loop(width // nc, m_rows, _strip, sq_sum, compact=is_w3)
+        out_sq = _run_strip_loop(
+            width // nc,
+            m_rows,
+            _strip,
+            sq_sum,
+            compact=is_w3,
+            unroll_m16=cfg.unroll_m16_gmm2,
+        )
         return (out_sq, eff_eps) if return_eff_eps else out_sq
 
     # =========================================================================
