@@ -713,6 +713,10 @@ class TpuEnvs:
     # Decode: equal shares the slab is split into, one per prefill that may
     # use it; set it to the number of prefill instances.
     SGLANG_L2_EXT_DECODE_SHARES = EnvInt(1)
+    # Decode, hybrid sliding-window models: full pages of the slab per window
+    # page. Arbitrary: a stored segment of two windows' length (window 4 pages)
+    # carries one window; a smaller value holds more resume points.
+    SGLANG_L2_EXT_DECODE_FULL_PAGES_PER_WINDOW_PAGE = EnvInt(8)
     # Decode: cap on spill reads into the slab, in MB/s per host. About half
     # of what spilling every prefill eviction took on rc-1.
     SGLANG_L2_EXT_SPILL_RX_LIMIT_MBPS = EnvFloat(500.0)
