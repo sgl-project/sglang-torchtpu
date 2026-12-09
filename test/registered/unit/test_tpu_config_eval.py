@@ -442,5 +442,99 @@ class TestMuseSparkPDPP8Recipe(unittest.TestCase):
                 parser.parse_args(argv)
 
 
+class TestMuseSparkAgentXRecipe(unittest.TestCase):
+    """Muse Spark Dec 2 AgentX TP8 configs parse cleanly through prepare_server_args
+    and carry only canonical origin/main CLI flags and active env vars."""
+
+    SWEPT_CONCS = (1, 4, 8, 16, 22, 32)
+    DEAD_OR_DEPRECATED_ENVS = frozenset(
+        {
+            "SGLANG_PREFILL_DECODE_INTERVAL_SKIP_IDLE",
+            "SGLANG_PREFILL_CHUNK_SHARE_MIN_TOKENS",
+            "SGLANG_HICACHE_SWA_HOST_FRACTION",
+            "SGLANG_PREFILL_DECODE_INTERVAL_ADAPTIVE",
+            "SGLANG_HICACHE_SWA_HOST_EVICT_PASSED_FIRST",
+        }
+    )
+
+    def test_swept_agentx_configs_prepare_server_args_and_use_canonical_knobs(self):
+        from sglang.srt.environ import Envs
+        from sglang.srt.server_args import prepare_server_args
+        from sglang_tpu.envs import TpuEnvs
+
+        declared_sglang_envs = set(dir(Envs)) | set(TpuEnvs.names())
+        expected_intervals = {1: 128, 4: 128, 8: 128, 16: 256, 22: 256, 32: 64}
+
+        for conc in self.SWEPT_CONCS:
+            recipe = f"recipe/configs/muse_spark/agentx_c{conc}.py"
+            with self.subTest(conc=conc):
+                cfg = load_recipe(recipe)
+                cfg["server_args"]["model_path"] = "/tmp/dummy-muse-model"
+                cfg["server_args"]["speculative_draft_model_path"] = (
+                    "/tmp/dummy-muse-draft"
+                )
+                plan = plan_launch(cfg, inherited={})
+                argv = _server_argv(plan.command)
+                sa = prepare_server_args(argv)
+
+                self.assertEqual(sa.prefill_chunk_share_min_tokens, 1024)
+                self.assertEqual(sa.prefill_decode_interval, expected_intervals[conc])
+                self.assertEqual(sa.kv_cache_dtype, "fp8_e4m3")
+                self.assertEqual(sa.attention_backend, "pallas_tpu_rpa_batched")
+                self.assertEqual(
+                    sa.speculative_draft_attention_backend, "pallas_tpu_rpa_v3"
+                )
+                self.assertEqual(plan.env["SGLANG_HICACHE_QUIET_SYNC_EVERY"], "50")
+
+                if conc >= 16:
+                    self.assertEqual(sa.hicache_swa_fraction, 0.3)
+                    self.assertTrue(sa.enable_session_radix_cache)
+                    self.assertNotIn(
+                        "SGLANG_OPT_SWA_EVICT_STALE_WINDOWS_FIRST", cfg["runtime_env"]
+                    )
+                    self.assertNotIn(
+                        "SGLANG_OPT_SWA_DEMOTE_FINAL_WINDOWS", cfg["runtime_env"]
+                    )
+                else:
+                    self.assertIsNone(sa.hicache_swa_fraction)
+                    self.assertFalse(sa.enable_session_radix_cache)
+
+                if conc in (22, 32):
+                    self.assertEqual(sa.prefill_decode_interval_min_bs, 6)
+                    self.assertEqual(sa.prefill_decode_interval_below_min_bs, 8)
+                else:
+                    self.assertEqual(sa.prefill_decode_interval_min_bs, 0)
+                    self.assertEqual(sa.prefill_decode_interval_below_min_bs, 0)
+
+                env_keys = set(cfg["runtime_env"])
+                self.assertEqual(env_keys & self.DEAD_OR_DEPRECATED_ENVS, set())
+                base_launcher_envs = set(base._FP8_BASE_CONFIG["runtime_env"]) | {
+                    "SGLANG_HICACHE_QUIET_SYNC_EVERY",
+                }
+                undeclared = {
+                    k
+                    for k in env_keys - base_launcher_envs
+                    if k.startswith("SGLANG_") and k not in declared_sglang_envs
+                }
+                self.assertEqual(undeclared, set(), f"undeclared envs: {undeclared}")
+
+    def test_eval_mode_strips_simulated_acceptance_and_ep_mode_parses(self):
+        from benchmark.tpu.recipe.configs.muse_spark.agentx import config_for
+        from sglang.srt.server_args import prepare_server_args
+
+        eval_cfg = config_for(22, simulate_acceptance=False)
+        for k in eval_cfg["runtime_env"]:
+            self.assertFalse(k.startswith("SGLANG_SIMULATE_ACC_"), k)
+
+        ep_cfg = config_for(22, moe_mode="ep")
+        ep_cfg["server_args"]["model_path"] = "/tmp/dummy-muse-model"
+        ep_cfg["server_args"]["speculative_draft_model_path"] = "/tmp/dummy-muse-draft"
+        plan = plan_launch(ep_cfg, inherited={})
+        argv = _server_argv(plan.command)
+        sa = prepare_server_args(argv)
+        self.assertEqual(sa.ep_size, 8)
+        self.assertEqual(sa.speculative_num_draft_tokens, 8)
+
+
 if __name__ == "__main__":
     unittest.main()
