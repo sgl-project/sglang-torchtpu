@@ -787,14 +787,17 @@ class TpuSpecWorker(BaseSpecWorker):
     def _verify_kernel(self) -> Any:
         """The target's whole-verify kernel, when the model has one and no forward-time
         feature (expert recording, capturers, DP or PP) needs the verify forward."""
-        if self._verify_kernel_cache is _UNRESOLVED:
-            runner = self.target_worker.model_runner
-            kernel = getattr(runner.model, "tpu_verify_kernel", None)
+        cache = getattr(self, "_verify_kernel_cache", _UNRESOLVED)
+        if cache is _UNRESOLVED:
+            runner = getattr(getattr(self, "target_worker", None), "model_runner", None)
+            model = getattr(runner, "model", None) if runner is not None else None
+            kernel = getattr(model, "tpu_verify_kernel", None)
             if kernel is not None and not _verify_forward_free(runner):
                 logger.info("Verify kernel off: the verify forward has observers.")
                 kernel = None
             self._verify_kernel_cache = kernel
-        return self._verify_kernel_cache
+            return kernel
+        return cache
 
     def _check_rank_agreement(self, accept: AcceptResult) -> None:
         """Raise if TP ranks committed different tokens; nothing broadcasts them."""
