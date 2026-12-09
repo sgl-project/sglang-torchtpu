@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import contextlib
 import itertools
+import logging
 from abc import abstractmethod
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
@@ -155,8 +156,11 @@ from sglang_tpu.top_k import register_tpu_top_k_ops
 if TYPE_CHECKING:
     from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
 
+logger = logging.getLogger(__name__)
+
 # apply_dflash_simulated_acceptance's fixed_token_id, so both paths emit the same tokens.
 _SIMULATED_TOKEN = 100
+_UNRESOLVED = object()
 
 
 # The target sampler compiles one filter program per need_* combination.
@@ -236,6 +240,8 @@ class TpuSpecWorker(BaseSpecWorker):
         self._rank_check_interval = tpu_envs.SGLANG_TPU_SPEC_RANK_CHECK_INTERVAL.get()
         self._block_verification = tpu_envs.SGLANG_TPU_SPEC_BLOCK_VERIFICATION.get()
         self._verify_ct = 0
+        # model.tpu_verify_kernel, resolved at the first verify (_verify_kernel).
+        self._verify_kernel_cache: Any = _UNRESOLVED
         self._dp_attention = is_dp_attention_enabled()
         if self._dp_attention and envs.SGLANG_ENABLE_DP_SPEC_PREFILL_COORDINATION.get():
             # It lets DP ranks mix prefill and decode in one step; dispatch and
@@ -697,28 +703,98 @@ class TpuSpecWorker(BaseSpecWorker):
         next_token_logits is p (or its distributed top-k when the accept reads only
         that), hidden_states is the target feature phi.
         """
-        verify_tokens = draft_result.verify_tokens
-        if verify_tokens is None:
-            verify_tokens = build_verify_tokens(
-                bucket.state.bonus_tokens, draft_result.draft_tokens
-            )
-        spec_info = self.make_verify_input(
+        logits_output_mode = self._verify_logits_output_mode(bucket, draft_result)
+        logits_output = self._kernel_verify(
             batch=batch,
-            verify_tokens=verify_tokens,
+            bucket=bucket,
             rows=rows,
-        )
-        logits_output = self._forward_target_verify(
-            batch=batch,
-            bucket_state=bucket.state,
-            verify_tokens=verify_tokens,
-            rows=rows,
+            draft_result=draft_result,
             verify_input=verify_input,
-            spec_info=spec_info,
-            logits_output_mode=self._verify_logits_output_mode(bucket, draft_result),
+            logits_output_mode=logits_output_mode,
         )
+        if logits_output is None:
+            verify_tokens = draft_result.verify_tokens
+            if verify_tokens is None:
+                verify_tokens = build_verify_tokens(
+                    bucket.state.bonus_tokens, draft_result.draft_tokens
+                )
+            spec_info = self.make_verify_input(
+                batch=batch,
+                verify_tokens=verify_tokens,
+                rows=rows,
+            )
+            logits_output = self._forward_target_verify(
+                batch=batch,
+                bucket_state=bucket.state,
+                verify_tokens=verify_tokens,
+                rows=rows,
+                verify_input=verify_input,
+                spec_info=spec_info,
+                logits_output_mode=logits_output_mode,
+            )
         accept = self._accept(bucket, draft_result, logits_output)
         self._check_rank_agreement(accept)
         return logits_output, accept
+
+    def _kernel_verify(
+        self,
+        *,
+        batch: ScheduleBatch,
+        bucket: BucketState,
+        rows: VerifyRows,
+        draft_result: DraftResult,
+        verify_input: TpuSpecVerifyInput,
+        logits_output_mode: LogitsOutputMode,
+    ) -> LogitsProcessorOutput | None:
+        """The verify on a target kernel that takes it whole (model.tpu_verify_kernel),
+        without the forward's batch, padding and attention planning; None: the forward.
+
+        The kernel reads and writes serving's pools in place; only what the commit
+        reads afterwards is prepared here, as the verify forward would leave it.
+        """
+        kernel = self._verify_kernel()
+        if kernel is None or draft_result.verify_tokens is not None:
+            return None
+        state = bucket.state
+        # The bound the verify batch's host lengths take (_build_verify_batch).
+        seq_lens_cpu, _ = verify_input.padded_kv_lens_after_rows(self.num_verify_rows)
+        logits_output = kernel.run_verify(
+            bonus_tokens=state.bonus_tokens,
+            draft_tokens=draft_result.draft_tokens,
+            seq_lens=state.seq_lens,
+            req_pool_indices=state.req_pool_indices,
+            req_pool_indices_cpu=verify_input.req_pool_indices_cpu,
+            seq_lens_cpu=seq_lens_cpu,
+            top_k_output=logits_output_mode is LogitsOutputMode.DISTRIBUTED_TOP_K,
+        )
+        if logits_output is None:
+            return None
+        runner = self.target_worker.model_runner
+        runner.forward_pass_id += 1
+        runner._reset_new_request_rows()
+        batch.out_cache_loc = rows.flat_cache_locs
+        with self._bucket_view(
+            batch, bucket_state=state, verify_input=verify_input, host_kv_rows=None
+        ) as view:
+            prepare_mamba_track_for_verify(view)
+        kernel.prepare_commit(
+            req_pool_indices=state.req_pool_indices,
+            seq_lens=state.seq_lens,
+            track_indices_cpu=batch.mamba_track_indices,
+        )
+        return logits_output
+
+    def _verify_kernel(self) -> Any:
+        """The target's whole-verify kernel, when the model has one and no forward-time
+        feature (expert recording, capturers, DP or PP) needs the verify forward."""
+        if self._verify_kernel_cache is _UNRESOLVED:
+            runner = self.target_worker.model_runner
+            kernel = getattr(runner.model, "tpu_verify_kernel", None)
+            if kernel is not None and not _verify_forward_free(runner):
+                logger.info("Verify kernel off: the verify forward has observers.")
+                kernel = None
+            self._verify_kernel_cache = kernel
+        return self._verify_kernel_cache
 
     def _check_rank_agreement(self, accept: AcceptResult) -> None:
         """Raise if TP ranks committed different tokens; nothing broadcasts them."""
@@ -1915,6 +1991,30 @@ class TpuSpecWorker(BaseSpecWorker):
             raise NotImplementedError(
                 "TpuSpecWorker does not support deterministic sampling."
             )
+
+
+def _verify_forward_free(runner: Any) -> bool:
+    """Whether nothing but the model reads the target verify forward: no DP or PP
+    padding and no forward-pass observer the model runner would feed."""
+    from sglang.srt.debug_utils.dumper import dumper
+    from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
+    from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+
+    return (
+        not is_dp_attention_enabled()
+        and runner.pp_group.world_size == 1
+        and get_global_experts_capturer() is None
+        and get_global_indexer_capturer() is None
+        and runner.eplb_manager is None
+        and runner.canary_manager is None
+        and runner.msprobe_debugger is None
+        and runner.device_timer is None
+        and runner.hisparse_coordinator is None
+        and runner.uocr_greedy_graph is None
+        and not runner.enable_elastic_ep
+        and not runner.server_args.enable_prefill_weight_versions
+        and not dumper.may_enable
+    )
 
 
 def _sampled_row_filters(sampling_info: SamplingBatchInfo) -> dict[str, bool]:

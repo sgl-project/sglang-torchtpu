@@ -3,6 +3,7 @@
 """GLM-5.3-Flash megakernel: served configs fit VMEM at tp8, and the split latent cache's
 ownership math matches serving's layout (host only)."""
 
+import dataclasses
 import itertools
 import json
 import math
@@ -102,25 +103,27 @@ class TestGlmFlashMegakernelConfig(CustomTestCase):
         from sglang_tpu.megakernels.glm_flash_megakernel.layout import KernelLayout
 
         spec = _spec()
-        # The served buckets: plain decode, the NEXTN-3 verify up to 128 rows, and the
+        # The served buckets: plain decode, the NEXTN-3 verify up to 32 rows, and the
         # NEXTN-8 verify (9 rows); each with the latent cache whole or split over tp8.
-        cases = ((1, 1), (1, 16), (4, 1), (4, 16), (4, 32), (9, 1))
+        cases = ((1, 1), (1, 16), (1, 32), (4, 1), (4, 4), (4, 8), (9, 1))
         for (n_query, n_req), shards in itertools.product(cases, (1, 8)):
             with self.subTest(n_query=n_query, n_req=n_req, shards=shards):
+                # As ops.cfg_for builds them.
                 big = n_query * n_req > 16
+                mid = 8 < n_query * n_req <= 16
                 cfg = D.KernelConfig(
                     max_len=16384,
                     n_query=n_query,
                     n_req=n_req,
                     embed_2d=True,
-                    slots=3 if big else 4,
-                    prefetch=1 if big else 2,
-                    km_slots=2 if big else 4,
-                    km_issue=1 if big else 2,
-                    single_slab=big,
-                    unroll_periods=big,
+                    slots=4,
+                    km_slots=3 if big or mid else 4,
+                    single_slab=big or mid,
+                    unroll_periods=big or (mid and n_query > 4),
                     context_parallel=shards > 1,
                     mla_shards=shards,
+                    # As served: batched, request-parallel DSA on a whole cache.
+                    dsa_batch=shards == 1 and n_req > 1,
                 )
                 shapes = D.scratch_shapes(spec, KernelLayout(spec, 8), cfg)
                 vmem = sum(
@@ -135,8 +138,6 @@ class TestGlmFlashMegakernelConfig(CustomTestCase):
                 )
                 self.assertLessEqual(vmem, _VMEM_BYTES)
                 self.assertLessEqual(smem, 2**20)
-                self.assertLessEqual(cfg.km_issue, cfg.km_slots - 1)
-                self.assertLessEqual(cfg.prefetch, cfg.slots - 2)
         with self.assertRaises(ValueError):
             D.KernelConfig(max_len=1000)  # not a multiple of attn_tile
 
@@ -203,6 +204,12 @@ class TestGlmFlashMegakernelConfig(CustomTestCase):
         self.assertEqual(
             D.gather_dims(spec, D.KernelConfig(max_len=4096, n_query=9))[2], 38
         )
+        on = dict(dsa_batch=True)
+        cfg = D.KernelConfig(max_len=4096, n_query=4, n_req=4, **on)
+        self.assertTrue(D.dsa_rp(cfg, 8))
+        self.assertFalse(D.dsa_rp(dataclasses.replace(cfg, n_req=1), 8))
+        # More requests than chips (plain decode): every chip selects every request.
+        self.assertFalse(D.dsa_rp(D.KernelConfig(max_len=4096, n_req=16, **on), 8))
 
 
 if __name__ == "__main__":
