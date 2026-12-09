@@ -31,7 +31,7 @@ repos:
     rev: 7.0.0
     hooks:
       - id: isort
-        exclude: '^python/sglang/(api|encoder|json)/v1/.*\.pyi?$'
+        exclude: '^(python/sglang/(api|encoder|json)/v1/.*\.pyi?|sglang_tpu/tools/xplane_pb2\.py)$'
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.15.1
     hooks:
@@ -46,9 +46,10 @@ repos:
           .*\.ipynb$|
           python/sglang/kernels/aot/.*|
           python/sglang/(api|encoder|json)/v1/.*\.pyi?$|
+          sglang_tpu/tools/xplane_pb2\.py$
           )$
       - id: ruff-format
-        exclude: '^python/sglang/(api|encoder|json)/v1/.*\.pyi?$'
+        exclude: '^(python/sglang/(api|encoder|json)/v1/.*\.pyi?|sglang_tpu/tools/xplane_pb2\.py)$'
   - repo: https://github.com/codespell-project/codespell
     rev: v2.4.1
     hooks:
