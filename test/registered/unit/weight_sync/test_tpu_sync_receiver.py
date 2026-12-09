@@ -168,10 +168,18 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
                 "get_parallel",
                 return_value=SimpleNamespace(moe_ep_size=1, moe_ep_rank=0),
             ),
-            patch.object(tpu_sync_receiver, "_new_weight_synchronizer", side_effect=_make_ws),
-            patch.object(tpu_sync_receiver, "_controller_client", return_value=fake_ctrl),
-            patch.object(tpu_sync_receiver, "_unit_id", side_effect=lambda j, r: f"{j}/{r}"),
-            patch.object(tpu_sync_receiver, "_variable_metadata", side_effect=lambda **kw: kw),
+            patch.object(
+                tpu_sync_receiver, "_new_weight_synchronizer", side_effect=_make_ws
+            ),
+            patch.object(
+                tpu_sync_receiver, "_controller_client", return_value=fake_ctrl
+            ),
+            patch.object(
+                tpu_sync_receiver, "_unit_id", side_effect=lambda j, r: f"{j}/{r}"
+            ),
+            patch.object(
+                tpu_sync_receiver, "_variable_metadata", side_effect=lambda **kw: kw
+            ),
         ):
             handlers.init_receiver(
                 context=ctx,
@@ -204,7 +212,9 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
             handlers.install(context=ctx, payload={"sync_uuid": 2})
             self.assertEqual(ws.events[-3:], ["wait:2", "h2d", "unbind"])
 
-            # Re-initializing replaces and shuts down the previous receiver cleanly.
+            # Re-initializing replaces the previous receiver and clears stale parity snapshots.
+            ctx.state[handlers._PARITY_SNAPSHOT_KEY] = {"stale": ()}
+            ctx.state[handlers._LAST_AFTER_SNAPSHOT_KEY] = {"stale": ()}
             handlers.init_receiver(
                 context=ctx,
                 payload={
@@ -219,6 +229,8 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
             self.assertIn("shutdown", ws.events)
             self.assertEqual(len(created), 2)
             self.assertIsNot(ctx.state[handlers._RECEIVER_KEY], ws)
+            self.assertNotIn(handlers._PARITY_SNAPSHOT_KEY, ctx.state)
+            self.assertNotIn(handlers._LAST_AFTER_SNAPSHOT_KEY, ctx.state)
 
     def test_parity_detects_fp8_nan_sentinel_and_overwrite(self) -> None:
         model = torch.nn.Module()

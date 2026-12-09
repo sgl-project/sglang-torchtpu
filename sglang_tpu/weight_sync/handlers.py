@@ -131,6 +131,8 @@ def init_receiver(
     if any(role != "target" for role, _ in context.runners):
         raise ValueError("tpu-sync weight sync does not cover speculative draft models")
 
+    context.state.pop(_PARITY_SNAPSHOT_KEY, None)
+    context.state.pop(_LAST_AFTER_SNAPSHOT_KEY, None)
     prev = context.state.pop(_RECEIVER_KEY, None)
     if prev is not None:
         prev.shutdown()
