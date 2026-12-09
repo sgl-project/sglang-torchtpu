@@ -3085,7 +3085,12 @@ def _stationary_q_v2_process(
             out_bo_sem=None,
             out_bo_r_sl=None,
         ):
-            @pl.when(s_lo >= s_hi)
+            @pl.when(
+                jnp.logical_and(
+                    s_lo >= s_hi,
+                    (base_kv_pos // 256 + s_lo) == global_first_s,
+                )
+            )
             def _zero_empty():
                 l_ref[:, :, t_sl] = jnp.zeros((sq_q_heads, 8, tq_sz), jnp.float32)
                 acc_ref[:, :, t_sl] = jnp.zeros(
