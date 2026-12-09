@@ -531,6 +531,7 @@ def _sort_local_packed_lhs_indices(
                     ep_size=ep_size,
                     num_local_experts=num_local_experts,
                     rotate_rs=rotate_rs,
+                    pad_out_len=(n_flat if (n_flat % 16384 == 0) else 0),
                 )
                 if raw_tok.shape[0] < n_flat:
                     return jnp.pad(raw_tok, (0, n_flat - raw_tok.shape[0]))
@@ -567,6 +568,7 @@ def _sort_local_packed_lhs_indices(
                 ep_size=ep_size,
                 num_local_experts=num_local_experts,
                 rotate_rs=rotate_rs,
+                pad_out_len=n_flat,
             )
             if raw_tok.shape[0] < n_flat:
                 return jnp.pad(raw_tok, (0, n_flat - raw_tok.shape[0]))
@@ -2420,9 +2422,32 @@ def _finalize_topk_prune_and_ag(
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Optionally apply Dynamic-K pruning + bitmask packing before ``all_gather``."""
     if cfg_5 is None:
-        global_topk_u8 = jax.lax.all_gather(
-            tk_u8_all, axis_name=axis_name, axis=0, tiled=True
-        )
+        ep_sz_ag = int(jax.lax.axis_size(axis_name))
+        if topk == 8 and (t_local * topk) % 128 == 0:
+            tk_p = tk_u8_all.reshape(-1, 128)
+            rows_p = int(tk_p.shape[0])
+            if (ep_sz_ag == 16 and rows_p >= 96 and rows_p % 32 == 0) or (
+                ep_sz_ag == 8 and rows_p == 128
+            ):
+                from sglang_tpu.kernels.xor1_bridge_all_gather import (
+                    xor1_bridge_all_gather,
+                )
+
+                global_topk_u8 = xor1_bridge_all_gather(
+                    tk_p,
+                    axis_name=axis_name,
+                    tiled=False,
+                    xy_torus=True,
+                    collective_id=29,
+                ).reshape(ep_sz_ag * t_local, topk)
+            else:
+                global_topk_u8 = jax.lax.all_gather(
+                    tk_p, axis_name=axis_name, axis=0, tiled=True
+                ).reshape(ep_sz_ag * t_local, topk)
+        else:
+            global_topk_u8 = jax.lax.all_gather(
+                tk_u8_all, axis_name=axis_name, axis=0, tiled=True
+            )
         return tk_u8_all, global_topk_u8, tk_w_all
     if int(cfg_5.shape[0]) == 10:
         ep_sz = int(jax.lax.axis_size(axis_name))
@@ -2504,6 +2529,67 @@ def _allow_pallas_sortfree_routing(
         and (n_loc_eff <= 120)
         and (eff_hoist_routing or has_pad_sentinel or eff_cm_pipe)
     )
+
+
+def _allow_fused_qblock_sortfree_route(
+    pallas_sf_rt: int,
+    *,
+    sortfree_prefill: bool,
+    compact_local_sort: int,
+    has_topk_prune: bool,
+    needs_moe_micro_chunk: bool,
+    eff_cm_pipe: bool,
+    ccs_ok: bool,
+    eplb_mode: str,
+    num_local_experts: int,
+    num_base_local: int,
+    ep_size: int,
+    t_tok: int,
+    topk: int,
+    quantum: int,
+    eff_hoist_routing: bool,
+    check_smem_fb_rep_cap: bool = False,
+) -> bool:
+    """Gate `pallas_fused_qblock_sortfree_route` on macro alignment, topk/EP, and sortfree flags."""
+    if (
+        has_topk_prune
+        or needs_moe_micro_chunk
+        or eff_cm_pipe
+        or not ccs_ok
+        or eplb_mode not in ("q_block", "zg_q_block", "zg_qblock")
+        or num_local_experts <= num_base_local
+        or pallas_sf_rt < 1
+        or not sortfree_prefill
+        or compact_local_sort != 1
+        or ep_size != 16
+        or topk != 8
+        or t_tok == 1024
+        or num_base_local not in (16, 32)
+        or not (1 <= (num_local_experts - num_base_local) <= 16)
+        or (ep_size * t_tok * topk) < 65536
+        or (ep_size * t_tok * topk) % 16384 != 0
+        or (t_tok * topk) % 1024 != 0
+        or not eff_hoist_routing
+    ):
+        return False
+    from .routing_pallas import resolve_qblock_params
+
+    total_elems = ep_size * t_tok * topk
+    n_macro = total_elems // 16384
+    n_blocks, _ = resolve_qblock_params(total_elems, ep_size, quantum)
+    if not (
+        n_blocks <= 256
+        and n_blocks % n_macro == 0
+        and (n_blocks // n_macro) in (1, 2, 4, 8, 16)
+    ):
+        return False
+    if (
+        check_smem_fb_rep_cap
+        and n_blocks > 128
+        and (num_local_experts - num_base_local) > 12
+    ):
+        return False
+    return True
 
 
 def fused_moe_full_bridge_and_ffn(
@@ -2991,6 +3077,7 @@ def fused_moe_full_bridge_and_ffn(
                 zero_local_start=True,
                 emit_compact_keys=_emit_ck,
                 compact_rotate_rs=_rot_ck,
+                skip_sentinel_bucket=has_pad_sentinel_in,
             )
             if _emit_ck:
                 inv_p_out, _gs_p, _gstart_p, _trecv_p, _ck_t = _rt_out
@@ -3101,6 +3188,7 @@ def fused_moe_full_bridge_and_ffn(
 
             if vt_arg is not None:
                 vt = vt_arg.reshape(-1)[0].astype(jnp.int32)
+                _ccs_1_chk = True
                 if causal_chunk_stream:
                     from sglang_tpu.muse_prefill_kernels.causal_chunk_stream import (
                         chunk_major_global_token_ids_jax,
@@ -3108,6 +3196,8 @@ def fused_moe_full_bridge_and_ffn(
                     )
 
                     _ccs_chunks = resolve_causal_chunks(t_local, causal_chunk_spec)
+                    _ccs_1_chk = len(_ccs_chunks) == 1
+                if causal_chunk_stream and not _ccs_1_chk:
                     _tok_ids_2d = chunk_major_global_token_ids_jax(ep_size, _ccs_chunks)
                     g_tok_active = _tok_ids_2d.reshape(-1, 1) < vt
                     l_tok_active = (
@@ -3124,6 +3214,15 @@ def fused_moe_full_bridge_and_ffn(
                         my_id * t_local + jnp.arange(t_local, dtype=jnp.int32)
                     )[:, None] < vt
             else:
+                _ccs_1_chk = True
+                if causal_chunk_stream:
+                    from sglang_tpu.muse_prefill_kernels.causal_chunk_stream import (
+                        resolve_causal_chunks,
+                    )
+
+                    _ccs_1_chk = (
+                        len(resolve_causal_chunks(t_local, causal_chunk_spec)) == 1
+                    )
                 g_tok_active = None
                 l_tok_active = None
 
@@ -3138,10 +3237,96 @@ def fused_moe_full_bridge_and_ffn(
                 )
             else:
                 l_active = l_tok_active
+            _ccs_ok_rt = (not causal_chunk_stream) or _ccs_1_chk
+            _rt_quantum = _query_kernel_tile_m(num_local_experts + eff_cm_slots_pipe)
+            _use_fused_qbsf_rt = _allow_fused_qblock_sortfree_route(
+                pallas_sf_rt,
+                sortfree_prefill=bool(envs.SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL.get()),
+                compact_local_sort=int(
+                    envs.SGLANG_TPU_MUSE_KERNEL_COMPACT_LOCAL_SORT.get() or 0
+                ),
+                has_topk_prune=_has_topk_prune,
+                needs_moe_micro_chunk=_needs_moe_micro_chunk,
+                eff_cm_pipe=eff_cm_pipe,
+                ccs_ok=_ccs_ok_rt,
+                eplb_mode=eplb_mode,
+                num_local_experts=num_local_experts,
+                num_base_local=num_base_local,
+                ep_size=ep_size,
+                t_tok=t_local,
+                topk=topk,
+                quantum=_rt_quantum,
+                eff_hoist_routing=eff_hoist_routing,
+            )
+            if _use_fused_qbsf_rt:
+                from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels.routing_pallas import (
+                    pallas_fused_qblock_sortfree_route,
+                )
+
+                _rot_rt = bool(
+                    int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS.get() or 0) >= 2
+                    and (ep_size * t_local) > (4096 // max(1, topk))
+                )
+                inv_p, _gs_rt, _gst_rt, _trecv_rt, _rc_rt, _ck_rt = (
+                    pallas_fused_qblock_sortfree_route(
+                        u8_global,
+                        u8_local,
+                        eff_go_here,
+                        my_id,
+                        vt_arg,
+                        ep_size=ep_size,
+                        num_local_experts=num_local_experts,
+                        num_base_local=num_base_local,
+                        topk=topk,
+                        quantum=_query_kernel_tile_m(
+                            num_local_experts + eff_cm_slots_pipe
+                        ),
+                        has_pad_sentinel=_has_sentinel,
+                        zero_local_start=True,
+                        native_pack=True,
+                        compact_rotate_rs=_rot_rt,
+                        skip_sentinel_bucket=True,
+                        return_rank_cnts=True,
+                    )
+                )
+                _pallas_counts_slot[0] = (_gs_rt, _gst_rt, _trecv_rt, _ck_rt)
+                active_cnt_local = (
+                    jnp.sum(
+                        jnp.broadcast_to(l_active, (t_local, topk)).astype(jnp.int32)
+                    )
+                    if l_active is not None
+                    else None
+                )
+                if l_active is not None:
+                    safe_rows = jnp.int32(min(1024, t_local * topk))
+                    safe_mask = (
+                        jax.lax.shift_left(
+                            jnp.int32(1), jnp.int32(31) - jax.lax.clz(safe_rows)
+                        )
+                        - jnp.int32(1)
+                    )
+                    pad_spread = (
+                        jnp.arange(t_local * topk, dtype=jnp.int32) & safe_mask
+                    ).reshape(t_local, topk)
+                    inv_p = jnp.where(l_active, inv_p, pad_spread)
+                    tw_masked = jnp.where(l_active, tw_local, jnp.bfloat16(0.0))
+                else:
+                    tw_masked = tw_local
+                return (
+                    raw_local,
+                    u8_local,
+                    u8_global,
+                    inv_p,
+                    tw_masked,
+                    active_cnt_local,
+                    None,
+                )
+            _u8_qb_src = _u8_g_ids_raw if _has_topk_prune else u8_global
             _use_fused_u8_qb = bool(
-                _has_topk_prune
-                and _u8_g_ids_raw is not None
-                and not causal_chunk_stream
+                (_has_topk_prune or (ep_size == 8 and t_local == 2048))
+                and topk == 8
+                and _u8_qb_src is not None
+                and _ccs_ok_rt
                 and eplb_mode in ("q_block", "zg_q_block", "zg_qblock")
                 and num_local_experts > num_base_local
                 and int(envs.SGLANG_TPU_MUSE_KERNEL_PALLAS_SORTFREE_ROUTING.get() or 0) >= 1
@@ -3158,7 +3343,7 @@ def fused_moe_full_bridge_and_ffn(
                 )
 
                 g_ids, l_ids = pallas_qblock_remap_virtual_ids(
-                    _u8_g_ids_raw,
+                    _u8_qb_src,
                     my_id,
                     ep_size=ep_size,
                     num_local_experts=num_local_experts,
@@ -4757,12 +4942,33 @@ def fused_moe_full_bridge_and_ffn(
                     precomp_rt_in,
                     size_m_in: int,
                     smem_rows_in: int,
+                    precomp_rank_cnts=None,
                 ):
+                    if isinstance(precomp_rank_cnts, tuple) and precomp_rank_cnts[0] == "psum":
+                        _gs_ovf = precomp_rank_cnts[1]
+                        _loc_cnt_ovf = jnp.sum(
+                            jax.lax.dynamic_slice_in_dim(
+                                _gs_ovf, _eff_go_p, _eff_n_loc_p
+                            )
+                        )
+                        return (
+                            jax.lax.psum(
+                                (_loc_cnt_ovf > jnp.int32(smem_rows_in)).astype(
+                                    jnp.int32
+                                ),
+                                axis_name=expert_axis,
+                            )
+                            > jnp.int32(0)
+                        )
                     if ep_size in (8, 16) and _eff_n_loc_p > 0:
-                        _rank_cnts_p = pallas_count_ranks(
-                            gids_in,
-                            ep_size=ep_size,
-                            num_local_experts=_eff_n_loc_p,
+                        _rank_cnts_p = (
+                            precomp_rank_cnts
+                            if precomp_rank_cnts is not None
+                            else pallas_count_ranks(
+                                gids_in,
+                                ep_size=ep_size,
+                                num_local_experts=_eff_n_loc_p,
+                            )
                         )
                         _zsr_env_p = getattr(
                             envs, "SGLANG_TPU_MUSE_KERNEL_ZERO_SORT_ROUTING", None
@@ -5071,6 +5277,11 @@ def fused_moe_full_bridge_and_ffn(
                                 strag_pruned_in=False,
                             )
 
+                        _rk_cnts_here = None
+                        if isinstance(inv_k, tuple):
+                            inv_k, _rk_cnts_here, _off_k_fb, _h_tm_fb = inv_k
+                        else:
+                            _off_k_fb, _h_tm_fb = 0, 128
                         _sz_m_exec = ep_size * c_tok_k * topk
                         _smem_rows_exec = fused_rs_smem_rows(_sz_m_exec, ep_size, False)
                         if (
@@ -5081,23 +5292,46 @@ def fused_moe_full_bridge_and_ffn(
                             and (_smem_rows_exec < 131_072 or _sz_m_exec > 524_288)
                         ):
                             _any_ovf_k = _check_smem_window_ovf(
-                                gids_k, precomp_k, _sz_m_exec, _smem_rows_exec
+                                gids_k,
+                                precomp_k,
+                                _sz_m_exec,
+                                _smem_rows_exec,
+                                _rk_cnts_here,
                             )
-                            return jax.lax.cond(
-                                _any_ovf_k,
-                                lambda: _run_chunked_safe_moe_on(
+
+                            def _fb_chunked():
+                                _g_fb, _l_fb = gids_k, lids_k
+                                if _g_fb.dtype == jnp.uint8:
+                                    from .routing_pallas import (
+                                        pallas_qblock_remap_virtual_ids,
+                                    )
+
+                                    _g_fb, _l_fb = pallas_qblock_remap_virtual_ids(
+                                        _g_fb,
+                                        my_id,
+                                        ep_size=ep_size,
+                                        num_local_experts=num_local_experts,
+                                        num_base_local=num_base_local,
+                                        topk=topk,
+                                        quantum=_h_tm_fb,
+                                        valid_tokens=vt_arg,
+                                        tok_stride=t_local,
+                                        tok_chunk=c_tok_k,
+                                        tok_off=_off_k_fb,
+                                    )
+                                return _run_chunked_safe_moe_on(
                                     hs_k,
-                                    gids_k,
-                                    lids_k,
+                                    _g_fb,
+                                    _l_fb,
                                     tw_k,
                                     hs_sc_k,
                                     cm_plan_k,
                                     c_tok_k,
                                     out_dtype_k,
                                     tail_shape_k,
-                                ),
-                                _run_mc_1pass,
-                            )
+                                )
+
+                            return jax.lax.cond(_any_ovf_k, _fb_chunked, _run_mc_1pass)
                         return _run_mc_1pass()
 
                     if _w82_half_payload is not None:
@@ -5110,8 +5344,12 @@ def fused_moe_full_bridge_and_ffn(
                             _ccs_chunks_w83 = resolve_causal_chunks(
                                 t_local, causal_chunk_spec
                             )
-                            _ccs_tok_ids_2d = chunk_major_global_token_ids_jax(
-                                ep_size, _ccs_chunks_w83
+                            _ccs_tok_ids_2d = (
+                                None
+                                if len(_ccs_chunks_w83) == 1
+                                else chunk_major_global_token_ids_jax(
+                                    ep_size, _ccs_chunks_w83
+                                )
                             )
                         else:
                             _ccs_tok_ids_2d = None
@@ -5120,6 +5358,129 @@ def fused_moe_full_bridge_and_ffn(
                             _h_tile_m = _query_kernel_tile_m(
                                 _eff_n_loc_p, size_m_override=ep_size * c_tok_k * topk
                             )
+                            if _allow_fused_qblock_sortfree_route(
+                                pallas_sf_rt,
+                                sortfree_prefill=bool(
+                                    envs.SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL.get()
+                                ),
+                                compact_local_sort=int(
+                                    envs.SGLANG_TPU_MUSE_KERNEL_COMPACT_LOCAL_SORT.get()
+                                    or 0
+                                ),
+                                has_topk_prune=_has_topk_prune,
+                                needs_moe_micro_chunk=False,
+                                eff_cm_pipe=eff_cm_pipe,
+                                ccs_ok=(_ccs_tok_ids_2d is None),
+                                eplb_mode=eplb_mode,
+                                num_local_experts=num_local_experts,
+                                num_base_local=num_base_local,
+                                ep_size=ep_size,
+                                t_tok=c_tok_k,
+                                topk=topk,
+                                quantum=_h_tile_m,
+                                eff_hoist_routing=eff_hoist_routing,
+                                check_smem_fb_rep_cap=True,
+                            ):
+                                from .routing_pallas import (
+                                    pallas_fused_qblock_sortfree_route,
+                                )
+
+                                _rot_ck = bool(
+                                    int(
+                                        envs.SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS.get()
+                                        or 0
+                                    )
+                                    >= 2
+                                    and (ep_size * c_tok_k) > (4096 // max(1, topk))
+                                )
+                                if vt_arg is not None:
+                                    _vt = vt_arg.reshape(-1)[0].astype(jnp.int32)
+                                    _l_tok_ids = (
+                                        my_id * t_local
+                                        + off_k
+                                        + jnp.arange(c_tok_k, dtype=jnp.int32)
+                                    )[:, None]
+                                    l_act_k = _l_tok_ids < _vt
+                                    tw_k = jnp.where(
+                                        l_act_k, tw_lk, jnp.bfloat16(0.0)
+                                    )
+                                    act_k = jnp.sum(
+                                        jnp.broadcast_to(
+                                            l_act_k, (c_tok_k, topk)
+                                        ).astype(jnp.int32)
+                                    )
+                                else:
+                                    l_act_k = None
+                                    tw_k = tw_lk
+                                    act_k = None
+                                inv_k, gs_k, gst_k, trecv_k, _rk_unused, ck_k = (
+                                    pallas_fused_qblock_sortfree_route(
+                                        u8_gk,
+                                        u8_lk,
+                                        _eff_go_p,
+                                        my_id,
+                                        vt_arg,
+                                        ep_size=ep_size,
+                                        num_local_experts=num_local_experts,
+                                        num_base_local=num_base_local,
+                                        topk=topk,
+                                        quantum=_h_tile_m,
+                                        tok_stride=t_local,
+                                        tok_chunk=c_tok_k,
+                                        tok_off=off_k,
+                                        has_pad_sentinel=_has_sentinel,
+                                        zero_local_start=True,
+                                        native_pack=True,
+                                        compact_rotate_rs=_rot_ck,
+                                        skip_sentinel_bucket=True,
+                                        return_rank_cnts=False,
+                                    )
+                                )
+                                _tok_ids_f = jnp.arange(
+                                    ep_size * c_tok_k * topk, dtype=jnp.int32
+                                ) >> (topk.bit_length() - 1)
+                                lhs_k = _sort_local_packed_lhs_indices(
+                                    global_topk_ids=u8_gk,
+                                    topk_indices_flat=u8_gk.reshape(-1),
+                                    tok_ids_flat=_tok_ids_f,
+                                    go_val=_eff_go_p,
+                                    my_id=my_id,
+                                    num_tokens=ep_size * c_tok_k,
+                                    chunk_size=c_tok_k,
+                                    ep_size=ep_size,
+                                    num_local_experts=num_local_experts,
+                                    topk=topk,
+                                    rotate_rs=_rot_ck,
+                                    compact_mode=1,
+                                    precomputed_compact_keys=ck_k,
+                                )
+                                if _has_sentinel and l_act_k is not None:
+                                    safe_mc = min(1024, c_tok_k * topk)
+                                    safe_mask_mc = (
+                                        jax.lax.shift_left(
+                                            jnp.int32(1),
+                                            jnp.int32(31)
+                                            - jax.lax.clz(jnp.int32(safe_mc)),
+                                        )
+                                        - jnp.int32(1)
+                                    )
+                                    pad_spread_mc = (
+                                        jnp.arange(
+                                            c_tok_k * topk, dtype=jnp.int32
+                                        )
+                                        & safe_mask_mc
+                                    ).reshape(c_tok_k, topk)
+                                    inv_k = jnp.where(l_act_k, inv_k, pad_spread_mc)
+                                return (
+                                    tw_k,
+                                    u8_gk,
+                                    u8_lk,
+                                    trecv_k,
+                                    (lhs_k, gs_k, gst_k),
+                                    None,
+                                    act_k,
+                                    (inv_k, ("psum", gs_k), off_k, _h_tile_m),
+                                )
                             raw_lk = u8_lk.astype(jnp.int32)
                             raw_gk = u8_gk.astype(jnp.int32)
                             if vt_arg is not None:
@@ -5183,6 +5544,8 @@ def fused_moe_full_bridge_and_ffn(
                             tw_0, gids_0, _, trecv_0, precomp_0, cm_0, act_0, inv_0 = (
                                 _prep_route_chunk(_p0[1], _p0[2], _p0[3], _p0[6], _p0[7])
                             )
+                            if isinstance(inv_0, tuple):
+                                inv_0 = inv_0[0]
                             return _call_moe_gmm(
                                 hs_0,
                                 tw_0,

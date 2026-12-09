@@ -1391,6 +1391,12 @@ def _lookup_vk_128(
             [jnp.broadcast_to(r_ev, (rows_per_blk, LANE)), jnp.broadcast_to(r_od, (rows_per_blk, LANE))],
             axis=0,
         )
+    if blks_per_macro == 16:
+        vk_16 = vk_lut_ref[pl.ds(pl.multiple_of(m * 16, 16), 16), :]
+        return jnp.concatenate(
+            [jnp.broadcast_to(vk_16[sb : sb + 1, :], (rows_per_blk, LANE)) for sb in range(16)],
+            axis=0,
+        )
     grp = lax.shift_right_logical(m, jnp.int32(3))
     vk_8 = vk_lut_ref[pl.ds(pl.multiple_of(grp * 8, 8), 8), :]
     b0 = (m & jnp.int32(1)) != 0
@@ -1494,10 +1500,10 @@ def pallas_qblock_remap_virtual_ids(
     row_shift = (rows_per_blk.bit_length() - 1) if use_macro_vec else 0
     blk_mask = (blks_per_macro - 1) if use_macro_vec else 0
 
-    _fast_macro = bool(use_macro_vec and blks_per_macro <= 8 and rows_per_blk >= 16)
+    _fast_macro = bool(use_macro_vec and blks_per_macro <= 16 and rows_per_blk >= 8)
     _use_vmem_lut = bool(
         _fast_macro
-        and blks_per_macro in (1, 2, 4, 8)
+        and blks_per_macro in (1, 2, 4, 8, 16)
         and not (ep_size == 8 and blks_per_macro == 1)
     )
     _fused_u8_mask = bool(
@@ -3000,6 +3006,7 @@ def pallas_fused_qblock_sortfree_route(
     native_pack: bool = True,
     compact_rotate_rs: bool = True,
     skip_sentinel_bucket: bool = True,
+    return_rank_cnts: bool = True,
     interpret: bool = False,
 ) -> tuple[
     jax.Array,
@@ -3030,7 +3037,7 @@ def pallas_fused_qblock_sortfree_route(
 
     assert ep_size in (8, 16) and num_base_local in (16, 32) and topk == 8
     assert t_global == ep_size * t_local and total_rows % LANE == 0
-    assert blks_per_macro in (1, 2, 4, 8) and n_blocks <= 256
+    assert blks_per_macro in (1, 2, 4, 8, 16) and n_blocks <= 256
     assert 1 <= num_replicas <= 16 and rows_per_blk <= 128 and rows_per_blk % 8 == 0
     assert native_pack
 
@@ -3555,10 +3562,12 @@ def pallas_fused_qblock_sortfree_route(
             )
             ce_mat = jnp.where(lane_e == c, row_sums, ce_mat)
             lgs_mat = lgs_mat + row_sums
-            rsum = _swar8_rank_hist(
-                g_chip, g_rows_per_chip, ep_size, num_local_experts
-            )
-            return ce_mat, lgs_mat, rk_mat + rsum
+            if return_rank_cnts:
+                rsum = _swar8_rank_hist(
+                    g_chip, g_rows_per_chip, ep_size, num_local_experts
+                )
+                return ce_mat, lgs_mat, rk_mat + rsum
+            return ce_mat, lgs_mat, rk_mat
 
         ce_fin, lgs_fin, rk_fin = lax.fori_loop(
             0,
