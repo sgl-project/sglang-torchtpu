@@ -268,7 +268,23 @@ def get_tpu_dsv41_bytes_per_full_token(original, configurator) -> float:
     return _impl(original, configurator)
 
 
+class _AsTransferBackend:
+    """Proxy over a resolving ServerArgs view overriding disaggregation_transfer_backend."""
+
+    __slots__ = ("_cfg", "_backend")
+
+    def __init__(self, cfg, backend: str) -> None:
+        self._cfg = cfg
+        self._backend = backend
+
+    def __getattr__(self, name: str):
+        if name == "disaggregation_transfer_backend":
+            return self._backend
+        return getattr(self._cfg, name)
+
+
 def allow_tpu_dsv41_encoder_replay(original, server_args):
+    from contextlib import ExitStack
     from types import SimpleNamespace
     from unittest.mock import patch
 
@@ -280,18 +296,38 @@ def allow_tpu_dsv41_encoder_replay(original, server_args):
     if (
         not get_platform().is_tpu
         or validator.model_config_of(server_args).hf_config.model_type != "deepseek_v41"
-        or not cfg.enable_encoder_swa_bounded_replay
     ):
         return original(server_args)
-    if cfg.enable_decoder_swa_bounded_replay is None:
-        # The validator's default for CUDA; DSV41TPUAttnBackend has no decoder replay.
-        declare_resolution(
-            server_args,
-            "tpu.allow_tpu_dsv41_encoder_replay",
-            enable_decoder_swa_bounded_replay=False,
-        )
-    cuda = SimpleNamespace(is_cuda=True, is_hip=False)
-    with patch.object(validator, "get_platform", lambda: cuda):
+    encoder_replay = bool(getattr(cfg, "enable_encoder_swa_bounded_replay", False))
+    spec_algo = getattr(cfg, "speculative_algorithm", None)
+    dspark_raiden_pd = (
+        getattr(cfg, "disaggregation_mode", "null") != "null"
+        and spec_algo is not None
+        and str(spec_algo).upper() == "DSPARK"
+        and getattr(cfg, "disaggregation_transfer_backend", None) == "raiden"
+    )
+    if not encoder_replay and not dspark_raiden_pd:
+        return original(server_args)
+    with ExitStack() as stack:
+        if encoder_replay:
+            if getattr(cfg, "enable_decoder_swa_bounded_replay", None) is None:
+                # The validator's default for CUDA; DSV41TPUAttnBackend has no decoder replay.
+                declare_resolution(
+                    server_args,
+                    "tpu.allow_tpu_dsv41_encoder_replay",
+                    enable_decoder_swa_bounded_replay=False,
+                )
+            cuda = SimpleNamespace(is_cuda=True, is_hip=False)
+            stack.enter_context(patch.object(validator, "get_platform", lambda: cuda))
+        if dspark_raiden_pd:
+            orig_resolving_view = validator.resolving_view
+            stack.enter_context(
+                patch.object(
+                    validator,
+                    "resolving_view",
+                    lambda sa: _AsTransferBackend(orig_resolving_view(sa), "mooncake"),
+                )
+            )
         return original(server_args)
 
 

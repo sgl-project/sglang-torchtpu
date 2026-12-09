@@ -183,6 +183,10 @@ class RaidenReceiverMixin:
                 has_draft_closing = self._draft_engine is not None and bool(
                     self._decode.local_draft_swa_blocks.get(room)
                     if self._draft_is_swa
+                    and (
+                        self._unified_swa_pool is not None
+                        or bool(self._decode.local_blocks.get(room))
+                    )
                     else self._decode.local_blocks.get(room)
                 )
                 holds_nothing = (
@@ -830,12 +834,20 @@ class RaidenReceiverMixin:
         # Empty local => full prefix hit; pull nothing (and avoid remote[-0:],
         # which would select the whole list).
         remote, local = self._pair_blocks(remote, local)
+        # On a non-unified full prefix hit (local full blocks empty), sender
+        # suppresses both SWA and draft registrations so no leases leak; mirror
+        # that here by pulling draft SWA only when unified or full blocks move.
+        pull_draft = self._draft_engine is not None and (
+            self._unified_swa_pool is not None
+            or not self._draft_is_swa
+            or bool(local_full_orig)
+        )
         remote_draft, local_draft = (
             self._pair_blocks(
                 remote_dswa_orig if self._draft_is_swa else remote_full_orig,
                 local_dswa_orig if self._draft_is_swa else local_full_orig,
             )
-            if self._draft_engine is not None
+            if pull_draft
             else ([], [])
         )
         if self._unified_swa_pool is not None:

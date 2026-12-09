@@ -731,9 +731,11 @@ class RaidenSenderMixin:
             read_blocks = read_blocks + swa_read_blocks
             swa_read_blocks = []
         elif not read_blocks:
-            # Decode reads both engines concurrently or neither; suppress window
-            # registrations on full hits to prevent orphaned leases.
+            # Decode reads full, SWA, and draft engines concurrently or none;
+            # suppress window and draft registrations on full hits so no leases
+            # are orphaned.
             swa_read_blocks = []
+            draft_read_blocks = []
         with self._announce_lock:
             # GDN state cannot be rebuilt from cached KV, so even a full prefix
             # hit moves it.
