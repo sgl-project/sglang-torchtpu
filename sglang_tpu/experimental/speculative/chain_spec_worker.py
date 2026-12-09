@@ -59,9 +59,6 @@ from sglang_tpu.experimental.speculative.chain_draft_worker import (
 )
 from sglang_tpu.experimental.speculative.chain_info import HostPaddedChainDraftInput
 from sglang_tpu.experimental.speculative.draft_forward import forward_draft_rows
-from sglang_tpu.experimental.speculative.spec_ops import (
-    seed_pd_carry_and_checkpoints,
-)
 from sglang_tpu.experimental.speculative.eagle3.eagle3_draft_worker import (
     TpuEagle3DraftWorker,
 )
@@ -71,6 +68,8 @@ from sglang_tpu.experimental.speculative.mtp.mtp_draft_worker import (
 from sglang_tpu.experimental.speculative.spec_ops import (
     build_chain_block_inputs,
     commit_carry,
+    seed_pd_carry_and_checkpoints,
+    seed_pd_carry_checkpoints_and_dsa,
     select_verify_rows,
 )
 from sglang_tpu.experimental.speculative.spec_types import (
@@ -519,32 +518,52 @@ class TpuChainSpecWorker(TpuSpecWorker):
         offsets = (
             self._pd_checkpoint_read_offsets() if mamba_slots_cpu is not None else None
         )
-        if offsets is not None:
-            from sglang_tpu.mamba_pool import AT_SLOT
-
-            mamba_slots_dev = padded_h2d(
-                mamba_slots_cpu.to(torch.int64), padded_bs, self.device
-            )
-            new_carry, new_offsets = seed_pd_carry_and_checkpoints(
-                self._chain_draft_worker.carry,
-                rows,
-                hidden_dev,
-                offsets,
-                mamba_slots_dev,
-                AT_SLOT,
-            )
-            rebind_tensor(self._chain_draft_worker.carry, new_carry)
-            rebind_tensor(offsets, new_offsets)
-        else:
-            self._chain_draft_worker.carry.index_copy_(0, rows, hidden_dev)
         seed_table = self._chain_draft_worker.dsa_seed_topk_table
+        seeds_dev: torch.Tensor | None = None
         if seed_table is not None:
             # -1 selects no key: past the wire width, or when the prefill sent no seed.
             seeds = torch.full((padded_bs, seed_table.shape[1]), -1, dtype=torch.int32)
             if dsa_topk_cpu is not None:
                 bs, width = dsa_topk_cpu.shape
                 seeds[:bs, :width] = dsa_topk_cpu
-            seed_table.index_copy_(0, rows, padded_h2d(seeds, padded_bs, self.device))
+            seeds_dev = padded_h2d(seeds, padded_bs, self.device)
+        if offsets is not None:
+            from sglang_tpu.mamba_pool import AT_SLOT
+
+            mamba_slots_dev = padded_h2d(
+                mamba_slots_cpu.to(torch.int64), padded_bs, self.device
+            )
+            if seed_table is not None and seeds_dev is not None:
+                new_carry, new_offsets, new_seed_table = (
+                    seed_pd_carry_checkpoints_and_dsa(
+                        self._chain_draft_worker.carry,
+                        rows,
+                        hidden_dev,
+                        offsets,
+                        mamba_slots_dev,
+                        AT_SLOT,
+                        seed_table,
+                        seeds_dev,
+                    )
+                )
+                rebind_tensor(self._chain_draft_worker.carry, new_carry)
+                rebind_tensor(offsets, new_offsets)
+                rebind_tensor(seed_table, new_seed_table)
+            else:
+                new_carry, new_offsets = seed_pd_carry_and_checkpoints(
+                    self._chain_draft_worker.carry,
+                    rows,
+                    hidden_dev,
+                    offsets,
+                    mamba_slots_dev,
+                    AT_SLOT,
+                )
+                rebind_tensor(self._chain_draft_worker.carry, new_carry)
+                rebind_tensor(offsets, new_offsets)
+        else:
+            self._chain_draft_worker.carry.index_copy_(0, rows, hidden_dev)
+            if seed_table is not None and seeds_dev is not None:
+                seed_table.index_copy_(0, rows, seeds_dev)
 
     def _warmup_seed_carry(self) -> None:
         """_seed_carry at every batch bucket a PD seed batch pads to."""
