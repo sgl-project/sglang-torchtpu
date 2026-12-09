@@ -1141,6 +1141,68 @@ class TestWriteBackCopyAhead(CustomTestCase):
                     self.assertLess(reusable[0], len(chain))
 
 
+class TestWindowWalkSkipsSupersededBackups(CustomTestCase):
+    """SGLANG_HICACHE_SWA_SKIP_SUPERSEDED_BACKUP: the device window walk backs up
+    synchronously only the slices a boundary still needs."""
+
+    def _cache(self, seq: list[int], *, skip: bool):
+        cache, allocator = _build_swa_cache(kv_size=64, sliding_window_size=4)
+        controller = _attach_write_back(
+            cache, host_capacity=64, swa_host_capacity=64, copy_ahead_tokens=0
+        )
+        cache.tree_core.swa_skip_superseded_backup = skip
+        _insert(cache, allocator, seq[:8])
+        leaf = _node(cache, _insert(cache, allocator, seq))
+        path = []
+        node = leaf
+        while node is not cache.tree_core.root_node:
+            path.append(node)
+            node = node.parent
+        controller.waits.clear()
+        return cache, controller, path[::-1]
+
+    def _reusable(self, cache: UnifiedRadixCache, seq: list[int]) -> int:
+        cache.evict(EvictParams(num_tokens=64))
+        cache.check_hicache_events()
+        match = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", seq))))
+        return match.device_prefix_len + match.host_hit_length
+
+    def test_a_superseded_slice_is_dropped_without_a_backup(self):
+        # The leaf is two windows long, so every slice above it is superseded.
+        seq = [2] * 8 + [6] * 8
+        for skip in (False, True):
+            with self.subTest(skip=skip):
+                cache, controller, path = self._cache(seq, skip=skip)
+                top = path[0]
+                slice_len = len(top.component_data[SWA].value)
+
+                _evict_window(cache, slice_len)
+
+                self.assertIsNone(top.component_data[SWA].value)
+                if skip:
+                    self.assertEqual(controller.waits, [])
+                    self.assertIsNone(top.component_data[SWA].host_value)
+                    self.assertFalse(cache.tree_core.is_backuped(top.id))
+                else:
+                    self.assertIsNotNone(top.component_data[SWA].host_value)
+                    self.assertTrue(cache.tree_core.is_backuped(top.id))
+                # Either way the whole path is resumable once it is on host.
+                self.assertEqual(self._reusable(cache, seq), len(seq))
+
+    def test_a_needed_slice_is_still_backed_up(self):
+        # The 2-token leaf reaches into its parent's slice: that one is backed up.
+        seq = [1] * 8 + [5] * 2
+        cache, controller, path = self._cache(seq, skip=True)
+        parent = path[-2]
+        internal = sum(len(n.component_data[SWA].value) for n in path[:-1])
+
+        _evict_window(cache, internal)
+
+        self.assertIsNone(parent.component_data[SWA].value)
+        self.assertIsNotNone(parent.component_data[SWA].host_value)
+        self.assertEqual(self._reusable(cache, seq), len(seq))
+
+
 class _FakeNode:
     """The fields SWAComponent._window_slice_needed reads of a tree node."""
 
@@ -1154,28 +1216,40 @@ class _FakeNode:
 
 
 class TestWindowSliceNeeded(CustomTestCase):
-    """Which window slices host pressure may free (window of 4 tokens)."""
+    """Which window slices host pressure may free (window of 4 tokens, pages of 1)."""
 
     def _needed(self, node: _FakeNode, *, host_leaves=()) -> bool:
         from sglang.srt.mem_cache.unified_cache.components.swa import SWAComponent
 
         comp = SimpleNamespace(
-            tree_core=SimpleNamespace(evictable_host_leaves=set(host_leaves)),
+            tree_core=SimpleNamespace(
+                evictable_host_leaves=set(host_leaves), page_size=1
+            ),
             component_type=SWA,
             sliding_window_size=4,
             _SLICE_NEEDED_MAX_DEPTH=SWAComponent._SLICE_NEEDED_MAX_DEPTH,
         )
         comp._live_children = lambda n: SWAComponent._live_children(comp, n)
-        comp._boundary_below = lambda n, held, depth: SWAComponent._boundary_below(
-            comp, n, held, depth
+        comp._boundary_below = lambda n, held, depth, top=False: (
+            SWAComponent._boundary_below(comp, n, held, depth, top)
         )
         return SWAComponent._window_slice_needed(comp, node)
 
+    @staticmethod
+    def _chunk(*, then=()) -> _FakeNode:
+        """A prefill chunk below a checkpoint: a node without window KV, then the window."""
+        return _FakeNode(4, swa=False, children=[_FakeNode(4, swa=True, children=then)])
+
     def test_a_chunk_checkpoint_is_superseded_by_the_next_one(self):
-        # A prefill chunk is a node without window KV and a node holding the window.
-        next_window = _FakeNode(4, swa=True)
-        node = _FakeNode(4, swa=True, children=[_FakeNode(4, swa=False, children=[next_window])])
-        self.assertFalse(self._needed(node))
+        # The next checkpoint is itself above a later node, so a match can end at it.
+        later = _FakeNode(5, swa=True)
+        self.assertFalse(self._needed(_FakeNode(4, swa=True, children=[self._chunk(then=[later])])))
+
+    def test_the_last_page_of_a_leaf_does_not_count(self):
+        # The next turn's match ends one page before the leaf's end.
+        self.assertTrue(self._needed(_FakeNode(4, swa=True, children=[self._chunk()])))
+        self.assertTrue(self._needed(_FakeNode(4, swa=True, children=[_FakeNode(4, swa=True)])))
+        self.assertFalse(self._needed(_FakeNode(4, swa=True, children=[_FakeNode(5, swa=True)])))
 
     def test_the_last_checkpoint_before_a_node_without_window_kv_is_needed(self):
         node = _FakeNode(4, swa=True, children=[_FakeNode(3, swa=False)])
@@ -1183,19 +1257,26 @@ class TestWindowSliceNeeded(CustomTestCase):
 
     def test_a_short_child_reaches_into_the_slice(self):
         self.assertTrue(self._needed(_FakeNode(4, swa=True, children=[_FakeNode(2, swa=True)])))
-        self.assertFalse(self._needed(_FakeNode(4, swa=True, children=[_FakeNode(5, swa=True)])))
+        # ... even when a node below it would add up to a window with it.
+        chained = _FakeNode(2, swa=True, children=[_FakeNode(6, swa=True)])
+        self.assertTrue(self._needed(_FakeNode(4, swa=True, children=[chained])))
 
     def test_short_nodes_below_a_gap_count_from_the_gap(self):
-        # Two 2-token nodes add up to a window without the slice above the gap.
-        chain = _FakeNode(2, swa=True, children=[_FakeNode(2, swa=True)])
+        # Below a node without window KV, two short nodes and a later one add up.
+        chain = _FakeNode(2, swa=True, children=[_FakeNode(2, swa=True, children=[_FakeNode(5, swa=True)])])
         self.assertFalse(
             self._needed(_FakeNode(4, swa=True, children=[_FakeNode(4, swa=False, children=[chain])]))
         )
-        # One alone does not: the slice above the gap is the path's last boundary.
+        # A short leaf under the gap does not: the slice above is the last boundary.
         self.assertTrue(
             self._needed(
                 _FakeNode(4, swa=True, children=[_FakeNode(4, swa=False, children=[_FakeNode(2, swa=True)])])
             )
+        )
+        # The measured shape: 2,304 without window KV, 1,792 with, then the last page.
+        tail = _FakeNode(3, swa=True, children=[_FakeNode(1, swa=True)])
+        self.assertTrue(
+            self._needed(_FakeNode(4, swa=True, children=[_FakeNode(5, swa=False, children=[tail])]))
         )
 
     def test_one_dependent_path_keeps_the_slice(self):
@@ -1220,7 +1301,7 @@ class TestWindowSliceNeeded(CustomTestCase):
             child = _FakeNode(4, swa=False)
             tail.children[0] = child
             tail = child
-        tail.children[0] = _FakeNode(4, swa=True)
+        tail.children[0] = _FakeNode(4, swa=True, children=[_FakeNode(5, swa=True)])
         # Too deep to prove superseded: kept.
         self.assertTrue(self._needed(node))
 

@@ -1022,6 +1022,11 @@ class Envs:
     # in LRU order, an ancestor's (older) first, which leaves a path with all of its Full KV
     # cached and no boundary a match can end at.
     SGLANG_HICACHE_SWA_HOST_KEEP_CHAINED = EnvBool(False)
+    # write_back: the device window walk drops a superseded slice (one no boundary needs) of
+    # an internal node without a Full host copy, instead of backing the node up synchronously
+    # first. The node's Full KV stays on device and is backed up when the node itself is
+    # evicted. Off: every such victim is a synchronous backup on the scheduler thread.
+    SGLANG_HICACHE_SWA_SKIP_SUPERSEDED_BACKUP = EnvBool(False)
     SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR = EnvStr(None)
     # File-backend LRU eviction (opt-in; sizes accept SI/IEC suffixes, "0" disables).
     SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE = EnvStr(None)

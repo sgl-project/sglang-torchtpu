@@ -572,6 +572,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             envs.SGLANG_HICACHE_SWA_BACKUP_BACKED_NODES.get()
         )
         self.swa_host_keep_chained = envs.SGLANG_HICACHE_SWA_HOST_KEEP_CHAINED.get()
+        self.swa_skip_superseded_backup = (
+            envs.SGLANG_HICACHE_SWA_SKIP_SUPERSEDED_BACKUP.get()
+        )
         self.eviction_strategy = get_eviction_strategy(
             params.eviction_policy.lower(), params.eviction_policy_config
         )

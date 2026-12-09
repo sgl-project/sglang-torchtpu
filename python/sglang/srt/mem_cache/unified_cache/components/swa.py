@@ -845,13 +845,7 @@ class SWAComponent(TreeComponent):
             and cd.host_value is None
             # A Full host copy says nothing about the window: a loaded-back or
             # copied-ahead node can hold a device-only window slice.
-            and (
-                not x.backuped
-                or (
-                    self.tree_core.swa_backup_backed_nodes
-                    and self._window_slice_needed(x)
-                )
-            )
+            and self._walk_backs_up(x)
             and x.component_data[BASE_COMPONENT_TYPE].value is not None
         ):
             # Reserve the whole unbacked window, not just this victim, before
@@ -2010,6 +2004,17 @@ class SWAComponent(TreeComponent):
                 cache_actions=cache_actions,
             )
 
+    def _walk_backs_up(self, x: UnifiedTreeNode) -> bool:
+        """Whether the device window walk backs ``x`` up before dropping its slice.
+
+        Without a Full host copy: always, unless SGLANG_HICACHE_SWA_SKIP_SUPERSEDED_BACKUP
+        and no boundary needs the slice. With one: only under
+        SGLANG_HICACHE_SWA_BACKUP_BACKED_NODES and when a boundary needs the slice."""
+        core = self.tree_core
+        if not x.backuped:
+            return not core.swa_skip_superseded_backup or self._window_slice_needed(x)
+        return core.swa_backup_backed_nodes and self._window_slice_needed(x)
+
     # How far below a node _window_slice_needed looks for a boundary that can end a match
     # without the node's slice. A prefill chunk is two nodes (no window KV, then the window),
     # so the next usable boundary is two levels down; past this depth the slice is kept.
@@ -2022,9 +2027,13 @@ class SWAComponent(TreeComponent):
         add up to one window, counted from the last node without any
         (create_match_validator). The slice of ``x`` is superseded when every path below
         ``x`` reaches a node that can end a match without it. It is needed when a child
-        holds window KV and is shorter than a window (its window reaches into the slice),
-        or when some path below has no such node at all (``x`` is then its deepest usable
+        holds window KV and is too short for that (its window reaches into the slice), or
+        when some path below has no such node at all (``x`` is then its deepest usable
         boundary). A host leaf is not internal: its eviction takes the whole node.
+
+        The last page of a leaf does not count: the next turn of a conversation shares the
+        prompt up to its last whole page, so its match ends one page before the leaf's end
+        (measured: the remaining losses with a whole-leaf count were all of this shape).
         """
         if x in self.tree_core.evictable_host_leaves:
             return False
@@ -2032,17 +2041,7 @@ class SWAComponent(TreeComponent):
         if not children:
             # Nothing with Full KV below and not evictable as a whole: it ends its path.
             return True
-        ct = self.component_type
-        window = self.sliding_window_size
-        for child in children:
-            cd = child.component_data[ct]
-            if cd.value is not None or cd.host_value is not None:
-                if len(child.key) < window:
-                    return True
-                continue
-            if not self._boundary_below(child, 0, self._SLICE_NEEDED_MAX_DEPTH):
-                return True
-        return False
+        return not self._boundary_below(x, 0, self._SLICE_NEEDED_MAX_DEPTH, top=True)
 
     def _live_children(self, node: UnifiedTreeNode) -> list[UnifiedTreeNode]:
         out = []
@@ -2052,9 +2051,12 @@ class SWAComponent(TreeComponent):
                 out.append(child)
         return out
 
-    def _boundary_below(self, node: UnifiedTreeNode, held: int, depth: int) -> bool:
+    def _boundary_below(
+        self, node: UnifiedTreeNode, held: int, depth: int, top: bool = False
+    ) -> bool:
         """Every path below ``node`` reaches a node that can end a match, where ``held``
-        is the window KV length accumulated on the way down to and including ``node``."""
+        is the window KV length accumulated below the slice in question, down to and
+        including ``node`` (0 for the node holding the slice: ``top``)."""
         if depth <= 0:
             return False
         children = self._live_children(node)
@@ -2062,6 +2064,7 @@ class SWAComponent(TreeComponent):
             return False
         ct = self.component_type
         window = self.sliding_window_size
+        page = self.tree_core.page_size
         for child in children:
             cd = child.component_data[ct]
             if cd.value is None and cd.host_value is None:
@@ -2069,9 +2072,14 @@ class SWAComponent(TreeComponent):
                     return False
                 continue
             child_held = held + len(child.key)
-            if child_held >= window:
+            below = self._live_children(child)
+            usable = child_held if below else child_held - page
+            if usable >= window:
                 continue
-            if not self._boundary_below(child, child_held, depth - 1):
+            if top:
+                # Directly under the slice and too short alone: it reaches into it.
+                return False
+            if not below or not self._boundary_below(child, child_held, depth - 1):
                 return False
         return True
 
