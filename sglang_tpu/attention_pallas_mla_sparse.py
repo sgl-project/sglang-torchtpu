@@ -476,9 +476,10 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
                 self._dcp, interleave
             )
         self._topk_merge_dcp_op = build_dsa_topk_merge_dcp_op()
+        use_threshold_merge = tpu_envs.SGLANG_TPU_DCP_TOPK_THRESHOLD_MERGE.get()
         self._topk_threshold_merge_dcp_op = (
             build_dsa_topk_threshold_merge_dcp_op()
-            if tpu_envs.SGLANG_TPU_DCP_TOPK_THRESHOLD_MERGE.get()
+            if use_threshold_merge is not False
             else None
         )
 

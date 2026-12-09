@@ -383,7 +383,9 @@ class TpuEnvs:
     # by a score threshold (only the scores cross the group) instead of
     # gathering every rank's candidate indices. Each rank then gets the winners
     # it owns, not the whole top-k. Batches above 1024 rows keep the gather.
-    SGLANG_TPU_DCP_TOPK_THRESHOLD_MERGE = EnvBool(False)
+    # Unset (None) defaults to enabled when SGLANG_TPU_DCP_SHARDED_INDEX=1;
+    # set to 0 to force the candidate-gather merge.
+    SGLANG_TPU_DCP_TOPK_THRESHOLD_MERGE = EnvBool(None)
     # Multiplier applied to max_running_requests * sliding_window when sizing the
     # compact SWA draft KV pool on TpuUnifiedSWAKVPool under hierarchical cache.
     SGLANG_TPU_SPEC_DRAFT_SWA_WINDOW_MULTIPLIER = EnvFloat(4.0)
