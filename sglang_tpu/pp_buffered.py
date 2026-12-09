@@ -186,6 +186,7 @@ def hbm_reserve_bytes(
     aux_dtype: torch.dtype,
     depth: int,
     zero_residual_rows: int,
+    aux_hidden: int | None = None,
 ) -> int:
     """An upper bound on the device memory a stage's buffered hand-off holds
     beyond the model and the KV cache. Landing: up to _MAX_RECEIVES posted
@@ -194,8 +195,12 @@ def hbm_reserve_bytes(
     of every carried tensor at ``max_rows`` rows. Zero residuals: one per
     padded row count, ``zero_residual_rows`` rows in all. The first stage
     posts no receives and the last sends nothing, so they hold less; the KV
-    capacity is the minimum over stages, so the bound is the same for all."""
-    transfer = max_rows * hidden * (dtype.itemsize + num_aux * aux_dtype.itemsize)
+    capacity is the minimum over stages, so the bound is the same for all.
+    An aux capture slot is ``aux_hidden`` wide, ``hidden`` by default."""
+    aux_hidden = hidden if aux_hidden is None else aux_hidden
+    transfer = max_rows * (
+        hidden * dtype.itemsize + num_aux * aux_hidden * aux_dtype.itemsize
+    )
     landing = _MAX_RECEIVES * transfer
     outgoing = (depth + 1) * transfer
     zero = zero_residual_rows * hidden * dtype.itemsize
@@ -223,6 +228,7 @@ class PPBufferedHandoff:
         dtype: torch.dtype,
         device: torch.device,
         aux_dtype: torch.dtype | None = None,
+        aux_hidden: int | None = None,
         max_rows: int,
         depth: int = 2,
         rows_of: Callable[[Any], int] | None = None,
@@ -244,9 +250,12 @@ class PPBufferedHandoff:
         self.next = self.pp_ranks[self.rank + 1] if self.rank < self.last else None
         self.hidden = int(hidden)
         self.num_aux = int(num_aux)
+        # One aux capture slot is a layer's hidden state, narrower than the
+        # activations for a model that hands on several mHC streams (PPAuxWave).
+        self.aux_hidden = int(aux_hidden) if aux_hidden is not None else self.hidden
         # Widths of the carried tensors: the activation sum, then the aux slots.
         self.widths = (self.hidden,) + (
-            (self.hidden * self.num_aux,) if self.num_aux else ()
+            (self.aux_hidden * self.num_aux,) if self.num_aux else ()
         )
         self.dtype = dtype
         # The aux capture slots stay in the compute dtype (PPAuxWave).
@@ -750,6 +759,7 @@ class PPBufferedHandoff:
             aux_dtype=self.aux_dtype,
             depth=self.depth,
             zero_residual_rows=zero_residual_rows,
+            aux_hidden=self.aux_hidden,
         )
 
     def check_hbm(self, zero_residual_rows: int) -> int:
@@ -866,6 +876,7 @@ def build_pp_buffered_handoff(
     num_aux: int = 0,
     dtype: torch.dtype,
     aux_dtype: torch.dtype | None = None,
+    aux_hidden: int | None = None,
     device: torch.device,
     depth: int,
     rows_of: Callable[[Any], int],
@@ -881,6 +892,7 @@ def build_pp_buffered_handoff(
         num_aux=num_aux,
         dtype=dtype,
         aux_dtype=aux_dtype,
+        aux_hidden=aux_hidden,
         device=device,
         max_rows=max_rows,
         depth=depth,

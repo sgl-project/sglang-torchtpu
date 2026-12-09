@@ -1255,6 +1255,7 @@ class TpuSRTPlatform(SRTPlatform):
                 cfg.dp_size,
                 cfg.tp_size,
                 cfg.dist_init_addr if cfg.nnodes > 1 else None,
+                cfg.pp_size,
             )
         _prepare_tpu_env(
             cfg.dp_size * cfg.tp_size * cfg.pp_size,
@@ -1887,9 +1888,10 @@ class TpuSRTPlatform(SRTPlatform):
             cfg.dp_size,
             cfg.tp_size,
             cfg.ep_size,
-            dp_rank * cfg.tp_size + tp_rank,
+            (dp_rank * cfg.pp_size + pp_rank) * cfg.tp_size + tp_rank,
             cfg.dist_timeout or 7200,
             cfg.dcp_size,
+            cfg.pp_size,
         )
         # The session rank chooses the physical device. Engine-local co-location
         # binding would put every replica on the first engine's devices.
