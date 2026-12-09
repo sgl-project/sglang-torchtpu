@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import torch
 
-from sglang.srt.layers.logits_processor import LogitsOutputMode
+from sglang.srt.model_executor.forward_batch_info import LogitsOutputMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.experimental.speculative.spec_ops import (
