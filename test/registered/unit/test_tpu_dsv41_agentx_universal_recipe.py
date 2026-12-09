@@ -60,6 +60,17 @@ class TestUniversalRecipes(unittest.TestCase):
         expected = {RECIPE_MODULES.get(n, n) for n in RECIPES} | set(OUT_OF_SCOPE)
         self.assertEqual(found, expected)
 
+    def test_draft_runs_at_stored_precision(self):
+        for name in ("c1", "c4", "c8", "c16", "c32", "c64", "c128", "c256"):
+            with self.subTest(recipe=name):
+                env = importlib.import_module(
+                    f"{PACKAGE}.deepseek_v41_flash_dspark_{name}"
+                ).CONFIG["runtime_env"]
+                for key in universal.DRAFT_PRECISION_KEYS:
+                    self.assertNotIn(env.get(key), ("1", "true", "True"), key)
+                # The target LM head stays FP8.
+                self.assertEqual(env.get("SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8"), "1")
+
     def test_every_point_serves_thinking_on(self):
         for name in ("c1", "c4", "c8", "c16", "c32", "c64", "c128", "c256"):
             with self.subTest(recipe=name):

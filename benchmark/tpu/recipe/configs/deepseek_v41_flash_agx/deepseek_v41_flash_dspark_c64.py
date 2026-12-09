@@ -136,8 +136,6 @@ CONFIG["runtime_env"]["SGLANG_TPU_DSV41_OPROJ_PAIR_MAX_ROWS"] = "96"
 # (Held priority-pass matches: in the universal SPF-coupled set.)
 for _key in (
     "SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8",
-    "SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8_DROP_BF16",
-    "SGLANG_TPU_DSV41_MARKOV_FP8_HEAD",
     "SGLANG_TPU_DSV41_QB_ROPE_MID_ROWS_48",
 ):
     CONFIG["runtime_env"][_key] = "1"
@@ -149,7 +147,6 @@ for _key in (
     "SGLANG_TPU_DSV41_FUSED_EP_W1_TRIM",
     "SGLANG_TPU_DSV41_MARKOV_LIVE_ROWS",
     "SGLANG_TPU_DSV41_IDX_EVEN_ROWS",
-    "SGLANG_TPU_DSV41_MARKOV_FP8_PRE_GATHER",
     "SGLANG_TPU_DSV41_MARKOV_ROW_ALL_GATHER",
 ):
     CONFIG["runtime_env"][_key] = "1"
@@ -209,14 +206,12 @@ CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_EP_PUSH_HBM_STAGING_MIN_ROWS"] = "
 # Combine SMEM budget: the 2048-token combine with folded scales (514.5 KB of SMEM) stays on the primary _fs_add
 # build, ~40 KB under the SMEM limit.
 CONFIG["runtime_env"]["SGLANG_TPU_FUSED_EP_COMBINE_SMEM_BUDGET"] = "589824"
-# c64 additions, step 7: c16's small-batch push schedule + draft fused o-proj (c64 already runs the combine SMEM
-# budget and both FP8 heads) plus two small exact changes. Every c64 decode step is <= 64 rows per rank, so the
-# small-batch schedule covers the small decode pushes; the draft o-proj runs every step (chip pair when ranks run the
-# same rows). DRAFT_FUSED_OPROJ is not bitwise (wo_a per-channel FP8).
+# c64 additions, step 7: c16's small-batch push schedule (c64 already runs the combine SMEM budget and the FP8 vocab
+# head) plus two small exact changes. Every c64 decode step is <= 64 rows per rank, so the small-batch schedule covers
+# the small decode pushes.
 CONFIG["runtime_env"].update(
     {
         "SGLANG_TPU_DSV41_FUSED_EP_PUSH_SMALL_RUNG": "16",
-        "SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ": "1",
         "SGLANG_TPU_RAW_CHUNK_BILLING": "1",
         "SGLANG_TPU_SYNC_DRAFT_TAIL_D2H": "1",
     }

@@ -159,14 +159,11 @@ CONFIG["runtime_env"].update(
     }
 )
 
-# c256 additions, step 6: QB_ROPE_MID_ROWS_EXACT, FP8 vocab head with the BF16 slice dropped, Markov live rows and
-# in-batch prefix trim. MARKOV_FP8_HEAD is the lossy draft head (needs VOCAB_PARALLEL_FP8);
-# VOCAB_PARALLEL_FP8_DROP_BF16 needs MARKOV_FP8_HEAD; the rest are exact.
+# c256 additions, step 6: QB_ROPE_MID_ROWS_EXACT, FP8 vocab head, Markov live rows and in-batch prefix trim.
+# The draft's Markov head keeps scoring against the BF16 vocab slice.
 CONFIG["runtime_env"].update(
     {
         "SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8": "1",
-        "SGLANG_TPU_DSV41_MARKOV_FP8_HEAD": "1",
-        "SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8_DROP_BF16": "1",
         "SGLANG_TPU_DSV41_MARKOV_LIVE_ROWS": "1",
         "SGLANG_TPU_INBATCH_PREFIX_TRIM": "2",
     }
@@ -225,7 +222,6 @@ CONFIG["runtime_env"].update(
         "SGLANG_TPU_DSV41_ENGRAM_STAGE_COMPILED": "1",
         "SGLANG_TPU_DSV41_FREEZE_ENV_READS": "1",
         "SGLANG_TPU_DSV41_LEAN_PREPARE_DECODE": "1",
-        "SGLANG_TPU_DSV41_MARKOV_FP8_PRE_GATHER": "1",
         "SGLANG_TPU_DSV41_MARKOV_ROW_ALL_GATHER": "1",
         "SGLANG_TPU_DSV41_MLP_SYNC_PYINTS": "1",
         "SGLANG_TPU_DSV41_OPROJ_PAIR_WB_CHUNKS": "4",
@@ -238,11 +234,10 @@ CONFIG["runtime_env"].update(
         "SGLANG_TPU_SPEC_COMPILED_TAIL": "1",
     }
 )
-# Small-batch push schedule + draft fused o-proj + fresh relay rows. SMALL_RUNG builds the 16-row push schedule only
-# for decode push programs of <= 64 rows per rank. DRAFT_FUSED_OPROJ is lossy (wo_a per-channel FP8).
+# Small-batch push schedule + fresh relay rows. SMALL_RUNG builds the 16-row push schedule only
+# for decode push programs of <= 64 rows per rank.
 # SPEC_FRESH_RELAY_ROWS avoids the serving-time index_copy_as_strided compiles.
 CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_EP_PUSH_SMALL_RUNG"] = "16"
-CONFIG["runtime_env"]["SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ"] = "1"
 CONFIG["runtime_env"]["SGLANG_TPU_SPEC_FRESH_RELAY_ROWS"] = "1"
 # Packed result D2H + accept in the draft-KV writer (exact). ACCEPT_IN_WRITER needs PACKED_RESULT_D2H.
 CONFIG["runtime_env"]["SGLANG_TPU_DSV41_PACKED_RESULT_D2H"] = "1"

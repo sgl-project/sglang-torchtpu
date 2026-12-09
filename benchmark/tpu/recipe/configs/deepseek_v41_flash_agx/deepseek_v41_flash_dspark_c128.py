@@ -129,8 +129,6 @@ for _key in (
 # Markov live rows, and in-batch prefix trim.
 for _key in (
     "SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8",
-    "SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8_DROP_BF16",
-    "SGLANG_TPU_DSV41_MARKOV_FP8_HEAD",
     "SGLANG_TPU_DSV41_MARKOV_LIVE_ROWS",
 ):
     CONFIG["runtime_env"][_key] = "1"
@@ -162,7 +160,6 @@ CONFIG["runtime_env"]["TOKENIZERS_PARALLELISM"] = "true"
 CONFIG["runtime_env"]["SGLANG_TPU_DSV41_PARALLEL_PROMPT_ENCODE"] = "1"
 CONFIG["server_args"]["tokenizer_worker_num"] = 4
 # Exact Markov FP8 pre-gather + all_gather row exchange (engages at per-rank decode buckets >= 16).
-CONFIG["runtime_env"]["SGLANG_TPU_DSV41_MARKOV_FP8_PRE_GATHER"] = "1"
 CONFIG["runtime_env"]["SGLANG_TPU_DSV41_MARKOV_ROW_ALL_GATHER"] = "1"
 
 # Host keys + compiled keys. Not ROUTER_1024_ROW_TILE, not QB_ROPE_CHIP_SPLIT.
@@ -193,11 +190,9 @@ for _key in (
     "SGLANG_TPU_DSV41_MARKOV_TAIL_LEAN",
 ):
     CONFIG["runtime_env"][_key] = "1"
-# Small-batch push schedule + draft fused o-proj (same values as c64). SMALL_RUNG builds the 16-row schedule for the
-# push_tokens 40 / 48 decode programs (bs <= 8); larger buckets keep the default ladder. DRAFT_FUSED_OPROJ is lossy
-# (wo_a per-channel FP8).
+# Small-batch push schedule (same value as c64). SMALL_RUNG builds the 16-row schedule for the
+# push_tokens 40 / 48 decode programs (bs <= 8); larger buckets keep the default ladder.
 CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_EP_PUSH_SMALL_RUNG"] = "16"
-CONFIG["runtime_env"]["SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ"] = "1"
 # Fresh [bs] relay rows for the FutureMap stores (mixed chunk runs without RELAY_PAD): avoids the serving-time
 # index_copy_as_strided compiles.
 CONFIG["runtime_env"]["SGLANG_TPU_SPEC_FRESH_RELAY_ROWS"] = "1"
