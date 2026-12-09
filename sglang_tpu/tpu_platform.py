@@ -1590,6 +1590,11 @@ class TpuSRTPlatform(SRTPlatform):
                 "TPU GDN/KDA prefix caching requires mamba_chunk_size=64."
             )
 
+    def get_weight_update_handlers(self) -> dict:
+        from sglang_tpu.weight_sync.handlers import WEIGHT_UPDATE_HANDLERS
+
+        return WEIGHT_UPDATE_HANDLERS
+
     def create_weight_update_receiver(self, backend: str, *, tp_rank: int):
         from sglang_tpu import shared_slice
 
