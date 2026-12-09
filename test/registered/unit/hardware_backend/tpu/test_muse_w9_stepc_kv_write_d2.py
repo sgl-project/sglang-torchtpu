@@ -17196,7 +17196,7 @@ def test_wave73_w85_ag2_mbuckets_and_ag3_rs_fp8():
         c8_384 = fds.default_sparse_decode_config(384, 8, 512)
         c8_256 = fds.default_sparse_decode_config(256, 8, 512)
         assert c16_384.tile_m == 64 and c16_384.m_buckets == (16, 64)
-        assert c16_256.tile_m == 64 and c16_256.m_buckets == (16, 32, 64)
+        assert c16_256.tile_m == 64 and c16_256.m_buckets == (16, 64)
         assert c8_384.tile_m == 64 and c8_384.m_buckets == (16, 64)
         assert c8_256.tile_m == 128 and c8_256.m_buckets == (16, 64, 128)
         assert c16_384.rs_stat_fp8_scale == 0.0

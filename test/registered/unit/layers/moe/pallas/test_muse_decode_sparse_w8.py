@@ -7506,8 +7506,10 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
         with mock.patch.dict(os.environ, base_bf16, clear=True):
             c128 = v1_mod.default_sparse_decode_config(128, 16, 512)
             c256 = v1_mod.default_sparse_decode_config(256, 16, 512)
+            self.assertEqual(c128.tile_m, 64)
+            self.assertEqual(c128.m_buckets, (16, 64))
             self.assertEqual(c256.tile_m, 64)
-            self.assertEqual(c256.m_buckets, (16, 32, 64))
+            self.assertEqual(c256.m_buckets, (16, 64))
             self.assertTrue(c128.strip_unroll_2x and not c128.unroll_strips)
             self.assertIs(c128.nc1024_small_m, True)
             self.assertTrue(c256.unroll_strips and not c256.strip_unroll_2x)
@@ -11544,6 +11546,77 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
         self.assertEqual((c8_384.tile_m, c8_384.m_buckets), (64, (16, 64)))
         self.assertEqual((c16_384.tile_m, c16_384.m_buckets), (64, (16, 64)))
         self.assertEqual((c16_512.tile_m, c16_512.m_buckets), (128, (16, 32, 64, 128)))
+        with mock.patch.dict(os.environ, bf16_env, clear=True):
+            c16_128 = v1_mod.default_sparse_decode_config(128, 16, 512)
+            c16_256 = v1_mod.default_sparse_decode_config(256, 16, 512)
+        self.assertEqual((c16_128.tile_m, c16_128.m_buckets), (64, (16, 64)))
+        self.assertEqual((c16_256.tile_m, c16_256.m_buckets), (64, (16, 64)))
+
+    def test_w102_bf16_ep16_bkt_and_u4m16_gmm_policy(self):
+        """Verify w102 EP=16 B=128/256 (16,64) buckets and per-(ep,B) u4g1/u4g2 dispatch + guards."""
+        from sglang_tpu.moe.pallas.fused_rs_muse import fused_decode_sparse as v1_mod
+
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("SGLANG_TPU_")}
+        for unr_val in ("0", "1"):
+            bf16_env = {
+                **clean_env,
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "0",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "1",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_UNROLL_STRIPS": unr_val,
+            }
+            with mock.patch.dict(os.environ, bf16_env, clear=True):
+                c8_64 = v1_mod.default_sparse_decode_config(64, 8, 512)
+                c8_128 = v1_mod.default_sparse_decode_config(128, 8, 512)
+                c8_256 = v1_mod.default_sparse_decode_config(256, 8, 512)
+                c8_384 = v1_mod.default_sparse_decode_config(384, 8, 512)
+                c8_512 = v1_mod.default_sparse_decode_config(512, 8, 512)
+                c16_64 = v1_mod.default_sparse_decode_config(64, 16, 512)
+                c16_128 = v1_mod.default_sparse_decode_config(128, 16, 512)
+                c16_256 = v1_mod.default_sparse_decode_config(256, 16, 512)
+                c16_384 = v1_mod.default_sparse_decode_config(384, 16, 512)
+                c16_512 = v1_mod.default_sparse_decode_config(512, 16, 512)
+                c_k16 = v1_mod.default_sparse_decode_config(256, 8, 16)
+            self.assertEqual((c8_64.unroll_m16_gmm1, c8_64.unroll_m16_gmm2), (False, False))
+            self.assertEqual((c8_128.tile_m, c8_128.m_buckets), (64, (16, 64)))
+            self.assertEqual((c8_128.unroll_m16_gmm1, c8_128.unroll_m16_gmm2), (False, True))
+            self.assertEqual((c8_256.tile_m, c8_256.m_buckets), (128, (16, 64, 128)))
+            self.assertEqual((c8_256.unroll_m16_gmm1, c8_256.unroll_m16_gmm2), (True, False))
+            self.assertEqual((c8_384.tile_m, c8_384.m_buckets), (64, (16, 64)))
+            self.assertEqual((c8_384.unroll_m16_gmm1, c8_384.unroll_m16_gmm2), (False, True))
+            self.assertEqual((c8_512.unroll_m16_gmm1, c8_512.unroll_m16_gmm2), (False, False))
+            self.assertEqual((c16_64.unroll_m16_gmm1, c16_64.unroll_m16_gmm2), (False, False))
+            self.assertEqual((c16_128.tile_m, c16_128.m_buckets), (64, (16, 64)))
+            self.assertEqual((c16_128.unroll_m16_gmm1, c16_128.unroll_m16_gmm2), (False, False))
+            self.assertEqual((c16_256.tile_m, c16_256.m_buckets), (64, (16, 64)))
+            self.assertEqual((c16_256.unroll_m16_gmm1, c16_256.unroll_m16_gmm2), (False, True))
+            self.assertEqual((c16_384.tile_m, c16_384.m_buckets), (64, (16, 64)))
+            self.assertEqual((c16_384.unroll_m16_gmm1, c16_384.unroll_m16_gmm2), (False, True))
+            self.assertEqual((c16_512.unroll_m16_gmm1, c16_512.unroll_m16_gmm2), (False, False))
+            self.assertEqual((c_k16.unroll_m16_gmm1, c_k16.unroll_m16_gmm2), (False, False))
+
+        # Guard: W4A8 (LHS_FP8=1) and fast_b64=0 preserve unroll_m16_gmm1/2=False and W4A8 buckets.
+        w4a8_env = {
+            **clean_env,
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MODE": "statx",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_BATCH": "128",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "1",
+        }
+        with mock.patch.dict(os.environ, w4a8_env, clear=True):
+            for ep_v in (8, 16):
+                for b_v in (128, 256, 384):
+                    cw = v1_mod.default_sparse_decode_config(b_v, ep_v, 512)
+                    self.assertFalse(cw.unroll_m16_gmm1)
+                    self.assertFalse(cw.unroll_m16_gmm2)
+        with mock.patch.dict(
+            os.environ,
+            {**clean_env, "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "0"},
+            clear=True,
+        ):
+            cfb = v1_mod.default_sparse_decode_config(256, 8, 512)
+            self.assertEqual((cfb.unroll_m16_gmm1, cfb.unroll_m16_gmm2), (False, False))
 
 
 if __name__ == "__main__":
