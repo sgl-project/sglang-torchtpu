@@ -10669,3 +10669,364 @@ def test_w73_a3_full_ccs_entry_lt8k_and_rope_own_ts1024() -> None:
         np.asarray(cand_e, np.float32),
         np.asarray(ref_e, np.float32),
     )
+
+
+def test_w74_a3_ck16384_exit_bf16_l61_qg256_and_tp8_entry() -> None:
+    """Verify w74: A3 c_k=16384 mc512_ack, EXIT_OWNER_GATHER exit_bf16, L61_QG256, and TP=8 ENTRY tm=256+c1024."""
+    import types
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl, topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import torch
+    from sglang.srt.model_executor.forward_batch_info import ForwardMode
+    from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+    from sglang_tpu.kernels.xor1_bridge_all_gather import pallas_ulysses_xor_a2a_gate_wo
+    from sglang_tpu.models.muse_spark import MuseSparkTextModel
+    from sglang_tpu.muse_prefill_kernels import integration
+    from sglang_tpu.muse_prefill_kernels.attn_kernels import entry_exit
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+    from sglang_tpu.pallas_jax_op import _jax_placeholders
+
+    f8_t = getattr(torch, "float8_e4m3fn")
+
+    # 1. CPU eager+race+NaN Interpret 0-ULP parity for pallas_ulysses_xor_a2a_gate_wo_large (c_k=1536, m_passes=3).
+    real_pallas = pl.pallas_call
+    race_interp = pltpu.InterpretParams(
+        dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan"
+    )
+    rng = np.random.default_rng(7401)
+    cpu_devs = jax.devices("cpu")
+    n_dim_cpu = 1024
+    wo_in = (rng.standard_normal((8192, n_dim_cpu)) * 0.02).astype(np.float32)
+    wo_sc = rng.uniform(0.01, 0.05, size=(1, n_dim_cpu)).astype(np.float32)
+    for tp_sz in (8, 16):
+        c_k_test = 1536
+        q_loc = 8192 // tp_sz
+        mesh_c = Mesh(np.array(cpu_devs[:tp_sz]), ("model",))
+        sh_m = NamedSharding(mesh_c, P("model"))
+        sh_r = NamedSharding(mesh_c, P())
+        q3_j = jax.device_put(
+            jnp.asarray((rng.standard_normal((tp_sz * tp_sz, c_k_test, q_loc)) * 0.5).astype(np.float32), jnp.float8_e4m3fn),
+            sh_m,
+        )
+        g2_j = jax.device_put(
+            jnp.asarray((rng.standard_normal((tp_sz * c_k_test, 8192)) * 0.25).astype(np.float32), jnp.bfloat16),
+            sh_m,
+        )
+        wo_j = jax.device_put(jnp.asarray(wo_in, jnp.float8_e4m3fn), sh_r)
+        wsc_j = jax.device_put(jnp.asarray(wo_sc, jnp.float32), sh_r)
+        ref_a3, cand_a3 = jax.block_until_ready(
+            jax.shard_map(
+                lambda q_in, g_in, w_in, s_in: (
+                    pallas_ulysses_xor_a2a_gate_wo(
+                        q_in, g_in, w_in, s_in, tp_axis="model", interpret=race_interp
+                    ),
+                    entry_exit.pallas_ulysses_xor_a2a_gate_wo_large(
+                        q_in, g_in, w_in, s_in, tp_axis="model", interpret=race_interp
+                    ),
+                ),
+                mesh=mesh_c,
+                in_specs=(P("model"), P("model"), P(), P()),
+                out_specs=(P("model"), P("model")),
+                check_vma=False,
+            )(q3_j, g2_j, wo_j, wsc_j)
+        )
+        np.testing.assert_array_equal(
+            np.asarray(jax.lax.bitcast_convert_type(cand_a3, jnp.uint16)),
+            np.asarray(jax.lax.bitcast_convert_type(ref_a3, jnp.uint16)),
+        )
+
+    # 2. TPU7x AOT MLIR checks for A3 c_k=16384, L61_QG256 (RoPE & NoPE), and TP=8 ENTRY >=16K.
+    for tp_sz, topo_name, sq_h, q_cols in (
+        (16, "tpu7x=2x2x2", 1, 512),
+        (8, "tpu7x=2x2x1", 2, 1024),
+    ):
+        topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+        mesh_t = Mesh(np.array(topo.devices).reshape(tp_sz), ("model",))
+        h_col = 8192 // tp_sz
+        integration._build_entry_op.cache_clear()
+        integration._ops.cache_clear()
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "SGLANG_TPU_MUSE_KERNEL_A1": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_ENTRY_ASYNC_A2A": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_ULYSSES_ASYNC_A2A": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_ULYSSES_REV_BF16": "0",
+                    "SGLANG_TPU_MUSE_KERNEL_CAUSAL_CHUNK_STREAM": "1",
+                },
+                clear=False,
+            ),
+            mock.patch("sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh", return_value=mesh_t),
+            mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
+            tpu_info_for_cpu_export(),
+        ):
+            ops_t = integration._ops(
+                8 * sq_h,
+                sq_h,
+                "v10_sp",
+                "v16",
+                True,
+                1e-5,
+                a1_rpa_layout=True,
+                causal_chunk_stream=True,
+                l61_prune=True,
+            )
+            # 2a. A3 c_k=16384
+            fn_a3 = ops_t.a3_ulysses_full._init_fn
+            ja3 = _jax_placeholders(
+                (
+                    torch.empty((tp_sz * 16384, q_cols), dtype=f8_t),
+                    torch.empty((16384, 8192), dtype=torch.bfloat16),
+                    torch.empty((8192, 8192), dtype=f8_t),
+                    torch.empty((1, 8192), dtype=torch.float32),
+                ),
+                mesh=fn_a3.mesh,
+                partition_specs=fn_a3.input_partition_specs,
+            )
+            with jax._src.config.export_ignore_forward_compatibility(True):
+                m_a3 = fn_a3.exported(*ja3).mlir_module()
+            assert "pallas_ulysses_xor_a2a_gate_wo_mc512_ck16384_bn8192" in m_a3
+            assert "stablehlo.all_to_all" not in m_a3
+
+            # 2b. L61_QG256 (RoPE & NoPE)
+            for fn_qg_op in (ops_t.a1_ulysses_l61_qg_256, ops_t.a1_ulysses_l61_qg_256_nope):
+                fn_qg = fn_qg_op._init_fn
+                jqg = _jax_placeholders(
+                    (
+                        torch.empty((256, 8192), dtype=torch.bfloat16),
+                        torch.empty((tp_sz, 8192, q_cols + 2 * sq_h * 64), dtype=f8_t),
+                        torch.empty((tp_sz, 1, q_cols + 2 * sq_h * 64), dtype=torch.float32),
+                        torch.empty((8192, 8192), dtype=f8_t),
+                        torch.empty((1, 8192), dtype=torch.float32),
+                        torch.empty((256, 128), dtype=torch.float32),
+                        torch.empty((256, 128), dtype=torch.float32),
+                    ),
+                    mesh=fn_qg.mesh,
+                    partition_specs=fn_qg.input_partition_specs,
+                )
+                with jax._src.config.export_ignore_forward_compatibility(True):
+                    exp_qg = fn_qg.exported(*jqg)
+                assert tuple(exp_qg.out_avals[0].shape) == (tp_sz, 256, 4 * sq_h, 2, 128)
+                assert tuple(exp_qg.out_avals[1].shape) == (tp_sz * 256, q_cols)
+                assert f"pallas_a1_l61_qg_n256_q{q_cols}_" in exp_qg.mlir_module()
+
+            # 2c. TP=8 ENTRY col_chunk_size=1024 + tm=256 (bf16 & f32)
+            for s_bf16 in (True, False):
+                fn_e = integration._build_entry_op(201000, True, async_a2a=True, stream_bf16=s_bf16)._init_fn
+                for t_tot, exp_c1024, exp_tm in (
+                    (16384, tp_sz == 8, 64 if tp_sz == 16 else 128),
+                    (65536, tp_sz == 8, 128),
+                    (131072, tp_sz == 8, 256 if tp_sz == 8 else 128),
+                ):
+                    je = _jax_placeholders(
+                        (
+                            torch.empty((t_tot,), dtype=torch.int32),
+                            torch.empty((202048, h_col), dtype=torch.bfloat16),
+                        ),
+                        mesh=fn_e.mesh,
+                        partition_specs=fn_e.input_partition_specs,
+                    )
+                    with jax._src.config.export_ignore_forward_compatibility(True):
+                        m_e = fn_e.exported(*je).mlir_module()
+                    assert ("_c1024" in m_e) is exp_c1024, (tp_sz, s_bf16, t_tot)
+                    assert ("_c512" in m_e) is (not exp_c1024), (tp_sz, s_bf16, t_tot)
+                    assert f"_a2a_tm{exp_tm}" in m_e, (tp_sz, s_bf16, t_tot)
+
+        integration._build_entry_op.cache_clear()
+        integration._ops.cache_clear()
+
+    # 3. EXIT_OWNER_GATHER exit_bf16 gating & MuseSparkTextModel wiring (preserves direct f32 + TS8192 B<=64).
+    for t_sh_exit, bs_exit, exit_bf16_flag, all_layers, exp_dt in (
+        (4096, 64, False, True, torch.float32),
+        (4096, 64, True, True, torch.bfloat16),
+        (4096, 64, True, False, torch.float32),
+        (8192, 64, True, True, torch.float32),
+        (8192, 128, True, True, torch.bfloat16),
+    ):
+        seen_dt = []
+        k_ex = integration.MusePrefillKernels.__new__(integration.MusePrefillKernels)
+        k_ex.tp_size = 8
+        k_ex.tp_rank = 0
+        k_ex.start = 0
+        k_ex.end = 1
+        k_ex._all_layers_on_kernels = all_layers
+        k_ex.a1_variant = "v10_sp"
+        k_ex.a1_ag_under_d = False
+        k_ex.a1_rpa_layout = True
+        k_ex.l61_prune = False
+        k_ex.causal_chunk_stream = False
+        k_ex.stream_bf16 = False
+        k_ex.no_next_norm = torch.empty((4,), dtype=torch.float32)
+        k_ex.rope_own_op = None
+        k_ex.rope_op = None
+        k_ex._a1_skip = False
+        k_ex._a3_skip = False
+        k_ex._has_nope = False
+        k_ex.debug_compare = False
+        k_ex.eplb_calib_active = False
+        k_ex._cur_real_tokens_t = None
+        k_ex.weights = []
+        k_ex.ops = types.SimpleNamespace(
+            sum_stream=lambda x: (seen_dt.append(x.dtype), x)[1],
+            gather_fp8_stream=None,
+            a1_ulysses_full_nope=object(),
+        )
+        k_ex._rope_tables = lambda *_: (torch.zeros((1, 128)), torch.zeros((1, 128)))
+        k_ex._prepare_valid_tokens = lambda *_: None
+        k_ex._prepare_eplb_calib_tokens = lambda *_: None
+        k_ex._init_nan_trap = lambda **kw: None
+        dec_ex = types.SimpleNamespace(
+            rotary_emb=None,
+            _capture_slots_by_layer={},
+            layers=[types.SimpleNamespace(input_layernorm=lambda x: x)],
+        )
+        out_ex = k_ex.forward(
+            decoder=dec_ex,
+            positions=torch.arange(t_sh_exit * 8, dtype=torch.int32),
+            stream=torch.ones((t_sh_exit * 8, 4), dtype=torch.float32),
+            forward_batch=types.SimpleNamespace(extend_seq_lens=None),
+            exit_last_index=torch.arange(bs_exit, dtype=torch.int32),
+            exit_bf16=exit_bf16_flag,
+        )
+        assert seen_dt == [exp_dt] and out_ex.dtype == exp_dt
+
+    for k_end, exp_eb in ((62, True), (61, False)):
+        seen_eb = []
+        m_ex = object.__new__(MuseSparkTextModel)
+        torch.nn.Module.__init__(m_ex)
+        m_ex.start_layer, m_ex.end_layer = 0, 62
+        m_ex.pp_group = types.SimpleNamespace(is_first_rank=True, is_last_rank=True)
+        m_ex.layers_to_capture = []
+        m_ex._capture_slots_by_layer = {}
+        m_ex._decode_norm_layout = 0
+        m_ex._decode_col_bridges = 0
+        m_ex.rotary_emb = None
+        class _NoOpLayer(torch.nn.Module):
+            def forward(self, _p, s, _fb, **_kw):
+                return s
+
+        m_ex.layers = torch.nn.ModuleList([_NoOpLayer() for _ in range(62)])
+        m_ex.norm = lambda x: x
+
+        class _KWrap:
+            start = 0
+            end = k_end
+            sp_entry = False
+            exit_owner_gather = True
+            handles = staticmethod(lambda *a, **kw: True)
+
+            def __call__(self, *a, **kw):
+                seen_eb.append(kw["exit_bf16"])
+                return torch.ones((4, 8), dtype=torch.float32)
+
+        m_ex.prefill_kernels = _KWrap()
+        fb_ex = types.SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            return_logprob=False,
+            capture_hidden_mode=CaptureHiddenMode.NULL,
+            extend_seq_lens=torch.ones((4,), dtype=torch.int32),
+        )
+        with (
+            mock.patch("sglang_tpu.models.muse_spark.get_parallel", return_value=types.SimpleNamespace(attn_cp_size=1)),
+            mock.patch("sglang_tpu.models.muse_spark._env_get", return_value=False),
+        ):
+            m_ex.forward(
+                input_ids=None,
+                positions=torch.arange(64, dtype=torch.int32),
+                forward_batch=fb_ex,
+                input_embeds=torch.ones((64, 8), dtype=torch.bfloat16),
+            )
+        assert seen_eb == [exp_eb]
+
+    # 4. _l61_pruned_ulysses_v10_attn_inputs pad_bs=256 routes through a1_ulysses_l61_qg_256 (RoPE & NoPE)
+    #    and falls back cleanly to a1_ulysses_full when a1_ulysses_l61_qg_256 is absent.
+    for is_nope, has_qg256 in ((False, True), (True, True), (False, False)):
+        calls_256 = {"kv": 0, "qg256": 0, "full": 0}
+        pk_256 = types.SimpleNamespace(
+            tp_size=8,
+            tp_rank=1,
+            ops=types.SimpleNamespace(
+                a1_ulysses_l61_kv_only=lambda *a: (
+                    calls_256.__setitem__("kv", calls_256["kv"] + 1),
+                    torch.zeros((8 * 128, 1, 4, 128), dtype=torch.uint8),
+                )[1],
+                a1_ulysses_l61_kv_only_nope=lambda *a: (
+                    calls_256.__setitem__("kv", calls_256["kv"] + 1),
+                    torch.zeros((8 * 128, 1, 4, 128), dtype=torch.uint8),
+                )[1],
+                a1_ulysses_l61_qg_128=lambda *a: (_ for _ in ()).throw(AssertionError("unexpected qg_128")),
+                a1_ulysses_l61_qg_256=(
+                    (lambda x, *a: (
+                        calls_256.__setitem__("qg256", calls_256["qg256"] + 1),
+                        (torch.zeros((1, x.shape[0], 8, 2, 128), dtype=torch.bfloat16), torch.ones((x.shape[0], 1024), dtype=torch.bfloat16)),
+                    )[1])
+                    if has_qg256
+                    else None
+                ),
+                a1_ulysses_l61_qg_256_nope=(
+                    (lambda x, *a: (
+                        calls_256.__setitem__("qg256", calls_256["qg256"] + 1),
+                        (torch.zeros((1, x.shape[0], 8, 2, 128), dtype=torch.bfloat16), torch.ones((x.shape[0], 1024), dtype=torch.bfloat16)),
+                    )[1])
+                    if has_qg256
+                    else None
+                ),
+                a1_ulysses_full=lambda *a: (
+                    calls_256.__setitem__("full", calls_256["full"] + 1),
+                    (
+                        torch.zeros((1, 8 * 128, 8, 2, 128), dtype=torch.bfloat16),
+                        torch.zeros((8 * 128, 1, 4, 128), dtype=torch.uint8),
+                        torch.ones((128, 8192), dtype=torch.bfloat16),
+                    ),
+                )[1],
+                a1_ulysses_full_nope=lambda *a: (_ for _ in ()).throw(AssertionError("unexpected full_nope")),
+                sum_stream=lambda x: x,
+            ),
+            _can_use_a1_ulysses_full_chunks=lambda ec, tc: True,
+        )
+        pk_256._prepare_ulysses_chunks = integration.MusePrefillKernels._prepare_ulysses_chunks.__get__(pk_256)
+        pk_256._l61_pruned_ulysses_v10_attn_inputs = (
+            integration.MusePrefillKernels._l61_pruned_ulysses_v10_attn_inputs.__get__(pk_256)
+        )
+        bs_200 = 200
+        eff_200 = torch.arange(bs_200, dtype=torch.long)
+        idx_256 = torch.nn.functional.pad(eff_200, (0, 256 - bs_200))
+        act_200 = torch.arange(bs_200) < 180
+        w_256 = types.SimpleNamespace(
+            wqkvg=torch.empty((8, 128, 1280), dtype=f8_t),
+            wqkvg_scale_3d=torch.ones((8, 1, 1280)),
+            w_gate=torch.empty((128, 8192), dtype=f8_t),
+            w_gate_scale_2d=torch.ones((1, 8192)),
+        )
+        qp, gp, kvp = pk_256._l61_pruned_ulysses_v10_attn_inputs(
+            weights=w_256,
+            attn_in=torch.ones((128, 128), dtype=torch.bfloat16),
+            rope=(torch.ones((256, 128)), torch.zeros((256, 128))),
+            chunks=None,
+            rope_chunks=None,
+            chunk_metas=None,
+            forward_batch=None,
+            attn=types.SimpleNamespace(attn="m", rotary_emb=None if is_nope else object()),
+            be=types.SimpleNamespace(write_kv_only=lambda *a, **kw: None),
+            idx_128=idx_256,
+            eff_idx=eff_200,
+            active=act_200,
+            bs=bs_200,
+            q_size=1024,
+            t_shard=128,
+            inv_cm_perm=None,
+            pad_bs=256,
+        )
+        assert qp.shape == (1, 256, 8, 2, 128) and gp.shape == (256, 1024) and kvp.shape == (256, 1, 4, 128)
+        if has_qg256:
+            assert calls_256 == {"kv": 1, "qg256": 1, "full": 0}
+            assert float(gp[180:].abs().max()) == 0.0
+        else:
+            assert calls_256 == {"kv": 0, "qg256": 0, "full": 1}
