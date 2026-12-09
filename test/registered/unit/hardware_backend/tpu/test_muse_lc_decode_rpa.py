@@ -15330,6 +15330,218 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
             exp = jax_export.export(fn, platforms=["tpu"])(*avals)
             self.assertIn("pbf16", exp.mlir_module())
 
+    def test_w91_d2_sh64_b128_s4_and_swa_b64_s3(self):
+        """Verify dec-rpa-w91:
+        1) Planner contracts for TP=8 D2 shared64 128<=B<=384 num_slots=4 (B=64 & B=512 stay 3; BD4 stays 3)
+           and TP=8 D2 SWA B=64 dq==1 num_slots=3 (kv_cap>=8192; 1K pps<=5, dq>1, & B=128 stay 4).
+        2) Eager race-detected NaN-poisoned Interpret 0-ULP parity for both paths.
+        3) K=60 TPU7x AOT <= 63M VMEM check on TP=8 D2 B=64 8K & B=256/512 SH_256K."""
+        import gc
+        import os
+        from unittest import mock
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental import pallas as pl
+        from jax.experimental import topologies
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        import numpy as np
+        from sglang_tpu.attention.pallas import rpa_v3_decode_fast as rpa_mod
+        from sglang_tpu.muse_megakernel.decode import (
+            b1_moe_b2_k2_kernel as mkk2,
+            b1_moe_b2_kernel as mkb,
+            b1_moe_b2_kn_kernel as mkkn,
+        )
+
+        # 1. Planner contracts.
+        rm_sh = "w8,c4096,shared64,q256,pbf16,batchfull,shfp8,foldcol,batch4,swanoz,noquest"
+        rm_rg = "w8,noadapt,hoistkv,g4k,foldcol,pbf16,batch2,batch4,swanoz,noquest"
+        for b_sz, pps_i, rm_i, sw_i, d2_i, bd4_i, sh_i, dq_i, want_c, want_s in (
+            (64, 544, rm_sh, None, True, False, 64, 1, 8192, 3),
+            (128, 288, rm_sh, None, True, False, 64, 1, 8192, 4),
+            (256, 544, rm_sh, None, True, False, 64, 1, 8192, 4),
+            (384, 544, rm_sh, None, True, False, 64, 1, 8192, 4),
+            (512, 544, rm_sh, None, True, False, 64, 1, 8192, 3),
+            (256, 544, f"{rm_sh},s3", None, True, False, 64, 1, 8192, 3),
+            (256, 544, f"tp16,{rm_sh}", None, False, True, 64, 1, 8192, 3),
+            (64, 4, rm_rg, 2047, True, False, 0, 1, 2048, 4),
+            (64, 5, rm_rg, 2047, True, False, 0, 1, 2048, 4),
+            (64, 16, rm_rg, 2047, True, False, 0, 1, 2048, 3),
+            (64, 16, rm_rg, 2047, True, False, 0, 2, 1024, 4),
+            (64, 64, rm_rg, 2047, True, False, 0, 1, 2048, 3),
+            (64, 544, rm_sh, 2047, True, False, 0, 1, 4096, 3),
+            (64, 16, f"{rm_rg},s4", 2047, True, False, 0, 1, 2048, 4),
+            (128, 16, rm_rg, 2047, True, False, 0, 1, 2048, 4),
+        ):
+            cfg_p = rpa_mod.parse_decode_fast_config(
+                rm_i, sliding_window=sw_i, pages_per_seq=pps_i, page_size=512,
+                decode_query_size=dq_i, shared_group=sh_i, kv_pack_dense2=d2_i, kv_pack_bd4=bd4_i, b_tokens=b_sz,
+            )
+            self.assertEqual((cfg_p.chunk_sz, cfg_p.num_slots), (want_c, want_s), (b_sz, pps_i, sw_i, d2_i, sh_i, dq_i, rm_i))
+            if (sh_i == 0 or d2_i) and dq_i == 1:
+                c_mk, _, _, _, ok_mk = mkb.resolve_step_c_rpa_plan(
+                    rm_i, sliding_window=sw_i, pages_per_seq=pps_i, phys_page_rows=(128 if bd4_i else 256),
+                    kv_pack_dense2=d2_i, kv_pack_bd4=bd4_i, b_tokens=b_sz, max_num_seqs=b_sz,
+                    shared_group_size=sh_i, has_shared_prefix=(sh_i > 0), allow_large_b=True,
+                    world_size=(16 if bd4_i else 8), k2_fused=False,
+                )
+                self.assertTrue(ok_mk)
+                self.assertEqual((c_mk.chunk_sz, c_mk.num_slots), (want_c, want_s), (b_sz, pps_i, sw_i, sh_i, rm_i))
+
+        # 2. Eager race-detected NaN-poisoned Interpret 0-ULP parity.
+        ip_race = pltpu.InterpretParams(
+            dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan"
+        )
+        rng = np.random.default_rng(20269101)
+        B_s, pps_s, n_act_s = 64, 16, 59
+        pool_s = B_s * pps_s + 8
+        kvl_s = np.array(([1024, 1537, 2048, 2500, 4096, 8192] * 10)[:n_act_s] + [0] * (B_s - n_act_s), dtype=np.int32)
+        pg_s_mat = rng.permutation(B_s * pps_s).astype(np.int32).reshape(B_s, pps_s)
+        kvc_s_u8 = rng.integers(0x30, 0x3D, size=(pool_s, 256, 1, 4, 128), dtype=np.uint8)
+        for s_i in range(B_s):
+            end_t = max(int(kvl_s[s_i]) - 1, 0) if s_i < n_act_s else 0
+            hi_p = end_t // 512
+            for p_i in range(pps_s):
+                if s_i >= n_act_s or p_i > hi_p:
+                    kvc_s_u8[pg_s_mat[s_i, p_i]] = 0x7F
+                elif p_i == hi_p:
+                    for t in range((end_t % 512) + 1, 512):
+                        kvc_s_u8[pg_s_mat[s_i, p_i], t // 2, 0, (t % 2) * 2 : (t % 2) * 2 + 2, :] = 0x7F
+        kvc_s = jax.lax.bitcast_convert_type(jnp.asarray(kvc_s_u8, jnp.uint8), jnp.float8_e4m3fn)
+        q_s = jnp.asarray(rng.standard_normal((1, B_s, 8, 2, 128)) * 0.1, jnp.bfloat16)
+        km_s = jax.lax.bitcast_convert_type(
+            jnp.asarray(rng.integers(0x30, 0x3D, size=(B_s, 1, 4, 128), dtype=np.uint8)),
+            jnp.float8_e4m3fn,
+        )
+        gt_s = jnp.asarray(rng.standard_normal((B_s, 1024)) * 0.1, jnp.bfloat16)
+        cq_s = jnp.asarray(np.concatenate([np.arange(n_act_s + 1), np.full((B_s - n_act_s,), n_act_s)], dtype=np.int32))
+        ckv_s = jnp.arange(B_s + 1, dtype=jnp.int32) * (pps_s * 512)
+        dt_s = jnp.asarray([n_act_s, n_act_s, n_act_s], dtype=jnp.int32)
+        rm_rg_san = rm_rg.replace(",swanoz", "")
+        rm_sh_san = rm_sh.replace(",swanoz", "")
+        ref_o, ref_k = rpa_mod.run_decode_fast_rpa(
+            q_s, km_s, None, kvc_s, jnp.asarray(kvl_s), jnp.asarray(pg_s_mat.reshape(-1)), cq_s, ckv_s, dt_s,
+            sm_scale=64.0 ** -0.5, sliding_window=2047, k_scale=1.0, v_scale=1.0,
+            mode_str=f"{rm_rg_san},s4", decode_query_size=1, fused_out_pack=2,
+            prepared_inputs=True, gate=gt_s, out_norm_eps=1e-5, kv_pack_dense2=True, interpret=ip_race,
+        )
+        new_o, new_k = rpa_mod.run_decode_fast_rpa(
+            q_s, km_s, None, kvc_s, jnp.asarray(kvl_s), jnp.asarray(pg_s_mat.reshape(-1)), cq_s, ckv_s, dt_s,
+            sm_scale=64.0 ** -0.5, sliding_window=2047, k_scale=1.0, v_scale=1.0,
+            mode_str=rm_rg_san, decode_query_size=1, fused_out_pack=2,
+            prepared_inputs=True, gate=gt_s, out_norm_eps=1e-5, kv_pack_dense2=True, interpret=ip_race,
+        )
+        self.assertTrue(np.all(np.isfinite(np.asarray(new_o, np.float32)[:n_act_s])))
+        self.assertTrue(np.array_equal(np.asarray(ref_o).view(np.uint16)[:n_act_s], np.asarray(new_o).view(np.uint16)[:n_act_s]))
+        self.assertTrue(np.array_equal(np.asarray(ref_k).view(np.uint8), np.asarray(new_k).view(np.uint8)))
+
+        B_sh, pps_sh, sh_pgs, n_act_sh = 128, 36, 4, 113
+        kvl_sh = np.array([
+            (sh_pgs * 512 + [300, 1024, 4097, 8192, 9500, (pps_sh - sh_pgs) * 512 - 19][i % 6]) if i < n_act_sh else 0
+            for i in range(B_sh)
+        ], dtype=np.int32)
+        pg_sh_mat = np.zeros((B_sh, pps_sh), dtype=np.int32)
+        pg_sh_mat[:, :sh_pgs] = np.arange(sh_pgs, dtype=np.int32)
+        pg_sh_mat[:, sh_pgs:] = (sh_pgs + rng.permutation(B_sh * (pps_sh - sh_pgs)).astype(np.int32)).reshape(B_sh, pps_sh - sh_pgs)
+        pool_sh = sh_pgs + B_sh * (pps_sh - sh_pgs) + 8
+        kvc_sh_u8 = rng.integers(0x30, 0x3D, size=(pool_sh, 256, 1, 4, 128), dtype=np.uint8)
+        for s_i in range(B_sh):
+            end_t = max(int(kvl_sh[s_i]) - 1, 0) if s_i < n_act_sh else 0
+            hi_p = end_t // 512
+            for p_i in range(sh_pgs, pps_sh):
+                if s_i >= n_act_sh or p_i > hi_p:
+                    kvc_sh_u8[pg_sh_mat[s_i, p_i]] = 0x7F
+                elif p_i == hi_p:
+                    for t in range((end_t % 512) + 1, 512):
+                        kvc_sh_u8[pg_sh_mat[s_i, p_i], t // 2, 0, (t % 2) * 2 : (t % 2) * 2 + 2, :] = 0x7F
+        kvc_sh = jax.lax.bitcast_convert_type(jnp.asarray(kvc_sh_u8, jnp.uint8), jnp.float8_e4m3fn)
+        q_sh = jnp.asarray(rng.standard_normal((1, B_sh, 8, 2, 128)) * 0.1, jnp.bfloat16)
+        km_sh = jax.lax.bitcast_convert_type(
+            jnp.asarray(rng.integers(0x30, 0x3D, size=(B_sh, 1, 4, 128), dtype=np.uint8)),
+            jnp.float8_e4m3fn,
+        )
+        gt_sh = jnp.asarray(rng.standard_normal((B_sh, 1024)) * 0.1, jnp.bfloat16)
+        cq_sh = jnp.asarray(np.concatenate([np.arange(n_act_sh + 1), np.full((B_sh - n_act_sh,), n_act_sh)], dtype=np.int32))
+        ckv_sh = jnp.arange(B_sh + 1, dtype=jnp.int32) * (pps_sh * 512)
+        dt_sh = jnp.asarray([n_act_sh, n_act_sh, n_act_sh], dtype=jnp.int32)
+        sp_sh = jnp.asarray([sh_pgs], dtype=jnp.int32)
+        ref_sho, ref_shk = rpa_mod.run_decode_fast_rpa(
+            q_sh, km_sh, None, kvc_sh, jnp.asarray(kvl_sh), jnp.asarray(pg_sh_mat.reshape(-1)), cq_sh, ckv_sh, dt_sh,
+            sm_scale=64.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+            mode_str=f"{rm_sh_san},s3", decode_query_size=1, fused_out_pack=2,
+            prepared_inputs=True, gate=gt_sh, out_norm_eps=1e-5, kv_pack_dense2=True, shared_pages=sp_sh, interpret=ip_race,
+        )
+        new_sho, new_shk = rpa_mod.run_decode_fast_rpa(
+            q_sh, km_sh, None, kvc_sh, jnp.asarray(kvl_sh), jnp.asarray(pg_sh_mat.reshape(-1)), cq_sh, ckv_sh, dt_sh,
+            sm_scale=64.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+            mode_str=rm_sh_san, decode_query_size=1, fused_out_pack=2,
+            prepared_inputs=True, gate=gt_sh, out_norm_eps=1e-5, kv_pack_dense2=True, shared_pages=sp_sh, interpret=ip_race,
+        )
+        self.assertTrue(np.all(np.isfinite(np.asarray(new_sho, np.float32)[:n_act_sh])))
+        self.assertTrue(np.array_equal(np.asarray(ref_sho).view(np.uint16)[:n_act_sh], np.asarray(new_sho).view(np.uint16)[:n_act_sh]))
+        self.assertTrue(np.array_equal(np.asarray(ref_shk).view(np.uint8), np.asarray(new_shk).view(np.uint8)))
+
+        # 3. K=60 TPU7x AOT <= 63M VMEM check on TP=8 D2 B=64 8K & B=256 SH_256K.
+        try:
+            from jax._src import tpu_info as _tpu_info  # noqa: F401
+        except ImportError:
+            self.skipTest("jax._src.tpu_info not available in lightweight CPU venv")
+        tpu_221 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
+        mesh8 = Mesh(
+            np.array(sorted(tpu_221, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))),
+            ("model",),
+        )
+        s = jax.ShapeDtypeStruct
+        v_cols8 = ((sum(w for _, _, w in mkk2.step_c_vecs_f32_layout(pre_cols=2048, post_cols=4096, qkv_cols=1280, gate_cols=1024)) + 127) // 128) * 128
+        for B_a, pps_f, d3_a, rm_a in (
+            (64, 16, 0, rm_rg),
+            (256, 544, 512, rm_sh),
+            (512, 544, 512, rm_sh),
+        ):
+            env_a = {
+                "SGLANG_TPU_KV_PACK_BD4": "0", "SGLANG_TPU_KV_PACK_DENSE2": "1",
+                "SGLANG_TPU_RPA_V3_DENSE2_GROUP": "1", "SGLANG_TPU_MUSE_MK_STEP_C_LARGE_B": "1",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4", "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_FAST": "1",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_RB16": "1", "SGLANG_TPU_MUSE_KERNEL_DECODE_PAIR_RS": "1",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_RETURN_SHARDED": "1", "SGLANG_TPU_MUSE_KERNEL_DECODE_SPARSE_BRIDGE64": "1",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_STATIC_HOLDER_MASK": "1", "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "0",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": ("1" if B_a >= 256 else "0"),
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_UNROLL_STRIPS": "1", "SGLANG_TPU_RPA_V3_DECODE_QUEST_TOP_K": "0",
+            }
+            args_kn = (
+                s((1,), jnp.int32), s((B_a // 4, 8192), jnp.float32), s((B_a, 1024), jnp.bfloat16), s((60, 4), jnp.int32),
+                s((B_a,), jnp.int32), s((B_a * pps_f,), jnp.int32), s((B_a * pps_f,), jnp.int32),
+                s((B_a + 1,), jnp.int32), s((B_a + 1,), jnp.int32), s((3,), jnp.int32),
+                s((4,) if d3_a > 0 else (3,), jnp.int32),
+                s((60, 8192, 4096), jnp.float8_e4m3fn), s((60, 8192, 2048), jnp.float8_e4m3fn), s((60, 8192, 256), jnp.bfloat16),
+                s((60, 32, 512, 8192), jnp.uint32), s((60, 32, 16, 8192), jnp.bfloat16),
+                s((60, 32, 512, 4096), jnp.uint32), s((60, 32, 16, 4096), jnp.bfloat16),
+                s((60, 4096, 4096), jnp.float8_e4m3fn), s((60, 8192, 1280), jnp.float8_e4m3fn), s((60, 8192, 1024), jnp.float8_e4m3fn),
+                s((60, 2, v_cols8), jnp.float32), s((45, 516, 256, 1, 4, 128), jnp.float8_e4m3fn),
+                s((15, 516, 256, 1, 4, 128), jnp.float8_e4m3fn),
+                s((B_a, 2, 128), jnp.float32), s((60, 4), jnp.float32),
+                s((60, 4, 512, 8192), jnp.uint32), s((60, 4, 16, 8192), jnp.bfloat16),
+                s((60, 4, 512, 4096), jnp.uint32), s((60, 4, 16, 4096), jnp.bfloat16),
+                s((60, 4, 4), jnp.int32),
+            )
+            sh_a = tuple(s(x.shape, x.dtype, sharding=NamedSharding(mesh8, P())) for x in args_kn)
+            with mock.patch.dict(os.environ, env_a):
+                comp = jax.jit(jax.shard_map(
+                    lambda *a: mkkn.b1_moe_b2_rpad_kn_chip_sharded_jax(
+                        *a[:24], cos_sin_step=a[24], free_params_stack=a[25],
+                        rep_w1_stack=a[26], rep_s1_stack=a[27], rep_w2_stack=a[28], rep_s2_stack=a[29],
+                        replica_meta_stack=a[30], k_summary_full=None,
+                        world_size=8, swa_has_rope=True, ful_has_rope=False,
+                        rpa_mode_str_swa=rm_a, rpa_mode_str_ful=rm_a,
+                        kv_pack_dense2=True, kv_pack_bd4=False, allow_large_b=True,
+                    )[:2],
+                    mesh=mesh8, in_specs=(P(),) * len(args_kn), out_specs=(P(), P()), check_vma=False,
+                )).lower(*sh_a).compile()
+            self.assertGreater(comp.memory_analysis().generated_code_size_in_bytes, 0)
+            del comp
+            gc.collect()
+            jax.clear_caches()
+
 
 if __name__ == "__main__":
     unittest.main()

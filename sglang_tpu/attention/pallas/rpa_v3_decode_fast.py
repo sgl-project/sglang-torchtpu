@@ -682,8 +682,15 @@ def parse_decode_fast_config(
                 or (
                     kv_pack_dense2
                     and b_tokens is not None
-                    and b_tokens > 256
-                    and swabatch_group_size >= 8
+                    and swabatch_group_size >= 4
+                    and (
+                        (b_tokens > 256 and swabatch_group_size >= 8)
+                        or (
+                            decode_query_size == 1
+                            and b_tokens == 64
+                            and kv_cap_tokens >= 8192
+                        )
+                    )
                 )
                 or (
                     not kv_pack_bd4
@@ -782,7 +789,21 @@ def parse_decode_fast_config(
                     else (4096 if ("shc4096" in toks_cfg or use_sh_4k_512b) else 2048)
                 )
             )
-            num_slots = 2 if use_sh_16k else ((4 if shared_group == 16 else 3) if use_sh_8k else 4)
+            use_d2_sh64_s4 = (
+                kv_pack_dense2
+                and shared_group == 64
+                and b_tokens is not None
+                and 128 <= b_tokens <= 384
+            )
+            num_slots = (
+                2
+                if use_sh_16k
+                else (
+                    (4 if (shared_group == 16 or use_d2_sh64_s4) else 3)
+                    if use_sh_8k
+                    else 4
+                )
+            )
             coalesce_dma = True
         elif (
             explicit_ring4k
