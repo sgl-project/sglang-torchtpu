@@ -77,6 +77,7 @@ FORWARD_ABSORB_CORE_ATTENTION_BACKENDS = [
     "intel_xpu",
     "pallas_tpu_mla",
     "pallas_tpu_mla_sparse",
+    "flywheel",
 ]
 if _is_sail:
     # SailFlashMLABackend takes the absorbed q/k split into nope and rope parts.
