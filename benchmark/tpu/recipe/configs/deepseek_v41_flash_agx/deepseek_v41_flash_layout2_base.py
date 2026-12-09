@@ -20,6 +20,8 @@ from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx.deepseek_v41_flash impo
     CONFIG as _BASE,
 )
 from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx.deepseek_v41_flash_dspark_universal import (
+    THINKING_RUNTIME_ENV,
+    THINKING_SERVER_ARGS,
     UNIVERSAL_SERVER_ARGS,
 )
 
@@ -106,6 +108,10 @@ CONFIG["runtime_env"].update(
 )
 for _key in ("SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ", "SGLANG_TPU_DSV41_MARKOV_LIVE_ROWS"):
     CONFIG["runtime_env"].pop(_key, None)
+
+# --- Thinking on, as the DP8 recipes (shared set) ----------------------------------
+CONFIG["server_args"].update(THINKING_SERVER_ARGS)
+CONFIG["runtime_env"].update(THINKING_RUNTIME_ENV)
 
 # --- Expert loop ------------------------------------------------------------------
 # Decode / verify buckets up to 64 rows run the expert loop (dsv41_local_expert_loop_t<rows>_g96_i1152_d3);

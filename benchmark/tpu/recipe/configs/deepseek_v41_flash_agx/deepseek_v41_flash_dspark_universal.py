@@ -159,6 +159,21 @@ RUST_TREE_CORE_RUNTIME_ENV: dict[str, str] = {
 }
 UNIVERSAL_RUNTIME_ENV.update(RUST_TREE_CORE_RUNTIME_ENV)
 
+# AgentX serves chat requests with thinking on: requests that set no thinking
+# mode or reasoning effort get thinking and high effort in the rendered prompt,
+# and responses are split into reasoning, content and tool calls. Applied by
+# both layouts (apply_universal here; the layout-2 base sets them directly).
+THINKING_RUNTIME_ENV: dict[str, str] = {
+    "SGLANG_DEFAULT_THINKING": "1",
+    "SGLANG_DSV41_REASONING_EFFORT": "high",
+}
+THINKING_SERVER_ARGS: dict = {
+    "reasoning_parser": "auto",
+    "tool_call_parser": "auto",
+}
+UNIVERSAL_RUNTIME_ENV.update(THINKING_RUNTIME_ENV)
+UNIVERSAL_SERVER_ARGS.update(THINKING_SERVER_ARGS)
+
 # Coupled to shortest-prefill-first (SGLANG_PREFILL_SPF=1): set by apply_universal
 # exactly when the recipe runs SPF (set SPF before calling it).
 # Per-c keys, not in this set:

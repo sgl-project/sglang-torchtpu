@@ -60,6 +60,17 @@ class TestUniversalRecipes(unittest.TestCase):
         expected = {RECIPE_MODULES.get(n, n) for n in RECIPES} | set(OUT_OF_SCOPE)
         self.assertEqual(found, expected)
 
+    def test_every_point_serves_thinking_on(self):
+        for name in ("c1", "c4", "c8", "c16", "c32", "c64", "c128", "c256"):
+            with self.subTest(recipe=name):
+                config = importlib.import_module(
+                    f"{PACKAGE}.deepseek_v41_flash_dspark_{name}"
+                ).CONFIG
+                for key, value in universal.THINKING_RUNTIME_ENV.items():
+                    self.assertEqual(config["runtime_env"].get(key), value, key)
+                for key, value in universal.THINKING_SERVER_ARGS.items():
+                    self.assertEqual(config["server_args"].get(key), value, key)
+
     def test_dp8_expert_formats(self):
         """K32Z at DP8 except c64, which runs K512 with its small push rung."""
         for name in ("c16", "c32", "c128", "c256"):
