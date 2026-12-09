@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import torch
+from parameterized import parameterized
 
 from sglang.srt.managers.scheduler_components import invariant_checker
 from sglang.srt.managers.scheduler_components.invariant_checker import (
@@ -173,41 +174,57 @@ class TestSWAWindowPage(CustomTestCase):
             )
         )
 
-    def test_freeing_a_full_page_returns_all_its_window_peers(self):
-        """free() and free_segment() return the whole full page a slot
-        touches, so the window side returns every window peer in it, once,
-        also when retirement already returned some of them."""
-        cases = (
-            ("free of one slot", 0, lambda alloc, row: alloc.free(row[:1])),
+    @parameterized.expand(
+        [
+            ("free_of_one_slot", 0, lambda alloc, row: alloc.free(row[:1])),
             (
-                "segment of one slot",
+                "segment_of_one_slot",
                 0,
                 lambda alloc, row: alloc.free_segment(row[:1], start_pos=0),
             ),
             (
-                "segment after retirement",
+                "segment_after_retirement",
                 8,
                 lambda alloc, row: alloc.free_segment(row, start_pos=0),
             ),
+        ]
+    )
+    def test_freeing_a_full_page_returns_all_its_window_peers(
+        self, _name, retired, free
+    ):
+        """free() and free_segment() return the whole full page a slot
+        touches, so the window side returns every window peer in it, once,
+        also when retirement already returned some of them."""
+        alloc = _allocator()
+        row = alloc.alloc_extend(
+            prefix_lens=_i64(0),
+            prefix_lens_cpu=_i64(0),
+            seq_lens=_i64(16),
+            seq_lens_cpu=_i64(16),
+            last_loc=_i64(-1),
+            extend_num_tokens=16,
         )
-        for name, retired, free in cases:
-            with self.subTest(name):
-                alloc = _allocator()
-                row = alloc.alloc_extend(
-                    prefix_lens=_i64(0),
-                    prefix_lens_cpu=_i64(0),
-                    seq_lens=_i64(16),
-                    seq_lens_cpu=_i64(16),
-                    last_loc=_i64(-1),
-                    extend_num_tokens=16,
-                )
-                alloc.free_swa_segment(row[:retired], start_pos=0)
-                free(alloc, row)
-                self.assertEqual(alloc.full_available_size(), FULL_TOKENS)
-                self.assertEqual(alloc.swa_available_size(), SWA_TOKENS)
-                self.assertTrue(bool((alloc.full_to_swa_index_mapping[row] == 0).all()))
+        alloc.free_swa_segment(row[:retired], start_pos=0)
+        free(alloc, row)
+        self.assertEqual(alloc.full_available_size(), FULL_TOKENS)
+        self.assertEqual(alloc.swa_available_size(), SWA_TOKENS)
+        self.assertTrue(bool((alloc.full_to_swa_index_mapping[row] == 0).all()))
 
-    def test_invariant_census_counts_window_rows_at_the_window_page(self):
+    @parameterized.expand(
+        [
+            ("finer_window_page", SWA_PAGE, PAGE, PAGE, 3 * SWA_PAGE),
+            (
+                "equal_pages_narrower_checker_page",
+                None,
+                SWA_PAGE,
+                3 * SWA_PAGE,
+                3 * SWA_PAGE,
+            ),
+        ]
+    )
+    def test_invariant_census_counts_window_rows_at_the_window_page(
+        self, _name, swa_page_size, checker_page, full_want, window_want
+    ):
         """The busy-pool check counts a request's window rows at the window
         page: a 10-token row holds 12 window slots, not a full page of 16.
         With equal pages it keeps its own page, which under TPU DCP is the
@@ -219,29 +236,17 @@ class TestSWAWindowPage(CustomTestCase):
             window_dead_lo=lambda page_size: 0,
         )
         req = SimpleNamespace(rid="r", kv=kv, beam_group=None)
-        cases = (
-            ("finer window page", SWA_PAGE, PAGE, PAGE, 3 * SWA_PAGE),
-            (
-                "equal pages, narrower checker page",
-                None,
-                SWA_PAGE,
-                3 * SWA_PAGE,
-                3 * SWA_PAGE,
-            ),
-        )
-        for name, swa_page_size, checker_page, full_want, window_want in cases:
-            with self.subTest(name):
-                checker = SchedulerInvariantChecker.__new__(SchedulerInvariantChecker)
-                checker.page_size = checker_page
-                checker.token_to_kv_pool_allocator = _allocator(swa_page_size)
-                with mock.patch.object(
-                    SchedulerInvariantChecker,
-                    "_requests_owning_rows",
-                    lambda self: [req],
-                ):
-                    full, window = checker._get_total_uncached_sizes(("swa",))
-                self.assertEqual(full, full_want)
-                self.assertEqual(window, {"swa": window_want})
+        checker = SchedulerInvariantChecker.__new__(SchedulerInvariantChecker)
+        checker.page_size = checker_page
+        checker.token_to_kv_pool_allocator = _allocator(swa_page_size)
+        with mock.patch.object(
+            SchedulerInvariantChecker,
+            "_requests_owning_rows",
+            lambda self: [req],
+        ):
+            full, window = checker._get_total_uncached_sizes(("swa",))
+        self.assertEqual(full, full_want)
+        self.assertEqual(window, {"swa": window_want})
 
     def test_dcp_window_check_is_exact_for_a_finer_window_page(self):
         """Rows of a window pool paged finer than the full one are not
@@ -298,15 +303,16 @@ class TestSWAWindowPage(CustomTestCase):
         self.assertEqual(alloc.full_available_size(), FULL_TOKENS)
         self.assertEqual(alloc.swa_available_size(), SWA_TOKENS)
 
-    def test_trimmed_tail_returns_the_window_pages_past_the_owned_end(self):
+    @parameterized.expand([("retired", 24, 0), ("dead_floor", 0, 32)])
+    def test_trimmed_tail_returns_the_window_pages_past_the_owned_end(
+        self, _name, retired, dead_lo
+    ):
         """A release whose owned end stops inside a full page (strip-thinking
         trims the output) gives back the full page with the owned rows, the
         window pages past the owned end separately, and nothing twice: with
         retirement behind the owned end, and with nothing retired but the dead
         floor past it."""
-        for retired, dead_lo in ((24, 0), (0, 32)):
-            with self.subTest(retired=retired, dead_lo=dead_lo):
-                self._check_trimmed_tail(retired, dead_lo)
+        self._check_trimmed_tail(retired, dead_lo)
 
     def _check_trimmed_tail(self, retired, dead_lo):
         alloc = _allocator()
@@ -386,63 +392,72 @@ class TestSWAWindowPage(CustomTestCase):
         configurator._swa_row_align_pages = 8
         self.assertEqual(configurator._swa_cap_rows(512), 4096)
 
-    def test_finer_window_page_refuses_what_it_does_not_handle(self):
-        def check(
-            radix_off=True,
-            algorithm=None,
-            streaming=False,
-            pd="null",
-            padded=False,
-            swa_page=512,
-            widening=4,
+    @staticmethod
+    def _check_finer_page(
+        radix_off=True,
+        algorithm=None,
+        streaming=False,
+        pd="null",
+        padded=False,
+        swa_page=512,
+        widening=4,
+        **memory,
+    ):
+        memory = {
+            "disable_radix_cache": radix_off,
+            "enable_hierarchical_cache": False,
+            "enable_lmcache": False,
+            "enable_flexkv": False,
+            "enable_unified_cache_external_linker": False,
+            "enable_session_radix_cache": False,
+            "radix_cache_backend": None,
             **memory,
+        }
+        with mock.patch.multiple(
+            kvc_module,
+            get_disagg=lambda: SimpleNamespace(disaggregation_mode=pd),
+            is_cp_sharded_padded=lambda: padded,
+            get_memory=lambda: SimpleNamespace(**memory),
+            get_spec=lambda: SimpleNamespace(speculative_algorithm=algorithm),
+            get_serving=lambda: SimpleNamespace(enable_streaming_session=streaming),
         ):
-            memory = {
-                "disable_radix_cache": radix_off,
-                "enable_hierarchical_cache": False,
-                "enable_lmcache": False,
-                "enable_flexkv": False,
-                "enable_unified_cache_external_linker": False,
-                "enable_session_radix_cache": False,
-                "radix_cache_backend": None,
-                **memory,
-            }
-            with mock.patch.multiple(
-                kvc_module,
-                get_disagg=lambda: SimpleNamespace(disaggregation_mode=pd),
-                is_cp_sharded_padded=lambda: padded,
-                get_memory=lambda: SimpleNamespace(**memory),
-                get_spec=lambda: SimpleNamespace(speculative_algorithm=algorithm),
-                get_serving=lambda: SimpleNamespace(enable_streaming_session=streaming),
+            configurator = object.__new__(kvc_module.KVCacheConfigurator)
+            with mock.patch.object(
+                kvc_module.KVCacheConfigurator,
+                "swa_widening",
+                new_callable=mock.PropertyMock,
+                return_value=widening,
             ):
-                configurator = object.__new__(kvc_module.KVCacheConfigurator)
-                with mock.patch.object(
-                    kvc_module.KVCacheConfigurator,
-                    "swa_widening",
-                    new_callable=mock.PropertyMock,
-                    return_value=widening,
-                ):
-                    configurator._check_finer_swa_page(swa_page)
+                configurator._check_finer_swa_page(swa_page)
 
-        check()
-        check(radix_off=False)
-        for kwargs, message in (
+    @parameterized.expand([("radix_off", True), ("radix_on", False)])
+    def test_finer_window_page_accepts_the_unified_radix_tree(self, _name, radix_off):
+        self._check_finer_page(radix_off=radix_off)
+
+    @parameterized.expand(
+        [
             (
+                "hierarchical_cache",
                 {"radix_off": False, "enable_hierarchical_cache": True},
                 "--enable-hierarchical-cache",
             ),
             (
+                "radix_cache_backend",
                 {"radix_off": False, "radix_cache_backend": "custom"},
                 "--radix-cache-backend",
             ),
-            ({"algorithm": "EAGLE"}, "speculative decoding"),
-            ({"streaming": True}, "--enable-streaming-session"),
-            ({"pd": "decode"}, "--disaggregation-mode"),
-            ({"padded": True}, "CP-sharded padded"),
-            ({"swa_page": 514}, "multiple of the DCP widening 4"),
-        ):
-            with self.subTest(**kwargs), self.assertRaisesRegex(ValueError, message):
-                check(**kwargs)
+            ("speculative", {"algorithm": "EAGLE"}, "speculative decoding"),
+            ("streaming", {"streaming": True}, "--enable-streaming-session"),
+            ("disaggregation", {"pd": "decode"}, "--disaggregation-mode"),
+            ("cp_padded", {"padded": True}, "CP-sharded padded"),
+            ("unaligned", {"swa_page": 514}, "multiple of the DCP widening 4"),
+        ]
+    )
+    def test_finer_window_page_refuses_what_it_does_not_handle(
+        self, _name, kwargs, message
+    ):
+        with self.assertRaisesRegex(ValueError, message):
+            self._check_finer_page(**kwargs)
 
 
 if __name__ == "__main__":

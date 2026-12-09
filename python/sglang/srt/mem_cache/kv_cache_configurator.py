@@ -252,6 +252,10 @@ def mm_runtime_reservation_gb(
 # per running request, so the base drops by 1 (overlap 5->4, lazy 4->3). no_buffer
 # stays at effective 3 either way: its binding limit is the prefill->decode peak,
 # which the decode-time drop does not shrink.
+# TPU torch.compile decode needs the SWA pool's page count to be a multiple of
+# the sublane tiling factor; TpuSRTPlatform.swa_pool_page_multiple returns it.
+TPU_SWA_POOL_PAGE_MULTIPLE = 8
+
 MAMBA_CACHE_SIZE_MAX_RUNNING_REQUESTS_RATIO = 3
 MAMBA_CACHE_BASE_RATIO_DROP_ON_SKIP = 1
 MAMBA_CACHE_V2_ADDITIONAL_RATIO_NO_BUFFER = 1
@@ -873,13 +877,14 @@ class KVCacheConfigurator:
         # backends are exempt, and the cost of refusing a working config is a
         # startup error while the cost of missing one is a silent hang.
         if self.device == "tpu" and swa_max_total_num_tokens is not None:
-            align_tokens = self.pool_page_size * 8
+            align_tokens = self.pool_page_size * TPU_SWA_POOL_PAGE_MULTIPLE
             aligned = (swa_max_total_num_tokens // align_tokens) * align_tokens
             if aligned == 0:
                 raise ValueError(
                     "[hybrid-SWA] SWA pool is "
                     f"{swa_max_total_num_tokens // self.pool_page_size} pages "
-                    f"({swa_max_total_num_tokens} tokens), below the 8-page "
+                    f"({swa_max_total_num_tokens} tokens), below the "
+                    f"{TPU_SWA_POOL_PAGE_MULTIPLE}-page "
                     "minimum required for correct torch.compile decode on TPU. "
                     f"Raise the SWA pool to at least {align_tokens} tokens; "
                     "which knob works depends on how it was sized. A ratio-sized "
@@ -897,7 +902,8 @@ class KVCacheConfigurator:
                 logger.info(
                     "[hybrid-SWA] aligning swa_max_total_num_tokens "
                     f"{swa_max_total_num_tokens} -> {aligned} "
-                    "(SWA page count must be a multiple of 8 for correct "
+                    "(SWA page count must be a multiple of "
+                    f"{TPU_SWA_POOL_PAGE_MULTIPLE} for correct "
                     "torch.compile decode on TPU)"
                 )
                 swa_max_total_num_tokens = aligned
