@@ -13,10 +13,10 @@ Runtime patch, tracked debt:
   XLA places around every convolution are slower on the SparseCores than on
   the TensorCores.
 - How: ``TpuOOTPlatform.optimize_vae`` calls :func:`install` on each loaded
-  ``AutoencoderKLWan``. It replaces the mid-block attention's forward: under a
-  spatial-parallel decode every rank attends the whole gathered frame and
-  keeps its own rows, as the decode did before sglang#46149. With a Wan VAE
-  variable set it also patches that VAE:
+  ``AutoencoderKLWan``, which patches that VAE alone. It replaces the forward
+  of the VAE's mid-block attentions: under a spatial-parallel decode every
+  rank attends the whole gathered frame and keeps its own rows, as the decode
+  did before sglang#46149. With a Wan VAE variable set it also patches:
   ``SGLANG_TPU_OPT_WAN_VAE_CONV_OUT_CHANNELS`` runs the decoder's last
   convolution at that many output channels, its weights and bias zero-padded
   at each call, and keeps the first three: each kept channel sums the same
@@ -38,7 +38,9 @@ from __future__ import annotations
 import contextlib
 import functools
 import logging
+import types
 
+import torch
 import torch.nn.functional as F
 
 from sglang_tpu.envs import envs
@@ -46,7 +48,6 @@ from sglang_tpu.envs import envs
 logger = logging.getLogger(__name__)
 
 _INSTALLED = "_tpu_wan_vae_installed"
-_FULL_FRAME_INSTALLED = "_tpu_wan_vae_full_frame_attention"
 
 
 def conv_out_channels() -> int | None:
@@ -79,9 +80,9 @@ def xla_options() -> dict[str, str] | None:
 
 
 def _custom_compiler_options(options: dict[str, str]):
-    from torch_tpu._internal.compiler_options import custom_compiler_options
+    import torch_tpu  # noqa: F401  (registers torch.tpu)
 
-    return custom_compiler_options(options)
+    return torch.tpu.compiler.custom_compiler_options(options)
 
 
 def _xla_scope(options: dict[str, str] | None):
@@ -91,20 +92,21 @@ def _xla_scope(options: dict[str, str] | None):
     )
 
 
-def pad_conv_out(decoder, channels: int | None) -> None:
+def pad_conv_out(decoder, channels: int | None) -> bool:
     """Run ``decoder.conv_out`` at ``channels`` output channels (None: stock).
 
     Each call zero-pads the weight and bias it is passed (the module's own) to
     ``channels`` outputs and cuts the output back to the real channels, so the
     padding follows the module's device and dtype moves and in-place weight
     updates, whoever calls it (``decode``, ``causal_decode`` or the decoder
-    itself). Each kept channel is the same sum of the same products.
+    itself). Each kept channel is the same sum of the same products. Returns
+    whether it patched conv_out.
     """
     conv = getattr(decoder, "conv_out", None)
     if conv is None or channels is None or conv.out_channels >= channels:
-        return
+        return False
     if "_conv_forward" in conv.__dict__:
-        return
+        return False
 
     def conv_forward(input, weight, bias):
         # nn.Conv3d.forward's call (zeros padding_mode), at the padded width.
@@ -122,6 +124,7 @@ def pad_conv_out(decoder, channels: int | None) -> None:
         return out[:, : weight.shape[0]]
 
     conv._conv_forward = conv_forward
+    return True
 
 
 def full_frame_attention_forward():
@@ -148,30 +151,31 @@ def full_frame_attention_forward():
     return forward
 
 
-def install_full_frame_attention() -> None:
+def install_full_frame_attention(vae) -> None:
+    """Give each of ``vae``'s mid-block attentions the full-frame forward."""
     from sglang.multimodal_gen.runtime.models.vaes import wanvae
 
-    attention = wanvae.WanAttentionBlock
-    if getattr(attention, _FULL_FRAME_INSTALLED, False):
-        return
-    attention.forward = full_frame_attention_forward()
-    setattr(attention, _FULL_FRAME_INSTALLED, True)
+    forward = full_frame_attention_forward()
+    for module in vae.modules():
+        if isinstance(module, wanvae.WanAttentionBlock):
+            module.forward = types.MethodType(forward, module)
 
 
 def install(vae) -> None:
     """Patch a loaded ``AutoencoderKLWan`` (``TpuOOTPlatform.optimize_vae``).
 
-    The full-frame mid-block attention is installed for every Wan VAE; with a
-    Wan VAE variable set, ``vae``'s decoder also runs the padded conv_out and
-    its ``decode`` the XLA options. Patching the same VAE again is a no-op.
+    Every patch is on ``vae``: its mid-block attentions attend the full frame;
+    with a Wan VAE variable set, its decoder also runs the padded conv_out and
+    its ``decode`` the XLA options. The variables are read before anything is
+    patched, and patching the same VAE again is a no-op.
     """
-    install_full_frame_attention()
     if getattr(vae, _INSTALLED, False):
         return
     conv_out = conv_out_channels()
     options = xla_options()
-    if conv_out is not None and getattr(vae, "decoder", None) is not None:
-        pad_conv_out(vae.decoder, conv_out)
+    install_full_frame_attention(vae)
+    decoder = getattr(vae, "decoder", None)
+    if decoder is not None and pad_conv_out(decoder, conv_out):
         logger.info(
             "Wan VAE decode: conv_out runs at %d output channels (zero-padded "
             "weights; the real channels are kept).",

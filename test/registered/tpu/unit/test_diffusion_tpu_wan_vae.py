@@ -61,6 +61,10 @@ def _tiny_vae(spatial_parallel=False):
         return wanvae.AutoencoderKLWan(config).eval()
 
 
+def _attentions(vae):
+    return [m for m in vae.modules() if isinstance(m, wanvae.WanAttentionBlock)]
+
+
 def _latents(frames=6):
     return torch.randn(1, 4, frames, 4, 4, generator=torch.Generator().manual_seed(4))
 
@@ -83,15 +87,15 @@ def _recording_conv3d(widths):
 
 
 class _WanVAECase(CustomTestCase):
-    """Restores WanAttentionBlock.forward (the full-frame attention)."""
+    """Every patch stays on the VAE it was given: the classes are untouched."""
 
     def setUp(self):
         self._attention_forward = wanvae.WanAttentionBlock.__dict__["forward"]
 
     def tearDown(self):
-        wanvae.WanAttentionBlock.forward = self._attention_forward
-        if wan_vae._FULL_FRAME_INSTALLED in wanvae.WanAttentionBlock.__dict__:
-            delattr(wanvae.WanAttentionBlock, wan_vae._FULL_FRAME_INSTALLED)
+        self.assertIs(
+            wanvae.WanAttentionBlock.__dict__["forward"], self._attention_forward
+        )
 
 
 class TestFullFrameAttention(_WanVAECase):
@@ -138,11 +142,24 @@ class TestFullFrameAttention(_WanVAECase):
                 atol=0,
             )
 
-    def test_install_wraps_the_attention_once(self):
-        wan_vae.install_full_frame_attention()
-        forward = wanvae.WanAttentionBlock.__dict__["forward"]
-        wan_vae.install_full_frame_attention()
-        self.assertIs(wanvae.WanAttentionBlock.__dict__["forward"], forward)
+    def test_install_patches_its_vaes_attentions_once(self):
+        vae, other = _tiny_vae(), _tiny_vae()
+        with (
+            envs.SGLANG_TPU_OPT_WAN_VAE_CONV_OUT_CHANNELS.override(None),
+            envs.SGLANG_TPU_OPT_WAN_VAE_XLA_OPTIONS.override(None),
+        ):
+            wan_vae.install(vae)
+            forwards = [vars(block)["forward"] for block in _attentions(vae)]
+            wan_vae.install(vae)  # a no-op
+        self.assertTrue(forwards)
+        self.assertEqual(
+            [vars(block)["forward"] for block in _attentions(vae)], forwards
+        )
+        for block, forward in zip(_attentions(vae), forwards):
+            self.assertIs(forward.__self__, block)
+            self.assertEqual(forward.__name__, "forward")
+            self.assertIn("full_frame_attention_forward", forward.__qualname__)
+        self.assertFalse(any("forward" in vars(b) for b in _attentions(other)))
 
 
 class TestInstall(_WanVAECase):
@@ -156,12 +173,20 @@ class TestInstall(_WanVAECase):
         self.assertNotIn("decode", vars(vae))
         self.assertNotIn("_conv_forward", vars(vae.decoder.conv_out))
         # Only the full-frame attention, which every Wan VAE gets.
-        self.assertIsNot(
-            wanvae.WanAttentionBlock.__dict__["forward"], self._attention_forward
-        )
-        self.assertTrue(
-            wanvae.WanAttentionBlock.__dict__[wan_vae._FULL_FRAME_INSTALLED]
-        )
+        self.assertTrue(all("forward" in vars(b) for b in _attentions(vae)))
+
+    def test_a_bad_variable_patches_nothing(self):
+        for conv_out, options in ((0, None), (None, "a")):
+            vae = _tiny_vae()
+            with (
+                self.subTest(conv_out=conv_out, options=options),
+                envs.SGLANG_TPU_OPT_WAN_VAE_CONV_OUT_CHANNELS.override(conv_out),
+                envs.SGLANG_TPU_OPT_WAN_VAE_XLA_OPTIONS.override(options),
+                self.assertRaises(ValueError),
+            ):
+                wan_vae.install(vae)
+            self.assertFalse(any("forward" in vars(b) for b in _attentions(vae)))
+            self.assertNotIn(wan_vae._INSTALLED, vars(vae))
 
     def test_decode_is_wrapped_once_and_passes_on_frames_through(self):
         vae, other = _tiny_vae(), _tiny_vae()
@@ -169,6 +194,7 @@ class TestInstall(_WanVAECase):
         with (
             envs.SGLANG_TPU_OPT_WAN_VAE_CONV_OUT_CHANNELS.override(128),
             envs.SGLANG_TPU_OPT_WAN_VAE_XLA_OPTIONS.override("x=1"),
+            self.assertLogs(wan_vae.logger, "INFO") as logs,
         ):
             wan_vae.install(vae)
             patched = (vars(vae)["decode"], vars(vae.decoder.conv_out)["_conv_forward"])
@@ -177,6 +203,7 @@ class TestInstall(_WanVAECase):
             (vars(vae)["decode"], vars(vae.decoder.conv_out)["_conv_forward"]), patched
         )
         self.assertIs(vae.decode.__wrapped__.__func__, wanvae.AutoencoderKLWan.decode)
+        self.assertEqual(len(logs.records), 2)  # conv_out and the options, once
         # Only the VAE it was given.
         self.assertNotIn("decode", vars(other))
         self.assertNotIn("_conv_forward", vars(other.decoder.conv_out))
@@ -222,7 +249,8 @@ class TestPaddedConvOut(_WanVAECase):
     def test_padded_conv_out_honors_a_skipped_bias(self):
         vae = _tiny_vae()
         conv = vae.decoder.conv_out
-        wan_vae.pad_conv_out(vae.decoder, 128)
+        self.assertTrue(wan_vae.pad_conv_out(vae.decoder, 128))
+        self.assertFalse(wan_vae.pad_conv_out(vae.decoder, 128))  # patched already
         x = torch.randn(1, conv.in_channels, 3, 4, 4)
         conv3d = torch.nn.functional.conv3d
         args = (conv.stride, conv.padding, conv.dilation, conv.groups)
@@ -346,7 +374,12 @@ class TestPaddedConvOut(_WanVAECase):
 
     def test_narrower_target_leaves_conv_out_alone(self):
         vae = _tiny_vae()
-        self._install(vae, channels=3)
+        with (
+            envs.SGLANG_TPU_OPT_WAN_VAE_XLA_OPTIONS.override(None),
+            self.assertNoLogs(wan_vae.logger, "INFO"),
+        ):
+            self._install(vae, channels=3)
+        self.assertFalse(wan_vae.pad_conv_out(vae.decoder, 3))
         with torch.no_grad():
             vae.decode(_latents(frames=2))
         self.assertNotIn("_conv_forward", vae.decoder.conv_out.__dict__)
