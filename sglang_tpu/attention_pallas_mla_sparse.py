@@ -1126,12 +1126,8 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         )
         if self.mla_shards > 1:
             owned = self._kv_shard_owned_rows(forward_batch, q.shape[0])
-            bf16_sum = (
-                self._kv_shard_bf16_merge
-                and forward_batch.forward_mode.is_extend_without_speculative()
-            )
             out = self._forward_mla_kv_shard(
-                args, topk_indices, owned=owned, bf16_sum=bf16_sum
+                args, topk_indices, owned=owned, bf16_sum=self._kv_shard_bf16_merge
             )
             return out.reshape(q.shape[0], layer.tp_q_head_num * layer.v_head_dim)
         split_rows = self._attention_split_rows(forward_batch, q.shape[0])

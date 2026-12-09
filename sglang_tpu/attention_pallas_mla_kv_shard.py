@@ -93,9 +93,7 @@ def build_kv_shard_attention_op(
     jax_kernel = _torch_pallas.custom_jax_kernel(
         _wrapped,
         name=f"jax_{op_name}",
-        static_argnums=argnums(
-            _wrapped, "sm_scale", "k_scale", "shards", "kpool"
-        ),
+        static_argnums=argnums(_wrapped, "sm_scale", "k_scale", "shards", "kpool"),
         donate_argnums=(nope_argnum, rope_argnum),
         input_output_aliases={nope_argnum: 2, rope_argnum: 3},
         warn_deprecated=False,
@@ -186,8 +184,14 @@ def merge_kv_shards(
     partial = partial * mine.unsqueeze(-1)
     if bf16_sum:
         partial = partial.to(out.dtype)
-    # [shards, T, heads, D]: chunk r is rank r's heads, summed over the group.
-    partial = partial.view(num_tokens, shards, heads, dim).transpose(0, 1).contiguous()
-    merged = partial.new_empty((1, num_tokens, heads, dim))
+    # Flatten to 2D [shards * T, heads * D] so scatter_dim=0 stays major-most
+    # and XLA TPU emits a native reduce-scatter instead of an all-reduce.
+    partial = (
+        partial.view(num_tokens, shards, heads, dim)
+        .transpose(0, 1)
+        .contiguous()
+        .view(shards * num_tokens, heads * dim)
+    )
+    merged = partial.new_empty((num_tokens, heads * dim))
     group.reduce_scatter_tensor(merged, partial)
-    return merged[0].to(out.dtype)
+    return merged.view(num_tokens, heads, dim).to(out.dtype)
