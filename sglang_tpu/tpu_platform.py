@@ -1834,6 +1834,12 @@ class TpuSRTPlatform(SRTPlatform):
         # and compiled cross-chip all_gather do not run on TPU.
         return False
 
+    def overlap_mla_indexer_with_q_b_proj(self) -> bool:
+        # Start the DSA indexer (SparseCore top-k / DCP score all_gather /
+        # fused SC merge) before q_b_proj so XLA can overlap async SC + ICI
+        # indexer work underneath the independent TC q_b_proj matmul.
+        return True
+
     def supports_moe_dp_pipeline_stages(self) -> bool:
         return True
 

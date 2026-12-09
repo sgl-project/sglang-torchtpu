@@ -521,6 +521,11 @@ class SRTPlatform(DeviceMixin):
         attention backend does all three inside its own forward."""
         return True
 
+    def overlap_mla_indexer_with_q_b_proj(self) -> bool:
+        """Whether to launch the DSA indexer before ``q_b_proj`` so asynchronous
+        SparseCore/collective indexer work can overlap with ``q_b_proj``."""
+        return False
+
     # TODO(yinlin09): needs an upstream seam issue; carry it as a sglang_tpu/hooks/
     # entry until the seam PR merges upstream.
     def supports_moe_dp_pipeline_stages(self) -> bool:
