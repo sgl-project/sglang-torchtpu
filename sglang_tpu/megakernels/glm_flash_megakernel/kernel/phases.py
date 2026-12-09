@@ -323,7 +323,9 @@ def topk_bisect(
         if shard_pool is not None:
             me_s, rpp_own, rpp_full = shard_pool
             gidx = (
-                (local_idx // rpp_own) * rpp_full + me_s * rpp_own + (local_idx % rpp_own)
+                (local_idx // rpp_own) * rpp_full
+                + me_s * rpp_own
+                + (local_idx % rpp_own)
             )[None]
         else:
             gidx = local_idx[None]
