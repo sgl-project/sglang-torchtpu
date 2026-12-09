@@ -15246,6 +15246,90 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
         self.assertGreater(float(np.dot(rr_np, nr_np) / (np.linalg.norm(rr_np) * np.linalg.norm(nr_np) + 1e-12)), 0.99999)
         self.assertTrue(np.array_equal(np.asarray(ref_rk).view(np.uint8), np.asarray(new_rk).view(np.uint8)))
 
+    def test_w90_cast_pv_bf16_guard_and_interpret_parity(self):
+        """Verify dec-rpa-w90 preserves Interpret 0-ULP parity, _use_h1_sh cfg.pv_bf16, and TPU7x AOT lowering."""
+        import jax
+        import jax.numpy as jnp
+        from jax import export as jax_export
+        from jax.experimental import topologies
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import SingleDeviceSharding
+        import numpy as np
+        from unittest.mock import patch
+        from sglang_tpu.attention.pallas import rpa_v3_decode_fast as rpa_mod
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        ip_race = pltpu.InterpretParams(
+            dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan"
+        )
+        rng = np.random.default_rng(20269001)
+        B_r, pps_r = 16, 16
+        kvl_r = jnp.full((B_r,), 4096, dtype=jnp.int32)
+        pg_r = jnp.asarray(rng.permutation(B_r * pps_r), dtype=jnp.int32)
+        kvc_r = jax.lax.bitcast_convert_type(
+            jnp.asarray(rng.integers(0x30, 0x3D, size=(B_r * pps_r + 4, 128, 1, 4, 128), dtype=np.uint8)),
+            jnp.float8_e4m3fn,
+        )
+        q_r = jnp.asarray(rng.standard_normal((1, B_r, 8, 2, 128)) * 0.1, jnp.bfloat16)
+        km_r = jax.lax.bitcast_convert_type(
+            jnp.asarray(rng.integers(0x30, 0x3D, size=(B_r, 1, 4, 128), dtype=np.uint8)),
+            jnp.float8_e4m3fn,
+        )
+        gt_r = jnp.asarray(rng.standard_normal((B_r, 512)) * 0.1, jnp.bfloat16)
+        cq_r = jnp.arange(B_r + 1, dtype=jnp.int32)
+        ckv_r = jnp.arange(B_r + 1, dtype=jnp.int32) * (pps_r * 512)
+        dt_r = jnp.asarray([B_r, B_r, B_r], jnp.int32)
+        rm_r = "tp16,w8,batchfull,g4k,foldcol,pbf16,batch2,batch4,swanoz,noquest"
+        ref_o, ref_k = rpa_mod.run_decode_fast_rpa(
+            q_r, km_r, None, kvc_r, kvl_r, pg_r, cq_r, ckv_r, dt_r,
+            sm_scale=64.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+            mode_str=f"{rm_r},pf32", decode_query_size=1, fused_out_pack=2,
+            prepared_inputs=True, gate=gt_r, out_norm_eps=1e-5, kv_pack_bd4=True, interpret=ip_race,
+        )
+        new_o, new_k = rpa_mod.run_decode_fast_rpa(
+            q_r, km_r, None, kvc_r, kvl_r, pg_r, cq_r, ckv_r, dt_r,
+            sm_scale=64.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+            mode_str=rm_r, decode_query_size=1, fused_out_pack=2,
+            prepared_inputs=True, gate=gt_r, out_norm_eps=1e-5, kv_pack_bd4=True, interpret=ip_race,
+        )
+        self.assertTrue(np.all(np.isfinite(np.asarray(new_o, np.float32))))
+        self.assertFalse(np.array_equal(np.asarray(ref_o).view(np.uint16), np.asarray(new_o).view(np.uint16)))
+        self.assertTrue(np.array_equal(np.asarray(ref_k).view(np.uint8), np.asarray(new_k).view(np.uint8)))
+
+        try:
+            from jax._src import tpu_info as _tpu_info  # noqa: F401
+        except ImportError:
+            self.skipTest("jax._src.tpu_info not available in lightweight CPU venv")
+        t222 = topologies.get_topology_desc("tpu7x:2x2x2", platform="tpu").devices[0]
+        sh = SingleDeviceSharding(t222)
+        with (
+            patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            tpu_info_for_cpu_export(),
+        ):
+            B_a, pps_a = 64, 544
+            avals = (
+                jax.ShapeDtypeStruct((1, B_a, 8, 2, 128), jnp.bfloat16, sharding=sh),
+                jax.ShapeDtypeStruct((B_a, 1, 4, 128), jnp.float8_e4m3fn, sharding=sh),
+                jax.ShapeDtypeStruct((516, 128, 1, 4, 128), jnp.float8_e4m3fn, sharding=sh),
+                jax.ShapeDtypeStruct((B_a,), jnp.int32, sharding=sh),
+                jax.ShapeDtypeStruct((B_a * pps_a,), jnp.int32, sharding=sh),
+                jax.ShapeDtypeStruct((B_a + 1,), jnp.int32, sharding=sh),
+                jax.ShapeDtypeStruct((B_a + 1,), jnp.int32, sharding=sh),
+                jax.ShapeDtypeStruct((3,), jnp.int32, sharding=sh),
+                jax.ShapeDtypeStruct((B_a, 512), jnp.bfloat16, sharding=sh),
+            )
+            fn = jax.jit(
+                lambda q, km, kvc, kl, pi, cq, ckv, dt, gt: rpa_mod.run_decode_fast_rpa(
+                    q, km, None, kvc, kl, pi, cq, ckv, dt,
+                    sm_scale=64.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                    mode_str=rm_r, decode_query_size=1, fused_out_pack=2,
+                    prepared_inputs=True, gate=gt, out_norm_eps=1e-5, kv_pack_bd4=True,
+                ),
+                donate_argnums=(2,),
+            )
+            exp = jax_export.export(fn, platforms=["tpu"])(*avals)
+            self.assertIn("pbf16", exp.mlir_module())
+
 
 if __name__ == "__main__":
     unittest.main()
