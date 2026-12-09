@@ -2473,114 +2473,6 @@ def pallas_compact_local_packed_keys(
     return out32.reshape(-1), out_mid.reshape(-1), flag_pad[0, 0]
 
 
-def _bitonic_n_tiles_lowreg(
-    tiles,
-    n_tiles: int,
-    asc: bool,
-    *,
-    start_k: int = 0,
-    end_k: int | None = None,
-):
-    """Low-VREG-pressure bitonic sort/merge computing lane masks on-the-fly."""
-    if end_k is None:
-        end_k = 13 if n_tiles == 8 else 14
-    r8 = lax.broadcasted_iota(jnp.int32, (8, LANE), 0)
-    lane = lax.broadcasted_iota(jnp.int32, (8, LANE), 1)
-
-    def _stage_128(v_list, k: int, dirs):
-        wb = ((lane & jnp.int32(1 << (k + 1))) == 0) if k <= 5 else None
-        for j in range(min(k, 6), -1, -1):
-            sh = 1 << j
-            is_hi = (lane & jnp.int32(sh)) != 0
-            out = []
-            for idx_v, v in enumerate(v_list):
-                wa = (wb if dirs[idx_v] else ~wb) if k <= 5 else dirs[idx_v]
-                pm = is_hi ^ wa
-                if sh == 64:
-                    p = pltpu.roll(v, 64, axis=1)
-                else:
-                    p = jnp.where(
-                        is_hi,
-                        pltpu.roll(v, sh, axis=1),
-                        pltpu.roll(v, LANE - sh, axis=1),
-                    )
-                out.append(jnp.where(pm, jnp.minimum(v, p), jnp.maximum(v, p)))
-            v_list = out
-        return v_list
-
-    if start_k <= 6:
-        for k in range(start_k, min(end_k, 7)):
-            if k <= 5:
-                dirs = [asc] * n_tiles
-            else:
-                d0 = (r8 & jnp.int32(1)) == 0
-                dirs = [d0 if asc else ~d0] * n_tiles
-            tiles = _stage_128(tiles, k, dirs)
-
-    for k in range(max(start_k, 7), min(end_k, 10)):
-        dir_bit_r = jnp.int32(1 << (k - 6))
-        dirs = [
-            (((jnp.int32(b * 8) + r8) & dir_bit_r) == 0)
-            if asc
-            else (((jnp.int32(b * 8) + r8) & dir_bit_r) != 0)
-            for b in range(n_tiles)
-        ]
-        for j in range(k - 7, -1, -1):
-            sh_r = 1 << j
-            is_hi_r = (r8 & jnp.int32(sh_r)) != 0
-            new_t = []
-            for b, v in enumerate(tiles):
-                if sh_r == 4:
-                    p = pltpu.roll(v, 4, axis=0)
-                else:
-                    p = jnp.where(
-                        is_hi_r,
-                        pltpu.roll(v, sh_r, axis=0),
-                        pltpu.roll(v, 8 - sh_r, axis=0),
-                    )
-                new_t.append(
-                    jnp.where(is_hi_r ^ dirs[b], jnp.minimum(v, p), jnp.maximum(v, p))
-                )
-            tiles = new_t
-        tiles = _stage_128(tiles, 7, dirs)
-
-    for k in range(max(start_k, 10), end_k):
-        dir_bit_b = 1 << (k - 9)
-        dirs = [
-            (((b & dir_bit_b) == 0) if asc else ((b & dir_bit_b) != 0))
-            for b in range(n_tiles)
-        ]
-        for j in range(k - 10, -1, -1):
-            sb = 1 << j
-            nt = [None] * n_tiles
-            for b in range(n_tiles):
-                if (b & sb) == 0:
-                    pb = b | sb
-                    a, c = tiles[b], tiles[pb]
-                    nt[b] = jnp.minimum(a, c) if dirs[b] else jnp.maximum(a, c)
-                    nt[pb] = jnp.maximum(a, c) if dirs[b] else jnp.minimum(a, c)
-            tiles = nt
-        for j in (2, 1, 0):
-            sh_r = 1 << j
-            is_hi_r = (r8 & jnp.int32(sh_r)) != 0
-            nt = []
-            for b, v in enumerate(tiles):
-                if sh_r == 4:
-                    p = pltpu.roll(v, 4, axis=0)
-                else:
-                    p = jnp.where(
-                        is_hi_r,
-                        pltpu.roll(v, sh_r, axis=0),
-                        pltpu.roll(v, 8 - sh_r, axis=0),
-                    )
-                nt.append(
-                    jnp.where(is_hi_r ^ dirs[b], jnp.minimum(v, p), jnp.maximum(v, p))
-                )
-            tiles = nt
-        tiles = _stage_128(tiles, 7, dirs)
-    return tiles
-
-
 def pallas_bitonic_sort_decode_large_keys(
     x_1d: jax.Array,
     my_id: jax.Array,
@@ -2600,6 +2492,7 @@ def pallas_bitonic_sort_decode_large_keys(
     zero-padded output in-place to avoid a trailing HBM `jnp.pad` copy (0-ULP).
     """
     from sglang_tpu.kernels.xor1_bridge_all_gather import (
+        _bitonic_n_tiles_lowreg,
         _make_bitonic_pack_decode_fns,
     )
 

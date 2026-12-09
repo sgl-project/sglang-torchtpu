@@ -264,8 +264,9 @@ def test_w34_pipeline_routing_aot_contracts_and_guards() -> None:
         pytest.skip(f"tpu7x AOT topology unavailable: {exc}")
 
     cases = [
+        (topo_8c, 16, 22, 128, False, ["pallas_qblock_eplb_remap_tg2048_ep16_el22_nb64"], ["pallas_fused_qb_sf_"]),
         (topo_8c, 16, 22, 512, False, ["pallas_fused_qb_sf_tg8192_ep16_el22"], ["pallas_qblock_eplb_remap", "pallas_count_ranks"]),
-        (topo_8c, 16, 24, 1024, False, [], ["pallas_fused_qb_sf_"]),
+        (topo_8c, 16, 24, 1024, False, ["pallas_fused_qb_sf_tg16384_ep16_el24"], ["pallas_qblock_eplb_remap", "pallas_count_ranks"]),
         (topo_8c, 16, 22, 2048, False, ["pallas_fused_qb_sf_tg32768_ep16_el22"], ["pallas_qblock_eplb_remap", "pallas_count_ranks"]),
         (topo_8c, 16, 24, 4096, True, ["pallas_fused_qb_sf_tg32768_ep16_el24"], ["pallas_qblock_eplb_remap", "pallas_count_ranks"]),
         (topo_8c, 16, 24, 8192, True, ["pallas_fused_qb_sf_tg32768_ep16_el24", "pallas_fused_qb_sf_tg49152_ep16_el24"], ["pallas_count_ranks"]),
@@ -623,6 +624,129 @@ def test_w34_negative_guards_macro_align_topk_sortfree_and_fb_rep_cap() -> None:
             del comp4
             jax.clear_caches()
             py_gc.collect()
+    finally:
+        jax.clear_caches()
+        py_gc.collect()
+
+
+def test_w35_compact_bitonic_pad_lowreg_and_1k_c16k_parity() -> None:
+    """Verify w35 bitonic pad_out_len/lowreg, 1K qblock remap, and allow_t1024 guards."""
+    import jax
+    import jax.numpy as jnp
+    from jax import export
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+
+    from sglang_tpu.kernels.xor1_bridge_all_gather import (
+        pallas_bitonic_sort_decode_compact_keys,
+    )
+    from sglang_tpu.muse_prefill_kernels.eplb import remap_zeroglue_virtual_ids
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import pipeline
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels.routing_pallas import (
+        pallas_qblock_remap_virtual_ids,
+    )
+
+    assert not pipeline._allow_fused_qblock_sortfree_route(
+        1, sortfree_prefill=True, compact_local_sort=1, has_topk_prune=False,
+        needs_moe_micro_chunk=False, eff_cm_pipe=False, ccs_ok=True,
+        eplb_mode="q_block", num_local_experts=22, num_base_local=16,
+        ep_size=16, t_tok=1024, topk=8, quantum=128, eff_hoist_routing=True,
+        allow_t1024=False,
+    )
+    assert pipeline._allow_fused_qblock_sortfree_route(
+        1, sortfree_prefill=True, compact_local_sort=1, has_topk_prune=False,
+        needs_moe_micro_chunk=False, eff_cm_pipe=False, ccs_ok=True,
+        eplb_mode="q_block", num_local_experts=24, num_base_local=16,
+        ep_size=16, t_tok=1024, topk=8, quantum=128, eff_hoist_routing=True,
+        allow_t1024=True,
+    )
+    assert not pipeline._allow_fused_qblock_sortfree_route(
+        1, sortfree_prefill=True, compact_local_sort=1, has_topk_prune=False,
+        needs_moe_micro_chunk=False, eff_cm_pipe=False, ccs_ok=True,
+        eplb_mode="q_block", num_local_experts=24, num_base_local=16,
+        ep_size=16, t_tok=1024, topk=4, quantum=128, eff_hoist_routing=True,
+        allow_t1024=True,
+    )
+
+    eager_interp = pltpu.InterpretParams(
+        dma_execution_mode="eager",
+        detect_races=True,
+        uninitialized_memory="nan",
+    )
+    rng = np.random.default_rng(2026120935)
+    try:
+        with jax.default_device(jax.devices("cpu")[0]):
+            for n_keys, pad_len, lowreg, rot in (
+                (16384, 65536, True, True),
+                (16384, 131072, True, False),
+                (32768, 262144, False, True),
+                (32768, 65536, True, True),
+            ):
+                tg, cs, ep, e_loc, me_py = (16 * 1024, 1024, 16, 22, 5)
+                tok_bits = max(1, (tg - 1).bit_length())
+                tok_mask = (1 << tok_bits) - 1
+                sentinel = e_loc << tok_bits
+                n_val = int(n_keys * 0.7)
+                keys = np.concatenate([
+                    ((rng.integers(0, e_loc, size=n_val, dtype=np.int32) << tok_bits)
+                     | rng.integers(0, tg, size=n_val, dtype=np.int32)),
+                    np.full(n_keys - n_val, sentinel, dtype=np.int32),
+                ])
+                rng.shuffle(keys)
+                got = pallas_bitonic_sort_decode_compact_keys(
+                    jnp.asarray(keys), jnp.int32(me_py),
+                    num_tokens=tg, chunk_size=cs, ep_size=ep, num_local_experts=e_loc,
+                    rotate_rs=rot, pad_out_len=pad_len, lowreg=lowreg, interpret=eager_interp,
+                )
+                sk = np.sort(keys)
+                if not rot:
+                    ref_head = (sk & tok_mask).astype(np.int32)
+                else:
+                    rt = sk & tok_mask
+                    ref_head = np.where(
+                        sk < sentinel, ((rt // cs + me_py + 1) % ep) * cs + (rt % cs), 0
+                    ).astype(np.int32)
+                ref = np.pad(ref_head, (0, max(0, pad_len - n_keys)))
+                np.testing.assert_array_equal(np.asarray(got), ref)
+
+            g_1k = rng.integers(0, 16 * 16, size=(16 * 128, 8), dtype=np.uint8)
+            vt_1k = jnp.array([16 * 128 - 17], jnp.int32)
+            me_1k = jnp.int32(4)
+            real_pc = pl.pallas_call
+            with mock.patch.object(
+                pl, "pallas_call", lambda *a, **kw: real_pc(*a, **{**kw, "interpret": pltpu.InterpretParams()})
+            ):
+                got_g, got_l = pallas_qblock_remap_virtual_ids(
+                    jnp.asarray(g_1k), me_1k, ep_size=16, num_local_experts=22,
+                    num_base_local=16, topk=8, quantum=128, valid_tokens=vt_1k,
+                )
+                g_act = jnp.arange(16 * 128, dtype=jnp.int32)[:, None] < vt_1k[0]
+                g_m = jnp.where(g_act, jnp.asarray(g_1k, jnp.int32), jnp.int32(16 * 16))
+                l_m = jax.lax.dynamic_slice_in_dim(g_m, me_1k * 128, 128, axis=0)
+                ref_g, ref_l = remap_zeroglue_virtual_ids(
+                    g_m, me_1k, ep_size=16, num_local_experts=22, num_base_local=16, mode="q_block", quantum=128,
+                )
+                ref_l = jax.lax.dynamic_slice_in_dim(ref_g, me_1k * 128, 128, axis=0)
+                np.testing.assert_array_equal(np.asarray(got_g), np.asarray(ref_g))
+                np.testing.assert_array_equal(np.asarray(got_l), np.asarray(ref_l))
+
+        topo_8c = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+        shd0 = jax.sharding.SingleDeviceSharding(topo_8c.devices[0])
+        with _tpu7x_cpu_context(interpret=False):
+            exp = export.export(
+                jax.jit(
+                    lambda x, me: pallas_bitonic_sort_decode_compact_keys(
+                        x, me, num_tokens=16384, chunk_size=1024, ep_size=16,
+                        num_local_experts=24, rotate_rs=True, pad_out_len=131072, lowreg=True,
+                    )
+                ),
+                platforms=("tpu",),
+            )(
+                jax.ShapeDtypeStruct((16384,), jnp.int32, sharding=shd0),
+                jax.ShapeDtypeStruct((), jnp.int32, sharding=shd0),
+            )
+            assert "stablehlo.scatter" not in exp.mlir_module()
     finally:
         jax.clear_caches()
         py_gc.collect()

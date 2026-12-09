@@ -550,6 +550,8 @@ def _sort_local_packed_lhs_indices(
                 ep_size=ep_size,
                 num_local_experts=num_local_experts,
                 rotate_rs=rotate_rs,
+                pad_out_len=(n_flat if (n_flat % 16384 == 0) else 0),
+                lowreg=(int(o32.shape[0]) == 16384),
             )
             if raw_tok.shape[0] < n_flat:
                 return jnp.pad(raw_tok, (0, n_flat - raw_tok.shape[0]))
@@ -2549,6 +2551,7 @@ def _allow_fused_qblock_sortfree_route(
     quantum: int,
     eff_hoist_routing: bool,
     check_smem_fb_rep_cap: bool = False,
+    allow_t1024: bool = False,
 ) -> bool:
     """Gate `pallas_fused_qblock_sortfree_route` on macro alignment, topk/EP, and sortfree flags."""
     if (
@@ -2563,7 +2566,7 @@ def _allow_fused_qblock_sortfree_route(
         or compact_local_sort != 1
         or ep_size != 16
         or topk != 8
-        or t_tok == 1024
+        or (t_tok == 1024 and not allow_t1024)
         or num_base_local not in (16, 32)
         or not (1 <= (num_local_experts - num_base_local) <= 16)
         or (ep_size * t_tok * topk) < 65536
@@ -3257,6 +3260,7 @@ def fused_moe_full_bridge_and_ffn(
                 topk=topk,
                 quantum=_rt_quantum,
                 eff_hoist_routing=eff_hoist_routing,
+                allow_t1024=True,
             )
             if _use_fused_qbsf_rt:
                 from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels.routing_pallas import (
@@ -3286,7 +3290,7 @@ def fused_moe_full_bridge_and_ffn(
                         native_pack=True,
                         compact_rotate_rs=_rot_rt,
                         skip_sentinel_bucket=True,
-                        return_rank_cnts=True,
+                        return_rank_cnts=False,
                     )
                 )
                 _pallas_counts_slot[0] = (_gs_rt, _gst_rt, _trecv_rt, _ck_rt)
@@ -3322,8 +3326,9 @@ def fused_moe_full_bridge_and_ffn(
                     None,
                 )
             _u8_qb_src = _u8_g_ids_raw if _has_topk_prune else u8_global
+            _is_ep16_1k = ep_size == 16 and t_local == 128
             _use_fused_u8_qb = bool(
-                (_has_topk_prune or (ep_size == 8 and t_local == 2048))
+                (_has_topk_prune or (ep_size == 8 and t_local == 2048) or _is_ep16_1k)
                 and topk == 8
                 and _u8_qb_src is not None
                 and _ccs_ok_rt
@@ -3333,9 +3338,14 @@ def fused_moe_full_bridge_and_ffn(
                 and ep_size in (8, 16)
                 and num_base_local in (16, 32)
                 and 1 <= (num_local_experts - num_base_local) <= 16
-                and (ep_size * t_local * topk) >= 32768
-                and (ep_size * t_local * topk) % (64 * 512) == 0
-                and ((t_local * topk) // 128) % 8 == 0
+                and (
+                    (
+                        (ep_size * t_local * topk) >= 32768
+                        and (ep_size * t_local * topk) % (64 * 512) == 0
+                        and ((t_local * topk) // 128) % 8 == 0
+                    )
+                    or _is_ep16_1k
+                )
             )
             if _use_fused_u8_qb:
                 from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels.routing_pallas import (
@@ -3980,18 +3990,32 @@ def fused_moe_full_bridge_and_ffn(
                 i8_all, local_topk_ids_u8 = jax.lax.optimization_barrier(
                     (i8_all, local_topk_ids_u8)
                 )
-                ag_i8 = _moe_b2_all_gather_local(i8_all)
-                local_topk_ids_u8, global_topk_u8, local_topk_weights = (
-                    _finalize_topk_prune_and_ag(
-                        local_topk_ids_u8,
-                        local_topk_weights,
-                        tkp_cfg,
-                        axis_name=expert_axis,
-                        t_local=t_local,
-                        topk=topk,
-                        eplb_replicas=_eplb_rep_prune,
+                if ep_size == 16 and t_local == 128 and not _has_topk_prune:
+                    local_topk_ids_u8, global_topk_u8, local_topk_weights = (
+                        _finalize_topk_prune_and_ag(
+                            local_topk_ids_u8,
+                            local_topk_weights,
+                            tkp_cfg,
+                            axis_name=expert_axis,
+                            t_local=t_local,
+                            topk=topk,
+                            eplb_replicas=_eplb_rep_prune,
+                        )
                     )
-                )
+                    ag_i8 = _moe_b2_all_gather_local(i8_all)
+                else:
+                    ag_i8 = _moe_b2_all_gather_local(i8_all)
+                    local_topk_ids_u8, global_topk_u8, local_topk_weights = (
+                        _finalize_topk_prune_and_ag(
+                            local_topk_ids_u8,
+                            local_topk_weights,
+                            tkp_cfg,
+                            axis_name=expert_axis,
+                            t_local=t_local,
+                            topk=topk,
+                            eplb_replicas=_eplb_rep_prune,
+                        )
+                    )
                 if _b2_direct_fp8_1pass and sc_local_1d is not None:
                     hidden_states_scale = jax.lax.all_gather(
                         sc_local_1d, axis_name=expert_axis, axis=0, tiled=True

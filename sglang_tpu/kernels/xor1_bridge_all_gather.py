@@ -1076,24 +1076,145 @@ def _make_bitonic_pack_decode_fns(
     return _pack_tile, _decode_tile
 
 
-def _run_bitonic_32k_two_half(load_lo_fn, load_hi_fn, decode_fn, out_ref, me_val):
+def _bitonic_n_tiles_lowreg(
+    tiles,
+    n_tiles: int,
+    asc: bool,
+    *,
+    start_k: int = 0,
+    end_k: int | None = None,
+):
+    """Low-VREG-pressure bitonic sort/merge computing lane masks on-the-fly."""
+    from jax import lax
+    import jax.numpy as jnp
+    from jax.experimental.pallas import tpu as pltpu
+
+    if end_k is None:
+        end_k = 13 if n_tiles == 8 else 14
+    r8 = lax.broadcasted_iota(jnp.int32, (8, 128), 0)
+    lane = lax.broadcasted_iota(jnp.int32, (8, 128), 1)
+
+    def _stage_128(v_list, k: int, dirs):
+        wb = ((lane & jnp.int32(1 << (k + 1))) == 0) if k <= 5 else None
+        for j in range(min(k, 6), -1, -1):
+            sh = 1 << j
+            is_hi = (lane & jnp.int32(sh)) != 0
+            out = []
+            for idx_v, v in enumerate(v_list):
+                wa = (wb if dirs[idx_v] else ~wb) if k <= 5 else dirs[idx_v]
+                pm = is_hi ^ wa
+                if sh == 64:
+                    p = pltpu.roll(v, 64, axis=1)
+                else:
+                    p = jnp.where(
+                        is_hi,
+                        pltpu.roll(v, sh, axis=1),
+                        pltpu.roll(v, 128 - sh, axis=1),
+                    )
+                out.append(jnp.where(pm, jnp.minimum(v, p), jnp.maximum(v, p)))
+            v_list = out
+        return v_list
+
+    if start_k <= 6:
+        for k in range(start_k, min(end_k, 7)):
+            if k <= 5:
+                dirs = [asc] * n_tiles
+            else:
+                d0 = (r8 & jnp.int32(1)) == 0
+                dirs = [d0 if asc else ~d0] * n_tiles
+            tiles = _stage_128(tiles, k, dirs)
+
+    for k in range(max(start_k, 7), min(end_k, 10)):
+        dir_bit_r = jnp.int32(1 << (k - 6))
+        dirs = [
+            (((jnp.int32(b * 8) + r8) & dir_bit_r) == 0)
+            if asc
+            else (((jnp.int32(b * 8) + r8) & dir_bit_r) != 0)
+            for b in range(n_tiles)
+        ]
+        for j in range(k - 7, -1, -1):
+            sh_r = 1 << j
+            is_hi_r = (r8 & jnp.int32(sh_r)) != 0
+            new_t = []
+            for b, v in enumerate(tiles):
+                if sh_r == 4:
+                    p = pltpu.roll(v, 4, axis=0)
+                else:
+                    p = jnp.where(
+                        is_hi_r,
+                        pltpu.roll(v, sh_r, axis=0),
+                        pltpu.roll(v, 8 - sh_r, axis=0),
+                    )
+                new_t.append(
+                    jnp.where(is_hi_r ^ dirs[b], jnp.minimum(v, p), jnp.maximum(v, p))
+                )
+            tiles = new_t
+        tiles = _stage_128(tiles, 7, dirs)
+
+    for k in range(max(start_k, 10), end_k):
+        dir_bit_b = 1 << (k - 9)
+        dirs = [
+            (((b & dir_bit_b) == 0) if asc else ((b & dir_bit_b) != 0))
+            for b in range(n_tiles)
+        ]
+        for j in range(k - 10, -1, -1):
+            sb = 1 << j
+            nt = [None] * n_tiles
+            for b in range(n_tiles):
+                if (b & sb) == 0:
+                    pb = b | sb
+                    a, c = tiles[b], tiles[pb]
+                    nt[b] = jnp.minimum(a, c) if dirs[b] else jnp.maximum(a, c)
+                    nt[pb] = jnp.maximum(a, c) if dirs[b] else jnp.minimum(a, c)
+            tiles = nt
+        for j in (2, 1, 0):
+            sh_r = 1 << j
+            is_hi_r = (r8 & jnp.int32(sh_r)) != 0
+            nt = []
+            for b, v in enumerate(tiles):
+                if sh_r == 4:
+                    p = pltpu.roll(v, 4, axis=0)
+                else:
+                    p = jnp.where(
+                        is_hi_r,
+                        pltpu.roll(v, sh_r, axis=0),
+                        pltpu.roll(v, 8 - sh_r, axis=0),
+                    )
+                nt.append(
+                    jnp.where(is_hi_r ^ dirs[b], jnp.minimum(v, p), jnp.maximum(v, p))
+                )
+            tiles = nt
+        tiles = _stage_128(tiles, 7, dirs)
+    return tiles
+
+
+def _run_bitonic_32k_two_half(
+    load_lo_fn,
+    load_hi_fn,
+    decode_fn,
+    out_ref,
+    me_val,
+    *,
+    lowreg: bool = False,
+):
     """Sort+decode `32,768` keys in two VMEM halves (`Q0 asc` / `Q1 desc` -> merge)."""
     import jax.numpy as jnp
     from jax.experimental import pallas as pl
 
-    t0 = _bitonic_n_tiles(load_lo_fn(), 16, True)
+    sort_fn = _bitonic_n_tiles_lowreg if lowreg else _bitonic_n_tiles
+    t0 = sort_fn(load_lo_fn(), 16, True)
     for b in range(16):
         out_ref[pl.ds(b * 8, 8), :] = t0[b]
-    t1 = _bitonic_n_tiles(load_hi_fn(), 16, False)
+    t1 = sort_fn(load_hi_fn(), 16, False)
     hi = []
     for b in range(16):
         a, c = out_ref[pl.ds(b * 8, 8), :], t1[b]
         out_ref[pl.ds(b * 8, 8), :] = jnp.minimum(a, c)
         hi.append(jnp.maximum(a, c))
-    hi_s = _bitonic_n_tiles(hi, 16, True, start_k=13, end_k=14)
+    hi_s = sort_fn(hi, 16, True, start_k=13, end_k=14)
     for b in range(16):
         out_ref[pl.ds(128 + b * 8, 8), :] = decode_fn(hi_s[b], me_val)
-    lo_s = _bitonic_n_tiles(
+    lo_s = sort_fn(
         [out_ref[pl.ds(b * 8, 8), :] for b in range(16)],
         16,
         True,
@@ -1113,10 +1234,13 @@ def pallas_bitonic_sort_decode_compact_keys(
     ep_size: int,
     num_local_experts: int,
     rotate_rs: bool,
+    pad_out_len: int = 0,
+    lowreg: bool = False,
     interpret: bool | object = False,
 ):
     """Pallas VMEM bitonic sort + fused token decode for Tier-0 compacted keys (`16K` / `32K`)."""
     import jax
+    from jax import lax
     import jax.numpy as jnp
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
@@ -1124,6 +1248,9 @@ def pallas_bitonic_sort_decode_compact_keys(
     n = int(x_1d.shape[0])
     if n not in (16384, 32768):
         raise ValueError(f"Expected 16384 or 32768 compacted keys, got {n}")
+    out_elems = pad_out_len if pad_out_len >= n else n
+    assert out_elems % (128 * 128) == 0
+    out_rows = out_elems // 128
     x_2d = x_1d.reshape(n // 128, 128)
     me_sp = my_id.reshape(-1)[0:1].astype(jnp.int32)
     _, _decode_tile = _make_bitonic_pack_decode_fns(
@@ -1134,14 +1261,30 @@ def pallas_bitonic_sort_decode_compact_keys(
         rotate_rs=rotate_rs,
         mask_sentinel=True,
     )
+    sort_fn = _bitonic_n_tiles_lowreg if lowreg else _bitonic_n_tiles
+
+    def _zero_tail(out_ref):
+        if out_rows > (n // 128):
+            z_128 = jnp.zeros((128, 128), dtype=jnp.int32)
+
+            def _z_body(zb, _):
+                out_ref[
+                    pl.ds(pl.multiple_of((n // 128) + zb * 128, 128), 128), :
+                ] = z_128
+                return _
+
+            lax.fori_loop(0, (out_rows - (n // 128)) // 128, _z_body, 0)
 
     if n == 16384:
 
         def _kern(me_ref, in_ref, out_ref):
             me_val = me_ref[0]
-            tiles = _bitonic_n_tiles([in_ref[pl.ds(b * 8, 8), :] for b in range(16)], 16, True)
+            tiles = sort_fn(
+                [in_ref[pl.ds(b * 8, 8), :] for b in range(16)], 16, True
+            )
             for b in range(16):
                 out_ref[pl.ds(b * 8, 8), :] = _decode_tile(tiles[b], me_val)
+            _zero_tail(out_ref)
 
     else:
 
@@ -1152,10 +1295,12 @@ def pallas_bitonic_sort_decode_compact_keys(
                 _decode_tile,
                 out_ref,
                 me_ref[0],
+                lowreg=lowreg,
             )
+            _zero_tail(out_ref)
 
     call_kw = dict(
-        out_shape=jax.ShapeDtypeStruct((n // 128, 128), jnp.int32),
+        out_shape=jax.ShapeDtypeStruct((out_rows, 128), jnp.int32),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             grid=(1,),
@@ -1164,7 +1309,7 @@ def pallas_bitonic_sort_decode_compact_keys(
             scratch_shapes=(),
         ),
         compiler_params=pltpu.CompilerParams(disable_bounds_checks=True),
-        name=f"pallas_bitonic_sort_decode_{n}{'_rot' if rotate_rs else ''}",
+        name=f"pallas_bitonic_sort_decode_{n}_out{out_elems}{'_lr' if lowreg else ''}{'_rot' if rotate_rs else ''}",
     )
     if interpret is not False:
         call_kw["interpret"] = interpret
