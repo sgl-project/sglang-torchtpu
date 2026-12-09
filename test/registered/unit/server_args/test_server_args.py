@@ -2795,9 +2795,11 @@ class TestPortArgs(unittest.TestCase):
         # Servers that share a host have distinct --port, so they must never
         # draw the same rendezvous port; the derived port is stable across calls.
         mock_temp_file.return_value.name = "temp_file"
-        free_port = get_free_port_below_ephemeral()
+        free_ports = {get_free_port_below_ephemeral()}
+        while len(free_ports) < 2:
+            free_ports.add(get_free_port_below_ephemeral())
         nccl_ports = []
-        for port in (free_port - NCCL_PORT_DELTA, free_port - NCCL_PORT_DELTA + 1):
+        for port in (p - NCCL_PORT_DELTA for p in free_ports):
             server_args = ServerArgs(model_path="dummy")
             server_args.port = port
             server_args.nccl_port = None
@@ -2997,12 +2999,15 @@ class TestDefaultNcclPort(unittest.TestCase):
     with the free-port probe replaced so the result does not depend on the host."""
 
     def _derive(self, port, taken=()):
+        # The random fallback lives in sglang.srt.utils.network, so patch both modules.
+        def free(p):
+            return p not in taken
+
         with (
             patch("sglang.srt.server_args.ephemeral_port_low", return_value=32768),
-            patch(
-                "sglang.srt.server_args.is_free_ipv4_port",
-                side_effect=lambda p: p not in taken,
-            ),
+            patch("sglang.srt.server_args.is_free_ipv4_port", side_effect=free),
+            patch("sglang.srt.utils.network.ephemeral_port_low", return_value=32768),
+            patch("sglang.srt.utils.network.is_free_ipv4_port", side_effect=free),
         ):
             return default_nccl_port(port)
 
@@ -3060,6 +3065,14 @@ class TestDefaultNcclPort(unittest.TestCase):
             port = self._derive(1200, taken={1200 + NCCL_PORT_DELTA})
         self.assertNotIn(port, (1200 + NCCL_PORT_DELTA, 1200 - NCCL_PORT_DELTA))
         self.assertIn("below 1024", logs.output[0])
+
+    def test_random_fallback_when_plus_delta_is_privileged(self):
+        # --port 80: 80 + 466 = 546 is privileged and 80 - 466 is negative.
+        with self.assertLogs("sglang.srt.server_args", level="INFO") as logs:
+            port = self._derive(80)
+        self.assertGreaterEqual(port, 22000)
+        self.assertLess(port, 32768)
+        self.assertIn("546 is below 1024", logs.output[0])
 
 
 class TestSSLArgs(unittest.TestCase):

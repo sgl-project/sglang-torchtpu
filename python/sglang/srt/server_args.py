@@ -911,9 +911,9 @@ NCCL_PORT_DELTA = 2 * ZMQ_TCP_PORT_DELTA
 def default_nccl_port(port: int) -> int:
     """The nccl_port a server at `port` uses when --nccl-port is not given.
 
-    1. port + NCCL_PORT_DELTA, when it is below the kernel ephemeral range
-       (so no outgoing connection can take it before the scheduler binds it)
-       and free;
+    1. port + NCCL_PORT_DELTA, when it is >= 1024, below the kernel ephemeral
+       range (so no outgoing connection can take it before the scheduler binds
+       it) and free;
     2. else port - NCCL_PORT_DELTA, when it is >= 1024 and free (for --port
        above the ephemeral range start + 466 this port is itself in the
        ephemeral range; it is still distinct per --port);
@@ -924,7 +924,9 @@ def default_nccl_port(port: int) -> int:
     """
     above = port + NCCL_PORT_DELTA
     ephemeral_low = ephemeral_port_low()
-    if above > 65535:
+    if above < 1024:
+        above_reason = "below 1024"
+    elif above > 65535:
         above_reason = "above 65535"
     elif above >= ephemeral_low:
         above_reason = f"not below the ephemeral range start {ephemeral_low}"
