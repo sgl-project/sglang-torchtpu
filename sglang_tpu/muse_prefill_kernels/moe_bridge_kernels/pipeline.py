@@ -2817,7 +2817,16 @@ def fused_moe_full_bridge_and_ffn(
                         or (
                             ep_size == 16
                             and (
-                                (_pipe_chunks_spec == "auto" and t_local < 4096)
+                                (
+                                    _pipe_chunks_spec == "auto"
+                                    and t_local < 4096
+                                    and not (
+                                        t_local in (2048, 3072)
+                                        and next_in_gather_rows == 0
+                                        and not _has_topk_prune
+                                        and not ep_tp2_mode
+                                    )
+                                )
                                 or (
                                     not _pipe_chunks_spec
                                     and envs.SGLANG_TPU_MUSE_KERNEL_XOR1_AG_MOE.get()
@@ -2861,6 +2870,10 @@ def fused_moe_full_bridge_and_ffn(
                 _overlap_chunks = (2048, 3072, 3072)
             elif ep_size >= 16 and t_local == 4096:
                 _overlap_chunks = (2048, 2048)
+            elif ep_size >= 16 and t_local == 3072:
+                _overlap_chunks = (1024, 2048)
+            elif ep_size >= 16 and t_local == 2048:
+                _overlap_chunks = (512, 1536)
             elif ep_size == 8 and t_local >= 8192 and (t_local % 256) == 0:
                 _overlap_chunks = (t_local // 2, t_local // 2)
             else:
