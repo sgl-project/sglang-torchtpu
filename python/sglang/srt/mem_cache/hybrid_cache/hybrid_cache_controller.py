@@ -771,7 +771,21 @@ class HybridCacheController(BaseHiCacheController):
         if allocation is None:
             return None
         host_indices, pool_transfers = allocation
+        self.enqueue_host_write(
+            device_indices, host_indices, pool_transfers, node_id, priority, flush
+        )
+        return host_indices
 
+    def enqueue_host_write(
+        self,
+        device_indices,
+        host_indices,
+        pool_transfers,
+        node_id,
+        priority=None,
+        flush=True,
+    ):
+        """Submit a write after the caller has reserved the anchor and side pools."""
         self.write_queue.append(
             CacheOperation(
                 host_indices,
@@ -783,7 +797,6 @@ class HybridCacheController(BaseHiCacheController):
         )
         if flush:
             self.start_writing()
-        return host_indices
 
     def _uses_shared_host_domain(
         self, extra_pools: Optional[list[PoolTransfer]]

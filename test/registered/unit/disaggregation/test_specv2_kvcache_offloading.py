@@ -9,7 +9,7 @@ Requires: torch, sglang (run in an environment with sglang installed)
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 from weakref import WeakKeyDictionary as WeakKeyDict
 
 import torch
@@ -139,6 +139,54 @@ class TestReleaseFinishedReq(unittest.TestCase):
         super().setUp()
         # The release reads the published spec and serving config.
         enter_scope(self, published_topology())
+
+    def test_sharded_page_at_prompt_generation_boundary(self):
+        # A 512-token rank-local shard belongs to a 1,024-token storage key.
+        pool = MagicMock()
+        pool.req_to_token = torch.arange(4096).unsqueeze(0)
+        allocator = MagicMock(hands_out_virtual_ids=True)
+        tree = MagicMock(page_size=1024)
+        controller = MagicMock(get_hash_str=get_hash_str)
+        controller.write.side_effect = lambda device_indices, **kw: device_indices
+        stack = SimpleNamespace(
+            host_pool_group=MagicMock(), cache_controller=controller
+        )
+        with (
+            patch("torch.distributed.get_world_size", return_value=1),
+            patch(
+                "sglang.srt.disaggregation.decode_kvcache_offload_manager.build_unified_host_stack",
+                return_value=stack,
+            ) as build,
+        ):
+            manager = DecodeKVCacheOffloadManager(
+                pool, allocator, MagicMock(), tree, MagicMock()
+            )
+        self.assertEqual(build.call_args.kwargs["params"].page_size, tree.page_size)
+        manager._resolve_offload_transfers = lambda ids: (ids, [])
+
+        req = _make_mock_req(0, 4096, 4096, origin_len=1536)
+        req.output_ids = list(range(1536, 2048))
+        self.assertFalse(manager.offload_kv_cache(req))
+        controller.write.assert_not_called()
+        req.output_ids.append(2048)
+        self.assertTrue(manager.offload_kv_cache(req))
+        controller.ack_write_queue = [HiCacheAck(None, _FinishedEvent(), [1])]
+        manager._check_offload_progress(1)
+        keys = get_storage_hash_str(RadixKey(list(range(2048))), page_size=1024)
+        self.assertEqual(
+            controller.write_storage.call_args.kwargs["hash_value"], keys[1:]
+        )
+        self.assertEqual(
+            controller.write_storage.call_args.args[1], list(range(1024, 2048))
+        )
+        req.output_ids.extend(range(2049, 3073))
+        self.assertTrue(manager.offload_kv_cache(req))
+        controller.ack_write_queue = [HiCacheAck(None, _FinishedEvent(), [2])]
+        manager._check_offload_progress(1)
+        keys = get_storage_hash_str(RadixKey(list(range(3072))), page_size=1024)
+        self.assertEqual(
+            controller.write_storage.call_args.kwargs["hash_value"], keys[2:]
+        )
 
     def test_decode_offload_hash_chain_matches_prefill(self):
         """Decode pages must keep the prefill namespace across offload chunks."""

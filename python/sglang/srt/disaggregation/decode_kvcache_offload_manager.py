@@ -39,7 +39,6 @@ from sglang.srt.mem_cache.memory_pool import (
 from sglang.srt.mem_cache.utils import storage_namespace_seed
 from sglang.srt.runtime_context import (
     get_memory,
-    get_schedule,
     get_serving,
 )
 
@@ -65,7 +64,8 @@ class DecodeKVCacheOffloadManager:
     ) -> None:
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
-        self.page_size = get_schedule().page_size
+        # Prefill hashes logical pages. Under DCP each rank stores only a shard.
+        self.page_size = tree_cache.page_size
         self.request_counter = 0
         self.tree_cache = tree_cache
         self.request_retirer = request_retirer
@@ -91,6 +91,22 @@ class DecodeKVCacheOffloadManager:
                 )
 
         self.kv_cache = self.token_to_kv_pool_allocator.get_kvcache()
+        self._init_host_pools(hicache_storage_backend_extra_config)
+
+        self.ongoing_offload = {}
+        self.ongoing_backup = {}
+        # Keyed by Req identity (rids can be reused while a D2H copy is still
+        # in flight); weak keys so a dropped Req is never pinned here.
+        self.offloaded_state: WeakKeyDict[Req, OffloadedState] = WeakKeyDict()
+        self.offload_inflight: WeakKeyDict[Req, int] = WeakKeyDict()
+        # Finished requests whose release waits for their offloads in flight.
+        self.offloading_reqs = IndexedReqList(ListKind.PD_OFFLOADING)
+        logger.info("Enable offload kv cache for decode side")
+
+    def bind_kv_free_fence(self, fence) -> None:
+        """Backends with asynchronous device reads can order them against page reuse."""
+
+    def _init_host_pools(self, hicache_storage_backend_extra_config):
         router = self.kv_cache.layer_router
         # A unified pool's window sub-pool: its pages are bound per virtual page.
         self._unified_window = (
@@ -103,7 +119,7 @@ class DecodeKVCacheOffloadManager:
                 req_to_token_pool=self.req_to_token_pool,
                 token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
                 page_size=self.page_size,
-                tp_cache_group=tp_group,
+                tp_cache_group=self.tp_group,
             )
             stack = build_unified_host_stack(
                 storage=self.token_to_kv_pool_allocator.storage,
@@ -127,23 +143,13 @@ class DecodeKVCacheOffloadManager:
                 token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
                 mem_pool_host=self.decode_host_mem_pool,
                 page_size=self.page_size,
-                tp_group=tp_group,
+                tp_group=self.tp_group,
                 io_backend=get_memory().hicache_io_backend,
                 load_cache_event=threading.Event(),
                 storage_backend=get_memory().hicache_storage_backend,
                 model_name=get_serving().served_model_name,
                 storage_backend_extra_config=hicache_storage_backend_extra_config,
             )
-
-        self.ongoing_offload = {}
-        self.ongoing_backup = {}
-        # Keyed by Req identity (rids can be reused while a D2H copy is still
-        # in flight); weak keys so a dropped Req is never pinned here.
-        self.offloaded_state: WeakKeyDict[Req, OffloadedState] = WeakKeyDict()
-        self.offload_inflight: WeakKeyDict[Req, int] = WeakKeyDict()
-        # Finished requests whose release waits for their offloads in flight.
-        self.offloading_reqs = IndexedReqList(ListKind.PD_OFFLOADING)
-        logger.info("Enable offload kv cache for decode side")
 
     def request_lists(self) -> Dict[ListKind, ReqList]:
         return {ListKind.PD_OFFLOADING: self.offloading_reqs}
@@ -206,9 +212,16 @@ class DecodeKVCacheOffloadManager:
             return False
 
         # Prefill side offloads page-aligned origin_input_ids, decode side offloads the incremental part
-        all_tokens = req.origin_input_ids + req.output_ids[:-1]
         prefill_offloaded_len = self._prefill_offloaded_len(req)
         state = self.offloaded_state.get(req)
+        start = prefill_offloaded_len + (state.inc_len if state is not None else 0)
+        prompt_len = len(req.origin_input_ids)
+        available = (
+            min(prompt_len + len(req.output_ids) - 1, req.owned_kv_len()) - start
+        )
+        if available < self.offload_stride:
+            return False
+        end = start + available // self.offload_stride * self.offload_stride
         if state is None:
             prefill_hashes = self._compute_prefix_hash(
                 req, req.origin_input_ids[:prefill_offloaded_len]
@@ -218,19 +231,10 @@ class DecodeKVCacheOffloadManager:
             )
             state = OffloadedState(last_hash=last_prefill_hash)
             self.offloaded_state[req] = state
-        incremental_total = len(all_tokens) - prefill_offloaded_len
-        incremental_new = incremental_total - state.inc_len
-        incremental_aligned_len = (
-            incremental_new // self.offload_stride * self.offload_stride
+        incremental_tokens = (
+            req.origin_input_ids[start:end]
+            + req.output_ids[max(0, start - prompt_len) : end - prompt_len]
         )
-
-        if incremental_aligned_len == 0:
-            return False
-
-        # Extract incremental tokens and indices for the newly available chunk
-        start = prefill_offloaded_len + state.inc_len
-        end = start + incremental_aligned_len
-        incremental_tokens = all_tokens[start:end]
         incremental_indices = token_indices[start:end].to(torch.int64)
         device_indices, pool_transfers = self._resolve_offload_transfers(
             incremental_indices
@@ -245,11 +249,7 @@ class DecodeKVCacheOffloadManager:
         # Asynchronously offload incremental KV cache from device to host
         self.request_counter += 1
         ack_id = self.request_counter
-        host_indices = self.cache_controller.write(
-            device_indices=device_indices,
-            node_id=ack_id,
-            extra_pools=pool_transfers,
-        )
+        host_indices = self._write_pages(device_indices, ack_id, pool_transfers)
         if host_indices is None:
             logger.error(f"Not enough host memory for request {req.rid}")
             return False
@@ -262,8 +262,16 @@ class DecodeKVCacheOffloadManager:
             time.time(),
             pool_transfers,
         )
-        state.inc_len += incremental_aligned_len
+        state.inc_len += end - start
         return True
+
+    def _write_pages(self, device_indices, ack_id, pool_transfers):
+        return self.cache_controller.write(
+            device_indices=device_indices, node_id=ack_id, extra_pools=pool_transfers
+        )
+
+    def _ready_writes(self):
+        return len(self.cache_controller.ack_write_queue)
 
     def check_offload_progress(self):
         """Check the progress of offload from device to host and backup from host to storage."""
@@ -271,7 +279,7 @@ class DecodeKVCacheOffloadManager:
 
         qsizes = torch.tensor(
             [
-                len(cc.ack_write_queue),
+                self._ready_writes(),
                 cc.ack_backup_queue.qsize(),
             ],
             dtype=torch.int,
