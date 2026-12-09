@@ -79,7 +79,14 @@ class KVWorld:
     cold value of its token, so a reused slot can be checked against a
     recompute. Subclasses drive the request lifecycle."""
 
-    def __init__(self, *, full_tokens: int, swa_tokens: int, pin_python: bool = True):
+    def __init__(
+        self,
+        *,
+        full_tokens: int,
+        swa_tokens: int,
+        pin_python: bool = True,
+        swa_page_size: int | None = None,
+    ):
         set_global_server_args_for_scheduler(
             ServerArgs(model_path="dummy", page_size=PAGE)
         )
@@ -105,7 +112,10 @@ class KVWorld:
             device="cpu",
             kvcache=self.kv_pool,
             need_sort=False,
+            swa_page_size=swa_page_size,
         )
+        # The window page: a finer one takes window rows as tokens arrive.
+        self.swa_page = swa_page_size or PAGE
         # As the cache builder does: the storage owns the window's kept tail.
         kv_storage_of(self.req_to_token_pool, self.allocator).bind_window_retention(
             WINDOW, None
@@ -153,7 +163,8 @@ class KVWorld:
             if a.release_pages is None or len(a.release_pages) == 0
             else torch.cat((a.free_pages, a.release_pages))
         )
-        slots = (pages.view(-1, 1) * PAGE + torch.arange(PAGE).view(1, -1)).view(-1)
+        ps = self.swa_page
+        slots = (pages.view(-1, 1) * ps + torch.arange(ps).view(1, -1)).view(-1)
         for buf in self.kv_pool.swa_kv_pool.k_buffer:
             buf[slots] = POISON
 
@@ -170,11 +181,17 @@ class KVWorld:
         self.allocator.evict_to_free_tokens(self.cache, aligned)
         a = self.allocator
         full = a.full_attn_allocator.alloc(aligned)
-        swa = a.swa_attn_allocator.alloc(aligned)
-        assert full is not None and swa is not None, "pool exhausted"
-        a.set_full_to_swa_mapping(full, swa)
+        assert full is not None, "pool exhausted"
+        self._map_window(
+            full[: (n + self.swa_page - 1) // self.swa_page * self.swa_page]
+        )
         self._write(full[:n], tokens, start)
         return full[:n]
+
+    def _map_window(self, full: torch.Tensor) -> None:
+        swa = self.allocator.swa_attn_allocator.alloc(len(full))
+        assert swa is not None, "pool exhausted"
+        self.allocator.set_full_to_swa_mapping(full, swa)
 
     # -- request lifecycle
     def _next_token(self, req: Req) -> int:
@@ -191,6 +208,8 @@ class KVWorld:
         else:
             prev = self.req_to_token_pool.req_to_token[row, pos - 1].to(torch.int64)
             full = (prev + 1).view(1)
+            if pos % self.swa_page == 0:
+                self._map_window(full + torch.arange(self.swa_page))
             self._write(full, [tok], pos)
         self.req_to_token_pool.write((row, slice(pos, pos + 1)), full)
         req.kv.kv_committed_len = req.kv.kv_allocated_len = pos + 1

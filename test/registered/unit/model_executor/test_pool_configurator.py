@@ -112,6 +112,8 @@ def _make_model_runner(
     mr.dp_size = 1
     mr.page_size = page_size
     mr.pool_page_size = page_size
+    mr.swa_widening = 1
+    mr.swa_alloc_page_size = page_size
     mr.kv_full_layout = None
     mr.mambaish_config = mambaish_config
     mr.is_hybrid_swa = is_hybrid_swa
@@ -2690,6 +2692,8 @@ class TestOutOfTreeHybridSwaRouting(CustomTestCase):
             _build_mtp_kv_shard_pool=MagicMock(return_value=None),
             _page_major_enabled=lambda: False,
             _resolve_kv_pool_class=lambda *, kind, default: default,
+            swa_widening=1,
+            swa_alloc_page_size=64,
         )
 
     def _sizes(self):

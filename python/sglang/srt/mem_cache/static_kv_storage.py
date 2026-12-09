@@ -18,6 +18,7 @@ import msgspec
 import torch
 
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
+from sglang.srt.mem_cache.allocator.swa import window_page_size_of
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.kv.advance import (
     TrackingAdvance,
@@ -215,7 +216,11 @@ class StaticKVStorage:
             )
         if sub_pool not in (self.owner, _WINDOW):
             raise KeyError(sub_pool)
-        page_size = allocator.page_size
+        page_size = (
+            window_page_size_of(allocator)
+            if sub_pool == _WINDOW
+            else allocator.page_size
+        )
         pool = allocator.get_kvcache()
         request_window = pool.request_window if sub_pool == _WINDOW else None
         begin = token_start
@@ -448,6 +453,7 @@ class StaticKVStorage:
         eviction_interval: int = 1,
         tracking: Optional[TrackingAdvance] = None,
         window_sub_pool: Optional[str] = None,
+        retire_page_size: Optional[int] = None,
     ) -> None:
         if tracking is not None:
             advance_tracking(self, req, tracking)
@@ -460,7 +466,7 @@ class StaticKVStorage:
             req,
             frontier,
             sliding_window_size=window,
-            page_size=self._allocator.page_size,
+            page_size=retire_page_size or window_page_size_of(self._allocator),
             req_to_token_pool=self.requests,
             token_to_kv_pool_allocator=self._allocator,
             supports_prefix_sharing=shares_prefixes,
@@ -842,6 +848,9 @@ class StaticKVStorage:
         self, seq_len: int, *, keep_insert_boundary: bool
     ) -> Dict[str, int]:
         """See `KVStorage.window_tails`."""
+        # The full page even when the window pool pages finer: P/D decode
+        # preallocation needs tails that start on a full page, and a full page
+        # boundary is a window page boundary too.
         page_size = self._allocator.page_size
         return {
             name: window_tail_len(

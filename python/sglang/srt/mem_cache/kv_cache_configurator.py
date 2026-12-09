@@ -40,6 +40,7 @@ from sglang.srt.configs.model_config import (
     uses_compressed_kv_attention,
 )
 from sglang.srt.environ import envs
+from sglang.srt.layers.cp.base import is_cp_sharded_padded
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     get_kv_cache_quant_method,
     resolve_kv_cache_quant,
@@ -62,6 +63,7 @@ from sglang.srt.mem_cache.allocator.swa import (
     PureSWATokenToKVPoolAllocator,
     SWATokenToKVPoolAllocator,
     is_swa_req_ring,
+    window_page_size_of,
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     DeepSeekV4TokenToKVPool,
@@ -115,6 +117,7 @@ from sglang.srt.runtime_context import (
     get_model,
     get_parallel,
     get_schedule,
+    get_serving,
     get_spec,
     mamba_cache_chunk_size,
     max_speculative_num_draft_tokens,
@@ -769,6 +772,105 @@ class KVCacheConfigurator:
     def pool_page_size(self) -> int:
         return get_schedule().page_size * self.loc_space_scale
 
+    @property
+    def swa_widening(self) -> int:
+        """How many allocator locations one per-rank SWA row stands for:
+        attn_dcp_size on a platform whose DCP widens every KV pool."""
+        if current_platform.dcp_shards_every_kv_pool():
+            return get_parallel().attn_dcp_size
+        return 1
+
+    @property
+    def swa_alloc_page_size(self) -> int:
+        """The SWA sub-allocator's page, in allocator locations: what
+        ``SRTPlatform.swa_window_page_size`` answers for the configured
+        attention backends, the full allocator's page by default."""
+        return current_platform.swa_window_page_size(
+            attention_backends=attention_backends(),
+            full_page_size=get_schedule().page_size * self.swa_widening,
+        )
+
+    def _check_finer_swa_page(self, swa_page_size: int) -> None:
+        """Refuse what a window page finer than the full page does not handle.
+
+        Only the unified radix tree on its Python core aligns a request's window
+        cursor to its full page before an insert; host and external tiers copy
+        window KV in full pages; speculative decoding allocates window rows with
+        the full side; a streaming-session rewind keeps its partial full page
+        and reuses the row without the window pages past it; the tail release
+        has no rank-local conversion for CP-sharded padded rows. P/D runs only
+        where the platform waives it for its transfer backend
+        (SRTPlatform.swa_window_page_pd_transfer); even then the KV checksum,
+        the decode radix cache and host-pool retraction read window rows at
+        the full page.
+        """
+        what = f"SWA page {swa_page_size} finer than the full page"
+        if swa_page_size % self.swa_widening:
+            # A DCP-widened location's rank is loc % dcp, so a window page must
+            # start on a stripe of every rank.
+            raise ValueError(
+                f"{what} must be a multiple of the DCP widening {self.swa_widening}"
+            )
+        self._check_finer_swa_page_pd(what)
+        if is_cp_sharded_padded():
+            raise ValueError(f"{what} does not support a CP-sharded padded KV layout")
+        memory = get_memory()
+        if not memory.disable_radix_cache:
+            tiers = {
+                "--enable-hierarchical-cache": memory.enable_hierarchical_cache,
+                "--enable-lmcache": memory.enable_lmcache,
+                "--enable-flexkv": memory.enable_flexkv,
+                "--enable-unified-cache-external-linker": (
+                    memory.enable_unified_cache_external_linker
+                ),
+                "--enable-session-radix-cache": memory.enable_session_radix_cache,
+                "--radix-cache-backend": bool(memory.radix_cache_backend),
+            }
+            for flag, enabled in tiers.items():
+                if enabled:
+                    raise ValueError(
+                        f"{what} does not support {flag} with the radix cache on"
+                    )
+        if get_spec().speculative_algorithm is not None:
+            raise ValueError(f"{what} does not support speculative decoding")
+        if get_serving().enable_streaming_session:
+            raise ValueError(f"{what} does not support --enable-streaming-session")
+
+    @staticmethod
+    def _check_finer_swa_page_pd(what: str) -> None:
+        disagg = get_disagg()
+        if disagg.disaggregation_mode == "null":
+            return
+        backend = disagg.disaggregation_transfer_backend
+        # The in-tree transfer backends stride the window buffer at the full page.
+        if not current_platform.swa_window_page_pd_transfer(transfer_backend=backend):
+            raise ValueError(
+                f"{what} does not support P/D over "
+                f"--disaggregation-transfer-backend {backend}"
+            )
+        # Each of these reads or moves window rows at the full page; a role
+        # switch keeps the flags without rerunning this check.
+        refused = {
+            "--disaggregation-enable-kv-checksum": (
+                disagg.disaggregation_enable_kv_checksum
+            ),
+            "--disaggregation-decode-enable-radix-cache": (
+                disagg.disaggregation_decode_enable_radix_cache
+            ),
+            "--disaggregation-decode-enable-offload-kvcache": (
+                disagg.disaggregation_decode_enable_offload_kvcache
+            ),
+            "--enable-pd-role-switch": disagg.enable_pd_role_switch,
+            # An unset backup can resolve to host_pool after the pools exist.
+            "--disaggregation-decode-retraction-backup other than none": (
+                disagg.disaggregation_mode == "decode"
+                and disagg.disaggregation_decode_retraction_backup != "none"
+            ),
+        }
+        for flag, enabled in refused.items():
+            if enabled:
+                raise ValueError(f"{what} does not support {flag}")
+
     def _derive_pool_sizes(self, *, config: MemoryPoolConfig) -> _PoolSizes:
         max_total_num_tokens = config.max_total_num_tokens
         max_running_requests = config.max_running_requests
@@ -789,12 +891,12 @@ class KVCacheConfigurator:
 
         # On TPU the hybrid-SWA two-pool KV cache miscompiles under
         # torch.compile unless the SWA sub-pool's allocatable page count is a
-        # multiple of the sublane tiling factor (8). The pool size is derived
-        # from leftover HBM, which lands on arbitrary page counts (e.g.
-        # gpt-oss-20b tp=8 -> 819 pages); at a non-8-aligned count the compiled
-        # decode read of the SWA pool returns wrong K/V. Round the SWA pool
-        # down to an 8-page-aligned size (costs at most 7 pages and keeps the
-        # window-ring HBM savings).
+        # multiple of the sublane tiling factor (swa_pool_page_multiple, 8 on
+        # TPU). The pool size is derived from leftover HBM, which lands on
+        # arbitrary page counts (e.g. gpt-oss-20b tp=8 -> 819 pages); at an
+        # unaligned count the compiled decode read of the SWA pool returns
+        # wrong K/V. Round the SWA pool down to an 8-page-aligned size (costs
+        # at most 7 pages and keeps the window-ring HBM savings).
         # Below 8 pages there is no aligned size to round down to, so the pool
         # cannot satisfy the constraint at all. Falling through would leave it
         # unaligned -- the exact state this block exists to prevent -- and the
@@ -804,14 +906,16 @@ class KVCacheConfigurator:
         # on the RPA decode path, but nothing establishes that the other TPU
         # backends are exempt, and the cost of refusing a working config is a
         # startup error while the cost of missing one is a silent hang.
-        if self.device == "tpu" and swa_max_total_num_tokens is not None:
-            align_tokens = self.pool_page_size * 8
+        page_multiple = current_platform.swa_pool_page_multiple()
+        if page_multiple > 1 and swa_max_total_num_tokens is not None:
+            align_tokens = self.pool_page_size * page_multiple
             aligned = (swa_max_total_num_tokens // align_tokens) * align_tokens
             if aligned == 0:
                 raise ValueError(
                     "[hybrid-SWA] SWA pool is "
                     f"{swa_max_total_num_tokens // self.pool_page_size} pages "
-                    f"({swa_max_total_num_tokens} tokens), below the 8-page "
+                    f"({swa_max_total_num_tokens} tokens), below the "
+                    f"{page_multiple}-page "
                     "minimum required for correct torch.compile decode on TPU. "
                     f"Raise the SWA pool to at least {align_tokens} tokens; "
                     "which knob works depends on how it was sized. A ratio-sized "
@@ -829,7 +933,8 @@ class KVCacheConfigurator:
                 logger.info(
                     "[hybrid-SWA] aligning swa_max_total_num_tokens "
                     f"{swa_max_total_num_tokens} -> {aligned} "
-                    "(SWA page count must be a multiple of 8 for correct "
+                    "(SWA page count must be a multiple of "
+                    f"{page_multiple} for correct "
                     "torch.compile decode on TPU)"
                 )
                 swa_max_total_num_tokens = aligned
@@ -3365,6 +3470,12 @@ class KVCacheConfigurator:
     ) -> BaseTokenToKVPoolAllocator:
         # Initialize token_to_kv_pool_allocator
         need_sort = get_disagg().disaggregation_mode in ("decode", "prefill")
+        finer_swa_page_size = None
+        if token_to_kv_pool_allocator is None and self.is_hybrid_swa:
+            swa_page_size = self.swa_alloc_page_size
+            if swa_page_size != get_schedule().page_size * self.swa_widening:
+                self._check_finer_swa_page(swa_page_size)
+                finer_swa_page_size = swa_page_size
         if token_to_kv_pool_allocator is None:
             if current_platform.is_tpu() and not self.is_hybrid_swa:
                 # Hybrid SWA on TPU takes the unified arm below or falls through
@@ -3483,11 +3594,7 @@ class KVCacheConfigurator:
                     # space of the TPU arm above: physical slot is
                     # loc // attn_dcp_size, physical page is
                     # loc // (page_size * attn_dcp_size).
-                    widening = (
-                        get_parallel().attn_dcp_size
-                        if current_platform.dcp_shards_every_kv_pool()
-                        else 1
-                    )
+                    widening = self.swa_widening
                     token_to_kv_pool_allocator = SWATokenToKVPoolAllocator(
                         sizes.full_max_total_num_tokens * widening,
                         sizes.swa_max_total_num_tokens * widening,
@@ -3497,6 +3604,7 @@ class KVCacheConfigurator:
                         kvcache=token_to_kv_pool,
                         need_sort=need_sort,
                         req_to_token_pool=req_to_token_pool,
+                        swa_page_size=self.swa_alloc_page_size,
                     )
                 else:
                     if get_memory().enable_hisparse:
@@ -3562,6 +3670,16 @@ class KVCacheConfigurator:
             # free(req) can release c4/c128 pool pages alongside the slot.
             if hasattr(req_to_token_pool, "register_dsv4_allocator"):
                 req_to_token_pool.register_dsv4_allocator(token_to_kv_pool_allocator)
+            if (
+                finer_swa_page_size is not None
+                and window_page_size_of(token_to_kv_pool_allocator)
+                != finer_swa_page_size
+            ):
+                raise ValueError(
+                    f"SWA page {finer_swa_page_size} finer than the full page: "
+                    f"{type(token_to_kv_pool_allocator).__name__} pages the "
+                    "window pool with the full side"
+                )
 
         else:
             assert self.is_draft_worker

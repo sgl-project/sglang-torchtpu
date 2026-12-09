@@ -1867,6 +1867,11 @@ class TpuSRTPlatform(SRTPlatform):
         # host-resident req_to_token table hands its segment frees host indices.
         return True
 
+    def swa_pool_page_multiple(self) -> int:
+        # torch.compile decode needs the SWA pool's page count to be a multiple
+        # of the sublane tiling factor; KVCacheConfigurator floors the pool to it.
+        return 8
+
     def supports_overlap_streams(self) -> bool:
         # torch_tpu serialises all device work on a single implicit PJRT queue:
         # cross-stream ordering (wait_stream / wait_event) is a no-op and a

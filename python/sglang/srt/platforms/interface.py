@@ -533,6 +533,35 @@ class SRTPlatform(DeviceMixin):
         so SWA segment frees require host indices."""
         return False
 
+    def swa_pool_page_multiple(self) -> int:
+        """The page count a hybrid-SWA window pool must be a multiple of: a
+        request-cap pool rounds up to it, a ratio-sized pool rounds down."""
+        return 1
+
+    def swa_window_page_size(
+        self, *, attention_backends: tuple, full_page_size: int
+    ) -> int:
+        """The hybrid-SWA window sub-allocator's page, in allocator locations.
+
+        Return a page finer than ``full_page_size`` (it must divide it) only when
+        every backend in ``attention_backends`` (the prefill, decode pair) looks up
+        each window page through its own ``full_to_swa_index_mapping`` slot. A
+        backend that reads one slot per full page serves wrong window KV under a
+        finer page. The pair is the target's; a finer page refuses speculative
+        decoding at startup.
+        """
+        return full_page_size
+
+    def swa_window_page_pd_transfer(self, *, transfer_backend: str) -> bool:
+        """Whether P/D over ``transfer_backend`` serves the finer window page
+        that ``swa_window_page_size`` returns: transfers, decode preallocation
+        and accounting at that page. The in-tree transfer backends stride the
+        window buffer at the full page, so a finer page refuses P/D unless the
+        platform waives it here. The in-tree decode queue still charges window
+        preallocations at the full page, which over-reserves but stays safe.
+        """
+        return False
+
     # ------------------------------------------------------------------
     # Initialization
     # ------------------------------------------------------------------

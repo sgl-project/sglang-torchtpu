@@ -1386,8 +1386,18 @@ class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
         super().__init__(kvc)
         assert self._full_layers_num > 0
 
+        # With a window page finer than the full one, the cap counts allocator
+        # locations at that page; the pool is sized in per-rank rows, each
+        # standing for swa_widening of them (TPU DCP), and _derive_pool_sizes
+        # floors the pool to the platform's page multiple, so the rows round up
+        # to one. Equal pages keep the cap as it was sized before.
+        finer = kvc.swa_alloc_page_size != kvc.page_size * kvc.swa_widening
+        self._swa_widening = kvc.swa_widening if finer else 1
+        self._swa_row_align_pages = (
+            current_platform.swa_pool_page_multiple() if finer else 1
+        )
         self._swa_cap = compute_swa_request_cap(
-            page_size=kvc.page_size,
+            page_size=kvc.swa_alloc_page_size if finer else kvc.page_size,
             window=kvc.sliding_window_size,
             attn_dp_size=kvc.attn_dp_size,
         )
@@ -1411,12 +1421,19 @@ class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
             return False
         return len(kvc.layer_info.full_attention_layer_ids) > 0
 
+    def _swa_cap_rows(self, page_size: int) -> int:
+        """Per-rank SWA rows that hold the cap's allocator locations."""
+        return ceil_align(
+            -(-self._swa_cap // self._swa_widening),
+            page_size * self._swa_row_align_pages,
+        )
+
     def calculate_pool_sizes(
         self, available_bytes: int, page_size: int
     ) -> MemoryPoolConfig:
         # SWA pool sized tightly from the cap; the rest of the budget goes to full.
         available_bytes -= self._dummy_page_bytes(page_size)
-        swa_tokens = ceil_align(self._swa_cap, page_size)
+        swa_tokens = self._swa_cap_rows(page_size)
         fixed_swa_bytes = swa_tokens * self._swa_cell_bytes()
         if self._enable_unified_memory and self._draft_pool_bytes_per_token() > 0:
             full_tokens = self._max_unified_full_tokens(
@@ -1445,7 +1462,7 @@ class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
         self, max_total_num_tokens: int, page_size: int
     ) -> MemoryPoolConfig:
         # Constrained max_total goes to the full pool; SWA stays at its cap.
-        swa_tokens = ceil_align(self._swa_cap, page_size)
+        swa_tokens = self._swa_cap_rows(page_size)
         full_tokens = (max_total_num_tokens // page_size) * page_size
         return self._make_pool_config(
             full_tokens, min(swa_tokens, max_total_num_tokens)

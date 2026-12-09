@@ -604,6 +604,7 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         """Give back ascending, disjoint, half-open row-position ranges
         of the ``kv`` record's row; one call keeps a shared page freed once.
         """
+        from sglang.srt.mem_cache.allocator.swa import window_page_size_of
         from sglang.srt.mem_cache.common import free_kv_row_segments
         from sglang.srt.mem_cache.kv.advance import coalesce_ranges
 
@@ -612,11 +613,17 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         # Adjacent pieces whose seam falls inside one (DCP-widened) page would
         # free that page twice; the allocator rejects that, so merge them first.
         global_page_size = self.logical_page_size
+        # The dead window span starts where retirement started it: at the
+        # window page (retire_window_rows), finer than the full one when the
+        # allocator pages its window pool finer.
+        window_page_size = (
+            global_page_size // allocator.page_size * window_page_size_of(allocator)
+        )
         free_kv_row_segments(
             allocator,
             [(row[start:end], start) for start, end in coalesce_ranges(ranges)],
             window_evicted_seqlen=kv.get_evicted_seqlen(window_sub_pool_of(allocator)),
-            window_dead_lo=kv.window_dead_lo(global_page_size),
+            window_dead_lo=kv.window_dead_lo(window_page_size),
         )
 
     @abstractmethod
