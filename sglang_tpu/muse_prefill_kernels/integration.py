@@ -1040,6 +1040,7 @@ def _build_rope_own_op(tp_size: int):
     import jax.numpy as jnp
     from jax.sharding import PartitionSpec as P
 
+    from sglang_tpu.muse_prefill_kernels.attn_kernels import entry_exit
     from sglang_tpu.moe.pallas.fused_moe_rs_op import _get_mesh
     from sglang_tpu.pallas_jax_op import cpu_export_jax_op
 
@@ -1049,7 +1050,16 @@ def _build_rope_own_op(tp_size: int):
         pos_local: jax.Array, cos_sin_128: jax.Array
     ) -> tuple[jax.Array, jax.Array]:
         pos_safe = jnp.clip(pos_local, 0, cos_sin_128.shape[0] - 1)
-        cs_local = cos_sin_128[pos_safe]
+        if pos_safe.shape[0] >= 2048:
+            cs_local = entry_exit._sc_gather_2d(
+                cos_sin_128,
+                pos_safe,
+                num_streams=2,
+                num_row_subchunks=16,
+                col_chunk_size=128,
+            )
+        else:
+            cs_local = cos_sin_128[pos_safe]
         c64, s64 = cs_local[:, :64], cs_local[:, 64:]
         return (
             jnp.concatenate([c64, c64], axis=-1),
@@ -4020,7 +4030,9 @@ class MusePrefillKernels(torch.nn.Module):
                 raise RuntimeError(
                     f"Muse sp_entry embed_col contains non-finite values on rank={tp_rank}"
                 )
-            self.register_buffer("embed_col", embed_col, persistent=False)
+            from sglang_tpu.fp8_moe import _own_storage
+
+            self.register_buffer("embed_col", _own_storage(embed_col), persistent=False)
             self.entry_op = _build_entry_op(
                 org_vocab,
                 start_is_zero=(start == 0),
@@ -4035,9 +4047,11 @@ class MusePrefillKernels(torch.nn.Module):
                 decoder.rotary_emb.sin.detach().float().repeat_interleave(2, dim=-1)
                 * self.sin_sign[None, :]
             )
+            from sglang_tpu.fp8_moe import _own_storage
+
             self.register_buffer(
                 "rope_cos_sin_128",
-                torch.cat([c64, s64], dim=-1).contiguous(),
+                _own_storage(torch.cat([c64, s64], dim=-1).contiguous()),
                 persistent=False,
             )
             self.rope_op = _build_rope_op(tp_size)

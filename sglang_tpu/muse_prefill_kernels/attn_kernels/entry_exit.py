@@ -863,7 +863,15 @@ def pallas_entry_fused_a2a_norm(
     h_dim = tp_deg * h_col
     tm = next(t for t in (128, 64, 32, 8) if t <= t_shard and t_shard % t == 0)
     n_tiles = t_shard // tm
-    hop_ds = tuple(range(tp_deg - 1, 0, -1))
+    hop_ds = (
+        (1, 2, 4, 8, 3, 5, 6, 9, 10, 12, 7, 11, 13, 14, 15)
+        if tp_deg == 16
+        else (
+            (1, 2, 4, 3, 5, 6, 7)
+            if tp_deg == 8
+            else tuple(range(tp_deg - 1, 0, -1))
+        )
+    )
     inv_h = 1.0 / float(h_dim)
     has_mask = valid_mask_2d is not None
     use_fori2 = n_tiles >= 2 and n_tiles % 2 == 0
@@ -1057,6 +1065,178 @@ def pallas_entry_fused_a2a_norm(
     )(*call_args)
 
 
+def _sc_gather_2d(
+    table: jax.Array,
+    indices: jax.Array,
+    *,
+    num_streams: int = 2,
+    num_row_subchunks: int = 16,
+    col_chunk_size: int = 512,
+    unpack_col_chunk: int = 128,
+) -> jax.Array:
+    """SparseCore `pl.Indirect` 2D row gather supporting `bf16` (`packing=2`) and `f32` (`packing=1`)."""
+    if table.ndim != 2 or indices.ndim != 1 or indices.size == 0:
+        return table[indices]
+    if table.dtype not in (jnp.bfloat16, jnp.float32):
+        return table[indices]
+    try:
+        sc_info = pltpu.get_tpu_info().sparse_core
+    except Exception:
+        sc_info = None
+    if sc_info is None:
+        return table[indices]
+    v_rows, h_col = table.shape
+    col_size = min(col_chunk_size, h_col)
+    if h_col % col_size != 0 or col_size % unpack_col_chunk != 0:
+        return table[indices]
+
+    from jax.experimental.pallas import tpu_sc as plsc
+    from sglang_tpu.moe.pallas.sparse_core import core_map_helper
+
+    out_size = indices.size
+    packing = 32 // jax.dtypes.itemsize_bits(table.dtype)
+    if v_rows % packing != 0:
+        table = jnp.pad(table, ((0, packing - (v_rows % packing)), (0, 0)))
+
+    num_lanes = sc_info.num_lanes
+    num_cores = sc_info.num_cores * sc_info.num_subcores
+    eff_streams = min(num_streams, max(1, out_size // (num_lanes * num_cores)))
+    eff_subchunks = num_row_subchunks
+    while eff_subchunks > eff_streams and (num_lanes * eff_subchunks * num_cores > out_size):
+        eff_subchunks //= 2
+    if eff_subchunks % eff_streams != 0:
+        eff_subchunks = eff_streams
+
+    row_subchunk_size = num_lanes
+    row_chunk_size = row_subchunk_size * eff_subchunks
+    block_size = row_chunk_size * num_cores
+    out_pad_size = ((out_size + block_size - 1) // block_size) * block_size - out_size
+    if out_pad_size:
+        indices = jnp.pad(indices, ((0, out_pad_size)))
+    num_blocks = (out_size + out_pad_size) // block_size
+    num_cols = h_col // col_size
+    n_steps = eff_subchunks // eff_streams
+
+    def main_kernel(in_hbm_ref, idx_hbm_ref, out_hbm_ref):
+        core_index = lax.axis_index(("core", "subcore"))
+        in_hbm_i32 = in_hbm_ref.bitcast(jnp.int32)
+        out_hbm_i32 = out_hbm_ref.bitcast(jnp.int32)
+
+        def inner_pipeline(*refs):
+            idx_ref = refs[-1]
+            r = pl.program_id(0)
+            g_refs = refs[:eff_streams]
+            out_ref = refs[eff_streams]
+            for s in range(eff_streams):
+                out_row_off = s * (num_lanes // packing)
+                if packing == 1:
+                    def _col_loop_1(col_base, g_s=g_refs[s], o_off=out_row_off):
+                        csl = pl.ds(col_base, unpack_col_chunk)
+                        out_ref[pl.ds(o_off, num_lanes), csl] = g_s[:, csl]
+
+                    plsc.parallel_loop(0, col_size, step=unpack_col_chunk)(_col_loop_1)
+                else:
+                    subchunk_idx = r * eff_streams + s
+                    subchunk_ids = idx_ref[
+                        pl.ds(subchunk_idx * row_subchunk_size, row_subchunk_size)
+                    ]
+                    idx_rem = jnp.bitwise_and(subchunk_ids, 1)
+
+                    def _col_loop_2(
+                        col_base, g_s=g_refs[s], idx_r=idx_rem, o_off=out_row_off
+                    ):
+                        csl = pl.ds(col_base, unpack_col_chunk)
+                        for i in range(num_lanes // packing):
+                            packed = jnp.zeros((1, unpack_col_chunk), dtype=jnp.int32)
+                            for j in range(packing):
+                                k = i * packing + j
+                                dshift = jnp.left_shift(idx_r[k], 4)
+                                val = jnp.bitwise_and(
+                                    jnp.bitwise_right_shift(
+                                        g_s[pl.ds(k, 1), csl], dshift
+                                    ),
+                                    0xFFFF,
+                                )
+                                packed = jnp.bitwise_or(
+                                    packed, jnp.left_shift(val, j * 16)
+                                )
+                            out_ref[pl.ds(o_off + i, 1), csl] = packed
+
+                    plsc.parallel_loop(0, col_size, step=unpack_col_chunk)(_col_loop_2)
+
+        def outer_pipeline(idx_ref):
+            b = pl.program_id(0)
+            base_step = (b * num_cores + core_index) * n_steps
+
+            def _step_fn(*step_refs):
+                return inner_pipeline(*step_refs, idx_ref)
+
+            shift = 0 if packing == 1 else 1
+            in_specs = tuple(
+                pl.BlockSpec(
+                    (pl.Indirect(row_subchunk_size), col_size),
+                    lambda r, c, s=s: (
+                        jnp.bitwise_right_shift(
+                            idx_ref[
+                                pl.ds(
+                                    (r * eff_streams + s) * row_subchunk_size,
+                                    row_subchunk_size,
+                                )
+                            ],
+                            shift,
+                        )
+                        if shift
+                        else idx_ref[
+                            pl.ds(
+                                (r * eff_streams + s) * row_subchunk_size,
+                                row_subchunk_size,
+                            )
+                        ],
+                        c,
+                    ),
+                )
+                for s in range(eff_streams)
+            )
+            out_spec = pl.BlockSpec(
+                (eff_streams * (num_lanes // packing), col_size),
+                lambda r, c: (base_step + r, c),
+            )
+            pltpu.emit_pipeline(
+                _step_fn,
+                grid=(n_steps, num_cols),
+                in_specs=in_specs,
+                out_specs=out_spec,
+            )(*[in_hbm_i32] * eff_streams, out_hbm_i32)
+
+        pltpu.emit_pipeline(
+            outer_pipeline,
+            grid=(num_blocks,),
+            in_specs=pl.BlockSpec(
+                (row_chunk_size,),
+                lambda b: (b * num_cores + core_index,),
+            ),
+        )(idx_hbm_ref)
+
+    vector_mesh = plsc.VectorSubcoreMesh(
+        num_cores=sc_info.num_cores,
+        num_subcores=sc_info.num_subcores,
+        core_axis_name="core",
+        subcore_axis_name="subcore",
+    )
+    out = core_map_helper.kernel(
+        main_kernel,
+        out_type=jax.ShapeDtypeStruct((out_size + out_pad_size, h_col), table.dtype),
+        compiler_params=pltpu.CompilerParams(
+            use_tc_tiling_on_sc=True,
+            needs_layout_passes=True,
+            disable_bounds_checks=True,
+        ),
+        mesh=vector_mesh,
+        name=f"sc_gather_p{packing}_s{eff_streams}_r{eff_subchunks}_c{col_size}",
+    )(table, indices)
+    return out[:out_size] if out_pad_size else out
+
+
 def sp_entry_col_a2a(
     input_ids: jax.Array,
     embed_col_shard: jax.Array,
@@ -1103,7 +1283,16 @@ def sp_entry_col_a2a(
         ):
             from .kernel_a1 import pallas_axis_index_1d
 
-            emb_col = embed_col_shard[safe_ids]
+            if t_total >= 1024 and t_total % 2 == 0 and h_col % 128 == 0:
+                emb_col = _sc_gather_2d(
+                    embed_col_shard,
+                    safe_ids,
+                    num_streams=2,
+                    num_row_subchunks=32,
+                    col_chunk_size=512,
+                )
+            else:
+                emb_col = embed_col_shard[safe_ids]
             me = pallas_axis_index_1d(tp_axis)[0]
             v_loc = lax.dynamic_slice_in_dim(
                 valid.astype(jnp.int32), me * t_shard, t_shard, axis=0

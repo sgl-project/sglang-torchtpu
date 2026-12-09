@@ -10116,3 +10116,104 @@ def test_w69_short_ctx_ulysses_prescale_and_gather_fp8_xor1():
         assert "stablehlo.multiply" in m_def
         assert "stablehlo.multiply" not in m_ps
         integration._ops.cache_clear()
+
+
+def test_w70_sc_gather_and_own_storage_entry_rope() -> None:
+    """Verify pre-glue-w70 SparseCore vocab/RoPE gather AOT lowering, fallback, and _own_storage wiring."""
+    import ast
+    import pathlib
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import topologies
+    from jax.sharding import Mesh
+    import numpy as np
+    import torch
+    from sglang_tpu.muse_prefill_kernels import integration
+    from sglang_tpu.muse_prefill_kernels.attn_kernels import entry_exit
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+    from sglang_tpu.pallas_jax_op import _jax_placeholders
+
+    # 1. CPU fallback parity when SparseCore info is unavailable.
+    rng = np.random.default_rng(7001)
+    tbl_bf16 = jnp.asarray(rng.standard_normal((128, 256)) * 0.25, jnp.bfloat16)
+    idx_small = jnp.asarray(rng.integers(0, 128, size=(32,), dtype=np.int32))
+    with mock.patch("jax.experimental.pallas.tpu.get_tpu_info", side_effect=RuntimeError("no tpu")):
+        got_fb = entry_exit._sc_gather_2d(tbl_bf16, idx_small)
+    np.testing.assert_array_equal(
+        np.asarray(jax.lax.bitcast_convert_type(got_fb, jnp.uint16)),
+        np.asarray(jax.lax.bitcast_convert_type(tbl_bf16[idx_small], jnp.uint16)),
+    )
+
+    # 2. TPU7x AOT MLIR verification for sp_entry_col_a2a (bf16 SC gather) & rope_own / sharded_rope_gather_128 (f32 SC gather).
+    for tp_sz, topo_name in ((16, "tpu7x=2x2x2"), (8, "tpu7x=2x2x1")):
+        topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+        mesh_t = Mesh(np.array(topo.devices).reshape(tp_sz), ("model",))
+        h_col = 8192 // tp_sz
+        integration._build_entry_op.cache_clear()
+        integration._build_rope_op.cache_clear()
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"SGLANG_TPU_MUSE_KERNEL_ENTRY_ASYNC_A2A": "1"},
+                clear=False,
+            ),
+            mock.patch("sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh", return_value=mesh_t),
+            mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
+            tpu_info_for_cpu_export(),
+        ):
+            e_op = integration._build_entry_op(201000, True, async_a2a=True, stream_bf16=True)
+            fn_e = e_op._init_fn
+            for t_tot, expect_sc in ((512, False), (8192, True), (65536, True)):
+                je = _jax_placeholders(
+                    (
+                        torch.empty((t_tot,), dtype=torch.int32),
+                        torch.empty((202048, h_col), dtype=torch.bfloat16),
+                    ),
+                    mesh=fn_e.mesh,
+                    partition_specs=fn_e.input_partition_specs,
+                )
+                with jax._src.config.export_ignore_forward_compatibility(True):
+                    m_e = fn_e.exported(*je).mlir_module()
+                assert ("sc_gather_p2_" in m_e) is expect_sc
+
+            for fn_r, is_own in (
+                (integration._build_rope_own_op(tp_sz)._init_fn, True),
+                (integration._build_rope_op(tp_sz)._init_fn, False),
+            ):
+                for t_loc, expect_sc in ((512, False), (2048, is_own), (4096, is_own)):
+                    jr = _jax_placeholders(
+                        (
+                            torch.empty((t_loc,), dtype=torch.int32),
+                            torch.empty((131072, 128), dtype=torch.float32),
+                        ),
+                        mesh=fn_r.mesh,
+                        partition_specs=fn_r.input_partition_specs,
+                    )
+                    with jax._src.config.export_ignore_forward_compatibility(True):
+                        m_r = fn_r.exported(*jr).mlir_module()
+                    assert ("sc_gather_p1_" in m_r) is expect_sc
+
+    integration._build_entry_op.cache_clear()
+    integration._build_rope_op.cache_clear()
+
+    # 3. Verify integration.py wraps embed_col and rope_cos_sin_128 in _own_storage.
+    int_src = pathlib.Path(integration.__file__).read_text()
+    tree = ast.parse(int_src)
+    own_bufs: set[str] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "register_buffer"
+            and len(node.args) >= 2
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+            and isinstance(node.args[1], ast.Call)
+            and isinstance(node.args[1].func, ast.Name)
+            and node.args[1].func.id == "_own_storage"
+        ):
+            own_bufs.add(node.args[0].value)
+    assert {"embed_col", "rope_cos_sin_128"} <= own_bufs
