@@ -9866,9 +9866,22 @@ def _run_chip_b2_vmem_core(
         and next_in_vmem.shape[0] == rows
         and (next_in_vmem.shape[1] * 512) == hidden_b2
     )
+    use_xk_pair = (
+        world_size in (8, 16)
+        and next_in_is_packed_3d
+        and rows == 64
+        and not interpret_mode
+        and vmem_ov_cols == 0
+        and not can_ov_gate
+        and next_in_vmem.shape[0] == rows
+        and (next_in_vmem.shape[1] * 512) == hidden_b2
+        and qkv_cols >= 512
+        and gate_cols >= 512
+        and qkv_cols % 128 == 0
+        and gate_cols % 128 == 0
+    )
 
-    def _dot_packed_3d_fp8_cached(w_buf, s_ref, dst_ref, n_cols: int) -> None:
-        """Unpack 3D int32->fp8 x_k chunks once and reuse across 256-col tiles (bm=64, tn=256)."""
+    def _unpack_xk_chunks():
         from jax.experimental import pallas as pl
 
         n_t3d = next_in_vmem.shape[1]
@@ -9880,6 +9893,11 @@ def _run_chip_b2_vmem_core(
             )
             for t0 in range(0, n_t3d, kt3d)
         ]
+        return xk_chunks, n_t3d, kt3d, k_st3d
+
+    def _dot_with_xk_chunks(xk_chunks, n_t3d: int, kt3d: int, k_st3d: int, w_buf, s_ref, dst_ref, n_cols: int) -> None:
+        from jax.experimental import pallas as pl
+
         cn = 0
         while cn < n_cols:
             cw = min(256, n_cols - cn)
@@ -9930,8 +9948,14 @@ def _run_chip_b2_vmem_core(
                     cn += cw
 
         _fori_range_step(rows, bm_qkv_b2, _trail_qkv_row, compact_imem=(compact_imem or r_pair in (64, 128)), align=16)
+    elif use_xk_pair:
+        _dma_wait(w_gate_buf, w_gate_sem.at[0])
+        xk_chunks, n_t3d, kt3d, k_st3d = _unpack_xk_chunks()
+        _dot_with_xk_chunks(xk_chunks, n_t3d, kt3d, k_st3d, w_qkv_buf, next_s_qkv_ref, qkv_dst, qkv_cols)
+        _dot_with_xk_chunks(xk_chunks, n_t3d, kt3d, k_st3d, w_gate_buf, next_s_gate_ref, gate_dst, gate_cols)
     elif use_xk_cache and qkv_cols >= 1024 and qkv_cols % 128 == 0:
-        _dot_packed_3d_fp8_cached(w_qkv_buf, next_s_qkv_ref, qkv_dst, qkv_cols)
+        xk_chunks_q, n_t3d_q, kt3d_q, k_st3d_q = _unpack_xk_chunks()
+        _dot_with_xk_chunks(xk_chunks_q, n_t3d_q, kt3d_q, k_st3d_q, w_qkv_buf, next_s_qkv_ref, qkv_dst, qkv_cols)
     else:
         _dot_fp8_scaled_to_ref(
             next_in_vmem, w_qkv_buf, next_s_qkv_ref, 0, qkv_dst, 0,
@@ -9951,11 +9975,13 @@ def _run_chip_b2_vmem_core(
             interpret_mode=interpret_mode,
             rope_active=rope_active,
         )
-    if not can_ov_gate:
+    if not can_ov_gate and not use_xk_pair:
         _dma_wait(w_gate_buf, w_gate_sem.at[0])
     if after_qkv_epi_fn is not None:
         after_qkv_epi_fn()
-    if can_ov_gate:
+    if use_xk_pair:
+        pass
+    elif can_ov_gate:
         mps_f32 = mate_post_shard.bitcast(jnp.float32)
         ccb_f32 = chip_cols_buf.bitcast(jnp.float32)
         n_sub = bm_qkv_b2 // r_sub_b2
@@ -9988,7 +10014,8 @@ def _run_chip_b2_vmem_core(
 
         _fori_range_step(rows, bm_qkv_b2, _trail_gate_row, compact_imem=(compact_imem or r_pair == 128), align=16)
     elif use_xk_cache and gate_cols >= 1024 and gate_cols % 128 == 0:
-        _dot_packed_3d_fp8_cached(w_gate_buf, next_s_gate_ref, gate_dst, gate_cols)
+        xk_chunks_g, n_t3d_g, kt3d_g, k_st3d_g = _unpack_xk_chunks()
+        _dot_with_xk_chunks(xk_chunks_g, n_t3d_g, kt3d_g, k_st3d_g, w_gate_buf, next_s_gate_ref, gate_dst, gate_cols)
     else:
         _dot_fp8_scaled_to_ref(
             next_in_vmem, w_gate_buf, next_s_gate_ref, 0, gate_dst, 0,
