@@ -5716,7 +5716,7 @@ def pallas_a1_ulysses_qkv_local(
     q_exp_scale: float | None = None,
     rope_mode: str = "interleaved_roll",
     has_rope: bool = True,
-    tm: int = 256,
+    tm: int | None = None,
     sub_n: int | None = None,
     vmem_limit_mb: int = 48,
 ) -> tuple[jax.Array, jax.Array]:
@@ -5752,8 +5752,17 @@ def pallas_a1_ulysses_qkv_local(
             (t for t in range(1024, 0, -64) if c_k % t == 0),
             next(t for t in (1024, 512, 256, 128, 64, 32, 16, 8) if c_k % t == 0),
         )
+    use_vpu_1rsqrt = bool(
+        (tp_deg == 16 and h_kv_local == 1 and c_k >= 512)
+        or (tp_deg == 8 and c_k == 512)
+    )
+    tm_req = (
+        (128 if use_vpu_1rsqrt else 256)
+        if tm is None
+        else int(tm)
+    )
     tm_eff = next(
-        t for t in (256, 128, 64, 32, 16, 8) if t <= tm and t_blk % t == 0
+        t for t in (256, 128, 64, 32, 16, 8) if t <= tm_req and t_blk % t == 0
     )
     num_blk = c_k // t_blk
     num_m_blk = t_blk // tm_eff
@@ -5789,8 +5798,9 @@ def pallas_a1_ulysses_qkv_local(
             cos_ref = sin_ref = None
         lane = lax.broadcasted_iota(jnp.int32, (tm_eff, 128), 1)
         is_lo = lane < 64
-        mask_lo = is_lo.astype(jnp.float32)
-        mask_hi = 1.0 - mask_lo
+        even_mask = (lane & 1) == 0 if use_vpu_1rsqrt else None
+        mask_lo = None if use_vpu_1rsqrt else is_lo.astype(jnp.float32)
+        mask_hi = None if use_vpu_1rsqrt else (1.0 - mask_lo)
 
         for m in range(num_m_blk):
             m0 = m * tm_eff
@@ -5821,10 +5831,16 @@ def pallas_a1_ulysses_qkv_local(
                             q_eff_scale,
                             eps=1e-5,
                             fast_6roll=use_fast_norm,
+                            vpu_1rsqrt=use_vpu_1rsqrt,
                         )
                         if use_rope:
                             q_rot = _rope_128_vreg(
-                                q_norm, cos_m, sin_m, lane, rope_mode=rope_mode
+                                q_norm,
+                                cos_m,
+                                sin_m,
+                                lane,
+                                rope_mode=rope_mode,
+                                even_mask=even_mask,
                             )
                             q_out_ref[0, m0:m1, c0 + d0 : c0 + d1] = (
                                 jnp.clip(
@@ -5868,10 +5884,16 @@ def pallas_a1_ulysses_qkv_local(
                         q_eff_scale,
                         eps=1e-5,
                         fast_6roll=use_fast_norm,
+                        vpu_1rsqrt=use_vpu_1rsqrt,
                     )
                     if use_rope:
                         q_rot = _rope_128_vreg(
-                            q_norm, cos_m, sin_m, lane, rope_mode=rope_mode
+                            q_norm,
+                            cos_m,
+                            sin_m,
+                            lane,
+                            rope_mode=rope_mode,
+                            even_mask=even_mask,
                         )
                         q_out_ref[0, m0:m1, c0:c1] = (
                             jnp.clip(
@@ -5895,8 +5917,12 @@ def pallas_a1_ulysses_qkv_local(
                 acc_kv = acc[:, q_size : q_size + kv_cols]
 
             if h_kv_local == 1:
-                sq_lo = jnp.sum(acc_kv * acc_kv * mask_lo, axis=1, keepdims=True) * (
-                    1.0 / 64.0
+                sq_kv = acc_kv * acc_kv
+                sq_lo = (
+                    jnp.sum(jnp.where(is_lo, sq_kv, 0.0), axis=1, keepdims=True)
+                    * (1.0 / 64.0)
+                    if use_vpu_1rsqrt
+                    else jnp.sum(sq_kv * mask_lo, axis=1, keepdims=True) * (1.0 / 64.0)
                 )
                 inv_rms_kv = jnp.where(is_lo, lax.rsqrt(sq_lo + 1e-5), 1.0)
                 kv_norm = (
@@ -5906,7 +5932,12 @@ def pallas_a1_ulysses_qkv_local(
                     cos_kv = jnp.where(is_lo, cos_m, 1.0)
                     sin_kv = jnp.where(is_lo, sin_m, 0.0)
                     kv_rot_f32 = _rope_128_vreg(
-                        kv_norm, cos_kv, sin_kv, lane, rope_mode=rope_mode
+                        kv_norm,
+                        cos_kv,
+                        sin_kv,
+                        lane,
+                        rope_mode=rope_mode,
+                        even_mask=even_mask,
                     ).astype(jnp.float32)
                 else:
                     kv_rot_f32 = kv_norm
@@ -5925,10 +5956,16 @@ def pallas_a1_ulysses_qkv_local(
                     1.0,
                     eps=1e-5,
                     fast_6roll=use_fast_norm,
+                    vpu_1rsqrt=use_vpu_1rsqrt,
                 )
                 k_rot_f32 = (
                     _rope_128_vreg(
-                        k_norm, cos_m, sin_m, lane, rope_mode=rope_mode
+                        k_norm,
+                        cos_m,
+                        sin_m,
+                        lane,
+                        rope_mode=rope_mode,
+                        even_mask=even_mask,
                     ).astype(jnp.float32)
                     if use_rope
                     else k_norm
@@ -6421,6 +6458,8 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
     ):
         t_blk = 1536
         num_q_slots = min(max_q_slots, tp_deg)
+        if k_dim % 8 == 0 and q_size % 128 == 0:
+            wg_one_buf = True
     elif (
         ((is_fp8_q and c_k >= 1024) or c_k >= 2048)
         and c_k % 1024 == 0
@@ -6496,7 +6535,7 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         tp_deg == 16
         and h_kv_local == 1
         and q_size <= 512
-        and (c_k == 128 or (is_fp8_q and c_k == 512))
+        and (c_k == 128 or (is_fp8_q and c_k in (256, 384, 512)))
     )
     tp16_sn512_tm128 = bool(
         is_fp8_q
@@ -6504,13 +6543,13 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         and h_kv_local == 1
         and q_size >= 512
         and q_size % 512 == 0
-        and (c_k == 1024 or (c_k >= 4096 and c_k % 2048 == 0))
+        and (c_k in (768, 1024) or (c_k >= 4096 and c_k % 2048 == 0))
     )
     tp16_tm128_c2048 = bool(
         is_fp8_q
         and tp_deg == 16
         and h_kv_local == 1
-        and c_k == 2048
+        and c_k in (1536, 2048)
         and q_size >= 256
         and q_size % 256 == 0
     )
