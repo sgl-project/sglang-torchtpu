@@ -150,7 +150,10 @@ class TestGlmFlashMegakernelConfig(CustomTestCase):
             from sglang_tpu.attention.pallas.mla_sparse.kv_shard import own_page_slots
         except ImportError:
             self.skipTest("kv_shard not present on this branch")
-        from sglang_tpu.megakernels.glm_flash_megakernel.layout import pool_block_row, pool_owner
+        from sglang_tpu.megakernels.glm_flash_megakernel.layout import (
+            pool_block_row,
+            pool_owner,
+        )
 
         ps, kp, block = 128, 4, 16
         for shards in (1, 2, 4, 8):

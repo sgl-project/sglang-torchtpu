@@ -19,7 +19,10 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from sglang_tpu.megakernels.glm_flash_megakernel.layout import pool_block_row, pool_owner
+from sglang_tpu.megakernels.glm_flash_megakernel.layout import (
+    pool_block_row,
+    pool_owner,
+)
 
 from . import phases as K
 from . import pools as PL
@@ -394,7 +397,12 @@ def scratch_shapes(spec, layout, cfg: KernelConfig):
         # When CH_EXPERTS & ring & 2*moesh==kvl, kvb (5.5 MiB, DSA-only) aliases r8a (MoE-only).
         pltpu.VMEM(
             (8, 128)
-            if (CH_EXPERTS and cfg.ring and 2 * moesh == kvl and S * (H // 2) >= nh * (qk + vd))
+            if (
+                CH_EXPERTS
+                and cfg.ring
+                and 2 * moesh == kvl
+                and S * (H // 2) >= nh * (qk + vd)
+            )
             else (nh * (qk + vd), kvl),
             BF16,
         ),
@@ -414,10 +422,22 @@ def scratch_shapes(spec, layout, cfg: KernelConfig):
         pltpu.VMEM((8 if cfg.embed_2d else 1, H // layout.tp), BF16),
         pltpu.VMEM((1, proj_scale_cols(spec, tp)), F32),
         # Exact-size blockwise scale buffers (unused under CH_EXPERTS; reclaiming 5.76 MiB VMEM).
-        pltpu.VMEM((1, 128) if CH_EXPERTS else (max(1, 2 * moesh // 128), H // 128), F32),
+        pltpu.VMEM(
+            (1, 128) if CH_EXPERTS else (max(1, 2 * moesh // 128), H // 128), F32
+        ),
         pltpu.VMEM((1, 128) if CH_EXPERTS else (H // 128, max(1, moesh // 128)), F32),
-        pltpu.VMEM((1, 1, 128) if CH_EXPERTS else (spec.n_routed_experts, 2 * moesh // 128, H // 128), F32),
-        pltpu.VMEM((1, 1, 128) if CH_EXPERTS else (spec.n_routed_experts, H // 128, max(1, moesh // 128)), F32),
+        pltpu.VMEM(
+            (1, 1, 128)
+            if CH_EXPERTS
+            else (spec.n_routed_experts, 2 * moesh // 128, H // 128),
+            F32,
+        ),
+        pltpu.VMEM(
+            (1, 1, 128)
+            if CH_EXPERTS
+            else (spec.n_routed_experts, H // 128, max(1, moesh // 128)),
+            F32,
+        ),
         # Phase-aliased per-request f32 arena shared by mutually exclusive KDA, DSA, and MoE
         # phases: KDA (qkvb + fgb2 + ysb = 6*qsh cols), DSA (qallb + attb + nkvb + nrawb),
         # MoE (macc: [R_pad, H]).
@@ -477,9 +497,7 @@ def scratch_shapes(spec, layout, cfg: KernelConfig):
         pltpu.SMEM((cfg.pages_per_seq,), jnp.int32),
         # Small constant-size VMEM staging buffers for HBM I/O (o_npk, and unaligned streams).
         pltpu.VMEM((8, idh), F32),
-        pltpu.VMEM(
-            (min(R * spec.hc_mult, 8), H) if (R % 8 != 0) else (1, 128), BF16
-        ),
+        pltpu.VMEM((min(R * spec.hc_mult, 8), H) if (R % 8 != 0) else (1, 128), BF16),
         pltpu.VMEM(
             ((R * spec.hc_mult) % 8, H)
             if (R % 8 != 0 and R * spec.hc_mult > 8 and (R * spec.hc_mult) % 8 != 0)
@@ -694,8 +712,17 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
         stq = arena.at[pl.ds(0, 2 * hkda * dh)].reshape(2, hkda, dh, dh)
         st = arena.at[pl.ds(2 * hkda * dh, hkda * dh)].reshape(hkda, dh, dh)
         fgb = arena.at[pl.ds(3 * hkda * dh, qsh)].bitcast(BF16)
-        if CH_EXPERTS and cfg.ring and 2 * moesh == kvl and cfg.slots * (H // 2) >= nh * (qk + vd):
-            kvb = r8a.reshape(cfg.slots * H, 2 * moesh).bitcast(BF16).at[pl.ds(0, nh * (qk + vd)), :]
+        if (
+            CH_EXPERTS
+            and cfg.ring
+            and 2 * moesh == kvl
+            and cfg.slots * (H // 2) >= nh * (qk + vd)
+        ):
+            kvb = (
+                r8a.reshape(cfg.slots * H, 2 * moesh)
+                .bitcast(BF16)
+                .at[pl.ds(0, nh * (qk + vd)), :]
+            )
         # Phase-exclusive views of req_f32 (KDA, DSA, and MoE never overlap).
         req_3d = req_f32.reshape(B, q_rows(cfg), req_f32.shape[1])
         qkvb = req_3d.at[:, :, pl.ds(0, 3 * qsh)]
@@ -1432,15 +1459,14 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                     )
                     for i in range(NFP)
                 ]
-                pk8 = jnp.concatenate(
-                    keys + [jnp.zeros((8 - NFP, idh), F32)], axis=0
-                )
+                pk8 = jnp.concatenate(keys + [jnp.zeros((8 - NFP, idh), F32)], axis=0)
                 stg_npk[...] = pk8
                 _dma(stg_npk, o_npk.at[d_i, b], sem)
                 return fp0, fresh, keys
 
             def rec_fetch(b, t, slot):
                 if IS > 1:
+
                     def issue(d):
                         def one(i, c):
                             pg = page(b, t * TPG_REC + i)
@@ -1450,7 +1476,9 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                                 sgrp.at[6 + slot],
                             ).start()
                             return c
+
                         jax.lax.fori_loop(0, TPG_REC, one, 0)
+
                     PL.dispatch(d_i, n_dsa, issue)
                 else:
                     for i in range(TPG):
@@ -1462,7 +1490,9 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                                 PL.record_page(p_rec[d], pg, RPP, rec_bytes),
                                 rkw.at[
                                     slot,
-                                    pl.ds(i * (RPP // PL.WORD_BYTES), RPP // PL.WORD_BYTES),
+                                    pl.ds(
+                                        i * (RPP // PL.WORD_BYTES), RPP // PL.WORD_BYTES
+                                    ),
                                 ],
                                 sgrp.at[6 + slot],
                             ).start(),
@@ -1839,9 +1869,7 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                         pk = PL.unpack_records(rkw[slot], idh)
                         pid_lane = pcol + t * PT
                     for i in range(NFP):
-                        pk = jnp.where(
-                            (pid_lane == fp0 + i) & (i < fresh), keys[i], pk
-                        )
+                        pk = jnp.where((pid_lane == fp0 + i) & (i < fresh), keys[i], pk)
                     if Q > 1:
                         sc = K.indexer_scores(iq_cat, hw_blk, pk, idh**-0.5)
                     else:
@@ -1968,6 +1996,8 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                     axis=0,
                 )
 
+            qpar = [0]
+
             def share_queries(b):
                 """CP: every chip's absorbed queries for request b (per-request exchange)."""
                 cpqsrc[...] = q_absorbed(b).astype(BF16)
@@ -1978,7 +2008,8 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                     "patqs" in MK_ABL
                 ):  # debug: small identical-per-block stamp (no overflow)
                     cpqsrc[...] = ((me * 10 + rowi).astype(F32) * 0.001).astype(BF16)
-                return cp_exchange(lambda d: cpqsrc, cpq, 0)
+                qpar[0] = cp_exchange(lambda d: cpqsrc, cpq, 0)
+                return qpar[0]
 
             def attend(b, r0, p, n_sel):
                 """Online softmax over the request's selected pools, then its own new rows."""
@@ -1987,9 +2018,7 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                     with _scope("dsa_share_q"):
                         qpar_b = share_queries(b)
                     # Rows d * nhQ + h * Q + qi: chip d's heads, from this request's exchange.
-                    q_bf = jnp.concatenate(
-                        [cpq[qpar_b, d] for d in range(tp)], axis=0
-                    )
+                    q_bf = jnp.concatenate([cpq[qpar_b, d] for d in range(tp)], axis=0)
                 else:
                     q_bf = q_absorbed(b).astype(BF16)  # rows h * Q + qi
 
@@ -2556,7 +2585,9 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
 
         # Zero-initialize HBM outputs for any DSA layers skipped by a truncated `n_layers`.
         n_dsa_run = sum(
-            1 for L in range(n_layers) if spec.layer_types[L] == "deepseek_sparse_attention"
+            1
+            for L in range(n_layers)
+            if spec.layer_types[L] == "deepseek_sparse_attention"
         )
         if n_dsa_run < n_dsa:
             sendb[:, pl.ds(0, kvl)] = jnp.zeros((R, kvl), BF16)

@@ -159,9 +159,8 @@ def make_decode(spec, layout, small_map, small_f32_map, mesh, cfg: D.KernelConfi
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     anyspace = pl.BlockSpec(memory_space=pl.ANY)
     # tok, pos, meta, tab (HBM), srow, k_scales, init_streams (HBM)
-    in_specs = (
-        [smem, smem, smem, anyspace, smem, smem, anyspace]
-        + [anyspace] * (n_w + n_pool + len(EXPERT_LISTS) * n_moe)
+    in_specs = [smem, smem, smem, anyspace, smem, smem, anyspace] + [anyspace] * (
+        n_w + n_pool + len(EXPERT_LISTS) * n_moe
     )
     out_shape = (
         jax.ShapeDtypeStruct((R, layout.vocab_padded // tp), jnp.bfloat16),
@@ -184,7 +183,19 @@ def make_decode(spec, layout, small_map, small_f32_map, mesh, cfg: D.KernelConfi
         name=f"glm_flash_mk_r{R}_q{Q}",
     )
 
-    def body(tok, pos, meta, tab, srow, ckrow, k_scales, init_streams, warrays, pools, role_arr):
+    def body(
+        tok,
+        pos,
+        meta,
+        tab,
+        srow,
+        ckrow,
+        k_scales,
+        init_streams,
+        warrays,
+        pools,
+        role_arr,
+    ):
         ws = [warrays[n] for n in PACKED_ORDER]
         ps = [p for n in POOL_ORDER for p in pools[n]]
         experts = [w for n in EXPERT_LISTS for w in warrays[n]]
