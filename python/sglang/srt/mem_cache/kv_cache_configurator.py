@@ -797,9 +797,12 @@ class KVCacheConfigurator:
         cursor to its full page before an insert; host and external tiers copy
         window KV in full pages; speculative decoding allocates window rows with
         the full side; a streaming-session rewind keeps its partial full page
-        and reuses the row without the window pages past it; P/D transfers
-        register the window buffer at the full page; the tail release has no
-        rank-local conversion for CP-sharded padded rows.
+        and reuses the row without the window pages past it; the tail release
+        has no rank-local conversion for CP-sharded padded rows. P/D runs only
+        where the platform waives it for its transfer backend
+        (SRTPlatform.swa_window_page_pd_transfer); even then the KV checksum,
+        the decode radix cache and host-pool retraction read window rows at
+        the full page.
         """
         what = f"SWA page {swa_page_size} finer than the full page"
         if swa_page_size % self.swa_widening:
@@ -808,8 +811,7 @@ class KVCacheConfigurator:
             raise ValueError(
                 f"{what} must be a multiple of the DCP widening {self.swa_widening}"
             )
-        if get_disagg().disaggregation_mode != "null":
-            raise ValueError(f"{what} does not support --disaggregation-mode")
+        self._check_finer_swa_page_pd(what)
         if is_cp_sharded_padded():
             raise ValueError(f"{what} does not support a CP-sharded padded KV layout")
         memory = get_memory()
@@ -833,6 +835,41 @@ class KVCacheConfigurator:
             raise ValueError(f"{what} does not support speculative decoding")
         if get_serving().enable_streaming_session:
             raise ValueError(f"{what} does not support --enable-streaming-session")
+
+    @staticmethod
+    def _check_finer_swa_page_pd(what: str) -> None:
+        disagg = get_disagg()
+        if disagg.disaggregation_mode == "null":
+            return
+        backend = disagg.disaggregation_transfer_backend
+        # The in-tree transfer backends stride the window buffer at the full page.
+        if not current_platform.swa_window_page_pd_transfer(transfer_backend=backend):
+            raise ValueError(
+                f"{what} does not support P/D over "
+                f"--disaggregation-transfer-backend {backend}"
+            )
+        # Each of these reads or moves window rows at the full page; a role
+        # switch keeps the flags without rerunning this check.
+        refused = {
+            "--disaggregation-enable-kv-checksum": (
+                disagg.disaggregation_enable_kv_checksum
+            ),
+            "--disaggregation-decode-enable-radix-cache": (
+                disagg.disaggregation_decode_enable_radix_cache
+            ),
+            "--disaggregation-decode-enable-offload-kvcache": (
+                disagg.disaggregation_decode_enable_offload_kvcache
+            ),
+            "--enable-pd-role-switch": disagg.enable_pd_role_switch,
+            # An unset backup can resolve to host_pool after the pools exist.
+            "--disaggregation-decode-retraction-backup other than none": (
+                disagg.disaggregation_mode == "decode"
+                and disagg.disaggregation_decode_retraction_backup != "none"
+            ),
+        }
+        for flag, enabled in refused.items():
+            if enabled:
+                raise ValueError(f"{what} does not support {flag}")
 
     def _derive_pool_sizes(self, *, config: MemoryPoolConfig) -> _PoolSizes:
         max_total_num_tokens = config.max_total_num_tokens

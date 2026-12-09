@@ -410,6 +410,10 @@ class TestSWAWindowPage(CustomTestCase):
             ),
             64,
         )
+        # The base platform waives P/D under no transfer backend.
+        self.assertFalse(
+            SRTPlatform.swa_window_page_pd_transfer(None, transfer_backend="custom")
+        )
 
     def test_window_page_must_divide_the_full_page(self):
         self.assertEqual(window_page_size_of(_allocator(swa_page_size=None)), PAGE)
@@ -440,6 +444,12 @@ class TestSWAWindowPage(CustomTestCase):
         algorithm=None,
         streaming=False,
         pd="null",
+        pd_waived=False,
+        checksum=False,
+        decode_radix=False,
+        decode_offload=False,
+        role_switch=False,
+        retraction_backup="none",
         padded=False,
         swa_page=512,
         widening=4,
@@ -457,7 +467,20 @@ class TestSWAWindowPage(CustomTestCase):
         }
         with mock.patch.multiple(
             kvc_module,
-            get_disagg=lambda: SimpleNamespace(disaggregation_mode=pd),
+            get_disagg=lambda: SimpleNamespace(
+                disaggregation_mode=pd,
+                disaggregation_transfer_backend="custom",
+                disaggregation_enable_kv_checksum=checksum,
+                disaggregation_decode_enable_radix_cache=decode_radix,
+                disaggregation_decode_enable_offload_kvcache=decode_offload,
+                enable_pd_role_switch=role_switch,
+                disaggregation_decode_retraction_backup=retraction_backup,
+            ),
+            current_platform=SimpleNamespace(
+                swa_window_page_pd_transfer=lambda *, transfer_backend: (
+                    pd_waived and transfer_backend == "custom"
+                )
+            ),
             is_cp_sharded_padded=lambda: padded,
             get_memory=lambda: SimpleNamespace(**memory),
             get_spec=lambda: SimpleNamespace(speculative_algorithm=algorithm),
@@ -472,9 +495,18 @@ class TestSWAWindowPage(CustomTestCase):
             ):
                 configurator._check_finer_swa_page(swa_page)
 
-    @parameterized.expand([("radix_off", True), ("radix_on", False)])
-    def test_finer_window_page_accepts_the_unified_radix_tree(self, _name, radix_off):
-        self._check_finer_page(radix_off=radix_off)
+    @parameterized.expand(
+        [
+            ("radix_off", {}),
+            ("radix_on", {"radix_off": False}),
+            ("pd_prefill_waived", {"pd": "prefill", "pd_waived": True}),
+            ("pd_decode_waived", {"pd": "decode", "pd_waived": True}),
+        ]
+    )
+    def test_finer_window_page_accepts_radix_and_waived_pd(self, _name, kwargs):
+        """The unified radix tree serves a finer page, and so does P/D over a
+        transfer backend the platform waives."""
+        self._check_finer_page(**kwargs)
 
     @parameterized.expand(
         [
@@ -490,7 +522,42 @@ class TestSWAWindowPage(CustomTestCase):
             ),
             ("speculative", {"algorithm": "EAGLE"}, "speculative decoding"),
             ("streaming", {"streaming": True}, "--enable-streaming-session"),
-            ("disaggregation", {"pd": "decode"}, "--disaggregation-mode"),
+            ("pd_not_waived", {"pd": "decode"}, "P/D over"),
+            (
+                "pd_checksum",
+                {"pd": "prefill", "pd_waived": True, "checksum": True},
+                "--disaggregation-enable-kv-checksum",
+            ),
+            (
+                "pd_decode_radix",
+                {"pd": "decode", "pd_waived": True, "decode_radix": True},
+                "--disaggregation-decode-enable-radix-cache",
+            ),
+            (
+                "pd_decode_radix_on_prefill",
+                {"pd": "prefill", "pd_waived": True, "decode_radix": True},
+                "--disaggregation-decode-enable-radix-cache",
+            ),
+            (
+                "pd_decode_offload",
+                {"pd": "decode", "pd_waived": True, "decode_offload": True},
+                "--disaggregation-decode-enable-offload-kvcache",
+            ),
+            (
+                "pd_role_switch",
+                {"pd": "prefill", "pd_waived": True, "role_switch": True},
+                "--enable-pd-role-switch",
+            ),
+            (
+                "pd_host_pool_backup",
+                {"pd": "decode", "pd_waived": True, "retraction_backup": "host_pool"},
+                "retraction-backup other than none",
+            ),
+            (
+                "pd_unset_backup",
+                {"pd": "decode", "pd_waived": True, "retraction_backup": None},
+                "retraction-backup other than none",
+            ),
             ("cp_padded", {"padded": True}, "CP-sharded padded"),
             ("unaligned", {"swa_page": 514}, "multiple of the DCP widening 4"),
         ]
