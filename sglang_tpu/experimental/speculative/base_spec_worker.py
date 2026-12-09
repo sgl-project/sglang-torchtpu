@@ -82,6 +82,7 @@ from sglang.srt.speculative.spec_utils import (
 )
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import is_pin_memory_available
+from sglang_tpu.attention_pallas_rpa_base import BaseTpuPallasRpaAttnBackend
 from sglang_tpu.compilation.bucketer import Bucketer
 from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
 from sglang_tpu.compilation.recompilation_checker import (
@@ -124,7 +125,7 @@ from sglang_tpu.experimental.speculative.spec_ops import (
     gather_future_bucket_state,
     live_result_rows,
     pad_state_rows,
-    select_verify_rows,
+    select_window_rows,
     simulated_real_draft_accept_inputs,
 )
 from sglang_tpu.experimental.speculative.spec_types import (
@@ -503,7 +504,10 @@ class TpuSpecWorker(BaseSpecWorker):
             ]
             + [((pbs, 1), torch.float32) for pbs in bucket_sizes]
             + [
-                ((pbs, 2 * self.verify_window_rows), torch.int64)
+                (
+                    (pbs, self._window_maps() * 2 * self.verify_window_rows + 1),
+                    torch.int64,
+                )
                 for pbs in bucket_sizes
             ]
         )
@@ -530,20 +534,27 @@ class TpuSpecWorker(BaseSpecWorker):
             for width, pbs in itertools.product(self.verify_widths(), bucket_sizes):
                 # The generic spec-op context only knows the active width. The
                 # worker owns the full-capacity candidate shape used in serving.
-                warmup_compiled_op(
-                    select_verify_rows,
-                    torch.zeros(
-                        (pbs, 2 * self.verify_window_rows),
-                        dtype=torch.int64,
-                        device=self.device,
-                    ),
-                    torch.zeros((pbs,), dtype=torch.int64, device=self.device),
-                    torch.zeros((pbs,), dtype=torch.int64, device=self.device),
-                    width,
-                )
+                self.warmup_step_rows(pbs, width)
                 # Eager ops compile per input layout, so bump finalize_accept's output.
                 next_seq_lens = self._warmup_accept(pbs, width).next_seq_lens
                 materialize((next_seq_lens + width).to(torch.int32))
+
+    def _zero_window(self, padded_bs: int) -> torch.Tensor:
+        return torch.zeros(
+            (padded_bs, self._window_maps() * 2 * self.verify_window_rows + 1),
+            dtype=torch.int64,
+            device=self.device,
+        )
+
+    def warmup_step_rows(self, padded_bs: int, width: int) -> None:
+        """select_step_rows' program at one bucket and verify width."""
+        warmup_compiled_op(
+            select_window_rows,
+            self._zero_window(padded_bs),
+            self._window_maps(),
+            torch.zeros((padded_bs,), dtype=torch.int64, device=self.device),
+            width,
+        )
 
     def _warmup_accept(self, padded_bs: int, width: int) -> AcceptResult:
         """finalize_accept outputs at padded_bs, the inputs eager consumers see while serving."""
@@ -913,6 +924,43 @@ class TpuSpecWorker(BaseSpecWorker):
             self._simulated_drafts[padded_bs],
         )
 
+    def take_verify_kv_lens(self) -> torch.Tensor | None:
+        """int32 [pbs] RPA kv lengths of this step's verify, if the step's compiled op built them.
+
+        Why: the backend otherwise derives them from seq_lens with two eager launches.
+        Noop: None lets the backend derive them.
+        """
+        return None
+
+    def verify_swa_slot_map(self) -> torch.Tensor | None:
+        """Host full -> SWA slot map whose verify rows each step also selects, if any."""
+        return None
+
+    def verify_extra_candidates(self, batch: ScheduleBatch) -> torch.Tensor | None:
+        """Precomputed [bs, 2 * capacity] host slots packed as window map 1, if any."""
+        del batch
+        return None
+
+    def _window_maps(self) -> int:
+        return 1 + (self.verify_swa_slot_map() is not None)
+
+    def select_step_rows(
+        self, bucket: BucketState, verify_input: TpuSpecVerifyInput
+    ) -> VerifyRows:
+        """The step's target verify rows from the packed window (one compiled op)."""
+        if verify_input.window is None or verify_input.window_maps != 1:
+            raise ValueError(
+                f"{type(self).__name__} selects rows from a one-map window, got "
+                f"{verify_input.window_maps} maps"
+            )
+        (rows,) = select_window_rows(
+            verify_input.window,
+            verify_input.window_maps,
+            bucket.state.seq_lens,
+            self.num_verify_rows,
+        )
+        return rows
+
     def step(
         self,
         batch: ScheduleBatch,
@@ -922,12 +970,7 @@ class TpuSpecWorker(BaseSpecWorker):
         grammar_barrier: Callable[[], None] | None = None,
     ) -> tuple[CommitResult, LogitsProcessorOutput, AcceptResult]:
         # Algorithms that only need these rows after drafting can fuse their preparation.
-        rows = select_verify_rows(
-            verify_input.verify_cache_candidates,
-            verify_input.committed_lens,
-            bucket.state.seq_lens,
-            self.num_verify_rows,
-        )
+        rows = self.select_step_rows(bucket, verify_input)
         draft_result = self.draft(batch, bucket, rows, verify_input)
         logits_output, accept = self.verify(
             batch,
@@ -1029,7 +1072,11 @@ class TpuSpecWorker(BaseSpecWorker):
         )
         padded_bs = self._decode_bucket(batch, bs)
         verify_input = TpuSpecVerifyInput.from_batch(
-            batch, self.num_verify_rows, padded_bs
+            batch,
+            self.num_verify_rows,
+            padded_bs,
+            swa_slot_map=self.verify_swa_slot_map(),
+            extra_candidates=self.verify_extra_candidates(batch),
         )
         bucket = self._bucket_state(batch, padded_bs, verify_input)
         committed, logits_output, accept = self.step(
@@ -1166,6 +1213,7 @@ class TpuSpecWorker(BaseSpecWorker):
             verify_window_rows=self.verify_window_rows,
             padded_bs=padded_bs,
             device=self.device,
+            window_maps=self._window_maps(),
         )
         # Distinct tensors: the dynamo tracer guards on aliased inputs, and the
         # active step never passes one tensor for two of these fields.
@@ -1175,12 +1223,7 @@ class TpuSpecWorker(BaseSpecWorker):
             req_pool_indices=verify_input.req_pool_indices,
             draft_carry=self.make_dummy_carry(padded_bs),
         )
-        rows = select_verify_rows(
-            verify_input.verify_cache_candidates,
-            verify_input.committed_lens,
-            state.seq_lens,
-            self.num_verify_rows,
-        )
+        rows = self.select_step_rows(self._idle_bucket(state), verify_input)
         # The forwards' preparation writes these; the idle batch must stay idle.
         with overridden_fields(
             batch,
@@ -1193,6 +1236,21 @@ class TpuSpecWorker(BaseSpecWorker):
                 batch=batch, state=state, rows=rows, verify_input=verify_input
             )
 
+    def _idle_bucket(self, state: SpecState) -> BucketState:
+        """Greedy bucket of a DP rank's all-padding rows (req_pool_indices 0)."""
+        live_mask = self._host_metadata_cache.get_by_layout(
+            ("idle_live_mask", state.req_pool_indices.shape[0]),
+            lambda: torch.zeros(state.req_pool_indices.shape[0], dtype=torch.bool),
+            state.req_pool_indices.device,
+        )
+        return BucketState(
+            key=state.req_pool_indices,
+            state=state,
+            live_mask=live_mask,
+            temperatures=None,
+            top_ks=None,
+        )
+
     def _forward_idle_step(
         self,
         *,
@@ -1202,20 +1260,8 @@ class TpuSpecWorker(BaseSpecWorker):
         verify_input: TpuSpecVerifyInput,
     ) -> None:
         """The active step's forwards and syncs in order on idle rows: draft, verify, commit."""
-        # Padded rows have req_pool_indices 0; no temperatures means the greedy draft.
-        h2d_cache = self._host_metadata_cache
-        live_mask = h2d_cache.get_by_layout(
-            ("idle_live_mask", state.req_pool_indices.shape[0]),
-            lambda: torch.zeros(state.req_pool_indices.shape[0], dtype=torch.bool),
-            state.req_pool_indices.device,
-        )
-        idle_bucket = BucketState(
-            key=state.req_pool_indices,
-            state=state,
-            live_mask=live_mask,
-            temperatures=None,
-            top_ks=None,
-        )
+        idle_bucket = self._idle_bucket(state)
+        live_mask = idle_bucket.live_mask
         draft_result = self.draft(batch, idle_bucket, rows, verify_input)
         verify_tokens = draft_result.verify_tokens
         if verify_tokens is None:
@@ -1785,6 +1831,13 @@ class TpuSpecWorker(BaseSpecWorker):
         # Keep logits/hidden on the batch bucket so the compiled accept op needs no re-pad.
         assert verify_forward_batch.spec_info is not None
         verify_forward_batch.spec_info.keep_outputs_padded = True
+        kv_lens = self.take_verify_kv_lens()
+        if kv_lens is not None:
+            hand_verify_kv_lens(
+                self.target_worker.model_runner.attn_backend,
+                self.num_verify_rows,
+                kv_lens,
+            )
         target_out = self.target_worker.forward_batch_generation(
             batch=None,
             forward_batch=verify_forward_batch,
@@ -1897,8 +1950,11 @@ class TpuSpecWorker(BaseSpecWorker):
             )
         # The sort-based target filter keeps different boundary ties than the
         # verify filter, so filtered sampling needs the sort-free path on both.
-        filters = _sampled_row_filters(sampling_info)
-        if not self._bsearch_filtering and (
+        # Checked only without it: the host reductions run every decode step.
+        filters = (
+            None if self._bsearch_filtering else _sampled_row_filters(sampling_info)
+        )
+        if filters is not None and (
             filters["need_top_k"] or filters["need_top_p"] or filters["need_min_p"]
         ):
             raise NotImplementedError(
@@ -1915,6 +1971,13 @@ class TpuSpecWorker(BaseSpecWorker):
             raise NotImplementedError(
                 "TpuSpecWorker does not support deterministic sampling."
             )
+
+
+def hand_verify_kv_lens(backend: object, width: int, kv_lens: torch.Tensor) -> None:
+    """Give an RPA backend the next TARGET_VERIFY forward's precomputed kv lengths."""
+    # Other backends derive their own lengths and read nothing from here.
+    if isinstance(backend, BaseTpuPallasRpaAttnBackend):
+        backend.set_next_verify_kv_lens(width, kv_lens)
 
 
 def _sampled_row_filters(sampling_info: SamplingBatchInfo) -> dict[str, bool]:

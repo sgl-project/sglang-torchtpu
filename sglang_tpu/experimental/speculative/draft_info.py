@@ -53,6 +53,8 @@ class HostPaddedDraftInput(SpecInput):
     # When set, _bucket_state gathers padded bonus_tokens and seq_lens directly
     # from this FutureMap in one compiled op instead of two variable-bs gathers.
     tpu_deferred_future_map: FutureMap | None = None
+    # Set when the TPU FutureMap handoff already resolved this input's relay.
+    tpu_relay_resolved: bool = False
 
     def __post_init__(self):
         super().__init__(spec_input_type=self.SPEC_INPUT_TYPE)

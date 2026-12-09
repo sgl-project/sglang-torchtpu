@@ -139,13 +139,17 @@ class TestExperimentalEagle3(CustomTestCase):
         selections = []
         drafts = []
 
-        def select(candidates, committed, seq_lens, width):
-            selections.append((tuple(candidates.shape), width))
-            self.assertIsNot(committed, seq_lens)
-            return spec_ops.select_verify_rows(candidates, committed, seq_lens, width)
+        def select_window(window, maps, seq_lens, width):
+            # The step's packed window: one map of 2 * capacity slots + committed base.
+            self.assertEqual(maps, 1)
+            self.assertIsNot(window, seq_lens)
+            selections.append((tuple(window.shape), width))
+            return spec_ops.select_window_rows(window, maps, seq_lens, width)
 
         def warmup(op, *args):
-            return select(*args) if op is spec_ops.select_verify_rows else op(*args)
+            if op is spec_ops.select_window_rows:
+                return select_window(*args)
+            return op(*args)
 
         def draft(**kwargs):
             rows = kwargs["rows"]
@@ -158,7 +162,7 @@ class TestExperimentalEagle3(CustomTestCase):
                 torch.full((bs,), width - 1, dtype=torch.int32),
             )
 
-        expected = {((bs, 8), width) for bs in (1, 2) for width in (2, 4)}
+        expected = {((bs, 9), width) for bs in (1, 2) for width in (2, 4)}
         with (
             patch.object(torch.accelerator, "current_stream") as stream,
             patch.object(
@@ -167,7 +171,9 @@ class TestExperimentalEagle3(CustomTestCase):
             patch.object(worker, "_b_bucketer", return_value=buckets),
             patch.object(base_spec_worker, "warmup_compiled_op", side_effect=warmup),
             patch.object(chain_spec_worker, "warmup_compiled_op", side_effect=warmup),
-            patch.object(chain_spec_worker, "select_verify_rows", side_effect=select),
+            patch.object(
+                chain_spec_worker, "select_window_rows", side_effect=select_window
+            ),
             patch.object(worker, "_draft_chain", side_effect=draft),
         ):
             self.assertEqual(worker.verify_window_rows, 4)
@@ -185,7 +191,7 @@ class TestExperimentalEagle3(CustomTestCase):
             )
         stream.assert_called_once_with()
         stream.return_value.synchronize.assert_called_once_with()
-        self.assertEqual(idle.verify_cache_candidates.shape, (2, 8))
+        self.assertEqual(idle.window.shape, (2, 9))
         self.assertEqual(
             set(drafts), {(bs, width) for bs in (1, 2) for width in (2, 4)}
         )
@@ -215,9 +221,9 @@ class TestExperimentalEagle3(CustomTestCase):
         )
         zeros = torch.zeros(2, dtype=torch.int64)
         verify_input = TpuSpecVerifyInput(
-            verify_cache_candidates=torch.zeros((2, 8), dtype=torch.int64),
+            window=torch.zeros((2, 9), dtype=torch.int64),
+            window_maps=1,
             verify_cache_candidates_cpu=zeros,
-            committed_lens=zeros,
             req_pool_indices=zeros,
             req_pool_indices_cpu=zeros,
             seq_lens_cpu=torch.tensor(host_lens),

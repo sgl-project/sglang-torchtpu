@@ -225,6 +225,7 @@ def _resolve_stub(new_seq_lens_buf: torch.Tensor) -> SimpleNamespace:
         # them resolve raises before reaching the branch under test.
         need_topk=False,
         tpu_direct_handoff=None,
+        tpu_published_seq_lens=None,
     )
 
 
