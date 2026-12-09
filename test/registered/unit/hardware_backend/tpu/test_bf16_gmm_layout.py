@@ -1,0 +1,168 @@
+"""GPT-OSS bf16 experts in the TPU gmm_v2 layout, and back before a weight reload (CPU only)."""
+
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+import types
+import unittest
+from unittest import mock
+
+import msgspec
+import torch
+from torch.nn.parameter import Parameter
+
+from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.hooks import bf16_moe_gmm_layout as hooks
+from sglang_tpu.moe import bf16_gmm_layout
+
+EXPERTS, HIDDEN, INTER, PADDED_INTER = 2, 40, 24, 128
+ALPHA, LIMIT = 1.702, 7.0
+
+
+def _gpt_oss_layer() -> types.SimpleNamespace:
+    """Checkpoint-layout experts as the FusedMoE weight loader writes them: hidden and
+    intermediate not lane-aligned, gate/up interleaved, with biases."""
+    g = torch.Generator().manual_seed(0)
+    rand = lambda *shape, dtype: Parameter(
+        torch.randn(*shape, generator=g).to(dtype), requires_grad=False
+    )
+    return types.SimpleNamespace(
+        w13_weight=rand(EXPERTS, 2 * INTER, HIDDEN, dtype=torch.bfloat16),
+        w13_weight_bias=rand(EXPERTS, 2 * INTER, dtype=torch.float32),
+        w2_weight=rand(EXPERTS, HIDDEN, INTER, dtype=torch.bfloat16),
+        w2_weight_bias=rand(EXPERTS, HIDDEN, dtype=torch.float32),
+        hidden_size=HIDDEN,
+        intermediate_size_per_partition=INTER,
+        moe_runner_config=types.SimpleNamespace(activation="swigluoai"),
+    )
+
+
+def _swigluoai(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    gate, up = gate.clamp(max=LIMIT), up.clamp(-LIMIT, LIMIT)
+    return (up + 1) * gate * torch.sigmoid(ALPHA * gate)
+
+
+def _checkpoint_expert(layer, e: int, x: torch.Tensor) -> torch.Tensor:
+    h = x @ layer.w13_weight[e].double().T + layer.w13_weight_bias[e].double()
+    act = _swigluoai(h[:, 0::2], h[:, 1::2])
+    return act @ layer.w2_weight[e].double().T + layer.w2_weight_bias[e].double()
+
+
+def _gmm_expert(layer, e: int, x: torch.Tensor) -> torch.Tensor:
+    w13, w2 = layer.w13_weight[e].double(), layer.w2_weight[e].double()
+    x = torch.nn.functional.pad(x, (0, w13.shape[0] - x.shape[1]))
+    h = x @ w13 + layer.w13_weight_bias[e, 0].double()
+    gate, up = h.chunk(2, dim=-1)
+    out = _swigluoai(gate, up) @ w2 + layer.w2_weight_bias[e, 0].double()
+    return out[:, :HIDDEN]
+
+
+class TestBf16GmmLayout(CustomTestCase):
+    def setUp(self):
+        patcher = mock.patch.object(
+            bf16_gmm_layout, "gmm_padded_intermediate", return_value=PADDED_INTER
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_gmm_layout_computes_the_checkpoint_experts(self):
+        """The de-interleave and both zero pads must leave every expert's output unchanged."""
+        layer = _gpt_oss_layer()
+        torch.manual_seed(0)
+        inputs = [torch.randn(3, HIDDEN, dtype=torch.float64) for _ in range(EXPERTS)]
+        expected = [_checkpoint_expert(layer, e, inputs[e]) for e in range(EXPERTS)]
+
+        hooks.process_after_load(None, None, layer)
+
+        self.assertEqual(
+            tuple(layer.w13_weight.shape), (EXPERTS, 128, 2 * PADDED_INTER)
+        )
+        for e in range(EXPERTS):
+            torch.testing.assert_close(_gmm_expert(layer, e, inputs[e]), expected[e])
+
+    def test_restore_gives_the_loader_its_checkpoint_layout_back(self):
+        """An RL reload writes the checkpoint layout into the same Parameters, which the
+        engine's compiled graphs hold; the round trip must be exact."""
+        layer = _gpt_oss_layer()
+        names = ("w13_weight", "w13_weight_bias", "w2_weight", "w2_weight_bias")
+        params = [getattr(layer, name) for name in names]
+        originals = [p.data.clone() for p in params]
+
+        hooks.process_after_load(None, None, layer)
+        hooks.restore_before_load(None, None, layer)
+
+        for name, param, original in zip(names, params, originals):
+            self.assertIs(getattr(layer, name), param, name)
+            torch.testing.assert_close(param.data, original, rtol=0, atol=0)
+
+    def test_matches_the_mxfp4_checkpoints_layout(self):
+        """GPT-OSS's MXFP4 checkpoint is laid out by core's copy of this layout after
+        dequantization; the two copies must not drift apart."""
+        from sglang.srt.layers.quantization.mxfp4_tensor import MXFP4QuantizeUtil
+        from sglang.srt.layers.quantization.mxfp4_tpu_util import (
+            process_mxfp4_moe_weights_bf16,
+        )
+
+        hidden, inter = 96, 64
+        g = torch.Generator().manual_seed(0)
+        packed = lambda *shape: torch.randint(
+            0, 256, shape, dtype=torch.uint8, generator=g
+        )
+        scales = lambda *shape: torch.randint(
+            120, 134, shape, dtype=torch.uint8, generator=g
+        )
+        w13, w13_scale = (
+            packed(EXPERTS, 2 * inter, hidden // 2),
+            scales(EXPERTS, 2 * inter, hidden // 32),
+        )
+        w2, w2_scale = (
+            packed(EXPERTS, hidden, inter // 2),
+            scales(EXPERTS, hidden, inter // 32),
+        )
+        w13_bias = torch.randn(EXPERTS, 2 * inter, generator=g, dtype=torch.bfloat16)
+        w2_bias = torch.randn(EXPERTS, hidden, generator=g, dtype=torch.bfloat16)
+        dequant = lambda q, s: MXFP4QuantizeUtil.dequantize(
+            quantized_data=q, scale=s, dtype=torch.bfloat16, block_sizes=[32]
+        )
+
+        core = process_mxfp4_moe_weights_bf16(
+            w13,
+            w13_scale,
+            w13_bias,
+            w2,
+            w2_scale,
+            w2_bias,
+            w13_interleaved=True,
+            padded_intermediate=PADDED_INTER,
+        )
+        plugin = bf16_gmm_layout.to_gmm_layout(
+            bf16_gmm_layout.GmmExperts(
+                w13=dequant(w13, w13_scale),
+                w13_bias=w13_bias,
+                w2=dequant(w2, w2_scale),
+                w2_bias=w2_bias,
+            ),
+            interleaved=True,
+            padded_intermediate=PADDED_INTER,
+        )
+
+        for name, want, got in zip(
+            ("w13", "w13_bias", "w2", "w2_bias"), core, msgspec.structs.astuple(plugin)
+        ):
+            self.assertEqual(got.dtype, want.dtype, name)
+            torch.testing.assert_close(got, want, rtol=0, atol=0, msg=name)
+
+    def test_other_moe_layers_keep_cores_layout(self):
+        """Only gpt-oss's swigluoai experts change path; every other layer runs the original."""
+        layer = types.SimpleNamespace(
+            moe_runner_config=types.SimpleNamespace(activation="silu")
+        )
+        original = mock.Mock(return_value="core")
+        for hook in (hooks.process_after_load, hooks.restore_before_load):
+            self.assertEqual(hook(original, "method", layer), "core")
+            original.assert_called_with("method", layer)
+
+
+if __name__ == "__main__":
+    unittest.main()
