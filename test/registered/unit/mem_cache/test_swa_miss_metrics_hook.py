@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import prometheus_client
+from parameterized import parameterized
 
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixParams
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -95,23 +96,25 @@ class _SwaMissMatchSuite:
         match = self._recorded(list(range(1, 17)) + [99])
         self.assertEqual(match.reusable_length, 16)
 
-    def test_prefix_depth_reads_a_split_node_from_the_tree_core(self):
+    @parameterized.expand([("one_level", 8), ("two_levels", 12)])
+    def test_prefix_depth_reads_a_split_node_from_the_tree_core(self, _, matched):
         """prefix_depth reads a node's depth from the tree core: the tokens from
-        the root to the node, summed over every node on its path, and 0 at the root."""
+        the root to the node, summed over every node on its path."""
         self._insert(list(range(1, 17)))
         self._insert(list(range(1, 9)) + list(range(50, 58)))
         self._insert(list(range(1, 13)) + list(range(70, 74)))
+        result = self.cache.match_prefix(
+            MatchPrefixParams(
+                key=RadixKey(array("q", list(range(1, matched + 1)) + [99]))
+            )
+        )
+        self.assertEqual(
+            swa_miss_metrics.prefix_depth(self.cache.tree_core, result.best_match_node),
+            matched,
+        )
+
+    def test_prefix_depth_of_the_root_is_zero(self):
         tree_core = self.cache.tree_core
-        for matched in (8, 12):
-            result = self.cache.match_prefix(
-                MatchPrefixParams(
-                    key=RadixKey(array("q", list(range(1, matched + 1)) + [99]))
-                )
-            )
-            self.assertEqual(
-                swa_miss_metrics.prefix_depth(tree_core, result.best_match_node),
-                matched,
-            )
         self.assertEqual(
             swa_miss_metrics.prefix_depth(tree_core, tree_core.root_node_handle()), 0
         )
