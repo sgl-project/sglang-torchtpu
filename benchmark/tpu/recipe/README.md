@@ -113,6 +113,7 @@ diverge on serving says why in a comment.
 | `qwen3_5_397b/` | `server`, `perf` | `nightly-tpu-perf-qwen3-5-397b` |
 | `qwen3_coder_30b_a3b_fp8.py` | (flat) | `stage-b-test-tpu-4-v7` |
 | `qwen3_vl_30b_a3b/` | `pd_singlehost` | `tpu-integration` |
+| `qwen4_35b_a3b/` | `server` | manual |
 
 A flat `configs/<model>.py` is the older layout for a model with exactly one
 recipe; a model that grows a second variant moves to a directory.
