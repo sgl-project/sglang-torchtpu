@@ -1091,7 +1091,7 @@ class TpuSpecWorker(BaseSpecWorker):
         sampled = not sampling_info.is_all_greedy
         # Host rows padded to the local bucket; DP attention may run a larger one.
         params = sampling_info.host_params_at(padded_bs) if sampled else {}
-        spec_info = getattr(batch, "spec_info", None)
+        spec_info = batch.spec_info
         deferred_fm = (
             spec_info.tpu_deferred_future_map
             if isinstance(spec_info, HostPaddedDraftInput)
@@ -1116,21 +1116,11 @@ class TpuSpecWorker(BaseSpecWorker):
             bonus_tokens, seq_lens, draft_carry = pad_state_rows(
                 b_tok, s_len, state.draft_carry, padded_bs
             )
-        h2d_cache = getattr(self, "_host_metadata_cache", None)
-        if h2d_cache is None:
-            h2d_cache = HostMetadataCache()
-            self._host_metadata_cache = h2d_cache
+        h2d_cache = self._host_metadata_cache
         # The plan pads with the reserved pool row 0, which no live request holds.
-        req_pool_indices_cpu = getattr(verify_input, "req_pool_indices_cpu", None)
-        if (
-            req_pool_indices_cpu is not None
-            and req_pool_indices_cpu.device.type == "cpu"
-        ):
-            live_mask = h2d_cache.get_by_value(
-                "live_mask", req_pool_indices_cpu != 0, self.device
-            )
-        else:
-            live_mask = req_pool_indices != 0
+        live_mask = h2d_cache.get_by_value(
+            "live_mask", verify_input.req_pool_indices_cpu != 0, self.device
+        )
         return BucketState(
             key=batch.req_pool_indices,
             state=SpecState(
@@ -1213,10 +1203,7 @@ class TpuSpecWorker(BaseSpecWorker):
     ) -> None:
         """The active step's forwards and syncs in order on idle rows: draft, verify, commit."""
         # Padded rows have req_pool_indices 0; no temperatures means the greedy draft.
-        h2d_cache = getattr(self, "_host_metadata_cache", None)
-        if h2d_cache is None:
-            h2d_cache = HostMetadataCache()
-            self._host_metadata_cache = h2d_cache
+        h2d_cache = self._host_metadata_cache
         live_mask = h2d_cache.get_by_layout(
             ("idle_live_mask", state.req_pool_indices.shape[0]),
             lambda: torch.zeros(state.req_pool_indices.shape[0], dtype=torch.bool),
