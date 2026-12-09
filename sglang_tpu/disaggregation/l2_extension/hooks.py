@@ -119,7 +119,7 @@ class PrefillL2Extension:
         """A tick that does not step the bootstrap queue (a paused engine, a
         memory release) still settles the transfers in flight."""
         self.fill.free_settled_landings()
-        self.spill.advance(serving=False)
+        self.spill.advance(serving=False, may_start=False)
 
     def release_all(self) -> None:
         self.fill.release_all()

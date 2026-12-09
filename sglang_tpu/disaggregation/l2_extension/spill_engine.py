@@ -265,15 +265,21 @@ class PrefillSpillEngine:
 
     # ----- the step ---------------------------------------------------------------
 
-    def advance(self, *, serving: bool) -> None:
-        """Every bootstrap step, every rank. ``serving`` comes from replicated
-        scheduler queues: spills start only while the engine serves, so an
-        engine left alone settles them and goes idle."""
+    def advance(self, *, serving: bool, may_start: bool = True) -> None:
+        """Every bootstrap step, every rank, from replicated state only.
+        Spills settle every step while the engine serves or has any in flight;
+        new ones start every ``_SCAN_INTERVAL_STEPS`` steps, idle or not, since
+        the gaps between requests are when the frontier catches up. An idle
+        engine with a full frontier starts none and goes idle; a flush waits
+        for the spills in flight (is_fully_idle). ``may_start=False`` only
+        settles (a paused engine, a memory release)."""
         self._registry.heartbeat()
-        if not (serving or self._spills or self._quarantine):
+        self._steps += 1
+        scan = may_start and self._steps % _SCAN_INTERVAL_STEPS == 0
+        if not (serving or scan or self._spills or self._quarantine):
             return
         self._agree_and_settle()
-        if serving:
+        if scan:
             self._start_agreed_batch()
         log_stats(self._stats_line(), "spill", self._last_log)
 
@@ -418,9 +424,6 @@ class PrefillSpillEngine:
     def _start_agreed_batch(self) -> None:
         """Reduction 2: start the batch every rank proposed alike."""
         if not self._registry.agreed:
-            return
-        self._steps += 1
-        if self._steps % _SCAN_INTERVAL_STEPS:
             return
         ready = self._channel.pd_transfers_in_flight() <= self._pd_queue_max
         candidates = self._propose() if ready else []
