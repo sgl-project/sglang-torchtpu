@@ -1904,10 +1904,7 @@ class SchedulerDisaggregationPrefillMixin:
                     self.req_to_token_pool.state_sub_pool
                 )
                 mapping = self.req_to_token_pool.req_index_to_mamba_index_mapping
-                if (
-                    mapping.device.type != "cpu"
-                    and getattr(state_ids, "read_v2p", None) is None
-                ):
+                if mapping.device.type != "cpu" and state_ids.read_v2p is None:
                     mapping_cpu = getattr(
                         self.req_to_token_pool,
                         "req_index_to_mamba_index_mapping_cpu",

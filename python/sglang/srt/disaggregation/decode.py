@@ -2285,7 +2285,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if (
                 not non_blocking_metadata
                 and mapping.device.type != "cpu"
-                and getattr(state_ids, "read_v2p", None) is None
+                and state_ids.read_v2p is None
             ):
                 mapping_cpu = getattr(
                     self.req_to_token_pool,
