@@ -264,13 +264,20 @@ class DecodingStage(PipelineStage):
             Decoded video tensor with shape (batch, channels, frames, height, width),
             normalized to [0, 1] on the decode device.
         """
-        normalized_on_frames = (
-            (lambda frames: on_frames(_to_unit_range(frames)))
-            if on_frames is not None
+        normalized_on_frames = None
+        if (
+            on_frames is not None
             and isinstance(self.vae, ParallelTiledVAE)
             and self.vae.supports_decode_on_frames
-            else None
-        )
+        ):
+
+            def normalized_on_frames(frames):
+                on_frames(_to_unit_range(frames))
+
+            # The VAE checks what the consumer takes, not this elementwise step.
+            normalized_on_frames.takes_multi_frame_chunks = getattr(
+                on_frames, "takes_multi_frame_chunks", False
+            )
         image = self.decode_raw(
             latents,
             server_args,

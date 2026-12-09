@@ -26,6 +26,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
 
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.models.vaes import WanVAEConfig
 from sglang.multimodal_gen.configs.models.vaes.base import (
     is_auto_parallel_decode_mode,
@@ -1590,6 +1591,27 @@ def unpatchify(x, patch_size):
     return x
 
 
+def decode_chunk_bounds(num_frames: int, chunk_frames: int) -> list[tuple[int, int]]:
+    """Latent-frame ranges, one per decoder call: frame 0 alone, then
+    ``chunk_frames`` frames per call, at least one
+    (``SGLANG_DIFFUSION_WAN_VAE_DECODE_CHUNK_FRAMES``).
+
+    Frame 0 must be a call of its own: the temporal upsamples skip their time
+    conv on the first call and the residual shortcut trims it there
+    (``first_chunk``). After it the causal caches hold exactly the frames a
+    longer call needs, so every chunking decodes the same video up to rounding.
+    """
+    if chunk_frames < 1:
+        raise ValueError(
+            f"SGLANG_DIFFUSION_WAN_VAE_DECODE_CHUNK_FRAMES={chunk_frames}: "
+            "expected >= 1"
+        )
+    return [(0, min(1, num_frames))] + [
+        (start, min(start + chunk_frames, num_frames))
+        for start in range(1, num_frames, chunk_frames)
+    ]
+
+
 class AutoencoderKLWan(ParallelTiledVAE):
     r"""
     A VAE model with KL loss for encoding videos into latents and decoding latent representations into videos.
@@ -1782,10 +1804,31 @@ class AutoencoderKLWan(ParallelTiledVAE):
         return enc
 
     def decode(self, z: torch.Tensor, on_frames=None) -> torch.Tensor:
-        """``on_frames`` receives every returned frame once, in order, as soon as it is final."""
+        """``on_frames`` receives every returned frame once, in order, as soon as it is final.
+
+        With the feature cache, each decoder call hands over its frames as one
+        ``[B, C, t, H, W]`` run: one frame for latent frame 0, then the temporal
+        upsampling's frames (4 for Wan) for each latent frame of the call. With
+        ``SGLANG_DIFFUSION_WAN_VAE_DECODE_CHUNK_FRAMES`` above 1 a call covers
+        several latent frames; a consumer that has not declared it takes such
+        runs (``on_frames.takes_multi_frame_chunks``) is refused.
+        """
         if self.use_feature_cache:
-            self.clear_cache()
             iter_ = z.shape[2]
+            chunk_frames = envs.SGLANG_DIFFUSION_WAN_VAE_DECODE_CHUNK_FRAMES
+            chunks = decode_chunk_bounds(iter_, chunk_frames)
+            if (
+                on_frames is not None
+                and len(chunks) < iter_
+                and not getattr(on_frames, "takes_multi_frame_chunks", False)
+            ):
+                raise ValueError(
+                    f"on_frames {on_frames!r} does not declare that it takes runs of "
+                    "several latent frames (takes_multi_frame_chunks), which "
+                    f"SGLANG_DIFFUSION_WAN_VAE_DECODE_CHUNK_FRAMES={chunk_frames} "
+                    "hands out"
+                )
+            self.clear_cache()
             x = self.post_quant_conv(z)
             spatial_context = (
                 nullcontext()
@@ -1797,10 +1840,10 @@ class AutoencoderKLWan(ParallelTiledVAE):
                     feat_cache_arg=self._feat_map, feat_idx_arg=self._conv_idx
                 ):
                     out_chunks = []
-                    for i in range(iter_):
+                    for i, (start, end) in enumerate(chunks):
                         feat_idx.set(0)
                         first_chunk.set(i == 0)
-                        out_chunks.append(self.decoder(x[:, :, i : i + 1, :, :]))
+                        out_chunks.append(self.decoder(x[:, :, start:end, :, :]))
                         # with the causal cache these frames are final, and full
                         # height even under spatial-parallel decode
                         if on_frames is not None:
