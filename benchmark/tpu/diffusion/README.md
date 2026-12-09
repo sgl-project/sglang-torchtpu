@@ -1,9 +1,10 @@
 # Diffusion recipes on Cloud TPU (`torch_tpu`)
 
 Launch recipes for `sglang.multimodal_gen` on one tpu7x 2x2x1 host (8 TensorCores, `--num-gpus` counts cores).
-All recipes use the Pallas splash attention backend, torch.compile with the `tpu` backend, a TP-folded resident
-text encoder, the highest TPU clock and a 65536 KiB scoped-VMEM limit for XLA fusions (`LIBTPU_INIT_ARGS`), the full
-64 MiB of per-core VMEM on tpu7x (3% faster denoise on Z-Image-Turbo than without it); see `launch.sh`. The Wan2.2
+All recipes use torch.compile with the `tpu` backend, the highest TPU clock and a 65536 KiB scoped-VMEM limit for XLA
+fusions (`LIBTPU_INIT_ARGS`), the full 64 MiB of per-core VMEM on tpu7x (3% faster denoise on Z-Image-Turbo than
+without it); see `launch.sh`. The image and video recipes also use the Pallas splash attention backend and a TP-folded
+resident text encoder; Hunyuan3D-2 (fp16, head dim 64) runs its attention through SDPA. The Wan2.2
 recipe compiles per transformer block (`--regional-compile`), which keeps each block's collectives inside its program,
 and runs Ulysses across the two cores of a chip with a K/V all-gather ring across chips. The MiniMax-H3 recipe runs each
 denoise step's DiT blocks as one Pallas megakernel call instead of compiled blocks, on 1, 2 or 4 chips of a host or on
@@ -27,6 +28,7 @@ denoise step's DiT blocks as one Pallas megakernel call instead of compiled bloc
 | `ltx23.sh` | `Lightricks/LTX-2.3` | 8 | Ulysses 8 (32 heads) |
 | `ltx25.sh` | `Lightricks/LTX-2.5-Diffusers` | 8 | Ulysses 8 (unguided, 32 heads) |
 | `hunyuan_image3.sh` | `tencent/HunyuanImage-3.0-Instruct` | 8 | TP 8 |
+| `hunyuan3d.sh` | `tencent/Hunyuan3D-2` (shape) | 8 or 1 | DiT on every core, volume decode split over the cores |
 
 Override `NUM_GPUS`, `PARALLEL_ARGS`, `MODEL_ARGS`, `HOST` (default `127.0.0.1`) or `PORT` from the environment
 (an empty `PARALLEL_ARGS`/`MODEL_ARGS` drops the recipe's flags). Flags in `LIBTPU_INIT_ARGS` are kept; the clock and
@@ -79,11 +81,15 @@ stage boundaries (otherwise queued denoising work is counted in the decode stage
 | LTX-2.5 † | T2V+audio 1920x1088, 121 frames, 8 steps | 8 | 22.0 s | 0.563 s | 12.0 s | 87.4 GB |
 | HunyuanImage-3.0-Instruct | T2I 1024x1024, 50 steps | 8 | 33.8 s | 0.665 s | 1.5 s | 57.7 GB |
 | HunyuanImage-3.0-Instruct | Edit 1024x1024 (one reference image), 50 steps | 8 | 37.4 s | 0.738 s | 1.5 s | 57.7 GB |
+| Hunyuan3D-2 | Image-to-mesh (shape), 50 steps, octree 384 | 8 | 10.4 s | 0.125 s | 2.7 s | 9.4 GB |
+| Hunyuan3D-2 | Image-to-mesh (shape), 50 steps, octree 384 | 1 | 22.9 s | 0.125 s | 15.5 s | 9.7 GB |
 
 Wan-Animate-2 rows use the CI inputs of `wan2_2_animate_2_14b_ref2v` (a 9:16 reference image and a 480x832 driving
 video at 16 fps, clip_len 37); the 64-frame video is that video looped. Each clip is VAE-decoded inside the denoising
 stage. The base checkpoint's denoise step (both CFG branches) is the difference of a synced 8-step and 40-step
 request; the distilled one is its 10-step request less the same per-request work (VAE, CLIP, reference pass).
+
+For Hunyuan3D-2, VAE decode is the VAE transformer, the volume decode and marching cubes.
 
 
 ## Example requests
@@ -162,4 +168,13 @@ curl -s -X POST http://localhost:30000/v1/videos -H "Content-Type: application/j
   "prompt": "a person dancing", "input_reference": "/path/to/reference.png", "video_path": "/path/to/motion.mp4",
   "size": "640x800", "clip_len": 37, "fps": 16, "seed": 42
 }'
+```
+
+`/v1/meshes` queues an image-to-mesh job and returns its `id`; poll `GET /v1/meshes/{id}` until `status` is
+`completed`, then download `GET /v1/meshes/{id}/content`. Hunyuan3D-2 (`hunyuan3d.sh`) returns the shape as an OBJ mesh:
+
+```bash
+curl -sLO https://raw.githubusercontent.com/sgl-project/sgl-test-files/main/diffusion-ci/consistency_gt/1-gpu/hunyuan3d_2_0/hunyuan3d.png
+curl -s -X POST http://localhost:30000/v1/meshes -F image=@hunyuan3d.png -F seed=42 -F guidance_scale=5.0 \
+  -F num_inference_steps=50 -F output_format=obj
 ```
