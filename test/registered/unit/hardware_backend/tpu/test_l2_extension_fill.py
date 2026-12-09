@@ -17,6 +17,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import host_page_ids
 from sglang_tpu.disaggregation.l2_extension import fill_path, hooks, spill_engine
+from sglang_tpu.disaggregation.l2_extension.spill_policy import SpillPolicy
 from sglang_tpu.testing.decode_dram_offload import (
     FULL,
     HYBRID_PAGE,
@@ -58,6 +59,8 @@ def _req(tokens, room=ROOM):
 
 class FillFixture:
     page_size = 1
+    # Read the tree through the native core contract (NativeHostTier).
+    native_tier = False
     slab_swa_pages = 0
 
     def setUp(self):
@@ -75,6 +78,7 @@ class FillFixture:
             network=self.network,
             transfers=self.transfers,
             page_size=self.page_size,
+            native_tier=self.native_tier,
         )
         self.ext.spill._max_inflight_pages = 64
         self.ext.fill._min_pages = 2
@@ -145,7 +149,7 @@ class TestFill(FillFixture, CustomTestCase):
         self.assertNotIn(ROOM, self.channel._fill_held_since)
         self.assertTrue(self.ext.fill.insert_filled_prefix(req))
         self.assertEqual(host_hit(self.cache, self.a), 8)
-        filled = self.cache.tree_core.node_by_id(self.ext.fill._pins[ROOM].node)
+        filled = self.cache.tree_core.node_by_id(self.ext.fill._pins[ROOM].node_id)
         match_pages = host_page_ids(self.host, filled.component_data[FULL].host_value)
         self.assertEqual(
             [int(self.host.transfer.pages[p][0]) for p in match_pages],
@@ -275,11 +279,29 @@ class TestFill(FillFixture, CustomTestCase):
         self.assertEqual(self.ext.fill.stats["integrity_failures"], 1)
         self.assertEqual(host_hit(self.cache, self.a), 0)
 
+    def test_fill_below_a_device_node_without_a_host_copy_is_given_up(self):
+        """Write-through eviction deletes such a node, which would orphan a
+        host-only path below it."""
+        self.spill_all_and_evict()
+        insert_tokens(self.cache, self.allocator, self.a[:4])
+        req = _req(self.a + [1, 2])
+        self.run_fill(req)
+        self.assertFalse(self.ext.fill.insert_filled_prefix(req))
+        self.assertEqual(self.ext.fill.stats["unbacked_prefix"], 1)
+        self.assertEqual(host_hit(self.cache, self.a), 0)
+        # The landing goes back to the pool once the reads settled.
+        free = self.host.available_size()
+        self.step(_req(self.a, room=ROOM + 1))
+        self.assertEqual(self.host.available_size(), free + 8)
+
     def test_run_evicted_unspilled_and_reached_again_is_a_ghost_hit(self):
         """Reusable coverage counts what came back but was not kept."""
-        self.network.down.add(self.decode.l2_extension_channel.reply_endpoint())
-        with eviction_hook(self.cache, self.ext):
+        # The policy keeps the scanned run local.
+        self.ext.ctx.policy.policy = SpillPolicy.STATIC
+        self.ext.spill.advance(serving=True)
+        with eviction_hook():
             self.cache.evict_host(1 << 20)
+        self.ext.spill.advance(serving=False, may_start=False)
         self.step(_req(self.a + [1, 2]))
         self.assertEqual(self.ext.ctx.policy.stats["ghost_hit_tokens"], 8)
         self.assertEqual(self.ext.fill._stats_line()["reusable_coverage_permille"], 0)
@@ -309,6 +331,14 @@ class TestHybridFill(FillFixture, CustomTestCase):
         self.assertEqual(len(fill.plan.swa_slots), 2)
         self.assertTrue(self.ext.fill.insert_filled_prefix(req))
         self.assertEqual(host_hit(self.cache, self.tokens), 4 * HYBRID_PAGE)
+
+
+class TestFillNativeTier(TestFill):
+    native_tier = True
+
+
+class TestHybridFillNativeTier(TestHybridFill):
+    native_tier = True
 
 
 if __name__ == "__main__":

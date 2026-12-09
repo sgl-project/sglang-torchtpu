@@ -228,8 +228,11 @@ of 0. The prefill also refuses
 speculative decoding whose drafter keeps KV of its own (a target-verified
 drafter that reads the target's pages is fine),
 `--sleep-on-idle`, optimistic prefill, a HiCache I/O
-backend other than raiden, an L3 storage backend, HiCache or the radix cache
-off, and the Rust radix tree. A pair fails its requests with the reason when
+backend other than raiden, write-back HiCache, an L3 storage backend, HiCache
+or the radix cache off, and a radix tree core whose host tier the extension
+cannot read. It reads the Python core's nodes, and a native core that
+implements `NativeHostTierCore` (`l2_extension/host_tier.py`); this repo's
+Rust core does not. A pair fails its requests with the reason when
 the switch is on for one role only or when the roles differ in attention-TP
 size (resharding).
 

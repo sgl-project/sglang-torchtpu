@@ -21,33 +21,34 @@ peer decode rank, so every step's decisions are agreed first:
    every rank proposed the same nodes.
 
 A spill's host pages stay locked until its source registration settled.
+The tree is read through its host tier (host_tier.py), by node id; the host
+leaves it evicted are accounted at the start of the next step.
 """
 
 from __future__ import annotations
 
 import hashlib
-import heapq
 import logging
 import time
-import weakref
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import msgspec
 import torch.distributed as dist
 
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
-    host_page_ids,
-    lock_host_path,
-    path_token_count,
-    unlock_host_path,
-    window_host_pages,
-)
+from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import host_page_ids
 from sglang_tpu.disaggregation.l2_extension.context import (
     LATENCY_BUCKETS,
     PrefillL2Context,
     latency_bucket,
     log_stats,
+)
+from sglang_tpu.disaggregation.l2_extension.host_tier import (
+    EvictedHostLeaf,
+    HostNode,
+    lock_path,
+    unlock_path,
+    window_indices,
 )
 from sglang_tpu.disaggregation.l2_extension.remote_index import Segment
 from sglang_tpu.disaggregation.raiden.serde import L2ExtSpill
@@ -69,11 +70,16 @@ _SWA_PRESSURE_WINDOWS = 8
 _SCAN_LIMIT = 4096
 _SCAN_INTERVAL_MS = 250
 _SCAN_INTERVAL_STEPS = 8
+# Arbitrary: host leaves read from the tree at a time while scanning.
+_SCAN_CHUNK = 64
 # Arbitrary: steps between rechecks of a decode only some ranks hold.
 _PARTIAL_RECHECK_STEPS = 64
 # Spilled leaves take access stamps counting up from here, so they stay older
-# than any live node (the tree's counter starts at 0) yet never tie.
-_SPILLED_STAMP_BASE = -1.0e15
+# than any live node (the trees' counters start at 0) yet never tie.
+_SPILLED_STAMP_BASE = -(10**15)
+# Arbitrary bound on the per-node placement hints and stamps: nodes deleted
+# without a host eviction are never forgotten otherwise.
+_MAX_NODE_NOTES = 1 << 18
 
 
 def spill_req_id(prefill_epoch: int, seq: int, *, swa: bool = False) -> str:
@@ -86,7 +92,7 @@ def _spill_uuid(prefill_epoch: int, seq: int) -> int:
 
 
 class _Candidate(msgspec.Struct, frozen=True):
-    node: Any
+    node: HostNode
     first_page: int
     hashes: List[int]
     pages: List[int]
@@ -99,7 +105,7 @@ class _Candidate(msgspec.Struct, frozen=True):
     def fingerprint(self) -> Tuple[int, int]:
         payload = msgspec.msgpack.encode(
             (
-                self.node.id,
+                self.node.node_id,
                 self.first_page,
                 self.hashes[-1].to_bytes(16, "little"),
                 len(self.swa_pages),
@@ -116,7 +122,7 @@ class _Spill(msgspec.Struct):
     share: int
     slots: List[int]
     swa_slots: List[int]
-    locks: List[Any]
+    locks: List[Tuple[int, object]]
     started_at: float
     # The node's access stamp when the spill started; a local hit since then
     # keeps the node off the front of the eviction order.
@@ -144,6 +150,7 @@ class PrefillSpillEngine:
     def __init__(self, ctx: PrefillL2Context) -> None:
         self._ctx = ctx
         self._cache = ctx.cache
+        self._tier = ctx.tier
         self._channel = ctx.channel
         self._lockstep = ctx.lockstep
         self._registry = ctx.registry
@@ -171,15 +178,11 @@ class PrefillSpillEngine:
         self._quarantine: List[_Quarantine] = []
         self._next_seq = 1
         self._stamp = _SPILLED_STAMP_BASE
-        # Spilled node -> the access stamp its commit gave it; a later access
-        # (a local hit) changes the node's stamp.
-        self._spilled_stamp: weakref.WeakKeyDictionary[Any, float] = (
-            weakref.WeakKeyDictionary()
-        )
-        # Leaf -> the decode that served its session (a placement hint only).
-        self._served_by: weakref.WeakKeyDictionary[Any, int] = (
-            weakref.WeakKeyDictionary()
-        )
+        # Spilled node id -> the access stamp its commit gave it; a later
+        # access (a local hit) changes the node's stamp.
+        self._spilled_stamp: Dict[int, int] = {}
+        # Leaf id -> the decode that served its session (a placement hint only).
+        self._served_by: Dict[int, int] = {}
         self._loads: Dict[int, int] = {}
         self._steps = 0
         self._agree_steps = 0
@@ -212,9 +215,9 @@ class PrefillSpillEngine:
 
     # ----- bootstrap and cache hooks -------------------------------------------
 
-    def note_served(self, node: Any, decode: int) -> None:
-        if node is not None and decode:
-            self._served_by[node] = decode
+    def note_served(self, node_id: int, decode: int) -> None:
+        if decode:
+            _note(self._served_by, node_id, decode)
 
     def has_spills_in_flight(self) -> bool:
         return bool(self._spills)
@@ -227,51 +230,62 @@ class PrefillSpillEngine:
         # Quarantined slots stay out of the free lists until they expire.
         for decode in self._index.decodes():
             self._index.clear_segments(decode)
+        self._tier.take_evictions()
         self._spilled_stamp.clear()
         self._served_by.clear()
         self._hashes.clear()
         self._policy.clear()
 
-    def on_host_leaf_evicted(self, node: Any) -> None:
-        """A host leaf leaves the tree: count it as spilled or lost, and leave
+    def _account_evictions(self) -> None:
+        for leaf in self._tier.take_evictions():
+            self._on_evicted(leaf)
+
+    def _on_evicted(self, leaf: EvictedHostLeaf) -> None:
+        """A host leaf left the tree: count it as spilled or lost, and leave
         a ghost of a lost one for the adaptive policy."""
-        hashes = self._hashes.of(node)
-        tokens = len(node.key.token_ids)
+        node_id = leaf.node_id
+        hashes = self._hashes.memo_of(node_id, leaf.num_tokens)
         placed_on = 0
         if hashes is not None and hashes[1] and self._index.contains(hashes[1]):
             placed_on = self._index.decode_of(hashes[1][0])
-            self.stats["spilled_evicted_tokens"] += tokens
-            stamp = self._spilled_stamp.get(node)
-            if stamp is not None and node.last_access_time != stamp:
+            self.stats["spilled_evicted_tokens"] += leaf.num_tokens
+            stamp = self._spilled_stamp.get(node_id)
+            if stamp is not None and leaf.access_stamp != stamp:
                 self.stats["spilled_then_hit"] += 1
         else:
-            path_tokens = path_token_count(self._cache, node)
+            # A leaf never scanned has no memo; its path length is unknown.
+            path_tokens = (
+                (hashes[0] + len(hashes[1])) * self._page_size
+                if hashes is not None
+                else leaf.num_tokens
+            )
             if not self._registry.agreed:
                 reason = "no_grant"
             elif not self._policy.eligible(
-                node, path_tokens=path_tokens, now=self._ctx.clock.now
+                node_id, path_tokens=path_tokens, now=self._ctx.clock.now
             ):
                 reason = "filtered"
             else:
                 reason = "frontier_behind"
-            self.stats["evicted_unspilled_tokens"] += tokens
-            self.stats[f"evicted_unspilled_{reason}"] += tokens
+            self.stats["evicted_unspilled_tokens"] += leaf.num_tokens
+            self.stats[f"evicted_unspilled_{reason}"] += leaf.num_tokens
             if hashes is not None and hashes[1]:
                 self._policy.on_evicted_unspilled(
-                    node,
+                    node_id,
                     end_hash=hashes[1][-1],
                     path_tokens=path_tokens,
                     now=self._ctx.clock.now,
                 )
-        self._policy.inherit(node)
+        self._policy.inherit(node_id, leaf.parent_id)
         # The parent is the run's next leaf: it goes where the run went, so a
         # resume through both reads from one decode.
-        served = placed_on or self._served_by.get(node)
-        if served and node.parent is not None:
-            if placed_on:
-                self._served_by[node.parent] = placed_on
-            else:
-                self._served_by.setdefault(node.parent, served)
+        served = placed_on or self._served_by.pop(node_id, 0)
+        if placed_on:
+            _note(self._served_by, leaf.parent_id, placed_on)
+        elif served and leaf.parent_id not in self._served_by:
+            _note(self._served_by, leaf.parent_id, served)
+        self._spilled_stamp.pop(node_id, None)
+        self._hashes.forget(node_id)
 
     # ----- the step ---------------------------------------------------------------
 
@@ -284,6 +298,7 @@ class PrefillSpillEngine:
         spills in flight (is_fully_idle). ``may_start=False`` only settles (a
         paused engine, a memory release)."""
         self._registry.heartbeat()
+        self._account_evictions()
         self._steps += 1
         idle_scan = (
             may_start and not serving and self._steps % _SCAN_INTERVAL_STEPS == 0
@@ -354,7 +369,7 @@ class PrefillSpillEngine:
         del self._spills[spill.seq]
         self._channel.forget_host_reads(spill.read_ids)
         self._channel.forget_spill(spill.seq)
-        unlock_host_path(self._cache, spill.locks)
+        unlock_path(self._cache, spill.locks)
         live_share = self._index.share_id(spill.decode) == spill.share
         if ok and live_share:
             candidate = spill.candidate
@@ -369,9 +384,16 @@ class PrefillSpillEngine:
                     swa_metadata=spill.swa_metadata,
                 )
             )
-            node = candidate.node
-            if node.last_access_time == spill.accessed_at and node.evicted:
-                self._mark_evict_first(node)
+            try:
+                node = self._tier.node(candidate.node.node_id)
+            except KeyError:
+                node = None
+            if (
+                node is not None
+                and node.access_stamp == spill.accessed_at
+                and node.device_evicted
+            ):
+                self._mark_evict_first(node.node_id)
             self.stats["spills"] += 1
             self.stats["spilled_tokens"] += len(candidate.hashes) * self._page_size
             self.stats["spilled_no_window"] += int(
@@ -420,17 +442,13 @@ class PrefillSpillEngine:
                 swa_num_pages=agreed.swa_num_pages,
             )
 
-    def _mark_evict_first(self, node: Any) -> None:
+    def _mark_evict_first(self, node_id: int) -> None:
         """Make a spilled leaf the first host eviction victim: its pages are
         in decode DRAM, evicting it loses nothing. A later local hit restamps
         it like any node."""
-        self._stamp += 1.0
-        node.last_access_time = self._stamp
-        core = self._cache.tree_core
-        for lru in core.host_lru_lists.values():
-            if lru.in_list(node):
-                lru.reset_node_lru(node)
-        self._spilled_stamp[node] = self._stamp
+        self._stamp += 1
+        self._tier.mark_first_victim(node_id, self._stamp)
+        _note(self._spilled_stamp, node_id, self._stamp)
 
     # ----- proposing and starting a batch ---------------------------------------
 
@@ -472,28 +490,30 @@ class PrefillSpillEngine:
         budget = self._max_inflight_pages - self._inflight_pages()
         if budget <= 0:
             return []
-        busy = {id(s.candidate.node) for s in self._spills.values()}
+        busy = {s.candidate.node.node_id for s in self._spills.values()}
         frontier = 0
         candidates: List[_Candidate] = []
         for leaf in self._cold_leaves():
             if frontier >= self._spill_ahead or len(candidates) >= MAX_BATCH:
                 break
-            if id(leaf) in busy:
+            if leaf.node_id in busy:
                 continue
             leaf_hashes = self._hashes.of(leaf)
             if leaf_hashes is None or not leaf_hashes[1]:
                 continue
             path_tokens = (leaf_hashes[0] + len(leaf_hashes[1])) * self._page_size
             if not self._policy.eligible(
-                leaf, path_tokens=path_tokens, now=self._ctx.clock.now
+                leaf.node_id, path_tokens=path_tokens, now=self._ctx.clock.now
             ):
                 continue
             # The leaf, then the single-child ancestors of the same run: a
             # parent becomes a leaf only as its child is evicted, too late to
             # spill it then.
             for follows, node in enumerate(self._run_of(leaf, busy)):
-                frontier += len(node.key.token_ids)
-                candidate = self._unspilled(node, hint=self._served_by.get(leaf, 0))
+                frontier += node.num_tokens
+                candidate = self._unspilled(
+                    node, hint=self._served_by.get(leaf.node_id, 0)
+                )
                 if candidate is None:
                     continue
                 cost = len(candidate.pages) + len(candidate.swa_pages)
@@ -508,24 +528,17 @@ class PrefillSpillEngine:
                     return candidates
         return candidates
 
-    def _run_of(self, leaf: Any, busy: set) -> List[Any]:
+    def _run_of(self, leaf: HostNode, busy: set) -> List[HostNode]:
         """The leaf and its ancestors up to the first one that is shared,
         not in host RAM, still being written to it, or being spilled."""
-        root = self._cache.tree_core.root_node
         run = [leaf]
-        node = leaf.parent
-        while (
-            node is not root
-            and len(node.children) == 1
-            and id(node) not in busy
-            and node.component_data[ComponentType.FULL].host_value is not None
-            and node.write_through_pending_id is None
-        ):
+        for node in reversed(self._tier.path(leaf.node_id)[:-1]):
+            if node.num_children != 1 or node.node_id in busy or not node.host_backed:
+                break
             run.append(node)
-            node = node.parent
         return run
 
-    def _unspilled(self, node: Any, *, hint: int) -> Optional[_Candidate]:
+    def _unspilled(self, node: HostNode, *, hint: int) -> Optional[_Candidate]:
         """The node as a spill candidate; None if it is stored already, with
         its resume point when it has one."""
         hashes = self._hashes.of(node)
@@ -535,69 +548,60 @@ class PrefillSpillEngine:
         stored = self._index.contains(node_hashes)
         if stored and self._index.resumes_at(node_hashes[-1]):
             return None
-        path_tokens = (first_page + len(node_hashes)) * self._page_size
-        candidate = self._candidate(node, first_page, node_hashes, path_tokens)
+        candidate = self._candidate(node, first_page, node_hashes)
         # Stored already, but with no window at this node's end: spilled
         # again only to add that resume point, if host RAM still has it.
         if candidate is None or (stored and not candidate.swa_pages):
             return None
         return msgspec.structs.replace(candidate, hint=hint)
 
-    def _cold_leaves(self):
+    def _cold_leaves(self) -> Iterator[HostNode]:
         """Host leaves coldest first: the end of the window LRU first under
         window pressure, then in the full KV eviction order."""
-        core = self._cache.tree_core
-        leaves = core.evictable_host_leaves
-        seen = set()
+        order = []
         swa_pool = self._ctx.swa_host_pool
         if (
             swa_pool is not None
             and swa_pool.available_size()
             < _SWA_PRESSURE_WINDOWS * self._ctx.window_pages * self._page_size
         ):
-            lru = core.host_lru_lists[ComponentType.SWA]
-            x = lru.get_lru_no_host_lock()
-            for _ in range(_SCAN_LIMIT):
-                if x is None:
-                    break
-                if x in leaves:
-                    seen.add(id(x))
-                    yield x
-                x = lru.get_prev_no_host_lock(x)
-        priority = core.eviction_strategy.get_priority
-        for node in heapq.nsmallest(
-            _SCAN_LIMIT, leaves, key=lambda n: (priority(n), n.id)
-        ):
-            if id(node) not in seen:
-                yield node
+            order = self._tier.eviction_order(ComponentType.SWA, _SCAN_LIMIT)
+        seen = set(order)
+        order += [
+            node_id
+            for node_id in self._tier.eviction_order(ComponentType.FULL, _SCAN_LIMIT)
+            if node_id not in seen
+        ]
+        for start in range(0, len(order), _SCAN_CHUNK):
+            yield from self._tier.nodes(order[start : start + _SCAN_CHUNK])
 
     def _candidate(
-        self, node: Any, first_page: int, hashes: List[int], path_tokens: int
+        self, node: HostNode, first_page: int, hashes: List[int]
     ) -> Optional[_Candidate]:
-        data = node.component_data[ComponentType.FULL]
-        if data.host_value is None:
+        if not node.host_backed:
             return None
-        pages = host_page_ids(self._ctx.host_pool, data.host_value)
-        swa_pages = (
-            window_host_pages(
-                self._cache,
-                self._ctx.swa_host_pool,
-                node,
-                tokens=path_tokens,
+        pages = host_page_ids(
+            self._ctx.host_pool,
+            self._tier.host_indices(node.node_id, ComponentType.FULL),
+        )
+        swa_pages = []
+        if self._ctx.window_pages:
+            window = window_indices(
+                self._tier,
+                self._tier.path(node.node_id),
                 window_tokens=self._ctx.window_pages * self._page_size,
             )
-            if self._ctx.window_pages
-            else []
-        )
+            # A window gone from host RAM: the run is stored without a resume
+            # point at its end (counted as spilled_no_window).
+            if window is not None:
+                swa_pages = host_page_ids(self._ctx.swa_host_pool, window)
         return _Candidate(
             node=node,
             first_page=first_page,
             hashes=hashes,
             pages=pages,
-            # A window gone from host RAM: the run is stored without a resume
-            # point at its end (counted as spilled_no_window).
-            swa_pages=swa_pages or [],
-            hint=self._served_by.get(node, 0),
+            swa_pages=swa_pages,
+            hint=self._served_by.get(node.node_id, 0),
         )
 
     def _place(self, candidate: _Candidate, run_decode: Optional[int]) -> Optional[int]:
@@ -645,9 +649,9 @@ class PrefillSpillEngine:
                 share=self._index.share_id(decode),
                 slots=slots[0],
                 swa_slots=slots[1],
-                locks=lock_host_path(self._cache, candidate.node),
+                locks=lock_path(self._cache, self._tier.path(candidate.node.node_id)),
                 started_at=time.monotonic(),
-                accessed_at=candidate.node.last_access_time,
+                accessed_at=candidate.node.access_stamp,
             )
             self._spills[seq] = spill
             spills.append(spill)
@@ -721,3 +725,11 @@ class PrefillSpillEngine:
         line.update(self._index.stats)
         line.update(self._policy.stats)
         return line
+
+
+def _note(notes: Dict[int, int], node_id: int, value: int) -> None:
+    """Set a per-node note, dropping the oldest past ``_MAX_NODE_NOTES``."""
+    notes.pop(node_id, None)
+    notes[node_id] = value
+    if len(notes) > _MAX_NODE_NOTES:
+        del notes[next(iter(notes))]

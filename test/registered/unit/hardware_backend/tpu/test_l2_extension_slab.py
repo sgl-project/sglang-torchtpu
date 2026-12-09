@@ -8,6 +8,7 @@ checked byte for byte.
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import msgspec
 
@@ -40,9 +41,11 @@ from sglang_tpu.testing.l2_extension import (
     FakeByteTransfer,
     FakeClock,
     FakeNetwork,
+    PythonCoreAsNative,
     bare_manager,
     fake_slab,
     host_pool_on,
+    l2_engine,
     validate_l2_engine_as,
 )
 
@@ -409,7 +412,7 @@ class TestStartupValidation(CustomTestCase):
             validate_l2_engine_as(supported_engine(), role="decode")
 
     def _with_drafter(self, *, draft_pool=None, plan_mode=HiCacheDraftMode.NONE):
-        engine = supported_engine()
+        engine = l2_engine()
         engine.scheduler.spec_algorithm = SimpleNamespace(
             is_none=lambda: False, supports_target_verify_for_draft=lambda: True
         )
@@ -428,8 +431,25 @@ class TestStartupValidation(CustomTestCase):
         with self.assertRaisesRegex(UnsupportedL2ExtensionConfig, "draft KV"):
             validate_l2_engine_as(self._with_drafter(draft_pool=object()))
 
+    def test_prefill_on_a_native_core_with_a_host_tier_is_accepted(self):
+        engine = l2_engine()
+        engine.scheduler.tree_cache.tree_core = MagicMock(spec=PythonCoreAsNative)
+        validate_l2_engine_as(engine)
+
+    def test_prefill_on_a_core_without_a_host_tier_is_refused(self):
+        engine = l2_engine()
+        engine.scheduler.tree_cache.tree_core = MagicMock(spec=["has_swa_host_pool"])
+        with self.assertRaisesRegex(UnsupportedL2ExtensionConfig, "host tier"):
+            validate_l2_engine_as(engine)
+
+    def test_prefill_with_write_back_hicache_is_refused(self):
+        engine = l2_engine()
+        engine.memory.hicache_write_policy = "write_back"
+        with self.assertRaisesRegex(UnsupportedL2ExtensionConfig, "write_back"):
+            validate_l2_engine_as(engine)
+
     def test_prefill_without_hicache_is_refused(self):
-        engine = supported_engine()
+        engine = l2_engine()
         engine.scheduler.server_args.enable_hierarchical_cache = False
         with self.assertRaisesRegex(
             UnsupportedL2ExtensionConfig, "enable-hierarchical-cache"
@@ -441,7 +461,7 @@ class TestBothOffloads(CustomTestCase):
     def test_both_offload_switches_are_refused(self):
         with tpu_envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM.override(True):
             with self.assertRaisesRegex(UnsupportedL2ExtensionConfig, "set one only"):
-                validate_l2_engine_as(supported_engine())
+                validate_l2_engine_as(l2_engine())
 
 
 class TestSwitchAgreement(CustomTestCase):

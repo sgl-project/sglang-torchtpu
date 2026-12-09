@@ -15,6 +15,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.disaggregation.l2_extension import spill_engine
 from sglang_tpu.disaggregation.l2_extension.context import NodeHashes
+from sglang_tpu.disaggregation.l2_extension.host_tier import host_tier_of
 from sglang_tpu.disaggregation.l2_extension.remote_index import (
     RemoteIndex,
     Segment,
@@ -141,27 +142,37 @@ class TestNodeHashes(CustomTestCase):
         cache, allocator = full_cache(host_capacity=64)
         tokens = list(range(100, 108))
         insert_tokens(cache, allocator, tokens)
-        hashes = NodeHashes(cache=cache, page_size=1)
-        node = root_node(cache, 100)
-        before = hashes.of(node)[1]
+        tier = host_tier_of(cache.tree_core)
+        hashes = NodeHashes(tier=tier, page_size=1)
+        node_id = root_node(cache, 100).id
+        before = hashes.of(tier.node(node_id))[1]
         insert_tokens(cache, allocator, tokens[:4] + [999, 998])
         expected, _ = chain_hashes(tokens, page_size=1, start=chain_root(None, None))
         self.assertEqual(before, expected)
-        self.assertEqual(hashes.of(node), (4, expected[4:]))
+        self.assertEqual(hashes.of(tier.node(node_id)), (4, expected[4:]))
+        # The prefix the split made hashes from the root, through no memo.
+        prefix = tier.path(node_id)[0]
+        self.assertEqual(hashes.of(prefix), (0, expected[:4]))
 
 
 class TestSpillPolicy(CustomTestCase):
     def test_static_policy_spills_a_conversation_that_returned(self):
         policy = SpillFilter(policy=SpillPolicy.STATIC, page_size=1)
-        node = _Node()
-        policy.tag(node, policy.note_request(_Req("c1")))
-        self.assertFalse(policy.eligible(node, path_tokens=8, now=0))
-        policy.tag(node, policy.note_request(_Req("c1")))
-        self.assertTrue(policy.eligible(node, path_tokens=8, now=0))
+        policy.tag(1, policy.note_request(_Req("c1")))
+        self.assertFalse(policy.eligible(1, path_tokens=8, now=0))
+        policy.tag(1, policy.note_request(_Req("c1")))
+        self.assertTrue(policy.eligible(1, path_tokens=8, now=0))
+
+    def test_evicted_leaf_hands_its_tag_to_its_parent(self):
+        policy = SpillFilter(policy=SpillPolicy.STATIC, page_size=1)
+        policy.tag(1, SessionTag(has_conversation=True, returns=1))
+        policy.inherit(1, 2)
+        self.assertTrue(policy.eligible(2, path_tokens=8, now=0))
+        self.assertFalse(policy.eligible(1, path_tokens=8, now=0))
 
     def test_adaptive_policy_learns_a_class_from_its_ghost(self):
         policy = SpillFilter(policy=SpillPolicy.ADAPTIVE, page_size=1)
-        lost, later = _Node(), _Node()
+        lost, later = 1, 2
         policy.on_evicted_unspilled(lost, end_hash=77, path_tokens=8, now=10)
         self.assertFalse(policy.eligible(later, path_tokens=8, now=20))
         self.assertEqual(policy.reach_ghosts([5, 77, 6], first_page=0, now=20), 2)
@@ -171,13 +182,9 @@ class TestSpillPolicy(CustomTestCase):
 
     def test_ghost_older_than_its_ttl_teaches_nothing(self):
         policy = SpillFilter(policy=SpillPolicy.ADAPTIVE, page_size=1)
-        policy.on_evicted_unspilled(_Node(), end_hash=77, path_tokens=8, now=0)
+        policy.on_evicted_unspilled(1, end_hash=77, path_tokens=8, now=0)
         self.assertEqual(policy.reach_ghosts([77], first_page=0, now=4000), 0)
-        self.assertFalse(policy.eligible(_Node(), path_tokens=8, now=4000))
-
-
-class _Node:
-    parent = None
+        self.assertFalse(policy.eligible(2, path_tokens=8, now=4000))
 
 
 class _Req:
@@ -188,6 +195,8 @@ class _Req:
 
 class SpillFixture:
     page_size = 1
+    # Read the tree through the native core contract (NativeHostTier).
+    native_tier = False
 
     def setUp(self):
         # Scan for candidates in every step, not every few.
@@ -205,6 +214,7 @@ class SpillFixture:
             transfers=self.transfers,
             page_size=self.page_size,
             policy=self.policy,
+            native_tier=self.native_tier,
         )
         self.channel = self.mgr.l2_extension_channel
         # 5% of a fixture's host pool is less than one node.
@@ -255,11 +265,11 @@ class TestSpillEngine(SpillFixture, CustomTestCase):
         self.ext.spill._spill_ahead = 8
         self.step()
         spill = next(iter(self.ext.spill._spills.values()))
-        self.assertEqual(spill.candidate.node, root_node(self.cache, 100))
+        self.assertEqual(spill.candidate.node.node_id, root_node(self.cache, 100).id)
         self.settle_slab()
         self.step()
         self.assertEqual(self.ext.spill._spills, {})
-        node_hashes = self.ext.ctx.hashes.of(root_node(self.cache, 100))[1]
+        node_hashes = self.ext.ctx.hashes.of(spill.candidate.node)[1]
         self.assertTrue(self.ext.ctx.index.contains(node_hashes))
         self.assertEqual(self.ext.spill.stats["spilled_tokens"], 8)
 
@@ -294,12 +304,13 @@ class TestSpillEngine(SpillFixture, CustomTestCase):
         self.ext.ctx.policy.policy = SpillPolicy.STATIC
         self.grant()
         warm = root_node(self.cache, 200)
-        self.ext.ctx.policy.tag(warm, SessionTag(has_conversation=True, returns=1))
+        self.ext.ctx.policy.tag(warm.id, SessionTag(has_conversation=True, returns=1))
         self.step()
         self.settle_slab()
         self.step()
-        with eviction_hook(self.cache, self.ext):
+        with eviction_hook():
             self.cache.evict_host(8)
+        self.step(serving=False)
         self.assertIsNotNone(root_node(self.cache, 100))
         self.assertEqual(self.ext.spill.stats["spilled_evicted_tokens"], 8)
         self.assertEqual(self.ext.spill.stats["evicted_unspilled_tokens"], 0)
@@ -317,16 +328,27 @@ class TestSpillEngine(SpillFixture, CustomTestCase):
         self.assertEqual(self.ext.spill.stats["spills"], 1)
         self.assertEqual(node.last_access_time, 1e9)
 
-    def test_eviction_without_a_decode_is_counted_lost_with_a_ghost(self):
-        with eviction_hook(self.cache, self.ext):
+    def test_eviction_without_a_decode_is_counted_lost(self):
+        with eviction_hook():
             self.cache.evict_host(8)
+        self.step(serving=False)
         self.assertEqual(self.ext.spill.stats["evicted_unspilled_no_grant"], 8)
+
+    def test_filtered_leaf_evicted_leaves_a_ghost(self):
+        """The adaptive policy learns from runs it chose not to spill."""
+        self.ext.ctx.policy.policy = SpillPolicy.STATIC
+        self.grant()
+        self.step()
+        with eviction_hook():
+            self.cache.evict_host(8)
+        self.step(serving=False)
+        self.assertEqual(self.ext.spill.stats["evicted_unspilled_filtered"], 8)
         self.assertEqual(self.ext.ctx.policy.stats["ghosts"], 1)
 
     def test_leaf_in_flight_stays_in_host_ram(self):
         self.grant()
         self.step()
-        with eviction_hook(self.cache, self.ext):
+        with eviction_hook():
             freed = self.cache.evict_host(16)
         self.assertEqual(freed, 0)
 
@@ -430,7 +452,9 @@ class TestRunSpill(SpillFixture, CustomTestCase):
         self.step()
         spills = sorted(self.ext.spill._spills.values(), key=lambda s: s.seq)
         self.assertEqual([len(s.candidate.pages) for s in spills], [4, 4])
-        self.assertEqual(spills[0].candidate.node.parent, spills[1].candidate.node)
+        self.assertEqual(
+            spills[0].candidate.node.parent_id, spills[1].candidate.node.node_id
+        )
         self.assertEqual({s.decode for s in spills}, {spills[0].decode})
 
     def test_shared_ancestor_stays_out(self):
@@ -440,7 +464,8 @@ class TestRunSpill(SpillFixture, CustomTestCase):
         self.step()
         parent = root_node(self.cache, 100)
         self.assertNotIn(
-            parent, [s.candidate.node for s in self.ext.spill._spills.values()]
+            parent.id,
+            [s.candidate.node.node_id for s in self.ext.spill._spills.values()],
         )
 
     def test_run_larger_than_the_budget_starts_when_nothing_is_in_flight(self):
@@ -485,7 +510,7 @@ class TestHybridSpill(SpillFixture, CustomTestCase):
         self.grant()
         self.ext.spill._apply_decode_changes(*self.ext.ctx.registry.resync(now=0))
         leaf = next(iter(self.cache.tree_core.evictable_host_leaves))
-        first_page, hashes = self.ext.ctx.hashes.of(leaf)
+        first_page, hashes = self.ext.ctx.hashes.of(self.ext.ctx.tier.node(leaf.id))
         decode = next(iter(self.ext.ctx.index.decodes()))
         slots, _ = self.ext.ctx.index.alloc(decode, len(hashes), 0)
         self.ext.ctx.index.commit(
@@ -501,7 +526,7 @@ class TestHybridSpill(SpillFixture, CustomTestCase):
         )
         self.step()
         spill = next(iter(self.ext.spill._spills.values()))
-        self.assertIs(spill.candidate.node, leaf)
+        self.assertEqual(spill.candidate.node.node_id, leaf.id)
         self.assertEqual(len(spill.swa_slots), 2)
 
     def test_parent_follows_its_leaf_to_one_decode(self):
@@ -523,12 +548,24 @@ class TestHybridSpill(SpillFixture, CustomTestCase):
         self.grant()
         leaf = next(iter(self.cache.tree_core.evictable_host_leaves))
         # Served by the small decode, whose share cannot take the leaf's window.
-        self.ext.spill.note_served(leaf, 0xD2)
+        self.ext.spill.note_served(leaf.id, 0xD2)
         self.step()
         # The parent spills with its leaf and follows it, though the serving
         # decode could take the parent alone.
         self.assertEqual({s.decode for s in self.ext.spill._spills.values()}, {0xD1})
         self.assertEqual(len(self.ext.spill._spills), 2)
+
+
+class TestSpillEngineNativeTier(TestSpillEngine):
+    native_tier = True
+
+
+class TestRunSpillNativeTier(TestRunSpill):
+    native_tier = True
+
+
+class TestHybridSpillNativeTier(TestHybridSpill):
+    native_tier = True
 
 
 if __name__ == "__main__":

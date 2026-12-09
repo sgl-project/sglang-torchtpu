@@ -32,14 +32,9 @@ import torch.distributed as dist
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
-    host_backed_prefix,
     host_page_ids,
-    insert_host_prefix,
-    lock_host_path,
     offer_limit,
     prefix_radix_key,
-    reclaim_full_host_duplicates,
-    unlock_host_path,
 )
 from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import (
     alloc_host_pages_agreed,
@@ -51,6 +46,12 @@ from sglang_tpu.disaggregation.l2_extension.context import (
     log_stats,
 )
 from sglang_tpu.disaggregation.l2_extension.decode_registry import grant_base
+from sglang_tpu.disaggregation.l2_extension.host_tier import (
+    host_backed_path,
+    insert_host_path,
+    lock_path,
+    unlock_path,
+)
 from sglang_tpu.disaggregation.l2_extension.remote_index import (
     FillPlan,
     chain_hashes,
@@ -105,7 +106,7 @@ class _FilledPin(msgspec.Struct, frozen=True):
     """A committed fill's tree lock, held until its request leaves the queues."""
 
     req: Any
-    node: Any
+    node_id: int
     receipt: Any
     num_tokens: int
     swa_tokens: int
@@ -115,6 +116,7 @@ class PrefillFillPath:
     def __init__(self, ctx: PrefillL2Context, *, timeout_s: float) -> None:
         self._ctx = ctx
         self._cache = ctx.cache
+        self._tier = ctx.tier
         self._channel = ctx.channel
         self._lockstep = ctx.lockstep
         self._index = ctx.index
@@ -153,7 +155,7 @@ class PrefillFillPath:
                 "timeouts",
                 "failed",
                 "integrity_failures",
-                "adopted_backup_tokens",
+                "unbacked_prefix",
                 *(f"fill_{bucket}" for bucket in LATENCY_BUCKETS),
             ),
             0,
@@ -214,9 +216,20 @@ class PrefillFillPath:
         if tokens <= 0:
             return [0, 0]
         key = prefix_radix_key(req=req, num_tokens=tokens)
-        match = self._cache.match_prefix(MatchPrefixParams(key=key))
-        _, have, _ = host_backed_prefix(self._cache, key, tokens, page)
+        match, path = self._match_host_backed(key, tokens)
+        have = sum(node.num_tokens for node in path)
         return [(match.device_prefix_len + match.host_hit_length) // page, have // page]
+
+    def _match_host_backed(self, key: Any, max_tokens: int):
+        """Match ``key`` (which splits the node it ends in) and take the
+        nodes from the root whose FULL KV is a completed host copy, up to
+        ``max_tokens``: (the match, those nodes)."""
+        match = self._cache.match_prefix(MatchPrefixParams(key=key))
+        if match.last_visited_node_id is None:
+            return match, []
+        return match, host_backed_path(
+            self._tier, match.last_visited_node_id, max_tokens
+        )
 
     def _local_progress(self, fill: _Fill, now: float) -> List[int]:
         """[decode answered, registered, reads settled, reads done] on this
@@ -284,20 +297,32 @@ class PrefillFillPath:
 
     def _open(self, req: Any, plan: FillPlan, *, have: int) -> None:
         page = self._page_size
-        key = prefix_radix_key(req=req, num_tokens=plan.end_page * page)
-        node, _, have_indices = host_backed_prefix(self._cache, key, have * page, page)
+        _, path = self._match_host_backed(
+            prefix_radix_key(req=req, num_tokens=have * page), have * page
+        )
+        have_indices = [
+            self._tier.host_indices(node.node_id, ComponentType.FULL) for node in path
+        ]
         have_tensor = (
             torch.cat(have_indices)
             if have_indices
             else torch.empty(0, dtype=torch.int64)
         )
+        if len(have_tensor) != have * page:
+            # The ranks agreed on the coverage of this step's tree, the same
+            # on every rank: not reachable unless the tree changed since.
+            logger.warning(
+                "L2 fill of room %s lost its host prefix", req.bootstrap_room
+            )
+            self._channel.resolve_fill(req.bootstrap_room)
+            return
         fill = _Fill(
             seq=self._next_seq,
             room=req.bootstrap_room,
             plan=plan,
             grant=None,
-            have_indices=have_tensor[: have * page],
-            locks=lock_host_path(self._cache, node),
+            have_indices=have_tensor,
+            locks=lock_path(self._cache, path),
             opened_at=time.monotonic(),
         )
         self._next_seq += 1
@@ -359,16 +384,13 @@ class PrefillFillPath:
         return True
 
     def _make_host_room(self, pool: Any, tokens: int, component: ComponentType) -> None:
-        """Evict from ``pool`` until every rank has room for ``tokens``; full
-        pages the device still holds are reclaimed when eviction is not enough."""
+        """Evict from ``pool`` until every rank has room for ``tokens``, or
+        nothing more is evictable."""
         if not tokens:
             return
         short = self._lockstep.max(max(0, tokens - pool.available_size()))
-        if not short:
-            return
-        freed = self._cache.evict_host(short, component)
-        if freed < short and component == ComponentType.FULL:
-            reclaim_full_host_duplicates(self._cache, short - freed)
+        if short:
+            self._cache.evict_host(short, component)
 
     def _start_reads(self, fill: _Fill) -> bool:
         """Start the fill's native reads from the slots this rank's decode
@@ -433,20 +455,24 @@ class PrefillFillPath:
             self._discard(fill)
             return False
         page = self._page_size
-        node, _ = insert_host_prefix(
+        key = prefix_radix_key(req=req, num_tokens=fill.plan.end_page * page)
+        if not self._prefix_backed(key):
+            self.stats["unbacked_prefix"] += 1
+            self._discard(fill)
+            return False
+        node_id = insert_host_path(
             self._cache,
-            prefix_radix_key(req=req, num_tokens=fill.plan.end_page * page),
+            key,
             torch.cat([fill.have_indices, fill.new_indices]),
             page,
             swa_indices=fill.swa_indices,
             reused_tokens=len(fill.have_indices),
-            stats=self.stats,
         )
-        unlock_host_path(self._cache, fill.locks)
+        unlock_path(self._cache, fill.locks)
         self._unpin_segments(fill)
         for segment in fill.plan.segments:
             segment.filled = True
-        if node is None:
+        if node_id is None:
             self.stats["failed"] += 1
             return False
         # The pages are local again: the tier is exclusive.
@@ -454,8 +480,8 @@ class PrefillFillPath:
         swa_tokens = len(fill.plan.swa_slots) * page
         self._pins[req.bootstrap_room] = _FilledPin(
             req=req,
-            node=node,
-            receipt=self._cache.inc_host_lock_ref(node).to_dec_params(),
+            node_id=node_id,
+            receipt=self._cache.inc_host_lock_ref(node_id).to_dec_params(),
             num_tokens=len(fill.new_indices),
             swa_tokens=swa_tokens,
         )
@@ -464,6 +490,19 @@ class PrefillFillPath:
         self.stats["filled_swa_tokens"] += swa_tokens
         self.stats[f"fill_{latency_bucket(time.monotonic() - fill.opened_at)}"] += 1
         return True
+
+    def _prefix_backed(self, key: Any) -> bool:
+        """Whether every node the tree already holds on ``key``'s path has a
+        completed host copy. A host-only path below a node on the device
+        without one would be orphaned when write-through eviction deletes
+        that node, so the fill is given up instead; the tree is the same on
+        every rank, and so is the outcome."""
+        match = self._cache.match_prefix(MatchPrefixParams(key=key))
+        if match.last_visited_node_id is None:
+            return True
+        return all(
+            node.host_backed for node in self._tier.path(match.last_visited_node_id)
+        )
 
     def drop_departed(self, queued_reqs: Sequence[Any]) -> None:
         """Drop the fills of requests that left the bootstrap queue without a
@@ -537,7 +576,7 @@ class PrefillFillPath:
         self._channel.resolve_fill(fill.room)
 
     def _discard(self, fill: _Fill) -> None:
-        unlock_host_path(self._cache, fill.locks)
+        unlock_path(self._cache, fill.locks)
         self._unpin_segments(fill)
         if fill.new_indices is not None:
             # Freed by free_settled_landings once every rank's read settled.
@@ -556,7 +595,7 @@ class PrefillFillPath:
     def _unpin(self, room: int) -> None:
         pin = self._pins.pop(room, None)
         if pin is not None:
-            self._cache.dec_host_lock_ref(pin.node, pin.receipt)
+            self._cache.dec_host_lock_ref(pin.node_id, pin.receipt)
 
     def _unpin_departed(self, *, queued_reqs: List[Any]) -> None:
         """Unlock the paths of requests no longer queued: admission locked the

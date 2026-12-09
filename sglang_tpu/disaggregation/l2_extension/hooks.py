@@ -5,7 +5,8 @@ patches.py).
 The prefill's HiCache controller holds the extension (``l2_extension``, set by
 ``attach_prefill_extension``), driven around each step of the bootstrap queue:
 the spill engine keeps the cold end of its host tier copied to the decodes
-(spill_engine.py), and the host-leaf eviction tells it what left; the fill
+(spill_engine.py), and the tree core logs the host leaves it evicts
+(host_tier.py; on the Python core, the hook below writes that log); the fill
 path reads a returning prompt's pages back before the request leaves
 bootstrap (fill_path.py). The decode
 builds its slab with its transfer manager and takes no further part: its agent
@@ -33,7 +34,6 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
     anchor_host_pool,
-    deletion_orphans_host_only_child,
     swa_host_pool,
     window_tokens,
 )
@@ -46,6 +46,10 @@ from sglang_tpu.disaggregation.l2_extension.context import (
 from sglang_tpu.disaggregation.l2_extension.decode_registry import DecodeRegistry
 from sglang_tpu.disaggregation.l2_extension.decode_slab import build_decode_slab
 from sglang_tpu.disaggregation.l2_extension.fill_path import PrefillFillPath
+from sglang_tpu.disaggregation.l2_extension.host_tier import (
+    host_tier_of,
+    record_python_eviction,
+)
 from sglang_tpu.disaggregation.l2_extension.page_format import format_tag
 from sglang_tpu.disaggregation.l2_extension.remote_index import RemoteIndex
 from sglang_tpu.disaggregation.l2_extension.spill_engine import PrefillSpillEngine
@@ -63,10 +67,6 @@ from sglang_tpu.tpu_dma_hybrid_cache_controller import TpuDMAHybridCacheControll
 logger = logging.getLogger(__name__)
 
 _is_installed = False
-# Tree core -> its engine's extension, for the host-leaf eviction hook.
-_by_core: weakref.WeakKeyDictionary[Any, PrefillL2Extension] = (
-    weakref.WeakKeyDictionary()
-)
 
 
 class _RequestNote(msgspec.Struct, frozen=True):
@@ -104,12 +104,8 @@ class PrefillL2Extension:
         note = self._notes.get(req)
         if note is None or req.last_node is None:
             return
-        try:
-            node = self.ctx.cache.tree_core.node_by_id(req.last_node)
-        except KeyError:
-            return
-        self.ctx.policy.tag(node, note.tag)
-        self.spill.note_served(node, note.decode)
+        self.ctx.policy.tag(req.last_node, note.tag)
+        self.spill.note_served(req.last_node, note.decode)
 
     def holds_work(self) -> bool:
         """Transfers in flight the engine must settle before it is idle."""
@@ -138,8 +134,10 @@ def attach_prefill_extension(
     epoch = lockstep.reduce([[secrets.randbits(62) | 1]], dist.ReduceOp.MIN)[0][0]
     server_args = scheduler.server_args
     window_pages = window_tokens(cache, page_size) // page_size
+    tier = host_tier_of(cache.tree_core)
     ctx = PrefillL2Context(
         cache=cache,
+        tier=tier,
         host_pool=host_pool,
         page_size=page_size,
         channel=channel,
@@ -162,7 +160,7 @@ def attach_prefill_extension(
             policy=SpillPolicy(tpu_envs.SGLANG_L2_EXT_SPILL_POLICY.get()),
             page_size=page_size,
         ),
-        hashes=NodeHashes(cache=cache, page_size=page_size),
+        hashes=NodeHashes(tier=tier, page_size=page_size),
         clock=AgreedClock(),
         prefill_epoch=epoch,
         swa_host_pool=swa_pool,
@@ -176,7 +174,6 @@ def attach_prefill_extension(
         fill_timeout_s=bootstrap_timeout / 2 if fill_timeout is None else fill_timeout,
     )
     cache.cache_controller.l2_extension = extension
-    _by_core[cache.tree_core] = extension
     logger.info("[l2-ext] prefill epoch %x, window %d pages", epoch, window_pages)
     return extension
 
@@ -239,24 +236,9 @@ def _checkpoint(upstream: Callable, cache: Any, req: Any, **kwargs) -> Any:
 
 def _evict_host_leaf(upstream: Callable, core: Any, node: Any, *args, **kwargs):
     """Wraps ``UnifiedTreeCore._evict_host_leaf``, the one place every host
-    leaf leaves the tree: count it spilled or lost before it goes."""
-    extension = _by_core.get(core)
-    if extension is not None:
-        try:
-            extension.spill.on_host_leaf_evicted(node)
-        except Exception:  # noqa: BLE001 - accounting must not break eviction
-            logger.exception("L2 extension eviction accounting failed")
+    leaf leaves the Python tree: log it for the spill engine before it goes."""
+    record_python_eviction(core, node)
     return upstream(core, node, *args, **kwargs)
-
-
-def _evict_device_leaf(upstream: Callable, cache: Any, node_id: Any, tracker: Any):
-    """Wraps ``UnifiedRadixCache._evict_device_leaf``: skip a node id the
-    walk deleted earlier in the same walk, and keep an unbacked leaf on the
-    device while its deletion would orphan a host-only child (a fill's
-    landing can leave one)."""
-    if deletion_orphans_host_only_child(cache, node_id) in (None, True):
-        return None
-    return upstream(cache, node_id, tracker)
 
 
 def _reset_cache(upstream: Callable, cache: Any) -> Any:
@@ -354,7 +336,6 @@ def _patch_targets() -> tuple[tuple[Any, str, Callable], ...]:
         (UnifiedRadixCache, "reset", _reset_cache),
         (UnifiedRadixCache, "checkpoint", _checkpoint),
         (UnifiedTreeCore, "_evict_host_leaf", _evict_host_leaf),
-        (UnifiedRadixCache, "_evict_device_leaf", _evict_device_leaf),
         (PrefillBootstrapQueue, "_init_kv_manager", _prefill_init_kv_manager),
         (PrefillBootstrapQueue, "move_bootstrapped", _move_bootstrapped),
         (
