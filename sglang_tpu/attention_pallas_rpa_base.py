@@ -1440,9 +1440,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             .reshape(bs * pages_per_seq)
             .contiguous()
         )
-        page_indices_dev = h2d_cache.get_by_value(
-            "page_indices", page_indices, device
-        )
+        page_indices_dev = h2d_cache.get_by_value("page_indices", page_indices, device)
         shared[pool_key] = (
             table_ver,
             req_pool_indices.clone(),
