@@ -175,6 +175,7 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
         return (
             self.full_attn_allocator.extend_indices_on_host
             and self.swa_attn_allocator.extend_indices_on_host
+            and self.full_to_swa_index_mapping.device.type == "cpu"
         )
 
     @property
