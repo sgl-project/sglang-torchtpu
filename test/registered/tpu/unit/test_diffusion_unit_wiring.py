@@ -43,6 +43,8 @@ _PARTLY_WIRED = {
     "test_minimax_h3_streamed_encode": "the rest decode or encode on CUDA",
     "test_wan_temb_table_slices": "the rest build Wan/LongLive2 DiTs under the unit "
     "package's conftest model-parallel fixture, which the TPU wrappers do not load",
+    "test_vae_loader": "the SANA DC-AE load; the rest are upstream loader cases "
+    "with no platform branch or for a mocked CUDA, XPU or MPS device",
 }
 
 # Core test files the TPU path filter matches that no TPU wrapper runs, with why.

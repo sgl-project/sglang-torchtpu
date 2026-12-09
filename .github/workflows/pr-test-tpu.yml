@@ -161,6 +161,10 @@ jobs:
               - 'python/sglang/multimodal_gen/runtime/pipelines_core/stages/image_encoding.py'
               - 'python/sglang/multimodal_gen/runtime/pipelines_core/stages/text_encoding.py'
               - 'python/sglang/multimodal_gen/test/unit/test_qwen_image_host_conditioning.py'
+              # The SANA VAE load path and the core test the TPU wrapper imports.
+              - 'python/sglang/multimodal_gen/runtime/models/vaes/autoencoder_dc.py'
+              - 'python/sglang/multimodal_gen/runtime/loader/component_loaders/vae_loader.py'
+              - 'python/sglang/multimodal_gen/test/unit/test_vae_loader.py'
               # The Wan-Animate-2 DiT, blocks and config that
               # sglang_tpu/multimodal_gen/wan_animate_2.py patches.
               - 'python/sglang/multimodal_gen/runtime/models/dits/wan_animate_2.py'
