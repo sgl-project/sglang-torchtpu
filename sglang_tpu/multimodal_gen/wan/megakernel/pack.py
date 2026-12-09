@@ -14,7 +14,7 @@ from __future__ import annotations
 import torch
 from torch import nn
 
-from sglang_tpu.multimodal_gen.wan_megakernel import reference as ref
+from sglang_tpu.multimodal_gen.wan.megakernel import reference as ref
 
 # Kernel operand order (kernel.KERNEL_WEIGHTS).
 WEIGHT_ORDER = ("wqkv", "wo", "wq2", "wo2", "w1", "w2", "vecs")

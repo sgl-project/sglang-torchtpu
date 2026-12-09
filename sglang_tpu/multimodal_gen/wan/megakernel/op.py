@@ -19,9 +19,9 @@ import functools
 import jax
 from jax.sharding import PartitionSpec as P
 
-from sglang_tpu.multimodal_gen.wan_megakernel import kernel
-from sglang_tpu.multimodal_gen.wan_megakernel import reference as ref
-from sglang_tpu.multimodal_gen.wan_megakernel.tiling import Tiling
+from sglang_tpu.multimodal_gen.wan.megakernel import kernel
+from sglang_tpu.multimodal_gen.wan.megakernel import reference as ref
+from sglang_tpu.multimodal_gen.wan.megakernel.tiling import Tiling
 
 AXES = ("cfg", "sp")
 # In the op's argument order: x, cos, sin; e; k2, v2, keys, key_weights;

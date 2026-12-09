@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU tests for the Wan2.2 megakernel (sglang_tpu.multimodal_gen.wan_megakernel).
+"""CPU tests for the Wan2.2 megakernel (sglang_tpu.multimodal_gen.wan.megakernel).
 
 The kernel runs in Pallas TPU interpret mode (DMAs, semaphores and remote copies
 simulated, races detected, a semaphore left non-zero at kernel exit fails) against
@@ -56,9 +56,9 @@ if _HAS_JAX:  # the package itself must import: an error here fails the file
     import jax.numpy as jnp
     from jax.experimental.pallas import tpu as pltpu
 
-    from sglang_tpu.multimodal_gen.wan_megakernel import kernel as mk
-    from sglang_tpu.multimodal_gen.wan_megakernel import reference as ref
-    from sglang_tpu.multimodal_gen.wan_megakernel.tiling import Tiling
+    from sglang_tpu.multimodal_gen.wan.megakernel import kernel as mk
+    from sglang_tpu.multimodal_gen.wan.megakernel import reference as ref
+    from sglang_tpu.multimodal_gen.wan.megakernel.tiling import Tiling
 
 _SKIP = "Requires JAX"
 _OPTIONS = {  # every layout option that changes the kernel's code
@@ -175,7 +175,7 @@ def _cross_keys(k2h, v2h, counts):
     """``pack.cross_keys`` (torch) on heads-major bf16 K/V, as JAX arrays."""
     import torch
 
-    from sglang_tpu.multimodal_gen.wan_megakernel import pack
+    from sglang_tpu.multimodal_gen.wan.megakernel import pack
 
     def bf16(a):
         return torch.from_numpy(np.array(a.astype(jnp.float32))).to(torch.bfloat16)
@@ -549,7 +549,7 @@ class TestRealBlocks(CustomTestCase):
     def setUpClass(cls):
         import torch
 
-        from sglang_tpu.multimodal_gen.wan_megakernel import pack
+        from sglang_tpu.multimodal_gen.wan.megakernel import pack
 
         stack = contextlib.ExitStack()
         cls.addClassCleanup(stack.close)
@@ -606,7 +606,7 @@ class TestRealBlocks(CustomTestCase):
         stacks the tables."""
         import torch
 
-        from sglang_tpu.multimodal_gen.wan_megakernel import pack
+        from sglang_tpu.multimodal_gen.wan.megakernel import pack
 
         cfg, tiling = self.cfg, _tiling()
         got = pack.pack_blocks(
@@ -641,7 +641,7 @@ class TestRealBlocks(CustomTestCase):
         block stack within the rounding floor."""
         import torch
 
-        from sglang_tpu.multimodal_gen.wan_megakernel import pack
+        from sglang_tpu.multimodal_gen.wan.megakernel import pack
 
         cfg, tiling, seen = self.cfg, _tiling(), self.seen
         weights = pack.pack_blocks(
@@ -1110,7 +1110,7 @@ def _child_run(mesh, out, case, tiling=None, keys=(64,), branch_text=None):
     from jax.sharding import Mesh
     from jax.sharding import PartitionSpec as P
 
-    from sglang_tpu.multimodal_gen.wan_megakernel import op
+    from sglang_tpu.multimodal_gen.wan.megakernel import op
 
     tiling = dataclasses.replace(_tiling(), cross_step=2, **(tiling or {}))
     interp = pltpu.InterpretParams(detect_races=True, dma_execution_mode="on_wait")
@@ -1382,7 +1382,7 @@ class TestPack(CustomTestCase):
         """pack.pack_blocks (torch, sglang module attributes) == reference + kernel layout."""
         import torch
 
-        from sglang_tpu.multimodal_gen.wan_megakernel import pack
+        from sglang_tpu.multimodal_gen.wan.megakernel import pack
 
         cfg, tiling = self.cfg, _tiling()
         model = self._model(cfg, self.raws)
@@ -1416,7 +1416,7 @@ class TestPack(CustomTestCase):
         reads them every request) stay."""
         import torch
 
-        from sglang_tpu.multimodal_gen.wan_megakernel import pack
+        from sglang_tpu.multimodal_gen.wan.megakernel import pack
 
         cfg, tiling = self.cfg, _tiling()
         kept = self._model(cfg, self.raws)
@@ -1466,7 +1466,7 @@ class TestCrossKeys(CustomTestCase):
     def test_counts_and_weights(self):
         import torch
 
-        from sglang_tpu.multimodal_gen.wan_megakernel import pack
+        from sglang_tpu.multimodal_gen.wan.megakernel import pack
 
         cases = {  # distinct rows -> keys, the copies' leading weights
             40: (64, [8, 16, 64, 128, 256, 0]),  # 472's binary digits, then 0
@@ -1507,7 +1507,7 @@ class TestCrossKeys(CustomTestCase):
 
     def test_only_equal_rows_collapse(self):
         """Rows are compared exactly: a differing padding row ends the repeated run."""
-        from sglang_tpu.multimodal_gen.wan_megakernel import pack
+        from sglang_tpu.multimodal_gen.wan.megakernel import pack
 
         k, v = self.kv(40)
         v[1, 2, 100, 5] += 1  # rows 101.. still repeat: 128 keys
@@ -1523,7 +1523,7 @@ class TestCrossKeys(CustomTestCase):
         import torch
 
         from sglang_tpu import host_upload
-        from sglang_tpu.multimodal_gen.wan_megakernel import pack
+        from sglang_tpu.multimodal_gen.wan.megakernel import pack
 
         uploads = []
 
@@ -1562,7 +1562,7 @@ class TestTiling(CustomTestCase):
 
     def test_for_tokens(self):
         """Rows a device and attention tiles a token count runs with."""
-        from sglang_tpu.multimodal_gen.wan_megakernel.tiling import for_tokens
+        from sglang_tpu.multimodal_gen.wan.megakernel.tiling import for_tokens
 
         cases = {  # (tokens, devices) -> rows a device, block_q, block_kv, sub_kv
             (21 * 30 * 52, 4): (8192, 8192, 1024, 512),  # 832x480x81
@@ -1647,7 +1647,7 @@ class TestOp(CustomTestCase):
         from jax.sharding import PartitionSpec as P
 
         from sglang_tpu import pallas_jax_op
-        from sglang_tpu.multimodal_gen.wan_megakernel import op
+        from sglang_tpu.multimodal_gen.wan.megakernel import op
 
         meshes, exported = [], {}
 

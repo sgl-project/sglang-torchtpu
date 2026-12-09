@@ -46,8 +46,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from sglang_tpu.multimodal_gen.wan_megakernel import reference as ref
-from sglang_tpu.multimodal_gen.wan_megakernel.tiling import (
+from sglang_tpu.multimodal_gen.wan.megakernel import reference as ref
+from sglang_tpu.multimodal_gen.wan.megakernel.tiling import (
     CHUNK_ROWS,
     VMEM_LIMIT_BYTES,
     Tiling,
