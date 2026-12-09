@@ -294,6 +294,8 @@ class TestWorkerRuntimePatches(CustomTestCase):
         # torch_tpu has no kernel for (test_aten_fallbacks_tpu checks the kernel).
         from sglang_tpu import patches
         from sglang_tpu.multimodal_gen import (
+            glm_image_ar,
+            glm_image_dit,
             lingbot_video_moe,
             noise,
             qwen_image,
@@ -313,6 +315,8 @@ class TestWorkerRuntimePatches(CustomTestCase):
             patch.object(wan_animate_2, "install") as wan_animate_2_install,
             patch.object(qwen_image, "install") as qwen_image_install,
             patch.object(lingbot_video_moe, "install") as lingbot_install,
+            patch.object(glm_image_ar, "install") as glm_image_ar_install,
+            patch.object(glm_image_dit, "install") as glm_image_dit_install,
         ):
             worker.install_runtime_patches()
         aten_fallbacks.assert_called_once_with()
@@ -323,6 +327,8 @@ class TestWorkerRuntimePatches(CustomTestCase):
         wan_animate_2_install.assert_called_once_with()
         qwen_image_install.assert_called_once_with()
         lingbot_install.assert_called_once_with()
+        glm_image_ar_install.assert_called_once_with()
+        glm_image_dit_install.assert_called_once_with()
 
 
 if __name__ == "__main__":

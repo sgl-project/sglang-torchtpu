@@ -11,6 +11,8 @@ def install_runtime_patches() -> None:
     import torch
 
     from sglang_tpu.multimodal_gen import (
+        glm_image_ar,
+        glm_image_dit,
         hunyuan_image3,
         lingbot_video_moe,
         noise,
@@ -60,6 +62,8 @@ def install_runtime_patches() -> None:
         from sglang_tpu.multimodal_gen import hooks
 
         hooks.require_h3_megakernel_hooks()
+    glm_image_ar.install()
+    glm_image_dit.install()
 
 
 def _wants_ulysses_overlap_flags() -> bool:
