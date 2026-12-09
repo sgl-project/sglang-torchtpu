@@ -201,6 +201,184 @@ class TestMuseA1AgUnderD(CustomTestCase):
             _assert_bits_equal(self, u, r)
             _assert_bits_equal(self, a, r)
 
+    def test_d_4slab_step0_gather_first_zs_parity_and_aot(self):
+        import gc
+        import os
+
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental import pallas as pl
+        from jax.experimental import topologies
+        from jax.experimental.pallas import tpu as pltpu
+
+        from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import kernel_d
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        env_on = {
+            "SGLANG_TPU_MUSE_KERNEL_D_T64_C16": "1",
+            "SGLANG_TPU_MUSE_KERNEL_D_T128_FAST": "1",
+            "SGLANG_TPU_MUSE_KERNEL_D_OPT": "3",
+            "SGLANG_TPU_MUSE_KERNEL_D_TOK_TILE": "128",
+            "SGLANG_TPU_MUSE_KERNEL_D_FP8_UNPOOL": "4096",
+            "SGLANG_TPU_MUSE_KERNEL_D_SALU_OVERLAP": "1",
+            "SGLANG_TPU_MUSE_KERNEL_D_MXU_COMBINE": "1",
+            "SGLANG_TPU_MUSE_KERNEL_D_PREPACK_VECS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS": "6.0",
+        }
+        env_off = dict(env_on, SGLANG_TPU_MUSE_KERNEL_D_SALU_OVERLAP="0")
+        rng = np.random.default_rng(20261209)
+        t_tok, topk, n2, lanes, h_dim, he_dim = 256, 8, 32, 128, 8192, 4096
+        out_fp8 = jnp.asarray(
+            (rng.standard_normal((t_tok * topk, n2, lanes)) * 0.2).astype(np.float32),
+            jnp.float8_e4m3fn,
+        )
+        out_bf16 = jnp.asarray(
+            (rng.standard_normal((t_tok * topk, n2, lanes)) * 0.2).astype(np.float32),
+            jnp.bfloat16,
+        )
+        inv_p = jnp.asarray(
+            np.broadcast_to(
+                np.arange(topk, dtype=np.int32)[None, :], (t_tok, topk)
+            )
+            + np.arange(t_tok, dtype=np.int32)[:, None] * topk
+        )
+        tw = jnp.asarray(
+            rng.uniform(0.05, 0.2, (t_tok, topk)).astype(np.float32), jnp.bfloat16
+        )
+        smid = jnp.asarray(rng.standard_normal((t_tok, h_dim)).astype(np.float32))
+        wu = jnp.asarray(
+            (rng.standard_normal((he_dim, h_dim)) * 0.15).astype(np.float32),
+            jnp.float8_e4m3fn,
+        )
+        wusc = jnp.asarray(rng.uniform(0.5, 1.5, (h_dim,)), jnp.float32)
+        pf = jnp.asarray(rng.uniform(0.5, 1.5, (h_dim,)), jnp.float32)
+        af = jnp.asarray(rng.uniform(0.5, 1.5, (h_dim,)), jnp.float32)
+        bf = jnp.asarray(rng.uniform(0.5, 1.5, (h_dim,)), jnp.float32)
+        ni = jnp.asarray(rng.uniform(0.5, 1.5, (h_dim,)), jnp.float32)
+
+        real_pc = pl.pallas_call
+
+        def _nan_interp(*args, **kwargs):
+            kwargs["interpret"] = pltpu.InterpretParams(
+                detect_races=True, uninitialized_memory="nan"
+            )
+            return real_pc(*args, **kwargs)
+
+        try:
+            with (
+                mock.patch(
+                    "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                    return_value="TPU v7",
+                ),
+                tpu_info_for_cpu_export(),
+                jax.default_device(jax.devices("cpu")[0]),
+                mock.patch.object(pl, "pallas_call", _nan_interp),
+            ):
+                for out_t, dt_sfp8 in ((out_fp8, True), (out_bf16, False)):
+                    with mock.patch.dict(os.environ, env_off):
+                        ref_o = kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                            out_t,
+                            inv_p,
+                            tw,
+                            smid,
+                            wu,
+                            wusc,
+                            pf,
+                            af,
+                            bf,
+                            ni,
+                            tok_tile=128,
+                            fp8_unpool=True,
+                            emit_static_fp8_attn_in=dt_sfp8,
+                            scrub_mxu_nan=False,
+                        )
+                    with mock.patch.dict(os.environ, env_on):
+                        got_o = kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                            out_t,
+                            inv_p,
+                            tw,
+                            smid,
+                            wu,
+                            wusc,
+                            pf,
+                            af,
+                            bf,
+                            ni,
+                            tok_tile=128,
+                            fp8_unpool=True,
+                            emit_static_fp8_attn_in=dt_sfp8,
+                            scrub_mxu_nan=False,
+                        )
+                    for ref_x, got_x in zip(ref_o, got_o):
+                        _assert_bits_equal(self, got_x, ref_x)
+
+            sd = jax.ShapeDtypeStruct
+            with (
+                mock.patch(
+                    "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                    return_value="TPU v7",
+                ),
+                tpu_info_for_cpu_export(),
+                jax.default_device(jax.devices("cpu")[0]),
+                mock.patch.dict(os.environ, env_on),
+            ):
+                topo = topologies.get_topology_desc(
+                    platform="tpu", topology_name="tpu7x=2x2x2"
+                )
+                sh0 = jax.sharding.SingleDeviceSharding(topo.devices[0])
+                for dt_in, sfp8, nr, imem_cap in (
+                    (jnp.float8_e4m3fn, True, 2048, 1_900_000),
+                    (jnp.bfloat16, False, 256, 1_900_000),
+                ):
+                    low = (
+                        jax.jit(
+                            lambda ob, ip, w, sm, wu_, ws_, pf_, af_, bf_, ni_: (
+                                kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                                    ob,
+                                    ip,
+                                    w,
+                                    sm,
+                                    wu_,
+                                    ws_,
+                                    pf_,
+                                    af_,
+                                    bf_,
+                                    ni_,
+                                    tok_tile=128,
+                                    fp8_unpool=True,
+                                    emit_static_fp8_attn_in=sfp8,
+                                    scrub_mxu_nan=False,
+                                )
+                            )
+                        )
+                        .trace(
+                            sd((nr * 8, 32, 128), dt_in, sharding=sh0),
+                            sd((nr, 8), jnp.int32, sharding=sh0),
+                            sd((nr, 8), jnp.bfloat16, sharding=sh0),
+                            sd((nr, 8192), jnp.float32, sharding=sh0),
+                            sd((4096, 8192), jnp.float8_e4m3fn, sharding=sh0),
+                            sd((8192,), jnp.float32, sharding=sh0),
+                            sd((8192,), jnp.float32, sharding=sh0),
+                            sd((8192,), jnp.float32, sharding=sh0),
+                            sd((8192,), jnp.float32, sharding=sh0),
+                            sd((8192,), jnp.float32, sharding=sh0),
+                        )
+                        .lower(lowering_platforms=("tpu",))
+                    )
+                    imem = int(
+                        getattr(
+                            low.compile().memory_analysis(),
+                            "generated_code_size_in_bytes",
+                            -1,
+                        )
+                    )
+                    self.assertGreater(imem, 0)
+                    self.assertLessEqual(imem, imem_cap)
+                    del low
+        finally:
+            jax.clear_caches()
+            gc.collect()
+
 
 if __name__ == "__main__":
     unittest.main()
