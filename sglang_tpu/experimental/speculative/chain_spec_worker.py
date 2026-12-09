@@ -48,7 +48,6 @@ from sglang.srt.speculative.ragged_verify import (
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
-from sglang_tpu.compilation.tensor_rebind import rebind_tensor
 from sglang_tpu.experimental import register_pd_carry_seeder, runs_draft_prompt_pass
 from sglang_tpu.experimental.speculative.base_spec_worker import TpuSpecWorker
 from sglang_tpu.experimental.speculative.chain_draft_input import (
@@ -88,6 +87,19 @@ _DRAFT_WORKER_CLS: dict[SpeculativeAlgorithm, type[TpuChainDraftWorker]] = {
     SpeculativeAlgorithm.EAGLE: TpuMtpDraftWorker,
     SpeculativeAlgorithm.EAGLE3: TpuEagle3DraftWorker,
 }
+
+
+def _rebind_tensor(tensor: torch.Tensor, update: torch.Tensor) -> None:
+    """Make ``tensor`` hold ``update``, a same-shape result computed from it.
+
+    A base tensor swaps in the new storage through ``.data``: TensorImpl
+    metadata only, so no TPU op runs and every holder of ``tensor`` sees the
+    update. A view, or a swap that would flip the inference flag, copies.
+    """
+    if tensor._base is None and tensor.is_inference() == update.is_inference():
+        tensor.data = update
+    else:
+        tensor.copy_(update)
 
 
 class TpuChainSpecWorker(TpuSpecWorker):
@@ -535,8 +547,8 @@ class TpuChainSpecWorker(TpuSpecWorker):
                 mamba_slots_dev,
                 AT_SLOT,
             )
-            rebind_tensor(self._chain_draft_worker.carry, new_carry)
-            rebind_tensor(offsets, new_offsets)
+            _rebind_tensor(self._chain_draft_worker.carry, new_carry)
+            _rebind_tensor(offsets, new_offsets)
         else:
             self._chain_draft_worker.carry.index_copy_(0, rows, hidden_dev)
         seed_table = self._chain_draft_worker.dsa_seed_topk_table

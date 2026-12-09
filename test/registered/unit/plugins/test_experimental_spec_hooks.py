@@ -1046,8 +1046,10 @@ class TestExperimentalSpecHooks(CustomTestCase):
             DraftResult,
             SpecState,
         )
+        from sglang_tpu.host_metadata_cache import HostMetadataCache
 
         worker = object.__new__(TpuBlockSpecWorker)
+        worker._host_metadata_cache = HostMetadataCache()
         calls = []
         drafts = torch.zeros((4, 2), dtype=torch.int64)
 
