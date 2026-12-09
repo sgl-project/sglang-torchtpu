@@ -117,6 +117,9 @@ class CustomSpecAlgo:
     def supports_pd_decode_swa_hicache(self) -> bool:
         return False
 
+    def supports_tpu_unified_kv_pool(self) -> bool:
+        return False
+
     def supports_kv_free_fence(self, *, copies_draft_tail: bool) -> bool:
         # Whether some tensor a forward's result copies to host is computed
         # after the forward's last KV write.

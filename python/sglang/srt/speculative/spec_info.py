@@ -179,6 +179,11 @@ class SpeculativeAlgorithm(Enum):
         this algorithm. Plugin algorithms opt in by overriding this."""
         return self.is_none() or self.is_eagle3() or self.is_dflash()
 
+    def supports_tpu_unified_kv_pool(self) -> bool:
+        """Whether the TPU unified KV pool accepts this plugin algorithm.
+        Plugin algorithms opt in by overriding this."""
+        return False
+
     def supports_kv_free_fence(self, *, copies_draft_tail: bool) -> bool:
         """Whether some tensor a forward's result copies to host is computed
         after the forward's last KV write, as the TPU KV free fence requires.
