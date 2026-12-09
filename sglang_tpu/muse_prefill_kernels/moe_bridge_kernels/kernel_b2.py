@@ -1878,8 +1878,24 @@ def pallas_fused_b1_b2_wpool_quant(
 
     b2_dbl_env = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM", None)
     b2_dbl_enabled = bool(b2_dbl_env is not None and b2_dbl_env.get())
-    # Double-buffered bm=128 (~54 MiB VMEM) hides stream DMAs and beats bm=256 (OOMs VMEM if dbl).
-    prefer_bm128_dbl = bool(use_in_kernel_ag or (b2_dbl_enabled and (out_rows // LANE) >= 2))
+    # Double-buffered bm=128 (~54 MiB VMEM) hides stream DMAs on small chunks (<=1024 rows),
+    # while direct 3D bm=256 (single-buffered stream + direct 3D out_specs) wins on >=1536-row chunks.
+    prefer_bm128_dbl = bool(
+        use_in_kernel_ag
+        or (
+            b2_dbl_enabled
+            and (out_rows // LANE) >= 2
+            and not (
+                out_rows >= 1536
+                and out_rows % 256 == 0
+                and row_start_eff % 256 == 0
+                and not use_nvfp4_e2m1
+                and use_b12_fast
+                and use_static_fp8
+                and fp8_wpool
+            )
+        )
+    )
     use_bm256 = bool(
         not prefer_bm128_dbl
         and not use_nvfp4_e2m1
@@ -1891,8 +1907,8 @@ def pallas_fused_b1_b2_wpool_quant(
     )
     bm = 256 if use_bm256 else LANE
     m_offset = row_start_eff // bm
-    use_hbm_out = use_bm256
-    use_2d_out = use_hbm_out
+    use_hbm_out = False
+    use_2d_out = False
 
     b2_vecs = (
         wpool_scale.swapaxes(0, 1).reshape(8, he_dim)
@@ -2113,6 +2129,13 @@ def pallas_fused_b1_b2_wpool_quant(
             if use_dyn_wpool_fp8:
                 g_amax_parts.append(jnp.max(_g_am, axis=1, keepdims=True))
 
+        # Async write stream_mid [bm, 8192] to HBM right after Pass 2 so it overlaps Pass 3 + Pass 4.
+        pltpu.make_async_copy(
+            src_ref=s_ref,
+            dst_ref=stream_mid_hbm_ref.at[pl.ds(smid_out_row0, bm), :],
+            sem=dma_sems.at[(2 + slot) if use_dbl_stream else 1],
+        ).start()
+
         inv_rms_m = jnp.concatenate(inv_rms_m_parts, axis=0)
         if use_dyn_wpool_fp8:
             r_amax = jnp.concatenate(g_amax_parts, axis=0) * inv_rms_m
@@ -2222,13 +2245,6 @@ def pallas_fused_b1_b2_wpool_quant(
             if len(logits_parts) == 1
             else jnp.concatenate(logits_parts, axis=0)
         )
-
-        # Async write stream_mid [128, 8192] to HBM overlapped under router top-8 + wpool MXU!
-        pltpu.make_async_copy(
-            src_ref=s_ref,
-            dst_ref=stream_mid_hbm_ref.at[pl.ds(smid_out_row0, bm), :],
-            sem=dma_sems.at[(2 + slot) if use_dbl_stream else 1],
-        ).start()
 
         # In-VMEM router sigmoid + top-8
         sc = jax.nn.sigmoid(logits * jnp.float32(eff_router_mult))
@@ -2549,11 +2565,10 @@ def pallas_fused_b1_b2_wpool_quant(
                 ).astype(jnp.float8_e4m3fn)
         elif use_static_fp8:
             # Direct 3D [bm, 32, 128] FP8 (or [bm, 16, 128] int8-packed e2m1) output:
-            # eliminates 4/L physical reshapes on chunked B2 while preserving async SC_AG.
-            for m0 in range(0, bm, 32):
-                inv_m = inv_rms_pe[m0 : m0 + 32, :]
-                if use_nvfp4_e2m1:
-                    inv_m_s = inv_m * jnp.float32(emit_nvfp4_s)
+            # writes 16x1024 (8-group) FP8 slices directly without jnp.concatenate.
+            if use_nvfp4_e2m1:
+                for m0 in range(0, bm, 32):
+                    inv_m_s = inv_rms_pe[m0 : m0 + 32, :] * jnp.float32(emit_nvfp4_s)
                     q_parts = [
                         jnp.clip(
                             u_scratch_ref[
@@ -2574,26 +2589,27 @@ def pallas_fused_b1_b2_wpool_quant(
                         if len(q_parts) == 1
                         else jnp.concatenate(q_parts, axis=1)
                     )
-                else:
-                    q_parts = [
-                        jnp.clip(
-                            u_scratch_ref[
-                                m0 : m0 + 32, kh * 2048 : (kh + 1) * 2048
-                            ].astype(jnp.float32)
-                            * inv_m
-                            * b2_vecs_ref[1:2, kh * 2048 : (kh + 1) * 2048],
-                            -448.0,
-                            448.0,
+            else:
+                ep_m0, ep_kh = (8, 1024) if use_bm256 else (16, 2048)
+                n_g = ep_kh // LANE
+                for m0 in range(0, bm, ep_m0):
+                    inv_m = inv_rms_pe[m0 : m0 + ep_m0, :]
+                    for kh in range(he_dim // ep_kh):
+                        x_moe_fp8_out_ref[
+                            pl.ds(m0, ep_m0), kh * n_g : (kh + 1) * n_g, :
+                        ] = (
+                            jnp.clip(
+                                u_scratch_ref[
+                                    m0 : m0 + ep_m0, kh * ep_kh : (kh + 1) * ep_kh
+                                ].astype(jnp.float32)
+                                * inv_m
+                                * b2_vecs_ref[1:2, kh * ep_kh : (kh + 1) * ep_kh],
+                                -448.0,
+                                448.0,
+                            )
+                            .astype(jnp.float8_e4m3fn)
+                            .reshape(ep_m0, n_g, LANE)
                         )
-                        .astype(jnp.float8_e4m3fn)
-                        .reshape(32, 16, LANE)
-                        for kh in range(he_dim // 2048)
-                    ]
-                    x_moe_fp8_out_ref[pl.ds(m0, 32), :, :] = (
-                        q_parts[0]
-                        if len(q_parts) == 1
-                        else jnp.concatenate(q_parts, axis=1)
-                    )
         else:
             if emit_fp8_gmm:
                 if use_dbl_stream:

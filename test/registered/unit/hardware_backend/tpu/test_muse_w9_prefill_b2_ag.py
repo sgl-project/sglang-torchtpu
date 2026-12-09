@@ -495,3 +495,134 @@ def test_w51_pipe4_3d_dus_tpu7x_aot_zero_pre_ag_reshape() -> None:
         finally:
             jax.clear_caches()
             gc.collect()
+
+
+def test_w9_b2_bm256_3d_ep8_1024_early_smid_parity_and_aot() -> None:
+    """Verify 0-ULP Interpret parity (detect_races+NaN) and TPU7x AOT for kernel_b2 prefill opts."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+
+    real_pc = pl.pallas_call
+
+    def _nan_interp(*args, **kwargs):
+        kwargs["interpret"] = pltpu.InterpretParams(
+            detect_races=True, uninitialized_memory="nan"
+        )
+        return real_pc(*args, **kwargs)
+
+    rng = np.random.default_rng(20261299)
+    with (
+        patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+        tpu_info_for_cpu_export(),
+        patch.object(pl, "pallas_call", _nan_interp),
+    ):
+        # 1. pallas_fused_b1_b2_wpool_quant: bm=256 3D (out_rows=1536) vs bm=128 chunks (SWP0 & SWP4) + 1K int8
+        t_tot, h_dim, he_dim, n_exp = 2048, 8192, 4096, 256
+        attn = jnp.array((rng.standard_normal((t_tot, h_dim)) * 0.2).astype(np.float32)).astype(jnp.bfloat16)
+        stream = jnp.array((rng.standard_normal((t_tot, h_dim)) * 0.25).astype(np.float32))
+        a_attn = jnp.array(rng.uniform(0.5, 1.5, (h_dim,)).astype(np.float32))
+        b_attn = jnp.array(rng.uniform(0.5, 1.5, (h_dim,)).astype(np.float32))
+        pffn_w = jnp.array(rng.uniform(0.5, 1.5, (h_dim,)).astype(np.float32))
+        w_r = jnp.array((rng.standard_normal((h_dim, n_exp)) * 0.05).astype(np.float32)).astype(jnp.bfloat16)
+        bias = jnp.array((rng.standard_normal((n_exp,)) * 0.1).astype(np.float32))
+        wp_fp8 = jnp.array((rng.standard_normal((h_dim, he_dim)) * 0.15).astype(np.float32)).astype(jnp.float8_e4m3fn)
+        wp_sc = jnp.array(rng.uniform(0.5, 1.5, (he_dim,)).astype(np.float32))
+        pe_w = jnp.array(rng.uniform(0.5, 1.5, (he_dim,)).astype(np.float32)).astype(jnp.bfloat16)
+
+        with patch.dict(os.environ, _B2_AG_ENV):
+            for swp in (0.0, 4.0):
+                c_bm256 = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                    attn, stream, a_attn, b_attn, pffn_w, w_r, bias, wp_fp8, wp_sc, pe_w,
+                    router_mode="bf16_pre", fp8_wpool=True, row_range=(512, 2048),
+                    full_stream_mid=False, topk=8, emit_fp8_gmm=True,
+                    static_fp8_scale=8.0, static_wpool_fp8_scale=swp,
+                )
+                assert c_bm256[0].shape == (1536, 32, 128) and c_bm256[1] is None
+                ref_parts = [
+                    kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                        attn, stream, a_attn, b_attn, pffn_w, w_r, bias, wp_fp8, wp_sc, pe_w,
+                        router_mode="bf16_pre", fp8_wpool=True, row_range=(r0, r0 + 512),
+                        full_stream_mid=False, topk=8, emit_fp8_gmm=True,
+                        static_fp8_scale=8.0, static_wpool_fp8_scale=swp,
+                    )
+                    for r0 in (512, 1024, 1536)
+                ]
+                ref_fp8 = np.asarray(jax.lax.bitcast_convert_type(
+                    jnp.concatenate([p[0] for p in ref_parts], axis=0), jnp.uint8
+                ))
+                got_fp8 = np.asarray(jax.lax.bitcast_convert_type(c_bm256[0], jnp.uint8))
+                assert int(np.sum(ref_fp8 != got_fp8)) == 0
+                assert float(np.max(np.abs(
+                    np.asarray(c_bm256[2])
+                    - np.asarray(jnp.concatenate([p[2] for p in ref_parts], axis=0))
+                ))) == 0.0
+                assert int(np.sum(np.asarray(c_bm256[3]) != np.asarray(jnp.concatenate([p[3] for p in ref_parts], axis=0)))) == 0
+                assert float(np.max(np.abs(
+                    np.asarray(c_bm256[4], np.float32)
+                    - np.asarray(jnp.concatenate([p[4] for p in ref_parts], axis=0), np.float32)
+                ))) == 0.0
+
+            # 1K int8 (emit_fp8_gmm=False, t_local=128) parity
+            i8_full = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                attn[:128], stream[:128], a_attn, b_attn, pffn_w, w_r, bias, wp_fp8, wp_sc, pe_w,
+                router_mode="bf16_pre", fp8_wpool=True, topk=8, emit_fp8_gmm=False,
+            )
+            assert i8_full[0].shape == (128, 4224) and i8_full[0].dtype == jnp.int8
+            assert np.all(np.isfinite(np.asarray(i8_full[1])))
+        jax.clear_caches()
+        gc.collect()
+
+    # 2. TPU7x AOT checks: bm128 (<=1024) vs bm256_3d (>=1536) names & IMEM
+    sd = jax.ShapeDtypeStruct
+    with (
+        patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+        tpu_info_for_cpu_export(),
+        jax.default_device(jax.devices("cpu")[0]),
+        patch.dict(os.environ, _B2_AG_ENV),
+    ):
+        topo = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+        sh0 = jax.sharding.SingleDeviceSharding(topo.devices[0])
+        for out_r, want_frag, imem_cap in (
+            (512, "_bm128_f256_dbl_outfp8_s8", 1_500_000),
+            (1536, "_bm256_f256_outfp8_s8", 2_200_000),
+            (2048, "_bm256_f256_outfp8_s8", 2_200_000),
+            (3072, "_bm256_f256_outfp8_s8", 2_200_000),
+            (4096, "_bm256_f256_outfp8_s8", 2_200_000),
+        ):
+            low = (
+                jax.jit(
+                    lambda a, s, al, be, nw_v, wr, eb, wp, ws_v, pe_v, _r=out_r: (
+                        kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                            a, s, al, be, nw_v, wr, eb, wp, ws_v, pe_v,
+                            router_mode="bf16_pre", fp8_wpool=True, row_range=(0, _r),
+                            full_stream_mid=False, topk=8, emit_fp8_gmm=True,
+                            static_fp8_scale=8.0,
+                        )[0]
+                    )
+                )
+                .trace(
+                    sd((out_r, 8192), jnp.bfloat16, sharding=sh0),
+                    sd((out_r, 8192), jnp.float32, sharding=sh0),
+                    sd((8192,), jnp.float32, sharding=sh0),
+                    sd((8192,), jnp.float32, sharding=sh0),
+                    sd((8192,), jnp.float32, sharding=sh0),
+                    sd((8192, 256), jnp.bfloat16, sharding=sh0),
+                    sd((256,), jnp.float32, sharding=sh0),
+                    sd((8192, 4096), jnp.float8_e4m3fn, sharding=sh0),
+                    sd((4096,), jnp.float32, sharding=sh0),
+                    sd((4096,), jnp.bfloat16, sharding=sh0),
+                )
+                .lower(lowering_platforms=("tpu",))
+            )
+            hlo_txt = low.as_text()
+            assert want_frag in hlo_txt, f"out_r={out_r} missing {want_frag}"
+            if out_r >= 1536:
+                assert "_bm256_f256_dbl" not in hlo_txt
+            imem = int(getattr(low.compile().memory_analysis(), "generated_code_size_in_bytes", -1))
+            assert 0 < imem <= imem_cap, f"out_r={out_r} imem={imem} > {imem_cap}"
+            del low
+            jax.clear_caches()
+            gc.collect()
