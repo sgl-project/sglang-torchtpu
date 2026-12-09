@@ -1177,11 +1177,13 @@ def _fp4_gmm_chunked(
         b_off_s = k_offset // _KC
         if (
             hoist_x_m16
-            and (n_sub == 2 or (n_sub == 4 and m_rows == 8))
+            and (
+                (n_sub == 2 and m_rows in (8, 16, 64))
+                or (n_sub == 4 and m_rows == 8)
+            )
             and sub_nc == 512
-            and m_rows in (8, 16)
         ):
-            # Share each [8/16, 256] x (and W4A8 scale) load across 512-col sub-tiles (n_sub=4 only at m_rows=8).
+            # Share each [8/16/64, 256] x (and W4A8 scale) load across 512-col sub-tiles (n_sub=4 only at m_rows=8).
             s_halves = [
                 (
                     (
