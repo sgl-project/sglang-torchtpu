@@ -390,8 +390,13 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
                 "PREFILL is ignored"
             )
             self._prefill_op = None
+        share = -(-self._topk // self._dcp)
+        owned_width = -(-2 * share // 128) * 128
         self._dcp_op = build_sparse_mla_dcp_op(
-            dcp_size=self._dcp, zero_rope=self._zero_rope
+            dcp_size=self._dcp,
+            zero_rope=self._zero_rope,
+            kpool=self._kpool,
+            owned_width=owned_width,
         )
 
     def _init_attention_token_split(self) -> None:
