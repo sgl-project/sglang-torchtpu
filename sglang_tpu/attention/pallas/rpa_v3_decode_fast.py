@@ -6078,7 +6078,10 @@ def _run_rpad_vmem_core(
         _is_lc_32k = (num_page_indices * page_size) >= (max_num_seqs * 32768)
         short_pg = (
             0
-            if (init_from_hoist and _is_lc_32k and blk_pg >= 16)
+            if (
+                (init_from_hoist and _is_lc_32k and (blk_pg >= 16 or (kv_pack_dense2 and blk_pg >= 8)))
+                or (not init_from_hoist and blk_pg >= 8)
+            )
             else (2 if (blk_pg > 2 and page_size == 512) else 0)
         )
         mid_pg = (

@@ -15067,6 +15067,102 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
         self.assertGreater(float(np.dot(rr_np, nr_np) / (np.linalg.norm(rr_np) * np.linalg.norm(nr_np) + 1e-12)), 0.99999)
         self.assertTrue(np.array_equal(np.asarray(ref_rk).view(np.uint8), np.asarray(new_rk).view(np.uint8)))
 
+    def test_w87_d2_ring4k_and_sh64_short0(self):
+        """Verify dec-rpa-w87 short_pg=0 on D2 ring4k LC (blk_pg>=8) and shared64 pb=2x8 (blk_pg>=8)."""
+        import jax
+        import jax.numpy as jnp
+        import numpy as np
+        from jax.experimental.pallas import tpu as pltpu
+        from sglang_tpu.attention.pallas import rpa_v3_decode_fast as rpa_mod
+
+        ip_race = pltpu.InterpretParams(dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan")
+        rng = np.random.default_rng(20268701)
+
+        def _mk_poison_d2(kvc_u8, pg_mat, kvl_np, start_pg, n_act):
+            pps_p = pg_mat.shape[1]
+            for s_i in range(pg_mat.shape[0]):
+                end_t = max(int(kvl_np[s_i]) - 1, 0) if s_i < n_act else 0
+                hi_p = end_t // 512
+                for p_i in range(start_pg, pps_p):
+                    if s_i >= n_act or p_i > hi_p:
+                        kvc_u8[pg_mat[s_i, p_i]] = 0x7F
+                    elif p_i == hi_p:
+                        for t in range((end_t % 512) + 1, 512):
+                            r, pair = t // 2, t % 2
+                            kvc_u8[pg_mat[s_i, p_i], r, 0, pair * 2 : pair * 2 + 2, :] = 0x7F
+
+        # 1. D2 ring4k c=4096 blk_pg=8 _is_lc_32k=True short_pg=0 parity across short/mid/multi-blk & 0-kv tails.
+        B_r, pps_r, n_act_r = 8, 68, 7
+        kvl_r_np = np.array([512, 1024, 2049, 4608, 8704, 16385, 4096, 0], dtype=np.int32)
+        pg_r_mat = rng.permutation(B_r * pps_r).astype(np.int32).reshape(B_r, pps_r)
+        kvc_r_u8 = rng.integers(0x30, 0x3D, size=(B_r * pps_r + 8, 256, 1, 4, 128), dtype=np.uint8)
+        _mk_poison_d2(kvc_r_u8, pg_r_mat, kvl_r_np, 0, n_act_r)
+        kvc_r = jax.lax.bitcast_convert_type(jnp.asarray(kvc_r_u8, jnp.uint8), jnp.float8_e4m3fn)
+        q_r = jnp.asarray(rng.standard_normal((1, B_r, 8, 2, 128)) * 0.1, jnp.bfloat16)
+        km_r = jax.lax.bitcast_convert_type(jnp.asarray(rng.integers(0x30, 0x3D, size=(B_r, 1, 4, 128), dtype=np.uint8)), jnp.float8_e4m3fn)
+        gt_r = jnp.asarray(rng.standard_normal((B_r, 1024)) * 0.1, jnp.bfloat16)
+        cq_r = jnp.asarray(np.concatenate([np.arange(n_act_r + 1), np.full((B_r - n_act_r,), n_act_r)], dtype=np.int32))
+        ckv_r = jnp.arange(B_r + 1, dtype=jnp.int32) * (pps_r * 512)
+        dt_r = jnp.asarray([n_act_r, n_act_r, n_act_r], jnp.int32)
+        rm_r = "w8,noadapt,hoistkv,g4k,foldcol,pbf16,batch2,batch4,noquest"
+        ref_ro, ref_rk = rpa_mod.run_decode_fast_rpa(
+            q_r, km_r, None, kvc_r, jnp.asarray(kvl_r_np), jnp.asarray(pg_r_mat.reshape(-1)), cq_r, ckv_r, dt_r,
+            sm_scale=64.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+            mode_str=f"{rm_r},b1", decode_query_size=1, fused_out_pack=2,
+            prepared_inputs=True, gate=gt_r, out_norm_eps=1e-5, kv_pack_dense2=True, interpret=ip_race,
+        )
+        new_ro, new_rk = rpa_mod.run_decode_fast_rpa(
+            q_r, km_r, None, kvc_r, jnp.asarray(kvl_r_np), jnp.asarray(pg_r_mat.reshape(-1)), cq_r, ckv_r, dt_r,
+            sm_scale=64.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+            mode_str=rm_r, decode_query_size=1, fused_out_pack=2,
+            prepared_inputs=True, gate=gt_r, out_norm_eps=1e-5, kv_pack_dense2=True, interpret=ip_race,
+        )
+        rr_np = np.asarray(ref_ro, np.float64)[:n_act_r].ravel()
+        nr_np = np.asarray(new_ro, np.float64)[:n_act_r].ravel()
+        self.assertTrue(np.all(np.isfinite(nr_np)))
+        self.assertGreater(float(np.dot(rr_np, nr_np) / (np.linalg.norm(rr_np) * np.linalg.norm(nr_np) + 1e-12)), 0.99999)
+        self.assertTrue(np.array_equal(np.asarray(ref_rk).view(np.uint8), np.asarray(new_rk).view(np.uint8)))
+
+        # 2. D2 shared64 shfp8 (pb=2x8, blk_pg=8) short_pg=0 & mid_pg=0 parity across heterogeneous tails.
+        B_s, sh_p, pps_sh, n_act_s = 64, 2, 16, 62
+        kvl_s_np = np.full((B_s,), sh_p * 512 + 3200, dtype=np.int32)
+        kvl_s_np[:12] = np.array([
+            sh_p * 512, sh_p * 512 + 300, sh_p * 512 + 1024, sh_p * 512 + 700,
+            sh_p * 512 + 1025, sh_p * 512 + 2048, sh_p * 512 + 1500, sh_p * 512,
+            sh_p * 512 + 4097, sh_p * 512 + 4608, sh_p * 512 + 5121, sh_p * 512 + 6400,
+        ], dtype=np.int32)
+        pg_s_mat = np.zeros((B_s, pps_sh), dtype=np.int32)
+        pg_s_mat[:, :sh_p] = np.arange(sh_p, dtype=np.int32)
+        pg_s_mat[:, sh_p:] = (sh_p + rng.permutation(B_s * (pps_sh - sh_p)).astype(np.int32)).reshape(B_s, pps_sh - sh_p)
+        kvc_s_u8 = rng.integers(0x30, 0x3D, size=(sh_p + B_s * (pps_sh - sh_p) + 8, 256, 1, 4, 128), dtype=np.uint8)
+        _mk_poison_d2(kvc_s_u8, pg_s_mat, kvl_s_np, sh_p, n_act_s)
+        kvc_s = jax.lax.bitcast_convert_type(jnp.asarray(kvc_s_u8, jnp.uint8), jnp.float8_e4m3fn)
+        q_s = jnp.asarray(rng.standard_normal((1, B_s, 8, 2, 128)) * 0.1, jnp.bfloat16)
+        km_s = jax.lax.bitcast_convert_type(jnp.asarray(rng.integers(0x30, 0x3D, size=(B_s, 1, 4, 128), dtype=np.uint8)), jnp.float8_e4m3fn)
+        gt_s = jnp.asarray(rng.standard_normal((B_s, 1024)) * 0.1, jnp.bfloat16)
+        cq_s = jnp.asarray(np.concatenate([np.arange(n_act_s + 1), np.full((B_s - n_act_s,), n_act_s)], dtype=np.int32))
+        ckv_s = jnp.arange(B_s + 1, dtype=jnp.int32) * (pps_sh * 512)
+        dt_s = jnp.asarray([n_act_s, n_act_s, n_act_s], jnp.int32)
+        sp_s = jnp.asarray([sh_p], jnp.int32)
+        rm_sh = "w8,c4096,shared64,q256,pbf16,batchfull,shfp8,foldcol,batch4,noquest"
+        ref_so, ref_sk = rpa_mod.run_decode_fast_rpa(
+            q_s, km_s, None, kvc_s, jnp.asarray(kvl_s_np), jnp.asarray(pg_s_mat.reshape(-1)), cq_s, ckv_s, dt_s,
+            sm_scale=64.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+            mode_str=f"{rm_sh},noprivgrp", decode_query_size=1, fused_out_pack=2,
+            prepared_inputs=True, gate=gt_s, out_norm_eps=1e-5, kv_pack_dense2=True, shared_pages=sp_s, interpret=ip_race,
+        )
+        new_so, new_sk = rpa_mod.run_decode_fast_rpa(
+            q_s, km_s, None, kvc_s, jnp.asarray(kvl_s_np), jnp.asarray(pg_s_mat.reshape(-1)), cq_s, ckv_s, dt_s,
+            sm_scale=64.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+            mode_str=rm_sh, decode_query_size=1, fused_out_pack=2,
+            prepared_inputs=True, gate=gt_s, out_norm_eps=1e-5, kv_pack_dense2=True, shared_pages=sp_s, interpret=ip_race,
+        )
+        rs_np = np.asarray(ref_so, np.float64)[:n_act_s].ravel()
+        ns_np = np.asarray(new_so, np.float64)[:n_act_s].ravel()
+        self.assertTrue(np.all(np.isfinite(ns_np)))
+        self.assertGreater(float(np.dot(rs_np, ns_np) / (np.linalg.norm(rs_np) * np.linalg.norm(ns_np) + 1e-12)), 0.99999)
+        self.assertTrue(np.array_equal(np.asarray(ref_sk).view(np.uint8), np.asarray(new_sk).view(np.uint8)))
+
 
 if __name__ == "__main__":
     unittest.main()
