@@ -400,6 +400,8 @@ class WriteBackCopyAhead:
         self._host_locks: dict[int, DecLockRefParams] = {}
         # Victims to pin before the next copy or at the end of the walk.
         self._pins_due: list[int] = []
+        # Whether copies also take SWA to host; set at each refill.
+        self._swa_host = False
         self.num_backups = 0
         self.num_tokens = 0
 
@@ -457,12 +459,13 @@ class WriteBackCopyAhead:
             return
         # Before the walk, so this step's copies can take the freed host slots.
         self._release_host_locks(window=None)
-        core = cache.tree_core
+        # Read once per step: on a native tree core it is a call into the core.
+        self._swa_host = cache.is_swa_enabled and cache.tree_core.has_swa_host_pool
         # The SWA order gets either its own configured share or a reserved
         # fraction of the Full window whenever many leaves are evictable.
         full_cap = self.copy_ahead_tokens
         swa_cap = 0
-        if cache.is_swa_enabled and core.has_swa_host_pool:
+        if self._swa_host:
             if self.swa_copy_ahead_tokens is None:
                 swa_cap = self.copy_ahead_tokens // _SWA_WINDOW_DIVISOR
                 full_cap = self.copy_ahead_tokens - swa_cap
@@ -507,17 +510,13 @@ class WriteBackCopyAhead:
     def _inflight(self, *, swa: bool) -> int:
         return self._inflight_tokens[swa]
 
-    def _swa_host(self) -> bool:
-        cache = self._cache
-        return cache.is_swa_enabled and cache.tree_core.has_swa_host_pool
-
     def _cover_full(self, *, budget: int, window: set[int]) -> None:
-        walk = self.view.full_window(budget, swa_host=self._swa_host())
+        walk = self.view.full_window(budget, swa_host=self._swa_host)
         self._cover(walk, swa=False, window=window)
 
     def _cover_swa(self, *, budget: int, window: set[int]) -> None:
         walk = self.view.swa_window(
-            budget, swa_host=self._swa_host(), pinned=self._host_locks.keys()
+            budget, swa_host=self._swa_host, pinned=self._host_locks.keys()
         )
         self._cover(walk, swa=True, window=window)
 
@@ -541,7 +540,7 @@ class WriteBackCopyAhead:
             # Pinned before the copy allocates host slots, so its host
             # eviction cannot take them.
             self._pin_due()
-            if self._swa_host():
+            if self._swa_host:
                 self._reserve_swa_host(entry.unbacked_swa_tokens)
             # Locked until the ack, like a write-through backup, so no eviction
             # frees pages the DMA still reads; the ack releases the lock.
