@@ -454,6 +454,13 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         # which also covers gpt_oss.py's whole-block intermediate sharding.
         dequant_padding_alignment = 64
 
+        is_gated = getattr(layer.moe_runner_config, "is_gated", True)
+        on_tpu = is_tpu()
+        if not is_gated and not on_tpu:
+            raise NotImplementedError(
+                "Non-gated MXFP4 MoE is currently only supported on TPU."
+            )
+
         # pad the intermediate size to be a multiple of 2 * mxfp4_block
         # for to hold non-uniform sharded tensor as well as swizzling
         intermediate_size_per_partition_after_pad = intermediate_size_per_partition
@@ -545,7 +552,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             intermediate_size_per_partition_after_pad = round_up(
                 intermediate_size_per_partition, dequant_padding_alignment
             )
-        elif is_tpu():
+        elif on_tpu:
             intermediate_size_per_partition_after_pad = round_up(
                 intermediate_size_per_partition, mxfp4_block
             )
@@ -553,11 +560,16 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         self.intermediate_size_per_partition = intermediate_size_per_partition_after_pad
 
         self.hidden_size = hidden_size
-        # Fused gate_up_proj (column parallel)
+        # Fused gate_up_proj (column parallel); non-gated experts have a single up_proj.
+        w13_up_dim = (
+            2 * intermediate_size_per_partition_after_pad
+            if is_gated
+            else intermediate_size_per_partition_after_pad
+        )
         w13_weight = torch.nn.Parameter(
             torch.zeros(
                 layer.num_local_experts,
-                2 * intermediate_size_per_partition_after_pad,
+                w13_up_dim,
                 hidden_size // 2,
                 dtype=weight_dtype,
             ),
@@ -570,7 +582,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             torch.full(
                 (
                     layer.num_local_experts,
-                    2 * intermediate_size_per_partition_after_pad,
+                    w13_up_dim,
                     hidden_size // mxfp4_block,
                 ),
                 fill_value=_UE8M0_ONE,
@@ -587,7 +599,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             w13_weight_bias = torch.nn.Parameter(
                 torch.zeros(
                     layer.num_local_experts,
-                    2 * intermediate_size_per_partition_after_pad,
+                    w13_up_dim,
                     dtype=torch.bfloat16,
                 ),
                 requires_grad=False,

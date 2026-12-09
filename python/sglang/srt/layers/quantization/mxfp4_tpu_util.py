@@ -136,6 +136,16 @@ def _pad_gate_up_halves_axis1(
     return torch.cat([gate, zeros, up, zeros], dim=1)
 
 
+def _pad_axis1(t: torch.Tensor, pad_n: int) -> torch.Tensor:
+    """Append ``pad_n`` zeros along axis 1 (for non-gated experts)."""
+    if pad_n == 0:
+        return t
+    E = t.shape[0]
+    rest = t.shape[2:]
+    zeros = torch.zeros((E, pad_n, *rest), dtype=t.dtype, device=t.device)
+    return torch.cat([t, zeros], dim=1)
+
+
 def _pad_last_axis(t: torch.Tensor, pad_amount: int) -> torch.Tensor:
     """Append ``pad_amount`` zeros along the last axis."""
     if pad_amount == 0:
@@ -236,93 +246,93 @@ def process_mxfp4_moe_weights_bf16(
 def process_mxfp4_moe_weights_native(
     w13_packed: torch.Tensor,
     w13_scale: torch.Tensor,
-    w13_bias: torch.Tensor,
+    w13_bias: torch.Tensor | None,
     w2_packed: torch.Tensor,
     w2_scale: torch.Tensor,
-    w2_bias: torch.Tensor,
+    w2_bias: torch.Tensor | None,
     *,
     w13_interleaved: bool,
+    is_gated: bool = True,
     align_to: int = 128,
 ) -> tuple[
-    torch.Tensor,  # w13_weight  (E, K_packed = hidden/2, 2*N_int_padded) uint8
-    torch.Tensor,  # w13_scale   (E, num_blocks_K, 1, 2*N_int_padded)    fp32
-    torch.Tensor,  # w13_bias    (E, 1, 2*N_int_padded)                  fp32
-    torch.Tensor,  # w2_weight   (E, K_packed = N_int_padded/2, hidden)  uint8
-    torch.Tensor,  # w2_scale    (E, num_blocks_K_padded, 1, hidden)     fp32
-    torch.Tensor,  # w2_bias     (E, 1, hidden)                          fp32
+    torch.Tensor,  # w13_weight  (E, K_packed = hidden/2, out_mult*N_int_padded) uint8
+    torch.Tensor,  # w13_scale   (E, num_blocks_K, 1, out_mult*N_int_padded)     fp32
+    torch.Tensor | None,  # w13_bias    (E, 1, out_mult*N_int_padded)            fp32
+    torch.Tensor,  # w2_weight   (E, K_packed = N_int_padded/2, hidden)          uint8
+    torch.Tensor,  # w2_scale    (E, num_blocks_K_padded, 1, hidden)             fp32
+    torch.Tensor | None,  # w2_bias     (E, 1, hidden)                           fp32
 ]:
-    """Convert HF GPT-OSS MXFP4 weights to gmm_v2's native packed-FP4 layout.
+    """Convert HF MXFP4 MoE weights to gmm_v2's native packed-FP4 layout.
 
     Lossless: HF's per-32-element scales are preserved (no requantization
     to a coarser block size). The kernel uses these scales directly via
-    its block-wise quant code path.
+    its block-wise quant code path. Supports both gated (``2 * N_int``) and
+    non-gated (``N_int``) experts.
     """
     # ============================================================
-    # w13 (gate_up_proj): deinterleave + N-pad + transpose
+    # w13 (gate_up_proj / up_proj): optional deinterleave + N-pad + transpose
     # ============================================================
     # The HF loader already flattens (num_blocks, 16) → (K_packed = K/2),
     # so we accept the 3D shape directly. ``num_blocks_hidden`` is
     # derived from the scale tensor's last axis.
-    E_w13, two_N_int, K_packed_w13 = w13_packed.shape
-    assert two_N_int % 2 == 0
-    N_int = two_N_int // 2
+    E_w13, w13_out_dim, K_packed_w13 = w13_packed.shape
+    if is_gated:
+        assert w13_out_dim % 2 == 0
+        N_int = w13_out_dim // 2
+        out_mult = 2
+    else:
+        assert not w13_interleaved, "Non-gated MXFP4 experts cannot be interleaved"
+        N_int = w13_out_dim
+        out_mult = 1
     hidden = K_packed_w13 * PACKING  # K dim for w13's matmul
     assert hidden % MXFP4_BLOCK_SIZE == 0
     num_blocks_hidden = hidden // MXFP4_BLOCK_SIZE
 
     # Sanity-check companion tensors.
-    assert w13_scale.shape == (E_w13, two_N_int, num_blocks_hidden), (
+    assert w13_scale.shape == (E_w13, w13_out_dim, num_blocks_hidden), (
         f"w13_scale shape mismatch: got {w13_scale.shape}, "
-        f"expected {(E_w13, two_N_int, num_blocks_hidden)}"
+        f"expected {(E_w13, w13_out_dim, num_blocks_hidden)}"
     )
-    assert w13_bias.shape == (E_w13, two_N_int)
+    if w13_bias is not None:
+        assert w13_bias.shape == (E_w13, w13_out_dim)
 
     pad_n = (align_to - N_int % align_to) % align_to
     N_int_padded = N_int + pad_n
-    two_N_int_padded = 2 * N_int_padded
+    w13_out_padded = out_mult * N_int_padded
+
+    def _pad_w13_n(t: torch.Tensor) -> torch.Tensor:
+        if is_gated:
+            return _pad_gate_up_halves_axis1(t, N_int, pad_n)
+        return _pad_axis1(t, pad_n)
 
     # --- Weights ---
-    # Step 1: deinterleave the 2N axis → first half gate, second half up
-    #         (interleaved checkpoints only; see process_mxfp4_moe_weights_bf16)
     w13_w = _deinterleave_axis1(w13_packed) if w13_interleaved else w13_packed
-    # Step 3: pad gate and up halves of N with zeros
-    w13_w = _pad_gate_up_halves_axis1(w13_w, N_int, pad_n)  # (E, 2*N_padded, K_packed)
-    # Step 4: transpose to gmm_v2 (E, K_packed, N) layout
+    w13_w = _pad_w13_n(w13_w)  # (E, out_mult*N_padded, K_packed)
     w13_w = w13_w.permute(0, 2, 1).contiguous()
-    assert w13_w.shape == (E_w13, K_packed_w13, two_N_int_padded), w13_w.shape
+    assert w13_w.shape == (E_w13, K_packed_w13, w13_out_padded), w13_w.shape
 
     # --- Scales (e8m0 → fp32) ---
-    # HF layout: (E, 2N, num_blocks) uint8.
-    # Deinterleave first (same gate/up axis as weights).
-    w13_s = (
-        _deinterleave_axis1(w13_scale) if w13_interleaved else w13_scale
-    )  # (E, 2N, num_blocks)
-    # Pad N with zeros (corresponding fp4 weights are zero → no contribution).
-    w13_s = _pad_gate_up_halves_axis1(
-        w13_s, N_int, pad_n
-    )  # (E, 2*N_padded, num_blocks)
-    # Convert e8m0 → fp32.
-    w13_s = _e8m0_to_fp32(w13_s)  # (E, 2*N_padded, num_blocks) fp32
-    # Transpose to (E, num_blocks, 2*N_padded) and add the size-1 mid dim.
+    w13_s = _deinterleave_axis1(w13_scale) if w13_interleaved else w13_scale
+    w13_s = _pad_w13_n(w13_s)  # (E, out_mult*N_padded, num_blocks)
+    w13_s = _e8m0_to_fp32(w13_s)  # (E, out_mult*N_padded, num_blocks) fp32
     # Unsqueeze before contiguous: torch_tpu re-materializes a rank-4 view of a
     # rank-3 buffer on every compiled call.
     w13_s = (
         w13_s.permute(0, 2, 1).unsqueeze(2).contiguous()
-    )  # (E, num_blocks, 1, 2*N_padded)
-    assert w13_s.shape == (E_w13, num_blocks_hidden, 1, two_N_int_padded)
+    )  # (E, num_blocks, 1, out_mult*N_padded)
+    assert w13_s.shape == (E_w13, num_blocks_hidden, 1, w13_out_padded)
 
     # --- Bias (bf16 → fp32) ---
-    # Deinterleave needs at least one trailing dim; use a temporary unsqueeze.
-    w13_b = (
-        _deinterleave_axis1(w13_bias.unsqueeze(-1)).squeeze(-1)
-        if w13_interleaved
-        else w13_bias
-    )  # (E, 2N)
-    w13_b = _pad_gate_up_halves_axis1(w13_b.unsqueeze(-1), N_int, pad_n).squeeze(
-        -1
-    )  # (E, 2*N_padded)
-    w13_b = w13_b.to(torch.float32).unsqueeze(1).contiguous()  # (E, 1, 2*N_padded)
-    assert w13_b.shape == (E_w13, 1, two_N_int_padded)
+    w13_b: torch.Tensor | None = None
+    if w13_bias is not None:
+        w13_b = (
+            _deinterleave_axis1(w13_bias.unsqueeze(-1)).squeeze(-1)
+            if w13_interleaved
+            else w13_bias
+        )
+        w13_b = _pad_w13_n(w13_b.unsqueeze(-1)).squeeze(-1)
+        w13_b = w13_b.to(torch.float32).unsqueeze(1).contiguous()
+        assert w13_b.shape == (E_w13, 1, w13_out_padded)
 
     # ============================================================
     # w2 (down_proj): K-pad to match w13's intermediate, then transpose
@@ -364,8 +374,10 @@ def process_mxfp4_moe_weights_native(
     assert w2_s.shape == (E_w2, num_blocks_inter_padded, 1, hidden)
 
     # --- Bias ---
-    w2_b = w2_bias.to(torch.float32).unsqueeze(1).contiguous()  # (E, 1, hidden)
-    assert w2_b.shape == (E_w2, 1, hidden)
+    w2_b: torch.Tensor | None = None
+    if w2_bias is not None:
+        w2_b = w2_bias.to(torch.float32).unsqueeze(1).contiguous()  # (E, 1, hidden)
+        assert w2_b.shape == (E_w2, 1, hidden)
 
     return w13_w, w13_s, w13_b, w2_w, w2_s, w2_b
 
@@ -447,26 +459,35 @@ def prepare_tpu_mxfp4_moe_weights(layer: torch.nn.Module, *, with_bias: bool) ->
     instead of 23.
     """
     activation = layer.moe_runner_config.activation
+    is_gated = getattr(layer.moe_runner_config, "is_gated", True)
     # GPT-OSS (SWIGLUOAI) ships w13 interleaved as [gate_0, up_0, ...].
     w13_interleaved = activation == "swigluoai"
     # The packed path does not pad K, so it needs a lane-aligned hidden size.
     hidden_aligned = (layer.w13_weight.shape[-1] * PACKING) % 128 == 0
     w13_scale = w2_scale = None
+    w13_bias_in = getattr(layer, "w13_weight_bias", None) if with_bias else None
+    w2_bias_in = getattr(layer, "w2_weight_bias", None) if with_bias else None
     if not w13_interleaved and hidden_aligned:
         w13, w13_scale, w13_bias, w2, w2_scale, w2_bias = (
             process_mxfp4_moe_weights_native(
                 layer.w13_weight.data,
                 layer.w13_weight_scale.data,
-                layer.w13_weight_bias.data,
+                w13_bias_in.data if w13_bias_in is not None else None,
                 layer.w2_weight.data,
                 layer.w2_weight_scale.data,
-                layer.w2_weight_bias.data,
+                w2_bias_in.data if w2_bias_in is not None else None,
                 w13_interleaved=False,
+                is_gated=is_gated,
             )
         )
         w13_scale = Parameter(w13_scale, requires_grad=False)
         w2_scale = Parameter(w2_scale, requires_grad=False)
     else:
+        if not is_gated:
+            raise NotImplementedError(
+                "Non-gated MXFP4 MoE on TPU requires lane-aligned hidden_size "
+                "(divisible by 128) and non-interleaved weights."
+            )
         _, two_n_int, k_packed = layer.w13_weight.data.shape
         padded_intermediate = _gmm_padded_intermediate(
             k_packed * PACKING, two_n_int // 2, activation
@@ -490,11 +511,12 @@ def prepare_tpu_mxfp4_moe_weights(layer: torch.nn.Module, *, with_bias: bool) ->
             )
     layer.w13_weight = Parameter(w13, requires_grad=False)
     layer.w13_weight_scale = w13_scale
-    layer.w13_weight_bias = Parameter(w13_bias, requires_grad=False)
     layer.w2_weight = Parameter(w2, requires_grad=False)
     layer.w2_weight_scale = w2_scale
-    layer.w2_weight_bias = Parameter(w2_bias, requires_grad=False)
     # Without checkpoint biases create_weights zero-fills them; skip the adds.
-    if not with_bias:
+    if with_bias and w13_bias is not None and w2_bias is not None:
+        layer.w13_weight_bias = Parameter(w13_bias, requires_grad=False)
+        layer.w2_weight_bias = Parameter(w2_bias, requires_grad=False)
+    else:
         layer.w13_weight_bias = None
         layer.w2_weight_bias = None

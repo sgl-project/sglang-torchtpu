@@ -16,6 +16,9 @@
     "muse-spark-open-816b-a42b": {
       "name": "Muse Spark Open 816B-A42B NVFP4"
     },
+    "ergo": {
+      "name": "Amazon Ergo 1.1T-A55B"
+    },
     "gpt-oss-120b": {
       "name": "gpt-oss-120b"
     },
