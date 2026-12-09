@@ -2057,6 +2057,11 @@ class TpuSRTPlatform(SRTPlatform):
             return TpuFusedMHATokenToKVPoolHost
         return MHATokenToKVPoolHost
 
+    def supports_hicache_storage_io_backend(self, io_backend: str) -> bool:
+        from sglang_tpu.tpu_dma_hicache import tpu_dma_hicache_supports_storage
+
+        return tpu_dma_hicache_supports_storage(io_backend)
+
     def get_device_pool_kv_host_cls(self, device_pool) -> Optional[type]:
         # The TPU host pools mirror the device pool's fused pages, which no
         # buffer info describes, so they build from the device pool. MLA pools

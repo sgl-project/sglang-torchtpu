@@ -125,6 +125,23 @@ class TpuDMAHybridCacheController(HybridCacheController):
     # disaggregation/decode_dram_offload/dram_offload_hooks.py.
     decode_dram_extension: Optional[Any] = None
 
+    def _validate_rank_sharded_dcp_storage(self) -> None:
+        from sglang.srt.runtime_context import get_parallel
+        from sglang_tpu.kv_pool_host import TpuDMAHostKVPool
+
+        if self.host_memory_mode == "buffer_only":
+            raise NotImplementedError("DCP storage requires materialized host pools.")
+        for entry in self.mem_pool_host.entries:
+            if entry.name not in (PoolName.KV, PoolName.SWA) or not isinstance(
+                entry.host_pool, TpuDMAHostKVPool
+            ):
+                raise NotImplementedError(
+                    "DCP storage supports native FULL/SWA pools only."
+                )
+            entry.host_pool.validate_rank_sharded_dcp_storage(
+                get_parallel().attn_dcp_size
+            )
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         for entry in self.mem_pool_host.entries:

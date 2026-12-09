@@ -17,8 +17,8 @@ consistent under fragmentation, this pool allocates and frees at page
 granularity and only ever hands out whole, page-aligned token runs, so
 ``host_index // page_size`` is an exact engine page id.
 
-Scope is L2 (TPU<->host) only; the L3 flat-page accessors raise so a future
-storage-backend port has an explicit, loud extension point.
+L3 flat-page access is available only when the DMA engine explicitly implements
+the host-page access protocol. Other engines reject storage access.
 """
 
 from __future__ import annotations
@@ -66,6 +66,7 @@ from sglang_tpu.tpu_dma_hicache import (
     NOOP_EVENT,
     TPU_HICACHE_IO_BACKEND,
     CombinedFutureEvent,
+    TpuDMAHostPageAccess,
     TpuDMAKVTransfer,
     TransferEvent,
     canonical_tpu_dma_hicache_backend,
@@ -736,23 +737,49 @@ class TpuDMAHostKVPool(HostKVCache):
         )
 
     # ------------------------------------------------------------------ #
-    # L3 storage seams (not yet supported on TPU)
+    # L3 storage access for engines that expose their completed host pages.
     # ------------------------------------------------------------------ #
 
+    def validate_rank_sharded_dcp_storage(self, dcp_size: int) -> None:
+        self._storage_transfer()
+        if (
+            self.page_size != self.device_pool.page_size * dcp_size
+            or self.dcp_size != 1
+            or self._host_page_translator is not None
+            or self._device_page_translator is not None
+            or self.draft_pools
+        ):
+            raise NotImplementedError(
+                "DCP storage requires one native physical page per widened logical "
+                "host page, without grouped pages or packed draft pools."
+            )
+
     def get_data_page(self, index, flat: bool = True):
-        raise NotImplementedError(
-            f"L3 storage is not supported on --hicache-io-backend {self.io_backend}"
-        )
+        transfer = self._storage_transfer()
+        return transfer.get_host_page(self._storage_page_id(index))
 
     def get_dummy_flat_data_page(self):
-        raise NotImplementedError(
-            f"L3 storage is not supported on --hicache-io-backend {self.io_backend}"
-        )
+        return self._storage_transfer().empty_host_page()
 
     def set_from_flat_data_page(self, index: int, data_page: torch.Tensor) -> None:
-        raise NotImplementedError(
-            f"L3 storage is not supported on --hicache-io-backend {self.io_backend}"
-        )
+        self._storage_transfer().set_host_page(self._storage_page_id(index), data_page)
+
+    def _storage_transfer(self) -> TpuDMAHostPageAccess:
+        if not isinstance(self.transfer, TpuDMAHostPageAccess):
+            raise NotImplementedError(
+                f"L3 storage is not supported on --hicache-io-backend {self.io_backend}"
+            )
+        return self.transfer
+
+    def _storage_page_id(self, index: int) -> int:
+        if int(index) % self.page_size:
+            raise ValueError("L3 access requires a page-aligned host index")
+        pages = [int(index) // self.page_size]
+        if self._host_page_translator is not None:
+            pages = self._host_page_translator(pages)
+        if len(pages) != 1:
+            raise NotImplementedError("L3 does not support grouped host pages")
+        return pages[0]
 
 
 @functools.cache

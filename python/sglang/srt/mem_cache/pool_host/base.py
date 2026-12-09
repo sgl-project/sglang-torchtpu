@@ -847,6 +847,11 @@ class HostKVCache(abc.ABC):
             raise IndexError("DCP L3 page is outside the host pool.")
         return index // self.dcp_size
 
+    def validate_rank_sharded_dcp_storage(self, dcp_size: int) -> None:
+        raise NotImplementedError(
+            "This host pool does not expose rank-sharded DCP storage pages."
+        )
+
     @synchronized
     def alloc(self, need_size: int) -> Optional[torch.Tensor]:
         assert need_size % self.logical_page_size == 0, (

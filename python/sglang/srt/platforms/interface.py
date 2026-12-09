@@ -444,6 +444,10 @@ class SRTPlatform(DeviceMixin):
         """
         return nullcontext()
 
+    def supports_hicache_storage_io_backend(self, io_backend: str) -> bool:
+        """Whether a custom host-transfer engine exposes pages to L3 storage."""
+        return False
+
     def get_mamba_pool_cls(self) -> type:
         """Return the recurrent (GDN / mamba) state pool class for this platform."""
         from sglang.srt.mem_cache.memory_pool import MambaPool
