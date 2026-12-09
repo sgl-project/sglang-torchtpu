@@ -42,7 +42,6 @@ import weakref
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import pytest
 import torch
 from torch.overrides import TorchFunctionMode
 from torch.utils._pytree import tree_flatten, tree_map
@@ -1125,6 +1124,10 @@ def _run(relay_on: bool, *, flags=None, script=None, step_start_rows=False):
             stack.enter_context(getattr(tpu_envs, name).override(value))
         stack.enter_context(get_parallel().override(moe_ep_size=8, moe_tp_size=1))
         stack.enter_context(patch.object(overlap_utils, "_is_tpu", True))
+        # Count launches as served: SGLANG_IS_IN_CI turns on a debug check
+        # (_assert_nonneg_and_invalidate: ge / all / _assert_async / setitem) on
+        # the relay-off path that production never runs.
+        stack.enter_context(patch.object(overlap_utils, "_DEBUG_ASSERT", False))
         for name in (
             "device_accept_resolved_tpu",
             "resolve_device_accept_seq_lens_tpu",
@@ -1431,11 +1434,6 @@ def _joint_cycle_counts():
     return out
 
 
-@pytest.mark.skipif(
-    os.environ.get("SGLANG_PLATFORM", "").startswith("tpu"),
-    reason="with the TPU platform selected the busy-hit op count drops by 11, "
-    "not the expected 7 (needs owner follow-up)",
-)
 def test_joint_busy_and_cached_idle_cycles():
     """Busy hit: relay family 6 -> 1 and step-start 3 -> 1 (-7 ops). Steady
     cached idle: the Engram commit inputs + kernel (relay) and the draft block
