@@ -534,7 +534,8 @@ class SRTPlatform(DeviceMixin):
         return False
 
     def swa_pool_page_multiple(self) -> int:
-        """The page count a window pool sized from a request cap rounds up to."""
+        """The page count a hybrid-SWA window pool must be a multiple of: a
+        request-cap pool rounds up to it, a ratio-sized pool rounds down."""
         return 1
 
     def swa_window_page_size(
@@ -546,7 +547,8 @@ class SRTPlatform(DeviceMixin):
         every backend in ``attention_backends`` (the prefill, decode pair) looks up
         each window page through its own ``full_to_swa_index_mapping`` slot. A
         backend that reads one slot per full page, such as the in-tree TPU RPA
-        backend, serves wrong window KV under a finer page.
+        backend, serves wrong window KV under a finer page. The pair is the
+        target's; a finer page refuses speculative decoding at startup.
         """
         return full_page_size
 

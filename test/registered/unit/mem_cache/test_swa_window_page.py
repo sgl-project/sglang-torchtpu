@@ -372,8 +372,10 @@ class TestSWAWindowPage(CustomTestCase):
 
     def test_window_page_is_the_platform_answer_for_the_backend_pair(self):
         """The window page comes from SRTPlatform.swa_window_page_size, asked
-        with the configured (prefill, decode) backends; the base platform keeps
-        the full page, so only an override for its own backend pages finer."""
+        with the configured (prefill, decode) backends. The base platform must
+        keep the full page: a finer default would page the window pool of a
+        backend that reads one mapping slot per full page (the in-tree TPU RPA
+        backend) and serve it wrong window KV."""
         calls = []
 
         def swa_window_page_size(*, attention_backends, full_page_size):

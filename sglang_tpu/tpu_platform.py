@@ -1833,11 +1833,9 @@ class TpuSRTPlatform(SRTPlatform):
         return True
 
     def swa_pool_page_multiple(self) -> int:
-        from sglang.srt.mem_cache.kv_cache_configurator import (
-            TPU_SWA_POOL_PAGE_MULTIPLE,
-        )
-
-        return TPU_SWA_POOL_PAGE_MULTIPLE
+        # torch.compile decode needs the SWA pool's page count to be a multiple
+        # of the sublane tiling factor; KVCacheConfigurator floors the pool to it.
+        return 8
 
     def supports_overlap_streams(self) -> bool:
         # torch_tpu serialises all device work on a single implicit PJRT queue:

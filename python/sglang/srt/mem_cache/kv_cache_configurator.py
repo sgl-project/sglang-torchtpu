@@ -252,10 +252,6 @@ def mm_runtime_reservation_gb(
 # per running request, so the base drops by 1 (overlap 5->4, lazy 4->3). no_buffer
 # stays at effective 3 either way: its binding limit is the prefill->decode peak,
 # which the decode-time drop does not shrink.
-# TPU torch.compile decode needs the SWA pool's page count to be a multiple of
-# the sublane tiling factor; TpuSRTPlatform.swa_pool_page_multiple returns it.
-TPU_SWA_POOL_PAGE_MULTIPLE = 8
-
 MAMBA_CACHE_SIZE_MAX_RUNNING_REQUESTS_RATIO = 3
 MAMBA_CACHE_BASE_RATIO_DROP_ON_SKIP = 1
 MAMBA_CACHE_V2_ADDITIONAL_RATIO_NO_BUFFER = 1
@@ -858,12 +854,12 @@ class KVCacheConfigurator:
 
         # On TPU the hybrid-SWA two-pool KV cache miscompiles under
         # torch.compile unless the SWA sub-pool's allocatable page count is a
-        # multiple of the sublane tiling factor (8). The pool size is derived
-        # from leftover HBM, which lands on arbitrary page counts (e.g.
-        # gpt-oss-20b tp=8 -> 819 pages); at a non-8-aligned count the compiled
-        # decode read of the SWA pool returns wrong K/V. Round the SWA pool
-        # down to an 8-page-aligned size (costs at most 7 pages and keeps the
-        # window-ring HBM savings).
+        # multiple of the sublane tiling factor (swa_pool_page_multiple, 8 on
+        # TPU). The pool size is derived from leftover HBM, which lands on
+        # arbitrary page counts (e.g. gpt-oss-20b tp=8 -> 819 pages); at an
+        # unaligned count the compiled decode read of the SWA pool returns
+        # wrong K/V. Round the SWA pool down to an 8-page-aligned size (costs
+        # at most 7 pages and keeps the window-ring HBM savings).
         # Below 8 pages there is no aligned size to round down to, so the pool
         # cannot satisfy the constraint at all. Falling through would leave it
         # unaligned -- the exact state this block exists to prevent -- and the
@@ -873,15 +869,16 @@ class KVCacheConfigurator:
         # on the RPA decode path, but nothing establishes that the other TPU
         # backends are exempt, and the cost of refusing a working config is a
         # startup error while the cost of missing one is a silent hang.
-        if self.device == "tpu" and swa_max_total_num_tokens is not None:
-            align_tokens = self.pool_page_size * TPU_SWA_POOL_PAGE_MULTIPLE
+        page_multiple = current_platform.swa_pool_page_multiple()
+        if page_multiple > 1 and swa_max_total_num_tokens is not None:
+            align_tokens = self.pool_page_size * page_multiple
             aligned = (swa_max_total_num_tokens // align_tokens) * align_tokens
             if aligned == 0:
                 raise ValueError(
                     "[hybrid-SWA] SWA pool is "
                     f"{swa_max_total_num_tokens // self.pool_page_size} pages "
                     f"({swa_max_total_num_tokens} tokens), below the "
-                    f"{TPU_SWA_POOL_PAGE_MULTIPLE}-page "
+                    f"{page_multiple}-page "
                     "minimum required for correct torch.compile decode on TPU. "
                     f"Raise the SWA pool to at least {align_tokens} tokens; "
                     "which knob works depends on how it was sized. A ratio-sized "
@@ -900,7 +897,7 @@ class KVCacheConfigurator:
                     "[hybrid-SWA] aligning swa_max_total_num_tokens "
                     f"{swa_max_total_num_tokens} -> {aligned} "
                     "(SWA page count must be a multiple of "
-                    f"{TPU_SWA_POOL_PAGE_MULTIPLE} for correct "
+                    f"{page_multiple} for correct "
                     "torch.compile decode on TPU)"
                 )
                 swa_max_total_num_tokens = aligned

@@ -1388,9 +1388,9 @@ class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
 
         # With a window page finer than the full one, the cap counts allocator
         # locations at that page; the pool is sized in per-rank rows, each
-        # standing for swa_widening of them (TPU DCP), and TPU floors the pool
-        # to a multiple of 8 pages (_derive_pool_sizes), so the rows round up to
-        # one. Equal pages keep the cap as it was sized before.
+        # standing for swa_widening of them (TPU DCP), and _derive_pool_sizes
+        # floors the pool to the platform's page multiple, so the rows round up
+        # to one. Equal pages keep the cap as it was sized before.
         finer = kvc.swa_alloc_page_size != kvc.page_size * kvc.swa_widening
         self._swa_widening = kvc.swa_widening if finer else 1
         self._swa_row_align_pages = (
