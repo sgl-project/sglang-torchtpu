@@ -196,7 +196,11 @@ class DSV41TPUSWAKVPool(DeepSeekV4SingleKVPool):
             _zeros_kv_buffer(shape, torch.bfloat16, self.device)
             for _ in range(self.layer_num)
         ]
-        self.kv_buffer = [
+
+    @property
+    def kv_buffer(self) -> list[torch.Tensor]:
+        """Fresh 64-token views derived from ``k_pages`` so ``set_state`` rebinds them."""
+        return [
             p.view(self.num_pages, SWA_PAGE_TOKENS, LATENT_DIM) for p in self.k_pages
         ]
 
@@ -261,10 +265,16 @@ class DSV41TPUMainKVPool(DeepSeekV4SingleKVPool):
             )
             for _ in range(self.layer_num)
         ]
-        self.kv_buffer = [p.view(self.num_records, WORD_LANES) for p in self.k_pages]
-        self.scale_buffer = [
-            p.view(self.num_pages * SCALE_TILE_ELEMENTS) for p in self.scale_pages
-        ]
+
+    @property
+    def kv_buffer(self) -> list[torch.Tensor]:
+        """Fresh flat latent views derived from ``k_pages``."""
+        return [p.view(self.num_records, WORD_LANES) for p in self.k_pages]
+
+    @property
+    def scale_buffer(self) -> list[torch.Tensor]:
+        """Fresh flat scale views derived from ``scale_pages``."""
+        return [p.view(self.num_pages * SCALE_TILE_ELEMENTS) for p in self.scale_pages]
 
     def get_bytes_per_token(self) -> int:
         return main_bytes_per_record(self.ratio)
@@ -328,9 +338,12 @@ class DSV41TPUIndexerPool(DeepSeekV4IndexerPool):
             )
             for _ in range(self.layer_num)
         ]
-        self.index_k_with_scale_buffer = [
-            p.view(rows, WORD_LANES) for p in self.k_pages
-        ]
+
+    @property
+    def index_k_with_scale_buffer(self) -> list[torch.Tensor]:
+        """Fresh flat packed-FP8 views derived from ``k_pages``."""
+        rows = self.num_pages * self.page_stride
+        return [p.view(rows, WORD_LANES) for p in self.k_pages]
 
     def contiguous_page_row_buffers(self) -> list[torch.Tensor]:
         """Expose one row per physical full page for transfer registration."""
@@ -834,6 +847,10 @@ class DSV41TPUTokenToKVPool(DeepSeekV4TokenToKVPool):
     def get_swa_pages(self, layer_id: int) -> torch.Tensor:
         """Fresh bf16 view ``[num_swa_pages64, 64, 512]`` derived from root."""
         return self.get_swa_root(layer_id).view(-1, SWA_PAGE_TOKENS, LATENT_DIM)
+
+    def get_swa_raw_buffer(self, layer_id: int) -> torch.Tensor:
+        """Fresh 64-token SWA view derived from the active root buffer."""
+        return self.get_swa_pages(layer_id)
 
     def _low_ratio_item(self, layer_id: int) -> Tuple[int, int]:
         item = self.layer_mapping[layer_id]

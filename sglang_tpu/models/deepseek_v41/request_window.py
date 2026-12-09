@@ -200,6 +200,10 @@ class DSV41TPURequestWindow:
         self.state = pool_factory((pages - RESERVED_PAGES) * SWA_PAGE_TOKENS, layers)
         assert self.state.num_pages == pages, (self.state.num_pages, pages)
 
+    def buffer(self, local_layer_id: int) -> torch.Tensor:
+        """Fresh 64-token SWA view derived from the layer's root ``k_pages``."""
+        return self.state.kv_buffer[local_layer_id]
+
     def reset(self, slots: torch.Tensor) -> None:
         # A restarted window reads no ring row: the fold floors it at its first row.
         del slots

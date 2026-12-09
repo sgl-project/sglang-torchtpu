@@ -354,6 +354,7 @@ class TestDSV41RaidenDisaggregation(CustomTestCase):
         kv_args.kv_data_lens = lens
         kv_args.kv_item_lens = item_lens
         kv_args.kv_cache_dtype_str = "bf16"
+        kv_args.kv_layout = pool.pd_kv_layout()
         setup_state_kv_args(kv_args, storage)
         kv_args.aux_data_ptrs = [ctypes.addressof(aux_buf)]
         kv_args.aux_data_lens = [ctypes.sizeof(aux_buf)]
@@ -452,6 +453,8 @@ class TestDSV41RaidenDisaggregation(CustomTestCase):
             decode_mgr.set_kv_caches(get_raiden_kv_caches(decode_pool))
         self.addCleanup(self._close_manager, decode_mgr)
 
+        self.assertEqual(prefill_mgr.kv_layout, prefill_pool.pd_kv_layout())
+        self.assertEqual(decode_mgr.kv_layout, decode_pool.pd_kv_layout())
         decode_mgr.try_ensure_parallel_info(bootstrap_addr)
         return (
             prefill_pool,

@@ -191,7 +191,9 @@ class RaidenKVManager(
     _stop_listener: Optional[threading.Event] = None
     _last_scheduler_drain = float("-inf")
     # Layout tag of the registered KV tensors, sent with every CHUNK and BLOCKS.
-    kv_layout: str = PER_LAYER_KV_LAYOUT
+    # Raiden wire tensor layout (per-layer / block-major / unified-swa), kept
+    # distinct from CommonKVManager.kv_layout (bootstrap DSV4 KV layout tag).
+    raiden_kv_layout: str = PER_LAYER_KV_LAYOUT
     # Shared-buffer Full+SWA pool when --enable-unified-memory is active.
     _unified_swa_pool: Optional[TpuUnifiedSWAKVPool] = None
     _seq_along_lane: bool = False
@@ -494,7 +496,7 @@ class RaidenKVManager(
         self._draft_is_swa = kv_caches.draft_is_swa
         self._draft_swa_sidecar = kv_caches.draft_swa_sidecar
         self._seq_along_lane = kv_caches.seq_along_lane
-        self.kv_layout = (
+        self.raiden_kv_layout = (
             UNIFIED_SWA_KV_LAYOUT
             if self._unified_swa_pool is not None
             else kv_layout_of(self._kv_caches)

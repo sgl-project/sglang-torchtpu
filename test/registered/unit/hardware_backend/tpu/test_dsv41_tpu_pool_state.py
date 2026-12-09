@@ -70,8 +70,18 @@ def _accessor_roots(pool: DSV41TPUTokenToKVPool) -> list[torch.Tensor]:
 
 
 def _accessor_views(pool: DSV41TPUTokenToKVPool) -> list[torch.Tensor]:
-    """Derived flat/64-token views read by the V4.1 attention backend."""
+    """Derived flat/64-token views read by the V4.1 attention backend and spec workers."""
     views = [pool.get_swa_pages(layer) for layer in range(len(RATIOS))]
+    views.extend(pool.get_swa_raw_buffer(layer) for layer in range(len(RATIOS)))
+    views.extend(pool._swa_storage().kv_buffer)
+    if pool.request_window is not None:
+        views.extend(pool.request_window.buffer(layer) for layer in range(len(RATIOS)))
+    for kv_pool in pool.kv_pools.values():
+        if kv_pool is not None:
+            views.extend(kv_pool.kv_buffer)
+            views.extend(kv_pool.scale_buffer)
+    for index_pool in pool.index_pools.values():
+        views.extend(index_pool.index_k_with_scale_buffer)
     for source in SOURCES:
         views.extend(pool.get_main_kv(source))
         views.append(pool.get_index_k(source))
@@ -186,6 +196,14 @@ class TestDSV41TPUPoolState(CustomTestCase):
             [v.shape for v in _accessor_views(rw_pool) if id(v._base) not in state_ids],
             [],
         )
+        # set_state() must rebind request_window views (including get_swa_raw_buffer).
+        replacement = [torch.ones_like(t) for t in state]
+        rw_pool.set_state(replacement)
+        replacement_ids = {id(t) for t in replacement}
+        self.assertTrue(
+            all(id(v._base) in replacement_ids for v in _accessor_views(rw_pool))
+        )
+        rw_pool.set_state(state)
         # Encoder-replay SWA buffers must also be exposed to Raiden / P/D transfer.
         raiden_swa = rw_pool.raiden_swa_buffers()
         self.assertEqual(len(raiden_swa), len(RATIOS))

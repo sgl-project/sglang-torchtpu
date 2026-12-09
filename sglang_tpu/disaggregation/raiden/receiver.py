@@ -72,13 +72,13 @@ class RaidenReceiverMixin:
         Its rows differ in size from this decode's, so every read of the room
         would fail in raiden; the room fails here instead, with the reason.
         """
-        if remote_layout == self.kv_layout:
+        if remote_layout == self.raiden_kv_layout:
             return False
         if room not in self.request_status:
             return True  # cleared already; the frame is stale
         reason = (
             f"Raiden P/D peers disagree on the KV layout: the prefill registers "
-            f"{remote_layout} KV and this decode {self.kv_layout} KV; set "
+            f"{remote_layout} KV and this decode {self.raiden_kv_layout} KV; set "
             "SGLANG_TPU_USE_BLOCK_MAJOR_KV and --enable-unified-memory the same "
             "on prefill and decode"
         )
