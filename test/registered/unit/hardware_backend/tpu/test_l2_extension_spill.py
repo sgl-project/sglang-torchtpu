@@ -273,6 +273,18 @@ class TestSpillEngine(SpillFixture, CustomTestCase):
         self.assertTrue(self.ext.ctx.index.contains(node_hashes))
         self.assertEqual(self.ext.spill.stats["spilled_tokens"], 8)
 
+    def test_cpu_times_count_the_steps_collectives_scan_and_hashing(self):
+        """The [l2-ext] cpu line must attribute the scheduler time the
+        extension takes, so a serving A/B can tell its cost apart."""
+        self.grant()
+        self.step()
+        line = self.ext.ctx.times.line()
+        self.assertGreaterEqual(line["reduces"], 2)
+        self.assertEqual(line["scans"], 1)
+        self.assertGreaterEqual(line["hashes"], 1)
+        # The slowest-step window restarts with each line.
+        self.assertEqual(self.ext.ctx.times.line()["step_max_ms"], 0)
+
     def test_serving_engine_scans_at_most_once_per_interval(self):
         """A scan orders every host leaf; a busy prefill must not pay for one
         on every step."""

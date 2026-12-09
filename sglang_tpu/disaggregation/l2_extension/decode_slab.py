@@ -201,6 +201,9 @@ class DecodeL2Slab:
             0,
         )
         self._last_log = 0.0
+        # Agent loop iterations, and the time spent in them, since start.
+        self._wakeups = 0
+        self._busy_us = 0
 
     # ----- threads ------------------------------------------------------------
 
@@ -221,10 +224,14 @@ class DecodeL2Slab:
 
     def _run(self) -> None:
         while not self._stop.is_set():
+            start = time.perf_counter()
             try:
                 self.step()
             except Exception:  # noqa: BLE001 - the agent outlives one bad step
                 logger.exception("L2 extension slab agent step failed")
+            # Time the agent holds the GIL against the decode scheduler.
+            self._busy_us += int((time.perf_counter() - start) * 1e6)
+            self._wakeups += 1
             busy = bool(self._ops or self._queue)
             self._wake.wait(_BUSY_WAIT_S if busy else _IDLE_WAIT_S)
             self._wake.clear()
@@ -605,11 +612,14 @@ class DecodeL2Slab:
         self._last_log = now
         live = sum(1 for s in self._shares.values() if not s.fenced)
         logger.info(
-            "[l2-ext] slab shares=%d/%d queued=%d in_flight=%d %s",
+            "[l2-ext] slab shares=%d/%d queued=%d in_flight=%d "
+            "agent_wakeups=%d agent_busy_ms=%d %s",
             live,
             self._num_shares,
             len(self._queue),
             len(self._ops),
+            self._wakeups,
+            self._busy_us // 1000,
             " ".join(f"{k}={v}" for k, v in self.stats.items() if v),
         )
 

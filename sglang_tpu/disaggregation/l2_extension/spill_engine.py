@@ -460,7 +460,10 @@ class PrefillSpillEngine:
         if not self._registry.agreed:
             return
         ready = self._channel.pd_transfers_in_flight() <= self._pd_queue_max
-        candidates = self._propose() if ready else []
+        candidates = []
+        if ready:
+            with self._ctx.times.measure("scan"):
+                candidates = self._propose()
         if not ready:
             self.stats["paced_pd"] += 1
         row = [int(ready), len(candidates)]

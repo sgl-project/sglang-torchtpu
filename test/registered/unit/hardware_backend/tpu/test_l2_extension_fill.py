@@ -185,6 +185,8 @@ class TestFill(FillFixture, CustomTestCase):
         self.host.transfer.complete_reads()
         self.assertEqual(hooks._move_bootstrapped(core_step, queue), [req])
         self.assertEqual(host_hit(self.cache, self.a), 8)
+        # Each queue step counts toward the [l2-ext] cpu line.
+        self.assertEqual(self.ext.ctx.times.line()["steps"], 3)
 
     def test_gain_below_the_minimum_computes_instead(self):
         self.ext.fill._min_pages = 9

@@ -40,8 +40,11 @@ from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
 from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import RankLockstep
 from sglang_tpu.disaggregation.l2_extension.context import (
     AgreedClock,
+    CpuTimes,
     NodeHashes,
     PrefillL2Context,
+    TimedLockstep,
+    log_stats,
 )
 from sglang_tpu.disaggregation.l2_extension.decode_registry import DecodeRegistry
 from sglang_tpu.disaggregation.l2_extension.decode_slab import build_decode_slab
@@ -89,6 +92,7 @@ class PrefillL2Extension:
         self._notes: weakref.WeakKeyDictionary[Any, _RequestNote] = (
             weakref.WeakKeyDictionary()
         )
+        self._last_cpu_log = [0.0]
 
     def note_bootstrapped(self, req: Any) -> None:
         """A request left bootstrap; every rank, in queue order."""
@@ -106,6 +110,9 @@ class PrefillL2Extension:
             return
         self.ctx.policy.tag(req.last_node, note.tag)
         self.spill.note_served(req.last_node, note.decode)
+
+    def log_cpu(self) -> None:
+        log_stats(self.ctx.times.line(), "cpu", self._last_cpu_log, keep_zeros=True)
 
     def holds_work(self) -> bool:
         """Transfers in flight the engine must settle before it is idle."""
@@ -129,7 +136,8 @@ def attach_prefill_extension(
     host_pool, swa_pool = anchor_host_pool(cache), swa_host_pool(cache)
     channel.bind_host_pools(host_pool, swa_pool)
     page_size = int(scheduler.token_to_kv_pool_allocator.page_size)
-    lockstep = RankLockstep.of(scheduler)
+    times = CpuTimes()
+    lockstep = TimedLockstep(RankLockstep.of(scheduler), times)
     # The prefill's incarnation, shared by its ranks.
     epoch = lockstep.reduce([[secrets.randbits(62) | 1]], dist.ReduceOp.MIN)[0][0]
     server_args = scheduler.server_args
@@ -160,9 +168,10 @@ def attach_prefill_extension(
             policy=SpillPolicy(tpu_envs.SGLANG_L2_EXT_SPILL_POLICY.get()),
             page_size=page_size,
         ),
-        hashes=NodeHashes(tier=tier, page_size=page_size),
+        hashes=NodeHashes(tier=tier, page_size=page_size, times=times),
         clock=AgreedClock(),
         prefill_epoch=epoch,
+        times=times,
         swa_host_pool=swa_pool,
         window_pages=window_pages,
     )
@@ -212,15 +221,20 @@ def _move_bootstrapped(upstream: Callable, queue: Any, *args, **kwargs) -> Any:
         bool(queue.queue or scheduler.waiting_queue)
         or not scheduler.running_batch.is_empty()
     )
+    start = time.perf_counter()
     extension.spill.advance(serving=serving)
     extension.fill.advance(queue.queue, waiting_reqs=scheduler.waiting_queue)
+    before = time.perf_counter() - start
     bootstrapped = upstream(queue, *args, **kwargs)
+    start = time.perf_counter()
     # Core all-reduces the polls, so every rank bootstraps and drops the same
     # requests in a step and the tree inserts below are in step.
     for req in bootstrapped:
         extension.fill.insert_filled_prefix(req)
         extension.note_bootstrapped(req)
     extension.fill.drop_departed(queue.queue)
+    extension.ctx.times.add("step", before + time.perf_counter() - start)
+    extension.log_cpu()
     return bootstrapped
 
 

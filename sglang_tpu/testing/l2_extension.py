@@ -332,8 +332,10 @@ def prefill_extension(
     )
     from sglang_tpu.disaggregation.l2_extension.context import (
         AgreedClock,
+        CpuTimes,
         NodeHashes,
         PrefillL2Context,
+        TimedLockstep,
     )
     from sglang_tpu.disaggregation.l2_extension.decode_registry import (
         DecodeRegistry,
@@ -357,7 +359,8 @@ def prefill_extension(
     if swa is not None:
         swa.transfer = FakeByteTransfer(transfers, "10.0.0.1:7001", swa.page_num)
     channel.bind_host_pools(host, swa)
-    lockstep = RankLockstep()
+    times = CpuTimes()
+    lockstep = TimedLockstep(RankLockstep(), times)
     window_pages = radix_host_ops.window_tokens(cache, page_size) // page_size
     tier = (
         NativeHostTier(PythonCoreAsNative(cache))
@@ -380,9 +383,10 @@ def prefill_extension(
         ),
         index=RemoteIndex(window_pages=window_pages),
         policy=SpillFilter(policy=SpillPolicy(policy), page_size=page_size),
-        hashes=NodeHashes(tier=tier, page_size=page_size),
+        hashes=NodeHashes(tier=tier, page_size=page_size, times=times),
         clock=AgreedClock(),
         prefill_epoch=epoch,
+        times=times,
         swa_host_pool=swa,
         window_pages=window_pages,
     )
