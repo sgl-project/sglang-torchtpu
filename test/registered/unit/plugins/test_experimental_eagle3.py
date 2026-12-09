@@ -347,7 +347,12 @@ class TestExperimentalEagle3(CustomTestCase):
             real_batch_size=1,
         )
         key = torch.tensor([2])
-        batch = SimpleNamespace(req_pool_indices=key, sampling_info=sampling_info)
+        from sglang_tpu.host_metadata_cache import HostMetadataCache
+
+        worker._host_metadata_cache = HostMetadataCache()
+        batch = SimpleNamespace(
+            req_pool_indices=key, sampling_info=sampling_info, spec_info=None
+        )
 
         def bucket(rows):
             return TpuSpecWorker._bucket_state(
@@ -355,7 +360,9 @@ class TestExperimentalEagle3(CustomTestCase):
                 batch,
                 rows,
                 SimpleNamespace(
-                    req_pool_indices=pad_rows(key, rows), future_indices=key
+                    req_pool_indices=pad_rows(key, rows),
+                    req_pool_indices_cpu=pad_rows(key, rows),
+                    future_indices=key,
                 ),
             )
 

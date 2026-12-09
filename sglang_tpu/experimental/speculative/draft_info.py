@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 
@@ -17,6 +17,9 @@ from sglang.srt.runtime_context import (
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
 from sglang.srt.speculative.spec_utils import allocate_and_assign_decode_cache
 from sglang_tpu.dflash_utils_tpu import gather_dflash_candidate_window
+
+if TYPE_CHECKING:
+    from sglang.srt.managers.overlap_utils import FutureMap
 
 
 @dataclass
@@ -47,6 +50,9 @@ class HostPaddedDraftInput(SpecInput):
     # Device tensor read after the step's last KV write; the async result copy
     # copies it so the TPU KV free fence's copy_done covers every KV write.
     kv_fence_tail: torch.Tensor | None = None
+    # When set, _bucket_state gathers padded bonus_tokens and seq_lens directly
+    # from this FutureMap in one compiled op instead of two variable-bs gathers.
+    tpu_deferred_future_map: FutureMap | None = None
 
     def __post_init__(self):
         super().__init__(spec_input_type=self.SPEC_INPUT_TYPE)
