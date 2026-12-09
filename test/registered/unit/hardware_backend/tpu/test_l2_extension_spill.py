@@ -236,7 +236,8 @@ class SpillFixture:
         self.slab.step()
 
     def step(self, serving=True):
-        self.ext.spill.advance(serving=serving)
+        """A serving step starts spills; an idle one here only settles."""
+        self.ext.spill.advance(serving=serving, may_start=serving)
 
     def settle_slab(self):
         """The slab reads what it was asked to and answers."""
@@ -260,6 +261,20 @@ class TestSpillEngine(SpillFixture, CustomTestCase):
         node_hashes = self.ext.ctx.hashes.of(root_node(self.cache, 100))[1]
         self.assertTrue(self.ext.ctx.index.contains(node_hashes))
         self.assertEqual(self.ext.spill.stats["spilled_tokens"], 8)
+
+    def test_idle_engine_keeps_filling_the_frontier(self):
+        """The gaps between requests are when spills catch up with
+        evictions; spilling only while serving left most evictions unspilled
+        on TPU."""
+        self.grant()
+        self.ext.spill.advance(serving=False)
+        self.assertEqual(len(self.ext.spill._spills), 2)
+
+    def test_settle_only_step_starts_nothing(self):
+        """A paused engine or a memory release only settles what is in flight."""
+        self.grant()
+        self.ext.spill.advance(serving=False, may_start=False)
+        self.assertEqual(self.ext.spill._spills, {})
 
     def test_spilled_leaf_is_evicted_first_and_counts_as_covered(self):
         """Eviction prefers what decode DRAM holds, whatever its LRU age."""
