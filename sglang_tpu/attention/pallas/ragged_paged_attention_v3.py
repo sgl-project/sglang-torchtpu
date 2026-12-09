@@ -1338,6 +1338,21 @@ def _stationary_q_v2_process(
                         _emit_d2_mk(s_loc)
                     return
 
+                if (
+                    "unroll_up" in prefill_opts
+                    and num_s > 16
+                    and (num_s % 8 == 0 or num_s % 4 == 0)
+                ):
+                    d2_uk = 8 if (num_s % 8 == 0) else 4
+
+                    @pl.loop(0, num_s // d2_uk, unroll=False)
+                    def _up_mk_d2_u(sg):
+                        s0 = d2_uk * sg
+                        for sub in range(d2_uk):
+                            _emit_d2_mk(s0 + sub)
+
+                    return
+
                 @pl.loop(0, num_s, unroll=False)
                 def _up_mk_d2(s_loc):
                     _emit_d2_mk(s_loc)
