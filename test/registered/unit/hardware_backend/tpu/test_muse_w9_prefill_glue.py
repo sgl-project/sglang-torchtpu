@@ -10183,7 +10183,7 @@ def test_w70_sc_gather_and_own_storage_entry_rope() -> None:
                 (integration._build_rope_own_op(tp_sz)._init_fn, True),
                 (integration._build_rope_op(tp_sz)._init_fn, False),
             ):
-                for t_loc, expect_sc in ((512, False), (2048, is_own), (4096, is_own)):
+                for t_loc, expect_sc in ((512, False), (2048, True), (4096, True)):
                     jr = _jax_placeholders(
                         (
                             torch.empty((t_loc,), dtype=torch.int32),
@@ -10261,7 +10261,7 @@ def test_w71_rope_sc_xor1_ag_and_tp16_entry_tm64() -> None:
                 )
                 with jax._src.config.export_ignore_forward_compatibility(True):
                     m_r = fn_r.exported(*jr).mlir_module()
-                assert "sc_gather_p1_" not in m_r
+                assert ("sc_gather_p1_" in m_r) is (t_loc >= 1024), (tp_sz, t_loc)
                 has_xor1_ag = ("xor1_xytorus_ag_" in m_r) or ("xor1_xyztorus_ag_" in m_r)
                 assert has_xor1_ag is exp_xor1, (tp_sz, t_loc, exp_xor1)
 
@@ -10286,3 +10286,113 @@ def test_w71_rope_sc_xor1_ag_and_tp16_entry_tm64() -> None:
 
     integration._build_entry_op.cache_clear()
     integration._build_rope_op.cache_clear()
+
+
+def test_w72_rope_sc_gather_tp8_entry_tm64_and_own_storage() -> None:
+    """Verify w72 SC RoPE gather >=1024 (full + own), TP=8 <=4K entry tm=64, and _own_storage buffers."""
+    import ast
+    import pathlib
+    from unittest import mock
+
+    import jax
+    from jax.experimental import topologies
+    from jax.sharding import Mesh
+    import numpy as np
+    import torch
+    from sglang_tpu.muse_prefill_kernels import integration
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+    from sglang_tpu.pallas_jax_op import _jax_placeholders
+
+    topo = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1")
+    mesh_8 = Mesh(np.array(topo.devices).reshape(8), ("model",))
+    h_col = 8192 // 8
+    integration._build_entry_op.cache_clear()
+    integration._build_rope_op.cache_clear()
+    with (
+        mock.patch.dict(
+            os.environ,
+            {"SGLANG_TPU_MUSE_KERNEL_ENTRY_ASYNC_A2A": "1"},
+            clear=False,
+        ),
+        mock.patch("sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh", return_value=mesh_8),
+        mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+        mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
+        tpu_info_for_cpu_export(),
+    ):
+        fn_r = integration._build_rope_op(8)._init_fn
+        fn_ro = integration._build_rope_own_op(8)._init_fn
+        for t_loc, exp_sc_r, exp_sc_ro in (
+            (256, False, False),
+            (512, False, False),
+            (1024, True, False),
+            (2048, True, True),
+            (4096, True, True),
+        ):
+            jr = _jax_placeholders(
+                (
+                    torch.empty((t_loc,), dtype=torch.int32),
+                    torch.empty((131072, 128), dtype=torch.float32),
+                ),
+                mesh=fn_r.mesh,
+                partition_specs=fn_r.input_partition_specs,
+            )
+            jro = _jax_placeholders(
+                (
+                    torch.empty((t_loc,), dtype=torch.int32),
+                    torch.empty((131072, 128), dtype=torch.float32),
+                ),
+                mesh=fn_ro.mesh,
+                partition_specs=fn_ro.input_partition_specs,
+            )
+            with jax._src.config.export_ignore_forward_compatibility(True):
+                m_r = fn_r.exported(*jr).mlir_module()
+                m_ro = fn_ro.exported(*jro).mlir_module()
+            assert ("sc_gather_p1_" in m_r) is exp_sc_r, t_loc
+            assert ("sc_gather_p1_" in m_ro) is exp_sc_ro, t_loc
+
+        fn_e = integration._build_entry_op(201000, True, async_a2a=True, stream_bf16=True)._init_fn
+        for t_tot, exp_tm64 in ((1024, True), (4096, True), (8192, False), (65536, False)):
+            je = _jax_placeholders(
+                (
+                    torch.empty((t_tot,), dtype=torch.int32),
+                    torch.empty((202048, h_col), dtype=torch.bfloat16),
+                ),
+                mesh=fn_e.mesh,
+                partition_specs=fn_e.input_partition_specs,
+            )
+            with jax._src.config.export_ignore_forward_compatibility(True):
+                m_e = fn_e.exported(*je).mlir_module()
+            assert ("_a2a_tm64" in m_e) is exp_tm64, t_tot
+            assert ("_a2a_tm128" in m_e) is (not exp_tm64), t_tot
+
+    integration._build_entry_op.cache_clear()
+    integration._build_rope_op.cache_clear()
+
+    int_src = pathlib.Path(integration.__file__).read_text()
+    tree = ast.parse(int_src)
+    own_bufs: set[str] = set()
+    own_assigns: set[str] = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "register_buffer"
+            and len(node.args) >= 2
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+            and isinstance(node.args[1], ast.Call)
+            and isinstance(node.args[1].func, ast.Name)
+            and node.args[1].func.id == "_own_storage"
+        ):
+            own_bufs.add(node.args[0].value)
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "_own_storage"
+        ):
+            own_assigns.add(node.targets[0].id)
+    assert {"embed_col", "rope_cos_sin_128", "sin_sign"} <= own_bufs
+    assert {"a1_gain", "a1_inv_gain"} <= own_assigns

@@ -863,7 +863,7 @@ def pallas_entry_fused_a2a_norm(
     h_dim = tp_deg * h_col
     tm_cands = (
         (64, 32, 8)
-        if (tp_deg == 16 and t_shard <= 2048)
+        if ((tp_deg == 16 and t_shard <= 2048) or (tp_deg == 8 and t_shard <= 512))
         else (128, 64, 32, 8)
     )
     tm = next(t for t in tm_cands if t <= t_shard and t_shard % t == 0)
@@ -1366,7 +1366,20 @@ def sharded_rope_gather_128(
         sc_info = pltpu.get_tpu_info().sparse_core
     except Exception:
         sc_info = None
-    cs_local = cos_sin_128_table[pos_safe]
+    if (
+        sc_info is not None
+        and pos_safe.shape[0] >= 1024
+        and cos_sin_128_table.shape[1] == 128
+    ):
+        cs_local = _sc_gather_2d(
+            cos_sin_128_table,
+            pos_safe,
+            num_streams=2,
+            num_row_subchunks=16,
+            col_chunk_size=128,
+        )
+    else:
+        cs_local = cos_sin_128_table[pos_safe]
     if (
         sc_info is not None
         and tp_size in (8, 16)

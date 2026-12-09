@@ -3512,8 +3512,10 @@ class _LayerWeights(torch.nn.Module):
             if a1_variant == "v6_bf16kv":
                 g_clip = (w_norm.abs() * 0.5).clamp_min(1.0)
                 wqkvg, wqkvg_scale = _fp8_k_major(qg_raw.float() * g_clip[None, :])
-                a1_gain = (1.0 / g_clip).to(torch.bfloat16)[None, :].contiguous()
-                a1_inv_gain = (
+                a1_gain = _own_storage(
+                    (1.0 / g_clip).to(torch.bfloat16)[None, :].contiguous()
+                )
+                a1_inv_gain = _own_storage(
                     (float(kernel_a1.STATIC_A1_ACT_MULT) / g_clip)[None, :]
                     .float()
                     .contiguous()
@@ -3521,8 +3523,8 @@ class _LayerWeights(torch.nn.Module):
             else:
                 wqkvg, wqkvg_scale = _fp8_k_major(qg_raw)
                 g_safe = w_norm.abs().clamp_min(1.0).to(torch.bfloat16)
-                a1_gain = g_safe[None, :].contiguous()
-                a1_inv_gain = (
+                a1_gain = _own_storage(g_safe[None, :].contiguous())
+                a1_inv_gain = _own_storage(
                     (1.0 / g_safe.float()).to(torch.bfloat16)[None, :].contiguous()
                 )
             hybrid_buffers = {
@@ -3982,9 +3984,13 @@ class MusePrefillKernels(torch.nn.Module):
                 persistent=False,
             )
         # Interleaved pairs rotate as (x0 * cos - x1 * sin, x1 * cos + x0 * sin).
+        from sglang_tpu.fp8_moe import _own_storage
+
         self.register_buffer(
             "sin_sign",
-            torch.tensor([-1.0, 1.0], device=device).repeat(attn.head_dim // 2),
+            _own_storage(
+                torch.tensor([-1.0, 1.0], device=device).repeat(attn.head_dim // 2)
+            ),
             persistent=False,
         )
         self.entry_op = None
