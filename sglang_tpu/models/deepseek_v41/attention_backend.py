@@ -888,7 +888,11 @@ class DSV41TPUAttnBackend(AttentionBackend):
             keep[:-ring] &= (req[:-ring] != req[ring:]) | pad[ring:]
         write_pos = pos.masked_fill(~keep, -1)
         slots = state.translate_from_req_position_to_state_loc(req, write_pos)
-        buffer = getattr(state, "state_buffer", state.kv_score_buffer.kv_score)
+        buffer = (
+            state.state_buffer
+            if hasattr(state, "state_buffer")
+            else state.kv_score_buffer.kv_score
+        )
         values = torch.cat([kv, score], dim=-1)
         buffer.copy_(self.csa2_ops.write_rows(buffer, slots, values, carried.kv_score))
         return partner_kv, partner_score

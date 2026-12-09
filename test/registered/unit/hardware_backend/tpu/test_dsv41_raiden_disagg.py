@@ -915,6 +915,13 @@ class TestDSV41RaidenDisaggregation(CustomTestCase):
                 # no-op clear_request_scoped_state never leaks stale data.
                 d_state = decode_pool.get_attention_compress_states(layer.layer_id)
                 self.assertIsInstance(d_state, TPUPairStatePool)
+                with self.assertRaisesRegex(RuntimeError, "state_buffer"):
+                    _ = d_state.kv_score_buffer
+                with self.assertRaises(NotImplementedError):
+                    d_state.set_state_by_state_loc(
+                        torch.tensor([0], dtype=torch.int64),
+                        SimpleNamespace(kv_score=torch.zeros((1, 1024))),
+                    )
                 d_state.state_buffer[decode_req_idx].fill_(float("nan"))
 
                 def _run_step(backend, req_idx, start_pos, length, with_nan_pad=False):

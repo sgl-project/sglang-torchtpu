@@ -343,6 +343,16 @@ class DSV41TPUIndexerPool(DeepSeekV4IndexerPool):
         return int(get_tensor_size_bytes(self.k_pages)), 0
 
 
+class _InitOnlyKVScoreBuffer:
+    """No-op sink for ``CompressStatePool.__init__``'s initial ``clear()``."""
+
+    def __getitem__(self, _index):
+        return self
+
+    def clear(self) -> None:
+        pass
+
+
 class TPUPairStatePool(CompressStatePool):
     """Ratio-2 pending-pair state with one TPU-tile-aligned 3D block per req slot.
 
@@ -371,17 +381,30 @@ class TPUPairStatePool(CompressStatePool):
             ceil_div(int(ring_size), TPU_SUBLANE_ALIGN) * TPU_SUBLANE_ALIGN,
         )
         self.feat_stride = ceil_div(2 * self.head_dim, WORD_LANES) * WORD_LANES
-        super().__init__(
-            size=self.num_req_slots * int(ring_size),
-            ring_size=int(ring_size),
-            overlap=False,
-            head_dim=self.head_dim,
-            dtype=dtype,
-            device=device,
-            enable_memory_saver=enable_memory_saver,
-            ratio=ratio,
-            request_scoped=True,
-            online=False,
+        self._in_base_init = True
+        try:
+            super().__init__(
+                size=self.num_req_slots * int(ring_size),
+                ring_size=int(ring_size),
+                overlap=False,
+                head_dim=self.head_dim,
+                dtype=dtype,
+                device=device,
+                enable_memory_saver=enable_memory_saver,
+                ratio=ratio,
+                request_scoped=True,
+                online=False,
+            )
+        finally:
+            self._in_base_init = False
+
+    @property
+    def kv_score_buffer(self):
+        if self._in_base_init:
+            return _InitOnlyKVScoreBuffer()
+        raise RuntimeError(
+            "TPUPairStatePool stores ratio-2 pair state in state_buffer, not "
+            "kv_score_buffer; access state_buffer directly."
         )
 
     def _alloc_kv_score_buffer(
@@ -393,11 +416,6 @@ class TPUPairStatePool(CompressStatePool):
         buf[:, :, self.head_dim : 2 * self.head_dim].fill_(float("-inf"))
         assert buf._base is None and buf.dtype == dtype
         self.state_buffer = buf
-        # CompressStatePool.__init__ calls self.kv_score_buffer.clear(); keep a
-        # 1-row CPU placeholder so the base constructor never touches HBM state.
-        self.kv_score_buffer = KVAndScore(
-            torch.zeros((1, 2 * self.head_dim), dtype=dtype)
-        )
 
     def translate_from_req_position_to_state_loc(
         self, req_pool_indices: torch.Tensor, positions: torch.Tensor
@@ -416,10 +434,11 @@ class TPUPairStatePool(CompressStatePool):
         return KVAndScore(rows)
 
     def set_state_by_state_loc(self, state_loc: torch.Tensor, value: KVAndScore):
-        flat = self.state_buffer.view(-1, self.feat_stride)
-        valid = state_loc >= 0
-        if bool(valid.any()):
-            flat[state_loc[valid], : 2 * self.head_dim] = value.kv_score[valid]
+        del state_loc, value
+        raise NotImplementedError(
+            "TPUPairStatePool forbids eager in-place writes after Raiden "
+            "registration; update state_buffer through donated csa2_ops.write_rows."
+        )
 
     def get_kv_size_bytes(self) -> Tuple[int, int]:
         return int(get_tensor_size_bytes(self.state_buffer)), 0
