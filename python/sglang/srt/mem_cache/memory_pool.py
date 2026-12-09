@@ -1642,12 +1642,8 @@ class HybridReqToTokenPool(ReqToTokenPool):
         self.req_index_to_mamba_index_mapping: torch.Tensor = torch.zeros(
             req_pool_size, dtype=torch.int32, device=self.device
         )
-        # Host mirror kept in sync on every write/clear when slot IDs live on
-        # CPU (TPU), avoiding device gathers and blocking D2H readbacks.
-        self.req_index_to_mamba_index_mapping_cpu: Optional[torch.Tensor] = (
-            torch.zeros(req_pool_size, dtype=torch.int32, device="cpu")
-            if self.mamba_pool.slot_allocator_device == "cpu"
-            else None
+        self.req_index_to_mamba_index_mapping_cpu: torch.Tensor = torch.zeros(
+            req_pool_size, dtype=torch.int32, device="cpu"
         )
         # Compile the fixed-shape mapping write now rather than at serving time.
         self._write_mamba_index_mapping([], None)
@@ -1832,8 +1828,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
         super().clear()
         self.state.clear()
         self.req_index_to_mamba_index_mapping.zero_()
-        if self.req_index_to_mamba_index_mapping_cpu is not None:
-            self.req_index_to_mamba_index_mapping_cpu.zero_()
+        self.req_index_to_mamba_index_mapping_cpu.zero_()
         if self.enable_mamba_extra_buffer:
             self.req_index_to_mamba_ping_pong_track_buffer_mapping.zero_()
 
