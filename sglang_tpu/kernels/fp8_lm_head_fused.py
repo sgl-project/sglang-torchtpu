@@ -281,6 +281,7 @@ def _argmax_pack_and_ag(
     global_vocab_size: int,
     org_vocab_padded_count: int,
     added_width: int,
+    vreg_bv_bi=None,
 ) -> None:
     import jax.numpy as jnp
     from jax import lax
@@ -297,10 +298,8 @@ def _argmax_pack_and_ag(
 
         ch_base = ch * chunk_b
 
-        def _pack_strip(ist, _):
-            r_l = pl.multiple_of(ist * bm_v, bm_v)
-            bv = best_val_buf[pl.ds(ch_base + r_l, bm_v), :]
-            bi = best_idx_buf[pl.ds(ch_base + r_l, bm_v), :]
+        if vreg_bv_bi is not None and n_pack_chunks == 1:
+            bv, bi = vreg_bv_bi
             gid = _map_local_to_global_id(
                 bi,
                 me=me,
@@ -315,14 +314,35 @@ def _argmax_pack_and_ag(
                 axis=-1,
                 keepdims=True,
             )
-            pack_tmp_v[pl.ds(r_l, bm_v), :] = jnp.broadcast_to(rmax, (bm_v, 8))
-            pack_tmp_i[pl.ds(r_l, bm_v), :] = jnp.broadcast_to(rgid, (bm_v, 8))
-            return jnp.int32(0)
-
-        if n_st == 1:
-            _pack_strip(jnp.int32(0), jnp.int32(0))
+            pack_tmp_v[pl.ds(0, b_pad), :] = jnp.broadcast_to(rmax, (b_pad, 8))
+            pack_tmp_i[pl.ds(0, b_pad), :] = jnp.broadcast_to(rgid, (b_pad, 8))
         else:
-            lax.fori_loop(0, n_st, _pack_strip, jnp.int32(0))
+            def _pack_strip(ist, _):
+                r_l = pl.multiple_of(ist * bm_v, bm_v)
+                bv = best_val_buf[pl.ds(ch_base + r_l, bm_v), :]
+                bi = best_idx_buf[pl.ds(ch_base + r_l, bm_v), :]
+                gid = _map_local_to_global_id(
+                    bi,
+                    me=me,
+                    local_width=local_width,
+                    org_vocab_size=org_vocab_size,
+                    org_vocab_padded_count=org_vocab_padded_count,
+                    added_width=added_width,
+                )
+                rmax = jnp.max(bv, axis=-1, keepdims=True)
+                rgid = jnp.min(
+                    jnp.where(bv == rmax, gid, jnp.int32(0x7FFFFFFF)),
+                    axis=-1,
+                    keepdims=True,
+                )
+                pack_tmp_v[pl.ds(r_l, bm_v), :] = jnp.broadcast_to(rmax, (bm_v, 8))
+                pack_tmp_i[pl.ds(r_l, bm_v), :] = jnp.broadcast_to(rgid, (bm_v, 8))
+                return jnp.int32(0)
+
+            if n_st == 1:
+                _pack_strip(jnp.int32(0), jnp.int32(0))
+            else:
+                lax.fori_loop(0, n_st, _pack_strip, jnp.int32(0))
 
         v_t = pack_tmp_v[...].T
         i_t = pack_tmp_i[...].T
@@ -924,7 +944,7 @@ def _fp8_lm_head_argmax_kernel(
     tail_cols = vp % tn
     has_tail_512 = tail_cols == 512
     n_m = b_pad // bm_mxu
-    bm_v = min(bm_mxu, 256)
+    bm_v = 192 if bm_mxu == 384 else min(bm_mxu, 256)
     pack_bm_v = min(bm_mxu, 32)
     n_v = bm_mxu // bm_v
     added_width = local_width - org_vocab_padded_count
@@ -949,6 +969,7 @@ def _fp8_lm_head_argmax_kernel(
     )
     _prefetch_initial()
 
+    vreg_bv_bi = None
     lane_iota = lax.broadcasted_iota(jnp.int32, (1, 128), 1)
     if use_vreg_carry and bm_mxu <= 64 and n_m == 1:
         x_tile = x_ref[...]
@@ -1001,7 +1022,7 @@ def _fp8_lm_head_argmax_kernel(
             _prefetch_next(tile_idx, slot, has_next_prefetch)
             return next_state
 
-        best_val_buf[...], best_idx_buf[...] = _run_fp8_tile_schedule(
+        vreg_bv_bi = _run_fp8_tile_schedule(
             n_full_tiles=n_full_tiles,
             has_tail_512=has_tail_512,
             tn=tn,
@@ -1029,8 +1050,8 @@ def _fp8_lm_head_argmax_kernel(
             _wait_w(slot, cols_w)
             c_tile = pl.multiple_of(tile_idx * tn, tn)
             cur_sn = (
-                512
-                if (tn >= 2048 and bm_mxu == 128 and b_pad == 128 and cols_w % 512 == 0)
+                2048
+                if (tn >= 2048 and bm_mxu == 128 and b_pad == 128 and cols_w % 2048 == 0)
                 else (1024 if cols_w % 1024 == 0 else 512)
             )
             cur_subs = cols_w // cur_sn
@@ -1130,6 +1151,7 @@ def _fp8_lm_head_argmax_kernel(
         global_vocab_size=global_vocab_size,
         org_vocab_padded_count=org_vocab_padded_count,
         added_width=added_width,
+        vreg_bv_bi=vreg_bv_bi,
     )
 
 
@@ -1162,7 +1184,7 @@ def fp8_lm_head_argmax_jax(
         raise ValueError(f"Unsupported world_size={world_size}")
 
     b_pad = _pad_batch_pow2(tokens)
-    bm_mxu = 256 if b_pad == 256 else min(b_pad, 128)
+    bm_mxu = b_pad if b_pad in (256, 384) else min(b_pad, 128)
     eff_tn = _choose_eff_tn_with_tail512(
         vp, tn, allow_tail512=True, allow_any_tail512_mult=(tn >= 2048)
     )
@@ -1204,8 +1226,8 @@ def fp8_lm_head_argmax_jax(
         scratch_shapes=[
             vmem((2, h, eff_tn), w8k.dtype),
             vmem((8, 128), jnp.float32),
-            vmem((b_pad, 128), jnp.float32),
-            vmem((b_pad, 128), jnp.int32),
+            vmem((8, 128) if use_vreg_carry else (b_pad, 128), jnp.float32),
+            vmem((8, 128) if use_vreg_carry else (b_pad, 128), jnp.int32),
             vmem((128, 8), jnp.float32),
             vmem((128, 8), jnp.int32),
             vmem((pack_rows, 128), jnp.float32),
@@ -2975,11 +2997,7 @@ def fp8_lm_head_distributed_topk_jax(
         if k == 1:
             eff_argmax_tn = (
                 2048
-                if (
-                    local_width >= 20480
-                    and 32 < x.shape[0] <= 128
-                    and w8k.shape[1] >= 2048
-                )
+                if (64 < x.shape[0] <= 128 and w8k.shape[1] >= 2048)
                 else 1024
             ) if tn is None else tn
             return fp8_lm_head_argmax_jax(
