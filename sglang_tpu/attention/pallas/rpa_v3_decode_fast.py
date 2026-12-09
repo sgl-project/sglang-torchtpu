@@ -846,7 +846,18 @@ def parse_decode_fast_config(
                     if (
                         use_ring8k
                         or (kv_pack_bd4 and b_tokens is not None and b_tokens > 64)
-                        or (kv_pack_dense2 and b_tokens is not None and b_tokens >= 512)
+                        or (
+                            kv_pack_dense2
+                            and b_tokens is not None
+                            and (
+                                b_tokens >= 512
+                                or (
+                                    32 <= b_tokens <= 128
+                                    and 32768 <= kv_cap_tokens <= 229376
+                                    and not (toks_cfg & {"c2048", "c1024", "c512"})
+                                )
+                            )
+                        )
                     )
                     else 4
                 )
