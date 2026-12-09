@@ -546,9 +546,9 @@ class SRTPlatform(DeviceMixin):
         Return a page finer than ``full_page_size`` (it must divide it) only when
         every backend in ``attention_backends`` (the prefill, decode pair) looks up
         each window page through its own ``full_to_swa_index_mapping`` slot. A
-        backend that reads one slot per full page, such as the in-tree TPU RPA
-        backend, serves wrong window KV under a finer page. The pair is the
-        target's; a finer page refuses speculative decoding at startup.
+        backend that reads one slot per full page serves wrong window KV under a
+        finer page. The pair is the target's; a finer page refuses speculative
+        decoding at startup.
         """
         return full_page_size
 

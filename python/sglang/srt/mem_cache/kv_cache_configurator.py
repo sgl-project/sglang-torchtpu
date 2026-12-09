@@ -774,8 +774,8 @@ class KVCacheConfigurator:
 
     @property
     def swa_widening(self) -> int:
-        """How many allocator locations one per-rank SWA row stands for: TPU DCP
-        widens both hybrid sub-allocators by attn_dcp_size."""
+        """How many allocator locations one per-rank SWA row stands for:
+        attn_dcp_size on a platform whose DCP widens every KV pool."""
         if current_platform.dcp_shards_every_kv_pool():
             return get_parallel().attn_dcp_size
         return 1

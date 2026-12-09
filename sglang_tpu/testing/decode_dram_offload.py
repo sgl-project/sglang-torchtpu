@@ -279,6 +279,7 @@ def hybrid_cache(*, window=128):
     allocator.device = torch.device("cpu")
     allocator.page_size = HYBRID_PAGE
     allocator.swa_page_size = HYBRID_PAGE
+    allocator.finer_swa_pages = False
     allocator._swa_req_ring = False
     allocator.translate_loc_from_full_to_swa.side_effect = lambda indices: indices
     cache = UnifiedRadixCache(
