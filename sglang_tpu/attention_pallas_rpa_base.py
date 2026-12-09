@@ -70,6 +70,7 @@ from sglang_tpu.cp_forward import (
 from sglang_tpu.cp_layout import TpuCpHostLayout
 from sglang_tpu.envs import envs
 from sglang_tpu.host_metadata_cache import HostMetadataCache
+from sglang_tpu.host_page_table import get_or_create_page_table_mirror
 from sglang_tpu.kv_row_write import (
     get_write_rows_op,
     kv_write_segments,
@@ -1402,15 +1403,35 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         device: torch.device,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Build or reuse CPU and device ``page_indices`` across shared-pool backends."""
-        if self._host_metadata_cache is None:
+        mirror = (
+            get_or_create_page_table_mirror(
+                self.req_to_token_pool,
+                req_to_token,
+                pages_per_seq,
+                self._page_stride,
+            )
+            if req_to_token.device.type == "cpu"
+            else None
+        )
+
+        def _gather() -> torch.Tensor:
+            if mirror is not None:
+                return (
+                    mirror.table.index_select(0, req_pool_indices)
+                    .reshape(bs * pages_per_seq)
+                    .contiguous()
+                )
             page_cols = self._host_page_columns(pages_per_seq, self._page_stride)
             per_seq = req_to_token[req_pool_indices[:, None], page_cols[None, :]]
-            page_indices = (
+            return (
                 (per_seq // self._page_stride)
                 .to(torch.int32)
                 .reshape(bs * pages_per_seq)
                 .contiguous()
             )
+
+        if self._host_metadata_cache is None:
+            page_indices = _gather()
             return page_indices, page_indices.to(device, non_blocking=True)
 
         shared = getattr(self.req_to_token_pool, "_tpu_page_indices_cache", None)
@@ -1420,7 +1441,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
 
         pool_key = (id(req_to_token), pages_per_seq, self._page_stride, str(device))
         entry = shared.get(pool_key)
-        table_ver = req_to_token._version
+        table_ver = mirror.page_version if mirror is not None else req_to_token._version
         if entry is not None:
             cached_ver, cached_rows, cached_cpu, cached_dev, h2d_cache = entry
             if (
@@ -1430,17 +1451,14 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             ):
                 return cached_cpu, cached_dev
         else:
-            h2d_cache = HostMetadataCache()
+            h2d_cache = None if mirror is not None else HostMetadataCache()
 
-        page_cols = self._host_page_columns(pages_per_seq, self._page_stride)
-        per_seq = req_to_token[req_pool_indices[:, None], page_cols[None, :]]
-        page_indices = (
-            (per_seq // self._page_stride)
-            .to(torch.int32)
-            .reshape(bs * pages_per_seq)
-            .contiguous()
+        page_indices = _gather()
+        page_indices_dev = (
+            page_indices.to(device, non_blocking=True)
+            if mirror is not None
+            else h2d_cache.get_by_value("page_indices", page_indices, device)
         )
-        page_indices_dev = h2d_cache.get_by_value("page_indices", page_indices, device)
         shared[pool_key] = (
             table_ver,
             req_pool_indices.clone(),
