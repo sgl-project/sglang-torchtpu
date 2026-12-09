@@ -717,12 +717,14 @@ class TpuEnvs:
     # page. Arbitrary: a stored segment of two windows' length (window 4 pages)
     # carries one window; a smaller value holds more resume points.
     SGLANG_L2_EXT_DECODE_FULL_PAGES_PER_WINDOW_PAGE = EnvInt(8)
-    # Decode: cap on spill reads into the slab, in MB/s per host. About half
-    # of what spilling every prefill eviction took in serving.
-    SGLANG_L2_EXT_SPILL_RX_LIMIT_MBPS = EnvFloat(500.0)
+    # Decode: cap on spill reads into the slab, in MB/s per host. Measured on
+    # a TPU7x 1P1D pair at 8K/256 tokens, concurrency 16: from 500 to 2000
+    # (with the queue bound below from 1 to 4) spill coverage of host evictions
+    # rose from 51% to 87%, and TTFT p99 moved 1634 -> 1674 ms (one run each).
+    SGLANG_L2_EXT_SPILL_RX_LIMIT_MBPS = EnvFloat(2000.0)
     # Both roles: spills start only while this rank has at most this many P/D
     # KV transfers in flight.
-    SGLANG_L2_EXT_SPILL_PD_QUEUE_MAX = EnvInt(1)
+    SGLANG_L2_EXT_SPILL_PD_QUEUE_MAX = EnvInt(4)
     # Prefill: tokens at the cold end of the host tier kept already copied to
     # the decodes, so eviction never waits for a spill. About two minutes of
     # host evictions at a measured 17K tokens/s.
