@@ -3369,30 +3369,44 @@ def b1_moe_b2_rpad_k2_chip_sharded_jax(
     )
     eff_has_rope_b = bool(has_rope_b and not final_norm_only_b)
     eff_cfg = config
-    if eff_cfg is None and rows <= 128:
-        # Keep 2-scope K=2 (e.g. L60+L61 w20_k2 at B<=128) rolled with nc=1024 small-M even when
-        # E2E passes DECODE_UNROLL_STRIPS=1 (-1,136.5 KB IMEM, -4.4..-19.9 us across 1K/8K/256K).
+    if eff_cfg is None and rows <= 384:
+        # Keep 2-scope K=2 (e.g. L60+L61 w20_k2 at B<=384) rolled with strip_unroll_2x=True on
+        # B in {128,256,384} BF16 tm=64 (16, 64) (-41..-155 us, -81..-1,584 KB IMEM) even when
+        # E2E passes DECODE_UNROLL_STRIPS=1, while preserving W4A8 (LHS_FP8=1) at B>128.
         scale_block_k2 = _H // int(s1_a.shape[1])
         base_cfg = default_sparse_decode_config(rows, world_size, scale_block_k2)
-        safe_wm = (
-            base_cfg.weight_mode
-            if base_cfg.weight_mode in ("stream3", "half_n")
-            else ("stream3" if rows <= 64 else "half_n")
+        is_bf16_k256 = (
+            world_size in (8, 16)
+            and scale_block_k2 >= 256
+            and (not bool(getattr(base_cfg, "lhs_fp8", False)))
         )
-        k2_kw = {}
-        if hasattr(base_cfg, "nc1024_small_m"):
-            k2_kw["nc1024_small_m"] = True
-        if hasattr(base_cfg, "unroll_strips"):
-            k2_kw["unroll_strips"] = False
-        if hasattr(base_cfg, "strip_unroll_2x"):
-            k2_kw["strip_unroll_2x"] = False
-        eff_cfg = dataclasses.replace(
-            base_cfg,
-            weight_mode=safe_wm,
-            pair_rs=True,
-            bridge_ag=(world_size == 16) or base_cfg.bridge_ag,
-            **k2_kw,
-        )
+        if rows <= 128 or (is_bf16_k256 and rows in (256, 384)):
+            safe_wm = (
+                base_cfg.weight_mode
+                if base_cfg.weight_mode in ("stream3", "half_n")
+                else ("stream3" if rows <= 64 else "half_n")
+            )
+            k2_kw = {}
+            if hasattr(base_cfg, "nc1024_small_m"):
+                k2_kw["nc1024_small_m"] = False if (rows == 128 and is_bf16_k256) else True
+            if hasattr(base_cfg, "unroll_strips"):
+                k2_kw["unroll_strips"] = False
+            if hasattr(base_cfg, "strip_unroll_2x"):
+                k2_kw["strip_unroll_2x"] = bool(rows in (128, 256, 384) and is_bf16_k256)
+            if hasattr(base_cfg, "unroll_m16_gmm1"):
+                k2_kw["unroll_m16_gmm1"] = False
+            if hasattr(base_cfg, "unroll_m16_gmm2"):
+                k2_kw["unroll_m16_gmm2"] = False
+            if is_bf16_k256 and rows in (128, 256, 384):
+                k2_kw["tile_m"] = 64
+                k2_kw["m_buckets"] = (16, 64)
+            eff_cfg = dataclasses.replace(
+                base_cfg,
+                weight_mode=safe_wm,
+                pair_rs=True,
+                bridge_ag=(world_size == 16) or base_cfg.bridge_ag,
+                **k2_kw,
+            )
     v_slices_a = {nm: v_a_2d[0, off : off + w] for nm, off, w in layout}
     st = _prepare_chip_b1_moe_b2_setup(
         rank,
