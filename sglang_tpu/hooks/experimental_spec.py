@@ -175,6 +175,8 @@ def build_disagg_eagle_input(
     )
 
     assert is_experimental_chain(batch.spec_algorithm), batch.spec_algorithm
+    # When the carry seeder fuses GDN checkpoint-offset resets (mamba_slots_cpu
+    # is available), skip the separate checkpoint reset in _relay_disagg_seed.
     reset_checkpoints = True
     if pd_decode_draft_prefill():
         # The draft prompt pass writes the draft KV and the carry.
