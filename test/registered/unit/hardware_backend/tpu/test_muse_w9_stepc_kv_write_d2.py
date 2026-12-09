@@ -15908,6 +15908,174 @@ def test_w64_kn_tp16_b384_bf16_strip_unroll_2x_and_guards():
         assert cfg_g.unroll_strips is False, (tp, B, lhs, unr, ov, cfg_g)
 
 
+def test_w65_tp8_b384_bkv_ici_ie0_and_spg40_guards():
+    """Verify dec-moe-w65: TP=8 B=384 unlocks bkv_ici+ie0 (r_pair=96) and spg<=40 outer_b2_nobar when num_slots<=3."""
+    import gc
+    import inspect
+    import os
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, PartitionSpec as P
+
+    from sglang_tpu.kernels import decode_collective_bridges_w8 as w8
+    from sglang_tpu.muse_megakernel.decode import (
+        b1_moe_b2_k2_kernel as mkk2,
+        b1_moe_b2_kn_kernel as mkkn,
+    )
+
+    tpu_221 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
+    mesh8 = Mesh(np.array(sorted(tpu_221, key=lambda d: (d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    orig_pc = pl.pallas_call
+    orig_ag = w8._ag_chip_sharded_half_col_xor1
+    orig_b2 = w8._run_chip_b2_vmem_core
+    s = lambda sh, dt: jax.ShapeDtypeStruct(sh, dt)
+
+    def _run_case(B: int, pps: int, rm_swa: str, rm_ful: str, *, compile_aot: bool = False):
+        r_pair = B // 4
+        K, o_in, qkv_c, gate_c, e_loc, n_rep, phys = 60, 1024, 1280, 1024, 32, 4, 256
+        v_cols = ((sum(w for _, _, w in mkk2.step_c_vecs_f32_layout(pre_cols=2048, post_cols=4096, qkv_cols=qkv_c, gate_cols=gate_c)) + 127) // 128) * 128
+        args_kn = (
+            s((1,), jnp.int32), s((r_pair, 8192), jnp.float32), s((B, o_in), jnp.bfloat16), s((K, 4), jnp.int32),
+            s((B,), jnp.int32), s((B * pps,), jnp.int32), s((B * pps,), jnp.int32),
+            s((B + 1,), jnp.int32), s((B + 1,), jnp.int32), s((3,), jnp.int32), s((3,), jnp.int32),
+            s((K, 8192, 4096), jnp.float8_e4m3fn), s((K, 8192, 2048), jnp.float8_e4m3fn), s((K, 8192, 256), jnp.bfloat16),
+            s((K, e_loc, 512, 8192), jnp.uint32), s((K, e_loc, 16, 8192), jnp.bfloat16),
+            s((K, e_loc, 512, 4096), jnp.uint32), s((K, e_loc, 16, 4096), jnp.bfloat16),
+            s((K, 4096, 4096), jnp.float8_e4m3fn), s((K, 8192, qkv_c), jnp.float8_e4m3fn), s((K, 8192, gate_c), jnp.float8_e4m3fn),
+            s((K, 2, v_cols), jnp.float32), s((45, 516, phys, 1, 4, 128), jnp.float8_e4m3fn), s((15, 516, phys, 1, 4, 128), jnp.float8_e4m3fn),
+            s((B, 2, 128), jnp.float32), s((K, 4), jnp.float32),
+            s((K, n_rep, 512, 8192), jnp.uint32), s((K, n_rep, 16, 8192), jnp.bfloat16),
+            s((K, n_rep, 512, 4096), jnp.uint32), s((K, n_rep, 16, 4096), jnp.bfloat16),
+            s((K, 4, n_rep * 8), jnp.int32),
+        )
+        seen_pc, seen_b2, seen_ag = [], [], []
+
+        def _spy_pc(fn, *pa, **pkw):
+            if hasattr(fn, "keywords") and "outer_b2_nobar" in fn.keywords:
+                seen_pc.append(dict(fn.keywords))
+            return orig_pc(fn, *pa, **pkw)
+
+        def _spy_b2(*ba, **bkw):
+            seen_b2.append({
+                "after_qkv_epi_fn": bkw.get("after_qkv_epi_fn") is not None,
+                "during_in_ici_fn": bkw.get("during_in_ici_fn") is not None,
+                "during_in_ici_early": bool(bkw.get("during_in_ici_early", False)),
+                "force_tp8_during_ici_early": bool(bkw.get("force_tp8_during_ici_early", True)),
+            })
+            return orig_b2(*ba, **bkw)
+
+        def _spy_ag(*aa, **akw):
+            seen_ag.append(bool(akw.get("during_ici_early", False)))
+            return orig_ag(*aa, **akw)
+
+        env = {
+            "SGLANG_TPU_KV_PACK_DENSE2": "1",
+            "SGLANG_TPU_KV_PACK_BD4": "0",
+            "SGLANG_TPU_MUSE_MK_STEP_C_LARGE_B": "1",
+            "SGLANG_TPU_MUSE_KERNEL_COMPACT_FP4_QBLOCK": "512",
+            "SGLANG_TPU_MUSE_KERNEL_COMPACT_K256_SCALES": "1",
+            "SGLANG_TPU_MUSE_KERNEL_BLOCK256_SCALES": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_FAST": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_GS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_STATIC_HOLDER_MASK": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_RB16": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_PAIR_RS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_RETURN_SHARDED": "0",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_SPARSE_BRIDGE64": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_B16_SPARSE": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_UNROLL_STRIPS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "0",
+        }
+        with (
+            mock.patch.dict(os.environ, env),
+            mock.patch.object(pl, "pallas_call", side_effect=_spy_pc),
+            mock.patch.object(w8, "_run_chip_b2_vmem_core", side_effect=_spy_b2),
+            mock.patch.object(w8, "_ag_chip_sharded_half_col_xor1", side_effect=_spy_ag),
+            jax.set_mesh(mesh8),
+        ):
+            lowered = jax.jit(jax.shard_map(
+                lambda *a: mkkn.b1_moe_b2_rpad_kn_chip_sharded_jax(
+                    *a[:24], cos_sin_step=a[24], free_params_stack=a[25],
+                    rep_w1_stack=a[26], rep_s1_stack=a[27], rep_w2_stack=a[28], rep_s2_stack=a[29],
+                    replica_meta_stack=a[30], world_size=8, swa_has_rope=True, ful_has_rope=False,
+                    rpa_mode_str_swa=rm_swa, rpa_mode_str_ful=rm_ful,
+                    kv_pack_dense2=True, kv_pack_bd4=False, replica_cost_mode="tiles", allow_large_b=True,
+                )[:2],
+                mesh=mesh8, in_specs=(P(),) * len(args_kn), out_specs=(P(), P()), check_vma=False,
+            )).trace(*args_kn).lower(lowering_platforms=("tpu",))
+            imem_kb = None
+            if compile_aot:
+                comp = lowered.compile()
+                imem_kb = comp.memory_analysis().generated_code_size_in_bytes / 1024.0
+                del comp
+        jax.clear_caches()
+        gc.collect()
+        return seen_pc[0], seen_b2, seen_ag, imem_kb
+
+    rm_b8s2 = "w8,noadapt,hoistkv,g4k,foldcol,batch8,s2,swanoz,noquest"
+    rm_s3 = "w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4,s3,swanoz,noquest"
+    rm_8k = "w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4,swanoz,noquest"
+    rm_8k_s4 = "w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4,s4,swanoz,noquest"
+    rm_1k = "w8,batchfull,g4k,foldcol,pbf16,batch2,batch4,swanoz,noquest"
+
+    # 0. Shared w8._run_chip_b2_vmem_core defaults force_tp8_during_ici_early=True (preserves non-KN/K2/B>=512).
+    assert inspect.signature(w8._run_chip_b2_vmem_core).parameters["force_tp8_during_ici_early"].default is True
+
+    # 1. TP=8 B=384 8K (pps=32, slot_pg=32) w/ w101 slots<=3: outer_b2_nobar=True, bkv_ici=True, ie0=False, IMEM < 4800KB.
+    pc_8k_s3, b2_8k_s3, ag_8k_s3, im_8k_s3 = _run_case(384, 32, rm_b8s2, rm_s3, compile_aot=True)
+    assert pc_8k_s3["outer_b2_nobar"] is True
+    assert all(
+        (not b["after_qkv_epi_fn"])
+        and b["during_in_ici_fn"]
+        and (not b["during_in_ici_early"])
+        and (not b["force_tp8_during_ici_early"])
+        for b in b2_8k_s3
+    )
+    assert all(e is False for e in ag_8k_s3)
+    assert im_8k_s3 is not None and im_8k_s3 < 4800.0, f"Expected <4800KB IMEM (3-bkt cand80 cfg), got {im_8k_s3:.1f}KB"
+
+    # 2. TP=8 B=384 8K w/ s4 (num_slots=4, slot_pg=32 > 20): outer_b2_nobar stays False, bkv_ici=True, ie0=False.
+    pc_8k_s4, b2_8k_s4, ag_8k_s4, _ = _run_case(384, 32, rm_8k_s4, rm_8k_s4)
+    assert pc_8k_s4["outer_b2_nobar"] is False
+    assert all(
+        (not b["after_qkv_epi_fn"])
+        and b["during_in_ici_fn"]
+        and (not b["during_in_ici_early"])
+        and (not b["force_tp8_during_ici_early"])
+        for b in b2_8k_s4
+    )
+    assert all(e is False for e in ag_8k_s4)
+
+    # 3. TP=8 B=384 1K: outer_b2_nobar=True, bkv_ici=True, ie0=False.
+    pc_1k, b2_1k, ag_1k, _ = _run_case(384, 5, rm_1k, rm_1k)
+    assert pc_1k["outer_b2_nobar"] is True
+    assert all(
+        (not b["after_qkv_epi_fn"])
+        and b["during_in_ici_fn"]
+        and (not b["during_in_ici_early"])
+        and (not b["force_tp8_during_ici_early"])
+        for b in b2_1k
+    )
+    assert all(e is False for e in ag_1k)
+
+    # 4. Guard: TP=8 B=256 (r_pair=64, tile_m=128 under FAST_B64=4) preserves after_qkv_epi_fn on SWA
+    #    and w8 forced during_ici_early=True (force_tp8_during_ici_early=True), and keeps short_cfg on after_qkv_epi_fn.
+    _, b2_256, ag_256, _ = _run_case(256, 20, rm_8k, rm_8k)
+    assert any(b["after_qkv_epi_fn"] and (not b["during_in_ici_fn"]) for b in b2_256)
+    assert all((not b["during_in_ici_fn"]) and b["force_tp8_during_ici_early"] for b in b2_256)
+    assert all(e is True for e in ag_256)
+    rm_c16k = "w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4,c16k,swanoz,noquest"
+    _, b2_256_sh, _, _ = _run_case(256, 64, rm_c16k, rm_c16k)
+    assert any(b["after_qkv_epi_fn"] and (not b["during_in_ici_fn"]) for b in b2_256_sh)
+
+
 def test_wave66_w80_kn_y1_y3a_2g_and_statx_fallback():
     """Verify w80: Y1+Y3a_2g shared swabatch Interpret parity (0 races), K=60 IMEM bounds, and statx 1/16 fallback."""
     import dataclasses
@@ -18650,7 +18818,9 @@ def test_wave79_w90_aj2_tp8_outer_b2_nobar_and_sh64_guard():
     s = jax.ShapeDtypeStruct
     orig_pc = pl.pallas_call
 
-    def _run_tp8(B: int, pps_swa: int, pps_ful: int, *, lhs: int = 0, quest: bool = False, compile_aot: bool = True):
+    def _run_tp8(
+        B: int, pps_swa: int, pps_ful: int, *, lhs: int = 0, quest: bool = False, rm_extra: str = "", compile_aot: bool = True
+    ):
         tp, K, n_rep = 8, 60, 4
         r_pair = B // (tp // 2)
         o_in, qkv_c, gate_c, e_loc, phys = 1024, 1280, 1024, 32, 256
@@ -18658,7 +18828,7 @@ def test_wave79_w90_aj2_tp8_outer_b2_nobar_and_sh64_guard():
             (sum(w for _, _, w in mkk2.step_c_vecs_f32_layout(pre_cols=2048, post_cols=4096, qkv_cols=qkv_c, gate_cols=gate_c)) + 127)
             // 128
         ) * 128
-        rm_s = "tp8,w8,batchfull,g4k,foldcol,pbf16,batch2,batch4,dense2,swanoz"
+        rm_s = "tp8,w8,batchfull,g4k,foldcol,pbf16,batch2,batch4,dense2,swanoz" + rm_extra
         rm_f = f"{rm_s},quest_sub,quest48" if quest else rm_s
         args_kn = (
             s((1,), jnp.int32), s((r_pair, 8192), jnp.float32), s((B, o_in), jnp.bfloat16), s((K, 4), jnp.int32),
@@ -18729,16 +18899,18 @@ def test_wave79_w90_aj2_tp8_outer_b2_nobar_and_sh64_guard():
         gc.collect()
         return seen_pc[0][0]
 
-    # 1. AJ-2 TP=8 matrix: B=256 (1K & 8K/1K split), B=384 (1K lhs0 & statx) enable outer_b2_nobar <= 63.00M;
-    #    B=384 8K/1K (slot_pg=32 > 20) & Quest stay False.
+    # 1. AJ-2 TP=8 matrix: B=256 (1K & 8K/1K split), B=384 (1K lhs0 & statx, and 8K/1K w/ num_slots<=3)
+    #    enable outer_b2_nobar <= 63.00M; B=384 8K/1K w/ s4 (num_slots==4, slot_pg=32 > 20) & Quest stay False.
     assert _run_tp8(256, 5, 5, lhs=0)["outer_b2_nobar"] is True
     assert _run_tp8(256, 5, 32, lhs=0)["outer_b2_nobar"] is True
     kw_384_1k = _run_tp8(384, 5, 5, lhs=0)
     assert kw_384_1k["outer_b2_nobar"] is True and len(kw_384_1k["step_b3_scope3_shapes"]) == 5
     kw_384_stx = _run_tp8(384, 5, 5, lhs=1)
     assert kw_384_stx["outer_b2_nobar"] is True and len(kw_384_stx["step_b3_scope3_shapes"]) == 5
-    kw_384_8k = _run_tp8(384, 5, 32, lhs=0, compile_aot=False)
-    assert kw_384_8k["outer_b2_nobar"] is False and len(kw_384_8k["step_b3_scope3_shapes"]) == 7
+    kw_384_8k = _run_tp8(384, 5, 32, lhs=0)
+    assert kw_384_8k["outer_b2_nobar"] is True and len(kw_384_8k["step_b3_scope3_shapes"]) == 5
+    kw_384_8k_s4 = _run_tp8(384, 5, 32, lhs=0, rm_extra=",s4", compile_aot=False)
+    assert kw_384_8k_s4["outer_b2_nobar"] is False and len(kw_384_8k_s4["step_b3_scope3_shapes"]) == 7
     assert _run_tp8(384, 5, 64, lhs=0, quest=True, compile_aot=False)["outer_b2_nobar"] is False
 
     # 2. _maybe_forward_step_c_kn cleanly skips (returns None, no ValueError) when n_tok < shared64 group size.

@@ -9658,6 +9658,7 @@ def _run_chip_b2_vmem_core(
     defer_stream_store_wait: bool = False,
     during_in_ici_fn=None,
     during_in_ici_early: bool = False,
+    force_tp8_during_ici_early: bool = True,
     next_in_fp8_act_scale: float | None = None,
     compact_imem: bool = False,
     rope_active=None,
@@ -9846,7 +9847,10 @@ def _run_chip_b2_vmem_core(
         during_d2d2_fn=d2d2_cb,
         r_pair_in=r_pair,
         copy_local_from_pair=use_pair_copy,
-        during_ici_early=(during_in_ici_early or (world_size == 8 and r_pair >= 32)),
+        during_ici_early=(
+            during_in_ici_early
+            or (force_tp8_during_ici_early and world_size == 8 and r_pair >= 32)
+        ),
         compact_imem=compact_imem,
     )
 
