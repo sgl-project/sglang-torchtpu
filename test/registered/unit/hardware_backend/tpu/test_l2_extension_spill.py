@@ -390,7 +390,8 @@ class TestSpillEngine(SpillFixture, CustomTestCase):
 
     def test_no_spill_while_the_prefill_sends_pd_kv(self):
         self.grant()
-        self.mgr._send_reads = {1: {"1"}, 2: {"2"}}
+        busy = self.ext.spill._pd_queue_max + 1
+        self.mgr._send_reads = {i: {str(i)} for i in range(busy)}
         self.step()
         self.assertEqual(self.ext.spill._spills, {})
         self.assertEqual(self.ext.spill.stats["paced_pd"], 1)
