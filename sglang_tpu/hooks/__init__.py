@@ -20,7 +20,6 @@ from sglang_tpu.hooks.all_gather_via_all_reduce import (
 )
 from sglang_tpu.hooks.attn_residual import register_attn_residual_ops
 from sglang_tpu.hooks.attn_tp import device_supports_input_scattered
-from sglang_tpu.hooks.bf16_moe_gmm_layout import hook_specs as bf16_moe_gmm_layout_hooks
 from sglang_tpu.hooks.cpu_pinning import bind_rank_cpu_set, pin_scheduler_main_thread
 from sglang_tpu.hooks.dflash_mla import (
     dflash_mla_head_dims,
@@ -125,6 +124,7 @@ from sglang_tpu.models.inkling2_small.hooks import (
     inkling2_attn_backend,
     inkling2_swa_kv_pool,
 )
+from sglang_tpu.rl.bf16_moe_gmm_layout import hook_specs as bf16_moe_gmm_layout_hooks
 from sglang_tpu.rl.fp8_reload import hook_specs as fp8_reload_hooks
 
 logger = logging.getLogger(__name__)

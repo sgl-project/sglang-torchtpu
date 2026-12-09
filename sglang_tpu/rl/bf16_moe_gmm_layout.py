@@ -9,7 +9,7 @@ Why: core's TPU branch of UnquantizedFusedMoEMethod pads only the intermediate
      weight reloads.
 How: AROUND UnquantizedFusedMoEMethod.process_weights_after_loading and
      .restore_weights_before_loading: a gpt-oss (swigluoai) layer takes
-     sglang_tpu.moe.bf16_gmm_layout; every other layer takes the original.
+     sglang_tpu.rl.bf16_gmm_layout; every other layer takes the original.
 Upstream PR or issue: not filed.
 Remove when: UnquantizedFusedMoEMethod's weight post-processing and restore
      dispatch to the platform.
@@ -23,7 +23,7 @@ _UNQUANT_MOE = "sglang.srt.layers.quantization.unquant.UnquantizedFusedMoEMethod
 
 
 def process_after_load(original_fn, self, layer):
-    from sglang_tpu.moe.bf16_gmm_layout import (
+    from sglang_tpu.rl.bf16_gmm_layout import (
         prepare_bf16_gmm_experts,
         uses_bf16_gmm_layout,
     )
@@ -35,7 +35,7 @@ def process_after_load(original_fn, self, layer):
 
 
 def restore_before_load(original_fn, self, layer):
-    from sglang_tpu.moe.bf16_gmm_layout import (
+    from sglang_tpu.rl.bf16_gmm_layout import (
         restore_bf16_gmm_experts,
         uses_bf16_gmm_layout,
     )

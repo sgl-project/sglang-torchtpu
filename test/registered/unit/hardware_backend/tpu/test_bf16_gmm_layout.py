@@ -13,8 +13,8 @@ import torch
 from torch.nn.parameter import Parameter
 
 from sglang.test.test_utils import CustomTestCase
-from sglang_tpu.hooks import bf16_moe_gmm_layout as hooks
-from sglang_tpu.moe import bf16_gmm_layout
+from sglang_tpu.rl import bf16_gmm_layout
+from sglang_tpu.rl import bf16_moe_gmm_layout as hooks
 
 EXPERTS, HIDDEN, INTER, PADDED_INTER = 2, 40, 24, 128
 ALPHA, LIMIT = 1.702, 7.0
