@@ -550,6 +550,7 @@ def _select_fused_rs_block_sizes(
             fp8_direct_write=fp8_direct_write,
         )
     )
+    _short_b256 = False
     if (
         envs.SGLANG_TPU_MUSE_KERNEL_SHORT_PREFILL_TILES.get()
         and is_quantized
@@ -558,17 +559,36 @@ def _select_fused_rs_block_sizes(
         and 4096 <= size_m <= 16384
         and jax.dtypes.itemsize_bits(w1_dtype) in (4, 32)
     ):
-        # EP=8 1K (M=8192, 32+ local experts/chip, ~32 rows/expert avg) with
-        # block-256/512 scales wins ~62-78 us/L using tile_m=64 + row buckets
-        # instead of 128-row padding while keeping quant_block_size=16 & EP=16 at 128.
-        _ep8_1k_tm64 = (
+        # EP=8/16 512-tok (M=4096) & 1K (M=8192) with block>=256 scales:
+        # M=4096 (~9-16 rows/expert avg) wins ~34-47% using tile_m=32 + row buckets;
+        # M=8192 (~16-32 rows/expert avg) wins ~9-13% using tile_m=64 + row buckets,
+        # while keeping quant_block_size=16, active K256 decode/prefill, and M=16384 at 128.
+        _short_k256_active = quant_block_size == 256 and (
+            (
+                size_m <= _BLOCKDIAG_MAX_SIZE_M
+                and (
+                    envs.SGLANG_TPU_MUSE_KERNEL_BLOCK256_SCALES.get()
+                    or 0 < envs.SGLANG_TPU_MUSE_KERNEL_K256_DECODE_TILES.get() <= size_m
+                )
+            )
+            or (
+                size_m > _BLOCKDIAG_MAX_SIZE_M
+                and envs.SGLANG_TPU_MUSE_KERNEL_K256_PREFILL_TILES.get()
+            )
+        )
+        _short_b256 = (
             quant_block_size is not None
             and quant_block_size >= 256
-            and size_m == 8192
-            and size_group >= 32
+            and size_group >= 16
+            and not _short_k256_active
+        )
+        _short_tm = (
+            32
+            if (_short_b256 and size_m == 4096)
+            else (64 if (_short_b256 and size_m == 8192) else 128)
         )
         tile_m, tile_k1, tile_n1, tile_k2, tile_n2, num_w1_bufs, num_w2_bufs = (
-            64 if _ep8_1k_tm64 else 128,
+            _short_tm,
             4096,
             2048,
             4096,
@@ -738,6 +758,7 @@ def _select_fused_rs_block_sizes(
         decode_tiles
         and is_quantized
         and not fp8_direct_write
+        and not (_short_b256 and size_m == 4096)
         and envs.SGLANG_TPU_MUSE_KERNEL_K256_DECODE_TILES.get() <= size_m
         and size_m <= _BLOCKDIAG_MAX_SIZE_M
         and jax.dtypes.itemsize_bits(w1_dtype) in (4, 32)  # fp4, or fp4 packed in int32
@@ -2731,10 +2752,12 @@ def kernel_main_fused_rs(
         and tile_m <= 128
         and (tile_n1 <= 1024 or tile_m <= 64)
     )
-    _ep8_1k_tm64_bkt = (
-        tile_m == 64
-        and dims.size_m == 8192
-        and dims.size_group >= 32
+    _short_prefill_bkt = (
+        (
+            (tile_m == 32 and dims.size_m == 4096)
+            or (tile_m == 64 and dims.size_m == 8192)
+        )
+        and dims.size_group >= 16
         and dims.quant_block_size is not None
         and dims.quant_block_size >= 256
     )
@@ -2742,7 +2765,7 @@ def kernel_main_fused_rs(
         block_scatter
         and 4096 <= dims.size_m < 16384
         and envs.SGLANG_TPU_MUSE_KERNEL_SHORT_PREFILL_TILES.get()
-        and not _ep8_1k_tm64_bkt
+        and not _short_prefill_bkt
     )
     _USE_BUCKETS = (
         len(M_BUCKETS) > 1
@@ -5527,6 +5550,41 @@ def gmm_v2_fused_rs(
             )
         )
     )
+    _short_k256_active_g = (
+        jax.dtypes.itemsize_bits(w1.dtype) in (4, 32)
+        and rhs1_quant_block_size == 256
+        and rhs2_quant_block_size == 256
+        and (
+            (
+                size_m <= _BLOCKDIAG_MAX_SIZE_M
+                and (
+                    envs.SGLANG_TPU_MUSE_KERNEL_BLOCK256_SCALES.get()
+                    or 0 < envs.SGLANG_TPU_MUSE_KERNEL_K256_DECODE_TILES.get() <= size_m
+                )
+            )
+            or (
+                size_m > _BLOCKDIAG_MAX_SIZE_M
+                and envs.SGLANG_TPU_MUSE_KERNEL_K256_PREFILL_TILES.get()
+            )
+        )
+    )
+    _short_prefill_lhsc = (
+        envs.SGLANG_TPU_MUSE_KERNEL_SHORT_PREFILL_TILES.get()
+        and is_quantized
+        and jax.dtypes.itemsize_bits(w1.dtype) in (4, 32)
+        and not fp8_direct_write
+        and not fp4_w4a16_eff
+        and not _short_k256_active_g
+        and (size_k1, aligned_n1, size_k2, aligned_n2) == (4096, 8192, 4096, 4096)
+        and rhs1_quant_block_size is not None
+        and rhs1_quant_block_size >= 256
+        and rhs2_quant_block_size is not None
+        and rhs2_quant_block_size >= 256
+        and (
+            (size_m == 4096 and size_group >= 16)
+            or (size_m == 8192 and ep_size >= 16 and size_group >= 16)
+        )
+    )
     use_lhs_fp8_cache = (
         is_quantized
         and not use_w2_prequant_cache
@@ -5534,6 +5592,7 @@ def gmm_v2_fused_rs(
             has_ext_lhs_scales
             or has_static_fp8_lhs
             or size_m >= _PREFILL_TILES_MIN_SIZE_M
+            or _short_prefill_lhsc
         )
         and (
             has_ext_lhs_scales
@@ -5566,7 +5625,10 @@ def gmm_v2_fused_rs(
     )
     _g2a_val = (
         int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_GATHER_2AHEAD.get() or 0)
-        if size_m > _BLOCKDIAG_MAX_SIZE_M
+        if (
+            size_m > _BLOCKDIAG_MAX_SIZE_M
+            or (size_m == 4096 and block_scatter and _short_prefill_lhsc)
+        )
         else 0
     )
     _rot_rs_val = (
@@ -5659,6 +5721,11 @@ def gmm_v2_fused_rs(
             and act_fn == "silu"
             and not use_w2_prequant_cache
             and use_lhs_fp8_cache
+            and (
+                has_ext_lhs_scales
+                or has_static_fp8_lhs
+                or size_m >= _PREFILL_TILES_MIN_SIZE_M
+            )
             and (_eo_raw_g2 == 0 or _eo4_eligible_g2)
             and padded_k1 == tile_k1
             and size_k2 == tile_k2 == (size_n1 // 2)
@@ -6421,6 +6488,7 @@ def gmm_v2_fused_rs(
         f"{f'-tlp{_tlp_val}k{_tlp_kstep}' if _tlp_val > 0 else ''}"
         f"{f'-sw{_sw_val}' if _sw_val > 0 else ''}"
         f"{f'-eo{eff_eo_mode}' if eff_eo_mode > 0 else ''}"
+        f"{'-lhsc' if _short_prefill_lhsc else ''}"
         f"{_kc_tag}"
         f"{_sfp8_tag}"
     )

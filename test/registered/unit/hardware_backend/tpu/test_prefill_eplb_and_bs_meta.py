@@ -1115,7 +1115,7 @@ class TestPrefillEplbAndBsMeta(CustomTestCase):
             )
         )
 
-        def pick(size_m: int, size_group: int, qbs: int):
+        def pick(size_m: int, size_group: int, qbs: int, ep_size: int = 8):
             bs = _select_fused_rs_block_sizes(
                 size_m=size_m,
                 size_k1=4096,
@@ -1123,8 +1123,8 @@ class TestPrefillEplbAndBsMeta(CustomTestCase):
                 size_k2=4096,
                 size_n2=4096,
                 size_group=size_group,
-                size_lhs_group=8 * size_group,
-                ep_size=8,
+                size_lhs_group=ep_size * size_group,
+                ep_size=ep_size,
                 out_dtype=jnp.bfloat16,
                 w1_dtype=jnp.float4_e2m1fn,
                 w2_dtype=jnp.float4_e2m1fn,
@@ -1143,38 +1143,67 @@ class TestPrefillEplbAndBsMeta(CustomTestCase):
                 bs.num_w2_bufs,
             )
 
-        # Default-off stays at tile_m=128 even with qbs=512:
+        # Default-off stays away from w87 short-prefill tile_m=32/64 overrides even with qbs=512:
+        self.assertEqual(pick(4096, 16, 512, 16)[0], 64)
         self.assertEqual(pick(8192, 32, 512)[0], 128)
 
         with envs.SGLANG_TPU_MUSE_KERNEL_SHORT_PREFILL_TILES.override(True):
-            # EP=8 1K (M=8192, size_group>=32) w/ qbs>=256 uses tile_m=64:
-            for g in (32, 36, 38, 40):
-                for qbs in (256, 512):
-                    self.assertEqual(
-                        pick(8192, g, qbs), (64, 4096, 2048, 4096, 2048, 2, 2)
-                    )
-            # EP=16 1K (size_group<32), EP=8 512/2K (M!=8192), and qbs=16 stay at 128:
-            for g in (16, 24):
-                self.assertEqual(
-                    pick(8192, g, 512), (128, 4096, 2048, 4096, 2048, 2, 2)
-                )
-            for m in (4096, 16384):
-                self.assertEqual(pick(m, 32, 512), (128, 4096, 2048, 4096, 2048, 2, 2))
+            # EP=8/16 512-tok (M=4096, size_group>=16) w/ qbs>=256 uses tile_m=32:
+            for ep, groups in ((8, (32, 36)), (16, (16, 24))):
+                for g in groups:
+                    for qbs in (256, 512):
+                        self.assertEqual(
+                            pick(4096, g, qbs, ep),
+                            (32, 4096, 2048, 4096, 2048, 2, 2),
+                        )
+            # EP=8/16 1K (M=8192, size_group>=16) w/ qbs>=256 uses tile_m=64:
+            for ep, groups in ((8, (32, 36, 38, 40)), (16, (16, 24))):
+                for g in groups:
+                    for qbs in (256, 512):
+                        self.assertEqual(
+                            pick(8192, g, qbs, ep),
+                            (64, 4096, 2048, 4096, 2048, 2, 2),
+                        )
+            # M=16384, size_group<16, decode k256, and qbs=16 stay at 128:
+            self.assertEqual(pick(16384, 32, 512), (128, 4096, 2048, 4096, 2048, 2, 2))
+            self.assertEqual(pick(4096, 8, 512), (128, 4096, 2048, 4096, 2048, 2, 2))
+            self.assertEqual(pick(4096, 32, 16), (128, 4096, 2048, 4096, 2048, 2, 2))
             self.assertEqual(pick(8192, 32, 16), (128, 4096, 2048, 4096, 2048, 2, 2))
+            with envs.SGLANG_TPU_MUSE_KERNEL_BLOCK256_SCALES.override(True):
+                self.assertEqual(pick(4096, 32, 256), (128, 4096, 2048, 4096, 2048, 2, 2))
+            with envs.SGLANG_TPU_MUSE_KERNEL_K256_DECODE_TILES.override(4096):
+                self.assertEqual(pick(4096, 32, 256), (128, 4096, 2048, 4096, 2048, 2, 2))
+            with envs.SGLANG_TPU_MUSE_KERNEL_K256_PREFILL_TILES.override(True):
+                self.assertEqual(pick(8192, 32, 256), (128, 4096, 2048, 4096, 2048, 2, 2))
+            # Live Wave-9 E2E flags set BLOCK256_SCALES + K256_DECODE_TILES=512 + DECODE_GMM_TILES
+            # alongside qbs=512; short-prefill tile_m=32/64 must remain active for qbs=512:
+            with (
+                envs.SGLANG_TPU_MUSE_KERNEL_BLOCK256_SCALES.override(True),
+                envs.SGLANG_TPU_MUSE_KERNEL_K256_DECODE_TILES.override(512),
+                envs.SGLANG_TPU_MUSE_KERNEL_DECODE_GMM_TILES.override("128,4096,2048,4096,2048,2,2"),
+            ):
+                self.assertEqual(pick(4096, 32, 512, 8), (32, 4096, 2048, 4096, 2048, 2, 2))
+                self.assertEqual(pick(8192, 32, 512, 8), (64, 4096, 2048, 4096, 2048, 2, 2))
+                self.assertEqual(pick(8192, 24, 512, 16), (64, 4096, 2048, 4096, 2048, 2, 2))
 
-            # Verify kernel trace sets tile_m=64 on EP=8 1K (sg>=32, qbs=512) vs
-            # tile_m=128 on EP=16 1K (sg=24, qbs=512), and passes fused_dims
-            # matching _ep8_1k_tm64_bkt (size_m=8192, size_group>=32, qbs>=256).
+            # Verify kernel trace sets tile_m/use_lhs_fp8_cache/gather_2ahead_mode across
+            # EP=8/16 M=4096/8192 vs guards (qbs=16, EP=8 M=8192 keeps static g2a=6 without lhsc):
             from sglang_tpu.pallas_export import tpu_info_for_cpu_export
 
-            captured_kw: list[dict] = []
+            captured_traces: list[tuple[str, dict]] = []
 
             def _capture_pallas(fn, *args, name="", **kwargs):
-                del name, args, kwargs
-                captured_kw.append(fn.keywords)
-                return lambda *a, **kw: jnp.zeros((1024, 4096), jnp.bfloat16)
+                del args, kwargs
+                captured_traces.append((name, fn.keywords))
+                tok_n = fn.keywords["fused_dims"].size_m // 8 // fn.keywords["ep_size"]
+                return lambda *a, **kw: jnp.zeros((tok_n * 8, 32, 128), jnp.bfloat16)
 
             with (
+                envs.SGLANG_TPU_MUSE_KERNEL_BLOCK256_SCALES.override(True),
+                envs.SGLANG_TPU_MUSE_KERNEL_K256_DECODE_TILES.override(512),
+                envs.SGLANG_TPU_MUSE_KERNEL_DECODE_GMM_TILES.override("128,4096,2048,4096,2048,2,2"),
+                envs.SGLANG_TPU_MUSE_KERNEL_GMM_GATHER_2AHEAD.override(6),
+                envs.SGLANG_TPU_MUSE_KERNEL_FP4_LHS_QBS.override(4096),
                 patch("jax.experimental.pallas.pallas_call", side_effect=_capture_pallas),
                 patch(
                     "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
@@ -1183,31 +1212,38 @@ class TestPrefillEplbAndBsMeta(CustomTestCase):
                 tpu_info_for_cpu_export(),
                 jax.default_device(jax.devices("cpu")[0]),
             ):
-                for sg in (36, 24):
+                for ep, sg, t_loc, qbs, tm in (
+                    (16, 24, 32, 512, 32),   # EP=16 M=4096 -> tm=32 + lhsc + g2a=6
+                    (8, 36, 64, 512, 32),    # EP=8 M=4096 -> tm=32 + lhsc + g2a=6
+                    (16, 24, 64, 512, 64),   # EP=16 M=8192 -> tm=64 + lhsc + g2a=6
+                    (8, 36, 128, 512, 64),   # EP=8 M=8192 -> tm=64, no lhsc
+                    (16, 24, 32, 16, 128),   # EP=16 M=4096 qbs=16 guard -> tm=128, g2a=0
+                ):
+                    m_tot = ep * t_loc * 8
+                    n_sb = 4096 // qbs
                     gmm_v2_fused_rs.trace(
-                        jax.ShapeDtypeStruct((1024, 4096), jnp.bfloat16),
+                        jax.ShapeDtypeStruct((t_loc, 4096), jnp.bfloat16),
                         jax.ShapeDtypeStruct((sg, 4096, 8192), jnp.float4_e2m1fn),
                         jax.ShapeDtypeStruct((sg, 4096, 4096), jnp.float4_e2m1fn),
-                        jax.ShapeDtypeStruct((8 * sg,), jnp.int32),
-                        jax.ShapeDtypeStruct((8192,), jnp.int32),
-                        jax.ShapeDtypeStruct((8192,), jnp.int32),
-                        w1_scale=jax.ShapeDtypeStruct((sg, 8, 8192), jnp.bfloat16),
-                        w2_scale=jax.ShapeDtypeStruct((sg, 8, 4096), jnp.bfloat16),
+                        jax.ShapeDtypeStruct((ep * sg,), jnp.int32),
+                        jax.ShapeDtypeStruct((m_tot,), jnp.int32),
+                        jax.ShapeDtypeStruct((m_tot,), jnp.int32),
+                        w1_scale=jax.ShapeDtypeStruct((sg, n_sb, 8192), jnp.bfloat16),
+                        w2_scale=jax.ShapeDtypeStruct((sg, n_sb, 4096), jnp.bfloat16),
                         w1_global_scale=jax.ShapeDtypeStruct((sg, 2), jnp.float32),
                         w2_global_scale=jax.ShapeDtypeStruct((sg,), jnp.float32),
-                        output_size=1024,
-                        topk_indices=jax.ShapeDtypeStruct((8192,), jnp.int32),
-                        ep_size=8,
+                        output_size=ep * t_loc,
+                        topk_indices=jax.ShapeDtypeStruct((m_tot,), jnp.int32),
+                        ep_size=ep,
                         ep_axis_name="model",
                         max_num_gm=jax.ShapeDtypeStruct((1,), jnp.int32),
-                        caller_tile_m=64 if sg >= 32 else 128,
+                        caller_tile_m=tm,
                         top_k=8,
+                        block_scatter=True,
                     )
-            self.assertEqual([k["tile_m"] for k in captured_kw], [64, 128])
-            self.assertEqual(captured_kw[0]["fused_dims"].size_group, 36)
-            self.assertEqual(captured_kw[0]["fused_dims"].quant_block_size, 512)
-            self.assertEqual(captured_kw[1]["fused_dims"].size_group, 24)
-            self.assertEqual(captured_kw[1]["fused_dims"].quant_block_size, 512)
+            self.assertEqual([kw["tile_m"] for _, kw in captured_traces], [32, 32, 64, 64, 128])
+            self.assertEqual([kw["gather_2ahead_mode"] for _, kw in captured_traces], [6, 6, 6, 6, 0])
+            self.assertEqual(["-lhsc" in nm for nm, _ in captured_traces], [True, True, True, False, False])
 
     def test_sortfree_scatter_and_mode3_match_sorted_routing(self):
         ep, e_loc, topk, t = 8, 32, 8, 2048
