@@ -9897,6 +9897,37 @@ def _run_chip_b2_vmem_core(
         ]
         return xk_chunks, n_t3d, kt3d, k_st3d
 
+    def _dot_packed3d_bm128(w_buf, s_ref, dst_ref, n_cols: int) -> None:
+        from jax.experimental import pallas as pl
+
+        n_t3d = next_in_vmem.shape[1]
+        kt3d = 4 if (n_t3d % 4 == 0) else (2 if (n_t3d % 2 == 0) else 1)
+        k_st3d = kt3d * 512
+        cn = 0
+        while cn < n_cols:
+            rem = n_cols - cn
+            cw = 512 if rem >= 512 else min(256, rem)
+            c_sl = pl.ds(cn, cw)
+            acc = jnp.zeros((rows, cw), dtype=jnp.float32)
+            for t0 in range(0, n_t3d, kt3d):
+                xk = pltpu.bitcast(next_in_vmem[:, pl.ds(t0, kt3d), :], jnp.float8_e4m3fn).reshape(
+                    rows, k_st3d
+                )
+                acc = acc + jnp.dot(
+                    xk,
+                    w_buf[pl.ds(t0 * 512, k_st3d), c_sl],
+                    preferred_element_type=jnp.float32,
+                )
+            dst_ref[:, c_sl] = (acc * _col_scale_2d(s_ref, c_sl, cw)).astype(dst_ref.dtype)
+            cn += cw
+
+    use_packed3d_bm128 = (
+        next_in_is_packed_3d
+        and rows == 128
+        and next_in_vmem.shape[0] == rows
+        and (next_in_vmem.shape[1] * 512) == hidden_b2
+    )
+
     def _dot_with_xk_chunks(xk_chunks, n_t3d: int, kt3d: int, k_st3d: int, w_buf, s_ref, dst_ref, n_cols: int) -> None:
         from jax.experimental import pallas as pl
 
@@ -9958,6 +9989,8 @@ def _run_chip_b2_vmem_core(
     elif use_xk_cache and qkv_cols >= 1024 and qkv_cols % 128 == 0:
         xk_chunks_q, n_t3d_q, kt3d_q, k_st3d_q = _unpack_xk_chunks()
         _dot_with_xk_chunks(xk_chunks_q, n_t3d_q, kt3d_q, k_st3d_q, w_qkv_buf, next_s_qkv_ref, qkv_dst, qkv_cols)
+    elif use_packed3d_bm128 and qkv_cols >= 128 and qkv_cols % 128 == 0:
+        _dot_packed3d_bm128(w_qkv_buf, next_s_qkv_ref, qkv_dst, qkv_cols)
     else:
         _dot_fp8_scaled_to_ref(
             next_in_vmem, w_qkv_buf, next_s_qkv_ref, 0, qkv_dst, 0,
@@ -10018,6 +10051,8 @@ def _run_chip_b2_vmem_core(
     elif use_xk_cache and gate_cols >= 1024 and gate_cols % 128 == 0:
         xk_chunks_g, n_t3d_g, kt3d_g, k_st3d_g = _unpack_xk_chunks()
         _dot_with_xk_chunks(xk_chunks_g, n_t3d_g, kt3d_g, k_st3d_g, w_gate_buf, next_s_gate_ref, gate_dst, gate_cols)
+    elif use_packed3d_bm128 and gate_cols >= 128 and gate_cols % 128 == 0:
+        _dot_packed3d_bm128(w_gate_buf, next_s_gate_ref, gate_dst, gate_cols)
     else:
         _dot_fp8_scaled_to_ref(
             next_in_vmem, w_gate_buf, next_s_gate_ref, 0, gate_dst, 0,
