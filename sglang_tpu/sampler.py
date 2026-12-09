@@ -15,6 +15,7 @@ from sglang.srt.compilation.compiled_op import compiled_op
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.logprob_processor import LogprobResult, OutputLogprobProcessor
 from sglang.srt.layers.sampler import (
+    SGLANG_RETURN_ORIGINAL_LOGPROB,
     SYNC_TOKEN_IDS_ACROSS_TP,
     Sampler,
     _SamplingMaskCapture,
@@ -504,19 +505,26 @@ class _DeviceParamCache:
         return replace(info, sampling_params_on_cpu=False, **params)
 
 
+def _only_sampled_token_logprob(top_logprobs_nums, token_ids_logprobs) -> bool:
+    return not any(x > 0 for x in top_logprobs_nums) and all(
+        x is None for x in token_ids_logprobs
+    )
+
+
 def _sampled_token_logprobs(
-    logprobs: torch.Tensor, batch_next_token_ids: torch.Tensor
+    values: torch.Tensor, batch_next_token_ids: torch.Tensor, *, from_probs=False
 ) -> torch.Tensor:
     """Gather each row's sampled-token logprob, clamped like the full-row path.
 
-    The clamp is elementwise, so clamping after the gather returns the values
-    the full-vocabulary clamp would; the region runs as one program.
+    The log and the clamp are elementwise, so applying them after the gather
+    returns the values the full-vocabulary ops would; the region is one program.
     """
-    with fused_eager_ops(logprobs.device.type == "tpu") as fused:
-        token_logprobs = (
-            torch.gather(logprobs, 1, batch_next_token_ids.view(-1, 1))
-            .squeeze(1)
-            .clamp(min=torch.finfo(logprobs.dtype).min)
+    with fused_eager_ops(values.device.type == "tpu") as fused:
+        token_values = torch.gather(values, 1, batch_next_token_ids.view(-1, 1))
+        if from_probs:
+            token_values = torch.log(token_values)
+        token_logprobs = token_values.squeeze(1).clamp(
+            min=torch.finfo(values.dtype).min
         )
     if fused:
         submit((token_logprobs,))
@@ -537,9 +545,7 @@ class TpuOutputLogprobProcessor(OutputLogprobProcessor):
         token_ids_logprobs: List[List[int]],
         batch_next_token_ids: torch.Tensor,
     ) -> LogprobResult:
-        if any(x > 0 for x in top_logprobs_nums) or any(
-            x is not None for x in token_ids_logprobs
-        ):
+        if not _only_sampled_token_logprob(top_logprobs_nums, token_ids_logprobs):
             return super().compute_logprobs(
                 logprobs, top_logprobs_nums, token_ids_logprobs, batch_next_token_ids
             )
@@ -615,6 +621,25 @@ class TpuSampler(Sampler):
 
         # No global TopK: sample from the full-vocabulary logits instead.
         if not logits_output.has_next_token_global_top_k:
+            if return_logprob and self._sampled_logprob_from_probs(
+                sampling_info, top_logprobs_nums, token_ids_logprobs
+            ):
+                token_ids = super().forward(
+                    logits_output,
+                    sampling_info,
+                    False,
+                    top_logprobs_nums,
+                    token_ids_logprobs,
+                    positions,
+                )
+                # The base sampler writes the probs over the logits in place.
+                probs = logits_output.next_token_logits
+                LogprobResult(
+                    token_logprobs=_sampled_token_logprobs(
+                        probs, token_ids, from_probs=True
+                    )
+                ).write_output_to(logits_output)
+                return token_ids
             token_ids = super().forward(
                 logits_output,
                 sampling_info,
@@ -640,6 +665,20 @@ class TpuSampler(Sampler):
         batch_next_token_ids = batch_next_token_ids.to(torch.int64)
         self._sync_token_ids_across_tp(batch_next_token_ids, sampling_info)
         return batch_next_token_ids
+
+    def _sampled_logprob_from_probs(
+        self, sampling_info, top_logprobs_nums, token_ids_logprobs
+    ) -> bool:
+        """Whether the base sampler would return log(probs) and only the sampled
+        token's column is read, so the full-vocabulary log can be skipped."""
+        return (
+            not sampling_info.is_all_greedy
+            and sampling_info.sampling_mask_batch_indices is None
+            and not self.enable_deterministic
+            and self.rl_on_policy_target is None
+            and not SGLANG_RETURN_ORIGINAL_LOGPROB
+            and _only_sampled_token_logprob(top_logprobs_nums, token_ids_logprobs)
+        )
 
     def _sync_token_ids_across_tp(
         self, batch_next_token_ids: torch.Tensor, sampling_info: SamplingBatchInfo
