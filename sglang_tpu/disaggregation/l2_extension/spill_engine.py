@@ -55,15 +55,19 @@ from sglang_tpu.envs import envs as tpu_envs
 
 logger = logging.getLogger(__name__)
 
-# Arbitrary: nodes one step may start spilling.
-MAX_BATCH = 8
+# Arbitrary: nodes one step may start spilling (a cold leaf brings its
+# single-child ancestors along, so a batch holds a few whole runs).
+MAX_BATCH = 32
 # Arbitrary: on a hybrid model, spill from the cold end of the window LRU
 # first once the SWA host pool could take only this many more windows, since
 # window pressure evicts whole host leaves too.
 _SWA_PRESSURE_WINDOWS = 8
-# Arbitrary: host leaves one scan looks at, at most, and bootstrap steps
-# between scans; a scan orders every host leaf.
+# Arbitrary: host leaves one scan looks at, at most. A scan orders every
+# host leaf, so it runs at most every _SCAN_INTERVAL_MS of agreed clock while
+# the engine serves, and every _SCAN_INTERVAL_STEPS steps of an idle engine,
+# whose steps are cheap.
 _SCAN_LIMIT = 4096
+_SCAN_INTERVAL_MS = 250
 _SCAN_INTERVAL_STEPS = 8
 # Arbitrary: steps between rechecks of a decode only some ranks hold.
 _PARTIAL_RECHECK_STEPS = 64
@@ -88,6 +92,9 @@ class _Candidate(msgspec.Struct, frozen=True):
     pages: List[int]
     swa_pages: List[int]
     hint: int
+    # An ancestor of the candidate before it in the batch: it goes to the same
+    # decode, so a resume through both reads from one.
+    follows: bool = False
 
     def fingerprint(self) -> Tuple[int, int]:
         payload = msgspec.msgpack.encode(
@@ -176,6 +183,9 @@ class PrefillSpillEngine:
         self._loads: Dict[int, int] = {}
         self._steps = 0
         self._agree_steps = 0
+        # Agreed wall clock in ms at the last reduction, and at the last scan.
+        self._now_ms = 0
+        self._last_scan_ms = 0
         self.stats = dict.fromkeys(
             (
                 "spills",
@@ -267,19 +277,24 @@ class PrefillSpillEngine:
 
     def advance(self, *, serving: bool, may_start: bool = True) -> None:
         """Every bootstrap step, every rank, from replicated state only.
-        Spills settle every step while the engine serves or has any in flight;
-        new ones start every ``_SCAN_INTERVAL_STEPS`` steps, idle or not, since
-        the gaps between requests are when the frontier catches up. An idle
-        engine with a full frontier starts none and goes idle; a flush waits
-        for the spills in flight (is_fully_idle). ``may_start=False`` only
-        settles (a paused engine, a memory release)."""
+        Spills settle every step while the engine serves or has any in flight.
+        New ones start on the scan cadence, idle or not, since the gaps
+        between requests are when the frontier catches up. An idle engine
+        with a full frontier starts none and goes idle; a flush waits for the
+        spills in flight (is_fully_idle). ``may_start=False`` only settles (a
+        paused engine, a memory release)."""
         self._registry.heartbeat()
         self._steps += 1
-        scan = may_start and self._steps % _SCAN_INTERVAL_STEPS == 0
-        if not (serving or scan or self._spills or self._quarantine):
+        idle_scan = (
+            may_start and not serving and self._steps % _SCAN_INTERVAL_STEPS == 0
+        )
+        if not (serving or idle_scan or self._spills or self._quarantine):
             return
         self._agree_and_settle()
-        if scan:
+        if may_start and (
+            idle_scan or self._now_ms - self._last_scan_ms >= _SCAN_INTERVAL_MS
+        ):
+            self._last_scan_ms = self._now_ms
             self._start_agreed_batch()
         log_stats(self._stats_line(), "spill", self._last_log)
 
@@ -289,13 +304,14 @@ class PrefillSpillEngine:
         decodes = list(self._registry.agreed)
         spills = list(self._spills.values())
         now = time.monotonic()
-        row = [int(time.time()), int(self._registry.changed())]
+        row = [int(time.time() * 1000), int(self._registry.changed())]
         row += [self._registry.pd_load(d) for d in decodes]
         for spill in spills:
             row += self._local_outcome(spill, now)
         row += [int(now - q.since > self._quarantine_s) for q in self._quarantine]
         low, high = self._lockstep.min_max(row)
-        self._ctx.clock.now = low[0]
+        self._now_ms = low[0]
+        self._ctx.clock.now = low[0] // 1000
         self._agree_steps += 1
         # A decode only some ranks hold is rechecked now and then even when no
         # view changed, so its shares can be given back.
@@ -315,7 +331,7 @@ class PrefillSpillEngine:
         expired = low[pos:]
         self._release_quarantine([bool(x) for x in expired])
         if changed:
-            self._apply_decode_changes(*self._registry.resync(now=low[0]))
+            self._apply_decode_changes(*self._registry.resync(now=low[0] // 1000))
 
     def _local_outcome(self, spill: _Spill, now: float) -> List[int]:
         """[settled, stored, timed out] on this rank. Settled once the decode
@@ -459,36 +475,73 @@ class PrefillSpillEngine:
         busy = {id(s.candidate.node) for s in self._spills.values()}
         frontier = 0
         candidates: List[_Candidate] = []
-        for node in self._cold_leaves():
+        for leaf in self._cold_leaves():
             if frontier >= self._spill_ahead or len(candidates) >= MAX_BATCH:
                 break
-            if id(node) in busy:
+            if id(leaf) in busy:
                 continue
-            hashes = self._hashes.of(node)
-            if hashes is None or not hashes[1]:
+            leaf_hashes = self._hashes.of(leaf)
+            if leaf_hashes is None or not leaf_hashes[1]:
                 continue
-            first_page, node_hashes = hashes
-            path_tokens = (first_page + len(node_hashes)) * self._page_size
-            stored = self._index.contains(node_hashes)
-            if stored and self._index.resumes_at(node_hashes[-1]):
-                frontier += len(node.key.token_ids)
-                continue
+            path_tokens = (leaf_hashes[0] + len(leaf_hashes[1])) * self._page_size
             if not self._policy.eligible(
-                node, path_tokens=path_tokens, now=self._ctx.clock.now
+                leaf, path_tokens=path_tokens, now=self._ctx.clock.now
             ):
                 continue
-            frontier += len(node.key.token_ids)
-            candidate = self._candidate(node, first_page, node_hashes, path_tokens)
-            # Stored already, but with no window at this node's end: spilled
-            # again only to add that resume point, if host RAM still has it.
-            if candidate is None or (stored and not candidate.swa_pages):
-                continue
-            cost = len(candidate.pages) + len(candidate.swa_pages)
-            if cost > budget:
-                break
-            budget -= cost
-            candidates.append(candidate)
+            # The leaf, then the single-child ancestors of the same run: a
+            # parent becomes a leaf only as its child is evicted, too late to
+            # spill it then.
+            for follows, node in enumerate(self._run_of(leaf, busy)):
+                frontier += len(node.key.token_ids)
+                candidate = self._unspilled(node, hint=self._served_by.get(leaf, 0))
+                if candidate is None:
+                    continue
+                cost = len(candidate.pages) + len(candidate.swa_pages)
+                # The first spill may exceed the budget: it could never start.
+                if cost > budget and (candidates or self._spills):
+                    return candidates
+                budget -= cost
+                candidates.append(
+                    msgspec.structs.replace(candidate, follows=bool(follows))
+                )
+                if len(candidates) >= MAX_BATCH:
+                    return candidates
         return candidates
+
+    def _run_of(self, leaf: Any, busy: set) -> List[Any]:
+        """The leaf and its ancestors up to the first one that is shared,
+        not in host RAM, still being written to it, or being spilled."""
+        root = self._cache.tree_core.root_node
+        run = [leaf]
+        node = leaf.parent
+        while (
+            node is not root
+            and len(node.children) == 1
+            and id(node) not in busy
+            and node.component_data[ComponentType.FULL].host_value is not None
+            and node.write_through_pending_id is None
+        ):
+            run.append(node)
+            node = node.parent
+        return run
+
+    def _unspilled(self, node: Any, *, hint: int) -> Optional[_Candidate]:
+        """The node as a spill candidate; None if it is stored already, with
+        its resume point when it has one."""
+        hashes = self._hashes.of(node)
+        if hashes is None or not hashes[1]:
+            return None
+        first_page, node_hashes = hashes
+        stored = self._index.contains(node_hashes)
+        if stored and self._index.resumes_at(node_hashes[-1]):
+            return None
+        path_tokens = (first_page + len(node_hashes)) * self._page_size
+        candidate = self._candidate(node, first_page, node_hashes, path_tokens)
+        # Stored already, but with no window at this node's end: spilled
+        # again only to add that resume point, if host RAM still has it.
+        if candidate is None or (stored and not candidate.swa_pages):
+            return None
+        return msgspec.structs.replace(candidate, hint=hint)
 
     def _cold_leaves(self):
         """Host leaves coldest first: the end of the window LRU first under
@@ -547,15 +600,17 @@ class PrefillSpillEngine:
             hint=self._served_by.get(node, 0),
         )
 
-    def _place(self, candidate: _Candidate) -> Optional[int]:
-        """The serving decode while it has room, else the decode with the
-        most room, then the least P/D load."""
+    def _place(self, candidate: _Candidate, run_decode: Optional[int]) -> Optional[int]:
+        """The decode the rest of the run went to (``run_decode``), else the
+        serving decode, while it has room; else the decode with the most room,
+        then the least P/D load."""
         pages, swa_pages = len(candidate.pages), len(candidate.swa_pages)
         decodes = self._index.decodes()
-        if candidate.hint in decodes:
-            free, swa_free = self._index.free_pages(candidate.hint)
-            if free >= pages and swa_free >= swa_pages:
-                return candidate.hint
+        for preferred in (run_decode, candidate.hint):
+            if preferred in decodes:
+                free, swa_free = self._index.free_pages(preferred)
+                if free >= pages and swa_free >= swa_pages:
+                    return preferred
         if not decodes:
             return None
         return min(
@@ -567,8 +622,10 @@ class PrefillSpillEngine:
         """Allocate slots, lock and register each node's pages, then send the
         spills every rank could register."""
         spills = []
+        previous = None
         for candidate in candidates:
-            decode = self._place(candidate)
+            decode = self._place(candidate, previous if candidate.follows else None)
+            previous = decode
             slots = (
                 self._index.alloc(
                     decode, len(candidate.pages), len(candidate.swa_pages)

@@ -62,9 +62,10 @@ class FillFixture:
 
     def setUp(self):
         # Scan for candidates in every step, not every few.
-        scans = patch.object(spill_engine, "_SCAN_INTERVAL_STEPS", 1)
-        scans.start()
-        self.addCleanup(scans.stop)
+        for name, value in (("_SCAN_INTERVAL_STEPS", 1), ("_SCAN_INTERVAL_MS", 0)):
+            scans = patch.object(spill_engine, name, value)
+            scans.start()
+            self.addCleanup(scans.stop)
         self.network = FakeNetwork()
         self.transfers = ByteTransfers()
         self.clock = FakeClock()
