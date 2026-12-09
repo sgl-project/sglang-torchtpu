@@ -1277,6 +1277,21 @@ def _stationary_q_v2_process(
                     )
 
             if use_mk128 and (not use_unroll_up or (use_bd4_sq1_fast and num_s > 16)):
+                if use_bd4_sq1_fast and use_unroll_up and num_s > 16:
+                    unroll_k = (
+                        8
+                        if (num_s % 8 == 0)
+                        else (4 if (num_s % 4 == 0) else 1)
+                    )
+                    if unroll_k > 1:
+                        @pl.loop(0, num_s // unroll_k, unroll=False)
+                        def _up_mk_bd4_u(sg):
+                            s0 = unroll_k * sg
+                            for sub in range(unroll_k):
+                                _emit_bd4_slice(s0 + sub)
+
+                        return
+
                 @pl.loop(0, num_s, unroll=False)
                 def _up_mk_bd4(s_loc):
                     _emit_bd4_slice(s_loc)
@@ -2368,25 +2383,49 @@ def _stationary_q_v2_process(
                         (6, 4, "ring"),
                     )
                 else:
+                    is_lin_prefix_kcat = (
+                        sliding_window is None
+                        and use_k64
+                        and not interpret
+                        and isinstance(h_base, int)
+                        and h_base == 0
+                    )
                     bl_r = (
-                        4
-                        if (
-                            ring_covers_all
-                            and ring_total_slices >= 8
-                            and (n_h % 4) == 0
-                            and (
-                                sliding_window is None
-                                or (
-                                    n_h == 8
-                                    and isinstance(h_base, int)
-                                    and h_base == 0
+                        32
+                        if (is_lin_prefix_kcat and n_h == 64)
+                        else (
+                            16
+                            if (
+                                is_lin_prefix_kcat
+                                and n_h >= 16
+                                and (n_h % 16) == 0
+                            )
+                            else (
+                                4
+                                if (
+                                    ring_covers_all
+                                    and ring_total_slices >= 8
+                                    and (n_h % 4) == 0
+                                    and (
+                                        sliding_window is None
+                                        or (
+                                            n_h == 8
+                                            and isinstance(h_base, int)
+                                            and h_base == 0
+                                        )
+                                    )
                                 )
+                                else 2
                             )
                         )
-                        else 2
+                    )
+                    wmode_r = (
+                        "lin"
+                        if (not ring_covers_all and is_lin_prefix_kcat and bl_r > 2)
+                        else "ring"
                     )
                     kcat_blks = tuple(
-                        (b0, bl_r, "ring") for b0 in range(0, n_h, bl_r)
+                        (b0, bl_r, wmode_r) for b0 in range(0, n_h, bl_r)
                     )
             if kcat_blks is not None:
                 acc_cur = z_acc
@@ -17299,7 +17338,13 @@ def ragged_paged_attention(
                     sliding_window == 2048
                     and bkv_sz == 2048
                     and "sw2048_fuse" in prefill_opts
-                    and pages_per_seq * page_size >= 4096
+                    and (
+                        pages_per_seq * page_size >= 4096
+                        or (
+                            pages_per_seq * page_size >= 2048
+                            and max_num_tokens >= 8192
+                        )
+                    )
                     and (sq_kv_heads > 1 or max_num_tokens >= 8192)
                 )
                 or (
@@ -17311,9 +17356,13 @@ def ragged_paged_attention(
             )
         ):
             bq_sz = 1024
-            if sliding_window == 2048 and (
-                (not _kv_pack_dense2 and max_num_tokens >= 4096)
-                or max_num_tokens >= 8192
+            if (
+                sliding_window == 2048
+                and pages_per_seq * page_size >= 4096
+                and (
+                    (not _kv_pack_dense2 and max_num_tokens >= 4096)
+                    or max_num_tokens >= 8192
+                )
             ):
                 bkv_sz = 4096
 
