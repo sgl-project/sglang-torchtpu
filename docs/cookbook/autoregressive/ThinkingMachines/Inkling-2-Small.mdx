@@ -98,7 +98,7 @@ Inkling-2-Small runs on a 4-chip TPU7x slice (one host, 8 TensorCores) as one TP
 python3 -m benchmark.tpu.launch_server --config recipe/configs/inkling2/server.py
 ```
 
-The recipe runs with the prefix cache disabled (`--disable-radix-cache`): prefix caching and KV offloading are not supported for Inkling-2-Small on TPU7x yet. Tool calls use the `inkling2` parser.
+Prefix caching is supported for Inkling-2-Small on TPU7x; KV offloading is not supported yet. Tool calls use the `inkling2` parser.
 
 ## 4. Advanced Usage
 

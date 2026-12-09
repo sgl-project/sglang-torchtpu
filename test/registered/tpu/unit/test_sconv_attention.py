@@ -74,8 +74,13 @@ class TestSconvAttention(CustomTestCase):
             weight, dyn = torch.randn(dim, WIDTH) * 0.3, None
         return x, weight, dyn
 
-    def _run(self, x, state, weight, lens, slots, prefix, *, dyn=None, decode=False):
-        """Runs the op on device; returns (y, new state) on the host."""
+    def _run(
+        self, x, state, weight, lens, slots, prefix, *, dyn=None, decode=False, track=()
+    ):
+        """Runs the op on device; returns (y, new state) on the host.
+
+        ``track`` is one (snapshot slot, boundary within the request or -1) per request.
+        """
 
         def ids(values):
             return torch.tensor(values, dtype=torch.int32).to("tpu")
@@ -83,6 +88,13 @@ class TestSconvAttention(CustomTestCase):
         starts = torch.tensor([0, *lens]).cumsum(0).tolist()
         num_seqs = len(lens)
         state_tpu = state.unsqueeze(2).to("tpu")
+        plan = {}
+        if track:
+            plan["track_indices"] = ids([slot for slot, _ in track])
+            ends = [
+                -1 if end < 0 else start + end for (_, end), start in zip(track, starts)
+            ]
+            plan["track_end"] = ids(ends)
         y = self.op(
             x.to("tpu"),
             state_tpu,
@@ -94,6 +106,7 @@ class TestSconvAttention(CustomTestCase):
             dyn=None if dyn is None else dyn.to("tpu"),
             batched_only=decode,
             prefill_only=not decode,
+            **plan,
         )
         return y.cpu(), state_tpu.cpu().squeeze(2)
 
@@ -196,6 +209,33 @@ class TestSconvAttention(CustomTestCase):
             torch.cat(outputs, 1).reshape(-1, dim), full[0], atol=0, rtol=0
         )
         self.assertTrue(torch.equal(state, full[1]))
+
+    def test_radix_snapshot_is_the_prefix_state(self):
+        """A tracked row writes its state at the boundary (a 64-token tile end, mid-prefill
+        or at the end) into its snapshot slot; outputs, active slots and untracked slots
+        are as without a plan, and a decode snapshot is the post-token state."""
+        dim = 256
+        lens, slots, prefix = [200, 80, 64], [3, 5, 4], [0, 5, 0]
+        track = [(7, 128), (9, -1), (10, 64)]
+        x, weight, _ = self._inputs(sum(lens) + 4, dim, dynamic=False)
+        state = torch.randn(NUM_SLOTS, WIDTH - 1, dim)
+        plain = self._run(x, state, weight, lens, slots, prefix)
+        y, new = self._run(x, state, weight, lens, slots, prefix, track=track)
+        self.assertTrue(torch.equal(y, plain[0]))
+        boundary = _reference(
+            x[:128], state, weight, *map(torch.tensor, ([0, 128], [3], [128]))
+        )[1][3]
+        self.assertTrue(torch.equal(new[7], boundary))
+        self.assertTrue(torch.equal(new[10], plain[1][4]))
+        for slot in set(range(NUM_SLOTS)) - {7, 10}:
+            self.assertTrue(torch.equal(new[slot], plain[1][slot]))
+
+        x, _, _ = self._inputs(3, dim, dynamic=False)
+        decode = dict(decode=True, track=[(7, 1), (9, -1), (10, 1)])
+        _, after = self._run(x, new, weight, [1] * 3, slots, [200, 85, 64], **decode)
+        self.assertTrue(torch.equal(after[7], after[3]))
+        self.assertTrue(torch.equal(after[10], after[4]))
+        self.assertTrue(torch.equal(after[9], new[9]))
 
     def test_static_decode_matches_one_shot(self):
         self._decode_matches_one_shot(dynamic=False)
