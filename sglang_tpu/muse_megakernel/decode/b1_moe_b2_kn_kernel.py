@@ -258,6 +258,11 @@ def _kn_chip_sharded_impl(
     rows, o_in = gated_in_ref.shape
     r_pair = stream_chip_hbm.shape[0]
     rows_per_rank = rows // world_size
+    b2_tp8_ie0_kw = (
+        {"force_tp8_during_ici_early": False}
+        if (world_size == 8 and r_pair == 96)
+        else {}
+    )
     hidden = _H * 2
     half = _H
     n_chips = world_size // 2
@@ -1536,7 +1541,11 @@ def _kn_chip_sharded_impl(
                     and r_pair >= 32
                     and (
                         (rpa_sc is not None)
-                        or (rpa_kv_pack_dense2 and not (step_b3_hoist_w_pre and step_b3_hoist_w_gate))
+                        or (
+                            rows <= 256
+                            and rpa_kv_pack_dense2
+                            and not (step_b3_hoist_w_pre and step_b3_hoist_w_gate)
+                        )
                     )
                 )
 
@@ -1774,6 +1783,7 @@ def _kn_chip_sharded_impl(
                                 else {}
                             ),
                             **b2_compact_kw,
+                            **b2_tp8_ie0_kw,
                         )
                         pltpu.make_async_copy(eff_kv_stage, out_kv_merged_hbm.at[li], kv_out_sem.at[0]).start()
                         return pre_h[0]
@@ -1989,6 +1999,7 @@ def _kn_chip_sharded_impl(
                         else {}
                     ),
                     **b2_compact_kw,
+                    **b2_tp8_ie0_kw,
                 )
                 pltpu.make_async_copy(eff_kv_stage, out_kv_merged_hbm.at[li], kv_out_sem.at[0]).start()
 
@@ -2409,10 +2420,9 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
 
     eff_cfg = config
     if eff_cfg is None:
-        # In K=N @pl.loop(0, K), nc1024_small_m=True keeps nc=1024 at small M while forcing
-        # unroll_strips=False & strip_unroll_2x=False overrides E2E DECODE_UNROLL_STRIPS=1 /
-        # ep_modern_unroll to stay inside TPU7x I-cache (w78/w79: -6.6%..-22.8% vs w77;
-        # forcing strip_unroll_2x=False saves -0.9%..-1.7% on W4A8 statx and -4.3% at B=384).
+        # In K=N @pl.loop(0, K), nc1024_small_m=True keeps nc=1024 at small M and
+        # kn_kw["unroll_strips"] = False overrides base_cfg.unroll_strips to avoid I-cache bloat;
+        # strip_unroll_2x=True is enabled selectively below regardless of DECODE_UNROLL_STRIPS.
         scale_block_kn = _H // int(s1_stack.shape[2])
         base_cfg = default_sparse_decode_config(rows, world_size, scale_block_kn)
         safe_wm = (
@@ -2426,7 +2436,18 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         if hasattr(base_cfg, "unroll_strips"):
             kn_kw["unroll_strips"] = False
         if hasattr(base_cfg, "strip_unroll_2x"):
-            kn_kw["strip_unroll_2x"] = False
+            # Enable strip_unroll_2x=True ONLY on B in {128,256,384} TP in {8,16} BF16 (K>=256)
+            # when tile_m==64 and <=2 m_buckets (e.g. (16, 64)), keeping B=384 IMEM <= ~4053 KB < 4096 KB
+            # (TP=8 B=128 w/ w100 ~4544 KB) and saving -0.81..-2.43 ms/step, while B<=64, B>=512, W4A8,
+            # tile_m!=64, and >=3-bucket configs stay strip_unroll_2x=False (unroll_strips=False forced).
+            kn_kw["strip_unroll_2x"] = (
+                rows in (128, 256, 384)
+                and world_size in (8, 16)
+                and scale_block_kn >= 256
+                and (not bool(getattr(base_cfg, "lhs_fp8", False)))
+                and int(getattr(base_cfg, "tile_m", 0)) == 64
+                and len(getattr(base_cfg, "m_buckets", ())) <= 2
+            )
         eff_cfg = dataclasses.replace(
             base_cfg,
             weight_mode=safe_wm,
@@ -2951,7 +2972,15 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             if outer_b1_nobar_tp8
             else ()
         )
-        max_slot_pg_ob2 = 20 if (world_size == 8 and rows > 256) else 64
+        max_slot_pg_ob2 = (
+            40
+            if (
+                world_size == 8
+                and rows > 256
+                and max(plan_swa["cfg"].num_slots, plan_ful["cfg"].num_slots) <= 3
+            )
+            else (20 if (world_size == 8 and rows > 256) else 64)
+        )
         outer_b2_nobar = (
             (world_size in (8, 16))
             and (not st["interpret_mode"])
@@ -3044,11 +3073,27 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         )
         bkv_bytes_max = max(bkv_bytes_swa, bkv_bytes_ful)
         auto_defer_b2 = (
-            (world_size == 8)
-            and (bkv_bytes_max <= 20 * 1024**2)
-            and (
-                (has_shared_any and ((not kv_pack_dense2) or (sh_bkv_bytes > 6 * 1024**2) or any_quest))
-                or (rows == 128 and (not kv_pack_bd4))
+            (
+                (world_size == 8)
+                and (bkv_bytes_max <= 20 * 1024**2)
+                and (
+                    (has_shared_any and ((not kv_pack_dense2) or (sh_bkv_bytes > 6 * 1024**2) or any_quest))
+                    or (rows == 128 and (not kv_pack_bd4))
+                    or (
+                        rows == 64
+                        and kv_pack_dense2
+                        and (not has_shared_any)
+                        and (not any_quest)
+                        and (bkv_bytes_max <= 16 * 1024**2)
+                    )
+                )
+            )
+            or (
+                (world_size == 16)
+                and (rows == 64)
+                and (not has_shared_any)
+                and (not any_quest)
+                and (bkv_bytes_max <= 12 * 1024**2)
             )
         )
         eff_defer_b2 = (not st["interpret_mode"]) and (
