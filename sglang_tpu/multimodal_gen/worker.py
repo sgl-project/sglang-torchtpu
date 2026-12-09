@@ -12,6 +12,7 @@ def install_runtime_patches() -> None:
 
     from sglang_tpu.multimodal_gen import (
         hunyuan_image3,
+        ideogram,
         lingbot_video_moe,
         noise,
         qwen_image,
@@ -60,6 +61,7 @@ def install_runtime_patches() -> None:
         from sglang_tpu.multimodal_gen import hooks
 
         hooks.require_h3_megakernel_hooks()
+    ideogram.install()
 
 
 def _wants_ulysses_overlap_flags() -> bool:

@@ -27,6 +27,7 @@ denoise step's DiT blocks as one Pallas megakernel call instead of compiled bloc
 | `ltx23.sh` | `Lightricks/LTX-2.3` | 8 | Ulysses 8 (32 heads) |
 | `ltx25.sh` | `Lightricks/LTX-2.5-Diffusers` | 8 | Ulysses 8 (unguided, 32 heads) |
 | `hunyuan_image3.sh` | `tencent/HunyuanImage-3.0-Instruct` | 8 | TP 8 |
+| `ideogram4.sh` | `ideogram-ai/ideogram-4-fp8` | 8 | Ulysses 8 (18 heads, padded to 24), per-block compile; conditional and unconditional DiTs in turn |
 
 Override `NUM_GPUS`, `PARALLEL_ARGS`, `MODEL_ARGS`, `HOST` (default `127.0.0.1`) or `PORT` from the environment
 (an empty `PARALLEL_ARGS`/`MODEL_ARGS` drops the recipe's flags). Flags in `LIBTPU_INIT_ARGS` are kept; the clock and
@@ -79,6 +80,9 @@ stage boundaries (otherwise queued denoising work is counted in the decode stage
 | LTX-2.5 † | T2V+audio 1920x1088, 121 frames, 8 steps | 8 | 22.0 s | 0.563 s | 12.0 s | 87.4 GB |
 | HunyuanImage-3.0-Instruct | T2I 1024x1024, 50 steps | 8 | 33.8 s | 0.665 s | 1.5 s | 57.7 GB |
 | HunyuanImage-3.0-Instruct | Edit 1024x1024 (one reference image), 50 steps | 8 | 37.4 s | 0.738 s | 1.5 s | 57.7 GB |
+| Ideogram 4 (FP8) | T2I 1024x1024, 20 steps, guidance 7 | 8 | 1.7 s | 0.074 s | 0.09 s | 49.7 GB |
+| Ideogram 4 (FP8) | T2I 1536x1024, 20 steps, guidance 7 | 8 | 2.3 s | 0.100 s | 0.14 s | 55.7 GB |
+| Ideogram 4 (FP8) | T2I 2048x2048, 20 steps, guidance 7 | 8 | 6.2 s | 0.279 s | 0.36 s | 84.9 GB |
 
 Wan-Animate-2 rows use the CI inputs of `wan2_2_animate_2_14b_ref2v` (a 9:16 reference image and a 480x832 driving
 video at 16 fps, clip_len 37); the 64-frame video is that video looped. Each clip is VAE-decoded inside the denoising
@@ -106,6 +110,19 @@ curl -s http://localhost:30000/v1/images/edits -F model=tencent/HunyuanImage-3.0
   -F 'image[]=@reference.png' -F size=1024x1024 -F seed=42 -F response_format=b64_json \
   | python3 -c 'import base64, json, sys; open("out.png", "wb").write(base64.b64decode(json.load(sys.stdin)["data"][0]["b64_json"]))'
 ```
+
+Ideogram 4 (`ideogram4.sh`) takes its prompt as a structured JSON caption, the format of Ideogram's prompting guide:
+
+```bash
+curl -s -X POST http://localhost:30000/v1/images/generations -H "Content-Type: application/json" -d '{
+  "prompt": "{\"high_level_description\":\"A hand-painted wooden sign outside a small coffee shop that reads \\\"OPEN 7AM - 3PM, FRESH CROISSANTS\\\" in soft morning light.\",\"style_description\":{\"aesthetics\":\"warm, inviting, rustic\",\"lighting\":\"soft golden morning sunlight from the left\",\"photo\":\"eye-level, 50mm lens, shallow depth of field\",\"medium\":\"photograph\",\"color_palette\":[\"#8B5A2B\",\"#F5E6C8\",\"#B5523B\",\"#4F7942\",\"#2F2F2F\"]},\"compositional_deconstruction\":{\"background\":\"A red brick wall of a small cafe with a window, potted plants on the sidewalk.\",\"elements\":[{\"type\":\"obj\",\"bbox\":[150,200,850,800],\"desc\":\"A hand-painted wooden sign hanging from a black iron bracket.\"},{\"type\":\"text\",\"bbox\":[300,260,480,740],\"text\":\"OPEN 7AM - 3PM\",\"desc\":\"Cream hand-painted serif lettering on the sign.\"},{\"type\":\"text\",\"bbox\":[520,260,700,740],\"text\":\"FRESH CROISSANTS\",\"desc\":\"Smaller cream hand-painted lettering below.\"},{\"type\":\"obj\",\"bbox\":[700,50,1000,300],\"desc\":\"Terracotta pots with green plants on the pavement.\"}]}}",
+  "size": "1024x1024", "seed": 42, "response_format": "b64_json"
+}' | python3 -c 'import base64, json, sys; open("out.png", "wb").write(base64.b64decode(json.load(sys.stdin)["data"][0]["b64_json"]))'
+```
+
+Prompts take up to 2048 tokens. The DiT's packed rows (prompt plus image tokens) pad to a multiple of 512, so an image
+size has up to four prompt buckets: the first prompt of a new bucket compiles the blocks for it once (13 to 15 s at
+1024x1024), and a new prompt length inside a bucket served before adds about 3 s once.
 
 `/v1/videos` queues a job and returns its `id`; poll `GET /v1/videos/{id}` until `status` is `completed`, then
 download `GET /v1/videos/{id}/content`. Image-to-video requests (Wan2.2-I2V-A14B) add
