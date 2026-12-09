@@ -2406,31 +2406,40 @@ def _stationary_q_v2_process(
                         and h_base == 0
                     )
                     bl_r = (
-                        32
-                        if (is_lin_prefix_kcat and n_h == 64)
+                        64
+                        if (
+                            is_lin_prefix_kcat
+                            and sq_kv_heads == 1
+                            and n_h >= 64
+                            and (n_h % 64) == 0
+                        )
                         else (
-                            16
-                            if (
-                                is_lin_prefix_kcat
-                                and n_h >= 16
-                                and (n_h % 16) == 0
-                            )
+                            32
+                            if (is_lin_prefix_kcat and n_h == 64)
                             else (
-                                4
+                                16
                                 if (
-                                    ring_covers_all
-                                    and ring_total_slices >= 8
-                                    and (n_h % 4) == 0
-                                    and (
-                                        sliding_window is None
-                                        or (
-                                            n_h == 8
-                                            and isinstance(h_base, int)
-                                            and h_base == 0
+                                    is_lin_prefix_kcat
+                                    and n_h >= 16
+                                    and (n_h % 16) == 0
+                                )
+                                else (
+                                    4
+                                    if (
+                                        ring_covers_all
+                                        and ring_total_slices >= 8
+                                        and (n_h % 4) == 0
+                                        and (
+                                            sliding_window is None
+                                            or (
+                                                n_h == 8
+                                                and isinstance(h_base, int)
+                                                and h_base == 0
+                                            )
                                         )
                                     )
+                                    else 2
                                 )
-                                else 2
                             )
                         )
                     )
@@ -17301,6 +17310,7 @@ def ragged_paged_attention(
                 "sw_unalign_fuse",
                 "sw_tail_clamp",
                 "nobq1024",
+                "sw_bkv1024",
                 *_STATIONARY_Q_V2_OPTS,
             }
         use_stationary_q_v2 = bool(
@@ -17355,6 +17365,7 @@ def ragged_paged_attention(
                     and "sw2048_fuse" in prefill_opts
                     and (
                         pages_per_seq * page_size >= 4096
+                        or pages_per_seq * page_size <= 1024
                         or (
                             pages_per_seq * page_size >= 2048
                             and max_num_tokens >= 8192
@@ -17371,7 +17382,15 @@ def ragged_paged_attention(
             )
         ):
             bq_sz = 1024
-            if (
+            if sliding_window == 2048 and (
+                pages_per_seq * page_size <= 1024
+                or (
+                    "sw_bkv1024" in prefill_opts
+                    and pages_per_seq * page_size < 4096
+                )
+            ):
+                bkv_sz = 1024
+            elif (
                 sliding_window == 2048
                 and pages_per_seq * page_size >= 4096
                 and (
