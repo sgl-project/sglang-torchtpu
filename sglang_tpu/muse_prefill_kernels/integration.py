@@ -1040,6 +1040,7 @@ def _build_rope_own_op(tp_size: int):
     import jax.numpy as jnp
     from jax.sharding import PartitionSpec as P
 
+    from sglang_tpu.muse_prefill_kernels.attn_kernels import entry_exit
     from sglang_tpu.moe.pallas.fused_moe_rs_op import _get_mesh
     from sglang_tpu.pallas_jax_op import cpu_export_jax_op
 
@@ -1049,7 +1050,16 @@ def _build_rope_own_op(tp_size: int):
         pos_local: jax.Array, cos_sin_128: jax.Array
     ) -> tuple[jax.Array, jax.Array]:
         pos_safe = jnp.clip(pos_local, 0, cos_sin_128.shape[0] - 1)
-        cs_local = cos_sin_128[pos_safe]
+        if pos_safe.shape[0] >= 2048:
+            cs_local = entry_exit._sc_gather_2d(
+                cos_sin_128,
+                pos_safe,
+                num_streams=2,
+                num_row_subchunks=16,
+                col_chunk_size=128,
+            )
+        else:
+            cs_local = cos_sin_128[pos_safe]
         c64, s64 = cs_local[:, :64], cs_local[:, 64:]
         return (
             jnp.concatenate([c64, c64], axis=-1),
@@ -1220,6 +1230,7 @@ def _ops(
     router_bf16: bool = False,
     b2_static_fp8_wpool: float = 0.0,
     stream_bf16: bool = False,
+    prescaled_a1_scales: bool = False,
 ) -> _Ops:
     """Per-rank torch ops: every tensor is this rank's block (P("model") on dim 0)."""
     import jax
@@ -1343,14 +1354,20 @@ def _ops(
                 jnp.broadcast_to(hi_u8, (t_sh, 128)),
             )
             packed_u8 = jnp.concatenate([q_u8, sc_u8], axis=1)
+            use_xor1_auto = (
+                exit_ag_mode == 0
+                and tp_sz_ag in (8, 16)
+                and t_sh >= 128
+                and t_sh % 64 == 0
+            )
             ag_u8 = (
                 xor1_bridge_all_gather(
                     packed_u8,
                     axis_name=_AXIS,
                     tiled=True,
-                    xy_torus=(exit_ag_mode >= 3),
+                    xy_torus=(True if use_xor1_auto else (exit_ag_mode >= 3)),
                 )
-                if exit_ag_mode >= 1
+                if (exit_ag_mode >= 1 or use_xor1_auto)
                 else lax.all_gather(packed_u8, _AXIS, axis=0, tiled=True)
             )
             if causal_chunk_stream:
@@ -1832,7 +1849,11 @@ def _ops(
     a1_ulysses_l61_qg_128_nope_op = None
     if causal_chunk_stream and a1_variant == "v10_sp":
         import jax.numpy as jnp
-        from sglang_tpu.muse_prefill_kernels.attn_kernels import kernel_a1, kernel_a3
+        from sglang_tpu.muse_prefill_kernels.attn_kernels import (
+            entry_exit,
+            kernel_a1,
+            kernel_a3,
+        )
 
         _supports_a1_has_rope = (
             "has_rope"
@@ -1842,6 +1863,10 @@ def _ops(
         )
 
         tp_d_ul = mesh.shape[_AXIS]
+        ul_ps_sfx = "_ps" if prescaled_a1_scales else ""
+
+        def _scale_a1_in(sc):
+            return sc if prescaled_a1_scales else sc * kernel_a1.STATIC_A1_ACT_SCALE
 
         def _prep_ul_fp8_slice(x_slice):
             if x_slice.dtype != jnp.float8_e4m3fn:
@@ -1890,7 +1915,7 @@ def _ops(
             q_3d, kv_3d = kernel_a1.pallas_a1_ulysses_qkv_local(
                 x_fp8_k,
                 wqkvg,
-                wqkvg_sc3d * kernel_a1.STATIC_A1_ACT_SCALE,
+                _scale_a1_in(wqkvg_sc3d),
                 cos_own,
                 sin_own,
                 h_q_local=h_q_local,
@@ -1972,7 +1997,7 @@ def _ops(
             return kernel_a1.pallas_ulysses_local_gate(
                 x_fp8_k,
                 w_gate,
-                w_gate_sc * kernel_a1.STATIC_A1_ACT_SCALE,
+                _scale_a1_in(w_gate_sc),
             )
 
         def a3_ul_rev_a2a_body(raw_attn_k):
@@ -2016,33 +2041,43 @@ def _ops(
             has_rope: bool = True,
         ):
             c_k = attn_in_k.shape[0]
+            use_ck64_fp8_pad = c_k == 64 and q_out_dtype == jnp.float8_e4m3fn
             if (
                 ulysses_async_a2a
                 and tp_d_ul >= 8
                 and h_q_local * 64 <= (1024 if tp_d_ul == 8 else 512)
                 and h_kv_local in (1, 2)
-                and c_k >= 128
-                and c_k % 128 == 0
+                and ((c_k >= 128 and c_k % 128 == 0) or use_ck64_fp8_pad)
             ):
                 x_fp8_k = _prep_ul_fp8_slice(attn_in_k)
                 cos_own, sin_own = _resolve_own_rope(
                     cos_k, sin_k, c_k, has_rope=has_rope
                 )
+                if use_ck64_fp8_pad:
+                    x_in = jnp.pad(x_fp8_k, ((0, 64), (0, 0)))
+                    cos_in = jnp.pad(cos_own, ((0, 64), (0, 0))) if has_rope else cos_own
+                    sin_in = jnp.pad(sin_own, ((0, 64), (0, 0))) if has_rope else sin_own
+                else:
+                    x_in, cos_in, sin_in = x_fp8_k, cos_own, sin_own
                 a1_kw = {"has_rope": False} if not has_rope else {}
                 q_3d, kv_3d, gate_k = kernel_a1.pallas_a1_ulysses_qkv_gate_async_a2a(
-                    x_fp8_k,
+                    x_in,
                     wqkvg,
-                    wqkvg_sc3d * kernel_a1.STATIC_A1_ACT_SCALE,
+                    _scale_a1_in(wqkvg_sc3d),
                     w_gate,
-                    w_gate_sc * kernel_a1.STATIC_A1_ACT_SCALE,
-                    cos_own,
-                    sin_own,
+                    _scale_a1_in(w_gate_sc),
+                    cos_in,
+                    sin_in,
                     h_q_local=h_q_local,
                     h_kv_local=h_kv_local,
                     q_out_dtype=q_out_dtype,
                     tp_axis=_AXIS,
                     **a1_kw,
                 )
+                if use_ck64_fp8_pad:
+                    q_3d = q_3d[:, :c_k, :]
+                    kv_3d = kv_3d[:, :c_k, :]
+                    gate_k = gate_k[:c_k]
                 c_tok = tp_d_ul * c_k
                 if compact_2d:
                     return (
@@ -2160,6 +2195,15 @@ def _ops(
                 has_rope=False,
             )
 
+        def _supports_xor_a2a_gate_wo_ck(c_k: int) -> bool:
+            if c_k <= 1024:
+                return c_k >= 128 and c_k % 128 == 0
+            if c_k <= 2048:
+                return c_k % 256 == 0
+            if c_k <= 3072:
+                return c_k % 384 == 0
+            return c_k % 512 == 0
+
         def a3_ul_full_body(raw_attn_k, gate_k, wo_in, wo_sc):
             c_tok, q_loc = raw_attn_k.shape
             c_k = c_tok // tp_d_ul
@@ -2171,10 +2215,7 @@ def _ops(
                     (tp_d_ul == 16 and q_loc == 512)
                     or (tp_d_ul == 8 and q_loc == 1024)
                 )
-                and (
-                    c_k in (512, 1024, 1536, 2048, 3072)
-                    or (c_k >= 3584 and c_k % 512 == 0)
-                )
+                and (c_k == 64 or _supports_xor_a2a_gate_wo_ck(c_k))
             ):
                 q_3d = (
                     raw_attn_k
@@ -2185,6 +2226,14 @@ def _ops(
                         quantize_fp8=True,
                     )
                 ).reshape(tp_d_ul, c_k, q_loc)
+                if c_k == 64:
+                    return entry_exit.pallas_ulysses_xor_a2a_gate_wo_ck64(
+                        q_3d,
+                        gate_k,
+                        wo_in,
+                        wo_sc,
+                        tp_axis=_AXIS,
+                    )
                 if c_k <= 8192:
                     return pallas_ulysses_xor_a2a_gate_wo(
                         q_3d,
@@ -2377,10 +2426,10 @@ def _ops(
             return a3_ul_full_sm(raw_attn_k, gate_k, wo_in, wo_sc)
 
         a1_ulysses_qkv_chunk_op = export(
-            "a1_ulysses_qkv_2op" + a1_w8_tag, a1_ul_qkv, 5, 3
+            "a1_ulysses_qkv_2op" + a1_w8_tag + ul_ps_sfx, a1_ul_qkv, 5, 3
         )
         a1_ulysses_qkv_chunk_fp8_op = export(
-            "a1_ulysses_qkv_fq8_2op" + a1_w8_tag, a1_ul_qkv_fp8, 5, 3
+            "a1_ulysses_qkv_fq8_2op" + a1_w8_tag + ul_ps_sfx, a1_ul_qkv_fp8, 5, 3
         )
         a1_ulysses_a2a_pack_chunk_op = export(
             "a1_ulysses_a2a_pack_2op", a1_ul_a2a_pack, 2, 2
@@ -2391,7 +2440,9 @@ def _ops(
         a1_ulysses_a2a_pack_chunk_2d_fp8_op = export(
             "a1_ulysses_a2a_pack_2d_fq8_2op", a1_ul_a2a_pack_2d, 2, 2
         )
-        a1_ulysses_gate_chunk_op = export("a1_ulysses_gate", a1_ul_gate, 3, 1)
+        a1_ulysses_gate_chunk_op = export(
+            "a1_ulysses_gate" + ul_ps_sfx, a1_ul_gate, 3, 1
+        )
         rev_bf16_sfx = "_bf16" if ulysses_rev_bf16 else ""
         eps_sfx = f"{head_norm_eps:g}".replace("-", "m").replace(".", "p")
         a3_ulysses_rev_a2a_chunk_op = export(
@@ -2410,6 +2461,7 @@ def _ops(
         a1_ulysses_full_op = export(
             "a1_ulysses_full"
             + a1_w8_tag
+            + ul_ps_sfx
             + ("_aa2a" if ulysses_async_a2a else ""),
             a1_ul_full,
             7,
@@ -2418,6 +2470,7 @@ def _ops(
         a1_ulysses_full_2d_op = export(
             "a1_ulysses_full_2d"
             + a1_w8_tag
+            + ul_ps_sfx
             + ("_aa2a" if ulysses_async_a2a else ""),
             a1_ul_full_2d,
             7,
@@ -2426,6 +2479,7 @@ def _ops(
         a1_ulysses_full_2d_fp8_op = export(
             "a1_ulysses_full_2d_fq8"
             + a1_w8_tag
+            + ul_ps_sfx
             + ("_aa2a" if ulysses_async_a2a else ""),
             a1_ul_full_2d_fp8,
             7,
@@ -2499,28 +2553,31 @@ def _ops(
 
             nope_full_sfx = "_aa2a_nope" if ulysses_async_a2a else "_nope"
             a1_ulysses_qkv_chunk_nope_op = export(
-                "a1_ulysses_qkv_2op" + a1_w8_tag + "_nope", a1_ul_qkv_nope, 5, 3
+                "a1_ulysses_qkv_2op" + a1_w8_tag + ul_ps_sfx + "_nope",
+                a1_ul_qkv_nope,
+                5,
+                3,
             )
             a1_ulysses_qkv_chunk_fp8_nope_op = export(
-                "a1_ulysses_qkv_fq8_2op" + a1_w8_tag + "_nope",
+                "a1_ulysses_qkv_fq8_2op" + a1_w8_tag + ul_ps_sfx + "_nope",
                 a1_ul_qkv_fp8_nope,
                 5,
                 3,
             )
             a1_ulysses_full_nope_op = export(
-                "a1_ulysses_full" + a1_w8_tag + nope_full_sfx,
+                "a1_ulysses_full" + a1_w8_tag + ul_ps_sfx + nope_full_sfx,
                 a1_ul_full_nope,
                 7,
                 3,
             )
             a1_ulysses_full_2d_nope_op = export(
-                "a1_ulysses_full_2d" + a1_w8_tag + nope_full_sfx,
+                "a1_ulysses_full_2d" + a1_w8_tag + ul_ps_sfx + nope_full_sfx,
                 a1_ul_full_2d_nope,
                 7,
                 3,
             )
             a1_ulysses_full_2d_fp8_nope_op = export(
-                "a1_ulysses_full_2d_fq8" + a1_w8_tag + nope_full_sfx,
+                "a1_ulysses_full_2d_fq8" + a1_w8_tag + ul_ps_sfx + nope_full_sfx,
                 a1_ul_full_2d_fp8_nope,
                 7,
                 3,
@@ -2543,7 +2600,7 @@ def _ops(
                 kv_3d = kernel_a1.pallas_a1_l61_kv_only(
                     x_fp8_k,
                     wqkvg,
-                    wqkvg_sc3d * kernel_a1.STATIC_A1_ACT_SCALE,
+                    _scale_a1_in(wqkvg_sc3d),
                     cos_own,
                     sin_own,
                     h_q_local=h_q_local,
@@ -2583,9 +2640,9 @@ def _ops(
                 return kernel_a1.pallas_a1_l61_qg_128(
                     x_fp8_128,
                     w_q,
-                    w_q_sc * kernel_a1.STATIC_A1_ACT_SCALE,
+                    _scale_a1_in(w_q_sc),
                     w_g,
-                    w_g_sc * kernel_a1.STATIC_A1_ACT_SCALE,
+                    _scale_a1_in(w_g_sc),
                     cos_128 if has_rope else None,
                     sin_128 if has_rope else None,
                     h_q_local=h_q_local,
@@ -2638,10 +2695,10 @@ def _ops(
                 )
 
             a1_ulysses_l61_kv_only_op = export(
-                "a1_ulysses_l61_kv" + a1_w8_tag, a1_ul_l61_kv_only, 5, 1
+                "a1_ulysses_l61_kv" + a1_w8_tag + ul_ps_sfx, a1_ul_l61_kv_only, 5, 1
             )
             a1_ulysses_l61_qg_128_op = export(
-                "a1_ulysses_l61_qg128" + a1_w8_tag, a1_ul_l61_qg_128, 7, 2
+                "a1_ulysses_l61_qg128" + a1_w8_tag + ul_ps_sfx, a1_ul_l61_qg_128, 7, 2
             )
             if _supports_a1_has_rope:
                 l61_kv_nope_sm = shard(_l61_kv_nope, 5, 1)
@@ -2676,13 +2733,13 @@ def _ops(
                     )
 
                 a1_ulysses_l61_kv_only_nope_op = export(
-                    "a1_ulysses_l61_kv" + a1_w8_tag + "_nope",
+                    "a1_ulysses_l61_kv" + a1_w8_tag + ul_ps_sfx + "_nope",
                     a1_ul_l61_kv_only_nope,
                     5,
                     1,
                 )
                 a1_ulysses_l61_qg_128_nope_op = export(
-                    "a1_ulysses_l61_qg128" + a1_w8_tag + "_nope",
+                    "a1_ulysses_l61_qg128" + a1_w8_tag + ul_ps_sfx + "_nope",
                     a1_ul_l61_qg_128_nope,
                     7,
                     2,
@@ -3455,8 +3512,10 @@ class _LayerWeights(torch.nn.Module):
             if a1_variant == "v6_bf16kv":
                 g_clip = (w_norm.abs() * 0.5).clamp_min(1.0)
                 wqkvg, wqkvg_scale = _fp8_k_major(qg_raw.float() * g_clip[None, :])
-                a1_gain = (1.0 / g_clip).to(torch.bfloat16)[None, :].contiguous()
-                a1_inv_gain = (
+                a1_gain = _own_storage(
+                    (1.0 / g_clip).to(torch.bfloat16)[None, :].contiguous()
+                )
+                a1_inv_gain = _own_storage(
                     (float(kernel_a1.STATIC_A1_ACT_MULT) / g_clip)[None, :]
                     .float()
                     .contiguous()
@@ -3464,8 +3523,8 @@ class _LayerWeights(torch.nn.Module):
             else:
                 wqkvg, wqkvg_scale = _fp8_k_major(qg_raw)
                 g_safe = w_norm.abs().clamp_min(1.0).to(torch.bfloat16)
-                a1_gain = g_safe[None, :].contiguous()
-                a1_inv_gain = (
+                a1_gain = _own_storage(g_safe[None, :].contiguous())
+                a1_inv_gain = _own_storage(
                     (1.0 / g_safe.float()).to(torch.bfloat16)[None, :].contiguous()
                 )
             hybrid_buffers = {
@@ -3475,6 +3534,8 @@ class _LayerWeights(torch.nn.Module):
                 "a1_inv_gain": a1_inv_gain,
             }
         elif a1_variant == "v10_sp":
+            from sglang_tpu.muse_prefill_kernels.attn_kernels import kernel_a1
+
             # Static-FP8 Ulysses: replicated QKV ([tp, H, Q+2*KV]) + replicated Gate ([H, H]),
             # gathered from pre-quantized per-rank FP8 columns for 0-ULP weight identity vs v6.
             wqkv_loc, wqkv_sc_loc = _fp8_k_major(torch.cat([q, k, v], dim=0))
@@ -3493,11 +3554,12 @@ class _LayerWeights(torch.nn.Module):
                 .contiguous()
             )
             w_gate_scale = _own_storage(gather(wg_sc_loc))
+            a1_act_scale = float(kernel_a1.STATIC_A1_ACT_SCALE)
             hybrid_buffers = {
-                "wqkvg_scale_3d": _own_storage(wqkvg_scale[:, None, :]),
+                "wqkvg_scale_3d": _own_storage(wqkvg_scale[:, None, :] * a1_act_scale),
                 "w_gate": w_gate,
                 "w_gate_scale": w_gate_scale,
-                "w_gate_scale_2d": _own_storage(w_gate_scale[None]),
+                "w_gate_scale_2d": _own_storage(w_gate_scale[None] * a1_act_scale),
             }
         else:
             # A1 reads its columns as [q | gate | k | v].
@@ -3877,6 +3939,7 @@ class MusePrefillKernels(torch.nn.Module):
                 tpu_envs.SGLANG_TPU_MUSE_KERNEL_B2_STATIC_FP8_WPOOL.get() or 0.0
             ),
             stream_bf16=self.stream_bf16,
+            prescaled_a1_scales=True,
         )
         self.a3_kdeep_wo = int(
             tpu_envs.SGLANG_TPU_MUSE_KERNEL_A3_KDEEP_WO.get() or 0
@@ -3921,9 +3984,13 @@ class MusePrefillKernels(torch.nn.Module):
                 persistent=False,
             )
         # Interleaved pairs rotate as (x0 * cos - x1 * sin, x1 * cos + x0 * sin).
+        from sglang_tpu.fp8_moe import _own_storage
+
         self.register_buffer(
             "sin_sign",
-            torch.tensor([-1.0, 1.0], device=device).repeat(attn.head_dim // 2),
+            _own_storage(
+                torch.tensor([-1.0, 1.0], device=device).repeat(attn.head_dim // 2)
+            ),
             persistent=False,
         )
         self.entry_op = None
@@ -3969,7 +4036,9 @@ class MusePrefillKernels(torch.nn.Module):
                 raise RuntimeError(
                     f"Muse sp_entry embed_col contains non-finite values on rank={tp_rank}"
                 )
-            self.register_buffer("embed_col", embed_col, persistent=False)
+            from sglang_tpu.fp8_moe import _own_storage
+
+            self.register_buffer("embed_col", _own_storage(embed_col), persistent=False)
             self.entry_op = _build_entry_op(
                 org_vocab,
                 start_is_zero=(start == 0),
@@ -3984,9 +4053,11 @@ class MusePrefillKernels(torch.nn.Module):
                 decoder.rotary_emb.sin.detach().float().repeat_interleave(2, dim=-1)
                 * self.sin_sign[None, :]
             )
+            from sglang_tpu.fp8_moe import _own_storage
+
             self.register_buffer(
                 "rope_cos_sin_128",
-                torch.cat([c64, s64], dim=-1).contiguous(),
+                _own_storage(torch.cat([c64, s64], dim=-1).contiguous()),
                 persistent=False,
             )
             self.rope_op = _build_rope_op(tp_size)
@@ -5583,10 +5654,18 @@ class MusePrefillKernels(torch.nn.Module):
             r_off += c_k
         wqkvg_sc3d = getattr(weights, "wqkvg_scale_3d", None)
         if wqkvg_sc3d is None:
-            wqkvg_sc3d = weights.wqkvg_scale[:, None, :]
+            from sglang_tpu.muse_prefill_kernels.attn_kernels import kernel_a1
+
+            wqkvg_sc3d = weights.wqkvg_scale[:, None, :] * float(
+                kernel_a1.STATIC_A1_ACT_SCALE
+            )
         w_gate_sc = getattr(weights, "w_gate_scale_2d", None)
         if w_gate_sc is None:
-            w_gate_sc = weights.w_gate_scale[None]
+            from sglang_tpu.muse_prefill_kernels.attn_kernels import kernel_a1
+
+            w_gate_sc = weights.w_gate_scale[None] * float(
+                kernel_a1.STATIC_A1_ACT_SCALE
+            )
         return (
             eff_chunks,
             eff_rope_chunks,

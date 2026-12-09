@@ -861,9 +861,22 @@ def pallas_entry_fused_a2a_norm(
     """
     tp_deg, t_shard, h_col = src_3d.shape
     h_dim = tp_deg * h_col
-    tm = next(t for t in (128, 64, 32, 8) if t <= t_shard and t_shard % t == 0)
+    tm_cands = (
+        (64, 32, 8)
+        if ((tp_deg == 16 and t_shard <= 2048) or (tp_deg == 8 and t_shard <= 512))
+        else (128, 64, 32, 8)
+    )
+    tm = next(t for t in tm_cands if t <= t_shard and t_shard % t == 0)
     n_tiles = t_shard // tm
-    hop_ds = tuple(range(tp_deg - 1, 0, -1))
+    hop_ds = (
+        (1, 2, 4, 8, 3, 5, 6, 9, 10, 12, 7, 11, 13, 14, 15)
+        if tp_deg == 16
+        else (
+            (1, 2, 4, 3, 5, 6, 7)
+            if tp_deg == 8
+            else tuple(range(tp_deg - 1, 0, -1))
+        )
+    )
     inv_h = 1.0 / float(h_dim)
     has_mask = valid_mask_2d is not None
     use_fori2 = n_tiles >= 2 and n_tiles % 2 == 0
@@ -1057,6 +1070,178 @@ def pallas_entry_fused_a2a_norm(
     )(*call_args)
 
 
+def _sc_gather_2d(
+    table: jax.Array,
+    indices: jax.Array,
+    *,
+    num_streams: int = 2,
+    num_row_subchunks: int = 16,
+    col_chunk_size: int = 512,
+    unpack_col_chunk: int = 128,
+) -> jax.Array:
+    """SparseCore `pl.Indirect` 2D row gather supporting `bf16` (`packing=2`) and `f32` (`packing=1`)."""
+    if table.ndim != 2 or indices.ndim != 1 or indices.size == 0:
+        return table[indices]
+    if table.dtype not in (jnp.bfloat16, jnp.float32):
+        return table[indices]
+    try:
+        sc_info = pltpu.get_tpu_info().sparse_core
+    except Exception:
+        sc_info = None
+    if sc_info is None:
+        return table[indices]
+    v_rows, h_col = table.shape
+    col_size = min(col_chunk_size, h_col)
+    if h_col % col_size != 0 or col_size % unpack_col_chunk != 0:
+        return table[indices]
+
+    from jax.experimental.pallas import tpu_sc as plsc
+    from sglang_tpu.moe.pallas.sparse_core import core_map_helper
+
+    out_size = indices.size
+    packing = 32 // jax.dtypes.itemsize_bits(table.dtype)
+    if v_rows % packing != 0:
+        table = jnp.pad(table, ((0, packing - (v_rows % packing)), (0, 0)))
+
+    num_lanes = sc_info.num_lanes
+    num_cores = sc_info.num_cores * sc_info.num_subcores
+    eff_streams = min(num_streams, max(1, out_size // (num_lanes * num_cores)))
+    eff_subchunks = num_row_subchunks
+    while eff_subchunks > eff_streams and (num_lanes * eff_subchunks * num_cores > out_size):
+        eff_subchunks //= 2
+    if eff_subchunks % eff_streams != 0:
+        eff_subchunks = eff_streams
+
+    row_subchunk_size = num_lanes
+    row_chunk_size = row_subchunk_size * eff_subchunks
+    block_size = row_chunk_size * num_cores
+    out_pad_size = ((out_size + block_size - 1) // block_size) * block_size - out_size
+    if out_pad_size:
+        indices = jnp.pad(indices, ((0, out_pad_size)))
+    num_blocks = (out_size + out_pad_size) // block_size
+    num_cols = h_col // col_size
+    n_steps = eff_subchunks // eff_streams
+
+    def main_kernel(in_hbm_ref, idx_hbm_ref, out_hbm_ref):
+        core_index = lax.axis_index(("core", "subcore"))
+        in_hbm_i32 = in_hbm_ref.bitcast(jnp.int32)
+        out_hbm_i32 = out_hbm_ref.bitcast(jnp.int32)
+
+        def inner_pipeline(*refs):
+            idx_ref = refs[-1]
+            r = pl.program_id(0)
+            g_refs = refs[:eff_streams]
+            out_ref = refs[eff_streams]
+            for s in range(eff_streams):
+                out_row_off = s * (num_lanes // packing)
+                if packing == 1:
+                    def _col_loop_1(col_base, g_s=g_refs[s], o_off=out_row_off):
+                        csl = pl.ds(col_base, unpack_col_chunk)
+                        out_ref[pl.ds(o_off, num_lanes), csl] = g_s[:, csl]
+
+                    plsc.parallel_loop(0, col_size, step=unpack_col_chunk)(_col_loop_1)
+                else:
+                    subchunk_idx = r * eff_streams + s
+                    subchunk_ids = idx_ref[
+                        pl.ds(subchunk_idx * row_subchunk_size, row_subchunk_size)
+                    ]
+                    idx_rem = jnp.bitwise_and(subchunk_ids, 1)
+
+                    def _col_loop_2(
+                        col_base, g_s=g_refs[s], idx_r=idx_rem, o_off=out_row_off
+                    ):
+                        csl = pl.ds(col_base, unpack_col_chunk)
+                        for i in range(num_lanes // packing):
+                            packed = jnp.zeros((1, unpack_col_chunk), dtype=jnp.int32)
+                            for j in range(packing):
+                                k = i * packing + j
+                                dshift = jnp.left_shift(idx_r[k], 4)
+                                val = jnp.bitwise_and(
+                                    jnp.bitwise_right_shift(
+                                        g_s[pl.ds(k, 1), csl], dshift
+                                    ),
+                                    0xFFFF,
+                                )
+                                packed = jnp.bitwise_or(
+                                    packed, jnp.left_shift(val, j * 16)
+                                )
+                            out_ref[pl.ds(o_off + i, 1), csl] = packed
+
+                    plsc.parallel_loop(0, col_size, step=unpack_col_chunk)(_col_loop_2)
+
+        def outer_pipeline(idx_ref):
+            b = pl.program_id(0)
+            base_step = (b * num_cores + core_index) * n_steps
+
+            def _step_fn(*step_refs):
+                return inner_pipeline(*step_refs, idx_ref)
+
+            shift = 0 if packing == 1 else 1
+            in_specs = tuple(
+                pl.BlockSpec(
+                    (pl.Indirect(row_subchunk_size), col_size),
+                    lambda r, c, s=s: (
+                        jnp.bitwise_right_shift(
+                            idx_ref[
+                                pl.ds(
+                                    (r * eff_streams + s) * row_subchunk_size,
+                                    row_subchunk_size,
+                                )
+                            ],
+                            shift,
+                        )
+                        if shift
+                        else idx_ref[
+                            pl.ds(
+                                (r * eff_streams + s) * row_subchunk_size,
+                                row_subchunk_size,
+                            )
+                        ],
+                        c,
+                    ),
+                )
+                for s in range(eff_streams)
+            )
+            out_spec = pl.BlockSpec(
+                (eff_streams * (num_lanes // packing), col_size),
+                lambda r, c: (base_step + r, c),
+            )
+            pltpu.emit_pipeline(
+                _step_fn,
+                grid=(n_steps, num_cols),
+                in_specs=in_specs,
+                out_specs=out_spec,
+            )(*[in_hbm_i32] * eff_streams, out_hbm_i32)
+
+        pltpu.emit_pipeline(
+            outer_pipeline,
+            grid=(num_blocks,),
+            in_specs=pl.BlockSpec(
+                (row_chunk_size,),
+                lambda b: (b * num_cores + core_index,),
+            ),
+        )(idx_hbm_ref)
+
+    vector_mesh = plsc.VectorSubcoreMesh(
+        num_cores=sc_info.num_cores,
+        num_subcores=sc_info.num_subcores,
+        core_axis_name="core",
+        subcore_axis_name="subcore",
+    )
+    out = core_map_helper.kernel(
+        main_kernel,
+        out_type=jax.ShapeDtypeStruct((out_size + out_pad_size, h_col), table.dtype),
+        compiler_params=pltpu.CompilerParams(
+            use_tc_tiling_on_sc=True,
+            needs_layout_passes=True,
+            disable_bounds_checks=True,
+        ),
+        mesh=vector_mesh,
+        name=f"sc_gather_p{packing}_s{eff_streams}_r{eff_subchunks}_c{col_size}",
+    )(table, indices)
+    return out[:out_size] if out_pad_size else out
+
+
 def sp_entry_col_a2a(
     input_ids: jax.Array,
     embed_col_shard: jax.Array,
@@ -1103,7 +1288,16 @@ def sp_entry_col_a2a(
         ):
             from .kernel_a1 import pallas_axis_index_1d
 
-            emb_col = embed_col_shard[safe_ids]
+            if t_total >= 1024 and t_total % 2 == 0 and h_col % 128 == 0:
+                emb_col = _sc_gather_2d(
+                    embed_col_shard,
+                    safe_ids,
+                    num_streams=2,
+                    num_row_subchunks=32,
+                    col_chunk_size=512,
+                )
+            else:
+                emb_col = embed_col_shard[safe_ids]
             me = pallas_axis_index_1d(tp_axis)[0]
             v_loc = lax.dynamic_slice_in_dim(
                 valid.astype(jnp.int32), me * t_shard, t_shard, axis=0
@@ -1168,10 +1362,257 @@ def sharded_rope_gather_128(
         me = pallas_axis_index_1d(tp_axis)[0]
         pos_local = lax.dynamic_slice_in_dim(positions, me * t_shard, t_shard, axis=0)
     pos_safe = jnp.clip(pos_local, 0, cos_sin_128_table.shape[0] - 1)
-    cs_local = cos_sin_128_table[pos_safe]
-    cs_full = lax.all_gather(cs_local, axis_name=tp_axis, axis=0, tiled=True)
+    try:
+        sc_info = pltpu.get_tpu_info().sparse_core
+    except Exception:
+        sc_info = None
+    if (
+        sc_info is not None
+        and pos_safe.shape[0] >= 1024
+        and cos_sin_128_table.shape[1] == 128
+    ):
+        cs_local = _sc_gather_2d(
+            cos_sin_128_table,
+            pos_safe,
+            num_streams=2,
+            num_row_subchunks=16,
+            col_chunk_size=128,
+        )
+    else:
+        cs_local = cos_sin_128_table[pos_safe]
+    if (
+        sc_info is not None
+        and tp_size in (8, 16)
+        and cs_local.shape[0] >= 512
+        and cs_local.shape[0] % 256 == 0
+    ):
+        from sglang_tpu.kernels.xor1_bridge_all_gather import (
+            xor1_bridge_all_gather,
+        )
+
+        cs_full = xor1_bridge_all_gather(
+            cs_local, axis_name=tp_axis, tiled=True, xy_torus=True
+        )
+    else:
+        cs_full = lax.all_gather(cs_local, axis_name=tp_axis, axis=0, tiled=True)
     c64, s64 = cs_full[:, :64], cs_full[:, 64:]
     return (
         jnp.concatenate([c64, c64], axis=-1),
         jnp.concatenate([s64, s64], axis=-1),
+    )
+
+
+def pallas_ulysses_xor_a2a_gate_wo_ck64(
+    q_3d: jax.Array,
+    gate_2d: jax.Array,
+    wo_fp8: jax.Array,
+    wo_scale_2d: jax.Array,
+    *,
+    tp_axis: str = "model",
+    act_scale: float | None = None,
+    collective_id: int = 305,
+    vmem_limit_mb: int = 63,
+    interpret: bool | object = False,
+) -> jax.Array:
+    """Native `c_k=64` fused hop-ordered XOR P2P A2A + sigmoid gate + Wo FP8 matmul."""
+    if act_scale is None:
+        from .kernel_a3 import STATIC_A3_ACT_SCALE
+
+        act_scale = STATIC_A3_ACT_SCALE
+
+    if q_3d.ndim != 3:
+        raise ValueError(f"Expected 3D q_3d (tp_deg, 64, q_local), got {q_3d.shape}")
+    tp_deg, c_k, q_local = map(int, q_3d.shape)
+    g_ck, k_dim = map(int, gate_2d.shape)
+    w_k, n_dim = map(int, wo_fp8.shape)
+    if (
+        tp_deg not in (8, 16)
+        or c_k != 64
+        or q_local < 128
+        or q_local % 128 != 0
+        or q_local > 1024
+        or k_dim != tp_deg * q_local
+        or w_k != k_dim
+        or n_dim < 512
+        or n_dim % 512 != 0
+        or n_dim > 8192
+        or g_ck != c_k
+        or tuple(map(int, wo_scale_2d.shape)) != (1, n_dim)
+    ):
+        raise ValueError(
+            "Expected TP in (8, 16), c_k=64 Muse Ulysses shapes; got "
+            f"q_3d={q_3d.shape}, gate_2d={gate_2d.shape}, wo_fp8={wo_fp8.shape}, wo_scale_2d={wo_scale_2d.shape}"
+        )
+
+    k_sub = 512 if q_local > 512 else q_local
+    n_k_sub = q_local // k_sub
+    bn = n_dim
+    sub_n = 1024 if (bn >= 1024 and bn % 1024 == 0) else 512
+    bm = 64
+    fp8_max = 448.0
+    d_order = jnp.asarray(
+        (0, 1, 2, 4, 8, 3, 5, 6, 9, 10, 12, 7, 11, 13, 14, 15)
+        if tp_deg == 16
+        else (0, 1, 2, 4, 3, 5, 6, 7),
+        dtype=jnp.int32,
+    )
+
+    def _kern(
+        d_smem,
+        src_hbm,
+        g_hbm,
+        w_hbm,
+        w_sc_ref,
+        out_hbm,
+        recv_vmem,
+        acc_vmem,
+        w_buf,
+        g_buf,
+        out_buf,
+        rsems,
+        ssems,
+        w_sems,
+        g_sems,
+        out_sem,
+    ):
+        me = lax.axis_index(tp_axis).astype(jnp.int32)
+
+        def _step_k0(step_idx):
+            return lax.bitwise_xor(me, d_smem[step_idx]) * q_local
+
+        barrier = pltpu.get_barrier_semaphore()
+        for off in range(1, tp_deg):
+            pl.semaphore_signal(barrier, device_id={tp_axis: lax.rem(me + off, tp_deg)})
+        k0_init = _step_k0(jnp.int32(0))
+        pltpu.make_async_copy(
+            w_hbm.at[pl.ds(k0_init, k_sub), :], w_buf.at[0, :, :], w_sems.at[0]
+        ).start()
+        pltpu.make_async_copy(
+            g_hbm.at[:, pl.ds(k0_init, k_sub)], g_buf.at[0, :, :], g_sems.at[0]
+        ).start()
+        pl.semaphore_wait(barrier, tp_deg - 1)
+
+        pltpu.make_async_copy(
+            src_hbm.at[pl.ds(me, 1), :, :], recv_vmem.at[pl.ds(0, 1), :, :], rsems.at[0]
+        ).start()
+        for slot in range(1, tp_deg):
+            peer = lax.bitwise_xor(me, d_smem[slot])
+            pltpu.make_async_remote_copy(
+                src_ref=src_hbm.at[pl.ds(peer, 1), :, :],
+                dst_ref=recv_vmem.at[pl.ds(slot, 1), :, :],
+                send_sem=ssems.at[slot],
+                recv_sem=rsems.at[slot],
+                device_id={tp_axis: peer},
+            ).start()
+
+        z_tile = jnp.zeros((bm, sub_n), dtype=jnp.float32)
+        act_sc_f32 = jnp.float32(act_scale)
+        for c0 in range(0, bn, sub_n):
+            acc_vmem[:, c0 : c0 + sub_n] = z_tile
+
+        def _k_body(slot, _):
+            cur_k0 = _step_k0(slot)
+            if n_k_sub == 2:
+                pltpu.make_async_copy(
+                    recv_vmem.at[pl.ds(slot, 1), :, :],
+                    recv_vmem.at[pl.ds(slot, 1), :, :],
+                    rsems.at[slot],
+                ).wait()
+            for sub in range(n_k_sub):
+                cur = sub if n_k_sub == 2 else lax.rem(slot, 2)
+                nxt = ((sub + 1) % 2) if n_k_sub == 2 else lax.rem(slot + 1, 2)
+                cur_sub_k0 = cur_k0 + sub * k_sub
+                if n_k_sub == 2 and sub == 0:
+                    nk0 = cur_k0 + k_sub
+                    pltpu.make_async_copy(
+                        w_hbm.at[pl.ds(nk0, k_sub), :], w_buf.at[nxt, :, :], w_sems.at[nxt]
+                    ).start()
+                    pltpu.make_async_copy(
+                        g_hbm.at[:, pl.ds(nk0, k_sub)], g_buf.at[nxt, :, :], g_sems.at[nxt]
+                    ).start()
+                else:
+
+                    @pl.when(slot + 1 < tp_deg)
+                    def _prefetch_nxt():
+                        nk0 = _step_k0(slot + 1)
+                        pltpu.make_async_copy(
+                            w_hbm.at[pl.ds(nk0, k_sub), :], w_buf.at[nxt, :, :], w_sems.at[nxt]
+                        ).start()
+                        pltpu.make_async_copy(
+                            g_hbm.at[:, pl.ds(nk0, k_sub)], g_buf.at[nxt, :, :], g_sems.at[nxt]
+                        ).start()
+
+                if n_k_sub == 1:
+                    pltpu.make_async_copy(
+                        recv_vmem.at[pl.ds(slot, 1), :, :],
+                        recv_vmem.at[pl.ds(slot, 1), :, :],
+                        rsems.at[slot],
+                    ).wait()
+                pltpu.make_async_copy(
+                    g_buf.at[cur, :, :], g_hbm.at[:, pl.ds(cur_sub_k0, k_sub)], g_sems.at[cur]
+                ).wait()
+                pltpu.make_async_copy(
+                    w_buf.at[cur, :, :], w_hbm.at[pl.ds(cur_sub_k0, k_sub), :], w_sems.at[cur]
+                ).wait()
+                r_c0, r_c1 = sub * k_sub, (sub + 1) * k_sub
+                g_sig = jax.nn.sigmoid(g_buf[cur, :, :].astype(jnp.float32)).astype(jnp.bfloat16)
+                prod = (
+                    g_sig * recv_vmem[slot, :, r_c0:r_c1].astype(jnp.bfloat16)
+                ).astype(jnp.float32)
+                q_fp8 = jnp.clip(prod, -fp8_max, fp8_max).astype(jnp.float8_e4m3fn)
+                for c0 in range(0, bn, sub_n):
+                    c1 = c0 + sub_n
+                    acc_vmem[:, c0:c1] = acc_vmem[:, c0:c1] + jnp.dot(
+                        q_fp8, w_buf[cur, :, c0:c1], preferred_element_type=jnp.float32
+                    )
+            return None
+
+        lax.fori_loop(0, tp_deg, _k_body, None)
+        for c0 in range(0, bn, sub_n):
+            c1 = c0 + sub_n
+            sc_tile = w_sc_ref[:, c0:c1] * act_sc_f32
+            out_buf[:, c0:c1] = (acc_vmem[:, c0:c1] * sc_tile).astype(jnp.bfloat16)
+        pltpu.make_async_copy(out_buf, out_hbm, out_sem).start()
+        for slot in range(1, tp_deg):
+            peer = lax.bitwise_xor(me, d_smem[slot])
+            pltpu.make_async_copy(
+                src_hbm.at[pl.ds(peer, 1), :, :],
+                src_hbm.at[pl.ds(peer, 1), :, :],
+                ssems.at[slot],
+            ).wait()
+        pltpu.make_async_copy(out_buf, out_hbm, out_sem).wait()
+
+    any_spec = pl.BlockSpec(memory_space=getattr(pltpu, "ANY", pltpu.HBM))
+    call_kw = dict(
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(1,),
+            in_specs=[any_spec, any_spec, any_spec, pl.BlockSpec(memory_space=pltpu.VMEM)],
+            out_specs=any_spec,
+            scratch_shapes=[
+                pltpu.VMEM((tp_deg, bm, q_local), jnp.float8_e4m3fn),
+                pltpu.VMEM((bm, bn), jnp.float32),
+                pltpu.VMEM((2, k_sub, bn), jnp.float8_e4m3fn),
+                pltpu.VMEM((2, bm, k_sub), jnp.bfloat16),
+                pltpu.VMEM((bm, bn), jnp.bfloat16),
+                pltpu.SemaphoreType.DMA((tp_deg,)),
+                pltpu.SemaphoreType.DMA((tp_deg,)),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA,
+            ],
+        ),
+        out_shape=jax.ShapeDtypeStruct((c_k, n_dim), jnp.bfloat16),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("arbitrary",),
+            collective_id=collective_id,
+            vmem_limit_bytes=vmem_limit_mb * (1 << 20),
+            disable_bounds_checks=True,
+        ),
+        name=f"pallas_ulysses_xor_a2a_gate_wo_ck64_bn{bn}",
+    )
+    if interpret is not False:
+        call_kw["interpret"] = interpret
+    return pl.pallas_call(_kern, **call_kw)(
+        d_order, q_3d, gate_2d, wo_fp8, wo_scale_2d
     )
