@@ -1112,11 +1112,11 @@ def test_full_decode_prefix_hit_allowed_without_state():
     page = stage.manager.kv_args.page_size
     stage.replies[ROOM] = {"tcp://d0:1": {"attn_tp_size": 2, "prefix_len": 2 * page}}
     with stage.manager._state_lock:
-        stage._close(ROOM, [5, 6], [], b"")
+        stage._close(ROOM, [5, 6], [], b"", at_result=True)
     assert stage.sent[ROOM]["full"] == []
     with pytest.raises(ValueError, match="prefix"):
         with stage.manager._state_lock:
-            stage._close(ROOM, [5], [], b"")
+            stage._close(ROOM, [5], [], b"", at_result=True)
 
 
 def test_later_decode_rank_prefix_disagreement_rejected():
