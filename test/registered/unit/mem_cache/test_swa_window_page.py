@@ -28,6 +28,7 @@ from sglang.srt.mem_cache.allocator.swa import (
 )
 from sglang.srt.mem_cache.common import free_kv_row_segments
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.mem_cache.prefill_budget import SWAPrefillBudget
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.pool_configurator import SWARequestCapPoolConfigurator
 from sglang.srt.platforms.interface import SRTPlatform
@@ -414,6 +415,48 @@ class TestSWAWindowPage(CustomTestCase):
         self.assertFalse(
             SRTPlatform.swa_window_page_pd_transfer(None, transfer_backend="custom")
         )
+
+    @parameterized.expand(
+        [
+            # A 24-token window kept at 16-token tree pages: two pages, plus one.
+            ("radix_on", True, PAGE, 2 * PAGE + PAGE),
+            ("radix_off", False, SWA_PAGE, 24 + SWA_PAGE),
+        ]
+    )
+    def test_prefill_budget_checkpoint_headroom_follows_window_retirement(
+        self, _name, shares_prefixes, checkpoint_page, headroom
+    ):
+        """Chunk checkpoints retire window rows at the tree page while a radix
+        tree caches them and at the window page otherwise; a continuation cap
+        or reservation short of what a checkpoint keeps admits a chunk the
+        window pool cannot hold ("Prefill out of memory"). A request's own
+        allocation and decode retirement stay at the window page."""
+        tree = SimpleNamespace(
+            supports_prefix_sharing=lambda: shares_prefixes, sliding_window_size=24
+        )
+        budget = SWAPrefillBudget(_allocator(), tree)
+        self.assertEqual(budget.window_page_size, SWA_PAGE)
+        self.assertEqual(budget.checkpoint_page_size, checkpoint_page)
+        with mock.patch.object(
+            SWAPrefillBudget,
+            "remaining_window_tokens",
+            new_callable=mock.PropertyMock,
+            # One row short of two pages past the checkpoint headroom.
+            return_value=headroom + 2 * PAGE - 1,
+        ):
+            self.assertEqual(budget._continuation_chunk_cap(), PAGE)
+        offsets = []
+        for continuation in (False, True):
+            budget.swa_offset = 0
+            budget.reserve(PAGE, 1, is_chunked_continuation=continuation)
+            offsets.append(budget.swa_offset)
+        self.assertEqual(offsets[1] - offsets[0], headroom - (24 + SWA_PAGE))
+
+    def test_prefill_budget_equal_pages_skip_the_prefix_sharing_query(self):
+        tree = SimpleNamespace(sliding_window_size=24)
+        budget = SWAPrefillBudget(_allocator(swa_page_size=None), tree)
+        self.assertEqual(budget.window_page_size, PAGE)
+        self.assertEqual(budget.checkpoint_page_size, PAGE)
 
     def test_window_page_must_divide_the_full_page(self):
         self.assertEqual(window_page_size_of(_allocator(swa_page_size=None)), PAGE)
