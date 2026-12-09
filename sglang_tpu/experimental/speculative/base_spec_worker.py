@@ -1122,7 +1122,10 @@ class TpuSpecWorker(BaseSpecWorker):
             self._host_metadata_cache = h2d_cache
         # The plan pads with the reserved pool row 0, which no live request holds.
         req_pool_indices_cpu = getattr(verify_input, "req_pool_indices_cpu", None)
-        if req_pool_indices_cpu is not None and req_pool_indices_cpu.device.type == "cpu":
+        if (
+            req_pool_indices_cpu is not None
+            and req_pool_indices_cpu.device.type == "cpu"
+        ):
             live_mask = h2d_cache.get_by_value(
                 "live_mask", req_pool_indices_cpu != 0, self.device
             )

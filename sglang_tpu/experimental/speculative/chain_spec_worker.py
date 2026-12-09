@@ -60,9 +60,6 @@ from sglang_tpu.experimental.speculative.chain_draft_worker import (
 )
 from sglang_tpu.experimental.speculative.chain_info import HostPaddedChainDraftInput
 from sglang_tpu.experimental.speculative.draft_forward import forward_draft_rows
-from sglang_tpu.experimental.speculative.spec_ops import (
-    seed_pd_carry_and_checkpoints,
-)
 from sglang_tpu.experimental.speculative.eagle3.eagle3_draft_worker import (
     TpuEagle3DraftWorker,
 )
@@ -72,6 +69,7 @@ from sglang_tpu.experimental.speculative.mtp.mtp_draft_worker import (
 from sglang_tpu.experimental.speculative.spec_ops import (
     build_chain_block_inputs,
     commit_carry,
+    seed_pd_carry_and_checkpoints,
     select_verify_rows,
 )
 from sglang_tpu.experimental.speculative.spec_types import (

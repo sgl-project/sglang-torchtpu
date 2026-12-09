@@ -2,20 +2,19 @@
 
 from __future__ import annotations
 
+import unittest
 from array import array
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
 
-from sglang.srt.disaggregation import decode_schedule_batch_mixin
 from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
     ScheduleBatchDisaggregationDecodeMixin,
 )
-from sglang.srt.mem_cache.kv.state_storage import write_mamba_index_mapping
 from sglang.srt.sampling.sampling_params import SamplingParams
-from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.experimental.sampling.sampling_batch_info import HostPaddedSamplingInfo
 from sglang_tpu.experimental.speculative.base_spec_worker import TpuSpecWorker
@@ -29,6 +28,8 @@ from sglang_tpu.experimental.speculative.spec_ops import (
 from sglang_tpu.host_metadata_cache import HostMetadataCache
 from sglang_tpu.mamba_pool import AT_SLOT
 from sglang_tpu.overlap_utils_tpu import resolve_device_accept_seq_lens_tpu
+
+register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
 
 class TestPdFusedBucketOps(CustomTestCase):
