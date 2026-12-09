@@ -108,6 +108,30 @@ class TestCheckTorchTpuInternalApis(CustomTestCase):
             },
         )
 
+    def test_scan_string_references_ignores_comments_docstrings_and_dunders(self):
+        src = "\n".join(
+            [
+                '"""Docstring mentioning torch_tpu._internal.doc and torch.tpu._doc."""',
+                "import importlib",
+                "from unittest.mock import patch",
+                "# Comment mentioning torch_tpu._internal.comment and torch.tpu._comment",
+                'mod = importlib.import_module("torch_tpu._internal.compile._backend")',
+                'p1 = patch("torch_tpu._internal.pallas.jax_op")',
+                'p2 = patch("torch.tpu._clear_cache")',
+                'dunder = "torch.tpu.__name__"',
+                'pub = "torch.tpu.pallas.jax_op"',
+            ]
+        )
+        found = checker.scan_python_source(src)
+        self.assertEqual(
+            found,
+            {
+                "torch_tpu._internal.compile._backend",
+                "torch_tpu._internal.pallas.jax_op",
+                "torch.tpu._clear_cache",
+            },
+        )
+
     def test_scan_internal_env_vars_python_ignores_comments_and_docstrings(self):
         src = "\n".join(
             [
@@ -165,7 +189,18 @@ class TestCheckTorchTpuInternalApis(CustomTestCase):
             # 1. Write baseline and confirm full-repo check passes.
             rc, out, err = _run_main("--repo-root", tmp, "--write-baseline")
             self.assertEqual(rc, 0, err)
-            self.assertIn("2 internal TorchTPU reference(s) in 2 file(s)", out)
+            self.assertIn(
+                "2 reference(s) across 2 internal TorchTPU symbol(s) in 2 file(s)",
+                out,
+            )
+            loaded = checker.load_baseline(tmp)
+            self.assertEqual(
+                loaded,
+                {
+                    "TORCH_TPU_INTERNAL_FOO": ["benchmark/tpu/run.sh"],
+                    "torch_tpu._internal.pallas.jax_op": ["sglang_tpu/mod_a.py"],
+                },
+            )
 
             rc, out, err = _run_main("--repo-root", tmp)
             self.assertEqual(rc, 0, err)

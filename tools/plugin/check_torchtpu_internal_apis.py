@@ -5,9 +5,11 @@ Prevents new references to private TorchTPU interfaces from being introduced
 while existing ones are migrated to public ``torch.tpu`` / ``TORCH_TPU_*``
 equivalents:
 
-1. ``torch_tpu._internal`` imports (AST on ``.py``).
-2. Private ``torch.tpu._*`` attribute accesses and imports (AST on ``.py``;
-   dunder names such as ``__name__`` are ignored).
+1. ``torch_tpu._internal`` imports and string references such as ``patch(...)``,
+   ``sys.modules[...]``, or ``importlib.import_module(...)`` (AST on ``.py``,
+   excluding comments and docstrings).
+2. Private ``torch.tpu._*`` attribute accesses, imports, and string references
+   (AST on ``.py``; dunder names such as ``__name__`` are ignored).
 3. ``TORCH_TPU_INTERNAL_*`` environment variable names (AST string literals on
    ``.py`` excluding docstrings; comment-stripped lines on ``.sh`` / ``.yaml``
    / ``.yml``).
@@ -60,6 +62,8 @@ EXCLUDED_PATHS = frozenset(
 )
 
 _INTERNAL_ENV_RE = re.compile(r"\bTORCH_TPU_INTERNAL_[A-Z0-9_]+\b")
+_INTERNAL_MOD_STR_RE = re.compile(r"\btorch_tpu\._internal(?:\.[A-Za-z0-9_]+)*\b")
+_TORCH_TPU_PRIV_STR_RE = re.compile(r"\btorch\.tpu\.(_[A-Za-z0-9_]+)\b")
 _TPU_WORD_RE = re.compile(r"\btpu\b")
 
 
@@ -210,6 +214,11 @@ def scan_python_source(source: str, filename: str = "<string>") -> set[str]:
         ):
             for match in _INTERNAL_ENV_RE.findall(node.value):
                 found.add(match)
+            for match in _INTERNAL_MOD_STR_RE.findall(node.value):
+                found.add(match)
+            for m in _TORCH_TPU_PRIV_STR_RE.finditer(node.value):
+                if _is_private_attr(m.group(1)):
+                    found.add(m.group(0))
 
     return found
 
@@ -261,8 +270,8 @@ def scan_file(path: str) -> list[str]:
 
 
 def collect(repo_root: str, only: Optional[list[str]] = None) -> dict[str, list[str]]:
-    """Collect ``relpath -> sorted symbols`` across the repo or ``only`` files."""
-    results: dict[str, list[str]] = {}
+    """Collect ``symbol -> sorted relpaths`` across the repo or ``only`` files."""
+    by_symbol: dict[str, set[str]] = {}
     if only is not None:
         paths = [
             os.path.join(repo_root, rel)
@@ -274,10 +283,9 @@ def collect(repo_root: str, only: Optional[list[str]] = None) -> dict[str, list[
 
     for path in paths:
         rel = _rel(path, repo_root)
-        symbols = scan_file(path)
-        if symbols:
-            results[rel] = symbols
-    return results
+        for sym in scan_file(path):
+            by_symbol.setdefault(sym, set()).add(rel)
+    return {sym: sorted(files) for sym, files in sorted(by_symbol.items())}
 
 
 def load_baseline(
@@ -288,7 +296,7 @@ def load_baseline(
         return {}
     with open(path, "r", encoding="utf-8") as handle:
         payload = json.load(handle)
-    return {k: sorted(set(v)) for k, v in payload.items()}
+    return {sym: sorted(set(files)) for sym, files in payload.items()}
 
 
 def write_baseline(
@@ -298,7 +306,9 @@ def write_baseline(
 ) -> str:
     path = baseline_path or os.path.join(repo_root, BASELINE_PATH)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    payload = {rel: sorted(set(syms)) for rel, syms in sorted(entries.items()) if syms}
+    payload = {
+        sym: sorted(set(files)) for sym, files in sorted(entries.items()) if files
+    }
     with open(path, "w", encoding="utf-8") as handle:
         json.dump(payload, handle, indent=2)
         handle.write("\n")
@@ -312,6 +322,7 @@ def compare(
 ) -> tuple[list[str], list[str]]:
     """Return ``(violations, improvements)`` as human-readable lines.
 
+    Both ``current`` and ``baseline`` map ``symbol -> sorted list of relpaths``.
     When ``checked_files`` is ``None``, a full-repo scan was performed and
     files absent from ``current`` are reported as improvements. When
     ``checked_files`` is provided (``--files`` mode), only those files are
@@ -320,19 +331,17 @@ def compare(
     violations: list[str] = []
     improvements: list[str] = []
 
-    if checked_files is None:
-        all_files = sorted(set(current) | set(baseline))
-    else:
-        all_files = sorted(checked_files)
-
-    for rel in all_files:
-        cur_syms = set(current.get(rel, ()))
-        base_syms = set(baseline.get(rel, ()))
-        for sym in sorted(cur_syms - base_syms):
+    for sym in sorted(set(current) | set(baseline)):
+        cur_files = set(current.get(sym, ()))
+        base_files = set(baseline.get(sym, ()))
+        if checked_files is not None:
+            cur_files &= checked_files
+            base_files &= checked_files
+        for rel in sorted(cur_files - base_files):
             violations.append(
                 f"{rel}: {sym} (not in baseline; use public torch.tpu / TORCH_TPU_* API)"
             )
-        for sym in sorted(base_syms - cur_syms):
+        for rel in sorted(base_files - cur_files):
             improvements.append(f"{rel}: removed {sym}")
 
     return violations, improvements
@@ -368,9 +377,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         entries = collect(repo_root)
         path = write_baseline(repo_root, entries, baseline_path=args.baseline)
         total = sum(len(v) for v in entries.values())
+        n_files = len({f for files in entries.values() for f in files})
         print(
-            f"wrote {_rel(path, repo_root)}: {total} internal TorchTPU reference(s) "
-            f"in {len(entries)} file(s)"
+            f"wrote {_rel(path, repo_root)}: {total} reference(s) across "
+            f"{len(entries)} internal TorchTPU symbol(s) in {n_files} file(s)"
         )
         return 0
 
