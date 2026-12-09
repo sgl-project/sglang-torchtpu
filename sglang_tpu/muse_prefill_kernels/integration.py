@@ -109,11 +109,13 @@ class _Ops(NamedTuple):
     moe_fp8_4d: object = None
     moe_agd_4d: object = None
     moe_fp8_agd_4d: object = None
-    # Wave-25 pre-short-w25 L61 KV-only + 128-row pruned Q/Gate Ulysses ops.
+    # Wave-25 pre-short-w25 L61 KV-only + 128/256-row pruned Q/Gate Ulysses ops.
     a1_ulysses_l61_kv_only: object = None
     a1_ulysses_l61_kv_only_nope: object = None
     a1_ulysses_l61_qg_128: object = None
     a1_ulysses_l61_qg_128_nope: object = None
+    a1_ulysses_l61_qg_256: object = None
+    a1_ulysses_l61_qg_256_nope: object = None
 
 
 _HYBRID_A1_VARIANTS = (
@@ -1847,6 +1849,8 @@ def _ops(
     a1_ulysses_l61_kv_only_nope_op = None
     a1_ulysses_l61_qg_128_op = None
     a1_ulysses_l61_qg_128_nope_op = None
+    a1_ulysses_l61_qg_256_op = None
+    a1_ulysses_l61_qg_256_nope_op = None
     if causal_chunk_stream and a1_variant == "v10_sp":
         import jax.numpy as jnp
         from sglang_tpu.muse_prefill_kernels.attn_kernels import (
@@ -2236,6 +2240,14 @@ def _ops(
                     )
                 if c_k <= 8192:
                     return pallas_ulysses_xor_a2a_gate_wo(
+                        q_3d,
+                        gate_k,
+                        wo_in,
+                        wo_sc,
+                        tp_axis=_AXIS,
+                    )
+                if c_k >= 16384 and c_k % 512 == 0:
+                    return entry_exit.pallas_ulysses_xor_a2a_gate_wo_large(
                         q_3d,
                         gate_k,
                         wo_in,
@@ -2694,11 +2706,33 @@ def _ops(
                     sin_128,
                 )
 
+            def a1_ul_l61_qg_256(
+                attn_in_256: jax.Array,
+                wqkvg: jax.Array,
+                wqkvg_sc3d: jax.Array,
+                w_gate: jax.Array,
+                w_gate_sc: jax.Array,
+                cos_256: jax.Array,
+                sin_256: jax.Array,
+            ) -> tuple[jax.Array, jax.Array]:
+                return l61_qg_rope_sm(
+                    attn_in_256,
+                    wqkvg,
+                    wqkvg_sc3d,
+                    w_gate,
+                    w_gate_sc,
+                    cos_256,
+                    sin_256,
+                )
+
             a1_ulysses_l61_kv_only_op = export(
                 "a1_ulysses_l61_kv" + a1_w8_tag + ul_ps_sfx, a1_ul_l61_kv_only, 5, 1
             )
             a1_ulysses_l61_qg_128_op = export(
                 "a1_ulysses_l61_qg128" + a1_w8_tag + ul_ps_sfx, a1_ul_l61_qg_128, 7, 2
+            )
+            a1_ulysses_l61_qg_256_op = export(
+                "a1_ulysses_l61_qg256" + a1_w8_tag + ul_ps_sfx, a1_ul_l61_qg_256, 7, 2
             )
             if _supports_a1_has_rope:
                 l61_kv_nope_sm = shard(_l61_kv_nope, 5, 1)
@@ -2732,6 +2766,25 @@ def _ops(
                         sin_128,
                     )
 
+                def a1_ul_l61_qg_256_nope(
+                    attn_in_256: jax.Array,
+                    wqkvg: jax.Array,
+                    wqkvg_sc3d: jax.Array,
+                    w_gate: jax.Array,
+                    w_gate_sc: jax.Array,
+                    cos_256: jax.Array,
+                    sin_256: jax.Array,
+                ) -> tuple[jax.Array, jax.Array]:
+                    return l61_qg_nope_sm(
+                        attn_in_256,
+                        wqkvg,
+                        wqkvg_sc3d,
+                        w_gate,
+                        w_gate_sc,
+                        cos_256,
+                        sin_256,
+                    )
+
                 a1_ulysses_l61_kv_only_nope_op = export(
                     "a1_ulysses_l61_kv" + a1_w8_tag + ul_ps_sfx + "_nope",
                     a1_ul_l61_kv_only_nope,
@@ -2741,6 +2794,12 @@ def _ops(
                 a1_ulysses_l61_qg_128_nope_op = export(
                     "a1_ulysses_l61_qg128" + a1_w8_tag + ul_ps_sfx + "_nope",
                     a1_ul_l61_qg_128_nope,
+                    7,
+                    2,
+                )
+                a1_ulysses_l61_qg_256_nope_op = export(
+                    "a1_ulysses_l61_qg256" + a1_w8_tag + ul_ps_sfx + "_nope",
+                    a1_ul_l61_qg_256_nope,
                     7,
                     2,
                 )
@@ -3337,6 +3396,8 @@ def _ops(
         a1_ulysses_l61_kv_only_nope=a1_ulysses_l61_kv_only_nope_op,
         a1_ulysses_l61_qg_128=a1_ulysses_l61_qg_128_op,
         a1_ulysses_l61_qg_128_nope=a1_ulysses_l61_qg_128_nope_op,
+        a1_ulysses_l61_qg_256=a1_ulysses_l61_qg_256_op,
+        a1_ulysses_l61_qg_256_nope=a1_ulysses_l61_qg_256_nope_op,
         **agd_ops,
     )
 
@@ -4372,6 +4433,8 @@ class MusePrefillKernels(torch.nn.Module):
         forward_batch,
         exit_last_index: Optional[torch.Tensor] = None,
         captured_by_slot: Optional[dict[int, torch.Tensor]] = None,
+        *,
+        exit_bf16: bool = False,
     ) -> torch.Tensor:
         """Replicated fp32 stream ``[T, H]`` into layer ``start`` -> out of layer ``end - 1``."""
         from sglang_tpu.rank_local import rank_slice
@@ -4483,7 +4546,7 @@ class MusePrefillKernels(torch.nn.Module):
                 )
         if stream_shard is None:
             stream_shard = rank_slice(stream, 0, self.tp_size, self.tp_rank)
-        if self.stream_bf16 and stream_shard.dtype != torch.bfloat16:
+        if getattr(self, "stream_bf16", False) and stream_shard.dtype != torch.bfloat16:
             stream_shard = stream_shard.to(torch.bfloat16)
         if chunk_metas is None:
             if self.rope_own_op is not None and not self._a1_skip:
@@ -4643,13 +4706,21 @@ class MusePrefillKernels(torch.nn.Module):
             t_start = self.tp_rank * t_shard
             in_range = (eff_idx >= t_start) & (eff_idx < t_start + t_shard)
             local_idx = (eff_idx - t_start).clamp(0, t_shard - 1)
+            exit_rows = stream_shard.index_select(0, local_idx)
+            if (
+                exit_bf16
+                and getattr(self, "_all_layers_on_kernels", False)
+                and exit_rows.dtype != torch.bfloat16
+                and (t_shard < 8192 or exit_last_index.shape[0] > 64)
+            ):
+                exit_rows = exit_rows.to(torch.bfloat16)
             local_rows = torch.where(
                 in_range.unsqueeze(1),
-                stream_shard.index_select(0, local_idx),
-                stream_shard.new_zeros(()),
+                exit_rows,
+                exit_rows.new_zeros(()),
             )
             out_exit = self.ops.sum_stream(local_rows)
-            if self.stream_bf16 and not self._all_layers_on_kernels:
+            if getattr(self, "stream_bf16", False) and not self._all_layers_on_kernels:
                 out_exit = out_exit.float()
             if trap_ctx is not None:
                 ext_lens = getattr(forward_batch, "extend_seq_lens", None)
@@ -4686,7 +4757,7 @@ class MusePrefillKernels(torch.nn.Module):
             out_full = self._gather(stream_shard)
             if inv_cm_perm is not None:
                 out_full = out_full.index_select(0, inv_cm_perm)
-        if self.stream_bf16 and not self._all_layers_on_kernels:
+        if getattr(self, "stream_bf16", False) and not self._all_layers_on_kernels:
             out_full = out_full.float()
         if trap_ctx is not None:
             _record_nan_trap(
@@ -6046,12 +6117,17 @@ class MusePrefillKernels(torch.nn.Module):
         kv_only_op = _pick_v10_op(
             self.ops, "a1_ulysses_l61_kv_only", is_nope=is_nope
         )
-        qg_128_op = _pick_v10_op(
-            self.ops, "a1_ulysses_l61_qg_128", is_nope=is_nope
+        qg_op_name = (
+            "a1_ulysses_l61_qg_128" if pad_bs == 128 else "a1_ulysses_l61_qg_256"
+        )
+        qg_128_op = (
+            _pick_v10_op(self.ops, qg_op_name, is_nope=is_nope)
+            if pad_bs in (128, 256)
+            else None
         )
         if (
-            pad_bs == 128
-            and bs <= 128
+            pad_bs in (128, 256)
+            and bs <= pad_bs
             and kv_only_op is not None
             and qg_128_op is not None
             and getattr(self.ops, "sum_stream", None) is not None
@@ -6080,8 +6156,8 @@ class MusePrefillKernels(torch.nn.Module):
                 if k == 0:
                     kv_pruned_u8 = kv_sel_u8
                     if is_nope:
-                        cos_128 = cos_k[:128]
-                        sin_128 = sin_k[:128]
+                        cos_128 = cos_k[:pad_bs]
+                        sin_128 = sin_k[:pad_bs]
                     elif not rope_own:
                         cos_128 = cos_k.index_select(0, loc_idx)
                         sin_128 = sin_k.index_select(0, loc_idx)
@@ -6104,13 +6180,13 @@ class MusePrefillKernels(torch.nn.Module):
 
             assert kv_pruned_u8 is not None and kv_dtype is not None
             kv_pruned = kv_pruned_u8.view(kv_dtype)
-            active_128 = torch.nn.functional.pad(active, (0, 128 - bs))
+            active_128 = torch.nn.functional.pad(active, (0, pad_bs - bs))
             cm_idx = (
                 inv_cm_perm.index_select(0, eff_idx.long())
                 if inv_cm_perm is not None
                 else eff_idx.long()
             )
-            cm_idx_128 = torch.nn.functional.pad(cm_idx, (0, 128 - bs))
+            cm_idx_128 = torch.nn.functional.pad(cm_idx, (0, pad_bs - bs))
             x_shard = in_slices[0] if not multi_chunk else torch.cat(in_slices, dim=0)
             r_span = x_shard.shape[0]
             r_start = self.tp_rank * r_span

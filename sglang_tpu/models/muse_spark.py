@@ -8411,6 +8411,11 @@ class MuseSparkTextModel(nn.Module):
                     stream,
                     forward_batch,
                     exit_last_index=exit_last_index,
+                    exit_bf16=(
+                        self.pp_group.is_last_rank
+                        and not self.layers_to_capture
+                        and kernels.end == self.end_layer
+                    ),
                     captured_by_slot=captured_by_slot
                     if self.layers_to_capture
                     else None,
