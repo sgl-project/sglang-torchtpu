@@ -33,7 +33,7 @@ def _is_pow2(x: int) -> bool:
     return x > 0 and (x & (x - 1)) == 0
 
 
-def supported(
+def dcp_topk_compact_tc_supported(
     rows_shape: tuple[int, int],
     *,
     page_size: int,

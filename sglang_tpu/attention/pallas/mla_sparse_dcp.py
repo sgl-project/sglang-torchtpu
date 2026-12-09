@@ -15,9 +15,7 @@ import jax.numpy as jnp
 from sglang_tpu.attention.pallas.mla_sparse import kv_cache_utils
 from sglang_tpu.attention.pallas.mla_sparse.dcp_topk_compact_tc import (
     dcp_topk_compact_tc,
-)
-from sglang_tpu.attention.pallas.mla_sparse.dcp_topk_compact_tc import (
-    supported as dcp_topk_compact_tc_supported,
+    dcp_topk_compact_tc_supported,
 )
 from sglang_tpu.attention.pallas.mla_sparse.kernel import (
     DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE,

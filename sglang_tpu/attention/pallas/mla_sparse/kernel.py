@@ -1434,6 +1434,8 @@ def _lookup_local_slice(
     seq_page_ids = slice_rows // page_size
     token_offset = slice_rows % page_size
     page_ids = gather_page_ids(page_indices, seq_page_ids, seq_ids, max_num_seqs)
+    # Scatter "-1" padding across HBM pages/offsets using large primes (same as
+    # prepare_gather_indices above) to avoid read hot spots in sc_dsa_gather.
     scattered_page = _spread(flat_idx * 104729, total_num_pages)
     scattered_offset = _spread(flat_idx * 15485863, page_size)
     page_ids = jnp.where(is_padding, scattered_page, page_ids)
