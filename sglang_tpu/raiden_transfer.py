@@ -13,6 +13,7 @@ the running model), and a DMA that completes with an error raises at the poll.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import time
@@ -138,6 +139,25 @@ def host_control_port_candidates():
         yield get_free_port()
 
 
+@contextlib.contextmanager
+def _static_host_staging():
+    """Build a manager whose host pages a peer can read. Raiden refuses host
+    transfers under dynamic host staging, which it reads from the environment
+    in its constructor; the P/D transfer manager turns that on for the whole
+    process, and a pool built after it (the L2 extension's decode slab) would
+    inherit it."""
+    key = "TPU_RAIDEN_DYNAMIC_HOST_STAGING"
+    previous = os.environ.get(key)
+    os.environ[key] = "0"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
+
+
 class RaidenKVTransfer:
     """Owns a raiden ``KVCacheManager`` over a TPU pool's page-major tensors and
     issues page-granular D2H / H2D transfers.
@@ -216,7 +236,8 @@ class RaidenKVTransfer:
             tried: List[int] = []
             for port in host_control_port_candidates():
                 try:
-                    self._mgr = build(port)
+                    with _static_host_staging():
+                        self._mgr = build(port)
                 except RuntimeError as error:
                     # The native constructor binds the port; another socket may
                     # have taken it since it was picked.
