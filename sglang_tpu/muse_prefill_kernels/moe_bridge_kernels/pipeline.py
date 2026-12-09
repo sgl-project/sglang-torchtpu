@@ -2855,16 +2855,22 @@ def fused_moe_full_bridge_and_ffn(
             and not _b2_direct_fp8_1pass
             and _use_static_fp8_lhs
         )
-        _use_c64k_2x_overlap = bool(
-            _overlap_eligible_common
-            and ep_size >= 16
-            and t_local == 4096
-            and next_in_gather_rows == 0
-        )
+        _overlap_chunks: tuple[int, ...] = ()
+        if _overlap_eligible_common and next_in_gather_rows == 0:
+            if ep_size >= 16 and t_local == 8192:
+                _overlap_chunks = (2048, 3072, 3072)
+            elif ep_size >= 16 and t_local == 4096:
+                _overlap_chunks = (2048, 2048)
+            elif ep_size == 8 and t_local >= 8192 and (t_local % 256) == 0:
+                _overlap_chunks = (t_local // 2, t_local // 2)
+            else:
+                _fb_n, _fb_tok = _resolve_moe_micro_chunks(t_local, ep_size, topk)
+                if _fb_n == 2 and (_fb_tok * 2 == t_local) and t_local >= 8192:
+                    _overlap_chunks = (_fb_tok, _fb_tok)
         _size_m_p = ep_size * t_local * topk
         _mc_n_chunks, _mc_c_tok = (
-            (2, 2048)
-            if _use_c64k_2x_overlap
+            (len(_overlap_chunks), _overlap_chunks[0])
+            if _overlap_chunks
             else (
                 _resolve_moe_micro_chunks(t_local, ep_size, topk)
                 if (
@@ -2876,13 +2882,7 @@ def fused_moe_full_bridge_and_ffn(
             )
         )
         _needs_moe_micro_chunk = _mc_n_chunks > 1
-        _use_2x_ag_overlap = bool(
-            _overlap_eligible_common
-            and _needs_moe_micro_chunk
-            and _mc_n_chunks == 2
-            and (_mc_c_tok * 2 == t_local)
-            and ((t_local >= 8192) or _use_c64k_2x_overlap)
-        )
+        _use_2x_ag_overlap = bool(_overlap_chunks)
 
         def _query_kernel_tile_m(
             n_groups_q: int, size_m_override: int | None = None
@@ -3489,9 +3489,35 @@ def fused_moe_full_bridge_and_ffn(
                 k_grp = he_dim // (256 if _eff_ag_fp4_scale > 0.0 else 128)
                 fp8_wp = fused_b1_b2_mode == 4
                 if _use_2x_ag_overlap:
-                    # Unrolled 2x64K pipeline: launch unchunked SparseCore AG_H1 before MoE(H0)
-                    # so AG_H1 overlaps inside gmm_v2(H0) with 0 DUS and 0 262K HBM stitch.
-                    def _b2_and_ag_half(att_h, st_h, off_st, off_en, smid_prev, *, is_first):
+                    # Unrolled chunked pipeline: emit local (c_tok, H) stream_mid directly,
+                    # launch SparseCore AG(i8) before XOR1 xy_torus uint8 AG, and pipeline
+                    # AG_2 inside GMM_1 for 3-chunk c128k (2048, 3072, 3072).
+                    def _ag_tk_u8(tk_u8_arr, *, cid: int):
+                        _c_rows = int(tk_u8_arr.shape[0])
+                        if (
+                            topk == 8
+                            and tk_u8_arr.dtype == jnp.uint8
+                            and (_c_rows % 512) == 0
+                            and ep_size in (8, 16)
+                        ):
+                            from sglang_tpu.kernels.xor1_bridge_all_gather import (
+                                xor1_bridge_all_gather,
+                            )
+
+                            return xor1_bridge_all_gather(
+                                tk_u8_arr.reshape(_c_rows // 16, 128),
+                                axis_name=expert_axis,
+                                tiled=False,
+                                xy_torus=True,
+                                collective_id=cid,
+                            ).reshape(ep_size * _c_rows, topk)
+                        return jax.lax.all_gather(
+                            tk_u8_arr, axis_name=expert_axis, axis=0, tiled=True
+                        )
+
+                    def _b2_and_ag_half(
+                        att_h, st_h, off_st, off_en, *, launch_ag: bool, cid: int
+                    ):
                         fp8_h, _, smid_h, tk_u8_h, tk_w_h = pallas_fused_b1_b2_wpool_quant(
                             att_h,
                             st_h,
@@ -3507,8 +3533,8 @@ def fused_moe_full_bridge_and_ffn(
                             fp8_wpool=fp8_wp,
                             half_idx=None,
                             row_range=(off_st, off_en),
-                            full_stream_mid=is_first,
-                            stream_mid_prev=smid_prev,
+                            full_stream_mid=False,
+                            stream_mid_prev=None,
                             topk=topk,
                             stream_bf16=eff_stream_bf16,
                             emit_fp8_gmm=True,
@@ -3520,23 +3546,32 @@ def fused_moe_full_bridge_and_ffn(
                         i8_h, smid_h, tk_u8_h, tk_w_h = jax.lax.optimization_barrier(
                             (i8_h, smid_h, tk_u8_h, tk_w_h)
                         )
-                        g_u8_h = jax.lax.all_gather(
-                            tk_u8_h, axis_name=expert_axis, axis=0, tiled=True
-                        )
-                        ag_h = _moe_b2_all_gather_local(i8_h)
-                        return i8_h, smid_h, (ag_h, tk_u8_h, g_u8_h, tk_w_h)
+                        ag_h = _moe_b2_all_gather_local(i8_h) if launch_ag else None
+                        g_u8_h = _ag_tk_u8(tk_u8_h, cid=cid)
+                        return i8_h, (ag_h, tk_u8_h, g_u8_h, tk_w_h, i8_h, smid_h, off_st, off_en - off_st)
 
-                    _half_t = _mc_c_tok
-                    i8_0, smid_0, _h0_pkt = _b2_and_ag_half(
-                        attn_s, stream_s_b2, 0, _half_t, None, is_first=True
-                    )
-                    att_1, st_1, smid_0, _ = jax.lax.optimization_barrier(
-                        (attn_s, stream_s_b2, smid_0, i8_0)
-                    )
-                    _, stream_shard_mid, _h1_pkt = _b2_and_ag_half(
-                        att_1, st_1, _half_t, t_local, smid_0, is_first=False
-                    )
-                    _w82_half_payload = (_h0_pkt, _h1_pkt)
+                    _pkts_w85 = []
+                    _cur_att, _cur_st = attn_s, stream_s_b2
+                    _off_acc = 0
+                    _n_ov_c = len(_overlap_chunks)
+                    _pipe_ag_ov = _n_ov_c >= 3
+                    for _ci, _sz_c in enumerate(_overlap_chunks):
+                        _i8_c, _pkt_c = _b2_and_ag_half(
+                            _cur_att,
+                            _cur_st,
+                            _off_acc,
+                            _off_acc + _sz_c,
+                            launch_ag=not (_pipe_ag_ov and _ci >= 2),
+                            cid=30 + _ci,
+                        )
+                        _pkts_w85.append(_pkt_c)
+                        _off_acc += _sz_c
+                        if _ci + 1 < _n_ov_c:
+                            _cur_att, _cur_st, _ = jax.lax.optimization_barrier(
+                                (_cur_att, _cur_st, _i8_c)
+                            )
+                    stream_shard_mid = None
+                    _w82_half_payload = tuple(_pkts_w85)
                     hidden_states = None
                     hidden_states_scale = None
                     local_topk_ids = global_topk_ids = inv_perm_c = None
@@ -4908,7 +4943,9 @@ def fused_moe_full_bridge_and_ffn(
                     def _build_mc_routing(gids_k, lids_k, c_tok_k):
                         cm_plan_k = None
                         if eff_cm_pipe:
-                            _tile_m_mc = _query_kernel_tile_m(_eff_n_loc_p, _size_m_mc)
+                            _tile_m_mc = _query_kernel_tile_m(
+                                _eff_n_loc_p, ep_size * c_tok_k * topk
+                            )
                             if eff_cm_slots_pipe >= 2:
                                 from sglang_tpu.moe.pallas.fused_rs_muse.prefill_gmm_opts import (
                                     plan_prefill_chipmate_2slot_jax,
@@ -5034,15 +5071,17 @@ def fused_moe_full_bridge_and_ffn(
                                 strag_pruned_in=False,
                             )
 
+                        _sz_m_exec = ep_size * c_tok_k * topk
+                        _smem_rows_exec = fused_rs_smem_rows(_sz_m_exec, ep_size, False)
                         if (
                             precomp_k is not None
                             and c_tok_k >= 256
                             and c_tok_k % 256 == 0
-                            and _smem_rows_mc < _size_m_mc
-                            and (_smem_rows_mc < 131_072 or _size_m_mc > 524_288)
+                            and _smem_rows_exec < _sz_m_exec
+                            and (_smem_rows_exec < 131_072 or _sz_m_exec > 524_288)
                         ):
                             _any_ovf_k = _check_smem_window_ovf(
-                                gids_k, precomp_k, _size_m_mc, _smem_rows_mc
+                                gids_k, precomp_k, _sz_m_exec, _smem_rows_exec
                             )
                             return jax.lax.cond(
                                 _any_ovf_k,
@@ -5062,9 +5101,6 @@ def fused_moe_full_bridge_and_ffn(
                         return _run_mc_1pass()
 
                     if _w82_half_payload is not None:
-                        _h_tile_m = _query_kernel_tile_m(
-                            _eff_n_loc_p, size_m_override=_size_m_mc
-                        )
                         if vt_arg is not None and causal_chunk_stream:
                             from sglang_tpu.muse_prefill_kernels.causal_chunk_stream import (
                                 chunk_major_global_token_ids_jax,
@@ -5080,30 +5116,32 @@ def fused_moe_full_bridge_and_ffn(
                         else:
                             _ccs_tok_ids_2d = None
 
-                        def _prep_overlap_half(ag_hk, u8_lk, u8_gk, tw_lk, h_idx):
-                            hs_k = ag_hk.reshape(ep_size * _mc_c_tok, k_grp, 128)
+                        def _prep_route_chunk(u8_lk, u8_gk, tw_lk, off_k, c_tok_k):
+                            _h_tile_m = _query_kernel_tile_m(
+                                _eff_n_loc_p, size_m_override=ep_size * c_tok_k * topk
+                            )
                             raw_lk = u8_lk.astype(jnp.int32)
                             raw_gk = u8_gk.astype(jnp.int32)
                             if vt_arg is not None:
                                 _vt = vt_arg.reshape(-1)[0].astype(jnp.int32)
                                 if _ccs_tok_ids_2d is not None:
                                     _h_ids_2d = _ccs_tok_ids_2d[
-                                        :, h_idx * _mc_c_tok : (h_idx + 1) * _mc_c_tok
+                                        :, off_k : off_k + c_tok_k
                                     ]
                                     _g_tok_ids = _h_ids_2d.reshape(-1, 1)
                                     _l_tok_ids = jax.lax.dynamic_slice_in_dim(
                                         _h_ids_2d, my_id, 1, axis=0
-                                    ).reshape(_mc_c_tok, 1)
+                                    ).reshape(c_tok_k, 1)
                                 else:
                                     _g_tok_ids = (
                                         jnp.arange(ep_size, dtype=jnp.int32)[:, None] * t_local
-                                        + h_idx * _mc_c_tok
-                                        + jnp.arange(_mc_c_tok, dtype=jnp.int32)[None, :]
+                                        + off_k
+                                        + jnp.arange(c_tok_k, dtype=jnp.int32)[None, :]
                                     ).reshape(-1, 1)
                                     _l_tok_ids = (
                                         my_id * t_local
-                                        + h_idx * _mc_c_tok
-                                        + jnp.arange(_mc_c_tok, dtype=jnp.int32)
+                                        + off_k
+                                        + jnp.arange(c_tok_k, dtype=jnp.int32)
                                     )[:, None]
                                 g_act_k = _g_tok_ids < _vt
                                 l_act_k = _l_tok_ids < _vt
@@ -5135,13 +5173,15 @@ def fused_moe_full_bridge_and_ffn(
                             else:
                                 tw_k = tw_lk
                             g_ids_k, l_ids_k, trecv_k, precomp_k, cm_plan_k, act_k, inv_k = (
-                                _build_mc_routing(g_ids_k, l_ids_k, _mc_c_tok)
+                                _build_mc_routing(g_ids_k, l_ids_k, c_tok_k)
                             )
-                            return hs_k, tw_k, g_ids_k, l_ids_k, trecv_k, precomp_k, cm_plan_k, act_k, inv_k
+                            return tw_k, g_ids_k, l_ids_k, trecv_k, precomp_k, cm_plan_k, act_k, inv_k
 
                         def _ov_1pass_shape():
-                            hs_0, tw_0, gids_0, _, trecv_0, precomp_0, cm_0, act_0, inv_0 = (
-                                _prep_overlap_half(*_w82_half_payload[0], 0)
+                            _p0 = _w82_half_payload[0]
+                            hs_0 = _p0[0].reshape(ep_size * _p0[7], k_grp, 128)
+                            tw_0, gids_0, _, trecv_0, precomp_0, cm_0, act_0, inv_0 = (
+                                _prep_route_chunk(_p0[1], _p0[2], _p0[3], _p0[6], _p0[7])
                             )
                             return _call_moe_gmm(
                                 hs_0,
@@ -5160,44 +5200,54 @@ def fused_moe_full_bridge_and_ffn(
                         _ov_out_dt = _ov_shape_s.dtype
                         _ov_tail_sh = _ov_shape_s.shape[1:]
 
-                        hs_0, tw_m0, gids_0, lids_0, trecv_0, precomp_0, cm_0, act_0, inv_0 = (
-                            _prep_overlap_half(*_w82_half_payload[0], 0)
-                        )
-                        out_h0, inv_h0 = _exec_mc_chunk(
-                            hs_0, tw_m0, gids_0, lids_0, trecv_0, precomp_0, cm_0, None, act_0, inv_0,
-                            _mc_c_tok, _ov_out_dt, _ov_tail_sh,
-                        )
-                        out_h0, inv_h0, tw_m0, ag_h1_r, u8_g1_r = jax.lax.optimization_barrier(
-                            (out_h0, inv_h0, tw_m0, _w82_half_payload[1][0], _w82_half_payload[1][2])
-                        )
-                        hs_1, tw_m1, gids_1, lids_1, trecv_1, precomp_1, cm_1, act_1, inv_1 = (
-                            _prep_overlap_half(
-                                ag_h1_r, _w82_half_payload[1][1], u8_g1_r, _w82_half_payload[1][3], 1
+                        # Pre-compute chunk routing under AG_0's wait before GMM_0.
+                        _pre_routes = [
+                            _prep_route_chunk(_pc[1], _pc[2], _pc[3], _pc[6], _pc[7])
+                            for _pc in _w82_half_payload
+                        ]
+                        _w85_gmm_outs = []
+                        _n_pkts = len(_w82_half_payload)
+                        _ag_cur = _w82_half_payload[0][0]
+                        for _ci in range(_n_pkts):
+                            _pc = _w82_half_payload[_ci]
+                            _tw_m, _gids, _lids, _trecv, _precomp, _cm, _act, _inv = _pre_routes[_ci]
+                            _hs_c = _ag_cur.reshape(ep_size * _pc[7], k_grp, 128)
+                            _out_c, _inv_c = _exec_mc_chunk(
+                                _hs_c, _tw_m, _gids, _lids, _trecv, _precomp, _cm, None, _act, _inv,
+                                _pc[7], _ov_out_dt, _ov_tail_sh,
                             )
-                        )
-                        out_h1, inv_h1 = _exec_mc_chunk(
-                            hs_1, tw_m1, gids_1, lids_1, trecv_1, precomp_1, cm_1, None, act_1, inv_1,
-                            _mc_c_tok, _ov_out_dt, _ov_tail_sh,
-                        )
-                        local_topk_weights = jnp.concatenate([tw_m0, tw_m1], axis=0)
+                            _w85_gmm_outs.append((_out_c, _inv_c, _tw_m, _pc[5], _pc[6], _pc[7]))
+                            if _ci + 1 < _n_pkts:
+                                _np = _w82_half_payload[_ci + 1]
+                                if _ci + 2 < _n_pkts and _w82_half_payload[_ci + 2][0] is None:
+                                    _np_ag = _w82_half_payload[_ci + 2]
+                                    _out_c, _inv_c, _tw_m, _ag_cur, _i8_ag_n = jax.lax.optimization_barrier(
+                                        (_out_c, _inv_c, _tw_m, _np[0], _np_ag[4])
+                                    )
+                                    _ag_pipe_async = _moe_b2_all_gather_local(_i8_ag_n)
+                                    _w82_half_payload = (
+                                        *_w82_half_payload[: _ci + 2],
+                                        (_ag_pipe_async, *_np_ag[1:]),
+                                        *_w82_half_payload[_ci + 3 :],
+                                    )
+                                else:
+                                    _out_c, _inv_c, _tw_m, _ag_cur = jax.lax.optimization_barrier(
+                                        (_out_c, _inv_c, _tw_m, _np[0])
+                                    )
+                                _w85_gmm_outs[-1] = (_out_c, _inv_c, _tw_m, _pc[5], _pc[6], _pc[7])
+
+                        local_topk_weights = jnp.concatenate([x[2] for x in _w85_gmm_outs], axis=0)
                         raw_local_topk_ids = jnp.concatenate(
-                            [
-                                _w82_half_payload[0][1].astype(jnp.int32),
-                                _w82_half_payload[1][1].astype(jnp.int32),
-                            ],
-                            axis=0,
+                            [p[1].astype(jnp.int32) for p in _w82_half_payload], axis=0
                         )
                         if next_in_gather_rows == 0:
-                            _w82_half_outs = (
-                                (out_h0, inv_h0, tw_m0),
-                                (out_h1, inv_h1, tw_m1),
-                            )
+                            _w82_half_outs = tuple(_w85_gmm_outs)
                             out_buf_3d = None
                             inv_perm_c = None
                         else:
-                            out_buf_3d = jnp.concatenate([out_h0, out_h1], axis=0)
+                            out_buf_3d = jnp.concatenate([x[0] for x in _w85_gmm_outs], axis=0)
                             inv_perm_c = jnp.concatenate(
-                                [inv_h0, inv_h1 + jnp.int32(_mc_c_tok * topk)], axis=0
+                                [x[1] + jnp.int32(x[4] * topk) for x in _w85_gmm_outs], axis=0
                             )
                     else:
                         _hs_mc_k = int(hidden_states.shape[-2])
@@ -5381,7 +5431,7 @@ def fused_moe_full_bridge_and_ffn(
             uses_native_4slab_d = (d_layout == "4slab") and not (
                 d_coal or d_ik_ag or has_w4_wu
             )
-            if eff_stream_bf16:
+            if eff_stream_bf16 and stream_shard_mid is not None:
                 if uses_native_4slab_d:
                     if jnp.dtype(stream_shard_mid.dtype) != jnp.bfloat16:
                         stream_shard_mid = stream_shard_mid.astype(jnp.bfloat16)
@@ -5478,36 +5528,54 @@ def fused_moe_full_bridge_and_ffn(
                     prefer_unsplit_xor1=prefer_unsplit_xor1,
                 )
             elif _w82_half_outs is not None:
-                (out_h0_d, inv_h0_d, tw_m0_d), (out_h1_d, inv_h1_d, tw_m1_d) = (
-                    _w82_half_outs
-                )
-                ns_0, ni_0 = d_fn(
-                    out_h0_d,
-                    inv_h0_d,
-                    tw_m0_d,
-                    stream_shard_mid[:_mc_c_tok],
-                    wu_fp8,
-                    wu_sc,
-                    post_ffn_w,
-                    a_ffn,
-                    b_ffn,
-                    next_in_w,
-                )
-                ns_0, ni_0 = jax.lax.optimization_barrier((ns_0, ni_0))
-                ns_1, ni_1 = d_fn(
-                    out_h1_d,
-                    inv_h1_d,
-                    tw_m1_d,
-                    stream_shard_mid[_mc_c_tok:],
-                    wu_fp8,
-                    wu_sc,
-                    post_ffn_w,
-                    a_ffn,
-                    b_ffn,
-                    next_in_w,
-                )
-                new_stream = jnp.concatenate([ns_0, ns_1], axis=0)
-                next_attn_in = jnp.concatenate([ni_0, ni_1], axis=0)
+                _n_wo = len(_w82_half_outs)
+                if uses_native_4slab_d:
+                    _ns_acc, _ni_acc = None, None
+                    for _ci, (_oc, _invc, _twc, _smid_c, _offc, _szc) in enumerate(_w82_half_outs):
+                        if eff_stream_bf16 and jnp.dtype(_smid_c.dtype) != jnp.bfloat16:
+                            _smid_c = _smid_c.astype(jnp.bfloat16)
+                        _ns_acc, _ni_acc = d_fn(
+                            _oc,
+                            _invc,
+                            _twc,
+                            _smid_c,
+                            wu_fp8,
+                            wu_sc,
+                            post_ffn_w,
+                            a_ffn,
+                            b_ffn,
+                            next_in_w,
+                            out_row_start=_offc,
+                            out_total_rows=t_local,
+                            stream_out=_ns_acc,
+                            next_in_out=_ni_acc,
+                        )
+                        if _ci + 1 < _n_wo:
+                            _ns_acc, _ni_acc = jax.lax.optimization_barrier((_ns_acc, _ni_acc))
+                    new_stream, next_attn_in = _ns_acc, _ni_acc
+                else:
+                    _ns_parts, _ni_parts = [], []
+                    for _ci, (_oc, _invc, _twc, _smid_c, _offc, _szc) in enumerate(_w82_half_outs):
+                        if eff_stream_bf16 and jnp.dtype(_smid_c.dtype) != jnp.float32:
+                            _smid_c = _smid_c.astype(jnp.float32)
+                        _nsc, _nic = d_fn(
+                            _oc,
+                            _invc,
+                            _twc,
+                            _smid_c,
+                            wu_fp8,
+                            wu_sc,
+                            post_ffn_w,
+                            a_ffn,
+                            b_ffn,
+                            next_in_w,
+                        )
+                        if _ci + 1 < _n_wo:
+                            _nsc, _nic = jax.lax.optimization_barrier((_nsc, _nic))
+                        _ns_parts.append(_nsc)
+                        _ni_parts.append(_nic)
+                    new_stream = jnp.concatenate(_ns_parts, axis=0)
+                    next_attn_in = jnp.concatenate(_ni_parts, axis=0)
             elif d_two_half:
                 half_tok = t_local // 2
                 ns_0, ni_0 = d_fn(
