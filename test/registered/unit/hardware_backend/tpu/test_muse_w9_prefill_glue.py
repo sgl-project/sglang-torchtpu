@@ -10217,3 +10217,72 @@ def test_w70_sc_gather_and_own_storage_entry_rope() -> None:
         ):
             own_bufs.add(node.args[0].value)
     assert {"embed_col", "rope_cos_sin_128"} <= own_bufs
+
+
+def test_w71_rope_sc_xor1_ag_and_tp16_entry_tm64() -> None:
+    """Verify w71 SC+xor1 RoPE all-gather & TP=16 <=32K entry tm=64 AOT MLIR + fallback."""
+    from unittest import mock
+
+    import jax
+    from jax.experimental import topologies
+    from jax.sharding import Mesh
+    import numpy as np
+    import torch
+    from sglang_tpu.muse_prefill_kernels import integration
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+    from sglang_tpu.pallas_jax_op import _jax_placeholders
+
+    for tp_sz, topo_name in ((16, "tpu7x=2x2x2"), (8, "tpu7x=2x2x1")):
+        topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+        mesh_t = Mesh(np.array(topo.devices).reshape(tp_sz), ("model",))
+        h_col = 8192 // tp_sz
+        integration._build_entry_op.cache_clear()
+        integration._build_rope_op.cache_clear()
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"SGLANG_TPU_MUSE_KERNEL_ENTRY_ASYNC_A2A": "1"},
+                clear=False,
+            ),
+            mock.patch("sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh", return_value=mesh_t),
+            mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
+            tpu_info_for_cpu_export(),
+        ):
+            fn_r = integration._build_rope_op(tp_sz)._init_fn
+            for t_loc, exp_xor1 in ((256, False), (512, True), (1024, True), (4096, True)):
+                jr = _jax_placeholders(
+                    (
+                        torch.empty((t_loc,), dtype=torch.int32),
+                        torch.empty((131072, 128), dtype=torch.float32),
+                    ),
+                    mesh=fn_r.mesh,
+                    partition_specs=fn_r.input_partition_specs,
+                )
+                with jax._src.config.export_ignore_forward_compatibility(True):
+                    m_r = fn_r.exported(*jr).mlir_module()
+                assert "sc_gather_p1_" not in m_r
+                has_xor1_ag = ("xor1_xytorus_ag_" in m_r) or ("xor1_xyztorus_ag_" in m_r)
+                assert has_xor1_ag is exp_xor1, (tp_sz, t_loc, exp_xor1)
+
+            fn_e = integration._build_entry_op(201000, True, async_a2a=True, stream_bf16=True)._init_fn
+            for t_tot, exp_tm64 in (
+                (8192, tp_sz == 16),
+                (32768, tp_sz == 16),
+                (65536, False),
+            ):
+                je = _jax_placeholders(
+                    (
+                        torch.empty((t_tot,), dtype=torch.int32),
+                        torch.empty((202048, h_col), dtype=torch.bfloat16),
+                    ),
+                    mesh=fn_e.mesh,
+                    partition_specs=fn_e.input_partition_specs,
+                )
+                with jax._src.config.export_ignore_forward_compatibility(True):
+                    m_e = fn_e.exported(*je).mlir_module()
+                assert ("_a2a_tm64" in m_e) is exp_tm64
+                assert ("_a2a_tm128" in m_e) is (not exp_tm64)
+
+    integration._build_entry_op.cache_clear()
+    integration._build_rope_op.cache_clear()

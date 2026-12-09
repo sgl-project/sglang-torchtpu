@@ -861,7 +861,12 @@ def pallas_entry_fused_a2a_norm(
     """
     tp_deg, t_shard, h_col = src_3d.shape
     h_dim = tp_deg * h_col
-    tm = next(t for t in (128, 64, 32, 8) if t <= t_shard and t_shard % t == 0)
+    tm_cands = (
+        (64, 32, 8)
+        if (tp_deg == 16 and t_shard <= 2048)
+        else (128, 64, 32, 8)
+    )
+    tm = next(t for t in tm_cands if t <= t_shard and t_shard % t == 0)
     n_tiles = t_shard // tm
     hop_ds = (
         (1, 2, 4, 8, 3, 5, 6, 9, 10, 12, 7, 11, 13, 14, 15)
@@ -1357,8 +1362,26 @@ def sharded_rope_gather_128(
         me = pallas_axis_index_1d(tp_axis)[0]
         pos_local = lax.dynamic_slice_in_dim(positions, me * t_shard, t_shard, axis=0)
     pos_safe = jnp.clip(pos_local, 0, cos_sin_128_table.shape[0] - 1)
+    try:
+        sc_info = pltpu.get_tpu_info().sparse_core
+    except Exception:
+        sc_info = None
     cs_local = cos_sin_128_table[pos_safe]
-    cs_full = lax.all_gather(cs_local, axis_name=tp_axis, axis=0, tiled=True)
+    if (
+        sc_info is not None
+        and tp_size in (8, 16)
+        and cs_local.shape[0] >= 512
+        and cs_local.shape[0] % 256 == 0
+    ):
+        from sglang_tpu.kernels.xor1_bridge_all_gather import (
+            xor1_bridge_all_gather,
+        )
+
+        cs_full = xor1_bridge_all_gather(
+            cs_local, axis_name=tp_axis, tiled=True, xy_torus=True
+        )
+    else:
+        cs_full = lax.all_gather(cs_local, axis_name=tp_axis, axis=0, tiled=True)
     c64, s64 = cs_full[:, :64], cs_full[:, 64:]
     return (
         jnp.concatenate([c64, c64], axis=-1),
