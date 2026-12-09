@@ -46,19 +46,17 @@ def write_mamba_index_mapping(
         # Device rows: indexing a device tensor with a Python list syncs the host.
         row_ids = async_h2d(rows, dtype=torch.int64, device=mapping.device)
         mapping[row_ids] = mamba_indices.to(device=mapping.device, dtype=mapping.dtype)
-        if cpu_mapping is not None and cpu_mapping is not mapping and rows:
+        if cpu_mapping is not None and rows:
             cpu_mapping[rows] = mamba_indices.to(device="cpu", dtype=cpu_mapping.dtype)
         return
     num_rows = mapping.shape[0]
     index = torch.zeros(num_rows, dtype=torch.int64)
     values = torch.zeros(num_rows, dtype=mapping.dtype)
     if rows:
-        row_t = torch.tensor(rows, dtype=torch.int64)
-        val_t = mamba_indices.to(dtype=mapping.dtype)
-        index[: len(rows)] = row_t
-        values[: len(rows)] = val_t
-        if cpu_mapping is not None and cpu_mapping is not mapping:
-            cpu_mapping[row_t] = val_t
+        index[: len(rows)] = torch.tensor(rows, dtype=torch.int64)
+        values[: len(rows)] = mamba_indices.to(dtype=mapping.dtype)
+        if cpu_mapping is not None:
+            cpu_mapping[index[: len(rows)]] = values[: len(rows)]
     mapping.index_copy_(
         0,
         index.to(mapping.device, non_blocking=True),

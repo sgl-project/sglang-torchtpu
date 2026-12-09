@@ -513,7 +513,12 @@ class TpuGDNAttnBackend(MambaAttnBackendBase):
         batch changes. An unchanged batch reuses the last result in O(1).
         """
         pool = self.req_to_token_pool
-        table_cpu = getattr(pool, "req_index_to_mamba_index_mapping_cpu", None)
+        table = pool.req_index_to_mamba_index_mapping
+        table_cpu = (
+            table
+            if table.device.type == "cpu"
+            else getattr(pool, "req_index_to_mamba_index_mapping_cpu", None)
+        )
         if (
             table_cpu is not None
             and req_pool_indices_cpu is not None
@@ -584,9 +589,9 @@ class TpuGDNAttnBackend(MambaAttnBackendBase):
                 )
                 pool.mamba_pool.clear_slots(slots)
             mapping[0:1].cpu()
-            if (
-                get_disagg().disaggregation_mode != "null"
-                and getattr(pool, "req_index_to_mamba_index_mapping_cpu", None) is None
+            if get_disagg().disaggregation_mode != "null" and not isinstance(
+                getattr(pool, "req_index_to_mamba_index_mapping_cpu", None),
+                torch.Tensor,
             ):
                 # Without a CPU mirror, the P/D state payload reads one row by
                 # Python int, a constant baked into each program.
