@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import unittest
 from types import ModuleType, SimpleNamespace
@@ -68,6 +69,34 @@ class TestRaidenHostTransfer(RaidenHostTransferFixture, CustomTestCase):
         self.assertEqual(calls[0][1]["parallelism"], 4)
         self.assertGreater(calls[0][1]["timeout_s"], 0)
         self.assertEqual(transfer.host_control_address("10.0.0.2"), "10.0.0.2:12345")
+
+    def test_host_serving_pool_is_built_with_static_host_staging(self) -> None:
+        """Raiden refuses host-to-host transfers under dynamic host staging,
+        which the P/D manager turns on for the process; a pool built after it
+        (the L2 extension's decode slab) failed every spill read on TPU."""
+        seen = []
+
+        def manager_factory(caches, **kwargs):
+            seen.append(os.environ.get("TPU_RAIDEN_DYNAMIC_HOST_STAGING"))
+            return self.native
+
+        native_module = ModuleType("tpu_sync.api.torch.kv_cache_manager")
+        native_module.KVCacheManager = manager_factory
+        buffer = SimpleNamespace(shape=(8, 4), nbytes=64)
+        pool = SimpleNamespace(
+            layer_num=1, start_layer=0, page_size=64, page_buffers=lambda: [buffer]
+        )
+        with (
+            patch.dict(sys.modules, {native_module.__name__: native_module}),
+            patch.dict("os.environ", {"TPU_RAIDEN_DYNAMIC_HOST_STAGING": "1"}),
+            patch(
+                "sglang_tpu.raiden_transfer.host_control_port_candidates",
+                lambda: iter([12345]),
+            ),
+        ):
+            RaidenKVTransfer(pool, num_host_pages=8, serve_host_reads=True)
+            self.assertEqual(os.environ["TPU_RAIDEN_DYNAMIC_HOST_STAGING"], "1")
+        self.assertEqual(seen, ["0"])
 
 
 class TestHostControlPortRace(RaidenHostTransferFixture, CustomTestCase):
