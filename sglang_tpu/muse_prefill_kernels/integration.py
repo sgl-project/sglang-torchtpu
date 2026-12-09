@@ -1050,7 +1050,7 @@ def _build_rope_own_op(tp_size: int):
         pos_local: jax.Array, cos_sin_128: jax.Array
     ) -> tuple[jax.Array, jax.Array]:
         pos_safe = jnp.clip(pos_local, 0, cos_sin_128.shape[0] - 1)
-        if pos_safe.shape[0] >= 2048:
+        if pos_safe.shape[0] >= 1024 and cos_sin_128.shape[1] == 128:
             cs_local = entry_exit._sc_gather_2d(
                 cos_sin_128,
                 pos_safe,
@@ -5826,7 +5826,12 @@ class MusePrefillKernels(torch.nn.Module):
             return self.ops.a3_ulysses_full(out_tok, gate_k, wo, wo_scale)
 
         if self._can_use_a1_ulysses_full_chunks(eff_chunks, trap_ctx):
+            use_a3_full = (
+                self.ops.a3_ulysses_full is not None
+                and not getattr(self, "ulysses_rev_bf16", False)
+            )
             q_parts = []
+            out_parts = []
             a1_2d_op = _pick_v10_op(self.ops, "a1_ulysses_full_2d", is_nope=is_nope)
             a1_2d_fp8_op = _pick_v10_op(
                 self.ops, "a1_ulysses_full_2d_fp8", is_nope=is_nope
@@ -5866,9 +5871,20 @@ class MusePrefillKernels(torch.nn.Module):
                     if (out_k.ndim > 2 and out_k.shape[0] == 1)
                     else out_k
                 )
-                attn_fp8_k = self.ops.a3_ulysses_rev_a2a_chunk(out_tok)
-                q_parts.append(
-                    self.ops.a3_ulysses_gate_fuse_chunk(attn_fp8_k, gate_k)
+                if use_a3_full:
+                    out_parts.append(
+                        self.ops.a3_ulysses_full(out_tok, gate_k, wo, wo_scale)
+                    )
+                else:
+                    attn_fp8_k = self.ops.a3_ulysses_rev_a2a_chunk(out_tok)
+                    q_parts.append(
+                        self.ops.a3_ulysses_gate_fuse_chunk(attn_fp8_k, gate_k)
+                    )
+            if use_a3_full:
+                return (
+                    out_parts[0]
+                    if len(out_parts) == 1
+                    else torch.cat(out_parts, dim=0)
                 )
         else:
             a2a_pack_2d_op = getattr(self.ops, "a1_ulysses_a2a_pack_chunk_2d", None)

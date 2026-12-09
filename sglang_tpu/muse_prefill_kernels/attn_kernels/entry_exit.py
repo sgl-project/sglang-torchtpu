@@ -1288,7 +1288,7 @@ def sp_entry_col_a2a(
         ):
             from .kernel_a1 import pallas_axis_index_1d
 
-            if t_total >= 1024 and t_total % 2 == 0 and h_col % 128 == 0:
+            if t_total >= 8192 and t_total % 2 == 0 and h_col % 128 == 0:
                 emb_col = _sc_gather_2d(
                     embed_col_shard,
                     safe_ids,
