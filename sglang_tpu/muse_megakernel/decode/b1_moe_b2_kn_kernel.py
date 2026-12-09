@@ -3073,11 +3073,27 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         )
         bkv_bytes_max = max(bkv_bytes_swa, bkv_bytes_ful)
         auto_defer_b2 = (
-            (world_size == 8)
-            and (bkv_bytes_max <= 20 * 1024**2)
-            and (
-                (has_shared_any and ((not kv_pack_dense2) or (sh_bkv_bytes > 6 * 1024**2) or any_quest))
-                or (rows == 128 and (not kv_pack_bd4))
+            (
+                (world_size == 8)
+                and (bkv_bytes_max <= 20 * 1024**2)
+                and (
+                    (has_shared_any and ((not kv_pack_dense2) or (sh_bkv_bytes > 6 * 1024**2) or any_quest))
+                    or (rows == 128 and (not kv_pack_bd4))
+                    or (
+                        rows == 64
+                        and kv_pack_dense2
+                        and (not has_shared_any)
+                        and (not any_quest)
+                        and (bkv_bytes_max <= 16 * 1024**2)
+                    )
+                )
+            )
+            or (
+                (world_size == 16)
+                and (rows == 64)
+                and (not has_shared_any)
+                and (not any_quest)
+                and (bkv_bytes_max <= 12 * 1024**2)
             )
         )
         eff_defer_b2 = (not st["interpret_mode"]) and (
