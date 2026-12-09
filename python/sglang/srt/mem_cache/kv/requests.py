@@ -279,7 +279,13 @@ class RequestTable:
         self._clear_hooks.append(hook)
 
     def write(self, indices, values) -> None:
+        hook = getattr(self, "_on_write", None)
+        if hook is None:
+            self.req_to_token[indices] = values
+            return
+        ver_before = self.req_to_token._version
         self.req_to_token[indices] = values
+        hook(self.req_to_token, ver_before, indices, values)
 
     def clear(self) -> None:
         """Every row goes back, a session's parked row too (the cache reset

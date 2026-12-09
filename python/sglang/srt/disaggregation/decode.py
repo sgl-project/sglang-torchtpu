@@ -296,7 +296,13 @@ class DecodeReqToTokenPool:
                 indices = indices.cpu()
             if torch.is_tensor(values):
                 values = values.cpu()
+        hook = getattr(self, "_on_write", None)
+        if hook is None:
+            self.req_to_token[indices] = values
+            return
+        ver_before = self.req_to_token._version
         self.req_to_token[indices] = values
+        hook(self.req_to_token, ver_before, indices, values)
 
     def available_size(self):
         return len(self.free_slots)

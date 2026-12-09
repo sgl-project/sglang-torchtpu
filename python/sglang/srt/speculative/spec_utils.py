@@ -304,17 +304,30 @@ def allocate_and_assign_decode_cache(
             out_cache_loc_host=out_cache_loc_host,
         )
 
-    assign_locs = out_cache_loc
     if host_resident:
         assign_locs = (
             out_cache_loc.cpu() if out_cache_loc_host is None else out_cache_loc_host
-        )
+        ).to(req_to_token.dtype)
+        pt = 0
+        for row, start, end in zip(
+            rows[:batch_size].tolist(),
+            cur_kv_lens[:batch_size].tolist(),
+            nxt_kv_lens[:batch_size].tolist(),
+        ):
+            length = end - start
+            if length > 0:
+                req_to_token_pool.write(
+                    (row, slice(start, end)), assign_locs[pt : pt + length]
+                )
+                pt += length
+        return out_cache_loc
+
     assign_req_to_token_pool_func(
         rows,
         req_to_token,
         cur_kv_lens,
         nxt_kv_lens,
-        assign_locs,
+        out_cache_loc,
         batch_size,
     )
     return out_cache_loc
