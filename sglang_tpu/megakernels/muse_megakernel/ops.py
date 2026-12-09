@@ -1592,6 +1592,10 @@ def _build_callable(cfg: MKConfig, tp: int, ep: EPArm | None = None):
     ne = n_expert_refs(cfg)
     n_args = 5 + nw + ne + B
     kv0 = 5 + nw + ne
+    if ep:
+        from sglang_tpu.megakernels.muse_megakernel.common import ep_place
+
+        ep_place.refuse("the decode EP program")
     mk = ep_megakernel_call(cfg, arm=ep) if ep else K.megakernel_call(cfg)
     kvw = K.kv_write_call(cfg)
 

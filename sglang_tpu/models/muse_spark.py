@@ -1044,9 +1044,24 @@ class MuseSparkForConditionalGeneration(nn.Module):
             local = loaded_weight
         else:
             local_count = num_experts // parallel.moe_ep_size
-            local = loaded_weight.narrow(
-                0, parallel.moe_ep_rank * local_count, local_count
+            # SGLANG_TPU_MUSE_EP_PLACE_FILE: this rank's experts and their order from the
+            # placement table instead of the contiguous block (the SP + EP prefill program
+            # maps the router's ids through the same table).
+            from sglang_tpu.megakernels.muse_megakernel.common import ep_place
+
+            placed = ep_place.experts_of(
+                _layer_index(name),
+                parallel.moe_ep_rank,
+                self.text_config.num_hidden_layers,
+                num_experts,
+                parallel.moe_ep_size,
             )
+            if placed is None:
+                local = loaded_weight.narrow(
+                    0, parallel.moe_ep_rank * local_count, local_count
+                )
+            else:
+                local = ep_place.take_experts(loaded_weight, placed)
         tp_size, tp_rank = parallel.moe_tp_size, parallel.moe_tp_rank
         if tp_size > 1 and local.dim() == 3:
             if ".w13_" in name and local.shape[1] == param.shape[1] * tp_size:
