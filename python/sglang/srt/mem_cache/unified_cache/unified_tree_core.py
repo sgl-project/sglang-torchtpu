@@ -48,6 +48,7 @@ from sglang.srt.mem_cache.hicache_storage import (
 from sglang.srt.mem_cache.kv.plan import TREE_STATE, TREE_WINDOW
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.cache_action import (
+    BackupHostToStorage,
     BackupKV,
     CacheAction,
     ComponentAction,
@@ -554,6 +555,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self._independent_windows = windows_stand_alone(params.tree_slots)
         self.is_eagle = params.is_eagle and TREE_STATE not in self._family_slot_ids
         self.enable_hicache = False
+        self.backup_host_evictions = False
         self.is_host_memory_buffer_only = False
         self.enable_storage = False
         self.enable_external_cache_linker = False
@@ -2717,6 +2719,26 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         tracker: Optional[dict[ComponentType, int]] = None,
     ) -> tuple[int, int]:
         had_host_copy = node.component_data[comp.component_type].host_value is not None
+        if self.backup_host_evictions and had_host_copy and EvictLayer.HOST in target:
+            # Capture keys and indices while the node still exists. FULL may be
+            # detached before SWA, whose trailing-page builder needs its hashes.
+            if comp.component_type == BASE_COMPONENT_TYPE:
+                transfers = [
+                    PoolTransfer(
+                        name=PoolName.KV,
+                        host_indices=node.component_data[
+                            comp.component_type
+                        ].host_value,
+                        keys=list(node.hash_value),
+                    )
+                ]
+            else:
+                transfers = comp.build_hicache_transfers(
+                    node, CacheTransferPhase.BACKUP_STORAGE
+                )
+            if not transfers:
+                raise RuntimeError("Host eviction has no restorable storage transfer")
+            cache_actions.append(BackupHostToStorage(transfers))
         device_freed, host_freed = comp.evict_component(
             node,
             target=target,
@@ -2918,6 +2940,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def set_hicache_enabled(self) -> None:
         self.enable_hicache = True
+
+    def enable_host_eviction_backup(self) -> None:
+        self.backup_host_evictions = True
 
     def set_host_memory_buffer_only(self) -> None:
         self.is_host_memory_buffer_only = True

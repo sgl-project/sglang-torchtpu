@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import atexit
+import hashlib
 import json
 import logging
 import threading
@@ -88,6 +89,7 @@ from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.storage_prefetch import StoragePrefetchRetries
 from sglang.srt.mem_cache.unified_cache.cache_action import (
+    BackupHostToStorage,
     BackupKV,
     CacheAction,
     ComponentAction,
@@ -120,6 +122,10 @@ from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     UnifiedCacheLinkerWrapper,
 )
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
+    DecSwaLockOnlyResult,
+    DemoteResult,
+    EvictDeviceLeafResult,
+    EvictDeviceNextNodeResult,
     NodeId,
     uses_joint_lru,
 )
@@ -388,6 +394,18 @@ class UnifiedRadixCache(BasePrefixCache):
 
         # HiCache D↔H defaults (overridden by init_hicache)
         self.cache_controller: Optional[HybridCacheController] = None
+        self._host_eviction_storage = None
+        self._failed_host_eviction: Optional[BaseEvictionResult] = None
+        self._host_eviction_stats = {
+            "host_calls": 0,
+            "device_only_calls": 0,
+            "nonempty_calls": 0,
+            "seconds": 0.0,
+            "max_seconds": 0.0,
+            "failures": 0,
+        }
+        self._host_eviction_last_log = 0.0
+        self._host_eviction_rank = 0
         self.host_pool_group = None  # set by attach_hybrid_pool_to_unified_cache
         # Host backups of restores whose host-to-device copies may still be in
         # flight, each with its copy's finish event; their host slots are
@@ -512,6 +530,8 @@ class UnifiedRadixCache(BasePrefixCache):
         self.linker = UnifiedCacheLinkerWrapper(self, cache_linker)
 
     def reset(self) -> None:
+        if self._failed_host_eviction is not None:
+            raise RuntimeError("Cannot reset after a failed host eviction backup")
         if self.linker is not None:
             self.linker.reset()
         self._reset_full()
@@ -688,9 +708,38 @@ class UnifiedRadixCache(BasePrefixCache):
                 extra_metric_labels=self.extra_metric_labels,
             )
 
+        if (
+            self.enable_storage
+            and self.cache_controller.storage_backend.backup_on_host_eviction
+        ):
+            self._enable_host_eviction_backup()
+
+    def _enable_host_eviction_backup(self) -> None:
+        if (
+            self.host_memory_mode != "cache"
+            or not self.is_write_back
+            or self.pp_size != 1
+            or self.sidecar_pool_specs
+            or set(self.tree_components) != {ComponentType.FULL, ComponentType.SWA}
+            or not envs.SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM.get()
+        ):
+            raise ValueError(
+                "Host eviction backup requires FULL+SWA cache mode, write_back, "
+                "PP1, no sidecars, and SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM=1"
+            )
+        self.tree_core.enable_host_eviction_backup()
+        self._host_eviction_storage = self.cache_controller.storage_backend
+        self._host_eviction_rank = (
+            torch.distributed.get_rank(group=self.tp_group)
+            if self.tp_world_size > 1
+            else 0
+        )
+
     def register_sidecar_pool(
         self, spec: SidecarPoolSpec, entry: Optional[PoolEntry] = None
     ) -> None:
+        if self._host_eviction_storage is not None:
+            raise RuntimeError("Host eviction backup does not support dynamic sidecars")
         if entry is not None:
             if self.cache_controller is None:
                 raise RuntimeError("HiCache controller is not attached.")
@@ -698,6 +747,8 @@ class UnifiedRadixCache(BasePrefixCache):
         self.sidecar_pool_specs.append(spec)
 
     def release_host_resources(self) -> None:
+        if self._failed_host_eviction is not None:
+            raise RuntimeError("Cannot release host pools after failed eviction IO")
         if self.linker is not None:
             self.linker.close()
         if self.host_pool_group is not None:
@@ -1101,10 +1152,112 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def _apply_eviction_result(self, result: BaseEvictionResult) -> None:
         """Drain a tree step before the next allocator-dependent decision."""
+        if self._host_eviction_storage is not None:
+            self._backup_eviction_result(result)
         try:
             self._free_values(result.device_frees, result.host_frees)
         finally:
             self._apply_cache_actions(result.cache_actions)
+
+    def _backup_eviction_result(self, result: BaseEvictionResult) -> None:
+        if self._failed_host_eviction is not None:
+            raise RuntimeError("Host eviction storage failed; cache cannot be reused")
+        # Under the guarded FULL+SWA write-back configuration these paths only
+        # free device slots. Host eviction and failed-backup subtree deletion
+        # retain the collective even when no victim was selected on this rank.
+        if isinstance(
+            result,
+            (
+                DemoteResult,
+                EvictDeviceNextNodeResult,
+                EvictDeviceLeafResult,
+                DecSwaLockOnlyResult,
+            ),
+        ):
+            assert self.is_write_back and not result.host_frees
+            assert not any(
+                isinstance(a, BackupHostToStorage) for a in result.cache_actions
+            )
+            self._host_eviction_stats["device_only_calls"] += 1
+            return
+        started = time.monotonic()
+        self._host_eviction_stats["host_calls"] += 1
+        try:
+            self._persist_host_eviction(result)
+        except Exception:
+            # Includes a failed collective after a local storage timeout: the
+            # native worker may still own the host pages even if peers left.
+            self._failed_host_eviction = result
+            self._host_eviction_stats["failures"] += 1
+            raise
+        finally:
+            now = time.monotonic()
+            elapsed = now - started
+            self._host_eviction_stats["seconds"] += elapsed
+            self._host_eviction_stats["max_seconds"] = max(
+                self._host_eviction_stats["max_seconds"], elapsed
+            )
+            interval = 30 if self._host_eviction_rank == 0 else 60
+            if (
+                self._failed_host_eviction is not None
+                or now - self._host_eviction_last_log >= interval
+            ):
+                logger.info(
+                    "host_eviction_barrier rank=%d %s",
+                    self._host_eviction_rank,
+                    json.dumps(self._host_eviction_stats),
+                )
+                self._host_eviction_last_log = now
+
+    def _persist_host_eviction(self, result: BaseEvictionResult) -> None:
+        transfers = [
+            transfer
+            for action in result.cache_actions
+            if isinstance(action, BackupHostToStorage)
+            for transfer in action.transfers
+        ]
+        # All ranks enter for every eviction result, including an empty one.
+        # Otherwise one rank with no victim could strand peers in the collective.
+        signature = [(str(t.name), t.keys, len(t.host_indices)) for t in transfers]
+        digest = int.from_bytes(
+            hashlib.blake2b(json.dumps(signature).encode(), digest_size=8).digest(),
+            "little",
+        ) & ((1 << 42) - 1)
+        agreement = torch.tensor([digest, -digest], dtype=torch.int64, device="cpu")
+        self._all_reduce(agreement, torch.distributed.ReduceOp.MIN)
+        if agreement.tolist() != [digest, -digest]:
+            self._failed_host_eviction = result
+            raise RuntimeError("Host eviction storage victims diverged across ranks")
+        if not transfers:
+            return
+        self._host_eviction_stats["nonempty_calls"] += 1
+        error = None
+        try:
+            if (
+                not self.enable_storage
+                or self.cache_controller.storage_backend
+                is not self._host_eviction_storage
+            ):
+                raise RuntimeError(
+                    "Host eviction storage cannot be detached at runtime"
+                )
+            self._host_eviction_storage.backup_host_eviction(transfers)
+        except Exception as exc:
+            error = exc
+        success = torch.tensor([int(error is None)], dtype=torch.int32, device="cpu")
+        self._all_reduce(success, torch.distributed.ReduceOp.MIN)
+        if success.item() != 1:
+            # Do not free even the successful ranks' slots. A timed-out native
+            # writer may still read them; retaining the result pins their IDs.
+            self._failed_host_eviction = result
+            raise RuntimeError(
+                "Host eviction storage backup failed on a rank"
+            ) from error
+        result.cache_actions[:] = [
+            action
+            for action in result.cache_actions
+            if not isinstance(action, BackupHostToStorage)
+        ]
 
     def _accumulate_tracker(
         self,
@@ -4335,6 +4488,8 @@ class UnifiedRadixCache(BasePrefixCache):
         hicache_write_policy: Optional[str] = None,
     ) -> tuple[bool, str]:
         """Attach (enable) the HiCache storage backend at runtime."""
+        if self._host_eviction_storage is not None:
+            return False, "Host eviction backup requires restarting to change storage."
         if self._storage_attachment is None:
             return (
                 False,
@@ -4351,6 +4506,8 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def detach_storage_backend(self) -> tuple[bool, str]:
         """Detach (disable) the HiCache storage backend at runtime."""
+        if self._host_eviction_storage is not None:
+            return False, "Host eviction backup requires restarting to detach storage."
         if self._storage_attachment is None:
             return False, "HiCache storage backend is not initialized."
         return self._storage_attachment.detach()

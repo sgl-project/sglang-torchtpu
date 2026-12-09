@@ -152,6 +152,9 @@ class StorageAttachment:
                 f"'{storage_backend_extra_config_json}': {e}",
             )
 
+        if extra_config.get("backup_on_host_eviction", False):
+            return False, "Host eviction backup must be enabled at startup."
+
         original_policies = (
             cache.prefetch_stop_policy,
             controller.write_policy,

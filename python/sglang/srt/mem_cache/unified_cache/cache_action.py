@@ -13,6 +13,7 @@ from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 if TYPE_CHECKING:
     import torch
 
+    from sglang.srt.mem_cache.hicache_storage import PoolTransfer
     from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import NodeId
 
 
@@ -65,6 +66,16 @@ class FreeComponentHostSlot(ComponentAction, frozen=True):
 
     host_indices: list[torch.Tensor]
     component_type: ComponentType
+
+
+class BackupHostToStorage(msgspec.Struct, frozen=True):
+    """Persist captured host pages before draining this eviction result.
+
+    The tree may detach the node after emitting this action; the controller
+    retains the slots until all storage writes have completed.
+    """
+
+    transfers: list[PoolTransfer]
 
 
 class BackupKV(msgspec.Struct, frozen=True):
@@ -121,5 +132,9 @@ class SWARebuild(ComponentAction, frozen=True):
 
 # The cache handles these directly; split updates also reach their component.
 CacheAction = (
-    UpdatePendingBackupOnNodeSplit | FreeDeviceKV | FreeDeviceKVFullOnly | BackupKV
+    UpdatePendingBackupOnNodeSplit
+    | FreeDeviceKV
+    | FreeDeviceKVFullOnly
+    | BackupKV
+    | BackupHostToStorage
 )
