@@ -14,7 +14,11 @@ from typing import Any, Callable, Tuple
 
 import torch
 
+from sglang.multimodal_gen.configs.utils import optional_positive_finite_float
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
+from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_unipc_multistep import (
+    FlowUniPCMultistepScheduler,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.diffusion_scheduler_utils import (
     get_or_create_request_scheduler,
 )
@@ -43,6 +47,8 @@ class TimestepPreparationFingerprint:
     height: int | None
     width: int | None
     num_frames: int | None
+    flow_shift: float | None
+    rollout: bool
 
 
 class TimestepPreparationStage(PipelineStage):
@@ -122,6 +128,38 @@ class TimestepPreparationStage(PipelineStage):
             if key == "mu":
                 batch.extra["mu"] = value
 
+        # The request's flow shift is set_timesteps' shift, unless the pipeline
+        # passes its own above. The server's own shift is no override: the
+        # scheduler took it at load, and `sglang generate --flow-shift` puts it
+        # on the request too. A scheduler that takes no shift, or ignores it
+        # for a resolution-dependent one, refuses any other; so does the
+        # flow-match Euler scheduler a rollout request maps the serving one to.
+        # UniPC spaces the steps over the sigma range its constructor derives
+        # from its own shift, so the request gets one built at the request's
+        # shift: the schedule of a server started at that shift.
+        flow_shift = optional_positive_finite_float(batch.flow_shift, "flow_shift")
+        if flow_shift == server_args.pipeline_config.flow_shift:
+            flow_shift = None
+        if flow_shift is not None and "shift" not in extra_set_timesteps_kwargs:
+            if "shift" not in inspect.signature(
+                scheduler.set_timesteps
+            ).parameters or getattr(
+                getattr(scheduler, "config", None), "use_dynamic_shifting", False
+            ):
+                raise ValueError(
+                    f"flow_shift: this pipeline's "
+                    f"{'rollout ' if batch.rollout else ''}scheduler "
+                    f"({type(scheduler).__name__}) takes no per-request shift"
+                )
+            extra_set_timesteps_kwargs["shift"] = flow_shift
+            if (
+                isinstance(scheduler, FlowUniPCMultistepScheduler)
+                and flow_shift != scheduler.config.shift
+            ):
+                scheduler = type(scheduler).from_config(
+                    scheduler.config, shift=flow_shift
+                )
+
         # Handle custom timesteps or sigmas
         if timesteps is not None and sigmas is not None:
             raise ValueError(
@@ -184,6 +222,8 @@ class TimestepPreparationStage(PipelineStage):
             height=batch.height,
             width=batch.width,
             num_frames=batch.num_frames,
+            flow_shift=batch.flow_shift,
+            rollout=bool(batch.rollout),
         )
 
     def verify_input(self, batch: Req, server_args: ServerArgs) -> VerificationResult:

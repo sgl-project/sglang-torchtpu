@@ -18,6 +18,11 @@ class LingBotWorldSamplingParams(Wan2_2_I2V_A14B_SamplingParam):
     num_frames: int = 117
     fps: int = 16
 
+    @classmethod
+    def video_request_extra_fields(cls) -> frozenset[str]:
+        # One causal transformer: no expert switch for a boundary to move.
+        return super().video_request_extra_fields() - {"boundary_ratio"}
+
     def _adjust(self, server_args):
         enable_sequence_shard = self.enable_sequence_shard
         if enable_sequence_shard is None or enable_sequence_shard:
