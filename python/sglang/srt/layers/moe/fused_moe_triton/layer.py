@@ -1274,6 +1274,17 @@ class FusedMoE(torch.nn.Module):
                 expert_id=local_expert_id,
             )
 
+    def _local_slot_logical_expert_ids(self) -> torch.Tensor:
+        start, end = local_routed_expert_range(
+            self._expert_storage_rank, self._num_local_routed
+        )
+        metadata = (
+            get_global_expert_location_metadata() if self.uses_expert_location else None
+        )
+        if metadata is None:
+            return torch.arange(start, end)
+        return metadata.physical_to_logical_map_cpu[self.layer_id, start:end]
+
     def _weight_loader_expert_ids(self, param: torch.nn.Parameter, expert_id: int):
         """Resolve destinations before online loaders allocate a source tensor."""
         global_expert_location_metadata = (
@@ -1704,12 +1715,9 @@ class FusedMoE(torch.nn.Module):
             else SHARD_ID_TO_SHARDED_DIM_TRANSPOSE[shard_id]
         )
 
-        # a fused checkpoint tensor holds every routed expert; under EP keep this rank's
+        # a fused checkpoint tensor holds every logical expert; under EP keep this rank's slots
         if loaded_weight.shape[0] != expert_data.shape[0]:
-            start, _ = local_routed_expert_range(
-                self._expert_storage_rank, self._num_local_routed
-            )
-            loaded_weight = loaded_weight.narrow(0, start, self._num_local_routed)
+            loaded_weight = loaded_weight[self._local_slot_logical_expert_ids()]
 
         # Case model weights
         if "weight" in weight_name:
