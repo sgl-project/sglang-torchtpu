@@ -14,7 +14,8 @@ serving decode's environment exported first:
     torchrun --nproc_per_node="$WORLD_SIZE" test/manual/tpu/bench_muse_megakernel_step.py \
         --cases 8x4@150000 16x4@150000 --layers 8 --global-layers 1,5 --steps 20
 
-A case is <requests>x<rows per request>@<cached tokens per request>. Rank 0 prints one MK_BENCH
+A case is <requests>x<rows per request>@<cached tokens per request> (one number, or a comma
+list with one per request). Rank 0 prints one MK_BENCH
 line per case: wall time per step (median, min, p90) of the compiled call, the same scaled to
 62 layers, and the plan that was compiled (``cfg``). The q4 defaults (paired expert arms,
 depth-5 expert ring, fp8 QK, pipelined attention tail) need SGLANG_TPU_MUSE_MK_QBLOCK=256 and
@@ -151,7 +152,14 @@ class _RunnerV2(T._Runner):
 def parse_case(s: str) -> "T.Case":
     shape, ctx = s.split("@")
     n_req, q = (int(x) for x in shape.split("x"))
-    return T.Case(f"bench_{n_req}x{q}_{ctx}", "sal_fp8", n_req, q, (int(ctx),) * n_req)
+    # one context for every request, or a comma list with one per request (requests of
+    # different lengths share the page-table geometry of the longest, as in serving)
+    ctxs = tuple(int(c) for c in ctx.split(","))
+    if len(ctxs) == 1:
+        ctxs = ctxs * n_req
+    if len(ctxs) != n_req:
+        raise ValueError(f"case {s!r}: {len(ctxs)} contexts for {n_req} requests")
+    return T.Case(f"bench_{n_req}x{q}_{ctx.replace(',', '_')}", "sal_fp8", n_req, q, ctxs)
 
 
 def pools(runner, case, st) -> list:
