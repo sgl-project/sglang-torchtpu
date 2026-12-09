@@ -875,6 +875,8 @@ def _invoke_v3_kernel(
                 and "nosw_tail_clamp" not in raw_all_toks
             ):
                 prefill_opts.add("sw_tail_clamp")
+        if sliding_window == 2048 and "sw_bkv1024" in all_prefill_toks:
+            prefill_opts.add("sw_bkv1024")
         if "mk128" in prefill_opts:
             prefill_opts.difference_update(("vreg_acc", "vreg_acc1", "mrb1"))
         if "nogqa8" in all_prefill_toks:
