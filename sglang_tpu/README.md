@@ -220,6 +220,12 @@ answer-level and acceptance evidence.
 `SGLANG_PD_OFFLOAD_VERIFY_PAGES=1` on the prefill counts the
 recalled pages, sidecars included, whose bytes the stage never pushed.
 
+A prefill whose host pool stays full (more live sessions than it holds) should
+set `SGLANG_PD_OFFLOAD_PUSH_AHEAD_TOKENS` to a few prompts' worth of tokens:
+only the coldest branches adding up to that many are pushed, the ones eviction
+takes next. Unset (0), every cold branch is pushed and the decode's store fills
+with sessions the prefill still holds.
+
 Not supported yet, and refused or not offered: attention DP on the prefill
 (`--enable-dp-attention`), a pipeline decode, and the block-major KV layout
 between the two roles.

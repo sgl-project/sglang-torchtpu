@@ -445,6 +445,47 @@ class TestPipelinePrefillAgainstTensorParallelDecode(CustomTestCase):
             self.assertEqual(host_hit(stage.cache, self.SESSION), 8)
         self.assertIn((0, ["rid-7"]), pair.popped)
 
+    def test_only_the_branches_eviction_takes_next_are_pushed_when_bounded(self):
+        """A host pool that stays full is under pressure all the time. With no
+        bound a stage pushes every branch, the session it just served too, and
+        the decode's store fills with what the prefill still holds. Bounded,
+        the coldest branches are pushed and the rest wait until those left."""
+        pair = _Pair(self)
+        old, new = list(range(200, 208)), list(range(300, 308))
+        for room, tokens in ((1, old), (2, new)):
+            for stage in pair.stages:
+                insert_tokens(stage.cache, stage.allocator, tokens)
+            pair.request(room, tokens)
+            pair.decode_asks_for(room)
+            pair.ring_step(LAG + 2, ready={f"rid-{room}"})
+        leaves = []
+        for stage in pair.stages:
+            stage.cache.evict(EvictParams(num_tokens=16))
+            self.assertEqual(host_hit(stage.cache, old), 8)
+            self.assertEqual(host_hit(stage.cache, new), 8)
+            stage.scheduler.waiting_queue.append("serving")
+            push = stage.extension.push
+            by_len = sorted(push._routes, key=lambda node: node.last_access_time)
+            self.assertEqual(len(by_len), 2)
+            leaves.append(by_len)
+        for stage, (cold, hot) in zip(pair.stages, leaves):
+            push = stage.extension.push
+            self.assertTrue(push._under_host_pressure())
+            with tpu_envs.SGLANG_PD_OFFLOAD_PUSH_AHEAD_TOKENS.override(8):
+                self.assertIs(push.pick()[1].leaf, cold)
+                # Stored, it waits as the next victim and fills the bound.
+                push._pushed_len[cold] = 8
+                self.assertIsNone(push.pick())
+            # Unbounded, the session served last is pushed next.
+            self.assertIs(push.pick()[1].leaf, hot)
+            with tpu_envs.SGLANG_PD_OFFLOAD_PUSH_AHEAD_TOKENS.override(9):
+                self.assertIs(push.pick()[1].leaf, hot)
+            # Once eviction took the stored branch the next one is in reach.
+            stage.cache.evict_host(8, FULL)
+            self.assertEqual(host_hit(stage.cache, old), 0)
+            with tpu_envs.SGLANG_PD_OFFLOAD_PUSH_AHEAD_TOKENS.override(8):
+                self.assertIs(push.pick()[1].leaf, hot)
+
     def test_a_recall_that_fails_on_one_stage_is_given_up_by_all(self):
         pair = _Pair(self)
         self._serve_and_push(pair)

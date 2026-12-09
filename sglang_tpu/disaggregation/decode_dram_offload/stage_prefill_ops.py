@@ -54,6 +54,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.stage_layout_store import (
 from sglang_tpu.disaggregation.decode_dram_offload.stage_pool_builder import (
     stage_pool_layout,
 )
+from sglang_tpu.envs import envs as tpu_envs
 
 logger = logging.getLogger(__name__)
 
@@ -293,12 +294,15 @@ class StagePushOps:
         if not self._under_host_pressure():
             return None
         busy = {push.leaf for push in self._pushes.values()}
+        horizon = self._eviction_horizon()
         coldest: List[Tuple[Any, List[int]]] = []
         for node, (ranks, endpoints) in list(self._routes.items()):
             pushable = is_live_host_backed_leaf(self._ctx.cache, node)
             if pushable is None:
                 self._routes.pop(node, None)
             if not pushable or node in busy or len(endpoints) < ranks:
+                continue
+            if horizon is not None and node.last_access_time > horizon:
                 continue
             if coldest and node.last_access_time > coldest[0][0].last_access_time:
                 continue
@@ -324,6 +328,35 @@ class StagePushOps:
             key=lambda entry: entry[0],
         )
         return f"{low:x}.{high:x}:{len(path)}", _Candidate(node, len(path))
+
+    def _eviction_horizon(self) -> Optional[float]:
+        """The access time up to which a branch is pushed, None for no bound.
+
+        A host pool that stays full is under pressure all the time, and with
+        no bound every branch is pushed as soon as it is the coldest not yet
+        pushed: the decode then stores the sessions the prefill used last,
+        the same ones the prefill still holds, and evicts the ones the
+        prefill has lost. With ``SGLANG_PD_OFFLOAD_PUSH_AHEAD_TOKENS`` set,
+        only the branches eviction takes first are pushed: the coldest whose
+        tokens add up to that many. Stored branches wait there as the next
+        victims, so pushes pause while enough of them are ready to go."""
+        ahead = tpu_envs.SGLANG_PD_OFFLOAD_PUSH_AHEAD_TOKENS.get()
+        if not ahead:
+            return None
+        cache = self._ctx.cache
+        by_time: Dict[float, int] = {}
+        for node in list(self._routes):
+            if is_live_host_backed_leaf(cache, node):
+                stamp = node.last_access_time
+                by_time[stamp] = by_time.get(stamp, 0) + len(path_tokens(cache, node))
+        horizon, before = None, 0
+        # Leaves of one access time fall on the same side on every stage.
+        for stamp in sorted(by_time):
+            if before >= ahead:
+                break
+            horizon = stamp
+            before += by_time[stamp]
+        return horizon if horizon is not None else float("-inf")
 
     def still_pushable(self, candidate: _Candidate) -> bool:
         node = candidate.leaf
