@@ -31,6 +31,7 @@ from sglang_tpu.kv_pool import (
     TpuSeqAlongLaneKVPool,
     kv_pack_heads,
 )
+from sglang_tpu.muse_megakernel_v2.common import eplb as EPLB
 from sglang_tpu.muse_megakernel_v2.common import trace as mk_trace
 from sglang_tpu.muse_megakernel_v2.common.config import (
     PREFILL_TP,
@@ -48,6 +49,7 @@ from sglang_tpu.muse_megakernel_v2.common.consts import (
 )
 from sglang_tpu.muse_megakernel_v2.common.ep_layout import KPERM_BLOCK, kperm
 from sglang_tpu.muse_megakernel_v2.common.ep_weights import (
+    add_replica_slots,
     convert_experts_to_ep,
     ep_expert_refs,
 )
@@ -393,6 +395,22 @@ def _stack_expert_groups(decoder, experts: list, groups: tuple) -> list:
     return out
 
 
+def _expert_units(n_layers: int, groups: tuple) -> tuple:
+    """The kernel's expert operands as EPLB units, in _stack_expert_groups' order."""
+    units, i, li = [], 0, 0
+    starts = dict(groups)
+    while li < n_layers:
+        hi = starts.get(li)
+        layers = tuple(range(li, hi)) if hi else (li,)
+        units.append(
+            EPLB.ExpertUnit(
+                refs=tuple(range(i, i + 4)), layers=layers, stacked=bool(hi)
+            )
+        )
+        i, li = i + 4, layers[-1] + 1
+    return tuple(units)
+
+
 class MuseMegakernel(torch.nn.Module):
     """Holds the kernels' weights and one compiled op per step shape (decode / verify: rows,
     rows per request, capture; prefill: rows, capture)."""
@@ -457,6 +475,10 @@ class MuseMegakernel(torch.nn.Module):
         for i, t in enumerate(experts):
             self.register_buffer(f"expert_{i}", t, persistent=False)
         self.n_expert_refs = len(experts)
+        # online EPLB (common/eplb.py), set by from_model
+        self.eplb: EPLB.OnlineEPLB | None = None
+        self.register_buffer("eplb_log", None, persistent=False)
+        self.register_buffer("eplb_pf_log", None, persistent=False)
         self.register_buffer(
             "rank_t",
             torch.tensor([tp_rank], dtype=torch.int32, device=weights["smalls"].device),
@@ -534,7 +556,10 @@ class MuseMegakernel(torch.nn.Module):
                     )
             torch.accelerator.synchronize()
             logger.info("Muse megakernel: fp4 experts requantized to block %d", qblock)
-        for layer in decoder.layers:
+        eplb = ep and tpu_envs.SGLANG_TPU_MUSE_MK_EPLB.get()
+        # replica slots per rank after its own experts, filled by the online EPLB
+        slots = tpu_envs.SGLANG_TPU_MUSE_MK_EP_REPLICA_SLOTS.get() if eplb else 0
+        for li, layer in enumerate(decoder.layers):
             attn, moe = layer.self_attn, layer.mlp
             if layer.post_attention_layernorm.weight is not None:
                 raise NotImplementedError("affine post-attention norm")
@@ -582,6 +607,7 @@ class MuseMegakernel(torch.nn.Module):
             sm[S["pre_expert_w"], : geo.expert_hidden] = pre_expert_w
             sm[S["expert_bias"], :Ep] = NEG
             sm[S["expert_bias"], : geo.n_experts] = moe.e_score_correction_bias.float()
+            sm[S["ep_replicas"], :LANE] = -1.0  # no replicas until the first rebalance
             sm[S["post_expert_w"], : geo.expert_hidden] = moe.post_expert_norm.gain()
             # fp8 e4m3 dense copies with per-output-channel scales (the router stays bf16).
             for name, mats in (
@@ -603,6 +629,8 @@ class MuseMegakernel(torch.nn.Module):
             kinds.append(kind)
             if ep:
                 convert_experts_to_ep(moe.experts, kind, geo.inter_local)
+                if slots:
+                    add_replica_slots(moe.experts, kind, slots)
                 experts.extend(ep_expert_refs(moe.experts))
             else:
                 experts.extend(_expert_refs(moe.experts, kind))
@@ -666,8 +694,38 @@ class MuseMegakernel(torch.nn.Module):
             # under EP no native MoE runs (the experts hold the EP layout)
             w4a16_layers=() if ep else w4a16_layers_of(tuple(kinds), qblock),
         )
+        mk.eplb = (
+            EPLB.OnlineEPLB(
+                n_layers=L,
+                n_experts=geo.n_experts,
+                tp=parallel.tp_size,
+                rank=parallel.tp_rank,
+                layers=tuple(li for li, k in enumerate(kinds) if k == "fp4"),
+                units=_expert_units(L, expert_groups),
+                slots=slots,
+                window=tpu_envs.SGLANG_TPU_MUSE_MK_EPLB_WINDOW.get(),
+                interval=tpu_envs.SGLANG_TPU_MUSE_MK_EPLB_INTERVAL.get(),
+                interval_max=tpu_envs.SGLANG_TPU_MUSE_MK_EPLB_INTERVAL_MAX.get(),
+                min_steps=tpu_envs.SGLANG_TPU_MUSE_MK_EPLB_MIN_STEPS.get(),
+                max_swaps=tpu_envs.SGLANG_TPU_MUSE_MK_EPLB_MAX_SWAPS.get(),
+                min_gain=tpu_envs.SGLANG_TPU_MUSE_MK_EPLB_MIN_GAIN.get(),
+                lam=tpu_envs.SGLANG_TPU_MUSE_MK_EPLB_PREFILL_WEIGHT.get(),
+                top_k=geo.top_k,
+                device=device,
+            )
+            if eplb
+            else None
+        )
+        # the ring rides the decode step as aliased state (a buffer, so the tracer lifts it)
+        mk.register_buffer("eplb_log", mk.eplb.log if eplb else None, persistent=False)
+        # prefill/sptp with the EP MoE counts its picks too (the joint objective's prefill term)
+        pf_stats = eplb and sptp and tpu_envs.SGLANG_TPU_MUSE_MK_PREFILL_SP.get()
+        mk.register_buffer(
+            "eplb_pf_log", mk.eplb.pf_log if pf_stats else None, persistent=False
+        )
         torch.accelerator.synchronize()
         _INSTANCE[:] = [mk]
+        EPLB.ACTIVE[:] = [(mk.eplb, mk)] if eplb else []
         _register_op()
         if prefill:
             _register_prefill_op()
@@ -751,6 +809,8 @@ class MuseMegakernel(torch.nn.Module):
             chunk_pages=chunk_pages,
             swa_chunk_pages=swa_chunk_pages,
             allow_kv_ring_fp8=self.moe_mode != "ep",
+            ep_replica_slots=self.eplb.slots if self.eplb else 0,
+            ep_stats=self.eplb is not None,
             swa_window_table=_swa_window_table(kv_sal, n_page_entries),
             kv_packed=self.kv_packed and not kv_sal,
             kv_sal=kv_sal,
@@ -1146,6 +1206,7 @@ class MuseMegakernel(torch.nn.Module):
             expert_kinds=tuple(self.kinds) if sp else (),
             sp_ep_layout=sp and tpu_envs.SGLANG_TPU_MUSE_MK_SP_EP_LAYOUT.get(),
             sptp=self.prefill_sptp,
+            ep_stats=self.eplb_pf_log is not None,
         ).validate()
 
     def prefill_callable_for(self, cfg: PFConfig):
@@ -1220,8 +1281,10 @@ class MuseMegakernel(torch.nn.Module):
         pool = backend.token_to_kv_pool
         self.check_kv_pools(pool)
         kv = [pool.get_fused_kv_buffer(i) for i in range(self.geo.n_layers)]
+        if self.eplb_log is not None:
+            kv.append(self.eplb_log)  # mutated in place (aliased state)
         weights = [getattr(self, f"w_{n}") for n in WEIGHT_NAMES]
-        experts = [getattr(self, f"expert_{i}") for i in range(self.n_expert_refs)]
+        experts = self.expert_refs()
         hidden, aux = torch.ops.sglang_tpu_pallas.muse_megakernel(
             meta,
             pos,
@@ -1236,6 +1299,22 @@ class MuseMegakernel(torch.nn.Module):
             list(capture),
         )
         return hidden[:T], (aux[:T] if capture else None)
+
+    def expert_refs(self) -> list[torch.Tensor]:
+        return [getattr(self, f"expert_{i}") for i in range(self.n_expert_refs)]
+
+    def eplb_table_refs(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """(smalls, wrouter): the stacked operands the online EPLB permutes."""
+        return self.w_smalls, self.w_wrouter
+
+    def eplb_table_program(self):
+        return EPLB.build_table_program(
+            tp=self.tp_size,
+            bias_row=SMALL["expert_bias"],
+            rep_row=SMALL["ep_replicas"],
+            lanes=EPLB.REPLICA_LANES,
+            tag="muse_eplb_tables",
+        )
 
     def _forward_prefill(
         self, *, embeds: torch.Tensor, positions: torch.Tensor, backend, capture: tuple
@@ -1265,6 +1344,8 @@ class MuseMegakernel(torch.nn.Module):
         )
         meta = torch.cat([md.active_num_tokens.reshape(1).to(torch.int32), self.rank_t])
         kv = [pool.get_fused_kv_buffer(i) for i in range(self.geo.n_layers)]
+        if self.eplb_pf_log is not None:
+            kv.append(self.eplb_pf_log)  # mutated in place (aliased state)
         weights = [
             self.w_wo_full
             if n == "wo" and self.prefill_whole_wo
@@ -1611,15 +1692,20 @@ def _build_callable(cfg: MKConfig, tp: int, ep: EPArm | None = None):
     L = cfg.n_layers
     nw = len(WEIGHT_NAMES)
     ne = n_expert_refs(cfg)
-    n_args = 5 + nw + ne + L
+    stats = cfg.ep_stats and ep is not None  # the EPLB ring follows the pools
+    n_args = 5 + nw + ne + L + int(stats)
     kv0 = 5 + nw + ne
     mk = ep_megakernel_call(cfg, arm=ep) if ep else K.megakernel_call(cfg)
     kvw = K.kv_write_call(cfg)
 
     def body(*xs):
-        hid, aux, newkv = mk(*xs)
-        pools = kvw(*xs[:4], newkv, *xs[kv0:])
-        return (hid, aux, *pools)
+        hid, aux, newkv, *hits = mk(*xs[: kv0 + L])
+        pools = kvw(*xs[:4], newkv, *xs[kv0 : kv0 + L])
+        if not stats:
+            return (hid, aux, *pools)
+        # the a2a arm logs nothing: its steps leave the ring as it was
+        log = EPLB.append_stats(xs[-1], hits[0]) if hits else xs[-1]
+        return (hid, aux, *pools, log)
 
     tag = f"r{cfg.rows}_q{cfg.rows_per_req}_n{cfg.n_req}_c{len(cfg.capture_layers)}_p{cfg.pages_per_seq}"
     callable_ = _export_program(
@@ -1627,8 +1713,8 @@ def _build_callable(cfg: MKConfig, tp: int, ep: EPArm | None = None):
         tp=tp,
         n_args=n_args,
         kv0=kv0,
-        n_out=2 + L,
-        tag=f"muse_{f'ep_{ep}_' if ep else ''}megakernel_{tag}",
+        n_out=2 + L + int(stats),
+        tag=f"muse_{f'ep_{ep}_' if ep else ''}megakernel_{tag}{'_eplb' if stats else ''}",
     )
     logger.info(
         "Muse megakernel built: ep=%s rows=%d q=%d requests=%d capture=%s pages/seq=%d "
@@ -1652,15 +1738,17 @@ def _build_prefill_callable(cfg: PFConfig):
     L = cfg.n_layers
     prog = PF_SPTP if cfg.sptp else PF_SP if cfg.sp else PF
     n_experts = PF_SP.n_expert_refs(cfg) if cfg.sp else n_expert_refs(cfg)
-    n_args = PF.N_STEP_ARGS + len(WEIGHT_NAMES) + n_experts + L
+    n_state = L + int(cfg.ep_stats)  # the pools, then the EPLB prefill counts
+    n_args = PF.N_STEP_ARGS + len(WEIGHT_NAMES) + n_experts + n_state
     kind = "_sptp" if cfg.sptp else "_sp" if cfg.sp else ""
     callable_ = _export_program(
         prog.build_forward(cfg),
         tp=cfg.tp,
         n_args=n_args,
-        kv0=n_args - L,
-        n_out=2 + L,
-        tag=f"muse_prefill{kind}_r{cfg.rows}_c{len(cfg.capture_layers)}",
+        kv0=n_args - n_state,
+        n_out=2 + n_state,
+        tag=f"muse_prefill{kind}_r{cfg.rows}_c{len(cfg.capture_layers)}"
+        + ("_eplb" if cfg.ep_stats else ""),
     )
     logger.info(
         "Muse prefill program built: sp=%s sptp=%s rows=%d capture=%s fp8_gather=%s "

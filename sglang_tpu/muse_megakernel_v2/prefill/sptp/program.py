@@ -122,6 +122,15 @@ def n_expert_refs(c: PFConfig) -> int:
     return plan.n_expert_refs(c)
 
 
+def _live_counts(ids, me, n_live, ts: int, n_experts: int):
+    """[E] int32: picks per expert among this rank's live rows (rows me * ts + i < n_live).
+    ids: [ts, K] or, transposed, [K, ts]."""
+    ids = ids if ids.shape[0] == ts else ids.T
+    live = (me * ts + jnp.arange(ts, dtype=jnp.int32)) < n_live
+    w = jnp.broadcast_to(live[:, None], ids.shape).astype(jnp.int32)
+    return jnp.zeros((n_experts,), jnp.int32).at[ids.reshape(-1)].add(w.reshape(-1))
+
+
 def build_forward(c: PFConfig, axis: str = "model"):
     """prefill/tp's (meta, pos, kv_lens, cu_q, dist, pf, psw, emb, *weights, *experts, *kv) ->
     (hidden, aux, *kv), dense path sequence-parallel, MoE expert-TP."""
@@ -537,7 +546,9 @@ def build_forward(c: PFConfig, axis: str = "model"):
         wunpool,
         *rest,
     ):
-        experts, kv = rest[:ne], list(rest[ne:])
+        experts, kv = rest[:ne], list(rest[ne : ne + L])
+        pf_log = rest[ne + L] if c.ep_stats else None
+        pf_counts = []
         # the TP rank from meta: axis_index lowers to partition-id, which this export rejects
         me = meta[1]
         # expert TP: this rank's slices are virtual experts [rank * E, (rank + 1) * E)
@@ -967,6 +978,8 @@ def build_forward(c: PFConfig, axis: str = "model"):
                     )
                 # own rows only: the EP MoE moves each (row, slot) to its expert's rank
                 ids_o, tw_o = (ids.T, tw.T) if pa else (ids, tw)
+                if c.ep_stats:
+                    pf_counts.append(_live_counts(ids, me, meta[0], Ts, c.n_experts))
                 with _scope("sp_moe"):
                     y_ep = ep_combine(
                         ep_moe(l, me, xe8, xs.reshape(Ts, 1), ids_o, experts), tw_o, sm
@@ -1127,6 +1140,10 @@ def build_forward(c: PFConfig, axis: str = "model"):
         aux_out = jnp.concatenate(aux, axis=1) if aux else jnp.zeros((Ts, LANE), _BF16)
         if not aux_early or not aux:
             aux_out = ag(aux_out, axis)
+        if c.ep_stats:
+            # one all-reduce per chunk: every rank keeps the same totals
+            add = jax.lax.psum(jnp.stack(pf_counts), axis)
+            return (ag(hidden, axis), aux_out, *kv, pf_log + add)
         return (ag(hidden, axis), aux_out, *kv)
 
     return forward

@@ -56,6 +56,9 @@ SMALL = dict(
     wo_s=11,
     wpool_s=12,
     wunpool_s=13,
+    # EP gather arm: the layer's replica table, slot j of rank h at lane h * slots + j
+    # (expert slots as f32, -1 unused; common/eplb.py)
+    ep_replicas=14,
 )
 SMALL_ROWS = 16
 

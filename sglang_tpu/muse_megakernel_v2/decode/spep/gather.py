@@ -78,7 +78,9 @@ class EPGatherExperts:
             with _phase("router"):
                 step.router()
                 route.own_topk(c, S, step.smr, (0, c.rows, 0))
-                _places(c, p, S, step.n_live, step.me)
+                if c.ep_stats:
+                    _log_hits(c, S, step.n_live, step.layer)
+                _places(c, p, S, step.smr, step.n_live, step.me)
             with _phase("items"):
                 n_items.append(_item_list(p, S))
 
@@ -122,49 +124,69 @@ def gather_scratch(c: MKConfig, p: EPPlan) -> list:
     u32, i32 = jnp.uint32, jnp.int32
     dma = pltpu.SemaphoreType.DMA
     rp = _lane_pad(R)
-    return item_scratch(c, p) + [
-        # o-proj: column tiles received from every rank, the two send buffers, the summed
-        # tiles of every owner (bf16 pairs)
-        ("eg_ors", vmem((tp, R, Hl // 2), u32)),
-        ("eg_osend", vmem((o_bufs(c), R, Hl // 2), u32)),
-        ("eg_oag", vmem((tp, R, Hl // 2), u32)),
-        # pooled columns of every owner (bf16 pairs), the pre-expert-normed expert input
-        ("eg_pag", vmem((tp, R, He // tp // 2), u32)),
-        ("ep_xo", vmem((R, He // 2), u32)),
-        ("ep_ids", vmem((R, LANE), i32)),
-        ("ep_wsel", vmem((R, LANE), f32)),
-        # [slot k, row]: the slot's place among this rank's routed slots (-1: elsewhere), its
-        # router weight; [0 / 1, local expert]: slots, first place
-        ("eg_pos_v", vmem((8, rp), i32)),
-        ("eg_pos_s", smem((8, rp), i32)),
-        ("eg_w_v", vmem((8, rp), f32)),
-        ("eg_w_s", smem((8, rp), f32)),
-        ("eg_tab_v", vmem((8, LANE), i32)),
-        ("eg_tab_s", smem((8, LANE), i32)),
-        ("ep_items", smem((1 + 3 * p.max_items,), i32)),
-        (
-            "ep_rows",
-            smem((R * K + 1,), i32),
-        ),  # places by expert: row | slot << ROW_BITS
-        # this rank's weighted slot sums, every owner's u partials, u of every owner (bf16
-        # pairs), the unpool columns of every owner (bf16 pairs)
-        ("eg_u", vmem((R, He), f32)),
-        ("eg_urs", vmem((tp, R, He // tp), f32)),
-        ("eg_uag", vmem((tp, R, He // tp // 2), u32)),
-        ("eg_fag", vmem((tp, R, Hl // 2), u32)),
-        ("eg_sc", vmem((8, Hl), f32)),  # own columns' pool / unpool scales
-        ("ep_w_sems", dma((p.nslot, 4))),
-        ("ep_dn_sems", dma((p.nslot,))),
-        ("ep_x_sems", dma((2,))),
-        ("ep_misc_sems", dma((4,))),
-        ("eg_rsems", dma((6,))),
-        ("eg_psems", dma((6, tp))),  # pair all-gathers: per phase, per source block
-        ("eg_ssems", dma((6,))),
-        ("eg_osent", dma((o_bufs(c),))),
-        ("eg_lsems", dma((2,))),
-        ("eg_prs_sems", dma((8,))),
-        ("eg_pors_sems", dma((6,))),
-    ]
+    return (
+        item_scratch(c, p)
+        + [
+            # o-proj: column tiles received from every rank, the two send buffers, the summed
+            # tiles of every owner (bf16 pairs)
+            ("eg_ors", vmem((tp, R, Hl // 2), u32)),
+            ("eg_osend", vmem((o_bufs(c), R, Hl // 2), u32)),
+            ("eg_oag", vmem((tp, R, Hl // 2), u32)),
+            # pooled columns of every owner (bf16 pairs), the pre-expert-normed expert input
+            ("eg_pag", vmem((tp, R, He // tp // 2), u32)),
+            ("ep_xo", vmem((R, He // 2), u32)),
+            ("ep_ids", vmem((R, LANE), i32)),
+            ("ep_wsel", vmem((R, LANE), f32)),
+            # [slot k, row]: the slot's place among this rank's routed slots (-1: elsewhere), its
+            # router weight; [0 / 1, local expert]: slots, first place
+            ("eg_pos_v", vmem((8, rp), i32)),
+            ("eg_pos_s", smem((8, rp), i32)),
+            ("eg_w_v", vmem((8, rp), f32)),
+            ("eg_w_s", smem((8, rp), f32)),
+            ("eg_tab_v", vmem((8, LANE), i32)),
+            ("eg_tab_s", smem((8, LANE), i32)),
+            # replicas: rows 0 / 1 / 2 / 3: active experts, active per owner, moved, the table
+            *(
+                [
+                    ("eg_rep_v", vmem((8, c.n_experts), i32)),
+                    ("eg_rep_s", smem((8, c.n_experts), i32)),
+                ]
+                if p.replica_slots
+                else []
+            ),
+            ("ep_items", smem((1 + 3 * p.max_items,), i32)),
+            (
+                "ep_rows",
+                smem((R * K + 1,), i32),
+            ),  # places by expert: row | slot << ROW_BITS
+            # this rank's weighted slot sums, every owner's u partials, u of every owner (bf16
+            # pairs), the unpool columns of every owner (bf16 pairs)
+            ("eg_u", vmem((R, He), f32)),
+            ("eg_urs", vmem((tp, R, He // tp), f32)),
+            ("eg_uag", vmem((tp, R, He // tp // 2), u32)),
+            ("eg_fag", vmem((tp, R, Hl // 2), u32)),
+            ("eg_sc", vmem((8, Hl), f32)),  # own columns' pool / unpool scales
+            ("ep_w_sems", dma((p.nslot, 4))),
+            ("ep_dn_sems", dma((p.nslot,))),
+            ("ep_x_sems", dma((2,))),
+            ("ep_misc_sems", dma((4,))),
+            ("eg_rsems", dma((6,))),
+            ("eg_psems", dma((6, tp))),  # pair all-gathers: per phase, per source block
+            ("eg_ssems", dma((6,))),
+            ("eg_osent", dma((o_bufs(c),))),
+            ("eg_lsems", dma((2,))),
+            ("eg_prs_sems", dma((8,))),
+            ("eg_pors_sems", dma((6,))),
+        ]
+        + (
+            [
+                ("eg_hits_v", vmem((8, c.n_experts), i32)),
+                ("eg_hits_h", pltpu.HBM((c.n_layers, 8, c.n_experts), i32)),
+            ]
+            if c.ep_stats
+            else []
+        )
+    )
 
 
 # below this many rows a step is latency-bound: the partner relay's extra hop costs more
@@ -379,14 +401,15 @@ def _o_pair(step: EPOProjStep, nb: int):
     return ship, o_sum
 
 
-def _places(c: MKConfig, p: EPPlan, S: dict, n_live, me) -> None:
+def _places(c: MKConfig, p: EPPlan, S: dict, smr, n_live, me) -> None:
     """eg_pos / eg_w [k, row]: each live slot routed to this rank's experts, its place in
     ep_rows (slots by local expert, rows ascending) or -1, and its router weight; eg_tab
     rows 0 / 1: slots per local expert and the first place of each. Small exact integers
     through f32 matmuls of one-hots against prefix masks (route.send_places' method)."""
-    K, R, el = c.top_k, c.rows, p.experts
+    K, R = c.top_k, c.rows
+    el = p.experts + p.replica_slots  # local slots: own experts, then replicas
     i32 = jnp.int32
-    ids = S["ep_ids"][:, pl.ds(0, K)] - me * el
+    ids = _local_ids(c, p, S, smr, n_live, me)
     wsel = S["ep_wsel"][:, pl.ds(0, K)]
     r_col = jax.lax.broadcasted_iota(i32, (R, 1), 0)
     lane = jax.lax.broadcasted_iota(i32, (R, LANE), 1)
@@ -436,6 +459,81 @@ def _places(c: MKConfig, p: EPPlan, S: dict, n_live, me) -> None:
         cp.wait()
 
 
+def _local_ids(c: MKConfig, p: EPPlan, S: dict, smr, n_live, me) -> jax.Array:
+    """[R, K] i32: each slot's expert among this rank's weights (own experts 0..EL-1, replicas
+    EL + j), or -1 when another rank runs it."""
+    K, el = c.top_k, p.experts
+    ids = S["ep_ids"][:, pl.ds(0, K)]
+    if not p.replica_slots:
+        return ids - me * el
+    tp, X = c.tp, p.replica_slots
+    _replica_moves(c, p, S, smr, n_live)
+    # own experts, then each replica entry's move read as SMEM scalars (no copy back)
+    rs = S["eg_rep_s"]
+    out = jnp.where(ids // el == me, ids - me * el, -1)
+    for n in range(tp * X):
+        h, j = n // X, n % X
+        e, m = rs[3, n], rs[2, n]  # held expert (-1: unused slot), moved this step
+        # moved: the holder runs it as replica slot j, the owner drops it
+        out = jnp.where((ids == e) & (m > 0), jnp.where(me == h, el + j, -1), out)
+    return out
+
+
+def _replica_moves(c: MKConfig, p: EPPlan, S: dict, smr, n_live) -> None:
+    """eg_rep_s row 2: 1 where replica entry n (rank n // X, slot n % X; row 3) runs on its
+    holder this step, 0 where its owner keeps it.
+
+    Every rank sees every row's picks and the same table, so every rank makes the same choice:
+    replicas in table order, an active one moves from its owner to its holder while the owner
+    has at least two more active experts (a step's cost follows a rank's distinct experts)."""
+    K, E, R, el, tp, X = c.top_k, c.n_experts, c.rows, p.experts, c.tp, p.replica_slots
+    i32 = jnp.int32
+    ids = S["ep_ids"][:, pl.ds(0, K)]
+    lane = jax.lax.broadcasted_iota(i32, (R, E), 1)
+    live = jax.lax.broadcasted_iota(i32, (R, 1), 0) < n_live
+    hit = sum(((ids[:, k : k + 1] == lane) & live).astype(i32) for k in range(K))
+    active = (jnp.sum(hit, axis=0, keepdims=True) > 0).astype(i32)  # [1, E]
+    lane1 = jax.lax.broadcasted_iota(i32, (1, E), 1)
+    owner = lane1 // el
+    per_owner = sum(
+        jnp.where(lane1 == r, jnp.sum(jnp.where(owner == r, active, 0)), 0)
+        for r in range(tp)
+    )
+    table = small_row(smr, "ep_replicas", E).astype(i32)  # [1, E]: lanes [0, tp * X)
+    rv, rs = S["eg_rep_v"], S["eg_rep_s"]
+    rv[0:1, :] = active
+    rv[1:2, :] = per_owner
+    rv[3:4, :] = table
+    cp = pltpu.make_async_copy(rv, rs, S["ep_misc_sems"].at[2])
+    cp.start()
+    cp.wait()
+    for n in range(tp * X):
+        h, e = n // X, rs[3, n]
+        o = jnp.maximum(e, 0) // el
+        moved = (
+            (e >= 0) & (rs[0, jnp.maximum(e, 0)] > 0) & (rs[1, o] - rs[1, h] >= 2)
+        ).astype(i32)
+        rs[1, o] = rs[1, o] - moved
+        rs[1, h] = rs[1, h] + moved
+        rs[2, n] = moved
+
+
+def _log_hits(c: MKConfig, S: dict, n_live, layer) -> None:
+    """eg_hits_h[layer] row 0: the live rows' slots per expert (common/eplb.py's statistics)."""
+    K, R, E = c.top_k, c.rows, c.n_experts
+    ids = S["ep_ids"][:, pl.ds(0, K)]
+    live = jax.lax.broadcasted_iota(jnp.int32, (R, 1), 0) < n_live
+    lane = jax.lax.broadcasted_iota(jnp.int32, (R, E), 1)
+    hit = sum(((ids[:, k : k + 1] == lane) & live).astype(f32) for k in range(K))
+    cnt = jnp.sum(hit, axis=0, keepdims=True).astype(jnp.int32)
+    S["eg_hits_v"][...] = jnp.concatenate([cnt, jnp.zeros((7, E), jnp.int32)], axis=0)
+    cp = pltpu.make_async_copy(
+        S["eg_hits_v"], S["eg_hits_h"].at[layer], S["ep_misc_sems"].at[2]
+    )
+    cp.start()
+    cp.wait()
+
+
 def _slot_rows(c: MKConfig, S: dict, n_live) -> None:
     """ep_rows: row | slot << ROW_BITS at each routed slot's place."""
     K, R = c.top_k, c.rows
@@ -453,7 +551,7 @@ def _slot_rows(c: MKConfig, S: dict, n_live) -> None:
 
 def _item_list(p: EPPlan, S: dict) -> jax.Array:
     """ep_items = [n_items, (expert, first, rows)...] over ep_rows' places, at most item_rows each."""
-    el, ri = p.experts, p.item_rows
+    el, ri = p.experts + p.replica_slots, p.item_rows
     tab, items = S["eg_tab_s"], S["ep_items"]
 
     def expert(e, n_items):
