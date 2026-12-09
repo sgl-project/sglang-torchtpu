@@ -55,7 +55,10 @@ from sglang_tpu.attention.pallas.util import (
 )
 
 DEFAULT_MASK_VALUE = -0.7 * float(jnp.finfo(jnp.dtype("float32")).max)
-DEFAULT_VMEM_LIMIT_BYTES = 120 * 1024 * 1024  # 120MB
+DEFAULT_VMEM_LIMIT_BYTES = 120 * 1024 * 1024  # 120 MiB
+# XLA reserves ~2 MiB of VMEM on TPU8i (max valid scoped VMEM is 199,213,056
+# bytes out of the 192 MiB = 201,326,592-byte capacity); leave 4 MiB headroom.
+TPU8_SCOPED_VMEM_HEADROOM_BYTES = 4 * 1024 * 1024
 logger = logging.getLogger(__name__)
 
 _COMPILER_PARAMS_SUPPORTS_SEMAPHORE = (
@@ -1752,7 +1755,7 @@ def get_default_block_sizes(
                     if max_kv > 1
                     else page_size
                 )
-        case 7:
+        case g if g >= 7:
             if case == RpaCase.DECODE:
                 bq_sz = decode_query_size
                 bkv_sz = (
@@ -1795,7 +1798,7 @@ def get_default_block_sizes(
     # the full-attention blocks, and 256-row query blocks take up to 22%
     # longer than 128-row ones. Gated on v7 until v5/v6 are measured.
     if (
-        tpu_version == 7
+        tpu_version >= 7
         and case != RpaCase.DECODE
         and sliding_window is not None
         and bq_csz + sliding_window - 1 <= bkv_csz
@@ -1900,7 +1903,10 @@ def get_vmem_limit():
     try:
         # The kernel's own VMEM limit: the whole capacity, which is also what
         # the scoped-VMEM setting of the benchmark and CI flags grants XLA.
-        vmem_limit_bytes = pltpu.get_tpu_info().vmem_capacity_bytes
+        tpu_info = pltpu.get_tpu_info()
+        vmem_limit_bytes = tpu_info.vmem_capacity_bytes
+        if tpu_info.generation >= 8:
+            vmem_limit_bytes -= TPU8_SCOPED_VMEM_HEADROOM_BYTES
     except Exception:
         vmem_limit_bytes = DEFAULT_VMEM_LIMIT_BYTES
     return vmem_limit_bytes

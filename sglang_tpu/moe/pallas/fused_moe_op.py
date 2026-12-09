@@ -688,6 +688,28 @@ def _prequant_dispatch_ok(
     )
 
 
+def _resolve_use_sc_gather(
+    use_sc_gather,
+    *,
+    use_group_offset: bool,
+    no_combine: bool,
+):
+    """Returns effective ``use_sc_gather`` for the active TPU generation.
+
+    ``sc_ragged_gather_reduce_v2`` gathers 4-byte 1-D indices and weights via
+    ``pl.Indirect``, which TPU gen >= 8 SparseCore rejects (requires indirect
+    transfers to be multiples of 32 bytes). Fall back to the TensorCore
+    gather/combine path on gen >= 8 for the EP combine case until the
+    SparseCore kernel pads or pre-gathers its 1-D metadata.
+    """
+    if use_sc_gather and use_group_offset and not no_combine:
+        from jax.experimental.pallas import tpu as pltpu
+
+        if pltpu.get_tpu_info().generation >= 8:
+            return False
+    return use_sc_gather
+
+
 def _fused_moe_jax(
     hidden_states,  # [m, k]
     w1,  # [g,k,2*n] bf16 | [g,k/2,2*n] uint8 (packed FP4) | [g,k/8,2*n] int32 (packed int4)
@@ -935,6 +957,13 @@ def _fused_moe_jax(
         )  # pad -> weight 0
         m = m_pad
 
+    use_group_offset = global_num_experts > num_experts
+    use_sc_gather = _resolve_use_sc_gather(
+        use_sc_gather,
+        use_group_offset=use_group_offset,
+        no_combine=no_combine,
+    )
+
     # The one-hot permute runs below the threshold in tokens (m), the one-hot
     # combine below it in routed rows (m*topk); between the two the combine
     # gathers. gather_permute_with_sc_combine moves the permute to the gather
@@ -962,7 +991,6 @@ def _fused_moe_jax(
     # Routing: build a permutation that puts rows of hidden_states in
     # expert-major order so a single grouped-matmul covers GMM1 / GMM2.
     topk_ids_flat = topk_ids.reshape(-1).astype(jnp.int32)  # [m*topk]
-    use_group_offset = global_num_experts > num_experts
 
     # One real token (bs=1 decode) on the dense path (threshold > m_pad * topk,
     # combine on): every routed row is token 0, so the permute is a broadcast

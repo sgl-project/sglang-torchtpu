@@ -178,12 +178,14 @@ def _calculate_col_chunk_size(col_size: int, num_simd_lanes: int) -> int:
     The chunk is the largest divisor of ``col_size`` whose gather double-buffer
     still fits comfortably in SparseCore VMEM.
     """
-    generation = pltpu.get_tpu_info().generation
-    match generation:
+    tpu_info = pltpu.get_tpu_info()
+    match tpu_info.generation:
         case 6:
             target_bytes = int(256 * 1024 * 0.95)
         case 7:
             target_bytes = int(512 * 1024 * 0.95)
+        case g if g >= 8 and tpu_info.sparse_core is not None:
+            target_bytes = int(tpu_info.sparse_core.vmem_capacity_bytes * 0.95)
         case _:
             target_bytes = int(128 * 1024 * 0.95)
 

@@ -25,6 +25,8 @@ def calculate_col_size(hidden_size: int, packing: int) -> int:
             target_bytes = (256 * 1024) * 0.8
         case 7:
             target_bytes = (512 * 1024) * 0.8
+        case g if g >= 8:
+            target_bytes = sc_info.vmem_capacity_bytes * 0.8
         case _:
             target_bytes = (128 * 1024) * 0.8
 

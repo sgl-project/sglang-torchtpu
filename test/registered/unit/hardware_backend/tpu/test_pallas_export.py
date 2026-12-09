@@ -164,6 +164,9 @@ class TestPallasExportEnvironment(CustomTestCase):
         cases = (
             ("TPU v6e", "TPU v6 lite"),
             ("TPU v7", "TPU7x"),
+            ("TPU v8i", "TPU8i"),
+            ("TPU v8t", "TPU8t"),
+            ("TPU8i", "TPU8i"),
             ("TPU v5e", "TPU v5e"),
         )
         for torch_device_kind, pallas_device_kind in cases:
@@ -385,6 +388,296 @@ class TestPallasExportEnvironment(CustomTestCase):
         self.assertIs(tpu_info.get_tpu_info, original_private)
         self.assertIs(tpu_info.get_device_kind, original_device_kind)
         self.assertIs(tpu_info.is_tpu_device, original_is_tpu_device)
+
+    @unittest.skipUnless(importlib.util.find_spec("jax"), "requires JAX")
+    def test_cpu_export_context_resolves_tpu8i_hardware_metadata(self):
+        from jax._src.pallas.mosaic import tpu_info
+        from jax.experimental.pallas import tpu as pltpu
+
+        original_public = pltpu.get_tpu_info
+        with patch.object(
+            pallas_export, "get_torch_tpu_device_kind", return_value="TPU v8i"
+        ):
+            with pallas_export.tpu_info_for_cpu_export():
+                info = pltpu.get_tpu_info()
+                self.assertEqual(tpu_info.get_device_kind(), "TPU8i")
+                self.assertTrue(tpu_info.is_tpu_device())
+                self.assertEqual(info.chip_version, pltpu.ChipVersion.TPU_8I)
+                self.assertEqual(info.generation, 8)
+                self.assertEqual(info.vmem_capacity_bytes, 192 * 1024 * 1024)
+                self.assertIsNotNone(info.sparse_core)
+                self.assertEqual(info.sparse_core.num_subcores, 4)
+                self.assertEqual(info.sparse_core.dma_granule_size_bytes, 64)
+
+        self.assertIs(pltpu.get_tpu_info, original_public)
+
+    @unittest.skipUnless(importlib.util.find_spec("jax"), "requires JAX")
+    def test_tpu8_device_name_and_tuned_block_size_fallbacks(self):
+        import jax.numpy as jnp
+
+        from sglang_tpu.attention.pallas import (
+            tuned_block_sizes,
+            tuned_block_sizes_mla,
+        )
+        from sglang_tpu.attention.pallas import util as pallas_util
+
+        cases = (
+            ("TPU v8i", "TPU v8i", 8),
+            ("TPU8i", "TPU v8i", 8),
+            ("TPU v8t", "TPU v8t", 8),
+            ("TPU8t", "TPU v8t", 8),
+        )
+        for raw_kind, expected_name, expected_version in cases:
+            with (
+                self.subTest(raw_kind=raw_kind),
+                patch.object(
+                    tuned_block_sizes,
+                    "get_torch_tpu_device_kind",
+                    return_value=raw_kind,
+                ),
+                patch.object(
+                    pallas_util,
+                    "get_torch_tpu_device_kind",
+                    return_value=raw_kind,
+                ),
+            ):
+                self.assertEqual(tuned_block_sizes.get_device_name(), expected_name)
+                self.assertEqual(
+                    tuned_block_sizes.get_device_name(4), f"{expected_name}-4"
+                )
+                self.assertEqual(pallas_util.get_tpu_version(), expected_version)
+                self.assertEqual(
+                    tuned_block_sizes.get_tuned_block_sizes(
+                        jnp.bfloat16,
+                        jnp.float8_e4m3fn,
+                        actual_num_q_heads=16,
+                        actual_num_kv_heads=1,
+                        head_dim=128,
+                        page_size=256,
+                        max_num_tokens=4096,
+                        pages_per_seq=64,
+                    ),
+                    (4, 32),
+                )
+                self.assertIsNone(
+                    tuned_block_sizes_mla.get_tuned_block_sizes_mla(
+                        "decode",
+                        jnp.bfloat16,
+                        jnp.bfloat16,
+                        actual_num_q_heads=8,
+                        kv_lora_rank=512,
+                        qk_rope_head_dim=64,
+                        page_size=256,
+                        max_num_tokens=128,
+                    )
+                )
+
+    @unittest.skipUnless(importlib.util.find_spec("jax"), "requires JAX")
+    def test_batched_rpa_caps_sfs_tiles_without_changing_tpu7x(self):
+        import jax.numpy as jnp
+        from jax.experimental.pallas import tpu as pltpu
+
+        from sglang_tpu.attention.pallas.batched_rpa import configs, wrapper
+
+        model_cfgs = configs.ModelConfigs(
+            num_q_heads=2, num_kv_heads=1, head_dim=128, mask_value=-1e9
+        )
+        serve_cfgs = configs.ServingConfigs(
+            num_seqs=128,
+            page_size=256,
+            total_q_tokens=4096,
+            num_page_indices=128 * 64,
+            dtype_q=jnp.bfloat16,
+            dtype_kv=jnp.float8_e4m3fn,
+            dtype_out=jnp.bfloat16,
+            return_lse=True,
+        )
+
+        with (
+            patch.object(
+                pallas_export, "get_torch_tpu_device_kind", return_value="TPU v8i"
+            ),
+            pallas_export.tpu_info_for_cpu_export(),
+        ):
+            info_8i = pltpu.get_tpu_info()
+            self.assertTrue(configs.is_sfs(info_8i))
+            dec_8i, pre_8i = wrapper.calculate_block_sizes(
+                model_cfgs, serve_cfgs, info_8i.vmem_capacity_bytes
+            )
+            self.assertEqual(dec_8i.bkv_sz, configs.SFS_DECODE_MAX_BKV_SZ)
+            self.assertEqual(pre_8i.bq_sz, configs.SFS_PREFILL_MAX_BQ_SZ)
+            self.assertEqual(pre_8i.bkv_sz, configs.SFS_PREFILL_MAX_BKV_SZ_16BIT)
+            # SFS BF16 threshold is 800: at bkv=512, nq=2, bq_c=128 gives 512 <= 800
+            # while bq_c=256 gives 1024 > 800.
+            self.assertEqual(pre_8i.bq_c_sz, 128)
+
+            # Large pages (> SFS_PREFILL_MAX_BKV_SZ_16BIT) still keep one whole page.
+            large_page_serve = configs.ServingConfigs(
+                num_seqs=32,
+                page_size=1024,
+                total_q_tokens=4096,
+                num_page_indices=32 * 16,
+                dtype_q=jnp.bfloat16,
+                dtype_kv=jnp.float8_e4m3fn,
+                dtype_out=jnp.bfloat16,
+            )
+            _, pre_large_page = wrapper.calculate_block_sizes(
+                model_cfgs, large_page_serve, info_8i.vmem_capacity_bytes
+            )
+            self.assertEqual(pre_large_page.bkv_sz, 1024)
+            self.assertEqual(pre_large_page.bq_sz, configs.SFS_PREFILL_MAX_BQ_SZ)
+
+        with (
+            patch.object(
+                pallas_export, "get_torch_tpu_device_kind", return_value="TPU v7"
+            ),
+            pallas_export.tpu_info_for_cpu_export(),
+        ):
+            info_7x = pltpu.get_tpu_info()
+            self.assertFalse(configs.is_sfs(info_7x))
+            _, pre_7x = wrapper.calculate_block_sizes(
+                model_cfgs, serve_cfgs, info_7x.vmem_capacity_bytes
+            )
+            self.assertGreater(pre_7x.bq_sz, configs.SFS_PREFILL_MAX_BQ_SZ)
+            self.assertEqual(pre_7x.bq_sz, pre_7x.bkv_sz)
+
+    @unittest.skipUnless(importlib.util.find_spec("jax"), "requires JAX")
+    def test_sparsecore_gather_uses_gen8_vmem_budget(self):
+        from sglang_tpu.moe.pallas.sparse_core import (
+            ragged_gather_reduce_v2,
+            ragged_gather_v2,
+        )
+
+        with (
+            patch.object(
+                pallas_export, "get_torch_tpu_device_kind", return_value="TPU v7"
+            ),
+            pallas_export.tpu_info_for_cpu_export(),
+        ):
+            col_7x = ragged_gather_v2.calculate_col_size(8192, packing=2)
+            chunk_7x = ragged_gather_reduce_v2._calculate_col_chunk_size(
+                8192, num_simd_lanes=16
+            )
+
+        with (
+            patch.object(
+                pallas_export, "get_torch_tpu_device_kind", return_value="TPU v8i"
+            ),
+            pallas_export.tpu_info_for_cpu_export(),
+        ):
+            col_8i = ragged_gather_v2.calculate_col_size(8192, packing=2)
+            chunk_8i = ragged_gather_reduce_v2._calculate_col_chunk_size(
+                8192, num_simd_lanes=16
+            )
+
+        # TPU8i SparseCore has 512 KiB VMEM/subcore (matching TPU7x), not the
+        # legacy 128 KiB fallback.
+        self.assertEqual(col_8i, col_7x)
+        self.assertGreater(col_8i, 1024)
+        self.assertEqual(chunk_8i, chunk_7x)
+        self.assertEqual(chunk_8i, 1024)
+
+    @unittest.skipUnless(importlib.util.find_spec("jax"), "requires JAX")
+    def test_rpa_v3_and_batched_rpa_vmem_headroom_and_block_sizes_on_tpu8i(self):
+        import jax.numpy as jnp
+        from jax.experimental.pallas import tpu as pltpu
+
+        from sglang_tpu.attention.pallas import ragged_paged_attention_v3 as rpa_v3
+        from sglang_tpu.attention.pallas.batched_rpa import (
+            configs as batched_rpa_configs,
+        )
+        from sglang_tpu.attention.pallas.batched_rpa_pcp import (
+            configs as batched_rpa_pcp_configs,
+        )
+
+        with (
+            patch.object(
+                pallas_export, "get_torch_tpu_device_kind", return_value="TPU v8i"
+            ),
+            patch.object(rpa_v3, "get_tpu_version", return_value=8),
+            pallas_export.tpu_info_for_cpu_export(),
+        ):
+            info_8i = pltpu.get_tpu_info()
+            expected_8i = (
+                info_8i.vmem_capacity_bytes - rpa_v3.TPU8_SCOPED_VMEM_HEADROOM_BYTES
+            )
+            # Must stay below TPU8i XLA max valid scoped VMEM (199,213,056 bytes).
+            self.assertLessEqual(expected_8i, 199_213_056)
+            self.assertEqual(rpa_v3.get_vmem_limit(), expected_8i)
+            self.assertEqual(
+                batched_rpa_configs.default_vmem_limit_bytes(), expected_8i
+            )
+            self.assertEqual(
+                batched_rpa_pcp_configs.default_vmem_limit_bytes(), expected_8i
+            )
+            for case in (rpa_v3.RpaCase.DECODE, rpa_v3.RpaCase.PREFILL):
+                with self.subTest(case=case):
+                    sizes = rpa_v3.get_default_block_sizes(
+                        q_dtype=jnp.bfloat16,
+                        kv_dtype=jnp.float8_e4m3fn,
+                        actual_num_q_heads=4,
+                        actual_num_kv_heads=1,
+                        head_dim=128,
+                        page_size=256,
+                        max_num_tokens=2048,
+                        max_num_seqs=36,
+                        pages_per_seq=32,
+                        case=case,
+                    )
+                    self.assertGreater(sizes["bq_sz"], 0)
+                    self.assertGreater(sizes["bkv_sz"], 0)
+
+        with (
+            patch.object(
+                pallas_export, "get_torch_tpu_device_kind", return_value="TPU v7"
+            ),
+            pallas_export.tpu_info_for_cpu_export(),
+        ):
+            info_7x = pltpu.get_tpu_info()
+            self.assertEqual(rpa_v3.get_vmem_limit(), info_7x.vmem_capacity_bytes)
+            self.assertEqual(
+                batched_rpa_configs.default_vmem_limit_bytes(),
+                info_7x.vmem_capacity_bytes,
+            )
+            self.assertEqual(
+                batched_rpa_pcp_configs.default_vmem_limit_bytes(),
+                info_7x.vmem_capacity_bytes,
+            )
+
+    @unittest.skipUnless(importlib.util.find_spec("jax"), "requires JAX")
+    def test_fused_moe_disables_ep_sc_gather_on_tpu8i(self):
+        from sglang_tpu.moe.pallas import fused_moe_op
+
+        cases = (
+            ("TPU v8i", True, False, False),
+            ("TPU v8i", False, False, True),
+            ("TPU v8i", True, True, True),
+            ("TPU v7", True, False, True),
+        )
+        for device_kind, use_group_offset, no_combine, expected in cases:
+            with (
+                self.subTest(
+                    device_kind=device_kind,
+                    use_group_offset=use_group_offset,
+                    no_combine=no_combine,
+                ),
+                patch.object(
+                    pallas_export,
+                    "get_torch_tpu_device_kind",
+                    return_value=device_kind,
+                ),
+                pallas_export.tpu_info_for_cpu_export(),
+            ):
+                self.assertEqual(
+                    bool(
+                        fused_moe_op._resolve_use_sc_gather(
+                            1,
+                            use_group_offset=use_group_offset,
+                            no_combine=no_combine,
+                        )
+                    ),
+                    expected,
+                )
 
     @unittest.skipUnless(
         importlib.util.find_spec("jax") and importlib.util.find_spec("torch_tpu"),

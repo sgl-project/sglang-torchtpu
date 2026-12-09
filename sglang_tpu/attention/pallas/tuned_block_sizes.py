@@ -26,6 +26,12 @@ def get_device_name(num_devices: int | None = None) -> str:
         suffix = "p"
     elif kind == "TPU7x":
         kind = "TPU v7"
+    elif kind in ("TPU v8i", "TPU8i"):
+        kind = "TPU v8"
+        suffix = "i"
+    elif kind in ("TPU v8t", "TPU8t"):
+        kind = "TPU v8"
+        suffix = "t"
     assert kind[:-1] == "TPU v", kind
     kind += suffix
     if num_devices is not None:

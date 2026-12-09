@@ -1589,7 +1589,7 @@ def ragged_paged_attention(
     if mask_value is None:
         mask_value = jnp.finfo(out_dtype).min
     if vmem_limit_bytes is None:
-        vmem_limit_bytes = pltpu.get_tpu_info().vmem_capacity_bytes
+        vmem_limit_bytes = configs.default_vmem_limit_bytes()
 
     max_num_seqs = kv_lens.shape[0]
     if kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
@@ -2001,7 +2001,7 @@ def pcp_fused_configs(
     if mask_value is None:
         mask_value = float(jnp.finfo(out_dtype).min)
     if vmem_limit_bytes is None:
-        vmem_limit_bytes = pltpu.get_tpu_info().vmem_capacity_bytes
+        vmem_limit_bytes = configs.default_vmem_limit_bytes()
 
     model_cfgs = configs.ModelConfigs(
         num_q_heads=num_q_heads,

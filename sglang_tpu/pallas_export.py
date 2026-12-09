@@ -8,6 +8,8 @@ _TPU_INFO_PATCH_LOCK = threading.RLock()
 _PALLAS_DEVICE_KIND_BY_TORCHTPU = {
     "TPU v6e": "TPU v6 lite",
     "TPU v7": "TPU7x",
+    "TPU v8i": "TPU8i",
+    "TPU v8t": "TPU8t",
 }
 
 
@@ -68,7 +70,7 @@ def get_tpu_generation() -> int:
 
 @contextmanager
 def tpu_info_for_cpu_export():
-    """Ensure Pallas kernels receive physical TPU7x hardware metadata during export."""
+    """Ensure Pallas kernels receive physical TPU hardware metadata during export."""
     from jax._src import tpu_info as core_tpu_info
     from jax._src.pallas.mosaic import tpu_info
     from jax.experimental.pallas import tpu as pltpu

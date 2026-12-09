@@ -494,7 +494,11 @@ def calculate_block_sizes(
         return batch_size, n_buffer
 
     def find_best_block_sizes(
-        max_batch_size: int, max_n_buffer: int, fixed_bq_sz: int | None = None
+        max_batch_size: int,
+        max_n_buffer: int,
+        fixed_bq_sz: int | None = None,
+        max_bq_sz: int | None = None,
+        max_bkv_sz: int | None = None,
     ) -> configs.BlockSizes:
         """Loop through different block sizes to find the most optimal one."""
 
@@ -550,6 +554,23 @@ def calculate_block_sizes(
         if bkv_sz == 0:
             raise ValueError("Cannot find block sizes that fit within VMEM limit.")
 
+        # Applied after rollback: the rollback assumes the loop exited on the
+        # VMEM budget, so capping inside the loop condition would undo a step
+        # that was never taken. Keep KV tiles at least one bkv_stride and one
+        # page wide, and cap bq_sz and bkv_sz independently.
+        if max_bkv_sz is not None:
+            effective_max_bkv = max(
+                bkv_stride,
+                utils.align_to(serve_cfgs.page_size, bkv_stride),
+                (max_bkv_sz // bkv_stride) * bkv_stride,
+            )
+            if bkv_sz > effective_max_bkv:
+                bkv_sz = effective_max_bkv
+                if fixed_bq_sz is None and bq_stride > 0:
+                    bq_sz = min(bq_sz, effective_max_bkv)
+        if fixed_bq_sz is None and max_bq_sz is not None and bq_sz > max_bq_sz:
+            bq_sz = max(2, max_bq_sz)
+
         # When query-side buffers fill VMEM (e.g. 64 or 128 query heads on one chip
         # under PP with TP=1), lockstep growth stops at bkv_sz == MXU width (with
         # bq_sz <= MXU width) and VMEM left over. Spend it on one 2x step of keys
@@ -572,6 +593,7 @@ def calculate_block_sizes(
             if (
                 grown_bkv_sz <= serve_cfgs.pages_per_seq * serve_cfgs.page_size
                 and grown_bkv_sz % serve_cfgs.page_size == 0
+                and (max_bkv_sz is None or grown_bkv_sz <= max_bkv_sz)
                 and calculate_vmem_usage(batch_size, n_buffer, bq_sz, grown_bkv_sz)
                 < capped_vmem_limit_bytes
             ):
@@ -588,8 +610,15 @@ def calculate_block_sizes(
             )
 
         # Fixed threshold value based on hardware spec.
-        # TODO(kyuyeunk): Use different threshold based on hardware and precision.
-        threshold = 1500
+        # On Sunfish (TPU8i), BF16 MXU throughput is ~0.5x TPU7x while FP8 is
+        # 8x BF16; mirror batched_rpa_pcp's SFS threshold (800, scaled by the
+        # FP8/BF16 ratio for 8-bit Q).
+        if configs.is_sfs(tpu_info):
+            threshold = 800
+            if jnp.dtype(serve_cfgs.dtype_q).itemsize == 1:
+                threshold *= tpu_info.fp8_ops_per_second // tpu_info.bf16_ops_per_second
+        else:
+            threshold = 1500
         # In flash_attention, each compute sub-tile reshapes Q to
         # (bq_c_sz * aligned_num_q_heads_per_kv_head, head_dim), so keep
         # bq_c_sz a power-of-2 divisor >= 1 full sublane tile (num_lanes)
@@ -680,14 +709,25 @@ def calculate_block_sizes(
         )
 
     decode_block_sizes = cover_whole_pages(
-        find_best_block_sizes(decode_batch_size, n_buffer, 1)
+        find_best_block_sizes(
+            decode_batch_size,
+            n_buffer,
+            1,
+            max_bkv_sz=serve_cfgs.decode_max_bkv_sz(tpu_info),
+        )
     )
     if serve_cfgs.transposed:
         prefill_block_sizes = _transposed_prefill_block_sizes(
             model_cfgs, serve_cfgs, capped_vmem_limit_bytes
         )
     else:
-        prefill_block_sizes = find_best_block_sizes(prefill_batch_size, n_buffer)
+        prefill_max_bq_sz, prefill_max_bkv_sz = serve_cfgs.prefill_tile_caps(tpu_info)
+        prefill_block_sizes = find_best_block_sizes(
+            prefill_batch_size,
+            n_buffer,
+            max_bq_sz=prefill_max_bq_sz,
+            max_bkv_sz=prefill_max_bkv_sz,
+        )
 
     # Operator escape hatch. The search above works from a VMEM estimate that
     # does not model everything the compiled program allocates, so on a shape or
@@ -865,7 +905,7 @@ def ragged_paged_attention(
     if mask_value is None:
         mask_value = jnp.finfo(out_dtype).min
     if vmem_limit_bytes is None:
-        vmem_limit_bytes = pltpu.get_tpu_info().vmem_capacity_bytes
+        vmem_limit_bytes = configs.default_vmem_limit_bytes()
 
     max_num_seqs = kv_lens.shape[0]
     if kv_layout == configs.KVLayout.SEQ_ALONG_LANE:

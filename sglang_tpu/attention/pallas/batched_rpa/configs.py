@@ -215,6 +215,62 @@ class ServingConfigs:
     def packing_kv(self) -> int:
         return utils.get_dtype_packing(self.dtype_kv)
 
+    def prefill_tile_caps(self, tpu_info) -> tuple[int | None, int | None]:
+        """Returns (max_bq_sz, max_bkv_sz) for the prefill tile search.
+
+        (None, None) means uncapped. See SFS_PREFILL_MAX_* for where the numbers
+        come from.
+        """
+        if not is_sfs(tpu_info):
+            return None, None
+        return SFS_PREFILL_MAX_BQ_SZ, SFS_PREFILL_MAX_BKV_SZ_16BIT
+
+    def decode_max_bkv_sz(self, tpu_info) -> int | None:
+        """Returns max_bkv_sz for the decode tile search, or None when uncapped."""
+        if not is_sfs(tpu_info):
+            return None
+        return SFS_DECODE_MAX_BKV_SZ
+
+
+def is_sfs(tpu_info) -> bool:
+    """Returns True on Sunfish (TPU v8i).
+
+    Accepts an enum or a string, since unit tests may mock chip_version with a
+    plain string and a strict `==` against the enum would not match.
+    """
+    return tpu_info.generation == 8 and tpu_info.chip_version in (
+        pltpu.ChipVersion.TPU_8I,
+        "v8i",
+        "8i",
+    )
+
+
+# Prefill and decode tile caps on Sunfish (TPU8i).
+# Sunfish exposes 192 MiB VMEM per TensorCore (3x TPU7x's 64 MiB), so an
+# uncapped VMEM-driven search picks oversized tiles (e.g. bq=bkv=5120 for
+# 2 Q heads in prefill, bkv=12032 in decode), where causal-mask waste, the
+# bq_sz * bkv_sz softmax buffer, and SMEM schedule pressure hurt latency.
+# Prefill caps mirror batched_rpa_pcp's empirical SFS 16-bit optimum (this
+# kernel keeps PV in bf16); decode mirrors batched_rpa_pcp's 4096-token cap.
+SFS_PREFILL_MAX_BQ_SZ = 512
+SFS_PREFILL_MAX_BKV_SZ_16BIT = 512
+SFS_DECODE_MAX_BKV_SZ = 4096
+
+# XLA reserves ~2 MiB of VMEM on TPU8i (max valid scoped VMEM is 199,213,056
+# bytes out of the 192 MiB = 201,326,592-byte capacity); leave 4 MiB headroom
+# so Mosaic does not emit INVALID_ARGUMENT warnings on every RPA kernel.
+SFS_SCOPED_VMEM_HEADROOM_BYTES = 4 * 1024 * 1024
+
+
+def default_vmem_limit_bytes(tpu_info=None) -> int:
+    """Returns the default scoped-VMEM budget in bytes for the active TPU."""
+    if tpu_info is None:
+        tpu_info = pltpu.get_tpu_info()
+    vmem_limit_bytes = tpu_info.vmem_capacity_bytes
+    if is_sfs(tpu_info):
+        vmem_limit_bytes -= SFS_SCOPED_VMEM_HEADROOM_BYTES
+    return vmem_limit_bytes
+
 
 class RpaCase(enum.StrEnum):
     """Represents the different cases for Ragged Paged Attention.

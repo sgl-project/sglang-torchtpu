@@ -403,6 +403,21 @@ SFS_PREFILL_MAX_BQ_SZ = 512
 SFS_PREFILL_MAX_BKV_SZ_8BIT = 1024
 SFS_PREFILL_MAX_BKV_SZ_16BIT = 512
 
+# XLA reserves ~2 MiB of VMEM on TPU8i (max valid scoped VMEM is 199,213,056
+# bytes out of the 192 MiB = 201,326,592-byte capacity); leave 4 MiB headroom
+# so Mosaic does not emit INVALID_ARGUMENT warnings on every RPA kernel.
+SFS_SCOPED_VMEM_HEADROOM_BYTES = 4 * 1024 * 1024
+
+
+def default_vmem_limit_bytes(tpu_info=None) -> int:
+    """Returns the default scoped-VMEM budget in bytes for the active TPU."""
+    if tpu_info is None:
+        tpu_info = pltpu.get_tpu_info()
+    vmem_limit_bytes = tpu_info.vmem_capacity_bytes
+    if is_sfs(tpu_info):
+        vmem_limit_bytes -= SFS_SCOPED_VMEM_HEADROOM_BYTES
+    return vmem_limit_bytes
+
 
 @dataclasses.dataclass(frozen=True, eq=True)
 class RpaConfigs:
