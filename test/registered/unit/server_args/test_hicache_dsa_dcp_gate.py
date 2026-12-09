@@ -73,6 +73,26 @@ class TestDsaDcpHiCacheOverride(CustomTestCase):
 
 
 class TestHiCacheDcpDraftGate(CustomTestCase):
+    def test_registered_draft_can_opt_in_for_its_host_backend(self):
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+        from sglang.srt.speculative.spec_registry import _REGISTRY, CustomSpecAlgo
+
+        class SharedTarget(CustomSpecAlgo):
+            def supports_hicache_dcp(self, cfg):
+                return cfg.hicache_io_backend == "test-dma"
+
+        with patch.dict(_REGISTRY):
+            SpeculativeAlgorithm.register("TEST_SHARED_KV", spec_class=SharedTarget)(
+                lambda args: None
+            )
+            resolve_hicache_dcp_compatibility(
+                _server_args("TEST_SHARED_KV", hicache_io_backend="test-dma")
+            )
+            with self.assertRaisesRegex(NotImplementedError, "DCP index translation"):
+                resolve_hicache_dcp_compatibility(
+                    _server_args("TEST_SHARED_KV", hicache_io_backend="other")
+                )
+
     def test_hip_dsa_mtp_is_accepted(self):
         for algorithm in ("EAGLE", "NEXTN"):
             with self.subTest(algorithm=algorithm):
@@ -82,6 +102,8 @@ class TestHiCacheDcpDraftGate(CustomTestCase):
     def test_unsupported_drafts_are_rejected(self):
         cases = {
             "eagle3": dict(hip=True, speculative_algorithm="EAGLE3"),
+            "literal NONE": dict(hip=True, speculative_algorithm="NONE"),
+            "unresolved lowercase name": dict(hip=True, speculative_algorithm="dspark"),
             "eagle off rocm": dict(hip=False),
             "non-dsa model": dict(hip=True, hf_config=_MLA_NOT_DSA),
         }
