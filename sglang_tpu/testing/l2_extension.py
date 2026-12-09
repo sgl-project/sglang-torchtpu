@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from unittest.mock import Mock
 
+import msgspec
 import torch
 
 from sglang_tpu.disaggregation.l2_extension.decode_slab import DecodeL2Slab, SlabPool
@@ -27,6 +28,7 @@ from sglang_tpu.testing.decode_dram_offload import (
     FakeHostPool,
     _bare_decode_manager,
     _bare_prefill_manager,
+    supported_engine,
 )
 
 
@@ -218,9 +220,55 @@ def fake_slab(
     return slab
 
 
+def l2_engine():
+    """``supported_engine()`` (decode_dram_offload testing) in a setting the
+    L2 extension supports: write-through HiCache."""
+    engine = supported_engine()
+    engine.memory.hicache_write_policy = "write_through"
+    return engine
+
+
+class PythonCoreAsNative:
+    """The Python tree core's host tier behind the method set of a native
+    core (``NativeHostTierCore``), as rows: what a native core must return."""
+
+    def __init__(self, core: Any) -> None:
+        from sglang_tpu.disaggregation.l2_extension.host_tier import PythonHostTier
+
+        self._tier = PythonHostTier(core)
+
+    @staticmethod
+    def _row(node: Any) -> tuple:
+        return msgspec.structs.astuple(node)
+
+    def host_tier_nodes(self, node_ids):
+        return [self._row(node) for node in self._tier.nodes(node_ids)]
+
+    def host_tier_path(self, node_id):
+        return [self._row(node) for node in self._tier.path(node_id)]
+
+    def host_tier_key(self, node_id):
+        key = self._tier.key(node_id)
+        return list(key.token_ids), key.extra_key, key.cache_salt
+
+    def host_tier_indices(self, node_id, component_type):
+        return self._tier.host_indices(node_id, component_type)
+
+    def host_tier_eviction_order(self, component_type, limit):
+        return self._tier.eviction_order(component_type, limit)
+
+    def host_tier_mark_first_victim(self, node_id, stamp):
+        self._tier.mark_first_victim(node_id, stamp)
+
+    def host_tier_record_evictions(self, enabled):
+        self.recording = enabled
+
+    def host_tier_take_evictions(self):
+        return [self._row(leaf) for leaf in self._tier.take_evictions()]
+
+
 def validate_l2_engine_as(engine: Any, role: str = "prefill") -> None:
-    """Run the L2 extension's startup checks on a ``supported_engine()``
-    double (decode_dram_offload testing)."""
+    """Run the L2 extension's startup checks on an ``l2_engine()`` double."""
     from contextlib import ExitStack
     from unittest.mock import patch
 
@@ -259,10 +307,12 @@ def prefill_extension(
     policy: str = "all",
     format_tag: str = "model@/abc",
     epoch: int = 0xABC,
+    native_tier: bool = False,
 ):
     """A single-rank prefill extension on a fixture cache (decode_dram_offload
     testing's ``full_cache`` / ``hybrid_cache``): its host pools copy real
-    bytes, and its channel listens at tcp://10.0.0.1:4000 on ``network``."""
+    bytes, and its channel listens at tcp://10.0.0.1:4000 on ``network``.
+    With ``native_tier`` it reads the tree as it reads a native core."""
     from sglang_tpu.disaggregation.decode_dram_offload import radix_host_ops
     from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import (
         RankLockstep,
@@ -276,6 +326,10 @@ def prefill_extension(
         DecodeRegistry,
     )
     from sglang_tpu.disaggregation.l2_extension.hooks import PrefillL2Extension
+    from sglang_tpu.disaggregation.l2_extension.host_tier import (
+        NativeHostTier,
+        host_tier_of,
+    )
     from sglang_tpu.disaggregation.l2_extension.remote_index import RemoteIndex
     from sglang_tpu.disaggregation.l2_extension.spill_policy import (
         SpillFilter,
@@ -292,8 +346,14 @@ def prefill_extension(
     channel.bind_host_pools(host, swa)
     lockstep = RankLockstep()
     window_pages = radix_host_ops.window_tokens(cache, page_size) // page_size
+    tier = (
+        NativeHostTier(PythonCoreAsNative(cache.tree_core))
+        if native_tier
+        else host_tier_of(cache.tree_core)
+    )
     ctx = PrefillL2Context(
         cache=cache,
+        tier=tier,
         host_pool=host,
         page_size=page_size,
         channel=channel,
@@ -307,7 +367,7 @@ def prefill_extension(
         ),
         index=RemoteIndex(window_pages=window_pages),
         policy=SpillFilter(policy=SpillPolicy(policy), page_size=page_size),
-        hashes=NodeHashes(cache=cache, page_size=page_size),
+        hashes=NodeHashes(tier=tier, page_size=page_size),
         clock=AgreedClock(),
         prefill_epoch=epoch,
         swa_host_pool=swa,
@@ -324,22 +384,22 @@ def host_only_path(cache: Any, tokens: List[int], *, window_pages: int = 0):
 
     from sglang.srt.mem_cache.radix_cache import RadixKey
     from sglang_tpu.disaggregation.decode_dram_offload import radix_host_ops
+    from sglang_tpu.disaggregation.l2_extension.host_tier import insert_host_path
 
     page = cache.page_size
     host = radix_host_ops.anchor_host_pool(cache)
     swa = radix_host_ops.swa_host_pool(cache)
-    node_id, _ = radix_host_ops.insert_host_prefix(
+    return insert_host_path(
         cache,
         RadixKey(array("q", tokens)),
         host.alloc(len(tokens)),
         page,
         swa_indices=swa.alloc(window_pages * page) if window_pages else None,
     )
-    return node_id
 
 
 @contextmanager
-def eviction_hook(cache: Any, extension: Any):
+def eviction_hook():
     """The host-leaf eviction hook of l2_extension/hooks.py, installed for
     the duration of the block only."""
     import functools
@@ -348,7 +408,6 @@ def eviction_hook(cache: Any, extension: Any):
     from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
     from sglang_tpu.disaggregation.l2_extension import hooks
 
-    hooks._by_core[cache.tree_core] = extension
     upstream = UnifiedTreeCore._evict_host_leaf
 
     @functools.wraps(upstream)

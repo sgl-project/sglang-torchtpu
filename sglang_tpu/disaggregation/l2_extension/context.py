@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import logging
 import time
-import weakref
 from typing import Any, Dict, List, Optional, Tuple
 
 import msgspec
 
+from sglang_tpu.disaggregation.l2_extension.host_tier import HostNode, HostTier
 from sglang_tpu.disaggregation.l2_extension.remote_index import (
     RemoteIndex,
     chain_hashes,
@@ -19,55 +19,73 @@ logger = logging.getLogger(__name__)
 
 # Arbitrary: often enough to follow a run, rare enough to stay quiet.
 LOG_INTERVAL_S = 30.0
+# Arbitrary: about 64 MiB of memoized hashes at 16 pages a node.
+_MAX_MEMO_NODES = 1 << 18
 
 
 class NodeHashes:
-    """Page hashes of radix nodes, memoized per node. A node's pages and end
-    never change: a split only moves the node's start, so a memo whose end
-    matches still holds, for the node's tail pages."""
+    """Page hashes of radix nodes, memoized by node id. A node's pages and end
+    never change: a split only moves the node's start, so a memo holds for the
+    node's tail pages for as long as the node lives."""
 
-    def __init__(self, *, cache: Any, page_size: int) -> None:
-        self._cache = cache
+    def __init__(self, *, tier: HostTier, page_size: int) -> None:
+        self._tier = tier
         self._page_size = page_size
-        # Node -> (its end in path pages, the hashes of its pages).
-        self._memo: weakref.WeakKeyDictionary[Any, Tuple[int, List[int]]] = (
-            weakref.WeakKeyDictionary()
-        )
+        # Node id -> (its end in path pages, the hashes of its pages).
+        self._memo: Dict[int, Tuple[int, List[int]]] = {}
 
-    def of(self, node: Any) -> Optional[Tuple[int, List[int]]]:
+    def of(self, node: HostNode) -> Optional[Tuple[int, List[int]]]:
         """(path page index of the node's first page, its page hashes); None
-        for a node that does not hold whole pages."""
-        root = self._cache.tree_core.root_node
-        path = []
-        cur = node
-        while cur is not root:
-            path.append(cur)
-            cur = cur.parent
-        path.reverse()
+        for a node on a path that does not hold whole pages."""
         page = self._page_size
-        if any(len(n.key.token_ids) % page for n in path):
+        if node.num_tokens % page:
             return None
-        h = chain_root(node.key.extra_key, node.key.cache_salt)
+        pages = node.num_tokens // page
+        memo = self._memo.get(node.node_id)
+        if memo is not None and len(memo[1]) >= pages:
+            return memo[0] - pages, memo[1][len(memo[1]) - pages :]
+        return self._walk(self._tier.path(node.node_id))
+
+    def memo_of(self, node_id: int, num_tokens: int) -> Optional[Tuple[int, List[int]]]:
+        """``of`` from the memo alone, for a node that may have left the tree."""
+        memo = self._memo.get(node_id)
+        pages = num_tokens // self._page_size
+        if memo is None or num_tokens % self._page_size or len(memo[1]) < pages:
+            return None
+        return memo[0] - pages, memo[1][len(memo[1]) - pages :]
+
+    def _walk(self, path: List[HostNode]) -> Optional[Tuple[int, List[int]]]:
+        page = self._page_size
+        if not path or any(n.num_tokens % page for n in path):
+            return None
+        h = None
         end = 0
         result = None
         for n in path:
-            pages = len(n.key.token_ids) // page
+            pages = n.num_tokens // page
             end += pages
-            memo = self._memo.get(n)
+            memo = self._memo.get(n.node_id)
             if memo is not None and memo[0] == end and len(memo[1]) >= pages:
                 hashes = memo[1][len(memo[1]) - pages :]
             else:
-                hashes, _ = chain_hashes(n.key.token_ids, page_size=page, start=h)
-                self._memo[n] = (end, hashes)
-            if hashes:
-                h = hashes[-1]
+                key = self._tier.key(n.node_id)
+                if h is None:
+                    h = chain_root(key.extra_key, key.cache_salt)
+                hashes, _ = chain_hashes(key.token_ids, page_size=page, start=h)
+                self._remember(n.node_id, end, hashes)
+            h = hashes[-1]
             result = (end - pages, hashes)
         return result
 
-    def end_hash(self, node: Any) -> Optional[int]:
-        """The hash of the node's last page; None as for ``of``."""
-        hashes = self.of(node)
-        return hashes[1][-1] if hashes is not None and hashes[1] else None
+    def _remember(self, node_id: int, end: int, hashes: List[int]) -> None:
+        self._memo[node_id] = (end, hashes)
+        # Nodes deleted without a host eviction are never forgotten: drop the
+        # oldest memo past the cap.
+        if len(self._memo) > _MAX_MEMO_NODES:
+            del self._memo[next(iter(self._memo))]
+
+    def forget(self, node_id: int) -> None:
+        self._memo.pop(node_id, None)
 
     def clear(self) -> None:
         self._memo.clear()
@@ -86,6 +104,7 @@ class PrefillL2Context(msgspec.Struct, frozen=True):
     and rank agreement, and the replicated state spill and fill share."""
 
     cache: Any
+    tier: HostTier
     host_pool: Any
     page_size: int
     channel: Any

@@ -23,8 +23,7 @@ from __future__ import annotations
 
 import collections
 import enum
-import weakref
-from typing import Any, Optional, Sequence, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 import msgspec
 
@@ -33,6 +32,7 @@ GHOST_TTL_S = 3600
 # Arbitrary bounds on the replicated tables.
 _MAX_CONVERSATIONS = 1 << 18
 _MAX_GHOSTS = 1 << 18
+_MAX_TAGS = 1 << 18
 
 
 class SpillPolicy(str, enum.Enum):
@@ -63,9 +63,8 @@ class SpillFilter:
         self._conversations: collections.OrderedDict[str, int] = (
             collections.OrderedDict()
         )
-        self._tags: weakref.WeakKeyDictionary[Any, SessionTag] = (
-            weakref.WeakKeyDictionary()
-        )
+        # Node id -> its tag, dropped as the node is evicted.
+        self._tags: Dict[int, SessionTag] = {}
         # End hash of an evicted unspilled run -> (its class, when evicted).
         self._ghosts: collections.OrderedDict[int, Tuple[tuple, int]] = (
             collections.OrderedDict()
@@ -85,28 +84,32 @@ class SpillFilter:
             self._conversations.popitem(last=False)
         return SessionTag(has_conversation=True, returns=returns)
 
-    def tag(self, node: Any, tag: SessionTag) -> None:
-        self._tags[node] = tag
+    def tag(self, node_id: int, tag: SessionTag) -> None:
+        self._tags.pop(node_id, None)
+        self._tags[node_id] = tag
+        # Nodes deleted without a host eviction keep their tag: drop the
+        # oldest past the cap.
+        if len(self._tags) > _MAX_TAGS:
+            del self._tags[next(iter(self._tags))]
 
-    def tag_of(self, node: Any) -> SessionTag:
-        return self._tags.get(node, _UNTAGGED)
+    def tag_of(self, node_id: int) -> SessionTag:
+        return self._tags.get(node_id, _UNTAGGED)
 
-    def inherit(self, node: Any) -> None:
+    def inherit(self, node_id: int, parent_id: int) -> None:
         """An evicted leaf hands its tag to its parent, the next leaf of the
         same run."""
-        tag = self._tags.get(node)
-        parent = node.parent
-        if tag is not None and parent is not None and parent not in self._tags:
-            self._tags[parent] = tag
+        tag = self._tags.pop(node_id, None)
+        if tag is not None and parent_id not in self._tags:
+            self.tag(parent_id, tag)
 
     def _class(self, tag: SessionTag, path_tokens: int) -> tuple:
         pages = max(1, path_tokens // self._page_size)
         return (tag.has_conversation, min(tag.returns, 2), pages.bit_length() // 2)
 
-    def eligible(self, node: Any, *, path_tokens: int, now: int) -> bool:
+    def eligible(self, node_id: int, *, path_tokens: int, now: int) -> bool:
         if self.policy is SpillPolicy.ALL:
             return True
-        tag = self.tag_of(node)
+        tag = self.tag_of(node_id)
         if tag.has_conversation and tag.returns >= 1:
             return True
         if self.policy is SpillPolicy.STATIC:
@@ -115,9 +118,9 @@ class SpillFilter:
         return seen is not None and now - seen <= GHOST_TTL_S
 
     def on_evicted_unspilled(
-        self, node: Any, *, end_hash: int, path_tokens: int, now: int
+        self, node_id: int, *, end_hash: int, path_tokens: int, now: int
     ) -> None:
-        self._ghosts[end_hash] = (self._class(self.tag_of(node), path_tokens), now)
+        self._ghosts[end_hash] = (self._class(self.tag_of(node_id), path_tokens), now)
         self._ghosts.move_to_end(end_hash)
         if len(self._ghosts) > _MAX_GHOSTS:
             self._ghosts.popitem(last=False)

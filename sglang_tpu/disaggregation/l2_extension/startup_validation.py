@@ -111,16 +111,15 @@ def _draft_shares_target_kv(scheduler: Any) -> bool:
 
 
 def _prefill_requirements(*, scheduler: Any) -> list:
-    from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
     from sglang.srt.runtime_context import get_device, get_disagg, get_memory
+    from sglang_tpu.disaggregation.l2_extension.host_tier import supports_host_tier
 
     memory = get_memory()
     server_args = scheduler.server_args
     tree_cache = scheduler.tree_cache
-    # The eviction hook wraps the Python tree core's host-leaf eviction.
-    python_tree = isinstance(tree_cache, UnifiedRadixCache) and isinstance(
-        tree_cache.tree_core, UnifiedTreeCore
+    readable_tree = isinstance(tree_cache, UnifiedRadixCache) and supports_host_tier(
+        tree_cache.tree_core
     )
     hybrid_swa = scheduler.model_config.is_hybrid_swa
     return [
@@ -141,9 +140,15 @@ def _prefill_requirements(*, scheduler: Any) -> list:
             "--hicache-storage-backend (an L3 tier) is not supported",
         ),
         (
-            python_tree,
-            "the Python unified radix tree is required (the Rust tree core is "
-            "not supported)",
+            readable_tree,
+            "the unified radix tree's core must expose its host tier (the "
+            "Python core does; a native core implements NativeHostTierCore)",
+        ),
+        (
+            # A fill joins host-only pages below nodes write-back may hold on
+            # the device alone.
+            memory.hicache_write_policy != "write_back",
+            "--hicache-write-policy write_back is not supported",
         ),
         (
             # It lets a request leave bootstrap before its fill is settled.
@@ -168,7 +173,9 @@ def _prefill_requirements(*, scheduler: Any) -> list:
             "a hybrid sliding-window model needs --page-size > 1",
         ),
         (
-            not hybrid_swa or not python_tree or tree_cache.tree_core.has_swa_host_pool,
+            not hybrid_swa
+            or not readable_tree
+            or tree_cache.tree_core.has_swa_host_pool,
             "a hybrid sliding-window model needs a host tier of SWA windows, "
             "which this cache was built without",
         ),
