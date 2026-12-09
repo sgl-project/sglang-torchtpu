@@ -1114,3 +1114,148 @@ def test_dec_edge_w27_unified_fused_ksum_parity_and_aot():
             torch.zeros((64, 1, 4, 128), dtype=torch.float8_e4m3fn),
         )
     assert len(seen_ks_uni) == 1 and seen_ks_uni[0][5] is k_root
+
+
+def test_w103_unified_6d_stack_pw3_b384_and_pw5_lc_parity_and_aot():
+    """Verify w103 eff_pw=3 (B>=384) and eff_pw=5 (pg_pre_gathered LC B<=128) parity + AOT."""
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    import ml_dtypes
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, PartitionSpec as P
+
+    from sglang_tpu.muse_megakernel.decode.b1_moe_b2_kernel import (
+        write_decode_kv_multi_layer_jax,
+    )
+    from sglang_tpu.muse_megakernel.decode.b1_moe_kernel import (
+        write_decode_kv_unified_6d_stack_jax,
+    )
+
+    ip_on_wait = pltpu.InterpretParams(
+        dma_execution_mode="on_wait", detect_races=True, uninitialized_memory="nan"
+    )
+    f8 = ml_dtypes.float8_e4m3fn
+
+    # 1. Interpret bit-exact parity for eff_pw=3 (B=384) and eff_pw=5 (pg_pre_gathered LC B=64).
+    for B_c, pps_c, bd4_c in ((384, 1, True), (64, 2000, False)):
+        rng = np.random.default_rng(10300 + B_c)
+        phys_c = 128 if bd4_c else 256
+        nb_c = 32
+        n_live = B_c - 7
+        kvl_np = np.zeros((B_c,), dtype=np.int32)
+        kvl_np[:n_live] = np.array([10, 513, 1026, 257, 300, 515], dtype=np.int32)[
+            np.arange(n_live) % 6
+        ]
+        pg_s = rng.integers(0, nb_c, size=(B_c * pps_c,), dtype=np.int32)
+        pg_f = rng.integers(0, nb_c, size=(B_c * pps_c,), dtype=np.int32)
+        ks_j = jax.lax.bitcast_convert_type(
+            jnp.asarray(rng.integers(0x20, 0x4E, size=(4, B_c, 1, 4, 128), dtype=np.uint8)), f8
+        )
+        e0_j = jax.lax.bitcast_convert_type(
+            jnp.asarray(rng.integers(0x20, 0x4E, size=(B_c, 1, 4, 128), dtype=np.uint8)), f8
+        )
+        e1_j = jax.lax.bitcast_convert_type(
+            jnp.asarray(rng.integers(0x20, 0x4E, size=(B_c, 1, 4, 128), dtype=np.uint8)), f8
+        )
+        cs_j = jax.lax.bitcast_convert_type(jnp.full((nb_c, 4, phys_c, 1, 4, 128), 0x38, dtype=np.uint8), f8)
+        cf_j = jax.lax.bitcast_convert_type(jnp.full((nb_c, 2, phys_c, 1, 4, 128), 0x38, dtype=np.uint8), f8)
+        cq_j = jnp.asarray(np.concatenate([np.arange(n_live + 1), np.full((B_c - n_live,), n_live)], dtype=np.int32))
+        ckv_j = jnp.arange(B_c + 1, dtype=np.int32) * (pps_c * 512)
+        dist_j = jnp.asarray([n_live, n_live, n_live], dtype=np.int32)
+        all_kv = tuple(ks_j[i] for i in range(4)) + (e0_j, e1_j)
+        src_l = [4, 0, 1, 2, 3, 5]
+        ref_s = write_decode_kv_multi_layer_jax(
+            tuple(all_kv[i] for i in src_l[:4]), cs_j, jnp.asarray(kvl_np), jnp.asarray(pg_s),
+            cq_j, ckv_j, dist_j, layer_ids=jnp.arange(4, dtype=np.int32),
+            kv_pack_dense2=(not bd4_c), kv_pack_bd4=bd4_c, assume_decode_q1=True, interpret=ip_on_wait,
+        )
+        ref_f = write_decode_kv_multi_layer_jax(
+            tuple(all_kv[i] for i in src_l[4:]), cf_j, jnp.asarray(kvl_np), jnp.asarray(pg_f),
+            cq_j, ckv_j, dist_j, layer_ids=jnp.arange(2, dtype=np.int32),
+            kv_pack_dense2=(not bd4_c), kv_pack_bd4=bd4_c, assume_decode_q1=True, interpret=ip_on_wait,
+        )
+        got_s, got_f = write_decode_kv_unified_6d_stack_jax(
+            ks_j, (e0_j, e1_j), cs_j, cf_j, jnp.asarray(kvl_np), jnp.asarray(pg_s),
+            jnp.asarray(pg_f), cq_j, ckv_j, dist_j, jnp.asarray(src_l, dtype=np.int32),
+            jnp.asarray(list(range(4)) + list(range(2)), dtype=np.int32),
+            n_swa=4, n_ful=2, kv_pack_dense2=(not bd4_c), kv_pack_bd4=bd4_c,
+            assume_decode_q1=True, interpret=ip_on_wait,
+        )
+        assert np.array_equal(np.asarray(ref_s).view(np.uint8), np.asarray(got_s).view(np.uint8))
+        assert np.array_equal(np.asarray(ref_f).view(np.uint8), np.asarray(got_f).view(np.uint8))
+
+    # 2. TPU7x AOT + eff_pw scratch shape spy across B=64/128/256/384, 1K/256K, BD4/D2, and has_ksum guard.
+    tpu_devs = topologies.get_topology_desc("tpu7x:2x2x2", platform="tpu").devices
+    mesh = Mesh(np.array(tpu_devs[:1]), ("x",))
+    orig_pc = pl.pallas_call
+    for B_a, pps_a, bd4_a, has_ks, want_pw in (
+        (384, 1, True, False, 3),
+        (384, 544, False, False, 3),
+        (64, 544, True, False, 5),
+        (128, 544, False, False, 5),
+        (64, 5, True, False, 4),
+        (128, 5, False, False, 4),
+        (256, 544, True, False, 4),
+        (384, 544, True, True, 4),
+    ):
+        phys_a = 128 if bd4_a else 256
+        ks_s = jax.ShapeDtypeStruct((60, B_a, 1, 4, 128), f8)
+        e0_s = jax.ShapeDtypeStruct((B_a, 1, 4, 128), f8)
+        e1_s = jax.ShapeDtypeStruct((B_a, 1, 4, 128), f8)
+        cs_s = jax.ShapeDtypeStruct((64, 46, phys_a, 1, 4, 128), f8)
+        cf_s = jax.ShapeDtypeStruct((64, 16, phys_a, 1, 4, 128), f8)
+        kvl_s = jax.ShapeDtypeStruct((B_a,), jnp.int32)
+        pg_s = jax.ShapeDtypeStruct((B_a * pps_a,), jnp.int32)
+        cq_s = jax.ShapeDtypeStruct((B_a + 1,), jnp.int32)
+        dist_s = jax.ShapeDtypeStruct((3,), jnp.int32)
+        srows_s = jax.ShapeDtypeStruct((62,), jnp.int32)
+        lids_s = jax.ShapeDtypeStruct((62,), jnp.int32)
+        kr_s = jax.ShapeDtypeStruct((64 * 16, 4, 256), f8) if has_ks else None
+        seen_rmw_rows: list[int] = []
+
+        def _spy_pc(fn, *args, **kwargs):
+            nm = str(kwargs.get("name", ""))
+            if "StepC_write_kv_unified_6d_stack_" in nm:
+                seen_rmw_rows.append(int(kwargs["grid_spec"].scratch_shapes[1].shape[0]))
+            return orig_pc(fn, *args, **kwargs)
+
+        in_s = (
+            (ks_s, e0_s, e1_s, cs_s, cf_s, kr_s, kvl_s, pg_s, pg_s, cq_s, cq_s, dist_s, srows_s, lids_s)
+            if has_ks
+            else (ks_s, e0_s, e1_s, cs_s, cf_s, kvl_s, pg_s, pg_s, cq_s, cq_s, dist_s, srows_s, lids_s)
+        )
+        in_sp = (P(),) * len(in_s)
+        with (
+            mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
+            mock.patch.object(pl, "pallas_call", side_effect=_spy_pc),
+        ):
+            if has_ks:
+                hlo = jax.jit(
+                    jax.shard_map(
+                        lambda ks, e0, e1, cs, cf, kr, kl, ps, pf, cq, ck, dt, sr, li: write_decode_kv_unified_6d_stack_jax(
+                            ks, (e0, e1), cs, cf, kl, ps, pf, cq, ck, dt, sr, li,
+                            n_swa=46, n_ful=16, kv_pack_dense2=(not bd4_a), kv_pack_bd4=bd4_a,
+                            assume_decode_q1=False, k_summary_root=kr,
+                        ),
+                        mesh=mesh, in_specs=in_sp, out_specs=(P(), P(), P()), check_vma=False,
+                    ),
+                    donate_argnums=(3, 4, 5),
+                ).lower(*in_s).compile().as_text()
+            else:
+                hlo = jax.jit(
+                    jax.shard_map(
+                        lambda ks, e0, e1, cs, cf, kl, ps, pf, cq, ck, dt, sr, li: write_decode_kv_unified_6d_stack_jax(
+                            ks, (e0, e1), cs, cf, kl, ps, pf, cq, ck, dt, sr, li,
+                            n_swa=46, n_ful=16, kv_pack_dense2=(not bd4_a), kv_pack_bd4=bd4_a,
+                            assume_decode_q1=False,
+                        ),
+                        mesh=mesh, in_specs=in_sp, out_specs=(P(), P()), check_vma=False,
+                    ),
+                    donate_argnums=(3, 4),
+                ).lower(*in_s).compile().as_text()
+        assert "StepC_write_kv_unified_6d_stack_" in hlo
+        assert seen_rmw_rows == [2 * want_pw * B_a], (B_a, pps_a, bd4_a, has_ks, seen_rmw_rows, want_pw)
