@@ -59,7 +59,6 @@ from sglang_tpu.attention.pallas.dsa_index_topk_dcp import (
     kpool_slice_cuts,
     merge_dcp_topk,
     merge_dcp_topk_threshold,
-    store_index_keys_dcp_and_gather,
 )
 from sglang_tpu.attention.pallas.dsa_kpool_topk import (
     kpool_expand_rows,
@@ -186,20 +185,6 @@ def _token_rows(cache) -> np.ndarray:
     return cache.reshape(cache.shape[0], _PAGE, -1)
 
 
-def _dense_index_cache(rank_pages) -> jax.Array:
-    """``assemble_dense_index_cache`` for simulated ranks: page-major, dense
-    page ``g * dcp + r`` is rank r's ``rank_pages[r][g]`` (the group's
-    zero-padded all-reduce gives every rank this; test_sparse_mla_dcp.py
-    runs the real one on CPU)."""
-    stacked = np.stack([np.asarray(p) for p in rank_pages], axis=1)
-    return jnp.asarray(stacked.reshape(-1, *stacked.shape[2:]))
-
-
-def _dense_pages(num_seqs: int) -> jax.Array:
-    """``dense_index_page_indices``: the identity over the gathered pages."""
-    return jnp.arange(num_seqs * _PAGES_PER_SEQ * _DCP, dtype=jnp.int32)
-
-
 def _row_sets(rows, tokens) -> list[set]:
     rows = np.asarray(rows)
     return [set(rows[t][rows[t] >= 0].tolist()) for t in tokens]
@@ -254,29 +239,31 @@ class TestDsaDcpShardedIndex(CustomTestCase):
 
     @classmethod
     def _run_dcp(cls):
-        """_index_topk_dcp_gathered, then _forward_mla_dcp, per rank."""
+        """Prefill via shard scoring + row-slice score-cut, then _forward_mla_dcp."""
         x, (seq_lens, cu, dist) = cls.inputs, cls.meta
         stripe = jnp.asarray(cls.layout.dcp_pages)
-        cls.shards, rank_pages = [], []
+        cls.shards, rank_idx, rank_scores = [], [], []
         for r in range(_DCP):
-            pages, shard = store_index_keys_dcp_and_gather(
-                x["key"], _index_cache(_SHARD_PAGES), seq_lens, stripe, cu, dist,
-                _rank(r), stripe, dcp_size=_DCP, interleave_size=_PAGE,
+            idx, sc, shard = dsa_indexer_step_dcp(
+                x["query"], x["key"], x["head_weights"], _index_cache(_SHARD_PAGES),
+                seq_lens, stripe, cu, dist, _rank(r),
+                weight_scale=_WEIGHT_SCALE, topk=_TOPK,
+                dcp_size=_DCP, interleave_size=_PAGE, segments="mixed",
             )  # fmt: skip
             cls.shards.append(shard)
-            rank_pages.append(pages)
-        dense = _dense_index_cache(rank_pages)
-        cls.dcp_topk, _ = dsa_indexer_step(
-            x["query"], x["key"], x["head_weights"], dense,
-            seq_lens, _dense_pages(len(_SEQ_LENS)), cu, dist,
-            weight_scale=_WEIGHT_SCALE, topk=_TOPK, segments="mixed",
-        )  # fmt: skip
+            rank_idx.append(idx)
+            rank_scores.append(jnp.where(idx >= 0, sc, jnp.int32(BITS_NEG_INF)))
+        cuts = kpool_slice_cuts(jnp.stack(rank_scores, axis=0))
+        rank_rows = [
+            kpool_cut_pools(rank_idx[r], rank_scores[r], cuts[r]) for r in range(_DCP)
+        ]
+        cls.dcp_topk = np.concatenate([np.asarray(rr) for rr in rank_rows], axis=1)
         cls.nope_stripes, outs, lses = [], [], []
         for r in range(_DCP):
             out, lse, nope, _ = sparse_mla_attention_dcp(
                 x["ql_nope"], x["q_pe"], x["new_kv_c"], x["new_k_pe"],
                 _nope_cache(_SHARD_PAGES), _placeholder_rope(), seq_lens, stripe,
-                cu, dist, cls.dcp_topk, _rank(r),
+                cu, dist, rank_rows[r], _rank(r),
                 sm_scale=_SM_SCALE, k_scale=1.0, dcp_size=_DCP, zero_rope=True,
             )  # fmt: skip
             cls.nope_stripes.append(nope)
@@ -338,9 +325,7 @@ class TestDsaDcpShardedIndex(CustomTestCase):
 
     def test_second_chunk_over_the_gathered_prefix(self):
         """A second chunk per sequence over the cached prefix, as a chunked
-        prefill or a prefix-cache hit runs: the gathered history includes the
-        first chunk's keys of every rank; also under the indexer token split
-        (on at attention TP > 1), each slice scoring the same dense cache."""
+        prefill or a prefix-cache hit runs via shard scoring + row-slice cuts."""
         rng = np.random.default_rng(2)
         num_seqs = len(_SEQ_LENS)
         x = _random_inputs(rng, _CHUNK * num_seqs)
@@ -353,48 +338,27 @@ class TestDsaDcpShardedIndex(CustomTestCase):
             weight_scale=_WEIGHT_SCALE, topk=_TOPK, segments="mixed",
         )  # fmt: skip
         stripe = jnp.asarray(self.layout.dcp_pages)
-        shards, rank_pages = [], []
+        shards, rank_idx, rank_scores = [], [], []
         for r in range(_DCP):
-            pages, shard = store_index_keys_dcp_and_gather(
-                x["key"], self.shards[r], seq_lens, stripe, cu, dist, _rank(r),
-                stripe, dcp_size=_DCP, interleave_size=_PAGE,
+            idx, sc, shard = dsa_indexer_step_dcp(
+                x["query"], x["key"], x["head_weights"], self.shards[r],
+                seq_lens, stripe, cu, dist, _rank(r),
+                weight_scale=_WEIGHT_SCALE, topk=_TOPK,
+                dcp_size=_DCP, interleave_size=_PAGE, segments="mixed",
             )  # fmt: skip
             shards.append(shard)
-            rank_pages.append(pages)
-        dense = _dense_index_cache(rank_pages)
-        dense_pages = _dense_pages(num_seqs)
-        rows, _ = dsa_indexer_step(
-            x["query"], x["key"], x["head_weights"], dense,
-            seq_lens, dense_pages, cu, dist,
-            weight_scale=_WEIGHT_SCALE, topk=_TOPK, segments="mixed",
-        )  # fmt: skip
-        slices = 4
-        split = _CHUNK * num_seqs // slices
-        split_rows = np.concatenate(
+            rank_idx.append(idx)
+            rank_scores.append(jnp.where(idx >= 0, sc, jnp.int32(BITS_NEG_INF)))
+        cuts = kpool_slice_cuts(jnp.stack(rank_scores, axis=0))
+        rows = np.concatenate(
             [
-                np.asarray(
-                    dsa_indexer_step(
-                        x["query"],
-                        x["key"],
-                        x["head_weights"],
-                        dense,
-                        seq_lens,
-                        dense_pages,
-                        cu,
-                        dist,
-                        jnp.asarray([k * split], jnp.int32),
-                        weight_scale=_WEIGHT_SCALE,
-                        topk=_TOPK,
-                        segments="mixed",
-                        row_count=split,
-                    )[0]
-                )  # fmt: skip
-                for k in range(slices)
-            ]
+                np.asarray(kpool_cut_pools(rank_idx[r], rank_scores[r], cuts[r]))
+                for r in range(_DCP)
+            ],
+            axis=1,
         )
         tokens = list(range(_CHUNK * num_seqs))
         self._assert_rows_equal(rows, ref_rows, tokens, "second chunk")
-        self._assert_rows_equal(split_rows, ref_rows, tokens, "token split")
         positions = [
             (s, p) for s, n in enumerate(_SEQ_LENS) for p in range(n, n + _CHUNK)
         ]
@@ -634,22 +598,6 @@ class TestThresholdMergeTies(CustomTestCase):
         scores = -np.abs(rng.standard_normal((_DCP, self._ROWS, self._K)))
         valid = rng.random(scores.shape) > 0.9
         self._check(scores.astype(np.float32), valid)
-
-
-class TestGatherPages(CustomTestCase):
-    """The prefill reads its stripe pages with a DMA kernel instead of an XLA
-    gather (which laid out the whole cache again); it must return cache[ids]."""
-
-    def test_gather_pages_equals_take(self):
-        from sglang_tpu.attention.pallas.page_gather import gather_pages
-
-        rng = np.random.default_rng(3)
-        ids = rng.integers(0, 48, size=37).astype(np.int32)
-        ids[5] = ids[6]  # repeated pages
-        for shape in ((48, _PAGE, 4, 128), (48, _PAGE // 4, 4, 256)):
-            cache = rng.integers(0, 256, size=shape, dtype=np.uint8)
-            got = np.asarray(gather_pages(jnp.asarray(cache), jnp.asarray(ids)))
-            np.testing.assert_array_equal(got, cache[ids])
 
 
 class TestKpoolShardedIndex(CustomTestCase):

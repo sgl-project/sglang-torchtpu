@@ -46,8 +46,7 @@ from sglang_tpu.attention_pallas_rpa_dcp import (
 )
 from sglang_tpu.dsa_index_dcp import (
     DcpIndexRows,
-    assemble_dense_index_cache,
-    build_dsa_index_key_store_gather_dcp_op,
+    build_dsa_cut_indices_dcp_op,
     build_dsa_index_topk_dcp_op,
     build_dsa_kpool_cut_rows_dcp_op,
     build_dsa_kpool_slice_cuts_dcp_op,
@@ -55,7 +54,6 @@ from sglang_tpu.dsa_index_dcp import (
     build_dsa_topk_merge_dcp_op,
     build_dsa_topk_threshold_merge_dcp_op,
     dcp_verify_rows,
-    dense_index_page_indices,
 )
 from sglang_tpu.dsa_indexer_tpu import (
     build_dsa_index_topk_op,
@@ -478,27 +476,24 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             self._kpool_topk_dcp_op = build_dsa_kpool_topk_dcp_op(self._dcp, interleave)
             if getattr(self, "_kpool_expand_op", None) is None:
                 self._kpool_expand_op = build_dsa_kpool_expand_op()
-            self._dcp_kpool_row_split = self._init_dcp_kpool_row_split()
-            logger.info(
-                "Pooled DSA indexer under DCP sharded index: dcp=%d, kpool=%d, "
-                "prefill row-slice exchange %s.",
-                self._dcp,
-                self._kpool,
-                self._dcp_kpool_row_split,
-            )
         else:
             self._index_topk_dcp_op = build_dsa_index_topk_dcp_op(self._dcp, interleave)
-            self._index_key_store_gather_op = build_dsa_index_key_store_gather_dcp_op(
-                self._dcp, interleave
-            )
+        self._dcp_kpool_row_split = self._init_dcp_kpool_row_split()
+        logger.info(
+            "DSA indexer under DCP sharded index: dcp=%d, kpool=%d, "
+            "prefill row-slice exchange %s.",
+            self._dcp,
+            self._kpool,
+            self._dcp_kpool_row_split,
+        )
         self._topk_merge_dcp_op = build_dsa_topk_merge_dcp_op()
         self._topk_threshold_merge_dcp_op = build_dsa_topk_threshold_merge_dcp_op()
 
     def _init_dcp_kpool_row_split(self) -> bool:
-        """Whether pooled-indexer prefill exchanges row slices via one-shot
-        all-to-all (_index_topk_kpool_dcp_row_slice): the one-shot all-to-all
-        addresses peers by mesh position, so the DCP group must be the whole
-        world in rank order. Otherwise prefill uses the all-gather merge."""
+        """Whether prefill exchanges row slices via one-shot all-to-all:
+        the one-shot all-to-all addresses peers by mesh position, so the DCP
+        group must be the whole world in rank order. Otherwise prefill uses
+        the all-gather merge."""
         import torch.distributed as dist
 
         if (
@@ -511,7 +506,10 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
 
         get_oneshot_all_to_all_op(self._dcp)  # build before torch.compile traces
         self._kpool_cuts_op = build_dsa_kpool_slice_cuts_dcp_op(self._dcp)
-        self._kpool_cut_rows_op = build_dsa_kpool_cut_rows_dcp_op()
+        if self._kpool > 1:
+            self._kpool_cut_rows_op = build_dsa_kpool_cut_rows_dcp_op()
+        else:
+            self._dcp_cut_indices_op = build_dsa_cut_indices_dcp_op()
         return True
 
     def _init_attention_token_split(self) -> None:
@@ -899,24 +897,12 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
     ) -> torch.Tensor:
         """index_topk under DCP with sharded index keys (dsa_index_dcp).
 
-        Returns global positions, as the replicated indexer does, for
-        _forward_mla_dcp, which localizes them. Decode and target verify score
-        each rank's shard and merge the group's candidates; any other forward
-        (prefill) scores an unsharded copy of the batch's index keys. The
-        branch is a function of the forward mode alone, so every rank of the
-        group takes it and issues the same collectives.
+        Every rank stores its owned keys and scores its own shard directly.
+        Prefill batches with enough rows exchange local scores by row slice via
+        one-shot all-to-all; decode, verify, and fallback cases merge via
+        threshold or candidate all-gather.
         """
-        mode = forward_batch.forward_mode
-        if mode.is_decode() or mode.is_target_verify():
-            return self._index_topk_dcp_shards(
-                forward_batch=forward_batch,
-                layer_id=layer_id,
-                query=query,
-                key=key,
-                head_weights=head_weights,
-                weight_scale=weight_scale,
-            )
-        return self._index_topk_dcp_gathered(
+        return self._index_topk_dcp_shards(
             forward_batch=forward_batch,
             layer_id=layer_id,
             query=query,
@@ -993,6 +979,10 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         # A rank that owns no key of a row returns it all -1; its scores go to
         # -inf before they cross the group, so they never displace a winner.
         scores = torch.where(indices >= 0, scores, _BITS_NEG_INF)
+        split_rows = self._dcp_kpool_split_rows(forward_batch, query.shape[0])
+        if split_rows:
+            cuts = self._dcp_exchange_row_slice_cuts(scores, split_rows)
+            return self._dcp_cut_indices_op(indices, scores, cuts)
         if self._dcp_threshold_merge(forward_batch, query.shape[0]):
             # Only the scores cross the group; each rank keeps its own winners.
             all_scores = _dcp_all_gather(
@@ -1010,83 +1000,6 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         )  # i32[dcp, 2, num_tokens, topk]
         return self._topk_merge_dcp_op(
             candidates[:, 0].contiguous(), candidates[:, 1].contiguous(), self._topk
-        )
-
-    def _index_topk_dcp_gathered(
-        self,
-        *,
-        forward_batch: ForwardBatch,
-        layer_id: int,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        head_weights: torch.Tensor,
-        weight_scale: float,
-    ) -> torch.Tensor:
-        """Prefill: store the owned keys, gather the group's index pages of
-        every page-table slot of the batch into an unsharded cache, and run the
-        unsharded indexer on it (rows equal to an unsharded server's).
-
-        The gather reads the whole stripe page table, ``bs * pages_per_seq``
-        widened pages: one static shape per prefill graph (no gather buckets
-        to compile), and the extent a cap bucket would read anyway. Slots
-        past a row's length hold whatever page the table names there; the
-        indexer reads only up to each row's length.
-        """
-        md = self.forward_metadata
-        num_seqs = md.cu_q_lens.shape[0] - 1
-        stripe = md.page_indices
-        global_lens = md.dcp_kv_lens_global
-        cp_rank = self._dcp_rank_input()
-        pages = self._index_key_store_gather_op(
-            key.contiguous(),
-            self.token_to_kv_pool.get_index_key_cache(layer_id),
-            global_lens,
-            stripe,
-            md.cu_q_lens,
-            md.distribution,
-            cp_rank,
-            stripe,
-        )
-        dense = assemble_dense_index_cache(pages, self._dcp_group, self._dcp, cp_rank)
-        dense_pages = dense_index_page_indices(
-            num_seqs=num_seqs,
-            pages_per_seq=stripe.shape[0] // num_seqs,
-            dcp=self._dcp,
-            device=stripe.device,
-        )
-        # Every attention-TP rank now holds the unsharded index keys, as
-        # without DCP, so the token split applies unchanged. The dense copy is
-        # discarded after the layer: the indexer's store into it only repeats
-        # the keys the gather brought.
-        split_rows = self._indexer_split_rows(forward_batch, query.shape[0])
-        if split_rows:
-            return self._index_topk_token_split(
-                forward_batch=forward_batch,
-                layer_id=layer_id,
-                query=query,
-                key=key,
-                head_weights=head_weights,
-                weight_scale=weight_scale,
-                key_store="xla",
-                split_rows=split_rows,
-                index_key_cache=dense,
-                page_indices=dense_pages,
-                kv_lens=global_lens,
-            )
-        return self._index_topk_op(
-            query.contiguous(),
-            key.contiguous(),
-            head_weights.contiguous(),
-            dense,
-            global_lens,
-            dense_pages,
-            md.cu_q_lens,
-            md.distribution,
-            weight_scale,
-            self._topk,
-            md.decode_query_size,
-            md.segments,
-            "xla",
         )
 
     def index_topk_kpool(
@@ -1336,24 +1249,16 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             self._kpool_width,
         )
 
-    def _index_topk_kpool_dcp_row_slice(
-        self,
-        *,
-        pool_indices: torch.Tensor,
-        scores: torch.Tensor,
-        kpool: int,
-        split_rows: int,
+    def _dcp_exchange_row_slice_cuts(
+        self, scores: torch.Tensor, split_rows: int
     ) -> torch.Tensor:
         """Prefill row-slice exchange: rank r owns rows
         ``[r * split_rows, (r + 1) * split_rows)``. One all-to-all hands it
         every rank's local scores of those rows, it computes each rank's exact
-        top-k cut (``kpool_slice_cuts``; ties to lower rank then lower slot), a
-        second all-to-all returns each rank's cuts of every row, and each rank
-        keeps its own winning pools above the cuts (plus open-pool tail). No
-        pool IDs cross the network and no pooled pages are gathered."""
+        top-k cut (``kpool_slice_cuts``; ties to lower rank then lower slot),
+        and a second all-to-all returns each rank's cuts of every row."""
         from sglang_tpu.oneshot_collectives import oneshot_all_to_all
 
-        md = self.forward_metadata
         world = self._dcp
         num_tokens, n_pick = scores.shape
         slices = scores
@@ -1367,7 +1272,20 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             slices.reshape(world, split_rows * n_pick), world_size=world
         )
         cuts = self._kpool_cuts_op(slices, n_pick)
-        cuts = oneshot_all_to_all(cuts, world_size=world)
+        return oneshot_all_to_all(cuts, world_size=world)
+
+    def _index_topk_kpool_dcp_row_slice(
+        self,
+        *,
+        pool_indices: torch.Tensor,
+        scores: torch.Tensor,
+        kpool: int,
+        split_rows: int,
+    ) -> torch.Tensor:
+        """Prefill row-slice exchange for pooled (kpool>1) indexers: exchange
+        per-row cuts and expand each rank's winning pools + open-pool tail."""
+        md = self.forward_metadata
+        cuts = self._dcp_exchange_row_slice_cuts(scores, split_rows)
         return self._kpool_cut_rows_op(
             pool_indices,
             scores,

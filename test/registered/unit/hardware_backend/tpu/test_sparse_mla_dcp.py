@@ -29,11 +29,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.attention_pallas_mla_sparse import TpuPallasSparseMlaAttnBackend
 from sglang_tpu.attention_pallas_mla_sparse_dcp import index_page_indices
-from sglang_tpu.dsa_index_dcp import (
-    assemble_dense_index_cache,
-    dcp_verify_rows,
-    dense_index_page_indices,
-)
+from sglang_tpu.dsa_index_dcp import dcp_verify_rows
 from sglang_tpu.envs import envs as tpu_envs
 
 PAGE = 4  # tokens per page; the stripe unit
@@ -490,160 +486,6 @@ class TestShardedIndexVerifyRows(CustomTestCase):
                 self.assertEqual(rows.segments, "decode")
 
 
-_REC = 8  # bytes per index record in these tests (a multiple of 4)
-
-
-def _shard_records(shard: torch.Tensor) -> torch.Tensor:
-    """``[pages, PAGE // 4, 4, rec]`` -> ``[pages, PAGE, rec]``: one row per slot."""
-    return shard.reshape(shard.shape[0], PAGE, -1)
-
-
-class _ShardedIndexCase:
-    """Three rows over a cap-sized stripe table (more widened pages than any
-    row needs): a long row, one shorter than one widened page (ranks 1-3 own
-    none of it) and a padding row. Every rank's shard holds random records."""
-
-    world = 4
-    pages_per_seq = 4
-    shard_pages = 16
-
-    def __init__(self):
-        g = torch.Generator().manual_seed(0)
-        self.lens = [PAGE * self.world * 2 + 3, PAGE - 1, 0]
-        ids = torch.randperm(self.shard_pages - 1, generator=g)[:9] + 1
-        # Unused slots name page 0, as an unfilled req_to_token row does.
-        stripe = torch.zeros(len(self.lens), self.pages_per_seq, dtype=torch.int32)
-        stripe[0, :3] = ids[:3]
-        stripe[1, :1] = ids[3:4]
-        self.stripe = stripe
-        self.shards = [
-            torch.randint(
-                0,
-                256,
-                (self.shard_pages, PAGE // 4, 4, _REC),
-                dtype=torch.uint8,
-                generator=g,
-            )
-            for _ in range(self.world)
-        ]
-
-    def record(self, seq: int, pos: int) -> torch.Tensor:
-        """The record of position ``pos`` of row ``seq``, from its owner."""
-        widened, offset = divmod(pos, PAGE * self.world)
-        owner, slot = divmod(offset, PAGE)
-        page = int(self.stripe[seq, widened])
-        return _shard_records(self.shards[owner])[page, slot]
-
-
-class TestShardedIndexPrefillGather(CustomTestCase):
-    """The gathered DCP prefill (_index_topk_dcp_gathered): each rank reads its
-    shard's pages of the whole stripe table, the group's all-reduce puts them
-    together page-major, and the dense page table addresses every position's
-    record from its owner, on every rank."""
-
-    def test_backend_scores_an_unsharded_copy(self):
-        case = _ShardedIndexCase()
-        world = case.world
-        num_seqs = len(case.lens)
-        group = _SumGroup(world)
-        lens = torch.tensor(case.lens, dtype=torch.int32)
-        cu_q_lens = torch.tensor([0, 5, 6, 6], dtype=torch.int32)
-        num_tokens = 8
-
-        def rank_main(rank):
-            seen = {}
-            stripe = case.stripe.reshape(-1)
-
-            def store_gather(key, cache_k, seq_lens, pages, cu, dist, rank_t, ids):
-                # The store is the kernel's (test_dsa_dcp_sharded_index.py);
-                # the gather reads the listed pages back.
-                assert pages is stripe and ids is stripe
-                assert int(rank_t) == rank
-                return cache_k[ids.long()]
-
-            def index_topk(query, key, hw, cache, kv_lens, pages, *rest):
-                seen.update(cache=cache, kv_lens=kv_lens, pages=pages, rest=rest)
-                return torch.full((query.shape[0], 2), -1, dtype=torch.int32)
-
-            md = SimpleNamespace(
-                cu_q_lens=cu_q_lens,
-                page_indices=stripe,
-                dcp_kv_lens_global=lens,
-                distribution=torch.tensor([0, 0, 2], dtype=torch.int32),
-                decode_query_size=1,
-                segments="mixed",
-                dcp_rank=torch.tensor([rank], dtype=torch.int32),
-            )
-            backend = SimpleNamespace(
-                forward_metadata=md,
-                _dcp=world,
-                _dcp_group=group,
-                _topk=2,
-                token_to_kv_pool=SimpleNamespace(
-                    get_index_key_cache=lambda layer_id: case.shards[rank]
-                ),
-                _index_key_store_gather_op=store_gather,
-                _index_topk_op=index_topk,
-                _indexer_split_rows=lambda forward_batch, n: 0,
-            )
-            backend._dcp_rank_input = lambda: (
-                TpuPallasSparseMlaAttnBackend._dcp_rank_input(backend)
-            )
-            TpuPallasSparseMlaAttnBackend._index_topk_dcp_gathered(
-                backend,
-                forward_batch=SimpleNamespace(forward_mode=ForwardMode.EXTEND),
-                layer_id=0,
-                query=torch.zeros(num_tokens, 2, 4),
-                key=torch.zeros(num_tokens, 4),
-                head_weights=torch.zeros(num_tokens, 2),
-                weight_scale=1.0,
-            )
-            return seen
-
-        results = group.run(rank_main)
-        table = dense_index_page_indices(
-            num_seqs=num_seqs,
-            pages_per_seq=case.pages_per_seq,
-            dcp=world,
-            device="cpu",
-        ).view(num_seqs, -1)
-        for rank, seen in enumerate(results):
-            with self.subTest(rank=rank):
-                # The unsharded indexer reads global lengths over the dense table.
-                self.assertIs(seen["kv_lens"], lens)
-                torch.testing.assert_close(seen["pages"], table.reshape(-1))
-                dense = _shard_records(seen["cache"])
-                self.assertEqual(dense.shape[0], num_seqs * case.pages_per_seq * world)
-                for seq, n in enumerate(case.lens):
-                    for pos in range(n):
-                        got = dense[int(table[seq, pos // PAGE]), pos % PAGE]
-                        torch.testing.assert_close(got, case.record(seq, pos))
-
-    def test_dense_cache_is_page_major(self):
-        """assemble_dense_index_cache: dense page g * dcp + r is rank r's g-th page."""
-        world, num_pages = 4, 3
-        g = torch.Generator().manual_seed(1)
-        pages = [
-            torch.randint(
-                0, 256, (num_pages, PAGE // 4, 4, _REC), dtype=torch.uint8, generator=g
-            )
-            for _ in range(world)
-        ]
-        group = _SumGroup(world)
-        results = group.run(
-            lambda rank: assemble_dense_index_cache(
-                pages[rank], group, world, torch.tensor([rank], dtype=torch.int32)
-            )
-        )
-        for dense in results:
-            self.assertEqual(dense.dtype, torch.uint8)
-            for page in range(num_pages):
-                for rank in range(world):
-                    torch.testing.assert_close(
-                        dense[page * world + rank], pages[rank][page]
-                    )
-
-
 def _f32_bits(x: torch.Tensor) -> torch.Tensor:
     return x.to(torch.float32).view(torch.int32)
 
@@ -708,6 +550,7 @@ class TestShardedIndexDecodeMerge(CustomTestCase):
                 token_to_kv_pool=SimpleNamespace(get_index_key_cache=lambda i: None),
                 _index_topk_dcp_op=shard_topk,
                 _topk_merge_dcp_op=merge,
+                _dcp_kpool_split_rows=lambda forward_batch, n: 0,
                 _dcp_threshold_merge=lambda forward_batch, rows: False,
             )
             backend._dcp_rank_input = lambda: (
@@ -851,6 +694,11 @@ class TestKpoolShardedIndexBackend(CustomTestCase):
             )
             backend._dcp_kpool_split_rows = lambda fb, n: (
                 TpuPallasSparseMlaAttnBackend._dcp_kpool_split_rows(backend, fb, n)
+            )
+            backend._dcp_exchange_row_slice_cuts = lambda sc, sr: (
+                TpuPallasSparseMlaAttnBackend._dcp_exchange_row_slice_cuts(
+                    backend, sc, sr
+                )
             )
             backend._index_topk_kpool_dcp_row_slice = lambda **kw: (
                 TpuPallasSparseMlaAttnBackend._index_topk_kpool_dcp_row_slice(

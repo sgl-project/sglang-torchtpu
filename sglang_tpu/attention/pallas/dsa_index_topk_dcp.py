@@ -11,12 +11,13 @@ The attention op (``sparse_mla_attention_dcp``) takes the top-k as global
 positions and localizes them itself, so this module only has to produce the
 global top-k an unsharded indexer would:
 
-* decode / verify: each rank scores its shard (``dsa_indexer_step_dcp``); the
-  global top-k is the top-k of every rank's candidates (``merge_dcp_topk``), or,
-  by score threshold, each rank's own share of it (``merge_dcp_topk_threshold``);
-* prefill: each rank stores its keys and reads back the batch's pages
-  (``store_index_keys_dcp_and_gather``); the backend assembles the group's
-  pages into an unsharded cache and runs the unsharded ``dsa_indexer_step``.
+* decode / verify: each rank scores its shard (``dsa_indexer_step_dcp`` /
+  ``kpool_indexer_step_dcp``) and merges by score threshold
+  (``merge_dcp_topk_threshold``), or falls back to candidate merge
+  (``merge_dcp_topk``) when full global top-k rows leave the layer;
+* prefill: each rank scores its shard directly and exchanges per-row score cuts
+  by row slice (``kpool_slice_cuts`` + ``kpool_cut_pools`` / ``kpool_cut_rows``)
+  without gathering any index pages across ranks.
 
 Adapted from the sparse MLA DCP stack of sglang-torchtpu (s/2243).
 """
@@ -50,7 +51,6 @@ from sglang_tpu.attention.pallas.dsa_kpool_topk import (
 from sglang_tpu.attention.pallas.mla_sparse.kv_cache_utils import (
     get_dcp_page_and_slot,
 )
-from sglang_tpu.attention.pallas.page_gather import gather_pages
 from sglang_tpu.attention.pallas.util import quantize_fp8_ue8m0
 from sglang_tpu.dsv4.sparsecore_topk import BITS_NEG_INF, sparsecore_topk
 from sglang_tpu.dsv4.streamindex_topk import KVLayout, streamindex_topk
@@ -88,38 +88,6 @@ def store_index_keys_dcp(
         interleave_size=interleave_size,
     )
     return scatter_whole_rows(cache_k, records, page, slot)
-
-
-def store_index_keys_dcp_and_gather(
-    key: jax.Array,  # float[max_num_tokens, index_head_dim]
-    cache_k: jax.Array,  # u8[num_pages, page_size // 4, 4, record_bytes]; this rank's shard
-    seq_lens: jax.Array,  # i32[max_num_seqs]; global, counts this step's tokens
-    page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]; stripe pages
-    cu_q_lens: jax.Array,  # i32[max_num_seqs + 1]
-    distribution: jax.Array,  # i32[3]
-    dcp_rank: jax.Array,  # i32[1]
-    gather_page_ids: jax.Array,  # i32[G]; shard pages to read back
-    *,
-    dcp_size: int,
-    interleave_size: int,
-) -> tuple[jax.Array, jax.Array]:
-    """``store_index_keys_dcp``, then the updated shard's pages
-    ``gather_page_ids``: ``(u8[G, page_size // 4, 4, record_bytes], cache_k)``.
-
-    One op owns the shard's update and its read: a second op reading the
-    donated shard made XLA copy the whole shard."""
-    cache_k = store_index_keys_dcp(
-        key,
-        cache_k,
-        seq_lens,
-        page_indices,
-        cu_q_lens,
-        distribution,
-        dcp_rank,
-        dcp_size=dcp_size,
-        interleave_size=interleave_size,
-    )
-    return gather_pages(cache_k, gather_page_ids), cache_k
 
 
 def dsa_indexer_step_dcp(
@@ -167,6 +135,13 @@ def dsa_indexer_step_dcp(
     )
     # As in dsa_indexer_step: the query's scale rides on the head weights.
     weights = head_weights.astype(jnp.float32) * q_scale[..., 0] * weight_scale
+    page_size = cache_k.shape[1] * cache_k.shape[2]
+    pages_per_seq = page_indices.shape[0] // seq_lens.shape[0]
+    chunked = (
+        segments != "decode"
+        and query.shape[0] > _CHUNK_TOKENS
+        and query.shape[0] * pages_per_seq * page_size * 4 > _MAX_UNCHUNKED_SCORE_BYTES
+    )
     local_indices, scores = streamindex_topk(
         q_fp8,
         weights,
@@ -182,6 +157,8 @@ def dsa_indexer_step_dcp(
         segments=segments,
         enable_early_exit=False,
         kv_layout=KVLayout.HEAD_ALONG_SUBLANE,
+        chunk_tokens=_CHUNK_TOKENS if chunked else None,
+        overlap_chunks=False,
         cp_size=dcp_size,
         cp_rank=rank,
         interleave_size=interleave_size,

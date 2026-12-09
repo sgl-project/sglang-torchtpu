@@ -2,20 +2,20 @@
 """DSA index keys sharded over the DCP group (SGLANG_TPU_DCP_SHARDED_INDEX).
 
 Host side of ``attention/pallas/dsa_index_topk_dcp.py`` for
-``TpuPallasSparseMlaAttnBackend``: the torch custom ops, the per-sequence rows
-the shard-scoring op takes, and the unsharded index cache a prefill assembles
-from the group's shards.
+``TpuPallasSparseMlaAttnBackend``: the torch custom ops and the per-sequence
+rows the shard-scoring ops take.
 
-Per DSA layer under DCP, with the index keys sharded:
+Per DSA layer under DCP, with the index keys sharded (both plain ``kpool=1``
+and pooled ``kpool>1``):
 
-* decode / target verify: ``dsa_index_topk_dcp`` stores the owned keys and
-  scores the shard; the backend gathers the group's candidates (zero-padded
-  all-reduce) and ``dsa_topk_merge_dcp`` picks the global top-k (or
-  ``dsa_topk_threshold_merge_dcp`` each rank's share of it);
-* prefill: ``dsa_index_key_store_gather_dcp`` stores the owned keys and reads
-  the batch's stripe pages back; the backend sums the group's pages into an
-  unsharded cache (``assemble_dense_index_cache``) and runs the unsharded
-  ``dsa_index_topk`` on it (``dense_index_page_indices``).
+* decode / target verify: ``dsa_index_topk_dcp`` / ``dsa_kpool_topk_dcp``
+  stores the owned keys and scores the shard; the backend gathers the group's
+  scores and ``dsa_topk_threshold_merge_dcp`` keeps each rank's share of the
+  global top-k (falling back to ``dsa_topk_merge_dcp`` if full global rows
+  leave the layer);
+* prefill: each rank scores its shard directly and exchanges per-row score cuts
+  by row slice via one-shot all-to-all (``dsa_kpool_slice_cuts_dcp`` +
+  ``dsa_cut_indices_dcp`` / ``dsa_kpool_cut_rows_dcp``).
 
 The rank enters every op as an ``i32[1]`` tensor so all ranks run one
 compiled program and issue the same collectives.
@@ -28,13 +28,11 @@ from typing import NamedTuple
 
 import torch
 
-from sglang_tpu.attention_pallas_rpa_dcp import _all_reduce_gather
 from sglang_tpu.pallas_export import argnums, tpu_info_for_cpu_export
 
 __all__ = [
     "DcpIndexRows",
-    "assemble_dense_index_cache",
-    "build_dsa_index_key_store_gather_dcp_op",
+    "build_dsa_cut_indices_dcp_op",
     "build_dsa_index_topk_dcp_op",
     "build_dsa_kpool_cut_rows_dcp_op",
     "build_dsa_kpool_slice_cuts_dcp_op",
@@ -42,7 +40,6 @@ __all__ = [
     "build_dsa_topk_merge_dcp_op",
     "build_dsa_topk_threshold_merge_dcp_op",
     "dcp_verify_rows",
-    "dense_index_page_indices",
 ]
 
 _OPS: dict = {}
@@ -100,48 +97,6 @@ def dcp_verify_rows(
         distribution=(distribution[2:] * width).expand(3).to(torch.int32).contiguous(),
         segments="decode",
         raw_page_base=expanded_raw_base,
-    )
-
-
-def dense_index_page_indices(
-    *, num_seqs: int, pages_per_seq: int, dcp: int, device
-) -> torch.Tensor:
-    """i32[num_seqs * pages_per_seq * dcp]: the page table of the unsharded
-    index cache ``assemble_dense_index_cache`` builds from a batch's whole
-    stripe page table (``num_seqs * pages_per_seq`` entries, in order).
-
-    Stripe entry ``g = row * pages_per_seq + w`` (row ``row``'s widened page
-    ``w``) brings rank r's run to dense page ``g * dcp + r``, and that run is
-    the row's unsharded page ``w * dcp + r`` (positions ``p`` with
-    ``p // page_size == w * dcp + r``). So row ``row``'s unsharded page ``u``
-    is dense page ``row * pages_per_seq * dcp + u``: the table is the identity.
-    """
-    return torch.arange(
-        num_seqs * pages_per_seq * dcp, dtype=torch.int32, device=device
-    )
-
-
-def assemble_dense_index_cache(
-    pages: torch.Tensor,  # u8[G, page_size // 4, 4, record_bytes]; this rank's runs
-    group,
-    dcp: int,
-    dcp_rank: torch.Tensor,  # i32[1]; this rank, as data
-) -> torch.Tensor:  # u8[G * dcp, page_size // 4, 4, record_bytes]
-    """The group's runs of ``G`` gathered widened pages, put together
-    page-major: dense page ``g * dcp + r`` is rank r's ``pages[g]``.
-
-    A zero-padded all-reduce (``_all_reduce_gather``): every rank sends its
-    pages in its own slot and zeros elsewhere, so the int32 sum is exact. No
-    Pallas remote copy: under torch_tpu each rank compiles its own program,
-    and a remote copy into an XLA-allocated buffer lands at the sender's
-    address of it.
-    """
-    words = pages.contiguous().view(torch.int32)
-    gathered = _all_reduce_gather(words, group, dcp, dcp_rank, dim=1)
-    return (
-        gathered.reshape(pages.shape[0] * dcp, *words.shape[1:])
-        .view(pages.dtype)
-        .contiguous()
     )
 
 
@@ -358,86 +313,44 @@ def build_dsa_topk_threshold_merge_dcp_op():
     return custom_op
 
 
-def build_dsa_index_key_store_gather_dcp_op(dcp_size: int, interleave_size: int):
-    """Register ``store_index_keys_dcp_and_gather`` as a torch custom op
-    mutating ``cache_k``, once per layout."""
-    key = ("index_store_gather", dcp_size, interleave_size)
+def build_dsa_cut_indices_dcp_op():
+    """Register ``kpool_cut_pools`` as a torch custom op for plain (kpool=1)
+    row-slice score-cut filtering. Rank-independent (SPMD-compile safe)."""
+    key = ("cut_indices",)
     if key in _OPS:
         return _OPS[key]
 
     import jax
     from torch_tpu._internal import pallas as _torch_pallas
 
-    from sglang_tpu.attention.pallas.dsa_index_topk_dcp import (
-        store_index_keys_dcp_and_gather,
-    )
+    from sglang_tpu.attention.pallas.dsa_index_topk_dcp import kpool_cut_pools
 
-    op_name = (
-        f"sglang_tpu_pallas::dsa_index_key_store_gather_dcp{dcp_size}"
-        f"_i{interleave_size}"
-    )
+    op_name = "sglang_tpu_pallas::dsa_cut_indices_dcp"
 
     def _wrapped(
-        key: jax.Array,
-        cache_k: jax.Array,
-        seq_lens: jax.Array,
-        page_indices: jax.Array,
-        cu_q_lens: jax.Array,
-        distribution: jax.Array,
-        dcp_rank: jax.Array,
-        gather_page_ids: jax.Array,
-    ) -> tuple[jax.Array, jax.Array]:
-        return store_index_keys_dcp_and_gather(
-            key,
-            cache_k,
-            seq_lens,
-            page_indices,
-            cu_q_lens,
-            distribution,
-            dcp_rank,
-            gather_page_ids,
-            dcp_size=dcp_size,
-            interleave_size=interleave_size,
-        )
+        picked: jax.Array,
+        scores: jax.Array,
+        cuts: jax.Array,
+    ) -> jax.Array:
+        return kpool_cut_pools(picked, scores, cuts.reshape(-1, 2))
 
-    (cache_argnum,) = argnums(_wrapped, "cache_k")
     jax_kernel = _torch_pallas.custom_jax_kernel(
         _wrapped,
         name=f"jax_{op_name}",
-        donate_argnums=(cache_argnum,),
-        input_output_aliases={cache_argnum: 1},
         warn_deprecated=False,
     )
 
-    @torch.library.custom_op(op_name, mutates_args=("cache_k",), device_types=["tpu"])
+    @torch.library.custom_op(op_name, mutates_args=(), device_types=["tpu"])
     def custom_op(
-        key: torch.Tensor,
-        cache_k: torch.Tensor,
-        seq_lens: torch.Tensor,
-        page_indices: torch.Tensor,
-        cu_q_lens: torch.Tensor,
-        distribution: torch.Tensor,
-        dcp_rank: torch.Tensor,
-        gather_page_ids: torch.Tensor,
+        picked: torch.Tensor,
+        scores: torch.Tensor,
+        cuts: torch.Tensor,
     ) -> torch.Tensor:
         with tpu_info_for_cpu_export():
-            pages, _updated_cache = jax_kernel(
-                key,
-                cache_k,
-                seq_lens,
-                page_indices,
-                cu_q_lens,
-                distribution,
-                dcp_rank,
-                gather_page_ids,
-            )
-        return pages
+            return jax_kernel(picked, scores, cuts)
 
-    def _fake_impl(
-        key, cache_k, seq_lens, page_indices, cu_q_lens, distribution, dcp_rank,
-        gather_page_ids,
-    ):  # fmt: skip
-        return cache_k.new_empty((gather_page_ids.shape[0], *cache_k.shape[1:]))
+    def _fake_impl(picked: torch.Tensor, scores: torch.Tensor, cuts: torch.Tensor):
+        return picked.new_empty(picked.shape)
 
     custom_op.register_fake(_fake_impl)
     _OPS[key] = custom_op
