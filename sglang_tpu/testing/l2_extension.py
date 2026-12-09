@@ -17,6 +17,7 @@ from unittest.mock import Mock
 import msgspec
 import torch
 
+from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang_tpu.disaggregation.l2_extension.decode_slab import DecodeL2Slab, SlabPool
 from sglang_tpu.disaggregation.raiden.conn import RaidenKVManager
 from sglang_tpu.disaggregation.raiden.l2_extension_channel import L2ExtensionChannel
@@ -232,10 +233,11 @@ class PythonCoreAsNative:
     """The Python tree core's host tier behind the method set of a native
     core (``NativeHostTierCore``), as rows: what a native core must return."""
 
-    def __init__(self, core: Any) -> None:
+    def __init__(self, cache: Any) -> None:
         from sglang_tpu.disaggregation.l2_extension.host_tier import PythonHostTier
 
-        self._tier = PythonHostTier(core)
+        self._cache = cache
+        self._tier = PythonHostTier(cache.tree_core)
 
     @staticmethod
     def _row(node: Any) -> tuple:
@@ -259,6 +261,17 @@ class PythonCoreAsNative:
 
     def host_tier_mark_first_victim(self, node_id, stamp):
         self._tier.mark_first_victim(node_id, stamp)
+
+    def host_tier_reclaim_device_copies(self, num_tokens):
+        from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
+            DriveHostEvictionResult,
+        )
+
+        result = DriveHostEvictionResult()
+        result.tracker[ComponentType.FULL] = self._tier.reclaim_device_copies(
+            self._cache, num_tokens
+        )
+        return result
 
     def host_tier_record_evictions(self, enabled):
         self.recording = enabled
@@ -347,7 +360,7 @@ def prefill_extension(
     lockstep = RankLockstep()
     window_pages = radix_host_ops.window_tokens(cache, page_size) // page_size
     tier = (
-        NativeHostTier(PythonCoreAsNative(cache.tree_core))
+        NativeHostTier(PythonCoreAsNative(cache))
         if native_tier
         else host_tier_of(cache.tree_core)
     )
