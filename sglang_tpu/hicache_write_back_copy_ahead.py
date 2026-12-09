@@ -294,6 +294,15 @@ class WriteBackCopyAhead:
             full_value = node.component_data[BASE_COMPONENT_TYPE].value
             if cd.value is not None and full_value is not None:
                 # The eviction backs up an internal node only for a window it would copy.
+                # SGLANG_HICACHE_SWA_BACKUP_BACKED_NODES: a backed-up node with a needed
+                # device-only window slice is a candidate too, and its copy is that
+                # slice alone.
+                window_only = (
+                    core.swa_backup_backed_nodes
+                    and cd.host_value is None
+                    and node.backuped
+                    and swa._window_slice_needed(node)
+                )
                 candidate = (
                     node in core.evictable_device_leaves
                     or node.id in self._host_locks
@@ -302,9 +311,11 @@ class WriteBackCopyAhead:
                         and not node.backuped
                         and swa.needs_incremental_backup(node)
                     )
+                    or window_only
                 )
-                if candidate and covered + len(full_value) <= budget:
-                    covered += len(full_value)
+                cost = len(cd.value) if window_only else len(full_value)
+                if candidate and covered + cost <= budget:
+                    covered += cost
                     window.add(node.id)
                     self._keep_copied(node, swa=True)
                 else:
