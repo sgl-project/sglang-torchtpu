@@ -11444,6 +11444,84 @@ class TestMuseDecodeSparseW8(unittest.TestCase):
         u_ref_pr, _ = _run_vmem_moe(cfg_pr, x_ref_3d, use_fp4=False)
         np.testing.assert_array_equal(u_fp4_pr, u_ref_pr)
 
+    def test_w99_hoist_x_m8_n4_and_m16_guard(self):
+        """Verify m_rows=8 nc=2048 (n_sub=4) hoist_x_m16 0-ULP parity (detect_races=True) and m=16 n_sub=4 guard."""
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from sglang_tpu.moe.pallas.fused_rs_muse import fused_decode_sparse as v1_mod
+
+        try:
+            import jax
+            import jax.numpy as jnp
+            from jax.experimental import pallas as pl
+            from jax.experimental.pallas import tpu as pltpu
+        except Exception as exc:
+            self.skipTest(f"JAX/Pallas TPU unavailable: {exc}")
+
+        interp = pltpu.InterpretParams(
+            dma_execution_mode="on_wait",
+            detect_races=True,
+            **(
+                {"uninitialized_memory": "nan"}
+                if "uninitialized_memory" in pltpu.InterpretParams.__annotations__
+                else {}
+            ),
+        )
+        rng = np.random.default_rng(20269908)
+        m_rows, k_dim, nc, sb = 8, 2048, 2048, 512
+        x_np = rng.normal(0.0, 0.3, size=(m_rows, k_dim)).astype(np.float32)
+        x_fp8_np = np.clip(x_np, -448.0, 448.0)
+        x_sc_np = rng.uniform(0.05, 0.5, size=(16, (k_dim // 256) * 128)).astype(np.float32)
+        w_u32 = rng.integers(0, 0xFFFFFFFF, size=(k_dim // 8, nc), dtype=np.uint32)
+        s_np = rng.uniform(0.01, 0.08, size=(k_dim // sb, nc)).astype(np.float32)
+        init_np = rng.normal(0.0, 0.1, size=(m_rows, nc)).astype(np.float32)
+
+        def _run_m8_n4(*, hoist: bool, use_w4a8: bool, with_init: bool):
+            def _kern(x_r, w_r, s_r, sc_r, i_r, out_r):
+                out_r[...] = v1_mod._fp4_gmm_chunked(
+                    x_r, w_r, s_r, m_rows, k_dim, 0, nc, True, sb,
+                    lhs_sc_ref=sc_r if use_w4a8 else None,
+                    hoist_scales=True,
+                    init_acc=i_r[...] if with_init else None,
+                    nc_split512=True,
+                    k512_chain=False,
+                    hoist_x_m16=hoist,
+                )
+
+            x_pad = (32 - m_rows) if use_w4a8 else 8
+            x_arg = jnp.asarray(
+                np.pad(x_fp8_np if use_w4a8 else x_np, ((0, x_pad), (0, 0))),
+                jnp.float8_e4m3fn if use_w4a8 else jnp.bfloat16,
+            )
+            v_sp = pl.BlockSpec(memory_space=pltpu.VMEM)
+            buf = io.StringIO()
+            with redirect_stdout(buf), redirect_stderr(buf):
+                arr = pl.pallas_call(
+                    _kern,
+                    out_shape=jax.ShapeDtypeStruct((m_rows, nc), jnp.float32),
+                    in_specs=(v_sp,) * 5,
+                    out_specs=v_sp,
+                    interpret=interp,
+                )(
+                    x_arg,
+                    jnp.asarray(w_u32, jnp.uint32),
+                    jnp.asarray(s_np, jnp.bfloat16),
+                    jnp.asarray(x_sc_np, jnp.float32),
+                    jnp.asarray(init_np, jnp.float32),
+                )
+            self.assertNotIn("RACE DETECTED", buf.getvalue())
+            return np.asarray(arr, np.float32)
+
+        for use_w4a8, with_init in ((False, False), (True, False), (True, True)):
+            ref = _run_m8_n4(hoist=False, use_w4a8=use_w4a8, with_init=with_init)
+            got = _run_m8_n4(hoist=True, use_w4a8=use_w4a8, with_init=with_init)
+            np.testing.assert_array_equal(got.view(np.uint32), ref.view(np.uint32))
+
+        # Guard: m_rows=16 with nc=2048 (n_sub=4) stays strictly on non-hoisted path (no 64-VREG spill).
+        import inspect
+        src = inspect.getsource(v1_mod._fp4_gmm_chunked)
+        self.assertIn("n_sub == 4 and m_rows == 8", src)
+
 
 if __name__ == "__main__":
     unittest.main()

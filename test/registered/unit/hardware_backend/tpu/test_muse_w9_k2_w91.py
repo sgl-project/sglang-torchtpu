@@ -706,3 +706,49 @@ def test_w93_wave_am_dec_fp4_scale_wiring():
     assert any(getattr(sp, "shape", None) == (B, 4, 128) and getattr(sp, "dtype", None) == jnp.int32 for sp in seen_aot[0]["step_b3_s12_shapes"])
     jax.clear_caches()
     gc.collect()
+
+    # 7. w99: B<=128 K=2 (config=None) stays unroll_strips=False, strip_unroll_2x=False,
+    # nc1024_small_m=True even when DECODE_UNROLL_STRIPS=1 (-1.1 MB IMEM).
+    B64, pps64 = 64, 5
+
+    def _lay64():
+        return [s((o_in16, H), jnp.float8_e4m3fn)] + _lay()[1:]
+
+    in_64 = [
+        s((1,), jnp.int32), s((B64 // 8, H), jnp.float32), s((B64, o_in16), jnp.bfloat16),
+        s((B64,), jnp.int32), s((B64 * pps64,), jnp.int32), s((B64 + 1,), jnp.int32), s((B64 + 1,), jnp.int32),
+        s((3,), jnp.int32), *_lay64(), *_lay64(),
+        s((B64, 2, 128), jnp.float32), s((4,), jnp.float32), s((4,), jnp.float32),
+        *rep_t, *rep_t, s((B64 * pps64,), jnp.int32), s((3,), jnp.int32),
+    ]
+    seen_64 = []
+
+    def _spy_64(fn, *args, **kwargs):
+        if hasattr(fn, "keywords") and "cfg" in fn.keywords:
+            seen_64.append(fn.keywords["cfg"])
+        return orig_pc(fn, *args, **kwargs)
+
+    env_64 = {**env_k2, "SGLANG_TPU_MUSE_KERNEL_DECODE_UNROLL_STRIPS": "1"}
+    with mock.patch.dict(os.environ, env_64), mock.patch.object(pl, "pallas_call", side_effect=_spy_64), jax.set_mesh(mesh16):
+        sh64 = tuple(s(x.shape, x.dtype, sharding=NamedSharding(mesh16, P())) for x in in_64)
+        comp64 = jax.jit(jax.shard_map(
+            lambda *a: mkk2.b1_moe_b2_rpad_k2_chip_sharded_jax(
+                *a[:8], *a[8:21], *a[21:34],
+                cos_sin_step=a[34], page_indices_b=a[47], distribution_b=a[48],
+                rep_w1_a=a[37], rep_s1_a=a[38], rep_w2_a=a[39], rep_s2_a=a[40], replica_meta_a=a[41],
+                rep_w1_b=a[42], rep_s1_b=a[43], rep_w2_b=a[44], rep_s2_b=a[45], replica_meta_b=a[46],
+                world_size=16, has_rope_a=True, has_rope_b=False,
+                rpa_sliding_window_a=2047, rpa_sliding_window_b=None,
+                rpa_mode_str_a=rm_aot, rpa_mode_str_b=rm_aot,
+                kv_pack_dense2=False, kv_pack_bd4=True, final_norm_only_b=True,
+            )[:2],
+            mesh=mesh16, in_specs=(P(),) * len(in_64), out_specs=(P(), P()), check_vma=False,
+        )).lower(*sh64).compile()
+        im64_kb = comp64.memory_analysis().generated_code_size_in_bytes / 1024.0
+        assert im64_kb <= 5600.0, f"Expected B=64 K=2 fnorm IMEM <= 5600 KB, got {im64_kb:.1f} KB"
+        del comp64
+    assert seen_64 and seen_64[0].unroll_strips is False
+    assert seen_64[0].strip_unroll_2x is False
+    assert seen_64[0].nc1024_small_m is True
+    jax.clear_caches()
+    gc.collect()

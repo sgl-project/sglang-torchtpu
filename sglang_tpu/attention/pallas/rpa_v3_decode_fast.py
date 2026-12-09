@@ -1262,7 +1262,11 @@ def parse_decode_fast_config(
         swabatch_group_size=eff_swabatch_grp,
         dense2_group=dense2_group,
         ring_group_size=eff_ring_grp,
-        priv_group_size=(4 if use_priv_grp else 1),
+        priv_group_size=(
+            2
+            if (use_priv_grp and kv_pack_bd4 and eff_shared_group == 64 and shared_fp8_qkpv)
+            else (4 if use_priv_grp else 1)
+        ),
         priv_blk_pages=(
             min(8 if (kv_pack_bd4 and (eff_shared_group >= 64 or max_ring_pages >= 32)) else 4, max_ring_pages)
             if use_priv_grp
@@ -6074,7 +6078,7 @@ def _run_rpad_vmem_core(
         _is_lc_32k = (num_page_indices * page_size) >= (max_num_seqs * 32768)
         short_pg = (
             0
-            if (init_from_hoist and _is_lc_32k and blk_pg > 16)
+            if (init_from_hoist and _is_lc_32k and blk_pg >= 16)
             else (2 if (blk_pg > 2 and page_size == 512) else 0)
         )
         mid_pg = (
@@ -7578,7 +7582,7 @@ def _run_rpad_vmem_core(
             q_in_vmem_ref=None,
             q_deq_vmem_ref=None,
         ):
-            cands = (512, 1024, 2048) if tight_priv else (2048,)
+            cands = (2048,)
             tail_widths = [
                 w
                 for w in cands

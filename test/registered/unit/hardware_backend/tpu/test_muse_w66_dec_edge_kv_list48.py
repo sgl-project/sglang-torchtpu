@@ -769,6 +769,59 @@ def test_dec_edge_w26_ops_routing_prewarm_and_fp_cache():
         torch.compile(_run_unified_flush, backend="eager", fullgraph=True)(kv_st, e0_t, e1_t)
     assert seen_fb == [46, 16]
 
+    # Shared-prefix full_decode_distribution (ndim=1, len>3) coalesces cleanly with SWA dist (3,).
+    dist_ful_sh = torch.tensor([64, 64, 64, 8, 8, 8, 8], dtype=torch.int32)
+    seen_sh_uni: list[tuple] = []
+
+    def _run_shared_unified_flush(kv_st, e0_t, e1_t):
+        kv_mid, e0_mid, e1_mid = kv_st.clone(), e0_t.clone(), e1_t.clone()
+        pending = [
+            (c_swa, kvl, pg_s, cq, ckv, dist, lids_s[0], e0_mid, False, True, (True, True, 0, False, True), 0)
+        ]
+        for out_i, st_i in enumerate(swa_slots, start=1):
+            pending.append(
+                (c_swa, kvl, pg_s, cq, ckv, dist, lids_s[out_i], kv_mid, False, True, (True, True, 0, False, True), out_i, None, st_i)
+            )
+        for out_i, st_i in enumerate(ful_slots):
+            pending.append(
+                (c_ful, kvl, pg_f, cq, ckv, dist_ful_sh, lids_f[out_i], kv_mid, False, True, (True, False, -1, False, True), out_i, None, st_i)
+            )
+        pending.append(
+            (c_ful, kvl, pg_f, cq, ckv, dist_ful_sh, lids_f[15], e1_mid, False, True, (True, False, -1, False, True), 61)
+        )
+        b1_moe_ops.flush_pending_step_c_kv_writes(pending)
+        return kv_mid[0, 0, 0, 0, 0]
+
+    torch._dynamo.reset()
+    with mock.patch.dict(
+        b1_moe_ops._STEP_C_KV_WRITE_UNIFIED_6D_STACK_OPS,
+        {(46, 16, 2, False, True): lambda *a: seen_sh_uni.append(a)},
+    ):
+        torch.compile(_run_shared_unified_flush, backend="eager", fullgraph=True)(kv_st, e0_t, e1_t)
+    assert len(seen_sh_uni) == 1 and seen_sh_uni[0][-3] is dist
+
+    # Distinct (3,) distribution tensors still reject unified coalescing and fall back safely.
+    dist_other3 = torch.tensor([32, 32, 32], dtype=torch.int32)
+    seen_mis_fb: list[int] = []
+    pend_mis = [
+        (c_swa, kvl, pg_s, cq, ckv, dist, lids_s[0], e0_t, False, True, (True, True, 0, False, True), 0),
+        (c_ful, kvl, pg_f, cq, ckv, dist_other3, lids_f[0], kv_st, False, True, (True, False, -1, False, True), 1, None, 0),
+    ]
+    with (
+        mock.patch.object(
+            b1_moe_ops,
+            "get_step_c_kv_write_unified_6d_stack_op",
+            side_effect=AssertionError("should not coalesce distinct (3,) dists"),
+        ),
+        mock.patch.object(
+            b1_moe_ops,
+            "get_step_c_kv_write_op",
+            return_value=lambda *_a: seen_mis_fb.append(1),
+        ),
+    ):
+        b1_moe_ops.flush_pending_step_c_kv_writes(pend_mis)
+    assert seen_mis_fb == [1, 1]
+
     # Pre-cached fp_stacks_by_b hits in _maybe_forward_step_c_kn and eliminates runtime stack.
     dummy_m = object.__new__(ms_mod.MuseSparkTextModel)
     dummy_m._capture_slots_by_layer = {}

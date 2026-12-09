@@ -6168,6 +6168,8 @@ def _tp16_parallel_xyz_rs(
     r_pair: int,
     half: int,
     compact_imem: bool = False,
+    exp_3d_buf=None,
+    can_wors_1shot: bool = False,
 ) -> None:
     """Orthogonal 3-slab parallel XYZ reduce-scatter for ``TP=16`` (``r_pair >= 8``).
 
@@ -6234,6 +6236,82 @@ def _tp16_parallel_xyz_rs(
         (slab_y, r2_y, r3_y, spans_y, off_y, cx, cz, peer_x, 4),
         (slab_x, r2_x, r3_x, spans_x, off_x, cz, cy, peer_z, 5),
     )
+
+    if can_wors_1shot:
+        # 1-shot 7-peer reduce-scatter for r_pair == 8 (TP=16 B=64): preserves exact per-slab
+        # (Z, Y, X) binary reduction tree for strict 0-ULP parity even with rank-distinct wo
+        # while avoiding 3 serialized ICI barriers/reductions (-144/-105/-53 us, -17 KB IMEM).
+        spans_all = _tile_spans(half, 1024)
+        me_dev = lax.axis_index("model").astype(jnp.int32)
+        chip = me_dev >> jnp.int32(1)
+        for off, cw in spans_all:
+            cs = pl.ds(pl.multiple_of(off, 128), cw)
+            for p in range(4):
+                rs16 = pl.ds(p * 16, 16)
+                v16 = (
+                    own_half[rs16, cs].astype(jnp.float32)
+                    + mate_recv[rs16, cs].astype(jnp.float32)
+                ).astype(own_half.dtype)
+                exp_3d_buf[2 * p, :, cs] = v16[0:8, :]
+                exp_3d_buf[2 * p + 1, :, cs] = v16[8:16, :]
+        rs_ops = []
+        r_slots = [
+            rs1_a_or_z_recv.at[pl.ds(0, 8)],
+            rs1_a_or_z_recv.at[pl.ds(8, 8)],
+            rs1_a_or_z_recv.at[pl.ds(16, 8)],
+            rs1_a_or_z_recv.at[pl.ds(24, 8)],
+            rs1_b_or_y_recv.at[pl.ds(0, 8)],
+            rs1_b_or_y_recv.at[pl.ds(8, 8)],
+            rs2_a_or_x_recv,
+        ]
+        for d in range(1, 8):
+            dst_chip = chip ^ jnp.int32(d)
+            op = pltpu.make_async_remote_copy(
+                exp_3d_buf.at[dst_chip],
+                r_slots[d - 1],
+                ag_exp_send.at[d - 1],
+                ag_exp_recv.at[d - 1],
+                device_id=(me_dev ^ jnp.int32(d << 1),),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+            op.start()
+            rs_ops.append(op)
+        for op in rs_ops:
+            op.wait()
+
+        def _add_bf(a, b):
+            return (a.astype(jnp.float32) + b.astype(jnp.float32)).astype(my_pair_bf16.dtype)
+
+        for g_off, w_slab, b1, b2 in (
+            (0, w_z, 4, 2),
+            (off_y, w_y, 2, 1),
+            (off_x, w_x, 1, 4),
+        ):
+            b3 = 7 ^ b1 ^ b2
+            for off, cw in _tile_spans(w_slab, 1024):
+                cg = pl.ds(pl.multiple_of(g_off + off, 128), cw)
+                r1_01 = rs1_a_or_z_recv[pl.ds(0, 16), cg]
+                r1_23 = rs1_a_or_z_recv[pl.ds(16, 16), cg]
+                r1_45 = rs1_b_or_y_recv[pl.ds(0, 16), cg]
+                v_all = (
+                    exp_3d_buf[chip, :, cg],
+                    r1_01[0:8, :],
+                    r1_01[8:16, :],
+                    r1_23[0:8, :],
+                    r1_23[8:16, :],
+                    r1_45[0:8, :],
+                    r1_45[8:16, :],
+                    rs2_a_or_x_recv[:, cg],
+                )
+
+                def _pair2(base_d, _b1=b1, _b2=b2, _va=v_all):
+                    return _add_bf(
+                        _add_bf(_va[base_d], _va[base_d ^ _b1]),
+                        _add_bf(_va[base_d ^ _b2], _va[base_d ^ _b1 ^ _b2]),
+                    )
+
+                my_pair_bf16[:, cg] = _add_bf(_pair2(0), _pair2(b3))
+        return
 
     if r_pair == 8:
         for off, cw in spans_z:
@@ -7049,6 +7127,33 @@ def _run_chip_b1_vmem_core(
 
         # Stage 2: Race-free Inter-Chip Token Reduce-Scatter own_half [rows, half] -> my_pair_bf16 [r_pair, half].
         if use_prs:
+            can_wors_1shot = (
+                world_size == 16
+                and r_pair == 8
+                and half == 4096
+                and not skip_barrier_signal
+                and not skip_barrier_wait
+                and exp_3d_buf is not None
+                and tuple(exp_3d_buf.shape) == (8, 8, half)
+                and exp_3d_buf.dtype == my_pair_bf16.dtype
+                and int(ag_exp_send.shape[0]) >= 7
+                and int(ag_exp_recv.shape[0]) >= 7
+                and int(rs1_a_or_z_recv.shape[0]) >= 32
+                and int(rs1_b_or_y_recv.shape[0]) >= 16
+                and int(rs2_a_or_x_recv.shape[0]) >= 8
+                and rs1_a_or_z_recv is not rs1_b_or_y_recv
+                and rs1_a_or_z_recv is not rs2_a_or_x_recv
+                and rs1_b_or_y_recv is not rs2_a_or_x_recv
+                and rs1_a_or_z_recv is not own_half
+                and rs1_a_or_z_recv is not mate_recv
+                and rs1_a_or_z_recv is not send_half
+                and rs1_b_or_y_recv is not own_half
+                and rs1_b_or_y_recv is not mate_recv
+                and rs1_b_or_y_recv is not send_half
+                and rs2_a_or_x_recv is not own_half
+                and rs2_a_or_x_recv is not mate_recv
+                and rs2_a_or_x_recv is not send_half
+            )
             _tp16_parallel_xyz_rs(
                 own_half,
                 mate_recv,
@@ -7068,6 +7173,8 @@ def _run_chip_b1_vmem_core(
                 r_pair=r_pair,
                 half=half,
                 compact_imem=compact_imem,
+                exp_3d_buf=exp_3d_buf,
+                can_wors_1shot=can_wors_1shot,
             )
         elif world_size == 8 and r_pair >= 16:
             a_send_r1 = pl.multiple_of((jnp.int32(1) - cy) * two_pair, 32)
@@ -7291,7 +7398,66 @@ def _run_chip_b1_vmem_core(
     )
     op_c1c.start()
 
-    if r_pair in (8, 16):
+    if r_pair == 8:
+        c_blk = min(half, 1024)
+        own_sq = jnp.zeros((r_pair, 128), dtype=jnp.float32)
+        for c0 in range(0, half, c_blk):
+            bf = my_pair_bf16[:, pl.ds(c0, c_blk)].astype(jnp.float32)
+            own_sq = own_sq + _fold_cols_to_128(bf * bf)
+        op_c1c.wait()
+        if not skip_stream_load:
+            _dma_wait(s_buf, s_in_sem.at[0])
+        oth_sq = jnp.zeros((r_pair, 128), dtype=jnp.float32)
+        for c0 in range(0, half, c_blk):
+            bf = recv_pair_bf16[:, pl.ds(c0, c_blk)].astype(jnp.float32)
+            oth_sq = oth_sq + _fold_cols_to_128(bf * bf)
+        pa_sq = own_sq + oth_sq
+        inv_pa = lax.rsqrt(
+            jnp.sum(pa_sq, axis=-1, keepdims=True) * jnp.float32(1.0 / hidden)
+            + jnp.float32(pa_eps)
+        )
+        own_pff_sq = jnp.zeros((r_pair, 128), dtype=jnp.float32)
+        oth_pff_sq = jnp.zeros((r_pair, 128), dtype=jnp.float32)
+        for c0 in range(0, half, c_blk):
+            c_l = pl.ds(c0, c_blk)
+            c_own = pl.ds(pl.multiple_of(own_c0 + c0, 128), c_blk)
+            c_oth = pl.ds(pl.multiple_of(other_c0 + c0, 128), c_blk)
+            ns_own = (
+                pa_alpha_ref[0:1, c_own] * s_buf[:, c_own]
+                + pa_beta_ref[0:1, c_own] * (my_pair_bf16[:, c_l].astype(jnp.float32) * inv_pa)
+            )
+            ns_oth = (
+                pa_alpha_ref[0:1, c_oth] * s_buf[:, c_oth]
+                + pa_beta_ref[0:1, c_oth] * (recv_pair_bf16[:, c_l].astype(jnp.float32) * inv_pa)
+            )
+            s_buf[:, c_own] = ns_own
+            s_buf[:, c_oth] = ns_oth
+            v_own = ns_own * pre_ff_gain_ref[0:1, c_own] if pre_ff_scale_input else ns_own
+            v_oth = ns_oth * pre_ff_gain_ref[0:1, c_oth] if pre_ff_scale_input else ns_oth
+            own_pff_sq = own_pff_sq + _fold_cols_to_128(v_own * v_own)
+            oth_pff_sq = oth_pff_sq + _fold_cols_to_128(v_oth * v_oth)
+        pff_sq = own_pff_sq + oth_pff_sq
+        if not skip_stream_store:
+            pltpu.make_async_copy(s_buf, out_stream_chip_hbm, s_out_sem.at[0]).start()
+        inv_pff = lax.rsqrt(
+            jnp.sum(pff_sq, axis=-1, keepdims=True) * jnp.float32(1.0 / hidden)
+            + jnp.float32(pre_ff_eps)
+        )
+        for c0 in range(0, half, c_blk):
+            c_own = pl.ds(pl.multiple_of(own_c0 + c0, 128), c_blk)
+            c_oth = pl.ds(pl.multiple_of(other_c0 + c0, 128), c_blk)
+            ns_o = s_buf[:, c_own]
+            ns_t = s_buf[:, c_oth]
+            go = pre_ff_gain_ref[0:1, c_own]
+            gt = pre_ff_gain_ref[0:1, c_oth]
+            ro = (ns_o * go) * inv_pff if pre_ff_scale_input else (ns_o * inv_pff) * go
+            rt = (ns_t * gt) * inv_pff if pre_ff_scale_input else (ns_t * inv_pff) * gt
+            if not is_r16:
+                router_pair_buf[:, c_own] = ro
+                router_pair_buf[:, c_oth] = rt
+            ffn_pair_buf[:, c_own] = ro.astype(jnp.bfloat16)
+            ffn_pair_buf[:, c_oth] = rt.astype(jnp.bfloat16)
+    elif r_pair == 16:
         c_blk = min(half, 1024)
         own_sq = jnp.zeros((r_pair, 128), dtype=jnp.float32)
         own_chunks = []

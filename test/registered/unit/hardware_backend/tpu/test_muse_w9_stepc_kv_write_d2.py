@@ -2606,7 +2606,7 @@ def test_wave17_step_c_ring_grp_and_priv_grp_aot_and_interpret():
         shared_group_size=64,
         has_shared_prefix=True,
     )
-    assert ok_sh_bd4 is True and (cfg_sh_bd4.priv_group_size, cfg_sh_bd4.priv_blk_pages, slot_sh_bd4) == (4, 8, 32)
+    assert ok_sh_bd4 is True and (cfg_sh_bd4.priv_group_size, cfg_sh_bd4.priv_blk_pages, slot_sh_bd4) == (2, 8, 16)
 
     cfg_sh_d2, _, slot_sh_d2, _, ok_sh_d2 = resolve_step_c_rpa_plan(
         "w8,c4096,shared64,coal,noz,pbf16,q1024,shfp8,batchfull,foldcol",
@@ -5785,7 +5785,7 @@ def test_wave26_w42_lc_c16k_d2_large_b_swa_g4_w7auto_and_kv_ch48():
     rm_bd4 = "tp16,w8,c1024,batchfull,dyn4k"
     rm_d2 = "w8,c1024,batchfull,dyn4k"
 
-    # 1a. BD4 LC (pps>=64, B=64) upgrades to s=2 g=4 c=16384 (16 MiB unsplit); 8K (pps=32) & opt-outs keep c=8192.
+    # 1a. BD4 LC (pps>=128, B=64): KN60 routes to c=8192 s=3 g=4 (64 spg, w85); K=2 / c16384 opt-out keeps s=2 g=4 c=16384.
     for pps_lc in (160, 288):
         cfg, one_b, spg, grp, ok = mkb.resolve_step_c_rpa_plan(
             rm_bd4, sliding_window=None, pages_per_seq=pps_lc, phys_page_rows=128,
@@ -5793,14 +5793,22 @@ def test_wave26_w42_lc_c16k_d2_large_b_swa_g4_w7auto_and_kv_ch48():
         )
         assert ok and (not one_b) and grp
         assert (cfg.loop_kind, cfg.num_slots, cfg.chunk_sz, cfg.ring_group_size, spg) == (
-            "ring4k", 2, 16384, 4, 128,
+            "ring4k", 3, 8192, 4, 64,
         )
         sc, scap = mkb.resolve_step_c_short_full_plan(
             rm_bd4, rpa_cfg=cfg, one_block_per_seq=one_b, bkv_slot_pages=spg,
             sliding_window=None, pages_per_seq=pps_lc, phys_page_rows=128,
             kv_pack_bd4=True, b_tokens=64, max_num_seqs=64,
         )
-        assert sc is not None and scap == 2048 and sc.num_slots == 2 and sc.swabatch_group_size == 8
+        assert sc is not None and scap == 2048 and sc.num_slots == 3 and sc.swabatch_group_size == 8
+        cfg_k2, one_k2, spg_k2, grp_k2, ok_k2 = mkb.resolve_step_c_rpa_plan(
+            rm_bd4, sliding_window=None, pages_per_seq=pps_lc, phys_page_rows=128,
+            kv_pack_bd4=True, b_tokens=64, max_num_seqs=64, allow_large_b=True, k2_fused=True,
+        )
+        assert ok_k2 and (not one_k2) and grp_k2
+        assert (cfg_k2.loop_kind, cfg_k2.num_slots, cfg_k2.chunk_sz, cfg_k2.ring_group_size, spg_k2) == (
+            "ring4k", 2, 16384, 4, 128,
+        )
 
     for opt_mode in (f"{rm_bd4},c8192", f"{rm_bd4},s3"):
         cfg_o, _, spg_o, grp_o, ok_o = mkb.resolve_step_c_rpa_plan(
@@ -6097,18 +6105,24 @@ def test_wave27_w43_rs_w1_alias_512b_cap1k_bd4_lc_d2_sh64_and_kv_v64():
     assert mkb._can_alias_scope1_rs_in_w1((2, 512, 2048), r_pair=32, interpret_mode=False) is False
     assert mkb._can_alias_scope1_rs_in_w1((2, 512, 4096), r_pair=256, interpret_mode=False) is False
 
-    # 2. BD4 LC c16k s=2 g=4 widened to B in (16, 64, 128) (pps>=64), while B>=256 at 64K/128K
-    #    promotes to c8k s=3 g=4 (12 MiB, -19.9%/-18.6% in w71); 8K/1K pps=32 unaffected.
+    # 2. BD4 LC c16k s=2 g=4 preserved on B in (16, 128) (and K=2 B=64), while KN60 B=64 (w85)
+    #    & B>=256 at 64K/128K promote to c8k s=3 g=4 (12 MiB); 8K/1K pps=32 unaffected.
     rm_bd4 = "tp16,w8,c1024,batchfull,dyn4k"
-    for B_lc in (16, 64, 128):
+    for B_lc, want_lc in ((16, ("ring4k", 2, 16384, 4, 128)), (64, ("ring4k", 3, 8192, 4, 64)), (128, ("ring4k", 2, 16384, 4, 128))):
         cfg_lc, one_lc, spg_lc, grp_lc, ok_lc = mkb.resolve_step_c_rpa_plan(
             rm_bd4, sliding_window=None, pages_per_seq=160, phys_page_rows=128,
             kv_pack_bd4=True, b_tokens=B_lc, max_num_seqs=B_lc, allow_large_b=True,
         )
         assert ok_lc and (not one_lc) and grp_lc
-        assert (cfg_lc.loop_kind, cfg_lc.num_slots, cfg_lc.chunk_sz, cfg_lc.ring_group_size, spg_lc) == (
-            "ring4k", 2, 16384, 4, 128,
-        )
+        assert (cfg_lc.loop_kind, cfg_lc.num_slots, cfg_lc.chunk_sz, cfg_lc.ring_group_size, spg_lc) == want_lc
+    cfg_lc_64_k2, one_lc_64_k2, spg_lc_64_k2, grp_lc_64_k2, ok_lc_64_k2 = mkb.resolve_step_c_rpa_plan(
+        rm_bd4, sliding_window=None, pages_per_seq=160, phys_page_rows=128,
+        kv_pack_bd4=True, b_tokens=64, max_num_seqs=64, allow_large_b=True, k2_fused=True,
+    )
+    assert ok_lc_64_k2 and (not one_lc_64_k2) and grp_lc_64_k2
+    assert (cfg_lc_64_k2.loop_kind, cfg_lc_64_k2.num_slots, cfg_lc_64_k2.chunk_sz, cfg_lc_64_k2.ring_group_size, spg_lc_64_k2) == (
+        "ring4k", 2, 16384, 4, 128,
+    )
     cfg_lc_256, one_lc_256, spg_lc_256, grp_lc_256, ok_lc_256 = mkb.resolve_step_c_rpa_plan(
         rm_bd4, sliding_window=None, pages_per_seq=160, phys_page_rows=128,
         kv_pack_bd4=True, b_tokens=256, max_num_seqs=256, allow_large_b=True,
@@ -7199,8 +7213,8 @@ def test_wave32_w48_bd4_sh64_fp8_sub0_and_512b_b16_b8_shfp8_unsplit_aot():
     rm_512_fp8 = "w8,c4096,shared64,q256,shsplit,pbf16,batchfull,foldcol,noadapt,s4,shfp8"
     rm_512_bf16 = "w8,c4096,shared64,q256,shsplit,pbf16,batchfull,foldcol,noadapt,s4"
 
-    # 1. BD4 shared64 shfp8 resolves c=8192 s=3 sub=0 q=512 spg=32 across 64K/128K/256K;
-    #    explicit opt-outs (shsub2k/shsub1k/shsub4k/c16384), shfp8pv, and non-shfp8 (sub=1024) stay intact.
+    # 1. BD4 shared64 shfp8 resolves c=8192 s=3 sub=0 q=512 spg=16 priv_group=2 across 64K/128K/256K;
+    #    explicit opt-outs (shsub2k/shsub1k/shsub4k/c16384), shfp8pv, and non-shfp8 (sub=1024, spg=32) stay intact.
     for pps_bd4 in (136, 264, 520):
         c_fp8, _, spg_fp8, _, ok_fp8 = mkb.resolve_step_c_rpa_plan(
             rm_bd4_fp8, sliding_window=None, pages_per_seq=pps_bd4, phys_page_rows=128,
@@ -7210,7 +7224,7 @@ def test_wave32_w48_bd4_sh64_fp8_sub0_and_512b_b16_b8_shfp8_unsplit_aot():
         assert ok_fp8 and (
             c_fp8.loop_kind, c_fp8.num_slots, c_fp8.chunk_sz, c_fp8.sh_sub_chunk,
             c_fp8.shared_q_tile, bool(c_fp8.shared_fp8_qkpv), spg_fp8, c_fp8.priv_group_size,
-        ) == ("shared64", 3, 8192, 0, 512, True, 32, 4)
+        ) == ("shared64", 3, 8192, 0, 512, True, 16, 2)
 
     for opt_tok, want_c, want_sub in (
         ("shsub2k", 8192, 2048),

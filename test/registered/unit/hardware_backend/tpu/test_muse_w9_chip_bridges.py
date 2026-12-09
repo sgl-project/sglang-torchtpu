@@ -3470,6 +3470,180 @@ def test_tp16_b64_prs_and_bug_c_oneshot_interpret_and_aot():
         assert c_stepb.memory_analysis().generated_code_size_in_bytes > 0
 
 
+def test_w99_wors_1shot_0ulp_and_ns_b1_interpret():
+    """Verify w99 wors_1shot_0ulp + w8_ns_b1 (r_pair==8): 0 races under eager/NaN interpret and strict 0-ULP w/ rank-distinct wo."""
+    import io
+    from contextlib import redirect_stderr, redirect_stdout
+
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh
+    from jax.sharding import PartitionSpec as P
+
+    from sglang_tpu.kernels import decode_collective_bridges_w8 as w8
+
+    devices = jax.devices()
+    if len(devices) < 16:
+        pytest.skip(f"Need >=16 host devices, got {len(devices)}")
+
+    ip_race = pltpu.InterpretParams(
+        dma_execution_mode="eager",
+        detect_races=True,
+        uninitialized_memory="nan",
+    )
+    rng = np.random.default_rng(20269901)
+    tp, B, H, H_PRE = 16, 64, 8192, 4096
+    valid = B - 1
+    r_pair, n_chips, g_dim, pre_pair_cols = B // 8, 8, H // 16, H_PRE // 2
+    mesh = Mesh(np.array(devices[:tp]), ("model",))
+
+    st_np = (rng.standard_normal((B, H)) * 0.4).astype(np.float32)
+    st_np[-1, :] = np.nan
+    st_stacked = jnp.asarray(
+        np.concatenate([st_np[(r >> 1) * r_pair : ((r >> 1) + 1) * r_pair] for r in range(tp)], axis=0)
+    )
+    gated_np = (rng.standard_normal((B, H)) * 0.3).astype(np.float32)
+    gated_np[-1, :] = np.nan
+    gated = jnp.asarray(gated_np, dtype=jnp.bfloat16)
+    # Strictly rank-distinct wo across all 16 ranks (catches non-associative f32 vs bf16 sums).
+    wo = jnp.asarray((rng.standard_normal((H, H)) * 0.04).astype(np.float32), dtype=jnp.float8_e4m3fn)
+    s_wo = jnp.asarray((np.abs(rng.standard_normal((H,))) * 0.02 + 1e-3).astype(np.float32))
+    pa_a = jnp.full((H,), 0.91, jnp.float32)
+    pa_b = jnp.full((H,), 0.87, jnp.float32)
+    g_pre = jnp.full((H,), 1.04, jnp.float32)
+    g_exp = jnp.full((H_PRE,), 0.96, jnp.float32)
+    w_pre_base = jnp.asarray((rng.standard_normal((H, H_PRE)) * 0.04).astype(np.float32), dtype=jnp.float8_e4m3fn)
+    s_pre_base = (np.abs(rng.standard_normal((H_PRE,))) * 0.02 + 1e-3).astype(np.float32)
+    w_pre = jnp.concatenate(
+        [w_pre_base[:, :pre_pair_cols] if (r & 1) == 0 else w_pre_base[:, pre_pair_cols:] for r in range(tp)],
+        axis=1,
+    )
+    s_pre = jnp.asarray(
+        np.concatenate(
+            [s_pre_base[:pre_pair_cols] if (r & 1) == 0 else s_pre_base[pre_pair_cols:] for r in range(tp)],
+            axis=0,
+        )
+    )
+    w_rt = jnp.asarray((rng.standard_normal((H, 256)) * 0.03).astype(np.float32), dtype=jnp.bfloat16)
+
+    def _run_prod(parallel_rs: bool, bug_c_oneshot: bool):
+        buf = io.StringIO()
+        with redirect_stdout(buf), redirect_stderr(buf):
+            outs = jax.jit(
+                jax.shard_map(
+                    lambda *a: w8.attn_to_moe_chip_sharded_bridge_jax(
+                        *a,
+                        world_size=tp,
+                        pa_eps=1e-8,
+                        pre_ff_eps=1e-5,
+                        pre_ff_scale_input=True,
+                        router_multiplier=0.5,
+                        pre_exp_eps=1e-5,
+                        pre_exp_scale_input=False,
+                        parallel_rs=parallel_rs,
+                        bug_c_oneshot=bug_c_oneshot,
+                        interpret=ip_race,
+                    ),
+                    mesh=mesh,
+                    in_specs=(
+                        P("model", None), P(None, "model"), P("model", None),
+                        P(), P(), P(), P(), P(None, "model"), P("model"), P(), P(),
+                    ),
+                    out_specs=(P("model", None), P(None, None), P(None, None)),
+                    check_vma=False,
+                )
+            )(st_stacked, gated, wo, s_wo, pa_a, pa_b, g_pre, w_pre, s_pre, w_rt, g_exp)
+        assert "RACE DETECTED" not in buf.getvalue()
+        return outs
+
+    orig_xyz = w8._tp16_parallel_xyz_rs
+    for bc_flag in (False, True):
+        # Compare 1-shot 0-ULP vs baseline 3-hop XYZ RS (bit-exact uint16/uint32 parity + 0 races).
+        with mock.patch.object(
+            w8,
+            "_tp16_parallel_xyz_rs",
+            side_effect=lambda *a, **kw: orig_xyz(*a, **{**kw, "can_wors_1shot": False}),
+        ):
+            st_ref, log_ref, exp_ref = _run_prod(True, bc_flag)
+        st_got, log_got, exp_got = _run_prod(True, bc_flag)
+        st_ref_np = np.asarray(st_ref).reshape(tp, r_pair, H)
+        st_got_np = np.asarray(st_got).reshape(tp, r_pair, H)
+        for c in range(n_chips):
+            r_lim = min(r_pair, max(0, valid - c * r_pair))
+            np.testing.assert_array_equal(
+                st_got_np[2 * c, :r_lim].view(np.uint32), st_got_np[2 * c + 1, :r_lim].view(np.uint32)
+            )
+            np.testing.assert_array_equal(
+                st_got_np[2 * c, :r_lim].view(np.uint32), st_ref_np[2 * c, :r_lim].view(np.uint32)
+            )
+        np.testing.assert_array_equal(
+            np.asarray(log_got)[:valid].view(np.uint32), np.asarray(log_ref)[:valid].view(np.uint32)
+        )
+        np.testing.assert_array_equal(
+            np.asarray(exp_got)[:valid].view(np.uint16), np.asarray(exp_ref)[:valid].view(np.uint16)
+        )
+
+    # Also cross-check against serial RS (`parallel_rs=False`) within float tolerance & verify TPU7x AOT.
+    st_ser, log_ser, exp_ser = _run_prod(False, False)
+    st_ser_np = np.asarray(st_ser).reshape(tp, r_pair, H)
+    st_got0_np = np.asarray(_run_prod(True, False)[0]).reshape(tp, r_pair, H)
+    st_s = np.concatenate([st_ser_np[2 * c] for c in range(n_chips)], axis=0)[:valid]
+    st_g = np.concatenate([st_got0_np[2 * c] for c in range(n_chips)], axis=0)[:valid]
+    assert np.isfinite(st_g).all()
+    np.testing.assert_allclose(st_g, st_s, rtol=3e-2, atol=8e-2)
+    assert float(np.sum(st_g * st_s) / (np.linalg.norm(st_g) * np.linalg.norm(st_s))) >= 0.99999
+
+    from jax.experimental import topologies
+
+    tpu_devs = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2").devices
+    aot_mesh = Mesh(
+        np.array(sorted(tpu_devs, key=lambda d: (d.coords[1], d.coords[0], d.core_on_chip))),
+        ("model",),
+    )
+    aot_in_sp = (
+        P("model", None), P(None, "model"), P("model", None),
+        P(), P(), P(), P(), P(None, "model"), P("model"), P(), P(),
+    )
+    _s = jax.ShapeDtypeStruct
+    aot_shapes = (
+        _s((tp * r_pair, H), jnp.float32),
+        _s((B, H), jnp.bfloat16),
+        _s((tp * g_dim, H), jnp.float8_e4m3fn),
+        _s((H,), jnp.float32),
+        _s((H,), jnp.float32),
+        _s((H,), jnp.float32),
+        _s((H,), jnp.float32),
+        _s((H, tp * pre_pair_cols), jnp.float8_e4m3fn),
+        _s((tp * pre_pair_cols,), jnp.float32),
+        _s((H, 256), jnp.bfloat16),
+        _s((H_PRE,), jnp.float32),
+    )
+    with jax.set_mesh(aot_mesh):
+        aot_sh = tuple(
+            _s(x.shape, x.dtype, sharding=jax.sharding.NamedSharding(aot_mesh, sp))
+            for x, sp in zip(aot_shapes, aot_in_sp)
+        )
+        c_b1 = jax.jit(
+            jax.shard_map(
+                lambda *a: w8.attn_to_moe_chip_sharded_bridge_jax(
+                    *a, world_size=tp, parallel_rs=True, bug_c_oneshot=False, interpret=False
+                ),
+                mesh=aot_mesh,
+                in_specs=aot_in_sp,
+                out_specs=(P("model", None), P(None, None), P(None, None)),
+                check_vma=False,
+            )
+        ).trace(*aot_sh).lower(lowering_platforms=("tpu",)).compile()
+        assert "tpu_custom_call" in c_b1.as_text()
+
+    # Guard verification: skip_barrier_signal/wait and r_pair==16 keep original paths.
+    core_src = inspect.getsource(w8._run_chip_b1_vmem_core)
+    assert "not skip_barrier_signal" in core_src
+    assert "not skip_barrier_wait" in core_src
+    assert "elif r_pair == 16:" in core_src
+
+
 def test_tp16_parallel_xyz_rs_large_batch_interpret_and_aot():
     """Verify generalized TP=16 parallel XYZ RS across r_pair in (16, 32, 48) (B=128/256/384)."""
     import jax
