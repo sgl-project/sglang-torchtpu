@@ -912,13 +912,13 @@ def _bitonic_n_tiles(
     start_k: int = 0,
     end_k: int | None = None,
 ):
-    """Bitonic sort/merge over `n_tiles` (`8` or `16`) `(8, 128)` VREG tiles."""
+    """Bitonic sort/merge over power-of-2 `n_tiles` (`2`, `4`, `8`, or `16`) `(8, 128)` VREG tiles."""
     from jax import lax
     import jax.numpy as jnp
     from jax.experimental.pallas import tpu as pltpu
 
     if end_k is None:
-        end_k = 13 if n_tiles == 8 else 14
+        end_k = 10 + (n_tiles.bit_length() - 1)
     r8 = lax.broadcasted_iota(jnp.int32, (8, 128), 0)
     lane = lax.broadcasted_iota(jnp.int32, (8, 128), 1)
     lane_masks = tuple((lane & jnp.int32(1 << b)) != 0 for b in range(7))
@@ -1090,7 +1090,7 @@ def _bitonic_n_tiles_lowreg(
     from jax.experimental.pallas import tpu as pltpu
 
     if end_k is None:
-        end_k = 13 if n_tiles == 8 else 14
+        end_k = 10 + (n_tiles.bit_length() - 1)
     r8 = lax.broadcasted_iota(jnp.int32, (8, 128), 0)
     lane = lax.broadcasted_iota(jnp.int32, (8, 128), 1)
 

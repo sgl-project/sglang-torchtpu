@@ -2428,7 +2428,7 @@ def _finalize_topk_prune_and_ag(
         if topk == 8 and (t_local * topk) % 128 == 0:
             tk_p = tk_u8_all.reshape(-1, 128)
             rows_p = int(tk_p.shape[0])
-            if (ep_sz_ag == 16 and rows_p >= 96 and rows_p % 32 == 0) or (
+            if (ep_sz_ag == 16 and rows_p >= 64 and rows_p % 32 == 0) or (
                 ep_sz_ag == 8 and rows_p == 128
             ):
                 from sglang_tpu.kernels.xor1_bridge_all_gather import (
@@ -2552,6 +2552,7 @@ def _allow_fused_qblock_sortfree_route(
     eff_hoist_routing: bool,
     check_smem_fb_rep_cap: bool = False,
     allow_t1024: bool = False,
+    allow_ep8_t1024: bool = False,
 ) -> bool:
     """Gate `pallas_fused_qblock_sortfree_route` on macro alignment, topk/EP, and sortfree flags."""
     if (
@@ -2564,7 +2565,7 @@ def _allow_fused_qblock_sortfree_route(
         or pallas_sf_rt < 1
         or not sortfree_prefill
         or compact_local_sort != 1
-        or ep_size != 16
+        or (ep_size != 16 and not (allow_ep8_t1024 and ep_size == 8 and t_tok == 1024))
         or topk != 8
         or (t_tok == 1024 and not allow_t1024)
         or num_base_local not in (16, 32)
@@ -3261,6 +3262,7 @@ def fused_moe_full_bridge_and_ffn(
                 quantum=_rt_quantum,
                 eff_hoist_routing=eff_hoist_routing,
                 allow_t1024=True,
+                allow_ep8_t1024=True,
             )
             if _use_fused_qbsf_rt:
                 from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels.routing_pallas import (
@@ -3271,6 +3273,7 @@ def fused_moe_full_bridge_and_ffn(
                     int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS.get() or 0) >= 2
                     and (ep_size * t_local) > (4096 // max(1, topk))
                 )
+                _ep8_8k_rt = ep_size == 8 and t_local == 1024
                 inv_p, _gs_rt, _gst_rt, _trecv_rt, _rc_rt, _ck_rt = (
                     pallas_fused_qblock_sortfree_route(
                         u8_global,
@@ -3291,6 +3294,8 @@ def fused_moe_full_bridge_and_ffn(
                         compact_rotate_rs=_rot_rt,
                         skip_sentinel_bucket=True,
                         return_rank_cnts=False,
+                        bitonic_stage_a=_ep8_8k_rt,
+                        fast_stage_b=(t_local == 1024),
                     )
                 )
                 _pallas_counts_slot[0] = (_gs_rt, _gst_rt, _trecv_rt, _ck_rt)
