@@ -16716,6 +16716,129 @@ def test_w68_b64_tp8_tp16_xk_pair_and_guards():
     assert (True, 128, 640) in calls_128 and (True, 128, 512) in calls_128, calls_128
 
 
+def test_w69_fp8_w8_slice_bm16_tn1024_and_guards():
+    """Verify dec-moe-w69: _dot_fp8_w8_slice_to_ref uses tn=1024 at bm==16 for n_cols>2048 (4096) + 0-ULP + guards."""
+    import gc
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, PartitionSpec as P
+
+    from sglang_tpu.kernels import decode_collective_bridges_w8 as w8
+
+    interp_p = pltpu.InterpretParams(
+        detect_races=True,
+        **({"uninitialized_memory": "nan"} if "uninitialized_memory" in pltpu.InterpretParams.__annotations__ else {}),
+    )
+    rng = np.random.default_rng(20260069)
+    x = jnp.asarray(rng.normal(0.0, 0.25, (16, 1024)).astype(np.float32), jnp.bfloat16)
+    w = jnp.asarray(rng.normal(0.0, 0.25, (1024, 4096)).astype(np.float32), jnp.float8_e4m3fn)
+    sc = jnp.asarray(rng.uniform(0.01, 0.05, (4096,)).astype(np.float32), jnp.float32)
+
+    def _run_slice_call(n_r: int, *, tn_ref: bool):
+        x_in = x[:n_r, :]
+
+        def _kern(xr, wr, sr, out_r):
+            if tn_ref:
+                for c0 in range(0, 4096, 256):
+                    acc = jnp.dot(xr[...], wr[:, pl.ds(c0, 256)], preferred_element_type=jnp.float32)
+                    out_r[:, pl.ds(c0, 256)] = (acc * sr[pl.ds(c0, 256)].reshape(1, 256)).astype(jnp.bfloat16)
+            else:
+                w8._dot_fp8_w8_slice_to_ref(xr, 0, wr, sr, 0, out_r, 0, 0, n_r=n_r, n_cols=4096, align=16)
+
+        return pl.pallas_call(
+            _kern,
+            out_shape=jax.ShapeDtypeStruct((n_r, 4096), jnp.bfloat16),
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=0,
+                in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)] * 3,
+                out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+            ),
+            interpret=interp_p,
+        )(x_in, w, sc)
+
+    ref_16 = np.asarray(_run_slice_call(16, tn_ref=True))
+    got_16 = np.asarray(_run_slice_call(16, tn_ref=False))
+    assert np.all(np.isfinite(got_16.astype(np.float32)))
+    assert np.array_equal(ref_16.view(np.uint16), got_16.view(np.uint16))
+
+    # TPU7x AOT tile-width verification: bm=16 (r_pair=16 -> TP=8 B=64 / TP=16 B=128) uses tn=1024;
+    # guards bm=8 (TP=16 B=64) and bm=32 (TP=8 B=128) stay on tn=256.
+    tpu_221 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
+    mesh8 = Mesh(np.array(sorted(tpu_221, key=lambda d: (d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    tpu_222 = topologies.get_topology_desc("tpu7x:2x2x2", platform="tpu").devices
+    mesh16 = Mesh(
+        np.array(sorted(tpu_222, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))),
+        ("model",),
+    )
+    orig_dot = jnp.dot
+    orig_slice = w8._dot_fp8_w8_slice_to_ref
+
+    def _trace_b1_wpre_tns(tp: int, B: int):
+        mesh = mesh8 if tp == 8 else mesh16
+        H = 8192
+        o_in = H // tp
+        pre_c = H // 2
+        dot_tns = []
+        in_slice = [False]
+
+        def _spy_slice(*args, **kwargs):
+            in_slice[0] = True
+            try:
+                return orig_slice(*args, **kwargs)
+            finally:
+                in_slice[0] = False
+
+        def _spy_jnp_dot(a, b, *args, **kwargs):
+            if in_slice[0] and len(a.shape) == 2 and len(b.shape) == 2 and b.shape[0] == H:
+                dot_tns.append((int(a.shape[0]), int(b.shape[1])))
+            return orig_dot(a, b, *args, **kwargs)
+
+        b1_args = (
+            jnp.zeros((tp * (B // (tp // 2)), H), jnp.float32),
+            jnp.zeros((B, o_in), jnp.bfloat16),
+            jnp.zeros((o_in, H), jnp.float8_e4m3fn),
+            jnp.ones((H,), jnp.float32),
+            jnp.ones((H,), jnp.float32),
+            jnp.ones((H,), jnp.float32),
+            jnp.ones((H,), jnp.float32),
+            jnp.zeros((H, pre_c), jnp.float8_e4m3fn),
+            jnp.ones((pre_c,), jnp.float32),
+            jnp.zeros((H, 256), jnp.bfloat16),
+            jnp.ones((H,), jnp.float32),
+        )
+        in_sp = (P("model", None),) + (P(),) * 10
+        out_sp = (P("model", None), P(), P())
+        with (
+            mock.patch.object(w8, "_dot_fp8_w8_slice_to_ref", side_effect=_spy_slice),
+            mock.patch.object(jnp, "dot", side_effect=_spy_jnp_dot),
+            jax.set_mesh(mesh),
+        ):
+            comp = jax.jit(jax.shard_map(
+                lambda *a: w8.attn_to_moe_chip_sharded_bridge_jax(*a, world_size=tp),
+                mesh=mesh, in_specs=in_sp, out_specs=out_sp, check_vma=False,
+            )).trace(*b1_args).lower(lowering_platforms=("tpu",)).compile()
+            assert "tpu_custom_call" in comp.as_text()
+            del comp
+        jax.clear_caches()
+        gc.collect()
+        return dot_tns
+
+    tns_tp8_b64 = _trace_b1_wpre_tns(8, 64)
+    assert (16, 1024) in tns_tp8_b64 and (16, 256) not in tns_tp8_b64, tns_tp8_b64
+    tns_tp16_b128 = _trace_b1_wpre_tns(16, 128)
+    assert (16, 1024) in tns_tp16_b128 and (16, 256) not in tns_tp16_b128, tns_tp16_b128
+    tns_tp16_b64 = _trace_b1_wpre_tns(16, 64)
+    assert (8, 256) in tns_tp16_b64 and (8, 1024) not in tns_tp16_b64, tns_tp16_b64
+    tns_tp8_b128 = _trace_b1_wpre_tns(8, 128)
+    assert (32, 256) in tns_tp8_b128 and (32, 512) not in tns_tp8_b128, tns_tp8_b128
+
+
 
 def test_wave66_w80_kn_y1_y3a_2g_and_statx_fallback():
     """Verify w80: Y1+Y3a_2g shared swabatch Interpret parity (0 races), K=60 IMEM bounds, and statx 1/16 fallback."""

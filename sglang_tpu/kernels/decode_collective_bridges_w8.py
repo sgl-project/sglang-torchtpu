@@ -2133,6 +2133,8 @@ def _dot_fp8_w8_slice_to_ref(
         if tiles:
             for cn, tn in tiles:
                 _dot_tile(cn, tn)
+        elif max_tn == 1024 and bm == 16 and n_cols % max_tn == 0:
+            _fori_strips(n_cols, max_tn, lambda cn: _dot_tile(cn, max_tn))
         elif n_cols % (4 * _DOT_TN) == 0:
             def _n_quad(c4):
                 for sub in range(0, 4 * _DOT_TN, _DOT_TN):
