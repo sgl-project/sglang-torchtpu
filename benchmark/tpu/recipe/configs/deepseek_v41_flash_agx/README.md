@@ -17,6 +17,21 @@
     python3 -m benchmark.tpu.launch_server \
         --config recipe/configs/deepseek_v41_flash_agx/deepseek_v41_flash_dspark_c64.py
 
+## Rust TreeCore
+
+Every recipe requires the Rust radix TreeCore
+(`SGLANG_TPU_DSV41_RUST_TREE_CORE_REQUIRED=1`): startup fails instead of falling
+back to the Python TreeCore, and each rank logs `Tree Core: RustTpuTreeCore`.
+The release TPU image (`docker/tpu.Dockerfile`) builds the extension from
+`rust/sglang-radix-tree` against its own torch. A custom image must build it
+the same way, from an SGLang checkout with that image's torch installed and the
+Rust toolchain pinned in `rust/rust-toolchain.toml` on `PATH`:
+
+    python3 scripts/tpu/build_rust_tree_core.py
+
+This writes the module into the installed `sglang.srt.mem_cache.rust_tree_core`
+package.
+
 ## Session affinity (`affinity_proxy.py`)
 
 With attention DP every rank keeps its own radix cache, so an agentic session must

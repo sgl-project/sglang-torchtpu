@@ -17,8 +17,10 @@ How: tree values never live on the TPU. They are slices of the host
      default ``rust`` selection to it under SGLANG_TPU_DSV41_RUST_TREE_CORE=1,
      after the registry's own compatibility checks pass for the host device.
      Selecting ``rust_tpu`` by SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND also works.
-     TPU images carry no Rust toolchain: SGLANG_TPU_DSV41_RUST_TREE_CORE_EXTENSION
-     names a prebuilt extension file to import instead.
+     The release TPU image builds the extension at image build time
+     (scripts/tpu/build_rust_tree_core.py) and carries no Rust toolchain;
+     SGLANG_TPU_DSV41_RUST_TREE_CORE_EXTENSION optionally names another prebuilt
+     extension file to import instead.
 Upstream PR or issue: none.
 Remove when: the Rust adapter takes its core device from the req_to_token table,
      as the Python TreeCore does.
@@ -82,8 +84,8 @@ def _with_core_device(params: CacheInitParams, device: torch.device):
 
 def load_prebuilt_extension() -> Optional[str]:
     """Import the extension file SGLANG_TPU_DSV41_RUST_TREE_CORE_EXTENSION
-    names as the TreeCore's module (TPU images carry no Rust toolchain to build
-    it); an error message when it cannot, None when loaded or unset."""
+    names as the TreeCore's module, over the one the image built; an error
+    message when it cannot, None when loaded or unset."""
     path = tpu_envs.SGLANG_TPU_DSV41_RUST_TREE_CORE_EXTENSION.get()
     if not path:
         return None

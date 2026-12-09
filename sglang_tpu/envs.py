@@ -701,8 +701,8 @@ class TpuEnvs:
     # DSV4.1: the upstream Rust radix TreeCore with its native core on the host
     # (sglang_tpu/rust_tree_core.py) instead of the Python TreeCore.
     SGLANG_TPU_DSV41_RUST_TREE_CORE = EnvBool(False)
-    # A prebuilt mem_cache extension file (for the image's Python and torch) to import
-    # as the Rust TreeCore module; TPU images carry no Rust toolchain to build it.
+    # Optional: a prebuilt mem_cache extension file (for the image's Python and torch)
+    # to import as the Rust TreeCore module instead of the one the image built.
     SGLANG_TPU_DSV41_RUST_TREE_CORE_EXTENSION = EnvStr(None)
     # Refuse the prebuilt extension unless its sha256 matches (pin the staged file).
     # Required whenever _EXTENSION is set: an unpinned extension is refused.

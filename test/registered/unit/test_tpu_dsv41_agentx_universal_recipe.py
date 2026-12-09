@@ -88,6 +88,28 @@ class TestUniversalRecipes(unittest.TestCase):
                 excepted = keys & set(universal.UNIVERSAL_EXCEPTIONS[name])
                 self.assertIn(excepted, (set(), keys))
 
+    def test_rust_tree_core_comes_from_the_image(self):
+        # The release TPU image builds the extension; no recipe names a file.
+        self.assertEqual(
+            universal.RUST_TREE_CORE_RUNTIME_ENV,
+            {
+                "SGLANG_TPU_DSV41_RUST_TREE_CORE": "1",
+                "SGLANG_TPU_DSV41_RUST_TREE_CORE_REQUIRED": "1",
+            },
+        )
+        recipe_dir = ROOT / PACKAGE.replace(".", "/")
+        for path in sorted(recipe_dir.glob("deepseek_v41_flash_dspark_c*.py")):
+            with self.subTest(recipe=path.stem):
+                module = importlib.import_module(f"{PACKAGE}.{path.stem}")
+                env = module.CONFIG["runtime_env"]
+                self.assertFalse(
+                    [
+                        k
+                        for k in env
+                        if k.startswith("SGLANG_TPU_DSV41_RUST_TREE_CORE_EXT")
+                    ]
+                )
+
     def test_every_exception_has_a_reason(self):
         for name in RECIPES:
             _recipe(name)

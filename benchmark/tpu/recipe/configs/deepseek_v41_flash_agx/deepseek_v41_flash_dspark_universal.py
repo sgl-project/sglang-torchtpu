@@ -148,20 +148,14 @@ UNIVERSAL_SERVER_ARGS: dict = {
 }
 
 RUST_TREE_CORE_RUNTIME_ENV: dict[str, str] = {
-    # Rust radix TreeCore on the host (exact). The sha-pinned extension ships at
-    # the path below in the TPU image; an image without it needs the .so staged
-    # in the job payload and _EXTENSION overridden to /payload/<file>. _REQUIRED
-    # fails startup instead of serving on the Python TreeCore (the server logs
-    # "Tree Core: RustTpuTreeCore" on each rank). This build carries the
+    # Rust radix TreeCore on the host (exact). The release TPU image builds the
+    # extension from rust/sglang-radix-tree against its own torch; a custom image
+    # must do the same (scripts/tpu/build_rust_tree_core.py). _REQUIRED fails
+    # startup instead of falling back to the Python TreeCore (the server logs
+    # "Tree Core: RustTpuTreeCore" on each rank). The extension carries the
     # held-match touch API that SGLANG_TPU_CALC_PRIORITY_HELD_MATCH uses.
     "SGLANG_TPU_DSV41_RUST_TREE_CORE": "1",
     "SGLANG_TPU_DSV41_RUST_TREE_CORE_REQUIRED": "1",
-    "SGLANG_TPU_DSV41_RUST_TREE_CORE_EXTENSION": (
-        "/opt/sglang-rust-tree-core-fixa/mem_cache.cpython-312-x86_64-linux-gnu.so"
-    ),
-    "SGLANG_TPU_DSV41_RUST_TREE_CORE_EXTENSION_SHA256": (
-        "277016365ec6bcec60ea133faf1ff31cc392e6015173246b7bcdd732815a043d"
-    ),
 }
 UNIVERSAL_RUNTIME_ENV.update(RUST_TREE_CORE_RUNTIME_ENV)
 
