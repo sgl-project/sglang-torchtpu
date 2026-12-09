@@ -1277,6 +1277,21 @@ def _stationary_q_v2_process(
                     )
 
             if use_mk128 and (not use_unroll_up or (use_bd4_sq1_fast and num_s > 16)):
+                if use_bd4_sq1_fast and use_unroll_up and num_s > 16:
+                    unroll_k = (
+                        8
+                        if (num_s % 8 == 0)
+                        else (4 if (num_s % 4 == 0) else 1)
+                    )
+                    if unroll_k > 1:
+                        @pl.loop(0, num_s // unroll_k, unroll=False)
+                        def _up_mk_bd4_u(sg):
+                            s0 = unroll_k * sg
+                            for sub in range(unroll_k):
+                                _emit_bd4_slice(s0 + sub)
+
+                        return
+
                 @pl.loop(0, num_s, unroll=False)
                 def _up_mk_bd4(s_loc):
                     _emit_bd4_slice(s_loc)
