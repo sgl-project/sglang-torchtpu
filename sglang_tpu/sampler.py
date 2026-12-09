@@ -7,12 +7,13 @@ from __future__ import annotations
 import functools
 import logging
 from dataclasses import replace
-from typing import NamedTuple, Optional
+from typing import List, NamedTuple, Optional
 
 import torch
 
 from sglang.srt.compilation.compiled_op import compiled_op
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+from sglang.srt.layers.logprob_processor import LogprobResult, OutputLogprobProcessor
 from sglang.srt.layers.sampler import (
     SYNC_TOKEN_IDS_ACROSS_TP,
     Sampler,
@@ -503,6 +504,50 @@ class _DeviceParamCache:
         return replace(info, sampling_params_on_cpu=False, **params)
 
 
+def _sampled_token_logprobs(
+    logprobs: torch.Tensor, batch_next_token_ids: torch.Tensor
+) -> torch.Tensor:
+    """Gather each row's sampled-token logprob, clamped like the full-row path.
+
+    The clamp is elementwise, so clamping after the gather returns the values
+    the full-vocabulary clamp would; the region runs as one program.
+    """
+    with fused_eager_ops(logprobs.device.type == "tpu") as fused:
+        token_logprobs = (
+            torch.gather(logprobs, 1, batch_next_token_ids.view(-1, 1))
+            .squeeze(1)
+            .clamp(min=torch.finfo(logprobs.dtype).min)
+        )
+    if fused:
+        submit((token_logprobs,))
+    return token_logprobs
+
+
+class TpuOutputLogprobProcessor(OutputLogprobProcessor):
+    """Serve sampled-token-only logprob requests with one program per step.
+
+    The base path clamps the whole [bs, vocab] row and gathers with a fresh
+    arange; each op is its own eager program on the scheduler thread.
+    """
+
+    def compute_logprobs(
+        self,
+        logprobs: torch.Tensor,
+        top_logprobs_nums: List[int],
+        token_ids_logprobs: List[List[int]],
+        batch_next_token_ids: torch.Tensor,
+    ) -> LogprobResult:
+        if any(x > 0 for x in top_logprobs_nums) or any(
+            x is not None for x in token_ids_logprobs
+        ):
+            return super().compute_logprobs(
+                logprobs, top_logprobs_nums, token_ids_logprobs, batch_next_token_ids
+            )
+        return LogprobResult(
+            token_logprobs=_sampled_token_logprobs(logprobs, batch_next_token_ids)
+        )
+
+
 class TpuSampler(Sampler):
     """Consume a pre-gather global TopK for eligible TPU sampling batches.
     Every other batch delegates to the full-vocabulary sampler implementation."""
@@ -510,6 +555,7 @@ class TpuSampler(Sampler):
     def __init__(self):
         super().__init__()
         self._device_params = _DeviceParamCache()
+        self.output_logprob_processor = TpuOutputLogprobProcessor()
 
     def forward(
         self,

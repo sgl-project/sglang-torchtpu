@@ -3,11 +3,17 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+from parameterized import parameterized
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.logprob_processor import OutputLogprobProcessor
 from sglang.srt.layers.sampler import sampling_from_probs_torch
 from sglang.test.ci.ci_register import register_tpu_ci
-from sglang_tpu.sampler import TpuSampler, sample_exponential_race
+from sglang_tpu.sampler import (
+    TpuOutputLogprobProcessor,
+    TpuSampler,
+    sample_exponential_race,
+)
 
 register_tpu_ci(est_time=10, suite="stage-a-test-tpu-unit", chips=1)
 
@@ -130,6 +136,70 @@ class TestTokenSynchronizationContract(unittest.TestCase):
             )
         group.broadcast.assert_not_called()
         self.assertEqual(tokens.tolist(), [7])
+
+
+def _tpu_available() -> bool:
+    try:
+        import torch_tpu  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def _logprobs(device: str) -> tuple[torch.Tensor, torch.Tensor]:
+    torch.manual_seed(0)
+    logprobs = torch.log_softmax(torch.randn(5, 97), dim=-1)
+    # A zero probability gives -inf, which both paths must clamp to finfo.min.
+    logprobs[1, 3] = -torch.inf
+    token_ids = torch.tensor([0, 3, 50, 96, 7], dtype=torch.int64)
+    return logprobs.to(device), token_ids.to(device)
+
+
+class TestTpuOutputLogprobProcessor(unittest.TestCase):
+    @parameterized.expand(["cpu", "tpu"])
+    def test_sampled_token_only_matches_the_base_processor(self, device):
+        if device == "tpu" and not _tpu_available():
+            self.skipTest("torch_tpu is not installed")
+        logprobs, token_ids = _logprobs(device)
+        expected = OutputLogprobProcessor().compute_logprobs(
+            logprobs.clone(), [0] * 5, [None] * 5, token_ids
+        )
+        result = TpuOutputLogprobProcessor().compute_logprobs(
+            logprobs, [0] * 5, [None] * 5, token_ids
+        )
+        self.assertTrue(
+            torch.equal(result.token_logprobs.cpu(), expected.token_logprobs.cpu())
+        )
+        self.assertEqual(
+            result.token_logprobs[1].item(), torch.finfo(logprobs.dtype).min
+        )
+        self.assertIsNone(result.top_logprobs_val)
+        self.assertIsNone(result.token_ids_logprobs_val)
+
+    @parameterized.expand(
+        [
+            ("top_logprobs", [0, 2, 0, 0, 0], [None] * 5),
+            ("token_ids_logprobs", [0] * 5, [None, [1, 2], None, None, None]),
+        ]
+    )
+    def test_other_logprob_requests_keep_the_base_path(
+        self, _name, top_nums, token_id_lists
+    ):
+        logprobs, token_ids = _logprobs("cpu")
+        with patch.object(
+            OutputLogprobProcessor,
+            "compute_logprobs",
+            autospec=True,
+            return_value="base",
+        ) as base:
+            processor = TpuOutputLogprobProcessor()
+            result = processor.compute_logprobs(
+                logprobs, top_nums, token_id_lists, token_ids
+            )
+        base.assert_called_once_with(
+            processor, logprobs, top_nums, token_id_lists, token_ids
+        )
+        self.assertEqual(result, "base")
 
 
 if __name__ == "__main__":
