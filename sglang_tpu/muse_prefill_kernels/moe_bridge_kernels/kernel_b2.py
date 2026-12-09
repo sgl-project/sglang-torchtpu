@@ -1154,47 +1154,52 @@ def dequant_single_gmm_layout(
 ) -> jax.Array:
     """Single-pass packed-bf16-scale dequant of `int8[ep, t_local, 4224]` -> `bf16[ep, t_local, 32, 128]`.
 
-    Row-tiled over `(ep_sz, t_local // row_tile)` (`row_tile <= 512`, <= 12.1 MiB VMEM) so
-    `FUSED_B1_B2=2` (1-pass `wp_fp8`) compiles cleanly without `e1001` ScopedVmemOom at T=16k..64k!
+    Flattens `(ep_sz, t_local)` into contiguous rows and tiles by `row_tile <= 512`
+    with `c_step=1024` (when divisible, else `256`) to cut Pallas grid launch and
+    sublane-store overhead on short contexts (`1K`, `8K`) while bounding VMEM <= 12.1 MiB.
     """
     ep_sz, t_loc, raw_cols = ag_i8_3d.shape
     hidden_sz = raw_cols - LANE
-    row_tile = _select_dequant_row_tile(t_loc, 512)
-    num_rt = t_loc // row_tile
+    total_rows = ep_sz * t_loc
+    row_tile = _select_dequant_row_tile(total_rows, 512)
+    num_rt = total_rows // row_tile
+    c_step = 1024 if hidden_sz % 1024 == 0 else 256
+    t_step = 128 if row_tile >= 128 and row_tile % 128 == 0 else row_tile
+    ag_2d = ag_i8_3d.reshape(total_rows, raw_cols)
 
     def _k_single(i8_ref, dst_out_ref):
-        for t_blk in range(row_tile // 128):
-            r0, r1 = t_blk * 128, (t_blk + 1) * 128
-            ps = i8_ref[0, r0:r1, hidden_sz : hidden_sz + LANE]
+        for t_blk in range(row_tile // t_step):
+            r0, r1 = t_blk * t_step, (t_blk + 1) * t_step
+            ps = i8_ref[r0:r1, hidden_sz : hidden_sz + LANE]
             lo_u16 = ps[:, 0:1].astype(jnp.int32) & jnp.int32(0xFF)
             hi_u16 = (ps[:, 64:65].astype(jnp.int32) & jnp.int32(0xFF)) << 8
-            sc_128x1 = jax.lax.bitcast_convert_type(
+            sc_t = jax.lax.bitcast_convert_type(
                 (lo_u16 | hi_u16).astype(jnp.uint16), jnp.bfloat16
             )
-            for c_blk in range(hidden_sz // 256):
-                c0, c1 = c_blk * 256, (c_blk + 1) * 256
-                val = i8_ref[0, r0:r1, c0:c1].astype(jnp.bfloat16) * sc_128x1
-                dst_out_ref[0, r0:r1, c0 // 128 : c1 // 128, :] = val.reshape(
-                    128, 2, 128
+            for c_blk in range(hidden_sz // c_step):
+                c0, c1 = c_blk * c_step, (c_blk + 1) * c_step
+                val = i8_ref[r0:r1, c0:c1].astype(jnp.bfloat16) * sc_t
+                dst_out_ref[r0:r1, c0 // 128 : c1 // 128, :] = val.reshape(
+                    t_step, c_step // 128, 128
                 )
 
     return pl.pallas_call(
         _k_single,
         out_shape=jax.ShapeDtypeStruct(
-            (ep_sz, t_loc, hidden_sz // 128, 128), jnp.bfloat16
+            (total_rows, hidden_sz // 128, 128), jnp.bfloat16
         ),
-        grid=(ep_sz, num_rt),
-        in_specs=[pl.BlockSpec((1, row_tile, raw_cols), lambda r, rt: (r, rt, 0))],
+        grid=(num_rt,),
+        in_specs=[pl.BlockSpec((row_tile, raw_cols), lambda rt: (rt, 0))],
         out_specs=pl.BlockSpec(
-            (1, row_tile, hidden_sz // 128, 128), lambda r, rt: (r, rt, 0, 0)
+            (row_tile, hidden_sz // 128, 128), lambda rt: (rt, 0, 0)
         ),
         compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("parallel", "parallel"),
+            dimension_semantics=("parallel",),
             disable_bounds_checks=True,
             vmem_limit_bytes=32 * 1024 * 1024,
         ),
         name="dequant_single_gmm_layout_psc",
-    )(ag_i8_3d)
+    )(ag_2d).reshape(ep_sz, t_loc, hidden_sz // 128, 128)
 
 
 def dequant_into_half_packed_1way(
