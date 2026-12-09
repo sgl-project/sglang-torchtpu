@@ -2,22 +2,19 @@
 
 from __future__ import annotations
 
-from array import array
+import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import torch
 
-from sglang.srt.disaggregation import decode_schedule_batch_mixin
 from sglang.srt.mem_cache.kv.state_storage import write_mamba_index_mapping
-from sglang.srt.sampling.sampling_params import SamplingParams
-from sglang.srt.server_args import ServerArgs
-from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.attention_gdn_pallas import TpuGDNAttnBackend
-from sglang_tpu.experimental.sampling.sampling_batch_info import HostPaddedSamplingInfo
 from sglang_tpu.host_metadata_cache import HostMetadataCache
-from sglang_tpu.mamba_pool import AT_SLOT
+
+register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
 
 class TestMambaMappingCpuMirror(CustomTestCase):
@@ -67,11 +64,8 @@ class TestMambaMappingCpuMirror(CustomTestCase):
             torch.tensor([15], dtype=torch.int64),
             cpu_mapping=cpu_map,
         )
-        _, slots_i32_3 = backend._slot_indices(
-            req_rows, req_pool_indices_cpu=req_rows
-        )
+        _, slots_i32_3 = backend._slot_indices(req_rows, req_pool_indices_cpu=req_rows)
         self.assertEqual(slots_i32_3.tolist(), [10, 15, 0, 0])
-
 
 
 if __name__ == "__main__":

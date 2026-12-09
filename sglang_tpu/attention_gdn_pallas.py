@@ -50,7 +50,6 @@ from sglang.srt.runtime_context import (
 from sglang_tpu.attention_flywheel import FLYWHEEL_BACKEND
 from sglang_tpu.attention_flywheel_gdn import build_flywheel_gdn_op
 from sglang_tpu.host_metadata_cache import HostMetadataCache
-from sglang_tpu.host_upload import device_scalar
 from sglang_tpu.mamba_pool import AT_SLOT
 
 if TYPE_CHECKING:
