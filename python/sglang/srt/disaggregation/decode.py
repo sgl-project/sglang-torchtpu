@@ -5660,7 +5660,25 @@ class SchedulerDisaggregationDecodeMixin:
         self.disagg_decode_transfer_queue.resolve_deferred_releases()
         # Before the retraction gate below, so a deferred publish never waits on it.
         self.disagg_decode_prealloc_queue.publish_pending_destinations()
-        self.disagg_decode_transfer_queue.publish_pending_metadata()
+        # On TPU with active running requests (curr_alive > 0), process_decode_queue
+        # forces poll_now=True and defers _move_transferred_requests() into the
+        # post-launch TPU shadow, where move_transferred_with_outcomes() already
+        # calls publish_pending_metadata(polls) reusing its polls. Skip the
+        # redundant pre-launch batched_raiden_poll + Gloo all_reduce_flags here.
+        defer_transfer_tpu = bool(
+            _is_tpu
+            and defer_prealloc
+            and self.disagg_decode_transfer_queue.queue
+            and (
+                self._should_defer_decode_transfer()
+                if hasattr(self, "_should_defer_decode_transfer")
+                else SchedulerDisaggregationDecodeMixin._should_defer_decode_transfer(
+                    self
+                )
+            )
+        )
+        if not defer_transfer_tpu:
+            self.disagg_decode_transfer_queue.publish_pending_metadata()
 
         # try to resume retracted requests if there are enough space for another `num_reserved_decode_tokens` decode steps
         self.disagg_decode_prealloc_queue.move_resumed(self.waiting_queue)
