@@ -1422,11 +1422,12 @@ def resolve_b2_ag_wave_schedule(num_steps: int, ep_size: int) -> tuple[int, ...]
     """
     if ep_size == 16:
         fixed_16: dict[int, tuple[int, ...]] = {
-            6: (3, 2, 1),
-            8: (3, 2, 2, 1),
-            12: (3, 3, 3, 2, 1),
+            6: (3, 1, 1, 1),
+            8: (3, 2, 1, 1, 1),
+            12: (3, 3, 2, 2, 1, 1),
             16: (4, 3, 3, 3, 2, 1),
             24: (6, 5, 5, 4, 3, 1),
+            28: (6, 6, 5, 4, 3, 2, 1, 1),
         }
         if num_steps in fixed_16:
             return fixed_16[num_steps]
@@ -1924,7 +1925,16 @@ def pallas_fused_b1_b2_wpool_quant(
         sub_n = 2048 if use_bm256 else 1024
     else:
         strip_w = 256 if use_b12_fast else 2048
-        sub_n = 256
+        sub_n = (
+            1024
+            if (
+                use_in_kernel_ag
+                and ag_ep_size == 16
+                and use_b12_fast
+                and he_dim % 1024 == 0
+            )
+            else 256
+        )
     num_strips = h_dim // strip_w
     ep_sub_n = 256 if use_b12_fast else 1024
     f256_sfx = "_f256" if use_b12_fast else ""
@@ -1989,20 +1999,6 @@ def pallas_fused_b1_b2_wpool_quant(
         in_row0 = (step + m_offset) * bm
         smid_out_row0 = in_row0 if (full_stream_mid or stream_mid_prev is not None) else step * bm
 
-        if use_in_kernel_ag:
-            @pl.when(step == 0)
-            def _ag_entry_barrier():
-                me_b = jax.lax.axis_index(ag_axis_name).astype(jnp.int32)
-                b_sem = pltpu.get_barrier_semaphore()
-                for off_b in range(1, ag_ep_size):
-                    pl.semaphore_signal(
-                        b_sem,
-                        1,
-                        device_id={ag_axis_name: jax.lax.rem(me_b + off_b, ag_ep_size)},
-                        device_id_type=pl.DeviceIdType.MESH,
-                    )
-                pl.semaphore_wait(b_sem, ag_ep_size - 1)
-
         if use_dbl_stream:
             slot = step % 2
             next_slot = 1 - slot
@@ -2048,6 +2044,21 @@ def pallas_fused_b1_b2_wpool_quant(
                 dst_ref=stream_buf_ref,
                 sem=dma_sems.at[0],
             ).start()
+
+        # Signal cross-chip entry barrier after starting step-0 stream DMA; wait only
+        # right before wave-0 p1 so entry skew hides behind Pass 1-4 + quantize.
+        if use_in_kernel_ag:
+            @pl.when(step == 0)
+            def _ag_entry_barrier_sig():
+                me_b = jax.lax.axis_index(ag_axis_name).astype(jnp.int32)
+                b_sem = pltpu.get_barrier_semaphore()
+                for off_b in range(1, ag_ep_size):
+                    pl.semaphore_signal(
+                        b_sem,
+                        1,
+                        device_id={ag_axis_name: jax.lax.rem(me_b + off_b, ag_ep_size)},
+                        device_id_type=pl.DeviceIdType.MESH,
+                    )
 
         # Pass 1 (overlaps with stream_in HBM->VMEM DMA): 64-row sub-tiled post-attn norm variance
         inv_rms_a_parts = []
@@ -2385,9 +2396,19 @@ def pallas_fused_b1_b2_wpool_quant(
                     sem=x_ag_dma_sems.at[x_slot],
                 ).wait()
 
-            # Zero-spill 8-row x 512-col quantization into 3D-compatible [4096, 128] fp8 staging
-            # (4 VREGs f32 compute + 8 VREGs fp8 concat = 12 <= 32 VREGs -> 0 VMEM spills).
-            for m0 in range(0, bm, 8):
+            # Quantize into 3D-compatible [bm * out_grp, 128] fp8 staging:
+            # 32x2048 for static_fp8 (matching non-AG path), 8x512 zero-spill for nvfp4/dynamic.
+            if (
+                use_static_fp8
+                and not use_nvfp4_e2m1
+                and bm % 32 == 0
+                and he_dim % 2048 == 0
+            ):
+                _qm, _qw = 32, 2048
+            else:
+                _qm, _qw = 8, 512
+            _qg = _qw // LANE
+            for m0 in range(0, bm, _qm):
                 if use_nvfp4_e2m1:
                     inv_m_s = inv_rms_pe[m0 : m0 + 8, :] * jnp.float32(emit_nvfp4_s)
                     q_parts = [
@@ -2408,38 +2429,44 @@ def pallas_fused_b1_b2_wpool_quant(
                     ] = jnp.concatenate(q_parts, axis=1).reshape(8 * k_grp, LANE)
                 else:
                     if use_static_fp8:
-                        inv_m = inv_rms_pe[m0 : m0 + 8, :]
+                        inv_m = inv_rms_pe[m0 : m0 + _qm, :]
                         q_parts = [
                             jnp.clip(
                                 u_scratch_ref[
-                                    m0 : m0 + 8, kh * 512 : (kh + 1) * 512
+                                    m0 : m0 + _qm, kh * _qw : (kh + 1) * _qw
                                 ].astype(jnp.float32)
                                 * inv_m
-                                * b2_vecs_ref[1:2, kh * 512 : (kh + 1) * 512],
+                                * b2_vecs_ref[1:2, kh * _qw : (kh + 1) * _qw],
                                 -448.0,
                                 448.0,
                             )
                             .astype(jnp.float8_e4m3fn)
-                            .reshape(8, 4, LANE)
-                            for kh in range(he_dim // 512)
+                            .reshape(_qm, _qg, LANE)
+                            for kh in range(he_dim // _qw)
                         ]
                     else:
-                        inv_m = inv_fp8[m0 : m0 + 8, :]
+                        inv_m = inv_fp8[m0 : m0 + _qm, :]
                         q_parts = [
                             jnp.clip(
-                                u_scratch_ref[m0 : m0 + 8, kh * 512 : (kh + 1) * 512]
+                                u_scratch_ref[
+                                    m0 : m0 + _qm, kh * _qw : (kh + 1) * _qw
+                                ]
                                 * inv_m,
                                 -448.0,
                                 448.0,
                             )
                             .astype(jnp.float8_e4m3fn)
-                            .reshape(8, 4, LANE)
-                            for kh in range(he_dim // 512)
+                            .reshape(_qm, _qg, LANE)
+                            for kh in range(he_dim // _qw)
                         ]
-                    q_blk = jnp.concatenate(q_parts, axis=1)
+                    q_blk = (
+                        q_parts[0]
+                        if len(q_parts) == 1
+                        else jnp.concatenate(q_parts, axis=1)
+                    )
                     x_ag_buf_ref[
-                        x_slot, 0, pl.ds(m0 * out_grp, 8 * out_grp), :
-                    ] = q_blk.reshape(8 * out_grp, LANE)
+                        x_slot, 0, pl.ds(m0 * out_grp, _qm * out_grp), :
+                    ] = q_blk.reshape(_qm * out_grp, LANE)
 
             pltpu.make_async_copy(
                 src_ref=x_ag_buf_ref.at[x_slot],
@@ -2482,7 +2509,16 @@ def pallas_fused_b1_b2_wpool_quant(
             # Launch p1 at each wave's final step after its local HBM DMAs land.
             for _wi, (_we_k, _wk_len) in enumerate(zip(ag_wave_ends, ag_waves)):
                 @pl.when(step == _we_k)
-                def _run_wave_p1(_we=_we_k, _wl=_wk_len, _p1=wave_phases[_wi][0]):
+                def _run_wave_p1(
+                    _we=_we_k,
+                    _wl=_wk_len,
+                    _p1=wave_phases[_wi][0],
+                    _is_w0=(_wi == 0),
+                ):
+                    if _is_w0:
+                        pl.semaphore_wait(
+                            pltpu.get_barrier_semaphore(), ag_ep_size - 1
+                        )
                     if _wl >= 2:
                         pltpu.make_async_copy(
                             src_ref=x_ag_buf_ref.at[other_x_slot],
