@@ -27,6 +27,7 @@ from sglang_tpu.experimental.speculative.spec_ops import (
     gather_future_bucket_state,
     pad_state_rows,
     seed_pd_carry_and_checkpoints,
+    seed_pd_carry_checkpoints_and_dsa,
 )
 from sglang_tpu.host_metadata_cache import HostMetadataCache
 from sglang_tpu.mamba_pool import AT_SLOT
@@ -185,6 +186,27 @@ class TestPdEagerStormFixes(CustomTestCase):
         )
         self.assertEqual(cpu3[:8].tolist(), [1, 2, 0, 0, 3, 4, 0, 0])
 
+        # active_pages slices only the live prefix and invalidates if active_pages grows.
+        req_to_token[1, 32] = 80
+        cpu_short, _ = target_b._get_page_indices_metadata(
+            req_to_token=req_to_token,
+            req_pool_indices=rows,
+            bs=4,
+            pages_per_seq=4,
+            active_pages=2,
+            device=device,
+        )
+        self.assertEqual(cpu_short[:8].tolist(), [1, 2, 0, 0, 3, 4, 0, 0])
+        cpu_wider, _ = target_b._get_page_indices_metadata(
+            req_to_token=req_to_token,
+            req_pool_indices=rows,
+            bs=4,
+            pages_per_seq=4,
+            active_pages=3,
+            device=device,
+        )
+        self.assertEqual(cpu_wider[:8].tolist(), [1, 2, 5, 0, 3, 4, 0, 0])
+
     def test_gather_future_bucket_state_and_deferred_resolve(self):
         output_tokens_buf = torch.tensor([999, 10, 20, 30, 40], dtype=torch.int64)
         new_seq_lens_buf = torch.tensor([888, 5, 6, 7, 8], dtype=torch.int32)
@@ -280,3 +302,17 @@ class TestPdEagerStormFixes(CustomTestCase):
         self.assertEqual(int(new_offsets[3]), AT_SLOT)
         self.assertEqual(int(new_offsets[6]), AT_SLOT)
         self.assertEqual(int(new_offsets[1]), 3)
+
+        dsa_table = torch.full((8, 4), -1, dtype=torch.int32)
+        dsa_seeds = torch.tensor(
+            [[10, 11, 12, -1], [20, 21, -1, -1], [-1, -1, -1, -1], [-1, -1, -1, -1]],
+            dtype=torch.int32,
+        )
+        c2, o2, d2 = seed_pd_carry_checkpoints_and_dsa(
+            carry, rows, hidden, offsets, mamba_slots, AT_SLOT, dsa_table, dsa_seeds
+        )
+        self.assertEqual(c2[2].tolist(), [1.0, 2.0, 3.0, 4.0])
+        self.assertEqual(int(o2[3]), AT_SLOT)
+        self.assertEqual(d2[2].tolist(), [10, 11, 12, -1])
+        self.assertEqual(d2[5].tolist(), [20, 21, -1, -1])
+        self.assertEqual(d2[1].tolist(), [-1, -1, -1, -1])

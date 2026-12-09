@@ -123,6 +123,25 @@ def seed_pd_carry_and_checkpoints(
 
 
 @compiled_op()
+def seed_pd_carry_checkpoints_and_dsa(
+    carry: torch.Tensor,
+    rows: torch.Tensor,
+    hidden: torch.Tensor,
+    checkpoint_read_offsets: torch.Tensor,
+    mamba_slots: torch.Tensor,
+    at_slot: int,
+    dsa_seed_topk_table: torch.Tensor,
+    dsa_seeds: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fuse PD carry, GDN checkpoint reset, and DSA seed top-k write into one op."""
+    return (
+        carry.index_copy(0, rows, hidden),
+        checkpoint_read_offsets.index_fill(0, mamba_slots, at_slot),
+        dsa_seed_topk_table.index_copy(0, rows, dsa_seeds),
+    )
+
+
+@compiled_op()
 def pad_state_rows(
     bonus_tokens: torch.Tensor,
     seq_lens: torch.Tensor,
