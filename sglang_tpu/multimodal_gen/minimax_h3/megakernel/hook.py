@@ -129,6 +129,9 @@ _LEVER_FLAGS = {
     "wide_kv": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV,
     "wide_kv_online": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV_ONLINE,
     "sum_vouch": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH,
+    "weight_ring_3": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_WEIGHT_RING_3,
+    "uniform_gates": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_UNIFORM_GATES,
+    "xor_bulk": envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_XOR_BULK,
 }
 
 
@@ -754,6 +757,12 @@ class H3MegakernelStack(nn.Module):
         self.__dict__["_structures"] = set()
         self.calls = 0
         self._vouching: _Vouching | None = None
+        # Request-scoped cache for step-invariant onehot and RoPE tables
+        # (enabled between begin_request and end_request, guarded by tensor
+        # identity + _version so any mutation or replacement recomputes).
+        self.__dict__["_cache_step_tables"] = False
+        self.__dict__["_cached_onehot"] = None
+        self.__dict__["_cached_rope"] = None
 
     def _fresh_vouching(self, request_id) -> _Vouching:
         """No heads to try yet: the proven layers only."""
@@ -769,6 +778,9 @@ class H3MegakernelStack(nn.Module):
         """A request's denoise loop starts: whatever an earlier one left is
         dropped, and its first step runs the proven layers only."""
         self._vouching = None
+        self.__dict__["_cache_step_tables"] = True
+        self.__dict__["_cached_onehot"] = None
+        self.__dict__["_cached_rope"] = None
         if self.options.vouch_margin is not None:
             self._vouching = self._fresh_vouching(request_id)
 
@@ -780,6 +792,9 @@ class H3MegakernelStack(nn.Module):
         The op's count has the zero heads of ``pack.padded_heads`` too. Their
         q/k peaks are zero, so every step vouches them: each step after the
         first that kept its try ran as many of them as the last one vouched."""
+        self.__dict__["_cache_step_tables"] = False
+        self.__dict__["_cached_onehot"] = None
+        self.__dict__["_cached_rope"] = None
         vouching, self._vouching = self._vouching, None
         if vouching is None:
             return None
@@ -837,8 +852,39 @@ class H3MegakernelStack(nn.Module):
                 table_shape=shard.table_shape,
                 gather=_all_gather_tables,
             )
-        onehot = pack.table_onehot(combined_indices)
-        cos, sin = pack.rope_tables(cos_sin_cache, self.head_dim)
+        if self._cache_step_tables:
+            cached_oh = self._cached_onehot
+            if (
+                cached_oh is not None
+                and cached_oh[0] is combined_indices
+                and cached_oh[1] == combined_indices._version
+            ):
+                onehot = cached_oh[2]
+            else:
+                onehot = pack.table_onehot(combined_indices)
+                self.__dict__["_cached_onehot"] = (
+                    combined_indices,
+                    combined_indices._version,
+                    onehot,
+                )
+            cached_rope = self._cached_rope
+            if (
+                cached_rope is not None
+                and cached_rope[0] is cos_sin_cache
+                and cached_rope[1] == cos_sin_cache._version
+            ):
+                cos, sin = cached_rope[2], cached_rope[3]
+            else:
+                cos, sin = pack.rope_tables(cos_sin_cache, self.head_dim)
+                self.__dict__["_cached_rope"] = (
+                    cos_sin_cache,
+                    cos_sin_cache._version,
+                    cos,
+                    sin,
+                )
+        else:
+            onehot = pack.table_onehot(combined_indices)
+            cos, sin = pack.rope_tables(cos_sin_cache, self.head_dim)
         # [0, used, total]: rows from used on are trailing padding.
         used = cu_seqlens[1:2].to(torch.int32)
         return onehot, cos, sin, tables, used

@@ -99,6 +99,9 @@ LEVER_SHAPES = {
             "cast_first",
             "step_tables",
             "slab_modulate",
+            "weight_ring_3",
+            "uniform_gates",
+            "xor_bulk",
         )
     },
     "epilogue_chunks": frozenset({(16, 2432), (8, 4864), (2, 19456)}),
@@ -222,6 +225,7 @@ def effective_levers(levers, vouched: bool) -> frozenset:
         levers.discard("sum_vouch")
     if "uniform_adaln" not in levers:
         levers.discard("slab_modulate")
+        levers.discard("uniform_gates")
     return frozenset(levers)
 
 
@@ -281,6 +285,12 @@ def stack_kwargs(
         kwargs["step_tables"] = True
     if "slab_modulate" in on:
         kwargs["slab_modulate"] = True
+    if "weight_ring_3" in on:
+        kwargs["weight_ring"] = 3
+    if "uniform_gates" in on:
+        kwargs["uniform_gates"] = True
+    if "xor_bulk" in on:
+        kwargs["xor_bulk"] = True
     return kwargs
 
 
@@ -398,6 +408,7 @@ def check_structured(
         "modulate_pieces",
         "kv_group",
         "step_tables",
+        "weight_ring",
     )
     for count, rows in sorted(STRUCTURED_SHAPES):
         if count != devices:

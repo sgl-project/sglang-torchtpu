@@ -96,6 +96,32 @@ _CONTRACT_LAST = (((1,), (1,)), ((), ()))  # a @ b.T
 _CONTRACT_FIRST = (((0,), (0,)), ((), ()))  # a.T @ b
 # ``ref.pack_weights``'s arrays, in the kernel's operand order.
 _WEIGHT_ORDER = layout.WEIGHT_ORDER
+# Under bulk_exchange + 3-stage weight ring, phase A sends only 1 / local_heads
+# over ICI (the rest are fast local VMEM->HBM writes into kv_mine), so 6 staging
+# slots suffice and free ~16 MiB of phase A VMEM for the 3rd wqkv ring slot.
+_BULK_RING3_STAGE_SLOTS = 6
+# Physical 2x2 Ghostfish (4-chip, 8-TC) XOR wave schedule for bulk_exchange:
+# TorchTPU host ranks follow Gray-code physical order [0, 1, 4, 5, 6, 7, 2, 3].
+# Wave 0 sends to the intra-chip D2D sibling (^1); waves 1..4 pair Core-0 X
+# hops with Core-1 Y hops (4 X + 4 Y links saturated, 8 unique dsts every wave);
+# waves 5..6 finish the two diagonal passes without collisions.
+_XOR_PEERS_4C = (
+    (1, 6, 7, 2, 3, 4, 5),
+    (0, 3, 2, 7, 6, 5, 4),
+    (3, 4, 5, 0, 1, 6, 7),
+    (2, 1, 0, 5, 4, 7, 6),
+    (5, 2, 3, 6, 7, 0, 1),
+    (4, 7, 6, 3, 2, 1, 0),
+    (7, 0, 1, 4, 5, 2, 3),
+    (6, 5, 4, 1, 0, 3, 2),
+)
+# 2-chip (4-TC) D2D-first wave order: intra-chip sibling (^1) first, then ICI.
+_XOR_PEERS_2C = (
+    (1, 2, 3),
+    (0, 3, 2),
+    (3, 0, 1),
+    (2, 1, 0),
+)
 
 
 # ------------------------------------------------------------------- kernel
@@ -142,9 +168,10 @@ def _stream_pipelined(
     finish: Any,
     prologue: Any = None,
     lead: Any = contextlib.nullcontext,
+    ring: int = 2,
 ) -> None:
-    """A stream of weight tiles through a two-slot ring, each tile's VPU
-    epilogue under the next tile's MXU work.
+    """A stream of weight tiles through a ``ring``-slot circular ring (2 or 3),
+    each tile's VPU epilogue under the next tile's MXU work.
 
     ``fetch(i, slot)`` lists the copies that bring tile ``i`` into ``slot``;
     ``prologue`` runs while the first tile streams. ``compute(i, slot)`` runs
@@ -162,19 +189,21 @@ def _stream_pipelined(
             prologue()
         for copy in fetch(0, 0):
             copy.wait()
-        if tiles > 1:
-            for copy in fetch(1, 1):
+        for ahead in range(1, min(ring, tiles)):
+            for copy in fetch(ahead, ahead):
                 copy.start()
         compute(0, 0)
 
     def step(index: jax.Array, carry: None) -> None:
-        slot = index % 2
+        slot = index % ring
         for copy in fetch(index, slot):
             copy.wait()
 
-        @pl.when(index + 1 < tiles)
+        nxt = index + ring - 1
+
+        @pl.when(nxt < tiles)
         def _next():
-            for copy in fetch(index + 1, 1 - slot):
+            for copy in fetch(nxt, nxt % ring):
                 copy.start()
 
         finish(index - 1)
@@ -195,6 +224,7 @@ def _stream_ahead(
     gate_slots: int = 2,
     lead: Any = contextlib.nullcontext,
     first: tuple[Any, Any] | None = None,
+    ring: int = 2,
 ) -> None:
     """``_stream_pipelined`` for a gated epilogue, its gates a step ahead.
 
@@ -211,7 +241,8 @@ def _stream_ahead(
     buffer ``p``, ``finish(i - 1)`` with buffer ``1 - p``, the ring's wait
     and next start ahead of the two copies; 1 runs ``compute(i)``,
     ``finish(i - 1)``, then ``gates(i)`` into the buffer ``finish`` just
-    read, each copy with its own wait and start (static ring slots).
+    read, each copy with its own wait and start (static ring slots; requires
+    ``ring == 2``).
     ``lead``: as ``_stream_pipelined``'s. ``first``: ``(copies, compute0)``,
     tile 0's weights loaded elsewhere ahead of the stream (``copies``, waited
     here in place of ``fetch(0, 0)``) and its matmul from there.
@@ -225,8 +256,8 @@ def _stream_ahead(
             prologue()
         for copy in fetch(0, 0) if first is None else first[0]:
             copy.wait()
-        if tiles > 1:
-            for copy in fetch(1, 1):
+        for ahead in range(1, min(ring, tiles)):
+            for copy in fetch(ahead, ahead):
                 copy.start()
         if first is None:
             compute(0, 0, 0)
@@ -259,17 +290,20 @@ def _stream_ahead(
             pl.when(odd)(lambda: block(index, 1))
             pl.when(jnp.logical_not(odd))(lambda: block(index, 0))
             return carry
-        slot = index % 2
+        slot = index % ring
+        parity = index % 2
         for copy in fetch(index, slot):
             copy.wait()
 
-        @pl.when(index + 1 < tiles)
+        nxt = index + ring - 1
+
+        @pl.when(nxt < tiles)
         def _next():
-            for copy in fetch(index + 1, 1 - slot):
+            for copy in fetch(nxt, nxt % ring):
                 copy.start()
 
         for p in (0, 1):
-            pl.when(slot == p)(functools.partial(pair, index, slot, p))
+            pl.when(parity == p)(functools.partial(pair, index, slot, p))
         return carry
 
     lax.fori_loop(1, tiles, step, None)
@@ -346,10 +380,13 @@ def _kernel(
     kv_group: tuple[int, int] = (1, 1),
     static_used: int = 0,
     prefetch_down: bool = False,
+    weight_ring: int = 2,
+    uniform_gates: bool = False,
+    xor_bulk: bool = False,
     bulk_exchange: bool = False,
     kv_mine_ref: Any = None,  # bulk_exchange: [P, heads/P, 3, T_l, D] bf16,
     # my q, k, v rows of each owner's heads that wait for phase B
-    bulk_send: Any = None,  # bulk_exchange: DMA [1], phase B's sends
+    bulk_send: Any = None,  # bulk_exchange: DMA [1] (or [P-1] with xor_bulk)
     orders: Any = None,  # bulk_exchange: SMEM [P, heads/P + 1] int32, every
     # device's head_order this layer
 ) -> None:
@@ -576,18 +613,52 @@ def _kernel(
         and ``[2, 1, D]`` q_norm, k_norm (the slot of the layer's parity)."""
         return norms.at[parity], qk_norms.at[parity]
 
+    # Effective phase A staging slots: cap at 6 under bulk_exchange + 3-stage
+    # weight ring so the 3rd wqkv slot fits well inside 64 MiB VMEM.
+    phase_a_slots = (
+        min(tiling.stage_slots, _BULK_RING3_STAGE_SLOTS)
+        if bulk_exchange and weight_ring == 3
+        else tiling.stage_slots
+    )
+
     # step_tables: SMEM tables of phase A's step scalars, filled once a call
     # (``with_step_tables``): per step its row tile, its (rotated and raw) head
     # group and its staging slot; per head its owner and local index there.
     tables_at: dict[str, Any] = {}
+    bulk_peers_at: dict[str, Any] = {}
+
+    def with_bulk_peers(body):
+        """``body()`` with xor_bulk's physical peer wave order in SMEM."""
+        if not (bulk_exchange and xor_bulk and devices > 1):
+            body()
+            return
+
+        def scoped(peers_ref):
+            def write_row(row):
+                for wave, peer in enumerate(row):
+                    peers_ref[wave] = jnp.int32(peer)
+
+            if devices == 8:
+                for rank, row in enumerate(_XOR_PEERS_4C):
+                    pl.when(me == rank)(functools.partial(write_row, row))
+            elif devices == 4:
+                for rank, row in enumerate(_XOR_PEERS_2C):
+                    pl.when(me == rank)(functools.partial(write_row, row))
+            else:
+                for wave in range(devices - 1):
+                    peers_ref[wave] = (me + 1 + wave) % devices
+            bulk_peers_at["peers"] = peers_ref
+            body()
+
+        pl.run_scoped(scoped, pltpu.SMEM((devices - 1,), jnp.int32))
 
     def with_step_tables(body):
         """``body()`` with phase A's step tables in SMEM (step_tables), else
         ``body()``."""
         if not step_tables:
-            body()
+            with_bulk_peers(body)
             return
-        tile, slots = tiling.qkv_rows, tiling.stage_slots
+        tile, slots = tiling.qkv_rows, phase_a_slots
         groups = heads // group
         steps = rows // tile * groups
         offset = me * groups // devices
@@ -611,7 +682,7 @@ def _kernel(
                 head_ref,
                 steps,
             )
-            body()
+            with_bulk_peers(body)
 
         pl.run_scoped(
             scoped, pltpu.SMEM((steps,), jnp.int32), pltpu.SMEM((heads,), jnp.int32)
@@ -624,7 +695,7 @@ def _kernel(
 
     # ------------------------------------------------------------ phase A
     def phase_a(layer: jax.Array, parity: jax.Array, with_peaks: bool) -> None:
-        tile, slots = tiling.qkv_rows, tiling.stage_slots
+        tile, slots = tiling.qkv_rows, phase_a_slots
         groups = heads // group
         tiles, steps = rows // tile, rows // tile * groups
         # Each device walks the head groups from its own offset, so at any step
@@ -918,15 +989,16 @@ def _kernel(
                 ]
 
             def pipelined_stream():
-                """The weight-tile ring, each step's matmul with the previous step's
-                epilogue in its basic block."""
+                """The weight-tile ring (2 or 3 slots), each step's matmul with
+                the previous step's epilogue in its basic block."""
+                ring = weight_ring
                 for one in fetch(0, 0):
                     one.start()
                 prologue()
                 for one in fetch(0, 0):
                     one.wait()
-                if steps > 1:
-                    for one in fetch(1, 1):
+                for ahead in range(1, min(ring, steps)):
+                    for one in fetch(ahead, ahead):
                         one.start()
                 rows_when(0)
                 with_ahead(
@@ -935,13 +1007,15 @@ def _kernel(
                 prefetch_rows(0)
 
                 def step_body(step, carry):
-                    slot = step % 2
+                    slot = step % ring
                     for one in fetch(step, slot):
                         one.wait()
 
-                    @pl.when(step + 1 < steps)
+                    nxt = step + ring - 1
+
+                    @pl.when(nxt < steps)
                     def _next():
-                        for one in fetch(step + 1, 1 - slot):
+                        for one in fetch(nxt, nxt % ring):
                             one.start()
 
                     free_stage(step - 1)
@@ -995,7 +1069,7 @@ def _kernel(
         pl.run_scoped(
             scoped,
             pltpu.VMEM((2, tile, hidden), _BF16),
-            pltpu.VMEM((2, hidden, group * 3 * dim), wqkv_ref.dtype),
+            pltpu.VMEM((weight_ring, hidden, group * 3 * dim), wqkv_ref.dtype),
             pltpu.VMEM((2, tile, group * 3 * dim), _F32),
             pltpu.VMEM((slots, group, 3, tile, dim), _BF16),
             pltpu.VMEM((2, tile, dim), _BF16),
@@ -1004,7 +1078,7 @@ def _kernel(
             pltpu.VMEM((2, TABLE_LANES, hidden), _BF16),
             # x slots, cos, sin, one-hot, staging (slot, head), two tables.
             pltpu.SemaphoreType.DMA((7 + slots * group,)),
-            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.DMA((weight_ring,)),
             pltpu.VMEM((2, 1, hidden), _F32),
             pltpu.VMEM((tile, 1), _F32),
         )
@@ -1185,7 +1259,7 @@ def _kernel(
                 # (``lo + index``), which keeps the lowered program unchanged.
                 kv_copy(head, lo + 0, slot).start()
 
-            def bulk_copy(owner, head, chunk):
+            def bulk_copy(owner, head, chunk, send_slot=0):
                 """bulk_exchange: chunk ``chunk`` of my rows of ``owner``'s local
                 ``head``, kv_mine -> the owner's kv_ref."""
                 rs = pl.ds(chunk * bulk_rows, bulk_rows)
@@ -1194,7 +1268,7 @@ def _kernel(
                     kv_ref.at[
                         parity, head, :, pl.ds(me * rows + chunk * bulk_rows, bulk_rows)
                     ],
-                    bulk_send.at[0],
+                    bulk_send.at[send_slot],
                     kv_recv.at[parity, head],
                     device_id=device(owner),
                 )
@@ -1209,14 +1283,26 @@ def _kernel(
                     live = live & also
 
                 def start():
-                    for offset in range(1, devices):
-                        owner = (me + offset) % devices
-                        bulk_copy(owner, orders[owner, k + 1], t).start()
+                    if xor_bulk and devices > 1:
+                        peers_ref = bulk_peers_at["peers"]
+                        for wave in range(devices - 1):
+                            owner = peers_ref[wave]
+                            bulk_copy(
+                                owner, orders[owner, k + 1], t, send_slot=wave
+                            ).start()
+                    else:
+                        for offset in range(1, devices):
+                            owner = (me + offset) % devices
+                            bulk_copy(owner, orders[owner, k + 1], t).start()
 
                 def wait():
                     # Every send is one chunk: any descriptor of one waits for it.
-                    for _ in range(1, devices):
-                        bulk_copy(me, 0, 0).wait_send()
+                    if xor_bulk and devices > 1:
+                        for wave in range(devices - 1):
+                            bulk_copy(me, 0, 0, send_slot=wave).wait_send()
+                    else:
+                        for _ in range(1, devices):
+                            bulk_copy(me, 0, 0).wait_send()
 
                 return (lambda: pl.when(live)(start)), (lambda: pl.when(live)(wait))
 
@@ -1798,8 +1884,9 @@ def _kernel(
         # the next tile's matmul; the output and down projections look their
         # gates up a step ahead (``_stream_ahead``). prefetch_down: the down
         # projection's first weight tile loads during the up projection, into
-        # a buffer of the MLP's scope.
-        down_lead = prefetch_down
+        # a buffer of the MLP's scope. With weight_ring == 3, the 3rd w2 ring
+        # slot replaces lead_scratch at the same peak VMEM.
+        down_lead = prefetch_down and weight_ring == 2
         norm_ref = layer_norms(parity)[0]
         # uniform_adaln: meta's per row tile flags, after the head words and
         # the row_tile_modes.
@@ -1831,14 +1918,18 @@ def _kernel(
                 pl.when(uniform)(functools.partial(fn, rows=rows))
                 pl.when(~uniform)(fn)
 
-            def ahead_parts(lhs, w, acc, ahead, tables, slot, width, x_first):
+            def ahead_parts(
+                lhs, w, acc, ahead, tables, slot, width, x_first, uniform_gate=None
+            ):
                 """``_stream_ahead``'s compute, gates and finish of a stream into
                 ``width`` columns of x a tile, gated by table ``slot``: ``ahead``
                 (``[slots, tile, width]`` f32) holds the lookups of the gates, the
                 one-hot rows' table entries (exact: a one-hot row picks one entry),
                 and ``finish`` is ``x += gate * bf16(acc)``. ``x_first``: ``finish`` loads x
                 before the gate and the product (the down projection schedules
-                shorter that way, the output projection in the other order)."""
+                shorter that way, the output projection in the other order).
+                ``uniform_gate``: ``[1, hidden]`` f32 ref of the single gate row on
+                a uniform tile (``uniform_gates``), skipping per-chunk lookups."""
 
                 def cols(column):
                     return pl.ds(pl.multiple_of(column * width, width), width)
@@ -1847,6 +1938,8 @@ def _kernel(
                     matmul(lhs, w.at[ring], acc.at[buf], tile, sub)
 
                 def look(column, g):
+                    if uniform_gate is not None:
+                        return
                     cs = cols(column)
 
                     def one(rs):
@@ -1855,7 +1948,25 @@ def _kernel(
                     _unrolled_chunks(tile, chunk, one)
 
                 def finish(column, buf, g):
-                    cs, result, gate = cols(column), acc.at[buf], ahead.at[g]
+                    cs, result = cols(column), acc.at[buf]
+                    if uniform_gate is not None:
+                        factor = uniform_gate[:, cs]
+
+                        def one(rs):
+                            if x_first:
+                                value = x[rs, cs].astype(_F32) + factor * ref.round_bf16(
+                                    result[rs, :]
+                                )
+                            else:
+                                product = result[rs, :]
+                                value = x[rs, cs].astype(_F32) + factor * ref.round_bf16(
+                                    product
+                                )
+                            x[rs, cs] = value.astype(_BF16)
+
+                        _unrolled_chunks(tile, chunk, one)
+                        return
+                    gate = ahead.at[g]
 
                     def one(rs):
                         if x_first:
@@ -1873,30 +1984,50 @@ def _kernel(
 
                 return compute, look, finish
 
-            def projection(attn, w, acc, p_sems, gates):
+            use_uniform_gates = uniform_gates and uniform is not None
+
+            def projection(attn, w, acc, p_sems, gates, *extra):
                 tables = ptables
+                gate_row = extra[0] if extra else None
                 loads.append(copy(attn_ref.at[parity, rs_tile], attn, p_sems.at[0]))
                 loads[-1].start()
 
-                def prologue():
+                def prologue(uniform_tile: bool = False):
                     for one in loads:
                         one.wait()
+                    if uniform_tile and gate_row is not None:
+                        fill(gate_row, onehot, tables, (0,))
 
                 def fetch(column, slot):
                     return [
                         copy(wo_ref.at[layer, column], w.at[slot], p_sems.at[1 + slot])
                     ]
 
-                _stream_ahead(
-                    hidden // out_cols,
-                    fetch,
-                    *ahead_parts(
-                        attn, w, acc, gates, tables, 0, out_cols, x_first=False
-                    ),
-                    prologue,
-                    gate_slots=1,
-                    lead=lambda: scope("C.proj.lead", 3),
-                )
+                def run_stream(uniform_tile: bool = False):
+                    _stream_ahead(
+                        hidden // out_cols,
+                        fetch,
+                        *ahead_parts(
+                            attn,
+                            w,
+                            acc,
+                            gates,
+                            tables,
+                            0,
+                            out_cols,
+                            x_first=False,
+                            uniform_gate=gate_row.at[0] if uniform_tile else None,
+                        ),
+                        functools.partial(prologue, uniform_tile),
+                        gate_slots=1,
+                        lead=lambda: scope("C.proj.lead", 3),
+                    )
+
+                if gate_row is not None:
+                    pl.when(uniform)(functools.partial(run_stream, True))
+                    pl.when(~uniform)(functools.partial(run_stream, False))
+                else:
+                    run_stream(False)
 
             with scope("C.proj", 2):
                 pl.run_scoped(
@@ -1907,6 +2038,11 @@ def _kernel(
                     pltpu.SemaphoreType.DMA((3,)),
                     # The gates, a step ahead.
                     pltpu.VMEM((1, tile, out_cols), _F32),
+                    *(
+                        [pltpu.VMEM((1, 1, hidden), _F32)]
+                        if use_uniform_gates
+                        else []
+                    ),
                 )
 
             def mlp(act, *lead_scratch):
@@ -1999,15 +2135,16 @@ def _kernel(
                         finish,
                         prologue,
                         lead=lambda: scope("C.up.lead", 3),
+                        ring=weight_ring,
                     )
 
                 with scope("C.up", 2):
                     pl.run_scoped(
                         up,
                         pltpu.VMEM((tile, hidden), _BF16),
-                        pltpu.VMEM((2, hidden, 2 * ffn_cols), w13_ref.dtype),
+                        pltpu.VMEM((weight_ring, hidden, 2 * ffn_cols), w13_ref.dtype),
                         pltpu.VMEM((1, tile, 2 * ffn_cols), _BF16),
-                        pltpu.SemaphoreType.DMA((2,)),
+                        pltpu.SemaphoreType.DMA((weight_ring,)),
                         *fill_scratch,
                         *(
                             [pltpu.VMEM((tile, 1), _F32)]
@@ -2018,38 +2155,67 @@ def _kernel(
 
                 # Down: each column tile contracts every FFN channel in one MXU
                 # accumulation, with the second gated residual in its epilogue.
-                def down(w2, acc, d_sems, gates):
+                def down(w2, acc, d_sems, gates, *extra):
+                    gate_row = extra[0] if extra else None
 
                     def fetch(column, slot):
                         return [
                             copy(w2_ref.at[layer, column], w2.at[slot], d_sems.at[slot])
                         ]
 
-                    _stream_ahead(
-                        hidden // down_cols,
-                        fetch,
-                        *ahead_parts(
-                            act, w2, acc, gates, tables, 2, down_cols, x_first=True
-                        ),
-                        None,
-                        gate_slots=2,
-                        lead=lambda: scope("C.down.lead", 3),
-                        first=None
-                        if lead_copy is None
-                        else (
-                            [lead_copy],
-                            lambda: matmul(act, lead_scratch[0], acc.at[0], tile, sub),
-                        ),
-                    )
+                    def run_stream(uniform_tile: bool = False):
+                        prologue = (
+                            (lambda: fill(gate_row, onehot, tables, (2,)))
+                            if uniform_tile and gate_row is not None
+                            else None
+                        )
+                        _stream_ahead(
+                            hidden // down_cols,
+                            fetch,
+                            *ahead_parts(
+                                act,
+                                w2,
+                                acc,
+                                gates,
+                                tables,
+                                2,
+                                down_cols,
+                                x_first=True,
+                                uniform_gate=gate_row.at[0] if uniform_tile else None,
+                            ),
+                            prologue,
+                            gate_slots=2,
+                            lead=lambda: scope("C.down.lead", 3),
+                            first=None
+                            if lead_copy is None
+                            else (
+                                [lead_copy],
+                                lambda: matmul(
+                                    act, lead_scratch[0], acc.at[0], tile, sub
+                                ),
+                            ),
+                            ring=weight_ring,
+                        )
+
+                    if gate_row is not None:
+                        pl.when(uniform)(functools.partial(run_stream, True))
+                        pl.when(~uniform)(functools.partial(run_stream, False))
+                    else:
+                        run_stream(False)
 
                 with scope("C.down", 2):
                     pl.run_scoped(
                         down,
-                        pltpu.VMEM((2, ffn, down_cols), _BF16),
+                        pltpu.VMEM((weight_ring, ffn, down_cols), _BF16),
                         pltpu.VMEM((2, tile, down_cols), _F32),
-                        pltpu.SemaphoreType.DMA((2,)),
+                        pltpu.SemaphoreType.DMA((weight_ring,)),
                         # The gates, a step ahead.
                         pltpu.VMEM((2, tile, down_cols), _F32),
+                        *(
+                            [pltpu.VMEM((1, 1, hidden), _F32)]
+                            if use_uniform_gates
+                            else []
+                        ),
                     )
 
             with scope("C.mlp", 2):
@@ -2328,6 +2494,7 @@ def check_options(
     modulate_pieces: int = 0,
     kv_group: int | tuple[int, int] = 1,
     step_tables: bool = False,
+    weight_ring: int = 2,
 ) -> tuple[tl.Tiling, tuple[int, int]]:
     """``stack``'s checks of a call's static options at ``rows`` a device on
     ``devices``, ``group`` heads a QKV tile: the tiling fitted to the rows
@@ -2351,6 +2518,8 @@ def check_options(
         raise ValueError(
             f"kv_group takes a whole number >= 1 or a pair of them; got {kv_group}"
         )
+    if weight_ring not in (2, 3):
+        raise ValueError(f"weight_ring takes 2 or 3; got {weight_ring}")
     tiling = tiling.fit(config, rows, devices)
     chunks = tiling.qkv_rows // tiling.chunk_rows
     if modulate_pieces < 0 or (
@@ -2413,6 +2582,9 @@ def stack(
     step_tables: bool = False,
     slab_modulate: bool = False,
     kv_group: int | tuple[int, int] = 1,
+    weight_ring: int = 2,
+    uniform_gates: bool = False,
+    xor_bulk: bool = False,
 ) -> Any:
     """Runs every block of ``weights`` on this device's rows.
 
@@ -2577,6 +2749,7 @@ def stack(
         modulate_pieces=modulate_pieces,
         kv_group=kv_group,
         step_tables=step_tables,
+        weight_ring=weight_ring,
     )
     layers = weights["wqkv"].shape[0]
     if tables.shape[0] != layers or (
@@ -2704,9 +2877,12 @@ def stack(
         kv_group=kv_group,
         static_used=static_used,
         prefetch_down=prefetch_down,
+        weight_ring=weight_ring,
+        uniform_gates=uniform_gates,
+        xor_bulk=xor_bulk,
     )
     # bulk_exchange: kv_mine, an output after the four; kv receive per (parity,
-    # local head); phase B's send semaphore and every device's head order
+    # local head); phase B's send semaphore(s) and every device's head order
     # after the other scratch.
     bulk_out, bulk_scratch = (), ()
     # The norm weights, double buffered by layer parity.
@@ -2719,7 +2895,7 @@ def stack(
         bulk_out = (jax.ShapeDtypeStruct((devices, local_heads, 3, rows, dim), _BF16),)
         kv_recv = pltpu.SemaphoreType.DMA((2, local_heads))
         bulk_scratch = (
-            pltpu.SemaphoreType.DMA((1,)),
+            pltpu.SemaphoreType.DMA((max(1, devices - 1) if xor_bulk else 1,)),
             # One spare slot a row, as head_order.
             pltpu.SMEM((devices, local_heads + 1), jnp.int32),
         )
