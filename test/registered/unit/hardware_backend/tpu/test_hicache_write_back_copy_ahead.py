@@ -42,8 +42,11 @@ from sglang.test.tree_slots import tree_slots_of
 from sglang_tpu import hicache_write_back_copy_ahead as copy_ahead_module
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.hicache_write_back_copy_ahead import (
+    CopyAheadTreeView,
+    PythonTreeCoreCopyAheadView,
     WriteBackCopyAhead,
     attach_copy_ahead,
+    register_copy_ahead_view,
     resolve_copy_ahead_tokens,
 )
 from sglang_tpu.raiden_transfer import NOOP_EVENT
@@ -653,7 +656,7 @@ class TestWriteBackCopyAhead(CustomTestCase):
                 patch.object(copy_ahead_module, "_SWA_WINDOW_DIVISOR", 1),
             ):
                 copy_ahead.refill()
-            return {call.args[0].id for call in keep.call_args_list}
+            return {call.args[0] for call in keep.call_args_list}
 
         self.assertIn(parent, copied_for_swa())
 
@@ -687,7 +690,7 @@ class TestWriteBackCopyAhead(CustomTestCase):
                 patch.object(copy_ahead_module, "_SWA_WINDOW_DIVISOR", 1),
             ):
                 copy_ahead.refill()
-            return {call.args[0].id for call in keep.call_args_list}
+            return {call.args[0] for call in keep.call_args_list}
 
         lru = cache.tree_core.lru_lists[SWA]
         lru.reset_node_lru(_node(cache, parent), skip_host_backup=True)
@@ -713,10 +716,10 @@ class TestWriteBackCopyAhead(CustomTestCase):
             ),
             patch.object(copy_ahead, "_reserve_swa_host"),
         ):
-            copy_ahead._keep_copied(leaf, swa=False)
+            copy_ahead._keep_copied(leaf.id, swa=False)
             self.assertFalse(leaf.backuped)
             lru.reset_node_mru(leaf)
-            copy_ahead._keep_copied(leaf, swa=False)
+            copy_ahead._keep_copied(leaf.id, swa=False)
         self.assertTrue(leaf.backuped)
 
     def test_swa_order_copy_keeps_its_pin_after_it_lands(self):
@@ -827,6 +830,29 @@ class TestCopyAheadSelection(CustomTestCase):
             cache = self._cache_with(_FakeRaidenController(host_capacity=8))
             attach_copy_ahead(cache=cache, chunked_prefill_size=2048)
             self.assertIsNone(cache._write_back_copy_ahead)
+
+    def test_copy_ahead_reads_the_tree_through_the_view_registered_for_its_core(self):
+        with tpu_envs.SGLANG_TPU_HICACHE_WRITE_BACK_COPY_AHEAD_TOKENS.override(None):
+            cache = self._cache_with(_FakeRaidenController(host_capacity=8))
+            attach_copy_ahead(cache=cache, chunked_prefill_size=2048)
+            self.assertIsInstance(
+                cache._write_back_copy_ahead.view, PythonTreeCoreCopyAheadView
+            )
+
+            class _UnviewedCore:
+                page_size = 1
+
+            cache = self._cache_with(_FakeRaidenController(host_capacity=8))
+            cache.tree_core = _UnviewedCore()
+            with self.assertLogs(copy_ahead_module.logger, "WARNING"):
+                attach_copy_ahead(cache=cache, chunked_prefill_size=2048)
+            self.assertIsNone(cache._write_back_copy_ahead)
+
+            view = CopyAheadTreeView()
+            register_copy_ahead_view(_UnviewedCore, lambda _: view)
+            self.addCleanup(copy_ahead_module._VIEW_FACTORIES.pop, _UnviewedCore)
+            attach_copy_ahead(cache=cache, chunked_prefill_size=2048)
+            self.assertIs(cache._write_back_copy_ahead.view, view)
 
 
 if __name__ == "__main__":
