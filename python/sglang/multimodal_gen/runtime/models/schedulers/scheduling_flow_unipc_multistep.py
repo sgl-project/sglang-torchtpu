@@ -26,6 +26,16 @@ from sglang.multimodal_gen.runtime.models.schedulers.unipc import (
 )
 
 
+def _einsum(equation: str, *operands: torch.Tensor) -> torch.Tensor:
+    """``torch.einsum`` over operands promoted to one dtype first: float32
+    solver weights meet bfloat16 model outputs, and some backends' einsum
+    (torch_tpu) takes one dtype."""
+    dtype = operands[0].dtype
+    for operand in operands[1:]:
+        dtype = torch.promote_types(dtype, operand.dtype)
+    return torch.einsum(equation, *(operand.to(dtype) for operand in operands))
+
+
 class FlowUniPCMultistepScheduler(
     UniPCSchedulerMixin, SchedulerMixin, ConfigMixin, BaseScheduler
 ):
@@ -398,14 +408,14 @@ class FlowUniPCMultistepScheduler(
         if self.predict_x0:
             x_t_ = sigma_t / sigma_s0 * x - alpha_t * h_phi_1 * m0
             if D1s is not None:
-                pred_res = torch.einsum("k,bkc...->bc...", rhos_p, D1s)  # pyright: ignore
+                pred_res = _einsum("k,bkc...->bc...", rhos_p, D1s)  # pyright: ignore
             else:
                 pred_res = 0
             x_t = x_t_ - alpha_t * B_h * pred_res
         else:
             x_t_ = alpha_t / alpha_s0 * x - sigma_t * h_phi_1 * m0
             if D1s is not None:
-                pred_res = torch.einsum("k,bkc...->bc...", rhos_p, D1s)  # pyright: ignore
+                pred_res = _einsum("k,bkc...->bc...", rhos_p, D1s)  # pyright: ignore
             else:
                 pred_res = 0
             x_t = x_t_ - sigma_t * B_h * pred_res
@@ -548,7 +558,7 @@ class FlowUniPCMultistepScheduler(
         if self.predict_x0:
             x_t_ = sigma_t / sigma_s0 * x - alpha_t * h_phi_1 * m0
             if D1s is not None:
-                corr_res = torch.einsum("k,bkc...->bc...", rhos_c[:-1], D1s)
+                corr_res = _einsum("k,bkc...->bc...", rhos_c[:-1], D1s)
             else:
                 corr_res = 0
             D1_t = model_t - m0
@@ -556,7 +566,7 @@ class FlowUniPCMultistepScheduler(
         else:
             x_t_ = alpha_t / alpha_s0 * x - sigma_t * h_phi_1 * m0
             if D1s is not None:
-                corr_res = torch.einsum("k,bkc...->bc...", rhos_c[:-1], D1s)
+                corr_res = _einsum("k,bkc...->bc...", rhos_c[:-1], D1s)
             else:
                 corr_res = 0
             D1_t = model_t - m0

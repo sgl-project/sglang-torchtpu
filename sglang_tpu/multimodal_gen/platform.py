@@ -181,6 +181,15 @@ class TpuOOTPlatform(TpuPlatform):
             from sglang_tpu.multimodal_gen import lingbot_video_moe
 
             lingbot_video_moe.install_server_patches()
+        # This process sizes requests and runs no worker init.
+        from sglang.multimodal_gen.configs.pipeline_configs.cosmos3 import (
+            Cosmos3Config,
+        )
+
+        if isinstance(server_args.pipeline_config, Cosmos3Config):
+            from sglang_tpu.multimodal_gen import cosmos3
+
+            cosmos3.install_server_patches()
 
     def supports_teacache_with_torch_compile(self) -> bool:
         # Every TeaCache state update is a full XLA recompile under the
