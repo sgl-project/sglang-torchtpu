@@ -88,14 +88,15 @@ class TpuDMAHybridCacheController(HybridCacheController):
         super().__init__(*args, **kwargs)
         for entry in self.mem_pool_host.entries:
             _check_kv_page_pool(entry.name)
+            if entry.name != PoolName.SWA:
+                continue
             swa_allocator = getattr(
                 self.mem_pool_device_allocator, "swa_attn_allocator", None
             )
             # Both split and unified SWA stacks supply these callbacks. They
             # only allocate reload destinations, whose DMA metadata stays on CPU.
             if (
-                entry.name == PoolName.SWA
-                and type(swa_allocator)
+                type(swa_allocator)
                 in (TpuPagedTokenToKVPoolAllocator, _SharedPagesAllocator)
                 and entry.device_alloc_fn == swa_allocator.alloc
                 and entry.device_free_fn == swa_allocator.free
