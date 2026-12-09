@@ -58,9 +58,10 @@ CONFIG["runtime_env"]["LIBTPU_INIT_ARGS"] += (
     " --xla_mosaic_unsafe_allow_multicore_remote_dma=true"
 )
 CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_EP_DISPATCH"] = "push"
-# K32Z experts (the checkpoint's FP4 codes and per-32 scales, lossless) on the
-# K512 push path; overrides the AgentX base's K512.
-CONFIG["runtime_env"]["SGLANG_TPU_DSV41_EXPERT_FORMAT"] = "k32z"
+# K512 experts (one scale per 512 weights), unlike the other DP8 recipes'
+# K32Z: at c64 decode steps are small, and K512's push ladder has the 16-row
+# small rung set below (K32Z has none), which shortens low-live decode steps.
+CONFIG["runtime_env"]["SGLANG_TPU_DSV41_EXPERT_FORMAT"] = "k512"
 # Latency-hiding scheduler (same flag as the c256 recipe).
 CONFIG["runtime_env"]["LIBTPU_INIT_ARGS"] += (
     " --xla_tpu_enable_latency_hiding_scheduler=true"

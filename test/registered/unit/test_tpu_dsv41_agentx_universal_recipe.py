@@ -60,6 +60,16 @@ class TestUniversalRecipes(unittest.TestCase):
         expected = {RECIPE_MODULES.get(n, n) for n in RECIPES} | set(OUT_OF_SCOPE)
         self.assertEqual(found, expected)
 
+    def test_dp8_expert_formats(self):
+        """K32Z at DP8 except c64, which runs K512 with its small push rung."""
+        for name in ("c16", "c32", "c128", "c256"):
+            with self.subTest(recipe=name):
+                env = _recipe(name).CONFIG["runtime_env"]
+                self.assertEqual(env["SGLANG_TPU_DSV41_EXPERT_FORMAT"], "k32z")
+        env = _recipe("c64").CONFIG["runtime_env"]
+        self.assertEqual(env["SGLANG_TPU_DSV41_EXPERT_FORMAT"], "k512")
+        self.assertEqual(env["SGLANG_TPU_DSV41_FUSED_EP_PUSH_SMALL_RUNG"], "16")
+
     def test_c320_is_the_c256_recipe(self):
         self.assertEqual(
             importlib.import_module(f"{PACKAGE}.deepseek_v41_flash_dspark_c320").CONFIG,
