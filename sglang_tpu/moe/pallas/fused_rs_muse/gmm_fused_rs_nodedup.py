@@ -558,8 +558,17 @@ def _select_fused_rs_block_sizes(
         and 4096 <= size_m <= 16384
         and jax.dtypes.itemsize_bits(w1_dtype) in (4, 32)
     ):
+        # EP=8 1K (M=8192, 32+ local experts/chip, ~32 rows/expert avg) with
+        # block-256/512 scales wins ~62-78 us/L using tile_m=64 + row buckets
+        # instead of 128-row padding while keeping quant_block_size=16 & EP=16 at 128.
+        _ep8_1k_tm64 = (
+            quant_block_size is not None
+            and quant_block_size >= 256
+            and size_m == 8192
+            and size_group >= 32
+        )
         tile_m, tile_k1, tile_n1, tile_k2, tile_n2, num_w1_bufs, num_w2_bufs = (
-            128,
+            64 if _ep8_1k_tm64 else 128,
             4096,
             2048,
             4096,
@@ -2722,10 +2731,18 @@ def kernel_main_fused_rs(
         and tile_m <= 128
         and (tile_n1 <= 1024 or tile_m <= 64)
     )
+    _ep8_1k_tm64_bkt = (
+        tile_m == 64
+        and dims.size_m == 8192
+        and dims.size_group >= 32
+        and dims.quant_block_size is not None
+        and dims.quant_block_size >= 256
+    )
     _short_prefill_nobuckets = (
         block_scatter
         and 4096 <= dims.size_m < 16384
         and envs.SGLANG_TPU_MUSE_KERNEL_SHORT_PREFILL_TILES.get()
+        and not _ep8_1k_tm64_bkt
     )
     _USE_BUCKETS = (
         len(M_BUCKETS) > 1

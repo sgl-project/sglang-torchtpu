@@ -1096,6 +1096,119 @@ class TestPrefillEplbAndBsMeta(CustomTestCase):
             self.assertEqual(pick(32768, 32), (128, 4096, 2048, 4096, 2048, 2, 2))
             self.assertEqual(pick(131072, 32)[0], 256)
 
+    def test_ep8_1k_short_prefill_tm64_bkt_and_guards(self):
+        from sglang_tpu.moe.pallas.fused_rs_muse.gmm_fused_rs_nodedup import (
+            _select_fused_rs_block_sizes,
+            gmm_v2_fused_rs,
+        )
+
+        mesh = jax.sharding.AbstractMesh(
+            (8,),
+            ("model",),
+            abstract_device=jax.sharding.AbstractDevice("TPU7x", 1, "tpu"),
+        )
+        self.enterContext(jax.sharding.use_abstract_mesh(mesh))
+        self.enterContext(
+            patch(
+                "sglang_tpu.moe.pallas.fused_rs_muse.tuned_block_sizes.get_pallas_tpu_device_kind",
+                return_value="TPU7x",
+            )
+        )
+
+        def pick(size_m: int, size_group: int, qbs: int):
+            bs = _select_fused_rs_block_sizes(
+                size_m=size_m,
+                size_k1=4096,
+                size_n1=8192,
+                size_k2=4096,
+                size_n2=4096,
+                size_group=size_group,
+                size_lhs_group=8 * size_group,
+                ep_size=8,
+                out_dtype=jnp.bfloat16,
+                w1_dtype=jnp.float4_e2m1fn,
+                w2_dtype=jnp.float4_e2m1fn,
+                is_quantized=True,
+                quant_block_size=qbs,
+                act_fn="silu",
+                fp8_direct_write=False,
+            )
+            return (
+                bs.tile_m,
+                bs.tile_k1,
+                bs.tile_n1,
+                bs.tile_k2,
+                bs.tile_n2,
+                bs.num_w1_bufs,
+                bs.num_w2_bufs,
+            )
+
+        # Default-off stays at tile_m=128 even with qbs=512:
+        self.assertEqual(pick(8192, 32, 512)[0], 128)
+
+        with envs.SGLANG_TPU_MUSE_KERNEL_SHORT_PREFILL_TILES.override(True):
+            # EP=8 1K (M=8192, size_group>=32) w/ qbs>=256 uses tile_m=64:
+            for g in (32, 36, 38, 40):
+                for qbs in (256, 512):
+                    self.assertEqual(
+                        pick(8192, g, qbs), (64, 4096, 2048, 4096, 2048, 2, 2)
+                    )
+            # EP=16 1K (size_group<32), EP=8 512/2K (M!=8192), and qbs=16 stay at 128:
+            for g in (16, 24):
+                self.assertEqual(
+                    pick(8192, g, 512), (128, 4096, 2048, 4096, 2048, 2, 2)
+                )
+            for m in (4096, 16384):
+                self.assertEqual(pick(m, 32, 512), (128, 4096, 2048, 4096, 2048, 2, 2))
+            self.assertEqual(pick(8192, 32, 16), (128, 4096, 2048, 4096, 2048, 2, 2))
+
+            # Verify kernel trace sets tile_m=64 on EP=8 1K (sg>=32, qbs=512) vs
+            # tile_m=128 on EP=16 1K (sg=24, qbs=512), and passes fused_dims
+            # matching _ep8_1k_tm64_bkt (size_m=8192, size_group>=32, qbs>=256).
+            from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+            captured_kw: list[dict] = []
+
+            def _capture_pallas(fn, *args, name="", **kwargs):
+                del name, args, kwargs
+                captured_kw.append(fn.keywords)
+                return lambda *a, **kw: jnp.zeros((1024, 4096), jnp.bfloat16)
+
+            with (
+                patch("jax.experimental.pallas.pallas_call", side_effect=_capture_pallas),
+                patch(
+                    "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                    return_value="TPU v7",
+                ),
+                tpu_info_for_cpu_export(),
+                jax.default_device(jax.devices("cpu")[0]),
+            ):
+                for sg in (36, 24):
+                    gmm_v2_fused_rs.trace(
+                        jax.ShapeDtypeStruct((1024, 4096), jnp.bfloat16),
+                        jax.ShapeDtypeStruct((sg, 4096, 8192), jnp.float4_e2m1fn),
+                        jax.ShapeDtypeStruct((sg, 4096, 4096), jnp.float4_e2m1fn),
+                        jax.ShapeDtypeStruct((8 * sg,), jnp.int32),
+                        jax.ShapeDtypeStruct((8192,), jnp.int32),
+                        jax.ShapeDtypeStruct((8192,), jnp.int32),
+                        w1_scale=jax.ShapeDtypeStruct((sg, 8, 8192), jnp.bfloat16),
+                        w2_scale=jax.ShapeDtypeStruct((sg, 8, 4096), jnp.bfloat16),
+                        w1_global_scale=jax.ShapeDtypeStruct((sg, 2), jnp.float32),
+                        w2_global_scale=jax.ShapeDtypeStruct((sg,), jnp.float32),
+                        output_size=1024,
+                        topk_indices=jax.ShapeDtypeStruct((8192,), jnp.int32),
+                        ep_size=8,
+                        ep_axis_name="model",
+                        max_num_gm=jax.ShapeDtypeStruct((1,), jnp.int32),
+                        caller_tile_m=64 if sg >= 32 else 128,
+                        top_k=8,
+                    )
+            self.assertEqual([k["tile_m"] for k in captured_kw], [64, 128])
+            self.assertEqual(captured_kw[0]["fused_dims"].size_group, 36)
+            self.assertEqual(captured_kw[0]["fused_dims"].quant_block_size, 512)
+            self.assertEqual(captured_kw[1]["fused_dims"].size_group, 24)
+            self.assertEqual(captured_kw[1]["fused_dims"].quant_block_size, 512)
+
     def test_sortfree_scatter_and_mode3_match_sorted_routing(self):
         ep, e_loc, topk, t = 8, 32, 8, 2048
         num_e = ep * e_loc
