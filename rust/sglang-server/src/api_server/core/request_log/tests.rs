@@ -1,6 +1,7 @@
 use super::*;
+use crate::api_server::handlers::health_probe_request;
 use crate::message::finish_reason::{AbortReason, FinishKind, FinishReason};
-use crate::message::ids::Rid;
+use crate::message::ids::{HEALTH_CHECK_RID_PREFIX, Rid};
 use crate::message::request::{GenerationPolicy, into_requests};
 use crate::message::response::ChunkEvent;
 use sglang_api_types::api::v1 as api;
@@ -71,12 +72,22 @@ fn header_map(headers: &Value) -> http::HeaderMap {
 }
 
 /// A body through the native `/generate` path: snapshot, then normalization.
+/// A health probe's body (a reserved rid, which `/generate` refuses from a
+/// client) is logged as `run_health_probe` logs it instead: its snapshot and
+/// the probe's own request, one non-batch item, no metrics.
 fn receive_body(
     log: &Arc<RequestLog>,
     body: &Value,
     headers: &http::HeaderMap,
 ) -> Vec<RequestRecord> {
     let snapshot = log.snapshot_body(body, None, headers);
+    if let Some(rid) = body["rid"]
+        .as_str()
+        .filter(|r| r.starts_with(HEALTH_CHECK_RID_PREFIX))
+    {
+        let probe = health_probe_request(Rid::from(rid), false);
+        return log.receive(&[probe], ReceivedAs::Body(snapshot), false, false);
+    }
     let decoded: api::GenerateRequest = serde_json::from_value(body.clone()).unwrap();
     let (requests, batch) = into_requests(decoded, &GenerationPolicy::default()).unwrap();
     log.receive(&requests, ReceivedAs::Body(snapshot), batch, true)
