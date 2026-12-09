@@ -27,6 +27,7 @@ denoise step's DiT blocks as one Pallas megakernel call instead of compiled bloc
 | `ltx23.sh` | `Lightricks/LTX-2.3` | 8 | Ulysses 8 (32 heads) |
 | `ltx25.sh` | `Lightricks/LTX-2.5-Diffusers` | 8 | Ulysses 8 (unguided, 32 heads) |
 | `hunyuan_image3.sh` | `tencent/HunyuanImage-3.0-Instruct` | 8 | TP 8 |
+| `hidream_o1_image.sh` | `HiDream-ai/HiDream-O1-Image` | 8 or 1 | Ulysses = cores (32 heads, 8 K/V heads), both CFG branches in one batch; 32 MiB scoped VMEM |
 
 Override `NUM_GPUS`, `PARALLEL_ARGS`, `MODEL_ARGS`, `HOST` (default `127.0.0.1`) or `PORT` from the environment
 (an empty `PARALLEL_ARGS`/`MODEL_ARGS` drops the recipe's flags). Flags in `LIBTPU_INIT_ARGS` are kept; the clock and
@@ -79,11 +80,16 @@ stage boundaries (otherwise queued denoising work is counted in the decode stage
 | LTX-2.5 † | T2V+audio 1920x1088, 121 frames, 8 steps | 8 | 22.0 s | 0.563 s | 12.0 s | 87.4 GB |
 | HunyuanImage-3.0-Instruct | T2I 1024x1024, 50 steps | 8 | 33.8 s | 0.665 s | 1.5 s | 57.7 GB |
 | HunyuanImage-3.0-Instruct | Edit 1024x1024 (one reference image), 50 steps | 8 | 37.4 s | 0.738 s | 1.5 s | 57.7 GB |
+| HiDream-O1-Image | T2I 2048x2048, 50 steps, CFG 5 | 8 | 2.5 s | 0.045 s | — | 16.0 GB |
+| HiDream-O1-Image | T2I 2048x2048, 50 steps, CFG 5 | 1 | 12.6 s | 0.249 s | — | 17.3 GB |
 
 Wan-Animate-2 rows use the CI inputs of `wan2_2_animate_2_14b_ref2v` (a 9:16 reference image and a 480x832 driving
 video at 16 fps, clip_len 37); the 64-frame video is that video looped. Each clip is VAE-decoded inside the denoising
 stage. The base checkpoint's denoise step (both CFG branches) is the difference of a synced 8-step and 40-step
 request; the distilled one is its 10-step request less the same per-request work (VAE, CLIP, reference pass).
+
+HiDream-O1-Image serves prompts of up to about 120 tokens with one compiled program per trained size; a longer
+prompt (each further 128 tokens), another trained size or the first request with guidance off compiles once (14-19 s).
 
 
 ## Example requests
