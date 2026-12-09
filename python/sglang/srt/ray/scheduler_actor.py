@@ -138,11 +138,13 @@ class SchedulerActor:
     def run_event_loop(self) -> None:
         """Run the scheduler's event loop. Blocks until shutdown."""
         try:
-            import torch
+            from sglang.srt.platforms import current_platform
 
             # Need to set the device for the event loop for collective communication to work
-            device_module = torch.get_device_module(self.scheduler.device)
-            device_module.set_device(get_device().gpu_id)
+            if self.scheduler.device != "cpu":
+                current_platform.set_device(
+                    current_platform.get_device(get_device().gpu_id)
+                )
             self.scheduler.run_event_loop()
         except Exception as e:
             logger.error(f"Scheduler PP{self._pp_rank} TP{self._tp_rank} crashed: {e}")
