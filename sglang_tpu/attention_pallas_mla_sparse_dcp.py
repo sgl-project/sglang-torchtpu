@@ -8,7 +8,6 @@ from typing import Optional
 
 import torch
 
-from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.pallas_export import argnums, tpu_info_for_cpu_export
 
 __all__ = [
@@ -28,14 +27,12 @@ def build_sparse_mla_dcp_op(
     owned_width: int = 0,
 ):
     """Register `sparse_mla_attention_dcp` as a torch custom op, once per key."""
-    topk_compact_backend = tpu_envs.SGLANG_TPU_DCP_TOPK_COMPACT_BACKEND.get().lower()
     key = (
         dcp_size,
         zero_rope,
         gather_chunk_tokens,
         kpool,
         owned_width,
-        topk_compact_backend,
     )
     if key in _OPS:
         return _OPS[key]
@@ -56,8 +53,6 @@ def build_sparse_mla_dcp_op(
         op_name += f"_k{kpool}"
     if owned_width:
         op_name += f"_owned{owned_width}"
-    if topk_compact_backend != "tc":
-        op_name += f"_{topk_compact_backend}"
 
     def _wrapped(
         ql_nope: jax.Array,
@@ -96,7 +91,6 @@ def build_sparse_mla_dcp_op(
             zero_rope=zero_rope,
             kpool=kpool,
             owned_width=owned_width,
-            topk_compact_backend=topk_compact_backend,
             **chunk_kwargs,
         )
 
