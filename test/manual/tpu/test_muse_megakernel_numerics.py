@@ -111,6 +111,35 @@ CASES = {
             tuple(900 + 97 * i for i in range(8)),
             opt_in=True,
         ),
+        # q4 decode TP tuned shapes (16 / 32 / 64 rows): paired experts, depth-5 expert ring,
+        # fp8 QK, and pipelined attention tail (with SGLANG_TPU_MUSE_MK_QBLOCK=256).
+        Case(
+            "salfp8_c4q4_s",
+            "sal_fp8",
+            4,
+            4,
+            (1100, 2600, 4500, 9500),
+            expert_group=2,
+            opt_in=True,
+        ),
+        Case(
+            "salfp8_c8q4_s",
+            "sal_fp8",
+            8,
+            4,
+            (900, 1500, 2300, 3100, 4500, 5200, 6700, 9500),
+            expert_group=2,
+            opt_in=True,
+        ),
+        Case(
+            "salfp8_c16q4_s",
+            "sal_fp8",
+            16,
+            4,
+            tuple(900 + 211 * i for i in range(15)) + (9500,),
+            expert_group=2,
+            opt_in=True,
+        ),
         Case(
             "salfp8_c12q8_s",
             "sal_fp8",
@@ -186,6 +215,9 @@ DEFAULT_EXACT = (
     ("salfp8_c2q8_s", "y_block_send=False"),
     ("salfp8_c2q8_s", "o_rs_streamed=False"),
     ("salfp8_c2q8_s", "unified_kv=True"),
+    ("salfp8_c4q4_s", "unified_kv=True"),
+    ("salfp8_c8q4_s", "unified_kv=True"),
+    ("salfp8_c16q4_s", "unified_kv=True"),
 )
 
 

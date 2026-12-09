@@ -29,6 +29,7 @@ from sglang_tpu.megakernels.muse_megakernel.common.numerics import (
 from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _pack_bf16x2,
     _quant_fp8_rows,
+    _scale_fp8_range,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.scratch import (
     _attn_p_ysend_streams,
@@ -695,16 +696,16 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
             """Hoisted straight-line KV refill + 2-acc PV/QK pipeline (stack2 for q<=4)."""
             M = hkv * qg
             use_fp8_q = (
-                (c.attn_opt == 4)
+                (c.attn_opt == 4 or c.attn_fp8_qk)
                 and c.attn_exp2
                 and c.kv_sal_fp8
                 and c.sal_fp8_dot >= 1
             )
             if use_fp8_q:
-                q_lhs, q_sc = _quant_fp8_rows(q2_raw * (c.attn_scale * LOG2E))
+                q_f32, q_sc = _scale_fp8_range(q2_raw * (c.attn_scale * LOG2E))
+                q_lhs = q_f32.astype(jnp.float8_e4m3fn)
             else:
-                q_lhs = q2
-                q_sc = sc
+                q_f32, q_lhs, q_sc = None, q2, sc
             use_fp8_p = use_p_fp8
 
             def _scale_pv(dpv, psc_v):
@@ -716,14 +717,18 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
 
             use_stack2 = M <= 64 and NS % 2 == 0
             if use_stack2:
-                zq = jnp.zeros((M, q_lhs.shape[1]), q_lhs.dtype)
+                # fp8: built in f32 and cast once (the zero halves keep each row's scale)
+                q_src = q_lhs if q_f32 is None else q_f32
+                zq = jnp.zeros((M, q_src.shape[1]), q_src.dtype)
                 q2_blk = jnp.concatenate(
                     [
-                        jnp.concatenate([q_lhs, zq], axis=1),
-                        jnp.concatenate([zq, q_lhs], axis=1),
+                        jnp.concatenate([q_src, zq], axis=1),
+                        jnp.concatenate([zq, q_src], axis=1),
                     ],
                     axis=0,
                 )
+                if q_f32 is not None:
+                    q2_blk = q2_blk.astype(q_lhs.dtype)
 
             def qk_exp_opt(i, lsum):
                 kk = chunk_k(i % KR_g)
@@ -745,9 +750,22 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                         return (pq, psc), lsum
                 return pexp.astype(jnp.bfloat16), lsum
 
-            def qk_pair(i_a, i_b, ls0, ls1):
-                ka = chunk_k(i_a % KR_g)
-                kb_ = chunk_k(i_b % KR_g)
+            tail = c.attn_tail
+            if tail and not (use_stack2 and is_global is True):
+                raise NotImplementedError(
+                    "attn_tail needs the stack2 global-layer loop"
+                )
+
+            def live_slot(i):
+                # chunks past the request's last read its slot, masked: never a stale slot
+                return jnp.minimum(i, n_ch - 1) % KR_g
+
+            def col_mask(s_, i):
+                return jnp.where(col[:, :cpt_g] + i * cpt_g < p_lo, s_, NEG)
+
+            def qk_pair(i_a, i_b, ls0, ls1, masked=False):
+                ka = chunk_k(live_slot(i_a) if masked else i_a % KR_g)
+                kb_ = chunk_k(live_slot(i_b) if masked else i_b % KR_g)
                 k_cat = jnp.concatenate([ka, kb_], axis=0)
                 with _scope("qk"):
                     sb = jax.lax.dot_general(
@@ -759,6 +777,8 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                     sa, sb_ = sb[:M], sb[M:]
                     if use_fp8_q or q_sc != 1.0:
                         sa, sb_ = sa * q_sc, sb_ * q_sc
+                    if masked:
+                        sa, sb_ = col_mask(sa, i_a), col_mask(sb_, i_b)
                 with _scope("softmax"):
                     pa = jnp.exp2(sa) if c.attn_exp2 else jnp.exp(sa)
                     pb = jnp.exp2(sb_) if c.attn_exp2 else jnp.exp(sb_)
@@ -784,9 +804,9 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                     ls1,
                 )
 
-            def pv_pair(i_a, i_b, pa_b, pb_b):
-                va = chunk_v(i_a % KR_g)
-                vb_ = chunk_v(i_b % KR_g)
+            def pv_pair(i_a, i_b, pa_b, pb_b, masked=False):
+                va = chunk_v(live_slot(i_a) if masked else i_a % KR_g)
+                vb_ = chunk_v(live_slot(i_b) if masked else i_b % KR_g)
                 p_cat = jnp.concatenate([pa_b, pb_b], axis=1)
                 v_cat = jnp.concatenate([va, vb_], axis=1)
                 with _scope("pv"):
@@ -800,7 +820,10 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
             zl = jnp.zeros((M, LANE), jnp.float32)
             za = jnp.zeros((M, c.attn_width), jnp.float32)
             for t in range(NS):
-                wait_chunk(geo, t % KR_g)
+                if tail:
+                    pl.when(t < n_ch)(functools.partial(wait_chunk, geo, t % KR_g))
+                else:
+                    wait_chunk(geo, t % KR_g)
             if not use_stack2 and _can_w2_attn_scratch(c):
                 w_hd = hd // c.sal_pack
                 w2_rows = (c.expert_depth + 1) * (c.inter_local // FP4_PACK)
@@ -1322,12 +1345,13 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
             # own); at its own pair the DMA chain fences the next pair's loads, starving the MXU
             refill_at = [min(u + 1, NS // 2 - 1) for u in range(NS // 2)]
 
-            def pv_u(i0, par, u, ac0, ac1):
+            def pv_u(i0, par, u, ac0, ac1, masked=False):
                 dpv = pv_pair(
                     i0 + 2 * u,
                     i0 + 2 * u + 1,
                     p_get(par, 2 * u),
                     p_get(par, 2 * u + 1),
+                    masked,
                 )
                 if use_fp8_p:
                     dpv = _scale_pv(dpv, psc_get(par, 2 * u))
@@ -1335,8 +1359,10 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                     return ac0 + dpv, ac1
                 return ac0, ac1 + dpv
 
-            def qk_u(i0, par, u, ls0, ls1, refill=None):
-                pa, pb, psc_ab, ls0, ls1 = qk_pair(i0 + 2 * u, i0 + 2 * u + 1, ls0, ls1)
+            def qk_u(i0, par, u, ls0, ls1, refill=None, masked=False):
+                pa, pb, psc_ab, ls0, ls1 = qk_pair(
+                    i0 + 2 * u, i0 + 2 * u + 1, ls0, ls1, masked
+                )
                 if refill is not None:
                     # DMA starts order against vector loads and stores only: after the K
                     # loads, before the P stores, the issue overlaps the pops and exp2
@@ -1349,9 +1375,9 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
 
             ls0, ls1 = zl, zl
             for u in range(NS // 2):
-                ls0, ls1 = qk_u(0, 0, u, ls0, ls1)
+                ls0, ls1 = qk_u(0, 0, u, ls0, ls1, masked=tail)
 
-            def step_body(k, carry, ref=None):
+            def step_body(k, carry, ref=None, masked=False):
                 ls0, ls1, ac0, ac1 = carry
                 i0 = NS * k
                 # one P buffer: pair u's P is read by its PV before its QK overwrites it, so
@@ -1359,7 +1385,12 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                 par = npar = 0
                 with _scope("kv_wait"):
                     for t in range(NS):
-                        wait_chunk(geo, (i0 + NS + t) % KR_g)
+                        if masked:
+                            pl.when(i0 + NS + t < n_ch)(
+                                functools.partial(wait_chunk, geo, (i0 + NS + t) % KR_g)
+                            )
+                        else:
+                            wait_chunk(geo, (i0 + NS + t) % KR_g)
 
                 def refill_pair(u):
                     srcs = [w for w in range(NS // 2) if refill_at[w] == u]
@@ -1377,12 +1408,18 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                 for u in range(NS // 2):
                     ac0, ac1 = pv_u(i0, par, u, ac0, ac1)
                     # pair u's slots were read by its PV just above
-                    ls0, ls1 = qk_u(i0 + NS, npar, u, ls0, ls1, refill_pair(u))
+                    ls0, ls1 = qk_u(
+                        i0 + NS, npar, u, ls0, ls1, refill_pair(u), masked=masked
+                    )
                 if ref is None:
                     refill_global(i0 + KR_g)
                 return ls0, ls1, ac0, ac1
 
-            k_full = jnp.clip((n_ch - KR_g) // NS, 0, n_it - 1)
+            # tail: the last step scores the request's last chunks, masked, in this loop
+            def n_steps():
+                return jnp.maximum(n_it - 2, 0) if tail else n_it - 1
+
+            k_full = jnp.clip((n_ch - KR_g) // NS, 0, n_steps())
             init4 = (ls0, ls1, za, za)
             if isinstance(l, int):
                 carry4 = jax.lax.fori_loop(
@@ -1402,10 +1439,17 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                         for x in gls
                     ],
                 )
-            ls0, ls1, ac0, ac1 = jax.lax.fori_loop(k_full, n_it - 1, step_body, carry4)
+            carry4 = jax.lax.fori_loop(k_full, n_steps(), step_body, carry4)
+            if tail:
+                carry4 = jax.lax.cond(
+                    n_it >= 2,
+                    lambda: step_body(n_it - 2, carry4, masked=True),
+                    lambda: carry4,
+                )
+            ls0, ls1, ac0, ac1 = carry4
             i0 = NS * (n_it - 1)
             for u in range(NS // 2):
-                ac0, ac1 = pv_u(i0, 0, u, ac0, ac1)
+                ac0, ac1 = pv_u(i0, 0, u, ac0, ac1, masked=tail)
             refill_global(i0 + KR_g)
             return (init[0], ls0 + ls1, ac0 + ac1), init
 
@@ -1469,6 +1513,14 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
             ):
                 if not gls or (isinstance(l, int) and l not in gls):
                     carry2, k0 = (init, init), 0
+                elif c.attn_tail:
+                    n_it = (n_ch + NS - 1) // NS
+                    carry2 = jax.lax.cond(
+                        n_it > 0,
+                        lambda: pipelined_opt(n_it),
+                        lambda: (init, init),
+                    )
+                    k0 = None
                 else:
                     n_it = n_clean // NS
                     carry2 = jax.lax.cond(
@@ -1497,12 +1549,19 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                     lambda: (init, init),
                 )
                 k0 = _sel(is_global, k_ref, 0)
-            carry2 = jax.lax.fori_loop(
-                k0, n_clean // 2, functools.partial(body, clean=True), carry2
-            )
-            (m_a, l_a, acc_a), (m_b, l_b, acc_b) = jax.lax.fori_loop(
-                n_clean // 2, (n_ch + 1) // 2, body, carry2
-            )
+            if k0 is None:  # attn_tail: the pipelined loop took every chunk
+                (m_a, l_a, acc_a), (m_b, l_b, acc_b) = carry2
+            elif c.attn_tail and is_global is not False:
+                raise NotImplementedError(
+                    "attn_tail needs the pipelined_opt global loop"
+                )
+            else:
+                carry2 = jax.lax.fori_loop(
+                    k0, n_clean // 2, functools.partial(body, clean=True), carry2
+                )
+                (m_a, l_a, acc_a), (m_b, l_b, acc_b) = jax.lax.fori_loop(
+                    n_clean // 2, (n_ch + 1) // 2, body, carry2
+                )
 
             if not c.attn_pipe:
 

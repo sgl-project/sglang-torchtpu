@@ -14,7 +14,9 @@ from sglang_tpu.megakernels.muse_megakernel.common.consts import (
     UNSHIFTED_MAX,
 )
 from sglang_tpu.megakernels.muse_megakernel.common.plan import (
+    compact_buckets,
     dense_tiles,
+    expert_units,
     fold_fits,
     fold_groups,
     owner_window_rows,
@@ -114,6 +116,9 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     stream_depth: int = 10
     # expert slots = expert_depth + 1, sized for fp4 slabs; fp8 layers use adjacent slot pairs
     expert_depth: int = 3
+    # expert depth the SAL KV ring is sized by (0: expert_depth); a deeper expert ring keeps the
+    # tuned KV ring (and its own fp8 chunk VMEM) this way
+    kv_ring_depth: int = 0
     # fp4 experts used by at most this many live (row, slot) pairs (0, 1, 2, 4 or 8) run the
     # exact fp8 block-diagonal dot on just those rows, padded up to the next power of two;
     # busier experts dequantize to bf16 for all rows
@@ -129,6 +134,14 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     # (~0.03 us per expert less). Its looped leaves grow the expert loop's code: with per-layer
     # expert operands (62 leaves) the loop no longer fits the instruction memory.
     ex_issue_pairs: bool = False
+    # qblock fp4: the few-row (or unsplit) loop runs two compact experts per arm (one basic
+    # block), so the second's pushes hide the first's MXU drain and y quantization
+    ex_pair: bool = False
+    # ex_pair, row-tiled: pairs may start at an odd expert (its even partner issues its DMA
+    # pair after the arm), so owner-block groups leave no odd-start singles
+    ex_pair_odd: bool = False
+    # profiling only: fp4 expert arms skip their dots (y = 0), for an HBM-only expert loop
+    ex_nocomp: bool = False
     # in a step of at most few_rows_max rows (n_req * rows_per_req), the o-proj all-reduce is one
     # gather of those rows' partials (one latency phase instead of two) and the ffn-output
     # gather ships only those rows
@@ -241,8 +254,13 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     ex_w2_stage: bool = False
     ex_lhs_fp8: int = 0
     pair_y_stream: bool = False
+    # direct y block sends: block g goes out after expert group g's loops, not after a
+    # readiness test per expert
+    y_send_group_end: bool = False
     sal_kv_split: bool = False
     attn_head_fp8: int = 0
+    attn_fp8_qk: bool = False
+    attn_tail: bool = False
     alias_oag_f: bool = False
     vmem_limit_bytes: int = 60 * 2**20
     # SGLANG_TPU_MUSE_MK_QBLOCK: fp4 experts requantized to one bf16 scale per qblock K rows
@@ -306,7 +324,7 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
     def kv_ring(self):
         if self.kv_sal:  # every chunk the expert w13 slots hold (sal_kv_view)
             return (
-                (self.expert_depth + 1)
+                ((self.kv_ring_depth or self.expert_depth) + 1)
                 * (self.expert_hidden // FP4_PACK)
                 // self.sal_words
             )
@@ -363,9 +381,8 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
         )
         assert self.n_req * self.rows_per_req <= self.rows
         assert 1 <= self.stream_depth <= self.ring_slots - 1
-        assert "fp8" not in self.expert_kinds or (self.expert_depth + 1) % 2 == 0, (
-            "fp8 layers pair the expert slots"
-        )
+        assert self.expert_depth >= 1
+        assert 0 <= self.kv_ring_depth <= self.expert_depth
         assert self.compact_rows in (0, 1, 2, 4, 8)
         assert self.expert_split in (0, 1, 2, 4)
         assert not self.expert_split or self.vec_route
@@ -419,6 +436,35 @@ class MKConfig(MuseGeometry, frozen=True, kw_only=True):
             and self.attn_streams % 2 == 0
             and self.kv_ring >= 2 * self.attn_streams
         )
+        if self.attn_tail:
+            assert (
+                self.kv_sal
+                and self.swa_chunk_pages > 0
+                and self.attn_pipe
+                and self.attn_opt in (3, 4, 5)
+                and self.q_heads * self.rows_per_req <= 64
+                and self.attn_streams % 2 == 0
+                and bool(self.global_layers)
+            ), "attn_tail needs the stack2 pipelined_opt global-layer loop"
+        if self.ex_pair and "fp4" in self.expert_kinds and self.compact_rows > 0:
+            assert not self.split_rows or self.split_rows in compact_buckets(self), (
+                f"ex_pair: split_rows {self.split_rows} is not a compact bucket"
+            )
+            nslot = self.expert_depth + 1
+            if self.row_tile:
+                assert (
+                    self.qblock
+                    and self.tiled_vmem_y >= 1
+                    and self.ex_opt
+                    and nslot >= 4
+                    and len(expert_units(self)) <= 8
+                ), (
+                    "ex_pair on row-tiled steps needs qblock, VMEM y and paired expert DMA issue"
+                )
+            else:
+                assert self.qblock and self.ex_issue_pairs and nslot >= 4, (
+                    "ex_pair needs qblock fp4 experts and paired expert DMA issue"
+                )
         assert self.coll_order in ("ring", "xor")
         if self.fold_f or self.fold_o:
             # arrival-ordered K groups need xor peers; few-row steps gather rows, not blocks
