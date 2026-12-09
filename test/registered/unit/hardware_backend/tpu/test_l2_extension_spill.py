@@ -191,9 +191,10 @@ class SpillFixture:
 
     def setUp(self):
         # Scan for candidates in every step, not every few.
-        scans = patch.object(spill_engine, "_SCAN_INTERVAL_STEPS", 1)
-        scans.start()
-        self.addCleanup(scans.stop)
+        for name, value in (("_SCAN_INTERVAL_STEPS", 1), ("_SCAN_INTERVAL_MS", 0)):
+            scans = patch.object(spill_engine, name, value)
+            scans.start()
+            self.addCleanup(scans.stop)
         self.network = FakeNetwork()
         self.transfers = ByteTransfers()
         self.clock = FakeClock()
@@ -261,6 +262,18 @@ class TestSpillEngine(SpillFixture, CustomTestCase):
         node_hashes = self.ext.ctx.hashes.of(root_node(self.cache, 100))[1]
         self.assertTrue(self.ext.ctx.index.contains(node_hashes))
         self.assertEqual(self.ext.spill.stats["spilled_tokens"], 8)
+
+    def test_serving_engine_scans_at_most_once_per_interval(self):
+        """A scan orders every host leaf; a busy prefill must not pay for one
+        on every step."""
+        self.grant()
+        with patch.object(spill_engine, "_SCAN_INTERVAL_MS", 60_000):
+            self.step()
+            self.assertEqual(len(self.ext.spill._spills), 2)
+            self.settle_slab()
+            with patch.object(self.ext.spill, "_propose", side_effect=AssertionError):
+                self.step()
+        self.assertEqual(self.ext.spill.stats["spills"], 2)
 
     def test_idle_engine_keeps_filling_the_frontier(self):
         """The gaps between requests are when spills catch up with
@@ -400,6 +413,45 @@ class TestSpillEngine(SpillFixture, CustomTestCase):
             self.ext.release_all()
 
 
+class TestRunSpill(SpillFixture, CustomTestCase):
+    def build_cache(self):
+        cache, allocator = full_cache(host_capacity=32)
+        self.run = list(range(100, 108))
+        insert_tokens(cache, allocator, self.run)
+        # A shorter insert splits the run into a parent and a leaf.
+        insert_tokens(cache, allocator, self.run[:4])
+        cache.evict(EvictParams(num_tokens=8))
+        return cache, allocator
+
+    def test_leaf_brings_its_single_child_ancestors_onto_one_decode(self):
+        """A parent becomes a leaf only as its child is evicted, too late to
+        spill it then: only one node per run would get ahead of eviction."""
+        self.grant()
+        self.step()
+        spills = sorted(self.ext.spill._spills.values(), key=lambda s: s.seq)
+        self.assertEqual([len(s.candidate.pages) for s in spills], [4, 4])
+        self.assertEqual(spills[0].candidate.node.parent, spills[1].candidate.node)
+        self.assertEqual({s.decode for s in spills}, {spills[0].decode})
+
+    def test_shared_ancestor_stays_out(self):
+        insert_tokens(self.cache, self.allocator, self.run[:4] + [900, 901, 902, 903])
+        self.cache.evict(EvictParams(num_tokens=4))
+        self.grant()
+        self.step()
+        parent = root_node(self.cache, 100)
+        self.assertNotIn(
+            parent, [s.candidate.node for s in self.ext.spill._spills.values()]
+        )
+
+    def test_run_larger_than_the_budget_starts_when_nothing_is_in_flight(self):
+        """With the default budget of 5% of a small host pool, a whole run
+        never fitted and never started."""
+        self.ext.spill._max_inflight_pages = 2
+        self.grant()
+        self.step()
+        self.assertEqual(len(self.ext.spill._spills), 1)
+
+
 class TestHybridSpill(SpillFixture, CustomTestCase):
     page_size = HYBRID_PAGE
     slab_swa_pages = 16
@@ -414,20 +466,18 @@ class TestHybridSpill(SpillFixture, CustomTestCase):
         self.grant()
         self.step()
         # Attaching the window split the path: the leaf holds its last two
-        # pages, and its parent is spilled only once it is a leaf itself.
-        spill = next(iter(self.ext.spill._spills.values()))
-        self.assertEqual((len(spill.slots), len(spill.swa_slots)), (2, 2))
+        # pages and the window, its parent the first two.
+        leaf_spill = min(self.ext.spill._spills.values(), key=lambda s: s.seq)
+        self.assertEqual((len(leaf_spill.slots), len(leaf_spill.swa_slots)), (2, 2))
         self.settle_slab()
         self.step()
         hashes, _ = chain_hashes(
             self.tokens, page_size=HYBRID_PAGE, start=chain_root(None, None)
         )
-        self.assertIsNone(
-            self.ext.ctx.index.lookup(hashes, first_page=0, min_end_page=1)
-        )
-        plan = self.ext.ctx.index.lookup(hashes, first_page=2, min_end_page=3)
+        plan = self.ext.ctx.index.lookup(hashes, first_page=0, min_end_page=1)
         self.assertEqual((plan.end_page, len(plan.swa_slots)), (4, 2))
-        self.assertEqual(self.ext.spill.stats["spilled_no_window"], 0)
+        # The parent's end has no window in host RAM: no resume point there.
+        self.assertEqual(self.ext.spill.stats["spilled_no_window"], 1)
 
     def test_stored_run_without_its_window_is_spilled_again_to_add_it(self):
         """Pages already in decode DRAM with no window at the node's end are
@@ -454,7 +504,7 @@ class TestHybridSpill(SpillFixture, CustomTestCase):
         self.assertIs(spill.candidate.node, leaf)
         self.assertEqual(len(spill.swa_slots), 2)
 
-    def test_parent_follows_the_run_to_the_decode_its_leaf_went_to(self):
+    def test_parent_follows_its_leaf_to_one_decode(self):
         """A resume reads every page of a run from one decode, so the parent
         must not go to the serving decode when the leaf could not."""
         small = bare_manager(network=self.network, ip="10.0.0.3", port=5000)
@@ -475,13 +525,10 @@ class TestHybridSpill(SpillFixture, CustomTestCase):
         # Served by the small decode, whose share cannot take the leaf's window.
         self.ext.spill.note_served(leaf, 0xD2)
         self.step()
-        self.assertEqual(next(iter(self.ext.spill._spills.values())).decode, 0xD1)
-        self.settle_slab()
-        self.step()
-        with eviction_hook(self.cache, self.ext):
-            self.cache.evict_host(2 * HYBRID_PAGE)
-        self.step()
-        self.assertEqual(next(iter(self.ext.spill._spills.values())).decode, 0xD1)
+        # The parent spills with its leaf and follows it, though the serving
+        # decode could take the parent alone.
+        self.assertEqual({s.decode for s in self.ext.spill._spills.values()}, {0xD1})
+        self.assertEqual(len(self.ext.spill._spills), 2)
 
 
 if __name__ == "__main__":
