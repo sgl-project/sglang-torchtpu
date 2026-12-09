@@ -428,6 +428,31 @@ class TestRelBiasBlocks(CustomTestCase):
                 rel_sub_tile(got[1])  # raises if the bias cannot tile it
                 self.assertEqual(got[0] % got[1], 0)
 
+    def test_log2e_matches_math_log2_e(self):
+        import math
+
+        self.assertAlmostEqual(rpa.LOG2E, math.log2(math.e), places=15)
+
+    def test_custom_mask_single_subtile_does_not_grow_bq_under_f32_budget(self):
+        """Custom-mask prefill shapes are dominated by the int32 mask double buffer,
+        not f32 l/m/acc scratch, so single-subtile f32 headroom must not grow bq."""
+        with mock.patch.object(rpa, "get_tpu_version", return_value=7):
+            blocks = rpa.get_default_block_sizes(
+                jnp.bfloat16,
+                jnp.bfloat16,
+                32,
+                8,
+                128,
+                128,
+                16384,
+                64,
+                32768 // 128 + 2,
+                case=rpa.RpaCase.MIXED,
+                vmem_limit_bytes=TPU7X_VMEM,
+                use_custom_mask=True,
+            )
+        self.assertEqual((blocks["bq_sz"], blocks["bkv_sz"]), (32, 512))
+
 
 if __name__ == "__main__":
     unittest.main()

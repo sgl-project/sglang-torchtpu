@@ -137,5 +137,44 @@ class TestBatchedRpaSpecBackend(CustomTestCase):
         create.assert_called_once_with(factory.draft_model_runner)
 
 
+class TestRpaV3KernelWiring(CustomTestCase):
+    def test_pad_lane_rowsum_env_forwarding_and_default(self):
+        from sglang_tpu.attention_pallas_rpa_v3 import _invoke_v3_kernel
+        from sglang_tpu.envs import envs as tpu_envs
+
+        kwargs = dict(
+            queries=object(),
+            keys=object(),
+            values=object(),
+            kv_cache_fused=object(),
+            kv_lens=object(),
+            page_indices=object(),
+            cu_q_lens=object(),
+            cu_kv_lens=object(),
+            distribution=object(),
+            attention_sink=None,
+            sm_scale=0.125,
+            sliding_window=None,
+            soft_cap=None,
+            k_scale=None,
+            v_scale=None,
+        )
+        with patch.dict("os.environ", {}, clear=False):
+            import os
+
+            os.environ.pop("SGLANG_TPU_ENABLE_RPA_PAD_LANE_ROWSUM", None)
+            self.assertFalse(tpu_envs.SGLANG_TPU_ENABLE_RPA_PAD_LANE_ROWSUM.get())
+            stub = Mock()
+            _invoke_v3_kernel(stub, **kwargs)
+            self.assertFalse(stub.call_args.kwargs["pad_lane_rowsum"])
+
+        with patch.dict(
+            "os.environ", {"SGLANG_TPU_ENABLE_RPA_PAD_LANE_ROWSUM": "1"}, clear=False
+        ):
+            stub = Mock()
+            _invoke_v3_kernel(stub, **kwargs)
+            self.assertTrue(stub.call_args.kwargs["pad_lane_rowsum"])
+
+
 if __name__ == "__main__":
     unittest.main()
