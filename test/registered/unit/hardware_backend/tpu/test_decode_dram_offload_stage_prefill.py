@@ -72,6 +72,8 @@ class _Ops:
         self.outcomes = {}
         self.offers = {}
         self.lacking = set()
+        # Pages of an offered prefix this stage holds in host RAM, by room.
+        self.held_pages = {}
         self.start_ok = True
         self.read_outcomes = {}
 
@@ -105,8 +107,14 @@ class _Ops:
         self._did("lacks", room, pages)
         return room in self.lacking
 
-    def start(self, room, pages):
-        self._did("start", room, pages)
+    def held(self, room, pages, lacks):
+        return self.held_pages.get(room, 0 if lacks else pages)
+
+    def start(self, room, pages, first_page=0):
+        if first_page:
+            self._did("start", room, pages, first_page)
+        else:
+            self._did("start", room, pages)
         return self.start_ok
 
     def commit(self, room):
@@ -285,6 +293,56 @@ class TestRecall(unittest.TestCase):
         done = ring.same_on_every_stage(self, "commit", "abandon", "resolve")
         self.assertEqual([e[1] for e in done], ["commit", "resolve"])
         self.assertEqual([s.recall.stats["pulled_pages"] for s in ring.stages], [5] * 4)
+
+    def test_every_stage_reads_past_the_shortest_prefix_any_stage_holds(self):
+        """A stage that lacks the end of a prefix keeps the pages it holds:
+        reading the whole offer made room for all of it in the host pool,
+        evicting other sessions for pages that were already there."""
+        ring = _Ring()
+        for ops, held in zip(ring.ops, (4, 3, 4, 4)):
+            ops.lacking.add(self.ROOM)
+            ops.held_pages[self.ROOM] = held
+            ops.read_outcomes[self.ROOM] = True
+        self._offer(ring)
+        ring.step(16)
+        started = ring.same_on_every_stage(self, "start")
+        self.assertEqual([e[1:] for e in started], [("start", self.ROOM, 5, 3)])
+        done = ring.same_on_every_stage(self, "commit", "abandon", "resolve")
+        self.assertEqual([e[1] for e in done], ["commit", "resolve"])
+        for stage in ring.stages:
+            self.assertEqual(stage.recall.stats["pulled_pages"], 2)
+            self.assertEqual(stage.recall.stats["kept_pages"], 3)
+
+    def test_a_stage_holding_the_whole_prefix_does_not_shorten_the_read(self):
+        ring = _Ring()
+        # Stage 1 lacks the last page; the others hold the prefix whole.
+        ring.ops[1].lacking.add(self.ROOM)
+        ring.ops[1].held_pages[self.ROOM] = 4
+        self._offer(ring)
+        ring.step(12)
+        started = ring.same_on_every_stage(self, "start")
+        self.assertEqual([e[1:] for e in started], [("start", self.ROOM, 5, 4)])
+
+    def test_a_stage_with_no_host_prefix_makes_every_stage_read_it_all(self):
+        ring = _Ring()
+        for ops, held in zip(ring.ops, (4, 4, 0, 4)):
+            ops.lacking.add(self.ROOM)
+            ops.held_pages[self.ROOM] = held
+        self._offer(ring)
+        ring.step(12)
+        started = ring.same_on_every_stage(self, "start")
+        self.assertEqual([e[1:] for e in started], [("start", self.ROOM, 5)])
+
+    def test_the_in_flight_budget_counts_only_the_pages_read(self):
+        ring = _Ring(max_inflight_pages=6)
+        ring.rooms = [1000, 1001]
+        for ops in ring.ops:
+            ops.lacking.update((1000, 1001))
+            ops.offers.update({1000: 5, 1001: 5})
+            ops.held_pages.update({1000: 3, 1001: 3})
+        ring.step(12)
+        started = ring.same_on_every_stage(self, "start")
+        self.assertEqual(sorted(e[2] for e in started), [1000, 1001])
 
     def test_no_pull_when_every_stage_holds_the_prefix(self):
         ring = _Ring()

@@ -340,6 +340,111 @@ class TestPipelinePrefillAgainstTensorParallelDecode(CustomTestCase):
             [s.extension.workers.push.stats["started"] for s in pair.stages], [1, 1]
         )
 
+    def test_a_recall_reads_only_the_pages_past_what_the_stages_hold(self):
+        """A returning session whose first half is still in the prefill's host
+        pool: the stages keep it and read the second half. Reading the whole
+        offer took host room for all of it and evicted other sessions for
+        pages that were already there."""
+        pair = _Pair(self)
+        self._serve_and_push(pair)
+        landing = pair.decode.extension.landing
+        pair.decode_transfers("received")
+        pair.stage_transfers("sent")
+        pair.decode_step()
+        pair.ring_step(LAG + 2)
+        half = self.SESSION[:8]
+        for stage in pair.stages:
+            stage.cache.evict_host(16, FULL)
+            insert_tokens(stage.cache, stage.allocator, half)
+            stage.cache.evict(EvictParams(num_tokens=8))
+            self.assertEqual(host_hit(stage.cache, half), 8)
+            self.assertEqual(host_hit(stage.cache, self.SESSION), 8)
+        free = [stage.host.available_size() for stage in pair.stages]
+
+        tokens = self.SESSION + [1, 2, 3, 4]
+        pair.request(7, tokens)
+        pair.decode.extension.source.offer_stage_prefix(
+            room=7, tokens=tokens[:-1], scope=(None, None)
+        )
+        pair.decode_asks_for(7)
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        for index, stage in enumerate(pair.stages):
+            (read,) = stage.host.transfer.reads.values()
+            self.assertEqual(read["remote_block_ids"], list(range(8, 16)))
+            registered = landing._pools.transfer(index).registrations
+            self.assertEqual([r[1] for r in registered.values()], [list(range(8, 16))])
+            # Room was made for the eight pages read, not for sixteen.
+            self.assertEqual(stage.host.available_size(), free[index] - 8)
+        pair.stage_transfers("received")
+        pair.decode_transfers("sent")
+        pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        for index, stage in enumerate(pair.stages):
+            self.assertEqual(host_hit(stage.cache, self.SESSION), 16)
+            stats = stage.extension.workers.recall.stats
+            self.assertEqual((stats["pulled_pages"], stats["kept_pages"]), (8, 8))
+            self.assertEqual(stage.host.available_size(), free[index] - 8)
+            self.assertEqual(stage.extension.recall._pulls, {})
+        self.assertIn((0, ["rid-7"]), pair.popped)
+        # The kept half is locked only for the pull: once the request left
+        # the queue the whole session can be evicted again.
+        for index, stage in enumerate(pair.stages):
+            stage.queue.queue.clear()
+        pair.ring_step(LAG + 2)
+        for index, stage in enumerate(pair.stages):
+            stage.cache.evict_host(16, FULL)
+            self.assertEqual(host_hit(stage.cache, self.SESSION), 0)
+            self.assertEqual(stage.host.available_size(), free[index] + 8)
+
+    def test_a_kept_prefix_evicted_before_the_pull_starts_gives_it_up(self):
+        """The stages vote what they hold a loop before they act on it. A
+        stage that lost the prefix in between cannot join the read at the
+        agreed page, so no stage pulls and the prefill computes the prompt."""
+        pair = _Pair(self)
+        self._serve_and_push(pair)
+        pair.decode_transfers("received")
+        pair.stage_transfers("sent")
+        pair.decode_step()
+        pair.ring_step(LAG + 2)
+        half = self.SESSION[:8]
+        for stage in pair.stages:
+            stage.cache.evict_host(16, FULL)
+            insert_tokens(stage.cache, stage.allocator, half)
+            stage.cache.evict(EvictParams(num_tokens=8))
+        free = [stage.host.available_size() for stage in pair.stages]
+        # Imported here: the pair patches the pool builder before the stages'
+        # ops module first binds it.
+        from sglang_tpu.disaggregation.decode_dram_offload import stage_prefill_ops
+
+        ops = pair.stages[1].extension.recall
+        real = stage_prefill_ops.host_backed_prefix
+        calls = {"n": 0}
+
+        def lost_on_second_look(cache, key, num_tokens, page_size):
+            # The vote sees the prefix; the start, on stage 1, does not.
+            calls["n"] += cache is ops._ctx.cache
+            if cache is ops._ctx.cache and calls["n"] > 1:
+                return cache.tree_core.root_node, 0, []
+            return real(cache, key, num_tokens, page_size)
+
+        with patch.object(stage_prefill_ops, "host_backed_prefix", lost_on_second_look):
+            tokens = self.SESSION + [1, 2, 3, 4]
+            pair.request(7, tokens)
+            pair.decode.extension.source.offer_stage_prefix(
+                room=7, tokens=tokens[:-1], scope=(None, None)
+            )
+            pair.decode_asks_for(7)
+            pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+            pair.stage_transfers("failed")
+            pair.decode_transfers("failed")
+            pair.ring_step(2 * LAG + 4, ready={"rid-7"})
+        self.assertEqual(ops.stats["held_lost"], 1)
+        for index, stage in enumerate(pair.stages):
+            self.assertEqual(stage.extension.workers.recall.stats["pulls"], 0)
+            self.assertEqual(stage.extension.recall._pulls, {})
+            self.assertEqual(stage.host.available_size(), free[index])
+            self.assertEqual(host_hit(stage.cache, self.SESSION), 8)
+        self.assertIn((0, ["rid-7"]), pair.popped)
+
     def test_a_recall_that_fails_on_one_stage_is_given_up_by_all(self):
         pair = _Pair(self)
         self._serve_and_push(pair)

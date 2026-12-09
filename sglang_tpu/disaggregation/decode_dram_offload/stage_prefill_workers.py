@@ -14,7 +14,8 @@ Push, per branch:
 
 Recall, per request in bootstrap:
     every stage holds the decode's offer of the same length  ->  each checks
-    whether its tree lacks the prefix; if any does, all pull it  ->  every
+    whether its tree lacks the prefix and how much of it its host pool holds;
+    if any lacks it, all pull the pages past the shortest held prefix  ->  every
     stage's read settled: all insert the prefix, or none does and the prefill
     computes the prompt.
 """
@@ -131,6 +132,10 @@ class _Recall:
     # "eval": each stage says whether it lacks the prefix. "pull": reading.
     phase: str
     lacks_here: bool = False
+    # Pages of the prefix this stage holds in host RAM, from its start.
+    held_here: int = 0
+    # Pages read once pulling: the offer past the prefix every stage holds.
+    pull_pages: int = 0
     failed_here: bool = False
 
 
@@ -140,8 +145,12 @@ class StageRecallCore:
         if none arrived (yet).
     lacks(room, pages) -> bool: whether this stage's tree does not hold the
         offered prefix; from the tree alone.
-    start(room, pages) -> bool: reserve host pages and ask the hosting decode
-        rank for this stage's share; False if it could not.
+    held(room, pages, lacks) -> int: pages of the offered prefix, from its
+        start, this stage holds in host RAM; from the tree alone.
+    start(room, pages, first_page) -> bool: keep this stage's own prefix
+        [0, first_page), reserve host pages for the rest and ask the hosting
+        decode rank for this stage's share of them; False if it could not
+        (also when it no longer holds that prefix).
     outcome(room) -> Optional[bool]: None until this stage's read settled or
         was refused; then whether the pages arrived. Drives the read.
     commit(room): insert the read prefix into the tree and pin it for the
@@ -155,14 +164,23 @@ class StageRecallCore:
         self._recalls: Dict[int, _Recall] = {}
         self._done = _Recent()
         self.stats = dict.fromkeys(
-            ("offers", "pulls", "pulled_pages", "held", "over_budget", "failed"), 0
+            (
+                "offers",
+                "pulls",
+                "pulled_pages",
+                "kept_pages",
+                "held",
+                "over_budget",
+                "failed",
+            ),
+            0,
         )
 
     def has_recalls_in_flight(self) -> bool:
         return any(recall.phase == "pull" for recall in self._recalls.values())
 
     def _inflight_pages(self) -> int:
-        return sum(r.pages for r in self._recalls.values() if r.phase == "pull")
+        return sum(r.pull_pages for r in self._recalls.values() if r.phase == "pull")
 
     def votes(self, votes: Votes, rooms: Iterable[int]) -> None:
         for room in rooms:
@@ -175,6 +193,8 @@ class StageRecallCore:
                 votes.all_of.add(f"recall={room}")
                 if recall.lacks_here:
                     votes.any_of.add(f"recall+{room}")
+                # Every stage reads the same pages: the smallest of these.
+                votes.any_of.add(f"recall@{room}:{recall.held_here}")
                 continue
             outcome = False if recall.failed_here else self._ops.outcome(room)
             if outcome is not None:
@@ -186,7 +206,12 @@ class StageRecallCore:
         for room in sorted(self._recalls):
             recall = self._recalls[room]
             if recall.phase == "eval" and f"recall={room}" in verdict.all_of:
-                self._decide_pull(room, recall, f"recall+{room}" in verdict.any_of)
+                self._decide_pull(
+                    room,
+                    recall,
+                    f"recall+{room}" in verdict.any_of,
+                    self._agreed_first_page(room, recall, verdict),
+                )
             elif recall.phase == "pull" and f"recall!{room}" in verdict.all_of:
                 del self._recalls[room]
                 if f"recall-{room}" in verdict.any_of:
@@ -194,7 +219,8 @@ class StageRecallCore:
                     self._ops.abandon(room)
                 else:
                     self.stats["pulls"] += 1
-                    self.stats["pulled_pages"] += recall.pages
+                    self.stats["pulled_pages"] += recall.pull_pages
+                    self.stats["kept_pages"] += recall.pages - recall.pull_pages
                     self._ops.commit(room)
                 self._ops.resolve(room)
         for name in sorted(verdict.all_of):
@@ -204,18 +230,39 @@ class StageRecallCore:
             if room in self._recalls:
                 continue
             self.stats["offers"] += 1
+            lacks = bool(self._ops.lacks(room, pages))
             self._recalls[room] = _Recall(
-                pages=pages, phase="eval", lacks_here=bool(self._ops.lacks(room, pages))
+                pages=pages,
+                phase="eval",
+                lacks_here=lacks,
+                held_here=int(self._ops.held(room, pages, lacks)),
             )
 
-    def _decide_pull(self, room: int, recall: _Recall, lacking: bool) -> None:
+    @staticmethod
+    def _agreed_first_page(room: int, recall: _Recall, verdict: Verdict) -> int:
+        """The first page all stages read: the shortest host prefix any stage
+        reported. A stage that holds more reads pages it has; its insert frees
+        those."""
+        prefix = f"recall@{room}:"
+        held = [
+            int(name[len(prefix) :])
+            for name in verdict.any_of
+            if name.startswith(prefix)
+        ]
+        return max(0, min([*held, recall.pages - 1])) if held else 0
+
+    def _decide_pull(
+        self, room: int, recall: _Recall, lacking: bool, first_page: int = 0
+    ) -> None:
+        pull_pages = recall.pages - first_page
         if not lacking:
             self.stats["held"] += 1
-        elif self._inflight_pages() + recall.pages > self._max_inflight_pages:
+        elif self._inflight_pages() + pull_pages > self._max_inflight_pages:
             self.stats["over_budget"] += 1
         else:
             recall.phase = "pull"
-            recall.failed_here = not self._ops.start(room, recall.pages)
+            recall.pull_pages = pull_pages
+            recall.failed_here = not self._ops.start(room, recall.pages, first_page)
             return
         del self._recalls[room]
         self._ops.resolve(room)
