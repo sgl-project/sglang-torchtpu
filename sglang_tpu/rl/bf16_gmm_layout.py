@@ -137,9 +137,13 @@ def prepare_bf16_gmm_experts(layer: torch.nn.Module) -> None:
         _layer_experts(layer), interleaved=True, padded_intermediate=padded_intermediate
     )
     _bind(layer, experts)
+    layer.bf16_gmm_layout_applied = True
 
 
 def restore_bf16_gmm_experts(layer: torch.nn.Module) -> None:
+    # a failed reload rolls back by restoring again, onto the checkpoint layout
+    if not layer.bf16_gmm_layout_applied:
+        return
     experts = from_gmm_layout(
         _layer_experts(layer),
         hidden=layer.hidden_size,
@@ -147,3 +151,4 @@ def restore_bf16_gmm_experts(layer: torch.nn.Module) -> None:
         interleaved=True,
     )
     _bind(layer, experts)
+    layer.bf16_gmm_layout_applied = False

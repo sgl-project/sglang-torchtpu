@@ -15,6 +15,7 @@ from torch.nn.parameter import Parameter
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.rl import bf16_gmm_layout
 from sglang_tpu.rl import bf16_moe_gmm_layout as hooks
+from sglang_tpu.rl.bf16_gmm_layout import _EXPERT_PARAMS
 
 EXPERTS, HIDDEN, INTER, PADDED_INTER = 2, 40, 24, 128
 ALPHA, LIMIT = 1.702, 7.0
@@ -85,16 +86,30 @@ class TestBf16GmmLayout(CustomTestCase):
         """An RL reload writes the checkpoint layout into the same Parameters, which the
         engine's compiled graphs hold; the round trip must be exact."""
         layer = _gpt_oss_layer()
-        names = ("w13_weight", "w13_weight_bias", "w2_weight", "w2_weight_bias")
-        params = [getattr(layer, name) for name in names]
+        params = [getattr(layer, name) for name in _EXPERT_PARAMS]
         originals = [p.data.clone() for p in params]
 
         hooks.process_after_load(None, None, layer)
         hooks.restore_before_load(None, None, layer)
 
-        for name, param, original in zip(names, params, originals):
+        for name, param, original in zip(_EXPERT_PARAMS, params, originals):
             self.assertIs(getattr(layer, name), param, name)
             torch.testing.assert_close(param.data, original, rtol=0, atol=0)
+
+    def test_a_second_restore_leaves_the_checkpoint_layout(self):
+        """A failed `update_weights_from_disk` rolls back by restoring again; the second
+        restore must not treat checkpoint-layout weights as the gmm layout."""
+        layer = _gpt_oss_layer()
+        originals = [getattr(layer, name).data.clone() for name in _EXPERT_PARAMS]
+
+        hooks.process_after_load(None, None, layer)
+        hooks.restore_before_load(None, None, layer)
+        hooks.restore_before_load(None, None, layer)
+
+        for name, original in zip(_EXPERT_PARAMS, originals):
+            torch.testing.assert_close(
+                getattr(layer, name).data, original, rtol=0, atol=0, msg=name
+            )
 
     def test_matches_the_mxfp4_checkpoints_layout(self):
         """GPT-OSS's MXFP4 checkpoint is laid out by core's copy of this layout after
