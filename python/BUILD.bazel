@@ -137,6 +137,7 @@ py_library(
         "@sglang_pypi//tabulate",
         "@sglang_pypi//tiktoken",
         "@sglang_pypi//timm",
+        "@sglang_pypi//tml_renderers",
         "@sglang_pypi//tokenizers",
         "@sglang_pypi//torch",
         "@sglang_pypi//torchao",

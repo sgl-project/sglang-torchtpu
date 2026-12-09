@@ -125,7 +125,7 @@ executing==2.3.0
     # via stack-data
 expecttest==0.3.0
     # via sglang (bazel-out/k8-opt/bin/requirements/regenerate_lock.scratch/0/pyproject.toml)
-fastapi==0.165.2
+fastapi==0.166.0
     # via
     #   sglang (bazel-out/k8-opt/bin/requirements/regenerate_lock.scratch/0/pyproject.toml)
     #   sglang-router
@@ -170,7 +170,7 @@ h11==0.16.0
     #   uvicorn
 hf-transfer==0.1.9
     # via sglang (bazel-out/k8-opt/bin/requirements/regenerate_lock.scratch/0/pyproject.toml)
-hf-xet==1.8.0
+hf-xet==1.8.2
     # via huggingface-hub
 httpcore==1.0.9
     # via httpx
@@ -219,7 +219,7 @@ jaxlib==0.11.2
     # via
     #   sglang (bazel-out/k8-opt/bin/requirements/regenerate_lock.scratch/0/pyproject.toml)
     #   jax
-jedi==0.20.1
+jedi==0.20.2
     # via ipython
 jinja2==3.1.6
     # via
@@ -304,7 +304,7 @@ multiprocess==0.70.19
     # via
     #   datasets
     #   evaluate
-narwhals==2.30.0
+narwhals==2.31.0
     # via scikit-learn
 nest-asyncio==1.6.0
     # via outlines
@@ -381,7 +381,7 @@ pandas==3.1.2
     #   sglang (bazel-out/k8-opt/bin/requirements/regenerate_lock.scratch/0/pyproject.toml)
     #   datasets
     #   evaluate
-parso==0.8.7
+parso==0.8.8
     # via jedi
 partial-json-parser==0.2.1.1.post7
     # via sglang (bazel-out/k8-opt/bin/requirements/regenerate_lock.scratch/0/pyproject.toml)
@@ -502,7 +502,7 @@ referencing==0.37.0
     #   jsonschema
     #   jsonschema-specifications
     #   outlines
-regex==2026.12.6
+regex==2026.12.8
     # via
     #   nltk
     #   sacrebleu
@@ -604,6 +604,8 @@ tiktoken==0.14.0
     #   lm-eval
     #   mistral-common
 timm==1.0.25
+    # via sglang (bazel-out/k8-opt/bin/requirements/regenerate_lock.scratch/0/pyproject.toml)
+tml-renderers==0.4.1
     # via sglang (bazel-out/k8-opt/bin/requirements/regenerate_lock.scratch/0/pyproject.toml)
 tokenizers==0.23.3
     # via
@@ -707,7 +709,7 @@ uvicorn==0.56.0
     # via
     #   sglang (bazel-out/k8-opt/bin/requirements/regenerate_lock.scratch/0/pyproject.toml)
     #   sglang-router
-uvloop==0.23.0
+uvloop==0.24.0
     # via sglang (bazel-out/k8-opt/bin/requirements/regenerate_lock.scratch/0/pyproject.toml)
 wcwidth==0.9.6
     # via prompt-toolkit
