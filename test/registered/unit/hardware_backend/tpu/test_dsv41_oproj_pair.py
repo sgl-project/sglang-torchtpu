@@ -85,6 +85,9 @@ def _collective_ids(tree: pathlib.Path) -> dict[int, list[str]]:
 
     for path in tree.rglob("*.py"):
         rel = str(path.relative_to(tree))
+        # Other model families' kernels never share a program with DSv4.1.
+        if rel.startswith("multimodal_gen/"):
+            continue
         try:
             mod = ast.parse(path.read_text())
         except SyntaxError:

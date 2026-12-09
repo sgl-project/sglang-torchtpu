@@ -222,6 +222,7 @@ from sglang.srt.models.deepseek_common.utils import (
 )
 from sglang.srt.models.utils import is_non_idle_and_non_empty
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     LoRABatchLayout,
     attention_backends,
@@ -2187,8 +2188,12 @@ class DeepseekV2AttentionMLA(
             and not reduce_results
             and can_defer_cp_decode_attn_tp()
         )
-        self.dcp_size = mla_attention_dcp_size(
-            config, dcp_size=get_parallel().attn_dcp_size, is_nextn=is_nextn
+        self.dcp_size = (
+            mla_attention_dcp_size(
+                config, dcp_size=get_parallel().attn_dcp_size, is_nextn=is_nextn
+            )
+            if current_platform.runs_mla_dcp_in_model()
+            else 1
         )
         self.num_heads = num_heads
         assert num_heads % attn_tp_size == 0
@@ -2735,7 +2740,8 @@ class DeepseekV2AttentionMLA(
             q = self.q_b_proj_qrep.quant_method.apply(self.q_b_proj_qrep, x)
         else:
             q = torch.nn.functional.linear(x, self.q_b_proj_qrep_weight)
-        return q.view(-1, self.num_local_heads * self.dcp_size, self.qk_head_dim)
+        dcp_size = self.dcp_size if self.dcp_size > 1 else get_parallel().attn_dcp_size
+        return q.view(-1, self.num_local_heads * dcp_size, self.qk_head_dim)
 
     def q_b_proj_forward(self, q_lora: torch.Tensor) -> torch.Tensor:
         if self._use_min_latency_q_b_gemm is None:

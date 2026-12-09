@@ -12,6 +12,7 @@ import logging
 
 from sglang.srt.arg_groups.choices import add_attention_backend_choices
 from sglang.srt.plugins.hook_registry import HookType
+from sglang_tpu.envs import envs
 from sglang_tpu.hooks.all_gather_via_all_reduce import (
     gather_and_crop_vocab,
     gather_attn_tp_logits,
@@ -96,6 +97,7 @@ from sglang_tpu.hooks.mhc import (
 )
 from sglang_tpu.hooks.mlp_sync_cache import hook_specs as mlp_sync_cache_hooks
 from sglang_tpu.hooks.mlp_sync_pyints import hook_specs as mlp_sync_pyints_hooks
+from sglang_tpu.hooks.moe_fused_ep import hook_specs as moe_fused_ep_hooks
 from sglang_tpu.hooks.moe_topk import (
     biased_grouped_topk,
     biased_topk,
@@ -125,7 +127,7 @@ from sglang_tpu.hooks.server_prompt_ids import hook_specs as server_prompt_ids_h
 from sglang_tpu.hooks.skip_dead_dp_uploads import (
     hook_specs as skip_dead_dp_uploads_hooks,
 )
-from sglang_tpu.hooks.spec_tp_sync import broadcast_undeferred
+from sglang_tpu.hooks.spec_tp_sync import broadcast_undeferred, sampler_sync_undeferred
 from sglang_tpu.hooks.spec_worker import select_experimental_spec_worker
 from sglang_tpu.hooks.swa_miss_metrics import hook_specs as swa_miss_metrics_hooks
 from sglang_tpu.hooks.twolevel_allreduce import all_reduce as twolevel_all_reduce
@@ -137,6 +139,7 @@ from sglang_tpu.hooks.twolevel_allreduce import (
 )
 from sglang_tpu.kv_pool_host import register_unified_hicache_strategy
 from sglang_tpu.models.deepseek_v41.hooks import hook_specs as dsv41_hooks
+from sglang_tpu.rl.fp8_reload import hook_specs as fp8_reload_hooks
 from sglang_tpu.rust_tree_core import hook_specs as rust_tree_core_hooks
 from sglang_tpu.rust_tree_core import register_rust_tpu_tree_cores
 
@@ -480,6 +483,11 @@ HOOKS: list[tuple] = [
         HookType.AROUND,
     ),
     (
+        "sglang.srt.layers.sampler.Sampler._sync_token_ids_across_tp",
+        sampler_sync_undeferred,
+        HookType.AROUND,
+    ),
+    (
         "sglang.srt.model_loader.loader.get_model_loader",
         _select_tpu_ep_local_runai_loader,
         HookType.AFTER,
@@ -542,6 +550,14 @@ HOOKS.extend(skip_dead_dp_uploads_hooks())
 HOOKS.extend(compiled_op_fast_call_hooks())
 # hybrid_arch.mambaish_config cached per model config (only with SGLANG_TPU_MAMBAISH_CONFIG_CACHE).
 HOOKS.extend(config_probe_cache_hooks())
+HOOKS.extend(fp8_reload_hooks())
+
+if envs.SGLANG_TPU_ENABLE_TRUE_ON_POLICY.get():
+    # Imported only with the mode on: the package registers its Pallas kernels at import.
+    from sglang_tpu.rl.true_on_policy.hooks import hook_specs as true_on_policy_hooks
+
+    HOOKS.extend(true_on_policy_hooks())
+
 # After dsv4_hooks: the V4.1 pool hooks must be the outer wrapper.
 HOOKS.extend(dsv41_hooks())
 # MLP-sync rows on Python ints (only with SGLANG_TPU_DSV41_MLP_SYNC_PYINTS). After
@@ -553,6 +569,8 @@ HOOKS.extend(mlp_sync_pyints_hooks())
 HOOKS.extend(rust_tree_core_hooks())
 # Run_batch stack sampler (opt-in diagnostic, SGLANG_TPU_DSV41_PYSAMPLE_HZ).
 HOOKS.extend(pysample_hooks())
+
+HOOKS.extend(moe_fused_ep_hooks())
 
 _registered = False
 

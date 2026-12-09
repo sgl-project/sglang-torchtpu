@@ -10,7 +10,7 @@ from sglang_tpu.muse_megakernel.common.config import (
 )
 from sglang_tpu.muse_megakernel.common.consts import LANE, SMALL
 from sglang_tpu.muse_megakernel.common.numerics import _rms
-from sglang_tpu.muse_megakernel.common.plan import expert_units, n_expert_refs
+from sglang_tpu.muse_megakernel.common.plan import layer_units, n_expert_refs
 from sglang_tpu.muse_megakernel.common.qkv import attention_inputs
 from sglang_tpu.muse_megakernel.prefill.tp.attn_out import attn_out_call
 from sglang_tpu.muse_megakernel.prefill.tp.post_moe import post_moe_call
@@ -19,22 +19,12 @@ from sglang_tpu.muse_megakernel.prefill.tp.post_moe import post_moe_call
 N_STEP_ARGS = 8
 
 
-def _layer_experts(c: PFConfig) -> list:
-    """Per layer: (expert unit index, layer index in its stacked group or None)."""
-    out: list = [None] * c.n_layers
-    for u, unit in enumerate(expert_units(c)):
-        if unit[0] == "group":
-            for li in range(unit[1], unit[2]):
-                out[li] = (u, li - unit[1])
-        else:
-            out[unit[1]] = (u, None)
-    return out
-
-
 def build_forward(c: PFConfig, axis: str = "model"):
     """(meta, pos, kv_lens, cu_q, dist, pf, psw, emb, *weights in kernel.WEIGHT_NAMES order,
     *experts, *kv) -> (hidden, aux, *kv). meta is [live rows, TP rank]; smalls rows hold the
-    norms' gains (zero-centered weights + 1), as for the decode megakernel."""
+    norms' gains (zero-centered weights + 1), as for the decode megakernel. kv holds one pool per
+    layer, or TpuUnifiedSWAKVPool's c.n_kv_buffers shared buffers; then psw is the SWA groups'
+    page tables back to back."""
     from sglang_tpu.attention.pallas.batched_rpa import configs
     from sglang_tpu.attention.pallas.batched_rpa.wrapper import (
         ragged_paged_attention,
@@ -45,14 +35,14 @@ def build_forward(c: PFConfig, axis: str = "model"):
     L, T, hd = c.n_layers, c.rows, c.head_dim
     qd, kvd, He = c.q_dim, c.kv_dim, c.expert_hidden
     ne = n_expert_refs(c)
-    layer_experts = _layer_experts(c)
+    layer_experts = layer_units(c)
     attn_out = attn_out_call(c, ATTN_OUT_TILE, axis)
     post_moe = {
         r: post_moe_call(c, POST_MOE_TILE, next_rope=r, axis=axis)
         for r in (True, False, None)
     }
 
-    def attention(l, q, kvs, kv_pool, kv_lens, pf, psw, cu_q, dist):
+    def attention(l, q, kvs, kv_pool, kv_lens, table, cu_q, dist):
         is_global = l in c.global_layers
         return ragged_paged_attention(
             q.reshape(T, c.q_heads, hd),
@@ -60,7 +50,7 @@ def build_forward(c: PFConfig, axis: str = "model"):
             kvs[:, kvd:].astype(jnp.float8_e4m3fn).reshape(T, c.kv_heads, hd),
             kv_pool,
             kv_lens,
-            pf if is_global else psw,
+            table,
             cu_q,
             dist,
             sm_scale=c.attn_scale,
@@ -133,8 +123,11 @@ def build_forward(c: PFConfig, axis: str = "model"):
             c, x, smalls[0], wqkvg[0], rope_rows if c.use_rope(0) else None
         )
         aux = []
+        swa_tables = psw.reshape(c.n_swa_groups, -1)
         for l in range(L):
-            o, kv[l] = attention(l, q, kvs, kv[l], kv_lens, pf, psw, cu_q, dist)
+            b = c.layer_kv_buf(l)
+            table = pf if l in c.global_layers else swa_tables[c.layer_swa_group(l)]
+            o, kv[b] = attention(l, q, kvs, kv[b], kv_lens, table, cu_q, dist)
             lyr = jnp.full((1,), l, jnp.int32)
             x, xe, ids, tw = attn_out(
                 lyr, o.reshape(T, qd), gate, x, wo, wrouter, wpool, smalls

@@ -29,6 +29,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX  # noqa: E402
 from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
 from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry  # noqa: E402
 from sglang.srt.managers.io_struct import (  # noqa: E402
@@ -1222,6 +1223,59 @@ class TestGenerateRequestCleanupOnDispatchFailure(CustomTestCase):
     over-context request) used to leak those entries permanently.
     """
 
+    def test_client_health_probe_rids_rejected_before_dispatch(self):
+        reserved = f"{HEALTH_CHECK_RID_PREFIX}_client"
+        requests = (
+            GenerateReqInput(text="prompt", rid=HEALTH_CHECK_RID_PREFIX),
+            GenerateReqInput(
+                text="prompt", rid=reserved, sampling_params={"max_new_tokens": 1000}
+            ),
+            GenerateReqInput(text=["a", "b"], rid=["user", reserved]),
+            GenerateReqInput(text="prompt", rid=reserved, sampling_params={"n": 2}),
+            EmbeddingReqInput(text="prompt", rid=reserved),
+        )
+        for obj in requests:
+            with self.subTest(request_type=type(obj).__name__, rid=obj.rid):
+                tm = _make_tm_for_generate(self)
+                tm._tokenize_one_request = AsyncMock(
+                    side_effect=AssertionError("Client health RID reached tokenization")
+                )
+                tm._send_one_request = Mock()
+                tm._init_req_state = Mock(wraps=tm._init_req_state)
+
+                async def drive():
+                    with self.assertRaisesRegex(ValueError, "reserved for internal"):
+                        await tm.generate_request(obj).__anext__()
+
+                asyncio.run(drive())
+                tm._init_req_state.assert_not_called()
+                tm._tokenize_one_request.assert_not_awaited()
+                tm._send_one_request.assert_not_called()
+                self.assertEqual(tm.rid_to_state, {})
+
+    def test_internal_probe_can_dispatch_with_server_argument(self):
+        tm = _make_tm_for_generate(self)
+        obj = GenerateReqInput(input_ids=[0], rid=f"{HEALTH_CHECK_RID_PREFIX}_internal")
+        tokenized = SimpleNamespace(rid=obj.rid)
+        tm._tokenize_one_request = AsyncMock(return_value=tokenized)
+        tm._send_one_request = AsyncMock()
+
+        async def response(*args):
+            yield {"output_ids": [1]}
+
+        tm._wait_one_response = response
+
+        async def drive():
+            generator = tm.generate_request(obj, is_health_check=True)
+            try:
+                self.assertEqual(await generator.__anext__(), {"output_ids": [1]})
+            finally:
+                await generator.aclose()
+
+        asyncio.run(drive())
+        tm._tokenize_one_request.assert_awaited_once_with(obj)
+        tm._send_one_request.assert_awaited_once_with(tokenized)
+
     def test_single_failure_before_dispatch_cleans_up(self):
         """Validation failure must return the adapter reference acquired earlier."""
         tm = _make_tm_for_generate(self, enable_lora=True)
@@ -1894,6 +1948,73 @@ class TestChatDisconnectAbort(CustomTestCase):
             asyncio.run(drive())
 
         self.assertEqual(sent_chunks, [])
+        sent = [c.args[0] for c in tm._dispatch_to_scheduler.call_args_list]
+        self.assertEqual([m.rid for m in sent], [state.obj.rid])
+        self.assertTrue(state.abort_sent)
+
+    def _make_streaming_state(self, tm, rid):
+        state = _make_req_state(rid)
+        state.obj.stream = True
+        state.obj.background = False
+        state.dispatched = True
+        tm.rid_to_state[rid] = state
+        return state
+
+    @staticmethod
+    async def _next_chunk(stream, state, i):
+        state.out_list.append({"text": f"token{i}", "meta_info": {}})
+        state.event.set()
+        return await anext(stream)
+
+    def test_stream_polls_disconnect_once_per_wait_timeout(self):
+        """A stream must not poll is_disconnected() for every output.
+
+        Each poll costs an event-loop pass; polling per output cut 8k/1k
+        concurrency-256 streaming throughput by 10-25%.
+        """
+        tm = _make_tokenizer_manager(self)
+        state = self._make_streaming_state(tm, "stream_poll_rid")
+        request = Mock()
+        request.is_disconnected = AsyncMock(return_value=False)
+
+        async def drive():
+            stream = tm._stream_one_response(
+                obj=state.obj, state=state, request=request
+            )
+            for i in range(8):
+                await self._next_chunk(stream, state, i)
+            await stream.aclose()
+
+        with patch(
+            "sglang.srt.managers.tokenizer_manager._REQUEST_STATE_WAIT_TIMEOUT", 3600
+        ):
+            asyncio.run(drive())
+        request.is_disconnected.assert_awaited_once()
+
+    def test_stream_polls_again_once_wait_timeout_elapses(self):
+        """A stream that keeps producing outputs still aborts when a later
+        poll finds its client gone."""
+        tm = _make_tokenizer_manager(self)
+        tm._dispatch_to_scheduler = Mock()
+        tm.server_args.tokenizer_worker_num = 1
+        state = self._make_streaming_state(tm, "stream_repoll_rid")
+        request = Mock()
+        request.is_disconnected = AsyncMock(side_effect=[False, True])
+
+        async def drive():
+            stream = tm._stream_one_response(
+                obj=state.obj, state=state, request=request
+            )
+            await self._next_chunk(stream, state, 0)
+            await asyncio.sleep(0.01)
+            await self._next_chunk(stream, state, 1)
+
+        with patch(
+            "sglang.srt.managers.tokenizer_manager._REQUEST_STATE_WAIT_TIMEOUT", 0.001
+        ):
+            with self.assertRaisesRegex(ValueError, "type 3"):
+                asyncio.run(drive())
+        self.assertEqual(request.is_disconnected.await_count, 2)
         sent = [c.args[0] for c in tm._dispatch_to_scheduler.call_args_list]
         self.assertEqual([m.rid for m in sent], [state.obj.rid])
         self.assertTrue(state.abort_sent)

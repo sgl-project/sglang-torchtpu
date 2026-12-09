@@ -33,13 +33,12 @@ from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models.dflash import _get_dflash_layer_attention_params
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.speculative.dflash_utils import _get_dflash_config
+from sglang.srt.speculative.dflash_utils import parse_dflash_draft_config
 
 
 def is_dflash_mla_draft(config) -> bool:
-    """True when ``dflash_config.attention_mode == "mla"`` (SpecForge MLA draft layers)."""
-    mode = _get_dflash_config(config).get("attention_mode", "gqa")
-    return str(mode).lower() == "mla"
+    # Core's parse, so the hooks agree with core on attention_mode and attention_modes.
+    return parse_dflash_draft_config(draft_hf_config=config).is_mla
 
 
 def mla_draft_head_dims(text_config) -> tuple[int, int]:
@@ -170,7 +169,10 @@ class DFlashMLAAttention(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
+        zero_allocator=None,
     ) -> torch.Tensor:
+        # Core passes zero_allocator to every MLA draft layer; the MHA path needs none.
+        del zero_allocator
         q_nope, q_pe = self._project_q(hidden_states)
         k_nope, k_pe, v = self._project_kv(hidden_states)
         q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)

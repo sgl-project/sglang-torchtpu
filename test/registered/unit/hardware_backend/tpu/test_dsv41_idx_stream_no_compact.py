@@ -42,7 +42,7 @@ GATE_CASES = [
 
 @pytest.mark.parametrize("args,expected", GATE_CASES)
 def test_gate(args, expected):
-    from sglang_tpu.kernels.deepseek_v41.index_selection import selection
+    from sglang_tpu.models.deepseek_v41.kernels.index_candidates import selection
 
     assert selection.stream_skips_compact(*args) is expected
 
@@ -50,14 +50,14 @@ def test_gate(args, expected):
 def test_extend_threshold_is_above_every_verify_program():
     """Decode / verify programs are at most 64 requests x 6 draft rows; the smallest
     extend bucket is 512 rows."""
-    from sglang_tpu.kernels.deepseek_v41.index_selection import selection
+    from sglang_tpu.models.deepseek_v41.kernels.index_candidates import selection
 
     assert selection.STREAM_NO_COMPACT_MIN_ROWS > 64 * 6
     assert selection.STREAM_NO_COMPACT_MIN_ROWS <= 512
 
 
 def test_gate_is_wired_into_both_pipelined_returns():
-    from sglang_tpu.kernels.deepseek_v41.index_selection import selection
+    from sglang_tpu.models.deepseek_v41.kernels.index_candidates import selection
 
     src = inspect.getsource(selection._select_fp8_indexer_jax)
     assert "tpu_envs.SGLANG_TPU_DSV41_IDX_STREAM_NO_COMPACT.get()" in src
@@ -72,7 +72,9 @@ def test_compact_ids_only_reorders_a_valid_prefix():
     import jax.numpy as jnp
     import numpy as np
 
-    from sglang_tpu.kernels.deepseek_v41.index_selection.selection import compact_ids
+    from sglang_tpu.models.deepseek_v41.kernels.index_candidates.selection import (
+        compact_ids,
+    )
 
     rng = np.random.default_rng(3)
     ids = np.full((8, 512), -1, np.int32)

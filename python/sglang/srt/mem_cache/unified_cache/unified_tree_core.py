@@ -2103,6 +2103,16 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self._tracked_unbacked_tokens = 0
         return result
 
+    def demote_stale_swa_windows(
+        self,
+        component_type: ComponentType,
+        last_node_id: NodeId,
+        exempt: Optional[tuple[int, int]] = None,
+    ) -> None:
+        self.components_by_type[component_type].demote_stale_windows(
+            last_node=self.node_by_id(last_node_id), exempt=exempt
+        )
+
     def evict_device_next_node(
         self, component_type: ComponentType, tracker: dict[ComponentType, int]
     ) -> EvictDeviceNextNodeResult:

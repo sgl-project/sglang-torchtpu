@@ -29,12 +29,12 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.tuned import (
+from sglang_tpu.kernels.index_selection.streaming_topk import (
+    streaming_topk,
     topk_reconstruction_threshold,
 )
-from sglang_tpu.kernels.deepseek_v41.index_selection.selection import compact_ids
-from sglang_tpu.kernels.deepseek_v41.index_selection.streaming_topk import (
-    streaming_topk,
+from sglang_tpu.models.deepseek_v41.kernels.index_candidates.selection import (
+    compact_ids,
 )
 
 K = 512
@@ -104,7 +104,7 @@ def test_unordered_streaming_ids_are_a_valid_prefix(width, distribution):
 
 def _prefill_inputs(tokens, width, rng, groups, page=128):  # INDEX_PAGE_SIZE
     """Prefill-shaped indexer inputs: grouped requests, mixed context lengths."""
-    from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.cache import (
+    from sglang_tpu.kernels.index_selection.fp8.cache import (
         PAGE_ROWS,
         PackedFP8Layout,
         quantize_index_rows,
@@ -148,7 +148,7 @@ def run_prefill_select(inputs, tokens, width, *, no_compact):
     Returns (compiled, args): traced and compiled inside the flag's override (the flag
     is read at trace time), with every serving input a runtime argument."""
     from sglang_tpu.envs import envs as tpu_envs
-    from sglang_tpu.kernels.deepseek_v41.index_selection.selection import (
+    from sglang_tpu.models.deepseek_v41.kernels.index_candidates.selection import (
         select_fp8_indexer_jax,
     )
 

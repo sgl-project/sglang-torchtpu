@@ -20,8 +20,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from sglang_tpu.kernels.deepseek_v41.index_selection import publication
-from sglang_tpu.kernels.deepseek_v41.index_selection.tuned_block_sizes import (
+from sglang_tpu.models.deepseek_v41.kernels.index_candidates import publication
+from sglang_tpu.models.deepseek_v41.kernels.index_candidates.tuned import (
     PUBLISH_BLOCK_MAX_CLAMPED_CONFIG,
     PUBLISH_BLOCK_MAX_CONFIG,
 )

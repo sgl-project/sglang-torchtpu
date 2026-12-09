@@ -32,7 +32,19 @@ _DYNAMIC_COMPILE_TARGETS: list[tuple[str, str]] = [
     ),
 ]
 
+_XGRAMMAR_DYNAMIC_COMPILE_TARGETS: list[tuple[str, str]] = [
+    (
+        "xgrammar.kernels.apply_token_bitmask_inplace_torch_compile",
+        "apply_token_bitmask_inplace_kernel_no_indices_torch_compile",
+    ),
+    (
+        "xgrammar.kernels.apply_token_bitmask_inplace_torch_compile",
+        "apply_token_bitmask_inplace_kernel_indices_torch_compile",
+    ),
+]
+
 _dynamic_compile_unwrapped = False
+_xgrammar_compile_unwrapped = False
 
 # Important TPU env vars logged at the end of ``_prepare_tpu_env`` so
 # multi-process / multi-host init issues are diagnosable from a single line.
@@ -103,7 +115,26 @@ def _unwrap_dynamic_compile_fns() -> None:
         return
     _dynamic_compile_unwrapped = True
 
-    for module_path, fn_name in _DYNAMIC_COMPILE_TARGETS:
+    _unwrap_compile_targets(_DYNAMIC_COMPILE_TARGETS)
+
+
+def _unwrap_xgrammar_compile_fns() -> None:
+    """Why: XGrammar's dynamic=True mask kernels are rejected by TorchTPU.
+
+    How: unwrap their pure Torch bodies once, from apply_tpu_patches, whichever
+         sampler backend the server builds.
+    Upstream PR or issue: not filed yet (XGrammar TorchTPU mask compatibility).
+    Remove when: XGrammar provides a masking backend compatible with TorchTPU.
+    """
+    global _xgrammar_compile_unwrapped
+    if _xgrammar_compile_unwrapped:
+        return
+    _unwrap_compile_targets(_XGRAMMAR_DYNAMIC_COMPILE_TARGETS)
+    _xgrammar_compile_unwrapped = True
+
+
+def _unwrap_compile_targets(targets: Sequence[tuple[str, str]]) -> None:
+    for module_path, fn_name in targets:
         try:
             mod = importlib.import_module(module_path)
         except (ImportError, ModuleNotFoundError):
@@ -963,6 +994,26 @@ def _patch_prefill_kv_offload_to_decode_dram() -> None:
     dram_offload_hooks.install()
 
 
+def _patch_raiden_raw_ring_page() -> None:
+    """Name a decode request's raw ring page for the Raiden pool transfer.
+
+    Why: the ring keeps raw rows by request slot, and core's decode hands the
+    receiver page ids and state rows only.
+    How: wrap ``DecodePreallocQueue._send_kv_metadata``
+    (disaggregation/raiden/raw_ring_hooks.py).
+    Upstream PR or issue: none.
+    Remove when: the receiver gets the request slot from core.
+    """
+    if not (
+        envs.SGLANG_TPU_DSA_KPOOL_RAW_RING.get()
+        and envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()
+    ):
+        return
+    from sglang_tpu.disaggregation.raiden import raw_ring_hooks
+
+    raw_ring_hooks.install()
+
+
 def _patch_host_heap_trim() -> None:
     """Return freed host heap pages once the scheduler is warmed up.
 
@@ -1072,6 +1123,8 @@ def apply_tpu_patches() -> None:
     _register_tpu_compile_backend()
     _register_tpu_sampler_backend()
     _unwrap_dynamic_compile_fns()
+    # Every sampling backend (tpu and pytorch) applies XGrammar's masks.
+    _unwrap_xgrammar_compile_fns()
     _patch_set_device_tolerate_mismatch()
     _patch_compute_position_torch()
     _patch_torch_native_attn_backend()
@@ -1087,6 +1140,7 @@ def apply_tpu_patches() -> None:
     _patch_hicache_async_ready_counts()
     _patch_pd_decode_async_prefill_info()
     _patch_prefill_kv_offload_to_decode_dram()
+    _patch_raiden_raw_ring_page()
     from sglang_tpu.benchmark_batch_gate import install as install_benchmark_batch_gate
 
     install_benchmark_batch_gate()

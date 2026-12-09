@@ -287,6 +287,27 @@ def _split_hicache_size(
     )
 
 
+def _split_hybrid_swa_hicache_size(
+    hicache_size: int,
+    *,
+    full_kv_pool: Any,
+    swa_kv_pool: Any,
+    other_pools: tuple[Any, ...] = (),
+    swa_fraction: Optional[float],
+) -> tuple[float, ...]:
+    """(full, SWA, *others) shares of --hicache-size: by device bytes, or with
+    --hicache-swa-fraction that share to SWA and the rest by device bytes."""
+    if swa_fraction is None:
+        return _split_hicache_size(
+            hicache_size, (full_kv_pool, swa_kv_pool, *other_pools)
+        )
+    swa_host_size = hicache_size * swa_fraction
+    kv_host_size, *other_sizes = _split_hicache_size(
+        hicache_size - swa_host_size, (full_kv_pool, *other_pools)
+    )
+    return (kv_host_size, swa_host_size, *other_sizes)
+
+
 def build_pool_entry(
     *,
     name: PoolName,
@@ -576,8 +597,11 @@ def build_hybrid_swa_stack(
     kv_host_size = swa_host_size = None
     memory = get_memory()
     if memory.hicache_size > 0:
-        kv_host_size, swa_host_size = _split_hicache_size(
-            memory.hicache_size, (full_kv_pool, swa_kv_pool)
+        kv_host_size, swa_host_size = _split_hybrid_swa_hicache_size(
+            memory.hicache_size,
+            full_kv_pool=full_kv_pool,
+            swa_kv_pool=swa_kv_pool,
+            swa_fraction=memory.hicache_swa_fraction,
         )
 
     host_pool_group = build_hybrid_swa_group(
@@ -1385,9 +1409,14 @@ def build_hybrid_mamba_swa_stack(
     )
     swa_attn_allocator = params.token_to_kv_pool_allocator.swa_attn_allocator
     kv_host_size, swa_host_size, mamba_host_size = None, None, 0
-    if get_memory().hicache_size > 0:
-        kv_host_size, swa_host_size, mamba_host_size = _split_hicache_size(
-            get_memory().hicache_size, (full_kv_pool, swa_kv_pool, mamba_pool)
+    memory = get_memory()
+    if memory.hicache_size > 0:
+        kv_host_size, swa_host_size, mamba_host_size = _split_hybrid_swa_hicache_size(
+            memory.hicache_size,
+            full_kv_pool=full_kv_pool,
+            swa_kv_pool=swa_kv_pool,
+            other_pools=(mamba_pool,),
+            swa_fraction=memory.hicache_swa_fraction,
         )
     host_pool_group = build_hybrid_swa_group(
         page_size=params.page_size,
@@ -1694,7 +1723,14 @@ def _build_sidecar_host_pool(
         config.buffer_info,
         layer_mapping=config.device_to_host_layer,
         target_device_layer_num=root.layer_num,
-        num_host_pages=root_host_pool.page_num,
+        # A replicated index-K spans every rank's slots, so the host mirror
+        # pages the widened transfer indices untranslated. A sharded one does
+        # not, and keeps the per-rank page count.
+        num_host_pages=(
+            root_host_pool.page_num
+            if dsa_shards_index_k()
+            else root_host_pool.page_num * root_host_pool.dcp_size
+        ),
         transfer_page_size=root_host_pool.page_size,
         layout=root_host_pool.layout,
         buffer_device=root.device,
@@ -1702,6 +1738,9 @@ def _build_sidecar_host_pool(
         layer_sharded=root.layer_shard_enabled,
         dcp_size=root_host_pool.dcp_size if dsa_shards_index_k() else 1,
         dcp_rank=root_host_pool.dcp_rank if dsa_shards_index_k() else 0,
+        # One L3 key covers the anchor's widened page either way: a sharded
+        # mirror spends one page per rank, a replicated one spends dcp_size.
+        storage_pages_per_key=(1 if dsa_shards_index_k() else root_host_pool.dcp_size),
         allocator_type=_get_allocator_type(),
     )
     host.start_layer, host.end_layer = root.start_layer, root.end_layer

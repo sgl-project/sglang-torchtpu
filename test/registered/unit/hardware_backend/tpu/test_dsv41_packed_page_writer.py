@@ -22,7 +22,7 @@ import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 
-from sglang_tpu.kernels.deepseek_v41.index_selection.fp8 import cache  # noqa: E402
+from sglang_tpu.kernels.index_selection.fp8 import cache  # noqa: E402
 
 
 @pytest.mark.parametrize("runs", [False, True])
