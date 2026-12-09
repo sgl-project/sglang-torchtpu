@@ -281,22 +281,9 @@ def verify_parity(
     return []
 
 
-def release(
-    *, context: PluginWeightUpdateContext, payload: dict[str, Any]
-) -> list[tuple[str, Any]]:
-    """Shut down and release the active tpu-sync receiver."""
-    context.state.pop(_PARITY_SNAPSHOT_KEY, None)
-    context.state.pop(_LAST_AFTER_SNAPSHOT_KEY, None)
-    prev = context.state.pop(_RECEIVER_KEY, None)
-    if prev is not None:
-        prev.shutdown()
-    return []
-
-
 WEIGHT_UPDATE_HANDLERS = {
     "tpu_sync.init_receiver": init_receiver,
     "tpu_sync.prepare_receive": prepare_receive,
     "tpu_sync.install": install,
     "tpu_sync.verify_parity": verify_parity,
-    "tpu_sync.release": release,
 }

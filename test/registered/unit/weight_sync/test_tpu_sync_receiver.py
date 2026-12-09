@@ -204,9 +204,21 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
             handlers.install(context=ctx, payload={"sync_uuid": 2})
             self.assertEqual(ws.events[-3:], ["wait:2", "h2d", "unbind"])
 
-            handlers.release(context=ctx, payload={})
+            # Re-initializing replaces and shuts down the previous receiver cleanly.
+            handlers.init_receiver(
+                context=ctx,
+                payload={
+                    "controller_address": "127.0.0.1:50001",
+                    "job_name": "engine-0",
+                    "weight_shapes": {"weight": [4, 4]},
+                    "weight_dtypes": {"weight": "bfloat16"},
+                    "bind_ip": "127.0.0.1",
+                    "release_staging_hbm": True,
+                },
+            )
             self.assertIn("shutdown", ws.events)
-            self.assertNotIn(handlers._RECEIVER_KEY, ctx.state)
+            self.assertEqual(len(created), 2)
+            self.assertIsNot(ctx.state[handlers._RECEIVER_KEY], ws)
 
     def test_parity_detects_fp8_nan_sentinel_and_overwrite(self) -> None:
         model = torch.nn.Module()
