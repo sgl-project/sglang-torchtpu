@@ -32,6 +32,7 @@ from sglang_tpu.hooks.draft_kv_pool import (
     derive_unified_draft_pool_sizes,
     draft_cell_size_per_token,
     draft_mha_pool_class,
+    price_all_swa_dflash_draft_kv,
     price_unified_hicache_draft_bytes,
 )
 from sglang_tpu.hooks.dsa_kv_pool import size_tpu_dsa_kv_pool
@@ -468,6 +469,11 @@ HOOKS: list[tuple] = [
     (
         "sglang.srt.model_executor.pool_configurator.DefaultPoolConfigurator.__init__",
         size_tpu_dsa_kv_pool,
+        HookType.AFTER,
+    ),
+    (
+        "sglang.srt.model_executor.pool_configurator.HybridSWAPoolConfigurator.__init__",
+        price_all_swa_dflash_draft_kv,
         HookType.AFTER,
     ),
     (

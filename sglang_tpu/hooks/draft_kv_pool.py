@@ -46,6 +46,21 @@ build_unified_hicache_draft_plan, bind_unified_swa_draft_host_pool, price_unifie
   Upstream PR or issue: sgl-project/sglang-torchtpu#2250.
   Remove when: BaseSWAKVPool and BaseKVPoolHost expose first-class HiCache
        sidecar sizing and page-translator binding protocols upstream.
+
+price_all_swa_dflash_draft_kv
+  Why: HybridSWAPoolConfigurator prices a DFlash draft's _draft_cell_size per
+       full token unless ROCm's _is_hip-gated dflash_draft_kv_follows_target_swa
+       fires. An all-SWA DFlash draft (is_hybrid_swa=True with no full layers,
+       e.g. Muse Spark's DFlash2DraftModel) allocates only an SWA KV pool, so
+       charging its bytes per full token instead of per SWA token wastes HBM KV
+       capacity on hybrid-SWA targets.
+  How: AFTER HybridSWAPoolConfigurator.__init__: for an all-SWA DFlash-family
+       draft on a hybrid-SWA target without unified memory, move
+       _draft_cell_size into _draft_swa_cell_size and recompute _cell_size,
+       leaving _draft_follows_swa untouched.
+  Upstream PR or issue: not filed yet.
+  Remove when: HybridSWAPoolConfigurator prices all-SWA DFlash drafts per SWA
+       token upstream regardless of platform.
 """
 
 from __future__ import annotations
@@ -196,4 +211,29 @@ def bind_unified_swa_draft_host_pool(
             swa_entry.host_pool, TpuDMAUnifiedHostKVPool
         ):
             swa_entry.host_pool.bind_draft_swa_sidecar(entries[0].host_pool)
+    return result
+
+
+def price_all_swa_dflash_draft_kv(
+    result: None, configurator, kvc, *args, **kwargs
+) -> None:
+    if (
+        configurator._draft_cell_size <= 0
+        or configurator._full_layers_num <= 0
+        or configurator._enable_unified_memory
+        or kvc.is_draft_worker
+        or not kvc.spec_algorithm.is_dflash_family()
+    ):
+        return result
+    draft_mc = getattr(kvc.spec_aux_config, "draft_model_config", None)
+    if (
+        draft_mc is None
+        or not draft_mc.is_hybrid_swa
+        or draft_mc.full_attention_layer_ids
+        or not draft_mc.swa_attention_layer_ids
+    ):
+        return result
+    configurator._draft_swa_cell_size += configurator._draft_cell_size
+    configurator._draft_cell_size = 0
+    configurator._recompute_cell_size()
     return result
