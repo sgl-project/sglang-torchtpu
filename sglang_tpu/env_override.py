@@ -76,9 +76,12 @@ _DECODE_CP_SPARSE_CORE_OVERRIDES = (
     # TODO(yinlin09): drop once libtpu is fixed. With decode context parallelism
     # the SparseCore all-gather offload returns a wrong first token after long
     # prompts (libtpu 0.0.47, 8192-token prefill bucket); every validated DCP run
-    # also kept the SparseCore gather offload off.
+    # also kept the SparseCore gather offload off. Disabling the SparseCore
+    # reduce-scatter offload also avoids SC1 collective / data-formatting
+    # overhead on MLA output reduce-scatter (~249 us/step decode, ~4.2 ms extend).
     "--xla_tpu_offload_gather_to_sparsecore=false",
     "--xla_tpu_enable_sparse_core_collective_offload_all_gather=false",
+    "--xla_tpu_enable_sparse_core_collective_offload_reduce_scatter=false",
 )
 
 # Smallest KV pool (in tokens) observed safe with the default prefetch depth

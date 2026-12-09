@@ -333,6 +333,9 @@ class TpuEnvs:
     # Wire dtype for DCP LSE-weighted attention reduce-scatter ("bf16" or "fp32").
     # LSE all-gather and weighting always stay in fp32.
     SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE = EnvStr("bf16")
+    # Backend for DCP top-k compaction:
+    # "tc" (TensorCore 2D Pallas VMEM kernel) or "sc" (SparseCore Pallas kernel).
+    SGLANG_TPU_DCP_TOPK_COMPACT_BACKEND = EnvStr("tc")
     # Pin each scheduler's main thread to one CPU of its rank's set and keep its
     # other threads off that physical core (hooks/cpu_pinning.py).
     SGLANG_TPU_ENABLE_SCHEDULER_THREAD_PINNING = EnvBool(False)
@@ -395,6 +398,20 @@ class TpuEnvs:
     # A DFlash draft whose layers all use a sliding window keeps its KV in a
     # per-request ring instead of one slot per target token.
     SGLANG_TPU_DFLASH_DRAFT_KV_RING = EnvBool(False)
+    # pallas_tpu_mla_sparse under decode context parallelism: shard the DSA
+    # index keys like the latents (each rank stores the keys of the positions
+    # it owns) instead of replicating them on every DCP rank. Decode and target
+    # verify score each rank's shard and merge the group's top-k; prefill
+    # gathers the batch's index pages and runs the unsharded indexer. Off keeps
+    # the replicated index-key cache.
+    SGLANG_TPU_DCP_SHARDED_INDEX = EnvBool(False)
+    # With SGLANG_TPU_DCP_SHARDED_INDEX: merge the group's decode / verify top-k
+    # by a score threshold (only the scores cross the group) instead of
+    # gathering every rank's candidate indices. Each rank then gets the winners
+    # it owns, not the whole top-k. Batches above 1024 rows keep the gather.
+    # Unset (None) defaults to enabled when SGLANG_TPU_DCP_SHARDED_INDEX=1;
+    # set to 0 to force the candidate-gather merge.
+    SGLANG_TPU_DCP_TOPK_THRESHOLD_MERGE = EnvBool(None)
     # Multiplier applied to max_running_requests * sliding_window when sizing the
     # compact SWA draft KV pool on TpuUnifiedSWAKVPool under hierarchical cache.
     SGLANG_TPU_SPEC_DRAFT_SWA_WINDOW_MULTIPLIER = EnvFloat(4.0)

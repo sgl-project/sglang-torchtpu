@@ -590,6 +590,24 @@ class DeepseekMLAForwardMixin:
                 current_stream.wait_stream(self.alt_stream)
             else:
                 k_nope = k_nope.unsqueeze(1)
+                ran_indexer_early = False
+                if (
+                    q_lora is not None
+                    and not fuse_bmm_attention
+                    and cp_overlap is None
+                    and self.alt_stream is None
+                    and current_platform.overlap_mla_indexer_with_q_b_proj()
+                ):
+                    if self.should_run_indexer(prev_topk_indices):
+                        topk_indices = self.run_mla_indexer(
+                            hidden_states, q_lora, positions, forward_batch
+                        )
+                    else:
+                        topk_indices = maybe_capture_indexer_topk(
+                            self.layer_id, prev_topk_indices
+                        )
+                    ran_indexer_early = True
+
                 if q_replicate_active:
                     # full-head Q from the gathered weight (skips Q all-gather)
                     q = self.q_b_proj_replicated_forward(q)
@@ -645,7 +663,7 @@ class DeepseekMLAForwardMixin:
                             )
                         self._q8kv8_qprep_overlap_pending = True
 
-                if q_lora is not None:
+                if q_lora is not None and not ran_indexer_early:
                     if self.should_run_indexer(prev_topk_indices):
                         if cp_overlap is not None:
                             topk_indices = cp_overlap.run_indexer(

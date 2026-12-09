@@ -322,6 +322,18 @@ def _all_reduce_gather(
     return group.all_reduce(padded.contiguous())
 
 
+def _dcp_gather(
+    x: torch.Tensor, group, world_size: int, dcp_rank: torch.Tensor, dim: int
+) -> torch.Tensor:
+    """Gather ``x`` across ``group`` along ``dim`` using native ``all_gather``
+    when available, falling back to zero-padded ``_all_reduce_gather``."""
+    if world_size == 1:
+        return x
+    if _use_native_all_gather() and hasattr(group, "all_gather"):
+        return group.all_gather(x.contiguous(), dim=dim).contiguous()
+    return _all_reduce_gather(x, group, world_size, dcp_rank, dim=dim)
+
+
 def gather_heads(
     x: torch.Tensor,
     group,
