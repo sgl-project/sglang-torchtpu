@@ -21,8 +21,8 @@ PACKAGE = "benchmark.tpu.recipe.configs.deepseek_v41_flash_agx"
 RECIPES = ("c4", "c16", "c32", "c64", "c128", "c256")
 # Per-c recipes outside the universal-set scope: c4 and c8 are layout 2
 # (layout2_c4 / layout2_c8 + the layout-2 env), not built from the DP8 universal set; c1 is the c4 layout-2 recipe
-# sized for one request; c8_dp8 is the previous DP8 c8 recipe.
-OUT_OF_SCOPE = ("c1", "c4", "c8", "c8_dp8")
+# sized for one request; c8_dp8 is the previous DP8 c8 recipe; c320 is the c256 recipe unchanged (checked below).
+OUT_OF_SCOPE = ("c1", "c4", "c8", "c8_dp8", "c320")
 # The universal-set check at c4 covers the DP8 c4 recipe, kept as dspark_c4_dp8 (it registers name "c4").
 RECIPE_MODULES = {"c4": "c4_dp8"}
 # Recipes that set SGLANG_PREFILL_SPF after apply_universal, so the SPF-coupled
@@ -59,6 +59,12 @@ class TestUniversalRecipes(unittest.TestCase):
         }
         expected = {RECIPE_MODULES.get(n, n) for n in RECIPES} | set(OUT_OF_SCOPE)
         self.assertEqual(found, expected)
+
+    def test_c320_is_the_c256_recipe(self):
+        self.assertEqual(
+            importlib.import_module(f"{PACKAGE}.deepseek_v41_flash_dspark_c320").CONFIG,
+            _recipe("c256").CONFIG,
+        )
 
     def test_spf_coupled_keys_follow_spf(self):
         for name in RECIPES:
