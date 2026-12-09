@@ -26,6 +26,8 @@ Implements:
 
 from __future__ import annotations
 
+import math
+
 import jax
 import jax.numpy as jnp
 from jax import lax
@@ -345,6 +347,29 @@ def _f8_code_u32(x_f8: jax.Array) -> jax.Array:
     normal = lax.shift_right_logical(mag, jnp.uint32(20)) - jnp.uint32(120 << 3)
     # Subnormal (|x| < 2**-6): the code is |x| / 2**-9.
     sub = (jnp.abs(x) * 512.0).astype(jnp.int32).astype(jnp.uint32)
+    return sign | jnp.where(mag >= jnp.uint32(0x3C800000), normal, sub)
+
+
+def _rpa_q_word_u32(q_rot: jax.Array, is_lo: jax.Array, k_mask: jax.Array) -> jax.Array:
+    """Bit-exact u32-mask variant of `_rpa_q_word` avoiding two float32 multiplies."""
+    p_u = pltpu.bitcast(q_rot.astype(jnp.float32), jnp.uint32)
+    r_u = pltpu.roll(p_u, shift=64, axis=1)
+    even_u = jnp.where(is_lo, p_u, r_u)
+    odd_u = jnp.where(is_lo, r_u, p_u)
+    return (
+        lax.shift_right_logical(even_u, jnp.uint32(16))
+        | (odd_u & jnp.uint32(0xFFFF0000))
+    ) & k_mask
+
+
+def _f8_code_u32_fast(x_f8: jax.Array) -> jax.Array:
+    """Bit-exact `_f8_code_u32` variant using bitcast magnitude instead of `jnp.abs`."""
+    x = x_f8.astype(jnp.float32)
+    bits = pltpu.bitcast(x, jnp.uint32)
+    mag = bits & jnp.uint32(0x7FFFFFFF)
+    sign = lax.shift_right_logical(bits, jnp.uint32(31)) << 7
+    normal = lax.shift_right_logical(mag, jnp.uint32(20)) - jnp.uint32(120 << 3)
+    sub = (pltpu.bitcast(mag, jnp.float32) * 512.0).astype(jnp.int32).astype(jnp.uint32)
     return sign | jnp.where(mag >= jnp.uint32(0x3C800000), normal, sub)
 
 
@@ -6016,16 +6041,20 @@ def pallas_a1_ulysses_qkv_local(
 
 
 def _pack_rpa_kv_word(
-    kv_in: jax.Array, h_kv_local: int, is_lo: jax.Array
+    kv_in: jax.Array, h_kv_local: int, is_lo: jax.Array, *, u32_fast: bool = False
 ) -> jax.Array:
     """Packs ``[tm, 2*KV]`` fp8 KV into uint32 words of RPA v3's ``[T, 1, 4, 128]`` layout."""
+    f8_fn = _f8_code_u32_fast if u32_fast else _f8_code_u32
     if h_kv_local == 1:
-        kv_u32 = _f8_code_u32(kv_in)
+        kv_u32 = f8_fn(kv_in)
+        if u32_fast:
+            packed = kv_u32 | (pltpu.roll(kv_u32, shift=64, axis=1) << 8)
+            return jnp.where(is_lo, packed, jnp.uint32(0))
         zero_u32 = jnp.uint32(0)
         k_code = jnp.where(is_lo, kv_u32, zero_u32)
         v_code = jnp.where(is_lo, pltpu.roll(kv_u32, shift=64, axis=1), zero_u32)
         return k_code | (v_code << 8)
-    return _f8_code_u32(kv_in[:, 0:128]) | (_f8_code_u32(kv_in[:, 128:256]) << 8)
+    return f8_fn(kv_in[:, 0:128]) | (f8_fn(kv_in[:, 128:256]) << 8)
 
 
 def pallas_pack_ulysses_kv_for_rpa(
@@ -6070,7 +6099,7 @@ def pallas_pack_ulysses_qkv_for_rpa(
     h_q_local: int = 8,
     h_kv_local: int = 1,
     tm: int = 512,
-    vmem_limit_mb: int = 32,
+    vmem_limit_mb: int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Packs post-A2A `q_2d [c_tok, Q]` & `kv_2d [c_tok, 2*KV]` into RPA v3 `rpa_layout`."""
     assert h_kv_local in (1, 2) and h_q_local % 2 == 0
@@ -6078,32 +6107,49 @@ def pallas_pack_ulysses_qkv_for_rpa(
     kv_cols = 2 * h_kv_local * HEAD_DIM
     assert q_size == h_q_local * HEAD_DIM and kv_2d.shape == (c_tok, kv_cols)
     num_q_slices = q_size // 128
-    tm_eff = next(
-        t for t in (1024, 512, 256, 128, 64, 32, 16, 8) if t <= tm and c_tok % t == 0
+    tm_eff = (
+        2048
+        if (c_tok >= 32768 and c_tok % 2048 == 0 and h_kv_local == 1 and tm >= 1024)
+        else next(
+            t for t in (1024, 512, 256, 128, 64, 32, 16, 8) if t <= tm and c_tok % t == 0
+        )
+    )
+    eff_vmem_mb = (
+        (32 if tm_eff >= 2048 else 16) if vmem_limit_mb is None else vmem_limit_mb
+    )
+    sub_tm = (
+        256
+        if (h_kv_local == 1 and tm_eff > 256 and tm_eff % 256 == 0)
+        else (128 if (h_kv_local == 2 and tm_eff > 128 and tm_eff % 128 == 0) else tm_eff)
     )
 
     def _pack_kernel(q_in_ref, kv_in_ref, q_out_ref, kv_out_ref):
-        lane = lax.broadcasted_iota(jnp.int32, (tm_eff, 128), 1)
+        lane = lax.broadcasted_iota(jnp.int32, (sub_tm, 128), 1)
         is_lo = lane < 64
-        mask_lo = is_lo.astype(jnp.float32)
-        mask_hi = 1.0 - mask_lo
+        k_mask_lo = jnp.where(is_lo, jnp.uint32(0xFFFFFFFF), jnp.uint32(0x80008000))
+        k_mask_hi = jnp.where(is_lo, jnp.uint32(0x80008000), jnp.uint32(0xFFFFFFFF))
 
         q_words = (
             q_out_ref.bitcast(jnp.uint32)
             .at[0]
             .reshape(tm_eff * num_q_slices, 128)
         )
-        for s in range(num_q_slices):
-            kv_head0 = (h_kv_local == 1) or (s < num_q_slices // 2)
-            q_words[pl.ds(s, tm_eff, stride=num_q_slices)] = _rpa_q_word(
-                q_in_ref[:, s * 128 : (s + 1) * 128],
-                is_lo,
-                mask_lo if kv_head0 else mask_hi,
-            )
+        kv_out_u32 = kv_out_ref.bitcast(jnp.uint32).at[0].reshape(tm_eff, 128)
+        for m0 in range(0, tm_eff, sub_tm):
+            m1 = m0 + sub_tm
+            for s in range(num_q_slices):
+                kv_head0 = (h_kv_local == 1) or (s < num_q_slices // 2)
+                q_words[pl.ds(m0 * num_q_slices + s, sub_tm, stride=num_q_slices)] = (
+                    _rpa_q_word_u32(
+                        q_in_ref[m0:m1, s * 128 : (s + 1) * 128],
+                        is_lo,
+                        k_mask_lo if kv_head0 else k_mask_hi,
+                    )
+                )
 
-        kv_out_ref.bitcast(jnp.uint32).at[0].reshape(tm_eff, 128)[...] = (
-            _pack_rpa_kv_word(kv_in_ref[...], h_kv_local, is_lo)
-        )
+            kv_out_u32[m0:m1, :] = _pack_rpa_kv_word(
+                kv_in_ref[m0:m1, :], h_kv_local, is_lo, u32_fast=True
+            )
 
     q_5d, kv_buf = pl.pallas_call(
         _pack_kernel,
@@ -6122,7 +6168,7 @@ def pallas_pack_ulysses_qkv_for_rpa(
         ],
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel",),
-            vmem_limit_bytes=vmem_limit_mb * (1 << 20),
+            vmem_limit_bytes=eff_vmem_mb * (1 << 20),
         ),
         name=f"pallas_pack_ulysses_rpa_c{c_tok}_q{q_size}_kv{kv_cols}_tm{tm_eff}",
     )(q_2d, kv_2d)
@@ -6523,6 +6569,22 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
     )
     if not use_native_x:
         wg_one_buf = False
+    x_phys_lvls = 1 if num_blk == 1 else 2
+    phys_native_x_vmem = (
+        x_phys_lvls * t_blk * (k_dim + (128 * 8 if use_rope else 0))
+        + num_q_slots * t_blk * (q_size * q_elem_bytes + kv_cols)
+        + 2 * k_dim * qkv_cols
+        + (1 if wg_one_buf else 2) * k_dim * q_size
+        + 2 * t_blk * q_size * 2
+    )
+    tight_vmem_mb = max(28, math.ceil(phys_native_x_vmem / (1 << 20)) + 4)
+    if 48 < tight_vmem_mb <= 50:
+        tight_vmem_mb = 48
+    eff_compiler_vmem_mb = (
+        tight_vmem_mb
+        if ((use_native_x or num_blk == 1) and vmem_limit_mb >= 62 and tight_vmem_mb <= 48)
+        else vmem_limit_mb
+    )
     grid_idx_outer = bool(
         is_fp8_q
         and tp_deg == 8
@@ -7211,7 +7273,7 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary", "arbitrary"),
             collective_id=7 if tp_deg > 1 else None,
-            vmem_limit_bytes=vmem_limit_mb * (1 << 20),
+            vmem_limit_bytes=eff_compiler_vmem_mb * (1 << 20),
         ),
         name=f"pallas_a1_ulysses_qkvg_async_a2a_c{c_k}_q{q_size}_kv{kv_cols}_tb{t_blk}_ns{num_q_slots}"
         + ("_fn" if use_fast_norm else "")
@@ -7272,6 +7334,20 @@ def pallas_a1_l61_kv_only(
     num_blk = c_k // t_blk
     num_q_slots = min(max_q_slots, tp_deg * num_blk)
     tm_eff = 256 if t_blk % 256 == 0 else 128
+    x_l61_lvls = 1 if num_blk == 1 else 2
+    phys_l61_vmem = (
+        x_l61_lvls * t_blk * (k_dim + (128 * 8 if use_rope else 0))
+        + 2 * k_dim * kv_cols
+        + num_q_slots * t_blk * kv_cols
+    )
+    tight_l61_mb = max(20, math.ceil(phys_l61_vmem / (1 << 20)) + 4)
+    if 24 < tight_l61_mb <= 32:
+        tight_l61_mb = 32
+    eff_l61_vmem_mb = (
+        tight_l61_mb
+        if (vmem_limit_mb >= 62 and tight_l61_mb <= 48)
+        else vmem_limit_mb
+    )
     if peers_1d is None:
         peers_1d = build_a1_ulysses_peers(tp_deg, tp_axis=tp_axis)
     inv_k_scale = 1.0 / k_scale
@@ -7460,7 +7536,7 @@ def pallas_a1_l61_kv_only(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary", "arbitrary"),
             collective_id=7 if tp_deg > 1 else None,
-            vmem_limit_bytes=vmem_limit_mb * (1 << 20),
+            vmem_limit_bytes=eff_l61_vmem_mb * (1 << 20),
         ),
         name=f"pallas_a1_l61_kv_only_c{c_k}_kv{kv_cols}_tb{t_blk}_ns{num_q_slots}"
         + ("_fn" if use_fast_norm else "")
