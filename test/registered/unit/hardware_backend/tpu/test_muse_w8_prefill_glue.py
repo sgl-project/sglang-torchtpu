@@ -969,6 +969,28 @@ def test_row_tiled_dequant_gmm_layout_16k_28k_32k_parity_and_hlo():
         got_single = np.asarray(dequant_single_gmm_layout(packed_j).astype(jnp.float32))
         np.testing.assert_array_equal(got_single, ref_5d)
 
+        for ep_s, t_s in ((8, 128), (16, 128)):
+            rng_s = np.random.default_rng(2029 + ep_s)
+            i8_s = rng_s.integers(-127, 128, size=(ep_s, t_s, hidden), dtype=np.int8)
+            sc_s_f32 = rng_s.uniform(0.01, 0.25, size=(ep_s, t_s, 1)).astype(np.float32)
+            sc_s_bf16 = jnp.asarray(sc_s_f32, dtype=jnp.bfloat16)
+            sc_s_u16 = lax.bitcast_convert_type(sc_s_bf16, jnp.uint16).astype(jnp.int32)
+            ps_s = np.concatenate(
+                [
+                    np.broadcast_to(np.asarray((sc_s_u16 & 0xFF).astype(jnp.int8)), (ep_s, t_s, 64)),
+                    np.broadcast_to(np.asarray(((sc_s_u16 >> 8) & 0xFF).astype(jnp.int8)), (ep_s, t_s, 64)),
+                ],
+                axis=-1,
+            )
+            pkt_s = jnp.asarray(np.concatenate([i8_s, ps_s], axis=-1), dtype=jnp.int8)
+            ref_s = np.asarray(
+                (jnp.asarray(i8_s, dtype=jnp.bfloat16) * sc_s_bf16)
+                .reshape(ep_s, t_s, hidden // 128, 128)
+                .astype(jnp.float32)
+            )
+            got_s = np.asarray(dequant_single_gmm_layout(pkt_s).astype(jnp.float32))
+            np.testing.assert_array_equal(got_s, ref_s)
+
         p0 = packed_j[:, :half_tok, :]
         p1 = packed_j[:, half_tok:, :]
         buf0 = dequant_half_gmm_layout(p0, None, None, zero_spill_256=True)
@@ -992,6 +1014,16 @@ def test_row_tiled_dequant_gmm_layout_16k_28k_32k_parity_and_hlo():
         ),
         tpu_info_for_cpu_export(),
     ):
+        for ep_s, t_s in ((8, 128), (16, 128)):
+            h_s = (
+                jax.jit(dequant_single_gmm_layout)
+                .trace(jax.ShapeDtypeStruct((ep_s, t_s, 4224), jnp.int8))
+                .lower(lowering_platforms=("tpu",))
+                .as_text("stablehlo")
+            )
+            assert "dequant_single_gmm_layout_psc" in h_s
+            assert "partition_id" not in h_s
+
         for t_l in (2048, 3584, 4096):
             ht = t_l // 2
             h_single = (
