@@ -1477,9 +1477,16 @@ class SchedulerDisaggregationPrefillMixin:
             elif poll == KVPoll.Success:  # transfer done
                 if req.return_routed_experts:
                     self.batch_result_processor._maybe_collect_routed_experts(req)
-                if not isinstance(req.finished_reason, FINISH_ABORT):
+                was_aborted = isinstance(req.finished_reason, FINISH_ABORT)
+                if not was_aborted:
                     req.finish_outside_step(FINISH_LENGTH(length=0))
-                self.request_retirer.release(req, checkpoint=True)
+                # The request's prefill forward finished before it entered the
+                # inflight queue and the KV transfer only read HBM, so releasing
+                # its lock must not re-stamp write_horizon behind the forward
+                # running now (the free fence would hold its evicted pages).
+                self.request_retirer.release(
+                    req, checkpoint=True, preserve_write_horizon=not was_aborted
+                )
                 # FIXME: clean up req's data in transfer engine
                 req.disagg_kv_sender.clear()
                 done_reqs.append(req)
