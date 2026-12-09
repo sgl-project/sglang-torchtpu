@@ -25,9 +25,11 @@ import torch
 from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.utils import (
+    get_dsv41_spec_layout,
     get_kv_transfer_buf_infos,
     setup_state_kv_args,
 )
+from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.server_args import ServerArgs
@@ -42,7 +44,10 @@ from sglang_tpu.disaggregation.raiden.conn import (
     RaidenKVReceiver,
     RaidenKVSender,
 )
-from sglang_tpu.models.deepseek_v41.attention_backend import DSV41TPUAttnBackend
+from sglang_tpu.models.deepseek_v41.attention_backend import (
+    DSV41TPUAttnBackend,
+    build_forward_metadata,
+)
 from sglang_tpu.models.deepseek_v41.memory_pool import (
     DSV41TPUTokenToKVPool,
     TPUPairStatePool,
@@ -51,6 +56,12 @@ from sglang_tpu.models.deepseek_v41.memory_pool import (
     index_bytes_per_record,
     index_page_stride,
     main_bytes_per_record,
+)
+from sglang_tpu.models.deepseek_v41.request_window import (
+    RING_PAGES,
+    RING_ROOT_PAGES,
+    RING_TOKENS,
+    ring_rows,
 )
 
 _HAS_JAX = importlib.util.find_spec("jax") is not None
@@ -133,6 +144,11 @@ class _InMemoryKVCacheManager:
     def register_read(self, req_id: str, uuid: int, block_ids: list[int]) -> bool:
         self._assert_buffers_intact()
         blocks = [int(b) for b in block_ids]
+        if len(blocks) != len(set(blocks)):
+            raise AssertionError(
+                f"register_read({req_id}) received duplicate producer block IDs: "
+                f"{blocks}"
+            )
         if len(blocks) > self.max_blocks:
             raise AssertionError(
                 f"register_read({req_id}) passed {len(blocks)} blocks > "
@@ -158,6 +174,11 @@ class _InMemoryKVCacheManager:
         local = [int(b) for b in local_blocks]
         if len(remote) != len(local):
             raise AssertionError(f"Mismatched remote={remote} vs local={local}")
+        if len(remote) != len(set(remote)) or len(local) != len(set(local)):
+            raise AssertionError(
+                f"start_read({req_id}) received duplicate block IDs: "
+                f"remote={remote}, local={local}"
+            )
         if len(local) > self.max_blocks:
             raise AssertionError(
                 f"start_read({req_id}) passed {len(local)} blocks > "
@@ -236,50 +257,75 @@ def _make_dsv41_pool(
     bootstrap_port: int = 8998,
     disaggregation_mode: str = "null",
     disaggregation_transfer_backend: str = "raiden",
+    enable_encoder_swa_bounded_replay: bool = False,
+    chunked_prefill_size: int = 8192,
+    speculative_algorithm: str | None = None,
+    speculative_num_draft_tokens: int | None = None,
+    is_draft_worker: bool = False,
+    draft_layers: int = 3,
+    install_context: bool = True,
 ) -> DSV41TPUTokenToKVPool:
     from sglang.srt.runtime_context import get_context, get_parallel
 
-    override = get_context().override_server_args(
-        host="127.0.0.1",
-        disaggregation_mode=disaggregation_mode,
-        disaggregation_transfer_backend=disaggregation_transfer_backend,
-        disaggregation_bootstrap_port=bootstrap_port,
-        dsv4_attn_backend="tpu_dsv4",
-        page_size=256,
-        tp_size=1,
-        dp_size=1,
-        ep_size=1,
-        enable_dp_attention=True,
-    )
-    override.install()
-    testcase.addCleanup(override.restore)
+    if install_context:
+        override_kwargs = dict(
+            host="127.0.0.1",
+            disaggregation_mode=disaggregation_mode,
+            disaggregation_transfer_backend=disaggregation_transfer_backend,
+            disaggregation_bootstrap_port=bootstrap_port,
+            dsv4_attn_backend="tpu_dsv4",
+            page_size=256,
+            tp_size=1,
+            dp_size=1,
+            ep_size=1,
+            enable_dp_attention=True,
+            enable_encoder_swa_bounded_replay=enable_encoder_swa_bounded_replay,
+            chunked_prefill_size=chunked_prefill_size,
+        )
+        if speculative_algorithm is not None:
+            override_kwargs["speculative_algorithm"] = speculative_algorithm
+        if speculative_num_draft_tokens is not None:
+            override_kwargs["speculative_num_draft_tokens"] = (
+                speculative_num_draft_tokens
+            )
+        override = get_context().override_server_args(**override_kwargs)
+        override.install()
+        testcase.addCleanup(override.restore)
 
-    parallel_ctx = get_parallel().override(
-        tp_size=1,
-        attn_tp_size=1,
-        attn_tp_rank=0,
-        attn_cp_size=1,
-        attn_cp_rank=0,
-        attn_dcp_size=1,
-        attn_dcp_rank=0,
-        attn_dp_size=1,
-        attn_dp_rank=0,
-        dp_size=1,
-        pp_size=1,
-        pp_group=None,
-        dist_init_addr=None,
-        enable_dsa_cache_layer_split=False,
-    )
-    parallel_ctx.__enter__()
-    testcase.addCleanup(parallel_ctx.__exit__, None, None, None)
+        parallel_ctx = get_parallel().override(
+            tp_size=1,
+            attn_tp_size=1,
+            attn_tp_rank=0,
+            attn_cp_size=1,
+            attn_cp_rank=0,
+            attn_dcp_size=1,
+            attn_dcp_rank=0,
+            attn_dp_size=1,
+            attn_dp_rank=0,
+            dp_size=1,
+            pp_size=1,
+            pp_group=None,
+            dist_init_addr=None,
+            enable_dsa_cache_layer_split=False,
+        )
+        parallel_ctx.__enter__()
+        testcase.addCleanup(parallel_ctx.__exit__, None, None, None)
 
-    # Mix SWA (0), C2 (2, two KV sources + one consumer), and C1 (1, one KV source).
-    compression_ratios = [0, 2, 2, 1, 2, 0]
-    kv_source_layers = [1, 3, 4]
+    if is_draft_worker:
+        compression_ratios = [0] * draft_layers
+        kv_source_layers: list[int] = []
+        pool_full_size = 0
+        pool_swa_size = 0 if enable_encoder_swa_bounded_replay else swa_pages * 256
+    else:
+        # Mix SWA (0), C2 (2, two KV sources + one consumer), and C1 (1, one KV source).
+        compression_ratios = [0, 2, 2, 1, 2, 0]
+        kv_source_layers = [1, 3, 4]
+        pool_full_size = full_pages * 256
+        pool_swa_size = 0 if enable_encoder_swa_bounded_replay else swa_pages * 256
     return DSV41TPUTokenToKVPool(
         max_num_reqs=num_req_slots - 1,
         num_req_slots=num_req_slots,
-        swa_size=swa_pages * 256,
+        swa_size=pool_swa_size,
         c4_size=0,
         c128_size=0,
         c4_state_pool_size=0,
@@ -300,7 +346,9 @@ def _make_dsv41_pool(
         kv_source_layers=kv_source_layers,
         start_layer=0,
         end_layer=len(compression_ratios),
-        full_size=full_pages * 256,
+        full_size=pool_full_size,
+        online_mtp_max_draft_tokens=speculative_num_draft_tokens or 0,
+        is_draft_worker=is_draft_worker,
     )
 
 
@@ -340,12 +388,23 @@ def _cpu_write_rows(
 
 class TestDSV41RaidenDisaggregation(CustomTestCase):
     def _build_kv_args_and_aux(
-        self, pool: DSV41TPUTokenToKVPool, *, port: int
+        self,
+        pool: DSV41TPUTokenToKVPool,
+        *,
+        port: int,
+        draft_pool: DSV41TPUTokenToKVPool | None = None,
     ) -> tuple[KVArgs, ctypes.Array]:
         # PD peers register a static pool through the storage the scheduler
         # builds over its allocator (`kv_storage_of`).
-        allocator = SimpleNamespace(storage=None, state=None, get_kvcache=lambda: pool)
-        storage = StaticKVStorage(None, allocator)
+        allocator = SimpleNamespace(
+            storage=None, state=None, page_size=256, get_kvcache=lambda: pool
+        )
+        storage = StaticKVStorage(
+            None,
+            allocator,
+            draft_token_to_kv_pool=draft_pool,
+            num_hidden_layers=len(pool.compression_ratios),
+        )
         ptrs, lens, item_lens = get_kv_transfer_buf_infos(storage)
         aux_buf = (ctypes.c_int32 * 8)()
         kv_args = KVArgs()
@@ -353,16 +412,24 @@ class TestDSV41RaidenDisaggregation(CustomTestCase):
         kv_args.kv_data_ptrs = ptrs
         kv_args.kv_data_lens = lens
         kv_args.kv_item_lens = item_lens
+        kv_args.kv_layer_ids = list(range(len(ptrs)))
         kv_args.kv_cache_dtype_str = "bf16"
         kv_args.kv_layout = pool.pd_kv_layout()
-        setup_state_kv_args(kv_args, storage)
+        setup_state_kv_args(
+            kv_args,
+            storage,
+            draft_token_to_kv_pool=draft_pool,
+            total_kv_layers=len(pool.compression_ratios),
+        )
         kv_args.aux_data_ptrs = [ctypes.addressof(aux_buf)]
         kv_args.aux_data_lens = [ctypes.sizeof(aux_buf)]
         kv_args.aux_item_lens = [ctypes.sizeof(ctypes.c_int32)]
         kv_args.kv_head_num = 1
         kv_args.total_kv_head_num = 8
         kv_args.page_size = 256
-        kv_args.sliding_window_size = 128
+        # Match kv_cache_builder.py: under encoder SWA replay the target has no
+        # paged SWA allocator so scheduler.sliding_window_size is None.
+        kv_args.sliding_window_size = None if pool.request_window is not None else 128
         kv_args.prefill_pp_size = 1
         kv_args.prefill_attn_cp_size = 1
         kv_args.prefill_start_layer = 0
@@ -482,21 +549,39 @@ class TestDSV41RaidenDisaggregation(CustomTestCase):
         seq_len: int,
         chunk_sizes: list[int] | None = None,
         prefill_before_pull_req: bool = False,
+        src_draft_swa_pages: list[int] | None = None,
+        dst_draft_swa_pages: list[int] | None = None,
+        include_request_row: bool = False,
     ) -> None:
         chunks = chunk_sizes or [len(src_full_pages)]
         self.assertEqual(sum(chunks), len(src_full_pages))
         sender.init(num_kv_indices=len(src_full_pages), aux_index=prefill_req_idx)
         receiver.init(prefill_dp_rank=0)
 
+        def _build_state_indices(
+            pool: DSV41TPUTokenToKVPool,
+            req_idx: int,
+            swa_pages: list[int],
+            draft_swa_pages: list[int] | None,
+        ) -> list[np.ndarray]:
+            entries = [
+                np.asarray(swa_pages, dtype=np.int32),
+                pool.request_state_transfer_indices(req_idx, seq_len),
+            ]
+            if draft_swa_pages is not None:
+                entries.append(np.asarray(draft_swa_pages, dtype=np.int32))
+            if include_request_row:
+                entries.append(np.array([req_idx], dtype=np.int32))
+            return entries
+
         def _drive_decode_metadata() -> None:
             decode_pool.clear_request_scoped_state(decode_req_idx)
             receiver.send_metadata(
                 np.asarray(dst_full_pages, dtype=np.int32),
                 aux_index=decode_req_idx,
-                state_indices=[
-                    np.asarray(dst_swa_pages, dtype=np.int32),
-                    decode_pool.request_state_transfer_indices(decode_req_idx, seq_len),
-                ],
+                state_indices=_build_state_indices(
+                    decode_pool, decode_req_idx, dst_swa_pages, dst_draft_swa_pages
+                ),
             )
 
         if not prefill_before_pull_req:
@@ -511,12 +596,9 @@ class TestDSV41RaidenDisaggregation(CustomTestCase):
             cursor += chunk_len
             self.assertTrue(sender.should_send_kv_chunk(len(chunk_pages), is_last))
             state_indices = (
-                [
-                    np.asarray(src_swa_pages, dtype=np.int32),
-                    prefill_pool.request_state_transfer_indices(
-                        prefill_req_idx, seq_len
-                    ),
-                ]
+                _build_state_indices(
+                    prefill_pool, prefill_req_idx, src_swa_pages, src_draft_swa_pages
+                )
                 if is_last
                 else None
             )
@@ -1567,6 +1649,691 @@ class TestDSV41RaidenDisaggregation(CustomTestCase):
             torch.testing.assert_close(view[256], expected[0])
             torch.testing.assert_close(view[257], torch.zeros_like(view[257]))
             torch.testing.assert_close(view[258], expected[2])
+
+    def _spawn_encoder_replay_pd_pair(
+        self,
+        *,
+        with_dspark: bool = False,
+        num_req_slots: int = 6,
+        full_pages: int = 12,
+        swa_pages: int = 8,
+        chunked_prefill_size: int = 384,
+        context_length: int = 4096,
+    ):
+        registry = _InMemoryRaidenRegistry()
+        patcher = patch.dict(sys.modules, _fake_tpu_sync_modules(registry))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        bootstrap_port = _free_port_block(1)
+        _bootstrap = RaidenKVBootstrapServer(host="127.0.0.1", port=bootstrap_port)
+        assert _bootstrap is not None
+        bootstrap_addr = f"127.0.0.1:{bootstrap_port}"
+
+        p_raiden_base = _free_port_block(PORTS_PER_RANK + 2)
+        d_raiden_base = _free_port_block(PORTS_PER_RANK + 2)
+        spec_algo = "DSPARK" if with_dspark else None
+        spec_tokens = 6 if with_dspark else None
+
+        prefill_pool = _make_dsv41_pool(
+            self,
+            num_req_slots=num_req_slots,
+            full_pages=full_pages,
+            swa_pages=swa_pages,
+            bootstrap_port=bootstrap_port,
+            disaggregation_mode="prefill",
+            disaggregation_transfer_backend="raiden",
+            enable_encoder_swa_bounded_replay=True,
+            chunked_prefill_size=chunked_prefill_size,
+            speculative_algorithm=spec_algo,
+            speculative_num_draft_tokens=spec_tokens,
+        )
+        prefill_draft = (
+            _make_dsv41_pool(
+                self,
+                num_req_slots=num_req_slots,
+                full_pages=full_pages,
+                swa_pages=swa_pages,
+                bootstrap_port=bootstrap_port,
+                disaggregation_mode="prefill",
+                disaggregation_transfer_backend="raiden",
+                enable_encoder_swa_bounded_replay=True,
+                chunked_prefill_size=chunked_prefill_size,
+                speculative_algorithm=spec_algo,
+                speculative_num_draft_tokens=spec_tokens,
+                is_draft_worker=True,
+                install_context=False,
+            )
+            if with_dspark
+            else None
+        )
+        p_kv_args, p_aux = self._build_kv_args_and_aux(
+            prefill_pool,
+            port=p_raiden_base + PORTS_PER_RANK,
+            draft_pool=prefill_draft,
+        )
+        p_server_args = ServerArgs(
+            model_path="dummy",
+            disaggregation_mode="prefill",
+            disaggregation_bootstrap_port=bootstrap_port,
+            context_length=context_length,
+            page_size=256,
+        )
+        with patch.dict("os.environ", {"SGLANG_RAIDEN_KV_PORT": str(p_raiden_base)}):
+            prefill_mgr = RaidenKVManager(
+                p_kv_args, DisaggregationMode.PREFILL, p_server_args
+            )
+            prefill_mgr.set_kv_caches(
+                get_raiden_kv_caches(prefill_pool, draft_pool=prefill_draft)
+            )
+        self.addCleanup(self._close_manager, prefill_mgr)
+
+        decode_pool = _make_dsv41_pool(
+            self,
+            num_req_slots=num_req_slots,
+            full_pages=full_pages,
+            swa_pages=swa_pages,
+            bootstrap_port=bootstrap_port,
+            disaggregation_mode="decode",
+            disaggregation_transfer_backend="raiden",
+            enable_encoder_swa_bounded_replay=False,
+            speculative_algorithm=spec_algo,
+            speculative_num_draft_tokens=spec_tokens,
+        )
+        shared_map = torch.zeros((full_pages + 1) * 256 + 1, dtype=torch.int64)
+        shared_map[-1] = -1
+        decode_pool.register_mapping(shared_map)
+        decode_draft = None
+        if with_dspark:
+            decode_draft = _make_dsv41_pool(
+                self,
+                num_req_slots=num_req_slots,
+                full_pages=full_pages,
+                swa_pages=swa_pages,
+                bootstrap_port=bootstrap_port,
+                disaggregation_mode="decode",
+                disaggregation_transfer_backend="raiden",
+                enable_encoder_swa_bounded_replay=False,
+                speculative_algorithm=spec_algo,
+                speculative_num_draft_tokens=spec_tokens,
+                is_draft_worker=True,
+                install_context=False,
+            )
+            decode_draft.register_mapping(shared_map)
+        d_kv_args, d_aux = self._build_kv_args_and_aux(
+            decode_pool,
+            port=d_raiden_base + PORTS_PER_RANK,
+            draft_pool=decode_draft,
+        )
+        d_server_args = ServerArgs(
+            model_path="dummy",
+            disaggregation_mode="decode",
+            disaggregation_bootstrap_port=bootstrap_port,
+            context_length=context_length,
+            page_size=256,
+        )
+        with patch.dict("os.environ", {"SGLANG_RAIDEN_KV_PORT": str(d_raiden_base)}):
+            decode_mgr = RaidenKVManager(
+                d_kv_args, DisaggregationMode.DECODE, d_server_args
+            )
+            decode_mgr.set_kv_caches(
+                get_raiden_kv_caches(decode_pool, draft_pool=decode_draft)
+            )
+        self.addCleanup(self._close_manager, decode_mgr)
+        self.assertEqual(prefill_mgr.kv_layout, prefill_pool.pd_kv_layout())
+        self.assertEqual(decode_mgr.kv_layout, decode_pool.pd_kv_layout())
+        decode_mgr.try_ensure_parallel_info(bootstrap_addr)
+        return (
+            prefill_pool,
+            prefill_draft,
+            decode_pool,
+            decode_draft,
+            prefill_mgr,
+            decode_mgr,
+            p_kv_args,
+            d_kv_args,
+            p_aux,
+            d_aux,
+            bootstrap_addr,
+            shared_map,
+        )
+
+    def test_request_window_page_indices_and_ring_alignment(self):
+        """DSV41TPURequestWindow exposes unique 256-token root pages aligned to ring_rows."""
+        num_req_slots = 5
+        pool = _make_dsv41_pool(
+            self,
+            num_req_slots=num_req_slots,
+            full_pages=8,
+            swa_pages=0,
+            enable_encoder_swa_bounded_replay=True,
+            chunked_prefill_size=384,
+        )
+        self.assertEqual(RING_ROOT_PAGES, 2)
+        self.assertEqual(RING_PAGES, 8)
+        self.assertEqual(RING_TOKENS, 512)
+        self.assertIsNotNone(pool.request_window)
+        self.assertEqual(pool.request_window.page_size, 256)
+        self.assertEqual(pool.request_window.capacity, 256)
+
+        allocator = SimpleNamespace(
+            storage=None, state=None, page_size=256, get_kvcache=lambda: pool
+        )
+        storage = StaticKVStorage(None, allocator)
+        for slot in range(num_req_slots):
+            req = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=slot))
+            for seq_len in (0, 1, 128, 256, 257, 300, 384, 512, 513, 640, 769):
+                with self.subTest(slot=slot, seq_len=seq_len):
+                    resume = storage.resume_units(
+                        BaseSWAKVPool.WINDOW_SUB_POOL,
+                        req,
+                        token_start=0,
+                        token_boundary=seq_len,
+                    )
+                    pages = resume.unit_ids.tolist()
+                    self.assertEqual(len(pages), len(set(pages)))
+                    for page in pages:
+                        self.assertGreaterEqual(page, 1)
+                        self.assertLess(page, 1 + RING_ROOT_PAGES * num_req_slots)
+                    window_start = max(0, seq_len - 128)
+                    for pos in range(window_start, seq_len):
+                        row = int(
+                            ring_rows(
+                                torch.tensor([slot], dtype=torch.int64),
+                                torch.tensor([pos], dtype=torch.int64),
+                            )[0]
+                        )
+                        page_idx = (pos - resume.token_start) // 256
+                        self.assertEqual(row // 256, pages[page_idx])
+                        self.assertEqual(row % 256, pos % 256)
+
+        with self.assertRaisesRegex(ValueError, "exceeding 2 unique ring pages"):
+            pool.request_window.page_indices(0, 0, 513)
+
+    def test_encoder_replay_prefill_to_paged_decode_raiden_roundtrip(self):
+        """Encoder-replay prefill transfers 1- and 2-page SWA windows to paged decode."""
+        (
+            prefill_pool,
+            _prefill_draft,
+            decode_pool,
+            _decode_draft,
+            prefill_mgr,
+            decode_mgr,
+            _p_kv_args,
+            _d_kv_args,
+            p_aux,
+            d_aux,
+            bootstrap_addr,
+            _shared_map,
+        ) = self._spawn_encoder_replay_pd_pair(with_dspark=False)
+
+        groups_p = get_raiden_kv_caches(prefill_pool)
+        groups_d = get_raiden_kv_caches(decode_pool)
+        initial_d_ptrs = [
+            b.data_ptr() for b in (*groups_d.full, *groups_d.swa, *groups_d.state)
+        ]
+
+        allocator = SimpleNamespace(
+            storage=None, state=None, page_size=256, get_kvcache=lambda: prefill_pool
+        )
+        p_storage = StaticKVStorage(None, allocator)
+
+        cases = (
+            ("single_page", 256, [1], [4], [3], 2, 1, 8101),
+            ("boundary_two_page", 513, [2, 5, 8], [10, 7, 3], [2, 6], 4, 3, 8102),
+        )
+        for (
+            name,
+            seq_len,
+            src_full,
+            dst_full,
+            dst_swa,
+            p_slot,
+            d_slot,
+            room,
+        ) in cases:
+            with self.subTest(case=name):
+                resume = p_storage.resume_units(
+                    BaseSWAKVPool.WINDOW_SUB_POOL,
+                    SimpleNamespace(kv=SimpleNamespace(req_pool_idx=p_slot)),
+                    token_start=0,
+                    token_boundary=seq_len,
+                )
+                src_swa = resume.unit_ids.tolist()
+                self.assertEqual(len(src_swa), len(dst_swa))
+                self.assertEqual(len(src_swa), len(set(src_swa)))
+
+                for idx, buf in enumerate(groups_p.full):
+                    _fill_pages(buf, src_full, seed=1100 + room + idx)
+                for idx, buf in enumerate(groups_p.state):
+                    _fill_pages(buf, [p_slot], seed=1200 + room + idx)
+
+                window_start = max(0, seq_len - 128)
+                positions = torch.arange(window_start, seq_len, dtype=torch.int64)
+                rows = ring_rows(
+                    torch.full_like(positions, p_slot),
+                    positions,
+                )
+                expected_swa: list[torch.Tensor] = []
+                for layer_idx, root in enumerate(groups_p.swa):
+                    gen = torch.Generator(device="cpu").manual_seed(
+                        1300 + room + layer_idx
+                    )
+                    vals = torch.randn(
+                        (len(positions), 512), dtype=torch.bfloat16, generator=gen
+                    )
+                    root.view(-1, 512)[rows] = vals
+                    expected_swa.append(vals)
+
+                p_aux[p_slot] = 91000 + room
+                d_aux[d_slot] = -1
+                sender = RaidenKVSender(prefill_mgr, bootstrap_addr, room)
+                receiver = RaidenKVReceiver(decode_mgr, bootstrap_addr, room)
+                self._complete_transfer(
+                    sender=sender,
+                    receiver=receiver,
+                    prefill_pool=prefill_pool,
+                    decode_pool=decode_pool,
+                    prefill_req_idx=p_slot,
+                    decode_req_idx=d_slot,
+                    src_full_pages=src_full,
+                    dst_full_pages=dst_full,
+                    src_swa_pages=src_swa,
+                    dst_swa_pages=dst_swa,
+                    seq_len=seq_len,
+                )
+
+                self.assertEqual(d_aux[d_slot], 91000 + room)
+                for src_buf, dst_buf in zip(groups_p.full, groups_d.full, strict=True):
+                    torch.testing.assert_close(dst_buf[dst_full], src_buf[src_full])
+                for src_buf, dst_buf in zip(
+                    groups_p.state, groups_d.state, strict=True
+                ):
+                    torch.testing.assert_close(dst_buf[d_slot], src_buf[p_slot])
+                for layer_idx, expected in enumerate(expected_swa):
+                    dst_root = decode_pool.get_swa_root(layer_idx)
+                    for pos_i, pos in enumerate(positions.tolist()):
+                        dst_page = dst_swa[(pos - resume.token_start) // 256]
+                        torch.testing.assert_close(
+                            dst_root[dst_page, pos % 256], expected[pos_i]
+                        )
+
+        self.assertEqual(
+            [b.data_ptr() for b in (*groups_d.full, *groups_d.swa, *groups_d.state)],
+            initial_d_ptrs,
+        )
+
+    def test_encoder_replay_dspark_pd_four_engine_roundtrip_and_valid_from(self):
+        """4-engine DSV4.1 DSpark P/D moves target+draft SWA, C2 state, and swa_valid_from."""
+        (
+            prefill_pool,
+            prefill_draft,
+            decode_pool,
+            decode_draft,
+            prefill_mgr,
+            decode_mgr,
+            p_kv_args,
+            d_kv_args,
+            p_aux,
+            d_aux,
+            bootstrap_addr,
+            shared_map,
+        ) = self._spawn_encoder_replay_pd_pair(with_dspark=True)
+
+        assert prefill_draft is not None and decode_draft is not None
+        self.assertEqual(
+            prefill_draft.swa_req_ring_size, prefill_pool.request_window.capacity
+        )
+        self.assertEqual(prefill_draft.swa_valid_from.device.type, "cpu")
+        self.assertIsNone(decode_draft.swa_req_ring_size)
+        self.assertEqual(decode_draft.swa_valid_from.device.type, "cpu")
+
+        # Prefill and decode spec layouts match identically for bootstrap validation.
+        p_layout = get_dsv41_spec_layout(p_kv_args)
+        d_layout = get_dsv41_spec_layout(d_kv_args)
+        self.assertIsNotNone(p_layout)
+        self.assertEqual(p_layout, d_layout)
+        self.assertEqual(
+            p_layout["state_types"], ["swa", "c128_state", "swa", "request_row"]
+        )
+
+        # Target request_window and draft ring have distinct dim[0] block counts, so
+        # Raiden routes draft SWA to its own engine with draft_is_swa=True.
+        groups_p = get_raiden_kv_caches(prefill_pool, draft_pool=prefill_draft)
+        groups_d = get_raiden_kv_caches(decode_pool, draft_pool=decode_draft)
+        self.assertTrue(groups_p.draft_is_swa)
+        self.assertTrue(groups_d.draft_is_swa)
+        self.assertEqual(len(groups_p.draft), 3)
+        self.assertNotEqual(groups_p.swa[0].shape[0], groups_p.draft[0].shape[0])
+        self.assertIsNotNone(groups_p.read_state_meta)
+        self.assertIsNotNone(groups_d.write_state_meta)
+        self.assertIsNotNone(prefill_mgr._draft_engine)
+        self.assertIsNotNone(decode_mgr._draft_engine)
+
+        allocator = SimpleNamespace(
+            storage=None, state=None, page_size=256, get_kvcache=lambda: prefill_pool
+        )
+        p_storage = StaticKVStorage(None, allocator)
+        seq_len = 513
+        p_slot, d_slot = 3, 2
+        src_full = [2, 5, 8]
+        dst_full = [3, 6, 9]
+        dst_swa = [1, 7]
+        resume = p_storage.resume_units(
+            BaseSWAKVPool.WINDOW_SUB_POOL,
+            SimpleNamespace(kv=SimpleNamespace(req_pool_idx=p_slot)),
+            token_start=0,
+            token_boundary=seq_len,
+        )
+        src_swa = resume.unit_ids.tolist()
+        self.assertEqual(len(src_swa), 2)
+
+        # Transfer 1: prefill prefix-hit ring restart sets swa_valid_from=480.
+        prefill_draft.set_swa_valid_from(
+            torch.tensor([p_slot], dtype=torch.int64),
+            torch.tensor([480], dtype=torch.int64),
+        )
+        for idx, buf in enumerate(groups_p.full):
+            _fill_pages(buf, src_full, seed=2100 + idx)
+        for idx, buf in enumerate(groups_p.state):
+            _fill_pages(buf, [p_slot], seed=2200 + idx)
+
+        positions = torch.arange(480, seq_len, dtype=torch.int64)
+        rows = ring_rows(torch.full_like(positions, p_slot), positions)
+        expected_target_swa: list[torch.Tensor] = []
+        for layer_idx, root in enumerate(groups_p.swa):
+            gen = torch.Generator(device="cpu").manual_seed(2300 + layer_idx)
+            vals = torch.randn(
+                (len(positions), 512), dtype=torch.bfloat16, generator=gen
+            )
+            root.view(-1, 512)[rows] = vals
+            expected_target_swa.append(vals)
+        expected_draft_swa: list[torch.Tensor] = []
+        for layer_idx, root in enumerate(groups_p.draft):
+            gen = torch.Generator(device="cpu").manual_seed(2400 + layer_idx)
+            vals = torch.randn(
+                (len(positions), 512), dtype=torch.bfloat16, generator=gen
+            )
+            root.view(-1, 512)[rows] = vals
+            expected_draft_swa.append(vals)
+
+        p_aux[p_slot] = 95001
+        d_aux[d_slot] = -1
+        sender = RaidenKVSender(prefill_mgr, bootstrap_addr, 8201)
+        receiver = RaidenKVReceiver(decode_mgr, bootstrap_addr, 8201)
+        self._complete_transfer(
+            sender=sender,
+            receiver=receiver,
+            prefill_pool=prefill_pool,
+            decode_pool=decode_pool,
+            prefill_req_idx=p_slot,
+            decode_req_idx=d_slot,
+            src_full_pages=src_full,
+            dst_full_pages=dst_full,
+            src_swa_pages=src_swa,
+            dst_swa_pages=dst_swa,
+            src_draft_swa_pages=src_swa,
+            dst_draft_swa_pages=dst_swa,
+            include_request_row=True,
+            seq_len=seq_len,
+        )
+
+        self.assertEqual(d_aux[d_slot], 95001)
+        self.assertEqual(int(decode_draft.swa_valid_from[d_slot]), 480)
+        for layer_idx, expected in enumerate(expected_target_swa):
+            dst_root = decode_pool.get_swa_root(layer_idx)
+            for pos_i, pos in enumerate(positions.tolist()):
+                dst_page = dst_swa[(pos - resume.token_start) // 256]
+                torch.testing.assert_close(
+                    dst_root[dst_page, pos % 256], expected[pos_i]
+                )
+        for layer_idx, expected in enumerate(expected_draft_swa):
+            dst_root = decode_draft.get_swa_root(layer_idx)
+            for pos_i, pos in enumerate(positions.tolist()):
+                dst_page = dst_swa[(pos - resume.token_start) // 256]
+                torch.testing.assert_close(
+                    dst_root[dst_page, pos % 256], expected[pos_i]
+                )
+
+        # Decode's paged DSpark draft must route through _swa_page_table (not ring
+        # decode_window_pages) while still clamping swa_minimum to swa_valid_from.
+        for fp, sp in zip(dst_full[1:], dst_swa, strict=True):
+            shared_map[fp * 256 : (fp + 1) * 256] = torch.arange(
+                sp * 256, (sp + 1) * 256, dtype=torch.int64
+            )
+        req_to_token = torch.zeros((6, 1024), dtype=torch.int64)
+        for logical_page, fp in enumerate(dst_full):
+            req_to_token[d_slot, logical_page * 256 : (logical_page + 1) * 256] = (
+                torch.arange(fp * 256, (fp + 1) * 256, dtype=torch.int64)
+            )
+        decode_fb = SimpleNamespace(
+            batch_size=1,
+            forward_mode=ForwardMode.DECODE,
+            positions=torch.tensor([seq_len], dtype=torch.int32),
+            out_cache_loc=torch.tensor([dst_full[-1] * 256 + 1], dtype=torch.int64),
+            req_pool_indices=torch.tensor([d_slot], dtype=torch.int64),
+            encoder_swa_row_floor=None,
+        )
+        meta = build_forward_metadata(
+            decode_fb,
+            req_to_token=req_to_token,
+            full_to_swa_index_mapping=decode_draft.full_to_swa_index_mapping,
+            request_window=decode_draft.request_window,
+            uses_swa_ring=decode_draft.swa_req_ring_size is not None,
+            swa_valid_from=decode_draft.swa_valid_from,
+            max_context_len=1024,
+            low_ratios=(),
+            device=torch.device("cpu"),
+        )
+        self.assertEqual(int(meta.swa_minimum[0]), 480)
+        self.assertEqual(
+            meta.swa_pages[0, 4:8].tolist(),
+            [4 * dst_swa[0] + i for i in range(4)],
+        )
+        self.assertEqual(
+            meta.swa_pages[0, 8:12].tolist(),
+            [4 * dst_swa[1] + i for i in range(4)],
+        )
+
+        # Transfer 2: reusing d_slot with swa_valid_from=0 resets decode_draft cleanly.
+        prefill_draft.set_swa_valid_from(
+            torch.tensor([p_slot], dtype=torch.int64),
+            torch.tensor([0], dtype=torch.int64),
+        )
+        sender2 = RaidenKVSender(prefill_mgr, bootstrap_addr, 8202)
+        receiver2 = RaidenKVReceiver(decode_mgr, bootstrap_addr, 8202)
+        self._complete_transfer(
+            sender=sender2,
+            receiver=receiver2,
+            prefill_pool=prefill_pool,
+            decode_pool=decode_pool,
+            prefill_req_idx=p_slot,
+            decode_req_idx=d_slot,
+            src_full_pages=src_full,
+            dst_full_pages=dst_full,
+            src_swa_pages=src_swa,
+            dst_swa_pages=dst_swa,
+            src_draft_swa_pages=src_swa,
+            dst_draft_swa_pages=dst_swa,
+            include_request_row=True,
+            seq_len=seq_len,
+        )
+        self.assertEqual(int(decode_draft.swa_valid_from[d_slot]), 0)
+
+    def test_dspark_full_prefix_hit_suppresses_draft_and_swa_leases(self):
+        """Full decode prefix hits suppress SWA and draft reads without orphaned leases."""
+        for idx, chunked in enumerate((True, False)):
+            with self.subTest(chunked_transfer=chunked):
+                (
+                    prefill_pool,
+                    prefill_draft,
+                    decode_pool,
+                    decode_draft,
+                    prefill_mgr,
+                    decode_mgr,
+                    _p_kv_args,
+                    _d_kv_args,
+                    p_aux,
+                    d_aux,
+                    bootstrap_addr,
+                    _shared_map,
+                ) = self._spawn_encoder_replay_pd_pair(with_dspark=True)
+                assert prefill_draft is not None and decode_draft is not None
+                prefill_mgr.chunked_transfer = chunked
+                decode_mgr.chunked_transfer = chunked
+
+                p_slot, d_slot = 2, 1
+                prefill_draft.set_swa_valid_from(
+                    torch.tensor([p_slot], dtype=torch.int64),
+                    torch.tensor([512], dtype=torch.int64),
+                )
+                groups_p = get_raiden_kv_caches(prefill_pool, draft_pool=prefill_draft)
+                groups_d = get_raiden_kv_caches(decode_pool, draft_pool=decode_draft)
+                for b_idx, buf in enumerate(groups_p.state):
+                    _fill_pages(buf, [p_slot], seed=2600 + 10 * idx + b_idx)
+
+                p_aux[p_slot] = 96000 + idx
+                d_aux[d_slot] = -1
+                room = 8300 + idx
+                sender = RaidenKVSender(prefill_mgr, bootstrap_addr, room)
+                receiver = RaidenKVReceiver(decode_mgr, bootstrap_addr, room)
+                self._complete_transfer(
+                    sender=sender,
+                    receiver=receiver,
+                    prefill_pool=prefill_pool,
+                    decode_pool=decode_pool,
+                    prefill_req_idx=p_slot,
+                    decode_req_idx=d_slot,
+                    src_full_pages=[2, 5],
+                    dst_full_pages=[],
+                    src_swa_pages=[5, 6],
+                    dst_swa_pages=[1, 2],
+                    src_draft_swa_pages=[5, 6],
+                    dst_draft_swa_pages=[1, 2],
+                    include_request_row=True,
+                    seq_len=512,
+                )
+
+                self.assertEqual(d_aux[d_slot], 96000 + idx)
+                self.assertEqual(int(decode_draft.swa_valid_from[d_slot]), 512)
+                for src_buf, dst_buf in zip(
+                    groups_p.state, groups_d.state, strict=True
+                ):
+                    torch.testing.assert_close(dst_buf[d_slot], src_buf[p_slot])
+                self.assertEqual(prefill_mgr._engine.registered_reads, {})
+                self.assertEqual(prefill_mgr._swa_engine.registered_reads, {})
+                self.assertEqual(prefill_mgr._draft_engine.registered_reads, {})
+                self.assertEqual(len(prefill_mgr._state_engine.registered_reads), 1)
+
+    def test_validate_dsv41_features_allows_raiden_dspark_pd(self):
+        """TPU hook admits Raiden for DSV4.1 DSpark P/D on both prefill and decode."""
+        from sglang.srt.arg_groups import deepseek_v4_hook as validator
+        from sglang.srt.model_executor.cuda_graph_config import Backend
+        from sglang_tpu.models.deepseek_v41.hooks import allow_tpu_dsv41_encoder_replay
+
+        tpu_platform = SimpleNamespace(is_tpu=True, is_cuda=False, is_hip=False)
+        model_cfg = SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="deepseek_v41")
+        )
+
+        def _make_cfg(**overrides):
+            base = dict(
+                dsv4_attn_backend="tpu_dsv4",
+                cuda_graph_config=SimpleNamespace(
+                    prefill=SimpleNamespace(backend=Backend.DISABLED)
+                ),
+                enable_encoder_swa_bounded_replay=False,
+                enable_decoder_swa_bounded_replay=None,
+                attn_cp_size=1,
+                enable_prefill_cp=False,
+                cp_strategy="interleave",
+                dcp_size=1,
+                attn_dp_size=8,
+                tp_size=8,
+                moe_a2a_backend="none",
+                enable_unified_memory=False,
+                disaggregation_mode="decode",
+                disaggregation_transfer_backend="raiden",
+                enable_mixed_chunk=False,
+                enable_lora=False,
+                enable_session_radix_cache=False,
+                speculative_algorithm="DSPARK",
+                enable_hisparse=False,
+                enable_two_batch_overlap=False,
+                pp_size=1,
+                enable_return_hidden_states=False,
+            )
+            base.update(overrides)
+            return SimpleNamespace(**base)
+
+        def _run(cfg):
+            resolutions: dict[str, object] = {}
+
+            def _record_resolution(_sa, _owner, **kwargs):
+                resolutions.update(kwargs)
+                for k, v in kwargs.items():
+                    setattr(cfg, k, v)
+
+            with (
+                patch(
+                    "sglang.srt.runtime_context.get_platform",
+                    return_value=tpu_platform,
+                ),
+                patch.object(validator, "get_platform", return_value=tpu_platform),
+                patch.object(validator, "resolving_view", return_value=cfg),
+                patch.object(validator, "model_config_of", return_value=model_cfg),
+                patch.object(
+                    validator, "declare_resolution", side_effect=_record_resolution
+                ),
+                patch(
+                    "sglang.srt.arg_groups.overrides.declare_resolution",
+                    side_effect=_record_resolution,
+                ),
+            ):
+                allow_tpu_dsv41_encoder_replay(
+                    validator.validate_deepseek_v41_features, object()
+                )
+            return resolutions
+
+        # Prefill with encoder SWA replay + DSpark + Raiden passes cleanly.
+        p_res = _run(
+            _make_cfg(
+                disaggregation_mode="prefill",
+                enable_encoder_swa_bounded_replay=True,
+                disaggregation_transfer_backend="raiden",
+            )
+        )
+        self.assertIs(p_res.get("enable_decoder_swa_bounded_replay"), False)
+
+        # Decode with paged SWA + DSpark + Raiden passes cleanly.
+        d_res = _run(
+            _make_cfg(
+                disaggregation_mode="decode",
+                enable_encoder_swa_bounded_replay=False,
+                disaggregation_transfer_backend="raiden",
+            )
+        )
+        self.assertIs(d_res.get("enable_decoder_swa_bounded_replay"), False)
+
+        # Encoder replay on PD decode is still rejected.
+        with self.assertRaisesRegex(ValueError, "PD decode"):
+            _run(
+                _make_cfg(
+                    disaggregation_mode="decode",
+                    enable_encoder_swa_bounded_replay=True,
+                    disaggregation_transfer_backend="raiden",
+                )
+            )
+
+        # Unsupported transfer backend (e.g. fake) is still rejected for DSpark PD.
+        with self.assertRaisesRegex(ValueError, "DeepSeek-V4.1 DSpark PD"):
+            _run(
+                _make_cfg(
+                    disaggregation_mode="decode",
+                    enable_encoder_swa_bounded_replay=False,
+                    disaggregation_transfer_backend="fake",
+                )
+            )
 
 
 if __name__ == "__main__":
