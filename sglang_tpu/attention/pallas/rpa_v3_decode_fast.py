@@ -846,7 +846,18 @@ def parse_decode_fast_config(
                     if (
                         use_ring8k
                         or (kv_pack_bd4 and b_tokens is not None and b_tokens > 64)
-                        or (kv_pack_dense2 and b_tokens is not None and b_tokens >= 512)
+                        or (
+                            kv_pack_dense2
+                            and b_tokens is not None
+                            and (
+                                b_tokens >= 512
+                                or (
+                                    32 <= b_tokens <= 128
+                                    and 32768 <= kv_cap_tokens <= 229376
+                                    and not (toks_cfg & {"c2048", "c1024", "c512"})
+                                )
+                            )
+                        )
                     )
                     else 4
                 )
@@ -2843,6 +2854,15 @@ def _run_rpad_vmem_core(
     max_ring_pages = cfg.max_ring_pages
     bkv_slot_pages = bkv_vmem_ref.shape[1]
     max_ring_rows = max_ring_pages * page_size
+    cast_pv_bf16 = bool(
+        cfg.pv_bf16
+        and (
+            interpret_mode
+            or cfg.fp8_dots
+            or not (kv_pack_bd4 or kv_pack_dense2)
+            or kv_cache_hbm_ref.dtype != jnp.float8_e4m3fn
+        )
+    )
     use_branchless_sanitize = cfg.loop_kind in ("stream0b", "swabatch", "swafast")
     can_grp_vec = _resolve_swabatch_group_flag(
         use_grp_vec if cfg.loop_kind == "swabatch" else None,
@@ -4638,7 +4658,7 @@ def _run_rpad_vmem_core(
         sc_val = exp2_scale if eff_sc is None else eff_sc
         m_new, alpha, p_e, p_o, l_add = _bd4_softmax_reduce(
             s_e, s_o, m_prev, sc_val, eff_hw, q_out_rows,
-            use_page_reduce=use_page_reduce, cast_bf16=cfg.pv_bf16,
+            use_page_reduce=use_page_reduce, cast_bf16=cast_pv_bf16,
         )
         v_pair = _load_bkv_bd4_kv(
             bkv_vmem_ref,
@@ -4653,7 +4673,7 @@ def _run_rpad_vmem_core(
             v_pair = jnp.concatenate(
                 [v_pair, jnp.zeros((pad_rows, 128), v_pair.dtype)], axis=0
             )
-        p_bf16 = use_pbf16 or cfg.pv_bf16 or (allow_fp8_dots and cfg.fp8_dots)
+        p_bf16 = use_pbf16 or cast_pv_bf16 or (allow_fp8_dots and cfg.fp8_dots)
         pv = _bd4_pv_reduce(p_e, p_o, v_pair, n_seq=dq, p_bf16=p_bf16)
         if v_scale is not None and v_scale_val != 1.0:
             pv = pv * v_scale_val
@@ -4704,7 +4724,7 @@ def _run_rpad_vmem_core(
             m_hw = _broadcast_minor_128_any(m_ref, half_w)
             p_x = jnp.exp2((s_x - m_hw) * eff_sc)
             l_x = jnp.sum(p_x, axis=1, keepdims=True)
-        p_dot = p_x.astype(jnp.bfloat16) if (cfg.pv_bf16 or (allow_fp8_dots and cfg.fp8_dots)) else p_x
+        p_dot = p_x.astype(jnp.bfloat16) if (cast_pv_bf16 or (allow_fp8_dots and cfg.fp8_dots)) else p_x
         v_x = _load_bkv_fp8_split_half(
             bkv_vmem_ref,
             slot,
@@ -4975,7 +4995,7 @@ def _run_rpad_vmem_core(
             p_all = jnp.exp2((s_all - _broadcast_minor_128_any(m, w_tot)) * exp2_sc_eff)
             p_new = jnp.exp2((s_new_eff - m) * exp2_sc_eff)
             l_sum = _broadcast_minor_128(jnp.sum(p_all, axis=1, keepdims=True)) + p_new
-        p_dot = p_all.astype(jnp.bfloat16) if (cfg.pv_bf16 or cfg.fp8_dots) else p_all
+        p_dot = p_all.astype(jnp.bfloat16) if (cast_pv_bf16 or cfg.fp8_dots) else p_all
         if v_early is None:
             v_all = _bkv_fp8_chunk(slot, 0, w_tot, kind="v")
         else:
@@ -5060,11 +5080,11 @@ def _run_rpad_vmem_core(
                     s_o = jnp.where(c_o < rel_end, s_o, _MASK_LOGIT)
                 m, alpha_tok, p_e, p_o, l_add_mq = _bd4_softmax_reduce(
                     s_e, s_o, m_tok, exp2_scale, half_w, q_out_head_rows,
-                    use_page_reduce=False, cast_bf16=cfg.pv_bf16,
+                    use_page_reduce=False, cast_bf16=cast_pv_bf16,
                 )
                 l_sum = p_sum_tok * alpha_tok + l_add_mq
                 v_pair = _bkv_fp8_chunk(slot, 0, w_tot, kind="v")
-                pv = _bd4_pv_reduce(p_e, p_o, v_pair, n_seq=1, p_bf16=cfg.pv_bf16)
+                pv = _bd4_pv_reduce(p_e, p_o, v_pair, n_seq=1, p_bf16=cast_pv_bf16)
                 if v_scale is not None and v_scale_val != 1.0:
                     pv = pv * v_scale_val
                 acc = pv + alpha_tok * a_tok
@@ -5124,7 +5144,7 @@ def _run_rpad_vmem_core(
                     p_sum_tok * alpha_tok
                     + _broadcast_minor_128(jnp.sum(p_all, axis=1, keepdims=True))
                 )
-            p_dot = p_all.astype(jnp.bfloat16) if cfg.pv_bf16 else p_all
+            p_dot = p_all.astype(jnp.bfloat16) if cast_pv_bf16 else p_all
             v_all = _bkv_fp8_chunk(slot, 0, w_tot, kind="v")
             pv = jnp.matmul(p_dot, v_all, preferred_element_type=jnp.float32)
             if v_scale is not None and v_scale_val != 1.0:
@@ -5438,7 +5458,7 @@ def _run_rpad_vmem_core(
                 l_add = jnp.sum(p_c.reshape(q_rows, chunk_sz // 128, 128), axis=1)
 
             v_c = _bkv_fp8_chunk(slot, row0, chunk_sz, kind="v")
-            p_dot = p_c.astype(jnp.bfloat16) if (cfg.pv_bf16 or cfg.fp8_dots) else p_c
+            p_dot = p_c.astype(jnp.bfloat16) if (cast_pv_bf16 or cfg.fp8_dots) else p_c
             pv = jnp.matmul(p_dot, v_c, preferred_element_type=jnp.float32)
             if v_scale is not None and v_scale_val != 1.0:
                 pv = pv * v_scale_val
@@ -5520,8 +5540,8 @@ def _run_rpad_vmem_core(
                 p_o = jnp.exp2((s_o - m_hw) * exp2_scale)
                 l_add = jnp.sum((p_e + p_o).reshape(q_rows, n_hb, 128), axis=1)
             v_e, v_o = _bkv_fp8_split(slot, r0, w_k, kind="v")
-            pe_dot = p_e.astype(jnp.bfloat16) if cfg.pv_bf16 else p_e
-            po_dot = p_o.astype(jnp.bfloat16) if cfg.pv_bf16 else p_o
+            pe_dot = p_e.astype(jnp.bfloat16) if cast_pv_bf16 else p_e
+            po_dot = p_o.astype(jnp.bfloat16) if cast_pv_bf16 else p_o
             pv = jnp.matmul(pe_dot, v_e, preferred_element_type=jnp.float32) + jnp.matmul(
                 po_dot, v_o, preferred_element_type=jnp.float32
             )
@@ -5563,7 +5583,7 @@ def _run_rpad_vmem_core(
             p_c = jnp.exp2((s_c - _broadcast_minor_128_any(m_new, w_k)) * exp2_scale)
             l_add = jnp.sum(p_c.reshape(q_rows, w_k // 128, 128), axis=1)
         v_c = _bkv_fp8_chunk(slot, r0, w_k, kind="v")
-        p_dot = p_c.astype(jnp.bfloat16) if cfg.pv_bf16 else p_c
+        p_dot = p_c.astype(jnp.bfloat16) if cast_pv_bf16 else p_c
         pv = jnp.matmul(p_dot, v_c, preferred_element_type=jnp.float32)
         if v_scale is not None and v_scale_val != 1.0:
             pv = pv * v_scale_val
@@ -5732,7 +5752,7 @@ def _run_rpad_vmem_core(
             p_c = jnp.exp2((s_c - _broadcast_minor_128_any(m_new, w_sz)) * exp2_sc)
             l_fin = l0 * alpha + _broadcast_minor_128(jnp.sum(p_c, axis=1, keepdims=True)) * jnp.float32(1.0 / 128.0)
         v_c = _bkv_fp8_chunk(slot, 0, w_sz, kind="v")
-        p_dot = p_c.astype(jnp.bfloat16) if (use_pbf16 or cfg.pv_bf16 or cfg.fp8_dots) else p_c
+        p_dot = p_c.astype(jnp.bfloat16) if (use_pbf16 or cast_pv_bf16 or cfg.fp8_dots) else p_c
         pv = jnp.matmul(p_dot, v_c, preferred_element_type=jnp.float32)
         if v_scale is not None and v_scale_val != 1.0:
             pv = pv * v_scale_val
@@ -5749,26 +5769,26 @@ def _run_rpad_vmem_core(
             @pl.when(rel_end <= 512)
             def _short_512():
                 o_vmem_ref[q_row] = _one_shot_attn(
-                    slot, q_bf16, q_row, rel_first, rel_end, n_pages, 512, cfg.pv_bf16, False
+                    slot, q_bf16, q_row, rel_first, rel_end, n_pages, 512, cast_pv_bf16, False
                 )
 
             @pl.when((rel_end > 512) & (rel_end <= 1024))
             def _short_1k_f():
                 o_vmem_ref[q_row] = _one_shot_attn(
-                    slot, q_bf16, q_row, rel_first, rel_end, n_pages, 1024, cfg.pv_bf16, False
+                    slot, q_bf16, q_row, rel_first, rel_end, n_pages, 1024, cast_pv_bf16, False
                 )
         else:
             @pl.when(rel_end <= 1024)
             def _short_1k():
                 o_vmem_ref[q_row] = _one_shot_attn(
-                    slot, q_bf16, q_row, rel_first, rel_end, n_pages, 1024, cfg.pv_bf16, False
+                    slot, q_bf16, q_row, rel_first, rel_end, n_pages, 1024, cast_pv_bf16, False
                 )
 
         if max_ring_pages >= 64:
             @pl.when((rel_end > 1024) & (rel_end <= 8192))
             def _mid_8k():
                 o_vmem_ref[q_row] = _one_shot_attn(
-                    slot, q_bf16, q_row, rel_first, rel_end, n_pages, 8192, cfg.pv_bf16, False
+                    slot, q_bf16, q_row, rel_first, rel_end, n_pages, 8192, cast_pv_bf16, False
                 )
 
             @pl.when(rel_end > 8192)
@@ -5787,7 +5807,7 @@ def _run_rpad_vmem_core(
             def _mid_8k_2ku():
                 if cfg.gear_4k:
                     o_vmem_ref[q_row] = _one_shot_attn(
-                        slot, q_bf16, q_row, rel_first, rel_end, n_pages, 8192, cfg.pv_bf16, False
+                        slot, q_bf16, q_row, rel_first, rel_end, n_pages, 8192, cast_pv_bf16, False
                     )
                     return
                 st = init_new_token_state(q_bf16, q_row)
@@ -5867,35 +5887,35 @@ def _run_rpad_vmem_core(
             @pl.when(rel_end <= 512)
             def _swa2_512():
                 o_vmem_ref[q_row] = _one_shot_attn(
-                    slot, q_bf16, q_row, rel_first, rel_end, n_pages, 512, cfg.pv_bf16, True
+                    slot, q_bf16, q_row, rel_first, rel_end, n_pages, 512, cast_pv_bf16, True
                 )
 
             @pl.when((rel_end > 512) & (rel_end <= 1024))
             def _swa2_1024():
                 o_vmem_ref[q_row] = _one_shot_attn(
-                    slot, q_bf16, q_row, rel_first, rel_end, n_pages, 1024, cfg.pv_bf16, True
+                    slot, q_bf16, q_row, rel_first, rel_end, n_pages, 1024, cast_pv_bf16, True
                 )
 
             @pl.when(rel_end > 1024)
             def _swa2_full():
                 o_vmem_ref[q_row] = _one_shot_attn(
-                    slot, q_bf16, q_row, rel_first, rel_end, n_pages, max_ring_pages * page_size, cfg.pv_bf16, True
+                    slot, q_bf16, q_row, rel_first, rel_end, n_pages, max_ring_pages * page_size, cast_pv_bf16, True
                 )
         elif max_ring_pages > 4:
             @pl.when(rel_end <= 512)
             def _swa2_s_512():
                 o_vmem_ref[q_row] = _one_shot_attn(
-                    slot, q_bf16, q_row, rel_first, rel_end, n_pages, 512, cfg.pv_bf16, True
+                    slot, q_bf16, q_row, rel_first, rel_end, n_pages, 512, cast_pv_bf16, True
                 )
 
             @pl.when(rel_end > 512)
             def _swa2_s_rem():
                 o_vmem_ref[q_row] = _one_shot_attn(
-                    slot, q_bf16, q_row, rel_first, rel_end, n_pages, max_ring_pages * page_size, cfg.pv_bf16, True
+                    slot, q_bf16, q_row, rel_first, rel_end, n_pages, max_ring_pages * page_size, cast_pv_bf16, True
                 )
         else:
             o_vmem_ref[q_row] = _one_shot_attn(
-                slot, q_bf16, q_row, rel_first, rel_end, n_pages, max_ring_pages * page_size, cfg.pv_bf16, True
+                slot, q_bf16, q_row, rel_first, rel_end, n_pages, max_ring_pages * page_size, cast_pv_bf16, True
             )
 
     def store_swafast(slot, q_bf16, q_row, rel_first, rel_end, n_pages):
@@ -5909,7 +5929,7 @@ def _run_rpad_vmem_core(
             @pl.when(rel_end <= 1024)
             def _swa_short():
                 o_vmem_ref[q_row] = _one_shot_attn(
-                    slot, q_bf16, q_row, rel_first, rel_end, n_pages, 1024, cfg.pv_bf16, True
+                    slot, q_bf16, q_row, rel_first, rel_end, n_pages, 1024, cast_pv_bf16, True
                 )
 
             @pl.when(rel_end > 1024)
@@ -5976,19 +5996,19 @@ def _run_rpad_vmem_core(
                     @pl.when(rel_end <= 1024)
                     def _dyn_1k():
                         o_vmem_ref[q_row] = _one_shot_attn(
-                            slot, q_bf16, q_row, rel_first, rel_end, n_pages, 1024, cfg.pv_bf16, False
+                            slot, q_bf16, q_row, rel_first, rel_end, n_pages, 1024, cast_pv_bf16, False
                         )
 
                     @pl.when((rel_end > 1024) & (rel_end <= 4096))
                     def _dyn_4k():
                         o_vmem_ref[q_row] = _one_shot_attn(
-                            slot, q_bf16, q_row, rel_first, rel_end, n_pages, 4096, cfg.pv_bf16, False
+                            slot, q_bf16, q_row, rel_first, rel_end, n_pages, 4096, cast_pv_bf16, False
                         )
 
                     @pl.when((rel_end > 4096) & (rel_end <= 8192))
                     def _dyn_8k():
                         o_vmem_ref[q_row] = _one_shot_attn(
-                            slot, q_bf16, q_row, rel_first, rel_end, n_pages, 8192, cfg.pv_bf16, False
+                            slot, q_bf16, q_row, rel_first, rel_end, n_pages, 8192, cast_pv_bf16, False
                         )
 
                     @pl.when(rel_end > 8192)
@@ -6078,7 +6098,10 @@ def _run_rpad_vmem_core(
         _is_lc_32k = (num_page_indices * page_size) >= (max_num_seqs * 32768)
         short_pg = (
             0
-            if (init_from_hoist and _is_lc_32k and blk_pg >= 16)
+            if (
+                (init_from_hoist and _is_lc_32k and (blk_pg >= 16 or (kv_pack_dense2 and blk_pg >= 8)))
+                or (not init_from_hoist and blk_pg >= 8)
+            )
             else (2 if (blk_pg > 2 and page_size == 512) else 0)
         )
         mid_pg = (
@@ -6765,7 +6788,7 @@ def _run_rpad_vmem_core(
                     m_new_g, alpha_g, pe_flat, po_flat, l_add_g = _bd4_softmax_reduce(
                         jnp.concatenate(se_list, axis=0), jnp.concatenate(so_list, axis=0),
                         m_prev_g, exp2_scale, half_w, grp_sz * q_grp_out_rows, use_page_reduce=True,
-                        pre_scaled_q=_rg_qsc, cast_bf16=cfg.pv_bf16,
+                        pre_scaled_q=_rg_qsc, cast_bf16=cast_pv_bf16,
                     )
                     v0_g, v1_g = _load_bkv_bd4_pair_parts(
                         bkv_vmem_ref, sl, 0, grp_sz * blk_tok, kind="v", page_size=page_size, interpret_mode=interpret_mode
@@ -6775,7 +6798,7 @@ def _run_rpad_vmem_core(
                     o_e_list, o_o_list = [], []
                     for sub in range(grp_sz):
                         p_bd_s = jnp.concatenate([pe_flat[sub * 8 : (sub + 1) * 8], po_flat[sub * 8 : (sub + 1) * 8]], axis=0)
-                        if cfg.pv_bf16 and p_bd_s.dtype != jnp.bfloat16:
+                        if cast_pv_bf16 and p_bd_s.dtype != jnp.bfloat16:
                             p_bd_s = p_bd_s.astype(jnp.bfloat16)
                         o_bd_s = jnp.matmul(p_bd_s, jnp.concatenate([v0_g[sub], v1_g[sub]], axis=0), preferred_element_type=jnp.float32)
                         o_e_list.append(o_bd_s[:8])
@@ -6799,7 +6822,7 @@ def _run_rpad_vmem_core(
                     m_new_g, alpha_g, pe_flat, po_flat, l_add_g = _bd4_softmax_reduce(
                         jnp.concatenate(se_list, axis=0), jnp.concatenate(so_list, axis=0),
                         m_prev_g, exp2_scale, half_w, grp_sz * q_grp_out_rows, use_page_reduce=True,
-                        pre_scaled_q=_rg_qsc, cast_bf16=cfg.pv_bf16,
+                        pre_scaled_q=_rg_qsc, cast_bf16=cast_pv_bf16,
                     )
                     v_e_g, v_o_g = _load_bkv_fp8_split(
                         bkv_vmem_ref, sl, 0, grp_sz * blk_tok, kind="v", page_size=page_size, interpret_mode=interpret_mode
@@ -6808,12 +6831,12 @@ def _run_rpad_vmem_core(
                     v_o_g = v_o_g.reshape(grp_sz, half_w, 128)
                     pe_dot = (
                         pe_flat.astype(jnp.bfloat16)
-                        if (cfg.pv_bf16 and pe_flat.dtype != jnp.bfloat16)
+                        if (cast_pv_bf16 and pe_flat.dtype != jnp.bfloat16)
                         else pe_flat
                     )
                     po_dot = (
                         po_flat.astype(jnp.bfloat16)
-                        if (cfg.pv_bf16 and po_flat.dtype != jnp.bfloat16)
+                        if (cast_pv_bf16 and po_flat.dtype != jnp.bfloat16)
                         else po_flat
                     )
                     pv_g = jnp.concatenate(
@@ -7112,7 +7135,7 @@ def _run_rpad_vmem_core(
                             ).reshape(n_seq_t * 16, width_s)
                             if use_fp8_pv:
                                 p_dot = (p_bd * jnp.float32(448.0)).astype(jnp.float8_e4m3fn)
-                            elif cfg.pv_bf16:
+                            elif cast_pv_bf16:
                                 p_dot = p_bd.astype(jnp.bfloat16)
                             else:
                                 p_dot = p_bd
@@ -7247,7 +7270,7 @@ def _run_rpad_vmem_core(
                             p_dot = (p_bd * jnp.float32(448.0)).astype(
                                 jnp.float8_e4m3fn
                             )
-                        elif cfg.pv_bf16:
+                        elif cast_pv_bf16:
                             p_dot = p_bd.astype(jnp.bfloat16)
                         else:
                             p_dot = p_bd
@@ -7361,7 +7384,7 @@ def _run_rpad_vmem_core(
                             l_s = jnp.sum(p_s.reshape(q_w, sub_w // 128, 128), axis=1)
                         if use_fp8_pv:
                             p_d_s = (p_s * jnp.float32(448.0)).astype(jnp.float8_e4m3fn)
-                        elif cfg.pv_bf16:
+                        elif cast_pv_bf16:
                             p_d_s = p_s.astype(jnp.bfloat16)
                         else:
                             p_d_s = p_s
@@ -7458,7 +7481,7 @@ def _run_rpad_vmem_core(
                         l_x = jnp.sum(p_x.reshape(q_w, width_s // 128, 128), axis=1)
                     if use_fp8_pv:
                         p_dot = (p_x * jnp.float32(448.0)).astype(jnp.float8_e4m3fn)
-                    elif cfg.pv_bf16:
+                    elif cast_pv_bf16:
                         p_dot = p_x.astype(jnp.bfloat16)
                     else:
                         p_dot = p_x
@@ -8539,7 +8562,7 @@ def _run_rpad_vmem_core(
                             p_blk.reshape(q_rows, tw_k // 128, 128), axis=1
                         )
                     v_blk = _bkv_fp8_chunk(slot, 0, tw_k, kind="v")
-                    p_dot = p_blk.astype(jnp.bfloat16) if cfg.pv_bf16 else p_blk
+                    p_dot = p_blk.astype(jnp.bfloat16) if cast_pv_bf16 else p_blk
                     pv = jnp.matmul(
                         p_dot, v_blk, preferred_element_type=jnp.float32
                     )
@@ -9250,7 +9273,7 @@ def _run_rpad_vmem_core(
                             half_w,
                             grp_sz * q_out_rows,
                             use_page_reduce=True,
-                            cast_bf16=cfg.pv_bf16,
+                            cast_bf16=cast_pv_bf16,
                         )
                         o_e_list, o_o_list = [], []
                         for sub in range(grp_sz):
@@ -9267,7 +9290,7 @@ def _run_rpad_vmem_core(
                                 [pe_flat[sub * 8 : (sub + 1) * 8], po_flat[sub * 8 : (sub + 1) * 8]],
                                 axis=0,
                             )
-                            if cfg.pv_bf16 and p_bd_s.dtype != jnp.bfloat16:
+                            if cast_pv_bf16 and p_bd_s.dtype != jnp.bfloat16:
                                 p_bd_s = p_bd_s.astype(jnp.bfloat16)
                             o_bd_s = jnp.matmul(
                                 p_bd_s,
@@ -9347,16 +9370,16 @@ def _run_rpad_vmem_core(
                             half_w,
                             grp_sz * q_out_rows,
                             use_page_reduce=True,
-                            cast_bf16=cfg.pv_bf16,
+                            cast_bf16=cast_pv_bf16,
                         )
                         pe_dot = (
                             pe_flat.astype(jnp.bfloat16)
-                            if (cfg.pv_bf16 and pe_flat.dtype != jnp.bfloat16)
+                            if (cast_pv_bf16 and pe_flat.dtype != jnp.bfloat16)
                             else pe_flat
                         )
                         po_dot = (
                             po_flat.astype(jnp.bfloat16)
-                            if (cfg.pv_bf16 and po_flat.dtype != jnp.bfloat16)
+                            if (cast_pv_bf16 and po_flat.dtype != jnp.bfloat16)
                             else po_flat
                         )
                         pv_list = []
@@ -9417,7 +9440,7 @@ def _run_rpad_vmem_core(
                     )
                     if cfg.fold_col:
                         px_flat, l_flat = _exp2_fold_col(
-                            s_flat, m_flat, exp2_scale, cast_bf16=cfg.pv_bf16
+                            s_flat, m_flat, exp2_scale, cast_bf16=cast_pv_bf16
                         )
                     elif cfg.fold_128:
                         px_flat = jnp.exp2((s_flat - m_flat[:, :1]) * exp2_scale)
@@ -9430,7 +9453,7 @@ def _run_rpad_vmem_core(
                         )
                     px_dot = (
                         px_flat.astype(jnp.bfloat16)
-                        if (cfg.pv_bf16 and px_flat.dtype != jnp.bfloat16)
+                        if (cast_pv_bf16 and px_flat.dtype != jnp.bfloat16)
                         else px_flat
                     )
                     v_all = _bkv_fp8_chunk(sl, 0, grp_sz * w_tok, kind="v")
