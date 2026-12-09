@@ -40,6 +40,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
 from sglang.srt.mem_cache.utils import get_hash_str
 from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
     anchor_host_pool,
+    reclaim_full_host_duplicates,
     swa_host_pool,
 )
 
@@ -97,6 +98,8 @@ class NativeHostTierCore(Protocol):
 
     def host_tier_mark_first_victim(self, node_id: int, stamp: float) -> None: ...
 
+    def host_tier_reclaim_device_copies(self, num_tokens: int) -> Any: ...
+
     def host_tier_record_evictions(self, enabled: bool) -> None: ...
 
     def host_tier_take_evictions(self) -> List[tuple]: ...
@@ -129,6 +132,13 @@ class HostTier(Protocol):
         ...
 
     def take_evictions(self) -> List[EvictedHostLeaf]: ...
+
+    def reclaim_device_copies(self, cache: Any, num_tokens: int) -> int:
+        """Free FULL host copies of pages the device still holds, the next
+        victim first, for host room eviction cannot make; only nodes whose
+        deletion by write-through device eviction would orphan no host-only
+        node. Returns the tokens freed."""
+        ...
 
 
 def supports_host_tier(core: Any) -> bool:
@@ -242,6 +252,9 @@ class PythonHostTier:
         log, self.log = self.log, []
         return log
 
+    def reclaim_device_copies(self, cache: Any, num_tokens: int) -> int:
+        return reclaim_full_host_duplicates(cache, num_tokens)
+
 
 class NativeHostTier:
     """The host tier of a native core, through its ``host_tier_*`` methods."""
@@ -278,6 +291,11 @@ class NativeHostTier:
 
     def take_evictions(self) -> List[EvictedHostLeaf]:
         return [EvictedHostLeaf(*row) for row in self.core.host_tier_take_evictions()]
+
+    def reclaim_device_copies(self, cache: Any, num_tokens: int) -> int:
+        result = self.core.host_tier_reclaim_device_copies(num_tokens)
+        cache._apply_eviction_result(result)
+        return result.tracker.get(_FULL, 0)
 
 
 # ----- paths of host pages -----------------------------------------------------------

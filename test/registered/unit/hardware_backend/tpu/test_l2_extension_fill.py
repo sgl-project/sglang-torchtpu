@@ -25,6 +25,7 @@ from sglang_tpu.testing.decode_dram_offload import (
     host_hit,
     hybrid_cache,
     insert_tokens,
+    root_node,
 )
 from sglang_tpu.testing.l2_extension import (
     ByteTransfers,
@@ -278,6 +279,23 @@ class TestFill(FillFixture, CustomTestCase):
             self.assertFalse(self.ext.fill.insert_filled_prefix(req))
         self.assertEqual(self.ext.fill.stats["integrity_failures"], 1)
         self.assertEqual(host_hit(self.cache, self.a), 0)
+
+    def test_fill_reclaims_host_copies_of_device_pages_for_its_landing(self):
+        """Under write-through most of a small host pool copies the device,
+        which host eviction cannot free: a fill frees such copies for room."""
+        self.spill_all_and_evict()
+        self.cache.tree_core.is_write_back = self.cache.is_write_back = False
+        tokens = list(range(300, 332))
+        insert_tokens(self.cache, self.allocator, tokens)
+        node = root_node(self.cache, 300)
+        self.cache.tree_core.commit_backup(node.id, self.host.alloc(len(tokens)), {})
+        self.cache.tree_core._update_duplicate_tracking(node)
+        self.assertEqual(self.host.available_size(), 0)
+        req = _req(self.a + [1, 2])
+        self.run_fill(req)
+        self.assertTrue(self.ext.fill.insert_filled_prefix(req))
+        self.assertEqual(self.ext.fill.stats["no_memory"], 0)
+        self.assertEqual(host_hit(self.cache, self.a), 8)
 
     def test_fill_below_a_device_node_without_a_host_copy_is_given_up(self):
         """Write-through eviction deletes such a node, which would orphan a

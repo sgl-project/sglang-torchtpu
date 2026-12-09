@@ -384,13 +384,17 @@ class PrefillFillPath:
         return True
 
     def _make_host_room(self, pool: Any, tokens: int, component: ComponentType) -> None:
-        """Evict from ``pool`` until every rank has room for ``tokens``, or
-        nothing more is evictable."""
+        """Evict from ``pool`` until every rank has room for ``tokens``; full
+        pages the device still holds are reclaimed when eviction is not enough
+        (under write-through most of a small host pool copies the device)."""
         if not tokens:
             return
         short = self._lockstep.max(max(0, tokens - pool.available_size()))
-        if short:
-            self._cache.evict_host(short, component)
+        if not short:
+            return
+        freed = self._cache.evict_host(short, component)
+        if freed < short and component == ComponentType.FULL:
+            self._tier.reclaim_device_copies(self._cache, short - freed)
 
     def _start_reads(self, fill: _Fill) -> bool:
         """Start the fill's native reads from the slots this rank's decode
