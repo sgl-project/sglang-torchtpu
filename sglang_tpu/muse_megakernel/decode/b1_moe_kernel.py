@@ -2114,7 +2114,33 @@ def write_decode_kv_unified_6d_stack_jax(
     max_unified_rows = 512 if is_packed else 256
     t_pad_chk = align_to(max(t_tokens, 1), 8)
     seq_pad_chk = align_to(max(max_num_seqs, 1), 8)
-    eff_pw_chk = min(4, n_tot)
+    raw_meta_words = (
+        max_num_seqs
+        + n_pg_swa
+        + n_pg_ful
+        + 2 * (max_num_seqs + 1)
+        + distribution.shape[0]
+        + 2 * n_tot
+    )
+    scratch_smem_words = (
+        (5 if is_packed else 3) * seq_pad_chk
+        + 2 * n_tot
+        + ((3 * seq_pad_chk + n_ful_i) if has_ksum else 0)
+    )
+    meta_smem_bytes = (raw_meta_words + scratch_smem_words) * 4
+    pg_pre_gathered = meta_smem_bytes > 400 * 1024
+    # Wave-2 (w103): use 3-layer pipelined RMW waves at B>=384 (-2.1..-7.0 us across 1K/8K/256K)
+    # and 5-layer waves on 256K LC page tables (>200 KiB SMEM) when B<=128 (-0.5..-3.9 us, smaller VMEM).
+    max_pw = (
+        3
+        if (is_packed and (not has_ksum) and t_tokens >= 384)
+        else (
+            5
+            if (is_packed and (not has_ksum) and (meta_smem_bytes > 200 * 1024) and t_tokens <= 128)
+            else 4
+        )
+    )
+    eff_pw_chk = min(max_pw, n_tot)
     vmem_elem_bytes = 2 if cache_dtype == jnp.bfloat16 else (4 if cache_dtype == jnp.float32 else 1)
     ksum_vmem_bytes = (
         ((4 * eff_pw_chk * seq_pad_chk + eff_pw_chk * 8) * ksum_n_sub * 256 + t_pad_chk * 512)
@@ -2142,24 +2168,9 @@ def write_decode_kv_unified_6d_stack_jax(
     ):
         return _fallback_two_pool(kv_stack, extra_seq, c_swa, c_ful, k_summary_root)
 
-    t_pad = align_to(max(t_tokens, 1), 8)
-    seq_pad = align_to(max(max_num_seqs, 1), 8)
+    t_pad = t_pad_chk
+    seq_pad = seq_pad_chk
     lid_offs_1d = layer_ids_1d * jnp.int32(phys_page_size)
-
-    raw_meta_words = (
-        max_num_seqs
-        + n_pg_swa
-        + n_pg_ful
-        + 2 * (max_num_seqs + 1)
-        + distribution.shape[0]
-        + 2 * n_tot
-    )
-    scratch_smem_words = (
-        (5 if is_packed else 3) * seq_pad
-        + 2 * n_tot
-        + ((3 * seq_pad + n_ful_i) if has_ksum else 0)
-    )
-    pg_pre_gathered = (raw_meta_words + scratch_smem_words) * 4 > 400 * 1024
     if pg_pre_gathered:
         # 256K LC (pps=544) page tables exceed TPU7x's 445 KiB SMEM cliff / 1 MiB limit;
         # pre-gather the 1 last-page ID per sequence in JAX so SMEM stays <= 25 KiB.
@@ -2206,7 +2217,7 @@ def write_decode_kv_unified_6d_stack_jax(
         c_swa_flat = cs_in.reshape((cs_in.shape[0] * n_pool_swa * phys_page_size, *cs_in.shape[3:]))
         c_ful_flat = cf_in.reshape((cf_in.shape[0] * n_pool_ful * phys_page_size, *cf_in.shape[3:]))
         ksum_flat = ksum_in if has_ksum else None
-        eff_pw = min(4, n_tot)
+        eff_pw = min(max_pw, n_tot)
         vb_packed = (
             64
             if (is_packed and t_tokens >= 64 and (t_tokens % 64) == 0 and seq_pad >= 64)
