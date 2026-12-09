@@ -368,6 +368,32 @@ class TestSlabFills(SlabFixture, CustomTestCase):
         self.assertEqual(self.slab._ops, [])
 
 
+class TestSlabSizing(CustomTestCase):
+    def test_window_pages_follow_the_full_pages_by_count_within_the_budget(self):
+        """Window slots sized by device bytes hold far fewer windows than
+        stored segments; by count they keep up with the segments."""
+        full, swa = decode_slab.slab_page_counts(
+            budget_bytes=8e9,
+            full_page_bytes=1_114_112,
+            swa_page_bytes=3_768_320,
+            full_pages_per_window_page=8,
+        )
+        self.assertEqual(swa, full // 8)
+        self.assertLessEqual(full * 1_114_112 + swa * 3_768_320, 8e9)
+        self.assertGreater(swa, 600)
+
+    def test_full_only_model_spends_the_whole_budget_on_full_pages(self):
+        self.assertEqual(
+            decode_slab.slab_page_counts(
+                budget_bytes=1000,
+                full_page_bytes=10,
+                swa_page_bytes=0,
+                full_pages_per_window_page=8,
+            ),
+            (100, 0),
+        )
+
+
 class TestStartupValidation(CustomTestCase):
     def test_decode_needs_neither_radix_cache_nor_hicache(self):
         """The decode only lends RAM: its own prefix cache is a separate

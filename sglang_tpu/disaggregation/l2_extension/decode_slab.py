@@ -614,12 +614,31 @@ class DecodeL2Slab:
         )
 
 
-def _slab_pool(device_pool: Any, budget_bytes: float, local_ip: str) -> SlabPool:
+def slab_page_counts(
+    *,
+    budget_bytes: float,
+    full_page_bytes: int,
+    swa_page_bytes: int,
+    full_pages_per_window_page: int,
+) -> Tuple[int, int]:
+    """(full pages, sliding-window pages) of a slab of ``budget_bytes``. Every
+    stored segment that is a resume point holds a whole window, whatever its
+    length, so window pages are sized by count against the full pages, not by
+    the device pools' bytes: split by bytes, the window pages hold far fewer
+    windows than the segments need, and the index evicts segments for window
+    room long before the full pages fill."""
+    if not swa_page_bytes:
+        return int(budget_bytes // full_page_bytes), 0
+    per_window = max(1, full_pages_per_window_page)
+    full_pages = int(budget_bytes // (full_page_bytes + swa_page_bytes / per_window))
+    return full_pages, full_pages // per_window
+
+
+def _slab_pool(device_pool: Any, num_pages: int, local_ip: str) -> SlabPool:
     from sglang_tpu.disaggregation.l2_extension.page_format import page_bytes
     from sglang_tpu.raiden_transfer import RaidenKVTransfer
 
     nbytes = page_bytes(device_pool)
-    num_pages = int(budget_bytes // nbytes)
     transfer = RaidenKVTransfer(device_pool, num_pages, serve_host_reads=True)
     return SlabPool(
         transfer=transfer,
@@ -631,9 +650,10 @@ def _slab_pool(device_pool: Any, budget_bytes: float, local_ip: str) -> SlabPool
 
 def build_decode_slab(*, scheduler: Any, channel: Any, lockstep: Any) -> DecodeL2Slab:
     """Build this decode rank's slab over its device pools' page shapes and
-    bind it to ``channel``; the agent thread is started by the caller. The
-    budget is split between the full and the sliding-window pages as their
-    device pools split the device bytes."""
+    bind it to ``channel``; the agent thread is started by the caller. On a
+    hybrid model the budget holds one sliding-window page per
+    SGLANG_L2_EXT_DECODE_FULL_PAGES_PER_WINDOW_PAGE full pages
+    (slab_page_counts)."""
     import torch.distributed as dist
 
     from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
@@ -647,15 +667,17 @@ def build_decode_slab(*, scheduler: Any, channel: Any, lockstep: Any) -> DecodeL
         full_pool, swa_pool = kvcache.full_kv_pool, kvcache.swa_kv_pool
     else:
         full_pool, swa_pool = kvcache, None
-    budget = tpu_envs.SGLANG_L2_EXT_DECODE_SIZE_GB.get() * 1e9
-    weights = [pool.size * page_bytes(pool) for pool in (full_pool, swa_pool) if pool]
-    local_ip = channel._mgr.local_ip
-    full = _slab_pool(full_pool, budget * weights[0] / sum(weights), local_ip)
-    swa = (
-        _slab_pool(swa_pool, budget * weights[1] / sum(weights), local_ip)
-        if swa_pool is not None
-        else None
+    full_pages, swa_pages = slab_page_counts(
+        budget_bytes=tpu_envs.SGLANG_L2_EXT_DECODE_SIZE_GB.get() * 1e9,
+        full_page_bytes=page_bytes(full_pool),
+        swa_page_bytes=page_bytes(swa_pool) if swa_pool is not None else 0,
+        full_pages_per_window_page=(
+            tpu_envs.SGLANG_L2_EXT_DECODE_FULL_PAGES_PER_WINDOW_PAGE.get()
+        ),
     )
+    local_ip = channel._mgr.local_ip
+    full = _slab_pool(full_pool, full_pages, local_ip)
+    swa = _slab_pool(swa_pool, swa_pages, local_ip) if swa_pool is not None else None
     server_args = scheduler.server_args
     # The ranks of one decode share its epoch: a prefill tells them apart
     # from other decodes and from this decode's earlier incarnations by it.
