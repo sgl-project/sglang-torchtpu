@@ -108,6 +108,8 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         "SGLANG_TPU_VIT_PRECOMPILE_SIZES",
         # Host-side radix tree implementation.
         "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND",
+        # Host-side HiCache async ready-count polling cadence.
+        "SGLANG_HICACHE_QUIET_SYNC_EVERY",
         # The MiniMax-H3 DiT megakernel (multimodal_gen/minimax_h3/megakernel/hook.py):
         # its op runs eagerly (torch.compile is refused with it), and torch_tpu
         # keys the op's executable by its program, not by these flags.
