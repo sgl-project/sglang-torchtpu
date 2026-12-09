@@ -15,9 +15,7 @@ import jax.numpy as jnp
 from sglang_tpu.attention.pallas.mla_sparse import kv_cache_utils
 from sglang_tpu.attention.pallas.mla_sparse.dcp_topk_compact_sc import (
     dcp_topk_compact_sc,
-)
-from sglang_tpu.attention.pallas.mla_sparse.dcp_topk_compact_sc import (
-    supported as dcp_topk_compact_sc_supported,
+    dcp_topk_compact_sc_supported,
 )
 from sglang_tpu.attention.pallas.mla_sparse.dcp_topk_compact_tc import (
     dcp_topk_compact_tc,

@@ -28,7 +28,7 @@ def _get_sparse_core_info():
         return None
 
 
-def supported(
+def dcp_topk_compact_sc_supported(
     rows_shape: tuple[int, int],
     *,
     page_size: int,

@@ -1193,21 +1193,6 @@ def _validate_sparse_mla_decode_context_parallel(cfg) -> None:
             "pallas_tpu_mla_sparse needs --kv-cache-dtype fp8_e4m3 with "
             f"--decode-context-parallel-size > 1, got {cfg.kv_cache_dtype!r}."
         )
-    _validate_dcp_sharded_index(cfg)
-
-
-def _validate_dcp_sharded_index(cfg) -> None:
-    """SGLANG_TPU_DCP_SHARDED_INDEX stripes the DSA index keys (plain or
-    pooled/kpool) over the DCP group (dsa_index_dcp)."""
-    from sglang_tpu.envs import envs as tpu_envs
-
-    if not tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.get():
-        if tpu_envs.SGLANG_TPU_DCP_TOPK_THRESHOLD_MERGE.get():
-            raise ValueError(
-                "SGLANG_TPU_DCP_TOPK_THRESHOLD_MERGE merges the sharded DSA "
-                "index's top-k and needs SGLANG_TPU_DCP_SHARDED_INDEX=1."
-            )
-        return
 
 
 def _experimental_spec_enabled() -> bool:

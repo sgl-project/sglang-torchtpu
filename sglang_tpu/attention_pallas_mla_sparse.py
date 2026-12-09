@@ -40,6 +40,7 @@ from sglang_tpu.attention_pallas_mla_sparse_dcp import (
 )
 from sglang_tpu.attention_pallas_rpa_dcp import (
     _all_reduce_gather,
+    _use_native_all_gather,
     cp_lse_ag_out_rs,
     gather_heads,
 )
@@ -368,6 +369,21 @@ def _assemble_split_rows(
     return (buf - 1).reshape(world * local_rows.shape[0], local_rows.shape[1])
 
 
+def _dcp_all_gather(
+    x: torch.Tensor,
+    group,
+    world_size: int,
+    dcp_rank: torch.Tensor,
+    dim: int = 0,
+) -> torch.Tensor:
+    """Gather ``x`` along ``dim`` across the DCP group in rank order."""
+    if world_size == 1:
+        return x
+    if _use_native_all_gather():
+        return group.all_gather(x.contiguous(), dim=dim).contiguous()
+    return _all_reduce_gather(x, group, world_size, dcp_rank, dim=dim)
+
+
 def _topk_rows_leave_layer(forward_batch: ForwardBatch) -> bool:
     """Whether this forward's top-k rows are read outside the layer: MTP top-k
     sharing (IndexTopKShareState publishes them) or the indexer top-k
@@ -476,11 +492,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
                 self._dcp, interleave
             )
         self._topk_merge_dcp_op = build_dsa_topk_merge_dcp_op()
-        self._topk_threshold_merge_dcp_op = (
-            build_dsa_topk_threshold_merge_dcp_op()
-            if tpu_envs.SGLANG_TPU_DCP_TOPK_THRESHOLD_MERGE.get()
-            else None
-        )
+        self._topk_threshold_merge_dcp_op = build_dsa_topk_threshold_merge_dcp_op()
 
     def _init_dcp_kpool_row_split(self) -> bool:
         """Whether pooled-indexer prefill exchanges row slices via one-shot
@@ -983,14 +995,13 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         scores = torch.where(indices >= 0, scores, _BITS_NEG_INF)
         if self._dcp_threshold_merge(forward_batch, query.shape[0]):
             # Only the scores cross the group; each rank keeps its own winners.
-            all_scores = _all_reduce_gather(
+            all_scores = _dcp_all_gather(
                 scores.unsqueeze(0), self._dcp_group, self._dcp, cp_rank, dim=0
             )  # i32[dcp, num_tokens, topk]
             return self._topk_threshold_merge_dcp_op(
                 all_scores, indices, scores, cp_rank, self._topk
             )
-        # One gather for both: int32 sums of zero-padded blocks are exact.
-        candidates = _all_reduce_gather(
+        candidates = _dcp_all_gather(
             torch.stack([indices, scores]).unsqueeze(0),
             self._dcp_group,
             self._dcp,
@@ -1298,14 +1309,14 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
                 split_rows=split_rows,
             )
         if self._dcp_threshold_merge(forward_batch, query.shape[0]):
-            all_scores = _all_reduce_gather(
+            all_scores = _dcp_all_gather(
                 scores.unsqueeze(0), self._dcp_group, self._dcp, cp_rank, dim=0
             )
             picked = self._topk_threshold_merge_dcp_op(
                 all_scores, pool_indices, scores, cp_rank, n_pick
             )
         else:
-            candidates = _all_reduce_gather(
+            candidates = _dcp_all_gather(
                 torch.stack([pool_indices, scores]).unsqueeze(0),
                 self._dcp_group,
                 self._dcp,

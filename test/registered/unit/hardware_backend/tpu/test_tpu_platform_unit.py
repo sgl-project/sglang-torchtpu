@@ -1220,21 +1220,16 @@ class TestTpuPlatformDecodeContextParallel(CustomTestCase):
 
     def test_sharded_dsa_index_validation(self):
         """SGLANG_TPU_DCP_SHARDED_INDEX admits both plain and pooled (kpool)
-        indexers including SGLANG_TPU_DSA_KPOOL_RAW_RING, while threshold merge
-        requires the sharded index."""
+        indexers including SGLANG_TPU_DSA_KPOOL_RAW_RING."""
         sparse = dict(
             attention_backend="pallas_tpu_mla_sparse", kv_cache_dtype="fp8_e4m3"
         )
         on = {"SGLANG_TPU_DCP_SHARDED_INDEX": "1"}
-        merge = {"SGLANG_TPU_DCP_TOPK_THRESHOLD_MERGE": "1"}
         self._validate(self._args(**sparse), env=on)
-        self._validate(self._args(**sparse), env={**on, **merge})
         self._validate(
             self._args(**sparse, chunked_prefill_size=4096),
             env={**on, "SGLANG_TPU_DSA_KPOOL_RAW_RING": "1"},
         )
-        with self.assertRaisesRegex(ValueError, "SGLANG_TPU_DCP_SHARDED_INDEX"):
-            self._validate(self._args(**sparse), env=merge)
 
     def test_refuses_a_tp_size_the_dcp_group_does_not_divide(self):
         self._assert_refused(
