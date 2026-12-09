@@ -58,7 +58,7 @@ H3_MEGAKERNEL_HOOKS = [
 ]
 
 _WAN_DIT = "sglang.multimodal_gen.runtime.models.dits.wanvideo.WanTransformer3DModel"
-# (target, function of wan_megakernel/hook.py, hook type): the Wan2.2 DiT
+# (target, function of wan/megakernel/hook.py, hook type): the Wan2.2 DiT
 # megakernel, with SGLANG_TPU_ENABLE_WAN_MEGAKERNEL.
 WAN_MEGAKERNEL_HOOKS = [
     (f"{_WAN_DIT}.post_load_weights", "pack_after_load", HookType.AFTER),
@@ -97,16 +97,16 @@ def _h3_megakernel(name: str):
 
 
 def _wan_megakernel(name: str):
-    """``wan_megakernel.hook.<name>``, imported at its first call: only a worker
+    """``wan.megakernel.hook.<name>``, imported at its first call: only a worker
     that runs the hooks loads the megakernel package."""
 
     def call(*args, **kwargs):
-        from sglang_tpu.multimodal_gen.wan_megakernel import hook
+        from sglang_tpu.multimodal_gen.wan.megakernel import hook
 
         return getattr(hook, name)(*args, **kwargs)
 
     # Tracebacks and HookRegistry's logs name the hook, not "call".
-    call.__name__ = call.__qualname__ = f"wan_megakernel.hook.{name}"
+    call.__name__ = call.__qualname__ = f"wan.megakernel.hook.{name}"
     return call
 
 

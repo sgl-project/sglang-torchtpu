@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Wan2.2-T2V-A14B / I2V-A14B with the 40 DiT blocks of a forward run as one Pallas megakernel
-# call (sglang_tpu/multimodal_gen/wan_megakernel) on tpu7x: CFG 2 x Ulysses (cores / 2), both
+# call (sglang_tpu/multimodal_gen/wan/megakernel) on tpu7x: CFG 2 x Ulysses (cores / 2), both
 # experts resident, and the 832x480, 81-frame, 40-step request warmed up at startup.
 #   ./wan22_a14b_megakernel.sh                                          # 8 cores, CFG 2 x Ulysses 4
 #   NUM_GPUS=4 ./wan22_a14b_megakernel.sh                               # CFG 2 x Ulysses 2 (2: CFG 2)

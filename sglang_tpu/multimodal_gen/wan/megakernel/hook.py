@@ -43,7 +43,7 @@ import logging
 import torch
 
 from sglang_tpu.envs import envs
-from sglang_tpu.multimodal_gen.wan_megakernel import pack
+from sglang_tpu.multimodal_gen.wan.megakernel import pack
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +61,7 @@ def _op_for(config, cfg_ranks: int, sp: int, tiling):
     trace = envs.SGLANG_TPU_MK_TRACE_REGIONS.get()
     key = (config, cfg_ranks, sp, tiling, trace)
     if key not in _OPS:
-        from sglang_tpu.multimodal_gen.wan_megakernel import op as stack_op
+        from sglang_tpu.multimodal_gen.wan.megakernel import op as stack_op
 
         _OPS[key] = stack_op.build_stack_op(config, cfg_ranks, sp, tiling, trace)
     return _OPS[key]
@@ -112,7 +112,7 @@ def _try(what, step, *args, **kwargs):
 
 def _tiling():
     """The kernel's tiling, with the layout options set in the environment."""
-    from sglang_tpu.multimodal_gen.wan_megakernel.tiling import Tiling
+    from sglang_tpu.multimodal_gen.wan.megakernel.tiling import Tiling
 
     return Tiling(
         pipelined_epilogues=envs.SGLANG_TPU_OPT_WAN_MEGAKERNEL_PIPELINED_EPILOGUES.get(),
@@ -229,7 +229,7 @@ def _check_op_machinery(cfg_ranks: int, sp: int) -> None:
     shape's op is built at its first forward (and compiles at its first call)."""
     from torch_tpu._internal.pallas import get_pallas_mesh
 
-    from sglang_tpu.multimodal_gen.wan_megakernel import op as stack_op
+    from sglang_tpu.multimodal_gen.wan.megakernel import op as stack_op
 
     get_pallas_mesh(stack_op.AXES, (cfg_ranks, sp))
 
@@ -336,7 +336,7 @@ def _step_constants(state, tokens: int, sp: int, device):
     hit = state.step_constants.get(key)
     if hit is None:
         from sglang_tpu.host_upload import upload
-        from sglang_tpu.multimodal_gen.wan_megakernel.tiling import for_tokens
+        from sglang_tpu.multimodal_gen.wan.megakernel.tiling import for_tokens
 
         tiling, rows = for_tokens(tokens, sp, state.tiling)
         valid = upload(torch.tensor([tokens], dtype=torch.int32), device)

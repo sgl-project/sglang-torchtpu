@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU tests for the Wan2.2 megakernel hook (sglang_tpu.multimodal_gen.wan_megakernel.hook).
+"""CPU tests for the Wan2.2 megakernel hook (sglang_tpu.multimodal_gen.wan.megakernel.hook).
 
 Against sglang's own Wan model (a tiny one on CPU with the TPU platform's ops,
 from test_diffusion_tpu_wan_megakernel): the RoPE rows, the head and the whole
@@ -63,9 +63,9 @@ if _HAS_JAX:  # the megakernel package and the kernel tests' helpers must import
     from sglang.multimodal_gen.runtime.platforms.plugins import HookRegistry
     from sglang_tpu.envs import envs
     from sglang_tpu.multimodal_gen import hooks
-    from sglang_tpu.multimodal_gen.wan_megakernel import hook, pack
-    from sglang_tpu.multimodal_gen.wan_megakernel import reference as ref
-    from sglang_tpu.multimodal_gen.wan_megakernel.tiling import Tiling, for_tokens
+    from sglang_tpu.multimodal_gen.wan.megakernel import hook, pack
+    from sglang_tpu.multimodal_gen.wan.megakernel import reference as ref
+    from sglang_tpu.multimodal_gen.wan.megakernel.tiling import Tiling, for_tokens
 
 _SKIP = "Requires JAX"
 patch = unittest.mock.patch
@@ -121,7 +121,7 @@ def _tpu(kind="TPU7x", tpu=True):
 def _interpret_op(config, tiling):
     """``op.build_stack_op``'s op on one device: ``op.local_stack`` (its argument
     order and weight binding) with the kernel in interpret mode."""
-    from sglang_tpu.multimodal_gen.wan_megakernel import op as stack_op
+    from sglang_tpu.multimodal_gen.wan.megakernel import op as stack_op
 
     interpreted = functools.partial(
         kt.mk.stack, interpret=pltpu.InterpretParams(detect_races=True)
@@ -507,7 +507,7 @@ class TestHooks(CustomTestCase):
         ):
             hooks.register()
             self.assertEqual(dict(HookRegistry._hooks), {})
-        megakernel = ("sglang_tpu.multimodal_gen.wan_megakernel", hook.__name__)
+        megakernel = ("sglang_tpu.multimodal_gen.wan.megakernel", hook.__name__)
         with patch.dict(sys.modules, dict.fromkeys(megakernel)), _hooked():
             self.assertEqual(
                 sorted(HookRegistry._patched),
@@ -818,7 +818,7 @@ class _ForwardFixture(CustomTestCase):
             return self.op
 
         import sglang.multimodal_gen.runtime.distributed as sgl_dist
-        from sglang_tpu.multimodal_gen.wan_megakernel import op as stack_op
+        from sglang_tpu.multimodal_gen.wan.megakernel import op as stack_op
 
         for p in (
             patch.object(pack, "cross_kv", lambda model, ctx: (k2, k2 + 1)),

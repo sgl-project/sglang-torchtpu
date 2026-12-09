@@ -215,9 +215,9 @@ class TpuEnvs:
     # change rounding; a tiling over VMEM fails at compile. Unset: none.
     SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING = EnvStr(None)
     # Wan2.2-A14B: every transformer block of a DiT forward in one Pallas kernel
-    # (multimodal_gen/wan_megakernel); False keeps sglang's blocks.
+    # (multimodal_gen/wan/megakernel); False keeps sglang's blocks.
     SGLANG_TPU_ENABLE_WAN_MEGAKERNEL = EnvBool(False)
-    # Wan megakernel code layout, each the same bits (wan_megakernel/tiling.py):
+    # Wan megakernel code layout, each the same bits (wan/megakernel/tiling.py):
     # PIPELINED_EPILOGUES runs each phase C projection tile's and MLP up tile's
     # epilogue in the next tile's step; SKIP_BOUNDS_CHECKS and
     # SKIP_SEMAPHORE_CHECKS compile without Mosaic's DMA bounds and semaphore
