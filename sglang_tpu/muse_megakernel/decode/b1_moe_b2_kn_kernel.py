@@ -2432,7 +2432,28 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         )
         kn_kw = {}
         if hasattr(base_cfg, "nc1024_small_m"):
-            kn_kw["nc1024_small_m"] = True
+            # Wave-106: B=128 BF16 uses nc1024_small_m=False on TP=8 (all ctx: -343.2 us 1K,
+            # -123.9 us 8K, -17.6 us & -200.5 KB 256K -> <4096 KB) and TP=16 1K (pps<=5, with
+            # u4g2 + SWA b4s3: -196.1 us -568.5 KB -> 4067 KB); TP=16 >=8K keeps nc1024_small_m=True
+            # (+u4g2: -261.6 us 8K, -167.4 us 256K). Guard off on W4A8 (lhs_fp8) & other batches.
+            pps_chk_nc = max(
+                int(page_indices_swa.shape[0]), int(page_indices_full.shape[0])
+            ) // max(1, int(kv_lens.shape[0]))
+            b128_nc_off = (
+                rows == 128
+                and scale_block_kn >= 256
+                and (not bool(getattr(base_cfg, "lhs_fp8", False)))
+                and (world_size == 8 or (world_size == 16 and pps_chk_nc <= 5))
+            )
+            kn_kw["nc1024_small_m"] = not b128_nc_off
+        if (
+            rows == 128
+            and world_size == 16
+            and scale_block_kn >= 256
+            and (not bool(getattr(base_cfg, "lhs_fp8", False)))
+            and hasattr(base_cfg, "unroll_m16_gmm2")
+        ):
+            kn_kw["unroll_m16_gmm2"] = True
         if hasattr(base_cfg, "unroll_strips"):
             kn_kw["unroll_strips"] = False
         if hasattr(base_cfg, "strip_unroll_2x"):
@@ -2506,6 +2527,9 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
     sh_grp_swa = get_shared_group_size(rpa_mode_str_swa) if has_sh_swa else 0
     sh_grp_ful = get_shared_group_size(rpa_mode_str_ful) if has_sh_ful else 0
     # K>2 TP=16 BD4 B=256 SWA: g=8,s=4 (slot_pg=40 <= 64) unlocks outer_b2_nobar and saves IMEM vs K=2 g=16.
+    swa_raw_toks = set(
+        (rpa_mode_str_swa or "").strip().lower().replace(",", "_").replace("-", "_").split("_")
+    )
     swa_toks = {t.strip().lower() for t in rpa_mode_str_swa.split(",") if t.strip()}
     eff_mode_swa = (
         (f"{rpa_mode_str_swa},nobatch16" if rpa_mode_str_swa else "nobatch16")
@@ -2518,7 +2542,20 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and eff_sw_swa is not None
             and not (swa_toks & {"batch16", "b16", "nobatch16"})
         )
-        else rpa_mode_str_swa
+        else (
+            (f"{rpa_mode_str_swa},nobatch8,s3" if rpa_mode_str_swa else "nobatch8,s3")
+            if (
+                k_layers > 2
+                and kv_pack_bd4
+                and world_size == 16
+                and rows == 128
+                and eff_sw_swa is not None
+                and pps_swa <= 5
+                and (not bool(getattr(st["config"], "lhs_fp8", False)))
+                and not (swa_raw_toks & {"batch8", "b8", "nobatch8", "s4", "s2"})
+            )
+            else rpa_mode_str_swa
+        )
     )
 
     _plan_sig = inspect.signature(_build_rpad_scope_plan).parameters
@@ -2801,7 +2838,16 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and (rows <= 256)
             and (not split_b2_rpad_swa)
             and (not split_b2_rpad_ful)
-            and (st["config"].tile_m < 128)
+            and (
+                (st["config"].tile_m < 128)
+                or (
+                    world_size == 8
+                    and rows == 256
+                    and max(pps_swa, pps_ful) <= 5
+                    and sh_grp_swa == 0
+                    and sh_grp_ful == 0
+                )
+            )
             and (w_pre_stack.dtype == w_qkv_stack.dtype == w_gate_stack.dtype)
         )
         promote_tp8_b3_scoped = (
@@ -2979,7 +3025,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 and rows > 256
                 and max(plan_swa["cfg"].num_slots, plan_ful["cfg"].num_slots) <= 3
             )
-            else (20 if (world_size == 8 and rows > 256) else 64)
+            else (20 if (world_size == 8 and rows > 256) else 128)
         )
         outer_b2_nobar = (
             (world_size in (8, 16))
