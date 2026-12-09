@@ -2,10 +2,13 @@
 """CPU tests for the wave-1 platform seams: PlatformCapabilities, OotReplaceable,
 HelperCompilePolicy / maybe_compile. Runs without TPU hardware."""
 
+import ast
 import copy
 import os
 import pickle
+import re
 import sys
+import textwrap
 import types
 import unittest
 from unittest.mock import patch
@@ -97,6 +100,155 @@ def _subclasses_bypassing_replacements(package):
 
 def _fp8_block_config():
     return Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
+
+
+_CORE_SRT_DIR = os.path.dirname(
+    os.path.dirname(os.path.abspath(platforms_module.__file__))
+)
+_CLASS_DEF_RE = re.compile(r"^[ \t]*class[ \t]+(\w+)[ \t]*\(([^)]*)\)[ \t]*:", re.M)
+# Prefilter only; the AST pass decides. Parsing all of core takes tens of seconds.
+_EXACT_TYPE_NEAR_COMPARE_RE = re.compile(
+    r"(?:type\([^()\n]*\)|__class__)(?:\.__(?:qual)?name__)?\s*"
+    r"(?:\bis\b|==|!=|\bin\b)"
+    r"|(?:\bis\b|==|!=|\bin\b)\s*type\("
+    r"|=\s*(?:type\([^()\n]*\)|[\w.]+\.__class__)(?:\.__(?:qual)?name__)?\s*$",
+    re.M,
+)
+_EQUALITY_OPS = (ast.Is, ast.IsNot, ast.Eq, ast.NotEq, ast.In, ast.NotIn)
+
+# Exact checks core makes on purpose, keyed by path under sglang/srt: the
+# replaceable classes each file may compare by exact type or name.
+_EXACT_CLASS_CHECK_ALLOWLIST = {
+    # GPU-only kernel paths; a platform substitute must not take them.
+    "layers/quantization/fp8_activation.py": {"Fp8LinearMethod"},
+    "layers/moe/flashinfer_megamoe.py": {"ModelOptNvFp4FusedMoEMethod"},
+    "layers/moe/paged_experts/formats.py": {
+        "CompressedTensorsW4A16Nvfp4MoE",
+        "CompressedTensorsW8A8Fp8MoE",
+        "CompressedTensorsWNA16MoE",
+        "ModelOptNvFp4FusedMoEMethod",
+    },
+    # Classes no platform substitutes.
+    "layers/logits_processor.py": {
+        "ModelOptFp4LinearMethod",
+        "ModelOptFp8LinearMethod",
+        "ModelOptNvFp4A16LinearMethod",
+        "UnquantizedEmbeddingMethod",
+        "UnquantizedLinearMethod",
+    },
+    "models/inkling_common/attn.py": {"UnquantizedLinearMethod"},
+    "models/qwen3_5.py": {"QuarkW8A8Fp8"},
+    # KTEPWrapperMethod is never substituted; the WNA16 name lists include TPU's
+    # in-tree class until the plugin substitutes it.
+    "layers/moe/fused_moe_triton/layer.py": {
+        "CompressedTensorsWNA16MoE",
+        "CompressedTensorsWNA16TritonMoE",
+        "KTEPWrapperMethod",
+        "TpuCompressedTensorsWNA16MoE",
+    },
+}
+
+
+def _replaceable_class_names(sources):
+    """Core classes deriving from OotReplaceable, matched by base-class name."""
+    bases = {}
+    for source in sources:
+        for match in _CLASS_DEF_RE.finditer(source):
+            names = {
+                b.split("[")[0].split(".")[-1].strip() for b in match[2].split(",")
+            }
+            bases.setdefault(match[1], set()).update(
+                n for n in names if n and "=" not in n
+            )
+    found = {"OotReplaceable"}
+    while grown := {c for c, b in bases.items() if c not in found and b & found}:
+        found |= grown
+    return found - {"OotReplaceable"}
+
+
+def _is_exact_type_expr(node, type_vars):
+    """``type(x)``, ``x.__class__``, either one's ``__name__``, or a name bound to one."""
+    if isinstance(node, ast.Attribute) and node.attr in ("__name__", "__qualname__"):
+        node = node.value
+    if isinstance(node, ast.Call):
+        return isinstance(node.func, ast.Name) and node.func.id == "type"
+    if isinstance(node, ast.Attribute):
+        return node.attr == "__class__"
+    return isinstance(node, ast.Name) and node.id in type_vars
+
+
+def _named_classes(node, *, replaceable, name_sets):
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return set().union(
+            *(
+                _named_classes(e, replaceable=replaceable, name_sets=name_sets)
+                for e in node.elts
+            )
+        )
+    if isinstance(node, ast.Constant):
+        return {node.value} & replaceable if isinstance(node.value, str) else set()
+    if isinstance(node, ast.Name) and node.id in name_sets:
+        return name_sets[node.id]
+    if isinstance(node, ast.Name):
+        return {node.id} & replaceable
+    if isinstance(node, ast.Attribute):
+        return {node.attr} & replaceable
+    return set()
+
+
+def _exact_class_checks(tree, replaceable):
+    """(line, names) for each exact type or name comparison against ``replaceable``."""
+    name_sets = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            strings = {
+                n.value
+                for n in ast.walk(node.value)
+                if isinstance(n, ast.Constant) and isinstance(n.value, str)
+            }
+            if isinstance(node.targets[0], ast.Name) and strings & replaceable:
+                name_sets[node.targets[0].id] = strings & replaceable
+    type_vars = {
+        n.targets[0].id
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Assign)
+        and len(n.targets) == 1
+        and isinstance(n.targets[0], ast.Name)
+        and _is_exact_type_expr(n.value, set())
+    }
+    found = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Compare):
+            continue
+        operands = [node.left, *node.comparators]
+        for left, op, right in zip(operands, node.ops, operands[1:]):
+            if not isinstance(op, _EQUALITY_OPS):
+                continue
+            for typ, other in ((left, right), (right, left)):
+                if _is_exact_type_expr(typ, type_vars):
+                    names = _named_classes(
+                        other, replaceable=replaceable, name_sets=name_sets
+                    )
+                    if names:
+                        found.add((node.lineno, frozenset(names)))
+    return found
+
+
+def _core_exact_class_checks():
+    sources = {}
+    for dirpath, _, filenames in os.walk(_CORE_SRT_DIR):
+        for filename in filenames:
+            if filename.endswith(".py"):
+                path = os.path.join(dirpath, filename)
+                with open(path, encoding="utf-8") as f:
+                    sources[os.path.relpath(path, _CORE_SRT_DIR)] = f.read()
+    replaceable = _replaceable_class_names(sources.values())
+    return sorted(
+        (path, line, names)
+        for path, source in sources.items()
+        if _EXACT_TYPE_NEAR_COMPARE_RE.search(source)
+        for line, names in _exact_class_checks(ast.parse(source), replaceable)
+    )
 
 
 class TestPlatformCapabilities(CustomTestCase):
@@ -304,6 +456,41 @@ class TestOotReplaceable(CustomTestCase):
             self.assertIs(type(clone), _Oot)
             self.assertEqual((clone.value, clone.tag), (5, "early"))
             self.assertFalse(hasattr(clone, "oot_init_ran"))
+
+
+class TestExactClassChecks(CustomTestCase):
+    def test_scanner_flags_exact_checks_and_spares_routed_ones(self):
+        tree = ast.parse(
+            textwrap.dedent(
+                """
+                _NAMES = {"Fp8LinearMethod"}
+                def f(m):
+                    a = type(m) is Fp8LinearMethod
+                    b = m.__class__.__name__ == "Fp8LinearMethod"
+                    name = type(m).__name__
+                    c = name in _NAMES
+                    d = type(m) in (UnquantizedLinearMethod, fp8.Fp8LinearMethod)
+                    e = oot_base_class(type(m)) is Fp8LinearMethod
+                    g = isinstance(m, Fp8LinearMethod)
+                    h = type(m) is OtherMethod
+                """
+            )
+        )
+        found = _exact_class_checks(tree, {"Fp8LinearMethod"})
+        self.assertEqual(sorted(line for line, _ in found), [4, 5, 7, 8])
+
+    def test_core_compares_replaceable_classes_through_oot_base_class(self):
+        """A substitute is a subclass, so an exact class or name check misses it.
+
+        Compare oot_base_class(type(x)) or use isinstance. A deliberate exact
+        check goes in _EXACT_CLASS_CHECK_ALLOWLIST with the classes it names.
+        """
+        unexpected = [
+            f"{path}:{line} {sorted(names)}"
+            for path, line, names in _core_exact_class_checks()
+            if not names <= _EXACT_CLASS_CHECK_ALLOWLIST.get(path, set())
+        ]
+        self.assertEqual(unexpected, [])
 
 
 class TestPluginSubclassesFollowReplacements(CustomTestCase):
