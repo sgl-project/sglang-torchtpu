@@ -55,7 +55,7 @@ def test_block_topk(rows, width, distribution, publish):
         pytest.skip("SparseCore top-k requires TPU")
     if publish and width // BLOCK < publish:
         pytest.skip("Publication needs more blocks than it publishes")
-    if not is_supported(rows, width, K, BLOCK):
+    if not is_supported(rows, width, K, BLOCK, top_blocks=publish):
         pytest.skip("Block maxima of this width do not fit SparseCore VMEM")
     rng = np.random.default_rng(23)
     scores = _scores(distribution, rows, width, rng)
@@ -93,6 +93,110 @@ def test_block_topk(rows, width, distribution, publish):
             order = np.lexsort((blocks, np.signbit(values), -values))[:publish]
             expected = np.full(publish, -1, np.int32)
             expected[: order.size] = np.sort(blocks[order])
+            np.testing.assert_array_equal(np.asarray(result[1])[row], expected)
+
+
+@pytest.mark.parametrize(
+    "rows,width,distribution",
+    [
+        (32, 49408, "random"),
+        (32, 49408, "relu"),
+        (32, 49408, "signed_zero"),
+        (32, 49408, "masked"),
+        (32, 49408, "unmasked_tail"),
+        (32, 524288, "random"),
+    ],
+)
+def test_block_topk_unpublished_matches_exact_top_k(rows, width, distribution):
+    if jax.default_backend() != "tpu":
+        pytest.skip("SparseCore top-k requires TPU")
+    if not is_supported(rows, width, K, BLOCK):
+        pytest.skip("Block maxima of this width do not fit SparseCore VMEM")
+    rng = np.random.default_rng(37)
+    base_dist = "random" if distribution == "unmasked_tail" else distribution
+    scores = _scores(base_dist, rows, width, rng)
+    lengths = (
+        np.resize(LENGTHS, rows)
+        if width == LENGTHS[-1]
+        else rng.integers(0, width + 1, rows)
+    ).astype(np.int32)
+    tail_fill = np.float32(1e6) if distribution == "unmasked_tail" else -np.inf
+    scores[np.arange(width)[None, :] >= lengths[:, None]] = tail_fill
+    selected = np.asarray(
+        block_topk(
+            jnp.asarray(scores),
+            jnp.asarray(lengths),
+            k=K,
+            block_size=BLOCK,
+            top_blocks=0,
+            force_last_block=False,
+        )
+    )
+    for row, length in enumerate(lengths):
+        positions = np.flatnonzero(scores[row, :length] > -np.inf)
+        values = scores[row, positions]
+        order = np.lexsort((positions, np.signbit(values), -values))[:K]
+        expected = np.full(K, -1, np.int32)
+        expected[: order.size] = np.sort(positions[order])
+        np.testing.assert_array_equal(selected[row], expected)
+
+
+@pytest.mark.parametrize("publish", [0, PUBLISH])
+@pytest.mark.parametrize(
+    "rows,width,block_size,maxima_block",
+    [(32, 524288, 8, 8), (32, 524288, 16, 8), (24, 1048576, 16, 8)],
+)
+def test_block_topk_given_maxima(rows, width, block_size, maxima_block, publish):
+    if jax.default_backend() != "tpu":
+        pytest.skip("SparseCore top-k requires TPU")
+    publish_maxima = bool(publish) and block_size != maxima_block
+    if not is_supported(
+        rows,
+        width,
+        K,
+        block_size,
+        given_maxima=True,
+        maxima_block=maxima_block,
+        publish_maxima=publish if publish_maxima else 0,
+        top_blocks=publish,
+    ):
+        pytest.skip("Given block maxima do not fit SparseCore VMEM")
+    rng = np.random.default_rng(53)
+    scores = _scores("random", rows, width, rng)
+    lengths = np.resize([0, 1, K - 1, K, K + 1, 8193, width // 2, width], rows).astype(
+        np.int32
+    )
+    scores[np.arange(width)[None, :] >= lengths[:, None]] = -np.inf
+    maxima = scores.reshape(rows, width // maxima_block, maxima_block).max(-1)
+    result = block_topk(
+        jnp.asarray(scores),
+        jnp.asarray(lengths),
+        k=K,
+        block_size=block_size,
+        top_blocks=publish,
+        force_last_block=bool(publish),
+        maxima=jnp.asarray(maxima),
+        maxima_block=maxima_block,
+        publish_maxima=publish_maxima,
+    )
+    selected = np.asarray(result[0] if publish else result)
+    pub_block = maxima_block if (publish and publish_maxima) else block_size
+    for row, length in enumerate(lengths):
+        ids, visible = selected[row][selected[row] >= 0], scores[row, :length]
+        rest = visible > -np.inf
+        assert np.unique(ids).size == ids.size == min(K, rest.sum())
+        rest[ids] = False
+        if ids.size and rest.any():
+            assert visible[ids].min() >= visible[rest].max()
+        if publish:
+            blocks = scores[row].reshape(-1, pub_block)
+            bmax = blocks.max(-1)
+            bmax[(length - 1) // pub_block] = np.inf
+            live = np.flatnonzero(bmax[: -(-length // pub_block)] > -np.inf)
+            values = bmax[live]
+            order = np.lexsort((live, np.signbit(values), -values))[:publish]
+            expected = np.full(publish, -1, np.int32)
+            expected[: order.size] = np.sort(live[order])
             np.testing.assert_array_equal(np.asarray(result[1])[row], expected)
 
 

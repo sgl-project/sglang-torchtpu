@@ -95,11 +95,33 @@ def weighted_selector(selector, weights, rows, *, sublanes):
     return (selector.astype(jnp.float32) * expanded).astype(jnp.bfloat16)
 
 
+def paired_operands(x, plan, heads, *, features=False):
+    width = x.shape[-1] if features else 0
+    low = jnp.pad(x, ((0, 0), (0, width)))
+    high = jnp.pad(x, ((0, 0), (width, 0)))
+
+    def ordered(left, right):
+        start, end = right.start * heads, right.stop * heads
+        rows = jnp.concatenate((low[: left * heads], high[start:end]))
+        order = rows.reshape(-1, 2, heads // 2, rows.shape[-1]).transpose(2, 1, 0, 3)
+        return order.reshape(rows.shape).astype(x.dtype if features else jnp.bfloat16)
+
+    return tuple(ordered(left, right) for _, left, right in plan)
+
+
+def paired_scores(products, weights, heads, sublanes):
+    """Reduce two sublane vectors at a time, then fold each query's partial sums."""
+    p = products.reshape(-1, 2 * sublanes, products.shape[-1])
+    w = jnp.broadcast_to(weights.reshape(*p.shape[:2], 1), p.shape)
+    total = reduce(jnp.add, p.astype(jnp.float32) * w.astype(jnp.float32))
+    rows = products.shape[0] // heads
+    return reduce(jnp.add, jnp.split(total, total.shape[0] // rows))
+
+
 def reduce_on_mxu(fragment, stage, count, *, every, drain=0):
     """Every `every`-th fragment, and the first `drain` drain stages, use the MXU."""
-    if stage < count:
-        return fragment % every == every - 1
-    return stage - count < drain
+    periodic = (stage < count) & (fragment % every == every - 1)
+    return periodic | ((stage >= count) & (stage - count < drain))
 
 
 def reduce_heads(products, weights, selector, *, sublanes, use_mxu):
@@ -131,13 +153,14 @@ def reduce_heads(products, weights, selector, *, sublanes, use_mxu):
     return cast(jax.Array, values)[:queries]
 
 
-def dma_rows(src, dst, sem, count, wait=False, src_start=0, dst_start=0):
+def dma_rows(src, dst, sem, count, wait=False, src_start=0, dst_start=0, size=None):
+    cols = slice(None) if size is None else pl.ds(0, size)
     for local in range(min(src.shape[0], dst.shape[0])):
 
         @pl.when(local < count)
         def copy(local=local):
-            source = src.at[pl.ds(src_start + local, 1)]
-            target = dst.at[pl.ds(dst_start + local, 1)]
+            source = src.at[pl.ds(src_start + local, 1), cols]
+            target = dst.at[pl.ds(dst_start + local, 1), cols]
             completion = sem.at[local] if sem.shape else sem
             dma = pltpu.make_async_copy(source, target, completion)
             (dma.wait if wait else dma.start)()
