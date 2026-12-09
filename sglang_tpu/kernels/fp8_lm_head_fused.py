@@ -748,7 +748,9 @@ def _fp8_lm_head_zsp_kernel(
         (o_ref,) = rest
     m, _ = x_ref.shape
     tn = w_ref.shape[1]
-    if m <= 256 and m % 256 == 0:
+    if m == 384:
+        bm = 384
+    elif m % 256 == 0:
         bm = 256
     elif m <= 128:
         bm = m
@@ -1189,7 +1191,7 @@ def fp8_lm_head_argmax_jax(
         raise ValueError(f"Unsupported world_size={world_size}")
 
     b_pad = _pad_batch_pow2(tokens)
-    bm_mxu = b_pad if b_pad in (256, 384) else min(b_pad, 128)
+    bm_mxu = 256 if b_pad == 512 else (b_pad if b_pad in (256, 384) else min(b_pad, 128))
     eff_tn = _choose_eff_tn_with_tail512(
         vp, tn, allow_tail512=True, allow_any_tail512_mult=(tn >= 2048)
     )
@@ -2609,7 +2611,11 @@ def _fp8_lm_head_gumbel_max_kernel(
     tail_cols = vp % tn
     has_tail_512 = tail_cols == 512
     n_m = b_pad // bm_mxu
-    bm_v = min(bm_mxu, 64)
+    bm_v = (
+        192
+        if bm_mxu == 384
+        else (256 if b_pad == 256 else (128 if bm_mxu == 256 else min(bm_mxu, 64)))
+    )
     pack_bm_v = min(bm_mxu, 32)
     n_v = bm_mxu // bm_v
     added_width = local_width - org_vocab_padded_count
@@ -2652,6 +2658,7 @@ def _fp8_lm_head_gumbel_max_kernel(
         )
         return -jnp.log(-jnp.log(u))
 
+    g_vreg_bv_bi = None
     if use_vreg_carry and bm_mxu <= 64 and n_m == 1:
         x_tile = x_ref[...]
         inv_t = inv_temp_ref[:, pl.ds(0, 128)][:, 0:1]
@@ -2711,7 +2718,7 @@ def _fp8_lm_head_gumbel_max_kernel(
             _prefetch_next(tile_idx, slot, has_next_prefetch)
             return next_state
 
-        best_val_buf[...], best_idx_buf[...] = _run_fp8_tile_schedule(
+        g_vreg_bv_bi = _run_fp8_tile_schedule(
             n_full_tiles=n_full_tiles,
             has_tail_512=has_tail_512,
             tn=tn,
@@ -2739,7 +2746,11 @@ def _fp8_lm_head_gumbel_max_kernel(
         def _process_tile(tile_idx, slot: int, has_next_prefetch: bool, cols_w: int = tn, state=None):
             _wait_w(slot, cols_w)
             c_tile = pl.multiple_of(tile_idx * tn, tn)
-            cur_sn = 1024 if (cols_w % 1024 == 0) else 512
+            cur_sn = (
+                2048
+                if (tn >= 2048 and bm_mxu == 128 and b_pad == 128 and cols_w % 2048 == 0)
+                else (1024 if (cols_w % 1024 == 0) else 512)
+            )
             cur_subs = cols_w // cur_sn
 
             def _run_sub(c_sub, do_mask: bool):
@@ -2844,6 +2855,7 @@ def _fp8_lm_head_gumbel_max_kernel(
         global_vocab_size=global_vocab_size,
         org_vocab_padded_count=org_vocab_padded_count,
         added_width=added_width,
+        vreg_bv_bi=g_vreg_bv_bi,
     )
 
 
@@ -2878,7 +2890,7 @@ def fp8_lm_head_gumbel_max_jax(
         raise ValueError(f"Unsupported world_size={world_size}")
 
     b_pad = _pad_batch_pow2(tokens)
-    bm_mxu = 256 if b_pad == 256 else min(b_pad, 128)
+    bm_mxu = 256 if b_pad == 512 else (b_pad if b_pad in (256, 384) else min(b_pad, 128))
     raw_tn = (
         2048
         if (local_width >= 20480 and 32 < tokens <= 128 and vp >= 2048)
@@ -2938,8 +2950,8 @@ def fp8_lm_head_gumbel_max_jax(
         scratch_shapes=[
             vmem((2, h, eff_tn), w8k.dtype),
             vmem((8, 128), jnp.float32),
-            vmem((b_pad, 128), jnp.float32),
-            vmem((b_pad, 128), jnp.int32),
+            vmem((8, 128) if use_vreg_carry else (b_pad, 128), jnp.float32),
+            vmem((8, 128) if use_vreg_carry else (b_pad, 128), jnp.int32),
             vmem((128, 8), jnp.float32),
             vmem((128, 8), jnp.int32),
             vmem((pack_rows, 128), jnp.float32),
