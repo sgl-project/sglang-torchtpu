@@ -255,19 +255,18 @@ def enable(model) -> bool:
         logger.warning("Wan megakernel off (%s); blocks run in torch.", reason)
         model.__dict__[_STATE] = None
         return False
-    tables = pack.modulation_tables(model).to(model.blocks[0].to_q.weight.device)
-    weights, error = _try(
+    packed, error = _try(
         "packing",
-        pack.pack_blocks,
-        model,
-        config,
-        tiling.cols,
-        down_cols=tiling.down_cols,
+        lambda: (  # the tables first: a rank that fails them packs nothing
+            pack.modulation_tables(model).to(model.blocks[0].to_q.weight.device),
+            pack.pack_blocks(model, config, tiling.cols, down_cols=tiling.down_cols),
+        ),
     )
     failed = _ranks_agree(error)
     if failed is not None:
         # Ranks that packed have freed their blocks: no torch path to fall back to.
         raise RuntimeError(f"Wan megakernel: packing failed ({failed})")
+    tables, weights = packed
     model.__dict__[_STATE] = _Megakernel(config, tiling, weights, tables, cfg_ranks)
     logger.info(
         "Wan megakernel on: %d blocks, CFG %d x Ulysses %d, %.1f GiB packed weights "

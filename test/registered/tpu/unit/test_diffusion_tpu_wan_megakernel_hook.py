@@ -436,9 +436,10 @@ class TestEnable(CustomTestCase):
                 ("SGLANG_TPU_OPT_WAN_MEGAKERNEL_MASK_SCORES", True),
             ):
                 stack.enter_context(getattr(envs, field).override(value))
-            failing = patch.object(pack, "pack_blocks", side_effect=RuntimeError("no"))
-            with failing, self.assertRaisesRegex(RuntimeError, "packing failed"):
-                hook.enable(kt.tiny_wan(**_FOUR_HEADS))
+            for name in ("modulation_tables", "pack_blocks"):  # every rank told
+                failing = patch.object(pack, name, side_effect=RuntimeError("no"))
+                with failing, self.assertRaisesRegex(RuntimeError, "packing failed"):
+                    hook.enable(kt.tiny_wan(**_FOUR_HEADS))
             with self.assertLogs(hook.logger, "INFO") as logs:
                 self.assertTrue(hook.enable(self.model))
         self.assertIn("Wan megakernel on: 2 blocks, CFG 1 x Ulysses 1", logs.output[-1])
