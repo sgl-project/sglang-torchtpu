@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from copy import deepcopy
 from pathlib import Path
 
@@ -39,6 +40,9 @@ from benchmark.tpu.recipe.configs.muse_spark.server import CONFIG as SERVER_CONF
 # 7 proposals + the anchor; SIMULATED_ACC_LEN is InferenceX's reference for 8-token verify.
 DRAFT_TOKENS = 8
 SIMULATED_ACC_LEN = 4.05
+
+# AgentX golden acceptance length of the DFlash2 draft by verify width (anchor included).
+GOLDEN_AL = {8: str(SIMULATED_ACC_LEN), 4: "3.06"}
 
 # Local weights main() serves; MODEL_ROOT holds both checkpoints.
 MODEL_ROOT = Path("/models")
@@ -234,7 +238,86 @@ _ROLES: dict[str, dict[str, dict]] = {
 }
 
 
+# P/D with a megakernel engine on both hosts (MUSE_PD_PREFILL_TP8=1): a TP8 prefill engine
+# running the megakernel's prefill program feeds a TP8 megakernel decode over plain Raiden,
+# with no pipeline producer on either side. Switched by environment so the launcher command
+# stays `muse_spark_agentx_launcher.sh <prefill|decode> <concurrency>`:
+#   MUSE_PD_PROFILE="running:verify:interval"  both engines' profile (default 16:4:64)
+#   MUSE_PD_PREFILL=spep|sptp                  the prefill program (default spep)
+#   MUSE_PD_ARGS_JSON / MUSE_PD_ENV_JSON       JSON merged over the rendered config by
+#                                              main(); null drops a key
+_PD_MK_PREFILL_PROGRAMS = ("spep", "sptp")
+
+
+def _megakernel_pd_config(mode: str) -> dict:
+    running, verify, interval = (
+        int(x) for x in (os.environ.get("MUSE_PD_PROFILE") or "16:4:64").split(":")
+    )
+    if verify not in GOLDEN_AL:
+        raise ValueError(f"no golden acceptance length for {verify}-token verify")
+    program = os.environ.get("MUSE_PD_PREFILL") or "spep"
+    if program not in _PD_MK_PREFILL_PROGRAMS:
+        raise ValueError(f"MUSE_PD_PREFILL {program!r} is not one of {_PD_MK_PREFILL_PROGRAMS}")
+    # The c16 patch carries the fp8 SEQ_ALONG_LANE pool both megakernel programs need.
+    config = _apply(_PATCHES_BY_CONCURRENCY[16])
+    args, env = config["server_args"], config["runtime_env"]
+    rows = running * verify
+    args.update(
+        max_running_requests=running,
+        torch_compile_max_bs=running,
+        # Every count up to 12 and the cap: 13 to 15 requests pad to the cap's program.
+        tpu_compile_bs=sorted({*range(1, min(running, 12) + 1), running}),
+        prefill_decode_interval=interval,
+        speculative_num_draft_tokens=verify,
+    )
+    env.update(
+        {
+            "SGLANG_SIMULATE_ACC_LEN": GOLDEN_AL[verify],
+            "SGLANG_TPU_MUSE_MK_MAX_ROWS": str(max(32, -(-rows // 16) * 16)),
+            # The tuned decode plan (4-token verify: ops._q4_tuned) needs both.
+            "SGLANG_TPU_MUSE_MK_OPT": "1",
+            "SGLANG_TPU_MUSE_MK_QBLOCK": "256",
+            "SGLANG_TPU_MUSE_MK_EXPERT_GROUP": "15",
+            "SGLANG_TPU_MK_SAL_FP8_DOT": "2",
+        }
+    )
+    for section, overrides in _PD.items():
+        config[section].update(deepcopy(overrides))
+    if mode == "prefill":
+        args.update(
+            disaggregation_mode="prefill",
+            # 8,192-token chunks and their two graphs.
+            chunked_prefill_size=8192,
+            max_prefill_tokens=8192,
+            tpu_compile_tokens=[4096, 8192],
+        )
+        env.update(MK_PREFILL_ENV)
+        env["SGLANG_TPU_MUSE_MK_PREFILL_SP"] = "1"
+        if program == "spep":
+            # prefill/spep on the EP weight layout: whole experts per rank.
+            args["ep_size"] = 8
+            env.pop("SGLANG_TPU_MUSE_MK_PREFILL_FP8_GATHER", None)
+            env.update(
+                {
+                    "SGLANG_TPU_MUSE_MOE_MODE": "ep",
+                    "SGLANG_TPU_MUSE_MK_EXPERT_GROUP": "0",
+                    "SGLANG_TPU_MUSE_MK_SP_EP_LAYOUT": "1",
+                    "SGLANG_TPU_MUSE_MK_EP_ARM": "mixed",
+                }
+            )
+    else:
+        args.update(deepcopy(_ROLES["decode"]["server_args"]))
+        # HiCache needs the radix tree, which a decode only keeps when asked.
+        args["disaggregation_decode_enable_radix_cache"] = True
+    config["group"] = {"hosts": 1}
+    return config
+
+
 def get_config(concurrency: int, mode: str = "mixed", mk_prefill: bool = False) -> dict:
+    if mode != "mixed" and os.environ.get("MUSE_PD_PREFILL_TP8") == "1":
+        if mode not in MODES:
+            raise ValueError(f"mode {mode!r} is not one of {MODES}")
+        return _megakernel_pd_config(mode)
     if concurrency not in _PATCHES_BY_CONCURRENCY:
         raise ValueError(
             f"no patch for concurrency {concurrency}; defined: {sorted(_PATCHES_BY_CONCURRENCY)}"
@@ -300,6 +383,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.mode == "mixed":
         config["server_args"].update(host="0.0.0.0", port=PORT)
+    # Tuning hook: JSON objects merged over the rendered config; null drops a key.
+    for section, var in (
+        ("server_args", "MUSE_PD_ARGS_JSON"),
+        ("runtime_env", "MUSE_PD_ENV_JSON"),
+    ):
+        for key, value in json.loads(os.environ.get(var) or "{}").items():
+            if value is None:
+                config[section].pop(key, None)
+            else:
+                config[section][key] = value
     print(json.dumps(config, indent=1))
     if args.dry_run:
         return 0
