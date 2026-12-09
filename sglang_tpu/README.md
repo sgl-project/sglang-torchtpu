@@ -273,6 +273,18 @@ zero launches.
   the full batch. Mixed cohorts, retraction, invalid completion, or timeout fail
   the benchmark. `SGLANG_TPU_BENCHMARK_TIMEOUT_SEC` defaults to `600`.
 
+## MoE router fp32 accumulation
+
+- Enable with `SGLANG_TPU_ENABLE_MOE_ROUTER_FP32_ACCUM=1` (default: `0`, disabled).
+- `MoEGate` (DeepSeek-V2/V3/V4, Kimi-K2.5, Kimi-K3) with a `bfloat16` weight
+  then returns `float32` router logits from `F.linear(x.float(), w.float())`,
+  as the cuBLAS `bfloat16` x `bfloat16` -> `float32` GEMM does on CUDA, instead
+  of `bfloat16` logits. Every `bfloat16` product is exact in `float32`, so only
+  the accumulation changes (`hooks/moe_router_fp32_accum.py`).
+- It can change top-k expert picks, so it stays off until per-model evals
+  show it is safe. Gates with a `float32` weight (`router_fp32`) are already
+  `float32` and are unchanged.
+
 ## Diffusion (multimodal_gen)
 
 `multimodal_gen/` holds the diffusion TPU code. The `tpu_oot` entry point of
