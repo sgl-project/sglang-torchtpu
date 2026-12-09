@@ -658,22 +658,15 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
 
             @pl.when(step == 0)
             def _init_step0():
-                if d_fast_dma:
-                    for s in range(num_slabs):
-                        pltpu.make_async_copy(
-                            src_ref=wunpool_hbm_ref.at[:, pl.ds(s * slab_w, slab_w)],
-                            dst_ref=w_cache_ref.at[s],
-                            sem=w_sem_ref if loop_slabs else w_sem_ref.at[s],
-                        ).start()
-                    _start_step(0, 0)
-                else:
-                    _start_step(0, 0)
-                    for s in range(num_slabs):
-                        pltpu.make_async_copy(
-                            src_ref=wunpool_hbm_ref.at[:, pl.ds(s * slab_w, slab_w)],
-                            dst_ref=w_cache_ref.at[s],
-                            sem=w_sem_ref if loop_slabs else w_sem_ref.at[s],
-                        ).start()
+                # Start step-0 token gather before the 32 MiB wunpool slabs so Phase 1
+                # begins without waiting behind wunpool HBM->VMEM streaming (0-ULP).
+                _start_step(0, 0)
+                for s in range(num_slabs):
+                    pltpu.make_async_copy(
+                        src_ref=wunpool_hbm_ref.at[:, pl.ds(s * slab_w, slab_w)],
+                        dst_ref=w_cache_ref.at[s],
+                        sem=w_sem_ref if loop_slabs else w_sem_ref.at[s],
+                    ).start()
 
             if not eff_salu_ovlp_zs:
 
