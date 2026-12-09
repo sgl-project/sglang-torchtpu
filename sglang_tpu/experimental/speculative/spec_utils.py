@@ -3,15 +3,38 @@
 from __future__ import annotations
 
 import contextlib
+import functools
+import importlib.metadata
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
 
 import torch
+from packaging.version import InvalidVersion, Version
 
 from sglang.srt.utils.device import is_pin_memory_available
+from sglang_tpu.host_upload import upload
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
+
+
+def _is_tpu_device(device: str | torch.device) -> bool:
+    if isinstance(device, torch.device):
+        return device.type == "tpu"
+    return device == "tpu" or device.startswith("tpu:")
+
+
+@functools.lru_cache(maxsize=1)
+def _tpu_async_pageable_h2d_safe() -> bool:
+    # torch_tpu < 0.3 copies pageable host bytes during .to(non_blocking=True)
+    # (pinned by test_host_upload.py). PR #2438 saw corrupted TPU reads on
+    # torch_tpu 0.3.0 with pageable async copies, so >= 0.3 stays blocking
+    # unless host memory is pinned.
+    try:
+        version = importlib.metadata.version("torch_tpu")
+        return Version(version).release[:2] < (0, 3)
+    except (importlib.metadata.PackageNotFoundError, InvalidVersion):
+        return False
 
 
 def prompt_positions(*, prefix_lens: list[int], extend_lens: list[int]) -> torch.Tensor:
@@ -34,14 +57,18 @@ def pad_rows(tensor: torch.Tensor, rows: int) -> torch.Tensor:
     return torch.nn.functional.pad(tensor, [0, 0] * (tensor.dim() - 1) + [0, pad])
 
 
-def padded_h2d(rows_cpu: torch.Tensor, rows: int, device: str) -> torch.Tensor:
-    """Zero-pad host rows to a batch bucket and upload asynchronously when pinned."""
+def padded_h2d(
+    rows_cpu: torch.Tensor, rows: int, device: str | torch.device
+) -> torch.Tensor:
+    """Zero-pad host rows to a batch bucket and upload asynchronously when safe."""
     padded = torch.zeros(
         (rows, *rows_cpu.shape[1:]),
         dtype=rows_cpu.dtype,
         pin_memory=is_pin_memory_available(device),
     )
     padded[: rows_cpu.shape[0]] = rows_cpu
+    if _is_tpu_device(device) and _tpu_async_pageable_h2d_safe():
+        return upload(padded, device)
     return padded.to(device, non_blocking=padded.is_pinned())
 
 
