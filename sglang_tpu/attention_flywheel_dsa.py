@@ -12,7 +12,7 @@ past the last) are what ``dsa_attention_from_indices`` reads. In one step:
   routing each request to sparse or masked-dense attention by its lengths.
 
 The latent caches are flywheel's (``dsa_cache_shapes``), so the pool is
-:class:`sglang_tpu.kv_pool.TpuFlywheelSplitMLATokenToKVPool`.
+:class:`sglang_tpu.kv_pool_flywheel.TpuFlywheelSplitMLATokenToKVPool`.
 """
 
 # NOTE: do *not* add ``from __future__ import annotations`` here (see

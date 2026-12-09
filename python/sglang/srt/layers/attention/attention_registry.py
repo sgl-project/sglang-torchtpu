@@ -657,12 +657,10 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
                 )
                 hybrid_backend_cls = AscendKDAHybridLinearAttnBackend
             elif is_tpu():
-                from sglang_tpu.attention_kda_pallas import (
-                    TpuKDAAttnBackend,
-                )
+                from sglang_tpu.tpu_platform import create_tpu_kda_backend
 
                 logger.info("Using TPU KDA linear-attention backend.")
-                linear_attn_backend = TpuKDAAttnBackend(runner)
+                linear_attn_backend = create_tpu_kda_backend(runner)
             else:
                 linear_attn_backend = _create_linear_attention_backend(
                     runner, KDAAttnBackend
