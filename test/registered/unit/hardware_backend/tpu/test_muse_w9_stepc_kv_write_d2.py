@@ -15542,7 +15542,7 @@ def test_wave64_w78_kn_nc1024_nounr_aot():
 
 
 def test_wave65_w79_b384_l1_l2i32_nobar_and_kn_u2off():
-    """Verify w79: B=384 L1_r16+L2_i32+guarded outer_b2_nobar (K2 & KN) and KN strip_unroll_2x=False."""
+    """Verify w79: B=384 L1_r16+L2_i32+guarded outer_b2_nobar (K2 & KN) and KN strip_unroll_2x guards."""
     import os
     from unittest import mock
 
@@ -15658,7 +15658,7 @@ def test_wave65_w79_b384_l1_l2i32_nobar_and_kn_u2off():
             c = sm.trace(*args_kn).lower(lowering_platforms=("tpu",)).compile()
         assert len(seen_kw) == 1
         kw0, outer0 = seen_kw[0]
-        assert kw0["cfg"].strip_unroll_2x is False
+        assert kw0["cfg"].strip_unroll_2x is (lhs == 0 and tp == 16 and B == 384)
         assert kw0["cfg"].unroll_strips is False
         assert bool(kw0["outer_b2_nobar"]) is want_nobar
         if B == 384:
@@ -15719,6 +15719,193 @@ def test_wave65_w79_b384_l1_l2i32_nobar_and_kn_u2off():
         assert len(seen_k2) == 1
         assert bool(seen_k2[0]["outer_b2_nobar"]) is want_nobar
         assert seen_k2[0]["next_in_fp8_act_scale"] == 1.0 / 32.0
+
+
+def test_w64_kn_tp16_b384_bf16_strip_unroll_2x_and_guards():
+    """Verify dec-moe-w64 enables KN strip_unroll_2x=True ONLY on B in {128,256,384} TP in {8,16} BF16 tm=64 <=2 bkts."""
+    import dataclasses
+    import os
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, PartitionSpec as P
+
+    from sglang_tpu.moe.pallas.fused_rs_muse import fused_decode_sparse as fds
+    from sglang_tpu.muse_megakernel.decode import (
+        b1_moe_b2_k2_kernel as mkk2,
+        b1_moe_b2_kn_kernel as mkkn,
+    )
+
+    tpu_221 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
+    mesh8 = Mesh(np.array(sorted(tpu_221, key=lambda d: (d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    tpu_222 = topologies.get_topology_desc("tpu7x:2x2x2", platform="tpu").devices
+    mesh16 = Mesh(np.array(sorted(tpu_222, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    orig_pallas = pl.pallas_call
+    s = lambda sh, dt: jax.ShapeDtypeStruct(sh, dt)
+
+    def _run_case(
+        tp: int,
+        B: int,
+        lhs: int,
+        unr: int | None,
+        *,
+        compile_aot: bool = False,
+        override_cfg: tuple[int, tuple[int, ...]] | None = None,
+    ):
+        mesh = mesh8 if tp == 8 else mesh16
+        K, pps, n_rep, r_pair = 60, 32, 4, B // (tp // 2)
+        o_in, qkv_c, gate_c, e_loc = 8192 // tp, (1280 if tp == 8 else 640), 8192 // tp, 256 // tp
+        v_cols = ((sum(w for _, _, w in mkk2.step_c_vecs_f32_layout(pre_cols=2048, post_cols=4096, qkv_cols=qkv_c, gate_cols=gate_c)) + 127) // 128) * 128
+        phys = 256 if tp == 8 else 128
+        rm_s = f"tp{tp},w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4,swanoz,noquest"
+        env = {
+            "SGLANG_TPU_MUSE_MK_STEP_C_LARGE_B": "1",
+            "SGLANG_TPU_MUSE_KERNEL_COMPACT_FP4_QBLOCK": "512",
+            "SGLANG_TPU_MUSE_KERNEL_COMPACT_K256_SCALES": "1",
+            "SGLANG_TPU_MUSE_KERNEL_BLOCK256_SCALES": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_REPLICA_SLOTS": "4",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_REPLICA_COST_MODE": "tiles",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_FAST": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_GS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_STATIC_HOLDER_MASK": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_B16_SPARSE": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_RB16": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_SPEC_PRIME": "0",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_PAIR_RS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_RETURN_SHARDED": "0",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_SPARSE_BRIDGE64": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": str(lhs),
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_M": "32",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MODE": "statx",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_GMM2_STAT_FP8_SCALE": "4.0",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_STRIP_MODE": "adaptive",
+            "SGLANG_TPU_MUSE_DECODE_CHIP_B2_TP2_WPOST": "1",
+            "SGLANG_TPU_MUSE_DECODE_TOKEN_SHARDED_BRIDGES": "1",
+            "SGLANG_TPU_MUSE_DECODE_CHIP_SHARDED_BRIDGES": "1",
+            "SGLANG_TPU_MUSE_DECODE_COLLECTIVE_BRIDGES": "3",
+            "SGLANG_TPU_MUSE_DECODE_BRIDGE_QKV_EPI": "1",
+            "SGLANG_TPU_MUSE_DECODE_BRIDGE_FREE_BF16": "1",
+            "SGLANG_TPU_MUSE_DECODE_BRIDGE_ROUTER_BF16": "1",
+            "SGLANG_TPU_MUSE_DECODE_FREE_SCALE_MODE": "b64_all",
+            "SGLANG_TPU_MUSE_DECODE_BUG_C_ONESHOT": "1",
+            "SGLANG_TPU_MUSE_DECODE_TP16_PARALLEL_RS": "1",
+            "SGLANG_TPU_RPA_V3_DECODE_ADAPTIVE": "1",
+            "SGLANG_TPU_RPA_V3_DECODE_FAST_V2": "1",
+            "SGLANG_TPU_RPA_V3_DECODE_FAST_W8": "1",
+            "SGLANG_TPU_RPA_V3_DECODE_FUSED_OUT": "1",
+            "SGLANG_TPU_RPA_V3_DECODE_SW_WINDOW_ALIGNED": "1",
+            "SGLANG_TPU_RPA_V3_DECODE_ZERO_KV_TAIL": "1",
+            "SGLANG_TPU_KV_PACK_BD4": "0" if tp == 8 else "1",
+            "SGLANG_TPU_KV_PACK_DENSE2": "1" if tp == 8 else "0",
+        }
+        if unr is not None:
+            env["SGLANG_TPU_MUSE_KERNEL_DECODE_UNROLL_STRIPS"] = str(unr)
+        wo_shape = (K, 8192, 4096) if r_pair >= 16 else (K, o_in, 8192)
+        args_kn = (
+            s((1,), jnp.int32), s((r_pair, 8192), jnp.float32), s((B, o_in), jnp.bfloat16), s((K, 4), jnp.int32),
+            s((B,), jnp.int32), s((B * pps,), jnp.int32), s((B * pps,), jnp.int32),
+            s((B + 1,), jnp.int32), s((B + 1,), jnp.int32), s((3,), jnp.int32), s((3,), jnp.int32),
+            s(wo_shape, jnp.float8_e4m3fn), s((K, 8192, 2048), jnp.float8_e4m3fn), s((K, 8192, 256), jnp.bfloat16),
+            s((K, e_loc, 512, 8192), jnp.uint32), s((K, e_loc, 16, 8192), jnp.bfloat16),
+            s((K, e_loc, 512, 4096), jnp.uint32), s((K, e_loc, 16, 4096), jnp.bfloat16),
+            s((K, 4096, 4096), jnp.float8_e4m3fn), s((K, 8192, qkv_c), jnp.float8_e4m3fn), s((K, 8192, gate_c), jnp.float8_e4m3fn),
+            s((K, 2, v_cols), jnp.float32), s((45, 64, phys, 1, 4, 128), jnp.float8_e4m3fn), s((15, 64, phys, 1, 4, 128), jnp.float8_e4m3fn),
+            s((B, 2, 128), jnp.float32), s((K, 4), jnp.float32),
+            s((K, n_rep, 512, 8192), jnp.uint32), s((K, n_rep, 16, 8192), jnp.bfloat16),
+            s((K, n_rep, 512, 4096), jnp.uint32), s((K, n_rep, 16, 4096), jnp.bfloat16),
+            s((K, 4, n_rep * tp), jnp.int32),
+        )
+        seen_kw = []
+
+        def _spy_kn(fn, *p_args, **p_kw):
+            if hasattr(fn, "keywords") and "cfg" in fn.keywords:
+                seen_kw.append(fn.keywords)
+            return orig_pallas(fn, *p_args, **p_kw)
+
+        orig_def = fds.default_sparse_decode_config
+
+        def _wrapped_def(bs, ep, sb):
+            cfg = orig_def(bs, ep, sb)
+            if override_cfg is not None:
+                tm_ov, bkts_ov = override_cfg
+                return dataclasses.replace(cfg, tile_m=tm_ov, m_buckets=bkts_ov)
+            return cfg
+
+        with (
+            mock.patch.dict(os.environ, env),
+            mock.patch.object(pl, "pallas_call", side_effect=_spy_kn),
+            mock.patch.object(fds, "default_sparse_decode_config", side_effect=_wrapped_def),
+        ):
+            if unr is None:
+                os.environ.pop("SGLANG_TPU_MUSE_KERNEL_DECODE_UNROLL_STRIPS", None)
+            traced = jax.jit(jax.shard_map(
+                lambda *a, _tp=tp, _B=B, _rms=rm_s: mkkn.b1_moe_b2_rpad_kn_chip_sharded_jax(
+                    *a[:24], cos_sin_step=a[24], free_params_stack=a[25],
+                    rep_w1_stack=a[26], rep_s1_stack=a[27], rep_w2_stack=a[28], rep_s2_stack=a[29],
+                    replica_meta_stack=a[30], world_size=_tp, swa_has_rope=True, ful_has_rope=False,
+                    rpa_mode_str_swa=_rms, rpa_mode_str_ful=_rms,
+                    kv_pack_dense2=(_tp == 8), kv_pack_bd4=(_tp == 16), allow_large_b=(_B >= 128),
+                )[:2],
+                mesh=mesh, in_specs=(P(),) * len(args_kn), out_specs=(P(), P()), check_vma=False,
+            )).trace(*args_kn)
+            imem_kb = None
+            if compile_aot:
+                comp = traced.lower(lowering_platforms=("tpu",)).compile()
+                imem_kb = comp.memory_analysis().generated_code_size_in_bytes / 1024.0
+        assert len(seen_kw) == 1
+        return seen_kw[0]["cfg"], imem_kb
+
+    # Verify w64 activates under DECODE_UNROLL_STRIPS="1" (live E2E), unset env, and "0",
+    # while still forcing eff_cfg.unroll_strips=False and nc1024_small_m=True.
+    for idx, unr in enumerate((1, None, 0)):
+        cfg_hit, imem_hit = _run_case(16, 384, 0, unr, compile_aot=(idx == 0))
+        assert cfg_hit.strip_unroll_2x is True, (unr, cfg_hit)
+        assert cfg_hit.unroll_strips is False, (unr, cfg_hit)
+        assert cfg_hit.nc1024_small_m is True, (unr, cfg_hit)
+        assert cfg_hit.m_buckets == (16, 64) and cfg_hit.tile_m == 64
+        if idx == 0:
+            assert imem_hit is not None and imem_hit < 4400.0, f"Expected <4400KB AOT IMEM, got {imem_hit:.1f}KB"
+
+    # With w100/w102 (tile_m=64, (16, 64)), B in {128,256,384} across TP in {8,16} enables su2_T cleanly
+    # under both DECODE_UNROLL_STRIPS="1" (live E2E) and "0", plus unset env.
+    for tp, B in ((8, 384), (8, 128), (8, 256), (16, 256), (16, 128)):
+        for unr in (1, 0):
+            cfg_ok, _ = _run_case(tp, B, 0, unr, override_cfg=(64, (16, 64)))
+            assert cfg_ok.strip_unroll_2x is True, (tp, B, unr, cfg_ok)
+            assert cfg_ok.unroll_strips is False, (tp, B, unr, cfg_ok)
+    cfg_unset_tp8, _ = _run_case(8, 384, 0, None, override_cfg=(64, (16, 64)))
+    assert cfg_unset_tp8.strip_unroll_2x is True and cfg_unset_tp8.unroll_strips is False
+
+    for tp, B, lhs, unr, ov in (
+        (16, 384, 1, 1, None),
+        (16, 384, 1, 0, None),
+        (16, 256, 0, 1, None),
+        (16, 256, 0, 0, None),
+        (16, 128, 0, 1, None),
+        (16, 128, 0, 0, None),
+        (16, 512, 0, 1, None),
+        (16, 512, 0, 1, (64, (16, 64))),
+        (16, 512, 0, 0, (64, (16, 64))),
+        (16, 64, 0, 1, (64, (16, 64))),
+        (16, 64, 0, 0, (64, (16, 64))),
+        (8, 384, 0, 1, None),
+        (8, 384, 0, 0, None),
+        (8, 256, 0, 1, None),
+        (8, 128, 0, 1, None),
+        (16, 384, 0, 1, (64, (16, 32, 64))),
+        (16, 384, 0, 0, (64, (16, 32, 64))),
+        (16, 384, 0, 1, (128, (16, 64))),
+        (16, 384, 0, 0, (128, (16, 64))),
+    ):
+        cfg_g, _ = _run_case(tp, B, lhs, unr, override_cfg=ov)
+        assert cfg_g.strip_unroll_2x is False, (tp, B, lhs, unr, ov, cfg_g)
+        assert cfg_g.unroll_strips is False, (tp, B, lhs, unr, ov, cfg_g)
 
 
 def test_wave66_w80_kn_y1_y3a_2g_and_statx_fallback():
