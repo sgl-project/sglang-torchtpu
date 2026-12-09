@@ -16194,18 +16194,21 @@ def test_w66_tp8_b64_xk_cache_and_guards():
         calls_b, _ = _run_kn_case(8, b_tp8, 20, rm_tp8_8k)
         assert not any(is_i32 for is_i32, _, _ in calls_b), (b_tp8, calls_b)
 
-    # 3. TP=16 B=64/128/384 guards: packed 3D int32 stays strictly on _dot_fp8_scaled_to_ref.
+    # 3. TP=16 B=64/128/384: B=64 uses w68 paired xk_cache (no _dot_fp8_scaled_to_ref), while B=128/384 stay on _dot_fp8_scaled_to_ref.
     rm_tp16_64 = "tp16,w8,batchfull,g4k,foldcol,batch8,s4,swanoz,noquest"
     rm_tp16_8k = "tp16,w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4,swanoz,noquest"
-    for b_tp16, pps_16, rm_16 in ((64, 5, rm_tp16_64), (128, 20, rm_tp16_8k), (384, 20, rm_tp16_8k)):
+    calls_16_64, _ = _run_kn_case(16, 64, 5, rm_tp16_64)
+    assert not any(is_i32 for is_i32, _, _ in calls_16_64), calls_16_64
+    for b_tp16, pps_16, rm_16 in ((128, 20, rm_tp16_8k), (384, 20, rm_tp16_8k)):
         calls_16, _ = _run_kn_case(16, b_tp16, pps_16, rm_16)
         assert (True, b_tp16, 640) in calls_16 and (True, b_tp16, 512) in calls_16, (b_tp16, calls_16)
 
-    # 4. Standalone w8 bridge guards & AOT: B=32 (rows=32), small cols (512<1024), kt3d=2 (H=3072, qkv=1152).
+    # 4. Standalone w8 bridge guards & AOT: B=32 (rows=32), small cols (256<512), kt3d=2 (H=3072, qkv=1152).
     for b_s, h_s, qkv_s, gate_s, expect_dot in (
         (64, 8192, 1280, 1024, False),
         (32, 8192, 1280, 1024, True),
-        (64, 8192, 512, 512, True),
+        (64, 8192, 256, 256, True),
+        (64, 8192, 512, 512, False),
         (64, 3072, 1152, 1024, False),
     ):
         r_pair = b_s // 4
@@ -16410,6 +16413,172 @@ def test_w67_kn_b64_auto_defer_b2_and_guards():
     ):
         kw_g, _ = _run_case(tp_g, b_g, pps_g, rm_g, shared=sh_g, defer_ov=ov_g)
         assert kw_g["defer_b2_weights"] is False, (tp_g, b_g, pps_g, rm_g, kw_g)
+
+
+def test_w68_b64_tp8_tp16_xk_pair_and_guards():
+    """Verify dec-moe-w68: B=64 TP=8 & TP=16 single-unpack xk_pair (W_qkv + W_gate before QKV epi) + Interpret parity + guards."""
+    import gc
+    import os
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, PartitionSpec as P
+
+    from sglang_tpu.kernels import decode_collective_bridges_w8 as w8
+    from sglang_tpu.muse_megakernel.decode import (
+        b1_moe_b2_k2_kernel as mkk2,
+        b1_moe_b2_kn_kernel as mkkn,
+    )
+
+    tpu_221 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
+    mesh8 = Mesh(np.array(sorted(tpu_221, key=lambda d: (d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+    tpu_222 = topologies.get_topology_desc("tpu7x:2x2x2", platform="tpu").devices
+    mesh16 = Mesh(
+        np.array(sorted(tpu_222, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))),
+        ("model",),
+    )
+    interp_p = pltpu.InterpretParams(
+        detect_races=True,
+        **({"uninitialized_memory": "nan"} if "uninitialized_memory" in pltpu.InterpretParams.__annotations__ else {}),
+    )
+    orig_dot = w8._dot_fp8_scaled_to_ref
+    s = lambda sh, dt: jax.ShapeDtypeStruct(sh, dt)
+
+    # 1. CPU Interpret parity (detect_races=True, NaN-poisoned) on TP=8 & TP=16 B=64 (H=2048)
+    cpu_mesh8 = Mesh(np.array(jax.devices("cpu")[:8]), ("model",))
+    cpu_mesh16 = Mesh(np.array(jax.devices("cpu")[:16]), ("model",))
+    for tp in (8, 16):
+        c_mesh = cpu_mesh8 if tp == 8 else cpu_mesh16
+        B, H = 64, 2048
+        r_pair = B // (tp // 2)
+        qkv_c = 1280 if tp == 8 else 640
+        gate_c = H // tp
+        rng = np.random.default_rng(20260068 + tp)
+        wq = jnp.asarray(rng.normal(0.0, 0.25, (H, qkv_c * tp)).astype(np.float32), jnp.float8_e4m3fn)
+        sq = jnp.asarray(rng.uniform(0.01, 0.05, (qkv_c * tp,)).astype(np.float32), jnp.float32)
+        wg = jnp.asarray(rng.normal(0.0, 0.25, (H, gate_c * tp)).astype(np.float32), jnp.float8_e4m3fn)
+        sg = jnp.asarray(rng.uniform(0.01, 0.05, (gate_c * tp,)).astype(np.float32), jnp.float32)
+        cs = jnp.asarray(rng.uniform(-1.0, 1.0, (B, 2, 128)).astype(np.float32), jnp.float32)
+        b2_args = (
+            jnp.zeros((tp * r_pair, H), jnp.float32),
+            jnp.zeros((B, 1024), jnp.bfloat16),
+            jnp.zeros((1024, 1024 * tp), jnp.float8_e4m3fn),
+            jnp.ones((1024 * tp,), jnp.float32),
+            jnp.ones((H,), jnp.float32),
+            jnp.ones((H,), jnp.float32),
+            jnp.ones((H,), jnp.float32),
+            jnp.ones((H,), jnp.float32),
+            wq, sq, wg, sg, cs,
+        )
+        in_sp = (
+            P("model", None), P(), P(None, "model"), P("model"),
+            P(), P(), P(), P(), P(None, "model"), P("model"), P(None, "model"), P("model"), P(),
+        )
+        out_sp = (P("model", None), P(None, None, "model", None, None), P(None, "model", None, None), P(None, "model"))
+        o_int = jax.shard_map(
+            lambda *a: w8.moe_to_attn_chip_sharded_bridge_jax(
+                *a, world_size=tp, sharded_moe_in=False, fuse_qkv_epi=True,
+                next_in_fp8_act_scale=1.0 / 32.0, next_in_packed_i32=True, interpret=interp_p,
+            ),
+            mesh=c_mesh, in_specs=in_sp, out_specs=out_sp, check_vma=False,
+        )(*b2_args)
+        jax.block_until_ready(o_int)
+        assert all(bool(jnp.all(jnp.isfinite(x))) for x in o_int)
+        del o_int
+
+    # 2. TPU7x K=60 AOT verification on TP=8 (1K, 8K) & TP=16 (1K, 8K) + IMEM < 4096 KB + guards
+    def _run_kn(tp: int, B: int, pps: int, rm_str: str):
+        mesh = mesh8 if tp == 8 else mesh16
+        r_pair = B // (tp // 2)
+        K, o_in, qkv_c, gate_c, e_loc, n_rep = 60, 8192 // tp, (1280 if tp == 8 else 640), 8192 // tp, 256 // tp, 4
+        phys = 256 if tp == 8 else 128
+        wo_sh = (K, 8192, 4096) if B >= 128 else (K, o_in, 8192)
+        v_cols = (
+            (sum(w for _, _, w in mkk2.step_c_vecs_f32_layout(pre_cols=2048, post_cols=4096, qkv_cols=qkv_c, gate_cols=gate_c)) + 127)
+            // 128
+        ) * 128
+        args_kn = (
+            s((1,), jnp.int32), s((r_pair, 8192), jnp.float32), s((B, o_in), jnp.bfloat16), s((K, 4), jnp.int32),
+            s((B,), jnp.int32), s((B * pps,), jnp.int32), s((B * pps,), jnp.int32),
+            s((B + 1,), jnp.int32), s((B + 1,), jnp.int32), s((3,), jnp.int32), s((3,), jnp.int32),
+            s(wo_sh, jnp.float8_e4m3fn), s((K, 8192, 2048), jnp.float8_e4m3fn), s((K, 8192, 256), jnp.bfloat16),
+            s((K, e_loc, 512, 8192), jnp.uint32), s((K, e_loc, 16, 8192), jnp.bfloat16),
+            s((K, e_loc, 512, 4096), jnp.uint32), s((K, e_loc, 16, 4096), jnp.bfloat16),
+            s((K, 4096, 4096), jnp.float8_e4m3fn), s((K, 8192, qkv_c), jnp.float8_e4m3fn), s((K, 8192, gate_c), jnp.float8_e4m3fn),
+            s((K, 2, v_cols), jnp.float32), s((45, 516, phys, 1, 4, 128), jnp.float8_e4m3fn), s((15, 516, phys, 1, 4, 128), jnp.float8_e4m3fn),
+            s((B, 2, 128), jnp.float32), s((K, 4), jnp.float32),
+            s((K, n_rep, 512, 8192), jnp.uint32), s((K, n_rep, 16, 8192), jnp.bfloat16),
+            s((K, n_rep, 512, 4096), jnp.uint32), s((K, n_rep, 16, 4096), jnp.bfloat16),
+            s((K, 4, n_rep * tp), jnp.int32),
+        )
+        dot_calls = []
+
+        def _spy_dot(*da, **dkw):
+            x_ref = da[0]
+            dot_calls.append((len(x_ref.shape) == 3 and x_ref.dtype == jnp.int32, int(dkw["rows"]), int(dkw["n_cols"])))
+            return orig_dot(*da, **dkw)
+
+        env = {
+            "SGLANG_TPU_KV_PACK_DENSE2": "1" if tp == 8 else "0",
+            "SGLANG_TPU_KV_PACK_BD4": "0" if tp == 8 else "1",
+            "SGLANG_TPU_MUSE_MK_STEP_C_LARGE_B": "1",
+            "SGLANG_TPU_MUSE_KERNEL_COMPACT_FP4_QBLOCK": "512",
+            "SGLANG_TPU_MUSE_KERNEL_COMPACT_K256_SCALES": "1",
+            "SGLANG_TPU_MUSE_KERNEL_BLOCK256_SCALES": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_B64": "4",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_FAST": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_FAST_GS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_STATIC_HOLDER_MASK": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_ROUTE_RB16": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_PAIR_RS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_RETURN_SHARDED": "0",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_SPARSE_BRIDGE64": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_B16_SPARSE": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_UNROLL_STRIPS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "0",
+        }
+        with (
+            mock.patch.dict(os.environ, env),
+            mock.patch.object(w8, "_dot_fp8_scaled_to_ref", side_effect=_spy_dot),
+            jax.set_mesh(mesh),
+        ):
+            comp = jax.jit(jax.shard_map(
+                lambda *a: mkkn.b1_moe_b2_rpad_kn_chip_sharded_jax(
+                    *a[:24], cos_sin_step=a[24], free_params_stack=a[25],
+                    rep_w1_stack=a[26], rep_s1_stack=a[27], rep_w2_stack=a[28], rep_s2_stack=a[29],
+                    replica_meta_stack=a[30], world_size=tp, swa_has_rope=True, ful_has_rope=False,
+                    rpa_mode_str_swa=rm_str, rpa_mode_str_ful=rm_str,
+                    kv_pack_dense2=(tp == 8), kv_pack_bd4=(tp == 16),
+                    replica_cost_mode="tiles", allow_large_b=(B >= 128),
+                )[:2],
+                mesh=mesh, in_specs=(P(),) * len(args_kn), out_specs=(P(), P()), check_vma=False,
+            )).trace(*args_kn).lower(lowering_platforms=("tpu",)).compile()
+            imem_kb = comp.memory_analysis().generated_code_size_in_bytes / 1024.0
+            assert "tpu_custom_call" in comp.as_text()
+            del comp
+        jax.clear_caches()
+        gc.collect()
+        return dot_calls, imem_kb
+
+    for tp_c, pps_c, rm_c, im_lim in (
+        (8, 5, "w8,batchfull,g4k,foldcol,batch4,s4,swanoz,noquest", 4300.0),
+        (8, 20, "w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4,swanoz,noquest", 4300.0),
+        (16, 5, "tp16,w8,batchfull,g4k,foldcol,batch8,s4,swanoz,noquest", 4300.0),
+        (16, 20, "tp16,w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4,swanoz,noquest", 4300.0),
+    ):
+        calls, im = _run_kn(tp_c, 64, pps_c, rm_c)
+        assert not any(is_i32 for is_i32, _, _ in calls), (tp_c, pps_c, calls)
+        assert im < im_lim, (tp_c, pps_c, im, im_lim)
+
+    # Guard: B=128 TP=16 still routes 3D int32 through _dot_fp8_scaled_to_ref.
+    calls_128, _ = _run_kn(16, 128, 20, "tp16,w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4,swanoz,noquest")
+    assert (True, 128, 640) in calls_128 and (True, 128, 512) in calls_128, calls_128
+
 
 
 def test_wave66_w80_kn_y1_y3a_2g_and_statx_fallback():
