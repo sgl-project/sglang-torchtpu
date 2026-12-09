@@ -24,6 +24,7 @@ Adapted from the sparse MLA DCP stack of sglang-torchtpu (s/2243).
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.attention.pallas.dsa_index_topk import (
     _NUM_KV_PAGES_PER_BLOCK,
@@ -223,6 +224,25 @@ def merge_dcp_topk(
     return jnp.where(slots >= 0, merged, -1)
 
 
+from sglang_tpu.dsv4.sparsecore_topk import MAX_SLICE_WORDS as _SC_MAX_SLICE_WORDS
+from sglang_tpu.dsv4.sparsecore_topk import (
+    sparsecore_topk_dcp_merge,
+    supports_topk_width,
+)
+
+
+def _sc_dcp_merge_supported(dcp_size: int, topk: int) -> bool:
+    try:
+        sc = pltpu.get_tpu_info().sparse_core
+    except Exception:
+        return False
+    return (
+        sc is not None
+        and supports_topk_width(topk)
+        and dcp_size * topk <= 2 * _SC_MAX_SLICE_WORDS
+    )
+
+
 def _sortable_u32(score_bits: jax.Array) -> jax.Array:
     """f32 bits (as i32) to u32 keys whose unsigned order is the float order."""
     flipped = jnp.where(score_bits < 0, score_bits ^ jnp.int32(0x7FFFFFFF), score_bits)
@@ -250,6 +270,18 @@ def merge_dcp_topk_threshold(
     """
     rank = dcp_rank.reshape(())
     dcp_size = all_scores.shape[0]
+    if _sc_dcp_merge_supported(dcp_size, topk):
+        # Single SparseCore radix-histogram merge + owner filter + prefix-pack.
+        scores_2d = jnp.moveaxis(all_scores, 0, 1).reshape(
+            all_scores.shape[1], dcp_size * topk
+        )
+        return sparsecore_topk_dcp_merge(
+            scores_2d,
+            own_indices.astype(jnp.int32),
+            topk,
+            dcp_rank=rank,
+            dcp_size=dcp_size,
+        )
     neg_inf = jnp.int32(BITS_NEG_INF)
     own_valid = own_indices >= 0
     own_keys = _sortable_u32(jnp.where(own_valid, own_scores, neg_inf))
