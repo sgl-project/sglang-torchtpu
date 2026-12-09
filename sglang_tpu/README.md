@@ -318,7 +318,8 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
   `lingbot_video_moe.py` (LingBot-Video-MoE: experts on the Pallas fused MoE, a
   joint sequence in 512-token buckets sharded across Ulysses ranks, the
   requested frame count, serial CFG; the server process takes the last two for
-  LingBot-Video-MoE configs) and the MiniMax-H3 package `minimax_h3/`:
+  LingBot-Video-MoE configs), `sana_video.py` (SANA-Video RoPE from float32
+  device tables) and the MiniMax-H3 package `minimax_h3/`:
   - `patches.py`: packed sequences padded to a multiple of 512 rows, only the
     50 DiT blocks compiled, the breakable-CUDA-graph break point skipped,
     regionally compiled blocks marked spmd-safe, the embedding built with
