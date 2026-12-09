@@ -1243,6 +1243,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                 kv_lens = kv_lens + kv_len_bump
             query_width = 1
 
+        max_kv_len: int | None = None
         seq_lens_cpu = getattr(forward_batch, "seq_lens_cpu", None)
         if seq_lens_cpu is not None and bs > 0:
             if isinstance(seq_lens_cpu, list):
@@ -1343,11 +1344,18 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         # req_to_token_pool (e.g. target verify and draft steps): when
         # req_to_token._version and req_pool_indices are unchanged, reuse both
         # CPU and device page_indices in O(bs) without re-gathering or H2D.
+        active_pages = pages_per_seq
+        if max_kv_len is not None and not self._is_hybrid_swa:
+            # +4 page safety margin covers multi-step overlap + MTP draft growth.
+            needed_pages = (max_kv_len + page_size - 1) // page_size + 4
+            if needed_pages < pages_per_seq:
+                active_pages = max(1, needed_pages)
         page_indices, page_indices_dev = self._get_page_indices_metadata(
             req_to_token=req_to_token,
             req_pool_indices=req_pool_indices,
             bs=bs,
             pages_per_seq=pages_per_seq,
+            active_pages=active_pages,
             device=device,
         )
 
@@ -1392,6 +1400,42 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             segments=segments,
         )
 
+    def _extract_page_indices(
+        self,
+        *,
+        req_to_token: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        bs: int,
+        pages_per_seq: int,
+        active_pages: int,
+    ) -> torch.Tensor:
+        """Gather ``[bs * pages_per_seq]`` int32 page IDs without 2D fancy indexing."""
+        stride = self._page_stride
+        cols = min(active_pages, pages_per_seq)
+        if cols > 0 and req_to_token.shape[1] >= cols * stride:
+            # Zero-copy strided view + 1D index_select avoids PyTorch's slow 2D
+            # fancy-indexing path across [max_reqs, 1M] (~18 ms -> <0.5 ms).
+            strided = req_to_token[:, : cols * stride : stride]
+            gathered = torch.index_select(strided, 0, req_pool_indices)
+        else:
+            page_cols = self._host_page_columns(cols, stride)
+            gathered = req_to_token[req_pool_indices[:, None], page_cols[None, :]]
+
+        if stride > 0 and (stride & (stride - 1)) == 0:
+            shift = stride.bit_length() - 1
+            if gathered.dtype == torch.int32:
+                gathered.bitwise_right_shift_(shift)
+            else:
+                gathered = (gathered >> shift).to(torch.int32)
+        else:
+            gathered = (gathered // stride).to(torch.int32)
+
+        if cols == pages_per_seq:
+            return gathered.reshape(bs * pages_per_seq).contiguous()
+        out = torch.zeros((bs, pages_per_seq), dtype=torch.int32)
+        out[:, :cols] = gathered
+        return out.reshape(bs * pages_per_seq)
+
     def _get_page_indices_metadata(
         self,
         *,
@@ -1400,16 +1444,17 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         bs: int,
         pages_per_seq: int,
         device: torch.device,
+        active_pages: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Build or reuse CPU and device ``page_indices`` across shared-pool backends."""
+        cols = pages_per_seq if active_pages is None else min(active_pages, pages_per_seq)
         if self._host_metadata_cache is None:
-            page_cols = self._host_page_columns(pages_per_seq, self._page_stride)
-            per_seq = req_to_token[req_pool_indices[:, None], page_cols[None, :]]
-            page_indices = (
-                (per_seq // self._page_stride)
-                .to(torch.int32)
-                .reshape(bs * pages_per_seq)
-                .contiguous()
+            page_indices = self._extract_page_indices(
+                req_to_token=req_to_token,
+                req_pool_indices=req_pool_indices,
+                bs=bs,
+                pages_per_seq=pages_per_seq,
+                active_pages=cols,
             )
             return page_indices, page_indices.to(device, non_blocking=True)
 
@@ -1422,9 +1467,10 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         entry = shared.get(pool_key)
         table_ver = req_to_token._version
         if entry is not None:
-            cached_ver, cached_rows, cached_cpu, cached_dev, h2d_cache = entry
+            cached_ver, cached_cols, cached_rows, cached_cpu, cached_dev, h2d_cache = entry
             if (
                 cached_ver == table_ver
+                and cached_cols >= cols
                 and cached_rows.shape == req_pool_indices.shape
                 and torch.equal(cached_rows, req_pool_indices)
             ):
@@ -1432,17 +1478,17 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         else:
             h2d_cache = HostMetadataCache()
 
-        page_cols = self._host_page_columns(pages_per_seq, self._page_stride)
-        per_seq = req_to_token[req_pool_indices[:, None], page_cols[None, :]]
-        page_indices = (
-            (per_seq // self._page_stride)
-            .to(torch.int32)
-            .reshape(bs * pages_per_seq)
-            .contiguous()
+        page_indices = self._extract_page_indices(
+            req_to_token=req_to_token,
+            req_pool_indices=req_pool_indices,
+            bs=bs,
+            pages_per_seq=pages_per_seq,
+            active_pages=cols,
         )
         page_indices_dev = h2d_cache.get_by_value("page_indices", page_indices, device)
         shared[pool_key] = (
             table_ver,
+            cols,
             req_pool_indices.clone(),
             page_indices,
             page_indices_dev,
