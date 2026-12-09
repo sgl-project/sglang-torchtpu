@@ -1,0 +1,37 @@
+[package]
+name = "sglang-gcs-client"
+version = "0.1.0"
+edition = "2021"
+description = "Native GCS v2 BidiReadObject/BidiWriteObject client for the SGLang HiCache L3 KV backend"
+
+[lib]
+name = "sglang_gcs_client"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+tokio = { version = "1.40", features = ["full"] }
+tonic = { version = "0.12", features = ["tls", "tls-roots", "tls-native-roots"] }
+bytes = "1.7"
+http = "1.1"
+hyper-util = { version = "0.1", features = ["tokio", "client", "client-legacy", "http2"] }
+tower = { version = "0.4", features = ["util"] }
+tokio-stream = "0.1"
+futures-util = "0.3"
+crc32c = "0.6"
+ring = "0.17.14"
+hmac = "0.12"
+sha2 = "0.10"
+dashmap = "6.1"
+pyo3 = { version = "0.22", features = ["abi3-py310", "extension-module"], optional = true }
+serde_json = "1.0"
+backon = { version = "1.7", default-features = false, features = ["tokio-sleep"] }
+
+[features]
+default = []
+python = ["dep:pyo3"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = false

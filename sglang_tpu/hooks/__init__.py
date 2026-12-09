@@ -573,10 +573,27 @@ def register() -> None:
     # registered with the worker's init_backend.
     add_attention_backend_choices(["flywheel"])
     register_tpu_dsv4_resolution_hooks()
+    from sglang_tpu.hooks.hicache_gcs import (
+        attach_gcs_hicache,
+        register_gcs_hicache,
+        trim_swa_backup,
+    )
+
+    register_gcs_hicache()
     register_unified_hicache_strategy()
 
     from sglang.srt.plugins.hook_registry import HookRegistry
 
+    HookRegistry.register(
+        "sglang.srt.managers.scheduler.Scheduler.attach_hicache_storage_wrapped",
+        attach_gcs_hicache,
+        HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.srt.mem_cache.unified_cache.components.swa.SWAComponent.build_hicache_transfers",
+        trim_swa_backup,
+        HookType.AROUND,
+    )
     for target, hook, hook_type in HOOKS:
         HookRegistry.register(target, hook, hook_type)
     logger.info("sglang_tpu: registered %d hook(s).", len(HOOKS))
