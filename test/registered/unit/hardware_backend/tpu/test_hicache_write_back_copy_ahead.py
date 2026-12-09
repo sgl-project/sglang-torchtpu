@@ -14,6 +14,7 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 import unittest
 from array import array
+from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -42,6 +43,7 @@ from sglang.test.tree_slots import tree_slots_of
 from sglang_tpu import hicache_write_back_copy_ahead as copy_ahead_module
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.hicache_write_back_copy_ahead import (
+    CopyAheadAction,
     CopyAheadTreeView,
     PythonTreeCoreCopyAheadView,
     WriteBackCopyAhead,
@@ -656,7 +658,7 @@ class TestWriteBackCopyAhead(CustomTestCase):
                 patch.object(copy_ahead_module, "_SWA_WINDOW_DIVISOR", 1),
             ):
                 copy_ahead.refill()
-            return {call.args[0] for call in keep.call_args_list}
+            return {call.args[0].node_id for call in keep.call_args_list}
 
         self.assertIn(parent, copied_for_swa())
 
@@ -671,6 +673,39 @@ class TestWriteBackCopyAhead(CustomTestCase):
         # Its SWA already on host: the tombstone needs no backup, so no copy.
         _node(cache, parent).component_data[SWA].host_value = torch.arange(8)
         self.assertNotIn(parent, copied_for_swa())
+
+    def test_swa_window_resumes_past_the_window_its_copy_locked(self):
+        """The SWA order reads its next node after the copy it ends a batch at:
+        the copy locks that node's window, which is then off the walk."""
+        cache, allocator = _build_swa_cache(sliding_window_size=2)
+        _attach_write_back(cache, host_capacity=64, copy_ahead_tokens=16)
+        cache.tree_core.has_swa_host_pool = True
+        a = _insert(cache, allocator, [1])
+        b = _insert(cache, allocator, [1, 2])
+        c = _insert(cache, allocator, [1, 2, 3])
+        # c, then its window ancestor b, are the least recently used.
+        lru = cache.tree_core.lru_lists[SWA]
+        lru.reset_node_lru(_node(cache, b))
+        lru.reset_node_lru(_node(cache, c))
+        view = cache._write_back_copy_ahead.view
+
+        def walked(lock_copies: bool) -> list[int]:
+            node_ids = []
+            walk = view.swa_window(100, swa_host=True, pinned=set())
+            with closing(walk):
+                for batch in walk:
+                    node_ids += [entry.node_id for entry in batch]
+                    if (
+                        lock_copies
+                        and batch
+                        and batch[-1].action is CopyAheadAction.COPY
+                    ):
+                        cache.inc_lock_ref(batch[-1].node_id)
+            return node_ids
+
+        self.assertEqual(walked(lock_copies=False), [c, b, a])
+        # c's copy locks its window, c and b; the walk resumes past it at a.
+        self.assertEqual(walked(lock_copies=True), [c, a])
 
     def test_swa_order_skips_a_window_demoted_as_stale(self):
         """A window demoted as stale is tombstoned without a host copy, so copying it
@@ -690,7 +725,7 @@ class TestWriteBackCopyAhead(CustomTestCase):
                 patch.object(copy_ahead_module, "_SWA_WINDOW_DIVISOR", 1),
             ):
                 copy_ahead.refill()
-            return {call.args[0] for call in keep.call_args_list}
+            return {call.args[0].node_id for call in keep.call_args_list}
 
         lru = cache.tree_core.lru_lists[SWA]
         lru.reset_node_lru(_node(cache, parent), skip_host_backup=True)
@@ -716,10 +751,10 @@ class TestWriteBackCopyAhead(CustomTestCase):
             ),
             patch.object(copy_ahead, "_reserve_swa_host"),
         ):
-            copy_ahead._keep_copied(leaf.id, swa=False)
+            copy_ahead.refill()
             self.assertFalse(leaf.backuped)
             lru.reset_node_mru(leaf)
-            copy_ahead._keep_copied(leaf.id, swa=False)
+            copy_ahead.refill()
         self.assertTrue(leaf.backuped)
 
     def test_swa_order_copy_keeps_its_pin_after_it_lands(self):

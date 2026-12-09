@@ -29,10 +29,10 @@ How: ``WriteBackCopyAhead`` keeps the next ``copy_ahead_tokens`` of KV in
      UnifiedRadixCache.backup_node_for_write_back (a synchronous write_back
      wait skips window copies it does not depend on). Only TPU DMA write_back
      caches take the new arms.
-Upstream PR or issue: not filed. The walk reads the tree by node id through a
-     ``CopyAheadTreeView`` registered for the tree core's type; the Python tree
-     core's view is registered here, and a tree core without one keeps the
-     synchronous policy.
+Upstream PR or issue: not filed. The tree core walks its own eviction orders
+     and hands the window over in batches through a ``CopyAheadTreeView``
+     registered for its type; the Python tree core's view is registered here,
+     and a tree core without one keeps the synchronous policy.
 Remove when: core backs up the eviction frontier asynchronously itself.
 
 Every Full host copy of a node inside the window is pinned, whoever made it, or
@@ -44,11 +44,20 @@ synchronous policy.
 
 from __future__ import annotations
 
+import enum
 import heapq
 import logging
 import time
-from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional
+from contextlib import closing, contextmanager
+from typing import (
+    TYPE_CHECKING,
+    AbstractSet,
+    Callable,
+    Generator,
+    Iterator,
+    NamedTuple,
+    Optional,
+)
 
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
@@ -115,63 +124,64 @@ def resolve_swa_copy_ahead_tokens(
     return -(-tokens // page_size) * page_size
 
 
+class CopyAheadAction(enum.IntEnum):
+    """What the window does with a victim; the tree core decides."""
+
+    # A Full host copy exists: pin it.
+    PIN = 0
+    # No host copy: copy the victim, then pin it.
+    COPY = 1
+    # A copy is in flight, or a stale window the eviction backs up itself.
+    SKIP = 2
+
+
+class WindowEntry(NamedTuple):
+    node_id: NodeId
+    full_tokens: int
+    action: CopyAheadAction
+    # SWA device tokens a COPY also takes to host.
+    unbacked_swa_tokens: int
+
+
+# A window walk: batches of entries in eviction order. Every batch but the last
+# ends at a COPY, and the walk resumes only after the caller has issued it, so
+# the copy's path lock is seen by the rest of the walk.
+WindowWalk = Generator[list[WindowEntry], None, None]
+
+
 class CopyAheadTreeView:
-    """What the copy-ahead walk reads from a tree core, by node id, plus the
-    Full-only host pin it takes. Device eviction keys compare only within one
-    view."""
+    """A tree core's side of the copy-ahead window: it walks the core's device
+    eviction orders and hands the window over in batches, and takes the
+    Full-only host pins. The caller issues the copies."""
 
-    def evictable_device_leaves(self) -> list[tuple[Any, NodeId]]:
-        """(device eviction key, node) of every evictable Full device leaf."""
+    def full_window(self, budget: int, *, swa_host: bool) -> WindowWalk:
+        """The Full device eviction order up to ``budget`` tokens: leaves by
+        eviction priority, and a parent once every child holding Full device KV
+        is taken. A victim crossing the window's end stops the walk."""
         raise NotImplementedError
 
-    def device_victim_parent(
-        self, node_id: NodeId
-    ) -> Optional[tuple[Any, NodeId, list[NodeId]]]:
-        """(key, parent, the parent's children with Full device values) when
-        ``node_id``'s parent can join the device walk: not the root, on device
-        and unlocked. It is the next victim once those children are gone."""
+    def swa_window(
+        self, budget: int, *, swa_host: bool, pinned: AbstractSet[NodeId]
+    ) -> WindowWalk:
+        """The SWA device LRU from its least recently used end: a node the SWA
+        eviction would back up, or one already ``pinned``, takes its Full tokens
+        when they fit; any other node with both device values takes its SWA
+        tokens."""
         raise NotImplementedError
 
-    def full_device_tokens(self, node_id: NodeId) -> Optional[int]:
-        """Full device tokens of the node, or None when it has no device value."""
+    def release_status(
+        self, node_ids: list[NodeId]
+    ) -> tuple[list[NodeId], list[NodeId]]:
+        """(removed, device-evicted) among ``node_ids``."""
         raise NotImplementedError
 
-    def swa_lru_tail(self) -> Optional[NodeId]:
-        """The SWA device LRU's least recently used node."""
-        raise NotImplementedError
-
-    def swa_lru_prev(self, node_id: NodeId) -> Optional[NodeId]:
-        """The next node toward the SWA device LRU's most recently used end."""
-        raise NotImplementedError
-
-    def swa_order_entry(self, node_id: NodeId) -> Optional[tuple[int, int, bool]]:
-        """(SWA device tokens, Full device tokens, whether the SWA eviction backs
-        the node up: an evictable Full device leaf, or a node whose window has
-        device-only SWA rows), or None unless both device values are present."""
-        raise NotImplementedError
-
-    def is_removed(self, node_id: NodeId) -> bool:
-        raise NotImplementedError
-
-    def is_device_evicted(self, node_id: NodeId) -> bool:
+    def pin_full_host(self, node_ids: list[NodeId]) -> list[DecLockRefParams]:
+        """Host-lock the nodes' Full copies only, returning the release receipts.
+        An SWA host lock would hold a window of ancestors off the SWA host LRU
+        and steer SWA host eviction onto host leaves."""
         raise NotImplementedError
 
     def write_through_pending_id(self, node_id: NodeId) -> Optional[int]:
-        raise NotImplementedError
-
-    def skips_host_backup(self, node_id: NodeId) -> bool:
-        """Whether the SWA LRU evicts the node's window without a host copy
-        (a window demoted as stale)."""
-        raise NotImplementedError
-
-    def unbacked_swa_tokens(self, node_id: NodeId) -> int:
-        """SWA device tokens a backup of the node copies to host."""
-        raise NotImplementedError
-
-    def pin_full_host(self, node_id: NodeId) -> DecLockRefParams:
-        """Host-lock the node's Full copy only, returning the release receipt.
-        An SWA host lock would hold a window of ancestors off the SWA host LRU
-        and steer SWA host eviction onto host leaves."""
         raise NotImplementedError
 
     @contextmanager
@@ -182,7 +192,7 @@ class CopyAheadTreeView:
 
 
 class PythonTreeCoreCopyAheadView(CopyAheadTreeView):
-    """The view of the Python tree core, which reads its nodes directly."""
+    """The view of the Python tree core, which walks its nodes directly."""
 
     def __init__(self, cache: UnifiedRadixCache) -> None:
         self._core: UnifiedTreeCore = cache.tree_core
@@ -194,95 +204,139 @@ class PythonTreeCoreCopyAheadView(CopyAheadTreeView):
         # host-only; ties go to the earlier access, as nodes compare.
         return (self._full._device_eviction_key(node), node.last_access_time)
 
-    def evictable_device_leaves(self) -> list[tuple[Any, NodeId]]:
-        return [(self._device_key(n), n.id) for n in self._core.evictable_device_leaves]
-
-    def device_victim_parent(
-        self, node_id: NodeId
-    ) -> Optional[tuple[Any, NodeId, list[NodeId]]]:
-        parent = self._core.node_by_id(node_id).parent
-        if (
-            parent is None
-            or parent is self._core.root_node
-            or parent.evicted
-            or any(cd.lock_ref > 0 for cd in parent.component_data)
+    def _entry(
+        self, node: UnifiedTreeNode, full_tokens: int, swa_host: bool
+    ) -> WindowEntry:
+        if node.write_through_pending_id is not None:
+            action = CopyAheadAction.SKIP
+        elif node.backuped:
+            action = CopyAheadAction.PIN
+        elif swa_host and self._core.lru_lists[ComponentType.SWA].skips_host_backup(
+            node
         ):
-            return None
-        device_children = [
-            child.id
-            for child in parent.children.values()
-            if child.component_data[BASE_COMPONENT_TYPE].value is not None
-        ]
-        return self._device_key(parent), parent.id, device_children
+            # A stale window's Full copy would carry no SWA, and once a match
+            # revives it, its eviction skips backuped nodes; the eviction backs
+            # it up instead.
+            action = CopyAheadAction.SKIP
+        else:
+            action = CopyAheadAction.COPY
+        unbacked = 0
+        if action is CopyAheadAction.COPY and swa_host:
+            unbacked = sum(
+                len(n.component_data[ComponentType.SWA].value)
+                for n in self._swa._collect_unbacked_swa_nodes(node)
+            )
+        return WindowEntry(node.id, full_tokens, action, unbacked)
 
-    def full_device_tokens(self, node_id: NodeId) -> Optional[int]:
-        value = self._core.node_by_id(node_id).component_data[BASE_COMPONENT_TYPE].value
-        return None if value is None else len(value)
-
-    def swa_lru_tail(self) -> Optional[NodeId]:
-        node = self._core.lru_lists[ComponentType.SWA].get_lru_no_lock()
-        return None if node is None else node.id
-
-    def swa_lru_prev(self, node_id: NodeId) -> Optional[NodeId]:
-        node = self._core.lru_lists[ComponentType.SWA].get_prev_no_lock(
-            self._core.node_by_id(node_id)
+    def _joins_device_walk(self, node: Optional[UnifiedTreeNode]) -> bool:
+        return not (
+            node is None
+            or node is self._core.root_node
+            or node.evicted
+            or any(cd.lock_ref > 0 for cd in node.component_data)
         )
-        return None if node is None else node.id
 
-    def swa_order_entry(self, node_id: NodeId) -> Optional[tuple[int, int, bool]]:
+    def full_window(self, budget: int, *, swa_host: bool) -> WindowWalk:
+        core = self._core
+        heap = [(self._device_key(n), n.id) for n in core.evictable_device_leaves]
+        heapq.heapify(heap)
+        taken: set[int] = set()
+        covered = 0
+        batch: list[WindowEntry] = []
+        while heap and covered < budget:
+            _, node_id = heapq.heappop(heap)
+            if node_id in taken:
+                continue
+            taken.add(node_id)
+            node = core.node_by_id(node_id)
+            value = node.component_data[BASE_COMPONENT_TYPE].value
+            if value is None:
+                continue
+            covered += len(value)
+            if covered > budget:
+                # Crossing the window's end: left to the synchronous backup.
+                break
+            entry = self._entry(node, len(value), swa_host)
+            batch.append(entry)
+            if entry.action is CopyAheadAction.COPY:
+                yield batch
+                batch = []
+            # The parent is the next victim once its last device child is gone;
+            # read after the copy, whose lock keeps it waiting.
+            parent = node.parent
+            if self._joins_device_walk(parent) and all(
+                child.id in taken
+                for child in parent.children.values()
+                if child.component_data[BASE_COMPONENT_TYPE].value is not None
+            ):
+                heapq.heappush(heap, (self._device_key(parent), parent.id))
+        yield batch
+
+    def swa_window(
+        self, budget: int, *, swa_host: bool, pinned: AbstractSet[NodeId]
+    ) -> WindowWalk:
         # Mirrors SWAComponent._evict_device_next_node: the eviction backs up an
-        # internal node only for a window it would copy.
-        node = self._core.node_by_id(node_id)
-        cd = node.component_data[ComponentType.SWA]
-        full_value = node.component_data[BASE_COMPONENT_TYPE].value
-        if cd.value is None or full_value is None:
-            return None
-        backed_up_by_eviction = node in self._core.evictable_device_leaves or (
-            cd.host_value is None
-            and not node.backuped
-            and self._swa.needs_incremental_backup(node)
+        # evictable Full device leaf, or an internal node only for a window it
+        # would copy.
+        lru = self._core.lru_lists[ComponentType.SWA]
+        covered = 0
+        batch: list[WindowEntry] = []
+        node = lru.get_lru_no_lock()
+        while node is not None and covered < budget:
+            cd = node.component_data[ComponentType.SWA]
+            full_value = node.component_data[BASE_COMPONENT_TYPE].value
+            if cd.value is not None and full_value is not None:
+                backed_up_by_eviction = node in self._core.evictable_device_leaves or (
+                    cd.host_value is None
+                    and not node.backuped
+                    and self._swa.needs_incremental_backup(node)
+                )
+                fits = covered + len(full_value) <= budget
+                if fits and (backed_up_by_eviction or node.id in pinned):
+                    covered += len(full_value)
+                    entry = self._entry(node, len(full_value), swa_host)
+                    batch.append(entry)
+                    if entry.action is CopyAheadAction.COPY:
+                        yield batch
+                        batch = []
+                else:
+                    covered += len(cd.value)
+            node = lru.get_prev_no_lock(node)
+        yield batch
+
+    def release_status(
+        self, node_ids: list[NodeId]
+    ) -> tuple[list[NodeId], list[NodeId]]:
+        removed, evicted = [], []
+        for node_id in node_ids:
+            try:
+                node = self._core.node_by_id(node_id)
+            except KeyError:
+                removed.append(node_id)
+                continue
+            if node.evicted:
+                evicted.append(node_id)
+        return removed, evicted
+
+    def pin_full_host(self, node_ids: list[NodeId]) -> list[DecLockRefParams]:
+        skipped = tuple(
+            c.component_type
+            for c in self._core.components
+            if c.component_type != BASE_COMPONENT_TYPE
         )
-        return len(cd.value), len(full_value), backed_up_by_eviction
-
-    def is_removed(self, node_id: NodeId) -> bool:
-        try:
-            self._core.node_by_id(node_id)
-        except KeyError:
-            return True
-        return False
-
-    def is_device_evicted(self, node_id: NodeId) -> bool:
-        return self._core.node_by_id(node_id).evicted
+        return [
+            self._full.acquire_component_lock(
+                node=self._core.node_by_id(node_id),
+                result=IncLockRefResult(
+                    node_id=node_id, skipped_lock_components=skipped
+                ),
+                lock_host=True,
+            ).to_dec_params()
+            for node_id in node_ids
+        ]
 
     def write_through_pending_id(self, node_id: NodeId) -> Optional[int]:
         return self._core.node_by_id(node_id).write_through_pending_id
-
-    def skips_host_backup(self, node_id: NodeId) -> bool:
-        return self._core.lru_lists[ComponentType.SWA].skips_host_backup(
-            self._core.node_by_id(node_id)
-        )
-
-    def unbacked_swa_tokens(self, node_id: NodeId) -> int:
-        return sum(
-            len(n.component_data[ComponentType.SWA].value)
-            for n in self._swa._collect_unbacked_swa_nodes(
-                self._core.node_by_id(node_id)
-            )
-        )
-
-    def pin_full_host(self, node_id: NodeId) -> DecLockRefParams:
-        node = self._core.node_by_id(node_id)
-        result = IncLockRefResult(
-            node_id=node_id,
-            skipped_lock_components=tuple(
-                c.component_type
-                for c in self._core.components
-                if c.component_type != BASE_COMPONENT_TYPE
-            ),
-        )
-        return self._full.acquire_component_lock(
-            node=node, result=result, lock_host=True
-        ).to_dec_params()
 
     @contextmanager
     def keep_write_horizon(self, node_id: NodeId) -> Iterator[None]:
@@ -296,7 +350,7 @@ class PythonTreeCoreCopyAheadView(CopyAheadTreeView):
             node.write_horizon = horizon
 
 
-# Tree-core type -> the view the copy-ahead walk reads it through.
+# Tree-core type -> the view that walks its window.
 _VIEW_FACTORIES: dict[type, Callable[[UnifiedRadixCache], CopyAheadTreeView]] = {
     UnifiedTreeCore: PythonTreeCoreCopyAheadView
 }
@@ -344,6 +398,8 @@ class WriteBackCopyAhead:
         # node id -> host lock receipt, held while the copied node is on device
         # and inside the window.
         self._host_locks: dict[int, DecLockRefParams] = {}
+        # Victims to pin before the next copy or at the end of the walk.
+        self._pins_due: list[int] = []
         self.num_backups = 0
         self.num_tokens = 0
 
@@ -427,16 +483,19 @@ class WriteBackCopyAhead:
     def _release_host_locks(self, *, window: Optional[set[int]]) -> None:
         """Unpin copies whose node left the device and, given the walked
         ``window``, landed copies whose node is outside it."""
+        if not self._host_locks:
+            return
+        removed, evicted = self.view.release_status(list(self._host_locks))
+        for node_id in removed:
+            del self._host_locks[node_id]
+        evicted = set(evicted)
         for node_id, params in list(self._host_locks.items()):
-            if self.view.is_removed(node_id):
-                del self._host_locks[node_id]
-                continue
             outside = (
                 window is not None
                 and node_id not in window
                 and node_id not in self._pending
             )
-            if outside or self.view.is_device_evicted(node_id):
+            if outside or node_id in evicted:
                 self._cache.dec_host_lock_ref(node_id, params)
                 del self._host_locks[node_id]
 
@@ -448,74 +507,45 @@ class WriteBackCopyAhead:
     def _inflight(self, *, swa: bool) -> int:
         return self._inflight_tokens[swa]
 
+    def _swa_host(self) -> bool:
+        cache = self._cache
+        return cache.is_swa_enabled and cache.tree_core.has_swa_host_pool
+
     def _cover_full(self, *, budget: int, window: set[int]) -> None:
-        view = self.view
-        heap = view.evictable_device_leaves()
-        heapq.heapify(heap)
-        taken: set[int] = set()
-        covered = 0
-        while heap and covered < budget:
-            _, node_id = heapq.heappop(heap)
-            if node_id in taken:
-                continue
-            taken.add(node_id)
-            tokens = view.full_device_tokens(node_id)
-            if tokens is None:
-                continue
-            covered += tokens
-            if covered > budget:
-                # Crossing the window's end: left to the synchronous backup.
-                break
-            window.add(node_id)
-            self._keep_copied(node_id, swa=False)
-            # The parent is the next victim once its last device child is gone.
-            parent = view.device_victim_parent(node_id)
-            if parent is not None and all(c in taken for c in parent[2]):
-                heapq.heappush(heap, parent[:2])
+        walk = self.view.full_window(budget, swa_host=self._swa_host())
+        self._cover(walk, swa=False, window=window)
 
     def _cover_swa(self, *, budget: int, window: set[int]) -> None:
-        # Mirrors SWAComponent._evict_device_next_node. Copied or pinned nodes
-        # count Full tokens; the rest, and candidates too large to fit, count SWA.
-        view = self.view
-        covered = 0
-        node_id = view.swa_lru_tail()
-        while node_id is not None and covered < budget:
-            entry = view.swa_order_entry(node_id)
-            if entry is not None:
-                swa_tokens, full_tokens, backed_up_by_eviction = entry
-                candidate = backed_up_by_eviction or node_id in self._host_locks
-                if candidate and covered + full_tokens <= budget:
-                    covered += full_tokens
-                    window.add(node_id)
-                    self._keep_copied(node_id, swa=True)
-                else:
-                    covered += swa_tokens
-            node_id = view.swa_lru_prev(node_id)
+        walk = self.view.swa_window(
+            budget, swa_host=self._swa_host(), pinned=self._host_locks.keys()
+        )
+        self._cover(walk, swa=True, window=window)
 
-    def _keep_copied(self, node_id: int, *, swa: bool) -> None:
-        """Pin the node's host copy, copying it first if it has none and the
+    def _cover(self, walk: WindowWalk, *, swa: bool, window: set[int]) -> None:
+        with closing(walk):
+            for batch in walk:
+                for entry in batch:
+                    window.add(entry.node_id)
+                    self._keep_copied(entry, swa=swa)
+        self._pin_due()
+
+    def _keep_copied(self, entry: WindowEntry, *, swa: bool) -> None:
+        """Pin the victim's host copy, copying it first when it has none and the
         order's copies in flight stay within its cap."""
-        view = self.view
-        if (
-            node_id in self._host_locks
-            or view.write_through_pending_id(node_id) is not None
-        ):
+        node_id = entry.node_id
+        if node_id in self._host_locks or entry.action is CopyAheadAction.SKIP:
             return
-        cache = self._cache
-        if not cache.tree_core.is_backuped(node_id):
-            swa_host = cache.is_swa_enabled and cache.tree_core.has_swa_host_pool
-            # A stale window's Full copy would carry no SWA, and once a match revives
-            # it, its eviction skips backuped nodes; the eviction backs it up instead.
-            if swa_host and view.skips_host_backup(node_id):
+        if entry.action is CopyAheadAction.COPY:
+            if self._inflight(swa=swa) + entry.full_tokens > self._caps[swa]:
                 return
-            full_tokens = view.full_device_tokens(node_id)
-            if self._inflight(swa=swa) + full_tokens > self._caps[swa]:
-                return
-            if swa_host:
-                self._reserve_swa_host(node_id)
+            # Pinned before the copy allocates host slots, so its host
+            # eviction cannot take them.
+            self._pin_due()
+            if self._swa_host():
+                self._reserve_swa_host(entry.unbacked_swa_tokens)
             # Locked until the ack, like a write-through backup, so no eviction
             # frees pages the DMA still reads; the ack releases the lock.
-            written = cache._execute_and_commit_kv_backup(
+            written = self._cache._execute_and_commit_kv_backup(
                 BackupKV(node_ids=[node_id]), write_back=False
             )
             if written is None:
@@ -528,14 +558,18 @@ class WriteBackCopyAhead:
             self.num_tokens += written
         # Pinned while in the window: host pressure must not reclaim a copy the
         # next eviction is about to need.
-        self._host_locks[node_id] = view.pin_full_host(node_id)
+        self._pins_due.append(node_id)
 
-    def _reserve_swa_host(self, node_id: int) -> None:
-        cache = self._cache
-        needed = self.view.unbacked_swa_tokens(node_id)
-        pool = cache.host_pool_group.get_pool(PoolName.SWA)
+    def _pin_due(self) -> None:
+        if not self._pins_due:
+            return
+        node_ids, self._pins_due = self._pins_due, []
+        self._host_locks.update(zip(node_ids, self.view.pin_full_host(node_ids)))
+
+    def _reserve_swa_host(self, needed: int) -> None:
+        pool = self._cache.host_pool_group.get_pool(PoolName.SWA)
         if needed and pool.available_size() < needed:
-            cache.evict_host(num_tokens=needed, component_type=ComponentType.SWA)
+            self._cache.evict_host(num_tokens=needed, component_type=ComponentType.SWA)
 
 
 def attach_copy_ahead(
