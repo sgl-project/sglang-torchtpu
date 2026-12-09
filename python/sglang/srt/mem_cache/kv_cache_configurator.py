@@ -786,16 +786,13 @@ class KVCacheConfigurator:
 
     @property
     def swa_alloc_page_size(self) -> int:
-        """The SWA sub-allocator's page, in allocator locations: the full
-        allocator's page unless a platform or model pages the window pool
-        finer (it must divide the full page).
-
-        An override that pages finer must also serve the window layers with an
-        attention backend that looks up each window page through its own
-        ``full_to_swa_index_mapping`` slot; the TPU RPA backend under DCP looks
-        one up per DCP-widened page.
-        """
-        return get_schedule().page_size * self.swa_widening
+        """The SWA sub-allocator's page, in allocator locations: what
+        ``SRTPlatform.swa_window_page_size`` answers for the configured
+        attention backends, the full allocator's page by default."""
+        return current_platform.swa_window_page_size(
+            attention_backends=attention_backends(),
+            full_page_size=get_schedule().page_size * self.swa_widening,
+        )
 
     def _check_finer_swa_page(self, swa_page_size: int) -> None:
         """Refuse what a window page finer than the full page does not handle.

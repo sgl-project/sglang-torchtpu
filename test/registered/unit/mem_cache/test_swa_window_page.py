@@ -30,6 +30,7 @@ from sglang.srt.mem_cache.common import free_kv_row_segments
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.pool_configurator import SWARequestCapPoolConfigurator
+from sglang.srt.platforms.interface import SRTPlatform
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -368,6 +369,45 @@ class TestSWAWindowPage(CustomTestCase):
             )
         self.assertEqual(alloc.full_available_size(), FULL_TOKENS)
         self.assertEqual(alloc.swa_available_size(), SWA_TOKENS)
+
+    def test_window_page_is_the_platform_answer_for_the_backend_pair(self):
+        """The window page comes from SRTPlatform.swa_window_page_size, asked
+        with the configured (prefill, decode) backends; the base platform keeps
+        the full page, so only an override for its own backend pages finer."""
+        calls = []
+
+        def swa_window_page_size(*, attention_backends, full_page_size):
+            calls.append((attention_backends, full_page_size))
+            return full_page_size // 4
+
+        configurator = object.__new__(kvc_module.KVCacheConfigurator)
+        with (
+            mock.patch.object(
+                kvc_module,
+                "current_platform",
+                SimpleNamespace(swa_window_page_size=swa_window_page_size),
+            ),
+            mock.patch.object(
+                kvc_module, "attention_backends", lambda: ("prefill", "decode")
+            ),
+            mock.patch.object(
+                kvc_module, "get_schedule", lambda: SimpleNamespace(page_size=PAGE)
+            ),
+            mock.patch.object(
+                kvc_module.KVCacheConfigurator,
+                "swa_widening",
+                new_callable=mock.PropertyMock,
+                return_value=4,
+            ),
+        ):
+            self.assertEqual(configurator.swa_alloc_page_size, PAGE)
+        self.assertEqual(calls, [(("prefill", "decode"), 4 * PAGE)])
+        self.assertEqual(
+            SRTPlatform.swa_window_page_size(
+                None, attention_backends=("prefill", "decode"), full_page_size=64
+            ),
+            64,
+        )
 
     def test_window_page_must_divide_the_full_page(self):
         self.assertEqual(window_page_size_of(_allocator(swa_page_size=None)), PAGE)

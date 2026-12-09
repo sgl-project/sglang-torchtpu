@@ -537,6 +537,19 @@ class SRTPlatform(DeviceMixin):
         """The page count a window pool sized from a request cap rounds up to."""
         return 1
 
+    def swa_window_page_size(
+        self, *, attention_backends: tuple, full_page_size: int
+    ) -> int:
+        """The hybrid-SWA window sub-allocator's page, in allocator locations.
+
+        Return a page finer than ``full_page_size`` (it must divide it) only when
+        every backend in ``attention_backends`` (the prefill, decode pair) looks up
+        each window page through its own ``full_to_swa_index_mapping`` slot. A
+        backend that reads one slot per full page, such as the in-tree TPU RPA
+        backend, serves wrong window KV under a finer page.
+        """
+        return full_page_size
+
     # ------------------------------------------------------------------
     # Initialization
     # ------------------------------------------------------------------
