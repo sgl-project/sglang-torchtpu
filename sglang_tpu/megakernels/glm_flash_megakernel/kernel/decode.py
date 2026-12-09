@@ -2605,6 +2605,8 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                     axis=0,
                 )
 
+            qpar = [0]
+
             def share_queries(b):
                 """CP: every chip's absorbed queries for request b (per-request exchange)."""
                 cpqsrc[...] = q_absorbed(b).astype(BF16)
@@ -2615,7 +2617,8 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                     "patqs" in MK_ABL
                 ):  # debug: small identical-per-block stamp (no overflow)
                     cpqsrc[...] = ((me * 10 + rowi).astype(F32) * 0.001).astype(BF16)
-                return cp_exchange(lambda d: cpqsrc, cpq, 0)
+                qpar[0] = cp_exchange(lambda d: cpqsrc, cpq, 0)
+                return qpar[0]
 
             def online_step(q_bf, carry, kvt_b, allowed):
                 m_o, l_o, a_o = carry
@@ -3204,6 +3207,17 @@ def build(spec, layout, cfg: KernelConfig, slab: SlabIndex):
                     @pl.when(b == 0)
                     def _():
                         o_nkv[d_i, pl.ds(0, 1), pl.ds(0, PR)] = out.astype(BF16)
+
+                if (
+                    "dumpq" in MK_ABL
+                ):  # debug: received query slots (row 0) -> new-KV rows
+
+                    @pl.when(b == 0)
+                    def _():
+                        for d in range(tp):
+                            o_nkv[d_i, pl.ds(d // 2, 1), pl.ds((d % 2) * PR, PR)] = cpq[
+                                qpar[0], d, pl.ds(0, 1), pl.ds(0, PR)
+                            ]
 
                 return merge_partials(par)
 
