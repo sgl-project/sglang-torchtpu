@@ -54,12 +54,16 @@ def install_runtime_patches() -> None:
 
     from sglang_tpu.envs import envs
 
-    # The kernel's hooks come from the sglang.multimodal_gen.plugins entry
-    # point; a worker that enables it without them refuses to start.
+    # Each megakernel's hooks come from the sglang.multimodal_gen.plugins entry
+    # point; a worker that enables one without them refuses to start.
     if envs.SGLANG_TPU_ENABLE_H3_MEGAKERNEL.get():
         from sglang_tpu.multimodal_gen import hooks
 
         hooks.require_h3_megakernel_hooks()
+    if envs.SGLANG_TPU_ENABLE_WAN_MEGAKERNEL.get():
+        from sglang_tpu.multimodal_gen import hooks
+
+        hooks.require_wan_megakernel_hooks()
 
 
 def _wants_ulysses_overlap_flags() -> bool:
