@@ -11542,7 +11542,7 @@ def test_w77_lm_head_softcap_tn1024_par_dbc() -> None:
         for tp_sz, topo_name, v_sh in ((8, "tpu7x=2x2x1", 16384), (16, "tpu7x=2x2x2", 8192)):
             topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
             mesh_t = Mesh(np.array(topo.devices).reshape(tp_sz), ("model",))
-            for b_aot, exp_tn_aot in ((1, 1024), (384, 1024), (512, 512)):
+            for b_aot, exp_tn_aot in ((1, 1024), (384, 1024), (512, 1024)):
                 hlo = (
                     jax.jit(
                         jax.shard_map(
@@ -11939,6 +11939,223 @@ def test_w79_a3l_32k_entry_1k_2k_rope_own_16k_and_enorm_8k() -> None:
                 with jax._src.config.export_ignore_forward_compatibility(True):
                     m_ro = fn_ro.exported(*jro).mlir_module()
                 assert exp_ro in m_ro, (tp_sz, t_loc, exp_ro)
+
+        integration._build_entry_op.cache_clear()
+        integration._ops.cache_clear()
+
+
+def test_w80_lmh_2d_ck64_pair_uln_and_esc8k() -> None:
+    """Verify w80: LMH 2D/tail B>=512, TP16 CK64 paired sn2048, ULN tm512/1024, and ESC T=8K u256."""
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from sglang_tpu.muse_prefill_kernels import integration
+    from sglang_tpu.muse_prefill_kernels.attn_kernels import entry_exit, kernel_a3
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+    race_interp = pltpu.InterpretParams(
+        dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan"
+    )
+    real_pallas = pl.pallas_call
+    seen_kernels: list[tuple[str, tuple[str, ...] | None]] = []
+
+    def _interp_wrap(*args, **kwargs):
+        cp = kwargs.get("compiler_params")
+        seen_kernels.append((kwargs.get("name", ""), getattr(cp, "dimension_semantics", None)))
+        kwargs["interpret"] = race_interp
+        return real_pallas(*args, **kwargs)
+
+    # 1. CPU eager+race+NaN Interpret 0-ULP parity for LMH 2D/tail (B=512, 768, 1024, 1536, 1537, 2048).
+    rng = np.random.default_rng(8001)
+    w_lm = jnp.asarray((rng.standard_normal((256, 2048)) * 0.05).astype(np.float32), jnp.float8_e4m3fn)
+    s_lm = jnp.asarray(rng.uniform(0.01, 0.05, (1, 2048)).astype(np.float32), jnp.float32)
+    for b_sz, exp_name, exp_sem in (
+        (512, "pallas_fp8_lm_head_softcap_m512_tn1024", ("parallel",)),
+        (768, "pallas_fp8_lm_head_softcap_bm384_m768_tn1024", ("parallel", "parallel")),
+        (1024, "pallas_fp8_lm_head_softcap_bm512_m1024_tn1024", ("parallel", "parallel")),
+        (1536, "pallas_fp8_lm_head_softcap_bm512_m1536_tn1024", ("parallel", "parallel")),
+        (1537, "pallas_fp8_lm_head_softcap_m8_tn1024", ("parallel",)),
+        (2048, "pallas_fp8_lm_head_softcap_bm512_m2048_tn1024", ("parallel", "parallel")),
+    ):
+        x_lm = jnp.asarray((rng.standard_normal((b_sz, 256)) * 0.5).astype(np.float32), jnp.bfloat16)
+        seen_kernels.clear()
+        with mock.patch.object(pl, "pallas_call", _interp_wrap), jax.default_device(jax.devices("cpu")[0]):
+            if b_sz <= 512:
+                ref_lm = jax.block_until_ready(entry_exit.pallas_fp8_lm_head_softcap(x_lm, w_lm, s_lm, tn=512))
+            else:
+                ref_lm = jax.block_until_ready(
+                    jnp.concatenate(
+                        [
+                            entry_exit.pallas_fp8_lm_head_softcap(x_lm[i : min(i + 512, b_sz)], w_lm, s_lm, tn=512)
+                            for i in range(0, b_sz, 512)
+                        ],
+                        axis=0,
+                    )
+                )
+            seen_kernels.clear()
+            cand_lm = jax.block_until_ready(entry_exit.pallas_fp8_lm_head_softcap(x_lm, w_lm, s_lm))
+        np.testing.assert_array_equal(
+            np.asarray(jax.lax.bitcast_convert_type(cand_lm, jnp.uint32)),
+            np.asarray(jax.lax.bitcast_convert_type(ref_lm, jnp.uint32)),
+        )
+        assert any(n == exp_name and sem == exp_sem for n, sem in seen_kernels), (b_sz, seen_kernels)
+
+    # 2. CPU eager+race+NaN Interpret 0-ULP parity for TP=16 CK64 paired (q_local=512, sub_n=2048).
+    mesh_16 = Mesh(np.array(jax.devices("cpu")[:16]), ("model",))
+    q3_ck64 = jax.device_put(
+        jnp.asarray(rng.standard_normal((16, 16, 64, 512)) * 0.25, jnp.float8_e4m3fn),
+        NamedSharding(mesh_16, P("model", None, None, None)),
+    )
+    g2_ck64 = jax.device_put(
+        jnp.asarray(rng.standard_normal((16, 64, 8192)) * 0.25, jnp.bfloat16),
+        NamedSharding(mesh_16, P("model", None, None)),
+    )
+    wo_ck64 = jax.device_put(
+        jnp.asarray(rng.standard_normal((8192, 2048)) * 0.1, jnp.float8_e4m3fn),
+        NamedSharding(mesh_16, P()),
+    )
+    ws_ck64 = jax.device_put(
+        jnp.asarray(rng.uniform(0.01, 0.05, (1, 2048)), jnp.float32),
+        NamedSharding(mesh_16, P()),
+    )
+
+    def _cmp_ck64_pair(q4, g3, wo, wosc):
+        q3, g2 = q4[0], g3[0]
+        a_3d = jax.lax.all_to_all(q3, "model", split_axis=0, concat_axis=0, tiled=True).reshape(16, 64, 512)
+        q_fp8 = kernel_a3.pallas_ulysses_gate_fuse(a_3d, g2, input_is_prescaled=True)
+        ref = kernel_a3.pallas_ulysses_wo_local(q_fp8, wo, wosc)
+        cand = entry_exit.pallas_ulysses_xor_a2a_gate_wo_ck64(q3, g2, wo, wosc, tp_axis="model")
+        return ref[None], cand[None]
+
+    with (
+        mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+        mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
+        tpu_info_for_cpu_export(),
+        mock.patch.object(pl, "pallas_call", _interp_wrap),
+        jax.default_device(jax.devices("cpu")[0]),
+    ):
+        ref_p, cand_p = jax.block_until_ready(
+            jax.shard_map(
+                _cmp_ck64_pair,
+                mesh=mesh_16,
+                in_specs=(P("model", None, None, None), P("model", None, None), P(), P()),
+                out_specs=(P("model", None, None), P("model", None, None)),
+                check_vma=False,
+            )(q3_ck64, g2_ck64, wo_ck64, ws_ck64)
+        )
+    np.testing.assert_array_equal(
+        np.asarray(jax.lax.bitcast_convert_type(cand_p, jnp.uint16)),
+        np.asarray(jax.lax.bitcast_convert_type(ref_p, jnp.uint16)),
+    )
+
+    # 3. CPU eager+race+NaN Interpret 0-ULP parity for ULN tm512/1024/2048 and ESC T=8192 (u256).
+    for c_tok, exp_tm in ((4096, 512), (8192, 1024), (32768, 2048)):
+        raw_u = jnp.asarray((rng.standard_normal((c_tok, 128)) * 0.5).astype(np.float32), jnp.bfloat16)
+        seen_kernels.clear()
+        with mock.patch.object(pl, "pallas_call", _interp_wrap), jax.default_device(jax.devices("cpu")[0]):
+            ref_u = jax.block_until_ready(kernel_a3.pallas_ulysses_norm_fp8_for_rev_a2a(raw_u, tm=2048 if c_tok < 32768 else 1024))
+            seen_kernels.clear()
+            cand_u = jax.block_until_ready(kernel_a3.pallas_ulysses_norm_fp8_for_rev_a2a(raw_u))
+        np.testing.assert_array_equal(
+            np.asarray(jax.lax.bitcast_convert_type(cand_u, jnp.uint8)),
+            np.asarray(jax.lax.bitcast_convert_type(ref_u, jnp.uint8)),
+        )
+        assert any(n.endswith(f"_tm{exp_tm}") for n, _ in seen_kernels), (c_tok, seen_kernels)
+
+    mesh_8 = Mesh(np.array(jax.devices("cpu")[:8]), ("model",))
+    ids_8k = rng.integers(-4, 512 + 4, size=(8192,), dtype=np.int32)
+    emb_8k = (rng.standard_normal((8 * 512, 1024)) * 0.1).astype(np.float32)
+    ids_j = jax.device_put(jnp.asarray(np.tile(ids_8k, 8)), NamedSharding(mesh_8, P("model")))
+    emb_j = jax.device_put(jnp.asarray(emb_8k, jnp.bfloat16), NamedSharding(mesh_8, P("model")))
+    with (
+        mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+        mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
+        mock.patch.object(pl, "pallas_call", _interp_wrap),
+        jax.default_device(jax.devices("cpu")[0]),
+    ):
+        ref_8k, cand_8k = jax.block_until_ready(
+            jax.shard_map(
+                lambda ii, e: (
+                    entry_exit.sp_entry_col_a2a(ii, e, org_vocab_size=512, start_is_zero=True, tp_axis="model", async_a2a=False, stream_bf16=True),
+                    entry_exit.sp_entry_col_a2a(ii, e, org_vocab_size=512, start_is_zero=True, tp_axis="model", async_a2a=True, stream_bf16=True),
+                ),
+                mesh=mesh_8,
+                in_specs=(P("model"), P("model")),
+                out_specs=(P("model"), P("model")),
+                check_vma=False,
+            )(ids_j, emb_j)
+        )
+    np.testing.assert_array_equal(
+        np.asarray(jax.lax.bitcast_convert_type(cand_8k, jnp.uint16)),
+        np.asarray(jax.lax.bitcast_convert_type(ref_8k, jnp.uint16)),
+    )
+
+    # 4. TPU7x AOT compile checks for LMH B=512..2048 (proving B>=1536 38M VMEM OOM is resolved).
+    with (
+        mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+        mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
+        tpu_info_for_cpu_export(),
+    ):
+        for tp_sz, topo_name, v_sh in ((8, "tpu7x=2x2x1", 16384), (16, "tpu7x=2x2x2", 8192)):
+            topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+            mesh_t = Mesh(np.array(topo.devices).reshape(tp_sz), ("model",))
+            for b_aot, exp_sub in (
+                (512, "m512_tn1024"),
+                (768, "bm384_m768_tn1024"),
+                (896, "m896_tn1024"),
+                (1024, "bm512_m1024_tn1024"),
+                (1536, "bm512_m1536_tn1024"),
+                (2048, "bm512_m2048_tn1024"),
+            ):
+                hlo = (
+                    jax.jit(
+                        jax.shard_map(
+                            lambda x, w, s: entry_exit.pallas_fp8_lm_head_softcap(x, w, s[0]),
+                            mesh=mesh_t,
+                            in_specs=(P("model"), P("model"), P("model")),
+                            out_specs=P("model"),
+                            check_vma=False,
+                        )
+                    )
+                    .trace(
+                        jax.ShapeDtypeStruct((tp_sz * b_aot, 8192), jnp.bfloat16),
+                        jax.ShapeDtypeStruct((tp_sz * 8192, v_sh), jnp.float8_e4m3fn),
+                        jax.ShapeDtypeStruct((tp_sz, 1, v_sh), jnp.float32),
+                    )
+                    .lower(lowering_platforms=("tpu",))
+                    .compile()
+                    .as_text()
+                )
+                assert exp_sub in hlo, (tp_sz, b_aot, exp_sub)
+
+            hlo_24k = (
+                jax.jit(
+                    jax.shard_map(
+                        lambda q, g, w, s: entry_exit.pallas_ulysses_xor_a2a_gate_wo_large(
+                            q.reshape(tp_sz, 24576, 8192 // tp_sz), g, w, s[0], tp_axis="model"
+                        ),
+                        mesh=mesh_t,
+                        in_specs=(P("model"), P("model"), P("model"), P("model")),
+                        out_specs=P("model"),
+                        check_vma=False,
+                    )
+                )
+                .trace(
+                    jax.ShapeDtypeStruct((tp_sz * tp_sz * 24576, 8192 // tp_sz), jnp.float8_e4m3fn),
+                    jax.ShapeDtypeStruct((tp_sz * 24576, 8192), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((tp_sz * 8192, 8192), jnp.float8_e4m3fn),
+                    jax.ShapeDtypeStruct((tp_sz, 1, 8192), jnp.float32),
+                )
+                .lower(lowering_platforms=("tpu",))
+                .compile()
+                .as_text()
+            )
+            assert "pallas_ulysses_xor_a2a_gate_wo_mc512_ck24576_bn8192" in hlo_24k, tp_sz
 
         integration._build_entry_op.cache_clear()
         integration._ops.cache_clear()

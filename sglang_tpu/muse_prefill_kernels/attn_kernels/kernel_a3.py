@@ -3978,10 +3978,15 @@ def pallas_ulysses_norm_fp8_for_rev_a2a(
     assert q_local % 128 == 0
     max_vmem_bytes = max(1, vmem_limit_mb - 4) * (1 << 20)
     bytes_per_row = 2 * q_local * (3 if quantize_fp8 else 4)
+    tm_req = (
+        512
+        if (tm == 2048 and c_tok <= 4096 and c_tok % 512 == 0)
+        else (1024 if (tm == 2048 and c_tok <= 16384 and c_tok % 1024 == 0) else tm)
+    )
     tm_eff = next(
         t
         for t in (2048, 1024, 512, 256, 128, 64, 32, 16, 8)
-        if t <= tm
+        if t <= tm_req
         and c_tok % t == 0
         and (t <= 512 or t * bytes_per_row <= max_vmem_bytes)
     )
