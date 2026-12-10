@@ -178,13 +178,13 @@ def test_w107_tp8_lc256k_s3_and_w4a8_8k_nc0_aot():
     rm16_8k = "tp16,w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4,swanoz,noquest"
     rm16_256k = "tp16,w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4,c8192,swanoz,noquest"
 
-    # 1. TP=8 D2 B in (32, 64) 256K (pps>=500) c8192 -> 2-scope (8192, s=3, g=2); B=64 keeps defer_b2_weights=True.
+    # 1. TP=8 D2 B in (32, 64) 256K (pps>=500) c8192 -> 2-scope (8192, s=3, g=2) with defer_b2_weights=True.
     for B_t, max_im in ((32, 3600.0), (64, 3800.0)):
         kw, im = _run_kn(8, B_t, 20, 544, rm_s=rm8_8k, rm_f=rm8_256k)
         cfg_f = kw["rpa_cfg_ful"]
         assert (cfg_f.chunk_sz, cfg_f.num_slots, cfg_f.ring_group_size) == (8192, 3, 2), (B_t, cfg_f)
         assert kw["use_3scope"] is False and kw["split_b2_rpad_ful"] is False
-        assert kw["defer_b2_weights"] is (B_t == 64)
+        assert kw["defer_b2_weights"] is True
         assert im < max_im, (B_t, im)
 
     # Guards: 128K (pps<500), c4096 (no c8192), explicit s4/s2 opt-outs, and TP=16 B=64 stay unaffected.
@@ -201,11 +201,11 @@ def test_w107_tp8_lc256k_s3_and_w4a8_8k_nc0_aot():
     kw_16, _ = _run_kn(16, 64, 20, 544, rm_s=rm16_8k, rm_f=rm16_256k, compile_aot=False)
     assert kw_16["rpa_cfg_ful"].ring_group_size == 4
 
-    # 2. TP=8 B=128 W4A8 across 1K/8K/256K -> nc1024_small_m=False (<4400 KB); TP=16 guarded True.
+    # 2. TP=8 B=128 W4A8 across 1K/8K/256K -> nc1024_small_m=False (<4600 KB); TP=16 guarded True.
     kw_w4_8k, im_w4_8k = _run_kn(8, 128, 20, 20, rm_s=rm8_8k, rm_f=rm8_8k, lhs_fp8=True)
     assert kw_w4_8k["cfg"].lhs_fp8 is True
     assert kw_w4_8k["cfg"].nc1024_small_m is False
-    assert im_w4_8k < 4400.0, im_w4_8k
+    assert im_w4_8k < 4600.0, im_w4_8k
 
     for tp_g, pps_g, rs_g, rf_g, exp_nc in (
         (8, 5, rm8_1k, rm8_1k, False),

@@ -2440,15 +2440,15 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             else ("stream3" if rows <= 64 else "half_n")
         )
         kn_kw = {}
+        pps_chk_nc = max(
+            int(page_indices_swa.shape[0]), int(page_indices_full.shape[0])
+        ) // max(1, int(kv_lens.shape[0]))
         if hasattr(base_cfg, "nc1024_small_m"):
             # Wave-106/107: B=128 uses nc1024_small_m=False on TP=8 BF16 (all ctx: -343.2 us 1K,
             # -123.9 us 8K, -17.6 us & -200.5 KB 256K -> <4096 KB), TP=16 BF16 1K (pps<=5, with
             # u4g2 + SWA b4s3: -196.1 us -568.5 KB -> 4067 KB), and TP=8 W4A8 (lhs_fp8) 8K
             # (5 < pps < 64: -107.2..-124.8 us 11/15, -193.5 KB); TP=16 >=8K BF16, TP=8 W4A8
             # 1K/LC, TP=16 W4A8, and other batches stay nc1024_small_m=True.
-            pps_chk_nc = max(
-                int(page_indices_swa.shape[0]), int(page_indices_full.shape[0])
-            ) // max(1, int(kv_lens.shape[0]))
             is_w4a8_nc = bool(getattr(base_cfg, "lhs_fp8", False))
             b128_nc_off = (
                 rows == 128
@@ -2467,6 +2467,12 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 rows == 128
                 or (rows == 256 and world_size == 16 and bool(getattr(base_cfg, "lhs_fp8", False)))
                 or (rows == 384 and bool(getattr(base_cfg, "lhs_fp8", False)))
+                or (
+                    rows == 512
+                    and world_size == 8
+                    and bool(getattr(base_cfg, "lhs_fp8", False))
+                    and pps_chk_nc > 5
+                )
             )
             and (world_size == 16 or bool(getattr(base_cfg, "lhs_fp8", False)))
             and scale_block_kn >= 256
@@ -3207,7 +3213,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                     (has_shared_any and ((not kv_pack_dense2) or (sh_bkv_bytes > 6 * 1024**2) or any_quest))
                     or (rows == 128 and (not kv_pack_bd4))
                     or (
-                        rows == 64
+                        rows in (32, 64)
                         and kv_pack_dense2
                         and (not has_shared_any)
                         and (not any_quest)
