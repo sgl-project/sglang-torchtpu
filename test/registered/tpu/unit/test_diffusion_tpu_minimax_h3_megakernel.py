@@ -2196,12 +2196,14 @@ class TestMegakernelOptions(CustomTestCase):
             else:
                 self.assertIn("by margin 1.1, checked on each step's own peaks", on)
             (line,) = [line for line in logs if "static loop structure" in line]
-            self.assertIn("(at 4864, 4992 rows a device", line)
+            self.assertIn("(at 4864, 4992, 5376, 5760 rows a device", line)
             for lever in flags:
-                self.assertIn(f"kernel lever {lever} at 4864 rows a device", line)
+                self.assertIn(
+                    f"kernel lever {lever} at 4864, 5376, 5760 rows a device", line
+                )
             self.assertIn(
                 "tiling bounds block_kv_compute=1024, block_kv_compute_online=512, "
-                "block_q=4864",
+                "block_q=4864; own tiling at 5376, 5760 rows a device",
                 line,
             )
 

@@ -1181,6 +1181,9 @@ def _log_structured(devices: int, options: Options) -> None:
             "tiling bounds "
             + ", ".join(f"{name}={value}" for name, value in options.tiling_overrides)
         )
+    own = sorted(rows for count, rows in stack_op.OWN_TILINGS if count == devices)
+    if own:
+        notes.append(f"own tiling at {', '.join(map(str, own))} rows a device")
     logger.info(
         "MiniMax H3 megakernel: static loop structure from each call's host "
         "live length: narrowed tail, cut key tile and dense walk (%s)",

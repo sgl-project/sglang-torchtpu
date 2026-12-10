@@ -635,6 +635,55 @@ class TestTiling(CustomTestCase):
                 self.assertGreaterEqual(rows * devices, 37757)
 
     @unittest.skipUnless(_HAS_TORCH, "needs torch (op imports pack)")
+    def test_r2v_rows_take_their_own_tiling(self):
+        # A 5 s R2V clip does not fit 4 chips' 4,864 rows: it pads to 5,760
+        # rows a device at 1344x768 and 5,376 at 1280x704. There the recipe's
+        # structured call takes OWN_TILINGS' one query tile a device (the
+        # overrides' block_q=4864 would cut 5,760 to 1,920), a structure in the
+        # dense walk and the structured levers; 4,864 rows keep the overrides.
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
+
+        config = ref.Config()
+        devices, _, levers, bounds = _CELLS[("g4", "adopted")]
+        overrides = op.parse_tiling(bounds)
+        levers = op.effective_levers(levers, vouched=True)
+        for rows, used, want in (
+            (5760, 45999, (640, 640, 5760, 3072, (1024, 512))),
+            (5376, 41263, (672, 448, 5376, 2048, (1024, 512))),
+        ):
+            with self.subTest(rows=rows):
+                self.assertEqual(
+                    tl.padded_rows(used, devices, op.ROWS_TILING, config),
+                    rows * devices,
+                )
+                structure = op.static_structure(
+                    used, devices, rows, config, levers, overrides
+                )
+                plan = op.call_plan(devices, rows, structure, levers, overrides, config)
+                fitted = plan.tiling.fit(config, rows, devices)
+                subs = tuple(
+                    tl.divisor(fitted.block_kv, compute, 16)
+                    for compute in (
+                        fitted.block_kv_compute,
+                        fitted.block_kv_compute_online,
+                    )
+                )
+                got = (
+                    fitted.qkv_rows,
+                    fitted.mlp_rows,
+                    fitted.block_q,
+                    fitted.block_kv,
+                    subs,
+                )
+                self.assertEqual(got, want)
+                self.assertGreater(structure, 0)
+                self.assertLess(rows * devices - structure, fitted.block_q)
+                for option in ("cut_kv_compute", "split_items", "sum_bounds"):
+                    self.assertTrue(plan.options.get(option), option)
+        plan = op.call_plan(devices, 4864, 37633, levers, overrides, config)
+        self.assertEqual(plan.tiling.fit(config, 4864, devices).block_q, 4864)
+
+    @unittest.skipUnless(_HAS_TORCH, "needs torch (op imports pack)")
     def test_query_tiles_across_devices(self):
         # split_q_tiles at 9,600 rows a device (the 2-chip cells): 3,840-row
         # query tiles whose 1,920-row halves sit on two devices; without it the
@@ -790,6 +839,52 @@ class TestStackInterpret(CustomTestCase):
                 )
                 self.assertFalse(raced)
                 self.assert_close(_errors(got, want))
+
+    @unittest.skipUnless(_HAS_TORCH, "needs torch (op imports pack)")
+    def test_own_tiling_runs_the_reference(self):
+        # A one-device shape in OWN_TILINGS: one 512-row query tile, 128-key
+        # tiles over 64 / 32-key sub-blocks whatever the overrides' block_q,
+        # with the structured levers; live lengths with and without a tail.
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
+
+        config = dataclasses.replace(_CONFIG, layers=2)
+        own = dataclasses.replace(
+            _TILING,
+            block_q=512,
+            block_kv=128,
+            block_kv_compute=64,
+            block_kv_compute_online=32,
+        )
+        levers = frozenset({"lean_cut", "split_items", "zero_ahead", "mask_scores"})
+        shape = (1, 512)
+        overrides = op.parse_tiling("block_q=256")
+        with (
+            patch.object(op, "OWN_TILINGS", {shape: own}),
+            patch.object(op, "STRUCTURED_SHAPES", frozenset({shape})),
+            patch.dict(op.LEVER_SHAPES, {lever: {shape} for lever in levers}),
+        ):
+            for used in (512, 450):
+                with self.subTest(used=used):
+                    structure = op.static_structure(
+                        used, 1, 512, config, levers, overrides, _TILING
+                    )
+                    plan = op.call_plan(
+                        1, 512, structure, levers, overrides, config, _TILING
+                    )
+                    self.assertEqual(plan.tiling, own)
+                    options = {
+                        key: value
+                        for key, value in plan.options.items()
+                        if key not in _LOSSLESS
+                    }
+                    got, want, _ = _run(
+                        rows=512,
+                        used=used,
+                        norm_scale=(0.3, 1.5),
+                        tiling=plan.tiling,
+                        **options,
+                    )
+                    self.assert_close(_errors(got, want))
 
 
 @unittest.skipUnless(_HAS_JAX, _SKIP)
@@ -1896,6 +1991,22 @@ class TestCompiledForTpu(CustomTestCase):
 
     def test_compiles_g1_adopted(self):
         self._compile(("g1", "adopted"))
+
+    def test_compiles_r2v_rows(self):
+        # The 4-chip recipe's vouched structured op at R2V's 5,760 and 5,376
+        # rows a device, for a 1344x768 / 1280x704 clip's live length.
+        for rows, used in ((5760, 45999), (5376, 41263)):
+            with self.subTest(rows=rows):
+                code = _SERVED_COMPILE.replace(
+                    "devices, rows, levers, bounds = t._CELLS[SERVED_CELL]",
+                    "devices, _, levers, bounds = t._CELLS[('g4', 'adopted')]"
+                    f"; rows = {rows}",
+                ).replace("37_749", str(used))
+                stdout = _in_fresh_process(1, code, timeout=1800)
+                _skip_or_fail(self, stdout)
+                self.assertIn("COMPILED", stdout)
+                result = json.loads(stdout.split("COMPILED ", 1)[1].splitlines()[0])
+                self.assertGreater(result["structure"], 0)
 
     def test_a_structure_lowers_to_the_static_program(self):
         # The Mosaic kernel (without source locations) of a traced live
