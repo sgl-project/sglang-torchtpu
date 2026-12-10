@@ -339,19 +339,29 @@ def pallas_fp8_lm_head_softcap(
     x_bf16: jax.Array,
     w_lm_fp8: jax.Array,
     w_lm_scale_2d: jax.Array,
-    tn: int = 512,
+    tn: int | None = None,
     vmem_limit_mb: int = 32,
 ) -> jax.Array:
     """Fused Pallas FP8 LM Head + `* 0.17677669529663687` + FP32 `20.0 * tanh(x / 20.0)`.
 
     Pads `B` to a multiple of 8 rows (`m_pad >= 8`) if needed so TPU MXU tiles align cleanly,
     keeps `x_bf16` resident in VMEM (`pl.BlockSpec((m_pad, 8192), lambda j: (0, 0))`),
-    streams `w_lm_fp8 [8192, V_shard]` in `(8192, tn)` tiles, and fuses the logit scale
+    streams `w_lm_fp8 [8192, V_shard]` in `(8192, tn)` tiles (defaulting to `tn=1024` when
+    `m_pad <= 384` and `V_shard % 1024 == 0`, else `512`), and fuses the logit scale
     and `tanh` softcap in VREGs before writing `fp32[B, V_shard]` to HBM.
     """
     b_orig, h_dim = x_bf16.shape
     _, v_shard = w_lm_fp8.shape
     m_pad = max(8, ((b_orig + 7) // 8) * 8)
+    if tn is None:
+        if m_pad <= 384 and v_shard >= 1024 and v_shard % 1024 == 0:
+            eff_tn = 1024
+        elif v_shard >= 512 and v_shard % 512 == 0:
+            eff_tn = 512
+        else:
+            eff_tn = v_shard
+    else:
+        eff_tn = tn
     if m_pad > b_orig:
         x_in = jnp.pad(x_bf16, ((0, m_pad - b_orig), (0, 0)))
     else:
@@ -367,18 +377,20 @@ def pallas_fp8_lm_head_softcap(
 
     out_padded = pl.pallas_call(
         _lm_head_kernel,
-        grid=(v_shard // tn,),
+        grid=(v_shard // eff_tn,),
         in_specs=[
             pl.BlockSpec((m_pad, h_dim), lambda j: (0, 0)),
-            pl.BlockSpec((h_dim, tn), lambda j: (0, j)),
-            pl.BlockSpec((1, tn), lambda j: (0, j)),
+            pl.BlockSpec((h_dim, eff_tn), lambda j: (0, j)),
+            pl.BlockSpec((1, eff_tn), lambda j: (0, j)),
         ],
-        out_specs=pl.BlockSpec((m_pad, tn), lambda j: (0, j)),
+        out_specs=pl.BlockSpec((m_pad, eff_tn), lambda j: (0, j)),
         out_shape=jax.ShapeDtypeStruct((m_pad, v_shard), jnp.float32),
         compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("arbitrary",),
+            dimension_semantics=("parallel",),
             vmem_limit_bytes=vmem_limit_mb * (1 << 20),
+            disable_bounds_checks=True,
         ),
+        name=f"pallas_fp8_lm_head_softcap_m{m_pad}_tn{eff_tn}",
     )(x_in, w_lm_fp8, w_lm_scale_2d)
     return out_padded[:b_orig]
 
@@ -416,7 +428,7 @@ def exit_v1_owner_gather_pallas_fp8_lm_head(
     w_lm_fp8: jax.Array,
     w_lm_scale_2d: jax.Array,
     tp_axis: str = "tp",
-    tn: int = 512,
+    tn: int | None = None,
 ) -> jax.Array:
     """Optimized SP Exit: Owner-rank `last_indices` gather -> tiny psum (<=512 KiB) -> B-row norm -> Pallas FP8 LM head."""
     t_shard = stream_final_shard.shape[0]
