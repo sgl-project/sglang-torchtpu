@@ -4,16 +4,15 @@
 Registered only when ``SGLANG_TPU_USE_FUSED_EP_MOE_V2=1``.
 
 prepare_tpu_fused_ep_moe_v2
-  Why: ``fused_ep_moe_v2`` consumes the 3-D channelwise FP8 expert weights that
-       ``Fp8MoEMethod.process_weights_after_loading`` produces, needs their
-       per-channel scales staged as owned 2-D ``float32`` base buffers, and
-       must build/cache its custom op outside Dynamo compilation.
-  How: AFTER ``DefaultModelLoader.postprocess_weights`` prepares eligible
-       ``Qwen2MoeSparseMoeBlock`` layers and marks their owning
-       ``ffn_boundary`` as pre-reduced.
+  Why: ``ModelRunner.load_model`` calls ``TpuSRTPlatform.post_load_model`` for
+       every serving loader (default, dummy, presharded, sharded-state, Run:AI),
+       but standalone callers of ``sglang.srt.model_loader.get_model`` bypass
+       ``ModelRunner``.
+  How: AFTER ``sglang.srt.model_loader.get_model`` prepares eligible
+       ``Qwen2MoeSparseMoeBlock`` layers on TPU (idempotent with
+       ``TpuSRTPlatform.post_load_model``).
   Upstream PR or issue: not filed (TPU-only kernel integration).
-  Remove when: core exposes a post-quant-processing platform loader hook and a
-       generic logits-taking MoE runner backend seam.
+  Remove when: ``get_model`` calls ``current_platform.post_load_model`` directly.
 
 forward_qwen_fused_ep_moe_v2
   Why: ``fused_ep_moe_v2`` scores router logits and runs top-k inside the
@@ -155,18 +154,17 @@ def replicate_qwen_shared_expert_mlp(
     return original(mlp, *args, **kwargs)
 
 
-def prepare_tpu_fused_ep_moe_v2(result: Any, model: Any, target_device: Any) -> Any:
-    """AFTER ``DefaultModelLoader.postprocess_weights``."""
-    if getattr(target_device, "type", None) == "tpu":
-        from sglang.srt.model_loader.loader import QuantizedRLModelLoader
-
-        if QuantizedRLModelLoader.is_reload_scenario(model):
-            return result
+def prepare_tpu_fused_ep_moe_v2(result: Any, *args: Any, **kwargs: Any) -> Any:
+    """AFTER ``sglang.srt.model_loader.get_model``."""
+    del args
+    device_config = kwargs.get("device_config")
+    device = getattr(device_config, "device", None)
+    if getattr(device, "type", device) == "tpu":
         from sglang_tpu.moe.pallas.fused_moe_v2_op import (
             prepare_model_for_fused_ep_moe_v2,
         )
 
-        prepare_model_for_fused_ep_moe_v2(model)
+        prepare_model_for_fused_ep_moe_v2(result)
     return result
 
 
@@ -219,7 +217,20 @@ def forward_qwen_fused_ep_moe_v2(
                 forward_batch=forward_batch,
                 defer_finalize=defer_finalize,
             )
-    elif (
+        return original(
+            moe,
+            hidden_states,
+            forward_batch=forward_batch,
+            defer_finalize=defer_finalize,
+        )
+    if getattr(moe, "is_nextn", False):
+        return original(
+            moe,
+            hidden_states,
+            forward_batch=forward_batch,
+            defer_finalize=defer_finalize,
+        )
+    if (
         getattr(moe, _REPLICATED_SHARED_ATTR, False)
         and int(getattr(moe, "tp_size", 1)) > 1
     ):
@@ -229,11 +240,12 @@ def forward_qwen_fused_ep_moe_v2(
             "prepared for fused_ep_moe_v2; running the stock forward would "
             "multiply shared_expert by tp_size in the outer all-reduce"
         )
-    return original(
-        moe,
-        hidden_states,
-        forward_batch=forward_batch,
-        defer_finalize=defer_finalize,
+    raise RuntimeError(
+        "Qwen2MoeSparseMoeBlock layer "
+        f"{getattr(moe, 'layer_id', '?')} was never prepared for fused_ep_moe_v2 "
+        "(SGLANG_TPU_USE_FUSED_EP_MOE_V2=1); ensure the model passed through "
+        "current_platform.post_load_model(model) or "
+        "prepare_model_for_fused_ep_moe_v2(model) before forward"
     )
 
 
@@ -271,7 +283,7 @@ def hook_specs() -> list[tuple]:
 
     specs = [
         (
-            "sglang.srt.model_loader.loader.DefaultModelLoader.postprocess_weights",
+            "sglang.srt.model_loader.get_model",
             prepare_tpu_fused_ep_moe_v2,
             HookType.AFTER,
         ),
