@@ -447,3 +447,40 @@ def test_tail_error_after_a_failed_rows_does_not_release_twice(monkeypatch):
     with pytest.raises(ValueError):
         _run_step(monkeypatch, FakeStaging(ticket), tail_error=ValueError("tail"))
     assert ticket.aborted == 1 and not hasattr(ticket, "consumer_failures")
+
+
+def test_an_exhausted_bucket_is_persistent_at_once(caplog):
+    """Two isolated misses can quarantine both slots of a bucket while other
+    buckets keep succeeding (resetting the consecutive count): a bucket with no
+    usable slot is persistent immediately, and the scheduler hook votes the
+    coordinated shutdown with that reason."""
+    hooks = _hooks()
+    hooks._PENDING_SHUTDOWN[0] = None
+    hooks._SHUTDOWN_LOGGED[0] = False
+    hooks._OUTSTANDING.clear()
+    guard = g.SplitStepGuard(null_rows=lambda t: ("NULL", t), persistent_after=3)
+    guard.failed(RuntimeError("held"), step=1, padded_tokens=8)
+    guard.rows(FakeTicket(), step=2, padded_tokens=16)  # another bucket succeeds
+    assert not guard.should_shutdown()
+    with caplog.at_level(logging.ERROR):
+        rows = guard.failed(
+            ess.BucketExhaustedError("every slot of bucket 8"), step=3, padded_tokens=8
+        )
+    assert rows == ("NULL", 8)
+    assert guard.should_shutdown() and guard.local_flag() & g.FLAG_PERSISTENT
+    assert "bucket 8 has no usable staging slot" in guard.shutdown_reason()
+    assert any(
+        "bucket_exhausted step=3 bucket=8" in r.getMessage() for r in caplog.records
+    )
+    # A later success does not clear it.
+    guard.rows(FakeTicket(), step=4, padded_tokens=16)
+    assert guard.should_shutdown()
+    g.register(guard)
+    sched = Scheduler([])
+    batch = SimpleNamespace(reqs=[], forward_iter=5, mixed_verify_batch=None)
+    hooks.guarded_run_batch(lambda s, b: SimpleNamespace(), sched, batch)
+    assert "no usable staging slot" in hooks._PENDING_SHUTDOWN[0][1]
+    hooks.guarded_ingest_requests(lambda s: None, sched)
+    assert sched.gracefully_exit is True
+    g.register(None)
+    hooks._PENDING_SHUTDOWN[0] = None

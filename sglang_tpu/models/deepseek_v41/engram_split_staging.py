@@ -104,6 +104,11 @@ class SlotQuarantinedError(RuntimeError):
     slot is never reused. The original error is the ``__cause__``."""
 
 
+class BucketExhaustedError(SlotQuarantinedError):
+    """Every slot of the token bucket is quarantined: ``begin()`` can never stage
+    that bucket again in this process (the guard treats it as persistent)."""
+
+
 class StagingDeadlineError(SlotQuarantinedError):
     """``Ticket.rows(deadline_s=...)`` passed its deadline before the rows were
     on the device (ids copy, early gather, consumer wait or H2D still running):
@@ -992,6 +997,11 @@ class SplitStaging:
             free = [s for s in slots if s.owner is None and not s.quarantined]
             if not free:
                 held = sum(s.owner is not None for s in slots)
+                if not held:
+                    raise BucketExhaustedError(
+                        f"Engram split staging: no usable slot in bucket {padded_tokens} "
+                        f"(0 held, {len(slots)} quarantined): every slot is quarantined"
+                    )
                 raise RuntimeError(
                     f"Engram split staging: no usable slot in bucket {padded_tokens} "
                     f"({held} held, {2 - held} quarantined); record the consumer "

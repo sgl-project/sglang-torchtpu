@@ -1548,3 +1548,24 @@ def test_consumer_failed_releases_the_slot_quarantined():
     assert t1.state == ess.Ticket.PENDING
     t1.abort()
     staging.close()
+
+
+def test_a_bucket_with_every_slot_quarantined_is_exhausted():
+    """begin() on a bucket whose slots are all quarantined raises
+    BucketExhaustedError (the guard: persistent); a held slot keeps the plain
+    RuntimeError (the caller still owes a consumer or an abort)."""
+    emb = _embedding()
+    staging = _staging(emb, buckets=(16,), threads=2)
+    ids = _ids(16).reshape(-1)
+    t0 = staging.begin(ids)
+    t0.rows()
+    t0.consumer_failed()
+    t1 = staging.begin(ids)
+    with pytest.raises(RuntimeError) as held:
+        staging.begin(ids)
+    assert not isinstance(held.value, ess.BucketExhaustedError)
+    t1.rows()
+    t1.consumer_failed()
+    with pytest.raises(ess.BucketExhaustedError, match="0 held, 2 quarantined"):
+        staging.begin(ids)
+    staging.close()

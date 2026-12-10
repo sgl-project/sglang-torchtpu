@@ -130,7 +130,7 @@ def guarded_run_batch(original, scheduler, batch, *args, **kwargs):
     if guard is not None and guard.should_shutdown() and _PENDING_SHUTDOWN[0] is None:
         _PENDING_SHUTDOWN[0] = (
             getattr(batch, "forward_iter", None),
-            f"{guard.persistent_after} consecutive failing split steps on this rank",
+            guard.shutdown_reason(),
         )
     return result
 

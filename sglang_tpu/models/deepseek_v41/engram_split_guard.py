@@ -132,6 +132,9 @@ class SplitStepGuard:
         self.deadline_s = deadline_s
         self.stats = GuardStats()
         self._consecutive = 0
+        # A token bucket lost every staging slot (BucketExhaustedError): it can
+        # never stage again, so the failure is persistent whatever succeeds after.
+        self._exhausted: str | None = None
         self._failed_since_sync = False
         # rid -> poisonings in the request's lifetime (dropped by forget()).
         self._lifetime: dict[str, int] = {}
@@ -185,6 +188,17 @@ class SplitStepGuard:
         counts toward persistence, exactly as a failed ``rows()``. Returns the
         null rows. Interrupts are not handled here (re-raise them)."""
         self.stats.steps += 1
+        from sglang_tpu.models.deepseek_v41.engram_split_staging import (
+            BucketExhaustedError,
+        )
+
+        if isinstance(error, BucketExhaustedError) and self._exhausted is None:
+            self._exhausted = f"bucket {padded_tokens} has no usable staging slot"
+            logger.error(
+                "[tpu] site=engram_split_cut bucket_exhausted step=%d bucket=%d",
+                step,
+                padded_tokens,
+            )
         self._fail(error, step=step, rids=rids, graph=graph)
         return self._null_rows(padded_tokens)
 
@@ -199,7 +213,12 @@ class SplitStepGuard:
         """This rank failed ``persistent_after`` consecutive split steps: the
         caller stops every DP rank at one step boundary (the scheduler's
         MLP-sync shutdown vote)."""
-        return self._consecutive >= self.persistent_after
+        return self._exhausted is not None or self._consecutive >= self.persistent_after
+
+    def shutdown_reason(self) -> str:
+        if self._exhausted is not None:
+            return f"{self._exhausted} on this rank"
+        return f"{self.persistent_after} consecutive failing split steps on this rank"
 
     def _fail(self, error: BaseException, *, step: int, rids, graph: str) -> None:
         self._consecutive += 1
@@ -233,7 +252,7 @@ class SplitStepGuard:
     def local_flag(self) -> int:
         """This rank's flag for the next step's DP MLP-sync payload."""
         flag = FLAG_FAILED if self._failed_since_sync else 0
-        if self._consecutive >= self.persistent_after:
+        if self.should_shutdown():
             flag |= FLAG_PERSISTENT
         return flag
 
