@@ -2923,6 +2923,85 @@ def _stationary_q_v2_process(
                             )
                     return
 
+                # Wave-96 (pre-rpa-w96): on TP=8 D2 (sq_kv_heads == 2) full-ring
+                # unshared/non-ring_covers_all chunks (n_slices >= 4, bias=="none"),
+                # fuse all 8 GQA query heads per KV head inside one lax.fori_loop over
+                # K-concat-2 slices (256-row K load reused across 8 heads, cutting 8x K
+                # HBM/VMEM reloads and -563.5KB IMEM; 32K..64K Full unsh -2.18..-2.23ms,
+                # -17.6%..-28.3%, strict 0-ULP; TP=16 sq_kv_heads==1 & SWA untouched).
+                if (
+                    (not compact_heads)
+                    and topk_loader is None
+                    and out_bo_r_sl is None
+                    and h_base_override is None
+                    and use_k64
+                    and (not interpret)
+                    and (not use_fp8_qk_dyn)
+                    and (not static_first)
+                    and (not ring_covers_all)
+                    and sq_kv_heads == 2
+                    and n_slices >= 4
+                    and isinstance(bias_specs, tuple)
+                    and all(b == "none" for b in bias_specs)
+                ):
+                    z_a_r = jnp.zeros((1, 64, tq_sz), jnp.float32)
+                    z_l_r = jnp.zeros((1, 8, tq_sz), jnp.float32)
+                    for kv_h in range(sq_kv_heads):
+                        _kv_sl_r = slice(kv_h, kv_h + 1)
+                        _kf_r = k_sub_ref.at[kv_h].reshape(
+                            k_sub_ref.shape[1] * 128, 64
+                        )
+                        gs_r = [pl.ds(kv_h * 8 + j, 1) for j in range(8)]
+                        qts_r = [q_t_ref[g, :, t_sl] for g in gs_r]
+                        init8_r = tuple(
+                            x for _ in range(8) for x in (z_a_r, z_l_r)
+                        )
+
+                        def _ring_h8_k2(
+                            s_off,
+                            carry,
+                            _kv_sl_r=_kv_sl_r,
+                            _kf_r=_kf_r,
+                            qts_r=qts_r,
+                        ):
+                            s_ring = s_start + s_off
+                            h0 = 2 * s_ring
+                            k01 = _kf_r[
+                                pl.ds(pl.multiple_of(h0 * 128, 128), 256)
+                            ][None, :, :]
+                            v0 = vt_sub_ref[_kv_sl_r, h0]
+                            v1 = vt_sub_ref[_kv_sl_r, h0 + 1]
+                            qks = [_kq_dot(k01, qts_r[j]) for j in range(8)]
+                            out = []
+                            for j in range(8):
+                                p0, ps0, psc0 = _sm_eval(
+                                    qks[j][:, :128, :], "none", None
+                                )
+                                vp0 = _vp_scaled(v0, p0, psc0)
+                                p1, ps1, psc1 = _sm_eval(
+                                    qks[j][:, 128:, :], "none", None
+                                )
+                                vp1 = _vp_scaled(v1, p1, psc1)
+                                out.append((carry[2 * j] + vp0) + vp1)
+                                out.append((carry[2 * j + 1] + ps0) + ps1)
+                            return tuple(out)
+
+                        st8_r = lax.fori_loop(0, n_slices, _ring_h8_k2, init8_r)
+                        for j in range(8):
+                            l_cur_r = st8_r[2 * j + 1]
+                            a_cur_r = st8_r[2 * j]
+                            l_ref[gs_r[j], :, t_sl] = jnp.where(
+                                first_vis_cond,
+                                l_cur_r,
+                                l_ref[gs_r[j], :, t_sl] + l_cur_r,
+                            )
+                            acc_ref[gs_r[j], :, t_sl] = jnp.where(
+                                first_vis_cond,
+                                a_cur_r,
+                                acc_ref[gs_r[j], :, t_sl] + a_cur_r,
+                            )
+                    return
+
                 if (
                     not compact_heads
                     and (
