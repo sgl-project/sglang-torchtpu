@@ -804,6 +804,28 @@ class TpuEnvs:
     SGLANG_TPU_MUSE_MK_EP_COL_POOL_MAX_ROWS = EnvInt(16)
     # EP megakernel without Pallas bounds checks.
     SGLANG_TPU_EP_NO_BOUNDS = EnvBool(False)
+    # EP online EPLB (megakernels/muse_megakernel/common/eplb.py): the gather arm logs each decode step's
+    # experts; every INTERVAL decode / verify forwards the fp4 layers' experts are re-placed
+    # (at most MAX_SWAPS swaps per layer) and hot experts re-replicated from the logged steps.
+    SGLANG_TPU_MUSE_MK_EPLB = EnvBool(False)
+    SGLANG_TPU_MUSE_MK_EPLB_INTERVAL = EnvInt(1000)
+    # The interval doubles after each rebalance up to this: one stalls every rank for seconds
+    # (AgentX c22: 4.7 s for ~630 experts moved).
+    SGLANG_TPU_MUSE_MK_EPLB_INTERVAL_MAX = EnvInt(32000)
+    # Arbitrary: the logged steps a rebalance needs, and the ring of the last WINDOW steps.
+    SGLANG_TPU_MUSE_MK_EPLB_MIN_STEPS = EnvInt(256)
+    SGLANG_TPU_MUSE_MK_EPLB_WINDOW = EnvInt(1024)
+    SGLANG_TPU_MUSE_MK_EPLB_MAX_SWAPS = EnvInt(8)
+    # A swap must lower its layer's busiest-rank load by this share: 0.005 moved half the
+    # weights for 0.5% of the gain in a replay of AgentX c22 decode routing.
+    SGLANG_TPU_MUSE_MK_EPLB_MIN_GAIN = EnvFloat(0.005)
+    # Weight of the prefill term (busiest rank's predicted prefill expert time, from the prefill
+    # program's pick counts) in the swap objective; 0: decode statistics only. 0.5..2 measured
+    # alike on anvil (AgentX routing): prefill -6.8% per 8192-row chunk, decode unchanged; but
+    # AgentX c22 end to end 1 and 0 tie (34,530 vs 34,552 tok/s/chip), so decode only by default.
+    SGLANG_TPU_MUSE_MK_EPLB_PREFILL_WEIGHT = EnvFloat(0.0)
+    # Replica slots per rank per layer for the online EPLB's hot-expert copies. 0: none.
+    SGLANG_TPU_MUSE_MK_EP_REPLICA_SLOTS = EnvInt(0)
     # Decode megakernels (TP and EP): rows up to which global-layer chunk loops are hoisted
     # per global layer. 0 (default): one shared loop with tree-walk KV refill, which keeps
     # the loops in IMEM overlays (q8 32k: TP -3 to -6.5%); 64 restores the previous hoisting.
