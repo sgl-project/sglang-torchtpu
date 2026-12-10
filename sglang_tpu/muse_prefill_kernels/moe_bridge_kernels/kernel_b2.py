@@ -1715,9 +1715,13 @@ def _emit_inplace_xor1_wave_phases(
             _inter(3, me, parts[0], py).start()
             _inter(5, me, parts[1], pz).start()
             _inter(7, me, parts[2], px).start()
+        if interleave >= 4:
+            _inter(9, me, parts[0], pz).start()
+            _inter(13, me, parts[1], px).start()
+            _inter(17, me, parts[2], py).start()
 
     def _xyz_p2():
-        me, mate, px, py, pz, *_ = _xyz_peers()
+        me, mate, px, py, pz, pxy, pxz, pyz, pxyz = _xyz_peers()
         s1 = _xyz_s1(me, px, py, pz)
         s1d = _xyz_s1_d2d(mate, px, py, pz)
         if interleave >= 1:
@@ -1730,11 +1734,18 @@ def _emit_inplace_xor1_wave_phases(
                 (6, py, parts[1], pz),
                 (8, pz, parts[2], px),
             )
+            s3_specs = _xyz_s3_specs(me, px, py, pz, pxy, pxz, pyz, pxyz)
             for _i in range(3):
                 s1[_i].wait_recv()
                 si, ow, sl, dst = s2_odd_specs[_i]
                 _inter(si, ow, sl, dst).start()
                 s1d[_i].start()
+                if interleave >= 3:
+                    if interleave == 3:
+                        si0, ow0, sl0, dst0, _ = s3_specs[4 * _i]
+                        _inter(si0, ow0, sl0, dst0).start()
+                    si2, ow2, sl2, dst2, _ = s3_specs[4 * _i + 2]
+                    _inter(si2, ow2, sl2, dst2).start()
         else:
             for c in s1:
                 c.wait_recv()
@@ -1747,9 +1758,10 @@ def _emit_inplace_xor1_wave_phases(
         s3_specs = _xyz_s3_specs(me, px, py, pz, pxy, pxz, pyz, pxyz)
         s2d = _xyz_s2_d2d(mate, px, py, pz, pxy, pxz, pyz)
         if interleave >= 1:
-            for _ev in (0, 2, 4, 6, 8, 10):
-                si, ow, sl, dst, _ = s3_specs[_ev]
-                _inter(si, ow, sl, dst).start()
+            if interleave < 3:
+                for _ev in (0, 2, 4, 6, 8, 10):
+                    si, ow, sl, dst, _ = s3_specs[_ev]
+                    _inter(si, ow, sl, dst).start()
             for _i in range(6):
                 s2[_i].wait_recv()
                 si, ow, sl, dst, _ = s3_specs[2 * _i + 1]
@@ -1999,35 +2011,57 @@ def pallas_fused_b1_b2_wpool_quant(
         sub_n = 2048 if use_bm256 else 1024
     else:
         strip_w = 256 if use_b12_fast else 2048
-        sub_n = (
-            1024
-            if (
-                use_in_kernel_ag
-                and (ag_ep_size == 16 or (ag_ep_size == 8 and out_rows <= 2048))
-                and use_b12_fast
-                and he_dim % 1024 == 0
-            )
-            else 256
-        )
+        if (
+            use_in_kernel_ag
+            and ag_ep_size == 8
+            and stream_bf16_out
+            and num_steps == 16
+            and use_b12_fast
+            and he_dim % 2048 == 0
+        ):
+            sub_n = 2048
+        elif use_in_kernel_ag and use_b12_fast and he_dim % 1024 == 0:
+            sub_n = 1024
+        else:
+            sub_n = 256
     num_strips = h_dim // strip_w
     row_blk = 128 if bm == 128 else 64
-    use_ep8_ag_p12 = bool(
+    use_ep16_c24k_ag = bool(
         use_in_kernel_ag
-        and ag_ep_size == 8
-        and num_steps >= 6
+        and ag_ep_size == 16
+        and num_steps == 12
         and not use_bm256
         and not use_2d_out
         and use_b12_fast
         and h_dim % 512 == 0
     )
-    p12_rb = 64 if use_ep8_ag_p12 else row_blk
-    p12_sw = 512 if use_ep8_ag_p12 else strip_w
+    use_ep8_ag_p12 = bool(
+        use_in_kernel_ag
+        and (
+            (ag_ep_size == 8 and num_steps >= 6)
+            or use_ep16_c24k_ag
+        )
+        and not use_bm256
+        and not use_2d_out
+        and use_b12_fast
+        and h_dim % 512 == 0
+    )
+    use_ep8_p12_32_1k = bool(
+        use_ep8_ag_p12
+        and ag_ep_size == 8
+        and (num_steps in (6, 12) or (stream_bf16_out and num_steps == 16))
+        and bm % 32 == 0
+        and h_dim % 1024 == 0
+    )
+    p12_rb = 32 if use_ep8_p12_32_1k else (64 if use_ep8_ag_p12 else row_blk)
+    p12_sw = 1024 if use_ep8_p12_32_1k else (512 if use_ep8_ag_p12 else strip_w)
     p12_ns = h_dim // p12_sw
-    use_ag_drain_last = bool(use_in_kernel_ag and ag_ep_size == 8 and num_steps >= 6)
+    use_ag_drain_last = bool(
+        use_in_kernel_ag
+        and ((ag_ep_size == 8 and num_steps >= 6) or use_ep16_c24k_ag)
+    )
     use_ag_defer_waits = bool(use_in_kernel_ag)
-    use_ag_interleave = 2 if use_in_kernel_ag else 0
-    use_ag_tail_crit = bool(use_in_kernel_ag)
-    use_wp_async = bool(
+    use_ep8_wp4 = bool(
         use_in_kernel_ag
         and ag_ep_size == 8
         and num_steps <= 8
@@ -2037,11 +2071,36 @@ def pallas_fused_b1_b2_wpool_quant(
         and he_dim % 1024 == 0
         and 1024 % sub_n == 0
     )
-    wp_async_n = 4 if use_wp_async else 0
+    use_ep16_wp8 = bool(
+        use_in_kernel_ag
+        and ag_ep_size == 16
+        and 8 <= num_steps <= 10
+        and fp8_wpool
+        and not use_bm256
+        and not use_2d_out
+        and he_dim % 512 == 0
+    )
+    use_wp_async = use_ep8_wp4 or use_ep16_wp8
+    wp_async_n = 8 if use_ep16_wp8 else (4 if use_ep8_wp4 else 0)
     wp_slab_w = (he_dim // wp_async_n) if use_wp_async else 0
+    if use_wp_async and sub_n > wp_slab_w:
+        sub_n = wp_slab_w
+    use_wp_after_w0 = bool(use_ep8_wp4 and num_steps == 6)
+    use_ag_interleave = (
+        (4 if (use_ep16_wp8 or use_ep16_c24k_ag) else 2)
+        if use_in_kernel_ag
+        else 0
+    )
+    use_ag_tail_crit = bool(use_in_kernel_ag)
     use_smid_write_early = use_wp_async
     ag_early_ovl = (
-        (1 if use_wp_async else 2) if (use_in_kernel_ag and ag_ep_size == 8) else 0
+        (
+            (1 if use_wp_async else 2)
+            if ag_ep_size == 8
+            else (1 if use_ep16_wp8 else (2 if use_ep16_c24k_ag else 0))
+        )
+        if use_in_kernel_ag
+        else 0
     )
     ep_sub_n = 256 if use_b12_fast else 1024
     f256_sfx = "_f256" if use_b12_fast else ""
@@ -2170,7 +2229,7 @@ def pallas_fused_b1_b2_wpool_quant(
                         device_id={ag_axis_name: jax.lax.rem(me_b + off_b, ag_ep_size)},
                         device_id_type=pl.DeviceIdType.MESH,
                     )
-        if use_wp_async:
+        if use_wp_async and not use_wp_after_w0:
             @pl.when(step == 0)
             def _pf_wpool0():
                 for _ws in range(wp_async_n):
@@ -2205,6 +2264,15 @@ def pallas_fused_b1_b2_wpool_quant(
             dst_ref=s_ref,
             sem=dma_sems.at[slot if use_dbl_stream else 0],
         ).wait()
+        if use_wp_after_w0:
+            @pl.when(step == 0)
+            def _pf_wpool0_after_w0():
+                for _ws in range(wp_async_n):
+                    pltpu.make_async_copy(
+                        src_ref=wpool_ref.at[:, pl.ds(_ws * wp_slab_w, wp_slab_w)],
+                        dst_ref=wpool_cache_ref.at[_ws],
+                        sem=wpool_sem_ref.at[_ws],
+                    ).start()
 
         # Pass 2: zero-spill gated residual + Pre-FFN RMSNorm variance (+ gain*smid amax)
         inv_rms_m_parts = []
