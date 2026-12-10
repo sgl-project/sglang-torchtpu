@@ -6207,9 +6207,10 @@ def _tp16_parallel_xyz_rs(
     slab_y = send_half.at[:, pl.ds(0, w_y)]
     slab_x = send_half.at[:, pl.ds(w_y, w_x)]
 
-    spans_z = _tile_spans(w_z)
-    spans_y = _tile_spans(w_y)
-    spans_x = _tile_spans(w_x)
+    rs_step = 1024 if r_pair == 32 else 512
+    spans_z = _tile_spans(w_z, rs_step)
+    spans_y = _tile_spans(w_y, rs_step)
+    spans_x = _tile_spans(w_x, rs_step)
 
     def _run_strips(total_rows: int, bm: int, body_fn) -> None:
         if (not compact_imem and total_rows // bm <= 4) or total_rows // bm <= 1:
@@ -9317,7 +9318,7 @@ def _run_chip_sharded_post_fast_core(
                 ng = next_in_gain_ref[0:1, c_sl]
                 nn = (sv * ng) * inv_n if next_in_scale_input else (sv * inv_n) * ng
                 next_in_pair[:, c_sl] = nn.astype(jnp.bfloat16)
-    elif r_pair <= 32 or r_pair == 64:
+    elif (r_pair <= 32 or r_pair in (48, 64)) and (not next_in_fp8 or r_pair % 32 == 0):
         col_blk_epi = 1024 if r_pair <= 32 else 512
         half_spans = _tile_spans(half_h, col_blk_epi)
 
