@@ -588,12 +588,21 @@ def _select_fused_rs_block_sizes(
             else (64 if (_short_b256 and size_m == 8192) else 128)
         )
         _short_4k_tn4096 = _short_b256 and size_m == 4096
+        _short_8k_wla2 = (
+            _short_b256
+            and size_m == 8192
+            and quant_block_size is not None
+            and quant_block_size >= 512
+            and (size_k1, aligned_n1, padded_k2, aligned_n2) == (4096, 8192, 4096, 4096)
+            and int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_WEIGHT_LOOKAHEAD.get() or 0) == 2
+        )
+        _short_tn = 4096 if (_short_4k_tn4096 or _short_8k_wla2) else 2048
         tile_m, tile_k1, tile_n1, tile_k2, tile_n2, num_w1_bufs, num_w2_bufs = (
             _short_tm,
             4096,
-            4096 if _short_4k_tn4096 else 2048,
+            _short_tn,
             4096,
-            4096 if _short_4k_tn4096 else 2048,
+            _short_tn,
             2,
             2,
         )
@@ -2437,7 +2446,16 @@ def kernel_main_fused_rs(
             else 0
         )
         _use_lhs_3d_ref = (
-            _fast_lhs_q >= 1
+            (
+                _fast_lhs_q >= 1
+                or (
+                    dims.size_m == 4096
+                    and dims.size_group >= 16
+                    and dims.quant_block_size == 512
+                    and envs.SGLANG_TPU_MUSE_KERNEL_FP4_ACC_MODE.get() == 3
+                    and envs.SGLANG_TPU_MUSE_KERNEL_SHORT_PREFILL_TILES.get()
+                )
+            )
             and use_lhs_fp8_vmem
             and not use_lhs_2d_cache
             and not has_ext_pq_lhs
@@ -2455,6 +2473,33 @@ def kernel_main_fused_rs(
         ):
             from .prefill_gmm_opts import unpack_3d_pq_lhs_to_2d_fp8
 
+            _u_kchk = (
+                2048
+                if (
+                    (dims.size_m == 32768 or (dims.size_m == 65536 and ep_size >= 16))
+                    and tile_k1 % 2048 == 0
+                )
+                else 4096
+            )
+            _u_mblk = (
+                64
+                if (
+                    dims.size_m in (8192, 16384, 32768, 65536)
+                    and m_rows >= 64
+                    and m_rows % 64 == 0
+                    and not (dims.size_m == 65536 and ep_size <= 8)
+                )
+                else (
+                    32
+                    if (
+                        dims.size_m == 65536
+                        and ep_size <= 8
+                        and m_rows >= 32
+                        and m_rows % 32 == 0
+                    )
+                    else None
+                )
+            )
             unpack_3d_pq_lhs_to_2d_fp8(
                 gathered_lhs_2x_ref.at[
                     sem_id, pl.ds(0, m_rows), pl.ds(k_offset, k_cols), :
@@ -2471,19 +2516,8 @@ def kernel_main_fused_rs(
                     if has_fp4_lhs
                     else None
                 ),
-                m_blk_override=(
-                    32
-                    if (dims.size_m == 8192 and m_rows >= 32 and m_rows % 32 == 0)
-                    else (
-                        64
-                        if (
-                            dims.size_m in (16384, 65536)
-                            and m_rows >= 64
-                            and m_rows % 64 == 0
-                        )
-                        else None
-                    )
-                ),
+                m_blk_override=_u_mblk,
+                k_chunk=_u_kchk,
             )
 
         def _run_inner1(w1_tile_sel, w1_sc_sel):
@@ -2907,71 +2941,70 @@ def kernel_main_fused_rs(
         gm_id_ref[1 + slot] = jnp.int32(0)
         gm_id_ref[9 + slot] = jnp.int32(0)
 
+    _rchk_sz = 0
+    if (
+        block_scatter
+        and cfgs1.rhs_cfgs.quant_dtype == jnp.float4_e2m1fn
+        and cfgs1.rhs_cfgs.quant_block_size is not None
+        and cfgs1.rhs_cfgs.quant_block_size >= 512
+        and not k256_tiles
+        and not fp8_direct_write
+        and not eo_pair_enabled
+    ):
+        if dims.size_m == 8192 and dims.size_group >= 16:
+            _rchk_sz = 32
+        elif dims.size_m == 16384:
+            _rchk_sz = 64
+        elif dims.size_m == 32768:
+            _rchk_sz = 32
+        elif dims.size_m == 65536:
+            _rchk_sz = 32 if ep_size <= 8 else 64
+
+    def _reshape_gmm2_rows_impl(t_sem, t_stg, m_rows):
+        _sem_idx = jnp.int32(0) if tiled_out_2x_ref.shape[0] == 1 else t_sem
+
+        def _do_slice(m0, m_len):
+            y_bf16 = tiled_out_2x_ref[_sem_idx, pl.ds(m0, m_len), :]
+            if in_kernel_post_norm_size > 0:
+                y_f32 = y_bf16.astype(jnp.float32)
+                var = jnp.sum(y_f32 * y_f32, axis=1, keepdims=True) * (
+                    1.0 / in_kernel_post_norm_size
+                )
+                if static_fp8_rs_scale > 0.0:
+                    inv_rms_s = (
+                        jax.lax.rsqrt(var + 1e-8) * jnp.float32(static_fp8_rs_scale)
+                    ).astype(out_dtype)
+                    _clip_hi = (
+                        jnp.bfloat16(448.0)
+                        if jnp.dtype(out_dtype) == jnp.bfloat16
+                        else 448.0
+                    )
+                    raw_out = jnp.clip(
+                        y_bf16 * inv_rms_s, -_clip_hi, _clip_hi
+                    ).astype(jnp.float8_e4m3fn)
+                else:
+                    raw_out = y_bf16 * jax.lax.rsqrt(var + 1e-8).astype(out_dtype)
+            else:
+                raw_out = y_bf16
+            scatter_staging_3x_ref[t_stg, pl.ds(m0, m_len), :, :] = raw_out.reshape(
+                m_len,
+                scatter_staging_3x_ref.shape[2],
+                scatter_staging_3x_ref.shape[3],
+            )
+
+        if _rchk_sz > 0 and m_rows > _rchk_sz:
+            for _m0 in range(0, m_rows, _rchk_sz):
+                _do_slice(_m0, min(_rchk_sz, m_rows - _m0))
+            return
+        _do_slice(0, m_rows)
+
     @jax.named_scope("reshape_gmm2_output")
     def _reshape_gmm2_output(t_sem, t_stg):
-        y_bf16 = tiled_out_2x_ref[
-            jnp.int32(0) if tiled_out_2x_ref.shape[0] == 1 else t_sem
-        ][...]
-        if in_kernel_post_norm_size > 0:
-            y_f32 = y_bf16.astype(jnp.float32)
-            var = jnp.sum(y_f32 * y_f32, axis=1, keepdims=True) * (
-                1.0 / in_kernel_post_norm_size
-            )
-            if static_fp8_rs_scale > 0.0:
-                inv_rms_s = (
-                    jax.lax.rsqrt(var + 1e-8) * jnp.float32(static_fp8_rs_scale)
-                ).astype(out_dtype)
-                _clip_hi = (
-                    jnp.bfloat16(448.0)
-                    if jnp.dtype(out_dtype) == jnp.bfloat16
-                    else 448.0
-                )
-                raw_out = jnp.clip(y_bf16 * inv_rms_s, -_clip_hi, _clip_hi).astype(
-                    jnp.float8_e4m3fn
-                )
-            else:
-                raw_out = y_bf16 * jax.lax.rsqrt(var + 1e-8).astype(out_dtype)
-        else:
-            raw_out = y_bf16
-        scatter_staging_3x_ref[t_stg] = raw_out.reshape(
-            tile_m,
-            scatter_staging_3x_ref.shape[2],
-            scatter_staging_3x_ref.shape[3],
-        )
+        _reshape_gmm2_rows_impl(t_sem, t_stg, tile_m)
 
     @jax.named_scope("reshape_gmm2_output_rows")
     def _reshape_gmm2_output_rows(t_sem, t_stg, m_rows):
-        y_bf16 = tiled_out_2x_ref[
-            jnp.int32(0) if tiled_out_2x_ref.shape[0] == 1 else t_sem,
-            pl.ds(0, m_rows),
-            :,
-        ]
-        if in_kernel_post_norm_size > 0:
-            y_f32 = y_bf16.astype(jnp.float32)
-            var = jnp.sum(y_f32 * y_f32, axis=1, keepdims=True) * (
-                1.0 / in_kernel_post_norm_size
-            )
-            if static_fp8_rs_scale > 0.0:
-                inv_rms_s = (
-                    jax.lax.rsqrt(var + 1e-8) * jnp.float32(static_fp8_rs_scale)
-                ).astype(out_dtype)
-                _clip_hi = (
-                    jnp.bfloat16(448.0)
-                    if jnp.dtype(out_dtype) == jnp.bfloat16
-                    else 448.0
-                )
-                raw_out = jnp.clip(y_bf16 * inv_rms_s, -_clip_hi, _clip_hi).astype(
-                    jnp.float8_e4m3fn
-                )
-            else:
-                raw_out = y_bf16 * jax.lax.rsqrt(var + 1e-8).astype(out_dtype)
-        else:
-            raw_out = y_bf16
-        scatter_staging_3x_ref[t_stg, pl.ds(0, m_rows), :, :] = raw_out.reshape(
-            m_rows,
-            scatter_staging_3x_ref.shape[2],
-            scatter_staging_3x_ref.shape[3],
-        )
+        _reshape_gmm2_rows_impl(t_sem, t_stg, m_rows)
 
     _n_slots_gm = metadata_ref.gm_id_to_group_id.shape[0]
     _short_4k_r16 = (
@@ -2988,21 +3021,25 @@ def kernel_main_fused_rs(
         and tile_m == 64
     )
 
-    def _reshape_le_rows(t_gm, t_sem, t_stg, row_cap: int):
+    def _reshape_by_caps(t_gm, t_sem, t_stg, row_caps: tuple[int, ...]):
         _en = (
             metadata_ref.gm_id_to_m_offset[_n_slots_gm + t_gm]
             if metadata_ref.gm_id_to_m_offset.shape[0] == 2 * _n_slots_gm
             else metadata_ref.gm_id_to_m_offset[t_gm + 1]
         )
         _val = _en - metadata_ref.gm_id_to_m_offset[t_gm]
-        lax.cond(
-            _val <= row_cap,
-            lambda: (
-                _reshape_gmm2_output_rows(t_sem, t_stg, row_cap),
-                jnp.int32(0),
-            )[1],
-            lambda: (_reshape_gmm2_output(t_sem, t_stg), jnp.int32(0))[1],
-        )
+
+        def _dispatch_cap(idx: int):
+            if idx >= len(row_caps):
+                return (_reshape_gmm2_output(t_sem, t_stg), jnp.int32(0))[1]
+            cap = row_caps[idx]
+            return lax.cond(
+                _val <= cap,
+                lambda: (_reshape_gmm2_output_rows(t_sem, t_stg, cap), jnp.int32(0))[1],
+                lambda: _dispatch_cap(idx + 1),
+            )
+
+        _dispatch_cap(0)
 
     @jax.named_scope("direct_write_rows")
     def _do_direct_write(t_gm, t_stg):
@@ -3323,7 +3360,7 @@ def kernel_main_fused_rs(
         _gather_during_gmm1
         and inter32_enabled
         and not packed_u16_lhs
-        and tile_m == 256
+        and tile_m in (128, 256)
         and ep_size % 2 == 0
         and (tile_m // ep_size) in (16, 32)
         and num_n1 * num_k1 == 1
@@ -3847,96 +3884,23 @@ def kernel_main_fused_rs(
                 )
             elif _USE_BUCKETS and _prefill_rb_mode in (2, 3, 4) and tile_m >= 128:
                 _p_gm = jnp.maximum(gm_id - 1, 0)
-                _p_en = (
-                    metadata_ref.gm_id_to_m_offset[_n_slots_gm + _p_gm]
-                    if metadata_ref.gm_id_to_m_offset.shape[0] == 2 * _n_slots_gm
-                    else metadata_ref.gm_id_to_m_offset[_p_gm + 1]
-                )
-                _p_val = _p_en - metadata_ref.gm_id_to_m_offset[_p_gm]
+                _rb_caps = tuple(b for b in M_BUCKETS if b < tile_m)
                 lax.cond(
                     gm_id == 0,
                     lambda: jnp.int32(0),
-                    lambda: lax.cond(
-                        _p_val <= 32,
-                        lambda: (
-                            _reshape_gmm2_output_rows(_prev_sem, _prev_stg, 32),
-                            jnp.int32(0),
-                        )[1],
-                        lambda: lax.cond(
-                            _p_val <= 64,
-                            lambda: (
-                                _reshape_gmm2_output_rows(_prev_sem, _prev_stg, 64),
-                                jnp.int32(0),
-                            )[1],
-                            lambda: (
-                                lax.cond(
-                                    _p_val <= 128,
-                                    lambda: (
-                                        _reshape_gmm2_output_rows(
-                                            _prev_sem, _prev_stg, 128
-                                        ),
-                                        jnp.int32(0),
-                                    )[1],
-                                    lambda: (
-                                        lax.cond(
-                                            _p_val <= 160,
-                                            lambda: (
-                                                _reshape_gmm2_output_rows(
-                                                    _prev_sem, _prev_stg, 160
-                                                ),
-                                                jnp.int32(0),
-                                            )[1],
-                                            lambda: (
-                                                _reshape_gmm2_output(
-                                                    _prev_sem, _prev_stg
-                                                ),
-                                                jnp.int32(0),
-                                            )[1],
-                                        )
-                                        if 160 in M_BUCKETS
-                                        else (
-                                            lax.cond(
-                                                _p_val <= 192,
-                                                lambda: (
-                                                    _reshape_gmm2_output_rows(
-                                                        _prev_sem, _prev_stg, 192
-                                                    ),
-                                                    jnp.int32(0),
-                                                )[1],
-                                                lambda: (
-                                                    _reshape_gmm2_output(
-                                                        _prev_sem, _prev_stg
-                                                    ),
-                                                    jnp.int32(0),
-                                                )[1],
-                                            )
-                                            if 192 in M_BUCKETS
-                                            else (
-                                                _reshape_gmm2_output(
-                                                    _prev_sem, _prev_stg
-                                                ),
-                                                jnp.int32(0),
-                                            )[1]
-                                        )
-                                    ),
-                                )
-                                if tile_m > 128
-                                else (
-                                    _reshape_gmm2_output(_prev_sem, _prev_stg),
-                                    jnp.int32(0),
-                                )[1]
-                            ),
-                        ),
-                    ),
+                    lambda: (_reshape_by_caps(_p_gm, _prev_sem, _prev_stg, _rb_caps), jnp.int32(0))[1],
                 )
             elif _short_4k_r16 or _short_8k_r32:
-                _r_cap = 16 if _short_4k_r16 else 32
+                _short_caps = (8, 16) if _short_4k_r16 else (32,)
                 lax.cond(
                     gm_id == 0,
                     lambda: jnp.int32(0),
                     lambda: (
-                        _reshape_le_rows(
-                            jnp.maximum(gm_id - 1, 0), _prev_sem, _prev_stg, _r_cap
+                        _reshape_by_caps(
+                            jnp.maximum(gm_id - 1, 0),
+                            _prev_sem,
+                            _prev_stg,
+                            _short_caps,
                         ),
                         jnp.int32(0),
                     )[1],
@@ -4654,61 +4618,18 @@ def kernel_main_fused_rs(
             and tile_m >= 128
             and not inter32_enabled
         ):
-            _n_sl_last = metadata_ref.gm_id_to_group_id.shape[0]
-            _last_en = (
-                metadata_ref.gm_id_to_m_offset[_n_sl_last + last_gm]
-                if metadata_ref.gm_id_to_m_offset.shape[0] == 2 * _n_sl_last
-                else metadata_ref.gm_id_to_m_offset[last_gm + 1]
-            )
-            last_val = _last_en - metadata_ref.gm_id_to_m_offset[last_gm]
-            lax.cond(
-                last_val <= 32,
-                lambda: (
-                    _reshape_gmm2_output_rows(last_sem, last_stg, 32),
-                    jnp.int32(0),
-                )[1],
-                lambda: lax.cond(
-                    last_val <= 64,
-                    lambda: (
-                        _reshape_gmm2_output_rows(last_sem, last_stg, 64),
-                        jnp.int32(0),
-                    )[1],
-                    lambda: (
-                        lax.cond(
-                            last_val <= 128,
-                            lambda: (
-                                _reshape_gmm2_output_rows(last_sem, last_stg, 128),
-                                jnp.int32(0),
-                            )[1],
-                            lambda: (
-                                lax.cond(
-                                    last_val <= 160,
-                                    lambda: (
-                                        _reshape_gmm2_output_rows(
-                                            last_sem, last_stg, 160
-                                        ),
-                                        jnp.int32(0),
-                                    )[1],
-                                    lambda: (
-                                        _reshape_gmm2_output(last_sem, last_stg),
-                                        jnp.int32(0),
-                                    )[1],
-                                )
-                                if 160 in M_BUCKETS
-                                else (
-                                    _reshape_gmm2_output(last_sem, last_stg),
-                                    jnp.int32(0),
-                                )[1]
-                            ),
-                        )
-                        if tile_m > 128
-                        else (_reshape_gmm2_output(last_sem, last_stg), jnp.int32(0))[1]
-                    ),
-                ),
+            _reshape_by_caps(
+                last_gm,
+                last_sem,
+                last_stg,
+                tuple(b for b in M_BUCKETS if b < tile_m),
             )
         elif (_short_4k_r16 or _short_8k_r32) and not inter32_enabled:
-            _reshape_le_rows(
-                last_gm, last_sem, last_stg, 16 if _short_4k_r16 else 32
+            _reshape_by_caps(
+                last_gm,
+                last_sem,
+                last_stg,
+                (8, 16) if _short_4k_r16 else (32,),
             )
         else:
             _reshape_gmm2_output(last_sem, last_stg)
@@ -5644,6 +5565,16 @@ def gmm_v2_fused_rs(
         and (
             size_m >= _PREFILL_TILES_MIN_SIZE_M
             or (_short_prefill_lhsc and size_m == 4096)
+            or (
+                size_m == 8192
+                and size_group >= 16
+                and not k256_prefill_w4a16
+                and not _short_k256_active_g
+                and rhs1_quant_block_size >= 512
+                and rhs2_quant_block_size >= 512
+                and (size_k1, aligned_n1, size_k2, aligned_n2)
+                == (4096, 8192, 4096, 4096)
+            )
         )
         and num_w1_bufs >= 2
         and (size_k1 // tile_k1) * ((size_n1 // 2 if act_fn else size_n1) // tile_n1)
@@ -6512,6 +6443,24 @@ def gmm_v2_fused_rs(
         else (f"-nca{-decode_strip_nc}" if decode_strip_nc < 0 else "")
     )
     _short_4k_sn = _short_prefill_lhsc and size_m == 4096
+    _short_4k_sn1024 = (
+        _short_4k_sn
+        and int(envs.SGLANG_TPU_MUSE_KERNEL_FP4_ACC_MODE.get() or 0) == 3
+        and rhs1_quant_block_size == 512
+        and rhs2_quant_block_size == 512
+        and lhs1_quant_block_size == 512
+        and lhs2_quant_block_size == 512
+        and jnp.dtype(w1.dtype) == jnp.dtype(w2.dtype) == jnp.float4_e2m1fn
+        and not has_ext_lhs_scales
+        and not has_static_fp8_lhs
+        and not has_fp4_lhs
+        and not has_bias
+        and act_fn == "silu"
+        and block_scatter
+        and not fp8_direct_write
+        and not fp4_w4a16_eff
+        and use_lhs_fp8_cache
+    )
     _raw_sn_env = envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N.get()
     _m32k_sn128 = (
         size_m == 32768
@@ -6536,7 +6485,7 @@ def gmm_v2_fused_rs(
         and tile_n1 % (8 * 128) == 0
     )
     _sn_val = (
-        4096
+        (1024 if _short_4k_sn1024 else 4096)
         if _short_4k_sn
         else (
             128
