@@ -36,6 +36,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     denoising,
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.multimodal_gen.runtime.platforms.cpu import CpuPlatform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.server_args import auto_tune as auto_tune_module
 from sglang.multimodal_gen.runtime.server_args import server_args as args_module
@@ -555,14 +556,17 @@ class TestMiniMaxH3Image(CustomTestCase):
                     self._server_args(tmp, **kwargs)
 
     def test_other_platforms_keep_the_stock_backend(self):
-        stock = image_config._dense_attention_backend()
+        # Pinned: on a TPU CI host this process's own platform is the TPU one.
+        cpu = CpuPlatform()
+        with patch.object(image_config, "current_platform", cpu):
+            stock = image_config._dense_attention_backend()
         with _image_installed():
             self.assertIsNot(
                 image_config._dense_attention_backend,
                 minimax_h3_image._STOCK["_dense_attention_backend"],
             )
-            # This process's platform has no tpu_splash_attn backend.
-            self.assertEqual(image_config._dense_attention_backend(), stock)
+            with patch.object(image_config, "current_platform", cpu):
+                self.assertEqual(image_config._dense_attention_backend(), stock)
             with patch.object(image_config, "current_platform", _HostTpuPlatform()):
                 self.assertIs(
                     image_config._dense_attention_backend(), AttentionBackendEnum.OOT
