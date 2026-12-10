@@ -52,9 +52,9 @@ def test_w75_ov_contracts_qepi_bf16_roll_and_bridges_interpret_parity():
     assert _sel(8, 384, jnp.bfloat16) == (1024, 192, 256)
     assert _sel(8, 512, jnp.bfloat16) == (1024, 256, 256)
     assert _sel(16, 128, jnp.bfloat16) == (512, 64, 256)
-    assert _sel(16, 256, jnp.bfloat16) == (512, 128, 256)
-    assert _sel(16, 384, jnp.bfloat16) == (512, 96, 256)
-    assert _sel(16, 512, jnp.bfloat16) == (512, 128, 256)
+    assert _sel(16, 256, jnp.bfloat16) == (512, 128, 512)
+    assert _sel(16, 384, jnp.bfloat16) == (512, 96, 512)
+    assert _sel(16, 512, jnp.bfloat16) == (512, 128, 512)
 
     if len(jax.devices("cpu")) < 16:
         return

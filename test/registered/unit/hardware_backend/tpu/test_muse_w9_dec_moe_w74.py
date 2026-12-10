@@ -46,12 +46,12 @@ def test_w74_ov_bm_ag_bm64_and_xk_pair_384_interpret_parity():
         )
 
     assert _sel(16, 128, jnp.bfloat16) == (512, 64, 256)
-    assert _sel(16, 256, jnp.bfloat16) == (512, 128, 256)
-    assert _sel(16, 256, jnp.float8_e4m3fn, pre=False) == (512, 128, 256)
+    assert _sel(16, 256, jnp.bfloat16) == (512, 128, 512)
+    assert _sel(16, 256, jnp.float8_e4m3fn, pre=False) == (512, 128, 512)
     assert _sel(8, 128, jnp.bfloat16, pre=False) == (1024, 128, 512)
     assert _sel(8, 128, jnp.float8_e4m3fn, pre=True) == (1024, 128, 512)
     assert _sel(8, 128, jnp.float8_e4m3fn, pre=False) == (1024, 64, 512)
-    assert _sel(16, 384, jnp.bfloat16) == (512, 96, 256)
+    assert _sel(16, 384, jnp.bfloat16) == (512, 96, 512)
     assert _sel(8, 384, jnp.bfloat16) == (1024, 192, 256)
 
     if len(jax.devices("cpu")) < 16:

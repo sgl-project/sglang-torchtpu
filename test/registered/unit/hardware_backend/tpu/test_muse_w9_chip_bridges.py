@@ -6041,17 +6041,17 @@ def test_w21_chip_b2_qkv_d2d2_overlap_on_wait_and_aot():
         (8, 32, False, (0, 0, 0)),
         (8, 64, False, (0, 0, 0)),
         (8, 64, True, (0, 0, 0)),
-        (8, 128, False, (1024, 64, 256)),
+        (8, 128, False, (1024, 128, 512)),
         (8, 256, False, (1024, 128, 256)),
         (8, 256, True, (0, 0, 0)),
-        (8, 384, False, (1024, 96, 256)),
+        (8, 384, False, (1024, 192, 256)),
         (8, 384, True, (0, 0, 0)),
         (16, 64, False, (0, 0, 0)),
-        (16, 128, False, (512, 32, 256)),
+        (16, 128, False, (512, 64, 256)),
         (16, 128, True, (0, 0, 0)),
-        (16, 256, False, (512, 64, 256)),
+        (16, 256, False, (512, 128, 512)),
         (16, 256, True, (0, 0, 0)),
-        (16, 384, False, (512, 96, 256)),
+        (16, 384, False, (512, 96, 512)),
     ):
         rp = b_sz // (ws // 2)
         qkv_c = 1280 if ws == 8 else 640
@@ -7929,7 +7929,7 @@ def test_w51_tp8_ks1024_xor_and_tp16_b256_qkv_d2d2_parity_and_aot():
             s_buf=SD((32, 8192), jnp.float32),
             interpret_mode=False,
         )
-        assert (ov_cols, ov_bm, ov_tn) == (512, 64, 256)
+        assert (ov_cols, ov_bm, ov_tn) == (512, 128, 512)
 
     topo16 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
     mesh16_aot = Mesh(
@@ -9107,7 +9107,7 @@ def test_w56_tp16_native_qkv_epilogue_and_b2_opt():
             self.shape = shape
             self.dtype = dtype
 
-    for r_p, exp in ((8, (0, 0, 0)), (16, (512, 32, 256)), (32, (512, 64, 256))):
+    for r_p, exp in ((8, (0, 0, 0)), (16, (512, 64, 256)), (32, (512, 128, 512))):
         rows_b = 8 * r_p
         sel_args = dict(
             world_size=16, rows=rows_b, r_pair=r_p, hidden=8192, qkv_cols=640,
@@ -9747,8 +9747,8 @@ def test_w59_b384_bridge_d2d2_overlap_and_aot():
 
     # 1. Verify _select_b2_qkv_d2d2_overlap accepts TP=8 B=384 (r_pair=96) and TP=16 B=384 (r_pair=48)
     for ws, r_p, qkv_c, exp in (
-        (8, 96, 1280, (1024, 96, 256)),
-        (16, 48, 640, (512, 96, 256)),
+        (8, 96, 1280, (1024, 192, 256)),
+        (16, 48, 640, (512, 96, 512)),
     ):
         rows, h = 384, 8192
         ppf = SD((r_p, h), jnp.bfloat16)
@@ -11819,7 +11819,7 @@ def test_w72_ar1_tp16_b512_b2_qkv_overlap():
         world_size=16, rows=512, r_pair=64, hidden=8192, qkv_cols=640,
         post_pair_full=ppf_r, next_in_vmem=niv_r, qkv_dst=qkv_r, gate_dst=gt_r,
         w_qkv_buf=wq_r, w_gate_buf=wg_r, s_buf=st_r, interpret_mode=False,
-    ) == (512, 128, 256)
+    ) == (512, 128, 512)
     assert br_w8._select_b2_qkv_d2d2_overlap(
         world_size=16, rows=512, r_pair=64, hidden=8192, qkv_cols=640,
         post_pair_full=ppf_r, next_in_vmem=niv_r, qkv_dst=qkv_r, gate_dst=gt_r,
