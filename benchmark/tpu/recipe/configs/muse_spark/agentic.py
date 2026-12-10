@@ -62,7 +62,7 @@ _BASE["server_args"].update(
         # HiCache: host pool = 2x device pool, written back on eviction over raiden.
         "enable_hierarchical_cache": True,
         "hicache_ratio": 2.0,
-        "hicache_io_backend": "raiden",
+        "hicache_io_backend": "tpu-sync",
         "hicache_mem_layout": "page_first_fused",
         "hicache_write_policy": "write_back",
     }
@@ -190,7 +190,7 @@ def _apply(patch: dict[str, dict]) -> dict:
 # Both P/D engines.
 _PD: dict[str, dict] = {
     "server_args": {
-        "disaggregation_transfer_backend": "raiden",
+        "disaggregation_transfer_backend": "tpu-sync",
         "host": "0.0.0.0",
         "watchdog_timeout": 3600,
         "dist_timeout": 3600,

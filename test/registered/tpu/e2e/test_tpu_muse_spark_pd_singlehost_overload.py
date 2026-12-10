@@ -89,7 +89,7 @@ MODEL_PATH = "/weights/Muse-Spark-Open-816B-A42B-NVFP4"
 SERVED_MODEL_NAME = "meta-models/Muse-Spark-Open-816B-A42B-NVFP4"
 CONTEXT_LENGTH = 262144
 KV_CACHE_DTYPE = "fp8_e4m3"
-DISAGG_TRANSFER_BACKEND = "raiden"
+DISAGG_TRANSFER_BACKEND = "tpu-sync"
 RETRACTION_BACKUP = "cpu_tensor"
 
 PREFILL_ROLE = "prefill"

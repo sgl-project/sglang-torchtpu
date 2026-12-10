@@ -113,7 +113,7 @@ def _make_controller() -> TpuDMAHybridCacheController:
     anchor = _FakeEntry(PoolName.KV, full_pool, device_pool=object())
     swa = _FakeEntry(PoolName.SWA, swa_pool, device_pool=object())
     ctrl.mem_pool_host = _FakeGroup(anchor, [swa])
-    ctrl.io_backend = "raiden"
+    ctrl.io_backend = "tpu-sync"
     ctrl.write_queue = []
     ctrl.load_queue = []
     ctrl.ack_write_queue = []
@@ -165,7 +165,7 @@ class TestPlainKvController(CustomTestCase):
                 ),
             ),
         ):
-            memory.return_value.hicache_io_backend = "raiden"
+            memory.return_value.hicache_io_backend = "tpu-sync"
             controller = (
                 hybrid_pool_assembler._KvStrategy()
                 .build(
@@ -587,10 +587,10 @@ class TestSplitDsaAndStateOffload(CustomTestCase):
         gpu_kvcache.mamba_pool = object()
         both = {ComponentType.FULL, ComponentType.MAMBA}
         cases = (
-            ("raiden", tpu_kvcache, both, True),
+            ("tpu-sync", tpu_kvcache, both, True),
             ("torch_tpu", tpu_kvcache, both, False),
-            ("raiden", gpu_kvcache, both, False),
-            ("raiden", tpu_kvcache, {ComponentType.FULL}, False),
+            ("tpu-sync", gpu_kvcache, both, False),
+            ("tpu-sync", tpu_kvcache, {ComponentType.FULL}, False),
         )
         for io_backend, kvcache, components, expected in cases:
             with (
@@ -611,7 +611,7 @@ class TestSplitDsaAndStateOffload(CustomTestCase):
 
         kv_host, state_host = MagicMock(), MagicMock()
         memory = SimpleNamespace(
-            hicache_io_backend="raiden",
+            hicache_io_backend="tpu-sync",
             hicache_size=0,
             hicache_ratio=2,
             hicache_mem_layout="page_first_fused",
@@ -662,7 +662,7 @@ class TestSplitDsaAndStateOffload(CustomTestCase):
             )
         create = controller.create_for_backend
         self.assertIs(result.cache_controller, create.return_value)
-        self.assertEqual(create.call_args.kwargs["io_backend"], "raiden")
+        self.assertEqual(create.call_args.kwargs["io_backend"], "tpu-sync")
         self.assertEqual(
             result.component_host_pools,
             {ComponentType.FULL: kv_host, ComponentType.MAMBA: state_host},
@@ -759,11 +759,17 @@ class TestSplitDsaAndStateOffload(CustomTestCase):
         from sglang_tpu import tpu_platform
 
         cases = (
-            ("raiden", "pallas_tpu_mla_sparse", (), True, None),
-            ("raiden", "pallas_tpu_mla_sparse", (), False, "MLA model"),
+            ("tpu-sync", "pallas_tpu_mla_sparse", (), True, None),
+            ("tpu-sync", "pallas_tpu_mla_sparse", (), False, "MLA model"),
             ("torch_tpu", "pallas_tpu_mla_sparse", (), True, "MLA model"),
-            ("raiden", "pallas_tpu_mla", (), True, "MLA model"),
-            ("raiden", "pallas_tpu_mla_sparse", ("pallas_tpu_mla",), True, "MLA model"),
+            ("tpu-sync", "pallas_tpu_mla", (), True, "MLA model"),
+            (
+                "tpu-sync",
+                "pallas_tpu_mla_sparse",
+                ("pallas_tpu_mla",),
+                True,
+                "MLA model",
+            ),
         )
         for io_backend, backend, others, hybrid_linear, error in cases:
             with self.subTest(
@@ -1015,7 +1021,7 @@ class TestDispatch(CustomTestCase):
         with patch.object(
             TpuDMAHybridCacheController, "__init__", return_value=None
         ) as init:
-            ctrl = HybridCacheController.create_for_backend(io_backend="raiden")
+            ctrl = HybridCacheController.create_for_backend(io_backend="tpu-sync")
         self.assertIsInstance(ctrl, TpuDMAHybridCacheController)
         init.assert_called_once()
 

@@ -43,7 +43,7 @@ _COMMON["server_args"].update(
     # The sampler every TPU P/D gate pins (pd_reshard_harness.py notes the
     # distributed top-k crash behind it).
     sampling_backend="pytorch",
-    disaggregation_transfer_backend="raiden",
+    disaggregation_transfer_backend="tpu-sync",
     dist_timeout=3600,
 )
 _COMMON["runtime_env"].update(
@@ -68,7 +68,7 @@ PREFILL_CONFIG["server_args"].update(
     # per rank.
     enable_hierarchical_cache=True,
     hicache_ratio=2.0,
-    hicache_io_backend="raiden",
+    hicache_io_backend="tpu-sync",
     hicache_mem_layout="page_first_fused",
     hicache_write_policy="write_through",
 )

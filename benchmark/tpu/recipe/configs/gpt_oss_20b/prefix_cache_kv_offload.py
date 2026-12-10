@@ -33,7 +33,7 @@ CONFIG["server_args"].update(
         "enable_hierarchical_cache": True,
         # Raiden reloads require RPA v3 (the base backend) and the fused host
         # pool layout.
-        "hicache_io_backend": "raiden",
+        "hicache_io_backend": "tpu-sync",
         "hicache_mem_layout": "page_first_fused",
         "hicache_ratio": HICACHE_RATIO,
         # Back up each prefix before eviction, so the probe measures a reload

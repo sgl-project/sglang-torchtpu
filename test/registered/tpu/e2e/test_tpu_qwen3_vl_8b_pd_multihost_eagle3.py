@@ -93,7 +93,7 @@ MAX_TOTAL_TOKENS = 65536
 # torch_compile_max_bs back to max_running_requests, so the bs grid is
 # [1, 2, 4, 8] only while concurrency stays here.
 MAX_RUNNING_REQUESTS = 8
-DISAGG_TRANSFER_BACKEND = "raiden"
+DISAGG_TRANSFER_BACKEND = "tpu-sync"
 
 # max_pixels caps one image at ~306 vision tokens (patch 16 + 2x2 merge = 1024
 # px per token). Uncapped, a single MMMU-Pro page exceeds the whole 8k chunk.

@@ -85,9 +85,9 @@ MAX_TOTAL_TOKENS = 393216
 PROBE_TOKENS = int(E("CACHE_PROBE_TOKENS", "2048"))
 # /flush_cache waits this long for the prefill engine to go idle.
 FLUSH_TIMEOUT_S = 300
-DISAGG_TRANSFER_BACKEND = "raiden"
+DISAGG_TRANSFER_BACKEND = "tpu-sync"
 # Raiden handles P/D KV transfer, the prefill host tier and decode host-pool I/O.
-HICACHE_IO_BACKEND = "raiden"
+HICACHE_IO_BACKEND = "tpu-sync"
 
 BLOCK_MAJOR_ENV = "SGLANG_TPU_USE_BLOCK_MAJOR_KV"
 # Logged by sglang_tpu/kv_pool.py once per pool per rank.

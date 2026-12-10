@@ -80,7 +80,7 @@ class PDSpecRecompileTestCase(PDSingleHostTestCase):
         ):
             for key, expected in (
                 ("disaggregation_mode", role),
-                ("disaggregation_transfer_backend", "raiden"),
+                ("disaggregation_transfer_backend", "tpu-sync"),
                 ("speculative_algorithm", cls.served_algorithm),
             ):
                 if str(info.get(key, "")).upper() != expected.upper():
@@ -167,7 +167,7 @@ class PDSpecGateConfigurationTestCase(unittest.TestCase):
         )
         for plan in self.plans.values():
             self.assertEqual(
-                plan["server_args"]["disaggregation_transfer_backend"], "raiden"
+                plan["server_args"]["disaggregation_transfer_backend"], "tpu-sync"
             )
             for name in EXPERIMENTAL_SPEC_ENVS:
                 self.assertIn(name, plan["runtime_env_keys"])

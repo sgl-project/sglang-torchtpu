@@ -650,7 +650,7 @@ class TestTpuUnifiedSWAKVPoolWiring(unittest.TestCase):
             attn_cp_size=1,
             disaggregation_mode="null",
             enable_hierarchical_cache=False,
-            hicache_io_backend="raiden",
+            hicache_io_backend="tpu-sync",
             enable_unified_cache_external_linker=False,
             enable_unified_memory=False,
             page_size=128,
@@ -888,7 +888,7 @@ class TestTpuUnifiedSWAKVPoolWiring(unittest.TestCase):
                     unified_kv_pool_enabled(base)
 
         with self._cfg_patches(
-            enable_hierarchical_cache=True, hicache_io_backend="raiden"
+            enable_hierarchical_cache=True, hicache_io_backend="tpu-sync"
         ):
             self.assertTrue(unified_kv_pool_enabled(base))
 
@@ -903,14 +903,14 @@ class TestTpuUnifiedSWAKVPoolWiring(unittest.TestCase):
                 disaggregation_mode=mode,
                 disaggregation_transfer_backend="tpu-sync",
                 enable_hierarchical_cache=True,
-                hicache_io_backend="raiden",
+                hicache_io_backend="tpu-sync",
             ):
                 self.assertTrue(unified_kv_pool_enabled(base))
 
         with (
             self._cfg_patches(
                 disaggregation_mode="prefill",
-                disaggregation_transfer_backend="raiden",
+                disaggregation_transfer_backend="tpu-sync",
             ),
             tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.override(True),
         ):
@@ -928,34 +928,34 @@ class TestTpuUnifiedSWAKVPoolWiring(unittest.TestCase):
             ),
             dict(
                 disaggregation_mode="prefill",
-                disaggregation_transfer_backend="raiden",
+                disaggregation_transfer_backend="tpu-sync",
                 enable_pd_role_switch=True,
             ),
             dict(
                 disaggregation_mode="decode",
-                disaggregation_transfer_backend="raiden",
+                disaggregation_transfer_backend="tpu-sync",
                 disaggregation_decode_enable_offload_kvcache=True,
             ),
             dict(
                 disaggregation_mode="decode",
-                disaggregation_transfer_backend="raiden",
+                disaggregation_transfer_backend="tpu-sync",
                 disaggregation_decode_retraction_backup="host_pool",
             ),
             dict(
                 disaggregation_mode="decode",
-                disaggregation_transfer_backend="raiden",
+                disaggregation_transfer_backend="tpu-sync",
                 disaggregation_decode_host_receive_threshold=0.5,
             ),
             dict(enable_hierarchical_cache=True, hicache_io_backend="kernel"),
             dict(enable_hierarchical_cache=True, hicache_io_backend="torch_tpu"),
             dict(
                 enable_hierarchical_cache=True,
-                hicache_io_backend="raiden",
+                hicache_io_backend="tpu-sync",
                 hicache_storage_backend="file",
             ),
             dict(
                 enable_hierarchical_cache=True,
-                hicache_io_backend="raiden",
+                hicache_io_backend="tpu-sync",
                 hicache_host_memory_mode="buffer_only",
             ),
             dict(enable_unified_cache_external_linker=True),

@@ -884,7 +884,7 @@ class TestPPFenceGate(CustomTestCase):
         scheduler.tpu_async_copy_worker = None
         scheduler.device_module = SimpleNamespace(synchronize=_no_device_sync)
         scheduler.tree_cache = SimpleNamespace(cache_controller=None)
-        memory = SimpleNamespace(hicache_io_backend="raiden")
+        memory = SimpleNamespace(hicache_io_backend="tpu-sync")
         with (
             patch("sglang.srt.managers.scheduler.get_memory", return_value=memory),
             get_parallel().override(pp_size=2),

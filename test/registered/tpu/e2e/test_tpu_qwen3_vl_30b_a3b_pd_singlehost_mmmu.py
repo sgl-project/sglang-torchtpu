@@ -72,7 +72,7 @@ RUN_NAME = "pd-sh-qwen3-vl-30b"
 PREFILL_LOG = "/tmp/pd_qwen3_vl_30b_prefill.log"
 DECODE_LOG = "/tmp/pd_qwen3_vl_30b_decode.log"
 
-DISAGG_TRANSFER_BACKEND = "raiden"
+DISAGG_TRANSFER_BACKEND = "tpu-sync"
 RETRACTION_BACKUP = "cpu_tensor"
 # Must match the recipe: the decode engine processes each request's images
 # again, and a different cap there changes the prompt length it expects.
@@ -291,7 +291,7 @@ class TestPdSingleHostQwen3Vl30bA3bConfiguration(unittest.TestCase):
     def test_both_engines_share_raiden_and_the_image_cap(self) -> None:
         for plan in self.plans.values():
             args = plan["server_args"]
-            self.assertEqual(args["disaggregation_transfer_backend"], "raiden")
+            self.assertEqual(args["disaggregation_transfer_backend"], "tpu-sync")
             self.assertEqual(args["mm_process_config"], MM_PROCESS_CONFIG)
             self.assertEqual(args["served_model_name"], SERVED_MODEL_NAME)
             self.assertEqual(args["model_path"], resolve_model_path())

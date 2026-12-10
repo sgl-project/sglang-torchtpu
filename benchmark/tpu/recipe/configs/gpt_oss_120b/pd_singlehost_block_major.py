@@ -24,7 +24,7 @@ PREFILL_CONFIG["server_args"].update(
     enable_hierarchical_cache=True,
     # Holds the 2x-pool churn plus the probe target; the host tier evicts LRU too.
     hicache_ratio=int(os.environ.get("HICACHE_RATIO", "3")),
-    hicache_io_backend="raiden",
+    hicache_io_backend="tpu-sync",
     hicache_mem_layout="page_first_fused",
     hicache_write_policy="write_through",
     # cached_tokens_details in /generate replies needs the cache report.

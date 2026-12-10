@@ -167,7 +167,7 @@ MAX_TOTAL_TOKENS = 245760
 # prefix (~369k tokens), and the offload probe plus its fillers (~504k tokens).
 HICACHE_RATIO = 3
 HICACHE_WRITE_POLICY = "write_through"
-DISAGG_TRANSFER_BACKEND = "raiden"
+DISAGG_TRANSFER_BACKEND = "tpu-sync"
 RETRACTION_BACKUP = "cpu_tensor"
 
 # The single-host GPT-OSS EAGLE3 gate measured about 0.785 over 200 examples.
@@ -537,7 +537,7 @@ def engine_configuration_failures(
 
     prefill_only = {
         "enable_hierarchical_cache": True,
-        "hicache_io_backend": "raiden",
+        "hicache_io_backend": "tpu-sync",
         "hicache_mem_layout": "page_first_fused",
         "hicache_write_policy": HICACHE_WRITE_POLICY,
         "disable_radix_cache": False,
@@ -1414,7 +1414,7 @@ class TestPdSingleHostMxint8MultiTurnGptOss120bConfiguration(unittest.TestCase):
             with self.subTest(role):
                 args = plan["server_args"]
                 self.assertEqual(args["disaggregation_mode"], role)
-                self.assertEqual(args["disaggregation_transfer_backend"], "raiden")
+                self.assertEqual(args["disaggregation_transfer_backend"], "tpu-sync")
                 self.assertEqual(args["tp_size"], TP_SIZE)
                 self.assertEqual(args["ep_size"], EP_SIZE)
                 self.assertEqual(args["page_size"], PAGE_SIZE)
@@ -1452,7 +1452,7 @@ class TestPdSingleHostMxint8MultiTurnGptOss120bConfiguration(unittest.TestCase):
         self.assertFalse(prefill["disable_radix_cache"])
         self.assertTrue(prefill["enable_hierarchical_cache"])
         self.assertEqual(prefill["hicache_ratio"], HICACHE_RATIO)
-        self.assertEqual(prefill["hicache_io_backend"], "raiden")
+        self.assertEqual(prefill["hicache_io_backend"], "tpu-sync")
         self.assertEqual(prefill["hicache_mem_layout"], "page_first_fused")
         self.assertEqual(prefill["hicache_write_policy"], HICACHE_WRITE_POLICY)
         self.assertTrue(prefill["enable_cache_report"])
@@ -1761,7 +1761,7 @@ class TestPdSingleHostMxint8MultiTurnGptOss120bConfiguration(unittest.TestCase):
     def _server_info(self, role: str) -> Dict[str, Any]:
         info = {
             "disaggregation_mode": role,
-            "disaggregation_transfer_backend": "raiden",
+            "disaggregation_transfer_backend": "tpu-sync",
             "tp_size": TP_SIZE,
             "ep_size": EP_SIZE,
             "page_size": PAGE_SIZE,
@@ -1776,7 +1776,7 @@ class TestPdSingleHostMxint8MultiTurnGptOss120bConfiguration(unittest.TestCase):
         }
         if role == "prefill":
             info.update(
-                hicache_io_backend="raiden",
+                hicache_io_backend="tpu-sync",
                 hicache_mem_layout="page_first_fused",
                 hicache_write_policy="write_through",
                 disable_radix_cache=False,

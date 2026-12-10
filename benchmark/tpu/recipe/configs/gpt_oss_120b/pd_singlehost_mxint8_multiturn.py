@@ -49,7 +49,7 @@ PREFILL_CONFIG["server_args"].update(
     # A host pool of 3x the device pool holds every session's prefix and the
     # ~126k offload probe plus its fillers.
     hicache_ratio=3,
-    hicache_io_backend="raiden",
+    hicache_io_backend="tpu-sync",
     hicache_mem_layout="page_first_fused",
     hicache_write_policy="write_through",
     enable_cache_report=True,
