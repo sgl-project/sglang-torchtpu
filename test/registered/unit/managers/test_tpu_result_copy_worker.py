@@ -11,7 +11,9 @@ import torch
 
 from sglang.srt.speculative.eagle_info import EagleDraftInput
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang_tpu import result_copy_worker
 from sglang_tpu.experimental.speculative.block_info import HostPaddedBlockDraftInput
+from sglang_tpu.hooks import cpu_pinning
 from sglang_tpu.result_copy_worker import (
     TpuAsyncCopyEvent,
     TPUAsyncCopyWorker,
@@ -141,7 +143,14 @@ def test_worker_preserves_context_and_serializes_copies(monkeypatch):
     def make_result(first):
         event = DelayedCopyEvent()
         event.transferred.set()
-        result = SimpleNamespace(copy_done=event, next_draft_input=None)
+        logits_output = SimpleNamespace(
+            next_token_top_logprobs_val=None,
+            next_token_top_logprobs_idx=None,
+            next_token_token_ids_logprobs_val=None,
+        )
+        result = SimpleNamespace(
+            copy_done=event, next_draft_input=None, logits_output=logits_output
+        )
 
         def copy_to_cpu(return_logprob, return_hidden_states):
             assert get_ident() != scheduler_thread
@@ -273,5 +282,106 @@ def test_view_tail_is_cloned_on_the_submitting_thread(monkeypatch):
     assert tail is draft_tail
 
 
+def test_copy_to_host_resolves_after_the_transfer_lands(monkeypatch):
+    """A single-tensor copy is issued on the worker's stream and resolves only
+    once its event has synchronized. A view is copied as it is: a device clone
+    would add an eager program per step at the live batch shape. The worker
+    thread, started after the scheduler pinned its main thread, leaves that core."""
+    steps = []
+    placed = []
+    monkeypatch.setattr(cpu_pinning, "_other_cpus", {7})
+    monkeypatch.setattr(
+        cpu_pinning.os,
+        "sched_setaffinity",
+        lambda pid, cpus: placed.append((get_ident(), pid, set(cpus))),
+        raising=False,
+    )
+    private_stream = object()
+    landed = Event()
+
+    @contextmanager
+    def on_stream(value):
+        steps.append(("enter", value))
+        yield
+        steps.append(("leave", value))
+
+    class CopyEvent:
+        def record(self, stream):
+            steps.append(("record", stream))
+
+        def synchronize(self):
+            assert landed.wait(timeout=5)
+            steps.append("synchronized")
+
+    device_module = SimpleNamespace(
+        Stream=Mock(return_value=private_stream), stream=on_stream, Event=CopyEvent
+    )
+    monkeypatch.setattr(torch, "get_device_module", Mock(return_value=device_module))
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(
+        torch.accelerator,
+        "device_index",
+        lambda value: contextmanager(lambda: (yield))(),
+    )
+    host = object()
+    view = Mock(_base=object())
+    view.to.side_effect = lambda *args, **kwargs: steps.append("copy") or host
+
+    worker = TPUAsyncCopyWorker()
+    try:
+        copy = worker.copy_to_host(view)
+        with pytest.raises(TimeoutError):
+            copy.result(timeout=0.05)
+        landed.set()
+        assert copy.result(timeout=5) is host
+    finally:
+        landed.set()
+        worker.close()
+    view.clone.assert_not_called()
+    view.to.assert_called_once_with("cpu", non_blocking=True)
+    [(thread, pid, cpus)] = placed
+    assert thread != get_ident() and (pid, cpus) == (0, {7})
+    assert steps == [
+        ("enter", private_stream),
+        "copy",
+        ("record", private_stream),
+        ("leave", private_stream),
+        "synchronized",
+    ]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+def test_logprob_rows_reach_host_in_one_copy(monkeypatch):
+    """Decode top-k rows are views of one [bs, max_k] tensor; one copy must move them all,
+    since each TPU copy blocks. Rows that are not views of one tensor stay for copy_to_cpu."""
+    values = torch.arange(12, dtype=torch.float32).reshape(4, 3).clone()
+    rows = [values[i][:k] for i, k in enumerate([3, 0, 1, 2])]
+    copies = []
+    real_to = torch.Tensor.to
+
+    def to(self, *args, **kwargs):
+        copies.append(tuple(self.shape))
+        return real_to(self, *args, **kwargs).clone()
+
+    monkeypatch.setattr(torch.Tensor, "to", to)
+    host_rows = result_copy_worker._rows_to_host(rows)
+
+    assert copies == [(4, 3)]
+    for row, host_row in zip(rows, host_rows, strict=True):
+        assert torch.equal(row, host_row)
+
+    copies.clear()
+    host_rows = result_copy_worker._rows_to_host([values[0][:2], None, values[3]])
+    assert copies == [(4, 3)]
+    assert host_rows[1] is None
+    assert torch.equal(host_rows[2], values[3])
+
+    copies.clear()
+    separate = [torch.ones(2), torch.ones(3)]
+    advanced = [values[0, [0, 2]], values[1, [1]]]
+    for unchanged in (separate, advanced, [], [None]):
+        assert result_copy_worker._rows_to_host(unchanged) is unchanged
+    assert copies == []

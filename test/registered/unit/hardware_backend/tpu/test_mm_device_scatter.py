@@ -2,12 +2,10 @@
 
 import os
 import unittest
-from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
-from torch_tpu._internal import execution_mode
 
 from sglang.srt.environ import envs
 from sglang.srt.managers import mm_schedule, mm_utils
@@ -27,23 +25,12 @@ from sglang_tpu.patches import _register_aten_fallbacks
 register_tpu_ci(est_time=30, suite="stage-a-test-tpu-unit", chips=1)
 
 
-@contextmanager
-def _disable_cpu_fallback():
-    original = execution_mode.enable_cpu_fallback
-    execution_mode.enable_cpu_fallback = False
-    try:
-        yield
-    finally:
-        execution_mode.enable_cpu_fallback = original
-
-
 @unittest.skipUnless(
     hasattr(torch, "accelerator") and torch.accelerator.is_available(), "requires TPU"
 )
 class TestDeviceEncoderScatter(unittest.TestCase):
     def setUp(self):
         _register_aten_fallbacks()
-        self.enterContext(_disable_cpu_fallback())
 
     def test_non_chunked_embed(self):
         for on_device in (None, False, True):

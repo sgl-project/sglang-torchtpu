@@ -33,8 +33,9 @@ from typing import TYPE_CHECKING, NamedTuple
 import numpy as np
 import torch
 
-from sglang.srt.configs.hybrid_arch import mambaish_config
+from sglang.srt.configs.hybrid_arch import hybrid_gdn_config, mambaish_config
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.runtime_context import get_memory
 from sglang_tpu.attention_pallas_rpa_base import (
     BaseTpuPallasRpaAttnBackend,
     PallasForwardMetadata,
@@ -346,7 +347,7 @@ class TpuFlywheelAttnBackend(BaseTpuPallasRpaAttnBackend):
     def __init__(
         self, model_runner: "ModelRunner", speculative_step_id: int = 0
     ) -> None:
-        _check_model(model_runner)
+        check_flywheel_model(model_runner)
         super().__init__(model_runner, speculative_step_id)
         if _pool_kv_pack_heads(self.token_to_kv_pool) > 1:
             raise ValueError(
@@ -483,20 +484,26 @@ class TpuFlywheelAttnBackend(BaseTpuPallasRpaAttnBackend):
         return (slots // self.page_size).to(torch.int32).numpy()
 
 
-def _check_model(model_runner: "ModelRunner") -> None:
+def check_flywheel_model(model_runner: "ModelRunner") -> None:
     """Reject the model features the flywheel kernels lack, in one error."""
     model_config = model_runner.model_config
     problems = []
     if model_runner.use_mla_backend:
-        problems.append("MLA models are not supported")
-    if model_config.head_dim not in FLYWHEEL_HEAD_DIMS:
+        from sglang_tpu.attention_flywheel_mla import check_flywheel_mla_model
+
+        problems += check_flywheel_mla_model(model_runner)
+    elif model_config.head_dim not in FLYWHEEL_HEAD_DIMS:
         problems.append(
             f"head_dim {model_config.head_dim} is not one of {FLYWHEEL_HEAD_DIMS}"
         )
     if model_config.is_hybrid_swa:
         problems.append("hybrid sliding-window models are not supported")
-    if mambaish_config(model_config) is not None:
-        problems.append("hybrid linear-attention models are not supported")
+    if hybrid_gdn_config(model_config) is not None:
+        # flywheel's GDN kernel writes no radix cache snapshots.
+        if not get_memory().disable_radix_cache:
+            problems.append("hybrid GDN models need --disable-radix-cache")
+    elif mambaish_config(model_config) is not None:
+        problems.append("linear-attention layers other than GDN are not supported")
     if problems:
         raise ValueError(
             "--attention-backend flywheel cannot serve this model: "

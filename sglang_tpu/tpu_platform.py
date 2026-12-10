@@ -552,7 +552,9 @@ def _validate_pipeline_parallel_args(server_args: ServerArgs) -> None:
     their next iteration. The scheduler must therefore receive and forward
     the last stage's outputs before it launches a forward, not after: that is
     the async-batch-depth 1 order (depth 0 does the ring exchange after the
-    forward and the two waits form a cycle). A stage of several devices runs
+    forward and the two waits form a cycle). The buffered hand-off
+    (SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF) pairs no launches and takes any
+    depth of at least 1, defaulting to 1 as well. A stage of several devices runs
     its own collectives over the stage's devices (this needs a torch_tpu that
     compiles a collective for its device group only), while the hand-off
     stays the one collective every stage launches.
@@ -564,12 +566,29 @@ def _validate_pipeline_parallel_args(server_args: ServerArgs) -> None:
 
     cfg = resolving_view(server_args)
     pp = cfg.pp_size
-    if cfg.pp_async_batch_depth > 1:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if pp > 1 and tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get():
+        # The buffered hand-off pairs no launches, so any depth of at least 1
+        # works; it runs at depth 1 like the wave unless asked. Deeper
+        # scheduler loops (vllm-torchtpu #2527 keeps stages // 2 extra steps)
+        # measured 2-6% slower on GPT-OSS-120B PP8 prefill.
+        if cfg.pp_async_batch_depth < 1:
+            logger.info(
+                "Pipeline parallelism on TPU with the buffered hand-off runs "
+                "with --pp-async-batch-depth 1 (got %d); set it higher to keep "
+                "more micro-batches in flight.",
+                cfg.pp_async_batch_depth,
+            )
+            declare_resolution(
+                server_args, "tpu.apply_server_args_defaults", pp_async_batch_depth=1
+            )
+    elif cfg.pp_async_batch_depth > 1:
         raise NotImplementedError(
             "Pipeline parallelism on TPU requires --pp-async-batch-depth 1 "
             "so output delivery and activation hand-offs keep the same pace."
         )
-    if cfg.pp_async_batch_depth < 1:
+    elif cfg.pp_async_batch_depth < 1:
         logger.info(
             "Pipeline parallelism on TPU runs with --pp-async-batch-depth 1 "
             "(got %d): the ICI hand-off needs the last stage's outputs "
@@ -944,6 +963,13 @@ def _register_attention_backends() -> None:
 
     @register_attention_backend("flywheel")
     def create_flywheel_backend(runner):
+        if runner.use_mla_backend:
+            from sglang_tpu.attention_flywheel import check_flywheel_model
+            from sglang_tpu.attention_flywheel_mla import TpuFlywheelMlaAttnBackend
+
+            check_flywheel_model(runner)
+            return TpuFlywheelMlaAttnBackend(runner)
+
         from sglang_tpu.attention_flywheel import TpuFlywheelAttnBackend
 
         return TpuFlywheelAttnBackend(runner)
@@ -959,11 +985,12 @@ def _register_attention_backends() -> None:
 
 
 def _register_models() -> None:
-    """Add the model implementations that only this package provides to the registry."""
-    from sglang.srt.models.registry import ModelRegistry
+    """Register this package's models over core's same-named ones (e.g. Muse Spark)."""
+    from sglang.srt.models.registry import ModelRegistry, import_model_classes
 
-    # Preserve the external-model fast path without importing unused catalogs.
-    ModelRegistry.register_lazy("sglang_tpu.models")
+    # Same precedence as SGLANG_EXTERNAL_MODEL_PACKAGE: wins the resolve fast path
+    # and the default-catalog merge, without importing the core catalog.
+    ModelRegistry.models.update(import_model_classes("sglang_tpu.models", strict=True))
 
 
 def _resolve_num_hidden_layers(server_args) -> int:
@@ -1139,8 +1166,9 @@ def _validate_decode_context_parallel(server_args) -> None:
 
 def _validate_sparse_mla_decode_context_parallel(cfg) -> None:
     """The sparse MLA backend's DCP path (attention_pallas_mla_sparse_dcp)
-    stripes the latent cache by page and keeps the indexer replicated; refuse
-    what it does not implement on top of the checks shared with batched RPA."""
+    stripes the latent cache by page and keeps the indexer replicated (or
+    striped too, with SGLANG_TPU_DCP_SHARDED_INDEX); refuse what it does not
+    implement on top of the checks shared with batched RPA."""
     from sglang_tpu.envs import envs as tpu_envs
 
     if tpu_envs.SGLANG_TPU_GLM_FLASH_MEGAKERNEL.get():
@@ -1159,11 +1187,6 @@ def _validate_sparse_mla_decode_context_parallel(cfg) -> None:
         raise ValueError(
             "--enable-mixed-chunk is not supported with "
             "--decode-context-parallel-size > 1 and pallas_tpu_mla_sparse."
-        )
-    if cfg.dcp_replicate_q_proj:
-        raise ValueError(
-            "--dcp-replicate-q-proj is not supported with pallas_tpu_mla_sparse: "
-            "the backend gathers the DCP group's query heads itself."
         )
     if cfg.kv_cache_dtype not in ("fp8", "fp8_e4m3"):
         raise ValueError(
@@ -1259,6 +1282,7 @@ class TpuSRTPlatform(SRTPlatform):
                 cfg.dp_size,
                 cfg.tp_size,
                 cfg.dist_init_addr if cfg.nnodes > 1 else None,
+                cfg.pp_size,
             )
         _prepare_tpu_env(
             cfg.dp_size * cfg.tp_size * cfg.pp_size,
@@ -1483,6 +1507,10 @@ class TpuSRTPlatform(SRTPlatform):
             )
 
             return TpuModelOptMixedPrecisionConfig
+        if quantization == "inkling2":
+            from sglang_tpu.models.inkling2_small.quant import TpuInkling2QuantConfig
+
+            return TpuInkling2QuantConfig
         return None
 
     def get_mha_kv_pool_cls(self) -> type:
@@ -1519,11 +1547,14 @@ class TpuSRTPlatform(SRTPlatform):
 
     def supports_mamba_prefix_cache(self, model_config) -> bool:
         from sglang.srt.configs.hybrid_arch import hybrid_gdn_config, hybrid_kda_config
+        from sglang_tpu.models.inkling2_small.hooks import is_inkling2
 
         # GDN and KDA run the same kernel and pass it the same snapshot plan.
+        # So does the Inkling2 sconv backend (conv-only state).
         return (
             hybrid_gdn_config(model_config) is not None
             or hybrid_kda_config(model_config) is not None
+            or is_inkling2(model_config.hf_config)
         )
 
     def validate_mamba_prefix_cache(self, view, hf_config=None) -> None:
@@ -1639,7 +1670,8 @@ class TpuSRTPlatform(SRTPlatform):
         # upstream pool.
         from sglang.srt.runtime_context import get_exec
 
-        if get_exec().kernel.attention_backend == "pallas_tpu_mla":
+        # flywheel's MLA kernels address the same layout.
+        if get_exec().kernel.attention_backend in ("pallas_tpu_mla", "flywheel"):
             from sglang_tpu.kv_pool import (
                 TpuFusedMLATokenToKVPool,
             )
@@ -1799,6 +1831,11 @@ class TpuSRTPlatform(SRTPlatform):
     def is_pin_memory_available(self, device=None) -> bool:
         return False
 
+    def supports_async_d2h_without_pinned_memory(self) -> bool:
+        # torch_tpu as pinned in python/pyproject_tpu.toml keeps an async D2H
+        # copy's source and destination alive until the copy completes.
+        return True
+
     def supports_decode_context_parallel(self) -> bool:
         return True
 
@@ -1882,9 +1919,10 @@ class TpuSRTPlatform(SRTPlatform):
             cfg.dp_size,
             cfg.tp_size,
             cfg.ep_size,
-            dp_rank * cfg.tp_size + tp_rank,
+            (dp_rank * cfg.pp_size + pp_rank) * cfg.tp_size + tp_rank,
             cfg.dist_timeout or 7200,
             cfg.dcp_size,
+            cfg.pp_size,
         )
         # The session rank chooses the physical device. Engine-local co-location
         # binding would put every replica on the first engine's devices.
@@ -2096,9 +2134,9 @@ class TpuSRTPlatform(SRTPlatform):
 
     def get_device_name(self, device_id: int = 0) -> str:
         try:
-            from torch_tpu._internal.utils import hardware
+            import torch_tpu  # noqa: F401
 
-            return hardware.get_tpu_device_name()
+            return torch.tpu.get_device_properties().name
         except Exception:
             return "tpu"
 

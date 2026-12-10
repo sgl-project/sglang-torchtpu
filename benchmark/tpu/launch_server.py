@@ -42,9 +42,8 @@ MULTIHOST_ENV = (
     "TORCH_TPU_SLICEBUILDER_ADDRESSES",
     "TORCH_TPU_TOPOLOGY",
 )
-# The name torch_tpu itself reads for the tier-2 cache; the launcher's
-# TORCH_TPU_INTERNAL_* spelling is mirrored onto it by the TPU env override.
 TIER2_CACHE_ENV = "TORCH_TPU_TIER2_COMPILATION_CACHE"
+TIER3_CACHE_ROOT_ENV = "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"
 
 
 def _object(value: Any, name: str) -> dict:
@@ -180,17 +179,14 @@ def resolve_server(config: LaunchConfig, inherited, *, single_host=False):
             "_"
         )
         cache_defaults = {
-            "TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE": env.get(
-                "TORCH_TPU_TIER2_NAME", f"torchtpu_{model_slug}"
-            ),
-            "TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT": env.get(
+            TIER2_CACHE_ENV: env.get("TORCH_TPU_TIER2_NAME", f"torchtpu_{model_slug}"),
+            TIER3_CACHE_ROOT_ENV: env.get(
                 "TORCH_TPU_TIER3_ROOT",
                 str(
                     Path(env.get("HOME", str(Path.home())))
                     / ".cache/torch_tpu_compile_cache"
                 ),
             ),
-            "TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_LOCAL_BACKUP_TASK": "1",
         }
         for name, value in cache_defaults.items():
             if name not in config.runtime_envs:
@@ -698,18 +694,18 @@ def prepare_runtime_env(env):
             preloads.insert(0, str(stub.absolute()))
         env["LD_PRELOAD"] = ":".join(preloads)
     for name in (
-        "TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT",
+        TIER3_CACHE_ROOT_ENV,
         "SGLANG_TORCH_PROFILER_DIR",
         "TORCH_COMPILE_DEBUG_DIR",
     ):
         if env.get(name):
             Path(env[name]).mkdir(parents=True, exist_ok=True)
-    if env.get("TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE"):
+    tier2_cache = env.get(TIER2_CACHE_ENV)
+    if tier2_cache and tier2_cache != "disabled":
         try:
-            (
-                Path("/dev/shm/torch_tpu_cache")
-                / env["TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE"]
-            ).mkdir(parents=True, exist_ok=True)
+            (Path("/dev/shm/torch_tpu_cache") / tier2_cache).mkdir(
+                parents=True, exist_ok=True
+            )
         except OSError:
             pass  # The tier-2 cache is optional, as in the shell launcher.
     return env

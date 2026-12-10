@@ -318,7 +318,7 @@ def direct_compile(
 def _input_spec(tensor: torch.Tensor) -> tuple:
     """(shape, dtype, device, device layout) a compiled executable binds."""
     layout = (
-        tpu_torch_compile.get_device_layout_if_materialized(tensor)
+        torch.tpu.get_device_layout_if_materialized(tensor)
         if tensor.device.type == "tpu"
         else None
     )
@@ -1372,7 +1372,7 @@ def _record_lowered_graph(
 def _device_layout(tensor: torch.Tensor) -> Any:
     if tensor.device.type != "tpu":
         return None
-    return tpu_torch_compile.get_device_layout_if_materialized(tensor)
+    return torch.tpu.get_device_layout_if_materialized(tensor)
 
 
 def _keyed_layout(tensor: torch.Tensor) -> Any:

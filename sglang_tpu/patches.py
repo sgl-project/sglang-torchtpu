@@ -70,10 +70,11 @@ def _configure_eager_mode() -> None:
     # steps, so per-step recompiles are cheap and overlap execution. DEFER_AND_FUSE
     # instead fuses a variable-size batch of pending ops into one graph per
     # materialization.
-    from torch_tpu._internal import execution_mode
+    import torch
+    import torch_tpu  # noqa: F401
 
     mode_name = envs.SGLANG_TPU_EAGER_MODE.get()
-    execution_mode.eager_mode = getattr(execution_mode.EagerMode, mode_name)
+    torch.tpu.eager_mode = getattr(torch.tpu.EagerMode, mode_name)
     logger.info("TorchTPU eager mode set to %s.", mode_name)
 
 
@@ -236,9 +237,14 @@ def compute_single_host_tpu_env(world_size: int) -> dict:
 
 def _resolve_single_host_tpu_topology(world_size: int) -> str | None:
     """Resolve topology inside a worker, where importing TorchTPU is allowed."""
-    from torch_tpu._internal.utils import hardware
+    import torch
+    import torch_tpu  # noqa: F401
 
-    return hardware.get_tpu_topology(world_size)
+    try:
+        props = torch.tpu.get_device_properties()
+    except RuntimeError:
+        return None
+    return ",".join(map(str, props.topology(world_size)))
 
 
 def _set_torch_tpu_topology_env_single(world_size: int) -> None:

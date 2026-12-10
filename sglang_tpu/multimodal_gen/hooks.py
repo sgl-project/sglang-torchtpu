@@ -21,6 +21,11 @@ H3_MEGAKERNEL_HOOKS = [
         HookType.AFTER,
     ),
     (
+        "sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3DiTModel._validate_ulysses_heads",
+        "allow_padded_heads",
+        HookType.AROUND,
+    ),
+    (
         "sglang.multimodal_gen.runtime.models.dits.minimax_h3.MiniMaxH3DiTModel.validate_weight_update_source",
         "refuse_weight_updates",
         HookType.BEFORE,
@@ -53,6 +58,16 @@ H3_MEGAKERNEL_HOOKS = [
     (
         "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.packed_sequence.minimax_h3_padded_seq_len",
         "pad_to_kernel_rows",
+        HookType.AROUND,
+    ),
+]
+
+# (target, function of minimax_h3/vae_opt.py, hook type) with the fused ViT blocks
+# (SGLANG_TPU_OPT_H3_VAE_FUSED_LINEARS): the room an H3 decode leaves for weight splits.
+H3_VAE_HOOKS = [
+    (
+        "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages.decoding.MiniMaxH3DecodingStage.forward",
+        "note_stage_room_after",
         HookType.AROUND,
     ),
 ]
@@ -117,6 +132,11 @@ def register() -> None:
     if envs.SGLANG_TPU_ENABLE_H3_MEGAKERNEL.get():
         for target, name, hook_type in H3_MEGAKERNEL_HOOKS:
             HookRegistry.register(target, _h3_megakernel(name), hook_type)
+    if envs.SGLANG_TPU_OPT_H3_VAE_FUSED_LINEARS.get():
+        from sglang_tpu.multimodal_gen.minimax_h3 import vae_opt
+
+        for target, name, hook_type in H3_VAE_HOOKS:
+            HookRegistry.register(target, getattr(vae_opt, name), hook_type)
     if envs.SGLANG_TPU_ENABLE_WAN_MEGAKERNEL.get():
         for target, name, hook_type in WAN_MEGAKERNEL_HOOKS:
             HookRegistry.register(target, _wan_megakernel(name), hook_type)

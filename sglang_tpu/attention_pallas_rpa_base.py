@@ -133,6 +133,8 @@ class _LayerAttention(NamedTuple):
     v_scale: float | None
     use_causal_mask: bool
     pack: int
+    # Relative-bias / per-token-sink kernel kwargs (``_rel_kwargs``); default kernel only.
+    rel: dict[str, torch.Tensor] | None = None
 
 
 @dataclass
@@ -300,6 +302,9 @@ class InvokeKernelFn(Protocol):
         v_scale,
         decode_query_size: int = 1,
         use_causal_mask: bool = True,
+        rel_r=None,
+        rel_proj=None,
+        token_sink=None,
     ) -> tuple: ...
 
 
@@ -336,6 +341,9 @@ class RpaKernelSpec:
     # per sequence, so fixed-width target verification and decode-phase draft
     # extension run as decode.
     supports_decode_query_size: bool = False
+    # Whether the kernel consumes a learned relative-position bias
+    # (``rel_r``/``rel_proj``) and per-token sinks (``token_sink``).
+    supports_rel_bias: bool = False
 
 
 # torch custom ops are process-global; cache one per op_name so repeated backend
@@ -411,6 +419,14 @@ def _resolve_decode_query_size(
     return get_spec().speculative_num_draft_tokens or 1
 
 
+_REL_KWARGS = ("rel_r", "rel_proj", "token_sink")
+
+
+def _rel_kwargs(kwargs: dict) -> dict[str, torch.Tensor]:
+    """Relative-bias / per-token-sink attention kwargs the caller actually set."""
+    return {k: kwargs[k] for k in _REL_KWARGS if kwargs.get(k) is not None}
+
+
 def _build_pallas_kernel_op(spec: RpaKernelSpec):
     """Lazily register ``spec``'s ragged_paged_attention kernel as a torch custom op.
 
@@ -454,10 +470,24 @@ def _build_pallas_kernel_op(spec: RpaKernelSpec):
         decode_query_size: int = 1,
         prefill_kv_tile_hint: jax.Array | None = None,
         use_causal_mask: bool = True,
+        rel_r: jax.Array | None = None,
+        rel_proj: jax.Array | None = None,
+        token_sink: jax.Array | None = None,
         layer_idx: jax.Array | None = None,
     ) -> tuple[jax.Array, jax.Array]:
         if not spec.supports_attention_sink and attention_sink is not None:
             raise NotImplementedError(f"{op_name} does not support attention sinks")
+        rel_options = {}
+        if rel_proj is not None or token_sink is not None:
+            if not spec.supports_rel_bias:
+                raise NotImplementedError(
+                    f"{op_name} does not support relative bias or per-token sinks"
+                )
+            rel_options = {
+                "rel_r": rel_r,
+                "rel_proj": rel_proj,
+                "token_sink": token_sink,
+            }
         kv_cache_flat = kv_cache_fused
         if layer_idx is not None:
             num_blocks, layer_num = kv_cache_fused.shape[:2]
@@ -494,6 +524,7 @@ def _build_pallas_kernel_op(spec: RpaKernelSpec):
             decode_query_size=decode_query_size,
             use_causal_mask=use_causal_mask,
             **hint_options,
+            **rel_options,
         )
         return output, updated.reshape(kv_cache_fused.shape)
 
@@ -502,9 +533,9 @@ def _build_pallas_kernel_op(spec: RpaKernelSpec):
         name=f"jax_{op_name}",
         # Static (non-traced) args by _wrapped position: 10=sm_scale,
         # 11=sliding_window, 12=soft_cap, 13=k_scale, 14=v_scale,
-        # 15=decode_query_size, 17=use_causal_mask. 16=prefill_kv_tile_hint and
-        # 18=layer_idx are traced; a traced layer_idx lets every layer share one
-        # program.
+        # 15=decode_query_size, 17=use_causal_mask. 16=prefill_kv_tile_hint,
+        # 18-20=rel_r/rel_proj/token_sink and 21=layer_idx are traced; a traced
+        # layer_idx lets every layer share one program.
         static_argnums=(10, 11, 12, 13, 14, 15, 17),
         donate_argnums=(3,),
         input_output_aliases={3: 1},
@@ -535,6 +566,9 @@ def _build_pallas_kernel_op(spec: RpaKernelSpec):
         decode_query_size: int = 1,
         prefill_kv_tile_hint: torch.Tensor | None = None,
         use_causal_mask: bool = True,
+        rel_r: torch.Tensor | None = None,
+        rel_proj: torch.Tensor | None = None,
+        token_sink: torch.Tensor | None = None,
         layer_idx: torch.Tensor | None = None,
     ) -> torch.Tensor:
         with tpu_info_for_cpu_export():
@@ -557,6 +591,9 @@ def _build_pallas_kernel_op(spec: RpaKernelSpec):
                 decode_query_size,
                 prefill_kv_tile_hint,
                 use_causal_mask,
+                rel_r,
+                rel_proj,
+                token_sink,
                 layer_idx,
             )
         return output
@@ -1302,12 +1339,17 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             query_lens=query_lens,
         )
 
-        # Gather only the strided page-slot columns [bs, pages_per_seq] (one
-        # slot per page), not the full [bs, max_ctx] row.
-        page_cols = self._host_page_columns(pages_per_seq, self._page_stride)
-        per_seq = req_to_token[req_pool_indices[:, None], page_cols[None, :]]
-        page_indices = (per_seq // self._page_stride).to(torch.int32)
-        page_indices = page_indices.reshape(bs * pages_per_seq).contiguous()
+        # Share the page-table gather + H2D across backends on the same
+        # req_to_token_pool (e.g. target verify and draft steps): when
+        # req_to_token._version and req_pool_indices are unchanged, reuse both
+        # CPU and device page_indices in O(bs) without re-gathering or H2D.
+        page_indices, page_indices_dev = self._get_page_indices_metadata(
+            req_to_token=req_to_token,
+            req_pool_indices=req_pool_indices,
+            bs=bs,
+            pages_per_seq=pages_per_seq,
+            device=device,
+        )
 
         # Sliding-window attention uses a separate KV pool. Translate full-pool
         # page indices through the CPU mapping before uploading or reusing them.
@@ -1339,9 +1381,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             kv_lens=kv_lens,
             cu_q_lens=cu_q_lens,
             cu_kv_lens=cu_kv_lens,
-            page_indices=self._value_metadata(
-                name="page_indices", value=page_indices, device=device
-            ),
+            page_indices=page_indices_dev,
             distribution=distribution,
             active_num_tokens=active_num_tokens,
             swa_page_indices=swa_page_indices,
@@ -1351,6 +1391,64 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             decode_query_size=decode_query_size,
             segments=segments,
         )
+
+    def _get_page_indices_metadata(
+        self,
+        *,
+        req_to_token: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        bs: int,
+        pages_per_seq: int,
+        device: torch.device,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build or reuse CPU and device ``page_indices`` across shared-pool backends."""
+        if self._host_metadata_cache is None:
+            page_cols = self._host_page_columns(pages_per_seq, self._page_stride)
+            per_seq = req_to_token[req_pool_indices[:, None], page_cols[None, :]]
+            page_indices = (
+                (per_seq // self._page_stride)
+                .to(torch.int32)
+                .reshape(bs * pages_per_seq)
+                .contiguous()
+            )
+            return page_indices, page_indices.to(device, non_blocking=True)
+
+        shared = getattr(self.req_to_token_pool, "_tpu_page_indices_cache", None)
+        if shared is None:
+            shared = {}
+            self.req_to_token_pool._tpu_page_indices_cache = shared
+
+        pool_key = (id(req_to_token), pages_per_seq, self._page_stride, str(device))
+        entry = shared.get(pool_key)
+        table_ver = req_to_token._version
+        if entry is not None:
+            cached_ver, cached_rows, cached_cpu, cached_dev, h2d_cache = entry
+            if (
+                cached_ver == table_ver
+                and cached_rows.shape == req_pool_indices.shape
+                and torch.equal(cached_rows, req_pool_indices)
+            ):
+                return cached_cpu, cached_dev
+        else:
+            h2d_cache = HostMetadataCache()
+
+        page_cols = self._host_page_columns(pages_per_seq, self._page_stride)
+        per_seq = req_to_token[req_pool_indices[:, None], page_cols[None, :]]
+        page_indices = (
+            (per_seq // self._page_stride)
+            .to(torch.int32)
+            .reshape(bs * pages_per_seq)
+            .contiguous()
+        )
+        page_indices_dev = h2d_cache.get_by_value("page_indices", page_indices, device)
+        shared[pool_key] = (
+            table_ver,
+            req_pool_indices.clone(),
+            page_indices,
+            page_indices_dev,
+            h2d_cache,
+        )
+        return page_indices, page_indices_dev
 
     def _host_page_columns(self, pages_per_seq: int, page_size: int) -> torch.Tensor:
         """Cached ``[pages_per_seq]`` req_to_token columns, one per page."""
@@ -1584,7 +1682,15 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         save_kv_cache: bool = True,
         **kwargs,
     ) -> torch.Tensor:
-        return self._forward(q, k, v, layer, forward_batch, sinks=kwargs.get("sinks"))
+        return self._forward(
+            q,
+            k,
+            v,
+            layer,
+            forward_batch,
+            sinks=kwargs.get("sinks"),
+            rel=_rel_kwargs(kwargs),
+        )
 
     def forward_decode(
         self,
@@ -1601,7 +1707,15 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         # TorchNativeAttnBackend.
         q_heads = layer.tp_q_head_num * getattr(layer, "dcp_q_heads_factor", 1)
         q = q.reshape(-1, q_heads * layer.qk_head_dim)
-        return self._forward(q, k, v, layer, forward_batch, sinks=kwargs.get("sinks"))
+        return self._forward(
+            q,
+            k,
+            v,
+            layer,
+            forward_batch,
+            sinks=kwargs.get("sinks"),
+            rel=_rel_kwargs(kwargs),
+        )
 
     def _kv_lens(self, forward_batch: ForwardBatch) -> torch.Tensor:
         # The fused draft loop runs every step on step 0's metadata and passes
@@ -1632,6 +1746,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         layer: "RadixAttention",
         forward_batch: ForwardBatch,
         sinks: torch.Tensor | None = None,
+        rel: dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         assert self.forward_metadata is not None, (
             "Pallas attention backend was not initialised for this forward pass; "
@@ -1748,6 +1863,13 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                 quantize=quantize_kv,
             )
 
+        if rel and (
+            self._dcp > 1 or pack > 1 or self.forward_metadata.cp_ring is not None
+        ):
+            raise NotImplementedError(
+                "relative bias and per-token sinks need dcp 1, no PCP ring and "
+                "unpacked KV heads"
+            )
         attend = self._attention_impl(self.forward_metadata)
         out = attend(
             _LayerAttention(
@@ -1769,6 +1891,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                 v_scale=v_scale,
                 use_causal_mask=use_causal_mask,
                 pack=pack,
+                rel=rel,
             )
         )
 
@@ -1819,6 +1942,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             a.v_scale,
             md.decode_query_size,
             use_causal_mask=a.use_causal_mask,
+            **(a.rel or {}),
             layer_idx=a.kv_layer_idx,
         )
 

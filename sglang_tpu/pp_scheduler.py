@@ -96,6 +96,8 @@ def build_scheduler_pp_wave(scheduler: Scheduler) -> PPWave | PPBufferedHandoff:
     num_aux = num_relayed_aux_slots(aux_config, model_runner.model)
     dtype = getattr(model_runner.model, "pp_transfer_dtype", model_runner.dtype)
     hidden = pp_transfer_hidden_size(model_runner.model_config)
+    # An aux capture slot is one layer's hidden state, not every mHC stream.
+    aux_hidden = model_runner.model_config.hidden_size
     if tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get():
         _check_buffered_supported(scheduler)
         wave = build_pp_buffered_handoff(
@@ -106,6 +108,7 @@ def build_scheduler_pp_wave(scheduler: Scheduler) -> PPWave | PPBufferedHandoff:
             num_aux=num_aux,
             dtype=dtype,
             aux_dtype=model_runner.dtype,
+            aux_hidden=aux_hidden,
             device=torch.device(model_runner.device),
             depth=tpu_envs.SGLANG_TPU_PP_BUFFERED_SEND_DEPTH.get(),
             rows_of=lambda batch: pp_forward_rows(scheduler, batch),
@@ -122,6 +125,7 @@ def build_scheduler_pp_wave(scheduler: Scheduler) -> PPWave | PPBufferedHandoff:
             num_aux=num_aux,
             dtype=dtype,
             aux_dtype=model_runner.dtype,
+            aux_hidden=aux_hidden,
             device=torch.device(model_runner.device),
         )
     # A forward hands on its token bucket, or its batch bucket when decoding.
@@ -173,6 +177,7 @@ def buffered_handoff_reserve_bytes(
         aux_dtype=model_dtype,
         depth=tpu_envs.SGLANG_TPU_PP_BUFFERED_SEND_DEPTH.get(),
         zero_residual_rows=_zero_residual_rows(t_bucketer, b_bucketer),
+        aux_hidden=model_config.hidden_size,
     )
 
 

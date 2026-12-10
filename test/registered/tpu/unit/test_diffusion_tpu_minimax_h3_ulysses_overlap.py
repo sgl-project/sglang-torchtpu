@@ -38,9 +38,12 @@ FLAGS_ON = " ".join(overlap.LIBTPU_FLAGS)
 def _skip_unless_tpu7x(test):
     if importlib.util.find_spec("torch_tpu") is None:
         test.skipTest("torch_tpu not available")
-    from torch_tpu._internal.utils.hardware import get_tpu_device_name
+    import torch_tpu  # noqa: F401
 
-    chip = get_tpu_device_name()
+    try:
+        chip = torch.tpu.get_device_properties().name
+    except RuntimeError as e:
+        test.skipTest(f"No recognized TPU attached: {e}")
     if "7" not in chip:
         test.skipTest(f"Pallas kernels are TPU7x-only, this chip is {chip!r}")
 

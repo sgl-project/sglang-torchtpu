@@ -68,6 +68,7 @@ from sglang_tpu.experimental.speculative.mtp.mtp_draft_worker import (
 from sglang_tpu.experimental.speculative.spec_ops import (
     build_chain_block_inputs,
     commit_carry,
+    seed_pd_carry_and_checkpoints,
     select_verify_rows,
 )
 from sglang_tpu.experimental.speculative.spec_types import (
@@ -86,6 +87,19 @@ _DRAFT_WORKER_CLS: dict[SpeculativeAlgorithm, type[TpuChainDraftWorker]] = {
     SpeculativeAlgorithm.EAGLE: TpuMtpDraftWorker,
     SpeculativeAlgorithm.EAGLE3: TpuEagle3DraftWorker,
 }
+
+
+def _rebind_tensor(tensor: torch.Tensor, update: torch.Tensor) -> None:
+    """Make ``tensor`` hold ``update``, a same-shape result computed from it.
+
+    A base tensor swaps in the new storage through ``.data``: TensorImpl
+    metadata only, so no TPU op runs and every holder of ``tensor`` sees the
+    update. A view, or a swap that would flip the inference flag, copies.
+    """
+    if tensor._base is None and tensor.is_inference() == update.is_inference():
+        tensor.data = update
+    else:
+        tensor.copy_(update)
 
 
 class TpuChainSpecWorker(TpuSpecWorker):
@@ -488,22 +502,55 @@ class TpuChainSpecWorker(TpuSpecWorker):
             mm_input_embeds=None,
         )
 
+    def _pd_checkpoint_read_offsets(self) -> torch.Tensor | None:
+        from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
+        from sglang_tpu.mamba_pool import TpuMambaPool
+
+        pool = self.target_worker.model_runner.req_to_token_pool
+        if not isinstance(pool, HybridReqToTokenPool):
+            return None
+        mamba_pool = pool.mamba_pool
+        if not isinstance(mamba_pool, TpuMambaPool):
+            return None
+        return mamba_pool.checkpoint_read_offsets
+
     def _seed_carry(
         self,
         req_pool_indices_cpu: torch.Tensor,
         hidden_cpu: torch.Tensor,
         dsa_topk_cpu: torch.Tensor | None = None,
+        mamba_slots_cpu: torch.Tensor | None = None,
     ) -> None:
         """Write a PD seed's [bs, H] host hidden into the carry table at the batch
-        bucket and, with index sharing, its [bs, W] DSA top-k into the seed table."""
+        bucket, optionally fused with GDN checkpoint read-offset reset, and with
+        index sharing, its [bs, W] DSA top-k into the seed table."""
         padded_bs = self._pad_bs(req_pool_indices_cpu.shape[0])
         # Padded rows write the reserved pool row 0.
         rows = padded_h2d(req_pool_indices_cpu.to(torch.int64), padded_bs, self.device)
-        self._chain_draft_worker.carry.index_copy_(
-            0,
-            rows,
-            padded_h2d(hidden_cpu.to(self._draft_runner.dtype), padded_bs, self.device),
+        hidden_dev = padded_h2d(
+            hidden_cpu.to(self._draft_runner.dtype), padded_bs, self.device
         )
+        offsets = (
+            self._pd_checkpoint_read_offsets() if mamba_slots_cpu is not None else None
+        )
+        if offsets is not None:
+            from sglang_tpu.mamba_pool import AT_SLOT
+
+            mamba_slots_dev = padded_h2d(
+                mamba_slots_cpu.to(torch.int64), padded_bs, self.device
+            )
+            new_carry, new_offsets = seed_pd_carry_and_checkpoints(
+                self._chain_draft_worker.carry,
+                rows,
+                hidden_dev,
+                offsets,
+                mamba_slots_dev,
+                AT_SLOT,
+            )
+            _rebind_tensor(self._chain_draft_worker.carry, new_carry)
+            _rebind_tensor(offsets, new_offsets)
+        else:
+            self._chain_draft_worker.carry.index_copy_(0, rows, hidden_dev)
         seed_table = self._chain_draft_worker.dsa_seed_topk_table
         if seed_table is not None:
             # -1 selects no key: past the wire width, or when the prefill sent no seed.
@@ -516,11 +563,20 @@ class TpuChainSpecWorker(TpuSpecWorker):
     def _warmup_seed_carry(self) -> None:
         """_seed_carry at every batch bucket a PD seed batch pads to."""
         carry_size = self._chain_draft_worker.carry_size
+        has_offsets = self._pd_checkpoint_read_offsets() is not None
         for padded_bs in self._b_bucketer().buckets:
-            self._seed_carry(
-                torch.zeros((padded_bs,), dtype=torch.int64),
-                torch.zeros((padded_bs, carry_size), dtype=self._draft_runner.dtype),
+            zeros_rows = torch.zeros((padded_bs,), dtype=torch.int64)
+            zeros_hidden = torch.zeros(
+                (padded_bs, carry_size), dtype=self._draft_runner.dtype
             )
+            if has_offsets:
+                self._seed_carry(
+                    zeros_rows,
+                    zeros_hidden,
+                    mamba_slots_cpu=torch.zeros((padded_bs,), dtype=torch.int64),
+                )
+            else:
+                self._seed_carry(zeros_rows, zeros_hidden)
 
     def _draft_prompt_ids(
         self, batch: ScheduleBatch, *, padded_tokens: int, bucket_tokens: torch.Tensor

@@ -51,6 +51,17 @@ separately from CPU table tests and TPU-target export.
   `stage="fused"`. The package does not implement a layout optimizer, dynamic
   weight movement or SGLang's EPLB recorder/control plane.
 
+### Static expert placement in DeepSeek-V4.1
+
+A V4.1 server with fused EP turns static placement on with
+`--init-expert-location <file>` (the file holds `physical_to_logical_map`, one
+row of physical-slot -> logical-expert ids per layer) and, for replica slots,
+`--ep-num-redundant-experts N`. SGLang's stock loader stores each target layer's
+experts in slot order, and the V4.1 provider cuts the op's `expert_slot` table
+from the same expert location metadata, so weights and table cannot disagree.
+Runtime EPLB and `--ep-dispatch-algorithm fake` are refused, as is a file without
+a row for every fused layer. The DSpark draft layers are not placed.
+
 ## Dispatch and optional fusion
 
 `all_gather` remains the default. `push` sends routed activations directly to

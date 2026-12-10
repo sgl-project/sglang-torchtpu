@@ -214,8 +214,7 @@ collectives. DWDP's independent scheduling is exempt from this check.
 `SGLANG_TPU_RELEASE_CHECKPOINT_PAGE_CACHE=0` keeps target and draft checkpoint
 shards cached. `SGLANG_TPU_RELEASE_COMPILE_ARTIFACTS=0` keeps the native compiler
 cache pages. Both releases default on. The compiler cache namespace comes from
-`TORCH_TPU_TIER2_COMPILATION_CACHE` (legacy:
-`TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE`); empty or unset selects `default`,
+`TORCH_TPU_TIER2_COMPILATION_CACHE`; empty or unset selects `default`,
 and `disabled` skips it. Other namespaces are untouched. Disk-backed files are
 advised with `POSIX_FADV_DONTNEED` and remain on disk. Disposable native, AOT and
 JAX compiler files on tmpfs/ramfs are removed; lock files and directories remain.
@@ -243,7 +242,8 @@ zero launches.
 - `SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF=1` selects the buffered hand-off
   (`pp_buffered.py`). Each stage sends a forward's output to the same column of
   the next stage with a point-to-point send as soon as the forward is launched,
-  so a stage waits only for its own input.
+  so a stage waits only for its own input. The scheduler loop keeps
+  `--pp-async-batch-depth 1` unless set; any depth of at least 1 is accepted.
 - `SGLANG_TPU_PP_BUFFERED_SEND_DEPTH` (default `2`) caps the forwards a stage
   queues for sending before it blocks.
 - Needs torch_tpu 0.2.0 and libtpu 0.0.50 or later; a start-up self-test checks
@@ -282,8 +282,10 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
 
 - `--attention-backend tpu_splash_attn`, the `AttentionBackendEnum.OOT` backend.
 - torch.compile with the `tpu` backend and static shapes; compile-cache tags for
-  the rank assignment and the kernel inputs; TeaCache dropped and the VAE left
-  eager under compile; `--offload-during-compile` off.
+  the rank assignment and the kernel inputs; TeaCache dropped and VAEs left out
+  of the pipeline's compile (the MiniMax-H3 video VAE compiles its ViT blocks
+  itself with `SGLANG_TPU_ENABLE_H3_VAE_BLOCK_COMPILE`, below);
+  `--offload-during-compile` off.
 - Regional-compile regions of a model marked SPMD-safe (Wan, Z-Image) keep their
   collectives in one program (torch_tpu's `spmd_safe`, with its own cache tag);
   `fusion_barrier` is XLA's optimization barrier; every rank drains its device
@@ -312,14 +314,28 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
   `wan_animate_2.py` (Wan-Animate-2's flex in-context attention as flash-kernel
   calls, one compiled graph for every block), `qwen_image.py` (Qwen-Image
   prompt rows padded to 512 with real key counts on device, host-built RoPE,
-  prompt tokens padded to 256, spmd-safe blocks, serial CFG) and the MiniMax-H3
-  package `minimax_h3/`:
+  prompt tokens padded to 256, spmd-safe blocks, serial CFG),
+  `lingbot_video_moe.py` (LingBot-Video-MoE: experts on the Pallas fused MoE, a
+  joint sequence in 512-token buckets sharded across Ulysses ranks, the
+  requested frame count, serial CFG; the server process takes the last two for
+  LingBot-Video-MoE configs) and the MiniMax-H3 package `minimax_h3/`:
   - `patches.py`: packed sequences padded to a multiple of 512 rows, only the
     50 DiT blocks compiled, the breakable-CUDA-graph break point skipped,
     regionally compiled blocks marked spmd-safe, the embedding built with
     shapes that do not move with the prompt length;
   - `kernels/qk_norm_rope.py`: QK RMSNorm + partial RoPE as one Pallas kernel
     on eligible TPU calls;
+  - `decode.py` and `vae_opt.py`, installed on the video VAE by
+    `TpuOOTPlatform.optimize_vae`: with 2 or more decode ranks, the tiled
+    decode's (clip, tile) units dealt over the ranks as one list and gathered in
+    waves of about a clip, with bit-identical frames; and, off by default, the
+    VAE fast path of requests at quality "lossless" or "high" ("exact" requests
+    keep the stock bits): `SGLANG_TPU_ENABLE_H3_VAE_FP32_PROJECTIONS`
+    (x_embedder and proj_out in fp32), `SGLANG_TPU_OPT_H3_VAE_FUSED_LINEARS`
+    (each ViT block as five Pallas calls),
+    `SGLANG_TPU_ENABLE_H3_VAE_BLOCK_COMPILE` (each ViT block torch.compiled)
+    and `SGLANG_TPU_OPT_H3_VAE_DECODE_BATCH=N` (in the flat decode, a rank's
+    units of a wave in decoder calls of up to N);
   - `ulysses_overlap.py`: the two Ulysses all-to-alls per block pipelined per
     head group behind attention, with `kernels/ulysses_pack.py` writing
     QK-norm + RoPE into the exchange buffers; on when the worker set the async

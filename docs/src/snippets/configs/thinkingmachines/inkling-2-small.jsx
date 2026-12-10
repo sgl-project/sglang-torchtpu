@@ -185,23 +185,14 @@ export const config = {
     },
 
     // ----- Card: "Hierarchical KV Cache" -----
-    // TPU7x offloads the host tier through the raiden DMA engine (fused page
-    // layout); it has no storage tier, so only the host tier is offered there.
+    // TPU7x has no KV offload for this model yet.
     hicache: {
-      ioByHw: {
-        tpu7x: { memLayout: "page_first_fused", ioBackend: "raiden", ratio: 3, storage: false },
-      },
+      excludesHw: ["tpu7x"],
       backends: [
         { id: null,       label: "Auto" },
-        { id: "file",     label: "File",
-          disabled: (s) => s.hw === "tpu7x",
-          disableReason: "sglang-torchtpu offloads to host memory only; storage tiers are not available." },
-        { id: "mooncake", label: "Mooncake",
-          disabled: (s) => s.hw === "tpu7x",
-          disableReason: "sglang-torchtpu offloads to host memory only; storage tiers are not available." },
-        { id: "nixl",     label: "NiXL",
-          disabled: (s) => s.hw === "tpu7x",
-          disableReason: "sglang-torchtpu offloads to host memory only; storage tiers are not available." },
+        { id: "file",     label: "File" },
+        { id: "mooncake", label: "Mooncake" },
+        { id: "nixl",     label: "NiXL" },
       ],
       writePolicies: [
         { id: "auto",          label: "Auto" },
@@ -815,7 +806,6 @@ export const config = {
       env: [
         "SGLANG_PLATFORM=tpu",
         "LIBTPU_INIT_ARGS=--xla_tpu_user_reserved_hbm_bytes=8589934592",
-        "SGLANG_TPU_INKLING2_NVFP4_EXPERTS=1",
         "SGLANG_TPU_FUSED_MOE_PERMUTE_DENSE_THRESHOLD=1024",
         "SGLANG_TPU_FUSED_MOE_SC_GATHER_MIN_ROWS=1024",
         "SGLANG_RAGGED_VERIFY_MODE=static",
@@ -851,7 +841,7 @@ export const config = {
         "--grammar-backend xgrammar",
         "--enable-multimodal",
         "--reasoning-parser inkling",
-        "--tool-call-parser inkling",
+        "--tool-call-parser inkling2",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
@@ -865,7 +855,6 @@ export const config = {
       env: [
         "SGLANG_PLATFORM=tpu",
         "LIBTPU_INIT_ARGS=--xla_tpu_user_reserved_hbm_bytes=8589934592",
-        "SGLANG_TPU_INKLING2_NVFP4_EXPERTS=1",
         "SGLANG_TPU_FUSED_MOE_PERMUTE_DENSE_THRESHOLD=1024",
         "SGLANG_TPU_FUSED_MOE_SC_GATHER_MIN_ROWS=1024",
         "SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE=sglang_tpu.multimodal",
@@ -895,7 +884,7 @@ export const config = {
         "--grammar-backend xgrammar",
         "--enable-multimodal",
         "--reasoning-parser inkling",
-        "--tool-call-parser inkling",
+        "--tool-call-parser inkling2",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
