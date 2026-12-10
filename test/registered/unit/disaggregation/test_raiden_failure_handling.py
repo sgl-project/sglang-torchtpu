@@ -1691,7 +1691,7 @@ class TestDecodeAbortReleasesReadLeases(unittest.TestCase):
     at raiden's transfer deadline (sglang-torchtpu#1703)."""
 
     @staticmethod
-    def _aborted_room_with_a_read(rid=str(ROOM)):
+    def _room_with_a_read():
         mgr = _prefill_manager()
         _populate_send_state(mgr, ROOM)
         mgr.is_dummy_cp_rank = False
@@ -1699,7 +1699,12 @@ class TestDecodeAbortReleasesReadLeases(unittest.TestCase):
         mgr._engine = Mock()
         mgr._engine.register_read.return_value = True
         mgr._engine.poll_stats_with_details.return_value = _polled()
-        mgr._register_sender_read(ROOM, mgr._engine, rid, ROOM, [1, 2])
+        mgr._register_sender_read(ROOM, mgr._engine, str(ROOM), ROOM, [1, 2])
+        return mgr
+
+    @classmethod
+    def _aborted_room_with_a_read(cls):
+        mgr = cls._room_with_a_read()
         mgr._dispatch(_abort_frame(ROOM))
         return mgr
 
@@ -1766,7 +1771,7 @@ class TestDecodeAbortReleasesReadLeases(unittest.TestCase):
                 )
 
     def test_reads_of_other_rooms_keep_their_leases(self):
-        mgr = self._aborted_room_with_a_read()
+        mgr = self._room_with_a_read()
         mgr._register_sender_read(OTHER_ROOM, mgr._engine, str(OTHER_ROOM), 8, [3])
 
         mgr._dispatch(_abort_frame(ROOM))
@@ -1779,8 +1784,9 @@ class TestDecodeAbortReleasesReadLeases(unittest.TestCase):
 class TestDecodeAbortFollowsItsOwnFailure(unittest.TestCase):
     """The prefill drops an aborted room's read leases on the decode's word
     (TestDecodeAbortReleasesReadLeases). That is safe only because the decode
-    has failed the room for good before it sends ABORT: a read it still has in
-    flight then lands in a room that can never succeed."""
+    sends ABORT once it will not use what a read of the room returns: it has
+    failed the room for good, so a read still in flight lands in a room that
+    can never succeed, or it has already received all of the room's KV."""
 
     def test_room_is_failed_before_abort_is_sent(self):
         for path in (
@@ -1819,6 +1825,36 @@ class TestDecodeAbortFollowsItsOwnFailure(unittest.TestCase):
 
                 self.assertEqual(status_at_send, [KVPoll.Failed])
                 self.assertEqual(recv.poll(), KVPoll.Failed)
+
+    def test_prefill_complete_clear_follows_the_last_read(self):
+        """Under the prefill_complete allocation policy, clear() sends ABORT
+        for a room that is not Failed, since raiden's poll never writes
+        Success. A live receiver is cleared only after its poll returned
+        Success, which raiden reports once every read of the room landed."""
+        addr = "10.0.0.1:8998"
+        mgr = _decode_manager_stub(
+            is_recv_done=lambda room: True,
+            defer_decode_allocation=True,
+            clear_room=lambda room: None,
+            _status_lock=threading.Lock(),
+            required_prefill_response_num_table={},
+            prefill_response_tracker={},
+            addr_to_rooms_tracker={addr: {ROOM}},
+        )
+        recv = _receiver(mgr)
+        recv.bootstrap_addr = addr
+        sent_at = []
+
+        def send_abort(*_args, **_kwargs):
+            sent_at.append((mgr.request_status[ROOM], recv.conclude_state))
+
+        with patch.object(
+            RaidenKVReceiver, "_send_abort_notification", side_effect=send_abort
+        ):
+            self.assertEqual(recv.poll(), KVPoll.Success)
+            recv.clear()
+
+        self.assertEqual(sent_at, [(KVPoll.WaitingForInput, KVPoll.Success)])
 
 
 class TestPollStatsFailure(unittest.TestCase):

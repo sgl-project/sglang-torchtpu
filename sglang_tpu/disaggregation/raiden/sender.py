@@ -395,9 +395,9 @@ class RaidenSenderMixin:
                 room, self._ensure_engine(), req_id, uuid, block_ids
             )
             with self._state_lock:
-                # Registration may block while an abort seals the room. Keep
-                # the native lease, but never publish a fresh pull after the
-                # tombstone is visible.
+                # Registration may block while an abort seals the room: never
+                # publish a pull for it then. A decode ABORT leaves this read no
+                # lease; a local abort keeps it until raiden settles the read.
                 if room in self._aborted:
                     return
             payload = Chunk(
@@ -641,9 +641,9 @@ class RaidenSenderMixin:
         """Drop the room's unsettled read leases after the decode aborted it.
 
         The decode sends ABORT only once it will not use the room's KV (it
-        has failed the room for good, or dropped a request that was aborted
-        or fully pulled), so it never uses what a read of these pages returns,
-        even one already in flight; and a read leaves the pages unchanged.
+        has failed the room for good, or already received all of it), so it
+        never uses what a read of these pages returns, even one already in
+        flight; and a read leaves the pages unchanged.
         Raiden cannot cancel the reads: _drain_engine absorbs each expiry or
         late completion it reports instead of failing or finishing the room.
         """
