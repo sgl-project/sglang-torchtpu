@@ -195,6 +195,31 @@ class TestBucketedLookup(CustomTestCase):
         # Only the one absent FULL page is searched for in older buckets.
         self.assertEqual([n for n in older if "/new." not in n], [])
 
+    def test_a_window_stored_in_the_hour_before_its_full_pages_is_still_found(self):
+        """The controller writes a node's SWA window just before its FULL pages. When
+        the hour changes in between, the window sits one bucket earlier. Once both
+        buckets are older than the recent ones, a follow-up must still hit that node
+        end."""
+        store, _, _ = self.store()
+        keys = [f"p{i}" for i in range(4)]
+        self.now = T0 - 11 * HOUR
+        window = PoolTransfer(
+            name=PoolName.SWA,
+            keys=keys[-2:],
+            host_indices=torch.arange(8, 16),
+            hit_policy=PoolHitPolicy.TRAILING_PAGES,
+        )
+        self.assertEqual(store.batch_set_v2([window]), {PoolName.SWA: [True, True]})
+        for key in keys:
+            self.write_at(store, 10, key)
+        store._time_bucket_by_key.clear()
+        ask = PoolTransfer(
+            name=PoolName.SWA, keys=["x", "y"], hit_policy=PoolHitPolicy.TRAILING_PAGES
+        )
+        result = store.batch_exists_v2(keys + ["q0", "q1", "q2"], [ask])
+        self.assertEqual(result.kv_hit_pages, 4)
+        self.assertEqual(result.restorable_prefix_pages, [4])
+
 
 class TestBucketNames(CustomTestCase):
     def test_names_without_a_year_sort_by_age_across_new_year(self):

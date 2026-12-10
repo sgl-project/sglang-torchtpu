@@ -700,7 +700,10 @@ class TpuDMAHostKVPool(HostKVCache):
             return torch.empty(0, dtype=torch.uint8)
         # frombuffer retains its bytearray owner; storage can safely hold this
         # snapshot while the native host pool changes or the source is freed.
-        return torch.frombuffer(bytearray(payload), dtype=torch.uint8)
+        # A transfer that already returns a bytearray snapshot is not copied again.
+        if not isinstance(payload, bytearray):
+            payload = bytearray(payload)
+        return torch.frombuffer(payload, dtype=torch.uint8)
 
     def direct_read_target(self, offsets):
         """Where L3 page objects can be read in place: `(page_ids, layout)`.

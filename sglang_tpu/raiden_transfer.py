@@ -345,9 +345,12 @@ class RaidenKVTransfer:
         fut = self._mgr.h2d(host_page_ids, device_page_ids, [1] * n)
         return RaidenFutureEvent(fut)
 
-    def read_page(self, host_page_id: int) -> bytes:
-        """Snapshot one host page after its D2H completion has been acknowledged."""
-        return b"".join(
+    def read_page(self, host_page_id: int) -> bytearray:
+        """Snapshot one host page after its D2H completion has been acknowledged.
+
+        A bytearray, so the caller can wrap it in a tensor without another copy.
+        """
+        return bytearray().join(
             self._mgr.read_block_bytes(layer, host_page_id)
             for layer in range(self.layer_num)
         )

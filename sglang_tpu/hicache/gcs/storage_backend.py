@@ -311,7 +311,12 @@ class HiCacheGCS(HiCacheStorage):
             # A failed write can leave a hole below, which is safe here because a
             # short hybrid read is recomputed.
             probe = [full[0], full[-1]] + tail
-            if self._existing_gcs_components(probe) == set(probe):
+            found = self._existing_gcs_components(probe)
+            if full[0] not in found:
+                # No first page in any bucket, so no prefix: a prompt that was never
+                # stored is settled here, without probing every page.
+                return set(), True
+            if found == set(probe):
                 last_bucket = self._time_bucket_by_key.get(full[-1])
                 if (
                     last_bucket is not None
@@ -333,7 +338,9 @@ class HiCacheGCS(HiCacheStorage):
                     self._get_component_key(key, transfer.name)
                     for key in keys[: min(start, end)]
                 ]
-                # A page's SWA window is written with or after its FULL page.
+                # The controller writes a page's SWA window just before its FULL page,
+                # or later with a descendant, so it is never in an hour before the one
+                # that precedes the FULL page's.
                 oldest = {
                     swa: self._time_bucket_by_key.get(kv, "")
                     for swa, kv in zip(earlier, full)
@@ -372,14 +379,16 @@ class HiCacheGCS(HiCacheStorage):
     def _probe(self, suffixed, buckets, oldest=None):
         """Maps each key to the newest of `buckets` that holds it, in one parallel batch.
 
-        A key is not probed in buckets older than `oldest[key]`."""
+        A key is not probed in buckets more than one older than `oldest[key]`."""
         now = self._now()
         oldest = oldest or {}
         pairs = [
             (k, b)
             for k in suffixed
             for b in buckets
-            if not oldest.get(k) or bucket_start(b, now) >= bucket_start(oldest[k], now)
+            if not oldest.get(k)
+            or bucket_start(b, now)
+            >= bucket_start(oldest[k], now) - self._time_bucket_secs
         ]
         if not pairs:
             return {}

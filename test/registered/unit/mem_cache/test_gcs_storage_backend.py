@@ -191,6 +191,12 @@ class TestGCSHiCache(CustomTestCase):
                 if expected == len(keys):
                     self.assertEqual(len(batches), 1)
                     continue
+                if full_end == 0:
+                    # No first page: a miss after the recent buckets and one search
+                    # for page 0 in the older ones, without probing every page.
+                    self.assertEqual(len(batches), 2)
+                    self.assertNotIn(spread(full + swa[-2:]), batches)
+                    continue
                 self.assertIn(spread(full + swa[-2:]), batches)
 
     def test_kv_only_lookup_stops_at_a_hole_before_the_last_page(self):
@@ -311,6 +317,56 @@ class TestGCSHiCache(CustomTestCase):
         self.assertEqual(hit(a + ["c0", "c1", "c2"]), 4)  # shares node a's end
         self.assertEqual(hit(a[:3] + ["c0", "c1"]), 0)  # ends inside a node
 
+    def test_the_swa_trim_leaves_every_other_transfer_as_it_is(self):
+        """Only a storage backup longer than one window is cut, and only with the
+        tail-only switch on and no buffer pipeline (which tracks every page)."""
+
+        def trim(
+            keys, phase=CacheTransferPhase.BACKUP_STORAGE, tail_only=True, **cache
+        ):
+            cache.setdefault("buffer_pipeline", None)
+            component = SimpleNamespace(
+                full_window_pages=2, cache=SimpleNamespace(**cache)
+            )
+            made = keys and [
+                PoolTransfer(
+                    name=PoolName.SWA,
+                    keys=list(keys),
+                    host_indices=torch.arange(4 * len(keys)),
+                    hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                )
+            ]
+            with patch.object(
+                shared_envs.SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP,
+                "get",
+                return_value=tail_only,
+            ):
+                got = trim_swa_backup(lambda *a, **k: made, component, None, phase)
+            return made, got
+
+        for case in (
+            {"keys": "a"},  # shorter than the window
+            {"keys": "ab"},  # exactly the window
+            {"keys": "abc", "tail_only": False},
+            {"keys": "abc", "phase": CacheTransferPhase.PREFETCH},
+            {"keys": "abc", "phase": CacheTransferPhase.BACKUP_HOST},
+            {"keys": "abc", "buffer_pipeline": object()},
+            {"keys": None},  # the component has nothing to back up
+            {"keys": []},
+        ):
+            with self.subTest(**case):
+                made, got = trim(**case)
+                if not made:
+                    self.assertIs(got, made)
+                else:
+                    self.assertEqual(len(got), 1)
+                    self.assertIs(got[0], made[0])
+        made, (cut,) = trim("abc")
+        self.assertEqual(cut.keys, ["b", "c"])
+        self.assertEqual(cut.host_indices.tolist(), list(range(4, 12)))
+        # The transfer the tree built is not modified in place.
+        self.assertEqual(made[0].keys, ["a", "b", "c"])
+
     @staticmethod
     def transfers():
         return [
@@ -362,6 +418,169 @@ class TestGCSHiCache(CustomTestCase):
             self.client, "batch_read_into_ptrs", side_effect=RuntimeError("unavailable")
         ):
             self.assertEqual(store.batch_get(["x"], [torch.zeros(4)]), [None])
+
+    def object_name(self, store, key, pool=PoolName.KV):
+        return store._gcs_object_key(store._get_component_key(key, pool))
+
+    def test_pages_keep_their_bytes_between_any_host_slots(self):
+        """A page is stored from the slot its host indices name and restored into the
+        slot the reader names. No other row of either pool changes."""
+        writer, full, _ = self.store()
+        full.rows[:] = torch.arange(48, dtype=torch.uint8).reshape(4, 12)
+        out = PoolTransfer(
+            name=PoolName.KV,
+            keys=["a", "b"],
+            host_indices=torch.cat([torch.arange(12, 16), torch.arange(0, 4)]),
+        )
+        self.assertEqual(writer.batch_set_v2([out]), {PoolName.KV: [True, True]})
+        self.assertEqual(
+            self.client.objects,
+            {
+                self.object_name(writer, "a"): bytes(full.rows[3].tolist()),
+                self.object_name(writer, "b"): bytes(full.rows[0].tolist()),
+            },
+        )
+        reader, full_b, _ = self.store()
+        full_b.rows[:] = 255
+        back = PoolTransfer(
+            name=PoolName.KV, keys=["a", "b"], host_indices=torch.arange(4, 12)
+        )
+        self.assertEqual(reader.batch_get_v2([back]), {PoolName.KV: [True, True]})
+        self.assertEqual(full_b.rows[1].tolist(), full.rows[3].tolist())
+        self.assertEqual(full_b.rows[2].tolist(), full.rows[0].tolist())
+        self.assertTrue((full_b.rows[[0, 3]] == 255).all())
+
+    def test_a_wrong_sized_or_absent_object_is_a_miss_that_leaves_its_row_alone(self):
+        store, full, _ = self.store()
+        self.client.objects = {
+            self.object_name(store, "short"): b"x" * 11,
+            self.object_name(store, "long"): b"x" * 13,
+            self.object_name(store, "ok"): bytes(range(12)),
+        }
+        full.rows[:] = 7
+        transfer = PoolTransfer(
+            name=PoolName.KV,
+            keys=["short", "long", "ok", "absent"],
+            host_indices=torch.arange(16),
+        )
+        self.assertEqual(
+            store.batch_get_v2([transfer]), {PoolName.KV: [False, False, True, False]}
+        )
+        self.assertEqual(full.rows[2].tolist(), list(range(12)))
+        self.assertTrue((full.rows[[0, 1, 3]] == 7).all())
+
+    def test_host_indices_that_are_not_whole_pages_store_nothing(self):
+        store, _, _ = self.store()
+        misaligned, negative, short = (
+            torch.arange(1, 5),
+            torch.arange(-4, 0),
+            torch.arange(3),
+        )
+        for indices in (misaligned, negative, short):
+            with self.subTest(indices=indices.tolist()):
+                transfer = PoolTransfer(
+                    name=PoolName.KV, keys=["a"], host_indices=indices
+                )
+                self.assertEqual(store.batch_set_v2([transfer]), {PoolName.KV: [False]})
+                self.assertEqual(store.batch_get_v2([transfer]), {PoolName.KV: [False]})
+        self.assertEqual(self.client.objects, {})
+        self.assertEqual(self.client.write_calls + self.client.read_calls, 0)
+        # A bad page beside a good one: only the good one is stored.
+        mixed = PoolTransfer(
+            name=PoolName.KV,
+            keys=["good", "bad"],
+            host_indices=torch.cat([torch.arange(4), misaligned + 4]),
+        )
+        self.assertEqual(store.batch_set_v2([mixed]), {PoolName.KV: [True, False]})
+        self.assertEqual(list(self.client.objects), [self.object_name(store, "good")])
+
+    def test_a_write_reports_each_page_and_a_broken_answer_claims_none(self):
+        store, full, _ = self.store()
+        kv = PoolTransfer(
+            name=PoolName.KV, keys=["a", "b", "c"], host_indices=torch.arange(12)
+        )
+        pages = [full.rows[i] for i in range(3)]
+        with patch.object(
+            self.client, "batch_write_from_ptrs", return_value=[True, False, True]
+        ):
+            self.assertEqual(
+                store.batch_set_v2([kv]), {PoolName.KV: [True, False, True]}
+            )
+            # The page-list call is all or nothing, which is what ends a backup.
+            self.assertFalse(store.batch_set(["a", "b", "c"], pages))
+        for broken in (
+            {"return_value": [True, True]},
+            {"side_effect": RuntimeError("stream reset")},
+        ):
+            with self.subTest(**broken):
+                with patch.object(self.client, "batch_write_from_ptrs", **broken):
+                    self.assertEqual(
+                        store.batch_set_v2([kv]), {PoolName.KV: [False, False, False]}
+                    )
+                    self.assertFalse(store.batch_set(["a", "b", "c"], pages))
+
+    def test_a_short_read_answer_is_a_miss_for_every_page(self):
+        store, _, _ = self.store()
+        store.batch_set(["a", "b"], [torch.ones(12, dtype=torch.uint8)] * 2)
+        targets = [torch.zeros(12, dtype=torch.uint8) for _ in range(2)]
+        with patch.object(self.client, "batch_read_into_ptrs", return_value=[True]):
+            self.assertEqual(store.batch_get(["a", "b"], targets), [None, None])
+
+    def test_a_strided_page_is_stored_and_restored_as_its_logical_bytes(self):
+        store, _, _ = self.store()
+        source = torch.arange(24, dtype=torch.uint8)[::2]
+        self.assertFalse(source.is_contiguous())
+        self.assertTrue(store.set("strided", source))
+        self.assertEqual(
+            self.client.objects[self.object_name(store, "strided")],
+            bytes(source.tolist()),
+        )
+        backing = torch.zeros(24, dtype=torch.uint8)
+        target = backing[::2]
+        self.assertIs(store.get("strided", target), target)
+        self.assertEqual(target.tolist(), source.tolist())
+        self.assertTrue((backing[1::2] == 0).all())
+
+    def test_empty_batches_make_no_transport_calls(self):
+        store, _, _ = self.store()
+        self.assertTrue(store.batch_set([], []))
+        self.assertEqual(store.batch_get([], []), [])
+        self.assertEqual(store.batch_exists([]), 0)
+        empty = PoolTransfer(name=PoolName.KV, keys=[], host_indices=torch.arange(0))
+        self.assertEqual(store.batch_set_v2([empty]), {PoolName.KV: []})
+        self.assertEqual(store.batch_get_v2([empty]), {PoolName.KV: []})
+        self.assertEqual(
+            self.client.write_calls + self.client.read_calls + self.client.exists_calls,
+            0,
+        )
+
+    def test_a_rewritten_page_is_one_object_per_hour_and_reads_take_the_newest(self):
+        """Writing a stored page again replaces its object within the hour. In a later
+        hour it is a second object, which the reaper removes with the old hour."""
+        store, _, _ = self.store()
+        old = torch.arange(12, dtype=torch.uint8)
+        self.assertTrue(store.set("a", old))
+        self.assertTrue(store.set("a", old))
+        self.assertEqual(len(self.client.objects), 1)
+        self.now += 3600
+        new = old + 100
+        self.assertTrue(store.set("a", new))
+        self.assertEqual(len(self.client.objects), 2)
+        for reader in (store, self.store()[0]):  # remembered hour, then a fresh lookup
+            self.assertEqual(reader.batch_exists(["a"]), 1)
+            got = torch.zeros(12, dtype=torch.uint8)
+            self.assertIsNotNone(reader.get("a", got))
+            self.assertEqual(got.tolist(), new.tolist())
+
+    def test_a_restore_writes_nothing(self):
+        writer, _, _ = self.store()
+        writer.batch_set_v2(self.transfers())
+        writes, objects = self.client.write_calls, dict(self.client.objects)
+        reader, _, _ = self.store()
+        reader.batch_exists_v2(["a", "b"], self.transfers())
+        reader.batch_get_v2(self.transfers())
+        self.assertEqual(self.client.write_calls, writes)
+        self.assertEqual(self.client.objects, objects)
 
 
 if __name__ == "__main__":

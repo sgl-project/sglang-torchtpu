@@ -5,8 +5,10 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import test_gcs_storage_backend as gcs_tests
 import torch
 
+from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu import tpu_dma_hybrid_cache_controller as hybrid_controller
@@ -88,6 +90,52 @@ class TestGcsReadPipeline(CustomTestCase):
         controller = self.controller(missing={"k5"}, in_place=True)
         self.assertEqual(self.get(controller, 10), 5)
         self.assertEqual(self.copied, [])
+
+
+class TestGcsReadPipelineBytes(CustomTestCase):
+    """The chunked read on a real HiCacheGCS and an in-memory bucket: a restored row
+    holds exactly the bytes that were stored, and nothing after a bad page is used."""
+
+    KEYS = ["a", "b", "c", "d"]
+
+    def setUp(self):
+        fixture = gcs_tests.TestGCSHiCache("test_prefixes_have_separate_namespaces")
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.client = fixture.client
+        writer, self.source, _ = fixture.store()
+        self.reader, self.target, _ = fixture.store()
+        self.source.rows[:] = torch.arange(48, dtype=torch.uint8).reshape(4, 12)
+        self.target.rows[:] = 255
+        stored = PoolTransfer(
+            name=PoolName.KV, keys=self.KEYS, host_indices=torch.arange(16)
+        )
+        self.assertTrue(all(writer.batch_set_v2([stored])[PoolName.KV]))
+        controller = TpuDMAHybridCacheController.__new__(TpuDMAHybridCacheController)
+        controller.storage_backend = self.reader
+        controller.storage_host_pool = self.target
+        controller.page_size = PAGE_SIZE
+        self.controller = controller
+
+    def restore(self, slots):
+        host_indices = torch.cat(
+            [torch.arange(s * PAGE_SIZE, (s + 1) * PAGE_SIZE) for s in slots]
+        )
+        operation = SimpleNamespace(request_id="r", is_terminated=lambda: False)
+        with patch.object(hybrid_controller, "GCS_READ_PIPELINE_PAGES", 2):
+            return self.controller._generic_page_get(operation, self.KEYS, host_indices)
+
+    def test_every_page_lands_in_its_slot_with_its_stored_bytes(self):
+        self.assertEqual(self.restore([3, 2, 1, 0]), 4)
+        self.assertEqual(self.target.rows.tolist(), self.source.rows.flip(0).tolist())
+
+    def test_a_truncated_object_ends_the_restore_and_its_row_is_not_written(self):
+        name = self.reader._gcs_object_key(self.reader._get_suffixed_key("c"))
+        self.client.objects[name] = self.client.objects[name][:-1]
+        self.assertEqual(self.restore([0, 1, 2, 3]), 2)
+        self.assertEqual(self.target.rows[:2].tolist(), self.source.rows[:2].tolist())
+        # "d" was read in the same chunk as "c" but is past the bad page.
+        self.assertTrue((self.target.rows[2:] == 255).all())
 
 
 class TestStagedSwaRead(CustomTestCase):

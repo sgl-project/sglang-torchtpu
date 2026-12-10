@@ -80,9 +80,9 @@ A bucket that stops answering costs a request a bounded wait, then the prompt is
 
 Smoke test. N is a multiple of 256, and each prompt has N+1 tokens so that the last token is computed.
 
-1. Start server A with the flags above. In its log, look for `Raiden host page layout for direct reads: N tensors x M pages` (`unavailable` means the staged copy is in use) and `HiCache GCS transport: gs://BUCKET/...`.
+1. Start server A with the flags above. In its log, look for `HiCache GCS transport: gs://BUCKET/...` and `Initialized sglang_gcs_client client ... directpath=`.
 2. Send a cold prompt of N+1 token ids to `/generate` with `{"input_ids": IDS, "sampling_params": {"max_new_tokens": 32, "temperature": 0}}` and keep `output_ids`. Wait until the object count under the `gcs_uri` prefix stops growing.
-3. Run `curl -X POST localhost:30000/flush_cache` (it drops the device and host tiers), then send the same request. Expect `meta_info.cached_tokens_details.storage == N` with `device` and `host` empty, and `output_ids` equal to step 2. Measured restore TTFT on single-host TP8 Muse: 302 / 452 / 793 ms at 32K / 64K / 128K tokens.
+3. Run `curl -X POST localhost:30000/flush_cache` (it drops the device and host tiers), then send the same request. Expect `meta_info.cached_tokens_details.storage == N` with `device` and `host` empty, and `output_ids` equal to step 2. The first restore logs `Raiden host page layout for direct reads: N tensors x M pages` (`unavailable` means the staged copy is in use). Measured restore TTFT on single-host TP8 Muse: 302 / 452 / 793 ms at 32K / 64K / 128K tokens.
 4. Start server B with the same flags and `gcs_uri`, and send the same request. Expect `storage == N` and the same `output_ids`, so a restart restores the first server's prefix.
 
 Tests:

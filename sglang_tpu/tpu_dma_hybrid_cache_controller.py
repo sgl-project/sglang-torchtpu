@@ -137,6 +137,22 @@ class TpuDMAHybridCacheController(HybridCacheController):
                 return
         super()._page_transfer_with_stable_layout(operation)
 
+    def _page_backup_with_stable_layout(self, operation):
+        super()._page_backup_with_stable_layout(operation)
+        if not isinstance(self.storage_backend, HiCacheGCS):
+            return
+        # Core counts the FULL pages alone. A node end whose SWA window is not in the
+        # bucket cannot be restored, so a page counts only if its window page is stored
+        # too. The ack then reports the rest as failed instead of as backed up.
+        stored = operation.pool_storage_result.extra_pool_hit_pages
+        for transfer in operation.pool_transfers or []:
+            if transfer.name == PoolName.SWA and transfer.keys:
+                pages = len(operation.hash_value) - len(transfer.keys)
+                pages += stored.get(transfer.name, 0)
+                operation.completed_tokens = min(
+                    operation.completed_tokens, pages * self.page_size
+                )
+
     def attach_storage_backend(self, *args, **kwargs):
         was_attached = self.enable_storage
         try:
