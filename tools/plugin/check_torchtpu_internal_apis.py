@@ -247,10 +247,8 @@ def collect(repo_root: str, only: Optional[list[str]] = None) -> dict[str, list[
     return {sym: sorted(files) for sym, files in sorted(by_symbol.items())}
 
 
-def load_baseline(
-    repo_root: str, baseline_path: Optional[str] = None
-) -> dict[str, list[str]]:
-    path = baseline_path or os.path.join(repo_root, BASELINE_PATH)
+def load_baseline(repo_root: str) -> dict[str, list[str]]:
+    path = os.path.join(repo_root, BASELINE_PATH)
     if not os.path.exists(path):
         return {}
     with open(path, "r", encoding="utf-8") as handle:
@@ -258,12 +256,8 @@ def load_baseline(
     return {sym: sorted(set(files)) for sym, files in payload.items()}
 
 
-def write_baseline(
-    repo_root: str,
-    entries: dict[str, list[str]],
-    baseline_path: Optional[str] = None,
-) -> str:
-    path = baseline_path or os.path.join(repo_root, BASELINE_PATH)
+def write_baseline(repo_root: str, entries: dict[str, list[str]]) -> str:
+    path = os.path.join(repo_root, BASELINE_PATH)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     payload = {
         sym: sorted(set(files)) for sym, files in sorted(entries.items()) if files
@@ -307,7 +301,6 @@ def _repo_root() -> str:
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repo-root", default=_repo_root())
-    parser.add_argument("--baseline", default=None)
     parser.add_argument("--write-baseline", action="store_true")
     parser.add_argument("--files", nargs="*")
     args = parser.parse_args(argv)
@@ -316,7 +309,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if args.write_baseline:
         entries = collect(repo_root)
-        path = write_baseline(repo_root, entries, baseline_path=args.baseline)
+        path = write_baseline(repo_root, entries)
         total = sum(len(v) for v in entries.values())
         n_files = len({f for files in entries.values() for f in files})
         print(
@@ -338,7 +331,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         checked_files = set(only)
 
     current = collect(repo_root, only=only)
-    baseline = load_baseline(repo_root, baseline_path=args.baseline)
+    baseline = load_baseline(repo_root)
     violations, improvements = compare(current, baseline, checked_files=checked_files)
 
     for line in improvements:
