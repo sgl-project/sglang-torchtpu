@@ -351,7 +351,7 @@ def _resolve_host_relay_handoff(
     ):
         flush_direct_handoff_tpu(future_map)
         return False
-    batch.seq_lens = pending.seq_lens
+    batch.seq_lens = pending.seq_lens.to(future_map.new_seq_lens_buf.dtype)
     future_map.tpu_direct_handoff = None
     # _resolve_spec_extras: the bonus tokens are already the draft's own.
     draft.tpu_relay_resolved = True

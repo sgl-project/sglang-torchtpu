@@ -36,13 +36,13 @@ from sglang.srt.speculative.ragged_verify import (
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_tp_sync import SpecTpSyncSite
+from sglang_tpu.attention_pallas_rpa_base import verify_kv_lens_context
 from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
 from sglang_tpu.compilation.recompilation_checker import (
     snapshot_recompilation_baseline,
 )
 from sglang_tpu.experimental.speculative.base_spec_worker import (
     TpuSpecWorker,
-    hand_verify_kv_lens,
 )
 from sglang_tpu.experimental.speculative.block_draft_worker import (
     DraftLattice,
@@ -572,6 +572,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         """The block's [pbs, width, H] draft hidden, greedy [pbs, gamma] drafts and lattice."""
         padded_bs = state.seq_lens.shape[0]
         width = self._draft_block_width
+        kv_lens: torch.Tensor | None = None
         if self._block_draft_worker.kv_ring is not None:
             # Draft KV ring shifts seq_lens by per-request prefix floors; let RPA derive kv_lens.
             inputs = build_draft_block_inputs(
@@ -589,9 +590,11 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             if inputs is None or kv_lens is None:
                 raise RuntimeError("draft needs select_step_rows' draft block inputs")
             self._step_draft_inputs = self._step_draft_kv_lens = None
-            hand_verify_kv_lens(self._draft_runner.attn_backend, width, kv_lens)
         # Writes the block's draft KV into the same slots target verify uses next.
-        with self._block_draft_worker.draft_context():
+        with (
+            self._block_draft_worker.draft_context(),
+            verify_kv_lens_context(self._draft_runner.attn_backend, width, kv_lens),
+        ):
             logits_output = forward_draft_rows(
                 draft_runner=self._draft_runner,
                 spec_algorithm=self._spec_algorithm,

@@ -14,9 +14,11 @@ import msgspec
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.cp.base import is_cp_sharded_padded
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
+from sglang.srt.mem_cache.kv.alloc.demand import retained_window_tokens
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang_tpu.experimental import runs_draft_prompt_pass
 
@@ -47,11 +49,16 @@ class DraftKvRetention(msgspec.Struct, frozen=True):
     def window_floor(self, point: int) -> int:
         """Lowest position whose SWA slot survives a publish (or decode) at point.
 
-        Mirrors free_swa_out_of_window_slots (mem_cache/common.py) at
-        pre_len = len(radix key) - 1, as cache_unfinished_req passes it.
+        Mirrors retire_window_rows (mem_cache/kv/advance.py) at
+        pre_len = len(radix key) - 1.
         """
         pre_len = point - 1 - self.bigram_shift
-        floor = pre_len - max(self.window, self.page_size)
+        retained = retained_window_tokens(
+            self.window,
+            self.page_size,
+            supports_prefix_sharing=self.publishing is CachePublishing.UNIFIED_RADIX,
+        )
+        floor = pre_len - retained
         return max(0, floor // self.page_size * self.page_size)
 
 
@@ -72,11 +79,13 @@ class ExtendRequest(msgspec.Struct, frozen=True):
 def selects_retained_extend_rows(disagg_mode: str) -> bool:
     """Whether the extend writes only retained rows (host-only selection, local writer)."""
     # A DP-attention batch pads every rank to one writer shape; a PD decode's tree
-    # (HiCache sidecar) keeps windows this rule does not derive.
+    # (HiCache sidecar) and padded-CP rank-striped pages keep windows this rule
+    # does not derive.
     return (
         disagg_mode != "decode"
         and runs_draft_prompt_pass(disagg_mode)
         and not is_dp_attention_enabled()
+        and not is_cp_sharded_padded()
     )
 
 

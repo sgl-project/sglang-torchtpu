@@ -331,6 +331,15 @@ class TestHostRelayHandoff(CustomTestCase):
         self.assertTrue(device_accept_resolved_tpu(fm, batch))
         self.assertFalse(device_accept_resolved_tpu(fm, batch))
 
+    def test_unchanged_batch_casts_seq_lens_to_future_map_dtype(self):
+        fm, batch, indices, payload, seq_lens = make_host_case()
+        int32_lens = seq_lens.to(torch.int32)
+        with host_relay():
+            self.assertTrue(stash(fm, indices, payload, int32_lens))
+            self.assertTrue(resolve_direct_handoff_tpu(fm, batch))
+        self.assertEqual(batch.seq_lens.dtype, fm.new_seq_lens_buf.dtype)
+        torch.testing.assert_close(batch.seq_lens, seq_lens)
+
     def test_changed_batch_flushes_both_rows_before_the_gather(self):
         for change in ("filter", "generation"):
             with self.subTest(change=change):

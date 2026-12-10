@@ -82,7 +82,7 @@ from sglang.srt.speculative.spec_utils import (
 )
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import is_pin_memory_available
-from sglang_tpu.attention_pallas_rpa_base import BaseTpuPallasRpaAttnBackend
+from sglang_tpu.attention_pallas_rpa_base import verify_kv_lens_context
 from sglang_tpu.compilation.bucketer import Bucketer
 from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
 from sglang_tpu.compilation.recompilation_checker import (
@@ -1869,19 +1869,23 @@ class TpuSpecWorker(BaseSpecWorker):
         assert verify_forward_batch.spec_info is not None
         verify_forward_batch.spec_info.keep_outputs_padded = True
         kv_lens = self.take_verify_kv_lens()
-        if kv_lens is not None:
-            hand_verify_kv_lens(
+        kv_lens_ctx = (
+            verify_kv_lens_context(
                 self.target_worker.model_runner.attn_backend,
                 self.num_verify_rows,
                 kv_lens,
             )
-        target_out = self.target_worker.forward_batch_generation(
-            batch=None,
-            forward_batch=verify_forward_batch,
-            is_verify=True,
-            # prepare_for_verify leaves TPU attention metadata to the runner.
-            skip_attn_backend_init=False,
+            if kv_lens is not None
+            else contextlib.nullcontext()
         )
+        with kv_lens_ctx:
+            target_out = self.target_worker.forward_batch_generation(
+                batch=None,
+                forward_batch=verify_forward_batch,
+                is_verify=True,
+                # prepare_for_verify leaves TPU attention metadata to the runner.
+                skip_attn_backend_init=False,
+            )
         # Algorithm-specific verifiers own any supported logits adjustments.
         return target_out.logits_output
 
@@ -2008,13 +2012,6 @@ class TpuSpecWorker(BaseSpecWorker):
             raise NotImplementedError(
                 "TpuSpecWorker does not support deterministic sampling."
             )
-
-
-def hand_verify_kv_lens(backend: object, width: int, kv_lens: torch.Tensor) -> None:
-    """Give an RPA backend the next TARGET_VERIFY forward's precomputed kv lengths."""
-    # Other backends derive their own lengths and read nothing from here.
-    if isinstance(backend, BaseTpuPallasRpaAttnBackend):
-        backend.set_next_verify_kv_lens(width, kv_lens)
 
 
 def _sampled_row_filters(sampling_info: SamplingBatchInfo) -> dict[str, bool]:

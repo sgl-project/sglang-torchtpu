@@ -831,6 +831,26 @@ class TestExperimentalSpecHooks(CustomTestCase):
         with self.assertRaises(TypeError):
             backend.set_next_verify_kv_lens(4, handed.to(torch.int64))
 
+    def test_verify_kv_lens_context_clears_on_error_and_ignores_other_backends(self):
+        from sglang_tpu.attention_pallas_rpa_base import (
+            BaseTpuPallasRpaAttnBackend,
+            verify_kv_lens_context,
+        )
+
+        backend = object.__new__(BaseTpuPallasRpaAttnBackend)
+        backend._next_verify_kv_lens = None
+        handed = torch.tensor([7, 7], dtype=torch.int32)
+        with self.assertRaises(RuntimeError):
+            with verify_kv_lens_context(backend, 4, handed):
+                self.assertEqual(backend._next_verify_kv_lens, (4, handed))
+                raise RuntimeError("boom")
+        self.assertIsNone(backend._next_verify_kv_lens)
+        # Non-RPA backends and None kv_lens are no-ops.
+        with verify_kv_lens_context(object(), 4, handed):
+            pass
+        with verify_kv_lens_context(backend, 4, None):
+            self.assertIsNone(backend._next_verify_kv_lens)
+
     def test_mtp_takes_the_chain_paths_only_when_enabled(self):
         from sglang_tpu.experimental import is_experimental_spec_worker
         from sglang_tpu.experimental.speculative.block_spec_worker import (

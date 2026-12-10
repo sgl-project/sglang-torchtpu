@@ -33,6 +33,7 @@ Design notes
 # Forward-reference types used only at type-check time are spelled as
 # explicit string literals (e.g. ``"RadixAttention"``).
 
+import contextlib
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -860,6 +861,15 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                 f"TARGET_VERIFY kv lengths must be int32, got {kv_lens.dtype}"
             )
         self._next_verify_kv_lens = (width, kv_lens)
+
+    @contextlib.contextmanager
+    def verify_kv_lens(self, width: int, kv_lens: torch.Tensor):
+        """Scope one-shot TARGET_VERIFY kv lengths to a single forward pass."""
+        self.set_next_verify_kv_lens(width, kv_lens)
+        try:
+            yield
+        finally:
+            self._next_verify_kv_lens = None
 
     def _target_verify_kv_lens(
         self, forward_batch: ForwardBatch, verify_width: int
@@ -2248,3 +2258,13 @@ class TpuPallasRpaMultiStepDraftBackend:
 
     def init_forward_metadata_replay_cuda_graph(self, forward_batch: ForwardBatch, bs):
         self.init_forward_metadata(forward_batch)
+
+
+def verify_kv_lens_context(
+    backend: object, width: int, kv_lens: torch.Tensor | None
+) -> contextlib.AbstractContextManager[None]:
+    """Scope precomputed TARGET_VERIFY kv lengths to one forward on RPA backends."""
+    # Other backends derive their own lengths and read nothing from here.
+    if kv_lens is not None and isinstance(backend, BaseTpuPallasRpaAttnBackend):
+        return backend.verify_kv_lens(width, kv_lens)
+    return contextlib.nullcontext()

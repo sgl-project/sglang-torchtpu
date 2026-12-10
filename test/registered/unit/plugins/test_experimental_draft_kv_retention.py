@@ -39,6 +39,7 @@ from sglang_tpu.experimental.speculative.draft_kv_retention import (
     retained_extend_rows,
     retained_position_ranges,
     retention_for_cache,
+    selects_retained_extend_rows,
 )
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
@@ -79,7 +80,7 @@ class TestRetainedRanges(unittest.TestCase):
             )
             for start in range(0, end, 4096)
         }
-        # 16384 - 2048 - 256: free_swa_out_of_window_slots keeps max(window, page)
+        # 16384 - 2048 - 256: retire_window_rows keeps retained_window_tokens
         # below the page-floored pre_len.
         self.assertEqual(kept[12288], [(14080, 16384)])
         self.assertEqual(kept[61440], [(63232, 65536)])
@@ -200,6 +201,28 @@ class TestRetainedRanges(unittest.TestCase):
         rows = retained_extend_rows(reqs, _with())
         expected = list(range(4096, 4096 + 1024)) + [4096 + 1024]
         self.assertEqual(rows.tolist(), expected)
+
+    def test_non_page_aligned_window_matches_retained_window_tokens(self):
+        # 2047 rounds up to 2048 under prefix sharing, matching retire_window_rows.
+        retention = _with(window=2047, page_size=256)
+        self.assertEqual(retention.window_floor(16384), 14080)
+
+    def test_cp_sharded_padded_disables_retained_row_pruning(self):
+        with (
+            patch(
+                "sglang_tpu.experimental.speculative.draft_kv_retention.runs_draft_prompt_pass",
+                return_value=True,
+            ),
+            patch(
+                "sglang_tpu.experimental.speculative.draft_kv_retention.is_dp_attention_enabled",
+                return_value=False,
+            ),
+            patch(
+                "sglang_tpu.experimental.speculative.draft_kv_retention.is_cp_sharded_padded",
+                return_value=True,
+            ),
+        ):
+            self.assertFalse(selects_retained_extend_rows("null"))
 
 
 # Scaled 1/32 like the mem_cache SWA tests: 16-token pages, a 63-token cache
