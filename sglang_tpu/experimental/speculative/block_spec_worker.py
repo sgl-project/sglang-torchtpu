@@ -99,6 +99,13 @@ def committed_verify_ids(
 
 
 class TpuBlockSpecWorker(TpuSpecWorker):
+    # select_block_step's outputs for the step in flight, consumed by draft, verify
+    # and commit; None when the step has no packed window (the unfused path).
+    _step_draft_inputs = None
+    _step_swa_rows: VerifyRows | None = None
+    _step_draft_kv_lens: torch.Tensor | None = None
+    _step_verify_kv_lens: torch.Tensor | None = None
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -129,12 +136,6 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         self._draft_block_spec_info = make_draft_block_spec_info(
             draft_token_num=self._draft_block_width, device=self.device
         )
-        # select_block_step's outputs for the step in flight, consumed by draft,
-        # verify and commit (only with a packed window).
-        self._step_draft_inputs = None
-        self._step_swa_rows: VerifyRows | None = None
-        self._step_draft_kv_lens: torch.Tensor | None = None
-        self._step_verify_kv_lens: torch.Tensor | None = None
 
     def _build_hicache_draft_plan(self) -> HiCacheDraftPlan:
         # The ring holds no prefix and spans no target locs: nothing to back up.

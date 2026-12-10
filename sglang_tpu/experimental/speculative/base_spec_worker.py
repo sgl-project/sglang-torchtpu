@@ -117,6 +117,8 @@ from sglang_tpu.experimental.speculative.spec_ops import (
     accept_greedy_top_k_step,
     accept_sampled_filtered_step,
     accept_sampled_step,
+    accept_simulated_real_step,
+    accept_simulated_real_top_k_step,
     accept_target_only_step,
     accept_top_k_candidates_step,
     build_verify_tokens,
@@ -125,8 +127,6 @@ from sglang_tpu.experimental.speculative.spec_ops import (
     live_result_rows,
     pad_state_rows,
     select_verify_rows,
-    accept_simulated_real_step,
-    accept_simulated_real_top_k_step,
 )
 from sglang_tpu.experimental.speculative.spec_types import (
     AcceptResult,
@@ -572,7 +572,9 @@ class TpuSpecWorker(BaseSpecWorker):
             )
             warmup_compiled_op(accept_simulated_real_top_k_step, top_ids, *args)
         vocab_size = self.target_worker.model_runner.model_config.vocab_size
-        logits = torch.zeros((rows, vocab_size), dtype=torch.float32, device=self.device)
+        logits = torch.zeros(
+            (rows, vocab_size), dtype=torch.float32, device=self.device
+        )
         warmup_compiled_op(accept_simulated_real_step, logits, *args)
 
     def _warmup_accept(self, padded_bs: int, width: int) -> AcceptResult:

@@ -55,7 +55,6 @@ class TestSimulatedRealDraftAcceptInputs(CustomTestCase):
         self.assertEqual(num_correct.tolist(), [0])
         self.assertEqual(bonus.tolist(), [7])
 
-
     def test_traced_pick_matches_eager_gather(self):
         # The fused accept programs trace an int32 one-hot pick in place of the gather.
         gen = torch.Generator().manual_seed(0)
