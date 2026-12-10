@@ -85,7 +85,6 @@ logger = logging.getLogger(__name__)
 
 _PALLAS_SPARSE_MLA_OPS = {}
 
-_DCP_ALLGATHER_THRESHOLD_MERGE_MAX_ROWS = 1024
 # sparsecore_topk.BITS_NEG_INF (f32 -inf as int32 bits), not imported so the
 # backend does not load the SparseCore kernels at import.
 _BITS_NEG_INF = -8388608
@@ -932,23 +931,6 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             raw_page_base=raw_base,
         )
 
-    def _dcp_allgather_threshold_merge(
-        self, forward_batch: ForwardBatch, rows: int
-    ) -> bool:
-        """Whether this forward merges the sharded top-k by all-gathering
-        scores and running the local 32-step threshold search (used when the
-        2x all-to-all row-slice cut path does not apply).
-
-        Static per trace (env, batch bucket, capture state), so every rank of
-        the group decides alike. Its rows are each rank's own winners, not the
-        whole top-k, so it is skipped when the rows leave the layer.
-        """
-        return (
-            self._topk_threshold_merge_dcp_op is not None
-            and rows <= _DCP_ALLGATHER_THRESHOLD_MERGE_MAX_ROWS
-            and not _topk_rows_leave_layer(forward_batch)
-        )
-
     def _index_topk_dcp_shards(
         self,
         *,
@@ -984,7 +966,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         if split_rows:
             cuts = self._dcp_exchange_row_slice_cuts(scores, split_rows)
             return self._dcp_cut_indices_op(indices, scores, cuts)
-        if self._dcp_allgather_threshold_merge(forward_batch, query.shape[0]):
+        if not _topk_rows_leave_layer(forward_batch):
             # Only the scores cross the group; each rank keeps its own winners.
             all_scores = _dcp_all_gather(
                 scores.unsqueeze(0), self._dcp_group, self._dcp, cp_rank, dim=0
@@ -1222,7 +1204,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
                 kpool=kpool,
                 split_rows=split_rows,
             )
-        if self._dcp_allgather_threshold_merge(forward_batch, query.shape[0]):
+        if not _topk_rows_leave_layer(forward_batch):
             all_scores = _dcp_all_gather(
                 scores.unsqueeze(0), self._dcp_group, self._dcp, cp_rank, dim=0
             )

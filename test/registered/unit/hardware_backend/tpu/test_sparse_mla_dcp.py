@@ -551,7 +551,6 @@ class TestShardedIndexDecodeMerge(CustomTestCase):
                 _index_topk_dcp_op=shard_topk,
                 _topk_merge_dcp_op=merge,
                 _dcp_kpool_split_rows=lambda forward_batch, n: 0,
-                _dcp_allgather_threshold_merge=lambda forward_batch, rows: False,
             )
             backend._dcp_rank_input = lambda: (
                 TpuPallasSparseMlaAttnBackend._dcp_rank_input(backend)
@@ -561,7 +560,9 @@ class TestShardedIndexDecodeMerge(CustomTestCase):
             )
             return TpuPallasSparseMlaAttnBackend._index_topk_dcp_shards(
                 backend,
-                forward_batch=SimpleNamespace(forward_mode=ForwardMode.DECODE),
+                forward_batch=SimpleNamespace(
+                    forward_mode=ForwardMode.DECODE, reuse_dsa_topk_indices=True
+                ),
                 layer_id=0,
                 query=torch.zeros(len(lens), 2, 4),
                 key=torch.zeros(len(lens), 4),
