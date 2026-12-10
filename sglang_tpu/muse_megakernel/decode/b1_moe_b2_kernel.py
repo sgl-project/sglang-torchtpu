@@ -4386,11 +4386,27 @@ def resolve_step_c_rpa_plan(
                 )
             )
         )
-        if cfg_rpa.chunk_sz >= 16384 or eff_sub != cfg_rpa.sh_sub_chunk:
+        # Wave-105: on K>2 (not k2_fused) BD4 shared64 shfp8 (64<=B<=384), promote num_slots=4
+        # (preserving sh_sub_chunk=0 on B<256 and shsub4k on B>=256): wins -198.8..-570.7 us across
+        # B=128/256 (14..15/15) and -25.2..-83.1 us across B=64/384 K=4 at strict 0-ULP; keeps
+        # !shfp8, sh_grp>64, B>=512, k2_fused=True, and explicit s2/s3 opt-outs at s<=3.
+        sh_s4 = (
+            (not k2_fused)
+            and bool(cfg_rpa.shared_fp8_qkpv)
+            and sh_grp <= 64
+            and (64 <= eff_b <= 384)
+            and not (raw_toks & {"s2", "s3"})
+        )
+        eff_sh_slots = 4 if sh_s4 else max(cfg_rpa.num_slots, 3)
+        if (
+            cfg_rpa.chunk_sz >= 16384
+            or eff_sub != cfg_rpa.sh_sub_chunk
+            or eff_sh_slots != cfg_rpa.num_slots
+        ):
             cfg_rpa = dataclasses.replace(
                 cfg_rpa,
                 chunk_sz=eff_c,
-                num_slots=max(cfg_rpa.num_slots, 3),
+                num_slots=eff_sh_slots,
                 max_ring_pages=c_pgs,
                 sh_sub_chunk=eff_sub,
             )

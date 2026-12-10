@@ -14282,7 +14282,7 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
                 shared_group_size=64, has_shared_prefix=True, allow_large_b=True, world_size=16, k2_fused=False,
             )
             self.assertTrue(ok_ful)
-            self.assertEqual((c_ful.chunk_sz, c_ful.num_slots, c_ful.sh_sub_chunk), (8192, 3, want_sub), sfx)
+            self.assertEqual((c_ful.chunk_sz, c_ful.num_slots, c_ful.sh_sub_chunk), (8192, 4, want_sub), sfx)
 
         # 2. Interpret race/NaN parity for BD4 shared128 + shfp8 across foldcol vs nofold vs fold128 on BOTH subchunk and non-subchunk paths.
         ip_race = pltpu.InterpretParams(
