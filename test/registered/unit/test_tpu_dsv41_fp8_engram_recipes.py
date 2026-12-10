@@ -122,5 +122,41 @@ class TestFp8EngramRecipes(unittest.TestCase):
             self.assertNotIn(key, base["runtime_env"])
 
 
+# The c256 split-cut variant's runtime env on top of dspark_c256, pinned literally:
+# the FP8 set plus layer 0 in HBM, the cut layer staged from the host and the guard.
+EXPECTED_C256_ENV = {
+    **EXPECTED_FP8_ENV,
+    "SGLANG_TPU_DSV41_ENGRAM_HBM": "first",
+    "SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY": "1",
+    "SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HASH": "1",
+    "SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT": "1",
+    "SGLANG_TPU_DSV41_ENGRAM_SPLIT_STAGING_EARLY": "1",
+    "SGLANG_TPU_DSV41_ENGRAM_SPLIT_GUARD": "1",
+    "SGLANG_TPU_DSV41_ENGRAM_SPLIT_GUARD_DEADLINE_S": "5.0",
+}
+
+
+class TestFp8EngramSplitC256(unittest.TestCase):
+    def test_c256_is_base_plus_exactly_the_split_set(self):
+        base = _module("dspark_c256").CONFIG
+        variant = _module("fp8e_c256").CONFIG
+        rendered = dict(base["runtime_env"], **EXPECTED_C256_ENV)
+        self.assertEqual(variant["runtime_env"], rendered)
+        self.assertIn(
+            variant["runtime_env"].get("SGLANG_TPU_DSV41_ENGRAM_STAGE_IN_VERIFY"),
+            (None, "0"),
+        )
+        arg_diff = _diff(base["server_args"], variant["server_args"])
+        self.assertEqual(set(arg_diff), {"json_model_override_args"})
+        quant_base = json.loads(base["server_args"]["json_model_override_args"])
+        quant_var = json.loads(variant["server_args"]["json_model_override_args"])
+        self.assertEqual(
+            quant_base["quantization_config"].pop("engram_embed_quant"), "mxfp4"
+        )
+        self.assertEqual(quant_var, quant_base)
+        self.assertEqual(variant["server_args"]["mem_fraction_static"], 0.85)
+        self.assertLessEqual(int(variant["server_args"]["prefill_max_requests"]), 4)
+
+
 if __name__ == "__main__":
     unittest.main()
