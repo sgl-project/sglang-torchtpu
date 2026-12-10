@@ -4628,11 +4628,29 @@ def resolve_step_c_rpa_plan(
             and cfg_rpa.num_slots >= 3
             and not (raw_toks & {"batch8", "b8", "s4"})
         )
+        # Wave-93 (dec-rpa-w93): on K>2 (not k2_fused) TP=16 BD4 B=256 SWA (pps>5),
+        # g=8 s=3 cuts -108.5 KB IMEM and wins -201/-279/-175 us across SH 64K/128K/256K
+        # (11..13/13, 0-ULP), preserving 1K (pps<=5), B!=256, k2_fused=True, TP=8, and explicit opt-outs.
+        bd4_kn_b256_swa_s3 = (
+            (not k2_fused)
+            and kv_pack_bd4
+            and int(world_size or 0) == 16
+            and eff_b == 256
+            and (sliding_window is not None)
+            and pages_per_seq > 5
+            and one_block_per_seq
+            and cfg_rpa.num_slots >= 3
+            and not (
+                raw_toks
+                & {"s4", "batch16", "b16", "nobatch8", "b2", "batch2", "nobatch4", "b1"}
+            )
+        )
         bd4_swa_s4 = (
             kv_pack_bd4
             and eff_b >= 64
             and cfg_rpa.num_slots >= 3
             and (not bd4_kn_b128_swa_b4s3)
+            and (not bd4_kn_b256_swa_s3)
             and ("s3" not in raw_toks)
             and ("s2" not in raw_toks)
         )
@@ -4682,12 +4700,16 @@ def resolve_step_c_rpa_plan(
                 slot_opts = (3,)
             elif g == 8:
                 slot_opts = (
-                    (4, 3)
-                    if bd4_swa_s4
+                    (3,)
+                    if bd4_kn_b256_swa_s3
                     else (
-                        (3, 4)
-                        if (kv_pack_bd4 and cfg_rpa.num_slots == 4)
-                        else (cfg_rpa.num_slots, 3, 2)
+                        (4, 3)
+                        if bd4_swa_s4
+                        else (
+                            (3, 4)
+                            if (kv_pack_bd4 and cfg_rpa.num_slots == 4)
+                            else (cfg_rpa.num_slots, 3, 2)
+                        )
                     )
                 )
             elif g == 4 and (
@@ -4713,7 +4735,11 @@ def resolve_step_c_rpa_plan(
                 slot_opts = (cfg_rpa.num_slots,)
             max_g_slots = (
                 3
-                if ((bd4_b256_swa_g16 and g == 16) or (bd4_kn_b128_swa_b4s3 and g == 4))
+                if (
+                    (bd4_b256_swa_g16 and g == 16)
+                    or (bd4_kn_b128_swa_b4s3 and g == 4)
+                    or (bd4_kn_b256_swa_s3 and g == 8)
+                )
                 else (
                     4
                     if ((bd4_swa_s4 and g == 8) or (u512_b256_s4 and g == 4))
@@ -4726,7 +4752,11 @@ def resolve_step_c_rpa_plan(
         for cand_slots, cand_grp in grp_cands:
             max_c_slots = (
                 3
-                if ((bd4_b256_swa_g16 and cand_grp == 16) or (bd4_kn_b128_swa_b4s3 and cand_grp == 4))
+                if (
+                    (bd4_b256_swa_g16 and cand_grp == 16)
+                    or (bd4_kn_b128_swa_b4s3 and cand_grp == 4)
+                    or (bd4_kn_b256_swa_s3 and cand_grp == 8)
+                )
                 else (
                     4
                     if ((bd4_swa_s4 and cand_grp == 8) or (u512_b256_s4 and cand_grp == 4))
