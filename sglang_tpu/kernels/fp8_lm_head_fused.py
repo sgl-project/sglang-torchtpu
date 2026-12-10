@@ -737,7 +737,7 @@ def _fp8_lm_head_zsp_kernel(
     logit_scale: float,
     has_x_scale: bool = False,
 ) -> None:
-    """Zero-spill K-major FP8 LM head tile (``bm=256`` MXU saturation at ``M%256==0`` + ``sub1024``)."""
+    """Zero-spill K-major FP8 LM head tile (``bm<=512`` MXU saturation + ``sub1024``)."""
     import jax.numpy as jnp
     from jax import lax
     from jax.experimental import pallas as pl
@@ -748,8 +748,17 @@ def _fp8_lm_head_zsp_kernel(
         (o_ref,) = rest
     m, _ = x_ref.shape
     tn = w_ref.shape[1]
-    if m == 384:
+    allow_wide_bm = (m <= 1024) or (tn <= 512) or (has_x_scale and m <= 1536)
+    if allow_wide_bm and m % 512 == 0:
+        bm = 512
+    elif m <= 512 and m % 64 == 0:
+        bm = m
+    elif allow_wide_bm and m % 384 == 0:
         bm = 384
+    elif allow_wide_bm and m % 448 == 0:
+        bm = 448
+    elif allow_wide_bm and m % 320 == 0:
+        bm = 320
     elif m % 256 == 0:
         bm = 256
     elif m <= 128:
@@ -832,6 +841,8 @@ def fp8_lm_head_zsp_jax(
         m_pad = m
     else:
         m_pad = _ceil_multiple(m, 64)
+    if (not fp8_act) and m_pad > 1024 and eff_tn > 512:
+        eff_tn = 512
     x_sc = None
     if fp8_act:
         x_in, x_sc = _quantize_act_fp8_per_row(x)
@@ -863,7 +874,9 @@ def fp8_lm_head_zsp_jax(
         out_specs=pl.BlockSpec((m_pad, eff_tn), lambda j: (0, j)),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
-            vmem_limit_bytes=(48 if m_pad > 256 else 32) * 1024**2,
+            vmem_limit_bytes=(
+                60 if (m_pad > 1536 and not fp8_act) else (48 if m_pad > 256 else 32)
+            ) * 1024**2,
             disable_bounds_checks=True,
         ),
         name=(
@@ -1191,7 +1204,11 @@ def fp8_lm_head_argmax_jax(
         raise ValueError(f"Unsupported world_size={world_size}")
 
     b_pad = _pad_batch_pow2(tokens)
-    bm_mxu = 256 if b_pad == 512 else (b_pad if b_pad in (256, 384) else min(b_pad, 128))
+    bm_mxu = (
+        512
+        if (b_pad == 512 and fp8_act)
+        else (256 if b_pad == 512 else (b_pad if b_pad in (256, 384) else min(b_pad, 128)))
+    )
     eff_tn = _choose_eff_tn_with_tail512(
         vp, tn, allow_tail512=True, allow_any_tail512_mult=(tn >= 2048)
     )
@@ -1247,7 +1264,7 @@ def fp8_lm_head_argmax_jax(
             sem,
         ],
         compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=(48 if eff_tn >= 2048 else 32) * 1024**2,
+            vmem_limit_bytes=(48 if (eff_tn >= 2048 or bm_mxu >= 512) else 32) * 1024**2,
             collective_id=collective_id,
             disable_bounds_checks=True,
         ),
