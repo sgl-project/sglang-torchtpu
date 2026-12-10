@@ -445,7 +445,6 @@ def _select_fused_rs_block_sizes(
     """
     if vmem_limit_bytes is None:
         vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.95)
-    del ep_size  # Reserved for future per-chip heuristics; unused here.
     # --- Step 1: Pad dimensions ---
     num_lanes = pltpu.get_tpu_info().num_lanes
     sls = pltpu.get_tpu_info().get_sublane_tiling(out_dtype)
@@ -591,6 +590,7 @@ def _select_fused_rs_block_sizes(
         _short_8k_wla2 = (
             _short_b256
             and size_m == 8192
+            and ep_size >= 16
             and quant_block_size is not None
             and quant_block_size >= 512
             and (size_k1, aligned_n1, padded_k2, aligned_n2) == (4096, 8192, 4096, 4096)
@@ -2582,6 +2582,7 @@ def kernel_main_fused_rs(
                 prequant_lhs_ready=has_ext_pq_lhs,
                 skip_lhs_scale_mul=static_fp8_lhs,
                 w4a8_k_chain_override=w4a8_k_chain,
+                ep_size=ep_size,
             )
 
         if hot_interleave:
@@ -2725,6 +2726,7 @@ def kernel_main_fused_rs(
             prequant_lhs_ready=_use_static_gmm2_lhs,
             skip_lhs_scale_mul=_use_static_gmm2_lhs,
             w4a8_k_chain_override=w4a8_k_chain,
+            ep_size=ep_size,
         )
 
     gathered_lhs_2x_ref[...] = jnp.zeros_like(gathered_lhs_2x_ref)
@@ -2954,7 +2956,7 @@ def kernel_main_fused_rs(
         if dims.size_m == 8192 and dims.size_group >= 16:
             _rchk_sz = 32
         elif dims.size_m == 16384:
-            _rchk_sz = 64
+            _rchk_sz = 32
         elif dims.size_m == 32768:
             _rchk_sz = 32
         elif dims.size_m == 65536:
@@ -4622,7 +4624,7 @@ def kernel_main_fused_rs(
                 last_gm,
                 last_sem,
                 last_stg,
-                tuple(b for b in M_BUCKETS if b < tile_m),
+                (8, 16) if _short_4k_r16 else (32,),
             )
         elif (_short_4k_r16 or _short_8k_r32) and not inter32_enabled:
             _reshape_by_caps(
@@ -5567,6 +5569,7 @@ def gmm_v2_fused_rs(
             or (_short_prefill_lhsc and size_m == 4096)
             or (
                 size_m == 8192
+                and ep_size >= 16
                 and size_group >= 16
                 and not k256_prefill_w4a16
                 and not _short_k256_active_g
