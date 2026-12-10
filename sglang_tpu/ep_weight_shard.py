@@ -40,10 +40,12 @@ from sglang.srt.model_loader.weight_utils import (
 )
 from sglang_tpu._logging import get_logger
 from sglang_tpu.ep_local_expert_reader import (
+    is_unused_target_key,
     local_expert_id,
     routed_expert_key,
     tpu_local_routed_expert_range,
     tpu_local_routed_experts_by_layer,
+    tpu_skips_unused_mtp_target_keys,
 )
 
 logger = get_logger(__name__)
@@ -66,6 +68,7 @@ def plan_expert_fetch(
     *,
     layer_experts: Mapping[int, frozenset[int]] | None = None,
     layer_of: Callable[[str], int | None] | None = None,
+    skip_unused_target_keys: bool = False,
 ) -> ExpertFetchPlan:
     """Skip the routed experts outside ``expert_range``; None skips nothing.
 
@@ -78,6 +81,9 @@ def plan_expert_fetch(
     """
     kept, skipped, local, found = set(), set(), set(), set()
     for name in names:
+        if skip_unused_target_keys and is_unused_target_key(name):
+            skipped.add(name)
+            continue
         if layer_experts is not None:
             key = routed_expert_key(name)
             layer = None if key is None else layer_of(key[0])
@@ -139,10 +145,15 @@ class EPLocalRunaiModelStreamerLoader(RunaiModelStreamerLoader):
         self._primary_model_config = None
         self._expert_range: tuple[int, int] | None = None
         self._layer_experts: dict[int, frozenset[int]] | None = None
+        self._skip_unused_target_keys = False
 
     def _get_all_weights(self, model_config, model):
         self._primary_model_config = model_config
+        self._expert_range = None
+        self._layer_experts = None
+        self._skip_unused_target_keys = False
         if self.load_config.draft_model_idx is None and not model_config.is_draft_model:
+            self._skip_unused_target_keys = tpu_skips_unused_mtp_target_keys(model)
             if self._expert_layer_id is not None and _has_expert_location():
                 self._layer_experts = tpu_local_routed_experts_by_layer(model)
             else:
@@ -176,6 +187,7 @@ class EPLocalRunaiModelStreamerLoader(RunaiModelStreamerLoader):
                     self._expert_range,
                     layer_experts=self._layer_experts,
                     layer_of=self._expert_layer_id,
+                    skip_unused_target_keys=self._skip_unused_target_keys,
                 )
             )
             streamed, extra = (
@@ -194,17 +206,23 @@ class EPLocalRunaiModelStreamerLoader(RunaiModelStreamerLoader):
                     setattr(tensor, RUNAI_STREAMER_TENSOR_ATTR, True)
                     yield name, tensor
                 return
-            self._log_plan(plan=plan, streamed=streamed, num_files=len(files))
+            kept_shards = {shard_of[name] for name in streamed if name in shard_of}
+            active_files = [f for f in files if f in kept_shards]
+            self._log_plan(plan=plan, streamed=streamed, num_files=len(active_files))
             # Run:AI distributed streaming needs identical tensor_names on every
             # rank, and EP ranks keep different experts.
-            streamer.stream_files(
-                files, device="cpu", is_distributed=False, tensor_names=streamed
-            )
             seen = set()
-            for name, tensor in streamer.get_tensors():
-                seen.add(name)
-                setattr(tensor, RUNAI_STREAMER_TENSOR_ATTR, True)
-                yield name, tensor
+            if active_files:
+                streamer.stream_files(
+                    active_files,
+                    device="cpu",
+                    is_distributed=False,
+                    tensor_names=streamed,
+                )
+                for name, tensor in streamer.get_tensors():
+                    seen.add(name)
+                    setattr(tensor, RUNAI_STREAMER_TENSOR_ATTR, True)
+                    yield name, tensor
         missing = sorted((plan.local_experts & streamed) - seen)
         if missing:
             raise RuntimeError(
