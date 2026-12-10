@@ -509,9 +509,10 @@ class TestHookRegistryReplaceOnOotReplaceable(CustomTestCase):
             ),
             self.mod.__dict__,
         )
-        patcher = patch.dict(sys.modules, {self.mod.__name__: self.mod})
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        # Not patch.dict(sys.modules): its cleanup also drops every module the
+        # test imported (jax, via Fp8LinearMethod), and re-importing jaxlib aborts.
+        sys.modules[self.mod.__name__] = self.mod
+        self.addCleanup(sys.modules.pop, self.mod.__name__, None)
         self.base = self.mod.Base
         self.target = f"{self.mod.__name__}.Base"
 
