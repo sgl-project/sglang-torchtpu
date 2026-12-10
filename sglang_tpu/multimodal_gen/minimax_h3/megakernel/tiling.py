@@ -41,6 +41,10 @@ class Tiling:
         their middle (a multiple of 256 that divides all rows, whose half
         divides a device's rows), e.g. 3840 at 9600 rows a device: each
         output tile then goes out as two halves.
+      span_q_tiles: Also allow query tiles of several devices' whole rows: the
+        largest multiple of a device's rows under ``block_q`` whose count of
+        devices divides the devices (e.g. 2,560 at 640 rows a device on 8);
+        each output tile then goes out in one piece a device.
       block_kv: Key rows per attention DMA step (see ``kv_divisor``).
       key_tile: Key rows per attention DMA step whatever the rows (a multiple
         of 16), in place of ``block_kv``'s divisor (0): ``stack``'s dense walk
@@ -60,6 +64,7 @@ class Tiling:
     mlp_rows: int = 512
     block_q: int = 4096
     split_q_tiles: bool = False
+    span_q_tiles: bool = False
     block_kv: int = 2560
     key_tile: int = 0
     block_kv_compute: int = 2048
@@ -109,6 +114,13 @@ class Tiling:
                 if (rows * devices) % b == 0 and rows % (b // 2) == 0
             ]
             block_q = max([block_q] + halves)
+        if self.span_q_tiles:
+            spans = [
+                rows * count
+                for count in range(2, devices + 1)
+                if devices % count == 0 and rows * count <= self.block_q
+            ]
+            block_q = max([block_q] + spans)
         return dataclasses.replace(
             self,
             qkv_rows=qkv,

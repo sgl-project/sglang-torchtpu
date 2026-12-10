@@ -58,6 +58,9 @@ STACK_TILING = dataclasses.replace(
 STACK_KWARGS = types.MappingProxyType(
     {"fixed_heads": None, "return_peaks": False, "narrow_tail": False}
 )
+# The generic walk's (no static structure) phase B options: the structured
+# calls' mask_scores and cast_first levers, which keep the bits, at any rows.
+GENERIC_KWARGS = types.MappingProxyType({"mask_scores": True, "cast_first": True})
 # A structured op runs a static structure at these (devices, rows a device),
 # the row counts it was compiled and checked at (VMEM, loop sizes), and the
 # generic walk at any other.
@@ -243,8 +246,10 @@ def stack_kwargs(
     (``modulate_pieces``)."""
     check_levers(levers)
     if structure is None:
-        return STACK_KWARGS
+        return types.MappingProxyType(dict(STACK_KWARGS, **GENERIC_KWARGS))
     kwargs = dict(STACK_KWARGS, narrow_tail=True, static_structure=structure or None)
+    if not structure:
+        kwargs.update(GENERIC_KWARGS)
     if devices == 4:
         kwargs["prefetch_down"] = False
     # Only a static structure's calls (the generic walk keeps its program).
@@ -290,9 +295,13 @@ def call_tiling(
     """The tiling of one call at ``rows`` a device: a structured call's
     (``structured_tiling``, with the overrides), else ``tiling``. The
     overrides tune the structured shapes they were measured at; the generic
-    walk (structure 0 or None) keeps the default tiling."""
+    walk (structure 0 or None) keeps the default tiling, and the op without
+    the static-structure option (structure None: image rows of a few hundred
+    a device) also takes query tiles of several devices' rows."""
     if structure:
         return structured_tiling(devices, rows, tiling, overrides)
+    if structure is None:
+        return dataclasses.replace(tiling, span_q_tiles=True)
     return tiling
 
 

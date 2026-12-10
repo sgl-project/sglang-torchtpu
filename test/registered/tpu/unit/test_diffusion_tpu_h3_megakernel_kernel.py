@@ -662,6 +662,35 @@ class TestTiling(CustomTestCase):
                 tiling.fit(config, 4800, 8)
 
     @unittest.skipUnless(_HAS_TORCH, "needs torch (op imports pack)")
+    def test_image_rows_take_query_tiles_of_whole_devices(self):
+        # The op without the static-structure option (the image server) takes
+        # query tiles of 2, 4 or 8 devices' rows under STACK_TILING's 4,096
+        # (2K 640 rows a device: 2,560; long prompt 896: 3,584; 4K 2,304
+        # stays one device's); the generic walks take mask_scores and
+        # cast_first. A structured op's calls keep their tiles: a 2,048-row
+        # shape under a 4,864-row bound would otherwise take 4,096-row tiles.
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
+
+        config = ref.Config()
+        for rows, block_q in ((640, 2560), (768, 3072), (896, 3584), (2304, 2304)):
+            with self.subTest(rows=rows):
+                plan = op.call_plan(8, rows, None, config=config)
+                self.assertEqual(plan.tiling.fit(config, rows, 8).block_q, block_q)
+                self.assertTrue(plan.options["mask_scores"])
+                self.assertTrue(plan.options["cast_first"])
+                self.assertEqual(
+                    op.STACK_TILING.fit(config, rows, 8).block_q, min(rows, 4096)
+                )
+        bound = op.parse_tiling("block_q=4864")
+        generic = op.call_plan(8, 2048, 0, overrides=bound, config=config)
+        self.assertEqual(generic.tiling.fit(config, 2048, 8).block_q, 2048)
+        self.assertTrue(generic.options["mask_scores"])
+        with patch.object(op, "STRUCTURED_SHAPES", frozenset({(8, 2048)})):
+            structured = op.call_plan(8, 2048, 15000, overrides=bound, config=config)
+        self.assertEqual(structured.tiling.fit(config, 2048, 8).block_q, 2048)
+        self.assertNotIn("mask_scores", structured.options)
+
+    @unittest.skipUnless(_HAS_TORCH, "needs torch (op imports pack)")
     def test_registration_checks_every_structured_shape(self):
         # op.build_stack_op checks each structured shape's call before the
         # hook packs any weight: every served cell's levers and tiling bounds
@@ -893,6 +922,29 @@ class TestStackInterpretMultiDevice(CustomTestCase):
                                t._same_bits(got, static) and not raced]]))
         """
         self.assert_runs(_in_fresh_process(4, code, timeout=3600), 1, slack=2)
+
+    def test_four_devices_query_tiles_of_whole_devices(self):
+        # 128 rows a device and span_q_tiles: 256-row query tiles over two
+        # devices and one 512-row tile over all four, each output tile in one
+        # piece a device; a traced live length with the padding on device 3
+        # (400) and in the middle of the last tile (500). Two heads a device
+        # (bulk exchange), the generic walk's mask_scores and cast_first, the
+        # race detector on.
+        code = """
+            config = t.dataclasses.replace(t._CONFIG, heads=8)
+            out = []
+            for block_q in (256, 512):
+                tiling = t.dataclasses.replace(t._TILING, qkv_rows=128, mlp_rows=128,
+                                               block_q=block_q, span_q_tiles=True)
+                assert tiling.fit(config, 128, 4).block_q == block_q
+                for used in (400, 500):
+                    kw = dict(rows=128, heads=8, used=used, norm_scale=(0.3, 1.5),
+                              tiling=tiling, mask_scores=True, cast_first=True)
+                    got, want, raced = t._run(4, races=True, **kw)
+                    out.append([*t._errors(got, want), not raced])
+            print(json.dumps(out))
+        """
+        self.assert_runs(_in_fresh_process(4, code, timeout=3600), 4)
 
     def test_eight_devices(self):
         # Eight devices, two heads each (the bulk exchange's 8 x 8 head
@@ -1584,13 +1636,20 @@ class TestOp(CustomTestCase):
                         op.stack_kwargs(8, structure, rows=rows),
                     )
         # 4 devices turn the down-weight prefetch off; the lever turns it back
-        # on at 9,600 rows. The plain op's call is pinned.
+        # on at 9,600 rows. The plain op's call is pinned: the generic walk's
+        # mask_scores and cast_first.
         self.assertFalse(op.stack_kwargs(4, 100, rows=9600)["prefetch_down"])
         on = op.stack_kwargs(4, 100, rows=9600, levers={"prefetch_down"})
         self.assertTrue(on["prefetch_down"])
         self.assertEqual(
             dict(op.stack_kwargs(8)),
-            {"fixed_heads": None, "return_peaks": False, "narrow_tail": False},
+            {
+                "fixed_heads": None,
+                "return_peaks": False,
+                "narrow_tail": False,
+                "mask_scores": True,
+                "cast_first": True,
+            },
         )
 
     def test_levers_that_change_nothing_or_clash(self):
@@ -1855,6 +1914,45 @@ _SERVED_COMPILE = r"""
 """
 
 
+# The image server's op (op.stack_function without the static-structure
+# option or vouching) at IMAGE_ROWS a device, compiled for tpu7x 2x2x1.
+_IMAGE_COMPILE = r"""
+    import importlib.util
+    if importlib.util.find_spec("libtpu") is None:
+        print("SKIP no libtpu")
+        raise SystemExit(0)
+    from jax.experimental import topologies
+    from jax.sharding import NamedSharding, PartitionSpec as P
+    import jax.numpy as jnp
+    import numpy as np
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op, pack
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import reference as ref
+    devices, rows = 8, IMAGE_ROWS
+    mesh = jax.sharding.Mesh(
+        np.asarray(topologies.get_topology_desc("tpu7x:2x2x1", "tpu").devices), ("sp",))
+    config = ref.Config()
+    fn = op.stack_function(mesh, config, devices)
+    tiles = pack.tile_widths(config)
+    L, H, D, F, W, heads = (config.layers, config.hidden, config.head_dim, config.ffn,
+                            config.width, config.heads)
+    g = tiles["qkv_heads"]
+    shapes = {"norm1": (L, 1, H), "norm2": (L, 1, H), "q_norm": (L, 1, D),
+              "k_norm": (L, 1, D), "wqkv": (L, heads // g, H, 3 * g * D),
+              "wo": (L, H // tiles["out_cols"], W, tiles["out_cols"]),
+              "w13": (L, F // tiles["ffn_cols"], H, 2 * tiles["ffn_cols"]),
+              "w2": (L, H // tiles["down_cols"], F, tiles["down_cols"])}
+    def spec(shape, partition, dtype=jnp.bfloat16):
+        return jax.ShapeDtypeStruct(shape, dtype, sharding=NamedSharding(mesh, partition))
+    total, shard = rows * devices, P("sp")
+    args = [spec((total, H), shard), spec((total, 128), shard),
+            spec((total, D), shard), spec((total, D), shard),
+            spec((L, 6, pack.TABLE_ROW_TILE, H), P()), spec((1,), P(), jnp.int32)]
+    args += [spec(shapes[name], P()) for name in pack.WEIGHT_ORDER]
+    jax.jit(fn).lower(*args).compile()
+    print("COMPILED")
+"""
+
+
 def _skip_or_fail(test, stdout: str) -> None:
     """A compile-only test's verdict on a missing libtpu: a failure in CI, a
     skip elsewhere."""
@@ -1896,6 +1994,16 @@ class TestCompiledForTpu(CustomTestCase):
 
     def test_compiles_g1_adopted(self):
         self._compile(("g1", "adopted"))
+
+    def test_compiles_image_rows(self):
+        # The image server's op (no static structure, no vouching) at the 2K,
+        # 2K long-prompt and 4K rows a device, tpu7x 2x2x1, H3's widths.
+        for rows in (640, 896, 2304):
+            with self.subTest(rows=rows):
+                code = _IMAGE_COMPILE.replace("IMAGE_ROWS", str(rows))
+                stdout = _in_fresh_process(1, code, timeout=1800)
+                _skip_or_fail(self, stdout)
+                self.assertIn("COMPILED", stdout)
 
     def test_a_structure_lowers_to_the_static_program(self):
         # The Mosaic kernel (without source locations) of a traced live
