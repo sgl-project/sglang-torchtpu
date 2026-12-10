@@ -2477,17 +2477,25 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 and pps_chk_nc > 5
             )
         if hasattr(base_cfg, "strip_unroll_2x"):
-            # Enable strip_unroll_2x=True ONLY on B in {128,256,384} TP in {8,16} BF16 (K>=256)
-            # when tile_m==64 and <=2 m_buckets (e.g. (16, 64)), keeping B=384 IMEM <= ~4053 KB < 4096 KB
-            # (TP=8 B=128 w/ w100 ~4544 KB) and saving -0.81..-2.43 ms/step, while B<=64, B>=512, W4A8,
-            # tile_m!=64, and >=3-bucket configs stay strip_unroll_2x=False (unroll_strips=False forced).
+            # Enable strip_unroll_2x=True ONLY on:
+            # - B in {128,256,384} TP in {8,16} BF16 (K>=256) with tile_m==64 and <=2 m_buckets
+            #   (saving -0.81..-2.43 ms/step, keeping B=384 IMEM <= ~4053 KB < 4096 KB), OR
+            # - TP=8 B=128 W4A8 (lhs_fp8=True, K>=256, tile_m==64, <=2 m_buckets) (Wave-113:
+            #   paired with defer_b2_weights=False saves -428..-475 us across 1K/8K/128K/256K).
+            # B<=64, B>=512, TP=16 W4A8, B>=256 W4A8, tile_m!=64, and >=3-bucket configs stay False.
+            is_w4a8_su2 = bool(getattr(base_cfg, "lhs_fp8", False))
             kn_kw["strip_unroll_2x"] = (
-                rows in (128, 256, 384)
-                and world_size in (8, 16)
-                and scale_block_kn >= 256
-                and (not bool(getattr(base_cfg, "lhs_fp8", False)))
+                scale_block_kn >= 256
                 and int(getattr(base_cfg, "tile_m", 0)) == 64
-                and len(getattr(base_cfg, "m_buckets", ())) <= 2
+                and (
+                    (
+                        rows in (128, 256, 384)
+                        and world_size in (8, 16)
+                        and (not is_w4a8_su2)
+                        and len(getattr(base_cfg, "m_buckets", ())) <= 2
+                    )
+                    or (rows == 128 and world_size == 8 and is_w4a8_su2)
+                )
             )
         eff_cfg = dataclasses.replace(
             base_cfg,
@@ -3164,7 +3172,6 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 and (bkv_bytes_max <= 20 * 1024**2)
                 and (
                     (has_shared_any and ((not kv_pack_dense2) or (sh_bkv_bytes > 6 * 1024**2) or any_quest))
-                    or (rows == 128 and (not kv_pack_bd4) and (bool(getattr(st["config"], "lhs_fp8", False)) or max(pps_swa, pps_ful) <= 5))
                     or (
                         rows in (32, 64)
                         and kv_pack_dense2
