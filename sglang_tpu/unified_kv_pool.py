@@ -43,6 +43,7 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang_tpu.allocator_tpu import TpuPagedTokenToKVPoolAllocator
+from sglang_tpu.disaggregation import is_tpu_sync_transfer_backend
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.kv_free_fence import HeldPages
 from sglang_tpu.kv_mxint8 import GROUP_SIZE as MXINT8_DEFAULT_GROUP_SIZE
@@ -450,9 +451,9 @@ def _unsupported_reason(kvc) -> Optional[str]:
             f"does not support disaggregation_mode={disagg_mode!r}.",
         ),
         (
-            disagg_mode != "null" and disagg_backend != "raiden",
-            "with PD disaggregation requires --disaggregation-transfer-backend raiden, "
-            f"got {disagg_backend!r}.",
+            disagg_mode != "null" and not is_tpu_sync_transfer_backend(disagg_backend),
+            "with PD disaggregation requires --disaggregation-transfer-backend "
+            f"tpu-sync, got {disagg_backend!r}.",
         ),
         (
             getattr(disagg, "enable_pd_role_switch", False),

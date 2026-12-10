@@ -1269,7 +1269,7 @@ class SchedulerDisaggregationPrefillMixin:
                 )
                 self.checkpoint_disagg_prefill(req)
                 if (
-                    self.transfer_backend == TransferBackend.RAIDEN
+                    self.transfer_backend == TransferBackend.TPU_SYNC
                     and get_parallel().pp_size > 1
                 ):
                     self._release_swa_beyond_window(req)

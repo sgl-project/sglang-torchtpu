@@ -893,14 +893,15 @@ class TestTpuUnifiedSWAKVPoolWiring(unittest.TestCase):
             self.assertTrue(unified_kv_pool_enabled(base))
 
         for mode in ("prefill", "decode"):
+            for backend in ("tpu-sync", "raiden"):
+                with self._cfg_patches(
+                    disaggregation_mode=mode,
+                    disaggregation_transfer_backend=backend,
+                ):
+                    self.assertTrue(unified_kv_pool_enabled(base))
             with self._cfg_patches(
                 disaggregation_mode=mode,
-                disaggregation_transfer_backend="raiden",
-            ):
-                self.assertTrue(unified_kv_pool_enabled(base))
-            with self._cfg_patches(
-                disaggregation_mode=mode,
-                disaggregation_transfer_backend="raiden",
+                disaggregation_transfer_backend="tpu-sync",
                 enable_hierarchical_cache=True,
                 hicache_io_backend="raiden",
             ):

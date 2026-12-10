@@ -3,7 +3,9 @@
 These tests mock torch_tpu so they can run on any machine without TPU hardware.
 """
 
+import argparse
 import builtins
+import logging
 import os
 import sys
 import unittest
@@ -14,9 +16,12 @@ import torch
 import torch.compiler.config as compiler_config
 
 from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.parallel_hook import handle_elastic_ep
+from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_disaggregation
 from sglang.srt.arg_groups.resolution_hooks import run_hook
 from sglang.srt.arg_groups.serving_hook import handle_other_validations
+from sglang.srt.disaggregation.utils import KVClassType, TransferBackend, get_kv_class
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -465,14 +470,20 @@ class TestTpuPlatformServerDefaults(CustomTestCase):
 
         return resolution_result(args, field)
 
-    def test_rejects_optimistic_prefill_on_raiden_pd(self):
-        """Optimistic prefill on raiden parks KV for requests the decode has
+    def test_rejects_optimistic_prefill_on_tpu_sync_pd(self):
+        """Optimistic prefill on tpu-sync parks KV for requests the decode has
         no pages for, and deadlocked the PD pools under burst load."""
-        for mode in ("prefill", "decode"):
-            with self.subTest(mode=mode):
+        for mode, backend in (
+            ("prefill", "tpu-sync"),
+            ("decode", "tpu-sync"),
+            ("prefill", "raiden"),
+            ("decode", "raiden"),
+            ("prefill", "mooncake"),
+        ):
+            with self.subTest(mode=mode, backend=backend):
                 args = self._args(
                     disaggregation_mode=mode,
-                    disaggregation_transfer_backend="raiden",
+                    disaggregation_transfer_backend=backend,
                     optimistic_prefill_attempts=1,
                 )
                 with self.assertRaisesRegex(
@@ -500,23 +511,255 @@ class TestTpuPlatformServerDefaults(CustomTestCase):
             with self.subTest(**overrides):
                 self._apply(self._args(**overrides))
 
-    def test_optimistic_prefill_allowed_outside_raiden_pd(self):
+    def test_optimistic_prefill_allowed_outside_tpu_sync_pd(self):
         for overrides in (
-            dict(disaggregation_mode="prefill", optimistic_prefill_attempts=1),
+            dict(
+                disaggregation_mode="decode",
+                disaggregation_transfer_backend="fake",
+                optimistic_prefill_attempts=1,
+            ),
             dict(
                 disaggregation_mode="prefill",
-                disaggregation_transfer_backend="raiden",
+                disaggregation_transfer_backend="tpu-sync",
                 optimistic_prefill_attempts=0,
                 max_queued_requests=None,
                 enable_priority_scheduling=False,
             ),
             dict(
-                disaggregation_transfer_backend="raiden",
+                disaggregation_transfer_backend="tpu-sync",
                 optimistic_prefill_attempts=1,
             ),
         ):
             with self.subTest(**overrides):
                 self._apply(self._args(**overrides))
+
+    def test_tpu_sync_transfer_backend_is_silent(self):
+        for mode in ("prefill", "decode", "null"):
+            with self.subTest(mode=mode):
+                args = self._args(
+                    disaggregation_mode=mode,
+                    disaggregation_transfer_backend="tpu-sync",
+                )
+                with self.assertNoLogs(
+                    "sglang_tpu.tpu_platform", level=logging.WARNING
+                ):
+                    self._apply(args)
+                self.assertEqual(
+                    self._resolved(args, "disaggregation_transfer_backend"), "tpu-sync"
+                )
+
+    def test_deprecated_raiden_and_default_mooncake_warn_and_resolve_to_tpu_sync(self):
+        for mode, backend, expected_warning in (
+            ("prefill", "raiden", "deprecated"),
+            ("null", "raiden", "deprecated"),
+            ("prefill", "mooncake", "defaulting to 'tpu-sync'"),
+            ("decode", "mooncake", "defaulting to 'tpu-sync'"),
+        ):
+            with self.subTest(mode=mode, backend=backend):
+                args = self._args(
+                    disaggregation_mode=mode,
+                    disaggregation_transfer_backend=backend,
+                )
+                with self.assertLogs(
+                    "sglang_tpu.tpu_platform", level=logging.WARNING
+                ) as logs:
+                    self._apply(args)
+                self.assertEqual(
+                    self._resolved(args, "disaggregation_transfer_backend"), "tpu-sync"
+                )
+                joined = "\n".join(logs.output)
+                self.assertIn(expected_warning, joined)
+                self.assertIn("tpu-sync", joined)
+
+    def test_retired_tpu_transfer_backend_is_rejected(self):
+        for mode in ("prefill", "decode", "null"):
+            with self.subTest(mode=mode):
+                args = self._args(
+                    disaggregation_mode=mode,
+                    disaggregation_transfer_backend="tpu",
+                )
+                with self.assertRaisesRegex(ValueError, "retired.*tpu-sync"):
+                    self._apply(args)
+
+    def test_custom_transfer_backend_is_preserved(self):
+        for backend in ("custom_kv_backend", "nixl"):
+            with self.subTest(backend=backend):
+                args = self._args(
+                    disaggregation_mode="decode",
+                    disaggregation_transfer_backend=backend,
+                )
+                with self.assertNoLogs(
+                    "sglang_tpu.tpu_platform", level=logging.WARNING
+                ):
+                    self._apply(args)
+                self.assertEqual(
+                    self._resolved(args, "disaggregation_transfer_backend"), backend
+                )
+
+    def test_oot_platform_matches_tpu_sync_transfer_backend_resolution(self):
+        from sglang_tpu.platform import TpuOOTPlatform
+
+        platform = TpuOOTPlatform()
+        for backend in ("tpu-sync", "raiden", "mooncake"):
+            with self.subTest(backend=backend):
+                args = self._args(
+                    disaggregation_mode="decode",
+                    disaggregation_transfer_backend=backend,
+                )
+                with patch("sglang_tpu.patches._prepare_tpu_env"):
+                    platform.apply_server_args_defaults(args)
+                self.assertEqual(
+                    self._resolved(args, "disaggregation_transfer_backend"), "tpu-sync"
+                )
+
+    def test_colocated_default_mooncake_does_not_warn_or_override(self):
+        args = self._args(
+            disaggregation_mode="null",
+            disaggregation_transfer_backend="mooncake",
+        )
+        with self.assertNoLogs("sglang_tpu.tpu_platform", level=logging.WARNING):
+            self._apply(args)
+        self.assertEqual(
+            self._resolved(args, "disaggregation_transfer_backend"), "mooncake"
+        )
+
+    def test_fake_backend_on_tpu_warns_once_and_stays_fake(self):
+        from sglang.srt.arg_groups.overrides import record_foreign_defaults
+
+        sa = ServerArgs(
+            model_path="dummy",
+            device="tpu",
+            disaggregation_mode="decode",
+            disaggregation_transfer_backend="fake",
+            cuda_graph_config=default_cuda_graph_config(),
+        )
+        with (
+            patch("sglang_tpu.patches._prepare_tpu_env"),
+            self.assertLogs("sglang_tpu.tpu_platform", level=logging.WARNING) as logs,
+        ):
+            run_hook(handle_pd_disaggregation, sa)
+            record_foreign_defaults(
+                sa, "platform:tpu", TpuSRTPlatform().apply_server_args_defaults
+            )
+        self.assertEqual(
+            resolution_result(sa, "disaggregation_transfer_backend"), "fake"
+        )
+        fake_warnings = [m for m in logs.output if "'fake'" in m]
+        self.assertEqual(len(fake_warnings), 1)
+
+    def test_pd_disaggregation_hook_resolves_tpu_backend_before_core_checks(self):
+        for backend, expect_warning in (
+            ("tpu-sync", False),
+            ("raiden", True),
+            ("mooncake", True),
+        ):
+            with self.subTest(backend=backend):
+                sa = ServerArgs(
+                    model_path="dummy",
+                    device="tpu",
+                    disaggregation_mode="decode",
+                    disaggregation_transfer_backend=backend,
+                )
+                if expect_warning:
+                    with self.assertLogs(
+                        "sglang_tpu.tpu_platform", level=logging.WARNING
+                    ) as logs:
+                        run_hook(handle_pd_disaggregation, sa)
+                    self.assertIn("tpu-sync", "\n".join(logs.output))
+                else:
+                    with self.assertNoLogs(
+                        "sglang_tpu.tpu_platform", level=logging.WARNING
+                    ):
+                        run_hook(handle_pd_disaggregation, sa)
+                self.assertEqual(
+                    resolution_result(sa, "disaggregation_transfer_backend"), "tpu-sync"
+                )
+
+    def test_pd_disaggregation_hook_preserves_custom_backend_and_rejects_tpu(self):
+        sa_custom = ServerArgs(
+            model_path="dummy",
+            device="tpu",
+            disaggregation_mode="decode",
+            disaggregation_transfer_backend="custom_kv_backend",
+        )
+        with self.assertNoLogs("sglang_tpu.tpu_platform", level=logging.WARNING):
+            run_hook(handle_pd_disaggregation, sa_custom)
+        self.assertEqual(
+            resolution_result(sa_custom, "disaggregation_transfer_backend"),
+            "custom_kv_backend",
+        )
+
+        sa_tpu = ServerArgs(
+            model_path="dummy",
+            device="tpu",
+            disaggregation_mode="decode",
+            disaggregation_transfer_backend="tpu",
+        )
+        with self.assertRaisesRegex(ValueError, "retired.*tpu-sync"):
+            run_hook(handle_pd_disaggregation, sa_tpu)
+
+    def test_pd_disaggregation_hook_leaves_non_tpu_untouched(self):
+        sa = ServerArgs(
+            model_path="dummy",
+            device="cuda",
+            disaggregation_mode="decode",
+            disaggregation_transfer_backend="mooncake",
+        )
+        with self.assertNoLogs("sglang_tpu.tpu_platform", level=logging.WARNING):
+            run_hook(handle_pd_disaggregation, sa)
+        self.assertEqual(
+            resolution_result(sa, "disaggregation_transfer_backend"), "mooncake"
+        )
+
+    def test_cli_accepts_tpu_sync_and_raiden_and_rejects_tpu(self):
+        from sglang_tpu.disaggregation.raiden import (
+            RaidenKVBootstrapServer,
+            RaidenKVManager,
+            RaidenKVReceiver,
+            RaidenKVSender,
+        )
+
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        for backend in ("tpu-sync", "raiden"):
+            with self.subTest(backend=backend):
+                parsed = parser.parse_args(
+                    [
+                        "--model-path",
+                        "dummy",
+                        "--disaggregation-transfer-backend",
+                        backend,
+                    ]
+                )
+                self.assertEqual(parsed.disaggregation_transfer_backend, backend)
+                self.assertIs(TransferBackend(backend), TransferBackend.TPU_SYNC)
+
+        with self.assertRaises(SystemExit):
+            parser.parse_args(
+                ["--model-path", "dummy", "--disaggregation-transfer-backend", "tpu"]
+            )
+        with self.assertRaises(ValueError):
+            TransferBackend("tpu")
+
+        self.assertFalse(hasattr(TransferBackend, "TPU"))
+        self.assertIs(TransferBackend.RAIDEN, TransferBackend.TPU_SYNC)
+        self.assertEqual(TransferBackend.TPU_SYNC.value, "tpu-sync")
+        self.assertIs(
+            get_kv_class(TransferBackend.TPU_SYNC, KVClassType.MANAGER),
+            RaidenKVManager,
+        )
+        self.assertIs(
+            get_kv_class(TransferBackend.TPU_SYNC, KVClassType.SENDER),
+            RaidenKVSender,
+        )
+        self.assertIs(
+            get_kv_class(TransferBackend.TPU_SYNC, KVClassType.RECEIVER),
+            RaidenKVReceiver,
+        )
+        self.assertIs(
+            get_kv_class(TransferBackend.TPU_SYNC, KVClassType.BOOTSTRAP_SERVER),
+            RaidenKVBootstrapServer,
+        )
 
     def test_rejects_kv_checksum(self):
         """The KV checksum is CUDA-only. On TPU the prefill passed its health

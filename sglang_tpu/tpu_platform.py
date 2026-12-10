@@ -46,6 +46,91 @@ _ReplicaGroupCoordinator = LazyImport(
 # The resolving view imports the platform registry, which is still discovering us.
 _resolving_view = LazyImport("sglang.srt.arg_groups.overrides", "resolving_view")
 
+_TPU_DISAGG_BACKEND_RESOLUTION_SOURCE = "tpu.disaggregation_transfer_backend"
+
+
+def _resolve_tpu_disagg_transfer_backend(server_args: ServerArgs) -> None:
+    """Resolve ``disaggregation_transfer_backend`` on TPU.
+
+    - ``tpu-sync`` runs silently.
+    - ``raiden`` is a deprecated alias that warns and maps to ``tpu-sync``.
+    - ``tpu`` (retired ZMQ connector) raises ``ValueError``.
+    - Under ``--disaggregation-mode prefill|decode``, SGLang's global
+      ``mooncake`` default (when the flag is omitted) warns and defaults to
+      ``tpu-sync``; ``fake`` stays ``fake`` with a one-time warning for
+      synthetic decode benchmarks.
+    - Any other explicit or custom transfer backend is preserved untouched.
+    """
+    from sglang.srt.arg_groups.overrides import (
+        declare_resolution,
+        resolving_view,
+    )
+    from sglang_tpu.disaggregation import TPU_DISAGG_TRANSFER_BACKEND
+
+    cfg = resolving_view(server_args)
+    backend = cfg.disaggregation_transfer_backend
+    if backend == TPU_DISAGG_TRANSFER_BACKEND:
+        return
+    if backend == "raiden":
+        logger.warning(
+            "--disaggregation-transfer-backend 'raiden' is deprecated; "
+            "use '--disaggregation-transfer-backend %s' instead.",
+            TPU_DISAGG_TRANSFER_BACKEND,
+        )
+        declare_resolution(
+            server_args,
+            _TPU_DISAGG_BACKEND_RESOLUTION_SOURCE,
+            disaggregation_transfer_backend=TPU_DISAGG_TRANSFER_BACKEND,
+        )
+        return
+    if backend == "tpu":
+        raise ValueError(
+            "--disaggregation-transfer-backend 'tpu' (ZMQ) has been retired; "
+            f"use '--disaggregation-transfer-backend {TPU_DISAGG_TRANSFER_BACKEND}'."
+        )
+    if cfg.disaggregation_mode == "null":
+        return
+    if backend == "fake":
+        already_resolved = any(
+            src == _TPU_DISAGG_BACKEND_RESOLUTION_SOURCE
+            for src, _ in (getattr(server_args, "_resolved_overrides", None) or ())
+        )
+        if not already_resolved:
+            logger.warning(
+                "--disaggregation-transfer-backend 'fake' is configured on "
+                "TPU; use '--disaggregation-transfer-backend %s' for real "
+                "P/D transfers.",
+                TPU_DISAGG_TRANSFER_BACKEND,
+            )
+            declare_resolution(
+                server_args,
+                _TPU_DISAGG_BACKEND_RESOLUTION_SOURCE,
+                disaggregation_transfer_backend="fake",
+            )
+        return
+    if backend == "mooncake":
+        logger.warning(
+            "--disaggregation-transfer-backend %r is not supported on TPU; "
+            "defaulting to '%s'. Pass '--disaggregation-transfer-backend %s' "
+            "explicitly.",
+            backend,
+            TPU_DISAGG_TRANSFER_BACKEND,
+            TPU_DISAGG_TRANSFER_BACKEND,
+        )
+        declare_resolution(
+            server_args,
+            _TPU_DISAGG_BACKEND_RESOLUTION_SOURCE,
+            disaggregation_transfer_backend=TPU_DISAGG_TRANSFER_BACKEND,
+        )
+
+
+@register_resolution_hook("handle_pd_disaggregation")
+def _resolve_tpu_pd_transfer_backend_hook(server_args, previous):
+    cfg = _resolving_view(server_args)
+    if cfg.device == "tpu":
+        _resolve_tpu_disagg_transfer_backend(server_args)
+    previous(server_args)
+
 
 @register_resolution_hook("handle_other_validations")
 def _validate_startup_cleanup_control(server_args, previous):
@@ -200,11 +285,12 @@ def _check_block_major_supported(server_args) -> None:
 
 
 def _check_block_major_disaggregation(cfg) -> None:
+    from sglang_tpu.disaggregation import is_tpu_sync_transfer_backend
     from sglang_tpu.envs import envs as tpu_envs
 
-    if cfg.disaggregation_transfer_backend != "raiden":
+    if not is_tpu_sync_transfer_backend(cfg.disaggregation_transfer_backend):
         raise ValueError(
-            "SGLANG_TPU_USE_BLOCK_MAJOR_KV supports P/D over the raiden "
+            "SGLANG_TPU_USE_BLOCK_MAJOR_KV supports P/D over the tpu-sync "
             "transfer backend only; got --disaggregation-transfer-backend "
             f"{cfg.disaggregation_transfer_backend!r}."
         )
@@ -685,16 +771,18 @@ def _validate_raiden_optimistic_prefill(
     transfer_backend: str,
     optimistic_prefill_attempts: int,
 ) -> None:
+    from sglang_tpu.disaggregation import is_tpu_sync_transfer_backend
+
     if (
         disaggregation_mode == "null"
-        or transfer_backend != "raiden"
+        or not is_tpu_sync_transfer_backend(transfer_backend)
         or optimistic_prefill_attempts == 0
     ):
         return
     raise ValueError(
         "--optimistic-prefill-attempts must be 0 with "
-        "--disaggregation-transfer-backend raiden "
-        f"(got {optimistic_prefill_attempts}). A raiden prefill must not compute "
+        "--disaggregation-transfer-backend tpu-sync "
+        f"(got {optimistic_prefill_attempts}). A tpu-sync prefill must not compute "
         "a request before its decode has reserved the KV pages for it. "
         "Optimistic prefill computes it earlier and parks its KV, which under "
         "load fills the prefill pool with requests the decodes have no pages "
@@ -834,6 +922,7 @@ def _validate_kpool_raw_ring(cfg) -> None:
     """The pooled indexer's raw ring (SGLANG_TPU_DSA_KPOOL_RAW_RING) keeps raw
     rows by request slot, not by page, so nothing that moves pages can carry an
     open pool's raw rows, and an unchunked prefill would overrun the ring."""
+    from sglang_tpu.disaggregation import is_tpu_sync_transfer_backend
     from sglang_tpu.envs import envs as tpu_envs
 
     if not tpu_envs.SGLANG_TPU_DSA_KPOOL_RAW_RING.get():
@@ -842,7 +931,7 @@ def _validate_kpool_raw_ring(cfg) -> None:
     # (pool_spans.last_page_spans); other transfers move pages only.
     if cfg.disaggregation_mode != "null" and not (
         cfg.disaggregation_mode == "decode"
-        and cfg.disaggregation_transfer_backend == "raiden"
+        and is_tpu_sync_transfer_backend(cfg.disaggregation_transfer_backend)
         and tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()
     ):
         raise ValueError(
@@ -1256,6 +1345,7 @@ class TpuSRTPlatform(SRTPlatform):
             )
         if cfg.pp_size > 1:
             _validate_pipeline_parallel_args(server_args)
+        _resolve_tpu_disagg_transfer_backend(server_args)
         _validate_raiden_optimistic_prefill(
             disaggregation_mode=cfg.disaggregation_mode,
             transfer_backend=cfg.disaggregation_transfer_backend,
