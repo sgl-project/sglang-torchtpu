@@ -66,13 +66,9 @@ CONFIG["runtime_env"]["SGLANG_TPU_DSV41_EXPERT_FORMAT"] = "k32z"
 CONFIG["runtime_env"]["SGLANG_TPU_INGRESS_SHM"] = "1"
 CONFIG["runtime_env"]["SGLANG_TPU_DIRECT_COMPILE_USE_FAST_RUNNER"] = "1"
 
-# Shared env set (deepseek_v41_flash_dspark_universal.py), with two keys excepted below.
-# The shared set includes the Rust TreeCore with REQUIRED=1 and the extension path in
-# the TPU image: on an older image this recipe fails at startup unless the .so is staged
-# in the payload and _EXTENSION overridden to /payload/<file>.
-_C16_PUBLISH_REASON = (
-    "not used at this concurrency, together with the other SWA publication key"
-)
+# Shared env set (deepseek_v41_flash_dspark_universal.py), in full: it carries the SWA
+# publication plan (SWA_PUBLISH_PLAN) and the prefill indexer clamp (PUBLISH_CLAMP_PREFILL),
+# which the SC pack below needs on target forwards.
 # Visit-balanced fused-EP expert layout (c128's packaged JSON, gate routing): 40 MoE layers
 # placed on ep ranks 0-7. c4, c32 and c128 run their own placements.
 CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_EP_LAYOUT"] = (
@@ -80,14 +76,7 @@ CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_EP_LAYOUT"] = (
 )
 CONFIG["runtime_env"]["SGLANG_TPU_DSV41_FUSED_EP_LAYOUT_ROUTING"] = "gate"
 
-apply_universal(
-    CONFIG,
-    name="c16",
-    except_={
-        "SGLANG_TPU_DSV41_PUBLISH_CLAMP_PREFILL": _C16_PUBLISH_REASON,
-        "SGLANG_TPU_DSV41_SWA_PUBLISH_PLAN": _C16_PUBLISH_REASON,
-    },
-)
+apply_universal(CONFIG, name="c16")
 
 # Prefill order: shortest-prefill-first with aging 1.0 and up to 4 new requests
 # per prefill step; each rank's waiting prompts and its chunked prompt are ranked
@@ -141,8 +130,10 @@ CONFIG["runtime_env"].update(
     }
 )
 
-# Exact keys from c32. EAGER_INT32_INPUTS needs RELAY_PAD. SWA_PUBLISH_PLAN, PUBLISH_CLAMP_PREFILL and SWA_SC_PACK
-# stay off at c16.
+# Exact keys from c32. EAGER_INT32_INPUTS needs RELAY_PAD. The SWA SC pack chain (all bitwise):
+# SWA_SC_PACK packs planned decode publishes on the SparseCore (needs SWA_PUBLISH_PLAN on target
+# forwards), SWA_SC_PACK_ROLLED runs it as a rolled loop, DRAFT_KV_SWA_PLAN plans the DSpark
+# draft-KV publish (needs SWA_SC_PACK). Each falls back silently when its prerequisite is off.
 CONFIG["runtime_env"].update(
     {
         "SGLANG_TPU_DSV41_MLP_SYNC_PYINTS": "1",
@@ -161,6 +152,9 @@ CONFIG["runtime_env"].update(
         "SGLANG_TPU_PALLAS_FORI_NO_REMAINDER": "1",
         "SGLANG_TPU_DSV41_BAKE_SMALL_CONSTANTS": "1",
         "SGLANG_TPU_RAW_CHUNK_BILLING": "1",
+        "SGLANG_TPU_DSV41_SWA_SC_PACK": "1",
+        "SGLANG_TPU_DSV41_SWA_SC_PACK_ROLLED": "1",
+        "SGLANG_TPU_DSV41_DRAFT_KV_SWA_PLAN": "1",
     }
 )
 # Exact keys from c4 / c32.
