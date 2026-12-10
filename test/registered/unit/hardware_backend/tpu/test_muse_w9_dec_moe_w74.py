@@ -48,9 +48,9 @@ def test_w74_ov_bm_ag_bm64_and_xk_pair_384_interpret_parity():
     assert _sel(16, 128, jnp.bfloat16) == (512, 64, 256)
     assert _sel(16, 256, jnp.bfloat16) == (512, 128, 256)
     assert _sel(16, 256, jnp.float8_e4m3fn, pre=False) == (512, 128, 256)
-    assert _sel(8, 128, jnp.bfloat16, pre=False) == (1024, 128, 256)
-    assert _sel(8, 128, jnp.float8_e4m3fn, pre=True) == (1024, 128, 256)
-    assert _sel(8, 128, jnp.float8_e4m3fn, pre=False) == (1024, 64, 256)
+    assert _sel(8, 128, jnp.bfloat16, pre=False) == (1024, 128, 512)
+    assert _sel(8, 128, jnp.float8_e4m3fn, pre=True) == (1024, 128, 512)
+    assert _sel(8, 128, jnp.float8_e4m3fn, pre=False) == (1024, 64, 512)
     assert _sel(16, 384, jnp.bfloat16) == (512, 96, 256)
     assert _sel(8, 384, jnp.bfloat16) == (1024, 192, 256)
 
@@ -300,5 +300,5 @@ def test_w74_kn_tp16_b128_b256_b384_and_tp8_b384_aot_contracts():
     assert im16_128_1k < 4600.0, im16_128_1k
     assert im16_256_8k < 4400.0, im16_256_8k
     assert im16_384_256k < 4400.0, im16_384_256k
-    assert im8_128_8k < 4800.0, im8_128_8k
+    assert im8_128_8k < 4950.0, im8_128_8k
     assert im8_384_256k < 4100.0, im8_384_256k

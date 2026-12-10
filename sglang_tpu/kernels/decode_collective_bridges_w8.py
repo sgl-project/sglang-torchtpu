@@ -220,12 +220,16 @@ def _run_in_vmem_qkv_epilogue(
     # TP=8 (8 Q pairs): use tile_r=16 + lax.fori_loop on RoPE B>=256 and tile_r=32 fori on non-RoPE B>=256.
     # TP=16 (4 Q pairs, half the registers): tile_r=32 + lax.fori_loop on ALL B>=256 shrinks K2/L60 IMEM
     # (-279..-285 KB/pair = -8.6 MB across 30 pairs + L60) at 0-ULP with zero tr16 latency penalty.
-    use_fori_tr16 = is_tp8 and bool(has_rope) and (b_rows >= 256) and (b_rows % 16 == 0)
+    use_fori_tr16 = is_tp8 and bool(has_rope) and (b_rows == 256)
     use_fori = use_fori_tr16 or ((b_rows >= 256) and (b_rows % 32 == 0))
     tile_r = (
         16
         if use_fori_tr16
-        else (32 if (b_rows >= 32 and b_rows % 32 == 0) else (16 if b_rows % 16 == 0 else 8))
+        else (
+            64
+            if ((not is_tp8) and b_rows == 256)
+            else (32 if (b_rows >= 32 and b_rows % 32 == 0) else (16 if b_rows % 16 == 0 else 8))
+        )
     )
     n_tiles = b_rows // tile_r
     lane_iota = lax.broadcasted_iota(jnp.int32, (tile_r, 128), 1)
@@ -257,9 +261,14 @@ def _run_in_vmem_qkv_epilogue(
             y = y * scale
         return y.astype(jnp.bfloat16)
 
+    use_bf16_roll = is_tp8 and (tile_r == 32) and (b_rows >= 384)
+
     def _rope_pair(x_bf16, cos_128, sin_s128):
         xv = x_bf16.astype(jnp.float32)
-        partner = jnp.where(even_lane, _roll(xv, 127), _roll(xv, 1))
+        if use_bf16_roll:
+            partner = jnp.where(even_lane, _roll(x_bf16, 127), _roll(x_bf16, 1)).astype(jnp.float32)
+        else:
+            partner = jnp.where(even_lane, _roll(xv, 127), _roll(xv, 1))
         return (xv * cos_128 + partner * sin_s128).astype(jnp.bfloat16)
 
     def _quant_fp8_u8(x_bf16, inv_sc: float):
@@ -5094,7 +5103,7 @@ def _tp16_parallel_xyz_ag(
         slab_y = out_full_ref.at[:, pl.ds(pl.multiple_of(other_c0 + off_y_c, 128), w_y)]
         slab_x = out_full_ref.at[:, pl.ds(pl.multiple_of(other_c0 + off_x_c, 128), w_x)]
 
-        max_step = 1024 if r_pair <= 32 else 512
+        max_step = 1024 if r_pair <= 64 else 512
         spans_z = _tile_spans(w_z, max_step)
         spans_y = _tile_spans(w_y, max_step)
         spans_x = _tile_spans(w_x, max_step)
@@ -7017,29 +7026,54 @@ def _run_chip_b1_vmem_core(
             if ch > 0:
                 _dma_wait(w_tp2_buf.at[cur], wo_sem.at[cur])
             c_base = ch * chips_per_chunk
-            for cn in range(0, half, 256):
-                c_sl = pl.ds(cn, 256)
-                acc = z_acc if ch == 0 else acc_buf[:, c_sl]
-                for lc in range(chips_per_chunk):
-                    c_id = c_base + lc
-                    rs_l = pl.ds(pl.multiple_of(c_id * r_pair, r_al_a2a), r_pair)
-                    k0_m = pl.multiple_of((2 * lc + side) * o_in, 128)
-                    k0_o = pl.multiple_of((2 * lc + other_side) * o_in, 128)
+            if chips_per_chunk == 1 and (r_pair == 32):
+                rs_l = pl.ds(pl.multiple_of(c_base * r_pair, r_al_a2a), r_pair)
+                k0_m = pl.multiple_of(side * o_in, 128)
+                k0_o = pl.multiple_of(other_side * o_in, 128)
+                a_m = a2a_mine[rs_l, :]
+                a_o = a2a_mate[rs_l, :]
+                for cn in range(0, half, 256):
+                    c_sl = pl.ds(cn, 256)
+                    acc = z_acc if ch == 0 else acc_buf[:, c_sl]
                     w_m = w_tp2_buf[cur, pl.ds(k0_m, o_in), c_sl]
                     w_o = w_tp2_buf[cur, pl.ds(k0_o, o_in), c_sl]
-                    acc = acc + jnp.dot(a2a_mine[rs_l, :], w_m, preferred_element_type=jnp.float32)
-                    acc = acc + jnp.dot(a2a_mate[rs_l, :], w_o, preferred_element_type=jnp.float32)
-                if ch < n_chunks - 1:
-                    acc_buf[:, c_sl] = acc
-                else:
-                    sc = (
-                        wo_scale_ref[pl.ds(own_c0 + cn, 256)].reshape(1, 256)
-                        if wo_scale_ref.ndim == 1
-                        else wo_scale_ref[0:1, pl.ds(own_c0 + cn, 256)]
-                    )
-                    if tp2_wo_fp8_a2a:
-                        sc = sc * jnp.float32(1.0 / tp2_wo_fp8_act_mult)
-                    my_pair_bf16[:, c_sl] = (acc * sc).astype(my_pair_bf16.dtype)
+                    acc = acc + jnp.dot(a_m, w_m, preferred_element_type=jnp.float32)
+                    acc = acc + jnp.dot(a_o, w_o, preferred_element_type=jnp.float32)
+                    if ch < n_chunks - 1:
+                        acc_buf[:, c_sl] = acc
+                    else:
+                        sc = (
+                            wo_scale_ref[pl.ds(own_c0 + cn, 256)].reshape(1, 256)
+                            if wo_scale_ref.ndim == 1
+                            else wo_scale_ref[0:1, pl.ds(own_c0 + cn, 256)]
+                        )
+                        if tp2_wo_fp8_a2a:
+                            sc = sc * jnp.float32(1.0 / tp2_wo_fp8_act_mult)
+                        my_pair_bf16[:, c_sl] = (acc * sc).astype(my_pair_bf16.dtype)
+            else:
+                for cn in range(0, half, 256):
+                    c_sl = pl.ds(cn, 256)
+                    acc = z_acc if ch == 0 else acc_buf[:, c_sl]
+                    for lc in range(chips_per_chunk):
+                        c_id = c_base + lc
+                        rs_l = pl.ds(pl.multiple_of(c_id * r_pair, r_al_a2a), r_pair)
+                        k0_m = pl.multiple_of((2 * lc + side) * o_in, 128)
+                        k0_o = pl.multiple_of((2 * lc + other_side) * o_in, 128)
+                        w_m = w_tp2_buf[cur, pl.ds(k0_m, o_in), c_sl]
+                        w_o = w_tp2_buf[cur, pl.ds(k0_o, o_in), c_sl]
+                        acc = acc + jnp.dot(a2a_mine[rs_l, :], w_m, preferred_element_type=jnp.float32)
+                        acc = acc + jnp.dot(a2a_mate[rs_l, :], w_o, preferred_element_type=jnp.float32)
+                    if ch < n_chunks - 1:
+                        acc_buf[:, c_sl] = acc
+                    else:
+                        sc = (
+                            wo_scale_ref[pl.ds(own_c0 + cn, 256)].reshape(1, 256)
+                            if wo_scale_ref.ndim == 1
+                            else wo_scale_ref[0:1, pl.ds(own_c0 + cn, 256)]
+                        )
+                        if tp2_wo_fp8_a2a:
+                            sc = sc * jnp.float32(1.0 / tp2_wo_fp8_act_mult)
+                        my_pair_bf16[:, c_sl] = (acc * sc).astype(my_pair_bf16.dtype)
             if ch + 2 < n_chunks:
                 nxt_ch = ch + 2
                 pltpu.make_async_copy(
@@ -7689,8 +7723,10 @@ def _run_chip_b1_vmem_core(
                 + jnp.float32(pre_ff_eps)
             )
 
+            h_blk_hi = min(hidden, 1024 if hidden % 1024 == 0 else c_blk_full)
+
             def _write_ffn_r(c0):
-                c_g = pl.ds(c0, c_blk_full)
+                c_g = pl.ds(c0, h_blk_hi)
                 sv = s_buf[rs, c_g]
                 gn = pre_ff_gain_ref[0:1, c_g]
                 rn = (sv * gn) * inv_pff if pre_ff_scale_input else (sv * inv_pff) * gn
@@ -7698,7 +7734,7 @@ def _run_chip_b1_vmem_core(
                     router_pair_buf[rs, c_g] = rn
                 ffn_pair_buf[rs, c_g] = rn.astype(jnp.bfloat16)
 
-            _fori_range_step(hidden, c_blk_full, _write_ffn_r, compact_imem=compact_imem)
+            _fori_range_step(hidden, h_blk_hi, _write_ffn_r, compact_imem=compact_imem)
 
         _fori_strips(r_pair, bm_pair, _finish_pa_and_pre_ffn_pair)
         if not skip_stream_store:
@@ -8220,7 +8256,7 @@ def _run_chip_b1_vmem_core(
                 _dma_wait(out_stream_chip_hbm, s_out_sem.at[0])
             return
 
-        if r_pair <= 64 and r_pair != 48:
+        if r_pair <= 64:
             p_blk = min(pre_pair_cols, 1024 if r_pair <= 16 else 512)
             own_pre_sq = jnp.zeros((r_pair, 128), dtype=jnp.float32)
             pre_f_chunks = []
@@ -8976,7 +9012,7 @@ def _run_chip_sharded_post_fast_core(
             _dma_wait(s_buf, s_in_sem.at[0])
         op_pd2d.wait()
 
-        p_w = min(half_h, 1024 if r_pair <= 16 else 512)
+        p_w = min(half_h, 1024 if (r_pair <= 16 or (world_size == 8 and r_pair == 64)) else 512)
         for c0 in range(0, half_h, p_w):
             c_l = pl.ds(c0, p_w)
             my_c = chip_cols_buf[:, c_l]
@@ -9565,25 +9601,38 @@ def _select_b2_qkv_d2d2_overlap(
         else (
             96
             if r_pair == 48
-            else _pick_strip(
-                rows,
-                64
-                if (
-                    r_pair == 16
-                    or (
-                        r_pair == 32
-                        and world_size == 8
-                        and (not prestarted_w_qkv_dma)
-                        and next_in_vmem.dtype != jnp.bfloat16
+            else (
+                256
+                if (r_pair == 128 and rows % 256 == 0)
+                else _pick_strip(
+                    rows,
+                    64
+                    if (
+                        r_pair == 16
+                        or (
+                            r_pair == 32
+                            and world_size == 8
+                            and (not prestarted_w_qkv_dma)
+                            and next_in_vmem.dtype != jnp.bfloat16
+                        )
                     )
+                    else 128,
                 )
-                else 128,
             )
         )
     )
-    tn = 256
-    r_sub = r_pair // 2
     post_cap = hidden // world_size
+    tn = (
+        512
+        if (
+            world_size == 8
+            and r_pair == 32
+            and bm <= 128
+            and min(1024, post_cap, qkv_cols) >= 512
+        )
+        else 256
+    )
+    r_sub = r_pair // 2
     if (
         rows % bm != 0
         or bm % r_sub != 0
