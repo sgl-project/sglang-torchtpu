@@ -587,12 +587,13 @@ def _select_fused_rs_block_sizes(
             if (_short_b256 and size_m == 4096)
             else (64 if (_short_b256 and size_m == 8192) else 128)
         )
+        _short_4k_tn4096 = _short_b256 and size_m == 4096
         tile_m, tile_k1, tile_n1, tile_k2, tile_n2, num_w1_bufs, num_w2_bufs = (
             _short_tm,
             4096,
-            2048,
+            4096 if _short_4k_tn4096 else 2048,
             4096,
-            2048,
+            4096 if _short_4k_tn4096 else 2048,
             2,
             2,
         )
@@ -2455,6 +2456,11 @@ def kernel_main_fused_rs(
                     if has_fp4_lhs
                     else None
                 ),
+                m_blk_override=(
+                    64
+                    if (dims.size_m == 65536 and m_rows >= 64 and m_rows % 64 == 0)
+                    else None
+                ),
             )
 
         def _run_inner1(w1_tile_sel, w1_sc_sel):
@@ -2707,13 +2713,7 @@ def kernel_main_fused_rs(
             256,
             int(envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N.get() or 256),
         )
-        _rb4_qbs_ok1 = cfgs1.rhs_cfgs.quant_block_size >= 2048 or (
-            dims.size_m == 32768 and cfgs1.rhs_cfgs.quant_block_size == 512
-        )
-        _rb4_qbs_ok2 = cfgs2.rhs_cfgs.quant_block_size >= 2048 or (
-            dims.size_m == 32768 and cfgs2.rhs_cfgs.quant_block_size == 512
-        )
-        _use_rb4_192 = (
+        _use_rb4_base = (
             tile_m == 256
             and act_fn == "silu"
             and not has_bias
@@ -2725,21 +2725,43 @@ def kernel_main_fused_rs(
             and w4a8_k_chain == 0
             and jnp.dtype(gmm1_out_ref.dtype) == jnp.float8_e4m3fn
             and cfgs1.rhs_cfgs.quant_dtype == jnp.float4_e2m1fn
-            and _rb4_qbs_ok1
-            and _rb4_qbs_ok2
             and cfgs1.lhs_cfgs.quant_block_size is not None
             and cfgs1.lhs_cfgs.quant_block_size >= tile_k1
             and tile_k1 % cfgs1.rhs_cfgs.quant_block_size == 0
-            and tile_n1 % (8 * _sn_rb4) == 0
             and int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_SCOPED_W4A8.get() or 0) == 8
             and int(envs.SGLANG_TPU_MUSE_KERNEL_FP4_ACC_MODE.get() or 0) == 3
             and int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_DIRECT_SILU.get() or 0) >= 1
             and int(envs.SGLANG_TPU_MUSE_KERNEL_FP4_TWO_LEVEL_POW2.get() or 0) == 0
         )
+        _use_rb4_192 = (
+            _use_rb4_base
+            and cfgs1.rhs_cfgs.quant_block_size >= 2048
+            and cfgs2.rhs_cfgs.quant_block_size >= 2048
+            and tile_n1 % (8 * _sn_rb4) == 0
+        )
+        _use_rb4_160 = (
+            _use_rb4_base
+            and dims.size_m == 32768
+            and cfgs1.rhs_cfgs.quant_block_size == 512
+            and cfgs2.rhs_cfgs.quant_block_size == 512
+            and tile_n1 % (8 * 128) == 0
+        )
+        _use_rb4_16k_80 = (
+            dims.size_m == 16384
+            and tile_m == 128
+            and not k256_tiles
+            and cfgs1.rhs_cfgs.quant_dtype == jnp.float4_e2m1fn
+            and cfgs1.rhs_cfgs.quant_block_size is not None
+            and cfgs1.rhs_cfgs.quant_block_size >= 512
+        )
         _rb4_set = (
-            (32, 64, 128)
+            ((64, 80, 128) if _use_rb4_16k_80 else (32, 64, 128))
             if tile_m <= 128
-            else ((128, 192, 256) if _use_rb4_192 else (128, 256))
+            else (
+                (128, 192, 256)
+                if _use_rb4_192
+                else ((128, 160, 256) if _use_rb4_160 else (128, 256))
+            )
         )
         M_BUCKETS = [b for b in _rb4_set if _sls_b <= b <= tile_m]
         if not M_BUCKETS or M_BUCKETS[-1] != tile_m:
@@ -3792,10 +3814,10 @@ def kernel_main_fused_rs(
                                     )[1],
                                     lambda: (
                                         lax.cond(
-                                            _p_val <= 192,
+                                            _p_val <= 160,
                                             lambda: (
                                                 _reshape_gmm2_output_rows(
-                                                    _prev_sem, _prev_stg, 192
+                                                    _prev_sem, _prev_stg, 160
                                                 ),
                                                 jnp.int32(0),
                                             )[1],
@@ -3806,13 +3828,31 @@ def kernel_main_fused_rs(
                                                 jnp.int32(0),
                                             )[1],
                                         )
-                                        if 192 in M_BUCKETS
+                                        if 160 in M_BUCKETS
                                         else (
-                                            _reshape_gmm2_output(
-                                                _prev_sem, _prev_stg
-                                            ),
-                                            jnp.int32(0),
-                                        )[1]
+                                            lax.cond(
+                                                _p_val <= 192,
+                                                lambda: (
+                                                    _reshape_gmm2_output_rows(
+                                                        _prev_sem, _prev_stg, 192
+                                                    ),
+                                                    jnp.int32(0),
+                                                )[1],
+                                                lambda: (
+                                                    _reshape_gmm2_output(
+                                                        _prev_sem, _prev_stg
+                                                    ),
+                                                    jnp.int32(0),
+                                                )[1],
+                                            )
+                                            if 192 in M_BUCKETS
+                                            else (
+                                                _reshape_gmm2_output(
+                                                    _prev_sem, _prev_stg
+                                                ),
+                                                jnp.int32(0),
+                                            )[1]
+                                        )
                                     ),
                                 )
                                 if tile_m > 128
@@ -4558,9 +4598,25 @@ def kernel_main_fused_rs(
                                 jnp.int32(0),
                             )[1],
                             lambda: (
-                                _reshape_gmm2_output(last_sem, last_stg),
-                                jnp.int32(0),
-                            )[1],
+                                lax.cond(
+                                    last_val <= 160,
+                                    lambda: (
+                                        _reshape_gmm2_output_rows(
+                                            last_sem, last_stg, 160
+                                        ),
+                                        jnp.int32(0),
+                                    )[1],
+                                    lambda: (
+                                        _reshape_gmm2_output(last_sem, last_stg),
+                                        jnp.int32(0),
+                                    )[1],
+                                )
+                                if 160 in M_BUCKETS
+                                else (
+                                    _reshape_gmm2_output(last_sem, last_stg),
+                                    jnp.int32(0),
+                                )[1]
+                            ),
                         )
                         if tile_m > 128
                         else (_reshape_gmm2_output(last_sem, last_stg), jnp.int32(0))[1]
@@ -5443,6 +5499,41 @@ def gmm_v2_fused_rs(
     smem_rows = fused_rs_smem_rows(size_m, ep_size, expert_tp)
     max_num_gm_static = size_group + pl.cdiv(smem_rows, tile_m) - 1
     n2_cols = aligned_n2 // num_lanes
+    _short_k256_active_g = (
+        jax.dtypes.itemsize_bits(w1.dtype) in (4, 32)
+        and rhs1_quant_block_size == 256
+        and rhs2_quant_block_size == 256
+        and (
+            (
+                size_m <= _BLOCKDIAG_MAX_SIZE_M
+                and (
+                    envs.SGLANG_TPU_MUSE_KERNEL_BLOCK256_SCALES.get()
+                    or 0 < envs.SGLANG_TPU_MUSE_KERNEL_K256_DECODE_TILES.get() <= size_m
+                )
+            )
+            or (
+                size_m > _BLOCKDIAG_MAX_SIZE_M
+                and envs.SGLANG_TPU_MUSE_KERNEL_K256_PREFILL_TILES.get()
+            )
+        )
+    )
+    _short_prefill_lhsc = (
+        envs.SGLANG_TPU_MUSE_KERNEL_SHORT_PREFILL_TILES.get()
+        and is_quantized
+        and jax.dtypes.itemsize_bits(w1.dtype) in (4, 32)
+        and not fp8_direct_write
+        and not fp4_w4a16_eff
+        and not _short_k256_active_g
+        and (size_k1, aligned_n1, size_k2, aligned_n2) == (4096, 8192, 4096, 4096)
+        and rhs1_quant_block_size is not None
+        and rhs1_quant_block_size >= 256
+        and rhs2_quant_block_size is not None
+        and rhs2_quant_block_size >= 256
+        and (
+            (size_m == 4096 and size_group >= 16)
+            or (size_m == 8192 and ep_size >= 16 and size_group >= 16)
+        )
+    )
     _wla_cfg = int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_WEIGHT_LOOKAHEAD.get() or 0)
     eff_weight_lookahead = (
         _wla_cfg == 1
@@ -5463,7 +5554,10 @@ def gmm_v2_fused_rs(
         and is_quantized
         and not fp8_direct_write
         and not eff_hot_interleave
-        and size_m >= _PREFILL_TILES_MIN_SIZE_M
+        and (
+            size_m >= _PREFILL_TILES_MIN_SIZE_M
+            or (_short_prefill_lhsc and size_m == 4096)
+        )
         and num_w1_bufs >= 2
         and (size_k1 // tile_k1) * ((size_n1 // 2 if act_fn else size_n1) // tile_n1)
         == 1
@@ -5554,41 +5648,6 @@ def gmm_v2_fused_rs(
                 == 0
                 and int(envs.SGLANG_TPU_MUSE_KERNEL_FP4_TWO_LEVEL_POW2.get() or 0) == 0
             )
-        )
-    )
-    _short_k256_active_g = (
-        jax.dtypes.itemsize_bits(w1.dtype) in (4, 32)
-        and rhs1_quant_block_size == 256
-        and rhs2_quant_block_size == 256
-        and (
-            (
-                size_m <= _BLOCKDIAG_MAX_SIZE_M
-                and (
-                    envs.SGLANG_TPU_MUSE_KERNEL_BLOCK256_SCALES.get()
-                    or 0 < envs.SGLANG_TPU_MUSE_KERNEL_K256_DECODE_TILES.get() <= size_m
-                )
-            )
-            or (
-                size_m > _BLOCKDIAG_MAX_SIZE_M
-                and envs.SGLANG_TPU_MUSE_KERNEL_K256_PREFILL_TILES.get()
-            )
-        )
-    )
-    _short_prefill_lhsc = (
-        envs.SGLANG_TPU_MUSE_KERNEL_SHORT_PREFILL_TILES.get()
-        and is_quantized
-        and jax.dtypes.itemsize_bits(w1.dtype) in (4, 32)
-        and not fp8_direct_write
-        and not fp4_w4a16_eff
-        and not _short_k256_active_g
-        and (size_k1, aligned_n1, size_k2, aligned_n2) == (4096, 8192, 4096, 4096)
-        and rhs1_quant_block_size is not None
-        and rhs1_quant_block_size >= 256
-        and rhs2_quant_block_size is not None
-        and rhs2_quant_block_size >= 256
-        and (
-            (size_m == 4096 and size_group >= 16)
-            or (size_m == 8192 and ep_size >= 16 and size_group >= 16)
         )
     )
     use_lhs_fp8_cache = (
@@ -6366,13 +6425,36 @@ def gmm_v2_fused_rs(
         else (f"-nca{-decode_strip_nc}" if decode_strip_nc < 0 else "")
     )
     _short_4k_sn = _short_prefill_lhsc and size_m == 4096
+    _raw_sn_env = envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N.get()
+    _m32k_sn128 = (
+        size_m == 32768
+        and _raw_sn_env == 256
+        and tile_m == 256
+        and int(envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS.get() or 0) == 4
+        and act_fn == "silu"
+        and not has_bias
+        and has_static_fp8_lhs
+        and not k256_tiles
+        and _eo_raw == 0
+        and _w4a8_kc_eff == 0
+        and _tlp_val == 0
+        and jnp.dtype(gmm1_out_buf_dtype) == jnp.float8_e4m3fn
+        and cfgs1.rhs_cfgs.quant_dtype == jnp.float4_e2m1fn
+        and rhs1_quant_block_size == 512
+        and rhs2_quant_block_size == 512
+        and cfgs1.lhs_cfgs.quant_block_size >= tile_k1
+        and _sw_val == 8
+        and int(envs.SGLANG_TPU_MUSE_KERNEL_FP4_ACC_MODE.get() or 0) == 3
+        and _dsilu_val >= 1
+        and tile_n1 % (8 * 128) == 0
+    )
     _sn_val = (
-        1024
+        4096
         if _short_4k_sn
         else (
-            envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N.get()
-            if size_m > _BLOCKDIAG_MAX_SIZE_M
-            else 0
+            128
+            if _m32k_sn128
+            else (_raw_sn_env if size_m > _BLOCKDIAG_MAX_SIZE_M else 0)
         )
     )
     _kp_fp8 = (

@@ -1148,13 +1148,13 @@ class TestPrefillEplbAndBsMeta(CustomTestCase):
         self.assertEqual(pick(8192, 32, 512)[0], 128)
 
         with envs.SGLANG_TPU_MUSE_KERNEL_SHORT_PREFILL_TILES.override(True):
-            # EP=8/16 512-tok (M=4096, size_group>=16) w/ qbs>=256 uses tile_m=32:
+            # EP=8/16 512-tok (M=4096, size_group>=16) w/ qbs>=256 uses tile_m=32, tile_n=4096:
             for ep, groups in ((8, (32, 36)), (16, (16, 24))):
                 for g in groups:
                     for qbs in (256, 512):
                         self.assertEqual(
                             pick(4096, g, qbs, ep),
-                            (32, 4096, 2048, 4096, 2048, 2, 2),
+                            (32, 4096, 4096, 4096, 4096, 2, 2),
                         )
             # EP=8/16 1K (M=8192, size_group>=16) w/ qbs>=256 uses tile_m=64:
             for ep, groups in ((8, (32, 36, 38, 40)), (16, (16, 24))):
@@ -1182,7 +1182,7 @@ class TestPrefillEplbAndBsMeta(CustomTestCase):
                 envs.SGLANG_TPU_MUSE_KERNEL_K256_DECODE_TILES.override(512),
                 envs.SGLANG_TPU_MUSE_KERNEL_DECODE_GMM_TILES.override("128,4096,2048,4096,2048,2,2"),
             ):
-                self.assertEqual(pick(4096, 32, 512, 8), (32, 4096, 2048, 4096, 2048, 2, 2))
+                self.assertEqual(pick(4096, 32, 512, 8), (32, 4096, 4096, 4096, 4096, 2, 2))
                 self.assertEqual(pick(8192, 32, 512, 8), (64, 4096, 2048, 4096, 2048, 2, 2))
                 self.assertEqual(pick(8192, 24, 512, 16), (64, 4096, 2048, 4096, 2048, 2, 2))
 
