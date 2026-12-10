@@ -299,6 +299,7 @@ class TestWorkerRuntimePatches(CustomTestCase):
             qwen_image,
             qwen_image21,
             rope,
+            sana_wm,
             wan_animate_2,
             worker,
         )
@@ -313,6 +314,7 @@ class TestWorkerRuntimePatches(CustomTestCase):
             patch.object(wan_animate_2, "install") as wan_animate_2_install,
             patch.object(qwen_image, "install") as qwen_image_install,
             patch.object(lingbot_video_moe, "install") as lingbot_install,
+            patch.object(sana_wm, "install") as sana_wm_install,
         ):
             worker.install_runtime_patches()
         aten_fallbacks.assert_called_once_with()
@@ -323,6 +325,7 @@ class TestWorkerRuntimePatches(CustomTestCase):
         wan_animate_2_install.assert_called_once_with()
         qwen_image_install.assert_called_once_with()
         lingbot_install.assert_called_once_with()
+        sana_wm_install.assert_called_once_with()
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ def install_runtime_patches() -> None:
         qwen_image,
         qwen_image21,
         rope,
+        sana_wm,
         wan_animate_2,
     )
     from sglang_tpu.multimodal_gen.minimax_h3 import patches as minimax_h3
@@ -60,6 +61,7 @@ def install_runtime_patches() -> None:
         from sglang_tpu.multimodal_gen import hooks
 
         hooks.require_h3_megakernel_hooks()
+    sana_wm.install()
 
 
 def _wants_ulysses_overlap_flags() -> bool:
