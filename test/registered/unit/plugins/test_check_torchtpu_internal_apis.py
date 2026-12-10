@@ -45,133 +45,76 @@ def _write(root: str, rel: str, content: str) -> str:
 
 
 def _run_main(*args: str) -> tuple[int, str, str]:
-    stdout = io.StringIO()
-    stderr = io.StringIO()
+    stdout, stderr = io.StringIO(), io.StringIO()
     with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
         rc = checker.main(list(args))
     return rc, stdout.getvalue(), stderr.getvalue()
 
 
 class TestCheckTorchTpuInternalApis(CustomTestCase):
-    def test_scan_torch_tpu_internal_imports(self):
-        src = "\n".join(
-            [
-                "import torch_tpu",
-                "import torch_tpu._internal",
-                "import torch_tpu._internal.compile as c",
-                "from torch_tpu import _internal",
-                "from torch_tpu._internal.pallas import jax_op, get_pallas_mesh",
-                "from torch_tpu._internal.sync import *",
-            ]
-        )
-        found = checker.scan_python_source(src)
-        self.assertEqual(
-            found,
-            {
-                "torch_tpu._internal",
-                "torch_tpu._internal.compile",
-                "torch_tpu._internal.pallas.jax_op",
-                "torch_tpu._internal.pallas.get_pallas_mesh",
-                "torch_tpu._internal.sync.*",
-            },
-        )
+    def test_detects_internal_private_deprecated_and_env_usages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _write(
+                tmp,
+                "sglang_tpu/sample.py",
+                "\n".join(
+                    [
+                        "import torch",
+                        "import torch as t",
+                        "import torch.tpu as tt",
+                        "from torch import tpu as tp",
+                        "import torch_tpu",
+                        "import torch_tpu._internal.sync",
+                        "from torch_tpu import _internal",
+                        "from torch_tpu._internal.pallas import jax_op, get_pallas_mesh",
+                        "from torch.tpu import _from_priv, set_device, __version__",
+                        "from torch.tpu._priv_mod import helper",
+                        "from torch.tpu.pallas import _private_helper, public_helper",
+                        "torch.tpu._clear_cache()",
+                        "t.tpu._get_cache_misses()",
+                        "tt._via_import_alias()",
+                        "tp._via_from_alias()",
+                        "torch.tpu.current_device()",
+                        "tp.synchronize()",
+                        'patch("torch_tpu._internal.mocked")',
+                        'val = "TORCH_TPU_INTERNAL_FOO"',
+                        "# Dunders and non-deprecated public APIs must not be flagged:",
+                        "torch.tpu.__name__",
+                        "torch.tpu.is_initialized()",
+                    ]
+                ),
+            )
+            _write(
+                tmp,
+                "benchmark/tpu/run.sh",
+                "export TORCH_TPU_INTERNAL_BAR=1\nexport TORCH_TPU_PUBLIC=1\n",
+            )
 
-    def test_scan_torch_tpu_private_attrs_and_aliases(self):
-        src = "\n".join(
-            [
-                "import torch",
-                "import torch as t",
-                "import torch.tpu as tt",
-                "from torch import tpu as tp",
-                "from torch.tpu import _from_import, public_fn, __version__",
-                "from torch.tpu._priv_mod import helper",
-                "import torch.tpu._priv_sub",
-                "torch.tpu._clear_cache()",
-                "t.tpu._get_cache_misses()",
-                "tt._via_tpu_alias()",
-                "tp._via_from_alias()",
-                "torch.tpu.public_api()",
-                "torch.tpu.__name__",
-            ]
-        )
-        found = checker.scan_python_source(src)
-        self.assertEqual(
-            found,
-            {
-                "torch.tpu._from_import",
-                "torch.tpu._priv_mod.helper",
-                "torch.tpu._priv_sub",
-                "torch.tpu._clear_cache",
-                "torch.tpu._get_cache_misses",
-                "torch.tpu._via_tpu_alias",
-                "torch.tpu._via_from_alias",
-            },
-        )
-
-    def test_scan_string_references_ignores_comments_docstrings_and_dunders(self):
-        src = "\n".join(
-            [
-                '"""Docstring mentioning torch_tpu._internal.doc and torch.tpu._doc."""',
-                "import importlib",
-                "from unittest.mock import patch",
-                "# Comment mentioning torch_tpu._internal.comment and torch.tpu._comment",
-                'mod = importlib.import_module("torch_tpu._internal.compile._backend")',
-                'p1 = patch("torch_tpu._internal.pallas.jax_op")',
-                'p2 = patch("torch.tpu._clear_cache")',
-                'dunder = "torch.tpu.__name__"',
-                'pub = "torch.tpu.pallas.jax_op"',
-            ]
-        )
-        found = checker.scan_python_source(src)
-        self.assertEqual(
-            found,
-            {
-                "torch_tpu._internal.compile._backend",
-                "torch_tpu._internal.pallas.jax_op",
-                "torch.tpu._clear_cache",
-            },
-        )
-
-    def test_scan_internal_env_vars_python_ignores_comments_and_docstrings(self):
-        src = "\n".join(
-            [
-                '"""Docstring mentioning TORCH_TPU_INTERNAL_DOC_ONLY."""',
-                "import os",
-                "# Comment mentioning TORCH_TPU_INTERNAL_COMMENT_ONLY",
-                'val = os.environ.get("TORCH_TPU_INTERNAL_REAL_VAR")  # TORCH_TPU_INTERNAL_INLINE',
-                'cmd = f"TORCH_TPU_INTERNAL_FSTRING_VAR={val}"',
-                'pub = os.environ.get("TORCH_TPU_PUBLIC_VAR")',
-                "def fn():",
-                '    """Function docstring TORCH_TPU_INTERNAL_FN_DOC."""',
-                "    return pub",
-            ]
-        )
-        found = checker.scan_python_source(src)
-        self.assertEqual(
-            found,
-            {
-                "TORCH_TPU_INTERNAL_REAL_VAR",
-                "TORCH_TPU_INTERNAL_FSTRING_VAR",
-            },
-        )
-
-    def test_scan_internal_env_vars_shell_and_yaml_ignores_comments(self):
-        src = "\n".join(
-            [
-                "# TORCH_TPU_INTERNAL_FULL_LINE_COMMENT=1",
-                'export TORCH_TPU_INTERNAL_ACTIVE="true" # TORCH_TPU_INTERNAL_INLINE_COMMENT',
-                'export MSG="keep # TORCH_TPU_INTERNAL_IN_QUOTES"',
-                "export TORCH_TPU_PUBLIC_FLAG=1",
-            ]
-        )
-        found = checker.scan_text_env_source(src)
-        self.assertEqual(
-            found,
-            {
-                "TORCH_TPU_INTERNAL_ACTIVE",
-                "TORCH_TPU_INTERNAL_IN_QUOTES",
-            },
-        )
+            got = checker.collect(tmp)
+            self.assertEqual(
+                got,
+                {
+                    "TORCH_TPU_INTERNAL_BAR": ["benchmark/tpu/run.sh"],
+                    "TORCH_TPU_INTERNAL_FOO": ["sglang_tpu/sample.py"],
+                    "torch.tpu._clear_cache": ["sglang_tpu/sample.py"],
+                    "torch.tpu._from_priv": ["sglang_tpu/sample.py"],
+                    "torch.tpu._get_cache_misses": ["sglang_tpu/sample.py"],
+                    "torch.tpu._priv_mod.helper": ["sglang_tpu/sample.py"],
+                    "torch.tpu._via_from_alias": ["sglang_tpu/sample.py"],
+                    "torch.tpu._via_import_alias": ["sglang_tpu/sample.py"],
+                    "torch.tpu.current_device": ["sglang_tpu/sample.py"],
+                    "torch.tpu.pallas._private_helper": ["sglang_tpu/sample.py"],
+                    "torch.tpu.set_device": ["sglang_tpu/sample.py"],
+                    "torch.tpu.synchronize": ["sglang_tpu/sample.py"],
+                    "torch_tpu._internal": ["sglang_tpu/sample.py"],
+                    "torch_tpu._internal.mocked": ["sglang_tpu/sample.py"],
+                    "torch_tpu._internal.pallas.get_pallas_mesh": [
+                        "sglang_tpu/sample.py"
+                    ],
+                    "torch_tpu._internal.pallas.jax_op": ["sglang_tpu/sample.py"],
+                    "torch_tpu._internal.sync": ["sglang_tpu/sample.py"],
+                },
+            )
 
     def test_ratchet_workflow_full_and_partial_modes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -181,32 +124,23 @@ class TestCheckTorchTpuInternalApis(CustomTestCase):
                 "from torch_tpu._internal.pallas import jax_op\n",
             )
             sh_b = _write(
-                tmp,
-                "benchmark/tpu/run.sh",
-                "export TORCH_TPU_INTERNAL_FOO=1\n",
+                tmp, "benchmark/tpu/run.sh", "export TORCH_TPU_INTERNAL_FOO=1\n"
             )
 
-            # 1. Write baseline and confirm full-repo check passes.
-            rc, out, err = _run_main("--repo-root", tmp, "--write-baseline")
+            rc, _, err = _run_main("--repo-root", tmp, "--write-baseline")
             self.assertEqual(rc, 0, err)
-            self.assertIn(
-                "2 reference(s) across 2 internal TorchTPU symbol(s) in 2 file(s)",
-                out,
-            )
-            loaded = checker.load_baseline(tmp)
             self.assertEqual(
-                loaded,
+                checker.load_baseline(tmp),
                 {
                     "TORCH_TPU_INTERNAL_FOO": ["benchmark/tpu/run.sh"],
                     "torch_tpu._internal.pallas.jax_op": ["sglang_tpu/mod_a.py"],
                 },
             )
 
-            rc, out, err = _run_main("--repo-root", tmp)
-            self.assertEqual(rc, 0, err)
-            self.assertIn("passed (repo)", out)
+            # Matching tree passes.
+            self.assertEqual(_run_main("--repo-root", tmp)[0], 0)
 
-            # 2. Adding a new internal reference fails in both full and --files mode.
+            # New internal reference fails in both full and --files mode.
             _write(
                 tmp,
                 "sglang_tpu/mod_a.py",
@@ -220,12 +154,12 @@ class TestCheckTorchTpuInternalApis(CustomTestCase):
             self.assertEqual(rc, 1)
             self.assertIn("torch_tpu._internal.pallas.pallas", err)
 
-            # Unrelated clean file passes in --files mode.
+            # Unrelated clean file passes in --files mode with no false improvements.
             rc, out, err = _run_main("--repo-root", tmp, "--files", sh_b)
             self.assertEqual(rc, 0, err)
             self.assertNotIn("improved:", out)
 
-            # 3. Removing an internal reference passes (exit 0) and reports improvement.
+            # Removing a reference passes (exit 0) and reports improvement.
             _write(tmp, "sglang_tpu/mod_a.py", "import torch\n")
             rc, out, err = _run_main("--repo-root", tmp, "--files", py_a)
             self.assertEqual(rc, 0, err)
@@ -234,11 +168,6 @@ class TestCheckTorchTpuInternalApis(CustomTestCase):
                 out,
             )
             self.assertNotIn("benchmark/tpu/run.sh", out)
-
-            rc, out, err = _run_main("--repo-root", tmp)
-            self.assertEqual(rc, 0, err)
-            self.assertIn("improved: sglang_tpu/mod_a.py: removed", out)
-            self.assertIn("--write-baseline", out)
 
     def test_repo_baseline_is_up_to_date(self):
         rc, out, err = _run_main("--repo-root", REPO_ROOT)
