@@ -141,18 +141,24 @@ def upload_shard(
     mxfp4: bool = False,
     chunk_bytes: int = _UPLOAD_CHUNK_BYTES,
     packed: bool = False,
+    fp8_words: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Rank's rows of the full host table (FP8 [N, dim] or MXFP4 [N, dim / 2],
     E8M0 [N, dim / block]), copied in bounded chunks: FP8 as device uint8
     [rows, row bytes] and [rows, dim / block]; MXFP4 as int32 words
     [rows, row bytes / 4] and [rows, dim / block / 4], bitcast on the host.
     Padded rows hold zero payload and the invalid scale (255 bytes, -1 words).
-    ``packed`` (MXFP4 only): the same words laid out ``packed_shape`` (several
-    rows per 128-lane row), the same bytes in row-major order."""
-    if packed and not mxfp4:
-        raise ValueError("Packed Engram HBM shards are MXFP4 (int32 words) only")
+    ``packed`` (word shards only): the same words laid out ``packed_shape``
+    (several rows per 128-lane row), the same bytes in row-major order.
+    ``fp8_words`` (SGLANG_TPU_DSV41_ENGRAM_HBM_FP8_WORDS): an FP8 table as int32
+    words like MXFP4, bitcast on the host."""
+    words = mxfp4 or fp8_words
+    if packed and not words:
+        raise ValueError(
+            "Packed Engram HBM shards are int32 words (MXFP4 or FP8 words)"
+        )
     start, end = plan.row_range(rank)
-    if mxfp4:
+    if words:
         src, src_scale = _host_words(weight), _host_words(scale)
         dtype, invalid = torch.int32, -1
     else:
@@ -231,6 +237,7 @@ def make_lookup(
     sc_min_tokens: int = 0,
     spread_pad: bool = False,
     glue_fuse: bool = False,
+    fp8_words: bool = False,
 ) -> Callable:
     """The SPMD lookup over ``mesh``: (hash ids [W*T, C] int32, tables, scales,
     ranks [W, 1] int32), all sharded on axis 0, -> packed rows
@@ -240,14 +247,21 @@ def make_lookup(
     scales, else uint8 ``dim`` FP8 bytes and scales. ``glue_fuse`` (MXFP4,
     SGLANG_TPU_DSV41_ENGRAM_GLUE_FUSE): the fourth operand is each rank's row
     range ``[start, end)`` [W, 2] int32 instead of its rank (``row_range``), and
-    identity column tables become reshapes (``column_tables``)."""
-    if packed and not mxfp4:
-        raise ValueError("Packed Engram HBM shards are MXFP4 (int32 words) only")
+    identity column tables become reshapes (``column_tables``). ``fp8_words``
+    (SGLANG_TPU_DSV41_ENGRAM_HBM_FP8_WORDS): FP8 tables as int32 words on the
+    word path, whose packed rows equal the byte path's byte for byte."""
+    words = mxfp4 or fp8_words
+    if packed and not words:
+        raise ValueError(
+            "Packed Engram HBM shards are int32 words (MXFP4 or FP8 words)"
+        )
     if sparse_core and not packed:
         raise ValueError("The SparseCore Engram gather reads packed shards")
-    if glue_fuse and not mxfp4:
-        raise ValueError("The Engram glue fuse lookup is MXFP4 (int32 words) only")
-    if mxfp4:
+    if glue_fuse and not words:
+        raise ValueError(
+            "The Engram glue fuse lookup takes int32 word shards (MXFP4 or FP8 words)"
+        )
+    if words:
         return _word_lookup(
             mesh,
             plan,
@@ -285,8 +299,8 @@ def _word_lookup(
     spread_pad: bool = False,
     glue_fuse: bool = False,
 ) -> Callable:
-    """make_lookup over int32 word shards (MXFP4): tables [W*rows, row bytes / 4]
-    int32, scales [W*rows, dim / block / 4] int32."""
+    """make_lookup over int32 word shards (MXFP4, or FP8 words): tables
+    [W*rows, row bytes / 4] int32, scales [W*rows, dim / block / 4] int32."""
     import jax
     import jax.numpy as jnp
     from jax.sharding import PartitionSpec as P
@@ -600,6 +614,7 @@ def build_lookup_op(
     sc_min_tokens: int = 0,
     spread_pad: bool = False,
     glue_fuse: bool = False,
+    fp8_words: bool = False,
 ) -> Callable:
     """Torch op of ``make_lookup`` (``padded_tokens`` = the hash rows, padded
     with -1); builds the mesh, so call it at load. ``glue_fuse``: the fourth
@@ -626,14 +641,16 @@ def build_lookup_op(
         sc_min_tokens=sc_min_tokens,
         spread_pad=spread_pad,
         glue_fuse=glue_fuse,
+        fp8_words=fp8_words,
     )
     row_words = packed_row_words(plan.num_cols, dim, 1, mxfp4=mxfp4)
     # Every argument that changes the program is in the op name.
+    base = "mxfp4" if mxfp4 else "fp8w"
     fmt = (
-        (f"mxfp4sc{sc_min_tokens}" if sparse_core else "mxfp4p" if packed else "mxfp4")
+        (f"{base}sc{sc_min_tokens}" if sparse_core else f"{base}p" if packed else base)
         + ("s" if spread_pad else "")
         + ("g" if glue_fuse else "")
-        if mxfp4
+        if mxfp4 or fp8_words
         else "fp8"
     )
 
@@ -794,16 +811,21 @@ def attach_shard(
     plan = plan_shards(column_bounds, world)
     from sglang_tpu.envs import envs as tpu_envs
 
+    # SGLANG_TPU_DSV41_ENGRAM_HBM_FP8_WORDS: an FP8 shard as int32 words on the
+    # word path (same packed bytes as the byte path).
+    fp8_words = not mxfp4 and bool(tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_FP8_WORDS.get())
+    words = mxfp4 or fp8_words
+    embedding.tpu_hbm_words = words
     sparse_core = bool(tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_SC_GATHER.get())
     # The SparseCore gather reads the lane-dense packed layout.
     packed = sparse_core
-    if packed and not mxfp4:
+    if packed and not words:
         raise ValueError(
-            "SGLANG_TPU_DSV41_ENGRAM_HBM_SC_GATHER needs MXFP4 Engram "
-            "tables (int32 words); this table is FP8"
+            "SGLANG_TPU_DSV41_ENGRAM_HBM_SC_GATHER needs int32-word Engram tables "
+            "(MXFP4, or FP8 with SGLANG_TPU_DSV41_ENGRAM_HBM_FP8_WORDS); this table is FP8"
         )
     sc_min_tokens = tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_SC_MIN_TOKENS.get()
-    spread_pad = mxfp4 and bool(tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_SPREAD_PAD.get())
+    spread_pad = words and bool(tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_SPREAD_PAD.get())
     if (
         sparse_core
         and tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_MAX_TOKENS.get() < sc_min_tokens
@@ -822,6 +844,7 @@ def attach_shard(
         device=device,
         mxfp4=mxfp4,
         packed=packed,
+        fp8_words=fp8_words,
     )
     embedding.register_buffer("tpu_hbm_table", table, persistent=False)
     embedding.register_buffer("tpu_hbm_scales", scales, persistent=False)
@@ -830,12 +853,12 @@ def attach_shard(
         torch.tensor([[rank]], dtype=torch.int32, device=device),
         persistent=False,
     )
-    # row_range (SGLANG_TPU_DSV41_ENGRAM_GLUE_FUSE): the MXFP4 word lookup takes the
+    # row_range (SGLANG_TPU_DSV41_ENGRAM_GLUE_FUSE): the word lookup takes the
     # rank's row range as its operand; the FP8 byte lookup keeps the rank.
     from sglang_tpu.models.deepseek_v41 import engram_glue
 
-    glue_fuse = mxfp4 and engram_glue.enabled()
-    if engram_glue.enabled() and not mxfp4:
+    glue_fuse = words and engram_glue.enabled()
+    if engram_glue.enabled() and not words:
         engram_glue.log_part("row_range", False, "fp8_byte_lookup")
     if glue_fuse:
         embedding.register_buffer(
@@ -846,6 +869,9 @@ def attach_shard(
     elif "tpu_hbm_range" in getattr(embedding, "_buffers", {}):
         del embedding._buffers["tpu_hbm_range"]
     # Positional, so one op has one cache key (build_lookup_op).
+    # FP8 words add a trailing positional only when on, so the MXFP4 and FP8
+    # byte ops keep their existing cache keys and call shapes.
+    extra = (True,) if fp8_words else ()
     embedding.tpu_hbm_op = (
         build_op(
             hash_index,
@@ -857,6 +883,7 @@ def attach_shard(
             sc_min_tokens if sparse_core else 0,
             spread_pad,
             True,
+            *extra,
         )
         if glue_fuse
         else build_op(
@@ -868,18 +895,38 @@ def attach_shard(
             sparse_core,
             sc_min_tokens,
             spread_pad,
+            *((False, True) if fp8_words else ()),
         )
         if packed
-        else build_op(hash_index, plan, embedding.dim, mxfp4, False, False, 0, True)
+        else build_op(
+            hash_index,
+            plan,
+            embedding.dim,
+            mxfp4,
+            False,
+            False,
+            0,
+            True,
+            *((False, True) if fp8_words else ()),
+        )
         if spread_pad
-        else build_op(hash_index, plan, embedding.dim, mxfp4)
+        else build_op(
+            hash_index,
+            plan,
+            embedding.dim,
+            mxfp4,
+            *((False, False, 0, False, False, True) if fp8_words else ()),
+        )
     )
     nbytes = table.nbytes + scales.nbytes
     logger.info(
         "DSV4.1 Engram HBM: layer=%d (%s) rank %d holds rows [%d, %d), %.2f GiB/rank",
         hash_index,
-        ("mxfp4 sc" if sparse_core else "mxfp4 packed" if packed else "mxfp4")
-        if mxfp4
+        (
+            ("mxfp4" if mxfp4 else "fp8 words")
+            + (" sc" if sparse_core else " packed" if packed else "")
+        )
+        if words
         else "fp8",
         rank,
         *plan.row_range(rank),
@@ -961,7 +1008,7 @@ def _self_test_lookup(embedding, *, layer: int, plan: EngramShardPlan) -> None:
     tokens = 2
     sc_min = tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_SC_MIN_TOKENS.get()
     if (
-        embedding.mxfp4
+        getattr(embedding, "tpu_hbm_words", embedding.mxfp4)
         and tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_SC_GATHER.get()
         and tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_MAX_TOKENS.get() >= sc_min
     ):

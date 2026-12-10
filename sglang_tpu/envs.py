@@ -825,6 +825,11 @@ class TpuEnvs:
     # kernel, XLA's SparseCore offload and the TensorCore alike. The invalid rows
     # stay masked. Same outputs.
     SGLANG_TPU_DSV41_ENGRAM_HBM_SPREAD_PAD = EnvBool(False)
+    # FP8 HBM Engram shards as int32 words (a column's 256 payload bytes and 8
+    # scale bytes are 64 + 2 words) looked up on the MXFP4 word path: one merged
+    # return exchange at every token count, and the packed layout, SparseCore
+    # gather, spread pad and glue fuse become available to FP8. Same bytes out.
+    SGLANG_TPU_DSV41_ENGRAM_HBM_FP8_WORDS = EnvBool(False)
     # Engram glue: identity column tables as reshapes, the per-rank row range as
     # a lookup operand, and the gate's q * k weight product kept as a load-time
     # buffer. Same outputs.
