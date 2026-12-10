@@ -16,7 +16,9 @@ export PARALLEL_ARGS="${PARALLEL_ARGS---ulysses-degree ${NUM_GPUS} --tp-size 1}"
 export MODEL_ARGS="${MODEL_ARGS---model-variant fl2va --dit-cpu-offload false --dit-layerwise-offload false --use-fsdp-inference false --vae-cpu-offload false --performance-mode speed --warmup-mode off --disable-conditioning-cache}"
 # Each layout's rows a device (the packed sequence's padding), tiling bounds and key grouping. At 1, 2 and 4 chips:
 # SUM_VOUCH (the tried heads certified by their own softmax row sums), 160-row epilogue passes at 1 and 2 chips,
-# 4,864-row query tiles over 1,024-key sub-blocks at 4 chips; at 1 and 2 chips the VAE decodes up to 4 units a call.
+# whole-device query tiles over 1,024-key sub-blocks at 4 chips; at 1 and 2 chips the VAE decodes up to 4 units a call.
+# At 4 chips a 5 s clip pads to the fewest rows that hold it: 2,048 a device at 864x480, 4,352 at 1280x704, 4,864 at
+# 1344x768.
 nnodes=1
 node_args=()
 case "${NUM_GPUS}" in
@@ -27,7 +29,7 @@ case "${NUM_GPUS}" in
   4) layout=(SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING=block_q=3840+split_q_tiles=1+epilogue_rows=160
        SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV_ONLINE=1 SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH=1
        SGLANG_TPU_OPT_H3_VAE_DECODE_BATCH=4) ;;
-  8) layout=(SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS=4864
+  8) layout=(SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS=2048,4352,4864
        SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING=block_q=4864+block_kv_compute=1024+block_kv_compute_online=512
        SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH=1) ;;
   16)

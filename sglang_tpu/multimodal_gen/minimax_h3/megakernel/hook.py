@@ -37,7 +37,7 @@ Runtime patch, tracked debt:
   and ``_run_image_loop``, :func:`run_request`).
 - Options (``sglang_tpu/envs.py``, each off by default but ``_SHARD_ADALN``):
   ``SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS``: rows a device the packed sequence
-  pads to. ``_STATIC_STRUCTURE``: the host live length picks a static loop
+  pads to, the fewest listed a request fits. ``_STATIC_STRUCTURE``: the host live length picks a static loop
   structure (``op.static_structure``, one program per padded row count and
   structure) at ``op.STRUCTURED_SHAPES``, the generic walk elsewhere. Those
   structured calls take the kernel levers that keep the bits
@@ -146,7 +146,9 @@ class Options:
       vouch_margin: The vouched heads' margin, or None: the proven layers
         only.
       shard_adaln: Each rank keeps a share of the AdaLN projections.
-      rows: Rows a device to pad to, or None: ``tiling.padded_rows``.
+      rows: Rows a device to pad to, fewest first (:func:`parse_rows`): a
+        request takes the fewest it fits; empty, or a request none holds:
+        ``tiling.padded_rows``.
       trace: The kernel's xprof trace regions (profiling only).
     """
 
@@ -155,16 +157,33 @@ class Options:
     tiling_overrides: tuple = ()
     vouch_margin: float | None = None
     shard_adaln: bool = False
-    rows: int | None = None
+    rows: tuple = ()
     trace: int = 0
+
+
+def parse_rows(values) -> tuple:
+    """``SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS``' row counts (strings or ints),
+    sorted, each once.
+
+    Raises:
+      ValueError: On a count that is not a whole number.
+    """
+    try:
+        return tuple(sorted({int(value) for value in values or ()}))
+    except ValueError as error:
+        raise ValueError(
+            f"SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS takes row counts separated by"
+            f" commas; got {values}"
+        ) from error
 
 
 def read_options() -> Options:
     """This rank's megakernel options.
 
     Raises:
-      ValueError: On tiling bounds that do not parse or a lever set no call
-        takes (``op.parse_tiling``, ``op.check_levers``).
+      ValueError: On row counts or tiling bounds that do not parse or a lever
+        set no call takes (``parse_rows``, ``op.parse_tiling``,
+        ``op.check_levers``).
     """
     structured = envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE.get()
     margin = VOUCH_MARGIN if envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH.get() else None
@@ -185,7 +204,7 @@ def read_options() -> Options:
         tiling_overrides=overrides,
         vouch_margin=margin,
         shard_adaln=envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_SHARD_ADALN.get(),
-        rows=envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS.get(),
+        rows=parse_rows(envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS.get()),
         # Profiling only: the kernel's xprof trace regions (kernel.stack trace).
         trace=max(0, envs.SGLANG_TPU_MK_TRACE_REGIONS.get()),
     )
@@ -309,11 +328,11 @@ def unsupported_reason(model, options: Options) -> str | None:
         stack_op.STACK_TILING.fit(config, 128, ulysses)
     except ValueError as error:
         return str(error)
-    if options.rows is not None:
+    for rows in options.rows:
         try:
-            stack_op.STACK_TILING.fit(config, options.rows, ulysses)
+            stack_op.STACK_TILING.fit(config, rows, ulysses)
         except ValueError as error:
-            return f"SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS={options.rows}: {error}"
+            return f"SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS={rows}: {error}"
     return None
 
 
@@ -461,27 +480,28 @@ _UNFIT_ROWS: set = set()
 
 
 def padded_seq_len(
-    used: int, *, devices: int, config, rows: int | None, structured: bool = False
+    used: int, *, devices: int, config, rows: tuple = (), structured: bool = False
 ) -> int:
-    """Packed rows for ``used`` live rows: ``devices`` times ``rows`` when
-    the request fits them, else the kernel's ``padded_rows`` (rows a device
-    grow by 128 until its tiles are large enough). ``structured`` (the
-    static-structure option): ``op.STRUCTURED_ROWS`` replaces some of
-    ``padded_rows``' row counts."""
+    """Packed rows for ``used`` live rows: ``devices`` times the fewest of
+    ``rows`` (rows a device) the request fits, else the kernel's
+    ``padded_rows`` (rows a device grow by 128 until its tiles are large
+    enough). ``structured`` (the static-structure option):
+    ``op.STRUCTURED_ROWS`` replaces some of ``padded_rows``' row counts."""
     from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op as stack_op
     from sglang_tpu.multimodal_gen.minimax_h3.megakernel import tiling as tl
 
-    if rows is not None:
-        if used <= rows * devices:
-            return rows * devices
+    if rows:
+        fits = [count for count in rows if used <= count * devices]
+        if fits:
+            return min(fits) * devices
         if rows not in _UNFIT_ROWS:
             _UNFIT_ROWS.add(rows)
             logger.warning(
                 "MiniMax H3 megakernel: a request of %d rows does not fit "
-                "SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS=%d a device; such requests pad "
+                "SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS=%s a device; such requests pad "
                 "by the kernel's rule instead",
                 used,
-                rows,
+                ",".join(map(str, rows)),
                 main_process_only=True,
             )
     padded = tl.padded_rows(used, devices, stack_op.ROWS_TILING, config)
@@ -1120,7 +1140,7 @@ def _log_enabled(stack: H3MegakernelStack, devices: int, options: Options) -> No
         config.layers,
         devices,
         stack.packed_bytes() / 2**30,
-        options.rows if options.rows is not None else "by padded_rows",
+        ", ".join(map(str, options.rows)) or "by padded_rows",
         proof.summary(),
         vouched,
     )
