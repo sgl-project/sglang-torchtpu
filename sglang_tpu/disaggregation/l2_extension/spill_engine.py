@@ -70,6 +70,10 @@ _SWA_PRESSURE_WINDOWS = 8
 _SCAN_LIMIT = 4096
 _SCAN_INTERVAL_MS = 250
 _SCAN_INTERVAL_STEPS = 8
+# Arbitrary: the longest gap, in idle steps, between scans of an idle engine
+# with nothing to spill. Idle steps run hundreds of times a second, and each
+# scan holds two rank collectives of about a millisecond each.
+_IDLE_SCAN_MAX_STEPS = 1024
 # Arbitrary: host leaves read from the tree at a time while scanning.
 _SCAN_CHUNK = 64
 # Arbitrary: steps between rechecks of a decode only some ranks hold.
@@ -184,7 +188,11 @@ class PrefillSpillEngine:
         # Leaf id -> the decode that served its session (a placement hint only).
         self._served_by: Dict[int, int] = {}
         self._loads: Dict[int, int] = {}
-        self._steps = 0
+        # Idle steps since the last idle scan, and the gap between idle scans:
+        # it doubles after a scan with nothing to spill or settle, and is back
+        # to _SCAN_INTERVAL_STEPS once the engine serves or a spill is in flight.
+        self._idle_steps = 0
+        self._idle_interval = _SCAN_INTERVAL_STEPS
         self._agree_steps = 0
         # Agreed wall clock in ms at the last reduction, and at the last scan.
         self._now_ms = 0
@@ -206,6 +214,12 @@ class PrefillSpillEngine:
                 "evicted_unspilled_frontier_behind",
                 "paced_pd",
                 "decodes_dropped",
+                # Host leaves the scans looked at, and why each was passed over.
+                "scan_leaves",
+                "scan_skip_busy",
+                "scan_skip_partial_pages",
+                "scan_skip_filtered",
+                "scan_skip_stored_or_unbacked",
                 "batches_disagreed",
                 *(f"spill_{bucket}" for bucket in LATENCY_BUCKETS),
             ),
@@ -291,26 +305,36 @@ class PrefillSpillEngine:
 
     def advance(self, *, serving: bool, may_start: bool = True) -> None:
         """Every bootstrap step, every rank, from replicated state only.
-        Spills settle every step while the engine serves or has any in flight.
-        New ones start on the scan cadence, idle or not, since the gaps
-        between requests are when the frontier catches up. An idle engine
-        with a full frontier starts none and goes idle; a flush waits for the
-        spills in flight (is_fully_idle). ``may_start=False`` only settles (a
-        paused engine, a memory release)."""
+        A serving engine settles every step and starts new spills every
+        _SCAN_INTERVAL_MS of agreed clock. An idle engine does both on its
+        idle-scan cadence, since the gaps between requests are when the
+        frontier catches up; with nothing to spill it backs off, so an idle
+        engine holds almost no collectives. A flush waits for the spills in
+        flight (is_fully_idle). ``may_start=False`` only settles (a paused
+        engine, a memory release)."""
         self._registry.heartbeat()
         self._account_evictions()
-        self._steps += 1
-        idle_scan = (
-            may_start and not serving and self._steps % _SCAN_INTERVAL_STEPS == 0
-        )
-        if not (serving or idle_scan or self._spills or self._quarantine):
-            return
+        if serving:
+            self._idle_steps = 0
+            self._idle_interval = _SCAN_INTERVAL_STEPS
+        else:
+            self._idle_steps += 1
+            if self._idle_steps < self._idle_interval:
+                return
+            self._idle_steps = 0
+            if not (may_start or self._spills or self._quarantine):
+                return
         self._agree_and_settle()
         if may_start and (
-            idle_scan or self._now_ms - self._last_scan_ms >= _SCAN_INTERVAL_MS
+            not serving or self._now_ms - self._last_scan_ms >= _SCAN_INTERVAL_MS
         ):
             self._last_scan_ms = self._now_ms
             self._start_agreed_batch()
+        if not serving:
+            if self._spills or self._quarantine:
+                self._idle_interval = _SCAN_INTERVAL_STEPS
+            else:
+                self._idle_interval = min(2 * self._idle_interval, _IDLE_SCAN_MAX_STEPS)
         log_stats(self._stats_line(), "spill", self._last_log)
 
     def _agree_and_settle(self) -> None:
@@ -499,15 +523,19 @@ class PrefillSpillEngine:
         for leaf in self._cold_leaves():
             if frontier >= self._spill_ahead or len(candidates) >= MAX_BATCH:
                 break
+            self.stats["scan_leaves"] += 1
             if leaf.node_id in busy:
+                self.stats["scan_skip_busy"] += 1
                 continue
             leaf_hashes = self._hashes.of(leaf)
             if leaf_hashes is None or not leaf_hashes[1]:
+                self.stats["scan_skip_partial_pages"] += 1
                 continue
             path_tokens = (leaf_hashes[0] + len(leaf_hashes[1])) * self._page_size
             if not self._policy.eligible(
                 leaf.node_id, path_tokens=path_tokens, now=self._ctx.clock.now
             ):
+                self.stats["scan_skip_filtered"] += 1
                 continue
             # The leaf, then the single-child ancestors of the same run: a
             # parent becomes a leaf only as its child is evicted, too late to
@@ -518,6 +546,7 @@ class PrefillSpillEngine:
                     node, hint=self._served_by.get(leaf.node_id, 0)
                 )
                 if candidate is None:
+                    self.stats["scan_skip_stored_or_unbacked"] += 1
                     continue
                 cost = len(candidate.pages) + len(candidate.swa_pages)
                 # The first spill may exceed the budget: it could never start.

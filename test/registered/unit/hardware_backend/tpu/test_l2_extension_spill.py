@@ -305,6 +305,24 @@ class TestSpillEngine(SpillFixture, CustomTestCase):
         self.ext.spill.advance(serving=False)
         self.assertEqual(len(self.ext.spill._spills), 2)
 
+    def test_idle_engine_with_nothing_to_spill_backs_off(self):
+        """An idle prefill steps hundreds of times a second: once nothing is
+        left to spill or settle it must stop holding rank collectives."""
+        self.grant()
+        self.ext.spill.advance(serving=False)
+        self.settle_slab()
+        for _ in range(4):
+            self.ext.spill.advance(serving=False)
+        self.assertEqual(self.ext.spill._spills, {})
+        before = self.ext.ctx.times.line()["reduces"]
+        for _ in range(256):
+            self.ext.spill.advance(serving=False)
+        idle = self.ext.ctx.times.line()["reduces"] - before
+        self.assertLess(idle, 32)
+        # Serving brings the per-step settle back.
+        self.ext.spill.advance(serving=True)
+        self.assertGreater(self.ext.ctx.times.line()["reduces"], before + idle)
+
     def test_settle_only_step_starts_nothing(self):
         """A paused engine or a memory release only settles what is in flight."""
         self.grant()
