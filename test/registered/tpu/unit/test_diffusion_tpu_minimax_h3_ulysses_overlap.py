@@ -523,21 +523,27 @@ class TestPipelineGating(CustomTestCase):
 class TestWorkerLibtpuFlags(CustomTestCase):
     def _args(self, config_name="MiniMaxH3PipelineConfig", ulysses=8, ring=1):
         config = type(config_name, (), {})
-        subclass = type("PikaH3FlexConfig", (config,), {})
+        subclass = type(f"{config_name}Variant", (config,), {})
         return types.SimpleNamespace(
             pipeline_config=subclass(), ulysses_degree=ulysses, ring_degree=ring
         )
 
-    def test_flags_only_for_an_h3_ulysses_worker(self):
+    def test_flags_only_for_an_h3_or_qwen_image21_ulysses_worker(self):
         cases = (
             (self._args(), True),
             (self._args(ulysses=1), False),
             (self._args(ring=2), False),
             (self._args(config_name="WanPipelineConfig"), False),
+            # Qwen-Image 2.1: the block's four exchanges run async with them.
+            (self._args(config_name="QwenImage21PipelineConfig"), True),
+            (self._args(config_name="QwenImage21PipelineConfig", ulysses=1), False),
+            (self._args(config_name="QwenImage21PipelineConfig", ring=2), False),
+            (self._args(config_name="QwenImagePipelineConfig"), False),
         )
         target = "sglang.multimodal_gen.runtime.server_args.get_global_server_args"
         for args, want in cases:
             with (
+                self.subTest(config=type(args.pipeline_config).__mro__[1].__name__),
                 patch(target, return_value=args),
                 patch.dict(os.environ, {"LIBTPU_INIT_ARGS": "--xla_foo=1"}),
             ):
@@ -545,17 +551,18 @@ class TestWorkerLibtpuFlags(CustomTestCase):
                 value = os.environ["LIBTPU_INIT_ARGS"]
                 self.assertEqual(FLAGS_ON in value, want, args)
                 self.assertTrue(value.startswith("--xla_foo=1"))
-        # A flag the launcher set keeps its value.
+        # A flag the launcher set keeps its value, for either pipeline.
         user = "--xla_tpu_enable_async_all_to_all=false"
-        with (
-            patch(target, return_value=self._args()),
-            patch.dict(os.environ, {"LIBTPU_INIT_ARGS": user}),
-        ):
-            worker.apply_libtpu_flags()
-            value = os.environ["LIBTPU_INIT_ARGS"].split()
-            self.assertEqual(value, [user, overlap.LIBTPU_FLAGS[1]])
+        for name in ("MiniMaxH3PipelineConfig", "QwenImage21PipelineConfig"):
+            with (
+                patch(target, return_value=self._args(config_name=name)),
+                patch.dict(os.environ, {"LIBTPU_INIT_ARGS": user}),
+            ):
+                worker.apply_libtpu_flags()
+                value = os.environ["LIBTPU_INIT_ARGS"].split()
+                self.assertEqual(value, [user, overlap.LIBTPU_FLAGS[1]])
         with patch(target, side_effect=ValueError("not set")):
-            self.assertFalse(worker._wants_ulysses_overlap_flags())
+            self.assertFalse(worker._wants_async_all_to_all_flags())
 
 
 if __name__ == "__main__":

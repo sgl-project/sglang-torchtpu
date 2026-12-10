@@ -339,8 +339,9 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
   - `ulysses_overlap.py`: the two Ulysses all-to-alls per block pipelined per
     head group behind attention, with `kernels/ulysses_pack.py` writing
     QK-norm + RoPE into the exchange buffers; on when the worker set the async
-    all-to-all libtpu flags, which it does only for an H3 pipeline with
-    Ulysses > 1 and no ring.
+    all-to-all libtpu flags, which it does only for an H3 or Qwen-Image 2.1
+    pipeline with Ulysses > 1 and no ring (Qwen-Image 2.1 runs its serial
+    exchanges asynchronously with them).
 
   Worker init also registers srt's ATen fallbacks
   (`sglang_tpu.patches._register_aten_fallbacks`, e.g. `logaddexp`).
