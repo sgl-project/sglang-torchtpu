@@ -93,6 +93,7 @@ from sglang_tpu.hooks.moe_topk import (
     register_router_topk,
 )
 from sglang_tpu.hooks.mtp_fusion_proj import shard_nextn_eh_proj
+from sglang_tpu.hooks.muse_eplb import run_muse_eplb
 from sglang_tpu.hooks.padded_logits_sampling import (
     hook_specs as padded_logits_sampling_hooks,
 )
@@ -140,6 +141,11 @@ def _select_tpu_ep_local_runai_loader(result, load_config, model_config=None):
 # (target, hook, hook_type) triples.
 
 HOOKS: list[tuple] = [
+    (
+        "sglang.srt.model_executor.model_runner.ModelRunner.forward",
+        run_muse_eplb,
+        HookType.AFTER,
+    ),
     (
         "sglang.srt.layers.attention.attention_registry.attn_backend_wrapper",
         inkling2_attn_backend,
