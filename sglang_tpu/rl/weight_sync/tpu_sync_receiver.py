@@ -17,18 +17,29 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_TRANSFER_TIMEOUT_S = 300.0
+# Keeps a C++ WeightSynchronizer alive while a timed-out daemon waiter thread is
+# still blocked inside WaitForTransferCompletion (which has no C++ cancellation
+# API), preventing a use-after-free if the receiver is replaced or GC'd.
+_PINNED_SYNCHRONIZERS: dict[int, Any] = {}
+
 _PER_EXPERT_PROJECTIONS: dict[str, tuple[str, ...]] = {
     "gate_up_proj": ("gate_proj", "up_proj"),
     "down_proj": ("down_proj",),
 }
+# TODO(weight_sync): SGLang models currently define `fused_expert_params_mapping`
+# locally inside `load_weights()` rather than exposing it on the model. Replace
+# this name regex once models declare grouped-expert / TP-shard layout metadata.
 _GROUPED_EXPERT_RE = re.compile(r"\.experts\.(gate_up_proj|down_proj)$")
 
 
@@ -87,6 +98,9 @@ def build_receive_spec(
     first_expert = (
         0 if (ndim == 3 and _GROUPED_EXPERT_RE.search(name) is not None) else None
     )
+    # TODO(weight_sync): Receive only this rank's TP slice for non-expert weights
+    # using the sharding layout SGLang's param loaders already know, so DCN bytes
+    # and staging HBM do not scale with total TP ranks.
     return ReceiveSpec(
         name=name,
         global_shape=list(global_shape),
@@ -142,13 +156,20 @@ class TpuSyncReceiver:
         ep_rank: int,
         bind_ip: str,
         release_staging_hbm: bool = True,
+        transfer_timeout_s: float = DEFAULT_TRANSFER_TIMEOUT_S,
     ) -> None:
+        if transfer_timeout_s <= 0:
+            raise ValueError(
+                f"transfer_timeout_s must be positive, got {transfer_timeout_s}"
+            )
         self._device = next(model.parameters()).device
         self._job_name = job_name
         self._tp_rank = tp_rank
         self._ep_rank = ep_rank
         self._ep_size = ep_size
         self._release_staging_hbm = release_staging_hbm
+        self._transfer_timeout_s = float(transfer_timeout_s)
+        self._active_wait_thread: threading.Thread | None = None
 
         names = sorted(weight_shapes)
         self._specs = [
@@ -247,14 +268,75 @@ class TpuSyncReceiver:
                 time.perf_counter() - t0,
             )
 
+    def _wait_for_transfer_completion(
+        self, sync_uuid: int, *, timeout_s: float
+    ) -> None:
+        """Bound `wait_for_transfer_completion` with a deadline.
+
+        tpu-sync's C++ `WaitForTransferCompletion` releases the GIL but has no
+        native timeout or cancellation API. Running it on a daemon thread lets a
+        dead sender fail `/plugin_weight_update` with `success=False` instead of
+        wedging the scheduler indefinitely.
+        """
+        if self._active_wait_thread is not None and self._active_wait_thread.is_alive():
+            raise RuntimeError(
+                f"tpu-sync receiver {self._job_name}/{self._tp_rank} still has a "
+                "blocked waiter thread from a prior timed-out transfer; re-initialize "
+                "or retire the engine"
+            )
+
+        synchronizer = self._synchronizer
+        error: list[BaseException] = []
+        thread_key: int | None = None
+
+        def _wait() -> None:
+            try:
+                synchronizer.wait_for_transfer_completion(sync_uuid)
+            except BaseException as exc:  # noqa: BLE001
+                error.append(exc)
+            finally:
+                if thread_key is not None:
+                    _PINNED_SYNCHRONIZERS.pop(thread_key, None)
+
+        thread = threading.Thread(
+            target=_wait,
+            name=f"tpu-sync-wait-{self._job_name}-{self._tp_rank}-{sync_uuid}",
+            daemon=True,
+        )
+        thread_key = id(thread)
+        _PINNED_SYNCHRONIZERS[thread_key] = synchronizer
+        self._active_wait_thread = thread
+        try:
+            thread.start()
+        except BaseException:
+            _PINNED_SYNCHRONIZERS.pop(thread_key, None)
+            self._active_wait_thread = None
+            raise
+
+        thread.join(timeout=timeout_s)
+        if thread.is_alive():
+            raise TimeoutError(
+                f"tpu-sync receiver {self._job_name}/{self._tp_rank} timed out after "
+                f"{timeout_s:.1f}s waiting for transfer sync_uuid={sync_uuid}"
+            )
+        self._active_wait_thread = None
+        if error:
+            raise error[0]
+
     @torch.no_grad()
     def receive_weights(
-        self, *, sync_uuid: int | None = None
+        self,
+        *,
+        sync_uuid: int | None = None,
+        timeout_s: float | None = None,
     ) -> list[tuple[str, torch.Tensor]]:
         """H2D transferred buffers, release C++ HBM holds, and return HF-named tensors."""
+        deadline_s = self._transfer_timeout_s if timeout_s is None else float(timeout_s)
+        if deadline_s <= 0:
+            raise ValueError(f"timeout_s must be positive, got {deadline_s}")
         t0 = time.perf_counter()
         if sync_uuid is not None:
-            self._synchronizer.wait_for_transfer_completion(int(sync_uuid))
+            self._wait_for_transfer_completion(int(sync_uuid), timeout_s=deadline_s)
         t_wait = time.perf_counter()
 
         if self._staging is None:
@@ -301,14 +383,26 @@ class TpuSyncReceiver:
 
     def shutdown(self) -> None:
         if getattr(self, "_synchronizer", None) is not None:
-            try:
-                self._synchronizer.unbind_weights()
-            except Exception:
-                pass
-            try:
-                self._synchronizer.shutdown()
-            except Exception:
-                pass
+            wait_alive = (
+                self._active_wait_thread is not None
+                and self._active_wait_thread.is_alive()
+            )
+            if wait_alive:
+                logger.warning(
+                    "[tpu-sync] receiver %s/%d skipping C++ shutdown while a timed-out "
+                    "wait_for_transfer_completion thread is still blocked",
+                    self._job_name,
+                    self._tp_rank,
+                )
+            else:
+                try:
+                    self._synchronizer.unbind_weights()
+                except Exception:
+                    pass
+                try:
+                    self._synchronizer.shutdown()
+                except Exception:
+                    pass
             self._synchronizer = None
         self._staging = None
 

@@ -1591,7 +1591,7 @@ class TpuSRTPlatform(SRTPlatform):
             )
 
     def get_weight_update_handlers(self) -> dict:
-        from sglang_tpu.weight_sync.handlers import WEIGHT_UPDATE_HANDLERS
+        from sglang_tpu.rl.weight_sync.handlers import WEIGHT_UPDATE_HANDLERS
 
         return WEIGHT_UPDATE_HANDLERS
 

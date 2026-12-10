@@ -15,7 +15,10 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.network import get_local_ip_auto
-from sglang_tpu.weight_sync.tpu_sync_receiver import TpuSyncReceiver
+from sglang_tpu.rl.weight_sync.tpu_sync_receiver import (
+    DEFAULT_TRANSFER_TIMEOUT_S,
+    TpuSyncReceiver,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -157,6 +160,9 @@ def init_receiver(
         or os.environ.get("POD_IP")
         or get_local_ip_auto(),
         release_staging_hbm=bool(payload.get("release_staging_hbm", True)),
+        transfer_timeout_s=float(
+            payload.get("transfer_timeout_s", DEFAULT_TRANSFER_TIMEOUT_S)
+        ),
     )
     return []
 
@@ -194,7 +200,11 @@ def install(
         context.state[_PARITY_SNAPSHOT_KEY] = _snapshot_param_hashes(
             runner.model, skip_hash_if_all_sentinel=True
         )
-    return receiver.receive_weights(sync_uuid=payload.get("sync_uuid"))
+    raw_timeout = payload.get("timeout_s")
+    return receiver.receive_weights(
+        sync_uuid=payload.get("sync_uuid"),
+        timeout_s=None if raw_timeout is None else float(raw_timeout),
+    )
 
 
 def verify_parity(
@@ -240,11 +250,6 @@ def verify_parity(
                 mismatched_names.append(name)
     mismatched = len(mismatched_names)
 
-    if sync_uuid == 1:
-        context.state[_LAST_AFTER_SNAPSHOT_KEY] = after
-    else:
-        context.state.pop(_LAST_AFTER_SNAPSHOT_KEY, None)
-
     logger.info(
         "[tpu-sync] PARITY CHECK (sync#%s, tp_rank=%d/%d, expect_equal=%s, expect_changed=%s): "
         "total=%d matched=%d changed=%d fp8_restored_overwritten=%d/%d sample_changed=%s",
@@ -280,6 +285,10 @@ def verify_parity(
             sync_uuid,
             context.tp_rank,
         )
+    if sync_uuid == 1:
+        context.state[_LAST_AFTER_SNAPSHOT_KEY] = after
+    else:
+        context.state.pop(_LAST_AFTER_SNAPSHOT_KEY, None)
     return []
 
 
