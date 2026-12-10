@@ -912,7 +912,7 @@ class TestMuseW24PreShort(unittest.TestCase):
                 2,
                 jnp.float8_e4m3fn,
                 0.18033688,
-                "pallas_a1_ulysses_qkvg_async_a2a_c1024_q1024_kv256_tb1024_ns8_fq8_snq512_sng512_co_gco_tg1024",
+                "pallas_a1_ulysses_qkvg_async_a2a_c1024_q1024_kv256_tb1024_ns8_fq8_io_snq256_sng256_wg1",
                 True,
             ),
             (
@@ -1067,7 +1067,7 @@ class TestMuseW24PreShort(unittest.TestCase):
                 jax.ShapeDtypeStruct((8, 1024, 128), jnp.float32),
             ).lower(lowering_platforms=("tpu",))
             self.assertIn(
-                "pallas_a1_ulysses_qkv_c1024_q1024_kv256_tb1024_tm256_fq8",
+                "pallas_a1_ulysses_qkv_c1024_q1024_kv256_tb1024_tm128_fq8",
                 lowered_loc.as_text("stablehlo"),
             )
             self.assertIsNotNone(lowered_loc.compile())
@@ -1258,7 +1258,7 @@ class TestMuseW24PreShort(unittest.TestCase):
                 1,
                 jnp.float8_e4m3fn,
                 0.18033688,
-                "pallas_a1_ulysses_qkvg_async_a2a_c1024_q512_kv128_tb1024_ns16_fq8_snq512_sng0_co_tg1024",
+                "pallas_a1_ulysses_qkvg_async_a2a_c1024_q512_kv128_tb1024_ns16_fq8_snq512_sng0_co_tg1024_wg1",
             ),
             (
                 "tp16_c4096_fp8_tb1024_subn",
@@ -1634,7 +1634,7 @@ class TestMuseW24PreShort(unittest.TestCase):
         mesh8 = Mesh(np.array(topo8.devices).reshape(8), ("model",))
         k_dim = 8192
         for c_k, exp_name, expect_ig in [
-            (1024, "pallas_a1_ulysses_qkvg_async_a2a_c1024_q1024_kv256_tb1024_ns8_fq8_snq512_sng512_co_gco_tg1024", False),
+            (1024, "pallas_a1_ulysses_qkvg_async_a2a_c1024_q1024_kv256_tb1024_ns8_fq8_io_snq256_sng256_wg1", False),
             (3072, "pallas_a1_ulysses_qkvg_async_a2a_c3072_q1024_kv256_tb1024_ns8_fq8_io_snq512_sng512_co_gco_tg1024_wg1", False),
             (4096, "pallas_a1_ulysses_qkvg_async_a2a_c4096_q1024_kv256_tb1024_ns8_fq8_snq512_sng512_co_gco_tg1024_wg1", False),
         ]:
@@ -2841,7 +2841,7 @@ class TestMuseW24PreShort(unittest.TestCase):
                 16,
                 2,
                 True,
-                "pallas_a1_ulysses_qkvg_async_a2a_c1024_q1024_kv256_tb1024_ns8_fq8_snq512_sng512_co_gco_tg1024",
+                "pallas_a1_ulysses_qkvg_async_a2a_c1024_q1024_kv256_tb1024_ns8_fq8_io_snq256_sng256_wg1",
             ),
             (
                 "tp8_c2048_gco_tg1024",
@@ -5260,7 +5260,7 @@ class TestMuseW24PreShort(unittest.TestCase):
                 (128, jnp.bfloat16, True, "pallas_a1_ulysses_qkvg_async_a2a_c128_q512_kv128_tb128_ns16_ig"),
                 (512, jnp.float8_e4m3fn, True, "pallas_a1_ulysses_qkvg_async_a2a_c512_q512_kv128_tb512_ns16_fq8_ig"),
                 (512, jnp.bfloat16, True, "pallas_a1_ulysses_qkvg_async_a2a_c512_q512_kv128_tb512_ns16"),
-                (1024, jnp.float8_e4m3fn, True, "pallas_a1_ulysses_qkvg_async_a2a_c1024_q512_kv128_tb1024_ns16_fq8_snq512_sng0_co_tg1024"),
+                (1024, jnp.float8_e4m3fn, True, "pallas_a1_ulysses_qkvg_async_a2a_c1024_q512_kv128_tb1024_ns16_fq8_snq512_sng0_co_tg1024_wg1"),
                 (2048, jnp.float8_e4m3fn, True, "pallas_a1_ulysses_qkvg_async_a2a_c2048_q512_kv128_tb2048_ns16_fq8_snq256_sng0_co_tg1024_wg1"),
                 (8192, jnp.float8_e4m3fn, False, "pallas_a1_ulysses_qkvg_async_a2a_c8192_q512_kv128_tb2048_ns6_fq8_snq512_sng0_co_tg1024_wg1_nope"),
             ):
@@ -5454,7 +5454,7 @@ class TestMuseW24PreShort(unittest.TestCase):
                 ("tp16_c512", mesh16, 16, 512, 8, 1, "pallas_a1_ulysses_qkv_c512_q512_kv128_tb512_tm128_fq8"),
                 ("tp16_c1024", mesh16, 16, 1024, 8, 1, "pallas_a1_ulysses_qkv_c1024_q512_kv128_tb1024_tm128_fq8"),
                 ("tp8_c512", mesh8, 8, 512, 16, 2, "pallas_a1_ulysses_qkv_c512_q1024_kv256_tb512_tm128_fq8"),
-                ("tp8_c1024_tm256", mesh8, 8, 1024, 16, 2, "pallas_a1_ulysses_qkv_c1024_q1024_kv256_tb1024_tm256_fq8"),
+                ("tp8_c1024_tm128", mesh8, 8, 1024, 16, 2, "pallas_a1_ulysses_qkv_c1024_q1024_kv256_tb1024_tm128_fq8"),
             ):
                 with self.subTest(qlocal_aot=label):
                     qkv_cols = h_q * 64 + 2 * h_kv * 64
@@ -5623,7 +5623,7 @@ class TestMuseW24PreShort(unittest.TestCase):
             topo16 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
             mesh16 = Mesh(np.array(topo16.devices).reshape(16), ("model",))
             sh16 = NamedSharding(mesh16, P("model"))
-            for c_tok, exp_tm in ((8192, 512), (24576, 1024), (32768, 2048)):
+            for c_tok, exp_tm in ((8192, 512), (24576, 1024), (32768, 4096)):
                 c_pack = jax.jit(
                     jax.shard_map(
                         lambda q2, kv2: tuple(
@@ -5718,6 +5718,279 @@ class TestMuseW24PreShort(unittest.TestCase):
                     self.assertTrue(np.array_equal(kv_out_u8[:, 0, :], kv_in_u8[:, :128]))
                     self.assertTrue(np.array_equal(kv_out_u8[:, 1, :], kv_in_u8[:, 128:256]))
                 self.assertTrue(np.all(kv_out_u8[:, 2:4, :] == 0))
+        finally:
+            pl.pallas_call = orig_pallas_call
+
+    def test_w38_a1_w4_chunk1way_nonpow2_and_ulysses_schedules(self):
+        """Verify w4 chunk_1way non-pow2/u32+1rsqrt, async_a2a, qkv_local, and pack_qkv AOT + 0-ULP parity."""
+        import jax
+        from jax import lax
+        from jax.experimental import pallas as pl
+        from jax.experimental import topologies
+        from jax.experimental.pallas import tpu as pltpu
+        import jax.numpy as jnp
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        import numpy as np
+
+        from sglang_tpu.muse_prefill_kernels.attn_kernels import kernel_a1
+        from sglang_tpu.muse_prefill_kernels.attn_kernels.reference import LOG2E, SM_SCALE
+
+        topo8 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1")
+        mesh8 = Mesh(np.array(topo8.devices).reshape(8), ("model",))
+        sh8 = NamedSharding(mesh8, P("model"))
+        topo16 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+        mesh16 = Mesh(np.array(topo16.devices).reshape(16), ("model",))
+        sh16 = NamedSharding(mesh16, P("model"))
+
+        with (
+            mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            tpu_info_for_cpu_export(),
+        ):
+            # 1. chunk_1way non-pow2 tm_eff/sm promotion across TP=16 and TP=8
+            for mesh_c, sh_c, tp_deg, h_q, h_kv, h_sub, exp_name in (
+                (mesh16, sh16, 16, 8, 1, 192, "pallas_a1_1way_all_off0_h192_tm192_rpal"),
+                (mesh16, sh16, 16, 8, 1, 320, "pallas_a1_1way_all_off0_h320_tm320_sm160_rpal"),
+                (mesh16, sh16, 16, 8, 1, 640, "pallas_a1_1way_all_off0_h640_tm640_sm128_rpal"),
+                (mesh16, sh16, 16, 8, 1, 1280, "pallas_a1_1way_all_off0_h1280_tm1280_sm128_rpal"),
+                (mesh16, sh16, 16, 8, 1, 1536, "pallas_a1_1way_all_off0_h1536_tm1536_sm256_rpal"),
+                (mesh16, sh16, 16, 8, 1, 1792, "pallas_a1_1way_all_off0_h1792_tm896_sm128_rpal"),
+                (mesh16, sh16, 16, 8, 1, 2560, "pallas_a1_1way_all_off0_h2560_tm1280_sm128_rpal"),
+                (mesh8, sh8, 8, 16, 2, 192, "pallas_a1_1way_all_off0_h192_tm192_sm96_rpal"),
+                (mesh8, sh8, 8, 16, 2, 320, "pallas_a1_1way_all_off0_h320_tm320_sm160_rpal"),
+                (mesh8, sh8, 8, 16, 2, 640, "pallas_a1_1way_all_off0_h640_tm640_sm128_rpal"),
+                (mesh8, sh8, 8, 16, 2, 1536, "pallas_a1_1way_all_off0_h1536_tm768_sm128_rpal"),
+                (mesh8, sh8, 8, 16, 2, 2560, "pallas_a1_1way_all_off0_h2560_tm1280_sm128_rpal"),
+            ):
+                with self.subTest(oneway_aot=(tp_deg, h_sub)):
+                    n_dim = 2 * h_q * 64 + 2 * h_kv * 64
+                    tm_in = 256 if h_sub % 256 == 0 else 128
+
+                    def _aot_1way(x, w, wsc, cs, sn, _hs=h_sub, _hq=h_q, _hkv=h_kv, _tm=tm_in):
+                        q, g, kv = kernel_a1.pallas_a1_chunk_1way(
+                            x[0], w[0], wsc[0], cs[0], sn[0], None,
+                            t_shard=_hs, row_off=0, h_q_local=_hq, h_kv_local=_hkv,
+                            rpa_layout=True, mode="all", tm=_tm,
+                        )
+                        return q[None], g[None], kv[None]
+
+                    low = jax.jit(
+                        jax.shard_map(
+                            _aot_1way, mesh=mesh_c, in_specs=(P("model"),) * 5,
+                            out_specs=(P("model"),) * 3, check_vma=False,
+                        )
+                    ).trace(
+                        jax.ShapeDtypeStruct((tp_deg, tp_deg, h_sub, 8192), jnp.float8_e4m3fn, sharding=sh_c),
+                        jax.ShapeDtypeStruct((tp_deg, 8192, n_dim), jnp.float8_e4m3fn, sharding=sh_c),
+                        jax.ShapeDtypeStruct((tp_deg, 1, n_dim), jnp.float32, sharding=sh_c),
+                        jax.ShapeDtypeStruct((tp_deg, tp_deg, h_sub, 128), jnp.float32, sharding=sh_c),
+                        jax.ShapeDtypeStruct((tp_deg, tp_deg, h_sub, 128), jnp.float32, sharding=sh_c),
+                    ).lower(lowering_platforms=("tpu",))
+                    self.assertIn(exp_name, low.as_text("stablehlo"))
+                    self.assertGreater(low.compile().memory_analysis().generated_code_size_in_bytes, 0)
+
+            # 2. async_a2a new non-pow2 & wg1 schedules (preserving bf16 c1024/c1536)
+            for mesh_a, sh_a, tp_deg, h_q, h_kv, c_k, q_dt, exp_name in (
+                (mesh16, sh16, 16, 8, 1, 640, jnp.float8_e4m3fn, "pallas_a1_ulysses_qkvg_async_a2a_c640_q512_kv128_tb640_ns16_fq8_snq256_sng256_wg1"),
+                (mesh16, sh16, 16, 8, 1, 1280, jnp.float8_e4m3fn, "pallas_a1_ulysses_qkvg_async_a2a_c1280_q512_kv128_tb1280_ns16_fq8_snq256_sng0_co_wg1"),
+                (mesh16, sh16, 16, 8, 1, 1792, jnp.float8_e4m3fn, "pallas_a1_ulysses_qkvg_async_a2a_c1792_q512_kv128_tb1792_ns16_fq8_snq256_sng0_co_wg1"),
+                (mesh16, sh16, 16, 8, 1, 768, jnp.bfloat16, "pallas_a1_ulysses_qkvg_async_a2a_c768_q512_kv128_tb768_ns16_wg1"),
+                (mesh8, sh8, 8, 16, 2, 640, jnp.float8_e4m3fn, "pallas_a1_ulysses_qkvg_async_a2a_c640_q1024_kv256_tb640_ns8_fq8_io_snq512_sng512_wg1"),
+                (mesh8, sh8, 8, 16, 2, 768, jnp.float8_e4m3fn, "pallas_a1_ulysses_qkvg_async_a2a_c768_q1024_kv256_tb768_ns8_fq8_io_snq512_sng512_co_gco_wg1"),
+                (mesh8, sh8, 8, 16, 2, 1280, jnp.float8_e4m3fn, "pallas_a1_ulysses_qkvg_async_a2a_c1280_q1024_kv256_tb1280_ns8_fq8_io_snq512_sng512_co_gco_wg1"),
+            ):
+                with self.subTest(a2a_aot=(tp_deg, c_k, str(q_dt))):
+                    q_sz, kv_c = h_q * 64, 2 * h_kv * 64
+                    qkv_c, n_dim = q_sz + kv_c, tp_deg * q_sz
+                    q_es = float(SM_SCALE * LOG2E) if q_dt == jnp.float8_e4m3fn else None
+
+                    def _aot_a2a(x, wq, wqs, wg, wgs, cs, sn, peers, _hq=h_q, _hkv=h_kv, _qdt=q_dt, _qes=q_es):
+                        q3, kv3, g2 = kernel_a1.pallas_a1_ulysses_qkv_gate_async_a2a(
+                            x[0], wq[0], wqs[0], wg[0], wgs[0], cs[0], sn[0],
+                            h_q_local=_hq, h_kv_local=_hkv, q_out_dtype=_qdt,
+                            q_exp_scale=_qes, has_rope=True, peers_1d=peers[0], tp_axis="model",
+                        )
+                        return q3[None], kv3[None], g2[None]
+
+                    low = jax.jit(
+                        jax.shard_map(
+                            _aot_a2a, mesh=mesh_a, in_specs=(P("model"),) * 8,
+                            out_specs=(P("model"),) * 3, check_vma=False,
+                        )
+                    ).trace(
+                        jax.ShapeDtypeStruct((tp_deg, c_k, 8192), jnp.float8_e4m3fn, sharding=sh_a),
+                        jax.ShapeDtypeStruct((tp_deg, tp_deg, 8192, qkv_c), jnp.float8_e4m3fn, sharding=sh_a),
+                        jax.ShapeDtypeStruct((tp_deg, tp_deg, 1, qkv_c), jnp.float32, sharding=sh_a),
+                        jax.ShapeDtypeStruct((tp_deg, 8192, n_dim), jnp.float8_e4m3fn, sharding=sh_a),
+                        jax.ShapeDtypeStruct((tp_deg, 1, n_dim), jnp.float32, sharding=sh_a),
+                        jax.ShapeDtypeStruct((tp_deg, c_k, 128), jnp.float32, sharding=sh_a),
+                        jax.ShapeDtypeStruct((tp_deg, c_k, 128), jnp.float32, sharding=sh_a),
+                        jax.ShapeDtypeStruct((tp_deg, tp_deg), jnp.int32, sharding=sh_a),
+                    ).lower(lowering_platforms=("tpu",))
+                    self.assertIn(exp_name, low.as_text("stablehlo"))
+                    self.assertGreater(low.compile().memory_analysis().generated_code_size_in_bytes, 0)
+
+            # 3. qkv_local tb=1280/1536/2048 & pack_qkv tm2048/tm4096
+            for mesh_q, sh_q, tp_deg, h_q, h_kv, c_k, exp_name in (
+                (mesh16, sh16, 16, 8, 1, 1536, "pallas_a1_ulysses_qkv_c1536_q512_kv128_tb1536_tm128_fq8"),
+                (mesh16, sh16, 16, 8, 1, 2048, "pallas_a1_ulysses_qkv_c2048_q512_kv128_tb2048_tm128_fq8"),
+                (mesh8, sh8, 8, 16, 2, 1536, "pallas_a1_ulysses_qkv_c1536_q1024_kv256_tb1536_tm128_fq8"),
+                (mesh8, sh8, 8, 16, 2, 2048, "pallas_a1_ulysses_qkv_c2048_q1024_kv256_tb2048_tm128_fq8"),
+            ):
+                with self.subTest(qlocal_aot=(tp_deg, c_k)):
+                    qkv_c = h_q * 64 + 2 * h_kv * 64
+                    low = jax.jit(
+                        jax.shard_map(
+                            lambda x, wq, wqs, cs, sn, _hq=h_q, _hkv=h_kv: tuple(
+                                r[None]
+                                for r in kernel_a1.pallas_a1_ulysses_qkv_local(
+                                    x[0], wq[0], wqs[0], cs[0], sn[0],
+                                    h_q_local=_hq, h_kv_local=_hkv,
+                                    q_out_dtype=jnp.float8_e4m3fn,
+                                    q_exp_scale=float(SM_SCALE * LOG2E),
+                                )
+                            ),
+                            mesh=mesh_q, in_specs=(P("model"),) * 5,
+                            out_specs=(P("model"),) * 2, check_vma=False,
+                        )
+                    ).trace(
+                        jax.ShapeDtypeStruct((tp_deg, c_k, 8192), jnp.float8_e4m3fn, sharding=sh_q),
+                        jax.ShapeDtypeStruct((tp_deg, tp_deg, 8192, qkv_c), jnp.float8_e4m3fn, sharding=sh_q),
+                        jax.ShapeDtypeStruct((tp_deg, tp_deg, 1, qkv_c), jnp.float32, sharding=sh_q),
+                        jax.ShapeDtypeStruct((tp_deg, c_k, 128), jnp.float32, sharding=sh_q),
+                        jax.ShapeDtypeStruct((tp_deg, c_k, 128), jnp.float32, sharding=sh_q),
+                    ).lower(lowering_platforms=("tpu",))
+                    self.assertIn(exp_name, low.as_text("stablehlo"))
+                    self.assertGreater(low.compile().memory_analysis().generated_code_size_in_bytes, 0)
+
+            for mesh_p, sh_p, tp_deg, h_q, h_kv, c_tok, exp_tm in (
+                (mesh16, sh16, 16, 8, 1, 16384, 2048),
+                (mesh16, sh16, 16, 8, 1, 65536, 4096),
+                (mesh8, sh8, 8, 16, 2, 32768, 2048),
+                (mesh8, sh8, 8, 16, 2, 65536, 2048),
+            ):
+                with self.subTest(pack_aot=(tp_deg, c_tok)):
+                    low = jax.jit(
+                        jax.shard_map(
+                            lambda q2, kv2, _hq=h_q, _hkv=h_kv: tuple(
+                                r[None]
+                                for r in kernel_a1.pallas_pack_ulysses_qkv_for_rpa(
+                                    q2[0], kv2[0], h_q_local=_hq, h_kv_local=_hkv, tm=1024,
+                                )
+                            ),
+                            mesh=mesh_p, in_specs=(P("model"), P("model")),
+                            out_specs=(P("model"), P("model")), check_vma=False,
+                        )
+                    ).trace(
+                        jax.ShapeDtypeStruct((tp_deg, c_tok, h_q * 64), jnp.bfloat16, sharding=sh_p),
+                        jax.ShapeDtypeStruct((tp_deg, c_tok, 2 * h_kv * 64), jnp.float8_e4m3fn, sharding=sh_p),
+                    ).lower(lowering_platforms=("tpu",))
+                    self.assertIn(
+                        f"pallas_pack_ulysses_rpa_c{c_tok}_q{h_q * 64}_kv{2 * h_kv * 64}_tm{exp_tm}",
+                        low.as_text("stablehlo"),
+                    )
+                    self.assertGreater(low.compile().memory_analysis().generated_code_size_in_bytes, 0)
+
+        # 4. CPU Interpret 0-ULP parity for chunk_1way (h_sub=192,320 u32+1rsqrt) & async_a2a
+        devs = jax.devices("cpu")
+        self.assertGreaterEqual(len(devs), 16)
+        interp = pltpu.InterpretParams(
+            dma_execution_mode="eager",
+            detect_races=True,
+            uninitialized_memory="nan",
+        )
+        orig_pallas_call = pl.pallas_call
+        try:
+            def _interp_1way(*args, **kwargs):
+                kwargs["interpret"] = True
+                return orig_pallas_call(*args, **kwargs)
+
+            pl.pallas_call = _interp_1way
+            with mock.patch(
+                "jax.experimental.pallas.tpu.roll",
+                side_effect=lambda a, shift, axis: jnp.roll(a, shift=shift, axis=axis),
+            ):
+                for h_q, h_kv, h_sub in ((8, 1, 192), (16, 2, 192), (8, 1, 320), (16, 2, 320)):
+                    with self.subTest(oneway_interp=(h_kv, h_sub)):
+                        tp_d, k_dim = 2, 128
+                        n_dim = 2 * h_q * 64 + 2 * h_kv * 64
+                        k1, k2, k3 = jax.random.split(jax.random.PRNGKey(3800 + h_kv * 1000 + h_sub), 3)
+                        x3 = (jax.random.normal(k1, (tp_d, h_sub, k_dim), jnp.float32) * 0.4).astype(jnp.float8_e4m3fn)
+                        w = (jax.random.normal(k2, (k_dim, n_dim), jnp.float32) * 0.1).astype(jnp.float8_e4m3fn)
+                        wsc = jnp.ones((1, n_dim), jnp.float32) * 0.05
+                        ang = jax.random.uniform(k3, (tp_d, h_sub, 128), jnp.float32) * 3.14
+                        cs, sn = jnp.cos(ang), jnp.sin(ang)
+                        pre_outs = (
+                            jnp.zeros((tp_d, h_sub, h_q // 2, 2, 128), jnp.bfloat16),
+                            jnp.zeros((tp_d, h_sub, h_q * 64), jnp.bfloat16),
+                            jnp.zeros((tp_d, h_sub, 4, 128), jnp.float8_e4m3fn),
+                        )
+                        q0, g0, kv0 = kernel_a1.pallas_a1_chunk_1way(
+                            x3, w, wsc, cs, sn, pre_outs,
+                            t_shard=h_sub, row_off=0, h_q_local=h_q, h_kv_local=h_kv,
+                            rpa_layout=True, mode="all", tm=128,
+                        )
+                        q1, g1, kv1 = kernel_a1.pallas_a1_chunk_1way(
+                            x3, w, wsc, cs, sn, None,
+                            t_shard=h_sub, row_off=0, h_q_local=h_q, h_kv_local=h_kv,
+                            rpa_layout=True, mode="all", tm=128,
+                        )
+                        self.assertEqual(int(jnp.sum(q0.view(jnp.uint16) != q1.view(jnp.uint16))), 0)
+                        self.assertEqual(int(jnp.sum(g0.view(jnp.uint16) != g1.view(jnp.uint16))), 0)
+                        self.assertEqual(int(jnp.sum(kv0.view(jnp.uint8) != kv1.view(jnp.uint8))), 0)
+
+            def _interp_race(*args, **kwargs):
+                kwargs.setdefault("interpret", interp)
+                return orig_pallas_call(*args, **kwargs)
+
+            pl.pallas_call = _interp_race
+            q_es = float(SM_SCALE * LOG2E)
+            for label, tp_deg, c_k, h_q, h_kv, q_dt in (
+                ("tp16_c640_fp8", 16, 640, 8, 1, jnp.float8_e4m3fn),
+                ("tp16_c768_bf16", 16, 768, 8, 1, jnp.bfloat16),
+                ("tp8_c640_fp8", 8, 640, 16, 2, jnp.float8_e4m3fn),
+                ("tp8_c1024_fp8", 8, 1024, 16, 2, jnp.float8_e4m3fn),
+            ):
+                with self.subTest(a2a_interp=label):
+                    mesh = Mesh(np.array(devs[:tp_deg]), ("model",))
+                    q_sz, kv_c = h_q * 64, 2 * h_kv * 64
+                    qkv_c, n_dim = q_sz + kv_c, tp_deg * q_sz
+                    dim_k = 128
+                    k1, k2, k3, k4 = jax.random.split(jax.random.PRNGKey(3850 + tp_deg * 17 + c_k), 4)
+                    x = (jax.random.normal(k1, (tp_deg * c_k, dim_k), jnp.float32) * 0.4).astype(jnp.float8_e4m3fn)
+                    wq = (jax.random.normal(k2, (tp_deg, dim_k, qkv_c), jnp.float32) * 0.1).astype(jnp.float8_e4m3fn)
+                    wqs = jnp.ones((tp_deg, 1, qkv_c), jnp.float32) * 0.05
+                    wg = (jax.random.normal(k3, (dim_k, n_dim), jnp.float32) * 0.1).astype(jnp.float8_e4m3fn)
+                    wgs = jnp.ones((1, n_dim), jnp.float32) * 0.05
+                    ang = jax.random.uniform(k4, (tp_deg * c_k, 128), jnp.float32) * 3.14
+                    cs, sn = jnp.cos(ang), jnp.sin(ang)
+                    in_sp = (P("model", None), P(None, None, None), P(None, None, None), P(None, None), P(None, None), P("model", None), P("model", None))
+                    out_sp = (P("model", None, None), P("model", None, None), P("model", None))
+                    es_v = q_es if q_dt == jnp.float8_e4m3fn else None
+
+                    def _ref(x_, wq_, wqs_, wg_, wgs_, cs_, sn_):
+                        q_l, kv_l = kernel_a1.pallas_a1_ulysses_qkv_local(
+                            x_, wq_, wqs_, cs_, sn_, h_q_local=h_q, h_kv_local=h_kv,
+                            q_out_dtype=q_dt, q_exp_scale=es_v, has_rope=True,
+                        )
+                        return (
+                            lax.all_to_all(q_l, "model", split_axis=0, concat_axis=0, tiled=False),
+                            lax.all_to_all(kv_l, "model", split_axis=0, concat_axis=0, tiled=False),
+                            kernel_a1.pallas_ulysses_local_gate(x_, wg_, wgs_),
+                        )
+
+                    def _cand(x_, wq_, wqs_, wg_, wgs_, cs_, sn_):
+                        return kernel_a1.pallas_a1_ulysses_qkv_gate_async_a2a(
+                            x_, wq_, wqs_, wg_, wgs_, cs_, sn_,
+                            h_q_local=h_q, h_kv_local=h_kv, q_out_dtype=q_dt,
+                            q_exp_scale=es_v, has_rope=True, tp_axis="model",
+                        )
+
+                    q0, kv0, g0 = jax.shard_map(_ref, mesh=mesh, in_specs=in_sp, out_specs=out_sp, check_vma=False)(x, wq, wqs, wg, wgs, cs, sn)
+                    q1, kv1, g1 = jax.shard_map(_cand, mesh=mesh, in_specs=in_sp, out_specs=out_sp, check_vma=False)(x, wq, wqs, wg, wgs, cs, sn)
+                    q_v = jnp.uint8 if q_dt == jnp.float8_e4m3fn else jnp.uint16
+                    self.assertEqual(int(jnp.sum(q0.view(q_v) != q1.view(q_v))), 0)
+                    self.assertEqual(int(jnp.sum(kv0.view(jnp.uint8) != kv1.view(jnp.uint8))), 0)
+                    self.assertEqual(float(jnp.max(jnp.abs(g0.astype(jnp.float32) - g1.astype(jnp.float32)))), 0.0)
         finally:
             pl.pallas_call = orig_pallas_call
 
