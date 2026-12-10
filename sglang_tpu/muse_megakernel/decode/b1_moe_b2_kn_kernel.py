@@ -2432,18 +2432,25 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         )
         kn_kw = {}
         if hasattr(base_cfg, "nc1024_small_m"):
-            # Wave-106: B=128 BF16 uses nc1024_small_m=False on TP=8 (all ctx: -343.2 us 1K,
-            # -123.9 us 8K, -17.6 us & -200.5 KB 256K -> <4096 KB) and TP=16 1K (pps<=5, with
-            # u4g2 + SWA b4s3: -196.1 us -568.5 KB -> 4067 KB); TP=16 >=8K keeps nc1024_small_m=True
-            # (+u4g2: -261.6 us 8K, -167.4 us 256K). Guard off on W4A8 (lhs_fp8) & other batches.
+            # Wave-106/107: B=128 uses nc1024_small_m=False on TP=8 BF16 (all ctx: -343.2 us 1K,
+            # -123.9 us 8K, -17.6 us & -200.5 KB 256K -> <4096 KB), TP=16 BF16 1K (pps<=5, with
+            # u4g2 + SWA b4s3: -196.1 us -568.5 KB -> 4067 KB), and TP=8 W4A8 (lhs_fp8) 8K
+            # (5 < pps < 64: -107.2..-124.8 us 11/15, -193.5 KB); TP=16 >=8K BF16, TP=8 W4A8
+            # 1K/LC, TP=16 W4A8, and other batches stay nc1024_small_m=True.
             pps_chk_nc = max(
                 int(page_indices_swa.shape[0]), int(page_indices_full.shape[0])
             ) // max(1, int(kv_lens.shape[0]))
+            is_w4a8_nc = bool(getattr(base_cfg, "lhs_fp8", False))
             b128_nc_off = (
                 rows == 128
                 and scale_block_kn >= 256
-                and (not bool(getattr(base_cfg, "lhs_fp8", False)))
-                and (world_size == 8 or (world_size == 16 and pps_chk_nc <= 5))
+                and (
+                    (
+                        (not is_w4a8_nc)
+                        and (world_size == 8 or (world_size == 16 and pps_chk_nc <= 5))
+                    )
+                    or (is_w4a8_nc and world_size == 8 and (5 < pps_chk_nc < 64))
+                )
             )
             kn_kw["nc1024_small_m"] = not b128_nc_off
         if (
@@ -2678,7 +2685,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         plan_ful = _resolve_ful_plan(False)
 
     def _has_slot_override(rm_str: str) -> bool:
-        for tok in rm_str.split(","):
+        for tok in rm_str.replace("_", ",").replace("-", ",").split(","):
             tl = tok.strip().lower()
             if (len(tl) >= 2 and tl[0] == "s" and tl[1:].isdigit()) or tl.startswith("slots"):
                 return True
@@ -2743,6 +2750,26 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 bool(pg_ful_stride > 0),
                 mode_override=(f"{rpa_mode_str_ful},s3" if rpa_mode_str_ful else "s3"),
             )
+    elif (
+        world_size == 8
+        and 32 <= rows <= 64
+        and kv_pack_dense2
+        and pps_ful >= 500
+        and pg_ful_stride == 0
+        and sh_grp_ful == 0
+        and (not _has_slot_override(rpa_mode_str_ful))
+        and plan_ful["cfg"].loop_kind == "ring4k"
+        and plan_ful["cfg"].chunk_sz == 8192
+        and plan_ful["cfg"].num_slots == 2
+        and plan_ful["cfg"].ring_group_size == 4
+    ):
+        # Wave-107: TP=8 D2 B in [32, 64] 256K (pps_ful>=500) ring4k c8192 s=2,g=4 splits
+        # scope-2/3 (>12 MiB bkv); appending ,s3 switches to unsplit s=3,g=2 (-305..-306.5 KB IMEM,
+        # -1,454.3 us B=32 & -2,961.1..-3,026.7 us B=64 15/15 0-ULP; 128K pps<500 & c4096 stay off).
+        plan_ful = _resolve_ful_plan(
+            False,
+            mode_override=(f"{rpa_mode_str_ful},s3" if rpa_mode_str_ful else "s3"),
+        )
     pg_swa_input_hbm = pg_swa_stride > 0
     pg_swa_in_hbm = (pg_swa_stride > 0) and (not use_swa_compact)
     pg_ful_in_hbm = pg_ful_stride > 0
