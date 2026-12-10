@@ -14,6 +14,7 @@ def install_runtime_patches() -> None:
         hunyuan_image3,
         lingbot_video_moe,
         noise,
+        nomas,
         qwen_image,
         qwen_image21,
         rope,
@@ -60,6 +61,7 @@ def install_runtime_patches() -> None:
         from sglang_tpu.multimodal_gen import hooks
 
         hooks.require_h3_megakernel_hooks()
+    nomas.install()
 
 
 def _wants_ulysses_overlap_flags() -> bool:
