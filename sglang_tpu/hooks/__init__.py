@@ -103,6 +103,7 @@ from sglang_tpu.hooks.moe_topk import (
     register_router_topk,
 )
 from sglang_tpu.hooks.mtp_fusion_proj import shard_nextn_eh_proj
+from sglang_tpu.hooks.muse_eplb import run_muse_eplb
 from sglang_tpu.hooks.padded_logits_sampling import (
     hook_specs as padded_logits_sampling_hooks,
 )
@@ -177,6 +178,11 @@ HOOKS: list[tuple] = [
         "sglang.srt.state_capturer.routed_experts.RoutedExpertsCapturer.on_forward_end",
         skip_readback_without_host_cache,
         HookType.AROUND,
+    ),
+    (
+        "sglang.srt.model_executor.model_runner.ModelRunner.forward",
+        run_muse_eplb,
+        HookType.AFTER,
     ),
     (
         "sglang.srt.layers.attention.attention_registry.attn_backend_wrapper",
