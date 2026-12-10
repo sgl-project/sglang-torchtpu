@@ -1477,7 +1477,11 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
             p_step = 256 if d_fast_dma else slab_w
             p34_r_blk = (
                 64
-                if (tok_tile_eff == 128 and d_fast_dma and use_blk_fp8_unpool)
+                if (
+                    tok_tile_eff == 128
+                    and d_fast_dma
+                    and (use_blk_fp8_unpool or not emit_static_fp8_attn_in)
+                )
                 else tok_tile_eff
             )
             sq_parts = []
@@ -1584,11 +1588,13 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                             448.0,
                         ).astype(jnp.float8_e4m3fn)
             else:
-                for rb0 in range(0, tok_tile_eff, p34_r_blk):
-                    rb1 = rb0 + p34_r_blk
+                p4_r_blk = 32 if (tok_tile_eff == 128 and d_fast_dma) else p34_r_blk
+                p4_step = 1024 if (tok_tile_eff == 128 and d_fast_dma) else p_step
+                for rb0 in range(0, tok_tile_eff, p4_r_blk):
+                    rb1 = rb0 + p4_r_blk
                     ir_n = inv_rms_next[rb0:rb1, :]
-                    for c0 in range(0, h_dim, p_step):
-                        c1 = c0 + p_step
+                    for c0 in range(0, h_dim, p4_step):
+                        c1 = c0 + p4_step
                         new_s = fw_buf_ref[rb0:rb1, c0:c1]
                         next_in_out_ref[rb0:rb1, c0:c1] = (
                             new_s * ir_n * vecs_ref[4:5, c0:c1]
