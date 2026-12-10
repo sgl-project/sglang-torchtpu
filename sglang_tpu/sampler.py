@@ -632,7 +632,8 @@ class TpuSampler(Sampler):
                     token_ids_logprobs,
                     positions,
                 )
-                # The base sampler writes the probs over the logits in place.
+                # Core sampler_softmax(..., out=logits) leaves the probs here;
+                # test_matches_the_full_vocabulary_log fails if upstream changes it.
                 probs = logits_output.next_token_logits
                 LogprobResult(
                     token_logprobs=_sampled_token_logprobs(
