@@ -76,7 +76,7 @@ def _fake_pb2_modules(engine_cls=None) -> dict[str, types.ModuleType]:
 
 class TestUnifiedRaidenPD(RaidenRendezvousTestCase):
     def _unified(self, mgr, pool: TpuUnifiedSWAKVPool, *, chunked: bool = False):
-        mgr._unified_swa_pool, mgr.kv_layout = pool, UNIFIED_SWA_KV_LAYOUT
+        mgr._unified_swa_pool, mgr.raiden_kv_layout = pool, UNIFIED_SWA_KV_LAYOUT
         mgr._kv_caches = pool.kv_pool.page_buffers()
         mgr._deferred_ack_targets, mgr._staging_outstanding = {}, {}
         mgr._deferred_ack_poisoned_rooms, mgr.deferred_bootstrap = set(), None
@@ -129,7 +129,7 @@ class TestUnifiedRaidenPD(RaidenRendezvousTestCase):
                 m_swa = pool.layout.num_swa_groups
                 self.assertEqual(len(built), 1)
                 self.assertIsNone(m._swa_engine)
-                self.assertEqual(m.kv_layout, UNIFIED_SWA_KV_LAYOUT)
+                self.assertEqual(m.raiden_kv_layout, UNIFIED_SWA_KV_LAYOUT)
                 self.assertEqual(built[0]["max_blocks"], 8 + 2 * m_swa)
                 self.assertEqual(m.state_item_lens_sum, m_swa * m.kv_item_lens_sum)
 
@@ -231,7 +231,7 @@ class TestUnifiedRaidenPD(RaidenRendezvousTestCase):
         for via_chunk in (False, True):
             pre = self._unified(self._prefill(), pool, chunked=via_chunk)
             dec = self._unified(self._decode(), pool, chunked=via_chunk)
-            pre.kv_layout = PER_LAYER_KV_LAYOUT
+            pre.raiden_kv_layout = PER_LAYER_KV_LAYOUT
             room = 8130 + int(via_chunk)
             dec.request_status[room] = KVPoll.WaitingForInput
             dec.register_decode_request(
