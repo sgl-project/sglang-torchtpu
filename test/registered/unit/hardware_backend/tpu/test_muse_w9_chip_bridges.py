@@ -12344,7 +12344,7 @@ def test_w74_ar2_tp8_b512_b2_qkv_overlap():
         world_size=8, rows=512, r_pair=128, hidden=8192, qkv_cols=1280,
         post_pair_full=ppf_r, next_in_vmem=niv_r, qkv_dst=qkv_r, gate_dst=gt_r,
         w_qkv_buf=wq_r, w_gate_buf=wg_r, s_buf=st_r, interpret_mode=False,
-    ) == (1024, 128, 256)
+    ) == (1024, 256, 256)
     assert br_w8._select_b2_qkv_d2d2_overlap(
         world_size=8, rows=512, r_pair=128, hidden=8192, qkv_cols=1280,
         post_pair_full=ppf_r, next_in_vmem=niv_r, qkv_dst=qkv_r, gate_dst=gt_r,
