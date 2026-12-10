@@ -349,17 +349,17 @@ def pallas_fp8_lm_head_softcap(
 ) -> jax.Array:
     """Fused Pallas FP8 LM Head + `* 0.17677669529663687` + FP32 `20.0 * tanh(x / 20.0)`.
 
-    Pads `B` to a multiple of 8 rows (`m_pad >= 8`) if needed so TPU MXU tiles align cleanly,
-    keeps `x_bf16` resident in VMEM (`pl.BlockSpec((m_pad, 8192), lambda j: (0, 0))`),
-    streams `w_lm_fp8 [8192, V_shard]` in `(8192, tn)` tiles (defaulting to `tn=1024` when
-    `m_pad <= 384` and `V_shard % 1024 == 0`, else `512`), and fuses the logit scale
-    and `tanh` softcap in VREGs before writing `fp32[B, V_shard]` to HBM.
+    Pads `B` to a multiple of 8 rows (`m_pad >= 8`) for TPU MXU alignment. Uses 1D
+    `v_shard // tn` grid for `m_pad <= 512` (or unaligned `m_pad <= 1024`), 2D
+    `(m_pad // bm, v_shard // tn)` grid (`bm in (512, 384)`) for `m_pad > 512` to avoid
+    VMEM OOMs at `m_pad >= 1536`, and splits unaligned large batches (`m_pad > 1024`)
+    into a 2D `bm=512` head plus a 1D tail so padding never adds wasted MXU work.
     """
     b_orig, h_dim = x_bf16.shape
     _, v_shard = w_lm_fp8.shape
     m_pad = max(8, ((b_orig + 7) // 8) * 8)
     if tn is None:
-        if m_pad <= 384 and v_shard >= 1024 and v_shard % 1024 == 0:
+        if (m_pad <= 384 or m_pad >= 512) and v_shard >= 1024 and v_shard % 1024 == 0:
             eff_tn = 1024
         elif v_shard >= 512 and v_shard % 512 == 0:
             eff_tn = 512
@@ -367,10 +367,6 @@ def pallas_fp8_lm_head_softcap(
             eff_tn = v_shard
     else:
         eff_tn = tn
-    if m_pad > b_orig:
-        x_in = jnp.pad(x_bf16, ((0, m_pad - b_orig), (0, 0)))
-    else:
-        x_in = x_bf16
 
     combined_scale_const = LM_HEAD_SCALE / LOGIT_CAP
 
@@ -380,24 +376,73 @@ def pallas_fp8_lm_head_softcap(
         scaled = raw * (s_ref[...] * combined_scale_const)
         o_ref[...] = LOGIT_CAP * jnp.tanh(scaled)
 
-    out_padded = pl.pallas_call(
-        _lm_head_kernel,
-        grid=(v_shard // eff_tn,),
-        in_specs=[
-            pl.BlockSpec((m_pad, h_dim), lambda j: (0, 0)),
-            pl.BlockSpec((h_dim, eff_tn), lambda j: (0, j)),
-            pl.BlockSpec((1, eff_tn), lambda j: (0, j)),
-        ],
-        out_specs=pl.BlockSpec((m_pad, eff_tn), lambda j: (0, j)),
-        out_shape=jax.ShapeDtypeStruct((m_pad, v_shard), jnp.float32),
-        compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("parallel",),
-            vmem_limit_bytes=vmem_limit_mb * (1 << 20),
-            disable_bounds_checks=True,
-        ),
-        name=f"pallas_fp8_lm_head_softcap_m{m_pad}_tn{eff_tn}",
-    )(x_in, w_lm_fp8, w_lm_scale_2d)
-    return out_padded[:b_orig]
+    eff_vmem_mb = (
+        max(vmem_limit_mb, 62)
+        if (eff_tn >= 1024 and m_pad > 640)
+        else (max(vmem_limit_mb, 48) if (eff_tn >= 1024 and m_pad >= 512) else vmem_limit_mb)
+    )
+    if m_pad <= 512 or (
+        m_pad <= 1024 and m_pad % 512 != 0 and m_pad % 384 != 0
+    ):
+        x_in = jnp.pad(x_bf16, ((0, m_pad - b_orig), (0, 0))) if m_pad > b_orig else x_bf16
+        out_padded = pl.pallas_call(
+            _lm_head_kernel,
+            grid=(v_shard // eff_tn,),
+            in_specs=[
+                pl.BlockSpec((m_pad, h_dim), lambda j: (0, 0)),
+                pl.BlockSpec((h_dim, eff_tn), lambda j: (0, j)),
+                pl.BlockSpec((1, eff_tn), lambda j: (0, j)),
+            ],
+            out_specs=pl.BlockSpec((m_pad, eff_tn), lambda j: (0, j)),
+            out_shape=jax.ShapeDtypeStruct((m_pad, v_shard), jnp.float32),
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("parallel",),
+                vmem_limit_bytes=eff_vmem_mb * (1 << 20),
+                disable_bounds_checks=True,
+            ),
+            name=f"pallas_fp8_lm_head_softcap_m{m_pad}_tn{eff_tn}",
+        )(x_in, w_lm_fp8, w_lm_scale_2d)
+        return out_padded[:b_orig]
+
+    bm = (
+        512
+        if (m_pad % 512 == 0 or (512 - m_pad % 512) <= 64)
+        else (384 if m_pad % 384 == 0 else None)
+    )
+    if bm is not None:
+        m_pad_2d = ((b_orig + bm - 1) // bm) * bm
+        x_in = (
+            jnp.pad(x_bf16, ((0, m_pad_2d - b_orig), (0, 0)))
+            if m_pad_2d > b_orig
+            else x_bf16
+        )
+        out_padded = pl.pallas_call(
+            _lm_head_kernel,
+            grid=(m_pad_2d // bm, v_shard // eff_tn),
+            in_specs=[
+                pl.BlockSpec((bm, h_dim), lambda i, j: (i, 0)),
+                pl.BlockSpec((h_dim, eff_tn), lambda i, j: (0, j)),
+                pl.BlockSpec((1, eff_tn), lambda i, j: (0, j)),
+            ],
+            out_specs=pl.BlockSpec((bm, eff_tn), lambda i, j: (i, j)),
+            out_shape=jax.ShapeDtypeStruct((m_pad_2d, v_shard), jnp.float32),
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("parallel", "parallel"),
+                vmem_limit_bytes=eff_vmem_mb * (1 << 20),
+                disable_bounds_checks=True,
+            ),
+            name=f"pallas_fp8_lm_head_softcap_bm{bm}_m{m_pad_2d}_tn{eff_tn}",
+        )(x_in, w_lm_fp8, w_lm_scale_2d)
+        return out_padded[:b_orig]
+
+    n_full = (b_orig // 512) * 512
+    head_out = pallas_fp8_lm_head_softcap(
+        x_bf16[:n_full], w_lm_fp8, w_lm_scale_2d, tn=eff_tn, vmem_limit_mb=eff_vmem_mb
+    )
+    tail_out = pallas_fp8_lm_head_softcap(
+        x_bf16[n_full:], w_lm_fp8, w_lm_scale_2d, tn=eff_tn, vmem_limit_mb=eff_vmem_mb
+    )
+    return jnp.concatenate([head_out, tail_out], axis=0)
 
 
 def exit_unfused_full_t(
@@ -1331,7 +1376,11 @@ def sp_entry_col_a2a(
                     col_chunk_size=1024 if (h_col % 1024 == 0 and t_total >= 16384) else 512,
                     unpack_col_chunk=(
                         256
-                        if (t_total in (2048, 4096) and h_col >= 256 and h_col % 256 == 0)
+                        if (
+                            t_total in (2048, 4096, 8192)
+                            and h_col >= 256
+                            and h_col % 256 == 0
+                        )
                         else 128
                     ),
                 )
@@ -1484,15 +1533,28 @@ def pallas_ulysses_xor_a2a_gate_wo_ck64(
             f"q_3d={q_3d.shape}, gate_2d={gate_2d.shape}, wo_fp8={wo_fp8.shape}, wo_scale_2d={wo_scale_2d.shape}"
         )
 
-    k_sub = q_local
+    use_pair = tp_deg == 16 and q_local == 512
+    k_sub = 1024 if use_pair else q_local
     bn = n_dim
-    sub_n = 1024 if (bn >= 1024 and bn % 1024 == 0) else 512
+    sub_n = (
+        2048
+        if (use_pair and bn >= 2048 and bn % 2048 == 0)
+        else (1024 if (bn >= 1024 and bn % 1024 == 0) else 512)
+    )
     bm = 64
     fp8_max = 448.0
+    n_k_steps = 8 if use_pair else tp_deg
     d_order = jnp.asarray(
-        (0, 1, 2, 4, 8, 3, 5, 6, 9, 10, 12, 7, 11, 13, 14, 15)
-        if tp_deg == 16
-        else (0, 1, 2, 4, 3, 5, 6, 7),
+        (
+            (0, 1, 2, 3, 4, 5, 8, 9, 6, 7, 10, 11, 12, 13, 14, 15),
+            (0, 1, 2, 3, 8, 9, 4, 5, 10, 11, 6, 7, 12, 13, 14, 15),
+        )
+        if use_pair
+        else (
+            (0, 1, 2, 4, 8, 3, 5, 6, 9, 10, 12, 7, 11, 13, 14, 15)
+            if tp_deg == 16
+            else (0, 1, 2, 4, 3, 5, 6, 7)
+        ),
         dtype=jnp.int32,
     )
 
@@ -1515,8 +1577,13 @@ def pallas_ulysses_xor_a2a_gate_wo_ck64(
         out_sem,
     ):
         me = lax.axis_index(tp_axis).astype(jnp.int32)
+        c_bit = me & jnp.int32(1)
+        is_odd = c_bit == jnp.int32(1)
 
         def _step_k0(step_idx):
+            if use_pair:
+                p0 = lax.bitwise_xor(me, d_smem[c_bit, 2 * step_idx])
+                return lax.bitwise_and(p0, jnp.int32(-2)) * q_local
             return lax.bitwise_xor(me, d_smem[step_idx]) * q_local
 
         barrier = pltpu.get_barrier_semaphore()
@@ -1535,12 +1602,18 @@ def pallas_ulysses_xor_a2a_gate_wo_ck64(
             src_hbm.at[pl.ds(me, 1), :, :], recv_vmem.at[pl.ds(0, 1), :, :], rsems.at[0]
         ).start()
         for slot in range(1, tp_deg):
-            peer = lax.bitwise_xor(me, d_smem[slot])
+            if use_pair:
+                d_val = d_smem[c_bit, slot]
+                peer = lax.bitwise_xor(me, d_val)
+                r_idx = d_val
+            else:
+                peer = lax.bitwise_xor(me, d_smem[slot])
+                r_idx = slot
             pltpu.make_async_remote_copy(
                 src_ref=src_hbm.at[pl.ds(peer, 1), :, :],
-                dst_ref=recv_vmem.at[pl.ds(slot, 1), :, :],
-                send_sem=ssems.at[slot],
-                recv_sem=rsems.at[slot],
+                dst_ref=recv_vmem.at[pl.ds(r_idx, 1), :, :],
+                send_sem=ssems.at[r_idx],
+                recv_sem=rsems.at[r_idx],
                 device_id={tp_axis: peer},
             ).start()
 
@@ -1554,7 +1627,7 @@ def pallas_ulysses_xor_a2a_gate_wo_ck64(
             cur = lax.rem(slot, 2)
             nxt = lax.rem(slot + 1, 2)
 
-            @pl.when(slot + 1 < tp_deg)
+            @pl.when(slot + 1 < n_k_steps)
             def _prefetch_nxt():
                 nk0 = _step_k0(slot + 1)
                 pltpu.make_async_copy(
@@ -1564,21 +1637,43 @@ def pallas_ulysses_xor_a2a_gate_wo_ck64(
                     g_hbm.at[:, pl.ds(nk0, k_sub)], g_buf.at[nxt, :, :], g_sems.at[nxt]
                 ).start()
 
-            pltpu.make_async_copy(
-                recv_vmem.at[pl.ds(slot, 1), :, :],
-                recv_vmem.at[pl.ds(slot, 1), :, :],
-                rsems.at[slot],
-            ).wait()
+            if use_pair:
+                s0 = d_smem[c_bit, 2 * slot]
+                s1 = d_smem[c_bit, 2 * slot + 1]
+                pltpu.make_async_copy(
+                    recv_vmem.at[pl.ds(s0, 1), :, :],
+                    recv_vmem.at[pl.ds(s0, 1), :, :],
+                    rsems.at[s0],
+                ).wait()
+                pltpu.make_async_copy(
+                    recv_vmem.at[pl.ds(s1, 1), :, :],
+                    recv_vmem.at[pl.ds(s1, 1), :, :],
+                    rsems.at[s1],
+                ).wait()
+            else:
+                pltpu.make_async_copy(
+                    recv_vmem.at[pl.ds(slot, 1), :, :],
+                    recv_vmem.at[pl.ds(slot, 1), :, :],
+                    rsems.at[slot],
+                ).wait()
             pltpu.make_async_copy(
                 g_buf.at[cur, :, :], g_hbm.at[:, pl.ds(cur_k0, k_sub)], g_sems.at[cur]
             ).wait()
             pltpu.make_async_copy(
                 w_buf.at[cur, :, :], w_hbm.at[pl.ds(cur_k0, k_sub), :], w_sems.at[cur]
             ).wait()
-            g_sig = jax.nn.sigmoid(g_buf[cur, :, :].astype(jnp.float32)).astype(jnp.bfloat16)
-            prod = (
-                g_sig * recv_vmem[slot, :, :].astype(jnp.bfloat16)
-            ).astype(jnp.float32)
+            g_sig = jax.nn.sigmoid(g_buf[cur, :, :].astype(jnp.float32)).astype(
+                jnp.bfloat16
+            )
+            if use_pair:
+                r0 = recv_vmem[s0, :, :].astype(jnp.bfloat16)
+                r1 = recv_vmem[s1, :, :].astype(jnp.bfloat16)
+                r_full = jnp.concatenate(
+                    [lax.select(is_odd, r1, r0), lax.select(is_odd, r0, r1)], axis=1
+                )
+            else:
+                r_full = recv_vmem[slot, :, :].astype(jnp.bfloat16)
+            prod = (g_sig * r_full).astype(jnp.float32)
             q_fp8 = jnp.clip(prod, -fp8_max, fp8_max).astype(jnp.float8_e4m3fn)
             for c0 in range(0, bn, sub_n):
                 c1 = c0 + sub_n
@@ -1587,18 +1682,21 @@ def pallas_ulysses_xor_a2a_gate_wo_ck64(
                 )
             return None
 
-        lax.fori_loop(0, tp_deg, _k_body, None)
+        lax.fori_loop(0, n_k_steps, _k_body, None)
         for c0 in range(0, bn, sub_n):
             c1 = c0 + sub_n
             sc_tile = w_sc_ref[:, c0:c1] * act_sc_f32
             out_buf[:, c0:c1] = (acc_vmem[:, c0:c1] * sc_tile).astype(jnp.bfloat16)
         pltpu.make_async_copy(out_buf, out_hbm, out_sem).start()
         for slot in range(1, tp_deg):
-            peer = lax.bitwise_xor(me, d_smem[slot])
+            r_idx = d_smem[c_bit, slot] if use_pair else slot
+            peer = lax.bitwise_xor(
+                me, d_smem[c_bit, slot] if use_pair else d_smem[slot]
+            )
             pltpu.make_async_copy(
                 src_hbm.at[pl.ds(peer, 1), :, :],
                 src_hbm.at[pl.ds(peer, 1), :, :],
-                ssems.at[slot],
+                ssems.at[r_idx],
             ).wait()
         pltpu.make_async_copy(out_buf, out_hbm, out_sem).wait()
 
