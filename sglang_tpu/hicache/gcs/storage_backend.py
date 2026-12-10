@@ -36,6 +36,10 @@ from .reaper import (
 logger = logging.getLogger(__name__)
 
 _MAX_REMEMBERED_KEYS = 500_000
+# One lookup makes a few probe calls in a row. Once it has run this long the bucket is not
+# answering, and the rest of the lookup is a miss instead of more waiting. A healthy
+# lookup takes milliseconds. The value matches the client's deadline for one probe call.
+_LOOKUP_BUDGET_S = 10.0
 
 
 class HiCacheGCS(HiCacheStorage):
@@ -117,6 +121,9 @@ class HiCacheGCS(HiCacheStorage):
             lookback_hours * 3600, self._time_bucket_secs, self._recent_buckets
         )
         self._now = time.time
+        self._monotonic = time.monotonic
+        # Deadline of the lookup that runs on the current thread.
+        self._lookup = threading.local()
         # Bucket that holds each key found by the last lookup; reads go straight there.
         self._time_bucket_by_key = {}
         self._reaper = None
@@ -282,6 +289,13 @@ class HiCacheGCS(HiCacheStorage):
         return self.batch_set([key], [value])
 
     def _collect_existing_component_keys(self, keys, pool_transfers=None):
+        """Returns the stored objects among those a lookup needs, and whether the lookup
+        probed every window of the stored FULL prefix.
+
+        A full hit probes only the last window, so it knows nothing about shorter
+        prefixes. Every other lookup probes each window up to the first missing page.
+        """
+        windows_known = True
         if (
             pool_transfers
             and len(pool_transfers) == 1
@@ -305,18 +319,16 @@ class HiCacheGCS(HiCacheStorage):
                 ):
                     for name in full:
                         self._remember_bucket(name, last_bucket)
-                    return {f"{key}.bin" for key in full + tail}
+                    return {f"{key}.bin" for key in full + tail}, False
             existing = self._existing_gcs_components(full + tail)
             # A full hit needs only the last window. For a partial hit, the
             # caller searches earlier windows up to the first missing KV page.
             end = next(
                 (i for i, name in enumerate(full) if name not in existing), len(keys)
             )
-            if (
-                start
-                and end
-                and (end < len(keys) or not all(name in existing for name in tail))
-            ):
+            full_hit = end == len(keys) and all(name in existing for name in tail)
+            windows_known = not full_hit
+            if start and end and not full_hit:
                 earlier = [
                     self._get_component_key(key, transfer.name)
                     for key in keys[: min(start, end)]
@@ -338,7 +350,7 @@ class HiCacheGCS(HiCacheStorage):
                     for k in keys
                 ]
             )
-        return {f"{key}.bin" for key in existing}
+        return {f"{key}.bin" for key in existing}, windows_known
 
     def _existing_gcs_components(self, suffixed, *, sparse=False, oldest=None):
         if not suffixed:
@@ -371,6 +383,8 @@ class HiCacheGCS(HiCacheStorage):
         ]
         if not pairs:
             return {}
+        if self._monotonic() > getattr(self._lookup, "deadline", math.inf):
+            raise TimeoutError("the lookup ran out of time")
         flags = self._client.batch_exists(
             [self._gcs_object_key(k, b) for k, b in pairs]
         )
@@ -533,18 +547,14 @@ class HiCacheGCS(HiCacheStorage):
         pool_transfers: Optional[List[PoolTransfer]] = None,
         extra_info: Optional[HiCacheStorageExtraInfo] = None,
     ) -> PoolTransferResult:
-        existing_files = self._collect_existing_component_keys(keys, pool_transfers)
+        self._lookup.deadline = self._monotonic() + _LOOKUP_BUDGET_S
+        existing_files, windows_known = self._collect_existing_component_keys(
+            keys, pool_transfers
+        )
 
         def has_component(page_idx: int, name: str) -> bool:
             return (
                 f"{self._get_component_key(keys[page_idx], name)}.bin" in existing_files
-            )
-
-        def has_window(transfer: PoolTransfer, end: int) -> bool:
-            window = len(transfer.keys or ()) or 1
-            return all(
-                has_component(i, transfer.name)
-                for i in range(max(0, end - window), end)
             )
 
         # Longest contiguous KV prefix present in storage.
@@ -558,38 +568,36 @@ class HiCacheGCS(HiCacheStorage):
         )
 
         hit_count: dict[str, int] = {PoolName.KV: kv_pages} if kv_pages else {}
-        final_pages = kv_pages
+        # Prefix lengths, in pages, that every pool can restore.
+        restorable = list(range(1, kv_pages + 1))
 
         for transfer in pool_transfers or []:
-            if final_pages == 0:
+            if not restorable:
                 break
             name = transfer.name
+            stored = [has_component(i, name) for i in range(kv_pages)]
             if transfer.hit_policy == PoolHitPolicy.ALL_PAGES:
-                boundary = next(
-                    (i for i in range(kv_pages) if not has_component(i, name)), kv_pages
-                )
-            else:  # trailing_pages
-                boundary = 0
-                for prefix_len in range(kv_pages, 0, -1):
-                    if has_window(transfer, prefix_len):
-                        boundary = prefix_len
-                        break
+                boundary = next((i for i, ok in enumerate(stored) if not ok), kv_pages)
+                served = set(range(1, boundary + 1))
+            else:  # trailing_pages: the whole window that ends at the prefix
+                window = len(transfer.keys or ()) or 1
+                served = {
+                    end
+                    for end in range(1, kv_pages + 1)
+                    if all(stored[max(0, end - window) : end])
+                }
+                boundary = max(served, default=0)
             if boundary:
                 hit_count[name] = boundary
-            final_pages = min(final_pages, boundary)
+            restorable = [pages for pages in restorable if pages in served]
 
-        # A shorter endpoint chosen by another pool may fall in a gap
-        # between published trailing windows. Recheck against the same listing.
-        if final_pages and len(pool_transfers or ()) > 1:
-            windows = [
-                t
-                for t in pool_transfers
-                if t.hit_policy == PoolHitPolicy.TRAILING_PAGES
-            ]
-            while final_pages and not all(has_window(t, final_pages) for t in windows):
-                final_pages -= 1
-
-        return PoolTransferResult(final_pages, hit_count)
+        final_pages = restorable[-1] if restorable else 0
+        # Each rank holds its own shard, so core intersects these lengths across ranks. A
+        # full hit leaves them out: core then assumes every shorter prefix restores too,
+        # which lets it settle on the longest length a rank with a partial hit reports.
+        return PoolTransferResult(
+            final_pages, hit_count, restorable if windows_known else None
+        )
 
     def exists(self, key: str) -> bool:
         return self.batch_exists([key]) == 1
@@ -599,6 +607,7 @@ class HiCacheGCS(HiCacheStorage):
     ) -> int:
         if not keys:
             return 0
+        self._lookup.deadline = self._monotonic() + _LOOKUP_BUDGET_S
         suffixed = [self._get_suffixed_key(k) for k in keys]
         # No last-page shortcut: the scheduler commits to this length before it reads,
         # so a hole left by a partial write batch would fail the request.

@@ -405,23 +405,33 @@ impl GcsClient {
             .then(|| sched::BatchStats::new(n).map(Arc::new))
             .flatten();
         self.runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + self.inner.page_batch_timeout;
             let mut join_set = tokio::task::JoinSet::new();
             for (idx, (key, (dst, size))) in keys.into_iter().zip(reads).enumerate() {
                 let client = self.clone();
                 let stats = stats.clone();
                 join_set.spawn(async move {
-                    // The budget is shared with every other read call of the client.
-                    let _permit = client
-                        .inner
-                        .read_budget
-                        .clone()
-                        .acquire_owned()
+                    let read = async {
+                        // The budget is shared with every other read call of the client.
+                        let _permit = client
+                            .inner
+                            .read_budget
+                            .clone()
+                            .acquire_owned()
+                            .await
+                            .unwrap();
+                        client
+                            .read_bounded(&key, &dst, size, stats.as_deref())
+                            .await
+                            == Ok(size)
+                    };
+                    // One deadline for the whole batch, the wait for a budget slot
+                    // included: reads queued behind stalled ones end with the batch
+                    // instead of each starting a timeout of its own. Dropping `read`
+                    // stops every write to `dst`, as in `read_bounded`.
+                    let ok = tokio::time::timeout_at(deadline, read)
                         .await
-                        .unwrap();
-                    let ok = client
-                        .read_bounded(&key, &dst, size, stats.as_deref())
-                        .await
-                        == Ok(size);
+                        .unwrap_or(false);
                     (idx, ok)
                 });
             }

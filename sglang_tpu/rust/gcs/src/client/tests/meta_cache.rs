@@ -25,6 +25,24 @@ fn metadata_retention_expired_answer_requeries_remote_metadata() {
     assert_eq!(client.batch_exists(vec!["page".into()]), vec![false]);
 }
 
+/// A probe that never answers is a miss when the batch deadline passes; it does not hold
+/// the batch for its own timeout and retries.
+#[test]
+fn stalled_existence_probes_end_at_the_probe_batch_deadline() {
+    let state = Arc::new(RwLock::new(BTreeMap::from([("page".into(), Ok(4))])));
+    let mut client = retention_client(state, 0);
+    Arc::get_mut(&mut client.inner).unwrap().probe_batch_timeout = Duration::from_millis(60);
+    let start = std::time::Instant::now();
+    assert_eq!(
+        client.batch_exists(vec!["page".into(), "stall".into()]),
+        vec![true, false]
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "the probe batch outlived its deadline"
+    );
+}
+
 #[test]
 fn metadata_retention_bounds_writes() {
     let count = RETENTION_TEST_BOUND + 256;

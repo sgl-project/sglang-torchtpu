@@ -195,6 +195,37 @@ fn stalled_read_and_write_are_bounded() {
     assert!(result.expect("write was not bounded").is_err());
 }
 
+/// With only a per-operation timeout, six stalled operations on two slots would take
+/// three timeouts in a row. The batch deadline also covers the wait for a slot.
+#[test]
+fn a_stalled_batch_ends_at_its_own_deadline_not_once_per_queued_operation() {
+    let mut client = test_client(ReadMode::Stall);
+    let inner = Arc::get_mut(&mut client.inner).unwrap();
+    inner.operation_timeout = Duration::from_secs(10);
+    inner.page_batch_timeout = Duration::from_millis(60);
+    inner.read_budget = Arc::new(Semaphore::new(2));
+    let mut bufs = [[7u8; 4]; 6];
+    let keys: Vec<String> = (0..6).map(|i| format!("k{i}")).collect();
+    let ptrs = bufs.iter_mut().map(|b| b.as_mut_ptr() as usize).collect();
+
+    let start = std::time::Instant::now();
+    let flags = unsafe { client.batch_read_into_ptrs(keys.clone(), ptrs, vec![4; 6]) };
+    assert_eq!(flags, vec![false; 6]);
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "the read batch outlived its deadline"
+    );
+
+    let start = std::time::Instant::now();
+    let src = vec![bufs[0].as_ptr() as usize; 6];
+    let flags = unsafe { client.batch_write_from_ptrs(keys, src, vec![4; 6]) };
+    assert_eq!(flags, vec![false; 6]);
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "the write batch outlived its deadline"
+    );
+}
+
 #[test]
 fn stalled_directpath_open_retries_over_tls() {
     // The DirectPath server never answers, as during a stuck ALTS re-handshake.

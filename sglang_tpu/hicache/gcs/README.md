@@ -76,6 +76,8 @@ Server flags (add them to the usual model, parallelism and `--page-size 256` fla
 
 Whole-object reads always verify the CRC32C that the server sends. These settings are fixed in the client, as measured on single-host TP8: 32 reads in flight, 32 gRPC channels, tail hedge on, direct host read when the layout probe passes, and FULL reads in chunks of 32 pages.
 
+A bucket that stops answering costs a request a bounded wait, then the prompt is recomputed. A batch of page reads or writes ends after 30 seconds, a batch of existence probes after 10, and one lookup stops probing after 10 seconds. The server waits 60 seconds for the storage threads on a cache flush, so these stay below it.
+
 Smoke test. N is a multiple of 256, and each prompt has N+1 tokens so that the last token is computed.
 
 1. Start server A with the flags above. In its log, look for `Raiden host page layout for direct reads: N tensors x M pages` (`unavailable` means the staged copy is in use) and `HiCache GCS transport: gs://BUCKET/...`.

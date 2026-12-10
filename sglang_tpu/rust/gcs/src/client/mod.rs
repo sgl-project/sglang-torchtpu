@@ -84,6 +84,8 @@ pub struct GcsClientInner {
     pub routing_token: RwLock<Option<String>>,
     pub use_appendable: AtomicBool,
     pub operation_timeout: Duration,
+    page_batch_timeout: Duration,
+    probe_batch_timeout: Duration,
     page_read_concurrency: usize,
     /// In-flight read budget shared by every concurrent read call of this client.
     read_budget: Arc<Semaphore>,
@@ -133,6 +135,8 @@ impl GcsClientInner {
             routing_token: RwLock::new(None),
             use_appendable: AtomicBool::new(true),
             operation_timeout: config.operation_timeout,
+            page_batch_timeout: config.page_batch_timeout,
+            probe_batch_timeout: config.probe_batch_timeout,
             page_read_concurrency: config.page_read_concurrency,
             read_budget: Arc::new(Semaphore::new(config.page_read_concurrency)),
             tail_hedge: config.tail_hedge,

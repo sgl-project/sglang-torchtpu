@@ -257,6 +257,7 @@ impl GcsClient {
             return Vec::new();
         }
         self.runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + self.inner.page_batch_timeout;
             let sem = Arc::new(Semaphore::new(128));
             let mut join_set = tokio::task::JoinSet::new();
             for idx in 0..n {
@@ -266,12 +267,18 @@ impl GcsClient {
                 let client = self.clone();
                 let sem_clone = sem.clone();
                 join_set.spawn(async move {
-                    let _permit = sem_clone.acquire().await.unwrap();
-                    let ok = client
-                        .write_from_ptr_bounded(&key, ptr, sz)
+                    let write = async {
+                        let _permit = sem_clone.acquire().await.unwrap();
+                        client
+                            .write_from_ptr_bounded(&key, ptr, sz)
+                            .await
+                            .inspect_err(|error| eprintln!("GCS write of {key} failed: {error}"))
+                            .is_ok()
+                    };
+                    // One deadline for the whole batch, as in `read_batch`.
+                    let ok = tokio::time::timeout_at(deadline, write)
                         .await
-                        .inspect_err(|error| eprintln!("GCS write of {key} failed: {error}"))
-                        .is_ok();
+                        .unwrap_or(false);
                     (idx, ok)
                 });
             }

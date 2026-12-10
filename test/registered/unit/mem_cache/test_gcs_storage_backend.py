@@ -206,6 +206,60 @@ class TestGCSHiCache(CustomTestCase):
         self.client.objects = dict.fromkeys(names[:2] + names[3:])
         self.assertEqual(store.batch_exists(keys), 2)
 
+    def test_a_partial_hit_reports_each_restorable_length_and_a_full_hit_none(self):
+        """Core intersects the restorable lengths of all ranks. A partial hit has probed
+        every window up to its last stored page, so it reports exactly the lengths it
+        can restore. A full hit probed only its last window and reports none, which
+        core reads as every shorter length."""
+        store, _, _ = self.store()
+        keys = [f"page-{i}" for i in range(8)]
+        window = PoolTransfer(
+            name=PoolName.SWA, keys=keys[-2:], hit_policy=PoolHitPolicy.TRAILING_PAGES
+        )
+        newest = time_bucket_name(self.now)
+
+        def lookup(full_pages, swa_pages):
+            self.client.objects = dict.fromkeys(
+                store._gcs_object_key(store._get_component_key(keys[i], pool), newest)
+                for pool, pages in (
+                    (PoolName.KV, range(full_pages)),
+                    (PoolName.SWA, swa_pages),
+                )
+                for i in pages
+            )
+            return store.batch_exists_v2(keys, [window])
+
+        # Windows end at pages 3, 6 and 7; the ones that would end at 4 and 5 have a hole.
+        partial = lookup(7, [1, 2, 4, 5, 6])
+        self.assertEqual(partial.kv_hit_pages, 7)
+        self.assertEqual(partial.restorable_prefix_pages, [3, 6, 7])
+        full = lookup(8, [6, 7])
+        self.assertEqual(full.kv_hit_pages, 8)
+        self.assertIsNone(full.restorable_prefix_pages)
+
+    def test_a_lookup_gives_up_once_the_bucket_has_not_answered_for_its_budget(self):
+        """A stalled bucket answers each probe call only at the client's deadline, and
+        one lookup makes several calls in a row. After its budget the lookup is a miss
+        without further calls, so a stalled bucket cannot hold the prefetch thread
+        for long."""
+        store, _, _ = self.store()
+        keys = [f"page-{i}" for i in range(12)]
+        window = PoolTransfer(
+            name=PoolName.SWA, keys=keys[-2:], hit_policy=PoolHitPolicy.TRAILING_PAGES
+        )
+        clock = [0.0]
+        store._monotonic = lambda: clock[0]
+
+        def stalled(names):
+            clock[0] += 11.0  # the call returned at its deadline
+            return [False] * len(names)
+
+        with patch.object(self.client, "batch_exists", side_effect=stalled) as probes:
+            self.assertEqual(store.batch_exists_v2(keys, [window]).kv_hit_pages, 0)
+            self.assertEqual(probes.call_count, 1)
+            self.assertEqual(store.batch_exists(keys), 0)
+            self.assertEqual(probes.call_count, 2)
+
     def test_only_the_last_swa_window_of_a_node_is_written(self):
         """Every page of a node used to get an SWA object though a restore reads
         only the window at the node end. With SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP

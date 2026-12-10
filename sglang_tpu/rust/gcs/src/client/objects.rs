@@ -145,14 +145,21 @@ impl GcsClient {
             return Vec::new();
         }
         self.runtime.block_on(async {
+            let deadline = tokio::time::Instant::now() + self.inner.probe_batch_timeout;
             let sem = Arc::new(Semaphore::new(1024));
             let mut join_set = tokio::task::JoinSet::new();
             for (idx, key) in keys.into_iter().enumerate() {
                 let client = self.clone();
                 let sem_clone = sem.clone();
                 join_set.spawn(async move {
-                    let _permit = sem_clone.acquire().await.unwrap();
-                    let ok = client.exists_async(&key).await;
+                    let probe = async {
+                        let _permit = sem_clone.acquire().await.unwrap();
+                        client.exists_async(&key).await
+                    };
+                    // One deadline for the whole batch; a probe that runs out is a miss.
+                    let ok = tokio::time::timeout_at(deadline, probe)
+                        .await
+                        .unwrap_or(false);
                     (idx, ok)
                 });
             }

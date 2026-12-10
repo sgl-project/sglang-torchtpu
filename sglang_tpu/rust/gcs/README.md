@@ -43,7 +43,13 @@ The client keeps hints about object metadata, both positive and negative, up to 
 
 `delete` and batch delete remove the current object by name.
 
-The operation deadline is 120 seconds. List and delete calls count channel readiness and authentication toward it, and a paginated listing has one deadline for all its pages.
+Deadlines:
+
+- A batch of page reads or writes has 30 seconds from the call to its return. That covers every object in the batch, the wait for a slot, retries and hedges. An object that is not done by then gets a false flag.
+- A batch of existence probes has 10 seconds. A probe that is not answered by then is a miss.
+- A list, delete or create call has 120 seconds. List and delete calls count channel readiness and authentication toward it, and a paginated listing has one deadline for all its pages.
+
+The batch deadlines are short on purpose. A healthy batch takes well under a second, and the HiCache controller waits only 60 seconds for its storage threads when it stops them (a cache flush does this). A batch that could outlast that wait would turn a stalled bucket into a failed flush.
 
 ## DirectPath
 
