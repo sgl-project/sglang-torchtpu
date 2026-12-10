@@ -7,8 +7,7 @@ introduced while ongoing migrations shrink the baseline:
 1. ``torch_tpu._internal`` imports and text references.
 2. Private ``torch.tpu._*`` / ``torch.tpu.<sub>._*`` accesses and imports
    (dunder names such as ``__name__`` are ignored).
-3. Deprecated ``torch.tpu.*`` aliases superseded by ``torch.accelerator.*``
-   (e.g. ``current_device``, ``set_device``, ``synchronize``, ``empty_cache``).
+3. Deprecated ``torch.tpu.*`` aliases superseded by ``torch.accelerator.*``.
 4. ``TORCH_TPU_INTERNAL_*`` environment variable references.
 
 Usage:
@@ -34,16 +33,6 @@ warnings.simplefilter("ignore", SyntaxWarning)
 
 BASELINE_PATH = os.path.join("tools", "plugin", "torchtpu_internal_api_baseline.json")
 
-SCAN_ROOTS = (
-    "sglang_tpu",
-    "python/sglang",
-    "benchmark/tpu",
-    "scripts/ci/tpu",
-    "test",
-    ".github/workflows",
-)
-SCANNED_EXTS = (".py", ".sh", ".yaml", ".yml")
-
 EXCLUDED_PATHS = frozenset(
     {
         "tools/plugin/check_torchtpu_internal_apis.py",
@@ -51,6 +40,7 @@ EXCLUDED_PATHS = frozenset(
         "test/registered/unit/plugins/test_check_torchtpu_internal_apis.py",
     }
 )
+_SKIP_DIRS = frozenset({".git", "__pycache__", ".pytest_cache", ".venv"})
 
 # Deprecated torch.tpu.* aliases superseded by torch.accelerator.* on torch>=2.11.
 DEPRECATED_TORCH_TPU_ATTRS = frozenset(
@@ -87,31 +77,23 @@ def _is_disallowed_torch_tpu_attr(name: str) -> bool:
 
 
 def _is_in_scan_scope(rel_path: str) -> bool:
-    if rel_path in EXCLUDED_PATHS or not rel_path.endswith(SCANNED_EXTS):
-        return False
-    return any(
-        rel_path == root or rel_path.startswith(root + "/") for root in SCAN_ROOTS
-    )
+    return rel_path not in EXCLUDED_PATHS
 
 
 def _iter_scanned_files(repo_root: str) -> Iterator[str]:
-    """Yield tracked files under ``SCAN_ROOTS`` (falling back to ``os.walk`` in non-git dirs)."""
+    """Yield tracked files in ``repo_root`` (falling back to ``os.walk`` in non-git dirs)."""
     try:
         out = subprocess.check_output(
-            ["git", "-C", repo_root, "ls-files", "-z", "--", *SCAN_ROOTS],
+            ["git", "-C", repo_root, "ls-files", "-z"],
             stderr=subprocess.DEVNULL,
         )
     except (OSError, subprocess.CalledProcessError):
-        for root_rel in SCAN_ROOTS:
-            root_abs = os.path.join(repo_root, root_rel)
-            if not os.path.isdir(root_abs):
-                continue
-            for dirpath, dirnames, filenames in os.walk(root_abs):
-                dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
-                for name in sorted(filenames):
-                    full = os.path.join(dirpath, name)
-                    if _is_in_scan_scope(_rel(full, repo_root)):
-                        yield full
+        for dirpath, dirnames, filenames in os.walk(repo_root):
+            dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
+            for name in sorted(filenames):
+                full = os.path.join(dirpath, name)
+                if _is_in_scan_scope(_rel(full, repo_root)):
+                    yield full
         return
 
     for raw in sorted(out.decode("utf-8", errors="surrogateescape").split("\0")):
@@ -232,8 +214,11 @@ def _scan_text(source: str, existing: set[str]) -> set[str]:
 
 
 def scan_file(path: str) -> list[str]:
-    with open(path, "r", encoding="utf-8", errors="replace") as handle:
-        source = handle.read()
+    with open(path, "rb") as handle:
+        raw = handle.read()
+    if b"\x00" in raw:
+        return []
+    source = raw.decode("utf-8", errors="replace")
     if not _may_contain_torchtpu_ref(source):
         return []
     symbols: set[str] = set()

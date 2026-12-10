@@ -167,7 +167,7 @@ repos:
         # Symbol -> files baseline in tools/plugin/torchtpu_internal_api_baseline.json; --write-baseline to update.
         entry: python3 tools/plugin/check_torchtpu_internal_apis.py --files
         language: system
-        files: ^(sglang_tpu|python/sglang|benchmark/tpu|scripts/ci/tpu|test|\.github/workflows)/.*\.(py|sh|ya?ml)$
+        types: [text]
       - id: rustfmt-sgl-model-gateway
         name: rustfmt sgl-model-gateway (nightly)
         entry: bash -c 'rustup component add --toolchain nightly rustfmt >/dev/null && cd sgl-model-gateway && cargo +nightly fmt -- --check'
