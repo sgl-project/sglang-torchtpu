@@ -570,6 +570,10 @@ def _stationary_q_v2_process(
     sb_allow_4: bool = False,
     sb_allow_2: bool = False,
     quest_flags_ref=None,
+    kv_lens_ref=None,
+    cu_kv_lens_ref=None,
+    page_indices_ref=None,
+    page_size: int = 0,
 ):
     """Stationary-Q v2 prefill engine: unpacked-KV VMEM ring, exact 256-slice unrolling,
     precomputed bf16 mask bias tiles, SW-2049 Q-unpack/epilogue fusion, direct 2D A3
@@ -713,6 +717,24 @@ def _stationary_q_v2_process(
     exp_scale = float(s_scale * math.log2(math.e))
     v_scale_val = float(v_scale) if v_scale is not None else 1.0
     seq_end_bkv = cdiv(kv_len, bkv_sz)
+    can_shared_prefix_batch = bool(
+        sliding_window is None
+        and not ring_covers_all
+        and use_causal_mask
+        and use_mk128
+        and use_a3_out
+        and use_staged_qo
+        and (bq_sz % 256 == 0)
+        and ("prefix_fast" in prefill_opts)
+        and prefix_topk_slices <= 0
+        and prefix_static_sink_slices <= 0
+        and not use_fp8_qk_dyn
+        and kv_lens_ref is not None
+        and cu_kv_lens_ref is not None
+        and page_indices_ref is not None
+        and page_size > 0
+        and probe != "nocompute"
+    )
 
     @pl.when(seq_idx == start_seq_idx)
     def _init_static_mask_tiles():
@@ -1960,6 +1982,129 @@ def _stationary_q_v2_process(
         )
         end_bkv_idx = cdiv(effective_kv_len, bkv_sz)
         valid_bq_rows = jnp.clip(q_len - bq_idx * actual_bq_sz, 0, actual_bq_sz)
+        is_sh_batched = jnp.bool_(False)
+        sh_batch_end = seq_idx + 1
+        sh_bkv_cnt = jnp.int32(0)
+        if can_shared_prefix_batch:
+            bkv_p_sh = bkv_sz // page_size
+            if bkv_p_sh > 0:
+                pg0_s0 = cdiv(cu_kv_lens_ref[seq_idx], page_size)
+                can_start_sh = jnp.logical_and(
+                    jnp.logical_and(bq_idx == 0, (seq_idx + 1) < end_seq_idx),
+                    jnp.logical_and(
+                        jnp.logical_and(q_len > 0, q_len < actual_bq_sz),
+                        kv_q_gap >= bkv_sz,
+                    ),
+                )
+
+                def _match_prefix_blks(pg0_a, pg0_b, max_blks):
+                    def _blk_cond(st):
+                        b_i, ok_b = st
+                        return jnp.logical_and(ok_b, b_i < max_blks)
+
+                    def _blk_body(st):
+                        b_i, _ = st
+                        base_off = b_i * bkv_p_sh
+
+                        def _pg_cond(pst):
+                            p_i, ok_p = pst
+                            return jnp.logical_and(ok_p, p_i < bkv_p_sh)
+
+                        def _pg_body(pst):
+                            p_i, _ = pst
+                            eq_p = (
+                                page_indices_ref[pg0_a + base_off + p_i]
+                                == page_indices_ref[pg0_b + base_off + p_i]
+                            )
+                            return p_i + 1, eq_p
+
+                        _, all_eq = lax.while_loop(
+                            _pg_cond, _pg_body, (jnp.int32(0), jnp.bool_(True))
+                        )
+                        return b_i + jnp.where(all_eq, jnp.int32(1), jnp.int32(0)), all_eq
+
+                    cnt_b, _ = lax.while_loop(
+                        _blk_cond, _blk_body, (jnp.int32(0), jnp.bool_(True))
+                    )
+                    return cnt_b
+
+                def _do_scan_sh():
+                    q1_sh = cu_q_lens_ref[seq_idx + 2] - cu_q_lens_ref[seq_idx + 1]
+                    gap1_sh = kv_lens_ref[seq_idx + 1] - q1_sh
+                    pg0_s1 = cdiv(cu_kv_lens_ref[seq_idx + 1], page_size)
+                    max_b_01 = jnp.minimum(kv_q_gap, gap1_sh) // bkv_sz
+                    ok_01 = jnp.logical_and(
+                        jnp.logical_and(q1_sh > 0, q_len + q1_sh <= actual_bq_sz),
+                        max_b_01 >= 1,
+                    )
+
+                    def _scan_01():
+                        return _match_prefix_blks(pg0_s0, pg0_s1, max_b_01)
+
+                    cnt_01 = lax.cond(ok_01, _scan_01, lambda: jnp.int32(0))
+
+                    def _grow_sh():
+                        n_sh_pgs = cnt_01 * bkv_p_sh
+                        sh_toks = cnt_01 * bkv_sz
+
+                        def _seq_cond(st):
+                            s_cur, _, keep = st
+                            return jnp.logical_and(keep, s_cur < end_seq_idx)
+
+                        def _seq_body(st):
+                            s_cur, tot_q_cur, _ = st
+                            qs = cu_q_lens_ref[s_cur + 1] - cu_q_lens_ref[s_cur]
+                            gaps = kv_lens_ref[s_cur] - qs
+                            fit_q = jnp.logical_and(qs > 0, tot_q_cur + qs <= actual_bq_sz)
+                            fit_gap = gaps >= sh_toks
+                            pg0_cs = cdiv(cu_kv_lens_ref[s_cur], page_size)
+
+                            def _chk_pg_cond(pst):
+                                p_i, ok_p = pst
+                                return jnp.logical_and(ok_p, p_i < n_sh_pgs)
+
+                            def _chk_pg_body(pst):
+                                p_i, _ = pst
+                                eq_p = (
+                                    page_indices_ref[pg0_s0 + p_i]
+                                    == page_indices_ref[pg0_cs + p_i]
+                                )
+                                return p_i + 1, eq_p
+
+                            _, match_all = lax.while_loop(
+                                _chk_pg_cond,
+                                _chk_pg_body,
+                                (jnp.int32(0), jnp.logical_and(fit_q, fit_gap)),
+                            )
+                            nxt_s = lax.select(match_all, s_cur + 1, s_cur)
+                            nxt_q = lax.select(match_all, tot_q_cur + qs, tot_q_cur)
+                            return nxt_s, nxt_q, match_all
+
+                        s_end_f, tot_q_f, _ = lax.while_loop(
+                            _seq_cond,
+                            _seq_body,
+                            (seq_idx + 2, q_len + q1_sh, jnp.bool_(True)),
+                        )
+                        return s_end_f, cnt_01, tot_q_f
+
+                    return lax.cond(
+                        cnt_01 >= 1,
+                        _grow_sh,
+                        lambda: (seq_idx + 1, jnp.int32(0), valid_bq_rows),
+                    )
+
+                sh_batch_end, sh_bkv_cnt, sh_tot_q = lax.cond(
+                    can_start_sh,
+                    _do_scan_sh,
+                    lambda: (seq_idx + 1, jnp.int32(0), valid_bq_rows),
+                )
+                is_sh_batched = sh_bkv_cnt >= 1
+                valid_bq_rows = lax.select(is_sh_batched, sh_tot_q, valid_bq_rows)
+
+                @pl.when(is_sh_batched)
+                def _mark_sh_batch_end():
+                    sem_ids_ref[4] = sh_batch_end
+
 
         @pl.when(next_seq_idx < end_seq_idx)
         def prefetch_next_bq():
@@ -6788,6 +6933,8 @@ def _stationary_q_v2_process(
                     if use_tail_g8_sparse
                     else tail_bkv_start
                 )
+                if can_shared_prefix_batch:
+                    prefix_end_bkv = lax.select(is_sh_batched, sh_bkv_cnt, prefix_end_bkv)
 
                 if use_static_sink_only:
                     written_bkv_end_ss = jnp.maximum(kv_len - q_len, 0) // bkv_sz
@@ -7742,7 +7889,13 @@ def _stationary_q_v2_process(
                                             )
                                         )
 
-            @pl.loop(tail_bkv_start, end_bkv_idx, unroll=False)
+            eff_stream_tail_start = (
+                lax.select(is_sh_batched, end_bkv_idx, tail_bkv_start)
+                if can_shared_prefix_batch
+                else tail_bkv_start
+            )
+
+            @pl.loop(eff_stream_tail_start, end_bkv_idx, unroll=False)
             def _stream_bkv(bkv_idx):
                 processed_kv_len = bkv_idx * bkv_sz
                 already_waited_t0 = (
@@ -8098,6 +8251,135 @@ def _stationary_q_v2_process(
                     else:
                         for _tqi in range(bq_sz // tq_sz):
                             _exec_stream_tq(_tqi)
+
+            if can_shared_prefix_batch:
+                @pl.when(is_sh_batched)
+                def _run_batched_tail():
+                    col_iota_sh = lax.broadcasted_iota(jnp.int32, (1, 1, tq_sz), 2)
+                    s0_q_base = cu_q_lens_ref[seq_idx]
+
+                    @pl.loop(seq_idx, sh_batch_end, unroll=False)
+                    def _sh_tail_s(cur_s):
+                        cur_q0 = cu_q_lens_ref[cur_s]
+                        cur_q1 = cu_q_lens_ref[cur_s + 1]
+                        cur_q_len = cur_q1 - cur_q0
+                        cur_rel_q0 = cur_q0 - s0_q_base
+                        cur_kv_len = kv_lens_ref[cur_s]
+                        cur_kv_q_gap = cur_kv_len - cur_q_len
+                        cur_end_bkv = cdiv(cur_kv_len, bkv_sz)
+                        tq_lo_s = cur_rel_q0 // tq_sz
+                        tq_hi_s = cdiv(cur_rel_q0 + cur_q_len, tq_sz)
+
+                        @pl.loop(sh_bkv_cnt, cur_end_bkv, unroll=False)
+                        def _sh_tail_bkv(bkv_idx):
+                            bkv_sem_idx = sem_ids_ref[1]
+                            has_more_bkv = (bkv_idx + 1) < cur_end_bkv
+                            has_more_s = (cur_s + 1) < sh_batch_end
+                            pf_seq = lax.select(
+                                has_more_bkv,
+                                cur_s,
+                                lax.select(has_more_s, cur_s + 1, sh_batch_end),
+                            )
+                            pf_bkv = lax.select(
+                                has_more_bkv,
+                                bkv_idx + 1,
+                                lax.select(has_more_s, sh_bkv_cnt, jnp.int32(0)),
+                            )
+                            next_bkv_sem_idx = (
+                                lax.rem(bkv_sem_idx + 1, num_slots)
+                                if num_slots > 2
+                                else lax.select(bkv_sem_idx == 0, 1, 0)
+                            )
+
+                            @pl.when(pf_seq < end_seq_idx)
+                            def _pf_sh_tail():
+                                sem_ids_ref[1] = next_bkv_sem_idx
+                                start_fetch_bkv(pf_seq, pf_bkv, next_bkv_sem_idx, bq_idx=0)
+
+                            off_t, usz_t = wait_fetch_bkv(cur_s, bkv_idx, bkv_sem_idx, bq_idx=0)
+
+                            @pl.when(usz_t > 0)
+                            def _upd_sh_tail():
+                                start_update_kv_cache(cur_s, bkv_sem_idx, off_t, usz_t)
+
+                            proc_kv_len = bkv_idx * bkv_sz
+                            eff_bkv_sz = jnp.clip(cur_kv_len - proc_kv_len, 0, bkv_sz)
+                            _unpack_bkv_block(bkv_sem_idx, bkv_idx, 0, eff_bkv_sz, 0)
+
+                            @pl.loop(tq_lo_s, tq_hi_s, unroll=False)
+                            def _sh_tail_tq(i256):
+                                tq_abs = i256 * tq_sz
+                                t_sl = pl.ds(pl.multiple_of(tq_abs, tq_sz), tq_sz)
+                                q_first_eff = cur_kv_q_gap + tq_abs - cur_rel_q0
+                                strip_kv_hi = jnp.minimum(cur_kv_len, q_first_eff + tq_sz)
+                                loc_hi = cdiv(jnp.clip(strip_kv_hi - proc_kv_len, 0, bkv_sz), 256)
+                                max_unm_end = jnp.minimum(cur_kv_len, q_first_eff + 1)
+                                loc_unm_hi = jnp.clip(
+                                    jnp.maximum(max_unm_end - proc_kv_len, 0) // 256, 0, loc_hi
+                                )
+                                rel_start = cur_rel_q0 - tq_abs
+                                rel_end = rel_start + cur_q_len
+                                col_ok = jnp.logical_and(col_iota_sh >= rel_start, col_iota_sh < rel_end)
+
+                                @pl.when(loc_hi > 0)
+                                def _run_sh_tail_strip():
+                                    z_a_sh = jnp.zeros((1, 64, tq_sz), jnp.float32)
+                                    z_l_sh = jnp.zeros((1, 8, tq_sz), jnp.float32)
+                                    for kv_h in range(sq_kv_heads):
+                                        @pl.loop(0, 8, unroll=False)
+                                        def _sh_t_h(g_off, kv_h=kv_h):
+                                            g_sl = pl.ds(kv_h * 8 + g_off, 1)
+                                            qt_1 = q_t_ref[g_sl, :, t_sl]
+
+                                            def _unm_step(s_cur, carry):
+                                                a_c, l_c = carry
+                                                a_1, l_1 = _eval_mk128_head(
+                                                    kv_h,
+                                                    qt_1,
+                                                    None,
+                                                    2 * s_cur,
+                                                    1,
+                                                    ("none",),
+                                                )
+                                                return a_c + a_1, l_c + l_1
+
+                                            a_sum, l_sum = lax.fori_loop(
+                                                0, loc_unm_hi, _unm_step, (z_a_sh, z_l_sh)
+                                            )
+
+                                            def _dyn_step(s_cur, carry):
+                                                a_c, l_c = carry
+                                                msk = _make_dyn_mask(
+                                                    q_first_eff,
+                                                    proc_kv_len + s_cur * 256,
+                                                    cur_kv_len,
+                                                )
+                                                a_1, l_1 = _eval_mk128_head(
+                                                    kv_h,
+                                                    qt_1,
+                                                    None,
+                                                    2 * s_cur,
+                                                    1,
+                                                    (msk,),
+                                                )
+                                                return a_c + a_1, l_c + l_1
+
+                                            a_sum, l_sum = lax.fori_loop(
+                                                loc_unm_hi,
+                                                loc_hi,
+                                                _dyn_step,
+                                                (a_sum, l_sum),
+                                            )
+                                            l_ref[g_sl, :, t_sl] = jnp.where(
+                                                col_ok,
+                                                l_ref[g_sl, :, t_sl] + l_sum,
+                                                l_ref[g_sl, :, t_sl],
+                                            )
+                                            acc_ref[g_sl, :, t_sl] = jnp.where(
+                                                col_ok,
+                                                acc_ref[g_sl, :, t_sl] + a_sum,
+                                                acc_ref[g_sl, :, t_sl],
+                                            )
 
         if not use_staged_qo:
             wait_send_bo(bo_sem_idx)
@@ -14624,6 +14906,10 @@ def _ragged_paged_attention_kernel_loop(
                 prefix_topk_contig_128=prefix_topk_contig_128,
                 quest_tail_align_tok=quest_tail_align_tok,
                 quest_flags_ref=quest_flags_ref,
+                kv_lens_ref=kv_lens_ref,
+                cu_kv_lens_ref=cu_kv_lens_ref,
+                page_indices_ref=page_indices_ref,
+                page_size=page_size,
             )
             return
 
@@ -16008,6 +16294,8 @@ def _ragged_paged_attention_kernel_loop(
                 start_fetch_bkv(start_seq_idx + slot, 0, slot)
 
     def prologue():
+        if q_t_ref is not None and (prefill_opts & _STATIONARY_Q_V2_OPTS):
+            sem_ids_ref[4] = start_seq_idx
         if use_a3_out:
             bo_carry_ref[...] = jnp.zeros_like(bo_carry_ref)
         if not use_staged_qo_loop:
@@ -16041,7 +16329,12 @@ def _ragged_paged_attention_kernel_loop(
 
     @pl.when(jnp.logical_and(start_seq_idx <= seq_idx, seq_idx < end_seq_idx))
     def pipeline():
-        process(static_q_len=static_q_len)
+        if q_t_ref is not None and (prefill_opts & _STATIONARY_Q_V2_OPTS):
+            @pl.when(seq_idx >= sem_ids_ref[4])
+            def _run_seq_or_batch():
+                process(static_q_len=static_q_len)
+        else:
+            process(static_q_len=static_q_len)
 
     @pl.when(seq_idx == end_seq_idx - 1)
     def epilogue():
@@ -17671,7 +17964,7 @@ def ragged_paged_attention(
             cu_kv_lens,
             cu_seq_mask_lens,
             distribution,
-            jnp.zeros((4,), jnp.int32) if use_stationary_q_v2 else init_sem_ids,
+            jnp.zeros((5,), jnp.int32) if use_stationary_q_v2 else init_sem_ids,
             jnp.full((2 * num_slots,), -1, jnp.int32),  # bo_ids
             jnp.full((3 * num_slots,), -1, jnp.int32),  # bkv_update_ids
         )
