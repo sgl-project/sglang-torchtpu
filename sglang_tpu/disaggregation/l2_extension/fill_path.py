@@ -259,14 +259,19 @@ class PrefillFillPath:
         if limit <= 0:
             self._channel.resolve_fill(room)
             return
-        hashes, _ = chain_hashes(
-            req.origin_input_ids[:limit],
+        # Every whole page of the prompt: a run comes back even when its last
+        # page holds the prompt's last token, which the prefill computes, so
+        # ghosts are looked for on all of them and the index up to ``limit``.
+        whole = len(req.origin_input_ids) // self._page_size * self._page_size
+        all_hashes, _ = chain_hashes(
+            req.origin_input_ids[:whole],
             page_size=self._page_size,
             start=chain_root(req.extra_key, req.cache_salt),
         )
+        hashes = all_hashes[: limit // self._page_size]
         # Counted with or without a decode: a returning run nobody kept.
         self._ctx.policy.reach_ghosts(
-            hashes, first_page=covered, now=self._ctx.clock.now
+            all_hashes, first_page=covered, now=self._ctx.clock.now
         )
         if not self._index.decodes():
             self._channel.resolve_fill(room)

@@ -314,6 +314,18 @@ class TestFill(FillFixture, CustomTestCase):
         self.step(_req(self.a, room=ROOM + 1))
         self.assertEqual(self.host.available_size(), free + 8)
 
+    def test_prompt_resent_as_it_was_reaches_its_last_nodes_ghost(self):
+        """The last page of an exact resend holds the token the prefill must
+        compute, but the run came back: the adaptive policy must learn the
+        class of the node that ends there, or it never spills such runs."""
+        self.ext.ctx.policy.policy = SpillPolicy.STATIC
+        self.ext.spill.advance(serving=True)
+        with eviction_hook():
+            self.cache.evict_host(1 << 20)
+        self.ext.spill.advance(serving=False, may_start=False)
+        self.step(_req(self.a))
+        self.assertEqual(self.ext.ctx.policy.stats["ghost_hit_tokens"], 8)
+
     def test_run_evicted_unspilled_and_reached_again_is_a_ghost_hit(self):
         """Reusable coverage counts what came back but was not kept."""
         # The policy keeps the scanned run local.
