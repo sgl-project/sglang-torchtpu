@@ -1166,8 +1166,9 @@ def _validate_decode_context_parallel(server_args) -> None:
 
 def _validate_sparse_mla_decode_context_parallel(cfg) -> None:
     """The sparse MLA backend's DCP path (attention_pallas_mla_sparse_dcp)
-    stripes the latent cache by page and keeps the indexer replicated; refuse
-    what it does not implement on top of the checks shared with batched RPA."""
+    stripes the latent cache by page and keeps the indexer replicated (or
+    striped too, with SGLANG_TPU_DCP_SHARDED_INDEX); refuse what it does not
+    implement on top of the checks shared with batched RPA."""
     from sglang_tpu.envs import envs as tpu_envs
 
     if tpu_envs.SGLANG_TPU_GLM_FLASH_MEGAKERNEL.get():
