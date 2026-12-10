@@ -1422,13 +1422,14 @@ def resolve_b2_ag_wave_schedule(num_steps: int, ep_size: int) -> tuple[int, ...]
     """
     if ep_size == 16:
         fixed_16: dict[int, tuple[int, ...]] = {
-            6: (2, 1, 1, 1, 1),
-            8: (2, 1, 1, 1, 1, 1, 1),
+            6: (1, 1, 1, 1, 1, 1),
+            8: (1, 1, 1, 1, 1, 1, 1, 1),
             12: (2, 2, 2, 2, 1, 1, 1, 1),
-            16: (3, 2, 2, 2, 2, 2, 2, 1),
+            16: (2, 2, 2, 2, 2, 2, 2, 2),
             20: (3, 3, 3, 3, 2, 2, 2, 2),
             24: (3, 3, 3, 3, 3, 3, 3, 3),
             28: (4, 4, 4, 4, 4, 3, 3, 2),
+            32: (5, 4, 4, 4, 4, 4, 4, 3),
         }
         if num_steps in fixed_16:
             return fixed_16[num_steps]
@@ -1441,11 +1442,11 @@ def resolve_b2_ag_wave_schedule(num_steps: int, ep_size: int) -> tuple[int, ...]
         return (*lead, 2, 1)
     if ep_size == 8:
         fixed_8: dict[int, tuple[int, ...]] = {
-            4: (2, 1, 1),
+            4: (1, 1, 1, 1),
             6: (3, 2, 1),
-            8: (3, 2, 2, 1),
+            8: (2, 1, 1, 1, 1, 1, 1),
             12: (3, 3, 3, 2, 1),
-            16: (4, 4, 3, 2, 2, 1),
+            16: (3, 3, 2, 2, 2, 2, 1, 1),
             24: (5, 5, 4, 4, 3, 2, 1),
             32: (6, 6, 5, 5, 4, 3, 2, 1),
         }
@@ -1930,7 +1931,7 @@ def pallas_fused_b1_b2_wpool_quant(
             1024
             if (
                 use_in_kernel_ag
-                and ag_ep_size == 16
+                and (ag_ep_size == 16 or (ag_ep_size == 8 and out_rows <= 2048))
                 and use_b12_fast
                 and he_dim % 1024 == 0
             )
