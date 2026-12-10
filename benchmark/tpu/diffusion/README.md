@@ -27,6 +27,7 @@ denoise step's DiT blocks as one Pallas megakernel call instead of compiled bloc
 | `ltx23.sh` | `Lightricks/LTX-2.3` | 8 | Ulysses 8 (32 heads) |
 | `ltx25.sh` | `Lightricks/LTX-2.5-Diffusers` | 8 | Ulysses 8 (unguided, 32 heads) |
 | `hunyuan_image3.sh` | `tencent/HunyuanImage-3.0-Instruct` | 8 | TP 8 |
+| `lingbot_world.sh` | `robbyant/lingbot-world-v2-14b-causal-fast-diffusers`, `robbyant/lingbot-world-fast-diffusers` | 8 | Ulysses 8 |
 
 Override `NUM_GPUS`, `PARALLEL_ARGS`, `MODEL_ARGS`, `HOST` (default `127.0.0.1`) or `PORT` from the environment
 (an empty `PARALLEL_ARGS`/`MODEL_ARGS` drops the recipe's flags). Flags in `LIBTPU_INIT_ARGS` are kept; the clock and
@@ -79,6 +80,8 @@ stage boundaries (otherwise queued denoising work is counted in the decode stage
 | LTX-2.5 † | T2V+audio 1920x1088, 121 frames, 8 steps | 8 | 22.0 s | 0.563 s | 12.0 s | 87.4 GB |
 | HunyuanImage-3.0-Instruct | T2I 1024x1024, 50 steps | 8 | 33.8 s | 0.665 s | 1.5 s | 57.7 GB |
 | HunyuanImage-3.0-Instruct | Edit 1024x1024 (one reference image), 50 steps | 8 | 37.4 s | 0.738 s | 1.5 s | 57.7 GB |
+| LingBot-World v2 14B | realtime I2V session 832x480, 12-frame chunks, 4 DMD steps | 8 | 0.83 s / chunk | — | — | 45.0 GB |
+| LingBot-World v2 14B | realtime I2V session 832x480, 12-frame chunks, 4 DMD steps | 1 | 4.09 s / chunk | — | — | 96.8 GB |
 
 Wan-Animate-2 rows use the CI inputs of `wan2_2_animate_2_14b_ref2v` (a 9:16 reference image and a 480x832 driving
 video at 16 fps, clip_len 37); the 64-frame video is that video looped. Each clip is VAE-decoded inside the denoising
@@ -162,4 +165,34 @@ curl -s -X POST http://localhost:30000/v1/videos -H "Content-Type: application/j
   "prompt": "a person dancing", "input_reference": "/path/to/reference.png", "video_path": "/path/to/motion.mp4",
   "size": "640x800", "clip_len": 37, "fps": 16, "seed": 42
 }'
+```
+
+LingBot-World (`lingbot_world.sh`) serves realtime sessions on the `/v1/realtime_video/generate` WebSocket in
+msgpack messages: an `init` request with the first frame, then each chunk's frames (a `frame_batch` message, or a
+`frame_batch_header` followed by the payload in its own binary message) and a `chunk_stats` message, until the server
+closes the session after `max_chunks`. `camera_actions` holds one list of keys per latent frame, three a chunk:
+
+```python
+import asyncio, msgspec.msgpack, websockets
+
+init = {"type": "init", "prompt": "A slow aerial orbit around a pastel floating island hotel in the open ocean",
+        "first_frame": open("first_frame.png", "rb").read(), "size": "832x480", "fps": 16, "max_chunks": 8,
+        "seed": 42, "generator_device": "cpu", "condition_inputs": {"camera_actions": [["w"]] * 6 + [[]] * 6}}
+
+async def session(url="ws://127.0.0.1:30000/v1/realtime_video/generate"):
+    async with websockets.connect(url, max_size=None) as ws:
+        await ws.send(msgspec.msgpack.encode(init))
+        skip = False  # the binary payload after a frame_batch_header
+        async for raw in ws:
+            if skip:
+                skip = False
+                continue
+            message = msgspec.msgpack.decode(raw)
+            skip = message["type"] == "frame_batch_header"
+            if message["type"] == "chunk_stats":
+                print(message["chunk_index"], message["scheduler_forward_ms"])
+            elif message["type"] == "error":
+                raise RuntimeError(message["content"])
+
+asyncio.run(session())
 ```

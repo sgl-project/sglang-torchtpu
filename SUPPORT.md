@@ -54,6 +54,7 @@ The tables below are the short view. The sections that follow give per-row topol
 | Qwen-Image-2.1 (diffusion) | bf16 | 1 chip, 1 host | Experimental |
 | VDN-H3, JoyAI-Echo, LTX-2.3, LTX-2.5 (diffusion) | bf16 | 1 host | Experimental |
 | HunyuanImage-3.0-Instruct (diffusion) | bf16 | 1 host | Experimental |
+| LingBot-World (diffusion) | bf16 | 1 chip, 1 host | Experimental |
 
 ### Features
 
@@ -128,6 +129,7 @@ All kernels are tuned for TPU7x. The Pallas kernels check for TPU v4 or newer, b
 | LTX-2.3 (diffusion) | bf16 | 1 host (Ulysses 8) | **Experimental** | Text- and image-to-video with audio (one-stage `LTX2Pipeline`), materialized through its model overlay. Pallas splash attention, torch.compile. Launch script in [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
 | LTX-2.5 (diffusion) | bf16 | 1 host (Ulysses 8) | **Experimental** | Text- and image-to-video with audio; distilled and unguided, 8 steps. Pallas splash attention, torch.compile. Launch script in [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
 | HunyuanImage-3.0-Instruct (diffusion) | bf16 | 1 host (TP 8) | **Experimental** | 80B MoE transformer (13B active), text-to-image and reference-image editing. Experts on the Pallas fused MoE, tensor parallelism over the 8 cores. Launch script in [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
+| LingBot-World (diffusion) | bf16 | 1 chip; 1 host (Ulysses 8) | **Experimental** | Realtime camera-steered world model over the `/v1/realtime_video/generate` WebSocket. Pallas splash attention, per-block torch.compile with the KV-cache attention eager between block halves. Launch script in [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
 | Llama, Qwen3 dense (other sizes), Qwen3-MoE (other sizes), Kimi-Linear | — | — | **Experimental** | Generic TPU path with no model-specific test. |
 
 ## Features
