@@ -17,16 +17,15 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 @pytest.mark.parametrize(
-    "current,legacy,name",
+    "current,name",
     [
-        ("active", "other", "active"),
-        (None, "active", "active"),
-        (None, None, "default"),
-        ("", "other", "default"),
+        ("active", "active"),
+        (None, "default"),
+        ("", "default"),
     ],
 )
 def test_disk_cache_preserves_files_and_other_namespaces(
-    monkeypatch, tmp_path, current, legacy, name
+    monkeypatch, tmp_path, current, name
 ):
     root = tmp_path / name
     root.mkdir()
@@ -40,13 +39,9 @@ def test_disk_cache_preserves_files_and_other_namespaces(
     (other / "keep").touch()
     monkeypatch.setattr(page_cache, "_CACHE_ROOT", tmp_path)
     monkeypatch.setattr(page_cache, "_filesystem_type", lambda _: "ext4")
-    for key, value in [
-        ("TORCH_TPU_TIER2_COMPILATION_CACHE", current),
-        ("TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE", legacy),
-    ]:
-        monkeypatch.delenv(key, raising=False)
-        if value is not None:
-            monkeypatch.setenv(key, value)
+    monkeypatch.delenv("TORCH_TPU_TIER2_COMPILATION_CACHE", raising=False)
+    if current is not None:
+        monkeypatch.setenv("TORCH_TPU_TIER2_COMPILATION_CACHE", current)
     advised = []
     monkeypatch.setattr(
         page_cache,
@@ -154,20 +149,14 @@ def test_checkpoint_overlap_skip_preserves_collective_order(
     assert page_cache._checkpoint_release is None
 
 
-@pytest.mark.parametrize(
-    "env_name",
-    ["TORCH_TPU_TIER2_COMPILATION_CACHE", "TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE"],
-)
-def test_compile_cache_disabled_skips(monkeypatch, tmp_path, caplog, env_name):
+def test_compile_cache_disabled_skips(monkeypatch, tmp_path, caplog):
     (tmp_path / "disabled").mkdir()
     monkeypatch.setattr(page_cache, "_CACHE_ROOT", tmp_path)
-    monkeypatch.delenv("TORCH_TPU_TIER2_COMPILATION_CACHE", raising=False)
-    monkeypatch.delenv("TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE", raising=False)
     # sglang defaults TORCHINDUCTOR_CACHE_DIR to ~/.cache/sglang/inductor, which
     # exists on a runner where an earlier test compiled.
     monkeypatch.delenv("TORCHINDUCTOR_CACHE_DIR", raising=False)
     monkeypatch.delenv("JAX_COMPILATION_CACHE_DIR", raising=False)
-    monkeypatch.setenv(env_name, "disabled")
+    monkeypatch.setenv("TORCH_TPU_TIER2_COMPILATION_CACHE", "disabled")
     monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
     monkeypatch.setenv("JAX_COMPILATION_CACHE_DIR", str(tmp_path / "jax"))
     monkeypatch.setattr(

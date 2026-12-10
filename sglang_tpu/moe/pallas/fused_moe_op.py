@@ -859,12 +859,11 @@ def _fused_moe_jax(
 
     # Two or more tokens: distinct experts streamed once through a VMEM ring, where
     # that kernel covers the call and its cost model beats gmm_v2; None otherwise.
-    # Guard the import with the cheap eligibility checks so unquantized/EP calls
+    # Guard the import with the cheap eligibility checks so unquantized calls
     # (including CPU-only unit tests without torch_tpu) do not import moe_ring.
     if (
         m != 1
         and not no_combine
-        and global_num_experts <= num_experts
         and not w_quant_bits
         and w1_scale is not None
         and w2_scale is not None
@@ -886,7 +885,10 @@ def _fused_moe_jax(
             w2_bias,
             activation_name=activation_name,
             no_combine=no_combine,
-            use_group_offset=global_num_experts > num_experts,
+            expert_group_offset=(
+                expert_group_offset if global_num_experts > num_experts else 0
+            ),
+            global_num_experts=global_num_experts or num_experts,
             w_quant_bits=w_quant_bits,
         )
         if out is not None:

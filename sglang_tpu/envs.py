@@ -230,6 +230,25 @@ class TpuEnvs:
     # TILING_FIELDS. Bounds that change the key sub-blocks or the query tiles
     # change rounding; a tiling over VMEM fails at compile. Unset: none.
     SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING = EnvStr(None)
+    # Wan2.2-A14B: every transformer block of a DiT forward in one Pallas kernel
+    # (multimodal_gen/wan/megakernel); False keeps sglang's blocks.
+    SGLANG_TPU_ENABLE_WAN_MEGAKERNEL = EnvBool(False)
+    # Wan megakernel code layout, each the same bits (wan/megakernel/tiling.py):
+    # PIPELINED_EPILOGUES runs each phase C projection tile's and MLP up tile's
+    # epilogue in the next tile's step; SKIP_BOUNDS_CHECKS and
+    # SKIP_SEMAPHORE_CHECKS compile without Mosaic's DMA bounds and semaphore
+    # checks; MASK_SCORES has the key tile holding the last real row subtract a
+    # per-key column (0 or +inf) on the fixed path instead of selecting its
+    # scores; ZERO_AHEAD zeroes each attention item's sum and output in the item
+    # before's epilogue; UP_ROW_CHUNKS (with PIPELINED_EPILOGUES, else the kernel
+    # is refused at startup) runs each MLP up-projection step's matmul as that
+    # many row chunks (8 at 832x480's 1,024-row tiles).
+    SGLANG_TPU_OPT_WAN_MEGAKERNEL_PIPELINED_EPILOGUES = EnvBool(False)
+    SGLANG_TPU_OPT_WAN_MEGAKERNEL_SKIP_BOUNDS_CHECKS = EnvBool(False)
+    SGLANG_TPU_OPT_WAN_MEGAKERNEL_SKIP_SEMAPHORE_CHECKS = EnvBool(False)
+    SGLANG_TPU_OPT_WAN_MEGAKERNEL_MASK_SCORES = EnvBool(False)
+    SGLANG_TPU_OPT_WAN_MEGAKERNEL_ZERO_AHEAD = EnvBool(False)
+    SGLANG_TPU_OPT_WAN_MEGAKERNEL_UP_ROW_CHUNKS = EnvInt(1)
     # Launch-time xprof capture (see profile_auto.py): each stage once, without
     # /start_profile. Keep the step count small: each chip's trace is hundreds
     # of MB.
@@ -406,6 +425,10 @@ class TpuEnvs:
     # A DFlash draft whose layers all use a sliding window keeps its KV in a
     # per-request ring instead of one slot per target token.
     SGLANG_TPU_DFLASH_DRAFT_KV_RING = EnvBool(False)
+    # pallas_tpu_mla_sparse under decode context parallelism: shard the DSA
+    # index keys like the latents (each rank stores the keys of the positions
+    # it owns) instead of replicating them on every DCP rank.
+    SGLANG_TPU_DCP_SHARDED_INDEX = EnvBool(True)
     # Multiplier applied to max_running_requests * sliding_window when sizing the
     # compact SWA draft KV pool on TpuUnifiedSWAKVPool under hierarchical cache.
     SGLANG_TPU_SPEC_DRAFT_SWA_WINDOW_MULTIPLIER = EnvFloat(4.0)
@@ -559,8 +582,13 @@ class TpuEnvs:
     # Pipeline-parallel prefill chunking
     SGLANG_TPU_PP_DYNAMIC_CHUNKS = EnvBool(True)
     SGLANG_TPU_PP_CHUNK_SLACK = EnvFloat(0.1)
+    # Divisor multiplier for the per-step prefill share while the pending work is under
+    # one full step per stage; 1 spreads it over one step per stage, 2 over two.
+    SGLANG_TPU_PP_CHUNK_SPREAD = EnvFloat(2.0)
     # A fixed step target in ms, raised to the prefix-free top-bucket step when
-    # that is slower; unset sizes it from the top bucket plus the slack.
+    # that is slower; unset sizes it from the top bucket plus the slack. A fixed
+    # target also makes the quarter-step chunk floor count the tokens already in
+    # the step.
     SGLANG_TPU_PP_CHUNK_TARGET_MS = EnvFloat(None)
 
     # PD disaggregation tracing
@@ -688,8 +716,11 @@ class TpuEnvs:
     # Cap SWA resident host usage at this share of the TPU unified HiCache host
     # arena and reclaim Full KV before SWA below the cap (<= 0 disables the
     # policy and restores request-order reclaim; >= 1 disables the cap while
-    # keeping Full-first reclaim).
-    SGLANG_TPU_UNIFIED_HICACHE_SWA_SHARE = EnvFloat(0.3)
+    # keeping Full-first reclaim). Unset, the share keeps the device's
+    # window-to-full token ratio r (--swa-full-tokens-ratio), as the split
+    # native host pools do: g * r / (1 + g * r) for g SWA groups. A host hit
+    # needs the window at its match point, so a smaller share caps reuse.
+    SGLANG_TPU_UNIFIED_HICACHE_SWA_SHARE = EnvFloat(None)
 
     # Sampling
     # Keep the repetition-penalty state padded to the power-of-two logits row

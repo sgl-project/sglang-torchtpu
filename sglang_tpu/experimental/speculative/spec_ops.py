@@ -81,6 +81,48 @@ def hash_uniforms(
 
 
 @compiled_op()
+def gather_future_bucket_state(
+    output_tokens_buf: torch.Tensor,
+    new_seq_lens_buf: torch.Tensor,
+    padded_req_pool_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather [pbs] bonus_tokens and int64 seq_lens directly from FutureMap.
+
+    Padded rows carry the reserved pool row 0 and are masked to 0 so the output
+    matches pad_state_rows(output_tokens_buf[fi], new_seq_lens_buf[fi], None, pbs)
+    without intermediate variable-bs gathers.
+    """
+    live = padded_req_pool_indices != 0
+    bonus = torch.where(
+        live,
+        output_tokens_buf.index_select(0, padded_req_pool_indices).to(torch.int64),
+        0,
+    )
+    seq_lens = torch.where(
+        live,
+        new_seq_lens_buf.index_select(0, padded_req_pool_indices).to(torch.int64),
+        0,
+    )
+    return bonus, seq_lens
+
+
+@compiled_op()
+def seed_pd_carry_and_checkpoints(
+    carry: torch.Tensor,
+    rows: torch.Tensor,
+    hidden: torch.Tensor,
+    checkpoint_read_offsets: torch.Tensor,
+    mamba_slots: torch.Tensor,
+    at_slot: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fuse PD carry table write and GDN checkpoint offset reset into one op."""
+    return (
+        carry.index_copy(0, rows, hidden),
+        checkpoint_read_offsets.index_fill(0, mamba_slots, at_slot),
+    )
+
+
+@compiled_op()
 def pad_state_rows(
     bonus_tokens: torch.Tensor,
     seq_lens: torch.Tensor,

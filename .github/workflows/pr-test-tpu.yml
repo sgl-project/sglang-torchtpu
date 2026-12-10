@@ -302,8 +302,8 @@ jobs:
       id-token: write
 
   # Aggregator finish job for branch protection / required status checks.
-  # If tests are skipped (non-TPU PR), this finishes green immediately.
-  # If tests are run, it blocks until all TPU stages finish and fails if any fail.
+  # Non-TPU PRs pass immediately; TPU PRs fail if any job fails, cancels, or is
+  # skipped (e.g. fork PRs that cannot run TPU builds).
   pr-test-tpu-finish:
     needs: [decide, build, unit, e2e]
     if: always()
@@ -312,6 +312,7 @@ jobs:
       - name: Check all TPU job statuses
         run: |
           json_needs='${{ toJson(needs) }}'
+          run_required=$(echo "$json_needs" | jq -r '.decide.outputs.run // ""')
           job_names=$(echo "$json_needs" | jq -r 'keys_unsorted[]')
 
           for job in $job_names; do
@@ -319,6 +320,10 @@ jobs:
             echo "$job: $result"
             if [[ "$result" == "failure" || "$result" == "cancelled" ]]; then
               echo "TPU CI job '$job' failed or was cancelled."
+              exit 1
+            fi
+            if [[ "$run_required" == "true" && "$result" != "success" ]]; then
+              echo "::error::TPU CI was required (decide.outputs.run=true) but job '$job' finished with '$result'. Fork PRs cannot obtain WIF credentials for TPU builds; push the branch to this repository to run required TPU checks."
               exit 1
             fi
           done

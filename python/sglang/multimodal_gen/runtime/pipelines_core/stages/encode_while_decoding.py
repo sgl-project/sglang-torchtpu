@@ -77,6 +77,9 @@ class EncodeWhileDecoding:
     them after the decode.
     """
 
+    # __call__ takes a run of any number of frames: it splits the run itself.
+    takes_multi_frame_chunks = True
+
     def __init__(
         self,
         save_file_path: str,

@@ -50,8 +50,8 @@ from sglang_tpu.compilation.compiled_forward_shim import _REAL_B_KEY
 # The pool owns the page layout the kernels read; the backend only indexes it.
 from sglang_tpu.models.deepseek_v41.memory_pool import (
     FULL_PAGE_TOKENS,
+    INDEX_PAGE_SIZE,
     LOW_RATIOS,
-    PAGE_RECORDS,
     SWA_PAGE_TOKENS,
 )
 from sglang_tpu.models.deepseek_v41.request_window import (
@@ -318,7 +318,7 @@ def _low_ratio_metadata(
             full_pages.to(torch.int32),
             full_page_size=FULL_PAGE_TOKENS,
             compress_ratio=ratio,
-            index_page_size=PAGE_RECORDS,
+            index_page_size=INDEX_PAGE_SIZE,
         ).to(torch.int32),
     )
 
@@ -595,6 +595,12 @@ class DSV41TPUAttnBackend(AttentionBackend):
         self.last_candidate_consumer = (
             {} if self.is_dspark_draft else self._last_candidate_consumers(config)
         )
+        if self.last_candidate_consumer and config.candidate_topk_blocks > 0:
+            from sglang_tpu.models.deepseek_v41.kernels.index_candidates.candidates import (
+                validate_candidate_block_size,
+            )
+
+            validate_candidate_block_size(config.candidate_block_size)
         # layer_id -> (group's first layer, group's last layer) of main-KV gathers.
         self.gather_groups = (
             {}
@@ -808,17 +814,20 @@ class DSV41TPUAttnBackend(AttentionBackend):
             keys = apply_rope(
                 indexer.k_norm(indexer.wk(latent)), group_pos, layer.freqs_cis
             )
-            index_k = pool.get_index_k(layer.layer_id)
+            index_k = pool.get_index_k_root(layer.layer_id)
             index_k.copy_(
                 self.indexer_ops.write_index_k(
-                    index_k, records, keys, pool.index_k_layout(layer.layer_id)
+                    index_k,
+                    records,
+                    keys,
+                    page_stride=pool.index_k_page_stride(layer.layer_id),
                 )
             )
             # Candidate K gathered before this write is stale.
             metadata.prepared_candidates.pop(pool.index_source(layer.layer_id), None)
 
         latent = apply_rope(latent, group_pos, layer.freqs_cis)
-        words, scales = pool.get_main_kv(layer.layer_id)
+        words, scales = pool.get_main_kv_roots(layer.layer_id)
         new_words, new_scales = self.csa2_ops.publish_main(
             words, scales, records, latent
         )
@@ -856,7 +865,10 @@ class DSV41TPUAttnBackend(AttentionBackend):
         if not num_tokens:
             return kv, score
 
-        read_pos = (pos - 1).masked_fill(pad, -1)
+        # Even and padded positions never publish a ratio-2 pair; route their
+        # carried lookup to the read-only -1 sentinel so reused slots never
+        # leak stale state even without eager HBM clears.
+        read_pos = (pos - 1).masked_fill(pad | ((pos % 2) == 0), -1)
         carried = state.get_state_by_state_loc(
             state.translate_from_req_position_to_state_loc(req, read_pos)
         )
@@ -876,7 +888,11 @@ class DSV41TPUAttnBackend(AttentionBackend):
             keep[:-ring] &= (req[:-ring] != req[ring:]) | pad[ring:]
         write_pos = pos.masked_fill(~keep, -1)
         slots = state.translate_from_req_position_to_state_loc(req, write_pos)
-        buffer = state.kv_score_buffer.kv_score
+        buffer = (
+            state.state_buffer
+            if hasattr(state, "state_buffer")
+            else state.kv_score_buffer.kv_score
+        )
         values = torch.cat([kv, score], dim=-1)
         buffer.copy_(self.csa2_ops.write_rows(buffer, slots, values, carried.kv_score))
         return partner_kv, partner_score
@@ -912,10 +928,8 @@ class DSV41TPUAttnBackend(AttentionBackend):
                 device=x.device,
             )
         block_size = max(1, indexer.candidate_block_size)
-        width = low.index_pages.shape[1] * pool.index_k_layout(layer.layer_id)[3]
-        if consume and self.indexer_ops.uses_prepared_candidates(
-            count=candidates.shape[1], block_size=block_size, width=width
-        ):
+        width = low.index_pages.shape[1] * INDEX_PAGE_SIZE
+        if consume and candidates.shape[1] * block_size < width:
             selected = self._select_prepared(
                 layer=layer,
                 q=q,
@@ -935,11 +949,10 @@ class DSV41TPUAttnBackend(AttentionBackend):
                 metadata.token_rows,
                 low.lengths,
                 candidates,
-                pool.index_k_layout(layer.layer_id),
                 topk=self.index_topk,
                 block_size=block_size,
                 publish=publish,
-                consume=consume,
+                page_stride=pool.index_k_page_stride(layer.layer_id),
             )
         if publish:
             metadata.candidates = blocks
@@ -964,8 +977,8 @@ class DSV41TPUAttnBackend(AttentionBackend):
                 low.index_pages,
                 candidates,
                 metadata.token_rows,
-                pool.index_k_layout(layer.layer_id),
                 block_size=block_size,
+                page_stride=pool.index_k_page_stride(layer.layer_id),
             )
             metadata.prepared_candidates[key] = prepared
         selected = self.indexer_ops.select_prepared(
@@ -1060,17 +1073,18 @@ class DSV41TPUAttnBackend(AttentionBackend):
         layer_id = layer.layer_id
         self._swa_metadata(metadata)
 
-        swa = pool.get_swa_pages(layer_id)
+        swa_root = pool.get_swa_root(layer_id)
         kv = k.reshape(k.shape[0], -1).contiguous()
         records = metadata.swa_write_records
         plan = metadata.swa_window_plan
         if plan is not None:
             # One publish also copies ring history into the workspace pages the
             # chunk attends and the chunk's last window back into the ring.
-            history = swa.reshape(-1, kv.shape[1])[plan.history_src]
+            history = swa_root.reshape(-1, kv.shape[1])[plan.history_src]
             kv = torch.cat((kv, history, kv[plan.commit_token]))
             records = torch.cat((records, plan.history_dst, plan.commit_dst))
-        swa.copy_(self.csa2_ops.publish_swa(swa, records, kv))
+        swa_root.copy_(self.csa2_ops.publish_swa(swa_root, records, kv))
+        swa = swa_root.view(-1, SWA_PAGE_TOKENS, swa_root.shape[-1])
 
         if attn_sink is None:
             sink = torch.zeros(q.shape[1], dtype=torch.float32, device=q.device)

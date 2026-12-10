@@ -8,8 +8,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+import torch_tpu  # noqa: F401
 from jax import tree_util
-from torch_tpu._internal.device_utils.annotations import LayoutContext, TpuLayout
 
 from sglang.srt.compilation.compiled_op import compiled_op, warmup_compiled_op
 from sglang.srt.environ import envs
@@ -727,9 +727,9 @@ class TestDirectCompile(CustomTestCase):
                             compiler, "execute", wraps=compiler.execute
                         ) as execute,
                         patch.object(
-                            compiler,
+                            torch.tpu,
                             "get_device_layout_if_materialized",
-                            wraps=compiler.get_device_layout_if_materialized,
+                            wraps=torch.tpu.get_device_layout_if_materialized,
                         ) as layout,
                     ):
                         with collect_warmups():
@@ -833,7 +833,7 @@ class TestDirectCompile(CustomTestCase):
 
         def execute_with_layout_check(executable, inputs):
             input_layouts = [
-                compiler.get_device_layout_if_materialized(tensor) for tensor in inputs
+                torch.tpu.get_device_layout_if_materialized(tensor) for tensor in inputs
             ]
             self.assertTrue(all(layout is not None for layout in input_layouts))
             # Inspect the real executable before launching it: a silently ignored
@@ -848,12 +848,16 @@ class TestDirectCompile(CustomTestCase):
         # cannot accidentally choose the required layouts for both cases.
         for cache_order, values_order in (([1, 0], [0, 1]), ([0, 1], [1, 0])):
             with self.subTest(cache_order=cache_order, values_order=values_order):
-                with LayoutContext(TpuLayout(minor_to_major=cache_order)):
+                with torch.tpu.LayoutContext(
+                    torch.tpu.TpuLayout(minor_to_major=cache_order)
+                ):
                     cache = cache_cpu.to("tpu")
-                with LayoutContext(TpuLayout(minor_to_major=values_order)):
+                with torch.tpu.LayoutContext(
+                    torch.tpu.TpuLayout(minor_to_major=values_order)
+                ):
                     values = values_cpu.to("tpu")
                 for tensor, order in ((cache, cache_order), (values, values_order)):
-                    layout = compiler.get_device_layout_if_materialized(tensor)
+                    layout = torch.tpu.get_device_layout_if_materialized(tensor)
                     self.assertIsNotNone(layout)
                     self.assertEqual(layout[0], order)
                 model = torch.nn.Module()

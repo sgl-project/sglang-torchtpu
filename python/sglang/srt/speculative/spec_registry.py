@@ -114,7 +114,18 @@ class CustomSpecAlgo:
     def supports_tpu_direct_compile(self) -> bool:
         return False
 
+    def supports_pd_decode_radix_cache(self, config) -> bool:
+        """Whether decode can retain target KV prefixes for this algorithm."""
+        return False
+
     def supports_pd_decode_swa_hicache(self) -> bool:
+        return False
+
+    def supports_hicache_dcp(self, config) -> bool:
+        """Whether every KV pool the algorithm caches supports DCP indexing."""
+        return False
+
+    def supports_tpu_unified_kv_pool(self) -> bool:
         return False
 
     def supports_kv_free_fence(self, *, copies_draft_tail: bool) -> bool:
@@ -286,3 +297,17 @@ def get_spec(name: Optional[str]) -> Optional[CustomSpecAlgo]:
     if name is None:
         return None
     return _REGISTRY.get(name.upper())
+
+
+def supports_pd_decode_radix_cache(name: str | None, config) -> bool:
+    if name in (None, "DFLASH", "DSPARK", "EAGLE", "EAGLE3"):
+        return True
+    plugin = get_spec(name)
+    return plugin is not None and plugin.supports_pd_decode_radix_cache(config)
+
+
+def supports_hicache_dcp(name: str | None, config) -> bool:
+    if name in (None, "DSPARK", "DFLASH"):
+        return True
+    plugin = get_spec(name)
+    return plugin is not None and plugin.supports_hicache_dcp(config)

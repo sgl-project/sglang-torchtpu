@@ -13,13 +13,21 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
-ROOT = Path(__file__).resolve().parents[3]
+# Keep Bazel's runfiles path instead of following its symlink to the checkout.
+ROOT = Path(__file__).absolute().parents[3]
 sys.path.insert(0, str(ROOT))
 
 from benchmark.tpu.launch_server import load_recipe, plan_launch
 from benchmark.tpu.recipe.configs import base, config_eval
 from benchmark.tpu.recipe.configs.base import CONFIG as BASE_CONFIG
 from benchmark.tpu.recipe.configs.qwen3_0_6b import CONFIG
+from scripts.ci.tpu import render_recipe
+
+
+def _server_argv(command):
+    """Strip either the Python module launcher or the Bazel executable prefix."""
+    start = next(i for i, argument in enumerate(command) if argument.startswith("--"))
+    return command[start:]
 
 
 class TestTpuConfigEval(unittest.TestCase):
@@ -129,7 +137,7 @@ class TestMultiHostPDEngines(unittest.TestCase):
                 self.assertEqual(args["disaggregation_mode"], role)
                 self.assertEqual(args["disaggregation_transfer_backend"], "raiden")
                 self.assertIsNone(plan.router)
-                argv = plan.command[plan.command.index("sglang.launch_server") + 1 :]
+                argv = _server_argv(plan.command)
                 parser = argparse.ArgumentParser()
                 ServerArgs.add_cli_args(parser)
                 parser.parse_args(argv)
@@ -222,7 +230,7 @@ class TestAccuracyRecipes(unittest.TestCase):
         for recipe in self.MULTIHOST + self.SINGLE_HOST:
             with self.subTest(recipe=recipe):
                 plan = plan_launch(load_recipe(recipe), inherited=topology)
-                argv = plan.command[plan.command.index("sglang.launch_server") + 1 :]
+                argv = _server_argv(plan.command)
                 parser = argparse.ArgumentParser()
                 ServerArgs.add_cli_args(parser)
                 try:
@@ -324,9 +332,6 @@ class TestRenderedCookbookCommands(unittest.TestCase):
 
         from sglang.srt.server_args import ServerArgs
 
-        sys.path.insert(0, str(ROOT / "scripts/ci/tpu"))
-        import render_recipe
-
         for page in self.PAGES:
             text = (ROOT / page).read_text()
             markers = list(render_recipe.MARKER.finditer(text))
@@ -369,7 +374,7 @@ class TestMuseSparkPDPP8Recipe(unittest.TestCase):
         self.assertEqual(args["moe_runner_backend"], "auto")
         self.assertTrue(args["disable_overlap_schedule"])
         self.assertEqual(plan.env["SGLANG_PP_LAYER_PARTITION"], "7,8,8,8,8,8,8,7")
-        argv = plan.command[plan.command.index("sglang.launch_server") + 1 :]
+        argv = _server_argv(plan.command)
         parser = argparse.ArgumentParser()
         ServerArgs.add_cli_args(parser)
         parser.parse_args(argv)
@@ -431,7 +436,7 @@ class TestMuseSparkPDPP8Recipe(unittest.TestCase):
 
         for label, plan in (("prefill", prefill_plan), ("decode", decode_plan)):
             with self.subTest(role=label):
-                argv = plan.command[plan.command.index("sglang.launch_server") + 1 :]
+                argv = _server_argv(plan.command)
                 parser = argparse.ArgumentParser()
                 ServerArgs.add_cli_args(parser)
                 parser.parse_args(argv)

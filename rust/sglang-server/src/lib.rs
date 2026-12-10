@@ -29,18 +29,22 @@ pub use api_server::http::pre_generate::abortable_before_generate;
 #[cfg(feature = "test-support")]
 pub mod test_support {
     pub use crate::api_server::http::pre_generate::test_support::*;
+    pub use crate::multi_modality::encoded::test_support::*;
     pub use crate::utils::runtime::test_support::*;
 }
+pub use message::buffers::ExternalBuffer;
 pub use message::config::{
-    DefaultSamplingParams, DisaggregationMode, Http2Config, MetricsConfig, MmFamily, MmResample,
-    MmSpec, ModelConfig, RequestLogConfig, RustServerServerArgs, ServerArgs,
+    AuthLevel, DefaultSamplingParams, DisaggregationMode, Http2Config, MetricsConfig, MmFamily,
+    MmResample, MmSpec, ModelConfig, RequestLogConfig, RustServerServerArgs, ServerArgs,
 };
 pub use message::multimodal::{MediaHints, MmItem};
-pub use message::request::{GenerateRequest, MediaAdmission, MmData, ProcessorFetch};
+pub use message::request::{
+    DispatchFinishTime, GenerateRequest, MediaAdmission, MmCancellation, MmData, ProcessorFetch,
+};
 pub use message::sampling::SamplingParams;
 pub use message::types::TokenIds;
 pub use multi_modality::encoded::{
-    MRope, MmEncodedEntry, MmEncodedItem, MmMetaValue, MmModality, MmTokenIds,
+    MRope, MmEncodedEntry, MmEncodedItem, MmMetaValue, MmModality, MmTokenIds, feature_digest,
 };
 pub use multi_modality::payload::{ResolvedMediaWork, resolve_media_work};
 pub use multi_modality::worker::{MediaError, MmProcessOutput, MmProcessor, MmRequestInfo};
@@ -64,13 +68,14 @@ use crate::utils::{logging, runtime, shm::ShmSegment};
 /// msgpack sidecar) that `RustMmProcessor.wrap_encoded` or an external
 /// package's wrapper consumes. An inline buffer is a numpy array, shaped, that
 /// **owns** the Rust vector (no copy); a shm buffer is a [`ShmBuffer`] naming
-/// the segment to map. `frozen`: immutable snapshot, so field access never
-/// contends on a borrow.
+/// the segment to map; an external buffer is the object its processor's
+/// [`ExternalBuffer`] built. `frozen`: immutable snapshot, so field access
+/// never contends on a borrow.
 #[pyclass(frozen, get_all)]
 pub struct IngressRequest {
     header: Py<PyBytes>,
-    /// `(name, numpy array | ShmBuffer)` in producer order; empty for control
-    /// requests.
+    /// `(name, numpy array | ShmBuffer | external buffer)` in producer order;
+    /// empty for control requests.
     buffers: Vec<(String, Py<PyAny>)>,
 }
 
@@ -131,7 +136,8 @@ impl ShmBuffer {
 }
 
 /// Hand one buffer across: the inline vector becomes a numpy array owning it,
-/// viewed with the buffer's shape; the shm segment becomes its name.
+/// viewed with the buffer's shape; the shm segment becomes its name; an
+/// external buffer becomes the object its processor builds.
 fn buffer_to_py(py: Python<'_>, buffer: message::buffers::Buffer) -> PyResult<(String, Py<PyAny>)> {
     use message::buffers::{BufferData, BufferStore};
     use numpy::{IntoPyArray, PyArrayMethods};
@@ -162,6 +168,7 @@ fn buffer_to_py(py: Python<'_>, buffer: message::buffers::Buffer) -> PyResult<(S
         BufferStore::Shm { segment, dtype } => {
             Py::new(py, ShmBuffer::new(segment, dtype.numpy(), shape))?.into_any()
         }
+        BufferStore::External(external) => external.into_py(py)?,
     };
     Ok((buffer.name, value))
 }
@@ -180,6 +187,16 @@ pub type HttpLayer = Arc<dyn Fn(axum::Router) -> axum::Router + Send + Sync>;
 /// normalized the body.
 #[derive(Clone, Copy, Debug)]
 pub struct RequestStart(pub std::time::Instant);
+
+/// Per-request data for the scheduler, as a request extension: a msgpack
+/// map an [`HttpLayer`] encodes and inserts. `/generate` attaches it to the
+/// request it decodes, and the request carries it to the scheduler as its
+/// `ext` buffer, which an embedding package's `RustServer._admit_ext` reads.
+/// A client cannot send one: only a layer in this process can set an
+/// extension. `/generate` refuses a batch body that carries one; other routes
+/// ignore it.
+#[derive(Clone, Debug)]
+pub struct GenerateExt(pub Vec<u8>);
 
 /// Handle owned by the Python scheduler process. Construct once via
 /// [`Server::start`], then poll it from the scheduler event loop.
@@ -225,6 +242,7 @@ impl Server {
             None,
             None,
             Vec::new(),
+            std::collections::HashMap::new(),
         )
     }
 
@@ -418,10 +436,14 @@ impl Server {
     /// [`AbortHook`]), and `server_info_state_keys` names the package
     /// scheduler's own `internal_state` fields, which `/server_info` reports
     /// as the scheduler set them; a name it already reports, or one given
-    /// twice, fails the start.
+    /// twice, fails the start. `auth_levels` are the package's own
+    /// declarations of a route's auth level, by the route's path: a declared
+    /// level wins over the route's entry in `auth_levels.json`, as a level
+    /// that the package writes to Python's `AUTH_LEVELS` at install does on
+    /// the Python server.
     #[allow(clippy::too_many_arguments)]
     pub fn start_with_extensions(
-        server_args: ServerArgs,
+        mut server_args: ServerArgs,
         port_offset: Option<u16>,
         to_scheduler_cap: usize,
         from_scheduler_cap: usize,
@@ -432,7 +454,9 @@ impl Server {
         generate_validator: Option<Arc<dyn GenerateValidator>>,
         abort_hook: Option<Arc<dyn AbortHook>>,
         server_info_state_keys: Vec<String>,
+        auth_levels: std::collections::HashMap<String, AuthLevel>,
     ) -> PyResult<Self> {
+        server_args.api_keys.declared_levels = auth_levels;
         // `server_args` already arrived typed (pyo3 rejected any missing/extra/
         // mistyped field when Python constructed it); only value checks remain.
         server_args
