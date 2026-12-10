@@ -841,6 +841,11 @@ class TpuEnvs:
     # once every rank has uploaded its shards. Weight reload and export are refused
     # afterwards.
     SGLANG_TPU_DSV41_ENGRAM_HBM_RELEASE_HOST_TABLES = EnvBool(False)
+    # Compile the target forward as two programs cut before the last Engram layer
+    # (model layer 14): head = embed .. the layer before, tail = that layer ..
+    # logits, so a late-bound input (the host-staged layer-14 Engram rows) can be
+    # bound to the tail only. Same outputs.
+    SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT = EnvBool(False)
     # Engram glue: identity column tables as reshapes, the per-rank row range as
     # a lookup operand, and the gate's q * k weight product kept as a load-time
     # buffer. Same outputs.

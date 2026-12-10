@@ -1570,6 +1570,12 @@ def _engram_release_hook_specs():
     return release_hook_specs()
 
 
+def _layer_split_hook_specs():
+    from sglang_tpu.models.deepseek_v41.layer_split import hook_specs
+
+    return hook_specs()
+
+
 def fused_oproj_hook_specs():
     """The fused output projection, only when SGLANG_TPU_DSV41_FUSED_OPROJ=1 (target)
     or SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ=1 (DSpark draft, prepared at load and
@@ -2044,6 +2050,7 @@ def hook_specs():
         *fused_oproj_hook_specs(),
         *tp8_wo_a_hook_specs(),
         *_engram_release_hook_specs(),
+        *_layer_split_hook_specs(),
         *engram_columns_hook_specs(),
         *engram_tp8_split_hook_specs(),
         *engram_prefill_gate_hook_specs(),

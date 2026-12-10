@@ -1479,12 +1479,219 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
             )
 
             prepare_direct_compile(self)
-        call, warmup_async = super()._direct_compile(fn)
+        cut = _split_cut_layer(self)
+        if cut is not None:
+            call, warmup_async = self._direct_compile_split(fn, cut)
+        else:
+            call, warmup_async = super()._direct_compile(fn)
         if self._engram_hasher is None or not engram_host.shared_host_tables(
             self.model_runner.model
         ):
             return call, warmup_async
         return _carrying_engram(call), _carrying_engram(warmup_async)
+
+    def _direct_compile_split(self, fn, cut: int):
+        """SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT: the target forward as two compiled
+        programs cut before decoder layer ``cut`` (layer_split.LayerSplit). The head
+        writes the carry into fixed-size buffers kept in the donated KV state
+        (_SplitCarryKVPool) and the tail reads them, so neither program takes the
+        other's outputs: each traces, submits and verifies on its own (shared SPMD
+        warmup executes only after the join). Every launch runs both, in order, on
+        every rank."""
+        from sglang_tpu.models.deepseek_v41 import layer_split as split_mod
+        from sglang_tpu.models.deepseek_v41.layer_split import LayerSplit, SplitHeadDone
+
+        core = self.model_runner.model.model
+        # Built on first use (trace, launch or pool state), not here: install()
+        # compiles before the token buckets that size the carry are set.
+        self._split_carry_factory = lambda: self._split_carry_buffers(core, cut)
+
+        def carry_dict():
+            return self._split_carry_buffers(core, cut).as_dict()
+
+        def fn_head(input_ids, positions, forward_batch, *args, **kwargs):
+            core.layer_split = LayerSplit("head", cut, buffers=carry_dict())
+            try:
+                # Also here: a forward off the pre-from-prev path never reaches the
+                # layer-loop hook that checks it.
+                split_mod.check(core, core.layer_split)
+                fn(input_ids, positions, forward_batch, *args, **kwargs)
+            except SplitHeadDone as done:
+                # The head's layer loop stored the carry and ended the forward.
+                return done.output
+            finally:
+                core.layer_split = None
+            raise RuntimeError("The LayerSplit head forward did not reach the cut")
+
+        def fn_tail(input_ids, positions, forward_batch, *args, **kwargs):
+            core.layer_split = LayerSplit("tail", cut, buffers=carry_dict())
+            try:
+                split_mod.check(core, core.layer_split)
+                return fn(input_ids, positions, forward_batch, *args, **kwargs)
+            finally:
+                core.layer_split = None
+
+        call_head, warm_head = super()._direct_compile(
+            fn_head, name=f"{self.name}/head"
+        )
+        call_tail, warm_tail = super()._direct_compile(
+            fn_tail, name=f"{self.name}/tail"
+        )
+        _log_split_cut(self.name, cut)
+
+        def call(*args, **kwargs):
+            call_head(*args, **kwargs)
+            return call_tail(*args, **kwargs)
+
+        def warmup_async(*args, **kwargs):
+            # Both submitted now, against this call's metadata; executed in order.
+            head = warm_head(*args, **kwargs)
+            tail = warm_tail(*args, **kwargs)
+            return PendingCall(lambda: (head.wait(), tail.wait())[1])
+
+        return call, warmup_async
+
+    def _split_carry_buffers(self, core, cut: int) -> _SplitCarry:
+        carry = getattr(self, "_split_carry", None)
+        if carry is None:
+            device = core.embed_tokens.weight.device
+            n_aux = sum(1 for i in (core.dspark_layers_to_capture or ()) if i < cut)
+            from sglang.srt.layers.moe import get_moe_a2a_backend
+
+            dp_ids = get_parallel().attn_dp_size > 1 and get_moe_a2a_backend().is_none()
+            # Every forward family's padded rows, incl. TARGET_VERIFY's batch x width.
+            rows = self._largest_forward_tokens()
+            carry = _SplitCarry(
+                rows=rows,
+                hc=core.hc_mult,
+                hidden=core.hidden_size,
+                dtype=core.embed_tokens.weight.dtype,
+                n_aux=n_aux,
+                # The global DP buffer holds every attention-DP rank's padded rows.
+                ids_len=(rows * get_parallel().attn_dp_size if dp_ids else 0),
+                device=device,
+            )
+            self._split_carry = carry
+        return carry
+
+    def get_direct_compile_kv_pool(self):
+        pool = super().get_direct_compile_kv_pool()
+        if getattr(self, "_split_carry_factory", None) is None:
+            return pool
+        # One wrapper for the head and the tail: KV handbacks on a pool share its
+        # installed-output table, as both phases of one forward should.
+        wrapper = getattr(self, "_split_kv_pool", None)
+        if wrapper is None or wrapper._kv_pool is not pool:
+            wrapper = _SplitCarryKVPool(kv_pool=pool, carry=self._split_carry_factory)
+            self._split_kv_pool = wrapper
+        return wrapper
+
+
+class _SplitCarry:
+    """SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT: the head-to-tail carry's fixed-size
+    device buffers (rows = the largest padded batch): residual [R, hc, H], pre
+    [R, hc] f32, the head's DSpark captures [R, H] each, and the gathered
+    input_ids_global when attention DP gathers them. Kept in the donated KV state."""
+
+    def __init__(self, *, rows, hc, hidden, dtype, n_aux, ids_len, device):
+        self.residual = torch.zeros((rows, hc, hidden), dtype=dtype, device=device)
+        self.pre = torch.zeros((rows, hc), dtype=torch.float32, device=device)
+        self.aux = [
+            torch.zeros((rows, hidden), dtype=dtype, device=device)
+            for _ in range(n_aux)
+        ]
+        self.ids = (
+            torch.zeros((ids_len,), dtype=torch.int32, device=device)
+            if ids_len
+            else None
+        )
+
+    def tensors(self) -> list[torch.Tensor]:
+        out = [self.residual, self.pre, *self.aux]
+        return out + ([self.ids] if self.ids is not None else [])
+
+    def set_tensors(self, tensors: list[torch.Tensor]) -> None:
+        n = 2 + len(self.aux)
+        self.residual, self.pre = tensors[0], tensors[1]
+        self.aux = list(tensors[2:n])
+        if self.ids is not None:
+            self.ids = tensors[n]
+
+    def as_dict(self) -> dict:
+        d = {"residual": self.residual, "pre": self.pre, "aux": list(self.aux)}
+        if self.ids is not None:
+            d["input_ids_global"] = self.ids
+        return d
+
+    def nbytes(self) -> int:
+        return sum(t.numel() * t.element_size() for t in self.tensors())
+
+
+class _SplitCarryKVPool:
+    """KVPool over the KV state followed by the split carry's buffers (the head
+    writes them in place inside its program; direct_compile carries the writes as
+    state and hands the buffers back, as for the top-k capture caches)."""
+
+    def __init__(self, *, kv_pool, carry) -> None:
+        """``carry``: the _SplitCarry, or a callable building it on first use."""
+        self._kv_pool = kv_pool
+        self._carry_or_factory = carry
+        # KV swap handback (kv_handback): get_state is a fresh list and set_state
+        # only stores the given tensors, so the wrapper keeps the pool's opt-in;
+        # without it every split step would hand the KV state back by copy_.
+        self.supports_kv_swap = getattr(kv_pool, "supports_kv_swap", False) is True
+
+    @property
+    def _carry(self) -> _SplitCarry:
+        carry = self._carry_or_factory
+        if not isinstance(carry, _SplitCarry):
+            carry = self._carry_or_factory = carry()
+        return carry
+
+    def __getattr__(self, name):
+        # Everything else (after_first_kv_swap, ...) is the KV pool's.
+        if name.startswith("__") or name in ("_kv_pool", "_carry_or_factory"):
+            raise AttributeError(name)
+        return getattr(self._kv_pool, name)
+
+    def get_state(self) -> list[torch.Tensor]:
+        return [*self._kv_pool.get_state(), *self._carry.tensors()]
+
+    def set_state(self, state: list[torch.Tensor]) -> None:
+        n = len(self._carry.tensors())
+        self._kv_pool.set_state(state[:-n])
+        self._carry.set_tensors(state[-n:])
+
+
+def _split_cut_layer(policy) -> int | None:
+    """SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT: the target's cut layer (the last Engram
+    layer, model layer 14), or None (env off, the draft, or fewer than two Engram
+    layers)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT.get():
+        return None
+    if getattr(policy, "_engram_hasher", None) is None:
+        return None  # not the Engram target (the DSpark draft has no Engram)
+    core = getattr(policy.model_runner.model, "model", None)
+    layers = getattr(core, "layers", None)
+    if layers is None:
+        return None
+    engram_layers = [
+        i
+        for i, layer in enumerate(layers)
+        if getattr(layer, "engram", None) is not None
+    ]
+    if len(engram_layers) < 2:
+        return None
+    return engram_layers[-1]
+
+
+@functools.cache
+def _log_split_cut(name: str, cut: int) -> None:
+    logger.info(
+        "[tpu] site=engram_split_cut used=True graph=%s cut_layer=%d", name, cut
+    )
 
 
 def _with_step_start(fn):

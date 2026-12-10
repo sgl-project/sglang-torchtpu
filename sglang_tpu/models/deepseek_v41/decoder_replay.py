@@ -40,6 +40,7 @@ and the spec worker index rows as without replay.
 """
 
 import contextlib
+import functools
 from typing import List, NamedTuple, Optional, Sequence
 
 import torch
@@ -525,7 +526,45 @@ def skip_empty_decoder(
     keeps a decoder row (bucket 0), stop the layer loop at the first decoder
     layer. Every row's output is then unread (each request is mid-prompt), so
     the decoder layers and their MoE collectives are skipped on every rank
-    together; the DSpark aux rows of skipped capture layers are zeros."""
+    together; the DSpark aux rows of skipped capture layers are zeros.
+
+    SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT (``model.layer_split``, layer_split.py): the
+    head runs the loop up to the cut (it stops before the decoder layers:
+    late_layer_start >= the cut); the tail runs the skip below as the whole
+    forward would, from the cut."""
+    split = getattr(model, "layer_split", None)
+    args = (
+        model,
+        positions,
+        hidden_states,
+        forward_batch,
+        input_ids,
+        input_ids_global,
+        capture_dspark,
+        dspark_aux_hidden_states,
+    )
+    if split is None:
+        return _skip_empty_decoder(original, *args)
+    from sglang_tpu.models.deepseek_v41 import layer_split as split_mod
+
+    if split.phase == "head":
+        return split_mod.run_head(original, model, split, *args[1:])
+    return split_mod.run_tail(
+        functools.partial(_skip_empty_decoder, original), model, split, *args[1:]
+    )
+
+
+def _skip_empty_decoder(
+    original,
+    model,
+    positions,
+    hidden_states,
+    forward_batch,
+    input_ids,
+    input_ids_global,
+    capture_dspark,
+    dspark_aux_hidden_states,
+):
     from sglang.srt.model_executor.forward_context import get_attn_backend
 
     start = getattr(model, "late_layer_start", None)
@@ -752,7 +791,15 @@ def scatter_dspark_capture(
     read its compact-tail branch as the identity (``FullLayoutTail``)."""
     from sglang.srt.model_executor.forward_context import get_attn_backend
 
+    split = getattr(model, "layer_split", None)
     with _model_forward(get_attn_backend()):
+        if split is not None and split.phase == "head":
+            # The head program ends at the cut; the tail scatters its captures.
+            return original(model, input_ids, positions, forward_batch, *args, **kwargs)
+        if split is not None:
+            from sglang_tpu.models.deepseek_v41 import layer_split as split_mod
+
+            original = functools.partial(split_mod.tail_prelude, original)
         return _scatter_dspark_capture(
             original, model, input_ids, positions, forward_batch, *args, **kwargs
         )
