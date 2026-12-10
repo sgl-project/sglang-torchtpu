@@ -5264,23 +5264,42 @@ def resolve_step_c_rpa_plan(
         kv_pack_bd4=kv_pack_bd4,
     )
     if priv_grp > 1 and kv_pack_bd4:
-        # Wave-103 (dec-rpa-w103): on K>2 TP=16 BD4 shfp8 shared64 B==64, promote
-        # priv_group_size=4, priv_blk_pages=8 (spg=32, 8 MiB VMEM <= max_bkv_rows;
-        # -0.063..-0.180ms 0-ULP; B>=128/K=2/noprivgrp stay untouched).
+        # Wave-103/104 (dec-rpa-w103/w104): on K>2 TP=16 BD4 shfp8 shared64:
+        # - B==64 (w103): promote priv_group_size=4, priv_blk_pages=8 (spg=32, <= max_bkv_rows).
+        # - B in (128, 256, 384) (w104): promote priv_group_size=4, priv_blk_pages=8 (using
+        #   num_slots=3 on B==128 where s=4 OOMs VMEM by 665KB; s=4 fits on B=256/384):
+        #   B=128 -2.60..-12.15ms (-10.3%..-19.4%), B=256 -6.22..-24.69ms (-14.4%..-21.5%),
+        #   B=384 -9.40..-37.62ms (-15.3%..-22.2%), strict 0-ULP!
+        _w104_bd4_big = (
+            (not k2_fused)
+            and (world_size is None or int(world_size) == 16)
+            and eff_b in (128, 256, 384)
+            and sh_grp == 64
+            and cfg_rpa.shared_fp8_qkpv
+            and not (raw_toks & {"noprivgrp", "privg2"})
+        )
         if (
             (not k2_fused)
             and (world_size is None or int(world_size) == 16)
-            and eff_b == 64
             and sh_grp == 64
             and cfg_rpa.shared_fp8_qkpv
             and priv_grp == 2
             and priv_blk_pg == 8
-            and (cfg_rpa.num_slots * max(bkv_slot_pages, 32) * phys_page_rows <= max_bkv_rows)
+            and (
+                (eff_b == 64 and (cfg_rpa.num_slots * max(bkv_slot_pages, 32) * phys_page_rows <= max_bkv_rows))
+                or _w104_bd4_big
+            )
         ):
-            cfg_rpa = dataclasses.replace(cfg_rpa, priv_group_size=4, priv_blk_pages=8)
+            _ns_w104 = 3 if (eff_b == 128 and cfg_rpa.num_slots > 3) else cfg_rpa.num_slots
+            cfg_rpa = dataclasses.replace(
+                cfg_rpa, priv_group_size=4, priv_blk_pages=8, num_slots=_ns_w104
+            )
             priv_grp = 4
         need_slot_pg = max(bkv_slot_pages, priv_grp * priv_blk_pg)
-        if cfg_rpa.num_slots * need_slot_pg * phys_page_rows <= max_bkv_rows:
+        if (
+            (_w104_bd4_big and priv_grp == 4 and priv_blk_pg == 8)
+            or (cfg_rpa.num_slots * need_slot_pg * phys_page_rows <= max_bkv_rows)
+        ):
             bkv_slot_pages = need_slot_pg
         else:
             cfg_rpa = dataclasses.replace(cfg_rpa, priv_group_size=1, priv_blk_pages=0)
@@ -5329,13 +5348,15 @@ def resolve_step_c_rpa_plan(
         elif (
             (not k2_fused)
             and (world_size is None or int(world_size) == 8)
-            and eff_b in (64, 128)
-            and not (cfg_rpa.shared_fp8_qkpv or cfg_rpa.shared_fp8_pv_only)
+            and (
+                (eff_b in (64, 128) and not (cfg_rpa.shared_fp8_qkpv or cfg_rpa.shared_fp8_pv_only))
+                or (eff_b in (64, 128, 256) and not (raw_toks & {"noprivgrp", "privg2"}))
+            )
         ):
-            # Wave-103 (dec-rpa-w103): on K>2 TP=8 D2 !shfp8 (BF16) shared64 B in (64, 128),
-            # promote priv_group_size=4, priv_blk_pages=8 (spg=32; fits in VMEM on both BF16
-            # and W4A8: B=64 -0.171/-0.174ms, B=64 LP -0.430/-0.327ms, B=128 -0.274/-0.191ms,
-            # 0-ULP; B=256 OOMs VMEM & shfp8 B=64 regresses +0.129ms -> strictly guarded off).
+            # Wave-103/104 (dec-rpa-w103/w104): on K>2 TP=8 D2 shared64 B in (64, 128, 256),
+            # promote priv_group_size=4, priv_blk_pages=8 (spg=32; B=256 uses num_slots=3 in
+            # the c4k block below to stay within VMEM): B=64 SHFP8 -1.10..-3.68ms, B=128 SHFP8
+            # -2.55..-12.87ms (-15.0%), B=256 SHFP8/BF16 -6.51..-23.43ms (-14.6%), strict 0-ULP!
             cfg_rpa = dataclasses.replace(cfg_rpa, priv_group_size=4, priv_blk_pages=8)
             bkv_slot_pages = need_pg4_slot
         else:
@@ -5363,11 +5384,12 @@ def resolve_step_c_rpa_plan(
                 if cfg_rpa.sh_sub_chunk > 0
                 else (2048 if _is_fp8_w101 else 0)
             )
+            _ns_w101 = 3 if (eff_b == 256 and cfg_rpa.priv_group_size == 4) else 4
             cfg_rpa = dataclasses.replace(
                 cfg_rpa,
                 chunk_sz=4096,
                 max_ring_pages=8,
-                num_slots=4,
+                num_slots=_ns_w101,
                 sh_sub_chunk=_sub_keep_w101,
             )
             bkv_slot_pages = max(

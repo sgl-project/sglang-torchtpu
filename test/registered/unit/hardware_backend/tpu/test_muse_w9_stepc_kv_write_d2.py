@@ -2619,7 +2619,7 @@ def test_wave17_step_c_ring_grp_and_priv_grp_aot_and_interpret():
         shared_group_size=64,
         has_shared_prefix=True,
     )
-    assert ok_sh_d2 is True and (cfg_sh_d2.priv_group_size, cfg_sh_d2.priv_blk_pages, slot_sh_d2) == (2, 8, 16)
+    assert ok_sh_d2 is True and (cfg_sh_d2.priv_group_size, cfg_sh_d2.priv_blk_pages, slot_sh_d2) == (4, 8, 32)
 
     for tp_a, b_a, pps_a, d2_a, bd4_a, dist_a, mode_a in (
         (8, 64, 20, True, False, 3, "w8,c1024,batchfull,dyn4k"),
@@ -7477,7 +7477,7 @@ def test_wave33_w49_bd4_b16_b8_c16k_s3_and_d2_sh64_pg4_aot():
         has_shared_prefix=True, allow_large_b=True, world_size=8,
     )
     assert ok_s3 and (cd2_s3.chunk_sz, cd2_s3.num_slots, cd2_s3.priv_group_size, cd2_s3.priv_blk_pages, spg_s3) == (
-        8192, 3, 2, 8, 16,
+        8192, 3, 4, 8, 32,
     )
     cd2_np, _, spg_np, _, ok_np = mkb.resolve_step_c_rpa_plan(
         f"{rm_d2_s4_fp8},noprivgrp", sliding_window=None, pages_per_seq=520, phys_page_rows=256,
