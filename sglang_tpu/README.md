@@ -65,6 +65,8 @@ sglang_tpu/
   attention/pallas/      Pallas attention kernels (was layers/attention/pallas)
   moe/pallas/            Pallas MoE kernels (was layers/moe/pallas)
   disaggregation/{tpu,raiden}/
+  hicache/gcs/           GCS L3 KV backend (README inside); loaded as a dynamic HiCache backend
+  rust/gcs/              native GCS client crate, built as the sglang-gcs-client wheel (README inside)
   graph_runner/          decode graph runner + ViT compile runners
   <everything else>      was python/sglang/srt/hardware_backend/tpu/
 ```

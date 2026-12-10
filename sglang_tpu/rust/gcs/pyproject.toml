@@ -1,0 +1,13 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "sglang-gcs-client"
+dynamic = ["version"]
+requires-python = ">=3.10"
+description = "GCS v2 pointer I/O for SGLang host KV cache"
+
+[tool.maturin]
+features = ["python"]
+module-name = "sglang_gcs_client"

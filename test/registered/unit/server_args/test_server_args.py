@@ -3219,6 +3219,27 @@ class TestHiCacheArgs(CustomTestCase):
                 expected_decode_backend,
             )
 
+    def test_gcs_l3_is_rejected_only_on_decode(self):
+        from sglang_tpu.hooks.hicache_gcs import resolve_gcs_hicache
+
+        for role, backend, error in (
+            ("prefill", "gcs", None),
+            ("prefill", "file", None),
+            ("decode", "file", None),
+            ("decode", "gcs", "decode server"),
+        ):
+            with self.subTest(role=role, backend=backend):
+                args = self._make_args(
+                    enable_hierarchical_cache=True,
+                    disaggregation_mode=role,
+                    hicache_storage_backend=backend,
+                )
+                if error is None:
+                    resolve_gcs_hicache(args, lambda _args: None)
+                else:
+                    with self.assertRaisesRegex(ValueError, error):
+                        resolve_gcs_hicache(args, lambda _args: None)
+
     def test_buffer_only_accepts_both_tree_cores(self):
         for backend in ("python", "rust"):
             args = self._make_args(

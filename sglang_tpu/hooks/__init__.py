@@ -57,6 +57,8 @@ from sglang_tpu.hooks.glm5_next_vision import (
     forward_glm5_next_multimodal,
 )
 from sglang_tpu.hooks.glm_flash_megakernel import route_glm_flash_megakernel
+from sglang_tpu.hooks.hicache_gcs import hook_specs as hicache_gcs_hooks
+from sglang_tpu.hooks.hicache_gcs import register_gcs_hicache
 from sglang_tpu.hooks.hicache_swa_metrics import hook_specs as hicache_swa_metrics_hooks
 from sglang_tpu.hooks.host_padding import hook_specs as host_padding_hooks
 from sglang_tpu.hooks.k3_megakernel import (
@@ -519,6 +521,8 @@ HOOKS.extend(host_padding_hooks())
 
 HOOKS.extend(hicache_swa_metrics_hooks())
 
+HOOKS.extend(hicache_gcs_hooks())
+
 HOOKS.extend(swa_miss_metrics_hooks())
 
 HOOKS.extend(hook_specs())
@@ -573,6 +577,7 @@ def register() -> None:
     # registered with the worker's init_backend.
     add_attention_backend_choices(["flywheel"])
     register_tpu_dsv4_resolution_hooks()
+    register_gcs_hicache()
     register_unified_hicache_strategy()
 
     from sglang.srt.plugins.hook_registry import HookRegistry

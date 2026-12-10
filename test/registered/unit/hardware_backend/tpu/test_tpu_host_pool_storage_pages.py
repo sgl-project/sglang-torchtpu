@@ -17,18 +17,20 @@ the three methods the HiCache controller's generic page path calls
 """
 
 import os
+import sys
 import tempfile
 import unittest
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
 from sglang.srt.managers.cache_controller import storage_model_name
 from sglang.srt.mem_cache.hicache_storage import HiCacheFile, HiCacheStorageConfig
+from sglang.srt.mem_cache.pool_host.base import host_memory_budget_scope
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
-from sglang_tpu.kv_pool_host import TpuFusedMHATokenToKVPoolHost
+from sglang_tpu.kv_pool_host import TpuDMAHostKVPool, TpuFusedMHATokenToKVPoolHost
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -42,10 +44,18 @@ LAYOUTS = (("token_major", TOKEN_MAJOR_PAGE), ("seq_along_lane", SEQ_ALONG_LANE_
 
 
 class _FakeDevicePool:
-    def __init__(self, page_shape, dtype, layout="token-major", kv_pack_heads=1):
+    def __init__(
+        self,
+        page_shape,
+        dtype,
+        layout="token-major",
+        kv_pack_heads=1,
+        layer_num=LAYER_NUM,
+        start_layer=0,
+    ):
         self._fused = torch.empty((2,) + page_shape, dtype=dtype)
-        self.layer_num = LAYER_NUM
-        self.start_layer = 0
+        self.layer_num = layer_num
+        self.start_layer = start_layer
         # init_kv_buffer picks the host allocator by the DEVICE pool's device
         # ("tpu" -> alloc_tpu_host, plain unpinned CPU memory).
         self.device = "tpu"
@@ -61,10 +71,12 @@ class _FakeDevicePool:
         return f"{self.KV_LAYOUT_NAME}-hp{self.kv_pack_heads}-p{self.kv_packing}"
 
 
-def _host_pool(page_shape, dtype=torch.float32, **device_pool_kwargs):
+def _host_pool(
+    page_shape, dtype=torch.float32, *, page_size=PAGE_SIZE, **device_pool_kwargs
+):
     pool = TpuFusedMHATokenToKVPoolHost.__new__(TpuFusedMHATokenToKVPoolHost)
     pool.device_pool = _FakeDevicePool(page_shape, dtype, **device_pool_kwargs)
-    pool.page_size = PAGE_SIZE
+    pool.page_size = page_size
     pool.dtype = dtype
     pool.page_num = PAGE_NUM
     pool.pin_memory = False
@@ -292,6 +304,143 @@ class TestTpuHostPoolStoragePages(CustomTestCase):
         # The tag is fixed by __init__ (here: its helper), not by a class
         # default, so a pool never reports a layout it was not built with.
         self.assertIsNone(TpuFusedMHATokenToKVPoolHost.storage_format_tag)
+
+
+class _NativeBytePool:
+    """Only the native memory boundary is replaced; page packing stays real."""
+
+    def __init__(self, tensors, **kwargs):
+        self.blocks = [
+            [
+                bytearray(t[0].nbytes // t[0].shape[0])
+                for _ in range(kwargs["host_blocks_to_allocate"])
+            ]
+            for t in tensors
+        ]
+
+    def read_block_bytes(self, layer_idx, block_id):
+        return bytes(self.blocks[layer_idx][block_id])
+
+    def write_block_bytes(self, layer_idx, block_id, payload):
+        block = self.blocks[layer_idx][block_id]
+        if len(payload) != len(block):
+            raise ValueError("wrong native block size")
+        block[:] = payload
+
+
+def _dma_host_pool(
+    *,
+    dtype=torch.float8_e4m3fn,
+    layer_num=2,
+    start_layer=0,
+    page_size=4,
+    layout="token-major",
+    host_ratio=2,
+    tensor_shapes=None,
+):
+    tensors = [
+        torch.zeros(shape, dtype=dtype)
+        for shape in (tensor_shapes or [(2, 4, 1, 1, 4)] * layer_num)
+    ]
+    device = SimpleNamespace(
+        store_dtype=dtype,
+        size=8,
+        start_layer=start_layer,
+        end_layer=start_layer + layer_num,
+        layer_num=layer_num,
+        page_buffers=lambda: tensors,
+        kv_layout_tag=lambda: f"{layout}-hp1-p4",
+    )
+    native_module = ModuleType("tpu_sync.api.torch.kv_cache_manager")
+    native_module.KVCacheManager = _NativeBytePool
+    with (
+        patch.dict(sys.modules, {native_module.__name__: native_module}),
+        patch.dict(
+            os.environ, {"SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM": "0"}
+        ),
+        host_memory_budget_scope(1 << 40),
+    ):
+        return TpuDMAHostKVPool(device, host_ratio, 0, page_size, "page_first_fused")
+
+
+class TestTpuDMAStoragePages(CustomTestCase):
+    def test_fp8_snapshot_round_trips_to_another_engine(self):
+        writer, reader = _dma_host_pool(), _dma_host_pool(host_ratio=3)
+        native = writer.transfer._mgr
+        native.write_block_bytes(0, 1, bytes(range(16)))
+        native.write_block_bytes(1, 1, bytes(range(16, 32)))
+        snapshot = writer.get_data_page(4)
+        self.assertEqual(snapshot.dtype, torch.uint8)
+        self.assertEqual(snapshot.tolist(), list(range(32)))
+        native.write_block_bytes(0, 1, bytes(16))
+        # The storage worker owns an independent buffer until native I/O returns.
+        self.assertEqual(snapshot.tolist(), list(range(32)))
+        with tempfile.TemporaryDirectory() as tmp:
+            source = _file_backend(
+                tmp, storage_model_name("org/model", writer, writer.dtype)
+            )
+            target = _file_backend(
+                tmp, storage_model_name("org/model", reader, reader.dtype)
+            )
+            self.assertTrue(source.set("page", snapshot))
+            fetched = target.get("page", reader.get_dummy_flat_data_page())
+            self.assertIsNotNone(fetched)
+            reader.set_from_flat_data_page(8, fetched)
+        self.assertEqual(reader.transfer._mgr.read_block_bytes(0, 2), bytes(range(16)))
+        self.assertEqual(
+            reader.transfer._mgr.read_block_bytes(1, 2), bytes(range(16, 32))
+        )
+        self.assertEqual(reader.transfer._mgr.read_block_bytes(0, 0), bytes(16))
+
+    def test_page_restore_splits_unequal_native_blocks_in_registration_order(self):
+        pool = _dma_host_pool(tensor_shapes=[(2, 4, 1, 1, 4), (2, 4, 1, 1, 8)])
+        payload = torch.arange(48, dtype=torch.uint8)
+        pool.set_from_flat_data_page(4, payload)
+        self.assertEqual(pool.transfer._mgr.read_block_bytes(0, 1), bytes(range(16)))
+        self.assertEqual(
+            pool.transfer._mgr.read_block_bytes(1, 1), bytes(range(16, 48))
+        )
+        self.assertTrue(torch.equal(pool.get_data_page(4), payload))
+
+    def test_wrong_size_restore_cannot_modify_any_layer(self):
+        pool = _dma_host_pool()
+        for size in (31, 33):
+            with self.subTest(size=size):
+                with self.assertRaises(ValueError):
+                    pool.set_from_flat_data_page(0, torch.ones(size, dtype=torch.uint8))
+                self.assertEqual(pool.transfer._mgr.read_block_bytes(0, 0), bytes(16))
+                self.assertEqual(pool.transfer._mgr.read_block_bytes(1, 0), bytes(16))
+
+    def test_a_stage_without_page_tensors_has_empty_pages_and_no_direct_target(self):
+        # A pipeline stage with no full-attention layers registers no tensors.
+        pool = _dma_host_pool(layer_num=0)
+        self.assertIsNone(pool.transfer._mgr)
+        page = pool.get_data_page(0)
+        self.assertEqual((page.dtype, page.numel()), (torch.uint8, 0))
+        self.assertEqual(pool.get_dummy_flat_data_page().numel(), 0)
+        pool.set_from_flat_data_page(0, page)
+        self.assertIsNone(pool.direct_read_target([0]))
+
+    def test_storage_namespace_rejects_incompatible_pools(self):
+        writer = _dma_host_pool()
+        incompatible = (
+            _dma_host_pool(layer_num=1),
+            _dma_host_pool(start_layer=2),
+            _dma_host_pool(page_size=2),
+            _dma_host_pool(dtype=torch.bfloat16),
+            _dma_host_pool(layout="seq-along-lane"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            store = _file_backend(
+                tmp, storage_model_name("org/model", writer, writer.dtype)
+            )
+            self.assertTrue(store.set("page", writer.get_dummy_flat_data_page()))
+            for pool in incompatible:
+                with self.subTest(tag=pool.storage_format_tag):
+                    reader = _file_backend(
+                        tmp, storage_model_name("org/model", pool, pool.dtype)
+                    )
+                    self.assertFalse(reader.exists("page"))
 
 
 class TestStorageFormatTagFromRealPools(CustomTestCase):

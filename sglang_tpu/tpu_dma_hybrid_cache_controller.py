@@ -20,17 +20,30 @@ thread and returns poll-only future-events, which serve as the acks and feed a
 from __future__ import annotations
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from typing import Any, Callable, List, Optional
 
 import torch
 
-from sglang.srt.managers.cache_controller import BatchDoneCounter, HiCacheAck
-from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+from sglang.srt.managers.cache_controller import (
+    BatchDoneCounter,
+    HiCacheAck,
+    HiCacheController,
+)
+from sglang.srt.mem_cache.hicache_storage import (
+    STORAGE_BATCH_SIZE,
+    PoolHitPolicy,
+    PoolName,
+    PoolTransfer,
+)
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     CacheOperation,
     HybridCacheController,
+    PrefetchOperation,
 )
 from sglang.srt.mem_cache.pool_host.base import uses_shared_host_layout
+from sglang_tpu.hicache.gcs.storage_backend import HiCacheGCS
 from sglang_tpu.kv_free_fence import (
     KVFreeFence,
     assert_not_forward_write_target,
@@ -39,6 +52,13 @@ from sglang_tpu.kv_free_fence import (
 from sglang_tpu.tpu_dma_hicache import NOOP_EVENT, CombinedFutureEvent, TransferEvent
 
 logger = logging.getLogger(__name__)
+
+# Reader threads of the chunked GCS read; the native client's shared read budget, not this
+# count, bounds the reads in flight. Measured only at 4 threads x 32 pages.
+# Pages per chunk of the FULL read: a finished chunk is copied into the host pool while
+# later chunks are read. Measured at 32.
+GCS_READ_PIPELINE_PAGES = 32
+GCS_READ_PIPELINE_THREADS = 4
 
 # Pools indexed by KV allocator pages, which the KV free fence keeps from loads
 # while a forward may still write them.
@@ -97,6 +117,150 @@ class TpuDMAHybridCacheController(HybridCacheController):
         for entry in self.mem_pool_host.entries:
             for draft_pool in entry.packed_draft_device_pools:
                 draft_pool.register_layer_transfer_counter(self.layer_done_counter)
+
+    def _page_transfer_with_stable_layout(self, operation: PrefetchOperation) -> None:
+        backend = self.storage_backend
+        if isinstance(backend, HiCacheGCS) and backend.gcs_overlap_swa_reads:
+            transfer = self._speculative_swa_transfer(operation)
+            if transfer is not None:
+                # The worker fills detached pages, or this operation's own unpublished SWA pages when
+                # read in place. Join before releasing the layout lease.
+                with ThreadPoolExecutor(max_workers=1) as worker:
+                    future = worker.submit(backend.stage_swa_read, transfer)
+                    pages = HiCacheController._page_transfer(self, operation)
+                # The sidecar read below asks the backend for this transfer and gets the staged one.
+                backend.staged_swa = (transfer, future, operation.is_terminated)
+                try:
+                    self._page_transfer_sidecar(operation, pages)
+                finally:
+                    backend.staged_swa = None
+                return
+        super()._page_transfer_with_stable_layout(operation)
+
+    def _page_backup_with_stable_layout(self, operation):
+        super()._page_backup_with_stable_layout(operation)
+        if not isinstance(self.storage_backend, HiCacheGCS):
+            return
+        # Core counts the FULL pages alone. A node end whose SWA window is not in the
+        # bucket cannot be restored, so a page counts only if its window page is stored
+        # too. The ack then reports the rest as failed instead of as backed up.
+        stored = operation.pool_storage_result.extra_pool_hit_pages
+        for transfer in operation.pool_transfers or []:
+            if transfer.name == PoolName.SWA and transfer.keys:
+                pages = len(operation.hash_value) - len(transfer.keys)
+                pages += stored.get(transfer.name, 0)
+                operation.completed_tokens = min(
+                    operation.completed_tokens, pages * self.page_size
+                )
+
+    def attach_storage_backend(self, *args, **kwargs):
+        was_attached = self.enable_storage
+        try:
+            super().attach_storage_backend(*args, **kwargs)
+        except Exception:
+            # A sidecar pool the backend rejects arrives after the storage workers started.
+            if not was_attached and self.enable_storage:
+                try:
+                    self.detach_storage_backend()
+                except Exception:
+                    logger.exception("Detach after a failed storage attach failed.")
+            raise
+
+    def _generic_page_get(self, operation, hash_values, host_indices, extra_info=None):
+        """Reads FULL pages in chunks, several at a time.
+
+        Staged chunks overlap the host copy of a finished chunk with the reads of later ones
+        (the copy holds the GIL, the native read does not). Chunks the backend can read in
+        place need no copy; they still gain from four native batches running side by side.
+
+        Returns the length of the leading run of pages that are valid in the host pool.
+        A failed chunk stops the loop; chunks not yet started are cancelled and the running
+        ones are joined before return, so no reader outlives its staging pages. Pages of
+        later chunks may already hold data, but they are never counted.
+        """
+        chunk_pages = GCS_READ_PIPELINE_PAGES
+        backend = self.storage_backend
+        if not isinstance(backend, HiCacheGCS):
+            return super()._generic_page_get(
+                operation, hash_values, host_indices, extra_info
+            )
+        pool = self.storage_host_pool
+        # Allocated here, on the long-lived IO thread, so its scratch slab is reused; reader
+        # threads are new for every call. Unwritten pages cost no memory.
+        staging = backend.staging_pages(pool, len(hash_values))
+
+        def read_chunk(start, stop):
+            """(per-page success flags, staged pages or None when read in place)"""
+            flags = backend.batch_get_direct(
+                pool,
+                hash_values[start:stop],
+                host_indices[start * self.page_size : stop * self.page_size],
+            )
+            if flags is not None:
+                return flags, None
+            pages = backend.batch_get(hash_values[start:stop], staging[start:stop])
+            return [page is not None for page in pages], pages
+
+        chunks = [
+            (start, min(start + chunk_pages, len(hash_values)))
+            for start in range(0, len(hash_values), chunk_pages)
+        ]
+        copied = 0
+        readers = ThreadPoolExecutor(max_workers=GCS_READ_PIPELINE_THREADS)
+        try:
+            reads = [readers.submit(read_chunk, a, b) for a, b in chunks]
+            for (start, _), read in zip(chunks, reads):
+                flags, staged = read.result()
+                for i, ok in enumerate(flags):
+                    if not ok or operation.is_terminated():
+                        if not ok:
+                            logger.warning(
+                                "Prefetch operation %s failed to retrieve page %s.",
+                                operation.request_id,
+                                hash_values[start + i],
+                            )
+                        return copied
+                    if staged is not None:
+                        pool.set_from_flat_data_page(
+                            host_indices[(start + i) * self.page_size], staged[i]
+                        )
+                    copied += 1
+            return copied
+        finally:
+            # Also on an exception: queued chunks must not keep reading.
+            readers.shutdown(wait=True, cancel_futures=True)
+
+    def _speculative_swa_transfer(self, operation: PrefetchOperation):
+        max_full_pages = STORAGE_BATCH_SIZE
+        transfers = operation.pool_transfers or []
+        if (
+            operation.is_terminated()
+            or getattr(operation, "is_pp_broadcast", False)
+            or operation.sidecar_hash_values is not None
+            or not 0 < len(operation.hash_value) <= max_full_pages
+            or len(transfers) != 1
+        ):
+            return None
+        transfer = transfers[0]
+        if (
+            transfer.name != PoolName.SWA
+            or transfer.indices_from_pool is not None
+            or transfer.hit_policy != PoolHitPolicy.TRAILING_PAGES
+            or not transfer.keys
+        ):
+            return None
+        keys = operation.hash_value[-len(transfer.keys) :]
+        pool = self.storage_backend.registered_pools[PoolName.SWA]
+        bytes_per_token = getattr(pool, "size_per_token", 0)
+        staging_bytes = len(keys) * pool.page_size * bytes_per_token
+        if (
+            transfer.host_indices is None
+            or transfer.host_indices.device.type != "cpu"
+            or transfer.host_indices.numel() != len(keys) * pool.page_size
+            or not 0 < staging_bytes <= 64 * 1024 * 1024
+        ):
+            return None
+        return replace(transfer, keys=keys)
 
     # ----- draft registration guards -----------------------------------------
 

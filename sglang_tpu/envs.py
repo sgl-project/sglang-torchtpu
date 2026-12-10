@@ -844,6 +844,13 @@ class TpuEnvs:
     # sc_prepush=2, tc_exchange=True).
     SGLANG_TPU_MOE_FUSED_EP_PUSH_SC_PREPUSH = EnvInt(None)
     SGLANG_TPU_MOE_FUSED_EP_PUSH_TC_EXCHANGE = EnvBool(None)
+    # GCS L3 KV cache (`sglang_tpu/hicache/gcs`).
+    # Path of a bare sglang_gcs_client.so, used when the wheel is not installed.
+    SGLANG_TPU_HICACHE_GCS_LIB_PATH = EnvStr(None)
+    # Total GCS capacity in GiB across all ranks and servers sharing a gcs_uri; the
+    # reaper keeps usage under 80% of it.
+    # Required when GCS L3 is enabled (-1 fails startup); 0 means no limit and no reaper.
+    SGLANG_TPU_HICACHE_GCS_MAX_GB = EnvInt(-1)
 
     @classmethod
     def names(cls) -> list[str]:

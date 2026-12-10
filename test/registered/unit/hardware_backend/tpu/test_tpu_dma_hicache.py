@@ -8,6 +8,9 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.arg_groups.hicache_hook import resolve_layout_io_compatibility
+from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.configs.muse_spark import MuseSparkConfig
 from sglang.srt.managers.cache_controller import HiCacheController
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
@@ -17,6 +20,10 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.disaggregation.decode_dram_offload.host_page_metadata import (
     HostPageMetadata,
+)
+from sglang_tpu.kv_pool import (
+    TpuFusedMHATokenToKVPool,
+    register_hicache_io_backend_pools,
 )
 from sglang_tpu.kv_pool_host import (
     TpuDMAHostKVPool,
@@ -60,6 +67,7 @@ class _Engine:
 
 def setUpModule():
     register_tpu_dma_hicache_backend(ENGINE, _Engine)
+    register_hicache_io_backend_pools(ENGINE, TpuFusedMHATokenToKVPool)
 
 
 class TestTpuDMAKVTransfer(CustomTestCase):
@@ -270,6 +278,46 @@ class TestTpuDMAKVTransfer(CustomTestCase):
         # 1500 // 128 + 1 == 12 pages -> 1536 tokens
         self.assertEqual(stage_5_layers.size, 12 * 128)
         self.assertEqual(ratio_pool.size, (2048 // 128 + 1) * 128)
+
+
+class TestTpuDMAStorageResolution(CustomTestCase):
+    @staticmethod
+    def _args(io_backend, storage_backend):
+        return SimpleNamespace(
+            hicache_io_backend=io_backend,
+            hicache_mem_layout="page_first_fused",
+            hicache_storage_backend=storage_backend,
+            attention_backend="pallas_tpu_rpa_v3",
+            prefill_attention_backend=None,
+            decode_attention_backend=None,
+            _model_config=SimpleNamespace(
+                attention_arch=AttentionArch.MHA,
+                is_hybrid_swa=True,
+                hf_config=MuseSparkConfig(),
+                is_draft_model=False,
+                linear_attn_registry_result=None,
+            ),
+        )
+
+    def test_raiden_hybrid_mha_accepts_the_gcs_storage_backend(self):
+        args = self._args("raiden", "gcs")
+        before = vars(args).copy()
+        resolve_layout_io_compatibility(args)
+        self.assertEqual(vars(args), before)
+
+    def test_raiden_rejects_built_in_storage_backends(self):
+        for storage_backend in ("file", "mooncake", "hf3fs"):
+            with self.subTest(storage_backend=storage_backend):
+                with self.assertRaisesRegex(ValueError, "plugin L3 backend"):
+                    resolve_layout_io_compatibility(
+                        self._args("raiden", storage_backend)
+                    )
+
+    def test_unadvertised_dma_engine_rejects_l3_storage(self):
+        for storage_backend in ("gcs", "file"):
+            with self.subTest(storage_backend=storage_backend):
+                with self.assertRaisesRegex(ValueError, "supports only L2"):
+                    resolve_layout_io_compatibility(self._args(ENGINE, storage_backend))
 
 
 if __name__ == "__main__":
