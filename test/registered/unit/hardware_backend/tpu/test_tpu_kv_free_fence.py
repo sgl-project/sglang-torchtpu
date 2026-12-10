@@ -256,6 +256,46 @@ class TestKVFreeFence(CustomTestCase):
         self.fence.after_in_flight(lambda: ran.append("c"))
         self.assertEqual(ran, ["a", "b", "c"])
 
+    def test_backup_of_values_past_the_write_horizon_is_issued_at_once(self):
+        """A backup whose nodes were last inserted or unlocked before the running
+        forward's batch formed runs under that forward; a later stamp, or none,
+        waits for it as before."""
+        from sglang.srt.mem_cache.unified_cache.components.base import (
+            get_and_increase_time_counter,
+        )
+        from sglang_tpu.kv_free_fence import deferred_dma_read
+
+        self._setup()
+        ran = []
+        old_stamp = get_and_increase_time_counter()
+        running = self._launch()
+        new_stamp = get_and_increase_time_counter()
+        self.assertTrue(self.fence.no_running_forward_writes(old_stamp))
+        self.assertFalse(self.fence.no_running_forward_writes(new_stamp))
+        self.assertFalse(self.fence.no_running_forward_writes(None))
+
+        event = deferred_dma_read(
+            self.fence, lambda: ran.append("old") or "issued", old_stamp
+        )
+        self.assertEqual(ran, ["old"])
+        self.assertEqual(event, "issued")
+        self.assertNotIn("device", self.log)
+
+        deferred_dma_read(self.fence, lambda: ran.append("new"), new_stamp)
+        deferred_dma_read(self.fence, lambda: ran.append("unknown"))
+        self.assertEqual(ran, ["old"])
+        self.fence.on_forward_done(running)
+        self.assertEqual(ran, ["old", "new", "unknown"])
+        self.assertEqual(self.fence.stats.dma_reads_past_write_horizon, 1)
+
+    def test_backup_with_no_forward_running_is_issued_at_once(self):
+        from sglang_tpu.kv_free_fence import deferred_dma_read
+
+        self._setup()
+        ran = []
+        deferred_dma_read(self.fence, lambda: ran.append("idle"), 0.0)
+        self.assertEqual(ran, ["idle"])
+
     def test_after_in_flight_waits_for_a_formed_batch_not_yet_launched(self):
         """With overlap off for a batch, the previous result is processed after
         the batch forms; a read registered then must wait for that batch."""
