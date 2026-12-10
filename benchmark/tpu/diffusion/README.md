@@ -27,6 +27,7 @@ denoise step's DiT blocks as one Pallas megakernel call instead of compiled bloc
 | `ltx23.sh` | `Lightricks/LTX-2.3` | 8 | Ulysses 8 (32 heads) |
 | `ltx25.sh` | `Lightricks/LTX-2.5-Diffusers` | 8 | Ulysses 8 (unguided, 32 heads) |
 | `hunyuan_image3.sh` | `tencent/HunyuanImage-3.0-Instruct` | 8 | TP 8 |
+| `mova.sh` | `OpenMOSS-Team/MOVA-720p` | 8 | Ulysses 8 (40 video heads; 12 audio heads padded to 16) |
 
 Override `NUM_GPUS`, `PARALLEL_ARGS`, `MODEL_ARGS`, `HOST` (default `127.0.0.1`) or `PORT` from the environment
 (an empty `PARALLEL_ARGS`/`MODEL_ARGS` drops the recipe's flags). Flags in `LIBTPU_INIT_ARGS` are kept; the clock and
@@ -79,6 +80,7 @@ stage boundaries (otherwise queued denoising work is counted in the decode stage
 | LTX-2.5 † | T2V+audio 1920x1088, 121 frames, 8 steps | 8 | 22.0 s | 0.563 s | 12.0 s | 87.4 GB |
 | HunyuanImage-3.0-Instruct | T2I 1024x1024, 50 steps | 8 | 33.8 s | 0.665 s | 1.5 s | 57.7 GB |
 | HunyuanImage-3.0-Instruct | Edit 1024x1024 (one reference image), 50 steps | 8 | 37.4 s | 0.738 s | 1.5 s | 57.7 GB |
+| MOVA-720p | I2V+audio 1280x720, 193 frames, 50 steps | 8 | 766 s | 15.2 s | 3.5 s | 88.7 GB |
 
 Wan-Animate-2 rows use the CI inputs of `wan2_2_animate_2_14b_ref2v` (a 9:16 reference image and a 480x832 driving
 video at 16 fps, clip_len 37); the 64-frame video is that video looped. Each clip is VAE-decoded inside the denoising
@@ -108,7 +110,7 @@ curl -s http://localhost:30000/v1/images/edits -F model=tencent/HunyuanImage-3.0
 ```
 
 `/v1/videos` queues a job and returns its `id`; poll `GET /v1/videos/{id}` until `status` is `completed`, then
-download `GET /v1/videos/{id}/content`. Image-to-video requests (Wan2.2-I2V-A14B) add
+download `GET /v1/videos/{id}/content`. Image-to-video requests (Wan2.2-I2V-A14B, MOVA-720p) add
 `"input_reference": "<path or URL>"`.
 
 LTX-2 (`ltx2.sh`):
