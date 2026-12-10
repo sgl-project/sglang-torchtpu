@@ -1,18 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Ratchet on internal TorchTPU APIs and env vars in sglang-torchtpu.
+"""Ratchet on internal/deprecated TorchTPU APIs and env vars in sglang-torchtpu.
 
-Prevents new references to private TorchTPU interfaces from being introduced
-while existing ones are migrated to public ``torch.tpu`` / ``TORCH_TPU_*``
-equivalents:
+Prevents new references to private or deprecated TorchTPU interfaces from being
+introduced while ongoing migrations shrink the baseline:
 
-1. ``torch_tpu._internal`` imports and string references such as ``patch(...)``,
-   ``sys.modules[...]``, or ``importlib.import_module(...)`` (AST on ``.py``,
-   excluding comments and docstrings).
-2. Private ``torch.tpu._*`` attribute accesses, imports, and string references
-   (AST on ``.py``; dunder names such as ``__name__`` are ignored).
-3. ``TORCH_TPU_INTERNAL_*`` environment variable names (AST string literals on
-   ``.py`` excluding docstrings; comment-stripped lines on ``.sh`` / ``.yaml``
-   / ``.yml``).
+1. ``torch_tpu._internal`` imports and text references.
+2. Private ``torch.tpu._*`` / ``torch.tpu.<sub>._*`` accesses and imports
+   (dunder names such as ``__name__`` are ignored).
+3. Deprecated ``torch.tpu.*`` aliases superseded by ``torch.accelerator.*``
+   (e.g. ``current_device``, ``set_device``, ``synchronize``, ``empty_cache``).
+4. ``TORCH_TPU_INTERNAL_*`` environment variable references.
 
 Usage:
     python3 tools/plugin/check_torchtpu_internal_apis.py                  # full-repo check
@@ -27,6 +24,7 @@ import ast
 import json
 import os
 import re
+import subprocess
 import sys
 import warnings
 from typing import Iterator, Optional
@@ -34,10 +32,8 @@ from typing import Iterator, Optional
 # Files are parsed, not imported; their SyntaxWarnings are not this tool's output.
 warnings.simplefilter("ignore", SyntaxWarning)
 
-#: Paths are relative to the repo root throughout, with forward slashes.
 BASELINE_PATH = os.path.join("tools", "plugin", "torchtpu_internal_api_baseline.json")
 
-#: Directories scanned by default.
 SCAN_ROOTS = (
     "sglang_tpu",
     "python/sglang",
@@ -46,13 +42,8 @@ SCAN_ROOTS = (
     "test",
     ".github/workflows",
 )
+SCANNED_EXTS = (".py", ".sh", ".yaml", ".yml")
 
-#: File extensions scanned for internal TorchTPU references.
-PY_EXT = ".py"
-TEXT_ENV_EXTS = (".sh", ".yaml", ".yml")
-SCANNED_EXTS = (PY_EXT, *TEXT_ENV_EXTS)
-
-#: Self-referential files (this script, its baseline, and its unit tests).
 EXCLUDED_PATHS = frozenset(
     {
         "tools/plugin/check_torchtpu_internal_apis.py",
@@ -61,9 +52,25 @@ EXCLUDED_PATHS = frozenset(
     }
 )
 
+# Deprecated torch.tpu.* aliases superseded by torch.accelerator.* on torch>=2.11.
+DEPRECATED_TORCH_TPU_ATTRS = frozenset(
+    {
+        "current_device",
+        "current_stream",
+        "device",
+        "device_count",
+        "empty_cache",
+        "is_available",
+        "set_device",
+        "set_stream",
+        "synchronize",
+    }
+)
+
+_INTERNAL_PREFIX = "torch_tpu._internal"
 _INTERNAL_ENV_RE = re.compile(r"\bTORCH_TPU_INTERNAL_[A-Z0-9_]+\b")
-_INTERNAL_MOD_STR_RE = re.compile(r"\btorch_tpu\._internal(?:\.[A-Za-z0-9_]+)*\b")
-_TORCH_TPU_PRIV_STR_RE = re.compile(r"\btorch\.tpu\.(_[A-Za-z0-9_]+)\b")
+_INTERNAL_MOD_RE = re.compile(r"\btorch_tpu\._internal(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
+_TORCH_TPU_ATTR_RE = re.compile(r"\btorch\.tpu\.([A-Za-z_][A-Za-z0-9_]*)")
 _TPU_WORD_RE = re.compile(r"\btpu\b")
 
 
@@ -75,10 +82,12 @@ def _is_private_attr(name: str) -> bool:
     return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
 
 
+def _is_disallowed_torch_tpu_attr(name: str) -> bool:
+    return _is_private_attr(name) or name in DEPRECATED_TORCH_TPU_ATTRS
+
+
 def _is_in_scan_scope(rel_path: str) -> bool:
-    if rel_path in EXCLUDED_PATHS:
-        return False
-    if not rel_path.endswith(SCANNED_EXTS):
+    if rel_path in EXCLUDED_PATHS or not rel_path.endswith(SCANNED_EXTS):
         return False
     return any(
         rel_path == root or rel_path.startswith(root + "/") for root in SCAN_ROOTS
@@ -86,40 +95,34 @@ def _is_in_scan_scope(rel_path: str) -> bool:
 
 
 def _iter_scanned_files(repo_root: str) -> Iterator[str]:
-    for root_rel in SCAN_ROOTS:
-        root_abs = os.path.join(repo_root, root_rel)
-        if not os.path.isdir(root_abs):
-            continue
-        for dirpath, dirnames, filenames in os.walk(root_abs):
-            dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
-            for name in sorted(filenames):
-                if not name.endswith(SCANNED_EXTS):
-                    continue
-                full = os.path.join(dirpath, name)
-                rel = _rel(full, repo_root)
-                if rel not in EXCLUDED_PATHS:
-                    yield full
+    """Yield tracked files under ``SCAN_ROOTS`` (falling back to ``os.walk`` in non-git dirs)."""
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", repo_root, "ls-files", "-z", "--", *SCAN_ROOTS],
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        for root_rel in SCAN_ROOTS:
+            root_abs = os.path.join(repo_root, root_rel)
+            if not os.path.isdir(root_abs):
+                continue
+            for dirpath, dirnames, filenames in os.walk(root_abs):
+                dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
+                for name in sorted(filenames):
+                    full = os.path.join(dirpath, name)
+                    if _is_in_scan_scope(_rel(full, repo_root)):
+                        yield full
+        return
+
+    for raw in sorted(out.decode("utf-8", errors="surrogateescape").split("\0")):
+        if raw and _is_in_scan_scope(raw):
+            full = os.path.join(repo_root, raw)
+            if os.path.isfile(full):
+                yield full
 
 
-def _docstring_nodes(tree: ast.AST) -> set[int]:
-    """Return ids of ``ast.Constant`` nodes that are module/class/function docstrings."""
-    ids: set[int] = set()
-    for node in ast.walk(tree):
-        if isinstance(
-            node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
-        ):
-            if (
-                node.body
-                and isinstance(node.body[0], ast.Expr)
-                and isinstance(node.body[0].value, ast.Constant)
-                and isinstance(node.body[0].value.value, str)
-            ):
-                ids.add(id(node.body[0].value))
-    return ids
-
-
-def _may_contain_torchtpu_internal(source: str) -> bool:
-    """Fast C-level substring pre-filter (100% lossless) before ``ast.parse``."""
+def _may_contain_torchtpu_ref(source: str) -> bool:
+    """Fast lossless C-level pre-filter before AST parsing and regex scanning."""
     return (
         "torch_tpu" in source
         or ".tpu" in source
@@ -128,145 +131,116 @@ def _may_contain_torchtpu_internal(source: str) -> bool:
     )
 
 
-def scan_python_source(source: str, filename: str = "<string>") -> set[str]:
-    """Extract internal TorchTPU symbols referenced in a Python source string."""
-    if not _may_contain_torchtpu_internal(source):
-        return set()
+def _attr_path(node: ast.AST) -> tuple[str, ...]:
+    parts: list[str] = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return ()
+    parts.append(node.id)
+    return tuple(reversed(parts))
 
-    try:
-        tree = ast.parse(source, filename=filename)
-    except SyntaxError:  # pragma: no cover - CI lints syntax separately
-        return set()
 
+def _scan_python_ast(source: str, filename: str = "<string>") -> set[str]:
+    tree = ast.parse(source, filename=filename)
     found: set[str] = set()
     torch_aliases: set[str] = set()
     tpu_aliases: set[str] = set()
 
-    # Pass 1: imports + alias collection.
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 name = alias.name
-                asname = alias.asname or name.split(".")[0]
-                if name == "torch_tpu._internal" or name.startswith(
-                    "torch_tpu._internal."
-                ):
-                    found.add(name)
-                elif name == "torch":
-                    torch_aliases.add(asname)
+                if name == "torch":
+                    torch_aliases.add(alias.asname or "torch")
                 elif name == "torch.tpu":
-                    if alias.asname:
-                        tpu_aliases.add(alias.asname)
-                    else:
-                        torch_aliases.add("torch")
+                    (tpu_aliases if alias.asname else torch_aliases).add(
+                        alias.asname or "torch"
+                    )
                 elif name.startswith("torch.tpu."):
-                    sub = name[len("torch.tpu.") :].split(".")[0]
+                    sub = name[len("torch.tpu.") :].split(".", 1)[0]
                     if _is_private_attr(sub):
                         found.add(name)
                     if not alias.asname:
                         torch_aliases.add("torch")
+                elif name == _INTERNAL_PREFIX or name.startswith(
+                    f"{_INTERNAL_PREFIX}."
+                ):
+                    found.add(name)
 
         elif isinstance(node, ast.ImportFrom):
-            module = node.module or ""
-            if module == "torch_tpu._internal" or module.startswith(
-                "torch_tpu._internal."
-            ):
-                for alias in node.names:
-                    found.add(f"{module}.{alias.name}")
-            elif module == "torch_tpu":
-                for alias in node.names:
-                    if alias.name == "_internal":
-                        found.add("torch_tpu._internal")
-            elif module == "torch":
+            mod = node.module or ""
+            if mod == "torch":
                 for alias in node.names:
                     if alias.name == "tpu":
                         tpu_aliases.add(alias.asname or "tpu")
-            elif module == "torch.tpu":
+            elif mod == "torch_tpu":
                 for alias in node.names:
-                    if _is_private_attr(alias.name):
+                    if alias.name == "_internal":
+                        found.add(_INTERNAL_PREFIX)
+            elif mod == _INTERNAL_PREFIX or mod.startswith(f"{_INTERNAL_PREFIX}."):
+                for alias in node.names:
+                    found.add(f"{mod}.{alias.name}")
+            elif mod == "torch.tpu":
+                for alias in node.names:
+                    if _is_disallowed_torch_tpu_attr(alias.name):
                         found.add(f"torch.tpu.{alias.name}")
-            elif module.startswith("torch.tpu."):
-                sub = module[len("torch.tpu.") :].split(".")[0]
-                if _is_private_attr(sub):
-                    for alias in node.names:
-                        found.add(f"{module}.{alias.name}")
+            elif mod.startswith("torch.tpu."):
+                sub = mod[len("torch.tpu.") :].split(".", 1)[0]
+                for alias in node.names:
+                    if _is_private_attr(sub) or _is_private_attr(alias.name):
+                        found.add(f"{mod}.{alias.name}")
 
-    # Pass 2: private torch.tpu._* attribute accesses & TORCH_TPU_INTERNAL_* string literals.
-    docstrings = _docstring_nodes(tree)
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and _is_private_attr(node.attr):
-            val = node.value
-            # <tpu_alias>._private
-            if isinstance(val, ast.Name) and val.id in tpu_aliases:
-                found.add(f"torch.tpu.{node.attr}")
-            # <torch_alias>.tpu._private
-            elif (
-                isinstance(val, ast.Attribute)
-                and val.attr == "tpu"
-                and isinstance(val.value, ast.Name)
-                and val.value.id in torch_aliases
+    if torch_aliases or tpu_aliases:
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Attribute):
+                continue
+            path = _attr_path(node)
+            if (
+                len(path) == 3
+                and path[0] in torch_aliases
+                and path[1] == "tpu"
+                and _is_disallowed_torch_tpu_attr(path[2])
             ):
-                found.add(f"torch.tpu.{node.attr}")
-        elif (
-            isinstance(node, ast.Constant)
-            and isinstance(node.value, str)
-            and id(node) not in docstrings
-        ):
-            for match in _INTERNAL_ENV_RE.findall(node.value):
-                found.add(match)
-            for match in _INTERNAL_MOD_STR_RE.findall(node.value):
-                found.add(match)
-            for m in _TORCH_TPU_PRIV_STR_RE.finditer(node.value):
-                if _is_private_attr(m.group(1)):
-                    found.add(m.group(0))
+                found.add(f"torch.tpu.{path[2]}")
+            elif (
+                len(path) == 2
+                and path[0] in tpu_aliases
+                and _is_disallowed_torch_tpu_attr(path[1])
+            ):
+                found.add(f"torch.tpu.{path[1]}")
 
     return found
 
 
-def _strip_shell_comment(line: str) -> str:
-    """Strip an unquoted ``# ...`` comment from a shell or YAML line."""
-    in_single = False
-    in_double = False
-    escaped = False
-    for idx, ch in enumerate(line):
-        if escaped:
-            escaped = False
-            continue
-        if ch == "\\" and not in_single:
-            escaped = True
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-        elif ch == '"' and not in_single:
-            in_double = not in_double
-        elif ch == "#" and not in_single and not in_double:
-            if idx == 0 or line[idx - 1].isspace():
-                return line[:idx]
-    return line
-
-
-def scan_text_env_source(source: str) -> set[str]:
-    """Extract ``TORCH_TPU_INTERNAL_*`` names outside comments in shell/YAML files."""
-    if "TORCH_TPU_INTERNAL_" not in source:
-        return set()
-    found: set[str] = set()
-    for line in source.splitlines():
-        code = _strip_shell_comment(line)
-        for match in _INTERNAL_ENV_RE.findall(code):
-            found.add(match)
+def _scan_text(source: str, existing: set[str]) -> set[str]:
+    """Scan raw text (including strings, comments, docstrings) for internal symbols."""
+    found: set[str] = set(_INTERNAL_ENV_RE.findall(source))
+    for attr in _TORCH_TPU_ATTR_RE.findall(source):
+        if _is_disallowed_torch_tpu_attr(attr):
+            sym = f"torch.tpu.{attr}"
+            if not any(s == sym or s.startswith(f"{sym}.") for s in existing):
+                found.add(sym)
+    for mod in _INTERNAL_MOD_RE.findall(source):
+        # Avoid duplicating a prefix already captured more specifically by AST
+        # (e.g. `from torch_tpu._internal.pallas import jax_op`).
+        prefix = f"{mod}."
+        if not any(s == mod or s.startswith(prefix) for s in existing):
+            found.add(mod)
     return found
 
 
 def scan_file(path: str) -> list[str]:
     with open(path, "r", encoding="utf-8", errors="replace") as handle:
         source = handle.read()
-    if path.endswith(PY_EXT):
-        found = scan_python_source(source, filename=path)
-    elif path.endswith(TEXT_ENV_EXTS):
-        found = scan_text_env_source(source)
-    else:
-        found = set()
-    return sorted(found)
+    if not _may_contain_torchtpu_ref(source):
+        return []
+    symbols: set[str] = set()
+    if path.endswith(".py"):
+        symbols.update(_scan_python_ast(source, filename=path))
+    symbols.update(_scan_text(source, symbols))
+    return sorted(symbols)
 
 
 def collect(repo_root: str, only: Optional[list[str]] = None) -> dict[str, list[str]]:
@@ -320,14 +294,7 @@ def compare(
     baseline: dict[str, list[str]],
     checked_files: Optional[set[str]] = None,
 ) -> tuple[list[str], list[str]]:
-    """Return ``(violations, improvements)`` as human-readable lines.
-
-    Both ``current`` and ``baseline`` map ``symbol -> sorted list of relpaths``.
-    When ``checked_files`` is ``None``, a full-repo scan was performed and
-    files absent from ``current`` are reported as improvements. When
-    ``checked_files`` is provided (``--files`` mode), only those files are
-    evaluated so unstaged files are never reported as removed.
-    """
+    """Return ``(violations, improvements)`` as human-readable lines."""
     violations: list[str] = []
     improvements: list[str] = []
 
@@ -339,7 +306,8 @@ def compare(
             base_files &= checked_files
         for rel in sorted(cur_files - base_files):
             violations.append(
-                f"{rel}: {sym} (not in baseline; use public torch.tpu / TORCH_TPU_* API)"
+                f"{rel}: {sym} (not in baseline; use public torch.tpu / "
+                "torch.accelerator / TORCH_TPU_* API)"
             )
         for rel in sorted(base_files - cur_files):
             improvements.append(f"{rel}: removed {sym}")
@@ -354,21 +322,9 @@ def _repo_root() -> str:
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repo-root", default=_repo_root())
-    parser.add_argument(
-        "--baseline",
-        default=None,
-        help="override path to the baseline JSON file",
-    )
-    parser.add_argument(
-        "--write-baseline",
-        action="store_true",
-        help="record the current internal TorchTPU API usages as the new baseline",
-    )
-    parser.add_argument(
-        "--files",
-        nargs="*",
-        help="only check these files (pre-commit passes the staged set)",
-    )
+    parser.add_argument("--baseline", default=None)
+    parser.add_argument("--write-baseline", action="store_true")
+    parser.add_argument("--files", nargs="*")
     args = parser.parse_args(argv)
 
     repo_root = os.path.abspath(args.repo_root)
@@ -380,18 +336,18 @@ def main(argv: Optional[list[str]] = None) -> int:
         n_files = len({f for files in entries.values() for f in files})
         print(
             f"wrote {_rel(path, repo_root)}: {total} reference(s) across "
-            f"{len(entries)} internal TorchTPU symbol(s) in {n_files} file(s)"
+            f"{len(entries)} internal/deprecated TorchTPU symbol(s) in {n_files} file(s)"
         )
         return 0
 
     only: Optional[list[str]] = None
     checked_files: Optional[set[str]] = None
     if args.files is not None:
-        only = []
-        for raw in args.files:
-            rel = _rel(os.path.abspath(raw), repo_root)
-            if _is_in_scan_scope(rel):
-                only.append(rel)
+        only = [
+            rel
+            for raw in args.files
+            if _is_in_scan_scope(rel := _rel(os.path.abspath(raw), repo_root))
+        ]
         if not only:
             return 0
         checked_files = set(only)
@@ -404,19 +360,18 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"improved: {line}")
     if improvements:
         print(
-            "\nInternal TorchTPU API usage went down. Run "
+            "\nInternal/deprecated TorchTPU API usage went down. Run "
             "`python3 tools/plugin/check_torchtpu_internal_apis.py --write-baseline` "
             "to lock the gain in.\n"
         )
 
     if violations:
-        print("New internal TorchTPU API usage detected:\n", file=sys.stderr)
+        print("New internal/deprecated TorchTPU API usage detected:\n", file=sys.stderr)
         for line in violations:
             print(f"  {line}", file=sys.stderr)
         print(
-            "\nUse public torch.tpu / TORCH_TPU_* APIs instead. If an internal "
-            "API is genuinely unavoidable, rerun with --write-baseline and "
-            "justify it in the PR description.",
+            "\nUse public torch.tpu / torch.accelerator / TORCH_TPU_* APIs instead. "
+            "If genuinely unavoidable, rerun with --write-baseline and justify in the PR.",
             file=sys.stderr,
         )
         return 1

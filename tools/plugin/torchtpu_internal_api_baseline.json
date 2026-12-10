@@ -8,6 +8,7 @@
     "test/registered/unit/hardware_backend/tpu/test_dp_replica_session.py"
   ],
   "TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS": [
+    "benchmark/tpu/bench_kv_offload.sh",
     "benchmark/tpu/common_env.sh",
     "benchmark/tpu/launch_decode.sh",
     "benchmark/tpu/launch_prefill.sh",
@@ -27,30 +28,6 @@
   "TORCH_TPU_INTERNAL_SPLIT_RNG_STATE_UPDATE": [
     "sglang_tpu/compile_cache.py",
     "test/registered/unit/hardware_backend/tpu/test_tpu_kernel_compile_cache_key.py"
-  ],
-  "TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE": [
-    "benchmark/tpu/launch_server.py",
-    "benchmark/tpu/launch_server.sh",
-    "benchmark/tpu/test_launch_server.py",
-    "sglang_tpu/dp_replicas.py",
-    "sglang_tpu/env_override.py",
-    "sglang_tpu/page_cache.py",
-    "test/registered/unit/hardware_backend/tpu/test_lowered_graph_cache.py",
-    "test/registered/unit/hardware_backend/tpu/test_startup_page_cache.py"
-  ],
-  "TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_LOCAL_BACKUP_TASK": [
-    "benchmark/tpu/launch_server.py",
-    "benchmark/tpu/launch_server.sh",
-    "benchmark/tpu/test_launch_server.py",
-    "test/registered/e2e/tpu/test_pallas_tier3_cache.py"
-  ],
-  "TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT": [
-    "benchmark/tpu/launch_server.py",
-    "benchmark/tpu/launch_server.sh",
-    "benchmark/tpu/test_launch_server.py",
-    "scripts/ci/tpu/render_recipe.py",
-    "sglang_tpu/env_override.py",
-    "test/registered/unit/hardware_backend/tpu/test_lowered_graph_cache.py"
   ],
   "TORCH_TPU_INTERNAL_XLA_OPTIONS": [
     "benchmark/tpu/recipe/qwen3_coder_480b/server.sh",
@@ -79,8 +56,21 @@
   "torch.tpu._get_cache_stats": [
     "sglang_tpu/compilation/recompilation_checker.py"
   ],
+  "torch.tpu.device_count": [
+    "test/registered/tpu/unit/test_diffusion_tpu_hunyuan_image3.py",
+    "test/registered/tpu/unit/test_diffusion_tpu_qwen_image.py",
+    "test/registered/tpu/unit/test_diffusion_tpu_qwen_image21.py"
+  ],
+  "torch.tpu.empty_cache": [
+    "python/sglang/multimodal_gen/test/unit/test_tpu_platform.py"
+  ],
+  "torch.tpu.set_device": [
+    "python/sglang/srt/disaggregation/encoder/server.py",
+    "sglang_tpu/patches.py"
+  ],
   "torch_tpu._internal": [
     "test/registered/tpu/unit/test_diffusion_tpu_minimax_h3_vae_opt.py",
+    "test/registered/tpu/unit/test_diffusion_tpu_wan_megakernel.py",
     "test/registered/unit/hardware_backend/tpu/test_decoder_tpu_compile_policy.py",
     "test/registered/unit/hardware_backend/tpu/test_dsv41_host_overlap.py",
     "test/registered/unit/hardware_backend/tpu/test_glm5_next_vit_tpu_compile_runner.py",
@@ -164,8 +154,10 @@
     "sglang_tpu/compilation/direct_compile.py"
   ],
   "torch_tpu._internal.pallas": [
+    "sglang_tpu/attention/pallas/gdn/__init__.py",
     "sglang_tpu/attention_flywheel.py",
     "sglang_tpu/attention_flywheel_gdn.py",
+    "sglang_tpu/attention_flywheel_mla.py",
     "sglang_tpu/attention_gdn_pallas.py",
     "sglang_tpu/attention_inkling_sconv_pallas.py",
     "sglang_tpu/attention_pallas.py",
@@ -175,6 +167,7 @@
     "sglang_tpu/attention_pallas_rpa_base.py",
     "sglang_tpu/attention_pallas_rpa_dcp.py",
     "sglang_tpu/dp_replicas.py",
+    "sglang_tpu/dsa_index_dcp.py",
     "sglang_tpu/dsa_indexer_tpu.py",
     "sglang_tpu/dsa_layer_kv_store_op.py",
     "sglang_tpu/dsv4/dsv4_attention_backend.py",
@@ -188,6 +181,7 @@
     "sglang_tpu/mamba_state_copy.py",
     "sglang_tpu/quantized_matmul.py",
     "sglang_tpu/rl/true_on_policy/common.py",
+    "test/registered/tpu/unit/test_diffusion_tpu_wan_megakernel.py",
     "test/registered/tpu/unit/test_pallas_rpa_dcp_op.py",
     "test/registered/tpu/unit/test_pp_stage_local_collectives_torch_tpu.py",
     "test/registered/tpu/unit/test_tpu_kv_offload.py",
@@ -199,6 +193,10 @@
     "test/registered/unit/hardware_backend/tpu/test_unquant_moe_global_routing.py"
   ],
   "torch_tpu._internal.pallas.custom_jax_kernel": [
+    "sglang_tpu/attention_gdn_pallas.py",
+    "sglang_tpu/dsv4/dsv4_attention_backend.py",
+    "sglang_tpu/dsv4/dsv4_compressor.py",
+    "sglang_tpu/dsv4/dsv4_indexer.py",
     "test/registered/unit/hardware_backend/tpu/test_pallas_export.py"
   ],
   "torch_tpu._internal.pallas.get_pallas_mesh": [
@@ -212,6 +210,8 @@
     "sglang_tpu/moe/pallas/fused_moe_rs_op.py",
     "sglang_tpu/moe/pallas/moe_tp_decode/op.py",
     "sglang_tpu/multimodal_gen/minimax_h3/megakernel/op.py",
+    "sglang_tpu/multimodal_gen/wan/megakernel/hook.py",
+    "sglang_tpu/multimodal_gen/wan/megakernel/op.py",
     "sglang_tpu/oneshot_collectives.py",
     "sglang_tpu/pp_wave.py",
     "sglang_tpu/twolevel_allreduce.py",
@@ -219,6 +219,10 @@
     "test/registered/unit/hardware_backend/tpu/test_pallas_export.py"
   ],
   "torch_tpu._internal.pallas.jax_op": [
+    "sglang_tpu/attention/pallas/__init__.py",
+    "sglang_tpu/attention_pallas_rpa_base.py",
+    "sglang_tpu/moe/pallas/__init__.py",
+    "sglang_tpu/moe/pallas/fused_moe_decode/fused_moe_decode_op.py",
     "sglang_tpu/moe/pallas/fused_moe_op.py",
     "sglang_tpu/moe/pallas/fused_moe_rs_op.py",
     "sglang_tpu/pp_wave.py",
