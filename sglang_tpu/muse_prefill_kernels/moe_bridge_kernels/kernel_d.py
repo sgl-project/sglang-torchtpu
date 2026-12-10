@@ -1346,7 +1346,23 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                     ).wait()
 
         t_per_slab_k = tok_tile_eff // num_slabs
-        subs_per_slab = slab_w // t64_sub_n
+        p2_sub_n = (
+            2048
+            if (
+                t64_sub_n == 512
+                and not loop_slabs
+                and tok_tile_eff == 128
+                and not use_blk_fp8_unpool
+                and not emit_fp8_attn_in
+                and not emit_static_fp8_attn_in
+                and d_fast_dma
+                and slab_w >= 2048
+                and slab_w % 2048 == 0
+                and chunk_size >= 3072
+            )
+            else t64_sub_n
+        )
+        subs_per_slab = slab_w // p2_sub_n
         sq_ffn_128 = jnp.zeros((tok_tile_eff, LANE), dtype=jnp.float32)
         if d_fuse_p34:
             s_aa_128 = jnp.zeros((tok_tile_eff, LANE), dtype=jnp.float32)
@@ -1376,7 +1392,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
 
             s_col0 = s * slab_w
             for sub in range(subs_per_slab):
-                cn0, cn1 = sub * t64_sub_n, (sub + 1) * t64_sub_n
+                cn0, cn1 = sub * p2_sub_n, (sub + 1) * p2_sub_n
                 gn0, gn1 = s_col0 + cn0, s_col0 + cn1
                 w_sc_sub = vecs_ref[0:1, gn0:gn1]
                 if use_blk_fp8_unpool:
@@ -1406,7 +1422,12 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                 # post_feedforward_layernorm has scale_input=True: multiply by gain before variance!
                 fw_sub = y_sub * vecs_ref[1:2, gn0:gn1]
                 fw_buf_ref[:, gn0:gn1] = fw_sub
-                sq_ffn_128 = sq_ffn_128 + vpu_tree_sum_128(fw_sub * fw_sub)
+                if p2_sub_n > 512:
+                    for k2 in range(0, p2_sub_n, 512):
+                        fw_k = fw_sub[:, k2 : k2 + 512]
+                        sq_ffn_128 = sq_ffn_128 + vpu_tree_sum_128(fw_k * fw_k)
+                else:
+                    sq_ffn_128 = sq_ffn_128 + vpu_tree_sum_128(fw_sub * fw_sub)
                 if d_fuse_p34:
                     smid_sub = stream_mid_ref[:, gn0:gn1]
                     if smid_is_bf16:
@@ -1477,22 +1498,41 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
             p_step = 256 if d_fast_dma else slab_w
             p34_r_blk = (
                 64
-                if (tok_tile_eff == 128 and d_fast_dma and use_blk_fp8_unpool)
+                if (
+                    tok_tile_eff == 128
+                    and d_fast_dma
+                    and (use_blk_fp8_unpool or not emit_static_fp8_attn_in)
+                )
                 else tok_tile_eff
             )
+            if (
+                tok_tile_eff == 128
+                and d_fast_dma
+                and not emit_fp8_attn_in
+                and not use_blk_fp8_unpool
+                and not emit_static_fp8_attn_in
+            ):
+                if chunk_size >= 2048 and h_dim % 1024 == 0:
+                    p3_rb, p3_step = 32, 1024
+                elif h_dim % 512 == 0:
+                    p3_rb, p3_step = 128, 512
+                else:
+                    p3_rb, p3_step = p34_r_blk, p_step
+            else:
+                p3_rb, p3_step = p34_r_blk, p_step
             sq_parts = []
             amax_parts = []
-            for rb0 in range(0, tok_tile_eff, p34_r_blk):
-                rb1 = rb0 + p34_r_blk
+            for rb0 in range(0, tok_tile_eff, p3_rb):
+                rb1 = rb0 + p3_rb
                 ir_r = inv_rms_ffn[rb0:rb1, :]
-                sq_r = jnp.zeros((p34_r_blk, LANE), dtype=jnp.float32)
+                sq_r = jnp.zeros((p3_rb, LANE), dtype=jnp.float32)
                 amax_r = (
-                    jnp.zeros((p34_r_blk, LANE), dtype=jnp.float32)
+                    jnp.zeros((p3_rb, LANE), dtype=jnp.float32)
                     if emit_fp8_attn_in
                     else None
                 )
-                for c0 in range(0, h_dim, p_step):
-                    c1 = c0 + p_step
+                for c0 in range(0, h_dim, p3_step):
+                    c1 = c0 + p3_step
                     fw_s = fw_buf_ref[rb0:rb1, c0:c1]
                     branch_s = (
                         (fw_s * ir_r).astype(jnp.bfloat16).astype(jnp.float32)
@@ -1509,7 +1549,12 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                         fw_buf_ref[rb0:rb1, c0:c1] = new_s
                     else:
                         new_stream_out_ref[rb0:rb1, c0:c1] = new_s
-                    sq_r = sq_r + vpu_tree_sum_128(new_s * new_s)
+                    if p3_step > p_step:
+                        for k2 in range(0, p3_step, p_step):
+                            ns_k = new_s[:, k2 : k2 + p_step]
+                            sq_r = sq_r + vpu_tree_sum_128(ns_k * ns_k)
+                    else:
+                        sq_r = sq_r + vpu_tree_sum_128(new_s * new_s)
                     if emit_fp8_attn_in:
                         unscaled_next = new_s * vecs_ref[4:5, c0:c1]
                         amax_r = jnp.maximum(
@@ -1584,11 +1629,13 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                             448.0,
                         ).astype(jnp.float8_e4m3fn)
             else:
-                for rb0 in range(0, tok_tile_eff, p34_r_blk):
-                    rb1 = rb0 + p34_r_blk
+                p4_r_blk = 32 if (tok_tile_eff == 128 and d_fast_dma) else p34_r_blk
+                p4_step = 1024 if (tok_tile_eff == 128 and d_fast_dma) else p_step
+                for rb0 in range(0, tok_tile_eff, p4_r_blk):
+                    rb1 = rb0 + p4_r_blk
                     ir_n = inv_rms_next[rb0:rb1, :]
-                    for c0 in range(0, h_dim, p_step):
-                        c1 = c0 + p_step
+                    for c0 in range(0, h_dim, p4_step):
+                        c1 = c0 + p4_step
                         new_s = fw_buf_ref[rb0:rb1, c0:c1]
                         next_in_out_ref[rb0:rb1, c0:c1] = (
                             new_s * ir_n * vecs_ref[4:5, c0:c1]
