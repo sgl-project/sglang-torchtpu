@@ -325,6 +325,7 @@ def unpack_3d_pq_lhs_to_2d_fp8(
     tile_k: int,
     via_bf16_xpose: bool = False,
     fp4_pew_ref: Any = None,
+    m_blk_override: int | None = None,
 ):
     """Unpack 3D `(M, K//128, 128) fp8` or packed NVFP4 `(M, K//256, 128) int8` -> 2D `(M, K) fp8`."""
     import jax.experimental.pallas as pl
@@ -417,11 +418,18 @@ def unpack_3d_pq_lhs_to_2d_fp8(
 
     if tile_m % 32 == 0 and tile_k % 4096 == 0 and tile_k >= 4096:
         n_kh = tile_k // 4096
-        m_blk = (
-            128
-            if (tile_m >= 128 and tile_m % 128 == 0)
-            else (64 if (tile_m >= 64 and tile_m % 64 == 0) else 32)
-        )
+        if (
+            m_blk_override is not None
+            and tile_m >= m_blk_override
+            and tile_m % m_blk_override == 0
+        ):
+            m_blk = m_blk_override
+        else:
+            m_blk = (
+                128
+                if (tile_m >= 128 and tile_m % 128 == 0)
+                else (64 if (tile_m >= 64 and tile_m % 64 == 0) else 32)
+            )
         for m0 in range(0, tile_m, m_blk):
             for kh in range(n_kh):
                 dst_fp8_ref[pl.ds(m0, m_blk), pl.ds(kh * 4096, 4096)] = lhs_3d_fp8_ref[

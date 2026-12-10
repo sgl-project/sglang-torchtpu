@@ -1660,13 +1660,32 @@ def inner_kernel(
                 and jnp.dtype(tiled_out_ref.dtype) != jnp.float8_e4m3fn
                 and envs.SGLANG_TPU_MUSE_KERNEL_SHORT_PREFILL_TILES.get()
             )
+            _raw_sn_env = envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N.get()
+            _m32k_sn128 = (
+                cfgs.dims.size_m == 32768
+                and _raw_sn_env == 256
+                and int(envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS.get() or 0) == 4
+                and cfgs.rhs_cfgs.quant_dtype == jnp.float4_e2m1fn
+                and cfgs.rhs_cfgs.quant_block_size == 512
+                and scoped_w4a8_mode == 8
+                and fp4_acc_mode == 3
+                and w4a8_k_chain == 0
+                and _two_level_pow2 == 0
+                and not use_eo_strip_fp8
+                and cfgs.lhs_cfgs.quant_block_size is not None
+                and cfgs.lhs_cfgs.quant_block_size >= cfgs.tiles.tile_k
+                and _skip_lhs_sc
+                and (cfgs.tiles.tile_n // (2 if cfgs.fuse_act == "silu" else 1))
+                % (8 * 128)
+                == 0
+            )
             prefill_strip_n = (
-                1024
+                4096
                 if _short_4k_sn
                 else (
-                    envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N.get()
-                    if cfgs.dims.size_m > 4096
-                    else 0
+                    128
+                    if _m32k_sn128
+                    else (_raw_sn_env if cfgs.dims.size_m > 4096 else 0)
                 )
             )
             strip_step = mxu_size
@@ -1740,20 +1759,22 @@ def inner_kernel(
                             and _skip_lhs_sc
                             and q_block_size >= cfgs.tiles.tile_k
                         )
+                        _m32k_q512 = cfgs.dims.size_m == 32768 and rhs_qbs == 512
                         _g1_tail_u = (
-                            8
-                            if rhs_qbs >= 2048
-                            else (
-                                4
-                                if (cfgs.dims.size_m == 32768 and rhs_qbs == 512)
-                                else 0
-                            )
+                            (16 if cfgs.tiles.tile_m == 160 else 8)
+                            if _m32k_q512
+                            else (8 if rhs_qbs >= 2048 else 0)
+                        )
+                        _g1_tm_ok = (
+                            cfgs.tiles.tile_m <= 256
+                            if _m32k_q512
+                            else (cfgs.tiles.tile_m < 256)
                         )
                         _use_g1_u8_tail = (
                             _g1_tail_u > 0
                             and _can_fold_g1_bf16_silu
                             and scoped_w4a8_mode == 8
-                            and cfgs.tiles.tile_m < 256
+                            and _g1_tm_ok
                             and half_tile_n % (_g1_tail_u * strip_step) == 0
                             and (has_prequant_lhs or use_fast_lhs_q)
                         )
@@ -2154,18 +2175,19 @@ def inner_kernel(
                         and q_block_size >= cfgs.tiles.tile_k
                         and w4a8_k_chain == 0
                     )
+                    _g2_tail_u = 16 if cfgs.tiles.tile_m == 160 else 8
                     if (
                         _fold_gs_pnw
                         and cfgs.dims.size_m == 32768
-                        and cfgs.tiles.tile_m < 256
+                        and cfgs.tiles.tile_m <= 256
                         and rhs_qbs == 512
-                        and rhs_tile_n % (8 * strip_step) == 0
+                        and rhs_tile_n % (_g2_tail_u * strip_step) == 0
                     ):
-                        _n_blk_g2 = rhs_tile_n // (8 * strip_step)
+                        _n_blk_g2 = rhs_tile_n // (_g2_tail_u * strip_step)
 
                         def _g2_u8_tail_fori(bi, _):
-                            for _sub in range(8):
-                                _sn = (bi * 8 + _sub) * strip_step
+                            for _sub in range(_g2_tail_u):
+                                _sn = (bi * _g2_tail_u + _sub) * strip_step
                                 acc_n = _compute_strip_acc(
                                     _sn,
                                     _sn + strip_step,
