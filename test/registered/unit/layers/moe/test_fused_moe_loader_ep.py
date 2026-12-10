@@ -62,15 +62,25 @@ class TestFusedMoeLoaderEp(CustomTestCase):
         )
         torch.testing.assert_close(param.data, checkpoint[own], rtol=0, atol=0)
 
-    def test_eplb_placement_loads_each_slots_logical_expert(self):
+    @parameterized.expand(
+        [
+            # redundant experts: 8 slots over 6 logical experts
+            ("redundant", 6, EP_RANK, [[0, 1, 2, 3, 5, 0, 4, 5]], [5, 0]),
+            # as many slots per rank as logical experts: the shapes match, the placement still applies
+            ("slots_equal_experts", LOCAL_EXPERTS, 1, [[0, 1, 1, 0]], [1, 0]),
+        ]
+    )
+    def test_eplb_placement_loads_each_slots_logical_expert(
+        self, _name, logical_experts, storage_rank, physical_to_logical, expected
+    ):
         """Under EPLB placement or redundant experts, a physical slot holds the logical expert
         the placement assigns it, not the expert with the slot's own index."""
         layer = _layer()
         layer.uses_expert_location = True
-        logical_experts = GLOBAL_EXPERTS - 2
-        physical_to_logical = torch.tensor([[0, 1, 2, 3, 5, 0, 4, 5]])
+        layer._expert_storage_rank = storage_rank
         metadata = types.SimpleNamespace(
-            physical_to_logical_map_cpu=physical_to_logical
+            num_logical_experts=logical_experts,
+            physical_to_logical_map_cpu=torch.tensor(physical_to_logical),
         )
         checkpoint = torch.randn(logical_experts, 2 * INTERMEDIATE, HIDDEN)
         param = torch.nn.Parameter(
@@ -84,7 +94,19 @@ class TestFusedMoeLoaderEp(CustomTestCase):
             layer.weight_loader_fused(
                 param, checkpoint, weight_name="w13_weight", shard_id="w13"
             )
-        torch.testing.assert_close(param.data, checkpoint[[5, 0]], rtol=0, atol=0)
+        torch.testing.assert_close(param.data, checkpoint[expected], rtol=0, atol=0)
+
+    def test_a_tensor_with_another_expert_count_is_rejected(self):
+        """Slicing a tensor from a checkpoint with more experts would load the wrong ones."""
+        layer = _layer()
+        checkpoint = torch.randn(2 * GLOBAL_EXPERTS, 2 * INTERMEDIATE, HIDDEN)
+        param = torch.nn.Parameter(
+            torch.zeros(LOCAL_EXPERTS, 2 * INTERMEDIATE, HIDDEN), requires_grad=False
+        )
+        with self.assertRaisesRegex(ValueError, "holds 16 experts"):
+            layer.weight_loader_fused(
+                param, checkpoint, weight_name="w13_weight", shard_id="w13"
+            )
 
     def test_a_loader_without_expert_parallel_state_loads_matching_tensors(self):
         """Inkling's dense MLP reuses the fused loader on a bare `FusedMoE.__new__` that has
@@ -94,6 +116,7 @@ class TestFusedMoeLoaderEp(CustomTestCase):
             layer._num_global_routed,
             layer._num_local_routed,
             layer._expert_storage_rank,
+            layer.layer_id,
         )
         checkpoint = torch.randn(LOCAL_EXPERTS, 2 * INTERMEDIATE, HIDDEN)
         param = torch.nn.Parameter(torch.zeros_like(checkpoint), requires_grad=False)
