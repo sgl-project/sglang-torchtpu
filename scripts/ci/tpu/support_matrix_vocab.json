@@ -134,6 +134,7 @@
     "torch-compile": "torch.compile bundles",
     "compile-tracer": "Direct compile tracer",
     "agentic": "Agentic tool-call workload",
+    "tool-call": "Tool-call and reasoning parsers, Responses API",
     "multimodal": "Multimodal",
     "video": "Video input",
     "diffusion": "Diffusion",
