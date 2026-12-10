@@ -2707,6 +2707,12 @@ def kernel_main_fused_rs(
             256,
             int(envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N.get() or 256),
         )
+        _rb4_qbs_ok1 = cfgs1.rhs_cfgs.quant_block_size >= 2048 or (
+            dims.size_m == 32768 and cfgs1.rhs_cfgs.quant_block_size == 512
+        )
+        _rb4_qbs_ok2 = cfgs2.rhs_cfgs.quant_block_size >= 2048 or (
+            dims.size_m == 32768 and cfgs2.rhs_cfgs.quant_block_size == 512
+        )
         _use_rb4_192 = (
             tile_m == 256
             and act_fn == "silu"
@@ -2719,8 +2725,8 @@ def kernel_main_fused_rs(
             and w4a8_k_chain == 0
             and jnp.dtype(gmm1_out_ref.dtype) == jnp.float8_e4m3fn
             and cfgs1.rhs_cfgs.quant_dtype == jnp.float4_e2m1fn
-            and cfgs1.rhs_cfgs.quant_block_size >= 2048
-            and cfgs2.rhs_cfgs.quant_block_size >= 2048
+            and _rb4_qbs_ok1
+            and _rb4_qbs_ok2
             and cfgs1.lhs_cfgs.quant_block_size is not None
             and cfgs1.lhs_cfgs.quant_block_size >= tile_k1
             and tile_k1 % cfgs1.rhs_cfgs.quant_block_size == 0
@@ -6359,10 +6365,15 @@ def gmm_v2_fused_rs(
         if decode_strip_nc > 0
         else (f"-nca{-decode_strip_nc}" if decode_strip_nc < 0 else "")
     )
+    _short_4k_sn = _short_prefill_lhsc and size_m == 4096
     _sn_val = (
-        envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N.get()
-        if size_m > _BLOCKDIAG_MAX_SIZE_M
-        else 0
+        1024
+        if _short_4k_sn
+        else (
+            envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N.get()
+            if size_m > _BLOCKDIAG_MAX_SIZE_M
+            else 0
+        )
     )
     _kp_fp8 = (
         envs.SGLANG_TPU_MUSE_KERNEL_K256_PREFILL_FP8.get()
