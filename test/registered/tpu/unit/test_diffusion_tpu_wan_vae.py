@@ -19,12 +19,7 @@ from sglang.multimodal_gen.runtime.models.vaes import wanvae
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_tpu_ci(
-    est_time=60,
-    suite="nightly-tpu-4-v7",
-    nightly=True,
-    labels=["singlehost", "diffusion"],
-)
+register_tpu_ci(est_time=30, suite="stage-a-test-tpu-unit", chips=1)
 
 _REPO_ROOT = os.path.abspath(
     os.path.join(os.path.dirname(__file__), os.pardir, os.pardir, os.pardir, os.pardir)
