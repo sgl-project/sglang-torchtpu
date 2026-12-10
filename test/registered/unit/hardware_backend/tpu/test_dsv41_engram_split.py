@@ -27,8 +27,9 @@ class TestPlanSplit(unittest.TestCase):
 
     def test_refuses_no_or_two_host_layers(self):
         for hbm in ((0, 1), ()):
-            with self.subTest(hbm=hbm), self.assertRaisesRegex(
-                ValueError, "exactly one host-packed"
+            with (
+                self.subTest(hbm=hbm),
+                self.assertRaisesRegex(ValueError, "exactly one host-packed"),
             ):
                 engram_split.plan_split(hbm_hash_indices=hbm, **_CHECKPOINT)
 
@@ -83,8 +84,9 @@ class TestCheckSupported(unittest.TestCase):
             "context parallel": dict(cp_size=2),
         }
         for reason, change in cases.items():
-            with self.subTest(reason=reason), self.assertRaisesRegex(
-                ValueError, reason
+            with (
+                self.subTest(reason=reason),
+                self.assertRaisesRegex(ValueError, reason),
             ):
                 engram_split.check_supported(**{**self._OK, **change})
 

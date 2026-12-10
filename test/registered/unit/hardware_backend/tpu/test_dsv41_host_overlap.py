@@ -3637,3 +3637,95 @@ def test_verify_shim_stages_every_layer_before_the_single_graph():
     assert run.log == ["stage_verify_device", "stage_verify_host", "flush", "single"]
     for got, ref in zip(run.seen["single"], want, strict=True):
         assert torch.equal(got, ref)
+
+
+def _traced_stage(coordinator, log):
+    """Log each layer's upload start and activation on ``coordinator``."""
+    start = coordinator._start_layer_upload
+
+    def traced_start(layer_index, padded_tokens, hashes):
+        log.append(("start", layer_index))
+        upload = start(layer_index, padded_tokens, hashes)
+        activate = upload.activate
+
+        def traced_activate():
+            log.append(("activate", layer_index))
+            return activate()
+
+        upload.activate = traced_activate
+        return upload
+
+    coordinator._start_layer_upload = traced_start
+
+
+def _split_hashes():
+    return hash_on_host(
+        _reference_capture([_request([1, 2, 3, 4])], [0], [4], NGRAM), **_tables()
+    )
+
+
+def test_stage_layers_without_defer_keeps_its_order_and_result():
+    """SGLANG_TPU_DSV41_ENGRAM_SPLIT off (empty defer): every layer is started,
+    then every layer is activated, and every layer's words are returned."""
+    hashes = _split_hashes()
+    coordinator, embeddings, _ = _coordinator()
+    log = []
+    _traced_stage(coordinator, log)
+    staged, uploads, num_cols = coordinator.stage_from_hashes(hashes, 8)
+    assert log == [("start", 0), ("start", 1), ("activate", 0), ("activate", 1)]
+    assert len(staged) == len(uploads) == 2
+    assert num_cols == hashes.shape[2]
+    assert coordinator.finish_deferred() is None
+    for (layer, embed), words in zip(embeddings, staged, strict=True):
+        want = torch.empty_like(words)
+        pack_rows(
+            embed.weight,
+            embed.scale,
+            hashes[:, layer],
+            row_start=0,
+            padded_tokens=8,
+            out=want,
+        )
+        assert torch.equal(words, want)
+
+
+def test_stage_layers_defers_the_split_layer_until_finish():
+    """defer={1}: layer 1 is neither packed nor uploaded before the head; finish
+    stages it and returns every layer's words, equal to staging without defer."""
+    hashes = _split_hashes()
+    reference, _, _ = _coordinator()
+    want, _, _ = reference.stage_from_hashes(hashes, 8)
+
+    coordinator, _, _ = _coordinator()
+    log = []
+    _traced_stage(coordinator, log)
+    head, head_uploads, _ = coordinator.stage_from_hashes(
+        hashes, 8, defer=frozenset({1})
+    )
+    assert log == [("start", 0), ("activate", 0)]
+    assert len(head) == len(head_uploads) == 1
+    assert torch.equal(head[0], want[0])
+
+    staged, tail_uploads = coordinator.finish_deferred()
+    assert log[2:] == [("start", 1), ("activate", 1)]
+    assert len(tail_uploads) == 1
+    assert len(head_uploads) + len(tail_uploads) == len(want)
+    assert staged[0] is head[0]
+    for got, ref in zip(staged, want, strict=True):
+        assert torch.equal(got, ref)
+    assert set(coordinator._active_uploads) == {0, 1}
+    assert coordinator.finish_deferred() is None
+
+
+def test_discarded_deferred_stage_reserves_nothing():
+    """A forward that fails before its tail: the next staging call drops the
+    deferred stage, and layer 1 never took a slot for it."""
+    hashes = _split_hashes()
+    coordinator, _, _ = _coordinator()
+    log = []
+    _traced_stage(coordinator, log)
+    coordinator.stage_from_hashes(hashes, 8, defer=frozenset({1}))
+    coordinator.discard_deferred()
+    assert coordinator.finish_deferred() is None
+    assert ("start", 1) not in log
+    assert 1 not in coordinator._active_uploads
