@@ -143,6 +143,8 @@ _TRACED_RANK: Optional[Callable] = None
 # --------------------------------------------------------------------------- #
 @functools.cache
 def _get_mesh(world_size: int, axis_name: str = _DEFAULT_MESH_AXIS):
+    import torch_tpu  # noqa: F401
+
     return torch.tpu.pallas.get_pallas_mesh((axis_name,), (world_size,))
 
 
