@@ -16396,15 +16396,16 @@ def test_w67_kn_b64_auto_defer_b2_and_guards():
         if check_4mb:
             assert im is not None and im < 4300.0, (tp_c, pps_c, im)
 
-    # 2. Guards: c16384,s5 (>16M TP8) / c16384,s7 (>12M TP16), shared64, B!=64 (B=32, TP=16 B=128), explicit defer_b2_weights=False
+    # 2. Guards: c16384,s5 (>16M TP8) / c16384,s7 (>12M TP16), shared64, TP=8 B=256 / TP=16 B=128, explicit defer_b2_weights=False
     for tp_g, b_g, pps_g, rm_g, sh_g, ov_g in (
         (8, 64, 544, "w8,noadapt,hoistkv,g4k,foldcol,c16384,batch2,batch4,s5,swanoz,noquest", False, None),
+        (8, 32, 544, "w8,noadapt,hoistkv,g4k,foldcol,c16384,batch2,batch4,s5,swanoz,noquest", False, None),
         (16, 64, 544, "tp16,w8,noadapt,hoistkv,g4k,foldcol,c16384,batch2,batch4,s7,swanoz,noquest", False, None),
         (8, 64, 5, "w8,batchfull,g4k,foldcol,shared64,c4096,batch4,s2,swanoz,noquest", True, None),
         (16, 64, 5, "tp16,w8,batchfull,g4k,foldcol,shared64,batch8,s4,swanoz,noquest", True, None),
-        (8, 32, 5, rm8_1k, False, None),
         (8, 256, 20, rm8_8k, False, None),
         (16, 128, 20, rm16_8k, False, None),
+        (8, 32, 5, rm8_1k, False, False),
         (8, 64, 5, rm8_1k, False, False),
         (16, 64, 5, rm16_1k, False, False),
     ):
