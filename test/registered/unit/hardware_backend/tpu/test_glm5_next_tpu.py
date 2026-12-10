@@ -82,6 +82,52 @@ class TestGlm5NextTpu(unittest.TestCase):
         partition = [int(n) for n in plan.env["SGLANG_PP_LAYER_PARTITION"].split(",")]
         self.assertEqual((len(partition), sum(partition)), (8, 45))
 
+    def test_attention_tp_recipes_use_the_direct_tracer(self):
+        # Under Dynamo every graph compiles to a different program on each rank,
+        # which returns garbage on libtpu 0.0.50 (torch_tpu#7450), so every
+        # attention-TP recipe traces with the direct tracer.
+        import sys
+
+        repo_root = str(Path(__file__).resolve().parents[5])
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+
+        from benchmark.tpu.launch_server import load_recipe, plan_launch
+        from benchmark.tpu.recipe.configs.glm_5_3_flash import (
+            accuracy,
+            mtp,
+            mtp_mk,
+            pd,
+            pd_pp8_tp8,
+            perf_mtp_mk,
+            server,
+            server_mk,
+        )
+
+        attention_tp = {
+            "server": server.CONFIG,
+            "mtp": mtp.CONFIG,
+            "accuracy": accuracy.CONFIG,
+            "server_mk": server_mk.CONFIG,
+            "mtp_mk": mtp_mk.CONFIG,
+            "perf_mtp_mk": perf_mtp_mk.CONFIG,
+            "pd prefill": pd.PREFILL_CONFIG,
+            "pd decode": pd.DECODE_CONFIG,
+            "pd_pp8_tp8 decode": pd_pp8_tp8.DECODE_CONFIG,
+        }
+        for name, config in attention_tp.items():
+            with self.subTest(name):
+                self.assertEqual(config["server_args"]["tpu_compile_tracer"], "direct")
+        # Attention-DP roles keep the Dynamo whole-model fallback.
+        for config in pd.roles(prefill_dp=True, decode_dp=True):
+            self.assertEqual(config["server_args"]["tpu_compile_tracer"], "dynamo")
+
+        command = plan_launch(
+            load_recipe("recipe/configs/glm_5_3_flash/mtp.py"), inherited={}
+        ).command
+        tracer = command.index("--tpu-compile-tracer")
+        self.assertEqual(command[tracer + 1], "direct")
+
     def test_mhc_envs_off_select_the_traceable_torch_path(self):
         with ExitStack() as stack:
             for env in _MHC_ENVS:
