@@ -224,16 +224,17 @@ def test_w106_kn_b128_nc_u4g2_tp16_1k_swa_hoist_ob2_aot():
 
     kw16_fp8, _ = _run_kn(16, 128, 5, 5, rm_s=rm16_1k, rm_f=rm16_1k, lhs_fp8=True, compile_aot=False)
     assert kw16_fp8["cfg"].nc1024_small_m is True
-    assert getattr(kw16_fp8["cfg"], "unroll_m16_gmm2", False) is False
+    if has_u4g2:
+        assert kw16_fp8["cfg"].unroll_m16_gmm2 is True
     assert (kw16_fp8["rpa_cfg_swa"].swabatch_group_size, kw16_fp8["rpa_cfg_swa"].num_slots) == (8, 4)
 
-    # Forward-compatible unroll_m16_gmm2 wiring verification across TP=16 BF16 vs W4A8 & TP=8.
+    # Forward-compatible unroll_m16_gmm2 wiring verification across TP=16 & W4A8 vs TP=8 BF16.
     with mock.patch.object(fds_mod, "default_sparse_decode_config", side_effect=_fwd_default_cfg):
         kw_f16, _ = _run_kn(16, 128, 5, 5, rm_s=rm16_1k, rm_f=rm16_1k, compile_aot=False)
         kw_f16_fp8, _ = _run_kn(16, 128, 5, 5, rm_s=rm16_1k, rm_f=rm16_1k, lhs_fp8=True, compile_aot=False)
         kw_f8, _ = _run_kn(8, 128, 5, 5, rm_s=rm8_1k, rm_f=rm8_1k, compile_aot=False)
     assert kw_f16["cfg"].unroll_m16_gmm2 is True
-    assert kw_f16_fp8["cfg"].unroll_m16_gmm2 is False
+    assert kw_f16_fp8["cfg"].unroll_m16_gmm2 is True
     assert kw_f8["cfg"].unroll_m16_gmm2 is False
 
     # 3. TP=8 B=256 1K tile_m==128 step_b3_hoist_w_pre=True; 8K, 128K shared64, and TP=16 B=256 guarded OFF.
