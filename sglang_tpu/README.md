@@ -325,7 +325,10 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
     shapes that do not move with the prompt length;
   - `image.py`: MiniMax-H3-Image takes the splash backend as its dense
     attention (default and accepted; the server process installs this part
-    too), and its packed sequence pads through the same 512-row buckets;
+    too), and its packed sequence pads through the same 512-row buckets, or
+    to the DiT megakernel's rows when `SGLANG_TPU_ENABLE_H3_MEGAKERNEL` packs
+    its blocks (the video blocks; at Ulysses 8 set
+    `SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS=640` for images, not the video recipe's rows);
   - `kernels/qk_norm_rope.py`: QK RMSNorm + partial RoPE as one Pallas kernel
     on eligible TPU calls;
   - `decode.py` and `vae_opt.py`, installed on the video VAE by
