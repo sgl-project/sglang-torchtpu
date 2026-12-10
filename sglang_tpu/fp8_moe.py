@@ -150,12 +150,7 @@ def _to_tpu_fp8_moe_scale_layout(
     # TODO(torch_tpu): gmm_v2 has historically stored TPU MoE scales in bf16.
     # Check fp32 scale storage/compute for accuracy before changing this layout.
     scale = scale.to(
-        torch.float32
-        if (
-            envs.SGLANG_TPU_FP8_MOE_FP32_SCALES.get()
-            or envs.SGLANG_TPU_USE_FUSED_EP_MOE_V2.get()
-        )
-        else torch.bfloat16
+        torch.float32 if envs.SGLANG_TPU_FP8_MOE_FP32_SCALES.get() else torch.bfloat16
     )
     if scale.dim() == 1:
         scale = scale[:, None].expand(-1, out_size)

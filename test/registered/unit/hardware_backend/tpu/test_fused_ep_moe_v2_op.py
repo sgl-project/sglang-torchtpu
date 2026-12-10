@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU unit and TPU7x MLIR export tests for ``fused_moe_v2_op``."""
 
-import unittest
+import sys
 from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 from torch import nn
 
@@ -248,7 +249,7 @@ class TestFusedEpMoeV2Op(CustomTestCase):
             self.assertEqual(
                 targets,
                 [
-                    "sglang.srt.model_loader.loader.DefaultModelLoader.postprocess_weights",
+                    "sglang.srt.model_loader.get_model",
                     "sglang.srt.models.qwen2_moe.Qwen2MoeSparseMoeBlock.forward",
                     "sglang.srt.layers.layer_boundary.stage.StageBoundary.exit",
                     "sglang.srt.layers.layer_boundary.stage.StageBoundary.complete_now",
@@ -478,30 +479,58 @@ class TestFusedEpMoeV2Op(CustomTestCase):
             fused_hooks.mark_fused_ep_moe_v2_summed(_FakeBoundary.exit, b_unarmed, None)
         )
 
-        # Forward with scalar and 1-D num_token_non_padded masks trailing rows to -inf.
+        # Empty input short-circuits without calling the op.
         with _mock_op_builder() as (_, fwd_calls):
-            x = torch.full((4, 128), 5.0, dtype=torch.bfloat16)
-            for num_real in (
-                torch.tensor(2, dtype=torch.int32),
-                torch.tensor([2], dtype=torch.int32),
-            ):
-                fb = SimpleNamespace(moe_num_token_non_padded=lambda t=num_real: t)
-                out = op_mod.forward_fused_ep_moe_v2(m0, x, fb)
-                # routed = x + 1 = 6; shared = 3, all_reduced (*2) = 6 -> total 12.
-                self.assertTrue(torch.allclose(out, torch.full_like(x, 12.0)))
-                gating = fwd_calls[-1][6]
-                self.assertEqual(gating.dtype, torch.float32)
-                self.assertTrue(torch.all(gating[:2] == 1.0))
-                self.assertTrue(torch.all(torch.isneginf(gating[2:])))
-            self.assertEqual(m0.shared_expert.down_proj.tp_group.calls, 2)
-
-            # Empty input short-circuits without calling the op.
-            prev_calls = len(fwd_calls)
             empty = op_mod.forward_fused_ep_moe_v2(
                 m0, torch.empty((0, 128), dtype=torch.bfloat16)
             )
             self.assertEqual(tuple(empty.shape), (0, 128))
-            self.assertEqual(len(fwd_calls), prev_calls)
+            self.assertEqual(len(fwd_calls), 0)
+
+    def test_armed_layer_blocks_online_weight_updates(self):
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            _unsupported_derived_weight_cache_error,
+        )
+
+        m_target = Qwen2MoeSparseMoeBlock(layer_id=0, reduce_results=True)
+        m_nextn = Qwen2MoeSparseMoeBlock(layer_id=1, is_nextn=True, reduce_results=True)
+        nextn_only = nn.ModuleList([m_nextn])
+        model = nn.ModuleList([m_target, m_nextn])
+
+        self.assertIsNone(_unsupported_derived_weight_cache_error(model))
+        with _mock_op_builder():
+            self.assertFalse(
+                op_mod.prepare_moe_layer_for_fused_ep_v2(
+                    m_nextn, ep=4, ep_rank=0, attn_tp_size=4
+                )
+            )
+            self.assertIsNone(_unsupported_derived_weight_cache_error(nextn_only))
+            self.assertTrue(
+                op_mod.prepare_moe_layer_for_fused_ep_v2(
+                    m_target, ep=4, ep_rank=0, attn_tp_size=4, min_tokens=16
+                )
+            )
+        err = _unsupported_derived_weight_cache_error(model)
+        self.assertIsNotNone(err)
+        self.assertIn("SGLANG_TPU_USE_FUSED_EP_MOE_V2", err)
+
+    def test_unarmed_non_nextn_fails_loudly_while_nextn_delegates(self):
+        x = torch.zeros((2, 128), dtype=torch.bfloat16)
+        unarmed_target = SimpleNamespace(layer_id=3, is_nextn=False, tp_size=4)
+        with self.assertRaisesRegex(RuntimeError, "never prepared for fused_ep_moe_v2"):
+            fused_hooks.forward_qwen_fused_ep_moe_v2(
+                lambda *_a, **_kw: self.fail("stock forward must not run"),
+                unarmed_target,
+                x,
+            )
+
+        unarmed_nextn = SimpleNamespace(layer_id=4, is_nextn=True, tp_size=4)
+        out = fused_hooks.forward_qwen_fused_ep_moe_v2(
+            lambda _m, inp, **_kw: inp + 7.0,
+            unarmed_nextn,
+            x,
+        )
+        self.assertTrue(torch.allclose(out, torch.full_like(x, 7.0)))
 
     def test_replicated_shared_expert_skips_all_reduce_and_traced_rank_used(self):
         moe = Qwen2MoeSparseMoeBlock(
@@ -722,45 +751,6 @@ class TestFusedEpMoeV2Op(CustomTestCase):
                 unarmed,
                 torch.zeros((2, 128), dtype=torch.bfloat16),
             )
-
-    def test_replicate_shared_expert_requirement_rejects_sharded(self):
-        boundary = _FakeBoundary()
-        sharded_false = Qwen2MoeSparseMoeBlock(
-            reduce_results=False, shared_tp_size=4, shared_reduce_results=False
-        )
-        sharded_true = Qwen2MoeSparseMoeBlock(
-            reduce_results=False, shared_tp_size=4, shared_reduce_results=True
-        )
-        replicated = Qwen2MoeSparseMoeBlock(
-            reduce_results=False, shared_tp_size=1, shared_reduce_results=False
-        )
-        no_shared = Qwen2MoeSparseMoeBlock(reduce_results=False, with_shared=False)
-
-        for moe in (sharded_false, sharded_true):
-            reasons = op_mod.unmet_layer_requirements(
-                moe,
-                ep=4,
-                boundary=boundary,
-                capacity=128,
-                dispatch="all_gather",
-                smem_bytes=1024 * 1024,
-                replicate_shared_expert=True,
-            )
-            self.assertTrue(
-                any("replicated shared_expert" in r for r in reasons), reasons
-            )
-
-        for moe in (replicated, no_shared):
-            reasons = op_mod.unmet_layer_requirements(
-                moe,
-                ep=4,
-                boundary=boundary,
-                capacity=128,
-                dispatch="all_gather",
-                smem_bytes=1024 * 1024,
-                replicate_shared_expert=True,
-            )
-            self.assertEqual(reasons, [])
 
     def test_replicated_shared_expert_min_tokens_decode_shards_exact_sum(self):
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
@@ -1049,86 +1039,237 @@ class TestFusedEpMoeV2Op(CustomTestCase):
         )
         self.assertEqual(len({base, sp, push, cap256, agq512}), 5)
 
-    def test_fp8_tp_replicated_mlir_export_when_jax_installed(self):
-        try:
-            import jax
-            import jax.numpy as jnp
-            from jax import export
-            from jax.sharding import (
-                AbstractDevice,
-                AbstractMesh,
-                NamedSharding,
-            )
-            from jax.sharding import PartitionSpec as P
-            from jax.sharding import (
-                use_abstract_mesh,
-            )
-        except ImportError:
-            self.skipTest("jax not installed in CPU-only environment")
 
-        from sglang_tpu.moe.pallas.fused_moe_v2 import (
-            AXIS,
-            WeightFormat,
-            fused_ep_moe_v2,
+@pytest.mark.parametrize(
+    "shape",
+    [
+        pytest.param((), id="scalar_num_real"),
+        pytest.param((1,), id="1d_num_real"),
+    ],
+)
+def test_forward_masks_padding_rows_and_reduces_shared(shape):
+    moe = Qwen2MoeSparseMoeBlock(layer_id=0, reduce_results=True)
+    with _mock_op_builder() as (_, fwd_calls):
+        op_mod.prepare_moe_layer_for_fused_ep_v2(moe, ep=4, ep_rank=2, attn_tp_size=4)
+        x = torch.full((4, 128), 5.0, dtype=torch.bfloat16)
+        num_real = torch.full(shape, 2, dtype=torch.int32)
+        fb = SimpleNamespace(moe_num_token_non_padded=lambda t=num_real: t)
+        out = op_mod.forward_fused_ep_moe_v2(moe, x, fb)
+        # routed = x + 1 = 6; shared = 3, all_reduced (*2) = 6 -> total 12.
+        assert torch.allclose(out, torch.full_like(x, 12.0))
+        gating = fwd_calls[-1][6]
+        assert gating.dtype == torch.float32
+        assert torch.all(gating[:2] == 1.0)
+        assert torch.all(torch.isneginf(gating[2:]))
+        assert moe.shared_expert.down_proj.tp_group.calls == 1
+
+
+@pytest.mark.parametrize(
+    "use_oot",
+    [
+        pytest.param(False, id="in_tree_platform"),
+        pytest.param(True, id="oot_platform"),
+    ],
+)
+def test_platform_post_load_model_arms_all_loaders(use_oot):
+    from sglang_tpu.platform import TpuOOTPlatform
+    from sglang_tpu.tpu_platform import TpuSRTPlatform
+
+    platform = TpuOOTPlatform() if use_oot else TpuSRTPlatform()
+    b0 = _FakeBoundary()
+    m0 = Qwen2MoeSparseMoeBlock(layer_id=0, reduce_results=False)
+    model = nn.ModuleList([_FakeDecoderLayer(m0, b0)])
+
+    # Disabled by default: post_load_model is a no-op.
+    with tpu_envs.SGLANG_TPU_USE_FUSED_EP_MOE_V2.override(False):
+        platform.post_load_model(model)
+    assert not getattr(m0, op_mod.READY_ATTR, False)
+
+    # Enabled: arms any loaded model (including dummy/presharded/sharded-state).
+    with ExitStack() as stack:
+        stack.enter_context(_mock_op_builder())
+        stack.enter_context(tpu_envs.SGLANG_TPU_USE_FUSED_EP_MOE_V2.override(True))
+        stack.enter_context(
+            patch(
+                "sglang.srt.runtime_context.get_parallel",
+                return_value=_fake_parallel(ep=4, tp=4, world=4, ep_rank=0),
+            )
         )
-
-        ep, g_local, hidden, inter, topk = 4, 4, 256, 256, 4
-        e_total = ep * g_local
-        groups = op_mod.replica_groups_for_tp_dp(ep, ep)
-        abstract_mesh = AbstractMesh(
-            (ep,),
-            (AXIS,),
-            abstract_device=AbstractDevice("TPU7x", 1, "tpu"),
-        )
-        sharded = NamedSharding(abstract_mesh, P(AXIS))
-
-        for t_in in (1, 16, 64):
-            args = (
-                jax.ShapeDtypeStruct(
-                    (ep * t_in, hidden), jnp.bfloat16, sharding=sharded
-                ),
-                jax.ShapeDtypeStruct(
-                    (e_total, hidden, 2 * inter), jnp.float8_e4m3fn, sharding=sharded
-                ),
-                jax.ShapeDtypeStruct(
-                    (e_total, inter, hidden), jnp.float8_e4m3fn, sharding=sharded
-                ),
-                jax.ShapeDtypeStruct(
-                    (e_total, 2 * inter), jnp.float32, sharding=sharded
-                ),
-                jax.ShapeDtypeStruct((e_total, hidden), jnp.float32, sharding=sharded),
-                jax.ShapeDtypeStruct(
-                    (ep * t_in, e_total), jnp.float32, sharding=sharded
-                ),
-                jax.ShapeDtypeStruct((ep, 1), jnp.int32, sharding=sharded),
+        stack.enter_context(
+            patch(
+                "sglang.srt.runtime_context.get_exec",
+                return_value=_fake_exec_ctx(),
             )
-            with use_abstract_mesh(abstract_mesh):
-                fn = jax.jit(
-                    lambda x, w1, w2, w1s, w2s, g, r: fused_ep_moe_v2(
-                        x,
-                        w1,
-                        w2,
-                        w1s,
-                        w2s,
-                        g,
-                        rank=r,
-                        topk=topk,
-                        renormalize=True,
-                        mesh=abstract_mesh,
-                        capacity=128,
-                        weight_format=WeightFormat.FP8,
-                        act_fn="silu",
-                        scoring_fn="softmax",
-                        sharded_plan=True,
-                        token_replica_groups=groups,
-                        agq_min_local_tokens=1024,
-                    ),
-                    out_shardings=sharded,
-                )
-                exported = export.export(fn, platforms=("tpu",))(*args)
-            self.assertIn("tpu_custom_call", exported.mlir_module())
-            self.assertEqual(exported.out_avals[0].shape, (ep * t_in, hidden))
+        )
+        stack.enter_context(
+            patch(
+                "sglang.srt.layers.moe.get_moe_a2a_backend",
+                return_value=MoeA2ABackend.NONE,
+            )
+        )
+        stack.enter_context(
+            patch.object(op_mod, "_resolve_traced_rank", return_value=None)
+        )
+        platform.post_load_model(model)
+    assert getattr(m0, op_mod.READY_ATTR, False)
+    assert getattr(b0, op_mod.SUMMED_ATTR, False)
+
+
+@pytest.mark.parametrize(
+    ("device", "should_arm"),
+    [
+        pytest.param("tpu", True, id="tpu_str_device"),
+        pytest.param(SimpleNamespace(type="tpu"), True, id="tpu_torch_device"),
+        pytest.param("cpu", False, id="cpu_device"),
+    ],
+)
+def test_get_model_after_hook_respects_device_and_is_idempotent(device, should_arm):
+    b0 = _FakeBoundary()
+    m0 = Qwen2MoeSparseMoeBlock(layer_id=0, reduce_results=False)
+    model = nn.ModuleList([_FakeDecoderLayer(m0, b0)])
+    with ExitStack() as stack:
+        built, _ = stack.enter_context(_mock_op_builder())
+        stack.enter_context(tpu_envs.SGLANG_TPU_USE_FUSED_EP_MOE_V2.override(True))
+        stack.enter_context(
+            patch(
+                "sglang.srt.runtime_context.get_parallel",
+                return_value=_fake_parallel(ep=4, tp=4, world=4, ep_rank=0),
+            )
+        )
+        stack.enter_context(
+            patch(
+                "sglang.srt.runtime_context.get_exec",
+                return_value=_fake_exec_ctx(),
+            )
+        )
+        stack.enter_context(
+            patch(
+                "sglang.srt.layers.moe.get_moe_a2a_backend",
+                return_value=MoeA2ABackend.NONE,
+            )
+        )
+        stack.enter_context(
+            patch.object(op_mod, "_resolve_traced_rank", return_value=None)
+        )
+        ret = fused_hooks.prepare_tpu_fused_ep_moe_v2(
+            model, device_config=SimpleNamespace(device=device)
+        )
+        assert ret is model
+        if should_arm:
+            # Calling again (e.g. post_load_model after get_model) is a no-op.
+            op_mod.prepare_model_for_fused_ep_moe_v2(model)
+    assert getattr(m0, op_mod.READY_ATTR, False) is should_arm
+    assert len(built) == (1 if should_arm else 0)
+
+
+@pytest.mark.parametrize(
+    ("with_shared", "shared_tp_size", "shared_reduce_results", "expect_reject"),
+    [
+        pytest.param(True, 4, False, True, id="sharded_reduce_false"),
+        pytest.param(True, 4, True, True, id="sharded_reduce_true"),
+        pytest.param(True, 1, False, False, id="replicated"),
+        pytest.param(False, 1, False, False, id="no_shared"),
+    ],
+)
+def test_replicate_shared_expert_requirement(
+    with_shared, shared_tp_size, shared_reduce_results, expect_reject
+):
+    boundary = _FakeBoundary()
+    moe = Qwen2MoeSparseMoeBlock(
+        reduce_results=False,
+        with_shared=with_shared,
+        shared_tp_size=shared_tp_size,
+        shared_reduce_results=shared_reduce_results,
+    )
+    reasons = op_mod.unmet_layer_requirements(
+        moe,
+        ep=4,
+        boundary=boundary,
+        capacity=128,
+        dispatch="all_gather",
+        smem_bytes=1024 * 1024,
+        replicate_shared_expert=True,
+    )
+    if expect_reject:
+        assert any("replicated shared_expert" in r for r in reasons), reasons
+    else:
+        assert reasons == []
+
+
+@pytest.mark.parametrize("t_in", [1, 16, 64])
+def test_fp8_tp_replicated_mlir_export_when_jax_installed(t_in):
+    try:
+        import jax
+        import jax.numpy as jnp
+        from jax import export
+        from jax.sharding import (
+            AbstractDevice,
+            AbstractMesh,
+            NamedSharding,
+        )
+        from jax.sharding import PartitionSpec as P
+        from jax.sharding import (
+            use_abstract_mesh,
+        )
+    except ImportError:
+        pytest.skip("jax not installed in CPU-only environment")
+
+    from sglang_tpu.moe.pallas.fused_moe_v2 import (
+        AXIS,
+        WeightFormat,
+        fused_ep_moe_v2,
+    )
+
+    ep, g_local, hidden, inter, topk = 4, 4, 256, 256, 4
+    e_total = ep * g_local
+    groups = op_mod.replica_groups_for_tp_dp(ep, ep)
+    abstract_mesh = AbstractMesh(
+        (ep,),
+        (AXIS,),
+        abstract_device=AbstractDevice("TPU7x", 1, "tpu"),
+    )
+    sharded = NamedSharding(abstract_mesh, P(AXIS))
+
+    args = (
+        jax.ShapeDtypeStruct((ep * t_in, hidden), jnp.bfloat16, sharding=sharded),
+        jax.ShapeDtypeStruct(
+            (e_total, hidden, 2 * inter), jnp.float8_e4m3fn, sharding=sharded
+        ),
+        jax.ShapeDtypeStruct(
+            (e_total, inter, hidden), jnp.float8_e4m3fn, sharding=sharded
+        ),
+        jax.ShapeDtypeStruct((e_total, 2 * inter), jnp.float32, sharding=sharded),
+        jax.ShapeDtypeStruct((e_total, hidden), jnp.float32, sharding=sharded),
+        jax.ShapeDtypeStruct((ep * t_in, e_total), jnp.float32, sharding=sharded),
+        jax.ShapeDtypeStruct((ep, 1), jnp.int32, sharding=sharded),
+    )
+    with use_abstract_mesh(abstract_mesh):
+        fn = jax.jit(
+            lambda x, w1, w2, w1s, w2s, g, r: fused_ep_moe_v2(
+                x,
+                w1,
+                w2,
+                w1s,
+                w2s,
+                g,
+                rank=r,
+                topk=topk,
+                renormalize=True,
+                mesh=abstract_mesh,
+                capacity=128,
+                weight_format=WeightFormat.FP8,
+                act_fn="silu",
+                scoring_fn="softmax",
+                sharded_plan=True,
+                token_replica_groups=groups,
+                agq_min_local_tokens=1024,
+            ),
+            out_shardings=sharded,
+        )
+        exported = export.export(fn, platforms=("tpu",))(*args)
+    assert "tpu_custom_call" in exported.mlir_module()
+    assert exported.out_avals[0].shape == (ep * t_in, hidden)
 
 
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(pytest.main([__file__, "-v"]))

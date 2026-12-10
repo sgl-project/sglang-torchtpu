@@ -683,7 +683,10 @@ class TpuEnvs:
     # Qwen3-Next, Qwen2-MoE) through the vendored `fused_ep_moe_v2` Pallas
     # kernel (replaces standalone top-k, permute, gmm_v2, combine, and the
     # post-MoE all-reduce). Currently targets DP=1 (TP == EP == world, incl.
-    # DCP). Off by default: hooks are not registered unless enabled.
+    # DCP). Off by default: hooks are not registered unless enabled. Set
+    # SGLANG_TPU_FP8_MOE_FP32_SCALES=1 as well if full fp32 scale precision
+    # should be preserved through weight post-processing rather than cast from
+    # the default bf16 scale layout.
     SGLANG_TPU_USE_FUSED_EP_MOE_V2 = EnvBool(False)
     # Decompose `fused_ep_moe_v2` routing-table construction per EP shard
     # (mirrors vllm-torchtpu's MOE_FUSED_EP_V2_SHARDED_PLAN).
@@ -696,7 +699,9 @@ class TpuEnvs:
     # ahead of slab scatters in `fused_ep_moe_v2` all-gather dispatch.
     SGLANG_TPU_FUSED_EP_MOE_V2_AGQ_MIN_LOCAL_TOKENS = EnvInt(1024)
     # Minimum per-rank token count to route a compiled bucket through
-    # `fused_ep_moe_v2` instead of falling back to `gmm_v2` (0 = all buckets).
+    # `fused_ep_moe_v2` instead of falling back to `gmm_v2` (0 = all buckets;
+    # small decode buckets can incur higher fixed launch cost than `gmm_v2`,
+    # so hybrid prefill/decode serving should set a positive crossover).
     SGLANG_TPU_FUSED_EP_MOE_V2_MIN_TOKENS = EnvInt(0)
     # Replicate `Qwen2MoeSparseMoeBlock.shared_expert` (`parallel_group="replicated"`,
     # TP=1) when `SGLANG_TPU_USE_FUSED_EP_MOE_V2=1` to eliminate the standalone

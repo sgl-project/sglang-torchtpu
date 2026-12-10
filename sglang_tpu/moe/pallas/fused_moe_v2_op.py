@@ -82,6 +82,16 @@ RANK_BUF = "_tpu_fused_ep_v2_rank"
 SHARED_GATE_UP_SHARD_BUF = "_tpu_fused_ep_v2_shared_gate_up_shard"
 SHARED_DOWN_SHARD_BUF = "_tpu_fused_ep_v2_shared_down_shard"
 
+# Published on every armed MoE block so `_unsupported_derived_weight_cache_error`
+# in `weight_updater.py` rejects online weight updates before mutating weights.
+DERIVED_WEIGHT_CACHE_ERROR = (
+    "Online weight updates are not supported while "
+    "SGLANG_TPU_USE_FUSED_EP_MOE_V2=1 is enabled: armed MoE layers retain "
+    "derived float32 scale buffers and optional shared-expert decode shards "
+    "staged at model load. Restart with SGLANG_TPU_USE_FUSED_EP_MOE_V2=0 to "
+    "update weights online."
+)
+
 # Process-wide op cache keyed by static closure configuration so all MoE layers
 # sharing one config reuse a single exported custom op instead of lowering once
 # per layer (92x on Qwen3.8).
@@ -837,6 +847,7 @@ def prepare_moe_layer_for_fused_ep_v2(
     setattr(moe, _RANK_ATTR, int(ep_rank))
     setattr(moe, MIN_TOKENS_ATTR, min_tok)
     setattr(moe, REPLICATED_SHARED_ATTR, shared_replicated)
+    setattr(moe, "_derived_weight_cache_error", DERIVED_WEIGHT_CACHE_ERROR)
     setattr(moe, READY_ATTR, True)
     if not getattr(moe, "reduce_results", False) and boundary is not None:
         setattr(boundary, MIN_TOKENS_ATTR, min_tok)
@@ -862,8 +873,9 @@ def prepare_model_for_fused_ep_moe_v2(model: torch.nn.Module) -> int:
         return 0
     layers = [m for m in model.modules() if is_qwen_sparse_moe(m)]
     if not layers:
-        logger.info(
-            "SGLANG_TPU_USE_FUSED_EP_MOE_V2: %s has no Qwen2MoeSparseMoeBlock layers.",
+        logger.warning(
+            "SGLANG_TPU_USE_FUSED_EP_MOE_V2=1: %s has no Qwen2MoeSparseMoeBlock "
+            "layers; no layers were armed.",
             type(model).__name__,
         )
         return 0
