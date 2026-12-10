@@ -114,6 +114,7 @@ class TpuDflashDraftWorker(TpuBlockDraftWorker):
                     draft_tokens, None, verify_tokens, (candidate_ids, q_logits)
                 )
             return SampledDrafts(draft_tokens, q_logits, verify_tokens)
+        block_hidden = block_hidden.view(-1, self.block_width, block_hidden.shape[-1])
         bs = block_hidden.shape[0]
         draft_hidden = block_hidden[:, 1:].reshape(bs * self.num_drafts, -1)
         with torch.no_grad():
@@ -132,6 +133,9 @@ class TpuDflashDraftWorker(TpuBlockDraftWorker):
             return None
         # Eager, warmup only: the same build_lattice the draft graph traces.
         with torch.no_grad():
+            block_hidden = block_hidden.view(
+                -1, self.block_width, block_hidden.shape[-1]
+            )
             return build_lattice(self._dflash_model, block_hidden[:, 1:], bonus_tokens)
 
 

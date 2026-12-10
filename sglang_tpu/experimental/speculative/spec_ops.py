@@ -26,17 +26,21 @@ from sglang_tpu.top_k import tpu_top_k
 
 
 def sample_tokens(
-    logits: torch.Tensor, temperatures: torch.Tensor, top_ks: torch.Tensor
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    uniforms: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Sample one token per row of [pbs, V] logits; rows with top_k <= 1 take argmax.
 
     Uses the exponential race argmax(p / E), E ~ Exp(1), instead of multinomial
-    so the op lowers to a fixed-shape argmax on TPU.
+    so the op lowers to a fixed-shape argmax on TPU. uniforms [pbs, V] default
+    to the TPU generator.
     """
     greedy = torch.argmax(logits, dim=-1)
     temps = temperatures.float().clamp_min(1e-5)[:, None]
     probs = torch.softmax(logits.float() / temps, dim=-1)
-    u = torch.rand_like(probs, dtype=torch.float32)
+    u = torch.rand_like(probs, dtype=torch.float32) if uniforms is None else uniforms
     return torch.where(top_ks <= 1, greedy, _exponential_race(probs, u))
 
 
@@ -47,6 +51,8 @@ TARGET_CANDIDATES = 64
 STREAM_DRAFT = 0
 _STREAM_ACCEPT = 1
 _STREAM_BONUS = 2
+# A DSpark walk's step j draws from stream STREAM_DRAFT_STEPS + j.
+STREAM_DRAFT_STEPS = 3
 
 
 def _u32(value: int) -> int:

@@ -13,6 +13,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     ForwardMode,
     LogitsOutputMode,
 )
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_disagg
 from sglang.srt.speculative.draft_worker_common import make_draft_block_spec_info
 from sglang_tpu._logging import get_logger
@@ -28,6 +29,13 @@ from sglang_tpu.experimental.compilation.spec_compile_policy import (
 )
 
 logger = get_logger(__name__)
+
+
+def _shape_key(*args: object, **kwargs: object) -> tuple[object, ...]:
+    return tuple(
+        (tuple(arg.shape), arg.dtype) if isinstance(arg, torch.Tensor) else arg
+        for arg in (*args, *kwargs.values())
+    )
 
 
 class TpuBlockSpecDecodeCompilePolicyMixin(TpuSpecDecodeCompilePolicyMixin):
@@ -90,6 +98,25 @@ class TpuBlockSpecDecodeCompilePolicyMixin(TpuSpecDecodeCompilePolicyMixin):
             time.perf_counter() - start,
         )
         self._install_draft_recompilation_checker()
+
+    def compile_draft_op(self, fn: Callable) -> Callable:
+        """fn compiled through this policy's tracer with the draft model's tensors as
+        graph inputs, one program per input shape; the caller warms every bucket."""
+        fn = torch.no_grad()(fn)
+        if self.tracer != "direct":
+            return torch.compile(
+                fn,
+                backend=self.backend or current_platform.get_compile_backend(),
+                dynamic=self.dynamic,
+            )
+        from sglang_tpu.compilation.direct_compile import direct_compile
+
+        return direct_compile(
+            fn,
+            specialization_key=_shape_key,
+            model=self.model_runner.model,
+            model_extra_tensor_attrs=self.get_model_extra_tensor_attrs(),
+        )
 
     def _install_draft_recompilation_checker(self) -> None:
         install_recompilation_checker(
