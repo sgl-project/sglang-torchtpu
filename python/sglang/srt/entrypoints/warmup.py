@@ -15,8 +15,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__file__)
 
 _warmup_registry = {}
-# Warmups that only send generate requests, which Rust-server mode runs through
-# its listener (`rust_server.warmups`); the others need the TokenizerManager.
+# Warmups that use only the TokenizerManager slice the listener serves (generate
+# and abort requests, internal state; `rust_server.warmups._ListenerClient`),
+# which Rust-server mode runs through its listener; the others need the
+# TokenizerManager.
 _rust_server_warmups = set()
 
 

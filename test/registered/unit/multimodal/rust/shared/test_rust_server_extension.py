@@ -669,7 +669,11 @@ def launch_context(server_cls, cores=(None, None)):
             server_module,
             "get_serving",
             return_value=SimpleNamespace(
-                host="::", port=30000, warmups=None, api_key=None
+                host="::",
+                port=30000,
+                warmups=None,
+                api_key=None,
+                admin_api_key=None,
             ),
         ),
         patch.object(
@@ -717,6 +721,7 @@ class TestRustServerExtension(CustomTestCase):
                 is_generation=True,
                 hf_config=sentinel.config,
                 model_path="test/model",
+                context_len=4096,
             ),
             server_args=sentinel.server_args,
         )
@@ -1331,6 +1336,7 @@ class TestRustServerExtension(CustomTestCase):
                 is_generation=False,
                 hf_config=SimpleNamespace(model_type="unsupported_vlm"),
                 model_path="test/model",
+                context_len=4096,
             ),
         )
         with (
@@ -1399,6 +1405,7 @@ class TestRustServerExtension(CustomTestCase):
                     is_generation=True,
                     hf_config=sentinel.config,
                     model_path="test/model",
+                    context_len=4096,
                 ),
                 server_args=sentinel.server_args,
             )
