@@ -504,6 +504,11 @@ class Ticket:
                 staging._log_deadline(self.padded_tokens, deadline_s, e)
             settled_late = getattr(e, "_engram_split_settled", False)
             quarantine = (_is_unsettled(e) and not settled_late) or not self._settle()
+            if not quarantine:
+                # The caller queues no program on these rows (an upload that
+                # completed past the deadline set this), so the released slot
+                # owes no consumer; abort() is a no-op once rows() released it.
+                upload.needs_consumer = False
             self._finish(
                 self.FAILED, quarantine=quarantine, failures=1, deadlines=int(late)
             )

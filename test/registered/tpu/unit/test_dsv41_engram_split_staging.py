@@ -1440,7 +1440,8 @@ def test_null_rows_use_the_slot_allocation_and_transfer_path():
 def test_late_completion_is_a_deadline_miss_but_the_slot_is_released(monkeypatch):
     """The upload finishes after the deadline (the caller observes it late):
     a deadline miss, not a success; its writes are complete, so the slot is
-    released, not quarantined."""
+    released, not quarantined, owing no consumer (B never read it), and
+    later healthy steps reuse it."""
     emb = _embedding()
     transfer = _FakeBatchTransfer()
     staging = _staging(
@@ -1473,6 +1474,66 @@ def test_late_completion_is_a_deadline_miss_but_the_slot_is_released(monkeypatch
     assert ticket.state == ess.Ticket.FAILED and ticket.done
     assert not slot.quarantined and slot.owner is None
     assert staging.stats.deadlines == 1 and staging.stats.quarantined == 0
+    # No program read the late rows: the slot owes no consumer.
+    assert not slot.upload.needs_consumer
+    ticket.abort()  # the guard's abort after a failed rows(): a no-op
+    # Later healthy steps on the bucket reuse the late slot (both slots cycle).
+    used = []
+    for seed in range(2, 5):
+        ids = _ids(8, seed=seed)
+        healthy = staging.begin(ids.reshape(-1))
+        used.append(healthy._slot)
+        assert torch.equal(healthy.rows(deadline_s=30.0), _reference(emb, ids, 8))
+        _consume(staging, healthy)
+    assert slot in used
+    assert staging.stats.quarantined == 0 and staging.stats.deadlines == 1
+    staging.close()
+
+
+def test_late_completion_through_the_guard_then_healthy_steps_reuse_the_slot(
+    monkeypatch,
+):
+    """Through SplitStepGuard: a late-completed upload binds the null rows and
+    poisons the step; the following healthy steps on that bucket get their
+    staged rows on both slots (the late one included), nothing quarantined."""
+    from sglang_tpu.models.deepseek_v41 import engram_split_guard as g
+
+    emb = _embedding()
+    staging = _staging(emb, raw=True, buckets=(8,), threads=1)
+    guard = g.SplitStepGuard(
+        null_rows=staging.null_rows, persistent_after=3, deadline_s=0.02
+    )
+    null = staging.null_rows(8)
+    ticket = staging.begin(_ids(8).reshape(-1))
+    late_slot = ticket._slot
+    real_wait = threading.Event.wait
+    real_submit = ess._DeadlineWorker.submit
+
+    def late_wait(self, timeout=None):
+        out = real_wait(self, None)
+        time.sleep(0.05)
+        return out
+
+    def slow_fn_submit(self, fn):
+        return real_submit(self, lambda: (time.sleep(0.05), fn())[1])
+
+    monkeypatch.setattr(threading.Event, "wait", late_wait)
+    monkeypatch.setattr(ess._DeadlineWorker, "submit", slow_fn_submit)
+    rows, ok = guard.rows(ticket, step=1, padded_tokens=8, rids=["r0"])
+    monkeypatch.undo()
+    g.take_step_failure()
+    assert not ok and rows is null and guard.take_poisoned() == {"r0": g.REQUEUE}
+    guard.deadline_s = 30.0
+    used = []
+    for step, seed in enumerate(range(2, 5), start=2):
+        ids = _ids(8, seed=seed)
+        healthy = staging.begin(ids.reshape(-1))
+        used.append(healthy._slot)
+        rows, ok = guard.rows(healthy, step=step, padded_tokens=8, rids=["r1"])
+        assert ok and torch.equal(rows, _reference(emb, ids, 8))
+        _consume(staging, healthy)
+    assert late_slot in used
+    assert staging.stats.quarantined == 0 and not guard.should_shutdown()
     staging.close()
 
 
