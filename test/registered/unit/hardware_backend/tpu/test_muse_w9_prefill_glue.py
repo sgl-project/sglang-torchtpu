@@ -12395,6 +12395,7 @@ def test_w81_unaligned_a3_lmh_and_rope_own_8k() -> None:
                 (2688, "pallas_ulysses_xor_a2a_gate_wo_mc448_ck2688_bn8192"),
                 (3840, "pallas_ulysses_xor_a2a_gate_wo_mc480_ck3840_bn8192"),
                 (14080, "pallas_ulysses_xor_a2a_gate_wo_mc512_ck14336_bn8192"),
+                (28416, "pallas_ulysses_wo_tiled_t28416_tb768_k8192_bn2048"),
                 (2816, "pallas_ulysses_wo_p2816_k8192_bn1024"),
             ]
             if tp_sz == 16:

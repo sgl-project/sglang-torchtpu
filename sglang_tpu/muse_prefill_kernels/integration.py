@@ -2234,7 +2234,7 @@ def _ops(
                 return "xor1" if _supports_xor_a2a_gate_wo_ck(c_k) else None
             if c_k % 512 == 0:
                 return ("large_mc", 512, None)
-            if c_k >= 12288 and (512 - (c_k % 512)) <= 256:
+            if 12288 <= c_k <= 20480 and (512 - (c_k % 512)) <= 256:
                 return "large_pad512"
             return None
 
