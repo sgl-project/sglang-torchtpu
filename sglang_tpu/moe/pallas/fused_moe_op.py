@@ -41,8 +41,10 @@ Activation
 ----------
 Only ``"silu"`` (SwiGLU: ``silu(gate) * up``) is exercised today, which
 is what Qwen3-MoE uses. ``"gelu"`` is supported for parity with the
-mxfp4 path. ``"swiglu_oai"`` is supported for GPT-OSS, and
-``"situ:{beta}:{linear_beta|none}"`` (built by ``fused_moe_call``) for Kimi-K3.
+mxfp4 path. ``"swiglu_oai"`` is supported for GPT-OSS,
+``"situ:{beta}:{linear_beta|none}"`` (built by ``fused_moe_call``) for Kimi-K3,
+and non-gated ``"relu2"`` (unfused ``relu(x)**2`` with ``w1`` shaped
+``(g, hidden, intermediate)``) for Ergo.
 """
 
 # NOTE: do *not* add ``from __future__ import annotations`` here —
@@ -388,7 +390,8 @@ def _fuse_act_name(activation_name):
     ``2*n`` gate/up accumulator and applies ``act(gate) * up`` before writing
     only ``n`` columns to HBM). ``gmm_v2.apply_act_fn`` accepts
     ``silu`` / ``gelu`` / ``swigluoai`` / ``situ:{beta}:{linear_beta|none}``;
-    SGLang spells the GPT-OSS one ``swiglu_oai``.
+    SGLang spells the GPT-OSS one ``swiglu_oai``. Non-gated ``"relu2"`` has no
+    gate/up split and is handled unfused directly in ``_fused_moe_jax``.
     """
     if activation_name.startswith(("situ:", "silu_and_mul_clamp:")):
         return activation_name
@@ -732,6 +735,7 @@ def _fused_moe_jax(
     m, hidden_size = hidden_states.shape
     num_experts = w1.shape[0]
     out_dtype = hidden_states.dtype
+    is_relu2 = activation_name == "relu2"
     if expert_group_offset_tensor is not None:
         # Rank-lifted EP window offset (see _resolve_expert_group_offset): a
         # traced scalar that every use below consumes through jnp ops, so the
@@ -743,7 +747,7 @@ def _fused_moe_jax(
     # metadata + two gmm_v2 calls + activation + combine. It reads topk_ids
     # directly, so it does not depend on the permute path chosen below
     # (permute_dense_threshold).
-    if m == 1 and not no_combine:
+    if m == 1 and not no_combine and not is_relu2:
         from sglang_tpu.moe.pallas import single_token_moe
 
         if (
@@ -785,7 +789,7 @@ def _fused_moe_jax(
     # for every row; the decode MoE is bound by the experts' weights, not rows.
     # Off by default (0); read it before importing the kernel module.
     few_token_max = tpu_envs.SGLANG_TPU_FEW_TOKEN_MOE_MAX_TOKENS.get()
-    if 1 < m <= few_token_max and not no_combine:
+    if 1 < m <= few_token_max and not no_combine and not is_relu2:
         from sglang_tpu.moe.pallas import single_token_moe
 
         if (
@@ -1029,8 +1033,10 @@ def _fused_moe_jax(
     # W4A16 runs GMM1 unfused: the fused gate/up split mis-applies multi-block
     # rhs scales, so the activation is applied in JAX below.
     # Packed FP4 keeps the clamped SiLU in JAX: fusing it is not measured there.
+    # Non-gated relu2 has no gate/up split, so GMM1 runs unfused.
     unfused_gmm1 = (
-        compact_block_scales
+        is_relu2
+        or compact_block_scales
         or bool(w_quant_bits)
         or (w1_packed and activation_name.startswith("silu_and_mul_clamp:"))
     )
@@ -1245,9 +1251,12 @@ def _fused_moe_jax(
         lhs_scale=x_scale_sorted,
     )
     if unfused_gmm1:
-        gmm1_out = apply_act_fn(
-            gmm1_out, int(gmm1_out.shape[-1] // 2), _fuse_act_name(activation_name)
-        )
+        if is_relu2:
+            gmm1_out = jnp.square(jax.nn.relu(gmm1_out)).astype(out_dtype)
+        else:
+            gmm1_out = apply_act_fn(
+                gmm1_out, int(gmm1_out.shape[-1] // 2), _fuse_act_name(activation_name)
+            )
     # gmm1_out: [m*topk, n_intermediate]
 
     # same padding
@@ -1565,7 +1574,8 @@ def fused_moe_call(
 
     Inputs use gmm_v2's ``(g, k, n)`` LHS-RHS convention:
       * ``hidden_states``: ``[num_tokens, hidden_size]``
-      * ``w1``: ``[num_experts, hidden_size, 2 * intermediate]``  (gate || up)
+      * ``w1``: ``[num_experts, hidden_size, 2 * intermediate]``
+        (or ``[num_experts, hidden_size, intermediate]`` for non-gated ``"relu2"``)
       * ``w2``: ``[num_experts, intermediate, hidden_size]``
       * ``topk_weights``: ``[num_tokens, topk]``  (routing scores, dtype of x)
       * ``topk_ids``: ``[num_tokens, topk]``  (int32 expert ids)

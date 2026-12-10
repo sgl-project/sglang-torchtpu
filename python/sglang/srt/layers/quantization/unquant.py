@@ -1307,11 +1307,15 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             pad = (-inter) % 128
             if pad and getattr(layer, "w13_weight_bias", None) is None:
                 from sglang.srt.layers.quantization.mxfp4_tpu_util import (
+                    _pad_axis1,
                     _pad_gate_up_halves_axis1,
                     _pad_last_axis,
                 )
 
-                w13 = _pad_gate_up_halves_axis1(layer.w13_weight.data, inter, pad)
+                if getattr(layer.moe_runner_config, "is_gated", True):
+                    w13 = _pad_gate_up_halves_axis1(layer.w13_weight.data, inter, pad)
+                else:
+                    w13 = _pad_axis1(layer.w13_weight.data, pad)
                 copy_or_rebind_param(layer, "w13_weight", w13)
                 w2 = _pad_last_axis(layer.w2_weight.data, pad)
                 copy_or_rebind_param(layer, "w2_weight", w2)
@@ -1585,12 +1589,12 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             _swap_expert_weight_layout(layer)
             if pad:
                 inter = layer.w2_weight.shape[-1] - pad
-                gate, up = layer.w13_weight.data.split(inter + pad, dim=1)
-                copy_or_rebind_param(
-                    layer,
-                    "w13_weight",
-                    torch.cat([gate[:, :inter], up[:, :inter]], dim=1),
-                )
+                if getattr(layer.moe_runner_config, "is_gated", True):
+                    gate, up = layer.w13_weight.data.split(inter + pad, dim=1)
+                    w13 = torch.cat([gate[:, :inter], up[:, :inter]], dim=1)
+                else:
+                    w13 = layer.w13_weight.data[:, :inter].contiguous()
+                copy_or_rebind_param(layer, "w13_weight", w13)
                 copy_or_rebind_param(
                     layer, "w2_weight", layer.w2_weight.data[..., :inter].contiguous()
                 )
