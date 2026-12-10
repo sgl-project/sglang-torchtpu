@@ -2470,7 +2470,12 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         ):
             kn_kw["unroll_m16_gmm2"] = True
         if hasattr(base_cfg, "unroll_strips"):
-            kn_kw["unroll_strips"] = False
+            kn_kw["unroll_strips"] = bool(
+                world_size == 8
+                and rows == 128
+                and (not bool(getattr(base_cfg, "lhs_fp8", False)))
+                and pps_chk_nc > 5
+            )
         if hasattr(base_cfg, "strip_unroll_2x"):
             # Enable strip_unroll_2x=True ONLY on B in {128,256,384} TP in {8,16} BF16 (K>=256)
             # when tile_m==64 and <=2 m_buckets (e.g. (16, 64)), keeping B=384 IMEM <= ~4053 KB < 4096 KB
@@ -3159,7 +3164,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 and (bkv_bytes_max <= 20 * 1024**2)
                 and (
                     (has_shared_any and ((not kv_pack_dense2) or (sh_bkv_bytes > 6 * 1024**2) or any_quest))
-                    or (rows == 128 and (not kv_pack_bd4))
+                    or (rows == 128 and (not kv_pack_bd4) and (bool(getattr(st["config"], "lhs_fp8", False)) or max(pps_swa, pps_ful) <= 5))
                     or (
                         rows in (32, 64)
                         and kv_pack_dense2
@@ -3323,19 +3328,26 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         (max(plan_swa["cfg"].max_ring_pages, plan_ful["cfg"].max_ring_pages) >= 16)
         or (max(pps_swa, pps_ful) >= 16)
     )
+    is_w4a8_cim = bool(getattr(st["config"], "lhs_fp8", False))
+    is_lc_cim = max(pps_swa, pps_ful) >= 128
     compact_imem_kn = bool(
         (not interpret)
         and use_3scope
         and long_kv_kn
         and (
-            (rows <= 256)
-            or ((rows <= 384) and (num_rep <= 8))
+            (rows <= 128)
+            or ((rows <= 256) and not (world_size == 16 and is_lc_cim))
+            or (
+                (rows == 384)
+                and (num_rep <= 8)
+                and not (world_size == 16 and is_w4a8_cim and is_lc_cim)
+            )
             or ((world_size == 8) and (rows <= 512) and (num_rep <= 8))
             or (
                 (world_size == 16)
-                and (rows <= 512)
+                and (rows == 512)
                 and (num_rep <= 4)
-                and (not bool(getattr(st["config"], "lhs_fp8", False)))
+                and ((not is_w4a8_cim) or (not is_lc_cim))
             )
         )
     )
