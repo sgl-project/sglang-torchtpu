@@ -1642,10 +1642,32 @@ def inner_kernel(
                     acc_u = tu if acc_u is None else acc_u + tu
                 return acc_g, acc_u
 
+            _short_4k_sn = (
+                cfgs.dims.size_m == 4096
+                and cfgs.dims.size_group >= 16
+                and (cfgs.dims.size_k, cfgs.dims.size_n) in ((4096, 8192), (4096, 4096))
+                and cfgs.lhs_cfgs.quant_dtype == jnp.float8_e4m3fn
+                and cfgs.rhs_cfgs.quant_dtype == jnp.float4_e2m1fn
+                and cfgs.rhs_cfgs.quant_block_size is not None
+                and cfgs.rhs_cfgs.quant_block_size >= 256
+                and not (
+                    cfgs.rhs_cfgs.quant_block_size == 256
+                    and (
+                        envs.SGLANG_TPU_MUSE_KERNEL_BLOCK256_SCALES.get()
+                        or 0 < envs.SGLANG_TPU_MUSE_KERNEL_K256_DECODE_TILES.get() <= 4096
+                    )
+                )
+                and jnp.dtype(tiled_out_ref.dtype) != jnp.float8_e4m3fn
+                and envs.SGLANG_TPU_MUSE_KERNEL_SHORT_PREFILL_TILES.get()
+            )
             prefill_strip_n = (
-                envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N.get()
-                if cfgs.dims.size_m > 4096
-                else 0
+                1024
+                if _short_4k_sn
+                else (
+                    envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N.get()
+                    if cfgs.dims.size_m > 4096
+                    else 0
+                )
             )
             strip_step = mxu_size
             if prefill_strip_n > 0:
@@ -1718,20 +1740,29 @@ def inner_kernel(
                             and _skip_lhs_sc
                             and q_block_size >= cfgs.tiles.tile_k
                         )
+                        _g1_tail_u = (
+                            8
+                            if rhs_qbs >= 2048
+                            else (
+                                4
+                                if (cfgs.dims.size_m == 32768 and rhs_qbs == 512)
+                                else 0
+                            )
+                        )
                         _use_g1_u8_tail = (
-                            _can_fold_g1_bf16_silu
+                            _g1_tail_u > 0
+                            and _can_fold_g1_bf16_silu
                             and scoped_w4a8_mode == 8
                             and cfgs.tiles.tile_m < 256
-                            and rhs_qbs >= 2048
-                            and half_tile_n % (8 * strip_step) == 0
+                            and half_tile_n % (_g1_tail_u * strip_step) == 0
                             and (has_prequant_lhs or use_fast_lhs_q)
                         )
                         if _use_g1_u8_tail:
-                            _n_blk_g1 = half_tile_n // (8 * strip_step)
+                            _n_blk_g1 = half_tile_n // (_g1_tail_u * strip_step)
 
                             def _g1_u8_fold_fori(bi, _):
-                                for _sub in range(8):
-                                    _sn = (bi * 8 + _sub) * strip_step
+                                for _sub in range(_g1_tail_u):
+                                    _sn = (bi * _g1_tail_u + _sub) * strip_step
                                     _un = half_tile_n + _sn
                                     gate_raw = _compute_strip_acc(
                                         _sn,
@@ -2123,52 +2154,88 @@ def inner_kernel(
                         and q_block_size >= cfgs.tiles.tile_k
                         and w4a8_k_chain == 0
                     )
-                    if _fold_gs_pnw:
-                        pnw_gs_bf16 = (pnw_ref[0:1, :] * gs_gate_val).astype(
-                            jnp.bfloat16
-                        )
-                    else:
-                        pnw_gs_bf16 = None
-                        if pnw_full_bf16 is None and pnw_ref is not None:
-                            pnw_full_bf16 = pnw_ref[...].astype(tiled_out_ref.dtype)
-                    for s_n in range(0, rhs_tile_n, strip_step):
-                        e_n = min(rhs_tile_n, s_n + strip_step)
-                        col_size = e_n - s_n
-                        acc_n = _compute_strip_acc(
-                            s_n,
-                            e_n,
-                            quant_otf=(_otf_inv_scale_bf16 is not None and s_n == 0),
-                        )
-                        if _fold_gs_pnw:
-                            tiled_out_ref[:, s_n:e_n] = (
-                                acc_n.astype(jnp.bfloat16)
-                                * pnw_gs_bf16[
-                                    0:1, n_tile_offset + s_n : n_tile_offset + e_n
-                                ]
-                            )
-                            continue
-                        if cfgs.rhs_cfgs.has_scale and gs_gate_ref is not None:
-                            acc_n = acc_n.astype(acc_ref.dtype) * gs_gate_val
-                        if skip_row_mask:
-                            out_f32 = acc_n
-                        else:
-                            m_w = (
-                                jnp.concatenate(
-                                    [mask_col] * (col_size // mxu_size), axis=1
+                    if (
+                        _fold_gs_pnw
+                        and cfgs.dims.size_m == 32768
+                        and cfgs.tiles.tile_m < 256
+                        and rhs_qbs == 512
+                        and rhs_tile_n % (8 * strip_step) == 0
+                    ):
+                        _n_blk_g2 = rhs_tile_n // (8 * strip_step)
+
+                        def _g2_u8_tail_fori(bi, _):
+                            for _sub in range(8):
+                                _sn = (bi * 8 + _sub) * strip_step
+                                acc_n = _compute_strip_acc(
+                                    _sn,
+                                    _sn + strip_step,
+                                    col_size_override=strip_step,
                                 )
-                                if col_size > mxu_size
-                                else mask_col[:, :col_size]
+                                pnw_s = (
+                                    pnw_ref[
+                                        :, pl.ds(n_tile_offset + _sn, strip_step)
+                                    ]
+                                    * gs_gate_val
+                                ).astype(jnp.bfloat16)
+                                tiled_out_ref[:, pl.ds(_sn, strip_step)] = (
+                                    acc_n.astype(jnp.bfloat16)
+                                    .reshape(cfgs.tiles.tile_m // 8, 8, strip_step)
+                                    * pnw_s[None, :, :]
+                                ).reshape(cfgs.tiles.tile_m, strip_step)
+                            return _
+
+                        lax.fori_loop(0, _n_blk_g2, _g2_u8_tail_fori, jnp.int32(0))
+                    else:
+                        if _fold_gs_pnw:
+                            pnw_gs_bf16 = (pnw_ref[0:1, :] * gs_gate_val).astype(
+                                jnp.bfloat16
                             )
-                            out_f32 = jnp.where(m_w, acc_n.astype(acc_ref.dtype), 0.0)
-                        out_bf16 = out_f32.astype(tiled_out_ref.dtype)
-                        if pnw_full_bf16 is not None:
-                            out_bf16 = (
-                                out_bf16
-                                * pnw_full_bf16[
-                                    0:1, n_tile_offset + s_n : n_tile_offset + e_n
-                                ]
+                        else:
+                            pnw_gs_bf16 = None
+                            if pnw_full_bf16 is None and pnw_ref is not None:
+                                pnw_full_bf16 = pnw_ref[...].astype(tiled_out_ref.dtype)
+                        for s_n in range(0, rhs_tile_n, strip_step):
+                            e_n = min(rhs_tile_n, s_n + strip_step)
+                            col_size = e_n - s_n
+                            acc_n = _compute_strip_acc(
+                                s_n,
+                                e_n,
+                                quant_otf=(
+                                    _otf_inv_scale_bf16 is not None and s_n == 0
+                                ),
                             )
-                        tiled_out_ref[:, s_n:e_n] = out_bf16
+                            if _fold_gs_pnw:
+                                tiled_out_ref[:, s_n:e_n] = (
+                                    acc_n.astype(jnp.bfloat16)
+                                    * pnw_gs_bf16[
+                                        0:1, n_tile_offset + s_n : n_tile_offset + e_n
+                                    ]
+                                )
+                                continue
+                            if cfgs.rhs_cfgs.has_scale and gs_gate_ref is not None:
+                                acc_n = acc_n.astype(acc_ref.dtype) * gs_gate_val
+                            if skip_row_mask:
+                                out_f32 = acc_n
+                            else:
+                                m_w = (
+                                    jnp.concatenate(
+                                        [mask_col] * (col_size // mxu_size), axis=1
+                                    )
+                                    if col_size > mxu_size
+                                    else mask_col[:, :col_size]
+                                )
+                                out_f32 = jnp.where(
+                                    m_w, acc_n.astype(acc_ref.dtype), 0.0
+                                )
+                            out_bf16 = out_f32.astype(tiled_out_ref.dtype)
+                            if pnw_full_bf16 is not None:
+                                out_bf16 = (
+                                    out_bf16
+                                    * pnw_full_bf16[
+                                        0:1, n_tile_offset + s_n : n_tile_offset + e_n
+                                    ]
+                                )
+                            tiled_out_ref[:, s_n:e_n] = out_bf16
                 return
 
             for start_n in range(0, rhs_tile_n, strip_step):
