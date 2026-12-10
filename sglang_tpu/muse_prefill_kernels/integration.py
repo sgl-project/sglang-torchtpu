@@ -2246,7 +2246,7 @@ def _ops(
                         wo_sc,
                         tp_axis=_AXIS,
                     )
-                if c_k >= 16384 and c_k % 512 == 0:
+                if c_k > 8192 and c_k % 512 == 0:
                     return entry_exit.pallas_ulysses_xor_a2a_gate_wo_large(
                         q_3d,
                         gate_k,

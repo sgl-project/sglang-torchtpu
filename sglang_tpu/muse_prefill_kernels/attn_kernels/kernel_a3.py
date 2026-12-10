@@ -4007,6 +4007,7 @@ def pallas_ulysses_norm_fp8_for_rev_a2a(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel",),
             vmem_limit_bytes=vmem_limit_mb * (1 << 20),
+            disable_bounds_checks=(q_local >= 128 and tm_eff % 8 == 0),
         ),
         name=f"pallas_ulysses_norm_{'fp8' if quantize_fp8 else 'bf16'}_c{c_tok}_q{q_local}_tm{tm_eff}",
     )(raw_attn_out)
@@ -4058,6 +4059,7 @@ def pallas_ulysses_norm_fp8_range(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel", "parallel"),
             vmem_limit_bytes=vmem_limit_mb * (1 << 20),
+            disable_bounds_checks=(q_local >= 128 and tm_eff % 8 == 0),
         ),
         name=(
             f"pallas_ulysses_norm_fp8_range_tp{tp_deg}_r{row_count}_tm{tm_eff}"
@@ -4072,8 +4074,8 @@ def pallas_ulysses_gate_fuse(
     gate_2d: jax.Array,
     *,
     input_is_prescaled: bool = True,
-    tm: int = 256,
-    vmem_limit_mb: int = 32,
+    tm: int | None = None,
+    vmem_limit_mb: int | None = None,
 ) -> jax.Array:
     """Applies local `sigmoid(gate)` to reverse-A2A attention in VMEM and emits static-FP8.
 
@@ -4084,8 +4086,11 @@ def pallas_ulysses_gate_fuse(
     tp_deg, c_k, q_local = attn_3d.shape
     g_rows, n_full = gate_2d.shape
     assert g_rows == c_k and n_full == tp_deg * q_local and q_local % 128 == 0
+    use_512 = c_k >= 4096 and c_k % 512 == 0
+    tm_req = (512 if use_512 else 256) if tm is None else tm
+    vmem_req = (48 if use_512 else 32) if vmem_limit_mb is None else vmem_limit_mb
     tm_eff = next(
-        t for t in (256, 128, 64, 32, 16, 8) if t <= tm and c_k % t == 0
+        t for t in (512, 256, 128, 64, 32, 16, 8) if t <= tm_req and c_k % t == 0
     )
     sub_r = min(128, tm_eff)
 
@@ -4117,7 +4122,8 @@ def pallas_ulysses_gate_fuse(
         out_shape=jax.ShapeDtypeStruct((c_k, n_full), jnp.float8_e4m3fn),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel",),
-            vmem_limit_bytes=vmem_limit_mb * (1 << 20),
+            vmem_limit_bytes=vmem_req * (1 << 20),
+            disable_bounds_checks=(use_512 and q_local >= 128 and tm_eff % 8 == 0),
         ),
         name=f"pallas_ulysses_gate_fuse_tp{tp_deg}_c{c_k}_q{q_local}_tm{tm_eff}"
         + ("" if input_is_prescaled else "_bf16in"),
@@ -4190,6 +4196,7 @@ def pallas_ulysses_wo_local(
             compiler_params=pltpu.CompilerParams(
                 dimension_semantics=("parallel",),
                 vmem_limit_bytes=eff_vmem_mb * (1 << 20),
+                disable_bounds_checks=(k_dim >= 128 and eff_bn >= 128 and t_total % 8 == 0),
             ),
             name=f"pallas_ulysses_wo_p{'_'.join(str(p.shape[0]) for p in parts)}_k{k_dim}_bn{eff_bn}",
         )(*parts, wo_fp8, wo_scale_2d)
@@ -4231,6 +4238,7 @@ def pallas_ulysses_wo_local(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel", "parallel"),
             vmem_limit_bytes=vmem_req * (1 << 20),
+            disable_bounds_checks=(k_dim >= 128 and eff_bn >= 128 and t_blk % 8 == 0),
         ),
         name=f"pallas_ulysses_wo_tiled_t{t_total}_tb{t_blk}_k{k_dim}_bn{eff_bn}",
     )(q_cat, wo_fp8, wo_scale_2d)

@@ -43,8 +43,8 @@ from .reference import (
 def pallas_entry_norms(
     embed_shard: jax.Array,
     layer0_norm_weight_2d: jax.Array,
-    tm: int = 128,
-    vmem_limit_mb: int = 64,
+    tm: int = 256,
+    vmem_limit_mb: int = 62,
 ) -> tuple[jax.Array, jax.Array]:
     """Fuses `embed_norm(eps=1e-5).to(bf16).float()` and Layer-0 `input_layernorm(eps=1e-5, gain=w+1)` in VMEM.
 
@@ -57,7 +57,10 @@ def pallas_entry_norms(
       attn_in_0_shard: bf16[T // TP, 8192]
     """
     t_shard, h_dim = embed_shard.shape
-    tm_eff = min(tm, t_shard)
+    tm_eff = next(
+        (t for t in (tm, 256, 128, 64, 32, 16, 8) if t <= t_shard and t_shard % t == 0),
+        min(tm, t_shard),
+    )
 
     def _entry_kernel(emb_ref, w0_ref, stream_out_ref, attn_in_out_ref):
         xf = emb_ref[...].astype(jnp.float32)
@@ -92,7 +95,9 @@ def pallas_entry_norms(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel",),
             vmem_limit_bytes=vmem_limit_mb * (1 << 20),
+            disable_bounds_checks=(h_dim >= 128 and tm_eff % 8 == 0),
         ),
+        name=f"pallas_entry_norms_tm{tm_eff}",
     )(embed_shard, layer0_norm_weight_2d)
 
 
@@ -142,7 +147,7 @@ def entry_v1_sp_rs_pallas(
     cos_table: jax.Array,
     sin_table: jax.Array,
     tp_axis: str = "tp",
-    tm: int = 128,
+    tm: int = 256,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Fused SP Entry (Kernel 0): Vocab lookup + Reduce-Scatter + Pallas fused embed_norm & layer0 norm."""
     partial_emb = vocab_parallel_lookup(input_ids, embed_weight_shard, tp_axis=tp_axis)
@@ -167,7 +172,7 @@ def entry_v2_2half_overlap_rs_pallas(
     sin_table: jax.Array,
     tp_axis: str = "tp",
     tp_size: int = 8,
-    tm: int = 128,
+    tm: int = 256,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """2-Half Overlapped SP Entry: overlaps Half-1 vocab gather with Half-0 Reduce-Scatter + Pallas norms."""
     t_total = input_ids.shape[0]
@@ -203,7 +208,7 @@ def entry_v3_col_embed_a2a_pallas(
     cos_table: jax.Array,
     sin_table: jax.Array,
     tp_axis: str = "tp",
-    tm: int = 128,
+    tm: int = 256,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Column-Parallel Vocab Gather + 14 MiB All-to-All + Fused Pallas Entry Norms.
 
@@ -292,7 +297,7 @@ def entry_v4_col_embed_async_a2a_pallas(
     cos_table: jax.Array,
     sin_table: jax.Array,
     tp_axis: str = "tp",
-    tm: int = 128,
+    tm: int = 256,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Column-Parallel Vocab Gather + Pallas `make_async_remote_copy` All-to-All + Fused Pallas Entry Norms."""
     t_total = input_ids.shape[0]
@@ -319,7 +324,7 @@ def entry_v5_replicated_embed_local_pallas(
     layer0_norm_weight_2d: jax.Array,
     cos_table: jax.Array,
     sin_table: jax.Array,
-    tm: int = 128,
+    tm: int = 256,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Zero-Collective Entry: token-owner gathers its own `T // TP` token IDs from replicated `embed_tokens` + Pallas Entry Norms."""
     embed_shard = embed_weight_replicated[input_ids_shard]  # bf16[T // TP, 8192]
@@ -537,11 +542,14 @@ def _rmsnorm_rv_slot_to_out(
         jnp.sum(sq_128, axis=1, keepdims=True) * jnp.float32(inv_h)
         + jnp.float32(1e-5)
     )
-    if inv_mask_col is not None:
-        inv_r = jnp.where(inv_mask_col != 0, inv_r, jnp.float32(0.0))
+    inv_mask_nz = inv_mask_col != 0 if inv_mask_col is not None else None
+    if inv_mask_nz is not None:
+        inv_r = jnp.where(inv_mask_nz, inv_r, jnp.float32(0.0))
     for p in range(tp_deg):
         xp = rv_buf[sl, p, :, :].astype(jnp.float32)
         normed = (xp * inv_r).astype(jnp.bfloat16)
+        if inv_mask_nz is not None:
+            normed = jnp.where(inv_mask_nz, normed, jnp.bfloat16(0.0))
         out_buf[sl, :, p * h_col : (p + 1) * h_col] = (
             normed.astype(jnp.float32) if out_dtype == jnp.float32 else normed
         )
@@ -1304,13 +1312,14 @@ def sp_entry_col_a2a(
         ):
             from .kernel_a1 import pallas_axis_index_1d
 
-            if t_total >= 8192 and t_total % 2 == 0 and h_col % 128 == 0:
+            if t_total >= 4096 and t_total % 2 == 0 and h_col % 128 == 0:
                 emb_col = _sc_gather_2d(
                     embed_col_shard,
                     safe_ids,
                     num_streams=2,
                     num_row_subchunks=64 if t_total >= 32768 else 32,
                     col_chunk_size=1024 if (h_col % 1024 == 0 and t_total >= 16384) else 512,
+                    unpack_col_chunk=256 if (t_total == 4096 and h_col >= 256 and h_col % 256 == 0) else 128,
                 )
             else:
                 emb_col = embed_col_shard[safe_ids]
