@@ -17,6 +17,7 @@ import torch
 import torch.nn.functional as F
 
 from sglang.srt.layers.utils.common import copy_or_rebind_param
+from sglang_tpu.fp8_moe import _own_storage
 
 
 class GmmExperts(msgspec.Struct, frozen=True):
@@ -28,9 +29,7 @@ class GmmExperts(msgspec.Struct, frozen=True):
     w2_bias: torch.Tensor
 
 
-def gmm_padded_intermediate(
-    hidden_size: int, intermediate_size: int, activation: str
-) -> int:
+def gmm_padded_intermediate(hidden_size: int, intermediate_size: int) -> int:
     """Intermediate width at which the fused MoE's first GEMM runs the fewest N tiles on this TPU.
 
     ``_fused_moe_jax`` runs GMM1 on bf16 activations and bf16 weights, contracting over
@@ -43,14 +42,13 @@ def gmm_padded_intermediate(
     from sglang_tpu.moe.pallas.gmm_v2 import pad_size_n_to_fewest_tiles
     from sglang_tpu.pallas_export import tpu_info_for_cpu_export
 
-    fuse_act = "situ:0:none" if activation == "situ" else _fuse_act_name(activation)
     # JAX runs CPU-only next to TorchTPU; this swaps in the physical TPU's
     # metadata, the VMEM the kernel's tiles are sized against.
     with tpu_info_for_cpu_export():
         return pad_size_n_to_fewest_tiles(
             size_k=-(-hidden_size // 128) * 128,
             size_n=intermediate_size,
-            fuse_act=fuse_act,
+            fuse_act=_fuse_act_name("swigluoai"),
         )
 
 
@@ -85,9 +83,10 @@ def to_gmm_layout(
     w2_bias = _pad_dim(experts.w2_bias.float(), 1, padded_hidden)
     return GmmExperts(
         w13=w13.contiguous(),
-        w13_bias=gate_up(experts.w13_bias.float()).unsqueeze(1).contiguous(),
+        # (E, 1, N) views of (E, N) buffers get relaid out by torch_tpu at every call
+        w13_bias=_own_storage(gate_up(experts.w13_bias.float()).unsqueeze(1)),
         w2=w2.transpose(1, 2).contiguous(),
-        w2_bias=w2_bias.unsqueeze(1).contiguous(),
+        w2_bias=_own_storage(w2_bias.unsqueeze(1)),
     )
 
 
@@ -131,10 +130,14 @@ def uses_bf16_gmm_layout(layer: torch.nn.Module) -> bool:
 
 
 def prepare_bf16_gmm_experts(layer: torch.nn.Module) -> None:
+    # a retried end_weight_update post-processes layers it already finished
+    if layer.bf16_gmm_layout_applied:
+        return
     hidden, intermediate = layer.hidden_size, layer.intermediate_size_per_partition
-    padded_intermediate = gmm_padded_intermediate(hidden, intermediate, "swigluoai")
     experts = to_gmm_layout(
-        _layer_experts(layer), interleaved=True, padded_intermediate=padded_intermediate
+        _layer_experts(layer),
+        interleaved=layer.moe_runner_config.gate_up_interleaved,
+        padded_intermediate=gmm_padded_intermediate(hidden, intermediate),
     )
     _bind(layer, experts)
     layer.bf16_gmm_layout_applied = True
@@ -148,7 +151,7 @@ def restore_bf16_gmm_experts(layer: torch.nn.Module) -> None:
         _layer_experts(layer),
         hidden=layer.hidden_size,
         intermediate=layer.intermediate_size_per_partition,
-        interleaved=True,
+        interleaved=layer.moe_runner_config.gate_up_interleaved,
     )
     _bind(layer, experts)
     layer.bf16_gmm_layout_applied = False

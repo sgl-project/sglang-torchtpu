@@ -10,6 +10,7 @@ from unittest import mock
 
 import msgspec
 import torch
+from parameterized import parameterized
 from torch.nn.parameter import Parameter
 
 from sglang.test.test_utils import CustomTestCase
@@ -28,15 +29,19 @@ def _gpt_oss_layer() -> types.SimpleNamespace:
     rand = lambda *shape, dtype: Parameter(
         torch.randn(*shape, generator=g).to(dtype), requires_grad=False
     )
-    return types.SimpleNamespace(
+    layer = types.SimpleNamespace(
         w13_weight=rand(EXPERTS, 2 * INTER, HIDDEN, dtype=torch.bfloat16),
         w13_weight_bias=rand(EXPERTS, 2 * INTER, dtype=torch.float32),
         w2_weight=rand(EXPERTS, HIDDEN, INTER, dtype=torch.bfloat16),
         w2_weight_bias=rand(EXPERTS, HIDDEN, dtype=torch.float32),
         hidden_size=HIDDEN,
         intermediate_size_per_partition=INTER,
-        moe_runner_config=types.SimpleNamespace(activation="swigluoai"),
+        moe_runner_config=types.SimpleNamespace(
+            activation="swigluoai", gate_up_interleaved=True
+        ),
     )
+    hooks.init_layout_state(None, None, layer)
+    return layer
 
 
 def _swigluoai(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
@@ -81,6 +86,9 @@ class TestBf16GmmLayout(CustomTestCase):
         )
         for e in range(EXPERTS):
             torch.testing.assert_close(_gmm_expert(layer, e, inputs[e]), expected[e])
+        # torch_tpu relays out a parameter that views a differently shaped buffer at every call
+        for name in _EXPERT_PARAMS:
+            self.assertIsNone(getattr(layer, name).data._base, name)
 
     def test_restore_gives_the_loader_its_checkpoint_layout_back(self):
         """An RL reload writes the checkpoint layout into the same Parameters, which the
@@ -96,19 +104,35 @@ class TestBf16GmmLayout(CustomTestCase):
             self.assertIs(getattr(layer, name), param, name)
             torch.testing.assert_close(param.data, original, rtol=0, atol=0)
 
-    def test_a_second_restore_leaves_the_checkpoint_layout(self):
-        """A failed `update_weights_from_disk` rolls back by restoring again; the second
-        restore must not treat checkpoint-layout weights as the gmm layout."""
-        layer = _gpt_oss_layer()
-        originals = [getattr(layer, name).data.clone() for name in _EXPERT_PARAMS]
+    @parameterized.expand(
+        [
+            # a failed update_weights_from_disk rolls back by restoring again
+            ("restore_twice", ("prepare", "restore", "restore"), False),
+            # a retried end_weight_update post-processes layers it already finished
+            ("prepare_twice", ("prepare", "prepare"), True),
+        ]
+    )
+    def test_a_repeated_call_is_a_no_op(self, _name, calls, in_gmm_layout):
+        """Rollback and retry paths repeat a step; the repeat must not transform the
+        weights a second time."""
+        steps = {
+            "prepare": hooks.process_after_load,
+            "restore": hooks.restore_before_load,
+        }
+        expected, layer = _gpt_oss_layer(), _gpt_oss_layer()
+        if in_gmm_layout:
+            hooks.process_after_load(None, None, expected)
 
-        hooks.process_after_load(None, None, layer)
-        hooks.restore_before_load(None, None, layer)
-        hooks.restore_before_load(None, None, layer)
+        for call in calls:
+            steps[call](None, None, layer)
 
-        for name, original in zip(_EXPERT_PARAMS, originals):
+        for name in _EXPERT_PARAMS:
             torch.testing.assert_close(
-                getattr(layer, name).data, original, rtol=0, atol=0, msg=name
+                getattr(layer, name).data,
+                getattr(expected, name).data,
+                rtol=0,
+                atol=0,
+                msg=name,
             )
 
     def test_matches_the_mxfp4_checkpoints_layout(self):
