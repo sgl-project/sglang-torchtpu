@@ -421,52 +421,6 @@ def _register_aten_fallbacks() -> None:
     )
 
 
-_set_device_patched = False
-
-
-def _patch_set_device_tolerate_mismatch() -> None:
-    """Make torch.tpu.set_device tolerant of sglang/torch_tpu chiplet-index
-    disagreements.
-
-    sglang's ModelRunner.init_torch_distributed calls set_device(self.gpu_id).
-    torch_tpu auto-binds each process to a chiplet at first PJRT init based
-    on env vars set by run_scheduler_process; if the auto-bound chiplet
-    index doesn't match sglang's gpu_id (e.g. on v7 where PJRT may assign
-    chiplet 5 to local_rank=3 depending on slicebuilder coordination),
-    torch_tpu raises "Cannot set TPU device to index X, current process is
-    bound to device index Y". Accept the existing binding — chiplet
-    assignment is owned by torch_tpu/PJRT, sglang's gpu_id is just a label.
-    """
-    global _set_device_patched
-    if _set_device_patched:
-        return
-    _set_device_patched = True
-
-    from torch_tpu._internal.device import _device_module
-
-    orig_set_device = _device_module._DeviceModule.set_device
-
-    def wrapped(cls, device):
-        try:
-            return orig_set_device(device)
-        except ValueError as e:
-            if "Cannot set TPU device" in str(e):
-                idx = (
-                    device.index
-                    if hasattr(device, "index") and device.index is not None
-                    else int(device)
-                )
-                logger.warning(
-                    "TPU set_device(idx=%s) skipped: %s",
-                    idx,
-                    e,
-                )
-                return
-            raise
-
-    _device_module._DeviceModule.set_device = classmethod(wrapped)
-
-
 _compute_position_torch_patched = False
 
 
@@ -1120,7 +1074,6 @@ def apply_tpu_patches() -> None:
     _unwrap_dynamic_compile_fns()
     # Every sampling backend (tpu and pytorch) applies XGrammar's masks.
     _unwrap_xgrammar_compile_fns()
-    _patch_set_device_tolerate_mismatch()
     _patch_compute_position_torch()
     _patch_torch_native_attn_backend()
     _patch_support_triton_for_tpu()

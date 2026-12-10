@@ -155,14 +155,13 @@ class TpuPlatform(Platform):
         if not cls._worker_initialized:
             cls._init_worker_process()
             cls._worker_initialized = True
-        torch.accelerator.set_device_index(device)
+        # PJRT binds each worker to one chiplet at local index 0 and torch_tpu
+        # cannot switch it, so local_rank/device index is only a label.
+        torch.accelerator.set_device_index(0)
 
     @classmethod
     def _init_worker_process(cls) -> None:
-        from sglang_tpu.patches import (
-            _patch_set_device_tolerate_mismatch,
-            _prepare_tpu_env,
-        )
+        from sglang_tpu.patches import _prepare_tpu_env
 
         # srt's activate() selects CPU-only JAX for TorchTPU processes; the
         # worker cannot rely on that having run in the parent (entry-point
@@ -178,9 +177,6 @@ class TpuPlatform(Platform):
 
         # Registers the "tpu" dynamo backend that simple_compile_backend names.
         import torch_tpu._internal.compile  # noqa: F401
-
-        # PJRT owns the chiplet binding; local_rank is only a label.
-        _patch_set_device_tolerate_mismatch()
 
         _install_device_module_shims()
         torch.zeros(1, device="tpu")
