@@ -407,6 +407,13 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
     # Set by _init_dcp_sharded_index under SGLANG_TPU_DCP_SHARDED_INDEX.
     _dcp_sharded_index = False
     runs_own_dcp_forward = True
+    # Target verify needs nothing of its own under DCP. Its W rows per request
+    # reach _forward_mla_dcp as ragged queries (cu_q_lens), as an extend's do:
+    # the indexer selects global positions <= seq_len + i for each row, and
+    # sparse_mla_attention_dcp writes the rows' latents at seq_len + i in the
+    # owning stripe before attending. The global lengths must count the rows
+    # (_build_metadata_host).
+    runs_dcp_target_verify = True
 
     def __init__(
         self, model_runner: "ModelRunner", speculative_step_id: int = 0

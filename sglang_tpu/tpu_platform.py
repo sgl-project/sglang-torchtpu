@@ -1058,11 +1058,7 @@ def _validate_decode_context_parallel(server_args) -> None:
             f"--decode-context-parallel-size > 1 on TPU (got pp_size={cfg.pp_size})."
         )
     if cfg.speculative_algorithm is not None:
-        raise ValueError(
-            "--speculative-algorithm is not supported with "
-            "--decode-context-parallel-size > 1 on TPU (got "
-            f"{cfg.speculative_algorithm!r})."
-        )
+        _validate_speculative_decode_context_parallel(cfg)
     if cfg.attn_dp_size > 1:
         raise ValueError(
             "DP attention (--attn-dp-size > 1) is not supported with "
@@ -1193,6 +1189,29 @@ def _validate_sparse_mla_decode_context_parallel(cfg) -> None:
             "pallas_tpu_mla_sparse needs --kv-cache-dtype fp8_e4m3 with "
             f"--decode-context-parallel-size > 1, got {cfg.kv_cache_dtype!r}."
         )
+
+
+def _validate_speculative_decode_context_parallel(cfg) -> None:
+    """Speculative decoding under DCP: only DFLASH on the experimental spec
+    worker over the sparse MLA backend, behind SGLANG_TPU_DCP_SPEC_VERIFY. Its
+    target verify runs on the sparse MLA DCP forward; the draft runs without
+    DCP (BaseTpuPallasRpaAttnBackend), which batched RPA verify does not do."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if (
+        cfg.attention_backend == _DCP_SPARSE_MLA_BACKEND
+        and cfg.speculative_algorithm == "DFLASH"
+        and _experimental_spec_enabled()
+        and tpu_envs.SGLANG_TPU_DCP_SPEC_VERIFY.get()
+    ):
+        return
+    raise ValueError(
+        "--speculative-algorithm is not supported with "
+        "--decode-context-parallel-size > 1 on TPU (got "
+        f"{cfg.speculative_algorithm!r}), except DFLASH on "
+        f"--attention-backend {_DCP_SPARSE_MLA_BACKEND} with "
+        "SGLANG_TPU_DCP_SPEC_VERIFY=1 and the experimental spec worker."
+    )
 
 
 def _experimental_spec_enabled() -> bool:
@@ -1842,6 +1861,11 @@ class TpuSRTPlatform(SRTPlatform):
     def dcp_shards_every_kv_pool(self) -> bool:
         # The batched RPA DCP path addresses every pool through the widened
         # location space and replicates K/V heads within a DCP group.
+        return True
+
+    def dcp_draft_pool_uses_token_pages(self) -> bool:
+        # The DFlash draft KV writer holds a whole pool page in VMEM; at
+        # page_size * dcp_size it exceeds the 64 MiB scoped limit.
         return True
 
     def dcp_replicates_q_heads(self) -> bool:
