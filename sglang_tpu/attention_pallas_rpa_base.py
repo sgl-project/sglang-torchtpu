@@ -1344,6 +1344,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         # req_to_token_pool (e.g. target verify and draft steps): when
         # req_to_token._version and req_pool_indices are unchanged, reuse both
         # CPU and device page_indices in O(bs) without re-gathering or H2D.
+        # max_kv_len is computed from seq_lens_cpu above (None if unavailable).
         active_pages = pages_per_seq
         if max_kv_len is not None and not self._is_hybrid_swa:
             # +4 page safety margin covers multi-step overlap + MTP draft growth.
@@ -1421,6 +1422,11 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             page_cols = self._host_page_columns(cols, stride)
             gathered = req_to_token[req_pool_indices[:, None], page_cols[None, :]]
 
+        # Convert token offsets to page IDs (token_idx // stride).
+        # `(stride & (stride - 1)) == 0` checks whether `stride` is a power of 2
+        # (e.g. 16, 64, 128), so we can use a faster bit-shift (`>> log2(stride)`)
+        # instead of integer division—and do it in-place for int32 to avoid
+        # allocating an extra buffer.
         if stride > 0 and (stride & (stride - 1)) == 0:
             shift = stride.bit_length() - 1
             if gathered.dtype == torch.int32:
@@ -1447,7 +1453,9 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         active_pages: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Build or reuse CPU and device ``page_indices`` across shared-pool backends."""
-        cols = pages_per_seq if active_pages is None else min(active_pages, pages_per_seq)
+        cols = (
+            pages_per_seq if active_pages is None else min(active_pages, pages_per_seq)
+        )
         if self._host_metadata_cache is None:
             page_indices = self._extract_page_indices(
                 req_to_token=req_to_token,
@@ -1467,7 +1475,9 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         entry = shared.get(pool_key)
         table_ver = req_to_token._version
         if entry is not None:
-            cached_ver, cached_cols, cached_rows, cached_cpu, cached_dev, h2d_cache = entry
+            cached_ver, cached_cols, cached_rows, cached_cpu, cached_dev, h2d_cache = (
+                entry
+            )
             if (
                 cached_ver == table_ver
                 and cached_cols >= cols
