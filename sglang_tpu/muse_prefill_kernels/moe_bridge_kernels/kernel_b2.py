@@ -1949,7 +1949,7 @@ def pallas_fused_b1_b2_wpool_quant(
         static_wpool_fp8_val if use_static_wpool_fp8 else 1.0
     )
     use_axis1_top8 = (num_experts >= LANE) and (num_experts % LANE == 0)
-    row_blk = 64
+    row_blk = 128 if bm == 128 else 64
     bias_arg = (
         jnp.broadcast_to(bias_t_256x128[:, 0:1].T, (8, num_experts))
         if use_axis1_top8
@@ -2398,8 +2398,10 @@ def pallas_fused_b1_b2_wpool_quant(
                 ).wait()
 
             # Quantize into 3D-compatible [bm * out_grp, 128] fp8 staging:
-            # 32x2048 for static_fp8 (matching non-AG path), 8x512 zero-spill for nvfp4/dynamic.
-            if (
+            # 64x4096 (or 32x2048) for static_fp8, 8x512 zero-spill for nvfp4/dynamic.
+            if use_static_fp8 and not use_nvfp4_e2m1 and bm % 64 == 0 and he_dim % 4096 == 0:
+                _qm, _qw = 64, 4096
+            elif (
                 use_static_fp8
                 and not use_nvfp4_e2m1
                 and bm % 32 == 0
@@ -2592,8 +2594,14 @@ def pallas_fused_b1_b2_wpool_quant(
         elif use_static_fp8:
             # Direct 3D [bm, 32, 128] FP8 (or [bm, 16, 128] int8-packed e2m1) output:
             # eliminates 4/L physical reshapes on chunked B2 while preserving async SC_AG.
-            for m0 in range(0, bm, 32):
-                inv_m = inv_rms_pe[m0 : m0 + 32, :]
+            _nqm, _nqw = (
+                (64, 4096)
+                if (not use_nvfp4_e2m1 and bm % 64 == 0 and he_dim % 4096 == 0)
+                else (32, 2048)
+            )
+            _nqg = _nqw // LANE
+            for m0 in range(0, bm, _nqm):
+                inv_m = inv_rms_pe[m0 : m0 + _nqm, :]
                 if use_nvfp4_e2m1:
                     inv_m_s = inv_m * jnp.float32(emit_nvfp4_s)
                     q_parts = [
@@ -2620,18 +2628,18 @@ def pallas_fused_b1_b2_wpool_quant(
                     q_parts = [
                         jnp.clip(
                             u_scratch_ref[
-                                m0 : m0 + 32, kh * 2048 : (kh + 1) * 2048
+                                m0 : m0 + _nqm, kh * _nqw : (kh + 1) * _nqw
                             ].astype(jnp.float32)
                             * inv_m
-                            * b2_vecs_ref[1:2, kh * 2048 : (kh + 1) * 2048],
+                            * b2_vecs_ref[1:2, kh * _nqw : (kh + 1) * _nqw],
                             -448.0,
                             448.0,
                         )
                         .astype(jnp.float8_e4m3fn)
-                        .reshape(32, 16, LANE)
-                        for kh in range(he_dim // 2048)
+                        .reshape(_nqm, _nqg, LANE)
+                        for kh in range(he_dim // _nqw)
                     ]
-                    x_moe_fp8_out_ref[pl.ds(m0, 32), :, :] = (
+                    x_moe_fp8_out_ref[pl.ds(m0, _nqm), :, :] = (
                         q_parts[0]
                         if len(q_parts) == 1
                         else jnp.concatenate(q_parts, axis=1)
