@@ -714,7 +714,13 @@ def hbm_hash_indices(mode: str, engram_indices: tuple[int, ...]) -> tuple[int, .
     )
 
 
-def check_mode(*, mode: str, device_hash: bool, device_history: bool = False) -> None:
+def check_mode(
+    *,
+    mode: str,
+    device_hash: bool,
+    device_history: bool = False,
+    split_cut: bool | None = None,
+) -> None:
     """Refuse the "all" combinations that would still read host Engram per verify.
 
     "all" exists to launch a verify with no host Engram read at all, which needs
@@ -722,18 +728,60 @@ def check_mode(*, mode: str, device_hash: bool, device_history: bool = False) ->
     host-hashed ids every verify still waits on the draft-token read and the
     host hash, and the second table's HBM would buy only the skipped pack. The
     device-owned history hashes every layer on the device, so it needs every
-    layer in HBM."""
-    if device_history and mode != "all":
+    layer in HBM, or (``split_cut``, SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT; None reads
+    the env) "first": the split stages the one host layer (the cut layer) from its
+    device-hashed ids while the program before the cut runs
+    (engram_host._split_stages checks which layer that is)."""
+    if split_cut is None:
+        from sglang_tpu.envs import envs as tpu_envs
+
+        split_cut = bool(tpu_envs.SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT.get())
+    split_history = device_history and split_cut and mode == "first"
+    if device_history and mode != "all" and not split_history:
         raise ValueError(
             "SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY needs "
-            f"SGLANG_TPU_DSV41_ENGRAM_HBM=all, not {mode!r}"
+            f"SGLANG_TPU_DSV41_ENGRAM_HBM=all, not {mode!r} (or =first with "
+            "SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT)"
         )
-    if mode != "all":
+    if mode != "all" and not split_history:
         return
     if not device_hash:
         raise ValueError(
-            "SGLANG_TPU_DSV41_ENGRAM_HBM=all needs "
+            f"SGLANG_TPU_DSV41_ENGRAM_HBM={mode} with the device history needs "
             "SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HASH=1"
+            if split_history
+            else "SGLANG_TPU_DSV41_ENGRAM_HBM=all needs "
+            "SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HASH=1"
+        )
+
+
+def check_split_compile(graph=None) -> None:
+    """SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT with a host layer (ENGRAM_HBM=first and
+    the device history): only the direct tracer's split program
+    (compile_policy._direct_compile_split) binds the cut layer's staged rows;
+    any other compile path would read the device-hashed ids as packed rows.
+    Refuse it at load, before the upload and any host-table release. ``graph``:
+    the exec graph config (default: the runtime context's)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not (
+        tpu_envs.SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT.get()
+        and tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM.get() == "first"
+        and tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY.get()
+    ):
+        return
+    if graph is None:
+        from sglang.srt.runtime_context import get_exec
+
+        graph = get_exec().graph
+    tracer = getattr(graph, "tpu_compile_tracer", None)
+    if not getattr(graph, "enable_torch_compile", False) or tracer != "direct":
+        raise ValueError(
+            "SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT with SGLANG_TPU_DSV41_ENGRAM_HBM=first "
+            "and the device history stages the cut layer only in the direct "
+            "tracer's split program: needs --enable-torch-compile and "
+            f"--tpu-compile-tracer direct (got enable_torch_compile="
+            f"{getattr(graph, 'enable_torch_compile', None)}, tracer={tracer!r})"
         )
 
 
@@ -746,6 +794,7 @@ def check_mode_from_env() -> str:
         mode=mode,
         device_hash=tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HASH.get(),
         device_history=tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY.get(),
+        split_cut=tpu_envs.SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT.get(),
     )
     return mode
 
@@ -1061,6 +1110,7 @@ def prepare_engram_hbm(model) -> None:
     mode = check_mode_from_env()
     if mode == "off":
         return
+    check_split_compile()
     world, rank = _parallel_ranks()
     embeddings = dict(shared_host_embeddings(model))
     if not embeddings:
@@ -1145,7 +1195,12 @@ def release_host_tables(embeddings: dict, hbm_indices) -> int:
     """SGLANG_TPU_DSV41_ENGRAM_HBM_RELEASE_HOST_TABLES: free the shared host Engram
     tables after the upload. Needs every layer in HBM and the device-owned history
     (no host row is staged then); the embeddings are marked so a host-row lookup
-    raises instead of reading zeros. Returns the bytes released."""
+    raises instead of reading zeros. Returns the bytes released.
+
+    With SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT the last Engram layer (the cut layer)
+    may stay on the host: its rows are staged from its host table every step, so
+    only the HBM layers' tables are released and the cut layer's stays mapped and
+    unmarked (engram_split_staging refuses a released table)."""
     import mmap
 
     from sglang_tpu.envs import envs as tpu_envs
@@ -1153,10 +1208,13 @@ def release_host_tables(embeddings: dict, hbm_indices) -> int:
     global _RELEASED_REASON
     if not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_RELEASE_HOST_TABLES.get():
         return 0
-    if set(hbm_indices) != set(embeddings):
+    host_only = set(embeddings) - set(hbm_indices)
+    kept = sorted(host_only) if _split_keeps(host_only, embeddings) else None
+    if host_only and kept is None:
         raise ValueError(
             "SGLANG_TPU_DSV41_ENGRAM_HBM_RELEASE_HOST_TABLES needs every Engram layer in "
-            f"HBM (SGLANG_TPU_DSV41_ENGRAM_HBM=all); HBM layers {sorted(hbm_indices)}, "
+            f"HBM (SGLANG_TPU_DSV41_ENGRAM_HBM=all, or SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT "
+            f"with only the last layer on the host); HBM layers {sorted(hbm_indices)}, "
             f"host tables {sorted(embeddings)}"
         )
     if not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY.get():
@@ -1167,6 +1225,8 @@ def release_host_tables(embeddings: dict, hbm_indices) -> int:
     before = _rss_gib()
     released = 0
     for index in sorted(embeddings):
+        if index in host_only:
+            continue  # the split's cut layer: staged from this table every step
         embedding = embeddings[index]
         table = getattr(embedding, "host_table", None)
         if table is None:
@@ -1199,10 +1259,12 @@ def release_host_tables(embeddings: dict, hbm_indices) -> int:
         released += table.nbytes
     logger.info(
         "DSV4.1 Engram HBM: released the host Engram tables (%.2f GiB); this rank's "
-        "RSS %.2f -> %.2f GiB",
+        "RSS %.2f -> %.2f GiB; released layers %s, kept on the host %s",
         released / 2**30,
         before,
         _rss_gib(),
+        sorted(set(embeddings) - host_only),
+        kept or [],
     )
     return released
 
@@ -1272,6 +1334,21 @@ def release_hook_specs():
             HookType.BEFORE,
         ),
     ]
+
+
+def _split_keeps(host_only: set, embeddings: dict) -> bool:
+    """Whether SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT keeps ``host_only`` on the host:
+    exactly the last Engram layer (the cut layer), with the device history (the
+    split's only mode). Mirrors engram_host._split_stages, which refuses every
+    other layout when the history attaches."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return (
+        bool(host_only)
+        and tpu_envs.SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT.get()
+        and tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY.get()
+        and host_only == {max(embeddings)}
+    )
 
 
 def tpu_dsv41_prepare_engram_hbm_after_load(result, model, weights, is_nextn=False):

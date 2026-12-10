@@ -269,6 +269,229 @@ def test_carry_pool_wrapper_keeps_kv_swap_and_is_shared():
 # Phase 2: the cut layer's table on the host, its rows staged during the head.
 
 
+class _Ticket:
+    def __init__(self, log, fail_rows=False):
+        self.log, self.fail_rows = log, fail_rows
+
+    def rows(self):
+        self.log.append(("rows",))
+        if self.fail_rows:
+            raise RuntimeError("gather failed")
+        return "ROWS"
+
+    def record_consumer(self, consumer):
+        self.log.append(("consumer", consumer))
+
+    def abort(self):
+        self.log.append(("abort",))
+
+
+class _Staging:
+    def __init__(self, log, fail_rows=False):
+        self.log, self.fail_rows = log, fail_rows
+
+    def begin(self, ids, *, padded_tokens):
+        self.log.append(("begin", ids, padded_tokens))
+        return _Ticket(self.log, self.fail_rows)
+
+    def make_consumer_event(self):
+        log = self.log
+
+        class _Event(str):
+            def synchronize(self):
+                log.append(("sync",))
+
+        return _Event("EVENT")
+
+    stats = SimpleNamespace(summary=lambda: "stats")
+
+
+def _phase2(log, *, fail_rows=False, fail_head=False):
+    core = _core()
+    policy = _policy(core)
+    metadata = SimpleNamespace(engram=("LOCAL", ("H0", "H1")))
+    ctx = SimpleNamespace(attn_backend=SimpleNamespace(forward_metadata=metadata))
+    metadata.ctx = ctx
+
+    def _direct_compile(self, fn, *, name=None):
+        phase = name.rsplit("/", 1)[1]
+
+        def call(*args, **kwargs):
+            if phase == "head" and fail_head:
+                raise RuntimeError("head failed")
+            log.append((phase, metadata.engram[1]))
+            return f"OUT-{phase}"
+
+        def warmup_async(*args, **kwargs):
+            log.append(("submit-" + phase, metadata.engram[1]))
+            return cp.PendingCall(
+                lambda: log.append(("exec-" + phase, metadata.engram[1])) or phase
+            )
+
+        return call, warmup_async
+
+    patches = (
+        tpu_envs.SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT.override(True),
+        mock.patch.object(
+            base.DecoderTpuCompilePolicy, "_direct_compile", _direct_compile
+        ),
+        mock.patch.object(
+            base.DecoderTpuCompilePolicy,
+            "get_direct_compile_kv_pool",
+            lambda self: SimpleNamespace(get_state=list, set_state=lambda s: None),
+        ),
+        mock.patch.object(cp, "get_parallel", lambda: SimpleNamespace(attn_dp_size=1)),
+        mock.patch.object(cp, "get_forward_context", lambda: ctx),
+        mock.patch.object(
+            cp.DeepseekV4DecoderTpuCompilePolicy,
+            "_split_staging",
+            lambda self, core, cut: (_Staging(log, fail_rows), 1),
+        ),
+    )
+    return policy, metadata, patches
+
+
+def _run_with(patches, body):
+    import contextlib
+
+    with contextlib.ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        return body()
+
+
+def test_phase2_call_stages_during_head_and_feeds_tail_rows():
+    log = []
+    policy, metadata, patches = _phase2(log)
+    ids = torch.zeros(6)
+
+    def body():
+        call, _ = policy._direct_compile_split(lambda *a, **k: None, 4)
+        return call(ids, None, None)
+
+    assert _run_with(patches, body) == "OUT-tail"
+    assert log == [
+        ("begin", "H1", 6),  # the cut layer's hash ids, before the head
+        ("head", ("H0", "H1")),
+        ("rows",),
+        ("tail", ("H0", "ROWS")),  # the tail reads the staged rows
+        ("consumer", "EVENT"),
+    ]
+    assert metadata.engram == ("LOCAL", ("H0", "H1"))  # restored
+
+
+@pytest.mark.parametrize("where", ["head", "rows"])
+def test_phase2_failure_aborts_ticket_and_skips_tail(where):
+    log = []
+    policy, metadata, patches = _phase2(
+        log, fail_rows=where == "rows", fail_head=where == "head"
+    )
+
+    def body():
+        call, _ = policy._direct_compile_split(lambda *a, **k: None, 4)
+        return call(torch.zeros(6), None, None)
+
+    with pytest.raises(RuntimeError):
+        _run_with(patches, body)
+    assert log[-1] == ("abort",)
+    assert not [e for e in log if e[0] == "tail"]
+
+
+def test_phase2_warmup_follows_the_serving_sequence_and_repins_at_wait():
+    log = []
+    policy, metadata, patches = _phase2(log)
+
+    def body():
+        _, warmup_async = policy._direct_compile_split(lambda *a, **k: None, 4)
+        pending = warmup_async(torch.zeros(8), None, None)
+        # A later batch's submission installs a new metadata object; the
+        # deferred launch still reads the object its submission retained.
+        later = SimpleNamespace(engram=("OTHER", ("X0", "X1")))
+        metadata.ctx.attn_backend.forward_metadata = later
+        return pending.wait(), later
+
+    out, later = _run_with(patches, body)
+    assert out == "tail"
+    assert log == [
+        ("begin", "H1", 8),  # the ids copy before the head, as when serving
+        ("submit-head", ("H0", "H1")),
+        ("rows",),
+        ("submit-tail", ("H0", "ROWS")),
+        ("consumer", "EVENT"),
+        ("exec-head", ("H0", "H1")),
+        ("exec-tail", ("H0", "ROWS")),  # re-pinned on the retained object
+        ("sync",),  # drained before serving can reuse the slot
+    ]
+    assert metadata.engram == ("LOCAL", ("H0", "H1"))
+    assert later.engram == ("OTHER", ("X0", "X1"))  # untouched
+
+
+def test_split_stages_only_the_last_layer_on_the_host():
+    from sglang_tpu.models.deepseek_v41 import engram_host
+
+    embeddings = [(0, object()), (1, object())]
+    with tpu_envs.SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT.override(True):
+        assert engram_host._split_stages(frozenset({1}), embeddings)
+        assert not engram_host._split_stages(frozenset({0}), embeddings)
+        assert not engram_host._split_stages(frozenset({0, 1}), embeddings)
+        # RELEASE_HOST_TABLES keeps the cut layer's table (engram_hbm.release_host_tables).
+        with tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_RELEASE_HOST_TABLES.override(True):
+            assert engram_host._split_stages(frozenset({1}), embeddings)
+    with tpu_envs.SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT.override(False):
+        assert not engram_host._split_stages(frozenset({1}), embeddings)
+
+
+@pytest.mark.parametrize(
+    "hbm_op,history,staged",
+    [(None, True, True), (object(), True, False), (None, False, False)],
+)
+def test_split_staging_only_for_a_host_cut_layer_with_device_history(
+    hbm_op, history, staged
+):
+    core = _core()
+    core.layers[4].engram = SimpleNamespace(embed=SimpleNamespace(tpu_hbm_op=hbm_op))
+    policy = _policy(core)
+    built = []
+
+    class _FakeStaging:
+        def __init__(self, embed, **kwargs):
+            built.append(kwargs)
+            self.buckets, self.threads = (8,), kwargs["threads"]
+            self.early = kwargs["early"]
+
+        def prefault(self):
+            return 0.0
+
+    embed = core.layers[4].engram.embed
+    embed.tpu_hash_index = 1
+    policy._engram_hasher = SimpleNamespace(offsets=torch.zeros(2, 24))
+    policy._split_token_buckets = lambda: [8]
+    with (
+        tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY.override(history),
+        mock.patch.object(cp.engram_host, "shared_host_embeddings", lambda m: []),
+        mock.patch(
+            "sglang_tpu.models.deepseek_v41.engram_split_staging.SplitStaging",
+            _FakeStaging,
+        ),
+    ):
+        got = policy._split_staging(core, 4)
+    assert (got is not None) == staged
+    if staged:
+        assert got[1] == 1 and built[0]["heads"] == 24 and built[0]["buckets"] == [8]
+
+
+def test_check_mode_allows_first_with_device_history_only_for_the_split():
+    from sglang_tpu.models.deepseek_v41 import engram_hbm
+
+    with tpu_envs.SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT.override(True):
+        engram_hbm.check_mode(mode="first", device_hash=True, device_history=True)
+        with pytest.raises(ValueError):
+            engram_hbm.check_mode(mode="off", device_hash=True, device_history=True)
+    with tpu_envs.SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT.override(False):
+        with pytest.raises(ValueError):
+            engram_hbm.check_mode(mode="first", device_hash=True, device_history=True)
+
+
 def test_install_order_buckets_set_after_direct_compile():
     """The real boot order: install() compiles (here _direct_compile_split and
     each graph's get_direct_compile_kv_pool) before forward_bucketers sets the
@@ -305,6 +528,55 @@ def test_install_order_buckets_set_after_direct_compile():
         assert pools[0] is pools[1]
         assert policy._split_carry.residual.shape == (16, 4, 8)
         assert warmup_async("x").wait() == "target/model.forward/tail"
+
+
+def test_split_timing_counts_late_rows_per_bucket():
+    timing = cp._SplitTiming()
+    done = SimpleNamespace(query=lambda: True)
+    pending = SimpleNamespace(query=lambda: False)
+    timing.observe(8, done, cp.time.monotonic_ns() - 5_000)  # late, waited >= 5 us
+    timing.observe(8, pending, cp.time.monotonic_ns())
+    timing.observe(8, None, cp.time.monotonic_ns())
+    timing.observe(16, object(), cp.time.monotonic_ns())  # no query(): unknown
+    steps, late, unknown, late_ns, max_ns = timing.buckets[8]
+    assert (steps, late, unknown) == (3, 1, 1) and late_ns >= 5_000 and max_ns >= 5_000
+    assert timing.buckets[16][:3] == [1, 0, 1]
+    assert "T8:steps=3,late=1,unknown=1" in timing.summary()
+
+
+@pytest.mark.parametrize("early", [False, True])
+def test_split_staging_early_env_reaches_the_staging(early):
+    core = _core()
+    core.layers[4].engram = SimpleNamespace(embed=SimpleNamespace(tpu_hbm_op=None))
+    policy = _policy(core)
+    built = []
+
+    class _FakeStaging:
+        def __init__(self, embed, **kwargs):
+            built.append(kwargs)
+            self.buckets, self.threads, self.early = (
+                (8,),
+                kwargs["threads"],
+                kwargs["early"],
+            )
+
+        def prefault(self):
+            return 0.0
+
+    core.layers[4].engram.embed.tpu_hash_index = 1
+    policy._engram_hasher = SimpleNamespace(offsets=torch.zeros(2, 24))
+    policy._split_token_buckets = lambda: [8]
+    with (
+        tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY.override(True),
+        tpu_envs.SGLANG_TPU_DSV41_ENGRAM_SPLIT_STAGING_EARLY.override(early),
+        mock.patch.object(cp.engram_host, "shared_host_embeddings", lambda m: []),
+        mock.patch(
+            "sglang_tpu.models.deepseek_v41.engram_split_staging.SplitStaging",
+            _FakeStaging,
+        ),
+    ):
+        policy._split_staging(core, 4)
+    assert built[0]["early"] is early
 
 
 def _tracing_compile(traced):
@@ -372,8 +644,9 @@ def test_head_ends_at_the_cut_only_while_tracing(outcome):
                 ("target/model.forward/head", "head-out"),
                 ("target/model.forward/tail", "tail-out"),
             ]
-            for _ in range(3):
-                call(torch.zeros(4, dtype=torch.int64), None, None)
+            with mock.patch.object(policy, "_split_staging", lambda core, cut: None):
+                for _ in range(3):
+                    call(torch.zeros(4, dtype=torch.int64), None, None)
             assert seen == ["head", "tail"]  # traced once each, never per call
         else:
             exc = RuntimeError if outcome == "no_cut" else ValueError

@@ -38,6 +38,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import logging
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -1540,16 +1541,134 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
         _log_split_cut(self.name, cut)
 
         def call(*args, **kwargs):
-            call_head(*args, **kwargs)
-            return call_tail(*args, **kwargs)
+            # Decided at the first call (warmup), once buckets and shards exist.
+            staged = self._split_staging(core, cut)
+            if staged is None:  # phase 1: the tail reads the cut layer from HBM
+                call_head(*args, **kwargs)
+                return call_tail(*args, **kwargs)
+            staging, index = staged
+            # The cut layer's ids (device-hashed, queued before this call) go to
+            # the host now, so the gather overlaps the head program.
+            ids = _engram_carried()[1][index]
+            padded = int(args[0].shape[0])
+            ticket = staging.begin(ids, padded_tokens=padded)
+            try:
+                call_head(*args, **kwargs)
+                head_done = staging.make_consumer_event()  # behind the head
+                head_queued = time.monotonic_ns()
+                rows = _split_tail_rows(ticket)
+            except BaseException:
+                ticket.abort()
+                raise
+            _split_timing(staging).observe(padded, head_done, head_queued)
+            out = _with_cut_rows(index, rows, call_tail, *args, **kwargs)
+            event = staging.make_consumer_event()
+            ticket.record_consumer(event if event is not None else out)
+            _log_split_staging(staging)
+            return out
 
         def warmup_async(*args, **kwargs):
-            # Both submitted now, against this call's metadata; executed in order.
-            head = warm_head(*args, **kwargs)
-            tail = warm_tail(*args, **kwargs)
-            return PendingCall(lambda: (head.wait(), tail.wait())[1])
+            staged = self._split_staging(core, cut)
+            if staged is None:
+                # Both submitted now, against this call's metadata; executed in order.
+                head = warm_head(*args, **kwargs)
+                tail = warm_tail(*args, **kwargs)
+                return PendingCall(lambda: (head.wait(), tail.wait())[1])
+            staging, index = staged
+            # The serving sequence, so eager work (the ids copy forcing the hash
+            # op) is flushed at the same boundaries: begin before the head, rows
+            # after it, the tail on the slot buffer. Values do not matter here.
+            metadata = get_forward_context().attn_backend.forward_metadata
+            carried = metadata.engram
+            ticket = staging.begin(
+                carried[1][index], padded_tokens=int(args[0].shape[0])
+            )
+            try:
+                head = warm_head(*args, **kwargs)
+                rows = _split_tail_rows(ticket)
+            except BaseException:
+                ticket.abort()
+                raise
+            tail = _with_engram(carried, index, rows, warm_tail, *args, **kwargs)
+            event = staging.make_consumer_event()
+            ticket.record_consumer(event if event is not None else rows)
+
+            def run():
+                head.wait()
+                # Re-pin the tail's rows on the metadata object this call's
+                # artifact retains (deferred binding without shared SPMD).
+                out = _with_engram(carried, index, rows, tail.wait, metadata=metadata)
+                # The consumer event above predates this deferred launch: drain
+                # it so no serving upload overwrites a slot it still reads.
+                done = staging.make_consumer_event()
+                if done is not None:
+                    done.synchronize()
+                return out
+
+            return PendingCall(run)
 
         return call, warmup_async
+
+    def _split_staging(self, core, cut: int):
+        """(SplitStaging, hash index) when the cut layer's table stays on the host
+        (SGLANG_TPU_DSV41_ENGRAM_HBM=first with the device history): the split
+        stages its rows during the head. None when the layer is served from HBM."""
+        cached = getattr(self, "_split_staging_cache", None)
+        if cached is not None:
+            return cached or None
+        embed = getattr(core.layers[cut].engram, "embed", None)
+        if (
+            embed is None
+            or getattr(embed, "tpu_hbm_op", None) is not None
+            # Without the device history the coordinator stages the cut layer's
+            # packed rows itself (there are no device-hashed ids to stage from).
+            or not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY.get()
+        ):
+            self._split_staging_cache = ()
+            return None
+        if tpu_envs.SGLANG_TPU_DSV41_ENGRAM_STAGE_IN_VERIFY.get():
+            raise ValueError(
+                "SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT with a host cut layer needs the "
+                "verify ids hashed before the head program: turn "
+                "SGLANG_TPU_DSV41_ENGRAM_STAGE_IN_VERIFY off"
+            )
+        from sglang_tpu.models.deepseek_v41.engram_split_staging import SplitStaging
+
+        engram_host.shared_host_embeddings(self.model_runner.model)  # tags the index
+        index = embed.tpu_hash_index
+        staging = SplitStaging(
+            embed,
+            buckets=self._split_token_buckets(),
+            device=core.embed_tokens.weight.device,
+            threads=tpu_envs.SGLANG_TPU_DSV41_ENGRAM_SPLIT_STAGING_THREADS.get(),
+            heads=int(self._engram_hasher.offsets.shape[1]),  # hash columns
+            early=tpu_envs.SGLANG_TPU_DSV41_ENGRAM_SPLIT_STAGING_EARLY.get(),
+        )
+        seconds = staging.prefault()
+        logger.info(
+            "[dsv41] site=engram_split_staging used=True layer=%d index=%d "
+            "buckets=%s threads=%d early=%s prefault_s=%.2f",
+            cut,
+            index,
+            staging.buckets,
+            staging.threads,
+            staging.early,
+            seconds,
+        )
+        self._split_staging_cache = (staging, index)
+        return self._split_staging_cache
+
+    def _split_token_buckets(self) -> list[int]:
+        """Every padded token count a target forward compiles: the token and batch
+        buckets and, with speculative decoding, batch buckets x the verify width."""
+        from sglang_tpu.compilation.spec_decode_compile_policy import (
+            BaseSpecDecodeCompilePolicyMixin,
+        )
+
+        buckets = set(self.t_bucketer.buckets) | set(self.b_bucketer.buckets)
+        if isinstance(self, BaseSpecDecodeCompilePolicyMixin):
+            buckets |= {b * self.draft_token_num for b in self.b_bucketer.buckets}
+        return sorted(buckets)
 
     def _split_carry_buffers(self, core, cut: int) -> _SplitCarry:
         carry = getattr(self, "_split_carry", None)
@@ -1749,6 +1868,98 @@ def _log_traced_step_start(which: str, held: bool, layout: str) -> None:
             which,
             held,
             layout,
+        )
+
+
+def _engram_carried():
+    """The (local ids, staged) pair _carrying_engram put on the attention metadata."""
+    return get_forward_context().attn_backend.forward_metadata.engram
+
+
+def _with_engram(carried, index, rows, run, *args, metadata=None, **kwargs):
+    """``run`` with ``carried``'s staged entry ``index`` replaced by ``rows`` on
+    ``metadata`` (default: the current attention metadata)."""
+    if metadata is None:
+        metadata = get_forward_context().attn_backend.forward_metadata
+    local_ids, staged = carried
+    previous = metadata.engram
+    metadata.engram = (local_ids, (*staged[:index], rows, *staged[index + 1 :]))
+    try:
+        return run(*args, **kwargs)
+    finally:
+        metadata.engram = previous
+
+
+def _with_cut_rows(index, rows, run, *args, **kwargs):
+    """The split tail reads the cut layer's staged rows, not its hash ids."""
+    return _with_engram(_engram_carried(), index, rows, run, *args, **kwargs)
+
+
+def _split_tail_rows(ticket):
+    """The cut layer's packed rows for the tail (host gather + upload); the seam
+    for a device row cache (the tail's staged_lookup unpacks them)."""
+    return ticket.rows()
+
+
+_SPLIT_STAGING_LOG_EVERY = 1000
+
+
+class _SplitTiming:
+    """Per token bucket: whether the cut layer's rows were late for the tail.
+
+    A step is late when the head (an event recorded right behind it) has already
+    finished on the device once the rows are uploaded: the device then idles
+    until the tail is queued. ``late_wait`` sums the host time from queuing the
+    head to the rows being ready over late steps: an upper bound on the exposed
+    device idle (the head's own device time is inside it); compare with the
+    head's device time from a profile. Steps without a queryable event count as
+    unknown."""
+
+    def __init__(self) -> None:
+        self.buckets: dict[
+            int, list[int]
+        ] = {}  # [steps, late, unknown, late_ns, max_ns]
+
+    def observe(self, padded: int, head_done, head_queued_ns: int) -> None:
+        wait_ns = time.monotonic_ns() - head_queued_ns
+        row = self.buckets.setdefault(padded, [0, 0, 0, 0, 0])
+        row[0] += 1
+        try:
+            late = head_done is not None and bool(head_done.query())
+        except Exception:  # an event without query(): unknown
+            row[2] += 1
+            return
+        if head_done is None:
+            row[2] += 1
+        elif late:
+            row[1] += 1
+            row[3] += wait_ns
+            row[4] = max(row[4], wait_ns)
+
+    def summary(self) -> str:
+        return " ".join(
+            f"T{t}:steps={r[0]},late={r[1]},unknown={r[2]},"
+            f"late_wait_us_mean={r[3] / max(1, r[1]) / 1e3:.1f},"
+            f"late_wait_us_max={r[4] / 1e3:.1f}"
+            for t, r in sorted(self.buckets.items())
+        )
+
+
+def _split_timing(staging) -> _SplitTiming:
+    timing = getattr(staging, "_tpu_split_timing", None)
+    if timing is None:
+        timing = staging._tpu_split_timing = _SplitTiming()
+    return timing
+
+
+def _log_split_staging(staging) -> None:
+    calls = getattr(staging, "_tpu_logged_calls", 0) + 1
+    staging._tpu_logged_calls = calls
+    if calls == 1 or calls % _SPLIT_STAGING_LOG_EVERY == 0:
+        logger.info(
+            "[dsv41] engram split staging: %s | late: %s",
+            staging.stats.summary(),
+            _split_timing(staging).summary(),
         )
 
 

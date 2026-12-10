@@ -1624,10 +1624,12 @@ def _attach_device_history(
 
     if not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY.get():
         return
-    if hbm_layers != frozenset(i for i, _ in embeddings):
+    host_layers = frozenset(i for i, _ in embeddings) - hbm_layers
+    if host_layers and not _split_stages(host_layers, embeddings):
         raise ValueError(
             "SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY hashes every Engram layer on "
-            "the device: it needs SGLANG_TPU_DSV41_ENGRAM_HBM=all"
+            "the device: it needs SGLANG_TPU_DSV41_ENGRAM_HBM=all (or "
+            "SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT with only the last layer on the host)"
         )
     from sglang_tpu.models.deepseek_v41.engram_device_history import (
         EngramDeviceHistory,
@@ -1637,6 +1639,21 @@ def _attach_device_history(
     # forward), so the host history moved here is complete.
     flush_engram_commits(hasher)
     _DEVICE_HISTORIES[hasher] = EngramDeviceHistory(hasher, device=device)
+
+
+def _split_stages(host_layers: frozenset[int], embeddings) -> bool:
+    """Whether SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT stages the host layers itself:
+    only the last Engram layer (the split's cut layer), whose rows the split
+    stages from its device-hashed ids while the program before the cut runs."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT.get():
+        return False
+    if host_layers != frozenset({embeddings[-1][0]}):
+        return False
+    # SGLANG_TPU_DSV41_ENGRAM_HBM_RELEASE_HOST_TABLES releases only the HBM layers'
+    # tables here and keeps the cut layer's (engram_hbm.release_host_tables).
+    return True
 
 
 def device_history(hasher) -> Any:

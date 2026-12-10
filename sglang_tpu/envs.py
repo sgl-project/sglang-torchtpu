@@ -846,6 +846,12 @@ class TpuEnvs:
     # logits, so a late-bound input (the host-staged layer-14 Engram rows) can be
     # bound to the tail only. Same outputs.
     SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT = EnvBool(False)
+    # Host-side gather concurrency for the split's host-staged layer (the caller
+    # thread plus this many minus one pool workers).
+    SGLANG_TPU_DSV41_ENGRAM_SPLIT_STAGING_THREADS = EnvInt(4)
+    # SPLIT_CUT staging: gather the cut layer's rows on a worker as soon as its ids
+    # land, so the gather leaves the scheduler thread (SplitStaging early=True).
+    SGLANG_TPU_DSV41_ENGRAM_SPLIT_STAGING_EARLY = EnvBool(False)
     # Engram glue: identity column tables as reshapes, the per-rank row range as
     # a lookup operand, and the gate's q * k weight product kept as a load-time
     # buffer. Same outputs.
