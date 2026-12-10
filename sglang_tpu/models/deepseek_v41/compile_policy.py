@@ -1575,7 +1575,11 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
                 ticket.abort()
                 raise
             _split_timing(staging).observe(padded, head_done, head_queued)
-            out = _with_cut_rows(index, rows, call_tail, *args, **kwargs)
+            try:
+                out = _with_cut_rows(index, rows, call_tail, *args, **kwargs)
+            except BaseException:
+                ticket.consumer_failed()  # the slot may be read: quarantined
+                raise
             event = staging.make_consumer_event()
             ticket.record_consumer(event if event is not None else out)
             _log_split_staging(staging)
@@ -1603,7 +1607,11 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
             except BaseException:
                 ticket.abort()
                 raise
-            tail = _with_engram(carried, index, rows, warm_tail, *args, **kwargs)
+            try:
+                tail = _with_engram(carried, index, rows, warm_tail, *args, **kwargs)
+            except BaseException:
+                ticket.consumer_failed()  # the slot may be read: quarantined
+                raise
             event = staging.make_consumer_event()
             ticket.record_consumer(event if event is not None else rows)
 
@@ -1982,7 +1990,12 @@ def _guarded_split_step(
         rows, ok = guard.rows(ticket, step=step, padded_tokens=padded, graph=name)
     if ok:
         _split_timing(staging).observe(padded, head_done, head_queued)
-    out = _with_cut_rows(index, rows, call_tail, *args, **kwargs)
+    try:
+        out = _with_cut_rows(index, rows, call_tail, *args, **kwargs)
+    except BaseException:
+        if ok:
+            ticket.consumer_failed()  # the slot may be read: quarantined
+        raise
     if ok:
         event = staging.make_consumer_event()
         ticket.record_consumer(event if event is not None else out)

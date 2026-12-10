@@ -52,6 +52,9 @@ class FakeTicket:
     def record_consumer(self, consumer):
         self.consumed += 1
 
+    def consumer_failed(self):
+        self.consumer_failures = getattr(self, "consumer_failures", 0) + 1
+
 
 class FakeStaging:
     def __init__(self, ticket=None, begin_error=None):
@@ -70,7 +73,7 @@ class FakeStaging:
         return None
 
 
-def _run_step(monkeypatch, staging, head_error=None):
+def _run_step(monkeypatch, staging, head_error=None, tail_error=None):
     from sglang_tpu.models.deepseek_v41 import compile_policy as cp
 
     calls = []
@@ -82,6 +85,8 @@ def _run_step(monkeypatch, staging, head_error=None):
 
     def tail(*a, **k):
         calls.append("tail")
+        if tail_error is not None:
+            raise tail_error
         return "OUT"
 
     bound = []
@@ -426,3 +431,19 @@ def test_chunked_poisoned_request_is_logged_as_aborted(caplog):
     assert any(
         "aborted rid=c step=11 where=chunked" in r.getMessage() for r in caplog.records
     )
+
+
+def test_tail_error_releases_the_staged_ticket_and_propagates(monkeypatch):
+    """Queuing the tail raised after rows() returned: the ticket is released
+    (consumer_failed: quarantined) instead of keeping its slot forever."""
+    ticket = FakeTicket()
+    with pytest.raises(ValueError):
+        _run_step(monkeypatch, FakeStaging(ticket), tail_error=ValueError("tail"))
+    assert ticket.consumer_failures == 1 and ticket.consumed == 0
+
+
+def test_tail_error_after_a_failed_rows_does_not_release_twice(monkeypatch):
+    ticket = FakeTicket(error=RuntimeError("gather"))
+    with pytest.raises(ValueError):
+        _run_step(monkeypatch, FakeStaging(ticket), tail_error=ValueError("tail"))
+    assert ticket.aborted == 1 and not hasattr(ticket, "consumer_failures")

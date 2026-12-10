@@ -1528,3 +1528,23 @@ def test_a_stuck_bounded_call_does_not_block_process_exit():
         env={**os.environ},
     )
     assert out.returncode == 0 and "exiting" in out.stdout
+
+
+def test_consumer_failed_releases_the_slot_quarantined():
+    """Queuing program B raised after rows() returned: the slot is released
+    quarantined (a partly queued program may read it); before rows() returned
+    it is a no-op (abort() is the call there)."""
+    emb = _embedding()
+    staging = _staging(emb, buckets=(16,), threads=2)
+    ids = _ids(16).reshape(-1)
+    t0 = staging.begin(ids)
+    t0.rows()
+    t0.consumer_failed()
+    t0.consumer_failed()  # no-op once released
+    assert t0.state == ess.Ticket.FAILED and staging.stats.quarantined == 1
+    assert t0._slot is None
+    t1 = staging.begin(ids)  # the other, healthy slot
+    t1.consumer_failed()
+    assert t1.state == ess.Ticket.PENDING
+    t1.abort()
+    staging.close()

@@ -653,6 +653,14 @@ class Ticket:
         self._slot.upload.needs_consumer = False
         self._finish(self.ABORTED, quarantine=not settled, aborts=1)
 
+    def consumer_failed(self) -> None:
+        """rows() returned but queuing program B on them raised: release the slot
+        quarantined (a partly queued program may still read it). A no-op unless
+        the ticket is STAGED."""
+        if not self._enter((self.STAGED,), "consumer_failed()"):
+            return
+        self._finish(self.FAILED, quarantine=True, failures=1)
+
     def _finish(self, state: str, *, quarantine: bool = False, **counts: int) -> None:
         staging = self._staging
         with staging._lock:
