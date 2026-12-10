@@ -89,12 +89,16 @@ class TestCheckTorchTpuInternalApis(CustomTestCase):
                 "benchmark/tpu/run.sh",
                 "export TORCH_TPU_INTERNAL_BAR=1\nexport TORCH_TPU_PUBLIC=1\n",
             )
+            _write(tmp, "docker/Dockerfile", "ENV TORCH_TPU_INTERNAL_DOCKER=1\n")
+            with open(os.path.join(tmp, "blob.bin"), "wb") as handle:
+                handle.write(b"\x00torch_tpu._internal.ignored")
 
             got = checker.collect(tmp)
             self.assertEqual(
                 got,
                 {
                     "TORCH_TPU_INTERNAL_BAR": ["benchmark/tpu/run.sh"],
+                    "TORCH_TPU_INTERNAL_DOCKER": ["docker/Dockerfile"],
                     "TORCH_TPU_INTERNAL_FOO": ["sglang_tpu/sample.py"],
                     "torch.tpu._clear_cache": ["sglang_tpu/sample.py"],
                     "torch.tpu._from_priv": ["sglang_tpu/sample.py"],
