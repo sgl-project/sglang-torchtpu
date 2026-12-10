@@ -2,6 +2,8 @@
 
 The TorchTPU plugin loads `HiCacheGCS` as the HiCache storage backend `gcs`. It stores KV pages in GCS as a next-level cache (L3) below host memory. The native GCS client is experimental. Nothing publishes or releases it, so you build it by hand (see How to enable). Its Rust source and wheel manifest are in `sglang_tpu/rust/gcs/`.
 
+![Where a KV page lives and how it moves](../../../assets/hicache_gcs/design.svg)
+
 ## Settings
 
 - Pass `--hicache-storage-backend gcs` with `--enable-hierarchical-cache` on a prefill server. It is a plugin backend that core lists by name.
