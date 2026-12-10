@@ -372,15 +372,19 @@ def fence_hicache_backups(controller, fence: KVFreeFence, tree_cache=None) -> No
     if core is None or not envs.SGLANG_TPU_HICACHE_BACKUP_PAST_WRITE_HORIZON.get():
         return
 
-    def node_write_horizon(node_ids) -> Optional[float]:
-        """Latest write horizon of the nodes a backup copies; None when unknown."""
-        try:
-            return max(core.node_by_id(node_id).write_horizon for node_id in node_ids)
-        except (KeyError, ValueError, AttributeError):
-            return None
-
-    controller.node_write_horizon = node_write_horizon
+    controller.node_write_horizon = lambda node_ids: latest_write_horizon(
+        core, node_ids
+    )
     logger.info("HiCache backups past the write horizon are issued unfenced.")
+
+
+def latest_write_horizon(tree_core, node_ids) -> Optional[float]:
+    """Latest write horizon of the nodes a backup copies; None when unknown, which
+    keeps the backup behind the in-flight forwards."""
+    try:
+        return max(tree_core.node_by_id(node_id).write_horizon for node_id in node_ids)
+    except (KeyError, ValueError, AttributeError):
+        return None
 
 
 def deferred_dma_read(
