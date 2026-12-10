@@ -773,7 +773,7 @@ def _fp8_lm_head_zsp_kernel(
         bm = 8
     n_m = m // bm
     scale_vec = s_ref[...] * jnp.float32(logit_scale) if logit_scale != 1.0 else s_ref[...]
-    sn = min(1024 if (tn >= 1024 and m != 128) else 512, tn)
+    sn = 1280 if (tn % 1280 == 0) else min(1024 if (tn >= 1024 and m != 128) else 512, tn)
 
     def _m_body(im, _):
         rs = pl.ds(pl.multiple_of(im * bm, bm), bm)
@@ -834,13 +834,16 @@ def fp8_lm_head_zsp_jax(
     wk_h, vp = w8k.shape
     if wk_h != h or vp % 512 != 0:
         raise ValueError(f"Expected w8k ({h}, 512*q), got {w8k.shape}")
-    eff_tn = tn if (vp % tn == 0) else 512
     if fp8_act and m < 128:
         m_pad = _ceil_multiple(m, 8)
     elif m <= 128:
         m_pad = m
     else:
         m_pad = _ceil_multiple(m, 64)
+    if tn == 1024 and fp8_act and m_pad <= 1536 and vp % 1280 == 0:
+        eff_tn = 1280
+    else:
+        eff_tn = tn if (vp % tn == 0) else 512
     if (not fp8_act) and m_pad > 1024 and eff_tn > 512:
         eff_tn = 512
     x_sc = None
@@ -882,7 +885,7 @@ def fp8_lm_head_zsp_jax(
                     if ((not out_bf16) and fp8_act and m_pad == 256)
                     else (
                         32
-                        if (((not fp8_act) and m_pad <= 1024) or (fp8_act and m_pad in (768, 1024, 2048)))
+                        if (eff_tn < 1280 and (((not fp8_act) and m_pad <= 1024) or (fp8_act and m_pad in (768, 1024, 2048))))
                         else 48
                     )
                 )
@@ -2938,7 +2941,7 @@ def fp8_lm_head_gumbel_max_jax(
         raise ValueError(f"Unsupported world_size={world_size}")
 
     b_pad = _pad_batch_pow2(tokens)
-    bm_mxu = 256 if b_pad == 512 else (b_pad if b_pad in (256, 384) else min(b_pad, 128))
+    bm_mxu = 128 if (b_pad == 384 and fp8_act) else (256 if b_pad == 512 else (b_pad if b_pad in (256, 384) else min(b_pad, 128)))
     raw_tn = (
         2048
         if (
