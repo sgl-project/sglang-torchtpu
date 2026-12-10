@@ -794,9 +794,10 @@ class KVCacheConfigurator:
         """Refuse what a window page finer than the full page does not handle.
 
         Only the unified radix tree on its Python core aligns a request's window
-        cursor to its full page before an insert; host and external tiers copy
-        window KV in full pages; speculative decoding allocates window rows with
-        the full side; a streaming-session rewind keeps its partial full page
+        cursor to its full page before an insert, and a prefill-aware SWA
+        model's shielded prefill window would sit below that cursor; host and
+        external tiers copy window KV in full pages; speculative decoding
+        allocates window rows with the full side; a streaming-session rewind keeps its partial full page
         and reuses the row without the window pages past it; the tail release
         has no rank-local conversion for CP-sharded padded rows. P/D runs only
         where the platform waives it for its transfer backend
@@ -831,6 +832,15 @@ class KVCacheConfigurator:
                     raise ValueError(
                         f"{what} does not support {flag} with the radix cache on"
                     )
+            # A prefill-aware SWA model shields its prefill window behind the
+            # cache-protected prefix, below where a finished request's window
+            # rows retire to the full page.
+            is_prefill_aware_swa = getattr(self.model, "is_prefill_aware_swa", None)
+            if is_prefill_aware_swa is not None and is_prefill_aware_swa():
+                raise ValueError(
+                    f"{what} does not support a prefill-aware SWA model "
+                    "with the radix cache on"
+                )
         if get_spec().speculative_algorithm is not None:
             raise ValueError(f"{what} does not support speculative decoding")
         if get_serving().enable_streaming_session:

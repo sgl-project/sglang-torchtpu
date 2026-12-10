@@ -176,6 +176,35 @@ class TestSWAWindowPage(CustomTestCase):
             )
         )
 
+    def test_decode_eviction_asks_each_pool_for_its_own_crossings(self):
+        """The decode take evicts a window page per window crossing and a full
+        page per full crossing, not a full page per request in both pools."""
+        alloc = _allocator()
+        alloc.alloc_extend(
+            prefix_lens=_i64(0, 0),
+            prefix_lens_cpu=_i64(0, 0),
+            seq_lens=_i64(16, 4),
+            seq_lens_cpu=_i64(16, 4),
+            last_loc=_i64(-1, -1),
+            extend_num_tokens=20,
+        )
+        alloc.swa_attn_allocator.alloc(alloc.swa_available_size())
+        demands = []
+        cache = SimpleNamespace(
+            supports_prefix_sharing=lambda: True, evict_for_alloc=demands.append
+        )
+        # Position 16 opens a full and a window page, position 4 a window page.
+        self.assertTrue(alloc.evict_for_decode(cache, _i64(17, 5)))
+        (demand,) = demands
+        self.assertEqual(demand.full_tokens, PAGE)
+        self.assertEqual(
+            dict(demand.window_tokens),
+            {name: 2 * SWA_PAGE for name in alloc.window_pool_names()},
+        )
+        self.assertFalse(
+            _allocator(swa_page_size=None).evict_for_decode(cache, _i64(17, 5))
+        )
+
     @parameterized.expand(
         [
             ("free_of_one_slot", 0, lambda alloc, row: alloc.free(row[:1])),
@@ -496,6 +525,7 @@ class TestSWAWindowPage(CustomTestCase):
         padded=False,
         swa_page=512,
         widening=4,
+        prefill_aware=False,
         **memory,
     ):
         memory = {
@@ -530,6 +560,9 @@ class TestSWAWindowPage(CustomTestCase):
             get_serving=lambda: SimpleNamespace(enable_streaming_session=streaming),
         ):
             configurator = object.__new__(kvc_module.KVCacheConfigurator)
+            configurator.model = SimpleNamespace(
+                is_prefill_aware_swa=lambda: prefill_aware
+            )
             with mock.patch.object(
                 kvc_module.KVCacheConfigurator,
                 "swa_widening",
@@ -542,6 +575,7 @@ class TestSWAWindowPage(CustomTestCase):
         [
             ("radix_off", {}),
             ("radix_on", {"radix_off": False}),
+            ("prefill_aware_radix_off", {"prefill_aware": True}),
             ("pd_prefill_waived", {"pd": "prefill", "pd_waived": True}),
             ("pd_decode_waived", {"pd": "decode", "pd_waived": True}),
         ]
@@ -600,6 +634,11 @@ class TestSWAWindowPage(CustomTestCase):
                 "pd_unset_backup",
                 {"pd": "decode", "pd_waived": True, "retraction_backup": None},
                 "retraction-backup other than none",
+            ),
+            (
+                "prefill_aware_radix_on",
+                {"radix_off": False, "prefill_aware": True},
+                "prefill-aware SWA model",
             ),
             ("cp_padded", {"padded": True}, "CP-sharded padded"),
             ("unaligned", {"swa_page": 514}, "multiple of the DCP widening 4"),

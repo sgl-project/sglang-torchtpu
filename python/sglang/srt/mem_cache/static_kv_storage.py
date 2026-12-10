@@ -408,8 +408,11 @@ class StaticKVStorage:
         out_indices_cpu: Optional[torch.Tensor] = None,
     ) -> Optional[torch.Tensor]:
         allocator = self._allocator
-        # Over estimate the number of tokens: assume each request needs a new page.
-        make_room(len(seq_lens) * allocator.page_size)
+        # A window pool paged finer than the full one evicts per pool; otherwise
+        # over estimate the number of tokens: assume each request needs a new page.
+        evict_for_decode = getattr(allocator, "evict_for_decode", None)
+        if evict_for_decode is None or not evict_for_decode(tree_cache, seq_lens_cpu):
+            make_room(len(seq_lens) * allocator.page_size)
 
         # DSV4-NPU allocator also needs req_pool_indices for C128 KV allocation and
         # returns a DSV4OutCacheLoc bundle; hasattr-gated so others stay unchanged.
