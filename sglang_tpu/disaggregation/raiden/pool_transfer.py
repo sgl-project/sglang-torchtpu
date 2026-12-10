@@ -182,13 +182,41 @@ def state_pools(groups: Any, attn_tp_size: int, *, first_index: int = 0) -> list
             )
         row = [int(n) for n in tensor.shape[1:]]
         dim = row[shard.axis]
-        if shard.groups is not None and sum(shard.groups) != dim * attn_tp_size:
-            raise ValueError(
-                f"Raiden pipeline transfer: {shard.kind} state of layer "
-                f"{shard.layer_id} holds {dim} of the {sum(shard.groups)} units "
-                f"of its sub-blocks {shard.groups} on each of {attn_tp_size} "
-                "attention-TP ranks, so they do not shard evenly"
+        if shard.groups is not None:
+            from sglang_tpu.hooks.qwen3_5 import (
+                conv_subblock_full_dim,
+                resolve_conv_subblock,
             )
+
+            try:
+                expected_dim = sum(
+                    local_sub
+                    for local_sub, _ in (
+                        resolve_conv_subblock(e, attn_tp_size) for e in shard.groups
+                    )
+                )
+            except ValueError as exc:
+                raise ValueError(
+                    f"Raiden pipeline transfer: {shard.kind} state of layer "
+                    f"{shard.layer_id} holds {dim} units for sub-blocks "
+                    f"{shard.groups} on each of {attn_tp_size} attention-TP "
+                    "ranks, so they do not shard evenly"
+                ) from exc
+            logical_full_dim = sum(conv_subblock_full_dim(e) for e in shard.groups)
+            if expected_dim != dim:
+                raise ValueError(
+                    f"Raiden pipeline transfer: {shard.kind} state of layer "
+                    f"{shard.layer_id} holds {dim} of the {logical_full_dim} units "
+                    f"of its sub-blocks {shard.groups} on each of {attn_tp_size} "
+                    "attention-TP ranks, so they do not shard evenly"
+                )
+            norm_groups = [
+                [int(e[0]), int(e[1])] if isinstance(e, (tuple, list)) else int(e)
+                for e in shard.groups
+            ]
+        else:
+            logical_full_dim = dim * attn_tp_size
+            norm_groups = None
         # A layer's second conv tensor is conv1, and so on.
         nth = seen[shard.kind, shard.layer_id] = (
             seen.get((shard.kind, shard.layer_id), -1) + 1
@@ -202,10 +230,10 @@ def state_pools(groups: Any, attn_tp_size: int, *, first_index: int = 0) -> list
         )
         pool["shard"] = dict(
             dim=dim,
-            full_dim=dim * attn_tp_size,
+            full_dim=logical_full_dim,
             unit_bytes=math.prod(row[shard.axis + 1 :]) * tensor.element_size(),
             outer=math.prod(row[: shard.axis]),
-            groups=None if shard.groups is None else list(shard.groups),
+            groups=norm_groups,
         )
         pools.append(pool)
     return pools
