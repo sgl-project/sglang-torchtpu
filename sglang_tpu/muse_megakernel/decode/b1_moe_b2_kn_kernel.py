@@ -2455,9 +2455,8 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             kn_kw["nc1024_small_m"] = not b128_nc_off
         if (
             rows == 128
-            and world_size == 16
+            and (world_size == 16 or bool(getattr(base_cfg, "lhs_fp8", False)))
             and scale_block_kn >= 256
-            and (not bool(getattr(base_cfg, "lhs_fp8", False)))
             and hasattr(base_cfg, "unroll_m16_gmm2")
         ):
             kn_kw["unroll_m16_gmm2"] = True
