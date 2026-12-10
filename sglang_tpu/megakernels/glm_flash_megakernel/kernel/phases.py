@@ -266,6 +266,138 @@ def select_top_k_mask_3d(scores, k, *, score_iters=40, index_iters=24):
     return strict | (tie & (idx < jhi))
 
 
+BISECT_UNROLL = 4
+
+
+def _tile_spans(n_tiles, chunk_tiles, sub_tiles):
+    """[(static size, first offset, count)]: whole chunks, then `sub_tiles`-row pieces
+    of the last partial chunk (a short context reads 8 rows, not 64)."""
+    n_full = n_tiles // chunk_tiles
+    rest = n_tiles - n_full * chunk_tiles
+    return [
+        (chunk_tiles, 0, n_full),
+        (sub_tiles, n_full * chunk_tiles, (rest + sub_tiles - 1) // sub_tiles),
+    ]
+
+
+def _bisect_sub(scr, *, k, p, kp, n_tiles, chunk_tiles, sub_tiles, score_iters):
+    """topk_bisect over the whole ref (no ownership bounds, base 0) in `_tile_spans`."""
+    Q, T, P = scr.shape
+    ax = (1, 2)
+    i32 = jnp.int32
+    qpos = p + jax.lax.broadcasted_iota(i32, (Q, 1, 1), 0)
+    zero = jnp.zeros((Q, 1, 1), i32)
+    spans = _tile_spans(n_tiles, chunk_tiles, sub_tiles)
+
+    def loop(body, init):
+        acc = init
+        for size, r0, n in spans:
+            acc = jax.lax.fori_loop(
+                0, n, lambda c, a, size=size, r0=r0: body(r0 + c * size, size, a), acc
+            )
+        return acc
+
+    def rows(r, size):
+        return pl.ds(pl.multiple_of(r, size), size)
+
+    def p_range(r, size, acc):
+        n, lo, hi = acc
+        s = scr[:, rows(r, size), :]
+        t_iota = jax.lax.broadcasted_iota(i32, (size, P), 0)
+        c_iota = jax.lax.broadcasted_iota(i32, (size, P), 1)
+        gidx = ((r + t_iota) * P + c_iota)[None]
+        elig = (((gidx + 1) * kp - 1) <= qpos) & jnp.isfinite(s)
+        s = jnp.where(elig, s, -jnp.inf)
+        scr[:, rows(r, size), :] = s
+        lo = jnp.minimum(
+            lo, jnp.min(jnp.where(elig, s, jnp.inf), axis=ax, keepdims=True)
+        )
+        hi = jnp.maximum(hi, jnp.max(s, axis=ax, keepdims=True))
+        return n + jnp.sum(elig.astype(i32), axis=ax, keepdims=True), lo, hi
+
+    inf = jnp.full((Q, 1, 1), jnp.inf, F32)
+    n_elig, lo, hi = loop(p_range, (zero, inf, -inf))
+    want = jnp.minimum(n_elig, k)
+    lo = jnp.where(jnp.isfinite(lo), lo, 0.0) - 1.0
+    hi = jnp.where(jnp.isfinite(hi), hi, 0.0) + 1.0
+
+    def count_above(t):
+        def body(r, size, acc):
+            a = (scr[:, rows(r, size), :] > t).astype(i32)
+            return acc + jnp.sum(a.reshape(Q, size // 8, 8, P), axis=1)
+
+        part = loop(body, jnp.zeros((Q, 8, P), i32))
+        return jnp.sum(part, axis=(1, 2), keepdims=True)
+
+    def more(st):
+        i, lo, hi, c_lo, c_hi = st
+        return (i < score_iters) & jnp.any(c_lo != want)
+
+    def step(st):
+        i, lo, hi, c_lo, c_hi = st
+        for _ in range(BISECT_UNROLL):
+            mid = 0.5 * (lo + hi)
+            cnt = count_above(mid)
+            up = cnt >= want
+            lo, hi, c_lo, c_hi = (
+                jnp.where(up, mid, lo),
+                jnp.where(up, hi, mid),
+                jnp.where(up, cnt, c_lo),
+                jnp.where(up, c_hi, cnt),
+            )
+        return i + BISECT_UNROLL, lo, hi, c_lo, c_hi
+
+    _, lo, hi, c_lo, c_hi = jax.lax.while_loop(more, step, (0, lo, hi, n_elig, zero))
+    exact = c_lo == want
+    hi = jnp.where(exact, lo, hi)
+    need = jnp.where(exact, 0, want - c_hi)
+    return lo, hi, need
+
+
+def _write_sub(scr, msk, *, lo, hi, need, n_tiles, chunk_tiles, sub_tiles):
+    """topk_write over the whole ref (no bounds, base 0, not within) in `_tile_spans`."""
+    Q, T, P = scr.shape
+    ax = (1, 2)
+    i32 = jnp.int32
+    zero = jnp.zeros((Q, 1, 1), i32)
+
+    def write(r, size, taken):
+        rows = pl.ds(pl.multiple_of(r, size), size)
+        t_iota = jax.lax.broadcasted_iota(i32, (size, P), 0)
+        c_iota = jax.lax.broadcasted_iota(i32, (size, P), 1)
+        l_iota = (t_iota * P + c_iota)[None]
+        s = scr[:, rows, :]
+        strict = s > hi
+        tie = (s > lo) & ~strict
+        n_tie = jnp.sum(tie.astype(i32), axis=ax, keepdims=True)
+        left = need - taken
+        msk[:, rows, :] = (strict | tie).astype(F32)
+
+        @pl.when(jnp.max(jnp.where(n_tie > left, 1, 0)) > 0)
+        def _():
+            def halve(_, b):
+                jlo, jhi = b
+                jmid = (jlo + jhi) // 2
+                below = (
+                    jnp.sum((tie & (l_iota < jmid)).astype(i32), axis=ax, keepdims=True)
+                    < left
+                )
+                return jnp.where(below, jmid, jlo), jnp.where(below, jhi, jmid)
+
+            _, jhi = jax.lax.fori_loop(
+                0, (size * P).bit_length(), halve, (zero, jnp.full_like(zero, size * P))
+            )
+            msk[:, rows, :] = (strict | (tie & (l_iota < jhi))).astype(F32)
+
+        return taken + jnp.minimum(n_tie, left)
+
+    taken = zero
+    for size, r0, n in _tile_spans(n_tiles, chunk_tiles, sub_tiles):
+        taken = jax.lax.fori_loop(
+            0, n, lambda c, t, size=size, r0=r0: write(r0 + c * size, size, t), taken
+        )
+
+
 def topk_bisect(
     scr,
     *,
@@ -278,6 +410,10 @@ def topk_bisect(
     rows=None,
     score_iters=40,
     base=0,
+    sub_tiles=None,
+    pool_of=None,
+    qpos=None,
+    limit=None,
 ):
     """Threshold search for the top-k of each query over the [Q, T, P] score ref,
     chunk_tiles tiles at a time; pass 1 writes -inf over ineligible and stale pools.
@@ -286,11 +422,30 @@ def topk_bisect(
     With rows=(lo, hi), only tiles in [lo, hi) are read or written (lo a multiple of
     chunk_tiles): the chip's contiguous share. Returns (lo, hi, need): count(s > hi) <= k
     <= count(s > lo), and `need` ties in (lo, hi] still to take, lowest index first.
-    base: tile index of the ref's first row (a multiple of chunk_tiles)."""
+    base: tile index of the ref's first row (a multiple of chunk_tiles).
+    sub_tiles: the last partial chunk in sub_tiles-row pieces (whole ref, no owner).
+    pool_of: the global pool id of each ref position (default: the position).
+    qpos / limit: [Q, 1, 1] per-row position (default p + row) and tile count (rows of
+    several requests in one ref); tiles past a row's limit are ineligible."""
     Q, T, P = scr.shape
     CT = chunk_tiles
     if T % CT:
         raise ValueError(f"chunk_tiles={CT} must divide the tile count {T}")
+    if sub_tiles is not None:
+        if owner is not None or rows is not None or CT % sub_tiles or sub_tiles % 8:
+            raise ValueError(
+                "sub_tiles needs the whole ref and 8-row pieces of a chunk"
+            )
+        return _bisect_sub(
+            scr,
+            k=k,
+            p=p,
+            kp=kp,
+            n_tiles=n_tiles,
+            chunk_tiles=CT,
+            sub_tiles=sub_tiles,
+            score_iters=score_iters,
+        )
     c_base = base // CT
     n_chunks = (n_tiles + CT - 1) // CT
     bounds = rows  # the slice helper below shadows the name
@@ -300,7 +455,8 @@ def topk_bisect(
         c_hi = jnp.maximum(c_lo, jnp.minimum(n_chunks, (bounds[1] + CT - 1) // CT))
     ax = (1, 2)
     i32 = jnp.int32
-    qpos = p + jax.lax.broadcasted_iota(i32, (Q, 1, 1), 0)
+    if qpos is None:
+        qpos = p + jax.lax.broadcasted_iota(i32, (Q, 1, 1), 0)
     t_iota = jax.lax.broadcasted_iota(i32, (CT, P), 0)
     c_iota = jax.lax.broadcasted_iota(i32, (CT, P), 1)
     zero = jnp.zeros((Q, 1, 1), i32)
@@ -319,7 +475,11 @@ def topk_bisect(
         n, lo, hi = acc
         s = scr[:, rows(c), :]
         gidx = ((c * CT + t_iota) * P + c_iota)[None]
+        if pool_of is not None:
+            gidx = pool_of(gidx)
         elig = (((gidx + 1) * kp - 1) <= qpos) & jnp.isfinite(s)
+        if limit is not None:
+            elig = elig & ((c * CT + t_iota)[None] < limit)
         if bounds is not None:
             elig = elig & in_rows(c)
         if owner is not None:
@@ -347,9 +507,18 @@ def topk_bisect(
         return a if bounds is None else a & in_rows(c)
 
     def count_above(t):
-        return jax.lax.fori_loop(
-            c_lo, c_hi, lambda c, acc: acc + count(above(c, t)), zero
-        )
+        if CT % 8:
+            return jax.lax.fori_loop(
+                c_lo, c_hi, lambda c, acc: acc + count(above(c, t)), zero
+            )
+
+        # Per-sublane partial counts across chunks (vreg adds), one cross-lane reduce at the end.
+        def body(c, acc):
+            a = above(c, t).astype(i32)
+            return acc + jnp.sum(a.reshape(Q, CT // 8, 8, P), axis=1)
+
+        part = jax.lax.fori_loop(c_lo, c_hi, body, jnp.zeros((Q, 8, P), i32))
+        return jnp.sum(part, axis=(1, 2), keepdims=True)
 
     # Invariant: count(s > lo) = c_lo >= want > c_hi = count(s > hi).
     def more(st):
@@ -358,17 +527,24 @@ def topk_bisect(
 
     def step(st):
         i, lo, hi, c_lo, c_hi = st
-        mid = 0.5 * (lo + hi)
-        cnt = count_above(mid)
-        up = cnt >= want
-        return (
-            i + 1,
-            jnp.where(up, mid, lo),
-            jnp.where(up, hi, mid),
-            jnp.where(up, cnt, c_lo),
-            jnp.where(up, c_hi, cnt),
-        )
+        # Halvings per loop test (one vector -> scalar sync); past convergence they keep
+        # count(s > lo) == want, so the selected set is unchanged.
+        for _ in range(BISECT_UNROLL):
+            mid = 0.5 * (lo + hi)
+            cnt = count_above(mid)
+            up = cnt >= want
+            lo, hi, c_lo, c_hi = (
+                jnp.where(up, mid, lo),
+                jnp.where(up, hi, mid),
+                jnp.where(up, cnt, c_lo),
+                jnp.where(up, c_hi, cnt),
+            )
+        return i + BISECT_UNROLL, lo, hi, c_lo, c_hi
 
+    if score_iters % BISECT_UNROLL:
+        raise ValueError(
+            f"score_iters={score_iters} must be a multiple of {BISECT_UNROLL}"
+        )
     _, lo, hi, c_lo, c_hi = jax.lax.while_loop(more, step, (0, lo, hi, n_elig, zero))
     exact = c_lo == want
     hi = jnp.where(exact, lo, hi)
@@ -377,16 +553,44 @@ def topk_bisect(
 
 
 def topk_write(
-    scr, msk, *, lo, hi, need, n_tiles, chunk_tiles, rows=None, within=False, base=0
+    scr,
+    msk,
+    *,
+    lo,
+    hi,
+    need,
+    n_tiles,
+    chunk_tiles,
+    rows=None,
+    within=False,
+    base=0,
+    sub_tiles=None,
+    keep=False,
 ):
     """0/1 masks into `msk` from the scores in `scr` (msk may be scr: in place):
     s > hi, plus the first `need` ties in (lo, hi] by pool index. Only a chunk holding
     more ties than remain searches for the index bound; Mosaic has no vector-valued
     cond, so it rewrites the rows. within=True keeps only pools already set in `msk`:
     a threshold found over a subset of the scores must not admit scores outside it.
-    base: tile index of the refs' first row (a multiple of chunk_tiles)."""
+    base: tile index of the refs' first row (a multiple of chunk_tiles).
+    keep: write the selected pools' scores and -inf elsewhere instead of 0/1 masks."""
     Q, T, P = scr.shape
     CT = chunk_tiles
+    if keep and within:
+        raise ValueError("keep writes -inf outside the set: within is implied")
+    if sub_tiles is not None:
+        if rows is not None or within or keep:  # and base 0
+            raise ValueError("sub_tiles needs the whole ref")
+        return _write_sub(
+            scr,
+            msk,
+            lo=lo,
+            hi=hi,
+            need=need,
+            n_tiles=n_tiles,
+            chunk_tiles=CT,
+            sub_tiles=sub_tiles,
+        )
     c_base = base // CT
     n_chunks = (n_tiles + CT - 1) // CT
     bounds = rows  # the slice helper below shadows the name
@@ -406,9 +610,9 @@ def topk_write(
         t = c * CT + t_iota
         return ((t >= bounds[0]) & (t < bounds[1]))[None]
 
-    def put(c, m, old):
+    def put(c, m, old, s):
         """Write the chunk's masks; another chip's tiles keep theirs."""
-        m = m.astype(F32)
+        m = jnp.where(m, s, -jnp.inf) if keep else m.astype(F32)
         msk[:, rows(c), :] = m if bounds is None else jnp.where(in_rows(c), m, old)
 
     def rows(c):
@@ -430,7 +634,7 @@ def topk_write(
             tie = tie & (old > 0.5)
         n_tie = count(tie)
         left = need - taken
-        put(c, strict | tie, old)
+        put(c, strict | tie, old, s)
 
         @pl.when(jnp.max(jnp.where(n_tie > left, 1, 0)) > 0)
         def _():
@@ -443,7 +647,7 @@ def topk_write(
             _, jhi = jax.lax.fori_loop(
                 0, local_iters, halve, (zero, jnp.full_like(zero, CT * P))
             )
-            put(c, strict | (tie & (l_iota < jhi)), old)
+            put(c, strict | (tie & (l_iota < jhi)), old, s)
 
         return taken + jnp.minimum(n_tie, left)
 
@@ -672,9 +876,11 @@ def sort_ascending(xs):
     return jnp.stack(xs)
 
 
-def route_experts_ids(x, gate_w, bias, *, top_k, norm_topk_prob, routed_scaling_factor):
+def route_experts_ids(
+    x, gate_w, bias, *, top_k, norm_topk_prob, routed_scaling_factor, logits=None
+):
     """`route_experts` plus the chosen ids ascending, as `mask_to_indices` returns them."""
-    logits = matvec_bf16(x, gate_w)
+    logits = matvec_bf16(x, gate_w) if logits is None else logits
     scores = jax.nn.sigmoid(logits)
     choice = scores + bias.reshape(1, -1)
     mask, picks = _top_k_small(choice, top_k)
@@ -684,9 +890,11 @@ def route_experts_ids(x, gate_w, bias, *, top_k, norm_topk_prob, routed_scaling_
     return mask, w * routed_scaling_factor, sort_ascending(picks)
 
 
-def route_experts(x, gate_w, bias, *, top_k, norm_topk_prob, routed_scaling_factor):
+def route_experts(
+    x, gate_w, bias, *, top_k, norm_topk_prob, routed_scaling_factor, logits=None
+):
     """One token -> (mask [1, E] bool, weights [1, E] float32 zero off-mask)."""
-    logits = matvec_bf16(x, gate_w)
+    logits = matvec_bf16(x, gate_w) if logits is None else logits
     scores = jax.nn.sigmoid(logits)
     choice = scores + bias.reshape(1, -1)
     mask = select_top_k_mask_small(choice, top_k)
@@ -820,11 +1028,17 @@ def indexer_pool_keys(ik, ig, ape, pos, kpool):
 
 def indexer_scores(iq, head_w, pool_keys, scale):
     """iq [Hi, Dh], head_w [Hi] or block-diagonal [B, Hi], pool_keys [P, Dh] -> [1 or B, P]."""
-    sc = jax.lax.dot_general(
-        iq, pool_keys, (((1,), (1,)), ((), ())), preferred_element_type=F32
-    )
+    # Two bf16 MXU passes instead of an f32 matmul: pooled keys are fp8 * 2^e (exact in
+    # bf16), and iq as a bf16 hi + lo pair keeps ~16 bits.
+    keys = pool_keys.astype(BF16)
+    hi = iq.astype(BF16)
+    lo = (iq - hi.astype(F32)).astype(BF16)
+    dn = (((1,), (1,)), ((), ()))
+    sc = jax.lax.dot_general(hi, keys, dn, preferred_element_type=F32)
+    sc = sc + jax.lax.dot_general(lo, keys, dn, preferred_element_type=F32)
     sc = jax.nn.relu(sc * scale)
+    # Weighted sum over each query's heads on the VPU (head_w is block-diagonal).
     hw = head_w if head_w.ndim == 2 else head_w.reshape(1, -1)
-    return jax.lax.dot_general(
-        hw, sc, (((1,), (0,)), ((), ())), preferred_element_type=F32
-    )
+    n_q = hw.shape[0]
+    w = jnp.sum(hw, axis=0).reshape(-1, 1)
+    return jnp.sum((sc * w).reshape(n_q, -1, sc.shape[1]), axis=1)

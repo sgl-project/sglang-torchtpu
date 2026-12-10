@@ -1392,6 +1392,20 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             segments=segments,
         )
 
+    def _host_page_indices(
+        self,
+        req_to_token: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        pages_per_seq: int,
+    ) -> torch.Tensor:
+        """Host [bs * pages_per_seq] i32 page table of the int64 request rows."""
+        # Gather only the strided page-slot columns [bs, pages_per_seq] (one
+        # slot per page), not the full [bs, max_ctx] row.
+        page_cols = self._host_page_columns(pages_per_seq, self._page_stride)
+        per_seq = req_to_token[req_pool_indices[:, None], page_cols[None, :]]
+        page_indices = (per_seq // self._page_stride).to(torch.int32)
+        return page_indices.reshape(-1).contiguous()
+
     def _get_page_indices_metadata(
         self,
         *,
@@ -1403,13 +1417,8 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Build or reuse CPU and device ``page_indices`` across shared-pool backends."""
         if self._host_metadata_cache is None:
-            page_cols = self._host_page_columns(pages_per_seq, self._page_stride)
-            per_seq = req_to_token[req_pool_indices[:, None], page_cols[None, :]]
-            page_indices = (
-                (per_seq // self._page_stride)
-                .to(torch.int32)
-                .reshape(bs * pages_per_seq)
-                .contiguous()
+            page_indices = self._host_page_indices(
+                req_to_token, req_pool_indices, pages_per_seq
             )
             return page_indices, page_indices.to(device, non_blocking=True)
 
@@ -1432,13 +1441,8 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         else:
             h2d_cache = HostMetadataCache()
 
-        page_cols = self._host_page_columns(pages_per_seq, self._page_stride)
-        per_seq = req_to_token[req_pool_indices[:, None], page_cols[None, :]]
-        page_indices = (
-            (per_seq // self._page_stride)
-            .to(torch.int32)
-            .reshape(bs * pages_per_seq)
-            .contiguous()
+        page_indices = self._host_page_indices(
+            req_to_token, req_pool_indices, pages_per_seq
         )
         page_indices_dev = h2d_cache.get_by_value("page_indices", page_indices, device)
         shared[pool_key] = (
@@ -1449,6 +1453,24 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             h2d_cache,
         )
         return page_indices, page_indices_dev
+
+    def upload_page_table(
+        self, req_pool_indices_cpu: torch.Tensor, device
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """(device, host) page table a host-built forward over these request rows
+        gets, from the same cache slot, ahead of that forward's metadata."""
+        req_to_token = self.req_to_token_pool.req_to_token
+        assert req_to_token.device.type == "cpu" and self._dcp == 1
+        pages_per_seq = _get_pages_per_seq(self.max_context_len, self._page_stride)
+        rows_i64 = req_pool_indices_cpu.to(torch.int64)
+        page_indices, resident = self._get_page_indices_metadata(
+            req_to_token=req_to_token,
+            req_pool_indices=rows_i64,
+            bs=rows_i64.shape[0],
+            pages_per_seq=pages_per_seq,
+            device=device,
+        )
+        return resident, page_indices
 
     def _host_page_columns(self, pages_per_seq: int, page_size: int) -> torch.Tensor:
         """Cached ``[pages_per_seq]`` req_to_token columns, one per page."""
