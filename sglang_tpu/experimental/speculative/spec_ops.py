@@ -1077,7 +1077,8 @@ def simulated_real_accept_top_k_step(
     traced whole. Pure tensors in and out; the owner warms it per bucket.
 
     Args:
-        top_ids: [pbs * (N + 1), TARGET_CANDIDATES] descending top-k ids per verify row.
+        top_ids: [pbs * (N + 1), K] descending top-k ids per verify row (K =
+            TARGET_CANDIDATES, or 1 for the simulated top-1 verify); reads column 0.
         draft_tokens: [pbs, N] the drafts verified this step.
         forced_correct: [pbs] forced number of accepted drafts (simulated sampler).
         num_verify_drafts: [pbs] drafts each request can verify this step.
@@ -1178,11 +1179,13 @@ def fused_accept_warm_args(
     device: torch.device | str,
     forced_correct: torch.Tensor | None = None,
     num_verify_drafts: torch.Tensor | None = None,
+    top_k_width: int = TARGET_CANDIDATES,
 ) -> tuple[torch.Tensor, ...]:
     """FUSED_ACCEPT[variant]'s inputs at bucket pbs and verify width, shaped and
     typed as serving's (the same dtypes the standalone ops' warmups use): float32
-    [pbs * width, vocab_size] logits or int32 [pbs * width, TARGET_CANDIDATES] top-k
-    ids, spec_int_dtype [pbs, width - 1] drafts, the simulated forced-correct
+    [pbs * width, vocab_size] logits or int32 [pbs * width, top_k_width] top-k
+    ids (TARGET_CANDIDATES, or 1 for the simulated top-1 verify),
+    spec_int_dtype [pbs, width - 1] drafts, the simulated forced-correct
     tensor (the worker's cached [pbs] tensor; sim variants only), int32 [pbs]
     verify caps (or the worker's), spec_int_dtype seq_lens, bool live_mask (all
     False: the warmup commits no row, as the unfused writer warms with zero
@@ -1195,7 +1198,7 @@ def fused_accept_warm_args(
         )
     elif variant.endswith("_top_k"):
         target = torch.zeros(
-            (pbs * width, TARGET_CANDIDATES), dtype=torch.int32, device=device
+            (pbs * width, top_k_width), dtype=torch.int32, device=device
         )
     else:
         raise ValueError(f"unknown fused accept variant {variant!r}")

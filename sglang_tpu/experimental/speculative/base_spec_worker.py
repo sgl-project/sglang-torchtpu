@@ -1163,7 +1163,7 @@ class TpuSpecWorker(BaseSpecWorker):
             rows = bs * self.num_verify_rows
         if variant.endswith("_top_k"):
             target = logits_output.next_token_global_top_k_token_ids
-            assert target.shape == (rows, TARGET_CANDIDATES), target.shape
+            assert target.shape == (rows, self._top_k_ids_width()), target.shape
         else:
             target = logits_output.next_token_logits
             assert target.shape[0] == rows, target.shape
@@ -1240,6 +1240,14 @@ class TpuSpecWorker(BaseSpecWorker):
                 f"{[g.tolist() for g in gathered]}"
             )
 
+    def _top_k_ids_width(self) -> int:
+        """Columns of the verify's top-k ids: 1 for the simulated top-1 verify
+        (negotiated width 1), else TARGET_CANDIDATES."""
+        # getattr: accept-only test doubles never negotiate a width.
+        return (
+            1 if getattr(self, "_verify_top_k_width", None) == 1 else TARGET_CANDIDATES
+        )
+
     def _verify_logits_output_mode(
         self, bucket: BucketState, draft_result: DraftResult
     ) -> LogitsOutputMode:
@@ -1253,11 +1261,15 @@ class TpuSpecWorker(BaseSpecWorker):
 
     def _verify_reads_top_k(self, *, greedy: bool, candidates: bool) -> bool:
         """_verify_logits_output_mode's rule: a negotiated top-k width and a greedy
-        batch or draft candidates."""
+        batch or draft candidates; any batch for the simulated top-1 verify
+        (width 1, simulated real-draft-token acceptance: the accept reads only the
+        top-1, whatever the batch samples)."""
         if self._verify_top_k_width is None:
             return False
-        # A simulated accept reads no logits; keep serving's mode so the benchmark
-        # pays the same logits traffic as production.
+        if self._verify_top_k_width == 1:
+            return True
+        # Otherwise a simulated accept (fixed tokens: no logits; real-draft-token: their
+        # argmax) keeps serving's mode, so the benchmark pays production's logits traffic.
         return greedy or candidates
 
     def _accept(
@@ -1275,7 +1287,7 @@ class TpuSpecWorker(BaseSpecWorker):
                 bs, n = draft_tokens.shape
                 if logits_output.has_next_token_global_top_k:
                     top_ids = logits_output.next_token_global_top_k_token_ids
-                    assert top_ids.shape == (bs * (n + 1), TARGET_CANDIDATES), (
+                    assert top_ids.shape == (bs * (n + 1), self._top_k_ids_width()), (
                         top_ids.shape
                     )
                     op, target = simulated_real_accept_top_k_step, top_ids
@@ -1450,7 +1462,8 @@ class TpuSpecWorker(BaseSpecWorker):
         """The simulated accept ops serving can call, at every bucket and verify width:
         the full-vocab one (float32 logits, as the other full-vocab accept warmups)
         always, since a verify without draft candidates (e.g. sampled batches) gathers no
-        top-k; the top-k one (int32 ids) too when the verify can gather top-k."""
+        top-k; the top-k one (int32 ids, width _top_k_ids_width) too when the verify
+        can gather top-k."""
         if not self._sim_accept_compiled_enabled():
             return
 
@@ -1462,7 +1475,11 @@ class TpuSpecWorker(BaseSpecWorker):
         forms = [(simulated_real_accept_logits_step, vocab_size, torch.float32)]
         if self._verify_top_k_width is not None:
             forms.append(
-                (simulated_real_accept_top_k_step, TARGET_CANDIDATES, torch.int32)
+                (
+                    simulated_real_accept_top_k_step,
+                    self._top_k_ids_width(),
+                    torch.int32,
+                )
             )
         with torch.no_grad():
             for (op, cols, dtype), width, pbs in itertools.product(
@@ -2102,8 +2119,11 @@ class TpuSpecWorker(BaseSpecWorker):
         verify_tokens: torch.Tensor,
     ) -> LogitsProcessorOutput:
         """verify()'s collectives on idle rows: the target forward (accept broadcasts nothing)."""
-        # DP attention gathers full logits (no distributed top-k), as the active ranks do.
-        assert self._verify_top_k_width is None
+        # The head's collectives pair across ranks: an idle rank asks for the logits
+        # form the verifying ranks do. DP attention negotiates no top-k width, except
+        # the simulated top-1 verify (every simulated verify reads top-1).
+        assert self._verify_top_k_width in (None, 1), self._verify_top_k_width
+        top1 = self._verify_top_k_width == 1
         return self._forward_target_verify(
             batch=batch,
             bucket_state=state,
@@ -2113,7 +2133,11 @@ class TpuSpecWorker(BaseSpecWorker):
             spec_info=self.make_verify_input(
                 batch=batch, verify_tokens=verify_tokens, rows=rows
             ),
-            logits_output_mode=LogitsOutputMode.FULL_VOCAB,
+            logits_output_mode=(
+                LogitsOutputMode.DISTRIBUTED_TOP_K
+                if top1
+                else LogitsOutputMode.FULL_VOCAB
+            ),
             host_rows=(
                 None
                 if self._step_host_rows is None

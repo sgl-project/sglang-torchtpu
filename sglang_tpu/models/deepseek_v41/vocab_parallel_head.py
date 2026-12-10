@@ -130,6 +130,41 @@ def _quantize_rows_fp8(x):
     return (values / scale[:, None]).astype(jnp.float8_e4m3fn), scale
 
 
+def _score_fp8_blocks(x, w, w_scale, *, world: int, tp: int):
+    """``make_head_fp8``'s scoring inside the shard map: this rank's head rows
+    [T, D] bf16 -> the BF16 logits of every rank's rows over this rank's vocab
+    slice, [world, T, V/W] in destination-rank order (the block the head's last
+    all-to-all sends to rank r is [r])."""
+    import jax
+    import jax.numpy as jnp
+
+    rows, width = x.shape
+    groups = world // tp
+    x8, x_scale = _quantize_rows_fp8(x)
+    copies = jnp.broadcast_to(x8[None], (world, rows, width))
+    every = jax.lax.all_to_all(
+        copies.reshape(world * rows, width), _AXIS, 0, 0, tiled=True
+    )
+    scales = jnp.broadcast_to(x_scale[None], (world, rows)).reshape(-1)
+    every_scale = jax.lax.all_to_all(scales, _AXIS, 0, 0, tiled=True)
+    if tp > 1:
+        # One row set per group: its TP rank 0's (a static slice, no rank).
+        every = every.reshape(world, rows, width)[::tp].reshape(groups * rows, width)
+        every_scale = every_scale.reshape(world, rows)[::tp].reshape(-1)
+    part = jax.lax.dot_general(
+        every,
+        w,
+        (((1,), (1,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    )
+    part = (part * every_scale[:, None] * w_scale[None, :]).astype(jnp.bfloat16)
+    part = part.reshape(groups, rows, w.shape[0])
+    if tp > 1:
+        # Each group's block to every TP slot of the group, in rank order.
+        part = jnp.repeat(part, tp, axis=0)
+    return part
+
+
 def make_head_fp8(mesh, world: int, vocab: int, tp: int = 1):
     """``make_head`` over an FP8 e4m3 vocab slice with one FP32 scale per vocab
     row (quantized at load): each rank quantizes its own head rows to FP8 with a
@@ -146,35 +181,10 @@ def make_head_fp8(mesh, world: int, vocab: int, tp: int = 1):
 
     assert vocab % world == 0, f"vocab {vocab} is not divisible by {world} ranks"
     assert tp >= 1 and world % tp == 0, f"attention TP {tp} does not divide {world}"
-    shard = vocab // world
-    groups = world // tp
 
     def local(x, w, w_scale):
-        rows, width = x.shape
-        x8, x_scale = _quantize_rows_fp8(x)
-        copies = jnp.broadcast_to(x8[None], (world, rows, width))
-        every = jax.lax.all_to_all(
-            copies.reshape(world * rows, width), _AXIS, 0, 0, tiled=True
-        )
-        scales = jnp.broadcast_to(x_scale[None], (world, rows)).reshape(-1)
-        every_scale = jax.lax.all_to_all(scales, _AXIS, 0, 0, tiled=True)
-        if tp > 1:
-            # One row set per group: its TP rank 0's (a static slice, no rank).
-            every = every.reshape(world, rows, width)[::tp].reshape(
-                groups * rows, width
-            )
-            every_scale = every_scale.reshape(world, rows)[::tp].reshape(-1)
-        part = jax.lax.dot_general(
-            every,
-            w,
-            (((1,), (1,)), ((), ())),
-            preferred_element_type=jnp.float32,
-        )
-        part = (part * every_scale[:, None] * w_scale[None, :]).astype(jnp.bfloat16)
-        part = part.reshape(groups, rows, shard)
-        if tp > 1:
-            # Each group's block to every TP slot of the group, in rank order.
-            part = jnp.repeat(part, tp, axis=0)
+        rows = x.shape[0]
+        part = _score_fp8_blocks(x, w, w_scale, world=world, tp=tp)
         mine = jax.lax.all_to_all(part, _AXIS, 0, 0, tiled=True)
         return jnp.transpose(mine, (1, 0, 2)).reshape(rows, vocab)
 
@@ -219,6 +229,101 @@ def _build_head_op_fp8(world: int, vocab: int, width: int, tp: int) -> Callable:
         mesh=mesh,
         input_partition_specs=(P(_AXIS, None), P(_AXIS, None), P(_AXIS)),
         output_partition_specs=(P(_AXIS, None),),
+    )
+
+
+def make_head_fp8_top1(mesh, world: int, vocab: int, tp: int = 1):
+    """``make_head_fp8`` reduced to each row's top-1 (verify_top1_wanted).
+
+    The same BF16 logits (``_score_fp8_blocks``), but each rank keeps only the
+    max of every block over its vocab slice and that max's first column, and the
+    last all-to-all carries [T, 2] (value, column) pairs per rank instead of the
+    [T, V/W] block. The merge takes the max over ranks, the lowest rank on ties:
+    the lowest global id among the row's maxima, i.e. ``argmax`` over the [T, V]
+    row ``make_head_fp8`` returns. The source rank of a pair is its position in
+    the received array (rank r's slice starts at column r * V/W), so no rank id
+    enters the program.
+    (rows [W*T, D] bf16, weight [V, D] fp8, scale [V] f32) ->
+    (values [W*T, 1] f32, ids [W*T, 1] int32)."""
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import PartitionSpec as P
+
+    assert vocab % world == 0, f"vocab {vocab} is not divisible by {world} ranks"
+    assert tp >= 1 and world % tp == 0, f"attention TP {tp} does not divide {world}"
+    shard = vocab // world
+    assert shard <= 1 << 24, f"vocab shard {shard}: its columns are not exact in f32"
+
+    def local(x, w, w_scale):
+        part = _score_fp8_blocks(x, w, w_scale, world=world, tp=tp)
+        # f32 holds every BF16 value and every column (< 2**24) exactly.
+        best = jnp.max(part, axis=-1).astype(jnp.float32)
+        column = jnp.argmax(part, axis=-1).astype(jnp.float32)
+        pairs = jnp.stack([best, column], axis=-1)  # [world, T, 2]
+        mine = jax.lax.all_to_all(pairs, _AXIS, 0, 0, tiled=True)  # by source rank
+        values, columns = mine[..., 0], mine[..., 1]
+        rank = jnp.argmax(values, axis=0)  # first max: the lowest rank
+        top = jnp.take_along_axis(values, rank[None], axis=0)[0]
+        column = jnp.take_along_axis(columns, rank[None], axis=0)[0]
+        ids = rank.astype(jnp.int32) * shard + column.astype(jnp.int32)
+        return top[:, None], ids[:, None]
+
+    def head(x, w, w_scale):
+        return jax.shard_map(
+            local,
+            mesh=mesh,
+            in_specs=(P(_AXIS, None), P(_AXIS, None), P(_AXIS)),
+            out_specs=(P(_AXIS, None), P(_AXIS, None)),
+            check_vma=False,
+        )(x, w, w_scale)
+
+    return head
+
+
+# ``tp`` is required (no default), as for ``_build_head_op``.
+@functools.cache
+def _build_head_op_fp8_top1(world: int, vocab: int, width: int, tp: int) -> Callable:
+    """The torch op of ``make_head_fp8_top1``; built at load time like the others."""
+    import jax
+    from jax.sharding import PartitionSpec as P
+    from torch_tpu._internal.pallas import get_pallas_mesh
+
+    from sglang_tpu.pallas_jax_op import cpu_export_jax_op
+
+    mesh = get_pallas_mesh((_AXIS,), (world,))
+    from sglang_tpu.models.deepseek_v41.fused_ep_mesh_check import check_pallas_mesh
+
+    check_pallas_mesh(
+        mesh, site="vocab_head_fp8_top1", whole_chips=False
+    )  # SGLANG_TPU_DSV41_FUSED_EP_MESH_CHECK
+    head = make_head_fp8_top1(mesh, world, vocab, tp)
+
+    def _wrapped(
+        x: jax.Array, w: jax.Array, w_scale: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        return head(x, w, w_scale)
+
+    return cpu_export_jax_op(
+        f"sglang_tpu_pallas::dsv41_vocab_parallel_head_fp8_top1_w{world}"
+        f"{f'_t{tp}' if tp > 1 else ''}_v{vocab}_d{width}",
+        _wrapped,
+        mesh=mesh,
+        input_partition_specs=(P(_AXIS, None), P(_AXIS, None), P(_AXIS)),
+        output_partition_specs=(P(_AXIS, None), P(_AXIS, None)),
+    )
+
+
+def verify_top1_wanted() -> bool:
+    """The FP8 head under simulated real-draft-token acceptance (SGLANG_SIMULATE_ACC_LEN
+    > 0, SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token): the only accept that reads
+    nothing but the target's top-1 token, so the verify returns just that."""
+    from sglang.srt.environ import envs as core_envs
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return (
+        tpu_envs.SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8.get()
+        and core_envs.SGLANG_SIMULATE_ACC_LEN.get() > 0
+        and core_envs.SGLANG_SIMULATE_ACC_TOKEN_MODE.get() == "real-draft-token"
     )
 
 
@@ -450,6 +555,11 @@ def shard_lm_head(model) -> bool:
         lm_head.register_buffer("weight_fp8", w8, persistent=False)
         lm_head.register_buffer("weight_fp8_scale", scale, persistent=False)
         lm_head.head_op_fp8 = _build_head_op_fp8(world, vocab, width, tp)
+        lm_head.head_op_fp8_top1 = (
+            _build_head_op_fp8_top1(world, vocab, width, tp)
+            if verify_top1_wanted()
+            else None
+        )
         # The BF16 slice stays only for the DSpark Markov head; with its FP8 head
         # every reader takes the FP8 slice, and dropping it frees HBM for the KV pool.
         if drop:
@@ -565,3 +675,23 @@ def vocab_parallel_logits(
             "(SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8_DROP_BF16) but its FP8 op is missing"
         )
     return lm_head.head_op(hidden.to(torch.bfloat16), lm_head.weight)
+
+
+@functools.cache
+def _log_top1_rows(rows: int) -> None:
+    logger.info("[dsv41] site=verify_top1 rows=%d used=True", rows)
+
+
+def vocab_parallel_top1(
+    lm_head: VocabParallelLMHead, hidden: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """[T, D] rows of this rank -> (values [T, 1] f32, ids [T, 1] int32): each row's
+    top-1 over the whole vocab, the token ``vocab_parallel_logits``'s argmax picks."""
+    op = getattr(lm_head, "head_op_fp8_top1", None)
+    if op is None:
+        raise RuntimeError(
+            "The LM head has no top-1 op (the simulated top-1 verify needs the "
+            "vocab-parallel FP8 head under simulated real-draft-token acceptance)"
+        )
+    _log_top1_rows(int(hidden.shape[0]))
+    return op(hidden.to(torch.bfloat16), lm_head.weight_fp8, lm_head.weight_fp8_scale)

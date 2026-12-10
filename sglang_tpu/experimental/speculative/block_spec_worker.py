@@ -1338,6 +1338,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 device=self.device,
                 forced_correct=self._simulated_correct.get((pbs, 0)),
                 num_verify_drafts=self._all_drafts[pbs],
+                top_k_width=self._top_k_ids_width(),
             )
 
         with torch.no_grad(), _undeferred():
@@ -1564,6 +1565,9 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         width = distributed_top_k_candidate_width_for_model(
             self._target_worker.model_runner.model
         )
+        if width == 1:
+            # The vocab-parallel head's top-1, under simulation only.
+            return width
         if width is not None and width != TARGET_CANDIDATES:
             raise ValueError(
                 f"distributed top-k width {width} != TARGET_CANDIDATES {TARGET_CANDIDATES}"

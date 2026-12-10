@@ -69,6 +69,12 @@ def distributed_top_k_candidate_width(logits_processor, lm_head) -> Optional[int
     TPU-owned state.
     """
 
+    # The DSV4.1 vocab-parallel head under simulated real-draft-token acceptance reduces each
+    # row to its top-1 itself (a load-time op, no negotiation); only the
+    # simulated verify asks for it, and no sampling batch takes a width of 1.
+    if getattr(lm_head, "head_op_fp8_top1", None) is not None:
+        return 1
+
     if not getattr(logits_processor, "use_tpu_distributed_top_k", False):
         return None
 

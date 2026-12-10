@@ -314,6 +314,19 @@ tpu_dsv41_vocab_parallel_load_weights, tpu_dsv41_vocab_parallel_lm_head
   Remove when: core shards the LM head over the vocab across the DP ranks
        with each rank's logits rows returned to it.
 
+tpu_dsv41_vocab_parallel_top1
+  Why: under simulated real-draft-token acceptance the accept reads only each
+       verify row's top-1 token, but the split head returns [T, V] logits through
+       a full-vocab all-to-all; core's distributed top-k needs a TP gather the
+       DP-attention head does not use.
+  How: under simulated real-draft-token acceptance with the FP8 head, AROUND
+       LogitsProcessor._get_distributed_top_k scores a split head through its
+       top-1 op (vocab_parallel_head.vocab_parallel_top1), which exchanges one
+       (value, id) pair per row and shard.
+  Upstream PR or issue: not filed (V4.1 TPU benchmark simulation).
+  Remove when: core's distributed top-k serves a vocab-parallel head under DP
+       attention.
+
 tpu_dsv41_carry_mirrored_padding
   Why: host_input_mirror hands build_forward_metadata the host copies of a
        batch's positions, out_cache_loc and req_pool_indices only while the
@@ -1352,6 +1365,28 @@ def tpu_dsv41_vocab_parallel_lm_head(
     return vocab_parallel_logits(lm_head, hidden_states)
 
 
+def tpu_dsv41_vocab_parallel_top1(original, processor, hidden_states, lm_head, top_k):
+    """AROUND LogitsProcessor._get_distributed_top_k: a split head's top-1.
+
+    Only the simulated top-1 verify negotiates a width for the split head (1);
+    the head reduces each row before its last all-to-all (vocab_parallel_top1).
+    """
+    from sglang_tpu.models.deepseek_v41.vocab_parallel_head import (
+        VocabParallelLMHead,
+        vocab_parallel_top1,
+    )
+
+    if not isinstance(lm_head, VocabParallelLMHead):
+        return original(processor, hidden_states, lm_head, top_k)
+    if top_k != 1:
+        raise RuntimeError(f"the vocab-parallel head reduces to top-1, not {top_k}")
+    if processor.logit_scale is not None or processor.final_logit_softcapping:
+        raise RuntimeError(
+            "The vocab-parallel top-1 head applies no logit scale or softcapping"
+        )
+    return vocab_parallel_top1(lm_head, hidden_states)
+
+
 def tpu_dsv41_carry_mirrored_padding(original, forward_batch, *args, **kwargs):
     """AROUND ForwardBatch._pad_inputs_to_size: keep host_input_mirror records valid."""
     from sglang_tpu.compilation import host_input_mirror
@@ -1978,6 +2013,11 @@ def hook_specs():
         (
             "sglang.srt.layers.logits_processor.LogitsProcessor._compute_lm_head_rows",
             tpu_dsv41_vocab_parallel_lm_head,
+            HookType.AROUND,
+        ),
+        (
+            "sglang.srt.layers.logits_processor.LogitsProcessor._get_distributed_top_k",
+            tpu_dsv41_vocab_parallel_top1,
             HookType.AROUND,
         ),
         (

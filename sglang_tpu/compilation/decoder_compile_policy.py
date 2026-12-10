@@ -1228,7 +1228,9 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
     ) -> tuple[LogitsOutputMode, ...]:
         """Return every logits mode reachable at this physical batch size."""
 
-        if self._distributed_top_k_width() is None:
+        # A width below 2 (the simulated top-1 verify) serves
+        # no sampling batch: distributed_top_k_for_batch needs top-k > 1.
+        if (self._distributed_top_k_width() or 0) < 2:
             return (LogitsOutputMode.FULL_VOCAB,)
         spec_algorithm = getattr(self.model_runner, "spec_algorithm", None)
         if spec_algorithm is not None and not spec_algorithm.is_none():
