@@ -718,10 +718,8 @@ class TpuEnvs:
     # > 0: megakernel sliding-window layers on SEQ_ALONG_LANE pools use KV chunks of this many
     # tokens (a divisor of the 2 * inter_local-token chunk); their 2048-token window gains nothing.
     SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS = EnvInt(0)
-    # Megakernel attention: SGLANG_TPU_MUSE_MK_ATTN_SKIP_IDLE is ignored (decode/tp always
-    # computes stream b masked); with SWA chunks set, a full-attention layer's last chunk is
+    # Megakernel attention: with SWA chunks set, a full-attention layer's last chunk is
     # masked by key column only (MKConfig.attn_col_mask).
-    SGLANG_TPU_MUSE_MK_ATTN_SKIP_IDLE = EnvBool(False)
     SGLANG_TPU_MUSE_MK_ATTN_COL_MASK = EnvBool(False)
     # pages_swa windows DMA'd into SMEM instead of the whole table: "auto" (when the two page
     # tables exceed the SMEM budget), "1" or "0" (forced, e.g. to A/B the two paths)

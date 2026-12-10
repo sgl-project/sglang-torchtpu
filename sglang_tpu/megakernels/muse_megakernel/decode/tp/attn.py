@@ -1425,20 +1425,11 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
                 carry4 = jax.lax.fori_loop(
                     0, k_full, functools.partial(step_body, ref=KV[l]), init4
                 )
-            else:
+            elif hoist_rows is None or hoist_kv or tail:
                 # inline refill needs the layer's pool without a branch: a loop per layer
-                carry4, k_full = branch_layers(
-                    gls,
-                    [
-                        lambda r=KV[x]: (
-                            jax.lax.fori_loop(
-                                0, k_full, functools.partial(step_body, ref=r), init4
-                            ),
-                            k_full,
-                        )
-                        for x in gls
-                    ],
-                )
+                carry4, k_full = hoisted(step_body, k_full, init4)
+            else:
+                carry4, k_full = init4, 0
             carry4 = jax.lax.fori_loop(k_full, n_steps(), step_body, carry4)
             if tail:
                 carry4 = jax.lax.cond(
