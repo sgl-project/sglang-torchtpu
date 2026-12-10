@@ -60,6 +60,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_sail,
     _is_tpu,
 )
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.state_capturer.indexer_topk import (
     maybe_capture_indexer_topk,
@@ -203,9 +204,19 @@ class DeepseekMLAForwardMixin:
     def is_dcp_q_replicate_phase(
         self: DeepseekV2AttentionMLA, forward_batch: ForwardBatch
     ) -> bool:
-        if not get_parallel().dcp_replicate_q_proj or self.dcp_size == 1:
+        if not get_parallel().dcp_replicate_q_proj:
             return False
         mode = forward_batch.forward_mode
+        if not current_platform.runs_mla_dcp_in_model():
+            # Backend-level DCP (e.g. TPU pallas_tpu_mla_sparse): replicate Q
+            # during prefill/extend where skipping Q all-gather saves ICI time,
+            # but keep sharded Q during decode/verify where 8x weight reads are
+            # HBM-bandwidth bound.
+            if get_parallel().attn_dcp_size <= 1:
+                return False
+            return not (mode.is_decode() or mode.is_target_verify())
+        if self.dcp_size == 1:
+            return False
         if mode.is_decode() or mode.is_target_verify():
             return True
         # DSA extend on HIP merges owned partials like decode, so replicating

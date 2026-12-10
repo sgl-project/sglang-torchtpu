@@ -29,9 +29,13 @@ def get_torch_tpu_device_kind() -> str:
     Cached: torch_tpu reads it from sysfs (~0.35 ms), and the attention
     metadata path asks for it on every forward.
     """
-    from torch_tpu._internal.utils.hardware import get_tpu_device_name
+    import torch
+    import torch_tpu  # noqa: F401
 
-    return get_tpu_device_name()
+    try:
+        return torch.tpu.get_device_properties().name
+    except RuntimeError:
+        return "TPU"
 
 
 def get_pallas_tpu_device_kind() -> str:

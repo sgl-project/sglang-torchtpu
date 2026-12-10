@@ -334,7 +334,11 @@ def _unsupported_reason(kvc) -> Optional[str]:
     disagg_backend = getattr(disagg, "disaggregation_transfer_backend", None)
     pool_cls = kvc._tpu_mha_pool_class()
     spec_algo = kvc.spec_algorithm
-    supported_spec = spec_algo.is_none() or _is_supported_draft_spec(spec_algo)
+    supported_spec = (
+        spec_algo.is_none()
+        or _is_supported_draft_spec(spec_algo)
+        or spec_algo.supports_tpu_unified_kv_pool()
+    )
     draft_mc = _resolve_draft_model_config(kvc)
     draft_pool_cls = (
         _resolve_draft_attention_info(kvc, draft_mc)[1]

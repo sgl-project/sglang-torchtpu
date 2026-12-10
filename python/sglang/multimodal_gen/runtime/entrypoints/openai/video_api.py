@@ -25,6 +25,7 @@ from sglang.multimodal_gen.configs.sample.sampling_params import (
     generate_request_id,
 )
 from sglang.multimodal_gen.configs.task_type import DataType
+from sglang.multimodal_gen.configs.utils import optional_positive_finite_float
 from sglang.multimodal_gen.runtime.entrypoints.openai.prompt_enhancement import (
     maybe_enhance_prompt,
 )
@@ -731,7 +732,12 @@ async def create_video(
                         "max_sequence_length"
                     ]
                 if "flow_shift" in req.diffusers_kwargs:
-                    batch.flow_shift = req.diffusers_kwargs["flow_shift"]
+                    # Checked as SamplingParams checks the request's own
+                    # flow_shift: an invalid value is a 400 before queuing.
+                    batch.flow_shift = optional_positive_finite_float(
+                        req.diffusers_kwargs["flow_shift"],
+                        "diffusers_kwargs.flow_shift",
+                    )
             prepare_task = asyncio.create_task(
                 asyncio.to_thread(
                     sampling_params.prepare_video_request_for_queue, batch

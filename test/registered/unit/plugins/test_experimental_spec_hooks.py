@@ -329,7 +329,9 @@ class TestExperimentalSpecHooks(CustomTestCase):
             SimpleNamespace(device="cpu"),
             None,
             None,
-            SimpleNamespace(is_encoder_decoder=False, vocab_size=32),
+            SimpleNamespace(
+                is_encoder_decoder=False, vocab_size=32, token_id_vocab_size=32
+            ),
             enable_overlap=overlap,
             spec_algorithm=spec_algorithm,
         )
@@ -1044,8 +1046,10 @@ class TestExperimentalSpecHooks(CustomTestCase):
             DraftResult,
             SpecState,
         )
+        from sglang_tpu.host_metadata_cache import HostMetadataCache
 
         worker = object.__new__(TpuBlockSpecWorker)
+        worker._host_metadata_cache = HostMetadataCache()
         calls = []
         drafts = torch.zeros((4, 2), dtype=torch.int64)
 

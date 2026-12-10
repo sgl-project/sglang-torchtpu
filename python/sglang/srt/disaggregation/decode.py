@@ -1123,6 +1123,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         # (H2D); hand it the pool so it can index_copy_ into the buffers.
         if hasattr(kv_manager, "attach_kv_pool"):
             kv_manager.attach_kv_pool(self.token_to_kv_pool)
+        # A manager that reads each pool's page layout also takes the draft pool
+        # whose tensors set_kv_caches registers.
+        if hasattr(kv_manager, "attach_draft_kv_pool"):
+            kv_manager.attach_draft_kv_pool(self.draft_token_to_kv_pool)
         if (
             get_disagg().disaggregation_decode_host_receive_threshold < 1
             and not kv_manager.supports_host_destination
@@ -2277,11 +2281,20 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             state_ids = self.token_to_kv_pool_allocator.state_ids(
                 self.req_to_token_pool.state_sub_pool
             )
-            indices = state_ids.ids(
-                self.req_to_token_pool.req_index_to_mamba_index_mapping[
-                    decode_req.req.kv.req_pool_idx
-                ]
-            )
+            mapping = self.req_to_token_pool.req_index_to_mamba_index_mapping
+            if (
+                not non_blocking_metadata
+                and mapping.device.type != "cpu"
+                and state_ids.read_v2p is None
+            ):
+                mapping_cpu = getattr(
+                    self.req_to_token_pool,
+                    "req_index_to_mamba_index_mapping_cpu",
+                    None,
+                )
+                if isinstance(mapping_cpu, torch.Tensor):
+                    mapping = mapping_cpu
+            indices = state_ids.ids(mapping[decode_req.req.kv.req_pool_idx])
             return [indices if non_blocking_metadata else indices.cpu().numpy()]
 
         def _swa_payload(sub_pool=None):
@@ -3320,7 +3333,9 @@ def alloc_for_decode_prealloc(
         return storage.take_tokens(
             delta_len, make_room=_evicted_by_caller, receive=True
         )
-    device = allocator.device
+    # Host-computing allocators (TPU) read only the CPU lengths and last_loc;
+    # device copies of them would only be read back.
+    device = "cpu" if allocator.extend_indices_on_host else allocator.device
     last_loc = (
         prefix_indices[-1:].to(dtype=torch.int64, device=device)
         if prefix_len > 0

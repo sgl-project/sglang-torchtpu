@@ -1621,13 +1621,20 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
         self.index_key_buffer = take(self.index_key_buffer)
         self.kpool_raw_buffer = take(self.kpool_raw_buffer)
 
-    def get_page_buffers(self, layer_id: int) -> list[torch.Tensor]:
+    def get_page_buffers(
+        self, layer_id: int, *, include_raw: bool = True
+    ) -> list[torch.Tensor]:
         """Layer ``layer_id``'s buffers in a fixed order: NoPE, RoPE, then the
         index keys and raw key|gate when it has them. Each leads with
-        ``num_pages``, so a request's page ids address it in all of them."""
+        ``num_pages``, so a request's page ids address it in all of them.
+
+        ``include_raw=False`` leaves the raw key|gate rows out: only the open
+        pool (fewer than ``kpool`` tokens, never past a page) reads them, so a
+        copy of whole cached pages (the host tier) does not need them."""
         i = layer_id - self.start_layer
         rope = (self.rope_buffer[i],) if self.qk_rope_head_dim > 0 else ()
-        optional = (self.index_key_buffer[i], self._paged_raw_buffers()[i])
+        raw = self._paged_raw_buffers()[i] if include_raw else None
+        optional = (self.index_key_buffer[i], raw)
         return [self.nope_buffer[i], *rope] + [
             buf for buf in optional if buf is not None
         ]
@@ -1665,7 +1672,7 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
         """``(kind, layer_id, ring)`` for each indexer layer's raw ring, which
         transfer_page_entries leaves out: a P/D pool transfer lands a request's
         last page of raw rows at its raw_ring_page."""
-        if not self.raw_ring_pages_cnt:
+        if not self.raw_ring_pages_cnt or not any(self._index_key_layers):
             return []
         if not self._raw_ring_slots:
             raise RuntimeError("the raw ring is moved before attach_raw_ring sized it")
@@ -1776,6 +1783,9 @@ class TpuDcpSplitMLATokenToKVPool(TpuSplitMLATokenToKVPool):
     The latent buffers hold this rank's page stripe; the index-key buffers are
     replicated over the DCP group and span the allocator's whole slot space,
     ``attn_dcp_size`` pages per latent page (attention_pallas_mla_sparse_dcp).
+    With SGLANG_TPU_DCP_SHARDED_INDEX the index keys are striped like the
+    latents instead (dsa_index_dcp): one index page per latent page, and a
+    token's index bytes are counted once, not ``attn_dcp_size`` times.
     Page copies (P/D, host tier) address every buffer by one page id, so they
     are refused under DCP (tpu_platform._validate_decode_context_parallel).
     """
@@ -1784,6 +1794,8 @@ class TpuDcpSplitMLATokenToKVPool(TpuSplitMLATokenToKVPool):
     def index_dcp_size(cls) -> int:
         from sglang.srt.runtime_context import get_parallel
 
+        if tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.get():
+            return 1
         return get_parallel().attn_dcp_size
 
 

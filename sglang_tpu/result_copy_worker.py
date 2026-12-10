@@ -8,6 +8,7 @@ import torch
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.speculative.eagle_info import EagleDraftInput
 from sglang_tpu.experimental.speculative.draft_info import HostPaddedDraftInput
+from sglang_tpu.hooks.cpu_pinning import keep_off_main_core
 
 
 class TpuAsyncCopyEvent:
@@ -56,6 +57,47 @@ def _draft_tail(result: GenerationBatchResult) -> Optional[torch.Tensor]:
     return None
 
 
+def _rows_to_host(rows: list) -> list:
+    """Host rows for per-request views of one device tensor, from a single copy.
+
+    Decode top-k rows are `values[i][:k]` views of one [bs, max_k] tensor, and each
+    TPU copy blocks (no pinned host memory); copy_to_cpu then finds them on host.
+    """
+    tensors = [r for r in rows if torch.is_tensor(r)]
+    base = tensors[0]._base if tensors else None
+    if (
+        base is None
+        or not base.is_contiguous()
+        or any(t._base is not base for t in tensors)
+    ):
+        return rows
+    host = base.to("cpu")
+    offset = base.storage_offset()
+    return [
+        (
+            host.as_strided(r.shape, r.stride(), r.storage_offset() - offset)
+            if torch.is_tensor(r)
+            else r
+        )
+        for r in rows
+    ]
+
+
+def _logprob_rows_to_host(logits_output) -> None:
+    if logits_output.next_token_top_logprobs_val is not None:
+        logits_output.next_token_top_logprobs_val = _rows_to_host(
+            logits_output.next_token_top_logprobs_val
+        )
+    if logits_output.next_token_top_logprobs_idx is not None:
+        logits_output.next_token_top_logprobs_idx = _rows_to_host(
+            logits_output.next_token_top_logprobs_idx
+        )
+    if logits_output.next_token_token_ids_logprobs_val is not None:
+        logits_output.next_token_token_ids_logprobs_val = _rows_to_host(
+            logits_output.next_token_token_ids_logprobs_val
+        )
+
+
 class TPUAsyncCopyWorker:
     """Keep TPU buffer-materialization waits off the scheduler thread.
 
@@ -71,7 +113,10 @@ class TPUAsyncCopyWorker:
         # unrelated work submitted by the scheduler.
         self.stream = self.device_module.Stream(device=self.device_index)
         self.executor = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="result-copy"
+            max_workers=1,
+            thread_name_prefix="result-copy",
+            # The thread starts at the first submit, in the pinned event loop.
+            initializer=keep_off_main_core,
         )
 
     def submit(
@@ -95,6 +140,15 @@ class TPUAsyncCopyWorker:
         )
         result.copy_done = TpuAsyncCopyEvent(event, submitted)
 
+    def copy_to_host(self, tensor: torch.Tensor) -> Future[torch.Tensor]:
+        """Copy one tensor to the host on the worker; the future resolves to
+        the host tensor once the transfer has landed.
+
+        Views are copied as they are, with no device clone, so the caller must
+        not pass a view of a buffer a later step donates.
+        """
+        return self.executor.submit(self._copy_to_host, tensor)
+
     def close(self) -> None:
         """Drain copy submissions and stop the worker; transfers may still be pending."""
         self.executor.shutdown(wait=True)
@@ -117,6 +171,20 @@ class TPUAsyncCopyWorker:
             # supports_kv_free_fence). The returned copy stays referenced by
             # the submission future.
             draft_tail = None if tail is None else tail.to("cpu", non_blocking=True)
+            if return_logprob:
+                _logprob_rows_to_host(result.logits_output)
             # copy_to_cpu calls result.copy_done.record() after issuing the copies.
             result.copy_to_cpu(return_logprob, return_hidden_states)
             return draft_tail
+
+    @torch.inference_mode()
+    def _copy_to_host(self, tensor: torch.Tensor) -> torch.Tensor:
+        with (
+            torch.accelerator.device_index(self.device_index),
+            self.device_module.stream(self.stream),
+        ):
+            host = tensor.to("cpu", non_blocking=True)
+            landed = self.device_module.Event()
+            landed.record(self.stream)
+        landed.synchronize()
+        return host

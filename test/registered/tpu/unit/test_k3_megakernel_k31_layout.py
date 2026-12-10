@@ -25,11 +25,11 @@ import unittest
 import ml_dtypes
 import numpy as np
 
-from sglang_tpu.k3_megakernel import model_io
-from sglang_tpu.k3_megakernel.config import K3Dims, MoeLayout, Topology
-from sglang_tpu.k3_megakernel.kernel import stack
-from sglang_tpu.k3_megakernel.kernel.stages import mla
-from sglang_tpu.k3_megakernel.weights import load_mla_layer
+from sglang_tpu.megakernels.k3_megakernel import model_io
+from sglang_tpu.megakernels.k3_megakernel.config import K3Dims, MoeLayout, Topology
+from sglang_tpu.megakernels.k3_megakernel.kernel import stack
+from sglang_tpu.megakernels.k3_megakernel.kernel.stages import mla
+from sglang_tpu.megakernels.k3_megakernel.weights import load_mla_layer
 
 LAYERS = 13
 MLA = (3, 7, 11)  # 0-based full-attention layers of the 13-layer proxy

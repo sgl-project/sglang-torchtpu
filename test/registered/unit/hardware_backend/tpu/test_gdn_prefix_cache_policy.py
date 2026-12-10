@@ -128,6 +128,25 @@ class TestTpuPrefixCachePolicy(CustomTestCase):
                         platform_cls().supports_mamba_prefix_cache(model), expected
                     )
 
+    def test_inkling2_sconv_writes_checkpoints(self):
+        """The sconv backend takes the same snapshot plan; other conv-state models
+        have no TPU backend that writes it, so their prefix cache stays rejected."""
+        from sglang.srt.configs.inkling2 import Inkling2MMConfig
+        from sglang.srt.configs.nemotron_h import NemotronHConfig
+
+        for hf_config, expected in (
+            (Inkling2MMConfig(), True),
+            (NemotronHConfig(), False),
+        ):
+            model = SimpleNamespace(hf_config=hf_config, is_draft_model=False)
+            for platform_cls in (TpuSRTPlatform, TpuOOTPlatform):
+                with self.subTest(
+                    platform=platform_cls.__name__, model=type(hf_config).__name__
+                ):
+                    self.assertEqual(
+                        platform_cls().supports_mamba_prefix_cache(model), expected
+                    )
+
     def test_state_offload_needs_a_dma_io_backend(self):
         """Only a DMA engine moves TPU's per-layer kernel-layout states to host."""
         for io_backend, rejects in (("raiden", False), ("torch_tpu", True)):

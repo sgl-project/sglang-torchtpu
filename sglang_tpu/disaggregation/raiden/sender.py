@@ -404,7 +404,7 @@ class RaidenSenderMixin:
                 total_pages=total_pages,
                 blocks=block_ids,
                 endpoint=self.raiden_endpoint or "",
-                kv_layout=self.kv_layout,
+                kv_layout=self.raiden_kv_layout,
             ).to_frames()
             endpoint = _tcp_endpoint(ip=addr[0], port=addr[1])
             try:
@@ -499,7 +499,9 @@ class RaidenSenderMixin:
             or (self._pipeline is not None and room in self._pipeline.replies)
         )
 
-    def finish_bootstrap_if_decode_requested(self, room: int) -> bool:
+    def finish_bootstrap_if_decode_requested(
+        self, room: int, *, allow_create: bool = False
+    ) -> bool:
         """Moves ``room`` from Bootstrapping to WaitingForInput once the decode
         has requested its KV, and reports whether it has.
 
@@ -507,6 +509,11 @@ class RaidenSenderMixin:
         pages, so a prefill admitted on it never parks KV the decode cannot
         take. The check and the update are one step under the lock, so a
         concurrent abort is never overwritten.
+
+        When ``allow_create`` is True (PP prefill receiving ``PIPELINE_REQ``),
+        an unseen room that has not been cleared is published directly as
+        ``WaitingForInput`` (and replicated to PP0's ``PPConsensusStore``) even
+        before ``RaidenKVSender.__init__`` runs on that stage.
         """
         with self._state_lock:
             if room in self._aborted or not self._decode_requested_locked(room):
@@ -516,8 +523,13 @@ class RaidenSenderMixin:
                 and self.dram_offload_channel.prefix_pull_open_locked(room)
             ):
                 return False
-            if self.request_status.get(room) == KVPoll.Bootstrapping:
+            current = self.request_status.get(room)
+            if current == KVPoll.Bootstrapping:
                 self.update_status(room, KVPoll.WaitingForInput)
+            elif allow_create and current is None:
+                cleared = getattr(self, "_cleared_rooms", None)
+                if cleared is None or room not in cleared:
+                    self.update_status(room, KVPoll.WaitingForInput)
             return True
 
     def awaiting_decode_since(self, room: int, since: float) -> Optional[float]:
@@ -769,7 +781,7 @@ class RaidenSenderMixin:
                 state_blocks=state_rows,
                 state_endpoint=self.state_raiden_endpoint or "",
                 state_meta=state_meta,
-                kv_layout=self.kv_layout,
+                kv_layout=self.raiden_kv_layout,
                 draft_endpoint=self.draft_raiden_endpoint or "",
                 draft_swa_blocks=draft_swa_blocks,
                 **page_tag_fields(blocks, swa_blocks),
@@ -925,7 +937,7 @@ class RaidenSenderMixin:
                 total_pages=total_pages,
                 blocks=block_ids,
                 src_rank=self._local_rank,
-                kv_layout=self.kv_layout,
+                kv_layout=self.raiden_kv_layout,
             ).to_frames()
             endpoint = _tcp_endpoint(ip=addr[0], port=addr[1])
             self._send_multipart_locked(endpoint, payload)
@@ -991,7 +1003,7 @@ class RaidenSenderMixin:
                 src_rank=self._local_rank,
                 aux_blob=aux_blob,
                 prefill_swa_blocks=swa_blocks,
-                kv_layout=self.kv_layout,
+                kv_layout=self.raiden_kv_layout,
             ).to_frames()
             self._send_multipart_locked(endpoint, payload)
 
@@ -1435,6 +1447,9 @@ class RaidenKVSender(CommonKVSender):
         # are ordered by _state_lock: one of them fails the room.
         if not self.kv_mgr.is_dummy_cp_rank:
             with self.kv_mgr._state_lock:
+                cleared = getattr(self.kv_mgr, "_cleared_rooms", None)
+                if cleared is not None:
+                    cleared.pop(self.bootstrap_room, None)
                 if self.bootstrap_room in self.kv_mgr._aborted:
                     self._decode_told = True
                     self.kv_mgr._fail_room_locked(
@@ -1630,5 +1645,8 @@ class RaidenKVSender(CommonKVSender):
         raise KVTransferError(self.bootstrap_room, reason)
 
     def clear(self) -> None:
+        mark_cleared = getattr(self.kv_mgr, "mark_room_cleared", None)
+        if mark_cleared is not None:
+            mark_cleared(self.bootstrap_room)
         super().clear()
         self.kv_mgr.clear_room(self.bootstrap_room)

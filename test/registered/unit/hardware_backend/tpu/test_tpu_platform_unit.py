@@ -146,6 +146,18 @@ class TestTpuPlatformIdentity(CustomTestCase):
     def test_pin_memory_unavailable(self):
         self.assertFalse(self.platform.is_pin_memory_available())
 
+    def test_async_d2h_stays_non_blocking_without_pinned_memory(self):
+        """With no pinned memory, async_d2h must still enqueue a non-blocking copy;
+        a blocking one stalls the host until all queued device work finishes."""
+        from sglang.srt.utils import device as device_utils
+
+        tensor = MagicMock()
+        tensor.device = torch.device("meta")
+        with patch.object(device_utils, "current_platform", self.platform):
+            host = device_utils.async_d2h(tensor)
+        tensor.to.assert_called_once_with("cpu", non_blocking=True)
+        self.assertIs(host, tensor.to.return_value)
+
     def test_cuda_graph_disabled(self):
         self.assertFalse(self.platform.capabilities.graph_capture)
         self.assertFalse(self.platform.capabilities.piecewise_graph)
@@ -1195,19 +1207,30 @@ class TestTpuPlatformDecodeContextParallel(CustomTestCase):
             attention_backend="pallas_tpu_mla_sparse", kv_cache_dtype="fp8_e4m3"
         )
         self._validate(self._args(**sparse))
+        self._validate(self._args(**sparse, dcp_replicate_q_proj=True))
         self._assert_refused(
             "(?i)kv[-_ ]cache[-_ ]dtype", **{**sparse, "kv_cache_dtype": "bfloat16"}
         )
         self._assert_refused("(?i)mixed[-_ ]chunk", **sparse, enable_mixed_chunk=True)
-        self._assert_refused(
-            "(?i)replicate[-_ ]q[-_ ]proj", **sparse, dcp_replicate_q_proj=True
-        )
         for flag in (
             "SGLANG_TPU_GLM_FLASH_MEGAKERNEL",
             "SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT",
         ):
             with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, flag):
                 self._validate(self._args(**sparse), env={flag: "1"})
+
+    def test_sharded_dsa_index_validation(self):
+        """SGLANG_TPU_DCP_SHARDED_INDEX admits both plain and pooled (kpool)
+        indexers including SGLANG_TPU_DSA_KPOOL_RAW_RING."""
+        sparse = dict(
+            attention_backend="pallas_tpu_mla_sparse", kv_cache_dtype="fp8_e4m3"
+        )
+        on = {"SGLANG_TPU_DCP_SHARDED_INDEX": "1"}
+        self._validate(self._args(**sparse), env=on)
+        self._validate(
+            self._args(**sparse, chunked_prefill_size=4096),
+            env={**on, "SGLANG_TPU_DSA_KPOOL_RAW_RING": "1"},
+        )
 
     def test_refuses_a_tp_size_the_dcp_group_does_not_divide(self):
         self._assert_refused(
@@ -1417,8 +1440,9 @@ class TestTpuPlatformFactoryMethods(CustomTestCase):
         self.assertEqual(cls.__name__, "TpuFusedMHATokenToKVPool")
 
     def test_dsa_pool_is_the_split_pool(self):
-        """Under DCP the index-key buffers span dcp allocator slots per latent
-        slot; a pool sized for one would index past its end."""
+        """Under DCP with sharded index (default), index_dcp_size is 1; when
+        replicated (SGLANG_TPU_DCP_SHARDED_INDEX=0), the index-key buffers span
+        dcp slots per latent slot."""
         from sglang_tpu.kv_pool import (
             TpuDcpSplitMLATokenToKVPool,
             TpuSplitMLATokenToKVPool,
@@ -1429,7 +1453,33 @@ class TestTpuPlatformFactoryMethods(CustomTestCase):
             with self.subTest(dcp=dcp), published_topology(tp_size=8, dcp_size=dcp):
                 cls = self.platform.get_dsa_kv_pool_cls()
                 self.assertIs(cls, want)
-                self.assertEqual(cls.index_dcp_size(), dcp)
+                self.assertEqual(cls.index_dcp_size(), 1)
+                with tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.override(False):
+                    self.assertEqual(cls.index_dcp_size(), dcp)
+
+    def test_sharded_dcp_index_counts_index_bytes_once(self):
+        """SGLANG_TPU_DCP_SHARDED_INDEX stripes the index keys with the
+        latents: a local token's index record is counted once, not dcp times
+        (Kimi-K3.1 at DCP8: 512 + 128 + 256 bytes per layer, not 640 + 8 * 256)."""
+        from sglang_tpu.kv_pool import TpuDcpSplitMLATokenToKVPool
+
+        def per_layer_bytes(cls):
+            return cls.bytes_per_token(
+                index_head_dim=128,
+                index_key_layers=[True],
+                index_kpool=1,
+                index_dcp=cls.index_dcp_size(),
+            )
+
+        with published_topology(tp_size=8, dcp_size=8):
+            cls = self.platform.get_dsa_kv_pool_cls()
+            self.assertIs(cls, TpuDcpSplitMLATokenToKVPool)
+            with tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.override(False):
+                self.assertEqual(cls.index_dcp_size(), 8)
+                self.assertEqual(per_layer_bytes(cls), 640 + 8 * 256)
+            with tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.override(True):
+                self.assertEqual(cls.index_dcp_size(), 1)
+                self.assertEqual(per_layer_bytes(cls), 640 + 256)
 
     def test_hybrid_linear_dsa_leaf_is_the_split_pool(self):
         # get_kv_pool_cls(kind="dsa") is None on TPU; the hybrid-linear leaf
