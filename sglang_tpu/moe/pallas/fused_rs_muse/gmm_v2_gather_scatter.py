@@ -548,6 +548,7 @@ def inner_kernel(
             )
             else 0
         )
+        _use_4k_scf32 = False
         if use_scoped_w4a16_refs:
             tiled_lhs = None
             tiled_rhs = None
@@ -595,9 +596,36 @@ def inner_kernel(
                     _hoisted_rhs_scale.shape[0], _hoisted_rhs_scale.shape[-1]
                 )
         else:
+            _use_4k_scf32 = (
+                cfgs.dims.size_m == 4096
+                and envs.SGLANG_TPU_MUSE_KERNEL_FP4_ACC_MODE.get() == 3
+                and envs.SGLANG_TPU_MUSE_KERNEL_SHORT_PREFILL_TILES.get()
+                and cfgs.dims.size_group >= 16
+                and not has_prequant_rhs
+                and cfgs.rhs_cfgs.has_scale
+                and cfgs.rhs_cfgs.quant_dtype == jnp.float4_e2m1fn
+                and cfgs.rhs_cfgs.packing == 8
+                and cfgs.rhs_cfgs.quant_block_size == 512
+                and cfgs.lhs_cfgs.quant_block_size == 512
+                and cfgs.lhs_cfgs.quant_dtype == jnp.float8_e4m3fn
+                and cfgs.tiles.tile_k % 512 == 0
+                and cfgs.dims.size_k % cfgs.tiles.tile_k == 0
+                and skip_row_mask
+                and is_first_k_step
+                and is_last_k_step
+                and scatter_mode
+                and not cfgs.rhs_cfgs.has_bias
+                and cfgs.fuse_act in (None, "silu")
+                and prequant_lhs_fp8_ref is not None
+                and prequant_lhs_scale_ref is not None
+                and not prequant_lhs_ready
+                and not _has_ext_pq_lhs_3d
+                and not _reuse_pq_lhs
+                and (lhs_3d_vmem_ref is not None or lhs_2d_vmem_ref is not None)
+            )
             tiled_lhs = (
                 None
-                if _reuse_pq_lhs
+                if (_reuse_pq_lhs or _use_4k_scf32)
                 else (
                     lhs_2d_vmem_ref[...]
                     if lhs_2d_vmem_ref is not None
@@ -607,16 +635,21 @@ def inner_kernel(
             if has_prequant_rhs:
                 tiled_rhs = prequant_rhs_fp8_ref[...]
                 tiled_rhs_rscale = prequant_rhs_scale_ref[...]
+                _hoisted_rhs_scale = None
+            elif _use_4k_scf32:
+                tiled_rhs = None
+                tiled_rhs_rscale = None
+                _hoisted_rhs_scale = None
             else:
                 tiled_rhs = tiled_rhs_ref.get_weight()
                 if cfgs.rhs_cfgs.packing > 1:
                     tiled_rhs = pltpu.bitcast(tiled_rhs, cfgs.rhs_cfgs.quant_dtype)
                 tiled_rhs_rscale = None
-            _hoisted_rhs_scale = (
-                tiled_rhs_ref.get_scale().astype(jnp.bfloat16)
-                if (cfgs.rhs_cfgs.has_scale and not has_prequant_rhs)
-                else None
-            )
+                _hoisted_rhs_scale = (
+                    tiled_rhs_ref.get_scale().astype(jnp.bfloat16)
+                    if cfgs.rhs_cfgs.has_scale
+                    else None
+                )
 
         num_quant_blocks_per_tile_k = cfgs.num_quant_blocks_per_tile_k
 
@@ -742,7 +775,12 @@ def inner_kernel(
             mxu_size = pltpu.get_tpu_info().mxu_column_size
             rhs_tile_n = (
                 tiled_rhs_ref.weight.shape[-1]
-                if (use_scoped_w4a16_refs or use_scoped_w4a8_refs or use_eo_strip_fp8)
+                if (
+                    use_scoped_w4a16_refs
+                    or use_scoped_w4a8_refs
+                    or use_eo_strip_fp8
+                    or tiled_rhs is None
+                )
                 else tiled_rhs.shape[-1]
             )
             half_tile_n = rhs_tile_n // 2
@@ -970,18 +1008,38 @@ def inner_kernel(
                         _hoisted_lq_blocks.append(lq)
                         _hoisted_ls_col.append(ls.astype(acc_ref.dtype))
             elif has_prequant_lhs and not has_prequant_rhs and not _reuse_pq_lhs:
-                for start_k in range(0, cfgs.tiles.tile_k, q_block_size):
-                    end_k = min(cfgs.tiles.tile_k, start_k + q_block_size)
-                    b_id_pq = start_k // q_block_size
-                    lq, ls = _online_quantize(
-                        tiled_lhs[:, start_k:end_k],
-                        axis=1,
+                if _use_4k_scf32:
+                    from .prefill_gmm_opts import quantize_4k_fast_q512_chunked
+
+                    _q_src_4k = (
+                        lhs_3d_vmem_ref
+                        if lhs_3d_vmem_ref is not None
+                        else lhs_2d_vmem_ref
+                    )
+                    quantize_4k_fast_q512_chunked(
+                        _q_src_4k,
+                        prequant_lhs_fp8_ref,
+                        prequant_lhs_scale_ref,
+                        tile_m=cfgs.tiles.tile_m,
+                        tile_k=cfgs.tiles.tile_k,
                         quant_dtype=cfgs.lhs_cfgs.quant_dtype,
+                        q_block_size=q_block_size,
+                        blocks_per_chunk=4,
+                        is_3d=(lhs_3d_vmem_ref is not None),
                     )
-                    prequant_lhs_fp8_ref[:, start_k:end_k] = lq
-                    prequant_lhs_scale_ref[b_id_pq, :, :] = jnp.broadcast_to(
-                        ls, (cfgs.tiles.tile_m, prequant_lhs_scale_ref.shape[-1])
-                    )
+                else:
+                    for start_k in range(0, cfgs.tiles.tile_k, q_block_size):
+                        end_k = min(cfgs.tiles.tile_k, start_k + q_block_size)
+                        b_id_pq = start_k // q_block_size
+                        lq, ls = _online_quantize(
+                            tiled_lhs[:, start_k:end_k],
+                            axis=1,
+                            quant_dtype=cfgs.lhs_cfgs.quant_dtype,
+                        )
+                        prequant_lhs_fp8_ref[:, start_k:end_k] = lq
+                        prequant_lhs_scale_ref[b_id_pq, :, :] = jnp.broadcast_to(
+                            ls, (cfgs.tiles.tile_m, prequant_lhs_scale_ref.shape[-1])
+                        )
 
             def _load_lhs_scale_strip(l_bid: int, col_size: int) -> jax.Array:
                 if has_prequant_lhs:
@@ -1041,6 +1099,35 @@ def inner_kernel(
                 else:
                     p_bf16 = ((s_f32 / s_safe) * jnp.float32(64.0)).astype(jnp.bfloat16)
                 return p_bf16, s_max * jnp.float32(1.0 / 64.0)
+
+            _pair_k = 0
+            _pair_k_lhs = False
+            if (
+                use_scoped_w4a8_refs
+                and scoped_w4a8_mode == 8
+                and fp4_acc_mode == 3
+                and rhs_qbs == 512
+                and cfgs.rhs_cfgs.packing == 8
+                and cfgs.tiles.tile_k == 4096
+                and q_block_size >= cfgs.tiles.tile_k
+                and _skip_lhs_sc
+            ):
+                if (
+                    cfgs.dims.size_m == 8192
+                    and cfgs.dims.size_group >= 16
+                    and int(
+                        envs.SGLANG_TPU_MUSE_KERNEL_GMM_WEIGHT_LOOKAHEAD.get() or 0
+                    )
+                    == 2
+                    and not envs.SGLANG_TPU_MUSE_KERNEL_K256_PREFILL_TILES.get()
+                ):
+                    _pair_k = 1024
+                elif cfgs.dims.size_m == 16384 and cfgs.fuse_act == "silu":
+                    _pair_k, _pair_k_lhs = 1024, True
+                elif cfgs.dims.size_m == 32768:
+                    _pair_k, _pair_k_lhs = 1024, True
+                elif cfgs.dims.size_m == 65536 and cfgs.fuse_act == "silu":
+                    _pair_k = 1024
 
             def _compute_strip_acc(
                 start_n: int,
@@ -1163,6 +1250,8 @@ def inner_kernel(
                         skip_lhs_scale_mul=_skip_lhs_sc,
                         k_chain=w4a8_k_chain,
                         rhs_global_scale=rhs_global_scale,
+                        pair_k=_pair_k,
+                        pair_k_lhs_once=_pair_k_lhs,
                     )
                 if use_scoped_w4a8_refs:
                     if _two_level_pow2 >= 1:
@@ -1323,6 +1412,22 @@ def inner_kernel(
                         acc_c = term if acc_c is None else acc_c + term
                     return acc_c
 
+                if _use_4k_scf32 and tiled_rhs is None:
+                    from .prefill_gmm_opts import scoped_4k_scf32_strip_acc
+
+                    return scoped_4k_scf32_strip_acc(
+                        w_weight_ref=tiled_rhs_ref.weight,
+                        w_scale_ref=tiled_rhs_ref.scale,
+                        start_n=start_n,
+                        col_size=col_size,
+                        tile_m=cfgs.tiles.tile_m,
+                        tile_k=cfgs.tiles.tile_k,
+                        rhs_quant_dtype=cfgs.rhs_cfgs.quant_dtype,
+                        acc_dtype=acc_ref.dtype,
+                        prequant_lhs_scale_ref=prequant_lhs_scale_ref,
+                        read_pq_lhs_slice_fn=_read_pq_lhs_slice,
+                        pack_k=4096,
+                    )
                 acc_n = jnp.zeros((cfgs.tiles.tile_m, col_size), dtype=acc_ref.dtype)
                 k_step = q_block_size
                 w4a16_k_step = envs.SGLANG_TPU_MUSE_KERNEL_W4A16_K_STEP.get()
@@ -1589,6 +1694,8 @@ def inner_kernel(
                         k_chain=w4a8_k_chain,
                         gs_gate_val=gs_g,
                         gs_up_val=gs_u,
+                        pair_k=_pair_k,
+                        pair_k_lhs_once=_pair_k_lhs,
                     )
                 col_size = g_e - g_s
                 use_bf16_inner = fp4_acc_mode == 3
@@ -1663,6 +1770,7 @@ def inner_kernel(
             _raw_sn_env = envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N.get()
             _m32k_sn128 = (
                 cfgs.dims.size_m == 32768
+                and cfgs.tiles.tile_m > 128
                 and _raw_sn_env == 256
                 and int(envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS.get() or 0) == 4
                 and cfgs.rhs_cfgs.quant_dtype == jnp.float4_e2m1fn
@@ -1680,7 +1788,7 @@ def inner_kernel(
                 == 0
             )
             prefill_strip_n = (
-                4096
+                (1024 if _use_4k_scf32 else 4096)
                 if _short_4k_sn
                 else (
                     128
@@ -1760,13 +1868,9 @@ def inner_kernel(
                             and q_block_size >= cfgs.tiles.tile_k
                         )
                         _m32k_q512 = cfgs.dims.size_m == 32768 and rhs_qbs == 512
-                        _g1_tail_u = (
-                            (16 if cfgs.tiles.tile_m == 160 else 8)
-                            if _m32k_q512
-                            else (8 if rhs_qbs >= 2048 else 0)
-                        )
+                        _g1_tail_u = 8 if (_m32k_q512 or rhs_qbs >= 2048) else 0
                         _g1_tm_ok = (
-                            cfgs.tiles.tile_m <= 256
+                            cfgs.tiles.tile_m > 128
                             if _m32k_q512
                             else (cfgs.tiles.tile_m < 256)
                         )
@@ -2027,6 +2131,29 @@ def inner_kernel(
                                 return _
 
                             lax.fori_loop(0, _n_strips_g1, _g1_up_fori, jnp.int32(0))
+                    elif (
+                        _use_4k_scf32
+                        and not _can_fuse_g2_amax
+                        and half_tile_n % strip_step == 0
+                    ):
+                        for s_n in range(0, half_tile_n, strip_step):
+                            e_n = s_n + strip_step
+                            gate_acc = _compute_strip_acc(
+                                s_n, e_n, col_size_override=strip_step
+                            ).astype(acc_ref.dtype)
+                            up_acc = _compute_strip_acc(
+                                half_tile_n + s_n,
+                                half_tile_n + e_n,
+                                col_size_override=strip_step,
+                            ).astype(acc_ref.dtype)
+                            if cfgs.rhs_cfgs.has_scale and gs_gate_ref is not None:
+                                gate_acc = gate_acc * gs_gate_val
+                            if cfgs.rhs_cfgs.has_scale and gs_up_ref is not None:
+                                up_acc = up_acc * gs_up_val
+                            g_b16 = jax.nn.silu(gate_acc).astype(tiled_out_ref.dtype)
+                            tiled_out_ref[:, pl.ds(s_n, strip_step)] = (
+                                g_b16.astype(jnp.float32) * up_acc
+                            ).astype(tiled_out_ref.dtype)
                     else:
                         for s_n in range(0, half_tile_n, strip_step):
                             e_n = min(half_tile_n, s_n + strip_step)
@@ -2175,11 +2302,11 @@ def inner_kernel(
                         and q_block_size >= cfgs.tiles.tile_k
                         and w4a8_k_chain == 0
                     )
-                    _g2_tail_u = 16 if cfgs.tiles.tile_m == 160 else 8
+                    _g2_tail_u = 8
                     if (
                         _fold_gs_pnw
                         and cfgs.dims.size_m == 32768
-                        and cfgs.tiles.tile_m <= 256
+                        and 128 < cfgs.tiles.tile_m <= 256
                         and rhs_qbs == 512
                         and rhs_tile_n % (_g2_tail_u * strip_step) == 0
                     ):
@@ -2208,11 +2335,42 @@ def inner_kernel(
 
                         lax.fori_loop(0, _n_blk_g2, _g2_u8_tail_fori, jnp.int32(0))
                     else:
+                        _use_pnw8r = (
+                            _fold_gs_pnw
+                            and cfgs.dims.size_m == 8192
+                            and cfgs.dims.size_group >= 16
+                            and rhs_qbs >= 512
+                            and int(
+                                envs.SGLANG_TPU_MUSE_KERNEL_GMM_WEIGHT_LOOKAHEAD.get()
+                                or 0
+                            )
+                            == 2
+                            and not envs.SGLANG_TPU_MUSE_KERNEL_K256_PREFILL_TILES.get()
+                            and cfgs.tiles.tile_m >= 8
+                            and cfgs.tiles.tile_m % 8 == 0
+                        )
+                        _use_4k_pnw8r = (
+                            not _fold_gs_pnw
+                            and _use_4k_scf32
+                            and pnw_ref is not None
+                            and cfgs.tiles.tile_m >= 8
+                            and cfgs.tiles.tile_m % 8 == 0
+                        )
                         if _fold_gs_pnw:
-                            pnw_gs_bf16 = (pnw_ref[0:1, :] * gs_gate_val).astype(
-                                jnp.bfloat16
+                            pnw_gs_8 = (
+                                (pnw_ref[...] * gs_gate_val).astype(jnp.bfloat16)
+                                if _use_pnw8r
+                                else None
+                            )
+                            pnw_gs_bf16 = (
+                                None
+                                if _use_pnw8r
+                                else (pnw_ref[0:1, :] * gs_gate_val).astype(
+                                    jnp.bfloat16
+                                )
                             )
                         else:
+                            pnw_gs_8 = None
                             pnw_gs_bf16 = None
                             if pnw_full_bf16 is None and pnw_ref is not None:
                                 pnw_full_bf16 = pnw_ref[...].astype(tiled_out_ref.dtype)
@@ -2227,12 +2385,21 @@ def inner_kernel(
                                 ),
                             )
                             if _fold_gs_pnw:
-                                tiled_out_ref[:, s_n:e_n] = (
-                                    acc_n.astype(jnp.bfloat16)
-                                    * pnw_gs_bf16[
-                                        0:1, n_tile_offset + s_n : n_tile_offset + e_n
-                                    ]
-                                )
+                                if _use_pnw8r:
+                                    _ps8 = pnw_gs_8[:, pl.ds(n_tile_offset + s_n, col_size)]
+                                    tiled_out_ref[:, pl.ds(s_n, col_size)] = (
+                                        acc_n.astype(jnp.bfloat16).reshape(
+                                            cfgs.tiles.tile_m // 8, 8, col_size
+                                        )
+                                        * _ps8[None, :, :]
+                                    ).reshape(cfgs.tiles.tile_m, col_size)
+                                else:
+                                    tiled_out_ref[:, s_n:e_n] = (
+                                        acc_n.astype(jnp.bfloat16)
+                                        * pnw_gs_bf16[
+                                            0:1, n_tile_offset + s_n : n_tile_offset + e_n
+                                        ]
+                                    )
                                 continue
                             if cfgs.rhs_cfgs.has_scale and gs_gate_ref is not None:
                                 acc_n = acc_n.astype(acc_ref.dtype) * gs_gate_val
@@ -2251,12 +2418,23 @@ def inner_kernel(
                                 )
                             out_bf16 = out_f32.astype(tiled_out_ref.dtype)
                             if pnw_full_bf16 is not None:
-                                out_bf16 = (
-                                    out_bf16
-                                    * pnw_full_bf16[
-                                        0:1, n_tile_offset + s_n : n_tile_offset + e_n
+                                if _use_4k_pnw8r:
+                                    _ps8_4k = pnw_full_bf16[
+                                        :, pl.ds(n_tile_offset + s_n, col_size)
                                     ]
-                                )
+                                    out_bf16 = (
+                                        out_bf16.reshape(
+                                            cfgs.tiles.tile_m // 8, 8, col_size
+                                        )
+                                        * _ps8_4k[None, :, :]
+                                    ).reshape(cfgs.tiles.tile_m, col_size)
+                                else:
+                                    out_bf16 = (
+                                        out_bf16
+                                        * pnw_full_bf16[
+                                            0:1, n_tile_offset + s_n : n_tile_offset + e_n
+                                        ]
+                                    )
                             tiled_out_ref[:, s_n:e_n] = out_bf16
                 return
 
