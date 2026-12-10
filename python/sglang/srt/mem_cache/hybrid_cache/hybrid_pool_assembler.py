@@ -1224,9 +1224,11 @@ def build_mamba_host_pool(
         draft_info.buffer_info.validate(layer_ids=draft_info.layer_ids)
         draft_buffer_infos.append(draft_info.buffer_info)
     memory = get_memory()
-    state_ratio = getattr(memory, "hicache_state_ratio", None)
-    if state_ratio is None:
-        state_ratio = memory.hicache_ratio
+    state_ratio = (
+        memory.hicache_ratio
+        if memory.hicache_state_ratio is None
+        else memory.hicache_state_ratio
+    )
     return MambaPoolHost(
         pool_info.buffer_info,
         state_ratio,

@@ -184,9 +184,11 @@ class TpuDmaMambaStrategy(hybrid_pool_assembler.MambaStrategy):
         from sglang_tpu.kv_pool_host import tpu_dma_mamba_pool_host_cls
 
         memory = get_memory()
-        state_ratio = getattr(memory, "hicache_state_ratio", None)
-        if state_ratio is None:
-            state_ratio = memory.hicache_ratio
+        state_ratio = (
+            memory.hicache_ratio
+            if memory.hicache_state_ratio is None
+            else memory.hicache_state_ratio
+        )
         return tpu_dma_mamba_pool_host_cls(memory.hicache_io_backend)(
             mamba_pool,
             state_ratio,

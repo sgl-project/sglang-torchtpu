@@ -614,6 +614,7 @@ class TestSplitDsaAndStateOffload(CustomTestCase):
             hicache_io_backend="raiden",
             hicache_size=0,
             hicache_ratio=2,
+            hicache_state_ratio=None,
             hicache_mem_layout="page_first_fused",
             hicache_write_policy="write_through",
             hicache_host_memory_mode=None,
