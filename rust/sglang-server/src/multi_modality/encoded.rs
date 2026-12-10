@@ -246,6 +246,7 @@ fn feature_bytes(data: &TensorData) -> &[u8] {
         TensorData::F32(values) => bytemuck::cast_slice(values),
         TensorData::I64(values) => bytemuck::cast_slice(values),
         TensorData::Bf16(values) => bytemuck::cast_slice(values),
+        TensorData::U8(values) => values,
     }
 }
 
@@ -270,6 +271,7 @@ impl MmEncodedItem {
             TensorData::F32(_) => "f32",
             TensorData::I64(_) => "i64",
             TensorData::Bf16(_) => "bf16",
+            TensorData::U8(_) => "u8",
         };
         // A path-specific domain keeps different preprocessing implementations
         // separate; the raw bytes are never copied into the metadata buffer.
@@ -335,11 +337,25 @@ mod tests {
             .insert("image_grid_thw".into(), MmMetaValue::Ints(vec![1, 1, 4]));
         assert_ne!(original, changed.hash_identity().unwrap());
         let mut changed = item();
-        // Same bytes and shape, but a different element type.
-        changed.feature.data = TensorData::I64(vec![0, 0, 0, 0]);
-        let first = changed.hash_identity().unwrap();
-        changed.feature.data = TensorData::F32(vec![0.0; 8]);
-        assert_ne!(first, changed.hash_identity().unwrap());
+        // Same bytes and shape, but a different element type: every dtype's
+        // identity differs from every other's.
+        let identities: Vec<[u8; 32]> = [
+            TensorData::I64(vec![0; 4]),
+            TensorData::F32(vec![0.0; 8]),
+            TensorData::Bf16(vec![0; 16]),
+            TensorData::U8(vec![0; 32]),
+        ]
+        .into_iter()
+        .map(|data| {
+            changed.feature.data = data;
+            changed.hash_identity().unwrap()
+        })
+        .collect();
+        for (i, a) in identities.iter().enumerate() {
+            for b in &identities[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
 
         // A processor holding the feature's digest derives the same identity
         // without reading the feature again, and the digest is load-bearing.
