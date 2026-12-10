@@ -371,6 +371,7 @@ class TestSWAWindowPage(CustomTestCase):
 
         kv = SimpleNamespace(
             req_pool_idx=0,
+            cache_protected_len=0,
             get_evicted_seqlen=lambda sub_pool: evicted,
             window_dead_lo=lambda page_size: dead_lo,
         )

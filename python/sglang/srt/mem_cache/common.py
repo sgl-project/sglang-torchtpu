@@ -505,8 +505,12 @@ def _release_overallocated_kv_indices(
         # The row's own release returns the full page that start_p was rounded
         # up through, but only the window pages up to the owned end: give back
         # the live window pages between the owned end and that full-page
-        # boundary, outside the span retirement already returned.
-        lo = ceil_align(start_p_owned, window_page_size)
+        # boundary, outside the span retirement already returned. Rows under
+        # cache_protected_len belong to the tree: a strip-thinking retraction
+        # owns less than a re-prefill's checkpoint protected.
+        lo = ceil_align(
+            max(start_p_owned, req.kv.cache_protected_len), window_page_size
+        )
         hi = min(start_p, end_p)
         dead_lo = req.kv.window_dead_lo(window_page_size)
         dead_hi = max(req.kv.get_evicted_seqlen(BaseSWAKVPool.WINDOW_SUB_POOL), dead_lo)

@@ -30,8 +30,10 @@ from test_swa_keep_prefill_chunk_windows import (
 )
 
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.common import release_kv_cache
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.components.swa import SWAComponent
+from sglang.srt.runtime_context import get_serving
 from sglang.test.tree_slots import tree_slots_of
 
 SWA_PAGE = PAGE // 4
@@ -108,6 +110,35 @@ class TestSWAWindowPageRadix(unittest.TestCase):
             self.assertEqual(got, want[lo:n], f"warm window at {k} == cold")
             self.assertNotIn(POISON, got)
         w.cache.sanity_check()
+
+    def test_strip_thinking_release_leaves_tree_window_rows(self):
+        """A strip-thinking retraction owns only the prompt, less than its
+        re-prefill's checkpoint protected inside the same tree page: the tail
+        release must not free the tree's window rows past the prompt."""
+        w = _world()
+        full0 = w.allocator.full_available_size()
+        swa0 = w.allocator.swa_available_size()
+        prompt, outputs = _tokens(11, 26), _tokens(12, 10)
+        with get_serving().override(strip_thinking_cache=True):
+            req = w.admit(prompt, BIG_CHUNK, outputs=outputs)
+            req.reasoning_tokens = len(outputs)
+            self.assertEqual(req.kv.cache_protected_len, 2 * PAGE)
+            self.assertEqual(req.owned_kv_len(), len(prompt))
+            with w._env():
+                release_kv_cache(req, w.cache, checkpoint=False)
+        w.poison_free_swa()
+        seq = (prompt + outputs)[: 2 * PAGE]
+        match = w.match(seq + _tokens(13, PAGE))
+        self.assertEqual(match.device_prefix_len, 2 * PAGE)
+        got = w.swa_values(w.device_indices(match).to(torch.int64))
+        tail = range(2 * PAGE - SWA_PAGE, 2 * PAGE)
+        self.assertNotIn(POISON, [got[p] for p in tail])
+        self.assertEqual(
+            [got[p] for p in tail], [_bf16(kv_value(seq[p], p)) for p in tail]
+        )
+        w.evict(swa_tokens=10**6, full_tokens=10**6)
+        self.assertEqual(w.allocator.full_available_size(), full0)
+        self.assertEqual(w.allocator.swa_available_size(), swa0)
 
     def test_recurrent_state_tree_is_refused(self):
         """Finish rounds the window cursor past a state checkpoint's window."""
