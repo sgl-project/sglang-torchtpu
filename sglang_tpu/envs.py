@@ -836,6 +836,11 @@ class TpuEnvs:
     # about twice the shard and allocates and frees shard-sized blocks before the KV
     # pool is sized). Same shard contents.
     SGLANG_TPU_DSV41_ENGRAM_HBM_HOST_ASSEMBLE = EnvBool(False)
+    # With every Engram layer in HBM and the n-gram history on the device, no host
+    # row is read after the boot self-test: free the shared host tables' pages
+    # once every rank has uploaded its shards. Weight reload and export are refused
+    # afterwards.
+    SGLANG_TPU_DSV41_ENGRAM_HBM_RELEASE_HOST_TABLES = EnvBool(False)
     # Engram glue: identity column tables as reshapes, the per-rank row range as
     # a lookup operand, and the gate's q * k weight product kept as a load-time
     # buffer. Same outputs.

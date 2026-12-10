@@ -1068,6 +1068,20 @@ def prepare_engram_hbm(model) -> None:
             "SGLANG_TPU_DSV41_ENGRAM_HBM uploads from the shared host Engram tables "
             "(SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT=shared)"
         )
+    released = sorted(
+        index
+        for index, embedding in embeddings.items()
+        if getattr(embedding, "tpu_host_released", False)
+    )
+    if released:
+        # A later (partial) weight load reruns this; the host rows are zeros now.
+        # Online updates are refused earlier (_derived_weight_cache_error); this
+        # catches any load path that skips that preflight.
+        raise RuntimeError(
+            "Engram host tables of layers "
+            f"{released} were released (SGLANG_TPU_DSV41_ENGRAM_HBM_RELEASE_HOST_TABLES); "
+            "reloading weights needs a restart without it"
+        )
     engrams = {
         layer.engram.layer_hash_index: layer.engram
         for layer in model.model.layers
@@ -1098,6 +1112,166 @@ def prepare_engram_hbm(model) -> None:
         hash_indices,
         total / 2**30,
     )
+    release_host_tables(embeddings, hash_indices)
+
+
+def _rss_gib() -> float:
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 2**20
+    except OSError:
+        pass
+    return float("nan")
+
+
+def _punch_hole(fd: int, nbytes: int) -> None:
+    """Free a shared memfd's pages for every process mapping it; the mappings stay
+    valid (reads see zeros)."""
+    import ctypes
+
+    falloc_fl_keep_size, falloc_fl_punch_hole = 0x01, 0x02
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.fallocate.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_long, ctypes.c_long)
+    rc = libc.fallocate(fd, falloc_fl_punch_hole | falloc_fl_keep_size, 0, nbytes)
+    if rc != 0:
+        raise OSError(
+            ctypes.get_errno(), "fallocate(PUNCH_HOLE) on the Engram host table"
+        )
+
+
+def release_host_tables(embeddings: dict, hbm_indices) -> int:
+    """SGLANG_TPU_DSV41_ENGRAM_HBM_RELEASE_HOST_TABLES: free the shared host Engram
+    tables after the upload. Needs every layer in HBM and the device-owned history
+    (no host row is staged then); the embeddings are marked so a host-row lookup
+    raises instead of reading zeros. Returns the bytes released."""
+    import mmap
+
+    from sglang_tpu.envs import envs as tpu_envs
+
+    global _RELEASED_REASON
+    if not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_RELEASE_HOST_TABLES.get():
+        return 0
+    if set(hbm_indices) != set(embeddings):
+        raise ValueError(
+            "SGLANG_TPU_DSV41_ENGRAM_HBM_RELEASE_HOST_TABLES needs every Engram layer in "
+            f"HBM (SGLANG_TPU_DSV41_ENGRAM_HBM=all); HBM layers {sorted(hbm_indices)}, "
+            f"host tables {sorted(embeddings)}"
+        )
+    if not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY.get():
+        raise ValueError(
+            "SGLANG_TPU_DSV41_ENGRAM_HBM_RELEASE_HOST_TABLES needs "
+            "SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY=1 (no host rows are staged then)"
+        )
+    before = _rss_gib()
+    released = 0
+    for index in sorted(embeddings):
+        embedding = embeddings[index]
+        table = getattr(embedding, "host_table", None)
+        if table is None:
+            continue
+        # Every rank of the node has uploaded and self-tested its shards.
+        table.group.barrier()
+        try:
+            import torch
+
+            torch.cuda.cudart().cudaHostUnregister(table.bytes.data_ptr())
+        except Exception:  # noqa: BLE001 - a no-op or absent pin keeps the pages
+            pass
+        # Refuse writes before the first page goes (a failed punch may leave some).
+        _RELEASED_REASON = _RELEASED_UPDATE_REFUSAL
+        if table.fd is not None:
+            _punch_hole(table.fd, table.nbytes)
+        else:
+            table.mm.madvise(mmap.MADV_DONTNEED)
+        embedding.tpu_host_released = True
+        # weight / scale still reference the punched pages (zeros); the HBM shards
+        # are not persistent buffers.
+        embedding._weight_export_error = (
+            "Weight export is not supported with "
+            "SGLANG_TPU_DSV41_ENGRAM_HBM_RELEASE_HOST_TABLES: the host Engram tables "
+            "were released. Restart without it to export weights."
+        )
+        # Online weight updates are refused before any write (the updaters'
+        # preflight): a reload would land in the released tables.
+        embedding._derived_weight_cache_error = _RELEASED_UPDATE_REFUSAL
+        released += table.nbytes
+    logger.info(
+        "DSV4.1 Engram HBM: released the host Engram tables (%.2f GiB); this rank's "
+        "RSS %.2f -> %.2f GiB",
+        released / 2**30,
+        before,
+        _rss_gib(),
+    )
+    return released
+
+
+# Set once this process released its host Engram tables: every weight write
+# (target or draft selector; the DSpark draft shares target weights) is refused.
+_RELEASED_REASON: str | None = None
+
+_RELEASED_UPDATE_REFUSAL = (
+    "Online weight updates are not supported with "
+    "SGLANG_TPU_DSV41_ENGRAM_HBM_RELEASE_HOST_TABLES: the host Engram tables "
+    "were released. Restart without it to update weights."
+)
+
+
+def refuse_updates_after_release(original, model=None):
+    """AROUND weight_updater._unsupported_derived_weight_cache_error.
+
+    Why: once the host Engram tables are released no weight write can be
+         undone (a reload re-prepares from zeroed rows), and the preflight scans
+         only the selected model: a draft selector misses the target's
+         released embeddings although the draft shares target weights.
+    How: AROUND the preflight every online update path and the update session
+         call before writing: the release error for any model in this process.
+    Upstream PR or issue: not filed (DSV4.1 TPU Engram HBM host release).
+    Remove when: the preflight accepts a process-wide refusal."""
+    if _RELEASED_REASON is not None:
+        return _RELEASED_REASON
+    return original(model)
+
+
+def refuse_writes_after_release(*args, **kwargs):
+    """BEFORE WeightChecker._reset_tensors and weight_updater._model_load_weights_direct.
+
+    Why: both write parameters in place without the preflight (the checker's
+         reset randomizes every tensor of the selected model, target or draft).
+    How: BEFORE either raises the release error once this process released its
+         tables.
+    Upstream PR or issue: not filed (DSV4.1 TPU Engram HBM host release).
+    Remove when: both writers check _unsupported_derived_weight_cache_error."""
+    if _RELEASED_REASON is not None:
+        raise RuntimeError(_RELEASED_REASON)
+
+
+def release_hook_specs():
+    """Registered only with SGLANG_TPU_DSV41_ENGRAM_HBM_RELEASE_HOST_TABLES on."""
+    from sglang.srt.plugins.hook_registry import HookType
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_RELEASE_HOST_TABLES.get():
+        return []
+    updater = "sglang.srt.model_executor.model_runner_components.weight_updater."
+    return [
+        (
+            updater + "_unsupported_derived_weight_cache_error",
+            refuse_updates_after_release,
+            HookType.AROUND,
+        ),
+        (
+            updater + "_model_load_weights_direct",
+            refuse_writes_after_release,
+            HookType.BEFORE,
+        ),
+        (
+            "sglang.srt.model_executor.weight_checker.WeightChecker._reset_tensors",
+            refuse_writes_after_release,
+            HookType.BEFORE,
+        ),
+    ]
 
 
 def tpu_dsv41_prepare_engram_hbm_after_load(result, model, weights, is_nextn=False):

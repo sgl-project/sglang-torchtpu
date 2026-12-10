@@ -313,3 +313,162 @@ def test_attach_shard_reads_host_assemble_env(monkeypatch):
             )
     # The assembled upload builds its host shard through upload_shard itself (None).
     assert seen == [False, True, None]
+
+
+class _Group:
+    def __init__(self):
+        self.barriers = 0
+
+    def barrier(self):
+        self.barriers += 1
+
+
+@pytest.fixture(autouse=True)
+def _clear_release_flag():
+    """The release refusal is process-wide; tests must not leak it."""
+    yield
+    from sglang_tpu.models.deepseek_v41 import engram_hbm
+
+    engram_hbm._RELEASED_REASON = None
+
+
+def _host_table(nbytes):
+    import mmap
+    from types import SimpleNamespace
+
+    fd = os.memfd_create("engram_release_test", 0)
+    os.ftruncate(fd, nbytes)
+    mm = mmap.mmap(fd, nbytes, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+    mm[:] = b"\x07" * nbytes
+    return SimpleNamespace(
+        fd=fd,
+        mm=mm,
+        nbytes=nbytes,
+        group=_Group(),
+        bytes=torch.frombuffer(mm, dtype=torch.uint8),
+    )
+
+
+def test_release_host_tables_frees_pages_and_guards():
+    from types import SimpleNamespace
+
+    from sglang_tpu.models.deepseek_v41 import engram_hbm, engram_host
+
+    nbytes = 1 << 20
+    embs = {i: SimpleNamespace(host_table=_host_table(nbytes)) for i in (0, 1)}
+    assert os.fstat(embs[0].host_table.fd).st_blocks > 0
+    # Env off: nothing happens.
+    with tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_RELEASE_HOST_TABLES.override(False):
+        assert engram_hbm.release_host_tables(embs, (0, 1)) == 0
+    assert os.fstat(embs[0].host_table.fd).st_blocks > 0
+    with tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_RELEASE_HOST_TABLES.override(True):
+        # A host-resident layer, or a host-side history, refuses.
+        with tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY.override(True):
+            with pytest.raises(ValueError, match="every Engram layer in HBM"):
+                engram_hbm.release_host_tables(embs, (0,))
+        with tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY.override(False):
+            with pytest.raises(ValueError, match="DEVICE_HISTORY"):
+                engram_hbm.release_host_tables(embs, (0, 1))
+        assert os.fstat(embs[0].host_table.fd).st_blocks > 0
+        with tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY.override(True):
+            assert engram_hbm.release_host_tables(embs, (0, 1)) == 2 * nbytes
+    for e in embs.values():
+        assert e.tpu_host_released is True
+        assert e.host_table.group.barriers == 1
+        assert os.fstat(e.host_table.fd).st_blocks == 0  # pages freed
+        assert e.host_table.bytes[123].item() == 0  # mapping still valid
+    # A released layer never serves host rows; its HBM path is unaffected.
+    emb = SimpleNamespace(
+        dim=256, mxfp4=False, tpu_hash_index=0, tpu_hbm_op=None, tpu_host_released=True
+    )
+    ids = engram_host.local_row_ids(6, 1, 24, "cpu")[:, 0]
+    with pytest.raises(RuntimeError, match="released"):
+        engram_host.staged_lookup(emb, ids, (torch.zeros(6 * 1584, dtype=torch.int32),))
+    calls = []
+    emb.tpu_hbm_op = lambda h, t, s, op: (
+        calls.append(1) or torch.zeros(h.shape[0] * 1584, dtype=torch.int32)
+    )
+    emb.tpu_hbm_table = emb.tpu_hbm_scales = None
+    emb.tpu_hbm_rank = torch.zeros((1, 1), dtype=torch.int32)
+    with tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_MAX_TOKENS.override(64):
+        out = engram_host.staged_lookup(
+            emb, ids, (torch.zeros(6 * 24, dtype=torch.int32),)
+        )
+    assert calls and out.shape[0] == 6
+
+
+def test_released_tables_refuse_reload_and_export():
+    """After the release the host rows are zeros: every weight write (online
+    updates, direct loads, the weight checker's reset; target or draft) is
+    refused before it writes, a later weight load must not re-prepare (its
+    sentinel check would compare zeros with zeros), and a weight export must
+    refuse instead of saving them."""
+    from types import SimpleNamespace
+    from unittest import mock
+
+    from sglang.srt.model_executor.model_runner_components import weight_exporter
+    from sglang_tpu.models.deepseek_v41 import engram_hbm, engram_host
+
+    nbytes = 1 << 16
+    embs = {
+        i: torch.nn.Module() for i in (0, 1)
+    }  # real modules: the exporter walks .modules()
+    for e in embs.values():
+        e.host_table = _host_table(nbytes)
+    with tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_RELEASE_HOST_TABLES.override(True):
+        with tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY.override(True):
+            engram_hbm.release_host_tables(embs, (0, 1))
+    model = torch.nn.ModuleDict({str(i): e for i, e in embs.items()})
+    exporter = SimpleNamespace(get_model=lambda: model)
+    reason = weight_exporter.WeightExporter._weight_export_unsupported_reason(exporter)
+    assert reason is not None and "RELEASE_HOST_TABLES" in reason
+    # Online updates are refused by the updaters' preflight, before any write.
+    from sglang.srt.model_executor.model_runner_components.weight_updater import (
+        _unsupported_derived_weight_cache_error,
+    )
+
+    reason = _unsupported_derived_weight_cache_error(model)
+    assert reason is not None and "RELEASE_HOST_TABLES" in reason
+    # Every writer is refused process-wide, target or draft selector (the draft
+    # holds no released marker but shares target weights), before any write.
+    with tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_RELEASE_HOST_TABLES.override(False):
+        assert engram_hbm.release_hook_specs() == []
+    with tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_RELEASE_HOST_TABLES.override(True):
+        specs = engram_hbm.release_hook_specs()
+    from sglang.srt.model_executor.model_runner_components import weight_updater as wu
+    from sglang.srt.model_executor.weight_checker import WeightChecker
+    from sglang.srt.plugins.hook_registry import _wrap_fn
+
+    draft = torch.nn.Module()
+    draft.w = torch.nn.Parameter(torch.ones(3), requires_grad=False)
+    targets = {}
+    for target, hook, kind in specs:
+        owner = WeightChecker if "WeightChecker" in target else wu
+        name = target.rsplit(".", 1)[1]
+        targets[name] = _wrap_fn(getattr(owner, name), hook, kind)
+    assert set(targets) == {
+        "_unsupported_derived_weight_cache_error",
+        "_model_load_weights_direct",
+        "_reset_tensors",
+    }
+    assert "RELEASE_HOST_TABLES" in targets["_unsupported_derived_weight_cache_error"](
+        draft
+    )
+    with pytest.raises(RuntimeError, match="RELEASE_HOST_TABLES"):
+        targets["_model_load_weights_direct"](draft, [("w", torch.zeros(3))])
+    checker = SimpleNamespace(
+        _get_model=lambda: draft,
+        _model_state=lambda: list(draft.named_parameters()),
+    )
+    with pytest.raises(RuntimeError, match="RELEASE_HOST_TABLES"):
+        targets["_reset_tensors"](checker)
+    assert torch.equal(draft.w, torch.ones(3))  # nothing was written
+    with (
+        mock.patch.object(engram_hbm, "check_mode_from_env", return_value="all"),
+        mock.patch.object(engram_hbm, "_parallel_ranks", return_value=(1, 0)),
+        mock.patch.object(
+            engram_host, "shared_host_embeddings", return_value=list(embs.items())
+        ),
+    ):
+        with pytest.raises(RuntimeError, match="released"):
+            engram_hbm.prepare_engram_hbm(SimpleNamespace())

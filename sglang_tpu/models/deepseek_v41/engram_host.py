@@ -1720,6 +1720,11 @@ def staged_lookup(embedding, indices, staged) -> torch.Tensor:
         # A late-layer tail selects rows of the last layers only, never these.
         assert packed.numel() == tokens * row_words, "HBM Engram rows were sliced"
         return unpack_rows(packed, tokens=tokens, heads=heads, dim=dim, mxfp4=mxfp4)
+    if getattr(embedding, "tpu_host_released", False):
+        raise RuntimeError(
+            "Engram host table was released (SGLANG_TPU_DSV41_ENGRAM_HBM_RELEASE_HOST_TABLES) "
+            f"but a {tokens}-token batch needs host-staged rows"
+        )
     packed = staged[embedding.tpu_hash_index]
     if packed.numel() != tokens * row_words:
         # A late-layer tail (or other row selection) sliced dim 0 of local_row_ids.

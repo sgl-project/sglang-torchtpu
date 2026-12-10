@@ -370,6 +370,19 @@ tpu_dsv41_dspark_prepare_markov_after_load (markov_shard.py)
   Upstream PR or issue: not filed.
   Remove when: core shards the Markov drafts under attention DP.
 
+engram_hbm.release_hook_specs (engram_hbm.py)
+  (registered only with SGLANG_TPU_DSV41_ENGRAM_HBM_RELEASE_HOST_TABLES=1)
+  Why: after the host Engram tables are released no weight write can be
+       undone, and the update preflight scans only the selected model (a draft
+       selector misses the target's released embeddings it shares).
+  How: AROUND weight_updater._unsupported_derived_weight_cache_error returns the
+       release error for any model once this process released its tables;
+       BEFORE weight_updater._model_load_weights_direct and
+       WeightChecker._reset_tensors (writers that skip the preflight) raise it.
+  Upstream PR or issue: not filed (DSV4.1 TPU Engram HBM host release).
+  Remove when: the preflight accepts a process-wide refusal and both writers
+       check it.
+
 tpu_dsv41_prepare_engram_hbm_after_load (engram_hbm.py)
   (registered only with SGLANG_TPU_DSV41_ENGRAM_HBM other than "off")
   Why: the host Engram path packs every layer's rows on the host each step; a
@@ -1516,6 +1529,12 @@ def tpu_dsv41_fused_oproj_wo_b(original, attn, o, defer_all_reduce: bool = False
     return project_wo_b(original, attn, o, defer_all_reduce)
 
 
+def _engram_release_hook_specs():
+    from sglang_tpu.models.deepseek_v41.engram_hbm import release_hook_specs
+
+    return release_hook_specs()
+
+
 def fused_oproj_hook_specs():
     """The fused output projection, only when SGLANG_TPU_DSV41_FUSED_OPROJ=1 (target)
     or SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ=1 (DSpark draft, prepared at load and
@@ -1984,6 +2003,7 @@ def hook_specs():
         *decoder_replay_sync.hook_specs(),
         *fused_oproj_hook_specs(),
         *tp8_wo_a_hook_specs(),
+        *_engram_release_hook_specs(),
         *engram_columns_hook_specs(),
         *engram_tp8_split_hook_specs(),
         *engram_prefill_gate_hook_specs(),
