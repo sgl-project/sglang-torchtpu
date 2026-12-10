@@ -242,3 +242,74 @@ def test_attach_shard_fp8_bytes_refuse_sc_gather():
             device="cpu",
             build_op=lambda *key: "op",
         )
+
+
+@pytest.mark.parametrize("words,packed", [(False, False), (True, False), (True, True)])
+def test_host_assembled_upload_equals_chunked_upload(words, packed, monkeypatch):
+    """SGLANG_TPU_DSV41_ENGRAM_HBM_HOST_ASSEMBLE: the shard is built on the host and
+    each array crosses to the device once (one .to per array), with the chunked
+    upload's exact contents."""
+    from sglang_tpu.models.deepseek_v41 import engram_hbm
+
+    embed = _fp8_embed(rows=200)
+    plan = engram_hbm.plan_shards((0, 50, 120, 200), 2)
+    for rank in range(2):
+        want = engram_hbm.upload_shard(
+            embed.weight,
+            embed.scale,
+            plan=plan,
+            rank=rank,
+            device="cpu",
+            chunk_bytes=1000,
+            packed=packed,
+            fp8_words=words,
+        )
+        moves = []
+        real_to = torch.Tensor.to
+
+        def counting_to(self, *args, **kwargs):
+            moves.append(args[0] if args else kwargs.get("device"))
+            return real_to(self, *args, **kwargs)
+
+        monkeypatch.setattr(torch.Tensor, "to", counting_to)
+        got = engram_hbm.upload_shard(
+            embed.weight,
+            embed.scale,
+            plan=plan,
+            rank=rank,
+            device="cpu",
+            chunk_bytes=1000,
+            packed=packed,
+            fp8_words=words,
+            host_assemble=True,
+        )
+        monkeypatch.setattr(torch.Tensor, "to", real_to)
+        assert moves == ["cpu", "cpu"], moves
+        for a, b in zip(got, want):
+            assert a.dtype == b.dtype and a.shape == b.shape and torch.equal(a, b)
+
+
+def test_attach_shard_reads_host_assemble_env(monkeypatch):
+    from sglang_tpu.models.deepseek_v41 import engram_hbm
+
+    seen = []
+    real = engram_hbm.upload_shard
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get("host_assemble"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(engram_hbm, "upload_shard", spy)
+    for flag in (False, True):
+        with tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_HOST_ASSEMBLE.override(flag):
+            engram_hbm.attach_shard(
+                _fp8_embed(),
+                hash_index=0,
+                column_bounds=(0, 20, 40, 60),
+                world=2,
+                rank=0,
+                device="cpu",
+                build_op=lambda *key: "op",
+            )
+    # The assembled upload builds its host shard through upload_shard itself (None).
+    assert seen == [False, True, None]

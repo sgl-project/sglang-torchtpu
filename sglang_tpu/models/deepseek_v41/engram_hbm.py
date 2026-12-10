@@ -142,6 +142,7 @@ def upload_shard(
     chunk_bytes: int = _UPLOAD_CHUNK_BYTES,
     packed: bool = False,
     fp8_words: bool = False,
+    host_assemble: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Rank's rows of the full host table (FP8 [N, dim] or MXFP4 [N, dim / 2],
     E8M0 [N, dim / block]), copied in bounded chunks: FP8 as device uint8
@@ -151,7 +152,22 @@ def upload_shard(
     ``packed`` (word shards only): the same words laid out ``packed_shape``
     (several rows per 128-lane row), the same bytes in row-major order.
     ``fp8_words`` (SGLANG_TPU_DSV41_ENGRAM_HBM_FP8_WORDS): an FP8 table as int32
-    words like MXFP4, bitcast on the host."""
+    words like MXFP4, bitcast on the host. ``host_assemble``
+    (SGLANG_TPU_DSV41_ENGRAM_HBM_HOST_ASSEMBLE): the shard is built on the host
+    and each array moves to ``device`` in one transfer (no device slice copies)."""
+    if host_assemble:
+        table, scales = upload_shard(
+            weight,
+            scale,
+            plan=plan,
+            rank=rank,
+            device="cpu",
+            mxfp4=mxfp4,
+            chunk_bytes=chunk_bytes,
+            packed=packed,
+            fp8_words=fp8_words,
+        )
+        return table.to(device), scales.to(device)
     words = mxfp4 or fp8_words
     if packed and not words:
         raise ValueError(
@@ -845,6 +861,7 @@ def attach_shard(
         mxfp4=mxfp4,
         packed=packed,
         fp8_words=fp8_words,
+        host_assemble=bool(tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_HOST_ASSEMBLE.get()),
     )
     embedding.register_buffer("tpu_hbm_table", table, persistent=False)
     embedding.register_buffer("tpu_hbm_scales", scales, persistent=False)

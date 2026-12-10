@@ -830,6 +830,12 @@ class TpuEnvs:
     # return exchange at every token count, and the packed layout, SparseCore
     # gather, spread pad and glue fuse become available to FP8. Same bytes out.
     SGLANG_TPU_DSV41_ENGRAM_HBM_FP8_WORDS = EnvBool(False)
+    # Build each HBM Engram shard on the host and move each array to the device in
+    # one transfer, instead of chunked copies into slices of a device table (TorchTPU
+    # lowers each slice copy as a full-size as_strided_inverse, so the upload peaks at
+    # about twice the shard and allocates and frees shard-sized blocks before the KV
+    # pool is sized). Same shard contents.
+    SGLANG_TPU_DSV41_ENGRAM_HBM_HOST_ASSEMBLE = EnvBool(False)
     # Engram glue: identity column tables as reshapes, the per-rank row range as
     # a lookup operand, and the gate's q * k weight product kept as a load-time
     # buffer. Same outputs.
