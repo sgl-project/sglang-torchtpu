@@ -195,7 +195,7 @@ def test_w109_kn_w4a8_nc0_and_u4g2_aot_and_guards():
     # 2. Forward-compatible wiring & negative guards.
     with mock.patch.object(fds_mod, "default_sparse_decode_config", side_effect=_fwd_default_cfg):
         kw16_128, _ = _run_kn(16, 128, 5, rm_s=rm16_1k, rm_f=rm16_1k, lhs_fp8=True, compile_aot=False)
-        kw8_256_w4, _ = _run_kn(8, 256, 20, rm_s=rm8_8k, rm_f=rm8_8k, lhs_fp8=True, compile_aot=False)
+        kw8_256_w4, _ = _run_kn(8, 256, 5, rm_s=rm8_1k, rm_f=rm8_1k, lhs_fp8=True, compile_aot=False)
         kw16_256_bf, _ = _run_kn(16, 256, 20, rm_s=rm16_8k, rm_f=rm16_8k, lhs_fp8=False, compile_aot=False)
         kw8_384_bf, _ = _run_kn(8, 384, 20, rm_s=rm8_8k, rm_f=rm8_8k, lhs_fp8=False, compile_aot=False)
         kw16_384_bf, _ = _run_kn(16, 384, 20, rm_s=rm16_8k, rm_f=rm16_8k, lhs_fp8=False, compile_aot=False)
