@@ -717,3 +717,23 @@ def test_split_hooks_only_with_the_flag():
             mod, _, cls = mod.rpartition(".")
             obj = getattr(importlib.import_module(mod), cls)
         assert callable(getattr(obj, attr))
+
+
+@pytest.mark.parametrize(
+    "parallel, match",
+    [
+        (SimpleNamespace(attn_tp_size=2, pp_size=1), "attention TP 1"),
+        (SimpleNamespace(attn_tp_size=1, pp_size=2), "pipeline parallelism off"),
+    ],
+)
+def test_split_guard_refuses_unsupported_topologies(parallel, match):
+    """The guard's step failure and shutdown are per scheduler: it serves one
+    scheduler per attention-DP rank (attention TP 1) without pipeline stages."""
+    policy = _policy(_core())
+    staging = SimpleNamespace(buckets=(8,), null_rows=lambda b: None)
+    with (
+        tpu_envs.SGLANG_TPU_DSV41_ENGRAM_SPLIT_GUARD.override(True),
+        mock.patch.object(cp, "get_parallel", lambda: parallel),
+    ):
+        with pytest.raises(ValueError, match=match):
+            policy._split_guard(staging)

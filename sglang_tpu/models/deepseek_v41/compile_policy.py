@@ -1544,6 +1544,8 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
             # Decided at the first call (warmup), once buckets and shards exist.
             staged = self._split_staging(core, cut)
             if staged is None:  # phase 1: the tail reads the cut layer from HBM
+                if tpu_envs.SGLANG_TPU_DSV41_ENGRAM_SPLIT_GUARD.get():
+                    _log_guard_inert(self.name)
                 call_head(*args, **kwargs)
                 return call_tail(*args, **kwargs)
             staging, index = staged
@@ -1698,6 +1700,13 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
                 "SGLANG_TPU_DSV41_ENGRAM_SPLIT_GUARD serves attention TP 1 (one "
                 "scheduler per attention-DP rank) only; got attention TP "
                 f"{get_parallel().attn_tp_size}"
+            )
+        if get_parallel().pp_size != 1:
+            # The guard's step failure and shutdown are per scheduler; a pipeline
+            # stage's peers would not see them.
+            raise ValueError(
+                "SGLANG_TPU_DSV41_ENGRAM_SPLIT_GUARD needs pipeline parallelism off; "
+                f"got pp_size {get_parallel().pp_size}"
             )
         for bucket in staging.buckets:
             staging.null_rows(bucket)
@@ -1864,6 +1873,15 @@ def _split_cut_layer(policy) -> int | None:
     if len(engram_layers) < 2:
         return None
     return engram_layers[-1]
+
+
+@functools.cache
+def _log_guard_inert(name: str) -> None:
+    """SPLIT_GUARD is set but the cut layer is read from HBM (no host staging):
+    nothing for the guard to do."""
+    logger.info(
+        "[tpu] site=engram_split_guard used=False graph=%s why=no_host_staging", name
+    )
 
 
 @functools.cache

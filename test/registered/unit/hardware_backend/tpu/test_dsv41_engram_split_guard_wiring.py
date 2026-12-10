@@ -484,3 +484,67 @@ def test_an_exhausted_bucket_is_persistent_at_once(caplog):
     assert sched.gracefully_exit is True
     g.register(None)
     hooks._PENDING_SHUTDOWN[0] = None
+
+
+def test_one_ranks_guard_shutdown_stops_every_dp_rank_at_one_boundary(monkeypatch):
+    """Process-local guard state, cluster-wide stop: rank 3's persistent failure
+    sets only its own gracefully_exit (guarded_ingest_requests, top of the
+    iteration); that iteration's MLP-sync gather carries the vote
+    (DPShutdownVote via the real SchedulerDPAttnAdapter.prepare_mlp_sync_batch) and every
+    other DP rank runs Scheduler.handle_peer_shutdown in the same gather, so all
+    8 leave the event loop at the same step boundary. This is the path the A6
+    v1 TPU fault-injection runs showed on all 8 ranks ("Scheduler exiting with
+    its DP peers"); the v13 guard and shutdown wiring is unchanged from them."""
+    from sglang.srt.managers import scheduler as core_scheduler
+    from sglang.srt.managers.scheduler_components import dp_attn
+
+    hooks = _hooks()
+    world = 8
+    scheds = [Scheduler([]) for _ in range(world)]
+    # Rank 3's guard reached its persistent count; the hook's state is per process,
+    # so only rank 3's process holds a pending shutdown.
+    hooks._PENDING_SHUTDOWN[0] = (7, "3 consecutive failing split steps on this rank")
+    hooks._SHUTDOWN_LOGGED[0] = False
+    hooks._OUTSTANDING.clear()
+    hooks.guarded_ingest_requests(lambda s: None, scheds[3])
+    hooks._PENDING_SHUTDOWN[0] = None
+    assert [s.gracefully_exit for s in scheds] == [r == 3 for r in range(world)]
+
+    # One MLP-sync gather: each rank's vote, OR-ed across ranks.
+    votes = [s.gracefully_exit for s in scheds]
+
+    def gather(*args, shutdown_vote=None, **kwargs):
+        shutdown_vote.any = any(votes)
+        return None
+
+    monkeypatch.setattr(dp_attn, "prepare_mlp_sync_batch_raw", gather)
+    monkeypatch.setattr(dp_attn, "cuda_graph_fully_disabled", lambda: True)
+    monkeypatch.setattr(dp_attn, "require_mlp_tp_gather", lambda **k: False)
+    monkeypatch.setattr(
+        dp_attn,
+        "get_schedule",
+        lambda: SimpleNamespace(disable_overlap_schedule=False),
+    )
+    monkeypatch.setattr(
+        dp_attn, "get_parallel", lambda: SimpleNamespace(dwdp_size=1, num_dp_ranks=8)
+    )
+    for rank, sched in enumerate(scheds):
+        adapter = object.__new__(dp_attn.SchedulerDPAttnAdapter)
+        for name, value in dict(
+            spec_algorithm=SimpleNamespace(
+                is_eagle=lambda: False, is_standalone=lambda: False
+            ),
+            model_runner=None,
+            offload_tags=set(),
+            sync_wait_carry=dp_attn.DPSyncWaitCarry(),
+            get_shutting_down=lambda s=sched: s.gracefully_exit,
+            on_peer_shutdown=lambda s=sched: (
+                core_scheduler.Scheduler.handle_peer_shutdown(s)
+            ),
+            get_drain_state=lambda: 0,
+            on_drain_rows=None,
+            shutdown_vote_sent=dp_attn.DPShutdownVoteSent(),
+        ).items():
+            object.__setattr__(adapter, name, value)
+        adapter.prepare_mlp_sync_batch(None)
+    assert all(s.gracefully_exit for s in scheds)
