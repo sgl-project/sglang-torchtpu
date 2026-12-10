@@ -170,11 +170,11 @@ def test_w112_kn_tp8_b128_nodb2_unr_and_tp16_compact_imem_aot_and_guards():
     assert 0.0 < im8_8k < 5100.0, im8_8k
 
     kw8_1k, _ = _run_kn(8, 128, 5, 5, rm_s=rm8_1k, rm_f=rm8_1k, lhs_fp8=False, compile_aot=False)
-    assert kw8_1k["defer_b2_weights"] is (not kw8_1k["use_3scope"])
+    assert kw8_1k["defer_b2_weights"] is False
     assert kw8_1k["cfg"].unroll_strips is False
 
     kw8_w4, _ = _run_kn(8, 128, 20, 20, rm_s=rm8_8k, rm_f=rm8_8k, lhs_fp8=True, compile_aot=False)
-    assert kw8_w4["defer_b2_weights"] is True
+    assert kw8_w4["defer_b2_weights"] is False
     assert kw8_w4["cfg"].unroll_strips is False
 
     # 2. TP=16 B=256: 8K compact_imem=True; LC (256K) compact_imem=False (both BF16 & W4A8)

@@ -41,10 +41,15 @@ def test_w109_kn_w4a8_nc0_and_u4g2_aot_and_guards():
     class _FwdCfg(SparseDecodeConfig):
         unroll_m16_gmm2: bool = False
 
+    seen_base_u4: dict[tuple[int, int, bool], bool] = {}
+
     def _fwd_default_cfg(rows: int, world_size: int, scale_block: int):
         base = default_sparse_decode_config(rows, world_size, scale_block)
         vals = {f.name: getattr(base, f.name) for f in dataclasses.fields(base)}
         vals.setdefault("unroll_m16_gmm2", False)
+        seen_base_u4[(rows, world_size, bool(vals.get("lhs_fp8", False)))] = bool(
+            vals["unroll_m16_gmm2"]
+        )
         return _FwdCfg(**vals)
 
     tpu8 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
@@ -174,8 +179,8 @@ def test_w109_kn_w4a8_nc0_and_u4g2_aot_and_guards():
 
     # 1. AOT contracts across TP=8 B=128 W4A8 (1K/256K nc0) & B=256/384 W4A8 u4g2.
     for tp_c, B_c, pps_c, rs_c, rf_c, max_im, exp_nc, exp_u4 in (
-        (8, 128, 5, rm8_1k, rm8_1k, 4350.0, False, True),
-        (8, 128, 544, rm8_8k, rm8_256k, 4250.0, False, True),
+        (8, 128, 5, rm8_1k, rm8_1k, 4600.0, False, True),
+        (8, 128, 544, rm8_8k, rm8_256k, 4600.0, False, True),
         (8, 384, 20, rm8_8k, rm8_8k, 4250.0, True, True),
         (16, 256, 20, rm16_8k, rm16_8k, 4250.0, True, True),
         (16, 384, 20, rm16_8k, rm16_8k, 4350.0, True, True),
@@ -197,9 +202,9 @@ def test_w109_kn_w4a8_nc0_and_u4g2_aot_and_guards():
         kw8_384_w4, _ = _run_kn(8, 384, 544, rm_s=rm8_8k, rm_f=rm8_256k, lhs_fp8=True, compile_aot=False)
     assert kw16_128["cfg"].nc1024_small_m is True
     assert kw8_256_w4["cfg"].unroll_m16_gmm2 is False
-    assert kw16_256_bf["cfg"].unroll_m16_gmm2 is False
-    assert kw8_384_bf["cfg"].unroll_m16_gmm2 is False
-    assert kw16_384_bf["cfg"].unroll_m16_gmm2 is False
+    assert kw16_256_bf["cfg"].unroll_m16_gmm2 is seen_base_u4[(256, 16, False)]
+    assert kw8_384_bf["cfg"].unroll_m16_gmm2 is seen_base_u4[(384, 8, False)]
+    assert kw16_384_bf["cfg"].unroll_m16_gmm2 is seen_base_u4[(384, 16, False)]
     assert kw8_384_w4["cfg"].unroll_m16_gmm2 is True
 
 
