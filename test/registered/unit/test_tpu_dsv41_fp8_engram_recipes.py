@@ -19,7 +19,12 @@ from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx import (  # noqa: E402
 
 PACKAGE = "benchmark.tpu.recipe.configs.deepseek_v41_flash_agx"
 # Variant -> (base recipe, expected mem_fraction_static).
-VARIANTS = {"c16": ("c16", 0.83), "c32": ("c32", 0.83), "c64": ("c64", 0.858)}
+VARIANTS = {
+    "c16": ("c16", 0.83),
+    "c32": ("c32", 0.83),
+    "c64": ("c64", 0.858),
+    "c128": ("c128", 0.849),
+}
 # The runtime env the FP8 variant adds, pinned literally so the test does not check the helper against itself.
 EXPECTED_FP8_ENV = {
     "SGLANG_TPU_DSV41_ENGRAM_HBM_FP8_WORDS": "1",
