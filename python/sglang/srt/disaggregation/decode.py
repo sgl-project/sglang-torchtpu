@@ -4251,7 +4251,27 @@ class SchedulerDisaggregationDecodeMixin:
         defer_prealloc = (
             envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get()
             and envs.SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION.get()
-        )
+        ) or os.environ.get("SGLANG_TPU_DEFER_PREALLOC", "0") == "1"
+        step_timing = os.environ.get("SGLANG_TPU_DECODE_STEP_TIMING", "0") == "1"
+        if step_timing:
+            _t_hist: dict[str, list[float]] = {
+                k: []
+                for k in (
+                    "prefetch",
+                    "ingest",
+                    "proc_q",
+                    "get_next",
+                    "run_batch",
+                    "prealloc_def",
+                    "war",
+                    "pop_proc",
+                    "sample",
+                    "total",
+                    "total_steady",
+                    "total_change",
+                )
+            }
+            _prev_bs = -1
 
         def pop_and_process():
             tmp_batch, tmp_result = self.result_queue.popleft()
@@ -4260,18 +4280,22 @@ class SchedulerDisaggregationDecodeMixin:
         while True:
             if self.gracefully_exit:
                 break
+            _t0 = time.perf_counter() if step_timing else 0.0
             self.increment_scheduler_iterations()
 
             # Pending rooms from the prior cycle can overlap request intake and
             # the tail of the in-flight decode graph.
             if not self.pause_state.paused:
                 self.disagg_decode_prealloc_queue.prefetch_prefill_dp_rank_queries()
+            _t1 = time.perf_counter() if step_timing else 0.0
             # Receive requests
             self.ingest_requests()
+            _t2 = time.perf_counter() if step_timing else 0.0
             if self.pause_state.paused:
                 self._record_scheduler_state_for_paused_engine()
                 continue
             prealloc_deferred = self.process_decode_queue(defer_prealloc=defer_prealloc)
+            _t3 = time.perf_counter() if step_timing else 0.0
 
             # overlap + spec + grammar is unsupported (would desync DP ranks).
             process_last_batch_early = self.should_process_last_batch_early(
@@ -4293,21 +4317,28 @@ class SchedulerDisaggregationDecodeMixin:
             self._flush_staging_scatters()
             if batch and self.kv_free_fence is not None:
                 self.kv_free_fence.on_batch_formed()
+            _t4 = time.perf_counter() if step_timing else 0.0
 
             # Launch the current batch
             if batch:
                 batch_result = self.run_batch(batch)
+                _t5 = time.perf_counter() if step_timing else 0.0
                 # Allocation may read page indices back to the host. Submit it
                 # before the scheduler's WAR wait, after launching this forward.
                 if prealloc_deferred:
                     self._preallocate_new_requests()
+                _t6 = time.perf_counter() if step_timing else 0.0
                 self._apply_war_barrier()
+                _t7 = time.perf_counter() if step_timing else 0.0
                 self.result_queue.append((batch.copy(), batch_result))
                 if self.kv_free_fence is not None:
                     self.kv_free_fence.on_forward_launched(batch_result)
             else:
+                _t5 = _t4
                 if prealloc_deferred:
                     self._preallocate_new_requests()
+                _t6 = time.perf_counter() if step_timing else 0.0
+                _t7 = _t6
                 batch_result = None
                 self._sched_idled = True
 
@@ -4317,10 +4348,50 @@ class SchedulerDisaggregationDecodeMixin:
                     pop_and_process()
             elif batch is None:
                 self.on_idle()
+            _t8 = time.perf_counter() if step_timing else 0.0
 
             # Run sample of the current batch
             # It depends on the result of the last batch (e.g., grammar), so we run it after the last batch is processed.
             self.launch_batch_sample_if_needed(batch_result, batch)
+            _t9 = time.perf_counter() if step_timing else 0.0
+
+            if step_timing and batch is not None:
+                _bs = len(batch.reqs)
+                _t_hist["prefetch"].append((_t1 - _t0) * 1000.0)
+                _t_hist["ingest"].append((_t2 - _t1) * 1000.0)
+                _t_hist["proc_q"].append((_t3 - _t2) * 1000.0)
+                _t_hist["get_next"].append((_t4 - _t3) * 1000.0)
+                _t_hist["run_batch"].append((_t5 - _t4) * 1000.0)
+                _t_hist["prealloc_def"].append((_t6 - _t5) * 1000.0)
+                _t_hist["war"].append((_t7 - _t6) * 1000.0)
+                _t_hist["pop_proc"].append((_t8 - _t7) * 1000.0)
+                _t_hist["sample"].append((_t9 - _t8) * 1000.0)
+                _tot = (_t9 - _t0) * 1000.0
+                _t_hist["total"].append(_tot)
+                if _bs == _prev_bs:
+                    _t_hist["total_steady"].append(_tot)
+                else:
+                    _t_hist["total_change"].append(_tot)
+                _prev_bs = _bs
+                if len(_t_hist["total"]) >= 400:
+                    parts = []
+                    for k, vals in _t_hist.items():
+                        if not vals:
+                            continue
+                        sv = sorted(vals)
+                        n = len(sv)
+                        mean = sum(sv) / n
+                        p50 = sv[n // 2]
+                        p90 = sv[int(n * 0.9)]
+                        mx = sv[-1]
+                        parts.append(
+                            f"{k}={mean:.2f}/{p50:.2f}/{p90:.2f}/{mx:.1f}ms(n={n})"
+                        )
+                        vals.clear()
+                    logger.info(
+                        "[TPU_DECODE_STEP_TIMING mean/p50/p90/max] "
+                        + " | ".join(parts)
+                    )
 
             # Update last_batch
             self.last_batch = batch

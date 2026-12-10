@@ -142,6 +142,21 @@ def seed_pd_carry_checkpoints_and_dsa(
 
 
 @compiled_op()
+def store_future_seq_lens_and_tokens(
+    new_seq_lens_buf: torch.Tensor,
+    output_tokens_buf: torch.Tensor,
+    rows: torch.Tensor,
+    seq_lens: torch.Tensor,
+    bonus_tokens: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fuse future_map new_seq_lens_buf and output_tokens_buf writes into one op."""
+    return (
+        new_seq_lens_buf.index_copy(0, rows, seq_lens),
+        output_tokens_buf.index_copy(0, rows, bonus_tokens),
+    )
+
+
+@compiled_op()
 def pad_state_rows(
     bonus_tokens: torch.Tensor,
     seq_lens: torch.Tensor,

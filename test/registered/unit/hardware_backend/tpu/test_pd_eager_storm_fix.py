@@ -316,3 +316,48 @@ class TestPdEagerStormFixes(CustomTestCase):
         self.assertEqual(d2[2].tolist(), [10, 11, 12, -1])
         self.assertEqual(d2[5].tolist(), [20, 21, -1, -1])
         self.assertEqual(d2[1].tolist(), [-1, -1, -1, -1])
+
+    def test_store_future_seq_lens_and_tokens_and_flush(self):
+        from sglang_tpu.experimental.speculative.spec_ops import (
+            store_future_seq_lens_and_tokens,
+        )
+        from sglang_tpu.overlap_utils_tpu import (
+            DirectHandoff,
+            flush_direct_handoff_tpu,
+        )
+
+        lens_buf = torch.zeros(8, dtype=torch.int32)
+        toks_buf = torch.zeros(8, dtype=torch.int64)
+        rows = torch.tensor([2, 5], dtype=torch.int64)
+        lens = torch.tensor([123, 456], dtype=torch.int32)
+        toks = torch.tensor([789, 1011], dtype=torch.int64)
+        nl, nt = store_future_seq_lens_and_tokens(lens_buf, toks_buf, rows, lens, toks)
+        self.assertEqual(nl[2].item(), 123)
+        self.assertEqual(nl[5].item(), 456)
+        self.assertEqual(nt[2].item(), 789)
+        self.assertEqual(nt[5].item(), 1011)
+
+        payload = SimpleNamespace(
+            bonus_tokens=toks,
+            topk_p=None,
+            topk_index=None,
+            hidden_states=None,
+            draft_probs=None,
+            dsa_topk_indices=None,
+        )
+        fm = SimpleNamespace(
+            new_seq_lens_buf=lens_buf,
+            output_tokens_buf=toks_buf,
+            tpu_direct_handoff=DirectHandoff(
+                indices=rows,
+                payload=payload,
+                seq_lens=lens,
+                seq_lens_stored=False,
+            ),
+        )
+        flush_direct_handoff_tpu(fm)
+        self.assertIsNone(fm.tpu_direct_handoff)
+        self.assertEqual(fm.new_seq_lens_buf[2].item(), 123)
+        self.assertEqual(fm.new_seq_lens_buf[5].item(), 456)
+        self.assertEqual(fm.output_tokens_buf[2].item(), 789)
+        self.assertEqual(fm.output_tokens_buf[5].item(), 1011)

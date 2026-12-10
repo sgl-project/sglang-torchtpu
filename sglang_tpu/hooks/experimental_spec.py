@@ -254,6 +254,34 @@ def _relay_disagg_seed(
             batch.device, non_blocking=True
         )
     draft_input.future_indices = batch.req_pool_indices
+    if (
+        is_experimental_chain(future_map.spec_algo)
+        and not future_map.needs_confidence_relay
+        and getattr(draft_input, "bonus_tokens", None) is not None
+    ):
+        from sglang_tpu.overlap_utils_tpu import (
+            flush_direct_handoff_tpu,
+            store_chain_seq_lens_and_tokens_tpu,
+        )
+
+        # Flush any previous decode batch's DirectHandoff once (1 fused op),
+        # then write this P/D seed batch directly into future_map (1 fused op)
+        # instead of installing a DirectHandoff that merge_batch immediately flushes.
+        flush_direct_handoff_tpu(future_map)
+        store_chain_seq_lens_and_tokens_tpu(
+            future_map,
+            draft_input.future_indices,
+            batch.seq_lens,
+            draft_input.bonus_tokens,
+        )
+        if future_map.spec_algo.is_some():
+            if future_map.publish_ready is None:
+                future_map.publish_ready = torch.get_device_module(
+                    future_map.device
+                ).Event()
+            future_map.publish_ready.record()
+            future_map._publish_fresh = True
+        return draft_input
     future_map.publish(draft_input.future_indices, batch.seq_lens)
     future_map.stash(
         draft_input.future_indices, RelayPayload.from_draft_input(draft_input)

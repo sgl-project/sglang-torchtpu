@@ -149,12 +149,64 @@ def _store_published_seq_lens(
     )
 
 
+def _is_chain_only_payload(payload: Any) -> bool:
+    return (
+        payload.bonus_tokens is not None
+        and payload.topk_p is None
+        and payload.topk_index is None
+        and payload.hidden_states is None
+        and payload.draft_probs is None
+        and payload.dsa_topk_indices is None
+    )
+
+
+def store_chain_seq_lens_and_tokens_tpu(
+    future_map: FutureMap,
+    indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    bonus_tokens: torch.Tensor,
+) -> None:
+    """Write both new_seq_lens_buf and output_tokens_buf in one fused TPU op."""
+    if indices.shape[0] == 0:
+        return
+    from sglang_tpu.compilation.tensor_rebind import rebind_tensor
+    from sglang_tpu.experimental.speculative.spec_ops import (
+        store_future_seq_lens_and_tokens,
+    )
+
+    dev = future_map.new_seq_lens_buf.device
+    idx_dev = indices.to(dev, non_blocking=True)
+    lens_dev = seq_lens.to(
+        device=dev, dtype=future_map.new_seq_lens_buf.dtype, non_blocking=True
+    )
+    toks_dev = bonus_tokens.to(
+        device=dev, dtype=future_map.output_tokens_buf.dtype, non_blocking=True
+    )
+    new_lens_buf, new_toks_buf = store_future_seq_lens_and_tokens(
+        future_map.new_seq_lens_buf,
+        future_map.output_tokens_buf,
+        idx_dev,
+        lens_dev,
+        toks_dev,
+    )
+    rebind_tensor(future_map.new_seq_lens_buf, new_lens_buf)
+    rebind_tensor(future_map.output_tokens_buf, new_toks_buf)
+
+
 def flush_direct_handoff_tpu(future_map: FutureMap) -> None:
     pending = future_map.tpu_direct_handoff
     if pending is None:
         return
     # Clear before calling the normal store path, which also checks for a flush.
     future_map.tpu_direct_handoff = None
+    if not pending.seq_lens_stored and _is_chain_only_payload(pending.payload):
+        store_chain_seq_lens_and_tokens_tpu(
+            future_map,
+            pending.indices,
+            pending.seq_lens,
+            pending.payload.bonus_tokens,
+        )
+        return
     if not pending.seq_lens_stored:
         _store_published_seq_lens(future_map, pending.indices, pending.seq_lens)
     future_map.stash(pending.indices, pending.payload)
