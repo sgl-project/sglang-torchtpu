@@ -1427,7 +1427,7 @@ def resolve_b2_ag_wave_schedule(num_steps: int, ep_size: int) -> tuple[int, ...]
             10: (2, 2, 1, 1, 1, 1, 1, 1),
             12: (2, 2, 2, 2, 1, 1, 1, 1),
             16: (2, 2, 2, 2, 2, 2, 2, 2),
-            20: (3, 3, 3, 3, 2, 2, 2, 2),
+            20: (3, 3, 3, 3, 3, 2, 2, 1),
             24: (3, 3, 3, 3, 3, 3, 3, 3),
             28: (4, 4, 4, 4, 4, 3, 3, 2),
             32: (5, 4, 4, 4, 4, 4, 4, 3),
@@ -1482,6 +1482,8 @@ def _emit_inplace_xor1_wave_phases(
     wave_rows: int,
     n_inter_per_wave: int,
     n_d2d_per_wave: int,
+    defer_waits: bool = False,
+    interleave: int = 0,
 ):
     """Build zero-arg in-place XOR=1 torus AG phases for static wave `wave_id`.
 
@@ -1560,21 +1562,42 @@ def _emit_inplace_xor1_wave_phases(
             _d2d(0, mate, me, w_full).start()
             for c in _xy_s1(me, px, py):
                 c.start()
+            if interleave >= 2:
+                _inter(2, me, h0, py).start()
+                _inter(4, me, h1, px).start()
 
         def _xy_p2():
             me, mate, px, py, _ = _xy_peers()
-            for c in _xy_s1(me, px, py):
-                c.wait_recv()
-            for c in (*_xy_s2(me, px, py), *_xy_s1_d2d(mate, px, py)):
-                c.start()
+            s1 = _xy_s1(me, px, py)
+            s1d = _xy_s1_d2d(mate, px, py)
+            if interleave >= 1:
+                if interleave == 1:
+                    _inter(2, me, h0, py).start()
+                    _inter(4, me, h1, px).start()
+                s1[0].wait_recv()
+                _inter(3, px, h0, py).start()
+                s1d[0].start()
+                s1[1].wait_recv()
+                _inter(5, py, h1, px).start()
+                s1d[1].start()
+            else:
+                for c in s1:
+                    c.wait_recv()
+                for c in (*_xy_s2(me, px, py), *s1d):
+                    c.start()
 
-        def _xy_p3_drain():
+        def _xy_p3_kick():
             me, mate, px, py, pxy = _xy_peers()
             s2 = _xy_s2(me, px, py)
             s3 = _xy_s3_d2d(mate, px, py, pxy)
             for idx in (0, 2, 1, 3):
                 s2[idx].wait_recv()
                 s3[idx].start()
+
+        def _xy_p3_wait():
+            me, mate, px, py, pxy = _xy_peers()
+            s2 = _xy_s2(me, px, py)
+            s3 = _xy_s3_d2d(mate, px, py, pxy)
             own = _d2d(0, mate, me, w_full)
             own.wait_send()
             own.wait_recv()
@@ -1584,6 +1607,12 @@ def _emit_inplace_xor1_wave_phases(
                 cd.wait_send()
                 cd.wait_recv()
 
+        def _xy_p3_drain():
+            _xy_p3_kick()
+            _xy_p3_wait()
+
+        if defer_waits:
+            return ((_xy_p1, _xy_p2, _xy_p3_kick), _xy_p3_wait)
         return (_xy_p1, _xy_p2, _xy_p3_drain)
 
     # ep_size == 16: Tri-port 1-hop XYZ-torus + XOR=1 intra-chip D2D bridge.
@@ -1682,25 +1711,57 @@ def _emit_inplace_xor1_wave_phases(
         _d2d(0, mate, me, w_full).start()
         for c in _xyz_s1(me, px, py, pz):
             c.start()
+        if interleave >= 2:
+            _inter(3, me, parts[0], py).start()
+            _inter(5, me, parts[1], pz).start()
+            _inter(7, me, parts[2], px).start()
 
     def _xyz_p2():
         me, mate, px, py, pz, *_ = _xyz_peers()
-        for c in _xyz_s1(me, px, py, pz):
-            c.wait_recv()
-        for c in (*_xyz_s2(me, px, py, pz), *_xyz_s1_d2d(mate, px, py, pz)):
-            c.start()
+        s1 = _xyz_s1(me, px, py, pz)
+        s1d = _xyz_s1_d2d(mate, px, py, pz)
+        if interleave >= 1:
+            if interleave == 1:
+                _inter(3, me, parts[0], py).start()
+                _inter(5, me, parts[1], pz).start()
+                _inter(7, me, parts[2], px).start()
+            s2_odd_specs = (
+                (4, px, parts[0], py),
+                (6, py, parts[1], pz),
+                (8, pz, parts[2], px),
+            )
+            for _i in range(3):
+                s1[_i].wait_recv()
+                si, ow, sl, dst = s2_odd_specs[_i]
+                _inter(si, ow, sl, dst).start()
+                s1d[_i].start()
+        else:
+            for c in s1:
+                c.wait_recv()
+            for c in (*_xyz_s2(me, px, py, pz), *s1d):
+                c.start()
 
     def _xyz_p3():
         me, mate, px, py, pz, pxy, pxz, pyz, pxyz = _xyz_peers()
-        for c in _xyz_s2(me, px, py, pz):
-            c.wait_recv()
-        for c in (
-            *_xyz_s3(me, px, py, pz, pxy, pxz, pyz, pxyz),
-            *_xyz_s2_d2d(mate, px, py, pz, pxy, pxz, pyz),
-        ):
-            c.start()
+        s2 = _xyz_s2(me, px, py, pz)
+        s3_specs = _xyz_s3_specs(me, px, py, pz, pxy, pxz, pyz, pxyz)
+        s2d = _xyz_s2_d2d(mate, px, py, pz, pxy, pxz, pyz)
+        if interleave >= 1:
+            for _ev in (0, 2, 4, 6, 8, 10):
+                si, ow, sl, dst, _ = s3_specs[_ev]
+                _inter(si, ow, sl, dst).start()
+            for _i in range(6):
+                s2[_i].wait_recv()
+                si, ow, sl, dst, _ = s3_specs[2 * _i + 1]
+                _inter(si, ow, sl, dst).start()
+                s2d[_i].start()
+        else:
+            for c in s2:
+                c.wait_recv()
+            for c in (*_xyz_s3(me, px, py, pz, pxy, pxz, pyz, pxyz), *s2d):
+                c.start()
 
-    def _xyz_p4_drain():
+    def _xyz_p4_kick():
         me, mate, px, py, pz, pxy, pxz, pyz, pxyz = _xyz_peers()
         specs = _xyz_s3_specs(me, px, py, pz, pxy, pxz, pyz, pxyz)
         s3_ops = _xyz_s3(me, px, py, pz, pxy, pxz, pyz, pxyz)
@@ -1709,6 +1770,10 @@ def _emit_inplace_xor1_wave_phases(
                 idx = slab_i * 4 + w_i
                 s3_ops[idx].wait_recv()
                 _d2d(7 + slab_i, mate, specs[idx][4], parts[slab_i]).start()
+
+    def _xyz_p4_wait():
+        me, mate, px, py, pz, pxy, pxz, pyz, pxyz = _xyz_peers()
+        s3_ops = _xyz_s3(me, px, py, pz, pxy, pxz, pyz, pxyz)
         own = _d2d(0, mate, me, w_full)
         own.wait_send()
         own.wait_recv()
@@ -1726,6 +1791,12 @@ def _emit_inplace_xor1_wave_phases(
             cd.wait_send()
             cd.wait_recv()
 
+    def _xyz_p4_drain():
+        _xyz_p4_kick()
+        _xyz_p4_wait()
+
+    if defer_waits:
+        return ((_xyz_p1, _xyz_p2, _xyz_p3, _xyz_p4_kick), _xyz_p4_wait)
     return (_xyz_p1, _xyz_p2, _xyz_p3, _xyz_p4_drain)
 
 
@@ -1953,6 +2024,25 @@ def pallas_fused_b1_b2_wpool_quant(
     p12_sw = 512 if use_ep8_ag_p12 else strip_w
     p12_ns = h_dim // p12_sw
     use_ag_drain_last = bool(use_in_kernel_ag and ag_ep_size == 8 and num_steps >= 6)
+    use_ag_defer_waits = bool(use_in_kernel_ag)
+    use_ag_interleave = 2 if use_in_kernel_ag else 0
+    use_ag_tail_crit = bool(use_in_kernel_ag)
+    use_wp_async = bool(
+        use_in_kernel_ag
+        and ag_ep_size == 8
+        and num_steps <= 8
+        and fp8_wpool
+        and not use_bm256
+        and not use_2d_out
+        and he_dim % 1024 == 0
+        and 1024 % sub_n == 0
+    )
+    wp_async_n = 4 if use_wp_async else 0
+    wp_slab_w = (he_dim // wp_async_n) if use_wp_async else 0
+    use_smid_write_early = use_wp_async
+    ag_early_ovl = (
+        (1 if use_wp_async else 2) if (use_in_kernel_ag and ag_ep_size == 8) else 0
+    )
     ep_sub_n = 256 if use_b12_fast else 1024
     f256_sfx = "_f256" if use_b12_fast else ""
     dbl_sfx = "_dbl" if use_dbl_stream else ""
@@ -2011,6 +2101,11 @@ def pallas_fused_b1_b2_wpool_quant(
                 ag_d2d_s_sems,
                 ag_d2d_r_sems,
             ) = tail_refs[_t_idx : _t_idx + 6]
+            _t_idx += 6
+        wpool_cache_ref = wpool_sem_ref = None
+        if use_wp_async:
+            wpool_cache_ref, wpool_sem_ref = tail_refs[_t_idx : _t_idx + 2]
+            _t_idx += 2
         step = pl.program_id(0)
         in_row0 = (step + m_offset) * bm
         smid_out_row0 = in_row0 if (full_stream_mid or stream_mid_prev is not None) else step * bm
@@ -2075,6 +2170,15 @@ def pallas_fused_b1_b2_wpool_quant(
                         device_id={ag_axis_name: jax.lax.rem(me_b + off_b, ag_ep_size)},
                         device_id_type=pl.DeviceIdType.MESH,
                     )
+        if use_wp_async:
+            @pl.when(step == 0)
+            def _pf_wpool0():
+                for _ws in range(wp_async_n):
+                    pltpu.make_async_copy(
+                        src_ref=wpool_ref.at[:, pl.ds(_ws * wp_slab_w, wp_slab_w)],
+                        dst_ref=wpool_cache_ref.at[_ws],
+                        sem=wpool_sem_ref.at[_ws],
+                    ).start()
 
         # Pass 1 (overlaps with stream_in HBM->VMEM DMA): sub-tiled post-attn norm variance
         inv_rms_a_parts = []
@@ -2172,6 +2276,68 @@ def pallas_fused_b1_b2_wpool_quant(
             r_sc_x = None
             r_inv_sc = None
 
+        if use_smid_write_early:
+            pltpu.make_async_copy(
+                src_ref=s_ref,
+                dst_ref=stream_mid_hbm_ref.at[pl.ds(smid_out_row0, bm), :],
+                sem=dma_sems.at[(2 + slot) if use_dbl_stream else 1],
+            ).start()
+
+        wave_phases = None
+        wave_wait_fns = None
+        if use_in_kernel_ag:
+            _step_rows_ag = bm * out_grp
+            if use_ag_defer_waits:
+                _wp_pairs = [
+                    _emit_inplace_xor1_wave_phases(
+                        x_moe_fp8_out_ref,
+                        ag_inter_s_sems,
+                        ag_inter_r_sems,
+                        ag_d2d_s_sems,
+                        ag_d2d_r_sems,
+                        axis_name=ag_axis_name,
+                        ep_size=ag_ep_size,
+                        wave_id=_wi,
+                        wave_row_start=_ws_k * _step_rows_ag,
+                        wave_rows=_wk_len * _step_rows_ag,
+                        n_inter_per_wave=ag_n_inter,
+                        n_d2d_per_wave=ag_n_d2d,
+                        defer_waits=True,
+                        interleave=use_ag_interleave,
+                    )
+                    for _wi, (_ws_k, _wk_len) in enumerate(zip(ag_wave_starts, ag_waves))
+                ]
+                wave_phases = [p[0] for p in _wp_pairs]
+                wave_wait_fns = [p[1] for p in _wp_pairs]
+            else:
+                wave_phases = [
+                    _emit_inplace_xor1_wave_phases(
+                        x_moe_fp8_out_ref,
+                        ag_inter_s_sems,
+                        ag_inter_r_sems,
+                        ag_d2d_s_sems,
+                        ag_d2d_r_sems,
+                        axis_name=ag_axis_name,
+                        ep_size=ag_ep_size,
+                        wave_id=_wi,
+                        wave_row_start=_ws_k * _step_rows_ag,
+                        wave_rows=_wk_len * _step_rows_ag,
+                        n_inter_per_wave=ag_n_inter,
+                        n_d2d_per_wave=ag_n_d2d,
+                        interleave=use_ag_interleave,
+                    )
+                    for _wi, (_ws_k, _wk_len) in enumerate(zip(ag_wave_starts, ag_waves))
+                ]
+            if ag_early_ovl == 2:
+                _n_st_early = len(wave_phases[0])
+                for _wi, _we_k in enumerate(ag_wave_ends):
+                    for _ph in range(1, _n_st_early - 1):
+                        _tgt_step = _we_k + _ph
+                        if _tgt_step < num_steps:
+                            @pl.when(step == _tgt_step)
+                            def _run_early2_ph(_fn=wave_phases[_wi][_ph]):
+                                _fn()
+
         # Pass 3: 64-row (or 128-row sw512 under bf16) zero-spill router_in + router logits
         if use_hbm_out:
 
@@ -2266,11 +2432,12 @@ def pallas_fused_b1_b2_wpool_quant(
         )
 
         # Async write stream_mid [128, 8192] to HBM overlapped under router top-8 + wpool MXU!
-        pltpu.make_async_copy(
-            src_ref=s_ref,
-            dst_ref=stream_mid_hbm_ref.at[pl.ds(smid_out_row0, bm), :],
-            sem=dma_sems.at[(2 + slot) if use_dbl_stream else 1],
-        ).start()
+        if not use_smid_write_early:
+            pltpu.make_async_copy(
+                src_ref=s_ref,
+                dst_ref=stream_mid_hbm_ref.at[pl.ds(smid_out_row0, bm), :],
+                sem=dma_sems.at[(2 + slot) if use_dbl_stream else 1],
+            ).start()
 
         # In-VMEM router sigmoid + top-8
         sc = jax.nn.sigmoid(logits * jnp.float32(eff_router_mult))
@@ -2336,28 +2503,70 @@ def pallas_fused_b1_b2_wpool_quant(
                 jnp.pad(ws_k_bm.astype(jnp.bfloat16), ((0, LANE - topk), (0, 0))), 0, 1
             )
 
+        if use_in_kernel_ag and ag_early_ovl == 1:
+            _n_st_early = len(wave_phases[0])
+            for _wi, _we_k in enumerate(ag_wave_ends):
+                for _ph in range(1, _n_st_early - 1):
+                    _tgt_step = _we_k + _ph
+                    if _tgt_step < num_steps:
+                        @pl.when(step == _tgt_step)
+                        def _run_early1_ph(_fn=wave_phases[_wi][_ph]):
+                            _fn()
+
         # Pass 4: wpool MXU sub-tiled [bm, sub_n] + pre_expert_norm + output quant
         sq_pe_128 = jnp.zeros((bm, LANE), dtype=jnp.float32)
-        for ns in range(he_dim // sub_n):
-            nc0, nc1 = ns * sub_n, (ns + 1) * sub_n
-            acc = jnp.dot(
-                r_scratch_ref[:, :],
-                wpool_ref[:, nc0:nc1],
-                preferred_element_type=jnp.float32,
-            )
-            w_sc = b2_vecs_ref[0:1, nc0:nc1]
-            if use_dyn_wpool_fp8:
-                u_bf16 = (acc * (r_sc_x * w_sc)).astype(jnp.bfloat16)
-            else:
-                u_bf16 = (acc * w_sc).astype(jnp.bfloat16)
-            u_scratch_ref[:, nc0:nc1] = u_bf16
-            if sub_n > 256:
-                for k2 in range(0, sub_n, 256):
-                    u_f32_k = u_bf16[:, k2 : k2 + 256].astype(jnp.float32)
-                    sq_pe_128 = sq_pe_128 + vpu_tree_sum_128(u_f32_k * u_f32_k)
-            else:
-                u_f32 = u_bf16.astype(jnp.float32)
-                sq_pe_128 = sq_pe_128 + vpu_tree_sum_128(u_f32 * u_f32)
+        if use_wp_async:
+            for _ws in range(wp_async_n):
+                @pl.when(step == 0)
+                def _wait_wp_slab(_ws=_ws):
+                    pltpu.make_async_copy(
+                        src_ref=wpool_ref.at[:, pl.ds(_ws * wp_slab_w, wp_slab_w)],
+                        dst_ref=wpool_cache_ref.at[_ws],
+                        sem=wpool_sem_ref.at[_ws],
+                    ).wait()
+                _s_col0 = _ws * wp_slab_w
+                for ns in range(wp_slab_w // sub_n):
+                    cn0, cn1 = ns * sub_n, (ns + 1) * sub_n
+                    nc0, nc1 = _s_col0 + cn0, _s_col0 + cn1
+                    acc = jnp.dot(
+                        r_scratch_ref[:, :],
+                        wpool_cache_ref[_ws, :, cn0:cn1],
+                        preferred_element_type=jnp.float32,
+                    )
+                    w_sc = b2_vecs_ref[0:1, nc0:nc1]
+                    if use_dyn_wpool_fp8:
+                        u_bf16 = (acc * (r_sc_x * w_sc)).astype(jnp.bfloat16)
+                    else:
+                        u_bf16 = (acc * w_sc).astype(jnp.bfloat16)
+                    u_scratch_ref[:, nc0:nc1] = u_bf16
+                    if sub_n > 256:
+                        for k2 in range(0, sub_n, 256):
+                            u_f32_k = u_bf16[:, k2 : k2 + 256].astype(jnp.float32)
+                            sq_pe_128 = sq_pe_128 + vpu_tree_sum_128(u_f32_k * u_f32_k)
+                    else:
+                        u_f32 = u_bf16.astype(jnp.float32)
+                        sq_pe_128 = sq_pe_128 + vpu_tree_sum_128(u_f32 * u_f32)
+        else:
+            for ns in range(he_dim // sub_n):
+                nc0, nc1 = ns * sub_n, (ns + 1) * sub_n
+                acc = jnp.dot(
+                    r_scratch_ref[:, :],
+                    wpool_ref[:, nc0:nc1],
+                    preferred_element_type=jnp.float32,
+                )
+                w_sc = b2_vecs_ref[0:1, nc0:nc1]
+                if use_dyn_wpool_fp8:
+                    u_bf16 = (acc * (r_sc_x * w_sc)).astype(jnp.bfloat16)
+                else:
+                    u_bf16 = (acc * w_sc).astype(jnp.bfloat16)
+                u_scratch_ref[:, nc0:nc1] = u_bf16
+                if sub_n > 256:
+                    for k2 in range(0, sub_n, 256):
+                        u_f32_k = u_bf16[:, k2 : k2 + 256].astype(jnp.float32)
+                        sq_pe_128 = sq_pe_128 + vpu_tree_sum_128(u_f32_k * u_f32_k)
+                else:
+                    u_f32 = u_bf16.astype(jnp.float32)
+                    sq_pe_128 = sq_pe_128 + vpu_tree_sum_128(u_f32 * u_f32)
 
         inv_rms_pe = jax.lax.rsqrt(
             jnp.sum(sq_pe_128, axis=1, keepdims=True) * jnp.float32(inv_he)
@@ -2428,11 +2637,20 @@ def pallas_fused_b1_b2_wpool_quant(
                 use_static_fp8
                 and not use_nvfp4_e2m1
                 and ag_ep_size == 8
-                and num_steps >= 6
+                and num_steps >= 4
                 and bm % 128 == 0
                 and he_dim % 4096 == 0
             ):
                 _qm, _qw = 128, 4096
+            elif (
+                use_static_fp8
+                and not use_nvfp4_e2m1
+                and ag_ep_size == 16
+                and num_steps >= 12
+                and bm % 128 == 0
+                and he_dim % 2048 == 0
+            ):
+                _qm, _qw = 128, 2048
             elif use_static_fp8 and not use_nvfp4_e2m1 and bm % 64 == 0 and he_dim % 4096 == 0:
                 _qm, _qw = 64, 4096
             elif (
@@ -2515,29 +2733,13 @@ def pallas_fused_b1_b2_wpool_quant(
                 sem=x_ag_dma_sems.at[x_slot],
             ).start()
 
-            wave_phases = [
-                _emit_inplace_xor1_wave_phases(
-                    x_moe_fp8_out_ref,
-                    ag_inter_s_sems,
-                    ag_inter_r_sems,
-                    ag_d2d_s_sems,
-                    ag_d2d_r_sems,
-                    axis_name=ag_axis_name,
-                    ep_size=ag_ep_size,
-                    wave_id=_wi,
-                    wave_row_start=_ws_k * step_rows,
-                    wave_rows=_wk_len * step_rows,
-                    n_inter_per_wave=ag_n_inter,
-                    n_d2d_per_wave=ag_n_d2d,
-                )
-                for _wi, (_ws_k, _wk_len) in enumerate(zip(ag_wave_starts, ag_waves))
-            ]
             n_stages = len(wave_phases[0])
 
-            # Advance overlapped stages (p2, [p3, p4_drain]) for earlier waves on static steps.
+            # Advance overlapped stages (p2, [p3, p4_kick]) for earlier waves on static steps.
+            _ph_start = (n_stages - 1) if ag_early_ovl in (1, 2) else 1
             _ph_end = (n_stages - 1) if use_ag_drain_last else n_stages
             for _wi, _we_k in enumerate(ag_wave_ends):
-                for _ph in range(1, _ph_end):
+                for _ph in range(_ph_start, _ph_end):
                     _tgt_step = _we_k + _ph
                     if _tgt_step < num_steps:
                         @pl.when(step == _tgt_step)
@@ -2592,7 +2794,18 @@ def pallas_fused_b1_b2_wpool_quant(
             # the final tapered 128-tok wave finishes S1 concurrently.
             @pl.when(step == num_steps - 1)
             def _ag_tail_drain():
-                if use_ag_drain_last:
+                if use_ag_tail_crit:
+                    pending = sorted(
+                        (
+                            (1 if _ph == n_stages - 1 else 0, _we_k + _ph, -_wi, _ph)
+                            for _wi, _we_k in enumerate(ag_wave_ends)
+                            for _ph in range(1, n_stages)
+                            if _we_k + _ph >= num_steps
+                        )
+                    )
+                    for _, _, _neg_wi, _ph in pending:
+                        wave_phases[-_neg_wi][_ph]()
+                elif use_ag_drain_last:
                     pending = sorted(
                         (
                             (_we_k + _ph, 1 if _ph == n_stages - 1 else 0, _wi, _ph)
@@ -2614,6 +2827,9 @@ def pallas_fused_b1_b2_wpool_quant(
                     )
                     for _, _wi, _ph in pending:
                         wave_phases[_wi][_ph]()
+                if use_ag_defer_waits:
+                    for _wfn in wave_wait_fns:
+                        _wfn()
 
         elif use_hbm_out:
             for kh in range(0, he_dim, 2048):
@@ -2916,7 +3132,11 @@ def pallas_fused_b1_b2_wpool_quant(
                 pl.BlockSpec(bias_block_shape, lambda i: (0, 0)),
                 pl.BlockSpec((h_dim, num_experts), lambda i: (0, 0)),
                 pl.BlockSpec(w_lo_block_shape, lambda i, _idx=w_lo_idx: (_idx, 0)),
-                pl.BlockSpec((h_dim, he_dim), lambda i: (0, 0)),
+                (
+                    pl.BlockSpec(memory_space=pltpu.HBM)
+                    if use_wp_async
+                    else pl.BlockSpec((h_dim, he_dim), lambda i: (0, 0))
+                ),
                 pl.BlockSpec((8, he_dim), lambda i: (0, 0)),
                 *extra_specs,
             ],
@@ -2932,6 +3152,14 @@ def pallas_fused_b1_b2_wpool_quant(
                     (4 if use_dbl_stream else (3 if use_hbm_out else 2),)
                 ),
                 *extra_scratch,
+                *(
+                    [
+                        pltpu.VMEM((wp_async_n, h_dim, wp_slab_w), wpool_fp8.dtype),
+                        pltpu.SemaphoreType.DMA((wp_async_n,)),
+                    ]
+                    if use_wp_async
+                    else []
+                ),
             ],
         ),
         compiler_params=pltpu.CompilerParams(**cparams_kw),
