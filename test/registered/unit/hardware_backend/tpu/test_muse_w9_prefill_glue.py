@@ -5419,7 +5419,7 @@ def test_w49_pipeline_b1_b2_in_kernel_xor1_ag_routing_and_fallback():
             ).lower(lowering_platforms=("tpu",)).compile()
             return c_aot.as_text()
 
-    for t_loc_16, exp_nw in ((1536, 6), (2048, 6), (3072, 6)):
+    for t_loc_16, exp_nw in ((1536, 8), (2048, 8), (3072, 8)):
         hlo16 = _compile_pipe("tpu7x=2x2x2", 16, t_loc_16, "auto")
         assert (
             f"pallas_fused_b1_b2_bf16_hilo_pre_fp8_full_bm128_f256_dbl_outfp8_s8_ag16_nw{exp_nw}"
