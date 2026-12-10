@@ -1053,11 +1053,12 @@ def _build_rope_own_op(tp_size: int):
     ) -> tuple[jax.Array, jax.Array]:
         pos_safe = jnp.clip(pos_local, 0, cos_sin_128.shape[0] - 1)
         if pos_safe.shape[0] >= 1024 and cos_sin_128.shape[1] == 128:
+            t_pos = pos_safe.shape[0]
             cs_local = entry_exit._sc_gather_2d(
                 cos_sin_128,
                 pos_safe,
-                num_streams=2,
-                num_row_subchunks=16,
+                num_streams=4 if t_pos >= 16384 else 2,
+                num_row_subchunks=32 if t_pos >= 16384 else (64 if t_pos == 1024 else 16),
                 col_chunk_size=128,
             )
         else:
