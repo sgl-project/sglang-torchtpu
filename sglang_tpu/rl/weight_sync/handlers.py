@@ -8,7 +8,6 @@ import logging
 import os
 from typing import Any
 
-import numpy as np
 import torch
 
 from sglang.srt.managers.scheduler_components.weight_updater import (
@@ -19,26 +18,12 @@ from sglang.srt.utils.network import get_local_ip_auto
 from sglang_tpu.rl.weight_sync.tpu_sync_receiver import (
     DEFAULT_TRANSFER_TIMEOUT_S,
     TpuSyncReceiver,
-    config_num_experts,
 )
 
 logger = logging.getLogger(__name__)
 
 _RECEIVER_KEY = "tpu_sync_receiver"
 _PARITY_SNAPSHOT_KEY = "tpu_sync_parity_before"
-_LAST_AFTER_SNAPSHOT_KEY = "tpu_sync_parity_last_after"
-_FP8_SENTINEL_BYTE = 0x7F
-_FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
-
-
-def _sync_accelerator() -> None:
-    if torch.accelerator.is_available():
-        torch.accelerator.synchronize()
-
-
-def _empty_accelerator_cache() -> None:
-    if torch.accelerator.is_available():
-        torch.accelerator.empty_cache()
 
 
 def _target_runner(context: PluginWeightUpdateContext):
@@ -53,65 +38,14 @@ def _target_runner(context: PluginWeightUpdateContext):
 @torch.no_grad()
 def _snapshot_param_hashes(
     model: torch.nn.Module,
-    *,
-    skip_hash_if_all_sentinel: bool = False,
-) -> dict[str, tuple[tuple[int, ...], str, str, bool, bool]]:
-    # Under online FP8 reload (#2431), begin_weight_update() fills quantized
-    # params with NaN sentinels; tracking sentinel flags lets verify_parity check
-    # both bit-exact equality and complete overwrite.
-    _sync_accelerator()
-    out: dict[str, tuple[tuple[int, ...], str, str, bool, bool]] = {}
+) -> dict[str, tuple[tuple[int, ...], str, str]]:
+    out: dict[str, tuple[tuple[int, ...], str, str]] = {}
     for name, param in model.named_parameters():
-        cpu_t = param.detach().contiguous().cpu()
-        u8 = cpu_t.reshape(-1).view(torch.uint8).numpy()
-        if cpu_t.dtype in _FP8_DTYPES:
-            if u8.size > 0:
-                is_all_sentinel = bool(
-                    u8[0] == _FP8_SENTINEL_BYTE and (u8 == _FP8_SENTINEL_BYTE).all()
-                )
-                has_any_sentinel = (
-                    True if is_all_sentinel else bool((u8 == _FP8_SENTINEL_BYTE).any())
-                )
-            else:
-                is_all_sentinel = False
-                has_any_sentinel = False
-        elif cpu_t.dtype == torch.bfloat16 and cpu_t.numel() > 0:
-            # IEEE bfloat16 NaN iff exponent bits [14:7] are all 1s and mantissa [6:0] != 0,
-            # i.e. (u16 & 0x7FFF) > 0x7F80. Checking via NumPy uint16 avoids PyTorch CPU
-            # scalar bf16 isnan overhead (10x+ faster on large MoE checkpoints).
-            u16 = cpu_t.reshape(-1).view(torch.int16).numpy().view(np.uint16)
-            first_nan = bool((int(u16[0]) & 0x7FFF) > 0x7F80)
-            if first_nan:
-                nan_mask = (u16 & 0x7FFF) > 0x7F80
-                is_all_sentinel = bool(nan_mask.all())
-                has_any_sentinel = True
-            else:
-                is_all_sentinel = False
-                has_any_sentinel = bool(((u16 & 0x7FFF) > 0x7F80).any())
-        elif cpu_t.is_floating_point() and cpu_t.numel() > 0:
-            arr = cpu_t.numpy()
-            first_nan = bool(np.isnan(arr.flat[0]))
-            if first_nan:
-                nan_mask = np.isnan(arr)
-                is_all_sentinel = bool(nan_mask.all())
-                has_any_sentinel = True
-            else:
-                is_all_sentinel = False
-                has_any_sentinel = bool(np.isnan(arr).any())
-        else:
-            is_all_sentinel = False
-            has_any_sentinel = False
-
-        if skip_hash_if_all_sentinel and is_all_sentinel:
-            digest = ""
-        else:
-            digest = hashlib.sha256(memoryview(u8)).hexdigest()
+        u8 = param.detach().contiguous().cpu().reshape(-1).view(torch.uint8).numpy()
         out[name] = (
             tuple(param.shape),
             str(param.dtype),
-            digest,
-            is_all_sentinel,
-            has_any_sentinel,
+            hashlib.sha256(memoryview(u8)).hexdigest(),
         )
     return out
 
@@ -123,22 +57,32 @@ def init_receiver(
     if any(role != "target" for role, _ in context.runners):
         raise ValueError("tpu-sync weight sync does not cover speculative draft models")
 
-    context.state.pop(_PARITY_SNAPSHOT_KEY, None)
-    context.state.pop(_LAST_AFTER_SNAPSHOT_KEY, None)
-    prev = context.state.pop(_RECEIVER_KEY, None)
-    if prev is not None:
-        prev.shutdown()
-
-    runner = _target_runner(context)
     parallel = get_parallel()
+    pp_size = int(parallel.pp_size)
+    if pp_size != 1:
+        raise ValueError(
+            f"tpu-sync weight sync does not support pipeline parallelism (pp_size={pp_size})"
+        )
     ep_size = int(parallel.moe_ep_size)
     ep_rank = int(parallel.moe_ep_rank)
-    num_experts = (
-        config_num_experts(runner.model_config.hf_text_config)
-        if runner.model_config is not None
-        else None
-    )
+    if ep_size not in (1, context.tp_size):
+        raise ValueError(
+            f"tpu-sync weight sync requires ep_size in (1, tp_size={context.tp_size}), "
+            f"got ep_size={ep_size}"
+        )
 
+    prev: TpuSyncReceiver | None = context.state.get(_RECEIVER_KEY)
+    if prev is not None:
+        if prev.has_active_wait:
+            raise RuntimeError(
+                f"tpu-sync receiver on tp_rank={context.tp_rank} still has a blocked "
+                "waiter thread from a prior timed-out transfer; retire the engine"
+            )
+        context.state.pop(_RECEIVER_KEY, None)
+        prev.shutdown()
+    context.state.pop(_PARITY_SNAPSHOT_KEY, None)
+
+    runner = _target_runner(context)
     context.state[_RECEIVER_KEY] = TpuSyncReceiver(
         model=runner.model,
         controller_address=payload["controller_address"],
@@ -157,7 +101,6 @@ def init_receiver(
         transfer_timeout_s=float(
             payload.get("transfer_timeout_s", DEFAULT_TRANSFER_TIMEOUT_S)
         ),
-        num_experts=num_experts,
     )
     return []
 
@@ -191,9 +134,8 @@ def install(
             "tpu_sync.install requires tpu_sync.init_receiver to run first"
         )
     if payload.get("snapshot_parity"):
-        runner = _target_runner(context)
         context.state[_PARITY_SNAPSHOT_KEY] = _snapshot_param_hashes(
-            runner.model, skip_hash_if_all_sentinel=True
+            _target_runner(context).model
         )
     raw_timeout = payload.get("timeout_s")
     return receiver.receive_weights(
@@ -209,81 +151,31 @@ def verify_parity(
     before = context.state.pop(_PARITY_SNAPSHOT_KEY, None)
     if before is None:
         return []
-    prev_after = context.state.get(_LAST_AFTER_SNAPSHOT_KEY)
-    runner = _target_runner(context)
-    after = _snapshot_param_hashes(runner.model)
+    after = _snapshot_param_hashes(_target_runner(context).model)
     sync_uuid = payload.get("sync_uuid")
     expect_equal = bool(payload.get("expect_equal", False))
-    expect_changed = bool(payload.get("expect_changed", False))
 
+    mismatched_names = [name for name, sig in after.items() if before.get(name) != sig]
     total = len(after)
-    matched = 0
-    restored_total = 0
-    restored_overwritten = 0
-    unwritten_sentinels: list[str] = []
-    mismatched_names: list[str] = []
-    for name, sig in after.items():
-        after_key = sig[:3]
-        after_has_sentinel = sig[4]
-        b_sig = before.get(name)
-        b_is_sentinel = bool(b_sig is not None and b_sig[3])
-        if b_is_sentinel:
-            restored_total += 1
-            if after_has_sentinel:
-                unwritten_sentinels.append(name)
-            else:
-                restored_overwritten += 1
-            if prev_after is not None and name in prev_after:
-                if prev_after[name][:3] == after_key:
-                    matched += 1
-                else:
-                    mismatched_names.append(name)
-        else:
-            if b_sig is not None and b_sig[:3] == after_key:
-                matched += 1
-            else:
-                mismatched_names.append(name)
     mismatched = len(mismatched_names)
-
     logger.info(
-        "[tpu-sync] PARITY CHECK (sync#%s, tp_rank=%d/%d, expect_equal=%s, expect_changed=%s): "
-        "total=%d matched=%d changed=%d fp8_restored_overwritten=%d/%d sample_changed=%s",
+        "[tpu-sync] PARITY CHECK (sync#%s, tp_rank=%d/%d, expect_equal=%s): "
+        "total=%d matched=%d changed=%d sample_changed=%s",
         sync_uuid,
         context.tp_rank,
         context.tp_size,
         expect_equal,
-        expect_changed,
         total,
-        matched,
+        total - mismatched,
         mismatched,
-        restored_overwritten,
-        restored_total,
         mismatched_names[:5],
     )
-    _empty_accelerator_cache()
-
-    if unwritten_sentinels:
-        raise RuntimeError(
-            f"[tpu-sync] FP8 reload sentinel check FAILED on tp_rank={context.tp_rank}: "
-            f"{len(unwritten_sentinels)}/{restored_total} restored params still contain NaN after Sync #{sync_uuid}. "
-            f"First unwritten: {unwritten_sentinels[:10]}"
-        )
     if expect_equal and mismatched > 0:
         raise RuntimeError(
             f"[tpu-sync] Step-0 bit-exact parity FAILED on tp_rank={context.tp_rank}: "
             f"{mismatched}/{total} parameters differed after Sync #{sync_uuid}. "
             f"First mismatches: {mismatched_names[:10]}"
         )
-    if expect_changed and mismatched == 0:
-        logger.warning(
-            "[tpu-sync] Sync #%s produced 0 changed parameters on tp_rank=%d (expected optimizer updates)",
-            sync_uuid,
-            context.tp_rank,
-        )
-    if sync_uuid == 1:
-        context.state[_LAST_AFTER_SNAPSHOT_KEY] = after
-    else:
-        context.state.pop(_LAST_AFTER_SNAPSHOT_KEY, None)
     return []
 
 
