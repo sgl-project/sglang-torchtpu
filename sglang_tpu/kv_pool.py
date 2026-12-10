@@ -157,6 +157,13 @@ class TpuFusedMHATokenToKVPool(MHATokenToKVPool):
     # get_fused_kv_buffer must not list it.
     kv_offload_io_backends: frozenset[str] = frozenset({"torch_tpu"})
 
+    @property
+    def kv_cache_layout(self) -> str:
+        # Core reads this label off any MHATokenToKVPool; the parent __init__ this
+        # class skips sets it. Never "nhd": core's head-sliced PD transfer and
+        # host receive take that to mean separate K and V buffers.
+        return self.KV_LAYOUT_NAME
+
     def kv_layout_tag(self) -> str:
         """Identity of this pool's page byte layout, for storage keys.
 
