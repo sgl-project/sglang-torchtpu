@@ -4129,27 +4129,31 @@ def pallas_ulysses_wo_local(
     wo_fp8: jax.Array,
     wo_scale_2d: jax.Array,
     *,
-    bm: int = 512,
-    bn: int = 1024,
-    vmem_limit_mb: int = 48,
+    bm: int | None = None,
+    bn: int | None = None,
+    vmem_limit_mb: int | None = None,
 ) -> jax.Array:
     """Zero-ICI token-local FP8 `o_proj` (`[T_shard, H] @ Wo_fp8[H, H] -> bf16[T_shard, H]`).
 
     Accepts 1 tensor or 2 chunk tensors `(q0, q1)` to avoid HBM concatenation on 2-chunk CCS.
     For `sum(c_k) <= 3072` (up to `24 MiB` activation at `H<=8192`), pins `q_parts` in VMEM
     across output tiles `bn` (using `62 MiB` when `sum(c_k) > 1536`) so both activations and
-    `Wo` (`64 MiB`) are read once from HBM; larger shards tile rows into `t_blk <= 1024` blocks.
+    `Wo` (`64 MiB`) are read once from HBM; larger shards tile rows into `t_blk <= 1024` blocks
+    (`bm=1024, bn=2048, vmem=62 MiB` when `t_total > 3072`).
     """
     parts = q_parts if isinstance(q_parts, (tuple, list)) else (q_parts,)
     k_dim, n_dim = wo_fp8.shape
-    eff_bn = next(b for b in (bn, 1024, 512, 256, 128) if b <= n_dim and n_dim % b == 0)
     t_total = sum(p.shape[0] for p in parts)
     for p in parts:
         assert p.shape[1] == k_dim
 
     if len(parts) <= 2 and t_total <= 3072 and (t_total <= 1536 or k_dim <= 8192):
+        bm_req = 512 if bm is None else bm
+        bn_req = 1024 if bn is None else bn
+        vmem_req = 48 if vmem_limit_mb is None else vmem_limit_mb
+        eff_bn = next(b for b in (bn_req, 1024, 512, 256, 128) if b <= n_dim and n_dim % b == 0)
         n_parts = len(parts)
-        eff_vmem_mb = max(vmem_limit_mb, 62) if t_total > 1536 else vmem_limit_mb
+        eff_vmem_mb = max(vmem_req, 62) if t_total > 1536 else vmem_req
 
         def _wo_pinned_kernel(*refs):
             q_refs = refs[:n_parts]
@@ -4160,7 +4164,7 @@ def pallas_ulysses_wo_local(
             for q_r in q_refs:
                 c_p = q_r.shape[0]
                 bm_p = next(
-                    t for t in (bm, 512, 256, 128, 64, 32, 16, 8) if t <= c_p and c_p % t == 0
+                    t for t in (bm_req, 512, 256, 128, 64, 32, 16, 8) if t <= c_p and c_p % t == 0
                 )
                 for m0 in range(0, c_p, bm_p):
                     acc = jnp.dot(
@@ -4190,13 +4194,17 @@ def pallas_ulysses_wo_local(
             name=f"pallas_ulysses_wo_p{'_'.join(str(p.shape[0]) for p in parts)}_k{k_dim}_bn{eff_bn}",
         )(*parts, wo_fp8, wo_scale_2d)
 
+    bm_req = (1024 if t_total > 3072 else 512) if bm is None else bm
+    bn_req = (2048 if t_total > 3072 else 1024) if bn is None else bn
+    vmem_req = (62 if t_total > 3072 else 48) if vmem_limit_mb is None else vmem_limit_mb
+    eff_bn = next(b for b in (bn_req, 1024, 512, 256, 128) if b <= n_dim and n_dim % b == 0)
     q_cat = parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=0)
     t_blk = next(
         (t for t in range(1024, 0, -64) if t_total % t == 0),
         next(t for t in (1024, 512, 256, 128, 64, 32, 16, 8) if t_total % t == 0),
     )
     bm_eff = next(
-        t for t in (bm, 512, 256, 128, 64, 32, 16, 8) if t <= t_blk and t_blk % t == 0
+        t for t in (bm_req, 512, 256, 128, 64, 32, 16, 8) if t <= t_blk and t_blk % t == 0
     )
 
     def _wo_tiled_kernel(q_ref, w_ref, w_sc_ref, out_ref):
@@ -4222,7 +4230,7 @@ def pallas_ulysses_wo_local(
         out_shape=jax.ShapeDtypeStruct((t_total, n_dim), jnp.bfloat16),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel", "parallel"),
-            vmem_limit_bytes=vmem_limit_mb * (1 << 20),
+            vmem_limit_bytes=vmem_req * (1 << 20),
         ),
         name=f"pallas_ulysses_wo_tiled_t{t_total}_tb{t_blk}_k{k_dim}_bn{eff_bn}",
     )(q_cat, wo_fp8, wo_scale_2d)
