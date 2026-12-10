@@ -285,6 +285,20 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
 
     slab_w = 2048
     num_slabs = h_dim // slab_w
+    use_pfon = bool(
+        tok_tile_eff == 128
+        and d_fast_dma
+        and not use_zero_spill
+        and not d_fuse_p34
+        and not emit_fp8_attn_in
+        and chunk_size >= 2560
+        and num_steps >= 20
+    )
+    next_tile_off = (
+        out_tile_off
+        if (out_total_rows is not None or next_in_out is not None)
+        else 0
+    )
     inv_h = 1.0 / float(h_dim)
     next_in_cols = (h_dim + LANE) if emit_fp8_attn_in else h_dim
     next_in_dtype = (
@@ -1152,9 +1166,19 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
         u_fp8_scratch_ref,
         *tail_refs,
     ):
+        next_vmem_ref = next_dma_sem = None
+        out_vmem_ref = out_dma_sem = None
+        smid_vmem_ref = smid_dma_sem = None
+        if use_pfon:
+            next_vmem_ref, next_dma_sem = tail_refs[-2], tail_refs[-1]
+            out_vmem_ref, out_dma_sem = tail_refs[-4], tail_refs[-3]
+            smid_vmem_ref, smid_dma_sem = tail_refs[-6], tail_refs[-5]
+            tail_refs = tail_refs[:-6]
         if stream_bf16_out:
             fw_buf_ref = tail_refs[-1]
             tail_refs = tail_refs[:-1]
+        elif use_pfon:
+            fw_buf_ref = out_vmem_ref
         else:
             fw_buf_ref = new_stream_out_ref
         if use_blk_fp8_unpool:
@@ -1208,6 +1232,16 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                 _start_step(step + 1, 1 - slot)
 
         _wait_step(slot)
+
+        if use_pfon:
+            @pl.when(step == 0)
+            def _smid_step0_after_w0():
+                _smid_r0 = tile_off * tok_tile_eff if tile_off else 0
+                pltpu.make_async_copy(
+                    src_ref=stream_mid_ref.at[pl.ds(_smid_r0, tok_tile_eff), :],
+                    dst_ref=smid_vmem_ref,
+                    sem=smid_dma_sem,
+                ).start()
 
         # Phase 1: Zero-spill combine into u_scratch_ref [tok_tile_eff, 4096]
         amax_u_128 = jnp.zeros((tok_tile_eff, LANE), dtype=jnp.float32)
@@ -1345,6 +1379,21 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                         sem=w_sem_ref.at[sw_i],
                     ).wait()
 
+        if use_pfon and not stream_bf16_out:
+            @pl.when(step > 0)
+            def _wait_prev_out_f32():
+                _prev_s = jnp.maximum(step - 1, 0)
+                _prev_or0 = (
+                    (_prev_s + out_tile_off) * tok_tile_eff
+                    if out_tile_off
+                    else _prev_s * tok_tile_eff
+                )
+                pltpu.make_async_copy(
+                    src_ref=out_vmem_ref,
+                    dst_ref=new_stream_out_ref.at[pl.ds(_prev_or0, tok_tile_eff), :],
+                    sem=out_dma_sem,
+                ).wait()
+
         t_per_slab_k = tok_tile_eff // num_slabs
         p2_sub_n = (
             2048
@@ -1358,7 +1407,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                 and d_fast_dma
                 and slab_w >= 2048
                 and slab_w % 2048 == 0
-                and chunk_size >= 3072
+                and chunk_size >= 1024
             )
             else t64_sub_n
         )
@@ -1520,6 +1569,35 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                     p3_rb, p3_step = p34_r_blk, p_step
             else:
                 p3_rb, p3_step = p34_r_blk, p_step
+            if use_pfon:
+                _smid_r0 = (
+                    (step + tile_off) * tok_tile_eff
+                    if tile_off
+                    else step * tok_tile_eff
+                )
+                pltpu.make_async_copy(
+                    src_ref=stream_mid_ref.at[pl.ds(_smid_r0, tok_tile_eff), :],
+                    dst_ref=smid_vmem_ref,
+                    sem=smid_dma_sem,
+                ).wait()
+                if stream_bf16_out:
+                    @pl.when(step > 0)
+                    def _wait_prev_out_bf16():
+                        _prev_s = jnp.maximum(step - 1, 0)
+                        _prev_or0 = (
+                            (_prev_s + out_tile_off) * tok_tile_eff
+                            if out_tile_off
+                            else _prev_s * tok_tile_eff
+                        )
+                        pltpu.make_async_copy(
+                            src_ref=out_vmem_ref,
+                            dst_ref=new_stream_out_ref.at[
+                                pl.ds(_prev_or0, tok_tile_eff), :
+                            ],
+                            sem=out_dma_sem,
+                        ).wait()
+            smid_eff_ref = smid_vmem_ref if use_pfon else stream_mid_ref
+            out_eff_ref = out_vmem_ref if use_pfon else new_stream_out_ref
             sq_parts = []
             amax_parts = []
             for rb0 in range(0, tok_tile_eff, p3_rb):
@@ -1537,7 +1615,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                     branch_s = (
                         (fw_s * ir_r).astype(jnp.bfloat16).astype(jnp.float32)
                     )
-                    smid_c = stream_mid_ref[rb0:rb1, c0:c1]
+                    smid_c = smid_eff_ref[rb0:rb1, c0:c1]
                     if smid_is_bf16:
                         smid_c = smid_c.astype(jnp.float32)
                     new_s = (
@@ -1545,10 +1623,10 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                         + vecs_ref[3:4, c0:c1] * branch_s
                     )
                     if stream_bf16_out:
-                        new_stream_out_ref[rb0:rb1, c0:c1] = new_s.astype(jnp.bfloat16)
+                        out_eff_ref[rb0:rb1, c0:c1] = new_s.astype(jnp.bfloat16)
                         fw_buf_ref[rb0:rb1, c0:c1] = new_s
                     else:
-                        new_stream_out_ref[rb0:rb1, c0:c1] = new_s
+                        out_eff_ref[rb0:rb1, c0:c1] = new_s
                     if p3_step > p_step:
                         for k2 in range(0, p3_step, p_step):
                             ns_k = new_s[:, k2 : k2 + p_step]
@@ -1576,6 +1654,45 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                     else jnp.concatenate(amax_parts, axis=0)
                 )
 
+            if use_pfon:
+                @pl.when(step + 1 < num_steps)
+                def _pf_next_smid_post_p3():
+                    _smid_nr0 = (
+                        (step + 1 + tile_off) * tok_tile_eff
+                        if tile_off
+                        else (step + 1) * tok_tile_eff
+                    )
+                    pltpu.make_async_copy(
+                        src_ref=stream_mid_ref.at[pl.ds(_smid_nr0, tok_tile_eff), :],
+                        dst_ref=smid_vmem_ref,
+                        sem=smid_dma_sem,
+                    ).start()
+
+                _out_r0 = (
+                    (step + out_tile_off) * tok_tile_eff
+                    if out_tile_off
+                    else step * tok_tile_eff
+                )
+                pltpu.make_async_copy(
+                    src_ref=out_vmem_ref,
+                    dst_ref=new_stream_out_ref.at[pl.ds(_out_r0, tok_tile_eff), :],
+                    sem=out_dma_sem,
+                ).start()
+
+                @pl.when(step > 0)
+                def _wait_prev_next():
+                    _prev_s = jnp.maximum(step - 1, 0)
+                    _prev_nr0 = (
+                        (_prev_s + next_tile_off) * tok_tile_eff
+                        if next_tile_off
+                        else _prev_s * tok_tile_eff
+                    )
+                    pltpu.make_async_copy(
+                        src_ref=next_vmem_ref,
+                        dst_ref=next_in_out_ref.at[pl.ds(_prev_nr0, tok_tile_eff), :],
+                        sem=next_dma_sem,
+                    ).wait()
+            next_eff_ref = next_vmem_ref if use_pfon else next_in_out_ref
             inv_rms_next = jax.lax.rsqrt(
                 jnp.sum(sq_next_128, axis=1, keepdims=True) * jnp.float32(inv_h)
                 + jnp.float32(rms_eps)
@@ -1623,7 +1740,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                     for c0 in range(0, h_dim, p4_step):
                         c1 = c0 + p4_step
                         new_s = fw_buf_ref[rb0:rb1, c0:c1]
-                        next_in_out_ref[rb0:rb1, c0:c1] = jnp.clip(
+                        next_eff_ref[rb0:rb1, c0:c1] = jnp.clip(
                             new_s * ir_n * vecs_ref[4:5, c0:c1],
                             -448.0,
                             448.0,
@@ -1637,9 +1754,47 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                     for c0 in range(0, h_dim, p4_step):
                         c1 = c0 + p4_step
                         new_s = fw_buf_ref[rb0:rb1, c0:c1]
-                        next_in_out_ref[rb0:rb1, c0:c1] = (
+                        next_eff_ref[rb0:rb1, c0:c1] = (
                             new_s * ir_n * vecs_ref[4:5, c0:c1]
                         ).astype(jnp.bfloat16)
+            if use_pfon:
+                _next_r0 = (
+                    (step + next_tile_off) * tok_tile_eff
+                    if next_tile_off
+                    else step * tok_tile_eff
+                )
+                pltpu.make_async_copy(
+                    src_ref=next_vmem_ref,
+                    dst_ref=next_in_out_ref.at[pl.ds(_next_r0, tok_tile_eff), :],
+                    sem=next_dma_sem,
+                ).start()
+
+                @pl.when(step == num_steps - 1)
+                def _wait_last_async_outs():
+                    _last_or0 = (
+                        (step + out_tile_off) * tok_tile_eff
+                        if out_tile_off
+                        else step * tok_tile_eff
+                    )
+                    pltpu.make_async_copy(
+                        src_ref=out_vmem_ref,
+                        dst_ref=new_stream_out_ref.at[
+                            pl.ds(_last_or0, tok_tile_eff), :
+                        ],
+                        sem=out_dma_sem,
+                    ).wait()
+                    _last_nr0 = (
+                        (step + next_tile_off) * tok_tile_eff
+                        if next_tile_off
+                        else step * tok_tile_eff
+                    )
+                    pltpu.make_async_copy(
+                        src_ref=next_vmem_ref,
+                        dst_ref=next_in_out_ref.at[
+                            pl.ds(_last_nr0, tok_tile_eff), :
+                        ],
+                        sem=next_dma_sem,
+                    ).wait()
 
     u_fp8_rows = tok_tile_eff if fp8_unpool else 8
     extra_in_list, extra_spec, aliases = [], [], {}
@@ -1678,13 +1833,25 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                 pl.BlockSpec(
                     (tok_tile_eff // 16 if use_wpack else tok_tile_eff, LANE), tok_map
                 ),
-                pl.BlockSpec((tok_tile_eff, h_dim), tok_map),
+                (
+                    pl.BlockSpec(memory_space=pltpu.HBM)
+                    if use_pfon
+                    else pl.BlockSpec((tok_tile_eff, h_dim), tok_map)
+                ),
                 pl.BlockSpec((8, h_dim), lambda i, *_: (0, 0)),
                 *extra_spec,
             ],
             out_specs=[
-                pl.BlockSpec((tok_tile_eff, h_dim), out_tok_map),
-                pl.BlockSpec((tok_tile_eff, next_in_cols), next_out_map),
+                (
+                    pl.BlockSpec(memory_space=pltpu.HBM)
+                    if use_pfon
+                    else pl.BlockSpec((tok_tile_eff, h_dim), out_tok_map)
+                ),
+                (
+                    pl.BlockSpec(memory_space=pltpu.HBM)
+                    if use_pfon
+                    else pl.BlockSpec((tok_tile_eff, next_in_cols), next_out_map)
+                ),
             ],
             scratch_shapes=[
                 pltpu.VMEM((2, tok_tile_eff * topk, n2_cols, lanes), in_buf_dtype),
@@ -1713,6 +1880,18 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                 *(
                     [pltpu.VMEM((tok_tile_eff, h_dim), jnp.float32)]
                     if stream_bf16_out
+                    else []
+                ),
+                *(
+                    [
+                        pltpu.VMEM((tok_tile_eff, h_dim), stream_shard_mid.dtype),
+                        pltpu.SemaphoreType.DMA(()),
+                        pltpu.VMEM((tok_tile_eff, h_dim), stream_out_dtype),
+                        pltpu.SemaphoreType.DMA(()),
+                        pltpu.VMEM((tok_tile_eff, next_in_cols), next_in_dtype),
+                        pltpu.SemaphoreType.DMA(()),
+                    ]
+                    if use_pfon
                     else []
                 ),
             ],
