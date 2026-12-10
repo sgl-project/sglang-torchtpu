@@ -346,6 +346,7 @@ def _kernel(
     kv_group: tuple[int, int] = (1, 1),
     static_used: int = 0,
     prefetch_down: bool = False,
+    skip_padding: bool = False,
     bulk_exchange: bool = False,
     kv_mine_ref: Any = None,  # bulk_exchange: [P, heads/P, 3, T_l, D] bf16,
     # my q, k, v rows of each owner's heads that wait for phase B
@@ -1538,6 +1539,11 @@ def _kernel(
                 if bulk_exchange:
                     bulk_sends(item)[0]()
                 head, _, real, lo, count = span(item)
+                if skip_padding:
+                    # A tile of padding rows only waits for its primed key tile
+                    # and sends zeros (o 0, l 1; online m at the fixed max, so
+                    # its recorded sums read 1).
+                    count = jnp.where(real, count, 1)
                 # The first key tile writes the running state, so only the tail
                 # tile's padding rows start from the zero fill.
                 if tail_rows:
@@ -1574,11 +1580,27 @@ def _kernel(
 
                     pl.when(index + 1 == count)(lambda: prime_after(slot))
                     masked = (cut & (index == 0)) | (cut_real & (now == real_tiles - 1))
-                    visit(item, slot, now * block_kv, real, masked, fresh)
+                    if skip_padding:
+                        pl.when(real)(
+                            lambda: visit(
+                                item, slot, now * block_kv, real, masked, fresh
+                            )
+                        )
+                    else:
+                        visit(item, slot, now * block_kv, real, masked, fresh)
                     return 1 - slot
 
                 after = kv_body(0, base, True)
                 slot = 1 - lax.fori_loop(1, count, kv_body, after)
+                if skip_padding:
+
+                    @pl.when(~real)
+                    def _zeros():
+                        if not fixed:
+                            m_run[...] = jnp.full(m_run.shape, _FIXED_M, _F32)
+                        l_run[...] = jnp.ones(l_run.shape, _F32)
+                        o_run[...] = jnp.zeros(o_run.shape, _F32)
+
                 finish_item(item)
                 return 1 - slot
 
@@ -2413,6 +2435,7 @@ def stack(
     step_tables: bool = False,
     slab_modulate: bool = False,
     kv_group: int | tuple[int, int] = 1,
+    skip_padding: bool = False,
 ) -> Any:
     """Runs every block of ``weights`` on this device's rows.
 
@@ -2553,6 +2576,10 @@ def stack(
         (``loop_structure``): a group's cut follows from the key tiles'. 1:
         off, the plain program; other walks ignore it. A pair: the fixed-max
         and the online softmax's groups.
+      skip_padding: Query tiles of padding rows only (outside the dense
+        walk, which has none) attend nothing: their output rows are zeros
+        instead of their attention over the padding keys. Padding rows stay
+        finite either way and the real rows keep their bits.
 
     Returns:
       ``[T_l, H]`` bf16, the rows after the last block. Rows from ``used``
@@ -2704,6 +2731,7 @@ def stack(
         kv_group=kv_group,
         static_used=static_used,
         prefetch_down=prefetch_down,
+        skip_padding=skip_padding,
     )
     # bulk_exchange: kv_mine, an output after the four; kv receive per (parity,
     # local head); phase B's send semaphore and every device's head order

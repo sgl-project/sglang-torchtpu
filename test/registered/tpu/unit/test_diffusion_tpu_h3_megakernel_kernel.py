@@ -894,6 +894,21 @@ class TestStackInterpretMultiDevice(CustomTestCase):
         """
         self.assert_runs(_in_fresh_process(4, code, timeout=3600), 1, slack=2)
 
+    def test_two_devices_skip_padding(self):
+        # 360 live rows of 512 on two devices with two heads each (the bulk
+        # exchange): device 1's last query tile is all padding and only sends
+        # zeros; the real rows keep their bits, the race detector on.
+        code = """
+            kw = dict(used=360, heads=4, norm_scale=(0.3, 1.5))
+            base, want, _ = t._run(2, **kw)
+            got, _, raced = t._run(2, races=True, skip_padding=True, **kw)
+            finite = bool(t.np.isfinite(t.np.asarray(got, t.np.float32)).all())
+            print(json.dumps([[*t._errors(got, want),
+                               t._same_bits(got[:360], base[:360]) and finite
+                               and not raced]]))
+        """
+        self.assert_runs(_in_fresh_process(2, code, timeout=1800), 1)
+
     def test_eight_devices(self):
         # Eight devices, two heads each (the bulk exchange's 8 x 8 head
         # orders and phase A's per-device offsets), 128 rows a device, 900
@@ -1233,6 +1248,27 @@ class TestKernelLevers(CustomTestCase):
                 self.assertFalse(raced)
                 self.assertTrue(_same_bits(got, base))
 
+    def test_skip_padding_keeps_the_real_rows(self):
+        # Query tiles of padding rows send zeros instead of attending the
+        # padding keys: the real rows keep every bit and the padding stays
+        # finite. The generic walk at 100 live rows of 256 (the second query
+        # tile is all padding), and a static structure with a padding tile
+        # (100 of 512: not the dense walk; narrowed tail, a head tried at a
+        # fixed max in the online layer); the race detector on.
+        cases = {
+            "generic": dict(used=100, norm_scale=(0.3, 1.5)),
+            "structure": _lever_case(0, used=100),
+        }
+        for name, case in cases.items():
+            with self.subTest(case=name):
+                base, want, _ = _run(**case)
+                got, _, raced = _run(races=True, skip_padding=True, **case)
+                used = want.shape[0]
+                self.assertFalse(raced)
+                self.assertTrue(np.isfinite(np.asarray(got, np.float32)).all())
+                self.assertTrue(_same_bits(got[:used], base[:used]))
+                self.assertFalse(_same_bits(got[used:], base[used:]))
+
     def test_mask_scores_changes_no_bit(self):
         # Masked sub-blocks subtract a per-key column (the fixed max, or 0
         # online, at a visible key; +inf at a masked one) instead of
@@ -1571,6 +1607,7 @@ class TestOp(CustomTestCase):
                 "fixed_heads": None,
                 "return_peaks": False,
                 "narrow_tail": True,
+                "skip_padding": True,
                 "static_structure": 100,
             },
         )
@@ -1590,7 +1627,12 @@ class TestOp(CustomTestCase):
         self.assertTrue(on["prefetch_down"])
         self.assertEqual(
             dict(op.stack_kwargs(8)),
-            {"fixed_heads": None, "return_peaks": False, "narrow_tail": False},
+            {
+                "fixed_heads": None,
+                "return_peaks": False,
+                "narrow_tail": False,
+                "skip_padding": True,
+            },
         )
 
     def test_levers_that_change_nothing_or_clash(self):
@@ -1703,6 +1745,7 @@ class TestOp(CustomTestCase):
                         "fixed_heads": None,
                         "return_peaks": False,
                         "narrow_tail": True,
+                        "skip_padding": True,
                         "static_structure": structure,
                         **want[cell],
                     },

@@ -56,7 +56,13 @@ STACK_TILING = dataclasses.replace(
 # weights (a bound that holds for every input) and the online softmax
 # elsewhere. No heads vouched by measured activations, no peaks.
 STACK_KWARGS = types.MappingProxyType(
-    {"fixed_heads": None, "return_peaks": False, "narrow_tail": False}
+    {
+        "fixed_heads": None,
+        "return_peaks": False,
+        "narrow_tail": False,
+        # Query tiles of padding rows attend nothing (zeros): every call.
+        "skip_padding": True,
+    }
 )
 # A structured op runs a static structure at these (devices, rows a device),
 # the row counts it was compiled and checked at (VMEM, loop sizes), and the
