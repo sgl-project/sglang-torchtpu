@@ -6078,7 +6078,7 @@ def test_w92_bd4_sh64_fp8_c4k_s4_and_guards():
         ("opt_s3", f"{rm_sh},s3", 256, 64, False, True, False, (8192, 3, 4096, 16)),
         ("sh128", rm_sh.replace("shared64", "shared128"), 256, 128, False, True, False, (8192, 3, 4096, 16)),
         ("bf16", rm_sh.replace(",shfp8", ""), 256, 64, False, True, False, (8192, 3, 1024, 16)),
-        ("tp8_d2", rm_sh.replace("tp16,", ""), 256, 64, True, False, False, (8192, 4, 2048, 16)),
+        ("tp8_d2", rm_sh.replace("tp16,", ""), 256, 64, True, False, False, (4096, 4, 2048, 16)),
     ):
         cg, _, spgg, _, okg = mkb.resolve_step_c_rpa_plan(
             rm_g, sliding_window=None, pages_per_seq=544, phys_page_rows=(128 if bd4_g else 256),
@@ -6344,7 +6344,7 @@ def test_w94_d2_kn_bf16_sh64_q512_and_guards():
     )
 
     rm_bf16 = "w8,c4096,shared64,q256,pbf16,batchfull,foldcol,batch4,swanoz,noquest"
-    # 1. Planner contract: K>2 TP=8 D2 !shfp8 shared64 -> (chunk=8192, sub=2048, q=512); guards preserved.
+    # 1. Planner contract: K>2 TP=8 D2 !shfp8 shared64 -> (chunk=4096 on B in (128, 256) per dec-rpa-w101 else 8192, sub=2048, q=512); guards preserved.
     for B_i in (64, 128, 256, 384):
         c, ob, spg, gv, ok = mkb.resolve_step_c_rpa_plan(
             rm_bf16, sliding_window=None, pages_per_seq=288, phys_page_rows=256,
@@ -6353,7 +6353,8 @@ def test_w94_d2_kn_bf16_sh64_q512_and_guards():
             world_size=8, k2_fused=False,
         )
         assert ok and (not ob) and (not gv)
-        assert (c.loop_kind, c.chunk_sz, c.sh_sub_chunk, c.shared_q_tile) == ("shared64", 8192, 2048, 512), (B_i, c)
+        want_c = 4096 if B_i in (128, 256) else 8192
+        assert (c.loop_kind, c.chunk_sz, c.sh_sub_chunk, c.shared_q_tile) == ("shared64", want_c, 2048, 512), (B_i, c)
 
     for lbl, rm_g, d2_g, bd4_g, ws_g, k2_g, want_q in (
         ("k2_fused", rm_bf16, True, False, 8, True, 1024),
@@ -6444,7 +6445,7 @@ def test_w94_d2_kn_bf16_sh64_q512_and_guards():
         shared_group_size=64, has_shared_prefix=True, allow_large_b=True,
         world_size=8, k2_fused=False,
     )
-    assert ok_a and (cfg_a.shared_q_tile, cfg_a.sh_sub_chunk, cfg_a.chunk_sz) == (512, 2048, 8192)
+    assert ok_a and (cfg_a.shared_q_tile, cfg_a.sh_sub_chunk, cfg_a.chunk_sz) == (512, 2048, 4096)
     v_cols8 = ((sum(w for _, _, w in mkk2.step_c_vecs_f32_layout(pre_cols=2048, post_cols=4096, qkv_cols=1280, gate_cols=1024)) + 127) // 128) * 128
     env_a = {
         "SGLANG_TPU_KV_PACK_BD4": "0", "SGLANG_TPU_KV_PACK_DENSE2": "1",

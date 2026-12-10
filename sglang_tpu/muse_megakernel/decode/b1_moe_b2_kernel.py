@@ -5321,6 +5321,35 @@ def resolve_step_c_rpa_plan(
         and kv_pack_dense2
         and (not k2_fused)
         and (world_size is None or int(world_size) == 8)
+        and eff_b in (128, 256)
+        and not (raw_toks & {"c8192", "c8k", "s2", "s3"})
+    ):
+        # Wave-101 (dec-rpa-w101): on K>2 (not k2_fused) TP=8 D2 shared64 B in (128, 256),
+        # promote c4k s=4 while keeping sh_sub_chunk intact (0-ULP!):
+        # - BF16: -0.415..-1.498ms (-1.66%..-2.73%, 11/11) & -558..-561.5KB IMEM across 64K..256K;
+        # - SHFP8 (stacked w/ unr_sm0): -0.855..-2.334ms (-3.03%..-4.14%, 11/11) & -133KB IMEM!
+        # Keep B=64 at c8k (BF16 B=64 c4k regresses +0.791ms; SHFP8 B=64 c8k+unr_sm0 wins -1.006ms).
+        if 4 * 8 * phys_page_rows <= max_bkv_rows:
+            _is_fp8_w101 = bool(cfg_rpa.shared_fp8_qkpv or cfg_rpa.shared_fp8_pv_only)
+            _sub_keep_w101 = (
+                cfg_rpa.sh_sub_chunk
+                if cfg_rpa.sh_sub_chunk > 0
+                else (2048 if _is_fp8_w101 else 0)
+            )
+            cfg_rpa = dataclasses.replace(
+                cfg_rpa,
+                chunk_sz=4096,
+                max_ring_pages=8,
+                num_slots=4,
+                sh_sub_chunk=_sub_keep_w101,
+            )
+            bkv_slot_pages = max(8, priv_grp * priv_blk_pg if priv_grp > 1 else 8)
+    if (
+        (not shared_bad)
+        and sh_grp >= 64
+        and kv_pack_dense2
+        and (not k2_fused)
+        and (world_size is None or int(world_size) == 8)
         and not (cfg_rpa.shared_fp8_qkpv or cfg_rpa.shared_fp8_pv_only)
         and cfg_rpa.shared_q_tile == 1024
         and not (raw_toks & {"q1024", "q128", "shq256", "forceq256"})
