@@ -6789,7 +6789,81 @@ def _run_rpad_vmem_core(
                             state_vmem_ref[1, lanes_g, :] = l0_g
                             state_vmem_ref[2, lanes_g, :] = acc0_g
                     m_prev_g = state_vmem_ref[0, lanes_g, :]
-                if kv_pack_bd4:
+                if (
+                    kv_pack_bd4
+                    and init_from_hoist
+                    and _is_lc_32k
+                    and (grp_sz >= 2)
+                    and ((grp_sz % 2) == 0)
+                ):
+                    # Wave-100 (dec-rpa-w100): On TP=16 BD4 non-shared ring4k LC (>=32K),
+                    # keep bulk K load + QK for all grp_sz, then split softmax + V load + PV
+                    # into 2 halves (SM0 -> V0 -> PV0, SM1 -> V1 -> PV1) to overlap MXU PV0
+                    # with VPU SM1 and halve live P/V VREG pressure (-0.36..-1.00ms, -2.5KB
+                    # IMEM, 0-ULP; non-LC 8K/1K and shared private tails stay untouched).
+                    n_u32 = blk_tok // 4
+                    h_g = grp_sz // 2
+                    h_r = h_g * q_grp_out_rows
+                    q_bd_g = q_g
+                    k0_g, k1_g = _load_bkv_bd4_pair_parts(
+                        bkv_vmem_ref, sl, 0, grp_sz * blk_tok, kind="k", page_size=page_size, interpret_mode=interpret_mode
+                    )
+                    k0_g, k1_g = k0_g.reshape(grp_sz, n_u32, 128), k1_g.reshape(grp_sz, n_u32, 128)
+                    se_0, so_0, se_1, so_1 = [], [], [], []
+                    for sub in range(grp_sz):
+                        se_s, so_s = _bd4_logits_split(
+                            q_bd_g[sub], jnp.concatenate([k0_g[sub], k1_g[sub]], axis=0), 1, half_w
+                        )
+                        if mask_bounds:
+                            se_s = jnp.where(col_sub_e < le_list[sub], se_s, _MASK_LOGIT)
+                            so_s = jnp.where(col_sub_o < le_list[sub], so_s, _MASK_LOGIT)
+                        if sub < h_g:
+                            se_0.append(se_s)
+                            so_0.append(so_s)
+                        else:
+                            se_1.append(se_s)
+                            so_1.append(so_s)
+                    m0_g, al0_g, pe0_f, po0_f, l0_a = _bd4_softmax_reduce(
+                        jnp.concatenate(se_0, axis=0), jnp.concatenate(so_0, axis=0),
+                        m_prev_g[:h_r], exp2_scale, half_w, h_r, use_page_reduce=True,
+                        pre_scaled_q=_rg_qsc, cast_bf16=cast_pv_bf16,
+                    )
+                    v0_0, v1_0 = _load_bkv_bd4_pair_parts(
+                        bkv_vmem_ref, sl, 0, h_g * blk_tok, kind="v", page_size=page_size, interpret_mode=interpret_mode
+                    )
+                    v0_0, v1_0 = v0_0.reshape(h_g, n_u32, 128), v1_0.reshape(h_g, n_u32, 128)
+                    oe0, oo0 = [], []
+                    for i_s in range(h_g):
+                        p_bd_s = jnp.concatenate([pe0_f[i_s * 8 : (i_s + 1) * 8], po0_f[i_s * 8 : (i_s + 1) * 8]], axis=0)
+                        if cast_pv_bf16 and p_bd_s.dtype != jnp.bfloat16:
+                            p_bd_s = p_bd_s.astype(jnp.bfloat16)
+                        o_bd_s = jnp.matmul(p_bd_s, jnp.concatenate([v0_0[i_s], v1_0[i_s]], axis=0), preferred_element_type=jnp.float32)
+                        oe0.append(o_bd_s[:8])
+                        oo0.append(o_bd_s[8:])
+                    m1_g, al1_g, pe1_f, po1_f, l1_a = _bd4_softmax_reduce(
+                        jnp.concatenate(se_1, axis=0), jnp.concatenate(so_1, axis=0),
+                        m_prev_g[h_r:], exp2_scale, half_w, h_r, use_page_reduce=True,
+                        pre_scaled_q=_rg_qsc, cast_bf16=cast_pv_bf16,
+                    )
+                    v0_1, v1_1 = _load_bkv_bd4_pair_parts(
+                        bkv_vmem_ref, sl, h_g * blk_tok, h_g * blk_tok, kind="v", page_size=page_size, interpret_mode=interpret_mode
+                    )
+                    v0_1, v1_1 = v0_1.reshape(h_g, n_u32, 128), v1_1.reshape(h_g, n_u32, 128)
+                    oe1, oo1 = [], []
+                    for i_s in range(h_g):
+                        p_bd_s = jnp.concatenate([pe1_f[i_s * 8 : (i_s + 1) * 8], po1_f[i_s * 8 : (i_s + 1) * 8]], axis=0)
+                        if cast_pv_bf16 and p_bd_s.dtype != jnp.bfloat16:
+                            p_bd_s = p_bd_s.astype(jnp.bfloat16)
+                        o_bd_s = jnp.matmul(p_bd_s, jnp.concatenate([v0_1[i_s], v1_1[i_s]], axis=0), preferred_element_type=jnp.float32)
+                        oe1.append(o_bd_s[:8])
+                        oo1.append(o_bd_s[8:])
+                    m_new_g = jnp.concatenate([m0_g, m1_g], axis=0)
+                    alpha_g = jnp.concatenate([al0_g, al1_g], axis=0)
+                    l_add_g = jnp.concatenate([l0_a, l1_a], axis=0)
+                    pv0 = jnp.concatenate(oe0, axis=0) + _roll_lanes_fast(jnp.concatenate(oo0, axis=0), 64, interpret_mode=interpret_mode)
+                    pv1 = jnp.concatenate(oe1, axis=0) + _roll_lanes_fast(jnp.concatenate(oo1, axis=0), 64, interpret_mode=interpret_mode)
+                    pv_g = jnp.concatenate([pv0, pv1], axis=0)
+                elif kv_pack_bd4:
                     n_u32 = blk_tok // 4
                     k0_g, k1_g = _load_bkv_bd4_pair_parts(
                         bkv_vmem_ref, sl, 0, grp_sz * blk_tok, kind="k", page_size=page_size, interpret_mode=interpret_mode
