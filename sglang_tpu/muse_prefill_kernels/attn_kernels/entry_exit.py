@@ -886,7 +886,13 @@ def pallas_entry_fused_a2a_norm(
         if (tp_deg == 8 and t_shard >= 16384 and out_dtype == jnp.bfloat16)
         else (
             (64, 32, 8)
-            if ((tp_deg == 16 and t_shard <= 4096) or (tp_deg == 8 and t_shard <= 512))
+            if (
+                (tp_deg == 16 and t_shard <= 4096)
+                or (
+                    tp_deg == 8
+                    and (t_shard <= 512 or (t_shard == 1024 and out_dtype == jnp.bfloat16))
+                )
+            )
             else (128, 64, 32, 8)
         )
     )
@@ -1312,14 +1318,22 @@ def sp_entry_col_a2a(
         ):
             from .kernel_a1 import pallas_axis_index_1d
 
-            if t_total >= 4096 and t_total % 2 == 0 and h_col % 128 == 0:
+            if t_total >= 1024 and t_total % 2 == 0 and h_col % 128 == 0:
                 emb_col = _sc_gather_2d(
                     embed_col_shard,
                     safe_ids,
                     num_streams=2,
-                    num_row_subchunks=64 if t_total >= 32768 else 32,
+                    num_row_subchunks=(
+                        64
+                        if t_total >= 32768
+                        else (32 if t_total >= 2048 else (8 if h_col >= 1024 else 16))
+                    ),
                     col_chunk_size=1024 if (h_col % 1024 == 0 and t_total >= 16384) else 512,
-                    unpack_col_chunk=256 if (t_total == 4096 and h_col >= 256 and h_col % 256 == 0) else 128,
+                    unpack_col_chunk=(
+                        256
+                        if (t_total in (2048, 4096) and h_col >= 256 and h_col % 256 == 0)
+                        else 128
+                    ),
                 )
             else:
                 emb_col = embed_col_shard[safe_ids]
@@ -1396,11 +1410,12 @@ def sharded_rope_gather_128(
         and pos_safe.shape[0] >= 1024
         and cos_sin_128_table.shape[1] == 128
     ):
+        t_pos = pos_safe.shape[0]
         cs_local = _sc_gather_2d(
             cos_sin_128_table,
             pos_safe,
-            num_streams=2,
-            num_row_subchunks=16,
+            num_streams=4 if t_pos >= 16384 else 2,
+            num_row_subchunks=32 if t_pos >= 16384 else (64 if t_pos == 1024 else 16),
             col_chunk_size=128,
         )
     else:
@@ -1638,8 +1653,8 @@ def pallas_ulysses_xor_a2a_gate_wo_large(
     """Large-`c_k` (`>= 1024, % 512 == 0`) fused XOR A2A + sigmoid gate + Wo FP8 matmul.
 
     Uses `m_chunk=512`, `bn=8192`, dedicated 2-slot `ack_sems` (replacing `get_barrier_semaphore`),
-    early `ssems` drain + `m_p + 2` A2A overlap, and overlapped `out_bm=256` HBM output stores
-    across passes (`bm=512, sub_n=2048` when `c_k >= 32768`, `bm=128, sub_n=1024` below).
+    early `ssems` drain + `m_p + 2` A2A overlap, and overlapped `out_bm` HBM output stores
+    across passes (`bm=512, sub_n=4096, out_bm=512` when `c_k >= 32768`, `bm=128, sub_n=1024, out_bm=256` below).
     """
     if act_scale is None:
         from .kernel_a3 import STATIC_A3_ACT_SCALE
@@ -1677,13 +1692,15 @@ def pallas_ulysses_xor_a2a_gate_wo_large(
     bn = n_dim
     use_large_tile = c_k >= 32768
     bm = 512 if use_large_tile else 128
-    if use_large_tile and bn >= 2048 and bn % 2048 == 0:
+    if use_large_tile and bn >= 4096 and bn % 4096 == 0:
+        sub_n = 4096
+    elif use_large_tile and bn >= 2048 and bn % 2048 == 0:
         sub_n = 2048
     elif bn >= 1024 and bn % 1024 == 0:
         sub_n = 1024
     else:
         sub_n = 512
-    out_bm = 512 if (use_tp8_ks1024 and use_large_tile) else 256
+    out_bm = 512 if use_large_tile else 256
     n_out_chunks = m_chunk // out_bm
     fp8_max = 448.0
     n_k_steps = 8
