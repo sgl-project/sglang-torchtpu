@@ -99,5 +99,3 @@ PREFILL_CONFIG["server_args"].update(
 )
 # Buffered point-to-point PP hand-off (PR #1901, credit: chenjincheng@).
 PREFILL_CONFIG["runtime_env"]["SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF"] = "1"
-# Deeper PP micro-batch pipeline under buffered hand-off (PR #2680 / #1932, credit: chenjincheng@).
-PREFILL_CONFIG["server_args"]["pp_async_batch_depth"] = 4
