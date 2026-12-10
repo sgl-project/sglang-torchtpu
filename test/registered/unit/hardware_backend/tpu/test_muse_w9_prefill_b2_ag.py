@@ -30,11 +30,12 @@ def test_w47_resolve_b2_ag_wave_schedule_contract() -> None:
             16,
             {
                 4: (),
-                6: (3, 2, 1),
-                8: (3, 2, 2, 1),
-                12: (3, 3, 3, 2, 1),
+                6: (3, 1, 1, 1),
+                8: (3, 2, 1, 1, 1),
+                12: (3, 3, 2, 2, 1, 1),
                 16: (4, 3, 3, 3, 2, 1),
                 24: (6, 5, 5, 4, 3, 1),
+                28: (6, 6, 5, 4, 3, 2, 1, 1),
             },
         ),
         (
@@ -493,5 +494,136 @@ def test_w51_pipe4_3d_dus_tpu7x_aot_zero_pre_ag_reshape() -> None:
                 jax.clear_caches()
                 gc.collect()
         finally:
+            jax.clear_caches()
+            gc.collect()
+
+
+def test_b2_ag16_ovl_barrier_subn1024_q32_interpret_and_aot() -> None:
+    """Verify overlapped AG entry barrier, EP=16 sub_n=1024, and 32x2048 quantize 0-ULP + TPU7x AOT."""
+    jax = pytest.importorskip("jax")
+    jnp = pytest.importorskip("jax.numpy")
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    cpu_devs = jax.devices("cpu")
+    if len(cpu_devs) < 16:
+        pytest.skip(f"need 16 CPU devices for EP=16 interpret, got {len(cpu_devs)}")
+
+    real_pc = pl.pallas_call
+
+    def _nan_interp(*args, **kwargs):
+        kwargs["interpret"] = pltpu.InterpretParams(
+            detect_races=True, uninitialized_memory="nan"
+        )
+        return real_pc(*args, **kwargs)
+
+    rng = np.random.default_rng(20261252)
+    ep_sz, t_loc, h_dim, he_dim, n_exp = 16, 1024, 8192, 4096, 256
+    tot_tok = ep_sz * t_loc
+    mesh = Mesh(np.array(cpu_devs[:ep_sz]), ("model",))
+    attn = jnp.array((rng.standard_normal((tot_tok, h_dim)) * 0.2).astype(np.float32)).astype(jnp.bfloat16)
+    stream = jnp.array((rng.standard_normal((tot_tok, h_dim)) * 0.25).astype(np.float32))
+    a_attn = jnp.array(rng.uniform(0.6, 1.4, (h_dim,)).astype(np.float32))
+    b_attn = jnp.array(rng.uniform(0.6, 1.4, (h_dim,)).astype(np.float32))
+    pffn_w = jnp.array(rng.uniform(0.6, 1.4, (h_dim,)).astype(np.float32))
+    w_r = jnp.array((rng.standard_normal((h_dim, n_exp)) * 0.05).astype(np.float32)).astype(jnp.bfloat16)
+    bias = jnp.array((rng.standard_normal((n_exp,)) * 0.1).astype(np.float32))
+    wp_fp8 = jnp.array((rng.standard_normal((h_dim, he_dim)) * 0.15).astype(np.float32)).astype(jnp.float8_e4m3fn)
+    wp_sc = jnp.array(rng.uniform(0.6, 1.4, (he_dim,)).astype(np.float32))
+    pe_w = jnp.array(rng.uniform(0.6, 1.4, (he_dim,)).astype(np.float32)).astype(jnp.bfloat16)
+
+    with (
+        patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+        tpu_info_for_cpu_export(),
+        patch.object(pl, "pallas_call", _nan_interp),
+        patch.dict(os.environ, _B2_AG_ENV),
+    ):
+        def _ref_body(att_s, st_s, aa, ba, pf, wr, bi, wp, wps, pe):
+            fp8_l, _, smid, tk_u, tk_w = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                att_s, st_s, aa, ba, pf, wr, bi, wp, wps, pe,
+                router_mode="bf16_pre", fp8_wpool=True, half_idx=None,
+                topk=8, emit_fp8_gmm=True, static_fp8_scale=8.0,
+            )
+            hs_ag = jax.lax.all_gather(
+                fp8_l.reshape(t_loc * 32, 128)[None, ...],
+                axis_name="model", axis=0, tiled=True,
+            ).reshape(tot_tok, 32, 128)
+            return hs_ag, smid, tk_u, tk_w
+
+        def _cand_body(att_s, st_s, aa, ba, pf, wr, bi, wp, wps, pe):
+            hs_ag, _, smid, tk_u, tk_w = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                att_s, st_s, aa, ba, pf, wr, bi, wp, wps, pe,
+                router_mode="bf16_pre", fp8_wpool=True, half_idx=None,
+                topk=8, emit_fp8_gmm=True, static_fp8_scale=8.0,
+                ag_axis_name="model",
+            )
+            return hs_ag, smid, tk_u, tk_w
+
+        in_sp = (P("model", None), P("model", None)) + (P(),) * 8
+        out_sp = (P(), P("model", None), P("model", None), P("model", None))
+        r_hs, r_sm, r_id, r_tw = jax.jit(
+            jax.shard_map(_ref_body, mesh=mesh, in_specs=in_sp, out_specs=out_sp, check_vma=False)
+        )(attn, stream, a_attn, b_attn, pffn_w, w_r, bias, wp_fp8, wp_sc, pe_w)
+        c_hs, c_sm, c_id, c_tw = jax.jit(
+            jax.shard_map(_cand_body, mesh=mesh, in_specs=in_sp, out_specs=out_sp, check_vma=False)
+        )(attn, stream, a_attn, b_attn, pffn_w, w_r, bias, wp_fp8, wp_sc, pe_w)
+
+        r_u8 = np.asarray(jax.lax.bitcast_convert_type(r_hs, jnp.uint8))
+        for s_i, sh in enumerate(c_hs.addressable_shards):
+            c_u8 = np.asarray(jax.lax.bitcast_convert_type(sh.data, jnp.uint8))
+            assert int(np.sum(r_u8 != c_u8)) == 0, f"shard {s_i} hs mismatch"
+        assert float(np.max(np.abs(np.asarray(r_sm) - np.asarray(c_sm)))) == 0.0
+        assert int(np.sum(np.asarray(r_id) != np.asarray(c_id))) == 0
+        assert float(np.max(np.abs(np.asarray(r_tw, np.float32) - np.asarray(c_tw, np.float32)))) == 0.0
+    jax.clear_caches()
+    gc.collect()
+
+    sd = jax.ShapeDtypeStruct
+    with (
+        patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+        tpu_info_for_cpu_export(),
+        jax.default_device(jax.devices("cpu")[0]),
+        patch.dict(os.environ, _B2_AG_ENV),
+    ):
+        topo = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+        aot_mesh = Mesh(np.array(topo.devices).reshape(16), ("model",))
+        sh_r = NamedSharding(aot_mesh, P())
+        sh_m2 = NamedSharding(aot_mesh, P("model", None))
+        in_sp = (P("model", None), P("model", None)) + (P(),) * 8
+        out_sp = (P(), P("model", None), P("model", None), P("model", None))
+        for t_l, nv4_s in ((768, 0.0), (1024, 0.0), (3584, 0.0), (1024, 1.5)):
+            def _aot_body(att_s, st_s, aa, ba, pf, wr, bi, wp, wps, pe, _nv4=nv4_s):
+                hs_ag, _, smid, tk_u, tk_w = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                    att_s, st_s, aa, ba, pf, wr, bi, wp, wps, pe,
+                    router_mode="bf16_pre", fp8_wpool=True, half_idx=None,
+                    topk=8, emit_fp8_gmm=True, static_fp8_scale=8.0,
+                    emit_nvfp4_static_scale=_nv4, ag_axis_name="model",
+                )
+                return hs_ag, smid, tk_u, tk_w
+
+            comp = (
+                jax.jit(
+                    jax.shard_map(_aot_body, mesh=aot_mesh, in_specs=in_sp, out_specs=out_sp, check_vma=False)
+                )
+                .trace(
+                    sd((16 * t_l, 8192), jnp.bfloat16, sharding=sh_m2),
+                    sd((16 * t_l, 8192), jnp.float32, sharding=sh_m2),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192, 256), jnp.bfloat16, sharding=sh_r),
+                    sd((256,), jnp.float32, sharding=sh_r),
+                    sd((8192, 4096), jnp.float8_e4m3fn, sharding=sh_r),
+                    sd((4096,), jnp.float32, sharding=sh_r),
+                    sd((4096,), jnp.bfloat16, sharding=sh_r),
+                )
+                .lower()
+                .compile()
+            )
+            imem = int(getattr(comp.memory_analysis(), "generated_code_size_in_bytes", -1))
+            assert 0 < imem <= 2_200_000, f"t_loc={t_l} nv4={nv4_s} imem={imem}"
+            del comp
             jax.clear_caches()
             gc.collect()
