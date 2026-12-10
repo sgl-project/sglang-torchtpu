@@ -2470,11 +2470,10 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 or (
                     rows == 512
                     and world_size == 8
-                    and bool(getattr(base_cfg, "lhs_fp8", False))
                     and pps_chk_nc > 5
                 )
             )
-            and (world_size == 16 or bool(getattr(base_cfg, "lhs_fp8", False)))
+            and (world_size == 16 or bool(getattr(base_cfg, "lhs_fp8", False)) or rows == 512)
             and scale_block_kn >= 256
             and hasattr(base_cfg, "unroll_m16_gmm2")
         ):
