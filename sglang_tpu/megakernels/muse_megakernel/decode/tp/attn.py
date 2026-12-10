@@ -243,6 +243,7 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
 
     def ring_slot(i):
         return (i + sbase) % KR_g if swa_pre else i % KR_g
+
     r0 = pl.multiple_of(j * q, q)
     qg = q * g
     p_lo, first_ch, n_ch = req_geom(geo, j)
