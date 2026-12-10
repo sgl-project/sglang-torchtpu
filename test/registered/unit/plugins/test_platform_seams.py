@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU tests for the wave-1 platform seams: PlatformCapabilities, OotReplaceable,
+"""CPU tests for the wave-1 platform seams: PlatformCapabilities, OotReplaceable
+(directly and through a HookRegistry class REPLACE),
 HelperCompilePolicy / maybe_compile. Runs without TPU hardware."""
 
 import ast
@@ -20,7 +21,8 @@ from sglang.srt.compilation import helper_compile
 from sglang.srt.compilation.helper_compile import HelperCompilePolicy, maybe_compile
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
-from sglang.srt.plugins import oot_classes
+from sglang.srt.plugins import hook_registry, oot_classes
+from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 from sglang.srt.plugins.oot_classes import (
     OotReplaceable,
     clear_oot_replacements,
@@ -456,6 +458,144 @@ class TestOotReplaceable(CustomTestCase):
             self.assertIs(type(clone), _Oot)
             self.assertEqual((clone.value, clone.tag), (5, "early"))
             self.assertFalse(hasattr(clone, "oot_init_ran"))
+
+
+def _isolate_hook_registry(test):
+    """Run ``test`` on an empty HookRegistry and put back what was there before."""
+    saved = (
+        {target: list(hooks) for target, hooks in HookRegistry._hooks.items()},
+        set(HookRegistry._patched),
+        set(HookRegistry._substituted),
+    )
+
+    def restore():
+        HookRegistry.reset()
+        HookRegistry._hooks.update(saved[0])
+        HookRegistry._patched.update(saved[1])
+        HookRegistry._substituted.update(saved[2])
+
+    HookRegistry.reset()
+    test.addCleanup(restore)
+
+
+class TestHookRegistryReplaceOnOotReplaceable(CustomTestCase):
+    """A class REPLACE on an OotReplaceable class replaces construction only."""
+
+    def setUp(self):
+        _isolate_oot_registry(self)
+        _isolate_hook_registry(self)
+        # A throwaway module, so a wrong rebind cannot leak into other tests.
+        self.mod = types.ModuleType("_seam_hook_targets")
+        exec(
+            textwrap.dedent(
+                """
+                from sglang.srt.plugins.oot_classes import OotReplaceable
+
+                class Base(OotReplaceable):
+                    pass
+
+                class CoreSub(Base):
+                    pass
+
+                class Plain:
+                    pass
+
+                def build():
+                    return Base()
+
+                def is_base(obj):
+                    return isinstance(obj, Base)
+                """
+            ),
+            self.mod.__dict__,
+        )
+        patcher = patch.dict(sys.modules, {self.mod.__name__: self.mod})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.base = self.mod.Base
+        self.target = f"{self.mod.__name__}.Base"
+
+    def test_replace_builds_the_replacement_and_keeps_the_name(self):
+        class Replacement(self.base):
+            pass
+
+        HookRegistry.register(self.target, Replacement, HookType.REPLACE)
+        HookRegistry.apply_hooks()
+
+        self.assertIs(type(self.mod.build()), Replacement)
+        self.assertIs(self.mod.Base, self.base)
+        self.assertIs(oot_base_class(Replacement), self.base)
+        core_sub = self.mod.CoreSub()
+        self.assertIs(type(core_sub), self.mod.CoreSub)
+        self.assertTrue(self.mod.is_base(core_sub))
+
+    def test_registering_the_same_replace_again_is_a_no_op(self):
+        class Replacement(self.base):
+            pass
+
+        with self.assertNoLogs(hook_registry.logger, level="WARNING"):
+            HookRegistry.register(self.target, Replacement, HookType.REPLACE)
+            HookRegistry.register(self.target, Replacement, HookType.REPLACE)
+        HookRegistry.apply_hooks()
+        HookRegistry.apply_hooks()
+        self.assertIs(type(self.mod.build()), Replacement)
+
+    def test_two_replacements_for_one_class_raise(self):
+        class First(self.base):
+            pass
+
+        class Second(self.base):
+            pass
+
+        HookRegistry.register(self.target, First, HookType.REPLACE)
+        HookRegistry.register(self.target, Second, HookType.REPLACE)
+        with self.assertRaises(ValueError):
+            HookRegistry.apply_hooks()
+
+    def test_another_hook_on_the_same_class_raises(self):
+        class Replacement(self.base):
+            pass
+
+        HookRegistry.register(self.target, Replacement, HookType.REPLACE)
+        HookRegistry.register(
+            self.target, lambda orig, *a, **k: orig(*a, **k), HookType.AROUND
+        )
+        with self.assertRaises(TypeError):
+            HookRegistry.apply_hooks()
+
+    def test_a_failed_substitution_raises_instead_of_logging(self):
+        class Replacement(self.base):
+            pass
+
+        # Replacement does not derive from CoreSub, so it cannot stand in for it.
+        HookRegistry.register(
+            f"{self.mod.__name__}.CoreSub", Replacement, HookType.REPLACE
+        )
+        with self.assertRaises(TypeError):
+            HookRegistry.apply_hooks()
+
+    def test_replace_on_a_plain_class_still_rebinds_the_name(self):
+        class PlainReplacement(self.mod.Plain):
+            pass
+
+        HookRegistry.register(
+            f"{self.mod.__name__}.Plain", PlainReplacement, HookType.REPLACE
+        )
+        HookRegistry.apply_hooks()
+        self.assertIs(self.mod.Plain, PlainReplacement)
+
+    def test_replace_on_a_core_quant_method_keeps_the_core_name(self):
+        from sglang.srt.layers.quantization import fp8 as fp8_module
+
+        HookRegistry.register(
+            "sglang.srt.layers.quantization.fp8.Fp8LinearMethod",
+            _TpuLikeFp8LinearMethod,
+            HookType.REPLACE,
+        )
+        HookRegistry.apply_hooks()
+        self.assertIs(fp8_module.Fp8LinearMethod, Fp8LinearMethod)
+        method = Fp8LinearMethod(_fp8_block_config())
+        self.assertIs(type(method), _TpuLikeFp8LinearMethod)
 
 
 class TestExactClassChecks(CustomTestCase):

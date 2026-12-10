@@ -6,17 +6,24 @@ A class that mixes in :class:`OotReplaceable` lets a platform plugin register a
 subclass once; every later construction of exactly that class then builds the
 subclass. vLLM's ``CustomOp.register_oot`` has the same shape.
 
+Plugins register through ``HookRegistry``: a class ``HookType.REPLACE`` whose
+target mixes in ``OotReplaceable`` lands here instead of rebinding the name.
+Unlike a rebind, the name, ``isinstance`` checks against it and subclasses
+defined in other modules keep meaning the core class, whatever the import
+order. :func:`register_oot_replacement` is what that hook calls.
+
 Lookup is by exact type: subclasses of a registered base, and the replacement
 itself, construct unchanged. A plugin's own subclass of a replaced base must
 therefore derive from the replacement, or it never gets the replacement's
 behaviour. Replacements do not chain.
 
-Register before core first builds the base, e.g. from the platform's
-``init_backend()``. The registry also applies to the ``base.__new__`` calls
-that ``copy``, ``deepcopy`` and ``pickle`` make: a base instance built before
-registration is rebuilt as the replacement, without running its ``__init__``.
-An instance built after registration already is the replacement and copies and
-pickles as itself.
+Register before core first builds the base: ``load_plugins()`` applies hooks at
+process start, and a platform may also call :func:`register_oot_replacement`
+from its ``init_backend()``. The registry also applies to the ``base.__new__``
+calls that ``copy``, ``deepcopy`` and ``pickle`` make: a base instance built
+before registration is rebuilt as the replacement, without running its
+``__init__``. An instance built after registration already is the replacement
+and copies and pickles as itself.
 """
 
 from __future__ import annotations
