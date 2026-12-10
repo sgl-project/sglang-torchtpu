@@ -16,6 +16,7 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.attention_pallas_rpa_base import BaseTpuPallasRpaAttnBackend
 from sglang_tpu.experimental.sampling.sampling_batch_info import HostPaddedSamplingInfo
 from sglang_tpu.experimental.speculative.base_spec_worker import TpuSpecWorker
 from sglang_tpu.experimental.speculative.chain_info import HostPaddedChainDraftInput
@@ -24,6 +25,7 @@ from sglang_tpu.experimental.speculative.spec_ops import (
     gather_future_bucket_state,
     pad_state_rows,
     seed_pd_carry_and_checkpoints,
+    seed_pd_carry_checkpoints_and_dsa,
 )
 from sglang_tpu.host_metadata_cache import HostMetadataCache
 from sglang_tpu.mamba_pool import AT_SLOT
@@ -82,6 +84,77 @@ class TestPdFusedBucketOps(CustomTestCase):
         self.assertEqual(batch.orig_seq_lens.device.type, "cpu")
         self.assertEqual(batch.orig_seq_lens.dtype, torch.int32)
         self.assertEqual(batch.orig_seq_lens.tolist(), [10])
+
+    def test_shared_page_indices_cache_across_backends_and_invalidation(self):
+        req_to_token = torch.zeros((8, 64), dtype=torch.int32)
+        req_to_token[1, 0] = 16
+        req_to_token[1, 16] = 32
+        req_to_token[2, 0] = 48
+        pool = SimpleNamespace(req_to_token=req_to_token)
+
+        def make_backend():
+            b = object.__new__(BaseTpuPallasRpaAttnBackend)
+            b.req_to_token_pool = pool
+            b._host_metadata_cache = HostMetadataCache()
+            b._page_stride = 16
+            b._host_page_cols = None
+            return b
+
+        target_b = make_backend()
+        draft_b = make_backend()
+        rows = torch.tensor([1, 2, 0, 0], dtype=torch.int64)
+        device = torch.device("cpu")
+
+        cpu1, dev1 = target_b._get_page_indices_metadata(
+            req_to_token=req_to_token,
+            req_pool_indices=rows,
+            bs=4,
+            pages_per_seq=4,
+            device=device,
+        )
+        # Second backend on same pool gets exact same tensor without rebuilding.
+        cpu2, dev2 = draft_b._get_page_indices_metadata(
+            req_to_token=req_to_token,
+            req_pool_indices=rows,
+            bs=4,
+            pages_per_seq=4,
+            device=device,
+        )
+        self.assertIs(cpu1, cpu2)
+        self.assertIs(dev1, dev2)
+        self.assertEqual(cpu1[:8].tolist(), [1, 2, 0, 0, 3, 0, 0, 0])
+
+        # Mutating req_to_token bumps _version and invalidates the shared cache.
+        req_to_token[2, 16] = 64
+        cpu3, dev3 = draft_b._get_page_indices_metadata(
+            req_to_token=req_to_token,
+            req_pool_indices=rows,
+            bs=4,
+            pages_per_seq=4,
+            device=device,
+        )
+        self.assertEqual(cpu3[:8].tolist(), [1, 2, 0, 0, 3, 4, 0, 0])
+
+        # active_pages slices only the live prefix and invalidates if active_pages grows.
+        req_to_token[1, 32] = 80
+        cpu_short, _ = target_b._get_page_indices_metadata(
+            req_to_token=req_to_token,
+            req_pool_indices=rows,
+            bs=4,
+            pages_per_seq=4,
+            active_pages=2,
+            device=device,
+        )
+        self.assertEqual(cpu_short[:8].tolist(), [1, 2, 0, 0, 3, 4, 0, 0])
+        cpu_wider, _ = target_b._get_page_indices_metadata(
+            req_to_token=req_to_token,
+            req_pool_indices=rows,
+            bs=4,
+            pages_per_seq=4,
+            active_pages=3,
+            device=device,
+        )
+        self.assertEqual(cpu_wider[:8].tolist(), [1, 2, 5, 0, 3, 4, 0, 0])
 
     def test_gather_future_bucket_state_and_deferred_resolve(self):
         output_tokens_buf = torch.tensor([999, 10, 20, 30, 40], dtype=torch.int64)
@@ -178,6 +251,20 @@ class TestPdFusedBucketOps(CustomTestCase):
         self.assertEqual(int(new_offsets[3]), AT_SLOT)
         self.assertEqual(int(new_offsets[6]), AT_SLOT)
         self.assertEqual(int(new_offsets[1]), 3)
+
+        dsa_table = torch.full((8, 4), -1, dtype=torch.int32)
+        dsa_seeds = torch.tensor(
+            [[10, 11, 12, -1], [20, 21, -1, -1], [-1, -1, -1, -1], [-1, -1, -1, -1]],
+            dtype=torch.int32,
+        )
+        c2, o2, d2 = seed_pd_carry_checkpoints_and_dsa(
+            carry, rows, hidden, offsets, mamba_slots, AT_SLOT, dsa_table, dsa_seeds
+        )
+        self.assertEqual(c2[2].tolist(), [1.0, 2.0, 3.0, 4.0])
+        self.assertEqual(int(o2[3]), AT_SLOT)
+        self.assertEqual(d2[2].tolist(), [10, 11, 12, -1])
+        self.assertEqual(d2[5].tolist(), [20, 21, -1, -1])
+        self.assertEqual(d2[1].tolist(), [-1, -1, -1, -1])
 
 
 if __name__ == "__main__":
