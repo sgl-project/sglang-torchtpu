@@ -6477,12 +6477,8 @@ class TestMuseW24PreShort(unittest.TestCase):
                     ).lower(lowering_platforms=("tpu",))
                     tb_exp = (
                         2048
-                        if (tp == 16 and ck == 2048)
-                        else (
-                            1536
-                            if (tp == 8 and ck == 3072 and q_dt == jnp.float8_e4m3fn)
-                            else 1024
-                        )
+                        if (tp == 16 and ck in (2048, 4096))
+                        else (1536 if (tp == 8 and ck == 3072) else 1024)
                     )
                     fq8_sfx = "_fq8" if q_dt == jnp.float8_e4m3fn else ""
                     self.assertIn(f"pallas_a1_ulysses_qkv_c{ck}_q{h_q*64}_kv{2*h_kv*64}_tb{tb_exp}_tm128{fq8_sfx}", low_ql.as_text("stablehlo"))
@@ -6509,7 +6505,7 @@ class TestMuseW24PreShort(unittest.TestCase):
                 jax.ShapeDtypeStruct((16, 64, 128), jnp.float32, sharding=sh16),
                 jax.ShapeDtypeStruct((16, 64, 128), jnp.float32, sharding=sh16),
             ).lower(lowering_platforms=("tpu",))
-            self.assertIn("pallas_a1_l61_qg_n64_q512_snq256", low_l61.as_text("stablehlo"))
+            self.assertIn("pallas_a1_l61_qg_n64_q512_snq512", low_l61.as_text("stablehlo"))
             self.assertGreater(low_l61.compile().memory_analysis().generated_code_size_in_bytes, 0)
 
             # 4. pallas_sp_kv_local_bf16_fkvq (t_shard=512..3072, qs8=T/F, tm=128/256) + pallas_a1_qg_1way_fkv_zc AOT
