@@ -1331,6 +1331,9 @@ def _fp8_lm_head_fused_topk64_kernel(
     tail_cols = vp % tn
     has_tail = tail_cols > 0
     n_m = b_pad // bm_mxu
+    n_b128 = (b_pad // 128) if b_pad >= 128 else 1
+    bm_out = min(bm_mxu, 128)
+    n_v_128 = (bm_mxu // 128) if bm_mxu >= 128 else 1
     added_width = local_width - org_vocab_padded_count
     n_grp = (128 // bm_mxu) if (use_pack_fold and bm_mxu < 128 and n_m == 1) else 1
 
@@ -1386,8 +1389,8 @@ def _fp8_lm_head_fused_topk64_kernel(
     neg_inf_8 = jnp.full((8, 128), -jnp.inf, dtype=jnp.float32)
     max_i32_8 = jnp.full((8, 128), 0x7FFFFFFF, dtype=jnp.int32)
 
-    use_vreg_carry = bool(n_m == 1 and exact_tie_break)
-    if n_m == 1:
+    use_vreg_carry = bool(n_b128 == 1 and exact_tie_break)
+    if n_b128 == 1:
         for k in range(8):
             sl = pl.ds(k * 8, 8)
             top_v_buf[sl, :] = neg_inf_8
@@ -1407,7 +1410,7 @@ def _fp8_lm_head_fused_topk64_kernel(
             arg_i_buf[a_sl, :] = max_i32_8
             return jnp.int32(0)
 
-        lax.fori_loop(0, n_m, _init_m, jnp.int32(0))
+        lax.fori_loop(0, n_b128, _init_m, jnp.int32(0))
 
     if n_grp > 1:
         bm_shift = bm_mxu.bit_length() - 1
@@ -1492,7 +1495,7 @@ def _fp8_lm_head_fused_topk64_kernel(
             a_base = pl.multiple_of(im_idx * 8, 8)
             rs_m = pl.ds(r_m, bm_mxu)
             w_sl = w_buf[slot, :, pl.ds(0, cur_sn)] if is_z else w_buf[slot, :, pl.ds(c_sub, cur_sn)]
-            scaled = jnp.dot(x_ref[rs_m, :], w_sl, preferred_element_type=jnp.float32) * s_vec
+            scaled_big = jnp.dot(x_ref[rs_m, :], w_sl, preferred_element_type=jnp.float32) * s_vec
             if isinstance(do_pf_after_dot, bool):
                 if do_pf_after_dot:
                     _pf_next(tile_idx, slot, has_next_prefetch)
@@ -1501,8 +1504,9 @@ def _fp8_lm_head_fused_topk64_kernel(
                 def _pf_traced():
                     _pf_next(tile_idx, slot, has_next_prefetch)
 
-            arg_st = st_in
+            arg_st = st_in if use_vreg_carry else None
             if n_grp > 1:
+                scaled = scaled_big
                 n_q_tot = cur_sn // 128
                 if n_grp == 8:
                     st = jnp.concatenate(
@@ -1526,32 +1530,44 @@ def _fp8_lm_head_fused_topk64_kernel(
                         blk_t_buf[...] = st.T
                         arg_st = _merge_128_folded(c_pk, do_mask=do_mask, arg_state=arg_st)
             else:
-                for q in range(cur_sn // 128):
-                    q_off = q * 128
-                    blk = scaled[:, q_off : q_off + 128]
-                    if bm_mxu < 128:
-                        blk = jnp.pad(blk, ((0, 128 - bm_mxu), (0, 0)), constant_values=-jnp.inf)
-                    blk_t_buf[...] = blk.T
-                    for h_off in (0, 64):
-                        arg_st = _v64_quad_stream_merge_64(
-                            blk_t_buf,
-                            h_off,
-                            c_base + jnp.int32(q_off + h_off),
-                            top_v_buf,
-                            top_i_buf,
-                            m_base,
-                            work_v_buf,
-                            work_i_buf,
-                            arg_v_buf,
-                            arg_i_buf,
-                            a_base,
-                            org_count=org_count,
-                            added_count=added_count,
-                            org_vocab_padded_count=org_vocab_padded_count,
-                            exact_tie_break=exact_tie_break,
-                            do_mask=do_mask,
-                            arg_vreg=arg_st,
-                        )
+                for iv in range(n_v_128):
+                    scaled = scaled_big[iv * 128 : (iv + 1) * 128, :] if n_v_128 > 1 else scaled_big
+                    mb_v = (
+                        (pl.multiple_of(im_idx * (n_v_128 * 64), 64) + iv * 64)
+                        if n_v_128 > 1
+                        else m_base
+                    )
+                    ab_v = (
+                        (pl.multiple_of(im_idx * (n_v_128 * 8), 8) + iv * 8)
+                        if n_v_128 > 1
+                        else a_base
+                    )
+                    for q in range(cur_sn // 128):
+                        q_off = q * 128
+                        blk = scaled[:, q_off : q_off + 128]
+                        if bm_mxu < 128:
+                            blk = jnp.pad(blk, ((0, 128 - bm_mxu), (0, 0)), constant_values=-jnp.inf)
+                        blk_t_buf[...] = blk.T
+                        for h_off in (0, 64):
+                            arg_st = _v64_quad_stream_merge_64(
+                                blk_t_buf,
+                                h_off,
+                                c_base + jnp.int32(q_off + h_off),
+                                top_v_buf,
+                                top_i_buf,
+                                mb_v,
+                                work_v_buf,
+                                work_i_buf,
+                                arg_v_buf,
+                                arg_i_buf,
+                                ab_v,
+                                org_count=org_count,
+                                added_count=added_count,
+                                org_vocab_padded_count=org_vocab_padded_count,
+                                exact_tie_break=exact_tie_break,
+                                do_mask=do_mask,
+                                arg_vreg=arg_st,
+                            )
             return arg_st
 
         def _do_tile(do_m: bool, st_in):
@@ -1658,10 +1674,10 @@ def _fp8_lm_head_fused_topk64_kernel(
             _v64_inject_exact_col0(top_i_buf, mb, arg_i_buf[pl.ds(pl.multiple_of(im * 8, 8), 8), :])
         return jnp.int32(0)
 
-    if n_m == 1:
+    if n_b128 == 1:
         _epilogue_local_to_global(0)
     else:
-        lax.fori_loop(0, n_m, _epilogue_local_to_global, jnp.int32(0))
+        lax.fori_loop(0, n_b128, _epilogue_local_to_global, jnp.int32(0))
     if use_xor_butterfly:
         n_hops = 3 if world_size == 8 else 4
         z_idx = jnp.zeros((8, 128), dtype=jnp.int32)
@@ -1709,29 +1725,29 @@ def _fp8_lm_head_fused_topk64_kernel(
                     _v64_inject_exact_col0(top_i_buf, mb, ggid)
                 return jnp.int32(0)
 
-            if n_m == 1:
+            if n_b128 == 1:
                 _bfly_m(0, jnp.int32(0))
             else:
-                lax.fori_loop(0, n_m, _bfly_m, jnp.int32(0))
+                lax.fori_loop(0, n_b128, _bfly_m, jnp.int32(0))
 
         def _bfly_store_m(im, _=None):
             mb = pl.multiple_of(im * 64, 64)
-            rm = pl.ds(pl.multiple_of(im * bm_mxu, bm_mxu), bm_mxu)
+            rm = pl.ds(pl.multiple_of(im * bm_out, bm_out), bm_out)
             blk_t_buf[pl.ds(0, 64), :] = top_v_buf[pl.ds(mb, 64), :]
             blk_t_buf[pl.ds(64, 64), :] = jnp.full((64, 128), -jnp.inf, dtype=jnp.float32)
             out_v = blk_t_buf[...].T
-            out_val_ref[rm, :] = out_v[:bm_mxu, :]
+            out_val_ref[rm, :] = out_v[:bm_out, :]
 
             blk_i_buf[pl.ds(0, 64), :] = top_i_buf[pl.ds(mb, 64), :]
             blk_i_buf[pl.ds(64, 64), :] = jnp.full((64, 128), 0x7FFFFFFF, dtype=jnp.int32)
             out_i = blk_i_buf[...].T
-            out_id_ref[rm, :] = out_i[:bm_mxu, :]
+            out_id_ref[rm, :] = out_i[:bm_out, :]
             return jnp.int32(0)
 
-        if n_m == 1:
+        if n_b128 == 1:
             _bfly_store_m(0)
         else:
-            lax.fori_loop(0, n_m, _bfly_store_m, jnp.int32(0))
+            lax.fori_loop(0, n_b128, _bfly_store_m, jnp.int32(0))
         return
 
     send_v_buf[...] = top_v_buf[...]
@@ -1805,22 +1821,22 @@ def _fp8_lm_head_fused_topk64_kernel(
         if exact_tie_break:
             _v64_inject_exact_col0(top_i_buf, mb, ggid)
 
-        rm = pl.ds(pl.multiple_of(im * bm_mxu, bm_mxu), bm_mxu)
+        rm = pl.ds(pl.multiple_of(im * bm_out, bm_out), bm_out)
         blk_t_buf[pl.ds(0, 64), :] = top_v_buf[pl.ds(mb, 64), :]
         blk_t_buf[pl.ds(64, 64), :] = jnp.full((64, 128), -jnp.inf, dtype=jnp.float32)
         out_v = blk_t_buf[...].T
-        out_val_ref[rm, :] = out_v[:bm_mxu, :]
+        out_val_ref[rm, :] = out_v[:bm_out, :]
 
         blk_i_buf[pl.ds(0, 64), :] = top_i_buf[pl.ds(mb, 64), :]
         blk_i_buf[pl.ds(64, 64), :] = jnp.full((64, 128), 0x7FFFFFFF, dtype=jnp.int32)
         out_i = blk_i_buf[...].T
-        out_id_ref[rm, :] = out_i[:bm_mxu, :]
+        out_id_ref[rm, :] = out_i[:bm_out, :]
         return jnp.int32(0)
 
-    if n_m == 1:
+    if n_b128 == 1:
         _cyc_merge_m(0)
     else:
-        lax.fori_loop(0, n_m, _cyc_merge_m, jnp.int32(0))
+        lax.fori_loop(0, n_b128, _cyc_merge_m, jnp.int32(0))
 
     for op in ag_ops:
         op.wait_send()
@@ -1867,8 +1883,13 @@ def fp8_lm_head_fused_topk64_jax(
     n_send_sems = (2 * n_hops) if use_xor_butterfly else (2 * (world_size - 1))
 
     b_pad = _pad_batch_pow2(tokens)
-    bm_mxu = min(b_pad, 128)
+    bm_mxu = (
+        (256 if b_pad == 512 else (b_pad if b_pad in (256, 384) else min(b_pad, 128)))
+        if not fp8_act
+        else min(b_pad, 128)
+    )
     n_m = b_pad // bm_mxu
+    n_b128 = (b_pad // 128) if b_pad >= 128 else 1
     eff_pack_fold = bool(use_pack_fold and bm_mxu < 128 and n_m == 1)
     x_sc = None
     if fp8_act:
@@ -1912,14 +1933,14 @@ def fp8_lm_head_fused_topk64_jax(
             vmem((128, 128), jnp.int32),
             vmem((64, 128), jnp.float32),
             vmem((64, 128), jnp.int32),
-            vmem((n_m * 64, 128), jnp.float32),
-            vmem((n_m * 64, 128), jnp.int32),
-            vmem((n_m * 8, 128), jnp.float32),
-            vmem((n_m * 8, 128), jnp.int32),
-            vmem((n_m * 64, 128), jnp.float32),
-            vmem((n_m * 64, 128), jnp.int32),
-            vmem((n_recv, n_m * 64, 128), jnp.float32),
-            vmem((n_recv, n_m * 64, 128), jnp.int32),
+            vmem((n_b128 * 64, 128), jnp.float32),
+            vmem((n_b128 * 64, 128), jnp.int32),
+            vmem((n_b128 * 8, 128), jnp.float32),
+            vmem((n_b128 * 8, 128), jnp.int32),
+            vmem((n_b128 * 64, 128), jnp.float32),
+            vmem((n_b128 * 64, 128), jnp.int32),
+            vmem((n_recv, n_b128 * 64, 128), jnp.float32),
+            vmem((n_recv, n_b128 * 64, 128), jnp.int32),
             sem((2,)),
             sem((n_send_sems,)),
             sem((n_hops,)) if use_xor_butterfly else sem,
@@ -3007,7 +3028,7 @@ def fp8_lm_head_distributed_topk_jax(
         if k == 1:
             eff_argmax_tn = (
                 2048
-                if (64 < x.shape[0] <= 128 and w8k.shape[1] >= 2048)
+                if ((not fp8_act) and 64 < x.shape[0] <= 128 and w8k.shape[1] >= 2048)
                 else 1024
             ) if tn is None else tn
             return fp8_lm_head_argmax_jax(
