@@ -416,25 +416,33 @@ def unpack_3d_pq_lhs_to_2d_fp8(
                 )
         return
 
-    if tile_m % 32 == 0 and tile_k % 4096 == 0 and tile_k >= 4096:
+    if (
+        (tile_m % 32 == 0 or tile_m == 80)
+        and tile_k % 4096 == 0
+        and tile_k >= 4096
+    ):
         n_kh = tile_k // 4096
-        if (
-            m_blk_override is not None
-            and tile_m >= m_blk_override
-            and tile_m % m_blk_override == 0
-        ):
-            m_blk = m_blk_override
+        if tile_m == 80 and m_blk_override is None:
+            m_slices = ((0, 64), (64, 16))
         else:
-            m_blk = (
-                128
-                if (tile_m >= 128 and tile_m % 128 == 0)
-                else (64 if (tile_m >= 64 and tile_m % 64 == 0) else 32)
-            )
-        for m0 in range(0, tile_m, m_blk):
+            if (
+                m_blk_override is not None
+                and tile_m >= m_blk_override
+                and tile_m % m_blk_override == 0
+            ):
+                m_blk = m_blk_override
+            else:
+                m_blk = (
+                    128
+                    if (tile_m >= 128 and tile_m % 128 == 0)
+                    else (64 if (tile_m >= 64 and tile_m % 64 == 0) else 32)
+                )
+            m_slices = tuple((m0, m_blk) for m0 in range(0, tile_m, m_blk))
+        for m0, m_len in m_slices:
             for kh in range(n_kh):
-                dst_fp8_ref[pl.ds(m0, m_blk), pl.ds(kh * 4096, 4096)] = lhs_3d_fp8_ref[
-                    pl.ds(m0, m_blk), pl.ds(kh * 32, 32), :
-                ].reshape(m_blk, 4096)
+                dst_fp8_ref[pl.ds(m0, m_len), pl.ds(kh * 4096, 4096)] = lhs_3d_fp8_ref[
+                    pl.ds(m0, m_len), pl.ds(kh * 32, 32), :
+                ].reshape(m_len, 4096)
         return
 
     m_ch = 32 if (tile_m >= 32 and tile_m % 32 == 0) else tile_m

@@ -685,8 +685,23 @@ def _select_fused_rs_block_sizes(
             # At 16K <= M < 32K (<= 96 rows/expert avg across 256 experts), tile_m=256
             # gets almost zero 256-row weight-unpack reuse while inflating <=64-row
             # experts to >=128 rows (+12.8% dynamic bundles, +35.9% gather/RS rows).
-            # Stepping tile_m down to 128 keeps full-N (4096, 4096) wla=2 ping-pong.
+            # Stepping tile_m down to 128 keeps full-N (4096, 4096) wla=2 ping-pong;
+            # at M=16384 this also frees VMEM for double-buffered W2 (num_w2_bufs=2).
             tile_m = 128
+            if (
+                size_m == 16384
+                and num_w2_bufs == 1
+                and (size_k1, aligned_n1, padded_k2, aligned_n2)
+                == (4096, 8192, 4096, 4096)
+                and (tile_k1, tile_n1, tile_k2, tile_n2, num_w1_bufs)
+                == (4096, 4096, 4096, 4096, 2)
+                and quant_block_size is not None
+                and quant_block_size >= 512
+                and not envs.SGLANG_TPU_MUSE_KERNEL_K256_PREFILL_TILES.get()
+                and int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_EXPERT_OUTER_FP8.get() or 0)
+                == 0
+            ):
+                num_w2_bufs = 2
     prefill_fp8_tiles = envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_FP8_GMM_TILES.get()
     if (
         prefill_fp8_tiles
@@ -2457,9 +2472,17 @@ def kernel_main_fused_rs(
                     else None
                 ),
                 m_blk_override=(
-                    64
-                    if (dims.size_m == 65536 and m_rows >= 64 and m_rows % 64 == 0)
-                    else None
+                    32
+                    if (dims.size_m == 8192 and m_rows >= 32 and m_rows % 32 == 0)
+                    else (
+                        64
+                        if (
+                            dims.size_m in (16384, 65536)
+                            and m_rows >= 64
+                            and m_rows % 64 == 0
+                        )
+                        else None
+                    )
                 ),
             )
 
@@ -2766,6 +2789,18 @@ def kernel_main_fused_rs(
         M_BUCKETS = [b for b in _rb4_set if _sls_b <= b <= tile_m]
         if not M_BUCKETS or M_BUCKETS[-1] != tile_m:
             M_BUCKETS = sorted(set(M_BUCKETS) | {tile_m})
+    elif (
+        dims.size_m == 8192
+        and tile_m == 64
+        and _prefill_rb_mode == 4
+        and not k256_tiles
+        and dims.size_group >= 16
+        and dims.quant_block_size is not None
+        and dims.quant_block_size >= 256
+    ):
+        M_BUCKETS = [b for b in (32, 64) if _sls_b <= b <= tile_m]
+        if not M_BUCKETS or M_BUCKETS[-1] != tile_m:
+            M_BUCKETS = sorted(set(M_BUCKETS) | {tile_m})
     else:
         M_BUCKETS = [b for b in (8, 16, 32, 64, 128, 256, 512) if _sls_b <= b <= tile_m]
         if not M_BUCKETS or M_BUCKETS[-1] != tile_m:
@@ -2936,6 +2971,37 @@ def kernel_main_fused_rs(
             m_rows,
             scatter_staging_3x_ref.shape[2],
             scatter_staging_3x_ref.shape[3],
+        )
+
+    _n_slots_gm = metadata_ref.gm_id_to_group_id.shape[0]
+    _short_4k_r16 = (
+        _USE_BUCKETS
+        and _short_prefill_bkt
+        and dims.size_m == 4096
+        and tile_m == 32
+    )
+    _short_8k_r32 = (
+        _USE_BUCKETS
+        and _short_prefill_bkt
+        and _prefill_rb_mode == 4
+        and dims.size_m == 8192
+        and tile_m == 64
+    )
+
+    def _reshape_le_rows(t_gm, t_sem, t_stg, row_cap: int):
+        _en = (
+            metadata_ref.gm_id_to_m_offset[_n_slots_gm + t_gm]
+            if metadata_ref.gm_id_to_m_offset.shape[0] == 2 * _n_slots_gm
+            else metadata_ref.gm_id_to_m_offset[t_gm + 1]
+        )
+        _val = _en - metadata_ref.gm_id_to_m_offset[t_gm]
+        lax.cond(
+            _val <= row_cap,
+            lambda: (
+                _reshape_gmm2_output_rows(t_sem, t_stg, row_cap),
+                jnp.int32(0),
+            )[1],
+            lambda: (_reshape_gmm2_output(t_sem, t_stg), jnp.int32(0))[1],
         )
 
     @jax.named_scope("direct_write_rows")
@@ -3719,7 +3785,6 @@ def kernel_main_fused_rs(
         else:
             should_run_single = should_run
 
-        _n_slots_gm = metadata_ref.gm_id_to_group_id.shape[0]
         _prev_sem = 1 - sem_id
         _prev_stg = (gm_id + (num_stg_slots - 1)) % num_stg_slots
 
@@ -3863,6 +3928,18 @@ def kernel_main_fused_rs(
                             ),
                         ),
                     ),
+                )
+            elif _short_4k_r16 or _short_8k_r32:
+                _r_cap = 16 if _short_4k_r16 else 32
+                lax.cond(
+                    gm_id == 0,
+                    lambda: jnp.int32(0),
+                    lambda: (
+                        _reshape_le_rows(
+                            jnp.maximum(gm_id - 1, 0), _prev_sem, _prev_stg, _r_cap
+                        ),
+                        jnp.int32(0),
+                    )[1],
                 )
             else:
 
@@ -4212,6 +4289,12 @@ def kernel_main_fused_rs(
             elif use_lhs_2d_cache and use_blockdiag and not k256_tiles:
                 # Block-diagonal tiles read the gathered rows directly.
                 pl.when(_tile_real > blockdiag_rows[-1])(_copy_lhs_2d_cache)
+            elif use_lhs_2d_cache and _short_4k_r16:
+                lax.cond(
+                    _tile_real <= 16,
+                    lambda: (_copy_lhs_2d_cache_rows(16), jnp.int32(0))[1],
+                    lambda: (_copy_lhs_2d_cache(), jnp.int32(0))[1],
+                )
             elif use_lhs_2d_cache:
                 _copy_lhs_2d_cache()
             elif has_fp4_lhs and num_k1 == 1 and not k256_tiles:
@@ -4622,6 +4705,10 @@ def kernel_main_fused_rs(
                         else (_reshape_gmm2_output(last_sem, last_stg), jnp.int32(0))[1]
                     ),
                 ),
+            )
+        elif (_short_4k_r16 or _short_8k_r32) and not inter32_enabled:
+            _reshape_le_rows(
+                last_gm, last_sem, last_stg, 16 if _short_4k_r16 else 32
             )
         else:
             _reshape_gmm2_output(last_sem, last_stg)
@@ -6467,11 +6554,17 @@ def gmm_v2_fused_rs(
         if size_m > _BLOCKDIAG_MAX_SIZE_M
         else 0
     )
-    _rb_val = (
-        int(envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS.get() or 0)
-        if size_m >= 16384
-        else 0
+    _rb_env = int(envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS.get() or 0)
+    _rb_8k = (
+        size_m == 8192
+        and tile_m == 64
+        and _rb_env == 4
+        and not k256_tiles
+        and size_group >= 16
+        and quant_block_size is not None
+        and quant_block_size >= 256
     )
+    _rb_val = _rb_env if (size_m >= 16384 or _rb_8k) else 0
     _rb_active = _rb_val in (1, 3, 4) or (_rb_val == 2 and tile_m <= 128)
     eff_eo_mode = 0
     if (

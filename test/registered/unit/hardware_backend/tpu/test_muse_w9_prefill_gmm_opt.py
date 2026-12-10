@@ -12365,6 +12365,289 @@ def test_w88_m32k_rb192_g1u4_g2u8_and_4k_sn1024_parity_and_aot() -> None:
             gc.collect()
 
 
+def test_w90_m16k_w2buf2_unpack64_80_m8k_rb32_64_r32_m32_m4k_c16_r16_parity_and_aot() -> None:
+    """Verify w90:
+    1. Pallas InterpretParams (detect_races=True, uninitialized_memory='nan') 0-ULP parity
+       for unpack_3d_pq_lhs_to_2d_fp8 at tile_m=80 (64+16 vs 5x16), tile_m=64 (2x32 vs 64),
+       and tile_m=128 (2x64 vs 128), plus 16/32-row exact reshape-with-RMSNorm vs full tile.
+    2. _select_fused_rs_block_sizes upgrades M=16384 to num_w2_bufs=2 under PREFILL_GMM_TILES
+       while preserving guards, and real TPU7x AOT compiles with IMEM <= 3,385,344 B across EP=8/16.
+    """
+    import gc
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import numpy as np
+
+    from sglang_tpu.moe.pallas.fused_rs_muse.gmm_fused_rs_nodedup import (
+        _select_fused_rs_block_sizes,
+        gmm_v2_fused_rs,
+    )
+    from sglang_tpu.moe.pallas.fused_rs_muse.prefill_gmm_opts import (
+        unpack_3d_pq_lhs_to_2d_fp8,
+    )
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+    rng = np.random.default_rng(9090)
+
+    # 0. Recursive symtable scope check across prefill GMM kernel modules (0 MISSING_GLOBAL).
+    import builtins
+    import symtable
+
+    repo = pathlib.Path(__file__).resolve().parents[5]
+    bi_names = set(dir(builtins))
+    for rel_k in (
+        "sglang_tpu/moe/pallas/fused_rs_muse/prefill_gmm_opts.py",
+        "sglang_tpu/moe/pallas/fused_rs_muse/gmm_v2_gather_scatter.py",
+        "sglang_tpu/moe/pallas/fused_rs_muse/gmm_fused_rs_nodedup.py",
+    ):
+        fp_k = repo / rel_k
+        top_sym = symtable.symtable(fp_k.read_text(), str(fp_k), "exec")
+        mod_syms = {
+            s.get_name()
+            for s in top_sym.get_symbols()
+            if s.is_assigned() or s.is_imported() or s.is_local()
+        }
+
+        def _chk_sym(tbl, chain=()):
+            cur = (*chain, f"{tbl.get_name()}@{tbl.get_lineno()}")
+            if tbl.get_type() == "function":
+                for sym in tbl.get_symbols():
+                    if sym.is_global() and sym.is_referenced() and not sym.is_imported():
+                        sn = sym.get_name()
+                        assert sn in mod_syms or sn in bi_names, (
+                            f"{rel_k}: MISSING_GLOBAL {' -> '.join(cur)} :: {sn}"
+                        )
+            for ch in tbl.get_children():
+                _chk_sym(ch, cur)
+
+        _chk_sym(top_sym)
+
+    # 1. Pallas InterpretParams 0-ULP parity for tile_m=80 (64+16 vs 5x16), 64 (2x32 vs 64), and 128 (2x64 vs 128).
+    eager_interp = pltpu.InterpretParams(
+        dma_execution_mode="eager",
+        detect_races=True,
+        uninitialized_memory="nan",
+    )
+    with (
+        mock.patch(
+            "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+            return_value="TPU v7",
+        ),
+        tpu_info_for_cpu_export(),
+        jax.default_device(jax.devices("cpu")[0]),
+    ):
+        for um, m_ovr in ((80, 16), (64, 32), (128, 64)):
+            x3_arr = jnp.asarray(rng.normal(0.0, 1.0, (um, 32, 128)), jnp.float8_e4m3fn)
+
+            def _run_unpack(ovr: int | None) -> np.ndarray:
+                def _ker(src_r, dst_r):
+                    unpack_3d_pq_lhs_to_2d_fp8(
+                        src_r, dst_r, tile_m=um, tile_k=4096, m_blk_override=ovr
+                    )
+
+                return np.asarray(
+                    pl.pallas_call(
+                        _ker,
+                        out_shape=jax.ShapeDtypeStruct((um, 4096), jnp.float8_e4m3fn),
+                        in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
+                        out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+                        interpret=eager_interp,
+                    )(x3_arr),
+                    np.float32,
+                )
+
+            np.testing.assert_array_equal(_run_unpack(None), _run_unpack(m_ovr))
+
+        for full_m, sub_m in ((32, 16), (64, 32)):
+            y_in = jnp.asarray(rng.normal(0.0, 0.5, (full_m, 4096)), jnp.bfloat16)
+
+            def _run_norm_reshape(m_rows: int) -> np.ndarray:
+                def _ker(src_r, dst_r):
+                    y_b = src_r[pl.ds(0, m_rows), :]
+                    y_f = y_b.astype(jnp.float32)
+                    var = jnp.sum(y_f * y_f, axis=1, keepdims=True) * (1.0 / 4096.0)
+                    raw_out = y_b * jax.lax.rsqrt(var + 1e-8).astype(jnp.bfloat16)
+                    dst_r[pl.ds(0, m_rows), :, :] = raw_out.reshape(m_rows, 32, 128)
+
+                return np.asarray(
+                    pl.pallas_call(
+                        _ker,
+                        out_shape=jax.ShapeDtypeStruct((full_m, 32, 128), jnp.bfloat16),
+                        in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
+                        out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+                        interpret=eager_interp,
+                    )(y_in),
+                    np.float32,
+                )[:sub_m]
+
+            np.testing.assert_array_equal(_run_norm_reshape(sub_m), _run_norm_reshape(full_m))
+
+        # 3. _select_fused_rs_block_sizes upgrades M=16384 to num_w2_bufs=2 under PREFILL_GMM_TILES.
+        base_env = {
+            "SGLANG_TPU_MUSE_KERNEL_FLATTEN_BS_META": "1",
+            "SGLANG_TPU_MUSE_KERNEL_SHORT_PREFILL_TILES": "1",
+            "SGLANG_TPU_MUSE_KERNEL_FP4_LHS_QBS": "4096",
+            "SGLANG_TPU_MUSE_KERNEL_FP8_LHS_QBS": "4096",
+            "SGLANG_TPU_MUSE_KERNEL_FP4_ACC_MODE": "3",
+            "SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N": "256",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_FAST_LHS_QUANT": "1",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW": "3",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_SCOPED_W4A8": "8",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_W4A8_K_CHAIN": "0",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_W2_FP8_CACHE": "0",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_EXPERT_OUTER_FP8": "0",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_DIRECT_SILU": "1",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_GATHER_2AHEAD": "6",
+            "SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS": "4",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS": "2",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_INTERLEAVE_RS": "12",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_PACK_U16_LHS": "-1",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8": "6",
+            "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS": "8.0",
+            "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_GMM2_LHS": "4.0",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_WEIGHT_LOOKAHEAD": "2",
+            "SGLANG_TPU_MUSE_KERNEL_PREFILL_GMM_TILES": "256,4096,4096,4096,4096,2,1",
+            "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS": "6.0",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_SMEM_WINDOW_ROWS": "0",
+            "SGLANG_TPU_MUSE_KERNEL_K256_DECODE_TILES": "512",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_GMM_TILES": "128,4096,2048,4096,2048,2,2",
+            "SGLANG_TPU_MUSE_KERNEL_BLOCK256_SCALES": "1",
+            "SGLANG_TPU_MUSE_PROBE_BLOCK256_SCALES": "1",
+        }
+
+        def _pick_bs(sz_m: int, qbs_v: int, ep_v: int, e_v: int):
+            return _select_fused_rs_block_sizes(
+                size_m=sz_m,
+                size_k1=4096,
+                size_n1=8192,
+                size_k2=4096,
+                size_n2=4096,
+                size_group=e_v,
+                size_lhs_group=ep_v * e_v,
+                ep_size=ep_v,
+                out_dtype=jnp.bfloat16,
+                w1_dtype=jnp.float4_e2m1fn,
+                w2_dtype=jnp.float4_e2m1fn,
+                is_quantized=True,
+                quant_block_size=qbs_v,
+                act_fn="silu",
+                fp8_direct_write=False,
+            )
+
+        with mock.patch.dict(os.environ, base_env):
+            bs16 = _pick_bs(16384, 512, 8, 36)
+            assert (bs16.tile_m, bs16.tile_n2, bs16.num_w1_bufs, bs16.num_w2_bufs) == (128, 4096, 2, 2)
+            bs32 = _pick_bs(32768, 512, 8, 36)
+            assert (bs32.tile_m, bs32.num_w2_bufs) == (256, 1)
+        with mock.patch.dict(os.environ, {**base_env, "SGLANG_TPU_MUSE_KERNEL_K256_PREFILL_TILES": "1"}):
+            bs16_k256 = _pick_bs(16384, 256, 8, 36)
+            assert bs16_k256.num_w2_bufs == 1
+
+        # 4. Real TPU7x AOT compile + IMEM/VMEM verification across EP=8/16 (M=4K..64K).
+        def _run_aot(
+            topo_name: str, ep_sz: int, e_loc: int, num_tok: int, nb: int, *, g2a: str = "6"
+        ) -> tuple[str, int]:
+            topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+            mesh = Mesh(np.array(topo.devices), ("model",))
+            e_glob = ep_sz * e_loc
+            m_tot = num_tok * 8
+            hdr_len = 2 + ep_sz + e_loc * ep_sz
+            sh_r, sh_m = NamedSharding(mesh, P()), NamedSharding(mesh, P("model"))
+            sd = jax.ShapeDtypeStruct
+            in_sp = (
+                P(), P("model"), P("model"), P("model"), P("model"), P("model"), P("model"),
+                P(), P(), P(), P("model"), P(), P(),
+            )
+            env_map = {
+                **base_env,
+                "SGLANG_TPU_MUSE_KERNEL_COMPACT_FP4_QBLOCK": str(4096 // nb),
+                "SGLANG_TPU_MUSE_KERNEL_GMM_GATHER_2AHEAD": g2a,
+            }
+            with mock.patch.dict(os.environ, env_map):
+                jax.clear_caches()
+
+                def _fn(h, w1, w1s, w2, w2s, w1gs, w2gs, gs, li, g_st, go, mn, pnw):
+                    return gmm_v2_fused_rs(
+                        h, w1, w2, gs, li, li,
+                        w1_scale=w1s, w2_scale=w2s, w1_global_scale=w1gs, w2_global_scale=w2gs,
+                        act_fn="silu", group_offset=go, group_start=g_st, output_size=num_tok,
+                        topk_indices=jnp.zeros((1,), jnp.int32), ep_size=ep_sz, ep_axis_name="model",
+                        max_num_gm=mn[0],
+                        caller_tile_m=(256 if num_tok >= 4096 else None),
+                        top_k=8, post_expert_norm_weight=pnw,
+                        block_scatter=True, fp4_w4a16=False, static_fp8_lhs_scale=8.0,
+                    )
+
+                h_dtype = jnp.bfloat16 if num_tok <= 512 else jnp.float8_e4m3fn
+                specs = [
+                    sd((num_tok, 32, 128), h_dtype, sharding=sh_r),
+                    sd((e_glob, 4096, 8192), jnp.float4_e2m1fn, sharding=sh_m),
+                    sd((e_glob, nb, 8192), jnp.bfloat16, sharding=sh_m),
+                    sd((e_glob, 4096, 4096), jnp.float4_e2m1fn, sharding=sh_m),
+                    sd((e_glob, nb, 4096), jnp.bfloat16, sharding=sh_m),
+                    sd((e_glob, 2), jnp.float32, sharding=sh_m),
+                    sd((e_glob,), jnp.float32, sharding=sh_m),
+                    sd((e_glob,), jnp.int32, sharding=sh_r),
+                    sd((m_tot,), jnp.int32, sharding=sh_r),
+                    sd((hdr_len,), jnp.int32, sharding=sh_r),
+                    sd((ep_sz,), jnp.int32, sharding=sh_m),
+                    sd((1,), jnp.int32, sharding=sh_r),
+                    sd((4096,), jnp.bfloat16, sharding=sh_r),
+                ]
+                lowered = (
+                    jax.jit(
+                        jax.shard_map(
+                            _fn, mesh=mesh, in_specs=in_sp, out_specs=P("model", None, None), check_vma=False
+                        )
+                    )
+                    .trace(*specs)
+                    .lower()
+                )
+                hlo = lowered.as_text("stablehlo")
+                imem = int(getattr(lowered.compile().memory_analysis(), "generated_code_size_in_bytes", -1))
+                del lowered
+                jax.clear_caches()
+                gc.collect()
+                return hlo, imem
+
+        try:
+            for topo_name, ep_sz, e_loc, tok, nb, expect_tok in (
+                ("tpu7x=2x2x1", 8, 36, 512, 8, ("-wla2", "-sn4096", "-lhsc")),
+                ("tpu7x=2x2x2", 16, 28, 512, 8, ("-wla2", "-sn4096", "-lhsc")),
+                ("tpu7x=2x2x1", 8, 36, 1024, 8, ("-rb4", "-sn256")),
+                ("tpu7x=2x2x2", 16, 28, 1024, 8, ("-rb4", "-sn256", "-lhsc")),
+                ("tpu7x=2x2x1", 8, 36, 2048, 8, ("-rb4", "-sn256", "-wla2")),
+                ("tpu7x=2x2x2", 16, 28, 2048, 8, ("-rb4", "-sn256", "-wla2")),
+                ("tpu7x=2x2x1", 8, 36, 4096, 8, ("-rb4", "-sn128")),
+                ("tpu7x=2x2x2", 16, 28, 4096, 8, ("-rb4", "-sn128")),
+                ("tpu7x=2x2x2", 16, 28, 4096, 4, ("-rb4", "-sn256")),
+                ("tpu7x=2x2x1", 8, 36, 4096, 2, ("-rb4", "-sn256")),
+                ("tpu7x=2x2x1", 8, 36, 8192, 8, ("-rb4", "-sn256")),
+                ("tpu7x=2x2x2", 16, 28, 8192, 8, ("-rb4", "-sn256")),
+            ):
+                hlo, imem = _run_aot(topo_name, ep_sz, e_loc, tok, nb)
+                for tag in expect_tok:
+                    assert tag in hlo, f"Missing {tag} for {topo_name} T={tok} nb={nb}"
+                assert 0 < imem <= 3_385_344, f"w90 {topo_name} T={tok} nb={nb} imem={imem} > 3,385,344"
+
+            # Verify non-fused epilogue flush (gather_2ahead_mode=0) traces _emit_epilogue_flush_last_tile cleanly for 4K/8K.
+            for tok_nf, expect_nf in ((512, ("-sn4096",)), (1024, ("-rb4", "-sn256"))):
+                hlo_nf, imem_nf = _run_aot("tpu7x=2x2x1", 8, 36, tok_nf, 8, g2a="0")
+                assert "-g2a" not in hlo_nf, f"Unexpected -g2a under g2a=0 for T={tok_nf}"
+                for tag in expect_nf:
+                    assert tag in hlo_nf, f"Missing {tag} for g2a=0 T={tok_nf}"
+                assert 0 < imem_nf <= 3_385_344, f"w90 g2a=0 T={tok_nf} imem={imem_nf} > 3,385,344"
+        finally:
+            jax.clear_caches()
+            gc.collect()
+
+
 def test_w89_m32k_r160_sn128_m16k_rb80_m4k_tn4096_m64k_unpack64_parity_and_aot() -> None:
     """Verify w89:
     1. Numerical 0-ULP parity of M=32768 qbs=512 (nb=8) m_rows=160 GMM1 u16 fori_loop +
