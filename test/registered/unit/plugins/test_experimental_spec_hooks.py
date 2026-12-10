@@ -156,8 +156,9 @@ class TestExperimentalSpecHooks(CustomTestCase):
         worker._target_has_linear_attn = True
         batch, rows, drafts, logits, accept, committed = [object() for _ in range(6)]
         bucket = SimpleNamespace(state=SimpleNamespace(seq_lens=object()))
+        # No packed window: the block worker keeps the unfused row select.
         addressing = SimpleNamespace(
-            verify_cache_candidates=object(), committed_lens=object()
+            verify_cache_candidates=object(), committed_lens=object(), window=None
         )
         grammar_barrier = MagicMock()
         calls = MagicMock()
@@ -1653,6 +1654,23 @@ class TestExperimentalSpecHooks(CustomTestCase):
                     )
                     if padded_bs == 2:
                         self.assertIs(plan.req_pool_indices, batch.req_pool_indices)
+            # A hybrid-SWA draft's slot map rides one packed upload: target slots,
+            # SWA slots, committed base; the separate device fields stay unset.
+            swa_map = torch.arange(128, dtype=torch.int64) + 1000
+            packed = TpuSpecVerifyInput.from_batch(
+                batch, num_verify_rows=2, padded_bs=4, swa_slot_map=swa_map
+            )
+            self.assertIsNone(packed.verify_cache_candidates)
+            self.assertIsNone(packed.committed_lens)
+            self.assertEqual(packed.window_maps, 2)
+            self.assertEqual(packed.window.shape, (4, 2 * 6 + 1))
+            cands = draft.tpu_verify_cache_candidates
+            self.assertEqual(packed.window[:2, :6].tolist(), cands.tolist())
+            self.assertEqual(
+                packed.window[:2, 6:12].tolist(), (swa_map[cands]).tolist()
+            )
+            self.assertEqual(packed.window[:2, 12].tolist(), [5, 10])
+            self.assertEqual(packed.window[2:].abs().sum().item(), 0)
             with self.assertRaisesRegex(ValueError, "reserved KV window"):
                 TpuSpecVerifyInput.from_batch(batch, num_verify_rows=4, padded_bs=4)
 
