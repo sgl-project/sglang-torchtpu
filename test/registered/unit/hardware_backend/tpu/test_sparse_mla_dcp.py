@@ -551,7 +551,7 @@ class TestShardedIndexDecodeMerge(CustomTestCase):
                 _index_topk_dcp_op=shard_topk,
                 _topk_merge_dcp_op=merge,
                 _dcp_kpool_split_rows=lambda forward_batch, n: 0,
-                _dcp_threshold_merge=lambda forward_batch, rows: False,
+                _dcp_allgather_threshold_merge=lambda forward_batch, rows: False,
             )
             backend._dcp_rank_input = lambda: (
                 TpuPallasSparseMlaAttnBackend._dcp_rank_input(backend)

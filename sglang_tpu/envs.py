@@ -397,11 +397,8 @@ class TpuEnvs:
     SGLANG_TPU_DFLASH_DRAFT_KV_RING = EnvBool(False)
     # pallas_tpu_mla_sparse under decode context parallelism: shard the DSA
     # index keys like the latents (each rank stores the keys of the positions
-    # it owns) instead of replicating them on every DCP rank. Decode and target
-    # verify score each rank's shard and merge the group's top-k; prefill
-    # gathers the batch's index pages and runs the unsharded indexer. Off keeps
-    # the replicated index-key cache.
-    SGLANG_TPU_DCP_SHARDED_INDEX = EnvBool(False)
+    # it owns) instead of replicating them on every DCP rank.
+    SGLANG_TPU_DCP_SHARDED_INDEX = EnvBool(True)
     # Multiplier applied to max_running_requests * sliding_window when sizing the
     # compact SWA draft KV pool on TpuUnifiedSWAKVPool under hierarchical cache.
     SGLANG_TPU_SPEC_DRAFT_SWA_WINDOW_MULTIPLIER = EnvFloat(4.0)

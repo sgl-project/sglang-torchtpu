@@ -1408,8 +1408,9 @@ class TestTpuPlatformFactoryMethods(CustomTestCase):
         self.assertEqual(cls.__name__, "TpuFusedMHATokenToKVPool")
 
     def test_dsa_pool_is_the_split_pool(self):
-        """Under DCP the index-key buffers span dcp allocator slots per latent
-        slot; a pool sized for one would index past its end."""
+        """Under DCP with sharded index (default), index_dcp_size is 1; when
+        replicated (SGLANG_TPU_DCP_SHARDED_INDEX=0), the index-key buffers span
+        dcp slots per latent slot."""
         from sglang_tpu.kv_pool import (
             TpuDcpSplitMLATokenToKVPool,
             TpuSplitMLATokenToKVPool,
@@ -1420,7 +1421,9 @@ class TestTpuPlatformFactoryMethods(CustomTestCase):
             with self.subTest(dcp=dcp), published_topology(tp_size=8, dcp_size=dcp):
                 cls = self.platform.get_dsa_kv_pool_cls()
                 self.assertIs(cls, want)
-                self.assertEqual(cls.index_dcp_size(), dcp)
+                self.assertEqual(cls.index_dcp_size(), 1)
+                with tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.override(False):
+                    self.assertEqual(cls.index_dcp_size(), dcp)
 
     def test_sharded_dcp_index_counts_index_bytes_once(self):
         """SGLANG_TPU_DCP_SHARDED_INDEX stripes the index keys with the
