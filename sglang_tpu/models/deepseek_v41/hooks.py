@@ -460,7 +460,11 @@ mark_weights_loaded, refuse_direct_load, refuse_weight_reset
 
 from __future__ import annotations
 
+import logging
+
 import torch
+
+logger = logging.getLogger(__name__)
 
 
 def build_tpu_dsv41_kv_pool(original, kvc, *args, **kwargs):
@@ -1082,6 +1086,46 @@ def tpu_dsv41_engram_gate(
     if input_ids is not None:
         out = torch.where((input_ids == image_token_id)[:, None, None], x, out)
     return out
+
+
+_SPEC_CONTEXT_LOGGED = [False]
+
+
+def tpu_dsv41_spec_context_headroom(original, worker, *args, **kwargs):
+    """TpModelWorker.get_worker_info with max_req_len lowered by core's speculative
+    headroom, so a request finishes ("length") before its next verify block can run
+    past the V4.1 backend's page tables, which are sized from the model context.
+    Other backends keep their limits."""
+    info = original(worker, *args, **kwargs)
+    from sglang.srt.mem_cache.allocation_sizing import (
+        get_req_to_token_extra_context_len,
+    )
+    from sglang.srt.runtime_context import get_spec
+    from sglang_tpu.models.deepseek_v41.attention_backend import DSV41TPUAttnBackend
+
+    if get_spec().speculative_algorithm is None or not isinstance(
+        worker.model_runner.attn_backend, DSV41TPUAttnBackend
+    ):
+        return info
+    # get_worker_info's tuple: [4] max_req_len, [5] max_req_input_len (= max_req_len - 5).
+    headroom = get_req_to_token_extra_context_len()
+    cap = int(worker.model_config.context_len) - 1 - headroom
+    if info[4] <= cap:
+        return info
+    out = list(info)
+    out[5] -= out[4] - cap
+    out[4] = cap
+    if not _SPEC_CONTEXT_LOGGED[0]:
+        _SPEC_CONTEXT_LOGGED[0] = True
+        logger.info(
+            "[dsv41] max_req_len %d -> %d: speculative headroom %d tokens below the "
+            "%d-token context, so the last verify step stays inside the page tables",
+            info[4],
+            cap,
+            headroom,
+            worker.model_config.context_len,
+        )
+    return tuple(out)
 
 
 def tpu_dsv41_engram_worker_forward(original, worker, batch, *args, **kwargs):
@@ -1865,6 +1909,11 @@ def hook_specs():
         (
             "sglang.srt.managers.tp_worker.TpModelWorker.forward_batch_generation",
             tpu_dsv41_engram_worker_forward,
+            HookType.AROUND,
+        ),
+        (
+            "sglang.srt.managers.tp_worker.TpModelWorker.get_worker_info",
+            tpu_dsv41_spec_context_headroom,
             HookType.AROUND,
         ),
         (
