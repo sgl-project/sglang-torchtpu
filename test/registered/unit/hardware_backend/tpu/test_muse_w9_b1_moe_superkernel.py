@@ -5865,9 +5865,9 @@ def test_w105_bd4_sh64_fp8_s4_and_guards():
     from sglang_tpu.attention.pallas import rpa_v3_decode_fast as rpa_mod
     from sglang_tpu.muse_megakernel.decode import b1_moe_b2_kernel as mkb
 
-    # 1. Planner contract & negative guards.
+    # 1. Planner contract & negative guards (w105 + dec-rpa-w92).
     rm_sh = "tp16,w8,c4096,shared64,q256,pbf16,batchfull,shfp8,foldcol,batch4,swanoz,noquest"
-    for B_i, want_sub in ((64, 0), (128, 0), (256, 4096), (384, 4096)):
+    for B_i, want_c, want_sub in ((64, 8192, 0), (128, 8192, 0), (256, 4096, 0), (384, 4096, 0)):
         c, ob, spg, gv, ok = mkb.resolve_step_c_rpa_plan(
             rm_sh, sliding_window=None, pages_per_seq=544, phys_page_rows=128,
             kv_pack_bd4=True, b_tokens=B_i, max_num_seqs=B_i,
@@ -5876,18 +5876,20 @@ def test_w105_bd4_sh64_fp8_s4_and_guards():
         )
         assert ok and (not ob) and (not gv)
         assert (c.chunk_sz, c.num_slots, c.sh_sub_chunk, c.priv_group_size, c.priv_blk_pages, spg) == (
-            8192, 4, want_sub, 2, 8, 16
+            want_c, 4, want_sub, 2, 8, 16
         ), (B_i, c, spg)
 
-    for lbl, rm_g, B_g, sh_g, k2_g, want_s, want_sub in (
-        ("opt_s3", f"{rm_sh},s3", 256, 64, False, 3, 4096),
-        ("opt_s2", f"{rm_sh},s2", 128, 64, False, 3, 0),
-        ("b512_guard", rm_sh, 512, 64, False, 3, 4096),
-        ("sh128_guard", rm_sh.replace("shared64", "shared128"), 256, 128, False, 3, 4096),
-        ("sh256_guard", rm_sh.replace("shared64", "shared256"), 256, 256, False, 3, 4096),
-        ("bf16_guard", rm_sh.replace(",shfp8", ""), 128, 64, False, 3, 1024),
-        ("k2_b128_guard", rm_sh, 128, 64, True, 3, 0),
-        ("k2_b256_guard", rm_sh, 256, 64, True, 3, 0),
+    for lbl, rm_g, B_g, sh_g, k2_g, want_c, want_s, want_sub in (
+        ("opt_c8192", f"{rm_sh},c8192", 256, 64, False, 8192, 4, 4096),
+        ("opt_shsub4k", f"{rm_sh},shsub4k", 256, 64, False, 8192, 3, 4096),
+        ("opt_s3", f"{rm_sh},s3", 256, 64, False, 8192, 3, 4096),
+        ("opt_s2", f"{rm_sh},s2", 128, 64, False, 8192, 3, 0),
+        ("b512_guard", rm_sh, 512, 64, False, 8192, 3, 4096),
+        ("sh128_guard", rm_sh.replace("shared64", "shared128"), 256, 128, False, 8192, 3, 4096),
+        ("sh256_guard", rm_sh.replace("shared64", "shared256"), 256, 256, False, 8192, 3, 4096),
+        ("bf16_guard", rm_sh.replace(",shfp8", ""), 128, 64, False, 8192, 3, 1024),
+        ("k2_b128_guard", rm_sh, 128, 64, True, 8192, 3, 0),
+        ("k2_b256_guard", rm_sh, 256, 64, True, 8192, 3, 0),
     ):
         cg, _, _, _, okg = mkb.resolve_step_c_rpa_plan(
             rm_g, sliding_window=None, pages_per_seq=544, phys_page_rows=128,
@@ -5895,7 +5897,7 @@ def test_w105_bd4_sh64_fp8_s4_and_guards():
             shared_group_size=sh_g, has_shared_prefix=True, allow_large_b=True,
             world_size=16, k2_fused=k2_g,
         )
-        assert okg and (cg.num_slots, cg.sh_sub_chunk) == (want_s, want_sub), (lbl, cg)
+        assert okg and (cg.chunk_sz, cg.num_slots, cg.sh_sub_chunk) == (want_c, want_s, want_sub), (lbl, cg)
 
     # 2. Race-detected eager Interpret 0-ULP parity (s=4 vs s=3 across sub=0 & shsub4k, 0x7F tail poison).
     ip_race = pltpu.InterpretParams(
@@ -6043,3 +6045,100 @@ def test_w105_bd4_sh64_fp8_s4_and_guards():
         del comp
         jax.clear_caches()
         gc.collect()
+
+
+def test_w92_bd4_sh64_fp8_c4k_s4_and_guards():
+    """Verify dec-rpa-w92: K>2 BD4 shared64 shfp8 (256<=B<=384) c=4096 s=4 sub=0 0-ULP parity vs c8k_s4_sub4k & c8k_s3_sub4k."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental.pallas import tpu as pltpu
+    from sglang_tpu.attention.pallas import rpa_v3_decode_fast as rpa_mod
+    from sglang_tpu.muse_megakernel.decode import b1_moe_b2_kernel as mkb
+
+    rm_sh = "tp16,w8,c4096,shared64,q256,pbf16,batchfull,shfp8,foldcol,batch4,swanoz,noquest"
+    # 1. Planner contract: B=256/384 K>2 promote to (4096, 4, 0, 8); guards stay unchanged.
+    for B_i in (256, 384):
+        c, ob, spg, gv, ok = mkb.resolve_step_c_rpa_plan(
+            rm_sh, sliding_window=None, pages_per_seq=544, phys_page_rows=128,
+            kv_pack_bd4=True, b_tokens=B_i, max_num_seqs=B_i,
+            shared_group_size=64, has_shared_prefix=True, allow_large_b=True,
+            world_size=16, k2_fused=False,
+        )
+        assert ok and (not ob) and (not gv)
+        assert (c.chunk_sz, c.num_slots, c.sh_sub_chunk, spg) == (4096, 4, 0, 16), (B_i, c, spg)
+
+    for lbl, rm_g, B_g, sh_g, d2_g, bd4_g, k2_g, want in (
+        ("b128_c8k", rm_sh, 128, 64, False, True, False, (8192, 4, 0, 16)),
+        ("b512_c8k", rm_sh, 512, 64, False, True, False, (8192, 3, 4096, 16)),
+        ("k2_c8k", rm_sh, 256, 64, False, True, True, (8192, 3, 0, 16)),
+        ("opt_c8192", f"{rm_sh},c8192", 256, 64, False, True, False, (8192, 4, 4096, 16)),
+        ("opt_shsub4k", f"{rm_sh},shsub4k", 256, 64, False, True, False, (8192, 3, 4096, 16)),
+        ("opt_shsub2k", f"{rm_sh},shsub2k", 256, 64, False, True, False, (8192, 4, 2048, 16)),
+        ("opt_noshsub", f"{rm_sh},noshsub", 256, 64, False, True, False, (8192, 4, 0, 16)),
+        ("opt_s3", f"{rm_sh},s3", 256, 64, False, True, False, (8192, 3, 4096, 16)),
+        ("sh128", rm_sh.replace("shared64", "shared128"), 256, 128, False, True, False, (8192, 3, 4096, 16)),
+        ("bf16", rm_sh.replace(",shfp8", ""), 256, 64, False, True, False, (8192, 3, 1024, 16)),
+        ("tp8_d2", rm_sh.replace("tp16,", ""), 256, 64, True, False, False, (8192, 4, 2048, 16)),
+    ):
+        cg, _, spgg, _, okg = mkb.resolve_step_c_rpa_plan(
+            rm_g, sliding_window=None, pages_per_seq=544, phys_page_rows=(128 if bd4_g else 256),
+            kv_pack_dense2=d2_g, kv_pack_bd4=bd4_g, b_tokens=B_g, max_num_seqs=B_g,
+            shared_group_size=sh_g, has_shared_prefix=True, allow_large_b=True,
+            world_size=(16 if bd4_g else 8), k2_fused=k2_g,
+        )
+        assert okg and (cg.chunk_sz, cg.num_slots, cg.sh_sub_chunk, spgg) == want, (lbl, cg, spgg)
+
+    # 2. Race-detected eager Interpret 0-ULP parity across multi-chunk shared prefix (sh_pgs=16 = 8192 toks)
+    #    comparing c=4096 s=4 sub=0 vs c=8192 s=4 sub=4096 and c=8192 s=3 sub=4096 (0x7F tail poison).
+    ip_race = pltpu.InterpretParams(
+        dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan"
+    )
+    rng = np.random.default_rng(20269201)
+    B_p, sh_p, pps_p, n_act = 64, 16, 22, 62
+    kvl_np = np.full((B_p,), sh_p * 512 + 1200, dtype=np.int32)
+    kvl_np[:5] = np.array(
+        [sh_p * 512, sh_p * 512 + 17, sh_p * 512 + 512, sh_p * 512 + 1537, sh_p * 512 + 2560],
+        dtype=np.int32,
+    )
+    pg_mat = np.zeros((B_p, pps_p), dtype=np.int32)
+    pg_mat[:, :sh_p] = np.arange(sh_p, dtype=np.int32)
+    pg_mat[:, sh_p:] = (sh_p + rng.permutation(B_p * (pps_p - sh_p)).astype(np.int32)).reshape(B_p, pps_p - sh_p)
+    kvc_u8 = rng.integers(0x30, 0x3D, size=(sh_p + B_p * (pps_p - sh_p) + 8, 128, 1, 4, 128), dtype=np.uint8)
+    for s_i in range(B_p):
+        end_t = max(int(kvl_np[s_i]) - 1, 0) if s_i < n_act else 0
+        hi_p = end_t // 512
+        for p_i in range(sh_p, pps_p):
+            if s_i >= n_act or p_i > hi_p:
+                kvc_u8[pg_mat[s_i, p_i]] = 0x7F
+            elif p_i == hi_p:
+                for t in range(end_t % 512, 512):
+                    r, pair, c0 = t // 4, (t % 4) // 2, (t % 2) * 64
+                    kvc_u8[pg_mat[s_i, p_i], r, 0, pair * 2 : pair * 2 + 2, c0 : c0 + 64] = 0x7F
+    kvc = jax.lax.bitcast_convert_type(jnp.asarray(kvc_u8, jnp.uint8), jnp.float8_e4m3fn)
+    q = jnp.asarray(rng.standard_normal((1, B_p, 8, 2, 128)) * 0.1, jnp.bfloat16)
+    km = jax.lax.bitcast_convert_type(
+        jnp.asarray(rng.integers(0x30, 0x3D, size=(B_p, 1, 4, 128), dtype=np.uint8)),
+        jnp.float8_e4m3fn,
+    )
+    gt = jnp.asarray(rng.standard_normal((B_p, 512)) * 0.1, jnp.bfloat16)
+    cq = jnp.asarray(np.concatenate([np.arange(n_act + 1), np.full((B_p - n_act,), n_act)], dtype=np.int32))
+    ckv = jnp.arange(B_p + 1, dtype=np.int32) * (pps_p * 512)
+    dt = jnp.asarray([n_act, n_act, n_act], jnp.int32)
+    sp = jnp.asarray([sh_p], jnp.int32)
+    rm_par = rm_sh.replace(",swanoz", "")
+    ref_o, ref_k = rpa_mod.run_decode_fast_rpa(
+        q, km, None, kvc, jnp.asarray(kvl_np), jnp.asarray(pg_mat.reshape(-1)), cq, ckv, dt,
+        sm_scale=64.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+        mode_str=f"{rm_par},c8192,shsub4k,s3", decode_query_size=1, fused_out_pack=2,
+        prepared_inputs=True, gate=gt, out_norm_eps=1e-5, kv_pack_bd4=True, shared_pages=sp, interpret=ip_race,
+    )
+    new_o, new_k = rpa_mod.run_decode_fast_rpa(
+        q, km, None, kvc, jnp.asarray(kvl_np), jnp.asarray(pg_mat.reshape(-1)), cq, ckv, dt,
+        sm_scale=64.0 ** -0.5, sliding_window=None, k_scale=1.0, v_scale=1.0,
+        mode_str=f"{rm_par},shc4096,s4", decode_query_size=1, fused_out_pack=2,
+        prepared_inputs=True, gate=gt, out_norm_eps=1e-5, kv_pack_bd4=True, shared_pages=sp, interpret=ip_race,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(ref_o[:n_act]).view(np.uint16), np.asarray(new_o[:n_act]).view(np.uint16)
+    )
+    np.testing.assert_array_equal(np.asarray(ref_k).view(np.uint8), np.asarray(new_k).view(np.uint8))

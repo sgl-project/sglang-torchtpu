@@ -12254,7 +12254,7 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
         self.assertEqual((c_d2_384_kn.num_slots, c_d2_384_kn.chunk_sz, c_d2_384_kn.ring_group_size, spg_d2_384_kn), (3, 4096, 4, 32))
         self.assertEqual((c_d2_384_k2.num_slots, c_d2_384_k2.chunk_sz, spg_d2_384_k2), (3, 8192, 64))
 
-        # 1d. BD4 shared64 shfp8: B=64 keeps sub=0; K>2 B>=256 uses shsub4k (fitting <=63.94M VMEM while beating 2048).
+        # 1d. BD4 shared64 shfp8: B=64 keeps (8192, 0); K>2 B>=256 uses (4096, 0) (dec-rpa-w92, 0-ULP vs 8192/4096 while cutting -649 KB IMEM).
         rm_sh64 = f"{rm_bd4},shared64,shfp8"
         c_sh_64, _, _, _, ok_sh_64 = mkb.resolve_step_c_rpa_plan(
             rm_sh64, sliding_window=None, pages_per_seq=544, phys_page_rows=128,
@@ -12266,9 +12266,15 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
             kv_pack_bd4=True, b_tokens=256, max_num_seqs=256, shared_group_size=64,
             has_shared_prefix=True, allow_large_b=True, k2_fused=False,
         )
-        self.assertTrue(ok_sh_64 and ok_sh_256)
+        c_sh_256_c8k, _, _, _, ok_sh_256_c8k = mkb.resolve_step_c_rpa_plan(
+            f"{rm_sh64},c8192", sliding_window=None, pages_per_seq=544, phys_page_rows=128,
+            kv_pack_bd4=True, b_tokens=256, max_num_seqs=256, shared_group_size=64,
+            has_shared_prefix=True, allow_large_b=True, k2_fused=False,
+        )
+        self.assertTrue(ok_sh_64 and ok_sh_256 and ok_sh_256_c8k)
         self.assertEqual((c_sh_64.chunk_sz, c_sh_64.sh_sub_chunk), (8192, 0))
-        self.assertEqual((c_sh_256.chunk_sz, c_sh_256.sh_sub_chunk), (8192, 4096))
+        self.assertEqual((c_sh_256.chunk_sz, c_sh_256.sh_sub_chunk), (4096, 0))
+        self.assertEqual((c_sh_256_c8k.chunk_sz, c_sh_256_c8k.sh_sub_chunk), (8192, 4096))
 
         # 1e. resolve_step_c_pg_hbm_stride + _resolve_quest_rpad_plan(pg_in_hbm=True).
         self.assertEqual(mkb.resolve_step_c_pg_hbm_stride({"cfg": c_256k, "has_quest": False}, max_num_seqs=256, pages_per_seq=544, interpret=False), 2432)
@@ -14275,14 +14281,14 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
         self.assertTrue(ok_swa)
         self.assertEqual((c_swa.swabatch_group_size, c_swa.num_slots), (8, 4))
 
-        for sfx, want_sub in [("", 4096), (",shsub2k", 2048), (",shsub1k", 1024), (",noshsub", 0)]:
+        for sfx, want_c, want_sub in [("", 4096, 0), (",c8192", 8192, 4096), (",shsub2k", 8192, 2048), (",shsub1k", 8192, 1024), (",noshsub", 8192, 0)]:
             c_ful, _, _, _, ok_ful = mkb.resolve_step_c_rpa_plan(
                 rm_kn + sfx, sliding_window=None, pages_per_seq=544, phys_page_rows=128,
                 kv_pack_dense2=False, kv_pack_bd4=True, b_tokens=256, max_num_seqs=256,
                 shared_group_size=64, has_shared_prefix=True, allow_large_b=True, world_size=16, k2_fused=False,
             )
             self.assertTrue(ok_ful)
-            self.assertEqual((c_ful.chunk_sz, c_ful.num_slots, c_ful.sh_sub_chunk), (8192, 4, want_sub), sfx)
+            self.assertEqual((c_ful.chunk_sz, c_ful.num_slots, c_ful.sh_sub_chunk), (want_c, 4, want_sub), sfx)
 
         # 2. Interpret race/NaN parity for BD4 shared128 + shfp8 across foldcol vs nofold vs fold128 on BOTH subchunk and non-subchunk paths.
         ip_race = pltpu.InterpretParams(

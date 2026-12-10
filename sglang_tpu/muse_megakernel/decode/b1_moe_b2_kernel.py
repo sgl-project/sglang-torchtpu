@@ -4398,8 +4398,32 @@ def resolve_step_c_rpa_plan(
             and not (raw_toks & {"s2", "s3"})
         )
         eff_sh_slots = 4 if sh_s4 else max(cfg_rpa.num_slots, 3)
+        # Wave-92 (dec-rpa-w92): on K>2 (not k2_fused) BD4 shared64 shfp8 (256<=B<=384),
+        # c=4096 s=4 sub=0 matches c=8192 s=4 sub=4096 at strict 0-ULP while cutting -649 KB
+        # IMEM and winning -446us (128K B=256), -570us (256K B=256), -17.8ms (128K B=384),
+        # and -269us (256K B=384), preserving explicit c8192/shsub*/s2/s3 opt-outs.
+        use_bd4_sh64_fp8_c4k_s4 = (
+            sh_s4
+            and (256 <= eff_b <= 384)
+            and not (
+                raw_toks
+                & {
+                    "c8192",
+                    "c8k",
+                    "shsub4k",
+                    "shsub2k",
+                    "shsub1k",
+                    "shsub512",
+                    "noshsub",
+                }
+            )
+        )
+        if use_bd4_sh64_fp8_c4k_s4:
+            eff_c = 4096
+            c_pgs = max(1, eff_c // max(page_size, 1))
+            eff_sub = 0
         if (
-            cfg_rpa.chunk_sz >= 16384
+            eff_c != cfg_rpa.chunk_sz
             or eff_sub != cfg_rpa.sh_sub_chunk
             or eff_sh_slots != cfg_rpa.num_slots
         ):
