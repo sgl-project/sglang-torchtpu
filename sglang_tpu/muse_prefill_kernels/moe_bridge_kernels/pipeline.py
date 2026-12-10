@@ -3273,7 +3273,10 @@ def fused_moe_full_bridge_and_ffn(
                     int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS.get() or 0) >= 2
                     and (ep_size * t_local) > (4096 // max(1, topk))
                 )
-                _ep8_8k_rt = ep_size == 8 and t_local in (1024, 4096)
+                _ep8_8k_rt = (
+                    (ep_size == 8 and t_local in (1024, 4096))
+                    or (ep_size == 16 and t_local == 2048)
+                )
                 inv_p, _gs_rt, _gst_rt, _trecv_rt, _rc_rt, _ck_rt = (
                     pallas_fused_qblock_sortfree_route(
                         u8_global,
@@ -3303,6 +3306,7 @@ def fused_moe_full_bridge_and_ffn(
                                 and (num_local_experts % 8) == 0
                             )
                         ),
+                        omit_omid_on_tier0=True,
                     )
                 )
                 _pallas_counts_slot[0] = (_gs_rt, _gst_rt, _trecv_rt, _ck_rt)
@@ -3882,8 +3886,10 @@ def fused_moe_full_bridge_and_ffn(
                                 tkp_cfg is None
                                 and topk == 8
                                 and (t_local * topk) % 128 == 0
-                                and ep_size == 8
-                                and t_local == 2048
+                                and (
+                                    (ep_size == 8 and t_local == 2048)
+                                    or (ep_size == 16 and t_local in (2048, 4096))
+                                )
                             ):
                                 from sglang_tpu.kernels.xor1_bridge_all_gather import (
                                     xor1_bridge_all_gather,
@@ -3893,7 +3899,7 @@ def fused_moe_full_bridge_and_ffn(
                                     local_topk_ids_u8.reshape(-1, 128),
                                     axis_name=expert_axis,
                                     tiled=False,
-                                    xy_torus=True,
+                                    xy_torus=(ep_size != 16),
                                     collective_id=29,
                                 ).reshape(ep_size * t_local, topk)
                             else:
@@ -5438,6 +5444,7 @@ def fused_moe_full_bridge_and_ffn(
                                 quantum=_h_tile_m,
                                 eff_hoist_routing=eff_hoist_routing,
                                 check_smem_fb_rep_cap=True,
+                                allow_t1024=True,
                                 allow_ep8_t1024=True,
                             ):
                                 from .routing_pallas import (
@@ -5493,7 +5500,15 @@ def fused_moe_full_bridge_and_ffn(
                                         compact_rotate_rs=_rot_ck,
                                         skip_sentinel_bucket=True,
                                         return_rank_cnts=False,
-                                        bitonic_stage_a=(ep_size == 8 and c_tok_k == 4096),
+                                        bitonic_stage_a=(
+                                            (ep_size == 8 and c_tok_k == 4096)
+                                            or (ep_size == 16 and c_tok_k in (512, 1024, 1536, 2048, 3072))
+                                        ),
+                                        fast_stage_b=(
+                                            ep_size == 16
+                                            and c_tok_k in (512, 1024, 2048)
+                                        ),
+                                        omit_omid_on_tier0=True,
                                     )
                                 )
                                 _tok_ids_f = jnp.arange(
@@ -5625,7 +5640,8 @@ def fused_moe_full_bridge_and_ffn(
 
                         _w85_gmm_outs = []
                         _n_pkts = len(_w82_half_payload)
-                        _lazy_rt = bool(ep_size >= 16 and _n_pkts == 2 and t_local == 4096)
+                        _lazy_rt = bool(_n_pkts == 2 and ((ep_size >= 16 and t_local in (2048, 4096)) or (ep_size == 8 and t_local in (8192,))))
+                        _lazy_last = bool(ep_size >= 16 and _n_pkts == 3 and t_local == 8192)
                         if _lazy_rt:
                             # Compute chunk 0 routing under AG_0's wait; defer chunk 1 until after GMM_0.
                             _p0_rt = _w82_half_payload[0]
@@ -5633,6 +5649,13 @@ def fused_moe_full_bridge_and_ffn(
                                 _p0_rt[1], _p0_rt[2], _p0_rt[3], _p0_rt[6], _p0_rt[7]
                             )
                             _pre_routes = None
+                        elif _lazy_last:
+                            # Pre-compute chunks 0..N-2 under AG_0's wait; defer final chunk until after GMM_{N-2}.
+                            _pre_routes = [
+                                _prep_route_chunk(_pc[1], _pc[2], _pc[3], _pc[6], _pc[7])
+                                for _pc in _w82_half_payload[:-1]
+                            ]
+                            _rt_cur = None
                         else:
                             # Pre-compute chunk routing under AG_0's wait before GMM_0.
                             _pre_routes = [
@@ -5644,7 +5667,9 @@ def fused_moe_full_bridge_and_ffn(
                         for _ci in range(_n_pkts):
                             _pc = _w82_half_payload[_ci]
                             _tw_m, _gids, _lids, _trecv, _precomp, _cm, _act, _inv = (
-                                _rt_cur if _lazy_rt else _pre_routes[_ci]
+                                _rt_cur
+                                if (_lazy_rt or (_lazy_last and _ci == _n_pkts - 1))
+                                else _pre_routes[_ci]
                             )
                             _hs_c = _ag_cur.reshape(ep_size * _pc[7], k_grp, 128)
                             _out_c, _inv_c = _exec_mc_chunk(
@@ -5670,7 +5695,7 @@ def fused_moe_full_bridge_and_ffn(
                                         (_out_c, _inv_c, _tw_m, _np[0])
                                     )
                                 _w85_gmm_outs[-1] = (_out_c, _inv_c, _tw_m, _pc[5], _pc[6], _pc[7])
-                                if _lazy_rt:
+                                if _lazy_rt or (_lazy_last and _ci + 1 == _n_pkts - 1):
                                     _rt_cur = _prep_route_chunk(
                                         _np[1], _np[2], _np[3], _np[6], _np[7]
                                     )

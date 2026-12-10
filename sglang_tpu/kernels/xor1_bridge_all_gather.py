@@ -135,14 +135,44 @@ def emit_xor1_ag_phases(
 
     def _copy_self_and_own(me, mate):
         b = pltpu.get_barrier_semaphore()
-        for off in range(1, tp_size):
-            pl.semaphore_signal(
-                b,
-                1,
-                device_id={axis_name: lax.rem(me + off, tp_size)},
-                device_id_type=pl.DeviceIdType.MESH,
-            )
-        pl.semaphore_wait(b, tp_size - 1)
+        if kind == "xyz" and tp_size == 16:
+            for _bm in (1, 2, 4, 8):
+                pl.semaphore_signal(
+                    b,
+                    1,
+                    device_id={axis_name: lax.bitwise_xor(me, jnp.int32(_bm))},
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+            pl.semaphore_wait(b, 4)
+        elif kind == "xy" and tp_size == 8:
+            for _bm in (1, 2, 4):
+                pl.semaphore_signal(
+                    b,
+                    1,
+                    device_id={axis_name: lax.bitwise_xor(me, jnp.int32(_bm))},
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+            pl.semaphore_wait(b, 3)
+        elif kind == "flat" and ((tp_size // 2) & ((tp_size // 2) - 1)) == 0:
+            _n_ch = tp_size // 2
+            _bar_masks = (1,) + tuple((k + 1) * 2 for k in range(_n_ch - 1))
+            for _bm in _bar_masks:
+                pl.semaphore_signal(
+                    b,
+                    1,
+                    device_id={axis_name: lax.bitwise_xor(me, jnp.int32(_bm))},
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+            pl.semaphore_wait(b, _n_ch)
+        else:
+            for off in range(1, tp_size):
+                pl.semaphore_signal(
+                    b,
+                    1,
+                    device_id={axis_name: lax.rem(me + off, tp_size)},
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+            pl.semaphore_wait(b, tp_size - 1)
         dst_me = _out_full(me)
         pltpu.make_async_copy(
             src_ref=x_hbm,
@@ -580,16 +610,8 @@ def _xor1_bridge_ag_kernel(
             return out_hbm.at[pl.ds(rank_idx, 1)]
         return out_hbm.at[pl.ds(rank_idx, 1), pl.ds(dst_row_offset, x_rows), :]
 
-    barrier = pltpu.get_barrier_semaphore()
-    for offset in range(1, world_size):
-        pl.semaphore_signal(
-            barrier,
-            1,
-            device_id={axis_name: lax.rem(me + offset, world_size)},
-            device_id_type=pl.DeviceIdType.MESH,
-        )
-    pl.semaphore_wait(barrier, world_size - 1)
-
+    use_xor_masks = (num_chips & (num_chips - 1)) == 0
+    _xor_masks = (2, 4, 8, 6, 10, 12, 14) if world_size == 16 else tuple((kk + 1) * 2 for kk in range(num_inter))
     dst_me = _out_slot(me)
     c_self = pltpu.make_async_copy(
         src_ref=x_hbm,
@@ -597,6 +619,25 @@ def _xor1_bridge_ag_kernel(
         sem=local_sem.at[0],
     )
     c_self.start()
+    barrier = pltpu.get_barrier_semaphore()
+    if use_xor_masks:
+        for _bm in (1, *_xor_masks):
+            pl.semaphore_signal(
+                barrier,
+                1,
+                device_id={axis_name: lax.bitwise_xor(me, jnp.int32(_bm))},
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+        pl.semaphore_wait(barrier, num_chips)
+    else:
+        for offset in range(1, world_size):
+            pl.semaphore_signal(
+                barrier,
+                1,
+                device_id={axis_name: lax.rem(me + offset, world_size)},
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+        pl.semaphore_wait(barrier, world_size - 1)
 
     c_d2d_own = pltpu.make_async_remote_copy(
         src_ref=x_hbm,
@@ -608,12 +649,11 @@ def _xor1_bridge_ag_kernel(
     )
     c_d2d_own.start()
 
-    use_xor_masks = (num_chips & (num_chips - 1)) == 0
     c_inter = []
     src_peers = []
     for k in range(num_inter):
         if use_xor_masks:
-            mask = (k + 1) * 2
+            mask = _xor_masks[k]
             dst_peer = lax.bitwise_xor(me, jnp.int32(mask))
             src_peer = dst_peer
         else:
@@ -680,6 +720,101 @@ def _wrap_aliased_ag_kernel(inner_kernel):
         return inner_kernel(x_hbm, out_hbm, *sems)
 
     return _wrapped
+
+
+def _ag_1stage_direct_u8(
+    x,
+    axis_name: str = "model",
+    *,
+    collective_id: int = 29,
+    src_vmem: bool = False,
+):
+    """1-stage direct peer All-Gather for small uint8 top-k buffers with pre-barrier c_self."""
+    import jax
+    import jax.numpy as jnp
+    from jax import lax
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    tp_size = int(lax.axis_size(axis_name))
+    orig_shape = x.shape
+    rows = int(orig_shape[0])
+    cols = 1
+    for d in orig_shape[1:]:
+        cols *= int(d)
+    x_3d = x.reshape(1, rows, cols)
+    if tp_size == 16:
+        xor_order = (14, 15, 6, 7, 10, 11, 12, 13, 2, 3, 4, 5, 8, 9, 1)
+    elif tp_size == 8:
+        xor_order = (6, 7, 2, 3, 4, 5, 1)
+    else:
+        xor_order = tuple(range(1, tp_size))
+    n_peers = tp_size - 1
+    in_mem = pltpu.VMEM if src_vmem else pltpu.HBM
+
+    def _kern(x_ref, out_ref, local_sem, send_sems, recv_sems):
+        me = lax.axis_index(axis_name).astype(jnp.int32)
+        dst_me = out_ref.at[pl.ds(me, 1)]
+        c_self = pltpu.make_async_copy(
+            src_ref=x_ref,
+            dst_ref=dst_me,
+            sem=local_sem.at[0],
+        )
+        c_self.start()
+
+        barrier = pltpu.get_barrier_semaphore()
+        for off in range(1, tp_size):
+            pl.semaphore_signal(
+                barrier,
+                1,
+                device_id={axis_name: lax.rem(me + off, tp_size)},
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+        pl.semaphore_wait(barrier, tp_size - 1)
+
+        copies = []
+        for idx, msk in enumerate(xor_order):
+            peer = lax.bitwise_xor(me, jnp.int32(msk))
+            cp = pltpu.make_async_remote_copy(
+                src_ref=x_ref,
+                dst_ref=dst_me,
+                send_sem=send_sems.at[idx],
+                recv_sem=recv_sems.at[idx],
+                device_id={axis_name: peer},
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+            cp.start()
+            copies.append(cp)
+
+        c_self.wait()
+        for cp in copies:
+            cp.wait_send()
+            cp.wait_recv()
+
+    out = pl.pallas_call(
+        _kern,
+        out_shape=jax.ShapeDtypeStruct((tp_size, rows, cols), x.dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=0,
+            grid=(1,),
+            in_specs=(pl.BlockSpec(memory_space=in_mem),),
+            out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
+            scratch_shapes=(
+                pltpu.SemaphoreType.DMA((1,)),
+                pltpu.SemaphoreType.DMA((n_peers,)),
+                pltpu.SemaphoreType.DMA((n_peers,)),
+            ),
+        ),
+        compiler_params=pltpu.CompilerParams(
+            collective_id=collective_id,
+            disable_bounds_checks=True,
+        ),
+        name=(
+            f"ag_1stage_{'vh' if src_vmem else 'hh'}_tp{tp_size}_"
+            f"{rows}x{cols}_{jnp.dtype(x.dtype).name}"
+        ),
+    )(x_3d)
+    return out.reshape(tp_size, *orig_shape)
 
 
 def xor1_bridge_all_gather(
@@ -757,6 +892,22 @@ def xor1_bridge_all_gather(
         if dst_hbm is not None:
             return lax.dynamic_update_slice(dst_hbm, ag, (0, row_off, *((0,) * (x.ndim - 1))))
         return ag
+
+    if (
+        dst_hbm is None
+        and not tiled
+        and jnp.dtype(x.dtype) == jnp.uint8
+        and (
+            (tp_size == 16 and rows in (32, 64, 96, 128, 192))
+            or (tp_size == 8 and rows == 256)
+        )
+    ):
+        return _ag_1stage_direct_u8(
+            x,
+            axis_name=axis_name,
+            collective_id=collective_id,
+            src_vmem=False,
+        )
 
     if xy_torus is None:
         # Enable dual-port 1-hop XY-torus automatically when XOR1_BRIDGE_AG >= 3 or by default on >=128-row TP=8 shards
@@ -875,10 +1026,15 @@ def xor1_bridge_all_gather(
     return out_3d.reshape(tp_size, *orig_shape)
 
 
-def _bitonic_stage_128_lanes(v_list, k: int, dir_asc_rows, *, lane_masks):
+def _bitonic_stage_128_lanes(v_list, k: int, dir_asc_rows, *, lane_masks, lane_xors=None):
     """Apply intra-row (128-lane) bitonic compare-swap stages `min(k, 6) .. 0`."""
+    from jax import lax
     import jax.numpy as jnp
     from jax.experimental.pallas import tpu as pltpu
+
+    if lane_xors is None:
+        _l = lax.broadcasted_iota(jnp.int32, (8, 128), 1)
+        lane_xors = tuple(lax.bitwise_xor(_l, jnp.int32(1 << b)) for b in range(6))
 
     for j in range(min(k, 6), -1, -1):
         sh = 1 << j
@@ -922,6 +1078,7 @@ def _bitonic_n_tiles(
     r8 = lax.broadcasted_iota(jnp.int32, (8, 128), 0)
     lane = lax.broadcasted_iota(jnp.int32, (8, 128), 1)
     lane_masks = tuple((lane & jnp.int32(1 << b)) != 0 for b in range(7))
+    lane_xors = tuple(lax.bitwise_xor(lane, jnp.int32(1 << b)) for b in range(6))
     r8_masks = tuple((r8 & jnp.int32(1 << b)) != 0 for b in range(3))
 
     if start_k <= 6:
@@ -931,7 +1088,7 @@ def _bitonic_n_tiles(
             else:
                 d0 = ~r8_masks[0]
                 dirs = [d0 if asc else ~d0] * n_tiles
-            tiles = _bitonic_stage_128_lanes(tiles, k, dirs, lane_masks=lane_masks)
+            tiles = _bitonic_stage_128_lanes(tiles, k, dirs, lane_masks=lane_masks, lane_xors=lane_xors)
 
     for k in range(max(start_k, 7), min(end_k, 10)):
         dir_bit_r = jnp.int32(1 << (k - 6))
@@ -958,7 +1115,7 @@ def _bitonic_n_tiles(
                     jnp.where(is_hi_r ^ dirs[b], jnp.minimum(v, p), jnp.maximum(v, p))
                 )
             tiles = new_t
-        tiles = _bitonic_stage_128_lanes(tiles, 7, dirs, lane_masks=lane_masks)
+        tiles = _bitonic_stage_128_lanes(tiles, 7, dirs, lane_masks=lane_masks, lane_xors=lane_xors)
 
     for k in range(max(start_k, 10), end_k):
         dir_bit_b = 1 << (k - 9)
@@ -993,7 +1150,7 @@ def _bitonic_n_tiles(
                     jnp.where(is_hi_r ^ dirs[b], jnp.minimum(v, p), jnp.maximum(v, p))
                 )
             tiles = nt
-        tiles = _bitonic_stage_128_lanes(tiles, 7, dirs, lane_masks=lane_masks)
+        tiles = _bitonic_stage_128_lanes(tiles, 7, dirs, lane_masks=lane_masks, lane_xors=lane_xors)
     return tiles
 
 
