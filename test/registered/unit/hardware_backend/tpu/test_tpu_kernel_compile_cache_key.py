@@ -370,7 +370,7 @@ def _uses_kernel_api(tree: ast.AST) -> bool:
                 return True
         elif isinstance(node, ast.ImportFrom) and node.module:
             if _is_kernel_module(node.module) or (
-                node.module == "torch_tpu._internal"
+                node.module in ("torch_tpu._internal", "torch.tpu")
                 and any(alias.name == "pallas" for alias in node.names)
             ):
                 return True

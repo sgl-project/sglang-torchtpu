@@ -201,21 +201,21 @@ class TestIntermediatePadding(CustomTestCase):
                         mxfp4_tpu_util._gmm_padded_intermediate(2880, 2880, act),
                         3072,
                     )
-                # End-to-end through prepare_tpu_mxfp4_moe_weights without
-                # mocking _gmm_padded_intermediate (HIDDEN=64, INTER=96 -> 128).
-                layer = _fake_layer(2)
-                prepare_tpu_mxfp4_moe_weights(layer, with_bias=True)
-                self.assertEqual(tuple(layer.w13_weight.shape), (2, 128, 2 * 128))
-                self.assertEqual(tuple(layer.w2_weight.shape), (2, 128, 128))
+            # End-to-end through prepare_tpu_mxfp4_moe_weights without
+            # mocking _gmm_padded_intermediate (HIDDEN=64, INTER=96 -> 128).
+            layer = _fake_layer(2)
+            prepare_tpu_mxfp4_moe_weights(layer, with_bias=True)
+            self.assertEqual(tuple(layer.w13_weight.shape), (2, 128, 2 * 128))
+            self.assertEqual(tuple(layer.w2_weight.shape), (2, 128, 128))
 
-            with mock.patch.object(
-                pallas_export, "get_torch_tpu_device_kind", return_value="TPU v6e"
-            ):
-                # On v6e (128 MiB VMEM), 2944 fits in a single N tile.
-                self.assertEqual(
-                    mxfp4_tpu_util._gmm_padded_intermediate(2880, 2880, "swigluoai"),
-                    2944,
-                )
+        with mock.patch.object(
+            pallas_export, "get_torch_tpu_device_kind", return_value="TPU v6e"
+        ):
+            # On v6e (128 MiB VMEM), 2944 fits in a single N tile.
+            self.assertEqual(
+                mxfp4_tpu_util._gmm_padded_intermediate(2880, 2880, "swigluoai"),
+                2944,
+            )
 
 
 if __name__ == "__main__":
