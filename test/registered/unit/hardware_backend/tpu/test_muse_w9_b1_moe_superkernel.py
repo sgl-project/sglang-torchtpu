@@ -5875,9 +5875,10 @@ def test_w105_bd4_sh64_fp8_s4_and_guards():
             world_size=16, k2_fused=False,
         )
         assert ok and (not ob) and (not gv)
-        want_s = 3 if B_i == 128 else 4
+        want_s = 4 if B_i == 64 else 3
+        want_pg = 8 if B_i == 256 else (16 if B_i == 384 else 4)
         assert (c.chunk_sz, c.num_slots, c.sh_sub_chunk, c.priv_group_size, c.priv_blk_pages, spg) == (
-            want_c, want_s, want_sub, 4, 8, 32
+            want_c, want_s, want_sub, want_pg, 8, want_pg * 8
         ), (B_i, c, spg)
 
     for lbl, rm_g, B_g, sh_g, k2_g, want_c, want_s, want_sub in (

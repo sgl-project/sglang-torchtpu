@@ -5264,12 +5264,16 @@ def resolve_step_c_rpa_plan(
         kv_pack_bd4=kv_pack_bd4,
     )
     if priv_grp > 1 and kv_pack_bd4:
-        # Wave-103/104 (dec-rpa-w103/w104): on K>2 TP=16 BD4 shfp8 shared64:
+        # Wave-103/104/105 (dec-rpa-w103/w104/w105): on K>2 TP=16 BD4 shfp8 shared64:
         # - B==64 (w103): promote priv_group_size=4, priv_blk_pages=8 (spg=32, <= max_bkv_rows).
-        # - B in (128, 256, 384) (w104): promote priv_group_size=4, priv_blk_pages=8 (using
-        #   num_slots=3 on B==128 where s=4 OOMs VMEM by 665KB; s=4 fits on B=256/384):
-        #   B=128 -2.60..-12.15ms (-10.3%..-19.4%), B=256 -6.22..-24.69ms (-14.4%..-21.5%),
-        #   B=384 -9.40..-37.62ms (-15.3%..-22.2%), strict 0-ULP!
+        # - B==128 (w104): promote priv_group_size=4, priv_blk_pages=8, num_slots=3 (spg=32;
+        #   -2.60..-12.15ms, -10.3%..-19.4%, strict 0-ULP).
+        # - B==256 (w105): promote priv_group_size=8, priv_blk_pages=8, num_slots=3 (spg=64;
+        #   32K -0.754ms, 64K -1.305ms, P96 -1.480ms, 128K -2.243ms, 256K -3.566..-3.797ms,
+        #   -2.65%..-4.20%, strict 0-ULP; privg4/s4 opt back to w104 4/8/4).
+        # - B==384 (w105): promote priv_group_size=16, priv_blk_pages=8, num_slots=3 (spg=128;
+        #   32K -1.798ms, 64K -3.116ms, P96 -4.620ms, 128K -6.153ms, 256K -10.882..-11.102ms,
+        #   -4.60%..-8.42%, strict 0-ULP; privg4/s4 opt back to w104 4/8/4).
         _w104_bd4_big = (
             (not k2_fused)
             and (world_size is None or int(world_size) == 16)
@@ -5277,6 +5281,17 @@ def resolve_step_c_rpa_plan(
             and sh_grp == 64
             and cfg_rpa.shared_fp8_qkpv
             and not (raw_toks & {"noprivgrp", "privg2"})
+        )
+        _w105_bd4_pg = (
+            (8 if eff_b == 256 else 16)
+            if (
+                _w104_bd4_big
+                and eff_b in (256, 384)
+                and cfg_rpa.chunk_sz == 4096
+                and cfg_rpa.max_ring_pages == 8
+                and not (raw_toks & {"privg4", "s4"})
+            )
+            else 4
         )
         if (
             (not k2_fused)
@@ -5290,14 +5305,18 @@ def resolve_step_c_rpa_plan(
                 or _w104_bd4_big
             )
         ):
-            _ns_w104 = 3 if (eff_b == 128 and cfg_rpa.num_slots > 3) else cfg_rpa.num_slots
-            cfg_rpa = dataclasses.replace(
-                cfg_rpa, priv_group_size=4, priv_blk_pages=8, num_slots=_ns_w104
+            _ns_w104 = (
+                3
+                if ((eff_b == 128 or _w105_bd4_pg > 4) and cfg_rpa.num_slots > 3)
+                else cfg_rpa.num_slots
             )
-            priv_grp = 4
+            cfg_rpa = dataclasses.replace(
+                cfg_rpa, priv_group_size=_w105_bd4_pg, priv_blk_pages=8, num_slots=_ns_w104
+            )
+            priv_grp = _w105_bd4_pg
         need_slot_pg = max(bkv_slot_pages, priv_grp * priv_blk_pg)
         if (
-            (_w104_bd4_big and priv_grp == 4 and priv_blk_pg == 8)
+            (_w104_bd4_big and priv_grp == _w105_bd4_pg and priv_blk_pg == 8)
             or (cfg_rpa.num_slots * need_slot_pg * phys_page_rows <= max_bkv_rows)
         ):
             bkv_slot_pages = need_slot_pg
