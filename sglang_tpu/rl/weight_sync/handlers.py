@@ -19,6 +19,7 @@ from sglang.srt.utils.network import get_local_ip_auto
 from sglang_tpu.rl.weight_sync.tpu_sync_receiver import (
     DEFAULT_TRANSFER_TIMEOUT_S,
     TpuSyncReceiver,
+    config_num_experts,
 )
 
 logger = logging.getLogger(__name__)
@@ -132,6 +133,11 @@ def init_receiver(
     parallel = get_parallel()
     ep_size = int(parallel.moe_ep_size)
     ep_rank = int(parallel.moe_ep_rank)
+    num_experts = (
+        config_num_experts(runner.model_config.hf_text_config)
+        if runner.model_config is not None
+        else None
+    )
 
     context.state[_RECEIVER_KEY] = TpuSyncReceiver(
         model=runner.model,
@@ -151,6 +157,7 @@ def init_receiver(
         transfer_timeout_s=float(
             payload.get("transfer_timeout_s", DEFAULT_TRANSFER_TIMEOUT_S)
         ),
+        num_experts=num_experts,
     )
     return []
 

@@ -38,8 +38,20 @@ _PER_EXPERT_PROJECTIONS: dict[str, tuple[str, ...]] = {
     "down_proj": ("down_proj",),
 }
 # TODO(syangx39): SGLang models define `fused_expert_params_mapping` locally in
-# `load_weights()`; replace this regex once models expose layout metadata.
+# `load_weights()`; replace this regex once an upstream sglang seam exposes it.
 _GROUPED_EXPERT_RE = re.compile(r"\.experts\.(gate_up_proj|down_proj)$")
+_EXPERT_COUNT_FIELDS = ("num_experts", "n_routed_experts", "num_local_experts")
+
+
+def config_num_experts(hf_text_config: Any) -> int:
+    fields = (
+        hf_text_config if isinstance(hf_text_config, Mapping) else vars(hf_text_config)
+    )
+    for key in _EXPERT_COUNT_FIELDS:
+        value = fields.get(key)
+        if isinstance(value, int) and value > 0:
+            return value
+    return 0
 
 
 class ReceiveSpec(msgspec.Struct, frozen=True):
@@ -71,30 +83,36 @@ def build_receive_spec(
     *,
     ep_size: int,
     ep_rank: int,
+    num_experts: int | None = None,
 ) -> ReceiveSpec:
     """Describe the receive slice for `name` on this TP/EP rank."""
     dtype = parse_dtype(dtype_name)
     ndim = len(global_shape)
-    if (
-        ndim == 3
-        and _GROUPED_EXPERT_RE.search(name) is not None
-        and ep_size > 1
-        and global_shape[0] % ep_size == 0
-    ):
-        local_experts = global_shape[0] // ep_size
-        return ReceiveSpec(
-            name=name,
-            global_shape=list(global_shape),
-            local_shape=[local_experts, *global_shape[1:]],
-            dtype=dtype,
-            mesh_shape=[ep_size, 1, 1],
-            sharding_spec=["tp", "", ""],
-            global_shard_indices=[ep_rank],
-            first_expert=ep_rank * local_experts,
-        )
-    first_expert = (
-        0 if (ndim == 3 and _GROUPED_EXPERT_RE.search(name) is not None) else None
-    )
+    is_grouped_expert = ndim == 3 and _GROUPED_EXPERT_RE.search(name) is not None
+    if is_grouped_expert:
+        if num_experts is not None and global_shape[0] != num_experts:
+            raise ValueError(
+                f"Grouped-expert tensor {name!r} has dim 0 = {global_shape[0]}, "
+                f"expected model config num_experts = {num_experts}"
+            )
+        if ep_size > 1:
+            if global_shape[0] % ep_size != 0:
+                raise ValueError(
+                    f"Grouped-expert tensor {name!r} has dim 0 = {global_shape[0]}, "
+                    f"not divisible by ep_size = {ep_size}"
+                )
+            local_experts = global_shape[0] // ep_size
+            return ReceiveSpec(
+                name=name,
+                global_shape=list(global_shape),
+                local_shape=[local_experts, *global_shape[1:]],
+                dtype=dtype,
+                mesh_shape=[ep_size, 1, 1],
+                sharding_spec=["tp", "", ""],
+                global_shard_indices=[ep_rank],
+                first_expert=ep_rank * local_experts,
+            )
+    first_expert = 0 if is_grouped_expert else None
     # TODO(syangx39): Receive only this rank's TP slice for non-expert weights
     # using SGLang's param loader layouts so DCN bytes do not scale with TP.
     return ReceiveSpec(
@@ -153,6 +171,7 @@ class TpuSyncReceiver:
         bind_ip: str,
         release_staging_hbm: bool = True,
         transfer_timeout_s: float = DEFAULT_TRANSFER_TIMEOUT_S,
+        num_experts: int | None = None,
     ) -> None:
         if transfer_timeout_s <= 0:
             raise ValueError(
@@ -177,6 +196,7 @@ class TpuSyncReceiver:
                 weight_dtypes.get(name, "bfloat16"),
                 ep_size=ep_size,
                 ep_rank=ep_rank,
+                num_experts=num_experts,
             )
             for name in names
         ]

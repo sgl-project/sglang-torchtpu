@@ -113,6 +113,7 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
             "bfloat16",
             ep_size=4,
             ep_rank=2,
+            num_experts=256,
         )
         self.assertEqual(spec_gu.local_shape, [64, 1024, 2048])
         self.assertEqual(spec_gu.mesh_shape, [4, 1, 1])
@@ -153,9 +154,61 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
         )
         self.assertTrue(torch.equal(unrolled_d[1][1], fake_down[1]))
 
+    def test_grouped_expert_dim0_validated_against_model_config(self) -> None:
+        self.assertEqual(
+            tpu_sync_receiver.config_num_experts(SimpleNamespace(num_experts=256)), 256
+        )
+        self.assertEqual(
+            tpu_sync_receiver.config_num_experts(SimpleNamespace(n_routed_experts=128)),
+            128,
+        )
+        self.assertEqual(
+            tpu_sync_receiver.config_num_experts(SimpleNamespace(hidden_size=2048)), 0
+        )
+
+        # Mismatched dim-0 vs model config num_experts must fail fast.
+        with self.assertRaisesRegex(
+            ValueError, "expected model config num_experts = 256"
+        ):
+            tpu_sync_receiver.build_receive_spec(
+                "model.language_model.layers.0.mlp.experts.gate_up_proj",
+                [128, 1024, 2048],
+                "bfloat16",
+                ep_size=2,
+                ep_rank=0,
+                num_experts=256,
+            )
+
+        # Dense model (num_experts=0) rejects a 3D tensor matching the grouped-expert regex.
+        with self.assertRaisesRegex(
+            ValueError, "expected model config num_experts = 0"
+        ):
+            tpu_sync_receiver.build_receive_spec(
+                "model.layers.0.mlp.experts.down_proj",
+                [4, 16, 16],
+                "bfloat16",
+                ep_size=1,
+                ep_rank=0,
+                num_experts=0,
+            )
+
+        # Non-divisible EP size fails loudly instead of silently replicating.
+        with self.assertRaisesRegex(ValueError, "not divisible by ep_size = 3"):
+            tpu_sync_receiver.build_receive_spec(
+                "model.language_model.layers.0.mlp.experts.down_proj",
+                [256, 2048, 512],
+                "bfloat16",
+                ep_size=3,
+                ep_rank=0,
+                num_experts=256,
+            )
+
     def test_handler_lifecycle_and_release_hbm(self) -> None:
         model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
-        runner = SimpleNamespace(model=model)
+        runner = SimpleNamespace(
+            model=model,
+            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(hidden_size=4)),
+        )
         ctx = PluginWeightUpdateContext(
             runners=[("target", runner)], tp_rank=0, tp_size=2, state={}
         )
@@ -285,7 +338,7 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
 
         model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
         ctx = PluginWeightUpdateContext(
-            runners=[("target", SimpleNamespace(model=model))],
+            runners=[("target", SimpleNamespace(model=model, model_config=None))],
             tp_rank=0,
             tp_size=1,
             state={},
@@ -370,7 +423,7 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
 
         model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
         ctx = PluginWeightUpdateContext(
-            runners=[("target", SimpleNamespace(model=model))],
+            runners=[("target", SimpleNamespace(model=model, model_config=None))],
             tp_rank=0,
             tp_size=1,
             state={},
@@ -424,7 +477,7 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
     def test_invalid_transfer_timeout_rejected(self) -> None:
         model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
         ctx = PluginWeightUpdateContext(
-            runners=[("target", SimpleNamespace(model=model))],
+            runners=[("target", SimpleNamespace(model=model, model_config=None))],
             tp_rank=0,
             tp_size=1,
             state={},
@@ -483,7 +536,9 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
             load_rejection=lambda _op: None,
             load_weights_from_distributed=MagicMock(return_value=(True, "Success")),
         )
-        target = SimpleNamespace(model=model, weight_updater=weight_updater)
+        target = SimpleNamespace(
+            model=model, model_config=None, weight_updater=weight_updater
+        )
         platform_handlers = TpuSRTPlatform.get_weight_update_handlers(SimpleNamespace())
         self.assertIn("tpu_sync.install", platform_handlers)
         created: list[_HangingSynchronizer] = []
