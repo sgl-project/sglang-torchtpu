@@ -90,10 +90,13 @@ class _DeferredStage:
     """SGLANG_TPU_DSV41_ENGRAM_SPLIT: the staging a split forward runs after its
     head program is dispatched. ``finish`` returns every layer's staged words
     and the uploads it activated; ``prestaged`` holds prefetched uploads it took
-    out of ``_staged_uploads`` (slots with a DMA in flight) until it runs."""
+    out of ``_staged_uploads`` (slots with a DMA in flight) until it runs;
+    ``read`` the started host read (start_engram_read) ``finish`` waits for,
+    holding verify commits it popped from the queue."""
 
     finish: Callable[[], tuple[tuple, list]]
     prestaged: dict = None  # type: ignore[assignment]
+    read: Any = None
 
     def __post_init__(self):
         if self.prestaged is None:
@@ -1329,6 +1332,9 @@ class HostEngramCoordinator:
         for upload in deferred.prestaged.values():
             upload.wait()
         deferred.prestaged.clear()
+        if deferred.read is not None:
+            # Its commits left the queue: apply them, or the history loses them.
+            finish_engram_read(deferred.read)
 
     def stage_all(
         self,
@@ -1394,9 +1400,19 @@ class HostEngramCoordinator:
             # mirror): it needs no host work at all. The whole host part -- the
             # draft-token read, the NumPy hash, the pack and the upload -- runs
             # after the head is dispatched (finish_deferred).
+            #
+            # The read is submitted here, before the head is queued: a read
+            # submitted in finish() would wait for the head program to end,
+            # leaving the device idle while the host hashes and uploads.
+            read = start_engram_read(self._hasher, also_read=(input_ids,))
+
             def finish() -> tuple[tuple[torch.Tensor, ...], list]:
+                (input_ids_cpu,) = finish_engram_read(read)
                 result = self.stage_verify_host(
-                    input_ids, forward_batch, device_entries=device_entries
+                    input_ids,
+                    forward_batch,
+                    device_entries=device_entries,
+                    input_ids_cpu=input_ids_cpu,
                 )
                 if result is None:
                     # As _stage_host_engram's fallback (the commits are flushed).
@@ -1406,7 +1422,7 @@ class HostEngramCoordinator:
                 staged, uploads, _ = result
                 return staged, uploads
 
-            self._deferred_stage = _DeferredStage(finish)
+            self._deferred_stage = _DeferredStage(finish, read=read)
             num_cols = int(self.tables["offsets"].shape[1])
             head = tuple(device_entries[i] for i in order if i not in defer)
             return head, [], num_cols
@@ -1450,11 +1466,18 @@ class HostEngramCoordinator:
         *,
         device_entries: dict[int, torch.Tensor],
         defer: frozenset[int] = frozenset(),
+        input_ids_cpu: torch.Tensor | None = None,
     ) -> tuple[tuple[torch.Tensor, ...], list[PreparedEngramUpload], int] | None:
         """Hash a ``TARGET_VERIFY`` step on CPU in single-threaded NumPy and
-        stage every layer not in ``device_entries``."""
-        # The draft tokens come back with the queued commits, in one read.
-        (input_ids_cpu,) = flush_engram_commits(self._hasher, also_read=(input_ids,))
+        stage every layer not in ``device_entries``.
+
+        ``input_ids_cpu``: the draft tokens already read back, with the queued
+        commits applied (finish_engram_read); otherwise they are read here."""
+        if input_ids_cpu is None:
+            # The draft tokens come back with the queued commits, in one read.
+            (input_ids_cpu,) = flush_engram_commits(
+                self._hasher, also_read=(input_ids,)
+            )
         if not forward_batch.forward_mode.is_target_verify():
             return None
         history = self._hasher.history

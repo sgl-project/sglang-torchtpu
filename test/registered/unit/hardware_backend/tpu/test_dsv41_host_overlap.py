@@ -13,7 +13,7 @@ import torch
 from sglang.srt.layers.engram import compute_engram_hash_ids
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang_tpu.compilation.pending_call import PendingCall
-from sglang_tpu.models.deepseek_v41 import hooks
+from sglang_tpu.models.deepseek_v41 import engram_host, hooks
 from sglang_tpu.models.deepseek_v41.engram_host import (
     _MM_PAD_SHIFT_VALUE,
     HostEngramCoordinator,
@@ -3729,3 +3729,68 @@ def test_discarded_deferred_stage_reserves_nothing():
     assert coordinator.finish_deferred() is None
     assert ("start", 1) not in log
     assert 1 not in coordinator._active_uploads
+
+
+def _deferred_verify_coordinator(monkeypatch, log):
+    """A coordinator whose verify takes the deferred device-only-head path:
+    layer 0 device-hashed, layer 1 left to the host (defer={1})."""
+    coordinator, _, _ = _coordinator()
+    coordinator._hasher = object()
+    l0 = torch.zeros(8, dtype=torch.int32)
+    monkeypatch.setattr(
+        coordinator, "stage_verify_device", lambda input_ids, fb: {0: l0}
+    )
+    monkeypatch.setattr(engram_host, "_count_verify", lambda device_only: None)
+    monkeypatch.setattr(
+        engram_host,
+        "start_engram_read",
+        lambda hasher, also_read: log.append("start_read") or ("read", also_read),
+    )
+
+    def finish_read(read):
+        log.append("finish_read")
+        return [t.clone() for t in read[1]]
+
+    monkeypatch.setattr(engram_host, "finish_engram_read", finish_read)
+    monkeypatch.setattr(
+        engram_host,
+        "flush_engram_commits",
+        lambda *a, **kw: log.append("flush") or [torch.zeros(8)],
+    )
+
+    def stage_verify_host(input_ids, fb, *, device_entries, input_ids_cpu=None):
+        log.append(("stage_verify_host", input_ids_cpu is not None))
+        return (l0, l0), ["up1"], 2
+
+    monkeypatch.setattr(coordinator, "stage_verify_host", stage_verify_host)
+    return coordinator, l0
+
+
+def test_deferred_verify_reads_before_the_head(monkeypatch):
+    """SGLANG_TPU_DSV41_ENGRAM_SPLIT, TARGET_VERIFY with a device-hashed head:
+    the draft-token read is submitted by stage_verify (before the head is
+    queued), and finish_deferred waits for that read instead of reading again
+    behind the head program."""
+    log = []
+    coordinator, l0 = _deferred_verify_coordinator(monkeypatch, log)
+    input_ids = torch.arange(8)
+    head, uploads, _ = coordinator.stage_verify(
+        input_ids, SimpleNamespace(), defer=frozenset({1})
+    )
+    assert log == ["start_read"]
+    assert head == (l0,) and uploads == []
+    staged, tail_uploads = coordinator.finish_deferred()
+    assert log == ["start_read", "finish_read", ("stage_verify_host", True)]
+    assert tail_uploads == ["up1"] and len(staged) == 2
+    assert "flush" not in log
+
+
+def test_discarded_deferred_verify_applies_its_commits(monkeypatch):
+    """A split verify whose forward fails: discard_deferred still waits for the
+    started read and applies the commits it took off the queue."""
+    log = []
+    coordinator, _ = _deferred_verify_coordinator(monkeypatch, log)
+    coordinator.stage_verify(torch.arange(8), SimpleNamespace(), defer=frozenset({1}))
+    coordinator.discard_deferred()
+    assert log == ["start_read", "finish_read"]
+    assert coordinator.finish_deferred() is None
