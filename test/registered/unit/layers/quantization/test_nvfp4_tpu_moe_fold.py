@@ -495,6 +495,21 @@ class TestNvfp4Block512Contract(CustomTestCase):
                 ),
                 [],
             )
+            layer.num_experts = 256
+            self.assertEqual(
+                unmet_tpu_nvfp4_fused_rs_requirements(
+                    layer, group_size=BLOCK_SIZE, no_combine=False
+                ),
+                [],
+            )
+            layer.num_experts = 512
+            self.assertEqual(
+                unmet_tpu_nvfp4_fused_rs_requirements(
+                    layer, group_size=BLOCK_SIZE, no_combine=False
+                ),
+                ["at most 256 experts (BF16 routing limit)"],
+            )
+            del layer.num_experts
             layer.moe_runner_config.activation = "gelu"
             self.assertEqual(
                 unmet_tpu_nvfp4_fused_rs_requirements(
@@ -960,6 +975,7 @@ class TestNvfp4ModelOptTpuGuard(CustomTestCase):
     def test_tpu_platform_factory_selects_tpu_config(self):
         from sglang.srt.layers import quantization
         from sglang.srt.layers.quantization import modelopt_quant
+        from sglang_tpu.modelopt_mixed import TpuModelOptMixedPrecisionConfig
         from sglang_tpu.tpu_platform import TpuSRTPlatform
 
         platform = TpuSRTPlatform()
@@ -968,8 +984,8 @@ class TestNvfp4ModelOptTpuGuard(CustomTestCase):
             modelopt_quant.TpuModelOptCompatibleFp4Config,
         )
         mixed_config_cls = platform.get_quantization_config("modelopt_mixed")
-        self.assertIs(mixed_config_cls, modelopt_quant.TpuModelOptMixedPrecisionConfig)
-        with self.assertRaisesRegex(NotImplementedError, "not supported on TPU"):
+        self.assertIs(mixed_config_cls, TpuModelOptMixedPrecisionConfig)
+        with self.assertRaises(ValueError):
             mixed_config_cls.from_config({})
         self.assertIsNone(platform.get_quantization_config("modelopt_fp8"))
         with (
@@ -983,7 +999,7 @@ class TestNvfp4ModelOptTpuGuard(CustomTestCase):
             )
             self.assertIs(
                 quantization.get_quantization_config("modelopt_mixed"),
-                modelopt_quant.TpuModelOptMixedPrecisionConfig,
+                TpuModelOptMixedPrecisionConfig,
             )
         self.assertEqual(is_cpu.call_count, 2)
 

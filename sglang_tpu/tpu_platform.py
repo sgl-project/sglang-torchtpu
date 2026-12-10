@@ -1502,9 +1502,7 @@ class TpuSRTPlatform(SRTPlatform):
 
             return TpuModelOptCompatibleFp4Config
         if quantization == "modelopt_mixed":
-            from sglang.srt.layers.quantization.modelopt_quant import (
-                TpuModelOptMixedPrecisionConfig,
-            )
+            from sglang_tpu.modelopt_mixed import TpuModelOptMixedPrecisionConfig
 
             return TpuModelOptMixedPrecisionConfig
         if quantization == "inkling2":
