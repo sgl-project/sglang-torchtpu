@@ -69,8 +69,6 @@ class TestRopePairSwapTpu(unittest.TestCase):
 
     def test_bf16_compiled_matches_the_cuda_kernel(self):
         # XLA may fuse the float32 math (FMA or not) under torch.compile.
-        import torch_tpu  # noqa: F401
-
         torch.manual_seed(0)
         head_dim = 128
         x = torch.randn(33, 4, head_dim).bfloat16().to("tpu")

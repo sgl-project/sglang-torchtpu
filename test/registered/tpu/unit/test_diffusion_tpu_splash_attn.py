@@ -577,7 +577,6 @@ class TestTpuSplashAttentionNumerics(CustomTestCase):
         self.assertEqual(ring.call_count, 3)
 
     def test_ring_step_under_torch_compile(self):
-        import torch_tpu  # noqa: F401
         from torch._dynamo.testing import CompileCounterWithBackend
 
         tsa = self._kernels()
@@ -809,7 +808,6 @@ class TestTpuSplashAttentionNumerics(CustomTestCase):
     def test_torch_compile_output_layout(self):
         # Dynamo traces the op through its fake impl, whose strides must match
         # the kernel's contiguous output for the layer's reshape to lower.
-        import torch_tpu  # noqa: F401
         from torch._dynamo.testing import CompileCounterWithBackend
 
         tsa = self._kernels()
