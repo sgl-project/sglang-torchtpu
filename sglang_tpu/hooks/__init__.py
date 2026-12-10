@@ -109,6 +109,7 @@ from sglang_tpu.hooks.pp_output_copy import (
     send_copied_prefill_outputs,
 )
 from sglang_tpu.hooks.qsa_dense import hook_specs as qsa_dense_hooks
+from sglang_tpu.hooks.qwen3_5 import hook_specs as qwen3_5_hooks
 from sglang_tpu.hooks.qwen4_ngram_shift import hook_specs as qwen4_ngram_shift_hooks
 from sglang_tpu.hooks.qwen4_ple_batch import hook_specs as qwen4_ple_batch_hooks
 from sglang_tpu.hooks.routed_experts_capture import (
@@ -562,6 +563,8 @@ HOOKS.extend(dsv41_hooks())
 HOOKS.extend(moe_fused_ep_hooks())
 
 HOOKS.extend(expert_location_hooks())
+
+HOOKS.extend(qwen3_5_hooks())
 
 _registered = False
 

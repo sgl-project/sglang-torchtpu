@@ -179,26 +179,54 @@ def state_shard_spans(
         # This rank's heads are those of ``ratio`` consecutive consumer ranks.
         ratio = dst_attn_tp // workers
         dst_ranks = range(rank * ratio, (rank + 1) * ratio)
+        from sglang_tpu.hooks.qwen3_5 import resolve_conv_subblock
+
         for pool in pools:
             shard = pool["shard"]
-            extents = shard["groups"] or [shard["full_dim"]]
-            if any(extent % dst_attn_tp for extent in extents):
+            if shard["groups"]:
+                try:
+                    for entry in shard["groups"]:
+                        resolve_conv_subblock(entry, dst_attn_tp)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Raiden pipeline transfer: the state row of {pool['tag']} "
+                        f"(sub-blocks of {shard['groups']} units) does not shard "
+                        f"evenly over attention TP {dst_attn_tp}"
+                    ) from exc
+            elif shard["full_dim"] % dst_attn_tp:
                 raise ValueError(
                     f"Raiden pipeline transfer: the state row of {pool['tag']} "
-                    f"(sub-blocks of {extents} units) does not shard evenly "
-                    f"over attention TP {dst_attn_tp}"
+                    f"(sub-blocks of {[shard['full_dim']]} units) does not shard "
+                    f"evenly over attention TP {dst_attn_tp}"
                 )
     result = []
     for pool in pools:
         shard = pool["shard"]
         dim, unit, outer = shard["dim"], shard["unit_bytes"], shard["outer"]
-        if (dim * workers) % dst_attn_tp:
-            raise ValueError(
-                f"Raiden pipeline state pool {pool['tag']} has width "
-                f"{dim * workers} (dim={dim}, workers={workers}), which is not "
-                f"divisible by decode attention TP {dst_attn_tp}"
-            )
-        dst_dim = dim * workers // dst_attn_tp
+        if shard["groups"]:
+            from sglang_tpu.hooks.qwen3_5 import resolve_conv_subblock
+
+            try:
+                dst_dim = sum(
+                    local_sub
+                    for local_sub, _ in (
+                        resolve_conv_subblock(e, dst_attn_tp) for e in shard["groups"]
+                    )
+                )
+            except ValueError as exc:
+                raise ValueError(
+                    f"Raiden pipeline state pool {pool['tag']} with sub-blocks "
+                    f"{shard['groups']} is not compatible with decode attention TP "
+                    f"{dst_attn_tp}"
+                ) from exc
+        else:
+            if (dim * workers) % dst_attn_tp:
+                raise ValueError(
+                    f"Raiden pipeline state pool {pool['tag']} has width "
+                    f"{dim * workers} (dim={dim}, workers={workers}), which is not "
+                    f"divisible by decode attention TP {dst_attn_tp}"
+                )
+            dst_dim = dim * workers // dst_attn_tp
         spans = []
         for dst_rank in dst_ranks:
             blocks = compute_mamba_state_slice_blocks(
