@@ -208,12 +208,14 @@ def test_w110_kn_tp8_b32_b64_128k_defer_b2_and_b512_w4a8_u4g2_aot_and_guards():
     # 3. Negative guards.
     with mock.patch.object(fds_mod, "default_sparse_decode_config", side_effect=_fwd_default_cfg):
         kw8_512_1k, _ = _run_kn(8, 512, 5, 5, rm_s=rm8_1k, rm_f=rm8_1k, lhs_fp8=True, compile_aot=False)
+        kw8_512_bf_1k, _ = _run_kn(8, 512, 5, 5, rm_s=rm8_1k, rm_f=rm8_1k, lhs_fp8=False, compile_aot=False)
         kw8_512_bf, _ = _run_kn(8, 512, 20, 20, rm_s=rm8_8k, rm_f=rm8_8k, lhs_fp8=False, compile_aot=False)
         kw16_512_w4, _ = _run_kn(16, 512, 20, 20, rm_s=rm16_8k, rm_f=rm16_8k, lhs_fp8=True, compile_aot=False)
         kw16_128, _ = _run_kn(16, 128, 20, 20, rm_s=rm16_8k, rm_f=rm16_8k, lhs_fp8=False, compile_aot=False)
         kw8_32_sh, _ = _run_kn(8, 32, 20, 20, rm_s=rm8_8k, rm_f=rm8_sh32, shared=True, lhs_fp8=False, compile_aot=False)
     assert kw8_512_1k["cfg"].unroll_m16_gmm2 is False
-    assert kw8_512_bf["cfg"].unroll_m16_gmm2 is False
+    assert kw8_512_bf_1k["cfg"].unroll_m16_gmm2 is False
+    assert kw8_512_bf["cfg"].unroll_m16_gmm2 is True
     assert kw16_512_w4["cfg"].unroll_m16_gmm2 is False
     assert kw16_128["defer_b2_weights"] is False
     assert kw8_32_sh["defer_b2_weights"] is False
