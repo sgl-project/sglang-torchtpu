@@ -156,6 +156,12 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
     num_fp8_kb = (he_dim // eff_fp8_qbs) if use_blk_fp8_unpool else 1
     use_salu_overlap = salu_overlap or envs.SGLANG_TPU_MUSE_KERNEL_D_SALU_OVERLAP.get()
     num_rows = chunk_size - row_start if num_rows is None else num_rows
+    allow_4slab_bf16_next = bool(
+        not emit_fp8_attn_in
+        and not use_blk_fp8_unpool
+        and fp8_unpool
+        and in_buf_is_fp8
+    )
     use_zero_spill = (
         zero_spill
         or envs.SGLANG_TPU_MUSE_KERNEL_D_ZERO_SPILL.get()
@@ -163,7 +169,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
             tok_tile_eff > 64
             and not (
                 tok_tile_eff == 128
-                and emit_static_fp8_attn_in
+                and (emit_static_fp8_attn_in or allow_4slab_bf16_next)
                 and fp8_unpool
                 and in_buf_is_fp8
                 and num_rows >= 256
@@ -173,10 +179,12 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
     ) and not (emit_fp8_attn_in or use_blk_fp8_unpool)
     if not use_zero_spill:
         # _d_4slab_kernel with t128+fp8q512+c16h+bf16 next_in exceeds 63 MiB (63.51M>63.00M),
-        # while emit_static_fp8_attn_in=True fits cleanly at t128.
+        # while emit_static_fp8_attn_in=True or fp8q4096 bf16 next_in (num_rows >= 256) fits cleanly at t128.
         if chunk_size <= 32 and chunk_size % 16 == 0:
             tok_tile_eff = min(tok_tile_eff, 16)
-        elif not emit_static_fp8_attn_in:
+        elif not emit_static_fp8_attn_in and not (
+            allow_4slab_bf16_next and num_rows >= 256
+        ):
             tok_tile_eff = min(tok_tile_eff, 64)
 
     assert row_start % tok_tile_eff == 0 and num_rows % tok_tile_eff == 0, (
@@ -813,7 +821,30 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                         ).wait()
 
             # Phase 2: 4-slab wunpool dot + post_feedforward_layernorm variance (no hoisted lhs_full!)
+            prev_out_base = (
+                ((jnp.maximum(step - 1, 0) + out_tile_off) * tok_tile_eff)
+                if out_tile_off
+                else (jnp.maximum(step - 1, 0) * tok_tile_eff)
+            )
+            prev_next_tok = (
+                prev_out_base
+                if (out_total_rows is not None or next_in_out is not None)
+                else (jnp.maximum(step - 1, 0) * tok_tile_eff)
+            )
+
             def _run_slab_p2(s, sq_acc):
+                if not stream_bf16_out:
+
+                    @pl.when(step > 0)
+                    def _wait_prev_ns_p2(s=s):
+                        pltpu.make_async_copy(
+                            src_ref=fw_buf_ref.at[s],
+                            dst_ref=new_stream_hbm_ref.at[
+                                pl.ds(prev_out_base, tok_tile_eff),
+                                pl.ds(s * slab_w, slab_w),
+                            ],
+                            sem=ns_sem_ref.at[s],
+                        ).wait()
                 if not loop_slabs and (not eff_salu_ovlp_zs or d_fast_dma):
 
                     @pl.when(step == 0)
@@ -872,15 +903,28 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                     dst_ref=smid_2x_ref.at[s],
                     sem=smid_sem_ref.at[s],
                 ).wait()
-                if stream_bf16_out and s >= 2:
-                    pltpu.make_async_copy(
-                        src_ref=ns_2x_ref.at[s % 2],
-                        dst_ref=new_stream_hbm_ref.at[
-                            pl.ds(out_base_tok, tok_tile_eff),
-                            pl.ds((s - 2) * slab_w, slab_w),
-                        ],
-                        sem=ns_sem_ref.at[s % 2],
-                    ).wait()
+                if stream_bf16_out:
+                    if s >= 2:
+                        pltpu.make_async_copy(
+                            src_ref=ns_2x_ref.at[s % 2],
+                            dst_ref=new_stream_hbm_ref.at[
+                                pl.ds(out_base_tok, tok_tile_eff),
+                                pl.ds((s - 2) * slab_w, slab_w),
+                            ],
+                            sem=ns_sem_ref.at[s % 2],
+                        ).wait()
+                    else:
+
+                        @pl.when(step > 0)
+                        def _wait_prev_ns_sbf16(s=s):
+                            pltpu.make_async_copy(
+                                src_ref=ns_2x_ref.at[s % 2],
+                                dst_ref=new_stream_hbm_ref.at[
+                                    pl.ds(prev_out_base, tok_tile_eff),
+                                    pl.ds((s + 2) * slab_w, slab_w),
+                                ],
+                                sem=ns_sem_ref.at[s % 2],
+                            ).wait()
 
                 for sub in range(slab_w // p34_col_step):
                     cn0, cn1 = sub * p34_col_step, (sub + 1) * p34_col_step
@@ -943,6 +987,18 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                         ],
                         sem=next_sem_ref.at[s_slot],
                     ).wait()
+                else:
+
+                    @pl.when(step > 0)
+                    def _wait_prev_next_srem(s_slot=s_slot, s=s):
+                        pltpu.make_async_copy(
+                            src_ref=next_2x_ref.at[s_slot],
+                            dst_ref=next_in_hbm_ref.at[
+                                pl.ds(prev_next_tok, tok_tile_eff),
+                                pl.ds((s + 2) * slab_w, slab_w),
+                            ],
+                            sem=next_sem_ref.at[s_slot],
+                        ).wait()
                 for sub in range(slab_w // p34_col_step):
                     cn0, cn1 = sub * p34_col_step, (sub + 1) * p34_col_step
                     new_s = fw_buf_ref[s, :, cn0:cn1]
@@ -958,32 +1014,37 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                     sem=next_sem_ref.at[s_slot],
                 ).start()
 
-            for s_rem in (num_slabs - 2, num_slabs - 1):
-                pltpu.make_async_copy(
-                    src_ref=next_2x_ref.at[s_rem % 2],
-                    dst_ref=next_in_hbm_ref.at[
-                        pl.ds(next_tok, tok_tile_eff), pl.ds(s_rem * slab_w, slab_w)
-                    ],
-                    sem=next_sem_ref.at[s_rem % 2],
-                ).wait()
-            if stream_bf16_out:
+            @pl.when(step == num_steps - 1)
+            def _drain_last_zs_out():
                 for s_rem in (num_slabs - 2, num_slabs - 1):
                     pltpu.make_async_copy(
-                        src_ref=ns_2x_ref.at[s_rem % 2],
-                        dst_ref=new_stream_hbm_ref.at[
-                            pl.ds(out_base_tok, tok_tile_eff), pl.ds(s_rem * slab_w, slab_w)
+                        src_ref=next_2x_ref.at[s_rem % 2],
+                        dst_ref=next_in_hbm_ref.at[
+                            pl.ds(next_tok, tok_tile_eff),
+                            pl.ds(s_rem * slab_w, slab_w),
                         ],
-                        sem=ns_sem_ref.at[s_rem % 2],
+                        sem=next_sem_ref.at[s_rem % 2],
                     ).wait()
-            else:
-                for s in range(num_slabs):
-                    pltpu.make_async_copy(
-                        src_ref=fw_buf_ref.at[s],
-                        dst_ref=new_stream_hbm_ref.at[
-                            pl.ds(out_base_tok, tok_tile_eff), pl.ds(s * slab_w, slab_w)
-                        ],
-                        sem=ns_sem_ref.at[s],
-                    ).wait()
+                if stream_bf16_out:
+                    for s_rem in (num_slabs - 2, num_slabs - 1):
+                        pltpu.make_async_copy(
+                            src_ref=ns_2x_ref.at[s_rem % 2],
+                            dst_ref=new_stream_hbm_ref.at[
+                                pl.ds(out_base_tok, tok_tile_eff),
+                                pl.ds(s_rem * slab_w, slab_w),
+                            ],
+                            sem=ns_sem_ref.at[s_rem % 2],
+                        ).wait()
+                else:
+                    for s in range(num_slabs):
+                        pltpu.make_async_copy(
+                            src_ref=fw_buf_ref.at[s],
+                            dst_ref=new_stream_hbm_ref.at[
+                                pl.ds(out_base_tok, tok_tile_eff),
+                                pl.ds(s * slab_w, slab_w),
+                            ],
+                            sem=ns_sem_ref.at[s],
+                        ).wait()
 
         u_fp8_rows = tok_tile_eff if fp8_unpool else 8
         buf_2x_shape = (
