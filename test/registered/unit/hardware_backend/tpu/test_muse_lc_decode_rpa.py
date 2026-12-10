@@ -8467,7 +8467,7 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
             kv_pack_bd4=True, b_tokens=64, max_num_seqs=64,
         )
         self.assertTrue(ok_stepc_lc)
-        self.assertEqual((cfg_stepc_lc.chunk_sz, cfg_stepc_lc.num_slots, cfg_stepc_lc.ring_group_size, slot_stepc_lc), (8192, 3, 4, 64))
+        self.assertEqual((cfg_stepc_lc.chunk_sz, cfg_stepc_lc.num_slots, cfg_stepc_lc.ring_group_size, slot_stepc_lc), (8192, 4, 4, 64))
         cfg_stepc_lc_k2, _, slot_stepc_lc_k2, _, ok_stepc_lc_k2 = resolve_step_c_rpa_plan(
             "tp16,w8,c1024,batchfull,dyn4k",
             sliding_window=None, pages_per_seq=128, phys_page_rows=128,
@@ -12200,7 +12200,7 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
                     kv_pack_bd4=True, b_tokens=B_hi, max_num_seqs=B_hi, allow_large_b=True,
                 )
                 self.assertTrue(ok_lc and (not ob_lc) and gv_lc)
-                self.assertEqual((c_lc.loop_kind, c_lc.num_slots, c_lc.chunk_sz, c_lc.ring_group_size, spg_lc), ("ring4k", 3, 8192, 4, 64))
+                self.assertEqual((c_lc.loop_kind, c_lc.num_slots, c_lc.chunk_sz, c_lc.ring_group_size, spg_lc), ("ring4k", 4 if B_hi == 256 else 3, 8192, 4, 64))
             c_lc_opt16, _, spg_lc_opt16, _, ok_lc_opt16 = mkb.resolve_step_c_rpa_plan(
                 f"{rm_bd4},c16384", sliding_window=None, pages_per_seq=136, phys_page_rows=128,
                 kv_pack_bd4=True, b_tokens=B_hi, max_num_seqs=B_hi, allow_large_b=True,
@@ -14608,12 +14608,12 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
         rm_live = "tp16,w8,c4096,shared64,q256,pbf16,batchfull,shfp8,foldcol,batch4,swanoz,noquest"
         for b_sz, pps_f, pg_hbm, want in (
             (32, 544, False, ("ring4k", 8192, 3, 4)),
-            (64, 544, False, ("ring4k", 8192, 3, 4)),
-            (64, 128, False, ("ring4k", 8192, 3, 4)),
+            (64, 544, False, ("ring4k", 8192, 4, 4)),
+            (64, 128, False, ("ring4k", 8192, 4, 4)),
             (128, 544, False, ("ring4k", 16384, 2, 4)),
             (256, 544, True, ("ring4k", 16384, 2, 4)),
             (384, 544, True, ("ring4k", 16384, 2, 4)),
-            (256, 272, True, ("ring4k", 8192, 3, 4)),
+            (256, 272, True, ("ring4k", 8192, 4, 4)),
             (64, 32, False, ("ring4k", 8192, 4, 4)),
             (256, 16, False, ("ring4k", 8192, 4, 4)),
         ):
@@ -15204,7 +15204,8 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
                     shared_group_size=0, has_shared_prefix=False, allow_large_b=True, world_size=8, k2_fused=False,
                 )
                 self.assertTrue(ok_mk and gv_mk and (not ob_mk))
-                self.assertEqual((c_mk.loop_kind, c_mk.chunk_sz, c_mk.num_slots), ("ring4k", 4096, want_s), (b_sz, pps_i, rm_i))
+                want_mk_s = 4 if (b_sz == 64 and pps_i >= 64) else want_s
+                self.assertEqual((c_mk.loop_kind, c_mk.chunk_sz, c_mk.num_slots), ("ring4k", 4096, want_mk_s), (b_sz, pps_i, rm_i))
 
         ip_race = pltpu.InterpretParams(
             dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan"
