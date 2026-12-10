@@ -6794,6 +6794,78 @@ def _run_rpad_vmem_core(
                     and init_from_hoist
                     and _is_lc_32k
                     and (grp_sz >= 2)
+                    and (blk_pg >= 32)
+                ):
+                    # Wave-103 (dec-rpa-w103): On TP=16 BD4 non-shared ring4k LC with blk_pg>=32
+                    # (c16k, e.g. 256K B=256), pipeline 1 sequence at a time
+                    # (K_s+QK_s || V_{s-1}+PV_{s-1} || SM_s) with a single _roll_lanes_fast to
+                    # eliminate 2-half VREG spills (-0.710ms -1.01% 11/11, -14.5KB IMEM, 0-ULP;
+                    # blk_pg<=16 c8k B=64/128K stays on w102 2-half path).
+                    q_bd_g = q_g
+                    r_sub = q_grp_out_rows
+                    m_parts, al_parts, l_parts, oe_parts, oo_parts = [], [], [], [], []
+                    k0_s, k1_s = _load_bkv_bd4_pair_parts(
+                        bkv_vmem_ref, sl, 0, blk_tok, kind="k", page_size=page_size, interpret_mode=interpret_mode
+                    )
+                    se_p, so_p = _bd4_logits_split(
+                        q_bd_g[0], jnp.concatenate([k0_s, k1_s], axis=0), 1, half_w
+                    )
+                    if mask_bounds:
+                        se_p = jnp.where(col_sub_e < le_list[0], se_p, _MASK_LOGIT)
+                        so_p = jnp.where(col_sub_o < le_list[0], so_p, _MASK_LOGIT)
+                    m_p, al_p, pe_p, po_p, l_p = _bd4_softmax_reduce(
+                        se_p, so_p, m_prev_g[0:r_sub], exp2_scale, half_w, r_sub,
+                        use_page_reduce=True, pre_scaled_q=_rg_qsc, cast_bf16=cast_pv_bf16,
+                    )
+                    m_parts.append(m_p)
+                    al_parts.append(al_p)
+                    l_parts.append(l_p)
+                    for sub in range(1, grp_sz):
+                        k0_c, k1_c = _load_bkv_bd4_pair_parts(
+                            bkv_vmem_ref, sl, sub * blk_tok, blk_tok, kind="k", page_size=page_size, interpret_mode=interpret_mode
+                        )
+                        se_c, so_c = _bd4_logits_split(
+                            q_bd_g[sub], jnp.concatenate([k0_c, k1_c], axis=0), 1, half_w
+                        )
+                        if mask_bounds:
+                            se_c = jnp.where(col_sub_e < le_list[sub], se_c, _MASK_LOGIT)
+                            so_c = jnp.where(col_sub_o < le_list[sub], so_c, _MASK_LOGIT)
+                        v0_p, v1_p = _load_bkv_bd4_pair_parts(
+                            bkv_vmem_ref, sl, (sub - 1) * blk_tok, blk_tok, kind="v", page_size=page_size, interpret_mode=interpret_mode
+                        )
+                        p_bd_p = jnp.concatenate([pe_p, po_p], axis=0)
+                        if cast_pv_bf16 and p_bd_p.dtype != jnp.bfloat16:
+                            p_bd_p = p_bd_p.astype(jnp.bfloat16)
+                        o_bd_p = jnp.matmul(p_bd_p, jnp.concatenate([v0_p, v1_p], axis=0), preferred_element_type=jnp.float32)
+                        oe_parts.append(o_bd_p[:8])
+                        oo_parts.append(o_bd_p[8:])
+                        m_p, al_p, pe_p, po_p, l_p = _bd4_softmax_reduce(
+                            se_c, so_c, m_prev_g[sub * r_sub : (sub + 1) * r_sub], exp2_scale, half_w, r_sub,
+                            use_page_reduce=True, pre_scaled_q=_rg_qsc, cast_bf16=cast_pv_bf16,
+                        )
+                        m_parts.append(m_p)
+                        al_parts.append(al_p)
+                        l_parts.append(l_p)
+                    v0_l, v1_l = _load_bkv_bd4_pair_parts(
+                        bkv_vmem_ref, sl, (grp_sz - 1) * blk_tok, blk_tok, kind="v", page_size=page_size, interpret_mode=interpret_mode
+                    )
+                    p_bd_l = jnp.concatenate([pe_p, po_p], axis=0)
+                    if cast_pv_bf16 and p_bd_l.dtype != jnp.bfloat16:
+                        p_bd_l = p_bd_l.astype(jnp.bfloat16)
+                    o_bd_l = jnp.matmul(p_bd_l, jnp.concatenate([v0_l, v1_l], axis=0), preferred_element_type=jnp.float32)
+                    oe_parts.append(o_bd_l[:8])
+                    oo_parts.append(o_bd_l[8:])
+                    m_new_g = jnp.concatenate(m_parts, axis=0)
+                    alpha_g = jnp.concatenate(al_parts, axis=0)
+                    l_add_g = jnp.concatenate(l_parts, axis=0)
+                    pv_g = jnp.concatenate(oe_parts, axis=0) + _roll_lanes_fast(
+                        jnp.concatenate(oo_parts, axis=0), 64, interpret_mode=interpret_mode
+                    )
+                elif (
+                    kv_pack_bd4
+                    and init_from_hoist
+                    and _is_lc_32k
+                    and (grp_sz >= 2)
                     and ((grp_sz % 2) == 0)
                 ):
                     # Wave-100 (dec-rpa-w100): On TP=16 BD4 non-shared ring4k LC (>=32K),

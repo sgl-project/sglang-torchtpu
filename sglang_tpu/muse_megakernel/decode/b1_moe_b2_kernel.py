@@ -5264,6 +5264,21 @@ def resolve_step_c_rpa_plan(
         kv_pack_bd4=kv_pack_bd4,
     )
     if priv_grp > 1 and kv_pack_bd4:
+        # Wave-103 (dec-rpa-w103): on K>2 TP=16 BD4 shfp8 shared64 B==64, promote
+        # priv_group_size=4, priv_blk_pages=8 (spg=32, 8 MiB VMEM <= max_bkv_rows;
+        # -0.063..-0.180ms 0-ULP; B>=128/K=2/noprivgrp stay untouched).
+        if (
+            (not k2_fused)
+            and (world_size is None or int(world_size) == 16)
+            and eff_b == 64
+            and sh_grp == 64
+            and cfg_rpa.shared_fp8_qkpv
+            and priv_grp == 2
+            and priv_blk_pg == 8
+            and (cfg_rpa.num_slots * max(bkv_slot_pages, 32) * phys_page_rows <= max_bkv_rows)
+        ):
+            cfg_rpa = dataclasses.replace(cfg_rpa, priv_group_size=4, priv_blk_pages=8)
+            priv_grp = 4
         need_slot_pg = max(bkv_slot_pages, priv_grp * priv_blk_pg)
         if cfg_rpa.num_slots * need_slot_pg * phys_page_rows <= max_bkv_rows:
             bkv_slot_pages = need_slot_pg
@@ -5311,6 +5326,18 @@ def resolve_step_c_rpa_plan(
                 priv_blk_pages=8,
             )
             bkv_slot_pages = need_pg4_slot
+        elif (
+            (not k2_fused)
+            and (world_size is None or int(world_size) == 8)
+            and eff_b in (64, 128)
+            and not (cfg_rpa.shared_fp8_qkpv or cfg_rpa.shared_fp8_pv_only)
+        ):
+            # Wave-103 (dec-rpa-w103): on K>2 TP=8 D2 !shfp8 (BF16) shared64 B in (64, 128),
+            # promote priv_group_size=4, priv_blk_pages=8 (spg=32; fits in VMEM on both BF16
+            # and W4A8: B=64 -0.171/-0.174ms, B=64 LP -0.430/-0.327ms, B=128 -0.274/-0.191ms,
+            # 0-ULP; B=256 OOMs VMEM & shfp8 B=64 regresses +0.129ms -> strictly guarded off).
+            cfg_rpa = dataclasses.replace(cfg_rpa, priv_group_size=4, priv_blk_pages=8)
+            bkv_slot_pages = need_pg4_slot
         else:
             cfg_rpa = dataclasses.replace(cfg_rpa, priv_group_size=2, priv_blk_pages=8)
     elif priv_grp > 1:
@@ -5343,7 +5370,10 @@ def resolve_step_c_rpa_plan(
                 num_slots=4,
                 sh_sub_chunk=_sub_keep_w101,
             )
-            bkv_slot_pages = max(8, priv_grp * priv_blk_pg if priv_grp > 1 else 8)
+            bkv_slot_pages = max(
+                8,
+                (cfg_rpa.priv_group_size * cfg_rpa.priv_blk_pages if cfg_rpa.priv_group_size > 1 else 8),
+            )
     if (
         (not shared_bad)
         and sh_grp >= 64

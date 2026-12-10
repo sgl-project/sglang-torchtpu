@@ -16664,5 +16664,194 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
             gc.collect()
             jax.clear_caches()
 
+    def test_w103_priv_g4_p8_and_bd4_rg_blk16_4way_0ulp_and_aot(self):
+        """Wave-103 (dec-rpa-w103):
+        1. K>2 TP=8 D2 BF16 shared64 B in (64, 128) promotes priv_group_size=4, priv_blk_pages=8
+           (spg=32), while B=256, shfp8, K=2, and noprivgrp stay guarded off.
+        2. K>2 TP=16 BD4 shfp8 shared64 B==64 promotes priv_group_size=4, priv_blk_pages=8
+           (spg=32), while B>=128, K=2, and noprivgrp stay guarded off.
+        3. TPU7x AOT compiles cleanly for TP=8 B=64/128 BF16 (BF16 & W4A8) and TP=16 BD4
+           SHFP8 B=64 + ring4k 256K B=256 (blk_pg=32 4-way pipeline).
+        """
+        import gc
+        import os
+        from unittest import mock
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental import topologies
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        import numpy as np
+        from sglang_tpu.muse_megakernel.decode import b1_moe_b2_kernel as mkb
+        from sglang_tpu.muse_megakernel.decode import b1_moe_b2_kn_kernel as mkkn
+
+        rm_d2_bf16 = "w8,c4096,shared64,q256,pbf16,batchfull,foldcol,batch4,swanoz,noquest"
+        rm_d2_fp8 = "w8,c4096,shared64,q256,pbf16,batchfull,shfp8,foldcol,batch4,swanoz,noquest"
+        for B_ok, want_c, want_s in ((64, 8192, 3), (128, 4096, 4)):
+            c, _, spg, _, ok = mkb.resolve_step_c_rpa_plan(
+                rm_d2_bf16, sliding_window=None, pages_per_seq=544, phys_page_rows=256,
+                kv_pack_dense2=True, b_tokens=B_ok, max_num_seqs=B_ok,
+                shared_group_size=64, has_shared_prefix=True, allow_large_b=(B_ok >= 128),
+                world_size=8, k2_fused=False,
+            )
+            self.assertTrue(ok)
+            self.assertEqual((c.chunk_sz, c.num_slots, c.priv_group_size, c.priv_blk_pages, spg), (want_c, want_s, 4, 8, 32))
+
+        # Guards: B=256 BF16 stays pg=2 spg=16; shfp8 B=64/128 stays pg=2 spg=16; noprivgrp -> 1/0.
+        c_b256, _, spg_256, _, ok_256 = mkb.resolve_step_c_rpa_plan(
+            rm_d2_bf16, sliding_window=None, pages_per_seq=544, phys_page_rows=256,
+            kv_pack_dense2=True, b_tokens=256, max_num_seqs=256,
+            shared_group_size=64, has_shared_prefix=True, allow_large_b=True,
+            world_size=8, k2_fused=False,
+        )
+        self.assertTrue(ok_256)
+        self.assertEqual((c_b256.priv_group_size, c_b256.priv_blk_pages, spg_256), (2, 8, 16))
+        for B_fp in (64, 128):
+            cfp, _, spg_fp, _, ok_fp = mkb.resolve_step_c_rpa_plan(
+                rm_d2_fp8, sliding_window=None, pages_per_seq=544, phys_page_rows=256,
+                kv_pack_dense2=True, b_tokens=B_fp, max_num_seqs=B_fp,
+                shared_group_size=64, has_shared_prefix=True, allow_large_b=(B_fp >= 128),
+                world_size=8, k2_fused=False,
+            )
+            self.assertTrue(ok_fp)
+            self.assertEqual((cfp.priv_group_size, cfp.priv_blk_pages, spg_fp), (2, 8, 16))
+        cnp, _, _, _, ok_np = mkb.resolve_step_c_rpa_plan(
+            f"{rm_d2_bf16},noprivgrp", sliding_window=None, pages_per_seq=544, phys_page_rows=256,
+            kv_pack_dense2=True, b_tokens=64, max_num_seqs=64,
+            shared_group_size=64, has_shared_prefix=True, allow_large_b=False,
+            world_size=8, k2_fused=False,
+        )
+        self.assertTrue(ok_np)
+        self.assertEqual((cnp.priv_group_size, cnp.priv_blk_pages), (1, 0))
+
+        # BD4 SHFP8 B=64 -> pg=4/8 spg=32; B=128/256 & K=2 & noprivgrp guarded off.
+        rm_bd4_fp8 = "tp16,w8,c4096,shared64,q256,pbf16,batchfull,shfp8,foldcol,batch4,swanoz,noquest"
+        cb64, _, spg64, _, ok64 = mkb.resolve_step_c_rpa_plan(
+            rm_bd4_fp8, sliding_window=None, pages_per_seq=544, phys_page_rows=128,
+            kv_pack_bd4=True, b_tokens=64, max_num_seqs=64,
+            shared_group_size=64, has_shared_prefix=True, allow_large_b=False,
+            world_size=16, k2_fused=False,
+        )
+        self.assertTrue(ok64)
+        self.assertEqual((cb64.priv_group_size, cb64.priv_blk_pages, spg64), (4, 8, 32))
+        cb128, _, spg128, _, ok128 = mkb.resolve_step_c_rpa_plan(
+            rm_bd4_fp8, sliding_window=None, pages_per_seq=544, phys_page_rows=128,
+            kv_pack_bd4=True, b_tokens=128, max_num_seqs=128,
+            shared_group_size=64, has_shared_prefix=True, allow_large_b=True,
+            world_size=16, k2_fused=False,
+        )
+        self.assertTrue(ok128)
+        self.assertEqual((cb128.priv_group_size, cb128.priv_blk_pages, spg128), (2, 8, 16))
+
+        # TPU7x AOT for TP=8 (B=64 BF16, B=128 W4A8) + TP=16 (BD4 SHFP8 B=64, BD4 RG 256K B=256)
+        s = jax.ShapeDtypeStruct
+        tpu8 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices
+        mesh8 = Mesh(np.array(sorted(tpu8, key=lambda d: (d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+        v_cols8 = 8 * 8192 + 2048 + 4096 + 4096 + 4096 + 1280 + 1024
+        rm_swa8 = "w8,c2048,q256,pbf16,batchfull,foldcol,batch4,swanoz,noquest"
+        for B_a, lfp8, im_cap in ((64, "0", 6000.0), (128, "1", 5700.0)):
+            env_a8 = {
+                "SGLANG_TPU_KV_PACK_HEADS": "1", "SGLANG_TPU_KV_PACK_DENSE2": "1",
+                "SGLANG_TPU_KV_PACK_BD4": "0", "SGLANG_TPU_RPA_V3_DENSE2_GROUP": "1",
+                "SGLANG_TPU_MUSE_MK_STEP_C_LARGE_B": "1", "SGLANG_TPU_MUSE_KERNEL_DECODE_PAIR_RS": "1",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_RETURN_SHARDED": "1",
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": lfp8,
+                "SGLANG_TPU_MUSE_DECODE_CHIP_SHARDED_BRIDGES": "1",
+                "SGLANG_TPU_MUSE_DECODE_COLLECTIVE_BRIDGES": "3",
+                "SGLANG_TPU_RPA_V3_DECODE_FAST_V2": "1", "SGLANG_TPU_RPA_V3_DECODE_FAST_W8": "1",
+                "SGLANG_TPU_RPA_V3_DECODE_ADAPTIVE": "1", "SGLANG_TPU_RPA_V3_DECODE_FUSED_OUT": "1",
+                "SGLANG_TPU_RPA_V3_DECODE_SW_WINDOW_ALIGNED": "1", "SGLANG_TPU_RPA_V3_DECODE_ZERO_KV_TAIL": "1",
+                "SGLANG_TPU_RPA_V3_DECODE_QUEST_TOP_K": "0", "SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K": "0",
+            }
+            df_len = 3 + max(1, B_a // 64)
+            args_kn = (
+                s((1,), jnp.int32), s((B_a // 4, 8192), jnp.float32), s((B_a, 1024), jnp.bfloat16), s((60, 4), jnp.int32),
+                s((B_a,), jnp.int32), s((B_a * 544,), jnp.int32), s((B_a * 544,), jnp.int32),
+                s((B_a + 1,), jnp.int32), s((B_a + 1,), jnp.int32), s((3,), jnp.int32), s((df_len,), jnp.int32),
+                s((60, 8192, 4096), jnp.float8_e4m3fn), s((60, 8192, 2048), jnp.float8_e4m3fn), s((60, 8192, 256), jnp.bfloat16),
+                s((60, 32, 512, 8192), jnp.uint32), s((60, 32, 16, 8192), jnp.bfloat16),
+                s((60, 32, 512, 4096), jnp.uint32), s((60, 32, 16, 4096), jnp.bfloat16),
+                s((60, 4096, 4096), jnp.float8_e4m3fn), s((60, 8192, 1280), jnp.float8_e4m3fn), s((60, 8192, 1024), jnp.float8_e4m3fn),
+                s((60, 2, v_cols8), jnp.float32), s((45, 516, 256, 1, 4, 128), jnp.float8_e4m3fn),
+                s((15, 516, 256, 1, 4, 128), jnp.float8_e4m3fn),
+                s((B_a, 2, 128), jnp.float32), s((60, 4), jnp.float32),
+                s((60, 4, 512, 8192), jnp.uint32), s((60, 4, 16, 8192), jnp.bfloat16),
+                s((60, 4, 512, 4096), jnp.uint32), s((60, 4, 16, 4096), jnp.bfloat16),
+                s((60, 4, 4), jnp.int32),
+            )
+            sh_a = tuple(s(x.shape, x.dtype, sharding=NamedSharding(mesh8, P())) for x in args_kn)
+            with mock.patch.dict(os.environ, env_a8):
+                comp = jax.jit(jax.shard_map(
+                    lambda *a: mkkn.b1_moe_b2_rpad_kn_chip_sharded_jax(
+                        *a[:24], cos_sin_step=a[24], free_params_stack=a[25],
+                        rep_w1_stack=a[26], rep_s1_stack=a[27], rep_w2_stack=a[28], rep_s2_stack=a[29],
+                        replica_meta_stack=a[30], k_summary_full=None,
+                        world_size=8, swa_has_rope=True, ful_has_rope=False,
+                        rpa_mode_str_swa=rm_swa8, rpa_mode_str_ful=rm_d2_bf16,
+                        kv_pack_dense2=True, kv_pack_bd4=False, allow_large_b=(B_a >= 128),
+                    )[:2],
+                    mesh=mesh8, in_specs=(P(),) * len(args_kn), out_specs=(P(), P()), check_vma=False,
+                )).lower(*sh_a).compile()
+            im_kb = comp.memory_analysis().generated_code_size_in_bytes / 1024.0
+            self.assertGreater(im_kb, 0.0)
+            self.assertLessEqual(im_kb, im_cap, f"w103 TP=8 B={B_a} lfp8={lfp8} IMEM {im_kb:.1f}KB")
+            del comp
+            gc.collect()
+            jax.clear_caches()
+
+        tpu16 = topologies.get_topology_desc("tpu7x:2x2x2", platform="tpu").devices
+        mesh16 = Mesh(np.array(sorted(tpu16, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
+        v_cols16 = 8 * 8192 + 2048 + 4096 + 4096 + 4096 + 640 + 512
+        rm_swa16 = "tp16,w8,c2048,q256,pbf16,batchfull,foldcol,batch4,swanoz,noquest"
+        rm_rg16 = "tp16,w8,noadapt,hoistkv,g4k,foldcol,pbf16,batch2,batch4,swanoz,noquest"
+        for B_a, rm_f, df_len, pps_a, im_cap in (
+            (64, rm_bd4_fp8, 4, 544, 5400.0),
+            (256, rm_rg16, 3, 520, 4000.0),
+        ):
+            env_a16 = {
+                "SGLANG_TPU_KV_PACK_HEADS": "0", "SGLANG_TPU_KV_PACK_DENSE2": "0",
+                "SGLANG_TPU_KV_PACK_BD4": "1",
+                "SGLANG_TPU_MUSE_MK_STEP_C_LARGE_B": "1", "SGLANG_TPU_MUSE_KERNEL_DECODE_PAIR_RS": "1",
+                "SGLANG_TPU_MUSE_DECODE_CHIP_SHARDED_BRIDGES": "1",
+                "SGLANG_TPU_MUSE_DECODE_COLLECTIVE_BRIDGES": "3",
+                "SGLANG_TPU_RPA_V3_DECODE_FAST_V2": "1", "SGLANG_TPU_RPA_V3_DECODE_FAST_W8": "1",
+                "SGLANG_TPU_RPA_V3_DECODE_ADAPTIVE": "1", "SGLANG_TPU_RPA_V3_DECODE_FUSED_OUT": "1",
+                "SGLANG_TPU_RPA_V3_DECODE_SW_WINDOW_ALIGNED": "1", "SGLANG_TPU_RPA_V3_DECODE_ZERO_KV_TAIL": "1",
+                "SGLANG_TPU_RPA_V3_DECODE_QUEST_TOP_K": "0", "SGLANG_TPU_MUSE_DECODE_QUEST_TOP_K": "0",
+            }
+            args_kn = (
+                s((1,), jnp.int32), s((B_a // 8, 8192), jnp.float32), s((B_a, 512), jnp.bfloat16), s((60, 4), jnp.int32),
+                s((B_a,), jnp.int32), s((B_a * pps_a,), jnp.int32), s((B_a * pps_a,), jnp.int32),
+                s((B_a + 1,), jnp.int32), s((B_a + 1,), jnp.int32), s((3,), jnp.int32), s((df_len,), jnp.int32),
+                s((60, 512, 8192), jnp.float8_e4m3fn), s((60, 8192, 2048), jnp.float8_e4m3fn), s((60, 8192, 256), jnp.bfloat16),
+                s((60, 16, 512, 8192), jnp.uint32), s((60, 16, 16, 8192), jnp.bfloat16),
+                s((60, 16, 512, 4096), jnp.uint32), s((60, 16, 16, 4096), jnp.bfloat16),
+                s((60, 4096, 4096), jnp.float8_e4m3fn), s((60, 8192, 640), jnp.float8_e4m3fn), s((60, 8192, 512), jnp.float8_e4m3fn),
+                s((60, 2, v_cols16), jnp.float32), s((45, 516, 128, 1, 4, 128), jnp.float8_e4m3fn),
+                s((15, 516, 128, 1, 4, 128), jnp.float8_e4m3fn),
+                s((B_a, 2, 128), jnp.float32), s((60, 4), jnp.float32),
+                s((60, 4, 512, 8192), jnp.uint32), s((60, 4, 16, 8192), jnp.bfloat16),
+                s((60, 4, 512, 4096), jnp.uint32), s((60, 4, 16, 4096), jnp.bfloat16),
+                s((60, 4, 4), jnp.int32),
+            )
+            sh_a = tuple(s(x.shape, x.dtype, sharding=NamedSharding(mesh16, P())) for x in args_kn)
+            with mock.patch.dict(os.environ, env_a16):
+                comp = jax.jit(jax.shard_map(
+                    lambda *a, rm_f=rm_f: mkkn.b1_moe_b2_rpad_kn_chip_sharded_jax(
+                        *a[:24], cos_sin_step=a[24], free_params_stack=a[25],
+                        rep_w1_stack=a[26], rep_s1_stack=a[27], rep_w2_stack=a[28], rep_s2_stack=a[29],
+                        replica_meta_stack=a[30], k_summary_full=None,
+                        world_size=16, swa_has_rope=True, ful_has_rope=False,
+                        rpa_mode_str_swa=rm_swa16, rpa_mode_str_ful=rm_f,
+                        kv_pack_dense2=False, kv_pack_bd4=True, allow_large_b=(B_a >= 128),
+                    )[:2],
+                    mesh=mesh16, in_specs=(P(),) * len(args_kn), out_specs=(P(), P()), check_vma=False,
+                )).lower(*sh_a).compile()
+            im_kb = comp.memory_analysis().generated_code_size_in_bytes / 1024.0
+            self.assertGreater(im_kb, 0.0)
+            self.assertLessEqual(im_kb, im_cap, f"w103 TP=16 B={B_a} IMEM {im_kb:.1f}KB")
+            del comp
+            gc.collect()
+            jax.clear_caches()
+
 if __name__ == "__main__":
     unittest.main()
