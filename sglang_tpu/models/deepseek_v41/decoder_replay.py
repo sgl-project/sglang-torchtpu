@@ -520,6 +520,7 @@ def skip_empty_decoder(
     input_ids_global,
     capture_dspark,
     dspark_aux_hidden_states,
+    **kwargs,
 ):
     """AROUND DeepseekV4Model._forward_layers_hc_pre_from_prev: when no DP rank
     keeps a decoder row (bucket 0), stop the layer loop at the first decoder
@@ -542,6 +543,7 @@ def skip_empty_decoder(
             input_ids_global,
             capture_dspark,
             dspark_aux_hidden_states,
+            **kwargs,
         )
     end = model.end_layer
     model.end_layer = min(end, start)
@@ -567,6 +569,7 @@ def skip_empty_decoder(
                 input_ids_global,
                 capture_dspark,
                 dspark_aux_hidden_states,
+                **kwargs,
             )
         else:
             out = original(
@@ -578,6 +581,7 @@ def skip_empty_decoder(
                 input_ids_global,
                 capture_dspark,
                 dspark_aux_hidden_states,
+                **kwargs,
             )
     finally:
         model.end_layer = end
@@ -618,7 +622,7 @@ def record_final_hc_state(original, self, cfg):
     return out
 
 
-def _run_capturing_final_state(original, captured, model, *args):
+def _run_capturing_final_state(original, captured, model, *args, **kwargs):
     """Run the layer loop with the backend's capture slot armed into ``captured``
     (a backend attribute, not a module global: no STORE_GLOBAL in the forward)."""
     from sglang.srt.model_executor.forward_context import get_attn_backend
@@ -626,7 +630,7 @@ def _run_capturing_final_state(original, captured, model, *args):
     backend = get_attn_backend()
     backend.final_hc_state = captured
     try:
-        return original(model, *args)
+        return original(model, *args, **kwargs)
     finally:
         backend.final_hc_state = None
 
