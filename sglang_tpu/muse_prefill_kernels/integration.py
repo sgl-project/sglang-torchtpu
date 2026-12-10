@@ -1058,7 +1058,7 @@ def _build_rope_own_op(tp_size: int):
                 cos_sin_128,
                 pos_safe,
                 num_streams=4 if t_pos >= 16384 else 2,
-                num_row_subchunks=32 if t_pos >= 16384 else (64 if t_pos == 1024 else 16),
+                num_row_subchunks=64 if (t_pos == 1024 or t_pos >= 32768) else (32 if t_pos >= 16384 else 16),
                 col_chunk_size=128,
             )
         else:
@@ -2209,19 +2209,52 @@ def _ops(
                 return c_k % 384 == 0
             return c_k % 512 == 0
 
+        def _pick_unaligned_a3_large_mc(c_k: int) -> int | None:
+            if c_k <= 1024 or c_k > 8192:
+                return None
+            cands = (480, 448) if c_k > 2560 else (480, 448, 320)
+            return next((mc for mc in cands if c_k % mc == 0), None)
+
+        def _resolve_xor_a2a_gate_wo_mode(c_k: int):
+            if c_k in (48, 64):
+                return "ck64_pad" if c_k == 48 else "ck64"
+            if c_k in (160, 288, 416, 480, 576) or (c_k == 640 and tp_d_ul == 8):
+                return "one_pass"
+            if c_k == 640 and tp_d_ul == 16:
+                return ("large_mc", 320, None)
+            if c_k == 768 and tp_d_ul == 16:
+                return ("large_mc", 384, 2048)
+            if c_k == 896:
+                return ("large_mc", 448, 2048)
+            if c_k <= 8192:
+                if c_k == 2688 or not _supports_xor_a2a_gate_wo_ck(c_k):
+                    mc_u = _pick_unaligned_a3_large_mc(c_k)
+                    if mc_u is not None:
+                        return ("large_mc", mc_u, None)
+                return "xor1" if _supports_xor_a2a_gate_wo_ck(c_k) else None
+            if c_k % 512 == 0:
+                return ("large_mc", 512, None)
+            if c_k >= 12288 and (512 - (c_k % 512)) <= 256:
+                return "large_pad512"
+            return None
+
         def a3_ul_full_body(raw_attn_k, gate_k, wo_in, wo_sc):
             c_tok, q_loc = raw_attn_k.shape
             c_k = c_tok // tp_d_ul
             already_fp8 = raw_attn_k.dtype == jnp.float8_e4m3fn
-            if (
-                not ulysses_rev_bf16
-                and wo_in.shape == (8192, 8192)
-                and (
-                    (tp_d_ul == 16 and q_loc == 512)
-                    or (tp_d_ul == 8 and q_loc == 1024)
+            xor_mode = (
+                _resolve_xor_a2a_gate_wo_mode(c_k)
+                if (
+                    not ulysses_rev_bf16
+                    and wo_in.shape == (8192, 8192)
+                    and (
+                        (tp_d_ul == 16 and q_loc == 512)
+                        or (tp_d_ul == 8 and q_loc == 1024)
+                    )
                 )
-                and (c_k == 64 or _supports_xor_a2a_gate_wo_ck(c_k))
-            ):
+                else None
+            )
+            if xor_mode is not None:
                 q_3d = (
                     raw_attn_k
                     if already_fp8
@@ -2231,7 +2264,7 @@ def _ops(
                         quantize_fp8=True,
                     )
                 ).reshape(tp_d_ul, c_k, q_loc)
-                if c_k == 64:
+                if xor_mode == "ck64":
                     return entry_exit.pallas_ulysses_xor_a2a_gate_wo_ck64(
                         q_3d,
                         gate_k,
@@ -2239,7 +2272,25 @@ def _ops(
                         wo_sc,
                         tp_axis=_AXIS,
                     )
-                if c_k <= 8192:
+                if xor_mode == "ck64_pad":
+                    pad_len = 64 - c_k
+                    return entry_exit.pallas_ulysses_xor_a2a_gate_wo_ck64(
+                        jnp.pad(q_3d, ((0, 0), (0, pad_len), (0, 0))),
+                        jnp.pad(gate_k, ((0, pad_len), (0, 0))),
+                        wo_in,
+                        wo_sc,
+                        tp_axis=_AXIS,
+                    )[:c_k]
+                if xor_mode == "one_pass":
+                    return entry_exit.pallas_ulysses_xor_a2a_gate_wo_1pass(
+                        q_3d,
+                        gate_k,
+                        wo_in,
+                        wo_sc,
+                        tp_axis=_AXIS,
+                        sub_n=2048,
+                    )
+                if xor_mode == "xor1":
                     return pallas_ulysses_xor_a2a_gate_wo(
                         q_3d,
                         gate_k,
@@ -2247,26 +2298,24 @@ def _ops(
                         wo_sc,
                         tp_axis=_AXIS,
                     )
-                if c_k > 8192 and c_k % 512 == 0:
+                if xor_mode == "large_pad512":
+                    pad_len = 512 - (c_k % 512)
                     return entry_exit.pallas_ulysses_xor_a2a_gate_wo_large(
-                        q_3d,
-                        gate_k,
+                        jnp.pad(q_3d, ((0, 0), (0, pad_len), (0, 0))),
+                        jnp.pad(gate_k, ((0, pad_len), (0, 0))),
                         wo_in,
                         wo_sc,
                         tp_axis=_AXIS,
-                    )
-                return jnp.concatenate(
-                    [
-                        pallas_ulysses_xor_a2a_gate_wo(
-                            q_3d[:, k0 : min(k0 + 1024, c_k), :],
-                            gate_k[k0 : min(k0 + 1024, c_k)],
-                            wo_in,
-                            wo_sc,
-                            tp_axis=_AXIS,
-                        )
-                        for k0 in range(0, c_k, 1024)
-                    ],
-                    axis=0,
+                    )[:c_k]
+                _, mc_val, sn_ov = xor_mode
+                return entry_exit.pallas_ulysses_xor_a2a_gate_wo_large(
+                    q_3d,
+                    gate_k,
+                    wo_in,
+                    wo_sc,
+                    m_chunk=mc_val,
+                    sub_n_override=sn_ov,
+                    tp_axis=_AXIS,
                 )
             use_gate_fuse_wo = (
                 not ulysses_rev_bf16

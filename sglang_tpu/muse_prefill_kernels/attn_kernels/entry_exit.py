@@ -350,10 +350,11 @@ def pallas_fp8_lm_head_softcap(
     """Fused Pallas FP8 LM Head + `* 0.17677669529663687` + FP32 `20.0 * tanh(x / 20.0)`.
 
     Pads `B` to a multiple of 8 rows (`m_pad >= 8`) for TPU MXU alignment. Uses 1D
-    `v_shard // tn` grid for `m_pad <= 512` (or unaligned `m_pad <= 1024`), 2D
-    `(m_pad // bm, v_shard // tn)` grid (`bm in (512, 384)`) for `m_pad > 512` to avoid
-    VMEM OOMs at `m_pad >= 1536`, and splits unaligned large batches (`m_pad > 1024`)
-    into a 2D `bm=512` head plus a 1D tail so padding never adds wasted MXU work.
+    `v_shard // tn` grid for `m_pad <= 512` (or unaligned `m_pad < 960` not divisible
+    by `384`), 2D `(m_pad // bm, v_shard // tn)` grid (`bm in (512, 480, 448, 416,
+    384, 352, 320)`) for `m_pad >= 960` (and `m_pad == 768`) to avoid VMEM OOMs
+    and unaligned tail-split overhead, and splits remaining unaligned large batches
+    (`m_pad > 1024`) into a 2D `bm=512` head plus a 1D tail.
     """
     b_orig, h_dim = x_bf16.shape
     _, v_shard = w_lm_fp8.shape
@@ -381,9 +382,7 @@ def pallas_fp8_lm_head_softcap(
         if (eff_tn >= 1024 and m_pad > 640)
         else (max(vmem_limit_mb, 48) if (eff_tn >= 1024 and m_pad >= 512) else vmem_limit_mb)
     )
-    if m_pad <= 512 or (
-        m_pad <= 1024 and m_pad % 512 != 0 and m_pad % 384 != 0
-    ):
+    if m_pad <= 512 or (m_pad < 960 and m_pad % 384 != 0):
         x_in = jnp.pad(x_bf16, ((0, m_pad - b_orig), (0, 0))) if m_pad > b_orig else x_bf16
         out_padded = pl.pallas_call(
             _lm_head_kernel,
@@ -404,11 +403,12 @@ def pallas_fp8_lm_head_softcap(
         )(x_in, w_lm_fp8, w_lm_scale_2d)
         return out_padded[:b_orig]
 
-    bm = (
-        512
-        if (m_pad % 512 == 0 or (512 - m_pad % 512) <= 64)
-        else (384 if m_pad % 384 == 0 else None)
+    bm = next(
+        (d for d in (512, 480, 448, 416, 384, 352, 320) if m_pad % d == 0),
+        None,
     )
+    if bm is None and m_pad > 1024 and (512 - m_pad % 512) <= 64:
+        bm = 512
     if bm is not None:
         m_pad_2d = ((b_orig + bm - 1) // bm) * bm
         x_in = (
@@ -1464,7 +1464,7 @@ def sharded_rope_gather_128(
             cos_sin_128_table,
             pos_safe,
             num_streams=4 if t_pos >= 16384 else 2,
-            num_row_subchunks=32 if t_pos >= 16384 else (64 if t_pos == 1024 else 16),
+            num_row_subchunks=64 if (t_pos == 1024 or t_pos >= 32768) else (32 if t_pos >= 16384 else 16),
             col_chunk_size=128,
         )
     else:
@@ -1491,32 +1491,37 @@ def sharded_rope_gather_128(
     )
 
 
-def pallas_ulysses_xor_a2a_gate_wo_ck64(
+def pallas_ulysses_xor_a2a_gate_wo_1pass(
     q_3d: jax.Array,
     gate_2d: jax.Array,
     wo_fp8: jax.Array,
     wo_scale_2d: jax.Array,
     *,
+    bm: int | None = None,
+    out_bm: int | None = None,
+    sub_n: int | None = None,
     tp_axis: str = "model",
     act_scale: float | None = None,
     collective_id: int = 305,
-    vmem_limit_mb: int = 48,
+    vmem_limit_mb: int | None = None,
     interpret: bool | object = False,
 ) -> jax.Array:
-    """Native `c_k=64` fused hop-ordered XOR P2P A2A + sigmoid gate + Wo FP8 matmul."""
+    """Single-pass (`16 <= c_k <= 640, % 8 == 0`) fused XOR P2P A2A + sigmoid gate + Wo FP8 matmul."""
     if act_scale is None:
         from .kernel_a3 import STATIC_A3_ACT_SCALE
 
         act_scale = STATIC_A3_ACT_SCALE
 
     if q_3d.ndim != 3:
-        raise ValueError(f"Expected 3D q_3d (tp_deg, 64, q_local), got {q_3d.shape}")
+        raise ValueError(f"Expected 3D q_3d (tp_deg, c_k, q_local), got {q_3d.shape}")
     tp_deg, c_k, q_local = map(int, q_3d.shape)
     g_ck, k_dim = map(int, gate_2d.shape)
     w_k, n_dim = map(int, wo_fp8.shape)
     if (
         tp_deg not in (8, 16)
-        or c_k != 64
+        or c_k < 16
+        or c_k > 640
+        or c_k % 8 != 0
         or q_local < 128
         or q_local % 128 != 0
         or q_local > 1024
@@ -1529,19 +1534,28 @@ def pallas_ulysses_xor_a2a_gate_wo_ck64(
         or tuple(map(int, wo_scale_2d.shape)) != (1, n_dim)
     ):
         raise ValueError(
-            "Expected TP in (8, 16), c_k=64 Muse Ulysses shapes; got "
+            "Expected TP in (8, 16), 16 <= c_k <= 640 (% 8 == 0) Muse Ulysses shapes; got "
             f"q_3d={q_3d.shape}, gate_2d={gate_2d.shape}, wo_fp8={wo_fp8.shape}, wo_scale_2d={wo_scale_2d.shape}"
         )
 
-    use_pair = tp_deg == 16 and q_local == 512
-    k_sub = 1024 if use_pair else q_local
+    use_pair = tp_deg == 16 and q_local == 512 and c_k == 64
+    k_sub = 1024 if use_pair else (512 if q_local > 512 else q_local)
+    n_k_sub = 1 if use_pair else (q_local // k_sub)
     bn = n_dim
-    sub_n = (
-        2048
-        if (use_pair and bn >= 2048 and bn % 2048 == 0)
-        else (1024 if (bn >= 1024 and bn % 1024 == 0) else 512)
-    )
-    bm = 64
+    eff_bm = (c_k // 2 if c_k > 480 else c_k) if bm is None else bm
+    eff_out_bm = eff_bm if out_bm is None else out_bm
+    if c_k % eff_bm != 0 or c_k % eff_out_bm != 0:
+        raise ValueError(f"Expected c_k={c_k} divisible by bm={eff_bm} and out_bm={eff_out_bm}")
+    n_out_chunks = c_k // eff_out_bm
+    if sub_n is not None and bn >= sub_n and bn % sub_n == 0:
+        eff_sub_n = sub_n
+    elif (use_pair or c_k >= 128) and bn >= 2048 and bn % 2048 == 0:
+        eff_sub_n = 2048
+    elif bn >= 1024 and bn % 1024 == 0:
+        eff_sub_n = 1024
+    else:
+        eff_sub_n = 512
+    eff_vmem_mb = (48 if c_k <= 64 else 62) if vmem_limit_mb is None else vmem_limit_mb
     fp8_max = 448.0
     n_k_steps = 8 if use_pair else tp_deg
     d_order = jnp.asarray(
@@ -1574,7 +1588,7 @@ def pallas_ulysses_xor_a2a_gate_wo_ck64(
         ssems,
         w_sems,
         g_sems,
-        out_sem,
+        out_sems,
     ):
         me = lax.axis_index(tp_axis).astype(jnp.int32)
         c_bit = me & jnp.int32(1)
@@ -1617,29 +1631,30 @@ def pallas_ulysses_xor_a2a_gate_wo_ck64(
                 device_id={tp_axis: peer},
             ).start()
 
-        z_tile = jnp.zeros((bm, sub_n), dtype=jnp.float32)
+        z_tile = jnp.zeros((eff_bm, eff_sub_n), dtype=jnp.float32)
         act_sc_f32 = jnp.float32(act_scale)
-        for c0 in range(0, bn, sub_n):
-            acc_vmem[:, c0 : c0 + sub_n] = z_tile
+        for m0 in range(0, c_k, eff_bm):
+            for c0 in range(0, bn, eff_sub_n):
+                acc_vmem[m0 : m0 + eff_bm, c0 : c0 + eff_sub_n] = z_tile
 
         def _k_body(slot, _):
             cur_k0 = _step_k0(slot)
-            cur = lax.rem(slot, 2)
-            nxt = lax.rem(slot + 1, 2)
-
-            @pl.when(slot + 1 < n_k_steps)
-            def _prefetch_nxt():
-                nk0 = _step_k0(slot + 1)
-                pltpu.make_async_copy(
-                    w_hbm.at[pl.ds(nk0, k_sub), :], w_buf.at[nxt, :, :], w_sems.at[nxt]
-                ).start()
-                pltpu.make_async_copy(
-                    g_hbm.at[:, pl.ds(nk0, k_sub)], g_buf.at[nxt, :, :], g_sems.at[nxt]
-                ).start()
-
             if use_pair:
+                cur = lax.rem(slot, 2)
+                nxt = lax.rem(slot + 1, 2)
                 s0 = d_smem[c_bit, 2 * slot]
                 s1 = d_smem[c_bit, 2 * slot + 1]
+
+                @pl.when(slot + 1 < n_k_steps)
+                def _prefetch_nxt():
+                    nk0 = _step_k0(slot + 1)
+                    pltpu.make_async_copy(
+                        w_hbm.at[pl.ds(nk0, k_sub), :], w_buf.at[nxt, :, :], w_sems.at[nxt]
+                    ).start()
+                    pltpu.make_async_copy(
+                        g_hbm.at[:, pl.ds(nk0, k_sub)], g_buf.at[nxt, :, :], g_sems.at[nxt]
+                    ).start()
+
                 pltpu.make_async_copy(
                     recv_vmem.at[pl.ds(s0, 1), :, :],
                     recv_vmem.at[pl.ds(s0, 1), :, :],
@@ -1650,44 +1665,116 @@ def pallas_ulysses_xor_a2a_gate_wo_ck64(
                     recv_vmem.at[pl.ds(s1, 1), :, :],
                     rsems.at[s1],
                 ).wait()
-            else:
                 pltpu.make_async_copy(
-                    recv_vmem.at[pl.ds(slot, 1), :, :],
-                    recv_vmem.at[pl.ds(slot, 1), :, :],
-                    rsems.at[slot],
+                    g_buf.at[cur, :, :], g_hbm.at[:, pl.ds(cur_k0, k_sub)], g_sems.at[cur]
                 ).wait()
-            pltpu.make_async_copy(
-                g_buf.at[cur, :, :], g_hbm.at[:, pl.ds(cur_k0, k_sub)], g_sems.at[cur]
-            ).wait()
-            pltpu.make_async_copy(
-                w_buf.at[cur, :, :], w_hbm.at[pl.ds(cur_k0, k_sub), :], w_sems.at[cur]
-            ).wait()
-            g_sig = jax.nn.sigmoid(g_buf[cur, :, :].astype(jnp.float32)).astype(
-                jnp.bfloat16
-            )
-            if use_pair:
-                r0 = recv_vmem[s0, :, :].astype(jnp.bfloat16)
-                r1 = recv_vmem[s1, :, :].astype(jnp.bfloat16)
-                r_full = jnp.concatenate(
-                    [lax.select(is_odd, r1, r0), lax.select(is_odd, r0, r1)], axis=1
-                )
+                pltpu.make_async_copy(
+                    w_buf.at[cur, :, :], w_hbm.at[pl.ds(cur_k0, k_sub), :], w_sems.at[cur]
+                ).wait()
+                for m0 in range(0, c_k, eff_bm):
+                    m1 = m0 + eff_bm
+                    g_sig = jax.nn.sigmoid(g_buf[cur, m0:m1, :].astype(jnp.float32)).astype(
+                        jnp.bfloat16
+                    )
+                    r0 = recv_vmem[s0, m0:m1, :].astype(jnp.bfloat16)
+                    r1 = recv_vmem[s1, m0:m1, :].astype(jnp.bfloat16)
+                    r_full = jnp.concatenate(
+                        [lax.select(is_odd, r1, r0), lax.select(is_odd, r0, r1)], axis=1
+                    )
+                    prod = (g_sig * r_full).astype(jnp.float32)
+                    q_fp8 = jnp.clip(prod, -fp8_max, fp8_max).astype(jnp.float8_e4m3fn)
+                    for c0 in range(0, bn, eff_sub_n):
+                        c1 = c0 + eff_sub_n
+                        acc_vmem[m0:m1, c0:c1] = acc_vmem[m0:m1, c0:c1] + jnp.dot(
+                            q_fp8, w_buf[cur, :, c0:c1], preferred_element_type=jnp.float32
+                        )
             else:
-                r_full = recv_vmem[slot, :, :].astype(jnp.bfloat16)
-            prod = (g_sig * r_full).astype(jnp.float32)
-            q_fp8 = jnp.clip(prod, -fp8_max, fp8_max).astype(jnp.float8_e4m3fn)
-            for c0 in range(0, bn, sub_n):
-                c1 = c0 + sub_n
-                acc_vmem[:, c0:c1] = acc_vmem[:, c0:c1] + jnp.dot(
-                    q_fp8, w_buf[cur, :, c0:c1], preferred_element_type=jnp.float32
-                )
+                if n_k_sub == 2:
+                    pltpu.make_async_copy(
+                        recv_vmem.at[pl.ds(slot, 1), :, :],
+                        recv_vmem.at[pl.ds(slot, 1), :, :],
+                        rsems.at[slot],
+                    ).wait()
+                for sub in range(n_k_sub):
+                    cur = sub if n_k_sub == 2 else lax.rem(slot, 2)
+                    nxt = ((sub + 1) % 2) if n_k_sub == 2 else lax.rem(slot + 1, 2)
+                    cur_sub_k0 = cur_k0 + sub * k_sub
+                    if n_k_sub == 2 and sub == 0:
+                        nk0 = cur_k0 + k_sub
+                        pltpu.make_async_copy(
+                            w_hbm.at[pl.ds(nk0, k_sub), :], w_buf.at[nxt, :, :], w_sems.at[nxt]
+                        ).start()
+                        pltpu.make_async_copy(
+                            g_hbm.at[:, pl.ds(nk0, k_sub)], g_buf.at[nxt, :, :], g_sems.at[nxt]
+                        ).start()
+                    else:
+
+                        @pl.when(slot + 1 < tp_deg)
+                        def _prefetch_nxt():
+                            nk0 = _step_k0(slot + 1)
+                            pltpu.make_async_copy(
+                                w_hbm.at[pl.ds(nk0, k_sub), :], w_buf.at[nxt, :, :], w_sems.at[nxt]
+                            ).start()
+                            pltpu.make_async_copy(
+                                g_hbm.at[:, pl.ds(nk0, k_sub)], g_buf.at[nxt, :, :], g_sems.at[nxt]
+                            ).start()
+
+                    if n_k_sub == 1:
+                        pltpu.make_async_copy(
+                            recv_vmem.at[pl.ds(slot, 1), :, :],
+                            recv_vmem.at[pl.ds(slot, 1), :, :],
+                            rsems.at[slot],
+                        ).wait()
+                    pltpu.make_async_copy(
+                        g_buf.at[cur, :, :], g_hbm.at[:, pl.ds(cur_sub_k0, k_sub)], g_sems.at[cur]
+                    ).wait()
+                    pltpu.make_async_copy(
+                        w_buf.at[cur, :, :], w_hbm.at[pl.ds(cur_sub_k0, k_sub), :], w_sems.at[cur]
+                    ).wait()
+                    r_c0, r_c1 = sub * k_sub, (sub + 1) * k_sub
+                    for m0 in range(0, c_k, eff_bm):
+                        m1 = m0 + eff_bm
+                        g_sig = jax.nn.sigmoid(g_buf[cur, m0:m1, :].astype(jnp.float32)).astype(
+                            jnp.bfloat16
+                        )
+                        prod = (
+                            g_sig * recv_vmem[slot, m0:m1, r_c0:r_c1].astype(jnp.bfloat16)
+                        ).astype(jnp.float32)
+                        q_fp8 = jnp.clip(prod, -fp8_max, fp8_max).astype(jnp.float8_e4m3fn)
+                        for c0 in range(0, bn, eff_sub_n):
+                            c1 = c0 + eff_sub_n
+                            acc_vmem[m0:m1, c0:c1] = acc_vmem[m0:m1, c0:c1] + jnp.dot(
+                                q_fp8, w_buf[cur, :, c0:c1], preferred_element_type=jnp.float32
+                            )
             return None
 
         lax.fori_loop(0, n_k_steps, _k_body, None)
-        for c0 in range(0, bn, sub_n):
-            c1 = c0 + sub_n
-            sc_tile = w_sc_ref[:, c0:c1] * act_sc_f32
-            out_buf[:, c0:c1] = (acc_vmem[:, c0:c1] * sc_tile).astype(jnp.bfloat16)
-        pltpu.make_async_copy(out_buf, out_hbm, out_sem).start()
+        if n_out_chunks == 1:
+            for c0 in range(0, bn, eff_sub_n):
+                c1 = c0 + eff_sub_n
+                sc_tile = w_sc_ref[:, c0:c1] * act_sc_f32
+                out_buf[:, c0:c1] = (acc_vmem[:, c0:c1] * sc_tile).astype(jnp.bfloat16)
+            pltpu.make_async_copy(out_buf, out_hbm, out_sems).start()
+        else:
+            for idx, m0 in enumerate(range(0, c_k, eff_out_bm)):
+                ob_s = idx % 2
+                if idx >= 2:
+                    pltpu.make_async_copy(
+                        out_buf.at[ob_s, :, :],
+                        out_hbm.at[pl.ds(0, eff_out_bm), :],
+                        out_sems.at[ob_s],
+                    ).wait()
+                for c0 in range(0, bn, eff_sub_n):
+                    c1 = c0 + eff_sub_n
+                    sc_tile = w_sc_ref[:, c0:c1] * act_sc_f32
+                    out_buf[ob_s, :, c0:c1] = (
+                        acc_vmem[m0 : m0 + eff_out_bm, c0:c1] * sc_tile
+                    ).astype(jnp.bfloat16)
+                pltpu.make_async_copy(
+                    out_buf.at[ob_s, :, :],
+                    out_hbm.at[pl.ds(m0, eff_out_bm), :],
+                    out_sems.at[ob_s],
+                ).start()
         for slot in range(1, tp_deg):
             r_idx = d_smem[c_bit, slot] if use_pair else slot
             peer = lax.bitwise_xor(
@@ -1698,9 +1785,20 @@ def pallas_ulysses_xor_a2a_gate_wo_ck64(
                 src_hbm.at[pl.ds(peer, 1), :, :],
                 ssems.at[r_idx],
             ).wait()
-        pltpu.make_async_copy(out_buf, out_hbm, out_sem).wait()
+        if n_out_chunks == 1:
+            pltpu.make_async_copy(out_buf, out_hbm, out_sems).wait()
+        else:
+            for tail_idx in range(max(0, n_out_chunks - 2), n_out_chunks):
+                ob_s = tail_idx % 2
+                pltpu.make_async_copy(
+                    out_buf.at[ob_s, :, :],
+                    out_hbm.at[pl.ds(0, eff_out_bm), :],
+                    out_sems.at[ob_s],
+                ).wait()
 
     any_spec = pl.BlockSpec(memory_space=getattr(pltpu, "ANY", pltpu.HBM))
+    out_buf_shape = (eff_out_bm, bn) if n_out_chunks == 1 else (2, eff_out_bm, bn)
+    out_sem_type = pltpu.SemaphoreType.DMA if n_out_chunks == 1 else pltpu.SemaphoreType.DMA((2,))
     call_kw = dict(
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
@@ -1708,31 +1806,61 @@ def pallas_ulysses_xor_a2a_gate_wo_ck64(
             in_specs=[any_spec, any_spec, any_spec, pl.BlockSpec(memory_space=pltpu.VMEM)],
             out_specs=any_spec,
             scratch_shapes=[
-                pltpu.VMEM((tp_deg, bm, q_local), jnp.float8_e4m3fn),
-                pltpu.VMEM((bm, bn), jnp.float32),
+                pltpu.VMEM((tp_deg, c_k, q_local), jnp.float8_e4m3fn),
+                pltpu.VMEM((c_k, bn), jnp.float32),
                 pltpu.VMEM((2, k_sub, bn), jnp.float8_e4m3fn),
-                pltpu.VMEM((2, bm, k_sub), jnp.bfloat16),
-                pltpu.VMEM((bm, bn), jnp.bfloat16),
+                pltpu.VMEM((2, c_k, k_sub), jnp.bfloat16),
+                pltpu.VMEM(out_buf_shape, jnp.bfloat16),
                 pltpu.SemaphoreType.DMA((tp_deg,)),
                 pltpu.SemaphoreType.DMA((tp_deg,)),
                 pltpu.SemaphoreType.DMA((2,)),
                 pltpu.SemaphoreType.DMA((2,)),
-                pltpu.SemaphoreType.DMA,
+                out_sem_type,
             ],
         ),
         out_shape=jax.ShapeDtypeStruct((c_k, n_dim), jnp.bfloat16),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             collective_id=collective_id,
-            vmem_limit_bytes=vmem_limit_mb * (1 << 20),
+            vmem_limit_bytes=eff_vmem_mb * (1 << 20),
             disable_bounds_checks=True,
         ),
-        name=f"pallas_ulysses_xor_a2a_gate_wo_ck64_bn{bn}",
+        name=f"pallas_ulysses_xor_a2a_gate_wo_ck{c_k}_bn{bn}",
     )
     if interpret is not False:
         call_kw["interpret"] = interpret
     return pl.pallas_call(_kern, **call_kw)(
         d_order, q_3d, gate_2d, wo_fp8, wo_scale_2d
+    )
+
+
+def pallas_ulysses_xor_a2a_gate_wo_ck64(
+    q_3d: jax.Array,
+    gate_2d: jax.Array,
+    wo_fp8: jax.Array,
+    wo_scale_2d: jax.Array,
+    *,
+    tp_axis: str = "model",
+    act_scale: float | None = None,
+    collective_id: int = 305,
+    vmem_limit_mb: int = 48,
+    interpret: bool | object = False,
+) -> jax.Array:
+    """Native `c_k=64` fused hop-ordered XOR P2P A2A + sigmoid gate + Wo FP8 matmul."""
+    if q_3d.ndim != 3 or int(q_3d.shape[1]) != 64:
+        raise ValueError(f"Expected 3D q_3d (tp_deg, 64, q_local), got {q_3d.shape}")
+    return pallas_ulysses_xor_a2a_gate_wo_1pass(
+        q_3d,
+        gate_2d,
+        wo_fp8,
+        wo_scale_2d,
+        bm=64,
+        out_bm=64,
+        tp_axis=tp_axis,
+        act_scale=act_scale,
+        collective_id=collective_id,
+        vmem_limit_mb=vmem_limit_mb,
+        interpret=interpret,
     )
 
 
@@ -1742,18 +1870,15 @@ def pallas_ulysses_xor_a2a_gate_wo_large(
     wo_fp8: jax.Array,
     wo_scale_2d: jax.Array,
     *,
+    m_chunk: int = 512,
+    sub_n_override: int | None = None,
     tp_axis: str = "model",
     act_scale: float | None = None,
     collective_id: int = 306,
     vmem_limit_mb: int = 63,
     interpret: bool | object = False,
 ) -> jax.Array:
-    """Large-`c_k` (`>= 1024, % 512 == 0`) fused XOR A2A + sigmoid gate + Wo FP8 matmul.
-
-    Uses `m_chunk=512`, `bn=8192`, dedicated 2-slot `ack_sems` (replacing `get_barrier_semaphore`),
-    early `ssems` drain + `m_p + 2` A2A overlap, and overlapped `out_bm` HBM output stores
-    across passes (`bm=512, sub_n=4096, out_bm=512` when `c_k >= 32768`, `bm=128, sub_n=1024, out_bm=256` below).
-    """
+    """Multi-pass (`c_k >= 2 * m_chunk`, `% m_chunk == 0`) fused XOR A2A + gate + Wo matmul."""
     if act_scale is None:
         from .kernel_a3 import STATIC_A3_ACT_SCALE
 
@@ -1768,8 +1893,11 @@ def pallas_ulysses_xor_a2a_gate_wo_large(
     use_tp16_pair_ks1024 = tp_deg == 16 and q_local == 512
     if (
         not (use_tp8_ks1024 or use_tp16_pair_ks1024)
-        or c_k < 1024
-        or c_k % 512 != 0
+        or m_chunk < 256
+        or m_chunk > 512
+        or m_chunk % 8 != 0
+        or c_k < 2 * m_chunk
+        or c_k % m_chunk != 0
         or k_dim != tp_deg * q_local
         or w_k != k_dim
         or n_dim < 512
@@ -1779,18 +1907,25 @@ def pallas_ulysses_xor_a2a_gate_wo_large(
         or tuple(map(int, wo_scale_2d.shape)) != (1, n_dim)
     ):
         raise ValueError(
-            "Expected TP in (8, 16) Muse Ulysses c_k >= 1024 (% 512 == 0) shapes; got "
+            f"Expected TP in (8, 16) Muse Ulysses c_k >= {2 * m_chunk} (% {m_chunk} == 0) shapes; got "
             f"q_3d={q_3d.shape}, gate_2d={gate_2d.shape}, wo_fp8={wo_fp8.shape}, wo_scale_2d={wo_scale_2d.shape}"
         )
 
-    m_chunk = 512
     m_passes = c_k // m_chunk
     n_recv_slots = 2
     k_sub = 1024
     bn = n_dim
-    use_large_tile = c_k >= 32768
-    bm = 512 if use_large_tile else 128
-    if use_large_tile and bn >= 4096 and bn % 4096 == 0:
+    if m_chunk == 512:
+        use_large_tile = c_k >= 32768
+        bm = 512 if use_large_tile else 128
+        out_bm = 512 if use_large_tile else 256
+    else:
+        use_large_tile = False
+        bm = m_chunk
+        out_bm = m_chunk
+    if sub_n_override is not None and bn >= sub_n_override and bn % sub_n_override == 0:
+        sub_n = sub_n_override
+    elif use_large_tile and bn >= 4096 and bn % 4096 == 0:
         sub_n = 4096
     elif use_large_tile and bn >= 2048 and bn % 2048 == 0:
         sub_n = 2048
@@ -1798,7 +1933,6 @@ def pallas_ulysses_xor_a2a_gate_wo_large(
         sub_n = 1024
     else:
         sub_n = 512
-    out_bm = 512 if use_large_tile else 256
     n_out_chunks = m_chunk // out_bm
     fp8_max = 448.0
     n_k_steps = 8
@@ -2069,7 +2203,7 @@ def pallas_ulysses_xor_a2a_gate_wo_large(
             return None
 
         lax.fori_loop(0, m_passes, _pass_body, None)
-        for ob_s in range(2):
+        for ob_s in range(min(2, m_passes * n_out_chunks)):
             pltpu.make_async_copy(
                 out_buf.at[ob_s, :, :],
                 out_hbm.at[pl.ds(0, out_bm), :],
@@ -2109,7 +2243,7 @@ def pallas_ulysses_xor_a2a_gate_wo_large(
             vmem_limit_bytes=vmem_limit_mb * (1 << 20),
             disable_bounds_checks=True,
         ),
-        name=f"pallas_ulysses_xor_a2a_gate_wo_mc512_ck{c_k}_bn{bn}",
+        name=f"pallas_ulysses_xor_a2a_gate_wo_mc{m_chunk}_ck{c_k}_bn{bn}",
     )
     if interpret is not False:
         call_kw["interpret"] = interpret
