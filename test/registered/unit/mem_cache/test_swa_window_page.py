@@ -569,9 +569,7 @@ class TestSWAWindowPage(CustomTestCase):
             get_serving=lambda: SimpleNamespace(enable_streaming_session=streaming),
         ):
             configurator = object.__new__(kvc_module.KVCacheConfigurator)
-            configurator.model = SimpleNamespace(
-                is_prefill_aware_swa=lambda: prefill_aware
-            )
+            configurator.prefill_aware_swa = prefill_aware
             with mock.patch.object(
                 kvc_module.KVCacheConfigurator,
                 "swa_widening",
