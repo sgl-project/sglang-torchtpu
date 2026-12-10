@@ -76,6 +76,17 @@ so the load holds at most one extra copy of the tensor being converted (0.63 GB
 for w13 at V4.1 Flash size) plus one chunk's temporaries. Steady state: the
 same weight bytes as the gmm layout, plus ~9 MB per layer for the padded scale
 rows.
+
+Expert location. With ``--init-expert-location`` (and ``--ep-num-redundant-experts``
+for replica slots) SGLang's weight loader stores each target layer's experts in
+physical slot order, so a layer holds more than E / EP experts when it has
+replicas. Such a layer is placed: the op is the ``_placed`` variant, which takes
+the replicated int32 ``[E, R]`` logical -> physical slot table (``expert_slot``)
+cut from the same expert location metadata the loader read; the kernel splits
+the rows of an expert over its slots. Gate logits, the score bias and the top-k
+stay in logical order. Layers that do not load by the metadata (draft layers)
+keep the unplaced op, its name and its cache key; a layer that loads by it and
+has no row in it is refused.
 """
 
 import contextlib
@@ -92,6 +103,8 @@ from sglang_tpu.moe.fused_ep import (
     DP_LOCAL_FORWARD_ATTR,
     IMPL_ENV,
     FusedEpImpl,
+    expert_slot_replicas,
+    expert_slot_table,
     unmet_global_requirements,
 )
 
@@ -111,6 +124,8 @@ W1, W2, W1_SCALE, W2_SCALE, RANK = (
     "_fused_ep_w2_scale",
     "_fused_ep_rank",
 )
+# int32 [E, R] logical -> physical slot table of a placed layer.
+EXPERT_SLOT = "_fused_ep_expert_slot"
 
 _DEFAULT_MESH_AXIS = "ep"
 _EXPERTS_PER_CHUNK = 8
@@ -173,15 +188,24 @@ def _op_name(
     dispatch: str = fe.DISPATCH,
     push_options: tuple = (),
     push_max_rows: int = 0,
+    placed: bool = False,
 ) -> str:
     """One torch custom-op name per closure configuration (the kernel's other
-    settings are module constants of fused_ep and part of the name too)."""
+    settings are module constants of fused_ep and part of the name too). A
+    placed op takes the expert slot table as one more operand."""
     return (
         f"sglang_tpu_pallas::dsv41_fused_ep_ep{ep}_k{topk}_r{int(renormalize)}"
         f"_s{_tag(routed_scaling_factor)}_i{logical_intermediate_size}"
         f"_c{fe.CAPACITY}_q{fe.RHS_QB}_{axis_name}"
         f"{_dispatch_tag(dispatch, push_options, push_max_rows)}"
+        f"{'_placed' if placed else ''}"
     )
+
+
+def is_placed(experts: torch.nn.Module) -> bool:
+    """Whether a prepared layer's op takes the ``expert_slot`` table: only a
+    placed layer registers the ``EXPERT_SLOT`` buffer."""
+    return getattr(experts, EXPERT_SLOT, None) is not None
 
 
 def _make_jax_fn(
@@ -195,13 +219,15 @@ def _make_jax_fn(
     dispatch: str = fe.DISPATCH,
     push_options: tuple = (),
     push_max_rows: int = 0,
+    placed: bool = False,
 ):
     """The exported JAX body, its input and its output partition specs.
 
     Arguments arrive as global arrays: rows of x/gating, experts of the
     weights and scales, and the rank vector are sharded on the EP axis (each
     rank's torch tensor is its shard); the correction bias is replicated, as
-    it is indexed by global expert id.
+    it is indexed by global expert id. A placed op also takes the replicated
+    int32 [E, R] logical -> physical slot table.
     """
     import jax
     from jax.sharding import PartitionSpec as P
@@ -232,8 +258,25 @@ def _make_jax_fn(
     ) -> jax.Array:
         return moe(x, gating, w1, w2, w1_scale, w2_scale, score_bias, rank)
 
+    # cpu_export_jax_op exports the parameters annotated jax.Array, so each
+    # variant spells its operands out.
+    def dsv41_fused_ep_placed(
+        x: jax.Array,
+        gating: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        w1_scale: jax.Array,
+        w2_scale: jax.Array,
+        score_bias: jax.Array,
+        rank: jax.Array,
+        expert_slot: jax.Array,
+    ) -> jax.Array:
+        return moe(x, gating, w1, w2, w1_scale, w2_scale, score_bias, rank, expert_slot)
+
     rows = P(axis_name)
     in_specs = (rows,) * 6 + (P(), rows)
+    if placed:
+        return dsv41_fused_ep_placed, in_specs + (P(),), (rows,)
     return dsv41_fused_ep, in_specs, (rows,)
 
 
@@ -254,6 +297,7 @@ def _build_op(
     dispatch: str = fe.DISPATCH,
     push_options: tuple = (),
     push_max_rows: int = 0,
+    placed: bool = False,
 ) -> Callable:
     mesh = _get_mesh(ep, axis_name)
     fn, in_specs, out_specs = _make_jax_fn(
@@ -267,6 +311,7 @@ def _build_op(
         dispatch,
         push_options,
         push_max_rows,
+        placed,
     )
     op = _export_op(
         _op_name(
@@ -279,6 +324,7 @@ def _build_op(
             dispatch,
             push_options,
             push_max_rows,
+            placed,
         ),
         fn,
         mesh=mesh,
@@ -300,6 +346,7 @@ def _get_op(
     dispatch: str = fe.DISPATCH,
     push_options: tuple = (),
     push_max_rows: int = 0,
+    placed: bool = False,
 ) -> Callable:
     key = (
         int(ep),
@@ -312,6 +359,9 @@ def _get_op(
         tuple(push_options),
         int(push_max_rows),
     )
+    if placed:
+        # An unplaced op's key stays the nine fields above.
+        key += (True,)
     op = _OPS.get(key)
     if op is not None:
         return op
@@ -490,6 +540,16 @@ def _gmm_fp4_layout(experts, hidden: int, logical: int) -> bool:
     )
 
 
+def _placing_metadata(moe: torch.nn.Module):
+    """The global expert location metadata when ``moe`` loads by it (its experts
+    sit in physical slot order), else None: a draft layer, or no metadata."""
+    if not getattr(moe.experts, "uses_expert_location", False):
+        return None
+    from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
+
+    return get_global_expert_location_metadata()
+
+
 def unmet_layer_requirements(
     moe: torch.nn.Module, *, ep: int, multimodal_enabled: Optional[bool]
 ) -> list[str]:
@@ -498,6 +558,20 @@ def unmet_layer_requirements(
     experts = moe.experts
     gate = moe.gate
     n_routed = int(config.n_routed_experts)
+    # A layer that loads by the expert location holds the slots it lists.
+    metadata = _placing_metadata(moe)
+    if metadata is None:
+        n_slots = n_routed
+        slots_requirement = (
+            "routed experts split evenly over EP (replica slots need a "
+            "non-trivial --init-expert-location)"
+        )
+    else:
+        n_slots = int(metadata.num_physical_experts)
+        slots_requirement = (
+            f"{n_slots} expert slots over EP, as the expert location lists per "
+            "layer (--ep-num-redundant-experts adds the replica slots)"
+        )
     bias = getattr(gate, "e_score_correction_bias", None)
     vision_routing = gate.e_score_correction_bias_vl is not None
     requirements = (
@@ -533,8 +607,14 @@ def unmet_layer_requirements(
             and tuple(bias.shape) == (n_routed,),
         ),
         (
-            "routed experts split evenly over EP",
-            int(getattr(experts, "num_local_experts", -1)) * ep == n_routed,
+            slots_requirement,
+            int(getattr(experts, "num_local_experts", -1)) * ep == n_slots,
+        ),
+        (
+            # Core loads a layer the expert location does not list in logical
+            # order (its fallback for draft layers): it would run unplaced.
+            "a row for this layer in --init-expert-location",
+            metadata is None or int(moe.layer_id) < metadata.num_layers,
         ),
         (
             "layer not prepared for fused_moe_decode",
@@ -571,10 +651,14 @@ def prepare_moe_layer_for_fused_ep(
     ep_rank: int,
     multimodal_enabled: Optional[bool],
     impl: FusedEpImpl,
+    replicas: Optional[int] = None,
 ) -> bool:
     """Replace one layer's gmm-layout expert tensors by the kernel operands,
     build its op and set its DP_LOCAL_FORWARD_ATTR. Returns False for a layer
-    that keeps the gmm_v2 path; raises when the switch cannot be honored."""
+    that keeps the gmm_v2 path; raises when the switch cannot be honored.
+    A layer that loads by the expert location metadata also gets its slot
+    table; ``replicas`` is the table width shared by all layers (default: the
+    metadata's)."""
     if getattr(moe, READY_ATTR, False):
         return True
     reason = layer_skip_reason(moe)
@@ -607,6 +691,13 @@ def prepare_moe_layer_for_fused_ep(
         impl.push_options,
         impl.push_max_rows,
     )
+    metadata = _placing_metadata(moe)
+    slot_table = None
+    if metadata is not None:
+        key += (True,)
+        if replicas is None:
+            replicas = expert_slot_replicas(metadata)
+        slot_table = expert_slot_table(metadata, int(moe.layer_id), replicas)
     # Build the op first (outside Dynamo): a failure leaves the gmm-layout weights.
     _get_op(*key)
 
@@ -622,6 +713,8 @@ def prepare_moe_layer_for_fused_ep(
     for name, tensor in ((W1, w1), (W2, w2), (W1_SCALE, s1), (W2_SCALE, s2)):
         experts.register_buffer(name, tensor, persistent=False)
     experts.register_buffer(RANK, rank, persistent=False)
+    if slot_table is not None:
+        experts.register_buffer(EXPERT_SLOT, slot_table.to(device), persistent=False)
 
     setattr(moe, _KEY_ATTR, key)
     setattr(moe, _RANK_ATTR, int(ep_rank))
@@ -646,11 +739,18 @@ def prepare_model_for_fused_ep(model: torch.nn.Module, *, impl: FusedEpImpl) -> 
         )
         return 0
 
+    from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
     from sglang.srt.layers.moe import get_moe_a2a_backend
     from sglang.srt.runtime_context import get_exec, get_parallel
 
     parallel = get_parallel()
-    unmet = unmet_global_requirements(parallel, get_exec(), get_moe_a2a_backend())
+    # Layers that load by the expert location get their slot table below.
+    unmet = unmet_global_requirements(
+        parallel,
+        get_exec(),
+        get_moe_a2a_backend(),
+        require_trivial_expert_location=False,
+    )
     if unmet:
         raise ValueError(f"{IMPL_ENV}={impl.name} needs " + "; ".join(unmet))
     ep = int(parallel.moe_ep_size)
@@ -658,11 +758,19 @@ def prepare_model_for_fused_ep(model: torch.nn.Module, *, impl: FusedEpImpl) -> 
     _TRACED_RANK = _resolve_traced_rank()
     multimodal = _multimodal_enabled()
 
+    # One table width for every layer, so the placed layers share one op.
+    metadata = get_global_expert_location_metadata()
+    replicas = None if metadata is None else expert_slot_replicas(metadata)
     prepared = [
         m
         for m in layers
         if prepare_moe_layer_for_fused_ep(
-            m, ep=ep, ep_rank=ep_rank, multimodal_enabled=multimodal, impl=impl
+            m,
+            ep=ep,
+            ep_rank=ep_rank,
+            multimodal_enabled=multimodal,
+            impl=impl,
+            replicas=replicas,
         )
     ]
     if prepared:
@@ -679,6 +787,16 @@ def prepare_model_for_fused_ep(model: torch.nn.Module, *, impl: FusedEpImpl) -> 
             ep_rank,
             len(layers) - len(prepared),
         )
+        placed = [m for m in prepared if is_placed(m.experts)]
+        if placed:
+            logger.info(
+                "Expert location: %d of %d prepared layers take an expert_slot "
+                "table (%d slots per rank, up to %d slots per expert).",
+                len(placed),
+                len(prepared),
+                int(placed[0].experts.num_local_experts),
+                replicas,
+            )
     return len(prepared)
 
 
@@ -761,7 +879,7 @@ def apply_fused_ep(
     key = getattr(moe, _KEY_ATTR)
     experts = moe.experts
     op = _get_op(*key)
-    return op(
+    args = [
         hidden_states,
         gating,
         getattr(experts, W1),
@@ -770,7 +888,10 @@ def apply_fused_ep(
         getattr(experts, W2_SCALE),
         moe.gate.e_score_correction_bias,
         _rank_operand(experts, getattr(moe, _RANK_ATTR), key[0]),
-    )
+    ]
+    if is_placed(experts):
+        args.append(getattr(experts, EXPERT_SLOT))
+    return op(*args)
 
 
 def forward_fused_ep_moe(
