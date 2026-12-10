@@ -20,6 +20,7 @@ from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx import (  # noqa: E402
 PACKAGE = "benchmark.tpu.recipe.configs.deepseek_v41_flash_agx"
 # Variant -> (base recipe, expected mem_fraction_static).
 VARIANTS = {
+    "c1": ("c1", 0.83),
     "c8": ("c8", 0.83),
     "c16": ("c16", 0.83),
     "c32": ("c32", 0.83),
@@ -27,14 +28,13 @@ VARIANTS = {
     "c128": ("c128", 0.849),
 }
 # Variants that set prefill_max_requests on a base that leaves it unset.
-SETS_PMR = {"c8": 4}
+SETS_PMR = {"c1": 1, "c8": 4}
 # Extra env per variant beyond the FP8 set (layout 2 keeps the FP8 words packed).
-EXTRA_ENV = {
-    "c8": {
-        "SGLANG_TPU_DSV41_ENGRAM_HBM_SC_GATHER": "1",
-        "SGLANG_TPU_DSV41_ENGRAM_HBM_SPREAD_PAD": "1",
-    }
+_LAYOUT2_ENV = {
+    "SGLANG_TPU_DSV41_ENGRAM_HBM_SC_GATHER": "1",
+    "SGLANG_TPU_DSV41_ENGRAM_HBM_SPREAD_PAD": "1",
 }
+EXTRA_ENV = {"c1": _LAYOUT2_ENV, "c8": _LAYOUT2_ENV}
 # The runtime env the FP8 variant adds, pinned literally so the test does not check the helper against itself.
 EXPECTED_FP8_ENV = {
     "SGLANG_TPU_DSV41_ENGRAM_HBM_FP8_WORDS": "1",

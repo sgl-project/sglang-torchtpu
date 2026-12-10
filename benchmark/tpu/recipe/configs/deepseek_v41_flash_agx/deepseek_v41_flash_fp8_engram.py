@@ -26,6 +26,14 @@ FP8_ENGRAM_RUNTIME_ENV: dict[str, str] = {
 }
 
 
+# Layout 2 (TP8): the Engram SparseCore gather and spread pad keep the FP8 words
+# packed; without them the unpacked words do not fit at compile time.
+LAYOUT2_FP8_ENV = {
+    "SGLANG_TPU_DSV41_ENGRAM_HBM_SC_GATHER": "1",
+    "SGLANG_TPU_DSV41_ENGRAM_HBM_SPREAD_PAD": "1",
+}
+
+
 def apply_fp8_engram(
     config: dict,
     mem_fraction_static: float | None = None,

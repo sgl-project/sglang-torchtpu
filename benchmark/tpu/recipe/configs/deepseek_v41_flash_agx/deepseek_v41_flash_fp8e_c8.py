@@ -16,14 +16,9 @@ from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx.deepseek_v41_flash_dspa
     CONFIG as _C8,
 )
 from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx.deepseek_v41_flash_fp8_engram import (
+    LAYOUT2_FP8_ENV,
     apply_fp8_engram,
 )
-
-# Packed FP8 words on layout 2 (see above).
-LAYOUT2_FP8_ENV = {
-    "SGLANG_TPU_DSV41_ENGRAM_HBM_SC_GATHER": "1",
-    "SGLANG_TPU_DSV41_ENGRAM_HBM_SPREAD_PAD": "1",
-}
 
 CONFIG = apply_fp8_engram(_C8, prefill_max_requests=4)
 CONFIG["runtime_env"].update(LAYOUT2_FP8_ENV)
