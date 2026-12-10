@@ -311,6 +311,10 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
   `qwen_image21.py` (Qwen-Image 2.1 prefix padded to 512 rows with its real
   length and image rows on device, prefix-then-target resumable attention,
   pair-swap RoPE, prompt tokens padded to 256, spmd-safe regional blocks),
+  `qwen_image21_vae.py` (the Qwen-Image 2.1 VAE up blocks' DupUp3D shortcut
+  for one latent frame as a strided channel slice plus a nearest 2x upsample,
+  bit-identical, instead of an 8-D permute whose layout conversion is slow at
+  unaligned latent sizes),
   `wan_animate_2.py` (Wan-Animate-2's flex in-context attention as flash-kernel
   calls, one compiled graph for every block), `qwen_image.py` (Qwen-Image
   prompt rows padded to 512 with real key counts on device, host-built RoPE,

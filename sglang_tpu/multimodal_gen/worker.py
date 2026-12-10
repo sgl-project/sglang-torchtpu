@@ -16,6 +16,7 @@ def install_runtime_patches() -> None:
         noise,
         qwen_image,
         qwen_image21,
+        qwen_image21_vae,
         rope,
         wan_animate_2,
     )
@@ -40,6 +41,7 @@ def install_runtime_patches() -> None:
     minimax_h3_qk_norm_rope.install()
     minimax_h3_ulysses_overlap.install()
     qwen_image21.install()
+    qwen_image21_vae.install()
     wan_animate_2.install()
     qwen_image.install()
     hunyuan_image3.install()
