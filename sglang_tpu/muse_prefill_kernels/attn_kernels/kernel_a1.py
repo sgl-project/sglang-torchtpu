@@ -7449,7 +7449,7 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
             eff_compiler_vmem_mb = 48
         elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k == 15360:
             eff_compiler_vmem_mb = 52
-        elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k in (2816, 3840, 4608, 5120, 6400, 9216, 14336):
+        elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k in (2816, 3840, 4608, 5120, 6400, 9216):
             eff_compiler_vmem_mb = 56
         elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k in (3584, 7680):
             eff_compiler_vmem_mb = 60
