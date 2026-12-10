@@ -17,8 +17,8 @@ def test_w107_tp8_lc256k_s3_and_w4a8_8k_nc0_aot():
     1. TP=8 D2 B in (32, 64) 256K (pps_ful>=500) ring4k c8192 switches s=2,g=4 (split) -> s=3,g=2 (unsplit),
        unlocking step_b3_hoist_w_pre=True and cutting IMEM (~3.3-3.6 MB); 128K (pps<500), c4096, explicit
        s2/s4 opt-outs, and TP=16 B=64 stay guarded.
-    2. TP=8 B=128 W4A8 (LHS_FP8=1) 8K (5 < pps < 64) sets nc1024_small_m=False (<4.4 MB);
-       1K (pps<=5), 256K (pps>=64), and TP=16 B=128 8K W4A8 stay guarded at nc1024_small_m=True.
+    2. TP=8 B=128 W4A8 (LHS_FP8=1) sets nc1024_small_m=False across 1K, 8K, and 256K (<4.4 MB);
+       TP=16 B=128 8K W4A8 stays guarded at nc1024_small_m=True.
     """
     import jax
     import jax.numpy as jnp
@@ -201,20 +201,20 @@ def test_w107_tp8_lc256k_s3_and_w4a8_8k_nc0_aot():
     kw_16, _ = _run_kn(16, 64, 20, 544, rm_s=rm16_8k, rm_f=rm16_256k, compile_aot=False)
     assert kw_16["rpa_cfg_ful"].ring_group_size == 4
 
-    # 2. TP=8 B=128 W4A8 8K (5 < pps < 64) -> nc1024_small_m=False (<4400 KB); 1K, 256K, TP=16 guarded True.
+    # 2. TP=8 B=128 W4A8 across 1K/8K/256K -> nc1024_small_m=False (<4400 KB); TP=16 guarded True.
     kw_w4_8k, im_w4_8k = _run_kn(8, 128, 20, 20, rm_s=rm8_8k, rm_f=rm8_8k, lhs_fp8=True)
     assert kw_w4_8k["cfg"].lhs_fp8 is True
     assert kw_w4_8k["cfg"].nc1024_small_m is False
     assert im_w4_8k < 4400.0, im_w4_8k
 
-    for tp_g, pps_g, rs_g, rf_g in (
-        (8, 5, rm8_1k, rm8_1k),
-        (8, 544, rm8_8k, rm8_256k),
-        (16, 20, rm16_8k, rm16_8k),
+    for tp_g, pps_g, rs_g, rf_g, exp_nc in (
+        (8, 5, rm8_1k, rm8_1k, False),
+        (8, 544, rm8_8k, rm8_256k, False),
+        (16, 20, rm16_8k, rm16_8k, True),
     ):
         kw_g, _ = _run_kn(tp_g, 128, pps_g, pps_g, rm_s=rs_g, rm_f=rf_g, lhs_fp8=True, compile_aot=False)
         assert kw_g["cfg"].lhs_fp8 is True
-        assert kw_g["cfg"].nc1024_small_m is True, (tp_g, pps_g, kw_g["cfg"])
+        assert kw_g["cfg"].nc1024_small_m is exp_nc, (tp_g, pps_g, kw_g["cfg"])
 
 
 def test_w107_tp8_256k_s3_g2_and_w4a8_nc0_interpret_parity():
