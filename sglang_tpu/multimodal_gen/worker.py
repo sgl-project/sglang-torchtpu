@@ -13,6 +13,7 @@ def install_runtime_patches() -> None:
     from sglang_tpu.multimodal_gen import (
         hunyuan_image3,
         lingbot_video_moe,
+        ministral3,
         noise,
         qwen_image,
         qwen_image21,
@@ -60,6 +61,7 @@ def install_runtime_patches() -> None:
         from sglang_tpu.multimodal_gen import hooks
 
         hooks.require_h3_megakernel_hooks()
+    ministral3.install()
 
 
 def _wants_ulysses_overlap_flags() -> bool:
