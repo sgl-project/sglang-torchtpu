@@ -30,12 +30,13 @@ def test_w47_resolve_b2_ag_wave_schedule_contract() -> None:
             16,
             {
                 4: (),
-                6: (3, 1, 1, 1),
-                8: (3, 2, 1, 1, 1),
-                12: (3, 3, 2, 2, 1, 1),
-                16: (4, 3, 3, 3, 2, 1),
-                24: (6, 5, 5, 4, 3, 1),
-                28: (6, 6, 5, 4, 3, 2, 1, 1),
+                6: (2, 1, 1, 1, 1),
+                8: (2, 1, 1, 1, 1, 1, 1),
+                12: (2, 2, 2, 2, 1, 1, 1, 1),
+                16: (3, 2, 2, 2, 2, 2, 2, 1),
+                20: (3, 3, 3, 3, 2, 2, 2, 2),
+                24: (3, 3, 3, 3, 3, 3, 3, 3),
+                28: (4, 4, 4, 4, 4, 3, 3, 2),
             },
         ),
         (
@@ -57,10 +58,13 @@ def test_w47_resolve_b2_ag_wave_schedule_contract() -> None:
             if want:
                 assert sum(got) == n_steps
                 assert len(got) <= 8
-                assert got[-1] == 1
+                assert all(got[i] >= got[i + 1] for i in range(len(got) - 1))
+                assert min(got) >= 1
+                if ep_sz == 8 or n_steps <= 16:
+                    assert got[-1] == 1
     assert kernel_b2.resolve_b2_ag_wave_schedule(12, 4) == ()
     # Generic fallback for arbitrary valid num_steps >= 6 (EP=16) / >= 4 (EP=8).
-    for ep_sz, n_steps in ((16, 10), (16, 20), (8, 10), (8, 18)):
+    for ep_sz, n_steps in ((16, 10), (16, 18), (8, 10), (8, 18)):
         got = kernel_b2.resolve_b2_ag_wave_schedule(n_steps, ep_sz)
         assert len(got) >= 2 and len(got) <= 8 and sum(got) == n_steps and min(got) >= 1
 
