@@ -863,10 +863,10 @@ def pallas_entry_fused_a2a_norm(
     h_dim = tp_deg * h_col
     tm_cands = (
         (256, 128, 64, 32, 8)
-        if (tp_deg == 8 and t_shard >= 16384)
+        if (tp_deg == 8 and t_shard >= 16384 and out_dtype == jnp.bfloat16)
         else (
             (64, 32, 8)
-            if ((tp_deg == 16 and t_shard <= 2048) or (tp_deg == 8 and t_shard <= 512))
+            if ((tp_deg == 16 and t_shard <= 4096) or (tp_deg == 8 and t_shard <= 512))
             else (128, 64, 32, 8)
         )
     )
@@ -1297,7 +1297,7 @@ def sp_entry_col_a2a(
                     embed_col_shard,
                     safe_ids,
                     num_streams=2,
-                    num_row_subchunks=32,
+                    num_row_subchunks=64 if t_total >= 65536 else 32,
                     col_chunk_size=1024 if (h_col % 1024 == 0 and t_total >= 16384) else 512,
                 )
             else:
@@ -1637,8 +1637,8 @@ def pallas_ulysses_xor_a2a_gate_wo_large(
     """Large-`c_k` (`>= 1024, % 512 == 0`) fused XOR A2A + sigmoid gate + Wo FP8 matmul.
 
     Uses `m_chunk=512`, `bn=8192`, dedicated 2-slot `ack_sems` (replacing `get_barrier_semaphore`),
-    and early `ssems` drain + `m_p + 2` A2A overlap before `_store_out` (`-767..-867 us` vs
-    `1024`-slice loop at `c_k=16384`, strict `0-ULP`).
+    early `ssems` drain + `m_p + 2` A2A overlap, and overlapped `out_bm=256` HBM output stores
+    across passes (`bm=512, sub_n=2048` when `c_k >= 32768`, `bm=128, sub_n=1024` below).
     """
     if act_scale is None:
         from .kernel_a3 import STATIC_A3_ACT_SCALE
@@ -1674,10 +1674,15 @@ def pallas_ulysses_xor_a2a_gate_wo_large(
     n_recv_slots = 2
     k_sub = 1024
     bn = n_dim
-    bm = 128
-    sub_n = 1024 if (bn >= 1024 and bn % 1024 == 0) else 512
-    out_bm = 256 if use_tp8_ks1024 else 128
-    n_out_chunks = m_chunk // out_bm
+    use_large_tile = c_k >= 32768
+    bm = 512 if use_large_tile else 128
+    if use_large_tile and bn >= 2048 and bn % 2048 == 0:
+        sub_n = 2048
+    elif bn >= 1024 and bn % 1024 == 0:
+        sub_n = 1024
+    else:
+        sub_n = 512
+    out_bm = 256
     fp8_max = 448.0
     n_k_steps = 8
 
@@ -1900,14 +1905,16 @@ def pallas_ulysses_xor_a2a_gate_wo_large(
                     pl.semaphore_wait(ack_sems.at[rbuf], tp_deg - 1)
                     _start_pass_a2a(m_p + 2)
 
-            for idx, m0 in enumerate(range(0, m_chunk, out_bm)):
-                ob_s = idx % 2
-                if idx >= 2:
+            for ob_s, m0 in enumerate(range(0, m_chunk, out_bm)):
+
+                @pl.when(m_p > 0)
+                def _wait_prev_pass_out(_ob_s=ob_s):
                     pltpu.make_async_copy(
-                        out_buf.at[ob_s, :, :],
-                        out_hbm.at[pl.ds(m_off + m0 - 2 * out_bm, out_bm), :],
-                        out_sems.at[ob_s],
+                        out_buf.at[_ob_s, :, :],
+                        out_hbm.at[pl.ds(0, out_bm), :],
+                        out_sems.at[_ob_s],
                     ).wait()
+
                 for c0 in range(0, bn, sub_n):
                     c1 = c0 + sub_n
                     sc_tile = w_sc_ref[:, c0:c1] * act_sc_f32
@@ -1919,17 +1926,15 @@ def pallas_ulysses_xor_a2a_gate_wo_large(
                     out_hbm.at[pl.ds(m_off + m0, out_bm), :],
                     out_sems.at[ob_s],
                 ).start()
-
-            for tail_idx in range(max(0, n_out_chunks - 2), n_out_chunks):
-                ob_s = tail_idx % 2
-                pltpu.make_async_copy(
-                    out_buf.at[ob_s, :, :],
-                    out_hbm.at[pl.ds(m_off + tail_idx * out_bm, out_bm), :],
-                    out_sems.at[ob_s],
-                ).wait()
             return None
 
         lax.fori_loop(0, m_passes, _pass_body, None)
+        for ob_s in range(2):
+            pltpu.make_async_copy(
+                out_buf.at[ob_s, :, :],
+                out_hbm.at[pl.ds(0, out_bm), :],
+                out_sems.at[ob_s],
+            ).wait()
 
     any_spec = pl.BlockSpec(memory_space=getattr(pltpu, "ANY", pltpu.HBM))
     call_kw = dict(

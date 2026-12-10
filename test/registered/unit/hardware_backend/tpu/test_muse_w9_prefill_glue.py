@@ -10269,7 +10269,7 @@ def test_w71_rope_sc_xor1_ag_and_tp16_entry_tm64() -> None:
             for t_tot, exp_tm64 in (
                 (8192, tp_sz == 16),
                 (32768, tp_sz == 16),
-                (65536, False),
+                (65536, tp_sz == 16),
             ):
                 je = _jax_placeholders(
                     (
@@ -10572,7 +10572,7 @@ def test_w73_a3_full_ccs_entry_lt8k_and_rope_own_ts1024() -> None:
                     m_e = fn_e.exported(*je).mlir_module()
                 assert ("sc_gather_p2_" in m_e) is exp_sc, (tp_sz, t_tot)
                 assert ("_a2a_tm64" in m_e) is (
-                    (tp_sz == 16 and t_tot <= 32768) or (tp_sz == 8 and t_tot <= 4096)
+                    (tp_sz == 16 and t_tot <= 65536) or (tp_sz == 8 and t_tot <= 4096)
                 ), (tp_sz, t_tot)
 
             fn_ro = integration._build_rope_own_op(tp_sz)._init_fn
@@ -10822,8 +10822,8 @@ def test_w74_a3_ck16384_exit_bf16_l61_qg256_and_tp8_entry() -> None:
                 fn_e = integration._build_entry_op(201000, True, async_a2a=True, stream_bf16=s_bf16)._init_fn
                 for t_tot, exp_c1024, exp_tm in (
                     (16384, tp_sz == 8, 64 if tp_sz == 16 else 128),
-                    (65536, tp_sz == 8, 128),
-                    (131072, tp_sz == 8, 256 if tp_sz == 8 else 128),
+                    (65536, tp_sz == 8, 64 if tp_sz == 16 else 128),
+                    (131072, tp_sz == 8, 256 if (tp_sz == 8 and s_bf16) else 128),
                 ):
                     je = _jax_placeholders(
                         (
@@ -11030,3 +11030,205 @@ def test_w74_a3_ck16384_exit_bf16_l61_qg256_and_tp8_entry() -> None:
             assert float(gp[180:].abs().max()) == 0.0
         else:
             assert calls_256 == {"kv": 0, "qg256": 0, "full": 1}
+
+
+def test_w75_a3_ck32k_ovl_entry_sub64_tm_and_exit_bf16() -> None:
+    """Verify w75: A3 overlap_out + c_k>=32768 bm512/sn2048, ENTRY sub64+tm gating, and tightened exit_bf16."""
+    import types
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import torch
+    from sglang_tpu.kernels.xor1_bridge_all_gather import pallas_ulysses_xor_a2a_gate_wo
+    from sglang_tpu.muse_prefill_kernels import integration
+    from sglang_tpu.muse_prefill_kernels.attn_kernels import entry_exit
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+    from sglang_tpu.pallas_jax_op import _jax_placeholders
+
+    f8_t = getattr(torch, "float8_e4m3fn")
+
+    # 1. CPU eager+race+NaN Interpret 0-ULP parity for overlapped pallas_ulysses_xor_a2a_gate_wo_large (c_k=1536, m_passes=3).
+    race_interp = pltpu.InterpretParams(
+        dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan"
+    )
+    rng = np.random.default_rng(7501)
+    cpu_devs = jax.devices("cpu")
+    n_dim_cpu = 1024
+    wo_in = (rng.standard_normal((8192, n_dim_cpu)) * 0.02).astype(np.float32)
+    wo_sc = rng.uniform(0.01, 0.05, size=(1, n_dim_cpu)).astype(np.float32)
+    for tp_sz in (8, 16):
+        c_k_test = 1536
+        q_loc = 8192 // tp_sz
+        mesh_c = Mesh(np.array(cpu_devs[:tp_sz]), ("model",))
+        sh_m = NamedSharding(mesh_c, P("model"))
+        sh_r = NamedSharding(mesh_c, P())
+        q3_j = jax.device_put(
+            jnp.asarray((rng.standard_normal((tp_sz * tp_sz, c_k_test, q_loc)) * 0.5).astype(np.float32), jnp.float8_e4m3fn),
+            sh_m,
+        )
+        g2_j = jax.device_put(
+            jnp.asarray((rng.standard_normal((tp_sz * c_k_test, 8192)) * 0.25).astype(np.float32), jnp.bfloat16),
+            sh_m,
+        )
+        wo_j = jax.device_put(jnp.asarray(wo_in, jnp.float8_e4m3fn), sh_r)
+        wsc_j = jax.device_put(jnp.asarray(wo_sc, jnp.float32), sh_r)
+        ref_a3, cand_a3 = jax.block_until_ready(
+            jax.shard_map(
+                lambda q_in, g_in, w_in, s_in: (
+                    pallas_ulysses_xor_a2a_gate_wo(
+                        q_in, g_in, w_in, s_in, tp_axis="model", interpret=race_interp
+                    ),
+                    entry_exit.pallas_ulysses_xor_a2a_gate_wo_large(
+                        q_in, g_in, w_in, s_in, tp_axis="model", interpret=race_interp
+                    ),
+                ),
+                mesh=mesh_c,
+                in_specs=(P("model"), P("model"), P(), P()),
+                out_specs=(P("model"), P("model")),
+                check_vma=False,
+            )(q3_j, g2_j, wo_j, wsc_j)
+        )
+        np.testing.assert_array_equal(
+            np.asarray(jax.lax.bitcast_convert_type(cand_a3, jnp.uint16)),
+            np.asarray(jax.lax.bitcast_convert_type(ref_a3, jnp.uint16)),
+        )
+
+    # 2. TPU7x AOT MLIR checks for A3 c_k in (16384, 32768) and ENTRY num_row_subchunks=64 + tm gating.
+    for tp_sz, topo_name, sq_h, q_cols in (
+        (16, "tpu7x=2x2x2", 1, 512),
+        (8, "tpu7x=2x2x1", 2, 1024),
+    ):
+        topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+        mesh_t = Mesh(np.array(topo.devices).reshape(tp_sz), ("model",))
+        h_col = 8192 // tp_sz
+        integration._build_entry_op.cache_clear()
+        integration._ops.cache_clear()
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "SGLANG_TPU_MUSE_KERNEL_A1": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_ENTRY_ASYNC_A2A": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_ULYSSES_ASYNC_A2A": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_ULYSSES_REV_BF16": "0",
+                    "SGLANG_TPU_MUSE_KERNEL_CAUSAL_CHUNK_STREAM": "1",
+                },
+                clear=False,
+            ),
+            mock.patch("sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh", return_value=mesh_t),
+            mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
+            tpu_info_for_cpu_export(),
+        ):
+            ops_t = integration._ops(
+                8 * sq_h,
+                sq_h,
+                "v10_sp",
+                "v16",
+                True,
+                1e-5,
+                a1_rpa_layout=True,
+                causal_chunk_stream=True,
+                l61_prune=True,
+            )
+            fn_a3 = ops_t.a3_ulysses_full._init_fn
+            for c_k_aot in (16384, 32768):
+                ja3 = _jax_placeholders(
+                    (
+                        torch.empty((tp_sz * c_k_aot, q_cols), dtype=f8_t),
+                        torch.empty((c_k_aot, 8192), dtype=torch.bfloat16),
+                        torch.empty((8192, 8192), dtype=f8_t),
+                        torch.empty((1, 8192), dtype=torch.float32),
+                    ),
+                    mesh=fn_a3.mesh,
+                    partition_specs=fn_a3.input_partition_specs,
+                )
+                with jax._src.config.export_ignore_forward_compatibility(True):
+                    m_a3 = fn_a3.exported(*ja3).mlir_module()
+                assert f"pallas_ulysses_xor_a2a_gate_wo_mc512_ck{c_k_aot}_bn8192" in m_a3
+                assert "stablehlo.all_to_all" not in m_a3
+
+            for s_bf16 in (True, False):
+                fn_e = integration._build_entry_op(
+                    201000, True, async_a2a=True, stream_bf16=s_bf16
+                )._init_fn
+                for t_tot, exp_sc_sub, exp_tm in (
+                    (16384, "r32", 64 if tp_sz == 16 else 128),
+                    (65536, "r64", 64 if tp_sz == 16 else 128),
+                    (131072, "r64", 256 if (tp_sz == 8 and s_bf16) else 128),
+                ):
+                    je = _jax_placeholders(
+                        (
+                            torch.empty((t_tot,), dtype=torch.int32),
+                            torch.empty((202048, h_col), dtype=torch.bfloat16),
+                        ),
+                        mesh=fn_e.mesh,
+                        partition_specs=fn_e.input_partition_specs,
+                    )
+                    with jax._src.config.export_ignore_forward_compatibility(True):
+                        m_e = fn_e.exported(*je).mlir_module()
+                    assert f"sc_gather_p2_s2_{exp_sc_sub}_" in m_e, (tp_sz, s_bf16, t_tot)
+                    assert f"_a2a_tm{exp_tm}" in m_e, (tp_sz, s_bf16, t_tot)
+
+        integration._build_entry_op.cache_clear()
+        integration._ops.cache_clear()
+
+    # 3. Tightened EXIT_OWNER_GATHER exit_bf16 gating: TS=16384 B=64/128 stay f32, B>=256 & TS<=4096 B=384 use bf16.
+    for t_sh_exit, bs_exit, exp_dt in (
+        (16384, 64, torch.float32),
+        (16384, 128, torch.float32),
+        (16384, 256, torch.bfloat16),
+        (4096, 384, torch.bfloat16),
+        (8192, 64, torch.float32),
+        (8192, 128, torch.bfloat16),
+    ):
+        seen_dt = []
+        k_ex = integration.MusePrefillKernels.__new__(integration.MusePrefillKernels)
+        k_ex.tp_size = 8
+        k_ex.tp_rank = 0
+        k_ex.start = 0
+        k_ex.end = 1
+        k_ex._all_layers_on_kernels = True
+        k_ex.a1_variant = "v10_sp"
+        k_ex.a1_ag_under_d = False
+        k_ex.a1_rpa_layout = True
+        k_ex.l61_prune = False
+        k_ex.causal_chunk_stream = False
+        k_ex.stream_bf16 = False
+        k_ex.no_next_norm = torch.empty((4,), dtype=torch.float32)
+        k_ex.rope_own_op = None
+        k_ex.rope_op = None
+        k_ex._a1_skip = False
+        k_ex._a3_skip = False
+        k_ex._has_nope = False
+        k_ex.debug_compare = False
+        k_ex.eplb_calib_active = False
+        k_ex._cur_real_tokens_t = None
+        k_ex.weights = []
+        k_ex.ops = types.SimpleNamespace(
+            sum_stream=lambda x: (seen_dt.append(x.dtype), x)[1],
+            gather_fp8_stream=None,
+            a1_ulysses_full_nope=object(),
+        )
+        k_ex._rope_tables = lambda *_: (torch.zeros((1, 128)), torch.zeros((1, 128)))
+        k_ex._prepare_valid_tokens = lambda *_: None
+        k_ex._prepare_eplb_calib_tokens = lambda *_: None
+        k_ex._init_nan_trap = lambda **kw: None
+        dec_ex = types.SimpleNamespace(
+            rotary_emb=None,
+            _capture_slots_by_layer={},
+            layers=[types.SimpleNamespace(input_layernorm=lambda x: x)],
+        )
+        out_ex = k_ex.forward(
+            decoder=dec_ex,
+            positions=torch.arange(t_sh_exit * 8, dtype=torch.int32),
+            stream=torch.ones((t_sh_exit * 8, 4), dtype=torch.float32),
+            forward_batch=types.SimpleNamespace(extend_seq_lens=None),
+            exit_last_index=torch.arange(bs_exit, dtype=torch.int32),
+            exit_bf16=True,
+        )
+        assert seen_dt == [exp_dt] and out_ex.dtype == exp_dt

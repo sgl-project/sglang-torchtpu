@@ -4707,11 +4707,16 @@ class MusePrefillKernels(torch.nn.Module):
             in_range = (eff_idx >= t_start) & (eff_idx < t_start + t_shard)
             local_idx = (eff_idx - t_start).clamp(0, t_shard - 1)
             exit_rows = stream_shard.index_select(0, local_idx)
+            bs_exit = exit_last_index.shape[0]
             if (
                 exit_bf16
                 and getattr(self, "_all_layers_on_kernels", False)
                 and exit_rows.dtype != torch.bfloat16
-                and (t_shard < 8192 or exit_last_index.shape[0] > 64)
+                and (
+                    bs_exit >= 256
+                    or t_shard < 8192
+                    or (t_shard == 8192 and bs_exit > 64)
+                )
             ):
                 exit_rows = exit_rows.to(torch.bfloat16)
             local_rows = torch.where(
