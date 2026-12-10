@@ -7714,44 +7714,174 @@ def _run_rpad_vmem_core(
                 def _(bi=b_init):
                     issue(jnp.int32(bi))
 
-            @pl.loop(0, n_blocks)
-            def _block(block):
-                slot = block % num_slots
-                offset = block * max_ring_pages
+            _use_d2_shfp8_kvsplit = (
+                (probe != "nocompute")
+                and (not kv_pack_bd4)
+                and kv_pack_dense2
+                and cfg.shared_fp8_qkpv
+                and cfg.fold_col
+                and cfg.fold_128
+                and (ahead_sh >= 1)
+                and (q_out_head_rows == q_head_rows)
+                and (q_vmem_row is not None)
+                and (q_in_vmem_ref is not None)
+                and (q_deq_vmem_ref is not None)
+                and (q_heads == 1024)
+                and (cfg.sh_sub_chunk > 0)
+                and (max_ring_rows % cfg.sh_sub_chunk == 0)
+                and (max_ring_rows > cfg.sh_sub_chunk)
+            )
+            if _use_d2_shfp8_kvsplit:
+                # Wave-97 (dec-rpa-w97): On TP=8 D2 shfp8 shared64 (q_heads==1024),
+                # keep running (m, l, a) in registers across full KV ring blocks via
+                # lax.fori_loop and interleave K-phase (Q0*K, Q1*K) with V-phase
+                # (sm0 -> V -> PV0, sm1 -> PV1) in 2x-unrolled sub-chunks to overlap
+                # MXU with VPU and reuse K/V tiles across both Q halves (0-ULP).
+                # Guard active_heads <= 512 to a 1-qt fori_loop so partial groups
+                # avoid computing the dead second Q half.
+                sub_w_f = cfg.sh_sub_chunk
+                n_sub_f = max_ring_rows // sub_w_f
+                q_in_0 = q_in_vmem_ref[pl.ds(0, 512), :]
+                q_in_1 = q_in_vmem_ref[pl.ds(512, 512), :]
+                sc_0 = q_deq_vmem_ref[pl.ds(0, 512), :] * jnp.float32(exp2_scale)
+                sc_1 = q_deq_vmem_ref[pl.ds(512, 512), :] * jnp.float32(exp2_scale)
+                l0_sl = pl.ds(head_offset, 512)
+                l1_sl = pl.ds(head_offset + 512, 512)
+                pv_sc_f = jnp.float32(v_scale_val / 448.0)
+                n_full_b = jnp.maximum((end_token - first_page * page_size) // max_ring_rows, 0)
 
-                @pl.when(block + ahead_sh < n_blocks)
-                def _next():
-                    issue(block + ahead_sh)
+                def _softmax_f(s_sub, sc_t, cm):
+                    blk_m_s = _broadcast_minor_128(
+                        jnp.max(_fold128_op(s_sub, jnp.maximum), axis=1, keepdims=True)
+                    )
+                    m_s = jnp.maximum(cm, blk_m_s)
+                    al_s = jnp.exp2((cm - m_s) * sc_t)
+                    be_s = jnp.exp2((blk_m_s - m_s) * sc_t)
+                    p_s, l_s = _exp2_fold_col(s_sub, blk_m_s, sc_t)
+                    p_d = (p_s * jnp.float32(448.0)).astype(jnp.float8_e4m3fn)
+                    return m_s, al_s, be_s, l_s, p_d
 
-                count = jnp.minimum(n_pages - offset, max_ring_pages)
-                wait_fetch_pages(count, slot)
-                if probe == "nocompute":
-                    return
-                valid = end_token - (first_page + offset) * page_size
-
-                @pl.when(valid >= max_ring_rows)
-                def _full_blk():
-                    _accum_shared_or_priv(
-                        q,
-                        head_offset,
-                        slot,
-                        False,
-                        valid,
-                        active_heads=active_heads,
-                        q_exp2_sc=q_exp2_sc,
-                        q_vmem_row=q_vmem_row,
-                        q_heads=q_heads,
-                        q_in_vmem_ref=q_in_vmem_ref,
-                        q_deq_vmem_ref=q_deq_vmem_ref,
+                def _step_pair_d2(slot_i, sub_off, st):
+                    cm0, cl0, ca0, cm1, cl1, ca1 = st
+                    k_s = _bkv_fp8_chunk(slot_i, sub_off, sub_w_f, kind="k", valid_tokens=None)
+                    s0 = jnp.matmul(q_in_0, k_s.T, preferred_element_type=jnp.float32)
+                    s1 = jnp.matmul(q_in_1, k_s.T, preferred_element_type=jnp.float32)
+                    m0, al0, be0, l0, p0 = _softmax_f(s0, sc_0, cm0)
+                    v_s = _bkv_fp8_chunk(slot_i, sub_off, sub_w_f, kind="v", valid_tokens=None)
+                    pv0 = jnp.matmul(p0, v_s, preferred_element_type=jnp.float32)
+                    m1, al1, be1, l1, p1 = _softmax_f(s1, sc_1, cm1)
+                    pv1 = jnp.matmul(p1, v_s, preferred_element_type=jnp.float32)
+                    return (
+                        m0,
+                        cl0 * al0 + l0 * be0,
+                        ca0 * al0 + pv0 * (be0 * pv_sc_f),
+                        m1,
+                        cl1 * al1 + l1 * be1,
+                        ca1 * al1 + pv1 * (be1 * pv_sc_f),
                     )
 
-                @pl.when(valid < max_ring_rows)
-                def _tail_blk():
+                def _run_2qt():
+                    init_f = (
+                        state_vmem_ref[0, l0_sl, :],
+                        state_vmem_ref[1, l0_sl, :],
+                        state_vmem_ref[2, l0_sl, :],
+                        state_vmem_ref[0, l1_sl, :],
+                        state_vmem_ref[1, l1_sl, :],
+                        state_vmem_ref[2, l1_sl, :],
+                    )
+
+                    def _blk_fori_2qt(block, carry):
+                        slot = block % num_slots
+
+                        @pl.when(block + ahead_sh < n_blocks)
+                        def _nxt_2qt():
+                            issue(block + ahead_sh)
+
+                        wait_fetch_pages(jnp.int32(max_ring_pages), slot)
+                        if n_sub_f % 2 == 0:
+
+                            def _sub2(gi, st):
+                                st = _step_pair_d2(slot, (2 * gi) * sub_w_f, st)
+                                return _step_pair_d2(slot, (2 * gi + 1) * sub_w_f, st)
+
+                            return lax.fori_loop(0, n_sub_f // 2, _sub2, carry)
+                        return lax.fori_loop(
+                            0,
+                            n_sub_f,
+                            lambda si, st: _step_pair_d2(slot, si * sub_w_f, st),
+                            carry,
+                        )
+
+                    cm0, cl0, ca0, cm1, cl1, ca1 = lax.fori_loop(0, n_full_b, _blk_fori_2qt, init_f)
+                    state_vmem_ref[0, l0_sl, :] = cm0
+                    state_vmem_ref[1, l0_sl, :] = cl0
+                    state_vmem_ref[2, l0_sl, :] = ca0
+                    state_vmem_ref[0, l1_sl, :] = cm1
+                    state_vmem_ref[1, l1_sl, :] = cl1
+                    state_vmem_ref[2, l1_sl, :] = ca1
+
+                def _run_1qt():
+                    init_1 = (
+                        state_vmem_ref[0, l0_sl, :],
+                        state_vmem_ref[1, l0_sl, :],
+                        state_vmem_ref[2, l0_sl, :],
+                    )
+
+                    def _blk_fori_1qt(block, carry):
+                        slot = block % num_slots
+
+                        @pl.when(block + ahead_sh < n_blocks)
+                        def _nxt_1qt():
+                            issue(block + ahead_sh)
+
+                        wait_fetch_pages(jnp.int32(max_ring_pages), slot)
+
+                        def _sub1(si, st):
+                            cm0, cl0, ca0 = st
+                            sub_off = si * sub_w_f
+                            k_s = _bkv_fp8_chunk(slot, sub_off, sub_w_f, kind="k", valid_tokens=None)
+                            s0 = jnp.matmul(q_in_0, k_s.T, preferred_element_type=jnp.float32)
+                            m0, al0, be0, l0, p0 = _softmax_f(s0, sc_0, cm0)
+                            v_s = _bkv_fp8_chunk(slot, sub_off, sub_w_f, kind="v", valid_tokens=None)
+                            pv0 = jnp.matmul(p0, v_s, preferred_element_type=jnp.float32)
+                            return (
+                                m0,
+                                cl0 * al0 + l0 * be0,
+                                ca0 * al0 + pv0 * (be0 * pv_sc_f),
+                            )
+
+                        return lax.fori_loop(0, n_sub_f, _sub1, carry)
+
+                    cm0, cl0, ca0 = lax.fori_loop(0, n_full_b, _blk_fori_1qt, init_1)
+                    state_vmem_ref[0, l0_sl, :] = cm0
+                    state_vmem_ref[1, l0_sl, :] = cl0
+                    state_vmem_ref[2, l0_sl, :] = ca0
+
+                if active_heads is not None:
+
+                    @pl.when(active_heads > 512)
+                    def _do_2qt():
+                        _run_2qt()
+
+                    @pl.when(active_heads <= 512)
+                    def _do_1qt():
+                        _run_1qt()
+
+                else:
+                    _run_2qt()
+
+                @pl.when(n_full_b < n_blocks)
+                def _tail_d2_shfp8():
+                    slot_t = n_full_b % num_slots
+                    off_t = n_full_b * max_ring_pages
+                    cnt_t = jnp.minimum(n_pages - off_t, max_ring_pages)
+                    wait_fetch_pages(cnt_t, slot_t)
+                    val_t = end_token - (first_page + off_t) * page_size
                     _accum_tail_shared_or_priv(
                         q,
                         head_offset,
-                        slot,
-                        valid,
+                        slot_t,
+                        val_t,
                         active_heads=active_heads,
                         q_exp2_sc=q_exp2_sc,
                         tight_priv=False,
@@ -7760,6 +7890,53 @@ def _run_rpad_vmem_core(
                         q_in_vmem_ref=q_in_vmem_ref,
                         q_deq_vmem_ref=q_deq_vmem_ref,
                     )
+            else:
+                @pl.loop(0, n_blocks)
+                def _block(block):
+                    slot = block % num_slots
+                    offset = block * max_ring_pages
+
+                    @pl.when(block + ahead_sh < n_blocks)
+                    def _next():
+                        issue(block + ahead_sh)
+
+                    count = jnp.minimum(n_pages - offset, max_ring_pages)
+                    wait_fetch_pages(count, slot)
+                    if probe == "nocompute":
+                        return
+                    valid = end_token - (first_page + offset) * page_size
+
+                    @pl.when(valid >= max_ring_rows)
+                    def _full_blk():
+                        _accum_shared_or_priv(
+                            q,
+                            head_offset,
+                            slot,
+                            False,
+                            valid,
+                            active_heads=active_heads,
+                            q_exp2_sc=q_exp2_sc,
+                            q_vmem_row=q_vmem_row,
+                            q_heads=q_heads,
+                            q_in_vmem_ref=q_in_vmem_ref,
+                            q_deq_vmem_ref=q_deq_vmem_ref,
+                        )
+
+                    @pl.when(valid < max_ring_rows)
+                    def _tail_blk():
+                        _accum_tail_shared_or_priv(
+                            q,
+                            head_offset,
+                            slot,
+                            valid,
+                            active_heads=active_heads,
+                            q_exp2_sc=q_exp2_sc,
+                            tight_priv=False,
+                            q_vmem_row=q_vmem_row,
+                            q_heads=q_heads,
+                            q_in_vmem_ref=q_in_vmem_ref,
+                            q_deq_vmem_ref=q_deq_vmem_ref,
+                        )
 
             last_slot = jnp.maximum(n_blocks - 1, 0) % num_slots
             last_loc = jnp.maximum(end_token - first_page * page_size - 1, 0) % max_ring_rows
