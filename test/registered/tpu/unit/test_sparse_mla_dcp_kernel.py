@@ -35,6 +35,7 @@ import numpy as np
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.attention.pallas.mla_sparse.dcp_topk_compact_tc import (
     dcp_topk_compact_tc,
+    dcp_topk_compact_tc_supported,
 )
 from sglang_tpu.attention.pallas.mla_sparse_dcp import (
     compact_left,
@@ -344,8 +345,9 @@ class TestSparseMlaDcpKernel(CustomTestCase):
         from jax.experimental.pallas import tpu as pltpu
 
         if pltpu.get_tpu_info().sparse_core is not None:
-            # Verify compact_left_sc matches compact_left on edge and multi-wave shapes.
-            for rows, width in ((2, 1), (12, 31), (70, 512)):
+            # Verify compact_left_sc matches compact_left on edge, multi-wave,
+            # and W=4096 (where dcp_topk_compact_tc falls back to localize_topk).
+            for rows, width in ((2, 1), (12, 31), (70, 512), (16, 4096)):
                 vals = jnp.asarray(
                     rng.integers(0, 4096, size=(rows, width), dtype=np.int32)
                 )
@@ -384,6 +386,16 @@ class TestSparseMlaDcpKernel(CustomTestCase):
         )
 
     def test_dcp_topk_compact_tc_matches_localize_topk(self):
+        self.assertTrue(
+            dcp_topk_compact_tc_supported(
+                (16, 2176), page_size=_PAGE, dcp_size=8, group=4
+            )
+        )
+        self.assertFalse(
+            dcp_topk_compact_tc_supported(
+                (16, 4096), page_size=_PAGE, dcp_size=8, group=4
+            )
+        )
         rng = np.random.default_rng(77)
         num_tokens, width, kpool, dcp_size = 16, 256, 4, 4
         # Build realistic kpool=4 rows: full 4-token pools + open-pool tail (0..3).
