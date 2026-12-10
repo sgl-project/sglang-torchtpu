@@ -5253,6 +5253,21 @@ def resolve_step_c_rpa_plan(
             cfg_rpa = dataclasses.replace(cfg_rpa, priv_group_size=2, priv_blk_pages=8)
     elif priv_grp > 1:
         cfg_rpa = dataclasses.replace(cfg_rpa, priv_group_size=1, priv_blk_pages=0)
+    if (
+        (not shared_bad)
+        and sh_grp >= 64
+        and kv_pack_dense2
+        and (not k2_fused)
+        and (world_size is None or int(world_size) == 8)
+        and not (cfg_rpa.shared_fp8_qkpv or cfg_rpa.shared_fp8_pv_only)
+        and cfg_rpa.shared_q_tile == 1024
+        and not (raw_toks & {"q1024", "q128", "shq256", "forceq256"})
+    ):
+        # Wave-94 (dec-rpa-w94): on K>2 (not k2_fused) TP=8 D2 !shfp8 shared64 (B>=64),
+        # shared_q_tile=512 keeps sh_sub_chunk=2048 (0-ULP) while cutting -80.5..-90.0 KB
+        # IMEM and winning -103..-1,659 us (-0.47%..-2.58%, 9/9 across 64K..256K x B=64..256),
+        # preserving K=2, shfp8, BD4, and explicit q1024/q128/shq256/forceq256 opt-outs.
+        cfg_rpa = dataclasses.replace(cfg_rpa, shared_q_tile=512)
     return cfg_rpa, one_block_per_seq, bkv_slot_pages, use_grp_vec, True
 
 

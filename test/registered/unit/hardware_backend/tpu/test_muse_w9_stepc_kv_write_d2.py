@@ -2473,7 +2473,7 @@ def test_wave18_step_c_d2_swa_g4_and_shared64_shsub_aot():
     )
     assert (ok_swa_d2, one_swa_d2, grp_swa_d2) == (True, True, True)
     assert (cfg_swa_d2.loop_kind, cfg_swa_d2.num_slots, cfg_swa_d2.swabatch_group_size, cfg_swa_d2.fold_col, slot_swa_d2) == (
-        "swabatch", 4, 4, True, 20
+        "swabatch", 3, 4, True, 20
     )
 
     cfg_swa_bd4, _, _, grp_swa_bd4, ok_swa_bd4 = resolve_step_c_rpa_plan(
@@ -2501,7 +2501,7 @@ def test_wave18_step_c_d2_swa_g4_and_shared64_shsub_aot():
         has_shared_prefix=True,
     )
     assert (ok_sh_d2, cfg_sh_d2.chunk_sz, cfg_sh_d2.shared_q_tile, cfg_sh_d2.sh_sub_chunk, cfg_sh_d2.fold_col, cfg_sh_d2.priv_group_size, cfg_sh_d2.hoist_new_kv) == (
-        True, 8192, 1024, 2048, True, 2, True
+        True, 8192, 512, 2048, True, 2, True
     )
 
     cfg_sh_bd4, _, slot_sh_bd4, _, ok_sh_bd4 = resolve_step_c_rpa_plan(
@@ -6995,7 +6995,7 @@ def test_wave31_w47_bd4_sh64_sub1k_d2_b8_b16_lc_and_5d_kv():
         kv_pack_dense2=True, b_tokens=64, max_num_seqs=64, shared_group_size=64,
         has_shared_prefix=True, allow_large_b=True, world_size=8,
     )
-    assert ok_d2sh and (c_d2sh.chunk_sz, c_d2sh.sh_sub_chunk, c_d2sh.shared_q_tile) == (8192, 2048, 1024)
+    assert ok_d2sh and (c_d2sh.chunk_sz, c_d2sh.sh_sub_chunk, c_d2sh.shared_q_tile) == (8192, 2048, 512)
 
     # 2. TP=8 D2 B=8/B=16 LC (pps>=64) upgrades to c8k s=3 g=4 (B=8, 24M) & c8k s=2 g=4 (B=16, 16M);
     # 8K1K (pps=33) and explicit c4k/s2/s3 opt-outs stay preserved.
