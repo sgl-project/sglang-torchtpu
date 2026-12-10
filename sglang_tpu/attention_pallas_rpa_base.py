@@ -1243,7 +1243,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                 kv_lens = kv_lens + kv_len_bump
             query_width = 1
 
-        max_kv_len: int | None = None
+        max_kv_len = -1
         seq_lens_cpu = getattr(forward_batch, "seq_lens_cpu", None)
         if seq_lens_cpu is not None and bs > 0:
             if isinstance(seq_lens_cpu, list):
@@ -1344,9 +1344,9 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         # req_to_token_pool (e.g. target verify and draft steps): when
         # req_to_token._version and req_pool_indices are unchanged, reuse both
         # CPU and device page_indices in O(bs) without re-gathering or H2D.
-        # max_kv_len is computed from seq_lens_cpu above (None if unavailable).
+        # max_kv_len is computed from seq_lens_cpu above (-1 if unavailable).
         active_pages = pages_per_seq
-        if max_kv_len is not None and not self._is_hybrid_swa:
+        if max_kv_len >= 0 and not self._is_hybrid_swa:
             # +4 page safety margin covers multi-step overlap + MTP draft growth.
             needed_pages = (max_kv_len + page_size - 1) // page_size + 4
             if needed_pages < pages_per_seq:
