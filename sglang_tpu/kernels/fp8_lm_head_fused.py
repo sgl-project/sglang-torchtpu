@@ -794,8 +794,9 @@ def _fp8_lm_head_zsp_kernel(
                 o_ref[rs, cs] = val.astype(o_ref.dtype)
         return jnp.int32(0)
 
-    if n_m == 1:
-        _m_body(jnp.int32(0), jnp.int32(0))
+    if n_m <= 8:
+        for im in range(n_m):
+            _m_body(jnp.int32(im), jnp.int32(0))
     else:
         lax.fori_loop(0, n_m, _m_body, jnp.int32(0))
 
@@ -978,7 +979,7 @@ def _fp8_lm_head_argmax_kernel(
     has_tail_512 = tail_cols == 512
     n_m = b_pad // bm_mxu
     bm_v = 192 if bm_mxu == 384 else min(bm_mxu, 256)
-    pack_bm_v = min(bm_mxu, 32)
+    pack_bm_v = min(bm_mxu, 128)
     n_v = bm_mxu // bm_v
     added_width = local_width - org_vocab_padded_count
 
@@ -1132,8 +1133,9 @@ def _fp8_lm_head_argmax_kernel(
                         best_idx_buf[rs_glob, :] = cur_i
                     return jnp.int32(0)
 
-                if n_m == 1:
-                    _m_step(jnp.int32(0), jnp.int32(0))
+                if n_m <= 4:
+                    for im in range(n_m):
+                        _m_step(jnp.int32(im), jnp.int32(0))
                 else:
                     lax.fori_loop(0, n_m, _m_step, jnp.int32(0))
 
@@ -2667,7 +2669,7 @@ def _fp8_lm_head_gumbel_max_kernel(
         if bm_mxu == 384
         else (256 if bm_mxu == 256 else min(bm_mxu, 64))
     )
-    pack_bm_v = min(bm_mxu, 32)
+    pack_bm_v = min(bm_mxu, 128) if b_pad >= 256 else min(bm_mxu, 64)
     n_v = bm_mxu // bm_v
     added_width = local_width - org_vocab_padded_count
 
@@ -2854,8 +2856,9 @@ def _fp8_lm_head_gumbel_max_kernel(
                         best_idx_buf[rs_glob, :] = cur_i
                     return jnp.int32(0)
 
-                if n_m == 1:
-                    _m_step(jnp.int32(0), jnp.int32(0))
+                if n_m == 1 or n_m == 3:
+                    for im in range(n_m):
+                        _m_step(jnp.int32(im), jnp.int32(0))
                 else:
                     lax.fori_loop(0, n_m, _m_step, jnp.int32(0))
 
