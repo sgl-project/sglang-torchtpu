@@ -875,7 +875,17 @@ def fp8_lm_head_zsp_jax(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=(
-                60 if (m_pad > 1536 and not fp8_act) else (48 if m_pad > 256 else 32)
+                60
+                if (m_pad > 1536 and not fp8_act)
+                else (
+                    24
+                    if ((not out_bf16) and fp8_act and m_pad == 256)
+                    else (
+                        32
+                        if (((not fp8_act) and m_pad <= 1024) or (fp8_act and m_pad in (768, 1024, 2048)))
+                        else 48
+                    )
+                )
             ) * 1024**2,
             disable_bounds_checks=True,
         ),
@@ -1071,7 +1081,7 @@ def _fp8_lm_head_argmax_kernel(
             c_tile = pl.multiple_of(tile_idx * tn, tn)
             cur_sn = (
                 2048
-                if (tn >= 2048 and bm_mxu == 128 and b_pad == 128 and cols_w % 2048 == 0)
+                if (tn >= 2048 and cols_w % 2048 == 0)
                 else (1024 if cols_w % 1024 == 0 else 512)
             )
             cur_subs = cols_w // cur_sn
@@ -1496,7 +1506,7 @@ def _fp8_lm_head_fused_topk64_kernel(
 
         cur_sn = (
             2048
-            if (b_pad == 128 and tn >= 2048 and cols_w % 2048 == 0)
+            if (b_pad >= 32 and tn >= 2048 and cols_w % 2048 == 0)
             else (1024 if (b_pad >= 64 and cols_w % 1024 == 0) else 512)
         )
         cur_subs = cols_w // cur_sn
@@ -2650,9 +2660,9 @@ def _fp8_lm_head_gumbel_max_kernel(
     has_tail_512 = tail_cols == 512
     n_m = b_pad // bm_mxu
     bm_v = (
-        192
+        (384 if x_ref.dtype == jnp.bfloat16 else 192)
         if bm_mxu == 384
-        else (256 if b_pad == 256 else (128 if bm_mxu == 256 else min(bm_mxu, 64)))
+        else (256 if bm_mxu == 256 else min(bm_mxu, 64))
     )
     pack_bm_v = min(bm_mxu, 32)
     n_v = bm_mxu // bm_v
@@ -2786,7 +2796,7 @@ def _fp8_lm_head_gumbel_max_kernel(
             c_tile = pl.multiple_of(tile_idx * tn, tn)
             cur_sn = (
                 2048
-                if (tn >= 2048 and bm_mxu == 128 and b_pad == 128 and cols_w % 2048 == 0)
+                if (tn >= 2048 and cols_w % 2048 == 0)
                 else (1024 if (cols_w % 1024 == 0) else 512)
             )
             cur_subs = cols_w // cur_sn
@@ -2931,7 +2941,11 @@ def fp8_lm_head_gumbel_max_jax(
     bm_mxu = 256 if b_pad == 512 else (b_pad if b_pad in (256, 384) else min(b_pad, 128))
     raw_tn = (
         2048
-        if (local_width >= 20480 and 32 < tokens <= 128 and vp >= 2048)
+        if (
+            (local_width >= 20480 and 32 < tokens <= 128 and vp >= 2048)
+            or (fp8_act and tokens > 256 and vp >= 2048)
+            or ((not fp8_act) and tokens > 384 and local_width >= 20480 and vp >= 2048)
+        )
         else 1024
     ) if tn is None else tn
     eff_tn = _choose_eff_tn_with_tail512(
@@ -3045,7 +3059,14 @@ def fp8_lm_head_distributed_topk_jax(
         if k == 1:
             eff_argmax_tn = (
                 2048
-                if ((not fp8_act) and 64 < x.shape[0] <= 128 and w8k.shape[1] >= 2048)
+                if (
+                    ((not fp8_act) and 64 < x.shape[0] <= 128 and w8k.shape[1] >= 2048)
+                    or (
+                        fp8_act
+                        and (128 < x.shape[0] <= 256 or (x.shape[0] > 384 and local_width >= 20480))
+                        and w8k.shape[1] >= 2048
+                    )
+                )
                 else 1024
             ) if tn is None else tn
             return fp8_lm_head_argmax_jax(
@@ -3068,7 +3089,14 @@ def fp8_lm_head_distributed_topk_jax(
         tp8_large_b = world_size == 8 and x.shape[0] > 32
         eff_tn = (
             2048
-            if (64 < x.shape[0] <= 128 and w8k.shape[1] >= 2048)
+            if (
+                (
+                    64 < x.shape[0] <= 128
+                    or (fp8_act and x.shape[0] >= 256)
+                    or (16 < x.shape[0] <= 32 and world_size == 8)
+                )
+                and w8k.shape[1] >= 2048
+            )
             else (1024 if (fast_topk or small_b_fold or x.shape[0] > 32) else 512)
         ) if tn is None else tn
         eff_tie = False if (fast_topk and k > 1) else exact_tie_break
