@@ -7731,6 +7731,32 @@ def _run_rpad_vmem_core(
                 and (max_ring_rows % cfg.sh_sub_chunk == 0)
                 and (max_ring_rows > cfg.sh_sub_chunk)
             )
+            _bd4_has_sub = (
+                cfg.sh_sub_chunk > 0
+                and (max_ring_rows % cfg.sh_sub_chunk == 0)
+                and max_ring_rows > cfg.sh_sub_chunk
+            )
+            _bd4_sub_w = cfg.sh_sub_chunk if _bd4_has_sub else max_ring_rows
+            _use_bd4_shfp8_2qt_b128 = (
+                (probe != "nocompute")
+                and kv_pack_bd4
+                and cfg.shared_fp8_qkpv
+                and cfg.fold_col
+                and cfg.fold_128
+                and (ahead_sh >= 1)
+                and (max_num_tokens == 128)
+                and (dq == 1)
+                and (q is not None)
+                and (q_vmem_row is None)
+                and (q_out_head_rows == 8)
+                and (q.shape[0] <= cfg.shared_q_tile * 2)
+                and (q.shape[0] >= 32)
+                and ((q.shape[0] // q_head_rows) >= 4)
+                and ((q.shape[0] // q_head_rows) % 2 == 0)
+                and (q_exp2_sc is not None)
+                and ((_bd4_sub_w // 2) >= 128)
+                and (((_bd4_sub_w // 2) % 128) == 0)
+            )
             if _use_d2_shfp8_kvsplit:
                 # Wave-97 (dec-rpa-w97): On TP=8 D2 shfp8 shared64 (q_heads==1024),
                 # keep running (m, l, a) in registers across full KV ring blocks via
@@ -7872,6 +7898,142 @@ def _run_rpad_vmem_core(
 
                 @pl.when(n_full_b < n_blocks)
                 def _tail_d2_shfp8():
+                    slot_t = n_full_b % num_slots
+                    off_t = n_full_b * max_ring_pages
+                    cnt_t = jnp.minimum(n_pages - off_t, max_ring_pages)
+                    wait_fetch_pages(cnt_t, slot_t)
+                    val_t = end_token - (first_page + off_t) * page_size
+                    _accum_tail_shared_or_priv(
+                        q,
+                        head_offset,
+                        slot_t,
+                        val_t,
+                        active_heads=active_heads,
+                        q_exp2_sc=q_exp2_sc,
+                        tight_priv=False,
+                        q_vmem_row=q_vmem_row,
+                        q_heads=q_heads,
+                        q_in_vmem_ref=q_in_vmem_ref,
+                        q_deq_vmem_ref=q_deq_vmem_ref,
+                    )
+            elif _use_bd4_shfp8_2qt_b128:
+                # Wave-99 (dec-rpa-w99): On TP=16 BD4 shfp8 shared64 B==128, split
+                # Q into 2 halves and interleave K-phase (Q0*K, Q1*K) with V-phase
+                # (sm0 -> V -> PV0, sm1 -> PV1) inside @pl.loop(0, n_full_b) while
+                # guarding active_heads <= half to a 1-half fast path (0-ULP).
+                q_s_b = _to_bd4_q(q)
+                n_seq_b = q_s_b.shape[0] // 16
+                out_w_b = n_seq_b * 8
+                n_sq_h = n_seq_b // 2
+                ow_h = out_w_b // 2
+                q_s0, q_s1 = q_s_b[: n_sq_h * 16], q_s_b[n_sq_h * 16 :]
+                sc_0, sc_1 = q_exp2_sc[:ow_h], q_exp2_sc[ow_h:]
+                l0_b = pl.ds(head_offset, ow_h)
+                l1_b = pl.ds(head_offset + ow_h, ow_h)
+                pv_sc_b = jnp.float32(v_scale_val / 448.0)
+                sub_w_b = _bd4_sub_w
+                width_s_b = sub_w_b // 2
+                n_full_b = jnp.maximum((end_token - first_page * page_size) // max_ring_rows, 0)
+                _bd4_half_thr = n_sq_h * q_head_rows
+
+                def _bd4_softmax(s_e, s_o, sc_t, cm):
+                    blk_m = _broadcast_minor_128(
+                        jnp.max(_fold128_op(jnp.maximum(s_e, s_o), jnp.maximum), axis=1, keepdims=True)
+                    )
+                    m_s = jnp.maximum(cm, blk_m)
+                    al_s = jnp.exp2((cm - m_s) * sc_t)
+                    be_s = jnp.exp2((blk_m - m_s) * sc_t)
+                    p_xe, l_xe = _exp2_fold_col(s_e, blk_m, sc_t)
+                    p_xo, l_xo = _exp2_fold_col(s_o, blk_m, sc_t)
+                    p_bd = jnp.concatenate(
+                        [p_xe.reshape(n_sq_h, 8, width_s_b), p_xo.reshape(n_sq_h, 8, width_s_b)],
+                        axis=1,
+                    ).reshape(n_sq_h * 16, width_s_b)
+                    p_dot = (p_bd * jnp.float32(448.0)).astype(jnp.float8_e4m3fn)
+                    return m_s, al_s, be_s, (l_xe + l_xo), p_dot
+
+                def _bd4_pv(p_dot, v_pair):
+                    o_bd = jnp.matmul(p_dot, v_pair, preferred_element_type=jnp.float32).reshape(
+                        n_sq_h, 2, 8, 128
+                    )
+                    o_odd = _roll_lanes_fast(
+                        o_bd[:, 1].reshape(ow_h, 128), 64, interpret_mode=interpret_mode
+                    ).reshape(n_sq_h, 8, 128)
+                    return (o_bd[:, 0] + o_odd).reshape(ow_h, 128)
+
+                def _run_bd4_2h():
+                    @pl.loop(0, n_full_b)
+                    def _blk_bd4_2h(block):
+                        slot = block % num_slots
+
+                        @pl.when(block + ahead_sh < n_blocks)
+                        def _nxt_bn():
+                            issue(block + ahead_sh)
+
+                        wait_fetch_pages(jnp.int32(max_ring_pages), slot)
+                        cm0 = state_vmem_ref[0, l0_b, :]
+                        cl0 = state_vmem_ref[1, l0_b, :]
+                        ca0 = state_vmem_ref[2, l0_b, :]
+                        cm1 = state_vmem_ref[0, l1_b, :]
+                        cl1 = state_vmem_ref[1, l1_b, :]
+                        ca1 = state_vmem_ref[2, l1_b, :]
+                        for sub_off in range(0, max_ring_rows, sub_w_b):
+                            k_pair = _bkv_fp8_chunk(slot, sub_off, sub_w_b, kind="k", valid_tokens=None)
+                            se0, so0 = _bd4_logits_split(q_s0, k_pair, n_sq_h, width_s_b)
+                            se1, so1 = _bd4_logits_split(q_s1, k_pair, n_sq_h, width_s_b)
+                            m0, al0, be0, l0, p0 = _bd4_softmax(se0, so0, sc_0, cm0)
+                            v_pair = _bkv_fp8_chunk(slot, sub_off, sub_w_b, kind="v", valid_tokens=None)
+                            pv0 = _bd4_pv(p0, v_pair)
+                            m1, al1, be1, l1, p1 = _bd4_softmax(se1, so1, sc_1, cm1)
+                            pv1 = _bd4_pv(p1, v_pair)
+                            cm0, cl0, ca0 = m0, cl0 * al0 + l0 * be0, ca0 * al0 + pv0 * (be0 * pv_sc_b)
+                            cm1, cl1, ca1 = m1, cl1 * al1 + l1 * be1, ca1 * al1 + pv1 * (be1 * pv_sc_b)
+                        state_vmem_ref[0, l0_b, :] = cm0
+                        state_vmem_ref[1, l0_b, :] = cl0
+                        state_vmem_ref[2, l0_b, :] = ca0
+                        state_vmem_ref[0, l1_b, :] = cm1
+                        state_vmem_ref[1, l1_b, :] = cl1
+                        state_vmem_ref[2, l1_b, :] = ca1
+
+                def _run_bd4_1h():
+                    @pl.loop(0, n_full_b)
+                    def _blk_bd4_1h(block):
+                        slot = block % num_slots
+
+                        @pl.when(block + ahead_sh < n_blocks)
+                        def _nxt_bn1():
+                            issue(block + ahead_sh)
+
+                        wait_fetch_pages(jnp.int32(max_ring_pages), slot)
+                        cm0 = state_vmem_ref[0, l0_b, :]
+                        cl0 = state_vmem_ref[1, l0_b, :]
+                        ca0 = state_vmem_ref[2, l0_b, :]
+                        for sub_off in range(0, max_ring_rows, sub_w_b):
+                            k_pair = _bkv_fp8_chunk(slot, sub_off, sub_w_b, kind="k", valid_tokens=None)
+                            se0, so0 = _bd4_logits_split(q_s0, k_pair, n_sq_h, width_s_b)
+                            m0, al0, be0, l0, p0 = _bd4_softmax(se0, so0, sc_0, cm0)
+                            v_pair = _bkv_fp8_chunk(slot, sub_off, sub_w_b, kind="v", valid_tokens=None)
+                            pv0 = _bd4_pv(p0, v_pair)
+                            cm0, cl0, ca0 = m0, cl0 * al0 + l0 * be0, ca0 * al0 + pv0 * (be0 * pv_sc_b)
+                        state_vmem_ref[0, l0_b, :] = cm0
+                        state_vmem_ref[1, l0_b, :] = cl0
+                        state_vmem_ref[2, l0_b, :] = ca0
+
+                if active_heads is not None:
+
+                    @pl.when(active_heads > _bd4_half_thr)
+                    def _do_bd4_2h():
+                        _run_bd4_2h()
+
+                    @pl.when(active_heads <= _bd4_half_thr)
+                    def _do_bd4_1h():
+                        _run_bd4_1h()
+
+                else:
+                    _run_bd4_2h()
+
+                @pl.when(n_full_b < n_blocks)
+                def _tail_bd4_shfp8():
                     slot_t = n_full_b % num_slots
                     off_t = n_full_b * max_ring_pages
                     cnt_t = jnp.minimum(n_pages - off_t, max_ring_pages)
