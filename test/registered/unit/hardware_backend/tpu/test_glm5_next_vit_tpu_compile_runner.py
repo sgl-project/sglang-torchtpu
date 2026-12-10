@@ -58,7 +58,7 @@ class _SegmentSdpaBackend(torch.nn.Module):
     def forward(self, q, k, v, bsz, cu_seqlens=None, segment_ids=None, **kwargs):
         del kwargs
         if segment_ids is None:
-            from sglang.srt.layers.attention.vision import _build_tpu_segment_ids
+            from sglang_tpu.attention.vision import _build_tpu_segment_ids
 
             segment_ids = _build_tpu_segment_ids(
                 cu_seqlens, bsz, q.shape[0], flatten_batch=True, device=q.device
@@ -301,8 +301,9 @@ def _tpu_vision_config() -> SimpleNamespace:
 @unittest.skipUnless(_tpu_available(), "requires the TPU platform and a TPU device")
 class TestGlm5NextVitTpuCompileRunnerOnTpu(CustomTestCase):
     def test_compiled_buckets_and_oversize_fallback_on_tpu(self):
-        from sglang.srt.layers.attention.vision import VisionTpuAttention
+        from sglang.srt.layers.attention.vision import QKV_BACKEND_IMPL
         from sglang.srt.models import glm5_next
+        from sglang_tpu.attention.vision import VisionTpuAttention
         from sglang_tpu.graph_runner.tpu_graph_runner import (
             _resolve_fused_op_dispatch,
         )
@@ -356,6 +357,11 @@ class TestGlm5NextVitTpuCompileRunnerOnTpu(CustomTestCase):
                 get_parallel().override(tp_group=None, attn_tp_group=None)
             )
             stack.enter_context(get_flags().dp.override(enabled=False))
+            # The "tpu" vision backend the TPU platform defaults to; init_backend()
+            # registers it in a server.
+            stack.enter_context(
+                patch.dict(QKV_BACKEND_IMPL, {"tpu": VisionTpuAttention})
+            )
 
             # Build under a bf16 default dtype, as the model loader does, rather
             # than casting every parameter: LayerNorm keeps the fp32 weights its
