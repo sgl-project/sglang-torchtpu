@@ -2439,7 +2439,7 @@ def _finalize_topk_prune_and_ag(
                     tk_p,
                     axis_name=axis_name,
                     tiled=False,
-                    xy_torus=True,
+                    xy_torus=(ep_sz_ag != 16),
                     collective_id=29,
                 ).reshape(ep_sz_ag * t_local, topk)
             else:
@@ -2565,7 +2565,7 @@ def _allow_fused_qblock_sortfree_route(
         or pallas_sf_rt < 1
         or not sortfree_prefill
         or compact_local_sort != 1
-        or (ep_size != 16 and not (allow_ep8_t1024 and ep_size == 8 and t_tok == 1024))
+        or (ep_size != 16 and not (allow_ep8_t1024 and ep_size == 8 and t_tok in (1024, 4096)))
         or topk != 8
         or (t_tok == 1024 and not allow_t1024)
         or num_base_local not in (16, 32)
@@ -3273,7 +3273,7 @@ def fused_moe_full_bridge_and_ffn(
                     int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS.get() or 0) >= 2
                     and (ep_size * t_local) > (4096 // max(1, topk))
                 )
-                _ep8_8k_rt = ep_size == 8 and t_local == 1024
+                _ep8_8k_rt = ep_size == 8 and t_local in (1024, 4096)
                 inv_p, _gs_rt, _gst_rt, _trecv_rt, _rc_rt, _ck_rt = (
                     pallas_fused_qblock_sortfree_route(
                         u8_global,
@@ -3295,7 +3295,14 @@ def fused_moe_full_bridge_and_ffn(
                         skip_sentinel_bucket=True,
                         return_rank_cnts=False,
                         bitonic_stage_a=_ep8_8k_rt,
-                        fast_stage_b=(t_local == 1024),
+                        fast_stage_b=(
+                            (t_local == 1024)
+                            or (
+                                ep_size == 16
+                                and t_local in (2048, 4096)
+                                and (num_local_experts % 8) == 0
+                            )
+                        ),
                     )
                 )
                 _pallas_counts_slot[0] = (_gs_rt, _gst_rt, _trecv_rt, _ck_rt)
@@ -3708,7 +3715,7 @@ def fused_moe_full_bridge_and_ffn(
                                 tk_u8_arr.reshape(_c_rows // 16, 128),
                                 axis_name=expert_axis,
                                 tiled=False,
-                                xy_torus=True,
+                                xy_torus=(ep_size != 16),
                                 collective_id=cid,
                             ).reshape(ep_size * _c_rows, topk)
                         return jax.lax.all_gather(
@@ -3871,9 +3878,31 @@ def fused_moe_full_bridge_and_ffn(
                                     t_local=t_local,
                                     topk=topk,
                                 )
-                            global_topk_u8 = jax.lax.all_gather(
-                                local_topk_ids_u8, axis_name=expert_axis, axis=0, tiled=True
-                            )
+                            if (
+                                tkp_cfg is None
+                                and topk == 8
+                                and (t_local * topk) % 128 == 0
+                                and ep_size == 8
+                                and t_local == 2048
+                            ):
+                                from sglang_tpu.kernels.xor1_bridge_all_gather import (
+                                    xor1_bridge_all_gather,
+                                )
+
+                                global_topk_u8 = xor1_bridge_all_gather(
+                                    local_topk_ids_u8.reshape(-1, 128),
+                                    axis_name=expert_axis,
+                                    tiled=False,
+                                    xy_torus=True,
+                                    collective_id=29,
+                                ).reshape(ep_size * t_local, topk)
+                            else:
+                                global_topk_u8 = jax.lax.all_gather(
+                                    local_topk_ids_u8,
+                                    axis_name=expert_axis,
+                                    axis=0,
+                                    tiled=True,
+                                )
                         ag_c = _moe_b2_all_gather_local(i8_c)
                         ag_chunks.append((off, ck, ag_c, sc_c))
                         off += ck
@@ -5409,6 +5438,7 @@ def fused_moe_full_bridge_and_ffn(
                                 quantum=_h_tile_m,
                                 eff_hoist_routing=eff_hoist_routing,
                                 check_smem_fb_rep_cap=True,
+                                allow_ep8_t1024=True,
                             ):
                                 from .routing_pallas import (
                                     pallas_fused_qblock_sortfree_route,
@@ -5463,6 +5493,7 @@ def fused_moe_full_bridge_and_ffn(
                                         compact_rotate_rs=_rot_ck,
                                         skip_sentinel_bucket=True,
                                         return_rank_cnts=False,
+                                        bitonic_stage_a=(ep_size == 8 and c_tok_k == 4096),
                                     )
                                 )
                                 _tok_ids_f = jnp.arange(
@@ -5592,17 +5623,29 @@ def fused_moe_full_bridge_and_ffn(
                         _ov_out_dt = _ov_shape_s.dtype
                         _ov_tail_sh = _ov_shape_s.shape[1:]
 
-                        # Pre-compute chunk routing under AG_0's wait before GMM_0.
-                        _pre_routes = [
-                            _prep_route_chunk(_pc[1], _pc[2], _pc[3], _pc[6], _pc[7])
-                            for _pc in _w82_half_payload
-                        ]
                         _w85_gmm_outs = []
                         _n_pkts = len(_w82_half_payload)
+                        _lazy_rt = bool(ep_size >= 16 and _n_pkts == 2 and t_local == 4096)
+                        if _lazy_rt:
+                            # Compute chunk 0 routing under AG_0's wait; defer chunk 1 until after GMM_0.
+                            _p0_rt = _w82_half_payload[0]
+                            _rt_cur = _prep_route_chunk(
+                                _p0_rt[1], _p0_rt[2], _p0_rt[3], _p0_rt[6], _p0_rt[7]
+                            )
+                            _pre_routes = None
+                        else:
+                            # Pre-compute chunk routing under AG_0's wait before GMM_0.
+                            _pre_routes = [
+                                _prep_route_chunk(_pc[1], _pc[2], _pc[3], _pc[6], _pc[7])
+                                for _pc in _w82_half_payload
+                            ]
+                            _rt_cur = None
                         _ag_cur = _w82_half_payload[0][0]
                         for _ci in range(_n_pkts):
                             _pc = _w82_half_payload[_ci]
-                            _tw_m, _gids, _lids, _trecv, _precomp, _cm, _act, _inv = _pre_routes[_ci]
+                            _tw_m, _gids, _lids, _trecv, _precomp, _cm, _act, _inv = (
+                                _rt_cur if _lazy_rt else _pre_routes[_ci]
+                            )
                             _hs_c = _ag_cur.reshape(ep_size * _pc[7], k_grp, 128)
                             _out_c, _inv_c = _exec_mc_chunk(
                                 _hs_c, _tw_m, _gids, _lids, _trecv, _precomp, _cm, None, _act, _inv,
@@ -5627,6 +5670,10 @@ def fused_moe_full_bridge_and_ffn(
                                         (_out_c, _inv_c, _tw_m, _np[0])
                                     )
                                 _w85_gmm_outs[-1] = (_out_c, _inv_c, _tw_m, _pc[5], _pc[6], _pc[7])
+                                if _lazy_rt:
+                                    _rt_cur = _prep_route_chunk(
+                                        _np[1], _np[2], _np[3], _np[6], _np[7]
+                                    )
 
                         local_topk_weights = jnp.concatenate([x[2] for x in _w85_gmm_outs], axis=0)
                         raw_local_topk_ids = jnp.concatenate(
