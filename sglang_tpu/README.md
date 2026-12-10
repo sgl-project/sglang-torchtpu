@@ -122,7 +122,7 @@ role, and both HiCache write policies are supported. The decode keeps pushed
 branches only; it does not cache its own generation requests.
 
 Enable HiCache on both roles with `--enable-hierarchical-cache
---hicache-io-backend raiden` and decode radix caching with
+--hicache-io-backend tpu-sync` and decode radix caching with
 `--disaggregation-decode-enable-radix-cache`, then set one switch on both
 roles:
 
@@ -135,7 +135,7 @@ stops at start, naming the setting, with: a GDN/Mamba model, the unified KV
 pool, pipeline parallelism (`--pp-size` above 1) or the Raiden pipeline
 transfer, context or data parallelism,
 speculative decoding, `--sleep-on-idle`, a transfer or HiCache I/O backend
-other than raiden, an
+other than `tpu-sync`, an
 L3 storage backend, HiCache or the radix cache off, the Rust radix tree, or a
 tpu-sync build without the host-to-host read API
 ([google/tpu-sync@32568d35](https://github.com/google/tpu-sync/commit/32568d35)

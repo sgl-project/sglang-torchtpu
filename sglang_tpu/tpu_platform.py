@@ -25,6 +25,8 @@ from sglang.srt.platforms.interface import SRTPlatform
 from sglang_tpu import dp_replicas, shared_slice
 from sglang_tpu._logging import get_logger
 from sglang_tpu.tpu_dma_hicache import (
+    TPU_HICACHE_IO_BACKEND,
+    canonical_tpu_dma_hicache_backend,
     is_tpu_dma_hicache_backend,
     tpu_dma_hicache_backends,
 )
@@ -47,6 +49,7 @@ _ReplicaGroupCoordinator = LazyImport(
 _resolving_view = LazyImport("sglang.srt.arg_groups.overrides", "resolving_view")
 
 _TPU_DISAGG_BACKEND_RESOLUTION_SOURCE = "tpu.disaggregation_transfer_backend"
+_TPU_HICACHE_IO_BACKEND_RESOLUTION_SOURCE = "tpu.hicache_io_backend"
 
 
 def _resolve_tpu_disagg_transfer_backend(server_args: ServerArgs) -> None:
@@ -129,6 +132,75 @@ def _resolve_tpu_pd_transfer_backend_hook(server_args, previous):
     cfg = _resolving_view(server_args)
     if cfg.device == "tpu":
         _resolve_tpu_disagg_transfer_backend(server_args)
+    previous(server_args)
+
+
+def _resolve_tpu_hicache_io_backend(server_args: ServerArgs) -> None:
+    """Resolve ``hicache_io_backend`` to ``tpu-sync`` on TPU.
+
+    - ``tpu-sync``, ``torch_tpu``, and custom registered TPU DMA backends run
+      without a warning.
+    - ``raiden`` is a deprecated alias that warns and maps to ``tpu-sync``.
+    - ``tpu`` is not a valid TPU HiCache IO backend and raises ``ValueError``.
+    - When HiCache or a TPU host pool is active, SGLang's global ``kernel``
+      default (when the flag is omitted) logs a warning and defaults to
+      ``tpu-sync``.
+    - Any other explicit or custom backend is preserved untouched.
+    """
+    from sglang.srt.arg_groups.overrides import (
+        declare_resolution,
+        resolving_view,
+    )
+
+    cfg = resolving_view(server_args)
+    backend = cfg.hicache_io_backend
+    if backend == TPU_HICACHE_IO_BACKEND:
+        return
+    if backend == "raiden":
+        logger.warning(
+            "--hicache-io-backend 'raiden' is deprecated; use "
+            "'--hicache-io-backend %s' instead.",
+            TPU_HICACHE_IO_BACKEND,
+        )
+        declare_resolution(
+            server_args,
+            _TPU_HICACHE_IO_BACKEND_RESOLUTION_SOURCE,
+            hicache_io_backend=TPU_HICACHE_IO_BACKEND,
+        )
+        return
+    if backend == "tpu":
+        raise ValueError(
+            "--hicache-io-backend 'tpu' is not supported on TPU; use "
+            f"'--hicache-io-backend {TPU_HICACHE_IO_BACKEND}' or 'torch_tpu'."
+        )
+    if backend == "torch_tpu" or is_tpu_dma_hicache_backend(backend):
+        return
+    hicache_active = (
+        getattr(cfg, "enable_hierarchical_cache", False)
+        or getattr(cfg, "disaggregation_decode_enable_offload_kvcache", False)
+        or getattr(cfg, "disaggregation_decode_retraction_backup", None) == "host_pool"
+    )
+    if not hicache_active or backend != "kernel":
+        return
+    logger.warning(
+        "--hicache-io-backend %r is not supported on TPU; defaulting to '%s'. "
+        "Pass '--hicache-io-backend %s' explicitly.",
+        backend,
+        TPU_HICACHE_IO_BACKEND,
+        TPU_HICACHE_IO_BACKEND,
+    )
+    declare_resolution(
+        server_args,
+        _TPU_HICACHE_IO_BACKEND_RESOLUTION_SOURCE,
+        hicache_io_backend=TPU_HICACHE_IO_BACKEND,
+    )
+
+
+@register_resolution_hook("handle_hicache")
+def _resolve_tpu_hicache_io_backend_hook(server_args, previous):
+    cfg = _resolving_view(server_args)
+    if cfg.device == "tpu":
+        _resolve_tpu_hicache_io_backend(server_args)
     previous(server_args)
 
 
@@ -269,7 +341,7 @@ def _check_block_major_supported(server_args) -> None:
         _check_block_major_disaggregation(cfg)
     if cfg.enable_hierarchical_cache and cfg.hicache_io_backend == "torch_tpu":
         raise ValueError(
-            "SGLANG_TPU_USE_BLOCK_MAJOR_KV supports KV offload over the raiden "
+            "SGLANG_TPU_USE_BLOCK_MAJOR_KV supports KV offload over the tpu-sync "
             "HiCache backend only; got --hicache-io-backend "
             f"{cfg.hicache_io_backend!r}."
         )
@@ -591,7 +663,11 @@ def validate_kv_offload_pools(
         )
 
     pool_cls = _mha_kv_pool_cls(attention_backend)
-    if io_backend not in getattr(pool_cls, "kv_offload_io_backends", ()):
+    pool_io_backends = {
+        canonical_tpu_dma_hicache_backend(b)
+        for b in getattr(pool_cls, "kv_offload_io_backends", ())
+    }
+    if canonical_tpu_dma_hicache_backend(io_backend) not in pool_io_backends:
         raise ValueError(
             f"{io_backend} KV offloading does not support the "
             f"{pool_cls.__name__} KV pool of attention backend "
@@ -1464,6 +1540,9 @@ class TpuSRTPlatform(SRTPlatform):
                 server_args, "tpu.apply_server_args_defaults", mem_fraction_static=0.40
             )
 
+        # Resolve --hicache-io-backend before pinning req_to_token on host so
+        # defaulted or aliased TPU HiCache configs still pin it.
+        _resolve_tpu_hicache_io_backend(server_args)
         # A TPU DMA backend's load-back keeps the reloaded prefix's slot indices
         # on CPU (TpuDMAHiCacheController.load), so req_to_token must stay
         # host-resident: a device-resident req_to_token would put the other

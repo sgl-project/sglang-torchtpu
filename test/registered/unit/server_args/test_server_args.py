@@ -3476,17 +3476,21 @@ class TestHiCacheArgs(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "hybrid sliding-window"):
             handle_hicache(args)
 
-    def test_raiden_io_backend_accepts_hybrid_swa(self):
-        # raiden builds one host pool + engine per SWAKVPool sub-pool, so the
-        # hybrid combination is admitted.
-        args = self._make_tpu_offload_args("raiden", is_hybrid_swa=True)
-        handle_hicache(args)
-        self.assertEqual(args.hicache_io_backend, "raiden")
+    def test_tpu_sync_io_backend_accepts_hybrid_swa(self):
+        # tpu-sync (and its deprecated alias raiden) builds one host pool +
+        # engine per SWAKVPool sub-pool, so the hybrid combination is admitted.
+        for io_backend in ("tpu-sync", "raiden"):
+            with self.subTest(io_backend=io_backend):
+                args = self._make_tpu_offload_args(io_backend, is_hybrid_swa=True)
+                handle_hicache(args)
+                self.assertEqual(args.hicache_io_backend, io_backend)
 
     def test_tpu_io_backend_accepts_non_hybrid(self):
-        args = self._make_tpu_offload_args("raiden", is_hybrid_swa=False)
-        handle_hicache(args)
-        self.assertEqual(args.hicache_io_backend, "raiden")
+        for io_backend in ("tpu-sync", "raiden"):
+            with self.subTest(io_backend=io_backend):
+                args = self._make_tpu_offload_args(io_backend, is_hybrid_swa=False)
+                handle_hicache(args)
+                self.assertEqual(args.hicache_io_backend, io_backend)
 
     def test_tpu_io_backend_follows_kv_pool(self):
         # Offload support is read from the KV pool class the base backend
@@ -3540,7 +3544,7 @@ class TestHiCacheArgs(CustomTestCase):
         ):
             check("raiden", "oot_backend")
             check("torch_tpu", "oot_backend", message="RaidenOnlyPool")
-            for io_backend in ("raiden", "torch_tpu"):
+            for io_backend in ("tpu-sync", "raiden", "torch_tpu"):
                 check(io_backend, "pallas_tpu_rpa_v3")
                 check(io_backend, "pallas_tpu_rpa_batched")
                 check(io_backend, "pallas_tpu_rpa_batched", seq_along_lane=True)
@@ -3631,15 +3635,17 @@ class TestHiCacheArgs(CustomTestCase):
             handle_cache_compatibility(args)
 
     def test_tpu_host_pool_retraction_accepts_coherent_hicache_config(self):
-        args = self._make_args(
-            device="tpu",
-            disaggregation_mode="decode",
-            disaggregation_decode_retraction_backup="host_pool",
-            hicache_io_backend="raiden",
-            hicache_mem_layout="page_first_fused",
-        )
+        for io_backend in ("tpu-sync", "raiden"):
+            with self.subTest(io_backend=io_backend):
+                args = self._make_args(
+                    device="tpu",
+                    disaggregation_mode="decode",
+                    disaggregation_decode_retraction_backup="host_pool",
+                    hicache_io_backend=io_backend,
+                    hicache_mem_layout="page_first_fused",
+                )
 
-        handle_cache_compatibility(args)
+                handle_cache_compatibility(args)
 
 
 class TestNgramExternalSamArgs(CustomTestCase):

@@ -35,6 +35,7 @@ from sglang.srt.mem_cache.memory_pool import (
     get_tensor_size_bytes,
 )
 from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.tpu_dma_hicache import TPU_HICACHE_IO_BACKEND
 
 logger = logging.getLogger(__name__)
 
@@ -896,9 +897,9 @@ class TpuBlockMajorMHATokenToKVPool(TpuFusedMHATokenToKVPool):
     ``kv_buffer`` holds strided per-layer slices for queries only.
     """
 
-    # raiden moves a bundle row by its dim-0 block id; torch_tpu's host pool
-    # reads the pool layer by layer, which the bundle does not offer.
-    kv_offload_io_backends: frozenset[str] = frozenset({"raiden"})
+    # tpu-sync (Raiden) moves a bundle row by its dim-0 block id; torch_tpu's
+    # host pool reads the pool layer by layer, which the bundle does not offer.
+    kv_offload_io_backends: frozenset[str] = frozenset({TPU_HICACHE_IO_BACKEND})
 
     def kv_pool_layout(self) -> str:
         return BLOCK_MAJOR
@@ -1799,8 +1800,8 @@ class TpuDcpSplitMLATokenToKVPool(TpuSplitMLATokenToKVPool):
         return get_parallel().attn_dcp_size
 
 
-# raiden copies whole pages by their dim-0 block id, so it serves any
-# page-major pool exposing page_buffers.
+# tpu-sync (Raiden) copies whole pages by their dim-0 block id, so it serves
+# any page-major pool exposing page_buffers.
 register_hicache_io_backend_pools(
-    "raiden", TpuFusedMHATokenToKVPool, TpuSeqAlongLaneKVPool
+    TPU_HICACHE_IO_BACKEND, TpuFusedMHATokenToKVPool, TpuSeqAlongLaneKVPool
 )

@@ -125,11 +125,13 @@ class TestBlockMajorLayout(CustomTestCase):
         self.assertEqual(lens, [bm.kv_bundle.nbytes])
         self.assertEqual(item_lens, [bm.kv_bundle[0].nbytes])
 
-    def test_offload_backends_are_raiden_only(self):
+    def test_offload_backends_are_tpu_sync_only(self):
         self.assertEqual(
-            TpuBlockMajorMHATokenToKVPool.kv_offload_io_backends, frozenset({"raiden"})
+            TpuBlockMajorMHATokenToKVPool.kv_offload_io_backends,
+            frozenset({"tpu-sync"}),
         )
         self.assertIn("torch_tpu", TpuFusedMHATokenToKVPool.kv_offload_io_backends)
+        self.assertIn("tpu-sync", TpuFusedMHATokenToKVPool.kv_offload_io_backends)
 
     def test_get_state_round_trip_carries_layer_indices(self):
         """The compiled forward donates every state tensor and swaps in the
@@ -386,6 +388,7 @@ class TestBlockMajorStartupCheck(CustomTestCase):
         self._check(
             disaggregation_mode="decode", disaggregation_transfer_backend="raiden"
         )
+        self._check(enable_hierarchical_cache=True, hicache_io_backend="tpu-sync")
         self._check(enable_hierarchical_cache=True, hicache_io_backend="raiden")
 
     def test_platform_hook_runs_the_check(self):
