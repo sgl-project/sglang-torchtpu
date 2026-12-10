@@ -5046,7 +5046,7 @@ def _tp16_parallel_xyz_ag(
     other_c0 = pl.multiple_of(other_side * half_h, 128)
     chip_r0 = pl.multiple_of(chip * r_pair, _ag_ral)
 
-    bm = _pick_strip(r_pair, 32)
+    bm = _pick_strip(r_pair, 64)
     # Cyclic axis schedules: z-slab X->Y->Z (in-place), y-slab Y->Z->X, x-slab Z->X->Y.
     q_y = (cx << jnp.int32(2)) | (cz << jnp.int32(1)) | cy
     q_x = (cy << jnp.int32(2)) | (cx << jnp.int32(1)) | cz
@@ -5094,7 +5094,7 @@ def _tp16_parallel_xyz_ag(
         slab_y = out_full_ref.at[:, pl.ds(pl.multiple_of(other_c0 + off_y_c, 128), w_y)]
         slab_x = out_full_ref.at[:, pl.ds(pl.multiple_of(other_c0 + off_x_c, 128), w_x)]
 
-        max_step = 1024 if r_pair <= 16 else 512
+        max_step = 1024 if r_pair <= 32 else 512
         spans_z = _tile_spans(w_z, max_step)
         spans_y = _tile_spans(w_y, max_step)
         spans_x = _tile_spans(w_x, max_step)
@@ -7534,7 +7534,7 @@ def _run_chip_b1_vmem_core(
             ffn_pair_buf[:, c_oth] = rt.astype(jnp.bfloat16)
     elif r_pair <= 64:
         c_blk = min(half, 1024 if r_pair <= 16 else 512)
-        h_blk = min(hidden, 1024 if r_pair <= 16 else 512)
+        h_blk = min(hidden, 1024 if r_pair <= 32 else 512)
         own_sq = _reduce_range_step(
             half,
             c_blk,
@@ -9318,7 +9318,7 @@ def _run_chip_sharded_post_fast_core(
                 ng = next_in_gain_ref[0:1, c_sl]
                 nn = (sv * ng) * inv_n if next_in_scale_input else (sv * inv_n) * ng
                 next_in_pair[:, c_sl] = nn.astype(jnp.bfloat16)
-    elif (r_pair <= 32 or r_pair in (48, 64)) and (not next_in_fp8 or r_pair % 32 == 0):
+    elif (r_pair <= 32 or r_pair in (48, 64, 96)) and (not next_in_fp8 or r_pair % 32 == 0):
         col_blk_epi = 1024 if r_pair <= 32 else 512
         half_spans = _tile_spans(half_h, col_blk_epi)
 
@@ -9528,6 +9528,7 @@ def _select_b2_qkv_d2d2_overlap(
     w_gate_buf,
     s_buf,
     interpret_mode: bool,
+    prestarted_w_qkv_dma: bool = False,
 ):
     """Select half-K ``W_qkv`` overlap under ``op_d2d2`` -> ``(vmem_cols, bm, tn)``.
 
@@ -9559,9 +9560,26 @@ def _select_b2_qkv_d2d2_overlap(
     ):
         return 0, 0, 0
     bm = (
-        96
-        if r_pair in (48, 96)
-        else _pick_strip(rows, 32 if r_pair == 16 else (64 if r_pair == 32 else 128))
+        192
+        if r_pair == 96
+        else (
+            96
+            if r_pair == 48
+            else _pick_strip(
+                rows,
+                64
+                if (
+                    r_pair == 16
+                    or (
+                        r_pair == 32
+                        and world_size == 8
+                        and (not prestarted_w_qkv_dma)
+                        and next_in_vmem.dtype != jnp.bfloat16
+                    )
+                )
+                else 128,
+            )
+        )
     )
     tn = 256
     r_sub = r_pair // 2
@@ -9773,6 +9791,7 @@ def _run_chip_b2_vmem_core(
         w_gate_buf=w_gate_buf,
         s_buf=s_buf,
         interpret_mode=interpret_mode,
+        prestarted_w_qkv_dma=prestarted_w_qkv_dma,
     )
     _disjoint_refs = (
         next_in_vmem, qkv_dst, gate_dst, w_qkv_buf, w_gate_buf, s_buf, post_pair_full,
@@ -9872,7 +9891,7 @@ def _run_chip_b2_vmem_core(
     use_xk_pair = (
         world_size in (8, 16)
         and next_in_is_packed_3d
-        and rows == 64
+        and rows in (64, 128, 384)
         and not interpret_mode
         and vmem_ov_cols == 0
         and not can_ov_gate
@@ -9984,9 +10003,44 @@ def _run_chip_b2_vmem_core(
         _fori_range_step(rows, bm_qkv_b2, _trail_qkv_row, compact_imem=(compact_imem or r_pair in (64, 128)), align=16)
     elif use_xk_pair:
         _dma_wait(w_gate_buf, w_gate_sem.at[0])
-        xk_chunks, n_t3d, kt3d, k_st3d = _unpack_xk_chunks()
-        _dot_with_xk_chunks(xk_chunks, n_t3d, kt3d, k_st3d, w_qkv_buf, next_s_qkv_ref, qkv_dst, qkv_cols)
-        _dot_with_xk_chunks(xk_chunks, n_t3d, kt3d, k_st3d, w_gate_buf, next_s_gate_ref, gate_dst, gate_cols)
+        if rows <= 128:
+            xk_chunks, n_t3d, kt3d, k_st3d = _unpack_xk_chunks()
+            _dot_with_xk_chunks(xk_chunks, n_t3d, kt3d, k_st3d, w_qkv_buf, next_s_qkv_ref, qkv_dst, qkv_cols)
+            _dot_with_xk_chunks(xk_chunks, n_t3d, kt3d, k_st3d, w_gate_buf, next_s_gate_ref, gate_dst, gate_cols)
+        else:
+            from jax.experimental import pallas as pl
+
+            n_t3d = next_in_vmem.shape[1]
+            kt3d = 4 if (n_t3d % 4 == 0) else (2 if (n_t3d % 2 == 0) else 1)
+            k_st3d = kt3d * 512
+
+            def _xk_strip_128(r0):
+                rs = pl.ds(r0, 128)
+                xk_c = [
+                    pltpu.bitcast(next_in_vmem[rs, pl.ds(t0, kt3d), :], jnp.float8_e4m3fn).reshape(
+                        128, k_st3d
+                    )
+                    for t0 in range(0, n_t3d, kt3d)
+                ]
+                for w_b, s_r, d_r, nc in (
+                    (w_qkv_buf, next_s_qkv_ref, qkv_dst, qkv_cols),
+                    (w_gate_buf, next_s_gate_ref, gate_dst, gate_cols),
+                ):
+                    cn = 0
+                    while cn < nc:
+                        cw = min(256, nc - cn)
+                        c_sl = pl.ds(cn, cw)
+                        acc = jnp.zeros((128, cw), dtype=jnp.float32)
+                        for ti, t0 in enumerate(range(0, n_t3d, kt3d)):
+                            acc = acc + jnp.dot(
+                                xk_c[ti],
+                                w_b[pl.ds(t0 * 512, k_st3d), c_sl],
+                                preferred_element_type=jnp.float32,
+                            )
+                        d_r[rs, c_sl] = (acc * _col_scale_2d(s_r, c_sl, cw)).astype(d_r.dtype)
+                        cn += cw
+
+            _fori_range_step(rows, 128, _xk_strip_128, compact_imem=compact_imem, align=8)
     elif use_xk_cache and qkv_cols >= 1024 and qkv_cols % 128 == 0:
         xk_chunks_q, n_t3d_q, kt3d_q, k_st3d_q = _unpack_xk_chunks()
         _dot_with_xk_chunks(xk_chunks_q, n_t3d_q, kt3d_q, k_st3d_q, w_qkv_buf, next_s_qkv_ref, qkv_dst, qkv_cols)
