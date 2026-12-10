@@ -511,6 +511,13 @@ class HeliosScheduler:
 
         if order == 1:
             rhos_c = torch.full((1,), 0.5, dtype=x.dtype, device=device)
+        elif order == 2:
+            # R = [[1, 1], [rk, 1]], solved in closed form (Cramer's rule):
+            # elementwise ops only, no linalg solve on the device.
+            rk = rks[0]
+            det = 1 - rk
+            rhos_c = torch.stack([(b[0] - b[1]) / det, (b[1] - rk * b[0]) / det])
+            rhos_c = rhos_c.to(device=device, dtype=x.dtype)
         else:
             rhos_c = torch.linalg.solve_ex(R, b).result.to(device).to(x.dtype)
 
