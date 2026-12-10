@@ -54,6 +54,7 @@ The tables below are the short view. The sections that follow give per-row topol
 | Qwen-Image-2.1 (diffusion) | bf16 | 1 chip, 1 host | Experimental |
 | VDN-H3, JoyAI-Echo, LTX-2.3, LTX-2.5 (diffusion) | bf16 | 1 host | Experimental |
 | HunyuanImage-3.0-Instruct (diffusion) | bf16 | 1 host | Experimental |
+| Kandinsky 6.0 Pro-distill (diffusion) | bf16 | 1 host | Experimental |
 
 ### Features
 
@@ -128,6 +129,7 @@ All kernels are tuned for TPU7x. The Pallas kernels check for TPU v4 or newer, b
 | LTX-2.3 (diffusion) | bf16 | 1 host (Ulysses 8) | **Experimental** | Text- and image-to-video with audio (one-stage `LTX2Pipeline`), materialized through its model overlay. Pallas splash attention, torch.compile. Launch script in [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
 | LTX-2.5 (diffusion) | bf16 | 1 host (Ulysses 8) | **Experimental** | Text- and image-to-video with audio; distilled and unguided, 8 steps. Pallas splash attention, torch.compile. Launch script in [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
 | HunyuanImage-3.0-Instruct (diffusion) | bf16 | 1 host (TP 8) | **Experimental** | 80B MoE transformer (13B active), text-to-image and reference-image editing. Experts on the Pallas fused MoE, tensor parallelism over the 8 cores. Launch script in [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
+| Kandinsky 6.0 Pro-distill (diffusion) | bf16 | 1 host (Ulysses 8) | **Experimental** | Text or image to video with audio. Pallas splash attention, per-block torch.compile with one program for every prompt length. Launch script in [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
 | Llama, Qwen3 dense (other sizes), Qwen3-MoE (other sizes), Kimi-Linear | — | — | **Experimental** | Generic TPU path with no model-specific test. |
 
 ## Features
