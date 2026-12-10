@@ -51,7 +51,14 @@ _SERVER["runtime_env"]["SGLANG_TPU_CHECK_RECOMPILATION"] = "1"
 GROUP = deepcopy(PD_SINGLEHOST_GROUP)
 # Attention DP over the host's eight chips. The MTP draft shares the target's
 # lm_head and runs in a worker's attention-TP group, so the head follows it.
-_ATTN_DP = {"dp_size": 8, "enable_dp_attention": True, "enable_dp_lm_head": True}
+# Attention DP compiles through the whole-model fallback; the direct tracer is
+# not validated on it, so it keeps the Dynamo tracer it was brought up on.
+_ATTN_DP = {
+    "dp_size": 8,
+    "enable_dp_attention": True,
+    "enable_dp_lm_head": True,
+    "tpu_compile_tracer": "dynamo",
+}
 
 
 def roles(*, prefill_dp: bool = False, decode_dp: bool = False):
