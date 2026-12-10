@@ -5756,11 +5756,11 @@ class TestMuseW24PreShort(unittest.TestCase):
                 (mesh16, sh16, 16, 8, 1, 192, "pallas_a1_1way_all_off0_h192_tm192_rpal"),
                 (mesh16, sh16, 16, 8, 1, 320, "pallas_a1_1way_all_off0_h320_tm320_sm160_rpal"),
                 (mesh16, sh16, 16, 8, 1, 640, "pallas_a1_1way_all_off0_h640_tm640_sm128_rpal"),
-                (mesh16, sh16, 16, 8, 1, 1280, "pallas_a1_1way_all_off0_h1280_tm1280_sm128_rpal"),
+                (mesh16, sh16, 16, 8, 1, 1280, "pallas_a1_1way_all_off0_h1280_tm1280_sm256_rpal"),
                 (mesh16, sh16, 16, 8, 1, 1536, "pallas_a1_1way_all_off0_h1536_tm1536_sm256_rpal"),
                 (mesh16, sh16, 16, 8, 1, 1792, "pallas_a1_1way_all_off0_h1792_tm896_sm128_rpal"),
-                (mesh16, sh16, 16, 8, 1, 2560, "pallas_a1_1way_all_off0_h2560_tm1280_sm128_rpal"),
-                (mesh8, sh8, 8, 16, 2, 192, "pallas_a1_1way_all_off0_h192_tm192_sm96_rpal"),
+                (mesh16, sh16, 16, 8, 1, 2560, "pallas_a1_1way_all_off0_h2560_tm1280_sm256_rpal"),
+                (mesh8, sh8, 8, 16, 2, 192, "pallas_a1_1way_all_off0_h192_tm192_rpal"),
                 (mesh8, sh8, 8, 16, 2, 320, "pallas_a1_1way_all_off0_h320_tm320_sm160_rpal"),
                 (mesh8, sh8, 8, 16, 2, 640, "pallas_a1_1way_all_off0_h640_tm640_sm128_rpal"),
                 (mesh8, sh8, 8, 16, 2, 1536, "pallas_a1_1way_all_off0_h1536_tm768_sm128_rpal"),
@@ -6253,14 +6253,14 @@ class TestMuseW24PreShort(unittest.TestCase):
             # 1. pallas_pack_ulysses_kv_for_rpa TPU7x AOT contracts
             for c_tok, h_kv, tm_arg, exp_name in (
                 (4096, 1, 512, "pallas_pack_ulysses_kv_rpa_c4096_kv128_tm2048"),
-                (8192, 1, 512, "pallas_pack_ulysses_kv_rpa_c8192_kv128_tm2048"),
+                (8192, 1, 512, "pallas_pack_ulysses_kv_rpa_c8192_kv128_tm4096"),
                 (32768, 1, 1024, "pallas_pack_ulysses_kv_rpa_c32768_kv128_tm8192"),
                 (65536, 1, 1024, "pallas_pack_ulysses_kv_rpa_c65536_kv128_tm8192"),
                 (131072, 1, 1024, "pallas_pack_ulysses_kv_rpa_c131072_kv128_tm8192"),
                 (8192, 2, 512, "pallas_pack_ulysses_kv_rpa_c8192_kv256_tm4096"),
                 (32768, 2, 1024, "pallas_pack_ulysses_kv_rpa_c32768_kv256_tm4096"),
                 (65536, 2, 1024, "pallas_pack_ulysses_kv_rpa_c65536_kv256_tm4096"),
-                (2048, 1, 512, "pallas_pack_ulysses_kv_rpa_c2048_kv128_tm512"),
+                (2048, 1, 512, "pallas_pack_ulysses_kv_rpa_c2048_kv128_tm2048"),
             ):
                 with self.subTest(pack_kv_aot=(c_tok, h_kv, tm_arg)):
                     hlo = jax.jit(
