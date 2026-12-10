@@ -630,6 +630,11 @@ class TpuEnvs:
     # Back off TP async HiCache ready-count reduces to once every N steps
     # after a quiet (0, 0) reduce (0/1 polls every step; ignored in buffer_only).
     SGLANG_HICACHE_QUIET_SYNC_EVERY = EnvInt(0)
+    # A device-to-host backup is issued at once, not after the in-flight forwards, when
+    # every node it copies was last inserted or unlocked before the oldest running
+    # forward's batch formed (the test the KV free fence applies to frees): no running
+    # forward writes those pages, so the copy can run under the forward.
+    SGLANG_TPU_HICACHE_BACKUP_PAST_WRITE_HORIZON = EnvBool(False)
 
     # Multi-host node normalization (node_normalization.py)
     # Discovery store port; unset uses the --dist-init-addr port plus one.
