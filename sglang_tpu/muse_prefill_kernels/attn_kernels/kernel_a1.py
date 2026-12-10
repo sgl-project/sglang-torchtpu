@@ -408,6 +408,24 @@ def pallas_qkvg_qk_rope_kv(
     inv_k_scale = 1.0 / k_scale
     inv_v_scale = 1.0 / v_scale
     use_fp8_act = x_full.dtype == jnp.float8_e4m3fn
+    eff_tm = tm
+    if (
+        use_fp8_act
+        and tm == 256
+        and vmem_limit_mb == 60
+        and k_dim <= 8192
+        and h_kv_local in (1, 2)
+        and t_len % 512 == 0
+        and (h_kv_local == 1 or t_len >= 6144)
+    ):
+        eff_tm = 512
+    if vmem_limit_mb == 60 and k_dim <= 8192 and h_kv_local in (1, 2) and tm == 256:
+        if use_fp8_act:
+            eff_vmem_mb = (28 if eff_tm == 512 else 24) if h_kv_local == 1 else (40 if eff_tm == 512 else 32)
+        else:
+            eff_vmem_mb = 24 if h_kv_local == 1 else 36
+    else:
+        eff_vmem_mb = vmem_limit_mb
 
     def _run_body(
         x_ref,
@@ -421,10 +439,9 @@ def pallas_qkvg_qk_rope_kv(
         kv_out_ref,
     ):
         row_sc = x_sc_ref[:, :1] if x_sc_ref is not None else None
-        lane = lax.broadcasted_iota(jnp.int32, (tm, 128), 1)
+        lane = lax.broadcasted_iota(jnp.int32, (eff_tm, 128), 1)
         is_lo = lane < 64
-        mask_lo = is_lo.astype(jnp.float32)
-        mask_hi = 1.0 - mask_lo
+        even_mask = (lane & 1) == 0
         cos_tile = cos_ref[...]
         sin_tile = sin_ref[...]
 
@@ -442,10 +459,10 @@ def pallas_qkvg_qk_rope_kv(
                 for s_off in range(0, sub_n, 128):
                     q_pair = acc_strip[:, s_off : s_off + 128]
                     q_norm = _dual_head_rmsnorm_128(
-                        q_pair, is_lo, mask_lo, mask_hi, q_eff_scale, eps=1e-5
+                        q_pair, is_lo, None, None, q_eff_scale, eps=1e-5, vpu_1rsqrt=True
                     )
                     q_rot = _rope_128_vreg(
-                        q_norm, cos_tile, sin_tile, lane, rope_mode=rope_mode
+                        q_norm, cos_tile, sin_tile, lane, rope_mode=rope_mode, even_mask=even_mask
                     )
                     q_out_ref[:, c0 + s_off : c0 + s_off + 128] = q_rot
 
@@ -470,10 +487,10 @@ def pallas_qkvg_qk_rope_kv(
                     k_pair * (row_sc * sc_k) if row_sc is not None else k_pair * sc_k
                 )
                 k_norm = _dual_head_rmsnorm_128(
-                    k_pair, is_lo, mask_lo, mask_hi, 1.0, eps=1e-5
+                    k_pair, is_lo, None, None, 1.0, eps=1e-5, vpu_1rsqrt=True
                 )
                 k_rot = _rope_128_vreg(
-                    k_norm, cos_tile, sin_tile, lane, rope_mode=rope_mode
+                    k_norm, cos_tile, sin_tile, lane, rope_mode=rope_mode, even_mask=even_mask
                 )
                 kv_out_ref[:, 0:128] = jnp.clip(
                     k_rot.astype(jnp.float32) * inv_k_scale, -FP8_MAX, FP8_MAX
@@ -495,8 +512,9 @@ def pallas_qkvg_qk_rope_kv(
                     if row_sc is not None
                     else kv_pair * sc_kv
                 )
-                sq_lo = jnp.sum(kv_pair * kv_pair * mask_lo, axis=1, keepdims=True) * (
-                    1.0 / 64.0
+                sq_lo = (
+                    jnp.sum(jnp.where(is_lo, kv_pair * kv_pair, 0.0), axis=1, keepdims=True)
+                    * (1.0 / 64.0)
                 )
                 inv_rms_kv = jnp.where(is_lo, lax.rsqrt(sq_lo + 1e-5), 1.0)
                 kv_norm = (
@@ -505,7 +523,7 @@ def pallas_qkvg_qk_rope_kv(
                 cos_kv = jnp.where(is_lo, cos_tile, 1.0)
                 sin_kv = jnp.where(is_lo, sin_tile, 0.0)
                 kv_rot = _rope_128_vreg(
-                    kv_norm, cos_kv, sin_kv, lane, rope_mode=rope_mode
+                    kv_norm, cos_kv, sin_kv, lane, rope_mode=rope_mode, even_mask=even_mask
                 )
                 kv_sc = jnp.where(is_lo, inv_k_scale, inv_v_scale)
                 kv_out_ref[:, 0:128] = jnp.clip(
@@ -526,10 +544,10 @@ def pallas_qkvg_qk_rope_kv(
                 c1 = c0 + 128
                 q_pair = acc[:, c0:c1]
                 q_norm = _dual_head_rmsnorm_128(
-                    q_pair, is_lo, mask_lo, mask_hi, q_eff_scale, eps=1e-5
+                    q_pair, is_lo, None, None, q_eff_scale, eps=1e-5, vpu_1rsqrt=True
                 )
                 q_rot = _rope_128_vreg(
-                    q_norm, cos_tile, sin_tile, lane, rope_mode=rope_mode
+                    q_norm, cos_tile, sin_tile, lane, rope_mode=rope_mode, even_mask=even_mask
                 )
                 q_out_ref[:, c0:c1] = q_rot
 
@@ -539,10 +557,10 @@ def pallas_qkvg_qk_rope_kv(
                     jnp.bfloat16
                 )
                 k_norm = _dual_head_rmsnorm_128(
-                    k_pair, is_lo, mask_lo, mask_hi, 1.0, eps=1e-5
+                    k_pair, is_lo, None, None, 1.0, eps=1e-5, vpu_1rsqrt=True
                 )
                 k_rot = _rope_128_vreg(
-                    k_norm, cos_tile, sin_tile, lane, rope_mode=rope_mode
+                    k_norm, cos_tile, sin_tile, lane, rope_mode=rope_mode, even_mask=even_mask
                 )
                 kv_out_ref[:, 0:128] = jnp.clip(
                     k_rot.astype(jnp.float32) * inv_k_scale, -FP8_MAX, FP8_MAX
@@ -552,8 +570,9 @@ def pallas_qkvg_qk_rope_kv(
                 ).astype(jnp.float8_e4m3fn)
             else:
                 kv_pair = acc[:, 2 * q_size : 2 * q_size + 128]
-                sq_lo = jnp.sum(kv_pair * kv_pair * mask_lo, axis=1, keepdims=True) * (
-                    1.0 / 64.0
+                sq_lo = (
+                    jnp.sum(jnp.where(is_lo, kv_pair * kv_pair, 0.0), axis=1, keepdims=True)
+                    * (1.0 / 64.0)
                 )
                 inv_rms_kv = jnp.where(is_lo, lax.rsqrt(sq_lo + 1e-5), 1.0)
                 kv_norm = (
@@ -562,7 +581,7 @@ def pallas_qkvg_qk_rope_kv(
                 cos_kv = jnp.where(is_lo, cos_tile, 1.0)
                 sin_kv = jnp.where(is_lo, sin_tile, 0.0)
                 kv_rot = _rope_128_vreg(
-                    kv_norm, cos_kv, sin_kv, lane, rope_mode=rope_mode
+                    kv_norm, cos_kv, sin_kv, lane, rope_mode=rope_mode, even_mask=even_mask
                 )
                 kv_sc = jnp.where(is_lo, inv_k_scale, inv_v_scale)
                 kv_out_ref[:, 0:128] = jnp.clip(
@@ -574,19 +593,19 @@ def pallas_qkvg_qk_rope_kv(
         return pl.pallas_call(
             _run_body,
             name=kernel_name,
-            grid=(t_len // tm,),
+            grid=(t_len // eff_tm,),
             in_specs=[
-                pl.BlockSpec((tm, k_dim), lambda i: (i, 0)),
-                pl.BlockSpec((tm, 128), lambda i: (i, 0)),
+                pl.BlockSpec((eff_tm, k_dim), lambda i: (i, 0)),
+                pl.BlockSpec((eff_tm, 128), lambda i: (i, 0)),
                 pl.BlockSpec((k_dim, n_dim), lambda i: (0, 0)),
                 pl.BlockSpec((1, n_dim), lambda i: (0, 0)),
-                pl.BlockSpec((tm, 128), lambda i: (i, 0)),
-                pl.BlockSpec((tm, 128), lambda i: (i, 0)),
+                pl.BlockSpec((eff_tm, 128), lambda i: (i, 0)),
+                pl.BlockSpec((eff_tm, 128), lambda i: (i, 0)),
             ],
             out_specs=[
-                pl.BlockSpec((tm, q_size), lambda i: (i, 0)),
-                pl.BlockSpec((tm, q_size), lambda i: (i, 0)),
-                pl.BlockSpec((tm, 2 * kv_size), lambda i: (i, 0)),
+                pl.BlockSpec((eff_tm, q_size), lambda i: (i, 0)),
+                pl.BlockSpec((eff_tm, q_size), lambda i: (i, 0)),
+                pl.BlockSpec((eff_tm, 2 * kv_size), lambda i: (i, 0)),
             ],
             out_shape=[
                 jax.ShapeDtypeStruct((t_len, q_size), jnp.bfloat16),
@@ -595,7 +614,7 @@ def pallas_qkvg_qk_rope_kv(
             ],
             compiler_params=pltpu.CompilerParams(
                 dimension_semantics=("parallel",),
-                vmem_limit_bytes=vmem_limit_mb * (1 << 20),
+                vmem_limit_bytes=eff_vmem_mb * (1 << 20),
             ),
         )(x_full, x_scale_128, wqkvg_fp8, wqkvg_scale_2d, cos_128, sin_signed_128)
     else:
@@ -625,18 +644,18 @@ def pallas_qkvg_qk_rope_kv(
         return pl.pallas_call(
             _run_bf16,
             name=kernel_name,
-            grid=(t_len // tm,),
+            grid=(t_len // eff_tm,),
             in_specs=[
-                pl.BlockSpec((tm, k_dim), lambda i: (i, 0)),
+                pl.BlockSpec((eff_tm, k_dim), lambda i: (i, 0)),
                 pl.BlockSpec((k_dim, n_dim), lambda i: (0, 0)),
                 pl.BlockSpec((1, n_dim), lambda i: (0, 0)),
-                pl.BlockSpec((tm, 128), lambda i: (i, 0)),
-                pl.BlockSpec((tm, 128), lambda i: (i, 0)),
+                pl.BlockSpec((eff_tm, 128), lambda i: (i, 0)),
+                pl.BlockSpec((eff_tm, 128), lambda i: (i, 0)),
             ],
             out_specs=[
-                pl.BlockSpec((tm, q_size), lambda i: (i, 0)),
-                pl.BlockSpec((tm, q_size), lambda i: (i, 0)),
-                pl.BlockSpec((tm, 2 * kv_size), lambda i: (i, 0)),
+                pl.BlockSpec((eff_tm, q_size), lambda i: (i, 0)),
+                pl.BlockSpec((eff_tm, q_size), lambda i: (i, 0)),
+                pl.BlockSpec((eff_tm, 2 * kv_size), lambda i: (i, 0)),
             ],
             out_shape=[
                 jax.ShapeDtypeStruct((t_len, q_size), jnp.bfloat16),
@@ -645,7 +664,7 @@ def pallas_qkvg_qk_rope_kv(
             ],
             compiler_params=pltpu.CompilerParams(
                 dimension_semantics=("parallel",),
-                vmem_limit_bytes=vmem_limit_mb * (1 << 20),
+                vmem_limit_bytes=eff_vmem_mb * (1 << 20),
             ),
         )(x_full, wqkvg_fp8, wqkvg_scale_2d, cos_128, sin_signed_128)
 
@@ -2907,10 +2926,20 @@ def pallas_a1_chunk_1way(
         est_mb = math.ceil(est_chosen / (1 << 20))
         if vmem_limit_mb >= 62:
             if h_kv_local == 1 and x_elem_b == 1:
-                eff_os_vmem_mb = min(vmem_limit_mb, max(24, est_mb + 10))
+                if tp_deg == 16 and h_sub == 256 and k_dim <= 8192 and not q_gate_only:
+                    eff_os_vmem_mb = 32
+                elif tp_deg == 16 and h_sub == 1024 and k_dim <= 8192 and not q_gate_only:
+                    eff_os_vmem_mb = 44
+                else:
+                    eff_os_vmem_mb = min(vmem_limit_mb, max(24, est_mb + 10))
             elif h_kv_local == 2 and x_elem_b == 1:
-                pad_mb = 8 if est_mb <= 28 else (6 if est_mb <= 45 else 2)
-                eff_os_vmem_mb = min(vmem_limit_mb, max(32, est_mb + pad_mb))
+                if tp_deg == 8 and h_sub == 384 and k_dim <= 8192 and not q_gate_only:
+                    eff_os_vmem_mb = 32
+                elif tp_deg == 8 and h_sub == 640 and k_dim <= 8192 and not q_gate_only:
+                    eff_os_vmem_mb = 40
+                else:
+                    pad_mb = 8 if est_mb <= 28 else (6 if est_mb <= 45 else 2)
+                    eff_os_vmem_mb = min(vmem_limit_mb, max(32, est_mb + pad_mb))
             else:
                 eff_os_vmem_mb = min(vmem_limit_mb, max(32, est_mb + 10))
         else:
@@ -3126,6 +3155,19 @@ def pallas_a1_chunk_1way(
 
     x_elem_b = jax.dtypes.itemsize_bits(x_chunk_3d.dtype) // 8
     w_elem_b = jax.dtypes.itemsize_bits(wqkvg_fp8.dtype) // 8
+    use_h384_tm192 = bool(
+        h_sub == 384
+        and k_dim <= 8192
+        and x_elem_b == 1
+        and eff_sub_n == 0
+        and vmem_limit_mb >= 62
+        and (
+            (not has_packed_f8_sc and mode == "all" and outs is not None and row_off == 384 and ag_spec is None)
+            or (not has_packed_f8_sc and mode == "all" and outs is None and row_off == 0 and ag_spec is not None)
+            or (not has_packed_f8_sc and mode == "remote" and outs is None and row_off == 384 and ag_spec is None)
+            or (has_packed_f8_sc and mode == "all" and outs is None and row_off == 0 and ag_spec is None)
+        )
+    )
     tm_req_nos = (
         128
         if (
@@ -3140,9 +3182,10 @@ def pallas_a1_chunk_1way(
         )
         else tm
     )
+    tm_nos_cands = (256, 192, 128, 64, 32) if use_h384_tm192 else (256, 128, 64, 32)
     tm_eff = next(
         t
-        for t in (256, 128, 64, 32)
+        for t in tm_nos_cands
         if t <= tm_req_nos and h_sub % t == 0 and (cos_is_chunk or row_off % t == 0)
     )
     if (
@@ -3175,8 +3218,33 @@ def pallas_a1_chunk_1way(
         else:
             cand_nos_mb = min(vmem_limit_mb, est_nos_mb + 8)
         eff_nos_vmem_mb = min(vmem_limit_mb, cand_nos_mb)
+    elif (
+        has_packed_f8_sc
+        and vmem_limit_mb >= 62
+        and k_dim <= 8192
+        and eff_sub_n == 0
+        and mode == "all"
+        and outs is None
+        and row_off == 0
+        and ag_spec is None
+        and not q_gate_only
+    ):
+        if tp_deg == 16 and h_kv_local == 1 and h_sub in (256, 384, 512):
+            eff_nos_vmem_mb = 36 if h_sub == 512 else 32
+        elif tp_deg == 8 and h_kv_local == 2 and h_sub in (256, 384, 512):
+            eff_nos_vmem_mb = 44 if h_sub == 512 else 36
+        else:
+            eff_nos_vmem_mb = vmem_limit_mb
     else:
         eff_nos_vmem_mb = vmem_limit_mb
+    use_nos_vpu_u32 = bool(
+        rpa_layout
+        and eff_sub_n == 0
+        and (
+            use_h384_tm192
+            or (has_packed_f8_sc and mode == "all" and outs is None and row_off == 0 and ag_spec is None)
+        )
+    )
     num_m = h_sub // tm_eff
     n_ranks = 1 if mode == "local" else (tp_deg - 1 if mode == "remote" else tp_deg)
     total_steps = n_ranks * num_m
@@ -3263,8 +3331,12 @@ def pallas_a1_chunk_1way(
 
         lane = lax.broadcasted_iota(jnp.int32, (tm_eff, 128), 1)
         is_lo = lane < 64
-        mask_lo = is_lo.astype(jnp.float32)
-        mask_hi = 1.0 - mask_lo
+        even_mask = (lane & 1) == 0 if use_nos_vpu_u32 else None
+        mask_lo = None if use_nos_vpu_u32 else is_lo.astype(jnp.float32)
+        mask_hi = None if use_nos_vpu_u32 else (1.0 - mask_lo)
+        if rpa_layout and use_nos_vpu_u32:
+            k_mask_lo_u = jnp.where(is_lo, jnp.uint32(0xFFFFFFFF), jnp.uint32(0x80008000))
+            k_mask_hi_u = jnp.where(is_lo, jnp.uint32(0x80008000), jnp.uint32(0xFFFFFFFF))
         cos_tile = cos_ref[0, :, :]
         sin_tile = sin_ref[0, :, :]
 
@@ -3392,15 +3464,21 @@ def pallas_a1_chunk_1way(
                     q_eff_scale,
                     eps=1e-5,
                     fast_6roll=use_fast_norm,
+                    vpu_1rsqrt=use_nos_vpu_u32,
                 )
                 q_rot = _rope_128_vreg(
-                    q_norm, cos_tile, sin_tile, lane, rope_mode=rope_mode
+                    q_norm, cos_tile, sin_tile, lane, rope_mode=rope_mode, even_mask=even_mask
                 )
                 if rpa_layout:
                     kv_head0 = (h_kv_local == 1) or (s < num_q_slices // 2)
-                    q_words[pl.ds(s, tm_eff, stride=num_q_slices)] = _rpa_q_word(
-                        q_rot, is_lo, mask_lo if kv_head0 else mask_hi
-                    )
+                    if use_nos_vpu_u32:
+                        q_words[pl.ds(s, tm_eff, stride=num_q_slices)] = _rpa_q_word_u32(
+                            q_rot, is_lo, k_mask_lo_u if kv_head0 else k_mask_hi_u
+                        )
+                    else:
+                        q_words[pl.ds(s, tm_eff, stride=num_q_slices)] = _rpa_q_word(
+                            q_rot, is_lo, mask_lo if kv_head0 else mask_hi
+                        )
                 else:
                     q_vmem[slot, 0, :, c0:c1] = q_rot
             pltpu.make_async_copy(
@@ -3428,9 +3506,10 @@ def pallas_a1_chunk_1way(
                     1.0,
                     eps=1e-5,
                     fast_6roll=use_fast_norm,
+                    vpu_1rsqrt=use_nos_vpu_u32,
                 )
                 k_rot = _rope_128_vreg(
-                    k_norm, cos_tile, sin_tile, lane, rope_mode=rope_mode
+                    k_norm, cos_tile, sin_tile, lane, rope_mode=rope_mode, even_mask=even_mask
                 )
                 k8 = jnp.clip(
                     k_rot.astype(jnp.float32) * inv_k_scale, -FP8_MAX, FP8_MAX
@@ -3439,16 +3518,19 @@ def pallas_a1_chunk_1way(
                     v_pair.astype(jnp.float32) * inv_v_scale, -FP8_MAX, FP8_MAX
                 ).astype(jnp.float8_e4m3fn)
                 if rpa_layout:
+                    f8fn = _f8_code_u32_fast if use_nos_vpu_u32 else _f8_code_u32
                     kv_vmem.bitcast(jnp.uint32).at[slot, 0].reshape(tm_eff, 128)[...] = (
-                        _f8_code_u32(k8) | (_f8_code_u32(v8) << 8)
+                        f8fn(k8) | (f8fn(v8) << 8)
                     )
                 else:
                     kv_vmem[slot, 0, :, 0:128] = k8
                     kv_vmem[slot, 0, :, 128:256] = v8
             else:
-                sq_lo = jnp.sum(kv_pair * kv_pair * mask_lo, axis=1, keepdims=True) * (
-                    1.0 / 64.0
-                )
+                sq_lo = (
+                    jnp.sum(jnp.where(is_lo, kv_pair * kv_pair, 0.0), axis=1, keepdims=True)
+                    if use_nos_vpu_u32
+                    else jnp.sum(kv_pair * kv_pair * mask_lo, axis=1, keepdims=True)
+                ) * (1.0 / 64.0)
                 inv_rms_kv = jnp.where(is_lo, lax.rsqrt(sq_lo + 1e-5), 1.0)
                 kv_norm = (
                     (kv_pair * inv_rms_kv).astype(jnp.bfloat16).astype(jnp.float32)
@@ -3456,23 +3538,33 @@ def pallas_a1_chunk_1way(
                 cos_kv = jnp.where(is_lo, cos_tile, 1.0)
                 sin_kv = jnp.where(is_lo, sin_tile, 0.0)
                 kv_rot = _rope_128_vreg(
-                    kv_norm, cos_kv, sin_kv, lane, rope_mode=rope_mode
+                    kv_norm, cos_kv, sin_kv, lane, rope_mode=rope_mode, even_mask=even_mask
                 )
                 kv_f32 = kv_rot.astype(jnp.float32)
                 if rpa_layout:
-                    k8 = jnp.clip(
-                        jnp.where(is_lo, kv_f32 * inv_k_scale, 0.0),
-                        -FP8_MAX,
-                        FP8_MAX,
-                    ).astype(jnp.float8_e4m3fn)
-                    v8 = jnp.clip(
-                        jnp.where(is_lo, pltpu.roll(kv_f32, shift=64, axis=1) * inv_v_scale, 0.0),
-                        -FP8_MAX,
-                        FP8_MAX,
-                    ).astype(jnp.float8_e4m3fn)
-                    kv_vmem.bitcast(jnp.uint32).at[slot, 0].reshape(tm_eff, 128)[...] = (
-                        _f8_code_u32(k8) | (_f8_code_u32(v8) << 8)
-                    )
+                    if use_nos_vpu_u32:
+                        kv_unit_sc = k_scale == 1.0 and v_scale == 1.0
+                        kv_scaled = kv_f32 if kv_unit_sc else kv_f32 * jnp.where(is_lo, inv_k_scale, inv_v_scale)
+                        kv_f8 = jnp.clip(kv_scaled, -FP8_MAX, FP8_MAX).astype(jnp.float8_e4m3fn)
+                        kv_u32 = _f8_code_u32_fast(kv_f8)
+                        packed = kv_u32 | (pltpu.roll(kv_u32, shift=64, axis=1) << 8)
+                        kv_vmem.bitcast(jnp.uint32).at[slot, 0].reshape(tm_eff, 128)[...] = jnp.where(
+                            is_lo, packed, jnp.uint32(0)
+                        )
+                    else:
+                        k8 = jnp.clip(
+                            jnp.where(is_lo, kv_f32 * inv_k_scale, 0.0),
+                            -FP8_MAX,
+                            FP8_MAX,
+                        ).astype(jnp.float8_e4m3fn)
+                        v8 = jnp.clip(
+                            jnp.where(is_lo, pltpu.roll(kv_f32, shift=64, axis=1) * inv_v_scale, 0.0),
+                            -FP8_MAX,
+                            FP8_MAX,
+                        ).astype(jnp.float8_e4m3fn)
+                        kv_vmem.bitcast(jnp.uint32).at[slot, 0].reshape(tm_eff, 128)[...] = (
+                            _f8_code_u32(k8) | (_f8_code_u32(v8) << 8)
+                        )
                 else:
                     kv_sc = jnp.where(is_lo, inv_k_scale, inv_v_scale)
                     kv_vmem[slot, 0, :, 0:128] = jnp.clip(
@@ -4877,10 +4969,12 @@ def pallas_quant_chunk0_s8_unsliced(
         lane = lax.broadcasted_iota(jnp.int32, (tm_q, 128), 1)
         is_lo = lane < 64
         amax_128 = jnp.zeros((tm_q, 128), dtype=jnp.float32)
-        for s in range(k_dim // 128):
-            c0, c1 = s * 128, (s + 1) * 128
-            xs = (x_ref[:, c0:c1] * ig_ref[:, c0:c1]).astype(jnp.float32)
-            amax_128 = jnp.maximum(amax_128, jnp.abs(xs))
+        s_step = 256 if (k_dim % 256 == 0 and vmem_limit_mb >= 16) else 128
+        for c0 in range(0, k_dim, s_step):
+            c1 = c0 + s_step
+            xs_w = (x_ref[:, c0:c1] * ig_ref[:, c0:c1]).astype(jnp.float32)
+            for off in range(0, s_step, 128):
+                amax_128 = jnp.maximum(amax_128, jnp.abs(xs_w[:, off : off + 128]))
         if strided_128:
             g_amax = jnp.maximum(amax_128[:, :64], amax_128[:, 64:])
             g_sc = jnp.where(g_amax == 0.0, 0.0, g_amax * jnp.float32(1.0 / 127.0))
@@ -4921,10 +5015,11 @@ def pallas_quant_chunk0_s8_unsliced(
                 jnp.broadcast_to(s_hi_f8, (tm_q, 128)),
                 jnp.broadcast_to(s_lo_f8, (tm_q, 128)),
             )
-        for s in range(k_dim // 128):
-            c0, c1 = s * 128, (s + 1) * 128
-            xs = (x_ref[:, c0:c1] * ig_ref[:, c0:c1]).astype(jnp.float32)
-            s8_out_ref[:, c0:c1] = jnp.rint(xs * inv_sc_128).astype(jnp.int8)
+        inv_sc_w = inv_sc_128 if s_step == 128 else jnp.tile(inv_sc_128, (1, s_step // 128))
+        for c0 in range(0, k_dim, s_step):
+            c1 = c0 + s_step
+            xs_w = (x_ref[:, c0:c1] * ig_ref[:, c0:c1]).astype(jnp.float32)
+            s8_out_ref[:, c0:c1] = jnp.rint(xs_w * inv_sc_w).astype(jnp.int8)
         s8_out_ref[:, k_dim : k_dim + 128] = lax.bitcast_convert_type(
             s_pack_f8, jnp.int8
         )
@@ -5029,10 +5124,12 @@ def pallas_sp_kv_local_bf16_fkvq(
 
         if quant_s8:
             amax_128 = jnp.zeros((tm_eff, 128), dtype=jnp.float32)
-            for s in range(k_dim // 128):
-                c0, c1 = s * 128, (s + 1) * 128
-                xs = (x_ref[:, c0:c1] * ig_ref[:, c0:c1]).astype(jnp.float32)
-                amax_128 = jnp.maximum(amax_128, jnp.abs(xs))
+            s_step = 512 if (k_dim % 512 == 0 and eff_fkvq_vmem_mb >= 24) else 128
+            for c0 in range(0, k_dim, s_step):
+                c1 = c0 + s_step
+                xs_w = (x_ref[:, c0:c1] * ig_ref[:, c0:c1]).astype(jnp.float32)
+                for off in range(0, s_step, 128):
+                    amax_128 = jnp.maximum(amax_128, jnp.abs(xs_w[:, off : off + 128]))
             if strided_128:
                 g_amax = jnp.maximum(amax_128[:, :64], amax_128[:, 64:])
                 g_sc = jnp.where(g_amax == 0.0, 0.0, g_amax * jnp.float32(1.0 / 127.0))
@@ -5075,10 +5172,11 @@ def pallas_sp_kv_local_bf16_fkvq(
                     jnp.broadcast_to(s_hi_f8, (tm_eff, 128)),
                     jnp.broadcast_to(s_lo_f8, (tm_eff, 128)),
                 )
-            for s in range(k_dim // 128):
-                c0, c1 = s * 128, (s + 1) * 128
-                xs = (x_ref[:, c0:c1] * ig_ref[:, c0:c1]).astype(jnp.float32)
-                s8_out_ref[:, c0:c1] = jnp.rint(xs * inv_sc_128).astype(jnp.int8)
+            inv_sc_w = inv_sc_128 if s_step == 128 else jnp.tile(inv_sc_128, (1, s_step // 128))
+            for c0 in range(0, k_dim, s_step):
+                c1 = c0 + s_step
+                xs_w = (x_ref[:, c0:c1] * ig_ref[:, c0:c1]).astype(jnp.float32)
+                s8_out_ref[:, c0:c1] = jnp.rint(xs_w * inv_sc_w).astype(jnp.int8)
             s8_out_ref[:, k_dim : k_dim + 128] = lax.bitcast_convert_type(
                 s_pack_f8, jnp.int8
             )
@@ -5168,8 +5266,29 @@ def pallas_a1_qg_1way_fkv_zc(
     _, n_dim = wqg_fp8.shape
     q_size = h_q_local * HEAD_DIM
     num_q_slices = q_size // 128
+    fuse_kv = kv_local is not None
+    tm_req = (
+        512
+        if (
+            vmem_limit_mb >= 64
+            and k_dim <= 8192
+            and n_dim <= 2048
+            and (
+                (tp_deg == 16 and h_q_local <= 8 and h_sub >= 384 and (
+                    (h_sub % 512 == 0 and row_off % 512 == 0)
+                    or (s8_packed and h_sub % 384 == 0 and row_off % 384 == 0)
+                ))
+                or (tp_deg == 8 and (
+                    (s8_packed and h_sub >= 512 and h_sub % 512 == 0 and row_off % 512 == 0)
+                    or (s8_packed and h_sub % 384 == 0 and row_off % 384 == 0)
+                    or (not s8_packed and h_sub >= 512 and h_sub % 512 == 0 and row_off % 512 == 0 and not fuse_kv)
+                ))
+            )
+        )
+        else tm
+    )
     tm_eff = next(
-        t for t in (256, 128, 64, 32) if t <= tm and h_sub % t == 0 and row_off % t == 0
+        t for t in (512, 384, 256, 128, 64, 32) if t <= tm_req and h_sub % t == 0 and row_off % t == 0
     )
     num_m = h_sub // tm_eff
     num_m_shard = t_shard // tm_eff
@@ -5180,11 +5299,53 @@ def pallas_a1_qg_1way_fkv_zc(
         QUERY_SCALE * SM_SCALE * k_scale * LOG2E if fold_q_scale else QUERY_SCALE
     )
     q_cols = (h_q_local // 2, 2, 128) if rpa_layout else (q_size,)
-    fuse_kv = kv_local is not None
     has_gain = gain_2d is not None
     has_skip = valid_tokens_1d is not None
     use_pref = (mode != "all") or has_skip
-    strip_k = 256 if tm_eff == 256 else 512
+    use_st512_h384 = bool(tm_eff == 384 and mode in ("remote", "local"))
+    if (
+        s8_packed
+        and k_dim % 1024 == 0
+        and vmem_limit_mb >= 64
+        and k_dim <= 8192
+        and n_dim <= 2048
+        and tm_eff >= 256
+        and not use_st512_h384
+        and ((tp_deg == 16 and h_q_local <= 8) or tp_deg == 8)
+    ):
+        strip_k = 1024
+    elif (
+        s8_packed
+        and k_dim % 512 == 0
+        and vmem_limit_mb >= 64
+        and k_dim <= 8192
+        and n_dim <= 2048
+        and tm_eff >= 256
+        and ((tp_deg == 16 and h_q_local <= 8) or tp_deg == 8)
+    ):
+        strip_k = 512
+    else:
+        strip_k = 256 if tm_eff >= 256 else 512
+    eff_qg1_vmem_mb = vmem_limit_mb
+    if vmem_limit_mb >= 64 and k_dim <= 8192 and n_dim <= 2048:
+        if tp_deg == 16 and h_q_local <= 8:
+            if not s8_packed and tm_eff == 512:
+                eff_qg1_vmem_mb = 32 if h_sub == 512 else 36
+            elif tm_eff == 512:
+                eff_qg1_vmem_mb = 40
+            elif tm_eff == 384:
+                eff_qg1_vmem_mb = 40 if strip_k == 1024 else 36
+            elif mode == "all" and s8_packed and h_sub == 128:
+                eff_qg1_vmem_mb = 24
+            elif h_sub in (256, 512, 768) or not s8_packed:
+                eff_qg1_vmem_mb = 32
+        elif tp_deg == 8:
+            if tm_eff == 512:
+                eff_qg1_vmem_mb = 44 if s8_packed else 36
+            elif tm_eff == 384:
+                eff_qg1_vmem_mb = 44 if strip_k == 1024 else 40
+            elif h_sub == 256:
+                eff_qg1_vmem_mb = 32
 
     def _run(*args):
         idx = 0
@@ -5534,7 +5695,7 @@ def pallas_a1_qg_1way_fkv_zc(
     cp = pltpu.CompilerParams(
         dimension_semantics=("arbitrary",),
         collective_id=19 if (fuse_kv and tp_deg > 1) else None,
-        vmem_limit_bytes=vmem_limit_mb * (1 << 20),
+        vmem_limit_bytes=eff_qg1_vmem_mb * (1 << 20),
     )
 
     if not use_pref:
@@ -6029,6 +6190,10 @@ def pallas_a1_ulysses_qkv_local(
             eff_vmem_mb = 32
         elif 1024 < c_k <= 2048:
             eff_vmem_mb = 48
+        elif is_fp8_q and c_k == 3072:
+            eff_vmem_mb = 52
+        elif is_fp8_q and c_k == 4096:
+            eff_vmem_mb = 44
         else:
             eff_vmem_mb = 48 if is_fp8_q else 60
     else:
@@ -6042,9 +6207,13 @@ def pallas_a1_ulysses_qkv_local(
     elif c_k <= 1024:
         t_blk = c_k
     else:
-        t_blk = next(
-            (t for t in range(1024, 0, -64) if c_k % t == 0),
-            next(t for t in (1024, 512, 256, 128, 64, 32, 16, 8) if c_k % t == 0),
+        t_blk = (
+            1536
+            if (tp_deg == 8 and h_kv_local == 2 and is_fp8_q and c_k == 3072)
+            else next(
+                (t for t in range(1024, 0, -64) if c_k % t == 0),
+                next(t for t in (1024, 512, 256, 128, 64, 32, 16, 8) if c_k % t == 0),
+            )
         )
     use_vpu_1rsqrt = bool(
         (tp_deg == 16 and h_kv_local == 1 and c_k >= 384)
@@ -6337,14 +6506,21 @@ def pallas_pack_ulysses_kv_for_rpa(
     assert h_kv_local in (1, 2)
     c_tok, kv_cols = kv_2d.shape
     assert kv_cols == 2 * h_kv_local * HEAD_DIM
-    if h_kv_local == 1 and tm >= 1024 and c_tok >= 65536 and c_tok % 8192 == 0:
+    if h_kv_local == 1 and tm >= 1024 and c_tok in (16384, 32768):
         tm_eff = 8192
+    elif h_kv_local == 1 and tm >= 1024 and c_tok >= 65536 and c_tok % 8192 == 0:
+        tm_eff = 8192
+    elif h_kv_local == 1 and tm >= 512 and c_tok == 12288:
+        tm_eff = 4096
     elif h_kv_local == 1 and tm >= 1024 and c_tok >= 32768 and c_tok % 4096 == 0:
         tm_eff = 4096
-    elif h_kv_local == 2 and tm >= 1024 and c_tok >= 65536 and c_tok % 4096 == 0:
+    elif h_kv_local == 2 and tm >= 512 and (
+        (c_tok in (4096, 8192, 12288, 16384, 24576, 32768))
+        or (tm >= 1024 and c_tok >= 65536 and c_tok % 4096 == 0)
+    ):
         tm_eff = 4096
     elif (
-        (h_kv_local == 1 and tm >= 512 and c_tok >= 4096 and c_tok % 2048 == 0)
+        (h_kv_local == 1 and tm >= 512 and (c_tok in (6144, 10240) or (c_tok >= 4096 and c_tok % 2048 == 0)))
         or (h_kv_local == 2 and tm >= 512 and c_tok >= 8192 and c_tok % 2048 == 0)
     ):
         tm_eff = 2048
@@ -6357,7 +6533,7 @@ def pallas_pack_ulysses_kv_for_rpa(
     elif tm_eff >= 8192:
         eff_vmem_mb = 32
     elif tm_eff >= 4096:
-        eff_vmem_mb = 28 if h_kv_local == 2 else 24
+        eff_vmem_mb = 32 if (h_kv_local == 2 and c_tok in (8192, 16384)) else (28 if (h_kv_local == 2 or c_tok == 12288) else 24)
     elif tm_eff >= 2048:
         eff_vmem_mb = 24 if h_kv_local == 2 else 20
     else:
@@ -6405,13 +6581,21 @@ def pallas_pack_ulysses_qkv_for_rpa(
     kv_cols = 2 * h_kv_local * HEAD_DIM
     assert q_size == h_q_local * HEAD_DIM and kv_2d.shape == (c_tok, kv_cols)
     num_q_slices = q_size // 128
-    if tm >= 1024 and h_kv_local == 1 and c_tok >= 32768 and c_tok % 4096 == 0:
+    if tm >= 512 and h_kv_local == 1 and c_tok in (20480, 24576, 28672):
         tm_eff = 4096
-    elif tm >= 1024 and (
-        (h_kv_local == 1 and c_tok == 16384)
-        or (c_tok >= 32768 and c_tok % 2048 == 0)
+    elif tm >= 1024 and h_kv_local == 1 and c_tok >= 32768 and c_tok % 4096 == 0:
+        tm_eff = 4096
+    elif tm >= 512 and (
+        (h_kv_local == 1 and c_tok in (8192, 12288, 16384))
+        or (h_kv_local == 2 and c_tok in (12288, 14336, 16384, 18432, 20480, 24576))
+        or (tm >= 1024 and c_tok >= 32768 and c_tok % 2048 == 0)
     ):
         tm_eff = 2048
+    elif tm >= 512 and (
+        (h_kv_local == 1 and c_tok in (4096, 15360))
+        or (h_kv_local == 2 and c_tok in (6144, 8192, 15360))
+    ):
+        tm_eff = 1024
     else:
         tm_eff = next(
             t for t in (1024, 512, 256, 128, 64, 32, 16, 8) if t <= tm and c_tok % t == 0
@@ -6419,15 +6603,26 @@ def pallas_pack_ulysses_qkv_for_rpa(
     if vmem_limit_mb is not None:
         eff_vmem_mb = vmem_limit_mb
     elif tm_eff >= 4096:
-        eff_vmem_mb = 32 if c_tok < 65536 else 36
+        eff_vmem_mb = 36 if (h_kv_local == 1 and c_tok in (20480, 24576, 28672)) else (32 if c_tok < 65536 else 36)
     elif tm_eff >= 2048:
-        eff_vmem_mb = 28 if h_kv_local == 2 else 20
+        eff_vmem_mb = (32 if c_tok == 12288 else 28) if h_kv_local == 2 else 20
+    elif tm_eff == 1024 and h_kv_local == 1 and c_tok in (4096, 15360):
+        eff_vmem_mb = 24 if c_tok == 15360 else 20
+    elif tm_eff == 1024 and h_kv_local == 2 and c_tok in (6144, 8192, 15360):
+        eff_vmem_mb = 32 if c_tok == 8192 else (28 if c_tok == 6144 else 20)
     else:
         eff_vmem_mb = 16
     sub_tm = (
-        256
-        if (h_kv_local == 1 and tm_eff > 256 and tm_eff % 256 == 0)
-        else (128 if (h_kv_local == 2 and tm_eff > 128 and tm_eff % 128 == 0) else tm_eff)
+        512
+        if (h_kv_local == 1 and c_tok == 15360 and tm_eff == 1024)
+        else (
+            256
+            if (
+                (h_kv_local == 1 and tm_eff > 256 and tm_eff % 256 == 0)
+                or (h_kv_local == 2 and c_tok == 12288 and tm_eff == 2048)
+            )
+            else (128 if (h_kv_local == 2 and tm_eff > 128 and tm_eff % 128 == 0) else tm_eff)
+        )
     )
 
     def _pack_kernel(q_in_ref, kv_in_ref, q_out_ref, kv_out_ref):
@@ -6503,7 +6698,7 @@ def pallas_ulysses_local_gate(
     if bn == 1024 and vmem_limit_mb == 48 and k_dim <= 8192 and n_dim <= 8192:
         if c_k <= 512:
             eff_vmem_mb = 24
-        elif c_k <= 1024:
+        elif c_k <= 1024 or (c_k == 1280 and n_dim <= 4096):
             eff_vmem_mb = 32
     eff_bn = next(b for b in (bn, 1024, 512, 256, 128) if b <= n_dim and n_dim % b == 0)
 
@@ -6752,14 +6947,24 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         elif (
             is_fp8_q
             and tp_deg == 8
-            and c_k in (640, 768, 1024, 1280, 1536)
+            and c_k in (640, 768, 896, 1024, 1152, 1280, 1408, 1536, 1792, 1920, 2560, 3584, 4608, 6400, 7680)
             and k_dim <= 8192
             and k_dim % 8 == 0
             and q_size % 128 == 0
             and vmem_limit_mb >= 62
         ):
-            t_blk = 768 if c_k == 1536 else c_k
-            num_q_slots = min(max_q_slots, 8)
+            _tp8_tb = {
+                1536: (768, 8),
+                1792: (896, 8),
+                1920: (640, 8),
+                2560: (640, 8),
+                3584: (896, 6),
+                4608: (1152, 4),
+                6400: (1280, 2),
+                7680: (768, 8),
+            }
+            t_blk, _def_mq8 = _tp8_tb.get(c_k, (c_k, 8))
+            num_q_slots = min(max_q_slots, _def_mq8)
             wg_one_buf = True
         elif is_fp8_q and c_k == 512 and tp_deg <= 8 and vmem_limit_mb >= 62:
             t_blk = c_k
@@ -6789,10 +6994,8 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
     ):
         t_blk = 2048
         if k_dim % 8 == 0 and q_size % 128 == 0:
-            # Double-buffer x/cos/sin via native BlockSpec + single-buf w_gate overlapped
-            # behind QKV compute (56.0 MiB c2048 ns=16 / 59.0 MiB c>=4096 RoPE ns=4 / NoPE ns=6 <= 61 MiB).
             num_q_slots = min(
-                max_q_slots, 16 if c_k == 2048 else (4 if use_rope else 6)
+                max_q_slots, 8 if c_k == 2048 else (4 if use_rope else 6)
             )
             wg_one_buf = True
         else:
@@ -6809,14 +7012,34 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         num_q_slots = min(max_q_slots, 4 if use_rope else 6)
     elif (
         is_fp8_q
-        and c_k in (1280, 1536, 1792)
+        and c_k in (896, 1152, 1280, 1408, 1536, 1664, 1792, 1920, 2304, 2560, 2816, 3584, 3840, 4608, 5120, 6400, 7680, 9216)
         and h_kv_local == 1
         and tp_deg == 16
         and k_dim <= 8192
         and vmem_limit_mb >= 62
     ):
-        t_blk = c_k
-        num_q_slots = min(max_q_slots, tp_deg)
+        _tp16_tb = {
+            896: (896, 8),
+            1152: (1152, 8),
+            1280: (1280, 16),
+            1408: (1408, 8),
+            1536: (1536, 16),
+            1664: (1664, 8),
+            1792: (1792, 16),
+            1920: (1920, 8),
+            2304: (1152, 8),
+            2560: (2560, 4 if use_rope else 6),
+            2816: (1408, 8),
+            3584: (1792, 6),
+            3840: (1280, 12),
+            4608: (1536, 8),
+            5120: (1280, 8),
+            6400: (1280, 12),
+            7680: (1920, 4),
+            9216: (1536, 8),
+        }
+        t_blk, _def_mq = _tp16_tb[c_k]
+        num_q_slots = min(max_q_slots, _def_mq)
         if k_dim % 8 == 0 and q_size % 128 == 0:
             wg_one_buf = True
     elif (
@@ -6884,12 +7107,16 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         + 2 * t_blk * q_size * 2
     )
     max_native_tblk = (
-        2048
+        (2560 if c_k == 2560 else 2048)
         if (is_fp8_q and tp_deg == 16 and (num_blk == 1 or wg_one_buf))
         else (
             1536
             if (is_fp8_q and tp_deg == 16)
-            else (1280 if (is_fp8_q and tp_deg == 8 and num_blk == 1 and wg_one_buf) else 1024)
+            else (
+                1408
+                if (is_fp8_q and tp_deg == 8 and wg_one_buf and (num_blk == 1 or c_k in (4608, 6400)))
+                else 1024
+            )
         )
     )
     use_native_x = (
@@ -6919,15 +7146,23 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
             eff_compiler_vmem_mb = 36
         elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k == 768:
             eff_compiler_vmem_mb = 48
-        elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k == 1792:
+        elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k in (896, 1152, 1920, 2048):
+            eff_compiler_vmem_mb = 48
+        elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k in (1408, 1664, 1792, 2304):
             eff_compiler_vmem_mb = 52
+        elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k == 2560:
+            eff_compiler_vmem_mb = 52 if use_rope else 56
+        elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k in (2816, 3840, 4608, 5120, 6400, 9216):
+            eff_compiler_vmem_mb = 56
+        elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k in (3584, 7680):
+            eff_compiler_vmem_mb = 60
         elif tp_deg == 16 and h_kv_local == 1 and not is_fp8_q and c_k == 512:
             eff_compiler_vmem_mb = 35
-        elif tp_deg == 8 and is_fp8_q and q_size > 512 and c_k == 640:
+        elif tp_deg == 8 and is_fp8_q and q_size > 512 and c_k in (640, 896, 1024, 1920, 2560) and wg_one_buf:
             eff_compiler_vmem_mb = 52
-        elif tp_deg == 8 and is_fp8_q and q_size > 512 and c_k == 1024 and wg_one_buf:
-            eff_compiler_vmem_mb = 52
-        elif tp_deg == 8 and is_fp8_q and q_size > 512 and c_k == 1280 and wg_one_buf:
+        elif tp_deg == 8 and is_fp8_q and q_size > 512 and c_k in (1152, 3584, 7680) and wg_one_buf:
+            eff_compiler_vmem_mb = 56
+        elif tp_deg == 8 and is_fp8_q and q_size > 512 and c_k in (1280, 1408, 1792, 4608, 6400) and wg_one_buf:
             eff_compiler_vmem_mb = 60
         elif (use_native_x or num_blk == 1) and tight_vmem_mb <= 48:
             eff_compiler_vmem_mb = tight_vmem_mb
@@ -6955,7 +7190,7 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         and h_kv_local == 1
         and q_size >= 512
         and q_size % 512 == 0
-        and (c_k in (640, 768, 1024, 1280, 1792) or (c_k >= 4096 and c_k % 2048 == 0))
+        and (c_k in (640, 768, 1024, 1280, 1792, 3840, 5120, 9216) or (c_k >= 4096 and c_k % 2048 == 0))
     )
     tp16_tm128_c2048 = bool(
         is_fp8_q
@@ -7691,18 +7926,67 @@ def pallas_a1_l61_kv_only(
         w_kv_3d = w_qkv_3d
         w_kv_sc_3d = w_qkv_sc_3d
 
+    _l61_tb_map = (
+        {
+            896: 896,
+            1152: 1152,
+            1280: 1280,
+            1408: 1408,
+            1664: 1664,
+            1792: 1792,
+            2304: 1152,
+            2560: 2560,
+            2816: 1408,
+            3584: 1792,
+            3840: 1920,
+            5120: 1280,
+            6400: 1280,
+            7680: 1920,
+            9216: 2304,
+            10240: 2560,
+        }
+        if h_kv_local == 1
+        else {
+            896: 896,
+            1152: 1152,
+            1280: 1280,
+            1408: 1408,
+            1664: 1664,
+            1792: 896,
+            2304: 1152,
+            2560: 1280,
+            2816: 1408,
+            3584: 1792,
+            3840: 1280,
+            5120: 1280,
+            6400: 1280,
+        }
+    )
     max_tb = (
         1024
         if (c_k == 2048 and h_kv_local == 2 and k_dim <= 8192 and vmem_limit_mb >= 62)
         else (2048 if (k_dim <= 8192 and vmem_limit_mb >= 62) else 512)
     )
-    t_blk = next(
-        t
-        for t in (2048, 1536, 1024, 768, 512, 256, 128)
-        if t <= max_tb and c_k % t == 0
-    )
+    if k_dim <= 8192 and vmem_limit_mb >= 62 and h_kv_local == 2 and c_k == 4096 and not use_rope:
+        t_blk = 1024
+    elif k_dim <= 8192 and vmem_limit_mb >= 62 and c_k in _l61_tb_map:
+        t_blk = _l61_tb_map[c_k]
+    else:
+        t_blk = next(
+            t
+            for t in (2048, 1536, 1024, 768, 512, 256, 128)
+            if t <= max_tb and c_k % t == 0
+        )
     num_blk = c_k // t_blk
-    num_q_slots = min(max_q_slots, tp_deg * num_blk)
+    _l61_mq8 = bool(
+        k_dim <= 8192
+        and vmem_limit_mb >= 62
+        and (
+            (h_kv_local == 1 and c_k in (896, 1152, 1280, 1408, 1536, 1664, 1792, 2304, 2560, 2816, 3584, 3840, 4096, 5120, 6400, 7680, 9216, 10240))
+            or (h_kv_local == 2 and c_k in (896, 1152, 1280, 1408, 1536, 1664, 1792, 2048, 2304, 2560, 2816, 3584, 3840, 4096, 5120, 6144, 6400, 8192))
+        )
+    )
+    num_q_slots = min(8 if _l61_mq8 else max_q_slots, tp_deg * num_blk)
     tm_eff = 256 if t_blk % 256 == 0 else 128
     x_l61_lvls = 1 if num_blk == 1 else 2
     phys_l61_vmem = (
@@ -7713,11 +7997,41 @@ def pallas_a1_l61_kv_only(
     tight_l61_mb = max(16, math.ceil(phys_l61_vmem / (1 << 20)) + 4)
     if 24 < tight_l61_mb <= 32:
         tight_l61_mb = 32
-    eff_l61_vmem_mb = (
-        tight_l61_mb
-        if (vmem_limit_mb >= 62 and tight_l61_mb <= 48)
-        else vmem_limit_mb
-    )
+    if vmem_limit_mb >= 62 and k_dim <= 8192:
+        if h_kv_local == 1 and c_k in (896, 1152, 1280):
+            eff_l61_vmem_mb = 32
+        elif h_kv_local == 1 and c_k in (1408, 1664, 2304):
+            eff_l61_vmem_mb = 36
+        elif h_kv_local == 1 and c_k in (2816, 5120, 6400):
+            eff_l61_vmem_mb = 40
+        elif h_kv_local == 1 and c_k in (1792, 3584):
+            eff_l61_vmem_mb = 44
+        elif h_kv_local == 1 and c_k in (3840, 7680):
+            eff_l61_vmem_mb = 48
+        elif h_kv_local == 1 and c_k == 9216:
+            eff_l61_vmem_mb = 52
+        elif h_kv_local == 1 and c_k in (2560, 10240):
+            eff_l61_vmem_mb = 56
+        elif h_kv_local == 2 and c_k == 896:
+            eff_l61_vmem_mb = 36
+        elif h_kv_local == 2 and c_k == 1152:
+            eff_l61_vmem_mb = 40
+        elif h_kv_local == 2 and c_k in (1280, 1408):
+            eff_l61_vmem_mb = 44
+        elif h_kv_local == 2 and c_k in (1664, 1792, 2304, 2560, 3840, 5120, 6400):
+            eff_l61_vmem_mb = 48
+        elif h_kv_local == 2 and c_k == 2816:
+            eff_l61_vmem_mb = 52
+        elif h_kv_local == 2 and c_k == 3584:
+            eff_l61_vmem_mb = 56
+        elif h_kv_local == 2 and c_k == 4096 and not use_rope:
+            eff_l61_vmem_mb = 32
+        elif tight_l61_mb <= 48:
+            eff_l61_vmem_mb = tight_l61_mb
+        else:
+            eff_l61_vmem_mb = vmem_limit_mb
+    else:
+        eff_l61_vmem_mb = vmem_limit_mb
     if peers_1d is None:
         peers_1d = build_a1_ulysses_peers(tp_deg, tp_axis=tp_axis)
     inv_k_scale = 1.0 / k_scale
