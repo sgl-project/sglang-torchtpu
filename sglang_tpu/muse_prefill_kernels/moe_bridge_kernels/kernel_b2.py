@@ -1424,6 +1424,7 @@ def resolve_b2_ag_wave_schedule(num_steps: int, ep_size: int) -> tuple[int, ...]
         fixed_16: dict[int, tuple[int, ...]] = {
             6: (1, 1, 1, 1, 1, 1),
             8: (1, 1, 1, 1, 1, 1, 1, 1),
+            10: (2, 2, 1, 1, 1, 1, 1, 1),
             12: (2, 2, 2, 2, 1, 1, 1, 1),
             16: (2, 2, 2, 2, 2, 2, 2, 2),
             20: (3, 3, 3, 3, 2, 2, 2, 2),
@@ -1443,12 +1444,12 @@ def resolve_b2_ag_wave_schedule(num_steps: int, ep_size: int) -> tuple[int, ...]
     if ep_size == 8:
         fixed_8: dict[int, tuple[int, ...]] = {
             4: (1, 1, 1, 1),
-            6: (3, 2, 1),
-            8: (2, 1, 1, 1, 1, 1, 1),
-            12: (3, 3, 3, 2, 1),
+            6: (1, 1, 1, 1, 1, 1),
+            8: (1, 1, 1, 1, 1, 1, 1, 1),
+            12: (2, 2, 2, 2, 1, 1, 1, 1),
             16: (3, 3, 2, 2, 2, 2, 1, 1),
-            24: (5, 5, 4, 4, 3, 2, 1),
-            32: (6, 6, 5, 5, 4, 3, 2, 1),
+            24: (6, 5, 4, 4, 2, 1, 1, 1),
+            32: (7, 6, 6, 5, 4, 2, 1, 1),
         }
         if num_steps in fixed_8:
             return fixed_8[num_steps]
@@ -1938,6 +1939,20 @@ def pallas_fused_b1_b2_wpool_quant(
             else 256
         )
     num_strips = h_dim // strip_w
+    row_blk = 128 if bm == 128 else 64
+    use_ep8_ag_p12 = bool(
+        use_in_kernel_ag
+        and ag_ep_size == 8
+        and num_steps >= 6
+        and not use_bm256
+        and not use_2d_out
+        and use_b12_fast
+        and h_dim % 512 == 0
+    )
+    p12_rb = 64 if use_ep8_ag_p12 else row_blk
+    p12_sw = 512 if use_ep8_ag_p12 else strip_w
+    p12_ns = h_dim // p12_sw
+    use_ag_drain_last = bool(use_in_kernel_ag and ag_ep_size == 8 and num_steps >= 6)
     ep_sub_n = 256 if use_b12_fast else 1024
     f256_sfx = "_f256" if use_b12_fast else ""
     dbl_sfx = "_dbl" if use_dbl_stream else ""
@@ -1950,7 +1965,6 @@ def pallas_fused_b1_b2_wpool_quant(
         static_wpool_fp8_val if use_static_wpool_fp8 else 1.0
     )
     use_axis1_top8 = (num_experts >= LANE) and (num_experts % LANE == 0)
-    row_blk = 128 if bm == 128 else 64
     bias_arg = (
         jnp.broadcast_to(bias_t_256x128[:, 0:1].T, (8, num_experts))
         if use_axis1_top8
@@ -2062,14 +2076,19 @@ def pallas_fused_b1_b2_wpool_quant(
                         device_id_type=pl.DeviceIdType.MESH,
                     )
 
-        # Pass 1 (overlaps with stream_in HBM->VMEM DMA): 64-row sub-tiled post-attn norm variance
+        # Pass 1 (overlaps with stream_in HBM->VMEM DMA): sub-tiled post-attn norm variance
         inv_rms_a_parts = []
-        for _r0 in range(0, bm, row_blk):
-            _sq_a = jnp.zeros((row_blk, LANE), dtype=jnp.float32)
-            for s in range(num_strips):
-                c0, c1 = s * strip_w, (s + 1) * strip_w
-                a_s = attn_ref[_r0 : _r0 + row_blk, c0:c1].astype(jnp.float32)
-                _sq_a = _sq_a + vpu_tree_sum_128(a_s * a_s)
+        for _r0 in range(0, bm, p12_rb):
+            _sq_a = jnp.zeros((p12_rb, LANE), dtype=jnp.float32)
+            for s in range(p12_ns):
+                c0, c1 = s * p12_sw, (s + 1) * p12_sw
+                a_s = attn_ref[_r0 : _r0 + p12_rb, c0:c1].astype(jnp.float32)
+                if p12_sw > strip_w:
+                    for k2 in range(0, p12_sw, strip_w):
+                        a_k = a_s[:, k2 : k2 + strip_w]
+                        _sq_a = _sq_a + vpu_tree_sum_128(a_k * a_k)
+                else:
+                    _sq_a = _sq_a + vpu_tree_sum_128(a_s * a_s)
             inv_rms_a_parts.append(
                 jax.lax.rsqrt(
                     jnp.sum(_sq_a, axis=1, keepdims=True) * jnp.float32(inv_h)
@@ -2083,23 +2102,23 @@ def pallas_fused_b1_b2_wpool_quant(
             sem=dma_sems.at[slot if use_dbl_stream else 0],
         ).wait()
 
-        # Pass 2: 64-row zero-spill gated residual + Pre-FFN RMSNorm variance (+ gain*smid amax)
+        # Pass 2: zero-spill gated residual + Pre-FFN RMSNorm variance (+ gain*smid amax)
         inv_rms_m_parts = []
         g_amax_parts = []
-        for _ri, _r0 in enumerate(range(0, bm, row_blk)):
+        for _ri, _r0 in enumerate(range(0, bm, p12_rb)):
             _inv_a = inv_rms_a_parts[_ri]
-            _sq_m = jnp.zeros((row_blk, LANE), dtype=jnp.float32)
-            _g_am = jnp.zeros((row_blk, LANE), dtype=jnp.float32)
-            for s in range(num_strips):
-                c0, c1 = s * strip_w, (s + 1) * strip_w
-                a_s = attn_ref[_r0 : _r0 + row_blk, c0:c1].astype(jnp.float32)
+            _sq_m = jnp.zeros((p12_rb, LANE), dtype=jnp.float32)
+            _g_am = jnp.zeros((p12_rb, LANE), dtype=jnp.float32)
+            for s in range(p12_ns):
+                c0, c1 = s * p12_sw, (s + 1) * p12_sw
+                a_s = attn_ref[_r0 : _r0 + p12_rb, c0:c1].astype(jnp.float32)
                 branch_s = (a_s * _inv_a).astype(jnp.bfloat16).astype(jnp.float32)
                 alpha_s = b1_vecs_ref[0:1, c0:c1]
                 beta_s = b1_vecs_ref[1:2, c0:c1]
                 cur_stream_s = (
-                    stream_buf_ref[slot, _r0 : _r0 + row_blk, c0:c1]
+                    stream_buf_ref[slot, _r0 : _r0 + p12_rb, c0:c1]
                     if use_dbl_stream
-                    else stream_buf_ref[_r0 : _r0 + row_blk, c0:c1]
+                    else stream_buf_ref[_r0 : _r0 + p12_rb, c0:c1]
                 )
                 if stream_bf16_out:
                     cur_stream_s = cur_stream_s.astype(jnp.float32)
@@ -2107,16 +2126,21 @@ def pallas_fused_b1_b2_wpool_quant(
                 if stream_bf16_out:
                     smid_bf16 = smid_s.astype(jnp.bfloat16)
                     if use_dbl_stream:
-                        stream_buf_ref[slot, _r0 : _r0 + row_blk, c0:c1] = smid_bf16
+                        stream_buf_ref[slot, _r0 : _r0 + p12_rb, c0:c1] = smid_bf16
                     else:
-                        stream_buf_ref[_r0 : _r0 + row_blk, c0:c1] = smid_bf16
+                        stream_buf_ref[_r0 : _r0 + p12_rb, c0:c1] = smid_bf16
                     smid_s = smid_bf16.astype(jnp.float32)
                 else:
                     if use_dbl_stream:
-                        stream_buf_ref[slot, _r0 : _r0 + row_blk, c0:c1] = smid_s
+                        stream_buf_ref[slot, _r0 : _r0 + p12_rb, c0:c1] = smid_s
                     else:
-                        stream_buf_ref[_r0 : _r0 + row_blk, c0:c1] = smid_s
-                _sq_m = _sq_m + vpu_tree_sum_128(smid_s * smid_s)
+                        stream_buf_ref[_r0 : _r0 + p12_rb, c0:c1] = smid_s
+                if p12_sw > strip_w:
+                    for k2 in range(0, p12_sw, strip_w):
+                        sm_k = smid_s[:, k2 : k2 + strip_w]
+                        _sq_m = _sq_m + vpu_tree_sum_128(sm_k * sm_k)
+                else:
+                    _sq_m = _sq_m + vpu_tree_sum_128(smid_s * smid_s)
                 if use_dyn_wpool_fp8:
                     gain_s = b1_vecs_ref[2:3, c0:c1]
                     _g_am = jnp.maximum(
@@ -2399,8 +2423,17 @@ def pallas_fused_b1_b2_wpool_quant(
                 ).wait()
 
             # Quantize into 3D-compatible [bm * out_grp, 128] fp8 staging:
-            # 64x4096 (or 32x2048) for static_fp8, 8x512 zero-spill for nvfp4/dynamic.
-            if use_static_fp8 and not use_nvfp4_e2m1 and bm % 64 == 0 and he_dim % 4096 == 0:
+            # 128x4096 (EP=8 >=6 steps), 64x4096 (or 32x2048) for static_fp8, 8x512 for nvfp4/dynamic.
+            if (
+                use_static_fp8
+                and not use_nvfp4_e2m1
+                and ag_ep_size == 8
+                and num_steps >= 6
+                and bm % 128 == 0
+                and he_dim % 4096 == 0
+            ):
+                _qm, _qw = 128, 4096
+            elif use_static_fp8 and not use_nvfp4_e2m1 and bm % 64 == 0 and he_dim % 4096 == 0:
                 _qm, _qw = 64, 4096
             elif (
                 use_static_fp8
@@ -2501,9 +2534,10 @@ def pallas_fused_b1_b2_wpool_quant(
             ]
             n_stages = len(wave_phases[0])
 
-            # Advance overlapped stages (p2, p3, [p4_drain]) for earlier waves on static steps.
+            # Advance overlapped stages (p2, [p3, p4_drain]) for earlier waves on static steps.
+            _ph_end = (n_stages - 1) if use_ag_drain_last else n_stages
             for _wi, _we_k in enumerate(ag_wave_ends):
-                for _ph in range(1, n_stages):
+                for _ph in range(1, _ph_end):
                     _tgt_step = _we_k + _ph
                     if _tgt_step < num_steps:
                         @pl.when(step == _tgt_step)
@@ -2544,21 +2578,42 @@ def pallas_fused_b1_b2_wpool_quant(
                     ).wait()
                     _p1()
 
+            if use_ag_drain_last:
+                _dr_ph = n_stages - 1
+                for _wi, _we_k in enumerate(ag_wave_ends):
+                    _tgt_step = _we_k + _dr_ph
+                    if _tgt_step < num_steps:
+                        @pl.when(step == _tgt_step)
+                        def _run_ovl_drain(_fn=wave_phases[_wi][_dr_ph]):
+                            _fn()
+
             # Epilogue: advance remaining tail stages in wavefront order (_we_k + _ph)
             # so already-arrived earlier waves launch their next hop immediately while
             # the final tapered 128-tok wave finishes S1 concurrently.
             @pl.when(step == num_steps - 1)
             def _ag_tail_drain():
-                pending = sorted(
-                    (
-                        (_we_k + _ph, _wi, _ph)
-                        for _wi, _we_k in enumerate(ag_wave_ends)
-                        for _ph in range(1, n_stages)
-                        if _we_k + _ph >= num_steps
+                if use_ag_drain_last:
+                    pending = sorted(
+                        (
+                            (_we_k + _ph, 1 if _ph == n_stages - 1 else 0, _wi, _ph)
+                            for _wi, _we_k in enumerate(ag_wave_ends)
+                            for _ph in range(1, n_stages)
+                            if _we_k + _ph >= num_steps
+                        )
                     )
-                )
-                for _, _wi, _ph in pending:
-                    wave_phases[_wi][_ph]()
+                    for _, _, _wi, _ph in pending:
+                        wave_phases[_wi][_ph]()
+                else:
+                    pending = sorted(
+                        (
+                            (_we_k + _ph, _wi, _ph)
+                            for _wi, _we_k in enumerate(ag_wave_ends)
+                            for _ph in range(1, n_stages)
+                            if _we_k + _ph >= num_steps
+                        )
+                    )
+                    for _, _wi, _ph in pending:
+                        wave_phases[_wi][_ph]()
 
         elif use_hbm_out:
             for kh in range(0, he_dim, 2048):
