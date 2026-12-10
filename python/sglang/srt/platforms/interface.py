@@ -75,6 +75,19 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     piecewise_graph: bool = False
     hicache_device_kernels: bool = False
     supports_pynccl: bool = False
+    # Fork-local fields below; each default is today's non-TPU behaviour, so
+    # unlike the upstream fields some default to True.
+    # DP gather/scatter supports only equal per-rank blocks (DpPaddingMode.MAX_LEN).
+    uniform_dp_padding: bool = False
+    # Compiled programs must be identical on every rank; no rank-dependent branches.
+    rank_uniform_graphs: bool = False
+    # Device tensors can be sent point-to-point without a host copy.
+    device_p2p: bool = True
+    # Dynamo can trace raw torch.distributed (c10d functional) collectives.
+    traces_raw_collectives: bool = True
+    # maybe_compile leaves free-standing tensor helpers eager instead of
+    # torch.compile-ing them.
+    eager_helpers: bool = False
 
 
 class WeightUpdateReceiver:
