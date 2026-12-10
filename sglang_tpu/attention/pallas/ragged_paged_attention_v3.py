@@ -574,6 +574,8 @@ def _stationary_q_v2_process(
     cu_kv_lens_ref=None,
     page_indices_ref=None,
     page_size: int = 0,
+    start_fetch_bq_span=None,
+    wait_fetch_bq_span=None,
 ):
     """Stationary-Q v2 prefill engine: unpacked-KV VMEM ring, exact 256-slice unrolling,
     precomputed bf16 mask bias tiles, SW-2049 Q-unpack/epilogue fusion, direct 2D A3
@@ -717,7 +719,7 @@ def _stationary_q_v2_process(
     exp_scale = float(s_scale * math.log2(math.e))
     v_scale_val = float(v_scale) if v_scale is not None else 1.0
     seq_end_bkv = cdiv(kv_len, bkv_sz)
-    can_shared_prefix_batch = bool(
+    can_shared_prefix_batch_stream = bool(
         sliding_window is None
         and not ring_covers_all
         and use_causal_mask
@@ -735,6 +737,28 @@ def _stationary_q_v2_process(
         and page_size > 0
         and probe != "nocompute"
     )
+    can_shared_prefix_batch_ring = bool(
+        sliding_window is None
+        and ring_covers_all
+        and use_causal_mask
+        and use_mk128
+        and use_a3_out
+        and not use_staged_qo
+        and bq_sz in (512, 1024)
+        and tq_sz == 256
+        and prefix_topk_slices <= 0
+        and prefix_static_sink_slices <= 0
+        and not use_fp8_qk_dyn
+        and kv_lens_ref is not None
+        and cu_kv_lens_ref is not None
+        and page_indices_ref is not None
+        and page_size > 0
+        and probe != "nocompute"
+        and start_fetch_bq_span is not None
+        and wait_fetch_bq_span is not None
+        and cu_q_lens_ref.shape[0] > 3
+    )
+    can_shared_prefix_batch = can_shared_prefix_batch_stream or can_shared_prefix_batch_ring
 
     @pl.when(seq_idx == start_seq_idx)
     def _init_static_mask_tiles():
@@ -2098,12 +2122,20 @@ def _stationary_q_v2_process(
                     _do_scan_sh,
                     lambda: (seq_idx + 1, jnp.int32(0), valid_bq_rows),
                 )
-                is_sh_batched = sh_bkv_cnt >= 1
+                is_sh_batched = (
+                    jnp.logical_and(sh_bkv_cnt >= 1, (sh_batch_end - seq_idx) >= 3)
+                    if can_shared_prefix_batch_ring
+                    else (sh_bkv_cnt >= 1)
+                )
                 valid_bq_rows = lax.select(is_sh_batched, sh_tot_q, valid_bq_rows)
 
                 @pl.when(is_sh_batched)
                 def _mark_sh_batch_end():
                     sem_ids_ref[4] = sh_batch_end
+
+                if can_shared_prefix_batch_ring:
+                    next_seq_idx = lax.select(is_sh_batched, sh_batch_end, next_seq_idx)
+                    next_bq_idx = lax.select(is_sh_batched, jnp.int32(0), next_bq_idx)
 
 
         @pl.when(next_seq_idx < end_seq_idx)
@@ -4740,11 +4772,35 @@ def _stationary_q_v2_process(
 
         if ring_covers_all:
             prev_unpacked = sem_ids_ref[3]
+            if can_shared_prefix_batch_ring:
+                @pl.when(is_sh_batched)
+                def _start_sh_bq_span():
+                    wait_fetch_bq(seq_idx, bq_idx, bq_sem_idx)
+                    start_fetch_bq_span(cu_q_lens_ref[seq_idx], valid_bq_rows, bq_sem_idx)
 
-            @pl.loop(prev_unpacked, end_bkv_idx, unroll=False)
+            eff_ring_fetch_start = (
+                lax.select(is_sh_batched, jnp.int32(0), prev_unpacked)
+                if can_shared_prefix_batch_ring
+                else prev_unpacked
+            )
+            eff_ring_fetch_end = (
+                lax.select(is_sh_batched, sh_bkv_cnt, end_bkv_idx)
+                if can_shared_prefix_batch_ring
+                else end_bkv_idx
+            )
+
+            @pl.loop(eff_ring_fetch_start, eff_ring_fetch_end, unroll=False)
             def _fetch_and_unpack_ring(fetch_bkv_idx):
                 bkv_sem_idx = sem_ids_ref[1]
-                is_last_seq_bkv = (fetch_bkv_idx + 1) == seq_end_bkv
+                is_last_seq_bkv = (
+                    lax.select(
+                        is_sh_batched,
+                        jnp.bool_(False),
+                        (fetch_bkv_idx + 1) == seq_end_bkv,
+                    )
+                    if can_shared_prefix_batch_ring
+                    else ((fetch_bkv_idx + 1) == seq_end_bkv)
+                )
                 next_seq_bkv = lax.select(is_last_seq_bkv, seq_idx + 1, seq_idx)
                 next_bkv_to_fetch = lax.select(
                     is_last_seq_bkv, next_seq_start_bkv_idx, fetch_bkv_idx + 1
@@ -4839,9 +4895,16 @@ def _stationary_q_v2_process(
                                         k_sub_ref[kvh_z, hm_pad] = zk_h
                                         k_sub_ref[kvh_z, hm_pad + 1] = zk_h
 
-            @pl.when(end_bkv_idx > prev_unpacked)
-            def _advance_unpacked_cursor():
-                sem_ids_ref[3] = end_bkv_idx
+            if can_shared_prefix_batch_ring:
+                sem_ids_ref[3] = lax.select(
+                    is_sh_batched,
+                    jnp.int32(0),
+                    jnp.maximum(end_bkv_idx, prev_unpacked),
+                )
+            else:
+                @pl.when(end_bkv_idx > prev_unpacked)
+                def _advance_unpacked_cursor():
+                    sem_ids_ref[3] = end_bkv_idx
 
             if can_fuse_sw9_512 and probe != "nocompute":
                 wait_fetch_bq(seq_idx, bq_idx, bq_sem_idx)
@@ -6249,7 +6312,16 @@ def _stationary_q_v2_process(
                 and probe != "nocompute"
             )
             if can_fuse_full_ep:
-                wait_fetch_bq(seq_idx, bq_idx, bq_sem_idx)
+                if can_shared_prefix_batch_ring:
+                    @pl.when(is_sh_batched)
+                    def _wait_sh_bq_fep():
+                        wait_fetch_bq_span(cu_q_lens_ref[seq_idx], valid_bq_rows, bq_sem_idx)
+
+                    @pl.when(jnp.logical_not(is_sh_batched))
+                    def _wait_single_bq_fep():
+                        wait_fetch_bq(seq_idx, bq_idx, bq_sem_idx)
+                else:
+                    wait_fetch_bq(seq_idx, bq_idx, bq_sem_idx)
                 wait_send_bo(bo_sem_idx)
                 t_sl0_f = pl.ds(0, 256)
                 q_row_io_f = lax.broadcasted_iota(jnp.int32, (256, 128), 0)
@@ -6260,11 +6332,14 @@ def _stationary_q_v2_process(
                     and bq_sz != 256
                 )
                 qp_fep = _prep_u32_left_params((cu_q_lens_ref[seq_idx] + bq_idx * bq_sz) & 31) if fuse_q_fep else None
+                sh_s_end_f = sh_bkv_cnt * num_s if can_shared_prefix_batch_ring else jnp.int32(0)
+                sh_kv_end_f = sh_s_end_f * 256 if can_shared_prefix_batch_ring else jnp.int32(0)
 
                 @pl.loop(0, cdiv(valid_bq_rows, 256), unroll=False)
                 def _full_fep_tq(tq_i):
                     tq_off = tq_i * 256
                     r_sl_i = pl.ds(pl.multiple_of(tq_off, 256), 256)
+                    t_sl_dst = r_sl_i if can_shared_prefix_batch_ring else t_sl0_f
                     q_u32_sub = None if fuse_q_fep else _bq_view_ref(bq_sem_idx, r_sl_i, 256)
                     v_tq = jnp.minimum(256, valid_bq_rows - tq_off)
 
@@ -6281,7 +6356,7 @@ def _stationary_q_v2_process(
                             _store_qt_pair(
                                 _decode_q_pair(u_s, (s_u // 4) * 4, is_lo_ep),
                                 s_u,
-                                t_sl0_f,
+                                t_sl_dst,
                             )
 
                     @pl.when(v_tq < 256)
@@ -6299,7 +6374,7 @@ def _stationary_q_v2_process(
                             _store_qt_pair(
                                 _decode_q_pair(u_s, (s_u // 4) * 4, is_lo_ep),
                                 s_u,
-                                t_sl0_f,
+                                t_sl_dst,
                             )
 
                     qf_i = processed_q_len + tq_off
@@ -6307,17 +6382,24 @@ def _stationary_q_v2_process(
                     s_uh_i = jnp.clip(
                         jnp.minimum(kv_len, qf_i + 1) // 256, 0, s_hi_i
                     )
+                    if can_shared_prefix_batch_ring:
+                        qf_run = lax.select(is_sh_batched, sh_kv_end_f, qf_i)
+                        s_hi_run = lax.select(is_sh_batched, sh_s_end_f, s_hi_i)
+                        s_uh_run = lax.select(is_sh_batched, sh_s_end_f, s_uh_i)
+                        kv_len_run = lax.select(is_sh_batched, sh_kv_end_f, kv_len)
+                    else:
+                        qf_run, s_hi_run, s_uh_run, kv_len_run = qf_i, s_hi_i, s_uh_i, kv_len
                     use_full_direct_bo = True
                     _run_slice_range(
-                        qf_i,
+                        qf_run,
                         jnp.int32(0),
-                        s_hi_i,
+                        s_hi_run,
                         jnp.int32(0),
-                        s_uh_i,
+                        s_uh_run,
                         jnp.int32(0),
                         0,
-                        kv_len,
-                        t_sl0_f,
+                        kv_len_run,
+                        t_sl_dst,
                         out_bo_sem=bo_sem_idx if use_full_direct_bo else None,
                         out_bo_r_sl=r_sl_i if use_full_direct_bo else None,
                     )
@@ -6334,19 +6416,158 @@ def _stationary_q_v2_process(
                         if (use_full_direct_bo and mask_lt_ref is not None)
                         else jnp.bool_(False)
                     )
+                    need_tail_bo_w = (
+                        jnp.logical_and(
+                            jnp.logical_not(is_sh_batched),
+                            jnp.logical_not(bo_already_written),
+                        )
+                        if can_shared_prefix_batch_ring
+                        else jnp.logical_not(bo_already_written)
+                    )
 
-                    @pl.when(jnp.logical_not(bo_already_written))
+                    @pl.when(need_tail_bo_w)
                     def _fep_tail_bo_write():
                         for s_p in range(sq_pairs):
                             c_sl_i = pl.ds(pl.multiple_of(s_p * 128, 128), 128)
                             bo_x2_ref[bo_sem_idx, r_sl_i, c_sl_i] = (
                                 _pair_col_bf16(
-                                    acc_ref[2 * s_p, :, t_sl0_f],
-                                    acc_ref[2 * s_p + 1, :, t_sl0_f],
-                                    l_ref[2 * s_p, :, t_sl0_f],
-                                    l_ref[2 * s_p + 1, :, t_sl0_f],
+                                    acc_ref[2 * s_p, :, t_sl_dst],
+                                    acc_ref[2 * s_p + 1, :, t_sl_dst],
+                                    l_ref[2 * s_p, :, t_sl_dst],
+                                    l_ref[2 * s_p + 1, :, t_sl_dst],
                                 )
                             )
+
+                if can_shared_prefix_batch_ring:
+                    @pl.when(is_sh_batched)
+                    def _ring_sh_tail_and_bo():
+                        col_iota_sh = lax.broadcasted_iota(jnp.int32, (1, 1, tq_sz), 2)
+                        s0_q_base = cu_q_lens_ref[seq_idx]
+
+                        @pl.loop(seq_idx, sh_batch_end, unroll=False)
+                        def _sh_rt_s(cur_s):
+                            cur_q0 = cu_q_lens_ref[cur_s]
+                            cur_q1 = cu_q_lens_ref[cur_s + 1]
+                            cur_q_len = cur_q1 - cur_q0
+                            cur_rel_q0 = cur_q0 - s0_q_base
+                            cur_kv_len = kv_lens_ref[cur_s]
+                            cur_kv_q_gap = cur_kv_len - cur_q_len
+                            cur_end_bkv = cdiv(cur_kv_len, bkv_sz)
+                            tq_lo_s = cur_rel_q0 // tq_sz
+                            tq_hi_s = cdiv(cur_rel_q0 + cur_q_len, tq_sz)
+
+                            @pl.loop(sh_bkv_cnt, cur_end_bkv, unroll=False)
+                            def _sh_rt_bkv(bkv_idx):
+                                bkv_sem_idx = sem_ids_ref[1]
+                                has_more_bkv = (bkv_idx + 1) < cur_end_bkv
+                                has_more_s = (cur_s + 1) < sh_batch_end
+                                pf_seq = lax.select(
+                                    has_more_bkv,
+                                    cur_s,
+                                    lax.select(has_more_s, cur_s + 1, sh_batch_end),
+                                )
+                                pf_bkv = lax.select(
+                                    has_more_bkv,
+                                    bkv_idx + 1,
+                                    lax.select(has_more_s, sh_bkv_cnt, jnp.int32(0)),
+                                )
+                                next_bkv_sem_idx = (
+                                    lax.rem(bkv_sem_idx + 1, num_slots)
+                                    if num_slots > 2
+                                    else lax.select(bkv_sem_idx == 0, 1, 0)
+                                )
+
+                                @pl.when(pf_seq < end_seq_idx)
+                                def _pf_sh_rt():
+                                    sem_ids_ref[1] = next_bkv_sem_idx
+                                    start_fetch_bkv(pf_seq, pf_bkv, next_bkv_sem_idx)
+
+                                off_t, usz_t = wait_fetch_bkv(cur_s, bkv_idx, bkv_sem_idx)
+
+                                @pl.when(usz_t > 0)
+                                def _upd_sh_rt():
+                                    start_update_kv_cache(cur_s, bkv_sem_idx, off_t, usz_t)
+
+                                proc_kv_len = bkv_idx * bkv_sz
+                                eff_bkv_sz = jnp.clip(cur_kv_len - proc_kv_len, 0, bkv_sz)
+                                _unpack_bkv_block(
+                                    bkv_sem_idx,
+                                    bkv_idx,
+                                    0,
+                                    eff_bkv_sz,
+                                    0,
+                                    is_full_new_bkv=(
+                                        (usz_t == bkv_sz) if is_compact_2d_qkv else None
+                                    ),
+                                )
+
+                                @pl.loop(tq_lo_s, tq_hi_s, unroll=False)
+                                def _sh_rt_tq(i256):
+                                    tq_abs = i256 * tq_sz
+                                    t_sl = pl.ds(pl.multiple_of(tq_abs, tq_sz), tq_sz)
+                                    q_first_eff = cur_kv_q_gap + tq_abs - cur_rel_q0
+                                    strip_kv_hi = jnp.minimum(cur_kv_len, q_first_eff + tq_sz)
+                                    loc_hi = cdiv(jnp.clip(strip_kv_hi - proc_kv_len, 0, bkv_sz), 256)
+                                    max_unm_end = jnp.minimum(cur_kv_len, q_first_eff + 1)
+                                    loc_unm_hi = jnp.clip(
+                                        jnp.maximum(max_unm_end - proc_kv_len, 0) // 256, 0, loc_hi
+                                    )
+                                    rel_start = cur_rel_q0 - tq_abs
+                                    rel_end = rel_start + cur_q_len
+                                    col_ok = jnp.logical_and(col_iota_sh >= rel_start, col_iota_sh < rel_end)
+
+                                    @pl.when(loc_hi > 0)
+                                    def _run_sh_rt_strip():
+                                        z_a_sh = jnp.zeros((1, 64, tq_sz), jnp.float32)
+                                        z_l_sh = jnp.zeros((1, 8, tq_sz), jnp.float32)
+                                        for kv_h in range(sq_kv_heads):
+                                            @pl.loop(0, 8, unroll=False)
+                                            def _sh_rt_h(g_off, kv_h=kv_h):
+                                                g_sl = pl.ds(kv_h * 8 + g_off, 1)
+                                                qt_1 = q_t_ref[g_sl, :, t_sl]
+
+                                                def _unm_step(s_cur, carry):
+                                                    a_c, l_c = carry
+                                                    a_1, l_1 = _eval_mk128_head(
+                                                        kv_h, qt_1, None, 2 * s_cur, 1, ("none",)
+                                                    )
+                                                    return a_c + a_1, l_c + l_1
+
+                                                a_sum, l_sum = lax.fori_loop(
+                                                    0, loc_unm_hi, _unm_step, (z_a_sh, z_l_sh)
+                                                )
+
+                                                def _dyn_step(s_cur, carry):
+                                                    a_c, l_c = carry
+                                                    msk = _make_dyn_mask(
+                                                        q_first_eff, proc_kv_len + s_cur * 256, cur_kv_len
+                                                    )
+                                                    a_1, l_1 = _eval_mk128_head(
+                                                        kv_h, qt_1, None, 2 * s_cur, 1, (msk,)
+                                                    )
+                                                    return a_c + a_1, l_c + l_1
+
+                                                a_sum, l_sum = lax.fori_loop(
+                                                    loc_unm_hi, loc_hi, _dyn_step, (a_sum, l_sum)
+                                                )
+                                                l_ref[g_sl, :, t_sl] = jnp.where(
+                                                    col_ok, l_ref[g_sl, :, t_sl] + l_sum, l_ref[g_sl, :, t_sl]
+                                                )
+                                                acc_ref[g_sl, :, t_sl] = jnp.where(
+                                                    col_ok, acc_ref[g_sl, :, t_sl] + a_sum, acc_ref[g_sl, :, t_sl]
+                                                )
+
+                        @pl.loop(0, cdiv(valid_bq_rows, 256), unroll=False)
+                        def _sh_fep_bo_lp(tq_i):
+                            r_sl_b = pl.ds(pl.multiple_of(tq_i * 256, 256), 256)
+                            for s_p in range(sq_pairs):
+                                c_sl_b = pl.ds(pl.multiple_of(s_p * 128, 128), 128)
+                                bo_x2_ref[bo_sem_idx, r_sl_b, c_sl_b] = _pair_col_bf16(
+                                    acc_ref[2 * s_p, :, r_sl_b],
+                                    acc_ref[2 * s_p + 1, :, r_sl_b],
+                                    l_ref[2 * s_p, :, r_sl_b],
+                                    l_ref[2 * s_p + 1, :, r_sl_b],
+                                )
 
                 @pl.when(valid_bq_rows == bq_sz)
                 def _send_ff_full():
@@ -6933,7 +7154,7 @@ def _stationary_q_v2_process(
                     if use_tail_g8_sparse
                     else tail_bkv_start
                 )
-                if can_shared_prefix_batch:
+                if can_shared_prefix_batch_stream:
                     prefix_end_bkv = lax.select(is_sh_batched, sh_bkv_cnt, prefix_end_bkv)
 
                 if use_static_sink_only:
@@ -7891,7 +8112,7 @@ def _stationary_q_v2_process(
 
             eff_stream_tail_start = (
                 lax.select(is_sh_batched, end_bkv_idx, tail_bkv_start)
-                if can_shared_prefix_batch
+                if can_shared_prefix_batch_stream
                 else tail_bkv_start
             )
 
@@ -8252,7 +8473,7 @@ def _stationary_q_v2_process(
                         for _tqi in range(bq_sz // tq_sz):
                             _exec_stream_tq(_tqi)
 
-            if can_shared_prefix_batch:
+            if can_shared_prefix_batch_stream:
                 @pl.when(is_sh_batched)
                 def _run_batched_tail():
                     col_iota_sh = lax.broadcasted_iota(jnp.int32, (1, 1, tq_sz), 2)
@@ -14231,6 +14452,42 @@ def _ragged_paged_attention_kernel_loop(
     def wait_fetch_bq(seq_idx, bq_idx, bq_sem_idx):
         return _fetch_bq(seq_idx, bq_idx, bq_sem_idx, wait=True)
 
+    def _fetch_bq_span(q_len_start, sz, bq_sem_idx, *, wait=False):
+        sem = sems.at[1, bq_sem_idx]
+        vmem_ref = bq_x2_ref.at[bq_sem_idx]
+        if is_compact_2d_qkv:
+            al_st = pl.multiple_of((q_len_start // bq_row_align) * bq_row_align, bq_row_align)
+            al_en = pl.multiple_of(cdiv(q_len_start + sz, bq_row_align) * bq_row_align, bq_row_align)
+            al_sz = pl.multiple_of(al_en - al_st, bq_row_align)
+            _async_copy(
+                q_hbm_ref.at[pl.ds(al_st, al_sz), :],
+                vmem_ref.at[pl.ds(0, al_sz), :],
+                sem,
+                wait,
+            )
+            if wait and not (
+                bq_x2_ref.dtype == jnp.float8_e4m3fn
+                and not interpret
+                and not use_staged_qo_loop
+                and q_t_ref is not None
+                and bool(prefill_opts & _STATIONARY_Q_V2_OPTS)
+                and (bq_sz != 256)
+            ):
+                _align_bq_2d_rows(vmem_ref, q_len_start - al_st, bq_sz)
+            return
+        _async_copy(
+            q_hbm_ref.at[:, pl.ds(q_len_start, sz)],
+            vmem_ref.at[:, pl.ds(0, sz)],
+            sem,
+            wait,
+        )
+
+    def start_fetch_bq_span(q_len_start, sz, bq_sem_idx):
+        return _fetch_bq_span(q_len_start, sz, bq_sem_idx)
+
+    def wait_fetch_bq_span(q_len_start, sz, bq_sem_idx):
+        return _fetch_bq_span(q_len_start, sz, bq_sem_idx, wait=True)
+
     use_staged_qo_loop = bool(
         q_t_ref is not None
         and (prefill_opts & _STATIONARY_Q_V2_OPTS)
@@ -14910,6 +15167,8 @@ def _ragged_paged_attention_kernel_loop(
                 cu_kv_lens_ref=cu_kv_lens_ref,
                 page_indices_ref=page_indices_ref,
                 page_size=page_size,
+                start_fetch_bq_span=start_fetch_bq_span,
+                wait_fetch_bq_span=wait_fetch_bq_span,
             )
             return
 
