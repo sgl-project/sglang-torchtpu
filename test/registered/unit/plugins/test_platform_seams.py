@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU tests for the wave-1 platform seams: PlatformCapabilities, OotReplaceable
 (directly and through a HookRegistry class REPLACE),
-HelperCompilePolicy / maybe_compile. Runs without TPU hardware."""
+maybe_compile with PlatformCapabilities.eager_helpers. Runs without TPU hardware."""
 
 import ast
 import copy
@@ -18,7 +18,7 @@ import msgspec
 
 import sglang.srt.platforms as platforms_module
 from sglang.srt.compilation import helper_compile
-from sglang.srt.compilation.helper_compile import HelperCompilePolicy, maybe_compile
+from sglang.srt.compilation.helper_compile import maybe_compile
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
 from sglang.srt.plugins import hook_registry, oot_classes
@@ -274,6 +274,7 @@ class TestPlatformCapabilities(CustomTestCase):
         self.assertFalse(caps.rank_uniform_graphs)
         self.assertTrue(caps.device_p2p)
         self.assertTrue(caps.traces_raw_collectives)
+        self.assertFalse(caps.eager_helpers)
 
     def test_record_is_frozen_and_keyword_only(self):
         caps = PlatformCapabilities()
@@ -311,6 +312,7 @@ class TestTpuCapabilities(CustomTestCase):
                 "rank_uniform_graphs": True,
                 "device_p2p": False,
                 "traces_raw_collectives": False,
+                "eager_helpers": True,
             },
         )
 
@@ -656,21 +658,8 @@ class TestPluginSubclassesFollowReplacements(CustomTestCase):
         self.assertTrue(issubclass(followed, _Oot) and not issubclass(stray, _Oot))
 
 
-class _RecordingPolicy(HelperCompilePolicy):
-    def __init__(self):
-        self.calls = []
-
-    def compile_helper(self, fn, *, dynamic, backend, options):
-        self.calls.append((fn, dynamic, backend, dict(options)))
-        return "compiled"
-
-
-class _FakePlatform(SRTPlatform):
-    def __init__(self, policy):
-        self.policy = policy
-
-    def get_helper_compile_policy(self):
-        return self.policy
+class _EagerHelperPlatform(SRTPlatform):
+    capabilities = PlatformCapabilities(eager_helpers=True)
 
 
 def _helper(x):
@@ -683,7 +672,7 @@ class TestMaybeCompile(CustomTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def test_default_policy_is_torch_compile_as_written(self):
+    def test_default_is_torch_compile_as_written(self):
         self._with_platform(SRTPlatform())
         with patch.object(helper_compile.torch, "compile", return_value="c") as tc:
             self.assertEqual(maybe_compile(_helper), "c")
@@ -700,20 +689,23 @@ class TestMaybeCompile(CustomTestCase):
                 _helper, dynamic=False, backend="eager", fullgraph=True
             )
 
-    def test_disable_returns_fn_without_asking_the_platform(self):
-        policy = _RecordingPolicy()
-        self._with_platform(_FakePlatform(policy))
-        self.assertIs(maybe_compile(_helper, disable=True), _helper)
-        self.assertEqual(policy.calls, [])
+    def test_disable_returns_fn(self):
+        self._with_platform(SRTPlatform())
+        with patch.object(helper_compile.torch, "compile") as tc:
+            self.assertIs(maybe_compile(_helper, disable=True), _helper)
+            tc.assert_not_called()
 
-    def test_platform_policy_decides(self):
-        policy = _RecordingPolicy()
-        self._with_platform(_FakePlatform(policy))
-        decorated = maybe_compile(dynamic=True, backend="b", mode="m")(_helper)
-        self.assertEqual(decorated, "compiled")
-        self.assertEqual(policy.calls, [(_helper, True, "b", {"mode": "m"})])
+    def test_eager_helpers_returns_fn_whatever_the_arguments(self):
+        self._with_platform(_EagerHelperPlatform())
+        with patch.object(helper_compile.torch, "compile") as tc:
+            for dynamic in (True, False, None):
+                self.assertIs(
+                    maybe_compile(dynamic=dynamic, backend="b", mode="m")(_helper),
+                    _helper,
+                )
+            tc.assert_not_called()
 
-    def test_tpu_policy_leaves_every_helper_eager(self):
+    def test_tpu_leaves_every_helper_eager(self):
         """Same as today's @torch.compile(disable=_is_tpu): the function itself."""
         from sglang_tpu.platform import TpuOOTPlatform
         from sglang_tpu.tpu_platform import TpuSRTPlatform

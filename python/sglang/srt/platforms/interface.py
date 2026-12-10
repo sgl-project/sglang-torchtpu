@@ -23,7 +23,6 @@ from sglang.srt.platforms.device_mixin import DeviceMixin, PlatformEnum
 if TYPE_CHECKING:
     import torch
 
-    from sglang.srt.compilation.helper_compile import HelperCompilePolicy
     from sglang.srt.distributed.parallel_state import GroupCoordinator
     from sglang.srt.layers.moe.expert_executor import MoeExpertExecutorContext
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -86,6 +85,9 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     device_p2p: bool = True
     # Dynamo can trace raw torch.distributed (c10d functional) collectives.
     traces_raw_collectives: bool = True
+    # maybe_compile leaves free-standing tensor helpers eager instead of
+    # torch.compile-ing them.
+    eager_helpers: bool = False
 
 
 class WeightUpdateReceiver:
@@ -385,12 +387,6 @@ class SRTPlatform(DeviceMixin):
     def supports_torch_compile(self) -> bool:
         """Whether this platform consumes annotation-driven compile policies."""
         return False
-
-    def get_helper_compile_policy(self) -> HelperCompilePolicy:
-        """How standalone tensor helpers compile; the default is torch.compile."""
-        from sglang.srt.compilation.helper_compile import DEFAULT_HELPER_COMPILE_POLICY
-
-        return DEFAULT_HELPER_COMPILE_POLICY
 
     def narrows_padded_extend_attention(self) -> bool:
         """Whether attention runs on only the real rows of an extend batch MLP

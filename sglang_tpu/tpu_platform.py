@@ -30,7 +30,6 @@ from sglang_tpu.tpu_dma_hicache import (
 )
 
 if TYPE_CHECKING:
-    from sglang.srt.compilation.helper_compile import HelperCompilePolicy
     from sglang.srt.distributed.parallel_state import GroupCoordinator
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
     from sglang.srt.server_args import ServerArgs
@@ -1190,6 +1189,10 @@ class TpuSRTPlatform(SRTPlatform):
         rank_uniform_graphs=True,
         device_p2p=False,
         traces_raw_collectives=False,
+        # Every maybe_compile site was @torch.compile(dynamic=True,
+        # disable=... _is_tpu): torch_tpu has no dynamic-shape compile, and
+        # inside a compiled model graph a helper is traced inline anyway.
+        eager_helpers=True,
     )
 
     def get_traced_rank(
@@ -1781,11 +1784,6 @@ class TpuSRTPlatform(SRTPlatform):
 
     def supports_torch_compile(self) -> bool:
         return True
-
-    def get_helper_compile_policy(self) -> HelperCompilePolicy:
-        from sglang_tpu.compilation.helper_compile import TPU_HELPER_COMPILE_POLICY
-
-        return TPU_HELPER_COMPILE_POLICY
 
     def narrows_padded_extend_attention(self) -> bool:
         # The compiled forward runs the bucket-padded batch whole; narrowing

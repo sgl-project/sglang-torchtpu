@@ -1,50 +1,23 @@
-"""How a platform compiles free-standing tensor helpers (not model forwards).
+"""``maybe_compile``: ``torch.compile`` for free-standing tensor helpers (not model
+forwards), unless the platform leaves helpers eager.
 
-``maybe_compile`` replaces ``@torch.compile(dynamic=..., disable=<platform>)`` on
-module-level helpers: the platform's ``HelperCompilePolicy`` decides, at
-decoration time, whether and how the helper is compiled. A policy may leave a
-helper eager, so replace only a decorator whose ``disable=`` already covers every
-platform whose policy does; elsewhere that platform would stop compiling it.
+It replaces ``@torch.compile(dynamic=..., disable=<platform>)`` on module-level
+helpers: ``PlatformCapabilities.eager_helpers`` decides, at decoration time,
+whether a helper is compiled. Replace only a decorator whose ``disable=``
+already covers every platform that sets ``eager_helpers``; elsewhere that
+platform would stop compiling it.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from typing import Any, TypeVar
 
 import torch
 
-__all__ = [
-    "DEFAULT_HELPER_COMPILE_POLICY",
-    "HelperCompilePolicy",
-    "maybe_compile",
-]
+__all__ = ["maybe_compile"]
 
 F = TypeVar("F", bound=Callable[..., Any])
-
-
-class HelperCompilePolicy:
-    """Compiles standalone tensor helpers; the base reproduces in-tree behaviour.
-
-    Platforms override this through ``SRTPlatform.get_helper_compile_policy()``.
-    """
-
-    def compile_helper(
-        self,
-        fn: F,
-        *,
-        dynamic: bool | None,
-        backend: str | Callable | None,
-        options: Mapping[str, Any],
-    ) -> F:
-        """Compile a helper, as ``@torch.compile(...)`` with these arguments does."""
-        kwargs = dict(options)
-        if backend is not None:
-            kwargs["backend"] = backend
-        return torch.compile(fn, dynamic=dynamic, **kwargs)
-
-
-DEFAULT_HELPER_COMPILE_POLICY = HelperCompilePolicy()
 
 
 def maybe_compile(
@@ -55,7 +28,8 @@ def maybe_compile(
     disable: bool = False,
     **options: Any,
 ) -> F | Callable[[F], F]:
-    """``torch.compile`` a helper unless ``disable`` is set or the platform declines.
+    """``torch.compile`` a helper unless ``disable`` is set or the platform has
+    ``eager_helpers``.
 
     Works as ``@maybe_compile(dynamic=True)`` or ``maybe_compile(fn, dynamic=True)``.
     Defaults match ``torch.compile``'s, so ``dynamic=None`` is automatic-dynamic.
@@ -66,8 +40,11 @@ def maybe_compile(
             return target
         from sglang.srt.platforms import current_platform
 
-        return current_platform.get_helper_compile_policy().compile_helper(
-            target, dynamic=dynamic, backend=backend, options=options
-        )
+        if current_platform.capabilities.eager_helpers:
+            return target
+        kwargs = dict(options)
+        if backend is not None:
+            kwargs["backend"] = backend
+        return torch.compile(target, dynamic=dynamic, **kwargs)
 
     return decorator if fn is None else decorator(fn)
