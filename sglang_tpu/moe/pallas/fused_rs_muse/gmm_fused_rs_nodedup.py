@@ -4624,7 +4624,7 @@ def kernel_main_fused_rs(
                 last_gm,
                 last_sem,
                 last_stg,
-                (8, 16) if _short_4k_r16 else (32,),
+                tuple(b for b in M_BUCKETS if b < tile_m),
             )
         elif (_short_4k_r16 or _short_8k_r32) and not inter32_enabled:
             _reshape_by_caps(
