@@ -37,6 +37,9 @@ def _compact_keys_cfg(
     )
     if out32_rows == 128 and (n_macro * 32) <= 128:
         r_keep1 = 32
+    if ep_size == 16 and n_macro == 8:
+        out32_rows = 256
+        r_keep1 = 32
     r_keep2 = out32_rows // n_stage2_blks
     assert r_keep2 % 8 == 0
     direct_out32 = (n_macro * r_keep1) <= out32_rows
@@ -2160,6 +2163,9 @@ def pallas_compact_local_packed_keys(
     )
     if out32_rows == 128 and (n_macro * 32) <= 128:
         r_keep1 = 32
+    if ep_size == 16 and n_macro == 8:
+        out32_rows = 256
+        r_keep1 = 32
     r_keep2 = out32_rows // n_stage2_blks
     assert r_keep2 % 8 == 0
     direct_out32 = (n_macro * r_keep1) <= out32_rows
@@ -2900,6 +2906,8 @@ def pallas_fused_qblock_sortfree_route(
     compact_rotate_rs: bool = True,
     skip_sentinel_bucket: bool = True,
     return_rank_cnts: bool = True,
+    bitonic_stage_a: bool = False,
+    fast_stage_b: bool = False,
     interpret: bool = False,
 ) -> tuple[
     jax.Array,
@@ -2948,6 +2956,23 @@ def pallas_fused_qblock_sortfree_route(
         topk=topk,
         ep_size=ep_size,
         num_local_experts=num_local_experts,
+    )
+    use_bitonic_a = (
+        bitonic_stage_a
+        and topk == 8
+        and n_tok_blks in (4, 8, 12, 16, 24)
+        and num_experts
+        < (
+            1
+            << (
+                30
+                - (
+                    15
+                    if n_tok_blks == 24
+                    else (14 if n_tok_blks in (12, 16) else (13 if n_tok_blks == 8 else 12))
+                )
+            )
+        )
     )
     hdr_len = 2 + ep_size + num_local_experts * ep_size
     tot_hdr_need = hdr_len + ep_size
@@ -3204,162 +3229,243 @@ def pallas_fused_qblock_sortfree_route(
 
         # Stage A: Local `inv_perm_c` directly from VMEM `vg_vmem_ref[my_r0 : ...]`.
         my_r0 = pl.multiple_of(me * rows_per_rank, 8)
-        tok_r = (row_128 & jnp.int32(7)) * jnp.int32(16) + lax.shift_right_logical(
-            row_128, jnp.int32(3)
-        )
-        tok_c = (lane_128 & jnp.int32(7)) * jnp.int32(16) + lax.shift_right_logical(
-            lane_128, jnp.int32(3)
-        )
-        l_128_oh = (tok_r > tok_c).astype(oh_dtype)
-        lane_8_128 = lax.broadcasted_iota(jnp.int32, (8, LANE), 1)
-        tok_t_8 = lax.shift_right_logical(lane_8_128, jnp.int32(3))
-        pack_mask_128 = lax.shift_right_logical(
-            row_128, jnp.int32(3)
-        ) == lax.shift_right_logical(lane_128, jnp.int32(3))
-        b0_m16 = (tok_t_8 & jnp.int32(1)) != 0
-        b1_m16 = (tok_t_8 & jnp.int32(2)) != 0
-        b2_m16 = (tok_t_8 & jnp.int32(4)) != 0
-        b3_m16 = (tok_t_8 & jnp.int32(8)) != 0
-
-        last_rem = total_id_buckets - (b_strips - 1) * LANE
-        last_r8 = ((last_rem + 7) // 8) * 8
-        row_last = (
-            (b_strips - 1) * LANE
-            + lax.broadcasted_iota(jnp.int32, (last_r8, LANE), 0)
-            if last_r8 < LANE
-            else None
-        )
-        zero_last_pad = (
-            jnp.zeros((LANE - last_r8, LANE), dtype=oh_dtype)
-            if last_r8 < LANE
-            else None
-        )
-        init_cnts = tuple(
-            jnp.zeros(
-                (last_r8 if (s == b_strips - 1 and last_r8 < LANE) else LANE, LANE),
-                dtype=jnp.int32,
+        if use_bitonic_a:
+            from sglang_tpu.kernels.xor1_bridge_all_gather import (
+                _bitonic_n_tiles,
+                _run_bitonic_32k_two_half,
             )
-            for s in range(b_strips)
-        )
 
-        def _a_pass1(b, cnts_acc):
-            blk_8 = vg_vmem_ref[pl.ds(my_r0 + b * 8, 8), :]
-            rows_128 = jnp.concatenate([blk_8] * 16, axis=0)
-            r_t = rows_128.T
-            p0 = [
-                jnp.where(
-                    b0_m16,
-                    r_t[pl.ds((2 * i + 1) * 8, 8), :],
-                    r_t[pl.ds((2 * i) * 8, 8), :],
+            _r8_a = lax.broadcasted_iota(jnp.int32, (8, LANE), 0)
+            _l8_a = lax.broadcasted_iota(jnp.int32, (8, LANE), 1)
+            if n_tok_blks == 24:
+                _slot_bits = 15
+                _slot_mask = (1 << 15) - 1
+                _sent_a = jnp.int32((num_experts + 1) << _slot_bits)
+
+                def _load_k1_a(b0, b1):
+                    out = []
+                    for b in range(b0, b1):
+                        _idx_b = jnp.int32(b * 1024) + _r8_a * jnp.int32(LANE) + _l8_a
+                        if b < 24:
+                            _t = vg_vmem_ref[pl.ds(my_r0 + b * 8, 8), :]
+                            out.append(lax.shift_left(_t, jnp.int32(_slot_bits)) | _idx_b)
+                        else:
+                            out.append(_sent_a | _idx_b)
+                    return out
+
+                _run_bitonic_32k_two_half(
+                    lambda: _load_k1_a(0, 16),
+                    lambda: _load_k1_a(16, 32),
+                    lambda tile, _: tile,
+                    oh_vmem_ref,
+                    me,
                 )
-                for i in range(8)
-            ]
-            p1 = [jnp.where(b1_m16, p0[2 * i + 1], p0[2 * i]) for i in range(4)]
-            p2 = [jnp.where(b2_m16, p1[2 * i + 1], p1[2 * i]) for i in range(2)]
-            cols_src = jnp.where(b3_m16, p2[1], p2[0])
-            cols_r = [cols_src[k : k + 1, :] for k in range(topk)]
-            r0 = pl.multiple_of(b * LANE, LANE)
-            new_cnts = []
+
+                def _load_k2_a(b0, b1):
+                    out = []
+                    for b in range(b0, b1):
+                        _t = oh_vmem_ref[pl.ds(b * 8, 8), :]
+                        _idx_b = jnp.int32(b * 1024) + _r8_a * jnp.int32(LANE) + _l8_a
+                        out.append(
+                            lax.shift_left(_t & jnp.int32(_slot_mask), jnp.int32(_slot_bits))
+                            | _idx_b
+                        )
+                    return out
+
+                _run_bitonic_32k_two_half(
+                    lambda: _load_k2_a(0, 16),
+                    lambda: _load_k2_a(16, 32),
+                    lambda tile, _: tile & jnp.int32(_slot_mask),
+                    oh_vmem_ref,
+                    me,
+                )
+                for _b_a in range(24):
+                    inv_out_ref[pl.ds(pl.multiple_of(_b_a * 8, 8), 8), :] = oh_vmem_ref[
+                        pl.ds(_b_a * 8, 8), :
+                    ]
+            else:
+                _n_sort_a = 16 if n_tok_blks in (12, 16) else n_tok_blks
+                _slot_bits = 10 + (_n_sort_a.bit_length() - 1)
+                _slot_mask = (1 << _slot_bits) - 1
+                _sent_a = jnp.int32((num_experts + 1) << _slot_bits)
+                _k1_a = []
+                for _b_a in range(_n_sort_a):
+                    _idx_b = jnp.int32(_b_a * 1024) + _r8_a * jnp.int32(LANE) + _l8_a
+                    if _b_a < n_tok_blks:
+                        _t = vg_vmem_ref[pl.ds(my_r0 + _b_a * 8, 8), :]
+                        _k1_a.append(lax.shift_left(_t, jnp.int32(_slot_bits)) | _idx_b)
+                    else:
+                        _k1_a.append(_sent_a | _idx_b)
+                _s1_a = _bitonic_n_tiles(_k1_a, _n_sort_a, True)
+                _k2_a = [
+                    lax.shift_left(
+                        _s1_a[_b_a] & jnp.int32(_slot_mask), jnp.int32(_slot_bits)
+                    )
+                    | (jnp.int32(_b_a * 1024) + _r8_a * jnp.int32(LANE) + _l8_a)
+                    for _b_a in range(_n_sort_a)
+                ]
+                _s2_a = _bitonic_n_tiles(_k2_a, _n_sort_a, True)
+                for _b_a in range(n_tok_blks):
+                    inv_out_ref[pl.ds(pl.multiple_of(_b_a * 8, 8), 8), :] = (
+                        _s2_a[_b_a] & jnp.int32(_slot_mask)
+                    )
+        else:
+            tok_r = (row_128 & jnp.int32(7)) * jnp.int32(16) + lax.shift_right_logical(
+                row_128, jnp.int32(3)
+            )
+            tok_c = (lane_128 & jnp.int32(7)) * jnp.int32(16) + lax.shift_right_logical(
+                lane_128, jnp.int32(3)
+            )
+            l_128_oh = (tok_r > tok_c).astype(oh_dtype)
+            lane_8_128 = lax.broadcasted_iota(jnp.int32, (8, LANE), 1)
+            tok_t_8 = lax.shift_right_logical(lane_8_128, jnp.int32(3))
+            pack_mask_128 = lax.shift_right_logical(
+                row_128, jnp.int32(3)
+            ) == lax.shift_right_logical(lane_128, jnp.int32(3))
+            b0_m16 = (tok_t_8 & jnp.int32(1)) != 0
+            b1_m16 = (tok_t_8 & jnp.int32(2)) != 0
+            b2_m16 = (tok_t_8 & jnp.int32(4)) != 0
+            b3_m16 = (tok_t_8 & jnp.int32(8)) != 0
+
+            last_rem = total_id_buckets - (b_strips - 1) * LANE
+            last_r8 = ((last_rem + 7) // 8) * 8
+            row_last = (
+                (b_strips - 1) * LANE
+                + lax.broadcasted_iota(jnp.int32, (last_r8, LANE), 0)
+                if last_r8 < LANE
+                else None
+            )
+            zero_last_pad = (
+                jnp.zeros((LANE - last_r8, LANE), dtype=oh_dtype)
+                if last_r8 < LANE
+                else None
+            )
+            init_cnts = tuple(
+                jnp.zeros(
+                    (last_r8 if (s == b_strips - 1 and last_r8 < LANE) else LANE, LANE),
+                    dtype=jnp.int32,
+                )
+                for s in range(b_strips)
+            )
+
+            def _a_pass1(b, cnts_acc):
+                blk_8 = vg_vmem_ref[pl.ds(my_r0 + b * 8, 8), :]
+                rows_128 = jnp.concatenate([blk_8] * 16, axis=0)
+                r_t = rows_128.T
+                p0 = [
+                    jnp.where(
+                        b0_m16,
+                        r_t[pl.ds((2 * i + 1) * 8, 8), :],
+                        r_t[pl.ds((2 * i) * 8, 8), :],
+                    )
+                    for i in range(8)
+                ]
+                p1 = [jnp.where(b1_m16, p0[2 * i + 1], p0[2 * i]) for i in range(4)]
+                p2 = [jnp.where(b2_m16, p1[2 * i + 1], p1[2 * i]) for i in range(2)]
+                cols_src = jnp.where(b3_m16, p2[1], p2[0])
+                cols_r = [cols_src[k : k + 1, :] for k in range(topk)]
+                r0 = pl.multiple_of(b * LANE, LANE)
+                new_cnts = []
+                for s in range(b_strips):
+                    if s == b_strips - 1 and last_r8 < LANE:
+                        oh_et = (cols_r[0] == row_last).astype(jnp.int32)
+                        for k in range(1, topk):
+                            oh_et = oh_et + (cols_r[k] == row_last).astype(jnp.int32)
+                        new_cnts.append(cnts_acc[s] + oh_et)
+                        oh_vmem_ref[pl.ds(r0, LANE), pl.ds(s * LANE, LANE)] = (
+                            jnp.concatenate([oh_et.astype(oh_dtype), zero_last_pad], axis=0).T
+                        )
+                    else:
+                        row_s_iota = s * LANE + row_128
+                        oh_et = (cols_r[0] == row_s_iota).astype(jnp.int32)
+                        for k in range(1, topk):
+                            oh_et = oh_et + (cols_r[k] == row_s_iota).astype(jnp.int32)
+                        new_cnts.append(cnts_acc[s] + oh_et)
+                        oh_vmem_ref[pl.ds(r0, LANE), pl.ds(s * LANE, LANE)] = (
+                            oh_et.astype(oh_dtype).T
+                        )
+                return tuple(new_cnts)
+
+            tot_oh_et = lax.fori_loop(0, n_tok_blks, _a_pass1, init_cnts)
+            starts_strips = []
+            carry_total = jnp.zeros((8, 1), dtype=jnp.int32)
             for s in range(b_strips):
+                t_et = tot_oh_et[s]
                 if s == b_strips - 1 and last_r8 < LANE:
-                    oh_et = (cols_r[0] == row_last).astype(jnp.int32)
-                    for k in range(1, topk):
-                        oh_et = oh_et + (cols_r[k] == row_last).astype(jnp.int32)
-                    new_cnts.append(cnts_acc[s] + oh_et)
-                    oh_vmem_ref[pl.ds(r0, LANE), pl.ds(s * LANE, LANE)] = (
-                        jnp.concatenate([oh_et.astype(oh_dtype), zero_last_pad], axis=0).T
+                    t_et = jnp.concatenate(
+                        [t_et, jnp.zeros((LANE - last_r8, LANE), dtype=jnp.int32)], axis=0
                     )
-                else:
-                    row_s_iota = s * LANE + row_128
-                    oh_et = (cols_r[0] == row_s_iota).astype(jnp.int32)
-                    for k in range(1, topk):
-                        oh_et = oh_et + (cols_r[k] == row_s_iota).astype(jnp.int32)
-                    new_cnts.append(cnts_acc[s] + oh_et)
-                    oh_vmem_ref[pl.ds(r0, LANE), pl.ds(s * LANE, LANE)] = (
-                        oh_et.astype(oh_dtype).T
+                t_lo = (t_et & jnp.int32(127)).astype(jnp.bfloat16)
+                t_hi = lax.shift_right_logical(t_et, jnp.int32(7)).astype(jnp.bfloat16)
+                cnt_s = (
+                    lax.shift_left(
+                        jnp.matmul(t_hi, ones_128, preferred_element_type=jnp.float32).astype(
+                            jnp.int32
+                        ),
+                        jnp.int32(7),
                     )
-            return tuple(new_cnts)
-
-        tot_oh_et = lax.fori_loop(0, n_tok_blks, _a_pass1, init_cnts)
-        starts_strips = []
-        carry_total = jnp.zeros((8, 1), dtype=jnp.int32)
-        for s in range(b_strips):
-            t_et = tot_oh_et[s]
-            if s == b_strips - 1 and last_r8 < LANE:
-                t_et = jnp.concatenate(
-                    [t_et, jnp.zeros((LANE - last_r8, LANE), dtype=jnp.int32)], axis=0
-                )
-            t_lo = (t_et & jnp.int32(127)).astype(jnp.bfloat16)
-            t_hi = lax.shift_right_logical(t_et, jnp.int32(7)).astype(jnp.bfloat16)
-            cnt_s = (
-                lax.shift_left(
-                    jnp.matmul(t_hi, ones_128, preferred_element_type=jnp.float32).astype(
+                    + jnp.matmul(t_lo, ones_128, preferred_element_type=jnp.float32).astype(
                         jnp.int32
-                    ),
-                    jnp.int32(7),
-                )
-                + jnp.matmul(t_lo, ones_128, preferred_element_type=jnp.float32).astype(
-                    jnp.int32
-                )
-            ).T[:8, :]
-            lo7 = (cnt_s & jnp.int32(127)).astype(jnp.bfloat16)
-            hi7 = lax.shift_right_logical(cnt_s, jnp.int32(7)).astype(jnp.bfloat16)
-            starts_strips.append(
-                lax.shift_left(
-                    jnp.matmul(hi7, u_128, preferred_element_type=jnp.float32).astype(
+                    )
+                ).T[:8, :]
+                lo7 = (cnt_s & jnp.int32(127)).astype(jnp.bfloat16)
+                hi7 = lax.shift_right_logical(cnt_s, jnp.int32(7)).astype(jnp.bfloat16)
+                starts_strips.append(
+                    lax.shift_left(
+                        jnp.matmul(hi7, u_128, preferred_element_type=jnp.float32).astype(
+                            jnp.int32
+                        ),
+                        jnp.int32(7),
+                    )
+                    + jnp.matmul(lo7, u_128, preferred_element_type=jnp.float32).astype(
                         jnp.int32
-                    ),
-                    jnp.int32(7),
+                    )
+                    + carry_total
                 )
-                + jnp.matmul(lo7, u_128, preferred_element_type=jnp.float32).astype(
-                    jnp.int32
+                carry_total = carry_total + jnp.max(
+                    jnp.sum(cnt_s, axis=1, keepdims=True), axis=0, keepdims=True
                 )
-                + carry_total
-            )
-            carry_total = carry_total + jnp.max(
-                jnp.sum(cnt_s, axis=1, keepdims=True), axis=0, keepdims=True
-            )
 
-        k_mod8_8 = lane_8_128 & jnp.int32(7)
+            k_mod8_8 = lane_8_128 & jnp.int32(7)
 
-        def _a_pass2(b, run_strips):
-            blk_8 = vg_vmem_ref[pl.ds(my_r0 + b * 8, 8), :]
-            rows_128 = jnp.concatenate([blk_8] * 16, axis=0)
-            r0 = pl.multiple_of(b * LANE, LANE)
-            acc_128 = jnp.zeros((LANE, LANE), dtype=jnp.int32)
-            next_run = []
-            for s in range(b_strips):
-                oh_bs = oh_vmem_ref[pl.ds(r0, LANE), pl.ds(s * LANE, LANE)]
-                intra_s = jnp.matmul(
-                    l_128_oh, oh_bs, preferred_element_type=jnp.float32
-                ).astype(jnp.int32)
-                run_s = run_strips[s]
-                rank_bs = (
-                    intra_s.reshape(LANE // 8, 8, LANE) + run_s[None, :, :]
-                ).reshape(LANE, LANE)
-                rel_s = rows_128 - jnp.int32(s * LANE)
-                in_s = (rel_s >= 0) & (rel_s < LANE)
-                g_s = jnp.take_along_axis(
-                    rank_bs, jnp.where(in_s, rel_s, jnp.int32(0)), axis=1
-                )
-                acc_128 = acc_128 + jnp.where(in_s, g_s, jnp.int32(0))
-                b_cnt_1 = intra_s[LANE - 1 : LANE, :] + oh_bs[LANE - 1 : LANE, :].astype(
-                    jnp.int32
-                )
-                next_run.append(run_s + jnp.broadcast_to(b_cnt_1, (8, LANE)))
-            acc_m = jnp.where(pack_mask_128, acc_128, jnp.int32(0))
-            out_8 = acc_m[pl.ds(0, 8), :]
-            for _t in range(1, 16):
-                out_8 = out_8 + acc_m[pl.ds(_t * 8, 8), :]
-            tie_8 = jnp.zeros((8, LANE), dtype=jnp.int32)
-            for d in range(1, topk):
-                tie_8 = tie_8 + (
-                    (blk_8 == jnp.roll(blk_8, d, axis=1)) & (k_mod8_8 >= d)
-                ).astype(jnp.int32)
-            inv_out_ref[pl.ds(pl.multiple_of(b * 8, 8), 8), :] = out_8 + tie_8
-            return tuple(next_run)
+            def _a_pass2(b, run_strips):
+                blk_8 = vg_vmem_ref[pl.ds(my_r0 + b * 8, 8), :]
+                rows_128 = jnp.concatenate([blk_8] * 16, axis=0)
+                r0 = pl.multiple_of(b * LANE, LANE)
+                acc_128 = jnp.zeros((LANE, LANE), dtype=jnp.int32)
+                next_run = []
+                for s in range(b_strips):
+                    oh_bs = oh_vmem_ref[pl.ds(r0, LANE), pl.ds(s * LANE, LANE)]
+                    intra_s = jnp.matmul(
+                        l_128_oh, oh_bs, preferred_element_type=jnp.float32
+                    ).astype(jnp.int32)
+                    run_s = run_strips[s]
+                    rank_bs = (
+                        intra_s.reshape(LANE // 8, 8, LANE) + run_s[None, :, :]
+                    ).reshape(LANE, LANE)
+                    rel_s = rows_128 - jnp.int32(s * LANE)
+                    in_s = (rel_s >= 0) & (rel_s < LANE)
+                    g_s = jnp.take_along_axis(
+                        rank_bs, jnp.where(in_s, rel_s, jnp.int32(0)), axis=1
+                    )
+                    acc_128 = acc_128 + jnp.where(in_s, g_s, jnp.int32(0))
+                    b_cnt_1 = intra_s[LANE - 1 : LANE, :] + oh_bs[LANE - 1 : LANE, :].astype(
+                        jnp.int32
+                    )
+                    next_run.append(run_s + jnp.broadcast_to(b_cnt_1, (8, LANE)))
+                acc_m = jnp.where(pack_mask_128, acc_128, jnp.int32(0))
+                out_8 = acc_m[pl.ds(0, 8), :]
+                for _t in range(1, 16):
+                    out_8 = out_8 + acc_m[pl.ds(_t * 8, 8), :]
+                tie_8 = jnp.zeros((8, LANE), dtype=jnp.int32)
+                for d in range(1, topk):
+                    tie_8 = tie_8 + (
+                        (blk_8 == jnp.roll(blk_8, d, axis=1)) & (k_mod8_8 >= d)
+                    ).astype(jnp.int32)
+                inv_out_ref[pl.ds(pl.multiple_of(b * 8, 8), 8), :] = out_8 + tie_8
+                return tuple(next_run)
 
-        lax.fori_loop(0, n_tok_blks, _a_pass2, tuple(starts_strips))
+            lax.fori_loop(0, n_tok_blks, _a_pass2, tuple(starts_strips))
 
         # Stage B: Expert counts + Rank counts directly from VMEM `vg_vmem_ref`.
         lane_1d = lane_8
@@ -3376,8 +3482,7 @@ def pallas_fused_qblock_sortfree_route(
         extra_need = 2 if has_pad_sentinel else 1
         fold_bef = bool(rem_e > 0 and (rem_e + extra_need) <= 8)
 
-        def _b_chip_step(c, carry):
-            ce_mat, lgs_mat, rk_mat = carry
+        def _chip_cnt_mat(c):
             r0_c = pl.multiple_of(c * g_rows_per_chip, 8)
             g_chip = vg_vmem_ref[pl.ds(r0_c, g_rows_per_chip), :]
             rel_c = g_chip - go
@@ -3397,7 +3502,7 @@ def pallas_fused_qblock_sortfree_route(
                     m_g = m_g + jnp.where(
                         g_chip < go, jnp.int32(1 << (4 * rem_e)), jnp.int32(0)
                     )
-                    if has_pad_sentinel:
+                    if has_pad_sentinel and not fast_stage_b:
                         m_g = m_g + jnp.where(
                             g_chip < jnp.int32(num_experts),
                             jnp.int32(1 << (4 * (rem_e + 1))),
@@ -3438,40 +3543,88 @@ def pallas_fused_qblock_sortfree_route(
                     g_acc = unp if g_acc is None else [a + b for a, b in zip(g_acc, unp)]
                 rows.extend(g_acc)
             if not fold_bef:
-                rows.append(
-                    jnp.sum((g_chip < go).astype(jnp.int32), axis=0, keepdims=True)
-                )
-                if has_pad_sentinel:
+                if fast_stage_b:
+                    bef_8_acc = jnp.zeros((8, LANE), dtype=jnp.int32)
+                    for k in range(n_vreg_chip):
+                        bef_8_acc = bef_8_acc + (
+                            g_chip[pl.ds(k * 8, 8), :] < go
+                        ).astype(jnp.int32)
+                    rows.append(jnp.sum(bef_8_acc, axis=0, keepdims=True))
+                else:
                     rows.append(
-                        jnp.sum(
-                            (g_chip < jnp.int32(num_experts)).astype(jnp.int32),
-                            axis=0,
-                            keepdims=True,
-                        )
+                        jnp.sum((g_chip < go).astype(jnp.int32), axis=0, keepdims=True)
                     )
-            cnt_mat = jnp.concatenate(rows + zero_pad_rows, axis=0)
-            row_sums = jnp.broadcast_to(
-                jnp.sum(cnt_mat, axis=1, keepdims=True), (e_pad, LANE)
-            )
-            ce_mat = jnp.where(lane_e == c, row_sums, ce_mat)
-            lgs_mat = lgs_mat + row_sums
-            if return_rank_cnts:
-                rsum = _swar8_rank_hist(
-                    g_chip, g_rows_per_chip, ep_size, num_local_experts
-                )
-                return ce_mat, lgs_mat, rk_mat + rsum
-            return ce_mat, lgs_mat, rk_mat
+                if has_pad_sentinel:
+                    if fast_stage_b:
+                        rows.append(jnp.zeros((1, LANE), dtype=jnp.int32))
+                    else:
+                        rows.append(
+                            jnp.sum(
+                                (g_chip < jnp.int32(num_experts)).astype(jnp.int32),
+                                axis=0,
+                                keepdims=True,
+                            )
+                        )
+            return g_chip, jnp.concatenate(rows + zero_pad_rows, axis=0)
 
-        ce_fin, lgs_fin, rk_fin = lax.fori_loop(
-            0,
-            ep_size,
-            _b_chip_step,
-            (
-                jnp.zeros((e_pad, LANE), dtype=jnp.int32),
-                jnp.zeros((e_pad, LANE), dtype=jnp.int32),
-                jnp.zeros((ep_size, LANE), dtype=jnp.int32),
-            ),
-        )
+        if fast_stage_b:
+            def _b_chip_step_fast(c, carry):
+                ce_mat, rk_mat = carry
+                g_chip, cnt_mat = _chip_cnt_mat(c)
+                row_sums = jnp.broadcast_to(
+                    jnp.sum(cnt_mat, axis=1, keepdims=True), (e_pad, LANE)
+                )
+                ce_mat = jnp.where(lane_e == c, row_sums, ce_mat)
+                if return_rank_cnts:
+                    rsum = _swar8_rank_hist(
+                        g_chip, g_rows_per_chip, ep_size, num_local_experts
+                    )
+                    return ce_mat, rk_mat + rsum
+                return ce_mat, rk_mat
+
+            ce_fin, rk_fin = lax.fori_loop(
+                0,
+                ep_size,
+                _b_chip_step_fast,
+                (
+                    jnp.zeros((e_pad, LANE), dtype=jnp.int32),
+                    jnp.zeros((ep_size, LANE), dtype=jnp.int32),
+                ),
+            )
+            lgs_fin = jnp.broadcast_to(
+                jnp.sum(
+                    jnp.where(lane_e < jnp.int32(ep_size), ce_fin, jnp.int32(0)),
+                    axis=1,
+                    keepdims=True,
+                ),
+                (e_pad, LANE),
+            )
+        else:
+            def _b_chip_step(c, carry):
+                ce_mat, lgs_mat, rk_mat = carry
+                g_chip, cnt_mat = _chip_cnt_mat(c)
+                row_sums = jnp.broadcast_to(
+                    jnp.sum(cnt_mat, axis=1, keepdims=True), (e_pad, LANE)
+                )
+                ce_mat = jnp.where(lane_e == c, row_sums, ce_mat)
+                lgs_mat = lgs_mat + row_sums
+                if return_rank_cnts:
+                    rsum = _swar8_rank_hist(
+                        g_chip, g_rows_per_chip, ep_size, num_local_experts
+                    )
+                    return ce_mat, lgs_mat, rk_mat + rsum
+                return ce_mat, lgs_mat, rk_mat
+
+            ce_fin, lgs_fin, rk_fin = lax.fori_loop(
+                0,
+                ep_size,
+                _b_chip_step,
+                (
+                    jnp.zeros((e_pad, LANE), dtype=jnp.int32),
+                    jnp.zeros((e_pad, LANE), dtype=jnp.int32),
+                    jnp.zeros((ep_size, LANE), dtype=jnp.int32),
+                ),
+            )
         bef_8 = jnp.broadcast_to(
             ce_fin[num_local_experts : num_local_experts + 1, :], (8, LANE)
         )
@@ -3483,12 +3636,22 @@ def pallas_fused_qblock_sortfree_route(
             )
         )
         if has_pad_sentinel:
-            act_8 = jnp.broadcast_to(
-                ce_fin[num_local_experts + 1 : num_local_experts + 2, :], (8, LANE)
-            )
-            active_my_slots = jnp.max(
-                jnp.sum(jnp.where(lane_1d == me, act_8, 0), axis=1)
-            )
+            if fast_stage_b:
+                _my_r0_act = pl.multiple_of(me * g_rows_per_chip, 8)
+                _act_acc_8 = jnp.zeros((8, LANE), dtype=jnp.int32)
+                for _k_a in range(n_vreg_chip):
+                    _act_acc_8 = _act_acc_8 + (
+                        vg_vmem_ref[pl.ds(_my_r0_act + _k_a * 8, 8), :]
+                        < jnp.int32(num_experts)
+                    ).astype(jnp.int32)
+                active_my_slots = jnp.sum(_act_acc_8)
+            else:
+                act_8 = jnp.broadcast_to(
+                    ce_fin[num_local_experts + 1 : num_local_experts + 2, :], (8, LANE)
+                )
+                active_my_slots = jnp.max(
+                    jnp.sum(jnp.where(lane_1d == me, act_8, 0), axis=1)
+                )
         else:
             active_my_slots = jnp.int32(0)
         my_col = jnp.where(lane_e == me, ce_fin, 0)
@@ -3530,15 +3693,16 @@ def pallas_fused_qblock_sortfree_route(
         h_strips = list(hs_l)
         h_strips[0] = jnp.where(lane_1d == 0, local_start, h_strips[0])
         h_strips[0] = jnp.where(lane_1d == 1, t_recv, h_strips[0])
-        rk_row8 = jnp.zeros((8, LANE), dtype=jnp.int32)
-        for ri in range(ep_size):
-            rk_row8 = jnp.where(lane_1d == ri, rk_fin[ri, 0], rk_row8)
-        for rhs in range(hdr_len // LANE, (hdr_len + ep_size - 1) // LANE + 1):
-            roff = hdr_len - rhs * LANE
-            rin = (lane_1d >= roff) & (lane_1d < roff + ep_size)
-            h_strips[rhs] = jnp.where(
-                rin, jnp.roll(rk_row8, roff % LANE, axis=1), h_strips[rhs]
-            )
+        if return_rank_cnts:
+            rk_row8 = jnp.zeros((8, LANE), dtype=jnp.int32)
+            for ri in range(ep_size):
+                rk_row8 = jnp.where(lane_1d == ri, rk_fin[ri, 0], rk_row8)
+            for rhs in range(hdr_len // LANE, (hdr_len + ep_size - 1) // LANE + 1):
+                roff = hdr_len - rhs * LANE
+                rin = (lane_1d >= roff) & (lane_1d < roff + ep_size)
+                h_strips[rhs] = jnp.where(
+                    rin, jnp.roll(rk_row8, roff % LANE, axis=1), h_strips[rhs]
+                )
         for hs in range(hdr_strips):
             hdr_out_ref[pl.ds(0, 8), pl.ds(hs * LANE, LANE)] = h_strips[hs]
 
@@ -3569,8 +3733,16 @@ def pallas_fused_qblock_sortfree_route(
             jax.ShapeDtypeStruct((ck_cfg["out_mid_rows"], LANE), jnp.int32)
         )
     out_shapes.append(jax.ShapeDtypeStruct((8, LANE), jnp.int32))
+    if use_bitonic_a:
+        _oh_scr = (
+            pltpu.VMEM((256, LANE), jnp.int32)
+            if n_tok_blks == 24
+            else pltpu.VMEM((8, LANE), oh_dtype)
+        )
+    else:
+        _oh_scr = pltpu.VMEM((t_local, b_pad), oh_dtype)
     scratch_shapes = [
-        pltpu.VMEM((t_local, b_pad), oh_dtype),
+        _oh_scr,
         pltpu.VMEM((total_rows, LANE), jnp.int32),
         pltpu.VMEM((2 * LANE if use_two_halves else LANE, LANE), jnp.int32),
     ]
