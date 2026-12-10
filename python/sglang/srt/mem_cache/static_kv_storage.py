@@ -18,7 +18,7 @@ import msgspec
 import torch
 
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
-from sglang.srt.mem_cache.allocator.swa import window_page_size_of
+from sglang.srt.mem_cache.allocator.swa import finer_window_pages, window_page_size_of
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.kv.advance import (
     TrackingAdvance,
@@ -408,10 +408,11 @@ class StaticKVStorage:
         out_indices_cpu: Optional[torch.Tensor] = None,
     ) -> Optional[torch.Tensor]:
         allocator = self._allocator
-        # A window pool paged finer than the full one evicts per pool; otherwise
-        # over estimate the number of tokens: assume each request needs a new page.
-        evict_for_decode = getattr(allocator, "evict_for_decode", None)
-        if evict_for_decode is None or not evict_for_decode(tree_cache, seq_lens_cpu):
+        if finer_window_pages(allocator):
+            # Each pool evicts for its own page crossings.
+            allocator.evict_for_decode(tree_cache, seq_lens_cpu)
+        else:
+            # Over estimate the number of tokens: assume each request needs a new page.
             make_room(len(seq_lens) * allocator.page_size)
 
         # DSV4-NPU allocator also needs req_pool_indices for C128 KV allocation and

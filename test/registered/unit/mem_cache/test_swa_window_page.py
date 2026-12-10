@@ -29,6 +29,7 @@ from sglang.srt.mem_cache.allocator.swa import (
 from sglang.srt.mem_cache.common import free_kv_row_segments
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.prefill_budget import SWAPrefillBudget
+from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.pool_configurator import SWARequestCapPoolConfigurator
 from sglang.srt.platforms.interface import SRTPlatform
@@ -180,7 +181,7 @@ class TestSWAWindowPage(CustomTestCase):
         """The decode take evicts a window page per window crossing and a full
         page per full crossing, not a full page per request in both pools."""
         alloc = _allocator()
-        alloc.alloc_extend(
+        rows = alloc.alloc_extend(
             prefix_lens=_i64(0, 0),
             prefix_lens_cpu=_i64(0, 0),
             seq_lens=_i64(16, 4),
@@ -193,16 +194,23 @@ class TestSWAWindowPage(CustomTestCase):
         cache = SimpleNamespace(
             supports_prefix_sharing=lambda: True, evict_for_alloc=demands.append
         )
+        rooms = []
+        storage = StaticKVStorage(None, alloc)
         # Position 16 opens a full and a window page, position 4 a window page.
-        self.assertTrue(alloc.evict_for_decode(cache, _i64(17, 5)))
+        storage.take_decode(
+            rows=None,
+            seq_lens=_i64(17, 5),
+            seq_lens_cpu=_i64(17, 5),
+            last_loc=torch.stack([rows[15], rows[19]]),
+            make_room=rooms.append,
+            tree_cache=cache,
+        )
+        self.assertEqual(rooms, [])
         (demand,) = demands
         self.assertEqual(demand.full_tokens, PAGE)
         self.assertEqual(
             dict(demand.window_tokens),
             {name: 2 * SWA_PAGE for name in alloc.window_pool_names()},
-        )
-        self.assertFalse(
-            _allocator(swa_page_size=None).evict_for_decode(cache, _i64(17, 5))
         )
 
     @parameterized.expand(

@@ -305,15 +305,12 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             (swa_capacity, self.swa_available_size()),
         )
 
-    def evict_for_decode(self, tree_cache, seq_lens_cpu: torch.Tensor) -> bool:
-        """Make room for one decode token per request, each pool evicting for
-        its own page crossings. Returns False when the window pool pages like
-        the full one, so the caller's one-full-page-per-request estimate applies.
-        """
-        if not self.finer_swa_pages:
-            return False
+    def evict_for_decode(self, tree_cache, seq_lens_cpu: torch.Tensor) -> None:
+        """Make room for one decode token per request when the window pool pages
+        finer than the full one, each pool evicting for its own page crossings."""
+        assert self.finer_swa_pages
         if tree_cache is None or not tree_cache.supports_prefix_sharing():
-            return True
+            return
         from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 
         full_tokens = self.page_size * get_num_new_pages(
@@ -334,7 +331,6 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                     },
                 )
             )
-        return True
 
     def evict_to_free_tokens(self, tree_cache, num_tokens: int) -> None:
         from sglang.srt.mem_cache.kv.alloc.demand import KVDemand

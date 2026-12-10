@@ -491,6 +491,11 @@ def _release_overallocated_kv_indices(
             f"Unexpected overallocated KV cache, {req.kv.kv_committed_len=}, {req.kv.kv_allocated_len=}"
         )
 
+    # Rows under cache_protected_len belong to the tree: a strip-thinking
+    # retraction owns only the prompt, which can end below what its re-prefill's
+    # checkpoint protected.
+    start_p = max(start_p, req.kv.cache_protected_len)
+
     # Align to the ALLOCATOR's page, which under DCP is wider than the kernel
     # page: paged free() releases the whole page containing any freed index, so
     # a boundary aligned only to the kernel page could free a widened page whose
@@ -505,12 +510,8 @@ def _release_overallocated_kv_indices(
         # The row's own release returns the full page that start_p was rounded
         # up through, but only the window pages up to the owned end: give back
         # the live window pages between the owned end and that full-page
-        # boundary, outside the span retirement already returned. Rows under
-        # cache_protected_len belong to the tree: a strip-thinking retraction
-        # owns less than a re-prefill's checkpoint protected.
-        lo = ceil_align(
-            max(start_p_owned, req.kv.cache_protected_len), window_page_size
-        )
+        # boundary, outside the span retirement already returned.
+        lo = ceil_align(start_p_owned, window_page_size)
         hi = min(start_p, end_p)
         dead_lo = req.kv.window_dead_lo(window_page_size)
         dead_hi = max(req.kv.get_evicted_seqlen(BaseSWAKVPool.WINDOW_SUB_POOL), dead_lo)

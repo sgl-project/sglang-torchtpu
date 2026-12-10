@@ -832,9 +832,9 @@ class KVCacheConfigurator:
                     raise ValueError(
                         f"{what} does not support {flag} with the radix cache on"
                     )
-            # A prefill-aware SWA model shields its prefill window behind the
-            # cache-protected prefix, below where a finished request's window
-            # rows retire to the full page.
+            # A prefill-aware SWA model keeps every window row of its prefill
+            # (window_evict_floor = extend_end), past where a finished request's
+            # window rows retire to the full page.
             is_prefill_aware_swa = getattr(self.model, "is_prefill_aware_swa", None)
             if is_prefill_aware_swa is not None and is_prefill_aware_swa():
                 raise ValueError(

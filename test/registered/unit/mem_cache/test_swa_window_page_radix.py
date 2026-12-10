@@ -13,6 +13,7 @@ import unittest
 from unittest import mock
 
 import torch
+from parameterized import parameterized
 from swa_cache_world import (
     PAGE,
     POISON,
@@ -111,28 +112,39 @@ class TestSWAWindowPageRadix(unittest.TestCase):
             self.assertNotIn(POISON, got)
         w.cache.sanity_check()
 
-    def test_strip_thinking_release_leaves_tree_window_rows(self):
+    @parameterized.expand(
+        [
+            # The prompt ends inside the last protected tree page.
+            ("same_tree_page", None, 26, 10),
+            # The prompt ends a whole tree page below the protected end.
+            ("tree_page_below", None, 10, 26),
+            ("tree_page_below_equal_pages", PAGE, 10, 26),
+        ]
+    )
+    def test_strip_thinking_release_leaves_tree_rows(
+        self, _name, swa_page_size, prompt_len, output_len
+    ):
         """A strip-thinking retraction owns only the prompt, less than its
-        re-prefill's checkpoint protected inside the same tree page: the tail
-        release must not free the tree's window rows past the prompt."""
-        w = _world()
+        re-prefill's checkpoint protected: the tail release must not free the
+        tree's rows past the prompt."""
+        w = PrefillWorld(keep=False, swa_page_size=swa_page_size or SWA_PAGE)
         full0 = w.allocator.full_available_size()
         swa0 = w.allocator.swa_available_size()
-        prompt, outputs = _tokens(11, 26), _tokens(12, 10)
+        prompt, outputs = _tokens(11, prompt_len), _tokens(12, output_len)
         with get_serving().override(strip_thinking_cache=True):
             req = w.admit(prompt, BIG_CHUNK, outputs=outputs)
             req.reasoning_tokens = len(outputs)
-            self.assertEqual(req.kv.cache_protected_len, 2 * PAGE)
+            protected = req.kv.cache_protected_len
+            self.assertEqual(protected, 2 * PAGE)
             self.assertEqual(req.owned_kv_len(), len(prompt))
             with w._env():
                 release_kv_cache(req, w.cache, checkpoint=False)
         w.poison_free_swa()
-        seq = (prompt + outputs)[: 2 * PAGE]
+        seq = (prompt + outputs)[:protected]
         match = w.match(seq + _tokens(13, PAGE))
-        self.assertEqual(match.device_prefix_len, 2 * PAGE)
+        self.assertEqual(match.device_prefix_len, protected)
         got = w.swa_values(w.device_indices(match).to(torch.int64))
-        tail = range(2 * PAGE - SWA_PAGE, 2 * PAGE)
-        self.assertNotIn(POISON, [got[p] for p in tail])
+        tail = range(max(0, protected - WINDOW), protected)
         self.assertEqual(
             [got[p] for p in tail], [_bf16(kv_value(seq[p], p)) for p in tail]
         )
