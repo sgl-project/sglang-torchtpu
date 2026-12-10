@@ -322,14 +322,15 @@ class RaidenKVManager(
         # is the room's claim on its pages: it starts before the (possibly
         # blocking) registration and settles when the engine reports the read
         # served or failed (raiden expires a read nobody pulls at its
-        # deadline). Exception: once the room's closing read has settled, its
+        # deadline). Exceptions: once the room's closing read has settled, its
         # unread chunk leases are dropped early -- see
-        # _settle_sender_reads_locked.
+        # _settle_sender_reads_locked; a decode ABORT drops all of the room's
+        # leases -- see _supersede_sender_reads_locked.
         self._send_reads: Dict[int, Set[str]] = {}
-        # Chunk read ids dropped early by that exception. Raiden cannot cancel
-        # a read, so each still expires natively at its deadline; when
-        # poll_stats reports that expiry, the id is removed from here instead
-        # of failing the room.
+        # Read ids dropped early by those exceptions. Raiden cannot cancel a
+        # read, so each still settles natively, at its deadline or when a pull
+        # already in flight ends; when poll_stats reports that, the id is
+        # removed from here instead of failing or finishing the room.
         self._superseded_sender_reads: Set[str] = set()
         # Reads issued and not yet settled, with the host staging pages each
         # holds. Raiden seats a read in pages of the pool it allocated at
@@ -1070,6 +1071,10 @@ class RaidenKVManager(
                 with self._state_lock:
                     for t in done_send:
                         rid = self._norm_req_id(t.req_id)
+                        if rid in self._superseded_sender_reads:
+                            # Its room no longer waits on it and may be gone.
+                            self._superseded_sender_reads.discard(rid)
+                            continue
                         self._completed_send.add(rid)
                         if t.completed_ns is not None:
                             self._send_done_at[rid] = t.completed_ns / 1e9
