@@ -3012,6 +3012,7 @@ def _prepare_chip_b1_moe_b2_setup(
     pre_exp_fp8_act_scale: float | None = None,
     next_in_fp8_act_scale: float | None = None,
     b1_supports_fp8: bool = _CHIP_B1_SUPPORTS_PRE_EXP_FP8,
+    force_3scope: bool | None = None,
 ) -> dict:
     """Validate shapes and construct shared specs/scratches for Step (b), Step (c), and L61."""
     from jax.experimental import pallas as pl
@@ -3134,7 +3135,11 @@ def _prepare_chip_b1_moe_b2_setup(
     # Wave-54 (w70): L61 final_norm_only at B=128 uses 3-scope (when sharded_moe_in=True,
     # r_pair>=16), freeing ~20 MiB VMEM (cures TP=16 B=128 k256 r4 63.46M > 63.00M OOM,
     # #11722) and activating pack_smem_d2d2 + Bubble A with 0 extra HBM DMAs (0-ULP).
-    use_3scope = (rows >= 128) if (final_norm_only and sharded_moe_in) else (rows > 128)
+    use_3scope = (
+        bool(force_3scope)
+        if force_3scope is not None
+        else ((rows >= 128) if (final_norm_only and sharded_moe_in) else (rows > 128))
+    )
     if use_3scope and not sharded_moe_in:
         raise ValueError(
             f"3-scope decode superkernel requires sharded_moe_in=True, got B={rows}, world_size={world_size}"
