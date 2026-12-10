@@ -39,9 +39,9 @@ _MATMUL_COUNT_MAX_WIDTH = 4096
 _SC_SCAN_UNROLL = 8
 # On narrow widths (W <= 256) with large batches (T > 64), TensorCore
 # compact_left beats SparseCore because 8 shift stages stay cache-resident
-# while SparseCore pays ceil(T / 32) short DMA waves (e.g. 38 vs 76 us at
-# 4096x256 on TPU7x). For all wider rows (W > 256) or decode batches (T <= 64),
-# single-pass SparseCore compaction is 2-10x faster.
+# while SparseCore pays ceil(T / 32) short DMA waves. For all wider rows
+# (W > 256) or decode batches (T <= 64), single-pass SparseCore compaction is
+# 2-10x faster.
 _SC_COMPACT_MIN_WIDTH = 256
 _SC_COMPACT_SMALL_BATCH = 64
 
