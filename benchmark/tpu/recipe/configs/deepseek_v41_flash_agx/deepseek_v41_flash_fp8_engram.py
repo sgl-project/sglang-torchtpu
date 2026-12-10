@@ -26,8 +26,15 @@ FP8_ENGRAM_RUNTIME_ENV: dict[str, str] = {
 }
 
 
-def apply_fp8_engram(config: dict, mem_fraction_static: float | None = None) -> dict:
-    """A copy of a DP8 AgentX recipe CONFIG serving FP8 Engram tables in HBM."""
+def apply_fp8_engram(
+    config: dict,
+    mem_fraction_static: float | None = None,
+    prefill_max_requests: int | None = None,
+) -> dict:
+    """A copy of an AgentX recipe CONFIG serving FP8 Engram tables in HBM.
+
+    ``prefill_max_requests`` sets the DECODER_TAIL_CAP precondition on a recipe
+    that leaves it unset (the layout-2 recipes)."""
     out = deepcopy(config)
     server_args = out["server_args"]
     overrides = json.loads(server_args["json_model_override_args"])
@@ -35,6 +42,8 @@ def apply_fp8_engram(config: dict, mem_fraction_static: float | None = None) -> 
     if quant.pop("engram_embed_quant", None) != "mxfp4":
         raise ValueError("expected an MXFP4-Engram recipe (engram_embed_quant: mxfp4)")
     server_args["json_model_override_args"] = json.dumps(overrides)
+    if prefill_max_requests is not None:
+        server_args["prefill_max_requests"] = prefill_max_requests
     pmr = server_args.get("prefill_max_requests")
     if pmr is None or int(pmr) > 4:
         raise ValueError("DECODER_TAIL_CAP needs prefill_max_requests set and <= 4")

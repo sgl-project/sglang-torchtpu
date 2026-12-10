@@ -20,10 +20,20 @@ from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx import (  # noqa: E402
 PACKAGE = "benchmark.tpu.recipe.configs.deepseek_v41_flash_agx"
 # Variant -> (base recipe, expected mem_fraction_static).
 VARIANTS = {
+    "c8": ("c8", 0.83),
     "c16": ("c16", 0.83),
     "c32": ("c32", 0.83),
     "c64": ("c64", 0.858),
     "c128": ("c128", 0.849),
+}
+# Variants that set prefill_max_requests on a base that leaves it unset.
+SETS_PMR = {"c8": 4}
+# Extra env per variant beyond the FP8 set (layout 2 keeps the FP8 words packed).
+EXTRA_ENV = {
+    "c8": {
+        "SGLANG_TPU_DSV41_ENGRAM_HBM_SC_GATHER": "1",
+        "SGLANG_TPU_DSV41_ENGRAM_HBM_SPREAD_PAD": "1",
+    }
 }
 # The runtime env the FP8 variant adds, pinned literally so the test does not check the helper against itself.
 EXPECTED_FP8_ENV = {
@@ -50,11 +60,16 @@ class TestFp8EngramRecipes(unittest.TestCase):
                 base = _module(f"dspark_{base_name}").CONFIG
                 variant = _module(f"fp8e_{name}").CONFIG
                 env_diff = _diff(base["runtime_env"], variant["runtime_env"])
-                self.assertEqual(
-                    env_diff, {k: (None, v) for k, v in EXPECTED_FP8_ENV.items()}
-                )
+                added = {**EXPECTED_FP8_ENV, **EXTRA_ENV.get(name, {})}
+                self.assertEqual(env_diff, {k: (None, v) for k, v in added.items()})
                 arg_diff = _diff(base["server_args"], variant["server_args"])
                 expected = {"json_model_override_args"}
+                if name in SETS_PMR:
+                    self.assertIsNone(base["server_args"].get("prefill_max_requests"))
+                    self.assertEqual(
+                        variant["server_args"]["prefill_max_requests"], SETS_PMR[name]
+                    )
+                    expected.add("prefill_max_requests")
                 if mf != base["server_args"]["mem_fraction_static"]:
                     expected.add("mem_fraction_static")
                 self.assertEqual(set(arg_diff), expected)
