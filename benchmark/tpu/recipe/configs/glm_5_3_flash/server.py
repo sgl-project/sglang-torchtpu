@@ -18,7 +18,7 @@ COMPILE_BS = [b for b in (1, 2, 4, 8, 16) if b <= CONCURRENCY] or [1]
 # without the radix cache drops these keys.
 HICACHE_ARGS = {
     "enable_hierarchical_cache": True,
-    "hicache_io_backend": "raiden",
+    "hicache_io_backend": "tpu-sync",
     "hicache_mem_layout": "page_first_fused",
     "hicache_write_policy": "write_through",
     "hicache_ratio": 2,

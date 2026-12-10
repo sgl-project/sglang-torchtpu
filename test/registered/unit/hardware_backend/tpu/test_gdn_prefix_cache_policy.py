@@ -149,7 +149,11 @@ class TestTpuPrefixCachePolicy(CustomTestCase):
 
     def test_state_offload_needs_a_dma_io_backend(self):
         """Only a DMA engine moves TPU's per-layer kernel-layout states to host."""
-        for io_backend, rejects in (("raiden", False), ("torch_tpu", True)):
+        for io_backend, rejects in (
+            ("tpu-sync", False),
+            ("raiden", False),
+            ("torch_tpu", True),
+        ):
             view = SimpleNamespace(
                 enable_mixed_chunk=False,
                 disable_radix_cache=False,

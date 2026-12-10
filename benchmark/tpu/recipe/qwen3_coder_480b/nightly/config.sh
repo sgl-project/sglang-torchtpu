@@ -225,7 +225,7 @@ HICACHE_RATIO=${HICACHE_RATIO:-1}
 # TPU KV-offload io backend: raiden (default) or torch_tpu. See serve.sh for why
 # raiden -- torch_tpu's precompile_kv_offload stages a pow2-rounded whole-pool
 # D2H needing ~2x the KV pool in HBM.
-HICACHE_IO_BACKEND=${HICACHE_IO_BACKEND:-raiden}
+HICACHE_IO_BACKEND=${HICACHE_IO_BACKEND:-tpu-sync}
 
 # How many FRESH normal sessions each non-long concurrency slot plays
 # back-to-back. During a leg with long sessions, the short sessions finish
