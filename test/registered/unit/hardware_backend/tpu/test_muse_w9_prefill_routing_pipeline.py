@@ -271,7 +271,7 @@ def test_w34_pipeline_routing_aot_contracts_and_guards() -> None:
         (topo_8c, 16, 24, 4096, True, ["pallas_fused_qb_sf_tg32768_ep16_el24"], ["pallas_qblock_eplb_remap", "pallas_count_ranks"]),
         (topo_8c, 16, 24, 8192, True, ["pallas_fused_qb_sf_tg32768_ep16_el24", "pallas_fused_qb_sf_tg49152_ep16_el24"], ["pallas_count_ranks"]),
         (topo_4c, 8, 36, 2048, False, ["pallas_qblock_eplb_remap_tg16384_ep8_el36"], ["pallas_fused_qb_sf_"]),
-        (topo_4c, 8, 38, 8192, True, [], ["pallas_fused_qb_sf_"]),
+        (topo_4c, 8, 38, 8192, True, ["pallas_fused_qb_sf_tg32768_ep8_el38_o32r256"], ["pallas_count_ranks"]),
     ]
 
     try:
@@ -347,6 +347,9 @@ def test_w34_pipeline_routing_aot_contracts_and_guards() -> None:
                 n_rep = e_loc - (16 if ep == 16 else 32)
                 env_case = {
                     **base_env,
+                    "SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS": (
+                        "fused" if (ep == 16 and t_loc == 2048) else "auto"
+                    ),
                     "SGLANG_TPU_MUSE_KERNEL_PREFILL_EPLB_REPLICAS": str(n_rep),
                     "SGLANG_TPU_MUSE_KERNEL_CAUSAL_CHUNK_STREAM": ("1" if ccs else "0"),
                     "SGLANG_TPU_MUSE_KERNEL_CAUSAL_CHUNK_SPEC": ("1" if ccs else ""),
@@ -1311,6 +1314,365 @@ def test_w37_vwf1_1mm_q1_swar_compact_pack_and_bitonic_lr0() -> None:
                 txt = comp.as_text()
                 for tag in must_in:
                     assert tag in txt, f"T={t_loc} el={e_loc} missing {tag}"
+                del comp
+                jax.clear_caches()
+                py_gc.collect()
+    finally:
+        jax.clear_caches()
+        py_gc.collect()
+
+
+def test_w38_sc1d_lazy_rt_ep8_qbsf_bita32_and_ag_flat() -> None:
+    """Verify w38 SC1D (+2D fallback), VWF own_tot/le_128, EP=8 QBSF_SWF+BITA32+AG128, AG_FLAT, fast_stage_b, and LAZY_RT."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import pipeline
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels.routing_pallas import (
+        _compact_keys_cfg,
+        _qblock_waterfill_lut,
+        _qblock_waterfill_lut_vreg,
+        pallas_compact_local_packed_keys,
+        pallas_fused_qblock_sortfree_route,
+        pallas_local_inv_perm_and_counts,
+    )
+
+    eager_interp = pltpu.InterpretParams(
+        dma_execution_mode="eager",
+        detect_races=True,
+        uninitialized_memory="nan",
+    )
+    rng = np.random.default_rng(2026121038)
+
+    # 1. Static SC1D & EP=8 QBSF_SWF gating contracts (positive + negative guards).
+    assert _compact_keys_cfg(t_global=32768, topk=8, ep_size=16, num_local_experts=24)["use_sc1d_s2"] is True
+    assert _compact_keys_cfg(t_global=65536, topk=8, ep_size=16, num_local_experts=24)["use_sc1d_s2"] is True
+    assert _compact_keys_cfg(t_global=24576, topk=8, ep_size=16, num_local_experts=24)["use_sc1d_s2"] is False
+    assert _compact_keys_cfg(t_global=49152, topk=8, ep_size=16, num_local_experts=24)["use_sc1d_s2"] is False
+    assert _compact_keys_cfg(t_global=32768, topk=8, ep_size=8, num_local_experts=34)["use_sc1d_s2"] is False
+    assert _compact_keys_cfg(t_global=16384, topk=8, ep_size=16, num_local_experts=24)["use_sc1d_s2"] is False
+
+    allow_kw = dict(
+        sortfree_prefill=True,
+        compact_local_sort=1,
+        has_topk_prune=False,
+        needs_moe_micro_chunk=False,
+        eff_cm_pipe=False,
+        ccs_ok=True,
+        eplb_mode="q_block",
+        num_local_experts=34,
+        num_base_local=32,
+        ep_size=8,
+        topk=8,
+        quantum=128,
+        eff_hoist_routing=True,
+    )
+    assert pipeline._allow_fused_qblock_sortfree_route(1, t_tok=4096, allow_ep8_t1024=True, **allow_kw) is True
+    assert pipeline._allow_fused_qblock_sortfree_route(1, t_tok=1024, allow_t1024=True, allow_ep8_t1024=True, **allow_kw) is True
+    assert pipeline._allow_fused_qblock_sortfree_route(1, t_tok=1024, allow_t1024=False, allow_ep8_t1024=True, **allow_kw) is False
+    assert pipeline._allow_fused_qblock_sortfree_route(1, t_tok=2048, allow_ep8_t1024=True, **allow_kw) is False
+    assert pipeline._allow_fused_qblock_sortfree_route(1, t_tok=4096, allow_ep8_t1024=False, **allow_kw) is False
+
+    try:
+        with _tpu7x_cpu_context(interpret=False):
+            with jax.default_device(jax.devices("cpu")[0]):
+                # 2. VWF own_tot zero-V2S + le_128 exact parity vs scalar reference.
+                l_128 = jnp.arange(128, dtype=jnp.int32)
+                r_128 = jnp.arange(128, dtype=jnp.int32)
+                u_128 = (r_128[:, None] < l_128[None, :]).astype(jnp.bfloat16)
+                for n_rep, two_h, max_t in ((8, False, 4096), (12, True, 8192)):
+                    n_g = (n_rep + 7) // 8
+                    base_vals = rng.integers(0, 4000, size=(16,), dtype=np.int32)
+                    base_r = [jnp.int32(int(v)) for v in base_vals]
+                    own_tot = jnp.broadcast_to(jnp.asarray(base_vals)[:, None], (16, 128))
+                    bcs_lo = tuple(
+                        jnp.asarray(rng.integers(0, 48, size=(8, 128), dtype=np.int32))
+                        for _ in range(n_g)
+                    )
+                    bcs_hi = (
+                        tuple(
+                            jnp.asarray(rng.integers(0, 48, size=(8, 128), dtype=np.int32))
+                            for _ in range(n_g)
+                        )
+                        if two_h
+                        else None
+                    )
+
+                    def _pair_fn(k: int, _blo=bcs_lo, _bhi=bcs_hi, _th=two_h):
+                        rg, rk = k >> 3, k & 7
+                        lo = jnp.broadcast_to(_blo[rg][rk : rk + 1, :], (8, 128))
+                        hi = jnp.broadcast_to(_bhi[rg][rk : rk + 1, :], (8, 128)) if _th else None
+                        return lo, hi
+
+                    ref_lo, ref_hi = _qblock_waterfill_lut(
+                        base_r=base_r, bcs_pair_fn=_pair_fn, ep_size=16,
+                        num_replicas=n_rep, num_local_experts=16 + n_rep,
+                        num_base_local=16, q_eff=128, use_two_halves=two_h, u_128=u_128,
+                    )
+                    got_lo, got_hi = _qblock_waterfill_lut_vreg(
+                        own_tot=own_tot, bcs_lo_mats=bcs_lo, bcs_hi_mats=bcs_hi,
+                        ep_size=16, num_replicas=n_rep, num_local_experts=16 + n_rep,
+                        num_base_local=16, q_eff=128, use_two_halves=two_h,
+                        u_128=u_128, max_tiles=max_t,
+                    )
+                    for k in range(n_rep):
+                        np.testing.assert_array_equal(np.asarray(got_lo[k]), np.asarray(ref_lo[k]))
+                        if two_h:
+                            np.testing.assert_array_equal(np.asarray(got_hi[k]), np.asarray(ref_hi[k]))
+
+                # 3. SC1D fast-path (uniform) & 2D fallback (column-skewed) exact multiset parity.
+                for skew_col0 in (False, True):
+                    tg_c, ep_c, n_loc_c, me_c = 32768, 16, 24, 3
+                    go_c = jnp.int32(me_c * n_loc_c)
+                    g_c = rng.integers(0, ep_c * n_loc_c, size=(tg_c, 8), dtype=np.int32)
+                    if skew_col0:
+                        # Force >64 active keys into column 0 across macros 0..3 so Stage-2 ovf2_1d triggers _fb2d.
+                        g_c[:8192:16, 0] = me_c * n_loc_c + 2
+                    o32_c, omid_c, tier_c = pallas_compact_local_packed_keys(
+                        jnp.asarray(g_c), go_c, jnp.int32(me_c),
+                        num_local_experts=n_loc_c, ep_size=ep_c, rotate_rs=True,
+                        interpret=eager_interp,
+                    )
+                    assert int(tier_c) in (0, 1)
+                    tok_bits = max(1, (tg_c - 1).bit_length())
+                    sent = n_loc_c << tok_bits
+                    cs_c = tg_c // ep_c
+                    tids = np.arange(tg_c, dtype=np.int32)[:, None]
+                    chip_r = ((tids // cs_c) + (ep_c - 1) - me_c) % ep_c
+                    stoks = np.broadcast_to(chip_r * cs_c + (tids % cs_c), (tg_c, 8))
+                    rel = g_c - int(go_c)
+                    mask = (rel >= 0) & (rel < n_loc_c)
+                    exp_full = np.where(mask, (rel << tok_bits) | stoks, sent).reshape(-1)
+                    got_buf = np.asarray(o32_c if int(tier_c) == 0 else omid_c)
+                    np.testing.assert_array_equal(
+                        np.sort(got_buf[got_buf < sent]),
+                        np.sort(exp_full[exp_full < sent]),
+                    )
+
+                # 4. Eager-interpret 0-ULP parity for EP=8 QBSF_SWF + BITA32 (T=4096) and EP=16 SC1D + fast_stage_b (T=2048).
+                real_pc = pl.pallas_call
+                with mock.patch.object(
+                    pl, "pallas_call", lambda *a, **kw: real_pc(*a, **{**kw, "interpret": eager_interp})
+                ):
+                    for ep, n_base, n_rep, t_loc, bita, fast_b in (
+                        (8, 32, 2, 4096, True, False),
+                        (16, 16, 8, 2048, False, True),
+                    ):
+                        n_loc = n_base + n_rep
+                        tg = ep * t_loc
+                        me_v = 2
+                        ug_np = rng.integers(0, ep * n_base, size=(tg, 8), dtype=np.uint8)
+                        ug = jnp.asarray(ug_np)
+                        ul = ug[me_v * t_loc : (me_v + 1) * t_loc]
+                        vt = jnp.array([tg - 33], jnp.int32)
+                        me = jnp.int32(me_v)
+                        go = jnp.int32(me_v * n_loc)
+                        act = jnp.arange(tg, dtype=jnp.int32)[:, None] < int(vt[0])
+                        mg = jnp.where(act, ug.astype(jnp.int32), jnp.int32(ep * n_base))
+                        g_ref, l_ref = pipeline.remap_zeroglue_virtual_ids(
+                            mg, me, ep_size=ep, num_local_experts=n_loc,
+                            num_base_local=n_base, mode="q_block", quantum=128,
+                        )
+                        inv_ref, gs_ref, gst_ref, trecv_ref, (o32_ref, omid_ref, flag_ref) = (
+                            pallas_local_inv_perm_and_counts(
+                                l_ref, g_ref, go, me, ep_size=ep,
+                                num_local_experts=n_loc, total_id_buckets=ep * n_loc + 1,
+                                has_pad_sentinel=True, zero_local_start=True,
+                                emit_compact_keys=True, compact_rotate_rs=True,
+                                skip_sentinel_bucket=True,
+                            )
+                        )
+                        inv_f, gs_f, gst_f, trecv_f, _rc_f, (o32_f, omid_f, flag_f) = (
+                            pallas_fused_qblock_sortfree_route(
+                                ug, ul, go, me, vt, ep_size=ep,
+                                num_local_experts=n_loc, num_base_local=n_base,
+                                topk=8, quantum=128, has_pad_sentinel=True,
+                                zero_local_start=True, native_pack=True,
+                                compact_rotate_rs=True, skip_sentinel_bucket=True,
+                                return_rank_cnts=False, bitonic_stage_a=bita,
+                                fast_stage_b=fast_b,
+                            )
+                        )
+                        l_act = (me_v * t_loc + jnp.arange(t_loc, dtype=jnp.int32))[:, None] < int(vt[0])
+                        np.testing.assert_array_equal(
+                            np.asarray(jnp.where(l_act, inv_f, 0)),
+                            np.asarray(jnp.where(l_act, inv_ref, 0)),
+                        )
+                        np.testing.assert_array_equal(np.asarray(gs_f), np.asarray(gs_ref))
+                        np.testing.assert_array_equal(np.asarray(gst_f), np.asarray(gst_ref))
+                        assert int(trecv_f) == int(trecv_ref)
+                        np.testing.assert_array_equal(np.asarray(o32_f), np.asarray(o32_ref))
+                        np.testing.assert_array_equal(np.asarray(omid_f), np.asarray(omid_ref))
+                        assert int(flag_f) == int(flag_ref)
+
+        # 5. TPU7x AOT contracts across EP=16 (AG_FLAT, fast_stage_b, SC1D, LAZY_RT) and EP=8 (AG128, QBSF_SWF+BITA32).
+        sd = jax.ShapeDtypeStruct
+        base_env = {
+            "SGLANG_TPU_MUSE_KERNEL_ENABLED": "1",
+            "SGLANG_TPU_MUSE_KERNEL_FUSED_GLUE": "1",
+            "SGLANG_TPU_MUSE_KERNEL_FLATTEN_BS_META": "1",
+            "SGLANG_TPU_MUSE_KERNEL_SKIP_PAD_MOE_TOKENS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_SHORT_PREFILL_TILES": "1",
+            "SGLANG_TPU_MUSE_KERNEL_FP8_LAYERS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_LAYOUT_DEQUANT": "1",
+            "SGLANG_TPU_MUSE_KERNEL_ROUTER_HILO_PRE": "1",
+            "SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL": "1",
+            "SGLANG_TPU_MUSE_KERNEL_SORTFREE_SCATTER": "1",
+            "SGLANG_TPU_MUSE_KERNEL_PALLAS_SORTFREE_ROUTING": "1",
+            "SGLANG_TPU_MUSE_KERNEL_COMPACT_LOCAL_SORT": "1",
+            "SGLANG_TPU_MUSE_KERNEL_PREFILL_EPLB_MODE": "q_block",
+            "SGLANG_TPU_MUSE_KERNEL_FUSED_B1_B2": "4",
+            "SGLANG_TPU_MUSE_KERNEL_B1_B2_FAST": "1",
+            "SGLANG_TPU_MUSE_KERNEL_B1_B2_PREPACK": "1",
+            "SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM": "1",
+            "SGLANG_TPU_MUSE_KERNEL_B2_POW2_CHUNKS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_B2_PACK_BF16_SCALE": "1",
+            "SGLANG_TPU_MUSE_KERNEL_B2_FP8_LHS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_B2_SINGLE_WRITE": "1",
+            "SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS": "auto",
+            "SGLANG_TPU_MUSE_KERNEL_D_T64_C16": "1",
+            "SGLANG_TPU_MUSE_KERNEL_D_T128_FAST": "1",
+            "SGLANG_TPU_MUSE_KERNEL_D_OPT": "3",
+            "SGLANG_TPU_MUSE_KERNEL_D_TOK_TILE": "128",
+            "SGLANG_TPU_MUSE_KERNEL_D_FP8_UNPOOL": "4096",
+            "SGLANG_TPU_MUSE_KERNEL_D_SALU_OVERLAP": "1",
+            "SGLANG_TPU_MUSE_KERNEL_D_MXU_COMBINE": "1",
+            "SGLANG_TPU_MUSE_KERNEL_D_PREPACK_VECS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_FP4_LHS_QBS": "4096",
+            "SGLANG_TPU_MUSE_KERNEL_FP8_LHS_QBS": "4096",
+            "SGLANG_TPU_MUSE_KERNEL_COMPACT_FP4_QBLOCK": "512",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_SCOPED_W4A8": "8",
+            "SGLANG_TPU_MUSE_KERNEL_FP4_ACC_MODE": "3",
+            "SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N": "256",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_FAST_LHS_QUANT": "1",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW": "3",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_DIRECT_SILU": "1",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_GATHER_2AHEAD": "6",
+            "SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS": "4",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS": "2",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_INTERLEAVE_RS": "12",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_PACK_U16_LHS": "-1",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8": "6",
+            "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS": "8.0",
+            "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_GMM2_LHS": "4.0",
+            "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS": "6.0",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_WEIGHT_LOOKAHEAD": "2",
+            "SGLANG_TPU_MUSE_KERNEL_PREFILL_GMM_TILES": "256,4096,4096,4096,4096,2,1",
+            "SGLANG_TPU_MUSE_KERNEL_VECTORIZED_DEQUANT": "1",
+            "SGLANG_TPU_MUSE_KERNEL_SKIP_PRECOMPUTED_METADATA": "1",
+            "SGLANG_TPU_MUSE_KERNEL_PREFILL_CHIPMATE_REBALANCE": "0",
+            "SGLANG_TPU_MUSE_KERNEL_PREFILL_TOPK_PRUNE": "",
+            "SGLANG_TPU_MUSE_KERNEL_GMM_SMEM_WINDOW_ROWS": "131072",
+        }
+        in_sp = (
+            P("model", None), P("model", None), *((P(),) * 8),
+            *((P("model"),) * 4), P(), P("model"), *((P(),) * 7),
+        )
+        with _tpu7x_cpu_context(interpret=False):
+            for ep, topo_name, e_base, e_rep, t_loc, ccs, must_in, must_not in (
+                (
+                    16, "tpu7x=2x2x2", 16, 8, 2048, False,
+                    ["pallas_fused_qb_sf_tg32768_ep16_el24_o32r256", "xor1_bridge_ag_tp16_pipe_128x128_uint8"],
+                    ["xor1_xyztorus_ag_tp16"],
+                ),
+                (
+                    16, "tpu7x=2x2x2", 16, 8, 4096, True,
+                    ["pallas_fused_qb_sf_tg32768_ep16_el24_o32r256", "xor1_bridge_ag_tp16_pipe_128x128_uint8"],
+                    ["xor1_xyztorus_ag_tp16"],
+                ),
+                (
+                    8, "tpu7x=2x2x1", 32, 2, 2048, True,
+                    ["xor1_xytorus_ag_tp8_128x128_uint8", "pallas_qblock_eplb_remap_tg16384_ep8_el34"],
+                    ["pallas_fused_qb_sf_tg16384_ep8"],
+                ),
+                (
+                    8, "tpu7x=2x2x1", 32, 2, 4096, True,
+                    ["pallas_fused_qb_sf_tg32768_ep8_el34_o32r256"],
+                    [],
+                ),
+                (
+                    8, "tpu7x=2x2x1", 32, 2, 8192, True,
+                    ["pallas_fused_qb_sf_tg32768_ep8_el34_o32r256"],
+                    [],
+                ),
+            ):
+                e_loc = e_base + e_rep
+                topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+                mesh = Mesh(np.array(topo.devices).reshape(ep), ("model",))
+                sh_r, sh_m, sh_m0 = NamedSharding(mesh, P()), NamedSharding(mesh, P("model")), NamedSharding(mesh, P("model", None))
+                specs = (
+                    sd((ep * t_loc, 8192), jnp.bfloat16, sharding=sh_m0),
+                    sd((ep * t_loc, 8192), jnp.float32, sharding=sh_m0),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192,), jnp.bfloat16, sharding=sh_r),
+                    sd((8192, 256), jnp.bfloat16, sharding=sh_r),
+                    sd((256,), jnp.float32, sharding=sh_r),
+                    sd((8192, 4096), jnp.float8_e4m3fn, sharding=sh_r),
+                    sd((4096,), jnp.float32, sharding=sh_r),
+                    sd((4096,), jnp.bfloat16, sharding=sh_r),
+                    sd((ep * e_loc, 4096, 8192), jnp.float4_e2m1fn, sharding=sh_m),
+                    sd((ep * e_loc, 4096, 4096), jnp.float4_e2m1fn, sharding=sh_m),
+                    sd((ep * e_loc, 8, 8192), jnp.bfloat16, sharding=sh_m),
+                    sd((ep * e_loc, 8, 4096), jnp.bfloat16, sharding=sh_m),
+                    sd((4096,), jnp.bfloat16, sharding=sh_r),
+                    sd((ep,), jnp.int32, sharding=sh_m),
+                    sd((4096, 8192), jnp.float8_e4m3fn, sharding=sh_r),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192,), jnp.bfloat16, sharding=sh_r),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192,), jnp.bfloat16, sharding=sh_r),
+                    sd((1,), jnp.int32, sharding=sh_r),
+                )
+                env = {
+                    **base_env,
+                    "SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS": (
+                        "fused" if (ep == 16 and t_loc == 2048) else "auto"
+                    ),
+                    "SGLANG_TPU_MUSE_KERNEL_ROUTING_NATIVE_PACK": ("1" if ep == 8 else "0"),
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_EPLB_REPLICAS": str(e_rep),
+                    "SGLANG_TPU_MUSE_KERNEL_CAUSAL_CHUNK_STREAM": ("1" if ccs else "0"),
+                    "SGLANG_TPU_MUSE_KERNEL_CAUSAL_CHUNK_SPEC": ("1" if ccs else ""),
+                }
+                with mock.patch.dict(os.environ, env):
+                    comp = jax.jit(
+                        jax.shard_map(
+                            lambda *x, _ccs=ccs: pipeline.fused_moe_full_bridge_and_ffn(
+                                *x[:22],
+                                mesh=mesh,
+                                router_mode="bf16_hilo_pre",
+                                b2_layout="nstream",
+                                b2_two_half=True,
+                                b2_deq0_first=True,
+                                hoist_routing=True,
+                                d_layout="4slab",
+                                d_tok_tile=128,
+                                d_fp8_unpool=True,
+                                d_emit_static_fp8_attn_in=True,
+                                in_shard_map=True,
+                                b2_deq0_new_buffer=True,
+                                valid_tokens=x[22],
+                                topk_prune_cfg=None,
+                                eplb_mode="q_block",
+                                causal_chunk_stream=_ccs,
+                                causal_chunk_spec=("1" if _ccs else ""),
+                            ),
+                            mesh=mesh,
+                            in_specs=in_sp,
+                            out_specs=(P("model", None),) * 4,
+                            check_vma=False,
+                        )
+                    ).lower(*specs).compile()
+                txt = comp.as_text()
+                for tag in must_in:
+                    assert tag in txt, f"EP={ep} T={t_loc} missing {tag}"
+                for tag in must_not:
+                    assert tag not in txt, f"EP={ep} T={t_loc} unexpected {tag}"
                 del comp
                 jax.clear_caches()
                 py_gc.collect()

@@ -44,6 +44,13 @@ def _compact_keys_cfg(
     assert r_keep2 % 8 == 0
     direct_out32 = (n_macro * r_keep1) <= out32_rows
     use_spiral_s2 = bool(out32_rows == 128 and not direct_out32)
+    use_sc1d_s2 = bool(
+        not use_spiral_s2
+        and not direct_out32
+        and ep_size >= 16
+        and r_keep2 <= 120
+        and (2 * n_macro * LANE <= ep_size * n_stage2_blks * r_keep2)
+    )
     tok_bits = max(1, (t_global - 1).bit_length())
     chunk_size = t_global // ep_size
     sentinel_py = int(num_local_experts) << tok_bits
@@ -57,6 +64,7 @@ def _compact_keys_cfg(
         "r_keep2": r_keep2,
         "direct_out32": direct_out32,
         "use_spiral_s2": use_spiral_s2,
+        "use_sc1d_s2": use_sc1d_s2,
         "tok_bits": tok_bits,
         "chunk_size": chunk_size,
         "sentinel_py": sentinel_py,
@@ -86,6 +94,7 @@ def _emit_compact_keys_kernel_body(
     r_keep2 = cfg["r_keep2"]
     direct_out32 = cfg["direct_out32"]
     use_spiral_s2 = cfg["use_spiral_s2"]
+    use_sc1d_s2 = cfg["use_sc1d_s2"]
     tok_bits = cfg["tok_bits"]
     chunk_size = cfg["chunk_size"]
     sentinel_py = cfg["sentinel_py"]
@@ -308,13 +317,36 @@ def _emit_compact_keys_kernel_body(
                 comp2 = _compact_128x128_spiral(
                     blk, sentinel, row_128, lane_128, l_128_fp8, u_128_bf16
                 )
+                w0 = pl.multiple_of(b * r_keep2, 8)
+                out32_ref[pl.ds(w0, r_keep2), :] = comp2[:r_keep2, :]
+                hit_ovf2 = jnp.any(
+                    comp2[r_keep2 : r_keep2 + 8, :] < sentinel
+                ).astype(jnp.int32)
+            elif use_sc1d_s2:
+                comp1 = _compact_axis0(blk, sentinel, row_128, l_128_fp8)
+                ovf2_1d = jnp.any(comp1[r_keep2 : r_keep2 + 8, :] < sentinel)
+
+                def _fb2d(_):
+                    c2 = _compact_128x128(blk, sentinel, rot_idx, row_128, l_128_fp8)
+                    return c2[:r_keep2, :], jnp.any(
+                        c2[r_keep2 : r_keep2 + 8, :] < sentinel
+                    ).astype(jnp.int32)
+
+                kept2, hit_ovf2 = lax.cond(
+                    ovf2_1d,
+                    _fb2d,
+                    lambda _: (comp1[:r_keep2, :], jnp.int32(0)),
+                    operand=None,
+                )
+                w0 = pl.multiple_of(b * r_keep2, 8)
+                out32_ref[pl.ds(w0, r_keep2), :] = kept2
             else:
                 comp2 = _compact_128x128(blk, sentinel, rot_idx, row_128, l_128_fp8)
-            w0 = pl.multiple_of(b * r_keep2, 8)
-            out32_ref[pl.ds(w0, r_keep2), :] = comp2[:r_keep2, :]
-            hit_ovf2 = jnp.any(
-                comp2[r_keep2 : r_keep2 + 8, :] < sentinel
-            ).astype(jnp.int32)
+                w0 = pl.multiple_of(b * r_keep2, 8)
+                out32_ref[pl.ds(w0, r_keep2), :] = comp2[:r_keep2, :]
+                hit_ovf2 = jnp.any(
+                    comp2[r_keep2 : r_keep2 + 8, :] < sentinel
+                ).astype(jnp.int32)
             return ovf2 | hit_ovf2
 
         ovf2_any = lax.fori_loop(0, n_stage2_blks, _stage2_body, jnp.int32(0))
@@ -1338,7 +1370,8 @@ def _qblock_waterfill_lut(
 
 def _qblock_waterfill_lut_vreg(
     *,
-    base_r: list[jax.Array],
+    base_r: list[jax.Array] | None = None,
+    own_tot: jax.Array | None = None,
     bcs_lo_mats: tuple[jax.Array, ...],
     bcs_hi_mats: tuple[jax.Array, ...] | None,
     ep_size: int,
@@ -1392,29 +1425,36 @@ def _qblock_waterfill_lut_vreg(
         )
         return lax.shift_left(p_hi, jnp.int32(7)) + p_lo
 
-    pref_lo_mats = [_prefix_8(m, u_128) for m in bcs_lo_mats]
-    sum_lo_mats = [
-        jnp.broadcast_to(jnp.sum(m, axis=1, keepdims=True), (8, LANE))
-        for m in bcs_lo_mats
-    ]
+    incl_lo_mats = [_prefix_8(m, le_128) for m in bcs_lo_mats]
+    pref_lo_mats = [inc - m for inc, m in zip(incl_lo_mats, bcs_lo_mats)]
     if use_two_halves:
         assert bcs_hi_mats is not None
-        pref_hi_mats = [_prefix_8(m, u_128) for m in bcs_hi_mats]
-        sum_hi_mats = [
-            jnp.broadcast_to(jnp.sum(m, axis=1, keepdims=True), (8, LANE))
-            for m in bcs_hi_mats
-        ]
+        incl_hi_mats = [_prefix_8(m, le_128) for m in bcs_hi_mats]
+        pref_hi_mats = [inc - m for inc, m in zip(incl_hi_mats, bcs_hi_mats)]
     else:
+        incl_hi_mats = None
         pref_hi_mats = None
-        sum_hi_mats = None
 
-    cur_t_1d = jnp.full((8, LANE), big_inf, dtype=jnp.int32)
-    for r in range(ep_size):
-        cur_t_1d = jnp.where(
-            row_1 == jnp.int32(r),
-            _div_q(base_r[r] + jnp.int32(q_eff - 1)),
-            cur_t_1d,
+    if own_tot is not None:
+        diag_own = jnp.sum(
+            jnp.where(row_ep == col_ep, own_tot, jnp.int32(0)),
+            axis=0,
+            keepdims=True,
         )
+        cur_t_1d = jnp.where(
+            active_ep_1,
+            _div_q(jnp.broadcast_to(diag_own, (8, LANE)) + jnp.int32(q_eff - 1)),
+            big_inf,
+        )
+    else:
+        assert base_r is not None
+        cur_t_1d = jnp.full((8, LANE), big_inf, dtype=jnp.int32)
+        for r in range(ep_size):
+            cur_t_1d = jnp.where(
+                row_1 == jnp.int32(r),
+                _div_q(base_r[r] + jnp.int32(q_eff - 1)),
+                cur_t_1d,
+            )
 
     vk_vecs_lo: list[jax.Array] = []
     vk_vecs_hi: list[jax.Array] = []
@@ -1423,16 +1463,16 @@ def _qblock_waterfill_lut_vreg(
         rg, rk = k >> 3, k & 7
         bc_lo = jnp.broadcast_to(bcs_lo_mats[rg][rk : rk + 1, :], (8, LANE))
         pref_lo = jnp.broadcast_to(pref_lo_mats[rg][rk : rk + 1, :], (8, LANE))
-        tot_lo = sum_lo_mats[rg][rk, 0]
+        tot_lo = incl_lo_mats[rg][rk, LANE - 1]
         if use_two_halves:
             assert (
-                sum_hi_mats is not None
+                incl_hi_mats is not None
                 and bcs_hi_mats is not None
                 and pref_hi_mats is not None
             )
             bc_hi = jnp.broadcast_to(bcs_hi_mats[rg][rk : rk + 1, :], (8, LANE))
             pref_hi = jnp.broadcast_to(pref_hi_mats[rg][rk : rk + 1, :], (8, LANE))
-            cnt_k = tot_lo + sum_hi_mats[rg][rk, 0]
+            cnt_k = tot_lo + incl_hi_mats[rg][rk, LANE - 1]
         else:
             bc_hi = pref_hi = None
             cnt_k = tot_lo
@@ -2105,7 +2145,7 @@ def pallas_qblock_remap_virtual_ids(
 
         if _use_swar_rep and ep_size >= 16:
             vk_vecs_lo, vk_vecs_hi = _qblock_waterfill_lut_vreg(
-                base_r=base_r,
+                own_tot=_own_tot,
                 bcs_lo_mats=tuple(done_carry[1 : 1 + _n_rep_g]),
                 bcs_hi_mats=(
                     tuple(done_carry[1 + _n_rep_g :]) if use_two_halves else None
@@ -2399,6 +2439,7 @@ def pallas_compact_local_packed_keys(
     r_keep2 = cfg["r_keep2"]
     direct_out32 = cfg["direct_out32"]
     use_spiral_s2 = cfg["use_spiral_s2"]
+    use_sc1d_s2 = cfg["use_sc1d_s2"]
     tok_bits = cfg["tok_bits"]
     chunk_size = cfg["chunk_size"]
     sentinel_py = cfg["sentinel_py"]
@@ -2648,15 +2689,40 @@ def pallas_compact_local_packed_keys(
                     comp2 = _compact_128x128_spiral(
                         blk, sentinel, row_128, lane_128, l_128_fp8, u_128_bf16
                     )
+                    w0 = pl.multiple_of(b * r_keep2, 8)
+                    out32_ref[pl.ds(w0, r_keep2), :] = comp2[:r_keep2, :]
+                    hit_ovf2 = jnp.any(
+                        comp2[r_keep2 : r_keep2 + 8, :] < sentinel
+                    ).astype(jnp.int32)
+                elif use_sc1d_s2:
+                    comp1 = _compact_axis0(blk, sentinel, row_128, l_128_fp8)
+                    ovf2_1d = jnp.any(comp1[r_keep2 : r_keep2 + 8, :] < sentinel)
+
+                    def _fb2d(_):
+                        c2 = _compact_128x128(
+                            blk, sentinel, rot_idx, row_128, l_128_fp8
+                        )
+                        return c2[:r_keep2, :], jnp.any(
+                            c2[r_keep2 : r_keep2 + 8, :] < sentinel
+                        ).astype(jnp.int32)
+
+                    kept2, hit_ovf2 = lax.cond(
+                        ovf2_1d,
+                        _fb2d,
+                        lambda _: (comp1[:r_keep2, :], jnp.int32(0)),
+                        operand=None,
+                    )
+                    w0 = pl.multiple_of(b * r_keep2, 8)
+                    out32_ref[pl.ds(w0, r_keep2), :] = kept2
                 else:
                     comp2 = _compact_128x128(
                         blk, sentinel, rot_idx, row_128, l_128_fp8
                     )
-                w0 = pl.multiple_of(b * r_keep2, 8)
-                out32_ref[pl.ds(w0, r_keep2), :] = comp2[:r_keep2, :]
-                hit_ovf2 = jnp.any(
-                    comp2[r_keep2 : r_keep2 + 8, :] < sentinel
-                ).astype(jnp.int32)
+                    w0 = pl.multiple_of(b * r_keep2, 8)
+                    out32_ref[pl.ds(w0, r_keep2), :] = comp2[:r_keep2, :]
+                    hit_ovf2 = jnp.any(
+                        comp2[r_keep2 : r_keep2 + 8, :] < sentinel
+                    ).astype(jnp.int32)
                 return ovf2 | hit_ovf2
 
             ovf2_any = lax.fori_loop(0, n_stage2_blks, _stage2_body, jnp.int32(0))
@@ -3198,7 +3264,7 @@ def pallas_fused_qblock_sortfree_route(
     use_bitonic_a = (
         bitonic_stage_a
         and topk == 8
-        and n_tok_blks in (4, 8, 12, 16, 24)
+        and n_tok_blks in (4, 8, 12, 16, 24, 32)
         and num_experts
         < (
             1
@@ -3206,7 +3272,7 @@ def pallas_fused_qblock_sortfree_route(
                 30
                 - (
                     15
-                    if n_tok_blks == 24
+                    if n_tok_blks in (24, 32)
                     else (14 if n_tok_blks in (12, 16) else (13 if n_tok_blks == 8 else 12))
                 )
             )
@@ -3425,7 +3491,7 @@ def pallas_fused_qblock_sortfree_route(
 
         if ep_size >= 16:
             vk_vecs_lo, vk_vecs_hi = _qblock_waterfill_lut_vreg(
-                base_r=base_r,
+                own_tot=own_tot,
                 bcs_lo_mats=bcs_lo_mats,
                 bcs_hi_mats=bcs_hi_mats,
                 ep_size=ep_size,
@@ -3491,7 +3557,7 @@ def pallas_fused_qblock_sortfree_route(
 
             _r8_a = lax.broadcasted_iota(jnp.int32, (8, LANE), 0)
             _l8_a = lax.broadcasted_iota(jnp.int32, (8, LANE), 1)
-            if n_tok_blks == 24:
+            if n_tok_blks in (24, 32):
                 _slot_bits = 15
                 _slot_mask = (1 << 15) - 1
                 _sent_a = jnp.int32((num_experts + 1) << _slot_bits)
@@ -3500,7 +3566,7 @@ def pallas_fused_qblock_sortfree_route(
                     out = []
                     for b in range(b0, b1):
                         _idx_b = jnp.int32(b * 1024) + _r8_a * jnp.int32(LANE) + _l8_a
-                        if b < 24:
+                        if b < n_tok_blks:
                             _t = vg_vmem_ref[pl.ds(my_r0 + b * 8, 8), :]
                             out.append(lax.shift_left(_t, jnp.int32(_slot_bits)) | _idx_b)
                         else:
@@ -3533,7 +3599,7 @@ def pallas_fused_qblock_sortfree_route(
                     oh_vmem_ref,
                     me,
                 )
-                for _b_a in range(24):
+                for _b_a in range(n_tok_blks):
                     inv_out_ref[pl.ds(pl.multiple_of(_b_a * 8, 8), 8), :] = oh_vmem_ref[
                         pl.ds(_b_a * 8, 8), :
                     ]
@@ -3990,7 +4056,7 @@ def pallas_fused_qblock_sortfree_route(
     if use_bitonic_a:
         _oh_scr = (
             pltpu.VMEM((256, LANE), jnp.int32)
-            if n_tok_blks == 24
+            if n_tok_blks in (24, 32)
             else pltpu.VMEM((8, LANE), oh_dtype)
         )
     else:
