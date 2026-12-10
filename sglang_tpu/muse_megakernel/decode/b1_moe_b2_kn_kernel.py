@@ -151,6 +151,7 @@ def _kn_chip_sharded_impl(
     alias_b3_my_p_in_w1: bool = False,
     scope_b3_kv_stage: bool = False,
     alias_b3_s3_moe_in_ffn: bool = False,
+    alias_b3_s1_tp16_b128: bool = False,
     tp2_wo_fp8_a2a: bool = False,
     compact_imem: bool = False,
     pg_ful_in_hbm: bool = False,
@@ -1281,6 +1282,14 @@ def _kn_chip_sharded_impl(
                             rs1_a_s1 = next(s1_it)
                             rs1_b_s1 = next(s1_it)
                             rs2_a_s1 = next(s1_it)
+                    elif alias_b3_s1_tp16_b128:
+                        _ni_s1 = next(s1_it)
+                        send_half = _ni_s1.at[:, pl.ds(0, half)]
+                        own_half = _ni_s1.at[:, pl.ds(half, half)]
+                        mate_recv_b1 = next(s1_it)
+                        rs1_a_s1 = next(s1_it)
+                        rs1_b_s1 = next(s1_it)
+                        rs2_a_s1 = next(s1_it)
                     else:
                         own_half = next(s1_it)
                         send_half = next(s1_it)
@@ -2495,6 +2504,25 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         qkv_cols=qkv_cols, gate_cols=gate_cols,
     )
     v_slices0 = {nm: vecs0[off : off + w] for nm, off, w in v_layout}
+    _rows_pre = int(gated_attn.shape[0])
+    _rpr_pre = _rows_pre // world_size
+    _sharded_pre = (_rpr_pre >= 8) and (_rpr_pre % 8 == 0)
+    _pps_ful_pre = int(page_indices_full.shape[0]) // max(1, int(kv_lens.shape[0]))
+    _b2_has_f3s = "force_3scope" in inspect.signature(_prepare_chip_b1_moe_b2_setup).parameters
+    _f3s_pre = (
+        True
+        if (
+            _b2_has_f3s
+            and _rows_pre == 128
+            and _sharded_pre
+            and (
+                (world_size == 16 and _pps_ful_pre >= 8)
+                or (world_size == 8 and _pps_ful_pre <= 8 and int(distribution_full.shape[0]) <= 3)
+            )
+        )
+        else None
+    )
+    _f3s_kw = {"force_3scope": _f3s_pre} if _f3s_pre is not None else {}
     st = _prepare_chip_b1_moe_b2_setup(
         rank, stream_chip, gated_attn, wo_stack[0],
         v_slices0["wo_scale"], v_slices0["pa_alpha"], v_slices0["pa_beta"], v_slices0["pre_ff_gain"],
@@ -2515,6 +2543,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         world_size=world_size, fuse_qkv_epi=True, config=eff_cfg, interpret=interpret,
         has_rpad=True, pre_exp_fp8_act_scale=pre_exp_fp8_act_scale,
         next_in_fp8_act_scale=next_in_fp8_act_scale,
+        **_f3s_kw,
     )
 
     if rpa_mode_str_swa is None:
@@ -2610,7 +2639,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             shared_group_size=sh_grp_ful, has_shared_prefix=has_sh_ful,
             allow_large_b=allow_large_b, replicated=False,
             # K>2 3-scope (or HBM page_indices) FULL ring4k handles short seqs without SMEM swabatch copy.
-            short_full_cap=(0 if ((k_layers > 2 and use_3scope) or pg_in_hbm) else None),
+            short_full_cap=(0 if ((k_layers > 2 and use_3scope and rows > 128) or pg_in_hbm) else None),
             k_summary=ks_ful_for_plan,
             extra_smem_words=4 * k_layers,
             **_k2f_kw,
@@ -2859,7 +2888,8 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 )
                 else 12
             )
-            return bkv_b > (20 if world_size == 16 else (9 if rows >= 512 else tp8_lim)) * 1024**2
+            tp8_eff_lim = 20 if (rows <= 128 and st["next_in_fp8_act_scale"] is not None) else tp8_lim
+            return bkv_b > (20 if world_size == 16 else (9 if rows >= 512 else tp8_eff_lim)) * 1024**2
 
         split_b2_rpad_swa = _need_b3_split(plan_swa, phys_swa, kv_swa_bundle.dtype)
         split_b2_rpad_ful = _need_b3_split(plan_ful, phys_ful, kv_full_bundle.dtype)
@@ -2965,6 +2995,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and (o_in == 512)
             and (st["hidden"] == 8192)
             and has_w1_8m_outer
+            and (rows >= 256)
             and (2 * rows <= 1024)
         )
         outer_b1_nobar_tp8 = bool(
@@ -2979,6 +3010,25 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         outer_b1_nobar = outer_b1_nobar_tp16 or outer_b1_nobar_tp8
         alias_b3_rs2_b_unused = False
         alias_b3_my_p_in_w1 = False
+        _b1_pre_n_s1 = 1 if eff_b3_hoist_w_pre else 2
+        alias_b3_s1_tp16_b128 = bool(
+            (world_size == 16)
+            and (rows == 128)
+            and (not st["interpret_mode"])
+            and (not st["alias_b3_s1_in_w1"])
+            and (not outer_b1_nobar)
+            and (_b1_pre_n_s1 + 1 < len(eff_b3_scope1_shapes))
+            and getattr(eff_b3_scope1_shapes[_b1_pre_n_s1], "shape", None) == (rows, st["hidden"] // 2)
+            and getattr(eff_b3_scope1_shapes[_b1_pre_n_s1], "dtype", None) == jnp.bfloat16
+            and getattr(eff_b3_scope1_shapes[_b1_pre_n_s1 + 1], "shape", None) == (rows, st["hidden"] // 2)
+            and getattr(eff_b3_scope1_shapes[_b1_pre_n_s1 + 1], "dtype", None) == jnp.bfloat16
+        )
+        if alias_b3_s1_tp16_b128:
+            eff_b3_scope1_shapes = (
+                eff_b3_scope1_shapes[:_b1_pre_n_s1]
+                + (vmem((rows, st["hidden"]), jnp.bfloat16),)
+                + eff_b3_scope1_shapes[_b1_pre_n_s1 + 2 :]
+            )
         if outer_b1_nobar and (not st["alias_b3_s1_in_w1"]):
             b1_pre_n = 1 if eff_b3_hoist_w_pre else 2
             use_tp8_own_in_w1 = bool(
@@ -3131,6 +3181,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         scope_b3_kv_stage = False
         kn_extra_outer = _mk_kn_extra_outer(False)
         alias_b3_s3_moe_in_ffn = False
+        alias_b3_s1_tp16_b128 = False
         outer_b2_nobar = False
         scoped_2s_l2 = bool(st["scoped_2s_l2"])
         b2_ni_shape = st["scoped_2s_l2_next_in_shape"]
@@ -3321,6 +3372,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
     compact_imem_kn = bool(
         (not interpret)
         and use_3scope
+        and (rows > 128)
         and long_kv_kn
         and (
             (rows <= 256)
@@ -3437,6 +3489,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         alias_b3_my_p_in_w1=alias_b3_my_p_in_w1,
         scope_b3_kv_stage=scope_b3_kv_stage,
         alias_b3_s3_moe_in_ffn=alias_b3_s3_moe_in_ffn,
+        alias_b3_s1_tp16_b128=alias_b3_s1_tp16_b128,
         tp2_wo_fp8_a2a=eff_tp2_wo_fp8_a2a,
         compact_imem=compact_imem_kn,
         pg_ful_in_hbm=pg_ful_in_hbm,
