@@ -51,6 +51,7 @@ from sglang_tpu.hooks.encoder import (
     install_encoder_vision_compile,
     reject_encoder_dp,
 )
+from sglang_tpu.hooks.engram_split_guard import hook_specs as engram_split_guard_hooks
 from sglang_tpu.hooks.experimental_spec import hook_specs
 from sglang_tpu.hooks.fused_ep_live_rows import hook_specs as fused_ep_live_rows_hooks
 from sglang_tpu.hooks.glm5_next_vision import (
@@ -581,6 +582,7 @@ HOOKS.extend(rust_tree_core_hooks())
 HOOKS.extend(lean_forward_isolation_hooks())
 # Run_batch stack sampler (opt-in diagnostic, SGLANG_TPU_DSV41_PYSAMPLE_HZ).
 HOOKS.extend(pysample_hooks())
+HOOKS.extend(engram_split_guard_hooks())
 
 _registered = False
 

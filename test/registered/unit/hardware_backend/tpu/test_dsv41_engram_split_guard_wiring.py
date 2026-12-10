@@ -1,0 +1,428 @@
+"""SGLANG_TPU_DSV41_ENGRAM_SPLIT_GUARD wiring (CPU, no TPU): v1, abort-only.
+
+Model side (compile_policy._guarded_split_step):
+- every call runs the head and then the tail, whether begin() raises, rows()
+  raises, or staging succeeds;
+- a failure binds the bucket's null rows for the tail, records the step for the
+  scheduler (take_step_failure), and records no consumer; success records the
+  consumer and leaves no failure mark;
+- an exception from the head aborts the ticket and propagates.
+Scheduler side (sglang_tpu.hooks.engram_split_guard):
+- run_batch: a failed step marks every request of the batch and of a mixed
+  step's verify part skip_radix_cache_insert + discarded with a 503
+  FINISH_ABORT, makes a chunked request the pending chunked abort, and tags the
+  result; a healthy step changes nothing;
+- process_batch_result: each poisoned request still in the batch is aborted
+  through the retirer with checkpoint=False before the original runs; a
+  request already gone is skipped; one 'aborted' line per request;
+- the persistent count sets gracefully_exit (the MLP-sync shutdown vote) once,
+  with one 'shutdown' line;
+- hook_specs registers nothing with the env off.
+"""
+
+import logging
+from types import SimpleNamespace
+
+import pytest
+
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.models.deepseek_v41 import engram_split_guard as g
+from sglang_tpu.models.deepseek_v41 import engram_split_staging as ess
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+# -- model side ----------------------------------------------------------------
+
+
+class FakeTicket:
+    def __init__(self, error=None):
+        self.error = error
+        self.aborted = self.consumed = 0
+
+    def rows(self, deadline_s=None):
+        if self.error is not None:
+            raise self.error
+        return "ROWS"
+
+    def abort(self):
+        self.aborted += 1
+
+    def record_consumer(self, consumer):
+        self.consumed += 1
+
+
+class FakeStaging:
+    def __init__(self, ticket=None, begin_error=None):
+        self.ticket, self.begin_error = ticket, begin_error
+        self.buckets = [8]
+
+    def begin(self, ids, padded_tokens):
+        if self.begin_error is not None:
+            raise self.begin_error
+        return self.ticket
+
+    def null_rows(self, padded):
+        return ("NULL", padded)
+
+    def make_consumer_event(self):
+        return None
+
+
+def _run_step(monkeypatch, staging, head_error=None):
+    from sglang_tpu.models.deepseek_v41 import compile_policy as cp
+
+    calls = []
+
+    def head(*a, **k):
+        calls.append("head")
+        if head_error is not None:
+            raise head_error
+
+    def tail(*a, **k):
+        calls.append("tail")
+        return "OUT"
+
+    bound = []
+    monkeypatch.setattr(
+        cp,
+        "_with_cut_rows",
+        lambda index, rows, run, *a, **k: (bound.append(rows), run())[1],
+    )
+    monkeypatch.setattr(cp, "_log_split_staging", lambda staging: None)
+    monkeypatch.setattr(
+        cp, "_split_timing", lambda staging: SimpleNamespace(observe=lambda *a: None)
+    )
+    guard = g.SplitStepGuard(null_rows=staging.null_rows, persistent_after=3)
+    g.take_step_failure()
+    out = cp._guarded_split_step(
+        guard, staging, 1, "IDS", 8, head, tail, "graph", (), {}
+    )
+    return out, calls, bound, guard
+
+
+def test_healthy_step_runs_head_tail_with_staged_rows(monkeypatch):
+    ticket = FakeTicket()
+    out, calls, bound, _ = _run_step(monkeypatch, FakeStaging(ticket))
+    assert out == "OUT" and calls == ["head", "tail"] and bound == ["ROWS"]
+    assert ticket.consumed == 1 and ticket.aborted == 0
+    assert g.take_step_failure() is None
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError("gather"),
+        ess.SlotQuarantinedError("q"),
+        ess.StagingDeadlineError("late"),
+    ],
+)
+def test_failed_rows_still_runs_the_tail_on_null_rows(monkeypatch, error):
+    ticket = FakeTicket(error=error)
+    out, calls, bound, guard = _run_step(monkeypatch, FakeStaging(ticket))
+    assert calls == ["head", "tail"] and bound == [("NULL", 8)]
+    assert ticket.consumed == 0 and ticket.aborted == 1
+    assert type(error).__name__ in g.take_step_failure()
+    assert guard.stats.failed_steps == 1
+
+
+def test_failed_begin_still_runs_head_and_tail(monkeypatch):
+    staging = FakeStaging(begin_error=RuntimeError("both slots quarantined"))
+    out, calls, bound, guard = _run_step(monkeypatch, staging)
+    assert calls == ["head", "tail"] and bound == [("NULL", 8)]
+    assert "both slots quarantined" in g.take_step_failure()
+
+
+def test_head_error_aborts_the_ticket_and_propagates(monkeypatch):
+    ticket = FakeTicket()
+    with pytest.raises(ValueError):
+        _run_step(monkeypatch, FakeStaging(ticket), head_error=ValueError("head"))
+    assert ticket.aborted == 1
+
+
+# -- scheduler side ------------------------------------------------------------
+
+
+class Req:
+    def __init__(self, rid):
+        self.rid = rid
+        self.skip_radix_cache_insert = False
+        self.discard_output_reason = None
+        self.done = False
+
+    def finished(self):
+        return self.done
+
+    def request_discard(self, reason):
+        self.discard_output_reason = reason
+
+
+class Retirer:
+    def __init__(self, scheduler):
+        self.scheduler, self.calls = scheduler, []
+
+    def abort(self, req, *, reason=None, finished_reason=None, checkpoint=False):
+        self.calls.append((req.rid, reason, finished_reason, checkpoint))
+        self.scheduler.running.discard(req)
+        if req in self.scheduler.waiting_queue:
+            self.scheduler.waiting_queue.remove(req)
+        req.done = True
+
+
+class Scheduler:
+    def __init__(self, reqs, chunked=None):
+        self.running = set(reqs)
+        self.waiting_queue = []
+        self.chunked_req = chunked
+        self._pending_chunked_abort_req = None
+        self.gracefully_exit = False
+        self.request_retirer = Retirer(self)
+
+    def still_in_batch(self, req):
+        return req in self.running
+
+
+def _hooks():
+    from sglang_tpu.hooks import engram_split_guard as hooks
+
+    return hooks
+
+
+def test_run_batch_hook_marks_a_failed_step(caplog):
+    hooks = _hooks()
+    reqs = [Req("a"), Req("b")]
+    mixed = Req("m")
+    batch = SimpleNamespace(
+        reqs=reqs, forward_iter=7, mixed_verify_batch=SimpleNamespace(reqs=[mixed])
+    )
+    sched = Scheduler(reqs + [mixed], chunked=reqs[1])
+    result = SimpleNamespace()
+    g.take_step_failure()
+    g.register(None)
+
+    def original(scheduler, batch):
+        g.note_step_failure("RuntimeError: gather")
+        return result
+
+    with caplog.at_level(logging.ERROR):
+        out = hooks.guarded_run_batch(original, sched, batch)
+    assert out is result
+    for r in reqs + [mixed]:
+        assert r.skip_radix_cache_insert
+        assert r.discard_output_reason.status_code == 503
+        assert "no token from the step was kept" in r.discard_output_reason.message
+    assert sched._pending_chunked_abort_req is reqs[1]
+    step, reason, poisoned = result._engram_split_poisoned
+    assert step == 7 and poisoned == reqs + [mixed]
+    assert any(
+        "site=engram_split_cut poisoned_step step=7 requests=3" in r.getMessage()
+        for r in caplog.records
+    )
+    assert g.take_step_failure() is None  # consumed
+
+
+def test_run_batch_hook_leaves_a_healthy_step_alone():
+    hooks = _hooks()
+    reqs = [Req("a")]
+    batch = SimpleNamespace(reqs=reqs, forward_iter=1, mixed_verify_batch=None)
+    sched = Scheduler(reqs)
+    result = SimpleNamespace()
+    g.take_step_failure()
+    g.register(None)
+    hooks.guarded_run_batch(lambda s, b: result, sched, batch)
+    assert not reqs[0].skip_radix_cache_insert and reqs[0].discard_output_reason is None
+    assert not hasattr(result, "_engram_split_poisoned")
+    assert sched._pending_chunked_abort_req is None and not sched.gracefully_exit
+
+
+def test_process_hook_aborts_poisoned_requests_without_checkpoint(caplog):
+    hooks = _hooks()
+    a, b, gone = Req("a"), Req("b"), Req("gone")
+    sched = Scheduler([a, b])  # 'gone' already left the batch
+    result = SimpleNamespace(
+        _engram_split_poisoned=(9, "RuntimeError: x", [a, b, gone])
+    )
+    seen = []
+
+    def original(scheduler, batch, result):
+        # The original runs after the aborts: the poisoned rows are no longer in the batch.
+        seen.append([scheduler.still_in_batch(r) for r in (a, b)])
+        return "processed"
+
+    with caplog.at_level(logging.ERROR):
+        out = hooks.guarded_process_batch_result(original, sched, "BATCH", result)
+    assert out == "processed" and seen == [[False, False]]
+    assert [c[0] for c in sched.request_retirer.calls] == ["a", "b"]
+    assert all(c[3] is False for c in sched.request_retirer.calls)  # checkpoint=False
+    assert all(c[1].status_code == 503 for c in sched.request_retirer.calls)
+    assert sched.request_retirer.calls[0][2]["type"] == "abort"
+    assert a.skip_radix_cache_insert and b.skip_radix_cache_insert
+    lines = [r.getMessage() for r in caplog.records]
+    assert (
+        sum(
+            "site=engram_split_cut aborted rid=a step=9 where=batch" in m for m in lines
+        )
+        == 1
+    )
+    assert not any("rid=gone" in m for m in lines)
+
+
+def test_process_hook_passes_unmarked_results_through():
+    hooks = _hooks()
+    sched = Scheduler([])
+    assert (
+        hooks.guarded_process_batch_result(
+            lambda s, b, r: "ok", sched, "BATCH", SimpleNamespace()
+        )
+        == "ok"
+    )
+    assert sched.request_retirer.calls == []
+
+
+def test_persistent_failure_votes_shutdown_at_the_next_ingest(caplog):
+    """gracefully_exit must be set before an MLP-sync gather
+    (top of the next iteration), not after this iteration's gather; poisoned
+    requests still owed an abort get it first."""
+    hooks = _hooks()
+    hooks._PENDING_SHUTDOWN[0] = None
+    hooks._SHUTDOWN_LOGGED[0] = False
+    hooks._OUTSTANDING.clear()
+    guard = g.SplitStepGuard(null_rows=lambda t: None, persistent_after=2)
+    guard.failed(RuntimeError("x"), step=1, padded_tokens=8)
+    g.register(guard)
+    owed = Req("owed")
+    sched = Scheduler([owed])
+    batch = SimpleNamespace(reqs=[owed], forward_iter=3, mixed_verify_batch=None)
+    g.take_step_failure()
+
+    def failing(scheduler, batch):
+        guard.failed(RuntimeError("y"), step=2, padded_tokens=8)  # 2nd consecutive
+        return SimpleNamespace()
+
+    hooks.guarded_run_batch(failing, sched, batch)
+    assert sched.gracefully_exit is False  # not after this iteration's gather
+    with caplog.at_level(logging.ERROR):
+        hooks.guarded_ingest_requests(lambda s: None, sched)
+        hooks.guarded_ingest_requests(lambda s: None, sched)
+    assert sched.gracefully_exit is True
+    assert [c[0] for c in sched.request_retirer.calls] == ["owed"]
+    lines = [r.getMessage() for r in caplog.records]
+    assert sum("site=engram_split_cut shutdown step=3" in m for m in lines) == 1
+    g.register(None)
+    hooks._PENDING_SHUTDOWN[0] = None
+
+
+def test_a_retracted_poisoned_request_is_aborted_from_the_waiting_queue(caplog):
+    """A retraction before the result is processed moved the
+    request to the waiting queue; it must still be aborted (not re-prefilled)."""
+    hooks = _hooks()
+    req = Req("r")
+    sched = Scheduler([])
+    sched.waiting_queue.append(req)
+    result = SimpleNamespace(_engram_split_poisoned=(4, "RuntimeError: x", [req]))
+    with caplog.at_level(logging.ERROR):
+        hooks.guarded_process_batch_result(lambda s, b, r: None, sched, "B", result)
+    assert (
+        sched.request_retirer.calls[0][0] == "r"
+        and sched.request_retirer.calls[0][3] is False
+    )
+    assert req not in sched.waiting_queue
+    assert any(
+        "aborted rid=r step=4 where=waiting" in r.getMessage() for r in caplog.records
+    )
+
+
+def test_streaming_sessions_are_refused_while_the_guard_is_on(monkeypatch):
+    hooks = _hooks()
+    import sglang.srt.runtime_context as rc
+
+    monkeypatch.setattr(
+        rc,
+        "get_parallel",
+        lambda: SimpleNamespace(pp_rank=0, tp_rank=0, attn_cp_rank=0),
+    )
+    called = []
+    out = hooks.guarded_open_session(
+        lambda s, r: called.append(r),
+        "SCHED",
+        SimpleNamespace(streaming=True, session_id="s1"),
+    )
+    assert out.success is False and out.session_id == "s1" and called == []
+    plain = SimpleNamespace(streaming=False, session_id="s2")
+    hooks.guarded_open_session(lambda s, r: called.append(r), "SCHED", plain)
+    assert called == [plain]
+
+
+def test_hook_specs_empty_with_the_env_off():
+    hooks = _hooks()
+    with tpu_envs.SGLANG_TPU_DSV41_ENGRAM_SPLIT_GUARD.override(False):
+        assert hooks.hook_specs() == []
+    with tpu_envs.SGLANG_TPU_DSV41_ENGRAM_SPLIT_GUARD.override(True):
+        names = [spec[0] for spec in hooks.hook_specs()]
+    assert names == [
+        "sglang.srt.managers.scheduler.Scheduler.run_batch",
+        "sglang.srt.managers.scheduler.Scheduler.process_batch_result",
+        "sglang.srt.managers.scheduler.Scheduler.ingest_requests",
+        "sglang.srt.managers.scheduler.Scheduler.open_session",
+        "sglang.srt.managers.scheduler_components.invariant_checker."
+        "SchedulerInvariantChecker._check_idle_pools",
+        "sglang.srt.managers.scheduler.Scheduler.run_event_loop",
+    ]
+
+
+def test_a_failure_recorded_outside_run_batch_never_poisons_a_step(caplog):
+    hooks = _hooks()
+    reqs = [Req("a")]
+    batch = SimpleNamespace(reqs=reqs, forward_iter=1, mixed_verify_batch=None)
+    sched = Scheduler(reqs)
+    result = SimpleNamespace()
+    g.register(None)
+    g.note_step_failure("RuntimeError: from a warmup forward")
+    with caplog.at_level(logging.WARNING):
+        hooks.guarded_run_batch(lambda s, b: result, sched, batch)
+    assert not reqs[0].skip_radix_cache_insert and not hasattr(
+        result, "_engram_split_poisoned"
+    )
+    assert any("stale_failure_dropped" in r.getMessage() for r in caplog.records)
+
+
+def test_idle_accounting_line_is_rate_limited(caplog):
+    hooks = _hooks()
+    hooks._IDLE_LAST_LOG[0] = float("-inf")
+    with caplog.at_level(logging.INFO):
+        for _ in range(1000):
+            hooks.logged_check_idle_pools(lambda c: None, "CHECKER")
+    assert (
+        sum("kv_accounting phase=idle" in r.getMessage() for r in caplog.records) == 1
+    )
+
+
+def test_coordinated_shutdown_fails_the_event_loop_to_stop_the_server():
+    hooks = _hooks()
+    hooks._SHUTDOWN_APPLIED[0] = False
+    assert hooks.guarded_run_event_loop(lambda s: "done", "S") == "done"
+    hooks._SHUTDOWN_APPLIED[0] = True
+    with pytest.raises(RuntimeError, match="persistent host staging failure"):
+        hooks.guarded_run_event_loop(lambda s: None, "S")
+    hooks._SHUTDOWN_APPLIED[0] = False
+
+
+def test_chunked_poisoned_request_is_logged_as_aborted(caplog):
+    hooks = _hooks()
+    chunk = Req("c")
+    batch = SimpleNamespace(reqs=[chunk], forward_iter=11, mixed_verify_batch=None)
+    sched = Scheduler([chunk], chunked=chunk)
+    g.take_step_failure()
+    g.register(None)
+
+    def run(scheduler, batch):
+        g.note_step_failure("RuntimeError: injected")
+        return SimpleNamespace()
+
+    with caplog.at_level(logging.ERROR):
+        hooks.guarded_run_batch(run, sched, batch)
+    assert sched._pending_chunked_abort_req is chunk
+    assert any(
+        "aborted rid=c step=11 where=chunked" in r.getMessage() for r in caplog.records
+    )

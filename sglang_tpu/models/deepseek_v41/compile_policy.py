@@ -1551,6 +1551,20 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
             # the host now, so the gather overlaps the head program.
             ids = _engram_carried()[1][index]
             padded = int(args[0].shape[0])
+            guard = self._split_guard(staging)
+            if guard is not None:
+                return _guarded_split_step(
+                    guard,
+                    staging,
+                    index,
+                    ids,
+                    padded,
+                    call_head,
+                    call_tail,
+                    self.name,
+                    args,
+                    kwargs,
+                )
             ticket = staging.begin(ids, padded_tokens=padded)
             try:
                 call_head(*args, **kwargs)
@@ -1657,6 +1671,44 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
         )
         self._split_staging_cache = (staging, index)
         return self._split_staging_cache
+
+    def _split_guard(self, staging):
+        """SGLANG_TPU_DSV41_ENGRAM_SPLIT_GUARD: this rank's SplitStepGuard (null
+        rows of every bucket built here, at the first call: warmup), or None."""
+        if not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_SPLIT_GUARD.get():
+            return None
+        guard = getattr(self, "_split_guard_cache", None)
+        if guard is not None:
+            return guard
+        from sglang_tpu.models.deepseek_v41.engram_split_guard import (
+            SplitStepGuard,
+            register,
+        )
+
+        if get_parallel().attn_tp_size != 1:
+            raise ValueError(
+                "SGLANG_TPU_DSV41_ENGRAM_SPLIT_GUARD serves attention TP 1 (one "
+                "scheduler per attention-DP rank) only; got attention TP "
+                f"{get_parallel().attn_tp_size}"
+            )
+        for bucket in staging.buckets:
+            staging.null_rows(bucket)
+        deadline = tpu_envs.SGLANG_TPU_DSV41_ENGRAM_SPLIT_GUARD_DEADLINE_S.get()
+        guard = SplitStepGuard(
+            null_rows=staging.null_rows,
+            persistent_after=tpu_envs.SGLANG_TPU_DSV41_ENGRAM_SPLIT_GUARD_PERSISTENT_AFTER.get(),
+            deadline_s=deadline if deadline > 0 else None,
+        )
+        logger.info(
+            "[tpu] site=engram_split_guard used=True persistent_after=%d deadline_s=%s "
+            "null_rows_buckets=%s",
+            guard.persistent_after,
+            guard.deadline_s,
+            staging.buckets,
+        )
+        register(guard)
+        self._split_guard_cache = guard
+        return guard
 
     def _split_token_buckets(self) -> list[int]:
         """Every padded token count a target forward compiles: the token and batch
@@ -1893,6 +1945,49 @@ def _with_engram(carried, index, rows, run, *args, metadata=None, **kwargs):
 def _with_cut_rows(index, rows, run, *args, **kwargs):
     """The split tail reads the cut layer's staged rows, not its hash ids."""
     return _with_engram(_engram_carried(), index, rows, run, *args, **kwargs)
+
+
+_SPLIT_GUARD_STEP = [0]
+
+
+def _guarded_split_step(
+    guard, staging, index, ids, padded, call_head, call_tail, name, args, kwargs
+):
+    """SGLANG_TPU_DSV41_ENGRAM_SPLIT_GUARD: one staged split step in which every
+    rank runs the head and the tail, whatever staging does. A failed begin()
+    or rows() binds the bucket's null rows (guard.failed / guard.rows) and marks
+    the step for the scheduler hook (engram_split_guard.take_step_failure),
+    which aborts the step's requests before any token is committed."""
+    _SPLIT_GUARD_STEP[0] += 1
+    step = _SPLIT_GUARD_STEP[0]
+    ticket = begin_error = None
+    try:
+        ticket = staging.begin(ids, padded_tokens=padded)
+    except Exception as e:  # noqa: BLE001 - every rank still runs the head and the tail
+        begin_error = e
+    try:
+        call_head(*args, **kwargs)
+    except BaseException:
+        if ticket is not None:
+            ticket.abort()
+        raise
+    head_done = staging.make_consumer_event()  # behind the head
+    head_queued = time.monotonic_ns()
+    if ticket is None:
+        rows, ok = (
+            guard.failed(begin_error, step=step, padded_tokens=padded, graph=name),
+            False,
+        )
+    else:
+        rows, ok = guard.rows(ticket, step=step, padded_tokens=padded, graph=name)
+    if ok:
+        _split_timing(staging).observe(padded, head_done, head_queued)
+    out = _with_cut_rows(index, rows, call_tail, *args, **kwargs)
+    if ok:
+        event = staging.make_consumer_event()
+        ticket.record_consumer(event if event is not None else out)
+    _log_split_staging(staging)
+    return out
 
 
 def _split_tail_rows(ticket):

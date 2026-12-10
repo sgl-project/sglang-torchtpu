@@ -846,6 +846,16 @@ class TpuEnvs:
     # logits, so a late-bound input (the host-staged layer-14 Engram rows) can be
     # bound to the tail only. Same outputs.
     SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT = EnvBool(False)
+    # The split's failure guard (engram_split_guard, v1): a staging
+    # failure on a rank binds null rows so program B still runs on every rank,
+    # aborts that rank's step requests with an explicit error (no token, no
+    # radix insertion, the in-flight next step dropped), and after
+    # ..._PERSISTENT_AFTER consecutive failing steps stops every DP rank at one
+    # step boundary. ..._DEADLINE_S > 0 bounds each step's staged rows. Off:
+    # a staging failure raises on that rank (attention TP 1 only when on).
+    SGLANG_TPU_DSV41_ENGRAM_SPLIT_GUARD = EnvBool(False)
+    SGLANG_TPU_DSV41_ENGRAM_SPLIT_GUARD_PERSISTENT_AFTER = EnvInt(3)
+    SGLANG_TPU_DSV41_ENGRAM_SPLIT_GUARD_DEADLINE_S = EnvFloat(0.0)
     # Host-side gather concurrency for the split's host-staged layer (the caller
     # thread plus this many minus one pool workers).
     SGLANG_TPU_DSV41_ENGRAM_SPLIT_STAGING_THREADS = EnvInt(4)
