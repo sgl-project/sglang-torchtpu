@@ -6774,7 +6774,7 @@ def test_wave30_w46_deferred_rpad_tail_planner_and_5d_seqblk():
         rm_bd4, sliding_window=None, pages_per_seq=130, phys_page_rows=128,
         kv_pack_bd4=True, b_tokens=256, max_num_seqs=256, allow_large_b=True,
     )
-    assert ok_lc and (cf_lc.num_slots, cf_lc.chunk_sz, cf_lc.ring_group_size, spg_lc) == (3, 8192, 4, 64)
+    assert ok_lc and (cf_lc.num_slots, cf_lc.chunk_sz, cf_lc.ring_group_size, spg_lc) == (4, 8192, 4, 64)
     cf_lc_256k, _, spg_lc_256k, _, ok_lc_256k = mkb.resolve_step_c_rpa_plan(
         rm_bd4, sliding_window=None, pages_per_seq=544, phys_page_rows=128,
         kv_pack_bd4=True, b_tokens=256, max_num_seqs=256, allow_large_b=True,

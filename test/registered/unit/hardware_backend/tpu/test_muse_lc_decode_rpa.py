@@ -14608,12 +14608,12 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
         rm_live = "tp16,w8,c4096,shared64,q256,pbf16,batchfull,shfp8,foldcol,batch4,swanoz,noquest"
         for b_sz, pps_f, pg_hbm, want in (
             (32, 544, False, ("ring4k", 8192, 3, 4)),
-            (64, 544, False, ("ring4k", 8192, 3, 4)),
-            (64, 128, False, ("ring4k", 8192, 3, 4)),
+            (64, 544, False, ("ring4k", 8192, 4, 4)),
+            (64, 128, False, ("ring4k", 8192, 4, 4)),
             (128, 544, False, ("ring4k", 16384, 2, 4)),
             (256, 544, True, ("ring4k", 16384, 2, 4)),
             (384, 544, True, ("ring4k", 16384, 2, 4)),
-            (256, 272, True, ("ring4k", 8192, 3, 4)),
+            (256, 272, True, ("ring4k", 8192, 4, 4)),
             (64, 32, False, ("ring4k", 8192, 4, 4)),
             (256, 16, False, ("ring4k", 8192, 4, 4)),
         ):
@@ -15204,7 +15204,8 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
                     shared_group_size=0, has_shared_prefix=False, allow_large_b=True, world_size=8, k2_fused=False,
                 )
                 self.assertTrue(ok_mk and gv_mk and (not ob_mk))
-                self.assertEqual((c_mk.loop_kind, c_mk.chunk_sz, c_mk.num_slots), ("ring4k", 4096, want_s), (b_sz, pps_i, rm_i))
+                want_mk_s = 4 if (b_sz == 64 and pps_i >= 64) else want_s
+                self.assertEqual((c_mk.loop_kind, c_mk.chunk_sz, c_mk.num_slots), ("ring4k", 4096, want_mk_s), (b_sz, pps_i, rm_i))
 
         ip_race = pltpu.InterpretParams(
             dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan"

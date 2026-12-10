@@ -4992,10 +4992,43 @@ def resolve_step_c_rpa_plan(
             and cfg_rpa.num_slots >= 3
             and not (raw_toks & {"c8192", "c8k", "ring8k", "s2", "s3"})
         )
+        # Wave-96 (dec-rpa-w96): promote K>2 (not k2_fused) ring4k LC s=3->4 g=4 (0-ULP):
+        # - TP=16 BD4 B=64 LC (64K..256K, c8k s=4 g=4: -58/-334/-543 us, 10..13/13)
+        # - TP=16 BD4 B=256 (64<=pps<=272, c8k s=4 g=4: -23 us 64K / -1,088 us 128K, 13/13; 256K stays c16k s=2)
+        # - TP=8 D2 B=64 LC (pps>=64, c4k s=4 g=4: -226 us 64K / -240 us 128K, 13/13; 256K already s=4)
+        bd4_kn_b64_lc_c8k_s4 = (
+            (not k2_fused)
+            and kv_pack_bd4
+            and (world_size is None or int(world_size) == 16)
+            and eff_b == 64
+            and (pages_per_seq * page_size) >= 65536
+            and (not explicit_ring_c4k)
+            and not (raw_toks & {"c16384", "c16k", "ring4k", "s2", "s3"})
+        )
+        bd4_kn_b256_lc_c8k_s4 = (
+            (not k2_fused)
+            and kv_pack_bd4
+            and (world_size is None or int(world_size) == 16)
+            and eff_b == 256
+            and bool(allow_large_b)
+            and 64 <= pages_per_seq <= 272
+            and cfg_rpa.num_slots >= 3
+            and (not explicit_ring_c4k)
+            and not (raw_toks & {"c16384", "c16k", "ring4k", "s2", "s3"})
+        )
+        d2_kn_b64_lc_c4k_s4 = (
+            (not k2_fused)
+            and kv_pack_dense2
+            and (world_size is None or int(world_size) == 8)
+            and eff_b == 64
+            and pages_per_seq >= 64
+            and cfg_rpa.num_slots >= 3
+            and not (raw_toks & {"c8192", "c8k", "ring8k", "s2", "s3"})
+        )
         if eff_b > 64 and kv_pack_bd4:
             rg_limit = (
                 (64 * 512)
-                if (bd4_lc_c16k or bd4_8k_s4)
+                if (bd4_lc_c16k or bd4_8k_s4 or bd4_kn_b256_lc_c8k_s4)
                 else _STEP_C_LARGE_B_RING_GRP_MAX_BKV_ROWS
             )
         elif kv_pack_dense2 and bool(allow_large_b) and eff_b >= 256:
@@ -5097,6 +5130,8 @@ def resolve_step_c_rpa_plan(
                 slot_grp_pairs = ((4, 4), (3, 4), (cfg_rpa.num_slots, 2), (2, 4))
             elif bd4_8k_s4 and c_chunk == 8192:
                 slot_grp_pairs = ((4, 4), (3, 4), (cfg_rpa.num_slots, 2), (2, 4))
+            elif (bd4_kn_b64_lc_c8k_s4 or bd4_kn_b256_lc_c8k_s4) and c_chunk == 8192:
+                slot_grp_pairs = ((4, 4), (3, 4), (cfg_rpa.num_slots, 2), (2, 4))
             elif kv_pack_bd4 and (eff_b >= 64 or (prefer_bd4_lc_c8k and eff_b >= 32)) and (
                 cfg_rpa.num_slots >= 3
                 or (prefer_bd4_lc_c8k and c_chunk == 8192 and "s2" not in raw_toks)
@@ -5104,7 +5139,7 @@ def resolve_step_c_rpa_plan(
                 slot_grp_pairs = ((3, 4), (cfg_rpa.num_slots, 4), (cfg_rpa.num_slots, 2), (2, 4))
             elif d2_b128_lc_c8k and c_chunk >= 8192:
                 slot_grp_pairs = ((2, 4), (3, 2))
-            elif d2_kn_b128_lc_c4k_s4 and c_chunk == 4096:
+            elif (d2_kn_b128_lc_c4k_s4 or d2_kn_b64_lc_c4k_s4) and c_chunk == 4096:
                 slot_grp_pairs = ((4, 4), (3, 4), (3, 2), (2, 4))
             elif kv_pack_dense2 and eff_b >= 128 and bool(allow_large_b) and cfg_rpa.num_slots >= 3:
                 slot_grp_pairs = ((3, 4), (cfg_rpa.num_slots, 4), (3, 2), (cfg_rpa.num_slots, 2))
@@ -5128,8 +5163,9 @@ def resolve_step_c_rpa_plan(
                 4
                 if (
                     (bd4_8k_s4 and cand_chunk == 8192)
+                    or ((bd4_kn_b64_lc_c8k_s4 or bd4_kn_b256_lc_c8k_s4) and cand_chunk == 8192)
                     or (bd4_b16_short_c4k and cand_chunk == 4096)
-                    or (d2_kn_b128_lc_c4k_s4 and cand_chunk == 4096)
+                    or ((d2_kn_b128_lc_c4k_s4 or d2_kn_b64_lc_c4k_s4) and cand_chunk == 4096)
                 )
                 else (
                     max(3, cfg_rpa.num_slots)
