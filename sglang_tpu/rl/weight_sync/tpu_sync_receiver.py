@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Receive trainer weights over tpu-sync on sglang-torchtpu (#1866).
 
 Design highlights:
@@ -20,42 +21,38 @@ import re
 import threading
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
 from typing import Any
 
+import msgspec
 import torch
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_TRANSFER_TIMEOUT_S = 300.0
-# Keeps a C++ WeightSynchronizer alive while a timed-out daemon waiter thread is
-# still blocked inside WaitForTransferCompletion (which has no C++ cancellation
-# API), preventing a use-after-free if the receiver is replaced or GC'd.
+# Pin a C++ WeightSynchronizer while a timed-out daemon waiter is still blocked
+# in WaitForTransferCompletion (no C++ cancel API), preventing teardown UAF.
 _PINNED_SYNCHRONIZERS: dict[int, Any] = {}
 
 _PER_EXPERT_PROJECTIONS: dict[str, tuple[str, ...]] = {
     "gate_up_proj": ("gate_proj", "up_proj"),
     "down_proj": ("down_proj",),
 }
-# TODO(weight_sync): SGLang models currently define `fused_expert_params_mapping`
-# locally inside `load_weights()` rather than exposing it on the model. Replace
-# this name regex once models declare grouped-expert / TP-shard layout metadata.
+# TODO(syangx39): SGLang models define `fused_expert_params_mapping` locally in
+# `load_weights()`; replace this regex once models expose layout metadata.
 _GROUPED_EXPERT_RE = re.compile(r"\.experts\.(gate_up_proj|down_proj)$")
 
 
-@dataclass(frozen=True)
-class ReceiveSpec:
+class ReceiveSpec(msgspec.Struct, frozen=True):
     """How this rank receives one HF weight tensor from tpu-sync."""
 
     name: str
     global_shape: list[int]
     local_shape: list[int]
-    dtype: torch.dtype
+    dtype: Any
     mesh_shape: list[int]
     sharding_spec: list[str]
     global_shard_indices: list[int]
-    # Non-None when this 3D tensor is a grouped MoE expert block that unrolls
-    # into per-expert HF weights starting at `first_expert`.
+    # Non-None for 3D grouped MoE blocks unrolled starting at `first_expert`.
     first_expert: int | None = None
 
 
@@ -98,9 +95,8 @@ def build_receive_spec(
     first_expert = (
         0 if (ndim == 3 and _GROUPED_EXPERT_RE.search(name) is not None) else None
     )
-    # TODO(weight_sync): Receive only this rank's TP slice for non-expert weights
-    # using the sharding layout SGLang's param loaders already know, so DCN bytes
-    # and staging HBM do not scale with total TP ranks.
+    # TODO(syangx39): Receive only this rank's TP slice for non-expert weights
+    # using SGLang's param loader layouts so DCN bytes do not scale with TP.
     return ReceiveSpec(
         name=name,
         global_shape=list(global_shape),
@@ -170,6 +166,8 @@ class TpuSyncReceiver:
         self._release_staging_hbm = release_staging_hbm
         self._transfer_timeout_s = float(transfer_timeout_s)
         self._active_wait_thread: threading.Thread | None = None
+        self._synchronizer: Any = None
+        self._staging: list[torch.Tensor] | None = None
 
         names = sorted(weight_shapes)
         self._specs = [
@@ -183,10 +181,9 @@ class TpuSyncReceiver:
             for name in names
         ]
 
-        # Keep staging bound across the immediately following Sync #1 transfer so
-        # ON_ARRIVAL / PRE_TILED tree broadcast has valid device layouts;
-        # receive_weights() unbinds immediately after h2d().
-        self._staging: list[torch.Tensor] | None = self._alloc_staging()
+        # Keep staging bound across Sync #1 so ON_ARRIVAL / PRE_TILED tree
+        # broadcast sees valid device layouts (google/tpu-sync#1723).
+        self._staging = self._alloc_staging()
         self._sync_device()
 
         self._synchronizer = _new_weight_synchronizer(
@@ -237,11 +234,7 @@ class TpuSyncReceiver:
         )
 
     def _sync_device(self) -> None:
-        if (
-            self._device.type != "cpu"
-            and hasattr(torch, "accelerator")
-            and torch.accelerator.is_available()
-        ):
+        if self._device.type != "cpu" and torch.accelerator.is_available():
             torch.accelerator.synchronize()
 
     def _alloc_staging(self) -> list[torch.Tensor]:
@@ -271,13 +264,6 @@ class TpuSyncReceiver:
     def _wait_for_transfer_completion(
         self, sync_uuid: int, *, timeout_s: float
     ) -> None:
-        """Bound `wait_for_transfer_completion` with a deadline.
-
-        tpu-sync's C++ `WaitForTransferCompletion` releases the GIL but has no
-        native timeout or cancellation API. Running it on a daemon thread lets a
-        dead sender fail `/plugin_weight_update` with `success=False` instead of
-        wedging the scheduler indefinitely.
-        """
         if self._active_wait_thread is not None and self._active_wait_thread.is_alive():
             raise RuntimeError(
                 f"tpu-sync receiver {self._job_name}/{self._tp_rank} still has a "
@@ -285,6 +271,8 @@ class TpuSyncReceiver:
                 "or retire the engine"
             )
 
+        # WaitForTransferCompletion releases the GIL but has no C++ timeout; run
+        # it on a daemon thread so a dead sender fails with TimeoutError.
         synchronizer = self._synchronizer
         error: list[BaseException] = []
         thread_key: int | None = None
@@ -382,7 +370,7 @@ class TpuSyncReceiver:
         return weights
 
     def shutdown(self) -> None:
-        if getattr(self, "_synchronizer", None) is not None:
+        if self._synchronizer is not None:
             wait_alive = (
                 self._active_wait_thread is not None
                 and self._active_wait_thread.is_alive()
@@ -408,7 +396,7 @@ class TpuSyncReceiver:
 
 
 def _pick_data_endpoint(ws, fallback_ip: str, rank: int) -> str:
-    """Prefer jumbo-frame data NIC endpoints advertised by WeightSynchronizer if present."""
+    # Prefer jumbo-frame data NIC endpoints advertised by WeightSynchronizer.
     try:
         eps = ws.get_local_endpoints()
         endpoints = [ep["endpoint"] for ep in eps if ep.get("endpoint")]

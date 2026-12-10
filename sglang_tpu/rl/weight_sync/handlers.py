@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """tpu-sync weight-update handlers served through /plugin_weight_update (#1866)."""
 
 from __future__ import annotations
@@ -26,23 +27,16 @@ _RECEIVER_KEY = "tpu_sync_receiver"
 _PARITY_SNAPSHOT_KEY = "tpu_sync_parity_before"
 _LAST_AFTER_SNAPSHOT_KEY = "tpu_sync_parity_last_after"
 _FP8_SENTINEL_BYTE = 0x7F
-_FP8_DTYPES = tuple(
-    dt
-    for dt in (
-        getattr(torch, "float8_e4m3fn", None),
-        getattr(torch, "float8_e5m2", None),
-    )
-    if dt is not None
-)
+_FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
 
 
 def _sync_accelerator() -> None:
-    if hasattr(torch, "accelerator") and torch.accelerator.is_available():
+    if torch.accelerator.is_available():
         torch.accelerator.synchronize()
 
 
 def _empty_accelerator_cache() -> None:
-    if hasattr(torch, "accelerator") and torch.accelerator.is_available():
+    if torch.accelerator.is_available():
         torch.accelerator.empty_cache()
 
 
@@ -61,15 +55,9 @@ def _snapshot_param_hashes(
     *,
     skip_hash_if_all_sentinel: bool = False,
 ) -> dict[str, tuple[tuple[int, ...], str, str, bool, bool]]:
-    """Compute bit-exact SHA-256 digests and FP8 reload sentinel flags per parameter.
-
-    Returns `{name: (shape, dtype_str, sha256, is_all_sentinel, has_any_sentinel)}`.
-    Under online FP8 reload (`#2431`), `begin_weight_update()` resets quantized
-    linear/MoE parameters to NaN sentinels before `tpu_sync.install` loads fresh
-    BF16 weights. Tracking sentinel status lets `verify_parity` enforce bit-exact
-    Step-0 equality on non-restored params, verify zero remaining sentinels on
-    restored params, and compare Sync #2 against Sync #1's post-load BF16 digests.
-    """
+    # Under online FP8 reload (#2431), begin_weight_update() fills quantized
+    # params with NaN sentinels; tracking sentinel flags lets verify_parity check
+    # both bit-exact equality and complete overwrite.
     _sync_accelerator()
     out: dict[str, tuple[tuple[int, ...], str, str, bool, bool]] = {}
     for name, param in model.named_parameters():
@@ -142,8 +130,8 @@ def init_receiver(
 
     runner = _target_runner(context)
     parallel = get_parallel()
-    ep_size = int(getattr(parallel, "moe_ep_size", 1) or 1)
-    ep_rank = int(getattr(parallel, "moe_ep_rank", 0) or 0)
+    ep_size = int(parallel.moe_ep_size)
+    ep_rank = int(parallel.moe_ep_rank)
 
     context.state[_RECEIVER_KEY] = TpuSyncReceiver(
         model=runner.model,
