@@ -68,7 +68,6 @@ class ObjectStore:
 
 class HostPool:
     page_size = 4
-    data_page_is_writable_view = True
 
     def __init__(self, tag="layout-a"):
         self.storage_format_tag = tag

@@ -53,7 +53,7 @@ fn directpath_endpoints_from_proc_tcp(proc_tcp: &str) -> Vec<SocketAddr> {
 /// Generic GCS xDS resources name routing frontends, not FastPushers. This
 /// connector does not implement their route lookup/subchannel routing. An empty
 /// inventory leaves client construction's existing TLS fallback in effect.
-pub async fn discover_directpath_fastpushers(_token: &str, _vm_zone: &str) -> Vec<SocketAddr> {
+pub async fn discover_directpath_fastpushers() -> Vec<SocketAddr> {
     use std::io::Read as _;
     let mut proc_tcp = String::new();
     if let Ok(file) = std::fs::File::open("/proc/net/tcp") {

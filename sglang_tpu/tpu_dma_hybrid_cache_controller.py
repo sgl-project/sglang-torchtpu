@@ -238,8 +238,7 @@ class TpuDMAHybridCacheController(HybridCacheController):
         bytes_per_token = getattr(pool, "size_per_token", 0)
         staging_bytes = len(keys) * pool.page_size * bytes_per_token
         if (
-            getattr(pool, "data_page_is_writable_view", False)
-            or transfer.host_indices is None
+            transfer.host_indices is None
             or transfer.host_indices.device.type != "cpu"
             or transfer.host_indices.numel() != len(keys) * pool.page_size
             or not 0 < staging_bytes <= 64 * 1024 * 1024

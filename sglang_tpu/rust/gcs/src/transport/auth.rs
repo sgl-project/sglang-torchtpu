@@ -1,4 +1,4 @@
-//! GCE metadata OAuth2 token and zone provider.
+//! GCE metadata OAuth2 token provider.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
@@ -8,13 +8,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 // ============================================================================
-// GCE Metadata OAuth2 Token & Zone Provider
+// GCE Metadata OAuth2 Token Provider
 // ============================================================================
 
 #[derive(Clone)]
 pub struct TokenProvider {
     cached: Arc<RwLock<Option<(String, Instant)>>>,
-    vm_zone: Arc<RwLock<Option<String>>>,
 }
 
 impl Default for TokenProvider {
@@ -27,7 +26,6 @@ impl TokenProvider {
     pub fn new() -> Self {
         Self {
             cached: Arc::new(RwLock::new(None)),
-            vm_zone: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -81,21 +79,6 @@ impl TokenProvider {
         *guard = Some((tok.clone(), Instant::now() + Duration::from_secs(1800)));
         Ok(tok)
     }
-
-    pub async fn get_vm_zone(&self) -> String {
-        {
-            let guard = self.vm_zone.read().unwrap();
-            if let Some(ref z) = *guard {
-                return z.clone();
-            }
-        }
-        let zone = fetch_gce_metadata_zone()
-            .await
-            .unwrap_or_else(|_| "us-central1-c".to_string());
-        let mut guard = self.vm_zone.write().unwrap();
-        *guard = Some(zone.clone());
-        zone
-    }
 }
 
 async fn fetch_gce_metadata_http(path: &str) -> Result<String, String> {
@@ -142,15 +125,4 @@ async fn fetch_gce_metadata_token() -> Result<(String, u64), String> {
         .and_then(|v| v.as_u64())
         .unwrap_or(3600);
     Ok((tok, expires_in))
-}
-
-async fn fetch_gce_metadata_zone() -> Result<String, String> {
-    let body = fetch_gce_metadata_http("/computeMetadata/v1/instance/zone").await?;
-    // Format: "projects/12345/zones/us-central1-c"
-    let zone = body.rsplit('/').next().unwrap_or(&body).trim().to_string();
-    if zone.is_empty() {
-        Err("Empty zone".to_string())
-    } else {
-        Ok(zone)
-    }
 }

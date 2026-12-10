@@ -261,12 +261,13 @@ class RaidenKVTransfer:
         """
         manager = self._mgr
         sizes = self._page_tensor_bytes
+        if manager is None or self.num_host_pages <= 0:
+            # No page tensors (a pipeline stage without them) or no host pages.
+            return None
         try:
             impl = manager._impl
             if (
-                not sizes
-                or self.num_host_pages <= 0
-                or impl.num_shards != 1
+                impl.num_shards != 1
                 or impl.num_layers != len(sizes)
                 or manager.num_pools() != len(sizes)
                 or impl.has_explicit_pools()
@@ -351,13 +352,13 @@ class RaidenKVTransfer:
             for layer in range(self.layer_num)
         )
 
-    def write_page(self, host_page_id: int, payload: bytes) -> None:
-        """Restore every tensor synchronously before the controller may issue H2D."""
-        self.write_page_from_buffer(host_page_id, memoryview(payload))
+    def write_page(self, host_page_id: int, payload) -> None:
+        """Restore every tensor synchronously before the controller may issue H2D.
 
-    def write_page_from_buffer(self, host_page_id: int, payload: memoryview) -> None:
-        # The Raiden binding accepts bytes per layer. Slice a view before
-        # materializing that layer, so the entire input page is never duplicated.
+        ``payload`` is any bytes-like object. The Raiden binding accepts bytes per layer,
+        so each layer is sliced from a view and the whole page is never duplicated.
+        """
+        payload = memoryview(payload)
         if len(payload) != sum(self._page_tensor_bytes):
             raise ValueError("L3 data page has an unexpected byte count")
         offset = 0

@@ -39,8 +39,6 @@ class LayeredStore(gcs_tests.ObjectStore):
 
 
 class LayeredPool(gcs_tests.HostPool):
-    data_page_is_writable_view = False
-
     def __init__(self):
         super().__init__()
         self.layers = [torch.zeros(PAGES * s, dtype=torch.uint8) for s in SIZES]

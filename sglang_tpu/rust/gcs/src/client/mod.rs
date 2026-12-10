@@ -176,12 +176,11 @@ impl GcsClient {
         let token_provider = TokenProvider::new();
 
         let channel_setup = async {
-            let _ = token_provider.get_token().await;
             let mut dp_chans = Vec::new();
 
-            if let Ok(tok) = token_provider.get_token().await {
-                let vm_zone = token_provider.get_vm_zone().await;
-                let fp_addrs = discover_directpath_fastpushers(&tok, &vm_zone).await;
+            // DirectPath is tried only when a credential is available.
+            if token_provider.get_token().await.is_ok() {
+                let fp_addrs = discover_directpath_fastpushers().await;
                 if !fp_addrs.is_empty() {
                     if let Ok(Ok(hs_chan)) = tokio::time::timeout(
                         Duration::from_millis(1500),

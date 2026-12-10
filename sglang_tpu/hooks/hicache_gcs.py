@@ -5,9 +5,10 @@ Why: the `gcs` L3 backend lives in this plugin; core only lists the name in
      `--hicache-storage-backend` and builds the class registered here.
 How: `register_gcs_hicache` registers the class with the storage backend factory and adds
      a RESOLUTION hook on `handle_hicache` that rejects a decode server and defaults the
-     SWA tail-only backup on; AROUND hook on `Scheduler.attach_hicache_storage_wrapped`
-     applies the same checks to a runtime attach (see `register()` in
-     `sglang_tpu/hooks/__init__.py`).
+     SWA tail-only backup on; `hook_specs` lists the AROUND hooks: one on
+     `Scheduler.attach_hicache_storage_wrapped` applies the same checks to a runtime
+     attach, one on `SWAComponent.build_hicache_transfers` trims the SWA backup (see
+     `register()` in `sglang_tpu/hooks/__init__.py`).
 Upstream PR or issue: none.
 Remove when: the backend moves into core or a core plugin registry registers it.
 """
@@ -89,6 +90,23 @@ def resolve_gcs_hicache(server_args, previous):
         # One SWA window per node by default; an explicit =0 keeps every page.
         os.environ.setdefault("SGLANG_ENABLE_HICACHE_SWA_TAIL_ONLY_BACKUP", "1")
     previous(server_args)
+
+
+def hook_specs():
+    from sglang.srt.plugins.hook_registry import HookType
+
+    return [
+        (
+            "sglang.srt.managers.scheduler.Scheduler.attach_hicache_storage_wrapped",
+            attach_gcs_hicache,
+            HookType.AROUND,
+        ),
+        (
+            "sglang.srt.mem_cache.unified_cache.components.swa.SWAComponent.build_hicache_transfers",
+            trim_swa_backup,
+            HookType.AROUND,
+        ),
+    ]
 
 
 def register_gcs_hicache() -> None:

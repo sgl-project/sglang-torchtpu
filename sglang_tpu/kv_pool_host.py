@@ -695,6 +695,9 @@ class TpuDMAHostKVPool(HostKVCache):
         payload = self.transfer.read_page(self._storage_page_id(index))
         if len(payload) != self.size_per_token * self.page_size:
             raise ValueError("DMA host page has an unexpected byte count")
+        if not payload:
+            # A pipeline stage with no page tensors: frombuffer rejects an empty buffer.
+            return torch.empty(0, dtype=torch.uint8)
         # frombuffer retains its bytearray owner; storage can safely hold this
         # snapshot while the native host pool changes or the source is freed.
         return torch.frombuffer(bytearray(payload), dtype=torch.uint8)
@@ -728,11 +731,7 @@ class TpuDMAHostKVPool(HostKVCache):
         if data_page.nbytes != self.size_per_token * self.page_size:
             raise ValueError("L3 data page has an unexpected byte count")
         payload = memoryview(data_page.contiguous().view(torch.uint8).numpy()).cast("B")
-        write_buffer = getattr(self.transfer, "write_page_from_buffer", None)
-        if write_buffer is not None:
-            write_buffer(page_id, payload)
-        else:
-            self.transfer.write_page(page_id, bytes(payload))
+        self.transfer.write_page(page_id, payload)
 
 
 @functools.cache

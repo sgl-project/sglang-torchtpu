@@ -372,7 +372,6 @@ class TestTpuDMAStoragePages(CustomTestCase):
         snapshot = writer.get_data_page(4)
         self.assertEqual(snapshot.dtype, torch.uint8)
         self.assertEqual(snapshot.tolist(), list(range(32)))
-        self.assertFalse(getattr(writer, "data_page_is_writable_view", False))
         native.write_block_bytes(0, 1, bytes(16))
         # The storage worker owns an independent buffer until native I/O returns.
         self.assertEqual(snapshot.tolist(), list(range(32)))
@@ -411,6 +410,16 @@ class TestTpuDMAStoragePages(CustomTestCase):
                     pool.set_from_flat_data_page(0, torch.ones(size, dtype=torch.uint8))
                 self.assertEqual(pool.transfer._mgr.read_block_bytes(0, 0), bytes(16))
                 self.assertEqual(pool.transfer._mgr.read_block_bytes(1, 0), bytes(16))
+
+    def test_a_stage_without_page_tensors_has_empty_pages_and_no_direct_target(self):
+        # A pipeline stage with no full-attention layers registers no tensors.
+        pool = _dma_host_pool(layer_num=0)
+        self.assertIsNone(pool.transfer._mgr)
+        page = pool.get_data_page(0)
+        self.assertEqual((page.dtype, page.numel()), (torch.uint8, 0))
+        self.assertEqual(pool.get_dummy_flat_data_page().numel(), 0)
+        pool.set_from_flat_data_page(0, page)
+        self.assertIsNone(pool.direct_read_target([0]))
 
     def test_storage_namespace_rejects_incompatible_pools(self):
         writer = _dma_host_pool()

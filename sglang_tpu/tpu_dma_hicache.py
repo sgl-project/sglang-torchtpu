@@ -63,9 +63,10 @@ class TpuDMAKVTransfer(Protocol):
         Required only for engines used with an L3 storage backend.
         """
 
-    def write_page(self, host_page: int, payload: bytes) -> None:
+    def write_page(self, host_page: int, payload) -> None:
         """Synchronously restore one complete host page before its H2D can start.
 
+        ``payload`` is a bytes-like object holding the page in page_major_tensors order.
         Required only for engines used with an L3 storage backend.
         """
 

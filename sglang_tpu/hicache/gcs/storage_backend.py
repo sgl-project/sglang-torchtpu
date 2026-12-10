@@ -49,7 +49,7 @@ class HiCacheGCS(HiCacheStorage):
     # set only around the sidecar read of one prefetch operation, on its IO thread.
     staged_swa = None
 
-    def __init__(self, storage_config: HiCacheStorageConfig, kwargs=None):
+    def __init__(self, storage_config: HiCacheStorageConfig):
         from .client import (
             get_gcs_client,
             load_gcs_client_extension,
@@ -154,9 +154,6 @@ class HiCacheGCS(HiCacheStorage):
             raise ValueError("GCS HiCache does not yet support MLA sidecar pools")
         self._require_storage_format(host_pool)
         return super().register_mem_host_pool_v2(host_pool, host_pool_name)
-
-    def clear(self):
-        return self._clear_page_objects()
 
     def staging_pages(self, pool, count):
         # Only used for synchronous native reads into temporary CPU pages.
@@ -451,26 +448,22 @@ class HiCacheGCS(HiCacheStorage):
             for i, (key, offset) in enumerate(zip(page_keys, offsets)):
                 if offset < 0 or offset % page_size:
                     continue
-                writable = getattr(pool, "data_page_is_writable_view", False)
-                if pending is not None and writable:
-                    raise ValueError(
-                        "Speculative SWA reads require detached CPU buffers"
-                    )
+                # A read lands in a detached page first: a failed read must not touch the
+                # pool, and a speculative one is installed only if its caller says so.
                 buf = (
                     pool.get_data_page(offset, flat=True)
-                    if write or writable
+                    if write
                     else pool.get_dummy_flat_data_page()
                 )
                 keys.append(self._pool_page_key(transfer.name, key))
                 buffers.append(buf)
-                slots.append((transfer.name, i, pool, offset, writable))
+                slots.append((transfer.name, i, pool, offset))
         if write:
             flags = self._write_buffers(keys, buffers)
         else:
             flags = [x is not None for x in self.batch_get(keys, buffers)]
-        for slot, buf, ok in zip(slots, buffers, flags):
-            name, i, pool, offset, writable = slot
-            if ok and not write and not writable:
+        for (name, i, pool, offset), buf, ok in zip(slots, buffers, flags):
+            if ok and not write:
                 if pending is None:
                     pool.set_from_flat_data_page(offset, buf)
                 else:
@@ -612,7 +605,8 @@ class HiCacheGCS(HiCacheStorage):
         existing = self._existing_gcs_components(suffixed)
         return next((i for i, k in enumerate(suffixed) if k not in existing), len(keys))
 
-    def _clear_page_objects(self) -> bool:
+    def clear(self) -> bool:
+        """Deletes this namespace's page objects; other objects under the prefix stay."""
         try:
             if not self._root:
                 logger.error("Refusing to clear GCS HiCache at a bucket root")
