@@ -299,6 +299,7 @@ class TestSkipGuard(CustomTestCase):
         run_suite = _load_run_suite()
         cases = {
             "tpu_stage_a": (HWBackend.TPU, ["stage-a-test-tpu-unit"], True),
+            "tpu_stage_a_cpu": (HWBackend.TPU, ["stage-a-test-tpu-cpu"], True),
             "tpu_stage_b": (HWBackend.TPU, ["stage-b-test-tpu-4-v7"], True),
             "tpu_nightly": (HWBackend.TPU, ["nightly-tpu-4-v7"], False),
             "cuda": (HWBackend.CUDA, ["base-b-test-1-gpu-small"], False),

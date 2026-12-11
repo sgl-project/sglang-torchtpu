@@ -5,7 +5,7 @@ These exercise the pure tile-sizing math, so they need no TPU: ``get_tpu_info``
 (the only hardware dependency) is stubbed with the tpu7x lane/MXU geometry, and
 ``vmem_limit_bytes`` is passed explicitly. Registered on both lanes and skipped
 gracefully where JAX is unavailable: the CPU agents have no JAX, so the TPU
-unit lane is the one that actually executes these assertions.
+image's chip-free suite is the one that actually executes these assertions.
 """
 
 from types import SimpleNamespace
@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from sglang.test.ci.ci_register import register_cpu_ci, register_tpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
-register_tpu_ci(est_time=10, suite="stage-a-test-tpu-unit", chips=1)
+register_tpu_ci(est_time=10, suite="stage-a-test-tpu-cpu")
 
 import unittest
 from unittest import mock

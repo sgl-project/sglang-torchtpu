@@ -3,8 +3,8 @@
 Pure tile-sizing math, no TPU: ``_dividing_tile_k`` only reads ``dims.size_k``
 and ``rhs_cfgs``, so the wrapped tile fn is driven with hand-built dataclasses.
 Registered on both lanes and skipped gracefully where JAX / the pallas import
-chain is unavailable: the CPU agents have no JAX, so the TPU lane is the one
-that actually executes these assertions.
+chain is unavailable: the CPU agents have no JAX, so the TPU image's chip-free
+suite is the one that actually executes these assertions.
 
 The regression under test: ``calculate_tiling`` rejects a ``tile_k`` that
 straddles rhs quantization blocks, but the tuned-lookup and pinned tile paths
@@ -21,7 +21,7 @@ from types import SimpleNamespace
 from sglang.test.ci.ci_register import register_cpu_ci, register_tpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
-register_tpu_ci(est_time=10, suite="stage-a-test-tpu-unit", chips=1)
+register_tpu_ci(est_time=10, suite="stage-a-test-tpu-cpu")
 
 import unittest
 
