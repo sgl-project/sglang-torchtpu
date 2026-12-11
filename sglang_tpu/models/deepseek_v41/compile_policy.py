@@ -1579,11 +1579,12 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
             _split_timing(staging).observe(padded, head_done, head_queued)
             try:
                 out = _with_cut_rows(index, rows, call_tail, *args, **kwargs)
+                event = staging.make_consumer_event()
+                ticket.record_consumer(event if event is not None else out)
             except BaseException:
+                # Through the consumer recording: a slot left STAGED is never reused.
                 ticket.consumer_failed()  # the slot may be read: quarantined
                 raise
-            event = staging.make_consumer_event()
-            ticket.record_consumer(event if event is not None else out)
             _log_split_staging(staging)
             return out
 
@@ -1614,11 +1615,11 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
                 raise
             try:
                 tail = _with_engram(carried, index, rows, warm_tail, *args, **kwargs)
+                event = staging.make_consumer_event()
+                ticket.record_consumer(event if event is not None else rows)
             except BaseException:
                 ticket.consumer_failed()  # the slot may be read: quarantined
                 raise
-            event = staging.make_consumer_event()
-            ticket.record_consumer(event if event is not None else rows)
 
             def run():
                 head.wait()
@@ -1999,11 +2000,11 @@ def _guarded_split_step(
         begin_error = e
     try:
         call_head(*args, **kwargs)
+        head_done = staging.make_consumer_event()  # behind the head
     except BaseException:
         if ticket is not None:
             ticket.abort()
         raise
-    head_done = staging.make_consumer_event()  # behind the head
     head_queued = time.monotonic_ns()
     if ticket is None:
         rows, ok = (
@@ -2016,13 +2017,14 @@ def _guarded_split_step(
         _split_timing(staging).observe(padded, head_done, head_queued)
     try:
         out = _with_cut_rows(index, rows, call_tail, *args, **kwargs)
+        if ok:
+            event = staging.make_consumer_event()
+            ticket.record_consumer(event if event is not None else out)
     except BaseException:
         if ok:
+            # Through the consumer recording: a slot left STAGED is never reused.
             ticket.consumer_failed()  # the slot may be read: quarantined
         raise
-    if ok:
-        event = staging.make_consumer_event()
-        ticket.record_consumer(event if event is not None else out)
     _log_split_staging(staging)
     return out
 

@@ -547,3 +547,47 @@ def test_one_ranks_guard_shutdown_stops_every_dp_rank_at_one_boundary(monkeypatc
             object.__setattr__(adapter, name, value)
         adapter.prepare_mlp_sync_batch(None)
     assert all(s.gracefully_exit for s in scheds)
+
+
+@pytest.mark.parametrize("where", ["event", "record"])
+def test_consumer_recording_failure_in_the_guarded_step_releases_the_slot(
+    monkeypatch, where
+):
+    """The guarded step's make_consumer_event() / record_consumer() raising after
+    the tail returned: consumer_failed releases the slot (no STAGED leak)."""
+    ticket = FakeTicket()
+    staging = FakeStaging(ticket)
+    if where == "event":
+        calls = []
+
+        def boom():
+            calls.append(1)
+            if len(calls) == 2:  # the consumer event (the first is behind the head)
+                raise RuntimeError("event failed")
+            return None
+
+        staging.make_consumer_event = boom
+    else:
+
+        def boom_record(consumer):
+            raise RuntimeError("record failed")
+
+        ticket.record_consumer = boom_record
+    with pytest.raises(RuntimeError):
+        _run_step(monkeypatch, staging)
+    assert ticket.consumer_failures == 1
+
+
+def test_head_done_event_failure_in_the_guarded_step_aborts_the_ticket(monkeypatch):
+    """The event behind the head raising: the ticket is aborted (it was outside
+    the head's handler before)."""
+    ticket = FakeTicket()
+    staging = FakeStaging(ticket)
+
+    def boom():
+        raise RuntimeError("event failed")
+
+    staging.make_consumer_event = boom
+    with pytest.raises(RuntimeError):
+        _run_step(monkeypatch, staging)
+    assert ticket.aborted == 1 and not hasattr(ticket, "consumer_failures")

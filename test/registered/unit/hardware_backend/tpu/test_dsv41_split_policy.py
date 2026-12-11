@@ -272,8 +272,8 @@ def test_carry_pool_wrapper_keeps_kv_swap_and_is_shared():
 
 
 class _Ticket:
-    def __init__(self, log, fail_rows=False):
-        self.log, self.fail_rows = log, fail_rows
+    def __init__(self, log, fail_rows=False, fail_record=False):
+        self.log, self.fail_rows, self.fail_record = log, fail_rows, fail_record
 
     def rows(self):
         self.log.append(("rows",))
@@ -283,21 +283,32 @@ class _Ticket:
 
     def record_consumer(self, consumer):
         self.log.append(("consumer", consumer))
+        if self.fail_record:
+            raise RuntimeError("record_consumer failed")
 
     def abort(self):
         self.log.append(("abort",))
 
+    def consumer_failed(self):
+        self.log.append(("consumer_failed",))
+
 
 class _Staging:
-    def __init__(self, log, fail_rows=False):
+    def __init__(self, log, fail_rows=False, fail_event=False, fail_record=False):
         self.log, self.fail_rows = log, fail_rows
+        self.fail_event, self.fail_record = fail_event, fail_record
 
     def begin(self, ids, *, padded_tokens):
         self.log.append(("begin", ids, padded_tokens))
-        return _Ticket(self.log, self.fail_rows)
+        return _Ticket(self.log, self.fail_rows, self.fail_record)
 
     def make_consumer_event(self):
         log = self.log
+        # fail_event: the consumer event behind the tail (the call's second event;
+        # the first is behind the head).
+        self.events = getattr(self, "events", 0) + 1
+        if self.fail_event and self.events == 2:
+            raise RuntimeError("event failed")
 
         class _Event(str):
             def synchronize(self):
@@ -308,7 +319,9 @@ class _Staging:
     stats = SimpleNamespace(summary=lambda: "stats")
 
 
-def _phase2(log, *, fail_rows=False, fail_head=False):
+def _phase2(
+    log, *, fail_rows=False, fail_head=False, fail_event=False, fail_record=False
+):
     core = _core()
     policy = _policy(core)
     metadata = SimpleNamespace(engram=("LOCAL", ("H0", "H1")))
@@ -347,7 +360,10 @@ def _phase2(log, *, fail_rows=False, fail_head=False):
         mock.patch.object(
             cp.DeepseekV4DecoderTpuCompilePolicy,
             "_split_staging",
-            lambda self, core, cut: (_Staging(log, fail_rows), 1),
+            lambda self, core, cut: (
+                _Staging(log, fail_rows, fail_event, fail_record),
+                1,
+            ),
         ),
     )
     return policy, metadata, patches
@@ -833,3 +849,41 @@ def test_split_guard_refuses_unsupported_topologies(parallel, match):
     ):
         with pytest.raises(ValueError, match=match):
             policy._split_guard(staging)
+
+
+@pytest.mark.parametrize("where", ["event", "record"])
+@pytest.mark.parametrize("path", ["call", "warmup"])
+def test_consumer_recording_failure_releases_the_slot(path, where):
+    """make_consumer_event() / record_consumer() raising after the tail was
+    queued (serving call and warmup): the ticket is released quarantined
+    (consumer_failed) instead of keeping a STAGED slot, and the error propagates."""
+    log = []
+    policy, metadata, patches = _phase2(
+        log, fail_event=where == "event", fail_record=where == "record"
+    )
+
+    def body():
+        call, warmup_async = policy._direct_compile_split(lambda *a, **k: None, 4)
+        if path == "call":
+            return call(torch.zeros(6), None, None)
+        return warmup_async(torch.zeros(6), None, None)
+
+    if path == "warmup" and where == "event":
+        # Warmup queues no event behind the head: its first event is the consumer's.
+        policy, metadata, patches = _phase2(log, fail_record=False)
+        patches = patches[:-1] + (
+            mock.patch.object(
+                cp.DeepseekV4DecoderTpuCompilePolicy,
+                "_split_staging",
+                lambda self, core, cut: (_FirstEventFails(log), 1),
+            ),
+        )
+    with pytest.raises(RuntimeError):
+        _run_with(patches, body)
+    assert log[-1] == ("consumer_failed",)
+    assert ("abort",) not in log
+
+
+class _FirstEventFails(_Staging):
+    def make_consumer_event(self):
+        raise RuntimeError("event failed")
