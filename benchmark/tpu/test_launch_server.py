@@ -1,6 +1,13 @@
 """CPU-only regression checks for launcher topology and runtime defaults."""
 
+import json
+import os
+import subprocess
+import sys
+import tempfile
 import unittest
+from copy import deepcopy
+from pathlib import Path
 
 from benchmark.tpu.launch_server import (
     LaunchConfig,
@@ -222,6 +229,191 @@ class TestRuntimeEnvironment(unittest.TestCase):
             with self.subTest(concurrency=concurrency, mode=mode):
                 with self.assertRaises(ValueError):
                     get_config(concurrency, mode=mode, mk_prefill=True)
+
+
+class TestDeepSeekV41FlashAgentXRecipes(unittest.TestCase):
+    """CPU checks for DeepSeek-V4.1-Flash AgentX configs, proxy router, and sweep script."""
+
+    PKG = "recipe/configs/deepseek_v41_flash_agx"
+    CONCS = (1, 4, 8, 16, 32, 64, 128, 256)
+    # c1, c4 and c8 run layout 2 (TP8 attention, EP4 local MoE); c16 and up DP8 / EP8.
+    LAYOUT2_CONCS = (1, 4, 8)
+
+    def test_per_concurrency_recipes_and_loader_match(self):
+        agentx_recipe = f"{self.PKG}/deepseek_v41_flash_dspark_agentx.py"
+        expected_max_running = {
+            1: 1,
+            4: 4,
+            8: 8,
+            16: 128,
+            32: 128,
+            64: 256,
+            128: 384,
+            256: 512,
+        }
+        base_before = deepcopy(load_recipe(agentx_recipe))
+        for conc in self.CONCS:
+            with self.subTest(concurrency=conc):
+                direct = load_recipe(f"{self.PKG}/deepseek_v41_flash_dspark_c{conc}.py")
+                via_selector = load_recipe(agentx_recipe, conc)
+                self.assertEqual(direct, via_selector)
+
+                plan = plan_launch(direct, inherited={})
+                args = plan.config.server_args
+                if conc in self.LAYOUT2_CONCS:
+                    self.assertEqual(args["attn_dp_size"], 1)
+                    self.assertEqual(args["tp_size"], 8)
+                    self.assertEqual(args["ep_size"], 4)
+                else:
+                    self.assertEqual(args["attn_dp_size"], 8)
+                    self.assertEqual(args["ep_size"], 8)
+                    self.assertEqual(plan.env["SGLANG_TPU_DSV41_FUSED_EP"], "1")
+                    self.assertEqual(
+                        plan.env["SGLANG_TPU_DP_PROMPT_BACKLOG_ROUTED"], "1"
+                    )
+                    self.assertIn(
+                        plan.env["SGLANG_TPU_DSV41_EXPERT_FORMAT"], ("k512", "k32z")
+                    )
+                self.assertEqual(args["tpu_compile_tracer"], "direct")
+                self.assertTrue(args["use_spmd_compile"])
+                self.assertEqual(args["speculative_algorithm"], "DSPARK")
+                self.assertTrue(args["enable_encoder_swa_bounded_replay"])
+                self.assertTrue(args["enable_decoder_swa_bounded_replay"])
+                self.assertEqual(
+                    args["max_running_requests"], expected_max_running[conc]
+                )
+                self.assertIn("--no-enable-multimodal", plan.command)
+
+                # Tuned values (compile buckets, chunk size, prefill/decode
+                # interval, CPU affinity) change often; check only invariants.
+                self.assertGreaterEqual(args["max_running_requests"], conc)
+                self.assertEqual(
+                    args["chunked_prefill_size"], args["max_prefill_tokens"]
+                )
+                compile_bs = args["tpu_compile_bs"]
+                self.assertEqual(compile_bs, sorted(set(compile_bs)))
+                self.assertGreaterEqual(compile_bs[-1], min(conc, 64))
+                # 0 turns the interval off (c4 does).
+                self.assertGreaterEqual(args["prefill_decode_interval"], 0)
+        self.assertEqual(load_recipe(agentx_recipe), base_before)
+        with self.assertRaises(ValueError):
+            load_recipe(agentx_recipe, 12)
+
+    def test_affinity_proxy_router_pins_sessions_and_subagents(self):
+        from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx.affinity_proxy import (
+            Router,
+        )
+
+        router = Router(dp=4, active_s=300.0)
+        r0 = router.pick("root-a", None)
+        router.inflight[r0] += 1
+        # Repeat turn for root-a stays on the same rank.
+        self.assertEqual(router.pick("root-a", None), r0)
+        # Subagent pins to its parent's rank even while r0 has higher inflight.
+        self.assertEqual(router.pick("child-a1", "root-a"), r0)
+        # New independent root avoids the busy rank r0.
+        r1 = router.pick("root-b", None)
+        self.assertNotEqual(r1, r0)
+        summary = router.summary()
+        self.assertEqual(summary["dp"], 4)
+        self.assertEqual(summary["roots"][r0], 1)
+        self.assertEqual(summary["children"][r0], 1)
+        self.assertEqual(summary["roots"][r1], 1)
+        self.assertEqual(summary["sessions"], 3)
+
+    def test_run_agentx_print_only_renders_server_proxy_and_aiperf(self):
+        repo_root = Path(__file__).resolve().parents[2]
+        script = (
+            repo_root
+            / "benchmark/tpu/recipe/configs/deepseek_v41_flash_agx/run_agentx.sh"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            engram_dir = "gs://bucket/dsv41-engram-mxfp4"
+            base_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("ENGRAM_TABLE_DIR", "SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR")
+            }
+            env = {
+                **base_env,
+                "PRINT_ONLY": "1",
+                "CONCS": "4 64",
+                "RUN_DIR": tmp,
+                "PYTHON": sys.executable,
+                "ENGRAM_TABLE_DIR": engram_dir,
+            }
+            subprocess.run(["bash", str(script)], env=env, check=True)
+            for conc, expected_max, dp in ((4, 4, 1), (64, 256, 8)):
+                out = Path(tmp) / f"c{conc}"
+                cfg = json.loads((out / "server_config.json").read_text())
+                self.assertEqual(
+                    cfg["server_args"]["max_running_requests"], expected_max
+                )
+                self.assertTrue(cfg["server_args"]["enable_metrics"])
+                self.assertTrue(cfg["server_args"]["enable_cache_report"])
+                self.assertEqual(cfg["runtime_env"]["SGLANG_TIMEOUT_KEEP_ALIVE"], "900")
+                self.assertEqual(cfg["runtime_env"]["SGLANG_SIMULATE_ACC_LEN"], "3.51")
+
+                plan = json.loads((out / "launch_plan.json").read_text())
+                self.assertIn("--enable-metrics", plan["command"])
+                self.assertIn("--enable-cache-report", plan["command"])
+
+                proxy_cmd = (out / "proxy_command.txt").read_text()
+                self.assertIn("affinity_proxy.py", proxy_cmd)
+                self.assertIn("--port 30001", proxy_cmd)
+                self.assertIn("--upstream-port 30000", proxy_cmd)
+                self.assertIn(f"--dp {dp}", proxy_cmd)
+
+                bench_cmd = (out / "benchmark_command.txt").read_text()
+                self.assertIn(
+                    "AIPERF_HTTP_X_DYNAMO_SESSION_ID_FROM_CORRELATION_ID=true",
+                    bench_cmd,
+                )
+                self.assertIn("--url http://localhost:30001", bench_cmd)
+                self.assertIn(
+                    "--server-metrics http://localhost:30000/metrics", bench_cmd
+                )
+                self.assertIn(f"--concurrency {conc}", bench_cmd)
+
+            # EVAL=1 disables simulated acceptance length; USE_PROXY=0 hits server directly.
+            eval_dir = Path(tmp) / "eval_direct"
+            subprocess.run(
+                ["bash", str(script)],
+                env={
+                    **env,
+                    "CONCS": "32",
+                    "RUN_DIR": str(eval_dir),
+                    "EVAL": "1",
+                    "USE_PROXY": "0",
+                },
+                check=True,
+            )
+            eval_cfg = json.loads((eval_dir / "c32/server_config.json").read_text())
+            self.assertNotIn("SGLANG_SIMULATE_ACC_LEN", eval_cfg["runtime_env"])
+            self.assertFalse((eval_dir / "c32/proxy_command.txt").exists())
+            self.assertIn(
+                "--url http://localhost:30000",
+                (eval_dir / "c32/benchmark_command.txt").read_text(),
+            )
+
+            # The recipes load Engram from the checkpoint: without a table export
+            # the config renders with no placeholder and no warning.
+            unset_dir = Path(tmp) / "engram_unset"
+            unset_env = {k: v for k, v in env.items() if k != "ENGRAM_TABLE_DIR"}
+            result = subprocess.run(
+                ["bash", str(script)],
+                env={**unset_env, "CONCS": "32", "RUN_DIR": str(unset_dir)},
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotIn("ENGRAM_TABLE_DIR is not set", result.stderr)
+            unset_cfg = json.loads((unset_dir / "c32/server_config.json").read_text())
+            self.assertFalse(
+                unset_cfg["runtime_env"]
+                .get("SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR", "")
+                .startswith("REQUIRED:")
+            )
 
 
 if __name__ == "__main__":
