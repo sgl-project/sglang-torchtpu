@@ -5558,10 +5558,13 @@ def resolve_step_c_rpa_plan(
         and eff_b in (128, 256, 384)
         and not (raw_toks & {"c8192", "c8k", "s2", "s3"})
     ):
-        # Wave-101/109 (dec-rpa-w101/w109): on K>2 (not k2_fused) TP=8 D2 shared>=64 B in (128, 256, 384),
-        # promote c4k while keeping sh_sub_chunk intact (0-ULP!):
-        # - B=128/256: -0.415..-2.334ms & -133..-561.5KB IMEM across 64K..256K;
-        # - B=384 (w109, s=3 pg=2 pbp=16): -575..-631KB IMEM and faster across 10/10 suites vs c8k.
+        # Wave-101/109/113 (dec-rpa-w101/w109/w113): on K>2 (not k2_fused) TP=8 D2 shared>=64
+        # B in (128, 256, 384), keep sh_sub_chunk=2048 (STRICT 0-ULP!) and slot schedule:
+        # - shared64: promote c=4096 (beats c=8192 across 64K..256K and SH256P/SH480P by -0.30..-2.32ms).
+        # - shared128/256 (w113, when priv_group_size * priv_blk_pages >= 16 and not shc4096/noprivgrp):
+        #   promote c=8192 max_ring_pages=16 (0 extra bkv VMEM since bkv_slot_pages=32 >= 16), keeping
+        #   s=5 on B=128 & s=3 on B=256/384 and q=512 (beats c=4096 STRICT 0-ULP across 64K/256K/MIX544/
+        #   SH256P/SH480P by -0.16..-7.81ms / up to -8.76% BF16 & -0.09..-0.92ms / -0.5..-6KB IMEM SHFP8).
         # Keep B=64 at c8k (BF16 B=64 c4k regresses +0.791ms; SHFP8 B=64 c8k+unr_sm0 wins -1.006ms).
         if 4 * 8 * phys_page_rows <= max_bkv_rows:
             _is_fp8_w101 = bool(cfg_rpa.shared_fp8_qkpv or cfg_rpa.shared_fp8_pv_only)
@@ -5576,16 +5579,27 @@ def resolve_step_c_rpa_plan(
                 _ns_w101 = 5
             else:
                 _ns_w101 = 4
+            _use_c8k_w113 = (
+                sh_grp >= 128
+                and (cfg_rpa.priv_group_size * cfg_rpa.priv_blk_pages >= 16)
+                and not (raw_toks & {"shc4096", "shc1024", "c2048", "noprivgrp"})
+            )
+            _c_w101 = 8192 if _use_c8k_w113 else 4096
+            _mrp_w101 = 16 if _use_c8k_w113 else 8
             cfg_rpa = dataclasses.replace(
                 cfg_rpa,
-                chunk_sz=4096,
-                max_ring_pages=8,
+                chunk_sz=_c_w101,
+                max_ring_pages=_mrp_w101,
                 num_slots=_ns_w101,
                 sh_sub_chunk=_sub_keep_w101,
             )
             bkv_slot_pages = max(
-                8,
-                (cfg_rpa.priv_group_size * cfg_rpa.priv_blk_pages if cfg_rpa.priv_group_size > 1 else 8),
+                _mrp_w101,
+                (
+                    cfg_rpa.priv_group_size * cfg_rpa.priv_blk_pages
+                    if cfg_rpa.priv_group_size > 1
+                    else _mrp_w101
+                ),
             )
     if (
         (not shared_bad)
