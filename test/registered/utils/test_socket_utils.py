@@ -6,8 +6,11 @@ from unittest.mock import patch
 from sglang.srt.utils.network import (
     _get_addrinfos_for_bind,
     bind_port,
+    ephemeral_port_low,
     get_free_port,
+    get_free_port_below_ephemeral,
     get_open_port,
+    is_free_ipv4_port,
     is_port_available,
     try_bind_socket,
 )
@@ -150,6 +153,22 @@ class TestSocketUtilities(CustomTestCase):
                 port = get_open_port()
                 # Should skip the occupied port and return a higher one
                 self.assertGreater(port, occupied_port)
+        finally:
+            sock.close()
+
+
+class TestGetFreePortBelowEphemeral(CustomTestCase):
+    def test_draws_below_the_ephemeral_range(self):
+        port = get_free_port_below_ephemeral()
+        self.assertGreaterEqual(port, 22000)
+        self.assertLess(port, ephemeral_port_low())
+
+    def test_is_free_ipv4_port(self):
+        port = get_free_port_below_ephemeral()
+        self.assertTrue(is_free_ipv4_port(port))
+        sock = bind_port(port)
+        try:
+            self.assertFalse(is_free_ipv4_port(port))
         finally:
             sock.close()
 

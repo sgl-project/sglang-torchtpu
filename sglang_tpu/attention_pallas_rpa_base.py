@@ -363,6 +363,25 @@ def _import_dcp_helpers():
     return get_dcp_lens
 
 
+def _check_draft_pool_unsharded(model_runner: "ModelRunner", dcp: int) -> None:
+    """A draft backend runs without DCP only over an unsharded draft pool: the
+    configurator widens it by the full DCP size exactly when the draft does not
+    execute DCP itself (draft_loc_space_scale)."""
+    from sglang.srt.mem_cache.kv_cache_configurator import draft_loc_space_scale
+
+    scale = draft_loc_space_scale(
+        hf_config=model_runner.model_config.hf_config,
+        use_mla_backend=model_runner.use_mla_backend,
+        dcp_size=dcp,
+    )
+    if scale != dcp:
+        raise ValueError(
+            "The TPU attention backends run a speculative draft without decode "
+            f"context parallelism, but this draft's KV pool is sharded over "
+            f"{dcp // scale} DCP ranks."
+        )
+
+
 def _check_dcp_kv_heads(*, layer: "RadixAttention", pool_kv_heads: int) -> None:
     """Refuse a layer whose K/V heads do not fit decode context parallelism.
 
@@ -654,6 +673,11 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
     # subclass that overrides forward_decode / forward_extend.
     runs_own_dcp_forward: ClassVar[bool] = False
 
+    # True for a subclass whose DCP forward runs TARGET_VERIFY batches on the
+    # metadata built here (global lengths counting the verify rows); the base
+    # DCP metadata refuses verify for every other backend.
+    runs_dcp_target_verify: ClassVar[bool] = False
+
     # The torch custom op exposes KV updates as an in-place mutation, so syncing
     # model outputs during TPU precompile is enough to execute the graph.
     requires_kv_sync_after_compile = False
@@ -693,10 +717,20 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         parallel = get_parallel()
         pcp_ring = current_platform.pcp_ring_enabled()
         self._dcp = parallel.attn_dcp_size
+        if self._dcp > 1 and model_runner.is_draft_worker:
+            _check_draft_pool_unsharded(model_runner, self._dcp)
+            # The draft does not join the DCP group: its pool is unsharded and
+            # spans the allocator's widened locs (KVCacheConfigurator
+            # loc_space_scale), paged at page_size on TPU
+            # (dcp_draft_pool_uses_token_pages).
+            self._dcp = 1
         # Distinct query-head blocks across the stripe group (1 or its size).
-        self._dcp_rank, self._dcp_group, self._dcp_head_blocks = dcp_stripe_group(
-            parallel, pcp_ring=pcp_ring
-        )
+        if self._dcp > 1:
+            self._dcp_rank, self._dcp_group, self._dcp_head_blocks = dcp_stripe_group(
+                parallel, pcp_ring=pcp_ring
+            )
+        else:
+            self._dcp_rank, self._dcp_group, self._dcp_head_blocks = 0, None, 1
         self._page_stride = self.page_size * self._dcp
         self._dcp_rank_tensor: torch.Tensor | None = None
         self._dcp_op = None
@@ -1204,16 +1238,15 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         Under DCP ``kv_lens`` becomes this rank's shard of each sequence and the
         page table is read at the widened logical page stride.
         """
-        if self._dcp > 1 and forward_batch.forward_mode not in (
-            ForwardMode.DECODE,
-            ForwardMode.EXTEND,
-            ForwardMode.MIXED,
-        ):
+        dcp_modes = (ForwardMode.DECODE, ForwardMode.EXTEND, ForwardMode.MIXED)
+        if self.runs_dcp_target_verify:
+            dcp_modes += (ForwardMode.TARGET_VERIFY,)
+        if self._dcp > 1 and forward_batch.forward_mode not in dcp_modes:
             raise ValueError(
                 "Decode context parallelism supports plain decode, extend and "
-                f"mixed batches only; got {forward_batch.forward_mode.name}. "
-                "Speculative decoding and split prefill are not "
-                "supported on the TPU DCP path."
+                "mixed batches (and target verify on the sparse MLA backend) "
+                f"only; got {forward_batch.forward_mode.name}. Split prefill is "
+                "not supported on the TPU DCP path."
             )
 
         kv_len_bump = 0
@@ -1243,6 +1276,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                 kv_lens = kv_lens + kv_len_bump
             query_width = 1
 
+        max_kv_len = -1
         seq_lens_cpu = getattr(forward_batch, "seq_lens_cpu", None)
         if seq_lens_cpu is not None and bs > 0:
             if isinstance(seq_lens_cpu, list):
@@ -1267,6 +1301,9 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         seq_lens_host: torch.Tensor | None = None
         ext_host: torch.Tensor | None = None
         if self._dcp > 1:
+            # Device lengths of a verify batch (committed + verify rows), as the
+            # unsharded path uses them; kv_lens is rebound to the stripe below.
+            verify_kv_lens = kv_lens
             # The kernel derives the global query position of a local key from
             # the unsharded lengths, so it needs them alongside the shard.
             # seq_lens_cpu holds the live rows only; the bucket's padding rows
@@ -1275,6 +1312,10 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                 list(seq_lens_cpu) if isinstance(seq_lens_cpu, list) else seq_lens_cpu,
                 dtype=torch.int64,
             )[:bs]
+            if forward_batch.forward_mode.is_target_verify():
+                # seq_lens excludes the verify rows; the global length counts
+                # them, as kv_lens does without DCP.
+                seq_lens_host = seq_lens_host + kv_len_bump
             live = seq_lens_host.numel()
             ext_host = (
                 torch.tensor(query_lens[:live], dtype=torch.int64)
@@ -1321,7 +1362,16 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                 return out.to(device, non_blocking=True)
 
             kv_lens = _padded(self._dcp_lens(target_host))
-            dcp_kv_lens_global = _padded(target_global)
+            if forward_batch.forward_mode.is_target_verify():
+                # A verify batch's host seq_lens are a bound, not the committed
+                # lengths: they already count the verify rows and, under overlap
+                # scheduling, may run ahead by host_len_slack. Writes and causal
+                # extents need the exact lengths, so take the device ones.
+                dcp_kv_lens_global = torch.where(
+                    forward_batch.seq_lens > 0, verify_kv_lens, 0
+                ).to(torch.int32)
+            else:
+                dcp_kv_lens_global = _padded(target_global)
             dcp_rank = self._dcp_rank_tensor
 
         req_pool_indices = forward_batch.req_pool_indices_cpu
@@ -1343,11 +1393,19 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         # req_to_token_pool (e.g. target verify and draft steps): when
         # req_to_token._version and req_pool_indices are unchanged, reuse both
         # CPU and device page_indices in O(bs) without re-gathering or H2D.
+        # max_kv_len is computed from seq_lens_cpu above (-1 if unavailable).
+        active_pages = pages_per_seq
+        if max_kv_len >= 0 and not self._is_hybrid_swa:
+            # +4 page safety margin covers multi-step overlap + MTP draft growth.
+            needed_pages = (max_kv_len + page_size - 1) // page_size + 4
+            if needed_pages < pages_per_seq:
+                active_pages = max(1, needed_pages)
         page_indices, page_indices_dev = self._get_page_indices_metadata(
             req_to_token=req_to_token,
             req_pool_indices=req_pool_indices,
             bs=bs,
             pages_per_seq=pages_per_seq,
+            active_pages=active_pages,
             device=device,
         )
 
@@ -1392,6 +1450,47 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             segments=segments,
         )
 
+    def _extract_page_indices(
+        self,
+        *,
+        req_to_token: torch.Tensor,
+        req_pool_indices: torch.Tensor,
+        bs: int,
+        pages_per_seq: int,
+        active_pages: int,
+    ) -> torch.Tensor:
+        """Gather ``[bs * pages_per_seq]`` int32 page IDs without 2D fancy indexing."""
+        stride = self._page_stride
+        cols = min(active_pages, pages_per_seq)
+        if cols > 0 and req_to_token.shape[1] >= cols * stride:
+            # Zero-copy strided view + 1D index_select avoids PyTorch's slow 2D
+            # fancy-indexing path across [max_reqs, 1M] (~18 ms -> <0.5 ms).
+            strided = req_to_token[:, : cols * stride : stride]
+            gathered = torch.index_select(strided, 0, req_pool_indices)
+        else:
+            page_cols = self._host_page_columns(cols, stride)
+            gathered = req_to_token[req_pool_indices[:, None], page_cols[None, :]]
+
+        # Convert token offsets to page IDs (token_idx // stride).
+        # `(stride & (stride - 1)) == 0` checks whether `stride` is a power of 2
+        # (e.g. 16, 64, 128), so we can use a faster bit-shift (`>> log2(stride)`)
+        # instead of integer division—and do it in-place for int32 to avoid
+        # allocating an extra buffer.
+        if stride > 0 and (stride & (stride - 1)) == 0:
+            shift = stride.bit_length() - 1
+            if gathered.dtype == torch.int32:
+                gathered.bitwise_right_shift_(shift)
+            else:
+                gathered = (gathered >> shift).to(torch.int32)
+        else:
+            gathered = (gathered // stride).to(torch.int32)
+
+        if cols == pages_per_seq:
+            return gathered.reshape(bs * pages_per_seq).contiguous()
+        out = torch.zeros((bs, pages_per_seq), dtype=torch.int32)
+        out[:, :cols] = gathered
+        return out.reshape(bs * pages_per_seq)
+
     def _get_page_indices_metadata(
         self,
         *,
@@ -1400,16 +1499,19 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         bs: int,
         pages_per_seq: int,
         device: torch.device,
+        active_pages: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Build or reuse CPU and device ``page_indices`` across shared-pool backends."""
+        cols = (
+            pages_per_seq if active_pages is None else min(active_pages, pages_per_seq)
+        )
         if self._host_metadata_cache is None:
-            page_cols = self._host_page_columns(pages_per_seq, self._page_stride)
-            per_seq = req_to_token[req_pool_indices[:, None], page_cols[None, :]]
-            page_indices = (
-                (per_seq // self._page_stride)
-                .to(torch.int32)
-                .reshape(bs * pages_per_seq)
-                .contiguous()
+            page_indices = self._extract_page_indices(
+                req_to_token=req_to_token,
+                req_pool_indices=req_pool_indices,
+                bs=bs,
+                pages_per_seq=pages_per_seq,
+                active_pages=cols,
             )
             return page_indices, page_indices.to(device, non_blocking=True)
 
@@ -1422,9 +1524,12 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         entry = shared.get(pool_key)
         table_ver = req_to_token._version
         if entry is not None:
-            cached_ver, cached_rows, cached_cpu, cached_dev, h2d_cache = entry
+            cached_ver, cached_cols, cached_rows, cached_cpu, cached_dev, h2d_cache = (
+                entry
+            )
             if (
                 cached_ver == table_ver
+                and cached_cols >= cols
                 and cached_rows.shape == req_pool_indices.shape
                 and torch.equal(cached_rows, req_pool_indices)
             ):
@@ -1432,17 +1537,17 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         else:
             h2d_cache = HostMetadataCache()
 
-        page_cols = self._host_page_columns(pages_per_seq, self._page_stride)
-        per_seq = req_to_token[req_pool_indices[:, None], page_cols[None, :]]
-        page_indices = (
-            (per_seq // self._page_stride)
-            .to(torch.int32)
-            .reshape(bs * pages_per_seq)
-            .contiguous()
+        page_indices = self._extract_page_indices(
+            req_to_token=req_to_token,
+            req_pool_indices=req_pool_indices,
+            bs=bs,
+            pages_per_seq=pages_per_seq,
+            active_pages=cols,
         )
         page_indices_dev = h2d_cache.get_by_value("page_indices", page_indices, device)
         shared[pool_key] = (
             table_ver,
+            cols,
             req_pool_indices.clone(),
             page_indices,
             page_indices_dev,

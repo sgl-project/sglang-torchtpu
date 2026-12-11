@@ -19,3 +19,6 @@ _CONFIG["runtime_env"]["SGLANG_TPU_CHECK_RECOMPILATION_SITES"] = "1"
 
 GROUP = deepcopy(PD_SINGLEHOST_GROUP)
 PREFILL_CONFIG, DECODE_CONFIG = pd_singlehost_role_configs(_CONFIG)
+# The MTP draft's KV pool is the hybrid target's type, which TpuSpecWorker cannot
+# back up to CPU, so decode retraction aborts a request instead of backing it up.
+DECODE_CONFIG["server_args"]["disaggregation_decode_retraction_backup"] = "none"

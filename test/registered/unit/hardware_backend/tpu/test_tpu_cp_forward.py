@@ -10,7 +10,10 @@ import torch
 
 from sglang.srt.layers.cp.base import get_cp_strategy, init_cp_strategy
 from sglang.srt.layers.cp.utils import is_cp_active
+from sglang.srt.mem_cache.allocation_sizing import get_req_to_token_extra_context_len
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.attention_pallas_rpa_base import PallasForwardMetadata
@@ -49,6 +52,7 @@ from sglang_tpu.tpu_platform import TpuSRTPlatform
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 _CP_FORWARD = "sglang_tpu.cp_forward"
+_RPA_BASE = "sglang_tpu.attention_pallas_rpa_base"
 
 # Two requests shorter than the 8 zigzag blocks of CP 4: the 6-token one ends
 # in the late block of rank 2, the 3-token one in the early block of rank 2.
@@ -706,6 +710,15 @@ class TestRingMetadata(CustomTestCase):
     # req_to_token rows of the three requests (row 0 is the padding row).
     POOL_ROWS = [3, 1, 2]
 
+    def setUp(self):
+        super().setUp()
+        # Ring mode stripes the KV cache like DCP: --dcp-size == --attn-cp-size.
+        server_args = get_context().override_server_args(
+            page_size=self.PAGE, tp_size=CP, attn_cp_size=CP, dcp_size=CP
+        )
+        server_args.install()
+        self.addCleanup(server_args.restore)
+
     def _req_to_token(self):
         """Widened (virtual) locations, as the DCP allocator hands them out:
         a logical page of ``STRIDE`` tokens per page id, position-aligned."""
@@ -720,18 +733,30 @@ class TestRingMetadata(CustomTestCase):
         return table
 
     def _backend(self, rank, req_to_token):
-        backend = object.__new__(TpuPallasRpaBatchedAttnBackend)
-        backend.page_size = self.PAGE
-        backend.max_context_len = self.MAX_CONTEXT
-        backend.req_to_token_pool = SimpleNamespace(req_to_token=req_to_token)
-        backend._is_hybrid_swa = False
-        backend._host_page_cols = None
-        backend._distribution_cache = {}
-        backend._dcp = CP
-        backend._dcp_rank = rank
-        backend._page_stride = self.STRIDE
-        backend._cp_rank_t = torch.tensor([rank], dtype=torch.int32)
-        return backend
+        """Rank ``rank``'s ring-mode backend, built by its real constructor.
+
+        The ring metadata reads the backend's private fields, so a field the
+        constructor does not set must fail here; a hand-set stand-in would hide
+        it until a server's first ring-mode extend."""
+        model_runner = SimpleNamespace(
+            device=torch.device("cpu"),
+            page_size=self.PAGE,
+            model_config=SimpleNamespace(
+                context_len=self.MAX_CONTEXT - get_req_to_token_extra_context_len()
+            ),
+            req_to_token_pool=SimpleNamespace(req_to_token=req_to_token),
+            token_to_kv_pool=SimpleNamespace(),
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+        )
+        with (
+            get_parallel().override(attn_cp_rank=rank, attn_cp_group="attn-cp-group"),
+            patch(f"{_RPA_BASE}.current_platform.pcp_ring_enabled", return_value=True),
+            # The kernel ops need JAX and torch_tpu to register.
+            patch(f"{_RPA_BASE}._build_pallas_kernel_op"),
+            patch(f"{_RPA_BASE}.build_dcp_kernel_op"),
+            patch(f"{_RPA_BASE}.init_pcp_ring_op"),
+        ):
+            return TpuPallasRpaBatchedAttnBackend(model_runner)
 
     def _metadata(self, rank, req_to_token=None, pool_rows=None, **layout_kwargs):
         req_to_token = self._req_to_token() if req_to_token is None else req_to_token
@@ -761,6 +786,7 @@ class TestRingMetadata(CustomTestCase):
                 self.assertEqual(cache[i].tolist(), expected)
             tables.append((new, cache))
             self.assertEqual(ring.cp_rank.tolist(), [rank])
+            self.assertEqual(ring.cp_rank.dtype, torch.int32)
         for new, cache in tables[1:]:
             self.assertTrue(torch.equal(new, tables[0][0]))
             self.assertTrue(torch.equal(cache, tables[0][1]))

@@ -195,7 +195,13 @@ class KimiK3VitTpuCompileRunner:
             # of scoped VMEM (XLA e1001 at the 33856-patch bucket).
             from sglang.srt.layers.attention.vision import QKV_BACKEND_IMPL
 
-            attention_cls = QKV_BACKEND_IMPL["tpu"]
+            attention_cls = QKV_BACKEND_IMPL.get("tpu")
+            if attention_cls is None:
+                raise RuntimeError(
+                    'The "tpu" vision attention backend is not registered. '
+                    "TpuSRTPlatform.init_backend() registers it and must run "
+                    "before the Kimi-K3 vision runner is built."
+                )
         # The layers hold no attention module of their own on TPU (their eager
         # path calls SDPA per segment), and the segment-id attention has no
         # weights, so one instance per layer lives here.
