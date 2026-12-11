@@ -146,6 +146,7 @@ def _kn_chip_sharded_impl(
     outer_b2_nobar: bool,
     outer_b1_nobar: bool = False,
     outer_b1_nobar_tp8: bool = False,
+    alias_b1_tp8_in_w2: bool = False,
     alias_b3_rs2_b_unused: bool = False,
     alias_b3_pre_my_in_w1: bool = False,
     alias_b3_my_p_in_w1: bool = False,
@@ -486,7 +487,7 @@ def _kn_chip_sharded_impl(
         outer_b2_recv_pair = next(it)
     else:
         outer_b2_next_in = outer_b2_mate_tok = outer_b2_recv_pair = None
-    if use_3scope and outer_b1_nobar_tp8:
+    if use_3scope and outer_b1_nobar_tp8 and (not alias_b1_tp8_in_w2):
         outer_b1_tp8_send = next(it)
         outer_b1_tp8_mate = next(it)
     else:
@@ -1253,7 +1254,7 @@ def _kn_chip_sharded_impl(
                         # wo_buf_outer uses both w1_buf[0..1], so B>=512 aliases strictly local Scope-1
                         # buffers inside dead s12 w2_buf ((512, 4096) u32 -> (1024, 4096) bf16).
                         if (
-                            outer_b1_tp8_send is not None
+                            (outer_b1_tp8_send is not None or alias_b1_tp8_in_w2)
                             and msc_s12["w2_buf"].shape == (512, 4096)
                             and (not interpret_mode)
                             and (rows >= 512)
@@ -1263,7 +1264,11 @@ def _kn_chip_sharded_impl(
                             own_half = w2_bf.at[pl.ds(0, 2 * r_pair), :]
                         else:
                             own_half = next(s1_it)
-                        if outer_b1_tp8_send is not None:
+                        if alias_b1_tp8_in_w2:
+                            w2_bf = msc_s12["w2_buf"].bitcast(jnp.bfloat16)
+                            send_half = w2_bf.at[pl.ds(4 * r_pair, rows), pl.ds(0, o_in)]
+                            mate_recv_b1 = w2_bf.at[pl.ds(4 * r_pair, rows), pl.ds(o_in, o_in)]
+                        elif outer_b1_tp8_send is not None:
                             send_half = outer_b1_tp8_send
                             mate_recv_b1 = outer_b1_tp8_mate
                         else:
@@ -1405,7 +1410,8 @@ def _kn_chip_sharded_impl(
                         world_size=world_size, pa_eps=pa_eps, pre_ff_eps=pre_ff_eps,
                         pre_ff_scale_input=pre_ff_scale_input, router_multiplier=router_multiplier,
                         pre_exp_eps=pre_exp_eps, pre_exp_scale_input=pre_exp_scale_input,
-                        skip_barrier_signal=outer_b1_nobar, skip_barrier_wait=outer_b1_nobar,
+                        skip_barrier_signal=(outer_b1_nobar and (not alias_b1_tp8_in_w2)),
+                        skip_barrier_wait=(outer_b1_nobar and (not alias_b1_tp8_in_w2)),
                         skip_stream_load=True, skip_stream_store=True,
                         early_router_and_log_ag=True,
                         during_ag_exp_ici_fn=_dag_b3,
@@ -2275,7 +2281,7 @@ def _kn_chip_sharded_impl(
         )
     # Sync once before @pl.loop(0, K) when outer_b1_nobar skips per-layer B1 barriers so li == 0
     # cannot race a lagging rank's prior-kernel w1_buf[1] allocation (overlapped under preload DMAs).
-    if outer_b1_nobar:
+    if outer_b1_nobar and (not alias_b1_tp8_in_w2):
         _signal_barrier(me, world_size)
     if use_swa_compact:
         from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
@@ -2308,7 +2314,7 @@ def _kn_chip_sharded_impl(
     pltpu.make_async_copy(gated_in_ref, out_gated_ref, sems["w_pre_sem"].at[0]).wait()
     pltpu.make_async_copy(vecs_stack.at[0].at[pl.ds(0, 1), :], vecs_vmem, sems["s_out_sem"].at[0]).wait()
     pltpu.make_async_copy(vecs_stack.at[0].at[pl.ds(1, 1), pl.ds(0, _E_TOTAL)], bias_vmem, sems["w_router_sem"].at[0]).wait()
-    if outer_b1_nobar:
+    if outer_b1_nobar and (not alias_b1_tp8_in_w2):
         _wait_barrier(world_size)
 
     @pl.loop(0, k_layers)
@@ -2998,20 +3004,36 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                     smem_words=_smem_120,
                     scope2_shapes=tuple(_s2_120),
                 )
-    # Wave-121 / Wave-122 / Wave-123 (mk-decode-w121/w122/w123, approved #22839 under #22526:
-    # online-softmax chunk-size associativity + g=2 ring4k super-scaling + c32768 s=3 g=2,
+    is_tp2_wo_kn = 2 * int(wo_stack.shape[2]) == st["hidden"]
+    if tp2_wo_fp8_a2a is None:
+        from sglang_tpu.envs import envs as tpu_envs
+
+        tp2_wo_fp8_a2a_req = bool(tpu_envs.SGLANG_TPU_MUSE_DECODE_TP2_WO_FP8_A2A.get())
+    else:
+        tp2_wo_fp8_a2a_req = bool(tp2_wo_fp8_a2a)
+    eff_tp2_wo_fp8_a2a = bool(
+        tp2_wo_fp8_a2a_req
+        and is_tp2_wo_kn
+        and (st["r_pair"] >= 32)
+        and (st["r_pair"] % 32 == 0)
+    )
+    # Wave-121 / Wave-122 / Wave-123 / Wave-124 (mk-decode-w121..w124, approved #22839 under #22526:
+    # online-softmax chunk-size associativity + g=2 ring4k super-scaling + c32768 s=3/4 g=2,
     # 0 KV-skip, 0 expert-drop, K=1 cos>=0.9999995):
-    # - TP=16 BD4 B in (128, 384) pps_ful>=100 (64K..256K) & B=512 BF16 pps_ful>=200 (128K..256K):
-    #   c32768 s=3 g=2 (-1.70%..-7.12% on B=128/384; -3.01%..-4.65% / -6.08ms on B=512 BF16 w/ alias_b3_s3_moe_in_ffn).
-    # - TP=16 BD4 B=256 pps_ful>=64 (32K..256K), B=512 64<=pps_ful<=272 (W4A8 32K..128K / BF16 32K..64K),
-    #   & B=64 pps_ful>=64 (32K..256K): c16384 s=4 g=2 (-2.27%..-11.40% Wave-103 blk_pg>=32 unlock).
+    # - TP=16 BD4 B in (256, 384, 512) pps_ful>=400 (256K): c32768 s=4 g=2 via split_b2_rpad_ful
+    #   (B=512 ob2=False: -8.99ms/-6.91% W4A8, -3.01ms/-2.42% 0-ULP BF16; B=384 ob2=True: -2.21ms/-2.33% 0-ULP;
+    #    B=256 scoped_b3_wpre_shape+ob2=True: -4.00..-4.67ms / -5.66%..-6.64%).
+    # - TP=16 BD4 B in (128, 256, 384, 512) pps_ful>=100 (64K..128K, plus 256K on B=128): c32768 s=3 g=2
+    #   (B=512 W4A8 split+ob2=True: -2.90ms/-5.62% 64K, -1.64ms/-2.13% 128K; B=512 BF16 unsplit w/ alias_b3_s3_moe_in_ffn:
+    #    -3.49ms/-6.74% 64K; B=256 scoped_b3_wpre_shape+ob2=True: -0.68..-1.23ms 64K, -0.66ms 128K BF16).
+    # - TP=16 BD4 Wave-103 c16384 s=4 g=2: B in (256, 512) 64<=pps_ful<100 (32K) & B=64 pps_ful>=64 (32K..256K).
     # - TP=16 BD4 B=384 64<=pps_ful<100 (32K): c16384 s=3 g=4.
-    # - TP=8 D2 B in (256, 384) pps_ful>=200 (128K..256K): c16384 s=3 g=2.
-    # - TP=8 D2 B=384 64<=pps_ful<200 (32K..64K): c8192 s=3 g=4.
-    # - TP=8 D2 B=512 pps_ful>=200 (128K..256K): c16384 s=2 g=2 (-1.95%..-4.46% / -5.88ms post-w110);
-    #   100<=pps_ful<200 (64K): c8192 s=4 g=2.
-    # - TP=8 D2 B=128 pps_ful>=200 (128K..256K): c16384 s=2 g=2;
-    #   B=128 64<=pps_ful<200 (32K..64K) & B in (32, 64) pps_ful>=64 (32K..256K): c8192 s=4 g=2 (-1.20%..-6.51%).
+    # - TP=8 D2 B in (256, 384) pps_ful>=200 (128K..256K): c16384 s=3 g=2; B=384 64<=pps_ful<200: c8192 s=3 g=4.
+    # - TP=8 D2 B=512 pps_ful>=100 (64K..256K, not eff_tp2_wo_fp8_a2a): c16384 s=3 g=2 via 0-ULP alias_b1_tp8_in_w2
+    #   (-2.0 MiB outer VMEM: -13.20ms/-6.02% 0-ULP 256K, -5.21ms/-4.10% 0-ULP 128K, -3.00ms/-3.52% 64K).
+    # - TP=8 D2 B=128 pps_ful>=200: c16384 s=2 g=2; 64<=pps_ful<200: c8192 s=4 g=2.
+    # - TP=8 D2 B in (32, 64) 2-scope: pps_ful>=200 (128K..256K) -> c16384 s=4 g=2 via split_2s (-2.50%..-6.44%);
+    #   64<=pps_ful<200 (32K..64K) -> c8192 s=4 g=2.
     _ful_toks_121 = set(
         (rpa_mode_str_ful or "").strip().lower().replace(",", "_").replace("-", "_").split("_")
     )
@@ -3044,10 +3066,17 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             use_3scope
             and world_size == 16
             and kv_pack_bd4
-            and (
-                (rows in (128, 384) and pps_ful >= 100)
-                or (rows == 512 and (not _is_w4a8_swa) and pps_ful >= 200)
-            )
+            and rows in (256, 384, 512)
+            and pps_ful >= 400
+            and _cf_121.chunk_sz in (8192, 16384)
+        ):
+            _c_121, _s_121, _g_121 = 32768, 4, 2
+        elif (
+            use_3scope
+            and world_size == 16
+            and kv_pack_bd4
+            and rows in (128, 256, 384, 512)
+            and pps_ful >= 100
             and _cf_121.chunk_sz in (8192, 16384)
         ):
             _c_121, _s_121, _g_121 = 32768, 3, 2
@@ -3055,7 +3084,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             world_size == 16
             and kv_pack_bd4
             and (
-                (use_3scope and ((rows == 256 and pps_ful >= 64) or (rows == 512 and 64 <= pps_ful <= 272)))
+                (use_3scope and rows in (256, 512) and 64 <= pps_ful < 100)
                 or (rows == 64 and pps_ful >= 64)
             )
             and _cf_121.chunk_sz in (8192, 16384)
@@ -3093,6 +3122,16 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and world_size == 8
             and kv_pack_dense2
             and rows == 512
+            and (not eff_tp2_wo_fp8_a2a)
+            and pps_ful >= 100
+            and _cf_121.chunk_sz == 4096
+        ):
+            _c_121, _s_121, _g_121 = 16384, 3, 2
+        elif (
+            use_3scope
+            and world_size == 8
+            and kv_pack_dense2
+            and rows == 512
             and pps_ful >= 200
             and _cf_121.chunk_sz == 4096
         ):
@@ -3115,9 +3154,18 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         ):
             _c_121, _s_121, _g_121 = 16384, 2, 2
         elif (
+            (not use_3scope)
+            and world_size == 8
+            and kv_pack_dense2
+            and rows in (32, 64)
+            and pps_ful >= 200
+            and _cf_121.chunk_sz == 4096
+        ):
+            _c_121, _s_121, _g_121 = 16384, 4, 2
+        elif (
             world_size == 8
             and kv_pack_dense2
-            and ((rows == 128 and 64 <= pps_ful < 200) or (rows in (32, 64) and pps_ful >= 64))
+            and ((rows == 128 and 64 <= pps_ful < 200) or (rows in (32, 64) and 64 <= pps_ful < 200))
             and _cf_121.chunk_sz == 4096
         ):
             _c_121, _s_121, _g_121 = 8192, 4, 2
@@ -3207,10 +3255,17 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                     (4 if sh_grp_ful == 64 else 3),
                 )
         elif world_size == 8 and kv_pack_dense2:
-            if (sh_grp_ful == 64 and (_is_shfp8_122 or _is_bf16_122)) or (
-                sh_grp_ful == 128 and _is_shfp8_122
-            ):
+            if sh_grp_ful == 64 and (_is_shfp8_122 or _is_bf16_122):
                 _sh_upd_122 = (4096, _cf_sh122.sh_sub_chunk, 2, 16, 3)
+            elif (
+                sh_grp_ful in (128, 256)
+                and (_is_shfp8_122 or _is_bf16_122)
+                and (sh_grp_ful == 128 or (not eff_tp2_wo_fp8_a2a))
+                and not (_ful_toks_121 & {"shc4096", "shc1024", "c2048"})
+            ):
+                # Wave-124 (w113-aligned c=8192 sub=2048 pg=2 pbp=16 s=3; SH256/BF256 unlocked by
+                # 0-ULP alias_b1_tp8_in_w2): 0-ULP on SH128 & pure prefixes, -2.65%..-6.11% MIX, -251..-258KB IMEM.
+                _sh_upd_122 = (8192, _cf_sh122.sh_sub_chunk, 2, 16, 3)
         if _sh_upd_122 is not None:
             _c_sh, _sub_sh, _pg_sh, _pbp_sh, _s_sh = _sh_upd_122
             _ps_sh = phys_ful * (4 if kv_pack_bd4 else (2 if kv_pack_dense2 else 1))
@@ -3321,13 +3376,16 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
     scoped_b3_wpre_shape = None
     if use_3scope:
         def _need_b3_split(plan_d, phys_rows: int, kv_dtype) -> bool:
-            if kv_pack_bd4:
-                return False
             cfg_p = plan_d["cfg"]
             bkv_b = (
                 cfg_p.num_slots * plan_d["slot_pg"] * phys_rows
                 * (4 * 128 * jnp.dtype(kv_dtype).itemsize)
             )
+            if kv_pack_bd4:
+                return bool(
+                    (bkv_b > 24 * 1024**2)
+                    or (bkv_b > 20 * 1024**2 and (rows == 256 or (rows == 512 and _is_w4a8_swa)))
+                )
             tp8_lim = (
                 15
                 if (
@@ -3387,6 +3445,25 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             eff_b3_scope3_shapes = st["step_b3_scope3_shapes"][:-2]
             eff_b3_hoist_w_pre = True
             eff_b3_hoist_w_gate = True
+        elif (
+            st["step_b3_hoist_w_pre"]
+            and (split_b2_rpad_swa or split_b2_rpad_ful)
+            and (st["step_b3_n_moe_outer"] < len(st["step_b3_outer_scratch"]))
+            and getattr(st["step_b3_outer_scratch"][st["step_b3_n_moe_outer"]], "shape", (None,))[0]
+            == st["hidden"]
+        ):
+            # Wave-124: demote hoisted 16 MiB w_pre into scoped_b3_wpre_shape when FULL RPAd is split,
+            # preserving B1/MoE/B2/SWA weight hoisting while freeing 16 MiB VMEM during FULL RPAd.
+            n_mo_b3 = st["step_b3_n_moe_outer"]
+            scoped_b3_wpre_shape = st["step_b3_outer_scratch"][n_mo_b3]
+            b3_outer_base = (
+                *st["step_b3_outer_scratch"][:n_mo_b3],
+                *st["step_b3_outer_scratch"][n_mo_b3 + 1 :],
+            )
+            eff_b3_scope1_shapes = st["step_b3_scope1_shapes"]
+            eff_b3_scope3_shapes = st["step_b3_scope3_shapes"]
+            eff_b3_hoist_w_pre = True
+            eff_b3_hoist_w_gate = bool(st["step_b3_hoist_w_gate"])
         else:
             b3_outer_base = tuple(st["step_b3_outer_scratch"])
             eff_b3_scope1_shapes = st["step_b3_scope1_shapes"]
@@ -3422,7 +3499,6 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 else sp
                 for sp in eff_b3_s12_shapes
             )
-        is_tp2_wo_kn = 2 * int(wo_stack.shape[2]) == st["hidden"]
         has_w1_8m_outer = any(
             getattr(sp, "shape", None) == (2, 512, 4096)
             and getattr(sp, "dtype", None) == jnp.uint32
@@ -3542,9 +3618,28 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         )
         if alias_b3_pre_my_in_w1:
             eff_b3_scope1_shapes = eff_b3_scope1_shapes[:-2] + (eff_b3_scope1_shapes[-1],)
+        _bkv_ful_b_124 = (
+            plan_ful["cfg"].num_slots
+            * plan_ful["slot_pg"]
+            * phys_ful
+            * (4 * 128 * jnp.dtype(kv_full_bundle.dtype).itemsize)
+        )
+        alias_b1_tp8_in_w2 = bool(
+            outer_b1_nobar_tp8
+            and (not eff_tp2_wo_fp8_a2a)
+            and has_w2_8m_s12
+            and (not st["alias_b3_s1_in_w1"])
+            and (rows >= 512)
+            and (4 * st["r_pair"] + rows <= 1024)
+            and (2 * o_in <= 4096)
+            and (
+                (_bkv_ful_b_124 > 20 * 1024**2)
+                or (sh_grp_ful >= 256 and plan_ful["slot_pg"] >= 32)
+            )
+        )
         b1_tp8_outer = (
             (vmem((rows, o_in), jnp.bfloat16), vmem((rows, o_in), jnp.bfloat16))
-            if outer_b1_nobar_tp8
+            if (outer_b1_nobar_tp8 and (not alias_b1_tp8_in_w2))
             else ()
         )
         max_slot_pg_ob2 = (
@@ -3569,6 +3664,11 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                     and (not any_quest)
                     and (
                         (world_size == 8 and (not kv_pack_bd4))
+                        or (
+                            kv_pack_bd4
+                            and (not split_b2_rpad_swa)
+                            and (not (rows >= 512 and _bkv_ful_b_124 > 24 * 1024**2))
+                        )
                         or ((not split_b2_rpad_swa) and (not split_b2_rpad_ful))
                     )
                     and (st["config"].tile_m <= 128)
@@ -3633,6 +3733,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
     else:
         outer_b1_nobar = False
         outer_b1_nobar_tp8 = False
+        alias_b1_tp8_in_w2 = False
         alias_b3_rs2_b_unused = False
         alias_b3_pre_my_in_w1 = False
         alias_b3_my_p_in_w1 = False
@@ -3687,8 +3788,10 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             (not eff_defer_b2)
             and (not st["interpret_mode"])
             and (world_size == 8)
-            and has_shared_any
-            and ((not kv_pack_dense2) or (sh_bkv_bytes > 6 * 1024**2))
+            and (
+                (has_shared_any and ((not kv_pack_dense2) or (sh_bkv_bytes > 6 * 1024**2)))
+                or ((not has_shared_any) and kv_pack_dense2 and (bkv_bytes_max > 16 * 1024**2))
+            )
         )
         split_b2_rpad_swa = split_2s
         split_b2_rpad_ful = split_2s
@@ -3867,18 +3970,6 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             )
         )
     )
-    if tp2_wo_fp8_a2a is None:
-        from sglang_tpu.envs import envs as tpu_envs
-
-        tp2_wo_fp8_a2a_req = bool(tpu_envs.SGLANG_TPU_MUSE_DECODE_TP2_WO_FP8_A2A.get())
-    else:
-        tp2_wo_fp8_a2a_req = bool(tp2_wo_fp8_a2a)
-    eff_tp2_wo_fp8_a2a = bool(
-        tp2_wo_fp8_a2a_req
-        and is_tp2_wo_kn
-        and (st["r_pair"] >= 32)
-        and (st["r_pair"] % 32 == 0)
-    )
     kernel_fn = functools.partial(
         _b1_moe_b2_rpad_kn_chip_sharded_kernel,
         k_layers=k_layers,
@@ -3965,6 +4056,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         outer_b2_nobar=outer_b2_nobar,
         outer_b1_nobar=outer_b1_nobar,
         outer_b1_nobar_tp8=outer_b1_nobar_tp8,
+        alias_b1_tp8_in_w2=alias_b1_tp8_in_w2,
         alias_b3_rs2_b_unused=alias_b3_rs2_b_unused,
         alias_b3_pre_my_in_w1=alias_b3_pre_my_in_w1,
         alias_b3_my_p_in_w1=alias_b3_my_p_in_w1,

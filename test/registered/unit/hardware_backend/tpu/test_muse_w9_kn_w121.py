@@ -159,9 +159,9 @@ def test_w121_kn_ring4k_chunk_promotion_contracts_and_aot():
     kw_opt, _ = _run_kn(16, 384, 68, 130, rm_s=rm16, rm_f=f"{rm16},c8192", lhs_fp8=True)
     assert (kw_opt["rpa_cfg_ful"].chunk_sz, kw_opt["rpa_cfg_ful"].num_slots) == (8192, 4)
 
-    # 2. TP=16 B=256 256K (pps>=200) -> w122 promotes to c16384 s=4 g=2; explicit c16384 opt-out keeps (16384, 2, 4).
+    # 2. TP=16 B=256 256K (pps>=400) -> w124 promotes to c32768 s=4 g=2 (via split+scoped_wpre); explicit c16384 opt-out keeps (16384, 2, 4).
     kw, _ = _run_kn(16, 256, 68, 514, rm_s=rm16, rm_f=rm16, lhs_fp8=False, compile_aot=True)
-    assert (kw["rpa_cfg_ful"].chunk_sz, kw["rpa_cfg_ful"].num_slots, kw["rpa_cfg_ful"].ring_group_size) == (16384, 4, 2)
+    assert (kw["rpa_cfg_ful"].chunk_sz, kw["rpa_cfg_ful"].num_slots, kw["rpa_cfg_ful"].ring_group_size) == (32768, 4, 2)
     kw_opt, _ = _run_kn(16, 256, 68, 514, rm_s=rm16, rm_f=f"{rm16},c16384", lhs_fp8=False)
     assert (kw_opt["rpa_cfg_ful"].chunk_sz, kw_opt["rpa_cfg_ful"].num_slots) == (16384, 2)
 
