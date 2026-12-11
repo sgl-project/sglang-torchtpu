@@ -78,6 +78,13 @@ _VMEM_PREFETCH_SAFE_MIN_TOKENS = 4096 * 64
 # prefetch schedule.
 _VMEM_PREFETCH_MIN_LAYERS = 35
 
+# Run all-to-alls asynchronously; by default XLA:TPU runs them synchronously.
+# Appended only for diffusion workers (multimodal_gen/worker.py).
+ASYNC_ALL_TO_ALL_FLAGS = (
+    "--xla_tpu_enable_async_all_to_all=true",
+    "--xla_tpu_force_async_all_to_all=true",
+)
+
 
 def _flag_name(flag: str) -> str:
     return flag.split("=", 1)[0]
