@@ -1227,6 +1227,13 @@ def tpu_dsv41_engram_embed_forward(
         return original(embedding, indices, forward_batch, **kwargs)
     from sglang_tpu.models.deepseek_v41.engram_host import staged_inputs, staged_lookup
 
+    received = getattr(forward_batch, "tpu_engram_received", None)
+    if received is not None:
+        from sglang_tpu.models.deepseek_v41.engram_host import unpack_rows
+
+        return unpack_rows(
+            received, tokens=indices.shape[0], heads=indices.shape[1], dim=embedding.dim
+        )
     # The core host-table lookup reads a raw host pointer from the device.
     _, staged = staged_inputs(forward_batch)
     if staged is None:
@@ -1782,7 +1789,11 @@ def hook_specs():
 
     # Declares the ForwardBatch fields the Engram hooks read.
     from sglang_tpu.models.deepseek_v41 import engram_host  # noqa: F401
-    from sglang_tpu.models.deepseek_v41 import attention_tp, decoder_replay_sync
+    from sglang_tpu.models.deepseek_v41 import (
+        attention_tp,
+        decoder_replay_sync,
+        engram_host_signal,
+    )
 
     kvc = "sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator"
     cfg = "sglang.srt.model_executor.pool_configurator.DSV4PoolConfigurator"
@@ -1991,6 +2002,7 @@ def hook_specs():
         *qb_rope_head_hook_specs(),
         *dspark_markov_shard_hook_specs(),
         *engram_hbm_hook_specs(),
+        *engram_host_signal.hook_specs(),
         *bake_small_constants_hook_specs(),
         *attention_tp.hook_specs(),
         *fused_ep_hook_specs(),

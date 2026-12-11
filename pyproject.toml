@@ -32,7 +32,7 @@ tpu_oot = "sglang_tpu.multimodal_gen:activate"
 include = ["sglang_tpu*"]
 
 [tool.setuptools.package-data]
-"sglang_tpu" = ["**/*.md"]
+"sglang_tpu" = ["**/*.md", "models/deepseek_v41/engram_*.cc"]
 
 [tool.setuptools_scm]
 # release-tpu.yml pins the version with SETUPTOOLS_SCM_PRETEND_VERSION so both
