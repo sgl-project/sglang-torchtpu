@@ -17,6 +17,13 @@ A hybrid sliding-window model moves two page sets, each through its own host
 pool: the full-attention KV and the last sliding window, which ends where the
 full pages end. A recall takes the whole offered window or nothing.
 
+A windowed speculative draft (every draft layer is a sliding-window layer,
+its KV a HiCache DRAFT_SWA sidecar of the target's window) adds a third page
+set: the draft's window. The sidecar host pool is addressed by the window's
+host page ids, so it moves for the same page ids as the window, through its
+own host pool, and settles with it: a window without its draft window is not
+used. Both roles must move it or neither (``draft_window_mismatch``).
+
 A pair that cannot offload fails its requests with the reason instead of
 running without the offload (``peer_switch_mismatch``, ``resharding_refusal``).
 """
@@ -125,7 +132,8 @@ def resharding_refusal(*, decode_enabled: bool) -> Optional[str]:
 class PrefixRegistration(msgspec.Struct, frozen=True):
     """The decode's READY reply to a pull: where the prefill reads the full
     pages from, and the window pages of a hybrid model. ``uuid`` 0 refuses
-    the pull; ``swa_uuid`` 0 registered no window."""
+    the pull; ``swa_uuid`` 0 registered no window; ``draft_swa_uuid`` 0
+    registered no draft window."""
 
     uuid: int = 0
     endpoint: str = ""
@@ -133,6 +141,8 @@ class PrefixRegistration(msgspec.Struct, frozen=True):
     swa_endpoint: str = ""
     page_metadata: List[bytes] = msgspec.field(default_factory=list)
     swa_page_metadata: List[bytes] = msgspec.field(default_factory=list)
+    draft_swa_uuid: int = 0
+    draft_swa_endpoint: str = ""
 
     @property
     def refused(self) -> bool:
@@ -141,6 +151,10 @@ class PrefixRegistration(msgspec.Struct, frozen=True):
     @property
     def has_window(self) -> bool:
         return self.swa_uuid != 0
+
+    @property
+    def has_draft_window(self) -> bool:
+        return self.draft_swa_uuid != 0
 
 
 class _RecallState(msgspec.Struct):
@@ -180,9 +194,14 @@ class DramOffloadChannel:
             tpu_envs.SGLANG_RAIDEN_CHUNK_TRANSFER_TIMEOUT_S.get()
         )
         # The HiCache host pools whose pages move, (full, sliding window or
-        # None), bound by the L2 extension.
-        self._host_pools: Tuple[Any, Any] = (None, None)
+        # None, the draft's window sidecar or None), bound by the L2
+        # extension. The sidecar is addressed by the window's page ids and
+        # carries no page metadata of its own.
+        self._host_pools: Tuple[Any, Any, Any] = (None, None, None)
         self._host_metadata: Tuple[Any, Any] = (None, None)
+        # Set once the L2 extension bound the pools: only then does this
+        # engine know whether it moves a draft window.
+        self._host_pools_bound = False
         # This engine's native host reads by request id, as source or as
         # destination: None while the transport may still read or write the pages,
         # then whether the read succeeded. A room's reads outlive its cleanup
@@ -221,7 +240,11 @@ class DramOffloadChannel:
         self._recalls.pop(room, None)
         self._covered_pages.pop(room, None)
         self._offers.pop(room, None)
-        for req_id in (self.prefix_req_id(room), self.prefix_req_id(room, swa=True)):
+        for req_id in (
+            self.prefix_req_id(room),
+            self.prefix_req_id(room, swa=True),
+            self.prefix_req_id(room, draft=True),
+        ):
             if self._reads.get(req_id) is not None:
                 del self._reads[req_id]
 
@@ -247,14 +270,51 @@ class DramOffloadChannel:
     # ----- native host reads, shared by recall and push -------------------------
 
     def bind_host_pools(
-        self, full: Any, swa: Any = None, *, retain_metadata: bool = True
+        self,
+        full: Any,
+        swa: Any = None,
+        draft_swa: Any = None,
+        *,
+        retain_metadata: bool = True,
     ) -> None:
+        """Bind the host pools whose pages move. ``draft_swa`` is the host
+        pool of a windowed draft's DRAFT_SWA sidecar, whose pages are the
+        ``swa`` pool's page ids; None without such a draft."""
+        if draft_swa is not None and swa is None:
+            raise ValueError(
+                "a draft window sidecar needs the SWA host pool it follows"
+            )
         with self._lock:
-            self._host_pools = (full, swa)
+            self._host_pools = (full, swa, draft_swa)
             self._host_metadata = (
                 HostPageMetadata(full, retain=retain_metadata),
                 HostPageMetadata(swa, retain=retain_metadata),
             )
+            self._host_pools_bound = True
+
+    def moves_draft_window(self) -> Optional[bool]:
+        """Whether this engine's offload moves the draft's window with each
+        window; None until the L2 extension bound the host pools."""
+        if not self._host_pools_bound:
+            return None
+        return self._host_pools[2] is not None
+
+    def draft_window_mismatch(self, *, decode_moves: bool) -> Optional[str]:
+        """Why this prefill cannot serve a decode: one role moves the draft's
+        window sidecar and the other does not, so a branch one role moved
+        without it would be read with it by the other. None when they agree,
+        and before this engine's pools are bound."""
+        mine = self.moves_draft_window()
+        if mine is None or mine == bool(decode_moves):
+            return None
+        with_it, without = (
+            ("this engine", "its decode") if mine else ("its decode", "this engine")
+        )
+        return (
+            f"{_SWITCH.name}: {with_it} moves the speculative draft's window "
+            f"(HiCache DRAFT_SWA sidecar) and {without} does not; run the same "
+            "draft, with the same HiCache draft plan, on both roles"
+        )
 
     def export_host_metadata(
         self, pages: List[int], *, swa: bool = False
@@ -280,27 +340,47 @@ class DramOffloadChannel:
                 if pool is not None
             )
 
-    def _host_transfer(self, swa: bool):
-        return self._host_pools[swa].transfer
+    def _host_pool(self, swa: bool, draft: bool = False) -> Any:
+        """The full host pool, the SWA one with ``swa``, or the draft's window
+        sidecar with ``draft``. The sidecar's pages are the SWA pool's page ids."""
+        return self._host_pools[2 if draft else int(swa)]
 
-    def host_control_address(self, *, swa: bool = False) -> str:
+    def _host_transfer(self, swa: bool, draft: bool = False):
+        return self._host_pool(swa, draft).transfer
+
+    def host_control_address(self, *, swa: bool = False, draft: bool = False) -> str:
         """Where a peer reads this engine's registered host pages from."""
-        transfer = self._host_transfer(swa)
+        transfer = self._host_transfer(swa, draft)
         return transfer.host_control_address(self._mgr.local_ip)
 
     def register_host_read(
-        self, req_id: str, uuid: int, pages: List[int], *, swa: bool = False
+        self,
+        req_id: str,
+        uuid: int,
+        pages: List[int],
+        *,
+        swa: bool = False,
+        draft: bool = False,
     ) -> bool:
-        """Register this engine's host ``pages`` (of its SWA pool with ``swa``)
-        as the source of a peer's read. An accepted registration keeps the
-        pages owned by the native read until it settles."""
+        """Register this engine's host ``pages`` (of its SWA pool with ``swa``,
+        of the draft's window sidecar with ``draft``) as the source of a
+        peer's read. An accepted registration keeps the pages owned by the
+        native read until it settles."""
         with self._lock:
-            return self._register_host_read_locked(req_id, uuid, pages, swa=swa)
+            return self._register_host_read_locked(
+                req_id, uuid, pages, swa=swa, draft=draft
+            )
 
     def _register_host_read_locked(
-        self, req_id: str, uuid: int, pages: List[int], *, swa: bool = False
+        self,
+        req_id: str,
+        uuid: int,
+        pages: List[int],
+        *,
+        swa: bool = False,
+        draft: bool = False,
     ) -> bool:
-        transfer = self._host_transfer(swa)
+        transfer = self._host_transfer(swa, draft)
         try:
             transfer.register_read(req_id, uuid, pages)
         except Exception as exc:  # noqa: BLE001 - the caller declines the transfer
@@ -319,15 +399,18 @@ class DramOffloadChannel:
         local: List[int],
         *,
         swa: bool = False,
+        draft: bool = False,
     ) -> bool:
         """Read a peer's registered host pages into this engine's host pages
-        (of its SWA pool with ``swa``)."""
+        (of its SWA pool with ``swa``, of the draft's window sidecar with
+        ``draft``)."""
         with self._lock:
             if self._mgr._room_of(req_id) in self._mgr._aborted:
                 return False
-            transfer = self._host_transfer(swa)
+            pool = self._host_pool(swa, draft)
+            transfer = pool.transfer
             try:
-                discard_host_page_metadata(self._host_pools[swa], local)
+                discard_host_page_metadata(pool, local)
                 transfer.start_read(req_id, uuid, endpoint, remote, local)
             except Exception as exc:  # noqa: BLE001 - the caller gives the read up
                 logger.warning("Cannot start host read %s: %s", req_id, exc)
@@ -418,8 +501,10 @@ class DramOffloadChannel:
     # ----- recall, prefill side (prefill_dram_prefix_puller.PrefillDramPrefixPuller) --------------
 
     @staticmethod
-    def prefix_req_id(room: int, *, swa: bool = False) -> str:
+    def prefix_req_id(room: int, *, swa: bool = False, draft: bool = False) -> str:
         # Shaped like a chunk id so the manager's room bookkeeping covers it.
+        if draft:
+            return f"{room}#pxd"
         return f"{room}#pxs" if swa else f"{room}#px"
 
     def accept_prefix_offer_locked(
@@ -528,6 +613,8 @@ class DramOffloadChannel:
                     swa_endpoint=ready.swa_endpoint,
                     page_metadata=ready.page_metadata,
                     swa_page_metadata=ready.swa_page_metadata,
+                    draft_swa_uuid=ready.draft_swa_uuid,
+                    draft_swa_endpoint=ready.draft_swa_endpoint,
                 )
 
     # ----- recall, decode side (decode_dram_prefix_offerer.DecodeDramPrefixOfferer) ---------------
@@ -625,6 +712,8 @@ class DramOffloadChannel:
                 swa_endpoint=registration.swa_endpoint,
                 page_metadata=registration.page_metadata,
                 swa_page_metadata=registration.swa_page_metadata,
+                draft_swa_uuid=registration.draft_swa_uuid,
+                draft_swa_endpoint=registration.draft_swa_endpoint,
             ),
         )
 
@@ -656,7 +745,10 @@ class DramOffloadChannel:
     ) -> PrefixRegistration:
         """Register the pulled ``pages``, and the offered window with them, as
         the sources of the prefill's reads; a refusal if either registration
-        fails. The prefill reads from the host pools' own control endpoints."""
+        fails. With a draft window sidecar, the draft's window is registered
+        on the sidecar pool for the window's page ids too, and a refusal of
+        it refuses the pull: the prefill must not take the window without it.
+        The prefill reads from the host pools' own control endpoints."""
         # Independent prefills share a decoder's native UUID map; zero means
         # no transfer, as in _announce_chunk.
         try:
@@ -681,6 +773,20 @@ class DramOffloadChannel:
             # The refusal starts no read of the full pages either.
             self._withdraw_host_read_locked(self.prefix_req_id(room))
             return PrefixRegistration()
+        draft_swa_uuid, draft_swa_endpoint = 0, ""
+        if self._host_pools[2] is not None:
+            # The sidecar's pages of the window are the window's page ids. As
+            # above, the earlier registrations stay owned by their reads when
+            # this one is refused.
+            draft_swa_uuid = secrets.randbelow((1 << 63) - 1) + 1
+            if not self._register_host_read_locked(
+                self.prefix_req_id(room, draft=True),
+                draft_swa_uuid,
+                swa_pages,
+                draft=True,
+            ):
+                return PrefixRegistration()
+            draft_swa_endpoint = self.host_control_address(draft=True)
         return PrefixRegistration(
             uuid=uuid,
             endpoint=self.host_control_address(),
@@ -688,6 +794,8 @@ class DramOffloadChannel:
             swa_endpoint=self.host_control_address(swa=True),
             page_metadata=metadata,
             swa_page_metadata=swa_metadata,
+            draft_swa_uuid=draft_swa_uuid,
+            draft_swa_endpoint=draft_swa_endpoint,
         )
 
     # ----- push (prefill_dram_victim_pusher.py, decode_dram_victim_receiver.py) ------------------------
@@ -715,7 +823,10 @@ class DramOffloadChannel:
     ) -> bool:
         """Offer registered host pages for decode to pull into its host pools;
         with ``first_page``, only those after the decode's held prefix (a
-        VictimTailPush). A message that cannot be sent is a declined push."""
+        VictimTailPush). With a draft window sidecar bound, the push names
+        the sidecar pool's endpoint: the caller registered the draft's window
+        there for ``swa_blocks``. A message that cannot be sent is a declined
+        push."""
         with self._lock:
             self._replies[seq] = None
         message_type = VictimTailPush if first_page else VictimPush
@@ -738,6 +849,11 @@ class DramOffloadChannel:
                 page_metadata=list(page_metadata),
                 swa_page_metadata=list(swa_page_metadata),
                 first_page=first_page,
+                draft_swa_address=(
+                    self.host_control_address(draft=True)
+                    if swa_blocks and self._host_pools[2] is not None
+                    else ""
+                ),
             ),
         )
 
