@@ -1521,7 +1521,7 @@ def attn_tp_rows(tensor: torch.Tensor, parts: int, rank: int) -> torch.Tensor:
 
     Under --use-spmd-compile the slice offset is the attn_tp rank tensor (a
     runtime input), not a constant of the rank's program. The result is then a
-    copy, not a view: callers that write through the slice use attn_tp_rows_add_.
+    copy, not a view: callers that write through the slice use attn_tp_rows_add_inplace.
     """
     if not _rank_rows_as_data(tensor, parts, rank):
         return tensor.tensor_split(parts)[rank]
@@ -1530,7 +1530,7 @@ def attn_tp_rows(tensor: torch.Tensor, parts: int, rank: int) -> torch.Tensor:
     return rows.index_select(0, index).squeeze(0)
 
 
-def attn_tp_rows_add_(
+def attn_tp_rows_add_inplace(
     tensor: torch.Tensor, parts: int, rank: int, value: torch.Tensor
 ) -> None:
     """``tensor.tensor_split(parts)[rank] += value``, rank as data like attn_tp_rows."""
