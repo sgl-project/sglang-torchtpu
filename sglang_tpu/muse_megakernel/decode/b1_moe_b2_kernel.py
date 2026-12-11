@@ -4391,10 +4391,12 @@ def resolve_step_c_rpa_plan(
                 )
             )
         )
-        # Wave-105 / Wave-95 (dec-rpa-w95): on K>2 (not k2_fused) BD4 shared64, promote num_slots=4
-        # for shfp8 (64<=B<=384, preserving sh_sub_chunk=0 on B<256 and shsub4k on B>=256) AND for
-        # TP=16 BD4 !shfp8 B=64 (64K/128K/256K: -204/-190/-134 us, 0-ULP); keeps B>=128 !shfp8,
-        # sh_grp>64, B>=512, k2_fused=True, and explicit s2/s3 opt-outs at s<=3.
+        # Wave-105 / Wave-95 / Wave-109 (dec-rpa-w95/w109): on K>2 (not k2_fused) BD4 shared64,
+        # promote num_slots=4 for shfp8 (64<=B<=384, preserving sh_sub_chunk=0 on B<256 and
+        # shsub4k on B>=256) AND for TP=16 BD4 !shfp8 B=64 (64K/128K/256K: -204/-190/-134 us,
+        # 0-ULP); on K>2 TP=16 BD4 shared128/shared256 shfp8 (128<=B<=384), promote c=4096 sub=0
+        # (s=4 for B=128/384, s=3 for B=256: -349KB IMEM vs c8k sub=4096 and -17%..-45.5% w/ w109
+        # pg=2/pbp=32), preserving B>=512, k2_fused=True, and explicit opt-outs.
         sh_s4 = (
             (not k2_fused)
             and (
@@ -4408,7 +4410,35 @@ def resolve_step_c_rpa_plan(
             and sh_grp <= 64
             and not (raw_toks & {"s2", "s3"})
         )
-        eff_sh_slots = 4 if sh_s4 else max(cfg_rpa.num_slots, 3)
+        use_bd4_sh128_256_fp8_c4k = (
+            (not k2_fused)
+            and bool(cfg_rpa.shared_fp8_qkpv)
+            and sh_grp in (128, 256)
+            and (world_size is None or int(world_size) == 16)
+            and eff_b in (128, 256, 384)
+            and not (
+                raw_toks
+                & {
+                    "c8192",
+                    "c8k",
+                    "shsub4k",
+                    "shsub2k",
+                    "shsub1k",
+                    "shsub512",
+                    "noshsub",
+                    "s2",
+                    "s3",
+                    "noprivgrp",
+                    "privg2",
+                    "privg4",
+                }
+            )
+        )
+        eff_sh_slots = (
+            (3 if eff_b == 256 else 4)
+            if use_bd4_sh128_256_fp8_c4k
+            else (4 if sh_s4 else max(cfg_rpa.num_slots, 3))
+        )
         # Wave-92 (dec-rpa-w92): on K>2 (not k2_fused) BD4 shared64 shfp8 (256<=B<=384),
         # c=4096 s=4 sub=0 matches c=8192 s=4 sub=4096 at strict 0-ULP while cutting -649 KB
         # IMEM and winning -446us (128K B=256), -570us (256K B=256), -17.8ms (128K B=384),
@@ -4429,7 +4459,7 @@ def resolve_step_c_rpa_plan(
                 }
             )
         )
-        if use_bd4_sh64_fp8_c4k_s4:
+        if use_bd4_sh64_fp8_c4k_s4 or use_bd4_sh128_256_fp8_c4k:
             eff_c = 4096
             c_pgs = max(1, eff_c // max(page_size, 1))
             eff_sub = 0
@@ -5273,25 +5303,22 @@ def resolve_step_c_rpa_plan(
         and (not k2_fused)
         and (world_size is None or int(world_size) == 16)
         and eff_b in (64, 128, 256, 384)
-        and sh_grp == 64
+        and sh_grp in (64, 128, 256)
         and (not (cfg_rpa.shared_fp8_qkpv or cfg_rpa.shared_fp8_pv_only))
         and not (raw_toks & {"noprivgrp", "privg2"})
     )
     if (priv_grp > 1 or _w106_bd4_bf16) and kv_pack_bd4:
-        # Wave-103/104/105/106 (dec-rpa-w103..w106): on K>2 TP=16 BD4 shared64:
-        # - shfp8 (w103..w105): B=64 -> pg=4/8, B=128 -> pg=4/8/s=3, B=256 -> pg=8/8/s=3,
-        #   B=384 -> pg=16/8/s=3 (strict 0-ULP; privg4/s4 opt back to 4/8/4).
-        # - bf16 (w106, !shared_fp8_qkpv/pv_only): previously stayed pg=1/pbp=0; promote
-        #   B=64 -> pg=4/8/s=4 (128K -0.365ms -1.71%, 256K -0.715ms -2.43% 9/9),
-        #   B=128 -> pg=8/8/s=3 (64K..256K -0.293..-2.254ms, mixed -0.434..-2.624ms -4.98%),
-        #   B=256 -> pg=8/8/s=3 (32K..256K -0.801..-3.891ms, mixed -0.860..-5.017ms -5.26%),
-        #   B=384 -> pg=16/8/s=3 (32K..256K -1.771..-10.900ms, mixed -2.179..-12.737ms -9.11%),
-        #   all strict 0-ULP (neq=0 md=0.0 cos=1.0 fin=True) without changing chunk_sz/sub!
+        # Wave-103..109 (dec-rpa-w103..w109): on K>2 TP=16 BD4 shared64/128/256:
+        # - w107: shared64 B=128/256/384 -> pg=2/pbp=32 (s=4 on B=128/384, s=3 on B=256).
+        # - w109: (a) BF16 B=64 pps>160 -> pg=2/pbp=32/s=3 (MIX_P272 -2.05%, 128K -2.88%,
+        #   MIX_P544 -6.83%, 256K -3.78% 9/9; pps<=160 stays pg=4/pbp=8/s=4); (b) shared128
+        #   (B=128/256/384) & shared256 (B=256) BF16 & SHFP8 promoted from scalar pg=1/pbp=0 to
+        #   pg=2/pbp=32 (BF16 -30.5%..-71.1% / -13.5..-280.7ms; SHFP8 c4k -16.9%..-45.5%, 9/9).
         _w104_bd4_big = (
             (not k2_fused)
             and (world_size is None or int(world_size) == 16)
             and eff_b in (128, 256, 384)
-            and sh_grp == 64
+            and sh_grp in (64, 128, 256)
             and cfg_rpa.shared_fp8_qkpv
             and not (raw_toks & {"noprivgrp", "privg2"})
         )
@@ -5308,16 +5335,18 @@ def resolve_step_c_rpa_plan(
         )
         if _w106_bd4_bf16:
             if eff_b == 64:
-                _pg_w106, _pbp_w106, _ns_w106 = 4, 8, cfg_rpa.num_slots
-            elif raw_toks & {"privg4", "s4"}:
+                if pages_per_seq > 160 and not (raw_toks & {"privg4", "s2", "s4"}):
+                    _pg_w106, _pbp_w106, _ns_w106 = 2, 32, 3
+                else:
+                    _pg_w106, _pbp_w106, _ns_w106 = 4, 8, cfg_rpa.num_slots
+            elif raw_toks & {"privg4", "s2", "s4"}:
                 _pg_w106, _pbp_w106, _ns_w106 = 4, 8, min(cfg_rpa.num_slots, 4)
             elif not (raw_toks & {"privg8", "privg16", "s3"}):
-                # Wave-107 (dec-rpa-w107): pg=2 + larger pbp (same spg=64).
-                # B=128: pg=2/pbp=32/s=4 (-11.5ms MIX_P544 vs w106).
-                # B=256: pg=2/pbp=32/s=3 (-17.0ms MIX_P544 vs w106; s=4 OOMs).
-                # B=384: pg=2/pbp=32/s=4 (-34.6ms MIX_P544 vs w106, -546.5KB IMEM).
+                # Wave-107/109: pg=2 + pbp=32 (spg=64).
+                # shared64: B=128/384 s=4, B=256 s=3 (s=4 OOMs on shared64 B=256).
+                # shared128/256 BF16: B=128/256/384 s=4 fits VMEM (-53.6%..-71.1%, 9/9).
                 _pg_w106, _pbp_w106 = 2, 32
-                _ns_w106 = 3 if eff_b == 256 else 4
+                _ns_w106 = 3 if (eff_b == 256 and sh_grp == 64) else 4
             else:
                 _pg_w106 = 16 if eff_b == 384 else 8
                 _pbp_w106 = 8
@@ -5330,9 +5359,9 @@ def resolve_step_c_rpa_plan(
         elif (
             (not k2_fused)
             and (world_size is None or int(world_size) == 16)
-            and sh_grp == 64
+            and sh_grp in (64, 128, 256)
             and cfg_rpa.shared_fp8_qkpv
-            and priv_grp == 2
+            and (priv_grp == 2 if sh_grp == 64 else priv_grp == 4)
             and priv_blk_pg == 8
             and (
                 (eff_b == 64 and (cfg_rpa.num_slots * max(bkv_slot_pages, 32) * phys_page_rows <= max_bkv_rows))
@@ -5348,9 +5377,9 @@ def resolve_step_c_rpa_plan(
                 and not (raw_toks & {"privg4", "privg8", "privg16", "s2", "s3", "s4"})
             )
             if _w107_sh:
-                # Wave-107 (dec-rpa-w107): SHFP8 pg=2/pbp=32 (spg=64):
-                # B=128: s=4 (-14.7ms MIX_P544 vs w105), B=256: s=3 (-16.8ms),
-                # B=384: s=4 (-34.3ms MIX_P544 vs w105, -546.5KB IMEM).
+                # Wave-107/109: SHFP8 pg=2/pbp=32 (spg=64):
+                # shared64: B=128/384 s=4, B=256 s=3.
+                # shared128/256 (c4k sub=0): B=128/384 s=4 (-21%..-42%), B=256 s=3 (-17%..-45.5%).
                 _pg_w107, _pbp_w107 = 2, 32
                 _ns_w107 = 3 if eff_b == 256 else 4
                 cfg_rpa = dataclasses.replace(
@@ -5424,24 +5453,31 @@ def resolve_step_c_rpa_plan(
             and (world_size is None or int(world_size) == 8)
             and (
                 (eff_b in (64, 128) and not (cfg_rpa.shared_fp8_qkpv or cfg_rpa.shared_fp8_pv_only))
-                or (eff_b in (64, 128, 256) and not (raw_toks & {"noprivgrp", "privg2"}))
+                or (eff_b in (64, 128, 256, 384) and not (raw_toks & {"noprivgrp", "privg2"}))
             )
         ):
-            # Wave-107/108 (dec-rpa-w107/w108): on K>2 TP=8 D2 shared64:
+            # Wave-107/108/109 (dec-rpa-w107..w109): on K>2 TP=8 D2 shared>=64:
             # - B=128: pg=2, pbp=16, s=5 (MIX_P544 -9.9..-10.2ms -13%).
-            # - B=64 (pps>160): pg=2, pbp=16 (BF16 s=4: MIX_P544 -8.651ms -17.15%,
-            #   256K -1.418ms -3.16% 9/9; SHFP8 s=5: MIX_P544 -9.262ms -18.50%,
-            #   256K -1.237ms -2.77% 9/9; short-ctx stays pg=4/pbp=8/s=3).
+            # - B=64 (pps>160): pg=2, pbp=16 (BF16 s=4: -17.15%; SHFP8 s=5: -18.50%).
+            # - B=384: pg=2, pbp=16, s=3 (+ c4k below: fixes CompileTimeScopedVmemOom on c8k s=4
+            #   and beats pg=4/pbp=8/s=3 by -32.6..-32.9ms -14.5% MIX_P544, -575..-631KB IMEM).
             # - B=256 stays pg=4/pbp=8/s=3 (pbp=16 spills VMEM on TPU7x AOT).
             if eff_b == 128 and not (raw_toks & {"privg4", "s4"}):
                 cfg_rpa = dataclasses.replace(cfg_rpa, priv_group_size=2, priv_blk_pages=16)
+            elif eff_b == 384 and not (raw_toks & {"privg4", "s4"}):
+                cfg_rpa = dataclasses.replace(cfg_rpa, priv_group_size=2, priv_blk_pages=16, num_slots=3)
             elif eff_b == 64 and pages_per_seq > 160 and not (raw_toks & {"privg4", "s2", "s3"}):
                 _ns_w108 = 5 if (cfg_rpa.shared_fp8_qkpv and not (raw_toks & {"s4"})) else 4
                 cfg_rpa = dataclasses.replace(
                     cfg_rpa, priv_group_size=2, priv_blk_pages=16, num_slots=_ns_w108
                 )
             else:
-                cfg_rpa = dataclasses.replace(cfg_rpa, priv_group_size=4, priv_blk_pages=8)
+                _ns_fb = (
+                    3
+                    if (eff_b == 384 and not (raw_toks & {"s4"}))
+                    else cfg_rpa.num_slots
+                )
+                cfg_rpa = dataclasses.replace(cfg_rpa, priv_group_size=4, priv_blk_pages=8, num_slots=_ns_fb)
             bkv_slot_pages = need_pg4_slot
         else:
             cfg_rpa = dataclasses.replace(cfg_rpa, priv_group_size=2, priv_blk_pages=8)
@@ -5453,13 +5489,13 @@ def resolve_step_c_rpa_plan(
         and kv_pack_dense2
         and (not k2_fused)
         and (world_size is None or int(world_size) == 8)
-        and eff_b in (128, 256)
+        and eff_b in (128, 256, 384)
         and not (raw_toks & {"c8192", "c8k", "s2", "s3"})
     ):
-        # Wave-101 (dec-rpa-w101): on K>2 (not k2_fused) TP=8 D2 shared64 B in (128, 256),
-        # promote c4k s=4 while keeping sh_sub_chunk intact (0-ULP!):
-        # - BF16: -0.415..-1.498ms (-1.66%..-2.73%, 11/11) & -558..-561.5KB IMEM across 64K..256K;
-        # - SHFP8 (stacked w/ unr_sm0): -0.855..-2.334ms (-3.03%..-4.14%, 11/11) & -133KB IMEM!
+        # Wave-101/109 (dec-rpa-w101/w109): on K>2 (not k2_fused) TP=8 D2 shared>=64 B in (128, 256, 384),
+        # promote c4k while keeping sh_sub_chunk intact (0-ULP!):
+        # - B=128/256: -0.415..-2.334ms & -133..-561.5KB IMEM across 64K..256K;
+        # - B=384 (w109, s=3 pg=2 pbp=16): -575..-631KB IMEM and faster across 10/10 suites vs c8k.
         # Keep B=64 at c8k (BF16 B=64 c4k regresses +0.791ms; SHFP8 B=64 c8k+unr_sm0 wins -1.006ms).
         if 4 * 8 * phys_page_rows <= max_bkv_rows:
             _is_fp8_w101 = bool(cfg_rpa.shared_fp8_qkpv or cfg_rpa.shared_fp8_pv_only)
@@ -5468,7 +5504,7 @@ def resolve_step_c_rpa_plan(
                 if cfg_rpa.sh_sub_chunk > 0
                 else (2048 if _is_fp8_w101 else 0)
             )
-            if eff_b == 256 and (cfg_rpa.priv_group_size == 4 or cfg_rpa.priv_blk_pages == 16):
+            if eff_b in (256, 384) and (cfg_rpa.priv_group_size == 4 or cfg_rpa.priv_blk_pages == 16):
                 _ns_w101 = 3
             elif eff_b == 128 and cfg_rpa.priv_blk_pages == 16 and not (raw_toks & {"s4"}):
                 _ns_w101 = 5
