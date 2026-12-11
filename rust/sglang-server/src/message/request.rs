@@ -518,7 +518,7 @@ pub fn into_requests(
                 kv_hints,
                 mm: pack_mm(image_data, video_data, audio_data),
                 mm_buffers: Vec::new(),
-                // Native `/generate` sets it from an HTTP layer's extension.
+                // Native `/generate` sets it from a request extension.
                 ext: None,
                 dispatch_finish_time: DispatchFinishTime::default(),
             }
@@ -739,7 +739,7 @@ pub struct GenerateRequest {
     /// per-item metadata, already placed inline or in shm. Pushed to the scheduler channel
     /// with the request by [`take_buffers`](Self::take_buffers).
     pub mm_buffers: Vec<Buffer>,
-    /// An HTTP layer's data for the scheduler (see [`crate::GenerateExt`]),
+    /// A layer's or body hook's data for the scheduler (see [`crate::GenerateExt`]),
     /// sent as the `ext` buffer by [`take_buffers`](Self::take_buffers).
     pub ext: Option<crate::GenerateExt>,
     /// When the request was handed to the scheduler, set by the stage that
