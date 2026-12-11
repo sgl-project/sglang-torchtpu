@@ -169,8 +169,10 @@ class TpuOOTPlatform(TpuPlatform):
         # Pipeline configs validate the parallel layout here, in the launcher,
         # before any worker installs its runtime patches.
         from sglang_tpu.multimodal_gen import wan_animate_2
+        from sglang_tpu.multimodal_gen.minimax_h3 import image as minimax_h3_image
 
         wan_animate_2.install_config()
+        minimax_h3_image.install_config()
         # The compile warmup layerwise-offloads the DiT, which TPU cannot run.
         if (
             server_args.is_arg_explicitly_set("offload_during_compile")
