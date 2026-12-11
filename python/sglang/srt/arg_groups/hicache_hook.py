@@ -15,6 +15,7 @@ from sglang.srt.arg_groups.model_override_base import (
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.platforms import current_platform
+from sglang.srt.speculative.spec_registry import supports_hicache_dcp
 
 logger = logging.getLogger(__name__)
 
@@ -151,7 +152,7 @@ def resolve_hicache_dcp_compatibility(server_args: Any):
         raise NotImplementedError(
             "HiCache L3 with DCP does not support buffer_only host memory."
         )
-    draft_supported = cfg.speculative_algorithm in (None, "DSPARK", "DFLASH")
+    draft_supported = supports_hicache_dcp(cfg.speculative_algorithm, cfg)
     if not draft_supported and not _dsa_mtp_packs_into_dcp_host(server_args):
         raise NotImplementedError(
             "HiCache with --dcp-size > 1 only supports DSPARK and DFLASH "

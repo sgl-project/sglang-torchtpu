@@ -11,7 +11,7 @@ from jax.experimental.pallas import tpu as pltpu
 from sglang_tpu.kernels.index_selection.fp8.pages import (
     TOKENS_PER_ROW,
     WORD_BYTES,
-    page_rows,
+    cache_layout,
 )
 
 # Stage up to 128 touched pages, stopping at the sorted invalid-record tail.
@@ -33,10 +33,17 @@ def quantize_index_rows(values: jax.Array) -> tuple[jax.Array, jax.Array, jax.Ar
 
 
 def write_index_keys(
-    cache: jax.Array, records: jax.Array, keys: jax.Array
+    cache: jax.Array,
+    records: jax.Array,
+    keys: jax.Array,
+    *,
+    page_stride: int | None = None,
 ) -> jax.Array:
     """Quantize only new keys and update their slots; valid slots are unique."""
-    _, fields, _, page_size = cache.shape
+    head_dim = keys.shape[-1] if keys.ndim >= 2 else TOKENS_PER_ROW
+    _, fields, page_size, _, _ = cache_layout(
+        cache.shape, cache.dtype, page_stride=page_stride, head_dim=head_dim
+    )
     keys = keys.reshape(records.size, (fields - 1) * WORD_BYTES)
     quantized, scales, _ = quantize_index_rows(keys)
     bits = jax.lax.bitcast_convert_type(quantized, jnp.uint8).astype(jnp.uint32)
@@ -50,7 +57,13 @@ def write_index_keys(
         ),
         axis=1,
     )
-    return write_packed_pages(cache, records // page_size, records % page_size, values)
+    return write_packed_pages(
+        cache,
+        records // page_size,
+        records % page_size,
+        values,
+        page_stride=page_stride,
+    )
 
 
 def write_packed_pages(
@@ -59,13 +72,19 @@ def write_packed_pages(
     columns: jax.Array,
     values: jax.Array,
     *,
+    page_stride: int | None = None,
     interpret: bool = False,
 ) -> jax.Array:
     """Write int32 `values` [N, fields] at unique (page, column) slots; -1 skips."""
     count = values.shape[0]
     if not count:
         return cache
-    num_pages = cache.shape[0]
+    num_pages, _, _, _, _ = cache_layout(
+        cache.shape,
+        cache.dtype,
+        page_stride=page_stride,
+        head_dim=(values.shape[1] - 1) * WORD_BYTES,
+    )
     batch = min(count, PACKED_FP8_WRITE_BATCH)
     valid = (pages >= 0) & (pages < num_pages)
     pages, order = jax.lax.sort_key_val(
@@ -78,17 +97,31 @@ def write_packed_pages(
     values = jnp.pad(values.T, ((0, 0), (0, -count % TOKENS_PER_ROW)))
 
     return _write_sorted_packed_pages(
-        cache, pages, columns, values, count=count, interpret=interpret
+        cache,
+        pages,
+        columns,
+        values,
+        count=count,
+        page_stride=page_stride,
+        interpret=interpret,
     )
 
 
-def _write_sorted_packed_pages(cache, pages, columns, values, *, count, interpret):
-    num_pages, fields, _, page_size = cache.shape
-    rows, parts = page_rows(cache.shape), page_size // TOKENS_PER_ROW
+def _write_sorted_packed_pages(
+    cache, pages, columns, values, *, count, page_stride=None, interpret=False
+):
+    num_pages, fields, page_size, rows, row_stride = cache_layout(
+        cache.shape,
+        cache.dtype,
+        page_stride=page_stride,
+        head_dim=(values.shape[0] - 1) * WORD_BYTES,
+    )
+    parts = page_size // TOKENS_PER_ROW
     batch = min(count, PACKED_FP8_WRITE_BATCH)
 
     def kernel(page_ref, column_ref, value_ref, _, output, staged, sem):
-        words = output.bitcast(jnp.int32).reshape(num_pages * rows, TOKENS_PER_ROW)
+        raw = output if output.dtype == jnp.int32 else output.bitcast(jnp.int32)
+        words = raw.reshape(num_pages * row_stride, TOKENS_PER_ROW)
 
         def first(record):
             page = page_ref[record]
@@ -118,7 +151,7 @@ def _write_sorted_packed_pages(cache, pages, columns, values, *, count, interpre
 
                 @pl.when(first(record))
                 def _():
-                    hbm = words.at[pl.ds(page_ref[record] * rows, rows), :]
+                    hbm = words.at[pl.ds(page_ref[record] * row_stride, rows), :]
                     vmem = staged.at[slot]
                     src, dst = (vmem, hbm) if write else (hbm, vmem)
                     copy = pltpu.make_async_copy(src, dst, sem)

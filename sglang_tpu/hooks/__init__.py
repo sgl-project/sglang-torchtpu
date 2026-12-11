@@ -46,6 +46,7 @@ from sglang_tpu.hooks.encoder import (
     reject_encoder_dp,
 )
 from sglang_tpu.hooks.experimental_spec import hook_specs
+from sglang_tpu.hooks.expert_location import hook_specs as expert_location_hooks
 from sglang_tpu.hooks.glm5_next_vision import (
     attach_glm5_next_nextn_multimodal_forward,
     attach_glm5_next_vision_runner,
@@ -105,6 +106,10 @@ from sglang_tpu.hooks.pp_output_copy import (
     send_copied_outputs,
     send_copied_prefill_outputs,
 )
+from sglang_tpu.hooks.routed_experts_capture import (
+    device_cache_on_every_rank,
+    skip_readback_without_host_cache,
+)
 from sglang_tpu.hooks.row_select import concat_rows as concat_merged_rows
 from sglang_tpu.hooks.row_select import select_rows as select_kept_rows
 from sglang_tpu.hooks.scheduler import initialize_dense_moe_config
@@ -139,6 +144,16 @@ def _select_tpu_ep_local_runai_loader(result, load_config, model_config=None):
 # (target, hook, hook_type) triples.
 
 HOOKS: list[tuple] = [
+    (
+        "sglang.srt.state_capturer.base.BaseTopkCapturer.__init__",
+        device_cache_on_every_rank,
+        HookType.BEFORE,
+    ),
+    (
+        "sglang.srt.state_capturer.routed_experts.RoutedExpertsCapturer.on_forward_end",
+        skip_readback_without_host_cache,
+        HookType.AROUND,
+    ),
     (
         "sglang.srt.layers.attention.attention_registry.attn_backend_wrapper",
         inkling2_attn_backend,
@@ -538,6 +553,8 @@ if envs.SGLANG_TPU_ENABLE_TRUE_ON_POLICY.get():
 HOOKS.extend(dsv41_hooks())
 
 HOOKS.extend(moe_fused_ep_hooks())
+
+HOOKS.extend(expert_location_hooks())
 
 _registered = False
 

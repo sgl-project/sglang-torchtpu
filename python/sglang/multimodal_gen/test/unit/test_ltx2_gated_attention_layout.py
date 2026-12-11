@@ -37,6 +37,8 @@ class TestLtx2GatedAttentionLayout(unittest.TestCase):
                 attention_backend_config=None,
                 kv_gather_degree=1,
                 sp_split_auto=False,
+                # The TPU platform's worker init reads it when the device is set below.
+                pipeline_config=None,
             )
         )
         self.addCleanup(server_args_module.set_global_server_args, previous)

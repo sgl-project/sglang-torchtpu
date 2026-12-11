@@ -442,6 +442,21 @@ class TestMuseSparkPDPP8Recipe(unittest.TestCase):
                 parser.parse_args(argv)
 
 
+class TestQwen38MtpPDRecipe(unittest.TestCase):
+    RECIPE = "recipe/configs/qwen3_8_27b/pd_singlehost_mtp.py"
+
+    def test_decode_keeps_no_retraction_backup(self):
+        """The decode engine must start: TpuSpecWorker refuses a cpu_tensor backup
+        of the MTP draft's KV pool, which is also a TPU decode server's default."""
+        plan = plan_launch(
+            load_recipe(f"{self.RECIPE}:DECODE_CONFIG"),
+            inherited={"SGLANG_LAUNCHER_RANK": "0", "SGLANG_HOST_IP": "10.0.0.2"},
+        )
+        argv = _server_argv(plan.command)
+        flag = argv.index("--disaggregation-decode-retraction-backup")
+        self.assertEqual(argv[flag + 1], "none")
+
+
 class TestMuseSparkAgentXRecipe(unittest.TestCase):
     """Muse Spark Dec 2 AgentX TP8 configs parse cleanly through prepare_server_args
     and carry only canonical origin/main CLI flags and active env vars."""

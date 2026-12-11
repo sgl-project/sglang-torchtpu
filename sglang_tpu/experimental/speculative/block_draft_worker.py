@@ -60,7 +60,7 @@ class DraftSampling(msgspec.Struct, frozen=True):
     """Per-row draft sampling params, the TP sync and the hash_uniforms step.
 
     Called as a DraftSampler it samples one dense step from the TPU generator and
-    syncs it; DFlash2 instead walks its whole lattice on rng_step, unsynced.
+    syncs it; DFlash2 and DSpark instead walk their whole block on rng_step, unsynced.
     """
 
     temperatures: torch.Tensor
@@ -196,7 +196,7 @@ class TpuBlockDraftWorker(TpuDraftWorker):
     ) -> SampledDrafts:
         """Sampled [pbs, gamma] drafts and the [pbs, gamma, V] logits q was drawn from.
 
-        block_hidden is the [pbs, block_width, H] draft block output. The greedy
+        block_hidden is the flat [pbs * block_width, H] draft block output. The greedy
         drafts come from the draft graph itself (sample_draft_tokens_tpu).
         """
 

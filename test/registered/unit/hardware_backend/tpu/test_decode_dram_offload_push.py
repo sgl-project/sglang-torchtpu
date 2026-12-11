@@ -613,6 +613,9 @@ class TestPrefillPusherExtra(PrefillPusherFixture, CustomTestCase):
         self.replies[sent["seq"]] = False
         self.pusher.advance(serving=True)
         self.assertIn(sent["seq"], self.pusher._pushes)
+        self.mgr.cancel_unposted_sources.assert_called_once_with(
+            self.pusher._pushes[sent["seq"]].read_ids
+        )
         self.cache.evict_host(32, FULL)
         self.assertEqual(host_hit(self.cache, self.a), 8)
         self.host.transfer.complete("failed")
@@ -627,6 +630,9 @@ class TestPrefillPusherExtra(PrefillPusherFixture, CustomTestCase):
         with patch.object(prefill_dram_victim_pusher, "_ACK_TIMEOUT_S", -1):
             self.pusher.advance(serving=True)
         self.assertIn(sent["seq"], self.pusher._pushes)
+        self.mgr.cancel_unposted_sources.assert_called_once_with(
+            self.pusher._pushes[sent["seq"]].read_ids
+        )
         self.cache.evict_host(32, FULL)
         self.assertEqual(host_hit(self.cache, self.a), 8)
         self.host.transfer.complete("failed")

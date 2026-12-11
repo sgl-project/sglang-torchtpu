@@ -16,7 +16,7 @@ The behaviour being guarded here:
   * The TPU platform selects :class:`TpuFusedMHATokenToKVPool` for the RPA
     backends and the standard pool for flash and torch-native attention.
 
-These tests run on CPU (no torch_tpu / JAX needed) — they only exercise
+These tests run on CPU (no torch_tpu needed) — they only exercise
 the patch-and-dispatch glue.
 """
 
@@ -33,24 +33,38 @@ from sglang.test.test_utils import CustomTestCase
 
 class TestPallasBackendRegistration(CustomTestCase):
     """Both Pallas backends must be registered and resolve to distinct
-    factory classes that match the documented design. Registration happens
-    at attention_registry import time (same as ascend / intel_xpu)."""
+    factory classes that match the documented design. The TPU platform
+    registers them from init_backend()."""
 
     def test_both_backends_registered(self):
         from sglang.srt.layers.attention.attention_registry import (
             ATTENTION_BACKENDS,
+            DRAFT_ATTENTION_BACKENDS,
         )
+        from sglang.srt.layers.attention.vision import QKV_BACKEND_IMPL
+        from sglang_tpu.attention_pallas import TpuPallasAttnBackend
+        from sglang_tpu.attention_pallas_rpa_v3 import TpuPallasRpaV3AttnBackend
+        from sglang_tpu.tpu_platform import _register_attention_backends
 
-        self.assertIn("pallas_tpu_flash", ATTENTION_BACKENDS)
-        self.assertIn("pallas_tpu_rpa_v3", ATTENTION_BACKENDS)
-        self.assertTrue(callable(ATTENTION_BACKENDS["pallas_tpu_flash"]))
-        self.assertTrue(callable(ATTENTION_BACKENDS["pallas_tpu_rpa_v3"]))
-        # The two factories must be distinct — registering both names to the
-        # same factory would silently make the flag meaningless.
-        self.assertIsNot(
-            ATTENTION_BACKENDS["pallas_tpu_flash"],
-            ATTENTION_BACKENDS["pallas_tpu_rpa_v3"],
-        )
+        # Restore every registry the call fills, so later tests in this process
+        # still see what init_backend() has (not) registered.
+        with (
+            patch.dict(ATTENTION_BACKENDS),
+            patch.dict(DRAFT_ATTENTION_BACKENDS),
+            patch.dict(QKV_BACKEND_IMPL),
+        ):
+            _register_attention_backends()
+            # Distinct factories, each building its own class: registering
+            # both names to one factory would make the flag meaningless.
+            for name, backend_cls in (
+                ("pallas_tpu_flash", TpuPallasAttnBackend),
+                ("pallas_tpu_rpa_v3", TpuPallasRpaV3AttnBackend),
+            ):
+                with (
+                    self.subTest(backend=name),
+                    patch.object(backend_cls, "__init__", return_value=None),
+                ):
+                    self.assertIs(type(ATTENTION_BACKENDS[name]("runner")), backend_cls)
 
 
 class TestMHAKVPoolSelection(CustomTestCase):

@@ -3,19 +3,44 @@
 The offload moves full-attention KV (and a hybrid sliding-window model's last
 window) between the two roles' HiCache host pools, rank to rank. Anything it
 cannot move or agree on is refused here with the setting to change, at engine
-start on either role, before the transfer manager is built. A pair whose
-engines disagree fails its requests instead (the raiden channel,
-``raiden/dram_offload_channel.py``). Nothing degrades to "no offload" silently.
+start on either role, before the transfer manager is built. The registered
+transport handles per-request checks between peers.
 """
 
 from __future__ import annotations
 
 import inspect
-from typing import Any, List
+from typing import Any, List, NamedTuple
 
 from sglang_tpu.envs import envs as tpu_envs
 
 _SWITCH = tpu_envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM
+
+
+class HostTransport(NamedTuple):
+    """Startup requirements of a P/D backend that transfers host-cache pages."""
+
+    io_backend: str
+    decode_host_receive_threshold: float | None = None
+    shared_target_algorithms: tuple[str, ...] = ()
+
+
+_host_transports = {"raiden": HostTransport("raiden")}
+
+
+def register_host_transport(name: str, transport: HostTransport) -> None:
+    """Register a P/D backend that supplies the decode DRAM channel."""
+    if _host_transports.setdefault(name, transport) != transport:
+        raise ValueError(f"conflicting decode DRAM transport registration for {name}")
+
+
+def supports_host_speculation(backend: str, io_backend: str, algorithm: str) -> bool:
+    transport = _host_transports.get(backend)
+    return (
+        transport is not None
+        and io_backend == transport.io_backend
+        and algorithm in transport.shared_target_algorithms
+    )
 
 
 class UnsupportedDramOffloadConfig(ValueError):
@@ -49,6 +74,7 @@ def _problems(*, role: str, scheduler: Any) -> List[str]:
         get_memory,
         get_parallel,
     )
+    from sglang.srt.speculative.base_spec_worker import HiCacheDraftMode
 
     memory = get_memory()
     server_args = scheduler.server_args
@@ -62,10 +88,16 @@ def _problems(*, role: str, scheduler: Any) -> List[str]:
     # whose transfer manager would hold sliding-window or recurrent-state
     # tensors besides the full-attention KV.
     hybrid_swa = model_config.is_hybrid_swa
+    backend = server_args.disaggregation_transfer_backend
+    # An unknown backend is rejected below. Keep the full set of built-in
+    # diagnostics for that configuration, including the tpu-sync API probe.
+    transport = _host_transports.get(backend, _host_transports["raiden"])
+    check_raiden = backend == "raiden" or backend not in _host_transports
     requirements = [
         (
-            server_args.disaggregation_transfer_backend == "raiden",
-            "--disaggregation-transfer-backend must be raiden",
+            backend in _host_transports,
+            "--disaggregation-transfer-backend must be "
+            + " or ".join(_host_transports),
         ),
         (
             not server_args.disable_radix_cache,
@@ -92,8 +124,8 @@ def _problems(*, role: str, scheduler: Any) -> List[str]:
             "--enable-hierarchical-cache is required on both roles",
         ),
         (
-            memory.hicache_io_backend == "raiden",
-            "--hicache-io-backend must be raiden",
+            memory.hicache_io_backend == transport.io_backend,
+            f"--hicache-io-backend must be {transport.io_backend}",
         ),
         (
             memory.hicache_storage_backend is None,
@@ -113,7 +145,9 @@ def _problems(*, role: str, scheduler: Any) -> List[str]:
         ),
         (
             # A decode opts in to consume from a pipeline prefill with the env.
-            role != "decode" or not tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get(),
+            not check_raiden
+            or role != "decode"
+            or not tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get(),
             "the Raiden pipeline transfer is not supported "
             f"({tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.name} is set)",
         ),
@@ -126,8 +160,20 @@ def _problems(*, role: str, scheduler: Any) -> List[str]:
             "context parallelism is not supported",
         ),
         (
-            scheduler.spec_algorithm.is_none(),
-            "speculative decoding is not supported",
+            scheduler.spec_algorithm.is_none()
+            or (
+                not check_raiden
+                and supports_host_speculation(
+                    backend, memory.hicache_io_backend, scheduler.spec_algorithm.name
+                )
+                and scheduler.spec_algorithm.supports_pd_decode_swa_hicache()
+                and scheduler.draft_worker is not None
+                and scheduler.draft_worker.hicache_draft_plan.mode
+                == HiCacheDraftMode.NONE
+            ),
+            "speculative decoding is not supported"
+            if check_raiden
+            else "speculative decoding requires supported shared target KV without draft sidecars",
         ),
         (
             mambaish_config(model_config) is None,
@@ -150,7 +196,15 @@ def _problems(*, role: str, scheduler: Any) -> List[str]:
         ),
     ]
     problems = [reason for ok, reason in requirements if not ok]
-    missing = _missing_tpu_sync_host_api()
+    threshold = transport.decode_host_receive_threshold
+    if (
+        threshold is not None
+        and get_disagg().disaggregation_decode_host_receive_threshold != threshold
+    ):
+        problems.append(
+            f"{backend} RAM offload requires --disaggregation-decode-host-receive-threshold {threshold}"
+        )
+    missing = _missing_tpu_sync_host_api() if check_raiden else []
     if missing:
         problems.append(
             "the installed tpu-sync has no host-to-host read API (missing "

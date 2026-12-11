@@ -75,6 +75,19 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     piecewise_graph: bool = False
     hicache_device_kernels: bool = False
     supports_pynccl: bool = False
+    # Fork-local fields below; each default is today's non-TPU behaviour, so
+    # unlike the upstream fields some default to True.
+    # DP gather/scatter supports only equal per-rank blocks (DpPaddingMode.MAX_LEN).
+    uniform_dp_padding: bool = False
+    # Compiled programs must be identical on every rank; no rank-dependent branches.
+    rank_uniform_graphs: bool = False
+    # Device tensors can be sent point-to-point without a host copy.
+    device_p2p: bool = True
+    # Dynamo can trace raw torch.distributed (c10d functional) collectives.
+    traces_raw_collectives: bool = True
+    # maybe_compile leaves free-standing tensor helpers eager instead of
+    # torch.compile-ing them.
+    eager_helpers: bool = False
 
 
 class WeightUpdateReceiver:
@@ -159,6 +172,11 @@ class SRTPlatform(DeviceMixin):
     def get_default_speculative_draft_attention_backend(self, algorithm: str) -> str:
         """Return the default draft attention backend for an algorithm."""
         raise NotImplementedError
+
+    def get_default_vision_attention_backend(self) -> Optional[str]:
+        """Default multimodal (ViT) attention backend; None keeps the built-in
+        per-device choice in ``VisionAttention._determine_attention_backend``."""
+        return None
 
     def get_graph_runner_cls(self) -> Optional[type]:
         """Return the graph runner class, or None for the in-tree default.
@@ -509,6 +527,14 @@ class SRTPlatform(DeviceMixin):
     def pcp_ring_enabled(self) -> bool:
         """Whether prefill context parallelism runs in ring mode: the KV cache
         is striped like DCP over the attention cp group."""
+        return False
+
+    def dcp_draft_pool_uses_token_pages(self) -> bool:
+        """Whether a speculative draft's KV pool, which is unsharded and spans
+        the allocator's widened locs under decode context parallelism, pages
+        that space at ``page_size`` rather than ``page_size * attn_dcp_size``.
+        The pool then pads ``attn_dcp_size - 1`` extra pages for the allocator's
+        reserved widened page 0 (KVCacheConfigurator.pool_pad_tokens)."""
         return False
 
     def dcp_replicates_q_heads(self) -> bool:
