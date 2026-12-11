@@ -592,7 +592,8 @@ class TpuEnvs:
     SGLANG_TPU_PP_DYNAMIC_CHUNKS = EnvBool(True)
     SGLANG_TPU_PP_CHUNK_SLACK = EnvFloat(0.1)
     # Divisor multiplier for the per-step prefill share while the pending work is under
-    # one full step per stage; 1 spreads it over one step per stage, 2 over two.
+    # one full step per stage; 1 spreads it over one step per stage, 2 over two. After
+    # the work reaches a full step per stage, dips down to 3/4 of it keep one step per stage.
     SGLANG_TPU_PP_CHUNK_SPREAD = EnvFloat(2.0)
     # A fixed step target in ms, raised to the prefix-free top-bucket step when
     # that is slower; unset sizes it from the top bucket plus the slack. A fixed

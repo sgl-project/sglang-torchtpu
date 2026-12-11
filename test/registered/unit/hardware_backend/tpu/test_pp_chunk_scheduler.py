@@ -33,7 +33,7 @@ from sglang_tpu.pp_chunk_scheduler import (
     pending_step_limit,
     profile_and_install_cost_model,
 )
-from sglang_tpu.pp_chunks import StepCostModel
+from sglang_tpu.pp_chunks import StepCostModel, chunk_buckets
 
 
 @pytest.fixture(autouse=True)
@@ -121,6 +121,7 @@ def scheduler(
         last_mbs=list(last_mbs),
         tree_cache=Cache(matched, host, tail),
         _tpu_pp_cached_prefix={},
+        _tpu_pp_chunk_held=False,
     )
 
 
@@ -171,6 +172,51 @@ def test_spread_keeps_the_largest_step_from_one_full_step_per_stage():
     in_flight = [batch(16384) for _ in range(4)]
     sched = scheduler([req(65536)], mbs=in_flight, last_mbs=[None] * 4, spread=2.0)
     assert pending_step_limit(sched) == 16384
+
+
+def test_spread_holds_one_step_per_stage_through_a_dip_after_a_full_pipeline():
+    """After a full pipeline, a brief dip near saturation admits the larger chunk."""
+    in_flight = [batch(16384) for _ in range(4)] + [None] * 4
+    sched = scheduler([], mbs=in_flight, last_mbs=[None] * 8, spread=2.0)
+    # Every granule a bucket, as the profiled ladder has.
+    model = sched._tpu_pp_chunk_cost = StepCostModel(
+        chunk_buckets(16384, 2048) + [16384],
+        {x: 10.0 for x in chunk_buckets(16384, 2048) + [16384]},
+        0.0,
+        11.0,
+        2048,
+    )
+
+    def step(*tokens):
+        """Limit and admitted chunk with ``tokens`` waiting beside 64K in flight."""
+        sched.waiting_queue = [req(n, rid=str(i)) for i, n in enumerate(tokens)]
+        limit = pending_step_limit(sched)
+        return limit, model.chunk(0, 16384, 0, 0.0, 0.0, limit)
+
+    dip = (16384,) * 3  # 112K = 7/8 of a full pipeline (128K)
+    assert step(*dip) == (8192, 8192)  # not reached yet: the spread's split
+    assert step(*(16384,) * 4) == (16384, 16384)
+    assert step(*dip) == (14336, 14336)  # one step per stage, not 8192
+    assert step(32768) == (12288, 12288)  # 96K, exactly 3/4
+    assert step(30720) == (6144, 6144)  # 94K, under 3/4: released
+    assert step(*dip) == (8192, 8192)
+
+
+@pytest.mark.parametrize("drained", ["empty", "processed", "decode"])
+def test_spread_hold_releases_once_no_prefill_is_in_flight(drained):
+    """A prompt arriving after the pipeline's prefills have all been processed
+    splits by the spread, however full the pipeline was before."""
+    in_flight = [batch(16384) for _ in range(8)]
+    sched = scheduler([], mbs=in_flight, last_mbs=[None] * 8, spread=2.0)
+    assert pending_step_limit(sched) == 16384
+    if drained == "empty":
+        sched.mbs = [None] * 8
+    elif drained == "processed":
+        sched.last_mbs = list(in_flight)
+    else:
+        sched.mbs = [batch(64, mode=ForwardMode.DECODE) for _ in range(8)]
+    sched.waiting_queue = [req(114688)]  # 7/8 of a full pipeline
+    assert pending_step_limit(sched) == 8192
 
 
 def test_full_step_is_the_admission_cap_not_a_padding_bucket():
@@ -616,6 +662,7 @@ def _install_profiled_models(
             profile_and_install_cost_model(scheduler)
         models.append(scheduler._tpu_pp_chunk_cost)
         assert scheduler._tpu_pp_chunk_spread == spread
+        assert scheduler._tpu_pp_chunk_held is False
     return NS(models=models, scheduler=scheduler, policy=policy, env=env)
 
 
