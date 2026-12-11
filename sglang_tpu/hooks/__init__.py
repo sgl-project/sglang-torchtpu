@@ -25,6 +25,7 @@ from sglang_tpu.hooks.dflash_mla import (
     dflash_mla_head_dims,
     select_dflash_mla_attention,
 )
+from sglang_tpu.hooks.dllm import hook_specs as dllm_hooks
 from sglang_tpu.hooks.draft_kv_pool import (
     attach_unified_draft_kv_pool,
     bind_unified_swa_draft_host_pool,
@@ -544,6 +545,8 @@ HOOKS.extend(moe_fused_ep_hooks())
 HOOKS.extend(expert_location_hooks())
 
 HOOKS.extend(llada2_hooks())
+
+HOOKS.extend(dllm_hooks())
 
 _registered = False
 
