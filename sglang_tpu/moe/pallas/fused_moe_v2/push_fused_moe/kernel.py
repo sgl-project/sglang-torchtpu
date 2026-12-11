@@ -2750,7 +2750,8 @@ def _build_combine_fs_kernel(
             ),
             grid=(),
         ),
-        out_shape=jax.ShapeDtypeStruct((t_local, hidden), out_dtype),
+        # The output is DMA'd as HBM: pinned, so XLA cannot place it in VMEM.
+        out_shape=pltpu.HBM((t_local, hidden), out_dtype),
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=host.vmem_limit(), disable_bounds_checks=True
         ),
@@ -2761,13 +2762,18 @@ def _build_combine_fs_kernel(
         # Every table flattens TOKEN-major, like v2's combine. pos rides
         # scalar prefetch for the first lead chunks' rows and HBM for the rest.
         pos = pos.astype(jnp.int32).reshape(-1)
-        return call(
-            pos,
-            arrival_scales.astype(jnp.float32).reshape(-1),
+        tables = (
             pos,
             scl.astype(jnp.int32).reshape(-1),
             topk_weights.astype(jnp.float32).reshape(-1),
             arrivals,
+        )
+        # The kernel DMAs every table as HBM: unpinned, XLA may move one into
+        # VMEM (BoundsCheck on dma.hbm_to_vmem, Perf Lab A-417).
+        return call(
+            pos,
+            arrival_scales.astype(jnp.float32).reshape(-1),
+            *(pltpu.with_memory_space_constraint(a, pltpu.HBM) for a in tables),
         )
 
     return fn
@@ -3017,7 +3023,8 @@ def _build_combine_fs_fold_kernel(
             ),
             grid=(),
         ),
-        out_shape=jax.ShapeDtypeStruct((t_local, hidden), out_dtype),
+        # The output is DMA'd as HBM: pinned, so XLA cannot place it in VMEM.
+        out_shape=pltpu.HBM((t_local, hidden), out_dtype),
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=host.vmem_limit(), disable_bounds_checks=True
         ),
@@ -3044,9 +3051,13 @@ def _build_combine_fs_fold_kernel(
             scl_table = flat(scl, jnp.int32)
             sp = (pos, scales)
         tables = (pos, scl_table, flat(topk_weights, jnp.float32), arrivals)
+        # The kernel DMAs every table (and the addend) as HBM: unpinned, XLA may
+        # move one into VMEM (BoundsCheck on dma.hbm_to_vmem, Perf Lab A-417).
+        hbm_in = tables + ((addend,) if fold else ())
+        hbm_in = tuple(pltpu.with_memory_space_constraint(a, pltpu.HBM) for a in hbm_in)
         if not fold:
-            return call(*sp, *tables)
-        return call(*sp, keep.astype(jnp.int32).reshape(-1), *tables, addend)
+            return call(*sp, *hbm_in)
+        return call(*sp, keep.astype(jnp.int32).reshape(-1), *hbm_in)
 
     fn.smem_bytes = lambda scales_size: (
         4
