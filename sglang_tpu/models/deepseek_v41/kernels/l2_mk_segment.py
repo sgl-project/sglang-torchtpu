@@ -780,7 +780,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                     for r in range(t):
                         tpos = jnp.where(tok == r, sc("pos", r), tpos)
                     own = (tok // ROWS_PER_REQUEST == k) & (tok < t)
-                    hit = own & (tpos - anchor == key_col)  # [256, g]
+                    hit = own & (tpos == key_col)  # [256, g]: token t's kv row at window row pos_t - anchor
                     over = jnp.dot(hit.astype(bf16), R["kvr"][...], preferred_element_type=f32).astype(bf16)
                     win = jnp.where(jnp.any(hit, axis=1, keepdims=True), over, win)
                 rows8 = ROWS_PER_REQUEST * HEADS_LOCAL
