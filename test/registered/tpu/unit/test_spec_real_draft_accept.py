@@ -1,12 +1,13 @@
 """TPU lowering of the real-draft-token accept and the vocab-shard argmax, under direct compile."""
 
+import os
 import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
-from torch_tpu._internal import execution_mode
+import torch_tpu  # noqa: F401
 
 from sglang.srt.compilation import compiled_op as compiled_op_module
 from sglang.srt.compilation.compiled_op import compiled_op
@@ -67,7 +68,7 @@ def test_compiled_accept_and_shard_argmax_match_eager_argmax(bs):
     live = torch.arange(bs) < max(bs - 1, 1)
     inputs = [t.to("tpu") for t in (logits, drafts, forced, num_verify, seq_lens, live)]
     with (
-        execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_NEVER),
+        torch.tpu.set_eager_mode(torch.tpu.EagerMode.DEFER_NEVER),
         envs.SGLANG_ENABLE_TORCH_COMPILE.override(True),
         patch.object(
             compiled_op_module,
@@ -85,4 +86,9 @@ def test_compiled_accept_and_shard_argmax_match_eager_argmax(bs):
 
 
 if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))
+    # Skip libtpu atexit teardown after direct_compile tests pass (avoids SIGSEGV
+    # when PJRT shuts down before module-level compiled_op caches are freed).
+    rc = int(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(rc)
