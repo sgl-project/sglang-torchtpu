@@ -43,6 +43,7 @@ from sglang_tpu.top_k import (
     PallasDistributedTopKConfig,
     PallasDistributedTopKNegotiation,
     TpuVocabShard,
+    distributed_argmax,
     distributed_argmax_layout,
     distributed_tpu_top_k,
     local_argmax_pairs,
