@@ -532,6 +532,8 @@ def _prefix_call(
         kv_info_ref, q_ref, k_ref, v_ref, o_ref, lse_ref, qs_ref, m_ref, l_ref, acc_ref
     ):
         real = jnp.minimum(kv_info_ref[1], kv_seq)
+        # Read here, not in a pl.when region (see _step_call).
+        i = pl.program_id(1)
         # q * scale as bf16 hi + lo against [k, k] (K = 256, scaled scores),
         # written to the carry: the resume step multiplies with it too.
         qc = q_ref[...].astype(float32) * qk_scale
@@ -584,6 +586,10 @@ def _prefix_call(
         )
         l, o = pv(jnp.exp2(qk - m), v, keep)
         ok = l < limit
+        if q_seq % block_q:
+            # Stale VMEM columns past q_seq never send the block to the redo.
+            cols = i * block_q + lax.broadcasted_iota(jnp.int32, ok.shape, 1)
+            ok = ok | (cols >= q_seq)
         finish(m, l, o)
 
         # A column past the limit (or NaN): redo the block exactly, a rolled
@@ -664,7 +670,8 @@ def ring_step(q, k, v, kv_info, out_prev, lse_prev, scale):
     (rows [lse, offset]) and, from the prefix kernel, q * scale * log2(e) as
     bf16 hi | lo ``[B, H, S, 2D]``. The resumed step takes them as ``(out_prev,
     lse_prev)`` and returns the float32 output ``[B, H, S, D]`` and its base-2
-    log-sum-exp.
+    log-sum-exp. Every lse sums the bf16-truncated probabilities, so it is up to
+    0.011 low: exact within a pair, not for merging with another kernel's step.
     """
     batch, heads, q_seq, head_dim = q.shape
     dims = dict(num_rows=batch * heads, heads=heads, kv_heads=k.shape[1])

@@ -175,6 +175,27 @@ class TestLazySteps(CustomTestCase):
             seq=1152, prefix=4608, prefix_real=4500, target_kv=1152, target_real=1152
         )
 
+    def test_ragged_query_block_keeps_the_one_pass_prefix(self):
+        # The last query block reads stale rows past the sequence (NaN in
+        # interpret mode); they must not send it to the exact loop. The one pass
+        # leaves the offset above every real row's log-sum-exp, the loop (offset
+        # = running max) at or below it.
+        info = jnp.array([_RANK * _HEADS, 300], jnp.int32)
+        # 1000: one 1024-row block; 6896 (1328x1328): one of 6912; 16752
+        # (2528x1696): three of 5632.
+        for seq in (1000, 6896, 16752):
+            with self.subTest(seq=seq):
+                q, kp, vp, _, _ = (
+                    jnp.asarray(a, jnp.bfloat16)
+                    for a in _inputs(seq, 512, 1, seed=seq + 512)
+                )
+                with jax.default_device(jax.devices("cpu")[0]):
+                    _, (carry, _) = lazy_attention.ring_step(
+                        q, kp, vp, info, None, None, _SCALE
+                    )
+                lse, offset = np.asarray(carry[0, :, 0]), np.asarray(carry[0, :, 1])
+                self.assertGreater((offset - lse).min(), 0.0)
+
     def test_every_fast_block_redone_exactly(self):
         # Any positive chunk sum overflows: the prefix kernel redoes every
         # column, every fast block or sub-chunk of the target step is redone
