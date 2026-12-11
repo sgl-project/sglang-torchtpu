@@ -18,6 +18,7 @@ torch_tpu would, and the kernel by dsv41_fused_ep_reference.reference_moe
 
 import functools
 import os
+import pickle
 import sys
 from types import SimpleNamespace
 
@@ -64,6 +65,7 @@ from sglang.srt.eplb.expert_location import (  # noqa: E402
     get_global_expert_location_metadata,
     set_global_expert_location_metadata,
 )
+from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 from sglang_tpu.models.deepseek_v41 import fused_ep_op as op_mod  # noqa: E402
 from sglang_tpu.moe import fused_ep as core  # noqa: E402
 
@@ -321,7 +323,12 @@ class _Exported:
         self.calls.append(args)
         if self.mesh.shape["ep"] != 1:
             # Several emulated ranks: collect, run the body once afterwards.
-            return torch.zeros_like(args[0])
+            out = torch.zeros_like(args[0])
+            if len(self.out_specs) == 1:
+                return out
+            # A load op also returns rows per slot (w1 is one rank's shard).
+            slots = int(args[2].shape[0]) * self.mesh.shape["ep"]
+            return out, torch.zeros(slots, dtype=torch.int32)
         (out,) = [self.fn(*_global_args([args], self.in_specs, self.mesh))]
         return _to_torch(out)
 
@@ -366,7 +373,16 @@ class ReferenceKernel:
         self.calls = []
 
     def __call__(self, x, w1, w2, w1_scale, w2_scale, gating, **kw):
-        self.calls.append(dict(kw, w1=w1, w2=w2, w1_scale=w1_scale, w2_scale=w2_scale))
+        self.calls.append(
+            dict(
+                kw,
+                w1=w1,
+                w2=w2,
+                w1_scale=w1_scale,
+                w2_scale=w2_scale,
+                gating=gating,
+            )
+        )
         w1_logical = ref.dequantize_kernel_layout(w1, w1_scale)
         w2_logical = ref.dequantize_kernel_layout(w2, w2_scale)
         expert_slot = kw.get("expert_slot")
@@ -394,7 +410,31 @@ class ReferenceKernel:
             routed_scaling_factor=kw["routed_scaling_factor"],
             logical_intermediate_size=kw["logical_intermediate_size"],
         )
-        return out.astype(x.dtype)
+        out = out.astype(x.dtype)
+        if kw.get("expert_load") is None:
+            return out
+        return out, self._add_load(kw["expert_load"], gating, kw)
+
+    @staticmethod
+    def _add_load(expert_load, gating, kw):
+        """``expert_load`` plus the rows each slot gets: a row of expert e goes
+        to the (row mod copies)-th listed slot of e, padding rows to none."""
+        _, ids, valid = ref.route(
+            gating,
+            kw["score_bias"],
+            topk=kw["topk"],
+            renormalize=kw["renormalize"],
+            routed_scaling_factor=kw["routed_scaling_factor"],
+        )
+        table = np.asarray(kw["expert_slot"])
+        load = np.array(expert_load)
+        for row, (row_ids, real) in enumerate(zip(np.asarray(ids), np.asarray(valid))):
+            if not real[0]:
+                continue
+            for expert in row_ids:
+                slots = table[expert][table[expert] >= 0]
+                load[slots[row % len(slots)]] += 1
+        return jnp.asarray(load, jnp.int32)
 
 
 class MaxLen:
@@ -428,15 +468,18 @@ def _rank_orders(spec):
     return [row[:half], row[half:]]
 
 
-def _prepare(moe, rank=0):
+def _prepare(moe, rank=0, **kwargs):
     with op_mod.kernel_override(None):
-        return prepare_layer(moe, ep=2, ep_rank=rank, multimodal_enabled=False)
+        return prepare_layer(
+            moe, ep=2, ep_rank=rank, multimodal_enabled=False, **kwargs
+        )
 
 
-def _two_rank_outputs(cpu_op, gmm, gate, shared, *, orders=None):
+def _two_rank_outputs(cpu_op, gmm, gate, shared, *, orders=None, record_load=False):
     """Both EP ranks' fused outputs for fixed inputs, emulated in one process.
     ``orders`` gives each rank's logical experts in slot order (a placed layer),
-    None the logical halves."""
+    None the logical halves. With ``record_load`` the layers run the ``_load``
+    op and the result's ``load`` is its rows per slot."""
     kernel = ReferenceKernel()
     g = torch.Generator().manual_seed(21)
     t_local, real = 8, [6, 8]
@@ -448,8 +491,15 @@ def _two_rank_outputs(cpu_op, gmm, gate, shared, *, orders=None):
                 moe = _moe(gmm, gate, shared, first=2 * rank, count=2)
             else:
                 moe = _placed_moe(gmm, gate, shared, orders[rank])
-            assert prepare_layer(moe, ep=2, ep_rank=rank, multimodal_enabled=False)
+            assert prepare_layer(
+                moe,
+                ep=2,
+                ep_rank=rank,
+                multimodal_enabled=False,
+                record_load=record_load,
+            )
             fb = SimpleNamespace(
+                forward_mode=ForwardMode.DECODE,
                 num_token_non_padded=torch.tensor(real[rank], dtype=torch.int32),
                 global_num_tokens_cpu=[t_local, t_local],
                 dp_padding_mode=MaxLen(),
@@ -458,13 +508,20 @@ def _two_rank_outputs(cpu_op, gmm, gate, shared, *, orders=None):
             outs.append(forward(xs[rank], fb, input_ids=None))
             moes.append(moe)
         exported = cpu_op[-1]
-        routed = _to_torch(
-            exported.fn(*_global_args(exported.calls, exported.in_specs, exported.mesh))
+        result = exported.fn(
+            *_global_args(exported.calls, exported.in_specs, exported.mesh)
         )
+        load = None
+        if record_load:
+            result, load = result
+            load = _to_torch(load)
+        routed = _to_torch(result)
     fused = torch.cat(
         [routed[r * t_local : (r + 1) * t_local] + outs[r] for r in range(2)]
     )
-    return fused, SimpleNamespace(kernel=kernel, exported=exported, moes=moes)
+    return fused, SimpleNamespace(
+        kernel=kernel, exported=exported, moes=moes, load=load
+    )
 
 
 @pytest.mark.parametrize("case", list(CASES))
@@ -574,6 +631,157 @@ def test_incomplete_table_is_refused_before_any_conversion(no_op_build):
         _prepare(moe)
     assert not getattr(moe, op_mod.READY_ATTR, False)
     assert moe.experts.w13_weight.numel() > 0  # nothing was converted
+
+
+# --------------------------------------------------------------------------- #
+# The `_load` op: the rows each physical slot gets, for the expert distribution
+# recorder.
+# --------------------------------------------------------------------------- #
+PLACED_KEY = (2, TOPK, True, SCALE, I, "ep", "all_gather", (), 0, True)
+LOAD_KEY = PLACED_KEY + (True,)
+
+
+def test_load_op_name():
+    assert op_mod._op_name(*LOAD_KEY).endswith("_placed_load")
+    assert op_mod._op_name(*LOAD_KEY) != op_mod._op_name(*PLACED_KEY)
+    assert op_mod._op_name(*PLACED_KEY[:9]) == NAME_EP2
+
+
+def test_load_op_without_slot_table_is_refused(cpu_op):
+    with op_mod.kernel_override(None):
+        with pytest.raises(ValueError, match="load op is a placed op"):
+            op_mod._get_op(2, TOPK, True, SCALE, I, load=True)
+
+
+@pytest.mark.parametrize("placed", [False, True])
+def test_record_load_gives_only_a_placed_layer_the_load_key(no_op_build, placed):
+    spec = CASES["replica-last-slot"]
+    publish(spec["layout"])
+    gate, shared = _parts(torch.float32)
+    gmm = _gmm_prepared(E, H, IP)
+    if placed:
+        moe = _placed_moe(gmm, gate, shared, _rank_orders(spec)[0])
+    else:
+        moe = _moe(gmm, gate, shared, count=2)
+    assert not op_mod.returns_load(moe)
+    assert _prepare(moe, record_load=True)
+    assert getattr(moe, op_mod._KEY_ATTR) == (LOAD_KEY if placed else PLACED_KEY[:9])
+    assert op_mod.returns_load(moe) == placed
+
+
+@pytest.mark.parametrize("case", list(CASES))
+def test_load_op_keeps_the_output_and_counts_rows_per_slot(cpu_op, monkeypatch, case):
+    """The `_load` op returns the placed op's output bit for bit, plus rows per
+    slot: every real row once per top-k expert, none for padding rows, and the
+    slots of a logical expert add up to the reference router's count for it."""
+    spec = CASES[case]
+    gmm = _gmm_prepared(E, H, IP)
+    gate, shared = _parts(torch.float32, seed=4)
+    publish(spec["layout"])
+    orders = _rank_orders(spec)
+    want, _ = _two_rank_outputs(cpu_op, gmm, gate, shared, orders=orders)
+    recorded = []
+    monkeypatch.setattr(
+        op_mod, "record_expert_load", lambda load, layer_id: recorded.append(layer_id)
+    )
+    got, loaded = _two_rank_outputs(
+        cpu_op, gmm, gate, shared, orders=orders, record_load=True
+    )
+    np.testing.assert_array_equal(_bits(got.numpy()), _bits(want.numpy()))
+    assert loaded.exported.name == NAME_EP2 + "_placed_load"
+    assert recorded == [0, 0]  # each rank hands its layer's load to the recorder
+
+    (call,) = loaded.kernel.calls
+    _, ids, valid = ref.route(
+        call["gating"],
+        call["score_bias"],
+        topk=TOPK,
+        renormalize=True,
+        routed_scaling_factor=SCALE,
+    )
+    real_rows = np.asarray(valid)[:, 0]
+    assert real_rows.sum() == 14 < len(real_rows)  # 6 + 8 real rows, two padding
+    per_expert = np.bincount(np.asarray(ids)[real_rows].ravel(), minlength=E)
+    load, table = loaded.load.numpy(), np.asarray(spec["table"])
+    assert load.dtype == np.int32 and load.shape == (len(spec["layout"][0]),)
+    assert load.sum() == real_rows.sum() * TOPK
+    for expert in range(E):
+        slots = table[expert][table[expert] >= 0]
+        assert load[slots].sum() == per_expert[expert]
+
+
+@pytest.mark.parametrize(
+    "mode, count_live_requests, want",
+    [
+        (ForwardMode.TARGET_VERIFY, False, 12),  # the bucket's rows, as served
+        (ForwardMode.TARGET_VERIFY, True, 6),  # 2 live requests x 3 rows
+        (ForwardMode.DECODE, True, 12),  # only a verify batch is counted by request
+    ],
+)
+def test_verify_rows_of_padded_requests_are_not_real(mode, count_live_requests, want):
+    fb = SimpleNamespace(
+        forward_mode=mode,
+        # Bucket of 4 requests, pool row 0 marks the two padded ones.
+        req_pool_indices=torch.tensor([5, 3, 0, 0]),
+        spec_info=SimpleNamespace(draft_token_num=3),
+        num_token_non_padded=torch.tensor(12, dtype=torch.int32),
+    )
+    got = op_mod.real_row_count(fb, count_live_requests=count_live_requests)
+    assert int(got) == want
+
+
+def test_recorder_refuses_a_layer_that_keeps_gmm_v2(no_op_build, monkeypatch):
+    """The recorder is fed by the prepared layers' kernel counts: a layer that
+    loads by the expert location and keeps gmm_v2 (hash-routed) is refused."""
+    spec = CASES["replica-last-slot"]
+    publish(spec["layout"])
+    gate, shared = _parts(torch.float32)
+    hashed = _placed_moe(_gmm_prepared(E, H, IP), gate, shared, _rank_orders(spec)[0])
+    hashed.is_hash = True
+    model = torch.nn.ModuleList([hashed])
+    moe_args = SimpleNamespace(expert_distribution_recorder_mode="stat")
+    context = "sglang.srt.runtime_context."
+    monkeypatch.setattr(
+        context + "get_parallel",
+        lambda: SimpleNamespace(moe_ep_size=2, moe_ep_rank=0),
+    )
+    monkeypatch.setattr(context + "get_exec", lambda: SimpleNamespace(moe=moe_args))
+    monkeypatch.setattr("sglang.srt.layers.moe.get_moe_a2a_backend", lambda: None)
+    monkeypatch.setattr(op_mod, "unmet_global_requirements", lambda *a, **k: [])
+    with pytest.raises(ValueError, match="keep gmm_v2, and the recorder is only"):
+        op_mod.prepare_model_for_fused_ep(model, impl=IMPL_V2)
+    moe_args.expert_distribution_recorder_mode = None
+    assert op_mod.prepare_model_for_fused_ep(model, impl=IMPL_V2) == 0
+
+
+def test_load_reaches_the_recorder_through_a_direct_compile_callback(monkeypatch):
+    """``record_expert_load`` registers one callback for the tensor, with a
+    factory that shared compilation can pickle and the lowered-graph store can
+    keep; outside a direct-compile trace it refuses."""
+    pytest.importorskip("torch_tpu")
+    from sglang_tpu.compilation import direct_compile
+    from sglang_tpu.compilation import lowered_graph_cache as cache
+
+    monkeypatch.setattr(
+        "sglang.srt.runtime_context.get_parallel",
+        lambda: SimpleNamespace(moe_ep_size=2, moe_ep_rank=0),
+    )
+    load = torch.zeros(4, dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="no direct-compile trace"):
+        core.record_expert_load(load, 3)
+    with direct_compile._collect_callbacks() as inserted:
+        core.record_expert_load(load, 3)
+    (entry,) = inserted
+    assert entry.tensor is load
+    factory = entry.callback_factory
+    stored = cache.decode_callback_factory(cache.encode_callback_factory(factory))
+    # functools.partial has no __eq__: compare its parts.
+    for copy in (factory, pickle.loads(pickle.dumps(factory)), stored):
+        assert (copy.func, copy.args, copy.keywords) == (
+            core.expert_load_recorder,
+            (3,),
+            {},
+        )
 
 
 if __name__ == "__main__":

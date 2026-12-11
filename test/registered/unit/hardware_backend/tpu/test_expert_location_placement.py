@@ -7,6 +7,7 @@ rule they use. The op itself is covered by test_dsv41_fused_ep_expert_location.p
 """
 
 import contextlib
+import inspect
 import random
 import sys
 from types import SimpleNamespace
@@ -21,6 +22,7 @@ from sglang.srt.model_loader.loader import RunaiModelStreamerLoader
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang_tpu import ep_local_expert_reader as reader
 from sglang_tpu import ep_weight_shard as shard
+from sglang_tpu.hooks import expert_distribution as distribution_hook
 from sglang_tpu.hooks import expert_location as location_hook
 from sglang_tpu.models.deepseek_v41 import loader as dsv41_loader
 from sglang_tpu.moe import fused_ep
@@ -47,6 +49,7 @@ def _admission_args(**moe_args):
         ep_dispatch_algorithm=None,
         ep_num_redundant_experts=0,
         expert_distribution_recorder_mode=None,
+        expert_distribution_recorder_buffer_size=1000,
         init_expert_location="trivial",
     )
     values.update(moe_args)
@@ -107,6 +110,114 @@ def test_static_location_needs_the_flag():
         fused_ep.unmet_global_requirements(*args, require_trivial_expert_location=False)
         == []
     )
+
+
+def test_recorder_mode_needs_the_flag():
+    args = _admission_args(expert_distribution_recorder_mode="stat")
+    (unmet,) = fused_ep.unmet_global_requirements(*args)
+    assert unmet.startswith("--expert-distribution-recorder-mode unset")
+    assert fused_ep.unmet_global_requirements(*args, records_expert_load=True) == []
+
+
+@pytest.mark.parametrize(
+    "moe_args, prefix",
+    [
+        *[
+            (
+                {"expert_distribution_recorder_mode": mode},
+                "--expert-distribution-recorder-mode stat or unset",
+            )
+            for mode in ("stat_approx", "per_pass", "per_token")
+        ],
+        (
+            {
+                "expert_distribution_recorder_mode": "stat",
+                "expert_distribution_recorder_buffer_size": -1,
+            },
+            "--expert-distribution-recorder-buffer-size not negative",
+        ),
+    ],
+)
+def test_recording_load_refuses_other_modes_and_the_unbounded_buffer(moe_args, prefix):
+    args = _admission_args(**moe_args)
+    (unmet,) = fused_ep.unmet_global_requirements(*args, records_expert_load=True)
+    assert unmet.startswith(prefix)
+
+
+def test_routed_experts_capture_is_refused_even_when_recording_load():
+    parallel, exec_ctx, a2a = _admission_args(expert_distribution_recorder_mode="stat")
+    exec_ctx.features.enable_return_routed_experts = True
+    (unmet,) = fused_ep.unmet_global_requirements(
+        parallel, exec_ctx, a2a, records_expert_load=True
+    )
+    assert unmet.startswith("--enable-return-routed-experts off")
+
+
+# --------------------------------------------------------------------------- #
+# Expert distribution recorder callback.
+# --------------------------------------------------------------------------- #
+LOAD = torch.tensor([5, 0, 3, 7, 1, 2], dtype=torch.int32)  # EP 2: three slots each
+
+
+def _recorder(recording):
+    """SGLang's recorder over one ``stat`` gatherer with a ``[5 layers, 6
+    slots]`` counter, built without a server as
+    ``test_expert_distribution_disabled_pass.py`` builds it. Returns the
+    recorder and the counter."""
+    from sglang.srt.eplb import expert_distribution
+    from sglang.srt.utils import Withable
+
+    gatherer_cls = expert_distribution._SelectExpertsSinglePassGatherer
+    recorder_cls = expert_distribution._ExpertDistributionRecorderReal
+    gatherer = gatherer_cls.__new__(gatherer_cls)
+    gatherer._data = torch.zeros(5, 6, dtype=torch.int32)
+    recorder = recorder_cls.__new__(recorder_cls)
+    recorder._recording = recording
+    recorder._disable_all = False
+    recorder._record_current_pass = True
+    recorder._single_pass_gatherers = {
+        expert_distribution._SINGLE_PASS_GATHERER_KEY_PRIMARY: gatherer
+    }
+    recorder._current_layer_idx = Withable()
+    return recorder, gatherer._data
+
+
+def _calls(recorder, ep_rank, times, disabled=False):
+    """Build layer 3's callback on ``ep_rank`` and call it ``times`` times,
+    inside a region the recorder disables when ``disabled``."""
+    region = recorder.disable_this_region() if disabled else contextlib.nullcontext()
+    with (
+        patch(
+            "sglang.srt.runtime_context.get_parallel",
+            return_value=SimpleNamespace(moe_ep_rank=ep_rank, moe_ep_size=2),
+        ),
+        patch(
+            "sglang.srt.eplb.expert_distribution.get_global_expert_distribution_recorder",
+            return_value=recorder,
+        ),
+        region,
+    ):
+        callback = fused_ep.expert_load_recorder(3)
+        for _ in range(times):
+            callback(LOAD)
+
+
+@pytest.mark.parametrize("recording, disabled", [(False, False), (True, True)])
+def test_recorder_callback_adds_nothing_unless_the_recorder_takes_counts(
+    recording, disabled
+):
+    recorder, counts = _recorder(recording)
+    _calls(recorder, 0, 1, disabled=disabled)
+    assert not counts.any()
+
+
+@pytest.mark.parametrize("ep_rank", [0, 1])
+def test_recorder_callback_adds_this_ranks_slice_of_its_layer(ep_rank):
+    recorder, counts = _recorder(recording=True)
+    _calls(recorder, ep_rank, 2)
+    want = torch.zeros(5, 6, dtype=torch.int32)
+    want[3, ep_rank * 3 : (ep_rank + 1) * 3] = 2 * LOAD.reshape(2, -1)[ep_rank]
+    assert torch.equal(counts, want)
 
 
 # --------------------------------------------------------------------------- #
@@ -470,6 +581,93 @@ def test_hook_is_registered_around_the_core_function():
     assert callable(getattr(expert_location, _TABLE_TARGET.rsplit(".", 1)[1]))
     entries = [(hook, kind) for target, hook, kind in HOOKS if target == _TABLE_TARGET]
     assert entries == [(_TABLE_HOOK, HookType.AROUND)]
+
+
+# --------------------------------------------------------------------------- #
+# The recorder hooks keep core off the two functions torch.tpu does not have,
+# and off a write TorchTPU compiles once per index.
+# --------------------------------------------------------------------------- #
+_RECORDER = "sglang.srt.eplb.expert_distribution."
+
+
+@pytest.mark.parametrize(
+    "recording, disabled, want",
+    [(False, False, False), (True, False, True), (True, True, False)],
+)
+def test_recorder_hook_is_off_unless_recording(recording, disabled, want):
+    from sglang.srt.eplb.expert_distribution import _ExpertDistributionRecorderReal
+
+    recorder = SimpleNamespace(
+        recording=recording,
+        _recording=recording,
+        _disable_all=disabled,
+        _record_current_pass=True,
+    )
+    core_hook_enabled = _ExpertDistributionRecorderReal._hook_enabled
+    # Core must not get as far as asking the device module.
+    with patch("torch.get_device_module", side_effect=AssertionError):
+        got = distribution_hook.hook_enabled_only_while_recording(
+            core_hook_enabled, recorder
+        )
+    assert got is want
+
+
+def test_dump_hook_skips_the_device_cache_release():
+    from sglang.srt.eplb.expert_distribution import _StatAccumulator
+
+    # The flag the hook clears is the one core checks before empty_cache().
+    assert "if self._first_dump:" in inspect.getsource(_StatAccumulator.dump)
+    accumulator, seen = SimpleNamespace(_first_dump=True), []
+
+    def original(self, output_mode):
+        seen.append((self._first_dump, output_mode))
+        return "dumped"
+
+    hook = distribution_hook.dump_without_device_cache_release
+    assert hook(original, accumulator, output_mode="file") == "dumped"
+    assert seen == [(False, "file")]
+
+
+@pytest.mark.parametrize("size", [1, 3])
+def test_append_hook_writes_what_core_writes(size):
+    from sglang.srt.eplb.expert_distribution import _CircularBuffer
+
+    # The write the hook stands in for.
+    assert "self._buffer[self._curr_index] = value" in inspect.getsource(
+        _CircularBuffer.append
+    )
+    core = _CircularBuffer((2, 4), size, dtype=torch.int32, device="cpu")
+    hooked = _CircularBuffer((2, 4), size, dtype=torch.int32, device="cpu")
+    # More passes than rows, so the index wraps.
+    for step in range(2 * size + 1):
+        value = torch.arange(8, dtype=torch.int32).reshape(2, 4) + step
+        core.append(value)
+        distribution_hook.append_at_a_device_index(
+            _CircularBuffer.append, hooked, value
+        )
+        assert hooked._curr_index == core._curr_index
+        assert torch.equal(hooked.get_all(), core.get_all())
+
+
+@pytest.mark.parametrize("requested", [False, True])
+def test_recorder_hooks_are_registered_with_fused_ep_only(requested):
+    from sglang.srt.eplb import expert_distribution
+    from sglang.srt.plugins.hook_registry import HookType
+
+    with patch.object(fused_ep, "is_fused_ep_requested", return_value=requested):
+        specs = distribution_hook.hook_specs()
+    want = [
+        ("_ExpertDistributionRecorderReal", "_hook_enabled"),
+        ("_StatAccumulator", "dump"),
+        ("_CircularBuffer", "append"),
+    ]
+    assert [(target, kind) for target, _, kind in specs] == [
+        (f"{_RECORDER}{owner}.{method}", HookType.AROUND)
+        for owner, method in want
+        if requested
+    ]
+    for owner, method in want:
+        assert callable(getattr(getattr(expert_distribution, owner), method))
 
 
 if __name__ == "__main__":
