@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+# Adapted for SGLang-TorchTPU from vllm-project/vllm-torchtpu (Apache-2.0).
+# Source: src/vllm_torchtpu/layers/adapter/attention.py
 """Shared base for the TPU Pallas ragged-paged-attention backends.
 
 Implements the Ragged Paged Attention (RPA) algorithm
@@ -2029,6 +2031,10 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
 
     def _attend_default(self, a: _LayerAttention) -> torch.Tensor:
         md = self.forward_metadata
+        if md.cp_write_segments is not None and not a.use_causal_mask:
+            raise NotImplementedError(
+                "Prefill context parallelism supports only causal attention."
+            )
         return self._op(
             a.q,
             a.k,

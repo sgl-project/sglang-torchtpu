@@ -11,6 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Adapted for SGLang-TorchTPU from vllm-project/vllm-torchtpu (Apache-2.0).
+# Source: src/vllm_torchtpu/kernels/experimental/batched_rpa/configs.py
 
 import dataclasses
 import enum
@@ -46,6 +48,7 @@ class ModelConfigs:
     soft_cap: float | None = None
     sliding_window: int | None = None
     has_attention_sink: bool = False
+    causal: bool = True
 
     @property
     def num_q_heads_per_kv_head(self) -> int:
@@ -194,6 +197,10 @@ class ServingConfigs:
                 "mask_invalid_v",
                 self.kv_layout == KVLayout.SEQ_ALONG_LANE,
             )
+
+    @property
+    def max_decode_bkv_p_new(self) -> int:
+        return 1 + pl.cdiv(self.decode_query_size - 1, self.page_size)
 
     @property
     def pages_per_seq(self) -> int:
@@ -358,8 +365,17 @@ class RpaConfigs:
 
     @property
     def bkv_p_new(self) -> int:
-        if self.mode == RpaCase.DECODE or self.block.bq_sz == 1:
+        if self.block.bq_sz == 1:
             return 1
+        if self.mode == RpaCase.DECODE:
+            # SEQ_ALONG_LANE fetches whole new-KV pages, which can straddle one
+            # extra page beyond bkv_p even when bkv_p == 1.
+            max_pages = (
+                self.bkv_p + 1
+                if self.serve.kv_layout == KVLayout.SEQ_ALONG_LANE
+                else self.bkv_p
+            )
+            return min(self.serve.max_decode_bkv_p_new, max_pages)
         if self.serve.kv_layout == KVLayout.SEQ_ALONG_LANE:
             return self.bkv_p + 1
         return self.bkv_p
@@ -517,6 +533,7 @@ class RpaConfigs:
         num_lanes = pltpu.get_tpu_info().num_lanes
         return (
             self.serve.transposed
+            and self.model.causal
             and self.mode != RpaCase.DECODE
             and self.batch_size == 1
             and self.bq_sz > 1
@@ -595,6 +612,18 @@ class RpaConfigs:
             # Every sequence ends in at most one partial q block.
             num_q = pl.cdiv(self.serve.total_q_tokens, self.bq_sz) + self.serve.num_seqs
         return pl.cdiv(num_q * num_k, self.batch_size)
+
+    def validate_non_causal(self) -> None:
+        if self.model.causal:
+            return
+        if self.serve.cp_group_size is not None:
+            raise NotImplementedError(
+                "Non-causal attention does not support Context Parallel."
+            )
+        if self.serve.attention_scope != AttentionScope.FULL:
+            raise NotImplementedError(
+                "Non-causal attention only supports AttentionScope.FULL."
+            )
 
     def validate_inputs(
         self,
@@ -735,6 +764,8 @@ class RpaConfigs:
             raise ValueError("AttentionScope.STRIPED requires cp_group_size.")
         elif cp_rank is not None or kv_lens_global is not None:
             raise ValueError("cp_rank and kv_lens_global require cp_group_size.")
+
+        self.validate_non_causal()
 
         if self.serve.attention_scope == AttentionScope.STRIPED:
             if self.serve.decode_query_size != 1:
