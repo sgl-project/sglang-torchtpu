@@ -117,5 +117,24 @@ class TestInkling2ExpertLoad(CustomTestCase):
             )
 
 
+class TestTpuInkling2QuantConfig(CustomTestCase):
+    def test_nvfp4_experts_use_the_plugin_fp4_method(self):
+        from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+        from sglang_tpu.models.inkling2_small.quant import TpuInkling2QuantConfig
+        from sglang_tpu.quantization.modelopt_fp4 import (
+            TpuModelOptCompatibleFp4Config,
+            TpuModelOptNvFp4FusedMoEMethod,
+        )
+
+        config = TpuInkling2QuantConfig({"model": {"parameter_groups": []}})
+        self.assertIsInstance(config._fp4_config, TpuModelOptCompatibleFp4Config)
+        config.nvfp4_weights.add("model.llm.layers.0.mlp.experts.w13_weight")
+        method = config.get_quant_method(
+            mock.Mock(spec=FusedMoE), "model.layers.0.mlp.experts"
+        )
+        self.assertIsInstance(method, TpuModelOptNvFp4FusedMoEMethod)
+        self.assertIs(method.quant_config, config._fp4_config)
+
+
 if __name__ == "__main__":
     unittest.main()
