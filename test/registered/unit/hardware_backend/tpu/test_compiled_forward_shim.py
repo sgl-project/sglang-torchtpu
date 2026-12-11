@@ -1333,11 +1333,16 @@ class TestContextParallelInputs(CustomTestCase):
     and one extend_seq_lens_cpu per program family."""
 
     @staticmethod
-    def _call(cp_layout=False, input_embeds=None):
+    def _call(cp_layout=False, input_embeds=None, positional_args=()):
         seen = {}
 
         def compiled(input_ids, positions, forward_batch, *args, **kwargs):
-            seen.update(ids=input_ids, kwargs=kwargs, batch_ids=forward_batch.input_ids)
+            seen.update(
+                ids=input_ids,
+                args=args,
+                kwargs=kwargs,
+                batch_ids=forward_batch.input_ids,
+            )
             seen["lens"] = list(forward_batch.extend_seq_lens_cpu)
             return SimpleNamespace()
 
@@ -1355,7 +1360,7 @@ class TestContextParallelInputs(CustomTestCase):
             )
         shim = CompiledForwardShim(compiled, policy=_policy(SimpleNamespace()))
         shim._attn_cp_size = 2
-        shim(fb.input_ids, fb.positions, fb)
+        shim(fb.input_ids, fb.positions, fb, *positional_args)
         return fb, seen
 
     def test_cp_batch_embeds_the_global_ids_and_keeps_the_rows(self):
@@ -1382,6 +1387,23 @@ class TestContextParallelInputs(CustomTestCase):
         self.assertEqual(seen["ids"].shape[0], 32)
         self.assertNotIn("cp_local_rows", seen["kwargs"])
         self.assertEqual(seen["kwargs"]["input_embeds"].shape, (32, 3))
+
+    def test_positional_supplied_embeddings_skip_the_lookup(self):
+        """Positional ``input_embeds`` in ``args[0]`` must also be recognized
+        as supplied embeddings under CP (local ids, no ``cp_local_rows``)."""
+        batch_embeds = torch.arange(48 * 3, dtype=torch.float32).reshape(48, 3)
+        caller_embeds = torch.zeros(48, 3)
+        _, seen = self._call(
+            cp_layout=True,
+            input_embeds=batch_embeds,
+            positional_args=(caller_embeds,),
+        )
+        self.assertEqual(seen["ids"].shape[0], 32)
+        self.assertNotIn("cp_local_rows", seen["kwargs"])
+        self.assertNotIn("input_embeds", seen["kwargs"])
+        self.assertEqual(len(seen["args"]), 1)
+        self.assertEqual(seen["args"][0].shape, (32, 3))
+        torch.testing.assert_close(seen["args"][0], batch_embeds[:32])
 
 
 class TestBuildBucketers(CustomTestCase):
