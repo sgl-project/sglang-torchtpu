@@ -3978,18 +3978,31 @@ def pallas_ulysses_norm_fp8_for_rev_a2a(
     assert q_local % 128 == 0
     max_vmem_bytes = max(1, vmem_limit_mb - 4) * (1 << 20)
     bytes_per_row = 2 * q_local * (3 if quantize_fp8 else 4)
-    tm_req = (
-        512
-        if (tm == 2048 and c_tok <= 4096 and c_tok % 512 == 0)
-        else (1024 if (tm == 2048 and c_tok <= 16384 and c_tok % 1024 == 0) else tm)
-    )
-    tm_eff = next(
-        t
-        for t in (2048, 1024, 512, 256, 128, 64, 32, 16, 8)
-        if t <= tm_req
-        and c_tok % t == 0
-        and (t <= 512 or t * bytes_per_row <= max_vmem_bytes)
-    )
+
+    def _pick_tm(ct: int) -> tuple[int, int]:
+        req = (
+            512
+            if (tm == 2048 and ct <= 4096 and ct % 512 == 0)
+            else (1024 if (tm == 2048 and ct <= 16384 and ct % 1024 == 0) else tm)
+        )
+        eff = next(
+            t
+            for t in (2048, 1024, 512, 256, 128, 64, 32, 16, 8)
+            if t <= req
+            and ct % t == 0
+            and (t <= 512 or t * bytes_per_row <= max_vmem_bytes)
+        )
+        return req, eff
+
+    c_orig = c_tok
+    tm_req, tm_eff = _pick_tm(c_tok)
+    if tm == 2048 and vmem_limit_mb == 32 and c_tok >= 2400 and tm_eff <= 128:
+        pad_to = 512 if c_tok < 12000 else 1024
+        pad_len = (pad_to - (c_tok % pad_to)) % pad_to
+        if pad_len > 0:
+            raw_attn_out = jnp.pad(raw_attn_out, ((0, pad_len), (0, 0)))
+            c_tok = c_orig + pad_len
+            tm_req, tm_eff = _pick_tm(c_tok)
 
     def _norm_quant_tile(attn_ref, out_ref):
         _ulysses_norm_quant_tile(
@@ -4003,7 +4016,7 @@ def pallas_ulysses_norm_fp8_for_rev_a2a(
         )
 
     out_dtype = jnp.float8_e4m3fn if quantize_fp8 else jnp.bfloat16
-    return pl.pallas_call(
+    out = pl.pallas_call(
         _norm_quant_tile,
         grid=(c_tok // tm_eff,),
         in_specs=[pl.BlockSpec((tm_eff, q_local), lambda i: (i, 0))],
@@ -4016,6 +4029,7 @@ def pallas_ulysses_norm_fp8_for_rev_a2a(
         ),
         name=f"pallas_ulysses_norm_{'fp8' if quantize_fp8 else 'bf16'}_c{c_tok}_q{q_local}_tm{tm_eff}",
     )(raw_attn_out)
+    return out[:c_orig] if c_tok != c_orig else out
 
 
 def pallas_ulysses_norm_fp8_range(
@@ -4091,12 +4105,26 @@ def pallas_ulysses_gate_fuse(
     tp_deg, c_k, q_local = attn_3d.shape
     g_rows, n_full = gate_2d.shape
     assert g_rows == c_k and n_full == tp_deg * q_local and q_local % 128 == 0
-    use_512 = c_k >= 4096 and c_k % 512 == 0
-    tm_req = (512 if use_512 else 256) if tm is None else tm
-    vmem_req = (48 if use_512 else 32) if vmem_limit_mb is None else vmem_limit_mb
-    tm_eff = next(
-        t for t in (512, 256, 128, 64, 32, 16, 8) if t <= tm_req and c_k % t == 0
-    )
+    c_orig = c_k
+
+    def _pick_gf(ck: int) -> tuple[bool, int, int, int]:
+        u512 = ck >= 4096 and ck % 512 == 0
+        t_req = (512 if u512 else 256) if tm is None else tm
+        v_req = (48 if u512 else 32) if vmem_limit_mb is None else vmem_limit_mb
+        t_eff = next(
+            t for t in (512, 256, 128, 64, 32, 16, 8) if t <= t_req and ck % t == 0
+        )
+        return u512, t_req, v_req, t_eff
+
+    use_512, tm_req, vmem_req, tm_eff = _pick_gf(c_k)
+    if tm is None and vmem_limit_mb is None and c_k >= 1024 and tm_eff <= 16:
+        pad_to = 256 if c_k < 4096 else 512
+        pad_len = (pad_to - (c_k % pad_to)) % pad_to
+        if pad_len > 0:
+            attn_3d = jnp.pad(attn_3d, ((0, 0), (0, pad_len), (0, 0)))
+            gate_2d = jnp.pad(gate_2d, ((0, pad_len), (0, 0)))
+            c_k = c_orig + pad_len
+            use_512, tm_req, vmem_req, tm_eff = _pick_gf(c_k)
     sub_r = min(128, tm_eff)
 
     def _fuse_tile(a_ref, g_ref, out_ref):
@@ -4116,7 +4144,7 @@ def pallas_ulysses_gate_fuse(
                     prod, -FP8_MAX, FP8_MAX
                 ).astype(jnp.float8_e4m3fn)
 
-    return pl.pallas_call(
+    out = pl.pallas_call(
         _fuse_tile,
         grid=(c_k // tm_eff,),
         in_specs=[
@@ -4133,6 +4161,7 @@ def pallas_ulysses_gate_fuse(
         name=f"pallas_ulysses_gate_fuse_tp{tp_deg}_c{c_k}_q{q_local}_tm{tm_eff}"
         + ("" if input_is_prescaled else "_bf16in"),
     )(attn_3d, gate_2d)
+    return out[:c_orig] if c_k != c_orig else out
 
 
 def pallas_ulysses_wo_local(
@@ -4159,6 +4188,12 @@ def pallas_ulysses_wo_local(
         assert p.shape[1] == k_dim
 
     if len(parts) <= 2 and t_total <= 3072 and (t_total <= 1536 or k_dim <= 8192):
+        t_orig = t_total
+        if bm is None and bn is None and len(parts) == 1 and 1024 < t_total <= 3072 and t_total % 64 != 0:
+            pad_len = (128 - (t_total % 128)) % 128
+            if pad_len > 0:
+                parts = (jnp.pad(parts[0], ((0, pad_len), (0, 0))),)
+                t_total = t_orig + pad_len
         bm_req = 512 if bm is None else bm
         bn_req = 1024 if bn is None else bn
         vmem_req = 48 if vmem_limit_mb is None else vmem_limit_mb
@@ -4188,7 +4223,7 @@ def pallas_ulysses_wo_local(
                     ).astype(jnp.bfloat16)
                 row_off += c_p
 
-        return pl.pallas_call(
+        out = pl.pallas_call(
             _wo_pinned_kernel,
             grid=(n_dim // eff_bn,),
             in_specs=[
@@ -4205,7 +4240,9 @@ def pallas_ulysses_wo_local(
             ),
             name=f"pallas_ulysses_wo_p{'_'.join(str(p.shape[0]) for p in parts)}_k{k_dim}_bn{eff_bn}",
         )(*parts, wo_fp8, wo_scale_2d)
+        return out[:t_orig] if t_total != t_orig else out
 
+    t_orig = t_total
     bm_req = (1024 if t_total > 3072 else 512) if bm is None else bm
     bn_req = (2048 if t_total > 3072 else 1024) if bn is None else bn
     vmem_req = (62 if t_total > 3072 else 48) if vmem_limit_mb is None else vmem_limit_mb
@@ -4215,6 +4252,12 @@ def pallas_ulysses_wo_local(
         (t for t in range(1024, 0, -64) if t_total % t == 0),
         next(t for t in (1024, 512, 256, 128, 64, 32, 16, 8) if t_total % t == 0),
     )
+    if bm is None and bn is None and t_total > 3072 and t_blk < 512:
+        pad_len = (1024 - (t_total % 1024)) % 1024
+        if pad_len > 0:
+            q_cat = jnp.pad(q_cat, ((0, pad_len), (0, 0)))
+            t_total = t_orig + pad_len
+            t_blk = 1024
     bm_eff = next(
         t for t in (bm_req, 512, 256, 128, 64, 32, 16, 8) if t <= t_blk and t_blk % t == 0
     )
@@ -4230,7 +4273,7 @@ def pallas_ulysses_wo_local(
             )
             out_ref[m0 : m0 + bm_eff, :] = (acc * sc_vec).astype(jnp.bfloat16)
 
-    return pl.pallas_call(
+    out = pl.pallas_call(
         _wo_tiled_kernel,
         grid=(t_total // t_blk, n_dim // eff_bn),
         in_specs=[
@@ -4247,6 +4290,7 @@ def pallas_ulysses_wo_local(
         ),
         name=f"pallas_ulysses_wo_tiled_t{t_total}_tb{t_blk}_k{k_dim}_bn{eff_bn}",
     )(q_cat, wo_fp8, wo_scale_2d)
+    return out[:t_orig] if t_total != t_orig else out
 
 
 def pallas_ulysses_gate_fuse_wo(
