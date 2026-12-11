@@ -1,4 +1,4 @@
-"""Grammar prefill must align physical logits and host metadata to live rows."""
+"""Prefill sampling that reads live rows must align physical logits and host metadata to them."""
 
 import sys
 from dataclasses import fields, replace
@@ -17,7 +17,7 @@ from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang_tpu.experimental.sampling.sampling_batch_info import HostPaddedSamplingInfo
-from sglang_tpu.hooks.experimental_spec import sample_host_padded_grammar
+from sglang_tpu.hooks.experimental_spec import sample_host_padded_live_rows
 from sglang_tpu.sampler import TpuSampler
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -122,7 +122,7 @@ def test_grammar_prefill_matches_live_sampling(
             SimpleNamespace(**{**vars(batch), "sampling_info": reference}),
         )
         torch.manual_seed(123)
-        actual = sample_host_padded_grammar(ModelRunner.sample, runner, output, batch)
+        actual = sample_host_padded_live_rows(ModelRunner.sample, runner, output, batch)
 
     assert torch.equal(actual, expected)
     assert torch.equal(output.next_token_logits, reference_output.next_token_logits)
@@ -151,10 +151,12 @@ def test_sampling_restores_snapshot_on_error():
         real_batch_size=3,
         grammars=[object(), None, None],
     )
-    batch = SimpleNamespace(sampling_info=source, forward_mode=ForwardMode.EXTEND)
+    batch = SimpleNamespace(
+        sampling_info=source, forward_mode=ForwardMode.EXTEND, return_logprob=False
+    )
     output = LogitsProcessorOutput(next_token_logits=torch.zeros(4, 8))
     with pytest.raises(RuntimeError, match="sample failed"):
-        sample_host_padded_grammar(
+        sample_host_padded_live_rows(
             mock.Mock(side_effect=RuntimeError("sample failed")), None, output, batch
         )
     assert batch.sampling_info is source
@@ -183,15 +185,61 @@ def test_other_sampling_modes_delegate_unchanged(host_padded, has_grammar, mode)
         vocab_size=8,
         grammars=[object()] if has_grammar else None,
     )
-    batch = SimpleNamespace(sampling_info=info, forward_mode=mode)
+    batch = SimpleNamespace(sampling_info=info, forward_mode=mode, return_logprob=False)
     logits = torch.zeros(4, 8)
     output = LogitsProcessorOutput(next_token_logits=logits)
     original = mock.Mock(return_value=mock.sentinel.tokens)
-    result = sample_host_padded_grammar(original, mock.sentinel.runner, output, batch)
+    result = sample_host_padded_live_rows(original, mock.sentinel.runner, output, batch)
     original.assert_called_once_with(mock.sentinel.runner, output, batch)
     assert result is mock.sentinel.tokens
     assert batch.sampling_info is info
     assert output.next_token_logits is logits
+
+
+@pytest.mark.parametrize(
+    "feature", ["custom_logit_processor", "additive", "scaling", "logprob"]
+)
+def test_other_live_row_features_sample_at_live_rows(feature):
+    """Processors, penalizer snapshots and logprobs hold live rows, like grammar;
+    the sampler must not meet them beside bucket-row logits."""
+    live_rows, vocab = 3, 8
+    rows = {
+        "additive": {"acc_additive_penalties": torch.zeros(live_rows, vocab)},
+        "scaling": {"acc_scaling_penalties": torch.ones(live_rows, vocab)},
+    }.get(feature, {})
+    info = HostPaddedSamplingInfo(
+        temperatures=torch.ones(4, 1),
+        top_ps=torch.ones(4),
+        top_ks=torch.ones(4, dtype=torch.int32),
+        min_ps=torch.zeros(4),
+        is_all_greedy=True,
+        is_any_greedy=True,
+        need_top_p_sampling=False,
+        need_top_k_sampling=False,
+        need_min_p_sampling=False,
+        vocab_size=vocab,
+        real_batch_size=live_rows,
+        has_custom_logit_processor=feature == "custom_logit_processor",
+        **rows,
+    )
+    batch = SimpleNamespace(
+        sampling_info=info,
+        forward_mode=ForwardMode.EXTEND,
+        return_logprob=feature == "logprob",
+    )
+    output = LogitsProcessorOutput(next_token_logits=torch.zeros(4, vocab))
+    seen = {}
+
+    def sample(runner, logits_output, forward_batch):
+        seen["logits"] = logits_output.next_token_logits.shape[0]
+        seen["params"] = forward_batch.sampling_info.temperatures.shape[0]
+        return mock.sentinel.tokens
+
+    assert sample_host_padded_live_rows(sample, None, output, batch) is (
+        mock.sentinel.tokens
+    )
+    assert seen == {"logits": live_rows, "params": live_rows}
+    assert batch.sampling_info is info
 
 
 if __name__ == "__main__":

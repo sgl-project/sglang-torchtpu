@@ -1,7 +1,9 @@
 """GPT-OSS-120B single-host DFlash smoke.
 
 test_tpu_gpt_oss_120b_singlehost_dflash.py scores GSM8K; this one only proves
-DFlash proposes and accepts draft tokens, without paying for an eval.
+DFlash proposes and accepts draft tokens, without paying for an eval, and that
+the block worker serves every request feature (grammar, penalties, logit bias,
+custom logit processors, logprobs) with serving-time compilation frozen.
 """
 
 import os
@@ -11,6 +13,7 @@ import requests
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.tpu import model_config_main
 from sglang.test.tpu.utils.server_test_suite import resolve_tpu_model_path
+from sglang_tpu.testing.spec_request_features import check_spec_request_features
 
 register_tpu_ci(
     est_time=375,
@@ -70,6 +73,15 @@ def spec_decoding_runner(base_url: str):
     }
 
 
+def request_features_runner(base_url: str):
+    failures = check_spec_request_features(base_url)
+    return {
+        "score": float(not failures),
+        "_passed": not failures,
+        "_failures": failures,
+    }
+
+
 LAUNCH_ENV = {
     "MODEL": MODEL_PATH,
     "ISL": "2048",
@@ -86,7 +98,11 @@ LAUNCH_ENV = {
         f"--served-model-name {SERVED_MODEL_NAME} "
         "--speculative-algorithm DFLASH "
         f"--speculative-draft-model-path {DRAFT_MODEL_PATH} "
-        f"--speculative-dflash-block-size {DFLASH_BLOCK_SIZE}"
+        f"--speculative-dflash-block-size {DFLASH_BLOCK_SIZE} "
+        # The request-features gate sends grammar requests; the recipe defaults
+        # to --grammar-backend none, and the last flag wins.
+        "--grammar-backend xgrammar "
+        "--enable-custom-logit-processor"
     ),
 }
 
@@ -105,6 +121,11 @@ MODEL_CONFIG = {
             "dataset": "speculative_decoding",
             "label": "speculative-decoding",
             "runner": spec_decoding_runner,
+        },
+        {
+            "dataset": "spec_request_features",
+            "label": "spec-request-features",
+            "runner": request_features_runner,
         },
     ],
 }

@@ -49,11 +49,15 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 _WORKER_SELECTION = "sglang_tpu.experimental.speculative.worker_selection"
 
 
-class _LogprobBlockSpecWorker(TpuBlockSpecWorker):
+class _AdapterBlockSpecWorker(TpuBlockSpecWorker):
+    """An adapter verifying on its own: main's default-off capabilities apply."""
+
+
+class _LogprobBlockSpecWorker(_AdapterBlockSpecWorker):
     supports_logprobs = True
 
 
-class _GrammarBlockSpecWorker(TpuBlockSpecWorker):
+class _GrammarBlockSpecWorker(_AdapterBlockSpecWorker):
     supports_grammar = True
 
 
@@ -271,7 +275,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
         )
         metadata = SimpleNamespace()
         accepted = object()
-        batch = SimpleNamespace(sampling_info=None)
+        batch = SimpleNamespace(sampling_info=None, return_logprob=False)
         rows, addressing = object(), object()
         with (
             patch.object(worker, "make_verify_input", return_value=metadata) as make,
@@ -1019,9 +1023,11 @@ class TestExperimentalSpecHooks(CustomTestCase):
         )
         with envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True):
             for algorithm in algorithms:
-                self.assertIs(
-                    _select_worker(algorithm, last_pp_stage=False),
-                    TpuPipelineStageWorker,
+                self.assertTrue(
+                    issubclass(
+                        _select_worker(algorithm, last_pp_stage=False),
+                        TpuPipelineStageWorker,
+                    )
                 )
         with (
             envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
@@ -1634,11 +1640,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
         """Filtered sampling needs the sort-free filter (the sort-based target
         keeps different boundary ties), but greedy rows (top_k = 1) do not; custom
         logit processors are refused per batch, not at startup."""
-        from sglang_tpu.experimental.speculative.block_spec_worker import (
-            TpuBlockSpecWorker,
-        )
-
-        worker = object.__new__(TpuBlockSpecWorker)
+        worker = object.__new__(_AdapterBlockSpecWorker)
         worker._bsearch_filtering = False
 
         def batch(top_k=1, top_p=1.0, custom=False):
@@ -1691,6 +1693,22 @@ class TestExperimentalSpecHooks(CustomTestCase):
                 with patch.object(penalized.sampling_info, name, value):
                     with self.assertRaisesRegex(NotImplementedError, "penalties"):
                         check(batch=penalized, pp_proxy_tensors=None)
+        # Scaling snapshots and processors are admitted only on their own opt-in.
+        worker.supports_scaling_penalties = True
+        with patch.object(
+            penalized.sampling_info, "acc_scaling_penalties", torch.ones(2, 32)
+        ):
+            check(batch=penalized, pp_proxy_tensors=None)
+        worker.supports_custom_logit_processor = True
+        check(batch=batch(custom=True), pp_proxy_tensors=None)
+        # Live penalizer state stays refused whatever the worker opts into.
+        with patch.object(
+            penalized.sampling_info,
+            "penalizer_orchestrator",
+            SimpleNamespace(is_required=True),
+        ):
+            with self.assertRaisesRegex(NotImplementedError, "penalties"):
+                check(batch=penalized, pp_proxy_tensors=None)
 
     def test_block_draft_input_relays_through_the_future_map(self):
         """RelayPayload.from_draft_input reads the EAGLE seed slots of every draft
@@ -1702,8 +1720,80 @@ class TestExperimentalSpecHooks(CustomTestCase):
         self.assertIsNone(payload.topk_p)
         self.assertIsNone(payload.hidden_states)
 
+    def test_neutral_request_features_keep_the_unadjusted_verify(self):
+        """A request that sets a feature to its no-op value (zero frequency, presence
+        and min-new-tokens, repetition 1.0, an empty or zero logit_bias, no top
+        logprobs) builds no modifier, so its batch keeps the target's top-k verify;
+        one real penalty switches it to the adjusted full-vocabulary verify."""
+        from sglang_tpu.experimental.speculative.request_features import (
+            BUILT_IN_REQUEST_FEATURES,
+        )
+
+        batch = self.batch([2, 5], spec_algorithm=SpeculativeAlgorithm.EAGLE)
+        for req in batch.reqs:
+            req.origin_input_ids = [1]
+            req.output_ids = [3]
+            params = req.sampling_params
+            params.frequency_penalty = params.presence_penalty = 0.0
+            params.repetition_penalty = 1.0
+            params.min_new_tokens = 0
+        batch.reqs[0].sampling_params.logit_bias = {}
+        batch.reqs[1].sampling_params.logit_bias = {"4": 0.0}
+        verify_tokens = torch.zeros((4 * 3,), dtype=torch.int64)
+
+        def adjustments():
+            batch.sampling_info = SamplingBatchInfo.from_schedule_batch(batch, 32)
+            served = SimpleNamespace(
+                sampling_info=batch.sampling_info.copy_for_forward(),
+                has_grammar=False,
+                return_logprob=False,
+                reqs=batch.reqs,
+            )
+            self.assertFalse(BUILT_IN_REQUEST_FEATURES.reads_full_vocab(served))
+            return BUILT_IN_REQUEST_FEATURES.verify_adjustments(
+                batch=served, padded_bs=4, verify_tokens=verify_tokens
+            )
+
+        self.assertIsNone(adjustments())
+        batch.reqs[1].sampling_params.frequency_penalty = 0.5
+        adjusted = adjustments()
+        self.assertIsNotNone(adjusted)
+        self.assertEqual(adjusted.modifiers.acc_additive_penalties.shape, (4, 32))
+        self.assertIsNone(adjusted.modifiers.logit_bias)
+
+    def test_repetition_only_batch_snapshots_no_additive_penalty(self):
+        """Core builds a zero additive snapshot whenever any penalizer runs; the
+        verify would add it every step for a repetition-only batch."""
+        batch = self.batch([2, 5], spec_algorithm=SpeculativeAlgorithm.EAGLE)
+        for req in batch.reqs:
+            req.origin_input_ids = [1]
+            req.output_ids = [3]
+        batch.reqs[0].sampling_params.repetition_penalty = 1.3
+        batch.sampling_info = SamplingBatchInfo.from_schedule_batch(batch, 32)
+        snapshot = batch.sampling_info.copy_for_forward()
+        self.assertIsNone(snapshot.acc_additive_penalties)
+        self.assertIsNotNone(snapshot.acc_scaling_penalties)
+        batch.reqs[1].sampling_params.frequency_penalty = 0.5
+        batch.sampling_info = SamplingBatchInfo.from_schedule_batch(batch, 32)
+        snapshot = batch.sampling_info.copy_for_forward()
+        self.assertEqual(snapshot.acc_additive_penalties.shape, (2, 32))
+        self.assertIsNotNone(snapshot.acc_scaling_penalties)
+
     def test_decode_prep_accumulates_penalties_before_forward_snapshot(self):
-        batch = self.batch([0, 1], spec_algorithm=SpeculativeAlgorithm.EAGLE)
+        """Each decode prep adds the last emitted token to the penalties once, for
+        the chain and block algorithms alike. Upstream #47020 also cumulates in core
+        spec_prepare_for_decode for DFLASH/DSPARK, which the TPU hook delegates to:
+        a sync that brings it counts every token twice and fails this test."""
+        for algorithm in (
+            SpeculativeAlgorithm.EAGLE,
+            SpeculativeAlgorithm.DFLASH,
+            SpeculativeAlgorithm.DSPARK,
+        ):
+            with self.subTest(algorithm=algorithm.name):
+                self._check_decode_prep_penalty_accumulation(algorithm)
+
+    def _check_decode_prep_penalty_accumulation(self, algorithm):
+        batch = self.batch([0, 1], spec_algorithm=algorithm)
         for req in batch.reqs:
             req.origin_input_ids = [1]
             req.output_ids = []
@@ -1722,6 +1812,13 @@ class TestExperimentalSpecHooks(CustomTestCase):
                 draft_info, "max_speculative_num_draft_tokens", return_value=4
             ),
             patch.object(draft_info.HostPaddedDraftInput, "_plan_verify_window"),
+            # Core's prep (the block algorithms' route) reads the mamba config.
+            patch(
+                "sglang.srt.speculative.spec_utils.get_exec",
+                return_value=SimpleNamespace(
+                    mamba=SimpleNamespace(enable_mamba_extra_buffer_lazy=False)
+                ),
+            ),
         ):
             for tokens, repeated_penalty in (([2], -0.75), ([2], -1.0), ([4, 5], -1.0)):
                 batch.reqs[0].output_ids.extend(tokens)
@@ -1750,7 +1847,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
         plans the verify window on host from the committed lengths, and refuses
         a device-resident pool."""
         page_size, num_draft_tokens = 4, 3
-        worker_factory = MagicMock(return_value=TpuBlockSpecWorker)
+        worker_factory = MagicMock(return_value=_AdapterBlockSpecWorker)
         reqs = [
             SimpleNamespace(
                 kv=SimpleNamespace(kv_committed_len=c, kv_allocated_len=a),
@@ -1874,7 +1971,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
             # Request validation and KV planning use the selected worker's
             # capability, including an input constructed outside the worker.
             batch.return_logprob = True
-            worker = object.__new__(TpuBlockSpecWorker)
+            worker = object.__new__(_AdapterBlockSpecWorker)
             with self.assertRaisesRegex(NotImplementedError, "logprobs"):
                 worker._check_supported(batch=batch, pp_proxy_tensors=None)
             draft.prepare_for_decode(batch)

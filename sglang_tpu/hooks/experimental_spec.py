@@ -2,7 +2,8 @@
 
 Why: filter/merge and H2D staging must be intercepted before device operations,
 not repaired afterward. All non-experimental calls delegate unchanged.
-Grammar prefill sampling normalizes logits and sampling state to live rows at
+Prefill sampling that reads live rows (grammar, custom logit processors,
+penalties, logprobs) normalizes logits and sampling state to them at
 ModelRunner.sample, after the target has chosen its physical output extent.
 kimi_spec_defaults: core refuses speculation for Kimi hybrid (KDA) targets on
 TPU and otherwise pins GPU verify/draft backends; the experimental worker
@@ -369,17 +370,29 @@ def keep_host_padded_extend_outputs(original, forward_batch, logits_output):
     return result
 
 
-def sample_host_padded_grammar(original, model_runner, logits_output, forward_batch):
+def _samples_live_rows(sampling_info, forward_batch) -> bool:
+    # Grammar masks, processors, penalizer snapshots and logprobs are built per
+    # live request; only the logit bias and sampling params pad to the bucket.
+    return (
+        bool(sampling_info.grammars)
+        or sampling_info.has_custom_logit_processor
+        or sampling_info.acc_additive_penalties is not None
+        or sampling_info.acc_scaling_penalties is not None
+        or forward_batch.return_logprob
+    )
+
+
+def sample_host_padded_live_rows(original, model_runner, logits_output, forward_batch):
     sampling_info = forward_batch.sampling_info
     if (
         sampling_info is None
         or not is_host_padded(sampling_info)
-        or not sampling_info.grammars
         or forward_batch.forward_mode != ForwardMode.EXTEND
+        or not _samples_live_rows(sampling_info, forward_batch)
     ):
         return original(model_runner, logits_output, forward_batch)
 
-    # Grammar and the sampler consume live rows, while either the target head
+    # Those consumers and the sampler take live rows, while either the target head
     # or host sampling metadata can retain padding from a different bucket.
     rows = len(sampling_info)
     logits = logits_output.next_token_logits
@@ -642,7 +655,7 @@ def hook_specs():
             ),
             (
                 "sglang.srt.model_executor.model_runner.ModelRunner.sample",
-                sample_host_padded_grammar,
+                sample_host_padded_live_rows,
                 HookType.AROUND,
             ),
             (

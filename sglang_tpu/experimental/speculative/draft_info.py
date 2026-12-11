@@ -68,6 +68,8 @@ class HostPaddedDraftInput(SpecInput):
         batch.maybe_evict_swa()
 
         # Match EAGLE's relaxed penalty policy before the forward snapshot.
+        # Sync hazard: upstream #47020 cumulates in core spec_prepare_for_decode for
+        # DFLASH/DSPARK, which calls this; keep exactly one of the two at that sync.
         if batch.sampling_info.penalizer_orchestrator.is_required:
             batch.cumulate_penalty_output_tokens()
 

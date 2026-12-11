@@ -108,11 +108,21 @@ policy mixin, and routes all three.
 - Recompiles: serve with `SGLANG_TPU_CHECK_RECOMPILATION=1` from a fresh cache and
   drain the batch through every live size. The output must contain no
   `at serving time` line. `test_tpu_qwen3_8_27b_singlehost_mtp_recompile.py` is
-  the template. One accepted exception: the prefill `logit_bias` add is eager
-  and not warmed, so the first biased prefills compile once per (logits row
-  count x sampler variant), plus the bias upload on a PD prefill server. Keep
-  biased requests out of the drain; biased verify is warmed and must not compile. `..._SITES=1` locates the source line of a compile, but never
-  benchmark with it on.
+  the template. Accepted exceptions, all on request features only (keep such
+  requests out of the drain):
+  - the prefill `logit_bias` add is eager and not warmed: the first biased
+    prefills compile once per (logits row count x sampler variant), plus the bias
+    upload on a PD prefill server;
+  - prefill with grammar, custom logit processors, penalties or logprobs samples
+    on live rows (`sample_host_padded_live_rows`), eagerly per live batch size;
+  - verify pads the live penalty snapshots (`request_features._pad_rows`) eagerly
+    per (live size, bucket), and core's penalizer builds them per live size;
+  - custom logit processors run user code eagerly on the live verify rows;
+  - top and token-id logprobs run eagerly on the live verify rows, per new size
+    and k.
+  A verify with a bias, penalties, a grammar mask or token logprobs is warmed
+  (`VerifyRequestFeatures.warmup`) and must not compile. `..._SITES=1` locates
+  the source line of a compile, but never benchmark with it on.
 - P/D: `test_tpu_qwen3_8b_pd_singlehost_dspark_recompile.py` and
   `test_tpu_qwen3_8_27b_pd_singlehost_{mtp,dflash2}_recompile.py` run the same
   check on both engines.
@@ -129,10 +139,14 @@ even when the active width shrinks. The worker owns selector warmup because the
 generic spec-op context only knows the active width. Width-dependent worker
 warmups iterate the hook without changing runtime width state; the plugin still
 owns its adaptive policy and model compilation for those widths. A batch with a
-logit bias verifies on full-vocabulary logits: a plugin that verifies on the
-target's distributed top-k must also warm the FULL_VOCAB verify forward and the
+request feature the shared verify applies (logit bias, penalties, a custom logit
+processor, a grammar) or with `return_logprob` verifies on full-vocabulary
+logits, for every request in it: a plugin that verifies on the target's
+distributed top-k must also warm the FULL_VOCAB verify forward and the
 full-vocabulary greedy and candidate accepts at each width (the worker warms the
-bias upload and add per width).
+features' programs per bucket and width). A request at a feature's no-op value
+(zero penalties, an empty or zero bias, no logprobs) builds no modifier and keeps
+the top-k verify.
 
 ## DP attention
 

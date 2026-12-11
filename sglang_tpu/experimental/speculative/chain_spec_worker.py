@@ -65,6 +65,9 @@ from sglang_tpu.experimental.speculative.eagle3.eagle3_draft_worker import (
 from sglang_tpu.experimental.speculative.mtp.mtp_draft_worker import (
     TpuMtpDraftWorker,
 )
+from sglang_tpu.experimental.speculative.request_features import (
+    BUILT_IN_REQUEST_FEATURES,
+)
 from sglang_tpu.experimental.speculative.spec_ops import (
     build_chain_block_inputs,
     commit_carry,
@@ -104,6 +107,10 @@ def _rebind_tensor(tensor: torch.Tensor, update: torch.Tensor) -> None:
 
 
 class TpuChainSpecWorker(TpuSpecWorker):
+    request_features = BUILT_IN_REQUEST_FEATURES
+    supports_additive_penalties = supports_scaling_penalties = True
+    supports_custom_logit_processor = supports_grammar = supports_logprobs = True
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -335,8 +342,15 @@ class TpuChainSpecWorker(TpuSpecWorker):
             )
             return self._idle_extend_result(result)
         bs = batch.seq_lens.shape[0]
-        # Sampling ran at the batch bucket; the draft reads it there, the scheduler takes live rows.
+        # The draft reads the sampled tokens at a warmed bucket; the scheduler takes live rows.
         bucket_tokens = result.next_token_ids
+        if bucket_tokens.shape[0] < self._pad_bs(bs):
+            # A request-feature batch samples live rows (sample_host_padded_live_rows);
+            # the draft tail fill is warmed at the extend cap, and so is this pad.
+            cap = self._compile_policy()._extend_compile_cap()
+            bucket_tokens = torch.nn.functional.pad(
+                bucket_tokens, (0, cap - bucket_tokens.shape[0])
+            )
         result.next_token_ids = bucket_tokens[:bs]
         logits_output = result.logits_output
         target_hidden = logits_output.hidden_states

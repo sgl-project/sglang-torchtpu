@@ -40,6 +40,72 @@ def apply_verify_logit_bias(
     return result
 
 
+@compiled_op()
+def apply_verify_logit_modifiers(
+    logits: torch.Tensor, modifiers: VerifyLogitModifiers, num_verify_rows: int
+) -> torch.Tensor:
+    """logits with each request's modifier rows applied to its num_verify_rows rows.
+
+    Rows past the modifiers' requests (bucket padding) keep their logits.
+    """
+    result = logits.clone()
+    adjust_verify_logits(
+        next_token_logits=result,
+        sampling_info=modifiers,
+        draft_token_num=num_verify_rows,
+    )
+    return result
+
+
+@compiled_op()
+def apply_token_bitmask(logits: torch.Tensor, bitmask: torch.Tensor) -> torch.Tensor:
+    """logits with -inf where a packed int32 grammar bitmask clears a token's bit.
+
+    xgrammar's apply_token_bitmask_inplace rule: bit j of word w allows token
+    32 * w + j, and columns past the bitmask keep their logits. Plain ops, so the
+    owning worker warms it per verify bucket; the grammar backends' TPU apply is
+    a torch.compile kernel that nothing warms.
+    """
+    num_words = bitmask.shape[-1]
+    width = min(logits.shape[-1], 32 * num_words)
+    shifts = torch.arange(32, dtype=torch.int32, device=bitmask.device)
+    allowed = ((bitmask[:, :, None] >> shifts) & 1).reshape(-1, 32 * num_words)
+    masked = torch.where(allowed[:, :width] != 0, logits[:, :width], float("-inf"))
+    if width == logits.shape[-1]:
+        return masked
+    return torch.cat([masked, logits[:, width:]], dim=-1)
+
+
+def verify_logprobs(
+    logits: torch.Tensor, temperatures: torch.Tensor, num_verify_rows: int
+) -> torch.Tensor:
+    """[pbs * (N + 1), V] verify-row logprobs at each request's temperature.
+
+    The sampler's (and compute_spec_logprobs') rule: temperature-scaled, with
+    -inf clamped to the dtype's minimum.
+    """
+    temps = temperatures.view(-1).float().repeat_interleave(num_verify_rows)[:, None]
+    logprobs = torch.log_softmax(logits.float() / temps, dim=-1)
+    return logprobs.clamp_min(torch.finfo(logprobs.dtype).min)
+
+
+@compiled_op()
+def verify_token_logprobs(
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    tokens: torch.Tensor,
+    num_verify_rows: int,
+) -> torch.Tensor:
+    """[pbs, N + 1] logprob of each committed token, the bonus included.
+
+    tokens are the accepted [pbs, N + 1] rows; the -1 after a request's last
+    accepted token is gathered at token 0, a value the scheduler drops.
+    """
+    logprobs = verify_logprobs(logits, temperatures, num_verify_rows)
+    index = tokens.reshape(-1, 1).clamp_min(0).to(torch.int64)
+    return logprobs.gather(1, index).view(-1, num_verify_rows)
+
+
 def sample_tokens(
     logits: torch.Tensor,
     temperatures: torch.Tensor,
