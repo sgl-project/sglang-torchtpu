@@ -3,17 +3,14 @@
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import os
 from typing import Any
 
-import torch
-
 from sglang.srt.managers.scheduler_components.weight_updater import (
     PluginWeightUpdateContext,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils.network import get_local_ip_auto
 from sglang_tpu.rl.weight_sync.tpu_sync_receiver import (
     DEFAULT_TRANSFER_TIMEOUT_S,
@@ -23,7 +20,6 @@ from sglang_tpu.rl.weight_sync.tpu_sync_receiver import (
 logger = logging.getLogger(__name__)
 
 _RECEIVER_KEY = "tpu_sync_receiver"
-_PARITY_SNAPSHOT_KEY = "tpu_sync_parity_before"
 
 
 def _target_runner(context: PluginWeightUpdateContext):
@@ -33,21 +29,6 @@ def _target_runner(context: PluginWeightUpdateContext):
     raise ValueError(
         f"tpu-sync expects a 'target' runner in PluginWeightUpdateContext, got {[r for r, _ in context.runners]}"
     )
-
-
-@torch.no_grad()
-def _snapshot_param_hashes(
-    model: torch.nn.Module,
-) -> dict[str, tuple[tuple[int, ...], str, str]]:
-    out: dict[str, tuple[tuple[int, ...], str, str]] = {}
-    for name, param in model.named_parameters():
-        u8 = param.detach().contiguous().cpu().reshape(-1).view(torch.uint8).numpy()
-        out[name] = (
-            tuple(param.shape),
-            str(param.dtype),
-            hashlib.sha256(memoryview(u8)).hexdigest(),
-        )
-    return out
 
 
 def init_receiver(
@@ -70,6 +51,11 @@ def init_receiver(
             f"tpu-sync weight sync requires ep_size in (1, tp_size={context.tp_size}), "
             f"got ep_size={ep_size}"
         )
+    if get_exec().moe.ep_join_mode == "scale":
+        raise ValueError(
+            "tpu-sync weight sync does not support elastic EP scale-up join "
+            "(ep_join_mode='scale')"
+        )
 
     prev: TpuSyncReceiver | None = context.state.get(_RECEIVER_KEY)
     if prev is not None:
@@ -80,7 +66,6 @@ def init_receiver(
             )
         context.state.pop(_RECEIVER_KEY, None)
         prev.shutdown()
-    context.state.pop(_PARITY_SNAPSHOT_KEY, None)
 
     runner = _target_runner(context)
     context.state[_RECEIVER_KEY] = TpuSyncReceiver(
@@ -133,10 +118,6 @@ def install(
         raise RuntimeError(
             "tpu_sync.install requires tpu_sync.init_receiver to run first"
         )
-    if payload.get("snapshot_parity"):
-        context.state[_PARITY_SNAPSHOT_KEY] = _snapshot_param_hashes(
-            _target_runner(context).model
-        )
     raw_timeout = payload.get("timeout_s")
     return receiver.receive_weights(
         sync_uuid=payload.get("sync_uuid"),
@@ -144,44 +125,8 @@ def install(
     )
 
 
-def verify_parity(
-    *, context: PluginWeightUpdateContext, payload: dict[str, Any]
-) -> list[tuple[str, Any]]:
-    """Compare post-load model parameters against the pre-load bit-exact snapshot."""
-    before = context.state.pop(_PARITY_SNAPSHOT_KEY, None)
-    if before is None:
-        return []
-    after = _snapshot_param_hashes(_target_runner(context).model)
-    sync_uuid = payload.get("sync_uuid")
-    expect_equal = bool(payload.get("expect_equal", False))
-
-    mismatched_names = [name for name, sig in after.items() if before.get(name) != sig]
-    total = len(after)
-    mismatched = len(mismatched_names)
-    logger.info(
-        "[tpu-sync] PARITY CHECK (sync#%s, tp_rank=%d/%d, expect_equal=%s): "
-        "total=%d matched=%d changed=%d sample_changed=%s",
-        sync_uuid,
-        context.tp_rank,
-        context.tp_size,
-        expect_equal,
-        total,
-        total - mismatched,
-        mismatched,
-        mismatched_names[:5],
-    )
-    if expect_equal and mismatched > 0:
-        raise RuntimeError(
-            f"[tpu-sync] Step-0 bit-exact parity FAILED on tp_rank={context.tp_rank}: "
-            f"{mismatched}/{total} parameters differed after Sync #{sync_uuid}. "
-            f"First mismatches: {mismatched_names[:10]}"
-        )
-    return []
-
-
 WEIGHT_UPDATE_HANDLERS = {
     "tpu_sync.init_receiver": init_receiver,
     "tpu_sync.prepare_receive": prepare_receive,
     "tpu_sync.install": install,
-    "tpu_sync.verify_parity": verify_parity,
 }
