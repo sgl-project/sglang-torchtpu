@@ -2038,7 +2038,11 @@ def pallas_fused_b1_b2_wpool_quant(
     )
     use_ep8_ag_p12 = bool(
         use_in_kernel_ag
-        and ((ag_ep_size == 8 and num_steps >= 6) or use_ep16_c24k_ag)
+        and (
+            (ag_ep_size == 8 and num_steps >= 6)
+            or use_ep16_c24k_ag
+            or (ag_ep_size == 16 and stream_bf16_out)
+        )
         and not use_bm256
         and not use_2d_out
         and use_b12_fast
