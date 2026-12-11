@@ -652,9 +652,9 @@ class TpuGDNAttnBackend(MambaAttnBackendBase):
         # Full per-request sequence length including this forward's tokens (the
         # verify window too); the kernel derives has_initial_state from it.
         self._seq_lens = forward_batch.seq_lens.to(torch.int32)
+        # A draft-step schedule verifies fewer rows than the checkpoint window.
+        verify_width = forward_batch.spec_info.num_tokens_per_req if is_verify else 1
         if is_verify:
-            # A draft-step schedule verifies fewer rows than the checkpoint window.
-            verify_width = forward_batch.spec_info.num_tokens_per_req
             self._seq_lens = self._seq_lens + verify_width
         # Build only TPU metadata. The GPU base constructs variable-length
         # tracked-row selections and reads device masks on the host. Here every
