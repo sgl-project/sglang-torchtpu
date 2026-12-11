@@ -402,6 +402,7 @@ def inner_kernel(
     prequant_lhs_ready: bool = False,
     skip_lhs_scale_mul: bool = False,
     w4a8_k_chain_override: int | None = None,
+    ep_size: int = 1,
 ):
     """Inner kernel invoked by emit_pipeline to perform matmul.
 
@@ -1024,7 +1025,7 @@ def inner_kernel(
                         tile_k=cfgs.tiles.tile_k,
                         quant_dtype=cfgs.lhs_cfgs.quant_dtype,
                         q_block_size=q_block_size,
-                        blocks_per_chunk=4,
+                        blocks_per_chunk=2,
                         is_3d=(lhs_3d_vmem_ref is not None),
                     )
                 else:
@@ -1102,6 +1103,7 @@ def inner_kernel(
 
             _pair_k = 0
             _pair_k_lhs = False
+            _pair_k_sub_m = False
             if (
                 use_scoped_w4a8_refs
                 and scoped_w4a8_mode == 8
@@ -1122,12 +1124,16 @@ def inner_kernel(
                     and not envs.SGLANG_TPU_MUSE_KERNEL_K256_PREFILL_TILES.get()
                 ):
                     _pair_k = 1024
-                elif cfgs.dims.size_m == 16384 and cfgs.fuse_act == "silu":
-                    _pair_k, _pair_k_lhs = 1024, True
-                elif cfgs.dims.size_m == 32768:
-                    _pair_k, _pair_k_lhs = 1024, True
-                elif cfgs.dims.size_m == 65536 and cfgs.fuse_act == "silu":
+                elif cfgs.dims.size_m == 16384:
                     _pair_k = 1024
+                    _pair_k_lhs = cfgs.fuse_act == "silu"
+                elif cfgs.dims.size_m == 32768:
+                    _pair_k = 2048 if cfgs.fuse_act == "silu" else 1024
+                    _pair_k_lhs = True
+                    _pair_k_sub_m = True
+                elif cfgs.dims.size_m == 65536:
+                    if cfgs.fuse_act == "silu":
+                        _pair_k = 1024
 
             def _compute_strip_acc(
                 start_n: int,
@@ -1252,6 +1258,7 @@ def inner_kernel(
                         rhs_global_scale=rhs_global_scale,
                         pair_k=_pair_k,
                         pair_k_lhs_once=_pair_k_lhs,
+                        pair_k_allow_sub_m=_pair_k_sub_m,
                     )
                 if use_scoped_w4a8_refs:
                     if _two_level_pow2 >= 1:
@@ -1426,7 +1433,7 @@ def inner_kernel(
                         acc_dtype=acc_ref.dtype,
                         prequant_lhs_scale_ref=prequant_lhs_scale_ref,
                         read_pq_lhs_slice_fn=_read_pq_lhs_slice,
-                        pack_k=4096,
+                        pack_k=1024 if ep_size >= 16 else 4096,
                     )
                 acc_n = jnp.zeros((cfgs.tiles.tile_m, col_size), dtype=acc_ref.dtype)
                 k_step = q_block_size
@@ -1696,6 +1703,7 @@ def inner_kernel(
                         gs_up_val=gs_u,
                         pair_k=_pair_k,
                         pair_k_lhs_once=_pair_k_lhs,
+                        pair_k_allow_sub_m=_pair_k_sub_m,
                     )
                 col_size = g_e - g_s
                 use_bf16_inner = fp4_acc_mode == 3

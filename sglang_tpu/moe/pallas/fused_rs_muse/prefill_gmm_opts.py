@@ -418,7 +418,7 @@ def unpack_3d_pq_lhs_to_2d_fp8(
         return
 
     if (
-        (tile_m % 32 == 0 or tile_m == 80)
+        tile_m % 8 == 0
         and tile_k % 4096 == 0
         and tile_k >= 4096
     ):
@@ -429,22 +429,29 @@ def unpack_3d_pq_lhs_to_2d_fp8(
         )
         n_kh = tile_k // eff_kchk
         k_sub_lanes = eff_kchk // 128
-        if tile_m == 80 and m_blk_override is None:
-            m_slices = ((0, 64), (64, 16))
-        else:
-            if (
-                m_blk_override is not None
-                and tile_m >= m_blk_override
-                and tile_m % m_blk_override == 0
-            ):
-                m_blk = m_blk_override
-            else:
-                m_blk = (
-                    128
-                    if (tile_m >= 128 and tile_m % 128 == 0)
-                    else (64 if (tile_m >= 64 and tile_m % 64 == 0) else 32)
-                )
+        if (
+            m_blk_override is not None
+            and tile_m >= m_blk_override
+            and tile_m % m_blk_override == 0
+        ):
+            m_blk = m_blk_override
             m_slices = tuple((m0, m_blk) for m0 in range(0, tile_m, m_blk))
+        elif tile_m >= 128 and tile_m % 128 == 0:
+            m_slices = tuple((m0, 128) for m0 in range(0, tile_m, 128))
+        elif tile_m >= 64:
+            _sl = [(m0, 64) for m0 in range(0, (tile_m // 64) * 64, 64)]
+            _rem = tile_m % 64
+            if _rem > 0:
+                if _rem > 32:
+                    _sl.append((tile_m - _rem, 32))
+                    _sl.append((tile_m - _rem + 32, _rem - 32))
+                else:
+                    _sl.append((tile_m - _rem, _rem))
+            m_slices = tuple(_sl)
+        elif tile_m > 32:
+            m_slices = ((0, 32), (32, tile_m - 32))
+        else:
+            m_slices = ((0, tile_m),)
         for m0, m_len in m_slices:
             for kh in range(n_kh):
                 dst_fp8_ref[
@@ -1101,6 +1108,7 @@ def scoped_w4a8_strip_acc(
     rhs_global_scale: Any = None,
     pair_k: int = 0,
     pair_k_lhs_once: bool = False,
+    pair_k_allow_sub_m: bool = False,
 ):
     """Scoped VMEM W4A8 strip matmul (`GMM_SCOPED_W4A8` modes 1, 2, 3).
 
@@ -1195,6 +1203,15 @@ def scoped_w4a8_strip_acc(
     else:
         hoisted_rhs_s_bf16 = None
 
+    _native_fp4_rhs = (
+        packing == 8
+        and rhs_quant_dtype == jnp.float4_e2m1fn
+        and has_prequant_lhs
+        and not quant_otf
+        and use_bf16_inner
+        and skip_lhs_scale_mul
+    )
+
     def _load_w_slice_fp8(k0: int, k_len: int):
         if _use_w_cache:
             return w_fp8_cache_ref[pl.ds(k0, k_len), pl.ds(start_n, col_size)]
@@ -1203,7 +1220,7 @@ def scoped_w4a8_strip_acc(
             pl.ds(start_n, col_size),
         ]
         w_fp4 = pltpu.bitcast(raw_w, rhs_quant_dtype) if packing > 1 else raw_w
-        return w_fp4.astype(jnp.float8_e4m3fn)
+        return w_fp4 if _native_fp4_rhs else w_fp4.astype(jnp.float8_e4m3fn)
 
     def _load_rhs_scale(r_bid: int):
         if hoisted_rhs_s_bf16 is not None:
@@ -1356,10 +1373,10 @@ def scoped_w4a8_strip_acc(
         )
 
     if (
-        pair_k in (1024, 2048, 4096)
+        pair_k in (512, 1024, 2048, 4096)
         and rhs_qbs == 512
         and packing == 8
-        and num_m_halves == 1
+        and (num_m_halves == 1 or (pair_k_allow_sub_m and num_m_halves == 2))
         and has_prequant_lhs
         and not _use_w_cache
         and (tile_k % pair_k == 0)
@@ -1369,50 +1386,62 @@ def scoped_w4a8_strip_acc(
         and not quant_otf
     ):
         n_ib = pair_k // 512
-        sub_acc = None
+        sub_halves_pk: list[Any] = [None] * num_m_halves
         for ok0 in range(0, tile_k, pair_k):
             raw_k = w_weight_ref[
                 pl.ds(ok0 // packing, pair_k // packing),
                 pl.ds(start_n, col_size),
             ]
-            w_k_fp8 = (
-                pltpu.bitcast(raw_k, rhs_quant_dtype) if packing > 1 else raw_k
-            ).astype(jnp.float8_e4m3fn)
-            lhs_k = (
-                _slice_pq_lhs_sub(
-                    prequant_lhs_fp8_ref,
-                    prequant_lhs_3d_fp8_ref,
-                    0,
-                    tile_m,
-                    ok0,
-                    pair_k,
-                )
+            w_k_bit = pltpu.bitcast(raw_k, rhs_quant_dtype) if packing > 1 else raw_k
+            w_k_mat = (
+                w_k_bit if _native_fp4_rhs else w_k_bit.astype(jnp.float8_e4m3fn)
+            )
+            lhs_k_m = (
+                [
+                    _slice_pq_lhs_sub(
+                        prequant_lhs_fp8_ref,
+                        prequant_lhs_3d_fp8_ref,
+                        mh * m_step,
+                        m_step,
+                        ok0,
+                        pair_k,
+                    )
+                    for mh in range(num_m_halves)
+                ]
                 if pair_k_lhs_once
                 else None
             )
             for ib in range(n_ib):
                 rk0 = ok0 + ib * 512
                 r_bid = rk0 // 512
-                w_512 = w_k_fp8[ib * 512 : (ib + 1) * 512, :]
+                w_512 = w_k_mat[ib * 512 : (ib + 1) * 512, :]
                 rhs_s_bf16 = _load_rhs_scale(r_bid)
-                lhs_sub = (
-                    lhs_k[:, ib * 512 : (ib + 1) * 512]
-                    if lhs_k is not None
-                    else _slice_pq_lhs_sub(
-                        prequant_lhs_fp8_ref,
-                        prequant_lhs_3d_fp8_ref,
-                        0,
-                        tile_m,
-                        rk0,
-                        512,
+                for mh in range(num_m_halves):
+                    m0 = mh * m_step
+                    lhs_sub = (
+                        lhs_k_m[mh][:, ib * 512 : (ib + 1) * 512]
+                        if lhs_k_m is not None
+                        else _slice_pq_lhs_sub(
+                            prequant_lhs_fp8_ref,
+                            prequant_lhs_3d_fp8_ref,
+                            m0,
+                            m_step,
+                            rk0,
+                            512,
+                        )
                     )
-                )
-                pop = jnp.matmul(
-                    lhs_sub, w_512, preferred_element_type=jnp.float32
-                )
-                sp = pop.astype(jnp.bfloat16) * rhs_s_bf16
-                sub_acc = sp if sub_acc is None else sub_acc + sp
-        return sub_acc
+                    pop = jnp.matmul(
+                        lhs_sub, w_512, preferred_element_type=jnp.float32
+                    )
+                    sp = pop.astype(jnp.bfloat16) * rhs_s_bf16
+                    sub_halves_pk[mh] = (
+                        sp if sub_halves_pk[mh] is None else sub_halves_pk[mh] + sp
+                    )
+        return (
+            sub_halves_pk[0]
+            if num_m_halves == 1
+            else jnp.concatenate(sub_halves_pk, axis=0)
+        )
 
     acc_halves = [None] * num_m_halves
     for l_k0 in range(0, tile_k, q_block_size):
@@ -1516,6 +1545,7 @@ def scoped_w4a8_dual_strip_acc(
     gs_up_val: Any = None,
     pair_k: int = 0,
     pair_k_lhs_once: bool = False,
+    pair_k_allow_sub_m: bool = False,
 ):
     """Scoped VMEM dual gate+up strip matmul (`GMM_SCOPED_W4A8` modes 1..5)."""
     import jax.experimental.pallas as pl
@@ -1554,6 +1584,7 @@ def scoped_w4a8_dual_strip_acc(
             rhs_global_scale=gs_gate_val,
             pair_k=pair_k,
             pair_k_lhs_once=pair_k_lhs_once,
+            pair_k_allow_sub_m=pair_k_allow_sub_m,
         )
         acc_u = scoped_w4a8_strip_acc(
             w_weight_ref=w_weight_ref,
@@ -1585,6 +1616,7 @@ def scoped_w4a8_dual_strip_acc(
             rhs_global_scale=gs_up_val,
             pair_k=pair_k,
             pair_k_lhs_once=pair_k_lhs_once,
+            pair_k_allow_sub_m=pair_k_allow_sub_m,
         )
         return acc_g, acc_u
 
@@ -2050,7 +2082,7 @@ def scoped_4k_scf32_strip_acc(
         .reshape(n_rb, col_size)
         .astype(jnp.bfloat16)
     )
-    acc = jnp.zeros((tile_m, col_size), dtype=acc_dtype)
+    acc = None
     for ok0 in range(0, tile_k, pk_step):
         raw_k = w_weight_ref[
             pl.ds(ok0 // 8, pk_step // 8), pl.ds(start_n, col_size)
@@ -2073,8 +2105,8 @@ def scoped_4k_scf32_strip_acc(
                 lhs_sc = s128[:, :col_size]
             pop = pop * lhs_sc.astype(acc_dtype)
             pop = pop * rhs_all[b_id : b_id + 1, :].astype(acc_dtype)
-            acc = acc + pop
-    return acc
+            acc = pop if acc is None else acc + pop
+    return acc if acc is not None else jnp.zeros((tile_m, col_size), dtype=acc_dtype)
 
 
 def quantize_2d_lhs_tile_to_fp8(
