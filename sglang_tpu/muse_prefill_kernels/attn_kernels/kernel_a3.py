@@ -4218,7 +4218,7 @@ def pallas_ulysses_wo_local(
         t_orig = t_total
         c_origs: list[int] | None = None
         c_pads: list[int] | None = None
-        if bm is None and bn is None and len(parts) == 1 and 1024 < t_total <= 3072 and t_total % 64 != 0:
+        if bm is None and bn is None and len(parts) == 1 and 1024 < t_total <= 3072 and t_total % 128 != 0:
             pad_len = (128 - (t_total % 128)) % 128
             if pad_len > 0:
                 parts = (jnp.pad(parts[0], ((0, pad_len), (0, 0))),)

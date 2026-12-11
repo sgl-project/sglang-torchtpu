@@ -366,11 +366,12 @@ def pallas_fp8_lm_head_softcap(
             (d for d in (480, 448, 416, 384, 352, 512, 320) if m_pad % d == 0),
             None,
         )
-        if bm is None and b_orig >= 1088:
+        if bm is None and b_orig >= 1000:
+            max_pad = 32 if b_orig < 1088 else 64
             cands = [
                 (((b_orig + d - 1) // d) * d - b_orig, d == 512, -d, d)
                 for d in (480, 448, 416, 384, 352, 320, 512)
-                if ((b_orig + d - 1) // d) * d - b_orig <= 64
+                if ((b_orig + d - 1) // d) * d - b_orig <= max_pad
             ]
             if cands:
                 bm = min(cands)[3]
@@ -446,7 +447,7 @@ def pallas_fp8_lm_head_softcap(
         )(x_in, w_lm_fp8, w_lm_scale_2d)
         return out_padded[:b_orig]
 
-    n_full = (b_orig // 512) * 512
+    n_full = 512 if 1024 < b_orig < 1088 else (b_orig // 512) * 512
     head_out = pallas_fp8_lm_head_softcap(
         x_bf16[:n_full], w_lm_fp8, w_lm_scale_2d, tn=eff_tn, vmem_limit_mb=eff_vmem_mb
     )
@@ -524,7 +525,7 @@ def pallas_embed_rmsnorm_bf16(
     t_shard, h_dim = embed_shard.shape
     tm_eff = next(t for t in (256, 128, 64, 32, 8) if t <= t_shard and t_shard % t == 0)
     t_orig = t_shard
-    if tm == 256 and vmem_limit_mb == 32 and t_shard >= 1024 and tm_eff < 32:
+    if tm == 256 and vmem_limit_mb == 32 and t_shard >= 768 and tm_eff < 32:
         pad_len = (256 - (t_shard % 256)) % 256
         if pad_len > 0:
             embed_shard = jnp.pad(embed_shard, ((0, pad_len), (0, 0)))
@@ -960,10 +961,17 @@ def pallas_entry_fused_a2a_norm(
         return (128, 64, 32, 8)
 
     tm = next(t for t in _pick_tm_cands(t_shard) if t <= t_shard and t_shard % t == 0)
-    if valid_mask_2d is None and 512 <= t_shard < 4096 and tm < 32:
-        pad_len = (128 - (t_shard % 128)) % 128
+    if t_shard > 64 and tm < 32:
+        pad_to = (
+            64
+            if (t_shard < 1024 or (tp_deg == 16 and t_shard <= 4096))
+            else 128
+        )
+        pad_len = (pad_to - (t_shard % pad_to)) % pad_to
         if pad_len > 0:
             src_3d = jnp.pad(src_3d, ((0, 0), (0, pad_len), (0, 0)))
+            if valid_mask_2d is not None:
+                valid_mask_2d = jnp.pad(valid_mask_2d, ((0, pad_len), (0, 0)))
             t_shard = t_orig + pad_len
             tm = next(t for t in _pick_tm_cands(t_shard) if t <= t_shard and t_shard % t == 0)
     n_tiles = t_shard // tm
