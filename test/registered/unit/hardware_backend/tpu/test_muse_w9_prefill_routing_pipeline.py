@@ -1871,18 +1871,18 @@ def test_w39_omit_omid_q2sb_b3_nospil_wfvec_ag1_and_lazy_rt() -> None:
                 ),
                 (
                     8, "tpu7x=2x2x1", 32, 6, 1024, False,
-                    ["ag_1stage_hh_tp8_64x128_uint8", "pallas_fused_qb_sf_tg8192_ep8_el38_o32r128"],
-                    [],
+                    ["pallas_fused_qb_sf_tg8192_ep8_el38_o32r128"],
+                    ["ag_1stage_hh_tp8_64x128_uint8"],
                 ),
                 (
                     8, "tpu7x=2x2x1", 32, 2, 2048, False,
-                    ["xor1_xytorus_ag_tp8_128x128_uint8", "pallas_fused_qb_sf_tg16384_ep8_el34"],
-                    ["ag_1stage_hh_tp8_128x128_uint8"],
+                    ["xor1_bridge_ag_tp8_pipe_128x128_uint8", "pallas_fused_qb_sf_tg16384_ep8_el34"],
+                    ["ag_1stage_hh_tp8_128x128_uint8", "xor1_xytorus_ag_tp8_128x128_uint8"],
                 ),
                 (
                     8, "tpu7x=2x2x1", 32, 2, 8192, False,
-                    ["ag_1stage_hh_tp8_256x128_uint8", "pallas_fused_qb_sf_tg32768_ep8_el34_o32r256"],
-                    [],
+                    ["ag_1stage_vh_tp8_256x128_uint8", "pallas_fused_qb_sf_tg32768_ep8_el34_o32r256"],
+                    ["ag_1stage_hh_tp8_256x128_uint8"],
                 ),
             ):
                 e_loc = e_base + e_rep
