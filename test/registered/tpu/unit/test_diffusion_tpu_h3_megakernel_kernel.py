@@ -1913,6 +1913,14 @@ class TestCompiledForTpu(CustomTestCase):
         self.assertTrue(result["one_program_per_structure"])
         self.assertFalse(result["traced_is_static"])
 
+    def test_row_tile_flags_compile_at_every_long_row_count(self):
+        # Under the launcher's scoped-VMEM flag libtpu aborted the process on
+        # these reductions at most row counts from 8,448 a device on: a
+        # 1344x768 10 s clip (9,216) took the server down.
+        stdout = _in_fresh_process(1, _COMPILE_ROW_FLAGS, timeout=1800)
+        _skip_or_fail(self, stdout)
+        self.assertIn("COMPILED", stdout)
+
 
 _LOWER_STRUCTURE = r"""
     import base64, re
@@ -1973,6 +1981,32 @@ _LOWER_STRUCTURE = r"""
         "one_program_per_structure": kernel_body(structure=2950) == shaped,
         "traced_is_static": kernel_body() == static,
     }))
+"""
+
+
+_COMPILE_ROW_FLAGS = r"""
+    import functools, importlib.util
+    if importlib.util.find_spec("libtpu") is None:
+        print("SKIP no libtpu")
+        raise SystemExit(0)
+    os.environ["LIBTPU_INIT_ARGS"] = "--xla_tpu_scoped_vmem_limit_kib=65536"
+    from jax.experimental import topologies
+    from jax.sharding import SingleDeviceSharding
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import kernel as mk, op
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import reference as ref
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import tiling as tl
+    device = topologies.get_topology_desc("tpu7x:1x1x1", "tpu").devices[0]
+    config, counts = ref.Config(), set()
+    for used in range(8448 * 8, 14848 * 8, 128):
+        counts.add(tl.padded_rows(used, 8, op.ROWS_TILING, config) // 8)
+    for rows in sorted(counts):
+        tiles = op.STACK_TILING.fit(config, rows, 8)
+        onehot = jax.ShapeDtypeStruct((rows, 128), jax.numpy.bfloat16,
+                                      sharding=SingleDeviceSharding(device))
+        for flags, tile in ((mk.row_tile_modes, tiles.qkv_rows),
+                            (mk.uniform_row_tiles, tiles.mlp_rows)):
+            jax.jit(functools.partial(flags, tile=tile)).lower(onehot).compile()
+    print("COMPILED", len(counts))
 """
 
 

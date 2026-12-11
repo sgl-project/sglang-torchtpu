@@ -2279,6 +2279,18 @@ def head_words(head_fixed: jax.Array) -> jax.Array:
     return lax.bitcast_convert_type(bits.sum(axis=2, dtype=jnp.uint32), jnp.int32)
 
 
+def _equal_rows(bits: jax.Array) -> jax.Array:
+    """``[tiles]`` bool: the tiles of ``[tiles, tile, lanes]`` integer ``bits``
+    whose rows are all the same.
+
+    By each lane's extremes: libtpu aborts ("Cannot find a valid window") on
+    every row against the tile's first, reduced, at 9,216 and other row counts
+    above 8,448 under ``--xla_tpu_scoped_vmem_limit_kib=65536``, which the
+    diffusion launcher sets.
+    """
+    return (bits.max(axis=1) == bits.min(axis=1)).all(axis=1)
+
+
 def row_tile_modes(onehot: jax.Array, tile: int) -> jax.Array:
     """``[T_l / tile]`` int32: how phase A modulates each row tile.
 
@@ -2297,7 +2309,7 @@ def row_tile_modes(onehot: jax.Array, tile: int) -> jax.Array:
     bits = lax.bitcast_convert_type(jnp.asarray(onehot, _BF16), jnp.uint16)
     bits = bits.reshape(-1, tile, bits.shape[-1])
     first = bits[:, 0]
-    shared = (bits == first[:, None]).all(axis=(1, 2))
+    shared = _equal_rows(bits)
     index = jnp.arange(first.shape[0], dtype=jnp.int32)
     # The last tile before each that shares one row, or -1.
     last = lax.cummax(jnp.where(shared, index, -1))
@@ -2313,7 +2325,7 @@ def uniform_row_tiles(onehot: jax.Array, tile: int) -> jax.Array:
     width = onehot.dtype.itemsize * 8
     bits = lax.bitcast_convert_type(onehot, jnp.dtype(f"uint{width}"))
     bits = bits.reshape(-1, tile, onehot.shape[-1])
-    return (bits == bits[:, :1]).all(axis=(1, 2)).astype(jnp.int32)
+    return _equal_rows(bits).astype(jnp.int32)
 
 
 def check_options(
