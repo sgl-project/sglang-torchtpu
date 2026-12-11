@@ -4192,7 +4192,12 @@ class DeepseekV4Model(nn.Module):
         input_ids_global: torch.Tensor,
         capture_dspark: bool,
         dspark_aux_hidden_states: Optional[AuxHiddenStatePacker],
+        initial_state: Optional[mhc.HcState] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[LateLayerTail]]:
+        """``initial_state``: resume the loop at ``self.start_layer`` from the mHC
+        state an earlier run of layers ``[.., start_layer)`` returned (its
+        residual and pre-mix) instead of from ``hidden_states``; None starts
+        from the embedding as before."""
         assert self.pp_group.world_size == 1, "pre-mix hand-off across PP is not wired"
         hash_ids = None
         cp_extend = (
@@ -4268,7 +4273,7 @@ class DeepseekV4Model(nn.Module):
         # its producer update explicitly before these readers below.
         # mHC assumes full token rows per rank; LayerNorm SP needs its own path.
         assert not get_forward().sp_active
-        state = mhc.HcState(hidden_states)
+        state = mhc.HcState(hidden_states) if initial_state is None else initial_state
         if _is_cuda:
             residual_batch.start(forward_batch)
             hidden_states = residual_batch.set_written(state, forward_batch)

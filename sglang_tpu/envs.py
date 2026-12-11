@@ -766,6 +766,12 @@ class TpuEnvs:
     # extend's scheduler rows) without waiting for the queued programs; the
     # blocking copy held the extend's launch behind the in-flight verify. Same ids.
     SGLANG_TPU_DSV41_ENGRAM_ASYNC_UPLOAD = EnvBool(False)
+    # DSV4.1 with one host-packed Engram layer (ENGRAM_HBM=first): run the target
+    # forward as two compiled programs split at that layer (engram_split.py). The
+    # head (layers before it) is dispatched first; the host layer's rows are then
+    # hashed, packed and uploaded while the head runs, and the tail (that layer
+    # on) starts from the head's mHC state. Every forward mode takes both programs.
+    SGLANG_TPU_DSV41_ENGRAM_SPLIT = EnvBool(False)
     # DSV4.1 CSA2 SparseCore KV gather: subcores past the last real query row
     # skip their gathers and writes, and the gathered words / scales are exactly
     # T x 512 rows instead of padded to a whole subcore wave (16,384 ids: 81 %

@@ -70,8 +70,14 @@ from sglang_tpu.models.deepseek_v41 import embed_rows_in_graph, engram_host
 logger = logging.getLogger(__name__)
 
 
-def _stage_host_engram(coordinator, hasher, input_ids, forward_batch):
-    """Pack and stage this rank's Engram rows on the host via ``coordinator``."""
+def _stage_host_engram(
+    coordinator, hasher, input_ids, forward_batch, defer: frozenset[int] = frozenset()
+):
+    """Pack and stage this rank's Engram rows on the host via ``coordinator``.
+
+    ``defer`` (SGLANG_TPU_DSV41_ENGRAM_SPLIT): hash indices left for
+    ``coordinator.finish_deferred`` after the head program is dispatched; the
+    staged tuple then holds the other layers only. Empty: as before."""
     padded_tokens = input_ids.shape[0]
     device = input_ids.device
     engram_host.move_hasher_to_host(hasher)
@@ -83,16 +89,20 @@ def _stage_host_engram(coordinator, hasher, input_ids, forward_batch):
     if not verify:
         engram_host.flush_engram_commits(hasher)
     staged_result = None
+    # Empty defer passes no keyword: the unsplit calls are exactly as before.
+    defer_kw = {"defer": defer} if defer else {}
     if coordinator.started:
         staged_result = coordinator.stage_all(
-            padded_tokens, forward_batch=forward_batch
+            padded_tokens, forward_batch=forward_batch, **defer_kw
         )
     elif forward_batch.forward_mode.is_target_verify():
-        staged_result = coordinator.stage_verify(input_ids, forward_batch)
+        staged_result = coordinator.stage_verify(input_ids, forward_batch, **defer_kw)
     if staged_result is None:
         with torch.no_grad():
             hash_ids = engram_host.host_hash_ids(hasher, input_ids, forward_batch)
-        staged_result = coordinator.stage_from_hashes(hash_ids, padded_tokens)
+        staged_result = coordinator.stage_from_hashes(
+            hash_ids, padded_tokens, **defer_kw
+        )
     staged, uploads, num_cols = staged_result
     forward_batch.tpu_engram_staged = staged
     forward_batch.tpu_engram_local_ids = engram_host.local_row_ids(
@@ -130,6 +140,24 @@ class _EngramCompiledForwardShim(CompiledForwardShim):
                 fn, input_ids, positions, forward_batch, *args, **kwargs
             )
         owner = engram_host.device_history(hasher)
+        split = getattr(self.policy, "_split_programs", None)
+        if split is not None:
+            if owner is not None:
+                raise ValueError(
+                    "SGLANG_TPU_DSV41_ENGRAM_SPLIT does not support "
+                    "SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY=1"
+                )
+            return self._forward_split(
+                split,
+                coordinator,
+                hasher,
+                fn,
+                input_ids,
+                positions,
+                forward_batch,
+                *args,
+                **kwargs,
+            )
         if owner is not None:
             return self._forward_device_history(
                 owner, fn, input_ids, positions, forward_batch, *args, **kwargs
@@ -235,6 +263,173 @@ class _EngramCompiledForwardShim(CompiledForwardShim):
             forward_batch.tpu_engram_local_ids = saved_ids
             forward_batch.tpu_engram_staged = saved_staged
 
+    def _forward_split(
+        self,
+        split: "_SplitPrograms",
+        coordinator,
+        hasher,
+        fn: Callable[..., Any],
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: Any,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        """SGLANG_TPU_DSV41_ENGRAM_SPLIT: the target forward as two programs.
+
+        1. stage every Engram layer but the host one (``defer``): the head's
+           staged tuple holds the HBM layer only;
+        2. dispatch the head (layers [0, split)), which returns the mHC carry;
+        3. pack and upload the host layer (``finish_deferred``) while the head
+           runs on the device;
+        4. put every layer's staged rows on the batch and dispatch the tail
+           (layers [split, n), logits, DSpark aux) on the carry;
+        5. one consumer event after the tail covers both programs' uploads
+           (stream order), then the next-chunk prefetch.
+
+        Every forward mode (extend, decode, TARGET_VERIFY, IDLE) runs both
+        programs: an IDLE rank skipping one would leave its peers in the MoE
+        collectives. ``fn`` is the whole-forward callable the base shim picked;
+        only whether it is the warmup one matters (the split pair replaces it).
+        """
+        plan = self.policy._engram_split_plan()
+        warmup = fn is not None and fn is self.warmup_async_fn
+        head, tail = (
+            (split.head_warmup, split.tail_warmup)
+            if warmup
+            else (split.head, split.tail)
+        )
+        device = input_ids.device
+        padded_tokens = int(input_ids.shape[0])
+        saved_ids = forward_batch.tpu_engram_local_ids
+        saved_staged = forward_batch.tpu_engram_staged
+        uploads: list[Any] = []
+        recorded_events: list[Any] = []
+        raw_consumers: list[torch.Tensor] = []
+        policy = self.policy
+
+        def split_fn(f_ids, f_pos, f_batch, *f_args, **f_kwargs):
+            policy._split_key_stage = "head"
+            try:
+                head_out = _timed_split_stage(
+                    "head", head, f_ids, f_pos, f_batch, *f_args, **f_kwargs
+                )
+            finally:
+                policy._split_key_stage = None
+            # The head is dispatched: the host layer's pack and H2D upload now
+            # overlap with it on the device.
+            finished = coordinator.finish_deferred()
+            if finished is not None:
+                staged, late = finished
+                uploads.extend(late)
+                f_batch.tpu_engram_staged = staged
+                f_batch.tpu_engram_local_ids = engram_host.local_row_ids(
+                    padded_tokens,
+                    len(staged),
+                    int(f_batch.tpu_engram_local_ids.shape[2]),
+                    device,
+                )
+            pending_head = isinstance(head_out, PendingCall)
+            # Warmup: the head has not run yet, so the tail is traced on a
+            # carry of the head's form (zeros) and joins the same warmup queue
+            # (shared SPMD compile included); its warmup run reads the zeros.
+            carry = (
+                _placeholder_carry(policy, f_ids, f_kwargs)
+                if pending_head
+                else head_out
+            )
+            policy._split_key_stage = "tail"
+            try:
+                with _own_metadata_copy(pending_head):
+                    # The tail's donated KV pool is the one the head handed back:
+                    # direct_compile's KV handback runs inside the head call
+                    # (_CompiledArtifact.__call__) before it returns, so the pool
+                    # holds the head's layer writes (KV source layers 2, 8) when
+                    # the tail donates it. A warmup head runs at wait(), before
+                    # the tail's (PendingCall order below).
+                    tail_out = _timed_split_stage(
+                        "tail",
+                        tail,
+                        f_ids,
+                        f_pos,
+                        f_batch,
+                        *f_args,
+                        split_carry=tuple(carry),
+                        **f_kwargs,
+                    )
+            finally:
+                policy._split_key_stage = None
+            if pending_head:
+                assert isinstance(tail_out, PendingCall)
+
+                def run_both():
+                    head_out.wait()
+                    return tail_out.wait()
+
+                return PendingCall(run_both)
+            event = coordinator.make_consumer_event()
+            if event is not None:
+                recorded_events.append(event)
+            else:
+                raw_consumers.extend(
+                    engram_host.collect_output_tensors(tail_out, device=device)
+                )
+            return tail_out
+
+        try:
+            head_uploads = _stage_host_engram(
+                coordinator,
+                hasher,
+                input_ids,
+                forward_batch,
+                defer=frozenset((plan.host_hash_index,)),
+            )
+            uploads.extend(head_uploads)
+            out = super()._forward(
+                split_fn, input_ids, positions, forward_batch, *args, **kwargs
+            )
+            all_uploads, uploads[:] = list(uploads), []
+            if isinstance(out, PendingCall):
+                # As the unsplit warmup branch: clear needs_consumer now, bind the
+                # completion at wait().
+                coordinator.record_consumers(all_uploads, [])
+
+                def bind(res):
+                    event = coordinator.make_consumer_event()
+                    if event is not None:
+                        coordinator.bind_consumer_event(all_uploads, event)
+                    else:
+                        consumers = engram_host.collect_output_tensors(
+                            res, device=device
+                        )
+                        if consumers:
+                            for upload in all_uploads:
+                                upload.consumers = consumers
+                                upload.needs_consumer = False
+                    return res
+
+                return out.then(bind)
+            if recorded_events:
+                coordinator.record_consumer_event(all_uploads, recorded_events[-1])
+                if coordinator.has_next_prompt_prefetch():
+                    coordinator.finish_forward(padded_tokens)
+            else:
+                consumers = raw_consumers or engram_host.collect_output_tensors(
+                    out, device=device
+                )
+                coordinator.record_consumers(all_uploads, consumers)
+                if coordinator.has_next_prompt_prefetch():
+                    coordinator.flush_consumers(consumers)
+                    coordinator.finish_forward(padded_tokens)
+            return out
+        finally:
+            # A head or tail that raised leaves its deferred stage unfinished.
+            coordinator.discard_deferred()
+            if uploads:
+                coordinator.record_consumers(list(uploads), [])
+            forward_batch.tpu_engram_local_ids = saved_ids
+            forward_batch.tpu_engram_staged = saved_staged
+
     def _forward_device_history(
         self,
         owner,
@@ -295,6 +490,99 @@ class _EngramCompiledForwardShim(CompiledForwardShim):
                 forward_batch.tpu_engram_staged = prev_staged
 
         return PendingCall(_run_pending)
+
+
+@dataclasses.dataclass(frozen=True)
+class _SplitPrograms:
+    """SGLANG_TPU_DSV41_ENGRAM_SPLIT: the head and tail direct-compiled callables
+    (serving call, warmup call) of the split target forward."""
+
+    head: Callable[..., Any]
+    head_warmup: Callable[..., Any]
+    tail: Callable[..., Any]
+    tail_warmup: Callable[..., Any]
+
+
+_SPLIT_STAGE_LOGGED: set = set()
+
+
+def _timed_split_stage(stage, run, *args, **kwargs):
+    """Run one split stage; log its first dispatch per specialization (which
+    traces it, and compiles it unless the warmup queue defers that)."""
+    import time
+
+    start = time.perf_counter()
+    out = run(*args, **kwargs)
+    forward_batch = args[2]
+    key = (
+        stage,
+        forward_batch.forward_mode,
+        int(args[0].shape[0]) if isinstance(args[0], torch.Tensor) else None,
+        isinstance(out, PendingCall),
+    )
+    if key not in _SPLIT_STAGE_LOGGED:
+        _SPLIT_STAGE_LOGGED.add(key)
+        logger.info(
+            "[dsv41] site=engram_split stage=%s mode=%s tokens=%s async=%s "
+            "first_dispatch=%.3fs programs_seen=%d",
+            stage,
+            getattr(forward_batch.forward_mode, "name", forward_batch.forward_mode),
+            key[2],
+            key[3],
+            time.perf_counter() - start,
+            sum(1 for k in _SPLIT_STAGE_LOGGED if k[0] == stage),
+        )
+    return out
+
+
+def _placeholder_carry(policy, input_ids, kwargs):
+    """Zeros of the head's carry form for tracing the tail in warmup:
+    residual [T, hc_mult, hidden] in the model dtype, pre-mix [T, hc_mult] fp32
+    (deepseek_v4_mhc: the split-sinkhorn pre). The carry's form is in the tail's
+    specialization key, so a head whose real carry differs compiles a new tail
+    program at serving (logged) instead of running a mismatched one.
+    TODO(engram-split): take the form from the head's traced outputs."""
+    model = policy.model_runner.model.model
+    embeds = kwargs.get("input_embeds")
+    tokens = int((embeds if embeds is not None else input_ids).shape[0])
+    hidden = int(policy.model_runner.model_config.hf_config.hidden_size)
+    device = input_ids.device if input_ids is not None else embeds.device
+    residual = torch.zeros(
+        (tokens, model.hc_mult, hidden), dtype=policy.model_runner.dtype, device=device
+    )
+    pre = torch.zeros((tokens, model.hc_mult), dtype=torch.float32, device=device)
+    return residual, pre
+
+
+class _own_metadata_copy:
+    """Warmup only: give the tail its own attention-metadata object. A deferred
+    head call reads its inputs (``metadata.engram`` among them, set from the
+    head's staged rows) when it runs, so the tail's carrying must not overwrite
+    them on the shared object."""
+
+    def __init__(self, active: bool):
+        self.active = active
+        self.backend = None
+
+    def __enter__(self):
+        if not self.active:
+            return self
+        import copy
+
+        from sglang.srt.model_executor.forward_context import has_forward_context
+
+        if not has_forward_context():
+            return self
+        self.backend = get_forward_context().attn_backend
+        self.metadata = self.backend.forward_metadata
+        if self.metadata is not None:
+            self.backend.forward_metadata = copy.copy(self.metadata)
+        return self
+
+    def __exit__(self, *exc):
+        if self.backend is not None:
+            self.backend.forward_metadata = self.metadata
+        return False
 
 
 def _local_decoder_rows(forward_batch: ForwardBatch) -> int:
@@ -913,6 +1201,11 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
         if self._engram_hasher is None:
             return
         self._check_engram_device_history()
+        if self._engram_split_on() and getattr(self, "_split_programs", None) is None:
+            raise ValueError(
+                "SGLANG_TPU_DSV41_ENGRAM_SPLIT needs --tpu-compile-tracer direct "
+                "and the shared host Engram tables"
+            )
         base = self.compiled_forward_shim
         assert base is not None
         self.compiled_forward_shim = _EngramCompiledForwardShim(
@@ -1164,6 +1457,19 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
                 draft_step_start.rows_key(
                     getattr(attention_metadata, "rows_in_trace", None)
                 ),
+            )
+        stage = self.__dict__.get("_split_key_stage")
+        if stage is not None:
+            # SGLANG_TPU_DSV41_ENGRAM_SPLIT: which program, and the form of the
+            # tail's carry input (its rows follow the token bucket).
+            carry = kwargs.get("split_carry")
+            key = (
+                *key,
+                "engram_split",
+                stage,
+                None
+                if carry is None
+                else tuple((tuple(t.shape), str(t.dtype)) for t in carry),
             )
         if not self._decoder_replay_on():
             return key
@@ -1484,7 +1790,89 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
             self.model_runner.model
         ):
             return call, warmup_async
+        if self._engram_split_on():
+            self._split_programs = self._compile_split(fn)
         return _carrying_engram(call), _carrying_engram(warmup_async)
+
+    def _engram_split_on(self) -> bool:
+        from sglang_tpu.models.deepseek_v41 import engram_split
+
+        return (
+            self.is_v41
+            and not self.model_runner.is_draft_worker
+            and self._engram_hasher is not None
+            and engram_split.enabled()
+        )
+
+    def _compile_split(self, fn) -> _SplitPrograms:
+        """SGLANG_TPU_DSV41_ENGRAM_SPLIT: direct-compile the head and the tail
+        of the target forward ``fn`` (each its own boundary and cache; the
+        specialization key adds the stage). Each reads its staged Engram rows
+        from the attention metadata (_carrying_engram).
+
+        The head's metadata carries the HBM layer's staged rows only: if the
+        host layer's upload slot were a head input too, PJRT would order that
+        H2D after the head (a buffer the running program reads), and the
+        upload could no longer overlap with the head."""
+        from sglang_tpu.models.deepseek_v41 import engram_split_forward
+
+        lm = self.model_runner.model
+
+        def head_fn(input_ids, positions, forward_batch, *args, **kwargs):
+            plan = self._engram_split_plan()
+            return engram_split_forward.head_forward(
+                lm,
+                plan.split_layer,
+                input_ids,
+                positions,
+                forward_batch,
+                *args,
+                **kwargs,
+            )
+
+        def tail_fn(input_ids, positions, forward_batch, *args, split_carry, **kwargs):
+            plan = self._engram_split_plan()
+            return engram_split_forward.tail_forward(
+                fn,
+                lm,
+                plan.split_layer,
+                input_ids,
+                positions,
+                forward_batch,
+                *args,
+                split_carry=split_carry,
+                **kwargs,
+            )
+
+        base = self.name
+        head, head_warmup = super()._direct_compile(head_fn, name=f"{base}_head")
+        tail, tail_warmup = super()._direct_compile(tail_fn, name=f"{base}_tail")
+        logger.info("[dsv41] site=engram_split installed head and tail programs")
+        return _SplitPrograms(
+            head=_carrying_engram(head),
+            head_warmup=_carrying_engram(head_warmup),
+            tail=_carrying_engram(tail),
+            tail_warmup=_carrying_engram(tail_warmup),
+        )
+
+    def _engram_split_plan(self):
+        """The split plan, made at the first split forward: the DSpark capture
+        layers are set after the policy installs (the draft attaches later)."""
+        plan = self.__dict__.get("_engram_split_plan_cached")
+        if plan is not None:
+            return plan
+        from sglang_tpu.models.deepseek_v41 import engram_split
+
+        server_args = self.model_runner.server_args
+        algorithm = str(getattr(server_args, "speculative_algorithm", None) or "")
+        if "DSPARK" in algorithm.upper():
+            assert self.model_runner.model.model.dspark_layers_to_capture is not None, (
+                "SGLANG_TPU_DSV41_ENGRAM_SPLIT: DSpark serves but the target's "
+                "capture layers are not set yet"
+            )
+        plan = engram_split.plan_for_model(self.model_runner.model, server_args)
+        self.__dict__["_engram_split_plan_cached"] = plan
+        return plan
 
 
 def _with_step_start(fn):
