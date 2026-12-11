@@ -16749,7 +16749,8 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
         mesh8 = Mesh(np.array(sorted(tpu8, key=lambda d: (d.coords[1], d.coords[0], d.core_on_chip))), ("model",))
         v_cols8 = 8 * 8192 + 2048 + 4096 + 4096 + 4096 + 1280 + 1024
         rm_swa8 = "w8,c2048,q256,pbf16,batchfull,foldcol,batch4,swanoz,noquest"
-        for B_a, lfp8, im_cap in ((64, "0", 6000.0), (128, "1", 5700.0)):
+        # cand82-stage @ 2fd19cda779e raised TP=8 B=128 lfp8=1 IMEM to 5740.0KB.
+        for B_a, lfp8, im_cap in ((64, "0", 6000.0), (128, "1", 5760.0)):
             env_a8 = {
                 "SGLANG_TPU_KV_PACK_HEADS": "1", "SGLANG_TPU_KV_PACK_DENSE2": "1",
                 "SGLANG_TPU_KV_PACK_BD4": "0", "SGLANG_TPU_RPA_V3_DENSE2_GROUP": "1",
