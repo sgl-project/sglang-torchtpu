@@ -2218,24 +2218,64 @@ def _ops(
         def _resolve_xor_a2a_gate_wo_mode(c_k: int):
             if c_k in (48, 64):
                 return "ck64_pad" if c_k == 48 else "ck64"
-            if c_k in (160, 288, 416, 480, 576) or (c_k == 640 and tp_d_ul == 8):
+            if (
+                c_k in (160, 224, 288, 320, 352, 416, 448, 480)
+                or (tp_d_ul == 8 and c_k in (96, 128, 192, 256, 384, 640))
+            ):
                 return "one_pass"
+            if 488 <= c_k <= 632 and c_k != 512 and c_k % 8 == 0:
+                if c_k % 16 == 0:
+                    return "one_pass"
+                return ("one_pass_pad16", ((c_k + 15) // 16) * 16)
             if c_k == 640 and tp_d_ul == 16:
                 return ("large_mc", 320, None)
-            if c_k == 768 and tp_d_ul == 16:
-                return ("large_mc", 384, 2048)
-            if c_k == 896:
-                return ("large_mc", 448, 2048)
+            if 640 < c_k < 1024:
+                if c_k == 768 and tp_d_ul == 8:
+                    return "xor1"
+                if c_k <= 768:
+                    return ("large_pad", 384, 768, 2048)
+                if c_k <= 896:
+                    return ("large_pad", 448, 896, 2048)
+                if c_k <= 960:
+                    return ("large_pad", 480, 960, 2048)
+                return ("large_pad", 512, 1024, None)
             if c_k <= 8192:
+                if c_k == 1152:
+                    return ("large_mc", 384, None)
                 if c_k == 2688 or not _supports_xor_a2a_gate_wo_ck(c_k):
                     mc_u = _pick_unaligned_a3_large_mc(c_k)
                     if mc_u is not None:
                         return ("large_mc", mc_u, None)
-                return "xor1" if _supports_xor_a2a_gate_wo_ck(c_k) else None
+                if _supports_xor_a2a_gate_wo_ck(c_k):
+                    return "xor1"
+                if c_k <= 2048 and c_k % 128 == 0:
+                    return None
+                _, _, mc_u, ck_p = min(
+                    (
+                        max(2 * mc, ((c_k + mc - 1) // mc) * mc),
+                        -mc,
+                        mc,
+                        max(2 * mc, ((c_k + mc - 1) // mc) * mc),
+                    )
+                    for mc in (512, 480, 448, 384)
+                )
+                return ("large_pad", mc_u, ck_p, None)
             if c_k % 512 == 0:
                 return ("large_mc", 512, None)
             if 12288 <= c_k <= 20480 and (512 - (c_k % 512)) <= 256:
                 return "large_pad512"
+            if c_k <= 20480 or c_k % 128 != 0:
+                mc_cands = (512, 480, 448, 384) if c_k < 12288 else (512, 480, 448)
+                _, _, mc_u, ck_p = min(
+                    (
+                        ((c_k + mc - 1) // mc) * mc,
+                        -mc,
+                        mc,
+                        ((c_k + mc - 1) // mc) * mc,
+                    )
+                    for mc in mc_cands
+                )
+                return ("large_pad", mc_u, ck_p, None)
             return None
 
         def a3_ul_full_body(raw_attn_k, gate_k, wo_in, wo_sc):
@@ -2290,6 +2330,16 @@ def _ops(
                         tp_axis=_AXIS,
                         sub_n=2048,
                     )
+                if xor_mode[0] == "one_pass_pad16":
+                    pad_len = xor_mode[1] - c_k
+                    return entry_exit.pallas_ulysses_xor_a2a_gate_wo_1pass(
+                        jnp.pad(q_3d, ((0, 0), (0, pad_len), (0, 0))),
+                        jnp.pad(gate_k, ((0, pad_len), (0, 0))),
+                        wo_in,
+                        wo_sc,
+                        tp_axis=_AXIS,
+                        sub_n=2048,
+                    )[:c_k]
                 if xor_mode == "xor1":
                     return pallas_ulysses_xor_a2a_gate_wo(
                         q_3d,
@@ -2305,6 +2355,20 @@ def _ops(
                         jnp.pad(gate_k, ((0, pad_len), (0, 0))),
                         wo_in,
                         wo_sc,
+                        tp_axis=_AXIS,
+                    )[:c_k]
+                if xor_mode[0] == "large_pad":
+                    _, mc_val, ck_p, sn_ov = xor_mode
+                    pad_len = ck_p - c_k
+                    q_in = jnp.pad(q_3d, ((0, 0), (0, pad_len), (0, 0))) if pad_len else q_3d
+                    g_in = jnp.pad(gate_k, ((0, pad_len), (0, 0))) if pad_len else gate_k
+                    return entry_exit.pallas_ulysses_xor_a2a_gate_wo_large(
+                        q_in,
+                        g_in,
+                        wo_in,
+                        wo_sc,
+                        m_chunk=mc_val,
+                        sub_n_override=sn_ov,
                         tp_axis=_AXIS,
                     )[:c_k]
                 _, mc_val, sn_ov = xor_mode

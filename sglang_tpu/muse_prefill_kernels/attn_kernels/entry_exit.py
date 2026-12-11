@@ -351,16 +351,33 @@ def pallas_fp8_lm_head_softcap(
 
     Pads `B` to a multiple of 8 rows (`m_pad >= 8`) for TPU MXU alignment. Uses 1D
     `v_shard // tn` grid for `m_pad <= 512` (or unaligned `m_pad < 960` not divisible
-    by `384`), 2D `(m_pad // bm, v_shard // tn)` grid (`bm in (512, 480, 448, 416,
-    384, 352, 320)`) for `m_pad >= 960` (and `m_pad == 768`) to avoid VMEM OOMs
-    and unaligned tail-split overhead, and splits remaining unaligned large batches
-    (`m_pad > 1024`) into a 2D `bm=512` head plus a 1D tail.
+    by `384`), 2D `(m_pad // bm, v_shard // tn)` grid (`bm in (480, 448, 416, 384,
+    352, 512, 320)`) with `tn=2048` when `bm <= 480` (for `m_pad >= 1280`, `768`,
+    `960`, and `B >= 1088` with `pad <= 64`) to avoid VMEM OOMs and unaligned
+    tail-split overhead, and splits remaining unaligned large batches into a 2D
+    `bm=512` head plus a 1D tail.
     """
     b_orig, h_dim = x_bf16.shape
     _, v_shard = w_lm_fp8.shape
     m_pad = max(8, ((b_orig + 7) // 8) * 8)
+    bm = None
+    if not (m_pad <= 512 or (m_pad < 960 and m_pad % 384 != 0)):
+        bm = next(
+            (d for d in (480, 448, 416, 384, 352, 512, 320) if m_pad % d == 0),
+            None,
+        )
+        if bm is None and b_orig >= 1088:
+            cands = [
+                (((b_orig + d - 1) // d) * d - b_orig, d == 512, -d, d)
+                for d in (480, 448, 416, 384, 352, 320, 512)
+                if ((b_orig + d - 1) // d) * d - b_orig <= 64
+            ]
+            if cands:
+                bm = min(cands)[3]
     if tn is None:
-        if (m_pad <= 384 or m_pad >= 512) and v_shard >= 1024 and v_shard % 1024 == 0:
+        if bm is not None and bm <= 480 and v_shard >= 2048 and v_shard % 2048 == 0:
+            eff_tn = 2048
+        elif (m_pad <= 384 or m_pad >= 512) and v_shard >= 1024 and v_shard % 1024 == 0:
             eff_tn = 1024
         elif v_shard >= 512 and v_shard % 512 == 0:
             eff_tn = 512
@@ -403,12 +420,6 @@ def pallas_fp8_lm_head_softcap(
         )(x_in, w_lm_fp8, w_lm_scale_2d)
         return out_padded[:b_orig]
 
-    bm = next(
-        (d for d in (512, 480, 448, 416, 384, 352, 320) if m_pad % d == 0),
-        None,
-    )
-    if bm is None and m_pad > 1024 and (512 - m_pad % 512) <= 64:
-        bm = 512
     if bm is not None:
         m_pad_2d = ((b_orig + bm - 1) // bm) * bm
         x_in = (
@@ -512,9 +523,18 @@ def pallas_embed_rmsnorm_bf16(
     """Single-pass Pallas FP32 RMSNorm (`eps=1e-5`) -> `bf16[T // TP, 8192]`."""
     t_shard, h_dim = embed_shard.shape
     tm_eff = next(t for t in (256, 128, 64, 32, 8) if t <= t_shard and t_shard % t == 0)
+    t_orig = t_shard
+    if tm == 256 and vmem_limit_mb == 32 and t_shard >= 1024 and tm_eff < 32:
+        pad_len = (256 - (t_shard % 256)) % 256
+        if pad_len > 0:
+            embed_shard = jnp.pad(embed_shard, ((0, pad_len), (0, 0)))
+            t_shard = t_orig + pad_len
+            tm_eff = 256
+    use_sub32 = t_shard >= 3072
+    eff_vmem_mb = max(vmem_limit_mb, 48) if use_sub32 else vmem_limit_mb
 
     def _norm_kernel(emb_ref, out_ref):
-        sub_r = min(128, tm_eff)
+        sub_r = min(32 if use_sub32 else 128, tm_eff)
         inv_h = jnp.float32(1.0 / float(h_dim))
         for r0 in range(0, tm_eff, sub_r):
             r1 = r0 + sub_r
@@ -531,7 +551,7 @@ def pallas_embed_rmsnorm_bf16(
                 xf = emb_ref[r0:r1, c0 : c0 + 1024].astype(jnp.float32)
                 out_ref[r0:r1, c0 : c0 + 1024] = (xf * inv_rms).astype(jnp.bfloat16)
 
-    return pl.pallas_call(
+    out = pl.pallas_call(
         _norm_kernel,
         grid=(t_shard // tm_eff,),
         in_specs=[pl.BlockSpec((tm_eff, h_dim), lambda i: (i, 0))],
@@ -539,10 +559,12 @@ def pallas_embed_rmsnorm_bf16(
         out_shape=jax.ShapeDtypeStruct((t_shard, h_dim), jnp.bfloat16),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel",),
-            vmem_limit_bytes=vmem_limit_mb * (1 << 20),
+            vmem_limit_bytes=eff_vmem_mb * (1 << 20),
+            disable_bounds_checks=(h_dim >= 128 and tm_eff % 8 == 0),
         ),
         name=f"pallas_embed_rmsnorm_bf16_tm{tm_eff}",
     )(embed_shard)
+    return out[:t_orig] if t_shard != t_orig else out
 
 
 def _barrier_1d(tp_axis: str, tp_deg: int, me: jax.Array) -> None:
@@ -926,22 +948,24 @@ def pallas_entry_fused_a2a_norm(
     """
     tp_deg, t_shard, h_col = src_3d.shape
     h_dim = tp_deg * h_col
-    tm_cands = (
-        (256, 128, 64, 32, 8)
-        if (tp_deg == 8 and t_shard >= 16384 and out_dtype == jnp.bfloat16)
-        else (
-            (64, 32, 8)
-            if (
-                (tp_deg == 16 and t_shard <= 4096)
-                or (
-                    tp_deg == 8
-                    and (t_shard <= 512 or (t_shard == 1024 and out_dtype == jnp.bfloat16))
-                )
-            )
-            else (128, 64, 32, 8)
-        )
-    )
-    tm = next(t for t in tm_cands if t <= t_shard and t_shard % t == 0)
+    t_orig = t_shard
+
+    def _pick_tm_cands(ts: int) -> tuple[int, ...]:
+        if tp_deg == 8 and ts >= 16384 and out_dtype == jnp.bfloat16:
+            return (256, 128, 64, 32, 8)
+        if (tp_deg == 16 and ts <= 4096) or (
+            tp_deg == 8 and (ts <= 512 or (ts == 1024 and out_dtype == jnp.bfloat16))
+        ):
+            return (64, 32, 8)
+        return (128, 64, 32, 8)
+
+    tm = next(t for t in _pick_tm_cands(t_shard) if t <= t_shard and t_shard % t == 0)
+    if valid_mask_2d is None and 512 <= t_shard < 4096 and tm < 32:
+        pad_len = (128 - (t_shard % 128)) % 128
+        if pad_len > 0:
+            src_3d = jnp.pad(src_3d, ((0, 0), (0, pad_len), (0, 0)))
+            t_shard = t_orig + pad_len
+            tm = next(t for t in _pick_tm_cands(t_shard) if t <= t_shard and t_shard % t == 0)
     n_tiles = t_shard // tm
     hop_ds = (
         (1, 2, 4, 8, 3, 5, 6, 9, 10, 12, 7, 11, 13, 14, 15)
@@ -1123,7 +1147,7 @@ def pallas_entry_fused_a2a_norm(
         in_specs.append(pl.BlockSpec((t_shard, 128), lambda *_: (0, 0)))
         call_args.append(valid_mask_2d)
 
-    return pl.pallas_call(
+    out = pl.pallas_call(
         _fused_a2a_norm_kernel,
         grid=(1,),
         in_specs=in_specs,
@@ -1143,6 +1167,7 @@ def pallas_entry_fused_a2a_norm(
         ),
         name=f"pallas_embed_rmsnorm_bf16_a2a_tm{tm}",
     )(*call_args)
+    return out[:t_orig] if t_shard != t_orig else out
 
 
 def _sc_gather_2d(
@@ -1539,10 +1564,15 @@ def pallas_ulysses_xor_a2a_gate_wo_1pass(
         )
 
     use_pair = tp_deg == 16 and q_local == 512 and c_k == 64
-    k_sub = 1024 if use_pair else (512 if q_local > 512 else q_local)
-    n_k_sub = 1 if use_pair else (q_local // k_sub)
+    use_tp8_ks1k = tp_deg == 8 and q_local == 1024 and c_k <= 480
+    k_sub = 1024 if (use_pair or use_tp8_ks1k) else (512 if q_local > 512 else q_local)
+    n_k_sub = 1 if (use_pair or use_tp8_ks1k) else (q_local // k_sub)
     bn = n_dim
-    eff_bm = (c_k // 2 if c_k > 480 else c_k) if bm is None else bm
+    eff_bm = (
+        (c_k // 2 if (c_k > 480 or (use_tp8_ks1k and c_k >= 352 and c_k % 16 == 0)) else c_k)
+        if bm is None
+        else bm
+    )
     eff_out_bm = eff_bm if out_bm is None else out_bm
     if c_k % eff_bm != 0 or c_k % eff_out_bm != 0:
         raise ValueError(f"Expected c_k={c_k} divisible by bm={eff_bm} and out_bm={eff_out_bm}")
