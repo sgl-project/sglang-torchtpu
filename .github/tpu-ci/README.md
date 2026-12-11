@@ -191,14 +191,14 @@ and the admission budget. `weekly-update-tpu-est-time.yml` keeps it (and a
 `timeout_per_file` that mirrors it) at p90 × 1.25 of the nightlies' passing runs; the
 upstream est_time bot has no TPU data.
 
-PR unit and E2E suites also check actual execution against a 40-minute budget
-after their tests finish. This fails the gate when a suite is too slow, without
+PR unit and E2E suites also check actual execution against a budget (unit 40
+minutes, E2E 30) after their tests finish. This fails the gate when a suite is too slow, without
 interrupting tests. One monotonic timer covers the suite's parallel and serial
 phases, including model loading and precompilation. Queueing and pod startup
 happen before this timer starts.
 
 Set the repository Actions variable `TPU_PR_GATE_BUDGET_MINUTES` to override
-the default 40-minute budget for both PR lanes. Other callers keep this check
+the unit lane's budget and `TPU_PR_GATE_E2E_BUDGET_MINUTES` the E2E lane's. Other callers keep this check
 disabled unless they pass the reusable workflow's `execution_budget_minutes`
 input. Locally, use `test/run_suite.py --execution-budget-minutes 40`; `0` keeps
 the existing behavior without an execution-budget check. Per-file timeouts and
