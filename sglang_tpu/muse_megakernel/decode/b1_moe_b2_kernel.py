@@ -4360,8 +4360,48 @@ def resolve_step_c_rpa_plan(
         # sub4k and c16k_s2_sub8k while c8k_s4 OOMs).
         eff_c = min(cfg_rpa.chunk_sz, 8192)
         c_pgs = max(1, eff_c // max(page_size, 1))
+        # Wave-114 (dec-rpa-w114, approved #23315 under #22526/#22839 online-softmax associativity,
+        # K=1 cos>=0.99999957, md<=0.000977, 0 KV-skip, 0 expert-drop): on K>2 TP=16 BD4 BF16:
+        # - shared128 (B=128/256/384): sh_sub_chunk=2048 cuts -18..-19KB IMEM and wins -0.36..
+        #   -1.57ms (-1.52%..-2.89% SH480P, 0 regressions across MIX_P96..SH480P); keeps shared256
+        #   at sub=1024 (sub=2048 OOMs VMEM on shared256).
+        # - shared64 B=64 pps>160 (w109 pg=2/pbp=32/s=3 regime): sh_sub_chunk=4096 wins 8/8
+        #   (55/56 rounds: -0.55..-0.91ms / -2.06%..-5.46% across 128K/MIX_P272/SH208P/256K/
+        #   MIX544/SH256P/SH480P); keeps pps<=160 & privg4/s4 opt-outs at sub=1024.
+        use_bd4_sh128_bf16_sub2k = (
+            (not k2_fused)
+            and (world_size is None or int(world_size) == 16)
+            and sh_grp == 128
+            and eff_b in (128, 256, 384)
+            and not (cfg_rpa.shared_fp8_qkpv or cfg_rpa.shared_fp8_pv_only)
+            and not (raw_toks & {"shsub1k", "shsub512", "noshsub"})
+        )
+        use_bd4_sh64_b64_bf16_sub4k = (
+            (not k2_fused)
+            and (world_size is None or int(world_size) == 16)
+            and sh_grp == 64
+            and eff_b == 64
+            and pages_per_seq > 160
+            and not (cfg_rpa.shared_fp8_qkpv or cfg_rpa.shared_fp8_pv_only)
+            and not (
+                raw_toks
+                & {
+                    "shsub1k",
+                    "shsub2k",
+                    "shsub512",
+                    "noshsub",
+                    "noprivgrp",
+                    "privg2",
+                    "privg4",
+                    "s2",
+                    "s4",
+                }
+            )
+        )
         use_bd4_sh64_sub1k = (
             not (cfg_rpa.shared_fp8_qkpv or cfg_rpa.shared_fp8_pv_only)
+            and not use_bd4_sh128_bf16_sub2k
+            and not use_bd4_sh64_b64_bf16_sub4k
             and not (raw_toks & {"shsub2k", "shsub512", "noshsub"})
         )
         use_bd4_sh64_fp8_sub0 = (
@@ -4379,15 +4419,27 @@ def resolve_step_c_rpa_plan(
             and not (raw_toks & {"shsub2k", "shsub1k", "shsub512", "noshsub"})
         )
         eff_sub = (
-            1024
-            if use_bd4_sh64_sub1k
+            2048
+            if use_bd4_sh128_bf16_sub2k
             else (
-                0
-                if use_bd4_sh64_fp8_sub0
+                4096
+                if use_bd4_sh64_b64_bf16_sub4k
                 else (
-                    4096
-                    if use_bd4_sh64_fp8_sub4k
-                    else (min(cfg_rpa.sh_sub_chunk, 2048) if cfg_rpa.sh_sub_chunk > 0 else 0)
+                    1024
+                    if use_bd4_sh64_sub1k
+                    else (
+                        0
+                        if use_bd4_sh64_fp8_sub0
+                        else (
+                            4096
+                            if use_bd4_sh64_fp8_sub4k
+                            else (
+                                min(cfg_rpa.sh_sub_chunk, 2048)
+                                if cfg_rpa.sh_sub_chunk > 0
+                                else 0
+                            )
+                        )
+                    )
                 )
             )
         )
