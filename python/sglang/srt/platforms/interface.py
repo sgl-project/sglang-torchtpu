@@ -133,6 +133,10 @@ class SRTPlatform(DeviceMixin):
         """
         pass
 
+    def may_reassign_node_rank(self, server_args) -> bool:
+        """Whether launch-time topology normalization may reassign node_rank."""
+        return False
+
     supports_mamba_extra_buffer: bool = False
 
     def supports_mamba_prefix_cache(self, model_config) -> bool:
