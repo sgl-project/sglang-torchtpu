@@ -1,0 +1,267 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU contracts for shared chain acceptance."""
+
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import torch
+
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.model_executor.forward_batch_info import LogitsOutputMode
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.experimental.speculative import base_spec_worker
+from sglang_tpu.experimental.speculative.block_spec_worker import TpuBlockSpecWorker
+from sglang_tpu.experimental.speculative.chain_verifier import ChainVerifier, SpecOps
+from sglang_tpu.experimental.speculative.spec_ops import (
+    TARGET_CANDIDATES,
+    apply_verify_logit_bias,
+)
+from sglang_tpu.experimental.speculative.spec_types import (
+    BucketState,
+    DraftResult,
+    SpecState,
+)
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+def _worker() -> TpuBlockSpecWorker:
+    worker = object.__new__(TpuBlockSpecWorker)
+    worker.num_verify_rows = 3
+    worker._accept_threshold_single = worker._accept_threshold_acc = 1.0
+    worker._block_verification = False
+    worker._simulate_acc_len = 0
+    worker._verify_top_k_width = None
+    worker._rank_check_interval = 0
+    worker._rng_step = torch.zeros((1,), dtype=torch.int64)
+    worker.make_verify_input = Mock()
+    return worker
+
+
+def _greedy_step():
+    state = SpecState(torch.tensor([0, 0]), torch.tensor([10, 0]), torch.tensor([2, 0]))
+    bucket = BucketState(
+        torch.tensor([2]), state, torch.tensor([True, False]), None, None
+    )
+    draft = DraftResult(
+        torch.tensor([[1, 2], [3, 2]]), None, torch.tensor([2, 2], dtype=torch.int32)
+    )
+    return bucket, draft
+
+
+class TestChainComponents(CustomTestCase):
+    def test_greedy_verify_commits_live_rows_and_preserves_bucket_rows(self):
+        worker = _worker()
+        winners = torch.tensor([[1, 2, 3], [3, 2, 1]])
+        logits = torch.nn.functional.one_hot(winners, 5).float().reshape(6, 5)
+        worker._forward_target_verify = Mock(
+            return_value=LogitsProcessorOutput(next_token_logits=logits)
+        )
+        bucket, draft = _greedy_step()
+        rng_step = worker._rng_step
+        out, accept = worker.verify(None, bucket, None, draft, None)
+        self.assertIs(out.next_token_logits, logits)
+        self.assertEqual(accept.accept_tokens.tolist(), [[1, 2, 3], [3, 2, 1]])
+        self.assertEqual(accept.accept_lens.tolist(), [3, 0])
+        self.assertEqual(accept.next_seq_lens.tolist(), [13, 0])
+        # Greedy acceptance draws no randoms, so the rank-shared counter stays.
+        self.assertIs(worker._rng_step, rng_step)
+
+    def test_verify_runs_the_ops_its_verifier_bundles(self):
+        worker = _worker()
+        logits = torch.zeros((6, 5))
+        worker._forward_target_verify = Mock(
+            return_value=LogitsProcessorOutput(next_token_logits=logits)
+        )
+        accepted = object()
+        greedy = Mock(return_value=accepted)
+        worker.verifier = ChainVerifier(ops=SpecOps(accept_greedy_step=greedy))
+        bucket, draft = _greedy_step()
+        _, accept = worker.verify(None, bucket, None, draft, None)
+        self.assertIs(accept, accepted)
+        greedy.assert_called_once()
+        self.assertIs(greedy.call_args.args[0], logits)
+
+    def test_sampled_verify_advances_the_rank_shared_counter(self):
+        """Every rank draws hash_uniforms from rng_step; a sampled step that left
+        it in place would reuse the same randoms on every later step."""
+        worker = _worker()
+        vocab = 5
+        worker._forward_target_verify = Mock(
+            return_value=LogitsProcessorOutput(
+                next_token_logits=torch.zeros((3, vocab))
+            )
+        )
+        state = SpecState(torch.tensor([0]), torch.tensor([4]), torch.tensor([1]))
+        bucket = BucketState(
+            torch.tensor([1]),
+            state,
+            torch.tensor([True]),
+            torch.ones((1,)),
+            torch.full((1,), vocab, dtype=torch.int32),
+        )
+        draft = DraftResult(
+            torch.tensor([[1, 2]]),
+            torch.zeros((1, 2, vocab)),
+            torch.tensor([2], dtype=torch.int32),
+        )
+        worker.verify(None, bucket, None, draft, None)
+        self.assertEqual(worker._rng_step.tolist(), [1])
+
+    def test_shared_bias_repeats_per_request_without_modifying_padding(self):
+        logits = torch.tensor([[3.0, 1.0, 0.0]]).repeat(12, 1)
+        bias = torch.zeros((4, 3))
+        bias[0, 1] = 5.0
+        bias[1, 2] = 6.0
+        adjusted = apply_verify_logit_bias(logits, bias, 3)
+        self.assertEqual(adjusted.argmax(-1).tolist(), [1] * 3 + [2] * 3 + [0] * 6)
+        torch.testing.assert_close(adjusted[6:], logits[6:])
+        self.assertTrue(torch.all(logits[:, 0] == 3.0))
+
+    def test_biased_verify_accepts_on_full_vocab_logits(self):
+        """A worker that verifies greedy steps on the target's distributed top-k
+        must gather every logit once a bias can lift a token into the top-k."""
+        worker = _worker()
+        worker._verify_top_k_width = 4
+        winners = torch.tensor([[1, 2, 3], [3, 2, 1]])
+        logits = torch.nn.functional.one_hot(winners, 5).float().reshape(6, 5)
+        target = Mock(
+            return_value=SimpleNamespace(
+                logits_output=LogitsProcessorOutput(next_token_logits=logits)
+            )
+        )
+        worker._target_worker = SimpleNamespace(forward_batch_generation=target)
+        bias = torch.zeros((2, 5))
+        bias[0, 4] = 5.0
+        sampling_info = SimpleNamespace(
+            logit_bias=torch.zeros((1, 5)), device_logit_bias=Mock(return_value=bias)
+        )
+        bucket, draft = _greedy_step()
+        with patch.object(
+            worker,
+            "_build_verify_batch",
+            return_value=SimpleNamespace(spec_info=SimpleNamespace()),
+        ):
+            _, accept = worker.verify(
+                SimpleNamespace(sampling_info=sampling_info), bucket, None, draft, None
+            )
+        sampling_info.device_logit_bias.assert_called_once_with(2)
+        forward_batch = target.call_args.kwargs["forward_batch"]
+        self.assertEqual(forward_batch.logits_output_mode, LogitsOutputMode.FULL_VOCAB)
+        self.assertEqual(accept.accept_tokens[0].tolist(), [4, -1, -1])
+        self.assertEqual(accept.accept_lens.tolist(), [1, 0])
+
+    def test_unbiased_verify_keeps_the_top_k_mode_and_ops(self):
+        """Without a bias, a worker that verifies greedy steps on the target's
+        distributed top-k must keep doing so; full-vocabulary verify gathers
+        every logit on the hot path."""
+        worker = _worker()
+        worker._verify_top_k_width = 4
+        top_ids = torch.zeros((6, TARGET_CANDIDATES), dtype=torch.int32)
+        logits_output = LogitsProcessorOutput(
+            next_token_logits=None,
+            next_token_global_top_k_logits=torch.zeros((6, TARGET_CANDIDATES)),
+            next_token_global_top_k_token_ids=top_ids,
+        )
+        target = Mock(return_value=SimpleNamespace(logits_output=logits_output))
+        worker._target_worker = SimpleNamespace(forward_batch_generation=target)
+        accepted = object()
+        greedy_top_k = Mock(return_value=accepted)
+        worker.verifier = ChainVerifier(
+            ops=SpecOps(accept_greedy_top_k_step=greedy_top_k)
+        )
+        sampling_info = SimpleNamespace(logit_bias=None, device_logit_bias=Mock())
+        bucket, draft = _greedy_step()
+        with (
+            patch.object(
+                worker,
+                "_build_verify_batch",
+                return_value=SimpleNamespace(spec_info=SimpleNamespace()),
+            ),
+            patch.object(base_spec_worker, "apply_verify_logit_bias") as add_bias,
+        ):
+            out, accept = worker.verify(
+                SimpleNamespace(sampling_info=sampling_info), bucket, None, draft, None
+            )
+        forward_batch = target.call_args.kwargs["forward_batch"]
+        self.assertEqual(
+            forward_batch.logits_output_mode, LogitsOutputMode.DISTRIBUTED_TOP_K
+        )
+        sampling_info.device_logit_bias.assert_not_called()
+        add_bias.assert_not_called()
+        self.assertIs(out, logits_output)
+        self.assertIs(accept, accepted)
+        self.assertIs(greedy_top_k.call_args.args[0], top_ids)
+
+    def test_verify_bias_warmup_covers_every_bucket_and_width(self):
+        worker = _worker()
+        worker.device = torch.device("cpu")
+        worker._target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(model_config=SimpleNamespace(vocab_size=8))
+        )
+        worker._pad_bs = lambda bs: bs
+        calls = []
+        with (
+            patch.object(torch.accelerator, "current_stream"),
+            patch.object(
+                worker, "_b_bucketer", return_value=SimpleNamespace(buckets=[1, 4])
+            ),
+            patch.object(worker, "verify_widths", return_value=(2, 3)),
+            patch.object(
+                base_spec_worker,
+                "warmup_compiled_op",
+                lambda op, *args: calls.append((op, *args)),
+            ),
+        ):
+            worker._warmup_verify_logit_bias()
+        self.assertEqual(
+            {
+                (op, logits.shape, bias.shape, width)
+                for op, logits, bias, width in calls
+            },
+            {
+                (apply_verify_logit_bias, (pbs * width, 8), (pbs, 8), width)
+                for pbs in (1, 4)
+                for width in (2, 3)
+            },
+        )
+
+    def test_verifier_ops_replacing_registry_defaults_are_warmed(self):
+        """precompile_spec_v2_ops warms only the default op objects; a verifier
+        bundling another op would otherwise compile it at serving time."""
+        worker = _worker()
+        worker.device = torch.device("cpu")
+        worker._target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                model_config=SimpleNamespace(
+                    vocab_size=8, hidden_size=4, dtype=torch.float32
+                )
+            )
+        )
+        calls = []
+        with (
+            patch.object(
+                worker, "_b_bucketer", return_value=SimpleNamespace(buckets=[1, 4])
+            ),
+            patch.object(worker, "verify_widths", return_value=(2, 3)),
+            patch.object(
+                base_spec_worker,
+                "warmup_compiled_op",
+                lambda op, *args: calls.append((op, args[0].shape)),
+            ),
+        ):
+            worker._warmup_swapped_registry_ops()
+            self.assertEqual(calls, [])
+            greedy = Mock()
+            worker.verifier = ChainVerifier(ops=SpecOps(accept_greedy_step=greedy))
+            worker._warmup_swapped_registry_ops()
+        self.assertEqual(
+            set(calls),
+            {(greedy, (pbs * width, 8)) for pbs in (1, 4) for width in (2, 3)},
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

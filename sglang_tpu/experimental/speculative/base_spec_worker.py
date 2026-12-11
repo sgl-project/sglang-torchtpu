@@ -26,7 +26,6 @@ when the batch composition changes; only the scheduler-facing result is live bs.
 
 from __future__ import annotations
 
-import contextlib
 import itertools
 from abc import abstractmethod
 from collections.abc import Callable, Sequence
@@ -35,7 +34,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 from torch import nn
 
-from sglang.srt.compilation.compiled_op import warmup_compiled_op
+from sglang.srt.compilation.compiled_op import get_compiled_ops, warmup_compiled_op
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
@@ -97,6 +96,7 @@ from sglang_tpu.experimental.sampling.sampling_batch_info import (
     HostPaddedSamplingInfo,
     is_host_padded,
 )
+from sglang_tpu.experimental.speculative.chain_verifier import ChainVerifier, SpecOps
 from sglang_tpu.experimental.speculative.draft_forward import set_bucket_dp_metadata
 from sglang_tpu.experimental.speculative.draft_info import HostPaddedDraftInput
 from sglang_tpu.experimental.speculative.draft_worker import TpuDraftWorker
@@ -112,15 +112,8 @@ from sglang_tpu.experimental.speculative.pd_hidden_pool import (
 )
 from sglang_tpu.experimental.speculative.spec_ops import (
     TARGET_CANDIDATES,
-    accept_candidates_step,
-    accept_greedy_step,
-    accept_greedy_top_k_step,
-    accept_sampled_filtered_step,
-    accept_sampled_step,
-    accept_target_only_step,
-    accept_top_k_candidates_step,
+    apply_verify_logit_bias,
     build_verify_tokens,
-    finalize_accept,
     gather_future_bucket_state,
     live_result_rows,
     pad_state_rows,
@@ -142,6 +135,7 @@ from sglang_tpu.experimental.speculative.spec_utils import (
     pad_rows,
     padded_h2d,
 )
+from sglang_tpu.experimental.speculative.state_layout import SpecStateLayout
 from sglang_tpu.host_metadata_cache import HostMetadataCache
 from sglang_tpu.mamba_pool import (
     TpuMambaPool,
@@ -150,6 +144,7 @@ from sglang_tpu.mamba_pool import (
 )
 from sglang_tpu.overlap_utils_tpu import flush_direct_handoff_tpu
 from sglang_tpu.sampler import TpuSampler
+from sglang_tpu.spec_op_warmup import SpecOpWarmupContext
 from sglang_tpu.top_k import register_tpu_top_k_ops
 
 if TYPE_CHECKING:
@@ -200,6 +195,11 @@ class TpuSpecWorker(BaseSpecWorker):
     # Opt in only when verification applies the scheduler's additive snapshot
     # at the padded batch size. Live penalizer state is still unsupported.
     supports_additive_penalties = False
+    # The shared verify (_forward_target_verify) adds logit_bias and no other
+    # modifier: adapter-side verify adjustments must leave the bias out, and an
+    # adapter whose verify skips _forward_target_verify must set this False.
+    supports_logit_bias = True
+    verifier = ChainVerifier()
 
     def __init__(
         self,
@@ -428,8 +428,12 @@ class TpuSpecWorker(BaseSpecWorker):
         self._warmup_extend_sampling()
         self._warmup_relay_and_results()
         self._warmup_pd_hidden()
+        if get_disagg().disaggregation_mode != "prefill":
+            self._warmup_swapped_registry_ops()
         if not self._sampled_drafts and get_disagg().disaggregation_mode != "prefill":
             self._warmup_target_only_accept()
+        if get_disagg().disaggregation_mode != "prefill":
+            self._warmup_verify_logit_bias()
         # A PD prefill server never verifies, so its mamba pool has no checkpoints.
         if (
             self._target_has_linear_attn
@@ -551,7 +555,7 @@ class TpuSpecWorker(BaseSpecWorker):
         def zeros(*shape: int) -> torch.Tensor:
             return torch.zeros(shape, dtype=torch.int64, device=self.device)
 
-        return finalize_accept(
+        return self.verifier.ops.finalize_accept(
             zeros(padded_bs, width - 1),
             zeros(padded_bs),
             zeros(padded_bs),
@@ -762,6 +766,7 @@ class TpuSpecWorker(BaseSpecWorker):
         logits_output: LogitsProcessorOutput,
     ) -> AcceptResult:
         """Accept and finalize in one program; ranks agree without a broadcast (hash_uniforms)."""
+        finalize_accept = self.verifier.ops.finalize_accept
         draft_tokens = draft_result.draft_tokens
         state = bucket.state
         if self._simulate_acc_len > 0 and self._simulate_real_tokens:
@@ -795,108 +800,16 @@ class TpuSpecWorker(BaseSpecWorker):
                 state.seq_lens,
                 bucket.live_mask,
             )
-        num_rows = draft_tokens.shape[0] * self.num_verify_rows
-        if logits_output.has_next_token_global_top_k:
-            top_logits = logits_output.next_token_global_top_k_logits
-            top_ids = logits_output.next_token_global_top_k_token_ids
-            assert top_ids.shape == (num_rows, TARGET_CANDIDATES), top_ids.shape
-            if bucket.temperatures is None or bucket.top_ks is None:
-                return accept_greedy_top_k_step(
-                    top_ids,
-                    draft_tokens,
-                    draft_result.num_verify_drafts,
-                    state.seq_lens,
-                    bucket.live_mask,
-                )
-            assert draft_result.draft_candidates is not None
-            assert bucket.target_candidates
-            draft_ids, draft_logits = draft_result.draft_candidates
-            accept, self._rng_step = accept_top_k_candidates_step(
-                top_logits,
-                top_ids,
-                draft_tokens,
-                draft_result.num_verify_drafts,
-                draft_ids,
-                draft_logits,
-                bucket.temperatures,
-                bucket.top_ks,
-                state.seq_lens,
-                bucket.live_mask,
-                self._rng_step,
-                self._block_verification,
-            )
-            return accept
-        target_logits = logits_output.next_token_logits
-        assert target_logits.shape[0] == num_rows, (
-            "verify logits must keep the bucket rows"
+        accept, self._rng_step = self.verifier.accept(
+            logits_output=logits_output,
+            draft_result=draft_result,
+            bucket=bucket,
+            num_verify_rows=self.num_verify_rows,
+            rng_step=self._rng_step,
+            threshold_single=self._accept_threshold_single,
+            threshold_acc=self._accept_threshold_acc,
+            block_verification=self._block_verification,
         )
-        if bucket.temperatures is None or bucket.top_ks is None:
-            return accept_greedy_step(
-                target_logits,
-                draft_tokens,
-                draft_result.num_verify_drafts,
-                state.seq_lens,
-                bucket.live_mask,
-            )
-        if draft_result.draft_candidates is not None:
-            # The draft only sends candidates when the bucket allows it.
-            assert bucket.target_candidates
-            draft_ids, draft_logits = draft_result.draft_candidates
-            accept, self._rng_step = accept_candidates_step(
-                target_logits,
-                draft_tokens,
-                draft_result.num_verify_drafts,
-                draft_ids,
-                draft_logits,
-                bucket.temperatures,
-                bucket.top_ks,
-                state.seq_lens,
-                bucket.live_mask,
-                self._rng_step,
-                self._block_verification,
-            )
-        elif draft_result.draft_logits is None:
-            # A deterministic draft is a one-hot q: TPU EAGLE's target-only rule.
-            accept, self._rng_step = accept_target_only_step(
-                target_logits,
-                draft_tokens,
-                draft_result.num_verify_drafts,
-                bucket.temperatures,
-                bucket.top_ks,
-                bucket.top_ps,
-                bucket.min_ps,
-                self._accept_threshold_single,
-                self._accept_threshold_acc,
-                state.seq_lens,
-                bucket.live_mask,
-                self._rng_step,
-            )
-        elif bucket.need_filters:
-            accept, self._rng_step = accept_sampled_filtered_step(
-                target_logits,
-                draft_tokens,
-                draft_result.num_verify_drafts,
-                draft_result.draft_logits.float(),
-                bucket.temperatures,
-                bucket.top_ks,
-                bucket.top_ps,
-                bucket.min_ps,
-                state.seq_lens,
-                bucket.live_mask,
-                self._rng_step,
-            )
-        else:
-            accept, self._rng_step = accept_sampled_step(
-                target_logits,
-                draft_tokens,
-                draft_result.num_verify_drafts,
-                draft_result.draft_logits.float(),
-                bucket.temperatures,
-                bucket.top_ks,
-                state.seq_lens,
-                bucket.live_mask,
-                self._rng_step,
-            )
         return accept
 
     def _simulated_accept(
@@ -1229,7 +1142,7 @@ class TpuSpecWorker(BaseSpecWorker):
             verify_input=verify_input,
             verify_tokens=verify_tokens,
         )
-        accept = finalize_accept(
+        accept = self.verifier.ops.finalize_accept(
             draft_result.draft_tokens,
             self._device_zeros(state.seq_lens.shape[0]),
             state.bonus_tokens,
@@ -1270,7 +1183,7 @@ class TpuSpecWorker(BaseSpecWorker):
                 self.verify_widths(), self._b_bucketer().buckets
             ):
                 warmup_compiled_op(
-                    accept_target_only_step,
+                    self.verifier.ops.accept_target_only_step,
                     torch.zeros(
                         (padded_bs * width, vocab_size),
                         dtype=torch.float32,
@@ -1291,6 +1204,58 @@ class TpuSpecWorker(BaseSpecWorker):
                     torch.ones((padded_bs,), dtype=torch.bool, device=self.device),
                     self._rng_step,
                 )
+
+    def _warmup_swapped_registry_ops(self) -> None:
+        """Bundle ops that replace a registry-warmed default, warmed with its recipe.
+
+        precompile_spec_v2_ops warms the default op objects only.
+        """
+        recipes = {entry.op: entry.make_warmup_args for entry in get_compiled_ops()}
+        swapped = [
+            (op, recipes[default])
+            for op, default in zip(self.verifier.ops, SpecOps())
+            if op is not default and default in recipes
+        ]
+        if not swapped:
+            return
+        model_config = self.target_worker.model_runner.model_config
+        with torch.no_grad():
+            for width, pbs in itertools.product(
+                self.verify_widths(), self._b_bucketer().buckets
+            ):
+                context = SpecOpWarmupContext(
+                    device=self.device,
+                    physical_bs=pbs,
+                    num_verify_tokens=width,
+                    vocab_size=model_config.vocab_size,
+                    draft_vocab_size=model_config.vocab_size,
+                    hidden_size=model_config.hidden_size,
+                    hidden_dtype=model_config.dtype,
+                )
+                for op, make_warmup_args in swapped:
+                    warmup_compiled_op(op, *make_warmup_args(context))
+
+    def _warmup_verify_logit_bias(self) -> None:
+        """A biased verify's bias upload per batch bucket and its add per verify width."""
+        vocab_size = self.target_worker.model_runner.model_config.vocab_size
+        host_bias = torch.zeros((1, vocab_size))
+        with torch.no_grad(), eager_warmup() as materialize:
+            for pbs in self._b_bucketer().buckets:
+                sampling_info = self._warmup_sampling_info(pbs, vocab_size, greedy=True)
+                sampling_info.logit_bias = host_bias
+                logit_bias = sampling_info.device_logit_bias(pbs)
+                materialize(logit_bias)
+                for width in self.verify_widths():
+                    warmup_compiled_op(
+                        apply_verify_logit_bias,
+                        torch.zeros(
+                            (pbs * width, vocab_size),
+                            dtype=torch.float32,
+                            device=self.device,
+                        ),
+                        logit_bias,
+                        width,
+                    )
 
     def sync_target_tokens(self, next_token_ids: torch.Tensor) -> torch.Tensor:
         """extend()'s sync of the target's sampled tokens."""
@@ -1435,8 +1400,11 @@ class TpuSpecWorker(BaseSpecWorker):
             torch.ones((padded_bs,), dtype=torch.bool, device=self.device),
             self._rng_step,
         )
-        warmup_compiled_op(accept_sampled_step, *args, *tail)
-        warmup_compiled_op(accept_sampled_filtered_step, *args, top_ps, min_ps, *tail)
+        ops = self.verifier.ops
+        warmup_compiled_op(ops.accept_sampled_step, *args, *tail)
+        warmup_compiled_op(
+            ops.accept_sampled_filtered_step, *args, top_ps, min_ps, *tail
+        )
 
     def _warmup_candidates_accept(
         self,
@@ -1450,7 +1418,7 @@ class TpuSpecWorker(BaseSpecWorker):
         if self._verify_top_k_width is not None:
             rows = padded_bs * self.num_verify_rows
             warmup_compiled_op(
-                accept_top_k_candidates_step,
+                self.verifier.ops.accept_top_k_candidates_step,
                 torch.zeros(
                     (rows, TARGET_CANDIDATES), dtype=torch.float32, device=self.device
                 ),
@@ -1468,7 +1436,7 @@ class TpuSpecWorker(BaseSpecWorker):
                 self._block_verification,
             )
         warmup_compiled_op(
-            accept_candidates_step,
+            self.verifier.ops.accept_candidates_step,
             torch.zeros(
                 (padded_bs * self.num_verify_rows, vocab_size),
                 dtype=torch.float32,
@@ -1668,48 +1636,7 @@ class TpuSpecWorker(BaseSpecWorker):
         assert b_bucketer is not None
         return b_bucketer
 
-    @staticmethod
-    def _bucket_view(
-        batch: ScheduleBatch,
-        *,
-        bucket_state: SpecState,
-        verify_input: TpuSpecVerifyInput,
-        host_kv_rows: int | None,
-        **overrides: Any,
-    ) -> contextlib.AbstractContextManager[ScheduleBatch]:
-        """batch with its row fields at the bucket, restored on exit, for code that reads them.
-
-        init_new snapshots these; feeding the bucket rows leaves the shim nothing
-        to pad. Padded rows hold pool row 0 and host KV length 0, inactive in RPA;
-        host_kv_rows bounds the extra KV rows written past seq_lens; None skips
-        host bounds for device-built attention metadata. overrides set (and
-        restore) further batch fields.
-        """
-        padded_bs = bucket_state.seq_lens.shape[0]
-        assert verify_input.req_pool_indices_cpu.shape[0] == padded_bs
-        seq_lens_cpu, seq_lens_sum = (
-            (None, None)
-            if host_kv_rows is None
-            else verify_input.padded_kv_lens_after_rows(host_kv_rows)
-        )
-        multimodal_inputs = batch.multimodal_inputs
-        if multimodal_inputs is not None:
-            # Spec M-RoPE positions read one entry per (bucket) row.
-            multimodal_inputs = multimodal_inputs + [None] * (
-                padded_bs - len(multimodal_inputs)
-            )
-        view_fields = {
-            "multimodal_inputs": multimodal_inputs,
-            "seq_lens": bucket_state.seq_lens,
-            "seq_lens_cpu": seq_lens_cpu,
-            "seq_lens_sum": seq_lens_sum,
-            # Ignored by direct compile on TPU; None keeps the shim from padding it per bs.
-            "orig_seq_lens": None,
-            "req_pool_indices": bucket_state.req_pool_indices,
-            "req_pool_indices_cpu": verify_input.req_pool_indices_cpu,
-            **overrides,
-        }
-        return overridden_fields(batch, **view_fields)
+    _bucket_view = staticmethod(SpecStateLayout.bucket_view)
 
     def _build_verify_batch(
         self,
@@ -1776,6 +1703,11 @@ class TpuSpecWorker(BaseSpecWorker):
         spec_info: SpecInput,
         logits_output_mode: LogitsOutputMode,
     ) -> LogitsProcessorOutput:
+        padded_bs = bucket_state.seq_lens.shape[0]
+        logit_bias = self._verify_logit_bias(batch, padded_bs)
+        if logit_bias is not None:
+            # The bias moves the target's top-k; accept must read every logit.
+            logits_output_mode = LogitsOutputMode.FULL_VOCAB
         verify_forward_batch = self._build_verify_batch(
             batch=batch,
             bucket_state=bucket_state,
@@ -1795,8 +1727,23 @@ class TpuSpecWorker(BaseSpecWorker):
             # prepare_for_verify leaves TPU attention metadata to the runner.
             skip_attn_backend_init=False,
         )
-        # Algorithm-specific verifiers own any supported logits adjustments.
-        return target_out.logits_output
+        logits_output = target_out.logits_output
+        if logit_bias is not None:
+            logits_output.next_token_logits = apply_verify_logit_bias(
+                logits_output.next_token_logits,
+                logit_bias,
+                verify_tokens.shape[0] // padded_bs,
+            )
+        # Algorithm-specific verifiers own any other supported logits adjustments.
+        return logits_output
+
+    @staticmethod
+    def _verify_logit_bias(batch: ScheduleBatch, padded_bs: int) -> torch.Tensor | None:
+        """The requests' logit bias on device at the batch bucket, or None."""
+        sampling_info = batch.sampling_info
+        if sampling_info is None or sampling_info.logit_bias is None:
+            return None
+        return sampling_info.device_logit_bias(padded_bs)
 
     @staticmethod
     def _live_result_rows(
@@ -1881,11 +1828,14 @@ class TpuSpecWorker(BaseSpecWorker):
         sampling_info = batch.sampling_info
         if sampling_info is None:
             return
+        if sampling_info.logit_bias is not None and not self.supports_logit_bias:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not support logit_bias."
+            )
         # Their per-request device state is not bucket-padded, so filter/merge
         # would compile per batch-size pair.
         if (
-            sampling_info.logit_bias is not None
-            or (
+            (
                 sampling_info.acc_additive_penalties is not None
                 and not self.supports_additive_penalties
             )
@@ -1895,9 +1845,7 @@ class TpuSpecWorker(BaseSpecWorker):
                 and sampling_info.penalizer_orchestrator.is_required
             )
         ):
-            raise NotImplementedError(
-                "TpuSpecWorker does not support penalties or logit_bias."
-            )
+            raise NotImplementedError("TpuSpecWorker does not support penalties.")
         # The sort-based target filter keeps different boundary ties than the
         # verify filter, so filtered sampling needs the sort-free path on both.
         filters = _sampled_row_filters(sampling_info)

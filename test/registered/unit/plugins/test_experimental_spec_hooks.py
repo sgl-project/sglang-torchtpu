@@ -31,6 +31,7 @@ from sglang_tpu.experimental.speculative.block_info import (
 )
 from sglang_tpu.experimental.speculative.block_spec_worker import TpuBlockSpecWorker
 from sglang_tpu.experimental.speculative.chain_info import HostPaddedChainDraftInput
+from sglang_tpu.experimental.speculative.chain_verifier import ChainVerifier, SpecOps
 from sglang_tpu.experimental.speculative.spec_types import (
     DraftResult,
     TpuSpecVerifyInput,
@@ -248,6 +249,9 @@ class TestExperimentalSpecHooks(CustomTestCase):
         worker._tp_sync = MagicMock()
         worker._verify_top_k_width = None
         worker._rank_check_interval = 0
+        worker._rng_step = torch.zeros(1, dtype=torch.int64)
+        worker._accept_threshold_single = worker._accept_threshold_acc = 1.0
+        worker._block_verification = False
         logits = SimpleNamespace(
             next_token_logits=torch.zeros(2, 4), has_next_token_global_top_k=False
         )
@@ -267,7 +271,8 @@ class TestExperimentalSpecHooks(CustomTestCase):
         )
         metadata = SimpleNamespace()
         accepted = object()
-        batch, rows, addressing = object(), object(), object()
+        batch = SimpleNamespace(sampling_info=None)
+        rows, addressing = object(), object()
         with (
             patch.object(worker, "make_verify_input", return_value=metadata) as make,
             patch.object(
@@ -275,7 +280,13 @@ class TestExperimentalSpecHooks(CustomTestCase):
                 "_build_verify_batch",
                 return_value=SimpleNamespace(spec_info=metadata),
             ) as build,
-            patch.object(base_spec_worker, "accept_greedy_step", return_value=accepted),
+            patch.object(
+                worker,
+                "verifier",
+                ChainVerifier(
+                    ops=SpecOps(accept_greedy_step=MagicMock(return_value=accepted))
+                ),
+            ),
         ):
             result = worker.verify(batch, bucket, rows, draft, addressing)
         make.assert_called_once_with(
@@ -392,6 +403,94 @@ class TestExperimentalSpecHooks(CustomTestCase):
         self.assertEqual(len(forwarded), 5)
         self.assertIsNone(forwarded.penalizer_orchestrator)
         self.assertEqual(forwarded.on_device().temperatures.shape, (8, 1))
+
+    def test_logit_bias_follows_live_rows_through_filter_merge_and_larger_bucket(self):
+        batch = self.batch([2, 5, 8])
+        batch.reqs[0].sampling_params.logit_bias = {"1": 2.0}
+        batch.reqs[2].sampling_params.logit_bias = {"3": -4.0}
+        batch.sampling_info = SamplingBatchInfo.from_schedule_batch(batch, 32)
+        # Host placement must follow parameter_device, even with a device-side batch.
+        device_batch = self.batch([1])
+        device_batch.reqs[0].sampling_params.logit_bias = {"1": 3.0}
+        device_batch.device = "meta"
+        host_info = SamplingBatchInfo.from_schedule_batch(device_batch, 32)
+        self.assertEqual(host_info.logit_bias.device.type, "cpu")
+        self.assertEqual(host_info.logit_bias[0, 1].item(), 3.0)
+
+        batch.filter_batch(keep_indices=[2, 0])
+        other = self.batch([3, 4, 6])
+        batch.merge_batch(other)
+        info = batch.sampling_info
+        expected = torch.zeros((8, 32))
+        expected[0, 3] = -4.0
+        expected[1, 1] = 2.0
+        self.assertEqual(info.logit_bias.shape, (5, 32))
+        torch.testing.assert_close(info.device_logit_bias(8), expected)
+        # The sampler's device copy only checks for a bias; prefill adds it.
+        self.assertIs(info.on_device().logit_bias, info.logit_bias)
+        # A peer DP rank can enlarge the physical bucket independently of live bs.
+        torch.testing.assert_close(
+            info.device_logit_bias(16), torch.nn.functional.pad(expected, (0, 0, 0, 8))
+        )
+        # Once no live request carries a bias, verify may use the top-k again.
+        batch.filter_batch(keep_indices=[2, 3, 4])
+        self.assertIsNone(info.logit_bias)
+
+    def test_empty_or_zero_logit_bias_builds_no_bias(self):
+        """A request with logit_bias {} or all-zero values built an all-zero bias,
+        which kept every verify of its running batch off the target's top-k."""
+        batch = self.batch([2, 5])
+        batch.reqs[0].sampling_params.logit_bias = {}
+        batch.reqs[1].sampling_params.logit_bias = {"3": 0.0}
+        batch.sampling_info = SamplingBatchInfo.from_schedule_batch(batch, 32)
+        self.assertIsNone(batch.sampling_info.logit_bias)
+        other = self.batch([3])
+        other.reqs[0].sampling_params.logit_bias = {"1": 2.0}
+        other.sampling_info = SamplingBatchInfo.from_schedule_batch(other, 32)
+        batch.merge_batch(other)
+        expected = torch.zeros((3, 32))
+        expected[2, 1] = 2.0
+        torch.testing.assert_close(batch.sampling_info.logit_bias, expected)
+
+    def test_static_logit_bias_uploads_once_per_bucket_until_the_batch_changes(self):
+        batch = self.batch([2, 5, 8])
+        batch.reqs[0].sampling_params.logit_bias = {"1": 2.0}
+        batch.sampling_info = SamplingBatchInfo.from_schedule_batch(batch, 32)
+        info = batch.sampling_info
+        first = info.device_logit_bias(4)
+        # Every forward runs on a copy of the scheduler's info.
+        self.assertIs(info.copy_for_forward().device_logit_bias(4), first)
+        self.assertIsNot(info.device_logit_bias(8), first)
+        self.assertIs(info.device_logit_bias(4), first)
+        batch.filter_batch(keep_indices=[2, 0])
+        refreshed = info.device_logit_bias(4)
+        self.assertIsNot(refreshed, first)
+        expected = torch.zeros((4, 32))
+        expected[1, 1] = 2.0
+        torch.testing.assert_close(refreshed, expected)
+        # Dropping the last bias releases its device copies.
+        batch.filter_batch(keep_indices=[0])
+        self.assertIsNone(info.logit_bias)
+        self.assertEqual(info.device_bias.by_rows, {})
+
+    def test_prefill_preprocessing_adds_bias_at_the_bucket_rows(self):
+        from sglang.srt.model_executor.model_runner import ModelRunner
+
+        batch = self.batch([2, 5, 8])
+        batch.reqs[0].sampling_params.logit_bias = {"1": 2.0}
+        batch.reqs[2].sampling_params.logit_bias = {"3": -4.0}
+        batch.sampling_info = SamplingBatchInfo.from_schedule_batch(batch, 32)
+        # Extend logits keep the batch bucket's rows; the bias holds live host rows.
+        logits = torch.zeros((4, 32))
+        ModelRunner._preprocess_logits(
+            None,
+            LogitsProcessorOutput(next_token_logits=logits),
+            batch.sampling_info.copy_for_forward(),
+        )
+        expected = torch.zeros((4, 32))
+        expected[0, 1] = 2.0
+        expected[2, 3] = -4.0
+        torch.testing.assert_close(logits, expected)
 
     def test_host_sampling_params_repack_after_filter(self):
         batch = self.batch([2, 5])
@@ -1576,9 +1675,16 @@ class TestExperimentalSpecHooks(CustomTestCase):
             check(batch=penalized, pp_proxy_tensors=None)
         worker.supports_additive_penalties = True
         check(batch=penalized, pp_proxy_tensors=None)
+        # The shared verify applies logit_bias at the bucket rows.
+        with patch.object(penalized.sampling_info, "logit_bias", torch.zeros(2, 32)):
+            check(batch=penalized, pp_proxy_tensors=None)
+            # An adapter whose verify skips the shared one opts out.
+            worker.supports_logit_bias = False
+            with self.assertRaisesRegex(NotImplementedError, "logit_bias"):
+                check(batch=penalized, pp_proxy_tensors=None)
+            worker.supports_logit_bias = True
         for name, value in (
             ("acc_scaling_penalties", torch.ones(2, 32)),
-            ("logit_bias", torch.zeros(2, 32)),
             ("penalizer_orchestrator", SimpleNamespace(is_required=True)),
         ):
             with self.subTest(unsupported=name):
