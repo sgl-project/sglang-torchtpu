@@ -27,7 +27,7 @@ Design notes
 """
 
 # NOTE: do *not* add ``from __future__ import annotations`` here.
-# ``torch_tpu._internal.pallas.jax_op`` inspects the wrapped function's
+# ``torch.tpu.pallas.jax_op`` inspects the wrapped function's
 # annotations at registration time (``param.annotation is jax.Array``); under
 # PEP 563 those would be plain strings and validation would reject them.
 # Forward-reference types used only at type-check time are spelled as

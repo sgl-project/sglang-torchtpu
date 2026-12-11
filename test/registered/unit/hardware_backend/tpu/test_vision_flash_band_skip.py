@@ -33,7 +33,6 @@ register_tpu_ci(est_time=150, suite="stage-a-test-tpu-unit", chips=1)
 import contextlib
 import importlib.util
 import os
-import sys
 import types
 import unittest
 from unittest import mock
@@ -76,7 +75,7 @@ def _flags(block_q=0, max_seq=4096, band_skip=None):
 
 
 class _Op:
-    """What the stubbed ``pallas.jax_op`` returns: the op name and its JAX body."""
+    """What the stubbed ``torch.tpu.pallas.jax_op`` returns: the op name and its JAX body."""
 
     def __init__(self, name, fn):
         self.name, self.fn = name, fn
@@ -87,21 +86,12 @@ class _Op:
 
 @contextlib.contextmanager
 def _stub_torch_tpu():
-    internal = types.ModuleType("torch_tpu._internal")
-    internal.pallas = types.SimpleNamespace(jax_op=_Op)
-    root = types.ModuleType("torch_tpu")
-    root._internal = internal
-    stubs = {"torch_tpu": root, "torch_tpu._internal": internal}
-    saved = {name: sys.modules.get(name) for name in stubs}
-    sys.modules.update(stubs)
-    try:
+    import torch
+
+    # CPU CI has no torch_tpu, so torch.tpu may not exist; create it.
+    fake_tpu = types.SimpleNamespace(pallas=types.SimpleNamespace(jax_op=_Op))
+    with mock.patch.object(torch, "tpu", fake_tpu, create=True):
         yield
-    finally:
-        for name, module in saved.items():
-            if module is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = module
 
 
 def _get_op(block_q=0, max_seq=4096, band_skip=None, fresh=True):
