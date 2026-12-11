@@ -758,7 +758,13 @@ class TestGlm5NextVLDecoderTpuCompilePolicy(CustomTestCase):
         with (
             get_context().override_server_args(**_BASE_CONFIG, use_spmd_compile=True),
             get_parallel().override(
-                tp_size=8, tp_rank=0, attn_tp_size=8, attn_tp_rank=0
+                tp_size=8,
+                tp_rank=0,
+                attn_tp_size=8,
+                attn_tp_rank=0,
+                moe_ep_size=8,
+                moe_dp_size=1,
+                moe_tp_size=1,
             ),
             patch.object(
                 Qwen3VLDecoderTpuCompilePolicy, "install", return_value=True
