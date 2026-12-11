@@ -1292,6 +1292,14 @@ class TpuSRTPlatform(SRTPlatform):
     # Configuration lifecycle
     # ------------------------------------------------------------------
 
+    def may_reassign_node_rank(self, server_args: ServerArgs) -> bool:
+        if server_args.nnodes <= 1:
+            return False
+        from sglang.srt.arg_groups.overrides import resolving_view
+        from sglang_tpu.node_normalization import rewrites_host_order
+
+        return rewrites_host_order(resolving_view(server_args))
+
     def apply_server_args_defaults(self, server_args: ServerArgs) -> None:
         # Pre-publish resolution declares rather than writes, so every read below goes
         # through the live declaration view, this hook's own declarations included.
