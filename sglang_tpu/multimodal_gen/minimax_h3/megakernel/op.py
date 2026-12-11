@@ -126,47 +126,50 @@ STRUCTURED_TILINGS = {
         ignore_overrides=True,
     ),
 }
-# The kernel levers and the shapes each was checked at; the structured calls
-# at those shapes take it, every other call runs without it. Each maps to
-# kernel.stack's option of the same idea (see its docstring): lean_cut
-# cut_kv_compute, split_items, epilogue_chunks epilogue_chunk, wide_kv
-# kv_group 2, wide_kv_online kv_group (1, 2) (the two are exclusive),
-# modulate_pieces, prefetch_down (back on at 4 x 9,600, where stack_kwargs
-# turns it off), uniform_adaln, zero_ahead, mask_scores, cast_first,
-# step_tables, slab_modulate (with uniform_adaln only); sum_vouch: sum_bounds
-# (the vouched op only). All but sum_vouch keep the bits.
-# 16 x 2,432 rows (8 x 4,864's rows over 16 devices, the 56 heads padded to
-# 64: pack.padded_heads) takes 8 x 4,864's levers, and so do 8 x 4,352 and
-# 8 x 2,048 (the smaller canvases).
-_ALL = frozenset(
-    {(16, 2432), (8, 4864), (8, 4352), (8, 2048), (4, 9600), (2, 19456), (2, 19200)}
+# The kernel levers of the structured calls (lever_applies says which calls
+# take each). Each maps to kernel.stack's option of the same idea (see its
+# docstring): lean_cut cut_kv_compute, split_items, epilogue_chunks
+# epilogue_chunk, wide_kv kv_group 2, wide_kv_online kv_group (1, 2) (the two
+# are exclusive), modulate_pieces, prefetch_down, uniform_adaln, zero_ahead,
+# mask_scores, cast_first, step_tables, slab_modulate (with uniform_adaln
+# only); sum_vouch: sum_bounds (the vouched op only). All but sum_vouch keep
+# the bits.
+LEVERS = frozenset(
+    {
+        "lean_cut",
+        "split_items",
+        "epilogue_chunks",
+        "wide_kv",
+        "wide_kv_online",
+        "modulate_pieces",
+        "prefetch_down",
+        "uniform_adaln",
+        "zero_ahead",
+        "mask_scores",
+        "sum_vouch",
+        "cast_first",
+        "step_tables",
+        "slab_modulate",
+    }
 )
-# The R2V rows take neither key grouping nor prefetch_down.
-_R2V = frozenset({(8, 5760), (8, 5376)})
-LEVER_SHAPES = {
-    **{
-        lever: _ALL | _R2V
-        for lever in (
-            "lean_cut",
-            "split_items",
-            "modulate_pieces",
-            "uniform_adaln",
-            "zero_ahead",
-            "mask_scores",
-            "sum_vouch",
-            "cast_first",
-            "step_tables",
-            "slab_modulate",
-        )
-    },
-    "epilogue_chunks": frozenset(
-        {(16, 2432), (8, 4864), (8, 4352), (8, 2048), (2, 19456)}
-    )
-    | _R2V,
+# Key grouping goes with a measured tiling, so no rule gives it: the shapes
+# each flag was measured at.
+KV_GROUP_SHAPES = {
     "wide_kv": frozenset({(16, 2432), (8, 4864), (2, 19456), (2, 19200)}),
-    "wide_kv_online": _ALL,
-    "prefetch_down": frozenset({(4, 9600)}),
+    "wide_kv_online": frozenset(
+        {
+            (16, 2432),
+            (8, 4864),
+            (8, 4352),
+            (8, 2048),
+            (4, 9600),
+            (2, 19456),
+            (2, 19200),
+        }
+    ),
 }
+# No lever was measured at 8 x 4,992 rows.
+NO_LEVER_SHAPES = frozenset({(8, 4992)})
 # sum_vouch: the margin (log2 units) inside kernel.sum_safe_heads' window a
 # head's sums need to be tried at a fixed max the next step.
 SUM_VOUCH_MARGIN = 8.0
@@ -235,11 +238,20 @@ def structured_tiling(
     return dataclasses.replace(entry.tiling, **dict(overrides))
 
 
-def cut_kv_compute(devices: int, rows: int | None, levers=frozenset()) -> int:
-    """kernel.stack's cut_kv_compute for a structured call at ``rows`` a
-    device (0: off), also what its loop structure takes."""
-    on = "lean_cut" in levers and (devices, rows) in LEVER_SHAPES["lean_cut"]
-    return CUT_KV_COMPUTE if on else 0
+def lever_applies(lever: str, devices: int, rows: int, fitted: tl.Tiling) -> bool:
+    """Whether a structured call at ``rows`` a device takes ``lever``;
+    ``fitted``: the call's tiling, fitted to the rows."""
+    if (devices, rows) in NO_LEVER_SHAPES:
+        return False
+    if lever in KV_GROUP_SHAPES:
+        return (devices, rows) in KV_GROUP_SHAPES[lever]
+    if lever == "epilogue_chunks":
+        # A row tile of whole chunks already runs its epilogue in them.
+        return fitted.qkv_rows % EPILOGUE_CHUNK != 0
+    if lever == "prefetch_down":
+        # stack_kwargs turns the prefetch off at 4 devices only.
+        return devices == 4
+    return True
 
 
 def modulate_pieces(
@@ -258,16 +270,16 @@ def modulate_pieces(
 def check_levers(levers) -> None:
     """Refuses lever sets no call takes: wide_kv and wide_kv_online are
     exclusive (each sets the call's key groups), and every lever is one of
-    ``LEVER_SHAPES``.
+    ``LEVERS``.
 
     Raises:
       ValueError: If ``levers`` holds both, or an unknown lever.
     """
-    unknown = set(levers) - set(LEVER_SHAPES)
+    unknown = set(levers) - LEVERS
     if unknown:
         raise ValueError(
             f"MiniMax H3 megakernel levers {sorted(unknown)} are not among"
-            f" {sorted(LEVER_SHAPES)}"
+            f" {sorted(LEVERS)}"
         )
     if {"wide_kv", "wide_kv_online"} <= set(levers):
         raise ValueError(
@@ -302,9 +314,8 @@ def stack_kwargs(
     generic walk). A structured op also passes narrow_tail, which only a
     static structure shapes, and at 4 devices turns off the phase C
     down-weight prefetch (VMEM headroom at 9,600 rows a device; the same
-    bits). And each of ``levers`` (``LEVER_SHAPES``' names) that covers
-    ``rows`` a device; ``tiling`` and ``config``: the call's
-    (``modulate_pieces``)."""
+    bits). And each of ``levers`` that ``lever_applies`` to the call;
+    ``tiling`` and ``config``: the call's."""
     check_levers(levers)
     if structure is None:
         return types.MappingProxyType(dict(STACK_KWARGS, **GENERIC_KWARGS))
@@ -314,13 +325,14 @@ def stack_kwargs(
     if devices == 4:
         kwargs["prefetch_down"] = False
     # Only a static structure's calls (the generic walk keeps its program).
-    on = {
-        lever
-        for lever in levers
-        if structure and (devices, rows) in LEVER_SHAPES[lever]
-    }
+    if not (structure and levers):
+        return kwargs
+    config = config or ref.Config()
+    tiling = tiling or structured_tiling(devices, rows)
+    fitted = tiling.fit(config, rows, devices)
+    on = {lever for lever in levers if lever_applies(lever, devices, rows, fitted)}
     if "lean_cut" in on:
-        kwargs["cut_kv_compute"] = cut_kv_compute(devices, rows, levers)
+        kwargs["cut_kv_compute"] = CUT_KV_COMPUTE
     if "split_items" in on:
         kwargs["split_items"] = True
     if "epilogue_chunks" in on:
@@ -820,8 +832,8 @@ def build_stack_op(
     program per value. With ``vouch_margin`` the op is the vouched variant
     (``local_vouched_stack``): it takes the heads to try and the tally after
     the live length and returns the rows, the vouched heads and the tally.
-    ``levers``: the kernel levers of the structured calls (``LEVER_SHAPES``'
-    names, ``effective_levers``); ``tiling_overrides``: their tiling bounds
+    ``levers``: the kernel levers of the structured calls (of ``LEVERS``,
+    ``effective_levers``); ``tiling_overrides``: their tiling bounds
     (``parse_tiling``). ``span_q_tiles``: the generic walk's calls may take
     query tiles of several devices' rows (``call_tiling``). ``trace``: the
     kernel's xprof trace regions (``kernel.stack``'s ``trace``; profiling

@@ -823,7 +823,7 @@ def _flags(
     the tiling bounds, vouching, rows a device and sharded AdaLN projections."""
     from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
 
-    assert set(levers) <= set(op.LEVER_SHAPES), levers
+    assert set(levers) <= op.LEVERS, levers
     values = {
         "STATIC_STRUCTURE": structured,
         "TILING": tiling or None,
@@ -1097,7 +1097,7 @@ class TestMegakernelRefusals(CustomTestCase):
         with _flags(both, vouch=True):
             self.assertEqual(hook.read_options().levers, both)
 
-    @_needs(_HAS_JAX, "JAX (op.LEVER_SHAPES)")
+    @_needs(_HAS_JAX, "JAX (op.LEVERS)")
     def test_structured_options_take_every_lever_that_keeps_the_bits(self):
         # Every kernel lever is a default (it keeps the bits) or one of the
         # three flags: the key grouping, which goes with the tiling, and
@@ -1108,7 +1108,7 @@ class TestMegakernelRefusals(CustomTestCase):
 
         flagged = set(hook._LEVER_FLAGS)
         self.assertEqual(flagged, {"wide_kv", "wide_kv_online", "sum_vouch"})
-        self.assertEqual(hook.DEFAULT_LEVERS | flagged, set(op.LEVER_SHAPES))
+        self.assertEqual(hook.DEFAULT_LEVERS | flagged, op.LEVERS)
         self.assertFalse(hook.DEFAULT_LEVERS & flagged)
         structured = tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE
         with structured.override(True):
@@ -2237,10 +2237,10 @@ class TestMegakernelOptions(CustomTestCase):
             (line,) = [line for line in logs if "static loop structure" in line]
             self.assertIn("(at 2048, 4352, 4864, 4992, 5376, 5760 rows a device", line)
             for lever in flags:
-                self.assertIn(
-                    f"kernel lever {lever} at 2048, 4352, 4864, 5376, 5760 rows a device",
-                    line,
-                )
+                at = "2048, 4352, 4864, 5376, 5760"
+                if lever == "epilogue_chunks":
+                    at = "4352, 4864, 5376"
+                self.assertIn(f"kernel lever {lever} at {at} rows a device", line)
             self.assertIn(
                 "tiling bounds block_kv_compute=1024, block_kv_compute_online=512, "
                 "block_q=4864 (ignored at 5376, 5760 rows a device)",
@@ -2708,8 +2708,8 @@ def _served_small_errors(heads: int | None = None) -> dict:
             ),
             patch.object(
                 op,
-                "LEVER_SHAPES",
-                {lever: frozenset({shape}) for lever in op.LEVER_SHAPES},
+                "KV_GROUP_SHAPES",
+                {lever: frozenset({shape}) for lever in op.KV_GROUP_SHAPES},
             ),
             patch.object(op, "sharded_stack", plain),
             patch.object(op, "sharded_vouched_stack", vouched),

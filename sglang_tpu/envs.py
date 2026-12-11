@@ -208,8 +208,8 @@ class TpuEnvs:
     SGLANG_TPU_OPT_H3_MEGAKERNEL_SHARD_ADALN = EnvBool(True)
     # H3 megakernel: the static-structure calls (with
     # SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE) always take the kernel
-    # levers that keep the bits, each at the row counts minimax_h3/megakernel/op.py
-    # LEVER_SHAPES lists (minimax_h3/megakernel/hook.py DEFAULT_LEVERS). The key
+    # levers that keep the bits (minimax_h3/megakernel/hook.py DEFAULT_LEVERS),
+    # each where minimax_h3/megakernel/op.py lever_applies to the call. The key
     # grouping goes with the tiling, so it is a choice: at most one of
     # WIDE_KV: phase B moves and walks the keys two 2,048-key tiles at a time
     # (4,096-key DMAs and key steps, each run as the same 2,048- and 1,024-key

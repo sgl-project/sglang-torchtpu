@@ -41,7 +41,7 @@ Runtime patch, tracked debt:
   structure (``op.static_structure``, one program per padded row count and
   structure) at ``op.STRUCTURED_SHAPES``, the generic walk elsewhere. Those
   structured calls take the kernel levers that keep the bits
-  (:data:`DEFAULT_LEVERS`) at ``op.LEVER_SHAPES``' row counts, and the flagged
+  (:data:`DEFAULT_LEVERS`) where ``op.lever_applies``, and the flagged
   ones (``_WIDE_KV`` or ``_WIDE_KV_ONLINE``, ``_SUM_VOUCH``) and tiling bounds
   (``_TILING``) there too. ``_IMAGE_SPAN_Q_TILES``: on the image pipeline only,
   the generic walk takes query tiles of several devices' rows
@@ -109,8 +109,8 @@ VOUCH_MARGIN = 1.1
 _HOST_HEADROOM = 0.8
 # The packed builders' padding once a DiT is packed (pad_to_kernel_rows).
 _kernel_padding = None
-# The kernel levers (op.LEVER_SHAPES' names) the static-structure calls always
-# take, each at the shapes op.LEVER_SHAPES lists: they keep the bits. The key
+# The kernel levers (of op.LEVERS) the static-structure calls always take,
+# each where op.lever_applies: they keep the bits. The key
 # grouping (wide_kv or wide_kv_online) goes with the tiling, and sum_vouch
 # changes rounding, so those three are flags.
 DEFAULT_LEVERS = frozenset(
@@ -1211,10 +1211,10 @@ def _log_enabled(stack: H3MegakernelStack, devices: int, options: Options) -> No
             "rows (SGLANG_TPU_OPT_H3_MEGAKERNEL_IMAGE_SPAN_Q_TILES; changes rounding)"
         )
     if options.structured:
-        _log_structured(devices, options)
+        _log_structured(devices, config, options)
 
 
-def _log_structured(devices: int, options: Options) -> None:
+def _log_structured(devices: int, config, options: Options) -> None:
     from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op as stack_op
 
     shapes = sorted(
@@ -1235,10 +1235,18 @@ def _log_structured(devices: int, options: Options) -> None:
                 else ""
             )
         )
+    fitted = {
+        rows: stack_op.structured_tiling(
+            devices, rows, overrides=options.tiling_overrides
+        ).fit(config, rows, devices)
+        for rows in shapes
+    }
     for lever in sorted(options.levers):
-        at = sorted(
-            rows for count, rows in stack_op.LEVER_SHAPES[lever] if count == devices
-        )
+        at = [
+            rows
+            for rows in shapes
+            if stack_op.lever_applies(lever, devices, rows, fitted[rows])
+        ]
         notes.append(
             f"kernel lever {lever} at {', '.join(map(str, at)) or 'no'} rows a device"
         )

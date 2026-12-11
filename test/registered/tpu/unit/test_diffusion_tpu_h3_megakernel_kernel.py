@@ -693,7 +693,8 @@ class TestTiling(CustomTestCase):
         config = ref.Config()
         for name, shapes in {
             "STRUCTURED_TILINGS": op.STRUCTURED_TILINGS,
-            **op.LEVER_SHAPES,
+            "NO_LEVER_SHAPES": op.NO_LEVER_SHAPES,
+            **op.KV_GROUP_SHAPES,
         }.items():
             self.assertLessEqual(set(shapes), op.STRUCTURED_SHAPES, name)
         for (devices, rows), entry in op.STRUCTURED_TILINGS.items():
@@ -706,7 +707,7 @@ class TestTiling(CustomTestCase):
                         entry.tiling.key_tile or entry.tiling.block_kv,
                     ),
                 )
-        levers = set(op.LEVER_SHAPES) - {"wide_kv_online"}
+        levers = op.LEVERS - {"wide_kv_online"}
         for devices in {devices for devices, _ in op.STRUCTURED_SHAPES}:
             heads = -(-config.heads // devices) * devices
             op.check_structured(
@@ -812,7 +813,7 @@ class TestTiling(CustomTestCase):
                 op.check_structured(
                     config, devices, levers=levers, overrides=op.parse_tiling(bounds)
                 )
-        every = set(op.LEVER_SHAPES) - {"wide_kv_online"}
+        every = op.LEVERS - {"wide_kv_online"}
         for devices, bounds in (
             (8, "block_q=4864"),
             (4, "block_q=3840+split_q_tiles=1+epilogue_rows=160"),
@@ -952,7 +953,6 @@ class TestStackInterpret(CustomTestCase):
                 {shape: op.StructuredTiling(tiling=own, ignore_overrides=True)},
             ),
             patch.object(op, "STRUCTURED_SHAPES", frozenset({shape})),
-            patch.dict(op.LEVER_SHAPES, {lever: {shape} for lever in levers}),
         ):
             for used in (512, 450):
                 with self.subTest(used=used):
@@ -1755,7 +1755,7 @@ class TestOp(CustomTestCase):
         # epilogue chunks, 19 modulate pieces (608-row phase A tiles of 19
         # 32-row chunks, 28 head groups), wide_kv's two key tiles a step
         # (wide_kv_online: online layers only). None at 8 x 4,992 (a
-        # structured shape no lever covers) or in the generic walk.
+        # structured shape that takes none) or in the generic walk.
         op = self.op
         want = {
             "lean_cut": {"cut_kv_compute": 256},
@@ -1772,7 +1772,7 @@ class TestOp(CustomTestCase):
             "step_tables": {"step_tables": True},
             "slab_modulate": {"slab_modulate": True},
         }
-        self.assertEqual(set(want) | {"prefetch_down"}, set(op.LEVER_SHAPES))
+        self.assertEqual(set(want) | {"prefetch_down"}, op.LEVERS)
         base = dict(op.stack_kwargs(8, 100, rows=4864))
         self.assertEqual(
             base,
@@ -1808,6 +1808,27 @@ class TestOp(CustomTestCase):
                 "cast_first": True,
             },
         )
+
+    def test_epilogue_chunks_where_the_row_tile_cuts_them(self):
+        # Every structured call but 8 x 4,992's runs phase A's epilogue in
+        # 64-row chunks: the lever where the row tile cuts the tiling's own
+        # pass shorter (4,352, 4,864, 5,376), else that pass.
+        op, on = self.op, set()
+        for devices, rows in op.STRUCTURED_SHAPES - op.NO_LEVER_SHAPES:
+            with self.subTest(devices=devices, rows=rows):
+                config = dataclasses.replace(
+                    self.config, heads=self.pack.padded_heads(56, devices)
+                )
+                plan = op.call_plan(
+                    devices, rows, 1, frozenset({"epilogue_chunks"}), config=config
+                )
+                chunk = plan.options.get("epilogue_chunk")
+                fitted = plan.tiling.fit(config, rows, devices)
+                self.assertEqual(chunk or fitted.epilogue_rows, 64)
+                if chunk:
+                    self.assertLess(fitted.epilogue_rows, 64)
+                    on.add((devices, rows))
+        self.assertEqual(on, {(16, 2432), (8, 4352), (8, 4864), (8, 5376), (2, 19456)})
 
     def test_levers_that_change_nothing_or_clash(self):
         # sum_vouch certifies only the vouched op's tried heads and

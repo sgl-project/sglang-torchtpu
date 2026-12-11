@@ -921,7 +921,7 @@ def _lever_kwargs(arch, rows: int, devices: int, used: int, timesteps: int = 2):
 class TestShardWithKernelLevers(CustomTestCase):
     """The option with the lean cut lever (a default lever, ``hook.DEFAULT_LEVERS``,
     under the static structure it shapes): ``enable`` as rank ``r`` of ``P``
-    at a row count the lever covers (``op.LEVER_SHAPES``), against the same
+    at a row count the lever applies to (``op.lever_applies``), against the same
     rank with the option alone. The lever changes only the kernel program:
     the op's build takes it and the static structure is found with its cut
     tile, while the op receives the same inputs bit for bit after the same
@@ -993,8 +993,10 @@ class TestShardWithKernelLevers(CustomTestCase):
         real_structure = stack_op.static_structure
 
         def structure(used, devices, rows, config, levers, overrides):
-            cuts.append(stack_op.cut_kv_compute(devices, rows, levers))
-            return real_structure(used, devices, rows, config, levers, overrides)
+            first = real_structure(used, devices, rows, config, levers, overrides)
+            plan = stack_op.call_plan(devices, rows, first, levers, overrides, config)
+            cuts.append(plan.options.get("cut_kv_compute", 0))
+            return first
 
         for used in self._USED:
             x, kwargs = _lever_kwargs(arch, rows, devices, used)
@@ -1023,7 +1025,7 @@ class TestShardWithKernelLevers(CustomTestCase):
 
         _init_parallel()
         for devices, rows, rank, layers in self._CASES:
-            self.assertIn((devices, rows), stack_op.LEVER_SHAPES["lean_cut"])
+            self.assertIn((devices, rows), stack_op.STRUCTURED_SHAPES)
             arch = _arch(layers, heads=devices)
             projs = [block.adaln_proj for block in _tiny_model(arch).blocks]
             for vouch in (False, True):
