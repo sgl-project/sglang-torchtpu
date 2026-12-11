@@ -3899,7 +3899,7 @@ def fused_moe_full_bridge_and_ffn(
                                     local_topk_ids_u8.reshape(-1, 128),
                                     axis_name=expert_axis,
                                     tiled=False,
-                                    xy_torus=((ep_size == 8 and t_local != 2048) or (ep_size == 16 and t_local in (3072, 4096))),
+                                    xy_torus=(ep_size == 8 and t_local != 2048),
                                     collective_id=29,
                                 ).reshape(ep_size * t_local, topk)
                             else:
