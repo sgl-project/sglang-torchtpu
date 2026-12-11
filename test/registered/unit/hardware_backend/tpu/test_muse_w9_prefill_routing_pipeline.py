@@ -1725,7 +1725,7 @@ def test_w39_omit_omid_q2sb_b3_nospil_wfvec_ag1_and_lazy_rt() -> None:
                 # C48K_c1 / C64K_half: bpc=4 -> SC1D Stage C + OMIT_OMID tier==0 and forced tier==1 flush
                 (16, 16, 8, 2048, False, True, True),
                 (16, 16, 8, 2048, True, False, True),
-                # C128K_c1: bpc=3, rows_per_blk=64 -> exercises rpb<=32 guard (Stage B fallback) + OMIT_OMID
+                # C128K_c1: bpc=3, rows_per_blk=64 -> exercises fused Q2+SB rpb<=64 + OMIT_OMID
                 (16, 16, 8, 3072, False, True, False),
                 # EP=8 32K: bpc=8 -> exercises WFVEC EP=16-only guard + OMIT_OMID
                 (8, 32, 2, 4096, False, True, False),
@@ -1959,6 +1959,72 @@ def test_w39_omit_omid_q2sb_b3_nospil_wfvec_ag1_and_lazy_rt() -> None:
                 del comp
                 jax.clear_caches()
                 py_gc.collect()
+    finally:
+        jax.clear_caches()
+        py_gc.collect()
+
+
+def test_w45_ep16_qbsf_rpb64_and_bita_routes() -> None:
+    """Verify w45 EP=16 QBSF rpb<=64 fused Q2+SB & chunk bitonic/fast_stage_b 0-ULP parity."""
+    import gc as py_gc
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.experimental.pallas import tpu as pltpu
+
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels.routing_pallas import (
+        pallas_fused_qblock_sortfree_route,
+    )
+
+    eager_interp = pltpu.InterpretParams(
+        dma_execution_mode="on_wait",
+        detect_races=True,
+        uninitialized_memory="nan",
+    )
+    rng = np.random.default_rng(20261245)
+    try:
+        with _tpu7x_cpu_context(interpret=eager_interp):
+            for t_loc, bita, fsb, qtm in (
+                (512, False, False, 256),
+                (1024, False, False, 256),
+                (1536, False, False, 256),
+                (3072, True, True, 512),
+                (4096, True, True, 512),
+            ):
+                ep, e_base, e_rep = 16, 16, 8
+                e_loc = e_base + e_rep
+                t_glob = ep * t_loc
+                me_val = 1
+                go = jnp.int32(me_val * e_loc)
+                me = jnp.int32(me_val)
+                vt = jnp.array([t_glob - 19], jnp.int32)
+                g_np = rng.integers(0, ep * e_base, size=(t_glob, 8), dtype=np.uint8)
+                ug = jnp.asarray(g_np, dtype=jnp.uint8)
+                ul = ug[me_val * t_loc : (me_val + 1) * t_loc]
+                base_kw = dict(
+                    ep_size=ep,
+                    num_local_experts=e_loc,
+                    num_base_local=e_base,
+                    topk=8,
+                    quantum=qtm,
+                    has_pad_sentinel=True,
+                    zero_local_start=True,
+                    native_pack=True,
+                    compact_rotate_rs=True,
+                    skip_sentinel_bucket=True,
+                    return_rank_cnts=False,
+                    omit_omid_on_tier0=True,
+                )
+                ref = pallas_fused_qblock_sortfree_route(
+                    ug, ul, go, me, vt, **base_kw, bitonic_stage_a=False, fast_stage_b=False
+                )
+                got = pallas_fused_qblock_sortfree_route(
+                    ug, ul, go, me, vt, **base_kw, bitonic_stage_a=bita, fast_stage_b=fsb
+                )
+                for idx in (0, 1, 2, 3, 4):
+                    np.testing.assert_array_equal(np.asarray(got[idx]), np.asarray(ref[idx]))
+                assert int(got[5][2]) == int(ref[5][2])
+                np.testing.assert_array_equal(np.asarray(got[5][0]), np.asarray(ref[5][0]))
     finally:
         jax.clear_caches()
         py_gc.collect()
