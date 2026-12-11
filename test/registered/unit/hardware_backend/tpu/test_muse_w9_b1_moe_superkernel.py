@@ -5900,6 +5900,8 @@ def test_w105_bd4_sh64_fp8_s4_and_guards():
             world_size=16, k2_fused=k2_g,
         )
         assert okg and (cg.chunk_sz, cg.num_slots, cg.sh_sub_chunk) == (want_c, want_s, want_sub), (lbl, cg)
+        if lbl == "bf16_guard":
+            assert (cg.priv_group_size, cg.priv_blk_pages) == (8, 8), (lbl, cg)
 
     # 2. Race-detected eager Interpret 0-ULP parity (s=4 vs s=3 across sub=0 & shsub4k, 0x7F tail poison).
     ip_race = pltpu.InterpretParams(
@@ -5973,11 +5975,11 @@ def test_w105_bd4_sh64_fp8_s4_and_guards():
             shared_group_size=64, has_shared_prefix=True, allow_large_b=True,
             world_size=16, k2_fused=False, pg_in_hbm=True,
         )
-        assert ok_a and cfg_a.num_slots == 4
+        assert ok_a and cfg_a.num_slots == 3
         stride_a = mkb.resolve_step_c_pg_hbm_stride(
             {"cfg": cfg_a, "has_quest": False}, max_num_seqs=B_a, pages_per_seq=pps_a, interpret=False,
         )
-        assert stride_a == 2432, (B_a, stride_a)
+        assert stride_a == {128: 2432, 256: 4608, 384: 8960}[B_a], (B_a, stride_a)
 
         def _aot_sh_kern(*refs, _cfg=cfg_a, _ob=ob_a, _gv=gv_a):
             it = iter(refs)

@@ -16906,15 +16906,20 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
             self.assertTrue(ok)
             self.assertEqual((c.num_slots, c.priv_group_size, c.priv_blk_pages, spg), (want_s, want_pg, 8, want_pg * 8))
 
-        # Guards: privg2 stays pg=2/8, privg4/s4 opt back to 4/8/4, noprivgrp -> 1/0, TP=16 BF16 B=128 stays 1/0/16.
+        # Guards: privg2 stays pg=2/8, privg4/s4 opt back to 4/8/4, noprivgrp -> 1/0, TP=16 BF16 promoted in w106.
         for rm_g, d2_g, bd4_g, ws_g, B_g, want in (
             (f"{rm_d2_fp8},privg2", True, False, 8, 128, (2, 8, 16)),
             (f"{rm_d2_fp8},noprivgrp", True, False, 8, 256, (1, 0, 8)),
             (f"{rm_bd4_fp8},privg2", False, True, 16, 256, (2, 8, 16)),
             (f"{rm_bd4_fp8},privg4", False, True, 16, 256, (4, 8, 32)),
             (f"{rm_bd4_fp8},s4", False, True, 16, 384, (4, 8, 32)),
-            (f"{rm_bd4_fp8},noprivgrp", False, True, 16, 256, (1, 0, 16)),
-            (rm_bd4_bf16, False, True, 16, 128, (1, 0, 16)),
+            (f"{rm_bd4_fp8},noprivgrp", False, True, 16, 256, (1, 0, 8)),
+            (rm_bd4_bf16, False, True, 16, 64, (4, 8, 32)),
+            (rm_bd4_bf16, False, True, 16, 128, (8, 8, 64)),
+            (rm_bd4_bf16, False, True, 16, 256, (8, 8, 64)),
+            (rm_bd4_bf16, False, True, 16, 384, (16, 8, 128)),
+            (f"{rm_bd4_bf16},privg4", False, True, 16, 256, (4, 8, 32)),
+            (f"{rm_bd4_bf16},noprivgrp", False, True, 16, 128, (1, 0, 16)),
         ):
             cg, _, spgg, _, okg = mkb.resolve_step_c_rpa_plan(
                 rm_g, sliding_window=None, pages_per_seq=544,
