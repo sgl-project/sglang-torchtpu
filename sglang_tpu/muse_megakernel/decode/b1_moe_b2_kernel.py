@@ -4459,7 +4459,39 @@ def resolve_step_c_rpa_plan(
                 }
             )
         )
-        if use_bd4_sh64_fp8_c4k_s4 or use_bd4_sh128_256_fp8_c4k:
+        # Wave-111 (dec-rpa-w111): on K>2 (not k2_fused) TP=16 BD4 shared64 shfp8 B=64 with
+        # pps>160 (128K/256K), promote c=4096 s=4 sub=0 (fixing c8k pg=2/pbp=32 66.40M VMEM OOM)
+        # + pg=2/pbp=32 below (-7.65% MIX_P272, -2.84% 128K, -12.35% MIX_P544, -5.84% 256K 9/9,
+        # -449.5KB IMEM), preserving pps<=160 and explicit opt-outs.
+        use_bd4_sh64_fp8_b64_c4k = (
+            sh_s4
+            and bool(cfg_rpa.shared_fp8_qkpv)
+            and (world_size is None or int(world_size) == 16)
+            and sh_grp == 64
+            and eff_b == 64
+            and pages_per_seq > 160
+            and not (
+                raw_toks
+                & {
+                    "c8192",
+                    "c8k",
+                    "shsub4k",
+                    "shsub2k",
+                    "shsub1k",
+                    "shsub512",
+                    "noshsub",
+                    "s2",
+                    "s3",
+                    "s4",
+                    "noprivgrp",
+                    "privg2",
+                    "privg4",
+                    "privg8",
+                    "privg16",
+                }
+            )
+        )
+        if use_bd4_sh64_fp8_c4k_s4 or use_bd4_sh64_fp8_b64_c4k or use_bd4_sh128_256_fp8_c4k:
             eff_c = 4096
             c_pgs = max(1, eff_c // max(page_size, 1))
             eff_sub = 0
@@ -5368,7 +5400,18 @@ def resolve_step_c_rpa_plan(
                 or _w104_bd4_big
             )
         ):
-            _w107_sh = (
+            _w111_sh_b64 = (
+                eff_b == 64
+                and sh_grp == 64
+                and pages_per_seq > 160
+                and cfg_rpa.chunk_sz == 4096
+                and cfg_rpa.max_ring_pages == 8
+                and not (
+                    raw_toks
+                    & {"c8192", "c8k", "noprivgrp", "privg2", "privg4", "privg8", "privg16", "s2", "s3", "s4"}
+                )
+            )
+            _w107_sh = _w111_sh_b64 or (
                 _w104_bd4_big
                 and (
                     (cfg_rpa.chunk_sz == 4096 and cfg_rpa.max_ring_pages == 8)
@@ -5377,8 +5420,8 @@ def resolve_step_c_rpa_plan(
                 and not (raw_toks & {"privg4", "privg8", "privg16", "s2", "s3", "s4"})
             )
             if _w107_sh:
-                # Wave-107/109: SHFP8 pg=2/pbp=32 (spg=64):
-                # shared64: B=128/384 s=4, B=256 s=3.
+                # Wave-107/109/111: SHFP8 pg=2/pbp=32 (spg=64):
+                # shared64: B=64 (pps>160 c4k sub=0) / B=128 / B=384 s=4, B=256 s=3.
                 # shared128/256 (c4k sub=0): B=128/384 s=4 (-21%..-42%), B=256 s=3 (-17%..-45.5%).
                 _pg_w107, _pbp_w107 = 2, 32
                 _ns_w107 = 3 if eff_b == 256 else 4
@@ -5397,10 +5440,13 @@ def resolve_step_c_rpa_plan(
                     cfg_rpa, priv_group_size=_w105_bd4_pg, priv_blk_pages=8, num_slots=_ns_w104
                 )
                 priv_grp = _w105_bd4_pg
+        else:
+            _w111_sh_b64 = False
         need_slot_pg = max(bkv_slot_pages, priv_grp * priv_blk_pg)
         if (
             (_w104_bd4_big and priv_grp * priv_blk_pg in (32, 64, 128))
             or (_w106_bd4_bf16 and priv_blk_pg in (8, 32))
+            or (_w111_sh_b64 and priv_grp * priv_blk_pg == 64)
             or (cfg_rpa.num_slots * need_slot_pg * phys_page_rows <= max_bkv_rows)
         ):
             bkv_slot_pages = need_slot_pg

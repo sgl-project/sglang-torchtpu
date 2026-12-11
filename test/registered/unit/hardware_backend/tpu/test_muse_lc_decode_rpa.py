@@ -16735,7 +16735,7 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
             world_size=16, k2_fused=False,
         )
         self.assertTrue(ok64)
-        self.assertEqual((cb64.priv_group_size, cb64.priv_blk_pages, spg64), (4, 8, 32))
+        self.assertEqual((cb64.priv_group_size, cb64.priv_blk_pages, spg64), (2, 32, 64))
         cb128, _, spg128, _, ok128 = mkb.resolve_step_c_rpa_plan(
             rm_bd4_fp8, sliding_window=None, pages_per_seq=544, phys_page_rows=128,
             kv_pack_bd4=True, b_tokens=128, max_num_seqs=128,
@@ -17132,7 +17132,7 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
             ("tp16_bf_sc", rm_16_bf, True, False, 16, 160, (4, 8, 4)),
             ("tp16_bf_g4", f"{rm_16_bf},privg4", True, False, 16, 544, (4, 8, 4)),
             ("tp16_bf_s4", f"{rm_16_bf},s4", True, False, 16, 544, (4, 8, 4)),
-            ("tp16_sh_lc", rm_16_sh, True, False, 16, 544, (4, 8, 4)),
+            ("tp16_sh_lc", rm_16_sh, True, False, 16, 544, (2, 32, 4)),
             ("tp16_sh_sc", rm_16_sh, True, False, 16, 160, (4, 8, 4)),
             ("tp16_sh_g4", f"{rm_16_sh},privg4", True, False, 16, 544, (4, 8, 4)),
             ("tp8_bf_lc", rm_8_bf, False, True, 8, 544, (2, 16, 4)),
@@ -17181,7 +17181,7 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
             ("tp8_bf_b384_nopg", f"{rm_8_bf},noprivgrp", False, True, 8, 384, 64, 544, (4096, 4, 1, 0, 2048)),
             ("tp16_bf_b64_p272", rm_16_bf, True, False, 16, 64, 64, 272, (8192, 3, 2, 32, 1024)),
             ("tp16_bf_b64_p160", rm_16_bf, True, False, 16, 64, 64, 160, (8192, 4, 4, 8, 1024)),
-            ("tp16_sh_b64_p544", rm_16_sh, True, False, 16, 64, 64, 544, (8192, 4, 4, 8, 0)),
+            ("tp16_sh_b64_p544", rm_16_sh, True, False, 16, 64, 64, 544, (4096, 4, 2, 32, 0)),
             ("tp16_bf_sh128_b128", rm_16_bf.replace("shared64", "shared128"), True, False, 16, 128, 128, 544, (8192, 4, 2, 32, 1024)),
             ("tp16_bf_sh128_b256", rm_16_bf.replace("shared64", "shared128"), True, False, 16, 256, 128, 544, (8192, 4, 2, 32, 1024)),
             ("tp16_bf_sh128_b384", rm_16_bf.replace("shared64", "shared128"), True, False, 16, 384, 128, 544, (8192, 4, 2, 32, 1024)),
