@@ -1859,6 +1859,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             running_loras.update(req.lora_id for req in self.transfer_queue.queue)
             running_loras.update(req.lora_id for req in self.scheduler.waiting_queue)
 
+        # Requests whose KV may be in transfer at once (0: no limit).
+        max_transfer_reqs = max(
+            0, int(os.environ.get("SGLANG_DECODE_MAX_TRANSFER_REQS", "0") or 0)
+        )
         # Then, preallocate the remaining requests if possible
         for i, decode_req in enumerate(queue):
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
@@ -1869,6 +1873,16 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
             if not decode_req.waiting_for_input:
                 continue
+
+            if (
+                max_transfer_reqs
+                and len(self.transfer_queue.queue) + len(preallocated_reqs)
+                >= max_transfer_reqs
+            ):
+                # SGLANG_DECODE_MAX_TRANSFER_REQS: leave the rest waiting on the
+                # prefill side so in-flight transfers cannot take the pool from
+                # the running batch.
+                break
 
             if self.req_to_metadata_buffer_idx_allocator.available_size() <= 0:
                 break
