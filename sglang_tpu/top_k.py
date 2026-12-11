@@ -476,7 +476,9 @@ def distributed_tpu_top_k(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run exact distributed TopK through the direct-HBM Pallas ring; top-1 needs no sort."""
 
-    if k == 1:
+    if k == 1 and distributed_argmax_layout(
+        shard, int(group.rank_in_group), int(group.world_size)
+    ):
         return distributed_argmax(local_logits, shard, group=group)
 
     from sglang_tpu.kernels.distributed_topk import (
