@@ -495,6 +495,7 @@ class TestMambaInfoRouting(CustomTestCase):
                         memory = SimpleNamespace(
                             hicache_size=0,
                             hicache_ratio=2,
+                            hicache_state_ratio=None,
                             hicache_mem_layout="page_first_direct",
                             hicache_write_policy="write_through",
                             hicache_io_backend="direct",
@@ -1336,7 +1337,10 @@ class TestKvHostPoolRow(CustomTestCase):
                 hybrid_pool_assembler,
                 "get_memory",
                 return_value=SimpleNamespace(
-                    hicache_ratio=2, hicache_size=0, hicache_mem_layout="page_first"
+                    hicache_ratio=2,
+                    hicache_state_ratio=None,
+                    hicache_size=0,
+                    hicache_mem_layout="page_first",
                 ),
             ),
             patch.object(
@@ -1457,6 +1461,7 @@ class TestHybridMambaDeclaredIndexer(CustomTestCase):
                 return_value=SimpleNamespace(
                     hicache_size=0,
                     hicache_ratio=2,
+                    hicache_state_ratio=None,
                     hicache_mem_layout="page_first",
                     hicache_write_policy="write_through",
                     hicache_io_backend="kernel",
@@ -2061,6 +2066,7 @@ def _unified_memory(backend):
         hicache_storage_backend=backend,
         hicache_size=0,
         hicache_ratio=1.0,
+        hicache_state_ratio=None,
         hicache_mem_layout="layer_first",
         hicache_host_memory_mode="auto",
     )
@@ -2114,6 +2120,7 @@ class TestMtpMhaPhysicalConstruction(CustomTestCase):
                             "get_memory",
                             return_value=SimpleNamespace(
                                 hicache_ratio=1.0,
+                                hicache_state_ratio=None,
                                 hicache_size=0,
                                 hicache_mem_layout=layout,
                             ),
