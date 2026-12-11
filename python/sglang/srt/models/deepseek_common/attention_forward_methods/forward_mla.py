@@ -216,11 +216,7 @@ class DeepseekMLAForwardMixin:
             if get_parallel().attn_dcp_size <= 1:
                 return False
             if (
-                getattr(
-                    forward_batch.attn_backend,
-                    "_dcp",
-                    get_parallel().attn_dcp_size,
-                )
+                getattr(get_attn_backend(), "_dcp", get_parallel().attn_dcp_size)
                 <= 1
             ):
                 return False
