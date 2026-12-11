@@ -560,6 +560,7 @@ def fused_ep_moe_v2(
     shared_output_scale=None,
     hash_topk_weights=None,
     axis_name=None,
+    weight_offset=None,
 ):
     """Run fused EP MoE with all-gather or push dispatch.
 
@@ -594,6 +595,8 @@ def fused_ep_moe_v2(
     shared_expert=(w13, s13, w2, s2) appends a separate shared output;
     with shared_output_scale (K512 push only) the one output is instead
     shared + routed * shared_output_scale, the add folded into the combine.
+    weight_offset (push only): the weight and scale tables are a stack read
+    in place at row weight_offset + e (push_fused_moe.layer_k512).
     See README.md for placement, padding and caller-owned state contracts.
 
     K32Z (weight_format=WeightFormat.K32Z, either dispatch): w1/w2 are
@@ -615,6 +618,8 @@ def fused_ep_moe_v2(
         raise ValueError('hash_topk_weights needs dispatch="push"')
     if push_kw is None and axis_name is not None:
         raise ValueError('axis_name (a multi-axis mesh) needs dispatch="push"')
+    if push_kw is None and weight_offset is not None:
+        raise ValueError('weight_offset needs dispatch="push"')
     if push_kw is not None:
         from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import fused_ep_moe_push
 
@@ -657,6 +662,7 @@ def fused_ep_moe_v2(
                 else {"shared_output_scale": shared_output_scale}
             ),
             **({} if axis_name is None else {"axis_name": axis_name}),
+            **({} if weight_offset is None else {"weight_offset": weight_offset}),
             **push_kw,
         )
     form = weight_form(weight_format)

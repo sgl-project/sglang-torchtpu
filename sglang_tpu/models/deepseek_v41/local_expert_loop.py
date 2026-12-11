@@ -19,7 +19,10 @@ stream (one copy per distinct expert) plus a few microseconds.
 
 Operands are the push op's K512 forms (fused_ep_op conversions): w1 float4
 ``[E, H, 2 * IP]`` (gate | up, each padded to IP), w2 float4 ``[E, IP, H]``,
-and their row-padded flat f32 scale tables.
+and their row-padded flat f32 scale tables. ``stacked``: the tables hold
+several layers' experts (local_expert_moe.stack_layers) and a ``base`` [1] i32
+operand names this layer's first expert row; local expert e streams from row
+base + e, so the layer is read in place, never sliced out.
 """
 
 import functools
@@ -56,11 +59,12 @@ def build_expert_loop(
     logical_inter: int,
     act_fn: str,
     depth: int = 3,
+    stacked: bool = False,
 ):
     """``fn(x [rows, hidden], local_ids [rows, topk] i32 (-1 elsewhere),
-    weights [rows, topk] f32, w1, w2, w1_scale, w2_scale) -> [rows, hidden]``
-    in x's dtype. ``depth`` 3 keeps two copies in flight while an expert
-    computes."""
+    weights [rows, topk] f32, w1, w2, w1_scale, w2_scale[, base]) -> [rows,
+    hidden]`` in x's dtype (``base`` only when ``stacked``). ``depth`` 3 keeps
+    two copies in flight while an expert computes."""
     if hidden % QB or padded_inter % QB or not 0 < logical_inter <= padded_inter:
         raise ValueError(
             f"expert loop needs hidden / padded_inter multiples of {QB} and "
@@ -80,14 +84,17 @@ def build_expert_loop(
     # Down blocks: the logical K rows only (block-512 scales; the last one partial).
     nb1, nb2 = hidden // QB, -(-logical_inter // QB)
 
-    def kernel(
-        ids_sm, w_sm, x_vm, w1_hbm, w2_hbm, s1_hbm, s2_hbm,
-        out_vm, w1r, w2r, s1r, s2r, sems, seen, lid, wmat, cnt,
-    ):  # fmt: skip
+    def kernel(ids_sm, w_sm, *refs):
+        base_sm = refs[0] if stacked else None
+        (
+            x_vm, w1_hbm, w2_hbm, s1_hbm, s2_hbm,
+            out_vm, w1r, w2r, s1r, s2r, sems, seen, lid, wmat, cnt,
+        ) = refs[int(stacked) :]  # fmt: skip
         w1u, w2u = w1_hbm.bitcast(jnp.uint32), w2_hbm.bitcast(jnp.uint32)
 
         def copies(j, slot):
-            e = lid[j]
+            # The table row of local expert lid[j]: this layer's block of a stack.
+            e = lid[j] if base_sm is None else lid[j] + base_sm[0]
             return (
                 pltpu.make_async_copy(
                     w1u.at[e, :, pl.ds(0, logical_inter)],
@@ -225,11 +232,16 @@ def build_expert_loop(
         + s2_rows * hidden * 4
     )
 
-    def fn(x, local_ids, weights, w1, w2, w1_scale, w2_scale):
+    def fn(x, local_ids, weights, w1, w2, w1_scale, w2_scale, base=None):
+        if (base is not None) != stacked:
+            raise ValueError(f"expert loop stacked={stacked} takes base exactly then")
+        prefetch = (local_ids.astype(jnp.int32), weights.astype(jnp.float32))
+        if stacked:
+            prefetch += (base.reshape(1).astype(jnp.int32),)
         out = pl.pallas_call(
             kernel,
             grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=2,
+                num_scalar_prefetch=len(prefetch),
                 in_specs=[_VMEM, _HBM, _HBM, _HBM, _HBM],
                 out_specs=_VMEM,
                 grid=(),
@@ -249,10 +261,10 @@ def build_expert_loop(
             compiler_params=pltpu.CompilerParams(
                 vmem_limit_bytes=min(vmem_bytes + (24 << 20), 100 << 20)
             ),
-            name=f"dsv41_local_expert_loop_t{rows}_g{n_local}_i{logical_inter}_d{depth}",
+            name=f"dsv41_local_expert_loop_t{rows}_g{n_local}_i{logical_inter}_d{depth}"
+            + ("_stk" if stacked else ""),
         )(
-            local_ids.astype(jnp.int32),
-            weights.astype(jnp.float32),
+            *prefetch,
             x,
             w1,
             w2,

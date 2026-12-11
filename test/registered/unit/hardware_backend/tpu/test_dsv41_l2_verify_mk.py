@@ -374,8 +374,10 @@ def _fake_layer(layer_id, *, engram=None, ratio=2, compressor=None, table=None):
         _local_expert_w1_scale=_meta((32, 64), f32),
         _local_expert_w2_scale=_meta((16, 64), f32),
     )
+    # As local_expert_moe.prepare_layer leaves it (4 local experts here).
     setattr(experts, local_expert_moe.READY_ATTR, True)
-    setattr(experts, local_expert_moe._KEY_ATTR, (96, 1152))
+    setattr(experts, local_expert_moe._KEY_ATTR, (4, 1152))
+    setattr(experts, local_expert_moe.STACK_BASE, None)
     mlp = SimpleNamespace(
         gate=SimpleNamespace(weight=_meta((384, 5120), bf), e_score_correction_bias=_meta((384,), f32)),
         shared_experts=SimpleNamespace(gate_up_proj=linear(5120, 576), down_proj=linear(288, 5120)),
@@ -615,6 +617,13 @@ def _real_model(n=40):
 
 
 class TestLoadBuffers(_Isolated):
+    def setUp(self):
+        super().setUp()
+        # The stacked layers' unfused MoE op (built at load; needs the TPU mesh).
+        patcher = mock.patch("sglang_tpu.models.deepseek_v41.local_expert_moe._get_op")
+        self.get_op = patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_slab_is_the_kernels_small_slab(self):
         """Built in torch at load from the serving forms ([N, 1] scales, bf16
         norms, the (1, 8) sink row), the slab equals the kernel's own
@@ -654,33 +663,49 @@ class TestLoadBuffers(_Isolated):
             self.assertEqual(back["sink"].shape, (1, 8))
 
     def test_stacked_tables_put_layer_l_at_rows_l_times_n(self):
+        """stack_layers moves the layers' tables into one stack per table, layer
+        l's experts at rows l * n (the kernel's experts_stacked): every layer's
+        tables then are that stack, its base is l * n, and its own buffers are
+        freed."""
+        from sglang_tpu.models.deepseek_v41 import local_expert_moe as lem
+
         layers = [_materialize_small(_fake_layer(i), i) for i in (21, 22, 23)]
-        stacked = l2.stack_tables(layers)
-        names = ("_local_expert_w1", "_local_expert_w2", "_local_expert_w1_scale",
-                 "_local_expert_w2_scale")  # fmt: skip
-        for table, name in zip(stacked, names, strict=True):
-            parts = [getattr(x.mlp.experts, name) for x in layers]
-            self.assertEqual(table.dtype, parts[0].dtype)
-            self.assertEqual(table.shape[0], 3 * parts[0].shape[0])
-            self.assertTrue(
-                torch.equal(_bits8(table), torch.cat([_bits8(p) for p in parts]))
-            )
+        experts = [x.mlp.experts for x in layers]
+        own = [[getattr(e, name) for name in lem.TABLES] for e in experts]
+        want = [torch.cat([_bits8(o[k]).clone() for o in own]) for k in range(4)]
+        stacks = lem.stack_layers(experts)
+        for k, (stack, name) in enumerate(zip(stacks, lem.TABLES, strict=True)):
+            self.assertEqual(stack.dtype, own[0][k].dtype, name)
+            self.assertTrue(torch.equal(_bits8(stack), want[k]), name)
+            for e in experts:
+                self.assertIs(getattr(e, name), stack)
+        for i, e in enumerate(experts):
+            self.assertEqual(getattr(e, lem.STACK_BASE).tolist(), [4 * i])
+            self.assertTrue(all(t.untyped_storage().nbytes() == 0 for t in own[i]))
+        self.assertTrue(lem.stacked_together(experts))
+        self.assertFalse(lem.stacked_together(experts[:2]))
+        # Their unfused MoE op exists before the first trace.
+        self.get_op.assert_called_once_with(4, 1152, stacked=True)
+        with self.assertRaisesRegex(ValueError, "already a stack"):
+            lem.stack_layers(experts)
 
     def test_build_buffers_per_call(self):
+        from sglang_tpu.models.deepseek_v41 import local_expert_moe as lem
+
         model = _real_model()
         model.layers[26].engram = object()  # [25-27] fails its gate
         plan = _plan("segment", allowed=frozenset({(3, 7), (21, 23), (25, 27)}))
+        experts = model.layers[4].mlp.experts
+        per_layer = sum(
+            _bits8(getattr(experts, n)).numel()
+            * _bits8(getattr(experts, n)).element_size()
+            for n in lem.TABLES
+        )
         with self.assertLogs(l2.logger, logging.INFO) as logs:
             built, stacked = l2.build_buffers(model, plan)
         self.assertIn("segment=25-27 buffers=False why=engram@26", logs.output[0])
         self.assertEqual(built, [(3, 4, 5, 6, 7), (21, 22, 23)])
         self.assertEqual(l2._BUILT, [(3, 4, 5, 6, 7), (21, 22, 23)])
-        experts = model.layers[4].mlp.experts
-        per_layer = sum(
-            _bits8(t).numel() * _bits8(t).element_size()
-            for t in (experts._local_expert_w1, experts._local_expert_w2,
-                      experts._local_expert_w1_scale, experts._local_expert_w2_scale)
-        )  # fmt: skip
         self.assertEqual(stacked, 8 * per_layer)
         slab = getattr(model.layers[3], l2._SLAB_ATTR)
         self.assertEqual(tuple(slab.shape), (5, prog.SMALL_LANES))
@@ -688,12 +713,11 @@ class TestLoadBuffers(_Isolated):
         self.assertFalse(hasattr(model.layers[4], l2._SLAB_ATTR))
         buffers = l2.call_buffers(model, (21, 22, 23))
         self.assertIs(buffers[0], getattr(model.layers[21], l2._SLAB_ATTR))
-        self.assertEqual(
-            buffers[1].shape[0],
-            3 * model.layers[21].mlp.experts._local_expert_w1.shape[0],
-        )
+        self.assertIs(buffers[1], model.layers[23].mlp.experts._local_expert_w1)
+        self.assertEqual(buffers[1].shape[0], 3 * 4)
         self.assertIsNone(l2._buffers_reason(plan, model, (3, 4, 5, 6, 7)))
         self.assertEqual(l2._buffers_reason(plan, model, (25, 26, 27)), "no_buffers@25")
+        self.assertIsNone(model.layers[25].mlp.experts._local_expert_stack_base)
         # Layer mode: one-layer calls, their own tables, a [1, lanes] slab each.
         model = _real_model()
         built, stacked = l2.build_buffers(
@@ -705,9 +729,51 @@ class TestLoadBuffers(_Isolated):
                 tuple(getattr(model.layers[i], l2._SLAB_ATTR).shape),
                 (1, prog.SMALL_LANES),
             )
-            self.assertFalse(hasattr(model.layers[i], l2._TABLE_ATTRS[0]))
+            self.assertIsNone(getattr(model.layers[i].mlp.experts, lem.STACK_BASE))
         own = l2.call_buffers(model, (4,))
         self.assertIs(own[1], model.layers[4].mlp.experts._local_expert_w1)
+        self.assertEqual(own[1].shape[0], 4)
+
+    def test_expert_tables_are_one_copy_with_the_flag_on(self):
+        """Device bytes of the layers' tensors (distinct storages of every tensor
+        attribute of a plain layer and of its experts module: the routed-expert
+        tables and anything a load-time buffer adds besides the slab) with the
+        flag on in segment mode equal those with the flag off, for segment 3-7
+        and for every segment: the stacks replace the per-layer tables, nothing
+        is copied. Only the per-layer stack bases (one i32 each) are added."""
+        from sglang_tpu.models.deepseek_v41 import local_expert_moe as lem
+
+        def table_bytes(model) -> tuple:
+            storages, bases = {}, 0
+            for layer in model.layers:
+                if layer.layer_id in INDEX_LAYERS:
+                    continue  # meta tensors, never stacked
+                tensors = [*vars(layer).items(), *vars(layer.mlp.experts).items()]
+                for name, t in tensors:
+                    if not isinstance(t, torch.Tensor) or name == l2._SLAB_ATTR:
+                        continue
+                    if name == lem.STACK_BASE:
+                        bases += t.numel() * t.element_size()
+                        continue
+                    storage = t.untyped_storage()
+                    if storage.nbytes():
+                        storages[storage.data_ptr()] = storage.nbytes()
+            return sum(storages.values()), bases
+
+        model = _real_model()
+        experts = model.layers[4].mlp.experts
+        per_layer = sum(
+            _bits8(getattr(experts, n)).numel()
+            * _bits8(getattr(experts, n)).element_size()
+            for n in lem.TABLES
+        )
+        off, no_bases = table_bytes(model)
+        self.assertEqual(no_bases, 0)
+        for allowed, stacked_layers in ((frozenset({(3, 7)}), 5), (None, 32)):
+            model = _real_model()
+            _, stacked = l2.build_buffers(model, _plan("segment", allowed=allowed))
+            self.assertEqual(stacked, stacked_layers * per_layer)
+            self.assertEqual(table_bytes(model), (off, 4 * stacked_layers))
 
     def test_refresh_rewrites_the_slab_in_place(self):
         model = _real_model()
@@ -1198,11 +1264,78 @@ _EXPORT = textwrap.dedent(
 )
 
 
-def _run_export(cases) -> list:
+# The unfused MoE op of a layer whose tables are a stack (local_expert_moe's
+# _stacked op), exported for TPU on the serving (rank 8, ep 1) mesh. Per case:
+# the Mosaic kernels and the ops of every line that carries a stack type.
+_EXPORT_STACKED_MOE = textwrap.dedent(
+    """
+    import importlib.util, json, os, re, sys, types
+    os.environ["JAX_PLATFORMS"] = "cpu"
+    flags = [f for f in os.environ.get("XLA_FLAGS", "").split()
+             if not f.startswith("--xla_force_host_platform_device_count")]
+    os.environ["XLA_FLAGS"] = " ".join(flags + ["--xla_force_host_platform_device_count=8"])
+    import jax, jax.numpy as jnp, numpy as np
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    # sglang_tpu.moe's __init__ imports torch_tpu, and the push modules its
+    # jax_op at module level (never called here).
+    for name in ("sglang_tpu.moe", "sglang_tpu.moe.pallas"):
+        pkg = types.ModuleType(name)
+        pkg.__path__ = list(importlib.util.find_spec(name).submodule_search_locations)
+        sys.modules[name] = pkg
+    for name in ("torch_tpu", "torch_tpu._internal", "torch_tpu._internal.pallas"):
+        sys.modules.setdefault(name, types.ModuleType(name))
+    sys.modules["torch_tpu._internal.pallas"].jax_op = None
+    from sglang_tpu import pallas_export as pe
+    pe.get_pallas_tpu_device_kind = lambda: "TPU7x"
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.models.deepseek_v41 import fused_ep as fe, local_expert_moe as lem
+
+    n, layers, hidden, inter, logical, topk = 96, 5, 5120, 1536, 1152, 6
+    r1 = fe.fp4_scale_rows(hidden, 512, padded=True)
+    r2 = fe.fp4_scale_rows(inter, 512, padded=True)
+    e = layers * n
+    stack_types = [f"tensor<{t}>" for t in (
+        f"{e}x{hidden}x{2 * inter}xf4E2M1FN", f"{e}x{inter}x{hidden}xf4E2M1FN",
+        f"{e * r1}x{2 * inter}xf32", f"{e * r2}x{hidden}xf32",
+        f"{e}x{r1}x{2 * inter}xf32", f"{e}x{r2}x{hidden}xf32")]
+    # local_expert_moe._program_mesh: the program's devices as (rank, ep = 1).
+    mesh = Mesh(np.array(jax.devices()[:8]).reshape(8, 1), ("rank", "ep"))
+    shard = NamedSharding(mesh, P("ep"))
+    results = []
+    for rows in json.loads(sys.argv[1]):
+        avals = [jax.ShapeDtypeStruct(shape, dt, sharding=shard) for shape, dt in (
+            ((rows, hidden), jnp.bfloat16), ((e, hidden, 2 * inter), jnp.float4_e2m1fn),
+            ((e, inter, hidden), jnp.float4_e2m1fn), ((e * r1, 2 * inter), jnp.float32),
+            ((e * r2, hidden), jnp.float32), ((1,), jnp.int32),
+            ((rows, topk), jnp.int32), ((rows, topk), jnp.float32))]
+        with tpu_envs.SGLANG_TPU_DSV41_LOCAL_EXPERT_LOOP_MAX_ROWS.override(64), \\
+                pe.tpu_info_for_cpu_export(), \\
+                jax._src.config.export_ignore_forward_compatibility(True):
+            fn, _, _ = lem._make_jax_fn(mesh, n, logical, stacked=True)
+            exported = jax.export.export(jax.jit(fn), platforms=["tpu"])(*avals)
+        text = exported.mlir_module()
+        ops = set()
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("func.func") or not stripped.startswith("%"):
+                continue  # the signature, region ends
+            if any(t in line for t in stack_types):
+                op = re.search(r" = (?:\\(.*?\\) )?([a-z_]+\\.[a-z_]+)(?: @([A-Za-z_]+))?", line)
+                ops.add(op.group(1) + ("@" + op.group(2) if op.group(2) else ""))
+        results.append(dict(
+            rows=rows, outs=[list(a.shape) for a in exported.out_avals], stack_ops=sorted(ops),
+            kernels=sorted(set(re.findall(r'kernel_name = "([A-Za-z0-9_]+)', text)))))
+    print("RESULTS" + json.dumps(results))
+    """
+)
+
+
+def _run_export(cases, script=_EXPORT) -> list:
     root = Path(prog.__file__).resolve().parents[3]
     env = dict(os.environ, PYTHONPATH=f"{root / 'python'}{os.pathsep}{root}")
     proc = subprocess.run(
-        [sys.executable, "-c", _EXPORT, __import__("json").dumps(cases)],
+        [sys.executable, "-c", script, __import__("json").dumps(cases)],
         capture_output=True, text=True, env=env, timeout=1800,
     )  # fmt: skip
     if proc.returncode != 0:
@@ -1277,6 +1410,37 @@ class TestExport(CustomTestCase):
                 [[f"dsv41_l2_mk_segment_L5_t{t}_res", 21, result["limit_mib"]]],
                 result["case"],
             )
+
+    def test_unfused_moe_reads_the_stack_in_place_for_tpu(self):
+        """A stacked layer's unfused MoE (prefill, non-engaged verifies) exports
+        for TPU on the serving (rank 8, ep 1) mesh: the expert loop at rows
+        6/12/24 and the push op at 256 take the whole stack and the layer's
+        base, and nothing but the shard_map, the Mosaic calls and the scale
+        tables' per-expert view (a bitcast reshape) touches it: no slice,
+        gather or copy of the layer's rows."""
+        results = _run_export([6, 12, 24, 256], script=_EXPORT_STACKED_MOE)
+        for result in results:
+            rows = result["rows"]
+            self.assertEqual(result["outs"], [[rows, 5120]])
+            loop = rows <= 64
+            if loop:
+                name = f"dsv41_local_expert_loop_t{rows + -rows % 8}_g96_i1152_d3_stk"
+                self.assertEqual(result["kernels"], [name])
+            else:
+                pushed = [
+                    k for k in result["kernels"] if k.startswith("push_fused_moe")
+                ]
+                self.assertEqual(len(pushed), 1)
+                self.assertTrue(pushed[0].endswith("_wo"), pushed)
+            allowed = {
+                "sdy.manual_computation",
+                "stablehlo.custom_call@tpu_custom_call",
+            }
+            self.assertLessEqual(
+                set(result["stack_ops"]), allowed | {"stablehlo.reshape"}
+            )
+            self.assertEqual("stablehlo.reshape" in result["stack_ops"], not loop)
+            self.assertIn("stablehlo.custom_call@tpu_custom_call", result["stack_ops"])
 
 
 # --------------------------------------------------------------------------- #

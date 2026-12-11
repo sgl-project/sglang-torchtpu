@@ -25,12 +25,13 @@ layers stay unfused. With the flag on, the decoder's
 Load time (``prepare``, AFTER every other postprocess_weights hook, so after the
 expert-layout router permutation): per call, one f32 slab of its layers' small
 tensors (norms, per-channel scales, sinks, mHC scale / base, router bias) on
-the call's first layer, and for a multi-layer call its layers' routed-expert
-tables stacked on the expert axis (an extra copy: ~1.17 GB per layer per
-device; the boot line logs the total). Both are plain tensor attributes, so
-the direct tracer lifts them as inputs; the slab is refreshed in place after
-weight updates. Per call the op takes the serving router weight as is, the
-slab, the tables and n_live (the forward's MoE row bound).
+the call's first layer, a plain tensor attribute the direct tracer lifts as an
+input, refreshed in place after weight updates; and for a multi-layer call its
+layers' routed-expert tables moved into one stack per table
+(local_expert_moe.stack_layers: no second copy, the layers' unfused MoE reads
+its rows of the stack in place; the boot line logs the stacked total). Per
+call the op takes the serving router weight as is, the slab, the tables and
+n_live (the forward's MoE row bound).
 
 Engages only with attention TP 8, attention DP 1, the local EP4 expert loop,
 TPU7x and verify rows 6/12/18/24 (boot: ``site=l2_verify_mk used=...``); per
@@ -68,7 +69,6 @@ _STATICS: dict = {}  # layer ids of one call -> SegmentStatic
 _SEGMENT_REASON: dict = {}  # segment -> structural reason or None (cached)
 # Load-time buffers (plain tensor attributes of a call's first layer).
 _SLAB_ATTR = "_tpu_dsv41_l2_mk_slab"
-_TABLE_ATTRS = tuple(f"_tpu_dsv41_l2_mk_{name}" for name in prog.EXPERT_TABLES)
 _BUILT: list = []  # layer ids of every call whose buffers were built
 # id(stand-in HcState) -> (the stand-in, _Pending). HcState takes no weak
 # reference; a new segment drops what an aborted forward left behind.
@@ -240,35 +240,6 @@ def _upload(host: torch.Tensor, device: torch.device) -> torch.Tensor:
     return out
 
 
-def stack_tables(layers) -> list:
-    """The layers' local expert tables (w1, w2, s1, s2) stacked on dim 0, layer
-    l's rows at l * rows (the kernel's ``experts_stacked``). Staged on the host
-    and uploaded as leaf buffers, as Muse stacks its expert groups (a lazy device
-    concatenation would stay bound to its sources); FP4 goes through uint8."""
-    from sglang_tpu.models.deepseek_v41 import local_expert_moe as lem
-
-    out = []
-    for attr in (lem.W1, lem.W2, lem.W1_SCALE, lem.W2_SCALE):
-        parts = [getattr(layer.mlp.experts, attr) for layer in layers]
-        first = parts[0]
-        if any(p.shape != first.shape or p.dtype != first.dtype for p in parts):
-            raise ValueError(f"L2 verify megakernel: {attr} differs across layers")
-        raw = first.dtype == torch.float4_e2m1fn_x2
-        rows = first.shape[0]
-        host = torch.empty(
-            (len(parts) * rows, *first.shape[1:]),
-            dtype=torch.uint8 if raw else first.dtype,
-            device="cpu",
-        )
-        for i, part in enumerate(parts):
-            host[i * rows : (i + 1) * rows].copy_(
-                (part.view(torch.uint8) if raw else part).to("cpu")
-            )
-        out.append(_upload(host.view(first.dtype) if raw else host, first.device))
-        del host
-    return out
-
-
 def _buffer_reason(model, segment: tuple) -> Optional[str]:
     """The per-layer gate of ``segment`` (no forward state): None when its load
     buffers are worth building."""
@@ -286,8 +257,11 @@ def _buffer_reason(model, segment: tuple) -> Optional[str]:
 
 def build_buffers(model, plan: Plan) -> tuple:
     """Per call of every allowed segment the gate admits: the slab on its first
-    layer and, for a multi-layer call, the stacked expert tables. Returns
-    (segments built, stacked bytes per device)."""
+    layer and, for a multi-layer call, its layers' expert tables moved into one
+    stack (local_expert_moe.stack_layers). Returns (segments built, bytes per
+    device now held in stacks: moved, not copied)."""
+    from sglang_tpu.models.deepseek_v41 import local_expert_moe as lem
+
     built, units, stacked = [], [], 0
     for segment in plan.segments:
         if not _allowed(plan, segment):
@@ -307,9 +281,7 @@ def build_buffers(model, plan: Plan) -> tuple:
             device = first.input_layernorm.weight.device
             setattr(first, _SLAB_ATTR, _upload(slab_rows(layers), device))
             if len(unit) > 1:
-                tables = stack_tables(layers)
-                for attr, table in zip(_TABLE_ATTRS, tables, strict=True):
-                    setattr(first, attr, table)
+                tables = lem.stack_layers([layer.mlp.experts for layer in layers])
                 stacked += sum(t.numel() * t.element_size() for t in tables)
             units.append(unit)
         built.append(segment)
@@ -319,8 +291,8 @@ def build_buffers(model, plan: Plan) -> tuple:
 
 def refresh_buffers(*_args, **_kwargs) -> None:
     """After a weight update or reset: rewrite every slab in place (compiled
-    graphs read it by path). The stacked expert tables copy the local expert
-    tables, which local_expert_moe converts once at load, so they stay."""
+    graphs read it by path). The stacked expert tables are the layers' local
+    expert tables, which local_expert_moe converts once at load, so they stay."""
     model = _MODEL[0]() if _MODEL else None
     if model is None:
         return
@@ -331,25 +303,24 @@ def refresh_buffers(*_args, **_kwargs) -> None:
 
 def call_buffers(model, layer_ids: tuple) -> list:
     """[slab, w1, w2, s1, s2] of the call over ``layer_ids``, read per call from
-    the layer attributes (the direct tracer lifts them by path)."""
+    the layer attributes (the direct tracer lifts them by path): the first
+    layer's expert tables, which are the call's stack for a multi-layer call."""
     from sglang_tpu.models.deepseek_v41 import local_expert_moe as lem
 
     first = model.layers[layer_ids[0]]
-    if len(layer_ids) > 1:
-        tables = [getattr(first, attr) for attr in _TABLE_ATTRS]
-    else:
-        experts = first.mlp.experts
-        tables = [
-            getattr(experts, a) for a in (lem.W1, lem.W2, lem.W1_SCALE, lem.W2_SCALE)
-        ]
-    return [getattr(first, _SLAB_ATTR), *tables]
+    experts = first.mlp.experts
+    return [getattr(first, _SLAB_ATTR), *(getattr(experts, n) for n in lem.TABLES)]
 
 
 def _buffers_reason(plan: Plan, model, segment: tuple) -> Optional[str]:
+    from sglang_tpu.models.deepseek_v41 import local_expert_moe as lem
+
     for unit in prog.calls(segment, plan.mode):
         first = model.layers[unit[0]]
-        names = (_SLAB_ATTR, *_TABLE_ATTRS) if len(unit) > 1 else (_SLAB_ATTR,)
-        if any(getattr(first, name, None) is None for name in names):
+        if getattr(first, _SLAB_ATTR, None) is None or (
+            len(unit) > 1
+            and not lem.stacked_together([model.layers[i].mlp.experts for i in unit])
+        ):
             return f"no_buffers@{unit[0]}"
     return None
 

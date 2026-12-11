@@ -451,7 +451,8 @@ def fake_layer(index, rank):
         _local_expert_w2_scale=a["s2"],
     )
     setattr(experts, local_expert_moe.READY_ATTR, True)
-    setattr(experts, local_expert_moe._KEY_ATTR, (96, 1152))
+    setattr(experts, local_expert_moe._KEY_ATTR, (E_LOCAL, 1152))
+    setattr(experts, local_expert_moe.STACK_BASE, None)
     mlp = SimpleNamespace(
         gate=SimpleNamespace(
             weight=a["gate_w"], e_score_correction_bias=a["gate_bias"]
@@ -732,9 +733,12 @@ def main():
             topk=6,
             moe_tp=2,
         )
-        with mock.patch.object(
-            l2, "_buffer_reason", return_value=None
-        ):  # the gates' dtype checks want fp4 tables
+        with (
+            # the gates' dtype checks want fp4 tables
+            mock.patch.object(l2, "_buffer_reason", return_value=None),
+            # the stacked layers' unfused MoE op (needs the TPU mesh; not run here)
+            mock.patch("sglang_tpu.models.deepseek_v41.local_expert_moe._get_op"),
+        ):
             for m in models:
                 built, _ = l2.build_buffers(m, plan)
                 assert built == [SEGMENT], built

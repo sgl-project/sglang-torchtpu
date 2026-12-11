@@ -278,8 +278,9 @@ def test_apply_passes_this_ranks_local_ids(monkeypatch):
     monkeypatch.setattr(local_moe, "_get_op", lambda g, logical: op)
     layer = _Module(_layer())
     setattr(layer, local_moe._KEY_ATTR, (G, 768))
-    for name in (local_moe.W1, local_moe.W2, local_moe.W1_SCALE, local_moe.W2_SCALE):
+    for name in local_moe.TABLES:
         layer.register_buffer(name, torch.zeros(1), persistent=False)
+    layer.register_buffer(local_moe.STACK_BASE, None, persistent=False)
     ids, w, local = _routing(ep_rank=2)
     x = torch.zeros((T, H), dtype=torch.bfloat16)
     local_moe.apply(
@@ -342,8 +343,9 @@ def test_apply_routes_only_rows_before_the_moe_bound(
     monkeypatch.setattr(local_moe, "_get_op", lambda g, logical: op)
     layer = _Module(_layer())
     setattr(layer, local_moe._KEY_ATTR, (G, 768))
-    for name in (local_moe.W1, local_moe.W2, local_moe.W1_SCALE, local_moe.W2_SCALE):
+    for name in local_moe.TABLES:
         layer.register_buffer(name, torch.zeros(1), persistent=False)
+    layer.register_buffer(local_moe.STACK_BASE, None, persistent=False)
     ids, w, local = _routing(ep_rank=2)
     ctx = fc.ForwardContext(
         attn_backend=None,
@@ -478,3 +480,190 @@ def test_op_body_takes_the_draft_top3(monkeypatch):
         want = _reference(x, np.where(np.arange(K) < k, local, -1), w, mats)
         np.testing.assert_allclose(np.asarray(out), want, rtol=1e-5, atol=1e-5)
     assert len(calls) == 2
+
+
+def _stacked_factory(stack, layers):
+    """The push op's precomputed-routing contract on a stack of ``layers``
+    layers' experts: with weight_offset, local expert e is stack row
+    weight_offset + e (a nowhere pick, id G, adds nothing)."""
+
+    def factory(mesh, *, ep, topk, logical_intermediate_size, jit, expert_format,
+                dispatch, axis_name):  # fmt: skip
+        assert (ep, jit, axis_name, dispatch) == (1, False, "ep", fe.DISPATCH_PUSH)
+
+        def moe(x, gating, w1, w2, s1, s2, bias, rank, *, topk_ids, topk_weights,
+                weight_offset):  # fmt: skip
+            assert w2.shape[0] == layers * G and weight_offset.shape == (1,)
+            assert gating.shape[1] == G and bias.shape == (G,)
+            nowhere = topk_ids >= G
+            rows = jnp.where(nowhere, 0, topk_ids) + weight_offset[0]
+            y = jnp.einsum(
+                "th,tkhj->tkj", x.astype(jnp.float32), jnp.asarray(stack)[rows]
+            )
+            out = (jnp.where(nowhere, 0.0, topk_weights)[:, :, None] * y).sum(axis=1)
+            routes = jnp.isfinite(gating).all(axis=1, keepdims=True)
+            return jnp.where(routes, out, 0.0).astype(x.dtype)
+
+        return moe
+
+    return factory
+
+
+@pytest.mark.parametrize("max_rows", [0, T])  # the push op, the expert loop
+def test_stacked_op_reads_its_layer_at_the_base(monkeypatch, max_rows):
+    """The ``_stacked`` op body hands both kernels the whole stack and the
+    layer's base (the loop's ``base`` operand, the push op's weight_offset):
+    each layer of a stack gets its own experts' partial."""
+    import dsv41_fused_ep_reference as ref
+
+    from sglang_tpu.envs import envs as tpu_envs
+
+    try:
+        ref.import_fused_moe_v2(isolated=True)
+    except Exception as exc:  # pragma: no cover - environment dependent
+        pytest.skip(f"fused_moe_v2 does not import here: {exc!r}")
+    from sglang_tpu.models.deepseek_v41 import local_expert_loop
+
+    layers = 3
+    stack = np.concatenate([_expert_mats(seed) for seed in range(layers)])
+    monkeypatch.setattr(local_moe, "_MOE_FACTORY", _stacked_factory(stack, layers))
+
+    def fake_loop(**kw):
+        assert kw.pop("stacked") is True
+
+        def loop(x, ids, w, w1, w2, s1, s2, base):
+            assert w2.shape[0] == layers * G and base.shape == (1,)
+            rows = jnp.asarray(stack)[jnp.maximum(ids, 0) + base[0]]
+            y = jnp.einsum("th,tkhj->tkj", x, rows)
+            return (jnp.where(ids >= 0, w, 0.0)[:, :, None] * y).sum(axis=1)
+
+        return loop
+
+    monkeypatch.setattr(local_expert_loop, "build_expert_loop", fake_loop)
+    mesh = Mesh(np.asarray(jax.devices()[:1]), ("ep",))
+    with tpu_envs.SGLANG_TPU_DSV41_LOCAL_EXPERT_LOOP_MAX_ROWS.override(max_rows):
+        fn, in_specs, _ = local_moe._make_jax_fn(mesh, G, 1280, stacked=True)
+    assert len(in_specs) == 8
+    x = np.random.default_rng(5).normal(0, 1, (T, H)).astype(np.float32)
+    _, w, local = _routing(ep_rank=1)
+    w2 = jnp.zeros((layers * G, 1536, H))
+    for layer in range(layers):
+        out = fn(
+            jnp.asarray(x),
+            None,
+            w2,
+            None,
+            None,
+            jnp.asarray([layer * G], jnp.int32),
+            jnp.asarray(local),
+            jnp.asarray(w),
+        )
+        want = _reference(x, local, w, stack[layer * G : (layer + 1) * G])
+        np.testing.assert_allclose(np.asarray(out), want, rtol=1e-4, atol=1e-4)
+
+
+def test_apply_reads_a_stacked_layer_at_its_base(monkeypatch):
+    """A layer whose tables are a stack (stack_layers) calls the ``_stacked``
+    op with the stack itself and its base; a layer with its own tables keeps
+    the default op and operands."""
+    import sglang.srt.runtime_context as rc
+    from sglang_tpu.moe import ep_rank
+
+    monkeypatch.setattr(rc, "get_parallel", lambda: SimpleNamespace(moe_ep_rank=0))
+    monkeypatch.setattr(ep_rank, "traced_moe_ep_rank", lambda: None)
+    built, seen = [], []
+
+    def get_op(g, logical, stacked=False):
+        built.append(stacked)
+        return lambda *args: seen.append(args) or args[0]
+
+    monkeypatch.setattr(local_moe, "_get_op", get_op)
+    stack = [torch.zeros(3 * G, 2) for _ in local_moe.TABLES]
+    base = torch.tensor([2 * G], dtype=torch.int32)
+    layer = _Module(_layer())
+    setattr(layer, local_moe._KEY_ATTR, (G, 768))
+    for name, table in zip(local_moe.TABLES, stack):
+        layer.register_buffer(name, table, persistent=False)
+    layer.register_buffer(local_moe.STACK_BASE, base, persistent=False)
+    ids, w, _ = _routing(ep_rank=0)
+    call = dict(activation="silu", swiglu_limit=10.0, no_combine=False)
+    x = torch.zeros((T, H), dtype=torch.bfloat16)
+    local_moe.apply(layer, x, torch.from_numpy(w), torch.from_numpy(ids), **call)
+    assert built == [True] and len(seen[0]) == 8
+    assert all(a is b for a, b in zip(seen[0][1:6], [*stack, base]))
+    layer.register_buffer(local_moe.STACK_BASE, None, persistent=False)
+    local_moe.apply(layer, x, torch.from_numpy(w), torch.from_numpy(ids), **call)
+    assert built == [True, False] and len(seen[1]) == 7
+
+
+def _u32_expert_loop():
+    """local_expert_loop with its one HBM ref bitcast removed, the tables handed
+    over as u32 words (the rung-2 CPU checks' form): Pallas interpret mode
+    cannot bitcast a ref inside a DMA. Everything else is the production
+    source."""
+    import types
+
+    from sglang_tpu.models.deepseek_v41 import local_expert_loop
+
+    path = local_expert_loop.__file__
+    src = open(path).read()
+    line = "w1u, w2u = w1_hbm.bitcast(jnp.uint32), w2_hbm.bitcast(jnp.uint32)"
+    assert src.count(line) == 1
+    module = types.ModuleType("local_expert_loop_u32")
+    code = compile(
+        src.replace(line, "w1u, w2u = w1_hbm, w2_hbm"), f"{path}:u32", "exec"
+    )
+    exec(code, module.__dict__)
+    return module.build_expert_loop
+
+
+@pytest.mark.parametrize("rows", [6, 24])
+def test_expert_loop_reads_its_layer_of_a_stack_bit_for_bit(rows):
+    """The production expert loop (Pallas interpret mode) over a stack of three
+    layers' tables at base l * n returns layer l's MoE partial bit for bit as
+    over its own tables; another layer's base does not."""
+    import dsv41_fused_ep_reference as ref
+    from jax.experimental.pallas import tpu as pltpu
+
+    try:
+        ref.import_fused_moe_v2(isolated=True)
+    except Exception as exc:  # pragma: no cover - environment dependent
+        pytest.skip(f"fused_moe_v2 does not import here: {exc!r}")
+    from sglang_tpu.moe.pallas.fused_moe_v2.host import fp4_scale_rows
+
+    build = _u32_expert_loop()
+    n, hidden, padded, logical, layers, topk = 4, 512, 1024, 640, 3, 6
+    loop_rows = rows + -rows % local_moe.LOOP_ROW_ALIGN
+    rng = np.random.default_rng(rows)
+    r1 = fp4_scale_rows(hidden, 512, padded=True)
+    r2 = fp4_scale_rows(padded, 512, padded=True)
+
+    def tables():  # FP4 words (every code finite) and positive block scales
+        return (
+            rng.integers(0, 2**32, (n, hidden // 8, 2 * padded), dtype=np.uint32),
+            rng.integers(0, 2**32, (n, padded // 8, hidden), dtype=np.uint32),
+            rng.uniform(0.5, 1.5, (n * r1, 2 * padded)).astype(np.float32) / 64,
+            rng.uniform(0.5, 1.5, (n * r2, hidden)).astype(np.float32) / 64,
+        )
+
+    own = [tables() for _ in range(layers)]
+    stack = [jnp.asarray(np.concatenate([t[k] for t in own])) for k in range(4)]
+    x = jnp.asarray(rng.normal(0, 1, (loop_rows, hidden)), jnp.bfloat16)
+    ids = np.stack([rng.permutation(2 * n)[:topk] - n for _ in range(loop_rows)])
+    ids = jnp.asarray(np.where(ids >= 0, ids, -1).astype(np.int32))
+    w = jnp.asarray(rng.uniform(0.1, 1.0, (loop_rows, topk)).astype(np.float32))
+    kw = dict(rows=loop_rows, topk=topk, n_local=n, hidden=hidden,
+              padded_inter=padded, logical_inter=logical, act_fn=fe.ACT_FN)  # fmt: skip
+    plain, stacked = build(**kw), build(**kw, stacked=True)
+
+    def bits(a):
+        return np.asarray(a).view(np.uint16)
+
+    with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams()):
+        for layer in range(layers):
+            want = bits(plain(x, ids, w, *map(jnp.asarray, own[layer])))
+            assert np.isfinite(want.view(jnp.bfloat16).astype(np.float32)).all()
+            base = jnp.asarray([layer * n], jnp.int32)
+            np.testing.assert_array_equal(bits(stacked(x, ids, w, *stack, base)), want)
+            other = jnp.asarray([(layer + 1) % layers * n], jnp.int32)
+            assert (bits(stacked(x, ids, w, *stack, other)) != want).any()
