@@ -223,12 +223,14 @@ def _localize_cp_inputs(
     # them local like every other token-indexed input; leaving them global is a
     # serve-time recompile, which `fail_on_recompile` turns into a crash on the
     # first request.
-    supplied_embeds = kwargs.get("input_embeds") is not None
-    if supplied_embeds:
+    kw_embeds = kwargs.get("input_embeds") is not None
+    pos_embeds = not kw_embeds and bool(args) and isinstance(args[0], torch.Tensor)
+    supplied_embeds = kw_embeds or pos_embeds
+    if kw_embeds:
         kwargs["input_embeds"] = cp_local_embeds(
             input_embeds=kwargs["input_embeds"], layout=cp_layout
         )
-    else:
+    elif pos_embeds:
         args = _cp_localize_embeds_in_args(args=args, cp_layout=cp_layout)
     if supplied_embeds or not embeds_tokens:
         # Later stages take their activations from the proxy, and a caller that

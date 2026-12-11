@@ -26,11 +26,13 @@ Verifies all hooks registered by ``sglang_tpu.hooks.qwen3_5.hook_specs()``:
 
 from __future__ import annotations
 
-import unittest
+import sys
 from collections import defaultdict
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -193,71 +195,73 @@ def _run_local_gdn_forward(layer, x: torch.Tensor) -> torch.Tensor:
         return F.linear(normed, layer.out_proj.weight)
 
 
-class TestTpuQwen35Hooks(CustomTestCase):
-    def setUp(self):
-        super().setUp()
-        # Preserve original attributes on all targets and modules that receive
-        # propagated patches so tests remain isolated.
-        gdn_cls = qwen3_5_mod.Qwen3_5GatedDeltaNet
-        text_cls = qwen3_5_text_mod.Qwen3_5ForCausalLM
-        orig_gdn_split = gdn_cls.__dict__["_get_split_sizes_for_param"]
-        orig_gdn_packed = gdn_cls.__dict__["_make_packed_weight_loader"]
-        orig_state_create = Mamba2StateShape.__dict__["create"]
+@contextmanager
+def _installed_qwen3_5_hooks():
+    """Install ``sglang_tpu.hooks.qwen3_5`` hooks and restore originals on exit."""
+    gdn_cls = qwen3_5_mod.Qwen3_5GatedDeltaNet
+    text_cls = qwen3_5_text_mod.Qwen3_5ForCausalLM
+    orig_gdn_split = gdn_cls.__dict__["_get_split_sizes_for_param"]
+    orig_gdn_packed = gdn_cls.__dict__["_make_packed_weight_loader"]
+    orig_state_create = Mamba2StateShape.__dict__["create"]
 
-        self.enterContext(patch.object(HookRegistry, "_hooks", defaultdict(list)))
-        self.enterContext(patch.object(HookRegistry, "_patched", set()))
-        self.enterContext(patch.object(gdn_cls, "__init__", gdn_cls.__init__))
-        self.enterContext(
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(HookRegistry, "_hooks", defaultdict(list)))
+        stack.enter_context(patch.object(HookRegistry, "_patched", set()))
+        stack.enter_context(patch.object(HookRegistry, "_substituted", set()))
+        stack.enter_context(patch.object(gdn_cls, "__init__", gdn_cls.__init__))
+        stack.enter_context(
             patch.object(gdn_cls, "_get_split_sizes_for_param", orig_gdn_split)
         )
-        self.enterContext(
+        stack.enter_context(
             patch.object(gdn_cls, "_make_packed_weight_loader", orig_gdn_packed)
         )
-        self.enterContext(
+        stack.enter_context(
             patch.object(
                 mamba_mod,
                 "mamba_v2_sharded_weight_loader",
                 mamba_mod.mamba_v2_sharded_weight_loader,
             )
         )
-        self.enterContext(
+        stack.enter_context(
             patch.object(
                 qwen3_5_mod,
                 "mamba_v2_sharded_weight_loader",
                 qwen3_5_mod.mamba_v2_sharded_weight_loader,
             )
         )
-        self.enterContext(
+        stack.enter_context(
             patch.object(
                 mamba_utils_mod,
                 "extra_groups_for_head_shards",
                 mamba_utils_mod.extra_groups_for_head_shards,
             )
         )
-        self.enterContext(
+        stack.enter_context(
             patch.object(
                 mamba_mod,
                 "extra_groups_for_head_shards",
                 mamba_mod.extra_groups_for_head_shards,
             )
         )
-        self.enterContext(patch.object(Mamba2StateShape, "create", orig_state_create))
-        self.enterContext(
+        stack.enter_context(patch.object(Mamba2StateShape, "create", orig_state_create))
+        stack.enter_context(
             patch.object(
                 disagg_utils_mod,
                 "compute_mamba_state_slice_blocks",
                 disagg_utils_mod.compute_mamba_state_slice_blocks,
             )
         )
-        self.enterContext(
+        stack.enter_context(
             patch.object(
                 raiden_pool_spans,
                 "compute_mamba_state_slice_blocks",
                 raiden_pool_spans.compute_mamba_state_slice_blocks,
             )
         )
-        self.enterContext(patch.object(text_cls, "forward", text_cls.forward))
-        self.enterContext(patch.object(text_cls, "load_weights", text_cls.load_weights))
+        stack.enter_context(patch.object(text_cls, "forward", text_cls.forward))
+        stack.enter_context(
+            patch.object(text_cls, "load_weights", text_cls.load_weights)
+        )
 
         qwen_targets = {target for target, _, _ in qwen3_5_hooks.hook_specs()}
         registered_targets = set()
@@ -265,37 +269,24 @@ class TestTpuQwen35Hooks(CustomTestCase):
             if target in qwen_targets:
                 HookRegistry.register(target, hook, hook_type)
                 registered_targets.add(target)
-        self.assertEqual(registered_targets, qwen_targets)
+        assert registered_targets == qwen_targets
         HookRegistry.apply_hooks()
-        self.assertTrue(qwen_targets <= HookRegistry._patched)
+        assert qwen_targets <= HookRegistry._patched
+        yield
 
-    def test_mamba2_state_shape_qwen38_geometry(self):
-        # Qwen3.8-2.4T: n_groups=16, num_heads=128, d=128, K=4
-        for tp, expected_conv_dim, expected_hv in (
-            (1, 2048 * 2 + 16384, 128),
-            (16, 128 * 2 + 1024, 8),
-            (32, 128 * 2 + 512, 4),
-            (64, 128 * 2 + 256, 2),
-        ):
-            with self.subTest(tp=tp):
-                shape = Mamba2StateShape.create(
-                    tp_world_size=tp,
-                    intermediate_size=16384,
-                    n_groups=16,
-                    num_heads=128,
-                    head_dim=128,
-                    state_size=128,
-                    conv_kernel=4,
-                    conv_shard_groups=[2048, 2048, 16384],
-                )
-                self.assertEqual(shape.conv, [(expected_conv_dim, 3)])
-                self.assertEqual(shape.temporal, (expected_hv, 128, 128))
-                self.assertEqual(shape.num_k_heads_per_tp, max(1, 16 // tp))
-                self.assertEqual(
-                    shape.conv_shard_groups,
-                    [(2048, 128), (2048, 128), (16384, 128)],
-                )
 
+@pytest.fixture
+def installed_hooks():
+    with _installed_qwen3_5_hooks():
+        yield
+
+
+class TestTpuQwen35Hooks(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(_installed_qwen3_5_hooks())
+
+    def test_mamba2_state_shape_rejects_non_divisible_tp(self):
         with self.assertRaises(AssertionError):
             Mamba2StateShape.create(
                 tp_world_size=24,
@@ -348,67 +339,6 @@ class TestTpuQwen35Hooks(CustomTestCase):
             )
             self.assertTrue(torch.equal(param[8:16], b_full))
             self.assertTrue(torch.equal(param[16:24], c_full))
-
-    def test_checkpoint_formats_and_forward_equivalence_across_tp(self):
-        cfg = _gdn_config()
-        g = torch.Generator().manual_seed(42)
-        key_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim  # 64
-        val_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim  # 256
-        weights = {
-            "q": torch.randn(key_dim, cfg.hidden_size, generator=g) * 0.1,
-            "k": torch.randn(key_dim, cfg.hidden_size, generator=g) * 0.1,
-            "v": torch.randn(val_dim, cfg.hidden_size, generator=g) * 0.1,
-            "z": torch.randn(val_dim, cfg.hidden_size, generator=g) * 0.1,
-            "b": torch.randn(cfg.linear_num_value_heads, cfg.hidden_size, generator=g)
-            * 0.1,
-            "a": torch.randn(cfg.linear_num_value_heads, cfg.hidden_size, generator=g)
-            * 0.1,
-            "conv1d": torch.randn(
-                key_dim * 2 + val_dim, 1, cfg.linear_conv_kernel_dim, generator=g
-            )
-            * 0.1,
-            "A_log": torch.randn(cfg.linear_num_value_heads, generator=g) * 0.1,
-            "dt_bias": torch.randn(cfg.linear_num_value_heads, generator=g) * 0.1,
-            "norm": torch.ones(cfg.linear_value_head_dim),
-            "out_proj": torch.randn(cfg.hidden_size, val_dim, generator=g) * 0.1,
-        }
-        x = torch.randn(9, cfg.hidden_size, generator=g)
-
-        ref_layer = _build_gdn_layer(cfg, tp_size=1, tp_rank=0)
-        _load_gdn_weights(ref_layer, weights, tp_size=1, tp_rank=0, mode="split_qkv_z")
-        ref_out = _run_local_gdn_forward(ref_layer, x)
-
-        for tp_size in (4, 8, 16):
-            rank_outputs = []
-            for tp_rank in range(tp_size):
-                by_mode = {}
-                for mode in ("split_qkv_z", "four_way", "fused"):
-                    layer = _build_gdn_layer(cfg, tp_size=tp_size, tp_rank=tp_rank)
-                    self.assertIs(layer.config, cfg)
-                    _load_gdn_weights(layer, weights, tp_size, tp_rank, mode=mode)
-                    by_mode[mode] = layer
-                # All three checkpoint formats produce identical sharded weights.
-                self.assertTrue(
-                    torch.equal(
-                        by_mode["split_qkv_z"].in_proj_qkvz.weight,
-                        by_mode["four_way"].in_proj_qkvz.weight,
-                    )
-                )
-                self.assertTrue(
-                    torch.equal(
-                        by_mode["split_qkv_z"].in_proj_qkvz.weight,
-                        by_mode["fused"].in_proj_qkvz.weight,
-                    )
-                )
-                rank_outputs.append(_run_local_gdn_forward(by_mode["split_qkv_z"], x))
-            tp_sum = torch.stack(rank_outputs, dim=0).sum(dim=0)
-            torch.testing.assert_close(
-                tp_sum,
-                ref_out,
-                rtol=1e-5,
-                atol=1e-5,
-                msg=f"GDN forward mismatch at tp_size={tp_size}",
-            )
 
     def test_block_quant_scale_split_and_qk_replication(self):
         # 16 K heads (dim 128 -> 2048), 128 V heads (dim 128 -> 16384), TP=32 (qk_rep=2),
@@ -600,13 +530,11 @@ class TestTpuQwen35Hooks(CustomTestCase):
         self.assertEqual([n for n, _ in seen_body], ["layers.0.input_layernorm.weight"])
         self.assertTrue(torch.equal(outer.lm_head.weight, torch.full((4, 2), 3.0)))
 
-    def test_pd_gdn_conv_state_slice_with_qk_replication(self):
-        """Heterogeneous-TP P/D GDN conv_state resharding when one or both
-        sides replicate Q/K heads (attn_tp_size > linear_num_key_heads).
-        """
+    def test_pd_gdn_conv_state_metadata_and_validation(self):
+        """Verify Qwen3_5MoeTextConfig publishes head-granularity groups and
+        missing or stale plain-int metadata fails loudly."""
         from sglang.srt.configs.qwen3_5 import Qwen3_5MoeTextConfig
 
-        # Verify Qwen3_5MoeTextConfig publishes head-granularity conv_shard_groups.
         text_cfg = Qwen3_5MoeTextConfig(
             num_hidden_layers=4,
             full_attention_interval=4,
@@ -624,104 +552,6 @@ class TestTpuQwen35Hooks(CustomTestCase):
         )
         self.assertEqual(cache_params.shape.conv, [(768, 3)])
 
-        # Build canonical global [Q, K, V] conv state (scaled down to dk=dv=8
-        # with nk=16, nv=128 -> Qwen3.8 head counts) and verify exact byte-level
-        # reconstruction across scatter and aggregation for both GPU
-        # [conv_dim, K-1] (outer_count=1) and TPU [K-1, 1, conv_dim] (outer_count=3).
-        nk, nv, dk, dv, km1 = 16, 128, 8, 8, 3
-        groups = [(nk * dk, dk), (nk * dk, dk), (nv * dv, dv)]
-        g = torch.Generator().manual_seed(123)
-        q_global = torch.randint(
-            0, 100000, (km1, nk * dk), generator=g, dtype=torch.int32
-        )
-        k_global = torch.randint(
-            0, 100000, (km1, nk * dk), generator=g, dtype=torch.int32
-        )
-        v_global = torch.randint(
-            0, 100000, (km1, nv * dv), generator=g, dtype=torch.int32
-        )
-
-        def rank_conv_bytes(
-            tp: int, rank: int, tpu_layout: bool
-        ) -> tuple[int, bytearray]:
-            def slice_part(arr: torch.Tensor, nh: int, hd: int) -> torch.Tensor:
-                if nh >= tp:
-                    sub = (nh * hd) // tp
-                    return arr[:, rank * sub : (rank + 1) * sub]
-                rep = tp // nh
-                grp = rank // rep
-                return arr[:, grp * hd : (grp + 1) * hd]
-
-            cat_km1_dim = torch.cat(
-                [
-                    slice_part(q_global, nk, dk),
-                    slice_part(k_global, nk, dk),
-                    slice_part(v_global, nv, dv),
-                ],
-                dim=1,
-            ).contiguous()
-            conv_dim_local = cat_km1_dim.shape[1]
-            buf = (
-                cat_km1_dim if tpu_layout else cat_km1_dim.transpose(0, 1).contiguous()
-            )
-            return conv_dim_local, bytearray(buf.numpy().tobytes())
-
-        for tpu_layout, outer_count in ((False, 1), (True, km1)):
-            for src_tp, dst_tp in (
-                (16, 32),
-                (32, 16),
-                (8, 32),
-                (32, 8),
-                (32, 64),
-                (64, 32),
-            ):
-                with self.subTest(tpu_layout=tpu_layout, src_tp=src_tp, dst_tp=dst_tp):
-                    src_ranks = [
-                        rank_conv_bytes(src_tp, r, tpu_layout) for r in range(src_tp)
-                    ]
-                    dst_ranks = [
-                        rank_conv_bytes(dst_tp, r, tpu_layout) for r in range(dst_tp)
-                    ]
-                    src_dim, src_item_len = src_ranks[0][0], len(src_ranks[0][1])
-                    dst_dim, dst_item_len = dst_ranks[0][0], len(dst_ranks[0][1])
-
-                    for d in range(dst_tp):
-                        actual = bytearray(dst_item_len)
-                        write_counts = [0] * dst_item_len
-                        if src_tp > dst_tp:
-                            wpd = src_tp // dst_tp
-                            writers = [d * wpd + w for w in range(wpd)]
-                        else:
-                            fanout = dst_tp // src_tp
-                            writers = [d // fanout]
-                        for s in writers:
-                            byte_blocks = (
-                                disagg_utils_mod.compute_mamba_state_slice_byte_blocks(
-                                    src_item_len=src_item_len,
-                                    dst_item_len=dst_item_len,
-                                    src_dim=src_dim,
-                                    dst_dim=dst_dim,
-                                    outer_count=outer_count,
-                                    src_attn_tp_size=src_tp,
-                                    dst_attn_tp_size=dst_tp,
-                                    dst_tp_rank_in_group=d,
-                                    local_tp_rank_in_group=s,
-                                    conv_shard_groups=groups,
-                                )
-                            )
-                            for s_off, d_off, nbytes in byte_blocks:
-                                self.assertGreaterEqual(d_off, 0)
-                                self.assertLessEqual(d_off + nbytes, dst_item_len)
-                                actual[d_off : d_off + nbytes] = src_ranks[s][1][
-                                    s_off : s_off + nbytes
-                                ]
-                                for b_idx in range(d_off, d_off + nbytes):
-                                    write_counts[b_idx] += 1
-                        self.assertTrue(all(c == 1 for c in write_counts))
-                        self.assertEqual(actual, dst_ranks[d][1])
-
-        # Missing or stale plain-int metadata on replicated conv state must raise
-        # ValueError rather than silently falling back and overrunning dst_dim.
         with self.assertRaises(ValueError):
             disagg_utils_mod.compute_mamba_state_slice_blocks(
                 src_dim=768,
@@ -777,5 +607,181 @@ class TestTpuQwen35Hooks(CustomTestCase):
         self.assertEqual(len(spans[0].spans), 6)
 
 
+@pytest.mark.parametrize(
+    ("tp", "expected_conv_dim", "expected_hv"),
+    [
+        pytest.param(1, 2048 * 2 + 16384, 128, id="tp1"),
+        pytest.param(16, 128 * 2 + 1024, 8, id="tp16"),
+        pytest.param(32, 128 * 2 + 512, 4, id="tp32"),
+        pytest.param(64, 128 * 2 + 256, 2, id="tp64"),
+    ],
+)
+def test_mamba2_state_shape_qwen38_geometry(
+    installed_hooks, tp, expected_conv_dim, expected_hv
+):
+    del installed_hooks
+    # Qwen3.8-2.4T: n_groups=16, num_heads=128, d=128, K=4
+    shape = Mamba2StateShape.create(
+        tp_world_size=tp,
+        intermediate_size=16384,
+        n_groups=16,
+        num_heads=128,
+        head_dim=128,
+        state_size=128,
+        conv_kernel=4,
+        conv_shard_groups=[2048, 2048, 16384],
+    )
+    assert shape.conv == [(expected_conv_dim, 3)]
+    assert shape.temporal == (expected_hv, 128, 128)
+    assert shape.num_k_heads_per_tp == max(1, 16 // tp)
+    assert shape.conv_shard_groups == [(2048, 128), (2048, 128), (16384, 128)]
+
+
+@pytest.mark.parametrize("tp_size", [4, 8, 16])
+@pytest.mark.parametrize("mode", ["split_qkv_z", "four_way", "fused"])
+def test_checkpoint_formats_and_forward_equivalence_across_tp(
+    installed_hooks, tp_size, mode
+):
+    del installed_hooks
+    cfg = _gdn_config()
+    g = torch.Generator().manual_seed(42)
+    key_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim  # 64
+    val_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim  # 256
+    weights = {
+        "q": torch.randn(key_dim, cfg.hidden_size, generator=g) * 0.1,
+        "k": torch.randn(key_dim, cfg.hidden_size, generator=g) * 0.1,
+        "v": torch.randn(val_dim, cfg.hidden_size, generator=g) * 0.1,
+        "z": torch.randn(val_dim, cfg.hidden_size, generator=g) * 0.1,
+        "b": torch.randn(cfg.linear_num_value_heads, cfg.hidden_size, generator=g)
+        * 0.1,
+        "a": torch.randn(cfg.linear_num_value_heads, cfg.hidden_size, generator=g)
+        * 0.1,
+        "conv1d": torch.randn(
+            key_dim * 2 + val_dim, 1, cfg.linear_conv_kernel_dim, generator=g
+        )
+        * 0.1,
+        "A_log": torch.randn(cfg.linear_num_value_heads, generator=g) * 0.1,
+        "dt_bias": torch.randn(cfg.linear_num_value_heads, generator=g) * 0.1,
+        "norm": torch.ones(cfg.linear_value_head_dim),
+        "out_proj": torch.randn(cfg.hidden_size, val_dim, generator=g) * 0.1,
+    }
+    x = torch.randn(9, cfg.hidden_size, generator=g)
+
+    ref_layer = _build_gdn_layer(cfg, tp_size=1, tp_rank=0)
+    _load_gdn_weights(ref_layer, weights, tp_size=1, tp_rank=0, mode="split_qkv_z")
+    ref_out = _run_local_gdn_forward(ref_layer, x)
+
+    rank_outputs = []
+    for tp_rank in range(tp_size):
+        layer = _build_gdn_layer(cfg, tp_size=tp_size, tp_rank=tp_rank)
+        assert layer.config is cfg
+        _load_gdn_weights(layer, weights, tp_size, tp_rank, mode=mode)
+        if mode != "split_qkv_z":
+            baseline = _build_gdn_layer(cfg, tp_size=tp_size, tp_rank=tp_rank)
+            _load_gdn_weights(baseline, weights, tp_size, tp_rank, mode="split_qkv_z")
+            assert torch.equal(baseline.in_proj_qkvz.weight, layer.in_proj_qkvz.weight)
+        rank_outputs.append(_run_local_gdn_forward(layer, x))
+    tp_sum = torch.stack(rank_outputs, dim=0).sum(dim=0)
+    torch.testing.assert_close(
+        tp_sum,
+        ref_out,
+        rtol=1e-5,
+        atol=1e-5,
+        msg=f"GDN forward mismatch at tp_size={tp_size}, mode={mode}",
+    )
+
+
+@pytest.mark.parametrize(
+    ("tpu_layout", "outer_count"),
+    [
+        pytest.param(False, 1, id="gpu_layout"),
+        pytest.param(True, 3, id="tpu_layout"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("src_tp", "dst_tp"),
+    [
+        (16, 32),
+        (32, 16),
+        (8, 32),
+        (32, 8),
+        (32, 64),
+        (64, 32),
+    ],
+)
+def test_pd_gdn_conv_state_slice_with_qk_replication(
+    installed_hooks, tpu_layout, outer_count, src_tp, dst_tp
+):
+    """Heterogeneous-TP P/D GDN conv_state resharding when one or both
+    sides replicate Q/K heads (attn_tp_size > linear_num_key_heads).
+    """
+    del installed_hooks
+    # Canonical global [Q, K, V] conv state (scaled down to dk=dv=8 with
+    # nk=16, nv=128 -> Qwen3.8 head counts) across scatter and aggregation.
+    nk, nv, dk, dv, km1 = 16, 128, 8, 8, 3
+    groups = [(nk * dk, dk), (nk * dk, dk), (nv * dv, dv)]
+    g = torch.Generator().manual_seed(123)
+    q_global = torch.randint(0, 100000, (km1, nk * dk), generator=g, dtype=torch.int32)
+    k_global = torch.randint(0, 100000, (km1, nk * dk), generator=g, dtype=torch.int32)
+    v_global = torch.randint(0, 100000, (km1, nv * dv), generator=g, dtype=torch.int32)
+
+    def rank_conv_bytes(tp: int, rank: int) -> tuple[int, bytearray]:
+        def slice_part(arr: torch.Tensor, nh: int, hd: int) -> torch.Tensor:
+            if nh >= tp:
+                sub = (nh * hd) // tp
+                return arr[:, rank * sub : (rank + 1) * sub]
+            rep = tp // nh
+            grp = rank // rep
+            return arr[:, grp * hd : (grp + 1) * hd]
+
+        cat_km1_dim = torch.cat(
+            [
+                slice_part(q_global, nk, dk),
+                slice_part(k_global, nk, dk),
+                slice_part(v_global, nv, dv),
+            ],
+            dim=1,
+        ).contiguous()
+        conv_dim_local = cat_km1_dim.shape[1]
+        buf = cat_km1_dim if tpu_layout else cat_km1_dim.transpose(0, 1).contiguous()
+        return conv_dim_local, bytearray(buf.numpy().tobytes())
+
+    src_ranks = [rank_conv_bytes(src_tp, r) for r in range(src_tp)]
+    dst_ranks = [rank_conv_bytes(dst_tp, r) for r in range(dst_tp)]
+    src_dim, src_item_len = src_ranks[0][0], len(src_ranks[0][1])
+    dst_dim, dst_item_len = dst_ranks[0][0], len(dst_ranks[0][1])
+
+    for d in range(dst_tp):
+        actual = bytearray(dst_item_len)
+        write_counts = [0] * dst_item_len
+        if src_tp > dst_tp:
+            wpd = src_tp // dst_tp
+            writers = [d * wpd + w for w in range(wpd)]
+        else:
+            fanout = dst_tp // src_tp
+            writers = [d // fanout]
+        for s in writers:
+            byte_blocks = disagg_utils_mod.compute_mamba_state_slice_byte_blocks(
+                src_item_len=src_item_len,
+                dst_item_len=dst_item_len,
+                src_dim=src_dim,
+                dst_dim=dst_dim,
+                outer_count=outer_count,
+                src_attn_tp_size=src_tp,
+                dst_attn_tp_size=dst_tp,
+                dst_tp_rank_in_group=d,
+                local_tp_rank_in_group=s,
+                conv_shard_groups=groups,
+            )
+            for s_off, d_off, nbytes in byte_blocks:
+                assert d_off >= 0
+                assert d_off + nbytes <= dst_item_len
+                actual[d_off : d_off + nbytes] = src_ranks[s][1][s_off : s_off + nbytes]
+                for b_idx in range(d_off, d_off + nbytes):
+                    write_counts[b_idx] += 1
+        assert all(c == 1 for c in write_counts)
+        assert actual == dst_ranks[d][1]
+
+
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(pytest.main([__file__, "-v"]))
