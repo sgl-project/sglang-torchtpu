@@ -4062,18 +4062,18 @@ class DSV41TPUAttnBackend(AttentionBackend):
         plan = metadata.swa_window_plan
         if isinstance(plan, WindowPageMoves):
             # Ring history pages into the workspace, the chunk's rows, then the
-            # pages of the chunk's last window back into the ring. Page moves
-            # address whole 64-token pages, so they run on the 64-token view of
-            # the root; the row publish donates the root itself (#2342).
+            # pages of the chunk's last window back into the ring. Every step
+            # donates the root itself (#2342): the page moves address 64-token
+            # pages inside its 256-token root pages, never a view of it.
             _log_page_moves(records.shape[0], plan.history_src.shape[0])
-            swa = swa_root.view(-1, SWA_PAGE_TOKENS, swa_root.shape[-1])
-            swa.copy_(
-                self.csa2_ops.copy_swa_pages(swa, plan.history_src, plan.history_dst)
+            swa_root.copy_(
+                self.csa2_ops.copy_swa_pages(
+                    swa_root, plan.history_src, plan.history_dst
+                )
             )
             swa_root.copy_(self._publish_swa(metadata, swa_root, records, kv))
-            swa = swa_root.view(-1, SWA_PAGE_TOKENS, swa_root.shape[-1])
-            swa.copy_(
-                self.csa2_ops.copy_swa_pages(swa, plan.commit_src, plan.commit_dst)
+            swa_root.copy_(
+                self.csa2_ops.copy_swa_pages(swa_root, plan.commit_src, plan.commit_dst)
             )
         else:
             if plan is not None:

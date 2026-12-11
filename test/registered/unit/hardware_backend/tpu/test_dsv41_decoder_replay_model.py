@@ -117,10 +117,13 @@ class RefCsa2:
 
     @staticmethod
     def copy_swa_pages(pages, src, dst):
+        # Ids are 64-token pages inside the pool's 256-token SWA root pages.
         out = pages.clone()
+        rows_in = pages.view(-1, 64, pages.shape[-1])
+        rows_out = out.view(-1, 64, out.shape[-1])
         for s, d in zip(src.tolist(), dst.tolist()):
             if s >= 0:
-                out[d] = pages[s]
+                rows_out[d] = rows_in[s]
         return out
 
     @staticmethod
