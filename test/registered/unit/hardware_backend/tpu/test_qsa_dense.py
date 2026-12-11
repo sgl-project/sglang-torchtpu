@@ -181,6 +181,8 @@ class TestDenseQsaModelBuild(CustomTestCase):
     def test_released_config_builds_without_indexers(self):
         """Under the hook the QSA layer is plain attention that still rounds
         K/V through FP4; an indexer left in place would run its CUDA path."""
+        from sglang.srt.layers.rotary_embedding import base as rope_base
+        from sglang.srt.models import qwen3_5
         from sglang.srt.models.qwen4_exp import (
             Qwen4ExpAttentionDecoderLayer,
             Qwen4ExpForConditionalGeneration,
@@ -190,7 +192,13 @@ class TestDenseQsaModelBuild(CustomTestCase):
         self.addCleanup(directory.cleanup)
         config = _hf_config("qwen4_moe", directory.name, **_TWO_LAYERS)
         config.language_model_only = True
-        with _dense_hook_installed(), torch.device("meta"):
+        # Build the TPU layer variants whatever platform runs the test.
+        with (
+            _dense_hook_installed(),
+            patch.object(qwen3_5, "_is_tpu", True),
+            patch.object(rope_base, "_is_tpu", True),
+            torch.device("meta"),
+        ):
             model = Qwen4ExpForConditionalGeneration(config)
 
         (attention,) = [

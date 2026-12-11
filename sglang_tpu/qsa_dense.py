@@ -49,12 +49,15 @@ def apply_dense_qsa_policy(server_args: Any, hf_config: Any) -> None:
     from sglang.srt.arg_groups.overrides import declare_resolution, resolving_view
     from sglang.srt.hf_transformers.common import get_context_length
 
-    cfg = resolving_view(server_args)
-    text_config = hf_config.get_text_config()
     profile = checkpoint_qsa_profile(hf_config)
+    text_config = getattr(hf_config, "text_config", hf_config)  # as core QSA parsing
+    fp4_kv = round_trips_kv_through_fp4(text_config)
+    if profile is None and not fp4_kv:
+        return
+    cfg = resolving_view(server_args)
     if profile is not None:
         context_length = cfg.context_length or get_context_length(text_config)
         check_dense_qsa_context(context_length=context_length, budget=profile.budget)
     # bf16 holds FP4 x E4M3-scale values exactly; fp8 would round them again.
-    if cfg.kv_cache_dtype == "auto" and round_trips_kv_through_fp4(text_config):
+    if cfg.kv_cache_dtype == "auto" and fp4_kv:
         declare_resolution(server_args, _SOURCE, kv_cache_dtype="bfloat16")
