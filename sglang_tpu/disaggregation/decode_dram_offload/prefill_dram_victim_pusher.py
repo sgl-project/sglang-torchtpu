@@ -123,8 +123,8 @@ class PrefillDramVictimPusher:
         # restarts cannot alias push labels on one decode.
         epoch = self._lockstep.reduce([[secrets.randbits(62)]], dist.ReduceOp.MIN)[0][0]
         self._namespace = f"{epoch:x}"
-        # Exact cached leaf -> (decode peer, semantic fingerprint). Weak keys
-        # disappear with eviction and retain independent shared-prefix branches.
+        # Exact cached leaf -> decode peer. Weak keys disappear with eviction
+        # and retain independent shared-prefix branches.
         self._routes = weakref.WeakKeyDictionary()
         self._pushes: Dict[int, _PushInFlight] = {}
         # Path length last pushed, or found unpushable, per session.
@@ -150,6 +150,9 @@ class PrefillDramVictimPusher:
             0,
         )
         self._last_log = [0.0]
+        # Between this rank's rows and the ranks' agreement on them.
+        self._settling: List[_PushInFlight] = []
+        self._picked = None
 
     def note_decode_of(self, req: Any, *, recalled: bool) -> None:
         """Carry the actual decode peer to the request's cache checkpoint.
@@ -176,14 +179,11 @@ class PrefillDramVictimPusher:
             node_id = match.best_match_node
         node = leaf_of(self._cache, node_id)
         if node is not None and peer is not None:
-            tokens = path_tokens(self._cache, node)
-            self._routes[node] = (
-                peer,
-                push_manifest(tokens, node.key.extra_key, node.key.cache_salt),
-            )
+            # Every request's commit lands here on every rank: no path copy.
+            self._routes[node] = peer
             if on_decode:
                 # Not pushed back at the length it was recalled at.
-                self._pushed_len[node] = len(tokens)
+                self._pushed_len[node] = path_token_count(self._cache, node)
                 self._record_held(node, peer)
 
     def advance(self, *, serving: bool, selection_agreed: bool = True) -> None:
@@ -195,6 +195,13 @@ class PrefillDramVictimPusher:
         self.retire_settled_pushes()
         if serving and selection_agreed:
             self._start_push_if_agreed(serving=serving)
+        self.log_stats()
+
+    @property
+    def lockstep(self) -> Any:
+        return self._lockstep
+
+    def log_stats(self) -> None:
         log_offload_stats(self.stats, "push", self._last_log)
 
     def _under_host_pressure(self) -> bool:
@@ -218,8 +225,16 @@ class PrefillDramVictimPusher:
 
     def retire_settled_pushes(self) -> None:
         """Retire the pushes whose outcome every rank has."""
+        rows = self.settle_rows()
+        if rows is not None:
+            self.retire_agreed(self._lockstep.reduce(rows, dist.ReduceOp.MIN))
+
+    def settle_rows(self) -> Optional[List[List[int]]]:
+        """This rank's outcome of each push in flight, for ``retire_agreed``
+        once the ranks reduced it with MIN; None with no push in flight."""
+        self._settling = []
         if not self._pushes:
-            return
+            return None
         self._channel.drain_host_reads()
         now = time.monotonic()
         pushes = list(self._pushes.values())
@@ -250,11 +265,18 @@ class PrefillDramVictimPusher:
                     int(push.no_reply),
                 ]
             )
+        self._settling = pushes
+        return rows
+
+    def retire_agreed(self, agreed: List[List[int]]) -> bool:
+        """Whether a push settled, which changes what later pushes leave out."""
         # A rank that failed makes every rank treat the push as declined, so
         # no tree diverges; the tail-push outcomes also count only on all ranks.
-        agreed = self._lockstep.reduce(rows, dist.ReduceOp.MIN)
+        pushes, self._settling = self._settling, []
+        retired = False
         for push, (settled, ok, missing, no_reply) in zip(pushes, agreed):
             if settled:
+                retired = True
                 self.stats["stored" if ok else "declined"] += 1
                 self._finish_push(
                     push,
@@ -262,6 +284,7 @@ class PrefillDramVictimPusher:
                     prefix_missing=bool(missing),
                     no_reply=bool(no_reply),
                 )
+        return retired
 
     def _finish_push(
         self,
@@ -331,6 +354,11 @@ class PrefillDramVictimPusher:
     def _start_push_if_agreed(self, *, serving: bool) -> None:
         """Start a push in a step where every rank serves requests, is under
         host pressure, picked the same leaf and holds it whole in host RAM."""
+        self.start_agreed_push(*self._lockstep.min_max(self.vote_row(serving=serving)))
+
+    def vote_row(self, *, serving: bool) -> List[int]:
+        """This rank's pick of the next victim, for ``start_agreed_push`` once
+        the ranks took the minimum and the maximum of each value."""
         picked = (
             self._pick_coldest_host_leaf()
             if serving
@@ -351,10 +379,18 @@ class PrefillDramVictimPusher:
                 len(swa_pages),
                 self._held_prefix_pages(leaf, decode, len(pages)),
             ]
-        low, high = self._lockstep.min_max(row)
+        self._picked = picked
+        return row
+
+    def drop_vote(self) -> None:
+        self._picked = None
+
+    def start_agreed_push(self, low: List[int], high: List[int]) -> None:
+        picked, self._picked = self._picked, None
         # Every rank leaves out the shortest held prefix of any rank.
         if not low[0] or low[:-1] != high[:-1]:
             return
+        decode, leaf, path, pages, swa_pages = picked
         first_page = low[-1]
         pages = pages[first_page:]
         # Not again at this length, stored or not.
@@ -421,6 +457,26 @@ class PrefillDramVictimPusher:
             push.read_ids.append(read_id)
         return True
 
+    def _fingerprint_ties(self, candidates: list) -> list:
+        """``candidates`` sorted by access stamp, with each run of equal
+        stamps ordered by the branches' fingerprints, which every rank agrees
+        on. Only tied candidates pay for a path copy."""
+        ordered, start = [], 0
+        while start < len(candidates):
+            end = start + 1
+            while end < len(candidates) and candidates[end][0] == candidates[start][0]:
+                end += 1
+            run = candidates[start:end]
+            if len(run) > 1:
+                run.sort(key=lambda x: self._fingerprint(x[2]))
+            ordered += run
+            start = end
+        return ordered
+
+    def _fingerprint(self, node: Any) -> Tuple[int, int]:
+        tokens = path_tokens(self._cache, node)
+        return push_manifest(tokens, node.key.extra_key, node.key.cache_salt)
+
     def _pick_coldest_host_leaf(
         self,
     ) -> Optional[Tuple[Tuple[str, int], Any, List[int], List[int], List[int]]]:
@@ -430,7 +486,7 @@ class PrefillDramVictimPusher:
         is a candidate again once it completed."""
         busy = {push.leaf for push in self._pushes.values()}
         candidates = []
-        for node, (peer, fingerprint) in list(self._routes.items()):
+        for node, peer in list(self._routes.items()):
             pushable = is_live_host_backed_leaf(self._cache, node)
             if pushable is None:
                 self._routes.pop(node, None)
@@ -443,12 +499,12 @@ class PrefillDramVictimPusher:
                 self._cache, node
             ):
                 continue
-            candidates.append((node.last_access_time, fingerprint, peer, node))
+            candidates.append((node.last_access_time, peer, node))
         # Coldest first, and only up to the first whole one: each later check
         # copies the path's pages and tokens. The sort is stable, so ties pick
         # what a minimum over every whole candidate would.
-        candidates.sort(key=lambda x: x[:2])
-        for _, _, peer, node in candidates:
+        candidates.sort(key=lambda x: x[0])
+        for _, peer, node in self._fingerprint_ties(candidates):
             # Cheapest check first: once the SWA host pool is full, many cold
             # leaves keep their full pages but lose their window, and stay
             # candidates every step. Only the returned leaf's path is copied.

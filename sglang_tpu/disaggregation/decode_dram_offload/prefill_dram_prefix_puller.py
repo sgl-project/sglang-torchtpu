@@ -160,6 +160,8 @@ class PrefillDramPrefixPuller:
             0,
         )
         self._last_log = [0.0]
+        # Between this rank's rows and the ranks' agreement on them.
+        self._step: Tuple[List[Any], List[int], List[Any]] = ([], [], [])
 
     # ----- bootstrap-queue hooks (scheduler thread) ----------------------------
 
@@ -174,6 +176,24 @@ class PrefillDramPrefixPuller:
         rank. ``waiting_reqs`` is the scheduler's waiting queue. With a push
         pressure vote, also return whether all ranks must check for a victim.
         READY can reserve pages after the vote, so it requires a fresh check."""
+        rows = self.step_rows(reqs, waiting_reqs=waiting_reqs)
+        if rows is None and push_under_pressure is None:
+            return False
+        rows = rows or []
+        if push_under_pressure is not None:
+            rows.append([int(push_under_pressure), 0, 0, 0])
+        agreed = self._lockstep.reduce(rows, dist.ReduceOp.MIN)
+        select_push = (
+            bool(agreed.pop()[0]) if push_under_pressure is not None else False
+        )
+        return self.finish_step(agreed) or select_push
+
+    def step_rows(
+        self, reqs: List[Any], *, waiting_reqs: Sequence[Any]
+    ) -> Optional[List[List[int]]]:
+        """This rank's recall status of each request of the bootstrap queue,
+        for ``finish_step`` once the ranks reduced it with MIN; None with an
+        empty queue."""
         self.free_settled_host_landings()
         self._unpin_departed(queued_reqs=[*reqs, *waiting_reqs])
         filtered = getattr(self._channel, "filtered_offers", 0)
@@ -181,20 +201,20 @@ class PrefillDramPrefixPuller:
             # Dropped as they arrived; this engine's own drops are added there.
             self.stats["filtered_offers"] = filtered + self._filtered_here
         log_offload_stats(self.stats, "recall", self._last_log)
-        if not reqs and push_under_pressure is None:
-            return False
         rooms = [req.bootstrap_room for req in reqs]
         rows = [self._local_recall_flags(room) for room in rooms]
         # A room's coverage is matched once, when it first appears. The queue is
         # the same on every rank, so every rank matches the same rooms in step.
         fresh = [req for req in reqs if req.bootstrap_room not in self._covered_pages]
         rows += [[self._local_covered_pages(req), 0, 0, 0] for req in fresh]
-        if push_under_pressure is not None:
-            rows.append([int(push_under_pressure), 0, 0, 0])
-        agreed = self._lockstep.reduce(rows, dist.ReduceOp.MIN)
-        select_push = (
-            bool(agreed.pop()[0]) if push_under_pressure is not None else False
-        )
+        self._step = (reqs, rooms, fresh)
+        return rows or None
+
+    def finish_step(self, agreed: List[List[int]]) -> bool:
+        """Act on the agreed status; whether a read started, which can reserve
+        host pages."""
+        reqs, rooms, fresh = self._step
+        self._step = ([], [], [])
         for req, (pages, _, _, _) in zip(fresh, agreed[len(rooms) :]):
             self._covered_pages[req.bootstrap_room] = pages
             self._channel.note_covered_prefix(req.bootstrap_room, pages)
@@ -221,7 +241,7 @@ class PrefillDramPrefixPuller:
             self._ask_decode_for_agreed_ranges(proposals)
         if ready:
             self._start_agreed_reads(ready)
-        return select_push or bool(ready)
+        return bool(ready)
 
     def _local_recall_flags(self, room: int) -> List[int]:
         """[offer to take, read settled, read done, READY in] on this rank."""
