@@ -35,9 +35,6 @@
     "sglang_tpu/compile_cache.py",
     "test/registered/unit/hardware_backend/tpu/test_tpu_kernel_compile_cache_key.py"
   ],
-  "torch.tpu._": [
-    ".pre-commit-config.yaml"
-  ],
   "torch.tpu._clear_cache": [
     "test/manual/tpu/test_muse_megakernel_numerics.py",
     "test/manual/tpu/test_muse_mk_prefill_numerics.py",
@@ -49,6 +46,7 @@
   ],
   "torch.tpu._get_cache_misses": [
     "sglang_tpu/compilation/recompilation_checker.py",
+    "sglang_tpu/tpu_platform.py",
     "test/registered/tpu/unit/test_allocator_tpu.py",
     "test/registered/tpu/unit/test_gdn_prefix_cache.py",
     "test/registered/tpu/unit/test_prefill_aux_warmup.py",
@@ -62,6 +60,8 @@
   ],
   "torch.tpu.device_count": [
     "test/registered/tpu/unit/test_diffusion_tpu_hunyuan_image3.py",
+    "test/registered/tpu/unit/test_diffusion_tpu_minimax_h3_vae_kernels_tpu.py",
+    "test/registered/tpu/unit/test_diffusion_tpu_minimax_h3_vae_opt_tpu.py",
     "test/registered/tpu/unit/test_diffusion_tpu_qwen_image.py",
     "test/registered/tpu/unit/test_diffusion_tpu_qwen_image21.py"
   ],
@@ -73,7 +73,6 @@
     "sglang_tpu/patches.py"
   ],
   "torch_tpu._internal": [
-    ".pre-commit-config.yaml",
     "test/registered/tpu/unit/test_diffusion_tpu_minimax_h3_vae_opt.py",
     "test/registered/tpu/unit/test_diffusion_tpu_wan_megakernel.py",
     "test/registered/unit/hardware_backend/tpu/test_decoder_tpu_compile_policy.py",
