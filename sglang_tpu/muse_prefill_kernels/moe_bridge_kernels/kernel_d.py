@@ -613,8 +613,8 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                 jnp.zeros_like(row_amax_b),
                 jnp.float32(448.0) / jnp.maximum(row_amax_b, jnp.float32(1e-30)),
             )
-            for c_blk in range(4):
-                u0, u1 = c_blk * 1024, (c_blk + 1) * 1024
+            for c_blk in range(2):
+                u0, u1 = c_blk * 2048, (c_blk + 1) * 2048
                 u_fp8_scratch_ref[r0:r1, u0:u1] = jnp.clip(
                     u_4k_bf16[:, u0:u1].astype(jnp.float32) * inv_u_sc_b,
                     -448.0,
