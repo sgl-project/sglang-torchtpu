@@ -694,6 +694,38 @@ class TpuEnvs:
     # Set at startup by SGLANG_TPU_K3_STATIC_FP8 moe_front or latent_up: there a
     # one-hot permute feeding the SparseCore combine gave wrong tokens.
     SGLANG_TPU_FORCE_MOE_GATHER_PERMUTE_WITH_SC_COMBINE = EnvBool(False)
+    # Opt-in: route eligible channelwise FP8 Qwen MoE layers (Qwen3.5/Qwen3.8,
+    # Qwen3-Next, Qwen2-MoE) through the vendored `fused_ep_moe_v2` Pallas
+    # kernel (replaces standalone top-k, permute, gmm_v2, combine, and the
+    # post-MoE all-reduce). Currently targets DP=1 (TP == EP == world, incl.
+    # DCP). Off by default: hooks are not registered unless enabled. Set
+    # SGLANG_TPU_FP8_MOE_FP32_SCALES=1 as well if full fp32 scale precision
+    # should be preserved through weight post-processing rather than cast from
+    # the default bf16 scale layout.
+    SGLANG_TPU_USE_FUSED_EP_MOE_V2 = EnvBool(False)
+    # Decompose `fused_ep_moe_v2` routing-table construction per EP shard
+    # (mirrors vllm-torchtpu's MOE_FUSED_EP_V2_SHARDED_PLAN).
+    SGLANG_TPU_FUSED_EP_MOE_V2_SHARDED_PLAN = EnvBool(False)
+    # Token exchange mode for `fused_ep_moe_v2`: "all_gather" or "push".
+    SGLANG_TPU_FUSED_EP_MOE_V2_DISPATCH = EnvStr("all_gather")
+    # Slab tile height (`capacity`) for `fused_ep_moe_v2` (default 128).
+    SGLANG_TPU_FUSED_EP_MOE_V2_CAPACITY = EnvInt(128)
+    # Minimum local tokens per EP shard to hoist the FP8 activation all-gather
+    # ahead of slab scatters in `fused_ep_moe_v2` all-gather dispatch.
+    SGLANG_TPU_FUSED_EP_MOE_V2_AGQ_MIN_LOCAL_TOKENS = EnvInt(1024)
+    # Minimum per-rank token count to route a compiled bucket through
+    # `fused_ep_moe_v2` instead of falling back to `gmm_v2` (0 = all buckets;
+    # small decode buckets can incur higher fixed launch cost than `gmm_v2`,
+    # so hybrid prefill/decode serving should set a positive crossover).
+    SGLANG_TPU_FUSED_EP_MOE_V2_MIN_TOKENS = EnvInt(0)
+    # Replicate `Qwen2MoeSparseMoeBlock.shared_expert` (`parallel_group="replicated"`,
+    # TP=1) when `SGLANG_TPU_USE_FUSED_EP_MOE_V2=1` to eliminate the standalone
+    # post-shared-expert TP all-reduce (~8.6 GiB BF16 delta on Qwen3.8). With
+    # `MIN_TOKENS > 0`, the `gmm_v2` fallback uses per-rank 1/EP weight shards
+    # (for unquantized shared experts when `inter % ep == 0`, ~0.27 GiB on
+    # Qwen3.8) or a direct-compile-safe rank-0 mask so the outer TP all-reduce
+    # never double-counts the replicated output.
+    SGLANG_TPU_FUSED_EP_MOE_V2_REPLICATE_SHARED_EXPERT = EnvBool(False)
     # Turn off EP-local expert reads (models that opt in read only their EP
     # rank's routed experts with --weight-loader-disable-mmap or Run:AI).
     SGLANG_TPU_DISABLE_EP_LOCAL_EXPERT_READS = EnvBool(False)

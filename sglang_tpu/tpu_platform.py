@@ -1977,6 +1977,16 @@ class TpuSRTPlatform(SRTPlatform):
         bind_logits_oneshot_gather(model)
         store_decode_params(model)
 
+    def post_load_model(self, model: torch.nn.Module) -> None:
+        from sglang_tpu.envs import envs as tpu_envs
+
+        if tpu_envs.SGLANG_TPU_USE_FUSED_EP_MOE_V2.get():
+            from sglang_tpu.moe.pallas.fused_moe_v2_op import (
+                prepare_model_for_fused_ep_moe_v2,
+            )
+
+            prepare_model_for_fused_ep_moe_v2(model)
+
     # ------------------------------------------------------------------
     # Initialization
     # ------------------------------------------------------------------

@@ -2,13 +2,22 @@
 
 The ``gmm_v2`` kernel is vendored from sglang-jax (which adapts the upstream
 `tpu-inference` megablox v2 kernel) and exposed to PyTorch via
-``torch_tpu._internal.pallas.jax_op``. It is imported lazily by the
-``fused_moe_op`` bridge so that environments without JAX installed can still
-load the rest of SGLang.
+``torch_tpu._internal.pallas.jax_op``. It is imported lazily so that
+submodules and environments without ``torch_tpu`` or JAX installed can still
+load cleanly.
 """
 
-from sglang_tpu.moe.pallas.fused_moe_op import fused_moe_call
+from typing import Any
 
 __all__ = [
     "fused_moe_call",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "fused_moe_call":
+        from sglang_tpu.moe.pallas.fused_moe_op import fused_moe_call
+
+        globals()["fused_moe_call"] = fused_moe_call
+        return fused_moe_call
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
