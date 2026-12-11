@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import contextlib
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
@@ -35,14 +36,41 @@ def pad_rows(tensor: torch.Tensor, rows: int) -> torch.Tensor:
 
 
 def padded_h2d(rows_cpu: torch.Tensor, rows: int, device: str) -> torch.Tensor:
-    """Zero-pad host rows to a batch bucket and upload asynchronously when pinned."""
+    """Zero-pad host rows to a batch bucket and upload without blocking.
+
+    A non-blocking copy may read a pageable host source after it returns, so
+    the source stays referenced until an event recorded after the copy has
+    passed; freeing it earlier let the device read a reused buffer (#2438).
+    """
     padded = torch.zeros(
         (rows, *rows_cpu.shape[1:]),
         dtype=rows_cpu.dtype,
         pin_memory=is_pin_memory_available(device),
     )
     padded[: rows_cpu.shape[0]] = rows_cpu
-    return padded.to(device, non_blocking=padded.is_pinned())
+    uploaded = padded.to(device, non_blocking=True)
+    if torch.device(device).type != "cpu":
+        _hold_until_copied(padded, _record_event(device))
+    return uploaded
+
+
+# Host sources of non-blocking uploads, oldest first, each with an event
+# recorded after its copy.
+_IN_FLIGHT: collections.deque[tuple[Any, torch.Tensor]] = collections.deque()
+
+
+def _record_event(device: str) -> Any:
+    event = torch.get_device_module(torch.device(device).type).Event()
+    event.record()
+    return event
+
+
+def _hold_until_copied(source: torch.Tensor, event: Any) -> None:
+    # Copies complete in issue order, so release stops at the first one
+    # still running; later calls release the rest.
+    while _IN_FLIGHT and _IN_FLIGHT[0][0].query():
+        _IN_FLIGHT.popleft()
+    _IN_FLIGHT.append((event, source))
 
 
 @contextlib.contextmanager
