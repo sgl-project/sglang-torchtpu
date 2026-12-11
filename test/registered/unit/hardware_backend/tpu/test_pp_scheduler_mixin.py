@@ -36,6 +36,7 @@ from sglang_tpu.compilation.decoder_compile_policy import (  # noqa: E402
 )
 from sglang_tpu.hooks import pp_output_copy  # noqa: E402
 from sglang_tpu.hooks.pp_output_copy import PPOutputCopies  # noqa: E402
+from sglang_tpu.scheduler_extension import TpuSchedulerExtension  # noqa: E402
 
 
 def _single_queue_scheduler(is_last_rank=False) -> SchedulerPPMixin:
@@ -372,6 +373,8 @@ class TestWaveBuffers(_StreamPatchedTestCase):
             )
         )
         compile_policy.model_runner = scheduler.tp_worker.model_runner
+        scheduler.scheduler_extension = TpuSchedulerExtension()
+        scheduler.pp_loop_size = 1
         with patch.object(pp_scheduler, "build_pp_wave") as build:
             scheduler._pp_init_wave()
         return build.call_args.kwargs
@@ -427,6 +430,8 @@ class TestWaveBuffers(_StreamPatchedTestCase):
         with patch.object(pp_scheduler, "build_pp_wave") as build:
             SchedulerPPMixin._pp_init_wave(
                 SimpleNamespace(
+                    scheduler_extension=TpuSchedulerExtension(),
+                    pp_loop_size=1,
                     pp_group=policy.model_runner.pp_group,
                     tp_group=SimpleNamespace(),
                     world_group=SimpleNamespace(),

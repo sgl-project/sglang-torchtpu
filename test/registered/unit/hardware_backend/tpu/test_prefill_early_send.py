@@ -460,31 +460,29 @@ class TestHiCacheLoadPageIds(CustomTestCase):
     def test_uses_the_allocator_page_size(self):
         # DCP widens the allocator page beyond the radix page. Slots 0-15 are
         # pages 0-3 at the radix size 4 but pages 0-1 at the allocator size 8,
-        # the unit the early-send clips compare against.
-        scheduler = SimpleNamespace(
-            page_size=4, token_to_kv_pool_allocator=SimpleNamespace(page_size=8)
-        )
-        page_ids = tpu_hicache_load_page_ids(
-            scheduler=scheduler,
-            load_indices=[torch.arange(0, 8), torch.arange(8, 16)],
-        )
+        # the unit the early-send clips compare against. The scheduler hands the
+        # extension its allocator, so the radix page size cannot reach it.
+        from sglang_tpu.scheduler_extension import TpuSchedulerExtension
+
+        with envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True):
+            page_ids = TpuSchedulerExtension().hicache_load_page_ids(
+                disaggregation_mode=DisaggregationMode.PREFILL,
+                load_indices=[torch.arange(0, 8), torch.arange(8, 16)],
+                allocator=SimpleNamespace(page_size=8),
+            )
         self.assertEqual(sorted(page_ids.tolist()), [0, 1])
 
     def test_deduplicates_page_ids(self):
         """Repeated page IDs must not enlarge every request's scan."""
-        scheduler = SimpleNamespace(
-            token_to_kv_pool_allocator=SimpleNamespace(page_size=64)
-        )
         page_ids = tpu_hicache_load_page_ids(
-            scheduler=scheduler,
-            load_indices=[torch.arange(64, 192), torch.arange(192, 256)],
+            page_size=64, load_indices=[torch.arange(64, 192), torch.arange(192, 256)]
         )
         # Every slot of a page maps to the same page ID, so each ID repeats 64 times;
         # each physical page needs only one entry.
         self.assertEqual(sorted(page_ids.tolist()), [1, 2, 3])
         # The IDs stay unique even if a page's slots are not adjacent in a load.
         page_ids = tpu_hicache_load_page_ids(
-            scheduler=scheduler, load_indices=[torch.tensor([0, 130, 1])]
+            page_size=64, load_indices=[torch.tensor([0, 130, 1])]
         )
         self.assertEqual(sorted(page_ids.tolist()), [0, 2])
 

@@ -469,6 +469,82 @@ class TestTpuSchedulerExtension(CustomTestCase):
                 HostPaddingFutureMap,
             )
 
+    def test_drain_polls_senders_and_takes_the_group_minimum(self):
+        from sglang_tpu.scheduler_extension import TpuSchedulerExtension
+
+        polled = []
+
+        def sender(name, drained):
+            return SimpleNamespace(
+                poll=lambda: polled.append(name), drained=lambda: drained
+            )
+
+        senders = [sender("a", True), sender("b", True), sender("c", False)]
+        extension = TpuSchedulerExtension()
+        # No group, or a group of one rank, keeps each sender's own state.
+        with patch("torch.distributed.get_world_size", return_value=1):
+            self.assertEqual(
+                list(extension.poll_drained(senders, (None, object()))),
+                [True, True, False],
+            )
+        self.assertEqual(polled, ["a", "b", "c"])
+
+        def peer_still_sending(bits, op, group):
+            self.assertEqual(op, torch.distributed.ReduceOp.MIN)
+            bits[1] = 0
+
+        with (
+            patch("torch.distributed.get_world_size", return_value=2),
+            patch("torch.distributed.all_reduce", side_effect=peer_still_sending),
+        ):
+            self.assertEqual(
+                extension.group_drained(senders, (object(),)), [True, False, False]
+            )
+
+    def test_hicache_load_pages_only_for_prefill_host_loads(self):
+        from sglang_tpu.scheduler_extension import TpuSchedulerExtension
+
+        loads = [torch.arange(4)]
+        extension = TpuSchedulerExtension()
+        allocator = SimpleNamespace(page_size=16)
+
+        def load_page_ids(mode, load_indices=loads):
+            return extension.hicache_load_page_ids(
+                disaggregation_mode=mode, load_indices=load_indices, allocator=allocator
+            )
+
+        with patch(
+            "sglang_tpu.prefill_early_send.tpu_hicache_load_page_ids",
+            return_value="pages",
+        ) as convert:
+            with envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True):
+                self.assertIsNone(load_page_ids(DisaggregationMode.DECODE))
+                self.assertIsNone(load_page_ids(DisaggregationMode.PREFILL, []))
+                self.assertEqual(load_page_ids(DisaggregationMode.PREFILL), "pages")
+            with envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(False):
+                self.assertIsNone(load_page_ids(DisaggregationMode.PREFILL))
+        convert.assert_called_once_with(page_size=16, load_indices=loads)
+
+    def test_pipeline_control_sends_survive_until_slot_reuse(self):
+        from sglang_tpu.pp_scheduler import TpuPipelineTransport
+
+        transport = TpuPipelineTransport(None, 2)
+        retired = []
+
+        def commit(work):
+            retired.extend(work)
+            work.clear()
+
+        first, second = object(), object()
+        transport.begin_control_step(0, commit)
+        self.assertEqual(transport.retain_control_work([first]), [])
+        transport.begin_control_step(1, commit)
+        transport.retain_control_work([second])
+        self.assertEqual(retired, [])
+        transport.begin_control_step(0, commit)
+        self.assertEqual(retired, [first])
+        self.assertEqual(transport.control_work[1], [second])
+
 
 if __name__ == "__main__":
     unittest.main()

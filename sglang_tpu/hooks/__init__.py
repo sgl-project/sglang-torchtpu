@@ -96,10 +96,7 @@ from sglang_tpu.hooks.mtp_fusion_proj import shard_nextn_eh_proj
 from sglang_tpu.hooks.padded_logits_sampling import (
     hook_specs as padded_logits_sampling_hooks,
 )
-from sglang_tpu.hooks.pipeline_parallel import (
-    check_pipeline_parallel_compat,
-    skip_spec_op_precompile_without_draft,
-)
+from sglang_tpu.hooks.pipeline_parallel import check_pipeline_parallel_compat
 from sglang_tpu.hooks.pp_buffered_kv_budget import reserve_pp_buffered_handoff
 from sglang_tpu.hooks.pp_output_copy import (
     copy_outputs_at_launch,
@@ -196,11 +193,6 @@ HOOKS: list[tuple] = [
     (
         "sglang.srt.arg_groups.validation_hook.check_pipeline_parallel_compat",
         check_pipeline_parallel_compat,
-        HookType.AROUND,
-    ),
-    (
-        "sglang.srt.managers.scheduler.Scheduler.precompile_tpu_spec_ops",
-        skip_spec_op_precompile_without_draft,
         HookType.AROUND,
     ),
     (

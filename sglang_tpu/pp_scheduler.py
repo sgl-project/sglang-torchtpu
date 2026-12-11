@@ -1,15 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Scheduler-side pieces of TPU pipeline parallelism: the hand-off wave a
-scheduler drives, and the decode transfer consensus over it."""
+"""Scheduler-side pieces of TPU pipeline parallelism: the transport a
+scheduler drives (the hand-off wave and its retained control sends), and the
+decode transfer consensus over it."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, List, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 import torch
 from torch import nn
 
 from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.managers.scheduler_components.backend_extension import (
+    PipelineTransferStatus as PPDecodeTransferStatus,
+)
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.pp_buffered import (
     PPBufferedHandoff,
@@ -25,14 +29,6 @@ from sglang_tpu.pp_wave import (
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
-    from sglang.srt.managers.scheduler import Scheduler
-
-
-class PPDecodeTransferStatus(NamedTuple):
-    """Transfer terminals shared by every stage and failures seen by any stage."""
-
-    terminal_rids: List[str]
-    failed_rids: List[str]
 
 
 def _check_aux_capture_relay(model: nn.Module) -> None:
@@ -56,7 +52,7 @@ def _check_aux_capture_relay(model: nn.Module) -> None:
         )
 
 
-def _check_buffered_supported(scheduler: Scheduler) -> None:
+def _check_buffered_supported() -> None:
     """Raise for configurations whose forwards pad to a shape a stage cannot
     derive from its own batch, which the buffered hand-off's receives must know first."""
     from sglang.srt.layers.cp.base import get_cp_strategy
@@ -76,10 +72,13 @@ def _check_buffered_supported(scheduler: Scheduler) -> None:
         )
 
 
-def build_scheduler_pp_wave(scheduler: Scheduler) -> PPWave | PPBufferedHandoff:
+def build_scheduler_pp_wave(
+    *, model_runner, pp_group, stage_group, world_group
+) -> tuple[PPWave | PPBufferedHandoff, Optional[Any]]:
     """The stage's hand-off, the lockstep wave or, with
     SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF, the buffered hand-off; sized to the largest
-    batch a compiled forward can hand on."""
+    batch a compiled forward can hand on. Also returns the stream PP output copies
+    run on, or None to keep the scheduler's."""
     from sglang_tpu.compilation.decoder_compile_policy import (
         DecoderTpuCompilePolicy,
     )
@@ -87,7 +86,6 @@ def build_scheduler_pp_wave(scheduler: Scheduler) -> PPWave | PPBufferedHandoff:
         snapshot_recompilation_baseline,
     )
 
-    model_runner = scheduler.tp_worker.model_runner
     policy = model_runner.compile_policy
     assert isinstance(policy, DecoderTpuCompilePolicy), type(policy)
     aux_config = model_runner.spec_aux_config
@@ -99,10 +97,10 @@ def build_scheduler_pp_wave(scheduler: Scheduler) -> PPWave | PPBufferedHandoff:
     # An aux capture slot is one layer's hidden state, not every mHC stream.
     aux_hidden = model_runner.model_config.hidden_size
     if tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get():
-        _check_buffered_supported(scheduler)
+        _check_buffered_supported()
         wave = build_pp_buffered_handoff(
-            pp_group=scheduler.pp_group,
-            world_group=scheduler.world_group,
+            pp_group=pp_group,
+            world_group=world_group,
             max_rows=policy.max_padded_tokens(),
             hidden=hidden,
             num_aux=num_aux,
@@ -111,15 +109,15 @@ def build_scheduler_pp_wave(scheduler: Scheduler) -> PPWave | PPBufferedHandoff:
             aux_hidden=aux_hidden,
             device=torch.device(model_runner.device),
             depth=tpu_envs.SGLANG_TPU_PP_BUFFERED_SEND_DEPTH.get(),
-            rows_of=lambda batch: pp_forward_rows(scheduler, batch),
+            rows_of=lambda batch: pp_forward_rows(model_runner, batch),
         )
         assert policy.t_bucketer is not None and policy.b_bucketer is not None
         wave.check_hbm(_zero_residual_rows(policy.t_bucketer, policy.b_bucketer))
     else:
         wave = build_pp_wave(
-            pp_group=scheduler.pp_group,
-            stage_group=scheduler.tp_group,
-            world_group=scheduler.world_group,
+            pp_group=pp_group,
+            stage_group=stage_group,
+            world_group=world_group,
             rows=policy.max_padded_tokens(),
             hidden=hidden,
             num_aux=num_aux,
@@ -131,19 +129,18 @@ def build_scheduler_pp_wave(scheduler: Scheduler) -> PPWave | PPBufferedHandoff:
     # A forward hands on its token bucket, or its batch bucket when decoding.
     assert policy.t_bucketer is not None and policy.b_bucketer is not None
     wave.warmup_merge({*policy.t_bucketer.buckets, *policy.b_bucketer.buckets})
-    if torch.device(model_runner.device).type != "cpu":
+    comm_stream = None
+    device = torch.device(model_runner.device)
+    if device.type != "cpu":
         # torch_tpu compiles asynchronously; the checker must not count the warmups.
         torch.accelerator.synchronize()
         # Blocking CPU copies synchronize their stream. Keep PP output copies
         # off the stream that has already queued the next forward and wave.
-        scheduler.pp_comm_stream = scheduler.device_module.Stream(
+        comm_stream = torch.get_device_module(device).Stream(
             device=torch.accelerator.current_device_index()
         )
-        scheduler.pp_comm_stream_ctx = scheduler.device_module.stream(
-            scheduler.pp_comm_stream
-        )
     snapshot_recompilation_baseline()
-    return wave
+    return wave, comm_stream
 
 
 def _zero_residual_rows(t_bucketer: Any, b_bucketer: Any) -> int:
@@ -181,11 +178,11 @@ def buffered_handoff_reserve_bytes(
     )
 
 
-def pp_forward_rows(scheduler: Scheduler, batch: ScheduleBatch) -> int:
+def pp_forward_rows(model_runner: Any, batch: ScheduleBatch) -> int:
     """The padded token count of the forward ``batch`` runs, as the compiled
     forward pads it (DecoderTpuCompilePolicy.prepare_forward_batch); every
     stage derives the same count from the same batch."""
-    policy = scheduler.tp_worker.model_runner.compile_policy
+    policy = model_runner.compile_policy
     real_b = len(batch.reqs)
     if batch.forward_mode.is_decode() and batch.spec_info is None:
         real_q = real_b
@@ -233,3 +230,59 @@ def abort_failed_receivers(queue: Any, failed_rids: List[str]) -> None:
             receiver.quiesce_group_failure()
         else:
             receiver.abort()
+
+
+class TpuPipelineTransport:
+    """The stage hand-off a scheduler drives over ICI, plus the host control
+    sends it retains and the decode transfer consensus it carries."""
+
+    def __init__(self, wave: Any, depth: int, comm_stream: Optional[Any] = None):
+        self.wave = wave
+        # The stream PP output copies run on; None keeps the scheduler's.
+        self.comm_stream = comm_stream
+        # One slot per micro-batch: a slot's control sends stay referenced until
+        # the slot is reused, since the ring owns their serialized buffers.
+        self.control_work: List[List[Any]] = [[] for _ in range(depth)]
+        self.control_slot = 0
+
+    @property
+    def hands_off_after_launch(self) -> bool:
+        # Only the buffered hand-off sends right after its forward is launched.
+        return getattr(self.wave, "hands_off_after_launch", False)
+
+    def begin_iteration(self, has_forward: bool) -> None:
+        self.wave.begin_iteration(has_forward)
+
+    def receive_batch(self, batch: ScheduleBatch):
+        return self.wave.receive_batch(batch)
+
+    def end_iteration(self, tensors) -> None:
+        self.wave.end_iteration(tensors)
+
+    def begin_control_step(
+        self, slot: int, commit_work: Callable[[List[Any]], None]
+    ) -> None:
+        """Retire the control sends of micro-batch ``slot`` before reusing it."""
+        commit_work(self.control_work[slot])
+        self.control_slot = slot
+
+    def retain_control_work(self, work: List[Any]) -> List[Any]:
+        """Keep ``work`` until its slot is reused; nothing is left to wait on now.
+        One-step acknowledgments prevent trailing ranks from launching ICI when
+        a drained pipeline starts another wave."""
+        self.control_work[self.control_slot].extend(work)
+        return []
+
+    def decode_transfer_status(
+        self, queue: Any, previous: Optional[PPDecodeTransferStatus]
+    ) -> PPDecodeTransferStatus:
+        return decode_transfer_status(queue, previous)
+
+    def release_transfer_status(
+        self, queue: Any, status: PPDecodeTransferStatus
+    ) -> dict[str, bool]:
+        """Fail this stage's copies of the transfers that failed on any stage, and
+        return {rid: failed} for the transfers every stage concluded."""
+        abort_failed_receivers(queue, status.failed_rids)
+        failed = set(status.failed_rids)
+        return {rid: rid in failed for rid in status.terminal_rids}

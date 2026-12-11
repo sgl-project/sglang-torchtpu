@@ -415,7 +415,6 @@ from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.dflash_utils import validate_dflash_request
 from sglang.srt.speculative.eagle_utils import (
-    get_draft_recurrent_hidden_state_spec,
     get_draft_recurrent_hidden_state_spec_from_config,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -1238,19 +1237,15 @@ class Scheduler(
             if load_bundle_dir is not None:
                 torch_compile_bundle.load(bundle_path)
 
-        warmup_scope = nullcontext()
-        if current_platform.is_tpu() and envs.SGLANG_DIRECT_COMPILE_ASYNC.get():
-            from sglang_tpu.compilation.warmup_queue import (
-                collect_warmups,
-            )
-
-            warmup_scope = collect_warmups()
-        with warmup_scope:
+        with self.scheduler_extension.graph_warmup_context():
             self.tp_worker.init_cuda_graphs()
             if self.draft_worker is not None:
                 self.draft_worker.init_cuda_graphs()
-                if current_platform.is_tpu():
-                    self.precompile_tpu_spec_ops()
+                self.scheduler_extension.precompile_spec_ops(
+                    target_runner=self.tp_worker.model_runner,
+                    draft_worker=self.draft_worker,
+                    vocab_size=self.model_config.vocab_size,
+                )
 
         # Independent DP groups repeat distributed ranks but run identical model
         # replicas. DP0 writes their shared bundles; DP-attention ranks are unique.
@@ -1540,14 +1535,12 @@ class Scheduler(
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
 
-        self._tpu_pp_chunk_cost = None
-        self._tpu_pp_cached_prefix = {}
-        if current_platform.is_tpu() and get_parallel().pp_size > 1:
-            from sglang_tpu.pp_chunk_scheduler import (
-                profile_and_install_cost_model,
-            )
-
-            profile_and_install_cost_model(self)
+        self.scheduler_extension.init_chunked_prefill(
+            runner=self.tp_worker.model_runner,
+            page_size=self.page_size,
+            chunked_prefill_size=self.chunked_prefill_size,
+            world_group=self.world_group,
+        )
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
         """Profile a PP prefill latency model that sizes chunks per stage."""
@@ -2028,38 +2021,6 @@ class Scheduler(
             self.pp_kv_free_fence = fence
         else:
             self.kv_free_fence = fence
-
-    def precompile_tpu_spec_ops(self) -> None:
-        from sglang_tpu.compilation.spec_decode_compile_policy import (
-            BaseSpecDecodeCompilePolicyMixin,
-        )
-        from sglang_tpu.spec_op_precompile import (
-            precompile_spec_v2_ops,
-        )
-
-        compile_policy = self.tp_worker.model_runner.compile_policy
-        if not isinstance(compile_policy, BaseSpecDecodeCompilePolicyMixin):
-            return
-        assert compile_policy.b_bucketer is not None
-
-        draft_runner = self.draft_worker.draft_worker.draft_runner
-        hidden_size, hidden_dtype = get_draft_recurrent_hidden_state_spec(draft_runner)
-        if hidden_size is None or hidden_dtype is None:
-            return
-        draft_vocab_size = (
-            getattr(draft_runner.model.config, "draft_vocab_size", None)
-            or draft_runner.model.config.vocab_size
-        )
-
-        precompile_spec_v2_ops(
-            device=torch.device(self.tp_worker.model_runner.device),
-            physical_batch_buckets=compile_policy.b_bucketer.buckets,
-            num_verify_tokens=compile_policy.draft_token_num,
-            vocab_size=self.model_config.vocab_size,
-            draft_vocab_size=draft_vocab_size,
-            hidden_size=hidden_size,
-            hidden_dtype=hidden_dtype,
-        )
 
     def maybe_init_ngram_embedding(self):
         self.ngram_embedding_manager = (
@@ -4506,21 +4467,12 @@ class Scheduler(
         if not pending or get_parallel().pp_size > 1:
             # Pipeline stages free them through _release_consensus_sender_aborts.
             return
-        drained = None
-        if current_platform.is_tpu():
-            for req in pending:
-                req.disagg_kv_sender.poll()
-            # TPU ranks must free in the same step to admit matching batches.
-            # Abort seals each sender before the group samples its drain state.
-            drained = self._group_drained([req.disagg_kv_sender for req in pending])
+        drained = self.scheduler_extension.poll_drained(
+            [req.disagg_kv_sender for req in pending], self._drain_groups()
+        )
         still_held = []
-        for i, req in enumerate(pending):
+        for req, req_drained in zip(pending, drained):
             sender = req.disagg_kv_sender
-            if drained is None:
-                sender.poll()
-                req_drained = sender.drained()
-            else:
-                req_drained = drained[i]
             if not req_drained:
                 still_held.append(req)
                 continue
@@ -4529,17 +4481,11 @@ class Scheduler(
         self._deferred_chunked_sender_aborts = still_held
 
     def _group_drained(self, senders) -> List[bool]:
-        """Return drain state, coordinated across attention TP/CP on TPU."""
-        drained = [sender.drained() for sender in senders]
-        if not current_platform.is_tpu():
-            return drained
-        bits = torch.tensor(drained, dtype=torch.uint8, device="cpu")
-        for group in (self.attn_tp_cpu_group, self.attn_cp_cpu_group):
-            if group is not None and torch.distributed.get_world_size(group) > 1:
-                torch.distributed.all_reduce(
-                    bits, op=torch.distributed.ReduceOp.MIN, group=group
-                )
-        return [bool(bit) for bit in bits.tolist()]
+        """Return drain state; a platform may agree on it across attention TP/CP."""
+        return self.scheduler_extension.group_drained(senders, self._drain_groups())
+
+    def _drain_groups(self) -> tuple:
+        return (self.attn_tp_cpu_group, self.attn_cp_cpu_group)
 
     def _build_hisparse_decode_batch(self, reqs):
         """Build a ScheduleBatch for hisparse requests transitioning from staging to decode."""
@@ -4959,19 +4905,14 @@ class Scheduler(
         else:
             prefill_tile_block_m = 64  # Fallback for non-Triton backends
 
-        adder_cls = self.get_prefill_adder_class()
-        adder_kwargs = {}
-        if self._tpu_pp_chunk_cost is not None:
-            from sglang_tpu.pp_chunk_scheduler import (
-                TpuPipelinePrefillAdder,
-                pending_step_limit,
-            )
-
-            adder_cls = TpuPipelinePrefillAdder
-            adder_kwargs = {
-                "cost": self._tpu_pp_chunk_cost,
-                "step_limit": pending_step_limit(self),
-            }
+        adder_cls, adder_kwargs = self.scheduler_extension.prefill_adder_options(
+            self.get_prefill_adder_class(),
+            waiting_queue=self.waiting_queue,
+            chunked_req=self.chunked_req,
+            mbs=self.mbs if get_parallel().pp_size > 1 else (),
+            last_mbs=self.last_mbs if get_parallel().pp_size > 1 else (),
+            tree_cache=self.tree_cache,
+        )
 
         adder = adder_cls(
             # TPU DCP cuts prefill chunks at whole widened pages.
@@ -5286,19 +5227,13 @@ class Scheduler(
             new_batch.hicache_consumer_index = (
                 self.tree_cache.ready_to_load_host_cache()
             )
-            if (
-                self.disaggregation_mode == DisaggregationMode.PREFILL
-                and current_platform.is_tpu()
-                and envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.get()
-                and adder.host_load_indices
-            ):
-                from sglang_tpu.prefill_early_send import (
-                    tpu_hicache_load_page_ids,
+            new_batch.hicache_load_page_ids = (
+                self.scheduler_extension.hicache_load_page_ids(
+                    disaggregation_mode=self.disaggregation_mode,
+                    load_indices=adder.host_load_indices,
+                    allocator=self.token_to_kv_pool_allocator,
                 )
-
-                new_batch.hicache_load_page_ids = tpu_hicache_load_page_ids(
-                    scheduler=self, load_indices=adder.host_load_indices
-                )
+            )
 
         new_batch.prepare_for_extend()
 
