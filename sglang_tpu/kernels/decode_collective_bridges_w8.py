@@ -7849,7 +7849,7 @@ def _run_chip_b1_vmem_core(
                 + jnp.float32(pre_ff_eps)
             )
 
-            h_blk_hi = min(hidden, 2048 if (hidden % 2048 == 0 and (r_pair in (48, 96) or (world_size == 16 and r_pair == 64))) else (1024 if hidden % 1024 == 0 else c_blk_full))
+            h_blk_hi = min(hidden, 2048 if (hidden % 2048 == 0 and (r_pair in (48, 96) or (world_size == 16 and r_pair == 64) or (world_size == 8 and is_tp2_wo and r_pair in (64, 128)))) else (1024 if hidden % 1024 == 0 else c_blk_full))
 
             def _write_ffn_r(c0):
                 c_g = pl.ds(c0, h_blk_hi)
