@@ -84,29 +84,35 @@ def roles(*, prefill_dp: bool = False, decode_dp: bool = False):
     return prefill, decode
 
 
-# Prefix cache on the TP8 prefill. With host-only checkpoints a running request
-# holds its live state slot and the two ping-pong snapshot slots, not five.
-# HiCache sizes the host state pool at hicache_ratio (2) x these slots, so the
-# 64 beyond 3 per running request bound the cached states (2 x 67) and cover
-# the slots a request keeps until its Raiden send ends. Arbitrary, as
-# server.py's 64.
-PREFILL_MAMBA_SLOTS = 3 * _args["max_running_requests"] + 64
-# The KV pool the GLM-5.3-Flash host-only layout was run with on tpu7x under the
-# direct tracer; the bring-up default of two contexts would cache nothing.
+# Cap on the pool with_prefix_cache derives: the largest this TP8 prefill has run
+# with on tpu7x. With 67 state slots it left 18.3 GB of a TensorCore's 94.7 GB HBM
+# for programs; each further slot takes 18 MB.
 PREFILL_MAX_TOTAL_TOKENS = 2_977_152
 
 
-def _with_prefix_cache(prefill):
-    prefill["server_args"].update(HICACHE_ARGS)
-    prefill["server_args"].update(
+def with_prefix_cache(prefill):
+    """Give a TP8 prefill role the host-only prefix cache, sized for its
+    max_running_requests and context_length."""
+    args = prefill["server_args"]
+    # A running request holds 3 state slots: live + 2 ping-pong snapshots.
+    state_slots = 3 * args["max_running_requests"] + 64
+    # A hit needs a state, each prompt leaves one, and they live in the host pool:
+    # hicache_ratio x state_slots. One full context per state is all the KV a hit can
+    # reach.
+    max_total_tokens = min(
+        HICACHE_ARGS["hicache_ratio"] * state_slots * args["context_length"],
+        PREFILL_MAX_TOTAL_TOKENS,
+    )
+    args.update(HICACHE_ARGS)
+    args.update(
         {
             "disable_radix_cache": False,
             "mamba_radix_cache_strategy": "extra_buffer",
             # A P/D prefill publishes the state at the end of the prompt, where
             # the next turn branches off.
             "hybrid_cache_checkpoints_level": 2,
-            "max_mamba_cache_size": PREFILL_MAMBA_SLOTS,
-            "max_total_tokens": PREFILL_MAX_TOTAL_TOKENS,
+            "max_mamba_cache_size": state_slots,
+            "max_total_tokens": max_total_tokens,
         }
     )
     prefill["runtime_env"]["SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT"] = "1"
@@ -114,4 +120,4 @@ def _with_prefix_cache(prefill):
 
 
 PREFILL_CONFIG, DECODE_CONFIG = roles()
-PREFILL_CONFIG = _with_prefix_cache(PREFILL_CONFIG)
+PREFILL_CONFIG = with_prefix_cache(PREFILL_CONFIG)

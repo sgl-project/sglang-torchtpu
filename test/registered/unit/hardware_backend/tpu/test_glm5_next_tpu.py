@@ -130,20 +130,29 @@ class TestGlm5NextTpu(unittest.TestCase):
 
     def test_pd_prefill_keeps_a_host_only_prefix_cache(self):
         # pd.py's prefill caches prefixes with KDA states in the host pool only;
-        # its running requests must not be capped by the state slots, and the
-        # decode and every other role built from pd.py stay without the cache.
+        # its running requests must not be capped by the state slots, its KV pool
+        # must not outgrow the states a hit needs, and the decode and every other
+        # role built from pd.py stay without the cache.
         import sys
+        from copy import deepcopy
 
         repo_root = str(Path(__file__).resolve().parents[5])
         if repo_root not in sys.path:
             sys.path.insert(0, repo_root)
 
         from benchmark.tpu.launch_server import load_recipe, plan_launch
-        from benchmark.tpu.recipe.configs.glm_5_3_flash import pd, pd_pp8_tp8
+        from benchmark.tpu.recipe.configs.glm_5_3_flash import (
+            accuracy,
+            pd,
+            pd_pp8_tp8,
+            server_mk,
+            server_pp8,
+        )
         from benchmark.tpu.recipe.configs.glm_5_3_flash.experimental import (
             agentx_1m_pd,
         )
-        from sglang.srt.mem_cache.allocation_sizing import get_mamba_tracking_slots
+        from sglang.srt import runtime_context as rc
+        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
 
         host_only = "SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT"
         plan = plan_launch(
@@ -157,15 +166,56 @@ class TestGlm5NextTpu(unittest.TestCase):
         self.assertEqual(args["hybrid_cache_checkpoints_level"], 2)
         self.assertTrue(args["enable_hierarchical_cache"])
         self.assertEqual(args["hicache_io_backend"], "raiden")
-        # Host-only keeps the live slot plus the extra-buffer tracking slots.
-        slots_per_request = 1 + get_mamba_tracking_slots(
-            extra_buffer=True, overlap=not args.get("disable_overlap_schedule", False)
+        host_states = round(args["max_mamba_cache_size"] * args["hicache_ratio"])
+        self.assertLessEqual(
+            args["max_total_tokens"], host_states * args["context_length"]
         )
+        self.assertEqual(args["max_total_tokens"] % args["page_size"], 0)
+
+        # At MR 1 any slot count passes. At 34 (accuracy.py's) the 5 slots a
+        # device-snapshot request holds would cap it at 33.
+        raised = deepcopy(pd.roles()[0])
+        raised["server_args"]["max_running_requests"] = 34
+        raised = pd.with_prefix_cache(raised)
+        raised_args = raised["server_args"]
+        with (
+            envs.SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT.override(
+                raised["runtime_env"].get(host_only) == "1"
+            ),
+            rc.get_context().override_server_args(
+                disable_radix_cache=raised_args["disable_radix_cache"],
+                mamba_radix_cache_strategy=raised_args["mamba_radix_cache_strategy"],
+                enable_hierarchical_cache=raised_args["enable_hierarchical_cache"],
+                disable_overlap_schedule=False,
+            ),
+        ):
+            slots_per_request = KVCacheConfigurator._calculate_mamba_ratio(
+                SimpleNamespace()
+            )
         self.assertGreaterEqual(
-            args["max_mamba_cache_size"] // slots_per_request,
-            args["max_running_requests"],
+            raised_args["max_mamba_cache_size"] // slots_per_request, 34
         )
-        self.assertGreaterEqual(args["max_total_tokens"], args["context_length"])
+
+        # Sized for any recipe's request slots and context, the pool stays within
+        # the largest the TP8 prefill has run with; uncapped, MR 34 alone would exceed it.
+        operating_points = {
+            "pd MR 34": raised,
+            "accuracy": accuracy.CONFIG,
+            "server_mk": server_mk.CONFIG,
+            "server_pp8": server_pp8.CONFIG,
+            "pd_pp8_tp8": pd_pp8_tp8.PREFILL_CONFIG,
+        }
+        for point in agentx_1m_pd.POINTS:
+            agentx = agentx_1m_pd.get_config(point)
+            operating_points[f"agentx prefill {point}"] = agentx["prefill"]
+            operating_points[f"agentx decode {point}"] = agentx["decode"]
+        for name, config in operating_points.items():
+            with self.subTest(name):
+                role = deepcopy(pd.roles()[0])
+                for key in ("max_running_requests", "context_length"):
+                    role["server_args"][key] = config["server_args"][key]
+                sized = pd.with_prefix_cache(role)["server_args"]
+                self.assertLessEqual(sized["max_total_tokens"], 2_977_152)
 
         others = {
             "pd decode": pd.DECODE_CONFIG,
