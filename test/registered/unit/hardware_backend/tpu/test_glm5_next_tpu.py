@@ -128,6 +128,58 @@ class TestGlm5NextTpu(unittest.TestCase):
         tracer = command.index("--tpu-compile-tracer")
         self.assertEqual(command[tracer + 1], "direct")
 
+    def test_pd_prefill_keeps_a_host_only_prefix_cache(self):
+        # pd.py's prefill caches prefixes with KDA states in the host pool only;
+        # its running requests must not be capped by the state slots, and the
+        # decode and every other role built from pd.py stay without the cache.
+        import sys
+
+        repo_root = str(Path(__file__).resolve().parents[5])
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+
+        from benchmark.tpu.launch_server import load_recipe, plan_launch
+        from benchmark.tpu.recipe.configs.glm_5_3_flash import pd, pd_pp8_tp8
+        from benchmark.tpu.recipe.configs.glm_5_3_flash.experimental import (
+            agentx_1m_pd,
+        )
+        from sglang.srt.mem_cache.allocation_sizing import get_mamba_tracking_slots
+
+        host_only = "SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT"
+        plan = plan_launch(
+            load_recipe("recipe/configs/glm_5_3_flash/pd.py:PREFILL_CONFIG"),
+            inherited={},
+        )
+        args = plan.config.server_args
+        self.assertEqual(plan.env[host_only], "1")
+        self.assertFalse(args["disable_radix_cache"])
+        self.assertEqual(args["mamba_radix_cache_strategy"], "extra_buffer")
+        self.assertEqual(args["hybrid_cache_checkpoints_level"], 2)
+        self.assertTrue(args["enable_hierarchical_cache"])
+        self.assertEqual(args["hicache_io_backend"], "raiden")
+        # Host-only keeps the live slot plus the extra-buffer tracking slots.
+        slots_per_request = 1 + get_mamba_tracking_slots(
+            extra_buffer=True, overlap=not args.get("disable_overlap_schedule", False)
+        )
+        self.assertGreaterEqual(
+            args["max_mamba_cache_size"] // slots_per_request,
+            args["max_running_requests"],
+        )
+        self.assertGreaterEqual(args["max_total_tokens"], args["context_length"])
+
+        others = {
+            "pd decode": pd.DECODE_CONFIG,
+            "pd_pp8_tp8 prefill": pd_pp8_tp8.PREFILL_CONFIG,
+            "pd attention-DP prefill": pd.roles(prefill_dp=True, decode_dp=True)[0],
+        }
+        for name, config in others.items():
+            with self.subTest(name):
+                self.assertTrue(config["server_args"]["disable_radix_cache"])
+                self.assertNotIn("enable_hierarchical_cache", config["server_args"])
+                self.assertNotIn(host_only, config["runtime_env"])
+        # The AgentX P/D prefill keeps its own device-snapshot cache.
+        self.assertNotIn(host_only, agentx_1m_pd.PREFILL_CONFIG["runtime_env"])
+
     def test_mhc_envs_off_select_the_traceable_torch_path(self):
         with ExitStack() as stack:
             for env in _MHC_ENVS:
