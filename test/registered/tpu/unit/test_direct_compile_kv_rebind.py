@@ -60,15 +60,22 @@ def _step(buffers, rows, values):
 
 
 class _TpuDispatches(TorchDispatchMode):
+    # Pure C++ metadata predicate called by PyTorch's `tensor.data = update`
+    # setter on PrivateUse1/TPU tensors; returns a bool and launches no TPU op.
+    _METADATA_ONLY_OPS = frozenset({"_has_compatible_shallow_copy_type"})
+
     def __init__(self):
         super().__init__()
         self.ops = []
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
         out = func(*args, **(kwargs or {}))
+        name = func.overloadpacket.__name__
+        if name in self._METADATA_ONLY_OPS:
+            return out
         leaves = [*args, *(kwargs or {}).values(), out]
         if any(isinstance(x, torch.Tensor) and x.device.type == "tpu" for x in leaves):
-            self.ops.append(func.overloadpacket.__name__)
+            self.ops.append(name)
         return out
 
 
