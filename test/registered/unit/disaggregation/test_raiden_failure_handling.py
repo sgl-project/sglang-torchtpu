@@ -1686,6 +1686,226 @@ class TestSenderLeaseSettlement(unittest.TestCase):
         self.assertNotIn(ROOM, mgr._send_reads)
 
 
+class TestDecodeAbortReleasesReadLeases(unittest.TestCase):
+    """A decode ABORT ends the room's read leases on the prefill at once, not
+    at raiden's transfer deadline (sglang-torchtpu#1703)."""
+
+    @staticmethod
+    def _room_with_a_read():
+        mgr = _prefill_manager()
+        _populate_send_state(mgr, ROOM)
+        mgr.is_dummy_cp_rank = False
+        mgr.bootstrap_timeout = 300
+        mgr._engine = Mock()
+        mgr._engine.register_read.return_value = True
+        mgr._engine.poll_stats_with_details.return_value = _polled()
+        mgr._register_sender_read(ROOM, mgr._engine, str(ROOM), ROOM, [1, 2])
+        return mgr
+
+    @classmethod
+    def _aborted_room_with_a_read(cls):
+        mgr = cls._room_with_a_read()
+        mgr._dispatch(_abort_frame(ROOM))
+        return mgr
+
+    def test_decode_abort_frees_the_room_without_waiting_for_the_read(self):
+        """An aborted room whose read the decode never pulls must conclude
+        Failed and drain now; it used to hold its pages until raiden expired
+        the read."""
+        mgr = self._aborted_room_with_a_read()
+        sender = _prefill_sender(mgr)
+
+        self.assertEqual(sender.poll(), KVPoll.Failed)
+        self.assertTrue(sender.drained())
+        self.assertEqual(mgr._superseded_sender_reads, {str(ROOM)})
+
+    def test_late_settlement_of_a_dropped_read_is_absorbed(self):
+        """Raiden still settles the read it could not cancel: it expires, or a
+        pull already in flight completes. That report must neither fail nor
+        finish the room (which may already be cleared) and must leave no id
+        behind."""
+        for case, polled in (
+            ("expired", dict(failed=[str(ROOM)])),
+            ("pulled", dict(sent=[str(ROOM)], completed_ns=1_000_000_000)),
+        ):
+            with self.subTest(case=case):
+                mgr = self._aborted_room_with_a_read()
+                sender = _prefill_sender(mgr)
+                self.assertEqual(sender.poll(), KVPoll.Failed)
+                sender.clear()
+                mgr._engine.poll_stats_with_details.return_value = _polled(**polled)
+
+                with patch(
+                    "sglang_tpu.disaggregation.raiden.conn.logger.error"
+                ) as log_error:
+                    mgr._drain_engine()
+
+                log_error.assert_not_called()
+                self.assertEqual(mgr._superseded_sender_reads, set())
+                for ids in (mgr._completed_send, mgr._failed, mgr._native_failed):
+                    self.assertEqual(ids, set())
+                self.assertEqual(mgr._send_done_at, {})
+                self.assertNotIn(ROOM, mgr.failure_records)
+
+    def test_abort_racing_the_registration(self):
+        """An ABORT that lands while register_read is still running must not
+        leave a lease behind, nor a dropped id raiden will never report."""
+        for accepted in (True, False):
+            with self.subTest(accepted=accepted):
+                mgr = _prefill_manager()
+                _populate_send_state(mgr, ROOM)
+                mgr._engine = Mock()
+
+                def register_during_abort(*_args):
+                    mgr._dispatch(_abort_frame(ROOM))
+                    return accepted
+
+                mgr._engine.register_read.side_effect = register_during_abort
+
+                mgr._register_sender_read(ROOM, mgr._engine, f"{ROOM}#0", 7, [1, 2])
+
+                self.assertFalse(mgr.sender_has_active_io(ROOM))
+                self.assertEqual(
+                    mgr._superseded_sender_reads,
+                    {f"{ROOM}#0"} if accepted else set(),
+                )
+
+    def test_reads_of_other_rooms_keep_their_leases(self):
+        mgr = self._room_with_a_read()
+        mgr._register_sender_read(OTHER_ROOM, mgr._engine, str(OTHER_ROOM), 8, [3])
+
+        mgr._dispatch(_abort_frame(ROOM))
+
+        self.assertFalse(mgr.sender_has_active_io(ROOM))
+        self.assertTrue(mgr.sender_has_active_io(OTHER_ROOM))
+        self.assertNotIn(str(OTHER_ROOM), mgr._superseded_sender_reads)
+
+
+class TestRoomBootstrappedAgain(unittest.TestCase):
+    """A retracted request bootstraps its room again while raiden still holds
+    the registration of a chunk its first use left unread."""
+
+    @staticmethod
+    def _report(mgr, **polled):
+        mgr._engine.poll_stats_with_details.return_value = _polled(**polled)
+        mgr._drain_engine()
+
+    def _announce_chunk(self, mgr):
+        """Start a use of the room and announce one chunk; returns its id."""
+        mgr.request_status[ROOM] = KVPoll.Transferring
+        mgr._prefill.decode_addr[ROOM] = ("10.0.0.2", 5555)
+        mgr._prefill.decode_pages[ROOM] = 3
+        mgr._announce_chunk(ROOM, 0, [1, 2], 3)
+        return mgr._engine.register_read.call_args.args[0]
+
+    def test_unread_chunk_of_the_first_use_does_not_fail_the_second(self):
+        """The old registration's expiry must be told from the new chunk's
+        completion, in whichever order raiden reports them."""
+        for first in ("new chunk pulled", "old chunk expired"):
+            with self.subTest(first=first):
+                mgr = _prefill_manager()
+                mgr.is_dummy_cp_rank = False
+                mgr.bootstrap_timeout = 300
+                mgr.raiden_endpoint = "10.0.0.1:7000"
+                mgr._engine = Mock()
+                mgr._engine.register_read.return_value = True
+                mgr._ensure_engine = lambda: mgr._engine
+
+                old = self._announce_chunk(mgr)
+                mgr._register_sender_read(ROOM, mgr._engine, str(ROOM), 1, [1, 2, 3])
+                self._report(mgr, sent=[str(ROOM)])
+                mgr.clear_status(ROOM)
+                mgr.clear_room(ROOM)
+
+                new = self._announce_chunk(mgr)
+                reports = [{"sent": [new]}, {"failed": [old]}]
+                if first == "old chunk expired":
+                    reports.reverse()
+                for report in reports:
+                    self._report(mgr, **report)
+
+                self.assertFalse(mgr.is_failed(ROOM))
+                self.assertFalse(mgr.sender_has_active_io(ROOM))
+                self.assertEqual(mgr._superseded_sender_reads, set())
+                self.assertNotIn(ROOM, mgr.failure_records)
+
+
+class TestDecodeAbortFollowsItsOwnFailure(unittest.TestCase):
+    """The prefill drops an aborted room's read leases on the decode's word
+    (TestDecodeAbortReleasesReadLeases). That is safe only because the decode
+    sends ABORT once it will not use what a read of the room returns: it has
+    failed the room for good, so a read still in flight lands in a room that
+    can never succeed, or it has already received all of the room's KV."""
+
+    def test_room_is_failed_before_abort_is_sent(self):
+        for path in (
+            "abort",
+            "group_failure",
+            "engine_failure",
+            "waiting_timeout",
+            "handshake_timeout",
+        ):
+            with self.subTest(path=path):
+                mgr = _decode_manager_stub(
+                    is_failed=lambda room, path=path: path == "engine_failure",
+                    waiting_timeout=1 if path == "waiting_timeout" else 300,
+                )
+                recv = _receiver(mgr)
+                if path == "group_failure":
+                    recv.conclude_state = KVPoll.Success
+                if path == "waiting_timeout":
+                    recv.init_time = time.time() - 2
+                if path == "handshake_timeout":
+                    recv._handshake_timeout = 1
+                    recv._handshake_start = time.time() - 2
+                status_at_send = []
+
+                def send_abort(*_args, **_kwargs):
+                    status_at_send.append(mgr.request_status[ROOM])
+
+                with patch.object(
+                    RaidenKVReceiver, "_send_abort_notification", side_effect=send_abort
+                ):
+                    if path == "abort":
+                        recv.abort()
+                    elif path == "group_failure":
+                        recv.quiesce_group_failure()
+                    recv.poll()
+
+                self.assertEqual(status_at_send, [KVPoll.Failed])
+                self.assertEqual(recv.poll(), KVPoll.Failed)
+
+    def test_prefill_complete_clear_follows_the_last_read(self):
+        """Under the prefill_complete allocation policy, clear() sends ABORT
+        for a room that is not Failed, since raiden's poll never writes
+        Success. A live receiver is cleared only after its poll returned
+        Success, which raiden reports once every read of the room landed."""
+        addr = "10.0.0.1:8998"
+        mgr = _decode_manager_stub(
+            is_recv_done=lambda room: True,
+            defer_decode_allocation=True,
+            clear_room=lambda room: None,
+            _status_lock=threading.Lock(),
+            required_prefill_response_num_table={},
+            prefill_response_tracker={},
+            addr_to_rooms_tracker={addr: {ROOM}},
+        )
+        recv = _receiver(mgr)
+        recv.bootstrap_addr = addr
+        sent_at = []
+
+        def send_abort(*_args, **_kwargs):
+            sent_at.append((mgr.request_status[ROOM], recv.conclude_state))
+
+        with patch.object(
+            RaidenKVReceiver, "_send_abort_notification", side_effect=send_abort
+        ):
+            self.assertEqual(recv.poll(), KVPoll.Success)
+            recv.clear()
+
+        self.assertEqual(sent_at, [(KVPoll.WaitingForInput, KVPoll.Success)])
+
+
 class TestPollStatsFailure(unittest.TestCase):
     def test_raising_poll_is_retried_instead_of_killing_the_scheduler(self):
         """A poll_stats raise must not escape the scheduler's poll; raiden
@@ -1886,15 +2106,13 @@ class TestAbortKeepsTheFailureReason(unittest.TestCase):
         mgr.is_dummy_cp_rank = False
         mgr._send_reads[ROOM] = {str(ROOM)}
         mgr._engine = Mock()
-        # raiden expires the read the decode never pulled on the second poll.
-        mgr._engine.poll_stats_with_details.side_effect = [
-            _polled(),
-            _polled(failed=[str(ROOM)]),
-        ]
+        mgr._engine.poll_stats_with_details.return_value = _polled()
         sender = _prefill_sender(mgr)
 
+        # The decode ABORT releases the unpulled read, so the room fails at
+        # once; the scheduler's AbortReq then lands on the failed room.
         mgr._dispatch(_abort_frame(ROOM))
-        self.assertEqual(sender.poll(), KVPoll.Transferring)
+        self.assertEqual(sender.poll(), KVPoll.Failed)
         sender.abort()
         self.assertEqual(sender.poll(), KVPoll.Failed)
 
