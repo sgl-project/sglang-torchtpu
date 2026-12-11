@@ -167,6 +167,11 @@ class TpuEnvs:
     # (minimax_h3/megakernel/pack.py padded_heads); sglang's blocks cannot
     # split them 16 ways, so there a refused kernel fails startup. The launch
     # recipe with each layout's options: benchmark/tpu/diffusion/minimax_h3.sh.
+    # MiniMax-H3-Image runs the same blocks. At Ulysses 8 give it
+    # SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS=640, never the video recipe's rows: it
+    # fits 1K/2K text-to-image up to about 1,000 prompt tokens (padded_rows
+    # alone gives 768). Larger requests (expanded prompts, references, 4K) pad
+    # by padded_rows; each new row count compiles at its first request.
     SGLANG_TPU_ENABLE_H3_MEGAKERNEL = EnvBool(False)
     # H3 megakernel: rows a device the packed sequence pads to when a request
     # fits them (a multiple of 128). Unset: the kernel's padded_rows rule. With
