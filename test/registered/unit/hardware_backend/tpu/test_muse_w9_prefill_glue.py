@@ -12397,7 +12397,7 @@ def test_w81_unaligned_a3_lmh_and_rope_own_8k() -> None:
                 (3840, "pallas_ulysses_xor_a2a_gate_wo_mc480_ck3840_bn8192"),
                 (14080, "pallas_ulysses_xor_a2a_gate_wo_mc512_ck14336_bn8192"),
                 (28416, "pallas_ulysses_wo_tiled_t28416_tb768_k8192_bn2048"),
-                (2816, "pallas_ulysses_xor_a2a_gate_wo_mc480_ck2880_bn8192"),
+                (2816, "pallas_ulysses_xor_a2a_gate_wo_mc352_ck2816_bn8192"),
             ]
             if tp_sz == 16:
                 ck_checks.append((768, "pallas_ulysses_xor_a2a_gate_wo_mc384_ck768_bn8192"))
@@ -12771,3 +12771,110 @@ def test_w82_a3_unaligned_lmh_tn2048_and_enorm_sub32():
 
         integration._build_entry_op.cache_clear()
         integration._ops.cache_clear()
+
+def test_w83_a3_divisors_normrange_a1_woloc():
+    """Verify w83 A3 exact divisors (2048..12288), NORMRANGE, and WOLOC/WOLOC2C."""
+    from unittest import mock
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh
+    import numpy as np
+    import torch
+
+    from sglang_tpu.muse_prefill_kernels import integration
+    from sglang_tpu.muse_prefill_kernels.attn_kernels import kernel_a3
+    from sglang_tpu.pallas_jax_op import _jax_placeholders
+
+    mesh_t = Mesh(np.array(jax.devices()[:8]), ("model",))
+    with (
+        mock.patch("sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh", return_value=mesh_t),
+        mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+        mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
+        tpu_info_for_cpu_export(),
+    ):
+        for t_tot, exp_name in (
+            (5632, "pallas_ulysses_wo_tiled_t6144_tb1024_k8192_bn2048"),
+            (8704, "pallas_ulysses_wo_tiled_t8704_tb512_k8192_bn2048"),
+        ):
+            hlo_w = (
+                jax.jit(lambda q, w, s: kernel_a3.pallas_ulysses_wo_local(q, w, s))
+                .trace(
+                    jax.ShapeDtypeStruct((t_tot, 8192), jnp.float8_e4m3fn),
+                    jax.ShapeDtypeStruct((8192, 8192), jnp.float8_e4m3fn),
+                    jax.ShapeDtypeStruct((1, 8192), jnp.float32),
+                )
+                .lower(lowering_platforms=("tpu",))
+                .as_text()
+            )
+            assert exp_name in hlo_w, (t_tot, exp_name)
+
+        for c0, c1, exp_p in (
+            (2496, 512, "pallas_ulysses_wo_p2560_512_k8192_bn1024"),
+            (2240, 512, "pallas_ulysses_wo_p2240_512_k8192_bn1024"),
+        ):
+            hlo_2c = (
+                jax.jit(
+                    lambda q0, q1, w, s: kernel_a3.pallas_ulysses_wo_local((q0, q1), w, s)
+                )
+                .trace(
+                    jax.ShapeDtypeStruct((c0, 8192), jnp.float8_e4m3fn),
+                    jax.ShapeDtypeStruct((c1, 8192), jnp.float8_e4m3fn),
+                    jax.ShapeDtypeStruct((8192, 8192), jnp.float8_e4m3fn),
+                    jax.ShapeDtypeStruct((1, 8192), jnp.float32),
+                )
+                .lower(lowering_platforms=("tpu",))
+                .as_text()
+            )
+            assert exp_p in hlo_2c, (c0, c1, exp_p)
+
+        for rc, exp_nr in (
+            (960, "pallas_ulysses_norm_fp8_range_tp8_r1024_tm1024"),
+            (4224, "pallas_ulysses_norm_fp8_range_tp8_r4608_tm512"),
+            (4352, "pallas_ulysses_norm_fp8_range_tp8_r4352_tm256"),
+        ):
+            hlo_nr = (
+                jax.jit(
+                    lambda x, _rc=rc: kernel_a3.pallas_ulysses_norm_fp8_range(x, 0, _rc)
+                )
+                .trace(jax.ShapeDtypeStruct((8, rc, 1024), jnp.bfloat16))
+                .lower(lowering_platforms=("tpu",))
+                .as_text()
+            )
+            assert exp_nr in hlo_nr, (rc, exp_nr)
+
+        ops_u = integration._ops(
+            8 * 1024,
+            1024,
+            "v10_sp",
+            "v16",
+            True,
+            1e-5,
+            a1_rpa_layout=True,
+            causal_chunk_stream=True,
+            l61_prune=True,
+        )
+        fn_a3 = ops_u.a3_ulysses_full._init_fn
+        f8_t = torch.float8_e4m3fn
+        for ck_v, exp_k in (
+            (2240, "pallas_ulysses_xor_a2a_gate_wo_mc448_ck2240_bn8192"),
+            (2496, "pallas_ulysses_xor_a2a_gate_wo_mc416_ck2496_bn8192"),
+            (8512, "pallas_ulysses_xor_a2a_gate_wo_mc448_ck8512_bn8192"),
+            (8640, "pallas_ulysses_xor_a2a_gate_wo_mc480_ck8640_bn8192"),
+            (9152, "pallas_ulysses_xor_a2a_gate_wo_mc416_ck9152_bn8192"),
+        ):
+            ja3 = _jax_placeholders(
+                (
+                    torch.empty((8 * ck_v, 1024), dtype=f8_t),
+                    torch.empty((ck_v, 8192), dtype=torch.bfloat16),
+                    torch.empty((8192, 8192), dtype=f8_t),
+                    torch.empty((1, 8192), dtype=torch.float32),
+                ),
+                mesh=fn_a3.mesh,
+                partition_specs=fn_a3.input_partition_specs,
+            )
+            with jax._src.config.export_ignore_forward_compatibility(True):
+                m_a3 = fn_a3.exported(*ja3).mlir_module()
+            assert exp_k in m_a3, (ck_v, exp_k)
+
+    integration._build_entry_op.cache_clear()
+    integration._ops.cache_clear()
