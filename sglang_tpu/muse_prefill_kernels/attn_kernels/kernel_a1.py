@@ -6521,14 +6521,65 @@ def pallas_a1_ulysses_qkv_local(
     elif tp_deg == 8 and h_kv_local == 2 and (c_k == 16384 or (not is_fp8_q and c_k == 14336)) and k_dim <= 8192:
         t_blk = 1024
     else:
-        t_blk = (
-            1536
-            if (tp_deg == 8 and h_kv_local == 2 and is_fp8_q and c_k == 3072)
-            else next(
-                (t for t in range(1024, 0, -64) if c_k % t == 0),
-                next(t for t in (1024, 512, 256, 128, 64, 32, 16, 8) if c_k % t == 0),
+        if (
+            tp_deg == 16
+            and h_kv_local == 1
+            and k_dim <= 8192
+            and c_k >= 2304
+            and any(
+                c_k % d == 0
+                for d in (
+                    (2560, 2304, 1920, 1792, 1664, 1536, 1408, 1280, 1152)
+                    if is_fp8_q
+                    else (2304, 2048, 1920, 1792, 1664, 1536, 1408, 1280, 1152)
+                )
             )
-        )
+        ):
+            _q16_divs = (
+                (2560, 2304, 1920, 1792, 1664, 1536, 1408, 1280, 1152)
+                if is_fp8_q
+                else (2304, 2048, 1920, 1792, 1664, 1536, 1408, 1280, 1152)
+            )
+            t_blk = next(d for d in _q16_divs if c_k % d == 0)
+            if vmem_limit_mb == 48:
+                eff_vmem_mb = max(
+                    eff_vmem_mb,
+                    60 if t_blk >= 2560 else (56 if t_blk >= 2304 else (52 if t_blk >= 1920 else (48 if t_blk >= 1664 else (44 if t_blk >= 1536 else (40 if t_blk >= 1280 else 36))))),
+                )
+        elif (
+            tp_deg == 8
+            and h_kv_local == 2
+            and k_dim <= 8192
+            and c_k >= 2304
+            and any(
+                c_k % d == 0
+                for d in (
+                    (1920, 1792, 1664, 1536, 1408, 1280, 1152)
+                    if is_fp8_q
+                    else (1536, 1408, 1280, 1152)
+                )
+            )
+        ):
+            _q8_divs = (
+                (1920, 1792, 1664, 1536, 1408, 1280, 1152)
+                if is_fp8_q
+                else (1536, 1408, 1280, 1152)
+            )
+            t_blk = next(d for d in _q8_divs if c_k % d == 0)
+            if vmem_limit_mb == 48:
+                eff_vmem_mb = max(
+                    eff_vmem_mb,
+                    62 if t_blk >= 1920 else (60 if t_blk >= 1792 else (58 if (t_blk >= 1664 or (not is_fp8_q and t_blk >= 1536)) else (56 if (t_blk >= 1536 or (not is_fp8_q and t_blk >= 1408)) else (52 if (t_blk >= 1408 or not is_fp8_q) else 48)))),
+                )
+        else:
+            t_blk = (
+                1536
+                if (tp_deg == 8 and h_kv_local == 2 and is_fp8_q and c_k == 3072)
+                else next(
+                    (t for t in range(1024, 0, -64) if c_k % t == 0),
+                    next(t for t in (1024, 512, 256, 128, 64, 32, 16, 8) if c_k % t == 0),
+                )
+            )
     use_vpu_1rsqrt = bool(
         (tp_deg == 16 and h_kv_local == 1 and c_k >= 384)
         or (tp_deg == 8 and c_k >= 512)
@@ -7136,15 +7187,15 @@ def pallas_ulysses_local_gate(
         and n_dim >= 4096
         and n_dim % 4096 == 0
         and (
-            (n_dim == 4096 and c_k in (_fg_tb768 + _fg_tb640 + _fg_tb512))
-            or (n_dim == 8192 and c_k in (_fg_tb768 + _fg_tb640 + _fg_tb512) and c_k not in _fg_tp8_skip)
+            (n_dim == 4096 and (c_k in (_fg_tb768 + _fg_tb640 + _fg_tb512) or (c_k >= 12288 and any(c_k % d == 0 for d in (768, 640, 512)))))
+            or (n_dim == 8192 and (c_k in (_fg_tb768 + _fg_tb640 + _fg_tb512) or (c_k >= 15360 and any(c_k % d == 0 for d in (768, 640, 512)))) and c_k not in _fg_tp8_skip)
         )
     ):
         use_w_one_buf = True
         eff_bn_req = 4096
-        if c_k in _fg_tb768:
+        if c_k in _fg_tb768 or (c_k not in (_fg_tb640 + _fg_tb512) and c_k % 768 == 0):
             eff_vmem_mb = 60
-        elif c_k in _fg_tb640 or (n_dim == 8192 and c_k == 20480):
+        elif c_k in _fg_tb640 or (n_dim == 8192 and c_k == 20480) or (c_k not in _fg_tb512 and c_k % 640 == 0):
             eff_vmem_mb = 58
         else:
             eff_vmem_mb = 56
@@ -7187,7 +7238,11 @@ def pallas_ulysses_local_gate(
         use_w_one_buf = False
 
     if use_w_one_buf:
-        t_blk = 768 if c_k in _fg_tb768 else (640 if (c_k in _fg_tb640 or (n_dim == 8192 and c_k == 20480)) else 512)
+        t_blk = (
+            768
+            if (c_k in _fg_tb768 or (c_k not in (_fg_tb640 + _fg_tb512) and c_k % 768 == 0))
+            else (640 if (c_k in _fg_tb640 or (n_dim == 8192 and c_k == 20480) or (c_k not in _fg_tb512 and c_k % 640 == 0)) else 512)
+        )
     elif c_k <= 1024:
         t_blk = c_k
     elif n_dim >= 8192 and n_dim % 2048 == 0 and bn == 1024 and vmem_limit_mb == 48 and c_k in (1152, 1280, 1920, 2560, 2816, 3584, 3840, 5760, 6400, 7680, 9600, 10752, 11520, 19200):
@@ -7517,6 +7572,7 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
             is_fp8_q
             and tp_deg == 8
             and c_k >= 2048
+            and c_k < 10240
             and c_k % 1024 == 0
             and k_dim <= 8192
             and k_dim % 8 == 0
@@ -7524,7 +7580,7 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
             and vmem_limit_mb >= 62
         ):
             t_blk = 1024
-            num_q_slots = min(max_q_slots, 12 if c_k == 16384 else 8)
+            num_q_slots = min(max_q_slots, 8)
             wg_one_buf = True
         elif (
             is_fp8_q
@@ -7572,7 +7628,7 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
             num_q_slots = min(max_q_slots, _def_mq8)
             wg_one_buf = True
         elif (
-            is_fp8_q and tp_deg == 8 and c_k >= 2048 and c_k % 1024 != 0
+            is_fp8_q and tp_deg == 8 and c_k >= 2048 and (c_k % 1024 != 0 or c_k >= 10240)
             and k_dim <= 8192 and k_dim % 8 == 0 and q_size % 128 == 0 and vmem_limit_mb >= 62
             and any(c_k % d == 0 for d in (1536, 1408, 1280, 1152))
         ):
@@ -7580,6 +7636,27 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
             num_q_slots = min(max_q_slots, 4)
             wg_one_buf = True
             wqkv_one_buf = True
+        elif (
+            is_fp8_q and tp_deg == 8 and c_k >= 2048 and c_k % 1024 != 0
+            and k_dim <= 8192 and k_dim % 8 == 0 and q_size % 128 == 0 and vmem_limit_mb >= 62
+            and c_k % 896 == 0
+        ):
+            t_blk = 896
+            num_q_slots = min(max_q_slots, 8)
+            wg_one_buf = True
+        elif (
+            is_fp8_q
+            and tp_deg == 8
+            and c_k >= 10240
+            and c_k % 1024 == 0
+            and k_dim <= 8192
+            and k_dim % 8 == 0
+            and q_size % 128 == 0
+            and vmem_limit_mb >= 62
+        ):
+            t_blk = 1024
+            num_q_slots = min(max_q_slots, 12 if c_k == 16384 else 8)
+            wg_one_buf = True
         elif is_fp8_q and c_k == 512 and tp_deg <= 8 and vmem_limit_mb >= 62:
             t_blk = c_k
             num_q_slots = min(max_q_slots, 8)
@@ -7758,7 +7835,7 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         + 2 * t_blk * q_size * 2
     )
     max_native_tblk = (
-        (3072 if (use_rope and c_k == 24576) else (2560 if c_k in (2560, 12800) else (2304 if (t_blk == 2304 and wqkv_one_buf) else 2048)))
+        (3072 if (use_rope and c_k == 24576) else (2560 if c_k in (2560, 12800) else (2304 if (t_blk == 2304 and (wqkv_one_buf or not use_rope)) else 2048)))
         if (is_fp8_q and tp_deg == 16 and (num_blk == 1 or wg_one_buf))
         else (
             1792
@@ -8768,10 +8845,25 @@ def pallas_a1_l61_kv_only(
         if (c_k == 2048 and h_kv_local == 2 and k_dim <= 8192 and vmem_limit_mb >= 62)
         else (2048 if (k_dim <= 8192 and vmem_limit_mb >= 62) else 512)
     )
+    _l61_gen_divs = (
+        (3200, 3072, 2688, 2560, 2304, 1920, 1792, 1664, 1536, 1408, 1280, 1152, 896)
+        if h_kv_local == 1
+        else (1920, 1792, 1664, 1536, 1408, 1280, 1152, 896)
+    )
+    _l61_gen_hit = False
     if k_dim <= 8192 and vmem_limit_mb >= 62 and h_kv_local == 2 and c_k == 4096 and not use_rope:
         t_blk = 1024
     elif k_dim <= 8192 and vmem_limit_mb >= 62 and c_k in _l61_tb_map:
         t_blk = _l61_tb_map[c_k]
+    elif (
+        k_dim <= 8192
+        and vmem_limit_mb >= 62
+        and not (h_kv_local == 2 and c_k == 4608)
+        and c_k >= 2304
+        and any(c_k % d == 0 for d in _l61_gen_divs)
+    ):
+        t_blk = next(d for d in _l61_gen_divs if c_k % d == 0)
+        _l61_gen_hit = True
     else:
         t_blk = next(
             t
@@ -8783,11 +8875,12 @@ def pallas_a1_l61_kv_only(
         k_dim <= 8192
         and vmem_limit_mb >= 62
         and (
-            (h_kv_local == 1 and c_k in (896, 1152, 1280, 1408, 1536, 1664, 1792, 2304, 2560, 2816, 3072, 3584, 3840, 4096, 5120, 5760, 6400, 7680, 8192, 9216, 9600, 10240, 11520, 13440, 15360, 16384, 17280, 18432, 19200, 20480, 23040, 26880, 28800, 30720, 34560, 38400, 46080))
+            _l61_gen_hit
+            or (h_kv_local == 1 and c_k in (896, 1152, 1280, 1408, 1536, 1664, 1792, 2304, 2560, 2816, 3072, 3584, 3840, 4096, 5120, 5760, 6400, 7680, 8192, 9216, 9600, 10240, 11520, 13440, 15360, 16384, 17280, 18432, 19200, 20480, 23040, 26880, 28800, 30720, 34560, 38400, 46080))
             or (h_kv_local == 2 and c_k in (896, 1152, 1280, 1408, 1536, 1664, 1792, 2048, 2304, 2560, 2816, 3584, 3840, 4096, 5120, 5760, 6144, 6400, 8192, 9600, 11520, 12288, 13440, 14336, 16384, 17280, 18432, 19200, 26880, 28800, 34560, 38400))
         )
     )
-    num_q_slots = min(4 if (h_kv_local == 1 and ((c_k in (6144, 9216, 12288, 15360, 18432, 24576, 30720, 46080) and t_blk == 3072) or (c_k == 5120 and t_blk == 2560) or (c_k in (13440, 26880) and t_blk == 2688) or (c_k in (6400, 9600, 19200, 28800, 38400) and t_blk == 3200) or (c_k == 3840 and t_blk == 3840))) else (8 if _l61_mq8 else max_q_slots), tp_deg * num_blk)
+    num_q_slots = min(4 if (h_kv_local == 1 and ((_l61_gen_hit and t_blk >= 2560) or (c_k in (6144, 9216, 12288, 15360, 18432, 24576, 30720, 46080) and t_blk == 3072) or (c_k == 5120 and t_blk == 2560) or (c_k in (13440, 26880) and t_blk == 2688) or (c_k in (6400, 9600, 19200, 28800, 38400) and t_blk == 3200) or (c_k == 3840 and t_blk == 3840))) else (8 if _l61_mq8 else max_q_slots), tp_deg * num_blk)
     tm_eff = 256 if t_blk % 256 == 0 else 128
     x_l61_lvls = 1 if num_blk == 1 else 2
     phys_l61_vmem = (
