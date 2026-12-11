@@ -4459,17 +4459,21 @@ def resolve_step_c_rpa_plan(
                 }
             )
         )
-        # Wave-111 (dec-rpa-w111): on K>2 (not k2_fused) TP=16 BD4 shared64 shfp8 B=64 with
-        # pps>160 (128K/256K), promote c=4096 s=4 sub=0 (fixing c8k pg=2/pbp=32 66.40M VMEM OOM)
-        # + pg=2/pbp=32 below (-7.65% MIX_P272, -2.84% 128K, -12.35% MIX_P544, -5.84% 256K 9/9,
-        # -449.5KB IMEM), preserving pps<=160 and explicit opt-outs.
-        use_bd4_sh64_fp8_b64_c4k = (
+        # Wave-111/112 (dec-rpa-w111/w112): on K>2 (not k2_fused) TP=16 BD4 shared64 shfp8:
+        # - B=64 with pps>160 (w111): c=4096 s=4 sub=0 + pg=2/pbp=32 (-7.08%..-12.71%, -450KB IMEM).
+        # - B=128 all pps (w112): c=4096 s=4 sub=0 + pg=2/pbp=32 fixes live 70.21M VMEM OOM on
+        #   c=8192 s=4 sub=0 (even s=3 66.21M & sub=4096 64.27M OOM), beats last-fitting
+        #   c=8192 pg=4/pbp=8/s=4 by -5.22%..-28.46% across P96..256K + SH256P (-223..-281KB IMEM).
+        # Preserves B=64 pps<=160 and explicit opt-outs.
+        use_bd4_sh64_fp8_b64_b128_c4k = (
             sh_s4
             and bool(cfg_rpa.shared_fp8_qkpv)
             and (world_size is None or int(world_size) == 16)
             and sh_grp == 64
-            and eff_b == 64
-            and pages_per_seq > 160
+            and (
+                (eff_b == 64 and pages_per_seq > 160)
+                or (eff_b == 128)
+            )
             and not (
                 raw_toks
                 & {
@@ -4491,7 +4495,7 @@ def resolve_step_c_rpa_plan(
                 }
             )
         )
-        if use_bd4_sh64_fp8_c4k_s4 or use_bd4_sh64_fp8_b64_c4k or use_bd4_sh128_256_fp8_c4k:
+        if use_bd4_sh64_fp8_c4k_s4 or use_bd4_sh64_fp8_b64_b128_c4k or use_bd4_sh128_256_fp8_c4k:
             eff_c = 4096
             c_pgs = max(1, eff_c // max(page_size, 1))
             eff_sub = 0
@@ -5420,8 +5424,8 @@ def resolve_step_c_rpa_plan(
                 and not (raw_toks & {"privg4", "privg8", "privg16", "s2", "s3", "s4"})
             )
             if _w107_sh:
-                # Wave-107/109/111: SHFP8 pg=2/pbp=32 (spg=64):
-                # shared64: B=64 (pps>160 c4k sub=0) / B=128 / B=384 s=4, B=256 s=3.
+                # Wave-107/109/111/112: SHFP8 pg=2/pbp=32 (spg=64):
+                # shared64: B=64 (pps>160 c4k sub=0) / B=128 (c4k sub=0) / B=384 s=4, B=256 s=3.
                 # shared128/256 (c4k sub=0): B=128/384 s=4 (-21%..-42%), B=256 s=3 (-17%..-45.5%).
                 _pg_w107, _pbp_w107 = 2, 32
                 _ns_w107 = 3 if eff_b == 256 else 4
@@ -5502,15 +5506,31 @@ def resolve_step_c_rpa_plan(
                 or (eff_b in (64, 128, 256, 384) and not (raw_toks & {"noprivgrp", "privg2"}))
             )
         ):
-            # Wave-107/108/109 (dec-rpa-w107..w109): on K>2 TP=8 D2 shared>=64:
+            # Wave-107/108/109/112 (dec-rpa-w107..w112): on K>2 TP=8 D2 shared>=64:
             # - B=128: pg=2, pbp=16, s=5 (MIX_P544 -9.9..-10.2ms -13%).
             # - B=64 (pps>160): pg=2, pbp=16 (BF16 s=4: -17.15%; SHFP8 s=5: -18.50%).
+            # - B=256 (pps>160 & TILE_M128=1, w112): pg=2, pbp=16, s=3 (+ c4k below: when
+            #   tile_m>=128 disables 18 MiB outer promote_tp8_b3_hoist in K=N, fits VMEM cleanly
+            #   and beats pg=4/pbp=8/s=3 on top of w110 across shared64/128/256 BF16 & SHFP8 by
+            #   -14.4ms -16.3% MIX_P272, -1.6..-1.7ms 128K, -29.2..-29.6ms -20.3%..-20.6% MIX_P544,
+            #   -2.1..-2.4ms 256K 9/9; pps<=160 & TILE_M128=0 stay pg=4/pbp=8/s=3).
             # - B=384: pg=2, pbp=16, s=3 (+ c4k below: fixes CompileTimeScopedVmemOom on c8k s=4
             #   and beats pg=4/pbp=8/s=3 by -32.6..-32.9ms -14.5% MIX_P544, -575..-631KB IMEM).
-            # - B=256 stays pg=4/pbp=8/s=3 (pbp=16 spills VMEM on TPU7x AOT).
+            _tp8_b256_tm128 = False
+            if eff_b == 256 and pages_per_seq > 160 and not (raw_toks & {"privg4", "s2", "s4"}):
+                try:
+                    from sglang_tpu.envs import envs as _tpu_envs_w112
+
+                    _tp8_b256_tm128 = bool(
+                        _tpu_envs_w112.SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128.get()
+                    )
+                except Exception:
+                    _tp8_b256_tm128 = False
             if eff_b == 128 and not (raw_toks & {"privg4", "s4"}):
                 cfg_rpa = dataclasses.replace(cfg_rpa, priv_group_size=2, priv_blk_pages=16)
             elif eff_b == 384 and not (raw_toks & {"privg4", "s4"}):
+                cfg_rpa = dataclasses.replace(cfg_rpa, priv_group_size=2, priv_blk_pages=16, num_slots=3)
+            elif _tp8_b256_tm128:
                 cfg_rpa = dataclasses.replace(cfg_rpa, priv_group_size=2, priv_blk_pages=16, num_slots=3)
             elif eff_b == 64 and pages_per_seq > 160 and not (raw_toks & {"privg4", "s2", "s3"}):
                 _ns_w108 = 5 if (cfg_rpa.shared_fp8_qkpv and not (raw_toks & {"s4"})) else 4
