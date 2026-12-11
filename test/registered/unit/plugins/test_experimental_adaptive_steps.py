@@ -243,7 +243,7 @@ class TestFusedDraftLength(CustomTestCase):
                 ),
                 reuse_dsa_topk_indices=False,
             )
-            tokens, dense, _ = drafter._fused_draft_steps(
+            tokens, dense = drafter._fused_draft_steps(
                 forward_batch,
                 torch.zeros((3, 4)),
                 torch.tensor([1, 2]),
