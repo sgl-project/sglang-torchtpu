@@ -1749,3 +1749,30 @@ def test_an_interrupt_at_the_start_of_rows_releases_the_slot(monkeypatch):
     assert ticket.done and ticket.state == ess.Ticket.FAILED
     assert slot.owner is None and not slot.quarantined
     staging.close()
+
+
+@pytest.mark.parametrize("ok", [True, False])
+def test_an_interrupt_racing_completion_keeps_the_outcome_class(ok):
+    """_bounded(): a wait interrupted after the call completed propagates the
+    interrupt; if the call itself failed (writes may be outstanding) the
+    interrupt is marked unsettled so the slot is quarantined, never reused."""
+    from types import SimpleNamespace
+
+    class Done:
+        def wait(self, timeout):
+            raise KeyboardInterrupt
+
+        def is_set(self):
+            return True
+
+    call = SimpleNamespace(done=Done(), ok=ok, value=None, finished_at=None)
+    worker = SimpleNamespace(submit=lambda fn: call)
+    abandoned = []
+    staging = SimpleNamespace(
+        _deadline_worker=lambda: worker,
+        _abandon_deadline_worker=lambda w: abandoned.append(w),
+    )
+    with pytest.raises(KeyboardInterrupt) as info:
+        ess._bounded(lambda: None, time.monotonic() + 30, "the H2D", staging)
+    assert ess._is_unsettled(info.value) is (not ok)
+    assert not abandoned  # the call finished: the worker is not abandoned

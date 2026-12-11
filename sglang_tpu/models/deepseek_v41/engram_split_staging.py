@@ -195,10 +195,14 @@ def _bounded(fn, deadline: float | None, what: str, staging: SplitStaging):
     try:
         landed = call.done.wait(max(0.0, deadline - time.monotonic()))
     except BaseException as e:
-        if call.done.is_set():
-            # The call finished, so its writes are settled; the interrupt itself
-            # is still the caller's to see (not swallowed by the completion).
+        if call.done.is_set() and call.ok:
+            # The call finished cleanly, so its writes are settled; the interrupt
+            # itself is still the caller's to see (not swallowed by the completion).
             raise
+        if call.done.is_set():
+            # The call finished with an error that may leave writes outstanding
+            # (e.g. an H2D queued before it raised): keep the slot quarantined.
+            raise _unsettled(e, f"interrupted after {what} failed")
         staging._abandon_deadline_worker(worker)
         raise _unsettled(e, f"interrupted while {what} still ran")
     if not landed:
