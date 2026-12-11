@@ -559,9 +559,12 @@ def build_rust_loads_fixture() -> dict:
         token_usage=0.078125,
         gen_throughput=1234.5,
         cache_hit_rate=0.625,
+        recent_cache_hit_rate=0.875,
         utilization=0.5,
         total_prefill_uncached_tokens=987654321,
         total_prefill_busy_us=123456789,
+        total_received_reqs=19,
+        total_received_tokens=24576,
         decode_moments=[100.0, 2.5, 0.125],
         memory=MemoryMetrics(
             weight_gb=60.5, kv_cache_gb=120.25, graph_gb=2.0, token_capacity=1048576
