@@ -283,8 +283,65 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
         wunpool_scale, post_ffn_norm_w, alpha_ffn, beta_ffn, next_input_norm_w
     )
 
-    slab_w = 2048
-    num_slabs = h_dim // slab_w
+    use_d_w6_fast = bool(
+        tok_tile_eff == 128
+        and d_fast_dma
+        and not use_zero_spill
+        and not d_fuse_p34
+        and not use_blk_fp8_unpool
+        and not emit_fp8_attn_in
+        and h_dim % 2048 == 0
+    )
+    num_slabs = 1 if use_d_w6_fast else (h_dim // 2048)
+    slab_w = h_dim // num_slabs
+    use_smid_async = use_d_w6_fast
+    use_out_async = use_d_w6_fast
+    use_next_async = use_d_w6_fast
+    next_tile_off = out_tile_off if (out_total_rows is not None or next_in_out is not None) else 0
+    fuse_mxu_p1_q4k = bool(
+        use_d_w6_fast
+        and eff_mxu_combine
+        and fp8_unpool
+        and n2_cols == 32
+    )
+    p_step_top = 256 if d_fast_dma else slab_w
+    p34_r_blk_top = (
+        64
+        if (
+            tok_tile_eff == 128
+            and d_fast_dma
+            and (use_blk_fp8_unpool or not emit_static_fp8_attn_in)
+        )
+        else tok_tile_eff
+    )
+    if use_d_w6_fast and h_dim % 1024 == 0:
+        _p3_rb_top, _p3_step_top = 64, 1024
+    elif (
+        tok_tile_eff == 128
+        and d_fast_dma
+        and not emit_fp8_attn_in
+        and not use_blk_fp8_unpool
+        and not emit_static_fp8_attn_in
+    ):
+        if chunk_size >= 2048 and h_dim % 1024 == 0:
+            _p3_rb_top, _p3_step_top = 32, 1024
+        elif h_dim % 512 == 0:
+            _p3_rb_top, _p3_step_top = 128, 512
+        else:
+            _p3_rb_top, _p3_step_top = p34_r_blk_top, p_step_top
+    else:
+        _p3_rb_top, _p3_step_top = p34_r_blk_top, p_step_top
+    if use_d_w6_fast and h_dim % 2048 == 0:
+        p4_r_blk_top, _p4_step_override = 32, 2048
+    else:
+        p4_r_blk_top = 32 if (tok_tile_eff == 128 and d_fast_dma) else p34_r_blk_top
+        _p4_step_override = None
+    use_out_split_p3 = use_out_async and (tok_tile_eff > _p3_rb_top)
+    out_n_sems = (tok_tile_eff // _p3_rb_top) if use_out_split_p3 else 1
+    use_next_split_p4 = use_next_async and (tok_tile_eff > p4_r_blk_top)
+    next_n_sems = (tok_tile_eff // p4_r_blk_top) if use_next_split_p4 else 1
+    use_smid_split_p3 = use_smid_async and (tok_tile_eff > _p3_rb_top)
+    smid_n_sems = (tok_tile_eff // _p3_rb_top) if use_smid_split_p3 else 1
     inv_h = 1.0 / float(h_dim)
     next_in_cols = (h_dim + LANE) if emit_fp8_attn_in else h_dim
     next_in_dtype = (
@@ -503,6 +560,68 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
             if track_amax:
                 amax_groups.append(amax_b)
         return jnp.concatenate(amax_groups, axis=0) if track_amax else None
+
+    def _combine_mxu_quant_q4k_phase1(
+        buf_2x_ref, slot, w_vmem_ref, u_fp8_scratch_ref
+    ):
+        """Combine via 4096-col MXU dots + per-row FP8 quant in-VREG (0-ULP, -1 MiB VMEM)."""
+        u_sc_parts = []
+        if use_wpack:
+            w_all_f32 = w_vmem_ref[...]
+            if inv_abs_sfp8_py != 1.0:
+                w_all_f32 = (
+                    (w_all_f32 * jnp.float32(inv_abs_sfp8_py))
+                    .astype(jnp.bfloat16)
+                    .astype(jnp.float32)
+                )
+            else:
+                w_all_f32 = w_all_f32.astype(jnp.bfloat16).astype(jnp.float32)
+            w_rows_iota = jax.lax.broadcasted_iota(
+                jnp.int32, (tok_tile_eff // 16, LANE), 0
+            )
+            eye_m16 = (
+                jax.lax.broadcasted_iota(jnp.int32, (16, LANE), 1) >> jnp.int32(3)
+            ) == jax.lax.broadcasted_iota(jnp.int32, (16, LANE), 0)
+        for b_16 in range(tok_tile_eff // 16):
+            r0, r1 = b_16 * 16, (b_16 + 1) * 16
+            m0, m1 = r0 * topk, r1 * topk
+            if use_wpack:
+                w_row_1 = jnp.sum(
+                    jnp.where(w_rows_iota == b_16, w_all_f32, jnp.float32(0.0)),
+                    axis=0,
+                    keepdims=True,
+                ).astype(jnp.bfloat16)
+                w_16x128 = jnp.where(
+                    eye_m16,
+                    jnp.broadcast_to(w_row_1, (16, LANE)),
+                    jnp.bfloat16(0.0),
+                )
+            else:
+                w_16x128 = w_vmem_ref[r0:r1, :]
+            vals_tile = _load_mxu_tile_128x1024(buf_2x_ref, slot, m0, m1, 0, 32, 32)
+            u_4k_bf16 = jnp.dot(
+                w_16x128,
+                vals_tile,
+                preferred_element_type=jnp.float32,
+            ).astype(jnp.bfloat16)
+            amax_b = vpu_tree_max_128(jnp.abs(u_4k_bf16.astype(jnp.float32)))
+            row_amax_b = jnp.max(amax_b, axis=1, keepdims=True)
+            u_sc_b = row_amax_b * jnp.float32(1.0 / 448.0)
+            u_sc_b = jnp.where(row_amax_b == 0, jnp.zeros_like(u_sc_b), u_sc_b)
+            inv_u_sc_b = jnp.where(
+                row_amax_b == 0,
+                jnp.zeros_like(row_amax_b),
+                jnp.float32(448.0) / jnp.maximum(row_amax_b, jnp.float32(1e-30)),
+            )
+            for c_blk in range(4):
+                u0, u1 = c_blk * 1024, (c_blk + 1) * 1024
+                u_fp8_scratch_ref[r0:r1, u0:u1] = jnp.clip(
+                    u_4k_bf16[:, u0:u1].astype(jnp.float32) * inv_u_sc_b,
+                    -448.0,
+                    448.0,
+                ).astype(jnp.float8_e4m3fn)
+            u_sc_parts.append(u_sc_b)
+        return jnp.concatenate(u_sc_parts, axis=0)
 
     def _quantize_row_blk512_fp8(u_in):
         b_amax_128 = vpu_tree_max_128(jnp.abs(u_in))
@@ -1152,9 +1271,23 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
         u_fp8_scratch_ref,
         *tail_refs,
     ):
+        next_vmem_ref = next_dma_sem = None
+        if use_next_async:
+            next_vmem_ref, next_dma_sem = tail_refs[-2], tail_refs[-1]
+            tail_refs = tail_refs[:-2]
+        out_vmem_ref = out_dma_sem = None
+        if use_out_async:
+            out_vmem_ref, out_dma_sem = tail_refs[-2], tail_refs[-1]
+            tail_refs = tail_refs[:-2]
+        smid_vmem_ref = smid_dma_sem = None
+        if use_smid_async:
+            smid_vmem_ref, smid_dma_sem = tail_refs[-2], tail_refs[-1]
+            tail_refs = tail_refs[:-2]
         if stream_bf16_out:
             fw_buf_ref = tail_refs[-1]
             tail_refs = tail_refs[:-1]
+        elif use_out_async:
+            fw_buf_ref = out_vmem_ref
         else:
             fw_buf_ref = new_stream_out_ref
         if use_blk_fp8_unpool:
@@ -1190,6 +1323,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                 sem=sem_2x_ref.at[sl],
             ).wait()
 
+
         @pl.when(step == 0)
         def _init_step0():
             # Start step-0 token gather (4 MiB) before the 32 MiB wunpool slabs so
@@ -1208,6 +1342,25 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                 _start_step(step + 1, 1 - slot)
 
         _wait_step(slot)
+
+        if use_smid_async:
+            @pl.when(step == 0)
+            def _smid_step0_split():
+                _smid_r0 = tile_off * tok_tile_eff if tile_off else 0
+                if use_smid_split_p3:
+                    for _bi in range(smid_n_sems):
+                        _rb0 = _bi * _p3_rb_top
+                        pltpu.make_async_copy(
+                            src_ref=stream_mid_ref.at[pl.ds(_smid_r0 + _rb0, _p3_rb_top), :],
+                            dst_ref=smid_vmem_ref.at[pl.ds(_rb0, _p3_rb_top), :],
+                            sem=smid_dma_sem.at[_bi],
+                        ).start()
+                else:
+                    pltpu.make_async_copy(
+                        src_ref=stream_mid_ref.at[pl.ds(_smid_r0, tok_tile_eff), :],
+                        dst_ref=smid_vmem_ref,
+                        sem=smid_dma_sem,
+                    ).start()
 
         # Phase 1: Zero-spill combine into u_scratch_ref [tok_tile_eff, 4096]
         amax_u_128 = jnp.zeros((tok_tile_eff, LANE), dtype=jnp.float32)
@@ -1242,6 +1395,13 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                 amax_u_128 = amax_fp8
         elif fuse_mxu_blk512_q16:
             u_sc_vreg_list = _combine_mxu_blk512_fp8_phase1(
+                buf_2x_ref,
+                slot,
+                w_vmem_ref,
+                u_fp8_scratch_ref,
+            )
+        elif fuse_mxu_p1_q4k:
+            u_sc_fused = _combine_mxu_quant_q4k_phase1(
                 buf_2x_ref,
                 slot,
                 w_vmem_ref,
@@ -1312,7 +1472,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                         sc_b, (tok_tile_eff, LANE)
                     )
             u_sc = None
-        elif fuse_fp8_p1_q4k:
+        elif fuse_fp8_p1_q4k or fuse_mxu_p1_q4k:
             u_sc = u_sc_fused
         elif fp8_unpool:
             row_amax_u = jnp.max(amax_u_128, axis=1, keepdims=True)
@@ -1345,23 +1505,47 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                         sem=w_sem_ref.at[sw_i],
                     ).wait()
 
+        if use_out_async and not stream_bf16_out:
+            @pl.when(step > 0)
+            def _wait_prev_out_f32():
+                _prev_or0 = (jnp.maximum(step - 1, 0) + out_tile_off) * tok_tile_eff if out_tile_off else jnp.maximum(step - 1, 0) * tok_tile_eff
+                if use_out_split_p3:
+                    for _bi in range(out_n_sems):
+                        _rb0 = _bi * _p3_rb_top
+                        pltpu.make_async_copy(
+                            src_ref=out_vmem_ref.at[pl.ds(_rb0, _p3_rb_top), :],
+                            dst_ref=new_stream_out_ref.at[pl.ds(_prev_or0 + _rb0, _p3_rb_top), :],
+                            sem=out_dma_sem.at[_bi],
+                        ).wait()
+                else:
+                    pltpu.make_async_copy(
+                        src_ref=out_vmem_ref,
+                        dst_ref=new_stream_out_ref.at[pl.ds(_prev_or0, tok_tile_eff), :],
+                        sem=out_dma_sem,
+                    ).wait()
         t_per_slab_k = tok_tile_eff // num_slabs
         p2_sub_n = (
-            2048
-            if (
-                t64_sub_n == 512
-                and not loop_slabs
-                and tok_tile_eff == 128
-                and not use_blk_fp8_unpool
-                and not emit_fp8_attn_in
-                and not emit_static_fp8_attn_in
-                and d_fast_dma
-                and slab_w >= 2048
-                and slab_w % 2048 == 0
-                and chunk_size >= 3072
+            slab_w
+            if use_d_w6_fast
+            else (
+                2048
+                if (
+                    t64_sub_n == 512
+                    and not loop_slabs
+                    and tok_tile_eff == 128
+                    and not use_blk_fp8_unpool
+                    and not emit_fp8_attn_in
+                    and not emit_static_fp8_attn_in
+                    and d_fast_dma
+                    and slab_w >= 2048
+                    and slab_w % 2048 == 0
+                    and chunk_size >= 3072
+                )
+                else t64_sub_n
             )
-            else t64_sub_n
         )
+        if p2_sub_n > slab_w:
+            p2_sub_n = slab_w
         subs_per_slab = slab_w // p2_sub_n
         sq_ffn_128 = jnp.zeros((tok_tile_eff, LANE), dtype=jnp.float32)
         if d_fuse_p34:
@@ -1437,7 +1621,19 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                     s_aa_128 = s_aa_128 + vpu_tree_sum_128(a_smid * a_smid)
                     s_ab_128 = s_ab_128 + vpu_tree_sum_128(a_smid * b_fw)
                     s_bb_128 = s_bb_128 + vpu_tree_sum_128(b_fw * b_fw)
-            if eff_salu_ovlp:
+                if eff_salu_ovlp and use_d_w6_fast and (tok_tile_eff % (num_slabs * subs_per_slab) == 0):
+                    _tot_subs = num_slabs * subs_per_slab
+                    _t_per_sub = tok_tile_eff // _tot_subs
+                    _sub_idx = s * subs_per_slab + sub
+                    @pl.when(step + 1 < num_steps)
+                    def _prefetch_next_sub(_sub_idx=_sub_idx, _t_per_sub=_t_per_sub):
+                        _start_step_range(
+                            step + 1,
+                            1 - slot,
+                            _sub_idx * _t_per_sub,
+                            (_sub_idx + 1) * _t_per_sub,
+                        )
+            if eff_salu_ovlp and not (use_d_w6_fast and (tok_tile_eff % (num_slabs * subs_per_slab) == 0)):
                 @pl.when(step + 1 < num_steps)
                 def _prefetch_next_slab(s=s):
                     _start_step_range(
@@ -1505,25 +1701,46 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                 )
                 else tok_tile_eff
             )
-            if (
-                tok_tile_eff == 128
-                and d_fast_dma
-                and not emit_fp8_attn_in
-                and not use_blk_fp8_unpool
-                and not emit_static_fp8_attn_in
-            ):
-                if chunk_size >= 2048 and h_dim % 1024 == 0:
-                    p3_rb, p3_step = 32, 1024
-                elif h_dim % 512 == 0:
-                    p3_rb, p3_step = 128, 512
-                else:
-                    p3_rb, p3_step = p34_r_blk, p_step
-            else:
-                p3_rb, p3_step = p34_r_blk, p_step
+            p3_rb, p3_step = _p3_rb_top, _p3_step_top
+            if use_smid_async and not use_smid_split_p3:
+                _smid_r0 = (step + tile_off) * tok_tile_eff if tile_off else step * tok_tile_eff
+                pltpu.make_async_copy(
+                    src_ref=stream_mid_ref.at[pl.ds(_smid_r0, tok_tile_eff), :],
+                    dst_ref=smid_vmem_ref,
+                    sem=smid_dma_sem,
+                ).wait()
+            if use_out_async and stream_bf16_out and not use_out_split_p3:
+                @pl.when(step > 0)
+                def _wait_prev_out_bf16():
+                    _prev_or0 = (jnp.maximum(step - 1, 0) + out_tile_off) * tok_tile_eff if out_tile_off else jnp.maximum(step - 1, 0) * tok_tile_eff
+                    pltpu.make_async_copy(
+                        src_ref=out_vmem_ref,
+                        dst_ref=new_stream_out_ref.at[pl.ds(_prev_or0, tok_tile_eff), :],
+                        sem=out_dma_sem,
+                    ).wait()
+            smid_eff_ref = smid_vmem_ref if use_smid_async else stream_mid_ref
+            out_eff_ref = out_vmem_ref if use_out_async else new_stream_out_ref
+            _out_r0_p3 = (step + out_tile_off) * tok_tile_eff if out_tile_off else step * tok_tile_eff
             sq_parts = []
             amax_parts = []
-            for rb0 in range(0, tok_tile_eff, p3_rb):
+            for _p3_bi, rb0 in enumerate(range(0, tok_tile_eff, p3_rb)):
                 rb1 = rb0 + p3_rb
+                if use_smid_split_p3:
+                    _smid_r0_p3 = (step + tile_off) * tok_tile_eff if tile_off else step * tok_tile_eff
+                    pltpu.make_async_copy(
+                        src_ref=stream_mid_ref.at[pl.ds(_smid_r0_p3 + rb0, p3_rb), :],
+                        dst_ref=smid_vmem_ref.at[pl.ds(rb0, p3_rb), :],
+                        sem=smid_dma_sem.at[_p3_bi],
+                    ).wait()
+                if use_out_split_p3 and stream_bf16_out:
+                    @pl.when(step > 0)
+                    def _wait_prev_out_bf16_blk(_p3_bi=_p3_bi, rb0=rb0):
+                        _prev_or0 = (jnp.maximum(step - 1, 0) + out_tile_off) * tok_tile_eff if out_tile_off else jnp.maximum(step - 1, 0) * tok_tile_eff
+                        pltpu.make_async_copy(
+                            src_ref=out_vmem_ref.at[pl.ds(rb0, p3_rb), :],
+                            dst_ref=new_stream_out_ref.at[pl.ds(_prev_or0 + rb0, p3_rb), :],
+                            sem=out_dma_sem.at[_p3_bi],
+                        ).wait()
                 ir_r = inv_rms_ffn[rb0:rb1, :]
                 sq_r = jnp.zeros((p3_rb, LANE), dtype=jnp.float32)
                 amax_r = (
@@ -1537,7 +1754,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                     branch_s = (
                         (fw_s * ir_r).astype(jnp.bfloat16).astype(jnp.float32)
                     )
-                    smid_c = stream_mid_ref[rb0:rb1, c0:c1]
+                    smid_c = smid_eff_ref[rb0:rb1, c0:c1]
                     if smid_is_bf16:
                         smid_c = smid_c.astype(jnp.float32)
                     new_s = (
@@ -1545,10 +1762,10 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                         + vecs_ref[3:4, c0:c1] * branch_s
                     )
                     if stream_bf16_out:
-                        new_stream_out_ref[rb0:rb1, c0:c1] = new_s.astype(jnp.bfloat16)
+                        out_eff_ref[rb0:rb1, c0:c1] = new_s.astype(jnp.bfloat16)
                         fw_buf_ref[rb0:rb1, c0:c1] = new_s
                     else:
-                        new_stream_out_ref[rb0:rb1, c0:c1] = new_s
+                        out_eff_ref[rb0:rb1, c0:c1] = new_s
                     if p3_step > p_step:
                         for k2 in range(0, p3_step, p_step):
                             ns_k = new_s[:, k2 : k2 + p_step]
@@ -1560,6 +1777,21 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                         amax_r = jnp.maximum(
                             amax_r, vpu_tree_max_128(jnp.abs(unscaled_next))
                         )
+                if use_out_split_p3:
+                    pltpu.make_async_copy(
+                        src_ref=out_vmem_ref.at[pl.ds(rb0, p3_rb), :],
+                        dst_ref=new_stream_out_ref.at[pl.ds(_out_r0_p3 + rb0, p3_rb), :],
+                        sem=out_dma_sem.at[_p3_bi],
+                    ).start()
+                if use_smid_split_p3:
+                    @pl.when(step + 1 < num_steps)
+                    def _pf_next_smid_p3_blk(_p3_bi=_p3_bi, rb0=rb0):
+                        _smid_nr0 = (step + 1 + tile_off) * tok_tile_eff if tile_off else (step + 1) * tok_tile_eff
+                        pltpu.make_async_copy(
+                            src_ref=stream_mid_ref.at[pl.ds(_smid_nr0 + rb0, p3_rb), :],
+                            dst_ref=smid_vmem_ref.at[pl.ds(rb0, p3_rb), :],
+                            sem=smid_dma_sem.at[_p3_bi],
+                        ).start()
                 sq_parts.append(sq_r)
                 if emit_fp8_attn_in:
                     amax_parts.append(amax_r)
@@ -1576,6 +1808,32 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                     else jnp.concatenate(amax_parts, axis=0)
                 )
 
+            if use_smid_async and not use_smid_split_p3:
+                @pl.when(step + 1 < num_steps)
+                def _pf_next_smid_post_p3():
+                    _smid_nr0 = (step + 1 + tile_off) * tok_tile_eff if tile_off else (step + 1) * tok_tile_eff
+                    pltpu.make_async_copy(
+                        src_ref=stream_mid_ref.at[pl.ds(_smid_nr0, tok_tile_eff), :],
+                        dst_ref=smid_vmem_ref,
+                        sem=smid_dma_sem,
+                    ).start()
+            if use_out_async and not use_out_split_p3:
+                _out_r0 = (step + out_tile_off) * tok_tile_eff if out_tile_off else step * tok_tile_eff
+                pltpu.make_async_copy(
+                    src_ref=out_vmem_ref,
+                    dst_ref=new_stream_out_ref.at[pl.ds(_out_r0, tok_tile_eff), :],
+                    sem=out_dma_sem,
+                ).start()
+            if use_next_async and not use_next_split_p4:
+                @pl.when(step > 0)
+                def _wait_prev_next():
+                    _prev_nr0 = (jnp.maximum(step - 1, 0) + next_tile_off) * tok_tile_eff if next_tile_off else jnp.maximum(step - 1, 0) * tok_tile_eff
+                    pltpu.make_async_copy(
+                        src_ref=next_vmem_ref,
+                        dst_ref=next_in_out_ref.at[pl.ds(_prev_nr0, tok_tile_eff), :],
+                        sem=next_dma_sem,
+                    ).wait()
+            next_eff_ref = next_vmem_ref if use_next_async else next_in_out_ref
             inv_rms_next = jax.lax.rsqrt(
                 jnp.sum(sq_next_128, axis=1, keepdims=True) * jnp.float32(inv_h)
                 + jnp.float32(rms_eps)
@@ -1615,31 +1873,105 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                         ).astype(jnp.float8_e4m3fn)
             elif emit_static_fp8_attn_in:
                 inv_rms_next_s32 = inv_rms_next * jnp.float32(32.0)
-                p4_r_blk = 32 if (tok_tile_eff == 128 and d_fast_dma) else p34_r_blk
-                p4_step = 1024 if (tok_tile_eff == 128 and d_fast_dma) else p_step
-                for rb0 in range(0, tok_tile_eff, p4_r_blk):
+                p4_r_blk = p4_r_blk_top
+                p4_step = _p4_step_override if _p4_step_override is not None else (1024 if (tok_tile_eff == 128 and d_fast_dma) else p_step)
+                _next_r0_p4 = (step + next_tile_off) * tok_tile_eff if next_tile_off else step * tok_tile_eff
+                for _p4_bi, rb0 in enumerate(range(0, tok_tile_eff, p4_r_blk)):
                     rb1 = rb0 + p4_r_blk
+                    if use_next_split_p4:
+                        @pl.when(step > 0)
+                        def _wait_prev_next_sfp8(_p4_bi=_p4_bi, rb0=rb0):
+                            _prev_nr0 = (jnp.maximum(step - 1, 0) + next_tile_off) * tok_tile_eff if next_tile_off else jnp.maximum(step - 1, 0) * tok_tile_eff
+                            pltpu.make_async_copy(
+                                src_ref=next_vmem_ref.at[pl.ds(rb0, p4_r_blk), :],
+                                dst_ref=next_in_out_ref.at[pl.ds(_prev_nr0 + rb0, p4_r_blk), :],
+                                sem=next_dma_sem.at[_p4_bi],
+                            ).wait()
                     ir_n = inv_rms_next_s32[rb0:rb1, :]
                     for c0 in range(0, h_dim, p4_step):
                         c1 = c0 + p4_step
                         new_s = fw_buf_ref[rb0:rb1, c0:c1]
-                        next_in_out_ref[rb0:rb1, c0:c1] = jnp.clip(
+                        next_eff_ref[rb0:rb1, c0:c1] = jnp.clip(
                             new_s * ir_n * vecs_ref[4:5, c0:c1],
                             -448.0,
                             448.0,
                         ).astype(jnp.float8_e4m3fn)
+                    if use_next_split_p4:
+                        pltpu.make_async_copy(
+                            src_ref=next_vmem_ref.at[pl.ds(rb0, p4_r_blk), :],
+                            dst_ref=next_in_out_ref.at[pl.ds(_next_r0_p4 + rb0, p4_r_blk), :],
+                            sem=next_dma_sem.at[_p4_bi],
+                        ).start()
             else:
-                p4_r_blk = 32 if (tok_tile_eff == 128 and d_fast_dma) else p34_r_blk
-                p4_step = 1024 if (tok_tile_eff == 128 and d_fast_dma) else p_step
-                for rb0 in range(0, tok_tile_eff, p4_r_blk):
+                p4_r_blk = p4_r_blk_top
+                p4_step = _p4_step_override if _p4_step_override is not None else (1024 if (tok_tile_eff == 128 and d_fast_dma) else p_step)
+                _next_r0_p4 = (step + next_tile_off) * tok_tile_eff if next_tile_off else step * tok_tile_eff
+                for _p4_bi, rb0 in enumerate(range(0, tok_tile_eff, p4_r_blk)):
                     rb1 = rb0 + p4_r_blk
+                    if use_next_split_p4:
+                        @pl.when(step > 0)
+                        def _wait_prev_next_bf16(_p4_bi=_p4_bi, rb0=rb0):
+                            _prev_nr0 = (jnp.maximum(step - 1, 0) + next_tile_off) * tok_tile_eff if next_tile_off else jnp.maximum(step - 1, 0) * tok_tile_eff
+                            pltpu.make_async_copy(
+                                src_ref=next_vmem_ref.at[pl.ds(rb0, p4_r_blk), :],
+                                dst_ref=next_in_out_ref.at[pl.ds(_prev_nr0 + rb0, p4_r_blk), :],
+                                sem=next_dma_sem.at[_p4_bi],
+                            ).wait()
                     ir_n = inv_rms_next[rb0:rb1, :]
                     for c0 in range(0, h_dim, p4_step):
                         c1 = c0 + p4_step
                         new_s = fw_buf_ref[rb0:rb1, c0:c1]
-                        next_in_out_ref[rb0:rb1, c0:c1] = (
+                        next_eff_ref[rb0:rb1, c0:c1] = (
                             new_s * ir_n * vecs_ref[4:5, c0:c1]
                         ).astype(jnp.bfloat16)
+                    if use_next_split_p4:
+                        pltpu.make_async_copy(
+                            src_ref=next_vmem_ref.at[pl.ds(rb0, p4_r_blk), :],
+                            dst_ref=next_in_out_ref.at[pl.ds(_next_r0_p4 + rb0, p4_r_blk), :],
+                            sem=next_dma_sem.at[_p4_bi],
+                        ).start()
+            if use_next_async and not use_next_split_p4:
+                _next_r0 = (step + next_tile_off) * tok_tile_eff if next_tile_off else step * tok_tile_eff
+                pltpu.make_async_copy(
+                    src_ref=next_vmem_ref,
+                    dst_ref=next_in_out_ref.at[pl.ds(_next_r0, tok_tile_eff), :],
+                    sem=next_dma_sem,
+                ).start()
+            if use_out_async or use_next_async:
+                @pl.when(step == num_steps - 1)
+                def _wait_last_async_outs():
+                    if use_out_async:
+                        _out_r0 = (step + out_tile_off) * tok_tile_eff if out_tile_off else step * tok_tile_eff
+                        if use_out_split_p3:
+                            for _bi in range(out_n_sems):
+                                _rb0 = _bi * _p3_rb_top
+                                pltpu.make_async_copy(
+                                    src_ref=out_vmem_ref.at[pl.ds(_rb0, _p3_rb_top), :],
+                                    dst_ref=new_stream_out_ref.at[pl.ds(_out_r0 + _rb0, _p3_rb_top), :],
+                                    sem=out_dma_sem.at[_bi],
+                                ).wait()
+                        else:
+                            pltpu.make_async_copy(
+                                src_ref=out_vmem_ref,
+                                dst_ref=new_stream_out_ref.at[pl.ds(_out_r0, tok_tile_eff), :],
+                                sem=out_dma_sem,
+                            ).wait()
+                    if use_next_async:
+                        _next_r0 = (step + next_tile_off) * tok_tile_eff if next_tile_off else step * tok_tile_eff
+                        if use_next_split_p4:
+                            for _bi in range(next_n_sems):
+                                _rb0 = _bi * p4_r_blk_top
+                                pltpu.make_async_copy(
+                                    src_ref=next_vmem_ref.at[pl.ds(_rb0, p4_r_blk_top), :],
+                                    dst_ref=next_in_out_ref.at[pl.ds(_next_r0 + _rb0, p4_r_blk_top), :],
+                                    sem=next_dma_sem.at[_bi],
+                                ).wait()
+                        else:
+                            pltpu.make_async_copy(
+                                src_ref=next_vmem_ref,
+                                dst_ref=next_in_out_ref.at[pl.ds(_next_r0, tok_tile_eff), :],
+                                sem=next_dma_sem,
+                            ).wait()
 
     u_fp8_rows = tok_tile_eff if fp8_unpool else 8
     extra_in_list, extra_spec, aliases = [], [], {}
@@ -1678,20 +2010,32 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                 pl.BlockSpec(
                     (tok_tile_eff // 16 if use_wpack else tok_tile_eff, LANE), tok_map
                 ),
-                pl.BlockSpec((tok_tile_eff, h_dim), tok_map),
+                (
+                    pl.BlockSpec(memory_space=pltpu.HBM)
+                    if use_smid_async
+                    else pl.BlockSpec((tok_tile_eff, h_dim), tok_map)
+                ),
                 pl.BlockSpec((8, h_dim), lambda i, *_: (0, 0)),
                 *extra_spec,
             ],
             out_specs=[
-                pl.BlockSpec((tok_tile_eff, h_dim), out_tok_map),
-                pl.BlockSpec((tok_tile_eff, next_in_cols), next_out_map),
+                (
+                    pl.BlockSpec(memory_space=pltpu.HBM)
+                    if use_out_async
+                    else pl.BlockSpec((tok_tile_eff, h_dim), out_tok_map)
+                ),
+                (
+                    pl.BlockSpec(memory_space=pltpu.HBM)
+                    if use_next_async
+                    else pl.BlockSpec((tok_tile_eff, next_in_cols), next_out_map)
+                ),
             ],
             scratch_shapes=[
                 pltpu.VMEM((2, tok_tile_eff * topk, n2_cols, lanes), in_buf_dtype),
                 pltpu.SemaphoreType.DMA((2,)),
                 pltpu.VMEM(
                     (8, LANE)
-                    if (fuse_mxu_blk512_q16 or fuse_fp8_p1_q4k or fuse_fp8_p1_blk512)
+                    if (fuse_mxu_blk512_q16 or fuse_fp8_p1_q4k or fuse_fp8_p1_blk512 or fuse_mxu_p1_q4k)
                     else (tok_tile_eff, he_dim),
                     jnp.bfloat16,
                 ),
@@ -1713,6 +2057,30 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                 *(
                     [pltpu.VMEM((tok_tile_eff, h_dim), jnp.float32)]
                     if stream_bf16_out
+                    else []
+                ),
+                *(
+                    [
+                        pltpu.VMEM((tok_tile_eff, h_dim), stream_shard_mid.dtype),
+                        pltpu.SemaphoreType.DMA((smid_n_sems,) if use_smid_split_p3 else ()),
+                    ]
+                    if use_smid_async
+                    else []
+                ),
+                *(
+                    [
+                        pltpu.VMEM((tok_tile_eff, h_dim), stream_out_dtype),
+                        pltpu.SemaphoreType.DMA((out_n_sems,) if use_out_split_p3 else ()),
+                    ]
+                    if use_out_async
+                    else []
+                ),
+                *(
+                    [
+                        pltpu.VMEM((tok_tile_eff, next_in_cols), next_in_dtype),
+                        pltpu.SemaphoreType.DMA((next_n_sems,) if use_next_split_p4 else ()),
+                    ]
+                    if use_next_async
                     else []
                 ),
             ],
