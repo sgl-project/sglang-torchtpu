@@ -4,9 +4,10 @@
 """Packed FP8 index selection: dense scoring with top-k.
 
 Layers score the paged cache with ``fp8_paged_mqa_logits``; prefill bounds the
-score buffer by query chunks pipelined against streaming top-k. ``TileBlocks``
-also returns each row's highest-scoring key blocks, which model-specific
-candidate selection builds on. Torch op registration stays with the model layer.
+score buffer by query chunks pipelined against ``sparsecore_topk``.
+``TileBlocks`` also returns each row's highest-scoring key blocks, which
+model-specific candidate selection builds on. Torch op registration stays with
+the model layer.
 """
 
 import functools
@@ -21,10 +22,7 @@ from jax import lax
 from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.kernels import scheduling_group
-from sglang_tpu.kernels.index_selection import (
-    block_topk,
-    streaming_topk,
-)
+from sglang_tpu.kernels.index_selection import block_topk, sparsecore_topk
 from sglang_tpu.kernels.index_selection.fp8.mqa_logits.dense import (
     fp8_paged_mqa_logits,
 )
@@ -141,9 +139,6 @@ def _pipeline_score_topk_looped(num_tiles, prepare, score, select, write, output
 
 
 _INDEX_UNTILED_SCORE_ELEMENTS = 1 << 27
-# Keys per block maximum that block top-k reduces on SparseCore when the caller
-# asks for no top blocks: one maximum per half 16-lane vector.
-_BLOCK_TOPK_BLOCK = 8
 
 
 @dataclass(frozen=True)
@@ -260,28 +255,23 @@ def _select_topk_indices(
     # Trailing padding rows, tile padding included, belong to the last request.
     query_offsets = jnp.minimum(query_start_loc.astype(jnp.int32), tokens)
     query_offsets = query_offsets.at[-1].set(padded)
-    stream_select = unordered and streaming_topk.is_supported(
-        width,
-        topk,
-        reconstruct_threshold=streaming_topk.topk_reconstruction_threshold(topk),
+    stream_select = (
+        unordered and topk <= width and sparsecore_topk.is_supported(capacity, topk)
     )
     with_blocks = blocks is not None
     select_topk = functools.partial(
-        streaming_topk.streaming_topk,
+        sparsecore_topk.sparsecore_topk,
         k=topk,
         exclude_neg_inf=True,
-        reconstruct_threshold=streaming_topk.topk_reconstruction_threshold(topk),
-        # Attention re-sorts the records; skip ID tie-breaks and output sorting.
-        unordered=unordered,
     )
     chunk_rows = prefill_chunk_rows or indexer_query_rows(tokens, query_tile)
-    # Decode top-k scans only the blocks that can hold a winner. Callers asking
-    # for top blocks rank the same SparseCore block maxima for them.
-    select_block = blocks.block_size if with_blocks else _BLOCK_TOPK_BLOCK
+    # When callers also publish top blocks, block top-k ranks block maxima and
+    # top-k in one SparseCore pass; otherwise sparsecore_topk is faster.
     block_select = (
         stream_select
+        and with_blocks
         and prefill_chunk_rows is None
-        and block_topk.is_supported(chunk_rows, capacity, topk, select_block)
+        and block_topk.is_supported(chunk_rows, capacity, topk, blocks.block_size)
     )
 
     def score(start, rows, inputs, *, pipelined, group=None):
@@ -295,8 +285,8 @@ def _select_topk_indices(
         # Pipelined tiles inline inside the outer model jit so scheduling
         # metadata reaches the Pallas call instead of the inner jit boundary.
         scorer = fp8_paged_mqa_logits.__wrapped__ if pipelined else fp8_paged_mqa_logits
-        # Block top-k and block publication callbacks may read the full score row.
-        full_row_consumer = with_blocks or (pipelined and block_select)
+        # Block publication callbacks and block top-k may read the full score row.
+        full_row_consumer = with_blocks
         scores = scorer(
             queries,
             cache,
@@ -357,14 +347,15 @@ def _select_topk_indices(
             inputs[2], tile * chunk_rows, chunk_rows
         )
         if block_select:
+            assert blocks is not None
             # One SparseCore pass ranks the block maxima for both outputs.
             return block_topk.block_topk(
                 scores,
                 row_lengths,
                 k=topk,
-                block_size=select_block,
-                top_blocks=blocks.count if with_blocks else 0,
-                force_last_block=with_blocks and blocks.force_last_block,
+                block_size=blocks.block_size,
+                top_blocks=blocks.count,
+                force_last_block=blocks.force_last_block,
                 scheduling_group_id=group,
             )
         selected = select_topk(
