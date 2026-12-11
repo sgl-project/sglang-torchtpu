@@ -1,0 +1,395 @@
+# SPDX-License-Identifier: Apache-2.0
+"""DeepSeek-V4.1 Layout-2 verify megakernel: the per-segment serving program (JAX side).
+
+One program per (segment, verify-rows bucket), run as one custom op per segment
+call (``l2_verify_mk``): per device, inside one ``shard_map`` over the TP8
+("model",) mesh,
+
+  1. ``segment_call`` of ``kernels/l2_mk_segment.py`` (or the unfused-chain stub
+     ``kernels/l2_mk_unfused.py``): every layer of the segment, the SWA pools
+     read only, this step's SWA row of every layer returned;
+  2. the local writer (``kernels/l2_mk_writer.py``): those rows into the donated
+     pools. The kernel itself aliases nothing: XLA copies every operand a
+     remote-DMA kernel aliases (F-0134), a pool copy per call.
+
+The kernel's state is shifted (kernels/l2_mk_segment.py): it starts at the
+MoE -> attention seam with a pending MoE output ``y`` and its gates, and returns
+the last layer's. The caller enters a segment with ``identity_seam`` (the
+serving loop hands over a materialized residual) and closes the returned state
+with the serving boundary.
+
+Every operand is each device's local tensor (``P("model")`` on dim 0, as Muse's
+program); the rank is an input, never ``lax.axis_index``. No torch import here,
+so the program builds and exports on a CPU host.
+"""
+
+# PEP 563 stays off: the export path reads real jax.Array annotations elsewhere.
+
+import functools
+from typing import NamedTuple, Optional
+
+WORLD = 8
+HIDDEN = 5120
+MULT = 4
+HEAD_DIM = 512
+# The DSpark c4 verify buckets (5 drafts + 1 per request, up to 4 requests).
+VERIFY_ROWS = (6, 12, 18, 24)
+MODES = ("off", "layer", "segment")
+WRITERS = ("xla", "sparsecore")
+
+# Per-layer weights, kernels/l2_mk_segment.LAYER_WEIGHTS without "swa" (the pools
+# travel separately: they are the donated operands). Each is the serving
+# module's tensor as stored; ``to_contract`` turns it into the kernel's form.
+LAYER_WEIGHTS = (
+    "attn_mix",
+    "attn_scale",
+    "attn_base",
+    "attn_norm",
+    "qa_w",
+    "qa_s",
+    "q_norm",
+    "kv_norm",
+    "wq_b",
+    "wq_b_s",
+    "sink",
+    "wo_a",
+    "wo_a_s",
+    "wo_b",
+    "wo_b_s",
+    "ffn_mix",
+    "ffn_scale",
+    "ffn_base",
+    "ffn_norm",
+    "gate_w",
+    "gate_bias",
+    "sh_w13",
+    "sh_s13",
+    "sh_w2",
+    "sh_s2",
+)
+EXPERT_TABLES = ("w1", "w2", "s1", "s2")
+# Serving keeps per-channel FP8 scales as [N, 1] (fp8_linear) and the router
+# weight as [E, K]; the kernel contract takes [N] and [K, E].
+_FLAT_SCALES = frozenset({"qa_s", "wq_b_s", "wo_a_s", "wo_b_s", "sh_s13", "sh_s2"})
+_TRANSPOSED = frozenset({"gate_w"})
+
+# Step operands, in op order. (y, residual, post, comb, pre) is the shifted
+# state; ``swa_records`` [T] i32 are the rows' SWA slots
+# (metadata.swa_write_records: -1 on padding rows), read by the writer.
+STEP_OPERANDS = (
+    "rank",
+    "y",
+    "residual",
+    "post",
+    "comb",
+    "pre",
+    "positions",
+    "rope_table",
+    "inv_rope",
+    "starts",
+    "swa_meta",
+    "main_words",
+    "main_scales",
+    "main_counts",
+    "swa_records",
+)
+OUTPUTS = ("y", "residual", "post", "comb", "pre")
+
+
+class SegmentStatic(NamedTuple):
+    """Everything that selects one compiled program besides operand shapes."""
+
+    layers: tuple  # layer ids, consecutive
+    kinds: tuple  # compress ratio per layer (1 or 2)
+    sm_scale: float
+    rms_eps: float
+    hc_eps: float
+    sinkhorn: int
+    norm_eps: float
+    qa_eps: float
+    # Model constants the stub needs; the kernel hard-codes them.
+    logical_inter: int
+    topk: int
+    routed_scale: float
+    moe_tp: int
+    kernel: str  # "l2_mk_segment" | "stub"
+    writer: str  # one of WRITERS
+
+    @property
+    def tag(self) -> str:
+        """Stable across ranks and restarts: names the exported program."""
+        return (
+            f"l{self.layers[0]}-{self.layers[-1]}_r{''.join(map(str, self.kinds))}"
+            f"_{self.kernel}_{self.writer}"
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Segments and gates (pure Python).
+# --------------------------------------------------------------------------- #
+def plain_segments(num_layers: int, index_layers) -> tuple:
+    """The runs of consecutive non-index layers, as tuples of layer ids. DSv4.1
+    Flash (40 layers, index layers 2/8/14/20/24/28/32/36): [0-1], [3-7], [9-13],
+    [15-19], [21-23], [25-27], [29-31], [33-35], [37-39]."""
+    index = set(index_layers)
+    segments, run = [], []
+    for layer in range(num_layers):
+        if layer in index:
+            if run:
+                segments.append(tuple(run))
+            run = []
+        else:
+            run.append(layer)
+    if run:
+        segments.append(tuple(run))
+    return tuple(segments)
+
+
+def calls(segment: tuple, mode: str) -> tuple:
+    """The kernel calls one segment runs as: the whole run ("segment") or one
+    call per layer ("layer")."""
+    if mode == "segment":
+        return (segment,)
+    if mode == "layer":
+        return tuple((layer,) for layer in segment)
+    raise ValueError(f"no calls in mode {mode!r}")
+
+
+def parse_mode(value: Optional[str]) -> str:
+    mode = (value or "off").strip().lower()
+    if mode not in MODES:
+        raise ValueError(
+            f"SGLANG_TPU_DSV41_L2_VERIFY_MK={value!r}: expected one of {MODES}"
+        )
+    return mode
+
+
+def parse_writer(value: Optional[str]) -> str:
+    writer = (value or "xla").strip().lower()
+    if writer not in WRITERS:
+        raise ValueError(
+            f"SGLANG_TPU_DSV41_L2_VERIFY_MK_WRITER={value!r}: expected one of {WRITERS}"
+        )
+    return writer
+
+
+def parse_segment_filter(value: Optional[str]) -> Optional[frozenset]:
+    """``"3-7,21-23"`` -> {(3, 7), (21, 23)}; empty -> None (every segment)."""
+    if not value or not value.strip():
+        return None
+    out = set()
+    for item in value.split(","):
+        first, sep, last = item.strip().partition("-")
+        if not first.isdigit() or (sep and not last.isdigit()):
+            raise ValueError(
+                f"SGLANG_TPU_DSV41_L2_VERIFY_MK_SEGMENTS={value!r}: expected "
+                "comma-separated first-last layer ranges such as 3-7,21-23"
+            )
+        out.add((int(first), int(last if sep else first)))
+    return frozenset(out)
+
+
+def segment_name(segment: tuple) -> str:
+    return f"{segment[0]}-{segment[-1]}"
+
+
+def boot_reason(
+    *,
+    mode: str,
+    attn_tp: int,
+    attn_dp: int,
+    tp: int,
+    pp: int,
+    ep: int,
+    local_expert_moe: bool,
+    loop_max_rows: int,
+    fused_ep: bool,
+    tp8_layout: bool,
+    device_kind: str,
+) -> Optional[str]:
+    """Why the process cannot engage the megakernel at all, or None. Equal on
+    every rank (process-wide configuration)."""
+    checks = (
+        (mode != "off", "mode=off"),
+        (attn_tp == WORLD, f"attn_tp={attn_tp}"),
+        (attn_dp == 1, f"attn_dp={attn_dp}"),
+        (tp == WORLD and pp == 1, f"tp={tp},pp={pp}"),
+        (tp8_layout, "tp8_layout_off"),
+        (local_expert_moe and not fused_ep, "local_expert_moe_off"),
+        (ep == 4, f"ep={ep}"),
+        (loop_max_rows >= max(VERIFY_ROWS), f"expert_loop_max_rows={loop_max_rows}"),
+        (device_kind == "TPU7x", f"device={device_kind}"),
+    )
+    for ok, why in checks:
+        if not ok:
+            return why
+    return None
+
+
+def rows_reason(rows: int, loop_max_rows: int) -> Optional[str]:
+    """Why a verify of ``rows`` rows keeps the unfused path, or None."""
+    if rows not in VERIFY_ROWS:
+        return f"rows={rows}"
+    if rows > loop_max_rows:
+        return f"rows={rows}>expert_loop_max_rows={loop_max_rows}"
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# Operand layout.
+# --------------------------------------------------------------------------- #
+def operand_names(n_layers: int) -> tuple:
+    """Flat op operand names: step, then per layer its weights and expert
+    tables, then the per-layer SWA pools (donated)."""
+    names = list(STEP_OPERANDS)
+    for layer in range(n_layers):
+        names += [f"l{layer}.{n}" for n in LAYER_WEIGHTS + EXPERT_TABLES]
+    names += [f"l{layer}.swa" for layer in range(n_layers)]
+    return tuple(names)
+
+
+def pool_argnums(n_layers: int) -> tuple:
+    n = len(operand_names(n_layers))
+    return tuple(range(n - n_layers, n))
+
+
+def to_contract(name: str, array):
+    """A serving tensor in the kernel contract's form (a no-op for most)."""
+    if name in _FLAT_SCALES:
+        return array.reshape(-1)
+    if name in _TRANSPOSED:
+        return array.T
+    return array
+
+
+# --------------------------------------------------------------------------- #
+# The program.
+# --------------------------------------------------------------------------- #
+@functools.cache
+def resolve_kernel(kernel: str):
+    """``(segment_call, takes_stub_kwargs)`` for ``kernel``."""
+    if kernel == "stub":
+        from sglang_tpu.models.deepseek_v41.kernels import l2_mk_unfused
+
+        return l2_mk_unfused.segment_call, True
+    if kernel == "l2_mk_segment":
+        from sglang_tpu.models.deepseek_v41.kernels import l2_mk_segment
+
+        return l2_mk_segment.segment_call, False
+    raise ValueError(f"unknown L2 verify megakernel {kernel!r}")
+
+
+def kernel_available() -> bool:
+    import importlib.util
+
+    return (
+        importlib.util.find_spec("sglang_tpu.models.deepseek_v41.kernels.l2_mk_segment")
+        is not None
+    )
+
+
+def identity_seam(rows: int):
+    """``(y, post, comb)`` of a seam that folds nothing, for a materialized
+    residual: R'[i] = post[i] * y + sum_j comb[j][i] R[j] = R[i] bit for bit, so
+    the kernel's first K-9 only computes the first layer's gates and input
+    (l2_verify_mk builds the same in torch)."""
+    import jax.numpy as jnp
+
+    return (
+        jnp.zeros((rows, HIDDEN), jnp.bfloat16),
+        jnp.zeros((rows, MULT), jnp.float32),
+        jnp.broadcast_to(jnp.eye(MULT, dtype=jnp.float32), (rows, MULT, MULT)),
+    )
+
+
+def build_body(static: SegmentStatic):
+    """The per-device program body: ``body(*operands) -> (y, residual, post,
+    comb, pre, *new_pools)`` in ``operand_names`` / ``OUTPUTS`` order."""
+    from sglang_tpu.models.deepseek_v41.kernels.l2_mk_writer import write_segment_rows
+
+    segment_call, stub = resolve_kernel(static.kernel)
+    n_layers = len(static.layers)
+    names = operand_names(n_layers)
+
+    def body(*xs):
+        ops = dict(zip(names, xs, strict=True))
+        pools = [ops[f"l{i}.swa"] for i in range(n_layers)]
+        layers = []
+        for i in range(n_layers):
+            weights = {n: to_contract(n, ops[f"l{i}.{n}"]) for n in LAYER_WEIGHTS}
+            weights["swa"] = pools[i]
+            layers.append(weights)
+        experts = [
+            tuple(ops[f"l{i}.{n}"] for n in EXPERT_TABLES) for i in range(n_layers)
+        ]
+        extra = {}
+        if stub:
+            extra = dict(
+                swa_records=ops["swa_records"],
+                logical_inter=static.logical_inter,
+                topk=static.topk,
+                routed_scale=static.routed_scale,
+                moe_tp=static.moe_tp,
+            )
+        out = segment_call(
+            ops["y"],
+            ops["residual"],
+            ops["post"],
+            ops["comb"],
+            ops["pre"],
+            ops["positions"],
+            ops["rope_table"],
+            ops["inv_rope"],
+            ops["starts"],
+            ops["swa_meta"],
+            ops["main_words"],
+            ops["main_scales"],
+            ops["main_counts"],
+            layers,
+            experts,
+            ops["rank"],
+            layer_kinds=static.kinds,
+            swa_overlay=True,
+            sm_scale=static.sm_scale,
+            rms_eps=static.rms_eps,
+            hc_eps=static.hc_eps,
+            sinkhorn=static.sinkhorn,
+            norm_eps=static.norm_eps,
+            qa_eps=static.qa_eps,
+            **extra,
+        )
+        new_pools = write_segment_rows(
+            pools, ops["swa_records"], out.kv, impl=static.writer
+        )
+        return (out.y, out.residual, out.post, out.comb, out.pre, *new_pools)
+
+    return body
+
+
+def build_program(static: SegmentStatic, mesh):
+    """``(jit_fn, n_args, donate_argnums, out_shardings)``: ``build_body`` under
+    ``shard_map`` over ``mesh`` (axis "model"), jitted with the pools donated."""
+    import jax
+    from jax.sharding import NamedSharding
+    from jax.sharding import PartitionSpec as P
+
+    n_layers = len(static.layers)
+    n_args = len(operand_names(n_layers))
+    n_out = len(OUTPUTS) + n_layers
+    sharded = jax.shard_map(
+        build_body(static),
+        mesh=mesh,
+        in_specs=(P("model"),) * n_args,
+        out_specs=(P("model"),) * n_out,
+        check_vma=False,
+    )
+
+    def program(*xs):
+        return tuple(sharded(*xs))
+
+    donate = pool_argnums(n_layers)
+    out_shardings = tuple(NamedSharding(mesh, P("model")) for _ in range(n_out))
+    jit_fn = jax.jit(
+        program, donate_argnums=donate, keep_unused=True, out_shardings=out_shardings
+    )
+    return jit_fn, n_args, donate, out_shardings
