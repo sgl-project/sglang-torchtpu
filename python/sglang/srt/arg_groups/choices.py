@@ -165,7 +165,7 @@ HICACHE_IO_BACKEND_CHOICES = [
     "raiden",
 ]
 
-DISAGG_DCP_TRANSFER_BACKEND_CHOICES = ["mooncake", "nixl", "mori", "ascend", "fake"]
+DISAGG_DCP_TRANSFER_BACKEND_CHOICES = ["mooncake", "nixl", "mori", "ascend", "raiden", "fake"]
 
 GRAMMAR_BACKEND_CHOICES = ["xgrammar", "outlines", "llguidance", "none"]
 
