@@ -45,12 +45,12 @@ def test_w77_ov_dot_48_qepi_split_b2_tn512_and_dz256_interpret_parity():
             prestarted_w_qkv_dma=pre,
         )
 
-    assert _sel(8, 128, jnp.float8_e4m3fn, pre=False) == (1024, 64, 512)
+    assert _sel(8, 128, jnp.float8_e4m3fn, pre=False) == (1024, 128, 512)
     assert _sel(8, 256, jnp.float8_e4m3fn) == (1024, 128, 512)
-    assert _sel(8, 256, jnp.bfloat16) == (1024, 128, 256)
-    assert _sel(8, 384, jnp.float8_e4m3fn) == (1024, 192, 256)
+    assert _sel(8, 256, jnp.bfloat16) == (1024, 128, 512)
+    assert _sel(8, 384, jnp.float8_e4m3fn) == (1024, 192, 512)
     assert _sel(8, 512, jnp.float8_e4m3fn) == (1024, 256, 512)
-    assert _sel(8, 512, jnp.bfloat16) == (1024, 256, 256)
+    assert _sel(8, 512, jnp.bfloat16) == (1024, 256, 512)
     assert _sel(16, 256, jnp.float8_e4m3fn) == (512, 128, 512)
     assert _sel(16, 384, jnp.float8_e4m3fn) == (512, 96, 512)
     assert _sel(16, 512, jnp.float8_e4m3fn) == (512, 128, 512)
