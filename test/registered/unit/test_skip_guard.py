@@ -58,6 +58,39 @@ _UNITTEST_SOME_SKIPPED = """
         unittest.main()
 """
 
+_UNITTEST_SETS_STATE = """
+    import os
+    import sys
+    import unittest
+
+    os.environ["SKIP_GUARD_TEST_LEAK"] = "1"
+    sys.modules["skip_guard_test_leak"] = sys
+
+    class T(unittest.TestCase):
+        def test_runs(self):
+            pass
+
+    if __name__ == "__main__":
+        unittest.main()
+"""
+
+_UNITTEST_CHECKS_STATE = """
+    import os
+    import sys
+    import unittest
+
+    class T(unittest.TestCase):
+        def test_no_neighbour_state(self):
+            # One line per run: a failure in the batch would show up as a rerun.
+            with open(os.path.join(os.path.dirname(__file__), "runs.txt"), "a") as f:
+                print("run", file=f)
+            self.assertNotIn("SKIP_GUARD_TEST_LEAK", os.environ)
+            self.assertNotIn("skip_guard_test_leak", sys.modules)
+
+    if __name__ == "__main__":
+        unittest.main()
+"""
+
 _UNITTEST_NONE_SKIPPED = """
     import unittest
 
@@ -281,19 +314,44 @@ class TestSkipGuard(CustomTestCase):
             SimpleNamespace(filename=all_skipped, est_time=5, chips=1),
             SimpleNamespace(filename=some_skipped, est_time=5, chips=1),
         ]
-        for guard, expected_failed in ((True, [all_skipped]), (False, [])):
-            with self.subTest(guard=guard):
-                ok, passed, failed, _ = run_files_chip_parallel(
-                    files,
-                    workers=2,
-                    root_dir=str(self._dir / f"chips-{guard}"),
-                    timeout_per_file=120,
-                    derive_timeout=lambda est: est,
-                    continue_on_error=True,
-                    fail_on_all_skipped=guard,
-                )
-                self.assertEqual([name for name, _ in failed], expected_failed)
-                self.assertEqual(ok, not expected_failed)
+        for batch in (False, True):
+            for guard, expected_failed in ((True, [all_skipped]), (False, [])):
+                with self.subTest(guard=guard, batch=batch):
+                    ok, passed, failed, _ = run_files_chip_parallel(
+                        files,
+                        workers=2,
+                        root_dir=str(self._dir / f"chips-{guard}-{batch}"),
+                        timeout_per_file=120,
+                        derive_timeout=lambda est: est,
+                        continue_on_error=True,
+                        fail_on_all_skipped=guard,
+                        batch_short_files=batch,
+                    )
+                    self.assertEqual([name for name, _ in failed], expected_failed)
+                    self.assertEqual(ok, not expected_failed)
+
+    def test_chip_parallel_batch_does_not_leak_state_between_files(self):
+        """A batched file must start from the preload, not from its neighbour's state."""
+        setter = self._write("test_sets_state.py", _UNITTEST_SETS_STATE)
+        checker = self._write("test_checks_state.py", _UNITTEST_CHECKS_STATE)
+        # Higher est_time first: the setter runs before the checker in the batch.
+        files = [
+            SimpleNamespace(filename=setter, est_time=6, chips=1),
+            SimpleNamespace(filename=checker, est_time=5, chips=1),
+        ]
+        ok, passed, failed, _ = run_files_chip_parallel(
+            files,
+            workers=1,
+            root_dir=str(self._dir / "chips-batch-state"),
+            timeout_per_file=120,
+            derive_timeout=lambda est: est,
+            continue_on_error=True,
+            batch_short_files=True,
+        )
+        self.assertEqual(failed, [])
+        self.assertEqual(sorted(passed), sorted([setter, checker]))
+        # Passed in the batch itself, not only in the rerun alone.
+        self.assertEqual((self._dir / "runs.txt").read_text(), "run\n")
 
     def test_run_suite_enables_guard_for_tpu_per_commit_suites_only(self):
         run_suite = _load_run_suite()
