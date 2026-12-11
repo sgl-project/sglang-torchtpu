@@ -1518,7 +1518,8 @@ def segment_call(
                   or [384, 5120] (nn.Linear, every layer the same form): no transposes or copies around the call.
       experts     (w1, w2, s1, s2): one layer's local routed-expert tables shared by every layer (the Perf Lab pack),
                   or with experts_stacked=True the segment's L layers' tables stacked on the expert axis
-                  ([L * 96, ...], stacked once at load: per-call stacking would copy GBs)
+                  ([L * 96, ...], layer l's experts at rows l * 96 ..; stacked once at load: per-call stacking
+                  would copy GBs)
       rank        [1] i32           this device's position in the mesh (never lax.axis_index)
 
     Keyword arguments:
@@ -1577,7 +1578,7 @@ def segment_call(
     n_cols = step.swa_cols
     call, ins, outs, d = build_call(
         t, n_layers, n_cols, swa_overlay=bool(swa_overlay), have_counts=step.counts_given,
-        expert_stride=N_LOCAL if experts_stacked else 0, sm_scale=float(sm_scale),
+        expert_stride=experts[0].shape[0] // n_layers if experts_stacked else 0, sm_scale=float(sm_scale),
         cfg_items=tuple(sorted(cfg.items())), eps_items=tuple(sorted(eps.items())),
         gate_t=gate_forms == {HIDDEN}, enter=enter, slab_offset=int(slab_offset), interpret=bool(interpret),
         taps=tuple(taps),
