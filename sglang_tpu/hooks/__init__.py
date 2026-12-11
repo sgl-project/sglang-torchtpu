@@ -46,6 +46,7 @@ from sglang_tpu.hooks.encoder import (
     reject_encoder_dp,
 )
 from sglang_tpu.hooks.experimental_spec import hook_specs
+from sglang_tpu.hooks.expert_distribution import hook_specs as expert_distribution_hooks
 from sglang_tpu.hooks.expert_location import hook_specs as expert_location_hooks
 from sglang_tpu.hooks.glm5_next_vision import (
     attach_glm5_next_nextn_multimodal_forward,
@@ -542,6 +543,8 @@ if envs.SGLANG_TPU_ENABLE_TRUE_ON_POLICY.get():
 HOOKS.extend(dsv41_hooks())
 
 HOOKS.extend(moe_fused_ep_hooks())
+
+HOOKS.extend(expert_distribution_hooks())
 
 HOOKS.extend(expert_location_hooks())
 

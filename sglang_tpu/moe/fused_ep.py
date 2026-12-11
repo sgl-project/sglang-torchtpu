@@ -28,6 +28,7 @@ Importable without torch_tpu or JAX.
 
 from __future__ import annotations
 
+import functools
 import importlib
 import logging
 from typing import Any, Optional
@@ -181,6 +182,7 @@ def unmet_global_requirements(
     a2a_backend,
     *,
     require_trivial_expert_location: bool = True,
+    records_expert_load: bool = False,
 ) -> list[str]:
     """Process-wide conditions every fused EP layer relies on (empty when all
     hold): each rank brings its own rows and the kernel does the exchange.
@@ -188,7 +190,11 @@ def unmet_global_requirements(
     Runtime EPLB and ``--ep-dispatch-algorithm fake`` are always refused. A
     provider that passes the kernel a per-layer ``expert_slot`` table built by
     :func:`expert_slot_table` passes ``require_trivial_expert_location=False``:
-    replica slots and a static ``--init-expert-location`` are then allowed.
+    replica slots and a static ``--init-expert-location`` are then allowed. A
+    provider that hands the kernel's per-slot row counts to
+    :func:`record_expert_load` passes ``records_expert_load=True``: recorder
+    mode ``stat`` (the dump ``--init-expert-location`` reads) is then allowed,
+    with a bounded buffer. Other modes have no count buffer to add to.
     """
     world = int(parallel.world_group.world_size)
     ep = int(parallel.moe_ep_size)
@@ -206,16 +212,12 @@ def unmet_global_requirements(
         ("no MoE all-to-all backend", a2a_backend.is_none()),
         ("EPLB off", not moe_args.enable_eplb),
         # A fused layer never runs the layer's TopK, so its routing reaches
-        # neither the routed-experts capture nor the expert distribution
-        # recorder: refuse both rather than return data without these layers.
+        # neither the routed-experts capture nor (unless the kernel's counts
+        # are recorded) the expert distribution recorder: refuse, do not
+        # return data without these layers.
         (
             "--enable-return-routed-experts off (fused layers capture no routing)",
             not features.enable_return_routed_experts,
-        ),
-        (
-            "--expert-distribution-recorder-mode unset (fused layers record no "
-            "routing)",
-            moe_args.expert_distribution_recorder_mode is None,
         ),
         # ``fake`` asks that TopK for random router logits and a zeroed
         # correction bias; the kernel gates on the model's own.
@@ -225,6 +227,28 @@ def unmet_global_requirements(
             moe_args.ep_dispatch_algorithm != "fake",
         ),
     ]
+    if records_expert_load:
+        requirements += [
+            (
+                "--expert-distribution-recorder-mode stat or unset (fused layers "
+                "record the kernel's rows per expert slot)",
+                moe_args.expert_distribution_recorder_mode in (None, "stat"),
+            ),
+            (
+                "--expert-distribution-recorder-buffer-size not negative (the "
+                "unbounded buffer compiles one program per recorded pass)",
+                moe_args.expert_distribution_recorder_mode is None
+                or moe_args.expert_distribution_recorder_buffer_size >= 0,
+            ),
+        ]
+    else:
+        requirements.append(
+            (
+                "--expert-distribution-recorder-mode unset (fused layers record no "
+                "routing)",
+                moe_args.expert_distribution_recorder_mode is None,
+            )
+        )
     if require_trivial_expert_location:
         # Without an explicit expert_slot map, the relayout and the in-kernel
         # gating take physical expert e as logical expert e.
@@ -295,6 +319,51 @@ def expert_slot_table(metadata, layer_id: int, replicas: int):
             + "; ".join(problems)
         )
     return table[:, :replicas].to(torch.int32).contiguous()
+
+
+def expert_load_recorder(layer_id: int, model=None):
+    """``insert_callback`` factory for one MoE layer. The callback takes the rows
+    a step sent to each physical slot (int32 ``[physical slots]``, the same on
+    every rank) and adds this rank's slots to SGLang's expert distribution
+    recorder, which sums the ranks at the dump (as MegaMoE does). It adds
+    nothing unless the recorder is recording and its region is enabled.
+
+    Called in each rank's own process (``model`` is unused), so the EP rank is
+    read here, not captured by the factory."""
+    from sglang.srt.eplb.expert_distribution import (
+        get_global_expert_distribution_recorder,
+    )
+    from sglang.srt.runtime_context import get_parallel
+
+    parallel = get_parallel()
+    ep_rank, ep_size = int(parallel.moe_ep_rank), int(parallel.moe_ep_size)
+
+    def record(load) -> None:
+        recorder = get_global_expert_distribution_recorder()
+        if not recorder.recording:
+            return
+        with recorder.with_current_layer(layer_id):
+            counts = recorder.get_current_pass_local_count_buffer(
+                num_experts=load.numel(), ep_rank=ep_rank, ep_size=ep_size
+            )
+            if counts is not None:
+                counts.add_(load.reshape(ep_size, -1)[ep_rank])
+
+    return record
+
+
+def record_expert_load(load, layer_id: int) -> None:
+    """Hand a fused layer's per-slot row counts (a tensor of the graph being
+    traced) to the recorder after every execute (``insert_callback``)."""
+    from sglang_tpu.compilation.direct_compile import insert_callback
+
+    factory = functools.partial(expert_load_recorder, int(layer_id))
+    if not insert_callback(load, factory(None), callback_factory=factory):
+        raise RuntimeError(
+            "--expert-distribution-recorder-mode with fused EP reads the kernel's "
+            "row counts through a direct-compile callback, and no direct-compile "
+            "trace is active"
+        )
 
 
 def prepare_model_for_fused_ep(model) -> int:
