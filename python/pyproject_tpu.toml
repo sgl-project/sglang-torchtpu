@@ -242,5 +242,5 @@ torchaudio = { index = "pytorch-cpu" }
 
 [[tool.uv.index]]
 name = "torch-tpu-registry"
-url = "https://us-python.pkg.dev/ml-oss-artifacts-transient/torch-tpu-virtual-registry/simple/"
+url = "https://us-python.pkg.dev/ml-oss-artifacts-published/torch-tpu-virtual-registry/simple/"
 explicit = true
