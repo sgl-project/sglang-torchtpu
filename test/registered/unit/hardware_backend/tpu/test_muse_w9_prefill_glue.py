@@ -13272,7 +13272,7 @@ def test_w86_sc_xla_non_sc_unit_and_a3_unfused_2176_2944():
                 (2688, "pallas_ulysses_xor_a2a_gate_wo_mc448_ck2688_bn8192"),
                 (2944, "pallas_ulysses_wo_p2944_k8192_bn1024"),
                 (3072, "pallas_ulysses_xor_a2a_gate_wo_ck3072_bn8192"),
-                (3200, "pallas_ulysses_xor_a2a_gate_wo_mc320_ck3200_bn8192"),
+                (3200, "pallas_ulysses_wo_tiled_t3200_tb640_k8192_bn2048"),
                 (3456, "pallas_ulysses_xor_a2a_gate_wo_mc384_ck3456_bn8192"),
                 (3712, "pallas_ulysses_xor_a2a_gate_wo_mc480_ck3840_bn8192"),
             ):
@@ -13307,3 +13307,273 @@ def test_w86_sc_xla_non_sc_unit_and_a3_unfused_2176_2944():
 
     integration._build_entry_op.cache_clear()
     integration._ops.cache_clear()
+
+
+def test_w87_entry_lmh_unaligned_and_a3_ck64_3200_3968():
+    """Verify w87: Entry fused_a2a_norm+valid_mask padding, enorm>=768, LMH 1000..1080, and A3 %64/3200/3968 unfused."""
+    from unittest import mock
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import numpy as np
+    import torch
+
+    from sglang_tpu.muse_prefill_kernels import integration
+    from sglang_tpu.muse_prefill_kernels.attn_kernels import entry_exit, kernel_a3
+    from sglang_tpu.pallas_jax_op import _jax_placeholders
+
+    f8_t = getattr(torch, "float8_e4m3fn")
+    race_interp = pltpu.InterpretParams(
+        dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan"
+    )
+    real_pallas = pl.pallas_call
+    seen_kernels: list[str] = []
+
+    def _interp_wrap(*args, **kwargs):
+        seen_kernels.append(kwargs.get("name", ""))
+        kwargs["interpret"] = race_interp
+        return real_pallas(*args, **kwargs)
+
+    # 1. CPU eager+race+NaN Interpret 0-ULP parity for LMH 1000..1080 and enorm t_shard=776.
+    rng = np.random.default_rng(8701)
+    w_lm = jnp.asarray((rng.standard_normal((256, 2048)) * 0.05).astype(np.float32), jnp.float8_e4m3fn)
+    s_lm = jnp.asarray(rng.uniform(0.01, 0.05, (1, 2048)).astype(np.float32), jnp.float32)
+    c_scale = entry_exit.LM_HEAD_SCALE / entry_exit.LOGIT_CAP
+    for b_sz, exp_names in (
+        (1000, ("pallas_fp8_lm_head_softcap_bm512_m1024_tn1024",)),
+        (1016, ("pallas_fp8_lm_head_softcap_bm512_m1024_tn1024",)),
+        (1032, ("pallas_fp8_lm_head_softcap_bm352_m1056_tn2048",)),
+        (1048, ("pallas_fp8_lm_head_softcap_bm352_m1056_tn2048",)),
+        (1080, ("pallas_fp8_lm_head_softcap_m512_tn1024", "pallas_fp8_lm_head_softcap_m568_tn1024")),
+    ):
+        x_lm = jnp.asarray((rng.standard_normal((b_sz, 256)) * 0.5).astype(np.float32), jnp.bfloat16)
+        with mock.patch.object(pl, "pallas_call", _interp_wrap), jax.default_device(jax.devices("cpu")[0]):
+            ref_lm = jax.block_until_ready(
+                entry_exit.LOGIT_CAP
+                * jnp.tanh(
+                    jnp.dot(
+                        x_lm.astype(jnp.float32),
+                        w_lm.astype(jnp.float32),
+                        preferred_element_type=jnp.float32,
+                    )
+                    * (s_lm * c_scale)
+                )
+            )
+            seen_kernels.clear()
+            cand_lm = jax.block_until_ready(entry_exit.pallas_fp8_lm_head_softcap(x_lm, w_lm, s_lm))
+        np.testing.assert_array_equal(
+            np.asarray(jax.lax.bitcast_convert_type(cand_lm, jnp.uint32)),
+            np.asarray(jax.lax.bitcast_convert_type(ref_lm, jnp.uint32)),
+        )
+        for en in exp_names:
+            assert en in seen_kernels, (b_sz, en, seen_kernels)
+
+    emb_776 = jnp.asarray((rng.standard_normal((776, 8192)) * 0.5).astype(np.float32), jnp.bfloat16)
+    with mock.patch.object(pl, "pallas_call", _interp_wrap), jax.default_device(jax.devices("cpu")[0]):
+        xf_776 = emb_776.astype(jnp.float32)
+        ref_776 = jax.block_until_ready(
+            (xf_776 * jax.lax.rsqrt(jnp.mean(xf_776 * xf_776, axis=1, keepdims=True) + jnp.float32(1e-5))).astype(
+                jnp.bfloat16
+            )
+        )
+        seen_kernels.clear()
+        cand_776 = jax.block_until_ready(entry_exit.pallas_embed_rmsnorm_bf16(emb_776))
+    np.testing.assert_array_equal(
+        np.asarray(jax.lax.bitcast_convert_type(cand_776, jnp.uint16)),
+        np.asarray(jax.lax.bitcast_convert_type(ref_776, jnp.uint16)),
+    )
+    assert "pallas_embed_rmsnorm_bf16_tm256" in seen_kernels, seen_kernels
+
+    # 2. CPU eager+race+NaN Interpret 0-ULP parity for pallas_entry_fused_a2a_norm with valid_mask_2d and wo_local % 64.
+    mesh_8 = Mesh(np.array(jax.devices("cpu")[:8]), ("model",))
+    for t_sh, exp_en in (
+        (136, "pallas_embed_rmsnorm_bf16_a2a_tm64"),
+        (520, "pallas_embed_rmsnorm_bf16_a2a_tm64"),
+        (1032, "pallas_embed_rmsnorm_bf16_a2a_tm128"),
+    ):
+        src_ea = jax.device_put(
+            jnp.asarray(rng.standard_normal((8, 8, t_sh, 128)) * 0.25, jnp.bfloat16),
+            NamedSharding(mesh_8, P("model", None, None, None)),
+        )
+        vm_ea = jax.device_put(
+            jnp.broadcast_to((rng.integers(0, 2, size=(8, t_sh, 1)) != 0).astype(jnp.int32), (8, t_sh, 128)),
+            NamedSharding(mesh_8, P("model", None, None)),
+        )
+
+        def _entry_ref_and_cand(x4, vm3):
+            x3, vm2 = x4[0], vm3[0]
+            n_head = (t_sh // 64) * 64
+            ref_head = entry_exit.pallas_entry_fused_a2a_norm(
+                x3[:, :n_head, :], tp_axis="model", out_dtype=jnp.bfloat16, valid_mask_2d=vm2[:n_head]
+            )
+            ref_tail = entry_exit.pallas_entry_fused_a2a_norm(
+                x3[:, n_head:, :], tp_axis="model", out_dtype=jnp.bfloat16, valid_mask_2d=vm2[n_head:]
+            )
+            ref = jnp.concatenate([ref_head, ref_tail], axis=0)
+            cand = entry_exit.pallas_entry_fused_a2a_norm(
+                x3, tp_axis="model", out_dtype=jnp.bfloat16, valid_mask_2d=vm2
+            )
+            return ref[None], cand[None]
+
+        with mock.patch.object(pl, "pallas_call", _interp_wrap), jax.default_device(jax.devices("cpu")[0]):
+            seen_kernels.clear()
+            ref_ea, cand_ea = jax.block_until_ready(
+                jax.shard_map(
+                    _entry_ref_and_cand,
+                    mesh=mesh_8,
+                    in_specs=(P("model", None, None, None), P("model", None, None)),
+                    out_specs=(P("model", None, None), P("model", None, None)),
+                    check_vma=False,
+                )(src_ea, vm_ea)
+            )
+        np.testing.assert_array_equal(
+            np.asarray(jax.lax.bitcast_convert_type(cand_ea, jnp.uint16)),
+            np.asarray(jax.lax.bitcast_convert_type(ref_ea, jnp.uint16)),
+        )
+        assert exp_en in seen_kernels, (t_sh, exp_en, seen_kernels)
+
+    w_wo = jnp.asarray((rng.standard_normal((256, 512)) * 0.05).astype(np.float32), jnp.float8_e4m3fn)
+    ws_wo = jnp.asarray(rng.uniform(0.01, 0.05, (1, 512)).astype(np.float32), jnp.float32)
+    for t_wo, exp_wo in (
+        (1088, "pallas_ulysses_wo_p1152_k256_bn512"),
+        (2112, "pallas_ulysses_wo_p2176_k256_bn512"),
+        (3008, "pallas_ulysses_wo_p3072_k256_bn512"),
+    ):
+        q_wo = jnp.asarray((rng.standard_normal((t_wo, 256)) * 0.5).astype(np.float32), jnp.float8_e4m3fn)
+        with mock.patch.object(pl, "pallas_call", _interp_wrap), jax.default_device(jax.devices("cpu")[0]):
+            ref_wo = jax.block_until_ready(kernel_a3.pallas_ulysses_wo_local(q_wo, w_wo, ws_wo, bm=64, bn=512))
+            seen_kernels.clear()
+            cand_wo = jax.block_until_ready(kernel_a3.pallas_ulysses_wo_local(q_wo, w_wo, ws_wo))
+        np.testing.assert_array_equal(
+            np.asarray(jax.lax.bitcast_convert_type(cand_wo, jnp.uint16)),
+            np.asarray(jax.lax.bitcast_convert_type(ref_wo, jnp.uint16)),
+        )
+        assert exp_wo in seen_kernels, (t_wo, exp_wo, seen_kernels)
+
+    # 3. TPU7x AOT MLIR verification across TP=8 and TP=16.
+    for tp_sz, topo_name, sq_h, q_cols, v_sh in (
+        (8, "tpu7x=2x2x1", 2, 1024, 16384),
+        (16, "tpu7x=2x2x2", 1, 512, 8192),
+    ):
+        topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+        mesh_t = Mesh(np.array(topo.devices).reshape(tp_sz), ("model",))
+        h_col = 8192 // tp_sz
+        integration._build_entry_op.cache_clear()
+        integration._ops.cache_clear()
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "SGLANG_TPU_MUSE_KERNEL_A1": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_ENTRY_ASYNC_A2A": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_ULYSSES_ASYNC_A2A": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_ULYSSES_REV_BF16": "0",
+                    "SGLANG_TPU_MUSE_KERNEL_CAUSAL_CHUNK_STREAM": "1",
+                },
+                clear=False,
+            ),
+            mock.patch("sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh", return_value=mesh_t),
+            mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
+            tpu_info_for_cpu_export(),
+        ):
+            for b_aot, exp_subs in (
+                (1000, ("bm512_m1024_tn1024",)),
+                (1016, ("bm512_m1024_tn1024",)),
+                (1032, ("bm352_m1056_tn2048",)),
+                (1048, ("bm352_m1056_tn2048",)),
+                (1080, ("m512_tn1024", "m568_tn1024")),
+            ):
+                hlo = (
+                    jax.jit(
+                        jax.shard_map(
+                            lambda x, w, s: entry_exit.pallas_fp8_lm_head_softcap(x, w, s[0]),
+                            mesh=mesh_t,
+                            in_specs=(P("model"), P("model"), P("model")),
+                            out_specs=P("model"),
+                            check_vma=False,
+                        )
+                    )
+                    .trace(
+                        jax.ShapeDtypeStruct((tp_sz * b_aot, 8192), jnp.bfloat16),
+                        jax.ShapeDtypeStruct((tp_sz * 8192, v_sh), jnp.float8_e4m3fn),
+                        jax.ShapeDtypeStruct((tp_sz, 1, v_sh), jnp.float32),
+                    )
+                    .lower(lowering_platforms=("tpu",))
+                    .compile()
+                    .as_text()
+                )
+                for es in exp_subs:
+                    assert es in hlo, (tp_sz, b_aot, es)
+
+            fn_e = integration._build_entry_op(201000, True, async_a2a=True, stream_bf16=True)._init_fn
+            for t_sh, exp_tm in (
+                (136, "pallas_embed_rmsnorm_bf16_a2a_tm64"),
+                (520, "pallas_embed_rmsnorm_bf16_a2a_tm64"),
+                (1032, "pallas_embed_rmsnorm_bf16_a2a_tm64" if tp_sz == 16 else "pallas_embed_rmsnorm_bf16_a2a_tm128"),
+                (4104, "pallas_embed_rmsnorm_bf16_a2a_tm128"),
+            ):
+                je = _jax_placeholders(
+                    (
+                        torch.empty((tp_sz * t_sh,), dtype=torch.int32),
+                        torch.empty((202048, h_col), dtype=torch.bfloat16),
+                    ),
+                    mesh=fn_e.mesh,
+                    partition_specs=fn_e.input_partition_specs,
+                )
+                with jax._src.config.export_ignore_forward_compatibility(True):
+                    m_e = fn_e.exported(*je).mlir_module()
+                assert exp_tm in m_e, (tp_sz, t_sh, exp_tm)
+                assert "pallas_embed_rmsnorm_bf16_a2a_tm8" not in m_e, (tp_sz, t_sh)
+
+            ops_u = integration._ops(
+                8 * sq_h,
+                sq_h,
+                "v10_sp",
+                "v16",
+                True,
+                1e-5,
+                a1_rpa_layout=True,
+                causal_chunk_stream=True,
+                l61_prune=True,
+            )
+            fn_a3 = ops_u.a3_ulysses_full._init_fn
+            for ck_v, exp_k in (
+                (1088, "pallas_ulysses_wo_p1152_k8192_bn1024"),
+                (1216, "pallas_ulysses_wo_p1280_k8192_bn1024"),
+                (1472, "pallas_ulysses_wo_p1536_k8192_bn1024"),
+                (1728, "pallas_ulysses_wo_p1792_k8192_bn1024"),
+                (1856, "pallas_ulysses_wo_p1920_k8192_bn1024"),
+                (1984, "pallas_ulysses_wo_p2048_k8192_bn1024"),
+                (2368, "pallas_ulysses_wo_p2432_k8192_bn1024"),
+                (2624, "pallas_ulysses_wo_p2688_k8192_bn1024"),
+                (2752, "pallas_ulysses_wo_p2816_k8192_bn1024"),
+                (3008, "pallas_ulysses_wo_p3072_k8192_bn1024"),
+                (3200, "pallas_ulysses_wo_tiled_t3200_tb640_k8192_bn2048"),
+                (3968, "pallas_ulysses_wo_tiled_t4096_tb1024_k8192_bn2048"),
+                (1344, "pallas_ulysses_xor_a2a_gate_wo_mc448_ck1344_bn8192"),
+                (2112, "pallas_ulysses_xor_a2a_gate_wo_mc352_ck2112_bn8192"),
+                (2496, "pallas_ulysses_xor_a2a_gate_wo_mc416_ck2496_bn8192"),
+                (3136, "pallas_ulysses_xor_a2a_gate_wo_mc448_ck3136_bn8192"),
+                (2304, "pallas_ulysses_xor_a2a_gate_wo_ck2304_bn8192"),
+                (3072, "pallas_ulysses_xor_a2a_gate_wo_ck3072_bn8192"),
+            ):
+                ja3 = _jax_placeholders(
+                    (
+                        torch.empty((tp_sz * ck_v, q_cols), dtype=f8_t),
+                        torch.empty((ck_v, 8192), dtype=torch.bfloat16),
+                        torch.empty((8192, 8192), dtype=f8_t),
+                        torch.empty((1, 8192), dtype=torch.float32),
+                    ),
+                    mesh=fn_a3.mesh,
+                    partition_specs=fn_a3.input_partition_specs,
+                )
+                with jax._src.config.export_ignore_forward_compatibility(True):
+                    m_a3 = fn_a3.exported(*ja3).mlir_module()
+                assert exp_k in m_a3, (tp_sz, ck_v, exp_k)
+
+        integration._build_entry_op.cache_clear()
+        integration._ops.cache_clear()

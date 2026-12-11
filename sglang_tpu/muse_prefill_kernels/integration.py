@@ -2256,7 +2256,7 @@ def _ops(
                     return ("large_pad", 480, 960, 2048)
                 return ("large_pad", 512, 1024, None)
             if c_k <= 8192:
-                if (1024 <= c_k < 1920 and c_k % 128 == 0) or c_k == 2816:
+                if (1024 <= c_k < 1920 and c_k % 128 == 0) or c_k in (2816, 3200, 3968):
                     return None
                 if c_k == 2688 or not _supports_xor_a2a_gate_wo_ck(c_k):
                     mc_u = _pick_unaligned_a3_large_mc(c_k)
@@ -2264,7 +2264,7 @@ def _ops(
                         return ("large_mc", mc_u, None)
                 if _supports_xor_a2a_gate_wo_ck(c_k):
                     return "xor1"
-                if c_k < 3072 and c_k % 128 == 0:
+                if c_k < 3072 and c_k % 64 == 0:
                     return None
                 _, _, mc_u, ck_p = min(
                     (
