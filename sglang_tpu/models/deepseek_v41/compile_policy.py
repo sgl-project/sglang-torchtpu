@@ -1573,10 +1573,10 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
                 head_done = staging.make_consumer_event()  # behind the head
                 head_queued = time.monotonic_ns()
                 rows = _split_tail_rows(ticket)
+                _split_timing(staging).observe(padded, head_done, head_queued)
             except BaseException:
-                ticket.abort()
+                ticket.abort()  # the tail has not read the rows yet
                 raise
-            _split_timing(staging).observe(padded, head_done, head_queued)
             try:
                 out = _with_cut_rows(index, rows, call_tail, *args, **kwargs)
                 event = staging.make_consumer_event()
@@ -2001,11 +2001,11 @@ def _guarded_split_step(
     try:
         call_head(*args, **kwargs)
         head_done = staging.make_consumer_event()  # behind the head
+        head_queued = time.monotonic_ns()
     except BaseException:
         if ticket is not None:
             ticket.abort()
         raise
-    head_queued = time.monotonic_ns()
     if ticket is None:
         rows, ok = (
             guard.failed(begin_error, step=step, padded_tokens=padded, graph=name),
@@ -2014,7 +2014,11 @@ def _guarded_split_step(
     else:
         rows, ok = guard.rows(ticket, step=step, padded_tokens=padded, graph=name)
     if ok:
-        _split_timing(staging).observe(padded, head_done, head_queued)
+        try:
+            _split_timing(staging).observe(padded, head_done, head_queued)
+        except BaseException:
+            ticket.abort()  # the tail has not read the rows yet
+            raise
     try:
         out = _with_cut_rows(index, rows, call_tail, *args, **kwargs)
         if ok:

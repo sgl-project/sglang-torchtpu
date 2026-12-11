@@ -500,18 +500,28 @@ class Ticket:
             self.timestamps["h2d_done"] = t_h2d
         except BaseException as e:
             late = isinstance(e, StagingDeadlineError)
-            if late:
-                staging._log_deadline(self.padded_tokens, deadline_s, e)
-            settled_late = getattr(e, "_engram_split_settled", False)
-            quarantine = (_is_unsettled(e) and not settled_late) or not self._settle()
+            try:
+                settled_late = getattr(e, "_engram_split_settled", False)
+                quarantine = (
+                    _is_unsettled(e) and not settled_late
+                ) or not self._settle()
+            except BaseException:
+                quarantine = True  # writers not shown stopped
             if not quarantine:
                 # The caller queues no program on these rows (an upload that
                 # completed past the deadline set this), so the released slot
                 # owes no consumer; abort() is a no-op once rows() released it.
                 upload.needs_consumer = False
+            # Release (or quarantine) first: a failing log line must not keep
+            # the ticket in progress with its slot owned.
             self._finish(
                 self.FAILED, quarantine=quarantine, failures=1, deadlines=int(late)
             )
+            if late:
+                try:
+                    staging._log_deadline(self.padded_tokens, deadline_s, e)
+                except Exception:  # noqa: BLE001 - logging must not mask the failure
+                    logger.exception("Engram split staging: deadline log failed")
             raise
         with staging._lock:
             stats = staging.stats

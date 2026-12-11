@@ -887,3 +887,26 @@ def test_consumer_recording_failure_releases_the_slot(path, where):
 class _FirstEventFails(_Staging):
     def make_consumer_event(self):
         raise RuntimeError("event failed")
+
+
+def test_timing_observe_failure_in_the_serving_call_aborts_the_ticket():
+    log = []
+    policy, metadata, patches = _phase2(log)
+
+    def boom(*a, **k):
+        raise KeyboardInterrupt
+
+    patches = patches + (
+        mock.patch.object(
+            cp, "_split_timing", lambda staging: SimpleNamespace(observe=boom)
+        ),
+    )
+
+    def body():
+        call, _ = policy._direct_compile_split(lambda *a, **k: None, 4)
+        return call(torch.zeros(6), None, None)
+
+    with pytest.raises(KeyboardInterrupt):
+        _run_with(patches, body)
+    assert log[-1] == ("abort",)
+    assert not [e for e in log if e[0] == "tail"]

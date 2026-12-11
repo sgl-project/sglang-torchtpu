@@ -618,3 +618,34 @@ def test_a_rows_failure_that_quarantines_the_last_slot_is_persistent_at_once():
     assert guard.should_shutdown() and guard.local_flag() & g.FLAG_PERSISTENT
     assert "bucket 8 has no usable staging slot" in guard.shutdown_reason()
     g.take_step_failure()
+
+
+def test_timing_observe_failure_in_the_guarded_step_aborts_the_ticket(monkeypatch):
+    """observe() runs after rows() returned and before the tail: its failure
+    aborts the ticket (the tail has not read the rows)."""
+    from sglang_tpu.models.deepseek_v41 import compile_policy as cp
+
+    ticket = FakeTicket()
+
+    def boom(*a, **k):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        monkeypatch.setattr(
+            cp, "_split_timing", lambda staging: SimpleNamespace(observe=boom)
+        )
+        guard = g.SplitStepGuard(null_rows=lambda t: ("NULL", t), persistent_after=3)
+        monkeypatch.setattr(cp, "_log_split_staging", lambda staging: None)
+        cp._guarded_split_step(
+            guard,
+            FakeStaging(ticket),
+            1,
+            "IDS",
+            8,
+            lambda *a, **k: None,
+            lambda *a, **k: "OUT",
+            "graph",
+            (),
+            {},
+        )
+    assert ticket.aborted == 1 and ticket.consumed == 0

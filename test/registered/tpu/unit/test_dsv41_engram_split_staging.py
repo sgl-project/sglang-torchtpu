@@ -1663,3 +1663,33 @@ def test_bucket_exhausted_reports_the_last_quarantine():
     t1.consumer_failed()
     assert t1.bucket_exhausted() and t0.bucket_exhausted()
     staging.close()
+
+
+def test_a_failing_deadline_log_still_releases_the_slot(request, monkeypatch):
+    """The deadline log line raising must not keep the ticket in progress with
+    its slot owned: the slot is released (quarantined) first, the log failure is
+    contained, and the deadline error itself propagates."""
+
+    class Stuck(_Gate):
+        gate = threading.Event()
+
+    request.addfinalizer(Stuck.gate.set)
+    _release_later(Stuck.gate)
+    Stuck.with_query = True
+    emb = _embedding()
+    staging = _staging(emb, event_cls=Stuck, buckets=(8,), threads=1)
+    staging.drain_timeout_s = 0.2
+
+    def broken_log(*args, **kwargs):
+        raise RuntimeError("log handler failed")
+
+    monkeypatch.setattr(staging, "_log_deadline", broken_log)
+    ticket = staging.begin(_ids(8).reshape(-1))
+    slot = ticket._slot
+    with pytest.raises(ess.StagingDeadlineError):
+        ticket.rows(deadline_s=0.2)
+    assert ticket.state == ess.Ticket.FAILED and ticket.done
+    assert slot.quarantined and slot.owner is None
+    assert staging.stats.deadlines == 1
+    Stuck.gate.set()
+    staging.close()
