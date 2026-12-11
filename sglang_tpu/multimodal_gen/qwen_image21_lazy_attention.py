@@ -23,7 +23,6 @@ rows, 4 heads a core).
 # registered function's tensor arguments by their evaluated `jax.Array`
 # annotations.
 
-import functools
 import math
 
 import torch
@@ -126,8 +125,9 @@ def _step_call(
     [block_kv, block_q] tile, the only full-size code in the kernel; a ragged
     last block of at most EDGE_MAX_KEYS keys gets a second, small static tile
     (its dead keys zeroed by the P truncation mask); everything else is a
-    rolled loop of sub-chunks.
-    Resumed steps feed q * scale to the MXU as bf16 hi + lo halves against [k, k]:
+    rolled loop of sub-chunks, with one copy of the exact step in a resumed
+    kernel (each copy adds 1.5-2 s to the first request's compile). Resumed
+    steps feed q * scale to the MXU as bf16 hi + lo halves against [k, k]:
     K = 256 fills the MXU depth a 128-deep contraction leaves idle (QK alone
     935 -> 969 us), so scores come out scaled. P is truncated to bf16 by bit
     mask and its sum taken over exactly that P: a dominant key's rounding then
@@ -321,8 +321,13 @@ def _step_call(
 
             @pl.when(exact)
             def _():
-                exact_step(c, real)
-                redo_ref[c] = jnp.zeros((NUM_SUBLANES, block_q), float32)
+                # A resumed block that stays exact flags every column and
+                # leaves the sub-chunk to redo(), which keeps one exact copy.
+                if not resume:
+                    exact_step(c, real)
+                redo_ref[c] = jnp.full(
+                    (NUM_SUBLANES, block_q), 1.0 if resume else 0.0, float32
+                )
 
             pl.when(jnp.logical_not(exact))(lambda: fast_step(c, real))
 
@@ -347,7 +352,7 @@ def _step_call(
         real_keys = jnp.minimum(kv_info_ref[1], kv_seq)
         # Real keys of this block (0 for blocks past the last one).
         n = jnp.clip(real_keys - j * block_kv, 0, block_kv)
-        full, tail = n // sub, n % sub
+        num_subs = (n + sub - 1) // sub
         whole_fast = (n == block_kv) & (mode_ref[0] == 0)
         if not resume:
             whole_fast = whole_fast & (j > 0)
@@ -374,38 +379,27 @@ def _step_call(
             def _():
                 rebase(apply_acc=True)
 
-            def full_body(c, carry):
-                step(c, None)
+            def body(c, carry):
+                step(c, jnp.minimum(n - c * sub, sub))
                 return carry
 
-            lax.fori_loop(0, full, full_body, 0)
-            pl.when(tail > 0)(lambda: step(full, tail))
+            lax.fori_loop(0, num_subs, body, 0)
 
-        def redo_body(c, carry, shared=False):
-            flags = redo_ref[0 if shared else c]
+        # A fast tile flags all its sub-chunks alike in row 0: one check (a
+        # pl.when on a vector reduction waits for the vector pipeline).
+        @pl.when(jnp.logical_not(fast) | (jnp.max(redo_ref[0]) > 0.0))
+        def redo():
+            def body(c, carry):
+                flags = redo_ref[jnp.where(fast, 0, c)]
 
-            @pl.when(jnp.max(flags) > 0.0)
-            def _():
-                exact_step(c, jnp.minimum(n - c * sub, sub), redo=flags[0:1] > 0.0)
-                mode_ref[0] = 1
+                @pl.when(jnp.max(flags) > 0.0)
+                def _():
+                    exact_step(c, jnp.minimum(n - c * sub, sub), redo=flags[0:1] > 0.0)
+                    mode_ref[0] = 1
 
-            return carry
+                return carry
 
-        # A fast tile flags all its sub-chunks alike: one check.
-        @pl.when(fast)
-        def _():
-            @pl.when(jnp.max(redo_ref[0]) > 0.0)
-            def _():
-                lax.fori_loop(
-                    0,
-                    (n + sub - 1) // sub,
-                    functools.partial(redo_body, shared=True),
-                    0,
-                )
-
-        @pl.when(jnp.logical_not(fast))
-        def _():
-            lax.fori_loop(0, full + (tail > 0).astype(jnp.int32), redo_body, 0)
+            lax.fori_loop(0, num_subs, body, 0)
 
         @pl.when(j == grid_width - 1)
         def end():

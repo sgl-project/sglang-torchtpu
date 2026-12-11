@@ -45,14 +45,16 @@ def _interpret_call(*args, **kwargs):
     return _PALLAS_CALL(*args, interpret=True, **kwargs)
 
 
-def _inputs(seq, prefix, target_kv, *, seed, key_ramp=None, prefix_ramp=None):
+def _inputs(
+    seq, prefix, target_kv, *, seed, key_ramp=None, key_step=None, prefix_ramp=None
+):
     """q ``[1, H, seq, 128]``, a two-rank prefix stack ``[2, H, prefix, 128]``
     and target k/v ``[1, H, target_kv, 128]``, float32 holding bf16 values.
 
     q and k take per-dim gains in [0.5, 6.5], the spread of the model's
     QK-norm weights; ``key_ramp`` (``prefix_ramp``) scales the target (prefix)
     keys from its first to its second value along the sequence, so later keys
-    dominate.
+    dominate; ``key_step = (row, gain)`` scales the target keys from ``row`` on.
     """
     rng = np.random.default_rng(seed)
     gain = np.exp(rng.uniform(np.log(0.5), np.log(6.5), (2, 128)))
@@ -63,6 +65,9 @@ def _inputs(seq, prefix, target_kv, *, seed, key_ramp=None, prefix_ramp=None):
     v = rng.standard_normal((1, _HEADS, target_kv, 128))
     if key_ramp is not None:
         k = k * np.linspace(*key_ramp, target_kv)[:, None]
+    if key_step is not None:
+        row, step_gain = key_step
+        k[:, :, row:] *= step_gain
     if prefix_ramp is not None:
         kp = kp * np.linspace(*prefix_ramp, prefix)[:, None]
     bf16 = lambda a: np.asarray(jnp.asarray(a, jnp.bfloat16), np.float32)  # noqa: E731
@@ -216,6 +221,19 @@ class TestLazySteps(CustomTestCase):
             target_real=2300,
             rtol=1e-2,
             key_ramp=(1.0, 8.0),
+        )
+
+    def test_overflow_past_the_first_sub_chunk(self):
+        # Keys 8x larger from the ragged block's second sub-chunk on: only
+        # sub-chunks after the first overflow and are redone.
+        self._check(
+            seq=2816,
+            prefix=512,
+            prefix_real=300,
+            target_kv=2816,
+            target_real=2810,
+            rtol=1e-2,
+            key_step=(2048 + 512, 8.0),
         )
 
 
