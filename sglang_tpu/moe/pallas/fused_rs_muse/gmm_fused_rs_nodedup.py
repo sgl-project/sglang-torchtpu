@@ -2953,12 +2953,14 @@ def kernel_main_fused_rs(
         and not fp8_direct_write
         and not eo_pair_enabled
     ):
-        if dims.size_m == 8192 and dims.size_group >= 16:
+        if dims.size_m == 4096 and ep_size <= 8:
+            _rchk_sz = 16
+        elif dims.size_m == 8192 and dims.size_group >= 16:
             _rchk_sz = 32
         elif dims.size_m == 16384:
             _rchk_sz = 32
         elif dims.size_m == 32768:
-            _rchk_sz = 32
+            _rchk_sz = 64 if ep_size <= 8 else 32
         elif dims.size_m == 65536:
             _rchk_sz = 32 if ep_size <= 8 else 64
 
@@ -6467,6 +6469,7 @@ def gmm_v2_fused_rs(
     _raw_sn_env = envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N.get()
     _m32k_sn128 = (
         size_m == 32768
+        and ep_size <= 8
         and _raw_sn_env == 256
         and tile_m == 256
         and int(envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS.get() or 0) == 4
@@ -6488,7 +6491,7 @@ def gmm_v2_fused_rs(
         and tile_n1 % (8 * 128) == 0
     )
     _sn_val = (
-        (1024 if _short_4k_sn1024 else 4096)
+        (256 if _short_4k_sn1024 else 4096)
         if _short_4k_sn
         else (
             128

@@ -1128,7 +1128,15 @@ def inner_kernel(
                     _pair_k = 1024
                     _pair_k_lhs = cfgs.fuse_act == "silu"
                 elif cfgs.dims.size_m == 32768:
-                    _pair_k = 2048 if cfgs.fuse_act == "silu" else 1024
+                    _pair_k = (
+                        4096
+                        if (cfgs.fuse_act == "silu" and ep_size <= 8)
+                        else (
+                            2048
+                            if (cfgs.fuse_act == "silu" or ep_size >= 16)
+                            else 1024
+                        )
+                    )
                     _pair_k_lhs = True
                     _pair_k_sub_m = True
                 elif cfgs.dims.size_m == 65536:
@@ -1433,7 +1441,7 @@ def inner_kernel(
                         acc_dtype=acc_ref.dtype,
                         prequant_lhs_scale_ref=prequant_lhs_scale_ref,
                         read_pq_lhs_slice_fn=_read_pq_lhs_slice,
-                        pack_k=1024 if ep_size >= 16 else 4096,
+                        pack_k=2048 if ep_size >= 16 else 1024,
                     )
                 acc_n = jnp.zeros((cfgs.tiles.tile_m, col_size), dtype=acc_ref.dtype)
                 k_step = q_block_size
@@ -1778,6 +1786,7 @@ def inner_kernel(
             _raw_sn_env = envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N.get()
             _m32k_sn128 = (
                 cfgs.dims.size_m == 32768
+                and ep_size <= 8
                 and cfgs.tiles.tile_m > 128
                 and _raw_sn_env == 256
                 and int(envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS.get() or 0) == 4
@@ -1796,7 +1805,7 @@ def inner_kernel(
                 == 0
             )
             prefill_strip_n = (
-                (1024 if _use_4k_scf32 else 4096)
+                (256 if _use_4k_scf32 else 4096)
                 if _short_4k_sn
                 else (
                     128
@@ -1876,11 +1885,24 @@ def inner_kernel(
                             and q_block_size >= cfgs.tiles.tile_k
                         )
                         _m32k_q512 = cfgs.dims.size_m == 32768 and rhs_qbs == 512
-                        _g1_tail_u = 8 if (_m32k_q512 or rhs_qbs >= 2048) else 0
+                        _m16k_ep16_q512 = (
+                            cfgs.dims.size_m == 16384
+                            and ep_size >= 16
+                            and rhs_qbs == 512
+                        )
+                        _g1_tail_u = (
+                            2
+                            if (_m32k_q512 or _m16k_ep16_q512)
+                            else (8 if rhs_qbs >= 2048 else 0)
+                        )
                         _g1_tm_ok = (
                             cfgs.tiles.tile_m > 128
                             if _m32k_q512
-                            else (cfgs.tiles.tile_m < 256)
+                            else (
+                                cfgs.tiles.tile_m == 128
+                                if _m16k_ep16_q512
+                                else (cfgs.tiles.tile_m < 256)
+                            )
                         )
                         _use_g1_u8_tail = (
                             _g1_tail_u > 0
@@ -2310,11 +2332,18 @@ def inner_kernel(
                         and q_block_size >= cfgs.tiles.tile_k
                         and w4a8_k_chain == 0
                     )
-                    _g2_tail_u = 8
+                    _m32k_g2_u = (
+                        cfgs.dims.size_m == 32768 and 128 < cfgs.tiles.tile_m <= 256
+                    )
+                    _m16k_ep16_g2_u = (
+                        cfgs.dims.size_m == 16384
+                        and ep_size >= 16
+                        and cfgs.tiles.tile_m == 128
+                    )
+                    _g2_tail_u = (4 if ep_size <= 8 else 2) if _m32k_g2_u else 2
                     if (
                         _fold_gs_pnw
-                        and cfgs.dims.size_m == 32768
-                        and 128 < cfgs.tiles.tile_m <= 256
+                        and (_m32k_g2_u or _m16k_ep16_g2_u)
                         and rhs_qbs == 512
                         and rhs_tile_n % (_g2_tail_u * strip_step) == 0
                     ):
