@@ -206,7 +206,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         *,
         target_candidates: bool,
     ) -> SampledDrafts:
-        """Sampled [pbs, gamma] drafts and their logits from the [pbs, width, H] block."""
+        """Sampled [pbs, gamma] drafts and their logits from the flat [pbs * width, H] block."""
         sampling = DraftSampling(
             temperatures=temperatures,
             top_ks=top_ks,
@@ -523,7 +523,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         rows: VerifyRows,
         verify_input: TpuSpecVerifyInput,
     ) -> tuple[torch.Tensor, torch.Tensor, DraftLattice | None]:
-        """The block's [pbs, width, H] draft hidden, greedy [pbs, gamma] drafts and lattice."""
+        """The block's flat [pbs * width, H] draft hidden, greedy [pbs, gamma] drafts and lattice."""
         padded_bs = state.seq_lens.shape[0]
         width = self._draft_block_width
         inputs = build_draft_block_inputs(
@@ -551,11 +551,8 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         draft_tokens = logits_output.next_draft_tokens
         if hidden is None or draft_tokens is None:
             raise RuntimeError("Draft forward returned no hidden or draft tokens.")
-        return (
-            hidden.view(padded_bs, width, -1),
-            draft_tokens,
-            logits_output.next_draft_lattice,
-        )
+        # Flat: a view fed to a compiled sampler costs an eager as_strided per step.
+        return hidden, draft_tokens, logits_output.next_draft_lattice
 
     def _bucket_sizes(self) -> tuple[int, ...]:
         compile_policy = self.target_worker.model_runner.compile_policy
@@ -607,19 +604,15 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                     )
 
     def _warmup_draft_sampling(self) -> None:
-        """The eager sampled-draft chain, plus step's verify-token cat and logits cast."""
+        """The sampled-draft path at every batch bucket, plus step's verify-token cat and logits cast."""
         hidden_size = self._draft_runner.model_config.hidden_size
         with torch.no_grad():
             for padded_bs in self._bucket_sizes():
                 # Materialized like the draft graph's flat hidden output.
-                block_hidden = (
-                    torch.zeros(
-                        (padded_bs * self._draft_block_width, hidden_size),
-                        dtype=self._draft_runner.dtype,
-                    )
-                    .to(self.device)
-                    .view(padded_bs, self._draft_block_width, -1)
-                )
+                block_hidden = torch.zeros(
+                    (padded_bs * self._draft_block_width, hidden_size),
+                    dtype=self._draft_runner.dtype,
+                ).to(self.device)
                 bonus_tokens = torch.zeros(
                     (padded_bs,), dtype=torch.int64, device=self.device
                 )

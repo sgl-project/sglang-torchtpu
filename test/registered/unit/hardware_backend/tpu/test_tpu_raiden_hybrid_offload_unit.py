@@ -619,6 +619,7 @@ class TestSplitDsaAndStateOffload(CustomTestCase):
             hicache_io_backend="raiden",
             hicache_size=0,
             hicache_ratio=2,
+            hicache_state_ratio=None,
             hicache_mem_layout="page_first_fused",
             hicache_write_policy="write_through",
             hicache_host_memory_mode=None,
@@ -685,6 +686,31 @@ class TestSplitDsaAndStateOffload(CustomTestCase):
         )
         # Transfer layer 4 (after layers 0-3) is the draft, host layer 2.
         self.assertEqual(kv_entry.layer_mapper(4), 2)
+
+    def test_state_host_ratio_overrides_hicache_ratio(self):
+        """--hicache-state-ratio sizes the recurrent-state host pool on its
+        own, so host RAM can go to states or KV pages."""
+        from sglang_tpu import hybrid_linear_hicache
+
+        pool = object()
+        for state_ratio, expected in ((None, 2), (3.5, 3.5)):
+            memory = SimpleNamespace(
+                hicache_io_backend="raiden",
+                hicache_ratio=2,
+                hicache_state_ratio=state_ratio,
+                hicache_size=0,
+            )
+            with (
+                self.subTest(state_ratio=state_ratio),
+                patch.object(hybrid_linear_hicache, "get_memory", return_value=memory),
+                patch("sglang_tpu.kv_pool_host.tpu_dma_mamba_pool_host_cls") as cls,
+            ):
+                hybrid_linear_hicache.TpuDmaMambaStrategy().mamba_host_pool_fn(
+                    mamba_pool=pool, host_size=0
+                )
+            cls.return_value.assert_called_once_with(
+                pool, expected, 0, sync_fixed_size=False
+            )
 
     def test_split_pool_host_sizing_matches_its_allocation(self):
         """A host page holds every DSA buffer needed on reload (NoPE, RoPE,

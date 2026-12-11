@@ -1223,9 +1223,15 @@ def build_mamba_host_pool(
         (draft_info,) = draft_pool.get_device_pool_infos()
         draft_info.buffer_info.validate(layer_ids=draft_info.layer_ids)
         draft_buffer_infos.append(draft_info.buffer_info)
+    memory = get_memory()
+    state_ratio = (
+        memory.hicache_ratio
+        if memory.hicache_state_ratio is None
+        else memory.hicache_state_ratio
+    )
     return MambaPoolHost(
         pool_info.buffer_info,
-        get_memory().hicache_ratio,
+        state_ratio,
         host_size,
         device_capacity=_device_capacity_tokens(mamba_pool),
         mtp_draft_buffer_infos=draft_buffer_infos,
