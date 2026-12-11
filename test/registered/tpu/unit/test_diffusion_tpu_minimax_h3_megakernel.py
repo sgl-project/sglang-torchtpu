@@ -39,6 +39,12 @@ from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (  # noqa: E402
     MiniMaxH3DiTArchConfig,
     MiniMaxH3DiTConfig,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
+    MiniMaxH3PipelineConfig,
+)
+from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3_image import (
+    MiniMaxH3ImagePipelineConfig,
+)
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     maybe_init_distributed_environment_and_model_parallel,
     model_parallel_is_initialized,
@@ -2140,6 +2146,7 @@ class TestMegakernelOptions(CustomTestCase):
                             vouch_margin=hook.VOUCH_MARGIN,
                             levers=frozenset(levers),
                             tiling_overrides=bounds_,
+                            span_q_tiles=False,
                             trace=0,
                         ),
                     ),
@@ -2149,6 +2156,36 @@ class TestMegakernelOptions(CustomTestCase):
                 traced = dataclasses.replace(options, trace=2)
                 self.assertEqual(hook._op_for(config, devices, traced)[1]["trace"], 2)
                 self.assertEqual(build.call_count, 2)
+
+    def test_only_the_image_pipeline_spans_query_tiles(self):
+        # Spanning query tiles change rounding: the flag, off by default,
+        # reaches the op on the image pipeline only. A video server warns and
+        # keeps its op, with or without the static structure.
+        op = op_module()
+        config = pack.config_from_arch(MiniMaxH3DiTArchConfig(), 50)
+        flag = tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_IMAGE_SPAN_Q_TILES
+        image, video = MiniMaxH3ImagePipelineConfig(), MiniMaxH3PipelineConfig()
+        for on, pipeline_config, structured, want in (
+            (True, image, False, True),
+            (False, image, False, False),
+            (True, video, False, False),
+            (True, video, True, False),
+        ):
+            server_args = SimpleNamespace(pipeline_config=pipeline_config)
+            with (
+                self.subTest(on=on, structured=structured, want=want),
+                _flags(structured=structured),
+                flag.override(on),
+                patch(_GLOBAL_SERVER_ARGS, server_args),
+                patch.dict(hook._OPS, clear=True),
+                patch.object(op, "build_stack_op") as build,
+                patch.object(hook.logger, "warning") as warning,
+            ):
+                options = hook.read_options()
+                hook._op_for(config, 8, options)
+                self.assertIs(options.span_q_tiles, want)
+                self.assertIs(build.call_args.kwargs["span_q_tiles"], want)
+                self.assertEqual(warning.called, on and pipeline_config is video)
 
     def test_enable_logs_the_options(self):
         # enable with the newest 4-chip flags: the op, the stack and the

@@ -229,6 +229,11 @@ class TpuEnvs:
     # max: rounding moves with them (a failed step still recomputes with the
     # proven layers only). Without SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH: a no-op.
     SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH = EnvBool(False)
+    # H3 megakernel, MiniMax-H3-Image servers only (a video server warns and
+    # ignores it): phase B query tiles of 2, 4 or 8 devices' rows when a
+    # request's rows a device are few (1K and 2K: 2,560 for 640 a device; 4K's
+    # 2,304 stay one device's). Changes rounding, and so the image of a seed.
+    SGLANG_TPU_OPT_H3_MEGAKERNEL_IMAGE_SPAN_Q_TILES = EnvBool(False)
     # H3 megakernel tiling of the static-structure calls (with
     # SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE): Tiling bounds over each
     # call's own tiling (minimax_h3/megakernel/op.py structured_tiling), name=value

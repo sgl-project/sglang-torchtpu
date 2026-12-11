@@ -1036,8 +1036,14 @@ def _kernel(
         )
         q_tiles = rows * devices // block_q
         # A tile that does not divide a device's rows crosses one boundary, at
-        # its middle (tl.Tiling.fit): its output goes out in two halves.
-        pieces = 1 if rows % block_q == 0 else 2
+        # its middle (tl.Tiling.fit): its output goes out in two halves; a tile
+        # of several devices' whole rows (span_q_tiles), one piece a device.
+        if rows % block_q == 0:
+            pieces = 1
+        elif block_q % rows == 0:
+            pieces = block_q // rows
+        else:
+            pieces = 2
         unit = block_q // pieces
         kv_tiles = -(-rows * devices // block_kv)
         real_tiles = (used + block_kv - 1) // block_kv
