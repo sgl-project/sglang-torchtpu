@@ -7,8 +7,12 @@ between index layers are the segments (l2_mk_program.plain_segments). Index
 layers stay unfused. With the flag on, the decoder's
 ``forward_hc_pre_from_prev`` of a segment's first layer runs the whole segment:
 
-- entry: the incoming state is materialized (residual, pre); the call starts
-  with the identity seam (y = 0, post = 0, comb = I);
+- entry: the boundary at the end of the preceding index layer already ran the
+  first layer's K-9 seam and qa epilogue (G-B-lite, SGLANG_TPU_DSV41_MHC_QA_EPILOGUE
+  with QA_KV_ROPE): the first call takes its residual, gate triplet and
+  (q_lora, kv) and starts at wq_b (``enter="residual"``). Without them (other
+  boundary paths) it enters with the identity seam (y = 0, post = 0, comb = I)
+  and the kernel recomputes that seam;
 - calls: one op per segment ("segment") or per layer ("layer"), each one
   program (l2_mk_program: the kernel, then the local writer of the new SWA rows
   into the donated pools); the caller copies the new pools back, as the unfused
@@ -17,6 +21,16 @@ layers stay unfused. With the flag on, the decoder's
   fails loudly); the last one closes the pending (y, post, comb, pre) with the
   serving MoE post (``deepseek_v4_mhc.run_moe_post`` with its next boundary),
   exactly as the unfused layer ends.
+
+Load time (``prepare``, AFTER every other postprocess_weights hook, so after the
+expert-layout router permutation): per call, one f32 slab of its layers' small
+tensors (norms, per-channel scales, sinks, mHC scale / base, router bias) on
+the call's first layer, and for a multi-layer call its layers' routed-expert
+tables stacked on the expert axis (an extra copy: ~1.17 GB per layer per
+device; the boot line logs the total). Both are plain tensor attributes, so
+the direct tracer lifts them as inputs; the slab is refreshed in place after
+weight updates. Per call the op takes the serving router weight as is, the
+slab, the tables and n_live (the forward's MoE row bound).
 
 Engages only with attention TP 8, attention DP 1, the local EP4 expert loop,
 TPU7x and verify rows 6/12/18/24 (boot: ``site=l2_verify_mk used=...``); per
@@ -52,6 +66,10 @@ _OP_LOCK = Lock()
 _PROGRAMS: dict = {}
 _STATICS: dict = {}  # layer ids of one call -> SegmentStatic
 _SEGMENT_REASON: dict = {}  # segment -> structural reason or None (cached)
+# Load-time buffers (plain tensor attributes of a call's first layer).
+_SLAB_ATTR = "_tpu_dsv41_l2_mk_slab"
+_TABLE_ATTRS = tuple(f"_tpu_dsv41_l2_mk_{name}" for name in prog.EXPERT_TABLES)
+_BUILT: list = []  # layer ids of every call whose buffers were built
 # id(stand-in HcState) -> (the stand-in, _Pending). HcState takes no weak
 # reference; a new segment drops what an aborted forward left behind.
 _STAND_INS: dict = {}
@@ -68,6 +86,7 @@ class Plan(msgspec.Struct, frozen=True):
     loop_max_rows: int
     topk: int
     moe_tp: int
+    knobs: tuple = ()  # l2_mk_program.parse_knobs
 
 
 class _Pending(NamedTuple):
@@ -149,6 +168,7 @@ def build_plan(config, *, current_mode: str) -> Plan:
         loop_max_rows=local_expert_moe._loop_max_rows(),
         topk=int(config.num_experts_per_tok),
         moe_tp=parallel.tp_size // parallel.moe_ep_size,
+        knobs=prog.parse_knobs(tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_KNOBS.get()),
     )
 
 
@@ -170,21 +190,168 @@ def prepare(result, model, target_device):
     twoshot_all_reduce._mesh_rank(prog.WORLD)
     twoshot_all_reduce._ensure_rank_tensors()
     _register_op()
+    built, stacked_bytes = build_buffers(model.model, plan)
     _PLAN[:] = [plan]
     _MODEL[:] = [weakref.ref(model.model)]
     logger.info(
-        "[dsv41] site=%s used=True mode=%s kernel=%s writer=%s segments=%s",
+        "[dsv41] site=%s used=True mode=%s kernel=%s writer=%s segments=%s "
+        "buffers=%s stacked_experts_gib=%.2f knobs=%s",
         SITE,
         plan.mode,
         plan.kernel,
         plan.writer,
         ",".join(prog.segment_name(s) for s in plan.segments if _allowed(plan, s)),
+        ",".join(prog.segment_name(s) for s in built) or "none",
+        stacked_bytes / 2**30,
+        ",".join(f"{k}={v}" for k, v in plan.knobs) or "default",
     )
     return result
 
 
 def _allowed(plan: Plan, segment: tuple) -> bool:
     return plan.allowed is None or (segment[0], segment[-1]) in plan.allowed
+
+
+# --------------------------------------------------------------------------- #
+# Load-time buffers: the small-tensor slab and the stacked expert tables.
+# --------------------------------------------------------------------------- #
+def slab_rows(layers) -> torch.Tensor:
+    """[L, SMALL_LANES] f32 on the host: each layer's small tensors at
+    l2_mk_program.SMALL_LAYOUT (kernels/l2_mk_segment.small_slab's layout; bf16
+    norms widen exactly, [N, 1] scales flatten)."""
+    out = torch.zeros((len(layers), prog.SMALL_LANES), dtype=torch.float32)
+    for row, layer in enumerate(layers):
+        named = dict(zip(prog.LAYER_WEIGHTS + prog.EXPERT_TABLES, layer_weights(layer)))
+        for name, (offset, n) in prog.SMALL_LAYOUT.items():
+            value = named[name].detach().to("cpu").reshape(-1).to(torch.float32)
+            if value.numel() != n:
+                raise ValueError(
+                    f"L2 verify megakernel slab: {name} of layer {layer.layer_id} has "
+                    f"{value.numel()} elements, expected {n}"
+                )
+            out[row, offset : offset + n] = value
+    return out
+
+
+def _upload(host: torch.Tensor, device: torch.device) -> torch.Tensor:
+    out = host.to(device)
+    if device.type != "cpu":
+        torch.accelerator.synchronize()  # a leaf device buffer before any trace
+    return out
+
+
+def stack_tables(layers) -> list:
+    """The layers' local expert tables (w1, w2, s1, s2) stacked on dim 0, layer
+    l's rows at l * rows (the kernel's ``experts_stacked``). Staged on the host
+    and uploaded as leaf buffers, as Muse stacks its expert groups (a lazy device
+    concatenation would stay bound to its sources); FP4 goes through uint8."""
+    from sglang_tpu.models.deepseek_v41 import local_expert_moe as lem
+
+    out = []
+    for attr in (lem.W1, lem.W2, lem.W1_SCALE, lem.W2_SCALE):
+        parts = [getattr(layer.mlp.experts, attr) for layer in layers]
+        first = parts[0]
+        if any(p.shape != first.shape or p.dtype != first.dtype for p in parts):
+            raise ValueError(f"L2 verify megakernel: {attr} differs across layers")
+        raw = first.dtype == torch.float4_e2m1fn_x2
+        rows = first.shape[0]
+        host = torch.empty(
+            (len(parts) * rows, *first.shape[1:]),
+            dtype=torch.uint8 if raw else first.dtype,
+            device="cpu",
+        )
+        for i, part in enumerate(parts):
+            host[i * rows : (i + 1) * rows].copy_(
+                (part.view(torch.uint8) if raw else part).to("cpu")
+            )
+        out.append(_upload(host.view(first.dtype) if raw else host, first.device))
+        del host
+    return out
+
+
+def _buffer_reason(model, segment: tuple) -> Optional[str]:
+    """The per-layer gate of ``segment`` (no forward state): None when its load
+    buffers are worth building."""
+    layers = [model.layers[i] for i in segment]
+    for position, layer in enumerate(layers):
+        why = _layer_reason(layer)
+        if why is None and position and layer.engram is not None:
+            why = "engram"
+        if why is not None:
+            return f"{why}@{layer.layer_id}"
+    if len({layer.self_attn.compress_ratio for layer in layers}) != 1:
+        return "ratios"
+    return None
+
+
+def build_buffers(model, plan: Plan) -> tuple:
+    """Per call of every allowed segment the gate admits: the slab on its first
+    layer and, for a multi-layer call, the stacked expert tables. Returns
+    (segments built, stacked bytes per device)."""
+    built, units, stacked = [], [], 0
+    for segment in plan.segments:
+        if not _allowed(plan, segment):
+            continue
+        why = _buffer_reason(model, segment)
+        if why is not None:
+            logger.info(
+                "[dsv41] site=%s segment=%s buffers=False why=%s",
+                SITE,
+                prog.segment_name(segment),
+                why,
+            )
+            continue
+        for unit in prog.calls(segment, plan.mode):
+            layers = [model.layers[i] for i in unit]
+            first = layers[0]
+            device = first.input_layernorm.weight.device
+            setattr(first, _SLAB_ATTR, _upload(slab_rows(layers), device))
+            if len(unit) > 1:
+                tables = stack_tables(layers)
+                for attr, table in zip(_TABLE_ATTRS, tables, strict=True):
+                    setattr(first, attr, table)
+                stacked += sum(t.numel() * t.element_size() for t in tables)
+            units.append(unit)
+        built.append(segment)
+    _BUILT[:] = units
+    return built, stacked
+
+
+def refresh_buffers(*_args, **_kwargs) -> None:
+    """After a weight update or reset: rewrite every slab in place (compiled
+    graphs read it by path). The stacked expert tables copy the local expert
+    tables, which local_expert_moe converts once at load, so they stay."""
+    model = _MODEL[0]() if _MODEL else None
+    if model is None:
+        return
+    for unit in _BUILT:
+        slab = getattr(model.layers[unit[0]], _SLAB_ATTR)
+        slab.copy_(slab_rows([model.layers[i] for i in unit]).to(slab.device))
+
+
+def call_buffers(model, layer_ids: tuple) -> list:
+    """[slab, w1, w2, s1, s2] of the call over ``layer_ids``, read per call from
+    the layer attributes (the direct tracer lifts them by path)."""
+    from sglang_tpu.models.deepseek_v41 import local_expert_moe as lem
+
+    first = model.layers[layer_ids[0]]
+    if len(layer_ids) > 1:
+        tables = [getattr(first, attr) for attr in _TABLE_ATTRS]
+    else:
+        experts = first.mlp.experts
+        tables = [
+            getattr(experts, a) for a in (lem.W1, lem.W2, lem.W1_SCALE, lem.W2_SCALE)
+        ]
+    return [getattr(first, _SLAB_ATTR), *tables]
+
+
+def _buffers_reason(plan: Plan, model, segment: tuple) -> Optional[str]:
+    for unit in prog.calls(segment, plan.mode):
+        first = model.layers[unit[0]]
+        names = (_SLAB_ATTR, *_TABLE_ATTRS) if len(unit) > 1 else (_SLAB_ATTR,)
+        if any(getattr(first, name, None) is None for name in names):
+            return f"no_buffers@{unit[0]}"
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -230,14 +397,16 @@ def _try_segment(plan: Plan, layer, state, forward_batch):
         int(state.residual.shape[0]) if isinstance(state.streams, torch.Tensor) else 0
     )
     why = _call_reason(plan, segment, state, forward_batch, rows)
-    _log(segment, rows, why)
     if why is not None:
+        _log(segment, rows, why)
         return None
-    return _run(plan, segment, state, forward_batch)
+    enter, entry = _entry(state)
+    _log(segment, rows, None, enter)
+    return _run(plan, segment, state, forward_batch, enter, entry)
 
 
-def _log(segment: tuple, rows: int, why: Optional[str]) -> None:
-    key = (segment, rows, why)
+def _log(segment: tuple, rows: int, why: Optional[str], enter: str = "") -> None:
+    key = (segment, rows, why, enter)
     if key not in _LOGGED:
         _LOGGED.add(key)
         logger.info(
@@ -246,7 +415,7 @@ def _log(segment: tuple, rows: int, why: Optional[str]) -> None:
             prog.segment_name(segment),
             rows,
             why is None,
-            "" if why is None else f" why={why}",
+            f" entry={enter}" if why is None else f" why={why}",
         )
 
 
@@ -266,7 +435,7 @@ def _call_reason(plan: Plan, segment, state, forward_batch, rows: int):
     if is_batch_invariant_mode_enabled():
         return "batch_invariant"
     model = _MODEL[0]()
-    why = segment_reason(model, segment)
+    why = segment_reason(model, segment) or _buffers_reason(plan, model, segment)
     if why is not None:
         return why
     return _forward_reason(model, segment, forward_batch, rows)
@@ -460,6 +629,13 @@ def layer_weights(layer) -> list:
     ]
 
 
+def big_weights(layer) -> list:
+    """The layer's live large weights in l2_mk_program.BIG_WEIGHTS order, as
+    stored (the router weight as nn.Linear's [384, 5120])."""
+    named = dict(zip(prog.LAYER_WEIGHTS + prog.EXPERT_TABLES, layer_weights(layer)))
+    return [named[name] for name in prog.BIG_WEIGHTS]
+
+
 def _constants(layer) -> tuple:
     """(sm_scale, rms_eps, hc_eps, sinkhorn, norm_eps, qa_eps, logical_inter)."""
     from sglang_tpu.models.deepseek_v41 import local_expert_moe
@@ -483,8 +659,8 @@ def _rope_table(layer) -> torch.Tensor:
     return rope_table(layer.self_attn.freqs_cis)
 
 
-def _static(plan: Plan, model, layer_ids: tuple) -> prog.SegmentStatic:
-    static = _STATICS.get(layer_ids)
+def _static(plan: Plan, model, layer_ids: tuple, enter: str) -> prog.SegmentStatic:
+    static = _STATICS.get((layer_ids, enter))
     if static is None:
         layer = model.layers[layer_ids[0]]
         sm_scale, rms_eps, hc_eps, sinkhorn, norm_eps, qa_eps, logical = _constants(
@@ -505,8 +681,11 @@ def _static(plan: Plan, model, layer_ids: tuple) -> prog.SegmentStatic:
             moe_tp=plan.moe_tp,
             kernel=plan.kernel,
             writer=plan.writer,
+            enter=enter,
+            stacked=len(layer_ids) > 1,
+            knobs=plan.knobs if plan.kernel == _KERNEL else (),
         )
-        _STATICS[layer_ids] = static
+        _STATICS[(layer_ids, enter)] = static
     return static
 
 
@@ -524,11 +703,44 @@ def _identity_seam(residual: torch.Tensor):
     )
 
 
+def _entry(state) -> tuple:
+    """(enter, the entry operands) of the segment's first call.
+
+    "residual": the boundary into this layer was the G-B-lite chain
+    (qa_chain_op.try_boundary_qa) with kv RoPE in its epilogue: it stashed
+    (q_lora, kv) under the normed input and put this layer's attention gates in
+    ``state.stats``; the kernel takes those and skips the first K-9. Otherwise
+    "pending_y" with the identity seam over the materialized residual (any
+    stash is dropped: the kernel's K-9 recomputes it)."""
+    from sglang.srt.models import deepseek_v4_mhc as mhc
+    from sglang_tpu.models.deepseek_v41.qa_chain_op import take_precomputed
+
+    taken = None
+    if isinstance(state.input, mhc.HcNormed):
+        taken = take_precomputed(state.input.rows, with_rope=True)
+    rows = state.residual.shape[0]
+    if taken is not None and taken[2] and state.stats is not None:
+        pre, post, comb = state.stats
+        q_lora, kv, _ = taken
+        mult = prog.MULT
+        if (
+            tuple(post.shape) == (rows, mult)
+            and tuple(comb.shape) == (rows, mult, mult)
+            and tuple(pre.shape) == (rows, mult)
+            and tuple(kv.shape) == (rows, prog.HEAD_DIM)
+            and q_lora.shape[0] == rows
+        ):
+            return "residual", dict(post=post, comb=comb, pre=pre, q_lora=q_lora, kv=kv)
+    y, post, comb = _identity_seam(state.residual)
+    return "pending_y", dict(y=y, post=post, comb=comb, pre=state.pre)
+
+
 def _step_inputs(model, segment: tuple, forward_batch):
     """The forward's operands every call of the segment shares, and the gathered
     group it consumes (released after its last reader, as _attend_main does)."""
     from sglang.srt.model_executor.forward_context import get_attn_backend
     from sglang_tpu import twoshot_all_reduce
+    from sglang_tpu.models.deepseek_v41 import local_expert_moe
 
     backend = get_attn_backend()
     md = backend.get_or_create_metadata(forward_batch)
@@ -539,6 +751,11 @@ def _step_inputs(model, segment: tuple, forward_batch):
         md.gathered_main.pop(first)
     table = _rope_table(model.layers[segment[0]])
     i32 = torch.int32
+    # The real verify rows: the forward's MoE row bound (what the unfused
+    # LOCAL_EXPERT_LIVE_ROWS path masks with), else csa2's starts[-1].
+    live = local_expert_moe._moe_row_bound()
+    if live is None:
+        live = md.query_start_loc[-1:]
     step = {
         "rank": twoshot_all_reduce._rank_tensor(words.device),
         "positions": md.positions.to(i32),
@@ -550,52 +767,55 @@ def _step_inputs(model, segment: tuple, forward_batch):
         "main_scales": scales,
         "main_counts": counts.to(i32),
         "swa_records": md.swa_write_records.to(i32),
+        "n_live": live.reshape(1).to(i32),
     }
     return step, backend.token_to_kv_pool
 
 
-def _run(plan: Plan, segment: tuple, state, forward_batch):
-    from sglang.srt.models import deepseek_v4_mhc as mhc
-    from sglang_tpu.models.deepseek_v41.qa_chain_op import take_precomputed
-
+def _run(plan: Plan, segment: tuple, state, forward_batch, enter: str, entry: dict):
     model = _MODEL[0]()
     _STAND_INS.clear()
-    residual, pre = state.residual, state.pre
-    if isinstance(state.input, mhc.HcNormed):
-        # The boundary's qa epilogue ran for this layer; the kernel redoes it.
-        take_precomputed(state.input.rows)
+    residual = state.residual
     state.release()
     shared, pool = _step_inputs(model, segment, forward_batch)
     rows = residual.shape[0]
-    y, post, comb = _identity_seam(residual)
-    flat = residual.flatten(1)
-    for layer_ids in prog.calls(segment, plan.mode):
+    carried = dict(entry, residual=residual.flatten(1))
+    for index, layer_ids in enumerate(prog.calls(segment, plan.mode)):
         y, flat, post, comb, pre = _call(
-            plan, model, layer_ids, shared, pool, (y, flat, post, comb, pre)
+            plan,
+            model,
+            layer_ids,
+            enter if index == 0 else "pending_y",
+            shared,
+            pool,
+            carried,
         )
+        carried = dict(y=y, residual=flat, post=post, comb=comb, pre=pre)
     pending = _Pending(
         next_layer=segment[0] + 1,
         last_layer=segment[-1],
-        y=y,
-        residual=flat.view(rows, prog.MULT, prog.HIDDEN),
-        post=post,
-        comb=comb,
-        pre=pre,
+        y=carried["y"],
+        residual=carried["residual"].view(rows, prog.MULT, prog.HIDDEN),
+        post=carried["post"],
+        comb=carried["comb"],
+        pre=carried["pre"],
     )
     if len(segment) == 1:
         return _close(model.layers[segment[0]], pending)
     return _stand_in(pending)
 
 
-def _call(plan: Plan, model, layer_ids: tuple, shared: dict, pool, seam: tuple):
+def _call(
+    plan: Plan, model, layer_ids: tuple, enter: str, shared: dict, pool, state: dict
+):
     """One op call over ``layer_ids``; writes the new SWA pages back."""
-    static = _static(plan, model, layer_ids)
-    y, residual, post, comb, pre = seam
-    by_name = dict(shared, y=y, residual=residual, post=post, comb=comb, pre=pre)
-    step = [by_name[name] for name in prog.STEP_OPERANDS]
-    weights = [t for i in layer_ids for t in layer_weights(model.layers[i])]
+    _static(plan, model, layer_ids, enter)
+    by_name = dict(shared, **state)
+    step = [by_name[name] for name in prog.step_names(enter)]
+    weights = [t for i in layer_ids for t in big_weights(model.layers[i])]
+    weights += call_buffers(model, layer_ids)
     pages = [pool.get_swa_pages(i) for i in layer_ids]
-    outs = _op()(step, weights, pages, list(layer_ids))
+    outs = _op()(step, weights, pages, list(layer_ids), enter)
     for page, new in zip(pages, outs[len(prog.OUTPUTS) :], strict=True):
         page.copy_(new)
     return tuple(outs[: len(prog.OUTPUTS)])
@@ -650,13 +870,13 @@ def _close(layer, pending: _Pending):
 # --------------------------------------------------------------------------- #
 # The op and its programs.
 # --------------------------------------------------------------------------- #
-def _fake_outputs(step: list, pools: list) -> list:
-    by_name = dict(zip(prog.STEP_OPERANDS, step))
+def _fake_outputs(step: list, pools: list, enter: str) -> list:
+    by_name = dict(zip(prog.step_names(enter), step, strict=True))
     residual, post, comb, pre = (
         by_name[n] for n in ("residual", "post", "comb", "pre")
     )
     return [
-        torch.empty_like(by_name["y"]),
+        residual.new_empty((residual.shape[0], prog.HIDDEN)),
         torch.empty_like(residual),
         torch.empty_like(post),
         torch.empty_like(comb),
@@ -666,8 +886,8 @@ def _fake_outputs(step: list, pools: list) -> list:
 
 
 def _register_op() -> None:
-    """One generic op: the layer ids select the static config, the operand
-    shapes (rows bucket, requests, pages) the compiled variant."""
+    """One generic op: the layer ids and the entry select the static config,
+    the operand shapes (rows bucket, requests, pages) the compiled variant."""
     if _OP:
         return
     with _OP_LOCK:
@@ -680,17 +900,18 @@ def _register_op() -> None:
             weights: list[torch.Tensor],
             pools: list[torch.Tensor],
             layers: list[int],
+            enter: str,
         ) -> list[torch.Tensor]:
             from sglang_tpu.pallas_export import tpu_info_for_cpu_export
 
-            program = _program(_STATICS[tuple(layers)])
+            program = _program(_STATICS[(tuple(layers), enter)])
             with tpu_info_for_cpu_export():
                 outs = program(*step, *weights, *pools)
             return list(outs)
 
         @op.register_fake
-        def _(step, weights, pools, layers):
-            return _fake_outputs(step, pools)
+        def _(step, weights, pools, layers, enter):
+            return _fake_outputs(step, pools, enter)
 
         _OP.append(op)
 
@@ -762,4 +983,15 @@ def hook_specs() -> list:
             forward_layer,
             HookType.AROUND,
         ),
+        # The slab copies small weights: rewrite it where the packed mHC
+        # buffers are refreshed (online loads, raw updates, weight-check reset).
+        *((target, refresh_buffers, HookType.AFTER) for target in REFRESH_TARGETS),
     ]
+
+
+REFRESH_TARGETS = (
+    "sglang.srt.models.deepseek_v4.DeepseekV4ForCausalLM.post_load_weights",
+    "sglang.srt.model_executor.model_runner_components.weight_updater"
+    "._model_load_weights_direct",
+    "sglang.srt.model_executor.weight_checker.WeightChecker._reset_tensors",
+)

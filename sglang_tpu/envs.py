@@ -1440,6 +1440,12 @@ class TpuEnvs:
     # "xla" (an XLA scatter into the donated pools) or "sparsecore" (the unfused
     # path's write_swa_pages with one publish plan for the segment).
     SGLANG_TPU_DSV41_L2_VERIFY_MK_WRITER = EnvStr("xla")
+    # The segment kernel's knobs (kernels/l2_mk_segment.DEFAULT_CFG) as
+    # "name=int,...", e.g. "mk_strided=0,mk_vmem_mib=62": the Mosaic-compile
+    # fallbacks (mk_strided=0 row copies, mk_layer_loop=0 unrolled layers,
+    # mk_vmem_mib scoped VMEM limit) and the prefetch / ring-depth variants.
+    # Empty = the kernel's defaults. Not read by the stub.
+    SGLANG_TPU_DSV41_L2_VERIFY_MK_KNOBS = EnvStr("")
     # Under the TP8 layout: bind each attention layer's local sink
     # also as an f32 (1, heads) row buffer, which csa2 takes as is and turns into its
     # (heads, 1) column inside the kernel, instead of slicing the padded per-rank sink

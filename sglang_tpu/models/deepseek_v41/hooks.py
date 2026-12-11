@@ -106,11 +106,15 @@ l2_verify_mk.prepare, l2_verify_mk.forward_layer
   Why: the Layout-2 verify megakernel replaces a run of plain decoder layers;
        core's layer loop calls each layer's forward_hc_pre_from_prev and has no
        seam to run several layers as one call.
-  How: AFTER DefaultModelLoader.postprocess_weights checks the boot gate and
-       registers the op; AROUND NonCudaDecoderMixin.forward_hc_pre_from_prev
-       runs the segment at its first layer, passes a stand-in state through
-       its later layers and closes it with core's run_moe_post at the last.
-       Every other call keeps the original.
+  How: AFTER DefaultModelLoader.postprocess_weights (registered last, after
+       the hooks that rewrite weights there) checks the boot gate, registers
+       the op and builds the load-time slab / stacked expert tables;
+       AROUND NonCudaDecoderMixin.forward_hc_pre_from_prev runs the segment at
+       its first layer (entering after the boundary's qa epilogue when it
+       ran), passes a stand-in state through its later layers and closes it
+       with core's run_moe_post at the last; AFTER post_load_weights /
+       _model_load_weights_direct / WeightChecker._reset_tensors rewrites the
+       slab. Every other call keeps the original.
   Upstream PR or issue: not filed (TPU-only kernel integration).
   Remove when: the decoder loop dispatches layer ranges through a platform
        interface, or the megakernel ladder is dropped.
@@ -2072,7 +2076,6 @@ def hook_specs():
         *tp8_wo_a_hook_specs(),
         *_engram_release_hook_specs(),
         *_layer_split_hook_specs(),
-        *_l2_verify_mk_hook_specs(),
         *engram_columns_hook_specs(),
         *engram_tp8_split_hook_specs(),
         *engram_prefill_gate_hook_specs(),
@@ -2084,4 +2087,8 @@ def hook_specs():
         *attention_tp.hook_specs(),
         *fused_ep_hook_specs(),
         *local_expert_layout_hook_specs(),
+        # Last: AFTER hooks run in registration order, and its prepare copies
+        # weights (router bias, sink rows, scales) that the hooks above rewrite
+        # after postprocess_weights (the expert-layout router permutation).
+        *_l2_verify_mk_hook_specs(),
     ]

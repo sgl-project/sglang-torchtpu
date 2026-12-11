@@ -1,10 +1,14 @@
 """SGLANG_TPU_DSV41_L2_VERIFY_MK (l2_verify_mk, l2_mk_program, kernels/l2_mk_writer,
-kernels/l2_mk_unfused): off by default with no hook registered; engages only under
-the planner's conditions; splits the 40 layers into the 9 plain segments between
-the index layers; runs a segment at its first layer and closes it with the serving
-MoE post at its last; its local writer updates the SWA pages bit for bit as the
-unfused publish; and its program exports for TPU on 8 CPU devices with the
-unfused-chain stub."""
+kernels/l2_mk_unfused, kernels/l2_mk_segment): off by default with no hook
+registered; engages only under the planner's conditions; splits the 40 layers into
+the 9 plain segments between the index layers; builds the load-time slab and
+stacked expert tables after the hooks that rewrite weights; runs a segment at its
+first layer (after the boundary's qa epilogue, else through the identity seam) and
+closes it with the serving MoE post at its last; its local writer updates the SWA
+pages bit for bit as the unfused publish; its program exports for TPU on 8 CPU
+devices with the stub and with the segment kernel (segment 3-7, rows 6/12/24); and
+through the op on 8 interpreted CPU devices the segment kernel matches the stub
+within the FP8-requantization rel-L2 bounds (dsv41_l2_mk_cpu_numerics.py)."""
 
 import importlib.util
 import logging
@@ -31,7 +35,7 @@ from sglang_tpu.models.deepseek_v41 import l2_mk_program as prog
 from sglang_tpu.models.deepseek_v41 import l2_verify_mk as l2
 from sglang_tpu.models.deepseek_v41.kernels import l2_mk_writer, paged_swa
 
-register_cpu_ci(est_time=120, suite="base-a-test-cpu")
+register_cpu_ci(est_time=300, suite="base-a-test-cpu")
 
 # A-333 section 3: DSv4.1 Flash's index layers and the plain segments between them.
 INDEX_LAYERS = (2, 8, 14, 20, 24, 28, 32, 36)
@@ -81,6 +85,20 @@ _GOOD_BOOT = dict(
 )
 
 
+def _resolve(target: str):
+    """The object a hook target names (module path, then attributes)."""
+    parts = target.split(".")
+    for cut in range(len(parts), 0, -1):
+        try:
+            obj = importlib.import_module(".".join(parts[:cut]))
+        except ImportError:
+            continue
+        for attr in parts[cut:]:
+            obj = getattr(obj, attr, None)
+        return obj
+    return None
+
+
 def _plan(mode="segment", allowed=None):
     return l2.Plan(
         mode=mode,
@@ -98,7 +116,7 @@ class _Isolated(CustomTestCase):
     """Each case starts from an unprepared process."""
 
     def setUp(self):
-        for table in (l2._PLAN, l2._MODEL):
+        for table in (l2._PLAN, l2._MODEL, l2._BUILT):
             table.clear()
         for table in (l2._STAND_INS, l2._STATICS, l2._SEGMENT_REASON):
             table.clear()
@@ -131,9 +149,36 @@ class TestFlagAndGates(_Isolated):
                 self.assertTrue(
                     hasattr(getattr(importlib.import_module(module), cls), attr)
                 )
+        for target in l2.REFRESH_TARGETS:
+            self.assertIsNotNone(_resolve(target), target)
         with tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK.override("on"):
             with self.assertRaisesRegex(ValueError, "off', 'layer', 'segment"):
                 l2.hook_specs()
+
+    def test_prepare_runs_after_the_weight_rewriting_hooks(self):
+        """AFTER hooks run in registration order; prepare copies the router
+        bias, sinks and scales into the slab, so it must come after the hooks
+        that rewrite them after postprocess_weights (the expert-layout router
+        permutation, the attention TP sink rows)."""
+        from sglang.srt.plugins.hook_registry import HookType
+        from sglang_tpu.models.deepseek_v41 import hooks
+
+        target = "sglang.srt.model_loader.loader.DefaultModelLoader.postprocess_weights"
+
+        def permute(result, *args):
+            return result
+
+        with (
+            tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK.override("segment"),
+            mock.patch.object(
+                hooks,
+                "local_expert_layout_hook_specs",
+                return_value=[(target, permute, HookType.AFTER)],
+            ),
+        ):
+            hooks_after = [spec[1] for spec in hooks.hook_specs() if spec[0] == target]
+        self.assertIn(permute, hooks_after)
+        self.assertIs(hooks_after[-1], l2.prepare)
 
     def test_boot_gate_is_the_planner_conditions(self):
         self.assertIsNone(prog.boot_reason(**_GOOD_BOOT))
@@ -221,12 +266,15 @@ class TestFlagAndGates(_Isolated):
             mock.patch("sglang_tpu.models.deepseek_v41.local_expert_moe._loop_max_rows", return_value=64),
             mock.patch("sglang_tpu.twoshot_all_reduce._mesh_rank") as mesh_rank,
             mock.patch("sglang_tpu.twoshot_all_reduce._ensure_rank_tensors"),
+            mock.patch.object(l2, "build_buffers", return_value=([(3, 4, 5, 6, 7)], 5 * 2**30)) as build,
             self.assertLogs(l2.logger, logging.INFO) as logs,
         ):  # fmt: skip
             l2.prepare("r", model, tpu)
         mesh_rank.assert_called_once_with(8)
+        build.assert_called_once_with(model.model, l2._PLAN[0])
         self.assertIn(
-            "used=True mode=segment kernel=stub writer=xla segments=3-7,21-23",
+            "used=True mode=segment kernel=stub writer=xla segments=3-7,21-23 "
+            "buffers=3-7 stacked_experts_gib=5.00",
             logs.output[0],
         )
         self.assertEqual(l2._PLAN[0].segments, A333_SEGMENTS)
@@ -252,6 +300,19 @@ class TestSegments(CustomTestCase):
         )
         self.assertEqual(prog.calls((3, 4, 5), "segment"), ((3, 4, 5),))
         self.assertEqual(prog.calls((3, 4, 5), "layer"), ((3,), (4,), (5,)))
+
+    def test_kernel_knobs(self):
+        from sglang_tpu.models.deepseek_v41.kernels import l2_mk_segment as mk
+
+        self.assertEqual(set(prog.KNOBS), set(mk.DEFAULT_CFG))
+        self.assertEqual(prog.parse_knobs(""), ())
+        self.assertEqual(
+            prog.parse_knobs("mk_vmem_mib=62, mk_strided=0"),
+            (("mk_strided", 0), ("mk_vmem_mib", 62)),
+        )
+        for bad in ("mk_shared=0", "mk_strided", "mk_strided=off"):
+            with self.assertRaisesRegex(ValueError, "name=int"):
+                prog.parse_knobs(bad)
 
     def test_segment_filter(self):
         self.assertIsNone(prog.parse_segment_filter(""))
@@ -332,73 +393,136 @@ def _fake_layer(layer_id, *, engram=None, ratio=2, compressor=None, table=None):
 
 class TestLayerStructure(CustomTestCase):
     def test_operands_match_the_kernel_contract(self):
+        from sglang_tpu.models.deepseek_v41.kernels import l2_mk_segment as mk
+
         self.assertEqual(prog.LAYER_WEIGHTS, KERNEL_LAYER_WEIGHTS)
         self.assertEqual(prog.EXPERT_TABLES, KERNEL_EXPERT_TABLES)
-        if importlib.util.find_spec(
-            "sglang_tpu.models.deepseek_v41.kernels.l2_mk_segment"
-        ):
-            from sglang_tpu.models.deepseek_v41.kernels import l2_mk_segment
-
-            self.assertEqual(
-                tuple(n for n in l2_mk_segment.LAYER_WEIGHTS if n != "swa"),
-                prog.LAYER_WEIGHTS,
-            )
-            self.assertEqual(l2_mk_segment.EXPERT_TABLES, prog.EXPERT_TABLES)
+        self.assertEqual(
+            tuple(n for n in mk.LAYER_WEIGHTS if n != "swa"), prog.LAYER_WEIGHTS
+        )
+        self.assertEqual(mk.EXPERT_TABLES, prog.EXPERT_TABLES)
+        # The op's per-layer operands are the kernel's streamed weights; the
+        # rest travel in the load-time slab, in the kernel's own layout.
+        self.assertEqual(tuple(n for n in mk._BIG if n != "swa"), prog.BIG_WEIGHTS)
+        self.assertEqual(prog.SMALL_WEIGHTS, mk._SMALL)
+        self.assertEqual(prog.SMALL_LAYOUT, mk.SMALL_LAYOUT)
+        self.assertEqual(prog.SMALL_LANES, mk.SMALL_LANES)
+        small = {n for n, _ in prog.SMALL_WEIGHTS}
+        self.assertEqual(small | set(prog.BIG_WEIGHTS), set(prog.LAYER_WEIGHTS))
+        self.assertFalse(small & set(prog.BIG_WEIGHTS))
         self.assertEqual(set(l2._FORMS), set(prog.LAYER_WEIGHTS + prog.EXPERT_TABLES))
-        # Every [N, 1] serving scale is flattened for the kernel, and only those.
-        self.assertEqual(
-            {n for n, (_, rank) in l2._FORMS.items() if rank is None},
-            set(prog._FLAT_SCALES),
+        # Every [N] / [N, 1] serving scale is a slab entry.
+        self.assertLessEqual(
+            {n for n, (_, rank) in l2._FORMS.items() if rank is None}, small
         )
-        weights = l2.layer_weights(_fake_layer(3))
-        self.assertEqual(len(weights), len(l2._FORMS))
+        layer = _fake_layer(3)
+        self.assertEqual(len(l2.layer_weights(layer)), len(l2._FORMS))
+        big = l2.big_weights(layer)
+        self.assertEqual(len(big), len(prog.BIG_WEIGHTS))
+        # The router weight goes in as serving's nn.Linear [384, 5120].
+        self.assertIs(big[prog.BIG_WEIGHTS.index("gate_w")], layer.mlp.gate.weight)
         self.assertEqual(
-            prog.to_contract("wq_b_s", jnp.zeros((4096, 1))).shape, (4096,)
+            prog.operand_names(2, "residual")[: len(prog.STEP_OPERANDS) + 2],
+            prog.STEP_OPERANDS + ("q_lora", "kv"),
         )
         self.assertEqual(
-            prog.to_contract("gate_w", jnp.zeros((384, 5120))).shape, (5120, 384)
+            prog.operand_names(2, "pending_y")[len(prog.STEP_OPERANDS)], "y"
         )
+        self.assertEqual(
+            prog.operand_names(2)[-7:],
+            ("slab", "w1", "w2", "s1", "s2", "l0.swa", "l1.swa"),
+        )
+        n = len(prog.operand_names(2))
+        self.assertEqual(prog.pool_argnums(2), (n - 2, n - 1))
 
     def test_program_calls_the_kernel_as_its_contract(self):
-        """The program body must call segment_call with arguments the kernel
-        takes (the real module once present, else its contract), each layer's
-        weights plus its pool under ``swa``."""
+        """The program body calls segment_call with arguments the kernel takes:
+        the serving entry, the step prepared once, the slab, the stacked tables,
+        each layer's large weights plus its pool under ``swa``; the stub binds
+        the same call with its own keywords."""
         import inspect
 
-        target = _kernel_contract
-        if importlib.util.find_spec(
-            "sglang_tpu.models.deepseek_v41.kernels.l2_mk_segment"
-        ):
-            from sglang_tpu.models.deepseek_v41.kernels import l2_mk_segment
-
-            target = l2_mk_segment.segment_call
+        from sglang_tpu.models.deepseek_v41.kernels import l2_mk_segment as mk
+        from sglang_tpu.models.deepseek_v41.kernels import l2_mk_unfused
 
         class Bound(Exception):
             pass
 
-        def bind(*args, **kwargs):
-            raise Bound(inspect.signature(target).bind(*args, **kwargs))
+        def binder(target):
+            def bind(*args, **kwargs):
+                raise Bound(inspect.signature(target).bind(*args, **kwargs))
+
+            return bind
 
         layers = (3, 4, 5)
-        static = prog.SegmentStatic(
-            layers=layers, kinds=(2,) * 3, sm_scale=0.04, rms_eps=1e-6, hc_eps=1e-6,
-            sinkhorn=20, norm_eps=1e-6, qa_eps=1e-6, logical_inter=1152, topk=6,
-            routed_scale=1.5, moe_tp=2, kernel="l2_mk_segment", writer="xla",
-        )  # fmt: skip
+        for kernel, target in (
+            ("l2_mk_segment", mk.segment_call),
+            ("stub", l2_mk_unfused.segment_call),
+        ):
+            for enter in prog.ENTRIES:
+                static = prog.SegmentStatic(
+                    layers=layers, kinds=(2,) * 3, sm_scale=0.04, rms_eps=1e-6,
+                    hc_eps=1e-6, sinkhorn=20, norm_eps=1e-6, qa_eps=1e-6,
+                    logical_inter=1152, topk=6, routed_scale=1.5, moe_tp=2,
+                    kernel=kernel, writer="xla", enter=enter, stacked=True,
+                )  # fmt: skip
+                names = prog.operand_names(3, enter)
+                operands = [np.full((2, 2), i, np.float32) for i in range(len(names))]
+                with (
+                    mock.patch.object(
+                        prog,
+                        "resolve_kernel",
+                        return_value=(binder(target), kernel == "stub"),
+                    ),
+                    mock.patch.object(mk, "prepare_step", return_value="STEP") as prep,
+                    self.assertRaises(Bound) as raised,
+                ):
+                    prog.build_body(static)(*operands)
+                arguments = raised.exception.args[0].arguments
+                kwargs = {**arguments, **arguments.get("kwargs", {})}
+                self.assertEqual(kwargs["layer_kinds"], (2, 2, 2))
+                self.assertTrue(kwargs["experts_stacked"])
+                self.assertEqual(kwargs["enter"], enter)
+                self.assertEqual(
+                    [int(t[0, 0]) for t in kwargs["experts"]],
+                    [names.index(n) for n in prog.EXPERT_TABLES],
+                )
+                self.assertEqual(kwargs["slab"][0, 0], names.index("slab"))
+                self.assertEqual(len(kwargs["layers"]), 3)
+                self.assertEqual(
+                    kwargs["layers"][1]["swa"][0, 0], names.index("l1.swa")
+                )
+                self.assertEqual(
+                    set(kwargs["layers"][1]), set(prog.BIG_WEIGHTS) | {"swa"}
+                )
+                if enter == "residual":
+                    self.assertIsNone(kwargs["y"])
+                    self.assertEqual(kwargs["kv"][0, 0], names.index("kv"))
+                else:
+                    self.assertEqual(kwargs["y"][0, 0], names.index("y"))
+                n_live = names.index("n_live")
+                if kernel == "stub":
+                    self.assertEqual(kwargs["n_live"][0, 0], n_live)
+                    self.assertNotIn("cfg", kwargs)
+                    prep.assert_not_called()
+                else:
+                    self.assertEqual(kwargs["step"], "STEP")
+                    self.assertEqual(prep.call_args.kwargs["n_live"][0, 0], n_live)
+                    self.assertEqual(kwargs["cfg"], {})
+        # The knobs flag reaches the kernel's cfg (and names the program).
+        static = static._replace(kernel="l2_mk_segment", knobs=(("mk_strided", 0),))
+        self.assertTrue(static.tag.endswith("_mk_strided0"))
         operands = [
-            np.full((2, 2), i, np.float32) for i in range(len(prog.operand_names(3)))
+            np.full((2, 2), i, np.float32)
+            for i in range(len(prog.operand_names(3, static.enter)))
         ]
-        with mock.patch.object(prog, "resolve_kernel", return_value=(bind, False)):
-            with self.assertRaises(Bound) as raised:
-                prog.build_body(static)(*operands)
-        arguments = raised.exception.args[0].arguments
-        self.assertEqual(arguments["layer_kinds"], (2, 2, 2))
-        self.assertEqual(len(arguments["layers"]), 3)
-        self.assertEqual(len(arguments["experts"]), 3)
-        names = prog.operand_names(3)
-        pool = names.index("l1.swa")
-        self.assertEqual(arguments["layers"][1]["swa"][0, 0], pool)
-        self.assertEqual(set(arguments["layers"][1]), set(prog.LAYER_WEIGHTS) | {"swa"})
+        with (
+            mock.patch.object(prog, "resolve_kernel", return_value=(binder(mk.segment_call), False)),
+            mock.patch.object(mk, "prepare_step", return_value="STEP"),
+            self.assertRaises(Bound) as raised,
+        ):  # fmt: skip
+            prog.build_body(static)(*operands)
+        self.assertEqual(raised.exception.args[0].arguments["cfg"], {"mk_strided": 0})
 
     def test_layer_gate(self):
         from sglang_tpu.models.deepseek_v41.ops.mhc import _PACKED
@@ -438,25 +562,191 @@ class TestLayerStructure(CustomTestCase):
 
 
 # --------------------------------------------------------------------------- #
+# Load-time buffers: the slab and the stacked expert tables.
+# --------------------------------------------------------------------------- #
+def _materialize_small(layer, seed):
+    """Real CPU tensors for the layer's slab entries and expert tables (the
+    large weights stay meta: the buffers never read them)."""
+    gen = torch.Generator().manual_seed(seed)
+    named = dict(zip(prog.LAYER_WEIGHTS + prog.EXPERT_TABLES, l2.layer_weights(layer)))
+    small = {n for n, _ in prog.SMALL_WEIGHTS} | set(prog.EXPERT_TABLES)
+    real = {}
+    for name in small:
+        meta = named[name]
+        if meta.dtype == torch.float4_e2m1fn_x2:
+            bits = torch.randint(0, 256, meta.shape, generator=gen, dtype=torch.uint8)
+            real[name] = bits.view(torch.float4_e2m1fn_x2)
+        else:
+            real[name] = torch.randn(meta.shape, generator=gen).to(meta.dtype)
+    attn, mlp = layer.self_attn, layer.mlp
+    from sglang_tpu.models.deepseek_v41.attention_tp import SINK_ROW
+
+    layer.hc_attn_scale, layer.hc_attn_base = real["attn_scale"], real["attn_base"]
+    layer.hc_ffn_scale, layer.hc_ffn_base = real["ffn_scale"], real["ffn_base"]
+    layer.input_layernorm.weight = real["attn_norm"]
+    layer.post_attention_layernorm.weight = real["ffn_norm"]
+    attn.wqkv_a.weight_scale, attn.wq_b.weight_scale = real["qa_s"], real["wq_b_s"]
+    attn.q_norm.weight, attn.kv_norm.weight = real["q_norm"], real["kv_norm"]
+    setattr(attn.attn_mqa, SINK_ROW, real["sink"])
+    attn.dsv41_tp8_sa, attn.wo_b.weight_scale = real["wo_a_s"], real["wo_b_s"]
+    mlp.gate.e_score_correction_bias = real["gate_bias"]
+    mlp.shared_experts.gate_up_proj.weight_scale = real["sh_s13"]
+    mlp.shared_experts.down_proj.weight_scale = real["sh_s2"]
+    experts = mlp.experts
+    experts._local_expert_w1, experts._local_expert_w2 = real["w1"], real["w2"]
+    experts._local_expert_w1_scale = real["s1"]
+    experts._local_expert_w2_scale = real["s2"]
+    return layer
+
+
+def _bits8(t: torch.Tensor) -> torch.Tensor:
+    return t.view(torch.uint8) if t.dtype == torch.float4_e2m1fn_x2 else t
+
+
+def _real_model(n=40):
+    table = _meta((8, 128), torch.float32)
+    layers = []
+    for i in range(n):
+        layer = _fake_layer(
+            i, table=table, compressor=object() if i in INDEX_LAYERS else None
+        )
+        layers.append(_materialize_small(layer, i) if i not in INDEX_LAYERS else layer)
+    return SimpleNamespace(layers=layers)
+
+
+class TestLoadBuffers(_Isolated):
+    def test_slab_is_the_kernels_small_slab(self):
+        """Built in torch at load from the serving forms ([N, 1] scales, bf16
+        norms, the (1, 8) sink row), the slab equals the kernel's own
+        small_slab of the same tensors, and the stub unpacks it back exactly."""
+        import ml_dtypes
+
+        from sglang_tpu.models.deepseek_v41.kernels import l2_mk_segment as mk
+        from sglang_tpu.models.deepseek_v41.kernels.l2_mk_unfused import unpack_slab
+
+        layers = [_materialize_small(_fake_layer(i), i) for i in (3, 4, 5)]
+        host = l2.slab_rows(layers)
+        self.assertEqual(tuple(host.shape), (3, prog.SMALL_LANES))
+
+        def jax_of(t):
+            if t.dtype == torch.bfloat16:
+                return jnp.asarray(t.view(torch.int16).numpy().view(ml_dtypes.bfloat16))
+            return jnp.asarray(t.numpy())
+
+        named = [
+            dict(zip(prog.LAYER_WEIGHTS + prog.EXPERT_TABLES, l2.layer_weights(x)))
+            for x in layers
+        ]
+        want = mk.small_slab(
+            [{n: jax_of(w[n]) for n, _ in prog.SMALL_WEIGHTS} for w in named]
+        )
+        np.testing.assert_array_equal(host.numpy(), np.asarray(want))
+        for row, weights in zip(host, named):
+            back = unpack_slab(jnp.asarray(row.numpy()))
+            for name, _ in prog.SMALL_WEIGHTS:
+                original = jax_of(weights[name])
+                self.assertEqual(back[name].dtype, original.dtype, name)
+                np.testing.assert_array_equal(
+                    np.asarray(back[name]).reshape(-1),
+                    np.asarray(original).reshape(-1),
+                    err_msg=name,
+                )
+            self.assertEqual(back["sink"].shape, (1, 8))
+
+    def test_stacked_tables_put_layer_l_at_rows_l_times_n(self):
+        layers = [_materialize_small(_fake_layer(i), i) for i in (21, 22, 23)]
+        stacked = l2.stack_tables(layers)
+        names = ("_local_expert_w1", "_local_expert_w2", "_local_expert_w1_scale",
+                 "_local_expert_w2_scale")  # fmt: skip
+        for table, name in zip(stacked, names, strict=True):
+            parts = [getattr(x.mlp.experts, name) for x in layers]
+            self.assertEqual(table.dtype, parts[0].dtype)
+            self.assertEqual(table.shape[0], 3 * parts[0].shape[0])
+            self.assertTrue(
+                torch.equal(_bits8(table), torch.cat([_bits8(p) for p in parts]))
+            )
+
+    def test_build_buffers_per_call(self):
+        model = _real_model()
+        model.layers[26].engram = object()  # [25-27] fails its gate
+        plan = _plan("segment", allowed=frozenset({(3, 7), (21, 23), (25, 27)}))
+        with self.assertLogs(l2.logger, logging.INFO) as logs:
+            built, stacked = l2.build_buffers(model, plan)
+        self.assertIn("segment=25-27 buffers=False why=engram@26", logs.output[0])
+        self.assertEqual(built, [(3, 4, 5, 6, 7), (21, 22, 23)])
+        self.assertEqual(l2._BUILT, [(3, 4, 5, 6, 7), (21, 22, 23)])
+        experts = model.layers[4].mlp.experts
+        per_layer = sum(
+            _bits8(t).numel() * _bits8(t).element_size()
+            for t in (experts._local_expert_w1, experts._local_expert_w2,
+                      experts._local_expert_w1_scale, experts._local_expert_w2_scale)
+        )  # fmt: skip
+        self.assertEqual(stacked, 8 * per_layer)
+        slab = getattr(model.layers[3], l2._SLAB_ATTR)
+        self.assertEqual(tuple(slab.shape), (5, prog.SMALL_LANES))
+        self.assertTrue(torch.equal(slab, l2.slab_rows(model.layers[3:8])))
+        self.assertFalse(hasattr(model.layers[4], l2._SLAB_ATTR))
+        buffers = l2.call_buffers(model, (21, 22, 23))
+        self.assertIs(buffers[0], getattr(model.layers[21], l2._SLAB_ATTR))
+        self.assertEqual(
+            buffers[1].shape[0],
+            3 * model.layers[21].mlp.experts._local_expert_w1.shape[0],
+        )
+        self.assertIsNone(l2._buffers_reason(plan, model, (3, 4, 5, 6, 7)))
+        self.assertEqual(l2._buffers_reason(plan, model, (25, 26, 27)), "no_buffers@25")
+        # Layer mode: one-layer calls, their own tables, a [1, lanes] slab each.
+        model = _real_model()
+        built, stacked = l2.build_buffers(
+            model, _plan("layer", allowed=frozenset({(3, 7)}))
+        )
+        self.assertEqual((built, stacked), ([(3, 4, 5, 6, 7)], 0))
+        for i in range(3, 8):
+            self.assertEqual(
+                tuple(getattr(model.layers[i], l2._SLAB_ATTR).shape),
+                (1, prog.SMALL_LANES),
+            )
+            self.assertFalse(hasattr(model.layers[i], l2._TABLE_ATTRS[0]))
+        own = l2.call_buffers(model, (4,))
+        self.assertIs(own[1], model.layers[4].mlp.experts._local_expert_w1)
+
+    def test_refresh_rewrites_the_slab_in_place(self):
+        model = _real_model()
+        l2.build_buffers(model, _plan("segment", allowed=frozenset({(21, 23)})))
+        l2._MODEL[:] = [lambda: model]
+        slab = getattr(model.layers[21], l2._SLAB_ATTR)
+        model.layers[22].mlp.gate.e_score_correction_bias.add_(1.0)
+        l2.refresh_buffers("result", "updater")
+        self.assertIs(getattr(model.layers[21], l2._SLAB_ATTR), slab)
+        self.assertTrue(torch.equal(slab, l2.slab_rows(model.layers[21:24])))
+
+
+# --------------------------------------------------------------------------- #
 # The hook: entry, stand-ins, close.
 # --------------------------------------------------------------------------- #
 class _FakeOp:
-    """Records each call; returns the seam + 1 and fresh pools."""
+    """Records each call; returns the seam + 1 (y: the incoming one, else 0)
+    and fresh pools."""
 
     def __init__(self):
         self.calls = []
 
-    def __call__(self, step, weights, pools, layers):
-        self.calls.append((list(step), list(layers)))
-        by_name = dict(zip(prog.STEP_OPERANDS, step))
-        seam = [by_name[n] + 1 for n in prog.OUTPUTS]
+    def __call__(self, step, weights, pools, layers, enter):
+        self.calls.append((list(step), list(layers), enter, list(weights)))
+        by_name = dict(zip(prog.step_names(enter), step, strict=True))
+        y = by_name["y"] if "y" in by_name else torch.zeros_like(by_name["post"])
+        seam = [y + 1] + [by_name[n] + 1 for n in prog.OUTPUTS[1:]]
         return seam + [p + 7 for p in pools]
+
+
+def _step(call) -> dict:
+    """A recorded op call's step operands by name."""
+    return dict(zip(prog.step_names(call[2]), call[0], strict=True))
 
 
 class TestHookFlow(_Isolated):
     T = 6
 
-    def _drive(self, mode, start, end):
+    def _drive(self, mode, start, end, state=None):
         layers = [SimpleNamespace(layer_id=i) for i in range(40)]
         for layer in layers:
             layer._init_boundaries = mock.Mock()
@@ -485,18 +775,15 @@ class TestHookFlow(_Isolated):
         forward_batch = SimpleNamespace(
             forward_mode=SimpleNamespace(is_target_verify=lambda: True)
         )
-        state = mhc.HcState(
-            torch.arange(self.T * 4 * 5120, dtype=torch.float32)
-            .reshape(self.T, 4, 5120)
-            .bfloat16(),
-            torch.rand(self.T, 4),
-        )
+        if state is None:
+            state = mhc.HcState(self._residual(), torch.rand(self.T, 4))
         seen = []
         with (
             mock.patch.object(l2, "_call_reason", return_value=None),
             mock.patch.object(l2, "_step_inputs", return_value=(shared, pool)),
             mock.patch.object(l2, "_static", return_value=None),
-            mock.patch.object(l2, "layer_weights", side_effect=lambda layer: [torch.ones(1) * layer.layer_id]),
+            mock.patch.object(l2, "big_weights", side_effect=lambda layer: [torch.ones(1) * layer.layer_id]),
+            mock.patch.object(l2, "call_buffers", side_effect=lambda model, ids: [torch.full((1,), -ids[0])]),
             mock.patch.object(l2, "_op", return_value=fake_op),
             mock.patch.object(mhc, "run_moe_post", closed),
         ):  # fmt: skip
@@ -511,14 +798,25 @@ class TestHookFlow(_Isolated):
             layers=layers, unfused=unfused,
         )  # fmt: skip
 
+    def _residual(self):
+        return (
+            torch.arange(self.T * 4 * 5120, dtype=torch.float32)
+            .reshape(self.T, 4, 5120)
+            .bfloat16()
+        )
+
     def test_segment_mode_runs_once_and_closes_at_the_last_layer(self):
         run = self._drive("segment", 2, 9)
         # Index layers 2 and 8 run unfused; 3-7 is one call.
         self.assertEqual(
             [c.args[0].layer_id for c in run.original.call_args_list], [2, 8]
         )
-        self.assertEqual([layers for _, layers in run.op.calls], [[3, 4, 5, 6, 7]])
-        step = dict(zip(prog.STEP_OPERANDS, run.op.calls[0][0]))
+        self.assertEqual([c[1] for c in run.op.calls], [[3, 4, 5, 6, 7]])
+        # Layer 2's unfused boundary left no qa results: the identity entry.
+        self.assertEqual(run.op.calls[0][2], "pending_y")
+        step = _step(run.op.calls[0])
+        # Per layer its large weights, then the call's buffers.
+        self.assertEqual([int(w[0]) for w in run.op.calls[0][3]], [3, 4, 5, 6, 7, -3])
         # The entry seam folds nothing into the incoming residual.
         self.assertTrue((step["y"] == 0).all() and (step["post"] == 0).all())
         self.assertTrue(torch.equal(step["comb"][0], torch.eye(4)))
@@ -548,17 +846,68 @@ class TestHookFlow(_Isolated):
 
     def test_layer_mode_chains_the_pending_state(self):
         run = self._drive("layer", 2, 9)
-        self.assertEqual(
-            [layers for _, layers in run.op.calls], [[3], [4], [5], [6], [7]]
-        )
-        for (prev, _), (step, _) in zip(run.op.calls, run.op.calls[1:]):
-            prev, step = (
-                dict(zip(prog.STEP_OPERANDS, prev)),
-                dict(zip(prog.STEP_OPERANDS, step)),
-            )
+        self.assertEqual([c[1] for c in run.op.calls], [[3], [4], [5], [6], [7]])
+        for prev, call in zip(run.op.calls, run.op.calls[1:]):
+            prev, step = _step(prev), _step(call)
             for name in prog.OUTPUTS:
                 self.assertTrue(torch.equal(step[name], prev[name] + 1), name)
         run.closed.assert_called_once()
+
+    def _boundary_state(self, roped=True):
+        """What qa_chain_op.try_boundary_qa hands the next layer: the residual
+        after the seam, the old pre, the normed input and this layer's gate
+        triplet, with (q_lora, kv) stashed under the normed input."""
+        from sglang_tpu.models.deepseek_v41 import qa_chain_op
+
+        t = self.T
+        normed = torch.rand(t, 5120).bfloat16()
+        stats = (torch.rand(t, 4), torch.rand(t, 4), torch.rand(t, 4, 4))
+        q_lora, kv = torch.rand(t, 1280).bfloat16(), torch.rand(t, 512).bfloat16()
+        qa_chain_op.stash(normed, q_lora, kv, roped=roped)
+        state = mhc.HcState(
+            self._residual(), torch.rand(t, 4), mhc.HcNormed(normed), stats
+        )
+        return state, normed, stats, q_lora, kv
+
+    def test_segment_enters_after_the_boundary_qa_epilogue(self):
+        from sglang_tpu.models.deepseek_v41 import qa_chain_op
+
+        state, normed, (pre, post, comb), q_lora, kv = self._boundary_state()
+        residual = state.residual
+        run = self._drive("segment", 3, 8, state=state)
+        self.assertEqual(len(run.op.calls), 1)
+        self.assertEqual(run.op.calls[0][2], "residual")
+        step = _step(run.op.calls[0])
+        for name, value in (
+            ("post", post), ("comb", comb), ("pre", pre), ("q_lora", q_lora), ("kv", kv),
+        ):  # fmt: skip
+            self.assertIs(step[name], value, name)
+        self.assertTrue(torch.equal(step["residual"], residual.flatten(1)))
+        self.assertNotIn("y", step)
+        # The stash was taken, not left for an attention that never runs.
+        self.assertIsNone(qa_chain_op.take_precomputed(normed))
+        kw = run.closed.call_args.kwargs
+        self.assertTrue(torch.equal(kw["precomputed"][1], post + 1))
+
+    def test_layer_mode_enters_once_after_the_boundary(self):
+        state, *_ = self._boundary_state()
+        run = self._drive("layer", 3, 8, state=state)
+        self.assertEqual([c[2] for c in run.op.calls], ["residual"] + ["pending_y"] * 4)
+        # The second call's pending y is the first call's output.
+        self.assertTrue(torch.equal(_step(run.op.calls[1])["y"], torch.ones(6, 4)))
+
+    def test_unroped_or_missing_qa_results_take_the_identity_entry(self):
+        from sglang_tpu.models.deepseek_v41 import qa_chain_op
+
+        state, normed, *_ = self._boundary_state(roped=False)
+        run = self._drive("segment", 3, 8, state=state)
+        self.assertEqual(run.op.calls[0][2], "pending_y")
+        self.assertTrue((_step(run.op.calls[0])["y"] == 0).all())
+        self.assertIsNone(qa_chain_op.take_precomputed(normed))
+        state, normed, *_ = self._boundary_state()
+        state.stats = None  # a boundary that carried no gate triplet
+        run = self._drive("segment", 3, 8, state=state)
+        self.assertEqual(run.op.calls[0][2], "pending_y")
 
     def test_a_stand_in_reaching_another_layer_fails_loudly(self):
         run = self._drive("segment", 2, 4)  # layer 3 ran the segment
@@ -589,19 +938,24 @@ class TestOpAndCacheKey(CustomTestCase):
             "residual": ((t, 20480), torch.bfloat16), "post": ((t, 4), torch.float32),
             "comb": ((t, 4, 4), torch.float32), "pre": ((t, 4), torch.float32),
         }  # fmt: skip
-        with FakeTensorMode():
-            step = []
-            for name in prog.STEP_OPERANDS:
-                shape, dtype = shapes.get(name, ((t,), torch.int32))
-                step.append(torch.empty(shape, dtype=dtype))
-            pools = [torch.empty(9, 64, 512, dtype=torch.bfloat16) for _ in range(3)]
-            outs = torch.ops.sglang_tpu_pallas.dsv41_l2_verify_mk(
-                step, [], pools, [3, 4, 5]
-            )
+        shapes["q_lora"] = ((t, 1280), torch.bfloat16)
+        shapes["kv"] = ((t, 512), torch.bfloat16)
         expected = [shapes[n] for n in prog.OUTPUTS] + [
             ((9, 64, 512), torch.bfloat16)
         ] * 3
-        self.assertEqual([(tuple(o.shape), o.dtype) for o in outs], expected)
+        for enter in prog.ENTRIES:
+            with FakeTensorMode():
+                step = []
+                for name in prog.step_names(enter):
+                    shape, dtype = shapes.get(name, ((t,), torch.int32))
+                    step.append(torch.empty(shape, dtype=dtype))
+                pools = [
+                    torch.empty(9, 64, 512, dtype=torch.bfloat16) for _ in range(3)
+                ]
+                outs = torch.ops.sglang_tpu_pallas.dsv41_l2_verify_mk(
+                    step, [], pools, [3, 4, 5], enter
+                )
+            self.assertEqual([(tuple(o.shape), o.dtype) for o in outs], expected, enter)
 
     def test_kernel_flags_are_in_the_compile_cache_key(self):
         """F-0086: flags read while lowering must key the compile cache: envs reads
@@ -616,6 +970,7 @@ class TestOpAndCacheKey(CustomTestCase):
             "SGLANG_TPU_DSV41_L2_VERIFY_MK_SEGMENTS",
             "SGLANG_TPU_DSV41_L2_VERIFY_MK_STUB",
             "SGLANG_TPU_DSV41_L2_VERIFY_MK_WRITER",
+            "SGLANG_TPU_DSV41_L2_VERIFY_MK_KNOBS",
         ):
             self.assertIn(name, fields)
             self.assertNotIn(name, compile_cache._ENV_FIELDS_NOT_KEYED)
@@ -731,7 +1086,7 @@ class TestLocalWriter(CustomTestCase):
 
 
 # --------------------------------------------------------------------------- #
-# Export for TPU on 8 CPU devices with the stub.
+# Export for TPU on 8 CPU devices: the stub and the segment kernel.
 # --------------------------------------------------------------------------- #
 _EXPORT = textwrap.dedent(
     """
@@ -754,23 +1109,39 @@ _EXPORT = textwrap.dedent(
 
     BF, F32, I32 = jnp.bfloat16, jnp.float32, jnp.int32
     FP8, FP4 = jnp.float8_e4m3fn, jnp.float4_e2m1fn
-    # Local (per-rank) serving forms at c0573d5a94.
-    LAYER = {
-        "attn_mix": ((20480, 128), BF), "attn_scale": ((3,), F32), "attn_base": ((24,), F32),
-        "attn_norm": ((5120,), BF), "qa_w": ((5120, 1792), FP8), "qa_s": ((1792, 1), F32),
-        "q_norm": ((1280,), BF), "kv_norm": ((512,), BF), "wq_b": ((1280, 4096), FP8),
-        "wq_b_s": ((4096, 1), F32), "sink": ((1, 8), F32), "wo_a": ((4096, 1024), FP8),
-        "wo_a_s": ((1024,), F32), "wo_b": ((1024, 5120), FP8), "wo_b_s": ((5120, 1), F32),
-        "ffn_mix": ((20480, 128), BF), "ffn_scale": ((3,), F32), "ffn_base": ((24,), F32),
-        "ffn_norm": ((5120,), BF), "gate_w": ((384, 5120), BF), "gate_bias": ((384,), F32),
-        "sh_w13": ((5120, 576), FP8), "sh_s13": ((576, 1), F32), "sh_w2": ((288, 5120), FP8),
-        "sh_s2": ((5120, 1), F32), "w1": ((96, 5120, 3072), FP4), "w2": ((96, 1536, 5120), FP4),
+    # Local (per-rank) serving forms at c0573d5a94; the slab and the tables per call.
+    BIG = {
+        "attn_mix": ((20480, 128), BF), "qa_w": ((5120, 1792), FP8),
+        "wq_b": ((1280, 4096), FP8), "wo_a": ((4096, 1024), FP8),
+        "wo_b": ((1024, 5120), FP8), "ffn_mix": ((20480, 128), BF),
+        "gate_w": ((384, 5120), BF), "sh_w13": ((5120, 576), FP8),
+        "sh_w2": ((288, 5120), FP8),
+    }
+    TABLES = {
+        "w1": ((96, 5120, 3072), FP4), "w2": ((96, 1536, 5120), FP4),
         "s1": ((1536, 3072), F32), "s2": ((768, 5120), F32),
     }
+
+    def mosaic_calls(text):
+        out = []
+        for m in re.finditer(r'backend_config = "((?:[^"\\\\]|\\\\.)*)"(?:, kernel_name = "([^"]*)")?', text):
+            raw = re.sub(r"\\\\([0-9A-Fa-f]{2})", lambda h: chr(int(h.group(1), 16)), m.group(1))
+            try:
+                outer = json.loads(raw)
+                cfg = outer["custom_call_config"]
+            except (ValueError, KeyError, TypeError):
+                continue
+            vmem = [c.get("size") for c in outer.get("scoped_memory_configs", [])
+                    if c.get("memory_space") == 1]
+            out.append([m.group(2), cfg.get("collective_id"),
+                        round(vmem[0] / 2**20, 1) if vmem else None])
+        return out
+
     mesh = Mesh(np.array(jax.devices()[:8]), ("model",))
     results = []
     for case in json.loads(sys.argv[1]):
-        t, n_layers, writer = case
+        t, layers, writer, kernel, enter = case
+        n_layers = len(layers)
         b = t // 6
         cols = (t + 128 + 63) // 64 + 1  # ops/csa2.swa_metadata_columns
         pages = 1 + b * cols
@@ -780,19 +1151,28 @@ _EXPORT = textwrap.dedent(
             "positions": ((t,), I32), "rope_table": ((16896, 128), F32),
             "inv_rope": ((t, 2, 128), F32), "starts": ((b + 1,), I32),
             "swa_meta": ((b, 2 + cols), I32), "main_words": ((t, 512, 128), I32),
-            "main_scales": ((t, 512), F32), "main_counts": ((t,), I32), "swa_records": ((t,), I32),
+            "main_scales": ((t, 512), F32), "main_counts": ((t,), I32),
+            "swa_records": ((t,), I32), "n_live": ((1,), I32),
+            "q_lora": ((t, 1280), BF), "kv": ((t, 512), BF),
+            "slab": ((n_layers, prog.SMALL_LANES), F32),
         }
         static = prog.SegmentStatic(
-            layers=tuple(range(3, 3 + n_layers)), kinds=(2,) * n_layers, sm_scale=512**-0.5,
+            layers=tuple(layers), kinds=(2,) * n_layers, sm_scale=512**-0.5,
             rms_eps=1e-6, hc_eps=1e-6, sinkhorn=20, norm_eps=1e-6, qa_eps=1e-6,
-            logical_inter=1152, topk=6, routed_scale=1.5, moe_tp=2, kernel="stub", writer=writer,
+            logical_inter=1152, topk=6, routed_scale=1.5, moe_tp=2, kernel=kernel,
+            writer=writer, enter=enter, stacked=n_layers > 1,
         )
         avals = []
-        for name in prog.operand_names(n_layers):
+        for name in prog.operand_names(n_layers, enter):
             if name.endswith(".swa"):
                 shape, dt = (pages, 64, 512), BF
+            elif "." in name:
+                shape, dt = BIG[name.split(".", 1)[1]]
+            elif name in TABLES:
+                shape, dt = TABLES[name]
+                shape = (n_layers * shape[0],) + shape[1:]  # stacked per call
             else:
-                shape, dt = LAYER[name.split(".", 1)[1]] if "." in name else step[name]
+                shape, dt = step[name]
             avals.append(jax.ShapeDtypeStruct((8 * shape[0],) + shape[1:], dt,
                                               sharding=NamedSharding(mesh, P("model"))))
         jit_fn, n_args, donate, _ = prog.build_program(static, mesh)
@@ -805,43 +1185,58 @@ _EXPORT = textwrap.dedent(
             donated=main.count("jax.buffer_donor") + main.count("tf.aliasing_output"),
             outs=[[a.shape[0] // 8, *a.shape[1:], str(a.dtype)] for a in exported.out_avals],
             kernels=sorted(set(re.findall(r'kernel_name = "([a-z0-9_]+)', text))),
+            mosaic=mosaic_calls(text),
         ))
+        if kernel == "l2_mk_segment":
+            from sglang_tpu.models.deepseek_v41.kernels import l2_mk_segment as mk
+            budget = mk.vmem_budget(t, n_layers, cols, enter)
+            results[-1].update(collective_id=mk.COLLECTIVE_ID,
+                               limit_mib=round(budget["limit"] / 2**20, 1),
+                               declared_mib=round(budget["declared"] / 2**20, 2))
     print("RESULTS" + json.dumps(results))
     """
 )
 
 
+def _run_export(cases) -> list:
+    root = Path(prog.__file__).resolve().parents[3]
+    env = dict(os.environ, PYTHONPATH=f"{root / 'python'}{os.pathsep}{root}")
+    proc = subprocess.run(
+        [sys.executable, "-c", _EXPORT, __import__("json").dumps(cases)],
+        capture_output=True, text=True, env=env, timeout=1800,
+    )  # fmt: skip
+    if proc.returncode != 0:
+        raise AssertionError(proc.stderr[-4000:])
+    return __import__("json").loads(proc.stdout.split("RESULTS", 1)[1])
+
+
+def _expected_outs(t, n_layers):
+    pages = 1 + (t // 6) * ((t + 128 + 63) // 64 + 1)
+    return [
+        [t, 5120, "bfloat16"], [t, 20480, "bfloat16"], [t, 4, "float32"],
+        [t, 4, 4, "float32"], [t, 4, "float32"],
+    ] + [[pages, 64, 512, "bfloat16"]] * n_layers  # fmt: skip
+
+
 class TestExport(CustomTestCase):
     def test_program_exports_for_tpu_with_the_stub(self):
-        """Rows 6/12/24 as one-layer calls (layer mode), a 5-layer segment, and the
-        SparseCore writer: TPU lowering of the whole program, pools donated, local
-        output shapes as the op's fake declares."""
+        """Rows 6/12/24 as one-layer calls (layer mode), a 5-layer segment with
+        stacked tables, both entries, and the SparseCore writer: TPU lowering of
+        the whole program, pools donated, local output shapes as the op's fake
+        declares."""
         cases = [
-            [6, 1, "xla"],
-            [12, 1, "xla"],
-            [24, 1, "xla"],
-            [24, 5, "xla"],
-            [12, 3, "sparsecore"],
+            [6, [3], "xla", "stub", "residual"],
+            [12, [4], "xla", "stub", "pending_y"],
+            [24, [3], "xla", "stub", "residual"],
+            [24, [3, 4, 5, 6, 7], "xla", "stub", "residual"],
+            [12, [21, 22, 23], "sparsecore", "stub", "pending_y"],
         ]
-        root = Path(prog.__file__).resolve().parents[3]
-        env = dict(os.environ, PYTHONPATH=f"{root / 'python'}{os.pathsep}{root}")
-        proc = subprocess.run(
-            [sys.executable, "-c", _EXPORT, __import__("json").dumps(cases)],
-            capture_output=True, text=True, env=env, timeout=900,
-        )  # fmt: skip
-        self.assertEqual(proc.returncode, 0, proc.stderr[-4000:])
-        results = __import__("json").loads(proc.stdout.split("RESULTS", 1)[1])
-        for result in results:
-            t, n_layers, writer = result["case"]
-            pages = 1 + (t // 6) * ((t + 128 + 63) // 64 + 1)
+        for result in _run_export(cases):
+            t, layers, writer, _, enter = result["case"]
+            n_layers = len(layers)
             self.assertEqual(result["inputs"], result["n_args"])  # keep_unused
             self.assertEqual(result["donated"], n_layers)
-            self.assertEqual(
-                result["outs"],
-                [[t, 5120, "bfloat16"], [t, 20480, "bfloat16"], [t, 4, "float32"],
-                 [t, 4, 4, "float32"], [t, 4, "float32"]]
-                + [[pages, 64, 512, "bfloat16"]] * n_layers,
-            )  # fmt: skip
+            self.assertEqual(result["outs"], _expected_outs(t, n_layers))
             loop = f"dsv41_local_expert_loop_t{t + (-t % 8)}_g96_i1152_d3"
             for kernel in (
                 "csa2",
@@ -850,9 +1245,161 @@ class TestExport(CustomTestCase):
                 "router_topk_6_of_384_choice",
             ):
                 self.assertIn(kernel, result["kernels"], result["case"])
+            # Two mHC seam calls (K-9, K-10) per layer; the residual entry
+            # skips the first layer's K-9 (the boundary ran it).
+            seams = sum(name == "kernel" for name, *_ in result["mosaic"])
+            self.assertEqual(
+                seams, 2 * n_layers - (enter == "residual"), result["case"]
+            )
             self.assertEqual(
                 "write_swa_owned_pages" in result["kernels"], writer == "sparsecore"
             )
+
+    def test_segment_kernel_exports_for_tpu_on_segment_3_7(self):
+        """The c4 path with the real kernel: segment 3-7 entered after the
+        boundary's qa epilogue, serving forms, rows 6/12/24. One Mosaic call (the
+        segment kernel, collective id 21, its declared VMEM + 12 MiB) besides the
+        local writer's XLA scatter; the 5 pools donated, nothing else aliased."""
+        cases = [
+            [t, [3, 4, 5, 6, 7], "xla", "l2_mk_segment", "residual"]
+            for t in (6, 12, 24)
+        ]
+        for result in _run_export(cases):
+            t = result["case"][0]
+            self.assertEqual(result["inputs"], result["n_args"])
+            self.assertEqual(result["donated"], 5)
+            self.assertEqual(result["outs"], _expected_outs(t, 5))
+            self.assertEqual(result["collective_id"], 21)
+            # The PB-megakernel declared-VMEM rule (<= 48-52 MiB) at every bucket.
+            self.assertLessEqual(result["declared_mib"], 48)
+            self.assertEqual(
+                result["mosaic"],
+                [[f"dsv41_l2_mk_segment_L5_t{t}_res", 21, result["limit_mib"]]],
+                result["case"],
+            )
+
+
+# --------------------------------------------------------------------------- #
+# The segment kernel vs the stub through the op, 8 interpreted CPU devices.
+# --------------------------------------------------------------------------- #
+# rel L2 bounds, segment kernel vs stub (the unfused chain), the real rows of a
+# 3-layer segment. Not elementwise: every activation is requantized to FP8 per
+# row (wq_b, wo_a, wo_b, shared expert, expert FFN), so one bf16 ulp flips FP8
+# codes downstream (agent-tasks/reports/dsv41-mk-rung2.md, rung-2 NOTES §5-6):
+# the unfused reference against ITSELF with one ulp on one input element moves
+# y 3.4e-3 in one layer and that row's y / residual / kv 1.1e-1 / 6.3e-2 /
+# 3.9e-2 after 3 layers; the kernel vs that reference at L = 3 measured y
+# 8.2-9.9e-2, residual 4.0-5.4e-2, kv 2.9-3.7e-2, gates <= 2e-2, with 0.2-5% of
+# elements outside the pack's elementwise 5e-2 after one layer and most of y
+# after three. Measured here (segment 21-23, rows 6 / 12 / 12 with a padding
+# request, both entries): y 9.3e-2..9.8e-2, residual 5.0e-2..5.8e-2, kv
+# 2.1e-2..6.0e-2, pre / post / comb <= 1.9e-2. A wrong integration (the stacked
+# tables in reverse layer order) gives y 1.35, residual 1.1, kv 0.94-1.1, gates
+# 0.15-0.39. The bounds sit ~2x above the correct runs and 3-10x below that
+# control.
+NUMERICS_REL_L2 = {
+    "y": 0.2,
+    "residual": 0.12,
+    "kv": 0.12,
+    "pre": 0.05,
+    "post": 0.05,
+    "comb": 0.05,
+}
+_NUMERICS = Path(__file__).resolve().with_name("dsv41_l2_mk_cpu_numerics.py")
+# The helper peaks at ~9 GB host memory (8 ranks' weights, their device copies
+# and interpret-mode memory): skip rather than get the suite OOM-killed.
+_NUMERICS_MIN_RAM = 16 << 30
+
+
+def _host_ram() -> int:
+    try:
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (ValueError, OSError, AttributeError):
+        return 0
+
+
+@unittest.skipIf(
+    _host_ram() < _NUMERICS_MIN_RAM, "needs >= 16 GiB host memory (peaks ~9 GiB)"
+)
+class TestSegmentNumerics(CustomTestCase):
+    """Segment 21-23 through l2_verify_mk.forward_layer -> the op -> the
+    program on 8 interpreted CPU devices (dsv41_l2_mk_cpu_numerics.py): the
+    real segment kernel against the unfused-chain stub, each entered after the
+    boundary's qa epilogue as c4 serves it, with the serving router weight,
+    the load-time slab, stacked expert tables and n_live."""
+
+    def _run(self, rows, runs, pad_requests=0) -> dict:
+        root = Path(prog.__file__).resolve().parents[3]
+        env = dict(os.environ, PYTHONPATH=f"{root / 'python'}{os.pathsep}{root}")
+        args = dict(
+            segment=[21, 22, 23], rows=rows, pad_requests=pad_requests, runs=runs
+        )
+        proc = subprocess.run(
+            [sys.executable, str(_NUMERICS), __import__("json").dumps(args)],
+            capture_output=True, text=True, env=env, timeout=1800,
+        )  # fmt: skip
+        self.assertEqual(proc.returncode, 0, proc.stderr[-4000:])
+        report = __import__("json").loads(proc.stdout.split("RESULTS", 1)[1])
+        (case,) = report.values()
+        for name in case["rank_spread"]:
+            # Replicated outputs are bit-identical on every rank; the writer
+            # touched only this step's rows.
+            self.assertEqual(case["rank_spread"][name], 0.0, name)
+            self.assertEqual(case["pool_rest_changed"][name], 0.0, name)
+        return case
+
+    def _assert_close(self, outputs, what, residual_entry=True):
+        for key, stats in outputs.items():
+            bound = NUMERICS_REL_L2["kv" if key.startswith("kv") else key]
+            self.assertLess(stats["rel_l2"], bound, f"{what}: {key} {stats}")
+        if residual_entry:
+            # The first layer's kv is the boundary's, written as is by both
+            # (the identity entry recomputes it in the kernel's K-9).
+            self.assertEqual(outputs["kv21"]["max_abs"], 0.0, what)
+
+    def test_rows_6_both_entries(self):
+        case = self._run(
+            6,
+            [
+                ["stub", "stub", "residual", None],
+                ["kernel", "l2_mk_segment", "residual", None],
+                # No qa results from the boundary: the identity seam, the
+                # kernel recomputing the first K-9.
+                ["kernel_identity", "l2_mk_segment", "pending_y", None],
+            ],
+        )
+        self._assert_close(case["kernel"], "kernel")
+        self._assert_close(
+            case["kernel_identity"], "kernel, identity entry", residual_entry=False
+        )
+
+    def test_rows_12_and_the_tolerance_catches_a_wrong_integration(self):
+        case = self._run(
+            12,
+            [
+                ["stub", "stub", "residual", None],
+                ["kernel", "l2_mk_segment", "residual", None],
+                ["wrong_tables", "stub", "residual", "reversed"],
+            ],
+        )
+        self._assert_close(case["kernel"], "kernel")
+        for key, stats in case["wrong_tables"].items():
+            if key != "kv21":
+                bound = NUMERICS_REL_L2["kv" if key.startswith("kv") else key]
+                self.assertGreater(stats["rel_l2"], 2 * bound, f"control: {key}")
+
+    def test_rows_12_with_a_padding_request(self):
+        """One real request in the 12-row bucket: n_live = 6, the padding
+        request's rows route no expert and attend nothing."""
+        case = self._run(
+            12,
+            [
+                ["stub", "stub", "residual", None],
+                ["kernel", "l2_mk_segment", "residual", None],
+            ],
+            pad_requests=1,
+        )
+        self._assert_close(case["kernel"], "kernel")
 
 
 if __name__ == "__main__":

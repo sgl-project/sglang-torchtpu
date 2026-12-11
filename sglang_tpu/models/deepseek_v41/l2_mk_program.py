@@ -1,22 +1,38 @@
 # SPDX-License-Identifier: Apache-2.0
 """DeepSeek-V4.1 Layout-2 verify megakernel: the per-segment serving program (JAX side).
 
-One program per (segment, verify-rows bucket), run as one custom op per segment
-call (``l2_verify_mk``): per device, inside one ``shard_map`` over the TP8
-("model",) mesh,
+One program per (call, entry, verify-rows bucket), run as one custom op per
+segment call (``l2_verify_mk``): per device, inside one ``shard_map`` over the
+TP8 ("model",) mesh,
 
   1. ``segment_call`` of ``kernels/l2_mk_segment.py`` (or the unfused-chain stub
-     ``kernels/l2_mk_unfused.py``): every layer of the segment, the SWA pools
-     read only, this step's SWA row of every layer returned;
+     ``kernels/l2_mk_unfused.py``): every layer of the call, the SWA pools read
+     only, this step's SWA row of every layer returned;
   2. the local writer (``kernels/l2_mk_writer.py``): those rows into the donated
      pools. The kernel itself aliases nothing: XLA copies every operand a
      remote-DMA kernel aliases (F-0134), a pool copy per call.
 
-The kernel's state is shifted (kernels/l2_mk_segment.py): it starts at the
-MoE -> attention seam with a pending MoE output ``y`` and its gates, and returns
-the last layer's. The caller enters a segment with ``identity_seam`` (the
-serving loop hands over a materialized residual) and closes the returned state
-with the serving boundary.
+Serving forms go in as they are, nothing is transposed or reshaped per call:
+the router weight as nn.Linear's [384, 5120]; the small per-layer tensors
+(norms, per-channel scales [N, 1], sinks, mHC scale / base, router bias) as one
+f32 slab per call built at load (``SMALL_WEIGHTS``, the kernel's
+``small_slab`` layout); a multi-layer call's routed-expert tables stacked once at
+load on the expert axis. The step's own inputs (positions, RoPE rows, starts,
+SWA metadata, the gather group's record scales and counts, the live-row count)
+go through the kernel's ``prepare_step`` once per program, i.e. once per
+segment call (each segment reads its own gather group).
+
+Entry (``SegmentStatic.enter``):
+  "residual"   the serving boundary at the end of the preceding index layer ran
+               this segment's first K-9 seam and its qa epilogue (G-B-lite):
+               the call takes the residual after it, its gate triplet and
+               (q_lora, kv), and starts the first layer at wq_b;
+  "pending_y"  the kernel's shifted state (a pending MoE output ``y`` and its
+               gates): later calls of a segment in "layer" mode, and the
+               identity seam (y = 0, post = 0, comb = I) when the boundary left
+               no qa results.
+The call returns the last layer's shifted state, which the caller closes with
+the serving boundary.
 
 Every operand is each device's local tensor (``P("model")`` on dim 0, as Muse's
 program); the rank is an input, never ``lax.axis_index``. No torch import here,
@@ -38,8 +54,9 @@ MODES = ("off", "layer", "segment")
 WRITERS = ("xla", "sparsecore")
 
 # Per-layer weights, kernels/l2_mk_segment.LAYER_WEIGHTS without "swa" (the pools
-# travel separately: they are the donated operands). Each is the serving
-# module's tensor as stored; ``to_contract`` turns it into the kernel's form.
+# travel separately: they are the donated operands), each the serving module's
+# tensor as stored. The boot / per-segment gates check all of them; the op takes
+# the large ones (BIG_WEIGHTS) per layer and the small ones packed in the slab.
 LAYER_WEIGHTS = (
     "attn_mix",
     "attn_scale",
@@ -67,18 +84,61 @@ LAYER_WEIGHTS = (
     "sh_w2",
     "sh_s2",
 )
-EXPERT_TABLES = ("w1", "w2", "s1", "s2")
-# Serving keeps per-channel FP8 scales as [N, 1] (fp8_linear) and the router
-# weight as [E, K]; the kernel contract takes [N] and [K, E].
-_FLAT_SCALES = frozenset({"qa_s", "wq_b_s", "wo_a_s", "wo_b_s", "sh_s13", "sh_s2"})
-_TRANSPOSED = frozenset({"gate_w"})
+# kernels/l2_mk_segment._BIG without "swa": streamed from HBM, one operand per
+# layer each, in the serving form (gate_w [384, 5120]).
+BIG_WEIGHTS = (
+    "attn_mix",
+    "qa_w",
+    "wq_b",
+    "wo_a",
+    "wo_b",
+    "ffn_mix",
+    "gate_w",
+    "sh_w13",
+    "sh_w2",
+)
+# kernels/l2_mk_segment._SMALL: (name, elements) in the per-layer f32 slab row,
+# each entry at a 128-lane aligned offset (SMALL_LAYOUT); bf16 norms widen
+# exactly, [N, 1] scales flatten.
+SMALL_WEIGHTS = (
+    ("qa_s", 1792),
+    ("q_norm", 1280),
+    ("kv_norm", 512),
+    ("wq_b_s", 4096),
+    ("sink", 8),
+    ("wo_a_s", 1024),
+    ("wo_b_s", 5120),
+    ("attn_scale", 3),
+    ("attn_base", 24),
+    ("attn_norm", 5120),
+    ("ffn_scale", 3),
+    ("ffn_base", 24),
+    ("ffn_norm", 5120),
+    ("gate_bias", 384),
+    ("sh_s13", 576),
+    ("sh_s2", 5120),
+)
+LANE = 128
 
-# Step operands, in op order. (y, residual, post, comb, pre) is the shifted
-# state; ``swa_records`` [T] i32 are the rows' SWA slots
-# (metadata.swa_write_records: -1 on padding rows), read by the writer.
+
+def _small_layout():
+    out, offset = {}, 0
+    for name, n in SMALL_WEIGHTS:
+        out[name] = (offset, n)
+        offset += -(-n // LANE) * LANE
+    return out, offset
+
+
+SMALL_LAYOUT, SMALL_LANES = _small_layout()
+EXPERT_TABLES = ("w1", "w2", "s1", "s2")
+ENTRIES = ("residual", "pending_y")
+
+# Step operands, in op order. (residual, post, comb, pre) is the entry state
+# (ENTRY_OPERANDS add the rest); ``swa_records`` [T] i32 are the rows' SWA slots
+# (metadata.swa_write_records: -1 on padding rows), read by the writer;
+# ``n_live`` [1] i32 the real verify rows (rows >= it route no expert).
 STEP_OPERANDS = (
     "rank",
-    "y",
     "residual",
     "post",
     "comb",
@@ -92,7 +152,9 @@ STEP_OPERANDS = (
     "main_scales",
     "main_counts",
     "swa_records",
+    "n_live",
 )
+ENTRY_OPERANDS = {"residual": ("q_lora", "kv"), "pending_y": ("y",)}
 OUTPUTS = ("y", "residual", "post", "comb", "pre")
 
 
@@ -114,13 +176,20 @@ class SegmentStatic(NamedTuple):
     moe_tp: int
     kernel: str  # "l2_mk_segment" | "stub"
     writer: str  # one of WRITERS
+    enter: str = "residual"  # one of ENTRIES
+    # The call's expert tables are its layers' stacked on the expert axis (a
+    # multi-layer call); a one-layer call takes the layer's own tables.
+    stacked: bool = False
+    knobs: tuple = ()  # parse_knobs: the segment kernel's cfg
 
     @property
     def tag(self) -> str:
         """Stable across ranks and restarts: names the exported program."""
+        knobs = "".join(f"_{name}{value}" for name, value in self.knobs)
         return (
             f"l{self.layers[0]}-{self.layers[-1]}_r{''.join(map(str, self.kinds))}"
-            f"_{self.kernel}_{self.writer}"
+            f"_{self.kernel}_{self.writer}_{'res' if self.enter == 'residual' else 'y'}"
+            f"{knobs}"
         )
 
 
@@ -171,6 +240,34 @@ def parse_writer(value: Optional[str]) -> str:
             f"SGLANG_TPU_DSV41_L2_VERIFY_MK_WRITER={value!r}: expected one of {WRITERS}"
         )
     return writer
+
+
+# kernels/l2_mk_segment.DEFAULT_CFG's keys (mk_vmem_mib: MiB, default the
+# kernel's declared VMEM + 12 MiB).
+KNOBS = (
+    "expert_loop_depth",
+    "mk_prefetch",
+    "mk_layer_loop",
+    "mk_strided",
+    "mk_vmem_mib",
+)
+
+
+def parse_knobs(value: Optional[str]) -> tuple:
+    """``"mk_strided=0,mk_vmem_mib=62"`` -> (("mk_strided", 0), ("mk_vmem_mib",
+    62)), sorted; empty -> () (the kernel's defaults)."""
+    out = {}
+    for item in (value or "").split(","):
+        if not item.strip():
+            continue
+        name, sep, number = (part.strip() for part in item.partition("="))
+        if name not in KNOBS or not sep or not number.lstrip("-").isdigit():
+            raise ValueError(
+                f"SGLANG_TPU_DSV41_L2_VERIFY_MK_KNOBS={value!r}: expected "
+                f"name=int pairs with names in {KNOBS}"
+            )
+        out[name] = int(number)
+    return tuple(sorted(out.items()))
 
 
 def parse_segment_filter(value: Optional[str]) -> Optional[frozenset]:
@@ -238,28 +335,28 @@ def rows_reason(rows: int, loop_max_rows: int) -> Optional[str]:
 # --------------------------------------------------------------------------- #
 # Operand layout.
 # --------------------------------------------------------------------------- #
-def operand_names(n_layers: int) -> tuple:
-    """Flat op operand names: step, then per layer its weights and expert
-    tables, then the per-layer SWA pools (donated)."""
-    names = list(STEP_OPERANDS)
-    for layer in range(n_layers):
-        names += [f"l{layer}.{n}" for n in LAYER_WEIGHTS + EXPERT_TABLES]
-    names += [f"l{layer}.swa" for layer in range(n_layers)]
-    return tuple(names)
+def step_names(enter: str) -> tuple:
+    if enter not in ENTRIES:
+        raise ValueError(f"entry {enter!r}: one of {ENTRIES}")
+    return STEP_OPERANDS + ENTRY_OPERANDS[enter]
 
 
-def pool_argnums(n_layers: int) -> tuple:
-    n = len(operand_names(n_layers))
+def weight_names(n_layers: int) -> tuple:
+    """Per layer its large weights, then the call's slab and expert tables."""
+    names = [f"l{layer}.{n}" for layer in range(n_layers) for n in BIG_WEIGHTS]
+    return tuple(names) + ("slab",) + EXPERT_TABLES
+
+
+def operand_names(n_layers: int, enter: str = "residual") -> tuple:
+    """Flat op operand names: step, weights, then the per-layer SWA pools
+    (donated)."""
+    pools = tuple(f"l{layer}.swa" for layer in range(n_layers))
+    return step_names(enter) + weight_names(n_layers) + pools
+
+
+def pool_argnums(n_layers: int, enter: str = "residual") -> tuple:
+    n = len(operand_names(n_layers, enter))
     return tuple(range(n - n_layers, n))
-
-
-def to_contract(name: str, array):
-    """A serving tensor in the kernel contract's form (a no-op for most)."""
-    if name in _FLAT_SCALES:
-        return array.reshape(-1)
-    if name in _TRANSPOSED:
-        return array.T
-    return array
 
 
 # --------------------------------------------------------------------------- #
@@ -309,45 +406,79 @@ def build_body(static: SegmentStatic):
 
     segment_call, stub = resolve_kernel(static.kernel)
     n_layers = len(static.layers)
-    names = operand_names(n_layers)
+    names = operand_names(n_layers, static.enter)
 
     def body(*xs):
         ops = dict(zip(names, xs, strict=True))
         pools = [ops[f"l{i}.swa"] for i in range(n_layers)]
         layers = []
         for i in range(n_layers):
-            weights = {n: to_contract(n, ops[f"l{i}.{n}"]) for n in LAYER_WEIGHTS}
+            weights = {n: ops[f"l{i}.{n}"] for n in BIG_WEIGHTS}
             weights["swa"] = pools[i]
             layers.append(weights)
-        experts = [
-            tuple(ops[f"l{i}.{n}"] for n in EXPERT_TABLES) for i in range(n_layers)
-        ]
-        extra = {}
+        step_inputs = tuple(
+            ops[n]
+            for n in (
+                "positions",
+                "rope_table",
+                "inv_rope",
+                "starts",
+                "swa_meta",
+                "main_words",
+                "main_scales",
+                "main_counts",
+            )
+        )
+        n_live = ops["n_live"]
+        if static.enter == "residual":
+            first = dict(enter="residual", q_lora=ops["q_lora"], kv=ops["kv"])
+            y = None
+        else:
+            first = dict(enter="pending_y")
+            y = ops["y"]
         if stub:
             extra = dict(
+                n_live=n_live,
                 swa_records=ops["swa_records"],
                 logical_inter=static.logical_inter,
                 topk=static.topk,
                 routed_scale=static.routed_scale,
                 moe_tp=static.moe_tp,
             )
+        else:
+            from sglang_tpu.models.deepseek_v41.kernels.l2_mk_segment import (
+                prepare_step,
+            )
+
+            positions, rope_table, inv_rope, starts, swa_meta, _, scales, counts = (
+                step_inputs
+            )
+            extra = dict(
+                step=prepare_step(
+                    positions,
+                    rope_table,
+                    inv_rope,
+                    starts,
+                    swa_meta,
+                    scales,
+                    counts,
+                    n_live=n_live,
+                ),
+                cfg=dict(static.knobs),
+            )
         out = segment_call(
-            ops["y"],
+            y,
             ops["residual"],
             ops["post"],
             ops["comb"],
             ops["pre"],
-            ops["positions"],
-            ops["rope_table"],
-            ops["inv_rope"],
-            ops["starts"],
-            ops["swa_meta"],
-            ops["main_words"],
-            ops["main_scales"],
-            ops["main_counts"],
+            *step_inputs,
             layers,
-            experts,
+            tuple(ops[n] for n in EXPERT_TABLES),
             ops["rank"],
+            **first,
+            slab=ops["slab"],
+            experts_stacked=static.stacked,
             layer_kinds=static.kinds,
             swa_overlay=True,
             sm_scale=static.sm_scale,
@@ -374,7 +505,7 @@ def build_program(static: SegmentStatic, mesh):
     from jax.sharding import PartitionSpec as P
 
     n_layers = len(static.layers)
-    n_args = len(operand_names(n_layers))
+    n_args = len(operand_names(n_layers, static.enter))
     n_out = len(OUTPUTS) + n_layers
     sharded = jax.shard_map(
         build_body(static),
@@ -387,7 +518,7 @@ def build_program(static: SegmentStatic, mesh):
     def program(*xs):
         return tuple(sharded(*xs))
 
-    donate = pool_argnums(n_layers)
+    donate = pool_argnums(n_layers, static.enter)
     out_shardings = tuple(NamedSharding(mesh, P("model")) for _ in range(n_out))
     jit_fn = jax.jit(
         program, donate_argnums=donate, keep_unused=True, out_shardings=out_shardings

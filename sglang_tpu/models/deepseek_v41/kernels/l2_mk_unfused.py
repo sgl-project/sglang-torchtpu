@@ -1,21 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Stub of ``kernels/l2_mk_segment.segment_call``: the same contract, run as the
-unfused serving chain of each plain layer (one Pallas call or XLA op per step).
+"""Stub of ``kernels/l2_mk_segment.segment_call``: the same serving contract, run
+as the unfused serving chain of each plain layer (one Pallas call or XLA op per
+step).
 
-Lets the Layout-2 verify integration (l2_verify_mk, l2_mk_program) build, export
-and run before the segment kernel exists (SGLANG_TPU_DSV41_L2_VERIFY_MK_STUB=1,
-or when that module is missing). Per layer, as the Perf Lab pack
-``sglang-dsv41-l2-layer-unfused`` chains the c4 serving path:
+The Layout-2 verify integration (l2_verify_mk, l2_mk_program) runs it with
+SGLANG_TPU_DSV41_L2_VERIFY_MK_STUB=1 for plumbing and accuracy comparisons: same
+op, same operands (the serving router weight, the load-time slab, stacked
+expert tables, the residual entry, live rows), the unfused per-layer chain as
+the Perf Lab pack ``sglang-dsv41-l2-layer-unfused`` chains the c4 serving path:
 
   K-9   qa_chain_op._boundary_qa_rope: fold the pending y, the attention gates,
-        the wqkv_a W8A8 + q/kv RMSNorm + kv RoPE epilogue
+        the wqkv_a W8A8 + q/kv RMSNorm + kv RoPE epilogue (skipped for the first
+        layer with enter="residual": the boundary ran it)
   qb    the XLA FP8 wq_b, then the V4 Pallas RoPE
   csa2  ops/csa2._attend_gathered over the layer's SWA pages and the gathered
         main records
   oproj the FP8 wo_a and wo_b, then the two-shot all-reduce (rank input)
   K-10  shifted_post_pre_rms._shifted_jax
-  MoE   sqrtsoftplus choice top-k router, the local EP4 expert loop and the TP8
-        shared expert, then the two-shot all-reduce
+  MoE   sqrtsoftplus choice top-k router (rows >= n_live route nothing, as
+        LOCAL_EXPERT_LIVE_ROWS), the local EP4 expert loop and the TP8 shared
+        expert, then the two-shot all-reduce
 
 Not for timing: the kernel attends this step's rows from VMEM, the stub writes
 them into a copy of each layer's SWA pages first (``swa_overlay``).
@@ -28,13 +32,19 @@ import jax.numpy as jnp
 
 WORLD = 8
 MULT = 4
+HIDDEN = 5120
 HEAD_DIM = 512
 MAX_SELECTED = 512
 Q_RANK = 1280
+EXPERTS = 384
+N_LOCAL = 96  # EP4: experts per EP rank (the kernel's N_LOCAL)
+INTER_PAD = 1536  # the expert tables' padded intermediate (the kernel's INTER_PAD)
 RENORM_EPS = 1e-20
 SWIGLU_LIMIT = 10.0
 # local_expert_moe.LOOP_ROW_ALIGN: the expert loop runs whole sublane tiles.
 LOOP_ROW_ALIGN = 8
+# The slab's bf16 entries (the serving norms); the rest are f32.
+_BF16_SMALL = frozenset({"q_norm", "kv_norm", "attn_norm", "ffn_norm"})
 
 
 class SegmentOut(NamedTuple):
@@ -68,10 +78,14 @@ def _fp8_linear(x, w, s):
 
 def _router(x, gate_w, gate_bias, route_bias, *, topk, routed_scale):
     """sqrt(softplus(logits)) scores, choice = scores + bias, the top-k kernel,
-    renormalized and scaled (router_topk_tpu.vision_topk_around's text path)."""
+    renormalized and scaled (router_topk_tpu.vision_topk_around's text path).
+    ``gate_w`` is serving's nn.Linear [E, K] or the Perf Lab pack's [K, E]."""
     from sglang_tpu.kernels.router_topk import router_topk_jax
 
-    logits = jnp.dot(x, gate_w, preferred_element_type=jnp.float32)
+    contract = 1 if gate_w.shape[0] == EXPERTS else 0
+    logits = jax.lax.dot_general(
+        x, gate_w, (((1,), (contract,)), ((), ())), preferred_element_type=jnp.float32
+    )
     scores = jnp.sqrt(jax.nn.softplus(logits))
     choice = scores + gate_bias[None, :].astype(jnp.float32)
     if route_bias is not None:
@@ -90,15 +104,18 @@ def _router(x, gate_w, gate_bias, route_bias, *, topk, routed_scale):
     return weights / (total + RENORM_EPS) * routed_scale, ids
 
 
-def _routed(x, ids, weights, tables, ep_rank, *, logical_inter):
-    """This rank's local experts (EP rank ``ep_rank``) through the expert loop."""
+def _routed(
+    x, ids, weights, tables, ep_rank, n_live, *, logical_inter, n_local, padded_inter
+):
+    """This rank's local experts (EP rank ``ep_rank``) through the expert loop;
+    rows >= ``n_live`` pick none (local_expert_moe.mask_padding_rows)."""
     from sglang_tpu.models.deepseek_v41 import fused_ep
     from sglang_tpu.models.deepseek_v41.local_expert_loop import build_expert_loop
 
     w1, w2, s1, s2 = tables
-    n_local = w1.shape[0]
     local = ids - ep_rank * n_local
     valid = (local >= 0) & (local < n_local)
+    valid &= (jnp.arange(ids.shape[0]) < n_live.reshape(()))[:, None]
     weights = jnp.where(valid, weights, 0.0)
     local = jnp.where(valid, local, -1).astype(jnp.int32)
     t = x.shape[0]
@@ -112,7 +129,7 @@ def _routed(x, ids, weights, tables, ep_rank, *, logical_inter):
         topk=ids.shape[1],
         n_local=n_local,
         hidden=x.shape[1],
-        padded_inter=w2.shape[1],
+        padded_inter=padded_inter,
         logical_inter=logical_inter,
         act_fn=fused_ep.ACT_FN,
     )
@@ -152,8 +169,32 @@ def _attention(
     )
 
 
+def unpack_slab(row: jax.Array) -> dict:
+    """One layer's small tensors out of its slab row (l2_mk_program.SMALL_LAYOUT),
+    in the serving dtypes (the bf16 norms were widened exactly)."""
+    from sglang_tpu.models.deepseek_v41.l2_mk_program import SMALL_LAYOUT
+
+    out = {}
+    for name, (offset, n) in SMALL_LAYOUT.items():
+        v = row[offset : offset + n]
+        out[name] = v.astype(jnp.bfloat16) if name in _BF16_SMALL else v
+    out["sink"] = out["sink"].reshape(1, -1)
+    return out
+
+
+def _layer_tables(experts, index: int, n_layers: int, stacked: bool):
+    """Layer ``index``'s (w1, w2, s1, s2): its rows of the stacked tables (each
+    table L equal blocks on dim 0), else the one shared set."""
+    if not stacked:
+        return tuple(experts)
+    return tuple(
+        t.reshape(n_layers, t.shape[0] // n_layers, *t.shape[1:])[index]
+        for t in experts
+    )
+
+
 def segment_call(
-    y: jax.Array,
+    y: jax.Array | None,
     residual: jax.Array,
     post: jax.Array,
     comb: jax.Array,
@@ -167,9 +208,16 @@ def segment_call(
     main_scales: jax.Array,
     main_counts: jax.Array | None,
     layers: Sequence[Mapping[str, jax.Array]],
-    experts: Sequence[Sequence[jax.Array]],
+    experts: Sequence[jax.Array],
     rank: jax.Array,
     *,
+    enter: str = "pending_y",
+    q_lora: jax.Array | None = None,
+    kv: jax.Array | None = None,
+    n_live: jax.Array | int | None = None,
+    slab: jax.Array | None = None,
+    slab_offset: int = 0,
+    experts_stacked: bool = False,
     layer_kinds: Sequence[int] | None = None,
     route_bias: jax.Array | None = None,
     swa_overlay: bool = True,
@@ -186,10 +234,14 @@ def segment_call(
     topk: int = 6,
     routed_scale: float = 1.5,
     moe_tp: int = 2,
+    n_local: int = N_LOCAL,
+    padded_inter: int = INTER_PAD,
 ) -> SegmentOut:
-    """kernels/l2_mk_segment.segment_call's contract, unfused. Stub-only
-    keywords: ``swa_records`` [T] i32 (each row's SWA slot, needed for
-    ``swa_overlay``), and the model constants the kernel hard-codes."""
+    """kernels/l2_mk_segment.segment_call's contract (its serving keywords:
+    ``enter`` / ``q_lora`` / ``kv``, ``n_live``, ``slab`` / ``slab_offset``,
+    ``experts_stacked``), unfused. Stub-only keywords: ``swa_records`` [T] i32
+    (each row's SWA slot, needed for ``swa_overlay``), and the model constants
+    the kernel hard-codes."""
     from sglang_tpu.dsv4.rope import rope
     from sglang_tpu.kernels.twoshot_all_reduce import twoshot_all_reduce
     from sglang_tpu.models.deepseek_v41.kernels.l2_mk_writer import write_swa_rows
@@ -200,22 +252,33 @@ def segment_call(
 
     if swa_overlay and swa_records is None:
         raise ValueError("the stub's swa_overlay needs swa_records")
+    if (enter == "residual") != (q_lora is not None and kv is not None):
+        raise ValueError("enter='residual' takes q_lora and kv; 'pending_y' neither")
     t = residual.shape[0]
-    kinds = tuple(layer_kinds) if layer_kinds is not None else (2,) * len(layers)
+    n_layers = len(layers)
+    kinds = tuple(layer_kinds) if layer_kinds is not None else (2,) * n_layers
     ep_rank = rank[0] // moe_tp
+    live = starts[-1:] if n_live is None else jnp.asarray(n_live, jnp.int32)
+    residual = residual.reshape(t, -1)
 
     def all_reduce(x):
         return twoshot_all_reduce(x, world_size=WORLD, rank=rank)
 
     kvs = []
-    for index, w in enumerate(layers):
-        tables = experts[index] if len(experts) == len(layers) else experts[0]
-        residual, post, comb, _, pre, q_lora, kv = _boundary_qa_rope(
-            y, residual, post, comb, w["attn_mix"], w["attn_scale"], w["attn_base"],
-            pre, w["attn_norm"], w["qa_w"], w["qa_s"], w["q_norm"], w["kv_norm"],
-            positions, rope_table, rms_eps, hc_eps, sinkhorn, norm_eps, Q_RANK, qa_eps,
-        )  # fmt: skip
-        post = post.reshape(t, MULT)
+    for index, big in enumerate(layers):
+        w = dict(big)
+        if slab is not None:
+            w.update(unpack_slab(slab[slab_offset + index]))
+        tables = _layer_tables(experts, index, n_layers, experts_stacked)
+        if index == 0 and enter == "residual":
+            post, comb, pre = post.reshape(t, MULT), comb, pre
+        else:
+            residual, post, comb, _, pre, q_lora, kv = _boundary_qa_rope(
+                y, residual, post, comb, w["attn_mix"], w["attn_scale"], w["attn_base"],
+                pre, w["attn_norm"], w["qa_w"], w["qa_s"], w["q_norm"], w["kv_norm"],
+                positions, rope_table, rms_eps, hc_eps, sinkhorn, norm_eps, Q_RANK, qa_eps,
+            )  # fmt: skip
+            post = post.reshape(t, MULT)
         kvs.append(kv)
         heads = w["wq_b"].shape[1] // HEAD_DIM
         q = _fp8_linear(q_lora, w["wq_b"], w["wq_b_s"]).reshape(t, heads, HEAD_DIM)
@@ -250,7 +313,17 @@ def segment_call(
             topk=topk,
             routed_scale=routed_scale,
         )
-        routed = _routed(x, ids, weights, tables, ep_rank, logical_inter=logical_inter)
+        routed = _routed(
+            x,
+            ids,
+            weights,
+            tables,
+            ep_rank,
+            live,
+            logical_inter=logical_inter,
+            n_local=n_local,
+            padded_inter=padded_inter,
+        )
         shared = _shared(x, w["sh_w13"], w["sh_s13"], w["sh_w2"], w["sh_s2"])
         y = all_reduce(routed + shared)
     return SegmentOut(y, residual, post, comb, pre, jnp.stack(kvs))
