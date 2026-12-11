@@ -130,6 +130,7 @@ def test_qsa_model_forward_prefetches_exact_kv_before_indexer(
 
     layer = SimpleNamespace(
         is_qsa=True,
+        kv_fp4_quant=False,
         layer_id=7,
         alt_stream=None,
         _qsa_prefill_topk_bridges=[],
