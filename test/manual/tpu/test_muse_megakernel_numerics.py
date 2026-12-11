@@ -121,6 +121,15 @@ CASES = {
         ),
         # past the 32-chunk (32k-token) KV ring: the pipelined loop refills it
         Case("salfp8_c2q8_xl", "sal_fp8", 2, 8, (70000, 41000)),
+        # 32 rows: the largest base-program step, whose fp4 layers split the expert loop by rows
+        Case(
+            "salfp8_c4q8_s",
+            "sal_fp8",
+            4,
+            8,
+            (1300, 2900, 900, 2100),
+            opt_in=True,
+        ),
         # 40 live rows padded to 48: the row-tiled program (MKConfig.row_tile)
         Case(
             "salfp8_c5q8_s",
@@ -187,6 +196,16 @@ DEFAULT_EXACT = (
     ("salfp8_c2q8_s", "o_rs_streamed=False"),
     ("salfp8_c2q8_s", "unified_kv=True"),
 )
+# --nan: steps with every live row's embedding NaN, so no layer has a valid expert (past 8 rows).
+# Each case's plan must reach the y-block sends it covers (decode/tp/kernel.py):
+DEFAULT_NAN = {
+    # base program: fp8 layers run the plain expert loop, fp4 layers the split_rows one
+    "salfp8_c4q8_s": lambda c: not c.row_tile and c.split_rows and c.y_block_send,
+    # row-tiled program, VMEM-Y without pair-y
+    "salfp8_c5q8_s": lambda c: (
+        c.row_tile and c.tiled_vmem_y >= 1 and not c.tiled_pair_y and c.y_block_send
+    ),
+}
 
 
 # ----------------------------------------------------------------------------- seeded inputs
@@ -1433,7 +1452,52 @@ def run_case(
     dist.barrier()
 
 
-def summarize(cases: list, n_layers: int, out_dir: str) -> bool:
+def _nan_dir(out_dir: str, case: Case) -> str:
+    return os.path.join(out_dir, case.name + "_nan")
+
+
+def run_nan_case(runner: _Runner, case: Case, rank: int, out_dir: str, base: dict):
+    """One step with every live row's embedding NaN (see DEFAULT_NAN)."""
+    st = step_inputs(case)
+    emb = st.emb.clone()
+    emb[: st.n_live] = float("nan")
+    st = msgspec.structs.replace(st, emb=emb)
+    t0 = time.time()
+    hid, _, cfg = runner.step(case, st, runner.pools(case, st), case.expert_group, base)
+    cdir = _nan_dir(out_dir, case)
+    torch.save(hid, f"{cdir}/rank{rank}.pt")
+    dist.barrier()
+    if rank == 0:
+        n = st.n_live
+        hids = [torch.load(f"{cdir}/rank{d}.pt") for d in range(TP)]
+        res = {
+            "case": case.name,
+            "kernel_s": round(time.time() - t0, 1),
+            "plan": {
+                f: getattr(cfg, f)
+                for f in (
+                    "row_tile",
+                    "split_rows",
+                    "tiled_vmem_y",
+                    "tiled_pair_y",
+                    "y_block_send",
+                )
+            },
+            "plan_ok": bool(DEFAULT_NAN.get(case.name, lambda c: True)(cfg)),
+            # the upstream fault stays visible
+            "live_rows_nan": bool(torch.isnan(hid[:n].float()).any(dim=1).all()),
+            "ranks_identical": all(
+                torch.equal(hids[0].view(torch.int16), h.view(torch.int16))
+                for h in hids[1:]
+            ),
+        }
+        res["ok"] = res["plan_ok"] and res["live_rows_nan"] and res["ranks_identical"]
+        with open(f"{cdir}/result.json", "w") as f:
+            json.dump(res, f)
+    dist.barrier()
+
+
+def summarize(cases: list, nan_cases: list, n_layers: int, out_dir: str) -> bool:
     ok = True
     for case in cases:
         cdir = os.path.join(out_dir, case.name)
@@ -1456,6 +1520,11 @@ def summarize(cases: list, n_layers: int, out_dir: str) -> bool:
                             "MK_NUMERICS_EXACT " + json.dumps({**r, "rank": d}),
                             flush=True,
                         )
+    for case in nan_cases:
+        with open(f"{_nan_dir(out_dir, case)}/result.json") as f:
+            r = json.load(f)
+        ok &= r["ok"]
+        print("MK_NUMERICS_NAN " + json.dumps(r), flush=True)
     return ok
 
 
@@ -1464,6 +1533,8 @@ def main() -> None:
     ap.add_argument("--cases", nargs="*", default=list(DEFAULT_CASES))
     # flag=value toggles applied to every selected case (bit-identity); default: DEFAULT_EXACT
     ap.add_argument("--exact", nargs="*", default=None)
+    # cases to also run with NaN inputs; --nan alone: DEFAULT_NAN (--cases --nan: only those)
+    ap.add_argument("--nan", nargs="*", default=None)
     # MKConfig overrides for every run, e.g. vec_route=False (the reference check then
     # covers that variant)
     ap.add_argument("--base-cfg", nargs="*", default=[])
@@ -1495,6 +1566,7 @@ def main() -> None:
     from sglang_tpu.megakernels.muse_megakernel import ops
 
     cases = [CASES[c] for c in args.cases]
+    nan_cases = [] if args.nan is None else [CASES[c] for c in args.nan or DEFAULT_NAN]
     base = dict(_parse_flag(f) for f in args.base_cfg)
     global_layers = tuple(int(x) for x in args.global_layers.split(",") if x)
     if args.exact is None:
@@ -1505,7 +1577,9 @@ def main() -> None:
         shutil.rmtree(args.out_dir, ignore_errors=True)
         for c in cases:
             os.makedirs(os.path.join(args.out_dir, c.name))
-    max_position = max(step_inputs(c).max_position for c in cases)
+        for c in nan_cases:
+            os.makedirs(_nan_dir(args.out_dir, c))
+    max_position = max(step_inputs(c).max_position for c in cases + nan_cases)
     t0 = time.time()
     runner = _Runner(ops, args.layers, global_layers, rank, max_position)
     if rank == 0:
@@ -1516,9 +1590,16 @@ def main() -> None:
         run_case(runner, case, rank, args.out_dir, exact[case.name], base)
         if rank == 0:
             print(f"MK_NUMERICS_CASE {case.name} {time.time() - t0:.1f}s", flush=True)
+    for case in nan_cases:
+        t0 = time.time()
+        run_nan_case(runner, case, rank, args.out_dir, base)
+        if rank == 0:
+            print(
+                f"MK_NUMERICS_CASE {case.name}_nan {time.time() - t0:.1f}s", flush=True
+            )
     ok = True
     if rank == 0:
-        ok = summarize(cases, args.layers, args.out_dir)
+        ok = summarize(cases, nan_cases, args.layers, args.out_dir)
         print("MK_NUMERICS_PASS" if ok else "MK_NUMERICS_FAIL", flush=True)
     print(f"MK_NUMERICS_DONE rank={rank}", flush=True)
     dist.barrier()

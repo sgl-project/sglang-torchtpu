@@ -502,6 +502,11 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
             "y",
         )
 
+    def send_block(nb):
+        owner = blk_owner(nb)
+        pl.when(owner * Rc < n_live)(y_block_cp(owner).start)
+        return nb + 1
+
     if use_pair_y:
         core_y = me % 2
         chip_y = me // 2
@@ -990,11 +995,6 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                 end = rget("blk_end", jnp.minimum(nb, c.tp - 2))
                 return (nb < c.tp - 1) & (end <= i + 1)
 
-            def send_block(nb):
-                owner = blk_owner(nb)
-                pl.when(owner * Rc < n_live)(y_block_cp(owner).start)
-                return nb + 1
-
             return jax.lax.while_loop(ready, send_block, carry)
         return carry
 
@@ -1135,7 +1135,11 @@ def moe_tiled(k: KernelCtx, l, smr, kind, nxt):
                     S["ysend"].at[own_slice], pad_y.at[me], tsem(_TS_LOCAL)
                 )
                 pl.when(my_live)(ly_cp.start)
-            if not y_block:
+            if y_block:
+                # Send the blocks no expert closed (n_u = 0, e.g. NaN router scores),
+                # or the waits below never end.
+                jax.lax.while_loop(lambda nb: nb < c.tp - 1, send_block, nb_sent)
+            else:
                 for d in range(1, c.tp):
                     peer = coll._peer(d)
                     pl.when(peer * Rc < n_live)(y_block_cp(peer).start)
