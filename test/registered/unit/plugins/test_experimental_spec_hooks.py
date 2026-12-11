@@ -852,7 +852,6 @@ class TestExperimentalSpecHooks(CustomTestCase):
         from sglang_tpu.experimental.speculative import block_spec_worker
 
         backend = object.__new__(BaseTpuPallasRpaAttnBackend)
-        backend._next_verify_kv_lens = None
         worker = object.__new__(TpuBlockSpecWorker)
         worker._draft_block_width = 3
         worker._draft_runner = SimpleNamespace(attn_backend=backend)
@@ -896,8 +895,11 @@ class TestExperimentalSpecHooks(CustomTestCase):
         from sglang_tpu.attention_pallas_rpa_base import BaseTpuPallasRpaAttnBackend
 
         backend = object.__new__(BaseTpuPallasRpaAttnBackend)
-        backend._next_verify_kv_lens = None
         batch = SimpleNamespace(seq_lens=torch.tensor([10, 0]))
+        # Uninitialized stand-ins (subclasses skipping __init__) default to None.
+        initial = backend._target_verify_kv_lens(batch, 4)
+        self.assertEqual(initial.dtype, torch.int32)
+        self.assertEqual(initial.tolist(), [14, 4])
         handed = torch.tensor([7, 7], dtype=torch.int32)
         backend.set_next_verify_kv_lens(4, handed)
         with self.assertRaises(RuntimeError):
@@ -920,7 +922,6 @@ class TestExperimentalSpecHooks(CustomTestCase):
         )
 
         backend = object.__new__(BaseTpuPallasRpaAttnBackend)
-        backend._next_verify_kv_lens = None
         handed = torch.tensor([7, 7], dtype=torch.int32)
         with self.assertRaises(RuntimeError):
             with verify_kv_lens_context(backend, 4, handed):

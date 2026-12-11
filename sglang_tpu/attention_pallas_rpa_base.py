@@ -683,6 +683,11 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
     # model outputs during TPU precompile is enough to execute the graph.
     requires_kv_sync_after_compile = False
 
+    # (width, int32 [bs] seq_lens + width) a spec worker's compiled program
+    # built for the next TARGET_VERIFY forward; spares two eager launches.
+    # Class-level default so test stand-ins that bypass __init__ read None.
+    _next_verify_kv_lens: tuple[int, torch.Tensor] | None = None
+
     def __init__(
         self, model_runner: "ModelRunner", speculative_step_id: int = 0
     ) -> None:
@@ -828,9 +833,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         ] = {}
         # Host req_to_token page-slot columns, built by _host_page_columns.
         self._host_page_cols: torch.Tensor | None = None
-        # (width, int32 [bs] seq_lens + width) a spec worker's compiled program
-        # built for the next TARGET_VERIFY forward; spares two eager launches.
-        self._next_verify_kv_lens: tuple[int, torch.Tensor] | None = None
+        self._next_verify_kv_lens = None
         # Register the custom op eagerly so the (Python-introspection-heavy)
         # ``jax_op`` registration does not happen inside a ``torch.compile``
         # traced region — dynamo can't handle ``inspect.signature`` on the

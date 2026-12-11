@@ -346,7 +346,6 @@ class TestDraftKvRingWorker(CustomTestCase):
         self.generation[[1, 3]] = 1
         self._extend([1, 3], [0, 3000], [40, 20])
         backend = object.__new__(BaseTpuPallasRpaAttnBackend)
-        backend._next_verify_kv_lens = None
         self.worker._draft_block_width = _WIDTH
         self.worker._mask_token_id = 99
         self.worker._draft_runner = SimpleNamespace(attn_backend=backend)
