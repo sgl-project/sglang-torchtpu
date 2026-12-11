@@ -7,6 +7,7 @@ import logging
 import os
 from typing import Any
 
+from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
 from sglang.srt.managers.scheduler_components.weight_updater import (
     PluginWeightUpdateContext,
 )
@@ -55,6 +56,11 @@ def init_receiver(
         raise ValueError(
             "tpu-sync weight sync does not support elastic EP scale-up join "
             "(ep_join_mode='scale')"
+        )
+    if ep_size > 1 and get_global_expert_location_metadata() is not None:
+        raise ValueError(
+            "tpu-sync weight sync does not support EPLB / expert location "
+            f"metadata with ep_size={ep_size}"
         )
 
     prev: TpuSyncReceiver | None = context.state.get(_RECEIVER_KEY)

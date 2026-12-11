@@ -238,24 +238,33 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
         ):
             with self.assertRaisesRegex(ValueError, "elastic EP scale-up join"):
                 handlers.init_receiver(context=ctx, payload=payload)
-        self.assertEqual(ctx.state, {})
 
-    def test_init_receiver_allows_elastic_ep_recover(self) -> None:
-        model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
-        ctx = PluginWeightUpdateContext(
-            runners=[("target", SimpleNamespace(model=model))],
-            tp_rank=0,
-            tp_size=4,
-            state={},
-        )
-        fake_ctrl = _FakeControllerClient()
         with (
             patch.object(
                 handlers, "get_parallel", return_value=_parallel(ep_size=4, ep_rank=0)
             ),
+            patch.object(handlers, "get_exec", return_value=_exec_config()),
             patch.object(
-                handlers, "get_exec", return_value=_exec_config(ep_join_mode="recover")
+                handlers,
+                "get_global_expert_location_metadata",
+                return_value=SimpleNamespace(),
             ),
+        ):
+            with self.assertRaisesRegex(ValueError, "expert location metadata"):
+                handlers.init_receiver(context=ctx, payload=payload)
+        self.assertEqual(ctx.state, {})
+
+    def test_init_receiver_allows_ep_recover_and_ep1_expert_location(self) -> None:
+        model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+        payload = {
+            "controller_address": "127.0.0.1:50000",
+            "job_name": "engine-0",
+            "weight_shapes": {"weight": [4, 4]},
+            "weight_dtypes": {"weight": "bfloat16"},
+            "bind_ip": "127.0.0.1",
+        }
+        fake_ctrl = _FakeControllerClient()
+        with (
             patch.object(
                 tpu_sync_receiver,
                 "_new_weight_synchronizer",
@@ -273,18 +282,51 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
                 tpu_sync_receiver, "_variable_metadata", side_effect=lambda **kw: kw
             ),
         ):
-            handlers.init_receiver(
-                context=ctx,
-                payload={
-                    "controller_address": "127.0.0.1:50000",
-                    "job_name": "engine-0",
-                    "weight_shapes": {"weight": [4, 4]},
-                    "weight_dtypes": {"weight": "bfloat16"},
-                    "bind_ip": "127.0.0.1",
-                },
+            # Recover mode reuses the rank's original contiguous expert slice (offset == 0).
+            ctx_recover = PluginWeightUpdateContext(
+                runners=[("target", SimpleNamespace(model=model))],
+                tp_rank=0,
+                tp_size=4,
+                state={},
             )
-            self.assertEqual(len(fake_ctrl.registrations), 1)
-            self.assertIn(handlers._RECEIVER_KEY, ctx.state)
+            with (
+                patch.object(
+                    handlers,
+                    "get_parallel",
+                    return_value=_parallel(ep_size=4, ep_rank=0),
+                ),
+                patch.object(
+                    handlers,
+                    "get_exec",
+                    return_value=_exec_config(ep_join_mode="recover"),
+                ),
+            ):
+                handlers.init_receiver(context=ctx_recover, payload=payload)
+            self.assertIn(handlers._RECEIVER_KEY, ctx_recover.state)
+
+            # With ep_size == 1, every logical expert is transferred so metadata is safe.
+            ctx_ep1 = PluginWeightUpdateContext(
+                runners=[("target", SimpleNamespace(model=model))],
+                tp_rank=0,
+                tp_size=4,
+                state={},
+            )
+            with (
+                patch.object(
+                    handlers,
+                    "get_parallel",
+                    return_value=_parallel(ep_size=1, ep_rank=0),
+                ),
+                patch.object(handlers, "get_exec", return_value=_exec_config()),
+                patch.object(
+                    handlers,
+                    "get_global_expert_location_metadata",
+                    return_value=SimpleNamespace(),
+                ),
+            ):
+                handlers.init_receiver(context=ctx_ep1, payload=payload)
+            self.assertIn(handlers._RECEIVER_KEY, ctx_ep1.state)
+            self.assertEqual(len(fake_ctrl.registrations), 2)
 
     def test_handler_lifecycle_and_release_hbm(self) -> None:
         model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
