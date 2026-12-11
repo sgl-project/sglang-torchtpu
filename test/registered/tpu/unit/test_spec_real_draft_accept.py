@@ -85,10 +85,14 @@ def test_compiled_accept_and_shard_argmax_match_eager_argmax(bs):
         _assert_same(accept_real_draft_top_k_step(ids, *inputs[1:]), expected)
 
 
-if __name__ == "__main__":
+def _run_and_exit() -> None:
     # Skip libtpu atexit teardown after direct_compile tests pass (avoids SIGSEGV
     # when PJRT shuts down before module-level compiled_op caches are freed).
     rc = int(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))
     sys.stdout.flush()
     sys.stderr.flush()
     os._exit(rc)
+
+
+if __name__ == "__main__":
+    _run_and_exit()
