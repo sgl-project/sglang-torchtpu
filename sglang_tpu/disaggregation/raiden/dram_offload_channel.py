@@ -10,7 +10,8 @@ pool whose pages move.
 - Push: VICTIM_PUSH offers registered host pages; VICTIM_ACK says whether
   the decode stored them.
 - Recall: PULL_REQ names the host pages the decode offers, PREFIX_PULL asks for
-  a range of them, PREFIX_READY says they are registered for the prefill's read.
+  a range of them, PREFIX_READY says they are registered for the prefill's read;
+  PREFIX_DROP says the prefill gave the recall up and starts no read of them.
 
 A hybrid sliding-window model moves two page sets, each through its own host
 pool: the full-attention KV and the last sliding window, which ends where the
@@ -48,6 +49,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.host_page_metadata import (
 from sglang_tpu.disaggregation.raiden import sender as raiden_sender
 from sglang_tpu.disaggregation.raiden.common import _tcp_endpoint, logger
 from sglang_tpu.disaggregation.raiden.serde import (
+    PrefixDrop,
     PrefixPull,
     PrefixReady,
     VictimAck,
@@ -208,6 +210,7 @@ class DramOffloadChannel:
         return {
             PrefixPull.TAG: self._on_prefix_pull,
             PrefixReady.TAG: self._on_prefix_ready,
+            PrefixDrop.TAG: self._on_prefix_drop,
             VictimPush.TAG: self._on_victim_push,
             VictimTailPush.TAG: self._on_victim_tail_push,
             VictimAck.TAG: self._on_victim_ack,
@@ -498,6 +501,17 @@ class DramOffloadChannel:
             message=PrefixPull(room=room, first_page=first_page, num_pages=num_pages),
         )
 
+    def drop_prefix_pull(self, room: int, *, full: bool) -> None:
+        """Tell the decode this rank starts no read of what it registered for
+        the room's pull: the window pages, and the full pages with ``full``."""
+        with self._lock:
+            addr = self._mgr._prefill.decode_addr.get(room)
+        if addr is not None:
+            self._send(
+                endpoint=_tcp_endpoint(ip=addr[0], port=addr[1]),
+                message=PrefixDrop(room=room, full=full),
+            )
+
     def _on_prefix_ready(self, msg: List[bytes]) -> None:
         ready = PrefixReady.from_frames(msg)
         with self._lock:
@@ -611,6 +625,28 @@ class DramOffloadChannel:
             ),
         )
 
+    def _on_prefix_drop(self, msg: List[bytes]) -> None:
+        # Raiden cannot cancel the registrations: they stop holding the offer
+        # here, and the transfer drops their expiry at the deadline.
+        drop = PrefixDrop.from_frames(msg)
+        dropped = [self.prefix_req_id(drop.room, swa=True)]
+        if drop.full:
+            dropped.append(self.prefix_req_id(drop.room))
+        with self._lock:
+            # Only a decode offers pages; on the prefill these ids are its own
+            # reads, which still write their landing pages.
+            if drop.room not in self._offers:
+                return
+            for req_id in dropped:
+                self._withdraw_host_read_locked(req_id)
+
+    def _withdraw_host_read_locked(self, req_id: str) -> None:
+        """Forget a registered read no peer will start, unless it settled."""
+        if req_id in self._reads and self._reads[req_id] is None:
+            del self._reads[req_id]
+            self._poll_failing_since.pop(req_id, None)
+            self._read_transfers.pop(req_id).withdraw_read(req_id)
+
     def _register_pull_locked(
         self, room: int, pages: List[int], swa_pages: List[int]
     ) -> PrefixRegistration:
@@ -634,12 +670,12 @@ class DramOffloadChannel:
                 endpoint=self.host_control_address(),
                 page_metadata=metadata,
             )
-        # The full pages' registration stays owned by its native read when the
-        # window's is refused: raiden cannot withdraw it.
         swa_uuid = secrets.randbelow((1 << 63) - 1) + 1
         if not self._register_host_read_locked(
             self.prefix_req_id(room, swa=True), swa_uuid, swa_pages, swa=True
         ):
+            # The refusal starts no read of the full pages either.
+            self._withdraw_host_read_locked(self.prefix_req_id(room))
             return PrefixRegistration()
         return PrefixRegistration(
             uuid=uuid,

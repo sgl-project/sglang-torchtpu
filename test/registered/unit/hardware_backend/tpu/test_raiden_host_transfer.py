@@ -33,6 +33,21 @@ class TestRaidenHostTransfer(RaidenHostTransferFixture, CustomTestCase):
         self.assertIsNone(self.transfer.poll_transfer("send"))
         self.assertIsNone(self.transfer.poll_transfer("recv"))
 
+    def test_withdrawn_read_expires_without_a_failure_line(self) -> None:
+        """A registration no peer will start expires at raiden's deadline; that
+        report must not be logged as a failed transfer, while another read's
+        failure in the same report still is."""
+        self.transfer.register_read("7#px", 11, [1])
+        self.transfer.register_read("8#px", 12, [2])
+        self.transfer.withdraw_read("7#px")
+        self.native.reports.append(native_report(failed=["7#px", "8#px"]))
+        with self.assertLogs(raiden_transfer.logger, level="INFO") as logs:
+            self.assertEqual(self.transfer.poll_transfer("8#px"), "failed")
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("8#px", logs.output[0])
+        self.assertNotIn("7#px", self.transfer._host_transfers)
+        self.assertEqual(self.transfer._withdrawn, set())
+
     def test_victim_listener_uses_existing_pool_and_positive_port(self) -> None:
         """Zero disables host pull-serve in the native Python constructor."""
         calls = []

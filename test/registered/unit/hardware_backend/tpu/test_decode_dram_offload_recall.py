@@ -154,6 +154,9 @@ def _rank_coordination_worker(rank, store_path):
             )
             step()
             assert not recall._plans and len(recall._zombies) == 1
+            # Only the rank that started no read releases its decode's pages.
+            drops = fixture.mgr.drop_prefix_pull.call_args_list
+            assert drops == ([((ROOM,), {"full": True})] if rank == 0 else [])
             queue.queue = []
             step()
             assert len(recall._zombies) == 1
@@ -345,8 +348,46 @@ class TestRecallLifecycle(
         self.assertNotIn(ROOM, puller._plans)
         self.assertEqual(puller.stats["failed"], 1)
         mgr.start_host_read.assert_not_called()
+        mgr.drop_prefix_pull.assert_called_once_with(ROOM, full=True)
         puller.advance([req], waiting_reqs=[])
         self.assertEqual(host.available_size(), 32)
+
+    def test_request_leaving_before_its_read_releases_the_decode(self):
+        """The decode keeps the offered pages pinned for the read it
+        registered; a request that leaves bootstrap before that read starts
+        must release them rather than leave them to the read's deadline."""
+        mgr = self._scripted()
+        _, _, puller = self._build(host_capacity=32, mgr=mgr)
+        req = self._req()
+        puller.advance([req], waiting_reqs=[])
+        mgr.ready = PrefixRegistration(uuid=11, endpoint="10.0.0.2:5")
+        puller.drop_departed([])
+        mgr.drop_prefix_pull.assert_called_once_with(ROOM, full=True)
+        mgr.start_host_read.assert_not_called()
+
+    def test_window_read_that_does_not_start_drops_only_the_window(self):
+        """A hybrid pull whose full pages' read started but whose window read
+        did not is given up; the decode must keep serving the full read,
+        which still writes the landing pages."""
+        page = HYBRID_PAGE
+        mgr = recall_channel(offer_pages=4, window_pages=2)
+        mgr.read_done = None
+        mgr.start_host_read.side_effect = lambda *args, swa=False: not swa
+        cache, _ = hybrid_cache(window=2 * page)
+        puller = PrefillDramPrefixPuller(
+            offload_context(cache=cache, channel=mgr, page_size=page)
+        )
+        req = SimpleNamespace(
+            bootstrap_room=ROOM,
+            origin_input_ids=list(range(5 * page)),
+            extra_key=None,
+            cache_salt=None,
+        )
+        puller.advance([req], waiting_reqs=[])
+        puller.advance([req], waiting_reqs=[])
+        self.assertNotIn(ROOM, puller._plans)
+        self.assertEqual(puller.stats["failed"], 1)
+        mgr.drop_prefix_pull.assert_called_once_with(ROOM, full=False)
 
     def test_dropped_landing_is_freed_once_the_read_settled_on_every_rank(self):
         """Host evictions depend on the free room, so the ranks' host pools
@@ -407,6 +448,8 @@ class TestRecallLifecycle(
         # release is refused until the read settled.
         puller.drop_departed([])
         self.assertEqual(host.available_size(), 16)
+        # The decode serves the started read and settles its registration then.
+        mgr.drop_prefix_pull.assert_not_called()
         with self.assertRaisesRegex(RuntimeError, "not idle"):
             puller.release_all()
         mgr.read_done = False
@@ -876,6 +919,54 @@ class TestPushThenRecallBetweenTwoEngines(CustomTestCase):
         self.assertFalse(d.mgr.room_has_active_io(ROOM))
         self.assertFalse(p.mgr.is_failed(ROOM))
 
+    def test_recall_the_prefill_cannot_land_releases_the_decode_at_once(self):
+        """A recall the prefill gives up after the decode registered its pages
+        (here: no host room to land them) must not leave the decode reporting
+        a transfer in flight, its offer pinned and its cache unflushable until
+        the registration expires at raiden's deadline."""
+        p = self._engine(prefill_manager())
+        d = self._engine(decode_manager())
+        prefill = PrefillDramOffloadExtension(
+            recall=PrefillDramPrefixPuller(p.ctx), push=PrefillDramVictimPusher(p.ctx)
+        )
+        queue = SimpleNamespace(queue=[], _deferred_releases=[])
+        decode = DecodeDramOffloadExtension(
+            landing=decode_dram_victim_receiver.DecodeDramVictimReceiver(d.ctx),
+            source=DecodeDramPrefixOfferer(d.ctx, queue),
+        )
+        holds = dram_offload_hooks._holds_host_pages_outside_tree
+        session = list(range(100, 116))
+        radix_host_ops.insert_host_prefix(
+            d.cache, RadixKey(array("q", session)), d.host.alloc(16), 1
+        )
+        # Pages outside the prefill's tree fill its host pool: nothing to evict.
+        p.host.alloc(p.host.capacity)
+
+        req = pushed_req(room=ROOM, tokens=session + [1, 2, 3, 4])
+        decode_req = SimpleNamespace(req=req)
+        queue.queue.append(decode_req)
+        decode.source.offer_host_prefix(decode_req)
+        sender = sender_on(p.mgr)
+        d.mgr.register_decode_request(ROOM, [21, 22, 23], [], None, [PREFILL_INFO])
+        with SWITCH.override(True):
+            self._deliver(d, p)
+        self._prefill_step(prefill, [req])
+        self._deliver(p, d)
+        self.assertTrue(d.mgr.room_has_active_io(ROOM))
+        self._deliver(d, p)
+        self._prefill_step(prefill, [req])
+        self.assertEqual(prefill.recall.stats["no_memory"], 1)
+        self.assertEqual(sender.poll(), KVPoll.WaitingForInput)
+
+        self._deliver(p, d)
+        self.assertFalse(d.mgr.room_has_active_io(ROOM))
+        queue.queue.clear()
+        self._decode_step(decode)
+        self.assertFalse(holds(decode))
+        # Raiden cannot cancel the registration; the transfer absorbs its expiry.
+        self.assertEqual(d.host.transfer.withdrawn, {f"{ROOM}#px"})
+        self.assertFalse(d.mgr.is_failed(ROOM))
+
     def test_host_eviction_and_local_backup_do_not_forward_old_page_tags(self):
         d = self._engine(decode_manager())
         old_tokens, new_tokens = list(range(8)), list(range(100, 108))
@@ -1223,6 +1314,8 @@ class TestHostRecallEdgeCasesExtra(HostRecallEdgeCasesFixture, CustomTestCase):
         self.assertNotIn(ROOM, puller._plans)
         mgr.resolve_prefix_pull.assert_called_with(ROOM)
         mgr.start_host_read.assert_not_called()
+        # The decode registered the pages at READY; it must not wait for a read.
+        mgr.drop_prefix_pull.assert_called_once_with(ROOM, full=True)
         self.assertEqual(host.available_size(), 0)  # nothing leaked, nothing taken
         self.assertFalse(puller.holds_host_landing_pages())
 
@@ -1249,6 +1342,8 @@ class TestHostRecallEdgeCasesExtra(HostRecallEdgeCasesFixture, CustomTestCase):
         self.assertEqual(puller.stats["failed"], 1)
         self.assertNotIn(ROOM, puller._plans)
         mgr.start_host_read.assert_not_called()
+        # A refusal registered nothing on the decode.
+        mgr.drop_prefix_pull.assert_not_called()
         puller.free_settled_host_landings()
         self.assertEqual(host.available_size(), 32)  # landing freed
 

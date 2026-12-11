@@ -97,6 +97,7 @@ class FakeHostTransfer:
         self.results: dict[str, str | None] = {}
         self.registrations: dict[str, tuple[int, list[int], str]] = {}
         self.reads: dict[str, dict] = {}
+        self.withdrawn: set[str] = set()
         self.registration_error: Exception | None = None
         self.read_error: Exception | None = None
 
@@ -129,6 +130,10 @@ class FakeHostTransfer:
 
     def poll_transfer(self, req_id: str) -> str | None:
         return self.results.get(req_id)
+
+    def withdraw_read(self, req_id: str) -> None:
+        self.results.pop(req_id)
+        self.withdrawn.add(req_id)
 
     def forget_transfer(self, req_id: str) -> None:
         assert self.results.pop(req_id) is not None
@@ -900,4 +905,5 @@ class RaidenHostTransferFixture:
         self.transfer = RaidenKVTransfer.__new__(RaidenKVTransfer)
         self.transfer._mgr = self.native
         self.transfer._host_transfers = {}
+        self.transfer._withdrawn = set()
         self.transfer._host_control_port = 12345

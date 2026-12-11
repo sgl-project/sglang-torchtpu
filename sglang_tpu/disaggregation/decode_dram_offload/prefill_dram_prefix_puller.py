@@ -211,7 +211,7 @@ class PrefillDramPrefixPuller:
                 # A refused READY: given up before any landing page is
                 # reserved, so a refusal evicts nothing from host RAM.
                 self.stats["failed"] += 1
-                self._abandon_pull(room)
+                self._abandon_pull(room, decode_registered=False)
             elif settled:
                 plan.agreed_done = bool(done)
                 self._channel.resolve_prefix_pull(room)
@@ -358,23 +358,16 @@ class PrefillDramPrefixPuller:
                 locks=lock_host_path(self._cache, proposal.node),
             )
             asked.append(room)
-        sent = self._lockstep.reduce(
-            [
-                [
-                    int(
-                        self._channel.ask_prefix_pull(
-                            room, plan.first_page, plan.num_pages
-                        )
-                    )
-                ]
-                for room in asked
-                for plan in [self._plans[room]]
-            ],
-            dist.ReduceOp.MIN,
-        )
-        for room, (ok,) in zip(asked, sent):
+        sent_here = [
+            self._channel.ask_prefix_pull(room, plan.first_page, plan.num_pages)
+            for room in asked
+            for plan in [self._plans[room]]
+        ]
+        sent = self._lockstep.reduce([[int(ok)] for ok in sent_here], dist.ReduceOp.MIN)
+        for room, mine, (ok,) in zip(asked, sent_here, sent):
             if not ok:
-                self._abandon_pull(room)
+                # The decode may still register what this rank asked for.
+                self._abandon_pull(room, decode_registered=mine)
 
     def _start_agreed_reads(self, rooms: List[int]) -> None:
         """Reserve landing pages and start the reads of rooms whose READY every
@@ -386,7 +379,7 @@ class PrefillDramPrefixPuller:
         for room, (ok,) in zip(rooms, started):
             if not ok:
                 self.stats["failed"] += 1
-                self._abandon_pull(room)
+                self._abandon_pull(room, decode_registered=True)
 
     def insert_recalled_host_prefix(self, req: Any) -> bool:
         """Insert the request's recalled pages; whether a recall was inserted."""
@@ -451,7 +444,9 @@ class PrefillDramPrefixPuller:
         rank, so the drop is in step."""
         queued = {req.bootstrap_room for req in queued_reqs}
         for room in [room for room in self._plans if room not in queued]:
-            self._discard_plan(self._plans.pop(room))
+            plan = self._plans.pop(room)
+            self._drop_unstarted_reads(room, plan)
+            self._discard_plan(plan)
         for room in [room for room in self._offered if room not in queued]:
             del self._offered[room]
         for room in [room for room in self._covered_pages if room not in queued]:
@@ -528,7 +523,7 @@ class PrefillDramPrefixPuller:
         )
         if landings is None:
             self.stats["no_memory"] += 1
-            self._abandon_pull(room)
+            self._abandon_pull(room, decode_registered=True)
             return False
         plan.new_indices, plan.swa_indices = landings
         return True
@@ -611,9 +606,18 @@ class PrefillDramPrefixPuller:
             if id(pin.req) not in queued:
                 self._unpin(room)
 
-    def _abandon_pull(self, room: int) -> None:
-        self._discard_plan(self._plans.pop(room))
+    def _abandon_pull(self, room: int, *, decode_registered: bool) -> None:
+        plan = self._plans.pop(room)
+        if decode_registered:
+            self._drop_unstarted_reads(room, plan)
+        self._discard_plan(plan)
         self._channel.resolve_prefix_pull(room)
+
+    def _drop_unstarted_reads(self, room: int, plan: DramPrefixPullPlan) -> None:
+        # Until told, the decode keeps its offer pinned for a read that never
+        # starts. A pull starts its full pages' read first.
+        if len(plan.read_ids) < 1 + bool(plan.swa_remote):
+            self._channel.drop_prefix_pull(room, full=not plan.read_ids)
 
     def _discard_plan(self, plan: DramPrefixPullPlan) -> None:
         unlock_host_path(self._cache, plan.locks)
