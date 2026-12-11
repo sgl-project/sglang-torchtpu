@@ -553,7 +553,7 @@ def _sort_local_packed_lhs_indices(
                 num_local_experts=num_local_experts,
                 rotate_rs=rotate_rs,
                 pad_out_len=(n_flat if (n_flat % 16384 == 0) else 0),
-                lowreg=False,
+                lowreg=((ep_size == 8 and chunk_size == 2048) or (ep_size == 16 and chunk_size == 4096)),
                 hbm_stream=allow_hbm_stream,
                 allow_ovz_ep8=allow_ovz_ep8,
             )
@@ -3303,7 +3303,7 @@ def fused_moe_full_bridge_and_ffn(
                         return_rank_cnts=False,
                         bitonic_stage_a=_ep8_8k_rt,
                         fast_stage_b=(
-                            (t_local == 1024)
+                            (ep_size == 8 and t_local in (1024, 2048))
                             or (ep_size == 16 and t_local in (1024, 2048, 3072, 4096))
                         ),
                         omit_omid_on_tier0=True,
@@ -3719,7 +3719,7 @@ def fused_moe_full_bridge_and_ffn(
                                 tk_u8_arr.reshape(_c_rows // 16, 128),
                                 axis_name=expert_axis,
                                 tiled=False,
-                                xy_torus=((ep_size != 16) or (ep_size == 16 and _c_rows == 4096)),
+                                xy_torus=(ep_size != 16),
                                 collective_id=cid,
                             ).reshape(ep_size * _c_rows, topk)
                         return jax.lax.all_gather(
@@ -5505,8 +5505,8 @@ def fused_moe_full_bridge_and_ffn(
                                             or (ep_size == 16 and c_tok_k in (512, 1024, 1536, 2048, 3072))
                                         ),
                                         fast_stage_b=(
-                                            ep_size == 16
-                                            and c_tok_k in (512, 1024, 2048, 3072)
+                                            (ep_size == 8 and c_tok_k in (1024, 2048))
+                                            or (ep_size == 16 and c_tok_k in (512, 1024, 2048, 3072))
                                         ),
                                         omit_omid_on_tier0=True,
                                     )
