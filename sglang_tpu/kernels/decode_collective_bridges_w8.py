@@ -227,7 +227,7 @@ def _run_in_vmem_qkv_epilogue(
         if use_fori_tr16
         else (
             64
-            if ((not is_tp8) and b_rows >= 256 and b_rows % 64 == 0)
+            if (((not is_tp8) and b_rows >= 128 and b_rows % 64 == 0) or (is_tp8 and b_rows == 128))
             else (32 if (b_rows >= 32 and b_rows % 32 == 0) else (16 if b_rows % 16 == 0 else 8))
         )
     )
@@ -262,7 +262,7 @@ def _run_in_vmem_qkv_epilogue(
             y = y * scale
         return y.astype(jnp.bfloat16)
 
-    use_bf16_roll = (is_tp8 and (tile_r == 32) and (b_rows >= 384)) or ((not is_tp8) and (tile_r == 64) and (b_rows >= 256))
+    use_bf16_roll = (is_tp8 and (tile_r >= 32) and (b_rows >= 128)) or ((not is_tp8) and (tile_r == 64) and (b_rows >= 256))
 
     def _rope_pair(x_bf16, cos_128, sin_s128):
         xv = x_bf16.astype(jnp.float32)
@@ -2151,7 +2151,7 @@ def _dot_fp8_w8_slice_to_ref(
     from jax.experimental import pallas as pl
 
     bm = 48 if n_r == 48 else _pick_strip(n_r, 64)
-    max_tn = 1024 if bm <= 16 else (512 if (n_r in (32, 48, 64) and n_cols % 512 == 0) else _DOT_TN)
+    max_tn = 1024 if bm <= 16 else (512 if (n_r in (32, 48, 64, 96) and n_cols % 512 == 0) else _DOT_TN)
     static_x0 = isinstance(x_r0, int) and x_r0 == 0
     static_d0 = isinstance(dst_r0, int) and dst_r0 == 0
 
@@ -7084,7 +7084,7 @@ def _run_chip_b1_vmem_core(
         use_tp2wo_wide = (chips_per_chunk == 1) and (world_size == 16) and (r_pair in (16, 32, 48, 64))
         cn_step = (
             1024
-            if (use_tp2wo_wide and (r_pair in (32, 64) or (r_pair == 48 and tp2_wo_fp8_a2a)) and half % 1024 == 0)
+            if (use_tp2wo_wide and (r_pair in (16, 32, 48, 64)) and half % 1024 == 0)
             else (512 if (use_tp2wo_wide and half % 512 == 0) else 256)
         )
         z_acc = jnp.zeros((r_pair, cn_step), jnp.float32)
@@ -7118,7 +7118,7 @@ def _run_chip_b1_vmem_core(
                             sc = sc * jnp.float32(1.0 / tp2_wo_fp8_act_mult)
                         my_pair_bf16[:, c_sl] = (acc * sc).astype(my_pair_bf16.dtype)
             else:
-                cn_s2 = 1024 if (world_size == 8 and chips_per_chunk == 1 and half % 1024 == 0 and r_pair == 64) else (512 if (world_size == 8 and chips_per_chunk == 1 and half % 512 == 0 and r_pair in (32, 96)) else 256)
+                cn_s2 = 1024 if (world_size == 8 and chips_per_chunk == 1 and half % 1024 == 0 and r_pair in (32, 64, 96, 128)) else 256
                 z_acc2 = jnp.zeros((r_pair, cn_s2), jnp.float32)
                 for cn in range(0, half, cn_s2):
                     c_sl = pl.ds(cn, cn_s2)
@@ -7316,17 +7316,19 @@ def _run_chip_b1_vmem_core(
                 device_id_type=pl.DeviceIdType.MESH,
             )
             if fuse_tp8_c1a_rs1:
+                q_step_c1a = 1024 if (q_cols % 1024 == 0) else q_step
+
                 def _c1a_half(r_start, n_r_blk, c_base_off):
                     for r0 in range(0, n_r_blk, r_pair):
                         rs = pl.ds(pl.multiple_of(r_start + r0, 16), r_pair)
                         _fori_range_step(
                             q_cols,
-                            q_step,
+                            q_step_c1a,
                             lambda off, _rs=rs, _cb=c_base_off: own_half.__setitem__(
-                                (_rs, pl.ds(_mof(_cb + off, 128), q_step)),
+                                (_rs, pl.ds(_mof(_cb + off, 128), q_step_c1a)),
                                 (
-                                    own_half[_rs, pl.ds(_mof(_cb + off, 128), q_step)].astype(jnp.float32)
-                                    + mate_recv[_rs, pl.ds(_mof(_cb + off, 128), q_step)].astype(jnp.float32)
+                                    own_half[_rs, pl.ds(_mof(_cb + off, 128), q_step_c1a)].astype(jnp.float32)
+                                    + mate_recv[_rs, pl.ds(_mof(_cb + off, 128), q_step_c1a)].astype(jnp.float32)
                                 ).astype(own_half.dtype),
                             ),
                             compact_imem=compact_imem,
@@ -7357,15 +7359,17 @@ def _run_chip_b1_vmem_core(
             rl_a_keep = pl.ds(pl.multiple_of(cx * r_pair, 16), r_pair)
             rl_b_send = pl.ds(pl.multiple_of((jnp.int32(1) - cy) * r_pair, 16), r_pair)
             rl_b_keep = pl.ds(pl.multiple_of(cy * r_pair, 16), r_pair)
+            if not fuse_tp8_c1a_rs1:
+                q_step_c1a = 1024 if (q_cols % 1024 == 0) else q_step
 
             _fori_range_step(
                 q_cols,
-                q_step,
+                q_step_c1a,
                 lambda off: own_half.__setitem__(
-                    (ra_send, pl.ds(off, q_step)),
+                    (ra_send, pl.ds(off, q_step_c1a)),
                     (
-                        own_half[ra_send, pl.ds(off, q_step)].astype(jnp.float32)
-                        + rs1_a_or_z_recv[rl_a_send, pl.ds(off, q_step)].astype(jnp.float32)
+                        own_half[ra_send, pl.ds(off, q_step_c1a)].astype(jnp.float32)
+                        + rs1_a_or_z_recv[rl_a_send, pl.ds(off, q_step_c1a)].astype(jnp.float32)
                     ).astype(own_half.dtype),
                 ),
                 compact_imem=compact_imem,
@@ -7382,12 +7386,12 @@ def _run_chip_b1_vmem_core(
 
             _fori_range_step(
                 q_cols,
-                q_step,
+                q_step_c1a,
                 lambda off: own_half.__setitem__(
-                    (rb_send, pl.ds(_mof(q_cols + off, 128), q_step)),
+                    (rb_send, pl.ds(_mof(q_cols + off, 128), q_step_c1a)),
                     (
-                        own_half[rb_send, pl.ds(_mof(q_cols + off, 128), q_step)].astype(jnp.float32)
-                        + rs1_b_or_y_recv[rl_b_send, pl.ds(off, q_step)].astype(jnp.float32)
+                        own_half[rb_send, pl.ds(_mof(q_cols + off, 128), q_step_c1a)].astype(jnp.float32)
+                        + rs1_b_or_y_recv[rl_b_send, pl.ds(off, q_step_c1a)].astype(jnp.float32)
                     ).astype(own_half.dtype),
                 ),
                 compact_imem=compact_imem,
@@ -7404,20 +7408,20 @@ def _run_chip_b1_vmem_core(
 
             _fori_range_step(
                 q_cols,
-                q_step,
+                q_step_c1a,
                 lambda off: (
                     own_half.__setitem__(
-                        (rc_chip, pl.ds(off, q_step)),
+                        (rc_chip, pl.ds(off, q_step_c1a)),
                         (
-                            own_half[rc_chip, pl.ds(off, q_step)].astype(jnp.float32)
-                            + rs1_a_or_z_recv[rl_a_keep, pl.ds(off, q_step)].astype(jnp.float32)
+                            own_half[rc_chip, pl.ds(off, q_step_c1a)].astype(jnp.float32)
+                            + rs1_a_or_z_recv[rl_a_keep, pl.ds(off, q_step_c1a)].astype(jnp.float32)
                         ).astype(own_half.dtype),
                     ),
                     own_half.__setitem__(
-                        (rc_chip, pl.ds(_mof(q_cols + off, 128), q_step)),
+                        (rc_chip, pl.ds(_mof(q_cols + off, 128), q_step_c1a)),
                         (
-                            own_half[rc_chip, pl.ds(_mof(q_cols + off, 128), q_step)].astype(jnp.float32)
-                            + rs1_b_or_y_recv[rl_b_keep, pl.ds(off, q_step)].astype(jnp.float32)
+                            own_half[rc_chip, pl.ds(_mof(q_cols + off, 128), q_step_c1a)].astype(jnp.float32)
+                            + rs1_b_or_y_recv[rl_b_keep, pl.ds(off, q_step_c1a)].astype(jnp.float32)
                         ).astype(own_half.dtype),
                     ),
                 ),
@@ -7427,20 +7431,20 @@ def _run_chip_b1_vmem_core(
             op_rs2_b.wait()
             _fori_range_step(
                 q_cols,
-                q_step,
+                q_step_c1a,
                 lambda off: (
                     my_pair_bf16.__setitem__(
-                        (slice(None), pl.ds(off, q_step)),
+                        (slice(None), pl.ds(off, q_step_c1a)),
                         (
-                            own_half[rc_chip, pl.ds(off, q_step)].astype(jnp.float32)
-                            + rs2_a_or_x_recv[:, pl.ds(off, q_step)].astype(jnp.float32)
+                            own_half[rc_chip, pl.ds(off, q_step_c1a)].astype(jnp.float32)
+                            + rs2_a_or_x_recv[:, pl.ds(off, q_step_c1a)].astype(jnp.float32)
                         ).astype(jnp.bfloat16),
                     ),
                     my_pair_bf16.__setitem__(
-                        (slice(None), pl.ds(_mof(q_cols + off, 128), q_step)),
+                        (slice(None), pl.ds(_mof(q_cols + off, 128), q_step_c1a)),
                         (
-                            own_half[rc_chip, pl.ds(_mof(q_cols + off, 128), q_step)].astype(jnp.float32)
-                            + rs2_b_recv[:, pl.ds(off, q_step)].astype(jnp.float32)
+                            own_half[rc_chip, pl.ds(_mof(q_cols + off, 128), q_step_c1a)].astype(jnp.float32)
+                            + rs2_b_recv[:, pl.ds(off, q_step_c1a)].astype(jnp.float32)
                         ).astype(jnp.bfloat16),
                     ),
                 ),
@@ -7494,15 +7498,16 @@ def _run_chip_b1_vmem_core(
             op_rs_y.start()
             op_rs_y.wait()
             bm_y = _pick_strip(two_pair, 32)
+            c_step_y = min(half, 1024 if (world_size == 8 and half % 1024 == 0 and r_pair in (64, 96, 128)) else 512)
             for r0 in range(0, two_pair, bm_y):
                 rk = pl.ds(pl.multiple_of(y_keep_r + r0, 16), bm_y)
                 rl = pl.ds(r0, bm_y)
-                for c0 in range(0, half, 512):
-                    cs = pl.ds(c0, 512)
+                for c0 in range(0, half, c_step_y):
+                    cs = pl.ds(c0, c_step_y)
                     v = own_half[rk, cs].astype(jnp.float32) + rs1_b_or_y_recv[rl, cs].astype(jnp.float32)
                     own_half[rl, cs] = v.astype(own_half.dtype)
 
-            c_step_x = min(half, 1024 if r_pair <= 16 else 512)
+            c_step_x = min(half, 1024 if (r_pair <= 16 or (world_size == 8 and r_pair == 32 and half % 1024 == 0)) else 512)
             if r_pair == 8:
                 is_cx0 = cx == jnp.int32(0)
                 for c0 in range(0, half, c_step_x):
@@ -7844,7 +7849,7 @@ def _run_chip_b1_vmem_core(
                 + jnp.float32(pre_ff_eps)
             )
 
-            h_blk_hi = min(hidden, 1024 if hidden % 1024 == 0 else c_blk_full)
+            h_blk_hi = min(hidden, 2048 if (hidden % 2048 == 0 and (r_pair in (48, 96) or (world_size == 16 and r_pair == 64))) else (1024 if hidden % 1024 == 0 else c_blk_full))
 
             def _write_ffn_r(c0):
                 c_g = pl.ds(c0, h_blk_hi)
@@ -8141,7 +8146,7 @@ def _run_chip_b1_vmem_core(
                     c_l = pl.ds(c0, p_blk)
                     c_own = pl.ds(pl.multiple_of(own_pre_c0 + c0, 128), p_blk)
                     xf = pre_my_half[:, c_l].astype(jnp.float32)
-                    cache_pre_f = (r_pair in (8, 16)) or (world_size == 16 and r_pair in (32, 48, 64))
+                    cache_pre_f = (r_pair in (8, 16)) or (world_size == 16 and r_pair in (32, 48))
                     if cache_pre_f:
                         pre_f_chunks.append(xf)
                     xf_s = xf * pre_exp_gain_ref[0:1, c_own] if pre_exp_scale_input else xf
@@ -8162,7 +8167,7 @@ def _run_chip_b1_vmem_core(
                     * inv_exp_mult
                 )
                 i32_chunks = []
-                cache_pre_f = (r_pair in (8, 16)) or (world_size == 16 and r_pair in (32, 48, 64))
+                cache_pre_f = (r_pair in (8, 16)) or (world_size == 16 and r_pair in (32, 48))
                 for idx_p, c0 in enumerate(range(0, pre_pair_cols, p_blk)):
                     c_l = pl.ds(c0, p_blk)
                     c_own = pl.ds(pl.multiple_of(own_pre_c0 + c0, 128), p_blk)
@@ -8172,7 +8177,7 @@ def _run_chip_b1_vmem_core(
                     jnp.concatenate(i32_chunks, axis=1) if len(i32_chunks) > 1 else i32_chunks[0]
                 )
             else:
-                bm_pre = 16 if (r_pair >= 128) else (32 if (r_pair % 32 == 0) else 16)
+                bm_pre = 64 if (world_size == 8 and r_pair % 64 == 0) else (32 if (r_pair % 32 == 0) else 16)
 
                 def _own_pre_sq_hc(r0):
                     rs = pl.ds(r0, bm_pre)
@@ -8201,9 +8206,11 @@ def _run_chip_b1_vmem_core(
                 op_sq.start()
                 op_sq.wait()
 
+                bm_pre_norm = 32 if (r_pair in (96, 128) and pre_pair_cols % 1024 == 0) else bm_pre
+
                 def _own_pre_exp_norm_hc(r0):
-                    rs_l = pl.ds(r0, bm_pre)
-                    rs_go = pl.ds(pl.multiple_of(chip_r0 + r0, 8), bm_pre)
+                    rs_l = pl.ds(r0, bm_pre_norm)
+                    rs_go = pl.ds(pl.multiple_of(chip_r0 + r0, 8), bm_pre_norm)
                     inv = (
                         lax.rsqrt(
                             jnp.sum(sq_pair_pre_buf[rs_l, :] + pre_mate_half[rs_l, :], axis=-1, keepdims=True)
@@ -8212,13 +8219,33 @@ def _run_chip_b1_vmem_core(
                         )
                         * inv_exp_mult
                     )
-                    if r_pair == 128 and c_blk_pre == 512:
+                    if r_pair == 96 and pre_pair_cols % 2048 == 0:
+                        def _store_i32_c(c0):
+                            c_l = pl.ds(c0, 2048)
+                            c_own = pl.ds(pl.multiple_of(own_pre_c0 + c0, 128), 2048)
+                            x_own = pre_my_half[rs_l, c_l].astype(jnp.float32)
+                            out_expert_3d_ref[rs_go, pl.ds(side_t0_i32 + (c0 // 512), 4), :] = _chunk_to_i32(
+                                _scale_pre_exp_hc(x_own, inv, c_own), bm_pre_norm, 2048
+                            )
+
+                        _fori_range_step(pre_pair_cols, 2048, _store_i32_c, compact_imem=True)
+                    elif r_pair in (96, 128) and pre_pair_cols % 1024 == 0:
+                        def _store_i32_c(c0):
+                            c_l = pl.ds(c0, 1024)
+                            c_own = pl.ds(pl.multiple_of(own_pre_c0 + c0, 128), 1024)
+                            x_own = pre_my_half[rs_l, c_l].astype(jnp.float32)
+                            out_expert_3d_ref[rs_go, pl.ds(side_t0_i32 + (c0 // 512), 2), :] = _chunk_to_i32(
+                                _scale_pre_exp_hc(x_own, inv, c_own), bm_pre_norm, 1024
+                            )
+
+                        _fori_range_step(pre_pair_cols, 1024, _store_i32_c, compact_imem=True)
+                    elif r_pair == 128 and c_blk_pre == 512:
                         def _store_i32_c(c0):
                             c_l = pl.ds(c0, 512)
                             c_own = pl.ds(pl.multiple_of(own_pre_c0 + c0, 128), 512)
                             x_own = pre_my_half[rs_l, c_l].astype(jnp.float32)
                             out_expert_3d_ref[rs_go, pl.ds(side_t0_i32 + (c0 // 512), 1), :] = _chunk_to_i32(
-                                _scale_pre_exp_hc(x_own, inv, c_own), bm_pre, 512
+                                _scale_pre_exp_hc(x_own, inv, c_own), bm_pre_norm, 512
                             )
 
                         _fori_range_step(pre_pair_cols, 512, _store_i32_c, compact_imem=True)
@@ -8228,12 +8255,12 @@ def _run_chip_b1_vmem_core(
                             c_l = pl.ds(c0, c_blk_pre)
                             c_own = pl.ds(pl.multiple_of(own_pre_c0 + c0, 128), c_blk_pre)
                             x_own = pre_my_half[rs_l, c_l].astype(jnp.float32)
-                            i32_chunks.append(_chunk_to_i32(_scale_pre_exp_hc(x_own, inv, c_own), bm_pre, c_blk_pre))
+                            i32_chunks.append(_chunk_to_i32(_scale_pre_exp_hc(x_own, inv, c_own), bm_pre_norm, c_blk_pre))
                         out_expert_3d_ref[rs_go, pl.ds(side_t0_i32, half_i32_tiles), :] = (
                             jnp.concatenate(i32_chunks, axis=1) if len(i32_chunks) > 1 else i32_chunks[0]
                         )
 
-                _fori_strips(r_pair, bm_pre, _own_pre_exp_norm_hc)
+                _fori_strips(r_pair, bm_pre_norm, _own_pre_exp_norm_hc)
 
             if run_early_router:
                 _wait_log_ag()
@@ -9926,17 +9953,7 @@ def _select_b2_qkv_d2d2_overlap(
                 if (r_pair == 128 and rows % 256 == 0)
                 else _pick_strip(
                     rows,
-                    64
-                    if (
-                        r_pair == 16
-                        or (
-                            r_pair == 32
-                            and world_size == 8
-                            and (not prestarted_w_qkv_dma)
-                            and next_in_vmem.dtype != jnp.bfloat16
-                        )
-                    )
-                    else 128,
+                    64 if (r_pair == 16) else 128,
                 )
             )
         )
@@ -9947,9 +9964,10 @@ def _select_b2_qkv_d2d2_overlap(
         if (
             (
                 (world_size == 8 and r_pair == 32 and bm <= 128)
-                or (world_size == 8 and r_pair in (64, 128) and bm <= 256 and next_in_vmem.dtype == jnp.float8_e4m3fn)
-                or (world_size == 8 and r_pair == 96 and bm <= 192 and next_in_vmem.dtype == jnp.bfloat16)
-                or (world_size == 16 and r_pair in (32, 48, 64) and bm <= 128)
+                or (world_size == 8 and r_pair == 64 and bm <= 256 and (next_in_vmem.dtype == jnp.float8_e4m3fn or bm <= 128))
+                or (world_size == 8 and r_pair == 128 and bm <= 256)
+                or (world_size == 8 and r_pair == 96 and bm <= 192)
+                or (world_size == 16 and r_pair in (16, 32, 48, 64) and bm <= 128)
             )
             and min(1024, post_cap, qkv_cols) >= 512
         )
@@ -10172,6 +10190,7 @@ def _run_chip_b2_vmem_core(
         (world_size == 8 or (world_size == 16 and rows >= 256))
         and vmem_ov_cols > 0
         and gate_cols == vmem_ov_cols
+        and (gate_cols // 2) % min(tn_qkv_b2, gate_cols // 2) == 0
         and mate_post_shard.dtype == jnp.bfloat16
         and mate_post_shard.shape == (r_pair, half_h_b2)
         and chip_cols_buf.dtype == jnp.bfloat16
@@ -10191,7 +10210,7 @@ def _run_chip_b2_vmem_core(
         use_dz_split = (
             world_size == 16
             and (not next_in_is_packed_3d)
-            and rows >= 256
+            and rows >= 128
             and rows > bm_qkv_b2
             and _use_tp16_parallel_xyz_ag(
                 world_size=world_size,
@@ -10241,7 +10260,7 @@ def _run_chip_b2_vmem_core(
             return _d2d2_row
 
         if use_dz_split:
-            dz_rows = (2 * bm_qkv_b2) if (rows == 512 and bm_qkv_b2 == 128) else bm_qkv_b2
+            dz_rows = (2 * bm_qkv_b2) if ((rows == 512 and bm_qkv_b2 == 128) or (rows == 384 and bm_qkv_b2 == 96)) else bm_qkv_b2
 
             def _during_dz_qkv():
                 _dma_wait(w_qkv_buf, w_qkv_sem.at[0])
@@ -10395,7 +10414,7 @@ def _run_chip_b2_vmem_core(
             can_ov_gate
             and (after_qkv_epi_fn is None)
             and (
-                (world_size == 16 and r_pair in (32, 64))
+                (world_size == 16 and r_pair in (32, 48, 64))
                 or (world_size == 8 and r_pair in (64, 96, 128))
             )
         )
