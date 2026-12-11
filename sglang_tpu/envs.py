@@ -565,6 +565,13 @@ class TpuEnvs:
     # forward's batch formed (the test the KV free fence applies to frees): no running
     # forward writes those pages, so the copy can run under the forward.
     SGLANG_TPU_HICACHE_BACKUP_PAST_WRITE_HORIZON = EnvBool(False)
+    # Free-ahead reserve under write_back copy-ahead, in Full-KV tokens: while fewer
+    # device tokens than this are free (pages held behind a running forward do not
+    # count), the next eviction victims whose host copy is acknowledged on every rank
+    # are demoted at the HiCache poll, in eviction order, and the P/D prefill also
+    # polls (ack reap, demote, window refill) while it waits for a forward's result.
+    # Unset or 0: victims are demoted only when an allocation is short.
+    SGLANG_TPU_HICACHE_FREE_AHEAD = EnvInt(None)
 
     # TPU PD KV transfer (disaggregation/tpu/conn.py)
     # Transfers between logged latency summaries; 0 disables.
