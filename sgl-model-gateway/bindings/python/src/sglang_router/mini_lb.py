@@ -2,6 +2,7 @@
 Minimal HTTP load balancer for prefill and decode servers for testing.
 """
 
+import os
 import asyncio
 import contextlib
 import functools
@@ -258,7 +259,15 @@ class MiniLoadBalancer:
                 format="[%(asctime)s] %(levelname)s %(name)s: %(message)s",
                 force=True,
             )
-        uvicorn.run(app, host=self.host, port=self.port)
+        # uvicorn closes an idle keep-alive connection after 5 s by default; a client that pools
+        # connections longer (AIPerf: 300 s) then sends a request on a connection being closed
+        # (broken pipe / server disconnected). SGLANG_TIMEOUT_KEEP_ALIVE sets it, as on the engines.
+        uvicorn.run(
+            app,
+            host=self.host,
+            port=self.port,
+            timeout_keep_alive=int(os.environ.get("SGLANG_TIMEOUT_KEEP_ALIVE") or 5),
+        )
 
     def start_load_polling(self) -> Optional[asyncio.Task]:
         """Poll engine loads only when session affinity is enabled."""
