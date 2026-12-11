@@ -748,6 +748,7 @@ class TpuEnvs:
     # host, and the KV pool gets the HBM left after both tables). Needs attention
     # TP1 with DP = EP = world, or the TP8 layout (attention TP = world, attention
     # DP 1).
+    SGLANG_TPU_DSV41_ENGRAM_HOST_SIGNAL = EnvBool(False)
     SGLANG_TPU_DSV41_ENGRAM_HBM = EnvStr("off")
     # Largest padded token bucket an HBM Engram layer serves from HBM; bigger
     # (extend / mixed) steps keep the host pack, which overlaps prefill. 64 covers

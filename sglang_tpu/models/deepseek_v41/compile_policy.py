@@ -1145,6 +1145,12 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
         key = super()._direct_compile_specialization_key(
             attention_metadata, *args, **kwargs
         )
+        if tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HOST_SIGNAL.get():
+            # A fallback host-staged verify can share a token bucket with a
+            # channel verify, but the programs take different graph inputs.
+            carried = getattr(attention_metadata, "engram", None)
+            staged = carried[1] if carried is not None else None
+            key = (*key, engram_host.is_channel_stage(staged))
         if self._step_start_in_draft():
             # SGLANG_TPU_DSV41_STEP_START_IN_DRAFT: every value the carried
             # step-start bakes into the trace, and each carried tensor's form.
@@ -1473,6 +1479,14 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
     def _direct_compile(self, fn):
         if self._step_start_in_draft():
             fn = _with_step_start(fn)
+        if (
+            self.is_v41
+            and not self.model_runner.is_draft_worker
+            and tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HOST_SIGNAL.get()
+        ):
+            from .engram_host_signal import post_before_forward
+
+            fn = functools.partial(post_before_forward, fn)
         if self.is_v41:
             from sglang_tpu.models.deepseek_v41.direct_tracer import (
                 prepare_direct_compile,

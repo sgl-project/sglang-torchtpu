@@ -794,6 +794,7 @@ class HostEngramCoordinator:
         self.hbm_layers = hbm_layers
         # engram_mirror.EngramHistoryMirror when a verify hashes its HBM layers
         # on the device; None otherwise.
+        self.signal_channels = None
         self._history_mirror = history_mirror
         if history_mirror is not None:
             _HISTORY_MIRRORS[hasher] = history_mirror
@@ -1289,6 +1290,8 @@ class HostEngramCoordinator:
         if device_only:
             drain_engram_commits(self._hasher)
             num_cols = int(self.tables["offsets"].shape[1])
+            if self.signal_channels is not None:
+                return self.signal_channels.stage(device_entries), [], num_cols
             return tuple(device_entries[i] for i, _ in self.embeddings), [], num_cols
         return self.stage_verify_host(
             input_ids, forward_batch, device_entries=device_entries
@@ -1603,13 +1606,47 @@ def get_or_create_coordinator(
         return None
     move_hasher_to_host(hasher)
     hbm_layers = frozenset(i for i, e in embeddings if e.tpu_hbm_op is not None)
+    from sglang_tpu.envs import envs
+
+    channels = None
+    if envs.SGLANG_TPU_DSV41_ENGRAM_HOST_SIGNAL.get():
+        from sglang.srt.runtime_context import get_exec, get_spec
+        from .engram_host_signal import VerifyRowChannels, set_transfer_windows
+        from .engram_mirror import create_history_mirror
+
+        if (
+            hbm_layers
+            or any(e.mxfp4 for _, e in embeddings)
+            or not model.model.hc_pre_from_prev_sublayer
+        ):
+            raise ValueError(
+                "Host signal needs shared FP8 tables and the hc-pre-from-prev target"
+            )
+        max_tokens = (
+            max(get_exec().graph.tpu_compile_bs)
+            * get_spec().speculative_num_draft_tokens
+        )
+        channels = VerifyRowChannels(
+            [(e.weight, e.scale) for _, e in embeddings],
+            heads=hasher.offsets.shape[1],
+            max_tokens=max_tokens,
+            device=device,
+        )
+        set_transfer_windows(model.model, dict(embeddings), hasher.offsets.shape[1])
+        flush_engram_commits(hasher)
+        mirror = create_history_mirror(
+            hasher, layers=tuple(i for i, _ in embeddings), device=device
+        )
+    else:
+        mirror = _device_hash_mirror(hasher, hbm_layers, device)
     coordinator = HostEngramCoordinator(
         hasher,
         embeddings,
         device,
         hbm_layers=hbm_layers,
-        history_mirror=_device_hash_mirror(hasher, hbm_layers, device),
+        history_mirror=mirror,
     )
+    coordinator.signal_channels = channels
     _attach_device_history(hasher, embeddings, hbm_layers, device)
     model._tpu_host_engram_coordinator = coordinator
     return coordinator
@@ -1706,6 +1743,15 @@ def staged_inputs(forward_batch):
     metadata = get_forward_context().attn_backend.forward_metadata
     carried = getattr(metadata, "engram", None)
     return carried if carried is not None else (None, None)
+
+
+def is_channel_stage(staged):
+    return (
+        isinstance(staged, tuple)
+        and len(staged) == 2
+        and isinstance(staged[0], tuple)
+        and len(staged[0]) == 5
+    )
 
 
 def staged_lookup(embedding, indices, staged) -> torch.Tensor:
