@@ -92,7 +92,8 @@ class _Ops:
 
 class _Uploads:
     """Every host -> device copy (Tensor.to(device, non_blocking=...)). padded_h2d
-    passes non_blocking=padded.is_pinned() (#2438), False off TPU: match the key."""
+    passes non_blocking only for pinned staging or a TPU device, so it is False
+    on these CPU runs: match the key, not its value."""
 
     def __init__(self):
         self.shapes = []

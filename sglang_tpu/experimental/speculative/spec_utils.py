@@ -80,10 +80,30 @@ def pad_rows(tensor: torch.Tensor, rows: int) -> torch.Tensor:
     return torch.nn.functional.pad(tensor, [0, 0] * (tensor.dim() - 1) + [0, pad])
 
 
+def _is_tpu_device(device) -> bool:
+    """Whether ``device`` names a TPU, without building a torch.device: "tpu" is
+    not a registered device type on a host without torch_tpu (CPU tests)."""
+    if isinstance(device, str):
+        return device == "tpu" or device.startswith("tpu:")
+    return getattr(device, "type", None) == "tpu"
+
+
+def _h2d_non_blocking(padded: torch.Tensor, device) -> bool:
+    """Pinned staging uploads asynchronously; pageable staging off TPU stays a
+    blocking copy (#2438). On TPU the staging is always pageable (no pinned
+    memory), and the pinned torch_tpu (python/pyproject_tpu.toml) takes a
+    non-blocking upload from pageable memory without synchronizing, while a
+    blocking one synchronizes the stream on every call and serializes the
+    decode step. #2438 saw a bad non-blocking pageable upload on TorchTPU 0.3.0:
+    recheck this before moving to that version."""
+    return padded.is_pinned() or _is_tpu_device(device)
+
+
 def padded_h2d(
     rows_cpu: torch.Tensor, rows: int, device: str, dtype: torch.dtype | None = None
 ) -> torch.Tensor:
-    """Zero-pad host rows to a batch bucket and upload asynchronously when pinned.
+    """Zero-pad host rows to a batch bucket and upload asynchronously when pinned
+    or on TPU (_h2d_non_blocking).
     dtype int32 range-checks the rows on the host first (to_int32_checked)."""
     if dtype == torch.int32:
         rows_cpu = to_int32_checked(rows_cpu)
@@ -93,7 +113,7 @@ def padded_h2d(
         pin_memory=is_pin_memory_available(device),
     )
     padded[: rows_cpu.shape[0]] = rows_cpu
-    return padded.to(device, non_blocking=padded.is_pinned())
+    return padded.to(device, non_blocking=_h2d_non_blocking(padded, device))
 
 
 def padded_h2d_with_column(
@@ -125,7 +145,7 @@ def padded_h2d_with_column(
     )
     padded[:bs, :-1] = rows_cpu
     padded[:bs, -1] = column_cpu
-    return padded.to(device, non_blocking=padded.is_pinned())
+    return padded.to(device, non_blocking=_h2d_non_blocking(padded, device))
 
 
 @contextlib.contextmanager
