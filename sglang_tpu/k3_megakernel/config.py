@@ -18,7 +18,8 @@ import msgspec
 # 3 one-shot all-to-all (kernels/oneshot_all_to_all.py), 9 the megakernel draft's all-reduce
 # (k3_megakernel/server/draft.py), 13 the DSV4.1 output-projection chip-pair split
 # (kernels/dsv41_output_projection_pair.py), 14 the chip-pair exchange kernels
-# (kernels/chip_pair.py).
+# (kernels/chip_pair.py), 19 the DSV4.1 Layout-2 megakernel rung 1a
+# (models/deepseek_v41/kernels/l2_mk_rung1a.py).
 K3MK_COLLECTIVE_ID = 4
 
 
