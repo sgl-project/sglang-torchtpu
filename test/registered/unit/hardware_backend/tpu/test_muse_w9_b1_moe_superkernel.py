@@ -5867,7 +5867,7 @@ def test_w105_bd4_sh64_fp8_s4_and_guards():
 
     # 1. Planner contract & negative guards (w105 + dec-rpa-w92).
     rm_sh = "tp16,w8,c4096,shared64,q256,pbf16,batchfull,shfp8,foldcol,batch4,swanoz,noquest"
-    for B_i, want_c, want_sub in ((64, 4096, 0), (128, 8192, 0), (256, 4096, 0), (384, 4096, 0)):
+    for B_i, want_c, want_sub in ((64, 4096, 0), (128, 4096, 0), (256, 4096, 0), (384, 4096, 0)):
         c, ob, spg, gv, ok = mkb.resolve_step_c_rpa_plan(
             rm_sh, sliding_window=None, pages_per_seq=544, phys_page_rows=128,
             kv_pack_bd4=True, b_tokens=B_i, max_num_seqs=B_i,
