@@ -310,7 +310,10 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
   (bfloat16/float16 `torch.randn` on TPU devices drawn in float32 and rounded),
   `qwen_image21.py` (Qwen-Image 2.1 prefix padded to 512 rows with its real
   length and image rows on device, prefix-then-target resumable attention,
-  pair-swap RoPE, prompt tokens padded to 256, spmd-safe regional blocks),
+  pair-swap RoPE, prompt tokens padded to 256, spmd-safe regional blocks; the
+  target attention runs on `qwen_image21_lazy_attention.py`'s kernels, which
+  round differently from the splash backend's ring steps:
+  `SGLANG_TPU_OPT_QWEN_IMAGE21_LAZY_SOFTMAX=0` goes back to those),
   `wan_animate_2.py` (Wan-Animate-2's flex in-context attention as flash-kernel
   calls, one compiled graph for every block), `qwen_image.py` (Qwen-Image
   prompt rows padded to 512 with real key counts on device, host-built RoPE,

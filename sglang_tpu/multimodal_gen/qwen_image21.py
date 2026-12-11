@@ -19,8 +19,10 @@ Runtime patch, tracked debt:
       causal attention over its padded rows, then each condition image's rows
       attend every key up to the image's end (the stock segment rules). Target
       queries attend [prefix keys | target keys] as two resumable kernel
-      steps with a lazily moved softmax offset: this rank's heads of the
-      prefix's real keys, then the target's. Padded keys are never read;
+      steps: this rank's heads of the prefix's real keys, then the target's.
+      Padded keys are never read. The steps are qwen_image21_lazy_attention.py's
+      kernels, or tpu_splash_attn.py's ring steps with
+      ``SGLANG_TPU_OPT_QWEN_IMAGE21_LAZY_SOFTMAX=0``;
   (3) rotates pairs in the pair-swap form and pads the target to a multiple
       of the SP degree (its real length is the target step's key count);
   (4) right-pads the prompt tokens to a multiple of 256 (the encoder is causal,
@@ -53,7 +55,8 @@ from sglang.multimodal_gen.runtime.layers.usp import (
     _usp_output_all_to_all,
 )
 from sglang.multimodal_gen.runtime.models.dits import qwen_image21 as dit
-from sglang_tpu.multimodal_gen import tpu_splash_attn
+from sglang_tpu.envs import envs
+from sglang_tpu.multimodal_gen import qwen_image21_lazy_attention, tpu_splash_attn
 from sglang_tpu.multimodal_gen.rope import _pair_swap_matrix
 
 # Text prompts stay within one bucket; the kernel's prefix step needs >= 512 keys.
@@ -160,12 +163,17 @@ def _target_attention(usp, q, k, v, kp, vp, layout):
     kp, vp = (t.view(-1, heads, *t.shape[2:]) for t in (kp, vp))
     prefix_keys = layout["prefix_keys"] * layout["prefix_keys"].new_tensor([heads, 1])
     if _uses_kernel(q, kp, k):
-        _, carry = tpu_splash_attn.tpu_ring_attention_step(
-            q, kp, vp, prefix_keys, None, scale, lazy_offset=True
-        )
-        out, _ = tpu_splash_attn.tpu_ring_attention_step(
-            q, k, v, layout["target_keys"], carry, scale, lazy_offset=True
-        )
+        if envs.SGLANG_TPU_OPT_QWEN_IMAGE21_LAZY_SOFTMAX.get():
+            out = qwen_image21_lazy_attention.target_attention(
+                q, kp, vp, prefix_keys, k, v, layout["target_keys"], scale
+            )
+        else:
+            _, carry = tpu_splash_attn.tpu_ring_attention_step(
+                q, kp, vp, prefix_keys, None, scale
+            )
+            out, _ = tpu_splash_attn.tpu_ring_attention_step(
+                q, k, v, layout["target_keys"], carry, scale
+            )
     else:
         rows = prefix_keys[0] + torch.arange(heads, device=q.device)
         kp, vp = (t.flatten(0, 1).index_select(0, rows)[None] for t in (kp, vp))
@@ -251,6 +259,12 @@ def _dit_call(self, *args, **kwargs):
     here, outside the compiled call; the layout's ``text_indices`` read only
     real rows.
     """
+    if (
+        envs.SGLANG_TPU_OPT_QWEN_IMAGE21_LAZY_SOFTMAX.get()
+        and tpu_splash_attn._FLASH_OP is not None
+    ):
+        # Outside the compiled call, where the ops cannot be created.
+        qwen_image21_lazy_attention.register_ops()
     states = kwargs.get("encoder_hidden_states")
     layouts = kwargs.get("layouts")
     if states is not None and layouts is not None:

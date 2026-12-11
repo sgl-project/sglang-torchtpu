@@ -365,9 +365,14 @@ class TestQwenImage21KernelAttention(_TestBase):
         self.assertLess((got.float() - want).abs().max().item(), 2e-2)
 
     def test_prefix_then_target_kernel_matches_reference(self):
-        from sglang_tpu.multimodal_gen import tpu_splash_attn
+        from sglang_tpu.multimodal_gen import (
+            qwen_image21_lazy_attention,
+            tpu_splash_attn,
+        )
 
-        tpu_splash_attn._register_ops()
+        qwen_image21_lazy_attention.register_ops()
+        prefix_op = qwen_image21_lazy_attention._PREFIX_OP
+        step_op = qwen_image21_lazy_attention._STEP_OP
         impl = tpu_splash_attn.TpuSplashAttentionImpl(
             num_heads=2, head_size=128, causal=False, softmax_scale=128**-0.5
         )
@@ -394,15 +399,11 @@ class TestQwenImage21KernelAttention(_TestBase):
             )
             with (
                 patch.object(
-                    tpu_splash_attn,
-                    "_FLASH_RING_LAZY_PREFIX_OP",
-                    wraps=tpu_splash_attn._FLASH_RING_LAZY_PREFIX_OP,
-                ) as lazy_prefix,
+                    qwen_image21_lazy_attention, "_PREFIX_OP", wraps=prefix_op
+                ) as prefix_spy,
                 patch.object(
-                    tpu_splash_attn,
-                    "_FLASH_RING_LAZY_OP",
-                    wraps=tpu_splash_attn._FLASH_RING_LAZY_OP,
-                ) as lazy,
+                    qwen_image21_lazy_attention, "_STEP_OP", wraps=step_op
+                ) as step_spy,
             ):
                 got = qwen_image21._target_attention(
                     usp,
@@ -413,7 +414,7 @@ class TestQwenImage21KernelAttention(_TestBase):
                 ).cpu()
             # Both steps run the lazy-offset kernels: the 512-key prefix
             # step, then the resumed target step.
-            self.assertEqual((lazy_prefix.call_count, lazy.call_count), (1, 1))
+            self.assertEqual((prefix_spy.call_count, step_spy.call_count), (1, 1))
             keys = torch.cat((kp[:, :prefix_len], k), 1)
             values = torch.cat((vp[:, :prefix_len], v), 1)
             want = torch.nn.functional.scaled_dot_product_attention(
