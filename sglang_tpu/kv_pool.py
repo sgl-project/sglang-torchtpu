@@ -283,6 +283,8 @@ class TpuFusedMHATokenToKVPool(MHATokenToKVPool):
             _cdiv(self.head_dim, self.HEAD_DIM_ALIGNMENT) * self.HEAD_DIM_ALIGNMENT
         )
         self.kv_packing = _torch_dtype_packing(self.store_dtype)
+        # Match MHATokenToKVPool's layout contract for StaticKVStorage / KVStorage.
+        self.kv_cache_layout = f"{self.kv_pool_layout()}:{self.kv_layout_tag()}"
         # K and V are interleaved along the kv-heads axis, then packed in 32-bit lanes.
         self.num_kv_heads_x2 = (
             _cdiv(self.head_num * 2, self.kv_packing) * self.kv_packing
