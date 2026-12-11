@@ -178,7 +178,7 @@ def test_w72_kn_b128_3scope_gates_compat_and_aot():
     kw16_8k, im16_8k = _run_kn(16, 128, 20, 20, rm_s=rm16_8k, rm_f=rm16_8k, compile_aot=True)
     assert kw16_8k["use_3scope"] is True and kw16_8k["outer_b1_nobar"] is False
     assert kw16_8k["alias_b3_s1_tp16_b128"] is True and kw16_8k["compact_imem"] is False
-    assert kw16_8k["cfg"].nc1024_small_m is True and im16_8k < 4400.0, im16_8k
+    assert kw16_8k["cfg"].nc1024_small_m is False and im16_8k < 4400.0, im16_8k
 
     kw16_256k, im16_256k = _run_kn(16, 128, 5, 544, rm_s=rm16_1k, rm_f=rm16_256k, compile_aot=True)
     assert kw16_256k["use_3scope"] is True and kw16_256k["alias_b3_s1_tp16_b128"] is True

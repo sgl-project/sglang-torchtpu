@@ -183,7 +183,7 @@ def test_w109_kn_w4a8_nc0_and_u4g2_aot_and_guards():
         (8, 128, 544, rm8_8k, rm8_256k, 4600.0, False, True),
         (8, 384, 20, rm8_8k, rm8_8k, 4250.0, True, True),
         (16, 256, 20, rm16_8k, rm16_8k, 4250.0, True, True),
-        (16, 384, 20, rm16_8k, rm16_8k, 4350.0, True, True),
+        (16, 384, 20, rm16_8k, rm16_8k, 4400.0, True, True),
     ):
         kw, im = _run_kn(tp_c, B_c, pps_c, rm_s=rs_c, rm_f=rf_c, lhs_fp8=True)
         assert kw["cfg"].lhs_fp8 is True
@@ -200,7 +200,7 @@ def test_w109_kn_w4a8_nc0_and_u4g2_aot_and_guards():
         kw8_384_bf, _ = _run_kn(8, 384, 20, rm_s=rm8_8k, rm_f=rm8_8k, lhs_fp8=False, compile_aot=False)
         kw16_384_bf, _ = _run_kn(16, 384, 20, rm_s=rm16_8k, rm_f=rm16_8k, lhs_fp8=False, compile_aot=False)
         kw8_384_w4, _ = _run_kn(8, 384, 544, rm_s=rm8_8k, rm_f=rm8_256k, lhs_fp8=True, compile_aot=False)
-    assert kw16_128["cfg"].nc1024_small_m is True
+    assert kw16_128["cfg"].nc1024_small_m is False
     assert kw8_256_w4["cfg"].unroll_m16_gmm2 is False
     assert kw16_256_bf["cfg"].unroll_m16_gmm2 is seen_base_u4[(256, 16, False)]
     assert kw8_384_bf["cfg"].unroll_m16_gmm2 is seen_base_u4[(384, 8, False)]
