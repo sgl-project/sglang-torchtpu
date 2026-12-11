@@ -51,6 +51,8 @@ pub struct Runtime {
     mm_wiring: crate::multi_modality::worker::MmWiring,
     /// The shared core, which runs the MM pool processor's media hooks.
     core: crate::api_server::handlers::CoreHandle,
+    /// Intake's generation push count (see [`crate::Server::pushed_counters`]).
+    pub(crate) pushed: Arc<crate::tokenizer_manager::channel::PushedCounters>,
     /// Worker join handles, joined by `request_shutdown` / `Drop`.
     threads: Mutex<Vec<JoinHandle<()>>>,
     /// The single shutdown sender.
@@ -571,7 +573,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         },
     );
     core.set_graceful_close_timeout(cfg.rust_server_args.graceful_close_timeout);
-    core.set_pushed_counters(pushed);
+    core.set_pushed_counters(pushed.clone());
     if cfg.server_args.custom_warmups_pending {
         core.hold_for_custom_warmups();
     }
@@ -681,6 +683,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
             limits: tokenizer_manager::to_scheduler::Limits::from(&*cfg.server_args),
         },
         core,
+        pushed,
         threads: Mutex::new(threads),
         shutdown_tx: Mutex::new(Some(shutdown_tx)),
         shutdown_rx,
