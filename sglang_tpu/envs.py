@@ -279,6 +279,11 @@ class TpuEnvs:
     # or whose output raises when waited on, is redone unit by unit and ends
     # batching for the process. 0 or 1: one unit a call.
     SGLANG_TPU_OPT_H3_VAE_DECODE_BATCH = EnvInt(0)
+    # Qwen-Image 2.1: the target attention's prefix and target steps on kernels
+    # with a lazily moved softmax offset (multimodal_gen/qwen_image21_lazy_attention.py).
+    # Not bit-identical to the running-max ring steps of tpu_splash_attn.py
+    # (other rounding); False keeps those.
+    SGLANG_TPU_OPT_QWEN_IMAGE21_LAZY_SOFTMAX = EnvBool(True)
     # MiniMax-H3: prompt token counts whose length-shaped programs every rank
     # compiles at startup (multimodal_gen/minimax_h3/text_warmup.py), e.g.
     # "24-64" or "36-47,64": one synthetic t2va warmup request a length (a
