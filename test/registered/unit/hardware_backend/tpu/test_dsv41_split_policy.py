@@ -7,6 +7,8 @@
 - the head and tail graphs see the carry buffers of the policy's KV pool wrapper,
   which appends them to the donated state and takes them back on handback;
 - the draft (no Engram hasher) and the env off compile one graph.
+- with SPLIT_GUARD, async warmup builds the guard (null rows, deadline worker,
+  topology check), so the first serving step builds none of it.
 """
 
 from types import SimpleNamespace
@@ -424,6 +426,99 @@ def test_phase2_warmup_follows_the_serving_sequence_and_repins_at_wait():
     ]
     assert metadata.engram == ("LOCAL", ("H0", "H1"))
     assert later.engram == ("OTHER", ("X0", "X1"))  # untouched
+
+
+class _GuardedStaging(_Staging):
+    """_Staging with what SPLIT_GUARD reads: buckets, null rows (counted: each
+    allocates and uploads) and the deadline worker (counted: each starts a
+    thread on first use)."""
+
+    buckets = (8, 16)
+
+    def __init__(self, log):
+        super().__init__(log)
+        self.null_rows_calls = []
+        self.deadline_worker_starts = 0
+
+    def begin(self, ids, *, padded_tokens):
+        ticket = super().begin(ids, padded_tokens=padded_tokens)
+        real_rows = ticket.rows
+        ticket.rows = lambda deadline_s=None: real_rows()
+        return ticket
+
+    def null_rows(self, padded_tokens):
+        self.null_rows_calls.append(padded_tokens)
+        return ("NULL", padded_tokens)
+
+    def start_deadline_worker(self):
+        self.deadline_worker_starts += 1
+
+
+def test_async_warmup_initialises_the_guard_before_serving(monkeypatch):
+    """Async warmup (the default precompile) builds the guard, every bucket's
+    null rows and the deadline worker, and validates the topology, so the
+    first serving step allocates nothing and builds no guard."""
+    from sglang_tpu.models.deepseek_v41 import engram_split_guard as g
+
+    monkeypatch.setattr(g, "_ACTIVE", [None])
+    built = []
+
+    class _CountingGuard(g.SplitStepGuard):
+        def __init__(self, **kwargs):
+            built.append(kwargs)
+            super().__init__(**kwargs)
+
+    monkeypatch.setattr(g, "SplitStepGuard", _CountingGuard)
+    log = []
+    staging = _GuardedStaging(log)
+    policy, metadata, base_patches = _phase2(log)
+    topology = []
+
+    class _Parallel:
+        attn_dp_size = 1
+
+        @property
+        def attn_tp_size(self):
+            topology.append("attn_tp_size")
+            return 1
+
+    # Env through monkeypatch (an override is single-use; two runs below).
+    monkeypatch.setenv("SGLANG_TPU_DSV41_ENGRAM_SPLIT_CUT", "1")
+    monkeypatch.setenv("SGLANG_TPU_DSV41_ENGRAM_SPLIT_GUARD", "1")
+    monkeypatch.setenv("SGLANG_TPU_DSV41_ENGRAM_SPLIT_GUARD_DEADLINE_S", "5.0")
+    patches = (
+        *base_patches[1:3],
+        mock.patch.object(cp, "get_parallel", _Parallel),
+        base_patches[4],
+        mock.patch.object(
+            cp.DeepseekV4DecoderTpuCompilePolicy,
+            "_split_staging",
+            lambda self, core, cut: (staging, 1),
+        ),
+    )
+
+    compiled = []
+
+    def warmup():
+        compiled.extend(policy._direct_compile_split(lambda *a, **k: None, 4))
+        return compiled[1](torch.zeros(8), None, None).wait()
+
+    assert _run_with(patches, warmup) == "tail"
+    assert sorted(staging.null_rows_calls) == [8, 16]  # every bucket, at warmup
+    assert staging.deadline_worker_starts == 1
+    assert len(built) == 1 and g.active() is policy._split_guard_cache
+    assert topology  # attention TP checked at warmup, not at the first request
+    built_at_warmup = list(built)
+    del log[:]
+
+    def first_step():
+        return compiled[0](torch.zeros(8), None, None)
+
+    assert _run_with(patches, first_step) == "OUT-tail"
+    assert sorted(staging.null_rows_calls) == [8, 16]  # none allocated here
+    assert staging.deadline_worker_starts == 1
+    assert built == built_at_warmup  # the warmup's guard, not a new one
+    assert ("tail", ("H0", "ROWS")) in log  # the staged rows, not null rows
 
 
 def test_split_stages_only_the_last_layer_on_the_host():

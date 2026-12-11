@@ -1595,6 +1595,9 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
                 tail = warm_tail(*args, **kwargs)
                 return PendingCall(lambda: (head.wait(), tail.wait())[1])
             staging, index = staged
+            # As the first call() does: the guard's null rows, deadline worker and
+            # topology check are built at warmup, not at the first serving step.
+            self._split_guard(staging)
             # The serving sequence, so eager work (the ids copy forcing the hash
             # op) is flushed at the same boundaries: begin before the head, rows
             # after it, the tail on the slot buffer. Values do not matter here.
@@ -1683,8 +1686,9 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
         return self._split_staging_cache
 
     def _split_guard(self, staging):
-        """SGLANG_TPU_DSV41_ENGRAM_SPLIT_GUARD: this rank's SplitStepGuard (null
-        rows of every bucket built here, at the first call: warmup), or None."""
+        """SGLANG_TPU_DSV41_ENGRAM_SPLIT_GUARD: this rank's SplitStepGuard, or
+        None. Built at warmup (the first call(), or warmup_async()): the null rows
+        of every bucket and, with a deadline, the staging's deadline worker."""
         if not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_SPLIT_GUARD.get():
             return None
         guard = getattr(self, "_split_guard_cache", None)
@@ -1711,6 +1715,8 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
         for bucket in staging.buckets:
             staging.null_rows(bucket)
         deadline = tpu_envs.SGLANG_TPU_DSV41_ENGRAM_SPLIT_GUARD_DEADLINE_S.get()
+        if deadline > 0:
+            staging.start_deadline_worker()
         guard = SplitStepGuard(
             null_rows=staging.null_rows,
             persistent_after=tpu_envs.SGLANG_TPU_DSV41_ENGRAM_SPLIT_GUARD_PERSISTENT_AFTER.get(),

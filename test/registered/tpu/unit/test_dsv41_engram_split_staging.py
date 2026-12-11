@@ -1285,6 +1285,21 @@ def test_deadline_executor_is_reused_and_replaced_after_a_stuck_call(request):
     staging.close()
 
 
+def test_deadline_worker_started_at_warmup_serves_the_first_bounded_rows():
+    emb = _embedding()
+    staging = _staging(emb, raw=True, buckets=(8,), threads=1)
+    assert staging._deadline is None
+    staging.start_deadline_worker()
+    worker = staging._deadline
+    assert worker is not None and worker._thread.is_alive()
+    ids = _ids(8)
+    ticket = staging.begin(ids.reshape(-1))
+    assert torch.equal(ticket.rows(deadline_s=30.0), _reference(emb, ids, 8))
+    assert staging._deadline is worker  # no new worker at the first step
+    _consume(staging, ticket)
+    staging.close()
+
+
 def test_passed_deadline_raises_without_starting_the_call():
     calls = []
     staging = SimpleNamespace(

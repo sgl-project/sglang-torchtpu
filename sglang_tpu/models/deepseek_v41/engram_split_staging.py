@@ -800,6 +800,11 @@ class SplitStaging:
                 self._deadline = _DeadlineWorker()
             return self._deadline
 
+    def start_deadline_worker(self) -> None:
+        """Start the deadline worker now (call it at warmup) instead of at the
+        first bounded rows(); the same worker serves that call."""
+        self._deadline_worker()
+
     def _abandon_deadline_worker(self, worker: _DeadlineWorker) -> None:
         """A bounded call on ``worker`` outlived its deadline (or its hand-over
         failed): never reuse that worker. Replaces it only if it is still the
