@@ -108,6 +108,15 @@ class TpuOOTPlatform(TpuPlatform):
             return _HYBRID_WINDOW_ATTN_H3_BACKEND_CLS
         return super().get_attn_backend_cls_str(selected_backend, head_size, dtype)
 
+    def init_backend(self) -> None:
+        super().init_backend()
+        # Diffusion models build srt's MoE layers too (HunyuanImage-3's AR
+        # backbone), and a diffusion worker never runs the srt platform's
+        # init_backend: register the TPU MoE methods here as well.
+        from sglang_tpu.quantization.moe import register_moe_quantization_methods
+
+        register_moe_quantization_methods()
+
     @classmethod
     def _init_worker_process(cls) -> None:
         # Before the base class initializes the device, when libtpu reads
@@ -141,13 +150,13 @@ class TpuOOTPlatform(TpuPlatform):
         # collectives in one program. A whole-DiT program needs too much
         # scratch, so only regions. The ranks must run identical programs: the
         # fused collectives otherwise hang or exchange the wrong data.
-        try:
-            from torch_tpu._internal.distributed.spmd_util import spmd_safe
-        except ImportError:
-            # A private API: without it, regions keep split collectives.
+        tpu_dist = getattr(getattr(torch, "tpu", None), "distributed", None)
+        spmd_safe = getattr(tpu_dist, "spmd_safe", None)
+        if spmd_safe is None:
+            # Older torch_tpu without spmd_safe: regions keep split collectives.
             logger.warning_once(
-                "torch_tpu has no spmd_safe; regional-compile programs keep "
-                "their collectives split."
+                "torch.tpu.distributed has no spmd_safe; regional-compile "
+                "programs keep their collectives split."
             )
             return None
 
@@ -172,6 +181,15 @@ class TpuOOTPlatform(TpuPlatform):
                 "warmup cannot layerwise-offload the DiT); disabling it."
             )
         server_args.offload_during_compile = False
+        # This process sizes requests and the warmup, and runs no worker init.
+        from sglang.multimodal_gen.configs.pipeline_configs.lingbot_video_moe import (
+            LingBotVideoMoEPipelineConfig,
+        )
+
+        if isinstance(server_args.pipeline_config, LingBotVideoMoEPipelineConfig):
+            from sglang_tpu.multimodal_gen import lingbot_video_moe
+
+            lingbot_video_moe.install_server_patches()
 
     def supports_teacache_with_torch_compile(self) -> bool:
         # Every TeaCache state update is a full XLA recompile under the

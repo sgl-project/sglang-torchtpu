@@ -46,6 +46,7 @@ from sglang_tpu.hooks.encoder import (
     reject_encoder_dp,
 )
 from sglang_tpu.hooks.experimental_spec import hook_specs
+from sglang_tpu.hooks.expert_location import hook_specs as expert_location_hooks
 from sglang_tpu.hooks.glm5_next_vision import (
     attach_glm5_next_nextn_multimodal_forward,
     attach_glm5_next_vision_runner,
@@ -100,9 +101,17 @@ from sglang_tpu.hooks.pipeline_parallel import (
     skip_spec_op_precompile_without_draft,
 )
 from sglang_tpu.hooks.pp_buffered_kv_budget import reserve_pp_buffered_handoff
+from sglang_tpu.hooks.pp_output_copy import (
+    copy_outputs_at_launch,
+    send_copied_outputs,
+    send_copied_prefill_outputs,
+)
+from sglang_tpu.hooks.routed_experts_capture import (
+    device_cache_on_every_rank,
+    skip_readback_without_host_cache,
+)
 from sglang_tpu.hooks.row_select import concat_rows as concat_merged_rows
 from sglang_tpu.hooks.row_select import select_rows as select_kept_rows
-from sglang_tpu.hooks.scheduler import initialize_dense_moe_config
 from sglang_tpu.hooks.spec_tp_sync import broadcast_undeferred, sampler_sync_undeferred
 from sglang_tpu.hooks.spec_worker import select_experimental_spec_worker
 from sglang_tpu.hooks.swa_miss_metrics import hook_specs as swa_miss_metrics_hooks
@@ -115,6 +124,10 @@ from sglang_tpu.hooks.twolevel_allreduce import (
 )
 from sglang_tpu.kv_pool_host import register_unified_hicache_strategy
 from sglang_tpu.models.deepseek_v41.hooks import hook_specs as dsv41_hooks
+from sglang_tpu.models.inkling2_small.hooks import (
+    inkling2_attn_backend,
+    inkling2_swa_kv_pool,
+)
 from sglang_tpu.rl.fp8_reload import hook_specs as fp8_reload_hooks
 
 logger = logging.getLogger(__name__)
@@ -131,6 +144,26 @@ def _select_tpu_ep_local_runai_loader(result, load_config, model_config=None):
 
 HOOKS: list[tuple] = [
     (
+        "sglang.srt.state_capturer.base.BaseTopkCapturer.__init__",
+        device_cache_on_every_rank,
+        HookType.BEFORE,
+    ),
+    (
+        "sglang.srt.state_capturer.routed_experts.RoutedExpertsCapturer.on_forward_end",
+        skip_readback_without_host_cache,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.layers.attention.attention_registry.attn_backend_wrapper",
+        inkling2_attn_backend,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator._build_hybrid_swa_kv_pool",
+        inkling2_swa_kv_pool,
+        HookType.AROUND,
+    ),
+    (
         "sglang.srt.utils.process.set_gpu_proc_affinity",
         bind_rank_cpu_set,
         HookType.AROUND,
@@ -139,16 +172,6 @@ HOOKS: list[tuple] = [
         "sglang.srt.managers.scheduler.Scheduler.run_event_loop",
         pin_scheduler_main_thread,
         HookType.BEFORE,
-    ),
-    (
-        "sglang.srt.managers.scheduler.Scheduler.init_moe_gemm_config",
-        initialize_dense_moe_config,
-        HookType.AFTER,
-    ),
-    (
-        "sglang.srt.disaggregation.encoder.server.MMEncoder.init_moe_gemm_config",
-        initialize_dense_moe_config,
-        HookType.AFTER,
     ),
     (
         "sglang.srt.disaggregation.encoder.server.MMEncoder.__init__",
@@ -178,6 +201,21 @@ HOOKS: list[tuple] = [
     (
         "sglang.srt.managers.scheduler.Scheduler.precompile_tpu_spec_ops",
         skip_spec_op_precompile_without_draft,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.managers.scheduler.Scheduler._pp_launch_batch",
+        copy_outputs_at_launch,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.managers.scheduler.Scheduler._pp_send_output_to_next_stage",
+        send_copied_outputs,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.managers.scheduler.Scheduler._pp_pd_send_deferred_output",
+        send_copied_prefill_outputs,
         HookType.AROUND,
     ),
     (
@@ -504,6 +542,8 @@ if envs.SGLANG_TPU_ENABLE_TRUE_ON_POLICY.get():
 HOOKS.extend(dsv41_hooks())
 
 HOOKS.extend(moe_fused_ep_hooks())
+
+HOOKS.extend(expert_location_hooks())
 
 _registered = False
 

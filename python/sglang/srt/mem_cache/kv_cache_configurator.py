@@ -754,7 +754,9 @@ class KVCacheConfigurator:
     #    span and page that space; a DCP-collapsed draft and the sharded target
     #    translate and stay per-rank. A draft that executes DCP shards like the
     #    target.
-    # 2. A pool must page as its allocator does, or its last page falls short.
+    # 2. A pool must page as its allocator does, or its last page falls short;
+    #    a platform may page a draft pool at page_size instead
+    #    (dcp_draft_pool_uses_token_pages), which then pads pool_pad_tokens.
     @property
     def loc_space_scale(self) -> int:
         if not self.is_draft_worker:
@@ -767,7 +769,22 @@ class KVCacheConfigurator:
 
     @property
     def pool_page_size(self) -> int:
+        if (
+            self.loc_space_scale > 1
+            and current_platform.dcp_draft_pool_uses_token_pages()
+        ):
+            return get_schedule().page_size
         return get_schedule().page_size * self.loc_space_scale
+
+    @property
+    def pool_pad_tokens(self) -> int:
+        """Rows a draft pool paged at ``page_size`` adds past the widened
+        token domain: the pool pads one page, but the allocator reserves a
+        whole widened page 0, so the top ``loc_space_scale - 1`` pages of locs
+        would fall past its end."""
+        if self.pool_page_size == get_schedule().page_size * self.loc_space_scale:
+            return 0
+        return (self.loc_space_scale - 1) * get_schedule().page_size
 
     def _derive_pool_sizes(self, *, config: MemoryPoolConfig) -> _PoolSizes:
         max_total_num_tokens = config.max_total_num_tokens
@@ -781,9 +798,11 @@ class KVCacheConfigurator:
         # Only drafts that execute without DCP need the full logical token
         # domain; DCP drafts retain the target's per-rank capacity.
         loc_scale = self.loc_space_scale
-        max_total_num_tokens *= loc_scale
+        max_total_num_tokens = max_total_num_tokens * loc_scale + self.pool_pad_tokens
         if full_max_total_num_tokens is not None:
-            full_max_total_num_tokens *= loc_scale
+            full_max_total_num_tokens = (
+                full_max_total_num_tokens * loc_scale + self.pool_pad_tokens
+            )
         if swa_max_total_num_tokens is not None:
             swa_max_total_num_tokens *= loc_scale
 

@@ -14,10 +14,8 @@ from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
-from torch_tpu._internal.compile import tpu_torch_compile as tc
-from torch_tpu._internal.device_utils.annotations import LayoutContext, TpuLayout
+import torch_tpu  # noqa: F401
 from torch_tpu._internal.distributed import tpu_distributed  # noqa: F401
-from torch_tpu._internal.utils import hardware
 
 from sglang.srt.compilation.compiled_op import compiled_op, warmup_compiled_op
 from sglang.srt.environ import envs
@@ -63,7 +61,7 @@ def _worker_command(mode: str) -> list[str]:
 
 class TestSPMDSafe(CustomTestCase):
     def test_shared_compilation_isolated_to_tp_subgroups(self):
-        world_size = hardware.get_tpu_device_count()
+        world_size = torch.accelerator.device_count()
         self.assertGreaterEqual(world_size, 4)
         subprocess.run(
             _worker_command("shared-subgroups"),
@@ -79,7 +77,7 @@ class TestSPMDSafe(CustomTestCase):
         )
 
     def test_shared_compilation_checks_runtime_and_input_views(self):
-        world_size = hardware.get_tpu_device_count()
+        world_size = torch.accelerator.device_count()
         self.assertGreaterEqual(world_size, 2)
         subprocess.run(
             _worker_command("shared"),
@@ -94,7 +92,7 @@ class TestSPMDSafe(CustomTestCase):
         )
 
     def test_verification_accepts_matching_graphs_and_rejects_differences(self):
-        world_size = hardware.get_tpu_device_count()
+        world_size = torch.accelerator.device_count()
         self.assertGreaterEqual(world_size, 2)
         with tempfile.TemporaryDirectory() as temporary:
             for mode in ("matching", "mlir", "layout", "matching-subgroups"):
@@ -357,9 +355,9 @@ def _run_worker(mode: str) -> None:
             raise SystemExit(0)
         rank = dist.get_rank()
         order = [0, 1] if mode == "layout" and rank == 1 else [1, 0]
-        with LayoutContext(TpuLayout(minor_to_major=order)):
+        with torch.tpu.LayoutContext(torch.tpu.TpuLayout(minor_to_major=order)):
             value = torch.ones((128, 128)).to("tpu")
-        observed = tc.get_device_layout_if_materialized(value)
+        observed = torch.tpu.get_device_layout_if_materialized(value)
         assert observed is not None and observed[0] == order, observed
         constant = (
             rank // size + 1

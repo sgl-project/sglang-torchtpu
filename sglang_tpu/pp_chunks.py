@@ -89,6 +89,33 @@ def profile_points(
     return points
 
 
+def stage_min_samples(
+    reports: list[tuple[int, list[tuple[int, int, float]]]],
+) -> list[list[tuple[int, int, float]]]:
+    """One sample list per pipeline stage from every rank's (stage, samples):
+    the fastest rank of a stage per point. The ranks of a stage meet in its
+    collectives, so a rank that launches late makes the others wait; the
+    shortest time is the step's own device time. The ranks of a stage must
+    time the same points."""
+    stages: dict[int, dict[tuple[int, int], float]] = {}
+    points: dict[int, set[tuple[int, int]]] = {}
+    for stage, samples in reports:
+        keys = {(int(tokens), int(prefix)) for tokens, prefix, _ in samples}
+        if points.setdefault(stage, keys) != keys:
+            raise ValueError(
+                f"the ranks of stage {stage} timed different points: "
+                f"{sorted(points[stage])} and {sorted(keys)}"
+            )
+        timed = stages.setdefault(stage, {})
+        for tokens, prefix, ms in samples:
+            key = (int(tokens), int(prefix))
+            timed[key] = min(timed.get(key, math.inf), float(ms))
+    return [
+        [(tokens, prefix, ms) for (tokens, prefix), ms in sorted(timed.items())]
+        for _, timed in sorted(stages.items())
+    ]
+
+
 def is_step_target_ms(value: float) -> bool:
     """Whether ``value`` can be a fixed step target: positive and finite."""
     return math.isfinite(value) and value > 0
@@ -105,12 +132,14 @@ class StepCostModel:
     granularity: int
     # (pairs, bq, bkv) the attention kernel schedules per step, or None.
     schedule: tuple[int, int, int] | None = None
+    # Whether the quarter-step floor counts the tokens already in the step.
+    floor_counts_step: bool = False
 
     @classmethod
     def fit(
         cls,
         stage_samples: list[list[tuple[int, int, float]]],
-        slack: float,
+        slack: float | None,
         granularity: int,
         schedule: tuple[int, int, int] | None = None,
         target_ms: float | None = None,
@@ -123,9 +152,11 @@ class StepCostModel:
         prefix-free top-bucket step (slowest ladder entry plus largest slope)
         when that is slower, so a full chunk always fits. While ``target_ms``
         covers that step, profiled costs never move the target, and a kernel
-        speedup that lowers the fitted ladder or slope never shrinks a chunk."""
-        if target_ms is None and slack < 0:
-            raise ValueError(f"the chunk slack must not be negative: {slack}")
+        speedup that lowers the fitted ladder or slope never shrinks a chunk.
+        A fixed target also makes the quarter-step floor count the step's
+        tokens (see ``chunk``)."""
+        if target_ms is None and (slack is None or slack < 0):
+            raise ValueError(f"the chunk slack must be set and nonnegative: {slack}")
         if not stage_samples:
             raise ValueError("no stage reported step timings")
         ladders: list[dict[int, float]] = []
@@ -172,7 +203,15 @@ class StepCostModel:
             )
         else:
             target = max(float(target_ms), full_step)
-        return cls(buckets, linear, attn, target, int(granularity), schedule)
+        return cls(
+            buckets,
+            linear,
+            attn,
+            target,
+            int(granularity),
+            schedule=schedule,
+            floor_counts_step=target_ms is not None,
+        )
 
     def pairs(self, chunk: int, prefix: int) -> int:
         """(query block, KV block) pairs the attention kernel schedules for
@@ -204,6 +243,9 @@ class StepCostModel:
         that does not finish the request leaves the step total on a granule
         multiple and is at least a quarter of a step when the step has the
         room, since a run of tiny steps costs more than the balance it buys;
+        with ``floor_counts_step`` the floor applies to the step total
+        instead, so in a step that already holds a quarter step the chunk
+        takes only what the target leaves;
         ``step_limit`` keeps the step within a smaller bucket, and with a
         schedule capacity the chunk's attention pairs must fit beside the
         ``step_schedule`` pairs already in the step. 0 when nothing
@@ -214,7 +256,9 @@ class StepCostModel:
         def attn_ms(tokens: int) -> float:
             return attn * (tokens * prefix + tokens * tokens / 2)
 
-        floor = min(remaining, self.buckets[-1] // 4)
+        floor = self.buckets[-1] // 4
+        if self.floor_counts_step:
+            floor -= step_tokens
         for bucket in self.buckets:
             if step_limit is not None and bucket > step_limit:
                 continue
@@ -235,7 +279,7 @@ class StepCostModel:
                 if attn_ms(fit + 1) <= budget:
                     fit += 1
             if fit < remaining:
-                fit = min(max(fit, floor), room)
+                fit = min(max(fit, floor), remaining, room)
             if fit < remaining:
                 total = step_tokens + fit
                 fit = total - total % self.granularity - step_tokens
@@ -259,18 +303,20 @@ class StepCostModel:
         if self.schedule is not None:
             pairs, bq, bkv = self.schedule
             text += f", at most {pairs} attention pairs ({bq}x{bkv}) per step"
+        if self.floor_counts_step:
+            text += ", quarter-step floor counts the step's tokens"
         return text
 
 
-def uses_dynamic_chunks() -> bool:
-    """Whether this TPU pipeline uses profiled prefill step budgets."""
+def pipeline_prefill_is_chunked() -> bool:
+    """Whether this server chunks prefill on a TPU pipeline; set by server
+    arguments alone, so it is the same on every rank."""
     from sglang.srt.runtime_context import (
         get_device,
         get_disagg,
         get_parallel,
         get_schedule,
     )
-    from sglang_tpu.envs import envs
 
     return (
         get_device().device == "tpu"
@@ -278,5 +324,11 @@ def uses_dynamic_chunks() -> bool:
         and get_disagg().disaggregation_mode != "decode"
         and get_schedule().chunked_prefill_size is not None
         and get_schedule().chunked_prefill_size > 0
-        and envs.SGLANG_TPU_PP_DYNAMIC_CHUNKS.get()
     )
+
+
+def uses_dynamic_chunks() -> bool:
+    """Whether this TPU pipeline uses profiled prefill step budgets."""
+    from sglang_tpu.envs import envs
+
+    return pipeline_prefill_is_chunked() and envs.SGLANG_TPU_PP_DYNAMIC_CHUNKS.get()

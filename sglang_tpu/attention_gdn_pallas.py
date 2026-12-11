@@ -47,6 +47,9 @@ from sglang.srt.runtime_context import (
     get_memory,
     mamba_cache_chunk_size,
 )
+from sglang_tpu.attention_flywheel import FLYWHEEL_BACKEND
+from sglang_tpu.attention_flywheel_gdn import build_flywheel_gdn_op
+from sglang_tpu.host_metadata_cache import HostMetadataCache
 from sglang_tpu.mamba_pool import AT_SLOT
 
 if TYPE_CHECKING:
@@ -448,12 +451,21 @@ class TpuGDNAttnBackend(MambaAttnBackendBase):
     is irrelevant here (state is always updated).
     """
 
+    # Every extend is padded to a compile bucket; trimming inside the compiled
+    # graph would specialize on the real token count and trace data_ptr(),
+    # which Dynamo rejects. TpuKDAAttnBackend inherits this; any other linear
+    # backend that runs on TPU must opt out too (the base default trims).
+    linear_extend_trims_padding = False
+
     def __init__(self, model_runner: "ModelRunner"):
         super().__init__(model_runner)
         # Build (and JAX-export) the custom op eagerly at construction time so
         # the heavyweight export does not happen inside a torch.compile trace.
-        self._op = build_gdn_pallas_op()
         self._extra_buffer_enabled = get_exec().mamba.enable_mamba_extra_buffer
+        if model_runner.decode_attention_backend_str == FLYWHEEL_BACKEND:
+            self._op = build_flywheel_gdn_op(self)
+        else:
+            self._op = build_gdn_pallas_op()
         mamba_pool = self.req_to_token_pool.mamba_pool
         if mamba_pool.checkpoint_width > 1:
             # Verify windows are indexed by request pool row; a larger request
@@ -492,19 +504,59 @@ class TpuGDNAttnBackend(MambaAttnBackendBase):
         self._distribution_cache: dict = {}
         self._query_start_loc_cache: dict = {}
         self._slot_memo: Optional[tuple] = None
+        self._slot_h2d_cache = HostMetadataCache()
 
     def _slot_indices(
-        self, req_pool_indices: torch.Tensor
+        self,
+        req_pool_indices: torch.Tensor,
+        req_pool_indices_cpu: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """(int64 slot ids, int32 slot ids) of the batch's requests.
 
-        An unchanged batch reuses the last result: the gather and the cast are
-        two launches per round otherwise. Valid only while every write to the
-        request-to-slot table is an eager in-place op (it is written when a
-        request is allocated), which bumps ``_version``; a write from inside a
-        compiled graph would not, and must clear ``_slot_memo``.
+        When the pool keeps a CPU mirror of ``req_index_to_mamba_index_mapping``
+        and CPU ``req_pool_indices`` are available, index on the host and upload
+        via ``HostMetadataCache`` to avoid eager TPU gather/cast launches on
+        batch changes. An unchanged batch reuses the last result in O(1).
         """
         pool = self.req_to_token_pool
+        table = pool.req_index_to_mamba_index_mapping
+        table_cpu = (
+            table
+            if table.device.type == "cpu"
+            else getattr(pool, "req_index_to_mamba_index_mapping_cpu", None)
+        )
+        if (
+            table_cpu is not None
+            and req_pool_indices_cpu is not None
+            and req_pool_indices_cpu.device.type == "cpu"
+            and req_pool_indices_cpu.shape[0] == req_pool_indices.shape[0]
+            and self._state_ids.read_v2p is None
+        ):
+            memo = self._slot_memo
+            if (
+                memo is not None
+                and memo[0]() is req_pool_indices_cpu
+                and memo[1] == req_pool_indices_cpu._version
+                and memo[2] == table_cpu._version
+            ):
+                return memo[3], memo[4]
+            slots_i32_cpu = table_cpu[req_pool_indices_cpu.to(torch.int64)]
+            device = req_pool_indices.device
+            slots_i32 = self._slot_h2d_cache.get_by_value(
+                "gdn_slots_i32", slots_i32_cpu, device
+            )
+            slots = self._slot_h2d_cache.get_by_value(
+                "gdn_slots_i64", slots_i32_cpu.to(torch.int64), device
+            )
+            self._slot_memo = (
+                weakref.ref(req_pool_indices_cpu),
+                req_pool_indices_cpu._version,
+                table_cpu._version,
+                slots,
+                slots_i32,
+            )
+            return slots, slots_i32
+
         table = pool.req_index_to_mamba_index_mapping
         memo = self._slot_memo
         if (
@@ -543,9 +595,12 @@ class TpuGDNAttnBackend(MambaAttnBackendBase):
                 )
                 pool.mamba_pool.clear_slots(slots)
             mapping[0:1].cpu()
-            if get_disagg().disaggregation_mode != "null":
-                # The P/D state payload reads one row by Python int, a constant
-                # baked into each program, so every row is a separate program.
+            if get_disagg().disaggregation_mode != "null" and not isinstance(
+                getattr(pool, "req_index_to_mamba_index_mapping_cpu", None),
+                torch.Tensor,
+            ):
+                # Without a CPU mirror, the P/D state payload reads one row by
+                # Python int, a constant baked into each program.
                 for row in range(mapping.shape[0]):
                     mapping[row].cpu()
 
@@ -603,7 +658,10 @@ class TpuGDNAttnBackend(MambaAttnBackendBase):
         # tracked-row selections and reads device masks on the host. Here every
         # row retains its bucket slot and disabled snapshots use end=-1.
         # Slot ids; the op clamps the -1 pad in-graph (see build_gdn_pallas_op).
-        slots, self._state_indices = self._slot_indices(forward_batch.req_pool_indices)
+        slots, self._state_indices = self._slot_indices(
+            forward_batch.req_pool_indices,
+            req_pool_indices_cpu=getattr(forward_batch, "req_pool_indices_cpu", None),
+        )
         padded_bs = forward_batch.seq_lens.shape[0]
         if is_decode:
             # One token per request, or the verify window per request.

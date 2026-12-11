@@ -9,13 +9,24 @@ table is the same (one physical page per ``page_size * dcp`` positions), so a
 local position resolves through it exactly as an unsharded position would.
 """
 
+import functools
+
 import jax
 import jax.numpy as jnp
+from jax import lax
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+from jax.experimental.pallas import tpu_sc as plsc
 
 from sglang_tpu.attention.pallas.mla_sparse import kv_cache_utils
+from sglang_tpu.attention.pallas.mla_sparse.dcp_topk_compact_tc import (
+    dcp_topk_compact_tc,
+    dcp_topk_compact_tc_supported,
+)
 from sglang_tpu.attention.pallas.mla_sparse.kernel import (
     DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE,
     TENSORCORE_CACHE_LAYOUT,
+    sparse_attention_owned_rows_dcp,
     sparse_ragged_paged_attention,
 )
 from sglang_tpu.attention.pallas.mla_sparse_fused import (
@@ -25,6 +36,14 @@ from sglang_tpu.attention.pallas.mla_sparse_fused import (
 )
 
 _MATMUL_COUNT_MAX_WIDTH = 4096
+_SC_SCAN_UNROLL = 8
+# On narrow widths (W <= 256) with large batches (T > 64), TensorCore
+# compact_left beats SparseCore because 8 shift stages stay cache-resident
+# while SparseCore pays ceil(T / 32) short DMA waves. For all wider rows
+# (W > 256) or decode batches (T <= 64), single-pass SparseCore compaction is
+# 2-10x faster.
+_SC_COMPACT_MIN_WIDTH = 256
+_SC_COMPACT_SMALL_BATCH = 64
 
 
 def _inclusive_count(flags: jax.Array) -> jax.Array:
@@ -69,6 +88,130 @@ def compact_left(values: jax.Array, keep: jax.Array) -> jax.Array:
     return values
 
 
+def _get_sparse_core_info():
+    try:
+        return pltpu.get_tpu_info().sparse_core
+    except Exception:
+        return None
+
+
+def _sc_pack_body(
+    merged_hbm,  # i32[padded_b * width]
+    out_hbm,  # i32[padded_b * width]
+    rowbuf_vmem,  # i32[width + lanes]
+    *,
+    b: int,
+    width: int,
+    num_waves: int,
+    lanes: int,
+    num_cores: int,
+    num_subcores: int,
+):
+    """SparseCore kernel: left-pack non-negative entries into a -1 prefix."""
+    flat = lax.axis_index("core") * num_subcores + lax.axis_index("subcore")
+    chunks = width // lanes
+
+    def pipeline_step(merged_vmem, out_vmem):
+        row = pl.program_id(0) * (num_cores * num_subcores) + flat
+
+        def fill(i):
+            rowbuf_vmem[pl.ds(i * lanes, lanes)] = jnp.full((lanes,), -1, jnp.int32)
+
+        plsc.parallel_loop(0, chunks, unroll=4)(fill)
+
+        def emit(i, woff):
+            g = merged_vmem[pl.ds(i * lanes, lanes)]
+            owned = g >= 0
+            plsc.store_compressed(rowbuf_vmem.at[pl.ds(woff, lanes)], g, mask=owned)
+            return woff + plsc.all_reduce_population_count(owned)[0]
+
+        plsc.parallel_loop(
+            0,
+            jnp.where(row < b, chunks, 0),
+            unroll=_SC_SCAN_UNROLL,
+            carry=jnp.int32(0),
+        )(emit)
+
+        def copy_out(i):
+            out_vmem[pl.ds(i * lanes, lanes)] = rowbuf_vmem[pl.ds(i * lanes, lanes)]
+
+        plsc.parallel_loop(0, chunks, unroll=4)(copy_out)
+
+    cores_per_chip = num_cores * num_subcores
+    buf_count = 1 if num_waves == 1 else 2
+    in_specs = (
+        pl.BlockSpec(
+            (width,),
+            lambda w: (w * cores_per_chip + flat,),
+            pipeline_mode=pl.Buffered(buf_count),
+        ),
+    )
+    out_specs = pl.BlockSpec(
+        (width,),
+        lambda w: (w * cores_per_chip + flat,),
+        pipeline_mode=pl.Buffered(buf_count),
+    )
+    pltpu.emit_pipeline(
+        pipeline_step,
+        grid=(num_waves,),
+        in_specs=in_specs,
+        out_specs=out_specs,
+    )(merged_hbm, out_hbm)
+
+
+def compact_left_sc(values: jax.Array, keep: jax.Array) -> jax.Array:
+    """Stable left-compaction along axis 1 on SparseCore.
+
+    Streams each row once through SparseCore using ``plsc.store_compressed``
+    and ``plsc.all_reduce_population_count``, avoiding the ``[W, W]`` prefix
+    matrix and ``ceil(log2(W))`` TensorCore shift passes of ``compact_left``.
+    """
+    merged = jnp.where(keep, values, -1).astype(jnp.int32)
+    b, width = merged.shape
+    sc = _get_sparse_core_info()
+    if sc is None:
+        raise NotImplementedError("SparseCore is not available")
+
+    lanes = sc.num_lanes
+    rows_per_wave = sc.num_cores * sc.num_subcores
+    padded_width = ((width + lanes - 1) // lanes) * lanes
+    num_waves = (b + rows_per_wave - 1) // rows_per_wave
+    padded_b = num_waves * rows_per_wave
+
+    if padded_b > b or padded_width > width:
+        merged = jnp.pad(
+            merged,
+            ((0, padded_b - b), (0, padded_width - width)),
+            constant_values=-1,
+        )
+
+    mesh = plsc.VectorSubcoreMesh(
+        num_cores=sc.num_cores,
+        num_subcores=sc.num_subcores,
+        core_axis_name="core",
+        subcore_axis_name="subcore",
+    )
+    out = pl.kernel(
+        functools.partial(
+            _sc_pack_body,
+            b=b,
+            width=padded_width,
+            num_waves=num_waves,
+            lanes=lanes,
+            num_cores=sc.num_cores,
+            num_subcores=sc.num_subcores,
+        ),
+        out_type=jax.ShapeDtypeStruct((padded_b * padded_width,), jnp.int32),
+        compiler_params=pltpu.CompilerParams(
+            disable_bounds_checks=True, needs_layout_passes=False
+        ),
+        scratch_types=(pltpu.VMEM((padded_width + lanes,), jnp.int32),),
+        mesh=mesh,
+        name=f"sc_pack_owned_b{b}_w{padded_width}",
+    )(merged.reshape(-1))
+    return out.reshape(padded_b, padded_width)[:b, :width]
+
+
 def localize_topk(
     topk_indices: jax.Array,  # i32[T, K], global positions, -1 padded at the tail
     dcp_rank: jax.Array,  # i32 scalar
@@ -99,6 +242,12 @@ def localize_topk(
         local_chunk = chunk // dcp_size
 
     local = local_chunk * interleave_size + offset
+    num_rows, width = topk_indices.shape
+    if _get_sparse_core_info() is not None and (
+        width > _SC_COMPACT_MIN_WIDTH or num_rows <= _SC_COMPACT_SMALL_BATCH
+    ):
+        packed = compact_left_sc(local, owned)
+        return packed, packed[:, 0] >= 0
     packed = compact_left(local, owned)
     return packed, jnp.any(owned, axis=1)
 
@@ -122,6 +271,8 @@ def sparse_mla_attention_dcp(
     dcp_size: int,
     gather_chunk_tokens: int = DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE,
     zero_rope: bool = False,
+    kpool: int = 1,
+    owned_width: int = 0,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Store the step's owned tokens, then attend this rank's share of the top-k.
 
@@ -157,27 +308,64 @@ def sparse_mla_attention_dcp(
         write_rope=not zero_rope,
     )
 
-    local, owns = localize_topk(
-        topk_indices, rank, dcp_size=dcp_size, interleave_size=page_size
-    )
+    num_tokens, width = topk_indices.shape
+    group = max(kpool, 1)
+    chunk = min(gather_chunk_tokens, max(64, num_tokens))
+    use_trimmed = 0 < owned_width < width and num_tokens % chunk == 0
+    out_width = -(-width // owned_width) * owned_width if use_trimmed else width
+    if dcp_topk_compact_tc_supported(
+        (num_tokens, width),
+        page_size=page_size,
+        dcp_size=dcp_size,
+        group=group,
+    ):
+        local, owns = dcp_topk_compact_tc(
+            topk_indices,
+            dcp_rank,
+            page_size=page_size,
+            dcp_size=dcp_size,
+            group=group,
+            out_width=out_width,
+        )
+    else:
+        local, owns = localize_topk(
+            topk_indices, rank, dcp_size=dcp_size, interleave_size=page_size
+        )
+        if out_width > width:
+            local = jnp.pad(local, ((0, 0), (0, out_width - width)), constant_values=-1)
 
-    local = local.at[:, 0].set(jnp.where(owns, local[:, 0], 0))
-    out, lse = sparse_ragged_paged_attention(
-        jnp.concatenate([ql_nope, q_pe], axis=-1),
-        cache_nope,
-        cache_rope,
-        local,
-        page_indices,
-        cu_q_lens,
-        distribution,
-        sm_scale=sm_scale,
-        k_scale=k_scale,
-        cache_layout=TENSORCORE_CACHE_LAYOUT,
-        gather_and_attention_chunk_size=min(
-            gather_chunk_tokens, max(64, ql_nope.shape[0])
-        ),
-        gather_rope=not zero_rope,
-        return_lse=True,
-    )
+    if use_trimmed:
+        out, lse = sparse_attention_owned_rows_dcp(
+            ql_nope,
+            q_pe,
+            cache_nope,
+            cache_rope,
+            local,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            sm_scale=sm_scale,
+            k_scale=k_scale,
+            width=owned_width,
+            chunk=chunk,
+            gather_rope=not zero_rope,
+        )
+    else:
+        local = local.at[:, 0].set(jnp.where(owns, local[:, 0], 0))
+        out, lse = sparse_ragged_paged_attention(
+            jnp.concatenate([ql_nope, q_pe], axis=-1),
+            cache_nope,
+            cache_rope,
+            local,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            sm_scale=sm_scale,
+            k_scale=k_scale,
+            cache_layout=TENSORCORE_CACHE_LAYOUT,
+            gather_and_attention_chunk_size=chunk,
+            gather_rope=not zero_rope,
+            return_lse=True,
+        )
     lse = jnp.where(owns[:, None], lse, -jnp.inf)
     return out[..., :NOPE_DIM], lse, cache_nope, cache_rope

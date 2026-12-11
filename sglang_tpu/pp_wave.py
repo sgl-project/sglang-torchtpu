@@ -391,7 +391,11 @@ class PPWave:
 
 
 class PPAuxWave(PPWave):
-    """PPWave that also relays the aux capture slots as [rows, num_aux * hidden].
+    """PPWave that also relays the aux capture slots as [rows, num_aux * aux_hidden].
+
+    A capture slot is one layer's hidden state, ``aux_hidden`` wide (the model's
+    hidden size), which the hand-off itself exceeds for a model that hands on
+    several mHC streams; ``aux_hidden`` defaults to ``hidden``.
 
     The slots ride as a second buffer rather than columns or rows of the first:
     torch_tpu hands a view of a shared buffer to an executable as the buffer's
@@ -408,6 +412,7 @@ class PPAuxWave(PPWave):
         num_aux: int,
         dtype: torch.dtype,
         aux_dtype: torch.dtype | None = None,
+        aux_hidden: int | None = None,
         device: torch.device,
         launcher: Callable[[Payload], Payload],
     ) -> None:
@@ -424,7 +429,8 @@ class PPAuxWave(PPWave):
             raise ValueError("PPAuxWave relays at least one capture slot")
         self.num_aux = int(num_aux)
         self.aux_dtype = aux_dtype if aux_dtype is not None else self.dtype
-        self.aux_width = self.hidden * self.num_aux
+        self.aux_hidden = int(aux_hidden) if aux_hidden is not None else self.hidden
+        self.aux_width = self.aux_hidden * self.num_aux
         self.aux_zero = torch.zeros(
             (self.rows, self.aux_width), dtype=self.aux_dtype, device=self.zero.device
         )
@@ -510,6 +516,7 @@ def build_pp_wave(
     num_aux: int = 0,
     dtype: torch.dtype,
     aux_dtype: torch.dtype | None = None,
+    aux_hidden: int | None = None,
     device: torch.device,
 ) -> PPWave:
     """Create the stage's wave on the device and verify the hand-off routing.
@@ -544,6 +551,7 @@ def build_pp_wave(
             num_aux=num_aux,
             dtype=dtype,
             aux_dtype=resolved_aux_dtype,
+            aux_hidden=aux_hidden,
             device=device,
             launcher=lambda x: launch_pair_now(pair_op, x),
         )
@@ -579,13 +587,13 @@ def build_pp_wave(
         hidden,
         dtype,
     )
-    if num_aux:
+    if isinstance(wave, PPAuxWave):
         logger.info(
             "pipeline wave stage %d: %d aux capture slot(s) as a second [%d, %d] %s buffer",
             rank,
             num_aux,
             rows,
-            num_aux * hidden,
+            wave.aux_width,
             resolved_aux_dtype,
         )
     return wave

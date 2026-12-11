@@ -43,9 +43,8 @@ from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import StandardTopKOutput
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod, fp8_dtype
+from sglang.srt.layers.quantization.fp8 import Fp8Config, fp8_dtype
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptQuantConfig
-from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils import PPMissingLayer, copy_or_rebind_param
 from sglang.srt.layers.utils.common import add_prefix
@@ -67,6 +66,7 @@ from sglang_tpu.moe.router_topk_tpu import (
     register_router_topk_op,
     sigmoid_router_topk,
 )
+from sglang_tpu.quantization.moe import TpuFp8MoEMethod, TpuUnquantizedFusedMoEMethod
 
 logger = logging.getLogger(__name__)
 
@@ -258,7 +258,6 @@ class MuseSparkAttention(nn.Module):
         super().__init__()
         parallel = get_parallel()
         tp_size = parallel.attn_tp_size
-        tp_rank = parallel.attn_tp_rank
         self.head_dim = config.head_dim
         self.num_heads = config.num_attention_heads // tp_size
         self.num_kv_heads = max(1, config.num_key_value_heads // tp_size)
@@ -274,8 +273,7 @@ class MuseSparkAttention(nn.Module):
             bias=False,
             quant_config=None,
             prefix=add_prefix("qkv_proj", prefix),
-            tp_rank=tp_rank,
-            tp_size=tp_size,
+            parallel_group="attn_tp",
         )
         self.gate_proj = ColumnParallelLinear(
             input_size=config.hidden_size,
@@ -284,8 +282,7 @@ class MuseSparkAttention(nn.Module):
             gather_output=False,
             quant_config=None,
             prefix=add_prefix("gate_proj", prefix),
-            tp_rank=tp_rank,
-            tp_size=tp_size,
+            parallel_group="attn_tp",
         )
         self.o_proj = RowParallelLinear(
             input_size=config.num_attention_heads * self.head_dim,
@@ -294,8 +291,7 @@ class MuseSparkAttention(nn.Module):
             reduce_results=True,
             quant_config=None,
             prefix=add_prefix("o_proj", prefix),
-            tp_rank=tp_rank,
-            tp_size=tp_size,
+            parallel_group="attn_tp",
         )
         # Shared across layers; NoPE layers (theta 0) skip it.
         self.rotary_emb = rotary_emb if config.layer_rope_theta[layer_idx] > 0 else None
@@ -355,7 +351,7 @@ def _uses_quantized_experts(
     )
 
 
-class _HostQuantizedFp8MoEMethod(Fp8MoEMethod):
+class _HostQuantizedFp8MoEMethod(TpuFp8MoEMethod):
     """Per-expert dynamic FP8 MoE whose BF16 checkpoint weights are quantized on
     host during streaming load so single-device PP stages never hold both the
     BF16 and FP8 expert stacks in HBM."""
@@ -443,7 +439,7 @@ class _HostQuantizedFp8Config(Fp8Config):
         return super().get_quant_method(layer, prefix)
 
 
-class MuseTpuBf16MoEMethod(UnquantizedFusedMoEMethod):
+class MuseTpuBf16MoEMethod(TpuUnquantizedFusedMoEMethod):
     """Runs BF16 experts on fused-RS, which applies Muse's post-expert norm.
 
     Only expert TP is supported, because the BF16 kernel does not compile under

@@ -55,7 +55,6 @@ import math
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 import torch
-from torch_tpu._internal.pallas import jax_op
 
 from sglang_tpu.envs import envs as tpu_envs
 
@@ -81,8 +80,8 @@ _PALLAS_MOE_OP = None
 #
 # JAX is imported inside each function body, not at module scope, so importing
 # ``fused_moe_op`` on a non-TPU host stays cheap (the only inbound paths to
-# this module are TPU-only: ``UnquantizedFusedMoEMethod.forward_tpu`` and the
-# op registration in ``FusedMoE.__init__``, which is gated on ``_is_tpu``).
+# this module are TPU-only: ``TpuUnquantizedFusedMoEMethod.forward_tpu`` and the
+# op registration in the plugin MoE methods' ``create_moe_runner``).
 
 
 def _padded_token_count(m: int, topk: int, sublane: int) -> int:
@@ -859,12 +858,11 @@ def _fused_moe_jax(
 
     # Two or more tokens: distinct experts streamed once through a VMEM ring, where
     # that kernel covers the call and its cost model beats gmm_v2; None otherwise.
-    # Guard the import with the cheap eligibility checks so unquantized/EP calls
+    # Guard the import with the cheap eligibility checks so unquantized calls
     # (including CPU-only unit tests without torch_tpu) do not import moe_ring.
     if (
         m != 1
         and not no_combine
-        and global_num_experts <= num_experts
         and not w_quant_bits
         and w1_scale is not None
         and w2_scale is not None
@@ -886,7 +884,10 @@ def _fused_moe_jax(
             w2_bias,
             activation_name=activation_name,
             no_combine=no_combine,
-            use_group_offset=global_num_experts > num_experts,
+            expert_group_offset=(
+                expert_group_offset if global_num_experts > num_experts else 0
+            ),
+            global_num_experts=global_num_experts or num_experts,
             w_quant_bits=w_quant_bits,
         )
         if out is not None:
@@ -1408,8 +1409,8 @@ def _build_fused_moe_op():
 
     Mirrors ``_build_pallas_kernel_op`` in attention_pallas_rpa_v3.py — registration
     is heavy (``inspect.signature`` on a JAX function + JAX export) and
-    cannot run inside a dynamo trace, so ``FusedMoE.__init__``
-    (fused_moe_triton/layer.py) calls this eagerly at layer construction,
+    cannot run inside a dynamo trace, so plugin MoE methods call this from
+    ``create_moe_runner`` during layer construction,
     before torch.compile traces the model. The model code path just looks
     up the op cached in ``_PALLAS_MOE_OP``.
     """
@@ -1418,6 +1419,7 @@ def _build_fused_moe_op():
         return _PALLAS_MOE_OP
 
     import jax  # noqa: F401  (force loud failure if JAX is missing)
+    from torch_tpu._internal.pallas import jax_op
 
     op_name = "sglang_tpu_pallas::fused_moe"
 

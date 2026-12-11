@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Independent TP engines inside one TorchTPU session.
+"""Independent TP (or TP x PP) engines inside one TorchTPU session.
 
-All workers join the native session during startup. TP1 engines retain their
-independent singleton Gloo worlds; larger engines precreate TPU device groups
-and schedule independently using only their own groups. On several hosts each
-engine owns whole hosts, listed engine by engine (``node_normalization``), so
-engine k is session ranks ``k * tp_size`` to ``(k + 1) * tp_size - 1``.
+All workers join the native session during startup. Single-rank engines retain
+their independent singleton Gloo worlds; larger engines precreate TPU device
+groups and schedule independently using only their own groups. An engine is
+``tp_size * pp_size`` ranks, stage-major as torch.distributed numbers them
+(``pp_rank * tp_size + tp_rank``). On several hosts each engine owns whole
+hosts, listed engine by engine (``node_normalization``), so engine k is
+session ranks ``k * engine_size`` to ``(k + 1) * engine_size - 1``.
 """
 
 from __future__ import annotations
@@ -52,7 +54,7 @@ def clear_replica_session(session: ReplicaSession) -> None:
 
 
 def prepare_host_session(
-    dp_size: int, tp_size: int, dist_init_addr: str | None = None
+    dp_size: int, tp_size: int, dist_init_addr: str | None = None, pp_size: int = 1
 ) -> None:
     """Pick the session's ports in the parent, before workers spawn. On a multi-host
     launch (``dist_init_addr`` set), every host derives the same port from it."""
@@ -64,9 +66,8 @@ def prepare_host_session(
         # Loading an executable from the host's shared tier-2 cache can crash libtpu
         # (IdForLogicalDevice) in this session. Remove when TorchTPU fixes that.
         os.environ["TORCH_TPU_TIER2_COMPILATION_CACHE"] = "disabled"
-        os.environ["TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE"] = "disabled"
         return
-    world_size = dp_size * tp_size
+    world_size = dp_size * tp_size * pp_size
     addresses = os.environ.get("TORCH_TPU_SLICEBUILDER_ADDRESSES")
     if addresses is None:
         os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = compute_single_host_tpu_env(
@@ -105,7 +106,13 @@ def validate_dp_replicas(cfg) -> None:
         "SGLANG_TPU_DP_REPLICA_SHAPE on several nodes": (
             cfg.nnodes == 1 or envs.SGLANG_TPU_DP_REPLICA_SHAPE.get() is not None
         ),
-        "PP1": cfg.pp_size == 1,
+        "PP stages on one host": cfg.pp_size == 1 or cfg.nnodes == 1,
+        # The lockstep wave permutes over a mesh of one engine's devices by
+        # session rank, which lies outside it for every replica after the
+        # first; the buffered hand-off sends by session rank.
+        "the buffered PP hand-off (SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF=1)": (
+            cfg.pp_size == 1 or envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get()
+        ),
         "devices from 0 (--base-gpu-id 0, --gpu-id-step 1)": (
             cfg.base_gpu_id == 0 and cfg.gpu_id_step == 1
         ),
@@ -159,12 +166,14 @@ def order_hosts_by_replica(
 
 
 def device_group_ranks(
-    dp_size: int, tp_size: int, ep_size: int, dcp_size: int = 1
+    dp_size: int, tp_size: int, ep_size: int, dcp_size: int = 1, pp_size: int = 1
 ) -> list[tuple[int, ...]]:
-    """TP, singleton, EP, expert-TP and DCP groups, all confined to their engine."""
-    if dp_size < 1 or tp_size < 1 or ep_size < 1 or tp_size % ep_size:
-        raise ValueError("DP/TP/EP sizes must be positive and EP must divide TP")
-    world_size = dp_size * tp_size
+    """TP, singleton, EP, expert-TP and DCP groups, confined to their pipeline
+    stage; with pipeline stages also each engine's PP groups (one rank per stage
+    at the same TP rank) and its whole world."""
+    if dp_size < 1 or tp_size < 1 or ep_size < 1 or pp_size < 1 or tp_size % ep_size:
+        raise ValueError("DP/TP/EP/PP sizes must be positive and EP must divide TP")
+    world_size = dp_size * pp_size * tp_size
     etp_size = tp_size // ep_size
     groups = [
         tuple(range(base, base + tp_size)) for base in range(0, world_size, tp_size)
@@ -180,6 +189,14 @@ def device_group_ranks(
             for size in (etp_size, dcp_size)
             for start in range(base, base + tp_size, size)
         )
+    if pp_size > 1:
+        engine_size = tp_size * pp_size
+        for base in range(0, world_size, engine_size):
+            groups.append(tuple(range(base, base + engine_size)))
+            groups.extend(
+                tuple(range(base + rank, base + engine_size, tp_size))
+                for rank in range(tp_size)
+            )
     return list(dict.fromkeys(groups))
 
 
@@ -192,18 +209,26 @@ class ReplicaSession:
     device: int
     timeout_seconds: int = 7200
     dcp_size: int = 1
+    pp_size: int = 1
     device_groups: dict[tuple[int, ...], dist.ProcessGroup] = field(
         init=False, default_factory=dict
     )
+
+    @property
+    def engine_size(self) -> int:
+        """Ranks per engine: its TP ranks in each pipeline stage."""
+        return self.tp_size * self.pp_size
 
     @contextmanager
     def initialize(self):
         global _active_session
         if _active_session is not None:
             raise RuntimeError("A TPU replica session is already active")
-        rank_base = self.dp_rank * self.tp_size
-        rank = rank_base + int(os.environ["RANK"])
-        world_size = self.dp_size * self.tp_size
+        rank_base = self.dp_rank * self.engine_size
+        # RANK is the engine-local rank, pp_rank * tp_size + tp_rank.
+        engine_rank = int(os.environ["RANK"])
+        rank = rank_base + engine_rank
+        world_size = self.dp_size * self.engine_size
         if rank != self.device:
             raise ValueError(f"Session rank {rank} must bind device {self.device}")
         hosts = os.environ.get("TPU_WORKER_HOSTNAMES", "").split(",")
@@ -218,7 +243,7 @@ class ReplicaSession:
         )
         saved = {key: os.environ.get(key) for key in values}
         os.environ.update(values)
-        if self.tp_size == 1:
+        if self.engine_size == 1:
             os.environ["TPU_VISIBLE_DEVICES"] = str(self.device)
         try:
             yield
@@ -238,7 +263,7 @@ class ReplicaSession:
                 os.environ["TORCH_TPU_TOPOLOGY"] = topology
             # Materialize PJRT while its environment still describes the host.
             torch.ones(1, device="tpu").item()
-            if self.tp_size == 1:
+            if self.engine_size == 1:
                 # No TPU collectives: SGLang creates a separate singleton Gloo
                 # world per engine after restoring its local rank below.
                 return
@@ -256,7 +281,7 @@ class ReplicaSession:
             )
             groups = {}
             for ranks in device_group_ranks(
-                self.dp_size, self.tp_size, self.ep_size, self.dcp_size
+                self.dp_size, self.tp_size, self.ep_size, self.dcp_size, self.pp_size
             ):
                 group = dist.new_group(
                     list(ranks),
@@ -268,8 +293,9 @@ class ReplicaSession:
             self.device_groups = groups
             _active_session = self
             if len(hosts) > 1:
+                stage_base = rank_base + engine_rank // self.tp_size * self.tp_size
                 _default_pallas_mesh_to_engine(
-                    groups[tuple(range(rank_base, rank_base + self.tp_size))],
+                    groups[tuple(range(stage_base, stage_base + self.tp_size))],
                     self.tp_size,
                 )
             logger.info(

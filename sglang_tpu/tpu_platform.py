@@ -18,7 +18,7 @@ from sglang._lazy_import import LazyImport
 from sglang.srt.arg_groups.resolution_hooks import register_resolution_hook
 from sglang.srt.environ import envs
 from sglang.srt.platforms.device_mixin import PlatformEnum
-from sglang.srt.platforms.interface import SRTPlatform
+from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
 
 # By module: importing dp_replicas first runs platform discovery from its own
 # sglang import, which loads this module before dp_replicas defines its names.
@@ -552,7 +552,9 @@ def _validate_pipeline_parallel_args(server_args: ServerArgs) -> None:
     their next iteration. The scheduler must therefore receive and forward
     the last stage's outputs before it launches a forward, not after: that is
     the async-batch-depth 1 order (depth 0 does the ring exchange after the
-    forward and the two waits form a cycle). A stage of several devices runs
+    forward and the two waits form a cycle). The buffered hand-off
+    (SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF) pairs no launches and takes any
+    depth of at least 1, defaulting to 1 as well. A stage of several devices runs
     its own collectives over the stage's devices (this needs a torch_tpu that
     compiles a collective for its device group only), while the hand-off
     stays the one collective every stage launches.
@@ -564,12 +566,29 @@ def _validate_pipeline_parallel_args(server_args: ServerArgs) -> None:
 
     cfg = resolving_view(server_args)
     pp = cfg.pp_size
-    if cfg.pp_async_batch_depth > 1:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if pp > 1 and tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get():
+        # The buffered hand-off pairs no launches, so any depth of at least 1
+        # works; it runs at depth 1 like the wave unless asked. Deeper
+        # scheduler loops (vllm-torchtpu #2527 keeps stages // 2 extra steps)
+        # measured 2-6% slower on GPT-OSS-120B PP8 prefill.
+        if cfg.pp_async_batch_depth < 1:
+            logger.info(
+                "Pipeline parallelism on TPU with the buffered hand-off runs "
+                "with --pp-async-batch-depth 1 (got %d); set it higher to keep "
+                "more micro-batches in flight.",
+                cfg.pp_async_batch_depth,
+            )
+            declare_resolution(
+                server_args, "tpu.apply_server_args_defaults", pp_async_batch_depth=1
+            )
+    elif cfg.pp_async_batch_depth > 1:
         raise NotImplementedError(
             "Pipeline parallelism on TPU requires --pp-async-batch-depth 1 "
             "so output delivery and activation hand-offs keep the same pace."
         )
-    if cfg.pp_async_batch_depth < 1:
+    elif cfg.pp_async_batch_depth < 1:
         logger.info(
             "Pipeline parallelism on TPU runs with --pp-async-batch-depth 1 "
             "(got %d): the ICI hand-off needs the last stage's outputs "
@@ -920,6 +939,32 @@ def _register_attention_backends() -> None:
             runner, topk, speculative_num_steps, TpuPallasSparseMlaAttnBackend
         )
 
+    @register_attention_backend("pallas_tpu_flash")
+    def create_pallas_tpu_flash_backend(runner):
+        from sglang_tpu.attention_pallas import TpuPallasAttnBackend
+
+        return TpuPallasAttnBackend(runner)
+
+    @register_attention_backend("pallas_tpu_rpa_v3")
+    def create_pallas_tpu_rpa_v3_backend(runner):
+        from sglang_tpu.attention_pallas_rpa_v3 import TpuPallasRpaV3AttnBackend
+
+        return TpuPallasRpaV3AttnBackend(runner)
+
+    @register_attention_backend("pallas_tpu_rpa_batched")
+    def create_pallas_tpu_rpa_batched_backend(runner):
+        from sglang_tpu.attention_pallas_rpa_batched import (
+            TpuPallasRpaBatchedAttnBackend,
+        )
+
+        return TpuPallasRpaBatchedAttnBackend(runner)
+
+    @register_attention_backend("pallas_tpu_mla")
+    def create_pallas_tpu_mla_backend(runner):
+        from sglang_tpu.attention_pallas_mla import TpuPallasMlaAttnBackend
+
+        return TpuPallasMlaAttnBackend(runner)
+
     @register_attention_backend("pallas_tpu_mla_sparse")
     def create_pallas_tpu_mla_sparse_backend(runner):
         from sglang_tpu.attention_pallas_mla_sparse import (
@@ -944,26 +989,38 @@ def _register_attention_backends() -> None:
 
     @register_attention_backend("flywheel")
     def create_flywheel_backend(runner):
+        if runner.use_mla_backend:
+            from sglang_tpu.attention_flywheel import check_flywheel_model
+            from sglang_tpu.attention_flywheel_mla import TpuFlywheelMlaAttnBackend
+
+            check_flywheel_model(runner)
+            return TpuFlywheelMlaAttnBackend(runner)
+
         from sglang_tpu.attention_flywheel import TpuFlywheelAttnBackend
 
         return TpuFlywheelAttnBackend(runner)
 
-    # Vision: opt in to block-skipping splash for the "tpu" backend.
+    # Vision: the "tpu" backend is the segment-id flash op, or block-skipping
+    # splash when opted in.
+    from sglang.srt.layers.attention.vision import register_vision_attention_backend
+    from sglang_tpu.attention.vision import VisionTpuAttention
     from sglang_tpu.envs import envs as tpu_envs
 
+    vision_attention_cls = VisionTpuAttention
     if tpu_envs.SGLANG_TPU_ENABLE_VISION_SPLASH_ATTENTION.get():
-        from sglang.srt.layers.attention.vision import QKV_BACKEND_IMPL
         from sglang_tpu.attention.vision_splash import VisionTpuSplashAttention
 
-        QKV_BACKEND_IMPL["tpu"] = VisionTpuSplashAttention
+        vision_attention_cls = VisionTpuSplashAttention
+    register_vision_attention_backend("tpu", vision_attention_cls)
 
 
 def _register_models() -> None:
-    """Add the model implementations that only this package provides to the registry."""
-    from sglang.srt.models.registry import ModelRegistry
+    """Register this package's models over core's same-named ones (e.g. Muse Spark)."""
+    from sglang.srt.models.registry import ModelRegistry, import_model_classes
 
-    # Preserve the external-model fast path without importing unused catalogs.
-    ModelRegistry.register_lazy("sglang_tpu.models")
+    # Same precedence as SGLANG_EXTERNAL_MODEL_PACKAGE: wins the resolve fast path
+    # and the default-catalog merge, without importing the core catalog.
+    ModelRegistry.models.update(import_model_classes("sglang_tpu.models", strict=True))
 
 
 def _resolve_num_hidden_layers(server_args) -> int:
@@ -1031,11 +1088,7 @@ def _validate_decode_context_parallel(server_args) -> None:
             f"--decode-context-parallel-size > 1 on TPU (got pp_size={cfg.pp_size})."
         )
     if cfg.speculative_algorithm is not None:
-        raise ValueError(
-            "--speculative-algorithm is not supported with "
-            "--decode-context-parallel-size > 1 on TPU (got "
-            f"{cfg.speculative_algorithm!r})."
-        )
+        _validate_speculative_decode_context_parallel(cfg)
     if cfg.attn_dp_size > 1:
         raise ValueError(
             "DP attention (--attn-dp-size > 1) is not supported with "
@@ -1139,8 +1192,9 @@ def _validate_decode_context_parallel(server_args) -> None:
 
 def _validate_sparse_mla_decode_context_parallel(cfg) -> None:
     """The sparse MLA backend's DCP path (attention_pallas_mla_sparse_dcp)
-    stripes the latent cache by page and keeps the indexer replicated; refuse
-    what it does not implement on top of the checks shared with batched RPA."""
+    stripes the latent cache by page and keeps the indexer replicated (or
+    striped too, with SGLANG_TPU_DCP_SHARDED_INDEX); refuse what it does not
+    implement on top of the checks shared with batched RPA."""
     from sglang_tpu.envs import envs as tpu_envs
 
     if tpu_envs.SGLANG_TPU_GLM_FLASH_MEGAKERNEL.get():
@@ -1167,6 +1221,29 @@ def _validate_sparse_mla_decode_context_parallel(cfg) -> None:
         )
 
 
+def _validate_speculative_decode_context_parallel(cfg) -> None:
+    """Speculative decoding under DCP: only DFLASH on the experimental spec
+    worker over the sparse MLA backend, behind SGLANG_TPU_DCP_SPEC_VERIFY. Its
+    target verify runs on the sparse MLA DCP forward; the draft runs without
+    DCP (BaseTpuPallasRpaAttnBackend), which batched RPA verify does not do."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if (
+        cfg.attention_backend == _DCP_SPARSE_MLA_BACKEND
+        and cfg.speculative_algorithm == "DFLASH"
+        and _experimental_spec_enabled()
+        and tpu_envs.SGLANG_TPU_DCP_SPEC_VERIFY.get()
+    ):
+        return
+    raise ValueError(
+        "--speculative-algorithm is not supported with "
+        "--decode-context-parallel-size > 1 on TPU (got "
+        f"{cfg.speculative_algorithm!r}), except DFLASH on "
+        f"--attention-backend {_DCP_SPARSE_MLA_BACKEND} with "
+        "SGLANG_TPU_DCP_SPEC_VERIFY=1 and the experimental spec worker."
+    )
+
+
 def _experimental_spec_enabled() -> bool:
     # Lazy: sglang_tpu.experimental imports spec_info, which loads after the platform.
     from sglang_tpu.experimental import experimental_spec_enabled
@@ -1182,6 +1259,17 @@ class TpuSRTPlatform(SRTPlatform):
     device_type: str = "tpu"
 
     supported_quantization: list[str] = []
+    # The upstream fields (Triton, graph capture, HiCache kernels, PyNccl) stay False.
+    capabilities = PlatformCapabilities(
+        uniform_dp_padding=True,
+        rank_uniform_graphs=True,
+        device_p2p=False,
+        traces_raw_collectives=False,
+        # Every maybe_compile site was @torch.compile(dynamic=True,
+        # disable=... _is_tpu): torch_tpu has no dynamic-shape compile, and
+        # inside a compiled model graph a helper is traced inline anyway.
+        eager_helpers=True,
+    )
 
     def get_traced_rank(
         self, rank: int, *, group_size: int | None = None
@@ -1254,6 +1342,7 @@ class TpuSRTPlatform(SRTPlatform):
                 cfg.dp_size,
                 cfg.tp_size,
                 cfg.dist_init_addr if cfg.nnodes > 1 else None,
+                cfg.pp_size,
             )
         _prepare_tpu_env(
             cfg.dp_size * cfg.tp_size * cfg.pp_size,
@@ -1452,11 +1541,13 @@ class TpuSRTPlatform(SRTPlatform):
         #     Original implementation from PR #5, works against the flat
         #     `MHATokenToKVPool` layout (no fused-pool swap required).
         # All are listed in `server_args.ATTENTION_BACKEND_CHOICES` and
-        # registered in `layers.attention.attention_registry` (same place as
-        # `ascend` / `intel_xpu`). Factories use lazy imports so non-TPU runs
-        # don't pull in jax/torch_tpu.
+        # registered by `_register_attention_backends()` from `init_backend()`.
         # Override to the reference path with `--attention-backend torch_native`.
         return "pallas_tpu_rpa_v3"
+
+    def get_default_vision_attention_backend(self) -> str:
+        # Registered by _register_attention_backends().
+        return "tpu"
 
     def get_graph_runner_cls(self) -> type:
         from sglang_tpu.graph_runner.tpu_graph_runner import TpuGraphRunner
@@ -1466,18 +1557,26 @@ class TpuSRTPlatform(SRTPlatform):
     def get_quantization_config(
         self, quantization: str
     ) -> Optional[Type[QuantizationConfig]]:
+        if quantization == "compressed-tensors":
+            from sglang_tpu.quantization.moe import TpuCompressedTensorsConfig
+
+            return TpuCompressedTensorsConfig
         if quantization == "modelopt_fp4":
-            from sglang.srt.layers.quantization.modelopt_quant import (
+            from sglang_tpu.quantization.modelopt_fp4 import (
                 TpuModelOptCompatibleFp4Config,
             )
 
             return TpuModelOptCompatibleFp4Config
         if quantization == "modelopt_mixed":
-            from sglang.srt.layers.quantization.modelopt_quant import (
+            from sglang_tpu.quantization.modelopt_fp4 import (
                 TpuModelOptMixedPrecisionConfig,
             )
 
             return TpuModelOptMixedPrecisionConfig
+        if quantization == "inkling2":
+            from sglang_tpu.models.inkling2_small.quant import TpuInkling2QuantConfig
+
+            return TpuInkling2QuantConfig
         return None
 
     def get_mha_kv_pool_cls(self) -> type:
@@ -1514,11 +1613,14 @@ class TpuSRTPlatform(SRTPlatform):
 
     def supports_mamba_prefix_cache(self, model_config) -> bool:
         from sglang.srt.configs.hybrid_arch import hybrid_gdn_config, hybrid_kda_config
+        from sglang_tpu.models.inkling2_small.hooks import is_inkling2
 
         # GDN and KDA run the same kernel and pass it the same snapshot plan.
+        # So does the Inkling2 sconv backend (conv-only state).
         return (
             hybrid_gdn_config(model_config) is not None
             or hybrid_kda_config(model_config) is not None
+            or is_inkling2(model_config.hf_config)
         )
 
     def validate_mamba_prefix_cache(self, view, hf_config=None) -> None:
@@ -1634,7 +1736,8 @@ class TpuSRTPlatform(SRTPlatform):
         # upstream pool.
         from sglang.srt.runtime_context import get_exec
 
-        if get_exec().kernel.attention_backend == "pallas_tpu_mla":
+        # flywheel's MLA kernels address the same layout.
+        if get_exec().kernel.attention_backend in ("pallas_tpu_mla", "flywheel"):
             from sglang_tpu.kv_pool import (
                 TpuFusedMLATokenToKVPool,
             )
@@ -1794,12 +1897,22 @@ class TpuSRTPlatform(SRTPlatform):
     def is_pin_memory_available(self, device=None) -> bool:
         return False
 
+    def supports_async_d2h_without_pinned_memory(self) -> bool:
+        # torch_tpu as pinned in python/pyproject_tpu.toml keeps an async D2H
+        # copy's source and destination alive until the copy completes.
+        return True
+
     def supports_decode_context_parallel(self) -> bool:
         return True
 
     def dcp_shards_every_kv_pool(self) -> bool:
         # The batched RPA DCP path addresses every pool through the widened
         # location space and replicates K/V heads within a DCP group.
+        return True
+
+    def dcp_draft_pool_uses_token_pages(self) -> bool:
+        # The DFlash draft KV writer holds a whole pool page in VMEM; at
+        # page_size * dcp_size it exceeds the 64 MiB scoped limit.
         return True
 
     def dcp_replicates_q_heads(self) -> bool:
@@ -1877,9 +1990,10 @@ class TpuSRTPlatform(SRTPlatform):
             cfg.dp_size,
             cfg.tp_size,
             cfg.ep_size,
-            dp_rank * cfg.tp_size + tp_rank,
+            (dp_rank * cfg.pp_size + pp_rank) * cfg.tp_size + tp_rank,
             cfg.dist_timeout or 7200,
             cfg.dcp_size,
+            cfg.pp_size,
         )
         # The session rank chooses the physical device. Engine-local co-location
         # binding would put every replica on the first engine's devices.
@@ -1985,6 +2099,11 @@ class TpuSRTPlatform(SRTPlatform):
             # which calls init_backend again on the OOT path.
             self._backend_initialized = True
             _register_models()
+            # After the model registry has imported the core models: their own
+            # subclasses of the replaced MoE methods get replacements too.
+            from sglang_tpu.quantization.moe import register_moe_quantization_methods
+
+            register_moe_quantization_methods()
         self._dp_replica_session = None
 
     def on_warmup_complete(self) -> None:
@@ -2091,9 +2210,9 @@ class TpuSRTPlatform(SRTPlatform):
 
     def get_device_name(self, device_id: int = 0) -> str:
         try:
-            from torch_tpu._internal.utils import hardware
+            import torch_tpu  # noqa: F401
 
-            return hardware.get_tpu_device_name()
+            return torch.tpu.get_device_properties().name
         except Exception:
             return "tpu"
 

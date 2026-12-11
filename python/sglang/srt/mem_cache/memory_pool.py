@@ -1642,6 +1642,9 @@ class HybridReqToTokenPool(ReqToTokenPool):
         self.req_index_to_mamba_index_mapping: torch.Tensor = torch.zeros(
             req_pool_size, dtype=torch.int32, device=self.device
         )
+        self.req_index_to_mamba_index_mapping_cpu: torch.Tensor = torch.zeros(
+            req_pool_size, dtype=torch.int32, device="cpu"
+        )
         # Compile the fixed-shape mapping write now rather than at serving time.
         self._write_mamba_index_mapping([], None)
         if enable_mamba_extra_buffer:
@@ -1685,6 +1688,9 @@ class HybridReqToTokenPool(ReqToTokenPool):
             speculative_eagle_topk=speculative_eagle_topk,
         )
         clone.req_index_to_mamba_index_mapping = self.req_index_to_mamba_index_mapping
+        clone.req_index_to_mamba_index_mapping_cpu = (
+            self.req_index_to_mamba_index_mapping_cpu
+        )
         if enable_mamba_extra_buffer:
             clone.req_index_to_mamba_ping_pong_track_buffer_mapping = (
                 self.req_index_to_mamba_ping_pong_track_buffer_mapping
@@ -1748,7 +1754,10 @@ class HybridReqToTokenPool(ReqToTokenPool):
         from sglang.srt.mem_cache.kv.state_storage import write_mamba_index_mapping
 
         write_mamba_index_mapping(
-            self.req_index_to_mamba_index_mapping, rows, mamba_indices
+            self.req_index_to_mamba_index_mapping,
+            rows,
+            mamba_indices,
+            cpu_mapping=self.req_index_to_mamba_index_mapping_cpu,
         )
 
     def get_mamba_indices(self, req_indices: torch.Tensor) -> torch.Tensor:
@@ -1819,6 +1828,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
         super().clear()
         self.state.clear()
         self.req_index_to_mamba_index_mapping.zero_()
+        self.req_index_to_mamba_index_mapping_cpu.zero_()
         if self.enable_mamba_extra_buffer:
             self.req_index_to_mamba_ping_pong_track_buffer_mapping.zero_()
 

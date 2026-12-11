@@ -89,6 +89,7 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         "SGLANG_TPU_KV_CHANNELS",
         # PP chunk scheduling; the token buckets it picks are graph shapes.
         "SGLANG_TPU_PP_CHUNK_SLACK",
+        "SGLANG_TPU_PP_CHUNK_SPREAD",
         "SGLANG_TPU_PP_CHUNK_TARGET_MS",
         "SGLANG_TPU_PP_DYNAMIC_CHUNKS",
         # PP buffered hand-off: how many sends a stage queues, on the host.
@@ -119,6 +120,9 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         "SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH",
         "SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV",
         "SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV_ONLINE",
+        # Wan megakernel: the eager forward around the kernel (whose layout the
+        # op name carries).
+        "SGLANG_TPU_ENABLE_WAN_MEGAKERNEL",
     }
 )
 
