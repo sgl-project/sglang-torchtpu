@@ -214,8 +214,7 @@ collectives. DWDP's independent scheduling is exempt from this check.
 `SGLANG_TPU_RELEASE_CHECKPOINT_PAGE_CACHE=0` keeps target and draft checkpoint
 shards cached. `SGLANG_TPU_RELEASE_COMPILE_ARTIFACTS=0` keeps the native compiler
 cache pages. Both releases default on. The compiler cache namespace comes from
-`TORCH_TPU_TIER2_COMPILATION_CACHE` (legacy:
-`TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE`); empty or unset selects `default`,
+`TORCH_TPU_TIER2_COMPILATION_CACHE`; empty or unset selects `default`,
 and `disabled` skips it. Other namespaces are untouched. Disk-backed files are
 advised with `POSIX_FADV_DONTNEED` and remain on disk. Disposable native, AOT and
 JAX compiler files on tmpfs/ramfs are removed; lock files and directories remain.

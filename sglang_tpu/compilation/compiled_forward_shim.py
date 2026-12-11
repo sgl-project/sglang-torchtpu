@@ -1042,15 +1042,10 @@ class CompiledForwardShim:
                 "would reach. TODO: reduce the request flag across the DP "
                 "group and have every rank run the gather."
             )
-        # Non-final pipeline stages return PPProxyTensors, which carries no
-        # hidden states for the gather to read.
-        if parallel.pp_size > 1:
-            return (
-                "input/prompt logprobs are not supported with pipeline "
-                "parallelism (pp_size > 1): non-final stages return "
-                "PPProxyTensors, which carries no hidden states. TODO: run "
-                "the gather on the last stage only."
-            )
+        # Under pipeline parallelism only the last stage gathers
+        # (_finish_forward): the earlier stages return PPProxyTensors, which
+        # carries no hidden states, and the scheduler hands the last stage's
+        # input logprobs back to the first (get_logprob_dict_from_result).
         return None
 
     def set_recompilation_checker(self, checker: Any, model_label: str = "") -> None:
@@ -1061,6 +1056,10 @@ class CompiledForwardShim:
     def _is_first_pp_stage(self) -> bool:
         pp_group = self.policy.model_runner.pp_group
         return pp_group is not None and bool(pp_group.is_first_rank)
+
+    def _is_last_pp_stage(self) -> bool:
+        pp_group = self.policy.model_runner.pp_group
+        return pp_group is None or bool(pp_group.is_last_rank)
 
     def wait_for_hicache_reload(self) -> None:
         """Wait for the current HiCache reload outside compiled regions."""
@@ -1380,7 +1379,9 @@ class CompiledForwardShim:
     ) -> Any:
         # After the restore: LogitsMetadata.from_forward_batch branches on
         # capture_hidden_mode, so the gather must see the caller's value.
-        if wants_input_logprob:
+        # Only the last pipeline stage has the hidden states to gather from;
+        # an earlier stage returns the PPProxyTensors it hands on.
+        if wants_input_logprob and self._is_last_pp_stage():
             _attach_input_logprobs(
                 logits_output=out,
                 forward_batch=forward_batch,

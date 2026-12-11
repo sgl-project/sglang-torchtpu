@@ -526,29 +526,34 @@ class TestExperimentalSpecHooks(CustomTestCase):
             hidden = torch.arange(2 * width * 4, dtype=torch.float32).view(-1, 4)
             tokens = torch.arange(2 * width).view(-1)
 
-            def sample_block(
-                logits, *, first_prev_tokens, hidden_states, sampler, collect_corrected
-            ):
-                torch.testing.assert_close(first_prev_tokens, torch.tensor([0, width]))
-                expected = hidden.view(2, width, 4)
-                if not anchor:
-                    expected = expected[:, 1:]
-                torch.testing.assert_close(hidden_states, expected)
-                return torch.stack(
-                    [sampler(logits[:, i], i) for i in range(2)], dim=1
-                ), None
+            expected = hidden.view(2, width, 4)
+            if not anchor:
+                expected = expected[:, 1:]
+            seen = []
+
+            def step_bias(prev_tokens, *, hidden_states, state):
+                seen.append((prev_tokens, hidden_states))
+                return torch.zeros(()), state
 
             model = SimpleNamespace(
                 gamma=2,
                 sample_from_anchor=anchor,
                 compute_base_logits=lambda values: (values, None),
-                markov_head=SimpleNamespace(sample_block=sample_block),
+                markov_head=SimpleNamespace(
+                    init_state=lambda hidden_states: None,
+                    step_bias=step_bias,
+                    step_logits_dtype=lambda dtype: dtype,
+                ),
             )
             result, lattice = DSparkDraftModel.sample_draft_tokens_tpu(
                 model, hidden, tokens
             )
             torch.testing.assert_close(result, torch.full((2, 2), 3, dtype=torch.int64))
             self.assertIsNone(lattice)
+            torch.testing.assert_close(seen[0][0], torch.tensor([0, width]))
+            torch.testing.assert_close(seen[1][0], torch.full((2,), 3))
+            for step, (_, step_hidden) in enumerate(seen):
+                torch.testing.assert_close(step_hidden, expected[:, step])
         with (
             envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
             envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
@@ -557,6 +562,83 @@ class TestExperimentalSpecHooks(CustomTestCase):
             self.assertIs(
                 sample_draft_tokens(lambda *args: sentinel, None, None, None), sentinel
             )
+
+    def test_markov_walk_matches_the_vanilla_step_rule(self):
+        from sglang.srt.models.dspark import VanillaMarkov
+        from sglang_tpu.experimental.models.dspark import markov_walk
+
+        torch.manual_seed(0)
+        head = VanillaMarkov(vocab_size=6, markov_rank=3)
+        base = torch.randn(2, 3, 6)
+        anchor = torch.tensor([1, 4])
+        hidden = torch.zeros(2, 3, 1)
+        greedy = lambda logits, step: logits.argmax(dim=-1)
+        tokens, logits = markov_walk(
+            head,
+            base,
+            first_prev_tokens=anchor,
+            hidden_states=hidden,
+            sampler=greedy,
+            collect_corrected=True,
+        )
+        prev = anchor
+        for step in range(3):
+            expected = base[:, step] + head.markov_w2(head.markov_w1(prev))
+            torch.testing.assert_close(logits[:, step], expected)
+            prev = expected.argmax(dim=-1)
+            torch.testing.assert_close(tokens[:, step], prev)
+
+        head.step_softcap, head.step_vocab_limit = 2.0, 4
+        _, capped = markov_walk(
+            head,
+            base,
+            first_prev_tokens=anchor,
+            hidden_states=hidden,
+            sampler=greedy,
+            collect_corrected=True,
+        )
+        self.assertTrue(torch.isinf(capped[..., 4:]).all())
+        torch.testing.assert_close(
+            capped[:, 0, :4], torch.tanh(logits[:, 0, :4] / 2) * 2
+        )
+
+    def test_sampled_block_is_a_pure_function_of_rng_step(self):
+        """Every TP rank compiles the walk alone and never syncs it: the same
+        rng_step must give the same drafts, and greedy rows the argmax of q."""
+        from sglang.srt.models.dspark import VanillaMarkov
+        from sglang_tpu.experimental.speculative.dspark.dspark_draft_worker import (
+            sample_block_drafts,
+        )
+
+        torch.manual_seed(0)
+        vocab, hidden, gamma = 32, 8, 3
+        proj = torch.randn(hidden, vocab)
+        model = SimpleNamespace(
+            sample_from_anchor=False,
+            markov_head=VanillaMarkov(vocab_size=vocab, markov_rank=4),
+            compute_base_logits=lambda h: (h @ proj, None),
+        )
+        block = torch.randn(4, gamma + 1, hidden)
+        bonus = torch.tensor([1, 2, 3, 4])
+        temperatures = torch.ones(4)
+        # Row 0 greedy (top_k 1); the rest sample the full softmax.
+        top_ks = torch.tensor([1, vocab, vocab, vocab], dtype=torch.int32)
+
+        def draw(step):
+            return sample_block_drafts(
+                model, block, bonus, temperatures, top_ks, torch.tensor([step])
+            )
+
+        tokens, q, verify = draw(5)
+        again, _, _ = draw(5)
+        torch.testing.assert_close(tokens, again)
+        self.assertEqual(q.dtype, torch.float32)
+        self.assertEqual(tuple(q.shape), (4, gamma, vocab))
+        torch.testing.assert_close(tokens[0], q[0].argmax(dim=-1))
+        torch.testing.assert_close(verify.view(4, -1)[:, 0], bonus)
+        torch.testing.assert_close(verify.view(4, -1)[:, 1:], tokens)
+        draws = torch.stack([draw(step)[0][1:] for step in range(16)])
+        self.assertGreater(len(torch.unique(draws.view(16, -1), dim=0)), 1)
 
     def test_either_flag_enables_the_experimental_worker(self):
         from sglang_tpu.experimental import (

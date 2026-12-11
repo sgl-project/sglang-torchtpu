@@ -149,13 +149,7 @@ def _release_tmpfs_cache(root: Path, *, native_tier2_cache: bool = False) -> Non
 
 def _release_native_cache() -> None:
     started = time.monotonic()
-    cache_name = (
-        os.environ.get(
-            "TORCH_TPU_TIER2_COMPILATION_CACHE",
-            os.environ.get("TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE"),
-        )
-        or "default"
-    )
+    cache_name = os.environ.get("TORCH_TPU_TIER2_COMPILATION_CACHE") or "default"
     if cache_name == "disabled":
         return
     root = (_CACHE_ROOT / cache_name).resolve()

@@ -222,7 +222,7 @@ def build_pcp_ring_metadata(backend, forward_batch, host):
         new_kv_page_indices=_dev(_i32(ring.new_kv_page_indices).reshape(-1)),
         q_positions=_dev(_i32(ring.q_positions)),
         kv_cache_lens=_dev(_i32(ring.kv_cache_lens)),
-        cp_rank=backend._cp_rank_t,
+        cp_rank=backend._dcp_rank_tensor,
     )
     cu_kv_lens = torch.arange(new_rows + 1, dtype=torch.int32) * (
         pages_per_seq * page_size

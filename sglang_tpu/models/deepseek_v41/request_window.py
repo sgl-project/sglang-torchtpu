@@ -52,7 +52,9 @@ class WindowPlan(NamedTuple):
 
 
 def _workspace_pages(*, num_slots: int, chunk_tokens: int) -> int:
-    return ceil_div(chunk_tokens, SWA_PAGE_TOKENS) + (
+    # Align chunk workspace pages up to 256-token (RING_PAGES * 64) root pages
+    # so DSV41TPUSWAKVPool's [num_pages256, 256, 512] root matches num_pages.
+    return ceil_div(chunk_tokens, RING_TOKENS) * RING_PAGES + (
         EXTRA_WORKSPACE_PAGES_PER_REQUEST * num_slots
     )
 
@@ -197,6 +199,10 @@ class DSV41TPURequestWindow:
         # The SWA pool adds one reserved 256-token logical page to the size.
         self.state = pool_factory((pages - RESERVED_PAGES) * SWA_PAGE_TOKENS, layers)
         assert self.state.num_pages == pages, (self.state.num_pages, pages)
+
+    def buffer(self, local_layer_id: int) -> torch.Tensor:
+        """Fresh 64-token SWA view derived from the layer's root ``k_pages``."""
+        return self.state.kv_buffer[local_layer_id]
 
     def reset(self, slots: torch.Tensor) -> None:
         # A restarted window reads no ring row: the fold floors it at its first row.

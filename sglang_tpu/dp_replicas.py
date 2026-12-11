@@ -66,7 +66,6 @@ def prepare_host_session(
         # Loading an executable from the host's shared tier-2 cache can crash libtpu
         # (IdForLogicalDevice) in this session. Remove when TorchTPU fixes that.
         os.environ["TORCH_TPU_TIER2_COMPILATION_CACHE"] = "disabled"
-        os.environ["TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE"] = "disabled"
         return
     world_size = dp_size * tp_size * pp_size
     addresses = os.environ.get("TORCH_TPU_SLICEBUILDER_ADDRESSES")

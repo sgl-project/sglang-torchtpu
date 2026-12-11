@@ -27,17 +27,21 @@ from sglang_tpu.top_k import tpu_top_k
 
 
 def sample_tokens(
-    logits: torch.Tensor, temperatures: torch.Tensor, top_ks: torch.Tensor
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    uniforms: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Sample one token per row of [pbs, V] logits; rows with top_k <= 1 take argmax.
 
     Uses the exponential race argmax(p / E), E ~ Exp(1), instead of multinomial
-    so the op lowers to a fixed-shape argmax on TPU.
+    so the op lowers to a fixed-shape argmax on TPU. uniforms [pbs, V] default
+    to the TPU generator.
     """
     greedy = torch.argmax(logits, dim=-1)
     temps = temperatures.float().clamp_min(1e-5)[:, None]
     probs = torch.softmax(logits.float() / temps, dim=-1)
-    u = torch.rand_like(probs, dtype=torch.float32)
+    u = torch.rand_like(probs, dtype=torch.float32) if uniforms is None else uniforms
     return torch.where(top_ks <= 1, greedy, _exponential_race(probs, u))
 
 
@@ -48,6 +52,8 @@ TARGET_CANDIDATES = 64
 STREAM_DRAFT = 0
 _STREAM_ACCEPT = 1
 _STREAM_BONUS = 2
+# A DSpark walk's step j draws from stream STREAM_DRAFT_STEPS + j.
+STREAM_DRAFT_STEPS = 3
 
 
 def _u32(value: int) -> int:
@@ -120,6 +126,25 @@ def seed_pd_carry_and_checkpoints(
     return (
         carry.index_copy(0, rows, hidden),
         checkpoint_read_offsets.index_fill(0, mamba_slots, at_slot),
+    )
+
+
+@compiled_op()
+def seed_pd_carry_checkpoints_and_dsa(
+    carry: torch.Tensor,
+    rows: torch.Tensor,
+    hidden: torch.Tensor,
+    checkpoint_read_offsets: torch.Tensor,
+    mamba_slots: torch.Tensor,
+    at_slot: int,
+    dsa_seed_topk_table: torch.Tensor,
+    dsa_seeds: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fuse PD carry, GDN checkpoint reset, and DSA seed top-k write into one op."""
+    return (
+        carry.index_copy(0, rows, hidden),
+        checkpoint_read_offsets.index_fill(0, mamba_slots, at_slot),
+        dsa_seed_topk_table.index_copy(0, rows, dsa_seeds),
     )
 
 

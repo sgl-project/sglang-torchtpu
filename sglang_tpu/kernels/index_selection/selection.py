@@ -219,6 +219,7 @@ def _select_topk_indices(
     *,
     query_start_loc: jax.Array | None = None,
     prefill_chunk_rows: int | None = None,
+    page_stride: int | None = None,
 ):
     page_size = cache.shape[-1]
     tokens, width = q.shape[0], score_width
@@ -312,6 +313,7 @@ def _select_topk_indices(
             query_count=rows,
             reuse_keys=prefill_chunk_rows is not None and capacity == key_tile,
             skip_tail_padding=stream_select and not full_row_consumer,
+            page_stride=page_stride,
         )
         return scheduling_group.tag(scores, group)
 
@@ -422,6 +424,7 @@ def select_topk_indices(
     blocks: TileBlocks | None = None,
     *,
     query_start_loc: jax.Array | None = None,
+    page_stride: int | None = None,
 ):
     """Select exact FP8 scores with a bounded, overlapped prefill working set.
 
@@ -458,7 +461,11 @@ def select_topk_indices(
         or topk > width
     ):
         return _select_topk_indices(
-            *arguments, score_width, blocks, query_start_loc=query_start_loc
+            *arguments,
+            score_width,
+            blocks,
+            query_start_loc=query_start_loc,
+            page_stride=page_stride,
         )
 
     # Preserve score-buffer row boundaries for both widths. Only contexts
@@ -472,11 +479,13 @@ def select_topk_indices(
             width,
             query_start_loc=query_start_loc,
             prefill_chunk_rows=chunk,
+            page_stride=page_stride,
         ),
         lambda: _select_topk_indices(
             *arguments,
             score_width,
             query_start_loc=query_start_loc,
             prefill_chunk_rows=chunk,
+            page_stride=page_stride,
         ),
     )
