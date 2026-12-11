@@ -610,9 +610,9 @@ class K3MegakernelRuntime:
 
     def _build(self, variant: int, args):
         import jax
+        import torch
         from jax.sharding import NamedSharding
         from jax.sharding import PartitionSpec as P
-        from torch_tpu._internal.pallas import get_pallas_mesh
         from torch_tpu._internal.pallas import pallas as pallas_impl
 
         from sglang_tpu import pallas_jax_op as pjo
@@ -626,7 +626,7 @@ class K3MegakernelRuntime:
         _check_pools(kernel, shapes)
         with tpu_info_for_cpu_export():
             call, n_out = kernel.pallas_call(shapes, alias_states=False)
-        mesh = get_pallas_mesh(("x",), (self.world,))
+        mesh = torch.tpu.pallas.get_pallas_mesh(("x",), (self.world,))
         spec = P("x")
         sharded = jax.shard_map(
             lambda *xs: call(*xs),

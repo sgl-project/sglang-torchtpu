@@ -341,11 +341,10 @@ def _build_ar_res(world: int, local: int, split_barrier: bool):
     (normed, prefix)."""
     import jax
     from jax.sharding import PartitionSpec as P
-    from torch_tpu._internal.pallas import get_pallas_mesh
 
     from sglang_tpu.pallas_jax_op import cpu_export_jax_op
 
-    mesh = get_pallas_mesh(("model",), (world,))
+    mesh = torch.tpu.pallas.get_pallas_mesh(("model",), (world,))
     spec = P("model")
 
     def _wrapped(
@@ -389,11 +388,10 @@ def _build(world: int, local: int, n: int, split_barrier: bool = False, norm=Fal
     (op args: latent, shared, norm weight [1, H0], eps)."""
     import jax
     from jax.sharding import PartitionSpec as P
-    from torch_tpu._internal.pallas import get_pallas_mesh
 
     from sglang_tpu.pallas_jax_op import cpu_export_jax_op
 
-    mesh = get_pallas_mesh(("model",), (world,))
+    mesh = torch.tpu.pallas.get_pallas_mesh(("model",), (world,))
     spec = P("model")
     body = functools.partial(
         twolevel_all_reduce_local,

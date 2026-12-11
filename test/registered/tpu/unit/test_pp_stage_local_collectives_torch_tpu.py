@@ -274,13 +274,14 @@ def _stage_mesh_ring(stage: int, stage_size: int, group):
     device sends its block to the next device and adds one to what it got."""
     import jax
     import jax.numpy as jnp
+    import torch
     from jax import lax
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
     from torch_tpu._internal import pallas as tpu_pallas
 
     spec = jax.sharding.PartitionSpec("stage")
-    mesh = tpu_pallas.get_pallas_mesh(axis_names=("stage",), process_group=group)
+    mesh = torch.tpu.pallas.get_pallas_mesh(axis_names=("stage",), process_group=group)
 
     def body(x_ref, o_ref, buf, send_sem, recv_sem, sync_sem, free_sem):
         me = lax.axis_index("stage")
