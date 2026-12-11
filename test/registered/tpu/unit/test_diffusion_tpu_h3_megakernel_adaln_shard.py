@@ -1059,6 +1059,7 @@ class TestShardWithKernelLevers(CustomTestCase):
                         vouch_margin=margin,
                         levers=frozenset(),
                         tiling_overrides=(),
+                        span_q_tiles=False,
                         trace=0,
                     )
                     self.assertEqual(alone.builds, [(devices, plain)])

@@ -112,6 +112,7 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         # its op runs eagerly (torch.compile is refused with it), and torch_tpu
         # keys the op's executable by its program, not by these flags.
         "SGLANG_TPU_ENABLE_H3_MEGAKERNEL",
+        "SGLANG_TPU_OPT_H3_MEGAKERNEL_IMAGE_SPAN_Q_TILES",
         "SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS",
         "SGLANG_TPU_OPT_H3_MEGAKERNEL_SHARD_ADALN",
         "SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE",

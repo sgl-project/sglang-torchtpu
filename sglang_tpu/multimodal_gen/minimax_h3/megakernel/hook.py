@@ -43,7 +43,10 @@ Runtime patch, tracked debt:
   structured calls take the kernel levers that keep the bits
   (:data:`DEFAULT_LEVERS`) at ``op.LEVER_SHAPES``' row counts, and the flagged
   ones (``_WIDE_KV`` or ``_WIDE_KV_ONLINE``, ``_SUM_VOUCH``) and tiling bounds
-  (``_TILING``) there too. ``_VOUCH``: the op is the vouched variant
+  (``_TILING``) there too. ``_IMAGE_SPAN_Q_TILES``: on the image pipeline only,
+  the generic walk takes query tiles of several devices' rows
+  (``tiling.Tiling.span_q_tiles``), which changes rounding. ``_VOUCH``: the op
+  is the vouched variant
   (``op.local_vouched_stack``): each step after a request's first also tries
   at a fixed max the heads the request's previous step vouched for and
   checks its own peaks (with ``_SUM_VOUCH``: its softmax row sums) on device,
@@ -147,6 +150,8 @@ class Options:
         only.
       shard_adaln: Each rank keeps a share of the AdaLN projections.
       rows: Rows a device to pad to, or None: ``tiling.padded_rows``.
+      span_q_tiles: The image pipeline's generic walk takes query tiles of
+        several devices' rows; never set on a video server.
       trace: The kernel's xprof trace regions (profiling only).
     """
 
@@ -156,7 +161,29 @@ class Options:
     vouch_margin: float | None = None
     shard_adaln: bool = False
     rows: int | None = None
+    span_q_tiles: bool = False
     trace: int = 0
+
+
+def _image_span_q_tiles() -> bool:
+    """``SGLANG_TPU_OPT_H3_MEGAKERNEL_IMAGE_SPAN_Q_TILES``, on the image
+    pipeline only: video servers keep one device's rows a query tile."""
+    if not envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_IMAGE_SPAN_Q_TILES.get():
+        return False
+    from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3_image import (
+        MiniMaxH3ImagePipelineConfig,
+    )
+    from sglang.multimodal_gen.runtime.server_args import get_global_server_args
+
+    if isinstance(
+        get_global_server_args().pipeline_config, MiniMaxH3ImagePipelineConfig
+    ):
+        return True
+    logger.warning(
+        "SGLANG_TPU_OPT_H3_MEGAKERNEL_IMAGE_SPAN_Q_TILES applies to the "
+        "MiniMax-H3 image pipeline only; ignored on this server"
+    )
+    return False
 
 
 def read_options() -> Options:
@@ -186,6 +213,7 @@ def read_options() -> Options:
         vouch_margin=margin,
         shard_adaln=envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_SHARD_ADALN.get(),
         rows=envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS.get(),
+        span_q_tiles=_image_span_q_tiles(),
         # Profiling only: the kernel's xprof trace regions (kernel.stack trace).
         trace=max(0, envs.SGLANG_TPU_MK_TRACE_REGIONS.get()),
     )
@@ -1006,6 +1034,7 @@ def _op_for(config, devices: int, options: Options):
         options.vouch_margin,
         options.levers,
         options.tiling_overrides,
+        options.span_q_tiles,
         options.trace,
     )
     if key not in _OPS:
@@ -1018,6 +1047,7 @@ def _op_for(config, devices: int, options: Options):
             vouch_margin=options.vouch_margin,
             levers=options.levers,
             tiling_overrides=options.tiling_overrides,
+            span_q_tiles=options.span_q_tiles,
             trace=options.trace,
         )
     return _OPS[key]
@@ -1143,6 +1173,11 @@ def _log_enabled(stack: H3MegakernelStack, devices: int, options: Options) -> No
             * config.layers
             * 2
             / 2**30,
+        )
+    if options.span_q_tiles:
+        logger.info(
+            "MiniMax H3 megakernel: image query tiles may span several devices' "
+            "rows (SGLANG_TPU_OPT_H3_MEGAKERNEL_IMAGE_SPAN_Q_TILES; changes rounding)"
         )
     if options.structured:
         _log_structured(devices, options)

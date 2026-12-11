@@ -662,33 +662,41 @@ class TestTiling(CustomTestCase):
                 tiling.fit(config, 4800, 8)
 
     @unittest.skipUnless(_HAS_TORCH, "needs torch (op imports pack)")
-    def test_image_rows_take_query_tiles_of_whole_devices(self):
-        # The op without the static-structure option (the image server) takes
-        # query tiles of 2, 4 or 8 devices' rows under STACK_TILING's 4,096
-        # (2K 640 rows a device: 2,560; long prompt 896: 3,584; 4K 2,304
-        # stays one device's); the generic walks take mask_scores and
-        # cast_first. A structured op's calls keep their tiles: a 2,048-row
-        # shape under a 4,864-row bound would otherwise take 4,096-row tiles.
+    def test_query_tiles_of_whole_devices_need_the_option(self):
+        # Spanning tiles change rounding, so only span_q_tiles turns them on:
+        # without it a generic walk of any op (structure None: no
+        # static-structure option, as a video server may run; 0: outside its
+        # shapes) keeps the default tiling. With it: 2, 4 or 8 devices' rows
+        # under STACK_TILING's 4,096 (2K 640 rows a device: 2,560; long
+        # prompt 896: 3,584; 4K 2,304 stays one device's). A structured call
+        # never spans: a 2,048-row shape under a 4,864-row bound would
+        # otherwise take 4,096-row tiles.
         from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
 
         config = ref.Config()
-        for rows, block_q in ((640, 2560), (768, 3072), (896, 3584), (2304, 2304)):
-            with self.subTest(rows=rows):
-                plan = op.call_plan(8, rows, None, config=config)
-                self.assertEqual(plan.tiling.fit(config, rows, 8).block_q, block_q)
-                self.assertTrue(plan.options["mask_scores"])
-                self.assertTrue(plan.options["cast_first"])
-                self.assertEqual(
-                    op.STACK_TILING.fit(config, rows, 8).block_q, min(rows, 4096)
-                )
-        bound = op.parse_tiling("block_q=4864")
-        generic = op.call_plan(8, 2048, 0, overrides=bound, config=config)
-        self.assertEqual(generic.tiling.fit(config, 2048, 8).block_q, 2048)
-        self.assertTrue(generic.options["mask_scores"])
+        for rows, spanning in ((640, 2560), (768, 3072), (896, 3584), (2304, 2304)):
+            for structure in (None, 0):
+                with self.subTest(rows=rows, structure=structure):
+                    default = op.call_plan(8, rows, structure, config=config)
+                    self.assertEqual(default.tiling, op.STACK_TILING)
+                    self.assertEqual(default.tiling.fit(config, rows, 8).block_q, rows)
+                    span = op.call_plan(
+                        8, rows, structure, config=config, span_q_tiles=True
+                    )
+                    self.assertEqual(span.tiling.fit(config, rows, 8).block_q, spanning)
+                    self.assertEqual(span.options, default.options)
+                    self.assertTrue(default.options["mask_scores"])
+                    self.assertTrue(default.options["cast_first"])
         with patch.object(op, "STRUCTURED_SHAPES", frozenset({(8, 2048)})):
-            structured = op.call_plan(8, 2048, 15000, overrides=bound, config=config)
+            structured = op.call_plan(
+                8,
+                2048,
+                15000,
+                overrides=op.parse_tiling("block_q=4864"),
+                config=config,
+                span_q_tiles=True,
+            )
         self.assertEqual(structured.tiling.fit(config, 2048, 8).block_q, 2048)
-        self.assertNotIn("mask_scores", structured.options)
 
     @unittest.skipUnless(_HAS_TORCH, "needs torch (op imports pack)")
     def test_registration_checks_every_structured_shape(self):
@@ -1915,7 +1923,8 @@ _SERVED_COMPILE = r"""
 
 
 # The image server's op (op.stack_function without the static-structure
-# option or vouching) at IMAGE_ROWS a device, compiled for tpu7x 2x2x1.
+# option or vouching) at IMAGE_ROWS a device, with span_q_tiles IMAGE_SPAN,
+# compiled for tpu7x 2x2x1.
 _IMAGE_COMPILE = r"""
     import importlib.util
     if importlib.util.find_spec("libtpu") is None:
@@ -1931,7 +1940,7 @@ _IMAGE_COMPILE = r"""
     mesh = jax.sharding.Mesh(
         np.asarray(topologies.get_topology_desc("tpu7x:2x2x1", "tpu").devices), ("sp",))
     config = ref.Config()
-    fn = op.stack_function(mesh, config, devices)
+    fn = op.stack_function(mesh, config, devices, span_q_tiles=IMAGE_SPAN)
     tiles = pack.tile_widths(config)
     L, H, D, F, W, heads = (config.layers, config.hidden, config.head_dim, config.ffn,
                             config.width, config.heads)
@@ -1997,10 +2006,12 @@ class TestCompiledForTpu(CustomTestCase):
 
     def test_compiles_image_rows(self):
         # The image server's op (no static structure, no vouching) at the 2K,
-        # 2K long-prompt and 4K rows a device, tpu7x 2x2x1, H3's widths.
-        for rows in (640, 896, 2304):
-            with self.subTest(rows=rows):
+        # 2K long-prompt and 4K rows a device, tpu7x 2x2x1, H3's widths; at
+        # 4K span_q_tiles gives the default tiling.
+        for rows, span in ((640, False), (640, True), (896, True), (2304, False)):
+            with self.subTest(rows=rows, span=span):
                 code = _IMAGE_COMPILE.replace("IMAGE_ROWS", str(rows))
+                code = code.replace("IMAGE_SPAN", str(span))
                 stdout = _in_fresh_process(1, code, timeout=1800)
                 _skip_or_fail(self, stdout)
                 self.assertIn("COMPILED", stdout)

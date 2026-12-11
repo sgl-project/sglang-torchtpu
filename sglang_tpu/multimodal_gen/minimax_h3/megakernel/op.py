@@ -290,17 +290,22 @@ def stack_kwargs(
 
 
 def call_tiling(
-    devices: int, rows: int, structure: int | None, tiling=STACK_TILING, overrides=()
+    devices: int,
+    rows: int,
+    structure: int | None,
+    tiling=STACK_TILING,
+    overrides=(),
+    span_q_tiles: bool = False,
 ):
     """The tiling of one call at ``rows`` a device: a structured call's
     (``structured_tiling``, with the overrides), else ``tiling``. The
     overrides tune the structured shapes they were measured at; the generic
-    walk (structure 0 or None) keeps the default tiling, and the op without
-    the static-structure option (structure None: image rows of a few hundred
-    a device) also takes query tiles of several devices' rows."""
+    walk (structure 0 or None) keeps the default tiling, with query tiles of
+    several devices' rows only under ``span_q_tiles``, which changes
+    rounding."""
     if structure:
         return structured_tiling(devices, rows, tiling, overrides)
-    if structure is None:
+    if span_q_tiles:
         return dataclasses.replace(tiling, span_q_tiles=True)
     return tiling
 
@@ -322,12 +327,13 @@ def call_plan(
     overrides=(),
     config=None,
     tiling: tl.Tiling = STACK_TILING,
+    span_q_tiles: bool = False,
 ) -> CallPlan:
     """The call at ``rows`` a device with static structure ``structure``
     (``stack_kwargs``): its tiling from ``call_tiling`` and its options from
     ``stack_kwargs``, the plan of the op's programs and of
     :func:`static_structure`."""
-    tiling_ = call_tiling(devices, rows, structure, tiling, overrides)
+    tiling_ = call_tiling(devices, rows, structure, tiling, overrides, span_q_tiles)
     options = stack_kwargs(
         devices, structure, rows=rows, levers=levers, tiling=tiling_, config=config
     )
@@ -654,12 +660,14 @@ def op_name(
     vouched: bool = False,
     levers=frozenset(),
     tiled: bool = False,
+    span_q_tiles: bool = False,
     trace: int = 0,
 ) -> str:
     name = f"sglang_tpu_pallas::minimax_h3_stack_sp{devices}_L{config.layers}"
     name += ("_vouch" if vouched else "") + ("_structured" if structured else "")
     name += "".join(f"_{lever}" for lever in sorted(levers))
-    return name + ("_tiled" if tiled else "") + (f"_trace{trace}" if trace else "")
+    name += ("_tiled" if tiled else "") + ("_span_q" if span_q_tiles else "")
+    return name + (f"_trace{trace}" if trace else "")
 
 
 def traced(options: Mapping, trace: int = 0) -> Mapping:
@@ -704,6 +712,7 @@ def stack_function(
     structured: bool = False,
     levers=frozenset(),
     overrides=(),
+    span_q_tiles: bool = False,
     trace: int = 0,
 ):
     """The op's JAX function over ``mesh``: one ``sharded_stack`` program (or
@@ -713,7 +722,9 @@ def stack_function(
 
     @functools.lru_cache(maxsize=None)
     def program(structure, rows):
-        plan = call_plan(devices, rows, structure, levers, overrides, config, tiling)
+        plan = call_plan(
+            devices, rows, structure, levers, overrides, config, tiling, span_q_tiles
+        )
         options = traced(plan.options, trace)
         if margin is None:
             return sharded_stack(mesh, config, plan.tiling, options=options)
@@ -737,6 +748,7 @@ def build_stack_op(
     vouch_margin: float | None = None,
     levers=frozenset(),
     tiling_overrides=(),
+    span_q_tiles: bool = False,
     trace: int = 0,
 ):
     """Register the torch op; call on every rank, after distributed init.
@@ -749,8 +761,10 @@ def build_stack_op(
     the live length and returns the rows, the vouched heads and the tally.
     ``levers``: the kernel levers of the structured calls (``LEVER_SHAPES``'
     names, ``effective_levers``); ``tiling_overrides``: their tiling bounds
-    (``parse_tiling``). ``trace``: the kernel's xprof trace regions
-    (``kernel.stack``'s ``trace``; profiling only).
+    (``parse_tiling``). ``span_q_tiles``: the generic walk's calls may take
+    query tiles of several devices' rows (``call_tiling``). ``trace``: the
+    kernel's xprof trace regions (``kernel.stack``'s ``trace``; profiling
+    only).
     """
     # At registration (server start), before any call is traced.
     check_levers(levers)
@@ -774,6 +788,7 @@ def build_stack_op(
             vouched=vouched,
             levers=levers,
             tiled=bool(overrides),
+            span_q_tiles=span_q_tiles,
             trace=trace,
         ),
         stack_function(
@@ -785,6 +800,7 @@ def build_stack_op(
             structured=structured,
             levers=levers,
             overrides=overrides,
+            span_q_tiles=span_q_tiles,
             trace=trace,
         ),
         mesh=mesh,
