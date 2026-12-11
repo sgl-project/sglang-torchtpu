@@ -84,6 +84,10 @@ def fused_rs_smem_rows(size_m: int, ep_size: int, expert_tp: bool) -> int:
     force_u16 = u16_env >= 1
     pq_lhs_on = int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8.get() or 0) >= 1
     if ep_size >= 8 and pq_lhs_on and u16_env < 0 and size_m >= 65_536:
+        if size_m == 65_536:
+            # W95: bounded 16,384-row SMEM window for M=64K (0-ULP 4/4 replicated win
+            # across w45b/e + Gate 2 EP8/EP16: 10/15 wins each, 2x/4x headroom).
+            return 16_384
         skew_mult = 6 if ep_size >= 16 else 4
         target = (size_m // ep_size) * skew_mult
         if ep_size >= 16:
