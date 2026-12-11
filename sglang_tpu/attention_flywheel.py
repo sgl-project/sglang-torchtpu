@@ -33,7 +33,11 @@ from typing import TYPE_CHECKING, NamedTuple
 import numpy as np
 import torch
 
-from sglang.srt.configs.hybrid_arch import hybrid_gdn_config, mambaish_config
+from sglang.srt.configs.hybrid_arch import (
+    hybrid_gdn_config,
+    hybrid_kda_config,
+    mambaish_config,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_memory
 from sglang_tpu.attention_pallas_rpa_base import (
@@ -325,8 +329,6 @@ def validate_flywheel_server_args(cfg) -> None:
         "decode context parallelism": cfg.dcp_size > 1,
         "prefill context parallelism": cfg.attn_cp_size > 1,
         "DP attention": cfg.attn_dp_size > 1,
-        # A mixed batch puts its decode rows last; the decode kernel takes them first.
-        "--enable-mixed-chunk": cfg.enable_mixed_chunk,
         "hierarchical cache": cfg.enable_hierarchical_cache,
         "--enable-unified-memory": cfg.enable_unified_memory,
     }
@@ -420,11 +422,7 @@ class TpuFlywheelAttnBackend(BaseTpuPallasRpaAttnBackend):
         return run
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
-        if forward_batch.forward_mode.is_mixed():
-            raise NotImplementedError(
-                "The flywheel attention backend does not serve mixed batches: "
-                "their decode rows come last, and its decode kernel takes them first."
-            )
+        # A mixed batch runs as an extend: its decode rows are one-token rows.
         super().init_forward_metadata(forward_batch)
         base = self.forward_metadata
         self.forward_metadata = FlywheelForwardMetadata(
@@ -498,12 +496,17 @@ def check_flywheel_model(model_runner: "ModelRunner") -> None:
         )
     if model_config.is_hybrid_swa:
         problems.append("hybrid sliding-window models are not supported")
-    if hybrid_gdn_config(model_config) is not None:
-        # flywheel's GDN kernel writes no radix cache snapshots.
+    if (
+        hybrid_gdn_config(model_config) is not None
+        or hybrid_kda_config(model_config) is not None
+    ):
+        # flywheel's GDN and KDA kernels write no radix cache snapshots.
         if not get_memory().disable_radix_cache:
-            problems.append("hybrid GDN models need --disable-radix-cache")
+            problems.append("hybrid GDN and KDA models need --disable-radix-cache")
     elif mambaish_config(model_config) is not None:
-        problems.append("linear-attention layers other than GDN are not supported")
+        problems.append(
+            "linear-attention layers other than GDN and KDA are not supported"
+        )
     if problems:
         raise ValueError(
             "--attention-backend flywheel cannot serve this model: "

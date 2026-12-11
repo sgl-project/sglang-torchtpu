@@ -1484,7 +1484,8 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
         key_bytes = _cdiv(index_head_dim, lane) * lane
         return _cdiv(key_bytes + key_bytes // lane, lane) * lane
 
-    def _create_buffers(self):
+    def _latent_cache_shapes(self) -> tuple[tuple, tuple, torch.dtype]:
+        """(nope shape, rope shape, dtype) of one layer's latent buffers."""
         rows_per_page = self.page_size // self.TOKENS_PER_ROW
         nope_shape = (
             self.num_pages,
@@ -1504,6 +1505,11 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
             # (zero_rope), so one row stands in for it. It is not a page
             # buffer: P/D transfer and HiCache leave it out.
             rope_shape = (1, 1, self.TOKENS_PER_ROW, self.LANE_BYTES)
+        return nope_shape, rope_shape, torch.uint8
+
+    def _create_buffers(self):
+        rows_per_page = self.page_size // self.TOKENS_PER_ROW
+        nope_shape, rope_shape, latent_dtype = self._latent_cache_shapes()
         index_key_shape = (
             self.index_num_pages,
             rows_per_page // self._index_kpool,
@@ -1522,11 +1528,11 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
         # One whole uint8 tensor per layer and buffer, not views of a shared
         # tensor: an op can only update a whole tensor in place.
         self.nope_buffer = [
-            _zeros_kv_buffer(nope_shape, torch.uint8, self.device)
+            _zeros_kv_buffer(nope_shape, latent_dtype, self.device)
             for _ in range(self.layer_num)
         ]
         self.rope_buffer = [
-            _zeros_kv_buffer(rope_shape, torch.uint8, self.device)
+            _zeros_kv_buffer(rope_shape, latent_dtype, self.device)
             for _ in range(self.layer_num)
         ]
         self.index_key_buffer = [

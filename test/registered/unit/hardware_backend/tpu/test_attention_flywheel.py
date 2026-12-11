@@ -43,6 +43,8 @@ class TestFlywheelServerArgs(CustomTestCase):
         )
         for kv_cache_dtype in ("fp8_e4m3", "fp8_e5m2"):
             validate_flywheel_server_args(_server_args(kv_cache_dtype=kv_cache_dtype))
+        # A mixed batch runs as an extend.
+        validate_flywheel_server_args(_server_args(enable_mixed_chunk=True))
 
     def test_rejects_what_the_kernels_cannot_serve(self):
         from sglang_tpu.attention_flywheel import validate_flywheel_server_args
@@ -58,7 +60,6 @@ class TestFlywheelServerArgs(CustomTestCase):
             ({"dcp_size": 2}, "decode context parallelism"),
             ({"attn_cp_size": 2}, "prefill context parallelism"),
             ({"attn_dp_size": 2}, "DP attention"),
-            ({"enable_mixed_chunk": True}, "--enable-mixed-chunk"),
             ({"enable_hierarchical_cache": True}, "hierarchical cache"),
             ({"enable_unified_memory": True}, "--enable-unified-memory"),
         ):
@@ -88,7 +89,10 @@ class TestFlywheelServerArgs(CustomTestCase):
                 qk_rope_head_dim=rope,
                 get_num_attention_heads=lambda tp: heads // tp,
             )
-            runner = types.SimpleNamespace(model_config=model_config)
+            # Not fp8: a DSA model reports it needs --kv-cache-dtype fp8_e4m3.
+            runner = types.SimpleNamespace(
+                model_config=model_config, kv_cache_dtype=None
+            )
             parallel = types.SimpleNamespace(attn_tp_size=2)
             with mock.patch(
                 "sglang.srt.runtime_context.get_parallel", return_value=parallel
@@ -157,6 +161,23 @@ class TestFlywheelGdnOp(CustomTestCase):
                 with self.assertRaisesRegex(ValueError, "verify windows"):
                     op(*args, **kwargs)
 
+
+
+class TestFlywheelKdaBackend(CustomTestCase):
+    def test_factory_picks_the_backend_class(self):
+        from unittest import mock
+
+        from sglang_tpu.attention_flywheel_kda import FlywheelKDAAttnBackend
+        from sglang_tpu.attention_kda_pallas import TpuKDAAttnBackend
+        from sglang_tpu.tpu_platform import create_tpu_kda_backend
+
+        for backend, want in (
+            ("flywheel", FlywheelKDAAttnBackend),
+            ("pallas_tpu_mla_sparse", TpuKDAAttnBackend),
+        ):
+            runner = types.SimpleNamespace(decode_attention_backend_str=backend)
+            with mock.patch.object(want, "__init__", return_value=None):
+                self.assertIs(type(create_tpu_kda_backend(runner)), want)
 
 if __name__ == "__main__":
     unittest.main()

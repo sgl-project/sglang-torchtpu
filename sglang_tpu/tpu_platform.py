@@ -36,6 +36,21 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
+# flywheel is an out-of-tree attention kernel library from
+# https://github.com/heavyball-research/flywheel-tpu
+_FLYWHEEL_BACKEND_NAME = "flywheel"
+
+
+def create_tpu_kda_backend(runner):
+    """The KDA linear-attention backend for the runner's attention backend."""
+    if runner.decode_attention_backend_str == _FLYWHEEL_BACKEND_NAME:
+        from sglang_tpu.attention_flywheel_kda import FlywheelKDAAttnBackend
+
+        return FlywheelKDAAttnBackend(runner)
+    from sglang_tpu.attention_kda_pallas import TpuKDAAttnBackend
+
+    return TpuKDAAttnBackend(runner)
+
 
 # Platform discovery runs before worker bootstrap configures torch_tpu.
 rank_slice = LazyImport("sglang_tpu.rank_local", "rank_slice")
@@ -143,7 +158,7 @@ def _rpa_kernel_spec(backend: str | None):
         from sglang_tpu.attention_pallas_rpa_batched import RPA_BATCHED_SPEC as spec
     elif backend == "pallas_tpu_rpa_v3":
         from sglang_tpu.attention_pallas_rpa_v3 import RPA_V3_SPEC as spec
-    elif backend == "flywheel":
+    elif backend == _FLYWHEEL_BACKEND_NAME:
         from sglang_tpu.attention_flywheel import FLYWHEEL_SPEC as spec
     else:
         return None
@@ -456,7 +471,7 @@ def _mha_kv_pool_cls(backend: str | None) -> type:
 
         return TpuSeqAlongLaneKVPool
 
-    if backend == "flywheel":
+    if backend == _FLYWHEEL_BACKEND_NAME:
         from sglang_tpu.kv_pool import TpuFlywheelKVPool
 
         return TpuFlywheelKVPool
@@ -810,10 +825,10 @@ def _validate_dsa(server_args) -> None:
     _validate_mtp_index_share(cfg, hf_config)
     if not is_deepseek_dsa(hf_config):
         return
-    if cfg.attention_backend != "pallas_tpu_mla_sparse":
+    if cfg.attention_backend not in ("pallas_tpu_mla_sparse", _FLYWHEEL_BACKEND_NAME):
         raise ValueError(
             "Sparse attention (DSA) on TPU needs --attention-backend "
-            f"pallas_tpu_mla_sparse, got {cfg.attention_backend!r}."
+            f"pallas_tpu_mla_sparse or flywheel, got {cfg.attention_backend!r}."
         )
     # With these two settings the GPU indexer always keeps the first
     # index_init_tokens and the last index_local_tokens positions. The TPU
@@ -987,13 +1002,20 @@ def _register_attention_backends() -> None:
 
         return DSV4TPUAttnBackend(runner)
 
-    @register_attention_backend("flywheel")
+    @register_attention_backend(_FLYWHEEL_BACKEND_NAME)
     def create_flywheel_backend(runner):
         if runner.use_mla_backend:
+            from sglang.srt.configs.model_config import is_deepseek_dsa
             from sglang_tpu.attention_flywheel import check_flywheel_model
             from sglang_tpu.attention_flywheel_mla import TpuFlywheelMlaAttnBackend
 
             check_flywheel_model(runner)
+            if is_deepseek_dsa(runner.model_config.hf_config):
+                from sglang_tpu.attention_flywheel_dsa import (
+                    TpuFlywheelDsaAttnBackend,
+                )
+
+                return TpuFlywheelDsaAttnBackend(runner)
             return TpuFlywheelMlaAttnBackend(runner)
 
         from sglang_tpu.attention_flywheel import TpuFlywheelAttnBackend
@@ -1511,7 +1533,7 @@ class TpuSRTPlatform(SRTPlatform):
         # After the page-size default: the DCP chunk check reads the page size.
         _validate_decode_context_parallel(server_args)
         _apply_kv_cache_dtype_default(server_args)
-        if cfg.attention_backend == "flywheel":
+        if cfg.attention_backend == _FLYWHEEL_BACKEND_NAME:
             from sglang_tpu.attention_flywheel import validate_flywheel_server_args
 
             validate_flywheel_server_args(cfg)
@@ -1737,7 +1759,10 @@ class TpuSRTPlatform(SRTPlatform):
         from sglang.srt.runtime_context import get_exec
 
         # flywheel's MLA kernels address the same layout.
-        if get_exec().kernel.attention_backend in ("pallas_tpu_mla", "flywheel"):
+        if get_exec().kernel.attention_backend in (
+            "pallas_tpu_mla",
+            _FLYWHEEL_BACKEND_NAME,
+        ):
             from sglang_tpu.kv_pool import (
                 TpuFusedMLATokenToKVPool,
             )
@@ -1749,7 +1774,12 @@ class TpuSRTPlatform(SRTPlatform):
         return MLATokenToKVPool
 
     def get_dsa_kv_pool_cls(self) -> type:
-        from sglang.srt.runtime_context import get_parallel
+        from sglang.srt.runtime_context import get_exec, get_parallel
+
+        if get_exec().kernel.attention_backend == _FLYWHEEL_BACKEND_NAME:
+            from sglang_tpu.kv_pool_flywheel import TpuFlywheelSplitMLATokenToKVPool
+
+            return TpuFlywheelSplitMLATokenToKVPool
         from sglang_tpu.kv_pool import (
             TpuDcpSplitMLATokenToKVPool,
             TpuSplitMLATokenToKVPool,

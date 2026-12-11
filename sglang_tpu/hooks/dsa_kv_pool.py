@@ -40,11 +40,11 @@ def _split_pool_bytes(kvc, *, layer_ids, all_index_layers: bool) -> int:
         get_dsa_index_kpool,
     )
     from sglang.srt.platforms import current_platform
-    from sglang_tpu.kv_pool import TpuSplitMLATokenToKVPool, kpool_raw_ring_pages
+    from sglang_tpu.kv_pool import kpool_raw_ring_pages
 
     hf_config = kvc.model_config.hf_config
     kpool = get_dsa_index_kpool(hf_config)
-    return TpuSplitMLATokenToKVPool.bytes_per_token(
+    return current_platform.get_dsa_kv_pool_cls().bytes_per_token(
         index_head_dim=get_dsa_index_head_dim(hf_config),
         # As the pool builders: a draft computes its own top-k.
         index_key_layers=[
