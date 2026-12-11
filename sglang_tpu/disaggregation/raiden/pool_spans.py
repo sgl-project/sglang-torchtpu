@@ -5,15 +5,12 @@ state of one native transfer."""
 from __future__ import annotations
 
 import hashlib
+import math
 from types import SimpleNamespace
 from typing import Any, NamedTuple, Optional, Sequence
 
 from sglang.srt.disaggregation.utils import compute_mamba_state_slice_blocks
-from sglang_tpu.disaggregation.raiden.reshard_schedule import (
-    ReshardGeometry,
-    head_bytes,
-    head_slice_params,
-)
+from sglang_tpu.disaggregation.raiden.reshard_schedule import head_bytes
 
 # Two per-layer KV page layouts can cross a pipeline transfer:
 #   rank 5, the fused pool:   [num_blocks, page_size, kv_heads_packed, kv_packing, head_dim]
@@ -338,6 +335,113 @@ def state_destination(pools: Sequence[dict], rows: list[int]) -> dict:
     )
 
 
+class HeadRun(NamedTuple):
+    """Consecutive kv-heads one source rank sends to one destination rank.
+    Both head offsets are local: a rank's page stores only its own heads,
+    indexed from 0."""
+
+    dst_rank: int
+    src_head: int
+    dst_head: int
+    num_heads: int
+
+
+def _heads_per_rank(tp: int, total_kv_heads: int) -> tuple[int, int]:
+    """(heads each rank holds, ranks holding each head) at attention TP ``tp``.
+
+    A rank holds ``total // tp`` heads; with fewer heads than ranks, each head
+    is held whole by ``tp // total`` consecutive ranks."""
+    if total_kv_heads <= 0:
+        raise ValueError("Slicing per-head KV needs the model's kv-head count")
+    if total_kv_heads % tp and tp % total_kv_heads:
+        raise ValueError(
+            f"{total_kv_heads} kv-heads do not shard evenly over attention TP {tp}"
+        )
+    return max(1, total_kv_heads // tp), max(1, tp // total_kv_heads)
+
+
+def head_runs(
+    src_tp: int, src_rank: int, dst_tp: int, total_kv_heads: int
+) -> list[HeadRun]:
+    """The kv-heads source rank ``src_rank`` of ``src_tp`` sends to the ranks
+    of a ``dst_tp``-wide consumer, in destination-rank order.
+
+    Every destination rank needs each head it holds exactly once. A head held
+    by several source ranks (fewer heads than source ranks) is dealt among
+    them: the k-th destination rank that holds the head takes it from the
+    (k mod replicas)-th source rank that does. So no destination byte has two
+    writers, and the copies spread over the replicas. A source rank whose
+    heads no destination rank is dealt sends nothing.
+    """
+    src_heads, src_replicas = _heads_per_rank(src_tp, total_kv_heads)
+    dst_heads, dst_replicas = _heads_per_rank(dst_tp, total_kv_heads)
+    runs: list[HeadRun] = []
+    for dst_rank in range(dst_tp):
+        # The destination's heads are one group of dst_heads global heads.
+        first = dst_rank // dst_replicas * dst_heads
+        copy = dst_rank % dst_replicas
+        for head in range(first, first + dst_heads):
+            group = head // src_heads
+            owner = group * src_replicas + copy % src_replicas
+            if owner != src_rank:
+                continue
+            src_head, dst_head = head - group * src_heads, head - first
+            last = runs[-1] if runs else None
+            if (
+                last is not None
+                and last.dst_rank == dst_rank
+                and last.src_head + last.num_heads == src_head
+                and last.dst_head + last.num_heads == dst_head
+            ):
+                runs[-1] = last._replace(num_heads=last.num_heads + 1)
+            else:
+                runs.append(HeadRun(dst_rank, src_head, dst_head, 1))
+    return runs
+
+
+def pool_kv_heads(
+    tag: str,
+    tensor: Any,
+    total_kv_heads: int,
+    *,
+    draft_total_kv_heads: int | None = None,
+    draft_swa_total_kv_heads: int | None = None,
+    src_tp: int = 1,
+) -> int:
+    """The model kv-head count that shards pool ``tag``.
+
+    A separate draft model can have fewer or more KV heads than the target
+    (e.g. Muse Spark 16 KV heads with DFlash2 8 KV heads), while pdhid.* rows
+    are sharded by the target's total_kv_heads. Without a draft count, a
+    single-rank producer's own tensor says it; a sharded one's holds only its
+    share."""
+    if not is_draft_pool(tag):
+        return total_kv_heads
+    draft_heads = (
+        draft_swa_total_kv_heads
+        if is_swa_pool(tag) and draft_swa_total_kv_heads is not None
+        else draft_total_kv_heads
+    )
+    if draft_heads is not None:
+        return int(draft_heads)
+    if src_tp > 1:
+        raise ValueError(
+            f"Slicing draft pool {tag} from a tensor-parallel producer needs the "
+            "draft model's kv-head count"
+        )
+    return _producer_tensor_kv_heads(tensor)
+
+
+def splits_head_packs(tensor: Any, total_kv_heads: int, tp: int) -> bool:
+    """Whether a rank at attention TP ``tp`` holds part of a 32-bit pack of a
+    fused page: fp8 packs two kv-heads into each word, whose bytes interleave,
+    so a span cannot take one of them."""
+    if _kv_rank(tensor) != _FUSED_KV_RANK:
+        return False
+    heads, _ = _heads_per_rank(tp, total_kv_heads)
+    return heads % max(1, int(tensor.shape[3]) // 2) != 0
+
+
 def head_slice_spans(
     pools: Sequence[dict],
     tensors: Sequence[Any],
@@ -348,9 +452,16 @@ def head_slice_spans(
     *,
     draft_total_kv_heads: int | None = None,
     draft_swa_total_kv_heads: int | None = None,
+    src_shard: tuple[int, int] | None = None,
 ) -> list[Any]:
     """Describe each destination rank's kv-head slice of every locally owned
-    page: one strided span per page and rank, routed to that rank only."""
+    page: one strided span per page and head run (head_runs), routed to that
+    run's rank only.
+
+    ``src_shard`` is (rank, attention TP) on a producer whose attention-TP
+    ranks each hold their heads' share of every page; without it the producer
+    holds every head."""
+    src_rank, src_tp = src_shard or (0, 1)
     result = []
     for pool, tensor in zip(pools, tensors):
         tag = pool["tag"]
@@ -360,60 +471,33 @@ def head_slice_spans(
                 "A block-major KV bundle moves whole page rows; a "
                 "tensor-parallel consumer needs per-layer KV pools"
             )
-        # A separate draft model can have fewer or more KV heads than the target
-        # (e.g. Muse Spark 16 KV heads with DFlash2 8 KV heads), while pdhid.*
-        # rows are sharded by the target's total_kv_heads.
-        if is_draft_pool(tag):
-            draft_heads = (
-                draft_swa_total_kv_heads
-                if is_swa_pool(tag) and draft_swa_total_kv_heads is not None
-                else draft_total_kv_heads
-            )
-            pool_kv_heads = (
-                int(draft_heads)
-                if draft_heads is not None
-                else _producer_tensor_kv_heads(tensor)
+        heads = pool_kv_heads(
+            tag,
+            tensor,
+            total_kv_heads,
+            draft_total_kv_heads=draft_total_kv_heads,
+            draft_swa_total_kv_heads=draft_swa_total_kv_heads,
+            src_tp=src_tp,
+        )
+        runs = head_runs(
+            src_tp=src_tp, src_rank=src_rank, dst_tp=dst_attn_tp, total_kv_heads=heads
+        )
+        if _kv_rank(tensor) == _HEAD_MAJOR_KV_RANK:
+            spans = _head_major_run_spans(
+                tensor=tensor,
+                num_pages=len(blocks),
+                runs=runs,
+                dst_tp=dst_attn_tp,
+                total_kv_heads=heads,
             )
         else:
-            pool_kv_heads = total_kv_heads
-        if _kv_rank(tensor) == _HEAD_MAJOR_KV_RANK:
-            result.append(
-                _head_major_slice_spans(
-                    pool=pool,
-                    tensor=tensor,
-                    blocks=blocks,
-                    dst_attn_tp=dst_attn_tp,
-                    total_kv_heads=pool_kv_heads,
-                )
-            )
-            continue
-        geometry = ReshardGeometry(
-            src_tp=1,
-            dst_tp=dst_attn_tp,
-            hp_bytes=head_bytes(tensor),
-            total_kv_heads=pool_kv_heads,
-            kv_packing=int(tensor.shape[3]),
-            element_size=tensor.element_size(),
-        )
-        page_tokens = int(tensor.shape[1])
-        spans = []
-        for rank in range(dst_attn_tp):
-            src_offset, size, src_stride, dst_offset, dst_stride = geometry.entry_bytes(
-                0, rank
-            )
-            spans.extend(
-                SimpleNamespace(
-                    src_block_ordinal=index,
-                    src_offset_bytes=src_offset,
-                    dst_block_index=0,
-                    dst_offset_bytes=index * dst_stride * page_tokens + dst_offset,
-                    size_bytes=size,
-                    src_stride_bytes=src_stride,
-                    dst_stride_bytes=dst_stride,
-                    count=page_tokens,
-                    dst_unit_ordinal=rank,
-                )
-                for index in range(len(blocks))
+            spans = _fused_run_spans(
+                tensor=tensor,
+                num_pages=len(blocks),
+                runs=runs,
+                src_tp=src_tp,
+                dst_tp=dst_attn_tp,
+                total_kv_heads=heads,
             )
         result.append(
             SimpleNamespace(
@@ -429,48 +513,102 @@ def head_slice_spans(
     return result
 
 
-def _head_major_slice_spans(
-    *, pool: dict, tensor: Any, blocks: list[int], dst_attn_tp: int, total_kv_heads: int
-) -> Any:
-    """Per-rank kv-head slices of rank-4 RPA-seq pages: one span per page and rank.
+def _fused_run_spans(
+    *,
+    tensor: Any,
+    num_pages: int,
+    runs: list[HeadRun],
+    src_tp: int,
+    dst_tp: int,
+    total_kv_heads: int,
+) -> list[Any]:
+    """Spans of head runs over fused rank-5 pages,
+    ``[num_blocks, page_size, kv_heads_packed, kv_packing, head_dim]``.
+
+    A token's row holds each of the rank's heads as one contiguous K+V run of
+    ``head_bytes`` (head_dim lanes of K, then of V). A 32-bit pack holds
+    ``kv_packing // 2`` heads (two in fp8), and a row is whole packs, so a
+    run must start and end on a pack and a rank's row width rounds its head
+    count up to whole packs. One span per page and run repeats over the
+    page's tokens: ``num_heads`` heads of every source row land at the run's
+    offset of every destination row, in the request-global destination byte
+    space (dst_space_version 1)."""
+    hp_bytes = head_bytes(tensor)
+    kv_packing, element_size = int(tensor.shape[3]), tensor.element_size()
+    if kv_packing not in (1, 2, 4) or kv_packing * element_size != 4:
+        raise ValueError("Raiden fused KV requires native 32-bit dtype packing")
+    heads_per_pack = max(1, kv_packing // 2)
+    src_heads, _ = _heads_per_rank(src_tp, total_kv_heads)
+    dst_heads, _ = _heads_per_rank(dst_tp, total_kv_heads)
+    src_row = -(-src_heads // heads_per_pack) * heads_per_pack * hp_bytes
+    dst_row = -(-dst_heads // heads_per_pack) * heads_per_pack * hp_bytes
+    if src_tp > 1:
+        tensor_row = math.prod(int(d) for d in tensor.shape[2:]) * element_size
+        if tensor_row != src_row:
+            raise ValueError(
+                f"A KV page row of {tensor_row} bytes does not hold "
+                f"{src_heads} of {total_kv_heads} kv-heads at attention TP {src_tp}"
+            )
+    page_tokens = int(tensor.shape[1])
+    spans = []
+    for run in runs:
+        if any(n % heads_per_pack for n in (run.src_head, run.dst_head, run.num_heads)):
+            raise ValueError("Partial FP8 head packs are unsupported")
+        spans.extend(
+            SimpleNamespace(
+                src_block_ordinal=index,
+                src_offset_bytes=run.src_head * hp_bytes,
+                dst_block_index=0,
+                dst_offset_bytes=index * dst_row * page_tokens
+                + run.dst_head * hp_bytes,
+                size_bytes=run.num_heads * hp_bytes,
+                src_stride_bytes=src_row,
+                dst_stride_bytes=dst_row,
+                count=page_tokens,
+                **_routing(run, dst_tp),
+            )
+            for index in range(num_pages)
+        )
+    return spans
+
+
+def _head_major_run_spans(
+    *,
+    tensor: Any,
+    num_pages: int,
+    runs: list[HeadRun],
+    dst_tp: int,
+    total_kv_heads: int,
+) -> list[Any]:
+    """Spans of head runs over rank-4 RPA-seq pages: one span per page and run.
 
     ``num_heads`` heads from ``head`` are the contiguous bytes
     ``[head * run, (head + num_heads) * run)`` of a page, with
     ``run = 2 * head_dim_lanes * page_size * element_size``; the destination
     page stores only that rank's heads.
     """
-    run = 2 * int(tensor.shape[2]) * int(tensor.shape[3]) * tensor.element_size()
-    spans = []
-    for rank in range(dst_attn_tp):
-        src_head, num_heads, dst_head, _, dst_heads_per_rank = head_slice_params(
-            src_tp=1,
-            dst_tp=dst_attn_tp,
-            src_rank=0,
-            dst_rank=rank,
-            total_kv_heads=total_kv_heads,
+    head_run = 2 * int(tensor.shape[2]) * int(tensor.shape[3]) * tensor.element_size()
+    dst_heads, _ = _heads_per_rank(dst_tp, total_kv_heads)
+    return [
+        SimpleNamespace(
+            src_block_ordinal=index,
+            src_offset_bytes=run.src_head * head_run,
+            dst_block_index=0,
+            dst_offset_bytes=(index * dst_heads + run.dst_head) * head_run,
+            size_bytes=run.num_heads * head_run,
+            src_stride_bytes=0,
+            dst_stride_bytes=0,
+            count=1,
+            **_routing(run, dst_tp),
         )
-        spans.extend(
-            SimpleNamespace(
-                src_block_ordinal=index,
-                src_offset_bytes=src_head * run,
-                dst_block_index=0,
-                dst_offset_bytes=(index * dst_heads_per_rank + dst_head) * run,
-                size_bytes=num_heads * run,
-                src_stride_bytes=0,
-                dst_stride_bytes=0,
-                count=1,
-                dst_unit_ordinal=rank,
-            )
-            for index in range(len(blocks))
-        )
-    return SimpleNamespace(
-        tag=pool["tag"],
-        block_ids=list(blocks),
-        # Ranks that share a kv-head each receive it.
-        declared_bytes=sum(span.size_bytes * span.count for span in spans),
-        dst_space_version=1,
-        spans=spans,
-    )
+        for run in runs
+        for index in range(num_pages)
+    ]
+
+
+def _routing(run: HeadRun, dst_tp: int) -> dict:
+    # A one-rank consumer takes every span; a wider one only its own runs.
+    return dict(dst_unit_ordinal=run.dst_rank) if dst_tp > 1 else {}
 
 
 # Early parts carry pages that are final before a request's prefill ends -- its
@@ -547,11 +685,13 @@ def part_spans(
     with_swa: bool,
     stripe: tuple[int, int] | None = None,
     page_shards: dict | None = None,
+    src_shard: tuple[int, int] | None = None,
 ) -> list[Any]:
     """Spans of one transfer over the full-attention pools and, when with_swa
     (a closing transfer, which holds the request's last page), the
     sliding-window pools and the last-page pools (last_page_spans);
-    ``stripe`` as for source_spans, ``page_shards`` as for fanout_spans."""
+    ``stripe`` as for source_spans, ``page_shards`` as for fanout_spans,
+    ``src_shard`` as for head_slice_spans."""
     last = [pool for pool in pools if is_last_page_pool(pool["tag"])]
     keep = [
         index
@@ -562,6 +702,25 @@ def part_spans(
     pools = [pools[i] for i in keep]
     tensors = [tensors[i] for i in keep]
     last = last_page_spans(last, full, dst_attn_tp, stripe) if with_swa else []
+    if src_shard is not None:
+        # A rank holding its heads' share sends them even to a one-rank
+        # consumer, whose pages hold every head.
+        if last or any(is_replicated_pool(pool["tag"]) for pool in pools):
+            raise ValueError(
+                "Raiden pipeline transfer slices per-head KV only from a "
+                "producer whose ranks each hold their heads' share"
+            )
+        return head_slice_spans(
+            pools,
+            tensors,
+            full,
+            swa,
+            dst_attn_tp,
+            total_kv_heads,
+            draft_total_kv_heads=draft_total_kv_heads,
+            draft_swa_total_kv_heads=draft_swa_total_kv_heads,
+            src_shard=src_shard,
+        )
     if dst_attn_tp == 1:
         return source_spans(pools, full, swa, stripe=stripe) + last
     if stripe is not None:

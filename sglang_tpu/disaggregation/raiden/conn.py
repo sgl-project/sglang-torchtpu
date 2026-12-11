@@ -462,18 +462,19 @@ class RaidenKVManager(
 
     def _resolve_rank_mapping(self, info) -> None:
         """The common mapping, except for a decode on the pipeline transfer
-        whose prefill is a pipeline of tensor-parallel stages: it hears every
+        whose prefill has attention-TP ranks (a tensor-parallel prefill or a
+        pipeline of tensor-parallel stages): every decode rank hears every
         attention-TP rank of every stage, as it hears every stage of a
-        pipeline and every rank of a tensor-parallel prefill. Each rank holds
-        its heads' share of the stage's linear-attention state, and decode
-        rank 0 coordinates one transfer from all of them
-        (RaidenPoolTransfer.register_decode)."""
+        pipeline. Each rank holds its heads' share of per-head KV or of the
+        linear-attention state, and decode rank 0 coordinates one transfer
+        from all of them (RaidenPoolTransfer.register_decode). The common
+        mapping pairs a decode rank with only the prefill ranks whose heads it
+        holds."""
         super()._resolve_rank_mapping(info)
         if (
             self._pipeline_enabled
             and self.disaggregation_mode == DisaggregationMode.DECODE
             and self.pp_size == 1
-            and info.pp_size > 1
             and info.attn_tp_size > 1
             and info.attn_cp_size == 1
         ):
