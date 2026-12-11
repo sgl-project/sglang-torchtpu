@@ -34,6 +34,7 @@ from collections.abc import Mapping
 
 import jax
 import jax.numpy as jnp
+import msgspec
 from jax import lax
 
 from sglang_tpu.multimodal_gen.minimax_h3.megakernel import kernel, pack
@@ -77,36 +78,47 @@ STRUCTURED_SHAPES = frozenset(
 # Row counts a structured server pads to in place of padded_rows': 19,456
 # rows at 2 devices take 2,432-row query tiles, not 512-row ones.
 STRUCTURED_ROWS = {(2, 18944): 19456}
-# A structured call's own tiling at some shapes (others STACK_TILING): 2 x
-# 19,200 rows run 4 x 9,600's 3,200-row query tiles and 640-row phase tiles
-# with 2,048-key tiles.
+
+
+class StructuredTiling(msgspec.Struct, frozen=True, kw_only=True):
+    """A structured call's tiling at one shape. ``ignore_overrides``: the
+    tiling overrides (``parse_tiling``), tuned at other row counts, do not
+    apply to it."""
+
+    tiling: tl.Tiling
+    ignore_overrides: bool = False
+
+
+# The structured shapes that do not run STACK_TILING. 2 x 19,200 rows run 4 x
+# 9,600's 3,200-row query tiles and 640-row phase tiles with 2,048-key tiles.
+# The R2V rows' tilings were searched at their own row count: one query tile a
+# device over the 4,864-row recipe's 1,024 / 512-key sub-blocks (the recipe's
+# block_q=4864 would cut 5,760 rows to 1,920-row query tiles).
 STRUCTURED_TILINGS = {
-    (2, 19200): dataclasses.replace(STACK_TILING, block_q=3200, key_tile=2048)
-}
-# Structured shapes whose tiling was searched at their own row count: a
-# structured call there takes it whatever the tiling overrides, which tune
-# the row counts they were measured at. One query tile a device over the
-# 4,864-row recipe's 1,024 / 512-key sub-blocks: 5,760 rows with 3,072-key
-# tiles, 5,376 with 2,048-key tiles.
-OWN_TILINGS = {
-    (8, 5760): dataclasses.replace(
-        STACK_TILING,
-        block_q=5760,
-        block_kv=3072,
-        block_kv_compute=1024,
-        block_kv_compute_online=512,
+    (2, 19200): StructuredTiling(
+        tiling=dataclasses.replace(STACK_TILING, block_q=3200, key_tile=2048)
     ),
-    (8, 5376): dataclasses.replace(
-        STACK_TILING,
-        block_q=5376,
-        block_kv=2048,
-        block_kv_compute=1024,
-        block_kv_compute_online=512,
+    (8, 5760): StructuredTiling(
+        tiling=dataclasses.replace(
+            STACK_TILING,
+            block_q=5760,
+            block_kv=3072,
+            block_kv_compute=1024,
+            block_kv_compute_online=512,
+        ),
+        ignore_overrides=True,
+    ),
+    (8, 5376): StructuredTiling(
+        tiling=dataclasses.replace(
+            STACK_TILING,
+            block_q=5376,
+            block_kv=2048,
+            block_kv_compute=1024,
+            block_kv_compute_online=512,
+        ),
+        ignore_overrides=True,
     ),
 }
-# OWN_TILINGS' shapes take the structured calls' levers but neither key
-# grouping nor prefetch_down.
-_OWN = frozenset(OWN_TILINGS)
 # The kernel levers and the shapes each was checked at; the structured calls
 # at those shapes take it, every other call runs without it. Each maps to
 # kernel.stack's option of the same idea (see its docstring): lean_cut
@@ -119,9 +131,11 @@ _OWN = frozenset(OWN_TILINGS)
 # 16 x 2,432 rows (8 x 4,864's rows over 16 devices, the 56 heads padded to
 # 64: pack.padded_heads) takes 8 x 4,864's levers.
 _ALL = frozenset({(16, 2432), (8, 4864), (4, 9600), (2, 19456), (2, 19200)})
+# The R2V rows take neither key grouping nor prefetch_down.
+_R2V = frozenset({(8, 5760), (8, 5376)})
 LEVER_SHAPES = {
     **{
-        lever: _ALL | _OWN
+        lever: _ALL | _R2V
         for lever in (
             "lean_cut",
             "split_items",
@@ -135,7 +149,7 @@ LEVER_SHAPES = {
             "slab_modulate",
         )
     },
-    "epilogue_chunks": frozenset({(16, 2432), (8, 4864), (2, 19456)}) | _OWN,
+    "epilogue_chunks": frozenset({(16, 2432), (8, 4864), (2, 19456)}) | _R2V,
     "wide_kv": frozenset({(16, 2432), (8, 4864), (2, 19456), (2, 19200)}),
     "wide_kv_online": _ALL,
     "prefetch_down": frozenset({(4, 9600)}),
@@ -199,13 +213,13 @@ def structured_tiling(
     devices: int, rows: int, tiling: tl.Tiling = STACK_TILING, overrides=()
 ):
     """The tiling of a structured call (a nonzero static structure) at
-    ``rows`` a device: ``OWN_TILINGS``' at its shapes (without the
-    overrides), else ``STRUCTURED_TILINGS``' at its shapes, else ``tiling``,
-    with ``overrides`` (``parse_tiling``'s pairs)."""
-    if (devices, rows) in OWN_TILINGS:
-        return OWN_TILINGS[(devices, rows)]
-    base = STRUCTURED_TILINGS.get((devices, rows), tiling)
-    return dataclasses.replace(base, **dict(overrides)) if overrides else base
+    ``rows`` a device: ``STRUCTURED_TILINGS``' at its shapes, else
+    ``tiling``, with ``overrides`` (``parse_tiling``'s pairs) unless the
+    shape's entry ignores them."""
+    entry = STRUCTURED_TILINGS.get((devices, rows), StructuredTiling(tiling=tiling))
+    if entry.ignore_overrides or not overrides:
+        return entry.tiling
+    return dataclasses.replace(entry.tiling, **dict(overrides))
 
 
 def cut_kv_compute(devices: int, rows: int | None, levers=frozenset()) -> int:

@@ -2203,7 +2203,7 @@ class TestMegakernelOptions(CustomTestCase):
                 )
             self.assertIn(
                 "tiling bounds block_kv_compute=1024, block_kv_compute_online=512, "
-                "block_q=4864; own tiling at 5376, 5760 rows a device",
+                "block_q=4864 (ignored at 5376, 5760 rows a device)",
                 line,
             )
 
@@ -2662,7 +2662,9 @@ def _served_small_errors(heads: int | None = None) -> dict:
         for patcher in (
             patch.object(op, "STRUCTURED_SHAPES", frozenset({shape})),
             patch.object(
-                op, "STRUCTURED_TILINGS", {shape: tl.Tiling(**_SERVED_TILING)}
+                op,
+                "STRUCTURED_TILINGS",
+                {shape: op.StructuredTiling(tiling=tl.Tiling(**_SERVED_TILING))},
             ),
             patch.object(
                 op,

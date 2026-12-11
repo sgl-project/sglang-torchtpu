@@ -638,8 +638,8 @@ class TestTiling(CustomTestCase):
     def test_r2v_rows_take_their_own_tiling(self):
         # A 5 s R2V clip does not fit 4 chips' 4,864 rows: it pads to 5,760
         # rows a device at 1344x768 and 5,376 at 1280x704. There the recipe's
-        # structured call takes OWN_TILINGS' one query tile a device (the
-        # overrides' block_q=4864 would cut 5,760 to 1,920), a structure in the
+        # structured call ignores the recipe's overrides (block_q=4864 would
+        # cut 5,760 to 1,920): one query tile a device, a structure in the
         # dense walk and the structured levers; 4,864 rows keep the overrides.
         from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
 
@@ -682,6 +682,56 @@ class TestTiling(CustomTestCase):
                     self.assertTrue(plan.options.get(option), option)
         plan = op.call_plan(devices, 4864, 37633, levers, overrides, config)
         self.assertEqual(plan.tiling.fit(config, 4864, devices).block_q, 4864)
+
+    @unittest.skipUnless(_HAS_TORCH, "needs torch (op imports pack)")
+    def test_structured_tables_fit_their_shapes(self):
+        # A lever or tiling listed at a shape outside STRUCTURED_SHAPES never
+        # runs, and fit cuts a bound that does not divide its rows to a smaller
+        # tile: neither raises, so a table edit can lose either silently.
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
+
+        config = ref.Config()
+        for name, shapes in {
+            "STRUCTURED_TILINGS": op.STRUCTURED_TILINGS,
+            **op.LEVER_SHAPES,
+        }.items():
+            self.assertLessEqual(set(shapes), op.STRUCTURED_SHAPES, name)
+        for (devices, rows), entry in op.STRUCTURED_TILINGS.items():
+            with self.subTest(devices=devices, rows=rows):
+                fitted = entry.tiling.fit(config, rows, devices)
+                self.assertEqual(
+                    (fitted.block_q, fitted.block_kv),
+                    (
+                        entry.tiling.block_q,
+                        entry.tiling.key_tile or entry.tiling.block_kv,
+                    ),
+                )
+        levers = set(op.LEVER_SHAPES) - {"wide_kv_online"}
+        for devices in {devices for devices, _ in op.STRUCTURED_SHAPES}:
+            heads = -(-config.heads // devices) * devices
+            op.check_structured(
+                dataclasses.replace(config, heads=heads), devices, levers=levers
+            )
+
+    @unittest.skipUnless(_HAS_TORCH, "needs torch (op imports pack)")
+    def test_only_the_r2v_tilings_ignore_overrides(self):
+        # Each tiling bound an override may set reaches every structured shape's
+        # call but the two R2V ones, whose tilings were searched at their rows.
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
+
+        r2v = {(8, 5760), (8, 5376)}
+        for devices, rows in op.STRUCTURED_SHAPES:
+            own = op.structured_tiling(devices, rows)
+            for field in op.TILING_FIELDS:
+                value = 1 if field == "split_q_tiles" else 48
+                overrides = op.parse_tiling(f"{field}={value}")
+                with self.subTest(devices=devices, rows=rows, field=field):
+                    got = op.call_plan(devices, rows, 1, overrides=overrides).tiling
+                    want = own
+                    if (devices, rows) not in r2v:
+                        want = dataclasses.replace(own, **{field: value})
+                        self.assertNotEqual(want, own)
+                    self.assertEqual(got, want)
 
     @unittest.skipUnless(_HAS_TORCH, "needs torch (op imports pack)")
     def test_query_tiles_across_devices(self):
@@ -842,7 +892,7 @@ class TestStackInterpret(CustomTestCase):
 
     @unittest.skipUnless(_HAS_TORCH, "needs torch (op imports pack)")
     def test_own_tiling_runs_the_reference(self):
-        # A one-device shape in OWN_TILINGS: one 512-row query tile, 128-key
+        # A one-device shape with ignore_overrides: one 512-row query tile, 128-key
         # tiles over 64 / 32-key sub-blocks whatever the overrides' block_q,
         # with the structured levers; live lengths with and without a tail.
         from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
@@ -859,7 +909,11 @@ class TestStackInterpret(CustomTestCase):
         shape = (1, 512)
         overrides = op.parse_tiling("block_q=256")
         with (
-            patch.object(op, "OWN_TILINGS", {shape: own}),
+            patch.object(
+                op,
+                "STRUCTURED_TILINGS",
+                {shape: op.StructuredTiling(tiling=own, ignore_overrides=True)},
+            ),
             patch.object(op, "STRUCTURED_SHAPES", frozenset({shape})),
             patch.dict(op.LEVER_SHAPES, {lever: {shape} for lever in levers}),
         ):
@@ -1851,7 +1905,11 @@ class TestOp(CustomTestCase):
         config = dataclasses.replace(_CONFIG, layers=2)
         with (
             patch.object(op, "STRUCTURED_SHAPES", {(1, 384)}),
-            patch.object(op, "STRUCTURED_TILINGS", {(1, 384): tiling}),
+            patch.object(
+                op,
+                "STRUCTURED_TILINGS",
+                {(1, 384): op.StructuredTiling(tiling=tiling)},
+            ),
         ):
             self.assertEqual(op.static_structure(97, 1, 384, config), 0)
             first = op.static_structure(300, 1, 384, config)
