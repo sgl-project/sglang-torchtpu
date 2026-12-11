@@ -1,8 +1,10 @@
 # Raiden TPU disaggregation backend
 
-`--disaggregation-transfer-backend raiden` moves KV pages between TPU prefill
-and decode hosts with the [tpu-sync](https://github.com/google/tpu-sync) DMA engine —
-the TPU analogue of the CUDA mooncake/nixl backends.
+`--disaggregation-transfer-backend tpu-sync` (the default on TPU; `raiden` is a
+deprecated alias that resolves to `tpu-sync` with a warning) moves KV pages
+between TPU prefill and decode hosts with the
+[tpu-sync](https://github.com/google/tpu-sync) DMA engine — the TPU analogue of
+the CUDA mooncake/nixl backends.
 
 ## How it works
 
@@ -168,12 +170,12 @@ The decode's `SGLANG_DISAGGREGATION_WAITING_TIMEOUT` restarts at each chunk or c
 # prefill
 python -m sglang.launch_server --model-path <model> \
   --attention-backend pallas_tpu_rpa_v3 --page-size 64 \
-  --disaggregation-mode prefill --disaggregation-transfer-backend raiden \
+  --disaggregation-mode prefill --disaggregation-transfer-backend tpu-sync \
   --host 0.0.0.0 --port 30001 --disaggregation-bootstrap-port 8998
 # decode (points at prefill's bootstrap via the PD router)
 python -m sglang.launch_server --model-path <model> \
   --attention-backend pallas_tpu_rpa_v3 --page-size 64 \
-  --disaggregation-mode decode --disaggregation-transfer-backend raiden \
+  --disaggregation-mode decode --disaggregation-transfer-backend tpu-sync \
   --host 0.0.0.0 --port 30002
 ```
 

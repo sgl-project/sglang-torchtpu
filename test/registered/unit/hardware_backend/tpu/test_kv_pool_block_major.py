@@ -381,6 +381,9 @@ class TestBlockMajorStartupCheck(CustomTestCase):
     def test_supported_configurations_pass(self):
         self._check()
         self._check(
+            disaggregation_mode="decode", disaggregation_transfer_backend="tpu-sync"
+        )
+        self._check(
             disaggregation_mode="decode", disaggregation_transfer_backend="raiden"
         )
         self._check(enable_hierarchical_cache=True, hicache_io_backend="raiden")
@@ -446,9 +449,10 @@ class TestBlockMajorStartupCheck(CustomTestCase):
             self._check(speculative_algorithm="DFLASH")
 
     def test_non_raiden_pd_is_refused(self):
-        with self.assertRaisesRegex(ValueError, "raiden"):
+        with self.assertRaisesRegex(ValueError, "tpu-sync"):
             self._check(
-                disaggregation_mode="prefill", disaggregation_transfer_backend="tpu"
+                disaggregation_mode="prefill",
+                disaggregation_transfer_backend="mooncake",
             )
 
     def test_non_pipeline_consumer_of_a_pipeline_is_refused(self):

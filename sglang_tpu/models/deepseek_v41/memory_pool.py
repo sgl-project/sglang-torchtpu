@@ -513,14 +513,15 @@ def _check_dsv41_pool_supported(
     ):
         if enabled:
             raise ValueError(f"DSV41TPUTokenToKVPool does not support {feature}")
+    from sglang_tpu.disaggregation import is_tpu_sync_transfer_backend
+
     disagg = get_disagg()
-    if (
-        disagg.disaggregation_mode != "null"
-        and disagg.disaggregation_transfer_backend != "raiden"
+    if disagg.disaggregation_mode != "null" and not is_tpu_sync_transfer_backend(
+        disagg.disaggregation_transfer_backend
     ):
         raise ValueError(
             "DSV41TPUTokenToKVPool supports P/D disaggregation only with "
-            "--disaggregation-transfer-backend raiden, got "
+            "--disaggregation-transfer-backend tpu-sync, got "
             f"{disagg.disaggregation_transfer_backend!r}"
         )
 

@@ -604,7 +604,7 @@ def supported_engine():
         scheduler=SimpleNamespace(
             server_args=SimpleNamespace(
                 disable_radix_cache=False,
-                disaggregation_transfer_backend="raiden",
+                disaggregation_transfer_backend="tpu-sync",
                 enable_hierarchical_cache=True,
                 pp_size=1,
                 dp_size=1,
@@ -625,6 +625,7 @@ def supported_engine():
             hicache_write_policy="write_back",
         ),
         disagg=SimpleNamespace(
+            disaggregation_transfer_backend="tpu-sync",
             disaggregation_decode_enable_radix_cache=True,
             optimistic_prefill_attempts=0,
             disaggregation_decode_host_receive_threshold=1,
