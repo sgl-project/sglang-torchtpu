@@ -2912,6 +2912,48 @@ def _can_dma_rows(size, dtype):
     )
 
 
+def _load_u16_scalar(indices_ref, pos):
+    """Unpack one unsigned 16-bit index from a packed ``int32`` SMEM ref."""
+    w = indices_ref[lax.shift_right_logical(pos, jnp.int32(1))]
+    sh = lax.shift_left(pos & jnp.int32(1), jnp.int32(4))
+    return lax.shift_right_logical(w, sh) & jnp.int32(0xFFFF)
+
+
+def _load_u16_8(indices_ref, pos):
+    """Unpack 8 consecutive unsigned 16-bit indices from 5 packed ``int32`` SMEM words."""
+    odd = pos & jnp.int32(1)
+    wb = lax.shift_right_logical(pos, jnp.int32(1))
+    w5 = [indices_ref[wb + j] for j in range(5)]
+    out = []
+    for j in range(4):
+        lo_j = w5[j] & jnp.int32(0xFFFF)
+        hi_j = lax.shift_right_logical(w5[j], jnp.int32(16)) & jnp.int32(0xFFFF)
+        next_lo_j = w5[j + 1] & jnp.int32(0xFFFF)
+        out.append(jnp.where(odd == 0, lo_j, hi_j))
+        out.append(jnp.where(odd == 0, hi_j, next_lo_j))
+    return out
+
+
+def _load_u16_block_8s(indices_ref, base, n_rows: int):
+    """Load ``(n_rows // 2 + 1)`` packed SMEM words once (0 overlap loads) into 8-row chunks."""
+    odd = base & jnp.int32(1)
+    wb = lax.shift_right_logical(base, jnp.int32(1))
+    ws = [indices_ref[wb + j] for j in range(n_rows // 2 + 1)]
+    chunks = []
+    for sub in range(n_rows // 8):
+        s8 = []
+        for j in range(4):
+            wj = ws[sub * 4 + j]
+            wn = ws[sub * 4 + j + 1]
+            lo_j = wj & jnp.int32(0xFFFF)
+            hi_j = lax.shift_right_logical(wj, jnp.int32(16)) & jnp.int32(0xFFFF)
+            nlo_j = wn & jnp.int32(0xFFFF)
+            s8.append(jnp.where(odd == 0, lo_j, hi_j))
+            s8.append(jnp.where(odd == 0, hi_j, nlo_j))
+        chunks.append(s8)
+    return chunks
+
+
 def _gather_mode2_inter32(
     gm_id,
     num_rows,
@@ -2926,6 +2968,7 @@ def _gather_mode2_inter32(
     emit_8_fn,
     emit_1_fn,
     unroll_rows: int = 16,
+    packed_u16: bool = False,
 ):
     """Gather an inter32 mode-2 tail tile by compacting rotated indices in SMEM."""
     if unroll_rows not in (8, 16):
@@ -2940,7 +2983,11 @@ def _gather_mode2_inter32(
 
         def _cp8(k8, _u):
             b = k8 * 8
-            vs = [indices_ref[_c_st + b + t] for t in range(8)]
+            vs = (
+                _load_u16_8(indices_ref, _c_st + b)
+                if packed_u16
+                else [indices_ref[_c_st + b + t] for t in range(8)]
+            )
             for t in range(8):
                 tile_idx_smem_ref[_slot_t, dst_pos + b + t] = vs[t]
             return _u
@@ -2948,7 +2995,11 @@ def _gather_mode2_inter32(
         lax.fori_loop(0, n8, _cp8, jnp.int32(0))
 
         def _row_cp(j, _u):
-            tile_idx_smem_ref[_slot_t, dst_pos + j] = indices_ref[_c_st + j]
+            tile_idx_smem_ref[_slot_t, dst_pos + j] = (
+                _load_u16_scalar(indices_ref, _c_st + j)
+                if packed_u16
+                else indices_ref[_c_st + j]
+            )
             return _u
 
         lax.fori_loop(n8 << 3, _c_len, _row_cp, jnp.int32(0))
@@ -3035,20 +3086,17 @@ def dma_gather_gm_start(
             sem=sem_ref,
         ).start()
 
-    def _load_u16_8(pos):
-        odd = pos & jnp.int32(1)
-        wb = lax.shift_right_logical(pos, jnp.int32(1))
-        w5 = [indices_ref[wb + j] for j in range(5)]
-        out = []
-        for j in range(4):
-            lo_j = w5[j] & jnp.int32(0xFFFF)
-            hi_j = lax.shift_right_logical(w5[j], jnp.int32(16)) & jnp.int32(0xFFFF)
-            next_lo_j = w5[j + 1] & jnp.int32(0xFFFF)
-            out.append(jnp.where(odd == 0, lo_j, hi_j))
-            out.append(jnp.where(odd == 0, hi_j, next_lo_j))
-        return out
+    def _ld8(pos):
+        return (
+            _load_u16_8(indices_ref, pos)
+            if packed_u16
+            else [indices_ref[pos + k] for k in range(8)]
+        )
 
-    if bs_meta_ref is not None and tile_idx_smem_ref is not None and not packed_u16:
+    def _ld1(pos):
+        return _load_u16_scalar(indices_ref, pos) if packed_u16 else indices_ref[pos]
+
+    if bs_meta_ref is not None and tile_idx_smem_ref is not None:
         _aux_base = (_n_slots + 1) * (3 * ep_size + 2) + gm_id * (1 + ep_size)
         _bs_base = gm_id * (3 * ep_size + 2)
         _gm_mode = bs_meta_ref[_aux_base]
@@ -3063,10 +3111,7 @@ def dma_gather_gm_start(
                     i0 = h * 8
                     base = bs_meta_ref[_aux_base + 1 + (h >> _sub_shift)]
                     off = (h & _sub_mask) << 3
-                    _emit_8_copies(
-                        i0,
-                        [indices_ref[base + off + k] for k in range(8)],
-                    )
+                    _emit_8_copies(i0, _ld8(base + off))
                     return _
 
                 num_8 = num_rows >> 3
@@ -3077,9 +3122,16 @@ def dma_gather_gm_start(
                 def _g32_blk(c, _):
                     i0 = c * 32
                     base = bs_meta_ref[_aux_base + 1 + c]
-                    for sub in range(4):
-                        off = sub * 8
-                        _emit_8_copies(i0 + off, [indices_ref[base + off + k] for k in range(8)])
+                    if packed_u16:
+                        for sub, s8 in enumerate(_load_u16_block_8s(indices_ref, base, 32)):
+                            _emit_8_copies(i0 + sub * 8, s8)
+                    else:
+                        for sub in range(4):
+                            off = sub * 8
+                            _emit_8_copies(
+                                i0 + off,
+                                [indices_ref[base + off + k] for k in range(8)],
+                            )
                     return _
 
                 num_32 = num_rows >> 5
@@ -3091,24 +3143,36 @@ def dma_gather_gm_start(
                     for h in range(8):
                         i0 = h * 16
                         base = bs_meta_ref[_aux_base + 1 + h]
-                        for sub in range(2):
-                            off = sub * 8
-                            _emit_8_copies(
-                                i0 + off,
-                                [indices_ref[base + off + k] for k in range(8)],
-                            )
+                        if packed_u16:
+                            for sub, s8 in enumerate(
+                                _load_u16_block_8s(indices_ref, base, 16)
+                            ):
+                                _emit_8_copies(i0 + sub * 8, s8)
+                        else:
+                            for sub in range(2):
+                                off = sub * 8
+                                _emit_8_copies(
+                                    i0 + off,
+                                    [indices_ref[base + off + k] for k in range(8)],
+                                )
                     return jnp.int32(0)
 
                 def _partial128():
                     def _g16_blk(h, _):
                         i0 = h * 16
                         base = bs_meta_ref[_aux_base + 1 + h]
-                        for sub in range(2):
-                            off = sub * 8
-                            _emit_8_copies(
-                                i0 + off,
-                                [indices_ref[base + off + k] for k in range(8)],
-                            )
+                        if packed_u16:
+                            for sub, s8 in enumerate(
+                                _load_u16_block_8s(indices_ref, base, 16)
+                            ):
+                                _emit_8_copies(i0 + sub * 8, s8)
+                        else:
+                            for sub in range(2):
+                                off = sub * 8
+                                _emit_8_copies(
+                                    i0 + off,
+                                    [indices_ref[base + off + k] for k in range(8)],
+                                )
                         return _
 
                     num_16 = num_rows >> 4
@@ -3118,16 +3182,13 @@ def dma_gather_gm_start(
 
                     @pl.when(has_8)
                     def _m8():
-                        _emit_8_copies(
-                            rem_st,
-                            [indices_ref[m_start + rem_st + k] for k in range(8)],
-                        )
+                        _emit_8_copies(rem_st, _ld8(m_start + rem_st))
 
                     r2 = rem_st + jnp.where(has_8, jnp.int32(8), jnp.int32(0))
                     lax.fori_loop(
                         r2,
                         num_rows,
-                        lambda i, u: (_emit_single_copy(i, indices_ref[m_start + i]), u)[1],
+                        lambda i, u: (_emit_single_copy(i, _ld1(m_start + i)), u)[1],
                         0,
                     )
                     return jnp.int32(0)
@@ -3138,9 +3199,16 @@ def dma_gather_gm_start(
                 def _g16_blk(h, _):
                     i0 = h * 16
                     base = bs_meta_ref[_aux_base + 1 + h]
-                    for sub in range(2):
-                        off = sub * 8
-                        _emit_8_copies(i0 + off, [indices_ref[base + off + k] for k in range(8)])
+                    if packed_u16:
+                        for sub, s8 in enumerate(_load_u16_block_8s(indices_ref, base, 16)):
+                            _emit_8_copies(i0 + sub * 8, s8)
+                    else:
+                        for sub in range(2):
+                            off = sub * 8
+                            _emit_8_copies(
+                                i0 + off,
+                                [indices_ref[base + off + k] for k in range(8)],
+                            )
                     return _
 
                 num_16 = num_rows >> 4
@@ -3150,7 +3218,7 @@ def dma_gather_gm_start(
                 rem_st = 0
 
             def _g_body(i, _):
-                _emit_single_copy(i, indices_ref[m_start + i])
+                _emit_single_copy(i, _ld1(m_start + i))
                 return _
 
             lax.fori_loop(rem_st, num_rows, _g_body, 0)
@@ -3170,6 +3238,7 @@ def dma_gather_gm_start(
                 emit_8_fn=_emit_8_copies,
                 emit_1_fn=_emit_single_copy,
                 unroll_rows=8 if compact_inter32 else 16,
+                packed_u16=packed_u16,
             )
             return jnp.int32(0)
 
@@ -3181,34 +3250,58 @@ def dma_gather_gm_start(
         base = m_start + i0
         for sub in range(2):
             off = sub * 8
-            if packed_u16:
-                s8 = _load_u16_8(base + off)
-            else:
-                s8 = [indices_ref[base + off + k] for k in range(8)]
-            _emit_8_copies(i0 + off, s8)
+            _emit_8_copies(i0 + off, [indices_ref[base + off + k] for k in range(8)])
         return _
 
     def _gather_body(i, _):
-        row = m_start + i
-        if packed_u16:
-            w = indices_ref[lax.shift_right_logical(row, jnp.int32(1))]
-            sh = lax.shift_left(row & jnp.int32(1), jnp.int32(4))
-            src_row = lax.shift_right_logical(w, sh) & jnp.int32(0xFFFF)
-        else:
-            src_row = indices_ref[row]
-        _emit_single_copy(i, src_row)
+        _emit_single_copy(i, _ld1(m_start + i))
         return _
 
     num_16 = num_rows >> 4
-    lax.fori_loop(0, num_16, _gather_16_spillfree, 0)
+    if packed_u16:
+        # Hoist loop-invariant m_start parity out of the 16-row gather loop
+        # (even: 4 SMEM loads/8 rows; odd: 5 SMEM loads/8 rows; 0 per-row selects).
+        def _g16_u16_even(h, _):
+            i0 = h * 16
+            wb = lax.shift_right_logical(m_start + i0, jnp.int32(1))
+            for sub in range(2):
+                w4 = [indices_ref[wb + sub * 4 + j] for j in range(4)]
+                s8 = []
+                for j in range(4):
+                    s8.append(w4[j] & jnp.int32(0xFFFF))
+                    s8.append(
+                        lax.shift_right_logical(w4[j], jnp.int32(16))
+                        & jnp.int32(0xFFFF)
+                    )
+                _emit_8_copies(i0 + sub * 8, s8)
+            return _
+
+        def _g16_u16_odd(h, _):
+            i0 = h * 16
+            wb = lax.shift_right_logical(m_start + i0, jnp.int32(1))
+            for sub in range(2):
+                w5 = [indices_ref[wb + sub * 4 + j] for j in range(5)]
+                s8 = []
+                for j in range(4):
+                    s8.append(
+                        lax.shift_right_logical(w5[j], jnp.int32(16))
+                        & jnp.int32(0xFFFF)
+                    )
+                    s8.append(w5[j + 1] & jnp.int32(0xFFFF))
+                _emit_8_copies(i0 + sub * 8, s8)
+            return _
+
+        lax.cond(
+            (m_start & jnp.int32(1)) == 0,
+            lambda: lax.fori_loop(0, num_16, _g16_u16_even, 0),
+            lambda: lax.fori_loop(0, num_16, _g16_u16_odd, 0),
+        )
+    else:
+        lax.fori_loop(0, num_16, _gather_16_spillfree, 0)
     rem_start = num_16 << 4
 
     def _gather_mid_8():
-        if packed_u16:
-            s8 = _load_u16_8(m_start + rem_start)
-        else:
-            s8 = [indices_ref[m_start + rem_start + k] for k in range(8)]
-        _emit_8_copies(rem_start, s8)
+        _emit_8_copies(rem_start, _ld8(m_start + rem_start))
         return jnp.int32(0)
 
     has_mid_8 = (num_rows - rem_start) >= 8
@@ -3228,6 +3321,7 @@ def dma_gather_gm_start_half_fast(
     *,
     half: int,
     divisor: int = 1,
+    packed_u16: bool = False,
     bs_meta_ref=None,
     ep_size: int = 8,
     my_id: int = 0,
@@ -3283,10 +3377,24 @@ def dma_gather_gm_start_half_fast(
             sem=sem_ref,
         ).start()
 
+    def _emit_blk_fast(i0, base):
+        if packed_u16:
+            for sub, s8 in enumerate(_load_u16_block_8s(indices_ref, base, _blk_m)):
+                _emit_8(i0 + sub * 8, s8)
+        else:
+            for sub in range(_blk_m // 8):
+                off = sub * 8
+                _emit_8(i0 + off, [indices_ref[base + off + k] for k in range(8)])
+
     def _emit_part_m0(r_st, r_en):
         def _g8_part(h, _u):
             i0 = h * 8
-            _emit_8(i0, [indices_ref[m_start + i0 + k] for k in range(8)])
+            s8 = (
+                _load_u16_8(indices_ref, m_start + i0)
+                if packed_u16
+                else [indices_ref[m_start + i0 + k] for k in range(8)]
+            )
+            _emit_8(i0, s8)
             return _u
 
         h_st = r_st >> 3
@@ -3296,7 +3404,15 @@ def dma_gather_gm_start_half_fast(
         lax.fori_loop(
             rem,
             r_en,
-            lambda i, u: (_emit_1(i, indices_ref[m_start + i]), u)[1],
+            lambda i, u: (
+                _emit_1(
+                    i,
+                    _load_u16_scalar(indices_ref, m_start + i)
+                    if packed_u16
+                    else indices_ref[m_start + i],
+                ),
+                u,
+            )[1],
             jnp.int32(0),
         )
 
@@ -3306,14 +3422,7 @@ def dma_gather_gm_start_half_fast(
         def _h0_m01():
             def _h0_full():
                 for c in range(ep_size // 2):
-                    i0 = c * _blk_m
-                    base = bs_meta_ref[_aux_base + 1 + c]
-                    for sub in range(_blk_m // 8):
-                        off = sub * 8
-                        _emit_8(
-                            i0 + off,
-                            [indices_ref[base + off + k] for k in range(8)],
-                        )
+                    _emit_blk_fast(c * _blk_m, bs_meta_ref[_aux_base + 1 + c])
                 return jnp.int32(0)
 
             def _h0_part():
@@ -3339,20 +3448,14 @@ def dma_gather_gm_start_half_fast(
                 emit_8_fn=_emit_8,
                 emit_1_fn=_emit_1,
                 unroll_rows=8,
+                packed_u16=packed_u16,
             )
 
         @pl.when(jnp.logical_and(_gm_mode != 2, num_rows > half_cap))
         def _h1_m01():
             def _h1_full():
                 for c in range(ep_size // 2, ep_size):
-                    i0 = c * _blk_m
-                    base = bs_meta_ref[_aux_base + 1 + c]
-                    for sub in range(_blk_m // 8):
-                        off = sub * 8
-                        _emit_8(
-                            i0 + off,
-                            [indices_ref[base + off + k] for k in range(8)],
-                        )
+                    _emit_blk_fast(c * _blk_m, bs_meta_ref[_aux_base + 1 + c])
                 return jnp.int32(0)
 
             def _h1_part():

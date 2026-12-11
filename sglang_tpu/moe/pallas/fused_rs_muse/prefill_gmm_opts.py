@@ -31,6 +31,93 @@ _FP4_MAX = 6.0
 _FP8_E4M3_MAX = 448.0
 
 
+def pack_u16_lhs_pallas(
+    window_lhs: Any,
+    *,
+    use_pallas: bool | None = None,
+) -> Any:
+    """Fast TPU VMEM transpose+bitcast u16x2 packer: ``int32[N] -> int32[N//2 + 1024]`` (0-ULP).
+
+    Replaces the XLA ``window_lhs.reshape(N // 2, 2)`` pattern, which pads the minor dim
+    ``2 -> 128`` on TPU (64x HBM blowup, 63-75 us per chunk on C48K/C64K/C128K), plus the
+    post-pack ``jnp.pad(..., (0, 1))`` copy. All VMEM tiles stay ``(256, 128)``/``(128, 128)``/
+    ``(64, 128)`` with zero lane padding and an in-kernel ``8x128`` zero tail.
+
+    Supports any ``N >= 2048`` divisible by ``2048`` (every ``fused_rs_smem_rows`` window at
+    ``M >= 4096``); falls back cleanly to the bit-identical XLA formula for smaller/odd sizes
+    or non-TPU backends when ``use_pallas`` is not forced.
+    """
+    import jax
+    import jax.experimental.pallas as pl
+    import jax.numpy as jnp
+    from jax import lax
+    from jax.experimental.pallas import tpu as pltpu
+
+    n = int(window_lhs.shape[0])
+    if use_pallas is None:
+        can_tpu = jax.default_backend() == "tpu"
+        if not can_tpu:
+            try:
+                from sglang_tpu.pallas_export import get_tpu_info_or_none
+
+                can_tpu = get_tpu_info_or_none() is not None
+            except Exception:
+                can_tpu = False
+        use_p = can_tpu and n >= 2048 and (n % 2048) == 0
+    else:
+        use_p = bool(use_pallas) and n >= 2048 and (n % 2048) == 0
+
+    if not use_p:
+        u_pairs = window_lhs.astype(jnp.uint32).reshape(n // 2, 2)
+        packed = (
+            (u_pairs[:, 0] & jnp.uint32(0xFFFF)) | (u_pairs[:, 1] << jnp.uint32(16))
+        ).astype(jnp.int32)
+        return jnp.pad(packed, (0, 1))
+
+    n_rows_in = n // 128
+    n_full_blocks = n_rows_in // 256
+    rem_rows = n_rows_in % 256  # multiple of 16
+    in_2d = window_lhs.reshape(n_rows_in, 128)
+    out_rows = n // 256 + 8
+
+    def _pack_256(x_256):
+        x_u16 = x_256.astype(jnp.uint16)
+        x_pr = pltpu.bitcast(x_u16, jnp.uint32)
+        e_t = (x_pr & jnp.uint32(0xFFFF)).T.astype(jnp.uint16)
+        o_t = lax.shift_right_logical(x_pr, jnp.uint32(16)).T.astype(jnp.uint16)
+        p0 = pltpu.bitcast(e_t, jnp.int32)
+        p1 = pltpu.bitcast(o_t, jnp.int32)
+        return jnp.concatenate([p0, p1], axis=0).T
+
+    def _kern(in_ref, out_ref):
+        for b in range(n_full_blocks):
+            out_ref[pl.ds(b * 128, 128), :] = _pack_256(in_ref[pl.ds(b * 256, 256), :])
+        if rem_rows > 0:
+            base_in = n_full_blocks * 256
+            base_out = n_full_blocks * 128
+            pad_blk = jnp.concatenate(
+                [
+                    in_ref[pl.ds(base_in, rem_rows), :],
+                    jnp.zeros((256 - rem_rows, 128), dtype=jnp.int32),
+                ],
+                axis=0,
+            )
+            out_ref[pl.ds(base_out, rem_rows // 2), :] = _pack_256(pad_blk)[
+                : rem_rows // 2, :
+            ]
+        out_ref[pl.ds(n // 256, 8), :] = jnp.zeros((8, 128), dtype=jnp.int32)
+
+    out_2d = pl.pallas_call(
+        _kern,
+        out_shape=jax.ShapeDtypeStruct((out_rows, 128), jnp.int32),
+        in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
+        out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+        compiler_params=pltpu.CompilerParams(disable_bounds_checks=True),
+        name=f"pack_u16_lhs_pallas_{n}",
+    )(in_2d)
+    return out_2d.reshape(-1)
+
+
 def resolve_static_fp8_rs_scale(raw_scale: float | int | None) -> tuple[float, bool]:
     """Validate and normalize `SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS`.
 
