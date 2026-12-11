@@ -146,7 +146,7 @@ def get_config(point: str) -> dict:
             "max_total_tokens": PREFILL_MAX_TOTAL_TOKENS,
             "schedule_policy": "lpm",
             "enable_hierarchical_cache": True,
-            "hicache_io_backend": "raiden",
+            "hicache_io_backend": "tpu-sync",
             "hicache_mem_layout": "page_first_fused",
             "hicache_write_policy": "write_through",
             "hicache_ratio": 2.52,

@@ -218,7 +218,7 @@ class TestRaidenHostMemoryBudget(CustomTestCase):
         from sglang_tpu.tpu_platform import TpuSRTPlatform
 
         for platform_cls in (TpuSRTPlatform, TpuOOTPlatform):
-            for io_backend, enabled in (("torch_tpu", True), ("raiden", False)):
+            for io_backend, enabled in (("torch_tpu", True), ("tpu-sync", False)):
                 with (
                     self.subTest(platform=platform_cls.__name__, backend=io_backend),
                     patch.object(sizing, "current_platform", platform_cls()),
@@ -243,7 +243,7 @@ class TestRaidenHostMemoryBudget(CustomTestCase):
                 enable_hierarchical_cache=True,
                 hicache_ratio=2.0,
                 hicache_size=host_size,
-                hicache_io_backend="raiden",
+                hicache_io_backend="tpu-sync",
                 hicache_host_memory_fraction=None,
             ),
             patch.object(host_base, "ranks_per_host", return_value=8),
@@ -1130,7 +1130,7 @@ class TestRaidenHostPoolPaging(CustomTestCase):
         pool = _make_host_pool(page_size=4, page_num=8)
         host_idx = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7], dtype=torch.int64)
         device_idx = torch.tensor([8, 9, 10, 11, 20, 21, 22, 23], dtype=torch.int64)
-        ev = pool.backup_from_device_all_layer(None, host_idx, device_idx, "raiden")
+        ev = pool.backup_from_device_all_layer(None, host_idx, device_idx, "tpu-sync")
         self.assertTrue(ev.query())
         dev_pages, host_pages = pool.transfer.backups[0]
         self.assertEqual(dev_pages, [2, 5])  # 8//4, 20//4
@@ -1148,7 +1148,7 @@ class TestRaidenHostPoolPaging(CustomTestCase):
     def test_per_layer_load_is_rejected(self):
         pool = _make_host_pool()
         with self.assertRaises(NotImplementedError):
-            pool.load_to_device_per_layer(None, None, None, 0, "raiden")
+            pool.load_to_device_per_layer(None, None, None, 0, "tpu-sync")
 
     def test_l3_seams_raise(self):
         pool = _make_host_pool()

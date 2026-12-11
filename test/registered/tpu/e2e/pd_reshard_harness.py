@@ -156,7 +156,7 @@ class ModelProfile(msgspec.Struct, frozen=True, kw_only=True):
     gsm8k_threshold: float
     # Appended after the launcher's default so it wins (argparse keeps the
     # last occurrence).
-    disagg_transfer_backend: str = "raiden"
+    disagg_transfer_backend: str = "tpu-sync"
     # Two KV pools with distinct page-id spaces, so raiden runs a second engine
     # over the sliding-window one and the reshard has to move both. Gates the
     # window-transfer assertion below; a single-pool model has nothing to check.
@@ -399,7 +399,7 @@ def hicache_server_args(
             "--hicache-ratio",
             values.get("HICACHE_RATIO", "2"),
             "--hicache-io-backend",
-            "raiden",
+            "tpu-sync",
             "--hicache-mem-layout",
             "page_first_fused",
             "--enable-cache-report",
@@ -1144,7 +1144,7 @@ class TestPdTpReshardingConfiguration(unittest.TestCase):
             self.assertNotIn("hicache", d_env["EXTRA_ARGS"])
             # Offload is prefill-side; decode receives KV through the reshard.
             self.assertIn("--enable-hierarchical-cache", p_env["EXTRA_ARGS"])
-            self.assertIn("--hicache-io-backend raiden", p_env["EXTRA_ARGS"])
+            self.assertIn("--hicache-io-backend tpu-sync", p_env["EXTRA_ARGS"])
             self.assertIn("--hicache-mem-layout page_first_fused", p_env["EXTRA_ARGS"])
 
     def test_heterogeneous_attention_tp_resharding_ratio(self) -> None:

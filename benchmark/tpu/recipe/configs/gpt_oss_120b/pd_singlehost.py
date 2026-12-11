@@ -43,7 +43,7 @@ _COMMON_CONFIG = {
         "reasoning_parser": "gpt-oss",
         "sampling_backend": "pytorch",
         "skip_server_warmup": True,
-        "disaggregation_transfer_backend": "raiden",
+        "disaggregation_transfer_backend": "tpu-sync",
     },
     "runtime_envs": {
         **_FP8_BASE_CONFIG["runtime_env"],
@@ -70,5 +70,5 @@ DECODE_CONFIG["server_args"].update(
     port=int(os.environ.get("DECODE_PORT", "30000")),
     disaggregation_mode="decode",
     hicache_mem_layout="page_first_fused",
-    hicache_io_backend="raiden",
+    hicache_io_backend="tpu-sync",
 )

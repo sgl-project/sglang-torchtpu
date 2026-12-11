@@ -49,7 +49,7 @@ LAUNCH_ENV = {
     # Enable the radix cache used by HiCache.
     "DISABLE_RADIX_CACHE": "0",
     "KV_OFFLOAD": "1",
-    "HICACHE_IO_BACKEND": "raiden",
+    "HICACHE_IO_BACKEND": "tpu-sync",
     "HICACHE_RATIO": str(HICACHE_RATIO),
     # Copy the probe to host before device eviction.
     "HICACHE_WRITE_POLICY": "write_through",

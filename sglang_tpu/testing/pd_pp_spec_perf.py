@@ -270,7 +270,7 @@ class PDPipelineSpecConfigurationTestCase(unittest.TestCase):
         )
         for plan in self.plans.values():
             args = plan["server_args"]
-            self.assertEqual(args["disaggregation_transfer_backend"], "raiden")
+            self.assertEqual(args["disaggregation_transfer_backend"], "tpu-sync")
             self.assertEqual(args["max_running_requests"], CONCUR)
             self.assertIn(EXPERIMENTAL_SPEC_ENV, plan["runtime_env_keys"])
 

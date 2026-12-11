@@ -108,9 +108,10 @@
 #   HICACHE_RATIO=2.0              # host pool size / device pool size
 #   HICACHE_SIZE=                  # absolute host pool GB; overrides HICACHE_RATIO
 #   HICACHE_IO_BACKEND=torch_tpu   # TPU host<->HBM transfer path (torch_tpu or
-#                                  # raiden). Needs mem-layout page_first_fused
-#                                  # and a Pallas RPA backend whose KV pool
-#                                  # supports it (server_args rejects the rest).
+#                                  # tpu-sync; raiden aliases tpu-sync). Needs
+#                                  # mem-layout page_first_fused and a Pallas RPA
+#                                  # backend whose KV pool supports it
+#                                  # (server_args rejects the rest).
 #   HICACHE_MEM_LAYOUT=page_first_fused
 #   HICACHE_WRITE_POLICY=          # write_through | write_through_selective |
 #                                  # write_back; unset → sglang default
@@ -395,7 +396,7 @@ ENABLE_METRICS=${ENABLE_METRICS:-0}
 ENABLE_CACHE_REPORT=${ENABLE_CACHE_REPORT:-0}
 # ===== KV offload (HiCache) =====
 # The device KV pool is mirrored into host RAM, so evicted prefixes reload over
-# DMA instead of being recomputed. torch_tpu and raiden are the TPU io backends;
+# DMA instead of being recomputed. torch_tpu and tpu-sync are the TPU io backends;
 # server_args checks them against the layout and the attention backend's KV pool.
 KV_OFFLOAD=${KV_OFFLOAD:-0}
 HICACHE_RATIO=${HICACHE_RATIO:-2.0}
