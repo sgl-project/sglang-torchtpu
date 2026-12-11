@@ -313,16 +313,21 @@ class TpuSyncReceiver:
     def receive_weights(
         self,
         *,
-        sync_uuid: int | None = None,
+        sync_uuid: int,
         timeout_s: float | None = None,
     ) -> list[tuple[str, torch.Tensor]]:
         """H2D transferred buffers, release C++ HBM holds, and return HF-named tensors."""
+        if (
+            isinstance(sync_uuid, bool)
+            or not isinstance(sync_uuid, int)
+            or sync_uuid < 1
+        ):
+            raise ValueError(f"sync_uuid must be an integer >= 1, got {sync_uuid!r}")
         deadline_s = self._transfer_timeout_s if timeout_s is None else float(timeout_s)
         if deadline_s <= 0:
             raise ValueError(f"timeout_s must be positive, got {deadline_s}")
         t0 = time.perf_counter()
-        if sync_uuid is not None:
-            self._wait_for_transfer_completion(int(sync_uuid), timeout_s=deadline_s)
+        self._wait_for_transfer_completion(sync_uuid, timeout_s=deadline_s)
         t_wait = time.perf_counter()
 
         if self._staging is None:
