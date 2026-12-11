@@ -189,7 +189,7 @@ def test_w120_kn_ring4k_slot_promotion_contracts_and_aot():
     kw8_384_opt, _ = _run_kn(8, 384, 68, 130, rm_s=rm8, rm_f=f"{rm8},c4096,s3", lhs_fp8=False)
     assert (kw8_384_opt["rpa_cfg_ful"].chunk_sz, kw8_384_opt["rpa_cfg_ful"].num_slots) == (4096, 3)
     for fp8_v in (True, False):
-        kw8_512_64, _ = _run_kn(8, 512, 68, 130, rm_s=rm8, rm_f=rm8, lhs_fp8=fp8_v, compile_aot=True)
+        kw8_512_64, _ = _run_kn(8, 512, 68, 130, rm_s=rm8, rm_f=f"{rm8},c4096", lhs_fp8=fp8_v, compile_aot=True)
         assert (kw8_512_64["rpa_cfg_ful"].chunk_sz, kw8_512_64["rpa_cfg_ful"].num_slots) == (4096, 4)
     # TP=8 B=256 stays c8k s=3 (s=4 OOMs VMEM).
     kw8_256_64, _ = _run_kn(8, 256, 68, 130, rm_s=rm8, rm_f=rm8, lhs_fp8=True)
