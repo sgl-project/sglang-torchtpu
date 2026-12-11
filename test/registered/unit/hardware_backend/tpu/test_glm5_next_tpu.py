@@ -103,6 +103,9 @@ class TestGlm5NextTpu(unittest.TestCase):
             server,
             server_mk,
         )
+        from benchmark.tpu.recipe.configs.glm_5_3_flash.experimental import (
+            agentx_1m_pd,
+        )
 
         attention_tp = {
             "server": server.CONFIG,
@@ -114,13 +117,17 @@ class TestGlm5NextTpu(unittest.TestCase):
             "pd prefill": pd.PREFILL_CONFIG,
             "pd decode": pd.DECODE_CONFIG,
             "pd_pp8_tp8 decode": pd_pp8_tp8.DECODE_CONFIG,
+            "agentx_1m_pd decode": agentx_1m_pd.DECODE_CONFIG,
         }
         for name, config in attention_tp.items():
             with self.subTest(name):
                 self.assertEqual(config["server_args"]["tpu_compile_tracer"], "direct")
         # Attention-DP roles keep the Dynamo whole-model fallback.
-        for config in pd.roles(prefill_dp=True, decode_dp=True):
-            self.assertEqual(config["server_args"]["tpu_compile_tracer"], "dynamo")
+        for name, config in zip(
+            ("prefill", "decode"), pd.roles(prefill_dp=True, decode_dp=True)
+        ):
+            with self.subTest(f"pd attention-DP {name}"):
+                self.assertEqual(config["server_args"]["tpu_compile_tracer"], "dynamo")
 
         command = plan_launch(
             load_recipe("recipe/configs/glm_5_3_flash/mtp.py"), inherited={}
@@ -157,7 +164,8 @@ class TestGlm5NextTpu(unittest.TestCase):
         host_only = "SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT"
         plan = plan_launch(
             load_recipe("recipe/configs/glm_5_3_flash/pd.py:PREFILL_CONFIG"),
-            inherited={},
+            # Unset, the launcher resolves the machine's own hostname.
+            inherited={"SGLANG_HOST_IP": "10.0.0.1"},
         )
         args = plan.config.server_args
         self.assertEqual(plan.env[host_only], "1")

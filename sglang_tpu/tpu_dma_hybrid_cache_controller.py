@@ -94,6 +94,9 @@ class _FencedDeviceToHostEngine(L2TransferEngine):
         self._controller = weakref.proxy(controller)
 
     def submit_device_to_host(self, transfers: list[L2Transfer]) -> TransferCompletion:
+        # The DMA engine takes pool rows as they are; the base engine would translate.
+        assert all(transfer.device_translate is None for transfer in transfers)
+
         def issue() -> CombinedFutureEvent:
             return CombinedFutureEvent(
                 transfer.host_pool.backup_from_device_all_layer(

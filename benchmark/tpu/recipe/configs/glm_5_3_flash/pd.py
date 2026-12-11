@@ -94,11 +94,15 @@ def with_prefix_cache(prefill):
     """Give a TP8 prefill role the host-only prefix cache, sized for its
     max_running_requests and context_length."""
     args = prefill["server_args"]
-    # A running request holds 3 state slots: live + 2 ping-pong snapshots.
+    # A running request holds 3 state slots (live + 2 ping-pong snapshots). The other
+    # 64 (server.py's headroom) cover Raiden sends still holding slots.
     state_slots = 3 * args["max_running_requests"] + 64
     # A hit needs a state, each prompt leaves one, and they live in the host pool:
     # hicache_ratio x state_slots. One full context per state is all the KV a hit can
-    # reach.
+    # reach. At 134 x 10,240 tokens, per tpu7x TensorCore (94.7 GB HBM): 15.3 GB target
+    # and 1.4 GB draft KV, 39.0 GB weights, 1.2 GB states, 37.8 GB left for programs;
+    # on the host, all 8 ranks: 152 GB KV (hicache_ratio x the device pool, so half
+    # of it is out of reach) and 21 GB states.
     max_total_tokens = min(
         HICACHE_ARGS["hicache_ratio"] * state_slots * args["context_length"],
         PREFILL_MAX_TOTAL_TOKENS,

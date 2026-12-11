@@ -322,7 +322,9 @@ class _DeferredDmaEvent:
             # Registered against a batch formed but not launched, which a
             # device sync cannot cover. Only a blocking write-back eviction
             # reaches this, and it takes the least recently used nodes, not
-            # the tail just inserted; issue unfenced rather than stall.
+            # the tail just inserted; issue unfenced rather than stall. The other
+            # blocking copy, a host-only state checkpoint, does read that tail,
+            # so no loop may insert into the tree between forming and launching.
             if not _DeferredDmaEvent._warned:
                 _DeferredDmaEvent._warned = True
                 logger.warning(
