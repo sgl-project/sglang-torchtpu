@@ -7571,6 +7571,15 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
             t_blk, _def_mq8, wqkv_one_buf = _tp8_tb.get(c_k, (c_k, 8, False))
             num_q_slots = min(max_q_slots, _def_mq8)
             wg_one_buf = True
+        elif (
+            is_fp8_q and tp_deg == 8 and c_k >= 2048 and c_k % 1024 != 0
+            and k_dim <= 8192 and k_dim % 8 == 0 and q_size % 128 == 0 and vmem_limit_mb >= 62
+            and any(c_k % d == 0 for d in (1536, 1408, 1280, 1152))
+        ):
+            t_blk = next(d for d in (1536, 1408, 1280, 1152) if c_k % d == 0)
+            num_q_slots = min(max_q_slots, 4)
+            wg_one_buf = True
+            wqkv_one_buf = True
         elif is_fp8_q and c_k == 512 and tp_deg <= 8 and vmem_limit_mb >= 62:
             t_blk = c_k
             num_q_slots = min(max_q_slots, 8)
@@ -7674,6 +7683,16 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
             if c_k in (11520, 12800, 15360) or (c_k in (5760, 9600, 10752, 13440, 17280, 18432, 19200, 23040, 24576, 26880, 28800, 30720, 34560, 38400, 46080) and use_rope):
                 wqkv_one_buf = True
     elif (
+        is_fp8_q and h_kv_local == 1 and tp_deg == 16 and c_k >= 3328
+        and k_dim <= 8192 and k_dim % 8 == 0 and q_size % 128 == 0 and vmem_limit_mb >= 62
+        and any(c_k % d == 0 for d in (2304, 1920, 1792, 1664, 1536, 1408, 1280, 1152))
+    ):
+        t_blk = next(d for d in (2304, 1920, 1792, 1664, 1536, 1408, 1280, 1152) if c_k % d == 0)
+        num_q_slots = min(max_q_slots, 4 if t_blk >= 1920 else (6 if t_blk == 1792 else 8))
+        wg_one_buf = True
+        if t_blk >= 1920 and use_rope:
+            wqkv_one_buf = True
+    elif (
         ((is_fp8_q and c_k >= 1024) or c_k >= 2048)
         and c_k % 1024 == 0
         and h_kv_local == 1
@@ -7739,7 +7758,7 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         + 2 * t_blk * q_size * 2
     )
     max_native_tblk = (
-        (3072 if (use_rope and c_k == 24576) else (2560 if c_k in (2560, 12800) else (2304 if c_k in (18432, 23040, 34560, 46080) else 2048)))
+        (3072 if (use_rope and c_k == 24576) else (2560 if c_k in (2560, 12800) else (2304 if (t_blk == 2304 and wqkv_one_buf) else 2048)))
         if (is_fp8_q and tp_deg == 16 and (num_blk == 1 or wg_one_buf))
         else (
             1792
@@ -7752,7 +7771,7 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
                     if (is_fp8_q and tp_deg == 8 and c_k == 2048 and wqkv_one_buf)
                     else (
                         1536
-                        if (is_fp8_q and tp_deg == 8 and wg_one_buf and c_k in (3072, 4608, 6144, 7680, 9216, 10752, 12288, 15360, 18432, 23040, 24576, 30720, 38400, 46080))
+                        if (is_fp8_q and tp_deg == 8 and wg_one_buf and (wqkv_one_buf or c_k in (3072, 4608, 6144, 7680, 9216, 10752, 12288, 15360, 18432, 23040, 24576, 30720, 38400, 46080)))
                         else (
                             1280
                             if (is_fp8_q and tp_deg == 8 and wg_one_buf and c_k in (3840, 5120, 19200, 20480, 26880))
