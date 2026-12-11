@@ -207,7 +207,11 @@ the JobSet deadlines above remain separate safeguards.
 **Weights.** Jobs that need models mount a read-only PVC at `/weights`. The key
 `model-weights` maps to the claim named in `weights.yaml` (today the Filestore claim
 `model-weights-filestore`). JAX's compile cache is a gcsfuse mount of
-`gs://sglang-torchtpu-ci-compile-cache`; torch_tpu's tier-2/3 caches live in `/dev/shm`.
+`gs://sglang-torchtpu-ci-compile-cache`; torch_tpu's tier-2/3 caches live in `/dev/shm`,
+except that a job with `persistent_tier3` keeps tier-3 in the same bucket under
+`torch_tpu_tier3/<torch_tpu>-<libtpu>/`. Entries are keyed by the program, its compile
+options and `LIBTPU_INIT_ARGS`, and land by rename; `gcloud storage rm -r` of that prefix
+resets it.
 
 ## Kueue
 

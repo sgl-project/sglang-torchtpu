@@ -300,6 +300,8 @@ jobs:
       # Single-chip (tp=1) servers run four at a time, one per chip, before the
       # whole-node files.
       tpu_chip_workers: 4
+      # Servers load executables earlier PR runs compiled from the bucket.
+      persistent_tier3: true
     permissions:
       contents: read
       id-token: write
