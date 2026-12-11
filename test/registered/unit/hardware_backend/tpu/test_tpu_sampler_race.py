@@ -3,11 +3,21 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+from parameterized import parameterized
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.logprob_processor import OutputLogprobProcessor
 from sglang.srt.layers.sampler import sampling_from_probs_torch
+from sglang.srt.runtime_context import get_context
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.test.ci.ci_register import register_tpu_ci
-from sglang_tpu.sampler import TpuSampler, sample_exponential_race
+from sglang_tpu.sampler import (
+    Sampler,
+    TpuOutputLogprobProcessor,
+    TpuSampler,
+    sample_exponential_race,
+)
 
 register_tpu_ci(est_time=10, suite="stage-a-test-tpu-unit", chips=1)
 
@@ -130,6 +140,165 @@ class TestTokenSynchronizationContract(unittest.TestCase):
             )
         group.broadcast.assert_not_called()
         self.assertEqual(tokens.tolist(), [7])
+
+
+def _tpu_available() -> bool:
+    try:
+        import torch_tpu  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def _logprobs(device: str) -> tuple[torch.Tensor, torch.Tensor]:
+    torch.manual_seed(0)
+    logprobs = torch.log_softmax(torch.randn(5, 97), dim=-1)
+    # A zero probability gives -inf, which both paths must clamp to finfo.min.
+    logprobs[1, 3] = -torch.inf
+    token_ids = torch.tensor([0, 3, 50, 96, 7], dtype=torch.int64)
+    return logprobs.to(device), token_ids.to(device)
+
+
+class TestTpuOutputLogprobProcessor(unittest.TestCase):
+    @parameterized.expand(["cpu", "tpu"])
+    def test_sampled_token_only_matches_the_base_processor(self, device):
+        if device == "tpu" and not _tpu_available():
+            self.skipTest("torch_tpu is not installed")
+        logprobs, token_ids = _logprobs(device)
+        expected = OutputLogprobProcessor().compute_logprobs(
+            logprobs.clone(), [0] * 5, [None] * 5, token_ids
+        )
+        result = TpuOutputLogprobProcessor().compute_logprobs(
+            logprobs, [0] * 5, [None] * 5, token_ids
+        )
+        self.assertTrue(
+            torch.equal(result.token_logprobs.cpu(), expected.token_logprobs.cpu())
+        )
+        self.assertEqual(
+            result.token_logprobs[1].item(), torch.finfo(logprobs.dtype).min
+        )
+        self.assertIsNone(result.top_logprobs_val)
+        self.assertIsNone(result.token_ids_logprobs_val)
+
+    @parameterized.expand(
+        [
+            ("top_logprobs", [0, 2, 0, 0, 0], [None] * 5),
+            ("token_ids_logprobs", [0] * 5, [None, [1, 2], None, None, None]),
+        ]
+    )
+    def test_other_logprob_requests_keep_the_base_path(
+        self, _name, top_nums, token_id_lists
+    ):
+        logprobs, token_ids = _logprobs("cpu")
+        with patch.object(
+            OutputLogprobProcessor,
+            "compute_logprobs",
+            autospec=True,
+            return_value="base",
+        ) as base:
+            processor = TpuOutputLogprobProcessor()
+            result = processor.compute_logprobs(
+                logprobs, top_nums, token_id_lists, token_ids
+            )
+        base.assert_called_once_with(
+            processor, logprobs, top_nums, token_id_lists, token_ids
+        )
+        self.assertEqual(result, "base")
+
+
+def _sampling_info(bs, vocab, top_p):
+    return SamplingBatchInfo(
+        temperatures=torch.full((bs, 1), 0.7),
+        top_ps=torch.full((bs,), top_p),
+        top_ks=torch.full((bs,), vocab, dtype=torch.int32),
+        min_ps=torch.zeros(bs),
+        is_all_greedy=False,
+        is_any_greedy=False,
+        need_top_p_sampling=top_p < 1.0,
+        need_top_k_sampling=False,
+        need_min_p_sampling=False,
+        vocab_size=vocab,
+        device="cpu",
+    )
+
+
+class TestSampledTokenLogprobFromProbs(unittest.TestCase):
+    @parameterized.expand([("plain", 1.0), ("top_p", 0.8)])
+    def test_matches_the_full_vocabulary_log(self, _name, top_p):
+        bs, vocab = 5, 97
+        torch.manual_seed(0)
+        logits = torch.randn(bs, vocab) * 4
+        results = {}
+        with (
+            get_context().override_server_args(sampling_backend="pytorch"),
+            patch(
+                "sglang.srt.layers.sampler.get_parallel",
+                return_value=SimpleNamespace(
+                    tp_group=SimpleNamespace(device_group=None)
+                ),
+            ),
+            patch.object(TpuSampler, "_sync_token_ids_across_tp"),
+        ):
+            for from_probs in (False, True):
+                sampler = TpuSampler()
+                output = LogitsProcessorOutput(next_token_logits=logits.clone())
+                with (
+                    patch.object(
+                        TpuSampler,
+                        "_sampled_logprob_from_probs",
+                        return_value=from_probs,
+                    ),
+                    patch.object(
+                        Sampler, "forward", wraps=Sampler.forward, autospec=True
+                    ) as base_forward,
+                ):
+                    torch.manual_seed(123)
+                    token_ids = sampler.forward(
+                        output,
+                        _sampling_info(bs, vocab, top_p),
+                        True,
+                        [0] * bs,
+                        [None] * bs,
+                        torch.arange(bs),
+                    )
+                # The new path asks the base sampler for no logprobs at all.
+                self.assertEqual(base_forward.call_args.args[3], not from_probs)
+                results[from_probs] = (token_ids, output.next_token_logprobs)
+        self.assertTrue(torch.equal(results[True][0], results[False][0]))
+        self.assertTrue(torch.equal(results[True][1], results[False][1]))
+
+    @parameterized.expand(
+        [
+            ("sampled_only", {}, True),
+            ("greedy", {"is_all_greedy": True}, False),
+            ("sampling_mask", {"sampling_mask_batch_indices": [0]}, False),
+            ("deterministic", {"enable_deterministic": True}, False),
+            ("rl_on_policy", {"rl_on_policy_target": "fsdp"}, False),
+            ("original_logprob", {"original": True}, False),
+            ("top_logprobs", {"top_nums": [0, 3]}, False),
+            ("token_ids_logprobs", {"token_ids": [None, [1]]}, False),
+        ]
+    )
+    def test_eligibility(self, _name, case, expected):
+        sampler = SimpleNamespace(
+            enable_deterministic=case.get("enable_deterministic", False),
+            rl_on_policy_target=case.get("rl_on_policy_target"),
+        )
+        info = SimpleNamespace(
+            is_all_greedy=case.get("is_all_greedy", False),
+            sampling_mask_batch_indices=case.get("sampling_mask_batch_indices"),
+        )
+        with patch(
+            "sglang_tpu.sampler.SGLANG_RETURN_ORIGINAL_LOGPROB",
+            case.get("original", False),
+        ):
+            result = TpuSampler._sampled_logprob_from_probs(
+                sampler,
+                info,
+                case.get("top_nums", [0, 0]),
+                case.get("token_ids", [None, None]),
+            )
+        self.assertEqual(result, expected)
 
 
 if __name__ == "__main__":
