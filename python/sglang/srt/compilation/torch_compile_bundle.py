@@ -110,14 +110,12 @@ def _install_guards_state_loader() -> None:
         kept = {
             source
             for source in output_graph.guard_on_key_order
-            if not _rooted_in_transient_fn(source)
+            if not _rooted_in_transient_scope(source)
         }
         if len(kept) != len(output_graph.guard_on_key_order):
             object.__setattr__(output_graph, "guard_on_key_order", kept)
-        builtin_key = getattr(
-            output_graph, "name_of_builtins_dict_key_in_fglobals", None
-        )
-        if isinstance(builtin_key, str):
+        builtin_key = output_graph.name_of_builtins_dict_key_in_fglobals
+        if builtin_key:
             _, _, suffix = builtin_key.rpartition("_")
             if suffix.isdigit():
                 target_id = int(suffix)
@@ -140,12 +138,16 @@ def _source_chain(source: Any) -> tuple[Any, list[Any]]:
     return source, chain
 
 
-def _rooted_in_transient_fn(source: Any) -> bool:
-    root, _ = _source_chain(source)
+def _is_transient_scope_root(root: Any) -> bool:
     return (isinstance(root, LocalSource) and root.local_name == "fn") or (
         isinstance(root, GlobalSource)
         and root.global_name.startswith("___unnamed_scope")
     )
+
+
+def _rooted_in_transient_scope(source: Any) -> bool:
+    root, _ = _source_chain(source)
+    return _is_transient_scope_root(root)
 
 
 def set_fresh_compiler_cache() -> tempfile.TemporaryDirectory[str]:
@@ -222,10 +224,7 @@ def _skip_unrestorable_guards_unsafe(guard_entries: Any) -> list[bool]:
     for entry in guard_entries:
         source, chain = _source_chain(entry.orig_guard.originating_source)
 
-        transient_fn = isinstance(source, LocalSource) and source.local_name == "fn"
-        transient_unnamed_scope = isinstance(
-            source, GlobalSource
-        ) and source.global_name.startswith("___unnamed_scope")
+        transient_scope = _is_transient_scope_root(source)
         transient_forward_context = (
             isinstance(source, GlobalSource)
             and source.global_name == forward_context_global
@@ -252,8 +251,7 @@ def _skip_unrestorable_guards_unsafe(guard_entries: Any) -> list[bool]:
         )
         keep.append(
             not (
-                transient_fn
-                or transient_unnamed_scope
+                transient_scope
                 or transient_forward_context
                 or transient_runtime_forward
                 or defaults_guard
