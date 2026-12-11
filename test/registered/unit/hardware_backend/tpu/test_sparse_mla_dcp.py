@@ -799,10 +799,20 @@ class TestKpoolShardedIndexBackend(CustomTestCase):
             fn = DeepseekMLAForwardMixin.is_dcp_q_replicate_phase
             # Target DCP backend replicates Q on EXTEND / MIXED only.
             self.assertTrue(
-                fn(attn, SimpleNamespace(forward_mode=ForwardMode.EXTEND, attn_backend=dcp_backend))
+                fn(
+                    attn,
+                    SimpleNamespace(
+                        forward_mode=ForwardMode.EXTEND, attn_backend=dcp_backend
+                    ),
+                )
             )
             self.assertTrue(
-                fn(attn, SimpleNamespace(forward_mode=ForwardMode.MIXED, attn_backend=dcp_backend))
+                fn(
+                    attn,
+                    SimpleNamespace(
+                        forward_mode=ForwardMode.MIXED, attn_backend=dcp_backend
+                    ),
+                )
             )
             for mode in (
                 ForwardMode.DECODE,
@@ -811,12 +821,20 @@ class TestKpoolShardedIndexBackend(CustomTestCase):
                 ForwardMode.IDLE,
             ):
                 self.assertFalse(
-                    fn(attn, SimpleNamespace(forward_mode=mode, attn_backend=dcp_backend)),
+                    fn(
+                        attn,
+                        SimpleNamespace(forward_mode=mode, attn_backend=dcp_backend),
+                    ),
                     msg=f"expected False for target {mode}",
                 )
             # Non-DCP draft backend (_dcp=1) never replicates Q, even on EXTEND.
             self.assertFalse(
-                fn(attn, SimpleNamespace(forward_mode=ForwardMode.EXTEND, attn_backend=draft_backend))
+                fn(
+                    attn,
+                    SimpleNamespace(
+                        forward_mode=ForwardMode.EXTEND, attn_backend=draft_backend
+                    ),
+                )
             )
             self.assertFalse(
                 fn(
@@ -827,6 +845,7 @@ class TestKpoolShardedIndexBackend(CustomTestCase):
                     ),
                 )
             )
+
 
 if __name__ == "__main__":
     unittest.main()
