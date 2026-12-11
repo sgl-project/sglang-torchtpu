@@ -492,6 +492,27 @@ class TestHbmReserve(unittest.TestCase):
         self.assertEqual(checked, handoff.reserve_bytes(96))
         self.assertEqual(handoff._transport.checked, [checked])
 
+    def test_an_mhc_hand_off_carries_the_aux_slots_at_the_hidden_size(self):
+        handoff = PPBufferedHandoff(
+            rank=1,
+            size=2,
+            pp_ranks=(10, 11),
+            hidden=4 * HIDDEN,
+            aux_hidden=HIDDEN,
+            num_aux=2,
+            dtype=torch.float32,
+            device=torch.device("cpu"),
+            max_rows=64,
+            depth=2,
+            transport=FakeTransport(FakeNet(), 11),
+        )
+        self.assertEqual(handoff.widths, (4 * HIDDEN, 2 * HIDDEN))
+        # _MAX_RECEIVES landings + depth + 1 outgoing, each 64 rows of both.
+        self.assertEqual(
+            handoff.reserve_bytes(0),
+            (_MAX_RECEIVES + 3) * 64 * (4 * HIDDEN + 2 * HIDDEN) * 4,
+        )
+
     def test_start_up_check_fails_with_the_size_it_needs(self):
         handoff = make_handoff(1, 2, FakeNet(), max_rows=64)
         handoff._transport.fail_check = True
@@ -560,6 +581,38 @@ class TestKvBudgetReserve(unittest.TestCase):
             )
         # 256 rows of 16 fp32 columns, 7 receives + 3 sends; zeros for 64+256+1+32 rows.
         self.assertEqual(got, 10 * 256 * 16 * 4 + (64 + 256 + 1 + 32) * 16 * 4)
+
+    def test_reserve_of_an_mhc_model_sizes_the_aux_slots_at_the_hidden_size(self):
+        """The activations are every mHC stream wide; each relayed Eagle3 slot
+        is one hidden state."""
+        kvc = self._kvc()
+        kvc.model = SimpleNamespace(relays_pp_aux_hidden_states=True)
+        kvc.model_config = SimpleNamespace(
+            context_len=4096, hidden_size=16, hc_hidden_size=64
+        )
+        kvc.spec_aux_config = SpecAuxHiddenStateConfig(
+            eagle_use_aux_hidden_state=True, eagle_aux_hidden_state_layer_ids=[1, 2, 3]
+        )
+        buckets = (
+            Bucketer(name="Token", buckets=[64, 256]),
+            Bucketer(name="Bs", buckets=[1, 32]),
+        )
+        with patch(
+            "sglang_tpu.compilation.decoder_compile_policy.forward_bucketers",
+            return_value=buckets,
+        ):
+            got = pp_scheduler.buffered_handoff_reserve_bytes(
+                model=kvc.model,
+                model_config=kvc.model_config,
+                model_dtype=kvc.model_dtype,
+                server_args=kvc.server_args,
+                spec_aux_config=kvc.spec_aux_config,
+            )
+        # 256 rows of 64 bf16 activation columns plus 3 x 16 bf16 aux columns,
+        # 7 receives + 3 sends; zeros (activations only) for 64+256+1+32 rows.
+        self.assertEqual(
+            got, 10 * 256 * (64 + 3 * 16) * 2 + (64 + 256 + 1 + 32) * 64 * 2
+        )
 
 
 class TestPPBufferedHandoffProbe(unittest.TestCase):

@@ -211,8 +211,8 @@ class MambaComponent(TreeComponent):
         # Full KV may extend beyond the latest reusable Mamba state. The branching
         # point is the last Mamba-cache-chunk-aligned position within the Full-KV hit
         # that lies beyond the current Mamba boundary. With HiCache, incremental
-        # persistence of a new branching state is currently write-through only;
-        # write-back eviction may discard the device-only state.
+        # persistence of a new branching state is eager only for write-through;
+        # write-back preserves it when its device slot is evicted.
         branching_seqlen = branching_checkpoint_depth(
             result.full_kv_hit_length, mamba_boundary_len, self.mamba_checkpoint_grid
         )
@@ -561,7 +561,7 @@ class MambaComponent(TreeComponent):
         if self.state_cost is not None:
             self._cost_begin_walk()
             self._evict_device_cursor = None
-        elif self.tree_core.enable_session_radix_cache:
+        elif self.tree_core.session_orders_device:
             lru = self.tree_core.lru_lists[self.component_type]
             lru.cursor_begin()
             self._evict_device_cursor = lru.cursor_next()
@@ -591,7 +591,7 @@ class MambaComponent(TreeComponent):
             )
         ct = self.component_type
         lru = self.tree_core.lru_lists[ct]
-        enabled = self.tree_core.enable_session_radix_cache
+        enabled = self.tree_core.session_orders_device
         if self._evict_device_cursor is not None and not lru.in_list(
             self._evict_device_cursor
         ):
@@ -639,11 +639,11 @@ class MambaComponent(TreeComponent):
             self.tree_core.enable_hicache
             and self.tree_core.is_write_back
             and cd.host_value is None
-            and not x.backuped
             and x.component_data[BASE_COMPONENT_TYPE].value is not None
         ):
             # Keep the state live until the controller has attempted its host
-            # backup. Session cursors advance after the resumed tombstone.
+            # backup (backuped covers Full KV only). Session cursors advance
+            # after the resumed tombstone.
             return InternalStateBackup(node_id=x.id, num_tokens=1)
         self.tree_core._evict_component_and_detach_lru(
             x,
@@ -668,7 +668,7 @@ class MambaComponent(TreeComponent):
         """Clear the device-eviction walk cursor state."""
         if self.state_cost is not None:
             self._cost_heap = []
-        elif self.tree_core.enable_session_radix_cache:
+        elif self.tree_core.session_orders_device:
             self.tree_core.lru_lists[self.component_type].cursor_end()
         self._evict_device_cursor = None
 

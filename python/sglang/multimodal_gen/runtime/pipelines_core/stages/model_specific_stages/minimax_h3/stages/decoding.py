@@ -503,7 +503,7 @@ class MiniMaxH3DecodingStage(DecodingStage):
             audio_waveform, batch_size=batch_size
         )
         streamed_output_path = streamed_video_output_path(
-            batch, server_args, batch_size
+            batch, server_args, batch_size, host_encoder=True
         )
 
         visual_frames = None
@@ -555,6 +555,7 @@ class MiniMaxH3DecodingStage(DecodingStage):
                         finish_frames,
                         output_audio_waveform[0],
                         audio_sample_rate,
+                        host_encoder=True,
                     )
                     decode_kwargs["on_frames"] = stream
                 try:

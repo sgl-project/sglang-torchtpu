@@ -16,6 +16,7 @@ import jax.numpy as jnp
 
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.attention.pallas import ragged_paged_attention_v3 as rpa
+from sglang_tpu.attention.pallas.rpa_rel_bias import rel_block_sizes, rel_sub_tile
 
 MIB = 1024 * 1024
 TPU7X_VMEM = 64 * MIB
@@ -271,6 +272,161 @@ class TestTpu7xVerifyBlocks(CustomTestCase):
         self.assertTrue(
             est <= int(TPU7X_VMEM * 0.15) or blocks["bkv_sz"] == 128, blocks
         )
+
+
+BF16, FP8, F32 = jnp.bfloat16, jnp.float8_e4m3fn, jnp.float32
+# (tpu, vmem MiB, q, kv, q heads, kv heads, head_dim, page, max tokens, max seqs,
+#  context, case, window, decode_query_size) -> (bq_sz, bkv_sz, bq_csz, bkv_csz)
+_PINNED_DEFAULT_BLOCKS = {
+    "muse_spark_pp8_bf16": (
+        (7, 64, BF16, BF16, 128, 16, 64, 128, 16384, 64, 32768, "MIXED", None, 1),
+        (64, 512, 64, 512),
+    ),
+    "muse_spark_pp8_fp8": (
+        (7, 64, BF16, FP8, 128, 16, 64, 128, 16384, 64, 32768, "MIXED", None, 1),
+        (64, 512, 64, 512),
+    ),
+    "muse_spark_pp8_prefill": (
+        (7, 64, BF16, FP8, 128, 16, 64, 128, 8192, 64, 32768, "PREFILL", None, 1),
+        (64, 512, 64, 512),
+    ),
+    "muse_spark_pp8_decode": (
+        (7, 64, BF16, BF16, 128, 16, 64, 128, 256, 256, 32768, "DECODE", None, 1),
+        (1, 512, 1, 512),
+    ),
+    "gpt_oss_tp8_mixed": (
+        (7, 64, BF16, FP8, 8, 1, 64, 128, 16384, 64, 32768, "MIXED", None, 1),
+        (256, 2048, 128, 512),
+    ),
+    "gpt_oss_tp8_mixed_window": (
+        (7, 64, BF16, FP8, 8, 1, 64, 128, 16384, 64, 32768, "MIXED", 128, 1),
+        (128, 512, 128, 128),
+    ),
+    "gpt_oss_tp8_decode": (
+        (7, 64, BF16, FP8, 8, 1, 64, 128, 256, 256, 131072, "DECODE", None, 1),
+        (1, 8192, 1, 8192),
+    ),
+    "gpt_oss_tp8_decode_window": (
+        (7, 64, BF16, FP8, 8, 1, 64, 128, 256, 256, 131072, "DECODE", 128, 1),
+        (1, 128, 1, 128),
+    ),
+    "gpt_oss_tp1_mixed": (
+        (7, 64, BF16, BF16, 64, 8, 64, 128, 16384, 64, 32768, "MIXED", None, 1),
+        (64, 2048, 64, 512),
+    ),
+    "qwen3_30b_tp1_mixed": (
+        (7, 64, BF16, FP8, 32, 4, 128, 128, 16384, 64, 32768, "MIXED", None, 1),
+        (128, 2048, 128, 512),
+    ),
+    "group6_fp8_mixed": (
+        (7, 64, BF16, FP8, 6, 1, 128, 128, 16384, 64, 131072, "MIXED", None, 1),
+        (256, 2048, 128, 512),
+    ),
+    "group6_fp8_mixed_window1024": (
+        (7, 64, BF16, FP8, 6, 1, 128, 128, 16384, 64, 131072, "MIXED", 1024, 1),
+        (256, 2048, 128, 512),
+    ),
+    "group6_fp8_decode": (
+        (7, 64, BF16, FP8, 6, 1, 128, 128, 512, 64, 131072, "DECODE", None, 1),
+        (1, 8192, 1, 8192),
+    ),
+    "group6_fp8_verify8": (
+        (7, 64, BF16, FP8, 6, 1, 128, 128, 512, 64, 131072, "DECODE", None, 8),
+        (8, 4096, 8, 4096),
+    ),
+    "group6_fp8_verify8_page512_1m": (
+        (7, 64, BF16, FP8, 6, 1, 128, 512, 512, 64, 1048576, "DECODE", None, 8),
+        (8, 4096, 8, 4096),
+    ),
+    "group6_fp8_decode_window1024": (
+        (7, 64, BF16, FP8, 6, 1, 128, 512, 512, 64, 1048576, "DECODE", 1024, 1),
+        (1, 1024, 1, 1024),
+    ),
+    "group6_2kv_fp8_prefill": (
+        (7, 64, BF16, FP8, 12, 2, 128, 128, 8192, 64, 131072, "PREFILL", None, 1),
+        (256, 2048, 128, 512),
+    ),
+    "group5_bf16_mixed": (
+        (7, 64, BF16, BF16, 5, 1, 128, 128, 16384, 64, 32768, "MIXED", None, 1),
+        (256, 2048, 128, 512),
+    ),
+    "group5_bf16_verify8": (
+        (7, 64, BF16, BF16, 5, 1, 128, 128, 512, 64, 32768, "DECODE", None, 8),
+        (8, 4096, 8, 4096),
+    ),
+    "glm_mha_tp8_verify8": (
+        (7, 64, BF16, BF16, 8, 8, 256, 128, 8, 1, 10496, "DECODE", None, 8),
+        (8, 256, 8, 256),
+    ),
+    "f32_query_mixed": (
+        (7, 64, F32, F32, 8, 2, 128, 128, 4096, 64, 32768, "MIXED", None, 1),
+        (512, 2048, 256, 512),
+    ),
+    "odd_context_decode_page16": (
+        (7, 64, BF16, BF16, 4, 1, 128, 16, 256, 256, 720, "DECODE", None, 1),
+        (1, 720, 1, 720),
+    ),
+    "v6_group6_mixed": (
+        (6, 128, BF16, BF16, 6, 1, 128, 128, 16384, 64, 32768, "MIXED", None, 1),
+        (128, 1024, 64, 512),
+    ),
+    "v6_gpt_oss_tp8_decode": (
+        (6, 128, BF16, FP8, 8, 1, 64, 128, 256, 256, 131072, "DECODE", None, 1),
+        (1, 16384, 1, 16384),
+    ),
+}
+
+
+class TestPinnedDefaultBlocks(CustomTestCase):
+    def test_default_blocks_are_pinned(self):
+        """Default tiles of the shared path across dtypes, head groups (incl.
+        non-power-of-2), windows and decode widths. A change to the scratch
+        dtype, the VMEM estimate or a tile rule moves some of these; re-measure
+        the models it moves before updating them."""
+        for name, (shape, want) in _PINNED_DEFAULT_BLOCKS.items():
+            tpu, vmem, q, kv, hq, hkv, hd, page, tokens, seqs, ctx, case, window, dq = (
+                shape
+            )
+            with self.subTest(name):
+                with mock.patch.object(rpa, "get_tpu_version", return_value=tpu):
+                    blocks = rpa.get_default_block_sizes(
+                        q,
+                        kv,
+                        hq,
+                        hkv,
+                        hd,
+                        page,
+                        tokens,
+                        seqs,
+                        ctx // page,
+                        case=rpa.RpaCase[case],
+                        vmem_limit_bytes=vmem * MIB,
+                        sliding_window=window,
+                        decode_query_size=dq,
+                    )
+                self.assertEqual(_as_tuple(blocks), want)
+
+
+class TestRelBiasBlocks(CustomTestCase):
+    def test_wide_compute_tile_rounds_to_bias_tiles(self):
+        """The bias walks a compute tile in 512-key tiles, so a wider tile that
+        is not a multiple of 512 shrinks to one, and the KV block to a multiple
+        of it; tiles that already fit are kept."""
+        cases = {
+            (720, 720): (512, 512),
+            (16000, 16000): (15872, 15872),
+            (2160, 720): (2048, 512),
+            (8192, 8192): (8192, 8192),
+            (8192, 4096): (8192, 4096),
+            (2048, 512): (2048, 512),
+            (384, 384): (384, 384),
+        }
+        for (bkv_sz, bkv_csz), want in cases.items():
+            with self.subTest(bkv_sz=bkv_sz, bkv_csz=bkv_csz):
+                got = rel_block_sizes(bkv_sz, bkv_csz)
+                self.assertEqual(got, want)
+                rel_sub_tile(got[1])  # raises if the bias cannot tile it
+                self.assertEqual(got[0] % got[1], 0)
 
 
 if __name__ == "__main__":

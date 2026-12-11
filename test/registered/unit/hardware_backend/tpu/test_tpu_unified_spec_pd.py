@@ -93,7 +93,7 @@ class TestUnifiedSpecRaidenPD(_raiden_ut.RaidenRendezvousTestCase):
                     progressed = True
 
     def test_draft_engine_rendezvous_whole_and_chunked(self):
-        self.assertEqual(r_common.PORTS_PER_RANK, 8)
+        self.assertEqual(r_common.PORTS_PER_RANK, 10)
         bm_t, bm_a = _hc_ut.make_target()
         bm_d = _hc_ut.attach_draft(
             bm_a, (), (0, 1), pool_cls=TpuBlockMajorMHATokenToKVPool
@@ -106,7 +106,7 @@ class TestUnifiedSpecRaidenPD(_raiden_ut.RaidenRendezvousTestCase):
         for swa_draft in (False, True):
             for chunked in (False, True):
                 pre, dec, p_a, d_a = self._pair(swa_draft=swa_draft, chunked=chunked)
-                self.assertEqual(pre.kv_layout, UNIFIED_SWA_KV_LAYOUT)
+                self.assertEqual(pre.raiden_kv_layout, UNIFIED_SWA_KV_LAYOUT)
                 room = 9100 + int(swa_draft) * 10 + int(chunked)
                 _ = d_a.full_attn_allocator.alloc(4)
                 (p_fp, p_sp), (d_fp, d_sp) = _alloc_pages(p_a), _alloc_pages(d_a)

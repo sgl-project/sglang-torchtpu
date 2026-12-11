@@ -37,11 +37,14 @@ import pytest
 jax = pytest.importorskip("jax")
 jnp = jax.numpy
 
-from sglang_tpu.moe.pallas.fused_moe_v2 import host, layer  # noqa: E402
+from sglang_tpu.moe.pallas.fused_moe_v2 import host, kernel, layer  # noqa: E402
 from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import fusion  # noqa: E402
 from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import routing  # noqa: E402
 from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import (  # noqa: E402
     host as push_host,
+)
+from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import (  # noqa: E402
+    layer as push_layer,
 )
 
 
@@ -702,6 +705,437 @@ def test_ep16_fused_metadata_matches_native_tables(monkeypatch, interpret, scena
             _assert_arrays_equal(
                 jax.tree.leaves(actual), jax.tree.leaves(expected), shard=rank
             )
+
+
+@pytest.mark.parametrize("tile_m,rows", [(64, 1), (128, 1), (256, 2), (512, 4)])
+def test_mirror_rows_per_tile_keeps_128_lanes_above_a_lane_block(tile_m, rows):
+    """A tile's mirror sublane above 128 lanes is stored as rows of 128."""
+    assert host.mirror_rows_per_tile(tile_m) == rows
+
+
+def test_mirror_rows_per_tile_refuses_a_partial_lane_row():
+    with pytest.raises(ValueError):
+        host.mirror_rows_per_tile(192)
+
+
+@pytest.mark.parametrize(
+    "capacity,expected_oscl_shape",
+    [(64, (2, 1, 64)), (128, (2, 1, 128)), (256, (2, 2, 128))],
+)
+def test_vmem_scratch_arrays_oscl_vm_shape_follows_mirror_rows(
+    capacity, expected_oscl_shape
+):
+    arrays = dict(
+        (name, shape)
+        for name, shape, _ in host.vmem_scratch_arrays(
+            g_local=4,
+            capacity=capacity,
+            hidden=512,
+            inter=256,
+            nbuf=2,
+            weight_format=host.WeightFormat.FP8,
+        )
+    )
+    assert arrays["oscl_vm"] == expected_oscl_shape
+
+
+def test_combine_arrivals_reads_128_lane_mirror_for_256_row_tiles():
+    """Flattened 128-lane mirror rows for tile_m=256 match [sublanes, 256] bit-for-bit."""
+    t_local, topk, lane_blocks, lanes, tile_m = 8, 4, 2, 128, 256
+    sublanes = 6
+    recv_rows = 40
+    rng = np.random.default_rng(123)
+    arrivals = rng.standard_normal((recv_rows, lane_blocks, lanes)).astype(np.float32)
+    # Build a [sublanes, 256] logical mirror with NaNs in unwritten slots, then
+    # store it as [sublanes * 2, 128] as the kernel now emits.
+    logical_scales = np.full((sublanes, tile_m), np.nan, dtype=np.float32)
+    pos = rng.integers(0, recv_rows, size=(t_local, topk), dtype=np.int32)
+    # Sample mirror positions spanning both halves (< 128 and >= 128) of tiles.
+    sub_idx = rng.integers(0, sublanes, size=(t_local, topk), dtype=np.int32)
+    off_idx = rng.integers(0, tile_m, size=(t_local, topk), dtype=np.int32)
+    off_idx[:, 0] = rng.integers(0, 128, size=t_local, dtype=np.int32)
+    off_idx[:, 1] = rng.integers(128, 256, size=t_local, dtype=np.int32)
+    mirror_pos = sub_idx * tile_m + off_idx
+    chosen_scales = rng.uniform(0.1, 2.0, size=(t_local, topk)).astype(np.float32)
+    for t in range(t_local):
+        for k in range(topk):
+            logical_scales[sub_idx[t, k], off_idx[t, k]] = chosen_scales[t, k]
+    topk_weights = rng.uniform(0.05, 0.5, size=(t_local, topk)).astype(np.float32)
+
+    stored_128 = logical_scales.reshape(sublanes * 2, 128)
+    out_128 = layer._combine_arrivals(
+        jnp.asarray(arrivals),
+        jnp.asarray(stored_128),
+        jnp.asarray(pos),
+        jnp.asarray(mirror_pos),
+        jnp.asarray(topk_weights),
+        jnp.float32,
+    )
+    out_256 = layer._combine_arrivals(
+        jnp.asarray(arrivals),
+        jnp.asarray(logical_scales),
+        jnp.asarray(pos),
+        jnp.asarray(mirror_pos),
+        jnp.asarray(topk_weights),
+        jnp.float32,
+    )
+    assert np.isfinite(np.asarray(out_128)).all()
+    np.testing.assert_array_equal(np.asarray(out_128), np.asarray(out_256))
+
+
+@pytest.mark.parametrize("dispatch", ["all_gather", "push"])
+def test_256_row_tile_kernels_lower_for_tpu7x(dispatch):
+    """Both all_gather and push MoE kernels with capacity=256 lower cleanly on TPU7x."""
+    from jax import export
+    from jax.sharding import (
+        AbstractDevice,
+        AbstractMesh,
+        NamedSharding,
+    )
+    from jax.sharding import PartitionSpec as P
+    from jax.sharding import (
+        use_abstract_mesh,
+    )
+
+    from sglang_tpu.moe.pallas.fused_moe_v2 import kernel as moe_kernel
+    from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import kernel as push_kernel
+
+    ep, g_local, hidden, inter, capacity = 8, 4, 512, 256, 256
+    e_total = ep * g_local
+    t_local, topk = 64, 4
+    T = ep * t_local
+    stride = host.ragged_stride_bound(T, topk, e_total, capacity)
+    recv_rows = host.align_up(t_local * topk + (host.ROWBLK - 1) * e_total, host.ROWBLK)
+    lane_blocks = host.row_lane_blocks(hidden)
+    scale_rows = host.act_scale_slab_rows(stride)
+
+    mesh = AbstractMesh(
+        (ep,),
+        ("d",),
+        abstract_device=AbstractDevice("TPU7x", 1, "tpu"),
+    )
+    rep = NamedSharding(mesh, P())
+    sds = lambda shape, dtype: jax.ShapeDtypeStruct(shape, dtype, sharding=rep)
+
+    with use_abstract_mesh(mesh):
+        tables = tuple(sds((g_local, ep), jnp.int32) for _ in range(5))
+        expert_rows = sds((g_local,), jnp.int32)
+        expert_base = sds((g_local,), jnp.int32)
+        act_scales = sds((scale_rows, host.HIDDEN_LANE_BLOCK), jnp.float32)
+        w1 = sds((g_local, hidden, 2 * inter), host.FP8)
+        w2 = sds((g_local, inter, hidden), host.FP8)
+        w1s = sds((g_local, 2 * inter), jnp.float32)
+        w2s = sds((g_local, hidden), jnp.float32)
+        visit = sds((g_local,), jnp.int32)
+        counts = sds((host.N_COUNTS, ep), jnp.int32)
+        rank = sds((1, 1), jnp.int32)
+
+        if dispatch == "all_gather":
+            kfn = moe_kernel.build_fused_ep_moe_kernel(
+                g_local=g_local,
+                capacity=capacity,
+                hidden=hidden,
+                inter=inter,
+                ep=ep,
+                ragged_rows_alloc=stride,
+                weight_format=host.WeightFormat.FP8,
+            )
+            token_gather = sds(
+                (stride + host.token_gather_window_rows(capacity),), jnp.int32
+            )
+            act_q = sds((T, lane_blocks, host.HIDDEN_LANE_BLOCK), host.FP8)
+            args = (
+                tables,
+                token_gather,
+                expert_rows,
+                expert_base,
+                act_q,
+                act_scales,
+                w1,
+                w2,
+                w1s,
+                w2s,
+                visit,
+                counts,
+                rank,
+            )
+            body = lambda tbls, tg, er, eb, aq, asc, w1_, w2_, w1s_, w2s_, v, c, r: kfn(
+                tbls,
+                tg,
+                er,
+                eb,
+                aq,
+                asc,
+                w1_,
+                w2_,
+                w1s_,
+                w2s_,
+                recv_rows=recv_rows,
+                visit=v,
+                counts=c,
+                rank=r,
+            )
+        else:
+            kfn = push_kernel.build_push_moe_kernel(
+                g_local=g_local,
+                capacity=capacity,
+                hidden=hidden,
+                inter=inter,
+                ep=ep,
+                ragged_rows_alloc=stride,
+                weight_format=host.WeightFormat.FP8,
+                push_tokens=t_local,
+                sc_prepush=1,
+            )
+            act_q_sorted = sds(
+                (t_local * topk, lane_blocks, host.HIDDEN_LANE_BLOCK), host.FP8
+            )
+            dpairs = sds((3 * ep * g_local,), jnp.int32)
+            dmeta = sds((2 * g_local + 3,), jnp.int32)
+            slab = sds((stride, lane_blocks, host.HIDDEN_LANE_BLOCK), host.FP8)
+            args = (
+                tables,
+                expert_rows,
+                expert_base,
+                act_q_sorted,
+                act_scales,
+                w1,
+                w2,
+                w1s,
+                w2s,
+                visit,
+                counts,
+                rank,
+                dpairs,
+                dmeta,
+                slab,
+            )
+            body = (
+                lambda tbls, er, eb, aq, asc, w1_, w2_, w1s_, w2s_, v, c, r, dp, dm, sl: (
+                    kfn(
+                        tbls,
+                        er,
+                        eb,
+                        aq,
+                        asc,
+                        w1_,
+                        w2_,
+                        w1s_,
+                        w2s_,
+                        recv_rows=recv_rows,
+                        visit=v,
+                        counts=c,
+                        rank=r,
+                        dispatch=(dp, dm),
+                        slab=sl,
+                    )
+                )
+            )
+
+        sm = jax.shard_map(
+            body,
+            mesh=mesh,
+            in_specs=jax.tree.map(lambda _: P(), args),
+            out_specs=(P(), P()),
+            check_vma=False,
+        )
+        exported = export.export(jax.jit(sm), platforms=("tpu",))(*args)
+
+        assert "tpu_custom_call" in exported.mlir_module()
+        out_avals = exported.out_avals
+        assert out_avals[1].shape == (
+            host.arrival_mirror_rows(recv_rows, e_total, capacity) * 2,
+            128,
+        )
+
+
+def test_agq_min_local_tokens_parameter_default():
+    from inspect import signature
+
+    param = signature(layer.fused_ep_moe_v2).parameters["agq_min_local_tokens"]
+    assert param.default == layer.AGQ_MIN_LOCAL_TOKENS == 1024
+
+
+_V7X = SimpleNamespace(smem_capacity_bytes=1 << 20)  # one TPU v7x core
+
+
+@pytest.mark.parametrize(
+    "t_local,topk,scale_words,fits",
+    [
+        (8192, 10, None, True),  # 640 KiB <= 992 KiB
+        (12288, 10, None, True),  # 960 KiB
+        (16384, 8, None, False),  # 1,024 KiB
+        (16384, 10, None, False),  # 1,280 KiB, vllm-project/vllm-torchtpu#3694
+        (4096, 10, 128, True),  # fused scales: 480 KiB + 0.5 KiB
+        (8192, 10, 128, True),  # 960 KiB + 0.5 KiB
+        (12288, 10, 128, False),  # 1,440 KiB + 0.5 KiB
+    ],
+)
+def test_combine_tables_fit_the_chips_smem_less_headroom(
+    t_local, topk, scale_words, fits
+):
+    assert (
+        kernel.combine_tables_fit(t_local, topk, scale_words=scale_words, info=_V7X)
+        is fits
+    )
+
+
+def _combine_args(t_local, topk, recv_rows=64, lane_blocks=1, tile_m=128):
+    rng = np.random.default_rng(0)
+    arrivals = rng.standard_normal((recv_rows, lane_blocks, 128)).astype(np.float32)
+    arrival_scales = rng.uniform(0.5, 1.5, (4, tile_m)).astype(np.float32)
+    pos = rng.integers(0, recv_rows, (t_local, topk)).astype(np.int32)
+    mirror_pos = rng.integers(0, 4 * tile_m, (t_local, topk)).astype(np.int32)
+    weights = rng.uniform(0, 1, (t_local, topk)).astype(np.float32)
+    expected = np.einsum(
+        "tk,tkh->th",
+        weights * arrival_scales.reshape(-1)[mirror_pos],
+        arrivals.reshape(recv_rows, -1)[pos],
+    )
+    args = tuple(
+        jnp.asarray(a) for a in (arrivals, arrival_scales, pos, mirror_pos, weights)
+    )
+    return args, expected
+
+
+def _smem(monkeypatch, capacity):
+    info = SimpleNamespace(smem_capacity_bytes=capacity)
+    monkeypatch.setattr(kernel.pltpu, "get_tpu_info", lambda: info)
+
+
+def _no_kernel(**kwargs):
+    raise AssertionError(f"the combine kernel was built over SMEM: {kwargs}")
+
+
+def test_combine_arrivals_uses_xla_when_tables_overflow_smem(monkeypatch):
+    t_local, topk = 256, 10  # 20 KiB of tables
+    assert kernel.combine_step_tokens(t_local)
+    _smem(monkeypatch, host.SMEM_HEADROOM_BYTES + 16 * 1024)
+    monkeypatch.setattr(layer, "build_combine_kernel", _no_kernel)
+    args, expected = _combine_args(t_local, topk)
+    got = layer._combine_arrivals(*args, jnp.float32)
+    np.testing.assert_allclose(np.asarray(got), expected, rtol=1e-5, atol=1e-5)
+
+
+def test_combine_arrivals_uses_kernel_when_tables_fit(monkeypatch):
+    t_local, topk = 256, 10
+    _smem(monkeypatch, 1 << 20)
+    sentinel = jnp.zeros((t_local, 128), jnp.float32)
+    built = {}
+
+    def fake_builder(**kwargs):
+        built.update(kwargs)
+        return lambda arrivals, coef, rows: sentinel
+
+    monkeypatch.setattr(layer, "build_combine_kernel", fake_builder)
+    args, _ = _combine_args(t_local, topk)
+    assert layer._combine_arrivals(*args, jnp.float32) is sentinel
+    assert (built["t_local"], built["topk"]) == (t_local, topk)
+
+
+def test_push_combine_falls_back_to_plain_kernel_when_fused_tables_overflow(
+    monkeypatch,
+):
+    """Fused scales need 30 KiB of tables here and the plain build 20 KiB; a
+    24 KiB budget keeps the plain kernel and skips the fused one."""
+    t_local, topk = 256, 10
+    _smem(monkeypatch, host.SMEM_HEADROOM_BYTES + 24 * 1024)
+    monkeypatch.setattr(push_layer, "build_combine_kernel", _no_kernel)
+    sentinel = jnp.zeros((t_local, 128), jnp.float32)
+    monkeypatch.setattr(
+        layer,
+        "build_combine_kernel",
+        lambda **kwargs: lambda arrivals, coef, rows: sentinel,
+    )
+    args, _ = _combine_args(t_local, topk)
+    assert push_layer._combine_arrivals_fs(*args, jnp.float32) is sentinel
+
+
+def test_build_combine_kernel_rejects_oversized_tables_and_unaligned_tokens(
+    monkeypatch,
+):
+    """A direct build raises ValueError instead of failing Mosaic's SMEM
+    allocation; the fused build checks its mirror when it is called."""
+    pltpu = kernel.pltpu
+    v7x = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: v7x)
+    build = partial(
+        kernel._build_combine_kernel,
+        hidden=128,
+        lane_blocks=1,
+        wire_dtype=jnp.float32,
+        out_dtype=jnp.float32,
+    )
+    with pytest.raises(ValueError, match="t_local=8"):
+        build(t_local=8, topk=10)
+    with pytest.raises(ValueError, match=r"1310720 bytes.*1015808-byte SMEM budget"):
+        build(t_local=16384, topk=10)
+    t_local, topk = 8192, 10  # 960 KiB of fused tables before the mirror
+    fused = build(t_local=t_local, topk=topk, fuse_scales=True)
+    tables = jnp.zeros((t_local, topk), jnp.int32)
+    with pytest.raises(ValueError, match=r"1048576 bytes"):
+        fused(
+            jnp.zeros((64, 1, 128), jnp.float32),
+            jnp.zeros((64, 256), jnp.float32),  # 64 KiB mirror
+            tables,
+            tables.astype(jnp.float32),
+            tables,
+        )
+
+
+@pytest.mark.parametrize(
+    "push,t_local,uses_kernel",
+    [(False, 12288, True), (False, 16384, False), (True, 8192, True)],
+    ids=["t12288_kernel", "t16384_xla", "push_t8192_fused"],
+)
+def test_combine_at_prefill_buckets_compiles_and_matches_reference(
+    push, t_local, uses_kernel
+):
+    """The vllm-project/vllm-torchtpu#3694 prefill buckets on the chip (top-10,
+    hidden 4096).
+
+    12288 x 10 (960 KiB of pos and coef) must compile on the plain kernel and
+    16384 x 10 (1,280 KiB) takes the XLA epilogue. Push's fused build at
+    8192 x 10 with a 32 KiB mirror sits exactly on the 992 KiB budget, so it
+    is the shape that shows whether SMEM_HEADROOM_BYTES is enough.
+    """
+    devices = jax.devices()
+    if devices[0].platform != "tpu":
+        pytest.skip("requires a TPU to compile the combine kernel")
+    topk, lane_blocks, lanes, tile_m = 10, 32, 128, 128
+    hidden = lane_blocks * lanes
+    recv_rows, scale_sublanes = 8192, 64
+    rng = np.random.default_rng(0)
+    arrivals_f32 = rng.standard_normal((recv_rows, lane_blocks, lanes), np.float32)
+    scales = rng.uniform(0.5, 1.5, (scale_sublanes, tile_m)).astype(np.float32)
+    pos = rng.integers(0, recv_rows, (t_local, topk), dtype=np.int32)
+    mirror_pos = rng.integers(0, scale_sublanes * tile_m, (t_local, topk), np.int32)
+    weights = rng.uniform(0.0, 1.0, (t_local, topk)).astype(np.float32)
+
+    with jax.default_device(devices[0]):
+        scale_words = scales.size if push else None
+        assert (
+            bool(kernel.combine_step_tokens(t_local))
+            and kernel.combine_tables_fit(t_local, topk, scale_words=scale_words)
+        ) is uses_kernel
+        arrivals = jnp.asarray(arrivals_f32).astype(jnp.float8_e4m3fn)
+        combine = push_layer._combine_arrivals_fs if push else layer._combine_arrivals
+        combined = combine(
+            arrivals,
+            jnp.asarray(scales),
+            jnp.asarray(pos),
+            jnp.asarray(mirror_pos),
+            jnp.asarray(weights),
+            jnp.bfloat16,
+        )
+        out = np.asarray(combined.astype(jnp.float32))
+        rows_f32 = np.asarray(arrivals.astype(jnp.float32)).reshape(recv_rows, hidden)
+
+    assert out.shape == (t_local, hidden)
+    sample = rng.choice(t_local, size=64, replace=False)
+    coef = weights[sample] * scales.reshape(-1)[mirror_pos[sample]]
+    expected = np.einsum("sk,skh->sh", coef, rows_f32[pos[sample]])
+    np.testing.assert_allclose(out[sample], expected, rtol=2e-2, atol=2e-2)
 
 
 if __name__ == "__main__":

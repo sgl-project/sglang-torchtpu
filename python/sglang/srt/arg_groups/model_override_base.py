@@ -272,13 +272,37 @@ def ep_scale_joiner_of(cfg: Any) -> bool:
     return cfg.ep_join_mode == "scale"
 
 
+def ep_offset_joiner_of(cfg: Any) -> bool:
+    """Joiner taking a specific global rank: scale, or recover into a retired slot."""
+    return cfg.ep_join_mode == "scale" or (
+        cfg.ep_join_mode == "recover" and cfg.ep_join_rank_offset > 0
+    )
+
+
 def startup_weight_load_overlap_of(cfg: Any) -> bool:
     """Whether weight loading overlaps startup."""
     return cfg.startup_weight_load_mode == "overlap"
 
 
+def decode_state_free_radix_of(cfg: Any) -> bool:
+    """Whether a PD decode radix tree keeps FULL KV only; hybrid-SSM models only."""
+    from sglang.srt.environ import envs
+
+    # Partial configs (e.g. golden tests) carry no PD fields.
+    if not (
+        getattr(cfg, "disaggregation_mode", None) == "decode"
+        and bool(cfg.disaggregation_decode_enable_radix_cache)
+        and cfg.disable_radix_cache is False
+    ):
+        return False
+    forced = envs.SGLANG_DECODE_STATE_FREE_RADIX.get()
+    return cfg.decode_state_free_radix_default if forced is None else forced
+
+
 def mamba_extra_buffer_of(cfg: Any) -> bool:
     """Return whether the resolved Mamba cache strategy requires an extra buffer."""
+    if decode_state_free_radix_of(cfg):
+        return False
     return cfg.disable_radix_cache is False and cfg.mamba_radix_cache_strategy in (
         "extra_buffer",
         "extra_buffer_lazy",

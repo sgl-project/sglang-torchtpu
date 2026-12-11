@@ -5,10 +5,9 @@ from sglang.test.ci.ci_register import register_tpu_ci
 register_tpu_ci(est_time=20, suite="stage-a-test-tpu-unit", chips=1)
 
 import importlib.util
-import sys
 import unittest
 from importlib.metadata import entry_points
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -198,24 +197,18 @@ class TestCompileDefaults(CustomTestCase):
 _CACHE_TAG = "spmd-safe-regions-v1"
 
 
-def _torch_tpu_stubs(spmd_safe=None):
-    names = (
-        "torch_tpu",
-        "torch_tpu._internal",
-        "torch_tpu._internal.distributed",
-        "torch_tpu._internal.distributed.spmd_util",
-    )
-    stubs = {name: ModuleType(name) for name in names}
+def _fake_tpu_module(spmd_safe=None):
+    dist_mod = SimpleNamespace()
     if spmd_safe is not None:
-        stubs[names[-1]].spmd_safe = spmd_safe
-    return stubs
+        dist_mod.spmd_safe = spmd_safe
+    return SimpleNamespace(distributed=dist_mod)
 
 
 class TestTpuSpmdRegionWrapper(CustomTestCase):
     def test_wrapper_tags_the_compile_cache_once(self):
         spmd_safe = object()
         with (
-            patch.dict(sys.modules, _torch_tpu_stubs(spmd_safe)),
+            patch.object(torch, "tpu", _fake_tpu_module(spmd_safe), create=True),
             compiler_config.patch(cache_key_tag="user"),
         ):
             # Once per compiled model: Wan2.2-A14B compiles two transformers.
@@ -224,10 +217,10 @@ class TestTpuSpmdRegionWrapper(CustomTestCase):
             self.assertEqual(compiler_config.cache_key_tag, f"user|{_CACHE_TAG}")
 
     def test_torch_tpu_without_spmd_safe_leaves_regions_unwrapped(self):
-        # spmd_safe is a private torch_tpu API: without it, regions compile
-        # with split collectives and the cache key keeps its tags.
+        # Without torch.tpu.distributed.spmd_safe, regions compile with split
+        # collectives and the cache key keeps its tags.
         with (
-            patch.dict(sys.modules, _torch_tpu_stubs()),
+            patch.object(torch, "tpu", _fake_tpu_module(), create=True),
             compiler_config.patch(cache_key_tag="user"),
         ):
             self.assertIsNone(TpuOOTPlatform().prepare_spmd_region_wrapper())
@@ -235,10 +228,13 @@ class TestTpuSpmdRegionWrapper(CustomTestCase):
 
     @unittest.skipUnless(importlib.util.find_spec("torch_tpu"), "requires torch_tpu")
     def test_wrapper_is_torch_tpu_spmd_safe(self):
-        from torch_tpu._internal.distributed.spmd_util import spmd_safe
+        import torch_tpu  # noqa: F401
 
         with compiler_config.patch(cache_key_tag=""):
-            self.assertIs(TpuOOTPlatform().prepare_spmd_region_wrapper(), spmd_safe)
+            self.assertIs(
+                TpuOOTPlatform().prepare_spmd_region_wrapper(),
+                torch.tpu.distributed.spmd_safe,
+            )
 
 
 class TestTpuFusionBarrier(CustomTestCase):
@@ -297,17 +293,36 @@ class TestWorkerRuntimePatches(CustomTestCase):
         # Ring attention merges replicated-token partials with logaddexp, which
         # torch_tpu has no kernel for (test_aten_fallbacks_tpu checks the kernel).
         from sglang_tpu import patches
-        from sglang_tpu.multimodal_gen import minimax_h3, rope, worker
+        from sglang_tpu.multimodal_gen import (
+            lingbot_video_moe,
+            noise,
+            qwen_image,
+            qwen_image21,
+            rope,
+            wan_animate_2,
+            worker,
+        )
+        from sglang_tpu.multimodal_gen.minimax_h3 import patches as minimax_h3
 
         with (
             patch.object(patches, "_register_aten_fallbacks") as aten_fallbacks,
             patch.object(rope, "install") as rope_install,
             patch.object(minimax_h3, "install") as minimax_h3_install,
+            patch.object(noise, "install") as noise_install,
+            patch.object(qwen_image21, "install") as qwen_image21_install,
+            patch.object(wan_animate_2, "install") as wan_animate_2_install,
+            patch.object(qwen_image, "install") as qwen_image_install,
+            patch.object(lingbot_video_moe, "install") as lingbot_install,
         ):
             worker.install_runtime_patches()
         aten_fallbacks.assert_called_once_with()
         rope_install.assert_called_once_with()
         minimax_h3_install.assert_called_once_with()
+        noise_install.assert_called_once_with()
+        qwen_image21_install.assert_called_once_with()
+        wan_animate_2_install.assert_called_once_with()
+        qwen_image_install.assert_called_once_with()
+        lingbot_install.assert_called_once_with()
 
 
 if __name__ == "__main__":

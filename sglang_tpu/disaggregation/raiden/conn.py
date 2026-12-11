@@ -72,6 +72,7 @@ from sglang_tpu.disaggregation.raiden.dram_offload_channel import DramOffloadCha
 from sglang_tpu.disaggregation.raiden.host_pool import (
     WINDOW_SLOTS_PER_FULL_SLOT,
     StagingAdmission,
+    has_heterogeneous_page_layouts,
     node_worker_rank,
     ranks_per_node,
     slot_host_bytes,
@@ -190,7 +191,9 @@ class RaidenKVManager(
     _stop_listener: Optional[threading.Event] = None
     _last_scheduler_drain = float("-inf")
     # Layout tag of the registered KV tensors, sent with every CHUNK and BLOCKS.
-    kv_layout: str = PER_LAYER_KV_LAYOUT
+    # Raiden wire tensor layout (per-layer / block-major / unified-swa), kept
+    # distinct from CommonKVManager.kv_layout (bootstrap DSV4 KV layout tag).
+    raiden_kv_layout: str = PER_LAYER_KV_LAYOUT
     # Shared-buffer Full+SWA pool when --enable-unified-memory is active.
     _unified_swa_pool: Optional[TpuUnifiedSWAKVPool] = None
     _seq_along_lane: bool = False
@@ -244,10 +247,14 @@ class RaidenKVManager(
         self.swa_raiden_endpoint: Optional[str] = None
         self._pipeline = None
         # Pipeline stages always transfer by named layer pools; a DP or TP
-        # decode opts in to consume from a pipeline prefill.
+        # decode opts in to consume from a pipeline prefill, and a
+        # tensor-parallel prefill with its decode to transfer that way too.
         self._pipeline_enabled = self.pp_size > 1 or (
-            disaggregation_mode == DisaggregationMode.DECODE
-            and tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()
+            tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()
+            and (
+                disaggregation_mode == DisaggregationMode.DECODE
+                or self.attn_tp_size > 1
+            )
         )
         self._pipeline_init_lock = threading.Lock()
         self._pipeline_messages = []
@@ -340,6 +347,7 @@ class RaidenKVManager(
         # age out rather than leaving with the room, because frames can
         # arrive after the room is cleared.
         self._aborted: Dict[int, float] = {}
+        self._cleared_rooms: Dict[int, float] = {}
         # Receiver plans of rooms the framework dropped while their push was
         # still in flight, by request id. Raiden cannot cancel a push and
         # keeps delivering into the plan, so the plan stays registered until
@@ -452,6 +460,27 @@ class RaidenKVManager(
 
     # ----- engine lifecycle -------------------------------------------------
 
+    def _resolve_rank_mapping(self, info) -> None:
+        """The common mapping, except for a decode on the pipeline transfer
+        whose prefill is a pipeline of tensor-parallel stages: it hears every
+        attention-TP rank of every stage, as it hears every stage of a
+        pipeline and every rank of a tensor-parallel prefill. Each rank holds
+        its heads' share of the stage's linear-attention state, and decode
+        rank 0 coordinates one transfer from all of them
+        (RaidenPoolTransfer.register_decode)."""
+        super()._resolve_rank_mapping(info)
+        if (
+            self._pipeline_enabled
+            and self.disaggregation_mode == DisaggregationMode.DECODE
+            and self.pp_size == 1
+            and info.pp_size > 1
+            and info.attn_tp_size > 1
+            and info.attn_cp_size == 1
+        ):
+            # Stage by stage within each rank (_setup_bootstrap_infos); the
+            # transfer orders its sources by the rank they announce.
+            info.target_tp_ranks = list(range(info.attn_tp_size))
+
     def set_kv_caches(self, kv_caches: RaidenKVCacheGroups) -> None:
         """Hand raiden the per-layer device KV tensors and build the engine.
 
@@ -467,7 +496,7 @@ class RaidenKVManager(
         self._draft_is_swa = kv_caches.draft_is_swa
         self._draft_swa_sidecar = kv_caches.draft_swa_sidecar
         self._seq_along_lane = kv_caches.seq_along_lane
-        self.kv_layout = (
+        self.raiden_kv_layout = (
             UNIFIED_SWA_KV_LAYOUT
             if self._unified_swa_pool is not None
             else kv_layout_of(self._kv_caches)
@@ -509,11 +538,10 @@ class RaidenKVManager(
                     "(--enable-unified-memory); disable pipeline parallelism and "
                     f"{tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.name}."
                 )
-            if self._state_kv_caches:
+            if self._state_kv_caches and not kv_caches.state_shards:
                 raise NotImplementedError(
-                    "Raiden pipeline transfer does not move GDN (linear-attention) "
-                    "state yet; serve hybrid linear-attention models without "
-                    "pipeline parallelism or "
+                    "Raiden pipeline transfer moves GDN (linear-attention) state "
+                    "only; serve other state without pipeline parallelism or "
                     f"{tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.name}."
                 )
             from sglang_tpu.disaggregation.raiden.pool_transfer import (
@@ -526,9 +554,18 @@ class RaidenKVManager(
             self.chunked_transfer = False
             with self._pipeline_init_lock:
                 self._pipeline = pipeline
-                for message in self._pipeline_messages:
-                    pipeline.on_message(message)
+                replayed = list(self._pipeline_messages)
                 self._pipeline_messages.clear()
+            for message in replayed:
+                pipeline.on_message(message)
+                if (
+                    message[0] == MessageTag.PIPELINE_REQ
+                    and self.pp_size > 1
+                    and self.disaggregation_mode == DisaggregationMode.PREFILL
+                ):
+                    self.finish_bootstrap_if_decode_requested(
+                        int(message[1]), allow_create=True
+                    )
             return
         # Full-attention KV moves piece by piece during the prefill. A hybrid
         # model's sliding-window pool holds only the last window, which is
@@ -561,9 +598,11 @@ class RaidenKVManager(
                 * self._swa_max_request_blocks()
             )
         engines = [(self._kv_caches, max_blocks)]
+        engine_names = ["full"]
         if self._swa_kv_caches:
             swa_max_blocks = self._swa_max_request_blocks()
             engines.append((self._swa_kv_caches, swa_max_blocks))
+            engine_names.append("swa")
         if self._draft_kv_caches:
             draft_max_blocks = (
                 self._swa_max_request_blocks()
@@ -571,11 +610,42 @@ class RaidenKVManager(
                 else self._max_request_blocks()
             )
             engines.append((self._draft_kv_caches, draft_max_blocks))
-        layers = split_staging_layers(
-            [len(t) for t, _ in engines], self._staging_layers_total
-        )
+            engine_names.append("draft")
+        # Bounded shared-layer staging (num_staging_layers < len(tensors)) is
+        # unsafe when an engine mixes buffers with different per-page layouts
+        # (e.g. DSV4.1 full KV/scale/indexer roots), because tpu_sync strides
+        # shared host buffers by host_block_id * layer_block_byte_size across
+        # concurrent sessions. Keep full per-layer host mirrors for
+        # heterogeneous engines and split SGLANG_TPU_RAIDEN_STAGING_LAYERS only
+        # across homogeneous ones.
+        homog_indices = []
+        hetero_engines = []
+        for i, (name, (tensors, _)) in enumerate(zip(engine_names, engines)):
+            if has_heterogeneous_page_layouts(tensors):
+                hetero_engines.append((name, len(tensors)))
+            else:
+                homog_indices.append(i)
+        if self._staging_layers_total > 0 and hetero_engines:
+            desc = ", ".join(f"{name} ({n} tensors)" for name, n in hetero_engines)
+            logger.warning(
+                "RaidenKVManager rank%d keeping full per-layer host staging "
+                "mirrors for heterogeneous engine(s) [%s] despite "
+                "SGLANG_TPU_RAIDEN_STAGING_LAYERS=%d; bounded shared-layer "
+                "staging requires uniform per-page layouts.",
+                self.attn_tp_rank,
+                desc,
+                self._staging_layers_total,
+            )
+        layers = [len(tensors) for tensors, _ in engines]
+        if homog_indices:
+            homog_layers = split_staging_layers(
+                [len(engines[i][0]) for i in homog_indices],
+                self._staging_layers_total,
+            )
+            for i, n in zip(homog_indices, homog_layers):
+                layers[i] = n
         if self._state_kv_caches:
-            # GDN state engines keep every layer.
+            # GDN/DSV4 state engines keep every layer.
             state_max_blocks = self._state_max_blocks
             engines.append((list(self._state_kv_caches), state_max_blocks))
             layers.append(len(self._state_kv_caches))
@@ -710,8 +780,9 @@ class RaidenKVManager(
     ) -> List[Tuple[int, int]]:
         """Size all engine staging pools within this rank's host-memory budget.
 
-        Each engine's slot cost is its host layer buffer count multiplied by
-        max_blocks and the widest layer's bytes per page.
+        Each engine's slot cost is ``slot_host_bytes(tensors, max_blocks,
+        num_layers)``: the per-layer sum for a full mirror, or ``num_layers``
+        times the widest layer's page for shared staging buffers.
 
         Fixed-slot engines receive the same number of slots. Dynamic staging
         assigns WINDOW_SLOTS_PER_FULL_SLOT slots to each remaining engine for
@@ -1201,6 +1272,23 @@ class RaidenKVManager(
         with self._state_lock:
             return room in self._aborted
 
+    def _mark_cleared_locked(self, room: int) -> None:
+        cleared = getattr(self, "_cleared_rooms", None)
+        if cleared is None:
+            return
+        now = time.monotonic()
+        cleared[room] = now
+        horizon = 4 * max(getattr(self, "waiting_timeout", 300.0) or 300.0, 150.0)
+        for r, at in list(cleared.items()):
+            if now - at > horizon:
+                del cleared[r]
+
+    def mark_room_cleared(self, room: int) -> None:
+        """Record that ``room`` is being cleared so a late PIPELINE_REQ cannot
+        resurrect its ``request_status`` entry after ``clear_status``."""
+        with self._state_lock:
+            self._mark_cleared_locked(room)
+
     def _fail_room_locked(
         self, room: int, reason: str, *, preserve_reason: bool = False
     ) -> None:
@@ -1405,7 +1493,9 @@ class RaidenKVManager(
         try:
             if not self._pipeline_enabled:
                 raise ValueError(
-                    "Raiden pipeline transfer requires a pipeline-parallel prefill"
+                    "Raiden pipeline transfer requires a pipeline-parallel prefill, "
+                    "or a tensor-parallel one with "
+                    f"{tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.name}"
                 )
             with self._pipeline_init_lock:
                 if self._pipeline is None:
@@ -1413,6 +1503,17 @@ class RaidenKVManager(
                     return
                 pipeline = self._pipeline
             pipeline.on_message(msg)
+            if (
+                msg[0] == MessageTag.PIPELINE_REQ
+                and self.pp_size > 1
+                and self.disaggregation_mode == DisaggregationMode.PREFILL
+            ):
+                # A stage's bootstrap queue reads the stages' consensus from
+                # PPConsensusStore (PP0) and never polls its sender. Publishing
+                # WaitingForInput as soon as PIPELINE_REQ arrives lets PP0 reach
+                # consensus without waiting for recv_reqs to hop through all PP
+                # stages to create RaidenKVSender on PP1..PP(N-1).
+                self.finish_bootstrap_if_decode_requested(room, allow_create=True)
         except Exception as error:
             with self._state_lock:
                 self._mark_aborted_locked(room)
@@ -1480,7 +1581,9 @@ class RaidenKVManager(
         self, state_indices: Optional[List]
     ) -> List[int]:
         """The committed state row/pages of the request's state slot."""
-        if self._state_engine is None:
+        if self._state_engine is None and not (
+            self._pipeline is not None and self._pipeline.moves_state
+        ):
             return []
         try:
             index = self.kv_args.state_types.index(self._state_type)

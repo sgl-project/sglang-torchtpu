@@ -110,6 +110,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_parallel,
     get_schedule,
+    get_spec,
 )
 from sglang.srt.utils import is_npu, is_tpu, rank_consensus_checker
 from sglang.srt.utils.device import async_d2h
@@ -470,6 +471,7 @@ class PrefillBootstrapQueue:
             self.scheduler.model_config.num_hidden_layers,
             window_tails=storage.retained_window_lengths(),
             draft_kv_ring=self.draft_kv_ring,
+            empty_draft_kv_ring=get_spec().speculative_dflash_draft_kv_ring,
         )
 
         kv_manager_class = get_kv_class(self.transfer_backend, KVClassType.MANAGER)
@@ -489,6 +491,12 @@ class PrefillBootstrapQueue:
         # tensors (no cross-process device pointers), so hand it the pool.
         if hasattr(kv_manager, "attach_kv_pool"):
             kv_manager.attach_kv_pool(self.token_to_kv_pool)
+        # A manager that reads each pool's page layout also takes the draft pool
+        # whose tensors set_kv_caches registers.
+        if hasattr(kv_manager, "attach_draft_kv_pool"):
+            kv_manager.attach_draft_kv_pool(
+                self.draft_token_to_kv_pool if transfer_draft_cache else None
+            )
         # Pass KV pool tensor refs to the manager for GPU gather (staging mode)
         if (
             envs.SGLANG_DISAGG_STAGING_BUFFER.get()
@@ -1895,15 +1903,16 @@ class SchedulerDisaggregationPrefillMixin:
                 state_ids = self.token_to_kv_pool_allocator.state_ids(
                     self.req_to_token_pool.state_sub_pool
                 )
-                return [
-                    state_ids.ids(
-                        self.req_to_token_pool.req_index_to_mamba_index_mapping[
-                            req.kv.req_pool_idx
-                        ]
+                mapping = self.req_to_token_pool.req_index_to_mamba_index_mapping
+                if mapping.device.type != "cpu" and state_ids.read_v2p is None:
+                    mapping_cpu = getattr(
+                        self.req_to_token_pool,
+                        "req_index_to_mamba_index_mapping_cpu",
+                        None,
                     )
-                    .cpu()
-                    .numpy()
-                ]
+                    if isinstance(mapping_cpu, torch.Tensor):
+                        mapping = mapping_cpu
+                return [state_ids.ids(mapping[req.kv.req_pool_idx]).cpu().numpy()]
 
             def _swa_payload(sub_pool=None):
                 storage = kv_storage_of(
@@ -1981,6 +1990,8 @@ class SchedulerDisaggregationPrefillMixin:
 
             def _draft_ring_payload():
                 ring = self.disagg_prefill_bootstrap_queue.draft_kv_ring
+                if ring is None:
+                    return None
                 return ring.transfer_rows(int(req.kv.req_pool_idx), seq_len)
 
             def _request_row_payload():

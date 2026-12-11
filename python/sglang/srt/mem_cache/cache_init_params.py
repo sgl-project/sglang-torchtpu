@@ -42,9 +42,13 @@ class CacheInitParams:
         default_factory=KvEventLoraNames
     )
     enable_session_radix_cache: bool = False
+    session_leaf_at_prompt_end: bool = False
+    session_release_evicted_leaf: bool = False
+    session_coverage_host_only: bool = False
 
     enable_mamba_extra_buffer: bool = False
     enable_mamba_extra_buffer_lazy: bool = False
+    request_mamba_only: bool = False
 
     pp_rank: int = 0
     pp_size: int = 1

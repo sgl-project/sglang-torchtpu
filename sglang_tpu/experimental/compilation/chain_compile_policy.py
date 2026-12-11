@@ -90,11 +90,18 @@ class TpuChainSpecDecodeCompilePolicyMixin(TpuSpecDecodeCompilePolicyMixin):
             self._eager_model_forward = self.owner.forward
             self._eager_logits_forward = self.owner.logits_processor.forward
         installed = super().install()
-        if installed and self.is_draft_worker and self.tracer == "direct":
-            # The shim's eager coordinator would launch the embedding, norms and fc
-            # op by op on every draft-rows and prompt-extend forward.
-            assert self.compiled_forward_shim is not None
-            self.compiled_forward_shim.fn = self._direct_compile_draft_forward()
+        if installed and self.is_draft_worker:
+            if self.tracer == "direct":
+                # The shim's eager coordinator would launch the embedding, norms and fc
+                # op by op on every draft-rows and prompt-extend forward.
+                assert self.compiled_forward_shim is not None
+                self.compiled_forward_shim.fn = self._direct_compile_draft_forward()
+            else:
+                # Commit's draft rows only read hidden_states; skip the compiled lm_head
+                # and vocabulary gather on TARGET_VERIFY, matching the direct tracer.
+                self.owner.logits_processor.forward = _skip_target_verify_logits(
+                    self.owner.logits_processor.forward
+                )
         return installed
 
     @property
@@ -540,3 +547,46 @@ def _hidden_only_logits(
     if aux_hidden_states is not None:
         hidden_states = pack_aux_hidden_states(aux_hidden_states)
     return LogitsProcessorOutput(next_token_logits=None, hidden_states=hidden_states)
+
+
+def _skip_target_verify_logits(
+    logits_forward: Callable[..., LogitsProcessorOutput],
+) -> Callable[..., LogitsProcessorOutput]:
+    """Wrap a draft logits_processor.forward to skip logits on TARGET_VERIFY.
+
+    Args:
+      logits_forward: Compiled logits_processor.forward used by DECODE and EXTEND.
+
+    Returns:
+      Wrapper returning only hidden states for TARGET_VERIFY (commit's draft rows)
+      and delegating all other modes to logits_forward.
+    """
+
+    # Skip __dict__ (_torchdynamo_orig_callable) so compiled callers keep the skip.
+    @functools.wraps(logits_forward, updated=())
+    def forward(
+        input_ids: torch.Tensor,
+        hidden_states: torch.Tensor,
+        lm_head: torch.nn.Module,
+        logits_metadata: Any,
+        aux_hidden_states: AuxHiddenStates | None = None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> LogitsProcessorOutput:
+        forward_mode = getattr(logits_metadata, "forward_mode", None)
+        fn = (
+            _hidden_only_logits
+            if forward_mode is not None and forward_mode.is_target_verify()
+            else logits_forward
+        )
+        return fn(
+            input_ids,
+            hidden_states,
+            lm_head,
+            logits_metadata,
+            aux_hidden_states,
+            *args,
+            **kwargs,
+        )
+
+    return forward

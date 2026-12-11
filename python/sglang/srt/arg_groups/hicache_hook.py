@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import (
@@ -15,6 +16,7 @@ from sglang.srt.arg_groups.model_override_base import (
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.platforms import current_platform
+from sglang.srt.speculative.spec_registry import supports_hicache_dcp
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +82,8 @@ def handle_hicache(server_args: Any):
         return
 
     validate_hicache_host_memory_mode(server_args)
+    validate_hicache_swa_fraction(server_args)
+    validate_hicache_state_ratio(server_args)
 
     if cfg.disaggregation_decode_host_receive_threshold < 1:
         # The shared host pool must match KV transfer's per-layer buffers.
@@ -150,10 +154,12 @@ def resolve_hicache_dcp_compatibility(server_args: Any):
         raise NotImplementedError(
             "HiCache L3 with DCP does not support buffer_only host memory."
         )
-    if cfg.speculative_algorithm not in (None, "DSPARK", "DFLASH"):
+    draft_supported = supports_hicache_dcp(cfg.speculative_algorithm, cfg)
+    if not draft_supported and not _dsa_mtp_packs_into_dcp_host(server_args):
         raise NotImplementedError(
             "HiCache with --dcp-size > 1 only supports DSPARK and DFLASH "
-            "speculative decoding."
+            "speculative decoding, or DSA MTP on ROCm; other draft-model host "
+            "pools have no DCP index translation."
         )
     if cfg.enable_lmcache:
         raise NotImplementedError(
@@ -180,6 +186,24 @@ def resolve_hicache_dcp_compatibility(server_args: Any):
         "the transfer boundary (dcp_size=%d).",
         cfg.dcp_size,
     )
+
+
+def _dsa_mtp_packs_into_dcp_host(server_args: Any) -> bool:
+    """A ROCm DSA MTP draft shards its KV like the DCP target, so it packs into
+    the target's host rows and shares their DCP translation.
+
+    Only an argument-level screen: `_build_hicache_draft_plan` picks packed or
+    sidecar from the draft runners and checks the draft pool's real layout."""
+    from sglang.srt.arg_groups.model_override_base import model_config_of
+    from sglang.srt.configs.model_config import dsa_draft_shards_under_dcp
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    cfg = resolving_view(server_args)
+    algo = SpeculativeAlgorithm.from_string(cfg.speculative_algorithm)
+    if not algo.is_eagle() or algo.is_eagle3():
+        return False
+    hf_config = model_config_of(server_args).hf_config
+    return dsa_draft_shards_under_dcp(hf_config, cfg.dcp_size)
 
 
 def resolve_hicache_key_scheme(server_args: Any):
@@ -395,6 +419,36 @@ def resolve_unified_memory_layout_io(server_args: Any):
         "pool's strided KV rows, switching to the page_first layout with the "
         "kernel io backend"
     )
+
+
+def validate_hicache_swa_fraction(server_args: Any):
+    cfg = resolving_view(server_args)
+    fraction = cfg.hicache_swa_fraction
+    if fraction is None:
+        return
+    if not 0 < fraction < 1:
+        raise ValueError("--hicache-swa-fraction must be in (0, 1).")
+    if cfg.hicache_size <= 0:
+        # --hicache-ratio sizes each host pool from its own device pool.
+        raise ValueError(
+            "--hicache-swa-fraction splits --hicache-size; pass --hicache-size."
+        )
+
+
+def validate_hicache_state_ratio(server_args: Any):
+    cfg = resolving_view(server_args)
+    ratio = cfg.hicache_state_ratio
+    if ratio is None:
+        return
+    if not (math.isfinite(ratio) and ratio > 0):
+        raise ValueError(
+            f"--hicache-state-ratio must be a finite number > 0, got {ratio}."
+        )
+    if cfg.hicache_size > 0:
+        raise ValueError(
+            "--hicache-state-ratio cannot be combined with --hicache-size "
+            "(which splits host memory by device bytes)."
+        )
 
 
 def validate_hicache_host_memory_mode(server_args: Any):

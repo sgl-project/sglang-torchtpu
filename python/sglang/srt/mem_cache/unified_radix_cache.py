@@ -249,6 +249,7 @@ class UnifiedRadixCache(BasePrefixCache):
         assert params.tree_slots is not None
         self.tree_components = params.tree_components
         self.enable_session_radix_cache = params.enable_session_radix_cache
+        self.session_leaf_at_prompt_end = params.session_leaf_at_prompt_end
         component_registry = COMPONENT_REGISTRY
         if params.component_registry_override:
             component_registry = {
@@ -277,6 +278,16 @@ class UnifiedRadixCache(BasePrefixCache):
                 "--enable-session-radix-cache"
             )
         if (
+            self.evicts_by_joint_lru
+            and envs.SGLANG_OPT_SWA_EVICT_STALE_WINDOWS_FIRST.get()
+        ):
+            # Joint eviction ranks windows by access time, not by their place in
+            # the SWA LRU list, so demoting a stale window would not evict it first.
+            raise ValueError(
+                "--radix-eviction-policy joint_lru does not support "
+                "SGLANG_OPT_SWA_EVICT_STALE_WINDOWS_FIRST"
+            )
+        if (
             params.eviction_policy.lower() == "state_cost"
             and TREE_STATE in families
             and params.enable_session_radix_cache
@@ -287,6 +298,9 @@ class UnifiedRadixCache(BasePrefixCache):
             )
         # Whether a slot keeps a prefix's recurrent state checkpoints.
         self.is_mamba_enabled = TREE_STATE in families
+        # The tree holds no Mamba state; the cache only frees each request's own slot.
+        self.request_mamba_only = params.request_mamba_only
+        assert not (self.request_mamba_only and self.is_mamba_enabled)
         # Whether the mamba extra (ping-pong) buffer is enabled.
         self.enable_mamba_extra_buffer = (
             params.enable_mamba_extra_buffer if self.is_mamba_enabled else False
@@ -1121,7 +1135,12 @@ class UnifiedRadixCache(BasePrefixCache):
             mamba_host_pool = self.host_pool_group.get_pool(PoolName.MAMBA)
             if mamba_host_pool is not None and mamba_host_pool.available_size() < 1:
                 self.evict_host(1, self.slot_id(TREE_STATE))
-            self.backup_node_for_write_back(node_id)
+            if not self.backup_node_for_write_back(node_id):
+                logger.warning(
+                    "write_back: Mamba checkpoint dropped without backup "
+                    "due to host memory pressure, node %d",
+                    node_id,
+                )
             result = self.tree_core.finish_mamba_state_eviction(node_id)
         elif result.swa_backup_node_id is not None:
             assert component_type in self.window_slots() and result.node_id is None
@@ -1275,6 +1294,8 @@ class UnifiedRadixCache(BasePrefixCache):
         takes another entry."""
         pending: list[NodeId] = []
         pending_tokens = 0
+        # Nodes whose device slots the queued copies read.
+        copied: set[NodeId] = set()
 
         def batch_need() -> int:
             return self._write_back_batch_tokens(
@@ -1289,6 +1310,7 @@ class UnifiedRadixCache(BasePrefixCache):
             nonlocal pending_tokens
             self._demote_backed_up(pending, tracker)
             pending_tokens = 0
+            copied.clear()
 
         self.tree_core.evict_device_start(ct, walk_quota)
         try:
@@ -1300,27 +1322,46 @@ class UnifiedRadixCache(BasePrefixCache):
                 if node_id is None:
                     if not made_progress:
                         break
-                elif pending and self.tree_core.is_backuped(node_id):
+                elif (
+                    pending
+                    and self.tree_core.is_backuped(node_id)
+                    and not self.tree_core.needs_incremental_component_backup(node_id)
+                ):
                     pending.append(node_id)
                     pending_tokens += self.tree_core.mark_write_back_queued(node_id)
                 else:
+                    if node_id in copied and self.tree_core.is_backuped(node_id):
+                        # Land the batch first: a demote frees slots its copies read.
+                        demote_queued()
                     backup_kv = self._evict_device_leaf(node_id, tracker)
                     if backup_kv is not None:
                         written = self._execute_and_commit_kv_backup(
                             backup_kv, write_back=True
                         )
-                        if written == 0 and pending:
+                        if written is None and pending:
                             # Make the queued victims host-evictable, as the
                             # per-victim walk would have by now, and retry once.
                             demote_queued()
                             written = self._execute_and_commit_kv_backup(
                                 backup_kv, write_back=True
                             )
-                        if written > 0:
+                        if written is not None:
                             pending.append(node_id)
+                            receipt = self.ongoing_write_through.get(node_id)
+                            publish = (
+                                receipt.publish_node_ids if receipt is not None else ()
+                            )
+                            copied.update(publish)
                             pending_tokens += self.tree_core.mark_write_back_queued(
+                                node_id, publish
+                            )
+                        elif self.tree_core.is_backuped(node_id):
+                            # Keep host KV even if the component state can't be saved.
+                            self._demote(node_id, tracker)
+                            logger.warning(
+                                "write_back: device-only component state dropped "
+                                "without backup due to host memory pressure, node %d",
                                 node_id,
-                                self.ongoing_write_through[node_id].publish_node_ids,
                             )
                         elif self._drop_subtree_no_host(node_id, tracker):
                             logger.warning(
@@ -1410,9 +1451,15 @@ class UnifiedRadixCache(BasePrefixCache):
         if backup_kv is None:
             return
         written = self._execute_and_commit_kv_backup(backup_kv, write_back=True)
-        if written > 0:
+        if written is not None:
             self.writing_check(write_back=True)
             self._demote(node_id, tracker)
+        elif self.tree_core.is_backuped(node_id):
+            self._demote(node_id, tracker)
+            logger.warning(
+                "write_back: component state dropped without host backup, node %d",
+                node_id,
+            )
         elif self._drop_subtree_no_host(node_id, tracker):
             logger.warning(
                 "write_back: KV subtree dropped without backup "
@@ -1661,6 +1708,11 @@ class UnifiedRadixCache(BasePrefixCache):
             return
         for comp in self._components_tuple:
             comp.cleanup_after_caching_req(req, is_finished=True)
+        self._release_request_mamba(req)
+
+    def _release_request_mamba(self, req: Req) -> None:
+        if self.request_mamba_only and req.kv.holds_mamba:
+            self.token_to_kv_pool_allocator.state.release(self.req_to_token_pool, req)
 
     def defer_chunk_checkpoint(self, req: Req) -> bool:
         # A chunk insert hands the tree the SWA window below the chunk end, which
@@ -1702,6 +1754,12 @@ class UnifiedRadixCache(BasePrefixCache):
     def checkpoint_into_tree(self, req: Req, *, up_to: int, **kwargs) -> None:
         """Insert ``[cache_protected_len, up_to)`` of the request's record and
         move its tree lock onto the node the insert ended on."""
+        is_finished = req.finished()
+        self._checkpoint_into_tree(req, up_to=up_to, **kwargs)
+        if is_finished:
+            self._release_request_mamba(req)
+
+    def _checkpoint_into_tree(self, req: Req, *, up_to: int, **kwargs) -> None:
         # A finished request hands its component state (mamba) to the tree
         # instead of forking it, and the tree frees what the request still held.
         is_finished = req.finished()
@@ -1886,8 +1944,43 @@ class UnifiedRadixCache(BasePrefixCache):
 
             if not isinstance(req.finished_reason, FINISH_ABORT):
                 self.session_refs.register_session_ref(
-                    req, leaf=result.last_device_node
+                    req,
+                    leaf=self.finished_session_leaf(
+                        result.last_device_node, len(prompt_key)
+                    ),
                 )
+
+        # After the last prefill chunk, decode retires the request's own window, so
+        # the rest of the forward must enter the tree now to keep a window at its end.
+        if (
+            not is_finished
+            and result.swa_branch_inserted
+            and effective_cache_len < len(token_ids)
+            and up_to >= len(req.origin_input_ids)
+        ):
+            self.checkpoint_into_tree(req, up_to=up_to, **kwargs)
+
+    def finished_session_leaf(self, last_node: NodeId, prompt_len: int) -> NodeId:
+        """The node a finished request registers as its session's leaf: the end of its
+        inserted path, or with session_leaf_at_prompt_end the deepest node on that path
+        ending at or below `prompt_len` (key tokens, page-aligned). The prompt end is
+        where the session's next turn continues: the client resends the assistant turn
+        as re-rendered text, which diverges from the cached output tokens."""
+        if not self.session_leaf_at_prompt_end:
+            return last_node
+        core = self.tree_core
+        path = []
+        node = core.node_by_id(last_node)
+        while node is not None and node is not core.root_node:
+            path.append(node)
+            node = node.parent
+        best, end = core.root_node, 0
+        for node in reversed(path):
+            end += len(node.key)
+            if end > prompt_len:
+                break
+            best = node
+        return best.id
 
     @rank_consensus(same_params=["req.rid"])
     def advance_unpublished_req(self, req: Req) -> None:
@@ -2291,7 +2384,7 @@ class UnifiedRadixCache(BasePrefixCache):
         written = self._execute_and_commit_kv_backup(
             BackupKV(node_ids=[node_id]), write_back=True
         )
-        if written == 0:
+        if written is None:
             return False
         self.writing_check(write_back=True)
         return True
@@ -2314,8 +2407,8 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def _execute_and_commit_kv_backup(
         self, action: BackupKV, write_back: bool = False
-    ) -> int:
-        """Run a backup action top-down, stopping at the first failed backup."""
+    ) -> Optional[int]:
+        """Full-KV tokens queued (0 is success); None if no host copy was queued."""
         if self.buffer_pipeline is not None:
             # Buffer mode bypasses the host-backup contiguity below: nothing
             # is ever host-backuped here. Contiguity comes from end-to-end
@@ -2323,7 +2416,7 @@ class UnifiedRadixCache(BasePrefixCache):
             # and every pipeline stage drains in order).
             for node_id in action.node_ids:
                 self.buffer_pipeline.enqueue_backup_intent(node_id)
-            return 0
+            return None
         written = 0
         for node_id in action.node_ids:
             device_value, comp_xfers = self.tree_core.build_backup_spec(node_id)
@@ -2336,7 +2429,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 node_id, device_value, comp_xfers, sidecar_xfers
             )
             if host_indices is None:
-                return 0
+                return None
             self.tree_core.commit_backup(node_id, host_indices, comp_xfers)
             lock_params = None
             if not write_back:
@@ -4864,7 +4957,8 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
     def supports_mamba(self) -> bool:
-        return self.is_mamba_enabled
+        # A request-only cache still owns the requests' Mamba slot lifecycle.
+        return self.is_mamba_enabled or self.request_mamba_only
 
     # ---- Session radix cache API (delegates to composed UnifiedSessionRefTracker) ----
 
@@ -4945,6 +5039,8 @@ class UnifiedRadixCache(BasePrefixCache):
         return self.tree_core.all_values_flatten()
 
     def all_mamba_values_flatten(self) -> torch.Tensor:
+        if not self.is_mamba_enabled:
+            return torch.empty((0,), dtype=torch.int64)
         return self.tree_core.all_mamba_values_flatten()
 
     def available_and_evictable_str(self) -> str:

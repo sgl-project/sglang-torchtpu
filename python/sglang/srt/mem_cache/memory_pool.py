@@ -60,6 +60,7 @@ except ImportError:
     store_cache = None
 from sglang.kernels.ops.kvcache.mla_buffer import (
     get_mla_kv_buffer_triton,
+    set_mla_kv_buffer_cast_triton,
     set_mla_kv_buffer_dcp_sharded_triton,
     set_mla_kv_buffer_triton,
     set_mla_kv_buffer_triton_fp8_quant,
@@ -897,13 +898,13 @@ class MambaPool:
                             raise ValueError(
                                 f"spec-verify ring length must be a power of two, got {L}"
                             )
-                        if (
-                            speculative_num_draft_tokens is not None
-                            and L < 2 * speculative_num_draft_tokens
-                        ):
+                        # Fold-every-commit restarts at offset zero, so needs one window.
+                        min_ring_len = (speculative_num_draft_tokens or 0) * (
+                            1 if self.replayssm_spec_fold else 2
+                        )
+                        if L < min_ring_len:
                             raise ValueError(
-                                f"spec-verify ring too small: {L} < "
-                                f"2 * {speculative_num_draft_tokens} (early-flush margin)"
+                                f"spec-verify ring too small: {L} < {min_ring_len}"
                             )
                     replayssm_rawv = torch.zeros(
                         size=(num_mamba_layers, num_slots, hv, record_len, v_dim),
@@ -1641,6 +1642,9 @@ class HybridReqToTokenPool(ReqToTokenPool):
         self.req_index_to_mamba_index_mapping: torch.Tensor = torch.zeros(
             req_pool_size, dtype=torch.int32, device=self.device
         )
+        self.req_index_to_mamba_index_mapping_cpu: torch.Tensor = torch.zeros(
+            req_pool_size, dtype=torch.int32, device="cpu"
+        )
         # Compile the fixed-shape mapping write now rather than at serving time.
         self._write_mamba_index_mapping([], None)
         if enable_mamba_extra_buffer:
@@ -1684,6 +1688,9 @@ class HybridReqToTokenPool(ReqToTokenPool):
             speculative_eagle_topk=speculative_eagle_topk,
         )
         clone.req_index_to_mamba_index_mapping = self.req_index_to_mamba_index_mapping
+        clone.req_index_to_mamba_index_mapping_cpu = (
+            self.req_index_to_mamba_index_mapping_cpu
+        )
         if enable_mamba_extra_buffer:
             clone.req_index_to_mamba_ping_pong_track_buffer_mapping = (
                 self.req_index_to_mamba_ping_pong_track_buffer_mapping
@@ -1747,7 +1754,10 @@ class HybridReqToTokenPool(ReqToTokenPool):
         from sglang.srt.mem_cache.kv.state_storage import write_mamba_index_mapping
 
         write_mamba_index_mapping(
-            self.req_index_to_mamba_index_mapping, rows, mamba_indices
+            self.req_index_to_mamba_index_mapping,
+            rows,
+            mamba_indices,
+            cpu_mapping=self.req_index_to_mamba_index_mapping_cpu,
         )
 
     def get_mamba_indices(self, req_indices: torch.Tensor) -> torch.Tensor:
@@ -1818,6 +1828,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
         super().clear()
         self.state.clear()
         self.req_index_to_mamba_index_mapping.zero_()
+        self.req_index_to_mamba_index_mapping_cpu.zero_()
         if self.enable_mamba_extra_buffer:
             self.req_index_to_mamba_ping_pong_track_buffer_mapping.zero_()
 
@@ -2007,6 +2018,11 @@ class KvBufferDesc:
         return (page_size // self.tokens_per_row) * self.row_bytes
 
 
+# KV pool layouts (KVCache.kv_pool_layout).
+LAYER_MAJOR = "layer_major"
+BLOCK_MAJOR = "block_major"
+
+
 class KVCache(abc.ABC):
     layer_shard_enabled: bool = False
     post_capture_active: bool = False
@@ -2028,6 +2044,13 @@ class KVCache(abc.ABC):
     # A draft pool whose rows are the target's sliding-window ids
     # (SGLANG_ROCM_ENABLE_DFLASH_SWA_DRAFT_KV), not its full-attention ids.
     follows_target_swa_ids: bool = False
+
+    def kv_pool_layout(self) -> str:
+        """How the pool holds its layers: ``LAYER_MAJOR``, a buffer per layer;
+        or ``BLOCK_MAJOR``, page buffers of ``[num_blocks, layer_num, *page]``
+        whose rows each hold one page of every layer. A pool of sub-pools
+        (SWA, hybrid) answers for itself, not for its sub-pools."""
+        return LAYER_MAJOR
 
     @abc.abstractmethod
     def __init__(
@@ -4406,6 +4429,7 @@ class HybridLinearKVPool(KVCache):
         max_running_requests: Optional[int] = None,
         skip_topk_layers: Optional[List[bool]] = None,
         kv_scale_ue8m0: bool = False,
+        fp8_cast_on_write: bool = False,
         start_layer: Optional[int] = None,
         full_kv_pool_class: Optional[type] = None,
         quant_method=None,
@@ -4526,6 +4550,7 @@ class HybridLinearKVPool(KVCache):
                     max_running_requests=max_running_requests,
                     skip_topk_layers=skip_topk_layers,
                     kv_scale_ue8m0=kv_scale_ue8m0,
+                    fp8_cast_on_write=fp8_cast_on_write,
                     **hisparse_kwargs,
                     use_fp4_indexer=use_fp4_indexer,
                 )
@@ -5046,6 +5071,7 @@ def _prefix_valid_mla_write_loc(loc_2d, commit_lens, cache_k_nope):
 class MLATokenToKVPool(KVCache, MLAKVView):
     # fp8_ds_mla tile scales rounded up to powers of two (Kimi-K3.1)
     kv_scale_ue8m0 = False
+    fp8_cast_on_write = False
 
     def __init__(
         self,
@@ -5329,6 +5355,23 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             # NoPE bytes are [FP8 values | one FP32 scale per 128 values].
             # RoPE bytes contain the raw BF16 tail and may have zero width.
             self._scatter_mla_rows(dst_buffer, loc, cache_k_nope_fp8, cache_k_rope_fp8)
+        elif (
+            self.fp8_cast_on_write
+            and cache_k_nope.dtype == torch.bfloat16
+            and cache_k_rope is not None
+            and cache_k_rope.dtype == torch.bfloat16
+            and cache_k_rope.numel() > 0
+        ):
+            world = self._write_loc_dcp_span
+            rank = get_parallel().attn_dcp_rank if world > 1 else 0
+            set_mla_kv_buffer_cast_triton(
+                dst_buffer.view(self.dtype),
+                loc,
+                cache_k_nope,
+                cache_k_rope,
+                dcp_world_size=world,
+                dcp_rank=rank,
+            )
         else:
             if cache_k_nope.dtype != self.dtype:
                 cache_k_nope = cache_k_nope.to(self.dtype)
@@ -5669,6 +5712,7 @@ class DSATokenToKVPool(MLATokenToKVPool):
         skip_topk_layers: Optional[List[bool]] = None,
         dcp_replicated: bool = False,
         kv_scale_ue8m0: bool = False,
+        fp8_cast_on_write: bool = False,
         use_fp4_indexer: bool = False,
     ):
         override_dim = (
@@ -5691,6 +5735,13 @@ class DSATokenToKVPool(MLATokenToKVPool):
             dcp_replicated=dcp_replicated,
         )
         self.kv_scale_ue8m0 = kv_scale_ue8m0
+        # Only the raw fp8 layout (no fp8_ds_mla tiles) casts on write.
+        self.fp8_cast_on_write = (
+            fp8_cast_on_write
+            and _is_cuda
+            and dtype == torch.float8_e4m3fn
+            and not self.dsa_kv_cache_store_fp8
+        )
         # self.index_k_dtype = torch.float8_e4m3fn
         # self.index_k_scale_dtype = torch.float32
         self.index_head_dim = index_head_dim

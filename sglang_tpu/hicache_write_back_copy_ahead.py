@@ -244,8 +244,8 @@ class WriteBackCopyAhead:
         self, *, core: UnifiedTreeCore, budget: int, window: set[int]
     ) -> None:
         full = self._cache.components[BASE_COMPONENT_TYPE]
-        full._ensure_eviction_strategy()
-        priority = full.session_ref_eviction_strategy
+        # The device walk's key, which skips session coverage when it is host-only.
+        priority = full._device_eviction_key
         heap = [(priority(n), n) for n in core.evictable_device_leaves]
         heapq.heapify(heap)
         taken: set[int] = set()
@@ -336,7 +336,7 @@ class WriteBackCopyAhead:
             written = cache._execute_and_commit_kv_backup(
                 BackupKV(node_ids=[node.id]), write_back=False
             )
-            if written <= 0:
+            if written is None:
                 return
             self._pending[node.id] = written
             self._inflight_tokens[swa] += written
@@ -561,7 +561,7 @@ def install(cache_cls: Optional[type] = None) -> None:
         written = self._execute_and_commit_kv_backup(
             BackupKV(node_ids=[node_id]), write_back=True
         )
-        if written == 0:
+        if written is None:
             return False
         copy_ahead.wait_for_acks()
         return True

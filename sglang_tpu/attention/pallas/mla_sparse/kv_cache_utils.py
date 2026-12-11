@@ -530,6 +530,7 @@ def update_sparse_mla_kv_cache_dcp(
     rope_spec: SparseMLAKVCacheSpec,
     dcp_size: int,
     interleave_size: int,
+    write_rope: bool = True,
 ) -> tuple[jax.Array, jax.Array]:
     """Scatter this step's MLA latents into a DCP position-sharded cache.
 
@@ -570,11 +571,19 @@ def update_sparse_mla_kv_cache_dcp(
       dcp_rank: i32 scalar, this shard's DCP index.
       nope_spec, rope_spec: layout descriptors the shards were allocated from.
       dcp_size, interleave_size: the shard layout.
+      write_rope: as in `update_sparse_mla_kv_cache`.
 
     Returns:
       The updated (nope, rope) shards, same shapes/dtypes as the inputs.
     """
-    _check_inputs(kv_cache_nope, kv_cache_rope, kv_c_normed, nope_spec, rope_spec)
+    _check_inputs(
+        kv_cache_nope,
+        kv_cache_rope,
+        kv_c_normed,
+        nope_spec,
+        rope_spec,
+        check_rope_shape=write_rope,
+    )
     page, slot = _get_dcp_page_and_slot(
         kv_c_normed.shape[0],
         seq_lens,
@@ -594,6 +603,7 @@ def update_sparse_mla_kv_cache_dcp(
         slot,
         nope_spec,
         rope_spec,
+        write_rope=write_rope,
     )
 
 
@@ -649,7 +659,34 @@ def _get_dcp_page_and_slot(
     """This rank's (page, slot) per token; `OOB_PAGE` for rows it does not own."""
     # `_check_inputs` asserts it equal to the rope page size, so one
     # (page, slot) addresses both caches.
-    page_size = nope_spec.page_size
+    return get_dcp_page_and_slot(
+        num_tokens,
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        dcp_rank,
+        page_size=nope_spec.page_size,
+        num_pages=nope_spec.num_pages,
+        dcp_size=dcp_size,
+        interleave_size=interleave_size,
+    )
+
+
+def get_dcp_page_and_slot(
+    num_tokens: int,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    dcp_rank: jax.Array,
+    *,
+    page_size: int,
+    num_pages: int,
+    dcp_size: int,
+    interleave_size: int,
+) -> tuple[jax.Array, jax.Array]:
+    """This rank's (page, slot) per token in a DCP shard of ``num_pages`` pages
+    of ``page_size`` tokens; `OOB_PAGE` for rows it does not own. Every
+    page-striped cache (latents, DSA index keys) places a token by this rule."""
     if interleave_size % WORD_BYTES:
         raise ValueError(
             f"interleave_size={interleave_size} must be a multiple of "
@@ -676,7 +713,7 @@ def _get_dcp_page_and_slot(
 
     # Virtual ordinal -> physical block in this rank's own shard, exactly as
     # the DCP readers resolve it.
-    local_block_tables = jnp.mod(block_tables, jnp.int32(nope_spec.num_pages)).reshape(
+    local_block_tables = jnp.mod(block_tables, jnp.int32(num_pages)).reshape(
         seq_lens.shape[0], -1
     )
     max_pages_per_seq = local_block_tables.shape[1]

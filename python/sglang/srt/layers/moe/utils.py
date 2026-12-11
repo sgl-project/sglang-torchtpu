@@ -757,18 +757,16 @@ def get_moe_ascend_ops_config() -> AscendOpsConfig:
     return moe.moe_ascend_ops_config
 
 
+# Pure for the same reason as get_moe_a2a_backend above: a dense model never
+# runs initialize_moe_config, so its first read can be inside a traced forward.
 def is_tbo_enabled() -> bool:
-    moe = get_flags().moe
-    if moe.tbo_enabled is None:
-        moe.tbo_enabled = False
-    return moe.tbo_enabled
+    enabled = get_flags().moe.tbo_enabled
+    return False if enabled is None else enabled
 
 
 def is_sbo_enabled() -> bool:
-    moe = get_flags().moe
-    if moe.sbo_enabled is None:
-        moe.sbo_enabled = False
-    return moe.sbo_enabled
+    enabled = get_flags().moe.sbo_enabled
+    return False if enabled is None else enabled
 
 
 def is_deepep_class_backend() -> bool:

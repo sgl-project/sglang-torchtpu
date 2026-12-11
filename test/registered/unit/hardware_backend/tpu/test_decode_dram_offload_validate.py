@@ -9,8 +9,10 @@ reason. A setting that silently runs without the offload fails here.
 import functools
 import sys
 import unittest
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
+
+from parameterized import parameterized
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -70,6 +72,103 @@ def _broken(path, value):
     return engine
 
 
+class TestRegisteredHostTransport(CustomTestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(startup_validation._host_transports))
+        self.transport = startup_validation.HostTransport("test-dma", 1, ("SHARED_KV",))
+        startup_validation.register_host_transport("test-transport", self.transport)
+        self.engine = supported_engine()
+        self.engine.scheduler.server_args.disaggregation_transfer_backend = (
+            "test-transport"
+        )
+        self.engine.memory.hicache_io_backend = "test-dma"
+        self.engine.missing_api = ["Raiden-only host read API"]
+        self.engine.scheduler.spec_algorithm = SimpleNamespace(
+            name="SHARED_KV",
+            is_none=lambda: False,
+            supports_pd_decode_swa_hicache=lambda: True,
+        )
+        from sglang.srt.speculative.base_spec_worker import HiCacheDraftPlan
+
+        self.engine.scheduler.draft_worker = SimpleNamespace(
+            hicache_draft_plan=HiCacheDraftPlan()
+        )
+
+    @parameterized.expand(["prefill", "decode"])
+    def test_registered_shared_target_algorithm(self, role):
+        validate_engine_as(self.engine, role=role)
+
+    @parameterized.expand(["prefill", "decode"])
+    def test_threshold_is_optional_and_scoped_to_the_selected_transport(self, role):
+        self.engine.disagg.disaggregation_decode_host_receive_threshold = 0.25
+        with self.assertRaisesRegex(
+            startup_validation.UnsupportedDramOffloadConfig, "host-receive-threshold 1"
+        ):
+            validate_engine_as(self.engine, role=role)
+
+        startup_validation.register_host_transport(
+            "unrestricted", startup_validation.HostTransport("test-dma")
+        )
+        for backend, io_backend in (("unrestricted", "test-dma"), ("raiden", "raiden")):
+            with self.subTest(backend=backend):
+                engine = supported_engine()
+                engine.scheduler.server_args.disaggregation_transfer_backend = backend
+                engine.memory.hicache_io_backend = io_backend
+                engine.disagg.disaggregation_decode_host_receive_threshold = 0.25
+                validate_engine_as(engine, role=role)
+
+    def test_registration_is_idempotent_and_conflicts_are_rejected(self):
+        startup_validation.register_host_transport("test-transport", self.transport)
+        with self.assertRaisesRegex(ValueError, "conflicting"):
+            startup_validation.register_host_transport(
+                "test-transport", startup_validation.HostTransport("other")
+            )
+
+    @parameterized.expand(
+        [
+            (
+                "memory.hicache_io_backend",
+                "other",
+                "--hicache-io-backend must be test-dma",
+            ),
+            (
+                "disagg.disaggregation_decode_host_receive_threshold",
+                0.5,
+                "host-receive-threshold 1",
+            ),
+            ("scheduler.spec_algorithm.name", "OTHER", "speculative decoding"),
+            (
+                "scheduler.spec_algorithm.supports_pd_decode_swa_hicache",
+                lambda: False,
+                "speculative decoding",
+            ),
+            ("scheduler.draft_worker", None, "draft sidecars"),
+        ]
+    )
+    def test_unsupported_combination(self, path, value, reason):
+        *parents, name = path.split(".")
+        setattr(functools.reduce(getattr, parents, self.engine), name, value)
+        with self.assertRaisesRegex(
+            startup_validation.UnsupportedDramOffloadConfig, reason
+        ):
+            validate_engine_as(self.engine, role="decode")
+
+    @parameterized.expand(["sidecar", "packed", "fused"])
+    def test_refuses_a_separate_draft_cache(self, mode):
+        from sglang.srt.speculative.base_spec_worker import (
+            HiCacheDraftMode,
+            HiCacheDraftPlan,
+        )
+
+        self.engine.scheduler.draft_worker.hicache_draft_plan = HiCacheDraftPlan(
+            mode=HiCacheDraftMode(mode)
+        )
+        with self.assertRaisesRegex(
+            startup_validation.UnsupportedDramOffloadConfig, "draft sidecars"
+        ):
+            validate_engine_as(self.engine, role="decode")
+
+
 class TestEngineRefusals(CustomTestCase):
     def test_supported_engine_starts_on_both_roles_and_both_write_policies(self):
         for role in ("prefill", "decode"):
@@ -111,6 +210,22 @@ class TestEngineRefusals(CustomTestCase):
                 "SGLANG_RAIDEN_PIPELINE_TRANSFER",
             ):
                 validate_engine_as(engine, role="decode")
+
+
+class TestPatchActivation(CustomTestCase):
+    def test_plugin_switch_controls_backend_patch_installation(self):
+        from sglang_tpu import patches
+
+        for enabled in (False, True):
+            with (
+                self.subTest(enabled=enabled),
+                SWITCH.override(enabled),
+                patch(
+                    "sglang_tpu.disaggregation.decode_dram_offload.dram_offload_hooks.install"
+                ) as install,
+            ):
+                patches._patch_prefill_kv_offload_to_decode_dram()
+                self.assertEqual(install.call_count, int(enabled))
 
 
 class TestHybridModels(CustomTestCase):
@@ -183,6 +298,20 @@ class TestTpuSyncHostApi(CustomTestCase):
 
 
 class TestEngineRefusalsExtra(CustomTestCase):
+    def test_unknown_transport_keeps_the_io_and_native_api_refusals(self):
+        engine = supported_engine()
+        engine.scheduler.server_args.disaggregation_transfer_backend = "unknown"
+        engine.memory.hicache_io_backend = "kernel"
+        engine.missing_api = ["register_read(source=)"]
+        with self.assertRaises(startup_validation.UnsupportedDramOffloadConfig) as exc:
+            validate_engine_as(engine)
+        self.assertIn(
+            "--disaggregation-transfer-backend must be raiden; "
+            "--hicache-io-backend must be raiden; "
+            "the installed tpu-sync has no host-to-host read API (missing register_read(source=))",
+            str(exc.exception),
+        )
+
     def test_every_problem_is_reported_at_once(self):
         engine = supported_engine()
         engine.memory.enable_unified_memory = True

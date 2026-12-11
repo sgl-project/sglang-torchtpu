@@ -139,6 +139,31 @@ class TestPipelineParallelValidation(CustomTestCase):
         _apply(args)
         self.assertEqual(args.pp_async_batch_depth, 0)
 
+    def test_buffered_handoff_defaults_to_async_batch_depth_one(self):
+        """The buffered hand-off runs at depth 1 like the wave unless asked;
+        deeper loops measured slower on GPT-OSS-120B PP8 prefill."""
+        with envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(True):
+            for pp in (8, 4, 2):
+                with self.subTest(pp=pp):
+                    args = _args(pp_size=pp, tp_size=1, enable_torch_compile=True)
+                    _apply(args)
+                    self.assertEqual(resolution_result(args, "pp_async_batch_depth"), 1)
+
+    def test_buffered_keeps_an_explicit_async_batch_depth(self):
+        with envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(True):
+            for depth in (1, 2, 6):
+                with self.subTest(depth=depth):
+                    args = _args(
+                        pp_size=8,
+                        tp_size=1,
+                        enable_torch_compile=True,
+                        pp_async_batch_depth=depth,
+                    )
+                    _apply(args)
+                    self.assertEqual(
+                        resolution_result(args, "pp_async_batch_depth"), depth
+                    )
+
     def test_pipeline_validation_honors_prior_resolution(self):
         args = _args(enable_torch_compile=True)
         declare_resolution(args, "test.pipeline", pp_size=8)
@@ -174,9 +199,24 @@ class TestPipelineParallelValidation(CustomTestCase):
                 )
                 prepare_tpu_env.assert_called_once_with(16, setup_slicebuilder=True)
 
+    def test_accepts_tensor_parallel_quad_stages(self):
+        for ep_size in (1, 4):
+            with self.subTest(ep_size=ep_size):
+                prepare_tpu_env = _apply(
+                    _args(
+                        pp_size=2,
+                        tp_size=4,
+                        ep_size=ep_size,
+                        enable_torch_compile=True,
+                    )
+                )
+                prepare_tpu_env.assert_called_once_with(8, setup_slicebuilder=True)
+
     def test_rejects_unsupported_tensor_parallel_stages(self):
         for overrides in (
-            dict(tp_size=4),
+            dict(tp_size=8),
+            dict(tp_size=4, ep_size=2),
+            dict(tp_size=4, attn_dp_size=2),
             dict(tp_size=2, attn_dp_size=2),
             dict(tp_size=2, ep_size=4),
         ):
@@ -320,10 +360,14 @@ class TestEagle3PipelineParallelCompat(CustomTestCase):
             envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
             envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
         ):
-            # Core's DFlash worker builds its draft on every stage.
-            with self.assertRaisesRegex(AssertionError, "only supports EAGLE"):
+            # Core now admits DFLASH PP prefill directly and rejects non-prefill.
+            check_pipeline_parallel_compat(
+                core_check_pipeline_parallel_compat, _compat_cfg(**cfg)
+            )
+            with self.assertRaisesRegex(AssertionError, "disaggregation-mode=prefill"):
                 check_pipeline_parallel_compat(
-                    core_check_pipeline_parallel_compat, _compat_cfg(**cfg)
+                    core_check_pipeline_parallel_compat,
+                    _compat_cfg(**{**cfg, "disaggregation_mode": "null"}),
                 )
 
     def test_stage_without_draft_skips_spec_op_precompile(self):

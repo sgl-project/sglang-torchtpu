@@ -32,7 +32,19 @@ _DYNAMIC_COMPILE_TARGETS: list[tuple[str, str]] = [
     ),
 ]
 
+_XGRAMMAR_DYNAMIC_COMPILE_TARGETS: list[tuple[str, str]] = [
+    (
+        "xgrammar.kernels.apply_token_bitmask_inplace_torch_compile",
+        "apply_token_bitmask_inplace_kernel_no_indices_torch_compile",
+    ),
+    (
+        "xgrammar.kernels.apply_token_bitmask_inplace_torch_compile",
+        "apply_token_bitmask_inplace_kernel_indices_torch_compile",
+    ),
+]
+
 _dynamic_compile_unwrapped = False
+_xgrammar_compile_unwrapped = False
 
 # Important TPU env vars logged at the end of ``_prepare_tpu_env`` so
 # multi-process / multi-host init issues are diagnosable from a single line.
@@ -58,10 +70,11 @@ def _configure_eager_mode() -> None:
     # steps, so per-step recompiles are cheap and overlap execution. DEFER_AND_FUSE
     # instead fuses a variable-size batch of pending ops into one graph per
     # materialization.
-    from torch_tpu._internal import execution_mode
+    import torch
+    import torch_tpu  # noqa: F401
 
     mode_name = envs.SGLANG_TPU_EAGER_MODE.get()
-    execution_mode.eager_mode = getattr(execution_mode.EagerMode, mode_name)
+    torch.tpu.eager_mode = getattr(torch.tpu.EagerMode, mode_name)
     logger.info("TorchTPU eager mode set to %s.", mode_name)
 
 
@@ -103,7 +116,26 @@ def _unwrap_dynamic_compile_fns() -> None:
         return
     _dynamic_compile_unwrapped = True
 
-    for module_path, fn_name in _DYNAMIC_COMPILE_TARGETS:
+    _unwrap_compile_targets(_DYNAMIC_COMPILE_TARGETS)
+
+
+def _unwrap_xgrammar_compile_fns() -> None:
+    """Why: XGrammar's dynamic=True mask kernels are rejected by TorchTPU.
+
+    How: unwrap their pure Torch bodies once, from apply_tpu_patches, whichever
+         sampler backend the server builds.
+    Upstream PR or issue: not filed yet (XGrammar TorchTPU mask compatibility).
+    Remove when: XGrammar provides a masking backend compatible with TorchTPU.
+    """
+    global _xgrammar_compile_unwrapped
+    if _xgrammar_compile_unwrapped:
+        return
+    _unwrap_compile_targets(_XGRAMMAR_DYNAMIC_COMPILE_TARGETS)
+    _xgrammar_compile_unwrapped = True
+
+
+def _unwrap_compile_targets(targets: Sequence[tuple[str, str]]) -> None:
+    for module_path, fn_name in targets:
         try:
             mod = importlib.import_module(module_path)
         except (ImportError, ModuleNotFoundError):
@@ -205,9 +237,14 @@ def compute_single_host_tpu_env(world_size: int) -> dict:
 
 def _resolve_single_host_tpu_topology(world_size: int) -> str | None:
     """Resolve topology inside a worker, where importing TorchTPU is allowed."""
-    from torch_tpu._internal.utils import hardware
+    import torch
+    import torch_tpu  # noqa: F401
 
-    return hardware.get_tpu_topology(world_size)
+    try:
+        props = torch.tpu.get_device_properties()
+    except RuntimeError:
+        return None
+    return ",".join(map(str, props.topology(world_size)))
 
 
 def _set_torch_tpu_topology_env_single(world_size: int) -> None:
@@ -652,71 +689,6 @@ def _patch_torch_native_attn_backend() -> None:
     TorchNativeAttnBackend._run_sdpa_forward_decode = _run_sdpa_forward_decode
 
 
-_support_triton_patched = False
-
-
-_PALLAS_TPU_BACKENDS = (
-    "pallas_tpu_flash",
-    "dsv4",
-    "tpu_dsv4",
-    "pallas_tpu_rpa_v3",
-    "pallas_tpu_rpa_batched",
-    "pallas_tpu_mla",
-    "pallas_tpu_mla_sparse",
-    "flywheel",
-)
-
-
-def _patch_support_triton_for_tpu() -> None:
-    """Make `support_triton` return False for every `_PALLAS_TPU_BACKENDS` name.
-
-    SGLang gates Triton kernels behind `support_triton(attn_backend)`, which
-    is a hardcoded name allowlist: `backend not in ["torch_native",
-    "intel_amx"]`. The `torch_native` backend therefore dodges Triton (no
-    Triton driver exists for TPU), but the new Pallas backend names are not in
-    the list, so `mem_cache/common.py:write_cache_indices` and
-    `forward_batch_info.py` take the Triton path and crash with
-    `RuntimeError: 0 active drivers` on TPU.
-
-    Fix: treat the Pallas backend names exactly like "torch_native" w.r.t.
-    Triton availability (correct — TPU has no Triton driver regardless of
-    attention backend). Other backends are unaffected. `support_triton` is
-    imported by value in two modules, so rebind it there too. Keeps upstream
-    untouched.
-    """
-    global _support_triton_patched
-    if _support_triton_patched:
-        return
-    _support_triton_patched = True
-
-    import sglang.srt.utils.triton_utils as _triton_utils
-
-    orig = _triton_utils.support_triton
-
-    def support_triton(backend: str) -> bool:
-        if backend in _PALLAS_TPU_BACKENDS:
-            return False
-        return orig(backend)
-
-    _triton_utils.support_triton = support_triton
-
-    # Rebind the by-value imports (and the package re-export).
-    for modname in (
-        "sglang.srt.utils",
-        # write_cache_indices moved out of mem_cache.common into mem_cache.allocation.
-        "sglang.srt.mem_cache.allocation",
-        "sglang.srt.mem_cache.common",
-        "sglang.srt.model_executor.forward_batch_info",
-        "sglang.srt.layers.rotary_embedding.mrope",
-    ):
-        try:
-            mod = importlib.import_module(modname)
-        except (ImportError, ModuleNotFoundError):
-            continue
-        if getattr(mod, "support_triton", None) is orig:
-            mod.support_triton = support_triton
-
-
 def _patch_tpu_torch_pallas_register_positional() -> None:
     """Let the torch_tpu bindings accept torch's inductor calling convention."""
     try:
@@ -963,6 +935,26 @@ def _patch_prefill_kv_offload_to_decode_dram() -> None:
     dram_offload_hooks.install()
 
 
+def _patch_raiden_raw_ring_page() -> None:
+    """Name a decode request's raw ring page for the Raiden pool transfer.
+
+    Why: the ring keeps raw rows by request slot, and core's decode hands the
+    receiver page ids and state rows only.
+    How: wrap ``DecodePreallocQueue._send_kv_metadata``
+    (disaggregation/raiden/raw_ring_hooks.py).
+    Upstream PR or issue: none.
+    Remove when: the receiver gets the request slot from core.
+    """
+    if not (
+        envs.SGLANG_TPU_DSA_KPOOL_RAW_RING.get()
+        and envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()
+    ):
+        return
+    from sglang_tpu.disaggregation.raiden import raw_ring_hooks
+
+    raw_ring_hooks.install()
+
+
 def _patch_host_heap_trim() -> None:
     """Return freed host heap pages once the scheduler is warmed up.
 
@@ -1061,10 +1053,11 @@ def apply_tpu_patches() -> None:
     _register_tpu_compile_backend()
     _register_tpu_sampler_backend()
     _unwrap_dynamic_compile_fns()
+    # Every sampling backend (tpu and pytorch) applies XGrammar's masks.
+    _unwrap_xgrammar_compile_fns()
     _patch_set_device_tolerate_mismatch()
     _patch_compute_position_torch()
     _patch_torch_native_attn_backend()
-    _patch_support_triton_for_tpu()
     _register_aten_fallbacks()
     _patch_tpu_torch_pallas_register_positional()
     _patch_future_map_direct_handoff()
@@ -1076,6 +1069,7 @@ def apply_tpu_patches() -> None:
     _patch_hicache_async_ready_counts()
     _patch_pd_decode_async_prefill_info()
     _patch_prefill_kv_offload_to_decode_dram()
+    _patch_raiden_raw_ring_page()
     from sglang_tpu.benchmark_batch_gate import install as install_benchmark_batch_gate
 
     install_benchmark_batch_gate()

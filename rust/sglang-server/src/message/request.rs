@@ -2,7 +2,9 @@
 //! ([`GenerateBody`] → [`GenerateRequest`]s).
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use itertools::izip;
@@ -15,7 +17,7 @@ use super::sampling::SamplingParams;
 use super::types::{OneOrMany, OneOrManyItem, TokenIds};
 use super::wire;
 use crate::message::config::ServerArgs;
-use crate::message::ids::Rid;
+use crate::message::ids::{HEALTH_CHECK_RID_PREFIX, Rid};
 use crate::utils::fsm::RequestState;
 use crate::utils::{environ::env_i64, error::Error};
 use sglang_api_types::api::v1 as api_v1;
@@ -130,6 +132,18 @@ pub fn into_requests(
         ..
     } = req;
     let rid = rid.and_then(wire::string_or_list);
+
+    // Client IDs must not select the scheduler's internal probe behavior.
+    let reserved_rid = match &rid {
+        Some(OneOrMany::One(r)) => r.starts_with(HEALTH_CHECK_RID_PREFIX),
+        Some(OneOrMany::Many(v)) => v.iter().any(|r| r.starts_with(HEALTH_CHECK_RID_PREFIX)),
+        None => false,
+    };
+    if reserved_rid {
+        return Err(Error::Validation(format!(
+            "Request IDs starting with '{HEALTH_CHECK_RID_PREFIX}' are reserved for internal health probes"
+        )));
+    }
     let text = text.and_then(wire::string_or_list);
     let input_ids = input_ids.and_then(wire::token_ids_or_list);
     let stream = stream.unwrap_or(false);
@@ -504,6 +518,9 @@ pub fn into_requests(
                 kv_hints,
                 mm: pack_mm(image_data, video_data, audio_data),
                 mm_buffers: Vec::new(),
+                // Native `/generate` sets it from an HTTP layer's extension.
+                ext: None,
+                dispatch_finish_time: DispatchFinishTime::default(),
             }
         },
     )
@@ -722,6 +739,48 @@ pub struct GenerateRequest {
     /// per-item metadata, already placed inline or in shm. Pushed to the scheduler channel
     /// with the request by [`take_buffers`](Self::take_buffers).
     pub mm_buffers: Vec<Buffer>,
+    /// An HTTP layer's data for the scheduler (see [`crate::GenerateExt`]),
+    /// sent as the `ext` buffer by [`take_buffers`](Self::take_buffers).
+    pub ext: Option<crate::GenerateExt>,
+    /// When the request was handed to the scheduler, set by the stage that
+    /// pushes it.
+    pub dispatch_finish_time: DispatchFinishTime,
+}
+
+/// When a request was handed to the scheduler channel: Python's
+/// `APIServerReqTimeStats.api_server_dispatch_finish_time`, as wall time. A
+/// shared cell, so a [`crate::GenerateHook`] that saw the request before it
+/// moved on reads it later.
+///
+/// The stage that pushes the request stamps it just before the push, so the
+/// stamp is in place before any response to the request exists, and clears it
+/// when the push is refused.
+#[derive(Clone, Debug, Default)]
+pub struct DispatchFinishTime(Arc<AtomicU64>);
+
+impl DispatchFinishTime {
+    pub fn get(&self) -> Option<SystemTime> {
+        match self.0.load(Ordering::Acquire) {
+            0 => None,
+            nanos => Some(UNIX_EPOCH + Duration::from_nanos(nanos)),
+        }
+    }
+
+    /// Stamp now, in nanoseconds since the epoch (0 means unstamped).
+    pub fn set_now(&self) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(1, |since| {
+                u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
+            })
+            .max(1);
+        self.0.store(nanos, Ordering::Release);
+    }
+
+    /// Unstamp a request whose push was refused: it was never dispatched.
+    pub fn clear(&self) {
+        self.0.store(0, Ordering::Release);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -820,6 +879,65 @@ pub struct MmData {
     pub mm_hashes: Vec<String>,
     /// How admission handled the media, for the processor's own timing.
     pub admission: MediaAdmission,
+    /// Cancelled by intake when the request is aborted while the MM pool
+    /// holds it, so the processor can stop work nobody will read.
+    pub cancellation: MmCancellation,
+}
+
+/// A request's cancellation, shared by its clones. Callbacks registered with
+/// [`Self::on_cancel`] run once, on the thread that cancels (at once if it
+/// already has), so they must not block. A default one is cancelled only by
+/// a holder of a clone calling [`Self::cancel`].
+#[derive(Clone, Default)]
+pub struct MmCancellation(Arc<Mutex<CancellationState>>);
+
+#[derive(Default)]
+struct CancellationState {
+    cancelled: bool,
+    callbacks: Vec<Box<dyn FnOnce() + Send>>,
+}
+
+impl MmCancellation {
+    /// Idempotent: the first call runs the callbacks.
+    pub fn cancel(&self) {
+        let callbacks = {
+            let mut state = self.lock();
+            if state.cancelled {
+                return;
+            }
+            state.cancelled = true;
+            std::mem::take(&mut state.callbacks)
+        };
+        for callback in callbacks {
+            callback();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.lock().cancelled
+    }
+
+    pub fn on_cancel(&self, callback: impl FnOnce() + Send + 'static) {
+        let mut state = self.lock();
+        if state.cancelled {
+            drop(state);
+            callback();
+        } else {
+            state.callbacks.push(Box::new(callback));
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, CancellationState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl std::fmt::Debug for MmCancellation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MmCancellation")
+            .field("cancelled", &self.is_cancelled())
+            .finish_non_exhaustive()
+    }
 }
 
 /// How admission handled one request's media before the MM processor runs:
@@ -865,17 +983,21 @@ impl GenerateRequest {
 
     /// Every non-scalar payload as a named buffer, in the shape the Python
     /// drain attaches: `input_ids` (already the scheduler's int64),
-    /// `token_ids_logprob` when present, then whatever the MM worker left in
-    /// `mm_buffers`. Pure moves -- no id is read here, and the header, the last
-    /// thing built from this request, never carries them.
+    /// `token_ids_logprob` when present, `ext` when a layer set one, then
+    /// whatever the MM worker left in `mm_buffers`. Pure moves -- no id is
+    /// read here, and the header, the last thing built from this request,
+    /// never carries them.
     pub fn take_buffers(&mut self) -> Vec<Buffer> {
-        let mut buffers = Vec::with_capacity(2 + self.mm_buffers.len());
+        let mut buffers = Vec::with_capacity(3 + self.mm_buffers.len());
         buffers.push(Buffer::inline(
             "input_ids",
             self.input_ids.take().unwrap_or_default(),
         ));
         if let Some(ids) = self.token_ids_logprob.take() {
             buffers.push(Buffer::inline("token_ids_logprob", ids));
+        }
+        if let Some(ext) = self.ext.take() {
+            buffers.push(Buffer::inline("ext", ext.0));
         }
         buffers.append(&mut self.mm_buffers);
         buffers
@@ -1328,6 +1450,26 @@ mod tests {
                 err,
                 format!("{field} is not supported by the Rust server"),
                 "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn client_health_probe_rids_are_rejected() {
+        for body in [
+            r#"{"text":"a","rid":"HEALTH_CHECK"}"#,
+            r#"{"text":"a","rid":"HEALTH_CHECK_client","sampling_params":{"max_new_tokens":1000}}"#,
+            r#"{"text":["a","b"],"rid":"HEALTH_CHECK_client"}"#,
+            r#"{"text":["a","b"],"rid":["user","HEALTH_CHECK_client"]}"#,
+            r#"{"text":"a","rid":"HEALTH_CHECK_client","is_health_check":true}"#,
+        ] {
+            let error = requests(body).expect_err("client probe ID must be rejected");
+            assert!(matches!(error, Error::Validation(_)), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("reserved for internal health probes"),
+                "{error}"
             );
         }
     }

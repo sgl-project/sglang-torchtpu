@@ -2,14 +2,16 @@
 """Run:AI loader for DeepSeek-V4.1 Flash: EP-local experts, TP-local Engram rows.
 
 Routed experts follow the generic EP-local Run:AI read
-(``sglang_tpu.ep_weight_shard``). Engram tables leave the stream and are read
-as this rank's row range (``engram_row_reader``). The bundled DSpark draft
-streams only its ``mtp.*`` tensors (``_draft_weights``).
+(``sglang_tpu.ep_weight_shard``); this module only names the target layer of a
+routed-expert tensor (``routed_expert_layer``). Engram tables leave the stream
+and are read as this rank's row range (``engram_row_reader``). The bundled
+DSpark draft streams only its ``mtp.*`` tensors (``_draft_weights``).
 """
 
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 
@@ -19,6 +21,7 @@ from sglang_tpu._logging import get_logger
 from sglang_tpu.ep_local_expert_reader import local_expert_id
 from sglang_tpu.ep_weight_shard import INDEX_NAME, EPLocalRunaiModelStreamerLoader
 from sglang_tpu.models.deepseek_v41.engram_row_reader import (
+    engram_row_ranges,
     is_engram_table,
     iter_row_tables,
 )
@@ -27,6 +30,7 @@ logger = get_logger(__name__)
 
 # DeepseekV4ForCausalLM.load_weights skips every MTP tensor of the target model.
 _MTP_PREFIX = "mtp."
+_LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 _DSPARK_DRAFT_ARCH = "DeepseekV4ForCausalLMDSpark"
 
 
@@ -38,10 +42,21 @@ def is_bundled_dspark_draft(model_config) -> bool:
     )
 
 
+def routed_expert_layer(prefix: str) -> int | None:
+    """Target layer id of a routed-expert tensor prefix (``layers.3.ffn``); None
+    for the MTP tensors, which the target model does not load."""
+    if prefix.startswith("mtp"):
+        return None
+    m = _LAYER_RE.search(prefix + ".")
+    return None if m is None else int(m.group(1))
+
+
 class DSV41RunaiModelStreamerLoader(EPLocalRunaiModelStreamerLoader):
     """EP-local Run:AI stream without MTP and Engram tables, then Engram rows."""
 
     _plans_without_expert_range = True
+    # Under expert location metadata each layer reads its own slots' experts.
+    _expert_layer_id = staticmethod(routed_expert_layer)
 
     def _get_weights_iterator(self, source):
         if (
@@ -65,6 +80,7 @@ class DSV41RunaiModelStreamerLoader(EPLocalRunaiModelStreamerLoader):
     def _split_kept(
         self, *, kept: frozenset[str], shard_of: Mapping[str, str]
     ) -> tuple[frozenset[str], Iterator[tuple[str, torch.Tensor]]]:
+        from sglang.srt.layers.engram import EngramLayout
         from sglang.srt.runtime_context import get_parallel
 
         tables = frozenset(name for name in kept if is_engram_table(name))
@@ -74,13 +90,20 @@ class DSV41RunaiModelStreamerLoader(EPLocalRunaiModelStreamerLoader):
             if name not in tables and not name.startswith(_MTP_PREFIX)
         )
         parallel = get_parallel()
-        rows = iter_row_tables(
-            shard_of=shard_of,
-            names=tables,
-            tp_rank=parallel.tp_rank,
-            tp_size=parallel.tp_size,
+        # The model's own layout (DeepseekV4Model.engram_layout), so each rank reads
+        # exactly the rows its EngramEmbedding holds.
+        layout = EngramLayout.from_config(self._primary_model_config.hf_config)
+        row_ranges = (
+            engram_row_ranges(
+                tables,
+                layout=layout,
+                tp_rank=parallel.tp_rank,
+                tp_size=parallel.tp_size,
+            )
+            if tables
+            else {}
         )
-        return streamed, rows
+        return streamed, iter_row_tables(shard_of=shard_of, row_ranges=row_ranges)
 
     def _draft_weights(self, source):
         """The bundled DSpark draft reads only ``mtp.*`` tensors (its loader drops

@@ -177,6 +177,7 @@ def memory(**overrides):
         hicache_host_memory_mode="cache",
         hicache_storage_backend=None,
         hicache_size=0,
+        hicache_swa_fraction=None,
         hicache_write_policy="write_through",
         enable_unified_memory=False,
     )
@@ -365,6 +366,39 @@ class TestCacheConstruction(CustomTestCase):
         auto_size.assert_called_once_with(ctx.params, draft_plan, enabled=True)
         register_draft.assert_called_once_with(tree_cache=cache, draft_plan=draft_plan)
         self.assertIsNone(tpu._building_draft_plan)
+
+    def test_empty_draft_plan_needs_an_opted_in_transport_and_algorithm(self):
+        from sglang_tpu.disaggregation.decode_dram_offload import startup_validation
+
+        config = disagg()
+        with (
+            patch.dict(startup_validation._host_transports),
+            patch(TPU + ".get_disagg", return_value=config),
+            patch(TPU + ".get_memory", return_value=memory()),
+            tpu_envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM.override(True),
+        ):
+            startup_validation.register_host_transport(
+                "test-transport",
+                startup_validation.HostTransport(
+                    "raiden", shared_target_algorithms=("PLUGIN",)
+                ),
+            )
+            for backend in ("raiden", "test-transport"):
+                with self.subTest(backend=backend):
+                    config.disaggregation_transfer_backend = backend
+                    check = (
+                        contextlib.nullcontext()
+                        if backend == "test-transport"
+                        else self.assertRaisesRegex(ValueError, "draft sidecars")
+                    )
+                    with check:
+                        tpu._validate_full_only_host_cache_config(
+                            page_size=64,
+                            spec_algorithm=plugin_spec(opted_in=True),
+                            hicache_draft_plan=SimpleNamespace(
+                                mode=HiCacheDraftMode.NONE
+                            ),
+                        )
 
     def test_draft_sidecar_is_refused_while_the_offload_is_on(self):
         # The push and the recall move FULL and SWA pages only; load-back would
@@ -574,7 +608,7 @@ class TestFullOnlyStrategy(CustomTestCase):
         self.addCleanup(reset_context)
         publish(ServerArgs(model_path="dummy"), role="scheduler")
 
-    def attach(self, *, offload, hicache_size=0):
+    def attach(self, *, offload, hicache_size=0, hicache_swa_fraction=None):
         cache, params = real_swa_cache()
         params.token_to_kv_pool_allocator.swa_attn_allocator = MagicMock()
         kvcache = MagicMock(spec=SWAKVPool)
@@ -594,7 +628,9 @@ class TestFullOnlyStrategy(CustomTestCase):
             tpu_envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM.override(offload),
             patch(
                 TPU + ".get_memory",
-                return_value=memory(hicache_size=hicache_size),
+                return_value=memory(
+                    hicache_size=hicache_size, hicache_swa_fraction=hicache_swa_fraction
+                ),
             ),
             patch(
                 ASSEMBLER + ".build_kv_host_pool",
@@ -714,7 +750,8 @@ class TestFullOnlyStrategy(CustomTestCase):
 
     def test_switch_on_adds_an_swa_pool_sized_like_upstream(self):
         """Both pools take the budget a hybrid host stack gets upstream: the
-        ratio with no fixed size, else --hicache-size split by device bytes."""
+        ratio with no fixed size, else --hicache-size split by device bytes
+        or by --hicache-swa-fraction."""
         cache, host_pool, host_pools = self.attach(offload=True)
         self.assertEqual(
             set(cache.host_pool_group.entry_map), {PoolName.KV, PoolName.SWA}
@@ -733,6 +770,10 @@ class TestFullOnlyStrategy(CustomTestCase):
         self.assertEqual(sizes(host_pool), {"full": None, "swa": None})
         _, host_pool, _ = self.attach(offload=True, hicache_size=16)
         self.assertEqual(sizes(host_pool), {"full": 12.0, "swa": 4.0})
+        _, host_pool, _ = self.attach(
+            offload=True, hicache_size=16, hicache_swa_fraction=0.5
+        )
+        self.assertEqual(sizes(host_pool), {"full": 8.0, "swa": 8.0})
 
 
 class TestAdmissionAndAllocation(CustomTestCase):

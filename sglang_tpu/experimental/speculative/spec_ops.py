@@ -26,17 +26,21 @@ from sglang_tpu.top_k import tpu_top_k
 
 
 def sample_tokens(
-    logits: torch.Tensor, temperatures: torch.Tensor, top_ks: torch.Tensor
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    uniforms: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Sample one token per row of [pbs, V] logits; rows with top_k <= 1 take argmax.
 
     Uses the exponential race argmax(p / E), E ~ Exp(1), instead of multinomial
-    so the op lowers to a fixed-shape argmax on TPU.
+    so the op lowers to a fixed-shape argmax on TPU. uniforms [pbs, V] default
+    to the TPU generator.
     """
     greedy = torch.argmax(logits, dim=-1)
     temps = temperatures.float().clamp_min(1e-5)[:, None]
     probs = torch.softmax(logits.float() / temps, dim=-1)
-    u = torch.rand_like(probs, dtype=torch.float32)
+    u = torch.rand_like(probs, dtype=torch.float32) if uniforms is None else uniforms
     return torch.where(top_ks <= 1, greedy, _exponential_race(probs, u))
 
 
@@ -47,6 +51,8 @@ TARGET_CANDIDATES = 64
 STREAM_DRAFT = 0
 _STREAM_ACCEPT = 1
 _STREAM_BONUS = 2
+# A DSpark walk's step j draws from stream STREAM_DRAFT_STEPS + j.
+STREAM_DRAFT_STEPS = 3
 
 
 def _u32(value: int) -> int:
@@ -78,6 +84,67 @@ def hash_uniforms(
     index = torch.arange(math.prod(shape), dtype=torch.int32, device=rng_step.device)
     bits = _fmix32(_fmix32(index * _u32(0x632BE5AB) + key) ^ key)
     return (((bits >> 8) & 0xFFFFFF).to(torch.float32) * (1.0 / (1 << 24))).view(shape)
+
+
+@compiled_op()
+def gather_future_bucket_state(
+    output_tokens_buf: torch.Tensor,
+    new_seq_lens_buf: torch.Tensor,
+    padded_req_pool_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather [pbs] bonus_tokens and int64 seq_lens directly from FutureMap.
+
+    Padded rows carry the reserved pool row 0 and are masked to 0 so the output
+    matches pad_state_rows(output_tokens_buf[fi], new_seq_lens_buf[fi], None, pbs)
+    without intermediate variable-bs gathers.
+    """
+    live = padded_req_pool_indices != 0
+    bonus = torch.where(
+        live,
+        output_tokens_buf.index_select(0, padded_req_pool_indices).to(torch.int64),
+        0,
+    )
+    seq_lens = torch.where(
+        live,
+        new_seq_lens_buf.index_select(0, padded_req_pool_indices).to(torch.int64),
+        0,
+    )
+    return bonus, seq_lens
+
+
+@compiled_op()
+def seed_pd_carry_and_checkpoints(
+    carry: torch.Tensor,
+    rows: torch.Tensor,
+    hidden: torch.Tensor,
+    checkpoint_read_offsets: torch.Tensor,
+    mamba_slots: torch.Tensor,
+    at_slot: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fuse PD carry table write and GDN checkpoint offset reset into one op."""
+    return (
+        carry.index_copy(0, rows, hidden),
+        checkpoint_read_offsets.index_fill(0, mamba_slots, at_slot),
+    )
+
+
+@compiled_op()
+def seed_pd_carry_checkpoints_and_dsa(
+    carry: torch.Tensor,
+    rows: torch.Tensor,
+    hidden: torch.Tensor,
+    checkpoint_read_offsets: torch.Tensor,
+    mamba_slots: torch.Tensor,
+    at_slot: int,
+    dsa_seed_topk_table: torch.Tensor,
+    dsa_seeds: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fuse PD carry, GDN checkpoint reset, and DSA seed top-k write into one op."""
+    return (
+        carry.index_copy(0, rows, hidden),
+        checkpoint_read_offsets.index_fill(0, mamba_slots, at_slot),
+        dsa_seed_topk_table.index_copy(0, rows, dsa_seeds),
+    )
 
 
 @compiled_op()

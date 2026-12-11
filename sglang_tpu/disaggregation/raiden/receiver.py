@@ -72,13 +72,13 @@ class RaidenReceiverMixin:
         Its rows differ in size from this decode's, so every read of the room
         would fail in raiden; the room fails here instead, with the reason.
         """
-        if remote_layout == self.kv_layout:
+        if remote_layout == self.raiden_kv_layout:
             return False
         if room not in self.request_status:
             return True  # cleared already; the frame is stale
         reason = (
             f"Raiden P/D peers disagree on the KV layout: the prefill registers "
-            f"{remote_layout} KV and this decode {self.kv_layout} KV; set "
+            f"{remote_layout} KV and this decode {self.raiden_kv_layout} KV; set "
             "SGLANG_TPU_USE_BLOCK_MAJOR_KV and --enable-unified-memory the same "
             "on prefill and decode"
         )
@@ -257,10 +257,18 @@ class RaidenReceiverMixin:
         *,
         local_state_rows: Sequence[int] = (),
         local_draft_swa_blocks: Sequence[int] = (),
+        raw_ring_page: Optional[int] = None,
+        decode_prefix_len: int = 0,
     ) -> None:
         if self._pipeline is not None:
             self._pipeline.register_decode(
-                room, local_blocks, local_swa_blocks, aux_index, bootstrap_infos
+                room,
+                local_blocks,
+                local_state_rows if self._pipeline.moves_state else local_swa_blocks,
+                aux_index,
+                bootstrap_infos,
+                ring_page=raw_ring_page,
+                prefix_len=decode_prefix_len,
             )
             return
         if len(bootstrap_infos) != 1:
@@ -1621,6 +1629,9 @@ class RaidenReceiverMixin:
 class RaidenKVReceiver(CommonKVReceiver):
     # See RaidenKVSender: a group Failed waits for every rank's transfers.
     group_failure_requires_drain = True
+    # The raw ring page the request's last page lands in, for a decode with a
+    # raw ring (set by raw_ring_hooks._send_kv_metadata).
+    raw_ring_page: Optional[int] = None
 
     def __init__(
         self,
@@ -1672,6 +1683,8 @@ class RaidenKVReceiver(CommonKVReceiver):
             local_draft_swa_blocks=self.kv_mgr._draft_swa_blocks_from_state_indices(
                 state_indices
             ),
+            raw_ring_page=self.raw_ring_page,
+            decode_prefix_len=decode_prefix_len or 0,
         )
         self.kv_mgr.update_status(self.bootstrap_room, KVPoll.WaitingForInput)
         # The waiting timeout counts from here: the request is now known to

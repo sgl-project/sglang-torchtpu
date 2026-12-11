@@ -573,6 +573,8 @@ POSITIONAL_FIELD_ORDER = (
     "shortest_prefill_aging_factor",
     "enable_token_space_processor",
     "indexer_kv_cache_dtype",
+    "enable_flashmla_prefill_token_packing",
+    "decode_state_free_radix_default",
     # sglang-torchtpu fields: after upstream's, so upstream slots stay put.
     "tpu_fp8_runtime",
     "tpu_compile_tracer",
@@ -587,5 +589,13 @@ POSITIONAL_FIELD_ORDER = (
     "torch_tpu_topology",
     "custom_pull_weights_pre_read_hook",
     "tpu_node_normalization",
+    "session_leaf_at_prompt_end",
+    "session_release_evicted_leaf",
+    "session_coverage_host_only",
+    "session_id_header",
+    "prefill_decode_interval_below_min_bs",
+    "hicache_swa_fraction",
+    "prefill_chunk_share_min_tokens",
+    "hicache_state_ratio",
 )
 # fmt: on

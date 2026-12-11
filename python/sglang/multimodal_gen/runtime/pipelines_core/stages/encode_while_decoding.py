@@ -15,6 +15,7 @@ from sglang.multimodal_gen.runtime.distributed import (
     model_parallel_is_initialized,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import CYAN, RESET, init_logger
 
@@ -25,9 +26,15 @@ _STREAMED_VIDEO_QUEUE_BYTES = 256 * 1024 * 1024
 
 
 def can_encode_while_decoding(
-    batch: Req, server_args: ServerArgs, batch_size: int
+    batch: Req, server_args: ServerArgs, batch_size: int, *, host_encoder: bool = False
 ) -> bool:
-    """Rank-independent eligibility, including ranks that only decode audio/video."""
+    """Rank-independent eligibility, including ranks that only decode audio/video.
+
+    ``host_encoder``: the stage streams frames through ``HostVideoEncoder``
+    where the platform supports it (see :class:`EncodeWhileDecoding`), so
+    ``--enable-torch-compile`` refuses its stream only where the platform also
+    compiles the VAE decode.
+    """
     return (
         batch.save_output
         and batch.return_file_paths_only
@@ -38,17 +45,23 @@ def can_encode_while_decoding(
         and not batch.enable_upscaling
         and batch_size == 1
         and not (batch.extra or {}).get("dynamic_batch_output_paths")
-        and not server_args.enable_torch_compile
+        # a compiled VAE decode takes no frame callback
+        and not (
+            server_args.enable_torch_compile
+            and (not host_encoder or current_platform.supports_vae_torch_compile())
+        )
         and type(server_args.pipeline_config).post_decoding
         is PipelineConfig.post_decoding
     )
 
 
 def streamed_video_output_path(
-    batch: Req, server_args: ServerArgs, batch_size: int
+    batch: Req, server_args: ServerArgs, batch_size: int, *, host_encoder: bool = False
 ) -> str | None:
     """Where the output rank can write the MP4 during the decode, if anywhere."""
-    if not can_encode_while_decoding(batch, server_args, batch_size):
+    if not can_encode_while_decoding(
+        batch, server_args, batch_size, host_encoder=host_encoder
+    ):
         return None
     if model_parallel_is_initialized() and get_replica_group().rank_in_group != 0:
         return None
@@ -56,7 +69,16 @@ def streamed_video_output_path(
 
 
 class EncodeWhileDecoding:
-    """Feed each run of finished frames to the MP4 encoder while the VAE decodes the rest."""
+    """Feed each run of finished frames to the MP4 encoder while the VAE decodes the rest.
+
+    Frames go to ``HostVideoEncoder`` where the stage passes ``host_encoder``
+    and ``current_platform.supports_host_video_encoder()``, else CUDA frames to
+    ``CudaVideoEncoder``. Other frames get no encoder, and the worker saves
+    them after the decode.
+    """
+
+    # __call__ takes a run of any number of frames: it splits the run itself.
+    takes_multi_frame_chunks = True
 
     def __init__(
         self,
@@ -65,12 +87,15 @@ class EncodeWhileDecoding:
         finish_frames: Callable[[torch.Tensor], torch.Tensor] | None = None,
         audio=None,
         audio_sample_rate: int | None = None,
+        *,
+        host_encoder: bool = False,
     ):
         self.save_file_path = save_file_path
         self._batch = batch
         self._finish_frames = finish_frames
         self._audio = audio
         self._audio_sample_rate = audio_sample_rate
+        self._host_encoder = host_encoder
         self._encoder = None
         self._failed = False
 
@@ -100,11 +125,16 @@ class EncodeWhileDecoding:
             self._fail()
 
     def _open(self, frames: torch.Tensor):
-        from sglang.multimodal_gen.runtime.entrypoints.utils import CudaVideoEncoder
+        from sglang.multimodal_gen.runtime.entrypoints.utils import (
+            CudaVideoEncoder,
+            HostVideoEncoder,
+        )
 
         height, width = int(frames.shape[-2]), int(frames.shape[-1])
         os.makedirs(os.path.dirname(self.save_file_path) or ".", exist_ok=True)
-        return CudaVideoEncoder.open(
+        # CudaVideoEncoder.open returns None for frames off CUDA.
+        host = self._host_encoder and current_platform.supports_host_video_encoder()
+        return (HostVideoEncoder if host else CudaVideoEncoder).open(
             self.save_file_path,
             device=frames.device,
             height=height,

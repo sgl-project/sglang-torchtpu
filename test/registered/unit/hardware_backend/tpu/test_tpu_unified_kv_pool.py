@@ -56,6 +56,7 @@ from sglang_tpu.kv_pool_host import (
     _TPU_UNIFIED_SWA_STRATEGY,
     TpuDMAUnifiedHostKVPool,
     register_unified_hicache_strategy,
+    unified_hicache_swa_share,
 )
 from sglang_tpu.tpu_dma_hicache import NOOP_EVENT
 from sglang_tpu.tpu_dma_hybrid_cache_controller import TpuDMAHybridCacheController
@@ -800,6 +801,29 @@ class TestTpuUnifiedSWAKVPoolWiring(unittest.TestCase):
                     tight_cfg.full_max_total_num_tokens, page_size=128
                 ),
             )
+
+    def test_plugin_speculation_opts_in_to_the_unified_pool(self):
+        from sglang.srt.speculative.spec_registry import CustomSpecAlgo
+
+        class OptedInSpec(CustomSpecAlgo):
+            def supports_tpu_unified_kv_pool(self):
+                return True
+
+        base = self._make_mock_kvc()
+        with self._cfg_patches():
+            base.spec_algorithm = CustomSpecAlgo("plugin", MagicMock())
+            with self.assertRaisesRegex(
+                ValueError, "does not support speculative_algorithm='plugin'"
+            ):
+                unified_kv_pool_enabled(base)
+            base.spec_algorithm = OptedInSpec("opted-in", MagicMock())
+            self.assertTrue(unified_kv_pool_enabled(base))
+            base.is_draft_worker = True
+            self.assertFalse(unified_kv_pool_enabled(base))
+            base.is_draft_worker = False
+            base.pp_size = 2
+            with self.assertRaisesRegex(ValueError, "pipeline parallelism"):
+                unified_kv_pool_enabled(base)
 
     def test_unsupported_configurations_rejected(self):
         from sglang.srt.arg_groups.model_override_base import resolving_view
@@ -1838,6 +1862,19 @@ class TestTpuUnifiedDMAHiCache(unittest.TestCase):
             self.assertEqual(
                 cache.host_pool_group.get_pool(PoolName.SWA).live_tokens(), 4
             )
+
+    def test_swa_share_keeps_the_device_window_to_full_ratio(self):
+        schedule = types.SimpleNamespace(swa_full_tokens_ratio=0.25)
+        with patch("sglang_tpu.kv_pool_host.get_schedule", return_value=schedule):
+            with tpu_envs.SGLANG_TPU_UNIFIED_HICACHE_SWA_SHARE.override(None):
+                share = unified_hicache_swa_share(2)
+                self.assertAlmostEqual(share, 1 / 3)
+                # The share leaves one window token per four full tokens, as r = 0.25.
+                windows = share / 2
+                self.assertAlmostEqual(windows / (1 - share), 0.25)
+                self.assertAlmostEqual(unified_hicache_swa_share(1), 0.25 / 1.25)
+            with tpu_envs.SGLANG_TPU_UNIFIED_HICACHE_SWA_SHARE.override(0.6):
+                self.assertEqual(unified_hicache_swa_share(2), 0.6)
 
     def test_hooks_register_installs_unified_hicache_strategy_on_tpu_only(self):
         saved_strategies = list(hybrid_pool_assembler._STRATEGIES)

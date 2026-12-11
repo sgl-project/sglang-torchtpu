@@ -6,8 +6,7 @@ Why: the encode server has no Scheduler or ModelRunner, so it skips the torch_tp
      policies, and its batches can exceed the largest precompiled patch bucket.
 How: BEFORE MMEncoder.__init__ bootstraps the torch_tpu worker and requires
      --enable-torch-compile; AFTER it installs and warms the vision policies; AROUND
-     MMEncoder.encode_indices splits a batch to the patch budget; AFTER
-     MMEncoder.init_moe_gemm_config resolves the dense MoE flags; BEFORE
+     MMEncoder.encode_indices splits a batch to the patch budget; BEFORE
      launch_dp_runtime rejects encoder DP.
 Upstream PR or issue: not filed.
 Remove when: core exposes a platform seam for encoder compilation and batching.

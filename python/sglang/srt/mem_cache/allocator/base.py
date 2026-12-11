@@ -36,6 +36,9 @@ if TYPE_CHECKING:
 class BaseTokenToKVPoolAllocator(abc.ABC):
     # Holds freed pages back from non-forward allocations; None frees at once.
     kv_free_fence: KVFreeFence | None = None
+    # True when alloc_extend computes indices on the host from the CPU lengths
+    # and last_loc, and accepts return_host=True for host indices.
+    extend_indices_on_host: bool = False
     # Whether every pool takes its rows from one shared memory, so the prefix
     # cache reclaims an allocation's demand as one; else each pool is its own.
     pools_share_memory = False
@@ -241,6 +244,28 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
     ) -> int:
         """Token demand for eviction before paged extend."""
         return conservative_num_tokens
+
+    def reclaim_for_prealloc(self, tree_cache, demand: KVDemand) -> Optional[str]:
+        """Free room for a decode-node preallocation; None means it is ready.
+
+        Returns a description of the shortfall when it cannot be met.
+        """
+        from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
+
+        full_tokens = demand.checked(self.window_pool_names()).full_tokens
+        available = self.available_size()
+        if (
+            available < full_tokens
+            and tree_cache is not None
+            and tree_cache.supports_prefix_sharing()
+        ):
+            tree_cache.evict_for_alloc(KVDemand(full_tokens=full_tokens))
+            available = self.available_size()
+        if available < full_tokens:
+            return (
+                f"KV eviction insufficient: needed={full_tokens}, available={available}"
+            )
+        return None
 
     def reclaim_for_load_back(self, tree_cache, demand: KVDemand) -> Optional[str]:
         """Make room before a host load takes ``demand``'s rows; None means

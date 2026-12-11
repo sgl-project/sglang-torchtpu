@@ -54,6 +54,7 @@ from sglang_tpu.compilation.spmd_compiler import (
     load_serialized_executable,
     serialize_executable,
 )
+from sglang_tpu.compilation.tensor_rebind import rebind_tensor
 from sglang_tpu.compilation.warmup_queue import (
     current_lowered_graph_store,
     current_warmup_queue,
@@ -111,6 +112,12 @@ def insert_callback(
     to each rank's local model without tracing it. The factory must be picklable
     (a module-level function or partial) and capture only tensor-free,
     rank-independent metadata, never a model or recorder instance.
+
+    The lowered-graph store binds a stored graph's callbacks the same way, so it
+    stores a graph only if every callback has a factory that is a
+    ``functools.partial`` of a module-level function with scalar, enum, tuple
+    or list arguments (``lowered_graph_cache.encode_callback_factory``); other
+    graphs are traced at every boot.
     """
     callbacks = _ACTIVE_CALLBACKS.get()
     if callbacks is None:
@@ -217,8 +224,9 @@ def direct_compile(
     offered to the store. Under shared SPMD compilation only a graph's owner
     consults the store, and consumers bind its executable as usual. Reusing a
     graph assumes tracing has no Python side effects other than inserted
-    callbacks; graphs that insert callbacks, and functions with ``uses_rng``,
-    are always traced.
+    callbacks, which a stored graph rebinds through their factories
+    (``insert_callback``); graphs whose callbacks the store cannot encode, and
+    functions with ``uses_rng``, are always traced.
 
     ``CompiledFunction.warmup_async`` submits native asynchronous compilation.
     Its returned ``PendingCall`` executes the warmup when ``wait`` is called.
@@ -265,8 +273,10 @@ def direct_compile(
     Tracing leaves the serving generator unchanged; execution advances it.
 
     `kv_pool` exposes every KV-cache Tensor through `get_state`; all of
-    them are assumed to be mutated during inference and are copied back
-    after execution. Explicit function inputs must be immutable.
+    them are assumed to be mutated during inference. They are donated, and
+    after execution each live tensor is rebound to its output, which reuses
+    the donated HBM, so no copy or device op runs. Explicit function inputs
+    must be immutable.
 
     Common problems/assumptions:
 
@@ -311,7 +321,7 @@ def direct_compile(
 def _input_spec(tensor: torch.Tensor) -> tuple:
     """(shape, dtype, device, device layout) a compiled executable binds."""
     layout = (
-        tpu_torch_compile.get_device_layout_if_materialized(tensor)
+        torch.tpu.get_device_layout_if_materialized(tensor)
         if tensor.device.type == "tpu"
         else None
     )
@@ -784,11 +794,10 @@ class CompiledFunction:
         trace_inputs = list(graph_inputs)
         trace_leaves = [leaf for _, leaf in path_leaves]
 
-        # Clone mutated KV inputs; XLA will optimize these away.
-        # The strategy for these is that during runtime, we will copy_ the
-        # updated values back into the original Tensors. copy_ doesn't launch a
-        # kernel, it just swizzles some metadata around (the KV pool buffers
-        # are base tensors of their storage dtype; see kv_pool._zeros_kv_buffer).
+        # Clone mutated KV inputs; XLA will optimize these away. At runtime the
+        # donated inputs come back as outputs in the same HBM, and rebind_tensor
+        # points each live tensor at its output (the KV pool buffers are base
+        # tensors of their storage dtype; see kv_pool._zeros_kv_buffer).
         for input_index in range(kv_pool_input_start, kv_pool_input_stop):
             trace_inputs[input_index] = graph_inputs[input_index].clone()
         kv_pool_trace_inputs = trace_inputs[kv_pool_input_start:kv_pool_input_stop]
@@ -984,8 +993,8 @@ class CompiledFunction:
             argument_layouts.append([])
         callbacks = tuple(entry.callback for entry in inserted_callbacks)
         callback_factories = NO_CALLBACKS
+        factories = tuple(entry.callback_factory for entry in inserted_callbacks)
         if shared:
-            factories = tuple(entry.callback_factory for entry in inserted_callbacks)
             if any(factory is None for factory in factories):
                 raise ValueError(
                     "Shared TPU callbacks require a callback_factory for local binding"
@@ -995,8 +1004,8 @@ class CompiledFunction:
             callback_factories = pickle.dumps(factories)
             callbacks = tuple(factory(self._model) for factory in factories)
         if binding_input_digest is not None:
-            # Published to shared-compile consumers, and stored (only for
-            # graphs without callbacks, so NO_CALLBACKS is right outside SPMD).
+            # Published to shared-compile consumers, and stored with the
+            # factories (the store keeps them as references, not this pickle).
             interface = ExecutableInterface(
                 input_digest=binding_input_digest,
                 input_specs=_tensor_specs(flat_inputs),
@@ -1006,13 +1015,20 @@ class CompiledFunction:
                 callback_factories=callback_factories,
             )
         record = None
-        if store is not None and not inserted_callbacks:
+        if store is not None and any(factory is None for factory in factories):
+            logger.info(
+                "[direct_compile] %s inserts a callback without a "
+                "callback_factory; not storing it",
+                graph,
+            )
+        elif store is not None:
             record = functools.partial(
                 _record_lowered_graph,
                 store,
                 request,
                 interface,
                 tuple(ordered_mutated_positions),
+                factories,
             )
         pending_compile = None
         executable = None
@@ -1212,6 +1228,18 @@ class CompiledFunction:
             return None
         mutated_input_paths = tuple(tensor_paths[index] for index in mutated)
         retained = interface.model_indices
+        try:
+            # Bound as a shared-compile consumer binds its owner's factories.
+            callbacks = tuple(
+                factory(self._model) for factory in stored.callback_factories
+            )
+        except Exception:
+            logger.error(
+                "[direct_compile] binding the stored callbacks of %s failed; tracing",
+                request.graph,
+                exc_info=True,
+            )
+            return None
         start = time.perf_counter()
         try:
             with dynamo_timed("direct_compile_lowered_graph_load"):
@@ -1243,7 +1271,16 @@ class CompiledFunction:
         )
         pending_compile = None
         if spmd_compiler is not None:
-            # Distribute the stored executable exactly like a compiled one.
+            # Distribute the stored executable exactly like a compiled one;
+            # consumers bind the factories this owner bound.
+            interface = replace(
+                interface,
+                callback_factories=(
+                    pickle.dumps(stored.callback_factories)
+                    if stored.callback_factories
+                    else NO_CALLBACKS
+                ),
+            )
             pending_compile = spmd_compiler.provide(
                 request.graph, interface=interface, executable=executable
             )
@@ -1262,6 +1299,7 @@ class CompiledFunction:
             output_treespec=interface.output_treespec,
             output_count=interface.output_treespec.num_leaves,
             mutated_input_paths=mutated_input_paths,
+            callbacks=callbacks,
             pending_compile=pending_compile,
         )
 
@@ -1301,6 +1339,7 @@ def _record_lowered_graph(
     request: LoweredGraphRequest,
     interface: ExecutableInterface,
     mutated_inputs: tuple[int, ...],
+    callback_factories: tuple[CallbackFactory, ...],
     executable: Any,
     serialized: bytes | None = None,
 ) -> None:
@@ -1321,6 +1360,7 @@ def _record_lowered_graph(
                 fingerprint=fingerprint,
                 subslice_origin=executable.subslice_origin(),
                 mutated_inputs=mutated_inputs,
+                callback_factories=callback_factories,
             ),
         )
     except Exception:
@@ -1334,7 +1374,7 @@ def _record_lowered_graph(
 def _device_layout(tensor: torch.Tensor) -> Any:
     if tensor.device.type != "tpu":
         return None
-    return tpu_torch_compile.get_device_layout_if_materialized(tensor)
+    return torch.tpu.get_device_layout_if_materialized(tensor)
 
 
 def _keyed_layout(tensor: torch.Tensor) -> Any:
@@ -1585,7 +1625,7 @@ class _CompiledArtifact:
                 tpu_torch_compile.set_device_state_tensor(generator, outputs[-1])
                 outputs = outputs[:-1]
 
-        # A short output list would otherwise skip KV copy-backs silently; the
+        # A short output list would otherwise skip KV rebinds silently; the
         # executable may come from a store rather than this trace.
         expected = (
             self.output_count
@@ -1601,13 +1641,11 @@ class _CompiledArtifact:
                 f"mutated={len(self.mutated_input_paths)}, "
                 f"callbacks={len(self.callbacks)}) actual={len(outputs)}"
             )
-
-        # Copy updated KV state back into the live pool tensors.
         with torch.no_grad():
             for tensor, replacement in zip(
                 kv_pool_inputs, outputs[self.output_count :]
             ):
-                tensor.copy_(replacement)
+                rebind_tensor(tensor, replacement)
             mutated_start = self.output_count + len(kv_pool_inputs)
             for path, replacement in zip(
                 self.mutated_input_paths,

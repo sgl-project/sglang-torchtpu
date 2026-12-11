@@ -112,6 +112,7 @@ tpu:
       - 'python/sglang/multimodal_gen/runtime/layers/usp.py'
       - 'python/sglang/multimodal_gen/runtime/models/dits/lingbot_world.py'
       - 'python/sglang/multimodal_gen/runtime/models/dits/ltx_2.py'
+      - 'python/sglang/multimodal_gen/runtime/pipelines_core/executors/parallel_executor.py'
       - 'python/sglang/multimodal_gen/runtime/pipelines_core/schedule_batch.py'
       - 'python/sglang/multimodal_gen/runtime/pipelines_core/stages/decoding.py'
       - 'python/sglang/multimodal_gen/runtime/pipelines_core/stages/denoising.py'
@@ -124,6 +125,8 @@ tpu:
       - 'python/sglang/multimodal_gen/test/unit/test_compile_cache_key.py'
       - 'python/sglang/multimodal_gen/test/unit/test_compile_graph_breaks.py'
       - 'python/sglang/multimodal_gen/test/unit/test_decoding_stage_parallelism.py'
+      - 'python/sglang/multimodal_gen/test/unit/test_ltx2_gated_attention_layout.py'
+      - 'python/sglang/multimodal_gen/test/unit/test_ltx2_guider_cfg_off.py'
       - 'python/sglang/multimodal_gen/test/unit/test_ltx2_sp_padding_mask.py'
       - 'python/sglang/multimodal_gen/test/unit/test_server_args.py'
       - 'python/sglang/multimodal_gen/test/unit/test_vae_spatial_parallel_decode.py'
@@ -144,8 +147,22 @@ tpu:
       - 'python/sglang/multimodal_gen/runtime/layers/attention/backends/attention_backend.py'
       - 'python/sglang/multimodal_gen/runtime/models/encoders/minimax_h3_qwen3vl.py'
       - 'python/sglang/multimodal_gen/test/unit/test_minimax_h3_encoder_device.py'
+      # Pika-H3-Flex core files behind its TPU recipe and nightly test (unmerged LoRA in the DiT
+      # blocks, ref2va's vision grids).
+      - 'python/sglang/multimodal_gen/runtime/layers/lora/linear.py'
+      - 'python/sglang/multimodal_gen/runtime/pipelines/minimax_h3_pipeline.py'
+      - 'python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/minimax_h3/denoise_loop.py'
+      - 'python/sglang/multimodal_gen/runtime/models/encoders/qwen3vl_vision.py'
+      # VDN-H3 core files behind sglang_tpu/multimodal_gen/minimax_h3_vdn.py's seams.
+      - 'python/sglang/multimodal_gen/configs/pipeline_configs/minimax_h3_vdn.py'
+      - 'python/sglang/multimodal_gen/runtime/layers/attention/backends/hybrid_window_attn_h3.py'
+      - 'python/sglang/multimodal_gen/runtime/models/dits/minimax_h3_vdn*.py'
       - 'python/sglang/multimodal_gen/test/unit/test_tpu_*.py'
       - 'python/sglang/multimodal_gen/test/unit/test_platform_detection.py'
+      # Shared files sglang_tpu/multimodal_gen/hunyuan_image3.py patches or imports.
+      - 'python/sglang/multimodal_gen/configs/pipeline_configs/base.py'
+      - 'python/sglang/multimodal_gen/configs/pipeline_configs/hunyuan_image3.py'
+      - 'python/sglang/multimodal_gen/runtime/models/dits/hunyuan_image3.py'
       # Shared diffusion files behind the TPU-only platform hooks (SPMD-safe
       # regions, fusion barrier, request drain), and their core test.
       - 'python/sglang/multimodal_gen/runtime/managers/gpu_worker.py'
@@ -163,6 +180,37 @@ tpu:
       # LTX-2 two-stage placement on platforms whose subgroup collectives need every rank.
       - 'python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/ltx_2/denoising_av.py'
       - 'python/sglang/multimodal_gen/test/unit/test_ltx2_two_stage_cfg_parallel.py'
+      # Shared files sglang_tpu/multimodal_gen/qwen_image.py patches or reads, and its test.
+      - 'python/sglang/multimodal_gen/configs/pipeline_configs/base.py'
+      - 'python/sglang/multimodal_gen/configs/pipeline_configs/qwen_image.py'
+      - 'python/sglang/multimodal_gen/runtime/models/dits/qwen_image.py'
+      - 'python/sglang/multimodal_gen/runtime/models/encoders/qwen2_5vl.py'
+      - 'python/sglang/multimodal_gen/runtime/models/encoders/qwen2_5vl_vision.py'
+      - 'python/sglang/multimodal_gen/runtime/pipelines_core/stages/image_encoding.py'
+      - 'python/sglang/multimodal_gen/runtime/pipelines_core/stages/text_encoding.py'
+      - 'python/sglang/multimodal_gen/test/unit/test_qwen_image_host_conditioning.py'
+      # The Wan-Animate-2 DiT, blocks and config that
+      # sglang_tpu/multimodal_gen/wan_animate_2.py patches.
+      - 'python/sglang/multimodal_gen/runtime/models/dits/wan_animate_2.py'
+      - 'python/sglang/multimodal_gen/runtime/models/dits/wan_animate_2_block.py'
+      - 'python/sglang/multimodal_gen/configs/pipeline_configs/wan.py'
+      # Shared files sglang_tpu/multimodal_gen/qwen_image21.py patches, and their core test.
+      - 'python/sglang/multimodal_gen/runtime/models/dits/qwen_image21.py'
+      - 'python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/qwen_image21.py'
+      - 'python/sglang/multimodal_gen/test/unit/test_qwen_image21.py'
+      # Shared diffusion warmup request builder and the core test the TPU
+      # wrapper imports.
+      - 'python/sglang/multimodal_gen/runtime/warmup_request_builder.py'
+      - 'python/sglang/multimodal_gen/test/unit/test_cfg_parallel_warmup.py'
+      - 'python/sglang/multimodal_gen/configs/models/encoders/flux_2.py'
+      - 'python/sglang/multimodal_gen/runtime/models/encoders/base.py'
+      - 'python/sglang/multimodal_gen/test/unit/test_flux2_text_encoder_fold.py'
+      # The MP4 encoder EncodeWhileDecoding uses for frames off CUDA, the MiniMax-H3
+      # stage that opts in to it, and its core test.
+      - 'python/sglang/multimodal_gen/runtime/entrypoints/utils.py'
+      - 'python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/minimax_h3/stages/decoding.py'
+      - 'python/sglang/multimodal_gen/runtime/pipelines_core/stages/encode_while_decoding.py'
+      - 'python/sglang/multimodal_gen/test/unit/test_minimax_h3_streamed_encode.py'
       - 'python/pyproject_tpu.toml'
       - 'benchmark/tpu/**'
       - 'docker/tpu.Dockerfile'

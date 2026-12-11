@@ -2,11 +2,13 @@
 
 import dataclasses
 import enum
+import functools
 import json
 import logging
 import os
 import sys
 import types
+import typing
 
 import pytest
 from jax import tree_util
@@ -21,11 +23,24 @@ from sglang_tpu.compilation.lowered_graph import (
 )
 from sglang_tpu.compilation.spmd_compiler import ExecutableInterface, InputSpec
 
-register_tpu_ci(est_time=5, suite="stage-a-test-tpu-unit")
+register_tpu_ci(est_time=5, suite="stage-a-test-tpu-unit", chips=1)
 
 
 class _Mode(enum.Enum):
     EXTEND = 1
+
+
+class _IntMode(enum.IntEnum):
+    DECODE = 1
+
+
+class _StrMode(enum.StrEnum):
+    DECODE = "DECODE"
+
+
+class _Key(typing.NamedTuple):
+    mode: str
+    rows: int
 
 
 @dataclasses.dataclass
@@ -36,6 +51,12 @@ class _Output:
 
 
 tree_util.register_dataclass(_Output)
+
+
+def _bind_receipt(model, *args, **kwargs):
+    """A module-level callback factory, as ``insert_callback`` takes one."""
+    return functools.partial(print, model, args, kwargs)
+
 
 _COMPILER_TAG = "tpu-kernel-inputs-v1:abc|tpu-rank-assignment-v1:layout8"
 COMPONENTS = {
@@ -88,6 +109,7 @@ def _graph(
     fingerprint="fp-1",
     subslice_origin=None,
     mutated_inputs=(),
+    callback_factories=(),
     **changes,
 ):
     interface = ExecutableInterface(
@@ -109,6 +131,7 @@ def _graph(
         fingerprint=fingerprint,
         subslice_origin=subslice_origin,
         mutated_inputs=mutated_inputs,
+        callback_factories=callback_factories,
     )
 
 
@@ -174,7 +197,6 @@ def test_keyed_inputs_drop_only_placement_and_secrets():
         "SGLANG_HOST_IP": "::1",
         "SGLANG_GRPC_PORT": "1",
         "SGLANG_TPU_LOWERED_GRAPH_KEY_SALT": "pod-a",
-        "TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE": "name",
         "SGLANG_RUN_ID": "sglang-run-1792005736.1178446-98414985",
         "HOME": "/root",
         # In a singleton torch world these tell engines on different chips
@@ -203,7 +225,6 @@ def test_keyed_inputs_drop_only_placement_and_secrets():
         "TORCH_TPU_TIER2_NAME": "my-model",
         "TORCH_TPU_TIER2_COMPILATION_CACHE": "my-model",
         "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": "/dev/shm/compile_cache/t3",
-        "TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT": "/dev/shm/x/tier3",
         # The deployment's own delivery settings, and the store's settings.
         "SGLANG_TPU_LOWERED_GRAPH_UNKEYED_ENV": "SGLANG_SHARED_CACHE_*,SGLANG_RING_MODE",
         "SGLANG_SHARED_CACHE_MODE": "on",
@@ -354,6 +375,83 @@ def test_graphs_with_an_unencodable_subslice_origin_are_not_written(tmp_path):
     assert not list(tmp_path.glob("*/*.exe"))
 
 
+def test_callback_factories_round_trip_as_references(tmp_path):
+    factories = (
+        functools.partial(_bind_receipt, key=("DECODE", 128)),
+        functools.partial(_bind_receipt, 3, mode=_Mode.EXTEND, rows=[1, (2, None)]),
+    )
+    _store(tmp_path, cache.Mode.SAVE).record(
+        _request(), _graph(callback_factories=factories)
+    )
+    (executable_path,) = tmp_path.glob("*/*.exe")
+    stored = json.loads(executable_path.with_suffix(".json").read_text())["callbacks"]
+    assert stored[0] == {
+        "function": f"{__name__}:_bind_receipt",
+        "args": [],
+        "kwargs": {"key": {"tuple": ["DECODE", 128]}},
+    }
+
+    loaded = _store(tmp_path, cache.Mode.LOAD).lookup(_request())
+    _assert_same_graph(loaded, _graph())
+    assert len(loaded.callback_factories) == 2
+    for actual, expected in zip(loaded.callback_factories, factories, strict=True):
+        assert actual.func is _bind_receipt
+        assert (actual.args, actual.keywords) == (expected.args, expected.keywords)
+    # A tuple stays a tuple: a list key would not compare equal at runtime.
+    assert type(loaded.callback_factories[0].keywords["key"]) is tuple
+    assert loaded.interface.callback_factories == NO_CALLBACKS
+
+
+def _closure_factory():
+    def bind(model):
+        return print
+
+    return functools.partial(bind)
+
+
+def _flagged_partial():
+    factory = functools.partial(_bind_receipt)
+    factory.flag = True
+    return factory
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        _bind_receipt,
+        lambda model: print,
+        _closure_factory(),
+        _flagged_partial(),
+        functools.partial(_bind_receipt, object()),
+        functools.partial(_bind_receipt, key={"mode": "DECODE"}),
+        functools.partial(os.path.join, "a"),
+        functools.partial(print),
+        # Subclasses of int, str and tuple would decode as their base type.
+        functools.partial(_bind_receipt, key=_IntMode.DECODE),
+        functools.partial(_bind_receipt, key=(_StrMode.DECODE, 128)),
+        functools.partial(_bind_receipt, key=_Key("DECODE", 128)),
+    ],
+    ids=[
+        "bare-function",
+        "lambda",
+        "closure",
+        "partial-attributes",
+        "object-argument",
+        "dict-argument",
+        "unkeyed-module",
+        "builtin",
+        "int-enum",
+        "str-enum-in-tuple",
+        "named-tuple",
+    ],
+)
+def test_graphs_with_unencodable_callback_factories_are_not_written(tmp_path, factory):
+    store = _store(tmp_path, cache.Mode.SAVE)
+    store.record(_request(), _graph(callback_factories=(factory,)))
+    assert store.stats["saved"] == 0
+    assert not list(tmp_path.glob("*/*.exe"))
+
+
 def _corrupt_executable(executable_path, meta_path):
     executable_path.write_bytes(executable_path.read_bytes()[:-1])
 
@@ -386,6 +484,10 @@ def _edit_meta(**changes):
         _edit_meta(process_key="0" * 64),
         _edit_meta(output_treespec_str="PyTreeDef(*)"),
         _edit_meta(output_treespec={"type": "os:system", "aux": None, "children": []}),
+        _edit_meta(callbacks=[{"function": "os:system", "args": [], "kwargs": {}}]),
+        _edit_meta(
+            callbacks=[{"function": f"{__name__}:_moved", "args": [], "kwargs": {}}]
+        ),
     ],
     ids=[
         "truncated-executable",
@@ -396,6 +498,8 @@ def _edit_meta(**changes):
         "process-key",
         "treespec-mismatch",
         "treespec-type",
+        "callback-unkeyed-module",
+        "callback-moved",
     ],
 )
 def test_load_rejects_inconsistent_entries_with_an_error_then_replaces_them(

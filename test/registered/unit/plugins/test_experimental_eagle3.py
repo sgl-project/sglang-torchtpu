@@ -25,6 +25,10 @@ from sglang_tpu.envs import envs
 from sglang_tpu.experimental.compilation.chain_compile_policy import (
     TpuChainSpecDecodeCompilePolicyMixin,
     _hidden_only_logits,
+    _skip_target_verify_logits,
+)
+from sglang_tpu.experimental.compilation.spec_compile_policy import (
+    TpuSpecDecodeCompilePolicyMixin,
 )
 from sglang_tpu.experimental.sampling.sampling_batch_info import HostPaddedSamplingInfo
 from sglang_tpu.experimental.speculative import (
@@ -343,7 +347,12 @@ class TestExperimentalEagle3(CustomTestCase):
             real_batch_size=1,
         )
         key = torch.tensor([2])
-        batch = SimpleNamespace(req_pool_indices=key, sampling_info=sampling_info)
+        from sglang_tpu.host_metadata_cache import HostMetadataCache
+
+        worker._host_metadata_cache = HostMetadataCache()
+        batch = SimpleNamespace(
+            req_pool_indices=key, sampling_info=sampling_info, spec_info=None
+        )
 
         def bucket(rows):
             return TpuSpecWorker._bucket_state(
@@ -351,7 +360,9 @@ class TestExperimentalEagle3(CustomTestCase):
                 batch,
                 rows,
                 SimpleNamespace(
-                    req_pool_indices=pad_rows(key, rows), future_indices=key
+                    req_pool_indices=pad_rows(key, rows),
+                    req_pool_indices_cpu=pad_rows(key, rows),
+                    future_indices=key,
                 ),
             )
 
@@ -846,6 +857,102 @@ class TestExperimentalEagle3(CustomTestCase):
         self.assertIs(
             _hidden_only_logits(None, normed, None, None).hidden_states, normed
         )
+
+    def test_dynamo_skip_target_verify_logits(self):
+        """Dynamo draft TARGET_VERIFY skips logits while DECODE/EXTEND delegate,
+        install() wires drafts only, and torch.compile interleaving stays cached."""
+        ids, normed = torch.zeros((4,), dtype=torch.int64), torch.ones((4, 3))
+        aux, head = torch.full((4, 3), 2.0), torch.ones((3, 4))
+        verify_b = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY)
+        decode_b = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        extend_b = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+
+        def raw_fwd(_, h, w, b, a=None):
+            return LogitsProcessorOutput(next_token_logits=h @ w, hidden_states=h)
+
+        def make_proc():
+            calls, proc = [], torch.nn.Module()
+            proc.forward = lambda _, h, w, b, a=None: (
+                calls.append(b.forward_mode),
+                raw_fwd(_, h, w, b, a),
+            )[1]
+            return proc, calls
+
+        # Wrapper skips TARGET_VERIFY (plain + EAGLE3 aux) and delegates DECODE/EXTEND.
+        proc, calls = make_proc()
+        proc.forward = _skip_target_verify_logits(proc.forward)
+        for aux_arg, expected in ((None, normed), ([aux], aux)):
+            out = proc(ids, normed, head, verify_b, aux_arg)
+            self.assertIsNone(out.next_token_logits)
+            self.assertIs(out.hidden_states, expected)
+            for batch in (decode_b, extend_b):
+                out = proc(ids, normed, head, batch, aux_arg)
+                self.assertEqual(out.next_token_logits.shape, (4, 4))
+        self.assertEqual(calls, [ForwardMode.DECODE, ForwardMode.EXTEND] * 2)
+
+        # install() wraps Dynamo drafts only; target and direct tracer keep theirs.
+        stub = object()
+        with patch.object(
+            TpuSpecDecodeCompilePolicyMixin, "install", return_value=True
+        ):
+            for is_draft, tracer, skips in (
+                (True, "dynamo", True),
+                (False, "dynamo", False),
+                (True, "direct", False),
+            ):
+                proc, calls = make_proc()
+                policy = object.__new__(TpuChainSpecDecodeCompilePolicyMixin)
+                policy.__dict__.update(
+                    owner=SimpleNamespace(
+                        model=SimpleNamespace(forward=stub),
+                        forward=stub,
+                        logits_processor=proc,
+                    ),
+                    is_draft_worker=is_draft,
+                    tracer=tracer,
+                    compiled_forward_shim=SimpleNamespace(fn=stub),
+                    _direct_compile_draft_forward=lambda: "direct_fn",
+                )
+                self.assertTrue(policy.install())
+                out = proc(ids, normed, head, verify_b)
+                self.assertEqual(out.next_token_logits is None, skips)
+                self.assertEqual(len(calls), 0 if skips else 1)
+                if tracer == "direct":
+                    self.assertEqual(policy.compiled_forward_shim.fn, "direct_fn")
+
+        # Interleaving compiled DECODE with TARGET_VERIFY triggers zero recompiles.
+        compiles = [0, 0]
+
+        def count_backend(idx):
+            def backend(gm, _):
+                compiles[idx] += 1
+                return gm.forward
+
+            return backend
+
+        proc = torch.nn.Module()
+        proc.forward = _skip_target_verify_logits(
+            torch.compile(raw_fwd, backend=count_backend(0))
+        )
+        compiled_decode = torch.compile(
+            lambda x, h, b: proc(x, h, head, b).next_token_logits,
+            backend=count_backend(1),
+            fullgraph=False,
+        )
+        for _ in range(3):
+            self.assertEqual(compiled_decode(ids, normed, decode_b).shape, (4, 4))
+            ver = proc(ids, normed, head, verify_b)
+            self.assertIsNone(ver.next_token_logits)
+            self.assertIs(ver.hidden_states, normed)
+        self.assertEqual(compiles[1], 1)
+        self.assertLessEqual(compiles[0], 1)
+        # Outer torch.compile frames must keep the TARGET_VERIFY skip (updated=()).
+        compiled_verify = torch.compile(
+            lambda x, h, b: proc(x, h, head, b), backend="eager", fullgraph=False
+        )
+        ver = compiled_verify(ids, normed, verify_b)
+        self.assertIsNone(ver.next_token_logits)
+        self.assertIs(ver.hidden_states, normed)
 
     def test_pd_prefill_ships_the_carried_hidden(self):
         """A PD prefill hands core one seed row per request: the carried hidden and DSA

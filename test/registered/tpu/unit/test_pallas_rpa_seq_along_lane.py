@@ -618,5 +618,356 @@ class TestKernelBlockSizes(CustomTestCase):
                     )
 
 
+class TestScheduleSizeBound(CustomTestCase):
+    """The HBM schedule holds every step the schedule kernel writes for a call.
+
+    The kernel writes each full SMEM schedule, and then the last one, to HBM
+    without a bounds check; past the end, the attention kernel halts with a
+    BoundsCheck. SMEM holds fewer steps as the page table grows.
+    """
+
+    def setUp(self):
+        super().setUp()
+        from sglang.test.test_utils import enter_scope
+        from sglang_tpu import pallas_export
+
+        # tpu7x SMEM on any host.
+        enter_scope(
+            self,
+            patch.object(
+                pallas_export, "get_pallas_tpu_device_kind", return_value="TPU7x"
+            ),
+        )
+        enter_scope(self, pallas_export.tpu_info_for_cpu_export())
+
+    def _config(self, mode, *, num_seqs, context, total_q_tokens, decode_query_size=1):
+        import jax.numpy as jnp
+
+        from sglang_tpu.attention.pallas.batched_rpa import configs, wrapper
+
+        model = configs.ModelConfigs(
+            num_q_heads=16, num_kv_heads=2, head_dim=64, mask_value=float("-inf")
+        )
+        serve = configs.ServingConfigs(
+            num_seqs=num_seqs,
+            page_size=256,
+            total_q_tokens=total_q_tokens,
+            num_page_indices=num_seqs * (context // 256),
+            dtype_q=jnp.bfloat16,
+            dtype_kv=jnp.float8_e4m3fn,
+            dtype_out=jnp.bfloat16,
+            decode_query_size=decode_query_size,
+        )
+        decode, mixed = wrapper.calculate_block_sizes(model, serve, 64 << 20)
+        return configs.RpaConfigs(
+            block=decode if mode == configs.RpaCase.DECODE else mixed,
+            model=model,
+            serve=serve,
+            mode=mode,
+            vmem_limit_bytes=64 << 20,
+        )
+
+    def _assert_fits(self, cfg, *, num_seqs, query_len, prefix_len):
+        from sglang_tpu.pp_chunks import chunk_pairs
+
+        # num_seqs rows of query_len queries behind prefix_len cached tokens.
+        pairs = num_seqs * chunk_pairs(
+            (0, cfg.bq_sz, cfg.bkv_sz), query_len, prefix_len
+        )
+        schedules_written = pairs // (cfg.max_steps_ub * cfg.batch_size) + 1
+        self.assertLessEqual(schedules_written, cfg.max_schedule_size_multiplier)
+
+    def test_long_context_steps_fit(self):
+        from sglang_tpu.attention.pallas.batched_rpa import configs
+
+        context = 1 << 20
+        with self.subTest("prefill: 32 rows of 1M, a 4096-token chunk on 260K"):
+            cfg = self._config(
+                configs.RpaCase.MIXED,
+                num_seqs=32,
+                context=context,
+                total_q_tokens=4096,
+            )
+            self._assert_fits(cfg, num_seqs=1, query_len=4096, prefix_len=260 << 10)
+        for num_seqs, decode_query_size in ((64, 1), (16, 4)):
+            with self.subTest(
+                f"decode: {num_seqs} rows of {decode_query_size} queries at 1M"
+            ):
+                cfg = self._config(
+                    configs.RpaCase.DECODE,
+                    num_seqs=num_seqs,
+                    context=context,
+                    total_q_tokens=num_seqs * decode_query_size,
+                    decode_query_size=decode_query_size,
+                )
+                self._assert_fits(
+                    cfg,
+                    num_seqs=num_seqs,
+                    query_len=decode_query_size,
+                    prefix_len=context - decode_query_size,
+                )
+
+    def test_up_to_128k_keeps_sixteen_schedules(self):
+        """Up to 128K context, 64 rows of this geometry stay at the 16-schedule
+        floor; a looser bound would grow the buffer and the PP chunk capacity."""
+        from sglang_tpu.attention.pallas.batched_rpa import configs
+
+        for mode in (configs.RpaCase.MIXED, configs.RpaCase.DECODE):
+            with self.subTest(mode=mode):
+                cfg = self._config(
+                    mode, num_seqs=64, context=1 << 17, total_q_tokens=16384
+                )
+                self.assertEqual(cfg.max_schedule_size_multiplier, 16)
+
+
+class TestBatchedRpaNanIsolation(CustomTestCase):
+    """CPU-runnable checks for BatchedRPA NaN isolation (#1877 + #2454)."""
+
+    def setUp(self):
+        super().setUp()
+        from sglang.test.test_utils import enter_scope
+        from sglang_tpu import pallas_export
+
+        enter_scope(
+            self,
+            patch.object(
+                pallas_export, "get_pallas_tpu_device_kind", return_value="TPU7x"
+            ),
+        )
+        enter_scope(self, pallas_export.tpu_info_for_cpu_export())
+
+    def test_mask_invalid_v_defaults_by_kv_layout(self):
+        import jax.numpy as jnp
+
+        from sglang_tpu.attention.pallas.batched_rpa import configs
+
+        base = dict(
+            num_seqs=8,
+            page_size=256,
+            total_q_tokens=8,
+            num_page_indices=8,
+            dtype_q=jnp.bfloat16,
+            dtype_kv=jnp.bfloat16,
+            dtype_out=jnp.bfloat16,
+        )
+        seq_lane_default = configs.ServingConfigs(
+            **base, kv_layout=configs.KVLayout.SEQ_ALONG_LANE
+        )
+        head_sublane_default = configs.ServingConfigs(
+            **base, kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE
+        )
+        self.assertTrue(seq_lane_default.mask_invalid_v)
+        self.assertFalse(head_sublane_default.mask_invalid_v)
+        self.assertFalse(
+            configs.ServingConfigs(
+                **base,
+                kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+                mask_invalid_v=False,
+            ).mask_invalid_v
+        )
+        self.assertTrue(
+            configs.ServingConfigs(
+                **base,
+                kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+                mask_invalid_v=True,
+            ).mask_invalid_v
+        )
+
+    def test_compute_valid_kv_mask_handles_cached_and_cp_bounds(self):
+        import jax.numpy as jnp
+        import numpy as np
+
+        from sglang_tpu.attention.pallas.batched_rpa import kernel
+
+        tokens = jnp.arange(8, dtype=jnp.int32)
+        mask = kernel._compute_valid_kv_mask(
+            tokens,
+            0,
+            [jnp.int32(5)],
+            kv_new_start_left=None,
+            kv_len_left=None,
+        )
+        np.testing.assert_array_equal(
+            np.asarray(mask),
+            np.array([True, True, True, True, True, False, False, False]),
+        )
+
+        # Attention scopes narrow the valid range to [kv_new_start_left, kv_len_left)
+        # intersected with [0, bkv_sz_valid).
+        scoped_mask = kernel._compute_valid_kv_mask(
+            tokens,
+            0,
+            [jnp.int32(6)],
+            kv_new_start_left=[jnp.int32(2)],
+            kv_len_left=[jnp.int32(4)],
+        )
+        np.testing.assert_array_equal(
+            np.asarray(scoped_mask),
+            np.array([False, False, True, True, False, False, False, False]),
+        )
+
+    def test_fuse_accum_resets_l_and_o_carry_after_nan_sequence(self):
+        """A NaN in sequence 0 must not leak into sequence 1 when fuse_accum=True."""
+        import jax
+        import jax.numpy as jnp
+        import numpy as np
+
+        from sglang_tpu.attention.pallas.batched_rpa import configs, flash_attention
+
+        class _FakeSmem:
+            def __init__(self, arr):
+                self._arr = arr
+
+            def __getitem__(self, idx):
+                return self._arr[idx]
+
+        with jax.default_device(jax.devices("cpu")[0]):
+            model = configs.ModelConfigs(
+                num_q_heads=8,
+                num_kv_heads=1,
+                head_dim=128,
+                mask_value=-1e9,
+                sm_scale=1.0 / (128**0.5),
+            )
+            serve = configs.ServingConfigs(
+                num_seqs=2,
+                page_size=256,
+                total_q_tokens=2,
+                num_page_indices=2,
+                dtype_q=jnp.float32,
+                dtype_kv=jnp.float32,
+                dtype_out=jnp.float32,
+                decode_query_size=1,
+                kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+            )
+            block = configs.BlockSizes(
+                batch_size=2, bq_sz=1, bq_c_sz=1, bkv_sz=128, n_buffer=2
+            )
+            cfgs = configs.RpaConfigs(
+                block=block,
+                model=model,
+                serve=serve,
+                mode=configs.RpaCase.DECODE,
+                vmem_limit_bytes=64 << 20,
+            )
+            self.assertTrue(cfgs.fuse_accum)
+
+            key = jax.random.PRNGKey(0)
+            q_k, k_k, v_k = jax.random.split(key, 3)
+            q = jax.random.normal(q_k, (2, 1, 8, 128), dtype=jnp.float32)
+            k = jax.random.normal(k_k, (2, 1, 128, 128), dtype=jnp.float32)
+            v = jax.random.normal(v_k, (2, 1, 128, 128), dtype=jnp.float32)
+
+            k_nan = k.at[0].set(jnp.nan)
+            v_nan = v.at[0].set(jnp.nan)
+            is_last_k = _FakeSmem(jnp.array([[True, True]]))
+            step = jnp.int32(0)
+            m_prev = jnp.full((1, 8, 128), -jnp.inf, dtype=jnp.float32)
+            l_prev = jnp.zeros((1, 8, 128), dtype=jnp.float32)
+            o_prev = jnp.zeros((1, 8, 128), dtype=jnp.float32)
+
+            def _run(k_in, v_in):
+                p, alpha_list, m_carry, l_next, _m_lanes, l_carry = (
+                    flash_attention.flash_attention_qk_softmax(
+                        step,
+                        q,
+                        k_in,
+                        m_prev,
+                        l_prev,
+                        is_last_k,
+                        processed_q_len=[jnp.int32(15), jnp.int32(15)],
+                        processed_kv_len=[jnp.int32(0), jnp.int32(0)],
+                        bq_start=0,
+                        cfgs=cfgs,
+                    )
+                )
+                o_next, o_carry = flash_attention.flash_attention_pv(
+                    p, v_in, alpha_list, o_prev, step, is_last_k, cfgs=cfgs
+                )
+                return m_carry, l_next, l_carry, o_next, o_carry
+
+            m_c, l_n, l_c, o_n, o_c = _run(k_nan, v_nan)
+            _, l_ref, _, o_ref, _ = _run(k, v)
+
+            # Sequence 0 saw NaNs; carries after step must reset cleanly to 0 / -inf.
+            self.assertTrue(bool(jnp.all(jnp.isnan(o_n[0]))))
+            self.assertTrue(bool(jnp.all(m_c == -jnp.inf)))
+            self.assertTrue(bool(jnp.all(l_c == 0.0)))
+            self.assertTrue(bool(jnp.all(o_c == 0.0)))
+            # Sequence 1 must remain completely finite and match the clean run.
+            self.assertTrue(bool(jnp.all(jnp.isfinite(l_n[1]))))
+            self.assertTrue(bool(jnp.all(jnp.isfinite(o_n[1]))))
+            np.testing.assert_allclose(
+                np.asarray(l_n[1]), np.asarray(l_ref[1]), rtol=1e-5, atol=1e-5
+            )
+            np.testing.assert_allclose(
+                np.asarray(o_n[1]), np.asarray(o_ref[1]), rtol=1e-5, atol=1e-5
+            )
+
+    def test_ragged_paged_attention_lowers_with_nan_isolation(self):
+        """Both KV layouts with mask_invalid_v lower cleanly to TPU7x MLIR."""
+        import jax
+        import jax.numpy as jnp
+        from jax import export
+
+        from sglang_tpu.attention.pallas.batched_rpa import configs, wrapper
+
+        num_seqs = 8
+        page_size = 256
+        pages_per_seq = 2
+        total_pages = num_seqs * pages_per_seq
+        num_q_heads, num_kv_heads, head_dim = 8, 2, 128
+
+        for kv_layout, kv_dtype, mask_invalid_v, ones_v in (
+            (configs.KVLayout.SEQ_ALONG_LANE, jnp.bfloat16, None, False),
+            (configs.KVLayout.SEQ_ALONG_LANE, jnp.float8_e4m3fn, None, False),
+            (configs.KVLayout.SEQ_ALONG_LANE, jnp.float8_e4m3fn, True, True),
+            (configs.KVLayout.HEAD_ALONG_SUBLANE, jnp.bfloat16, True, False),
+        ):
+            with self.subTest(
+                kv_layout=kv_layout.name,
+                kv_dtype=kv_dtype,
+                mask_invalid_v=mask_invalid_v,
+                ones_v=ones_v,
+            ):
+                kv_shape = wrapper.get_kv_cache_shape(
+                    total_pages,
+                    page_size,
+                    num_kv_heads,
+                    head_dim,
+                    kv_dtype,
+                    kv_layout=kv_layout,
+                )
+                args = (
+                    jax.ShapeDtypeStruct((8, num_q_heads, head_dim), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((8, num_kv_heads, head_dim), kv_dtype),
+                    jax.ShapeDtypeStruct((8, num_kv_heads, head_dim), kv_dtype),
+                    jax.ShapeDtypeStruct(kv_shape, kv_dtype),
+                    jax.ShapeDtypeStruct((num_seqs,), jnp.int32),
+                    jax.ShapeDtypeStruct((total_pages,), jnp.int32),
+                    jax.ShapeDtypeStruct((num_seqs + 1,), jnp.int32),
+                    jax.ShapeDtypeStruct((3,), jnp.int32),
+                )
+                with envs.SGLANG_TPU_RPA_ONES_V.override(ones_v):
+                    fn = jax.jit(
+                        lambda q, k, v, kv, kvl, pi, cuq, dist: (
+                            wrapper.ragged_paged_attention(
+                                q,
+                                k,
+                                v,
+                                kv,
+                                kvl,
+                                pi,
+                                cuq,
+                                dist,
+                                kv_layout=kv_layout,
+                                mask_invalid_v=mask_invalid_v,
+                            )
+                        )
+                    )
+                    exported = export.export(fn, platforms=("tpu",))(*args)
+                self.assertIn("tpu_custom_call", exported.mlir_module())
+
+
 if __name__ == "__main__":
     unittest.main()

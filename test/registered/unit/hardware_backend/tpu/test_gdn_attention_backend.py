@@ -447,5 +447,23 @@ class TestGDNRequestTilePadding(CustomTestCase):
                 )
 
 
+class TestGDNExtendTrimming(CustomTestCase):
+    def test_tpu_linear_backends_keep_the_padded_extend(self):
+        """TPU GDN and KDA run every extend at its compile bucket: trimming the
+        DP padding inside the compiled graph would specialize on the real token
+        count. RadixLinearAttention reads the flag off the hybrid wrapper."""
+        from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+            HybridLinearAttnBackend,
+        )
+        from sglang_tpu.attention_kda_pallas import TpuKDAAttnBackend
+
+        for backend_cls in (TpuGDNAttnBackend, TpuKDAAttnBackend):
+            with self.subTest(backend=backend_cls.__name__):
+                self.assertIs(backend_cls.linear_extend_trims_padding, False)
+                hybrid = object.__new__(HybridLinearAttnBackend)
+                hybrid.linear_attn_backend = object.__new__(backend_cls)
+                self.assertIs(hybrid.linear_extend_trims_padding, False)
+
+
 if __name__ == "__main__":
     unittest.main()
