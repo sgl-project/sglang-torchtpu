@@ -606,6 +606,75 @@ class TestTpuSplashAttentionNumerics(CustomTestCase):
         self.assertEqual(_kernel_calls(counter.graphs, ring_op), (2,))
         self.assertLess((got.float() - want).abs().max().item(), 2e-2)
 
+    def test_lazy_ring_pair_matches_the_running_max_pair(self):
+        # Qwen-Image 2.1's pair on tpu7x: a prefix step over rank 1's heads of
+        # a replicated head stack, then the target step resumed from its
+        # carry. NaN past the real counts must not leak.
+        tsa = self._kernels()
+        scale, heads = 128**-0.5, 4
+        # (prefix, its real keys, target keys, their real count, calls of
+        # the lazy prefix op and the lazy op)
+        for prefix, prefix_real, target_kv, target_real, calls in (
+            (512, 300, 4352, 4352, (1, 1)),  # prompt; static ragged target tail
+            (1024, 700, 4352, 4348, (1, 1)),  # padded target edge tile
+            (4608, 4500, 4096, 4096, (0, 2)),  # an edit's image prefix
+            (512, 300, 2816, 2810, (1, 1)),  # 768-key ragged block: sub-chunks
+        ):
+            q, k, v = _inputs(1, heads, target_kv, target_kv)
+            _, kp, vp = _inputs(2, heads, 256, prefix)
+            kp[:, :, prefix_real:], vp[:, :, prefix_real:] = float("nan"), float("nan")
+            k[:, :, target_real:], v[:, :, target_real:] = float("nan"), float("nan")
+            keys = torch.cat((kp[1:, :, :prefix_real], k[:, :, :target_real]), 2)
+            values = torch.cat((vp[1:, :, :prefix_real], v[:, :, :target_real]), 2)
+            want = _reference(q, keys, values, scale, False)
+            qt, kpt, vpt, kt, vt = (t.to("tpu") for t in (q, kp, vp, k, v))
+            errs = {}
+            for lazy in (True, False):
+                with (
+                    self.subTest(prefix=prefix, target_real=target_real, lazy=lazy),
+                    _ring_spy(tsa) as ring,
+                    patch.object(
+                        tsa,
+                        "_FLASH_RING_LAZY_PREFIX_OP",
+                        wraps=tsa._FLASH_RING_LAZY_PREFIX_OP,
+                    ) as ring_lazy_prefix,
+                    patch.object(
+                        tsa, "_FLASH_RING_LAZY_OP", wraps=tsa._FLASH_RING_LAZY_OP
+                    ) as ring_lazy,
+                ):
+                    _, carry = tsa.tpu_ring_attention_step(
+                        qt,
+                        kpt,
+                        vpt,
+                        _kv_info(heads, prefix_real),
+                        None,
+                        scale,
+                        lazy_offset=lazy,
+                    )
+                    out, _ = tsa.tpu_ring_attention_step(
+                        qt,
+                        kt,
+                        vt,
+                        _kv_info(0, target_real),
+                        carry,
+                        scale,
+                        lazy_offset=lazy,
+                    )
+                    self.assertEqual(
+                        (
+                            ring.call_count,
+                            ring_lazy_prefix.call_count,
+                            ring_lazy.call_count,
+                        ),
+                        (0, *calls) if lazy else (2, 0, 0),
+                    )
+                    out = out.to("cpu").float()
+                    self.assertFalse(torch.isnan(out).any().item())
+                    errs[lazy] = (out - want).abs().max().item()
+            print(f"prefix {prefix}, target {target_real}: max abs {errs}")
+            # bf16 output: one rounding step of slack over the running max.
+            self.assertLessEqual(errs[True], 1.5 * errs[False] + 2**-8)
+
     def _live_length_impl(self):
         tsa = self._kernels()
         impl = tsa.TpuSplashAttentionImpl(

@@ -19,8 +19,8 @@ Runtime patch, tracked debt:
       causal attention over its padded rows, then each condition image's rows
       attend every key up to the image's end (the stock segment rules). Target
       queries attend [prefix keys | target keys] as two resumable kernel
-      steps: this rank's heads of the prefix's real keys, then the target's.
-      Padded keys are never read;
+      steps with a lazily moved softmax offset: this rank's heads of the
+      prefix's real keys, then the target's. Padded keys are never read;
   (3) rotates pairs in the pair-swap form and pads the target to a multiple
       of the SP degree (its real length is the target step's key count);
   (4) right-pads the prompt tokens to a multiple of 256 (the encoder is causal,
@@ -161,10 +161,10 @@ def _target_attention(usp, q, k, v, kp, vp, layout):
     prefix_keys = layout["prefix_keys"] * layout["prefix_keys"].new_tensor([heads, 1])
     if _uses_kernel(q, kp, k):
         _, carry = tpu_splash_attn.tpu_ring_attention_step(
-            q, kp, vp, prefix_keys, None, scale
+            q, kp, vp, prefix_keys, None, scale, lazy_offset=True
         )
         out, _ = tpu_splash_attn.tpu_ring_attention_step(
-            q, k, v, layout["target_keys"], carry, scale
+            q, k, v, layout["target_keys"], carry, scale, lazy_offset=True
         )
     else:
         rows = prefix_keys[0] + torch.arange(heads, device=q.device)
