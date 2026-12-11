@@ -1594,8 +1594,8 @@ def test_w38_sc1d_lazy_rt_ep8_qbsf_bita32_and_ag_flat() -> None:
                 ),
                 (
                     8, "tpu7x=2x2x1", 32, 2, 2048, True,
-                    ["xor1_xytorus_ag_tp8_128x128_uint8", "pallas_qblock_eplb_remap_tg16384_ep8_el34"],
-                    ["pallas_fused_qb_sf_tg16384_ep8"],
+                    ["xor1_bridge_ag_tp8_pipe_128x128_uint8", "pallas_fused_qb_sf_tg16384_ep8_el34"],
+                    ["ag_1stage_hh_tp8_128x128_uint8", "xor1_xytorus_ag_tp8_128x128_uint8"],
                 ),
                 (
                     8, "tpu7x=2x2x1", 32, 2, 4096, True,
