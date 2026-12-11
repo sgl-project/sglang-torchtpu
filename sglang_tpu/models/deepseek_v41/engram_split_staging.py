@@ -467,9 +467,19 @@ class Ticket:
                 f"Engram split rows() needs a pending ticket, not {self.state}"
             )
         upload = self._slot.upload
-        t0 = time.monotonic_ns()
-        self.timestamps["rows_called"] = t0
-        deadline = None if deadline_s is None else time.monotonic() + deadline_s
+        try:
+            t0 = time.monotonic_ns()
+            self.timestamps["rows_called"] = t0
+            deadline = None if deadline_s is None else time.monotonic() + deadline_s
+        except BaseException:
+            # Nothing of this call started; an early gather from begin() may still
+            # run, so release only what is shown stopped.
+            try:
+                settled = self._settle()
+            except BaseException:
+                settled = False
+            self._finish(self.FAILED, quarantine=not settled, failures=1)
+            raise
         t_ids = t0
         try:
             gathered = False
@@ -521,7 +531,10 @@ class Ticket:
                 try:
                     staging._log_deadline(self.padded_tokens, deadline_s, e)
                 except Exception:  # noqa: BLE001 - logging must not mask the failure
-                    logger.exception("Engram split staging: deadline log failed")
+                    try:
+                        logger.exception("Engram split staging: deadline log failed")
+                    except Exception:  # noqa: BLE001
+                        pass
             raise
         with staging._lock:
             stats = staging.stats
@@ -697,13 +710,19 @@ class Ticket:
             if quarantine:
                 self._slot.quarantined = True
                 staging.stats.quarantined += 1
+            self._slot.owner = None
+            self._slot = None
+            self.state = state
+        if quarantine:
+            # After the terminal transition: a failing log handler cannot keep the
+            # slot owned or the ticket in progress.
+            try:
                 logger.error(
                     "Engram split staging: quarantined a slot of bucket %d",
                     self.padded_tokens,
                 )
-            self._slot.owner = None
-            self._slot = None
-            self.state = state
+            except Exception:  # noqa: BLE001 - diagnostics must not change ownership
+                pass
 
 
 class SplitStaging:

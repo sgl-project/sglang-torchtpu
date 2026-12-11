@@ -1693,3 +1693,59 @@ def test_a_failing_deadline_log_still_releases_the_slot(request, monkeypatch):
     assert staging.stats.deadlines == 1
     Stuck.gate.set()
     staging.close()
+
+
+class _RaisingHandler(logging.Handler):
+    def emit(self, record):
+        raise RuntimeError("log handler failed")
+
+
+def test_a_raising_log_handler_never_keeps_a_slot_owned():
+    """Quarantine logging runs after the terminal transition: with a log handler
+    that raises, consumer_failed() still releases the slot quarantined and the
+    ticket is done; the original error of a failing caller is unaffected."""
+    emb = _embedding()
+    staging = _staging(emb, buckets=(16,), threads=2)
+    ids = _ids(16).reshape(-1)
+    handler = _RaisingHandler()
+    handler.raiseExceptions = True
+    log = logging.getLogger(ess.__name__)
+    log.addHandler(handler)
+    old_raise, logging.raiseExceptions = logging.raiseExceptions, True
+    try:
+        t0 = staging.begin(ids)
+        t0.rows()
+        t0.consumer_failed()
+        assert t0.state == ess.Ticket.FAILED and t0.done
+        assert staging.stats.quarantined == 1
+        t1 = staging.begin(ids)  # the other slot is free and usable
+        t1.abort()
+    finally:
+        log.removeHandler(handler)
+        logging.raiseExceptions = old_raise
+    staging.close()
+
+
+def test_an_interrupt_at_the_start_of_rows_releases_the_slot(monkeypatch):
+    """The first clock reads of rows() run inside its cleanup: an interrupt there
+    releases the slot (nothing was started) and propagates unchanged."""
+    emb = _embedding()
+    staging = _staging(emb, buckets=(16,), threads=2)
+    ticket = staging.begin(_ids(16).reshape(-1))
+    slot = ticket._slot
+    real = ess.time.monotonic_ns
+    calls = []
+
+    def interrupting():
+        calls.append(1)
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+        return real()
+
+    monkeypatch.setattr(ess.time, "monotonic_ns", interrupting)
+    with pytest.raises(KeyboardInterrupt):
+        ticket.rows()
+    monkeypatch.setattr(ess.time, "monotonic_ns", real)
+    assert ticket.done and ticket.state == ess.Ticket.FAILED
+    assert slot.owner is None and not slot.quarantined
+    staging.close()
