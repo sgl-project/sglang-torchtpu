@@ -278,7 +278,6 @@ def _stage_mesh_ring(stage: int, stage_size: int, group):
     from jax import lax
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
-    from torch_tpu._internal import pallas as tpu_pallas
 
     spec = jax.sharding.PartitionSpec("stage")
     mesh = torch.tpu.pallas.get_pallas_mesh(axis_names=("stage",), process_group=group)
