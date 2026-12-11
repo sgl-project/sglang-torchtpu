@@ -27,7 +27,7 @@ _SUPPORTED_DRAFT_ATTENTION_BACKENDS = frozenset(
 )
 _DEFAULT_DRAFT_ATTENTION_BACKEND = "pallas_tpu_rpa_v3"
 
-# Set by patch_torch.monkey_patch_torch_tpu_env in the scheduler worker;
+# Set by worker_env.monkey_patch_torch_tpu_env in the scheduler worker;
 # unlike WORLD_SIZE, no launcher exports it into the parent environment.
 _WORKER_BOOTSTRAP_MARKER = "SGLANG_TPU_CACHE_DP_SCOPE"
 
@@ -61,7 +61,7 @@ class TpuOOTPlatform(TpuSRTPlatform):
     def init_backend(self) -> None:
         # model_runner.py calls this at module import on the OOT path, in every
         # process and before the per-rank TPU env exists; the worker bootstrap
-        # (initialize_torch_tpu_worker) calls it again, and that call is the real one.
+        # (TpuSRTPlatform.prepare_worker) calls it again; that call is the real one.
         if os.environ.get(_WORKER_BOOTSTRAP_MARKER) is None:
             logger.debug("Deferring TPU backend init to the worker bootstrap.")
             return
