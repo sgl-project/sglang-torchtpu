@@ -9,6 +9,13 @@ host-only path and the prefill is told whether it was stored (VICTIM_ACK).
 A tail push (VICTIM_TAIL_PUSH) leaves out a prefix this decode is known to
 hold. Its ranks then agree that each still holds it, host-lock it for the read
 and read only the pushed pages; a prefix any rank lost declines the push.
+
+With a windowed speculative draft, a push with a window also carries the
+draft's window: the prefill's DRAFT_SWA sidecar pages with the window pages'
+ids. It is read into this decode's sidecar pages with the ids of the landing's
+window pages, and the session is inserted only if that read succeeded too. A
+push that carries a draft window to a decode without the sidecar, or none to a
+decode with it, is declined.
 """
 
 from __future__ import annotations
@@ -55,8 +62,11 @@ class _DramLanding(msgspec.Struct):
     indices: Any
     # Host pages reserved for the window of a hybrid model.
     swa_indices: Any = None
-    # The native reads that started, into ``indices`` and ``swa_indices``.
+    # The native reads that started, into ``indices`` and ``swa_indices``
+    # (and, for a draft window, into the sidecar pages of ``swa_indices``).
     read_ids: List[str] = msgspec.field(default_factory=list)
+    # Whether a read of the draft's window started.
+    draft_window: bool = False
     # A rank's read did not start: the pages wait for the reads that did,
     # then are freed.
     failed: bool = False
@@ -75,6 +85,7 @@ class DecodeDramVictimReceiver:
         self._page_size = ctx.page_size
         self._host_pool = ctx.host_pool
         self._swa_host_pool = ctx.swa_host_pool
+        self._draft_swa_host_pool = ctx.draft_swa_host_pool
         self._window_tokens = ctx.window_tokens
         self._lockstep = ctx.lockstep
         self._iterations = 0
@@ -93,6 +104,10 @@ class DecodeDramVictimReceiver:
                 "prefix_missing",
                 "failed",
                 "dropped",
+                # A windowed draft: draft window tokens of landed sessions,
+                # and pushes declined because only one role moves that window.
+                "landed_draft_swa_tokens",
+                "draft_window_mismatch",
             ),
             0,
         )
@@ -137,6 +152,9 @@ class DecodeDramVictimReceiver:
                     len(push.blocks),
                     len(push.swa_blocks),
                     push.first_page,
+                    # Whether the push carries a draft window, so that every
+                    # rank takes the same decision on it below.
+                    *((1,) if push.draft_swa_address else ()),
                 ),
             ): key
             for key, push in received.items()
@@ -194,7 +212,16 @@ class DecodeDramVictimReceiver:
         """Reserve host pages for the push's full KV and, on a hybrid model,
         its window, then start the native reads into them. A tail push first
         host-locks the prefix it leaves out, so making room cannot evict it.
-        Returns "granted", "no_room" or "prefix_missing"."""
+        Returns "granted", "no_room", "prefix_missing" or
+        "draft_window_mismatch"."""
+        # The window is usable here only with the draft's window when this
+        # engine has the sidecar, and a decode without it cannot hold one.
+        # Both are the same on every rank (the manifest covers the first).
+        carries_draft = bool(push.draft_swa_address)
+        if carries_draft != (
+            bool(push.swa_blocks) and self._draft_swa_host_pool is not None
+        ):
+            return "draft_window_mismatch"
         reused, locks = None, []
         if push.first_page:
             held = self._held_prefix(push)
@@ -220,8 +247,10 @@ class DecodeDramVictimReceiver:
             reused=reused,
             locks=locks,
         )
-        started = (not push.blocks or self._start_full_read(landing)) and (
-            not push.swa_blocks or self._start_window_read(landing)
+        started = (
+            (not push.blocks or self._start_full_read(landing))
+            and (not push.swa_blocks or self._start_window_read(landing))
+            and (not carries_draft or self._start_draft_window_read(landing))
         )
         # A rank whose read started cannot release its live destination, so
         # all ranks keep their allocations until the started reads settle.
@@ -286,6 +315,26 @@ class DecodeDramVictimReceiver:
         )
         if started:
             landing.read_ids.append(read_id)
+        return started
+
+    def _start_draft_window_read(self, landing: _DramLanding) -> bool:
+        """Read the pushed draft window into this decode's sidecar pages of
+        the landing's window: the sidecar is addressed by the SWA host pages,
+        on the prefill (``swa_blocks``) as here (``swa_indices``). The prefill
+        registered it under the push's UUID on its sidecar pool."""
+        push = landing.push
+        read_id = victim_transfer_id(push.prefill, push.seq, draft=True)
+        started = self._channel.start_host_read(
+            read_id,
+            push.uuid,
+            push.draft_swa_address,
+            list(push.swa_blocks),
+            host_page_ids(self._swa_host_pool, landing.swa_indices),
+            draft=True,
+        )
+        if started:
+            landing.read_ids.append(read_id)
+            landing.draft_window = True
         return started
 
     def finish_agreed_landings(self) -> None:
@@ -369,6 +418,8 @@ class DecodeDramVictimReceiver:
             return False
         self.stats["landed"] += 1
         self.stats["landed_tokens"] += len(push.tokens) - prefix_len
+        if landing.draft_window:
+            self.stats["landed_draft_swa_tokens"] += len(landing.swa_indices)
         if reused is not None:
             self.stats["reused_tokens"] += len(reused)
         return True

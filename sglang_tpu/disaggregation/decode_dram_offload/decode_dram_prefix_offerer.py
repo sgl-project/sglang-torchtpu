@@ -1,6 +1,11 @@
 """Decode side of the recall: offer the pushed prefix this decode holds in its
 DRAM (HiCache host pool) back to the prefill that serves the session's next
 turn, and keep it pinned until the prefill's read settled.
+
+With a windowed speculative draft the offered window stands for the draft's
+window too: the channel registers the DRAFT_SWA sidecar pages with the window
+pages' ids when the prefill pulls (``_register_pull_locked``), and the pin
+below is held until that read settled as well (it is one of the room's reads).
 """
 
 from __future__ import annotations

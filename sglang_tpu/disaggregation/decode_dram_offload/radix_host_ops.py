@@ -123,6 +123,22 @@ def swa_host_pool(cache: Any) -> Any:
     return cache.host_pool_group.get_pool(PoolName.SWA)
 
 
+def draft_swa_host_pool(cache: Any) -> Any:
+    """The host pool of a windowed speculative draft's DRAFT_SWA sidecar; None
+    without one. The sidecar has no allocator of its own: HiCache reads and
+    writes it at the host indices of the SWA host pool (its SidecarPoolSpec
+    names that pool as ``indices_from_pool``), so the draft's window of a
+    branch sits in the sidecar pages with the ids of the branch's window
+    pages. startup_validation.py refuses a sidecar addressed any other way."""
+    if not cache.supports_swa():
+        return None
+    if not any(
+        spec.pool_name == PoolName.DRAFT_SWA for spec in cache.sidecar_pool_specs
+    ):
+        return None
+    return cache.cache_controller.mem_pool_host.get_pool(PoolName.DRAFT_SWA)
+
+
 def window_tokens(cache: Any, page_size: int) -> int:
     """The sliding window in tokens, rounded up to whole pages; 0 on a
     full-only model."""

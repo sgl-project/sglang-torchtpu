@@ -9,6 +9,12 @@ prefill reads them into reserved host pages and inserts them as a host-only
 node before the request leaves the bootstrap queue. Only normal prefill
 admission loads these pages into HBM, so the recall uses no device page and no
 staging slot on either role.
+
+With a windowed speculative draft, the recall also reads the draft's window:
+the decode's DRAFT_SWA sidecar pages with the offered window pages' ids, into
+this engine's sidecar pages with the ids of the reserved window pages. HiCache
+loads the sidecar back from exactly those pages when it loads the window. The
+pull is inserted only if every one of its reads succeeded.
 """
 
 from __future__ import annotations
@@ -92,6 +98,8 @@ class DramPrefixPullPlan(msgspec.Struct):
     # The native reads that started; ``started`` once the decode's READY was
     # acted on, while the pull is only asked for before.
     read_ids: List[str] = msgspec.field(default_factory=list)
+    # Whether a read of the draft's window started (a windowed draft).
+    draft_window: bool = False
     started: bool = False
     # Set once every rank saw the read settle: True only if it succeeded everywhere.
     agreed_done: Optional[bool] = None
@@ -126,6 +134,7 @@ class PrefillDramPrefixPuller:
         self._page_size = ctx.page_size
         self._host_pool = ctx.host_pool
         self._swa_host_pool = ctx.swa_host_pool
+        self._draft_swa_host_pool = ctx.draft_swa_host_pool
         self._window_pages = ctx.window_tokens // ctx.page_size
         self._lockstep = ctx.lockstep
         # Landing pages of in-flight recalls sit outside the tree until
@@ -157,6 +166,8 @@ class PrefillDramPrefixPuller:
                 "pulls",
                 "pulled_tokens",
                 "pulled_swa_tokens",
+                # Draft window tokens of inserted pulls (a windowed draft).
+                "pulled_draft_swa_tokens",
                 "skipped_local_host",
                 "filtered_offers",
                 "no_memory",
@@ -446,6 +457,8 @@ class PrefillDramPrefixPuller:
             self.stats["pulls"] += 1
             self.stats["pulled_tokens"] += len(plan.new_indices)
             self.stats["pulled_swa_tokens"] += swa_tokens
+            if plan.draft_window:
+                self.stats["pulled_draft_swa_tokens"] += swa_tokens
         unlock_host_path(self._cache, plan.locks)
         return inserted
 
@@ -560,12 +573,19 @@ class PrefillDramPrefixPuller:
             return False
         if ready.has_window != bool(plan.swa_remote):
             return False
+        # With the sidecar, the window is taken only with the draft's window;
+        # without it, a decode that registered one runs another draft plan.
+        wants_draft = bool(plan.swa_remote) and self._draft_swa_host_pool is not None
+        if ready.has_draft_window != wants_draft:
+            return False
         plan.ready = ready
-        # A read that started keeps its landing owned also when the other one
+        # A read that started keeps its landing owned also when another one
         # of the pull does not start.
         if not self._start_full_read(room, plan, ready):
             return False
-        return not plan.swa_remote or self._start_window_read(room, plan, ready)
+        if plan.swa_remote and not self._start_window_read(room, plan, ready):
+            return False
+        return not wants_draft or self._start_draft_window_read(room, plan, ready)
 
     def _start_full_read(
         self, room: int, plan: DramPrefixPullPlan, ready: PrefixRegistration
@@ -596,6 +616,26 @@ class PrefillDramPrefixPuller:
         )
         if started:
             plan.read_ids.append(read_id)
+        return started
+
+    def _start_draft_window_read(
+        self, room: int, plan: DramPrefixPullPlan, ready: PrefixRegistration
+    ) -> bool:
+        """Read the draft's window from the decode's sidecar pages of the
+        offered window into this engine's sidecar pages of the reserved
+        window: on both roles the sidecar is addressed by the SWA host pages."""
+        read_id = self._channel.prefix_req_id(room, draft=True)
+        started = self._channel.start_host_read(
+            read_id,
+            ready.draft_swa_uuid,
+            ready.draft_swa_endpoint,
+            plan.swa_remote,
+            host_page_ids(self._swa_host_pool, plan.swa_indices),
+            draft=True,
+        )
+        if started:
+            plan.read_ids.append(read_id)
+            plan.draft_window = True
         return started
 
     def _unpin(self, room: int) -> None:

@@ -8,6 +8,10 @@ where they end on a hybrid sliding-window model. The decode pulls them into
 its host pages, inserts the session and answers (VICTIM_ACK). On a stored
 session the prefill makes its own copy the next eviction victim.
 
+With a windowed speculative draft, the draft's window (the DRAFT_SWA sidecar
+pages with the window pages' ids) is registered and read with the window; a
+push is stored only if all its reads succeeded.
+
 The prefill remembers, on each node of a stored or recalled path, which decode
 holds the path up to it. A later push to that decode leaves out the longest
 such prefix (VICTIM_TAIL_PUSH): shared prefixes and grown sessions are not
@@ -86,7 +90,8 @@ class _PushInFlight(msgspec.Struct):
     locks: List[Any]
     sent_at: float
     # The accepted native registrations of the leaf's pages (full, then the
-    # window of a hybrid model); ``registered`` once all were accepted.
+    # window of a hybrid model, then the draft's window of a windowed draft);
+    # ``registered`` once all were accepted.
     read_ids: List[str] = msgspec.field(default_factory=list)
     registered: bool = False
     # The decode's answer; False also once the offer could not be sent, timed
@@ -97,9 +102,15 @@ class _PushInFlight(msgspec.Struct):
     first_page: int = 0
     # The decode did not answer before the timeout.
     no_reply: bool = False
+    # Tokens of the draft's window the push registered; 0 without a draft.
+    draft_swa_tokens: int = 0
 
 
-def victim_transfer_id(prefill: str, seq: int, *, swa: bool = False) -> str:
+def victim_transfer_id(
+    prefill: str, seq: int, *, swa: bool = False, draft: bool = False
+) -> str:
+    if draft:
+        return f"victim:{prefill}:{seq}:draft"
     return f"victim:{prefill}:{seq}" + (":swa" if swa else "")
 
 
@@ -116,6 +127,7 @@ class PrefillDramVictimPusher:
         self._cache = ctx.cache
         self._host_pool = ctx.host_pool
         self._swa_host_pool = ctx.swa_host_pool
+        self._draft_swa_host_pool = ctx.draft_swa_host_pool
         self._window_tokens = ctx.window_tokens
         self._page_size = ctx.page_size
         self._lockstep = ctx.lockstep
@@ -146,6 +158,8 @@ class PrefillDramVictimPusher:
                 "tail_pushes",
                 "tail_pages_skipped",
                 "prefix_missing",
+                # Draft window tokens of stored pushes (a windowed draft).
+                "stored_draft_swa_tokens",
             ),
             0,
         )
@@ -276,6 +290,7 @@ class PrefillDramVictimPusher:
         unlock_host_path(self._cache, push.locks)
         self._channel.forget_victim(push.seq)
         if stored:
+            self.stats["stored_draft_swa_tokens"] += push.draft_swa_tokens
             self._record_held(push.leaf, push.decode)
             # The decode holds the session now: its path here goes first in
             # every eviction order.
@@ -411,7 +426,11 @@ class PrefillDramVictimPusher:
         """Register the leaf's host pages as the sources of the decode's reads:
         the full pages, and on a hybrid model the window pages under the same
         UUID on their own pool. An accepted registration stays in ``read_ids``
-        when a later one is refused: it drains before the push settles."""
+        when a later one is refused: it drains before the push settles.
+
+        With a windowed draft, the draft's window is registered too: the
+        sidecar pages with the window pages' ids, under the same UUID on the
+        sidecar pool. A refusal of it declines the push like a refused window."""
         for swa, part in ((False, pages), (True, swa_pages)):
             if not part:
                 continue
@@ -419,6 +438,14 @@ class PrefillDramVictimPusher:
             if not self._channel.register_host_read(read_id, uuid, part, swa=swa):
                 return False
             push.read_ids.append(read_id)
+        if swa_pages and self._draft_swa_host_pool is not None:
+            read_id = victim_transfer_id(self._namespace, push.seq, draft=True)
+            if not self._channel.register_host_read(
+                read_id, uuid, swa_pages, draft=True
+            ):
+                return False
+            push.read_ids.append(read_id)
+            push.draft_swa_tokens = len(swa_pages) * self._page_size
         return True
 
     def _pick_coldest_host_leaf(
