@@ -61,6 +61,18 @@ class TestPlanSplit(unittest.TestCase):
         )
         self.assertEqual(plan.split_layer, 14)
 
+    def test_a_decoder_tail_at_the_split_layer_is_accepted(self):
+        # The boundary: the replay tail starts at the first tail layer, so the
+        # head (layers [0, 14)) still carries every row.
+        plan = engram_split.plan_split(
+            hbm_hash_indices=(0,), late_layer_start=14, **_CHECKPOINT
+        )
+        self.assertEqual(plan.split_layer, 14)
+        with self.assertRaisesRegex(ValueError, "decoder replay tail"):
+            engram_split.plan_split(
+                hbm_hash_indices=(0,), late_layer_start=13, **_CHECKPOINT
+            )
+
 
 class TestCheckSupported(unittest.TestCase):
     _OK = dict(
