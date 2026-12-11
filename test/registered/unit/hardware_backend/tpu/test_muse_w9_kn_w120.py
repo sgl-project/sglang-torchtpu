@@ -160,18 +160,18 @@ def test_w120_kn_ring4k_slot_promotion_contracts_and_aot():
     kw_opt, _ = _run_kn(16, 128, 68, 130, rm_s=rm16, rm_f=f"{rm16},s2", lhs_fp8=True)
     assert (kw_opt["rpa_cfg_ful"].chunk_sz, kw_opt["rpa_cfg_ful"].num_slots) == (16384, 2)
 
-    # 2. TP=16 B=256 256K stays c16384 s=2 (s=3 OOMs VMEM).
-    kw_256, _ = _run_kn(16, 256, 68, 514, rm_s=rm16, rm_f=rm16, lhs_fp8=False)
+    # 2. TP=16 B=256 256K: w121 promotes to c8192 s=4; explicit c16384 opt-out keeps s=2 (s=3 OOMs VMEM).
+    kw_256, _ = _run_kn(16, 256, 68, 514, rm_s=rm16, rm_f=f"{rm16},c16384", lhs_fp8=False)
     assert (kw_256["rpa_cfg_ful"].chunk_sz, kw_256["rpa_cfg_ful"].num_slots) == (16384, 2)
 
-    # 3. TP=16 B=384: pps=98 stays c8k s=3; pps=130/258 -> c8k s=4; pps=514 -> c16k s=3 (all AOT checked).
-    kw_384_48, _ = _run_kn(16, 384, 68, 98, rm_s=rm16, rm_f=rm16, lhs_fp8=True)
+    # 3. TP=16 B=384: pps=98 stays c8k s=3 (under c8192 opt-out); pps=258 -> c8k s=4 (c8192); pps=514 -> c16k s=3.
+    kw_384_48, _ = _run_kn(16, 384, 68, 98, rm_s=rm16, rm_f=f"{rm16},c8192", lhs_fp8=True)
     assert (kw_384_48["rpa_cfg_ful"].chunk_sz, kw_384_48["rpa_cfg_ful"].num_slots) == (8192, 3)
-    kw_384_128, _ = _run_kn(16, 384, 68, 258, rm_s=rm16, rm_f=rm16, lhs_fp8=True, compile_aot=True)
+    kw_384_128, _ = _run_kn(16, 384, 68, 258, rm_s=rm16, rm_f=f"{rm16},c8192", lhs_fp8=True, compile_aot=True)
     assert (kw_384_128["rpa_cfg_ful"].chunk_sz, kw_384_128["rpa_cfg_ful"].num_slots) == (8192, 4)
     kw_384_256, _ = _run_kn(16, 384, 68, 514, rm_s=rm16, rm_f=rm16, lhs_fp8=True, compile_aot=True)
     assert (kw_384_256["rpa_cfg_ful"].chunk_sz, kw_384_256["rpa_cfg_ful"].num_slots) == (16384, 3)
-    kw_384_s3, _ = _run_kn(16, 384, 68, 258, rm_s=rm16, rm_f=f"{rm16},s3", lhs_fp8=True)
+    kw_384_s3, _ = _run_kn(16, 384, 68, 258, rm_s=rm16, rm_f=f"{rm16},c8192,s3", lhs_fp8=True)
     assert (kw_384_s3["rpa_cfg_ful"].chunk_sz, kw_384_s3["rpa_cfg_ful"].num_slots) == (8192, 3)
 
     # 4. TP=16 B=512: pps=68 stays c8k s=3; pps=130 -> c8k s=4 (both W4A8 & BF16 AOT checked!).
@@ -181,12 +181,12 @@ def test_w120_kn_ring4k_slot_promotion_contracts_and_aot():
         kw_512_64, _ = _run_kn(16, 512, 68, 130, rm_s=rm16, rm_f=rm16, lhs_fp8=fp8_v, compile_aot=True)
         assert (kw_512_64["rpa_cfg_ful"].chunk_sz, kw_512_64["rpa_cfg_ful"].num_slots) == (8192, 4)
 
-    # 5. TP=8 B=384/512: pps=36 stays c4k s=3; pps>=64 -> c4k s=4 (W4A8 & BF16 AOT checked!); s3 opt-out intact.
+    # 5. TP=8 B=384/512: pps=36 stays c4k s=3; pps>=64 -> c4k s=4 (under c4096 opt-out on B=384; B=512 default); s3 opt-out intact.
     kw8_384_16, _ = _run_kn(8, 384, 36, 36, rm_s=rm8, rm_f=rm8, lhs_fp8=True)
     assert (kw8_384_16["rpa_cfg_ful"].chunk_sz, kw8_384_16["rpa_cfg_ful"].num_slots) == (4096, 3)
-    kw8_384_64, _ = _run_kn(8, 384, 68, 130, rm_s=rm8, rm_f=rm8, lhs_fp8=False, compile_aot=True)
+    kw8_384_64, _ = _run_kn(8, 384, 68, 130, rm_s=rm8, rm_f=f"{rm8},c4096", lhs_fp8=False, compile_aot=True)
     assert (kw8_384_64["rpa_cfg_ful"].chunk_sz, kw8_384_64["rpa_cfg_ful"].num_slots) == (4096, 4)
-    kw8_384_opt, _ = _run_kn(8, 384, 68, 130, rm_s=rm8, rm_f=f"{rm8},s3", lhs_fp8=False)
+    kw8_384_opt, _ = _run_kn(8, 384, 68, 130, rm_s=rm8, rm_f=f"{rm8},c4096,s3", lhs_fp8=False)
     assert (kw8_384_opt["rpa_cfg_ful"].chunk_sz, kw8_384_opt["rpa_cfg_ful"].num_slots) == (4096, 3)
     for fp8_v in (True, False):
         kw8_512_64, _ = _run_kn(8, 512, 68, 130, rm_s=rm8, rm_f=rm8, lhs_fp8=fp8_v, compile_aot=True)
