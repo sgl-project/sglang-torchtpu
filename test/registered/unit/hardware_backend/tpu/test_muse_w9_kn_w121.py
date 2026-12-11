@@ -159,17 +159,17 @@ def test_w121_kn_ring4k_chunk_promotion_contracts_and_aot():
     kw_opt, _ = _run_kn(16, 384, 68, 130, rm_s=rm16, rm_f=f"{rm16},c8192", lhs_fp8=True)
     assert (kw_opt["rpa_cfg_ful"].chunk_sz, kw_opt["rpa_cfg_ful"].num_slots) == (8192, 4)
 
-    # 2. TP=16 B=256 256K (pps>272) -> c8192 s=4 g=4; explicit c16384 opt-out keeps (16384, 2, 4).
+    # 2. TP=16 B=256 256K (pps>=200) -> w122 promotes to c16384 s=4 g=2; explicit c16384 opt-out keeps (16384, 2, 4).
     kw, _ = _run_kn(16, 256, 68, 514, rm_s=rm16, rm_f=rm16, lhs_fp8=False, compile_aot=True)
-    assert (kw["rpa_cfg_ful"].chunk_sz, kw["rpa_cfg_ful"].num_slots, kw["rpa_cfg_ful"].ring_group_size) == (8192, 4, 4)
+    assert (kw["rpa_cfg_ful"].chunk_sz, kw["rpa_cfg_ful"].num_slots, kw["rpa_cfg_ful"].ring_group_size) == (16384, 4, 2)
     kw_opt, _ = _run_kn(16, 256, 68, 514, rm_s=rm16, rm_f=f"{rm16},c16384", lhs_fp8=False)
     assert (kw_opt["rpa_cfg_ful"].chunk_sz, kw_opt["rpa_cfg_ful"].num_slots) == (16384, 2)
 
-    # 3. TP=8 B=384 pps>=64 -> c8192 s=3 g=4 (AOT checked on 64K & 256K); pps=36 stays c4096 s=3.
+    # 3. TP=8 B=384 64K (64<=pps<200) -> c8192 s=3 g=4; 256K (pps>=200) -> w122 c16384 s=3 g=2; pps=36 stays c4096 s=3.
     kw, _ = _run_kn(8, 384, 68, 130, rm_s=rm8, rm_f=rm8, lhs_fp8=False, compile_aot=True)
     assert (kw["rpa_cfg_ful"].chunk_sz, kw["rpa_cfg_ful"].num_slots, kw["rpa_cfg_ful"].ring_group_size) == (8192, 3, 4)
     kw_256, _ = _run_kn(8, 384, 68, 514, rm_s=rm8, rm_f=rm8, lhs_fp8=False, compile_aot=True)
-    assert (kw_256["rpa_cfg_ful"].chunk_sz, kw_256["rpa_cfg_ful"].num_slots, kw_256["rpa_cfg_ful"].ring_group_size) == (8192, 3, 4)
+    assert (kw_256["rpa_cfg_ful"].chunk_sz, kw_256["rpa_cfg_ful"].num_slots, kw_256["rpa_cfg_ful"].ring_group_size) == (16384, 3, 2)
     kw_16, _ = _run_kn(8, 384, 36, 36, rm_s=rm8, rm_f=rm8, lhs_fp8=True)
     assert (kw_16["rpa_cfg_ful"].chunk_sz, kw_16["rpa_cfg_ful"].num_slots) == (4096, 3)
     kw_c4, _ = _run_kn(8, 384, 68, 130, rm_s=rm8, rm_f=f"{rm8},c4096", lhs_fp8=False)
