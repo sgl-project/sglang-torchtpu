@@ -10210,6 +10210,7 @@ def _run_chip_b2_vmem_core(
         use_dz_split = (
             world_size == 16
             and (not next_in_is_packed_3d)
+            and (next_in_vmem.dtype != jnp.float8_e4m3fn)
             and rows >= 128
             and rows > bm_qkv_b2
             and _use_tp16_parallel_xyz_ag(
