@@ -192,7 +192,7 @@ class TestWorkerSwitchesDraftSteps(CustomTestCase):
 
         def warmup(op, *args):
             if op is spec_ops.select_verify_rows:
-                selections.append((tuple(args[0].shape), args[2]))
+                selections.append((tuple(args[0].shape), args[3]))
             return op(*args)
 
         with (
@@ -208,7 +208,7 @@ class TestWorkerSwitchesDraftSteps(CustomTestCase):
         ):
             worker._warmup_logical_bs_ops()
         self.assertEqual(
-            set(selections), {((b, 17), 8) for b in (1, 2, 4)} | {((8, 17), 4)}
+            set(selections), {((b, 16), 8) for b in (1, 2, 4)} | {((8, 16), 4)}
         )
 
 
