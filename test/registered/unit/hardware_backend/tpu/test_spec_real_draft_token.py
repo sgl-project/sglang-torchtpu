@@ -7,6 +7,7 @@ import torch
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.experimental.speculative.spec_ops import (
+    _simulated_real_traced,
     simulated_real_draft_accept_inputs,
 )
 
@@ -53,6 +54,19 @@ class TestSimulatedRealDraftAcceptInputs(CustomTestCase):
         )
         self.assertEqual(num_correct.tolist(), [0])
         self.assertEqual(bonus.tolist(), [7])
+
+    def test_traced_pick_matches_eager_gather(self):
+        # The fused accept programs trace an int32 one-hot pick in place of the gather.
+        gen = torch.Generator().manual_seed(0)
+        target = torch.randint(0, 1000, (5, 8), dtype=torch.int32, generator=gen)
+        drafts = torch.randint(0, 1000, (5, 7), dtype=torch.int64, generator=gen)
+        forced = torch.tensor([0, 3, 7, 7, 5], dtype=torch.int64)
+        num_verify = torch.tensor([7, 7, 7, 2, 0], dtype=torch.int32)
+        eager = simulated_real_draft_accept_inputs(target, drafts, forced, num_verify)
+        traced = _simulated_real_traced(target, drafts, forced, num_verify)
+        for a, b in zip(eager, traced):
+            self.assertEqual(a.tolist(), b.tolist())
+            self.assertEqual(a.dtype, b.dtype)
 
 
 if __name__ == "__main__":

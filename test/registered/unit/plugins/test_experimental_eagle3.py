@@ -128,6 +128,7 @@ class TestExperimentalEagle3(CustomTestCase):
         worker.num_verify_rows = 4
         worker._dp_attention = False
         worker._sampled_drafts = False
+        worker._simulate_acc_len = 0
         worker._target_worker = SimpleNamespace(
             model_runner=SimpleNamespace(max_running_requests=2)
         )

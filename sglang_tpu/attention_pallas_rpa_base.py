@@ -840,6 +840,46 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         if get_parallel().attn_cp_size > 1 and model_runner.device == "tpu":
             get_write_rows_op()
 
+    # (width, int32 [bs] seq_lens + width) a spec worker's compiled program built
+    # for the next TARGET_VERIFY forward; spares two eager launches.
+    _next_verify_kv_lens: tuple[int, torch.Tensor] | None = None
+    _warned_unused_verify_kv_lens: bool = False
+
+    def set_next_verify_kv_lens(self, width: int, kv_lens: torch.Tensor) -> None:
+        """Hand the next TARGET_VERIFY forward its int32 kv lengths (seq_lens + width)."""
+        if kv_lens.dtype != torch.int32:
+            raise TypeError(
+                f"TARGET_VERIFY kv lengths must be int32, got {kv_lens.dtype}"
+            )
+        if (
+            self._next_verify_kv_lens is not None
+            and not self._warned_unused_verify_kv_lens
+        ):
+            # A forward that never builds RPA metadata leaves the lengths unused;
+            # it still runs correctly, it only gains nothing.
+            type(self)._warned_unused_verify_kv_lens = True
+            logger.warning(
+                "%s: handed TARGET_VERIFY kv lengths were never used.",
+                type(self).__name__,
+            )
+        self._next_verify_kv_lens = (width, kv_lens)
+
+    def _target_verify_kv_lens(
+        self, forward_batch: ForwardBatch, verify_width: int
+    ) -> torch.Tensor:
+        handed = self._next_verify_kv_lens
+        if handed is None:
+            return (forward_batch.seq_lens + verify_width).to(torch.int32)
+        self._next_verify_kv_lens = None
+        width, kv_lens = handed
+        if width != verify_width or kv_lens.shape != forward_batch.seq_lens.shape:
+            raise ValueError(
+                f"Handed TARGET_VERIFY kv lengths (width {width}, shape "
+                f"{tuple(kv_lens.shape)}) do not match the forward (width "
+                f"{verify_width}, shape {tuple(forward_batch.seq_lens.shape)})."
+            )
+        return kv_lens
+
     def _build_kernel_op(self):
         """Build the Pallas custom op stored as ``self._op``.
 
@@ -1072,7 +1112,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             assert forward_batch.spec_info is not None
             verify_width = forward_batch.spec_info.num_tokens_per_req
             kv_len_bump = verify_width
-            seq_lens = (forward_batch.seq_lens + verify_width).to(torch.int32)
+            seq_lens = self._target_verify_kv_lens(forward_batch, verify_width)
             extend_seq_lens = torch.full(
                 (bs,), verify_width, dtype=torch.int32, device=device
             )
@@ -1256,7 +1296,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             assert forward_batch.spec_info is not None
             verify_width = forward_batch.spec_info.num_tokens_per_req
             kv_len_bump = verify_width
-            kv_lens = (forward_batch.seq_lens + verify_width).to(torch.int32)
+            kv_lens = self._target_verify_kv_lens(forward_batch, verify_width)
             query_width = verify_width
         elif self._is_extend_including_draft(forward_batch.forward_mode):
             # EXTEND and DRAFT_EXTEND use current lengths.

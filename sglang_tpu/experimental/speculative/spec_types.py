@@ -192,6 +192,22 @@ class DraftBlockInputs(NamedTuple):
     extend_seq_lens: torch.Tensor
 
 
+class BlockStep(NamedTuple):
+    """select_block_step's outputs, [pbs] rows.
+
+    Attributes:
+      rows: Verify rows per slot map of the packed window (map 0: target slots).
+      draft_inputs: The block draft forward's inputs over map 0's rows.
+      draft_kv_lens: int32 RPA kv lengths of the draft forward (TARGET_VERIFY).
+      verify_kv_lens: int32 RPA kv lengths of the target verify forward.
+    """
+
+    rows: tuple[VerifyRows, ...]
+    draft_inputs: DraftBlockInputs
+    draft_kv_lens: torch.Tensor
+    verify_kv_lens: torch.Tensor
+
+
 class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
     """Addressing for one verify step; the scheduler's plan already padded it to the bucket.
 
@@ -219,12 +235,26 @@ class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
     seq_lens_cpu: torch.Tensor
     host_len_slack: int
     future_indices: torch.Tensor | None
+    # Packed [pbs, window_maps * 2 * capacity + 1] device int64, one upload per
+    # step: target slots, the hybrid-SWA draft's SWA slots of the same rows, then
+    # the committed base. Set only with swa_slot_map, which then leaves
+    # verify_cache_candidates and committed_lens None.
+    window: torch.Tensor | None = None
+    window_maps: int = 0
 
     @classmethod
     def from_batch(
-        cls, batch: ScheduleBatch, num_verify_rows: int, padded_bs: int
+        cls,
+        batch: ScheduleBatch,
+        num_verify_rows: int,
+        padded_bs: int,
+        swa_slot_map: torch.Tensor | None = None,
     ) -> TpuSpecVerifyInput:
-        """Convert the algorithm's batch.spec_info; raise for types without a TPU window."""
+        """Convert the algorithm's batch.spec_info; raise for types without a TPU window.
+
+        swa_slot_map: host full -> SWA slot map of a hybrid-SWA draft; its slots
+        ride the same upload as the target's (window map 1).
+        """
         draft_input = batch.spec_info
         if not isinstance(draft_input, HostPaddedDraftInput):
             raise NotImplementedError(
@@ -261,18 +291,36 @@ class TpuSpecVerifyInput(msgspec.Struct, frozen=True):
         # since an adaptive worker may have just switched to a shorter step.
         # The plan stays on host until the forward fixes its bucket;
         # 0 is the reserved row and slot.
+        packed = swa_slot_map is not None and draft_input.needs_verify_cache_locs
         return cls(
             verify_cache_candidates=(
                 padded_h2d(candidates, padded_bs, batch.device)
-                if draft_input.needs_verify_cache_locs
+                if draft_input.needs_verify_cache_locs and not packed
                 else None
             ),
             verify_cache_candidates_cpu=candidates,
             committed_lens=(
                 padded_h2d(committed_lens, padded_bs, batch.device)
-                if draft_input.needs_verify_cache_locs
+                if draft_input.needs_verify_cache_locs and not packed
                 else None
             ),
+            window=(
+                padded_h2d(
+                    torch.cat(
+                        [
+                            candidates.to(torch.int64),
+                            swa_slot_map[candidates].to(torch.int64),
+                            committed_lens.to(torch.int64)[:, None],
+                        ],
+                        dim=1,
+                    ),
+                    padded_bs,
+                    batch.device,
+                )
+                if packed
+                else None
+            ),
+            window_maps=2 if packed else 0,
             # The scheduler already owns device pool rows. Only padding needs
             # another upload; exact buckets can reuse them across decode steps.
             req_pool_indices=(
