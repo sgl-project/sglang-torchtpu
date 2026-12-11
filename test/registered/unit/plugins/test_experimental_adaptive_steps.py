@@ -252,7 +252,7 @@ class TestFusedDraftLength(CustomTestCase):
                 torch.zeros(2, dtype=torch.int64),
                 torch.ones(2) if sampled else None,
                 torch.full((2,), 4, dtype=torch.int32) if sampled else None,
-                torch.zeros(1, dtype=torch.int64) if sampled else None,
+                torch.zeros((2, width - 1)) if sampled else None,
                 None,
             )
             self.assertEqual(tokens.shape, (2, width - 1))
