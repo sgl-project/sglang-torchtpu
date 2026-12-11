@@ -80,6 +80,12 @@ class TestAllocatorPoolLifecycle(CustomTestCase):
         # available_size reports usable tokens, not pages.
         self.assertEqual(a.available_size(), 8 * 4)
 
+    def test_index_dtype_matches_allocations(self):
+        # dLLM FDFO KV reuse relies on this to type reused slot indices.
+        a = _make_allocator(size=32, page_size=4)
+        self.assertEqual(a.index_dtype, torch.int32)
+        self.assertEqual(a.alloc(8).dtype, a.index_dtype)
+
     def test_clear_restores_full_pool(self):
         a = _make_allocator(size=32, page_size=4)
         # Drain a couple of pages, then clear() must restore IDs 1..8.

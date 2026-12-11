@@ -182,6 +182,10 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
     def swa_ring_cost_tokens(self) -> int:
         return self._swa_ring_cost
 
+    @property
+    def index_dtype(self) -> torch.dtype:
+        return self.full_attn_allocator.index_dtype
+
     def available_size(self):
         if self._swa_req_ring:
             # The SWA ring is pre-allocated per slot and reused by decode, so it
