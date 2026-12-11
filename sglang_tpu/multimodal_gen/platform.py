@@ -226,6 +226,13 @@ class TpuOOTPlatform(TpuPlatform):
 
             minimax_h3_decode.install(vae)
             minimax_h3_vae_opt.install(vae)
+        elif h3 is not None and type(vae) is h3.MiniMaxH3ImageVAE:
+            # The image VAE's tile split and row-batched tile assembly.
+            from sglang_tpu.multimodal_gen.minimax_h3 import (
+                image_vae as minimax_h3_image_vae,
+            )
+
+            minimax_h3_image_vae.install(vae)
         # The Wan VAE's full-frame mid-block attention and opt-in decode options
         # (wan_vae.py), as the CUDA platform's maybe_optimize_wan_vae selects it.
         wan = sys.modules.get("sglang.multimodal_gen.runtime.models.vaes.wanvae")
