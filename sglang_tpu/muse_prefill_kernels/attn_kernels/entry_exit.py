@@ -1205,12 +1205,38 @@ def _sc_gather_2d(
 
     num_lanes = sc_info.num_lanes
     num_cores = sc_info.num_cores * sc_info.num_subcores
-    eff_streams = min(num_streams, max(1, out_size // (num_lanes * num_cores)))
+    sc_unit = num_lanes * num_cores
+    eff_streams = min(num_streams, max(1, out_size // sc_unit))
     eff_subchunks = num_row_subchunks
-    while eff_subchunks > eff_streams and (num_lanes * eff_subchunks * num_cores > out_size):
+    while eff_subchunks > eff_streams and (sc_unit * eff_subchunks > out_size):
         eff_subchunks //= 2
     if eff_subchunks % eff_streams != 0:
         eff_subchunks = eff_streams
+    if (
+        out_size >= sc_unit
+        and out_size % sc_unit == 0
+        and out_size % (sc_unit * eff_subchunks) != 0
+    ):
+        exact_r = next(
+            (
+                r
+                for r in (64, 32, 16, 8, 4, 2, 1)
+                if r <= eff_subchunks and out_size % (sc_unit * r) == 0
+            ),
+            None,
+        )
+        if exact_r is not None:
+            eff_subchunks = exact_r
+            if eff_subchunks < eff_streams or (eff_subchunks % eff_streams != 0):
+                eff_streams = (
+                    1
+                    if eff_subchunks == 1
+                    else next(
+                        s
+                        for s in range(eff_streams, 0, -1)
+                        if eff_subchunks % s == 0
+                    )
+                )
 
     row_subchunk_size = num_lanes
     row_chunk_size = row_subchunk_size * eff_subchunks
@@ -1563,7 +1589,7 @@ def pallas_ulysses_xor_a2a_gate_wo_1pass(
             f"q_3d={q_3d.shape}, gate_2d={gate_2d.shape}, wo_fp8={wo_fp8.shape}, wo_scale_2d={wo_scale_2d.shape}"
         )
 
-    use_pair = tp_deg == 16 and q_local == 512 and c_k == 64
+    use_pair = tp_deg == 16 and q_local == 512
     use_tp8_ks1k = tp_deg == 8 and q_local == 1024 and c_k <= 480
     k_sub = 1024 if (use_pair or use_tp8_ks1k) else (512 if q_local > 512 else q_local)
     n_k_sub = 1 if (use_pair or use_tp8_ks1k) else (q_local // k_sub)
@@ -1579,6 +1605,8 @@ def pallas_ulysses_xor_a2a_gate_wo_1pass(
     n_out_chunks = c_k // eff_out_bm
     if sub_n is not None and bn >= sub_n and bn % sub_n == 0:
         eff_sub_n = sub_n
+    elif use_pair and c_k >= 224 and bn >= 4096 and bn % 4096 == 0:
+        eff_sub_n = 4096
     elif (use_pair or c_k >= 128) and bn >= 2048 and bn % 2048 == 0:
         eff_sub_n = 2048
     elif bn >= 1024 and bn % 1024 == 0:
