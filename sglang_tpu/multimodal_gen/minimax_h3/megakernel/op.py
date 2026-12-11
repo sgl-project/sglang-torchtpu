@@ -147,10 +147,15 @@ KV_GROUP = 2
 # Scoped VMEM (bytes) tiling overrides leave free by kernel.scoped_vmem, which
 # is an estimate.
 OVERRIDE_VMEM_MARGIN = 2**20
-# A structured call's static structure is the first live length of the
-# 128-row step that holds the call's live length (query tiles start on
-# multiples of 128, so a structure never spans two steps).
+# A structured call's static structure is the first live length of the step
+# that holds the call's live length, and one program serves the step. 128 rows
+# (query tiles start on multiples of 128) at the STRUCTURED_TILINGS shapes; at
+# the rule's rows structure_step's, at most 512: each step's first request
+# compiles for 25-40 s, while the generic walk compiles once a row count. The
+# padding rows and keys a step of 512 adds cost up to 1.1% of a call, one of
+# 1,024 up to 3.3%.
 STRUCTURE_STEP = 128
+MAX_STRUCTURE_STEP = 512
 
 
 # Tiling bounds a structured call's overrides may set (parse_tiling).
@@ -265,6 +270,29 @@ def structured_tiling(
     return asked if kernel.scoped_vmem(config, after, group) <= room else own
 
 
+def structure_step(devices: int, rows: int) -> int:
+    """The live lengths one structured program serves at ``rows`` a device: at
+    the rule's rows the largest power of two up to 1/64 of the packed rows,
+    from STRUCTURE_STEP to MAX_STRUCTURE_STEP."""
+    if (devices, rows) in STRUCTURED_TILINGS:
+        return STRUCTURE_STEP
+    step = STRUCTURE_STEP
+    while step < MAX_STRUCTURE_STEP and 128 * step <= rows * devices:
+        step *= 2
+    return step
+
+
+def structure_span(used: int, step: int, fitted: tl.Tiling) -> tuple[int, int]:
+    """The first and last live length of the ``step``-row step that holds
+    ``used``, within ``used``'s query tile and key tile (which the packed rows
+    are whole numbers of, in the dense walk: query tiles)."""
+    tiles = (step, fitted.block_q, fitted.block_kv)
+    return (
+        max((used - 1) // tile * tile for tile in tiles) + 1,
+        min(((used - 1) // tile + 1) * tile for tile in tiles),
+    )
+
+
 def structured_rows(devices: int) -> list[int]:
     """The rows a device whose calls may take a static structure."""
     table = {rows for count, rows in STRUCTURED_TILINGS if count == devices}
@@ -377,11 +405,15 @@ def stack_kwargs(
     if devices == 4:
         kwargs["prefetch_down"] = False
     # Only a static structure's calls (the generic walk keeps its program).
-    if not (structure and levers):
+    if not structure or rows is None:
         return kwargs
     config = config or ref.Config()
     tiling = tiling or call_tiling(devices, rows, structure, config=config)
     fitted = tiling.fit(config, rows, devices)
+    step = structure_step(devices, rows)
+    if step > STRUCTURE_STEP:
+        first, last = structure_span(structure, step, fitted)
+        kwargs["structure_rows"] = last - first + 1
     on = {lever for lever in levers if lever_applies(lever, devices, rows, fitted)}
     if "lean_cut" in on:
         kwargs["cut_kv_compute"] = CUT_KV_COMPUTE
@@ -508,6 +540,11 @@ def static_structure(
     if leaves_query_tile(used, devices, rows, config, overrides, tiling):
         return 0
     plan = call_plan(devices, rows, total, levers, overrides, config, tiling)
+    fitted = plan.tiling.fit(config, rows, devices)
+    step = structure_step(devices, rows)
+    if step > STRUCTURE_STEP:
+        # The rule's rows: the dense walk only (leaves_query_tile).
+        return structure_span(used, step, fitted)[0]
     cut = plan.options.get("cut_kv_compute", 0)
 
     def structure(value: int) -> tuple[int, ...]:
@@ -525,7 +562,6 @@ def static_structure(
             last = middle
         else:
             first = middle + 1
-    fitted = plan.tiling.fit(config, rows, devices)
     if total % fitted.block_kv and total - first >= fitted.block_q:
         return 0
     return first

@@ -828,6 +828,54 @@ class TestTiling(CustomTestCase):
             self.assertGreater(op.static_structure(15_000, devices, rows, config), 0)
 
     @unittest.skipUnless(_HAS_TORCH, "needs torch (op imports pack)")
+    def test_one_structure_a_step_of_live_lengths(self):
+        # Every structure is a compile on a request's first call. At the rule's
+        # rows the live lengths of a step share one, whose loops reach the
+        # step's end; the shapes of STRUCTURED_TILINGS keep 128-row steps.
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
+
+        config = ref.Config()
+        recipe = op.parse_tiling(_CELLS[("g4", "adopted")][3])
+        for devices, rows, step in (
+            (8, 1792, 128),
+            (8, 2048, 256),
+            (8, 3840, 256),
+            (8, 4352, 512),
+            (8, 5760, 512),
+            (8, 9216, 512),
+            (8, 14208, 512),
+            (8, 4864, 128),
+            (4, 9600, 128),
+            (2, 19200, 128),
+            (16, 2432, 128),
+        ):
+            self.assertEqual(op.structure_step(devices, rows), step, (devices, rows))
+        for rows in op.RULE_ROWS[8]:
+            total, step = rows * 8, op.structure_step(8, rows)
+            fitted = op.structured_tiling(8, rows, overrides=recipe).fit(
+                config, rows, 8
+            )
+            ends = {}
+            for used in range(total - fitted.block_q + 1, total + 1, 61):
+                first = op.static_structure(used, 8, rows, config, overrides=recipe)
+                plan = op.call_plan(8, rows, first, overrides=recipe, config=config)
+                count = plan.options.get("structure_rows")
+                last = (
+                    first + count - 1
+                    if count
+                    else op.structure_span(used, step, fitted)[1]
+                )
+                self.assertLessEqual(first, used)
+                self.assertLessEqual(used, last)
+                self.assertLessEqual(last - first, step - 1)
+                for tile in (fitted.block_q, fitted.block_kv):
+                    self.assertEqual((first - 1) // tile, (last - 1) // tile)
+                self.assertEqual(ends.setdefault(first, last), last)
+            # No more programs than steps, plus one a key tile starts inside.
+            tiles = -(-fitted.block_q // fitted.block_kv) + 1
+            self.assertLessEqual(len(ends), fitted.block_q // step + 1 + tiles)
+
+    @unittest.skipUnless(_HAS_TORCH, "needs torch (op imports pack)")
     def test_replaced_rows_take_a_structure(self):
         # Every live length padded_rows gives a replaced count: the new count
         # holds it and runs a structured call, the old one has no tiling.
@@ -1461,6 +1509,57 @@ class TestStaticStructure(CustomTestCase):
                 self.assertFalse(raced)
                 self.assert_close(_errors(got, want))
                 self.assertTrue(_same_bits(got, static))
+
+    def test_one_program_serves_a_step_of_live_lengths(self):
+        # structure_rows: the loops of the step's last live length, every row
+        # (the padding too) bit for bit the live length's own static program.
+        # 512 rows, 256-row query and key tiles of 64-key fixed-max and 32-key
+        # online sub-blocks; steps of 256 (the whole last tile: no narrowed
+        # tail) and 128 rows, with the structured levers.
+        levers = dict(
+            cut_kv_compute=16,
+            split_items=True,
+            uniform_adaln=True,
+            zero_ahead=True,
+            mask_scores=True,
+            sum_bounds=True,
+            cast_first=True,
+        )
+        tiling = dataclasses.replace(_STRUCTURE_TILING, block_q=256, block_kv=256)
+        fixed = jnp.asarray(np.eye(2, _CONFIG.heads, 1, dtype=bool))
+        for first, count, used, races in (
+            (257, 256, 258, True),
+            (257, 256, 450, False),
+            (257, 256, 512, False),
+            (257, 128, 290, True),
+            (257, 128, 384, False),
+            (385, 128, 385, False),
+        ):
+            with self.subTest(first=first, count=count, used=used):
+                kwargs = dict(
+                    used=used,
+                    rows=512,
+                    norm_scale=(0.3, 1.5),
+                    tiling=tiling,
+                    narrow_tail=True,
+                    fixed_heads=fixed,
+                    **levers,
+                )
+                got, want, raced = _run(
+                    races=races, static_structure=first, structure_rows=count, **kwargs
+                )
+                static, _, _ = _run(traced=False, **kwargs)
+                self.assertFalse(raced)
+                self.assert_close(_errors(got, want))
+                self.assertTrue(_same_bits(got, static))
+
+    def test_refuses_a_step_over_a_tile(self):
+        for first, count in ((250, 10), (300, 32), (500, 14)):
+            with self.subTest(first=first, count=count):
+                with self.assertRaisesRegex(ValueError, "structure_rows="):
+                    _kernel_arguments(300, structure=first, structure_rows=count)
+        with self.assertRaisesRegex(ValueError, "dense walk"):
+            _kernel_arguments(100, structure=97, structure_rows=8)
 
 
 def _lever_case(
