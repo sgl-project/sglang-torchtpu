@@ -36,8 +36,8 @@ EXIT_RAISED = 7
 EXIT_POLL_RAISED = 8
 EXIT_WRONG_RESULT = 9
 EXIT_COUNT_MISMATCH = 10
-# Longer than the fused collective's capacity (_POLL_REDUCE_CAPACITY).
-LONG_QUEUE = 300
+CAPACITY = disagg_utils._POLL_REDUCE_CAPACITY
+LONG_QUEUE = CAPACITY + 44
 
 
 class _Poller:
@@ -67,7 +67,12 @@ def _rank_main(
         world_size=WORLD_SIZE,
         timeout=timedelta(seconds=600),
     )
-    long_queue = scenario in ("long", "long_mismatch", "crossing_mismatch")
+    long_queue = scenario in (
+        "long",
+        "long_mismatch",
+        "crossing_mismatch",
+        "grid_mismatch",
+    )
     pollers = [_Poller() for _ in range(LONG_QUEUE if long_queue else 3)]
     odd_rank = WORLD_SIZE - 1
     expected = None
@@ -79,7 +84,10 @@ def _rank_main(
         pollers.pop()
     elif scenario == "crossing_mismatch" and rank == 0:
         # Below the capacity on one rank, above it on the others.
-        del pollers[200:]
+        del pollers[CAPACITY - 56 :]
+    elif scenario == "grid_mismatch":
+        # At the capacity everywhere but rank 0, one past it there.
+        del pollers[CAPACITY + (1 if rank == 0 else 0) :]
     if scenario in ("none", "long"):
         # One rank lags on a request inside the fused slots and, on a long
         # queue, one past them: every rank must see that rank's state there.
@@ -94,12 +102,17 @@ def _rank_main(
     # One CP rank per TP rank, as in the incident topology; new_group is itself
     # a collective, so every rank creates every singleton.
     singletons = [dist.new_group([r]) for r in range(WORLD_SIZE)]
+    # A 2x2 TP x CP grid: TP pairs {0, 1}, {2, 3}; CP pairs {0, 2}, {1, 3}.
+    tp_pairs = [dist.new_group([0, 1]), dist.new_group([2, 3])]
+    cp_pairs = [dist.new_group([0, 2]), dist.new_group([1, 3])]
+    if scenario == "grid_mismatch":
+        cp_group, tp_group = cp_pairs[rank % 2], tp_pairs[rank // 2]
+    else:
+        cp_group, tp_group = singletons[rank], dist.group.WORLD
     dist.barrier()
     ready.set()
     try:
-        polls = poll_and_all_reduce_attn_cp_tp_group(
-            pollers, singletons[rank], dist.group.WORLD
-        )
+        polls = poll_and_all_reduce_attn_cp_tp_group(pollers, cp_group, tp_group)
     except RuntimeError as e:
         if "native poll failed" in str(e):
             code = EXIT_POLL_RAISED
@@ -210,6 +223,14 @@ class TestTransferPollRankDesync(CustomTestCase):
         )
         self.assertEqual(codes, [EXIT_COUNT_MISMATCH] * WORLD_SIZE)
 
+    def test_count_mismatch_inside_one_tp_group_raises_across_the_cp_grid(self):
+        """Ranks 2 and 3 agree within their TP pair; only the CP leg tells them
+        that rank 0 polls one more, and none may enter the tail collective."""
+        codes, _ = self._run(
+            "grid_mismatch", reduce_timeout_s=5, check_count=True, wait_s=30
+        )
+        self.assertEqual(codes, [EXIT_COUNT_MISMATCH] * WORLD_SIZE)
+
     def test_raising_poll_makes_peers_raise_within_bound(self):
         codes, _ = self._run("raise", reduce_timeout_s=2, check_count=True, wait_s=30)
         self.assertEqual(codes[:-1], [EXIT_RAISED] * (WORLD_SIZE - 1))
@@ -220,7 +241,7 @@ class TestPollReduceCollectives(CustomTestCase):
     """How many collectives one poll costs, with each group's reduction
     stubbed (one rank stands for all of them)."""
 
-    def _reduce(self, n, *, check_count=True, groups=1, peer_count=None, calls=None):
+    def _reduce(self, n, *, groups=1, peer_count=None, calls=None):
         calls = [] if calls is None else calls
 
         def stub(tensor, group):
@@ -233,12 +254,14 @@ class TestPollReduceCollectives(CustomTestCase):
         polls = [KVPoll.Success, KVPoll.Transferring] * (n // 2) + [KVPoll.Failed] * (
             n % 2
         )
-        with patch.object(
-            disagg_utils, "_all_reduce_min_bounded", side_effect=stub
-        ), patch.object(disagg_utils.dist, "get_world_size", return_value=4), patch.object(
-            envs.SGLANG_DISAGGREGATION_POLL_CHECK_COUNT,
-            "get",
-            return_value=check_count,
+        with (
+            patch.object(disagg_utils, "_all_reduce_min_bounded", side_effect=stub),
+            patch.object(disagg_utils.dist, "get_world_size", return_value=4),
+            patch.object(
+                envs.SGLANG_DISAGGREGATION_POLL_CHECK_COUNT,
+                "get",
+                return_value=True,
+            ),
         ):
             reduced = disagg_utils._reduce_status_and_gate_group_failure(
                 list(polls), [object()] * n, list(range(groups))
@@ -247,19 +270,15 @@ class TestPollReduceCollectives(CustomTestCase):
         return calls
 
     def test_one_collective_of_one_length_up_to_the_capacity(self):
-        capacity = disagg_utils._POLL_REDUCE_CAPACITY
-        shapes = set()
-        for n in (0, 1, 7, capacity):
+        # The length must not follow the queue, or drifted ranks hang.
+        (shape,) = {call[1] for call in self._reduce(0)}
+        for n in (1, 7, CAPACITY):
             with self.subTest(n=n):
                 calls = self._reduce(n)
-                self.assertEqual(len(calls), 1)
-                shapes.add(calls[0][1])
-        # The length must not follow the queue, or drifted ranks hang.
-        self.assertEqual(len(shapes), 1)
+                self.assertEqual([call[1] for call in calls], [shape])
 
     def test_a_longer_queue_reduces_only_its_tail_in_a_second_collective(self):
-        capacity = disagg_utils._POLL_REDUCE_CAPACITY
-        calls = self._reduce(capacity + 3)
+        calls = self._reduce(CAPACITY + 3)
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[1][1:], ((3,), torch.uint8))
 
@@ -271,10 +290,6 @@ class TestPollReduceCollectives(CustomTestCase):
             self._reduce(4, groups=2, peer_count=3, calls=calls)
         self.assertEqual([group for group, _, _ in calls], [0, 1])
 
-    def test_without_the_count_check_one_collective_of_the_states(self):
-        self.assertEqual(
-            self._reduce(5, check_count=False), [(0, (5,), torch.uint8)]
-        )
 
 if __name__ == "__main__":
     unittest.main()

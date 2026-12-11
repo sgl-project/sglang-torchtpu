@@ -427,7 +427,8 @@ def _gate_group_failure_on_drain(polls, pollers, groups):
 
 
 # Poll states carried in the fixed-size collective that also checks the poll
-# count; a longer queue takes a second collective.
+# count; a longer queue takes a second collective. Arbitrary; a decode's transfer
+# queue usually holds a few dozen requests.
 _POLL_REDUCE_CAPACITY = 256
 # Pads the unused slots: larger than any KVPoll, so the MIN leaves it alone.
 _POLL_PAD = torch.iinfo(torch.int32).max
