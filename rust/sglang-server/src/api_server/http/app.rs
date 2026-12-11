@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use axum::Router;
 
+use super::generate_body_hook::GenerateBodyHook;
 use super::generate_hook::GenerateHook;
 use super::{
     auth, connections, dp_relay, hicache, info, loads, metrics, native_api, openai, pre_generate,
@@ -34,6 +35,7 @@ pub(super) struct AppState {
     pub(super) generation_policy: GenerationPolicy,
     pub(super) chat_formatter: Option<openai::ChatFormatter>,
     pub(super) generate_hook: Option<Arc<dyn GenerateHook>>,
+    pub(super) generate_body_hook: Option<Arc<dyn GenerateBodyHook>>,
     /// The processor's chat layer, tried before the Dynamo-typed chat handler.
     pub(super) openai_chat: Option<openai::OpenAiChat>,
 }
@@ -112,6 +114,7 @@ pub async fn serve(
     metrics_listener: bool,
     http_layer: Option<HttpLayer>,
     generate_hook: Option<Arc<dyn GenerateHook>>,
+    generate_body_hook: Option<Arc<dyn GenerateBodyHook>>,
     // The runtime's shutdown signal, shared with every worker stage: it fires
     // (disconnects) when `Runtime::request_shutdown` drops the sender, at
     // which point `serve` stops accepting and its in-flight handlers are
@@ -139,6 +142,7 @@ pub async fn serve(
         generation_policy,
         chat_formatter,
         generate_hook,
+        generate_body_hook,
         openai_chat,
     });
     let relay_failure = startup_failure.clone();
