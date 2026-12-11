@@ -1866,18 +1866,18 @@ def test_w39_omit_omid_q2sb_b3_nospil_wfvec_ag1_and_lazy_rt() -> None:
                 ),
                 (
                     16, "tpu7x=2x2x2", 16, 8, 8192, True,
-                    ["ag_1stage_hh_tp16_128x128_uint8", "ag_1stage_hh_tp16_192x128_uint8", "pallas_fused_qb_sf_tg49152_ep16_el24"],
-                    ["xor1_xyztorus_ag_tp16"],
+                    ["ag_1stage_hh_tp16_128x128_uint8", "xor1_xyztorus_ag_tp16_192x128_uint8", "pallas_fused_qb_sf_tg49152_ep16_el24"],
+                    ["ag_1stage_hh_tp16_192x128_uint8"],
                 ),
                 (
                     8, "tpu7x=2x2x1", 32, 6, 1024, False,
-                    ["pallas_fused_qb_sf_tg8192_ep8_el38_o32r128"],
-                    ["ag_1stage_hh_tp8_64x128_uint8"],
+                    ["ag_1stage_hh_tp8_64x128_uint8", "pallas_fused_qb_sf_tg8192_ep8_el38_o32r128"],
+                    [],
                 ),
                 (
                     8, "tpu7x=2x2x1", 32, 2, 2048, False,
-                    ["xor1_xytorus_ag_tp8_128x128_uint8", "pallas_qblock_eplb_remap_tg16384_ep8_el34"],
-                    ["ag_1stage_hh_tp8_128x128_uint8", "pallas_fused_qb_sf_tg16384_ep8"],
+                    ["xor1_xytorus_ag_tp8_128x128_uint8", "pallas_fused_qb_sf_tg16384_ep8_el34"],
+                    ["ag_1stage_hh_tp8_128x128_uint8"],
                 ),
                 (
                     8, "tpu7x=2x2x1", 32, 2, 8192, False,
