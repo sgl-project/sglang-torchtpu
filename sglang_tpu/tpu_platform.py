@@ -1051,6 +1051,12 @@ _DCP_ATTENTION_BACKENDS = (_DCP_ATTENTION_BACKEND, _DCP_SPARSE_MLA_BACKEND)
 _UNSET_CHUNKED_PREFILL_SIZE = 4096
 
 
+def _dcp_hicache_supported(cfg) -> bool:
+    """HiCache under DCP: TpuDMAHostKVPool pages the sparse MLA target per
+    widened page and an unsharded MTP draft per dcp_size token pages."""
+    return getattr(cfg, "attention_backend", None) == _DCP_SPARSE_MLA_BACKEND
+
+
 def _validate_decode_context_parallel(server_args) -> None:
     """Refuse the server-arg combinations TPU decode context parallelism does
     not implement.
@@ -1121,10 +1127,11 @@ def _validate_decode_context_parallel(server_args) -> None:
             "--decode-context-parallel-size > 1 on TPU (got "
             f"{cfg.disaggregation_mode!r})."
         )
-    if cfg.enable_hierarchical_cache:
+    if cfg.enable_hierarchical_cache and not _dcp_hicache_supported(cfg):
         raise ValueError(
-            "--enable-hierarchical-cache is not supported with "
-            "--decode-context-parallel-size > 1 on TPU."
+            "--enable-hierarchical-cache with --decode-context-parallel-size > 1 "
+            f"on TPU needs --attention-backend {_DCP_SPARSE_MLA_BACKEND}, got "
+            f"{getattr(cfg, 'attention_backend', None)!r}."
         )
     if cfg.dcp_comm_backend != "ag_rs":
         raise ValueError(
