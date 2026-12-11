@@ -5427,12 +5427,19 @@ def resolve_step_c_rpa_plan(
                 or (eff_b in (64, 128, 256) and not (raw_toks & {"noprivgrp", "privg2"}))
             )
         ):
-            # Wave-107 (dec-rpa-w107): on K>2 TP=8 D2 shared64 B=128, promote
-            # pg=2, pbp=16 (same spg=32; s=5 in the c4k block below): MIX_P544
-            # -9.9..-10.2ms (-13%)! B=256 stays pg=4/pbp=8/s=3 (pbp=16 triggers a
-            # 10.81M HLO register spill -> VMEM OOM 71.62M > 63.94M on TPU7x AOT).
+            # Wave-107/108 (dec-rpa-w107/w108): on K>2 TP=8 D2 shared64:
+            # - B=128: pg=2, pbp=16, s=5 (MIX_P544 -9.9..-10.2ms -13%).
+            # - B=64 (pps>160): pg=2, pbp=16 (BF16 s=4: MIX_P544 -8.651ms -17.15%,
+            #   256K -1.418ms -3.16% 9/9; SHFP8 s=5: MIX_P544 -9.262ms -18.50%,
+            #   256K -1.237ms -2.77% 9/9; short-ctx stays pg=4/pbp=8/s=3).
+            # - B=256 stays pg=4/pbp=8/s=3 (pbp=16 spills VMEM on TPU7x AOT).
             if eff_b == 128 and not (raw_toks & {"privg4", "s4"}):
                 cfg_rpa = dataclasses.replace(cfg_rpa, priv_group_size=2, priv_blk_pages=16)
+            elif eff_b == 64 and pages_per_seq > 160 and not (raw_toks & {"privg4", "s2", "s3"}):
+                _ns_w108 = 5 if (cfg_rpa.shared_fp8_qkpv and not (raw_toks & {"s4"})) else 4
+                cfg_rpa = dataclasses.replace(
+                    cfg_rpa, priv_group_size=2, priv_blk_pages=16, num_slots=_ns_w108
+                )
             else:
                 cfg_rpa = dataclasses.replace(cfg_rpa, priv_group_size=4, priv_blk_pages=8)
             bkv_slot_pages = need_pg4_slot

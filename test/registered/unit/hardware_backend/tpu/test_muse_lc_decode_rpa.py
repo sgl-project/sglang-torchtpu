@@ -16687,7 +16687,7 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
         rm_d2_bf16 = "w8,c4096,shared64,q256,pbf16,batchfull,foldcol,batch4,swanoz,noquest"
         rm_d2_fp8 = "w8,c4096,shared64,q256,pbf16,batchfull,shfp8,foldcol,batch4,swanoz,noquest"
         for B_ok, want_c, want_s, want_pg, want_pbp in (
-            (64, 8192, 3, 4, 8),
+            (64, 8192, 4, 2, 16),
             (128, 4096, 5, 2, 16),
         ):
             c, _, spg, _, ok = mkb.resolve_step_c_rpa_plan(
@@ -16708,7 +16708,7 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
         )
         self.assertTrue(ok_256)
         self.assertEqual((c_b256.num_slots, c_b256.priv_group_size, c_b256.priv_blk_pages, spg_256), (3, 4, 8, 32))
-        for B_fp, want_pg, want_pbp in ((64, 4, 8), (128, 2, 16)):
+        for B_fp, want_pg, want_pbp in ((64, 2, 16), (128, 2, 16)):
             cfp, _, spg_fp, _, ok_fp = mkb.resolve_step_c_rpa_plan(
                 rm_d2_fp8, sliding_window=None, pages_per_seq=544, phys_page_rows=256,
                 kv_pack_dense2=True, b_tokens=B_fp, max_num_seqs=B_fp,
@@ -16884,7 +16884,7 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
 
         # TP=8 D2 SHFP8 B=64/128/256 & BF16 B=256
         for rm, B_ok, want_c, want_s, want_pg, want_pbp in (
-            (rm_d2_fp8, 64, 8192, 3, 4, 8),
+            (rm_d2_fp8, 64, 8192, 5, 2, 16),
             (rm_d2_fp8, 128, 4096, 5, 2, 16),
             (rm_d2_fp8, 256, 4096, 3, 4, 8),
             (rm_d2_bf16, 256, 4096, 3, 4, 8),
@@ -17117,6 +17117,41 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
         _check("TP8_pg1_vs_pg2_p16_1ulp", 64, 64, 21, rm_bf16_8, False, True, (1, 16, 5), (2, 16, 5), 0.00390625)
         _check("TP16_p8_vs_p32_1ulp", 64, 96, 21, rm_bf16_16, True, False, (8, 8, 3), (2, 32, 3), 0.00390625)
         _check("TP8_p8_vs_p16_1ulp", 64, 64, 21, rm_bf16_8, False, True, (4, 8, 4), (2, 16, 4), 0.00390625)
+
+    def test_w108_b64_longctx_pg2_and_guards(self):
+        """Wave-108 (dec-rpa-w108): B=64 pps>160 promotes pg=2/pbp=32 (TP16) or pg=2/pbp=16 (TP8)."""
+        from sglang_tpu.muse_megakernel.decode import b1_moe_b2_kernel as mkb
+
+        rm_16_bf = "tp16,w8,c4096,shared64,q256,pbf16,batchfull,foldcol,batch4,swanoz,noquest"
+        rm_16_sh = "tp16,w8,c4096,shared64,q256,pbf16,batchfull,shfp8,foldcol,batch4,swanoz,noquest"
+        rm_8_bf = "w8,c4096,shared64,q256,pbf16,batchfull,foldcol,batch4,swanoz,noquest"
+        rm_8_sh = "w8,c4096,shared64,q256,pbf16,batchfull,shfp8,foldcol,batch4,swanoz,noquest"
+
+        for lbl, rm, bd4, d2, ws, pps, want in (
+            ("tp16_bf_lc", rm_16_bf, True, False, 16, 544, (4, 8, 4)),
+            ("tp16_bf_sc", rm_16_bf, True, False, 16, 160, (4, 8, 4)),
+            ("tp16_bf_g4", f"{rm_16_bf},privg4", True, False, 16, 544, (4, 8, 4)),
+            ("tp16_sh_lc", rm_16_sh, True, False, 16, 544, (4, 8, 4)),
+            ("tp16_sh_sc", rm_16_sh, True, False, 16, 160, (4, 8, 4)),
+            ("tp16_sh_g4", f"{rm_16_sh},privg4", True, False, 16, 544, (4, 8, 4)),
+            ("tp8_bf_lc", rm_8_bf, False, True, 8, 544, (2, 16, 4)),
+            ("tp8_bf_sc", rm_8_bf, False, True, 8, 160, (4, 8, 3)),
+            ("tp8_bf_g4", f"{rm_8_bf},privg4", False, True, 8, 544, (4, 8, 3)),
+            ("tp8_sh_lc", rm_8_sh, False, True, 8, 544, (2, 16, 5)),
+            ("tp8_sh_s4", f"{rm_8_sh},s4", False, True, 8, 544, (4, 8, 4)),
+            ("tp8_sh_sc", rm_8_sh, False, True, 8, 160, (4, 8, 3)),
+            ("tp8_sh_g4", f"{rm_8_sh},privg4", False, True, 8, 544, (4, 8, 3)),
+        ):
+            c, _, spg, _, ok = mkb.resolve_step_c_rpa_plan(
+                rm, sliding_window=None, pages_per_seq=pps,
+                phys_page_rows=(128 if bd4 else 256),
+                kv_pack_bd4=bd4, kv_pack_dense2=d2, b_tokens=64, max_num_seqs=64,
+                shared_group_size=64, has_shared_prefix=True, allow_large_b=False,
+                world_size=ws, k2_fused=False,
+            )
+            self.assertTrue(ok, lbl)
+            self.assertEqual((c.priv_group_size, c.priv_blk_pages, c.num_slots), want, f"{lbl}: {c}")
+            self.assertEqual(spg, max(c.max_ring_pages, want[0] * want[1]), f"{lbl}: spg={spg} c={c}")
 
 
 if __name__ == "__main__":
