@@ -41,14 +41,14 @@ esac
 # - STATIC_STRUCTURE: the kernel's loops shaped from each request's live length, with the levers that keep the bits;
 # - VOUCH: from a request's second step, heads whose previous-step q/k peaks bound their scores also run at a fixed
 #   max; each step checks its own peaks on the device and recomputes with the proven layers if a head is out;
-# - TEXT_WARMUP_LENGTHS: startup compiles every prompt length of 1-128 tokens at the 1344x768, 5 s canvas;
+# - TEXT_WARMUP_LENGTHS: startup compiles every prompt length of 1-256 tokens at the 1344x768, 5 s canvas;
 #   SHARD_EMBEDDING: each rank then embeds only its own rows;
 # - the video VAE's TPU decode (multimodal_gen/minimax_h3/vae_opt.py): x_embedder and proj_out in fp32, each ViT
 #   block as five Pallas calls, each block torch.compiled;
 # - TORCH_TPU_DEVICES_PER_HOST: the TensorCores each host runs ranks on;
 # - IMAGEIO_FFMPEG_NO_PREVENT_SIGINT: imageio spawns ffmpeg without forking the multi-GB worker.
 for knob in SGLANG_TPU_ENABLE_H3_MEGAKERNEL=1 SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE=1 \
-    SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH=1 "${layout[@]}" SGLANG_TPU_OPT_H3_TEXT_WARMUP_LENGTHS=1-128 \
+    SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH=1 "${layout[@]}" SGLANG_TPU_OPT_H3_TEXT_WARMUP_LENGTHS=1-256 \
     SGLANG_TPU_OPT_H3_SHARD_EMBEDDING=1 SGLANG_TPU_ENABLE_H3_VAE_FP32_PROJECTIONS=1 \
     SGLANG_TPU_OPT_H3_VAE_FUSED_LINEARS=1 SGLANG_TPU_ENABLE_H3_VAE_BLOCK_COMPILE=1 \
     TORCH_TPU_DEVICES_PER_HOST=$((NUM_GPUS / nnodes)) IMAGEIO_FFMPEG_NO_PREVENT_SIGINT=1; do
