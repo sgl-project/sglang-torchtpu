@@ -5501,7 +5501,7 @@ def fused_moe_full_bridge_and_ffn(
                                         skip_sentinel_bucket=True,
                                         return_rank_cnts=False,
                                         bitonic_stage_a=(
-                                            (ep_size == 8 and c_tok_k == 4096)
+                                            (ep_size == 8 and c_tok_k in (2048, 4096))
                                             or (ep_size == 16 and c_tok_k in (512, 1024, 1536, 2048, 3072))
                                         ),
                                         fast_stage_b=(
