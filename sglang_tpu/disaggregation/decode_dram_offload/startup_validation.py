@@ -5,12 +5,23 @@ window) between the two roles' HiCache host pools, rank to rank. Anything it
 cannot move or agree on is refused here with the setting to change, at engine
 start on either role, before the transfer manager is built. The registered
 transport handles per-request checks between peers.
+
+Speculative decoding: with raiden the offload moves one kind of draft KV, the
+window of a windowed draft (every draft layer a sliding-window layer, its pool
+on the target's SWA ids), which HiCache keeps in a DRAFT_SWA sidecar host pool
+at the SWA host pool's indices; it travels with each window, for the same page
+ids. Every other draft cache is refused: a full-attention DRAFT sidecar, a
+fused or packed draft, a draft without a HiCache copy (a recalled prefix would
+bring no draft KV), and the PD draft hidden pool, which is in no host pool.
+``draft_plan_problem`` is the part of that verdict the draft plan decides,
+shared with the decode's cache build (pd_decode_swa_hicache.py);
+``_draft_sidecar_problem`` checks the sidecar the cache actually registered.
 """
 
 from __future__ import annotations
 
 import inspect
-from typing import Any, List, NamedTuple
+from typing import Any, List, NamedTuple, Optional
 
 from sglang_tpu.disaggregation import (
     TPU_DISAGG_TRANSFER_BACKEND,
@@ -23,6 +34,7 @@ from sglang_tpu.tpu_dma_hicache import (
 )
 
 _SWITCH = tpu_envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM
+_PD_DRAFT_PREFILL = tpu_envs.SGLANG_TPU_PD_DECODE_DRAFT_PREFILL
 
 
 class HostTransport(NamedTuple):
@@ -61,6 +73,153 @@ class UnsupportedDramOffloadConfig(ValueError):
     """The switch is on with a setting the offload does not support."""
 
 
+def draft_plan_problem(plan: Any) -> Optional[str]:
+    """Why the raiden offload cannot move the KV of a speculative draft with
+    HiCache draft plan ``plan`` (None: no plan); None for the one plan it can:
+    a sidecar plan whose only device pool is on the target's SWA ids, without
+    the PD draft hidden pool. Whether the cache registered the matching
+    DRAFT_SWA sidecar is checked on the built cache (_draft_sidecar_problem)."""
+    from sglang.srt.speculative.base_spec_worker import HiCacheDraftMode
+
+    if _PD_DRAFT_PREFILL.get():
+        return (
+            "speculative decoding with the PD draft hidden pool "
+            f"({_PD_DRAFT_PREFILL.name}) is not supported: the hidden rows "
+            "are in no HiCache host pool and do not move with a branch"
+        )
+    mode = None if plan is None else plan.mode
+    if mode != HiCacheDraftMode.SIDECAR:
+        return (
+            "speculative decoding is supported only with a windowed draft "
+            "whose KV is a HiCache DRAFT_SWA sidecar; this draft's HiCache "
+            f"plan is {'missing' if mode is None else getattr(mode, 'value', mode)} "
+            "(a fused or packed draft, and a draft without a HiCache copy, "
+            "do not move with a branch)"
+        )
+    pools = tuple(getattr(plan, "device_pools", ()))
+    windowed = len(pools) == 1 and (
+        getattr(pools[0], "follows_target_swa_ids", False) is True
+    )
+    if not windowed:
+        return (
+            "speculative decoding is supported only with a windowed draft "
+            "whose KV pool follows the target's SWA ids (every draft layer a "
+            "sliding-window layer); this draft's HiCache sidecar plan has "
+            f"{len(pools)} device pool(s) not of that kind, and a "
+            "full-attention DRAFT sidecar does not move with a branch"
+        )
+    return None
+
+
+def offload_draft_plan_problem(
+    *, disagg: Any, io_backend: str, algorithm: str, plan: Any
+) -> Optional[str]:
+    """Why a cache built with draft plan ``plan`` cannot be used with the
+    offload; None when it can. The verdict of the decode's cache build,
+    before the cache exists: the same as ``_problems`` reaches on either role
+    for the plan. ``disagg`` is the disaggregation context, whose transfer
+    backend is read only where the verdict depends on it."""
+    from sglang.srt.speculative.base_spec_worker import HiCacheDraftMode
+
+    shared_target_only = "this transport moves shared target KV only"
+    if plan.mode == HiCacheDraftMode.NONE:
+        backend = disagg.disaggregation_transfer_backend
+        if supports_host_speculation(backend, io_backend, algorithm):
+            return None
+        return draft_plan_problem(plan) if is_tpu_sync_transfer_backend(backend) else shared_target_only
+    problem = draft_plan_problem(plan)
+    if problem is None and not is_tpu_sync_transfer_backend(
+        disagg.disaggregation_transfer_backend
+    ):
+        return shared_target_only
+    return problem
+
+
+def _draft_sidecar_problem(tree_cache: Any) -> Optional[str]:
+    """Why the HiCache sidecars this engine's cache registered cannot move
+    with a branch; None when the only one is DRAFT_SWA, read and written at
+    the SWA host pool's page ids, on a pool with host-to-host reads. The
+    workers address the sidecar by the window's host page ids, so anything
+    else (another sidecar, another index source, translated page ids, another
+    page size, fewer pages) is refused rather than moved wrongly."""
+    from sglang.srt.mem_cache.hicache_storage import PoolName
+
+    prefix = "speculative decoding: "
+    specs = list(tree_cache.sidecar_pool_specs)
+    names = sorted(str(spec.pool_name) for spec in specs)
+    if names != [PoolName.DRAFT_SWA.value]:
+        return (
+            prefix + "the offload moves the draft's KV only as the single "
+            "HiCache sidecar draft_swa; this engine's cache registered "
+            + (", ".join(names) if names else "no sidecar")
+        )
+    if str(specs[0].indices_from_pool) != PoolName.SWA.value:
+        return (
+            prefix + "the draft_swa sidecar takes its indices from "
+            f"{specs[0].indices_from_pool}, not from the SWA host pool"
+        )
+    group = tree_cache.cache_controller.mem_pool_host
+    sidecar = group.get_pool(PoolName.DRAFT_SWA)
+    swa = group.get_pool(PoolName.SWA)
+    if getattr(sidecar, "_host_page_translator", None) is not None:
+        return (
+            prefix + "the draft_swa sidecar translates host page ids (a "
+            "unified KV pool), so it is not addressed by the SWA host pages"
+        )
+    if sidecar.page_size != swa.page_size or sidecar.page_num < swa.page_num:
+        return (
+            prefix + "the draft_swa sidecar host pool "
+            f"({sidecar.page_num} pages of {sidecar.page_size} tokens) does "
+            f"not cover the SWA host pool ({swa.page_num} pages of "
+            f"{swa.page_size} tokens) page for page"
+        )
+    transfer = getattr(sidecar, "transfer", None)
+    if not callable(getattr(transfer, "register_read", None)) or not callable(
+        getattr(transfer, "start_read", None)
+    ):
+        return prefix + "the draft_swa sidecar host pool has no host-to-host reads"
+    return None
+
+
+def _speculation_problem(
+    *,
+    scheduler: Any,
+    backend: str,
+    io_backend: str,
+    check_raiden: bool,
+    python_tree: bool,
+) -> Optional[str]:
+    """Why this engine's speculative decoding setting is refused; None
+    without speculative decoding and for the supported settings."""
+    from sglang.srt.speculative.base_spec_worker import HiCacheDraftMode
+
+    algorithm = scheduler.spec_algorithm
+    if algorithm.is_none():
+        return None
+    if not check_raiden:
+        if (
+            supports_host_speculation(backend, io_backend, algorithm.name)
+            and algorithm.supports_pd_decode_swa_hicache()
+            and scheduler.draft_worker is not None
+            and scheduler.draft_worker.hicache_draft_plan.mode
+            == HiCacheDraftMode.NONE
+        ):
+            return None
+        return (
+            "speculative decoding requires supported shared target KV "
+            "without draft sidecars"
+        )
+    worker = scheduler.draft_worker
+    problem = draft_plan_problem(
+        None if worker is None else worker.hicache_draft_plan
+    )
+    # Read the registered sidecars off the Python tree only; another tree is
+    # refused on its own.
+    if problem is None and python_tree:
+        problem = _draft_sidecar_problem(scheduler.tree_cache)
+    return problem
+
+
 def _missing_tpu_sync_host_api() -> List[str]:
     """Host-to-host read parameters the installed tpu-sync lacks."""
     from tpu_sync.api.torch import kv_cache_manager
@@ -88,7 +247,6 @@ def _problems(*, role: str, scheduler: Any) -> List[str]:
         get_memory,
         get_parallel,
     )
-    from sglang.srt.speculative.base_spec_worker import HiCacheDraftMode
 
     memory = get_memory()
     server_args = scheduler.server_args
@@ -117,6 +275,13 @@ def _problems(*, role: str, scheduler: Any) -> List[str]:
     )
     check_raiden = (
         backend == TPU_DISAGG_TRANSFER_BACKEND or backend not in _host_transports
+    )
+    speculation_problem = _speculation_problem(
+        scheduler=scheduler,
+        backend=backend,
+        io_backend=memory.hicache_io_backend,
+        check_raiden=check_raiden,
+        python_tree=python_tree,
     )
     requirements = [
         (
@@ -185,22 +350,9 @@ def _problems(*, role: str, scheduler: Any) -> List[str]:
             get_parallel().attn_cp_size == 1,
             "context parallelism is not supported",
         ),
-        (
-            scheduler.spec_algorithm.is_none()
-            or (
-                not check_raiden
-                and supports_host_speculation(
-                    backend, memory.hicache_io_backend, scheduler.spec_algorithm.name
-                )
-                and scheduler.spec_algorithm.supports_pd_decode_swa_hicache()
-                and scheduler.draft_worker is not None
-                and scheduler.draft_worker.hicache_draft_plan.mode
-                == HiCacheDraftMode.NONE
-            ),
-            "speculative decoding is not supported"
-            if check_raiden
-            else "speculative decoding requires supported shared target KV without draft sidecars",
-        ),
+        # No speculative decoding, or the one draft cache the offload moves
+        # (module docstring); the reason names what this engine has instead.
+        (speculation_problem is None, speculation_problem),
         (
             mambaish_config(model_config) is None,
             "models with recurrent state (GDN/Mamba) are not supported",

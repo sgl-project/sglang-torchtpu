@@ -142,13 +142,14 @@ Unsupported settings are refused, never run without the offload. An engine
 stops at start, naming the setting, with: a GDN/Mamba model, the unified KV
 pool, pipeline parallelism (`--pp-size` above 1) or the Raiden pipeline
 transfer, context or data parallelism,
-speculative decoding, `--sleep-on-idle`, a transfer or HiCache I/O backend
-other than `tpu-sync`, an
+speculative decoding other than a windowed draft (below), `--sleep-on-idle`,
+a transfer or HiCache I/O backend other than `tpu-sync`, an
 L3 storage backend, HiCache or the radix cache off, the Rust radix tree, or a
 tpu-sync build without the host-to-host read API
 ([google/tpu-sync@32568d35](https://github.com/google/tpu-sync/commit/32568d35)
 or later). A pair fails its requests with the reason when the switch is on for
-one role only or when the roles differ in attention-TP size (resharding).
+one role only, when the roles differ in attention-TP size (resharding), or
+when only one role moves a draft window.
 
 On a hybrid sliding-window model (GPT-OSS) the offload also moves the last
 sliding window of each branch, through an SWA host pool on both roles. The
@@ -162,6 +163,19 @@ that share a prefix and then diverge get no recall from decode DRAM; the
 prefill's own host tier still serves them while it holds the prefix, since it
 keeps upstream's window of every evicted node. Under `write_through` a growing
 branch is offloaded at successive lengths and they recall from decode DRAM too.
+
+Speculative decoding is supported with one kind of draft: a windowed draft
+(DFlash family, every draft layer a sliding-window layer, its KV pool on the
+target's SWA ids) on a hybrid sliding-window target. HiCache keeps that
+draft's KV in a `draft_swa` sidecar host pool at the SWA host pool's indices,
+so the offload moves the draft's window with each window, for the same host
+pages, and uses a branch only when all three page sets arrived. Any other
+draft cache stops the engine at start: a full-attention draft sidecar, a fused
+or packed draft, a draft without a HiCache copy (the draft KV ring), the PD
+draft hidden pool (`SGLANG_TPU_PD_DECODE_DRAFT_PREFILL`), or a sidecar on a
+unified KV pool, whose host pages are translated. The `[dram-offload]` log
+lines count the draft window tokens moved (`stored_draft_swa_tokens`,
+`landed_draft_swa_tokens`, `pulled_draft_swa_tokens`).
 
 A decode whose DRAM is full declines a push; that is back-pressure, counted in
 the `[victim-push]` log line. A prefill starts pushes only while it has a
