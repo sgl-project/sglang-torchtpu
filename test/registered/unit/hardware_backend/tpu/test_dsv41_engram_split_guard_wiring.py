@@ -550,11 +550,13 @@ def test_one_ranks_guard_shutdown_stops_every_dp_rank_at_one_boundary(monkeypatc
 
 
 @pytest.mark.parametrize("where", ["event", "record"])
-def test_consumer_recording_failure_in_the_guarded_step_releases_the_slot(
+def test_consumer_recording_failure_in_the_guarded_step_keeps_the_ranks_in_step(
     monkeypatch, where
 ):
-    """The guarded step's make_consumer_event() / record_consumer() raising after
-    the tail returned: consumer_failed releases the slot (no STAGED leak)."""
+    """After the tail ran on every rank, make_consumer_event() / record_consumer()
+    failing quarantines the slot (consumer_failed) and the step returns its
+    output instead of failing this rank alone; an event failure falls back to
+    recording the output tensors."""
     ticket = FakeTicket()
     staging = FakeStaging(ticket)
     if where == "event":
@@ -567,30 +569,37 @@ def test_consumer_recording_failure_in_the_guarded_step_releases_the_slot(
             return None
 
         staging.make_consumer_event = boom
+        out, run_calls, bound, guard = _run_step(monkeypatch, staging)
+        assert out == "OUT" and ticket.consumed == 1  # recorded the output instead
+        assert not hasattr(ticket, "consumer_failures")
     else:
 
         def boom_record(consumer):
             raise RuntimeError("record failed")
 
         ticket.record_consumer = boom_record
-    with pytest.raises(RuntimeError):
-        _run_step(monkeypatch, staging)
-    assert ticket.consumer_failures == 1
+        out, run_calls, bound, guard = _run_step(monkeypatch, staging)
+        assert out == "OUT" and ticket.consumer_failures == 1
 
 
-def test_head_done_event_failure_in_the_guarded_step_aborts_the_ticket(monkeypatch):
-    """The event behind the head raising: the ticket is aborted (it was outside
-    the head's handler before)."""
+def test_head_done_event_failure_in_the_guarded_step_still_runs_the_tail(monkeypatch):
+    """The event behind the head is timing only: its failure is contained, the
+    tail runs on the staged rows and the consumer is recorded (no rank skips the
+    tail its peers enter)."""
     ticket = FakeTicket()
     staging = FakeStaging(ticket)
+    calls = []
 
-    def boom():
-        raise RuntimeError("event failed")
+    def first_fails():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("event failed")
+        return None
 
-    staging.make_consumer_event = boom
-    with pytest.raises(RuntimeError):
-        _run_step(monkeypatch, staging)
-    assert ticket.aborted == 1 and not hasattr(ticket, "consumer_failures")
+    staging.make_consumer_event = first_fails
+    out, run_calls, bound, guard = _run_step(monkeypatch, staging)
+    assert out == "OUT" and run_calls == ["head", "tail"] and bound == ["ROWS"]
+    assert ticket.consumed == 1 and ticket.aborted == 0
 
 
 def test_a_rows_failure_that_quarantines_the_last_slot_is_persistent_at_once():
@@ -699,3 +708,32 @@ def test_a_failing_cleanup_never_replaces_the_original_error(monkeypatch):
     with pytest.raises(ValueError, match="head"):
         _run_step(monkeypatch, FakeStaging(ticket), head_error=ValueError("head"))
     assert ticket.aborted == 1
+
+
+def test_timing_observe_exception_in_the_guarded_step_still_runs_the_tail(monkeypatch):
+    from sglang_tpu.models.deepseek_v41 import compile_policy as cp
+
+    ticket = FakeTicket()
+
+    def boom(*a, **k):
+        raise RuntimeError("observe failed")
+
+    monkeypatch.setattr(
+        cp, "_split_timing", lambda staging: SimpleNamespace(observe=boom)
+    )
+    monkeypatch.setattr(cp, "_log_split_staging", lambda staging: None)
+    monkeypatch.setattr(cp, "_with_cut_rows", lambda index, rows, run, *a, **k: run())
+    guard = g.SplitStepGuard(null_rows=lambda t: ("NULL", t), persistent_after=3)
+    out = cp._guarded_split_step(
+        guard,
+        FakeStaging(ticket),
+        1,
+        "IDS",
+        8,
+        lambda *a, **k: None,
+        lambda *a, **k: "OUT",
+        "graph",
+        (),
+        {},
+    )
+    assert out == "OUT" and ticket.consumed == 1 and ticket.aborted == 0

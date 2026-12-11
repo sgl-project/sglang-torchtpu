@@ -239,6 +239,13 @@ class SplitStepGuard:
         except Exception:  # noqa: BLE001 - the slot is quarantined by the staging
             _log(logging.ERROR, "Engram split guard: aborting a failed ticket raised")
 
+    def consumer_failed(self, ticket, *, step: int, padded_tokens: int) -> None:
+        """The tail ran on this step's rows but recording its consumer failed: the
+        slot was quarantined; if that took the bucket's last usable slot, the
+        failure is persistent (the step's outputs are valid: nothing is poisoned)."""
+        if self._ticket_bucket_exhausted(ticket):
+            self._mark_exhausted(step=step, padded_tokens=padded_tokens)
+
     def should_shutdown(self) -> bool:
         """This rank failed ``persistent_after`` consecutive split steps: the
         caller stops every DP rank at one step boundary (the scheduler's
@@ -305,8 +312,11 @@ class SplitStepGuard:
         )
         self._shutdown = SyncDecision(shutdown=True, at_step=step, reason=reason)
         self.stats.shutdown += 1
-        logger.error(
-            "[tpu] site=engram_split_cut shutdown step=%d reason=%s", step, reason
+        _log(
+            logging.ERROR,
+            "[tpu] site=engram_split_cut shutdown step=%d reason=%s",
+            step,
+            reason,
         )
         return self._shutdown
 
@@ -319,10 +329,13 @@ class SplitStepGuard:
         for rid, action in taken.items():
             if action == REQUEUE:
                 self.stats.requeued += 1
-                logger.warning("[tpu] site=engram_split_cut requeued rid=%s", rid)
+                _log(
+                    logging.WARNING, "[tpu] site=engram_split_cut requeued rid=%s", rid
+                )
             else:
                 self.stats.aborted += 1
-                logger.error(
+                _log(
+                    logging.ERROR,
                     "[tpu] site=engram_split_cut aborted rid=%s reason=%s",
                     rid,
                     "second Engram split staging failure in the request's lifetime",

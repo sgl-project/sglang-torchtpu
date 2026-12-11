@@ -2019,9 +2019,16 @@ def _guarded_split_step(
         begin_error = e
     try:
         call_head(*args, **kwargs)
-        head_done = staging.make_consumer_event()  # behind the head
-        head_queued = time.monotonic_ns()
     except BaseException:
+        if ticket is not None:
+            _release_keeping_error(ticket.abort)
+        raise
+    # Timing only: a diagnostic failure must not keep this rank from the tail its
+    # peers enter (an interrupt still stops the step).
+    try:
+        head_done = _diagnostic(staging.make_consumer_event)  # behind the head
+        head_queued = time.monotonic_ns()
+    except BaseException:  # an interrupt: release before it propagates
         if ticket is not None:
             _release_keeping_error(ticket.abort)
         raise
@@ -2034,24 +2041,45 @@ def _guarded_split_step(
         rows, ok = guard.rows(ticket, step=step, padded_tokens=padded, graph=name)
     if ok:
         try:
-            _split_timing(staging).observe(padded, head_done, head_queued)
-        except BaseException:
-            _release_keeping_error(ticket.abort)  # the tail has not read the rows yet
+            _diagnostic(
+                lambda: _split_timing(staging).observe(padded, head_done, head_queued)
+            )
+        except BaseException:  # an interrupt: the tail has not read the rows yet
+            _release_keeping_error(ticket.abort)
             raise
     try:
         out = _with_cut_rows(index, rows, call_tail, *args, **kwargs)
-        if ok:
-            event = staging.make_consumer_event()
-            ticket.record_consumer(event if event is not None else out)
     except BaseException:
         if ok:
-            # Through the consumer recording: a slot left STAGED is never reused.
-            _release_keeping_error(
-                ticket.consumer_failed
-            )  # the slot may be read: quarantined
+            _release_keeping_error(ticket.consumer_failed)  # may be read: quarantined
         raise
-    _log_split_staging(staging)
+    if ok:
+        # The tail ran on every rank: a failure recording its consumer quarantines
+        # the slot (counted toward exhaustion) instead of failing this rank alone.
+        try:
+            event = _diagnostic(staging.make_consumer_event)
+            ticket.record_consumer(event if event is not None else out)
+        except Exception:  # noqa: BLE001 - keep the ranks in step
+            _release_keeping_error(ticket.consumer_failed)
+            guard.consumer_failed(ticket, step=step, padded_tokens=padded)
+        except BaseException:
+            _release_keeping_error(ticket.consumer_failed)
+            raise
+    _diagnostic(lambda: _log_split_staging(staging))
     return out
+
+
+def _diagnostic(fn):
+    """Run a timing / logging call whose failure must not change control flow:
+    an ordinary exception is logged and None returned; interrupts propagate."""
+    try:
+        return fn()
+    except Exception:  # noqa: BLE001 - diagnostics only
+        try:
+            logger.exception("Engram split: a diagnostic call raised")
+        except Exception:  # noqa: BLE001
+            pass
+        return None
 
 
 def _split_tail_rows(ticket):
