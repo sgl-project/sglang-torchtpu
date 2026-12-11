@@ -2481,8 +2481,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 or (rows == 384 and bool(getattr(base_cfg, "lhs_fp8", False)))
                 or (
                     rows == 512
-                    and world_size == 8
-                    and pps_chk_nc > 5
+                    and ((world_size == 8 and pps_chk_nc > 5) or (world_size == 16 and bool(getattr(base_cfg, "lhs_fp8", False)) and pps_chk_nc >= 200))
                 )
             )
             and (world_size == 16 or bool(getattr(base_cfg, "lhs_fp8", False)) or rows == 512)
@@ -2502,7 +2501,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                     or (
                         world_size == 16
                         and (
-                            ((not is_w4a8_us) and (5 < pps_chk_nc < 200))
+                            ((not is_w4a8_us) and pps_chk_nc > 5)
                             or (is_w4a8_us and pps_chk_nc <= 5)
                         )
                     )
@@ -2553,6 +2552,12 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and bool(getattr(base_cfg, "lhs_fp8", False))
             and pps_chk_nc > 5
             and int(getattr(base_cfg, "tile_m", 0)) == 128
+        ) or (
+            world_size == 16
+            and rows == 512
+            and bool(getattr(base_cfg, "lhs_fp8", False))
+            and pps_chk_nc >= 200
+            and int(getattr(base_cfg, "tile_m", 0)) == 128
         ):
             # Wave-114: TP=8 B=256 W4A8 pps>5 (8K/128K/256K) saves -1.24..-1.26 ms & -54 KB IMEM
             # with 3-bucket (16, 64, 128) + u4g2; pps<=5 (1K) keeps 4 buckets & u4g2=False (VMEM fit).
@@ -2571,7 +2576,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 (
                     world_size == 8
                     and (
-                        (rows == 128 and ((not is_w4a8_fp) or pps_chk_nc <= 24 or (24 < pps_chk_nc < 200)))
+                        (rows == 128 and ((not is_w4a8_fp) or pps_chk_nc <= 24 or (60 <= pps_chk_nc < 200)))
                         or (rows == 512 and pps_chk_nc > 5)
                     )
                 )
@@ -2579,8 +2584,9 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                     world_size == 16
                     and (
                         (rows == 128 and (is_w4a8_fp or pps_chk_nc > 5))
-                        or (rows == 384 and is_w4a8_fp and (5 < pps_chk_nc < 60))
-                        or (rows == 512 and (5 < pps_chk_nc <= 24))
+                        or (rows == 256 and is_w4a8_fp and pps_chk_nc > 5)
+                        or (rows == 384 and ((is_w4a8_fp and (5 < pps_chk_nc < 60)) or ((not is_w4a8_fp) and (60 <= pps_chk_nc < 100))))
+                        or (rows == 512 and ((is_w4a8_fp and pps_chk_nc > 5) or ((not is_w4a8_fp) and (5 < pps_chk_nc <= 24))))
                     )
                 )
             )
@@ -2821,11 +2827,13 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         return False
 
     _is_w4a8_swa = bool(getattr(st["config"], "lhs_fp8", False))
-    _w115_swas3 = (
+    _w115_swas3 = (world_size == 8 and rows == 128 and (not _is_w4a8_swa) and pps_swa >= 200) or (
         _is_w4a8_swa
         and (
             (world_size == 8 and rows == 256 and pps_swa > 5)
             or (world_size == 16 and rows == 128 and pps_swa > 5)
+            or (world_size == 16 and rows == 256 and (5 < pps_swa < 60))
+            or (world_size == 16 and rows == 512 and pps_swa > 24)
             or (world_size == 16 and rows == 384 and (5 < pps_swa < 60))
         )
     )
@@ -3500,8 +3508,9 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         )
         or (world_size == 8 and rows == 256 and is_w4a8_cim and _max_pps_cim > 5)
         or (world_size == 16 and rows == 128 and is_w4a8_cim and _max_pps_cim > 5)
-        or (world_size == 16 and rows == 256 and is_w4a8_cim and (5 < _max_pps_cim <= 24))
-        or (world_size == 16 and rows == 384 and is_w4a8_cim and (5 < _max_pps_cim < 60))
+        or (world_size == 16 and rows == 256 and ((is_w4a8_cim and _max_pps_cim > 5) or ((not is_w4a8_cim) and (60 <= _max_pps_cim < 100))))
+        or (world_size == 16 and rows == 384 and (5 < _max_pps_cim < 100) and (is_w4a8_cim or _max_pps_cim >= 60))
+        or (world_size == 16 and rows == 512 and is_w4a8_cim and (60 <= _max_pps_cim < 100))
     )
     compact_imem_kn = False if _w115_cim0 else bool(
         (not interpret)
