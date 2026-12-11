@@ -1866,7 +1866,7 @@ def test_w39_omit_omid_q2sb_b3_nospil_wfvec_ag1_and_lazy_rt() -> None:
                 ),
                 (
                     16, "tpu7x=2x2x2", 16, 8, 8192, True,
-                    ["ag_1stage_hh_tp16_128x128_uint8", "xor1_xyztorus_ag_tp16_192x128_uint8", "pallas_fused_qb_sf_tg49152_ep16_el24"],
+                    ["ag_1stage_hh_tp16_128x128_uint8", "xor1_bridge_ag_tp16_pipe_192x128_uint8", "pallas_fused_qb_sf_tg49152_ep16_el24"],
                     ["ag_1stage_hh_tp16_192x128_uint8"],
                 ),
                 (
