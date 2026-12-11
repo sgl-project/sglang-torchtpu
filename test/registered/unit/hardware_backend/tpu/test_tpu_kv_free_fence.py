@@ -288,6 +288,78 @@ class TestKVFreeFence(CustomTestCase):
         self.assertEqual(ran, ["old", "new", "unknown"])
         self.assertEqual(self.fence.stats.dma_reads_past_write_horizon, 1)
 
+    def _backup_of_leaf_under_ancestor(self):
+        """A queued backup acked under leaf 2 that also copies the window slice of
+        its ancestor 1, both stamped before any forward formed."""
+        from sglang.srt.mem_cache.unified_cache.components.base import (
+            get_and_increase_time_counter,
+        )
+
+        nodes = {
+            1: SimpleNamespace(write_horizon=get_and_increase_time_counter()),
+            2: SimpleNamespace(write_horizon=get_and_increase_time_counter()),
+        }
+        core = SimpleNamespace(node_by_id=nodes.__getitem__)
+        cache = SimpleNamespace(
+            ongoing_write_through={2: SimpleNamespace(publish_node_ids=[1, 2])}
+        )
+        return nodes, core, cache
+
+    def test_backup_of_an_old_leaf_with_a_fresh_ancestor_slice_waits(self):
+        """The backup names only the leaf, but it reads the ancestor's window slice
+        too; an insert to a sibling branch after the batch formed stamps the
+        ancestor alone, and the copy must wait for that forward."""
+        from sglang.srt.mem_cache.unified_cache.components.base import (
+            get_and_increase_time_counter,
+        )
+        from sglang_tpu.kv_free_fence import backup_write_horizon
+
+        self._setup()
+        nodes, core, cache = self._backup_of_leaf_under_ancestor()
+        running = self._launch()
+        nodes[1].write_horizon = get_and_increase_time_counter()
+        self.assertTrue(self.fence.no_running_forward_writes(nodes[2].write_horizon))
+
+        horizon = backup_write_horizon(core, cache, [2])
+        self.assertEqual(horizon, nodes[1].write_horizon)
+        ran = []
+        deferred_dma_read(self.fence, lambda: ran.append("leaf"), horizon)
+        self.assertEqual(ran, [])
+        self.assertEqual(self.fence.stats.dma_reads_past_write_horizon, 0)
+        self.fence.on_forward_done(running)
+        self.assertEqual(ran, ["leaf"])
+
+    def test_backup_of_an_old_leaf_with_old_ancestor_slices_is_issued_at_once(self):
+        from sglang_tpu.kv_free_fence import backup_write_horizon
+
+        self._setup()
+        nodes, core, cache = self._backup_of_leaf_under_ancestor()
+        self._launch()
+
+        horizon = backup_write_horizon(core, cache, [2])
+        self.assertEqual(horizon, nodes[2].write_horizon)
+        ran = []
+        deferred_dma_read(self.fence, lambda: ran.append("leaf"), horizon)
+        self.assertEqual(ran, ["leaf"])
+        self.assertEqual(self.fence.stats.dma_reads_past_write_horizon, 1)
+
+    def test_backup_with_an_unknown_node_or_stamp_has_no_write_horizon(self):
+        """No publish set, a node that left the tree, or a missing stamp: the
+        backup waits for the in-flight forwards."""
+        from sglang_tpu.kv_free_fence import backup_write_horizon
+
+        self._setup()
+        nodes, core, cache = self._backup_of_leaf_under_ancestor()
+        self.assertIsNone(backup_write_horizon(core, cache, []))
+        self.assertIsNone(backup_write_horizon(core, cache, [1]))
+        self.assertIsNone(backup_write_horizon(core, SimpleNamespace(), [2]))
+        cache.ongoing_write_through[2].publish_node_ids.append(3)
+        self.assertIsNone(backup_write_horizon(core, cache, [2]))
+        nodes[3] = SimpleNamespace(write_horizon=None)
+        self.assertIsNone(backup_write_horizon(core, cache, [2]))
+        nodes[3] = SimpleNamespace()
+        self.assertIsNone(backup_write_horizon(core, cache, [2]))
+
     def test_backup_with_no_forward_running_is_issued_at_once(self):
         from sglang_tpu.kv_free_fence import deferred_dma_read
 
@@ -581,7 +653,9 @@ class TestRadixEvictionUnderFence(CustomTestCase):
         """Insert a node whose KV is already on device; returns (node id, slots)."""
         slots = self.allocator.alloc(len(token_ids)).to(torch.int64)
         self._kv()[slots] = fill
-        self.cache.insert(InsertParams(key=RadixKey(array("q", token_ids)), value=slots))
+        self.cache.insert(
+            InsertParams(key=RadixKey(array("q", token_ids)), value=slots)
+        )
         node = self.cache.match_prefix(
             MatchPrefixParams(key=RadixKey(array("q", token_ids)))
         ).last_device_node
@@ -628,7 +702,9 @@ class TestRadixEvictionUnderFence(CustomTestCase):
         token_ids = [50 + i for i in range(PAGE)]
         slots = self.allocator.alloc(PAGE).to(torch.int64)
         self._kv()[slots] = 0.0
-        self.cache.insert(InsertParams(key=RadixKey(array("q", token_ids)), value=slots))
+        self.cache.insert(
+            InsertParams(key=RadixKey(array("q", token_ids)), value=slots)
+        )
         node = self.cache.match_prefix(
             MatchPrefixParams(key=RadixKey(array("q", token_ids)))
         ).last_device_node
