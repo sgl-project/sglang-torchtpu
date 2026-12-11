@@ -27,14 +27,14 @@ Inside the call:
     all-gathers depend on every rank's partials), so no pad is overwritten early.
   * Layers run in a traced loop (`mk_layer_loop`, default on): the code is one layer body whatever L is (F-0008 IMEM
     overlay). Per-layer weights stay separate HBM operands; DMA sources are picked per layer by pl.when.
-  * Every large weight overlays a 4-slot expert ring (u32 views, no dedicated VMEM) by phase:
-        slot 0: wqkv_a K-half 0 -> wo_a              -> experts      B-part: router weight (13/20)
-        slot 1: wqkv_a K-half 1 -> wo_b              -> experts      B-part: router weight (7/20)
+  * Every large weight but the mix weights overlays the 3-slot expert ring (u32 views, no dedicated VMEM) by phase:
+        slot 0: wqkv_a K-half 0 -> wo_a              -> experts      B-part: router weight
+        slot 1: wqkv_a K-half 1 -> wo_b              -> experts      B-part: router weight (rest)
         slot 2: wq_b            -> shared w13        -> experts      B-part: shared w2
-        slot 3: K-9 mix weight  -> K-10 mix weight   -> experts
-    The first column (K-9 / qb / router / shared w2 weights) is issued for layer l+1 as soon as layer l's expert loop
-    frees each slot (`mk_prefetch`, rung 2's cross-layer prefetch; layer 0 and mk_prefetch=0 issue it at layer start);
-    the second column as soon as the first is consumed, so it lands under K-9 / qb / attention.
+    and the K-9 / K-10 mix weights share one 5 MiB buffer. The first column (K-9 / qb / router / shared w2 weights) of
+    layer l+1 is issued right after layer l's expert loop, under its y all-gather (`mk_prefetch`, rung 2's cross-layer
+    prefetch; layer 0 and mk_prefetch=0 issue it at layer start, in the order it is consumed); the second column as
+    soon as the first is consumed, so it lands under K-9 / qb / attention.
   * Attention is csa2's math on the high-level MXU API: one Mosaic kernel cannot mix csa2's low-level MXU ops with the
     jnp.dot the rest of the layer uses (F-0183). Per request: the 4-page SWA window (masked to the causal window, this
     step's kv rows overlaid from VMEM with `swa_overlay`), one [48, 512] x [256, 512]^T QK; per row the packed FP8 records
@@ -105,7 +105,7 @@ SWA_PAGE = 64
 SWA_PAGES = 4  # csa2 window: 4 pages = 256 keys from the window's aligned start
 SWA_KEYS = SWA_PAGE * SWA_PAGES
 SWA_WINDOW = 128
-SLOTS = 4
+MIN_SLOTS = 3  # expert ring slots (production's d3); max(3, expert_loop_depth)
 REC_BUFS = 3  # gathered-record rows in flight (256 KiB each)
 LOG2E = math.log2(math.e)
 
@@ -147,7 +147,7 @@ _SMALL = (
 )  # fmt: skip
 # Routed-expert tables (local_expert_loop / fused_moe_v2 MXFP4 layout), this device's EP shard.
 EXPERT_TABLES = ("w1", "w2", "s1", "s2")
-DEFAULT_CFG = dict(expert_loop_depth=3, mk_prefetch=1, mk_layer_loop=1, mk_strided=1, mk_vmem_mib=None)
+DEFAULT_CFG = dict(expert_loop_depth=3, mk_prefetch=2, mk_layer_loop=1, mk_strided=1, mk_vmem_mib=None)
 
 
 def _small_layout():
@@ -176,25 +176,24 @@ def rows_supported(rows: int) -> bool:
     return 0 < rows <= MAX_ROWS and rows % ROWS_PER_REQUEST == 0
 
 
-def dims(rows: int, n_layers: int, swa_cols: int) -> dict:
+def dims(rows: int, n_layers: int, swa_cols: int, depth: int = 3) -> dict:
     """t rows; tp expert-loop rows (8-aligned, LOOP_ROW_ALIGN); g seam / attention rows (16-aligned: bf16 tiles);
     rc rows per y owner block; nt CSA2 tiles (= requests)."""
     tp = -(-rows // 8) * 8
     g = -(-rows // 16) * 16
     return dict(t=rows, tp=tp, g=g, rc=tp // WORLD, blk=(tp // WORLD) * CH, nt=rows // ROWS_PER_REQUEST,
-                L=n_layers, C=swa_cols)  # fmt: skip
+                L=n_layers, C=swa_cols, slots=max(MIN_SLOTS, depth))  # fmt: skip
 
 
 def _scalar_layout(d) -> dict:
-    """Offsets in the packed SMEM i32 operand: positions [t], starts [nt + 1], swa_meta [nt * (2 + C)], counts [t],
-    layer kinds [L]."""
-    t, nt, c, n_layers = d["t"], d["nt"], d["C"], d["L"]
+    """Offsets in the packed per-step SMEM i32 operand: positions [t], starts [nt + 1], swa_meta [nt * (2 + C)],
+    counts [t], live rows [1]. (Layer kinds are a separate scalar-prefetch operand: per call, not per step.)"""
+    t, nt, c = d["t"], d["nt"], d["C"]
     pos, st = 0, t
     meta = st + nt + 1
     cnt = meta + nt * (2 + c)
-    kind = cnt + t
-    live = kind + n_layers
-    return dict(pos=pos, st=st, meta=meta, cnt=cnt, kind=kind, live=live, size=live + 1)
+    live = cnt + t
+    return dict(pos=pos, st=st, meta=meta, cnt=cnt, live=live, size=live + 1)
 
 
 def _ring_dims():
@@ -233,8 +232,7 @@ def _scratch(d):
         ("qy", V((g, QA_N), bf16)),
         ("qlr", V((g, Q_RANK), bf16)),
         ("kvr", V((g, KV_DIM), bf16)),
-        ("q3", V((g * HEADS_LOCAL, HEAD_DIM), f32)),  # RoPE'd q, token-major: row 8t + h
-        ("o3", V((g * HEADS_LOCAL, HEAD_DIM), f32)),  # attention output (bf16 values), row 8t + h
+        ("q3", V((g * HEADS_LOCAL, HEAD_DIM), f32)),  # RoPE'd q, then in place the attention output: row 8t + h
         ("swin", V((2, SWA_PAGES, SWA_PAGE, HEAD_DIM), bf16)),  # SWA window per tile, 2 banks
         ("rec", V((REC_BUFS, MAX_SELECTED, LANE), i32)),  # one row's gathered records
         ("dec", V((MAX_SELECTED, HEAD_DIM), jnp.float8_e4m3fn)),  # the row's records unpacked (keys x dims)
@@ -263,10 +261,11 @@ def _scratch(d):
         ("lid", S((N_LOCAL,), i32)),
         ("wmat", S((N_LOCAL * tp,), f32)),
         ("cnt", S((1,), i32)),
-        ("w1r", V((SLOTS, rd["k_rows"], 2 * rd["ring_half"]), u32)),
-        ("w2r", V((SLOTS, rd["w2_rows"], HIDDEN), u32)),
-        ("s1r", V((SLOTS, rd["s1_rows"], 2 * rd["ring_half"]), f32)),
-        ("s2r", V((SLOTS, rd["s2_rows"], HIDDEN), f32)),
+        ("w1r", V((d["slots"], rd["k_rows"], 2 * rd["ring_half"]), u32)),
+        ("w2r", V((d["slots"], rd["w2_rows"], HIDDEN), u32)),
+        ("s1r", V((d["slots"], rd["s1_rows"], 2 * rd["ring_half"]), f32)),
+        ("s2r", V((d["slots"], rd["s2_rows"], HIDDEN), f32)),
+        ("mixb", V((WIDTH // 2 // MIX_CHUNKS, MIX_CHUNKS * LANE), u32)),  # K-9 then K-10 mix weight, 16 x [640, 128]
         ("acc", V((tp, HIDDEN), f32)),
         ("sh_o", V((tp, HIDDEN), f32)),
         ("stA", V((4, blk, LANE), f32)),
@@ -279,7 +278,7 @@ def _scratch(d):
         # ---- DMA semaphores: one per (kind, chunk); every one is waited before its buffer is reused
         ("sem_st", D((2,))),  # entry / exit staging
         ("sem_qa", D((2, N_QA))),  # wqkv_a K-halves
-        ("sem_mix", D((MIX_CHUNKS,))),  # K-9 then K-10 mix weight (slot 3)
+        ("sem_mix", D((MIX_CHUNKS,))),  # K-9 then K-10 mix weight (mixb)
         ("sem_wqb", D((2,))),
         ("sem_gate", D((GATE_CHUNKS,))),
         ("sem_sh", D((3,))),  # shared w2, w13 halves
@@ -287,7 +286,7 @@ def _scratch(d):
         ("sem_wob", D((WORLD,))),
         ("sem_pg", D((2, SWA_PAGES))),
         ("sem_rec", D((REC_BUFS,))),
-        ("rsem", D((SLOTS, 4))),  # expert slabs
+        ("rsem", D((d["slots"], 4))),  # expert slabs
         ("lsem", D((2,))),  # router ids / weights VMEM -> SMEM
         ("rs_send", D((WORLD,))),
         ("rs_recv", D((WORLD,))),
@@ -325,9 +324,9 @@ def _io_vmem(d, enter="pending_y") -> dict:
     }  # fmt: skip
 
 
-def vmem_budget(rows: int, n_layers: int = 1, swa_cols: int = 4, enter: str = "pending_y") -> dict:
+def vmem_budget(rows: int, n_layers: int = 1, swa_cols: int = 4, enter: str = "pending_y", depth: int = 3) -> dict:
     """Declared VMEM per device (tile-padded scratch + VMEM operands), SMEM bytes, and the scoped limit asked."""
-    d = dims(rows, n_layers, swa_cols)
+    d = dims(rows, n_layers, swa_cols, depth)
     scratch, smem = {}, 0
     for name, spec_ in _scratch(d):
         space = str(spec_.memory_space)
@@ -337,8 +336,8 @@ def vmem_budget(rows: int, n_layers: int = 1, swa_cols: int = 4, enter: str = "p
             smem += math.prod(spec_.shape) * 4
     io = _io_vmem(d, enter)
     declared = sum(scratch.values()) + sum(io.values())
-    smem += _scalar_layout(d)["size"] * 4 + 4
-    ring = sum(v for k, v in scratch.items() if k in ("w1r", "w2r", "s1r", "s2r"))
+    smem += (_scalar_layout(d)["size"] + d["L"] + 1) * 4
+    ring = sum(v for k, v in scratch.items() if k in ("w1r", "w2r", "s1r", "s2r", "mixb"))
     limit = min(declared + (12 << 20), 62 << 20)
     return dict(declared=declared, ring=ring, scratch=scratch, io=io, smem=smem, limit=limit)
 
@@ -389,7 +388,8 @@ def _names(n_layers: int, taps=(), enter="pending_y"):
     return ins, outs, hbm
 
 
-def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stride, gate_t, enter, taps=()):
+def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stride, gate_t, enter, slab_offset=0,
+                 taps=()):  # fmt: skip
     from sglang_tpu.dsv4.rope import _cos_sin_lanes, _rotate_gptj
     from sglang_tpu.kernels.router_topk import _topk_kernel
     from sglang_tpu.models.deepseek_v41.fused_ep import ACT_FN
@@ -411,9 +411,10 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
     f32, bf16, i32, u32, fp8 = jnp.float32, jnp.bfloat16, jnp.int32, jnp.uint32, jnp.float8_e4m3fn
     mesh_id = pl.DeviceIdType.MESH
     rms_eps, hc_eps, sinkhorn, norm_eps, qa_eps = (eps[k] for k in ("rms_eps", "hc_eps", "sinkhorn", "norm_eps", "qa_eps"))  # fmt: skip
-    assert 1 <= depth <= SLOTS
+    slots = d["slots"]
+    assert 1 <= depth <= slots
 
-    def kernel(rank_ref, scal_ref, *refs):
+    def kernel(rank_ref, scal_ref, kinds_ref, *refs):
         R = dict(zip(names, refs, strict=True))
         me = rank_ref[0]
         chip, core = me // 2, me % 2
@@ -445,7 +446,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
 
         def small(lx, name, lanes=None):
             off, n = SMALL_LAYOUT[name]
-            return slab.at[pl.ds(lx, 1), pl.ds(off, n if lanes is None else lanes)]
+            return slab.at[pl.ds(slab_offset + lx, 1), pl.ds(off, n if lanes is None else lanes)]
 
         def small_col(lx, name, n):
             """[n, 1] column of a short slab entry ([1, 128] row, transposed)."""
@@ -459,7 +460,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
         def cp_mix(li, name, k):
             mrows = 640
             src = u32v(big(name, li)).at[pl.ds(k * mrows, mrows), :]
-            return pltpu.make_async_copy(src, w1r.at[3, :, pl.ds(k * LANE, LANE)], R["sem_mix"].at[k])
+            return pltpu.make_async_copy(src, R["mixb"].at[:, pl.ds(k * LANE, LANE)], R["sem_mix"].at[k])
 
         def cp_wqb(li, h):
             src = u32v(big("wq_b", li)).at[:, pl.ds(h * 2048, 2048)]
@@ -509,7 +510,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 return qa + [cp_gate(li, c) for c in range(gate_split, n_gate)]
             if s == 2:
                 return [cp_wqb(li, 0), cp_wqb(li, 1), cp_shw2(li)]
-            return [cp_mix(li, "attn_mix", k) for k in range(MIX_CHUNKS)] if with_k9 else []
+            return []  # slots beyond 3 (expert_loop_depth 4) hold experts only
 
         def issue_slot(lx, s, with_k9=True):
             def go(li):
@@ -519,7 +520,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             per_layer(lx, go)
 
         def issue_slot_traced(lx, slot):
-            for s in range(SLOTS):
+            for s in range(slots):
                 pl.when(slot == s)(functools.partial(issue_slot, lx, s))
 
         def issue(lx, make):
@@ -532,6 +533,12 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
         def wait(cps):
             for cp in cps:
                 cp.wait()
+
+        def need_order(li, with_k9):
+            """A layer's first ring column in the order it is consumed (not the slot order)."""
+            k9w = [cp_qa(li, s, c) for s in range(2) for c in range(N_QA)] + [
+                cp_mix(li, "attn_mix", k) for k in range(MIX_CHUNKS)] if with_k9 else []  # fmt: skip
+            return k9w + [cp_wqb(li, 0), cp_wqb(li, 1), cp_shw2(li)] + [cp_gate(li, c) for c in range(n_gate)]
 
         # ---------------------------------------------------------------- attention DMAs
         def tile_scalars(k):
@@ -609,7 +616,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             off, _ = SMALL_LAYOUT[norm_name]
             for cb in range(HIDDEN // NORM_COLS):
                 cs = pl.ds(cb * NORM_COLS, NORM_COLS)
-                w = slab[pl.ds(lx, 1), pl.ds(off + cb * NORM_COLS, NORM_COLS)]
+                w = slab[pl.ds(slab_offset + lx, 1), pl.ds(off + cb * NORM_COLS, NORM_COLS)]
                 val[:, cs] = (val[:, cs].astype(f32) * inv * w).astype(bf16)
 
         def fp8_rows(x):
@@ -647,9 +654,9 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             res[pl.ds(t, g - t), :] = jnp.zeros((g - t, WIDTH), bf16)
             ynat[pl.ds(t, g - t), :] = jnp.zeros((g - t, HIDDEN), f32)
         gl[...] = jnp.zeros((MIXES, LANE), f32)
-        gl[:, pl.ds(0, t)] = R["gin"][...]
+        gl[:, pl.ds(0, R["gin"].shape[-1])] = R["gin"][...]  # [24, t], or a previous call's raw [24, 128]
         if g > t:  # padding tokens: no tile writes them, the o-proj reads them
-            for name in ("q3", "o3"):
+            for name in ("q3",):
                 R[name][pl.ds(t * HEADS_LOCAL, (g - t) * HEADS_LOCAL), :] = jnp.zeros(((g - t) * HEADS_LOCAL, HEAD_DIM), f32)
         for i, cp in enumerate(stage_in):
             cp.wait()
@@ -705,18 +712,18 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                     part = jax.lax.dot_general(x_q[:, s * half : (s + 1) * half], w, (((1,), (0,)), ((), ())),
                                                preferred_element_type=f32)  # fmt: skip
                     acc = part if acc is None else acc + part
-                qs = slab[pl.ds(lx, 1), pl.ds(qa_off + c * QA_CHUNK, QA_CHUNK)]
+                qs = slab[pl.ds(slab_offset + lx, 1), pl.ds(qa_off + c * QA_CHUNK, QA_CHUNK)]
                 R["qy"][:, cols] = (acc * x_scale * qs).astype(bf16)
             issue(lx, lambda li: [cp_woa(li, k) for k in range(KA // QB)] + [cp_wob(li, j) for j in range(WORLD)])
             _finish(R["qy"], small(lx, "q_norm"), small(lx, "kv_norm"), R["cos_sin"], R["qlr"], R["kvr"],
                     q_rank=Q_RANK, eps=qa_eps)  # fmt: skip
             R["kv_out"][lx] = R["kvr"][...]
-            # mix projection (3-part bf16 weight, ring slot 3) + gates
+            # mix projection (3-part bf16 weight, mixb) + gates
             wait([cp_mix(0, "attn_mix", k) for k in range(MIX_CHUNKS)])
             krows = WIDTH // MIX_CHUNKS
             proj = None
             for k in range(MIX_CHUNKS):
-                w = pltpu.bitcast(w1r[3, :, pl.ds(k * LANE, LANE)], bf16)
+                w = pltpu.bitcast(R["mixb"][:, pl.ds(k * LANE, LANE)], bf16)
                 part = jnp.dot(res[:, pl.ds(k * krows, krows)], w, preferred_element_type=f32)
                 proj = part if proj is None else proj + part
             issue(lx, lambda li: [cp_mix(li, "ffn_mix", k) for k in range(MIX_CHUNKS)])
@@ -730,7 +737,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             off, _ = SMALL_LAYOUT["wq_b_s"]
             for h in range(HEADS_LOCAL):
                 w = pltpu.bitcast(w1r[2, pl.ds((h // 4) * 320, 320), pl.ds((h % 4) * HEAD_DIM, HEAD_DIM)], fp8)
-                qs = slab[pl.ds(lx, 1), pl.ds(off + h * HEAD_DIM, HEAD_DIM)]
+                qs = slab[pl.ds(slab_offset + lx, 1), pl.ds(off + h * HEAD_DIM, HEAD_DIM)]
                 qh = _bf16r(jnp.dot(xq, w, preferred_element_type=f32) * xsc * qs)
                 tail = qh[:, HEAD_DIM - LANE :]
                 rot = _bf16r(tail * cos + _rotate_gptj(tail) * sin)
@@ -806,7 +813,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                     if have_counts:
                         count = sc("cnt", row)
                     else:
-                        count = jnp.minimum((sc("pos", row) + 1) // sc("kind", lx), MAX_SELECTED)
+                        count = jnp.minimum((sc("pos", row) + 1) // kinds_ref[lx], MAX_SELECTED)
                     m_i = jnp.where(key512 < count, s_m * (kv_scales * scale2), -jnp.inf)
                     logits = jnp.concatenate([m_i, s_i], axis=1)
                     mx = jnp.maximum(sink, jnp.max(logits, axis=1, keepdims=True))
@@ -835,7 +842,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                     out = jnp.concatenate([out[:, : HEAD_DIM - LANE], rotated], axis=1)
                     valid = uniform & (row < sc("st", nt))
                     out = jnp.where(valid, _bf16r(out), 0.0)
-                    R["o3"][pl.ds(pl.multiple_of(row * HEADS_LOCAL, 8), HEADS_LOCAL), :] = out
+                    R["q3"][pl.ds(pl.multiple_of(row * HEADS_LOCAL, 8), HEADS_LOCAL), :] = out  # in place: tile k's q is read
                 return carry
 
             jax.lax.fori_loop(0, nt, tile, 0)
@@ -855,14 +862,14 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
 
             amax = None
             for h in range(HEADS_LOCAL):
-                m_h = jnp.max(jnp.abs(heads_load(R["o3"], h)), axis=1, keepdims=True)
+                m_h = jnp.max(jnp.abs(heads_load(R["q3"], h)), axis=1, keepdims=True)
                 amax = m_h if amax is None else jnp.maximum(amax, m_h)
             xs = jnp.maximum(amax / FP8_MAX, 1e-12)
             acc = None
             for h in range(HEADS_LOCAL):
                 cp_woa(0, h).wait()
                 w = pltpu.bitcast(w1r[0, pl.ds((h % 5) * LANE, LANE), pl.ds((h // 5) * O_RANK, O_RANK)], fp8)
-                oq = (heads_load(R["o3"], h) / xs).astype(fp8).astype(bf16)
+                oq = (heads_load(R["q3"], h) / xs).astype(fp8).astype(bf16)
                 part = jnp.dot(oq, w, preferred_element_type=f32)
                 acc = part if acc is None else acc + part
             oa = (acc * xs * small(lx, "wo_a_s")[...]).astype(bf16).astype(f32)
@@ -877,7 +884,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 cp_wob(0, j).wait()
                 w = pltpu.bitcast(w1r[1, pl.ds((j % 2) * 256, 256), pl.ds((j // 2) * CHUNK, CHUNK)], fp8)
                 p = jnp.dot(oaq, w, preferred_element_type=f32)
-                ws = slab[pl.ds(lx, 1), pl.ds(pl.multiple_of(wob_off + peer(k) * CHUNK, LANE), CHUNK)]
+                ws = slab[pl.ds(slab_offset + lx, 1), pl.ds(pl.multiple_of(wob_off + peer(k) * CHUNK, LANE), CHUNK)]
                 part_g[...] = (p * xs2 * ws).astype(bf16)
                 if k == 0:
                     rs_pad[0] = part_g[pl.ds(0, t), :]
@@ -924,7 +931,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                         rsq = q * q if rsq is None else rsq + q * q
                     terms.append(pre_c[j] * yf)
                     # mix rows j * 5120 + c * 640: chunk 4j + c // 2 (1280 bf16 rows), u32 rows (c % 2) * 320
-                    w = pltpu.bitcast(w1r[3, pl.ds(pl.multiple_of(jax.lax.rem(c, 2) * 320, 8), 320),
+                    w = pltpu.bitcast(R["mixb"][pl.ds(pl.multiple_of(jax.lax.rem(c, 2) * 320, 8), 320),
                                           pl.ds(pl.multiple_of((4 * j + c // 2) * LANE, LANE), LANE)], bf16)  # fmt: skip
                     pj = jnp.dot(y, w, preferred_element_type=f32)
                     proj = pj if proj is None else proj + pj
@@ -1076,8 +1083,8 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
 
             jax.lax.fori_loop(0, WORLD, scan_block, 0)
             n_u = cnt[0]
-            if prefetch:
-                for s in range(SLOTS):  # slots no expert of this layer uses: the next layer's weights now
+            if prefetch_mode == 1:
+                for s in range(slots):  # slots no expert of this layer uses: the next layer's weights now
                     _when(has_next, lambda s=s: pl.when(n_u <= s)(lambda: issue_slot(next_layer, s)))
             R["acc"][...] = jnp.zeros((tp, HIDDEN), f32)
             # the next layer's K-9 rmix (needs only the residual and K-10's gates) under the first slab DMAs
@@ -1134,7 +1141,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             nb1, nb2 = rd["nb1"], rd["nb2"]
 
             def body(i, nb):
-                slot = jax.lax.rem(i, SLOTS)
+                slot = jax.lax.rem(i, slots)
                 for cp in copies(i, slot):
                     cp.wait()
 
@@ -1154,11 +1161,11 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
 
                 @pl.when(i + depth < n_u)
                 def _():
-                    for cp in copies(i + depth, jax.lax.rem(i + depth, SLOTS)):
+                    for cp in copies(i + depth, jax.lax.rem(i + depth, slots)):
                         cp.start()
 
                 if prefetch_mode == 1:  # no later expert lands in this slot: the next layer's first weights may
-                    _when(has_next, lambda: pl.when(i + SLOTS >= n_u)(lambda: issue_slot_traced(next_layer, slot)))
+                    _when(has_next, lambda: pl.when(i + slots >= n_u)(lambda: issue_slot_traced(next_layer, slot)))
                 col = jnp.zeros((tp, 1), f32)
                 for r in range(tp):
                     col = jnp.where(row_id == r, wmat[i * tp + r], col)
@@ -1166,9 +1173,10 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 return jax.lax.while_loop(lambda nb: (nb < WORLD - 1) & (blk_end[nb] <= i + 1), close, nb)
 
             nb_end = jax.lax.fori_loop(0, n_u, body, nb0)
-            if prefetch_mode == 2:  # the used slots after the loop (no DMA code inside the loop body)
-                for s in range(SLOTS):
-                    _when(has_next, lambda s=s: pl.when(n_u > s)(lambda: issue_slot(next_layer, s)))
+            if prefetch_mode == 1:  # the K-9 mix weight has its own buffer, free since this layer's K-10
+                _when(has_next, lambda: issue(next_layer, lambda li: [cp_mix(li, "attn_mix", k) for k in range(MIX_CHUNKS)]))
+            if prefetch_mode == 2:  # every slot is free: the next layer's first column, in need order, no loop code
+                _when(has_next, lambda: issue(next_layer, lambda li: need_order(li, True)))
             jax.lax.while_loop(lambda nb: nb < WORLD - 1, close, nb_end)  # tail flush (F-0236)
             # ---- own block: chip sum + 3 chip sums -> y block; all-gather on the pair route
             agb, cown, sC, rC, sF = R["agb"], R["cown"], R["sC"], R["rC"], R["sF"]
@@ -1252,14 +1260,15 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             skip_k9 = first if enter_residual else False  # entered after the first layer's K-9
 
             def issue_cold():
-                for s in range(SLOTS):
-                    issue_slot(lx, s)
+                issue(lx, lambda li: need_order(li, True))
+
+            def entered_order(li):  # wq_b + shared w2, then the second column (wo_a, wo_b, K-10 mix), then the router
+                first = need_order(li, False)
+                return (first[:3] + [cp_woa(li, k) for k in range(KA // QB)] + [cp_wob(li, j) for j in range(WORLD)]
+                        + [cp_mix(li, "ffn_mix", k) for k in range(MIX_CHUNKS)] + first[3:])  # fmt: skip
 
             def issue_entered():  # no K-9 weights; the second ring column can start at once
-                for s in range(SLOTS):
-                    issue_slot(lx, s, with_k9=False)
-                issue(lx, lambda li: [cp_woa(li, k) for k in range(KA // QB)] + [cp_wob(li, j) for j in range(WORLD)]
-                      + [cp_mix(li, "ffn_mix", k) for k in range(MIX_CHUNKS)])  # fmt: skip
+                issue(lx, entered_order)
 
             if enter_residual:
                 _when(skip_k9, issue_entered)
@@ -1286,7 +1295,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             qb(lx)
             tap("q3", R["q3"])
             attention(lx)
-            tap("o3", R["o3"])
+            tap("o3", R["q3"])  # the attention output overwrote q in place
             oproj(lx, first)
             tap("x", val)
             tap("res_k10", res)
@@ -1325,18 +1334,20 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
 @functools.cache
 def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, have_counts: bool, expert_stride: int,
                sm_scale: float, cfg_items: tuple, eps_items: tuple, gate_t: bool = False, enter: str = "pending_y",
-               interpret: bool = False, taps: tuple = ()):  # fmt: skip
-    """The per-device pallas_call: fn(rank [1] i32, scal [n] i32, *inputs in `_names` order) -> outputs."""
+               slab_offset: int = 0, interpret: bool = False, taps: tuple = ()):  # fmt: skip
+    """The per-device pallas_call: fn(rank [1] i32, scal [n] i32, kinds [L] i32, *inputs in `_names` order)."""
     if not rows_supported(rows):
         raise ValueError(f"segment megakernel takes whole 6-row requests up to {MAX_ROWS} rows, got {rows}")
     cfg = dict(cfg_items)
     eps = dict(eps_items)
-    d = dims(rows, n_layers, swa_cols)
+    depth = int(cfg["expert_loop_depth"])
+    d = dims(rows, n_layers, swa_cols, depth)
     if enter not in ENTER_MODES:
         raise ValueError(f"enter {enter!r}: one of {ENTER_MODES}")
     ins, outs, hbm = _names(n_layers, taps, enter)
     kernel = _make_kernel(d, cfg=cfg, eps=eps, sm_scale=sm_scale, swa_overlay=swa_overlay, have_counts=have_counts,
-                          expert_stride=expert_stride, gate_t=gate_t, enter=enter, taps=taps)  # fmt: skip
+                          expert_stride=expert_stride, gate_t=gate_t, enter=enter, slab_offset=slab_offset,
+                          taps=taps)  # fmt: skip
     hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
     vmem_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
     t, g = d["t"], d["g"]
@@ -1347,13 +1358,13 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
         "kv_out": ((n_layers, g, KV_DIM), jnp.bfloat16),
         **{f"tap_{n}": (_TAPS[n][0](d), _TAPS[n][1]) for n in taps},
     }
-    budget = vmem_budget(rows, n_layers, swa_cols, enter)
+    budget = vmem_budget(rows, n_layers, swa_cols, enter, depth)
     limit = budget["limit"] if cfg.get("mk_vmem_mib") is None else int(cfg["mk_vmem_mib"]) << 20
     extra = {"interpret": True} if interpret else {}
     call = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=2,
+            num_scalar_prefetch=3,
             grid=(),
             in_specs=[hbm_spec if n in hbm else vmem_spec for n in ins],
             out_specs=[hbm_spec if n in hbm else vmem_spec for n in outs],
@@ -1365,6 +1376,51 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
         **extra,
     )
     return call, ins, outs, d
+
+
+class StepOperands(NamedTuple):
+    """Per-step operands every segment call of one forward shares (prepare_step); passing them to several calls
+    keeps their XLA preparation out of each call."""
+
+    scal: jax.Array  # [n] i32 SMEM: positions, starts, swa_meta, counts, live rows (_scalar_layout)
+    cos_sin: jax.Array  # [g, 64] f32 RoPE rows of the positions (rows >= T: position 0)
+    inv_rope: jax.Array  # [g, 2, 128] f32
+    mscale: jax.Array  # [g, 512] f32 main record scales (rows >= T zero)
+    rbias: jax.Array  # [T, 384] f32 router choice bias (zero in serving)
+    counts_given: bool  # static: main_counts given (else derived per layer kind)
+    swa_cols: int  # static: C, the SWA page-table columns of swa_meta
+
+
+def prepare_step(positions, rope_table, inv_rope, starts, swa_meta, main_scales, main_counts, *, route_bias=None,
+                 n_live=None) -> StepOperands:  # fmt: skip
+    """The per-step operands of segment_call (see its docstring for each input), prepared once for every call."""
+    from sglang_tpu.dsv4.rope import cos_sin_rows
+
+    t = positions.shape[0]
+    g = -(-t // 16) * 16
+    i32 = jnp.int32
+    pad = ((0, g - t),)
+    live = starts[-1:] if n_live is None else jnp.asarray(n_live, i32).reshape(1)
+    scal = jnp.concatenate([
+        positions.astype(i32), starts.astype(i32), swa_meta.astype(i32).reshape(-1),
+        (jnp.zeros((t,), i32) if main_counts is None else main_counts.astype(i32)), live.astype(i32),
+    ])  # fmt: skip
+    return StepOperands(
+        scal=scal,
+        cos_sin=cos_sin_rows(rope_table, jnp.pad(positions.astype(i32), pad)).astype(jnp.float32),
+        inv_rope=jnp.pad(inv_rope.astype(jnp.float32), (*pad, (0, 0), (0, 0))),
+        mscale=jnp.pad(main_scales.astype(jnp.float32), (*pad, (0, 0))),
+        rbias=jnp.zeros((t, EXPERTS), jnp.float32) if route_bias is None else route_bias.astype(jnp.float32),
+        counts_given=main_counts is not None,
+        swa_cols=swa_meta.shape[1] - 2,
+    )
+
+
+def gates_raw(post, comb, pre) -> jax.Array:
+    """(post [T, 4], comb [T, 4, 4], pre [T, 4]) -> the kernel's gate layout [24, T] f32 (tokens on lanes)."""
+    t = post.shape[0]
+    return jnp.concatenate([post.reshape(t, MULT).T, comb.reshape(t, MULT, MULT).transpose(1, 2, 0).reshape(-1, t),
+                            pre.reshape(t, MULT).T], axis=0).astype(jnp.float32)  # fmt: skip
 
 
 def small_slab(layers) -> jax.Array:
@@ -1402,7 +1458,11 @@ def segment_call(
     q_lora: jax.Array | None = None,
     kv: jax.Array | None = None,
     n_live: jax.Array | int | None = None,
+    step: StepOperands | None = None,
+    gl_in: jax.Array | None = None,
+    raw_out: dict | None = None,
     slab: jax.Array | None = None,
+    slab_offset: int = 0,
     experts_stacked: bool = False,
     layer_kinds: Sequence[int] | None = None,
     route_bias: jax.Array | None = None,
@@ -1465,8 +1525,14 @@ def segment_call(
       n_live       live rows (i32 scalar / [1] or int): rows >= n_live are padding and route no expert (the unfused
                    LOCAL_EXPERT_LIVE_ROWS path). Default starts[-1] (csa2's padding convention: padding requests after
                    the real ones); attention already returns zero rows from starts[-1] on.
-      slab         [L, SMALL_LANES] f32 = small_slab(layers), built once at load: skips the per-call packing of the
-                   small per-layer tensors (~120 KB per layer, one XLA fusion).
+      step         prepare_step(...) of this forward, shared by every call: the per-step positional inputs (positions,
+                   rope_table, inv_rope, starts, swa_meta, main_scales, main_counts) and route_bias / n_live are then
+                   ignored, so their XLA preparation runs once per step instead of once per call.
+      gl_in        [24, T] f32 gates in the kernel's layout (gates_raw(post, comb, pre)), or the previous call's
+                   raw_out["gl"] ([24, 128]): post / comb / pre are then ignored. raw_out: a dict the call fills with "gl" (the
+                   output gates in that layout), for chaining calls without converting the gates in between.
+      slab         [L', SMALL_LANES] f32 = small_slab(layers'), built once (serving: at load): skips the per-call
+                   packing of the small per-layer tensors; slab_offset (static) = the row of this call's first layer.
       layer_kinds  compress ratio (1 or 2) per layer, default 2; only read when main_counts is None. Segments are
                    homogeneous in serving; the kernel holds them in an SMEM layer table.
       route_bias   [T, 384] f32 added to the router's choice scores (the Perf Lab pack pins its routing with it);
@@ -1476,10 +1542,10 @@ def segment_call(
                    pack, whose unfused chain publishes nothing).
       sm_scale, rms_eps, hc_eps, sinkhorn, norm_eps, qa_eps: the model constants (layer.scaling, config.rms_norm_eps,
                    hc eps, sinkhorn rounds, norm eps, q/kv norm eps).
-      cfg          knobs (DEFAULT_CFG): expert_loop_depth (1-4, default 3), mk_prefetch (1: layer l+1's K-9 / qb /
-                   router / shared-w2 weights stream into expert-ring slots as layer l's loop frees them; 2: the same,
-                   issued right after the loop (no DMA code in the loop body); 0: every layer loads them at its own
-                   start), mk_layer_loop (1: traced loop over layers, code size
+      cfg          knobs (DEFAULT_CFG): expert_loop_depth (1-4, default 3), mk_prefetch (2, default: layer l+1's
+                   K-9 / qb / router / shared-w2 weights are issued right after layer l's expert loop, in the order
+                   they are consumed; 1: each slot's share as soon as the loop frees it (DMA code in the loop body);
+                   0: every layer loads them at its own start), mk_layer_loop (1: traced loop over layers, code size
                    independent of L; 0: unrolled), mk_strided (1: strided head (de)interleave and y unpack; 0: row
                    copies), mk_vmem_mib (scoped VMEM limit; default declared + 12 MiB, cap 62).
 
@@ -1490,56 +1556,50 @@ def segment_call(
     Engages only for attn_tp = 8, attn_dp = 1, the local EP4 loop active and whole-request verify batches of <= 32
     rows. Env flags read inside must be in the compile-cache key (F-0086).
     """
-    from sglang_tpu.dsv4.rope import cos_sin_rows
-
     t = residual.shape[0]
     n_layers = len(layers)
     nt = t // ROWS_PER_REQUEST
-    if starts.shape != (nt + 1,) or swa_meta.shape[0] != nt:
-        raise ValueError(f"segment megakernel: {t} rows need {nt} six-row requests, got starts {starts.shape}")
+    if step is None:
+        if starts.shape != (nt + 1,) or swa_meta.shape[0] != nt:
+            raise ValueError(f"segment megakernel: {t} rows need {nt} six-row requests, got starts {starts.shape}")
+        step = prepare_step(positions, rope_table, inv_rope, starts, swa_meta, main_scales, main_counts,
+                            route_bias=route_bias, n_live=n_live)  # fmt: skip
     if enter not in ENTER_MODES:
         raise ValueError(f"enter {enter!r}: one of {ENTER_MODES}")
     if (enter == "residual") != (q_lora is not None and kv is not None):
         raise ValueError("enter='residual' takes q_lora and kv (the first layer's seam outputs); 'pending_y' neither")
-    gate_forms = {tuple(w["gate_w"].shape) for w in layers}
-    if gate_forms not in ({(HIDDEN, EXPERTS)}, {(EXPERTS, HIDDEN)}):
-        raise ValueError(f"gate_w: [5120, 384] or [384, 5120], one form per call, got {gate_forms}")
+    gate_forms = {w["gate_w"].shape[-1] for w in layers}  # 384: [5120, 384]; 5120: [384, 5120] (u32 views keep it)
+    if gate_forms not in ({EXPERTS}, {HIDDEN}):
+        raise ValueError(f"gate_w: [5120, 384] or [384, 5120], one form per call, got {[w['gate_w'].shape for w in layers]}")
     cfg = {**DEFAULT_CFG, **(cfg or {})}
     eps = dict(rms_eps=rms_eps, hc_eps=hc_eps, sinkhorn=sinkhorn, norm_eps=norm_eps, qa_eps=qa_eps)
     kinds = tuple(layer_kinds) if layer_kinds is not None else (2,) * n_layers
-    have_counts = main_counts is not None
-    n_cols = swa_meta.shape[1] - 2
+    n_cols = step.swa_cols
     call, ins, outs, d = build_call(
-        t, n_layers, n_cols, swa_overlay=bool(swa_overlay), have_counts=have_counts,
+        t, n_layers, n_cols, swa_overlay=bool(swa_overlay), have_counts=step.counts_given,
         expert_stride=N_LOCAL if experts_stacked else 0, sm_scale=float(sm_scale),
         cfg_items=tuple(sorted(cfg.items())), eps_items=tuple(sorted(eps.items())),
-        gate_t=gate_forms == {(EXPERTS, HIDDEN)}, enter=enter, interpret=bool(interpret), taps=tuple(taps),
+        gate_t=gate_forms == {HIDDEN}, enter=enter, slab_offset=int(slab_offset), interpret=bool(interpret),
+        taps=tuple(taps),
     )  # fmt: skip
+    assert step.scal.shape[0] == _scalar_layout(d)["size"], (step.scal.shape, _scalar_layout(d))
     g = d["g"]
     i32 = jnp.int32
-    live = starts[-1:] if n_live is None else jnp.asarray(n_live, i32).reshape(1)
-    scal = jnp.concatenate([
-        positions.astype(i32), starts.astype(i32), swa_meta.astype(i32).reshape(-1),
-        (main_counts if have_counts else jnp.zeros((t,), i32)).astype(i32), jnp.asarray(kinds, i32), live.astype(i32),
-    ])  # fmt: skip
-    gin = jnp.concatenate([post.reshape(t, MULT).T, comb.reshape(t, MULT, MULT).transpose(1, 2, 0).reshape(-1, t),
-                           pre.reshape(t, MULT).T], axis=0).astype(jnp.float32)  # fmt: skip
     pad = ((0, g - t),)
     first = (dict(y_in=y) if enter == "pending_y" else
              dict(qlr_in=jnp.pad(q_lora.astype(jnp.bfloat16), (*pad, (0, 0))),
                   kv_in=jnp.pad(kv.astype(jnp.bfloat16), (*pad, (0, 0)))))  # fmt: skip
     args = dict(
-        **first, res_in=residual.reshape(t, WIDTH), gin=gin,
-        cos_sin=jnp.pad(cos_sin_rows(rope_table, jnp.pad(positions.astype(i32), pad)).astype(jnp.float32),
-                        ((0, 0), (0, 0))),
-        inv_rope=jnp.pad(inv_rope.astype(jnp.float32), (*pad, (0, 0), (0, 0))),
-        words=main_words, mscale=jnp.pad(main_scales.astype(jnp.float32), (*pad, (0, 0))),
-        rbias=(jnp.zeros((t, EXPERTS), jnp.float32) if route_bias is None else route_bias.astype(jnp.float32)),
+        **first, res_in=residual.reshape(t, WIDTH), gin=gates_raw(post, comb, pre) if gl_in is None else gl_in,
+        cos_sin=step.cos_sin, inv_rope=step.inv_rope, words=main_words, mscale=step.mscale, rbias=step.rbias,
         slab=small_slab(layers) if slab is None else slab,
         **{f"{name}{li}": w[name] for li, w in enumerate(layers) for name in _BIG},
         **dict(zip(EXPERT_TABLES, experts, strict=True)),
     )  # fmt: skip
-    res = dict(zip(outs, call(rank.reshape(1).astype(i32), scal, *[args[n] for n in ins]), strict=True))
+    kinds_op = jnp.asarray(kinds, i32)
+    res = dict(zip(outs, call(rank.reshape(1).astype(i32), step.scal, kinds_op, *[args[n] for n in ins]), strict=True))
+    if raw_out is not None:
+        raw_out["gl"] = res["gl_out"]  # [24, 128]: lanes >= T hold padding tokens' gates (their rows stay zero)
     gl = res["gl_out"][:, :t]
     if taps:  # debug (CPU checks): the last layer's intermediates into the caller's dict, same trace
         taps_out.update({n: res[f"tap_{n}"] for n in taps})
