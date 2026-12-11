@@ -22,7 +22,9 @@ Runtime patch, tracked debt:
       steps: this rank's heads of the prefix's real keys, then the target's.
       Padded keys are never read. The steps are qwen_image21_lazy_attention.py's
       kernels, or tpu_splash_attn.py's ring steps with
-      ``SGLANG_TPU_OPT_QWEN_IMAGE21_LAZY_SOFTMAX=0``;
+      ``SGLANG_TPU_OPT_QWEN_IMAGE21_LAZY_SOFTMAX=0``. Under Ulysses 8,
+      qwen_image21_ulysses_attention.py runs both steps and the exchange in
+      one kernel;
   (3) rotates pairs in the pair-swap form and pads the target to a multiple
       of the SP degree (its real length is the target step's key count);
   (4) right-pads the prompt tokens to a multiple of 256 (the encoder is causal,
@@ -55,9 +57,16 @@ from sglang.multimodal_gen.runtime.layers.usp import (
     _usp_output_all_to_all,
 )
 from sglang.multimodal_gen.runtime.models.dits import qwen_image21 as dit
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang_tpu.envs import envs
-from sglang_tpu.multimodal_gen import qwen_image21_lazy_attention, tpu_splash_attn
+from sglang_tpu.multimodal_gen import (
+    qwen_image21_lazy_attention,
+    qwen_image21_ulysses_attention,
+    tpu_splash_attn,
+)
 from sglang_tpu.multimodal_gen.rope import _pair_swap_matrix
+
+logger = init_logger(__name__)
 
 # Text prompts stay within one bucket; the kernel's prefix step needs >= 512 keys.
 PREFIX_ALIGNMENT = 512
@@ -144,6 +153,53 @@ def _uses_kernel(q, *keys) -> bool:
     )
 
 
+def _fused_kernel_off() -> str | None:
+    """Why this rank cannot, or is set not to, exchange and attend in one kernel."""
+    if not envs.SGLANG_TPU_OPT_QWEN_IMAGE21_ULYSSES_ATTENTION.get():
+        return "SGLANG_TPU_OPT_QWEN_IMAGE21_ULYSSES_ATTENTION=0"
+    if not envs.SGLANG_TPU_OPT_QWEN_IMAGE21_LAZY_SOFTMAX.get():
+        return "SGLANG_TPU_OPT_QWEN_IMAGE21_LAZY_SOFTMAX=0"
+    if tpu_splash_attn._FLASH_OP is None:
+        return "attention does not run on the TPU splash kernels"
+    return None
+
+
+def _uses_fused_kernel(q, kp, scale) -> bool:
+    """Whether one kernel exchanges and attends this rank's ``[1, S, H, D]`` rows."""
+    return (
+        qwen_image21_ulysses_attention.registered()
+        and q.device.type == "tpu"
+        and qwen_image21_ulysses_attention.unsupported_reason(
+            rows=q.shape[1],
+            prompt_keys=kp.shape[2],
+            heads=q.shape[2],
+            head_dim=q.shape[3],
+            dtype=q.dtype,
+            scale=scale,
+        )
+        is None
+    )
+
+
+def _log_fused_kernel_fallback(model, hidden_states, layouts) -> None:
+    """Log, once each, why a request leaves the kernel this process has; before
+    the DiT runs, since its compiled blocks, which decide, cannot log."""
+    attn = next(m for m in model.modules() if isinstance(m, dit.QwenImage21Attention))
+    for layout in layouts:
+        reason = qwen_image21_ulysses_attention.unsupported_reason(
+            rows=-(-hidden_states.shape[1] // get_sp_world_size()),
+            prompt_keys=layout["prefix_rope"].shape[0],
+            heads=attn.heads,
+            head_dim=attn.head_dim,
+            dtype=hidden_states.dtype,
+            scale=attn.target_attn.attn_impl.softmax_scale,
+        )
+        if reason is not None:
+            logger.info_once(
+                "Qwen-Image 2.1 target attention keeps the all-to-alls: %s", reason
+            )
+
+
 def _target_attention(usp, q, k, v, kp, vp, layout):
     """Target queries over [real prefix keys | target keys], ``[B, S, H, D]``.
 
@@ -154,6 +210,16 @@ def _target_attention(usp, q, k, v, kp, vp, layout):
         if get_ring_parallel_world_size() > 1 or usp.sp_attention_mode == "kv_gather":
             raise NotImplementedError(
                 "Qwen-Image 2.1 on TPU shards the sequence with Ulysses only"
+            )
+        if _uses_fused_kernel(q, kp, usp.attn_impl.softmax_scale):
+            return qwen_image21_ulysses_attention.target_attention(
+                q,
+                k,
+                v,
+                kp,
+                vp,
+                layout["prefix_keys"],
+                layout["target_keys"],
             )
         q, k, v = (_usp_input_all_to_all(t, head_dim=2) for t in (q, k, v))
     q, k, v = (t.transpose(1, 2) for t in (q, k, v))
@@ -265,8 +331,13 @@ def _dit_call(self, *args, **kwargs):
     ):
         # Outside the compiled call, where the ops cannot be created.
         qwen_image21_lazy_attention.register_ops()
+    # Every rank, whatever its own answer: they agree on one path here.
+    qwen_image21_ulysses_attention.register_op(_fused_kernel_off())
     states = kwargs.get("encoder_hidden_states")
     layouts = kwargs.get("layouts")
+    if qwen_image21_ulysses_attention.registered() and layouts is not None:
+        hidden_states = args[0] if args else kwargs["hidden_states"]
+        _log_fused_kernel_fallback(self, hidden_states, layouts)
     if states is not None and layouts is not None:
         packed = states[0] if isinstance(states, list) else states
         extra = -packed.shape[1] % PROMPT_TOKEN_ALIGNMENT

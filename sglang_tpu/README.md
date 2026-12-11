@@ -318,7 +318,10 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
   pair-swap RoPE, prompt tokens padded to 256, spmd-safe regional blocks; the
   target attention runs on `qwen_image21_lazy_attention.py`'s kernels, which
   round differently from the splash backend's ring steps:
-  `SGLANG_TPU_OPT_QWEN_IMAGE21_LAZY_SOFTMAX=0` goes back to those),
+  `SGLANG_TPU_OPT_QWEN_IMAGE21_LAZY_SOFTMAX=0` goes back to those; under
+  Ulysses 8, `qwen_image21_ulysses_attention.py` runs them and the block's four
+  all-to-alls as one kernel, off with
+  `SGLANG_TPU_OPT_QWEN_IMAGE21_ULYSSES_ATTENTION=0`),
   `wan_animate_2.py` (Wan-Animate-2's flex in-context attention as flash-kernel
   calls, one compiled graph for every block), `qwen_image.py` (Qwen-Image
   prompt rows padded to 512 with real key counts on device, host-built RoPE,

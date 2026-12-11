@@ -284,6 +284,13 @@ class TpuEnvs:
     # Not bit-identical to the running-max ring steps of tpu_splash_attn.py
     # (other rounding); False keeps those.
     SGLANG_TPU_OPT_QWEN_IMAGE21_LAZY_SOFTMAX = EnvBool(True)
+    # Qwen-Image 2.1 under Ulysses 8: one kernel exchanges q, k, v and the output
+    # by remote DMA and attends with those same steps meanwhile
+    # (multimodal_gen/qwen_image21_ulysses_attention.py). Its query blocks are
+    # whole ranks' rows, so a few rows can round differently; False keeps the
+    # all-to-alls and the two steps, as does
+    # SGLANG_TPU_OPT_QWEN_IMAGE21_LAZY_SOFTMAX=0.
+    SGLANG_TPU_OPT_QWEN_IMAGE21_ULYSSES_ATTENTION = EnvBool(True)
     # MiniMax-H3: prompt token counts whose length-shaped programs every rank
     # compiles at startup (multimodal_gen/minimax_h3/text_warmup.py), e.g.
     # "24-64" or "36-47,64": one synthetic t2va warmup request a length (a
