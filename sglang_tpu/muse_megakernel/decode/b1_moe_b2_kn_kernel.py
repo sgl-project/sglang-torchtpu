@@ -2992,6 +2992,98 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                     smem_words=_smem_120,
                     scope2_shapes=tuple(_s2_120),
                 )
+    # Wave-121 (mk-decode-w121, approved #22839 under #22526: online-softmax chunk-size associativity,
+    # 0 KV-skip, 0 expert-drop, K=1 cos >= 0.9999996):
+    # - TP=16 BD4 B=384 64<=pps_ful<=272 ring4k c8192->c16384 s=3 g=4 (-3.83%..-7.07%, -1.20..-3.59ms).
+    # - TP=16 BD4 B=256 pps_ful>272 ring4k c16384 s=2->c8192 s=4 g=4 (-3.86%..-4.21%, -226KB IMEM).
+    # - TP=8 D2 B=384 pps_ful>=64 ring4k c4096->c8192 s=3 g=4 (-5.16%..-9.15%..-45.72%).
+    # - TP=8 D2 B=128 pps_ful>=200 ring4k c4096 s=4 g=4->c16384 s=2 g=2 (-4.73%..-8.30%, -2.29..-6.28ms).
+    _ful_toks_121 = set(
+        (rpa_mode_str_ful or "").strip().lower().replace(",", "_").replace("-", "_").split("_")
+    )
+    if (
+        sh_grp_ful == 0
+        and (not plan_ful["has_quest"])
+        and (not _has_slot_override(rpa_mode_str_ful))
+        and not (_ful_toks_121 & {"c4096", "c4k", "c8192", "c8k", "c16384", "c16k", "ring4k", "ring8k"})
+        and plan_ful["cfg"].loop_kind == "ring4k"
+        and plan_ful["cfg"].ring_group_size == 4
+    ):
+        _cf_121 = plan_ful["cfg"]
+        _c_121, _s_121, _g_121 = 0, 0, 0
+        if (
+            use_3scope
+            and world_size == 16
+            and kv_pack_bd4
+            and rows == 384
+            and 64 <= pps_ful <= 272
+            and _cf_121.chunk_sz == 8192
+        ):
+            _c_121, _s_121, _g_121 = 16384, 3, 4
+        elif (
+            use_3scope
+            and world_size == 16
+            and kv_pack_bd4
+            and rows == 256
+            and pps_ful > 272
+            and _cf_121.chunk_sz == 16384
+            and _cf_121.num_slots == 2
+        ):
+            _c_121, _s_121, _g_121 = 8192, 4, 4
+        elif (
+            use_3scope
+            and world_size == 8
+            and kv_pack_dense2
+            and rows == 384
+            and pps_ful >= 64
+            and _cf_121.chunk_sz == 4096
+        ):
+            _c_121, _s_121, _g_121 = 8192, 3, 4
+        elif (
+            world_size == 8
+            and kv_pack_dense2
+            and rows == 128
+            and pps_ful >= 200
+            and _cf_121.chunk_sz == 4096
+        ):
+            _c_121, _s_121, _g_121 = 16384, 2, 2
+        if _c_121 > 0:
+            _ps_f_121 = phys_ful * (4 if kv_pack_bd4 else (2 if kv_pack_dense2 else 1))
+            _mp_121 = max(1, _c_121 // max(_ps_f_121, 1))
+            _sp_121 = _g_121 * _mp_121
+            _blks_121 = cdiv(max(pps_ful, 1), _mp_121)
+            _smem_121 = 2 + _s_121 + 4 * max_num_seqs * _blks_121
+            _pg_smem_121 = 0 if pg_ful_stride > 0 else max_num_seqs * pps_ful
+            _s2_121 = list(plan_ful["scope2_shapes"])
+            _bkv_121 = _s2_121[2]
+            if (
+                (_pg_smem_121 + _smem_121) * 4 <= 960 * 1024
+                and len(_bkv_121.shape) == 6
+                and int(_bkv_121.shape[0]) == _cf_121.num_slots
+            ):
+                _sc_121 = plan_ful["short_cfg"]
+                _s2_121[2] = pltpu.VMEM((_s_121, _sp_121, *_bkv_121.shape[2:]), _bkv_121.dtype)
+                if _g_121 != _cf_121.ring_group_size:
+                    _q_h_121 = 16 if world_size == 8 else 8
+                    _s2_121[3] = pltpu.VMEM((3, _q_h_121 * _g_121, 128), jnp.float32)
+                plan_ful = dict(
+                    plan_ful,
+                    cfg=dataclasses.replace(
+                        _cf_121,
+                        chunk_sz=_c_121,
+                        max_ring_pages=_mp_121,
+                        num_slots=_s_121,
+                        ring_group_size=_g_121,
+                    ),
+                    short_cfg=(
+                        dataclasses.replace(_sc_121, num_slots=_s_121)
+                        if _sc_121 is not None
+                        else None
+                    ),
+                    slot_pg=_sp_121,
+                    smem_words=_smem_121,
+                    scope2_shapes=tuple(_s2_121),
+                )
     pg_swa_input_hbm = pg_swa_stride > 0
     pg_swa_in_hbm = (pg_swa_stride > 0) and (not use_swa_compact)
     pg_ful_in_hbm = pg_ful_stride > 0
