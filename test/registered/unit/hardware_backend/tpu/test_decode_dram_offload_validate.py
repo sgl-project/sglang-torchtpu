@@ -6,6 +6,7 @@ is built; a pair whose two engines disagree must fail its requests with the
 reason. A setting that silently runs without the offload fails here.
 """
 
+import contextlib
 import functools
 import sys
 import unittest
@@ -18,10 +19,13 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.disaggregation.decode_dram_offload import startup_validation
 from sglang_tpu.disaggregation.raiden import dram_offload_channel as raiden_offload
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.testing.decode_dram_offload import (
     SWITCH,
+    FakeHostPool,
     supported_engine,
     validate_engine_as,
+    windowed_draft_engine,
 )
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -355,6 +359,233 @@ class TestPairRefusals(CustomTestCase):
                 "same value on both roles",
                 raiden_offload.resharding_refusal(decode_enabled=True),
             )
+
+
+class TestWindowedDraft(CustomTestCase):
+    """With raiden the offload moves one draft cache: the DRAFT_SWA sidecar of
+    a windowed draft, which sits at the SWA host pool's pages. Both roles must
+    accept exactly that and refuse every other draft cache with the reason: a
+    branch moved without its draft KV would run the draft on stale bytes."""
+
+    ROLES = ("prefill", "decode")
+
+    def _refused(self, engine, reason):
+        for role in self.ROLES:
+            with self.subTest(role=role):
+                with self.assertRaises(
+                    startup_validation.UnsupportedDramOffloadConfig
+                ) as raised:
+                    validate_engine_as(engine, role=role)
+                message = str(raised.exception)
+                self.assertIn(reason, message)
+                self.assertIn("speculative decoding", message)
+                self.assertIn(SWITCH.name, message)
+
+    @staticmethod
+    def _plan(mode, *pools):
+        from sglang.srt.speculative.base_spec_worker import (
+            HiCacheDraftMode,
+            HiCacheDraftPlan,
+        )
+
+        return HiCacheDraftPlan(mode=HiCacheDraftMode(mode), device_pools=pools)
+
+    def test_windowed_draft_with_its_window_sidecar_starts_on_both_roles(self):
+        for role in self.ROLES:
+            with self.subTest(role=role):
+                validate_engine_as(windowed_draft_engine(), role=role)
+
+    def test_no_draft_is_judged_without_reading_any_sidecar(self):
+        class Untouchable:
+            def __iter__(self):
+                raise AssertionError("sidecars were read without a draft")
+
+        engine = supported_engine()
+        engine.scheduler.tree_cache.sidecar_pool_specs = Untouchable()
+        engine.scheduler.tree_cache.cache_controller = None
+        for role in self.ROLES:
+            validate_engine_as(engine, role=role)
+
+    @parameterized.expand(["none", "fused", "packed"])
+    def test_other_draft_plans_are_refused(self, mode):
+        engine = windowed_draft_engine()
+        windowed = SimpleNamespace(follows_target_swa_ids=True)
+        engine.scheduler.draft_worker.hicache_draft_plan = self._plan(mode, windowed)
+        self._refused(engine, f"plan is {mode}")
+
+    def test_speculation_without_a_draft_worker_is_refused(self):
+        engine = windowed_draft_engine()
+        engine.scheduler.draft_worker = None
+        self._refused(engine, "plan is missing")
+
+    def test_full_attention_draft_sidecar_is_refused(self):
+        # A sidecar plan whose pool has its own row per target token is the
+        # DRAFT sidecar, indexed by the full pool: the offload does not move it.
+        for pools in (
+            (SimpleNamespace(follows_target_swa_ids=False),),
+            (SimpleNamespace(),),
+            (),
+            (
+                SimpleNamespace(follows_target_swa_ids=True),
+                SimpleNamespace(follows_target_swa_ids=True),
+            ),
+        ):
+            with self.subTest(pools=len(pools)):
+                engine = windowed_draft_engine()
+                engine.scheduler.draft_worker.hicache_draft_plan = self._plan(
+                    "sidecar", *pools
+                )
+                self._refused(engine, "full-attention DRAFT sidecar")
+
+    def test_pd_draft_hidden_pool_is_refused(self):
+        with tpu_envs.SGLANG_TPU_PD_DECODE_DRAFT_PREFILL.override(True):
+            self._refused(
+                windowed_draft_engine(), "SGLANG_TPU_PD_DECODE_DRAFT_PREFILL"
+            )
+
+    def test_registered_sidecars_must_be_the_window_sidecar_alone(self):
+        from sglang.srt.mem_cache.hicache_storage import PoolName, SidecarPoolSpec
+
+        draft = SidecarPoolSpec(PoolName.DRAFT, indices_from_pool=PoolName.KV)
+        on_full = SidecarPoolSpec(PoolName.DRAFT_SWA, indices_from_pool=PoolName.KV)
+        for name, change, reason in (
+            # The plan is a sidecar, but this role built no host pool for it.
+            ("none", lambda specs: specs.clear(), "registered no sidecar"),
+            ("extra", lambda specs: specs.append(draft), "registered draft, draft_swa"),
+            (
+                "only draft",
+                lambda specs: specs.__setitem__(0, draft),
+                "registered draft",
+            ),
+            (
+                "indexed by the full pool",
+                lambda specs: specs.__setitem__(0, on_full),
+                "not from the SWA host pool",
+            ),
+        ):
+            with self.subTest(sidecars=name):
+                engine = windowed_draft_engine()
+                change(engine.scheduler.tree_cache.sidecar_pool_specs)
+                self._refused(engine, reason)
+
+    def test_sidecar_must_be_addressed_by_the_window_host_pages(self):
+        from sglang.srt.mem_cache.hicache_storage import PoolName
+
+        def translated(pools):
+            pools[str(PoolName.DRAFT_SWA)]._host_page_translator = lambda pages: pages
+
+        def other_page_size(pools):
+            pools[str(PoolName.DRAFT_SWA)] = FakeHostPool(2048, page_size=32)
+
+        def fewer_pages(pools):
+            pools[str(PoolName.DRAFT_SWA)] = FakeHostPool(512, page_size=64)
+
+        def no_host_reads(pools):
+            pools[str(PoolName.DRAFT_SWA)].transfer = SimpleNamespace()
+
+        for change, reason in (
+            (translated, "translates host page ids"),
+            (other_page_size, "page for page"),
+            (fewer_pages, "page for page"),
+            (no_host_reads, "no host-to-host reads"),
+        ):
+            with self.subTest(change=change.__name__):
+                engine = windowed_draft_engine()
+                change(engine.host_pools)
+                self._refused(engine, reason)
+
+    def test_plan_verdict_is_shared_with_the_decode_cache_build(self):
+        """The decode's cache build asks the same plan question before the
+        cache exists; for raiden it must agree with the engine check."""
+        windowed = SimpleNamespace(follows_target_swa_ids=True)
+        raiden = SimpleNamespace(disaggregation_transfer_backend="raiden")
+        for mode, pools, accepted in (
+            ("sidecar", (windowed,), True),
+            ("sidecar", (SimpleNamespace(follows_target_swa_ids=False),), False),
+            ("none", (), False),
+            ("fused", (windowed,), False),
+            ("packed", (windowed,), False),
+        ):
+            with self.subTest(mode=mode, pools=len(pools)):
+                plan = self._plan(mode, *pools)
+                problem = startup_validation.offload_draft_plan_problem(
+                    disagg=raiden, io_backend="raiden", algorithm="DFLASH", plan=plan
+                )
+                self.assertEqual(problem, startup_validation.draft_plan_problem(plan))
+                self.assertEqual(problem is None, accepted)
+
+    def test_other_transports_do_not_move_the_window_sidecar(self):
+        with patch.dict(startup_validation._host_transports):
+            startup_validation.register_host_transport(
+                "test-transport",
+                startup_validation.HostTransport("raiden", None, ("DFLASH",)),
+            )
+            engine = windowed_draft_engine()
+            engine.scheduler.server_args.disaggregation_transfer_backend = (
+                "test-transport"
+            )
+            engine.scheduler.spec_algorithm.supports_pd_decode_swa_hicache = (
+                lambda: True
+            )
+            for role in self.ROLES:
+                with self.assertRaisesRegex(
+                    startup_validation.UnsupportedDramOffloadConfig, "draft sidecars"
+                ):
+                    validate_engine_as(engine, role=role)
+            plan = engine.scheduler.draft_worker.hicache_draft_plan
+            self.assertIn(
+                "shared target KV only",
+                startup_validation.offload_draft_plan_problem(
+                    disagg=SimpleNamespace(
+                        disaggregation_transfer_backend="test-transport"
+                    ),
+                    io_backend="raiden",
+                    algorithm="DFLASH",
+                    plan=plan,
+                ),
+            )
+
+
+class TestDraftWindowPairRefusal(CustomTestCase):
+    """Both roles move the draft's window or neither: a prefill fails the room
+    of a decode that does otherwise, with the reason."""
+
+    @staticmethod
+    def _channel(*, draft):
+        channel = raiden_offload.DramOffloadChannel(SimpleNamespace())
+        channel._mgr = SimpleNamespace(_state_lock=contextlib.nullcontext())
+        channel.bind_host_pools(
+            FakeHostPool(64), FakeHostPool(16), FakeHostPool(16) if draft else None
+        )
+        return channel
+
+    def test_unbound_channel_judges_nothing(self):
+        channel = raiden_offload.DramOffloadChannel(SimpleNamespace())
+        self.assertIsNone(channel.moves_draft_window())
+        for decode_moves in (True, False):
+            self.assertIsNone(channel.draft_window_mismatch(decode_moves=decode_moves))
+
+    def test_roles_must_agree_on_the_draft_window(self):
+        for mine, theirs in ((True, False), (False, True)):
+            with self.subTest(mine=mine, theirs=theirs):
+                channel = self._channel(draft=mine)
+                self.assertEqual(channel.moves_draft_window(), mine)
+                reason = channel.draft_window_mismatch(decode_moves=theirs)
+                self.assertIn(SWITCH.name, reason)
+                self.assertIn("DRAFT_SWA", reason)
+                self.assertIn(
+                    ("this engine" if mine else "its decode") + " moves", reason
+                )
+        for value in (True, False):
+            self.assertIsNone(
+                self._channel(draft=value).draft_window_mismatch(decode_moves=value)
+            )
+
+    def test_a_draft_window_pool_needs_the_window_pool(self):
+        channel = raiden_offload.DramOffloadChannel(SimpleNamespace())
+        channel._mgr = SimpleNamespace(_state_lock=contextlib.nullcontext())
+        with self.assertRaisesRegex(ValueError, "SWA host pool"):
+            channel.bind_host_pools(FakeHostPool(64), None, FakeHostPool(16))
 
 
 if __name__ == "__main__":

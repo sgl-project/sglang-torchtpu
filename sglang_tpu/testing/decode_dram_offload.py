@@ -27,7 +27,11 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
 )
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.hicache_storage import (
+    PoolHitPolicy,
+    PoolName,
+    SidecarPoolSpec,
+)
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
@@ -35,6 +39,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
+from sglang.srt.speculative.base_spec_worker import HiCacheDraftMode, HiCacheDraftPlan
 from sglang.test.tree_slots import tree_slots_of
 from sglang_tpu.disaggregation.decode_dram_offload import (
     decode_dram_victim_receiver,
@@ -352,8 +357,12 @@ def host_hit(cache, tokens) -> int:
 # ---------------------------------------------------------------------------
 
 
-def offload_context(*, cache, channel, page_size: int = 1) -> DramOffloadWorkerContext:
-    """One engine's worker context on a fixture cache, as a single rank."""
+def offload_context(
+    *, cache, channel, page_size: int = 1, draft_swa_host_pool=None
+) -> DramOffloadWorkerContext:
+    """One engine's worker context on a fixture cache, as a single rank; with
+    ``draft_swa_host_pool``, an engine whose windowed draft has that DRAFT_SWA
+    sidecar host pool."""
     return DramOffloadWorkerContext(
         cache=cache,
         host_pool=radix_host_ops.anchor_host_pool(cache),
@@ -362,20 +371,25 @@ def offload_context(*, cache, channel, page_size: int = 1) -> DramOffloadWorkerC
         lockstep=RankLockstep(),
         swa_host_pool=radix_host_ops.swa_host_pool(cache),
         window_tokens=radix_host_ops.window_tokens(cache, page_size),
+        draft_swa_host_pool=draft_swa_host_pool,
     )
 
 
-def push_channel(host, swa_host=None):
+def push_channel(host, swa_host=None, draft_host=None):
     """A channel double for the push: messages are recorded, and native host
     reads go to the fake transfer of ``host`` (of ``swa_host`` for the window
-    of a hybrid model), which the test completes."""
+    of a hybrid model, of ``draft_host`` for a draft's window), which the test
+    completes."""
     channel = MagicMock()
     # The transfer of each read, by request id.
     transfers = {}
     channel.export_host_metadata.return_value = []
 
-    def register(req_id, uuid, pages, *, swa=False):
-        transfer = (swa_host if swa else host).transfer
+    def pool_of(swa, draft):
+        return draft_host if draft else swa_host if swa else host
+
+    def register(req_id, uuid, pages, *, swa=False, draft=False):
+        transfer = pool_of(swa, draft).transfer
         try:
             transfer.register_read(req_id, uuid, pages)
         except RuntimeError:
@@ -383,8 +397,8 @@ def push_channel(host, swa_host=None):
         transfers[req_id] = transfer
         return True
 
-    def start(req_id, uuid, endpoint, remote, local, *, swa=False):
-        transfer = (swa_host if swa else host).transfer
+    def start(req_id, uuid, endpoint, remote, local, *, swa=False, draft=False):
+        transfer = pool_of(swa, draft).transfer
         try:
             transfer.start_read(req_id, uuid, endpoint, remote, local)
         except RuntimeError:
@@ -499,11 +513,18 @@ class DecodeReceiverFixture:
 ROOM = 7
 
 
-def recall_channel(*, offer_pages: int, refused: bool = False, window_pages: int = 0):
+def recall_channel(
+    *,
+    offer_pages: int,
+    refused: bool = False,
+    window_pages: int = 0,
+    draft_window: bool = False,
+):
     """A channel double whose decode offered ``offer_pages`` pages (and, on a
     hybrid model, the ``window_pages`` that end there) for every room. The
     test sets ``ready`` (the decode's READY, uuid 0 refuses) and ``read_done``
-    (None while the reads run) as the handshake proceeds."""
+    (None while the reads run) as the handshake proceeds. With
+    ``draft_window`` the decode's READY also registers the draft's window."""
     channel = MagicMock()
     channel.taken = set()
     channel.ready = PrefixRegistration(
@@ -511,6 +532,8 @@ def recall_channel(*, offer_pages: int, refused: bool = False, window_pages: int
         endpoint="10.0.0.2:5",
         swa_uuid=12 if window_pages and not refused else 0,
         swa_endpoint="10.0.0.2:6" if window_pages else "",
+        draft_swa_uuid=13 if draft_window and window_pages and not refused else 0,
+        draft_swa_endpoint="10.0.0.2:7" if draft_window and window_pages else "",
     )
     channel.read_done = False
 
@@ -523,8 +546,8 @@ def recall_channel(*, offer_pages: int, refused: bool = False, window_pages: int
     channel.prefix_ready.side_effect = lambda room: channel.ready
     channel.take_prefix_offer.side_effect = take
     channel.ask_prefix_pull.return_value = DECODE_ADDR
-    channel.prefix_req_id.side_effect = lambda room, swa=False: (
-        f"{room}#pxs" if swa else f"{room}#px"
+    channel.prefix_req_id.side_effect = lambda room, swa=False, draft=False: (
+        f"{room}#pxd" if draft else f"{room}#pxs" if swa else f"{room}#px"
     )
     channel.start_host_read.return_value = True
     channel.poll_host_reads.side_effect = lambda req_ids: channel.read_done
@@ -667,6 +690,40 @@ def supported_engine():
         mambaish=None,
         missing_api=[],
     )
+
+
+def windowed_draft_engine():
+    """A supported hybrid sliding-window engine with a windowed DFlash draft:
+    the draft's HiCache plan is a sidecar of one pool on the target's SWA ids,
+    and the cache registered it as DRAFT_SWA, indexed by the SWA host pool."""
+    engine = supported_engine()
+    scheduler = engine.scheduler
+    scheduler.model_config.is_hybrid_swa = True
+    scheduler.spec_algorithm = SimpleNamespace(name="DFLASH", is_none=lambda: False)
+    scheduler.draft_worker = SimpleNamespace(
+        hicache_draft_plan=HiCacheDraftPlan(
+            mode=HiCacheDraftMode.SIDECAR,
+            device_pools=(SimpleNamespace(follows_target_swa_ids=True),),
+        )
+    )
+    cache = scheduler.tree_cache
+    cache.tree_core.has_swa_host_pool = True
+    cache.sidecar_pool_specs = [
+        SidecarPoolSpec(
+            PoolName.DRAFT_SWA,
+            indices_from_pool=PoolName.SWA,
+            hit_policy=PoolHitPolicy.TRAILING_PAGES,
+        )
+    ]
+    # As upstream sizes it: the SWA host pool's token capacity, one page more.
+    swa = FakeHostPool(1024, page_size=HYBRID_PAGE)
+    sidecar = FakeHostPool(swa.capacity + HYBRID_PAGE, page_size=HYBRID_PAGE)
+    pools = {str(PoolName.SWA): swa, str(PoolName.DRAFT_SWA): sidecar}
+    cache.cache_controller = SimpleNamespace(
+        mem_pool_host=SimpleNamespace(get_pool=lambda name: pools[str(name)])
+    )
+    engine.host_pools = pools
+    return engine
 
 
 def validate_engine_as(engine, role="prefill"):

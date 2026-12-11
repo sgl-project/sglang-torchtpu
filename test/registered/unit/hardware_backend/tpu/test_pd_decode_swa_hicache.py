@@ -420,6 +420,61 @@ class TestCacheConstruction(CustomTestCase):
                 ),
             )
 
+    def test_windowed_draft_sidecar_is_accepted_while_the_offload_is_on(self):
+        # The offload moves the DRAFT_SWA sidecar of a windowed draft with
+        # each window (the sidecar sits at the window's host pages), so the
+        # decode cache may be built with exactly that draft plan; every other
+        # draft cache is still refused, as on the prefill
+        # (startup_validation.draft_plan_problem gives the one verdict).
+        from sglang_tpu.disaggregation.decode_dram_offload import startup_validation
+
+        config = disagg()
+        config.disaggregation_transfer_backend = "raiden"
+        windowed = SimpleNamespace(follows_target_swa_ids=True)
+        full = SimpleNamespace(follows_target_swa_ids=False)
+
+        def plan(*pools, mode=HiCacheDraftMode.SIDECAR):
+            return SimpleNamespace(mode=mode, device_pools=pools)
+
+        def check(draft_plan):
+            tpu._validate_full_only_host_cache_config(
+                page_size=64,
+                spec_algorithm=spec(dflash=True),
+                hicache_draft_plan=draft_plan,
+            )
+
+        with (
+            patch(TPU + ".get_disagg", return_value=config),
+            patch(TPU + ".get_memory", return_value=memory()),
+        ):
+            with tpu_envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM.override(
+                True
+            ):
+                check(plan(windowed))
+                self.assertIsNone(startup_validation.draft_plan_problem(plan(windowed)))
+                for refused in (plan(full), plan(), plan(windowed, windowed)):
+                    self.assertIsNotNone(startup_validation.draft_plan_problem(refused))
+                    with self.assertRaisesRegex(
+                        ValueError, "draft sidecars.*full-attention DRAFT sidecar"
+                    ):
+                        check(refused)
+                # The PD draft hidden pool is in no host pool.
+                with (
+                    tpu_envs.SGLANG_TPU_PD_DECODE_DRAFT_PREFILL.override(True),
+                    self.assertRaisesRegex(
+                        ValueError, "SGLANG_TPU_PD_DECODE_DRAFT_PREFILL"
+                    ),
+                ):
+                    check(plan(windowed))
+                # Another transport's channel does not move the sidecar.
+                config.disaggregation_transfer_backend = "mooncake"
+                with self.assertRaisesRegex(ValueError, "shared target KV only"):
+                    check(plan(windowed))
+            # With the switch off the plan is not judged at all.
+            del config.disaggregation_transfer_backend
+            for draft_plan in (plan(windowed), plan(full), plan()):
+                check(draft_plan)
+
     def test_full_only_build_requires_the_full_only_stack(self):
         # E.g. a cache type the SWA host strategy does not build.
         def upstream_build(**kwargs):

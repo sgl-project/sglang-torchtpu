@@ -263,6 +263,201 @@ class TestHybridWindowOnTheWire(DecodeOffersItsPrefixFixture, CustomTestCase):
                 self.assertTrue(channel.host_prefix_pending(ROOM))
 
 
+class TestDraftWindowOnTheWire(DecodeOffersItsPrefixFixture, CustomTestCase):
+    """With a windowed speculative draft the channel moves a third page set:
+    the draft's window, in a sidecar host pool addressed by the window's page
+    ids. It is registered and read for the same pages as the window, on its
+    own pool, and a window is never handed out without it."""
+
+    @staticmethod
+    def _pools(mgr):
+        """Bind a full, an SWA and a draft sidecar pool, each with its own
+        native transfer and control endpoint; returns the three transfers."""
+        pools = FakeHostPool(64), FakeHostPool(16), FakeHostPool(16)
+        for pool, port in zip(pools, (7001, 7002, 7003)):
+            pool.transfer = Mock()
+            pool.transfer.host_control_address.side_effect = (
+                lambda ip, port=port: f"{ip}:{port}"
+            )
+            pool.transfer.poll_transfer.return_value = None
+        mgr.dram_offload_channel.bind_host_pools(*pools)
+        return tuple(pool.transfer for pool in pools)
+
+    def _draft_decode(self):
+        mgr = decode_manager()
+        transfers = self._pools(mgr)
+        mgr.dram_offload_channel.offer_resident_prefix(ROOM, [3, 4, 5, 6], [8, 9])
+        mgr.register_decode_request(ROOM, [21, 22, 23], [], None, [PREFILL_INFO])
+        return (mgr, *transfers)
+
+    def test_pull_req_says_so_and_a_pull_registers_the_three_page_sets(self):
+        mgr, full, swa, draft = self._draft_decode()
+        req = PullReq.from_frames(sent_frames(mgr)[-1][1])
+        self.assertTrue(req.kv_offload_draft_window)
+        ready = self._served(mgr, 2, 2)
+        _, uuid, blocks = full.register_read.call_args.args
+        _, swa_uuid, swa_blocks = swa.register_read.call_args.args
+        # The sidecar pages with the ids of the whole offered window.
+        req_id, draft_uuid, draft_blocks = draft.register_read.call_args.args
+        self.assertEqual((blocks, swa_blocks), ([5, 6], [8, 9]))
+        self.assertEqual((req_id, draft_blocks), (f"{ROOM}#pxd", [8, 9]))
+        self.assertEqual(
+            ready,
+            PrefixReady(
+                room=ROOM,
+                uuid=uuid,
+                endpoint="10.0.0.2:7001",
+                swa_uuid=swa_uuid,
+                swa_endpoint="10.0.0.2:7002",
+                draft_swa_uuid=draft_uuid,
+                draft_swa_endpoint="10.0.0.2:7003",
+            ),
+        )
+        self.assertEqual(len({uuid, swa_uuid, draft_uuid}), 3)
+        self.assertGreater(draft_uuid, 0)
+        # The offer's pages stay owned until the sidecar read settled too.
+        self.assertTrue(mgr.dram_offload_channel.host_prefix_pending(ROOM))
+
+    def test_refused_draft_window_registration_refuses_the_whole_pull(self):
+        mgr, _, _, draft = self._draft_decode()
+        draft.register_read.side_effect = RuntimeError("injected")
+        ready = self._served(mgr, 0, 4)
+        self.assertEqual((ready.uuid, ready.swa_uuid, ready.draft_swa_uuid), (0, 0, 0))
+        self.assertEqual(ready, PrefixReady(room=ROOM, uuid=0, endpoint=""))
+        self.assertFalse(mgr.is_failed(ROOM))
+
+    def test_push_names_the_sidecar_endpoint_only_with_a_window(self):
+        for swa_blocks, address in (([8, 9], "10.0.0.2:7003"), ([], "")):
+            with self.subTest(swa_blocks=swa_blocks):
+                prefill = prefill_manager()
+                self._pools(prefill)
+                self.assertTrue(
+                    prefill.dram_offload_channel.send_victim_push(
+                        decode=("10.0.0.2", 5555),
+                        prefill="ab",
+                        seq=3,
+                        tokens=[1, 2, 3, 4],
+                        blocks=[9],
+                        uuid=5,
+                        extra_key=None,
+                        cache_salt=None,
+                        swa_blocks=swa_blocks,
+                    )
+                )
+                ((_, frames),) = sent_frames(prefill)
+                push = VictimPush.from_frames(frames)
+                self.assertEqual(push.draft_swa_address, address)
+                self.assertEqual(b"draft_swa_address" in frames[1], bool(address))
+
+    def test_host_reads_of_the_sidecar_use_its_own_transfer(self):
+        mgr = decode_manager()
+        full, swa, draft = self._pools(mgr)
+        channel = mgr.dram_offload_channel
+        self.assertTrue(channel.register_host_read("v:1:draft", 7, [8, 9], draft=True))
+        draft.register_read.assert_called_once_with("v:1:draft", 7, [8, 9])
+        read_id = channel.prefix_req_id(ROOM, draft=True)
+        self.assertEqual(read_id, f"{ROOM}#pxd")
+        self.assertTrue(
+            channel.start_host_read(
+                read_id, 7, "10.0.0.1:7003", [0, 1], [3, 4], draft=True
+            )
+        )
+        draft.start_read.assert_called_once_with(
+            read_id, 7, "10.0.0.1:7003", [0, 1], [3, 4]
+        )
+        for transfer in (full, swa):
+            transfer.register_read.assert_not_called()
+            transfer.start_read.assert_not_called()
+        self.assertEqual(channel.host_control_address(draft=True), "10.0.0.2:7003")
+        # The read is the room's: it keeps the room's pages owned, and its
+        # failure fails the reads polled with it.
+        self.assertTrue(channel.host_prefix_pending(ROOM))
+        self.assertIsNone(channel.poll_host_reads([read_id]))
+        draft.poll_transfer.return_value = "failed"
+        mgr.request_status[ROOM] = KVPoll.WaitingForInput
+        channel.drain_host_reads()
+        self.assertIs(channel.poll_host_reads([read_id]), False)
+        draft.forget_transfer.assert_any_call(read_id)
+
+    def test_channel_without_a_sidecar_registers_two_page_sets(self):
+        mgr = decode_manager()
+        full_pool, swa_pool = FakeHostPool(64), FakeHostPool(16)
+        full_pool.transfer, swa_pool.transfer = host_transfer_of(mgr), Mock()
+        swa_pool.transfer.host_control_address.side_effect = lambda ip: f"{ip}:7002"
+        mgr.dram_offload_channel.bind_host_pools(full_pool, swa_pool)
+        self.assertIs(mgr.dram_offload_channel.moves_draft_window(), False)
+        mgr.dram_offload_channel.offer_resident_prefix(ROOM, [3, 4, 5, 6], [8, 9])
+        mgr.register_decode_request(ROOM, [21, 22, 23], [], None, [PREFILL_INFO])
+        payload = sent_frames(mgr)[-1][1][1]
+        self.assertNotIn(b"kv_offload_draft_window", payload)
+        ready = self._served(mgr, 0, 4)
+        self.assertEqual((ready.draft_swa_uuid, ready.draft_swa_endpoint), (0, ""))
+        self.assertNotIn(b"draft_swa", sent_frames(mgr)[-1][1][1])
+
+    def test_draft_window_fields_stay_off_the_wire_by_default(self):
+        """A peer from before these fields rejects unknown ones: a message of
+        an engine without a windowed draft must not carry them."""
+        push = VictimPush(
+            prefill="p",
+            seq=1,
+            ack_endpoint="h:1",
+            tokens=[1, 2],
+            blocks=[3],
+            uuid=7,
+            address="h:2",
+            swa_blocks=[4],
+            swa_address="h:3",
+        )
+        self.assertNotIn(b"draft_swa_address", push.to_frames()[1])
+        ready = PrefixReady(
+            room=ROOM, uuid=5, endpoint="h:3", swa_uuid=9, swa_endpoint="h:4"
+        )
+        self.assertNotIn(b"draft_swa", ready.to_frames()[1])
+        pull = PullReq(
+            room=ROOM,
+            decode_ip="10.0.0.2",
+            decode_port=5555,
+            decode_pages=2,
+            kv_offload=True,
+        )
+        self.assertNotIn(b"kv_offload_draft_window", pull.to_frames()[1])
+        for msg in (
+            VictimPush(
+                prefill="p",
+                seq=1,
+                ack_endpoint="h:1",
+                tokens=[1, 2],
+                blocks=[3],
+                uuid=7,
+                address="h:2",
+                swa_blocks=[4],
+                swa_address="h:3",
+                draft_swa_address="h:5",
+            ),
+            PrefixReady(
+                room=ROOM,
+                uuid=5,
+                endpoint="h:3",
+                swa_uuid=9,
+                swa_endpoint="h:4",
+                draft_swa_uuid=11,
+                draft_swa_endpoint="h:5",
+            ),
+            PullReq(
+                room=ROOM,
+                decode_ip="10.0.0.2",
+                decode_port=5555,
+                decode_pages=2,
+                kv_offload=True,
+                kv_offload_draft_window=True,
+            ),
+        ):
+            with self.subTest(message=type(msg).__name__):
+                self.assertEqual(type(msg).from_frames(msg.to_frames()), msg)
+        with self.assertRaises(ValueError):
+            PrefixReady(room=ROOM, uuid=5, endpoint="h:3", draft_swa_uuid=-1)
+
+
 class TestPrefillWaitsForTheRecall(CustomTestCase):
     def test_offered_pages_keep_the_room_bootstrapping(self):
         mgr = prefill_manager()
@@ -445,6 +640,54 @@ class TestPairRefusals(CustomTestCase):
                 self.assertIn(switch.name, reason)
                 self.assertIn("same value on both roles", reason)
                 self.assertNotIn(ROOM, mgr._prefill.decode_addr)
+
+    def test_draft_window_on_one_role_only_fails_the_room(self):
+        for prefill_moves, decode_moves in ((True, False), (False, True)):
+            with self.subTest(prefill=prefill_moves, decode=decode_moves):
+                mgr = prefill_manager()
+                mgr.dram_offload_channel.bind_host_pools(
+                    FakeHostPool(64),
+                    FakeHostPool(16),
+                    FakeHostPool(16) if prefill_moves else None,
+                )
+                sender_on(mgr)
+                req = PullReq(
+                    room=ROOM,
+                    decode_ip="10.0.0.2",
+                    decode_port=5555,
+                    decode_pages=4,
+                    kv_offload=True,
+                    kv_offload_draft_window=decode_moves,
+                )
+                with SWITCH.override(True):
+                    mgr._dispatch(req.to_frames())
+                reason = self._failure(mgr)
+                self.assertIn(SWITCH.name, reason)
+                self.assertIn("DRAFT_SWA", reason)
+                self.assertNotIn(ROOM, mgr._prefill.decode_addr)
+
+    def test_matching_draft_window_serves_the_room(self):
+        for moves in (True, False):
+            with self.subTest(moves=moves):
+                mgr = prefill_manager()
+                mgr.dram_offload_channel.bind_host_pools(
+                    FakeHostPool(64),
+                    FakeHostPool(16),
+                    FakeHostPool(16) if moves else None,
+                )
+                sender_on(mgr)
+                req = PullReq(
+                    room=ROOM,
+                    decode_ip="10.0.0.2",
+                    decode_port=5555,
+                    decode_pages=4,
+                    kv_offload=True,
+                    kv_offload_draft_window=moves,
+                )
+                with SWITCH.override(True):
+                    mgr._dispatch(req.to_frames())
+                self.assertFalse(mgr.is_failed(ROOM))
+                self.assertIn(ROOM, mgr._prefill.decode_addr)
 
     def test_matching_switch_serves_the_room(self):
         switch = SWITCH
