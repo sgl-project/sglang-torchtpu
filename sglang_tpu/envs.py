@@ -235,7 +235,8 @@ class TpuEnvs:
     # pairs separated by commas, spaces or "+", e.g. "block_q=4864+
     # block_kv_compute=1024+block_kv_compute_online=512". Fields in op.py
     # TILING_FIELDS. Bounds that change the key sub-blocks or the query tiles
-    # change rounding; a tiling over VMEM fails at compile. Unset: none.
+    # change rounding; a tiling over VMEM fails at compile. The shapes op.py
+    # STRUCTURED_TILINGS marks ignore_overrides keep their own. Unset: none.
     SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING = EnvStr(None)
     # Wan2.2-A14B: every transformer block of a DiT forward in one Pallas kernel
     # (multimodal_gen/wan/megakernel); False keeps sglang's blocks.

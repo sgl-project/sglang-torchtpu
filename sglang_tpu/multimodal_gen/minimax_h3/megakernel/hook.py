@@ -1208,9 +1208,19 @@ def _log_structured(devices: int, options: Options) -> None:
             f"kernel lever {lever} at {', '.join(map(str, at)) or 'no'} rows a device"
         )
     if options.tiling_overrides:
+        ignored = sorted(
+            rows
+            for (count, rows), entry in stack_op.STRUCTURED_TILINGS.items()
+            if count == devices and entry.ignore_overrides
+        )
         notes.append(
             "tiling bounds "
             + ", ".join(f"{name}={value}" for name, value in options.tiling_overrides)
+            + (
+                f" (ignored at {', '.join(map(str, ignored))} rows a device)"
+                if ignored
+                else ""
+            )
         )
     logger.info(
         "MiniMax H3 megakernel: static loop structure from each call's host "
