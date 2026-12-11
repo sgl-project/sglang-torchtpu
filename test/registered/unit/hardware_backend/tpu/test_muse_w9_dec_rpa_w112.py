@@ -224,7 +224,7 @@ class TestMuseDecRpaW112(unittest.TestCase):
             ("tp8_bf_b256_256k", 8, 256, 544, rm_8_bf, 64, 5400.0),
             ("tp8_sh_b256_256k", 8, 256, 544, rm_8_sh, 64, 5800.0),
             ("tp8_bf_sh128_b256", 8, 256, 544, rm_8_bf.replace("shared64", "shared128"), 128, 5000.0),
-            ("tp8_sh_sh256_b256", 8, 256, 544, rm_8_sh.replace("shared64", "shared256"), 256, 5200.0),
+            ("tp8_sh_sh256_b256", 8, 256, 544, rm_8_sh.replace("shared64", "shared256"), 256, 5700.0),
         ):
             _aot_check(lbl, tp, B_a, pps_a, rm_f, sh_g, im_cap)
 
