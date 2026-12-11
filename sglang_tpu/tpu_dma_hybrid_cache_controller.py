@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import weakref
 from typing import Any, Callable, List, Optional
 
 import torch
@@ -30,6 +31,11 @@ from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     CacheOperation,
     HybridCacheController,
+)
+from sglang.srt.mem_cache.l2_transfer import (
+    L2Transfer,
+    L2TransferEngine,
+    TransferCompletion,
 )
 from sglang.srt.mem_cache.pool_host.base import uses_shared_host_layout
 from sglang_tpu.allocator_tpu import TpuPagedTokenToKVPoolAllocator
@@ -71,6 +77,38 @@ class BatchGateCounter(BatchDoneCounter):
         if torch.compiler.is_compiling():
             return
         self.wait()
+
+
+class _FencedDeviceToHostEngine(L2TransferEngine):
+    """The L2 engine for the unified cache's blocking backup, a host-only state
+    checkpoint (SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT). The base engine's torch
+    events neither order nor track a TPU DMA, so issue the copy behind the
+    in-flight forwards, as start_writing does, and finish on the DMA's event."""
+
+    def __init__(self, controller: TpuDMAHybridCacheController):
+        super().__init__(controller.io_backend)
+        # The controller owns this engine. A strong reference back would leave its
+        # host pools to the garbage collector, which at exit runs after the TPU
+        # runtime is gone and crashes. Callers reach the engine through the
+        # controller, so it is alive in every call.
+        self._controller = weakref.proxy(controller)
+
+    def submit_device_to_host(self, transfers: list[L2Transfer]) -> TransferCompletion:
+        def issue() -> CombinedFutureEvent:
+            return CombinedFutureEvent(
+                transfer.host_pool.backup_from_device_all_layer(
+                    transfer.device_pool,
+                    transfer.host_indices,
+                    transfer.device_indices,
+                    self.io_backend,
+                )
+                for transfer in transfers
+            )
+
+        finish_event = deferred_dma_read(self._controller.kv_free_fence, issue)
+        return TransferCompletion(
+            start_event=NOOP_EVENT, finish_event=finish_event, timing_enabled=False
+        )
 
 
 class TpuDMAHybridCacheController(HybridCacheController):
@@ -116,6 +154,7 @@ class TpuDMAHybridCacheController(HybridCacheController):
         for entry in self.mem_pool_host.entries:
             for draft_pool in entry.packed_draft_device_pools:
                 draft_pool.register_layer_transfer_counter(self.layer_done_counter)
+        self.l2_transfer_engine = _FencedDeviceToHostEngine(self)
 
     # ----- draft registration guards -----------------------------------------
 
