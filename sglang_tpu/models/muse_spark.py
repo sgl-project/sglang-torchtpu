@@ -14,8 +14,8 @@ the FP8 fused-RS kernel. The opt-in
 ``SGLANG_TPU_ENABLE_MUSE_BF16_FIRST_LAST_LAYER_EXPERTS`` keeps them BF16 on
 fused-RS when supported, otherwise the BF16 grouped GEMM and
 ``_combine_slots`` do those steps. This module is the text decoder; ``muse_spark_omni`` adds
-the vision tower on top of it and is the registered architecture. Audio tower
-weights are skipped.
+the vision and audio towers on top of it and is the registered architecture.
+Text-only loading skips vision and audio tower weights.
 """
 
 from __future__ import annotations
