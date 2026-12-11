@@ -342,7 +342,7 @@ class TpuChainDraftWorker(TpuDraftWorker):
         if sampled:
             temperatures = torch.ones((bs,), dtype=torch.float32, device=device)
             top_ks = torch.ones((bs,), dtype=torch.int32, device=device)
-            uniforms = torch.rand((bs, self.num_drafts), device=device)
+            uniforms = torch.rand((bs, width - 1), device=device)
         with torch.no_grad():
             tokens, dense = self.run_fused_draft(
                 forward_batch,
