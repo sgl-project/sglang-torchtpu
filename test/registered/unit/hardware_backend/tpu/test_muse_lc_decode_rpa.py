@@ -16686,7 +16686,10 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
 
         rm_d2_bf16 = "w8,c4096,shared64,q256,pbf16,batchfull,foldcol,batch4,swanoz,noquest"
         rm_d2_fp8 = "w8,c4096,shared64,q256,pbf16,batchfull,shfp8,foldcol,batch4,swanoz,noquest"
-        for B_ok, want_c, want_s in ((64, 8192, 3), (128, 4096, 4)):
+        for B_ok, want_c, want_s, want_pg, want_pbp in (
+            (64, 8192, 3, 4, 8),
+            (128, 4096, 5, 2, 16),
+        ):
             c, _, spg, _, ok = mkb.resolve_step_c_rpa_plan(
                 rm_d2_bf16, sliding_window=None, pages_per_seq=544, phys_page_rows=256,
                 kv_pack_dense2=True, b_tokens=B_ok, max_num_seqs=B_ok,
@@ -16694,10 +16697,9 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
                 world_size=8, k2_fused=False,
             )
             self.assertTrue(ok)
-            self.assertEqual((c.chunk_sz, c.num_slots, c.priv_group_size, c.priv_blk_pages, spg), (want_c, want_s, 4, 8, 32))
+            self.assertEqual((c.chunk_sz, c.num_slots, c.priv_group_size, c.priv_blk_pages, spg), (want_c, want_s, want_pg, want_pbp, 32))
 
-        # Guards (updated for w104): B=256 BF16 & shfp8 B=64/128 promote pg=4/8 spg=32 (w104),
-        # while privg2 stays pg=2/8 and noprivgrp -> 1/0.
+        # Guards (updated for w107): B=256 BF16 stays pg=4/pbp=8/s=3 (pbp=16 spills VMEM); shfp8 B=128 promotes pg=2/pbp=16 spg=32.
         c_b256, _, spg_256, _, ok_256 = mkb.resolve_step_c_rpa_plan(
             rm_d2_bf16, sliding_window=None, pages_per_seq=544, phys_page_rows=256,
             kv_pack_dense2=True, b_tokens=256, max_num_seqs=256,
@@ -16706,7 +16708,7 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
         )
         self.assertTrue(ok_256)
         self.assertEqual((c_b256.num_slots, c_b256.priv_group_size, c_b256.priv_blk_pages, spg_256), (3, 4, 8, 32))
-        for B_fp in (64, 128):
+        for B_fp, want_pg, want_pbp in ((64, 4, 8), (128, 2, 16)):
             cfp, _, spg_fp, _, ok_fp = mkb.resolve_step_c_rpa_plan(
                 rm_d2_fp8, sliding_window=None, pages_per_seq=544, phys_page_rows=256,
                 kv_pack_dense2=True, b_tokens=B_fp, max_num_seqs=B_fp,
@@ -16714,7 +16716,7 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
                 world_size=8, k2_fused=False,
             )
             self.assertTrue(ok_fp)
-            self.assertEqual((cfp.priv_group_size, cfp.priv_blk_pages, spg_fp), (4, 8, 32))
+            self.assertEqual((cfp.priv_group_size, cfp.priv_blk_pages, spg_fp), (want_pg, want_pbp, 32))
         cnp, _, _, _, ok_np = mkb.resolve_step_c_rpa_plan(
             f"{rm_d2_bf16},noprivgrp", sliding_window=None, pages_per_seq=544, phys_page_rows=256,
             kv_pack_dense2=True, b_tokens=64, max_num_seqs=64,
@@ -16741,7 +16743,7 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
             world_size=16, k2_fused=False,
         )
         self.assertTrue(ok128)
-        self.assertEqual((cb128.num_slots, cb128.priv_group_size, cb128.priv_blk_pages, spg128), (3, 4, 8, 32))
+        self.assertEqual((cb128.num_slots, cb128.priv_group_size, cb128.priv_blk_pages, spg128), (4, 2, 32, 64))
 
         # TPU7x AOT for TP=8 (B=64 BF16, B=128 W4A8) + TP=16 (BD4 SHFP8 B=64, BD4 RG 256K B=256)
         s = jax.ShapeDtypeStruct
@@ -16881,11 +16883,11 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
         rm_bd4_bf16 = "tp16,w8,c4096,shared64,q256,pbf16,batchfull,foldcol,batch4,swanoz,noquest"
 
         # TP=8 D2 SHFP8 B=64/128/256 & BF16 B=256
-        for rm, B_ok, want_c, want_s in (
-            (rm_d2_fp8, 64, 8192, 3),
-            (rm_d2_fp8, 128, 4096, 4),
-            (rm_d2_fp8, 256, 4096, 3),
-            (rm_d2_bf16, 256, 4096, 3),
+        for rm, B_ok, want_c, want_s, want_pg, want_pbp in (
+            (rm_d2_fp8, 64, 8192, 3, 4, 8),
+            (rm_d2_fp8, 128, 4096, 5, 2, 16),
+            (rm_d2_fp8, 256, 4096, 3, 4, 8),
+            (rm_d2_bf16, 256, 4096, 3, 4, 8),
         ):
             c, _, spg, _, ok = mkb.resolve_step_c_rpa_plan(
                 rm, sliding_window=None, pages_per_seq=544, phys_page_rows=256,
@@ -16894,10 +16896,10 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
                 world_size=8, k2_fused=False,
             )
             self.assertTrue(ok)
-            self.assertEqual((c.chunk_sz, c.num_slots, c.priv_group_size, c.priv_blk_pages, spg), (want_c, want_s, 4, 8, 32))
+            self.assertEqual((c.chunk_sz, c.num_slots, c.priv_group_size, c.priv_blk_pages, spg), (want_c, want_s, want_pg, want_pbp, 32))
 
-        # TP=16 BD4 SHFP8 B=128 (s=3, pg=4), B=256 (s=3, pg=8, w105), B=384 (s=3, pg=16, w105)
-        for B_ok, want_s, want_pg in ((128, 3, 4), (256, 3, 8), (384, 3, 16)):
+        # TP=16 BD4 SHFP8 (w107): B=128/384 -> s=4, pg=2, pbp=32; B=256 -> s=3, pg=2, pbp=32.
+        for B_ok, want_s, want_pg, want_pbp in ((128, 4, 2, 32), (256, 3, 2, 32), (384, 4, 2, 32)):
             c, _, spg, _, ok = mkb.resolve_step_c_rpa_plan(
                 rm_bd4_fp8, sliding_window=None, pages_per_seq=544, phys_page_rows=128,
                 kv_pack_bd4=True, b_tokens=B_ok, max_num_seqs=B_ok,
@@ -16905,9 +16907,9 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
                 world_size=16, k2_fused=False,
             )
             self.assertTrue(ok)
-            self.assertEqual((c.num_slots, c.priv_group_size, c.priv_blk_pages, spg), (want_s, want_pg, 8, want_pg * 8))
+            self.assertEqual((c.num_slots, c.priv_group_size, c.priv_blk_pages, spg), (want_s, want_pg, want_pbp, want_pg * want_pbp))
 
-        # Guards: privg2 stays pg=2/8, privg4/s4 opt back to 4/8/4, noprivgrp -> 1/0, TP=16 BF16 promoted in w106.
+        # Guards: privg2 stays pg=2/8, privg4/s4 opt back to 4/8/4, noprivgrp -> 1/0, TP=16 BF16 promoted in w107.
         for rm_g, d2_g, bd4_g, ws_g, B_g, want in (
             (f"{rm_d2_fp8},privg2", True, False, 8, 128, (2, 8, 16)),
             (f"{rm_d2_fp8},noprivgrp", True, False, 8, 256, (1, 0, 8)),
@@ -16916,10 +16918,12 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
             (f"{rm_bd4_fp8},s4", False, True, 16, 384, (4, 8, 32)),
             (f"{rm_bd4_fp8},noprivgrp", False, True, 16, 256, (1, 0, 8)),
             (rm_bd4_bf16, False, True, 16, 64, (4, 8, 32)),
-            (rm_bd4_bf16, False, True, 16, 128, (8, 8, 64)),
-            (rm_bd4_bf16, False, True, 16, 256, (8, 8, 64)),
-            (rm_bd4_bf16, False, True, 16, 384, (16, 8, 128)),
+            (rm_bd4_bf16, False, True, 16, 128, (2, 32, 64)),
+            (rm_bd4_bf16, False, True, 16, 256, (2, 32, 64)),
+            (rm_bd4_bf16, False, True, 16, 384, (2, 32, 64)),
             (f"{rm_bd4_bf16},privg4", False, True, 16, 256, (4, 8, 32)),
+            (f"{rm_bd4_bf16},privg8", False, True, 16, 128, (8, 8, 64)),
+            (f"{rm_bd4_bf16},privg16", False, True, 16, 384, (16, 8, 128)),
             (f"{rm_bd4_bf16},noprivgrp", False, True, 16, 128, (1, 0, 16)),
         ):
             cg, _, spgg, _, okg = mkb.resolve_step_c_rpa_plan(
@@ -17041,6 +17045,79 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
             del comp
             gc.collect()
             jax.clear_caches()
+
+    def test_w107_pg2_pbp32_and_pbp16_0ulp_and_guards(self):
+        """Wave-107 (dec-rpa-w107): pg=2 + pbp=32 (TP16 BD4) / pbp=16 (TP8 D2)."""
+        import dataclasses
+        from unittest import mock
+        from jax.experimental.pallas import tpu as pltpu
+        from sglang_tpu.attention.pallas import rpa_v3_decode_fast as rpa_mod
+        from sglang_tpu.muse_megakernel.decode import b1_moe_b2_kernel as mkb
+
+        ip_race = pltpu.InterpretParams(detect_races=True, skip_floating_point_ops=False)
+        rng = np.random.default_rng(107001)
+        orig_parse = rpa_mod.parse_decode_fast_config
+
+        def _check(label, B, pps, sh_g, rm_base, kv_pack_bd4, kv_pack_dense2, ref_cfg, new_cfg, max_md):
+            tails = [1, 137, 512, 1025, 4096, 8192, 12289, (pps - sh_g) * 512 - 37]
+            kvl = np.array([sh_g * 512 + min(tails[i % len(tails)], (pps - sh_g) * 512) for i in range(B)], dtype=np.int32)
+            pg_mat = np.zeros((B, pps), dtype=np.int32)
+            pg_mat[:, :sh_g] = np.arange(sh_g, dtype=np.int32)
+            pg_mat[:, sh_g:] = (sh_g + rng.permutation(B * (pps - sh_g)).astype(np.int32)).reshape(B, pps - sh_g)
+            pool = sh_g + B * (pps - sh_g) + 8
+            if kv_pack_bd4:
+                kvc = jax.lax.bitcast_convert_type(jnp.asarray(rng.integers(0x30, 0x3D, size=(pool, 128, 1, 4, 128), dtype=np.uint8)), jnp.float8_e4m3fn)
+                gt = jnp.asarray(rng.standard_normal((B, 512)) * 0.1, jnp.bfloat16)
+            else:
+                kvc = jax.lax.bitcast_convert_type(jnp.asarray(rng.integers(0x30, 0x3D, size=(pool, 256, 1, 4, 128), dtype=np.uint8)), jnp.float8_e4m3fn)
+                gt = jnp.asarray(rng.standard_normal((B, 1024)) * 0.1, jnp.bfloat16)
+            q = jnp.asarray(rng.standard_normal((1, B, 8, 2, 128)) * 0.1, jnp.bfloat16)
+            km = jax.lax.bitcast_convert_type(jnp.asarray(rng.integers(0x30, 0x3D, size=(B, 1, 4, 128), dtype=np.uint8)), jnp.float8_e4m3fn)
+            cq = jnp.arange(B + 1, dtype=jnp.int32)
+            ckv = jnp.arange(B + 1, dtype=jnp.int32) * (pps * 512)
+            dt = jnp.asarray([B, B, B], dtype=jnp.int32)
+            sp = jnp.asarray([sh_g] * max(1, B // 64), dtype=jnp.int32)
+
+            def _run_one(ov):
+                pg, pbp, ns = ov
+                with mock.patch.object(
+                    rpa_mod, "parse_decode_fast_config",
+                    side_effect=lambda *a, **kw: dataclasses.replace(orig_parse(*a, **kw), priv_group_size=pg, priv_blk_pages=pbp, num_slots=ns),
+                ):
+                    return rpa_mod.run_decode_fast_rpa(
+                        q, km, None, kvc, jnp.asarray(kvl), jnp.asarray(pg_mat.reshape(-1)), cq, ckv, dt,
+                        sm_scale=128.0 ** -0.5, sliding_window=None, k_scale=0.1, v_scale=0.1,
+                        mode_str=rm_base, decode_query_size=1, fused_out_pack=2,
+                        prepared_inputs=True, gate=gt, out_norm_eps=1e-5,
+                        kv_pack_bd4=kv_pack_bd4, kv_pack_dense2=kv_pack_dense2,
+                        shared_pages=sp, interpret=ip_race,
+                    )[0]
+
+            o_ref = _run_one(ref_cfg)
+            o_new = _run_one(new_cfg)
+            r_np, n_np = np.asarray(o_ref, np.float32), np.asarray(o_new, np.float32)
+            neq = int(np.sum(np.asarray(o_ref).view(np.uint16) != np.asarray(o_new).view(np.uint16)))
+            md = float(np.max(np.abs(r_np - n_np)))
+            cos = float(np.sum(r_np * n_np) / (np.linalg.norm(r_np) * np.linalg.norm(n_np) + 1e-12))
+            self.assertTrue(np.all(np.isfinite(n_np)), f"{label} non-finite")
+            print(f"W107_CHECK {label}: neq={neq} md={md} cos={cos}", flush=True)
+            self.assertLessEqual(md, max_md, f"{label}: neq={neq} md={md} cos={cos}")
+            if max_md == 0.0:
+                self.assertEqual(neq, 0, f"{label}: neq={neq} md={md} cos={cos}")
+            else:
+                self.assertGreaterEqual(cos, 0.99999, f"{label}: cos={cos}")
+
+        rm_bf16_16 = "tp16,w8,c4096,shared64,q256,pbf16,batchfull,foldcol,batch4,swanoz,noquest"
+        rm_bf16_8 = "w8,c4096,shared64,q256,pbf16,batchfull,foldcol,batch4,swanoz,noquest"
+        # (1) Strict 0-ULP at fixed (pg, pbp): num_slots s=3 vs s=4 / s=4 vs s=5.
+        _check("TP16_s3_vs_s4_p32_0ulp", 64, 96, 21, rm_bf16_16, True, False, (2, 32, 3), (2, 32, 4), 0.0)
+        _check("TP8_s4_vs_s5_p16_0ulp", 64, 64, 21, rm_bf16_8, False, True, (2, 16, 4), (2, 16, 5), 0.0)
+        # (2) Reduction-tile / group-size changes (detect_races=True, <= 1 BF16 ULP, cos>=0.99999).
+        _check("TP16_pg1_vs_pg2_p32_1ulp", 64, 96, 21, rm_bf16_16, True, False, (1, 32, 4), (2, 32, 4), 0.00390625)
+        _check("TP8_pg1_vs_pg2_p16_1ulp", 64, 64, 21, rm_bf16_8, False, True, (1, 16, 5), (2, 16, 5), 0.00390625)
+        _check("TP16_p8_vs_p32_1ulp", 64, 96, 21, rm_bf16_16, True, False, (8, 8, 3), (2, 32, 3), 0.00390625)
+        _check("TP8_p8_vs_p16_1ulp", 64, 64, 21, rm_bf16_8, False, True, (4, 8, 4), (2, 16, 4), 0.00390625)
+
 
 if __name__ == "__main__":
     unittest.main()

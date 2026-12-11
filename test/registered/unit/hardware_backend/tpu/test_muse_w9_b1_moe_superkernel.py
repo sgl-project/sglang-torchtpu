@@ -5875,10 +5875,10 @@ def test_w105_bd4_sh64_fp8_s4_and_guards():
             world_size=16, k2_fused=False,
         )
         assert ok and (not ob) and (not gv)
-        want_s = 4 if B_i == 64 else 3
-        want_pg = 8 if B_i == 256 else (16 if B_i == 384 else 4)
+        want_s = 3 if B_i == 256 else 4
+        want_pg, want_pbp = (4, 8) if B_i == 64 else (2, 32)
         assert (c.chunk_sz, c.num_slots, c.sh_sub_chunk, c.priv_group_size, c.priv_blk_pages, spg) == (
-            want_c, want_s, want_sub, want_pg, 8, want_pg * 8
+            want_c, want_s, want_sub, want_pg, want_pbp, want_pg * want_pbp
         ), (B_i, c, spg)
 
     for lbl, rm_g, B_g, sh_g, k2_g, want_c, want_s, want_sub in (
@@ -5889,7 +5889,7 @@ def test_w105_bd4_sh64_fp8_s4_and_guards():
         ("b512_guard", rm_sh, 512, 64, False, 8192, 3, 4096),
         ("sh128_guard", rm_sh.replace("shared64", "shared128"), 256, 128, False, 8192, 3, 4096),
         ("sh256_guard", rm_sh.replace("shared64", "shared256"), 256, 256, False, 8192, 3, 4096),
-        ("bf16_guard", rm_sh.replace(",shfp8", ""), 128, 64, False, 8192, 3, 1024),
+        ("bf16_guard", rm_sh.replace(",shfp8", ""), 128, 64, False, 8192, 4, 1024),
         ("k2_b128_guard", rm_sh, 128, 64, True, 8192, 3, 0),
         ("k2_b256_guard", rm_sh, 256, 64, True, 8192, 3, 0),
     ):
@@ -5901,7 +5901,7 @@ def test_w105_bd4_sh64_fp8_s4_and_guards():
         )
         assert okg and (cg.chunk_sz, cg.num_slots, cg.sh_sub_chunk) == (want_c, want_s, want_sub), (lbl, cg)
         if lbl == "bf16_guard":
-            assert (cg.priv_group_size, cg.priv_blk_pages) == (8, 8), (lbl, cg)
+            assert (cg.priv_group_size, cg.priv_blk_pages) == (2, 32), (lbl, cg)
 
     # 2. Race-detected eager Interpret 0-ULP parity (s=4 vs s=3 across sub=0 & shsub4k, 0x7F tail poison).
     ip_race = pltpu.InterpretParams(
@@ -5975,11 +5975,11 @@ def test_w105_bd4_sh64_fp8_s4_and_guards():
             shared_group_size=64, has_shared_prefix=True, allow_large_b=True,
             world_size=16, k2_fused=False, pg_in_hbm=True,
         )
-        assert ok_a and cfg_a.num_slots == 3
+        assert ok_a and cfg_a.num_slots == (3 if B_a == 256 else 4)
         stride_a = mkb.resolve_step_c_pg_hbm_stride(
             {"cfg": cfg_a, "has_quest": False}, max_num_seqs=B_a, pages_per_seq=pps_a, interpret=False,
         )
-        assert stride_a == {128: 2432, 256: 4608, 384: 8960}[B_a], (B_a, stride_a)
+        assert stride_a == 2432, (B_a, stride_a)
 
         def _aot_sh_kern(*refs, _cfg=cfg_a, _ob=ob_a, _gv=gv_a):
             it = iter(refs)
