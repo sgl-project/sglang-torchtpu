@@ -37,6 +37,7 @@ from sglang_tpu.compilation.decoder_compile_policy import (
 from sglang_tpu.compilation.graph_identity import _key_value, canonical
 from sglang_tpu.compilation.pending_call import PendingCall
 from sglang_tpu.compilation.warmup_queue import collect_warmups
+from sglang_tpu.envs import envs as tpu_envs
 
 register_tpu_ci(est_time=15, suite="stage-a-test-tpu-unit", chips=1)
 
@@ -229,6 +230,50 @@ def _make_pruning_function(model, kv_pool, callback_values, **compile_options):
         kv_pool=kv_pool,
         **compile_options,
     )
+
+
+class TestPruneFallback(CustomTestCase):
+    """_retain_on_missing_input: when the live-only inputs fail validation, keep every device-resident model input and
+    drop the host-resident ones (dsv41 MK in-graph A/B: the host Engram tables made a 432 GB CompileTimeHbmOom)."""
+
+    def _run(self, required, device_resident):
+        inputs = [torch.zeros(1) for _ in range(8)]
+        calls = []
+
+        def build_mlir(results, given):
+            calls.append(list(given))
+            if not {id(inputs[i]) for i in required} <= {id(x) for x in given}:
+                raise RuntimeError("identified an argument that was not provided")
+            return object()
+
+        error = RuntimeError("identified an argument that was not provided")
+        with patch.object(
+            direct_compile.tpu_torch_compile, "build_mlir", side_effect=build_mlir
+        ):
+            keep = direct_compile._retain_on_missing_input(
+                [], inputs, 6, (0, 1), device_resident, error
+            )
+        return keep, calls, inputs
+
+    def test_drops_host_resident_inputs(self):
+        keep, calls, inputs = self._run(required=(3,), device_resident=(0, 1, 2, 3))
+        self.assertEqual(keep, (0, 1, 2, 3))
+        self.assertEqual(
+            [id(x) for x in calls[-1]], [id(inputs[i]) for i in (0, 1, 2, 3, 6, 7)]
+        )
+
+    def test_retains_all_when_a_host_input_is_required(self):
+        keep, _, _ = self._run(required=(4,), device_resident=(0, 1, 2, 3))
+        self.assertEqual(keep, tuple(range(6)))
+
+    def test_retains_all_without_host_inputs(self):
+        keep, calls, _ = self._run(required=(3,), device_resident=tuple(range(6)))
+        self.assertEqual(keep, tuple(range(6)))
+        self.assertEqual(calls, [])
+
+    def test_host_resident(self):
+        self.assertTrue(direct_compile._host_resident(torch.zeros(1)))
+        self.assertFalse(direct_compile._host_resident(object()))
 
 
 class TestDirectCompile(CustomTestCase):
@@ -1937,6 +1982,71 @@ class TestDirectCompileDpRanks(unittest.TestCase):
                 actual = compiled(*inputs).cpu()
                 torch.testing.assert_close(actual, expected)
                 self.assertIs(dp_attention._RANK_TENSORS, cache)
+
+
+class TestFastRunner(CustomTestCase):
+    @unittest.skipUnless(_TPU_AVAILABLE, "requires TPU")
+    def test_fast_runner_matches_execute_bitwise(self):
+        """SGLANG_TPU_DIRECT_COMPILE_USE_FAST_RUNNER launches through the pre-bound
+        runner, never execute, and every output, KV-pool update and callback value
+        is bitwise identical to the execute path over repeated calls and shapes,
+        including an async-warmed (late-resolved) executable."""
+        compiler = direct_compile.tpu_torch_compile
+
+        def build():
+            model = _ModelWithObjectTensorState().to("tpu")
+            model.object_state.value = model.object_state.value.to("tpu")
+            model.object_state.weight_alias = model.weight
+            pool = _KVPool(torch.zeros(2, device="tpu"))
+            callbacks = []
+
+            def fn(value):
+                pool.value.add_(value.sum(dim=0))
+                out = value * model.weight + model.object_state.value
+                direct_compile.insert_callback(out[0] * 3, callbacks.append)
+                return out
+
+            compiled = direct_compile.direct_compile(
+                fn,
+                specialization_key=lambda value: tuple(value.shape),
+                model=model,
+                model_extra_tensor_attrs=(
+                    "object_state.value",
+                    "object_state.weight_alias",
+                ),
+                kv_pool=pool,
+            )
+            return compiled, pool, callbacks
+
+        g = torch.Generator().manual_seed(0)
+        values = [torch.randn((bs, 2), generator=g) for bs in (1, 4, 1, 4, 2)]
+        runs = {}
+        for fast in (False, True):
+            with (
+                torch.no_grad(),
+                tpu_envs.SGLANG_TPU_DIRECT_COMPILE_USE_FAST_RUNNER.override(fast),
+                patch.object(compiler, "execute", wraps=compiler.execute) as execute,
+            ):
+                compiled, pool, callbacks = build()
+                outs, pools = [], []
+                # The first shape is async-warmed: its executable resolves late.
+                outs.append(compiled.warmup_async(values[0].to("tpu")).wait().cpu())
+                pools.append(pool.value.cpu())
+                for value in values[1:]:
+                    outs.append(compiled(value.to("tpu")).cpu())
+                    pools.append(pool.value.cpu())
+                runs[fast] = (outs, pools, [c.cpu() for c in callbacks])
+                if fast:
+                    execute.assert_not_called()
+                    self.assertTrue(
+                        all(a.fast_runner is not None for a in compiled.cache.values())
+                    )
+                else:
+                    self.assertEqual(execute.call_count, len(values))
+        for slow, fast in zip(runs[False], runs[True]):
+            self.assertEqual(len(slow), len(fast))
+            for a, b in zip(slow, fast):
+                self.assertTrue(torch.equal(a.view(torch.int32), b.view(torch.int32)))
 
 
 if __name__ == "__main__":

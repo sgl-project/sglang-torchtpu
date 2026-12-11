@@ -77,6 +77,11 @@ class TpuDsparkDraftWorker(TpuBlockDraftWorker):
         self._dspark_model = draft_model
         # Compiled on first use: the draft's tensors are complete once the target vocab is attached.
         self._sample_block: Callable | None = None
+        from sglang_tpu.models.deepseek_v41.fused_ep_op import (
+            check_draft_fused_ep_engaged,
+        )
+
+        check_draft_fused_ep_engaged(draft_model)
         _attach_target_vocab(
             draft_model=draft_model,
             target_model=cast(nn.Module, target_runner.model),
@@ -86,9 +91,19 @@ class TpuDsparkDraftWorker(TpuBlockDraftWorker):
     def _draft_tp_execution(self) -> DraftTPExecution:
         # As core DSparkWorkerV2: the MoE draft's stages gather over DP and run
         # the target's EP MoE, so it keeps the target placement.
-        if draft_uses_compressed_kv_attention():
-            return DraftTPExecution.TARGET_LAYOUT
-        return super()._draft_tp_execution()
+        from sglang_tpu.models.deepseek_v41.fused_ep_op import (
+            check_draft_fused_ep_layout,
+        )
+
+        execution = (
+            DraftTPExecution.TARGET_LAYOUT
+            if draft_uses_compressed_kv_attention()
+            else super()._draft_tp_execution()
+        )
+        check_draft_fused_ep_layout(
+            target_layout=execution is DraftTPExecution.TARGET_LAYOUT
+        )
+        return execution
 
     def sample_drafts(
         self,

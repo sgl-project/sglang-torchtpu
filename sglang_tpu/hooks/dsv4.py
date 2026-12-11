@@ -12,7 +12,8 @@ get_tpu_dsv4_fixed_c4_state_bytes
        ring + 2048-page scratch compressor state pools.
   How: AROUND KVCacheConfigurator._build_dsv4_kv_pool binds
        DeepSeekV4TokenToKVPool to DSV4TPUTokenToKVPool for the call and registers
-       the per-request C4/C128 state-shift reset callback on ReqToTokenPool.
+       the per-request C4/C128 state-shift reset callback on ReqToTokenPool,
+       chained after the row reset the core build registers.
        AROUND DSV4PoolConfigurator._get_bytes_per_swa_token,
        _get_bytes_per_full_token, _get_c128_state_fixed_bytes, and
        _fixed_c4_state_bytes delegate the byte budget to DSV4TPUTokenToKVPool.
@@ -97,11 +98,37 @@ allow_tpu_dsv4_kv_pool
   Upstream PR or issue: not filed.
   Remove when: get_kv_pool_cls takes a DeepSeek-V4 kind and the TPU platform
        supplies its pool through it.
+
+tpu_dsv4_live_hc_sublayers
+  Why: DeepseekV4DecoderLayerBase._init_hyper_connections binds each layer's
+       hc_{attn,ffn}_{fn,scale,base} parameters into mhc.HcSubLayer tuples
+       (attn_hc / ffn_hc), which the mHC forward reads. The direct tracer swaps
+       a module's parameters by attribute path; a tuple's alias is never
+       swapped, so the trace read the real [3] fp32 scale as an unprovided
+       constant ("build_mlir(): ... argument that was not provided: 3xfloat32").
+  How: AFTER _init_hyper_connections, off CUDA, attn_hc / ffn_hc become
+       LiveHcSubLayer views whose fields read the layer's attributes on each
+       access, so a trace sees the swapped parameters and eager code the
+       loaded ones.
+  Upstream PR or issue: not filed.
+  Remove when: the mHC forward reads the layer's parameters, or HcSubLayer is
+       rebuilt per forward.
+
+tpu_dsv4_hc_split_sinkhorn
+  Why: the mHC mix stats (deepseek_v4_mhc._mix_stats_impl, which the shifted
+       post fusion runs) call the TileLang hc_split_sinkhorn off CUDA too; only
+       XPU is routed to get_mhc_ops, whose non-CUDA entry is the torch
+       reference. TileLang does not run on TPU.
+  How: AROUND sglang.kernels.ops.layernorm.mhc.hc_split_sinkhorn sends
+       non-CUDA tensors to deepseek_v4._hc_split_sinkhorn_torch.
+  Upstream PR or issue: not filed.
+  Remove when: _mix_stats_impl takes hc_split_sinkhorn from get_mhc_ops on
+       every platform.
 """
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable, List, Optional
 from unittest.mock import patch
 
 import torch
@@ -123,16 +150,49 @@ def allow_tpu_dsv4_kv_pool(original, kvc, *args, **kwargs):
         return original(kvc, *args, **kwargs)
 
 
+def build_with_row_reset(
+    *,
+    build: Callable[[], Any],
+    req_to_token_pool,
+    tpu_reset: Callable[[Any], Optional[Callable[[List[int]], None]]],
+):
+    """Run the core KV pool ``build``, then register ``tpu_reset(pool)`` (None: no
+    reset) after any row reset the build registered itself; ReqToTokenPool
+    holds a single on-alloc-rows callback."""
+    resets = []
+    with patch.object(req_to_token_pool, "register_on_alloc_rows", resets.append):
+        pool = build()
+    reset = tpu_reset(pool)
+    if reset is not None:
+        resets.append(reset)
+    if len(resets) == 1:
+        req_to_token_pool.register_on_alloc_rows(resets[0])
+    elif resets:
+
+        def reset_rows(rows):
+            for reset in resets:
+                reset(rows)
+
+        req_to_token_pool.register_on_alloc_rows(reset_rows)
+    return pool
+
+
 def build_tpu_dsv4_kv_pool(original, kvc, *args, **kwargs):
     import sglang.srt.mem_cache.kv_cache_configurator as kvc_mod
     from sglang_tpu.dsv4.dsv4_memory_pool import DSV4TPUTokenToKVPool
 
+    def c4_reset(pool):
+        # Core resets C4 state itself only for the unified KV layout.
+        if kvc.is_draft_worker or pool._unified_kv:
+            return None
+        return pool.clear_c4_req_states
+
     with patch.object(kvc_mod, "DeepSeekV4TokenToKVPool", DSV4TPUTokenToKVPool):
-        pool = original(kvc, *args, **kwargs)
-    req_to_token_pool = kwargs["req_to_token_pool"]
-    if not kvc.is_draft_worker and not pool._unified_kv:
-        chain_on_alloc_rows(req_to_token_pool, pool.clear_c4_req_states)
-    return pool
+        return build_with_row_reset(
+            build=lambda: original(kvc, *args, **kwargs),
+            req_to_token_pool=kwargs["req_to_token_pool"],
+            tpu_reset=c4_reset,
+        )
 
 
 def chain_on_alloc_rows(req_to_token_pool, hook) -> None:
@@ -378,6 +438,65 @@ def tpu_dsv4_get_last_loc(
     return get_last_loc_torch(req_to_token, req_pool_indices_tensor, prefix_lens_tensor)
 
 
+class LiveHcSubLayer:
+    """mhc.HcSubLayer whose fields read one of ``layer``'s two hyper-connections
+    at access time."""
+
+    __slots__ = ("_layer", "_attn")
+
+    def __init__(self, layer, *, attn: bool):
+        self._layer = layer
+        self._attn = attn
+
+    @property
+    def cfg(self):
+        return self._layer.hc_cfg
+
+    @property
+    def fn(self):
+        return self._layer.hc_attn_fn if self._attn else self._layer.hc_ffn_fn
+
+    @property
+    def scale(self):
+        return self._layer.hc_attn_scale if self._attn else self._layer.hc_ffn_scale
+
+    @property
+    def base(self):
+        return self._layer.hc_attn_base if self._attn else self._layer.hc_ffn_base
+
+    @property
+    def norm(self):
+        layer = self._layer
+        return layer.input_layernorm if self._attn else layer.post_attention_layernorm
+
+    @property
+    def tf32_parts(self):
+        layer = self._layer
+        return layer._hc_attn_tf32_parts if self._attn else layer._hc_ffn_tf32_parts
+
+    @property
+    def bf16_parts(self):
+        layer = self._layer
+        return layer._hc_attn_bf16_parts if self._attn else layer._hc_ffn_bf16_parts
+
+
+def tpu_dsv4_live_hc_sublayers(result, layer, *args, **kwargs) -> None:
+    """AFTER _init_hyper_connections: read the hyper-connections live off CUDA."""
+    if layer.attn_hc is None or layer.hc_attn_fn.is_cuda:
+        return
+    layer.attn_hc = LiveHcSubLayer(layer, attn=True)
+    layer.ffn_hc = LiveHcSubLayer(layer, attn=False)
+
+
+def tpu_dsv4_hc_split_sinkhorn(original, mixes, *args, **kwargs):
+    """AROUND hc_split_sinkhorn: the core torch reference off CUDA."""
+    if mixes.is_cuda:
+        return original(mixes, *args, **kwargs)
+    from sglang.srt.models.deepseek_v4 import _hc_split_sinkhorn_torch
+
+    return _hc_split_sinkhorn_torch(mixes, *args, **kwargs)
+
+
 def register_tpu_dsv4_resolution_hooks() -> None:
     """Idempotently register TPU DeepSeek-V4 model overrides and resolution hooks."""
     import sglang.srt.arg_groups.model_overrides  # noqa: F401
@@ -487,5 +606,15 @@ def hook_specs():
             "sglang.srt.mem_cache.allocation.get_last_loc",
             tpu_dsv4_get_last_loc,
             HookType.AROUND,
+        ),
+        (
+            "sglang.kernels.ops.layernorm.mhc.hc_split_sinkhorn",
+            tpu_dsv4_hc_split_sinkhorn,
+            HookType.AROUND,
+        ),
+        (
+            f"{dsv4}.DeepseekV4DecoderLayerBase._init_hyper_connections",
+            tpu_dsv4_live_hc_sublayers,
+            HookType.AFTER,
         ),
     ]

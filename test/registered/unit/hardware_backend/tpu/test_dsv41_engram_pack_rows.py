@@ -150,7 +150,7 @@ def test_staged_lookup_supports_full_and_late_layer_tail_subset():
         dtype=torch.int64,
     )
     packed = pack_rows(weight, scale, indices, row_start=0, padded_tokens=6)
-    embedding = SimpleNamespace(dim=64, tpu_hash_index=0)
+    embedding = SimpleNamespace(dim=64, tpu_hash_index=0, tpu_hbm_op=None)
     staged = (packed,)
 
     full_ids = local_row_ids(6, 1, 4, "cpu")

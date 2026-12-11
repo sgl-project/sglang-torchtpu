@@ -9,6 +9,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=25, suite="base-a-test-cpu")
 
 import ctypes
+import functools
 import importlib.util
 import re
 import socket
@@ -1255,7 +1256,12 @@ class TestDSV41RaidenDisaggregation(CustomTestCase):
             _publish_swa,
             _write_rows,
         )
-        from sglang_tpu.models.deepseek_v41.ops.indexer import _write_index_k
+        from sglang_tpu.models.deepseek_v41.ops.indexer import (
+            _prepare_candidates,
+            _select,
+            _select_prepared,
+            _write_index_k,
+        )
         from sglang_tpu.pallas_export import tpu_info_for_cpu_export
 
         def _assert_no_sc_constant_operands(mlir: str) -> int:
@@ -1294,8 +1300,11 @@ class TestDSV41RaidenDisaggregation(CustomTestCase):
             tpu_info_for_cpu_export(),
             jax._src.config.export_ignore_forward_compatibility(True),
         ):
-            # 1) Aligned packed FP8 indexer selection & write for ratio 1 (stride 36)
-            #    and ratio 2 (stride 40).
+            # 1) Aligned packed FP8 indexer for ratio 1 (stride 36) and ratio 2
+            #    (stride 40): the DSv4.1 runtime ops (ops.indexer over
+            #    kernels.deepseek_v41.index_selection) with the pool's
+            #    index_k_layout (P, stride, 0, 128), then the shared
+            #    kernels.index_selection / index_candidates kernels in isolation.
             for ratio in (1, 2):
                 stride = index_page_stride(ratio)
                 subpages = (256 // ratio) // 128
@@ -1303,7 +1312,71 @@ class TestDSV41RaidenDisaggregation(CustomTestCase):
                 pages = full_pages * subpages
                 rows_per_full = subpages * stride
                 width = 256 * 128
+                layout = dict(
+                    pages=pages, page_stride=stride, page_offset=0, page_size=128
+                )
 
+                exp_select = jax.export.export(
+                    jax.jit(
+                        functools.partial(
+                            _select,
+                            **layout,
+                            topk=512,
+                            block_size=8,
+                            publish=True,
+                            consume=False,
+                        )
+                    ),
+                    platforms=("tpu",),
+                )(
+                    jax.ShapeDtypeStruct((102, 32, 128), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((102, 32), jnp.float32),
+                    jax.ShapeDtypeStruct((pages * stride, 128), jnp.int32),
+                    jax.ShapeDtypeStruct((8, 256), jnp.int32),
+                    jax.ShapeDtypeStruct((102,), jnp.int32),
+                    jax.ShapeDtypeStruct((102,), jnp.int32),
+                    jax.ShapeDtypeStruct((102, 128), jnp.int32),
+                )
+                self.assertGreaterEqual(
+                    _assert_no_sc_constant_operands(exp_select.mlir_module()), 1
+                )
+
+                def _runtime_prep_and_select(q, w, b, p, r, l, c, lay=layout):
+                    prepared = _prepare_candidates(b, p, c, r, **lay, block_size=8)
+                    return _select_prepared(q, w, l, *prepared, width, 512, 8)
+
+                exp_runtime_prep = jax.export.export(
+                    jax.jit(_runtime_prep_and_select),
+                    platforms=("tpu",),
+                )(
+                    jax.ShapeDtypeStruct((128, 32, 128), jnp.bfloat16),
+                    jax.ShapeDtypeStruct((128, 32), jnp.float32),
+                    jax.ShapeDtypeStruct((pages * stride, 128), jnp.int32),
+                    jax.ShapeDtypeStruct((8, 256), jnp.int32),
+                    jax.ShapeDtypeStruct((128,), jnp.int32),
+                    jax.ShapeDtypeStruct((128,), jnp.int32),
+                    jax.ShapeDtypeStruct((128, 128), jnp.int32),
+                )
+                self.assertGreaterEqual(
+                    _assert_no_sc_constant_operands(exp_runtime_prep.mlir_module()),
+                    1,
+                )
+
+                # The writer donates the pool's 3D root (get_index_k_root).
+                exp_write_idx = jax.export.export(
+                    jax.jit(
+                        functools.partial(_write_index_k, **layout),
+                        donate_argnums=(0,),
+                    ),
+                    platforms=("tpu",),
+                )(
+                    jax.ShapeDtypeStruct((full_pages, rows_per_full, 128), jnp.int32),
+                    jax.ShapeDtypeStruct((64,), jnp.int32),
+                    jax.ShapeDtypeStruct((64, 128), jnp.bfloat16),
+                )
+                self.assertIn("func.func", exp_write_idx.mlir_module())
+
+                # Shared kernels (not on the DSv4.1 runtime path) in isolation.
                 exp_dense = jax.export.export(
                     jax.jit(
                         lambda q, w, b, p, r, l, c, st=stride: (
@@ -1362,21 +1435,6 @@ class TestDSV41RaidenDisaggregation(CustomTestCase):
                 self.assertGreaterEqual(
                     _assert_no_sc_constant_operands(exp_prep.mlir_module()), 1
                 )
-
-                exp_write_idx = jax.export.export(
-                    jax.jit(
-                        lambda bank, recs, keys, st=stride: _write_index_k(
-                            bank, recs, keys, st
-                        ),
-                        donate_argnums=(0,),
-                    ),
-                    platforms=("tpu",),
-                )(
-                    jax.ShapeDtypeStruct((full_pages, rows_per_full, 128), jnp.int32),
-                    jax.ShapeDtypeStruct((64,), jnp.int32),
-                    jax.ShapeDtypeStruct((64, 128), jnp.bfloat16),
-                )
-                self.assertIn("func.func", exp_write_idx.mlir_module())
 
             # 2) CSA2 main KV publish (3D roots) & SparseCore gather (deep=False & True).
             for page_records in (256, 128):

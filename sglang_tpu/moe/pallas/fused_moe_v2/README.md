@@ -102,11 +102,11 @@ runs and unmeasured targets/shapes retain the general implementations.
 
 ## Module boundaries
 
-`push_fused_moe/host.py` builds dispatch segments and sorted rows; `plan_kernel.py`
+`push_fused_moe/host.py` builds dispatch segments and sorted rows; `plan_kernel_k512.py`
 optionally fuses table construction; `sc_dispatch.py` performs SparseCore
-pre-push; `tc_exchange.py` performs the optional TensorCore routing exchange.
+pre-push; `tc_exchange_k512.py` performs the optional TensorCore routing exchange.
 These implement different communication steps and are not copies of v2's
-activation all-gather. `push_fused_moe/kernel.py` and `push_fused_moe/layer.py` retain push's
+activation all-gather. `push_fused_moe/kernel.py` and `push_fused_moe/layer_k512.py` retain push's
 distinct buffer lifetime and scheduling logic, while reusing v2's FFN math,
 wire epilogue, payload format, slot mapping and combine builder.
 

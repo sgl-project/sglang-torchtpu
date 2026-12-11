@@ -15,9 +15,11 @@ Layouts (``memory_pool.DSV41TPUTokenToKVPool``):
   feature ``128 g + l``) plus FP32 per-record scales ``[R]``. Record
   ``full_loc // r``; one main page is ``256 // r`` records and its id is the
   full page id.
-- ``cos_sin``: the layer's FP32 ``[max_position, 64]`` ``[cos | sin]`` table,
-  ``sglang_tpu.dsv4.dsv4_memory_pool.get_or_build_cos_sin_cache(
-  layer.freqs_cis)``. Pass the attention layer's own table: compressed layers
+- ``cos_sin``: the layer's FP32 ``[cos | sin]`` table from
+  ``sglang_tpu.dsv4.dsv4_memory_pool``: plain ``[max_position, 64]``
+  (``get_or_build_cos_sin_cache``) or lane-packed
+  ``[ceil(max_position / 2), 128]`` (``get_or_build_rope_lane_table``). Pass
+  the attention layer's own table: compressed layers
   use the compressed YaRN RoPE, ratio-0 layers the main RoPE. RoPE pairs are
   interleaved (``2 i``, ``2 i + 1``) over the last 64 of the 512 features.
 
@@ -35,6 +37,7 @@ import jax
 import jax.numpy as jnp
 import torch
 
+from sglang_tpu.dsv4.rope import cos_sin_positions, cos_sin_rows
 from sglang_tpu.models.deepseek_v41.kernels.csa2.cache import (
     encode_csa2_kv,
     prepare_main_records,
@@ -46,7 +49,15 @@ from sglang_tpu.models.deepseek_v41.kernels.csa2.pipeline import (
     csa2_gather_chunk_size,
     csa2_pipeline,
 )
-from sglang_tpu.models.deepseek_v41.kernels.paged_swa import write_swa_pages
+from sglang_tpu.models.deepseek_v41.kernels.paged_swa import (
+    swa_publish_plan as _jax_swa_publish_plan,
+)
+from sglang_tpu.models.deepseek_v41.kernels.paged_swa import (
+    write_swa_pages,
+)
+from sglang_tpu.models.deepseek_v41.kernels.swa_page_copy import (
+    copy_swa_pages as _jax_copy_swa_pages,
+)
 from sglang_tpu.models.deepseek_v41.memory_pool import SWA_PAGE_TOKENS as SWA_PAGE_SIZE
 
 SWA_WINDOW = 128
@@ -101,6 +112,34 @@ def _publish_swa(pages: jax.Array, records: jax.Array, kv: jax.Array) -> jax.Arr
     return write_swa_pages(pages, records, kv)
 
 
+def _swa_plan(
+    pages: jax.Array, records: jax.Array
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    (plan,) = _jax_swa_publish_plan(pages, records)
+    return plan
+
+
+def _copy_swa_pages(pages: jax.Array, src: jax.Array, dst: jax.Array) -> jax.Array:
+    return _jax_copy_swa_pages(pages, src, dst)
+
+
+def _publish_swa_planned(
+    pages: jax.Array,
+    kv: jax.Array,
+    order: jax.Array,
+    even: jax.Array,
+    has_odd: jax.Array,
+    destinations: jax.Array,
+    masks: jax.Array,
+) -> jax.Array:
+    return write_swa_pages(
+        pages,
+        jnp.zeros(order.shape, jnp.int32),
+        kv,
+        plan=((order, even, has_odd, destinations, masks),),
+    )
+
+
 def _publish_main(
     words: jax.Array, scales: jax.Array, records: jax.Array, latent: jax.Array
 ) -> tuple[jax.Array, jax.Array]:
@@ -130,10 +169,13 @@ def _inverse_rope(cos_sin: jax.Array, positions: jax.Array) -> jax.Array:
 
     Q and K carry RoPE; out = conj(e^{i theta}) * o on each interleaved pair
     of the last 64 features. The first 64 of the 128 pass through.
+    A ``[T, 2, 128]`` ``cos_sin`` is this rotation already (``inverse_rope``,
+    which the backend builds once per forward).
     """
-    rows = jnp.take(
-        cos_sin, jnp.clip(positions, 0, cos_sin.shape[0] - 1), axis=0
-    ).astype(jnp.float32)
+    if cos_sin.ndim == 3:
+        return cos_sin.astype(jnp.float32)
+    clipped = jnp.clip(positions, 0, cos_sin_positions(cos_sin) - 1)
+    rows = cos_sin_rows(cos_sin, clipped).astype(jnp.float32)
     half = ROPE_DIM // 2
     tokens = positions.shape[0]
     cos = jnp.concatenate(
@@ -150,6 +192,59 @@ def _inverse_rope(cos_sin: jax.Array, positions: jax.Array) -> jax.Array:
 
 def _bq(tokens: int) -> int:
     return 6 if tokens <= 384 else 16
+
+
+_PACKED_LOGGED: set = set()
+# Under attention TP2 (32 local heads) the kernel's query block is 16 rows, not 8
+# (csa2: bq <= 128 // (4 * ceil(heads / 16))), which doubles its per-token scratch
+# ([4, bq, 512, 128] main KV words, [bq, 512, 512] FP8 KV). The packed form also
+# stages the RoPE rows and main scales ([T, 2, 128] + [T, 1, 512] FP32) in that
+# scratch, so a full-T call above this many rows exceeds the 32 MiB scoped VMEM
+# (attend_gathered: 32.07 MiB at 1024 rows, 33.27 MiB at 2048).
+# 64 heads (attention TP1) keep the packed form at every row count.
+_PACKED_MAX_ROWS_FEW_HEADS = 512
+
+
+def _packed_operands(call: str, rows: int, heads: int | None = None) -> bool:
+    """SGLANG_TPU_DSV41_CSA2_PACKED_OPERANDS, read when the bridges trace the kernel;
+    logs site=csa2_packed_operands once per (call, rows, used). ``heads``: a
+    full-T call with fewer than 64 heads above _PACKED_MAX_ROWS_FEW_HEADS rows
+    takes the unpacked form (bitwise the same result)."""
+    from sglang_tpu._logging import get_logger
+    from sglang_tpu.envs import envs
+
+    used = bool(envs.SGLANG_TPU_DSV41_CSA2_PACKED_OPERANDS.get())
+    if used and heads is not None and heads < 64 and rows > _PACKED_MAX_ROWS_FEW_HEADS:
+        used = False
+    key = (call, int(rows), used)
+    if key not in _PACKED_LOGGED:
+        _PACKED_LOGGED.add(key)
+        get_logger(__name__).info(
+            "[dsv41] site=csa2_packed_operands call=%s rows=%d used=%s", *key
+        )
+    return used
+
+
+_STREAM_LOGGED: set = set()
+
+
+def _stream_metadata(call: str, rows: int) -> bool:
+    """SGLANG_TPU_DSV41_CSA2_MAX_RESIDENT_ROWS, read when attend_gathered traces
+    the kernel: stream the metadata of launches above that many rows. Only that
+    launch needs it (SWA-only and 128-row pipeline chunks fit at 4096 rows).
+    Logs site=csa2_stream_metadata once per (call, rows, used)."""
+    from sglang_tpu._logging import get_logger
+    from sglang_tpu.envs import envs
+
+    limit = int(envs.SGLANG_TPU_DSV41_CSA2_MAX_RESIDENT_ROWS.get())
+    used = 0 < limit < rows
+    key = (call, int(rows), used)
+    if key not in _STREAM_LOGGED:
+        _STREAM_LOGGED.add(key)
+        get_logger(__name__).info(
+            "[dsv41] site=csa2_stream_metadata call=%s rows=%d used=%s", *key
+        )
+    return used
 
 
 def _attend_swa(
@@ -175,6 +270,7 @@ def _attend_swa(
         swa_metadata=metadata,
         scale=scale,
         bq=_bq(q.shape[0]),
+        packed_operands=_packed_operands("swa", q.shape[0]),
     )
 
 
@@ -203,43 +299,8 @@ def _attend_swa_non_causal(
         swa_bounds=bounds,
         scale=scale,
         bq=_bq(q.shape[0]),
+        packed_operands=_packed_operands("swa_non_causal", q.shape[0]),
     )
-
-
-def _attend_main(
-    q: jax.Array,
-    words: jax.Array,
-    scales: jax.Array,
-    selected: jax.Array,
-    main_pages: jax.Array,
-    swa: jax.Array,
-    starts: jax.Array,
-    positions: jax.Array,
-    sink: jax.Array,
-    cos_sin: jax.Array,
-    metadata: jax.Array,
-    main_page_records: int,
-    compress_ratio: int,
-    scale: float,
-) -> jax.Array:
-    """SWA window plus the selected compressed records of each token."""
-    output, _, _, _ = _gather_attend_main(
-        q,
-        words,
-        scales,
-        selected,
-        main_pages,
-        swa,
-        starts,
-        positions,
-        sink,
-        cos_sin,
-        metadata,
-        main_page_records,
-        compress_ratio,
-        scale,
-    )
-    return output
 
 
 def _gather_attend_main(
@@ -257,8 +318,14 @@ def _gather_attend_main(
     main_page_records: int,
     compress_ratio: int,
     scale: float,
+    extend_tiling: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """``_attend_main`` that also returns the gathered (words, scales, counts)."""
+    """``_attend_main`` that also returns the gathered (words, scales, counts).
+
+    ``extend_tiling``: the extend configuration (query block 16, one SparseCore
+    gather chunk up to 512 rows) at any row count. Decoder-replay tails (128 /
+    256 rows) take it: the verify-tuned configuration below 385 rows (query
+    block 6, 96-row gather chunks) halted the chip under prefill tails."""
     # As the epic caller: ids at or past the token's compressed length are
     # invalid. Selections must still form a valid prefix per row.
     lengths = (positions + 1) // compress_ratio
@@ -283,11 +350,16 @@ def _gather_attend_main(
         metadata,
         None,
         counts,
-        chunk_size=csa2_gather_chunk_size(q.shape[0]),
-        bq=_bq(q.shape[0]),
+        chunk_size=(
+            q.shape[0]
+            if extend_tiling and q.shape[0] <= 512
+            else csa2_gather_chunk_size(q.shape[0], q.shape[1])
+        ),
+        bq=16 if extend_tiling else _bq(q.shape[0]),
         scale=scale,
         compress_ratio=compress_ratio,
         deep_gather=True,
+        packed_operands=_packed_operands("gather_main", q.shape[0]),
     )
     return output, gathered_words, gathered_scales, counts
 
@@ -321,7 +393,80 @@ def _attend_gathered(
         scale=scale,
         compress_ratio=compress_ratio,
         bq=_bq(q.shape[0]),
+        packed_operands=_packed_operands("gathered", q.shape[0], q.shape[1]),
+        stream_metadata=_stream_metadata("gathered", q.shape[0]),
     )
+
+
+def _attend_main(
+    q: jax.Array,
+    words: jax.Array,
+    scales: jax.Array,
+    selected: jax.Array,
+    main_pages: jax.Array,
+    swa: jax.Array,
+    starts: jax.Array,
+    positions: jax.Array,
+    sink: jax.Array,
+    cos_sin: jax.Array,
+    metadata: jax.Array,
+    main_page_records: int,
+    compress_ratio: int,
+    scale: float,
+) -> jax.Array:
+    """SWA window plus the selected compressed records of each token."""
+    return _gather_attend_main(
+        q,
+        words,
+        scales,
+        selected,
+        main_pages,
+        swa,
+        starts,
+        positions,
+        sink,
+        cos_sin,
+        metadata,
+        main_page_records,
+        compress_ratio,
+        scale,
+    )[0]
+
+
+def _attend_main_extend(
+    q: jax.Array,
+    words: jax.Array,
+    scales: jax.Array,
+    selected: jax.Array,
+    main_pages: jax.Array,
+    swa: jax.Array,
+    starts: jax.Array,
+    positions: jax.Array,
+    sink: jax.Array,
+    cos_sin: jax.Array,
+    metadata: jax.Array,
+    main_page_records: int,
+    compress_ratio: int,
+    scale: float,
+) -> jax.Array:
+    """``_attend_main`` with the extend tiling (decoder-replay tails)."""
+    return _gather_attend_main(
+        q,
+        words,
+        scales,
+        selected,
+        main_pages,
+        swa,
+        starts,
+        positions,
+        sink,
+        cos_sin,
+        metadata,
+        main_page_records,
+        compress_ratio,
+        scale,
+        extend_tiling=True,
+    )[0]
 
 
 # =============================================================================
@@ -347,12 +492,35 @@ def _fake_publish_swa(pages, records, kv):
     return torch.empty_like(pages)
 
 
+def _fake_swa_plan(pages, records):
+    n = records.shape[0]
+    return (
+        records.new_empty((n,)),
+        records.new_empty((n,), dtype=torch.bool),
+        records.new_empty((n,), dtype=torch.bool),
+        records.new_empty((n,)),
+        records.new_empty((n,)),
+    )
+
+
+def _fake_copy_swa_pages(pages, src, dst):
+    return torch.empty_like(pages)
+
+
+def _fake_publish_swa_planned(pages, *args):
+    return torch.empty_like(pages)
+
+
 def _fake_publish_main(words, scales, records, latent):
     return torch.empty_like(words), torch.empty_like(scales)
 
 
 def _fake_write_rows(rows, *args):
     return torch.empty_like(rows)
+
+
+def _fake_inverse_rope(cos_sin, positions):
+    return cos_sin.new_empty((positions.shape[0], 2, 128), dtype=torch.float32)
 
 
 def _fake_attend(q, *args):
@@ -374,11 +542,16 @@ _DEFINITIONS = {
     "swa_metadata": (_swa_metadata, _fake_swa_metadata, ()),
     "swa_metadata_non_causal": (_swa_metadata_non_causal, _fake_swa_metadata, ()),
     "publish_swa": (_publish_swa, _fake_publish_swa, (0,)),
+    "swa_plan": (_swa_plan, _fake_swa_plan, ()),
+    "publish_swa_planned": (_publish_swa_planned, _fake_publish_swa_planned, (0,)),
+    "copy_swa_pages": (_copy_swa_pages, _fake_copy_swa_pages, (0,)),
     "publish_main": (_publish_main, _fake_publish_main, (0, 1)),
     "write_rows": (_write_rows, _fake_write_rows, (0,)),
     "attend_swa": (_attend_swa, _fake_attend, ()),
     "attend_swa_non_causal": (_attend_swa_non_causal, _fake_attend, ()),
+    "inverse_rope": (_inverse_rope, _fake_inverse_rope, ()),
     "attend_main": (_attend_main, _fake_attend, ()),
+    "attend_main_extend": (_attend_main_extend, _fake_attend, ()),
     "gather_attend_main": (_gather_attend_main, _fake_gather_attend, ()),
     "attend_gathered": (_attend_gathered, _fake_attend, ()),
 }
@@ -452,6 +625,30 @@ def publish_swa(
     return _op("publish_swa")(pages, _i32(records), kv.reshape(-1, HEAD_DIM))
 
 
+def swa_plan(pages: torch.Tensor, records: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    """The value-independent part of ``publish_swa(pages, records, ...)``.
+
+    Only ``pages``' shape is read. Valid for every same-shaped pages buffer the
+    same ``records`` are published into (the layers of one forward)."""
+    return tuple(_op("swa_plan")(pages, _i32(records)))
+
+
+def publish_swa_planned(
+    pages: torch.Tensor, plan: tuple[torch.Tensor, ...], kv: torch.Tensor
+) -> torch.Tensor:
+    """``publish_swa`` with the records' ``swa_plan``; writes the same pool."""
+    return _op("publish_swa_planned")(pages, kv.reshape(-1, HEAD_DIM), *plan)
+
+
+def copy_swa_pages(
+    pages: torch.Tensor, src: torch.Tensor, dst: torch.Tensor
+) -> torch.Tensor:
+    """``pages[dst[i]] = pages[src[i]]`` for ``src[i] >= 0``, whole 64-token pages
+    (request-window page moves). Valid sources and destinations are disjoint.
+    Returns the new ``pages``; the caller does ``pages.copy_(...)``."""
+    return _op("copy_swa_pages")(pages, _i32(src), _i32(dst))
+
+
 def publish_main(
     words: torch.Tensor,
     scales: torch.Tensor,
@@ -477,6 +674,12 @@ def write_rows(
     return _op("write_rows")(rows, _i32(slots), values, after)
 
 
+def inverse_rope(cos_sin: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    """CSA2's ``[T, 2, 128]`` inverse-RoPE rotation at ``positions``; passed as
+    ``cos_sin`` to the attention ops, which then use it as is."""
+    return _op("inverse_rope")(cos_sin, _i32(positions))
+
+
 def attention(
     q: torch.Tensor,
     swa_pages: torch.Tensor,
@@ -492,6 +695,7 @@ def attention(
         tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int] | None
     ) = None,
     keep_gathered: bool = False,
+    extend_tiling: bool = False,
 ):
     """CSA2 attention; returns ``[T, H, 512]`` BF16 with inverse RoPE applied.
 
@@ -511,15 +715,29 @@ def attention(
 
     ``keep_gathered`` (with ``main``) returns ``(out, (words, scales, counts))``,
     the gathered main KV that ``attention_gathered`` reuses.
+
+    ``extend_tiling`` (with ``main``) runs the extend tiling at any row count
+    (decoder-replay tails); see ``_gather_attend_main``.
     """
     if not q.shape[0]:
         return torch.empty_like(q)
-    if cos_sin.dim() != 2 or cos_sin.shape[1] != ROPE_DIM:
-        raise ValueError(f"cos_sin must be [max_position, {ROPE_DIM}]")
+    table = cos_sin.dim() == 2 and cos_sin.shape[1] in (ROPE_DIM, 2 * ROPE_DIM)
+    # The backend passes ``inverse_rope``'s rotation at these positions; other
+    # callers may pass the table.
+    rotation = tuple(cos_sin.shape) == (positions.shape[0], 2, 128)
+    if not (table or rotation):
+        raise ValueError(
+            f"cos_sin must be [max_position, {ROPE_DIM}], lane-packed "
+            f"[ceil(max_position / 2), {2 * ROPE_DIM}], or inverse_rope's "
+            f"[{positions.shape[0]}, 2, 128] at these positions; got "
+            f"{tuple(cos_sin.shape)}"
+        )
     if swa_bounds is not None and main is not None:
         raise ValueError("non-causal SWA bounds serve ratio-0 layers without main KV")
     if keep_gathered and main is None:
         raise ValueError("keep_gathered needs main KV")
+    if keep_gathered and extend_tiling:
+        raise ValueError("keep_gathered runs the default tiling only")
     cos_sin = cos_sin.float()
     common = (_i32(query_start_loc), _i32(positions), sink.float(), cos_sin)
     if swa_bounds is not None:
@@ -547,7 +765,7 @@ def attention(
         float(scale),
     )
     if not keep_gathered:
-        return _op("attend_main")(*args)
+        return _op("attend_main_extend" if extend_tiling else "attend_main")(*args)
     out, gathered_words, gathered_scales, counts = _op("gather_attend_main")(*args)
     return out, (gathered_words, gathered_scales, counts)
 

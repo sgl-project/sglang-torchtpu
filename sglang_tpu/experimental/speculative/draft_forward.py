@@ -16,6 +16,11 @@ from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
+from sglang_tpu.experimental.speculative import host_input_memo
+from sglang_tpu.experimental.speculative.host_verify_rows import (
+    HostVerifyRows,
+    record_host_rows,
+)
 from sglang_tpu.experimental.speculative.spec_types import (
     DraftBlockInputs,
     TpuSpecVerifyInput,
@@ -55,6 +60,8 @@ def forward_draft_rows(
     spec_info: DFlashVerifyInput,
     capture_hidden_mode: CaptureHiddenMode,
     publish_dsa_topk: bool = False,
+    host_rows: HostVerifyRows | None = None,
+    step_start_carry: tuple | None = None,
 ) -> LogitsProcessorOutput:
     """Draft forward of width rows per request, offset rows past seq_lens, at the batch bucket.
 
@@ -95,8 +102,7 @@ def forward_draft_rows(
         # Pallas RPA plans the draft rows as an extend from host lengths.
         extend_prefix_lens=inputs.extend_prefix_lens,
         extend_seq_lens=inputs.extend_seq_lens,
-        extend_prefix_lens_cpu=(verify_input.seq_lens_cpu + offset).tolist()
-        + [0] * num_pad,
+        extend_prefix_lens_cpu=_prefix_lens(verify_input, offset) + [0] * num_pad,
         extend_seq_lens_cpu=[width] * bs + [0] * num_pad,
         extend_num_tokens=num_live_tokens,
         # Only the local field, as in the warmup batch: direct_compile pins
@@ -107,6 +113,11 @@ def forward_draft_rows(
         # spec_info.dsa_topk_indices (IndexTopKShareState.publish).
         reuse_dsa_topk_indices=publish_dsa_topk,
     )
+    record_host_rows(forward_batch, host_rows)
+    if step_start_carry is not None:
+        # SGLANG_TPU_DSV41_STEP_START_IN_DRAFT: the attention backend's draft
+        # metadata takes it (deferred rows); the draft program expands it.
+        forward_batch.tpu_step_start = step_start_carry
     set_bucket_dp_metadata(
         forward_batch,
         runner=draft_runner,
@@ -117,3 +128,10 @@ def forward_draft_rows(
     # Dynamo guards grad mode; the TPU warmup traced under no_grad.
     with torch.no_grad():
         return draft_runner.forward(forward_batch).logits_output
+
+
+def _prefix_lens(verify_input: TpuSpecVerifyInput, offset: int) -> list[int]:
+    memoized = host_input_memo.prefix_lens(verify_input, offset)
+    if memoized is not None:
+        return memoized
+    return (verify_input.seq_lens_cpu + offset).tolist()

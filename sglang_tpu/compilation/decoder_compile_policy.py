@@ -54,7 +54,7 @@ from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils.common import round_up
 from sglang_tpu._logging import get_logger
-from sglang_tpu.compilation import aot_fast_runtime_wrapper
+from sglang_tpu.compilation import aot_fast_runtime_wrapper, host_input_mirror
 from sglang_tpu.compilation.attention_rank_inputs import (
     get_attention_rank_tensors,
     use_attention_rank_tensors,
@@ -89,6 +89,7 @@ from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
 from sglang_tpu.host_padding import (
     ordinary_compiled_forward,
 )
+from sglang_tpu.host_upload import upload
 from sglang_tpu.pp_wave import num_relayed_aux_slots, pp_transfer_hidden_size
 
 logger = get_logger(__name__)
@@ -140,6 +141,8 @@ _COMPILE_BAR_FORMAT = (
 # XLA TopK has a static output width. Warm the physically qualified serving
 # width so the common candidate path does not compile on its first request.
 _DISTRIBUTED_TOP_K_WARMUP_K = 50
+# Arbitrary bound; a server holds one entry per (field, token bucket) in use.
+_MAX_DP_COUNT_TENSORS = 64
 
 
 def _moe_topk_extra_tensor_attrs(model: torch.nn.Module) -> tuple[str, ...]:
@@ -399,14 +402,18 @@ class _DummyForwardBatchFields(msgspec.Struct, frozen=True):
         device: str | torch.device,
         slot: int,
         out_cache_loc_dtype: torch.dtype,
+        int_dtype: torch.dtype = torch.int64,
     ) -> _DummyForwardBatchFields:
-        """Reserved-slot layout for DECODE / EXTEND / TARGET_VERIFY."""
-        input_ids = torch.zeros(num_tokens, dtype=torch.int64, device=device)
+        """Reserved-slot layout for DECODE / EXTEND / TARGET_VERIFY.
+
+        int_dtype: the device input ids, positions and seq lens (int32 for a
+        spec verify under SGLANG_TPU_DSV41_EAGER_INT32_INPUTS)."""
+        input_ids = torch.zeros(num_tokens, dtype=int_dtype, device=device)
         input_ids[:bs] = 1
-        seq_lens = torch.ones(bs, dtype=torch.int64, device=device)
+        seq_lens = torch.ones(bs, dtype=int_dtype, device=device)
         return cls(
             input_ids=input_ids,
-            positions=torch.zeros(num_tokens, dtype=torch.int64, device=device),
+            positions=torch.zeros(num_tokens, dtype=int_dtype, device=device),
             out_cache_loc=torch.full(
                 (num_tokens,), slot, dtype=out_cache_loc_dtype, device=device
             ),
@@ -531,12 +538,56 @@ class EagerLogitsCase(msgspec.Struct, frozen=True):
     spec_info: SpecInput | None = None
 
 
+def dummy_mrope_positions(positions: torch.Tensor, mode: ForwardMode) -> torch.Tensor:
+    """A dummy batch's MROPE positions [3, num_tokens], built as serving builds them
+    (strides included, so Dynamo does not guard-miss after precompile)."""
+    if mode.is_target_verify():
+        # torch_tpu fuses the eager ops before a compiled call into one program;
+        # mirror ForwardBatch.compute_spec_mrope_positions so verify reuses it.
+        return positions.to(torch.int64).flatten().unsqueeze(0).repeat(3, 1)
+    return positions.unsqueeze(0).expand(3, -1).contiguous()
+
+
+def derive_local_num_token_non_padded(batch: ForwardBatch) -> None:
+    """The LOCAL num_token_non_padded from the global count, with the sharding
+    ModelRunner._prepare_eager_forward_batch derives it with."""
+    from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
+    from sglang.srt.layers.cp.utils import is_mla_cp_enabled
+
+    batch.set_local_num_token_non_padded(
+        sharded=(
+            batch.attn_tp_sequence_sharded
+            and not is_dsa_enable_prefill_cp()
+            and not is_mla_cp_enabled()
+        ),
+    )
+
+
+def _record_device_slots(forward_batch: ForwardBatch) -> None:
+    """Record ``req_pool_indices_cpu`` as the host copy of slots already on the device."""
+    device_value = forward_batch.req_pool_indices
+    host = forward_batch.req_pool_indices_cpu
+    if (
+        isinstance(device_value, torch.Tensor)
+        and device_value.device.type != "cpu"
+        and isinstance(host, torch.Tensor)
+        and host.device.type == "cpu"
+        and host.shape == device_value.shape
+        and host_input_mirror.host_copy(forward_batch, "req_pool_indices") is None
+    ):
+        host_input_mirror.record_upload(
+            forward_batch, "req_pool_indices", host, device_value
+        )
+
+
 class DecoderTpuCompilePolicy(DecoderCompilePolicy):
     """Compile, pad, unpad, and precompile one decoder boundary."""
 
     # Drop model tensors a specialization never reads from its direct_compile
     # inputs (e.g. host-resident tables read only outside the graph).
     direct_compile_prune_unused_inputs = False
+    # direct_compile(bake_constants=...): model tensors held as graph constants.
+    direct_compile_bake_constants = None
 
     model_runner: ModelRunner
     platform = "tpu"
@@ -554,6 +605,10 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         attn_tp_size: int,
         cp_align_size: int,
     ) -> tuple[list[int], list[int]]:
+        # The DSV4.1 TP8 layout runs replicated rows on every rank: no TP alignment.
+        from sglang_tpu.attn_tp_runtime import attn_tp_request_align
+
+        attn_tp_size = attn_tp_request_align(attn_tp_size)
         (
             global_num_tokens,
             global_num_tokens_for_logprob,
@@ -608,6 +663,17 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         # Variant tags actually warmed, so precompile() can tell a family that
         # was compiled from one an override dropped.
         self._compiled_extend_variants: set[str] = set()
+        # (field, counts) -> device counts (SGLANG_TPU_DP_COUNT_CACHE).
+        self._dp_counts: dict[tuple, torch.Tensor] = {}
+        if model_runner is not None and not getattr(
+            model_runner, "is_draft_worker", False
+        ):
+            # The sampler's extend sample cut is process state: every target
+            # policy starts it off; a model policy that validated its deployment
+            # turns it on (DeepSeek-V4.1, SGLANG_TPU_DSV41_EXTEND_SAMPLE_CUT).
+            from sglang_tpu.sampler import set_extend_sample_cut
+
+            set_extend_sample_cut(False)
 
     @property
     def _cp_strategy(self) -> Any:
@@ -959,9 +1025,12 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         )
 
     def _direct_compile(
-        self, fn: Callable[..., Any]
+        self, fn: Callable[..., Any], *, name: str | None = None
     ) -> tuple[Callable[..., Any], Callable[..., PendingCall]]:
-        """Compile directly through TorchTPU without Dynamo or AOTAutograd."""
+        """Compile directly through TorchTPU without Dynamo or AOTAutograd.
+
+        ``name`` names the compilation boundary (default: the policy's); a
+        policy compiling more than one graph per forward gives each its own."""
         from sglang_tpu.compilation.direct_compile import (
             direct_compile,
         )
@@ -996,7 +1065,7 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         compiled = direct_compile(
             trace_forward,
             specialization_key=self._direct_compile_specialization_key,
-            name=self.name,
+            name=name or self.name,
             spmd_safe=self.spmd_safe,
             # Subgroup rank inputs require the recipe's SPMD safety contract.
             lift_rank=(
@@ -1012,6 +1081,7 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             kv_pool=self.get_direct_compile_kv_pool(),
             ignored_argnames=self._ignored_argnames(),
             prune_unused_inputs=self.direct_compile_prune_unused_inputs,
+            bake_constants=self.direct_compile_bake_constants,
         )
 
         @functools.wraps(fn)
@@ -1234,6 +1304,13 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             LogitsOutputMode.FULL_VOCAB,
         )
 
+    def _materialize_warmup_inputs(self, forward_batch: ForwardBatch) -> None:
+        """Precompile's dummy batch fields, before its prep runs. None by default."""
+
+    def _replay_warmup_derivations(self, forward_batch: ForwardBatch) -> None:
+        """Rebuild the fields serving derives right before the prep (after its DP
+        metadata), from precompile's materialized dummy fields. None by default."""
+
     def prepare_forward_batch(self, forward_batch: ForwardBatch) -> None:
         """Bucket a normal or target forward before attention planning."""
         assert self.t_bucketer is not None
@@ -1327,16 +1404,20 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         ):
             value = getattr(forward_batch, name, None)
             if isinstance(value, torch.Tensor) and value.device.type == "cpu":
-                setattr(
-                    forward_batch,
-                    name,
-                    value.to(self.model_runner.device, non_blocking=True),
-                )
+                self._upload_field(forward_batch, name, value)
+        _record_device_slots(forward_batch)
+
+    def _upload_field(
+        self, forward_batch: ForwardBatch, name: str, value: torch.Tensor
+    ) -> None:
+        """Upload one host field; keep its host copy for the attention metadata."""
+        uploaded = value.to(self.model_runner.device, non_blocking=True)
+        setattr(forward_batch, name, uploaded)
+        host_input_mirror.record_upload(forward_batch, name, value, uploaded)
 
     def _upload_host_padded_inputs(self, forward_batch: ForwardBatch) -> None:
         """HOST_PADDED inputs were padded on host above; upload them at the bucket shape."""
-        sampling_info = forward_batch.sampling_info
-        if sampling_info is None or not is_host_padded(sampling_info):
+        if not self._is_host_padded_batch(forward_batch):
             return
         # DP attention's bucket metadata is built on input_ids' (host) device too.
         for name in (*_TOKEN_FIELDS, *_BS_FIELDS, *_DP_COUNT_FIELDS):
@@ -1344,11 +1425,12 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
                 continue
             value = getattr(forward_batch, name, None)
             if isinstance(value, torch.Tensor) and value.device.type == "cpu":
-                setattr(
-                    forward_batch,
-                    name,
-                    value.to(self.model_runner.device, non_blocking=True),
-                )
+                self._upload_field(forward_batch, name, value)
+
+    def _is_host_padded_batch(self, forward_batch: ForwardBatch) -> bool:
+        """Whether this batch's host fields were padded on the host for upload."""
+        sampling_info = forward_batch.sampling_info
+        return sampling_info is not None and is_host_padded(sampling_info)
 
     def _cp_batch_active(self, forward_batch: ForwardBatch) -> bool:
         """Whether this extend batch runs the context-parallel program."""
@@ -1403,9 +1485,17 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         forward_batch.forward_mode = ForwardMode.DECODE
         # Scheduler idle locations are int64; active decode and warmup use
         # the allocator dtype. Normalize before padding materializes KV slots.
-        forward_batch.out_cache_loc = forward_batch.out_cache_loc.to(
-            dtype=self._dummy_out_cache_loc_dtype(ForwardMode.DECODE)
-        )
+        loc = forward_batch.out_cache_loc
+        dtype = self._dummy_out_cache_loc_dtype(ForwardMode.DECODE)
+        if loc.dtype != dtype:
+            # An idle batch's locations are empty: allocate them in the target
+            # dtype rather than cast, which compiles an s32[0] device program the
+            # first time a server relabels an idle rank.
+            forward_batch.out_cache_loc = (
+                torch.empty((0,), dtype=dtype, device=loc.device)
+                if loc.numel() == 0
+                else loc.to(dtype=dtype)
+            )
         self._match_busiest_dp_decode_rows(forward_batch)
 
     def _match_busiest_dp_decode_rows(self, forward_batch: ForwardBatch) -> None:
@@ -1474,7 +1564,7 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         if forward_batch.seq_lens.shape[0] != 0:
             return False
 
-        device = forward_batch.seq_lens.device
+        device = self._dp_idle_extend_device(forward_batch)
         seq_dtype = forward_batch.seq_lens.dtype
         forward_batch.extend_num_tokens = num_tokens
         forward_batch.extend_seq_lens = torch.tensor(
@@ -1518,6 +1608,10 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             if isinstance(forward_batch.req_pool_indices_cpu, torch.Tensor):
                 forward_batch.req_pool_indices_cpu = torch.zeros(1, dtype=pool_dtype)
         return True
+
+    def _dp_idle_extend_device(self, forward_batch: ForwardBatch) -> torch.device:
+        """Where materialize_dp_idle_extend builds the dummy request's tensors."""
+        return forward_batch.seq_lens.device
 
     def set_recompilation_checker(self, checker: Any, model_label: str = "") -> None:
         """Forward serving-time recompilation checks to the installed shim."""
@@ -1617,6 +1711,11 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         """Every input signature serving hands the extend graph, for each warmup grid."""
         return self._extend_input_variants()
 
+    def _extend_serving_variants_at(self, num_tokens: int) -> tuple[str, ...]:
+        """The serving variants warmed at one token bucket (all of them unless a
+        model drops some at large buckets)."""
+        return self._extend_serving_variants()
+
     def _extend_cp_compile_items(self) -> list[tuple[int, int, ForwardMode, str, Any]]:
         """Warmup items of the context-parallel extend family.
 
@@ -1643,8 +1742,16 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             )
 
         compile_items = [
-            (num_tokens, bs, mode, "plain", logits_output_mode)
+            (num_tokens, bs, mode, variant, logits_output_mode)
             for num_tokens, bs, mode in compile_cases
+            # Every serving input signature ("plain" unless a model adds some).
+            # Mixed steps take the plain signature (decoder replay variants are
+            # pure extends only).
+            for variant in (
+                self._extend_serving_variants_at(num_tokens)
+                if mode == ForwardMode.EXTEND
+                else ("plain",)
+            )
             for logits_output_mode in self._warmup_logits_output_modes(bs)
         ]
         cp_items = self._extend_cp_compile_items()
@@ -1848,11 +1955,15 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         attn_backend: Any | None = None,
         profile_prefix: int | None = None,
         publish_dsa_topk: bool = False,
+        batch_attrs: dict | None = None,
     ) -> PendingCall | float | None:
         """Run one warmup, defer async execution, or time synchronous profiling.
 
         publish_dsa_topk traces a draft forward that leaves its DSA top-k in
-        spec_info (forward_draft_rows' flag of the same name).
+        spec_info (forward_draft_rows' flag of the same name). batch_attrs: extra
+        attributes set on the warmup batch before its attention metadata is
+        built, as serving sets them (e.g. SGLANG_TPU_DSV41_STEP_START_IN_DRAFT's
+        tpu_step_start / tpu_rows_in_trace).
         """
         self._compiled_extend_variants.add(variant)
         args, kwargs = self._make_warmup_inputs(
@@ -1892,6 +2003,15 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             else:
                 raise ValueError(f"Invalid warmup logits mode: {logits_output_mode}")
         self._seed_dummy_req_to_token(forward_batch)
+        # The prep may rebind the batch's tokens and positions (host padding uploads
+        # new tensors); the forward then takes the batch's, as serving's does.
+        binds_inputs = (
+            "forward_batch" not in kwargs
+            and len(args) >= 3
+            and args[0] is forward_batch.input_ids
+            and args[1] is forward_batch.positions
+        )
+        self._materialize_warmup_inputs(forward_batch)
 
         model = self.model_runner.model
         # Set the DP metadata before the pad shim runs, just like serving does,
@@ -1899,9 +2019,14 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         # precompile traces a different graph.
         if is_dp_attention_enabled():
             self.set_dp_attention_metadata(forward_batch, num_tokens, bs, mode)
+        self._replay_warmup_derivations(forward_batch)
         model.prepare_forward_batch(forward_batch)
+        if binds_inputs:
+            args = (forward_batch.input_ids, forward_batch.positions, *args[2:])
         forward_batch.logits_output_mode = logits_output_mode
 
+        for name, value in (batch_attrs or {}).items():
+            setattr(forward_batch, name, value)
         forward_attn_backend = attn_backend or self.model_runner.attn_backend
         forward_attn_backend.init_forward_metadata(forward_batch)
 
@@ -1982,19 +2107,51 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         # Draft scopes narrow attention-DP to one but retain the target's
         # gathered token counts. Match that gather, not the local topology.
         dp_size = dp_gather_width()
-        device = self.model_runner.device
         global_num_tokens = [num_tokens] * dp_size
         forward_batch.dp_padding_mode = DpPaddingMode.MAX_LEN
         forward_batch.is_extend_in_batch = mode == ForwardMode.EXTEND
         forward_batch.global_num_tokens_cpu = list(global_num_tokens)
         forward_batch.original_global_num_tokens_cpu = list(global_num_tokens)
-        forward_batch.global_num_tokens_gpu = torch.tensor(
-            global_num_tokens, dtype=torch.int64, device=device
+        forward_batch.global_num_tokens_gpu = self._dp_count_tensor(
+            "tokens", global_num_tokens
         )
         forward_batch.global_num_tokens_for_logprob_cpu = [bs] * dp_size
-        forward_batch.global_num_tokens_for_logprob_gpu = torch.tensor(
-            [bs] * dp_size, dtype=torch.int64, device=device
+        forward_batch.global_num_tokens_for_logprob_gpu = self._dp_count_tensor(
+            "logprob", [bs] * dp_size
         )
+
+    def _dp_count_tensor(self, field: str, counts: list[int]) -> torch.Tensor:
+        """``counts`` on the device without waiting for the dispatched programs.
+
+        torch.tensor(list, device=TPU) blocks the host until the device finishes
+        the programs already dispatched, so every spec step's draft and verify
+        preparation waited here for the previous program.
+
+        prepare_mlp_sync_batch writes the counts in place; at this uniform MAX_LEN
+        bucket, without attention TP/CP alignment, it writes the same values, so
+        SGLANG_TPU_DP_COUNT_CACHE keeps one tensor per (field, counts). Per field:
+        one tensor passed as both counts would trip the tracer's alias guard.
+        The DSV4.1 TP8 layout aligns nothing (attn_tp_request_align() == 1), so
+        the cache stays valid there too."""
+        from sglang_tpu.attn_tp_runtime import attn_tp_request_align
+
+        parallel = get_parallel()
+        if (
+            not tpu_envs.SGLANG_TPU_DP_COUNT_CACHE.get()
+            or attn_tp_request_align(parallel.attn_tp_size) != 1
+            or parallel.attn_cp_size != 1
+        ):
+            return self._upload_dp_counts(counts)
+        key = (field, tuple(counts))
+        tensor = self._dp_counts.get(key)
+        if tensor is None:
+            if len(self._dp_counts) >= _MAX_DP_COUNT_TENSORS:
+                self._dp_counts.clear()
+            tensor = self._dp_counts[key] = self._upload_dp_counts(counts)
+        return tensor
+
+    def _upload_dp_counts(self, counts: list[int]) -> torch.Tensor:
+        return upload(torch.tensor(counts, dtype=torch.int64), self.model_runner.device)
 
     def _dummy_kv_slot(self) -> int:
         """KV-pool slot for dummy ``req_pool_indices``/``out_cache_loc``."""
@@ -2069,15 +2226,11 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
     ) -> ForwardBatch:
         # MROPE runtime positions are real [3, num_tokens] tensors. Keep strides
         # identical here so Dynamo does not guard-miss after precompile.
-        mrope_positions = None
-        if self._model_is_mrope and mode.is_target_verify():
-            # torch_tpu fuses the eager ops before a compiled call into one program;
-            # mirror ForwardBatch.compute_spec_mrope_positions so verify reuses it.
-            mrope_positions = (
-                layout.positions.to(torch.int64).flatten().unsqueeze(0).repeat(3, 1)
-            )
-        elif self._model_is_mrope:
-            mrope_positions = layout.positions.unsqueeze(0).expand(3, -1).contiguous()
+        mrope_positions = (
+            dummy_mrope_positions(layout.positions, mode)
+            if self._model_is_mrope
+            else None
+        )
 
         sampling_info = (
             self._make_top_k_warmup_sampling_info(bs) if spec_info is None else None
@@ -2118,21 +2271,12 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         if enable_num_token_non_padded():
             # Serving sets these in init_new and ModelRunner.forward; the MoE
             # path guards on the field being present, so warmup must carry it.
-            from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
-            from sglang.srt.layers.cp.utils import is_mla_cp_enabled
-
             num_tokens = int(layout.input_ids.shape[0])
             batch.global_num_token_non_padded = torch.tensor(
                 num_tokens, dtype=torch.int32, device=layout.input_ids.device
             )
             batch.global_num_token_non_padded_cpu = num_tokens
-            batch.set_local_num_token_non_padded(
-                sharded=(
-                    batch.attn_tp_sequence_sharded
-                    and not is_dsa_enable_prefill_cp()
-                    and not is_mla_cp_enabled()
-                ),
-            )
+            derive_local_num_token_non_padded(batch)
         return batch
 
     def _add_dummy_mamba_tracking(
@@ -2235,7 +2379,12 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             device=device,
             slot=self._dummy_kv_slot(),
             out_cache_loc_dtype=self._dummy_out_cache_loc_dtype(mode),
+            int_dtype=self._dummy_spec_int_dtype(mode),
         )
+
+    def _dummy_spec_int_dtype(self, mode: ForwardMode) -> torch.dtype:
+        """Dtype of the dummy batch's device input ids, positions and seq lens."""
+        return torch.int64
 
 
 class Qwen3VLDecoderTpuCompilePolicy(DecoderTpuCompilePolicy):

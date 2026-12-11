@@ -168,16 +168,7 @@ class EPLocalRunaiModelStreamerLoader(RunaiModelStreamerLoader):
 
         with SafetensorsStreamer() as streamer:
             shard_of = self._shard_of_names(streamer, files)
-            plan = (
-                None
-                if shard_of is None
-                else plan_expert_fetch(
-                    shard_of,
-                    self._expert_range,
-                    layer_experts=self._layer_experts,
-                    layer_of=self._expert_layer_id,
-                )
-            )
+            plan = None if shard_of is None else self._plan_expert_fetch(shard_of)
             streamed, extra = (
                 (None, iter(()))
                 if plan is None
@@ -213,6 +204,17 @@ class EPLocalRunaiModelStreamerLoader(RunaiModelStreamerLoader):
                 "streams whole shards."
             )
         yield from extra
+
+    def _plan_expert_fetch(self, shard_of: Mapping[str, str]) -> ExpertFetchPlan:
+        """The routed-expert tensors this rank reads (per layer under expert
+        location metadata, see ``_expert_layer_id``); a model loader may
+        override."""
+        return plan_expert_fetch(
+            shard_of,
+            self._expert_range,
+            layer_experts=self._layer_experts,
+            layer_of=self._expert_layer_id,
+        )
 
     def _split_kept(
         self, *, kept: frozenset[str], shard_of: Mapping[str, str]

@@ -234,13 +234,16 @@ class TestExperimentalSpecHooks(CustomTestCase):
         worker._tp_sync = MagicMock()
         worker._verify_top_k_width = None
         worker._rank_check_interval = 0
+        worker._step_host_rows = None
         logits = SimpleNamespace(
             next_token_logits=torch.zeros(2, 4), has_next_token_global_top_k=False
         )
+        attn_backend = object()
         worker._target_worker = SimpleNamespace(
             forward_batch_generation=MagicMock(
                 return_value=SimpleNamespace(logits_output=logits)
-            )
+            ),
+            model_runner=SimpleNamespace(attn_backend=attn_backend),
         )
         draft = DraftResult(
             torch.tensor([[1]]), None, torch.tensor([1]), torch.tensor([0, 1])
@@ -253,7 +256,13 @@ class TestExperimentalSpecHooks(CustomTestCase):
         )
         metadata = SimpleNamespace()
         accepted = object()
-        batch, rows, addressing = object(), object(), object()
+        # The verify input carries the slots and committed lengths the slot-only
+        # attention metadata is prepared from, ahead of the draft read.
+        addressing = SimpleNamespace(
+            req_pool_indices_cpu=torch.tensor([3]), seq_lens_cpu=torch.tensor([4])
+        )
+        batch, rows = object(), object()
+        prepare = MagicMock()
         with (
             patch.object(worker, "make_verify_input", return_value=metadata) as make,
             patch.object(
@@ -262,8 +271,19 @@ class TestExperimentalSpecHooks(CustomTestCase):
                 return_value=SimpleNamespace(spec_info=metadata),
             ) as build,
             patch.object(base_spec_worker, "accept_greedy_step", return_value=accepted),
+            patch.object(base_spec_worker.slot_metadata, "prepare", prepare),
+            patch.object(
+                base_spec_worker, "max_speculative_num_draft_tokens", return_value=2
+            ),
         ):
             result = worker.verify(batch, bucket, rows, draft, addressing)
+        # Committed length 4 plus twice the verify window (2) bounds the KV read.
+        prepare.assert_called_once_with(
+            attn_backend,
+            addressing.req_pool_indices_cpu,
+            reuse=True,
+            kv_len_bound=8,
+        )
         make.assert_called_once_with(
             batch=batch,
             verify_tokens=draft.verify_tokens,
@@ -1121,6 +1141,9 @@ class TestExperimentalSpecHooks(CustomTestCase):
         """An idle DP rank runs the active step's forwards and syncs in order (the
         greedy draft, verify, commit) on all-padding rows; a skipped one leaves
         its peers hanging in the collective."""
+        from sglang_tpu.experimental.speculative.base_spec_worker import (
+            _IdleStepInputs,
+        )
         from sglang_tpu.experimental.speculative.block_spec_worker import (
             TpuBlockSpecWorker,
         )
@@ -1148,10 +1171,18 @@ class TestExperimentalSpecHooks(CustomTestCase):
         worker.commit = lambda *args: calls.append(
             ("commit", args[4], args[5].accept_lens.tolist())
         )
-        worker._device_zeros = lambda rows: torch.zeros((rows,), dtype=torch.int64)
+        worker.num_verify_rows = 3
         zeros = torch.zeros((4,), dtype=torch.int64)
         state = SpecState(bonus_tokens=zeros, seq_lens=zeros, req_pool_indices=zeros)
-        worker._forward_idle_step(batch=None, state=state, rows=None, verify_input=None)
+        inputs = _IdleStepInputs(
+            verify_input=None,
+            bonus_tokens=zeros,
+            seq_lens=zeros,
+            accept_lens=zeros.clone(),
+            rows=None,
+            live_mask=zeros != 0,
+        )
+        worker._forward_idle_step(batch=None, state=state, inputs=inputs)
         self.assertEqual(
             calls,
             [
@@ -1161,6 +1192,73 @@ class TestExperimentalSpecHooks(CustomTestCase):
                 ("commit", "out", [0, 0, 0, 0]),
             ],
         )
+
+    def test_idle_inputs_are_reused_per_bucket_and_verify_width(self):
+        """An idle rank builds its inputs once per (batch bucket, verify width) and
+        reuses them on every later idle step; reusing another bucket's (or another
+        width's) would run the wrong shape and hang the peers."""
+        from sglang_tpu.experimental.speculative.block_spec_worker import (
+            TpuBlockSpecWorker,
+        )
+
+        worker = object.__new__(TpuBlockSpecWorker)
+        worker._idle_inputs = {}
+        builds = []
+        worker._build_idle_step_inputs = lambda padded_bs: (
+            builds.append(padded_bs) or object()
+        )
+        worker.num_verify_rows = 4
+        four = worker._idle_step_inputs(4)
+        for _ in range(3):
+            self.assertIs(worker._idle_step_inputs(4), four)
+        eight = worker._idle_step_inputs(8)
+        self.assertIsNot(eight, four)
+        # Adaptive workers change the verify width: a new entry, the old one kept.
+        worker.num_verify_rows = 8
+        wide = worker._idle_step_inputs(4)
+        self.assertIsNot(wide, four)
+        worker.num_verify_rows = 4
+        self.assertIs(worker._idle_step_inputs(4), four)
+        self.assertEqual(builds, [4, 8, 4])
+
+    def test_idle_step_scope_covers_only_the_idle_forwards(self):
+        """The idle-step marker that lets the attention backend reuse metadata is
+        set only inside an idle rank's step: a busy step never sees it."""
+        from sglang_tpu.experimental.speculative import base_spec_worker as base
+        from sglang_tpu.experimental.speculative.idle_step import in_idle_step
+
+        seen = []
+        worker = SimpleNamespace(
+            _new_step_host_rows=lambda **_: seen.append(in_idle_step()),
+            _forward_idle_draft_verify=lambda **_: seen.append(in_idle_step()),
+        )
+        inputs = SimpleNamespace(
+            live_mask=None, verify_input=SimpleNamespace(), step_start=None
+        )
+        state = SimpleNamespace(
+            seq_lens=torch.zeros(4, dtype=torch.int64),
+            req_pool_indices=torch.zeros(4, dtype=torch.int64),
+        )
+        self.assertFalse(in_idle_step())
+        base.TpuSpecWorker._forward_idle_step(
+            worker, batch=None, state=state, inputs=inputs
+        )
+        # Host rows are built outside the marker, the forwards inside it.
+        self.assertEqual(seen, [False, True])
+        self.assertFalse(in_idle_step())
+
+        def fail(**_):
+            raise RuntimeError("forward failed")
+
+        worker._forward_idle_draft_verify = fail
+        with self.assertRaises(RuntimeError):
+            base.TpuSpecWorker._forward_idle_step(
+                worker, batch=None, state=state, inputs=inputs
+            )
+        # A failing idle forward leaves no marker or step state for the next step.
+        self.assertFalse(in_idle_step())
+        self.assertIsNone(worker._step_host_rows)
+        self.assertIsNone(worker._step_start)
 
     def test_target_token_sync_has_one_shape_on_every_dp_rank(self):
         """Every DP rank must issue extend's target-token sync at one shape; an idle
@@ -1182,6 +1280,512 @@ class TestExperimentalSpecHooks(CustomTestCase):
         self.assertEqual(synced, [(8,), (8,)])
         worker._dp_attention = False
         self.assertIs(worker.sync_target_tokens(tokens), tokens)
+
+    def test_group_deterministic_target_under_the_tp8_layout(self):
+        """The same flag under the DSV4.1 TP8 layout (one TP group of eight, no DP
+        attention): target_draws keys the one group's stream (3) and
+        sync_target_tokens broadcasts nothing; off the layout the flag stays inert,
+        and with bsearch sampling off it is refused. Through the public entry: the real worker methods on
+        a recording eight-rank group with SGLANG_SPEC_TP_SYNC=rng."""
+        from unittest import mock
+
+        from sglang.srt.environ import envs as srt_envs
+        from sglang.srt.speculative.spec_tp_sync import SpecTpSync
+        from sglang_tpu import sampler as tpu_sampler
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.experimental.speculative.block_spec_worker import (
+            TpuBlockSpecWorker,
+        )
+
+        seen = []
+
+        class Group:
+            world_size = 8
+            rank_in_group = 5
+
+            def broadcast(self, values, src=0):
+                seen.append(tuple(values.shape))
+
+        worker = object.__new__(TpuBlockSpecWorker)
+        worker.device = torch.device("cpu")
+        worker._dp_attention = False
+        worker._tp_group = Group()
+        parallel = SimpleNamespace(attn_dp_rank=0)
+        rt = "sglang_tpu.attn_tp_runtime."
+        with (
+            srt_envs.SGLANG_SPEC_TP_SYNC.override("rng"),
+            tpu_envs.SGLANG_TPU_SPEC_TARGET_TP_DETERMINISTIC.override(True),
+            mock.patch(
+                "sglang.srt.runtime_context.get_parallel", return_value=parallel
+            ),
+        ):
+            worker._tp_sync = SpecTpSync(Group())
+            with mock.patch(rt + "dsv41_tp8_layout_enabled", return_value=True):
+                worker._tp_target_draws = worker._tp_deterministic_target()
+            self.assertTrue(worker._tp_target_draws)
+            worker._extend_draws = 0
+            worker._extend_digest = torch.zeros((), dtype=torch.int64)
+            worker._fold_next_extend = False
+            worker._rank_check_interval = 256
+            draws = []
+            for _ in range(2):
+                with worker.target_draws():
+                    draws.append(tpu_sampler._TP_DRAW)
+            self.assertEqual(draws, [(0, 3), (1, 3)])
+            active = torch.tensor([5, 6, 7])
+            self.assertIs(worker.sync_target_tokens(active), active)
+            self.assertEqual(seen, [])
+            self.assertNotEqual(int(worker._extend_digest), 0)
+            # Bsearch sampling off would reach the device-RNG fallback: refused.
+            with (
+                mock.patch(rt + "dsv41_tp8_layout_enabled", return_value=True),
+                tpu_envs.SGLANG_TPU_ENABLE_BSEARCH_SAMPLING.override(False),
+            ):
+                with self.assertRaises(ValueError):
+                    worker._tp_deterministic_target()
+            # Off the layout (e.g. plain TP8 of another model): the flag is inert
+            # and the non-DP-attention SPEC_TARGET broadcast stays.
+            with mock.patch(rt + "dsv41_tp8_layout_enabled", return_value=False):
+                worker._tp_target_draws = worker._tp_deterministic_target()
+            self.assertFalse(worker._tp_target_draws)
+            worker.sync_target_tokens(active)
+            self.assertEqual(seen, [(3,)])
+
+    def test_tp_deterministic_draws_ignore_the_device_rng(self):
+        """Inside tp_deterministic_draws the exponential race is a function of
+        (probs, step, stream) only: equal across calls whatever the torch RNG state
+        (as on every rank of the attention-TP group), different across steps, and a fair
+        categorical draw over many steps."""
+        from sglang_tpu import sampler as tpu_sampler
+
+        probs = torch.tensor([[0.1, 0.2, 0.7], [0.5, 0.25, 0.25]])
+        with tpu_sampler.tp_deterministic_draws(7, 19):
+            torch.manual_seed(1)
+            a = tpu_sampler.sample_exponential_race(probs)
+            torch.manual_seed(2)
+            b = tpu_sampler.sample_exponential_race(probs)
+        self.assertTrue(torch.equal(a, b))
+        self.assertEqual(a.dtype, torch.int32)
+        counts = torch.zeros(3)
+        for step in range(3000):
+            with tpu_sampler.tp_deterministic_draws(step, 19):
+                counts[int(tpu_sampler.sample_exponential_race(probs)[0])] += 1
+        freq = counts / counts.sum()
+        self.assertTrue(torch.allclose(freq, probs[0], atol=0.03), freq)
+        # Outside the block the device RNG draws again.
+        self.assertIsNone(tpu_sampler._TP_DRAW)
+
+    def test_tp_draw_uploads_step_and_stream_without_waiting(self):
+        """Bug regression: the TP-deterministic draw uploaded step and stream with a blocking
+        ``.to(device)``, which on torch_tpu waits for every queued program, so the
+        host stalled for the whole extend forward (TP2 / TP8) before
+        launching anything after it. Both scalars now go through the
+        non-blocking host upload; the drawn tokens are unchanged."""
+        from sglang_tpu import sampler as tpu_sampler
+
+        probs = torch.softmax(
+            torch.randn(4, 33, generator=torch.Generator().manual_seed(3)), -1
+        )
+        uploads = []
+        real_upload = tpu_sampler.upload
+
+        def spy(t, device):
+            uploads.append((t.device.type, t.dtype, tuple(t.shape), t.tolist(), device))
+            return real_upload(t, device)
+
+        with patch.object(tpu_sampler, "upload", side_effect=spy):
+            got = tpu_sampler._sample_exponential_race_hashed(probs, 11, 5)
+        cpu = probs.device
+        self.assertEqual(
+            uploads,
+            [
+                ("cpu", torch.int64, (1,), [11], cpu),
+                ("cpu", torch.int64, (1,), [5], cpu),
+            ],
+        )
+        # Same tokens as the old blocking path (same tensors, same race).
+        want = tpu_sampler._hashed_race(
+            probs,
+            torch.tensor([11], dtype=torch.int64),
+            torch.tensor([5], dtype=torch.int64),
+        )
+        self.assertTrue(torch.equal(got, want))
+        # The helper is the non-blocking copy.
+        src = torch.tensor([11], dtype=torch.int64)
+        with patch.object(torch.Tensor, "to", autospec=True, return_value=src) as to:
+            real_upload(src, torch.device("cpu"))
+        self.assertTrue(to.call_args.kwargs.get("non_blocking"), to.call_args)
+
+    def test_pair_extend_digest_folds_tokens_in_order(self):
+        """The rolling extend digest (rank-check field) is order-sensitive, keeps
+        history across extends, and skips an idle rank's empty host rows."""
+        from sglang_tpu.experimental.speculative.block_spec_worker import (
+            TpuBlockSpecWorker,
+        )
+
+        def digest(*extends, armed=True):
+            worker = object.__new__(TpuBlockSpecWorker)
+            worker._tp_target_draws = True
+            worker._dp_attention = True
+            worker._rank_check_interval = 256
+            worker._extend_digest = torch.zeros((), dtype=torch.int64)
+            for tokens in extends:
+                worker._fold_next_extend = armed  # target_draws arms it
+                self.assertIs(worker.sync_target_tokens(tokens), tokens)
+            return int(worker._extend_digest)
+
+        a, b = torch.tensor([5, 6]), torch.tensor([6, 5])
+        self.assertNotEqual(digest(a), digest(b))  # order-sensitive
+        self.assertNotEqual(digest(a, a), digest(a))  # history kept
+        self.assertEqual(digest(a, torch.tensor([3])), digest(a, torch.tensor([3])))
+        self.assertEqual(digest(torch.zeros((0,), dtype=torch.int64)), 0)
+        # Within one extend, permutations with equal weighted sums still differ.
+        self.assertNotEqual(
+            digest(torch.tensor([1, 3, 2])), digest(torch.tensor([2, 1, 3]))
+        )
+        # Warmup's syncs (outside target_draws) never fold.
+        self.assertEqual(digest(a, b, armed=False), 0)
+
+    def test_rank_check_digest_and_fold_are_shared_with_warmup(self):
+        """The rank check and the extend fold go through the helpers warmup calls at
+        every bucket (in layout-2 boots their eager ops compiled at serving time), and
+        the helpers keep the digest values: the fold matches the hash it replaced."""
+        from types import SimpleNamespace as NS
+
+        from sglang_tpu.experimental.speculative.block_spec_worker import (
+            TpuBlockSpecWorker,
+        )
+        from sglang_tpu.sampler import _fmix32
+
+        tokens = torch.tensor([7, 3, 9])
+        digest = torch.tensor(5, dtype=torch.int64)
+        pos = torch.arange(3, dtype=torch.int32)
+        h = _fmix32(tokens.to(torch.int32) * 1663821227 + pos * -1640531535)
+        want = (digest * 1000003 + (h.to(torch.int64) & 0xFFFFFFFF).sum()) % 2147483647
+        got = TpuBlockSpecWorker._fold_extend_digest(digest, tokens)
+        self.assertEqual(int(got), int(want))
+
+        worker = object.__new__(TpuBlockSpecWorker)
+        worker._rng_step = torch.tensor([4], dtype=torch.int64)
+        worker._tp_target_draws = True
+        worker._extend_draws = 2
+        worker._extend_digest = torch.tensor(11, dtype=torch.int64)
+        accept = NS(
+            accept_tokens=torch.tensor([1, 2]), next_seq_lens=torch.tensor([5, 6])
+        )
+        self.assertEqual(worker._rank_check_digest(accept).tolist(), [4, 3, 11, 2, 11])
+        worker._rank_check_interval = 8192
+        worker._tp_group = NS(world_size=8)
+        self.assertTrue(worker._rank_check_runs())
+        worker._tp_group = NS(world_size=1)
+        self.assertFalse(worker._rank_check_runs())
+
+    def _pair_warmup_worker(self, *, rank_check: int, relay_pad: bool = False):
+        """A TpuBlockSpecWorker with TP-deterministic targets at attention DP rank
+        2, carrying what _warmup_extend_sampling reads. Its sampler records on
+        ``events`` the TP-deterministic draw it runs under and the tokens it returns (distinct
+        per shape)."""
+        worker = object.__new__(TpuBlockSpecWorker)
+        worker.device = torch.device("cpu")
+        worker._dp_attention = True
+        worker._relay_pad = relay_pad
+        worker._tp_target_draws = True
+        worker._rank_check_interval = rank_check
+        worker._extend_draws = 5
+        digest = torch.tensor(17, dtype=torch.int64)
+        worker._extend_digest = digest
+        worker._fold_next_extend = False
+        broadcasts = []
+        worker._tp_sync = SimpleNamespace(
+            sync=lambda site, values: broadcasts.append(site) or values,
+            enabled=lambda site: True,
+        )
+        events = []
+
+        def sampler(logits_output, *_args):
+            from sglang_tpu import sampler as tpu_sampler
+
+            rows = logits_output.next_token_logits.shape[0]
+            tokens = torch.arange(rows, dtype=torch.int64) + 1
+            events.append(("draw", tpu_sampler._TP_DRAW, rows, tokens))
+            return tokens
+
+        worker._target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                sampler=sampler, model_config=SimpleNamespace(vocab_size=8)
+            )
+        )
+        return worker, digest, events, broadcasts
+
+    def _run_extend_sampling_warmup(self, worker, events):
+        """_warmup_extend_sampling through its public body; its one-program launches
+        (submit_pending) and D2H copies recorded on ``events`` in order."""
+        import contextlib
+        from unittest import mock
+
+        @contextlib.contextmanager
+        def recording():
+            yield lambda value: events.append(("copy", value))
+
+        launched = set()
+
+        def submit_pending(tensors):
+            # fused_eager.submit_pending launches only what is still pending: a
+            # tensor launched once (the sync's own cut, then the warm's launch of
+            # the same tensors) launches nothing the second time.
+            fresh = [t for t in tensors if id(t) not in launched]
+            if fresh:
+                launched.update(id(t) for t in tensors)
+                events.append(("launch", list(tensors)))
+            return False
+
+        policy = SimpleNamespace(
+            _extend_compile_cap=lambda: 4,
+            _compiles_logits_processor=lambda: True,
+            b_bucketer=SimpleNamespace(
+                next_bucket=lambda bs: 1 << (bs - 1).bit_length()
+            ),
+        )
+        with (
+            mock.patch.object(base_spec_worker, "eager_warmup", recording),
+            mock.patch.object(base_spec_worker, "warmup_sample_draw_rows"),
+            mock.patch.object(base_spec_worker, "submit_pending", submit_pending),
+            mock.patch.object(
+                TpuBlockSpecWorker, "_compile_policy", return_value=policy
+            ),
+            mock.patch(
+                "sglang.srt.runtime_context.get_parallel",
+                return_value=SimpleNamespace(attn_dp_rank=2),
+            ),
+        ):
+            worker._warmup_extend_sampling()
+
+    @staticmethod
+    def _tp_draw_launches(events):
+        """Per TP-deterministic draw: (sampled tokens, the tensors of the launch that follows it,
+        the copies after that launch up to the next event of another kind)."""
+        out = []
+        for i, event in enumerate(events):
+            if event[0] != "draw" or event[1] is None:
+                continue
+            j = next(k for k in range(i + 1, len(events)) if events[k][0] != "draw")
+            assert events[j][0] == "launch", events[j][0]  # launched, then copied
+            launched = events[j][1]
+            copies = [e[1] for e in events[j + 1 : j + 1 + len(launched)]]
+            out.append((event[3], launched, copies))
+        return out
+
+    @staticmethod
+    def _folded_digest(tokens):
+        """The digest a TP-deterministic worker at digest 17 holds after folding ``tokens``."""
+        twin = object.__new__(TpuBlockSpecWorker)
+        twin._tp_target_draws = True
+        twin._rank_check_interval = 256
+        twin._extend_digest = torch.tensor(17, dtype=torch.int64)
+        twin._fold_next_extend = True
+        twin.sync_target_tokens(tokens)
+        return int(twin._extend_digest)
+
+    def test_pair_extend_warmup_runs_serving_draw_and_fold(self):
+        """SPEC_TARGET_TP_DETERMINISTIC: extend-sampling warmup runs serving's
+        composition at every warmed shape: the draw inside target_draws (this DP
+        group's stream, 3 + 8 * 2), then sync_target_tokens, which folds the tokens
+        into the rank-check digest; the tokens and the digest launch as ONE program,
+        then are copied out. The extend counter, the digest and the fold flag are
+        restored afterwards, and no SPEC_TARGET broadcast runs. Rank check off: the
+        same draws, no fold (the tokens alone)."""
+        for rank_check in (256, 0):
+            with self.subTest(rank_check=rank_check):
+                worker, digest, events, broadcasts = self._pair_warmup_worker(
+                    rank_check=rank_check
+                )
+                self._run_extend_sampling_warmup(worker, events)
+                draws = {e[1] for e in events if e[0] == "draw"} - {None}
+                self.assertEqual(draws, {(5, 19)})
+                per_draw = self._tp_draw_launches(events)
+                self.assertTrue(per_draw)
+                for tokens, launched, copies in per_draw:
+                    self.assertEqual(len(launched), 2 if rank_check else 1)
+                    self.assertIs(launched[0], tokens)  # sync_target_tokens' rows
+                    if rank_check:
+                        self.assertEqual(launched[1].shape, ())
+                        self.assertEqual(int(launched[1]), self._folded_digest(tokens))
+                    self.assertEqual(len(copies), len(launched))
+                    for copy, value in zip(copies, launched):
+                        self.assertIs(copy, value)
+                # Restored: warmup's draws never reach the rank check.
+                self.assertEqual(worker._extend_draws, 5)
+                self.assertIs(worker._extend_digest, digest)
+                self.assertEqual(int(digest), 17)
+                self.assertFalse(worker._fold_next_extend)
+                self.assertEqual(broadcasts, [])
+
+    def test_pair_extend_warmup_with_relay_pad_warms_the_cap_tokens(self):
+        """RELAY_PAD with group-deterministic targets, under DP attention (attention
+        TP2) and without it (the TP8 layout, attention DP 1): the TP-deterministic draw is warmed
+        after the relay path's cap tokens instead of exiting, through serving's
+        composition (target_draws, then _sync_target_tokens_at_cap: fold, pad to the
+        cap, cast to the carried dtype). After each TP-deterministic draw ONE launch takes the
+        cap tokens (exactly [cap], the carried dtype, the drawn tokens then zeros)
+        and, with the rank check on, the digest of the drawn tokens; both are then
+        copied out. The state is restored and no SPEC_TARGET broadcast runs. Rank
+        check on and off, EAGER_INT32_INPUTS on and off. (RELAY_PAD is refused on
+        both layouts on this tree: this is the path it will take.)"""
+        from sglang_tpu.envs import envs as tpu_envs
+
+        for dp_attention in (True, False):
+            for int32 in (False, True):
+                for rank_check in (256, 0):
+                    with (
+                        self.subTest(
+                            dp_attention=dp_attention,
+                            int32=int32,
+                            rank_check=rank_check,
+                        ),
+                        tpu_envs.SGLANG_TPU_DSV41_EAGER_INT32_INPUTS.override(int32),
+                    ):
+                        dtype = torch.int32 if int32 else torch.int64
+                        worker, digest, events, broadcasts = self._pair_warmup_worker(
+                            rank_check=rank_check, relay_pad=True
+                        )
+                        worker._dp_attention = dp_attention
+                        self._run_extend_sampling_warmup(worker, events)
+                        draws = {e[1] for e in events if e[0] == "draw"} - {None}
+                        self.assertEqual(draws, {(5, 19)})
+                        per_draw = self._tp_draw_launches(events)
+                        self.assertTrue(per_draw)
+                        for tokens, launched, copies in per_draw:
+                            self.assertEqual(len(launched), 2 if rank_check else 1)
+                            cap_tokens = launched[0]
+                            self.assertEqual(tuple(cap_tokens.shape), (4,))
+                            self.assertEqual(cap_tokens.dtype, dtype)
+                            want = torch.nn.functional.pad(
+                                tokens, (0, 4 - tokens.shape[0])
+                            ).to(dtype)
+                            self.assertTrue(torch.equal(cap_tokens, want))
+                            if rank_check:
+                                self.assertEqual(
+                                    int(launched[1]), self._folded_digest(tokens)
+                                )
+                            for copy, value in zip(copies, launched, strict=True):
+                                self.assertIs(copy, value)
+                        self.assertEqual(worker._extend_draws, 5)
+                        self.assertIs(worker._extend_digest, digest)
+                        self.assertFalse(worker._fold_next_extend)
+                        self.assertEqual(broadcasts, [])
+
+    def test_relay_pad_warmup_without_tp_draws_is_unchanged(self):
+        """RELAY_PAD without group-deterministic targets (the DP8 recipes): the
+        warmup still exits after the cap tokens, with no TP-deterministic draw and no
+        sync_target_tokens; the cap sync broadcasts at the cap under DP attention."""
+        worker, _, events, broadcasts = self._pair_warmup_worker(
+            rank_check=256, relay_pad=True
+        )
+        worker._tp_target_draws = False
+        self._run_extend_sampling_warmup(worker, events)
+        self.assertEqual({e[1] for e in events if e[0] == "draw"}, {None})
+        # The only launch: the carried-dtype cap buffer whose trims warmup copies
+        # out (relay pad's extend trim).
+        launches = [e[1] for e in events if e[0] == "launch"]
+        self.assertEqual(len(launches), 1, launches)
+        (cap_tokens,) = launches[0]
+        self.assertEqual(tuple(cap_tokens.shape), (4,))
+        # One broadcast per warmed shape at the cap, plus the idle rank's.
+        self.assertTrue(broadcasts)
+        self.assertEqual(set(broadcasts), {base_spec_worker.SpecTpSyncSite.SPEC_TARGET})
+
+    def _cap_sync_worker(self, *, tp_draws: bool, dp_attention: bool):
+        worker = object.__new__(TpuBlockSpecWorker)
+        worker.device = torch.device("cpu")
+        worker._dp_attention = dp_attention
+        worker._compile_policy = lambda: SimpleNamespace(_extend_compile_cap=lambda: 8)
+        worker._tp_target_draws = tp_draws
+        worker._rank_check_interval = 256
+        worker._extend_digest = torch.zeros((), dtype=torch.int64)
+        worker._fold_next_extend = False
+        broadcasts = []
+        worker._tp_sync = SimpleNamespace(
+            sync=lambda site, values: broadcasts.append(tuple(values.shape)) or values,
+            enabled=lambda site: True,
+        )
+        return worker, broadcasts
+
+    def test_tp_target_sync_at_cap_folds_and_pads_without_a_broadcast(self):
+        """RELAY_PAD's extend sync (_sync_target_tokens_at_cap) with group-
+        deterministic targets, under DP attention (attention TP2) and without it (the
+        TP8 layout): no SPEC_TARGET broadcast; the tokens fold into the rank-check
+        digest exactly as sync_target_tokens folds them (the flag consumed once);
+        busy rows come back padded to the cap, an idle rank's empty host rows as
+        host zeros [cap] (no device copy)."""
+        tokens = torch.tensor([5, 6, 7, 0])  # sampled at the batch bucket
+        for dp_attention in (True, False):
+            with self.subTest(dp_attention=dp_attention):
+                relay, broadcasts = self._cap_sync_worker(
+                    tp_draws=True, dp_attention=dp_attention
+                )
+                plain, _ = self._cap_sync_worker(
+                    tp_draws=True, dp_attention=dp_attention
+                )
+                for worker in (relay, plain):
+                    worker._fold_next_extend = True  # target_draws armed it
+                out = relay._sync_target_tokens_at_cap(tokens)
+                self.assertEqual(out.tolist(), [5, 6, 7, 0, 0, 0, 0, 0])
+                self.assertIs(plain.sync_target_tokens(tokens), tokens)
+                self.assertNotEqual(int(relay._extend_digest), 0)
+                self.assertEqual(int(relay._extend_digest), int(plain._extend_digest))
+                self.assertFalse(relay._fold_next_extend)
+                # A second sync without target_draws folds nothing (consumed once).
+                before = int(relay._extend_digest)
+                relay._sync_target_tokens_at_cap(tokens)
+                self.assertEqual(int(relay._extend_digest), before)
+                # Idle: host zeros at the cap, the flag consumed, nothing folded.
+                relay._fold_next_extend = True
+                idle = torch.zeros((0,), dtype=torch.int64)
+                out = relay._sync_target_tokens_at_cap(idle)
+                self.assertEqual((out.device.type, out.tolist()), ("cpu", [0] * 8))
+                self.assertFalse(relay._fold_next_extend)
+                self.assertEqual(int(relay._extend_digest), before)
+                self.assertEqual(broadcasts, [])
+                # The relay's carried-dtype tokens are the same cap rows.
+                relay._fold_next_extend = True
+                carried = relay._relay_extend_tokens(tokens)
+                self.assertEqual(carried.tolist(), [5, 6, 7, 0, 0, 0, 0, 0])
+                self.assertEqual(broadcasts, [])
+
+    def test_target_sync_without_tp_draws_is_unchanged(self):
+        """Without group-deterministic targets the syncs keep their broadcasts: at
+        the cap under DP attention (DP8), the sampled rows without it; the digest
+        and the fold flag are never touched."""
+        tokens = torch.tensor([5, 6, 7, 0])
+        worker, broadcasts = self._cap_sync_worker(tp_draws=False, dp_attention=True)
+        worker._fold_next_extend = True
+        out = worker._sync_target_tokens_at_cap(tokens)
+        self.assertEqual(out.tolist(), [5, 6, 7, 0, 0, 0, 0, 0])
+        self.assertEqual(worker.sync_target_tokens(tokens).tolist(), [5, 6, 7, 0])
+        self.assertEqual(broadcasts, [(8,), (8,)])
+        worker, broadcasts = self._cap_sync_worker(tp_draws=False, dp_attention=False)
+        worker._fold_next_extend = True
+        self.assertIs(worker._sync_target_tokens_at_cap(tokens), tokens)
+        self.assertIs(worker.sync_target_tokens(tokens), tokens)
+        self.assertEqual(broadcasts, [(4,), (4,)])
+        for w in (worker,):
+            self.assertEqual(int(w._extend_digest), 0)
+            self.assertTrue(w._fold_next_extend)
+
+    def test_pair_sampling_sync_requirement_follows_the_flag(self):
+        """attention_tp._require_pair_sampling_sync needs SPEC_TARGET in the
+        SpecTpSync sites unless the TP group draws deterministically."""
+        from sglang.srt.environ import envs as srt_envs
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.models.deepseek_v41 import attention_tp
+
+        with srt_envs.SGLANG_SPEC_TP_SYNC.override("init"):
+            with self.assertRaises(ValueError):
+                attention_tp._require_pair_sampling_sync()
+            with tpu_envs.SGLANG_TPU_SPEC_TARGET_TP_DETERMINISTIC.override(True):
+                attention_tp._require_pair_sampling_sync()  # DSPARK_MEM is in init
+        with srt_envs.SGLANG_SPEC_TP_SYNC.override("rng"):
+            attention_tp._require_pair_sampling_sync()
 
     def test_idle_draft_prefill_runs_the_peers_token_bucket(self):
         """An idle DP rank's draft prefill pads to the token bucket its peers run;
@@ -1251,7 +1855,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
         worker = object.__new__(TpuBlockSpecWorker)
         worker._block_draft_worker = SimpleNamespace(kv_ring=None)
         greedy = torch.ones((4, 2), dtype=torch.int64)
-        worker._forward_draft_block = lambda **kwargs: (None, greedy, None)
+        worker._forward_draft_block = lambda **kwargs: (None, greedy, None, None)
         worker._sync_greedy_drafts = lambda tokens: tokens
         worker._sample_draft_block = lambda *args, **kwargs: SimpleNamespace(
             draft_tokens="sampled",
@@ -1812,13 +2416,21 @@ class TestExperimentalSpecHooks(CustomTestCase):
     ):
         from sglang_tpu.experimental.speculative.base_spec_worker import TpuSpecWorker
 
-        all_warmups = ["base", "block", "sampling", "extend", "snapshot"]
+        all_warmups = [
+            "base",
+            "block",
+            "sampling",
+            "extend",
+            "folded",
+            "engram",
+            "snapshot",
+        ]
         cases = (
             (1, "null", all_warmups),
             (1, "prefill", all_warmups),
             (1, "decode", all_warmups),
-            (8, "prefill", ["base", "extend", "snapshot"]),
-            (8, "null", ["base", "extend", "snapshot"]),
+            (8, "prefill", ["base", "extend", "folded", "snapshot"]),
+            (8, "null", ["base", "extend", "folded", "snapshot"]),
             (8, "decode", all_warmups),
         )
         for pp_size, mode, expected in cases:
@@ -1829,6 +2441,8 @@ class TestExperimentalSpecHooks(CustomTestCase):
                 worker._warmup_draft_block_inputs = lambda c=calls: c.append("block")
                 worker._warmup_draft_sampling = lambda c=calls: c.append("sampling")
                 worker._warmup_extend_draft_inputs = lambda c=calls: c.append("extend")
+                worker._warmup_folded_drop_draft_kv = lambda c=calls: c.append("folded")
+                worker._warmup_engram_commit_ids = lambda c=calls: c.append("engram")
                 with (
                     patch.object(
                         TpuSpecWorker,

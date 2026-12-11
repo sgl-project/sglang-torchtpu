@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, Callable, Optional, Type
 
@@ -413,6 +414,23 @@ def _validate_prefill_context_parallel_ring(
             "decode-context-parallel path over the same page stripes, got "
             f"--dcp-size {cfg.dcp_size}."
         )
+
+
+def _dsv41_host_pads_prompt(batch) -> bool:
+    """SGLANG_TPU_DSV41_HOST_PAD_PREP: a DeepSeek-V4.1 spec-worker (HOST_PADDED)
+    extend keeps its prompt tokens on the host until the decoder pads them."""
+    from sglang.srt.layers.cp.base import get_cp_strategy
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.experimental import uses_host_batch
+
+    return (
+        tpu_envs.SGLANG_TPU_DSV41_HOST_PAD_PREP.get()
+        and batch.forward_mode == ForwardMode.EXTEND
+        and uses_host_batch(batch)
+        and batch.model_config.hf_config.model_type == "deepseek_v41"
+        and get_cp_strategy() is None
+    )
 
 
 def _pin_req_to_token_on_host(reason: str) -> None:
@@ -1299,6 +1317,7 @@ class TpuSRTPlatform(SRTPlatform):
         )
         from sglang_tpu.hooks.dsv4 import register_tpu_dsv4_resolution_hooks
         from sglang_tpu.kimi_k3 import static_fp8_parts
+        from sglang_tpu.models.deepseek_v41.fused_ep_op import check_dsv41_fused_ep_env
         from sglang_tpu.moe.fused_ep import check_fused_ep_env
         from sglang_tpu.patches import _prepare_tpu_env
 
@@ -1308,6 +1327,7 @@ class TpuSRTPlatform(SRTPlatform):
         # weights have loaded (its binder runs post-load).
         _pin_moe_gather_permute_for_static_fp8(static_fp8_parts())
         check_fused_ep_env()
+        check_dsv41_fused_ep_env()
         cfg = resolving_view(server_args)
         if cfg.enable_page_major_kv_layout:
             raise ValueError(
@@ -1835,6 +1855,8 @@ class TpuSRTPlatform(SRTPlatform):
         from sglang_tpu.allocator_tpu import host_return_allocators
         from sglang_tpu.host_padding import _can_stage_forward_metadata
 
+        if _dsv41_host_pads_prompt(batch):
+            return "cpu"
         # TBO, hisparse and beam search have no TPU path, so they need no opt-out.
         allocator = batch.token_to_kv_pool_allocator
         # Pipeline stages pad prefill to the same buckets, so host-pad it too. A
@@ -1889,6 +1911,15 @@ class TpuSRTPlatform(SRTPlatform):
         from sglang_tpu.experimental import is_experimental_spec
 
         return is_experimental_spec(SpeculativeAlgorithm.from_string(algorithm))
+
+    def supports_spec_mixed_verify_dp(self, algorithm: str) -> bool:
+        # Mixed prefill + verify DP steps are served by the experimental block
+        # worker for DSpark only.
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+        from sglang_tpu.experimental import is_experimental_spec
+
+        algo = SpeculativeAlgorithm.from_string(algorithm)
+        return algo.is_dspark() and is_experimental_spec(algo)
 
     def is_pin_memory_available(self, device=None) -> bool:
         return False
@@ -2106,6 +2137,17 @@ class TpuSRTPlatform(SRTPlatform):
         )
         from sglang_tpu.envs import envs as tpu_envs
 
+        # DSV4.1 compiled device rows serve only startup-compiled keys from now on
+        # (a no-op unless that backend is loaded).
+        dsv41_backend = sys.modules.get(
+            "sglang_tpu.models.deepseek_v41.attention_backend"
+        )
+        if dsv41_backend is not None:
+            dsv41_backend.freeze_compiled_rows()
+        # Executables holding baked model tensors serve their trace-time values.
+        baked = sys.modules.get("sglang_tpu.compilation.baked_constants")
+        if baked is not None:
+            baked.check_frozen()
         if get_exec().graph.enable_torch_compile:
             arm_recompilation_checker(reset_counters=False, overwrite_baseline=False)
         # Dispatch modes are thread-local; this runs on the scheduler thread.
@@ -2143,6 +2185,16 @@ class TpuSRTPlatform(SRTPlatform):
         # Always flush when /get_internal_state is queried so post-forward eager
         # ops (e.g. TpuSampler, FutureMap) after the final forward step are captured.
         return get_recompilation_counters(flush=True)
+
+    def post_load_model(self, model) -> None:
+        super().post_load_model(model)
+        # DeepSeek-V4.1 TP8 layout: the vocab-parallel head must have engaged
+        # whatever loader ran (no-op otherwise).
+        from sglang_tpu.models.deepseek_v41.vocab_parallel_head import (
+            check_attn_tp_head_split,
+        )
+
+        check_attn_tp_head_split(model)
 
     def prepare_model_parallel_groups(self) -> None:
         from sglang.srt.runtime_context import get_parallel

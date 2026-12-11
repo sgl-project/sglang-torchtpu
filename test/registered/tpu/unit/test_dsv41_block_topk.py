@@ -4,7 +4,10 @@
 """Block-maximum top-k: ties, masked keys, short rows, forced and published blocks."""
 
 import os
+import subprocess
 import sys
+from functools import partial
+from unittest.mock import patch
 
 from sglang.test.ci.ci_register import register_tpu_ci
 
@@ -22,6 +25,9 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from sglang_tpu.kernels.deepseek_v41.index_selection import (
+    block_topk as dsv41_block_topk,
+)
 from sglang_tpu.kernels.index_selection.block_topk import (
     block_topk,
     is_supported,
@@ -96,5 +102,89 @@ def test_block_topk(rows, width, distribution, publish):
             np.testing.assert_array_equal(np.asarray(result[1])[row], expected)
 
 
+@pytest.mark.parametrize("block", [8, 16])
+@pytest.mark.parametrize("rows,width", [(256, 524288), (128, 262144)])
+def test_block_topk_unpublished_matches_exact_top_k(rows, width, block):
+    """Without publication, every row's selection is the exact top-k multiset.
+
+    Wide rows of distinct |N(0, 1)| scores: with only k blocks scanned, some rows
+    returned a key below the k-th instead of the k-th itself. Runs the DSv4.1
+    runtime block top-k (kernels.deepseek_v41.index_selection), which carries
+    the one-extra-lane-group scan; the tests above cover the shared kernel.
+    """
+    if jax.default_backend() != "tpu":
+        pytest.skip("SparseCore top-k requires TPU")
+    if not dsv41_block_topk.is_supported(rows, width, K, block):
+        pytest.skip("Block maxima of this width do not fit SparseCore VMEM")
+    rng = np.random.default_rng(rows + width + K)
+    lengths = rng.integers(width // 2, width + 1, rows).astype(np.int32)
+    scores = np.abs(rng.normal(size=(rows, width))).astype(np.float32)
+    scores *= rng.uniform(0.5, 2.0, (rows, 1)).astype(np.float32)
+    scores[np.arange(width)[None, :] >= lengths[:, None]] = np.nan
+    selected = np.asarray(
+        dsv41_block_topk.block_topk(
+            jnp.asarray(scores), jnp.asarray(lengths), k=K, block_size=block
+        )
+    )
+    for row, length in enumerate(lengths):
+        visible = scores[row, :length]
+        ids = selected[row][selected[row] >= 0]
+        assert np.unique(ids).size == ids.size == K
+        assert (ids < length).all()
+        expected = np.sort(np.partition(visible, length - K)[length - K :])
+        np.testing.assert_array_equal(
+            np.sort(visible[ids]), expected, err_msg=f"row {row}"
+        )
+
+
+def _export_candidate_source():
+    from jax import export
+
+    from sglang_tpu.models.deepseek_v41.ops.indexer import _select
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+    assert jax.default_backend() == "cpu"
+    rows, pages = 6, 512
+    select = partial(
+        _select,
+        pages=pages,
+        page_stride=33,
+        page_offset=0,
+        page_size=128,
+        topk=K,
+        block_size=BLOCK,
+        publish=True,
+        consume=False,
+    )
+    shape = jax.ShapeDtypeStruct
+    with (
+        patch(
+            "sglang_tpu.pallas_export.get_pallas_tpu_device_kind", return_value="TPU7x"
+        ),
+        tpu_info_for_cpu_export(),
+    ):
+        ir = export.export(jax.jit(select), platforms=("tpu",))(
+            shape((rows, 32, 128), jnp.bfloat16),
+            shape((rows, 32), jnp.float32),
+            shape((pages * 33, 128), jnp.int32),
+            shape((1, pages), jnp.int32),
+            shape((rows,), jnp.int32),
+            shape((rows,), jnp.int32),
+            shape((rows, PUBLISH), jnp.int32),
+        ).mlir_module()
+    assert 'kernel_name = "block_topk"' in ir
+
+
+def test_candidate_source_export():
+    subprocess.run(
+        [sys.executable, __file__, "--export-source"],
+        env={**os.environ, "JAX_PLATFORMS": "cpu"},
+        check=True,
+    )
+
+
 if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))
+    if "--export-source" in sys.argv:
+        _export_candidate_source()
+    else:
+        sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

@@ -671,11 +671,14 @@ class TestDSV4TPUPatches(CustomTestCase):
 
     def test_encoder_replay_hook_keeps_decoder_replay_off(self):
         """The validator runs with get_platform reporting CUDA, where it turns
-        decoder SWA bounded replay on by default; the TPU attention backend has
-        none, so an unset flag is declared off first and an explicit one kept."""
+        decoder SWA bounded replay on by default; TPU serves it only when asked
+        for, so an unset flag is declared off first. An explicit one passes the
+        TPU rules (check_tpu_dsv41_decoder_replay), which replace core's own
+        decoder-replay checks, so core's validator sees it hidden."""
         from unittest import mock
 
         from sglang.srt.arg_groups import deepseek_v4_hook as validator
+        from sglang.srt.model_executor.cuda_graph_config import Backend
         from sglang_tpu.models.deepseek_v41.hooks import allow_tpu_dsv41_encoder_replay
 
         seen = []
@@ -699,9 +702,15 @@ class TestDSV4TPUPatches(CustomTestCase):
                 args = SimpleNamespace(
                     enable_encoder_swa_bounded_replay=True,
                     enable_decoder_swa_bounded_replay=decoder,
+                    enable_mixed_chunk=False,
+                    speculative_algorithm=None,
+                    disable_radix_cache=True,
+                    cuda_graph_config=SimpleNamespace(
+                        prefill=SimpleNamespace(backend=Backend.DISABLED)
+                    ),
                 )
                 allow_tpu_dsv41_encoder_replay(original, args)
-        self.assertEqual(seen, [(True, False), (True, True)])
+        self.assertEqual(seen, [(True, False), (True, False)])
 
     def test_hc_split_sinkhorn_runs_the_torch_reference_off_cuda(self):
         """Off CUDA the TileLang sinkhorn is replaced by the torch reference with
@@ -720,15 +729,6 @@ class TestDSV4TPUPatches(CustomTestCase):
         want = _hc_split_sinkhorn_torch(mixes, scale, base, hc, 20, 1e-6)
         for g, w in zip(got, want):
             self.assertTrue(torch.equal(g, w))
-
-    def test_v41_backend_has_no_decoder_replay_tail(self):
-        """TpModelWorker reads attn_backend.tail_forward_metadata after a folded
-        encoder replay; the TPU backend has no decoder replay, so it is None."""
-        from sglang_tpu.models.deepseek_v41.attention_backend import (
-            DSV41TPUAttnBackend,
-        )
-
-        self.assertIsNone(DSV41TPUAttnBackend.tail_forward_metadata)
 
     def test_hc_sublayers_read_through_the_layer(self):
         """attn_hc rebuilds from the layer's current attributes on every read, so
@@ -755,6 +755,135 @@ class TestDSV4TPUPatches(CustomTestCase):
         layer.fn = placeholder
         self.assertIs(layer.attn_hc.fn, placeholder)
         self.assertEqual(layer.attn_hc.cfg, "cfg")
+
+    def test_pool_hooks_chain_the_core_row_reset(self):
+        """Regression: the core pool build registers its own row reset on the req
+        pool, which holds one callback, so the TPU pool hooks' second
+        registration failed every target worker at KV pool init. Both resets
+        must run on each allocation, core first."""
+        from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+        from sglang_tpu.hooks.dsv4 import build_tpu_dsv4_kv_pool
+        from sglang_tpu.models.deepseek_v41.memory_pool import build_tpu_dsv41_kv_pool
+
+        calls = []
+        pool = SimpleNamespace(
+            _unified_kv=False,
+            clear_c4_req_states=lambda rows: calls.append(("tpu_c4", rows)),
+            clear_request_slots=lambda rows: calls.append(("tpu_slots", rows)),
+        )
+
+        def core_build(kvc, *, req_to_token_pool):
+            req_to_token_pool.register_on_alloc_rows(
+                lambda rows: calls.append(("core", rows))
+            )
+            return pool
+
+        cases = (
+            (build_tpu_dsv4_kv_pool, [4, 128], "tpu_c4"),
+            (build_tpu_dsv41_kv_pool, [0, 2, 4, 128], "tpu_slots"),
+        )
+        for hook, ratios, tpu_reset in cases:
+            with self.subTest(hook=hook.__name__):
+                calls.clear()
+                req_to_token_pool = object.__new__(ReqToTokenPool)
+                kvc = SimpleNamespace(
+                    is_draft_worker=False,
+                    model_config=SimpleNamespace(compress_ratios=ratios),
+                )
+                hook(core_build, kvc, req_to_token_pool=req_to_token_pool)
+                req_to_token_pool._on_alloc_rows([3])
+                self.assertEqual(calls, [("core", [3]), (tpu_reset, [3])])
+
+    def test_mhc_mix_stats_off_cuda_uses_the_torch_sinkhorn(self):
+        """Regression: core's mHC mix stats call the TileLang hc_split_sinkhorn
+        on every platform but XPU, so compile tracing on TPU failed with
+        "tilelang is not installed". Off CUDA they must give the core torch
+        reference's result."""
+        import functools
+        import sys
+        from unittest.mock import patch
+
+        from sglang.kernels.ops.layernorm import mhc as mhc_kernels
+        from sglang.srt.models import deepseek_v4_mhc
+        from sglang.srt.models.deepseek_v4 import _hc_split_sinkhorn_torch
+        from sglang_tpu.hooks.dsv4 import tpu_dsv4_hc_split_sinkhorn
+
+        mult, hidden, tokens = 4, 64, 3
+        cfg = deepseek_v4_mhc.HcConfig(
+            mult=mult,
+            sinkhorn_iters=20,
+            eps=1e-6,
+            rms_eps=1e-6,
+            hidden=hidden,
+            pre_from_prev=True,
+            cp_prefill=False,
+        )
+        gen = torch.Generator().manual_seed(0)
+        hc = deepseek_v4_mhc.HcSubLayer(
+            cfg=cfg,
+            fn=torch.randn((2 + mult) * mult, mult * hidden, generator=gen),
+            scale=torch.rand(3, generator=gen),
+            base=torch.randn((2 + mult) * mult, generator=gen),
+            norm=None,
+        )
+        x = torch.randn(tokens, mult, hidden, generator=gen, dtype=torch.bfloat16)
+        hooked = functools.partial(
+            tpu_dsv4_hc_split_sinkhorn, mhc_kernels.hc_split_sinkhorn
+        )
+        # The TileLang kernel cannot run here; make reaching it fail fast.
+        with (
+            patch.dict(sys.modules, {"tilelang": None}),
+            patch.object(mhc_kernels, "hc_split_sinkhorn", hooked),
+        ):
+            pre, post, comb = deepseek_v4_mhc._mix_stats_impl(hc, x)
+
+        x_flat = x.flatten(1).float()
+        rsqrt = torch.rsqrt(x_flat.square().mean(-1, keepdim=True) + cfg.rms_eps)
+        mixes = (torch.nn.functional.linear(x_flat, hc.fn) * rsqrt).unsqueeze(1)
+        ref = _hc_split_sinkhorn_torch(
+            mixes, hc.scale, hc.base, mult, cfg.sinkhorn_iters, cfg.eps
+        )
+        for got, want in zip((pre, post, comb), ref):
+            self.assertTrue(torch.equal(got, want.squeeze(1)))
+
+    def test_hyper_connections_follow_reparametrized_weights(self):
+        """Regression: the mHC forward read each layer's hyper-connection weights
+        from tuples bound at load, so the direct tracer's parameter swap missed
+        them and compile failed on an unprovided [3] fp32 constant. Under a
+        reparametrization they must read the swapped tensors."""
+        from torch.nn.utils.stateless import _reparametrize_module
+
+        from sglang.srt.models import deepseek_v4_mhc
+        from sglang.srt.models.deepseek_v4 import DeepseekV4PlatformDecoderLayer
+        from sglang_tpu.hooks.dsv4 import tpu_dsv4_live_hc_sublayers
+
+        layer = object.__new__(DeepseekV4PlatformDecoderLayer)
+        torch.nn.Module.__init__(layer)
+        layer.hc_pre_from_prev_sublayer = True
+        layer.hc_cfg = deepseek_v4_mhc.HcConfig(4, 20, 1e-6, 1e-6, 8, True, False)
+        for site in ("attn", "ffn"):
+            for name, shape in (("fn", (24, 32)), ("scale", (3,)), ("base", (24,))):
+                setattr(
+                    layer,
+                    f"hc_{site}_{name}",
+                    torch.nn.Parameter(torch.zeros(shape), requires_grad=False),
+                )
+        layer.input_layernorm = torch.nn.Identity()
+        layer.post_attention_layernorm = torch.nn.Identity()
+        layer._hc_attn_tf32_parts = layer._hc_ffn_tf32_parts = None
+        layer._hc_attn_bf16_parts = layer._hc_ffn_bf16_parts = None
+        layer._init_hyper_connections()
+        tpu_dsv4_live_hc_sublayers(None, layer)
+
+        swapped = {
+            "hc_attn_scale": torch.ones(3),
+            "hc_ffn_fn": torch.ones(24, 32),
+        }
+        with _reparametrize_module(layer, swapped):
+            self.assertIs(layer.attn_hc.scale, swapped["hc_attn_scale"])
+            self.assertIs(layer.ffn_hc.fn, swapped["hc_ffn_fn"])
+            self.assertIs(layer.ffn_hc.norm, layer.post_attention_layernorm)
+        self.assertIs(layer.attn_hc.scale, layer.hc_attn_scale)
 
     def test_dsv4_tpu_compressor_and_resolution_hooks(self):
         from unittest.mock import MagicMock

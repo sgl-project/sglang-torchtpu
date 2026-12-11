@@ -7,6 +7,7 @@ the warmup needs model config.
 
 from __future__ import annotations
 
+import functools
 import math
 from typing import Any
 
@@ -17,9 +18,11 @@ from sglang_tpu.dflash_utils_tpu import select_dflash_verify_cache_locs_tpu
 from sglang_tpu.experimental.speculative.spec_types import (
     AcceptResult,
     DraftBlockInputs,
+    StepStartRows,
     VerifyRows,
     map_carry,
 )
+from sglang_tpu.experimental.speculative.spec_utils import eager_int32, spec_int_dtype
 from sglang_tpu.sampling_mask import tpu_filter_probs
 from sglang_tpu.spec_op_warmup import SpecOpWarmupContext
 from sglang_tpu.top_k import tpu_top_k
@@ -156,17 +159,21 @@ def pad_state_rows(
 ) -> tuple[torch.Tensor, torch.Tensor, Any]:
     """Live [bs] decode state zero-padded to the [padded_bs] bucket in one program.
 
-    seq_lens become int64; draft_carry is a NamedTuple of row-aligned tensors or
-    None. The owning worker warms each (bs, padded_bs) pair it can serve.
+    seq_lens become int64 (both become int32 with EAGER_INT32_INPUTS, the carried
+    state dtype); draft_carry is a NamedTuple of row-aligned tensors or None. The
+    owning worker warms each (bs, padded_bs) pair it can serve.
     """
 
     def pad(rows: torch.Tensor) -> torch.Tensor:
         pad_rows = padded_bs - rows.shape[0]
         return torch.nn.functional.pad(rows, [0, 0] * (rows.dim() - 1) + [0, pad_rows])
 
+    if eager_int32():
+        bonus_tokens = bonus_tokens.to(torch.int32)
+        seq_lens = seq_lens.to(torch.int32)
     return (
         pad(bonus_tokens),
-        pad(seq_lens.to(torch.int64)),
+        pad(seq_lens.to(spec_int_dtype())),
         map_carry(draft_carry, pad),
     )
 
@@ -179,6 +186,123 @@ def select_verify_rows(
     num_rows: int | None = None,
 ) -> VerifyRows:
     """Select active rows; the worker warms its capacity/width combinations."""
+    return _verify_rows_of(verify_cache_candidates, committed_lens, seq_lens, num_rows)
+
+
+@compiled_op()
+def select_verify_rows_packed(
+    verify_window_packed: torch.Tensor,
+    seq_lens: torch.Tensor,
+    num_rows: int | None = None,
+) -> VerifyRows:
+    """select_verify_rows on one [pbs, 2 * capacity + 1] upload: the candidate
+    window then the committed base as the last column
+    (SGLANG_TPU_DSV41_VERIFY_INPUT_PACK). The split is part of this program, so
+    the step launches nothing extra; the rows are select_verify_rows' bitwise."""
+    return _verify_rows_of(
+        verify_window_packed[:, :-1],
+        verify_window_packed[:, -1],
+        seq_lens,
+        num_rows,
+    )
+
+
+@compiled_op()
+def select_step_rows_packed(
+    verify_window_packed: torch.Tensor,
+    seq_lens: torch.Tensor,
+    num_rows: int,
+    bonus_tokens: torch.Tensor,
+    live_mask: torch.Tensor,
+    mask_token_id: int,
+    width: int,
+    req_pool_indices: torch.Tensor | None = None,
+    ring: tuple[int, int, int] | None = None,
+) -> StepStartRows:
+    """The step-start programs as one (SGLANG_TPU_DSV41_STEP_START_ROWS): all
+    their inputs exist when the step starts.
+
+    - rows: select_verify_rows_packed(verify_window_packed, seq_lens, num_rows)
+      (as step() selects);
+    - draft_inputs: build_draft_block_inputs(bonus_tokens, rows, seq_lens,
+      live_mask, mask_token_id, width);
+    - ring_rows: draft_ring_rows(rows, req_pool_indices, *ring) when ring
+      (the draft ring constants) is given, else None.
+
+    Each value is its separate op's bitwise: the same functions on the same
+    values. The target and ring locations stay separate leaves, and a leaf that
+    would repeat another output (ring positions, the block's row slices) is its
+    own copy, so no two outputs share a buffer. The owning worker warms it per
+    bucket x width (_warmup_logical_bs_ops)."""
+    rows = _verify_rows_of(
+        verify_window_packed[:, :-1],
+        verify_window_packed[:, -1],
+        seq_lens,
+        num_rows,
+    )
+    block = _draft_block_inputs_of(
+        bonus_tokens, rows, seq_lens, live_mask, mask_token_id, width
+    )
+    # Built anew rather than with _replace, which Dynamo cannot trace.
+    block = DraftBlockInputs(
+        input_ids=block.input_ids,
+        positions=block.positions.clone(),
+        cache_locs=block.cache_locs.clone(),
+        seq_lens=block.seq_lens,
+        extend_prefix_lens=block.extend_prefix_lens,
+        extend_seq_lens=block.extend_seq_lens,
+    )
+    ring_rows = None
+    if ring is not None:
+        assert req_pool_indices is not None
+        locs = _ring_rows_of(rows, req_pool_indices, *ring)
+        ring_rows = VerifyRows(
+            positions=locs.positions.clone(),
+            cache_locs=locs.cache_locs,
+            flat_positions=locs.flat_positions.clone(),
+            flat_cache_locs=locs.flat_cache_locs,
+        )
+    return StepStartRows(rows=rows, draft_inputs=block, ring_rows=ring_rows)
+
+
+@functools.cache
+def step_start_fields_op(relay_fn, row_fields_fn):
+    """SGLANG_TPU_DSV41_STEP_START_ROW_FIELDS: one compiled op running a held
+    relay's function (relay_fn; None: no relay), select_step_rows_packed, and
+    row_fields_fn (DSV4.1's _row_fields_tensors) on the step-start's draft block
+    positions / cache slots and on its verify rows, each with its own layout.
+    Every body is its separate op's function on the same values, and none reads
+    another's outputs but the row fields reading the step-start's rows, as their
+    separate ops read them (the forwards' positions / out_cache_loc are those
+    very outputs). Returns (relay outputs or None, StepStartRows, draft fields,
+    verify fields)."""
+    from sglang_tpu.experimental.speculative.relay_pad import unshare_step_args
+
+    step_fn = select_step_rows_packed.__wrapped__
+
+    @compiled_op()
+    def step_rows_fields_packed(
+        relay_args, shares: str, step_args: tuple, draft_rows: tuple, verify_rows
+    ) -> tuple:
+        relayed = None
+        if relay_args is not None:
+            relayed = relay_fn(*unshare_step_args(relay_args, shares, step_args))
+        start = step_fn(*step_args)
+        block = start.draft_inputs
+        draft = row_fields_fn(block.positions, block.cache_locs, *draft_rows)
+        rows = start.rows
+        verify = row_fields_fn(rows.flat_positions, rows.flat_cache_locs, *verify_rows)
+        return relayed, start, draft, verify
+
+    return step_rows_fields_packed
+
+
+def _verify_rows_of(
+    verify_cache_candidates: torch.Tensor,
+    committed_lens: torch.Tensor,
+    seq_lens: torch.Tensor,
+    num_rows: int | None,
+) -> VerifyRows:
     if num_rows is None:
         num_rows = verify_cache_candidates.shape[1] // 2
     cache_locs = select_dflash_verify_cache_locs_tpu(
@@ -221,6 +345,19 @@ def build_draft_block_inputs(
 
     Model config sets width and mask_token_id, so the owning worker warms this op.
     """
+    return _draft_block_inputs_of(
+        bonus_tokens, rows, seq_lens, live_mask, mask_token_id, width
+    )
+
+
+def _draft_block_inputs_of(
+    bonus_tokens: torch.Tensor,
+    rows: VerifyRows,
+    seq_lens: torch.Tensor,
+    live_mask: torch.Tensor,
+    mask_token_id: int,
+    width: int,
+) -> DraftBlockInputs:
     pbs = bonus_tokens.shape[0]
     mask_tokens = torch.full(
         (pbs, width - 1),
@@ -695,6 +832,7 @@ def simulated_real_draft_accept_inputs(
     Follows the upstream spec_utils rule: the accepted rows commit the draft's own tokens
     and the bonus is the target's token at the first unaccepted row. Eager on purpose: the
     outputs feed finalize_accept, whose programs warmup already builds per bucket.
+    SGLANG_TPU_SPEC_SIM_ACCEPT_COMPILED traces it inside one program instead.
 
     Args:
         target_argmax: [bs, N + 1] the target's greedy token id at each verify row.
@@ -742,6 +880,13 @@ def _finalize(
     live_mask: torch.Tensor,
 ) -> AcceptResult:
     """Accepted tokens and new lengths; padded rows commit nothing so their positions stay 0."""
+    last_steps_dtype = torch.int64
+    if eager_int32():
+        # Every output keeps the carried dtypes (int32): seq_lens' for the
+        # lengths, draft_tokens' for the tokens, so no output is an s64 buffer.
+        num_correct_drafts = num_correct_drafts.to(seq_lens.dtype)
+        bonus_tokens = bonus_tokens.to(draft_tokens.dtype)
+        last_steps_dtype = seq_lens.dtype
     n = draft_tokens.shape[1]
     rows_idx = torch.arange(n + 1, device=draft_tokens.device)[None, :]
     num_correct_col = num_correct_drafts[:, None]
@@ -763,7 +908,7 @@ def _finalize(
         window_tokens=accept_tokens.clamp_min(0).reshape(-1),
         window_seq_lens=seq_lens + (n + 1),
         live_mask=live_mask,
-        last_steps=accept_lens.to(torch.int64) - 1,
+        last_steps=accept_lens.to(last_steps_dtype) - 1,
     )
 
 
@@ -776,6 +921,19 @@ def accept_greedy_step(
     live_mask: torch.Tensor,
 ) -> AcceptResult:
     """accept_drafts_greedy and _finalize in one program."""
+    return _accept_greedy_body(
+        target_logits, draft_tokens, num_verify_drafts, seq_lens, live_mask
+    )
+
+
+def _accept_greedy_body(
+    target_logits: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    num_verify_drafts: torch.Tensor,
+    seq_lens: torch.Tensor,
+    live_mask: torch.Tensor,
+) -> AcceptResult:
+    """accept_greedy_step's whole body (FUSED_ACCEPT["greedy_logits"])."""
     num_correct, bonus = accept_drafts_greedy(
         target_logits, draft_tokens, num_verify_drafts
     )
@@ -943,6 +1101,20 @@ def accept_greedy_top_k_step(
     live_mask: torch.Tensor,
 ) -> AcceptResult:
     """accept_greedy_step on the verify's descending top-k ids; the owner warms it."""
+    return _accept_greedy_top_k_body(
+        top_ids, draft_tokens, num_verify_drafts, seq_lens, live_mask
+    )
+
+
+def _accept_greedy_top_k_body(
+    top_ids: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    num_verify_drafts: torch.Tensor,
+    seq_lens: torch.Tensor,
+    live_mask: torch.Tensor,
+) -> AcceptResult:
+    """accept_greedy_top_k_step's whole body, casts included
+    (FUSED_ACCEPT["greedy_top_k"])."""
     bs, n = draft_tokens.shape
     # int32 compares and picks: int64 lanes are emulated on TPU.
     target_argmax = top_ids[:, 0].view(bs, n + 1).to(torch.int32)
@@ -959,6 +1131,205 @@ def accept_greedy_top_k_step(
 
 
 @compiled_op()
+def simulated_real_accept_top_k_step(
+    top_ids: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    forced_correct: torch.Tensor,
+    num_verify_drafts: torch.Tensor,
+    seq_lens: torch.Tensor,
+    live_mask: torch.Tensor,
+) -> AcceptResult:
+    """SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token on the verify's top-k ids, in one
+    program (SGLANG_TPU_SPEC_SIM_ACCEPT_COMPILED): the eager branch of TpuSpecWorker._accept
+    traced whole. Pure tensors in and out; the owner warms it per bucket.
+
+    Args:
+        top_ids: [pbs * (N + 1), TARGET_CANDIDATES] descending top-k ids per verify row.
+        draft_tokens: [pbs, N] the drafts verified this step.
+        forced_correct: [pbs] forced number of accepted drafts (simulated sampler).
+        num_verify_drafts: [pbs] drafts each request can verify this step.
+        seq_lens: [pbs] lengths before the verify.
+        live_mask: [pbs] live rows.
+    """
+    return _sim_accept_top_k_body(
+        top_ids, draft_tokens, forced_correct, num_verify_drafts, seq_lens, live_mask
+    )
+
+
+def _sim_accept_top_k_body(
+    top_ids: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    forced_correct: torch.Tensor,
+    num_verify_drafts: torch.Tensor,
+    seq_lens: torch.Tensor,
+    live_mask: torch.Tensor,
+) -> AcceptResult:
+    """simulated_real_accept_top_k_step's whole body (FUSED_ACCEPT["sim_top_k"])."""
+    bs, n = draft_tokens.shape
+    num_correct, bonus = simulated_real_draft_accept_inputs(
+        top_ids[:, 0].reshape(bs, n + 1),
+        draft_tokens,
+        forced_correct,
+        num_verify_drafts,
+    )
+    return _finalize(draft_tokens, num_correct, bonus, seq_lens, live_mask)
+
+
+@compiled_op()
+def simulated_real_accept_logits_step(
+    target_logits: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    forced_correct: torch.Tensor,
+    num_verify_drafts: torch.Tensor,
+    seq_lens: torch.Tensor,
+    live_mask: torch.Tensor,
+) -> AcceptResult:
+    """simulated_real_accept_top_k_step on full-vocab verify logits
+    [pbs * (N + 1), V] float32 (the verify without distributed top-k, e.g. attention
+    DP): the target's token per row is their argmax, as the eager branch takes it."""
+    return _sim_accept_logits_body(
+        target_logits,
+        draft_tokens,
+        forced_correct,
+        num_verify_drafts,
+        seq_lens,
+        live_mask,
+    )
+
+
+def _sim_accept_logits_body(
+    target_logits: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    forced_correct: torch.Tensor,
+    num_verify_drafts: torch.Tensor,
+    seq_lens: torch.Tensor,
+    live_mask: torch.Tensor,
+) -> AcceptResult:
+    """simulated_real_accept_logits_step's whole body (FUSED_ACCEPT["sim_logits"])."""
+    bs, n = draft_tokens.shape
+    num_correct, bonus = simulated_real_draft_accept_inputs(
+        torch.argmax(target_logits, dim=-1).reshape(bs, n + 1),
+        draft_tokens,
+        forced_correct,
+        num_verify_drafts,
+    )
+    return _finalize(draft_tokens, num_correct, bonus, seq_lens, live_mask)
+
+
+# SGLANG_TPU_DSV41_ACCEPT_IN_WRITER: the accept ops the draft KV writer traces in
+# place of their own program, by variant (a static element of the writer's key).
+# Each maps to the very body its standalone op calls, so outputs are the same
+# values and dtypes. Inputs: the standalone op's arguments, in its order;
+# live_mask is always last.
+FUSED_ACCEPT = {
+    "sim_logits": _sim_accept_logits_body,
+    "sim_top_k": _sim_accept_top_k_body,
+    "greedy_logits": _accept_greedy_body,
+    "greedy_top_k": _accept_greedy_top_k_body,
+}
+# The standalone compiled op of each variant (the env-off / fallback path).
+FUSED_ACCEPT_OPS = {
+    "sim_logits": simulated_real_accept_logits_step,
+    "sim_top_k": simulated_real_accept_top_k_step,
+    "greedy_logits": accept_greedy_step,
+    "greedy_top_k": accept_greedy_top_k_step,
+}
+
+
+def fused_accept_warm_args(
+    variant: str,
+    *,
+    pbs: int,
+    width: int,
+    vocab_size: int,
+    device: torch.device | str,
+    forced_correct: torch.Tensor | None = None,
+    num_verify_drafts: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, ...]:
+    """FUSED_ACCEPT[variant]'s inputs at bucket pbs and verify width, shaped and
+    typed as serving's (the same dtypes the standalone ops' warmups use): float32
+    [pbs * width, vocab_size] logits or int32 [pbs * width, TARGET_CANDIDATES] top-k
+    ids, spec_int_dtype [pbs, width - 1] drafts, the simulated forced-correct
+    tensor (the worker's cached [pbs] tensor; sim variants only), int32 [pbs]
+    verify caps (or the worker's), spec_int_dtype seq_lens, bool live_mask (all
+    False: the warmup commits no row, as the unfused writer warms with zero
+    commit_lens). Shared by the writer's warmup and the tests, so both build the
+    keys serving calls."""
+    int_dtype = spec_int_dtype()
+    if variant.endswith("_logits"):
+        target = torch.zeros(
+            (pbs * width, vocab_size), dtype=torch.float32, device=device
+        )
+    elif variant.endswith("_top_k"):
+        target = torch.zeros(
+            (pbs * width, TARGET_CANDIDATES), dtype=torch.int32, device=device
+        )
+    else:
+        raise ValueError(f"unknown fused accept variant {variant!r}")
+    if num_verify_drafts is None:
+        num_verify_drafts = torch.full(
+            (pbs,), width - 1, dtype=torch.int32, device=device
+        )
+    head = (target, torch.zeros((pbs, width - 1), dtype=int_dtype, device=device))
+    if variant.startswith("sim_"):
+        if forced_correct is None:
+            raise ValueError("a simulated accept warms with its forced_correct tensor")
+        head = (*head, forced_correct)
+    elif not variant.startswith("greedy_"):
+        raise ValueError(f"unknown fused accept variant {variant!r}")
+    return (
+        *head,
+        num_verify_drafts,
+        torch.zeros((pbs,), dtype=int_dtype, device=device),
+        torch.zeros((pbs,), dtype=torch.bool, device=device),
+    )
+
+
+@compiled_op()
+def draft_ring_rows(
+    rows: VerifyRows,
+    req_pool_indices: torch.Tensor,
+    reserved_pages: int,
+    ring_pages: int,
+    page_tokens: int,
+) -> VerifyRows:
+    """``rows`` with cache_locs the draft SWA ring rows of each verify position
+    (request_window.ring_rows: page reserved + slot * ring_pages + (position //
+    page_tokens) % ring_pages); slot 0 (bucket padding) writes nothing (0), as the
+    zero-padded host ring window gave (SGLANG_TPU_SPEC_DEVICE_DRAFT_RING_ROWS).
+    A row whose target cache loc is 0 (dead: guarded or masked by the selector)
+    writes nothing either. Address math in int32 (ring rows stay far below 2**31);
+    the locations return int64, as VerifyRows carries them."""
+    return _ring_rows_of(
+        rows, req_pool_indices, reserved_pages, ring_pages, page_tokens
+    )
+
+
+def _ring_rows_of(
+    rows: VerifyRows,
+    req_pool_indices: torch.Tensor,
+    reserved_pages: int,
+    ring_pages: int,
+    page_tokens: int,
+) -> VerifyRows:
+    slots = req_pool_indices.to(torch.int32)[:, None]
+    positions = rows.positions.to(torch.int32)
+    page = reserved_pages + slots * ring_pages + (positions // page_tokens) % ring_pages
+    locs = page * page_tokens + positions % page_tokens
+    live = (slots != 0) & (rows.cache_locs != 0)
+    # The cache-loc dtype of the rows: int64, or int32 with EAGER_INT32_INPUTS.
+    locs = torch.where(live, locs, torch.zeros_like(locs)).to(
+        torch.int32 if eager_int32() else torch.int64
+    )
+    return VerifyRows(
+        positions=rows.positions,
+        cache_locs=locs,
+        flat_positions=rows.flat_positions,
+        flat_cache_locs=locs.reshape(-1),
+    )
+
+
+@compiled_op()
 def live_result_rows(
     accept_tokens: torch.Tensor, accept_lens: torch.Tensor, bs: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -968,6 +1339,29 @@ def live_result_rows(
     program per (bucket, bs, store) that warmup never builds.
     """
     return accept_tokens[:bs].reshape(-1), accept_lens[:bs]
+
+
+@compiled_op()
+def live_relay_rows(
+    accept_tokens: torch.Tensor,
+    accept_lens: torch.Tensor,
+    bonus_tokens: torch.Tensor,
+    seq_lens: torch.Tensor,
+    bs: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """live_result_rows plus the [bs] bonus tokens and new seq lens the FutureMap
+    relays (SGLANG_TPU_SPEC_FRESH_RELAY_ROWS), all fresh buffers, in one program.
+
+    [:bs] views of the [padded_bs] state reach the eager publish / stash
+    index_copy_, which can materialize each one in its own (padded_bs, bs)
+    program; fresh rows make the store's input the [bs] buffer warmup builds.
+    """
+    return (
+        accept_tokens[:bs].reshape(-1),
+        accept_lens[:bs],
+        bonus_tokens[:bs],
+        seq_lens[:bs],
+    )
 
 
 def _verify_mask(num_verify_drafts: torch.Tensor, n: int) -> torch.Tensor:
@@ -980,14 +1374,15 @@ def _verify_mask(num_verify_drafts: torch.Tensor, n: int) -> torch.Tensor:
 def _accept_warmup_args(
     ctx: SpecOpWarmupContext, *, sampled: bool
 ) -> tuple[torch.Tensor, ...]:
-    # Must match the serving call: float32 logits, int64 drafts, int32 caps.
+    # Must match the serving call: float32 logits, spec_int_dtype drafts (int64,
+    # or int32 with EAGER_INT32_INPUTS), int32 caps.
     bs, rows = ctx.physical_bs, ctx.num_verify_tokens
     n = rows - 1
     args = (
         torch.zeros(
             (bs * rows, ctx.vocab_size), dtype=torch.float32, device=ctx.device
         ),
-        torch.zeros((bs, n), dtype=torch.int64, device=ctx.device),
+        torch.zeros((bs, n), dtype=spec_int_dtype(), device=ctx.device),
         torch.full((bs,), n, dtype=torch.int32, device=ctx.device),
     )
     if not sampled:
@@ -1004,7 +1399,7 @@ def _accept_step_warmup_args(
 ) -> tuple[torch.Tensor, ...]:
     bs = ctx.physical_bs
     tail = (
-        torch.zeros((bs,), dtype=torch.int64, device=ctx.device),
+        torch.zeros((bs,), dtype=spec_int_dtype(), device=ctx.device),
         torch.ones((bs,), dtype=torch.bool, device=ctx.device),
     )
     if not sampled:
@@ -1026,19 +1421,21 @@ def _verify_tokens_warmup_args(
     ctx: SpecOpWarmupContext,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     bs, n = ctx.physical_bs, ctx.num_verify_tokens - 1
+    int_dtype = spec_int_dtype()
     return (
-        torch.zeros((bs,), dtype=torch.int64, device=ctx.device),
-        torch.zeros((bs, n), dtype=torch.int64, device=ctx.device),
+        torch.zeros((bs,), dtype=int_dtype, device=ctx.device),
+        torch.zeros((bs, n), dtype=int_dtype, device=ctx.device),
     )
 
 
 def _finalize_warmup_args(ctx: SpecOpWarmupContext) -> tuple[torch.Tensor, ...]:
     bs, n = ctx.physical_bs, ctx.num_verify_tokens - 1
+    int_dtype = spec_int_dtype()
     return (
-        torch.zeros((bs, n), dtype=torch.int64, device=ctx.device),
-        torch.zeros((bs,), dtype=torch.int64, device=ctx.device),
-        torch.zeros((bs,), dtype=torch.int64, device=ctx.device),
-        torch.zeros((bs,), dtype=torch.int64, device=ctx.device),
+        torch.zeros((bs, n), dtype=int_dtype, device=ctx.device),
+        torch.zeros((bs,), dtype=int_dtype, device=ctx.device),
+        torch.zeros((bs,), dtype=int_dtype, device=ctx.device),
+        torch.zeros((bs,), dtype=int_dtype, device=ctx.device),
         torch.ones((bs,), dtype=torch.bool, device=ctx.device),
     )
 

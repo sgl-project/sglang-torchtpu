@@ -34,7 +34,13 @@ from sglang_tpu.experimental.speculative.dflash.draft_kv_ring import (
     DraftKvRingFloors,
 )
 from sglang_tpu.experimental.speculative.draft_worker import TpuDraftWorker
-from sglang_tpu.experimental.speculative.spec_ops import sample_tokens
+from sglang_tpu.experimental.speculative.packed_result import pack_result_device
+from sglang_tpu.experimental.speculative.spec_ops import FUSED_ACCEPT, sample_tokens
+from sglang_tpu.experimental.speculative.spec_types import AcceptResult, PendingAccept
+
+# The fused writer returns AcceptResult minus live_mask positionally
+# (_write_draft_kv_eager) and write_draft_kv rebuilds it: pin the field order.
+assert AcceptResult._fields[7:] == ("live_mask", "last_steps"), AcceptResult._fields
 from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool
 
 # (step_logits [pbs, V], step_idx) -> sampled [pbs] tokens.
@@ -89,9 +95,12 @@ class TpuBlockDraftWorker(TpuDraftWorker):
     Attributes:
       block_width: Rows per request in the draft block forward [r, m, ..., m].
       mask_token_id: Token filling the block after the root token.
+      pack_result_d2h: Commit packs the result (SGLANG_TPU_DSV41_PACKED_RESULT_D2H);
+        set by the spec worker before the draft precompiles.
     """
 
     block_width: int
+    pack_result_d2h: bool = False
     mask_token_id: int
     # Set by alloc_memory_pool when the draft KV lives in a per-request ring.
     kv_ring: DraftKvRing | None = None
@@ -236,6 +245,8 @@ class TpuBlockDraftWorker(TpuDraftWorker):
         return None
 
     def precompile_draft(self) -> None:
+        # The policy exists only once init_cuda_graphs built it.
+        self._compile_policy().pack_result_d2h = self.pack_result_d2h
         self._compile_policy().precompile_draft(
             self.model_runner.attn_backend,
             kv_writer=self._write_draft_kv_eager,
@@ -250,21 +261,75 @@ class TpuBlockDraftWorker(TpuDraftWorker):
         cache_loc: torch.Tensor,
         cache_loc_2d: torch.Tensor | None = None,
         commit_lens: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+        pack_tokens: torch.Tensor | None = None,
+        accept_plan: PendingAccept | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, AcceptResult]:
         """Project target hidden into the draft context KV (extend: all rows; commit: accepted).
 
-        Returns the writer's kv_fence_tail.
+        Returns the writer's kv_fence_tail: with pack_tokens (commit's accept
+        tokens), the packed result (packed_result.pack_result_device). With
+        accept_plan (SGLANG_TPU_DSV41_ACCEPT_IN_WRITER; in place of commit_lens
+        and pack_tokens) the writer computes the accept first, in its program:
+        returns the packed result and the AcceptResult, whose live_mask is the
+        plan's (the bucket's) tensor.
         """
+        if accept_plan is not None:
+            return self._write_draft_kv_accept(
+                target_hidden=target_hidden,
+                positions=positions,
+                cache_loc=cache_loc,
+                cache_loc_2d=cache_loc_2d,
+                commit_lens=commit_lens,
+                pack_tokens=pack_tokens,
+                accept_plan=accept_plan,
+            )
         # Pads to the warmed bucket, then runs the compiled _write_draft_kv_eager.
+        # pack_tokens is forwarded only when given: other calls keep their structure.
+        extra = {} if pack_tokens is None else {"pack_tokens": pack_tokens}
         tail = self._compile_policy().append_target_hidden_to_draft_kv_by_loc_tpu(
             target_hidden=target_hidden,
             cache_loc=cache_loc,
             positions=positions,
             cache_loc_2d=cache_loc_2d,
             commit_lens=commit_lens,
+            **extra,
         )
         assert tail is not None
         return tail
+
+    def _write_draft_kv_accept(
+        self,
+        *,
+        target_hidden: torch.Tensor,
+        positions: torch.Tensor,
+        cache_loc: torch.Tensor,
+        cache_loc_2d: torch.Tensor | None,
+        commit_lens: torch.Tensor | None,
+        pack_tokens: torch.Tensor | None,
+        accept_plan: PendingAccept,
+    ) -> tuple[torch.Tensor, AcceptResult]:
+        """write_draft_kv's fused-accept form (SGLANG_TPU_DSV41_ACCEPT_IN_WRITER)."""
+        if not self.pack_result_d2h:
+            raise ValueError("The fused accept writer needs the packed result.")
+        if commit_lens is not None or pack_tokens is not None:
+            raise ValueError("accept_plan replaces commit_lens and pack_tokens.")
+        if cache_loc_2d is None:
+            raise ValueError("accept_plan is a verify commit's (cache_loc_2d).")
+        # The policy canonicalises the inputs first (canonical_accept_inputs: the
+        # layout the standalone op got from compiled_op's wrapper).
+        out = self._compile_policy().append_target_hidden_to_draft_kv_by_loc_tpu(
+            target_hidden=target_hidden,
+            cache_loc=cache_loc,
+            positions=positions,
+            cache_loc_2d=cache_loc_2d,
+            accept_variant=accept_plan.variant,
+            accept_inputs=accept_plan.inputs,
+        )
+        # (packed, *AcceptResult without live_mask): live_mask passes through the
+        # accept unchanged, so the bucket's tensor is re-attached rather than
+        # returned from the program as an input.
+        assert len(out) == 9, len(out)
+        return out[0], AcceptResult(*out[1:8], accept_plan.live_mask, out[8])
 
     def _write_draft_kv_eager(
         self,
@@ -274,6 +339,43 @@ class TpuBlockDraftWorker(TpuDraftWorker):
         positions: torch.Tensor,
         cache_loc_2d: torch.Tensor | None = None,
         commit_lens: torch.Tensor | None = None,
+        pack_tokens: torch.Tensor | None = None,
+        accept_variant: str | None = None,
+        accept_inputs: tuple[torch.Tensor, ...] | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+        accept = None
+        if accept_variant is not None:
+            # SGLANG_TPU_DSV41_ACCEPT_IN_WRITER: the accept op's whole body, traced
+            # here ahead of the KV write that commits its lengths.
+            accept = FUSED_ACCEPT[accept_variant](*accept_inputs)
+            commit_lens, pack_tokens = accept.accept_lens, accept.accept_tokens
+        tail = self._write_draft_kv_tail(
+            target_hidden=target_hidden,
+            cache_loc=cache_loc,
+            positions=positions,
+            cache_loc_2d=cache_loc_2d,
+            commit_lens=commit_lens,
+        )
+        if pack_tokens is None:
+            return tail
+        # In this compiled program, after the KV write the tail reads: the packed
+        # result is the step's kv_fence_tail and its one D2H (packed_result.py).
+        assert commit_lens is not None
+        packed = pack_result_device(pack_tokens, commit_lens, tail)
+        if accept is None:
+            return packed
+        # Every AcceptResult field but live_mask (an input, re-attached on the host
+        # by _write_draft_kv_accept), in field order.
+        return (packed, *accept[:7], accept.last_steps)
+
+    def _write_draft_kv_tail(
+        self,
+        *,
+        target_hidden: torch.Tensor,
+        cache_loc: torch.Tensor,
+        positions: torch.Tensor,
+        cache_loc_2d: torch.Tensor | None,
+        commit_lens: torch.Tensor | None,
     ) -> torch.Tensor:
         kv_pool = self.model_runner.token_to_kv_pool
         if isinstance(kv_pool, DeepSeekV4TokenToKVPool):

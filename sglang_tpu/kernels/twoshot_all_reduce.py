@@ -16,6 +16,26 @@ TWOSHOT_ALL_REDUCE_MAX_BYTES = 512 * 1024
 
 
 def _twoshot_all_reduce_kernel(
+    *refs,
+    world_size: int,
+    chunk: int,
+    rank_input: bool = False,
+) -> None:
+    """``rank_input``: the first ref is a scalar-prefetched [1] int32 holding this
+    device's rank (its mesh position) instead of ``lax.axis_index``."""
+    import jax.numpy as jnp
+    from jax import lax
+
+    if rank_input:
+        rank_ref, *refs = refs
+        me = rank_ref[0]
+    else:
+        me = lax.axis_index("model").astype(jnp.int32)
+    _twoshot_body(me, *refs, world_size=world_size, chunk=chunk)
+
+
+def _twoshot_body(
+    me,
     x_ref,
     out_ref,
     scatter_ref,
@@ -29,11 +49,9 @@ def _twoshot_all_reduce_kernel(
     chunk: int,
 ) -> None:
     import jax.numpy as jnp
-    from jax import lax
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
 
-    me = lax.axis_index("model").astype(jnp.int32)
     # Peers write into this kernel's VMEM, so every device must be resident before any send.
     barrier = pltpu.get_barrier_semaphore()
     for offset in range(1, world_size):
@@ -88,11 +106,14 @@ def _twoshot_all_reduce_kernel(
     )
 
 
-def twoshot_all_reduce(x, *, world_size: int, collective_id: int = 7):
+def twoshot_all_reduce(x, *, world_size: int, collective_id: int = 7, rank=None):
     """Sum ``x`` [m, n] over the ``model`` mesh axis, accumulating in f32.
 
-    Every device gets the same rounded total. ``n`` must be a multiple of
-    ``128 * world_size``.
+    Every device gets the same rounded total (each column chunk is summed on its
+    owner, then copied to every rank). ``n`` must be a multiple of
+    ``128 * world_size``. ``rank`` ([1] int32, this device's mesh position):
+    take the rank as an input instead of ``lax.axis_index`` (whose partition id
+    an SPMD-partitioned serving export can refuse); same exchange, same sums.
     """
     import jax
     from jax.experimental import pallas as pl
@@ -101,21 +122,36 @@ def twoshot_all_reduce(x, *, world_size: int, collective_id: int = 7):
     rows, cols = x.shape
     chunk = cols // world_size
     kernel = functools.partial(
-        _twoshot_all_reduce_kernel, world_size=world_size, chunk=chunk
+        _twoshot_all_reduce_kernel,
+        world_size=world_size,
+        chunk=chunk,
+        rank_input=rank is not None,
     )
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    scratch = [
+        pltpu.VMEM((world_size - 1, rows, chunk), x.dtype),
+        pltpu.VMEM((rows, chunk), x.dtype),
+        pltpu.SemaphoreType.DMA((world_size - 1,)),
+        pltpu.SemaphoreType.DMA((world_size - 1,)),
+        pltpu.SemaphoreType.DMA((world_size - 1,)),
+        pltpu.SemaphoreType.DMA((world_size - 1,)),
+    ]
+    specs = dict(in_specs=[vmem], out_specs=vmem, scratch_shapes=scratch)
+    if rank is None:
+        call, args, tag = specs, (x,), ""
+    else:
+        import jax.numpy as jnp
+
+        call = dict(
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=1, grid=(), **specs
+            )
+        )
+        args, tag = (jnp.asarray(rank, jnp.int32).reshape(1), x), "_ri"
     return pl.pallas_call(
         kernel,
         out_shape=jax.ShapeDtypeStruct((rows, cols), x.dtype),
-        in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
-        out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
-        scratch_shapes=[
-            pltpu.VMEM((world_size - 1, rows, chunk), x.dtype),
-            pltpu.VMEM((rows, chunk), x.dtype),
-            pltpu.SemaphoreType.DMA((world_size - 1,)),
-            pltpu.SemaphoreType.DMA((world_size - 1,)),
-            pltpu.SemaphoreType.DMA((world_size - 1,)),
-            pltpu.SemaphoreType.DMA((world_size - 1,)),
-        ],
         compiler_params=pltpu.CompilerParams(collective_id=collective_id),
-        name=f"twoshot_all_reduce_tp{world_size}",
-    )(x)
+        name=f"twoshot_all_reduce{tag}_tp{world_size}",
+        **call,
+    )(*args)

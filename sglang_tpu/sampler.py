@@ -4,6 +4,7 @@ Unsupported sampling features retain the full-vocabulary PyTorch path."""
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import logging
 from dataclasses import replace
@@ -26,7 +27,8 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang_tpu.envs import envs
 from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
-from sglang_tpu.fused_eager import fused_eager_ops, submit
+from sglang_tpu.fused_eager import fused_eager_ops, submit, submit_pending
+from sglang_tpu.host_upload import upload
 from sglang_tpu.top_k import PallasDistributedTopKConfig
 
 logger = logging.getLogger(__name__)
@@ -355,11 +357,75 @@ def _sample_exponential_race(probs: torch.Tensor) -> torch.Tensor:
 
 
 _compiled_sample_exponential_race = compiled_op(uses_rng=True)(_sample_exponential_race)
+
+# TP-deterministic draws (SGLANG_TPU_SPEC_TARGET_TP_DETERMINISTIC): while set, the
+# exponential race takes hash-based uniforms keyed by (step, stream) instead of the
+# device RNG, so every attention-TP rank of a DP group draws the same tokens.
+_TP_DRAW: Optional[tuple[int, int]] = None
+
+
+@contextlib.contextmanager
+def tp_deterministic_draws(step: int, stream: int):
+    """Within this block, sample_exponential_race draws from
+    hash_uniforms(step, stream) (no device RNG)."""
+    global _TP_DRAW
+    previous, _TP_DRAW = _TP_DRAW, (int(step), int(stream))
+    try:
+        yield
+    finally:
+        _TP_DRAW = previous
+
+
+def _fmix32(x: torch.Tensor) -> torch.Tensor:
+    # spec_ops._fmix32 (MurmurHash3's finalizer on int32 lanes of uint32 bits).
+    x = x ^ ((x >> 16) & 0xFFFF)
+    x = x * -2048144789  # 0x85EBCA6B as int32
+    x = x ^ ((x >> 13) & 0x7FFFF)
+    x = x * -1028477387  # 0xC2B2AE35 as int32
+    return x ^ ((x >> 16) & 0xFFFF)
+
+
+def _hashed_race(probs: torch.Tensor, step: torch.Tensor, stream: torch.Tensor):
+    """The exponential race on uniforms hashed from (step, stream, element index):
+    spec_ops.hash_uniforms with the stream as a tensor, so one compiled program
+    serves every step and DP group. The race runs in float32."""
+    key = _fmix32(
+        step.view(1).to(torch.int32) * -1640531535  # 0x9E3779B1
+        + stream.view(1).to(torch.int32) * 2135587861  # 0x7F4A7C15
+    )
+    index = torch.arange(probs.numel(), dtype=torch.int32, device=probs.device)
+    bits = _fmix32(_fmix32(index * 1663821227 + key) ^ key)  # 0x632BE5AB
+    u = (((bits >> 8) & 0xFFFFFF).to(torch.float32) * (1.0 / (1 << 24))).view(
+        probs.shape
+    )
+    e = torch.log(u.clamp_min(torch.finfo(torch.float32).tiny)).neg_()
+    return torch.argmax(probs.float() / e, dim=-1).to(torch.int32)
+
+
+_compiled_hashed_race = compiled_op()(_hashed_race)
+
+
+def _sample_exponential_race_hashed(
+    probs: torch.Tensor, step: int, stream: int
+) -> torch.Tensor:
+    """The TP-deterministic draw: step and stream are uploaded as tensors so the
+    compiled race is reused across steps and DP groups."""
+    # Non-blocking: a blocking upload waits for every queued program (the whole
+    # extend forward), stalling the host before the post-forward launches.
+    step_t = upload(torch.tensor([step], dtype=torch.int64), probs.device)
+    stream_t = upload(torch.tensor([stream], dtype=torch.int64), probs.device)
+    if torch.compiler.is_compiling() or probs.device.type != "tpu":
+        return _hashed_race(probs, step_t, stream_t)
+    return _compiled_hashed_race(probs, step_t, stream_t)
+
+
 _warmed_sampling_draws: set[tuple[torch.Size, torch.dtype, torch.device]] = set()
 
 
 @functools.wraps(_sample_exponential_race)
 def sample_exponential_race(probs: torch.Tensor, *, _warmup_async=False):
+    if _TP_DRAW is not None and not _warmup_async:
+        return _sample_exponential_race_hashed(probs, *_TP_DRAW)
     if torch.compiler.is_compiling():
         return _sample_exponential_race(probs)
     key = (probs.shape, probs.dtype, probs.device)
@@ -371,6 +437,72 @@ def sample_exponential_race(probs: torch.Tensor, *, _warmup_async=False):
     if key not in _warmed_sampling_draws:
         return _sample_exponential_race(probs)
     return _compiled_sample_exponential_race(probs)
+
+
+# SGLANG_TPU_DSV41_LAUNCH_PREP_CUT: set by the V4.1 compile policy in the
+# deployment it validated (set_extend_sample_cut, per target policy); off, no cuts.
+_extend_sample_cut = False
+
+
+def set_extend_sample_cut(enabled: bool) -> None:
+    """Set by each target V4.1 policy at init, on or off (not an enable-only latch:
+    a later policy with the flag off must turn it off)."""
+    global _extend_sample_cut
+    _extend_sample_cut = bool(enabled)
+
+
+def extend_sample_cut_enabled() -> bool:
+    return _extend_sample_cut
+
+
+def warmup_sample_cut(sampler, sampling_info, logits_output):
+    """A sampling warmup's twin of serving's admission (the spec worker's sample
+    hook): its sample cuts the softmax when serving's would."""
+    if (
+        extend_sample_cut_enabled()
+        and isinstance(sampler, TpuSampler)
+        and sampler.admits_cut(sampling_info, logits_output)
+    ):
+        return sampler.cutting()
+    return contextlib.nullcontext()
+
+
+def cut_host_padded_probs(probs: torch.Tensor) -> None:
+    """Launch the temperature softmax that produced ``probs`` (the batch-bucket
+    rows of the forward's logits) as one program, keyed by the bucket. Under a
+    deferring eager mode it otherwise joins whatever else is pending at the draw
+    (the folded-row gather, the positions), a program per arrangement and live
+    request count that warmup never builds. The spec worker's extend sampling
+    warmup runs this same sampler, so it builds the program at every bucket."""
+    submit_pending((probs,))
+
+
+def warmup_sample_draw_rows(
+    *, device: torch.device, row_buckets, vocab_size: int
+) -> None:
+    """SGLANG_TPU_SAMPLE_DRAW_ROW_BUCKETS: precompile the compiled draw at every
+    row bucket, for the full vocabulary and the gathered top-k width, so those
+    draws take the compiled program instead of the eager one, whose fused
+    program key differs between warmup and serving. Call it before the eager
+    sampler warmup, which then runs the same draw boundaries serving runs."""
+    from sglang.srt.compilation.compiled_op import warmup_compiled_op
+    from sglang_tpu.compilation.warmup_queue import current_warmup_queue
+
+    if not envs.SGLANG_TPU_SAMPLE_DRAW_ROW_BUCKETS.get():
+        return
+    queue = current_warmup_queue()
+    if queue is not None and queue.verify:
+        # The verify pass compiles no rng helper: marking its shapes warmed
+        # would send serving to a draw that was never compiled.
+        return
+    widths = sorted({vocab_size, min(MAX_DISTRIBUTED_TOP_K, vocab_size)})
+    with torch.no_grad():
+        for rows in sorted(row_buckets):
+            for width in widths:
+                warmup_compiled_op(
+                    sample_exponential_race,
+                    torch.zeros((rows, width), dtype=torch.float32, device=device),
+                )
 
 
 def _capture_sampling_mask(
@@ -510,6 +642,10 @@ class TpuSampler(Sampler):
     def __init__(self):
         super().__init__()
         self._device_params = _DeviceParamCache()
+        # SGLANG_TPU_DSV41_LAUNCH_PREP_CUT: set around one admitted sample
+        # (cutting(): the spec worker's sample hook in serving, warmup_cut() in its
+        # extend sampling warmup): it launches its softmax as its own program.
+        self.cut_this_sample = False
 
     def forward(
         self,
@@ -595,6 +731,49 @@ class TpuSampler(Sampler):
         self._sync_token_ids_across_tp(batch_next_token_ids, sampling_info)
         return batch_next_token_ids
 
+    @staticmethod
+    def admits_cut(sampling_info, logits_output) -> bool:
+        """Whether a sample's softmax may launch as its own program
+        (cut_host_padded_probs): only the sample warmup builds that program for, an
+        all-stochastic, temperature-only HOST_PADDED sample over the full
+        batch-bucket logits, its params already on the device (no greedy row,
+        top-k / top-p / min-p filter, penalty, logit bias, custom processor, seed,
+        grammar, sampling-mask or support-logprob capture)."""
+        logits = logits_output.next_token_logits
+        return (
+            sampling_info is not None
+            and is_host_padded(sampling_info)
+            and not sampling_info.sampling_params_on_cpu
+            and sampling_info.sampling_mask_batch_indices is None
+            and sampling_info.sampling_support_logprobs_capture_indices is None
+            and not sampling_info.grammars
+            and sampling_info.sampling_seed is None
+            and not sampling_info.is_any_greedy
+            and not sampling_info.need_top_k_sampling
+            and not sampling_info.need_top_p_sampling
+            and not sampling_info.need_min_p_sampling
+            and not sampling_info.has_custom_logit_processor
+            and sampling_info.logit_bias is None
+            and sampling_info.acc_additive_penalties is None
+            and sampling_info.acc_scaling_penalties is None
+            and not (
+                sampling_info.penalizer_orchestrator
+                and sampling_info.penalizer_orchestrator.is_required
+            )
+            and not logits_output.has_next_token_global_top_k
+            and isinstance(logits, torch.Tensor)
+            and logits.shape[0] == sampling_info.temperatures.shape[0]
+        )
+
+    @contextlib.contextmanager
+    def cutting(self):
+        """The samples inside cut their softmax (the caller checked admits_cut)."""
+        self.cut_this_sample = True
+        try:
+            yield
+        finally:
+            self.cut_this_sample = False
+
     def _sync_token_ids_across_tp(
         self, batch_next_token_ids: torch.Tensor, sampling_info: SamplingBatchInfo
     ):
@@ -632,6 +811,8 @@ class TpuSampler(Sampler):
         the sampled token, even though distributed TopK is disabled for them.
         """
 
+        if is_host_padded(sampling_info) and self.cut_this_sample:
+            cut_host_padded_probs(probs)
         capture_rows = sampling_info.sampling_mask_batch_indices
 
         if simple_sampling_case:
@@ -720,6 +901,14 @@ class TpuSampler(Sampler):
                 )
             )
 
+        if _TP_DRAW is not None and sampling_info.sampling_seed is None:
+            # This sort-based fallback draws with torch.multinomial (device RNG), which
+            # tp_deterministic_draws cannot key: refuse rather than diverge.
+            raise RuntimeError(
+                "SGLANG_TPU_SPEC_TARGET_TP_DETERMINISTIC reached the sort-based "
+                "sampling fallback (device RNG); it needs "
+                "SGLANG_TPU_ENABLE_BSEARCH_SAMPLING=1"
+            )
         # Seeded (deterministic) sampling keeps the sort-based reference path.
         sample_result = top_k_top_p_min_p_sampling_from_probs_torch(
             probs,

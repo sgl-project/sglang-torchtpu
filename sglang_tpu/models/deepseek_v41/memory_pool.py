@@ -15,7 +15,8 @@ page DMA without XLA (8, 128) tile interleaving) with zero-copy kernel views:
 - Indexer K, kv_source layers: root packed FP8 int32
   [num_full_pages, rows_per_full, 128] with page_stride=36 (r=1, 72 rows/page)
   or page_stride=40 (r=2, 40 rows/page); flat view int32 [P * page_stride, 128]
-  (``fp8.pages.cache_layout`` with ``page_size=128`` and ``fields=33``).
+  read by the DSv4.1 indexer kernels (``kernels.deepseek_v41.index_selection``)
+  as ``PackedFP8Layout(P, page_stride, 0, 128)`` (``index_k_layout``).
 - Ratio-2 pair state, ratio-2 kv_source layers: root fp32
   [num_req_slots + 1, ring_stride, feat_stride] (ring_stride=8, feat_stride=1024);
   spare slot ``num_req_slots`` holds the read-only ``-1`` sentinel ``(0, -inf)``.
@@ -45,6 +46,7 @@ from sglang.srt.mem_cache.deepseek_v4_compress_state import (
     KVAndScore,
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+    ONLINE_C128,
     DeepSeekV4IndexerPool,
     DeepSeekV4SingleKVPool,
     DeepSeekV4TokenToKVPool,
@@ -54,16 +56,13 @@ from sglang.srt.mem_cache.memory_pool import get_tensor_size_bytes
 from sglang.srt.runtime_context import get_disagg, get_exec, get_schedule
 from sglang.srt.utils import ceil_div
 from sglang_tpu.dsv4.dsv4_memory_pool import _zeros_kv_buffer
-from sglang_tpu.kernels.index_selection.fp8.pages import (
-    TOKENS_PER_ROW,
-    WORD_BYTES,
-    key_fields,
-)
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.models.deepseek_v41.request_window import (
     RESERVED_PAGES,
     RING_PAGES,
     RING_TOKENS,
     DSV41TPURequestWindow,
+    extend_batch_rows,
     ring_rows,
     window_buffer_pages,
 )
@@ -76,9 +75,13 @@ FULL_PAGE_TOKENS = 256
 SWA_PAGE_TOKENS = 64
 LATENT_DIM = 512
 INDEX_HEAD_DIM = 128
-INDEX_PAGE_SIZE = TOKENS_PER_ROW
+# int32 word bytes. The two constants below match PAGE_RECORDS / PAGE_ROWS of
+# kernels.deepseek_v41.index_selection.fp8.cache (kept JAX-free here): a
+# 128-record indexer page holds 32 FP8 word rows plus one FP32 scale row.
+WORD_BYTES = 4
+INDEX_PAGE_SIZE = 128
 PAGE_RECORDS = INDEX_PAGE_SIZE
-PAGE_ROWS = key_fields(INDEX_HEAD_DIM)
+PAGE_ROWS = INDEX_HEAD_DIM // WORD_BYTES + 1
 WORD_LANES = 128
 TPU_SUBLANE_ALIGN = 8
 SCALE_TILE_ROWS = TPU_SUBLANE_ALIGN
@@ -157,6 +160,36 @@ def c2_state_fixed_bytes(
     )
 
 
+# The SparseCore gathers these buffers; one tensor may not exceed 16 GiB (e.g.
+# s32[124245632, 128] = 63.6 GB fails in decoder warmup).
+SPARSECORE_TENSOR_BYTES_MAX = 16 << 30
+
+
+def check_sparsecore_tensor(
+    *, what: str, ratio: int, layers, full_size: int, rows_of, row_bytes: int
+) -> None:
+    """Raise before allocation if rows_of(full_size) rows of row_bytes exceed the
+    SparseCore per-tensor limit, naming the buffer, its source layers and the
+    largest pool (full_size, i.e. --max-total-tokens) that fits."""
+    rows = rows_of(full_size)
+    if rows * row_bytes <= SPARSECORE_TENSOR_BYTES_MAX:
+        return
+    lo, hi = 0, full_size
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if rows_of(mid) * row_bytes <= SPARSECORE_TENSOR_BYTES_MAX:
+            lo = mid
+        else:
+            hi = mid - 1
+    raise ValueError(
+        f"DSV4.1 {what} for compress ratio {ratio} (source layers "
+        f"{list(layers) if layers is not None else '?'}) would be {rows} rows x "
+        f"{row_bytes} B = {rows * row_bytes / 1e9:.1f} GB, over the SparseCore "
+        f"{SPARSECORE_TENSOR_BYTES_MAX >> 30} GiB per-tensor limit; the pool's "
+        f"full_size is {full_size} tokens: cap --max-total-tokens at {lo} or less"
+    )
+
+
 def uses_dsv41_pool(compress_ratios: Sequence[int]) -> bool:
     """Whether a DeepSeek-V4 family model needs this pool (ratio 1 or 2 layers)."""
     return any(ratio in LOW_RATIOS for ratio in compress_ratios)
@@ -229,12 +262,21 @@ class DSV41TPUMainKVPool(DeepSeekV4SingleKVPool):
         enable_memory_saver: bool,
         qk_nope_head_dim: int,
         qk_rope_head_dim: int,
+        source_layers=None,
     ):
         self.ratio = ratio
         self.num_pages = num_main_pages(full_size)
         self.records_per_page = FULL_PAGE_TOKENS // ratio
         self.num_records = self.num_pages * self.records_per_page
         self.scale_step = SCALE_TILE_ELEMENTS // self.records_per_page
+        check_sparsecore_tensor(
+            what="main-record KV buffer",
+            ratio=ratio,
+            layers=source_layers,
+            full_size=full_size,
+            rows_of=lambda n: num_main_records(n, ratio),
+            row_bytes=WORD_LANES * 4,
+        )
         super().__init__(
             full_size // ratio,
             self.records_per_page,
@@ -626,6 +668,7 @@ class DSV41TPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             swa_storage = "draft ring"
         else:
             swa_storage = "paged"
+        self.precompile_request_slot_clear()
         logger.info(
             "DSV41 TPU pool: swa_pages64=%d (%s), sources=%s, main_records=%s, "
             "index_pages=%s",
@@ -743,6 +786,7 @@ class DSV41TPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             enable_memory_saver=enable_memory_saver,
             qk_nope_head_dim=self.qk_nope_head_dim,
             qk_rope_head_dim=self.qk_rope_head_dim,
+            source_layers=(getattr(self, "sources_by_ratio", None) or {}).get(ratio),
         )
 
     def _make_indexer_pool(
@@ -807,9 +851,96 @@ class DSV41TPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         return
 
     def clear_request_slots(self, req_pool_indices: Sequence[int]) -> None:
-        """ReqToTokenPool on_alloc_rows hook (no-op on TPU; see above)."""
-        for req_pool_idx in req_pool_indices:
-            self.clear_request_scoped_state(int(req_pool_idx))
+        """ReqToTokenPool on_alloc_rows hook: reset each reused slot's request-
+        scoped compress-state ring (what the core clear_request_scoped_state
+        does). The ratio-2 TPUPairStatePool is skipped (see _ring_pools and
+        clear_request_scoped_state).
+
+        The core clears ``buffer[start : start + ring]`` per slot, and the slot
+        offset is a constant of that program, so every slot index compiled its
+        own program at serving time. Here one host-built row index, padded to a
+        power-of-two slot count, scatters the cleared rows into every ring: one
+        program per bucket, compiled at pool construction.
+        """
+        slots = [int(i) for i in req_pool_indices]
+        if not slots:
+            return
+        pools = self._ring_pools()
+        if pools is None:
+            for req_pool_idx in slots:
+                self.clear_request_scoped_state(req_pool_idx)
+            return
+        step = self._max_clear_slots()
+        for start in range(0, len(slots), step):
+            self._clear_ring_rows(pools, slots[start : start + step])
+
+    def _ring_pools(self):
+        """Request-scoped ratio-2 rings sharing one ring size, None otherwise."""
+        pools = [
+            p for p in self.compress_state_pools if p is not None and p.request_scoped
+        ]
+        if not pools or any(p.ratio == 128 and ONLINE_C128 for p in pools):
+            return None
+        # TPUPairStatePool (ratio 2) is never eagerly cleared: an eager write
+        # would move the buffer Raiden registered, and _pair_partners routes
+        # every read a reused slot could see to the -1 sentinel instead.
+        if any(isinstance(p, TPUPairStatePool) for p in pools):
+            return None
+        if len({p.ring_size for p in pools}) != 1:
+            return None
+        return pools
+
+    def _max_clear_slots(self) -> int:
+        return 1 << (int(self.num_req_slots) - 1).bit_length()
+
+    def _clear_ring_rows(self, pools, slots: Sequence[int]) -> None:
+        ring = pools[0].ring_size
+        bucket = 1 << (len(slots) - 1).bit_length()
+        # Padding repeats the first slot: clearing a row twice is idempotent.
+        padded = torch.tensor(slots + [slots[0]] * (bucket - len(slots)))
+        rows = (padded[:, None] * ring + torch.arange(ring)).reshape(-1)
+        rows = rows.to(pools[0].kv_score_buffer.kv_score.device, non_blocking=True)
+        for pool in pools:
+            kv_score = pool.kv_score_buffer.kv_score
+            half = kv_score.shape[-1] // 2
+            cleared = torch.cat(
+                [
+                    kv_score.new_zeros((1, half)),
+                    kv_score.new_full((1, half), float("-inf")),
+                ],
+                dim=-1,
+            )
+            kv_score.index_copy_(0, rows, cleared.expand(rows.shape[0], -1))
+
+    def after_first_kv_swap(self) -> None:
+        """KVHandback hook (KV swap): the compress-state rings are now executable
+        outputs, whose form differs from the buffers the slot clear was
+        precompiled on at construction; compile it again on them now (during
+        warmup) rather than on a request's first clear while serving (otherwise
+        tt_jit_index_copy_as_strided compiles after the server is ready).
+
+        Assumes every executable returns the rings in one form (their public
+        shape/strides are checked by the swap; the internal form is not), and
+        runs once even if a ring fell back on the first swapping call."""
+        self.precompile_request_slot_clear(flush=True)
+
+    def precompile_request_slot_clear(self, flush: bool = False) -> None:
+        """Compile the slot clear at every bucket on slot 0, before serving.
+
+        ``flush`` launches each bucket's clear before the next, so under
+        DEFER_AND_FUSE each bucket gets its own program (as at construction)
+        instead of one fused program serving never runs."""
+        pools = self._ring_pools()
+        if pools is None:
+            return
+        bucket = 1
+        while bucket <= self._max_clear_slots():
+            self._clear_ring_rows(pools, [0] * bucket)
+            if flush:
+                from sglang_tpu.fused_eager import submit
+
+                submit(pool.kv_score_buffer.kv_score for pool in pools)
+            bucket *= 2
 
     # ------------------------------------------------------------------ #
     # Kernel buffer accessors (absolute layer ids)
@@ -890,6 +1021,14 @@ class DSV41TPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         ratio, _ = self._low_ratio_item(layer_id)
         return self.index_pools[ratio].page_stride
 
+    def index_k_layout(self, layer_id: int) -> Tuple[int, int, int, int]:
+        """PackedFP8Layout fields (pages, page_stride, page_offset, page_size) of
+        ``get_index_k``: 128-record pages of 33 live word rows at the padded
+        ``index_k_page_stride`` (36 for ratio 1, 40 for ratio 2)."""
+        ratio, _ = self._low_ratio_item(layer_id)
+        pool = self.index_pools[ratio]
+        return pool.num_pages, pool.page_stride, 0, INDEX_PAGE_SIZE
+
     def main_page_records(self, layer_id: int) -> int:
         ratio, _ = self._low_ratio_item(layer_id)
         return self.kv_pools[ratio].page_size
@@ -925,14 +1064,35 @@ class DSV41TPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 slots.append((pool.kv_score_buffer, "kv_score", None))
         return slots
 
+    # direct_compile's KV swap (kv_handback.py): get_state builds a fresh list
+    # and set_state only stores each tensor in its slot. Every state tensor is a
+    # base buffer read through the getters per forward; nothing else keeps one
+    # across steps on today's path.
+    supports_kv_swap = True
+
+    def _state_slots_for_swap(self) -> list[tuple[object, str, Optional[int]]]:
+        """``_state_slots``, cached with SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_LEAN.
+
+        The pools are built at init and their buffer lists are only updated in
+        place; the one owner that changes is the SWA storage (the request window
+        under encoder replay), so the cache is keyed on it."""
+        if not tpu_envs.SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_LEAN.get():
+            return self._state_slots()
+        swa = self._swa_storage()
+        cached = getattr(self, "_swap_slots_cache", None)
+        if cached is None or cached[0] is not swa:
+            cached = (swa, self._state_slots())
+            self._swap_slots_cache = cached
+        return cached[1]
+
     def get_state(self) -> list[torch.Tensor]:
         return [
             getattr(owner, attr) if index is None else getattr(owner, attr)[index]
-            for owner, attr, index in self._state_slots()
+            for owner, attr, index in self._state_slots_for_swap()
         ]
 
     def set_state(self, state: list[torch.Tensor]) -> None:
-        slots = self._state_slots()
+        slots = self._state_slots_for_swap()
         if len(state) != len(slots):
             raise ValueError(
                 f"DSV41TPUTokenToKVPool.set_state expects {len(slots)} tensors, "
@@ -1019,24 +1179,38 @@ class DSV41TPUTokenToKVPool(DeepSeekV4TokenToKVPool):
 # ---------------------------------------------------------------------- #
 
 
+# Set once this process builds the V4.1 TPU pool (target or draft).
+_DSV41_POOL_ACTIVE = False
+
+
+def dsv41_pool_active() -> bool:
+    return _DSV41_POOL_ACTIVE
+
+
 def build_tpu_dsv41_kv_pool(original, kvc, *args, **kwargs):
     """AROUND KVCacheConfigurator._build_dsv4_kv_pool: build DSV41TPUTokenToKVPool
     for a V4.1 model and reset ratio-2 pair state whenever a request slot is
-    (re)allocated. Other DeepSeek-V4 models fall through to ``original``."""
+    (re)allocated, after the core row reset. Other DeepSeek-V4 models fall through to ``original``."""
     import sglang.srt.mem_cache.kv_cache_configurator as kvc_mod
-    from sglang_tpu.hooks.dsv4 import chain_on_alloc_rows
 
     # Keyed on the target's ratios, so a V4.1 draft worker gets this pool too.
     if not uses_dsv41_pool(kvc.model_config.compress_ratios):
         return original(kvc, *args, **kwargs)
+    from sglang_tpu.hooks.dsv4 import build_with_row_reset
+
+    global _DSV41_POOL_ACTIVE
+    _DSV41_POOL_ACTIVE = True
     # The V4 TPU hook would rebind the pool class and register its own slot reset.
     core_build = inspect.unwrap(original)
     with patch.object(kvc_mod, "DeepSeekV4TokenToKVPool", DSV41TPUTokenToKVPool):
-        pool = core_build(kvc, *args, **kwargs)
-    # The draft pool has only ratio-0 layers and shares this req pool.
-    if not kvc.is_draft_worker:
-        chain_on_alloc_rows(kwargs["req_to_token_pool"], pool.clear_request_slots)
-    return pool
+        return build_with_row_reset(
+            build=lambda: core_build(kvc, *args, **kwargs),
+            req_to_token_pool=kwargs["req_to_token_pool"],
+            # The draft pool has only ratio-0 layers and shares this req pool.
+            tpu_reset=lambda pool: (
+                None if kvc.is_draft_worker else pool.clear_request_slots
+            ),
+        )
 
 
 def get_tpu_dsv41_bytes_per_swa_token(original, configurator) -> float:
@@ -1070,7 +1244,9 @@ def get_tpu_dsv41_bytes_per_full_token(original, configurator) -> float:
 
 def window_bytes(*, num_slots: int, chunk_tokens: int, num_layers: int) -> int:
     """SWA bytes of the TPU request window (reserved pages, rings, workspace)."""
-    pages = window_buffer_pages(num_slots=num_slots, chunk_tokens=chunk_tokens)
+    pages = window_buffer_pages(
+        num_slots=num_slots, chunk_tokens=chunk_tokens, batch_rows=extend_batch_rows()
+    )
     return pages * SWA_PAGE_TOKENS * SWA_BYTES_PER_TOKEN * num_layers
 
 
@@ -1101,7 +1277,7 @@ def get_tpu_dsv41_swa_fixed_bytes(original, configurator) -> float:
         return fixed
     tpu_window = window_bytes(
         num_slots=configurator.requested_max_running_requests_per_worker + 1,
-        chunk_tokens=get_schedule().chunked_prefill_size,
+        chunk_tokens=get_schedule().chunked_prefill_size or 0,
         num_layers=configurator.num_layers_total,
     )
     slots = configurator.requested_max_running_requests_per_worker + 1

@@ -965,6 +965,17 @@ def _patch_host_heap_trim() -> None:
     host_heap_trim.install()
 
 
+def _patch_env_freeze() -> None:
+    """Serve hot EnvField reads from a validated memo after warmup, under
+    SGLANG_TPU_DSV41_FREEZE_ENV_READS.
+
+    See ``env_freeze``.
+    """
+    from sglang_tpu import env_freeze
+
+    env_freeze.install()
+
+
 def _patch_profile_auto() -> None:
     """Arm a staged xprof capture at launch under SGLANG_TPU_ENABLE_PROFILE_AUTO.
 
@@ -1074,5 +1085,6 @@ def apply_tpu_patches() -> None:
 
     install_benchmark_batch_gate()
     _patch_host_heap_trim()
+    _patch_env_freeze()
     _patch_profile_auto()
     _patch_scheduler_reject_unservable_requests()

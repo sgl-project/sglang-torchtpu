@@ -10,16 +10,25 @@ vllm-torchtpu ``models/vllm/deepseek_v41/v2/dspark.py``:
   so only ``wo_a`` / ``wo_b`` remain.
 - draft tokens: greedy Markov chain in the draft graph,
   ``z_j = lm_head(norm(h_j)) + markov_w2(markov_w1(d_{j-1}))``, ``d_0`` the anchor.
-- base logits: this rank's full-vocab rows (no TP gather) at attention TP 1.
+- base logits: this rank's full-vocab rows (no TP gather) at attention TP 1,
+  through the vocab-parallel head when the target's head is split.
 - context KV: ``main_norm(main_proj(target aux hidden))`` projected by each
   stage's ``wkv``, kv-normed, RoPE'd and published into the stage's SWA pages.
 """
 
 from __future__ import annotations
 
+import logging
+
 import torch
 
 from sglang_tpu.models.deepseek_v41.attention_backend import apply_rope
+
+# Set on the draft model by TpuBlockSpecWorker under
+# SGLANG_TPU_DSV41_DRAFT_EMITS_VERIFY_TOKENS (draft_verify_tokens.mark).
+EMITS_VERIFY_TOKENS_ATTR = "_dsv41_draft_emits_verify_tokens"
+
+logger = logging.getLogger(__name__)
 
 
 def serves_dspark_draft() -> bool:
@@ -47,7 +56,17 @@ def dspark_attention_forward(attn, positions, hidden_states, forward_batch):
         compress_ratio=0,
         attn_sink=attn._local_attn_sink(),
     )
+    return project_draft_output(attn, o, forward_batch)
+
+
+def project_draft_output(attn, o: torch.Tensor, forward_batch) -> torch.Tensor:
+    """The draft attention's grouped o-projection (wo_a per local group, then
+    wo_b, whose RowParallelLinear reduces the attention-TP partials)."""
     o = o[:, : attn.n_local_heads]
+    from sglang_tpu.models.deepseek_v41 import output_projection
+
+    if output_projection.is_prepared(attn):
+        return output_projection.project_draft(attn, o, forward_batch)
     num_tokens = o.shape[0]
     groups = attn.n_local_groups
     o = o.reshape(num_tokens, groups, -1)
@@ -68,10 +87,21 @@ def tpu_compute_base_logits(
     keeps TP rank 0's logits on every rank.
     """
     from sglang.srt.models.dspark import project_through_lm_head
+    from sglang_tpu.models.deepseek_v41.vocab_parallel_head import (
+        VocabParallelLMHead,
+        vocab_parallel_logits,
+    )
 
     lm_head = model.lm_head
     x_post_hc = model.collapse_hc_head(x)
     x = model.stages[-1].norm(x_post_hc)
+    if isinstance(lm_head, VocabParallelLMHead):
+        if model._use_fp32_lm_head:
+            raise ValueError(
+                "SGLANG_DSPARK_FP32_LM_HEAD needs the whole LM head; unset "
+                "SGLANG_TPU_ENABLE_DSV41_VOCAB_PARALLEL_HEAD"
+            )
+        return vocab_parallel_logits(lm_head, x), x_post_hc
     weight = lm_head.weight
     # As core _logits_from_x_post_hc: SGLANG_DSPARK_FP32_LM_HEAD projects in fp32.
     if model._use_fp32_lm_head and weight.is_floating_point():
@@ -82,14 +112,22 @@ def tpu_compute_base_logits(
 
 
 def greedy_markov_drafts(
-    model, hidden_states: torch.Tensor, input_ids: torch.Tensor, *, width: int
+    model,
+    hidden_states: torch.Tensor,
+    input_ids: torch.Tensor,
+    *,
+    width: int,
+    live: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """[bs, gamma] greedy drafts from the [bs * width, H] block hidden.
+    """[bs, gamma] greedy drafts from the [bs * width, H] block hidden: int64,
+    or int32 under SGLANG_TPU_DSV41_EAGER_INT32_INPUTS (the carried dtype).
 
     The Markov embedding is a one-hot matmul instead of a gather: an unsharded
     BF16 table gathered inside the TP1/DP8 compiled graph returns wrong rows,
     with int32 and int64 ids alike (DeepseekV4DecoderTpuCompilePolicy). With one
     1.0 per row it is exact.
+
+    ``live`` ([bs] bool) reaches only the sharded drafts (MARKOV_LIVE_ROWS).
     """
     gamma = model.gamma
     hidden = hidden_states.view(-1, width, hidden_states.shape[-1])
@@ -97,12 +135,23 @@ def greedy_markov_drafts(
     draft_hidden = hidden if model.sample_from_anchor else hidden[:, 1:]
     head = model.markov_head
     vocab = head.vocab_size
-    base_logits, _ = model.compute_base_logits(draft_hidden.reshape(bs * gamma, -1))
+    prev = input_ids.view(bs, width)[:, 0].to(torch.int32)
+    from sglang_tpu.experimental.speculative.spec_utils import spec_int_dtype
+    from sglang_tpu.models.deepseek_v41 import markov_shard
+
+    out_dtype = spec_int_dtype()
+
+    rows = draft_hidden.reshape(bs * gamma, -1)
+    if markov_shard.applies(model, bs):
+        normed = model.stages[-1].norm(model.collapse_hc_head(rows))
+        return markov_shard.sharded_drafts(
+            model, normed, prev, out_dtype=out_dtype, live=live
+        )
+    base_logits, _ = model.compute_base_logits(rows)
     base_logits = base_logits[..., :vocab].float().view(bs, gamma, vocab)
     w1 = head.markov_w1.weight[:vocab]
     w2 = head.markov_w2.weight[:vocab]
     ids = torch.arange(vocab, device=hidden.device, dtype=torch.int32)
-    prev = input_ids.view(bs, width)[:, 0].to(torch.int32)
     drafts = []
     for step in range(gamma):
         one_hot = (prev.unsqueeze(-1) == ids).to(w1.dtype)
@@ -110,19 +159,69 @@ def greedy_markov_drafts(
         bias = (latent.to(w2.dtype) @ w2.T).float()
         prev = torch.argmax(base_logits[:, step] + bias, dim=-1).to(torch.int32)
         drafts.append(prev)
-    return torch.stack(drafts, dim=1).to(torch.int64)
+    return torch.stack(drafts, dim=1).to(out_dtype)
+
+
+def shifted_draft_forward(model, input_ids, positions, forward_batch, input_embeds):
+    """Run the eligible TPU draft path with mHC state shared between stages."""
+    from sglang.kernels.ops.layernorm.mhc import mhc_combine
+    from sglang.srt.eplb.expert_distribution import (
+        get_global_expert_distribution_recorder,
+    )
+    from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+    from sglang_tpu.models.deepseek_v41.ops.mhc import run_draft_stages
+
+    if input_embeds is None:
+        x = model.forward_embed(input_ids)
+    elif input_embeds.dim() == 2:
+        x = model._expand_hc(input_embeds)
+    else:
+        x = input_embeds
+
+    with get_global_expert_distribution_recorder().disable_this_region():
+        residual, pre = run_draft_stages(model.stages, positions, x, forward_batch)
+    hidden = mhc_combine(residual.flatten(1), pre, model.hc_mult, residual.dtype)
+    return LogitsProcessorOutput(next_token_logits=None, hidden_states=hidden)
+
+
+def _block_live_rows(forward_batch) -> torch.Tensor | None:
+    """[bs] live rows of a block draft forward under MARKOV_LIVE_ROWS, else None:
+    forward_draft_rows plans live rows as width-token extends and padded rows as
+    zero-length ones (extend_seq_lens = live * width)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_MARKOV_LIVE_ROWS.get():
+        return None
+    if not forward_batch.forward_mode.is_target_verify():
+        return None
+    lens = getattr(forward_batch, "extend_seq_lens", None)
+    if not isinstance(lens, torch.Tensor) or lens.shape[0] != forward_batch.batch_size:
+        return None
+    return lens > 0
 
 
 def dspark_forward(original, model, input_ids, positions, forward_batch, *args, **kw):
     """``DeepseekV4ForCausalLMDSpark.forward`` plus the in-graph greedy drafts
-    TpuBlockSpecWorker reads from ``next_draft_tokens``."""
+    TpuBlockSpecWorker reads from ``next_draft_tokens``; with
+    SGLANG_TPU_DSV41_DRAFT_EMITS_VERIFY_TOKENS (the worker marks the model) a
+    traced block draft also returns the verify tokens (draft_verify_tokens)."""
     out = original(model, input_ids, positions, forward_batch, *args, **kw)
     hidden = out.hidden_states
     if hidden is not None and hidden.numel():
         width = int(forward_batch.spec_info.draft_token_num)
         out.next_draft_tokens = greedy_markov_drafts(
-            model, hidden, input_ids, width=width
+            model, hidden, input_ids, width=width, live=_block_live_rows(forward_batch)
         )
+        if getattr(model, EMITS_VERIFY_TOKENS_ATTR, False):
+            from sglang_tpu.models.deepseek_v41 import draft_verify_tokens
+
+            out = draft_verify_tokens.attach(
+                out,
+                input_ids,
+                out.next_draft_tokens,
+                width=width,
+                forward_batch=forward_batch,
+            )
     return out
 
 
@@ -140,9 +239,55 @@ def write_target_hidden_kv(
     main_x = model.project_target_hidden(main_hidden)
     positions = positions.to(torch.int32)
     records = swa_loc.to(torch.int32)
+    planned = _draft_kv_swa_plan(records)
+    plans: dict = {}
     for stage in model.stages:
         attn = stage.self_attn
         kv, _ = attn.wkv(main_x)
         kv = apply_rope(attn.kv_norm(kv), positions, attn.freqs_cis)
+        # The base root (not a view), as the P/D path needs for copy_.
         swa_root = pool.get_swa_root(attn.layer_id)
-        swa_root.copy_(csa2.publish_swa(swa_root, records, kv))
+        if not planned:
+            swa_root.copy_(csa2.publish_swa(swa_root, records, kv))
+            continue
+        # One plan per root shape: every stage publishes the same records.
+        shape = tuple(swa_root.shape)
+        if shape not in plans:
+            plans[shape] = csa2.swa_plan(swa_root, records)
+        swa_root.copy_(csa2.publish_swa_planned(swa_root, plans[shape], kv))
+
+
+_DRAFT_KV_PLAN_LOGGED: set = set()
+
+
+def _draft_kv_swa_plan(records: torch.Tensor) -> bool:
+    """SGLANG_TPU_DSV41_DRAFT_KV_SWA_PLAN where it pays: with SWA_SC_PACK, for
+    decode-sized publishes (<= paged_swa.SC_PACK_MAX_ROWS, outside the fused
+    swa_pack buckets). Flag off it reads nothing else."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_DRAFT_KV_SWA_PLAN.get():
+        return False
+    from sglang_tpu.models.deepseek_v41.kernels.decode_preparation import (
+        SWA_PACK_TOKENS,
+    )
+    from sglang_tpu.models.deepseek_v41.kernels.paged_swa import SC_PACK_MAX_ROWS
+
+    tokens = int(records.shape[0])
+    sc_pack = bool(tpu_envs.SGLANG_TPU_DSV41_SWA_SC_PACK.get())
+    used = sc_pack and tokens <= SC_PACK_MAX_ROWS and tokens not in SWA_PACK_TOKENS
+    # Logged where the direct tracer builds the program; skipped under Dynamo,
+    # where a logger call would break the graph.
+    is_dynamo_compiling = getattr(torch.compiler, "is_dynamo_compiling", None)
+    if (
+        not (is_dynamo_compiling is not None and is_dynamo_compiling())
+        and (tokens, used) not in _DRAFT_KV_PLAN_LOGGED
+    ):
+        _DRAFT_KV_PLAN_LOGGED.add((tokens, used))
+        logger.info(
+            "[dsv41] site=draft_kv_swa_plan rows=%d sc_pack=%s used=%s",
+            tokens,
+            sc_pack,
+            used,
+        )
+    return used

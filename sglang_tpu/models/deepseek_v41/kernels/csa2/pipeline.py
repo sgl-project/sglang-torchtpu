@@ -9,21 +9,21 @@ import jax.numpy as jnp
 from .cache import gather_csa2_kv_sc
 from .csa2 import csa2
 
-# Measured v7x TP1, 64 heads, page 64, bq 6, DSpark K5 verify buckets (B x 6
-# queries), one CSA2 call, bitwise-equal results: from 97 to 384 rows, 96-row
-# chunks beat one chunk at every bucket, full or with a quarter of the rows
-# padding (144 rows -8.5 %, 192 -2.3 %, 240 -15.5 %, 288 -3.6 %, 336 -16.9 %,
-# 384 -3.7 %). Up to 96 rows one chunk is fastest; 24- and 48-row chunks lose
-# everywhere. 385-512 rows are unmeasured and keep a single chunk.
+# With the FP8 CSA2 kernel on v7x, H64 K5 verify is faster in one gather
+# at these row counts, including when the next layer reuses the gathered KV.
+# 144 rows still benefit from overlapping 96-row chunks with attention.
+_SINGLE_GATHER_H64_ROWS = (192, 288, 384)
 _SMALL_CHUNK = 96
 _SMALL_CHUNK_MAX_TOKENS = 384
 
 
-def csa2_gather_chunk_size(num_tokens: int) -> int:
+def csa2_gather_chunk_size(num_tokens: int, num_heads: int | None = None) -> int:
     # On v7x TP1 with 64 heads, 128-row chunks overlap SC gather with TC
     # attention while retaining full gathered KV for subsequent layers.
     if num_tokens > 512:
         return 128
+    if num_heads == 64 and num_tokens in _SINGLE_GATHER_H64_ROWS:
+        return num_tokens
     if _SMALL_CHUNK < num_tokens <= _SMALL_CHUNK_MAX_TOKENS:
         return _SMALL_CHUNK
     return num_tokens
@@ -37,6 +37,7 @@ def csa2_gather_chunk_size(num_tokens: int) -> int:
         "scale",
         "compress_ratio",
         "deep_gather",
+        "packed_operands",
     ),
 )
 def csa2_pipeline(
@@ -58,6 +59,7 @@ def csa2_pipeline(
     scale: float,
     compress_ratio: int,
     deep_gather: bool = False,
+    packed_operands: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Return attention and contiguous gathered KV for subsequent layer reuse.
 
@@ -74,10 +76,15 @@ def csa2_pipeline(
     bounds retain their absolute positions, including future draft tokens.
 
     ``deep_gather`` selects the three-slot SparseCore gather
-    (``gather_csa2_kv_sc(deep=True)``).
+    (``gather_csa2_kv_sc(deep=True, live_rows=True)``).
     """
     if chunk_size < 1 or not q.shape[0]:
         raise ValueError("CSA2 pipeline requires nonempty queries and positive chunks")
+    from sglang_tpu.envs import envs as tpu_envs
+
+    exact_rows = tpu_envs.SGLANG_TPU_DSV41_CSA2_GATHER_EXACT_ROWS.get()
+    # The deep gather skips the gathers of all-padding query rows (same bits).
+    live_rows = bool(deep_gather)
     if records.shape != (q.shape[0], 512) or counts.shape != q.shape[:1]:
         raise ValueError("CSA2 pipeline requires [T,512] records and [T] counts")
     kwargs = dict(
@@ -86,10 +93,16 @@ def csa2_pipeline(
         scale=scale,
         compress_ratio=compress_ratio,
         bq=bq,
+        packed_operands=packed_operands,
     )
     if q.shape[0] <= chunk_size:
         gathered_words, gathered_scales = gather_csa2_kv_sc(
-            words, scales, records, deep=deep_gather
+            words,
+            scales,
+            records,
+            deep=deep_gather,
+            exact_rows=exact_rows,
+            live_rows=live_rows,
         )
         output = csa2(
             q,
@@ -112,7 +125,14 @@ def csa2_pipeline(
     # the two in-place writers stay disjoint.
     owners = None
     previous = None
-    current = gather_csa2_kv_sc(words, scales, records[:chunk_size], deep=deep_gather)
+    current = gather_csa2_kv_sc(
+        words,
+        scales,
+        records[:chunk_size],
+        deep=deep_gather,
+        exact_rows=exact_rows,
+        live_rows=live_rows,
+    )
     for offset in range(0, q.shape[0], chunk_size):
         end = min(offset + chunk_size, q.shape[0])
         next_ids = records[end : end + chunk_size]
@@ -127,7 +147,14 @@ def csa2_pipeline(
             # wait for both before starting the first attention invocation.
             current, next_ids = jax.lax.optimization_barrier((current, next_ids))
         following = (
-            gather_csa2_kv_sc(words, scales, next_ids, deep=deep_gather)
+            gather_csa2_kv_sc(
+                words,
+                scales,
+                next_ids,
+                deep=deep_gather,
+                exact_rows=exact_rows,
+                live_rows=live_rows,
+            )
             if end < q.shape[0]
             else None
         )

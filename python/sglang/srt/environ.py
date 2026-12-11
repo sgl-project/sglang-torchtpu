@@ -825,6 +825,14 @@ class Envs:
     # (auto-enabled for GLM-5.2-style DSA); set True to A/B synchronous swap-in.
     SGLANG_DISABLE_HISPARSE_PREFETCH = EnvBool(False)
     SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS = EnvBool(True)
+    # Unified-cache insert walk: track an offset into the key instead of slicing
+    # the remaining key at every node (a copy each step, O(len(key) x nodes)).
+    SGLANG_OPT_RADIX_INSERT_KEY_OFFSET = EnvBool(False)
+    # Prefix matching without whole-prompt copies: a request with no output yet
+    # reads origin_input_ids directly instead of origin_input_ids + output_ids,
+    # and the unified tree's match page-aligns the key as a view (every waiting
+    # request is re-matched each scheduling round).
+    SGLANG_OPT_PREFIX_MATCH_NO_COPY = EnvBool(False)
     # Hybrid-SWA unified cache: insert a mid-prefill chunk only if it reaches a
     # multiple of this many tokens (0: every chunk); each insert pins an SWA window.
     SGLANG_OPT_UNIFIED_CACHE_CHUNK_INSERT_STRIDE = EnvInt(0)
@@ -1566,6 +1574,9 @@ class Envs:
     # cached-prefix shapes. Validated at 98% GSM8K accuracy.
     SGLANG_TRITON_FP8_PREFILL_ATTN = EnvBool(True)
     SGLANG_ENABLE_TORCH_COMPILE = EnvBool(False)
+    # compiled_op: cache the canonical row-major strides per shape instead of
+    # rebuilding them for every tensor leaf of every call. Same pass/clone rule.
+    SGLANG_OPT_COMPILED_OP_STRIDE_CACHE = EnvBool(False)
     SGLANG_TORCH_DYNAMIC_SHAPE = EnvBool(False)
     # torch.compile backend for CPU graphs (defaults to "inductor"; "eager" or "aot_eager" for debugging)
     SGLANG_CPU_GRAPH_COMPILE_BACKEND = EnvStr("inductor")

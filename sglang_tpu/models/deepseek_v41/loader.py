@@ -11,6 +11,7 @@ DSpark draft streams only its ``mtp.*`` tensors (``_draft_weights``).
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 from collections.abc import Iterator, Mapping
 from pathlib import Path
@@ -24,6 +25,7 @@ from sglang_tpu.models.deepseek_v41.engram_row_reader import (
     engram_row_ranges,
     is_engram_table,
     iter_row_tables,
+    shared_table_rows,
 )
 
 logger = get_logger(__name__)
@@ -32,6 +34,42 @@ logger = get_logger(__name__)
 _MTP_PREFIX = "mtp."
 _LAYER_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.")
 _DSPARK_DRAFT_ARCH = "DeepseekV4ForCausalLMDSpark"
+
+
+def engram_shard_of(
+    shard_of: Mapping[str, str], tables: frozenset[str]
+) -> Mapping[str, str]:
+    """``shard_of`` with each Engram table moved to SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR
+    (same file name as its checkpoint shard), e.g. converted MXFP4 tables; the
+    rest of the checkpoint is read from where it is."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    table_dir = tpu_envs.SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR.get()
+    if not table_dir:
+        return shard_of
+    moved = dict(shard_of)
+    for name in tables:
+        moved[name] = posixpath.join(table_dir, posixpath.basename(shard_of[name]))
+    logger.info(
+        "V4.1 Engram tables read from %s: %s",
+        table_dir,
+        sorted({moved[name] for name in tables}),
+    )
+    return moved
+
+
+def engram_quantize_online(hf_config) -> bool:
+    """Whether the Engram tables are requantized to MXFP4 while they load: the
+    model uses the MXFP4 table layout (quantization_config.engram_embed_quant =
+    "mxfp4") and reads the checkpoint's own tables (no ENGRAM_TABLE_DIR). A table
+    that is already MXFP4 in the checkpoint is copied as it is."""
+    from sglang.srt.layers.engram import _engram_table_is_mxfp4
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return (
+        _engram_table_is_mxfp4(hf_config)
+        and not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR.get()
+    )
 
 
 def is_bundled_dspark_draft(model_config) -> bool:
@@ -57,8 +95,68 @@ class DSV41RunaiModelStreamerLoader(EPLocalRunaiModelStreamerLoader):
     _plans_without_expert_range = True
     # Under expert location metadata each layer reads its own slots' experts.
     _expert_layer_id = staticmethod(routed_expert_layer)
+    # The model being loaded; its Engram layout sets each table's row ranges.
+    _hf_config = None
+    # This EP rank while the target loads under SGLANG_TPU_DSV41_FUSED_EP_LAYOUT.
+    _layout_rank = None
+    # The layout layers tag_target_layers placed (None: every listed layer); a
+    # listed layer left unplaced (the TP8 layout's hash-routed blocks) loads contiguous.
+    _placed_layers = None
+    # The model being loaded; its shared Engram host tables take rows in place.
+    _model = None
+
+    def _get_all_weights(self, model_config, model):
+        from sglang_tpu.models.deepseek_v41 import expert_layout
+
+        layout = expert_layout.active_layout()
+        target = (
+            self.load_config.draft_model_idx is None and not model_config.is_draft_model
+        )
+        self._model = model
+        if layout is not None and target:
+            from sglang.srt.runtime_context import get_parallel
+
+            tagged = expert_layout.tag_target_layers(model, layout)
+            self._layout_rank = int(get_parallel().moe_ep_rank)
+            self._placed_layers = expert_layout.placed_layers(model)
+            logger.info(
+                "V4.1 expert layout %s: %d MoE layers placed (ep rank %d)",
+                expert_layout.layout_path(),
+                tagged,
+                self._layout_rank,
+            )
+        yield from super()._get_all_weights(model_config, model)
+
+    def _plan_expert_fetch(self, shard_of):
+        if self._layout_rank is None:
+            return super()._plan_expert_fetch(shard_of)
+        from sglang_tpu.ep_weight_shard import ExpertFetchPlan
+        from sglang_tpu.models.deepseek_v41 import expert_layout
+
+        layout = expert_layout.active_layout()
+        if self._placed_layers is not None:
+            # The weight loader stores an unplaced layer's experts contiguously,
+            # so it must fetch the contiguous ones too.
+            layout = {l: s for l, s in layout.items() if l in self._placed_layers}
+        kept, skipped, local = set(), set(), set()
+        for name in shard_of:
+            keep = expert_layout.keep_expert(
+                name, layout, self._layout_rank, self._expert_range
+            )
+            if keep is False:
+                skipped.add(name)
+                continue
+            kept.add(name)
+            if keep:
+                local.add(name)
+        return ExpertFetchPlan(
+            kept=frozenset(kept),
+            skipped=frozenset(skipped),
+            local_experts=frozenset(local),
+        )
 
     def _get_weights_iterator(self, source):
+        self._hf_config = source.model_config.hf_config
         if (
             is_bundled_dspark_draft(source.model_config)
             and self.load_config.draft_model_idx is None
@@ -80,7 +178,6 @@ class DSV41RunaiModelStreamerLoader(EPLocalRunaiModelStreamerLoader):
     def _split_kept(
         self, *, kept: frozenset[str], shard_of: Mapping[str, str]
     ) -> tuple[frozenset[str], Iterator[tuple[str, torch.Tensor]]]:
-        from sglang.srt.layers.engram import EngramLayout
         from sglang.srt.runtime_context import get_parallel
 
         tables = frozenset(name for name in kept if is_engram_table(name))
@@ -92,18 +189,28 @@ class DSV41RunaiModelStreamerLoader(EPLocalRunaiModelStreamerLoader):
         parallel = get_parallel()
         # The model's own layout (DeepseekV4Model.engram_layout), so each rank reads
         # exactly the rows its EngramEmbedding holds.
-        layout = EngramLayout.from_config(self._primary_model_config.hf_config)
-        row_ranges = (
+        ranges = (
             engram_row_ranges(
                 tables,
-                layout=layout,
+                self._hf_config,
                 tp_rank=parallel.tp_rank,
                 tp_size=parallel.tp_size,
             )
             if tables
             else {}
         )
-        return streamed, iter_row_tables(shard_of=shard_of, row_ranges=row_ranges)
+        online = bool(tables) and engram_quantize_online(self._hf_config)
+        shard_of = engram_shard_of(shard_of, tables)
+        if online:
+            logger.info(
+                "V4.1 Engram tables: FP8 checkpoint rows requantized to MXFP4 while "
+                "loading (a table already MXFP4 is copied as it is)"
+            )
+        shared = None if self._model is None else shared_table_rows(self._model, ranges)
+        rows = iter_row_tables(
+            shard_of=shard_of, ranges=ranges, shared=shared, mxfp4_online=online
+        )
+        return streamed, rows
 
     def _draft_weights(self, source):
         """The bundled DSpark draft reads only ``mtp.*`` tensors (its loader drops

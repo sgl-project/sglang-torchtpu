@@ -143,6 +143,28 @@ class TestDSV41TPUPoolState(CustomTestCase):
                 got = state.get_state_by_state_loc(torch.tensor([0], dtype=torch.int64))
                 self.assertTrue(torch.all(got.kv_score == 1.0))
 
+    def test_slot_clear_never_writes_pair_state(self):
+        """Ratio-2 pair state lives in TPUPairStatePool.state_buffer, which is
+        never eagerly cleared: an eager write would move the buffer Raiden
+        registered, and _pair_partners routes every read a reused slot could
+        see to the -1 sentinel. The bucketed slot clear and its precompile skip
+        it (and never touch kv_score_buffer, which raises after init)."""
+        from sglang_tpu.models.deepseek_v41.memory_pool import TPUPairStatePool
+
+        pools = [
+            p for p in self.pool.compress_state_pools if isinstance(p, TPUPairStatePool)
+        ]
+        self.assertTrue(pools)
+        self.assertIsNone(self.pool._ring_pools())
+        for pool in pools:
+            pool.state_buffer.fill_(7.0)
+        buffers = [pool.state_buffer for pool in pools]
+        self.pool.clear_request_slots([3, 1, 4])
+        self.pool.precompile_request_slot_clear()
+        for pool, buffer in zip(pools, buffers):
+            self.assertIs(pool.state_buffer, buffer)
+            self.assertTrue(torch.all(buffer == 7.0))
+
     def test_set_state_rejects_a_wrong_length(self):
         with self.assertRaises(ValueError):
             self.pool.set_state(self.pool.get_state()[:-1])

@@ -10,6 +10,7 @@ import msgspec
 import torch
 import torch.nn.functional as F
 
+from sglang.srt.compilation.compiled_op import _contiguous_strides
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.linear import LinearBase
@@ -41,6 +42,7 @@ from sglang_tpu.compilation.spec_decode_compile_policy import (
 )
 from sglang_tpu.dflash_utils_tpu import build_dflash_draft_block
 from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.experimental.speculative.spec_utils import spec_int_dtype
 
 logger = get_logger(__name__)
 
@@ -75,12 +77,51 @@ def _kv_appender_specialization_key(
     positions: torch.Tensor,
     cache_loc_2d: torch.Tensor | None,
     commit_lens: torch.Tensor | None,
+    pack_tokens: torch.Tensor | None = None,
+    accept_variant: str | None = None,
+    accept_inputs: tuple[torch.Tensor, ...] | None = None,
 ) -> tuple[object, ...]:
-    """Key direct-compile artifacts on input shapes and the verify/extend split."""
-    return tuple(
+    """Key direct-compile artifacts on input shapes and the verify/extend split
+    (and on the packed-result tokens, only when a caller passes them; and on the
+    fused accept's static variant and its inputs, only when a caller passes them:
+    SGLANG_TPU_DSV41_ACCEPT_IN_WRITER)."""
+    key = tuple(
         None if t is None else (tuple(t.shape), t.dtype)
         for t in (target_hidden, cache_loc, positions, cache_loc_2d, commit_lens)
     )
+    if pack_tokens is not None:
+        key = key + (("pack_tokens", tuple(pack_tokens.shape), pack_tokens.dtype),)
+    if accept_variant is None:
+        return key
+    return key + (
+        (
+            "accept",
+            accept_variant,
+            tuple((tuple(t.shape), t.dtype) for t in accept_inputs),
+        ),
+    )
+
+
+def canonical_accept_inputs(
+    accept_inputs: tuple[torch.Tensor, ...],
+) -> tuple[torch.Tensor, ...]:
+    """The fused accept inputs' layout contract (SGLANG_TPU_DSV41_ACCEPT_IN_WRITER):
+    every input a tensor with contiguous strides at storage offset 0, compiled_op's
+    canonical form (_canonical_tensor), which the standalone accept op got from
+    its wrapper and the writer's direct_compile call does not apply. A canonical
+    input passes as is (the same tuple when all are); any other is cloned
+    contiguous, as compiled_op clones it."""
+    out = None
+    for i, t in enumerate(accept_inputs):
+        if not isinstance(t, torch.Tensor):
+            raise ValueError(f"fused accept input {i} is {type(t).__name__}")
+        # torch.Size hashes and compares as the tuple: one cache entry per shape.
+        if t.storage_offset() == 0 and t.stride() == _contiguous_strides(t.shape):
+            continue
+        if out is None:
+            out = list(accept_inputs)
+        out[i] = t.clone(memory_format=torch.contiguous_format)
+    return accept_inputs if out is None else tuple(out)
 
 
 def _block_embedder_specialization_key(
@@ -100,6 +141,9 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
 
     # Prefixes the draft precompile progress labels; DSpark reuses these stages.
     algo_label = "DFLASH"
+    # Set by a block spec worker that packs its result (packed_result.py) before
+    # the draft precompiles: the verify KV append then warms with pack_tokens.
+    pack_result_d2h = False
 
     def __init__(self, **kwargs: object) -> None:
         super().__init__(**kwargs)
@@ -231,19 +275,59 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
             from sglang_tpu.compilation.direct_compile import (
                 direct_compile,
             )
+            from sglang_tpu.envs import envs as tpu_envs
 
-            return direct_compile(
-                fn,
-                specialization_key=_kv_appender_specialization_key,
+            options = dict(
                 model=self.model_runner.model,
                 model_extra_tensor_attrs=self.get_model_extra_tensor_attrs(),
                 kv_pool=self.model_runner.token_to_kv_pool,
+                prune_unused_inputs=(
+                    tpu_envs.SGLANG_TPU_DFLASH_KV_APPENDER_PRUNE_INPUTS.get()
+                ),
+            )
+            from sglang_tpu.twoshot_all_reduce import rank_input_enabled
+
+            if not rank_input_enabled():
+                return direct_compile(
+                    fn, specialization_key=_kv_appender_specialization_key, **options
+                )
+            return self._compile_kv_appender_with_rank_inputs(
+                fn, direct_compile, options
             )
         return torch.compile(
             fn,
             backend=self.backend or current_platform.get_compile_backend(),
             dynamic=self.dynamic,
         )
+
+    def _compile_kv_appender_with_rank_inputs(self, fn, direct_compile, options):
+        """SGLANG_TPU_DSV41_TWOSHOT_RANK_INPUT: the appender's projection may reach
+        the two-shot all-reduce (SGLANG_DFLASH_ROW_PARALLEL_FC), whose rank-input op
+        reads dp_attention's attention-TP rank tensor. Pass the rank tensors as
+        explicit program inputs and bind them while tracing, as the decode policy
+        does; a bare trace would capture the eager tensor as a constant the program
+        is never given. Env off: the appender compiles exactly as before."""
+        from sglang_tpu.compilation.attention_rank_inputs import (
+            get_attention_rank_tensors,
+            use_attention_rank_tensors,
+        )
+
+        def traced(*, attention_rank_tensors, **kwargs):
+            with use_attention_rank_tensors(attention_rank_tensors):
+                return fn(**kwargs)
+
+        def key(*, attention_rank_tensors, **kwargs):
+            return _kv_appender_specialization_key(**kwargs)
+
+        compiled = direct_compile(traced, specialization_key=key, **options)
+        device = torch.device(self.model_runner.device)
+
+        def call(**kwargs):
+            return compiled(
+                attention_rank_tensors=get_attention_rank_tensors(device), **kwargs
+            )
+
+        return call
 
     def should_defer_verify_output_unpadding(
         self, batch: Any, verify_input: Any
@@ -485,6 +569,8 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
         positions: torch.Tensor,
         cache_loc_2d: torch.Tensor | None = None,
         commit_lens: torch.Tensor | None = None,
+        pack_tokens: torch.Tensor | None = None,
+        accept_inputs: tuple[torch.Tensor, ...] | None = None,
     ) -> (
         tuple[
             torch.Tensor,
@@ -492,6 +578,22 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
             torch.Tensor,
             torch.Tensor | None,
             torch.Tensor | None,
+        ]
+        | tuple[
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+        ]
+        | tuple[
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            None,
+            tuple[torch.Tensor, ...],
         ]
         | None
     ):
@@ -503,10 +605,20 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
           positions: Token position IDs [total_tokens].
           cache_loc_2d: 2D cache slots [bs, block_size] during verify; None during prefill/extend.
           commit_lens: Accept token counts [bs] during verify; None during prefill/extend.
+          pack_tokens: Verify only, optional: accept tokens [bs, block_size] the
+            writer packs with commit_lens (SGLANG_TPU_DSV41_PACKED_RESULT_D2H).
+          accept_inputs: Verify only, optional: the fused accept's inputs
+            (SGLANG_TPU_DSV41_ACCEPT_IN_WRITER), in place of commit_lens and
+            pack_tokens, which the writer computes. The rows are then already a
+            bucket (bs from cache_loc_2d): nothing is padded, commit_lens stays
+            None, and the inputs come back canonical (canonical_accept_inputs)
+            in place of pack_tokens.
 
         Returns:
           Tuple of padded (target_hidden, cache_loc, positions, cache_loc_2d, commit_lens),
-          or None if inputs are empty (no-op).
+          with padded pack_tokens appended when given; with accept_inputs,
+          (target_hidden, cache_loc, positions, cache_loc_2d, None, canonical
+          accept inputs); or None if inputs are empty (no-op).
 
         Examples:
           Prefill / Extend (pad by token bucket, e.g. next bucket = 4096):
@@ -526,6 +638,33 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
               cache_loc_2d=(4, 10), commit_lens=(4,)
         """
         # Device/dtype normalization happens inside the compiled appender.
+        if accept_inputs is not None:
+            if (
+                cache_loc_2d is None
+                or commit_lens is not None
+                or pack_tokens is not None
+            ):
+                raise ValueError(
+                    "DFLASH accept_inputs need cache_loc_2d and replace commit_lens "
+                    "and pack_tokens."
+                )
+            bs = int(cache_loc_2d.shape[0])
+            pad_bs = (
+                self.b_bucketer.next_bucket(bs) if self.b_bucketer is not None else bs
+            )
+            if bs == 0 or pad_bs != bs:
+                raise ValueError(
+                    f"DFLASH fused accept rows must be a batch bucket: bs={bs}, "
+                    f"bucket={pad_bs}."
+                )
+            return (
+                target_hidden,
+                cache_loc,
+                positions,
+                cache_loc_2d,
+                None,
+                canonical_accept_inputs(accept_inputs),
+            )
         if cache_loc_2d is not None:
             if commit_lens is None:
                 raise ValueError("DFLASH cache_loc_2d requires commit_lens.")
@@ -537,16 +676,27 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
                 )
             if bs == 0:
                 return None
+            block_size = int(cache_loc_2d.shape[1])
+            if pack_tokens is not None and (
+                pack_tokens.dim() != 2 or tuple(pack_tokens.shape) != (bs, block_size)
+            ):
+                raise ValueError(
+                    "DFLASH pack_tokens must be [bs, block_size]: "
+                    f"pack_tokens={tuple(pack_tokens.shape)}, cache_loc_2d={tuple(cache_loc_2d.shape)}."
+                )
             pad_bs = (
                 self.b_bucketer.next_bucket(bs) if self.b_bucketer is not None else bs
             )
-            block_size = int(cache_loc_2d.shape[1])
             if pad_bs > bs:
                 pad_rows = pad_bs - bs
                 cache_loc_2d = torch.nn.functional.pad(
                     cache_loc_2d, (0, 0, 0, pad_rows)
                 )
                 commit_lens = torch.nn.functional.pad(commit_lens, (0, pad_rows))
+                if pack_tokens is not None:
+                    pack_tokens = torch.nn.functional.pad(
+                        pack_tokens, (0, 0, 0, pad_rows)
+                    )
                 target_hidden = torch.nn.functional.pad(
                     target_hidden, (0, 0, 0, pad_rows * block_size)
                 )
@@ -556,8 +706,11 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
                 cache_loc = torch.nn.functional.pad(
                     cache_loc, (0, pad_rows * block_size)
                 )
-            return target_hidden, cache_loc, positions, cache_loc_2d, commit_lens
+            padded = (target_hidden, cache_loc, positions, cache_loc_2d, commit_lens)
+            return padded if pack_tokens is None else (*padded, pack_tokens)
 
+        if pack_tokens is not None:
+            raise ValueError("DFLASH pack_tokens requires cache_loc_2d (verify).")
         num_tokens = int(target_hidden.shape[0])
         if num_tokens == 0:
             return None
@@ -581,17 +734,28 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
         positions: torch.Tensor,
         cache_loc_2d: torch.Tensor | None = None,
         commit_lens: torch.Tensor | None = None,
-    ) -> torch.Tensor | None:
+        pack_tokens: torch.Tensor | None = None,
+        accept_variant: str | None = None,
+        accept_inputs: tuple[torch.Tensor, ...] | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, ...] | None:
         """Pad inputs and execute compiled draft KV materialization on TPU.
 
         Returns what the compiled writer returns, None when there is nothing to write.
+        pack_tokens (and accept_variant / accept_inputs) reach the writer only
+        when given, so callers without them keep the call structure (and
+        compiled program) they always had.
         """
+        if (accept_variant is None) != (accept_inputs is None):
+            raise ValueError("DFLASH accept_variant and accept_inputs go together.")
+        fused = {} if accept_inputs is None else {"accept_inputs": tuple(accept_inputs)}
         padded = self.pad_append_target_hidden_tpu(
             target_hidden=target_hidden,
             cache_loc=cache_loc,
             positions=positions,
             cache_loc_2d=cache_loc_2d,
             commit_lens=commit_lens,
+            pack_tokens=pack_tokens,
+            **fused,
         )
         if padded is None:
             return None
@@ -601,7 +765,12 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
             positions,
             cache_loc_2d,
             commit_lens,
-        ) = padded
+        ) = padded[:5]
+        extra = {} if pack_tokens is None else {"pack_tokens": padded[5]}
+        if fused:
+            # Keywords after the writer's own, variant first: one structure; the
+            # inputs canonical (the layout contract), as padding returned them.
+            extra = {"accept_variant": accept_variant, "accept_inputs": padded[5]}
 
         with torch.no_grad():
             if self._compiled_kv_appender is None:
@@ -612,6 +781,7 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
                 positions=positions,
                 cache_loc_2d=cache_loc_2d,
                 commit_lens=commit_lens,
+                **extra,
             )
 
     def make_null_spec_info(self) -> DFlashVerifyInput:
@@ -792,10 +962,7 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
             )
         bs_buckets = list(self.b_bucketer.buckets)
         draft_token_num = self.draft_token_num
-        target_hidden_size = self.dflash_target_hidden_size
         device = self.model_runner.device
-        dtype = self.model_runner.dtype
-        cache_loc_dtype = self._dummy_out_cache_loc_dtype(ForwardMode.TARGET_VERIFY)
         logger.info(
             "[spec compile policy] %s DRAFT APPEND KV (VERIFY): %d shapes (bs=%s, draft_token_num=%d)",
             self.algo_label,
@@ -806,26 +973,89 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
 
         def run(bs: int) -> str:
             num_tokens = bs * draft_token_num
-            target_hidden = torch.zeros(
-                (num_tokens, target_hidden_size), dtype=dtype, device=device
-            )
-            cache_loc = torch.zeros((num_tokens,), dtype=cache_loc_dtype, device=device)
-            positions = torch.zeros((num_tokens,), dtype=torch.int64, device=device)
-            cache_loc_2d = torch.zeros(
-                (bs, draft_token_num), dtype=cache_loc_dtype, device=device
-            )
+            rows = self._verify_append_warm_rows(bs)
             commit_lens = torch.zeros((bs,), dtype=torch.int32, device=device)
+            # Serving's commit passes the accept tokens when it packs the result
+            # (SGLANG_TPU_DSV41_PACKED_RESULT_D2H): warm that call structure only.
+            extra = (
+                {
+                    "pack_tokens": torch.zeros(
+                        (bs, draft_token_num), dtype=spec_int_dtype(), device=device
+                    )
+                }
+                if self.pack_result_d2h
+                else {}
+            )
             self.append_target_hidden_to_draft_kv_by_loc_tpu(
-                target_hidden=target_hidden,
-                cache_loc=cache_loc,
-                positions=positions,
-                cache_loc_2d=cache_loc_2d,
+                **rows,
                 commit_lens=commit_lens,
+                **extra,
             )
             return f"bs={bs}, tokens={num_tokens}"
 
         self._precompile_shapes(
             f"{self.algo_label} DRAFT APPEND KV (VERIFY)", bs_buckets, run
+        )
+
+    def _verify_append_warm_rows(self, bs: int) -> dict[str, torch.Tensor]:
+        """The verify KV append's row inputs at bucket bs, shaped and typed as
+        commit passes them."""
+        num_tokens = bs * self.draft_token_num
+        device = self.model_runner.device
+        cache_loc_dtype = self._dummy_out_cache_loc_dtype(ForwardMode.TARGET_VERIFY)
+        return dict(
+            target_hidden=torch.zeros(
+                (num_tokens, self.dflash_target_hidden_size),
+                dtype=self.model_runner.dtype,
+                device=device,
+            ),
+            cache_loc=torch.zeros((num_tokens,), dtype=cache_loc_dtype, device=device),
+            # The verify rows' positions: spec_int_dtype, as cache_loc_dtype.
+            positions=torch.zeros((num_tokens,), dtype=spec_int_dtype(), device=device),
+            cache_loc_2d=torch.zeros(
+                (bs, self.draft_token_num), dtype=cache_loc_dtype, device=device
+            ),
+        )
+
+    def precompile_draft_append_kv_fused_accept(
+        self,
+        forms: list[tuple[str, int]],
+        build: Callable[[str, int], tuple[torch.Tensor, ...]],
+        *,
+        materialize: Callable[[Any], None] | None = None,
+    ) -> None:
+        """Compile the verify KV append with the accept traced in
+        (SGLANG_TPU_DSV41_ACCEPT_IN_WRITER), one form per (variant, bucket) from
+        the spec worker's one predicate; build(variant, bs) returns that form's
+        accept inputs (spec_ops.fused_accept_warm_args), built per form so only
+        one form's inputs are live at a time. Same call structure as commit's
+        (block_draft_worker.write_draft_kv). materialize launches any deferred
+        warm input before the precompile."""
+        if not self.pack_result_d2h:
+            raise ValueError("The fused accept writer needs the packed result.")
+
+        def run(form: tuple[str, int]) -> str:
+            variant, bs = form
+            accept_inputs = tuple(build(variant, bs))
+            assert int(accept_inputs[-1].shape[0]) == bs, (variant, bs)
+            args = dict(
+                **self._verify_append_warm_rows(bs),
+                accept_variant=variant,
+                accept_inputs=accept_inputs,
+            )
+            if materialize is not None:
+                materialize(args)
+            self.append_target_hidden_to_draft_kv_by_loc_tpu(**args)
+            return f"{variant} bs={bs}"
+
+        logger.info(
+            "[spec compile policy] %s DRAFT APPEND KV (VERIFY, ACCEPT): %d shapes (%s)",
+            self.algo_label,
+            len(forms),
+            forms,
+        )
+        self._precompile_shapes(
+            f"{self.algo_label} DRAFT APPEND KV (VERIFY, ACCEPT)", forms, run
         )
 
     def _precompile_draft_append_kv_extend(self) -> None:

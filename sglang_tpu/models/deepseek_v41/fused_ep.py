@@ -35,6 +35,12 @@ Layout facts:
   padded=True), N]`` (K/512 rounded up to 8 rows, padding rows zero). vLLM
   serves the flat form. ``logical_intermediate_size=2304`` makes the kernel
   skip the padded gate/up columns and w2 rows.
+* K32Z (``expert_format="k32z"``, ``sglang_tpu/dsv4_mxfp4_k32z.py``): the
+  checkpoint's block-32 experts losslessly, no padding (``inter = 2304``):
+  ``w1 [E, H, 2*inter]``, ``w2 [E, inter, H]`` float4 codes and uint8 shift
+  tables flat ``[E * rows, cols]`` (``fused_moe_v2.host.k32z_table_geometry``).
+  The all-gather kernel runs 256-row tiles (:data:`K32Z_CAPACITY`); push runs
+  K512's push path at its 128-row tiles (:data:`CAPACITY`).
 * Bridge: a uint8 gmm-layout byte becomes two ``float4_e2m1fn`` elements on
   K. On the host this is a nibble split; in JAX,
   ``lax.bitcast_convert_type(u8, float4_e2m1fn)`` appends a minor axis with
@@ -72,8 +78,14 @@ DISPATCH = "all_gather"
 DISPATCH_PUSH = "push"
 DISPATCH_AUTO = "auto"
 DISPATCHES = (DISPATCH, DISPATCH_PUSH, DISPATCH_AUTO)
-# auto's default bound in rows per EP rank (push up to 1024, all-gather above).
+# auto's default bound in rows per EP rank. In the layer-3 benchmark at EP8
+# (v7x, K512), push beat all-gather at 8-1024 rows per rank and lost at 2048.
 PUSH_MAX_ROWS = 1024
+# Expert formats (sglang_tpu/dsv4_mxfp4_k32z.py's names): the block-512 gmm
+# preparation, or K32Z, whose kernel runs 256-row tiles.
+EXPERT_FORMAT_K512 = "k512"
+EXPERT_FORMAT_K32Z = "k32z"
+K32Z_CAPACITY = 256
 
 # host.U32_SUBLANE_TILE; repeated so the relayout needs no JAX import.
 _U32_SUBLANE_TILE = 8
@@ -131,6 +143,107 @@ def gmm_scale_to_kernel(
 # --------------------------------------------------------------------------- #
 # The kernel call.
 # --------------------------------------------------------------------------- #
+def tuned_push_options(g_local: int) -> dict:
+    """The tuned push options (the combined options of
+    test_fused_ep_moe_push.py), with dispatch_ahead = the local experts per
+    rank. K32Z push builds take the same options as K512 (push_options), with
+    no per-bucket settings of their own."""
+    return dict(
+        sc_prepush=2,
+        tc_exchange=True,
+        onehot_slots=True,
+        tail_barrier=False,
+        hbm_staging=True,
+        dispatch_ahead=g_local,
+        matmul_scale_repeat=True,
+        exchange_row_gather=True,
+        bf16_sort_counts=True,
+        slim_prepush_barrier=True,
+        fused_dispatch_meta=True,
+        table_kernel=True,
+        exchange_tables=True,
+        kernel_plan_tables=True,
+        light_prepush=2,
+        single_barrier=True,
+        early_scale_scatter=2,
+    )
+
+
+# The push build's fixed options over tuned_push_options (either expert format:
+# K32Z runs K512's push path): the V4.1 serving dispatch_ahead and the build's
+# fast paths (push_fused_moe.layer_k512). split_exchange and decode_trims are
+# bit-exact; decode_trims' unrouted-row skip runs at push_pad_buckets().
+K512_PUSH_OPTIONS = dict(
+    dispatch_ahead=25,
+    onehot_scale_slab=True,
+    pair_kernel=True,
+    wide_pair_kernel=True,
+    decode_combine=True,
+    split_exchange=True,
+    decode_trims=True,
+)
+
+# The push knobs push builds (K512 and K32Z) read from sglang_tpu.envs
+# (SGLANG_TPU_DSV41_FUSED_EP_PUSH_<NAME>): tuned_push_options' keys with the
+# V4.1 serving defaults, plus the K512 build's tunable fast paths.
+PUSH_ENV_OPTIONS = (
+    "tc_exchange",
+    "tail_barrier",
+    "matmul_scale_repeat",
+    "exchange_row_gather",
+    "bf16_sort_counts",
+    "slim_prepush_barrier",
+    "fused_dispatch_meta",
+    "table_kernel",
+    "exchange_tables",
+    "kernel_plan_tables",
+    "small_rung",
+    "small_rung_max_rows",
+    "single_barrier",
+    "early_scale_scatter",
+    "large_schedule_min_rows",
+)
+
+
+def push_pad_buckets() -> tuple[int, ...]:
+    """SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS' buckets, ascending."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    spec = tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS.get() or ""
+    return tuple(sorted(int(b) for b in spec.replace(" ", "").split(",") if b))
+
+
+def push_env_options() -> dict:
+    """The push options (K512 and K32Z): K512_PUSH_OPTIONS and the ones
+    SGLANG_TPU_DSV41_FUSED_EP_PUSH_<NAME> sets, plus shared_absmax_reuse while SGLANG_TPU_DSV41_FUSED_EP_SHARED_ABSMAX_REUSE is
+    on (left out when off, so the default options are unchanged)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    options = dict(K512_PUSH_OPTIONS)
+    options.update(
+        (
+            name,
+            getattr(tpu_envs, f"SGLANG_TPU_DSV41_FUSED_EP_PUSH_{name.upper()}").get(),
+        )
+        for name in PUSH_ENV_OPTIONS
+    )
+    # The decode combine's unrouted-row skip runs only at the buckets
+    # push_pad_rows pads up to: a full bucket pays for the skip check.
+    options["decode_skip_rows"] = push_pad_buckets()
+    if tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_SHARED_ABSMAX_REUSE.get():
+        options["shared_absmax_reuse"] = True
+    return options
+
+
+def push_options(g_local: int, env_options: dict | None = None) -> dict:
+    """The push options of one build, either expert format (K32Z runs K512's
+    push path): :func:`tuned_push_options` plus the fast paths, from
+    ``env_options`` (default: :func:`push_env_options` now)."""
+    options = tuned_push_options(g_local)
+    options.update(push_env_options() if env_options is None else env_options)
+    return options
+
+
 def resolve_dispatch(dispatch: str, *, rows_per_rank: int, push_max_rows: int) -> str:
     """The dispatch one compiled shape runs: "auto" pushes while the bucket has
     at most ``push_max_rows`` rows per EP rank and all-gathers above."""
@@ -147,18 +260,20 @@ def make_fused_ep_moe(
     renormalize: bool = RENORMALIZE,
     routed_scaling_factor: float = ROUTED_SCALING_FACTOR,
     logical_intermediate_size: int | None = LOGICAL_INTER,
-    capacity: int = CAPACITY,
+    capacity: int | None = None,
     rhs_qb: int = RHS_QB,
     act_fn: str = ACT_FN,
     scoring_fn: str = SCORING_FN,
     sharded_plan: bool = True,
-    dispatch: str = DISPATCH,
-    push_options: dict | None = None,
-    push_max_rows: int = PUSH_MAX_ROWS,
     kernel_fn=None,
     jit: bool = True,
+    expert_format: str = EXPERT_FORMAT_K512,
+    dispatch: str = DISPATCH,
+    push_max_rows: int = PUSH_MAX_ROWS,
+    shared_limit: float | None = None,
+    axis_name: str | None = None,
 ):
-    """Return ``(x, gating, w1, w2, w1_scale, w2_scale, score_bias[, rank, expert_slot]) -> out``.
+    """Return ``(x, gating, w1, w2, w1_scale, w2_scale, score_bias[, rank]) -> out``.
 
     x bf16 [T, H] and gating f32 [T, E] raw router logits, both sharded on the
     1-D EP mesh with T % ep == 0; padding rows carry all -inf logits and come
@@ -170,15 +285,25 @@ def make_fused_ep_moe(
     Settings mirror vLLM epic/dsv41's V4.1 layer except
     ``preprocess_topology`` (None here; vLLM passes
     ``prepare_moe_preprocessing(mesh)``). Tokens are exchanged with
-    ``dispatch``: :data:`DISPATCH` (all-gather) by default, ``"push"``, or
-    ``"auto"`` (:func:`resolve_dispatch` on each traced shape's rows per EP
-    rank against ``push_max_rows``), using ``push_options`` whenever push is
-    chosen. ``rank`` is optional: left out (None), the kernel layer builds the
-    rank operand itself under a plain ``jax.jit``; a torch_tpu export must pass
-    it as an int32 ``[ep, 1]`` operand sharded on the mesh axis (see
-    fused_ep_op.py). ``expert_slot`` is optional static expert placement
-    forwarded to ``fused_ep_moe_v2`` when provided. ``kernel_fn`` replaces
-    ``fused_ep_moe_v2`` (tests).
+    ``dispatch`` (below). ``rank`` is optional: left out (None), the kernel layer
+    builds the rank operand itself under a plain ``jax.jit``; a torch_tpu
+    export must pass it as an int32 ``[ep, 1]`` operand sharded on the mesh
+    axis (see fused_ep_op.py). ``kernel_fn`` replaces ``fused_ep_moe_v2``
+    (tests).
+
+    ``expert_format`` "k512" takes the FP4 block-512 operands; "k32z" the K32Z
+    operands, where ``logical_intermediate_size`` can only be the operands' own
+    (they carry no padding). ``capacity`` (the tile rows) defaults to
+    :data:`CAPACITY`, except that a K32Z shape that all-gathers runs
+    :data:`K32Z_CAPACITY`. K32Z push runs K512's push path, at most
+    :data:`CAPACITY` rows a tile.
+
+    ``dispatch`` exchanges the tokens with :data:`DISPATCH` (all-gather, the
+    default), "push" or "auto" (:func:`resolve_dispatch` on each traced
+    shape's rows per EP rank against ``push_max_rows``). A push call uses
+    :func:`push_options` for the operands' local experts. It runs the
+    kernel's fused stage without the push layer's optional fused shared
+    expert, so the output stays the routed experts alone, as on all-gather.
     """
     import jax
     import jax.numpy as jnp
@@ -189,16 +314,53 @@ def make_fused_ep_moe(
         raise ValueError(f"dispatch must be one of {DISPATCHES}, got {dispatch!r}")
     if dispatch == DISPATCH_AUTO and push_max_rows < 1:
         raise ValueError(f"push_max_rows must be >= 1, got {push_max_rows}")
-    (axis,) = mesh.axis_names
+    if axis_name is None:
+        (axis,) = mesh.axis_names
+    else:
+        axis = axis_name
     mesh_ep = mesh.shape[axis]
+    # A mesh with more axes: a push op addressing peers along `axis` alone.
+    axis_kw = {} if len(mesh.axis_names) == 1 else {"axis_name": axis}
     if ep is None:
         ep = mesh_ep
     if ep != mesh_ep:
         raise ValueError(f"ep={ep} but the mesh axis {axis!r} has {mesh_ep} devices")
     if kernel_fn is None:
         kernel_fn = package.fused_ep_moe_v2
-    weight_format = package.WeightFormat.FP4
+    # A traced shape that pushes takes push_capacity: K32Z push runs K512's
+    # push path, whose tables and combine kernels take 128-row tiles.
+    push_capacity = CAPACITY if capacity is None else capacity
+    if (
+        expert_format == EXPERT_FORMAT_K32Z
+        and dispatch != DISPATCH
+        and push_capacity > CAPACITY
+    ):
+        raise ValueError(
+            f"K32Z push runs K512's push path at tiles of at most {CAPACITY} "
+            f"rows; got capacity {push_capacity}"
+        )
+    if expert_format == EXPERT_FORMAT_K512:
+        weight_format = package.WeightFormat.FP4
+        capacity = CAPACITY if capacity is None else capacity
+    elif expert_format == EXPERT_FORMAT_K32Z:
+        weight_format = package.WeightFormat.K32Z
+        capacity = K32Z_CAPACITY if capacity is None else capacity
+    else:
+        raise ValueError(
+            f"expert_format must be {EXPERT_FORMAT_K512!r} or "
+            f"{EXPERT_FORMAT_K32Z!r}, got {expert_format!r}"
+        )
     mesh_ep_ranks = tuple(range(ep))
+    # shared_limit: the replicated shared expert runs inside the push op (its
+    # SwiGLU clamp limit), and the op returns shared + routed in one output,
+    # the add folded into the combine. The routed scale is already applied
+    # inside the kernel, so the fold's scale is 1.0 (an exact multiply).
+    if shared_limit is not None and dispatch != DISPATCH_PUSH:
+        raise ValueError("the in-op shared expert needs dispatch='push'")
+    # The push knobs (K512's, for either format) are read once, here, so every
+    # shape this builder traces uses the same options (they are not in the
+    # op's key).
+    env_options = push_env_options() if dispatch != DISPATCH else None
 
     def moe(
         x,
@@ -210,15 +372,39 @@ def make_fused_ep_moe(
         score_bias,
         rank=None,
         expert_slot=None,
+        expert_load=None,
+        shared=None,
+        topk_ids=None,
+        topk_weights=None,
     ):
-        # Static per traced shape: x holds every rank's rows.
-        shape_dispatch = resolve_dispatch(
-            dispatch, rows_per_rank=int(x.shape[0]) // ep, push_max_rows=push_max_rows
-        )
-        shape_push_options = push_options if shape_dispatch == DISPATCH_PUSH else None
+        # Static placement (expert_slot) and load accounting (expert_load) only
+        # when given, so the default call is unchanged.
         placement = {}
+        if topk_ids is not None:
+            # Precomputed routing (ids, and optionally weights used as given):
+            # e.g. one core's local partial of a layer routed over all experts.
+            placement["hash_topk_ids"] = topk_ids
+            if topk_weights is not None:
+                placement["hash_topk_weights"] = topk_weights.astype(jnp.float32)
         if expert_slot is not None:
             placement["expert_slot"] = expert_slot
+        if expert_load is not None:
+            placement["expert_load"] = expert_load
+        # Static per traced shape: x holds every rank's rows.
+        chosen = resolve_dispatch(
+            dispatch, rows_per_rank=x.shape[0] // ep, push_max_rows=push_max_rows
+        )
+        push = {}
+        if chosen == DISPATCH_PUSH:
+            push["push_options"] = push_options(w1.shape[0] // ep, env_options)
+        if (shared is None) != (shared_limit is None):
+            raise ValueError(
+                "pass the shared operands exactly when shared_limit is set"
+            )
+        if shared is not None:
+            push["shared_expert"] = tuple(shared)
+            push["shared_limit"] = float(shared_limit)
+            push["shared_output_scale"] = 1.0
         return kernel_fn(
             x,
             w1,
@@ -229,7 +415,7 @@ def make_fused_ep_moe(
             topk=topk,
             renormalize=renormalize,
             mesh=mesh,
-            capacity=capacity,
+            capacity=push_capacity if chosen == DISPATCH_PUSH else capacity,
             weight_format=weight_format,
             rhs_qb=rhs_qb,
             act_fn=act_fn,
@@ -241,9 +427,10 @@ def make_fused_ep_moe(
             routed_scaling_factor=routed_scaling_factor,
             logical_intermediate_size=logical_intermediate_size,
             preprocess_topology=None,
-            dispatch=shape_dispatch,
-            push_options=shape_push_options,
+            dispatch=chosen,
             **placement,
+            **push,
+            **axis_kw,
         )
 
     return jax.jit(moe) if jit else moe

@@ -2452,6 +2452,35 @@ class TestRunOneCallsCompiledForward(_SpecPolicyTestCase):
         self.assertEqual(batch.global_num_tokens_gpu.tolist(), [64] * 4)
         self.assertEqual(batch.global_num_tokens_for_logprob_gpu.tolist(), [4] * 4)
 
+    def test_dp_count_cache_keeps_fields_distinct_and_skips_attention_tp(self):
+        """SGLANG_TPU_DP_COUNT_CACHE reuses the device counts per (field, counts).
+        The token and logprob tensors stay distinct even with equal counts (one
+        tensor as both inputs trips the tracer's alias guard), and attention TP
+        keeps fresh tensors: core re-aligns the counts it writes into them."""
+        from sglang.srt.runtime_context import get_flags
+        from sglang_tpu.envs import envs as tpu_envs
+
+        def counts(attn_dp_size, num_tokens, bs):
+            self.publish_config(tp_size=4, attn_dp_size=attn_dp_size)
+            policy = _make_policy()
+            batches = [SimpleNamespace(), SimpleNamespace()]
+            with get_flags().dp.override(enabled=True):
+                for batch in batches:
+                    policy.set_dp_attention_metadata(
+                        batch, num_tokens, bs, ForwardMode.TARGET_VERIFY
+                    )
+            return batches
+
+        with tpu_envs.SGLANG_TPU_DP_COUNT_CACHE.override(True):
+            first, second = counts(attn_dp_size=4, num_tokens=4, bs=4)
+            self.assertIs(second.global_num_tokens_gpu, first.global_num_tokens_gpu)
+            self.assertIsNot(
+                first.global_num_tokens_gpu, first.global_num_tokens_for_logprob_gpu
+            )
+            self.assertEqual(first.global_num_tokens_gpu.tolist(), [4] * 4)
+            first, second = counts(attn_dp_size=2, num_tokens=8, bs=4)
+            self.assertIsNot(second.global_num_tokens_gpu, first.global_num_tokens_gpu)
+
     def test_materialize_out_syncs_global_top_k_and_flagged_kv_side_effects(self):
         global_top_k_logits = torch.zeros(1)
         global_top_k_token_ids = torch.zeros(1, dtype=torch.int32)
@@ -3230,6 +3259,27 @@ class TestDFlashCompilePolicy(_PolicyTestCase):
         self.assertIs(
             policy._compiled_kv_appender, compile_module.direct_compile.return_value
         )
+        self.assertFalse(kwargs["prune_unused_inputs"])
+
+    def test_kv_appender_prunes_unused_inputs_when_enabled(self):
+        from sglang_tpu.envs import envs as tpu_envs
+
+        policy, _ = self._make_dflash_policy(tracer="direct")
+        worker = SimpleNamespace(
+            append_target_hidden_to_draft_kv_by_loc_tpu=MagicMock(),
+        )
+        compile_module_name = "sglang_tpu.compilation.direct_compile"
+        compile_module = ModuleType(compile_module_name)
+        compile_module.direct_compile = MagicMock(return_value=MagicMock())
+
+        with (
+            patch.dict(sys.modules, {compile_module_name: compile_module}),
+            tpu_envs.SGLANG_TPU_DFLASH_KV_APPENDER_PRUNE_INPUTS.override(True),
+        ):
+            policy._ensure_kv_appender(worker)
+
+        kwargs = compile_module.direct_compile.call_args.kwargs
+        self.assertTrue(kwargs["prune_unused_inputs"])
 
     def test_kv_appender_specialization_key_separates_verify_and_extend(self):
         common = dict(
@@ -3814,6 +3864,49 @@ class TestDpSyncNumTokens(_SpecPolicyTestCase):
 
         self.assertEqual(counts, [8, 0])
         self.assertEqual(logprob_counts, [8, 0])
+
+    def test_dsv41_tp8_layout_aligns_no_counts(self):
+        # Under SGLANG_TPU_DSV41_TP8_LAYOUT every rank holds every row: no alignment.
+        policy = _make_policy()
+        from sglang_tpu import attn_tp_runtime
+
+        with (
+            tpu_envs.SGLANG_TPU_DSV41_TP8_LAYOUT.override(True),
+            patch.object(attn_tp_runtime, "_serves_dsv41", return_value=True),
+            patch.object(
+                attn_tp_runtime,
+                "_parallel",
+                return_value=SimpleNamespace(
+                    attn_tp_size=8,
+                    tp_size=8,
+                    attn_dp_size=1,
+                    dp_size=1,
+                    attn_dp_enabled=False,
+                    pp_size=1,
+                ),
+            ),
+        ):
+            counts, logprob_counts = policy.get_dp_padded_token_counts(
+                SimpleNamespace(),
+                policy.model_runner,
+                [5],
+                [5],
+                attn_tp_size=8,
+                cp_align_size=1,
+            )
+        self.assertEqual(counts, [5])
+        self.assertEqual(logprob_counts, [5])
+        # Off the layout the same call aligns to 8 as before.
+        counts, logprob_counts = policy.get_dp_padded_token_counts(
+            SimpleNamespace(),
+            policy.model_runner,
+            [5],
+            [5],
+            attn_tp_size=8,
+            cp_align_size=1,
+        )
+        self.assertEqual(counts, [8])
+        self.assertEqual(logprob_counts, [8])
 
     def test_fixed_width_spec_skips_generic_alignment_and_uses_shared_bucket(self):
         policy = _make_spec_policy(bs_buckets=(1, 4, 8, 16))

@@ -33,6 +33,7 @@ from sglang_tpu.compilation.decoder_compile_policy import (
 )
 from sglang_tpu.compilation.pending_call import PendingCall
 from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
+from sglang_tpu.experimental.speculative.spec_utils import spec_int_dtype
 
 logger = get_logger(__name__)
 
@@ -186,13 +187,12 @@ class BaseSpecDecodeCompilePolicyMixin:
         assert self.t_bucketer is not None
         assert self.b_bucketer is not None
         bs = self._extend_compile_cap()
-        variants = self._extend_serving_variants()
         valid_shapes = [
             (t, bs, has_spec_info, variant)
             for t in self.t_bucketer.buckets
             if t >= bs
             for has_spec_info in (False, True)
-            for variant in variants
+            for variant in self._extend_serving_variants_at(t)
         ]
         logger.info(
             "[spec compile policy] EXTEND(FULL): %d shapes (bs=%d, token_buckets=%s, "
@@ -200,7 +200,11 @@ class BaseSpecDecodeCompilePolicyMixin:
             len(valid_shapes),
             bs,
             list(self.t_bucketer.buckets),
-            list(variants),
+            {
+                t: list(self._extend_serving_variants_at(t))
+                for t in self.t_bucketer.buckets
+                if t >= bs
+            },
         )
         compile_range = (
             tqdm.tqdm(
@@ -294,13 +298,20 @@ class BaseSpecDecodeCompilePolicyMixin:
         return [None] * bs
 
     def _dummy_out_cache_loc_dtype(self, mode: ForwardMode) -> torch.dtype:
-        if (
-            mode.is_target_verify()
-            or mode.is_draft_extend_v2()
-            or (self.is_draft_worker and mode.is_decode())
-        ):
+        if mode.is_target_verify():
+            # The verify rows' cache locs (VerifyRows): spec_int_dtype.
+            return self._dummy_spec_int_dtype(mode)
+        if mode.is_draft_extend_v2() or (self.is_draft_worker and mode.is_decode()):
             return torch.int64
         return super()._dummy_out_cache_loc_dtype(mode)
+
+    def _dummy_spec_int_dtype(self, mode: ForwardMode) -> torch.dtype:
+        """TARGET_VERIFY forwards (the target verify and the block draft) take the
+        spec worker's int tensors (input ids, positions, cache locs, seq lens):
+        int32 under SGLANG_TPU_DSV41_EAGER_INT32_INPUTS, else int64."""
+        if mode.is_target_verify():
+            return spec_int_dtype()
+        return super()._dummy_spec_int_dtype(mode)
 
     def _seed_dummy_req_to_token(self, forward_batch: ForwardBatch) -> None:
         req_to_token = self.model_runner.req_to_token_pool.req_to_token

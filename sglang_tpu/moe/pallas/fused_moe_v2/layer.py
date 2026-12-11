@@ -19,6 +19,7 @@ fused_ep_moe_v2 wraps the kernel builder in a shard_map over the
 expert-parallel mesh axis: quantize, dispatch, kernel, combine.
 """
 
+import logging
 import threading
 from typing import cast
 
@@ -26,6 +27,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
+from sglang_tpu.moe.pallas.fused_moe_v2 import host as _host
 from sglang_tpu.moe.pallas.fused_moe_v2.host import (
     HIDDEN_LANE_BLOCK,
     MAX_ROUTING_BLOCK,
@@ -42,6 +44,8 @@ from sglang_tpu.moe.pallas.fused_moe_v2.host import (
     build_routing_tables_sharded,
     expert_visit_list,
     fp4_scale_rows,
+    gather_clamp_bounds,
+    k32z_table_geometry,
     local_slab_rows,
     pair_block_hist,
     pow2_shift,
@@ -62,6 +66,12 @@ from sglang_tpu.moe.pallas.fused_moe_v2.kernel import (
     combine_step_tokens,
     rowquant_fp8,
 )
+from sglang_tpu.moe.pallas.fused_moe_v2.plan_kernel import (
+    PlanShape,
+    plan_kernel_fits,
+    plan_kernel_fits_tables,
+    routing_plan,
+)
 from sglang_tpu.moe.pallas.fused_moe_v2.preprocessing import PreprocessTopology
 from sglang_tpu.moe.pallas.fused_moe_v2.router_ops import (
     finalize_normalized_router,
@@ -77,6 +87,41 @@ from sglang_tpu.moe.pallas.fused_moe_v2.token_parallel import (
 # The scoring functions the router can apply to the gate logits. These
 # mirror the `scoring_func` branches in python/sglang/srt/layers/moe/topk.py.
 SCORING_FNS = ("softmax", "sigmoid", "sqrtsoftplus")
+# The K32Z build choices (host.k32z_build_plan) a layer hands the kernel
+# builder only where they differ from its defaults.
+_K32Z_PLAN_CHOICES = ("k32z_roll_rungs", "push_from_vmem_rows", "defer_push")
+
+
+# f32 words of the arrival-scale mirror the fused-scale combine may prefetch into
+# SMEM beside its pos / mirror-index / weight tables.
+_FUSE_SCALES_MAX_WORDS = 1 << 17
+
+
+def _combine_fuse_scales(arrival_scales) -> bool:
+    """Whether the combine kernel forms scale * weight itself (opt-in env)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return (
+        bool(tpu_envs.SGLANG_TPU_FUSED_EP_V2_COMBINE_FUSE_SCALES.get())
+        and arrival_scales.dtype == jnp.float32
+        and arrival_scales.size <= _FUSE_SCALES_MAX_WORDS
+    )
+
+
+def _plan_kernel_tables_enabled() -> bool:
+    """With the plan kernel on: serve shapes past its full build (verify buckets
+    above 64 local tokens) with its tables-only build. Off by default."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_FUSED_EP_V2_PLAN_KERNEL_TABLES.get())
+
+
+def _plan_kernel_enabled() -> bool:
+    """Build the routing plan in one
+    Pallas kernel (plan_kernel.py) where the shape fits it. Off by default."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_FUSED_EP_V2_PLAN_KERNEL.get())
 
 
 def _apply_scoring_fn(logits, scoring_fn, *, specialize_softplus=False):
@@ -151,6 +196,41 @@ def _lookup_row_scales(arrival_scales, scl, shift):
     return lax.bitcast_convert_type(word, jnp.float32).reshape(shape)
 
 
+def _on_sc_core(fn, core):
+    """`fn` compiled for SparseCore core `core` (compute_on), output in HBM."""
+    from jax.experimental.compute_on import compute_on
+
+    return compute_on(
+        fn,
+        compute_type="tpu_sparsecore",
+        out_memory_spaces=jax.memory.Space.Device,
+        compiler_options={"sparse_core_config": {"core_ids": [core]}},
+    )
+
+
+def _side_all_gather(x, ax, side):
+    """The tiled all-gather of `x` over `ax`: XLA's own (offloaded) one, or
+    with `side` (host.sc_side_core) the same collective on
+    SparseCore core 1."""
+    if not side:
+        return lax.all_gather(x, ax, axis=0, tiled=True)
+    return _on_sc_core(lambda p: lax.all_gather(p, ax, axis=0, tiled=True), 1)(x)
+
+
+def _side_scatter_add(side):
+    """(size, rows, vals) -> zeros(size).at[rows].add(vals, mode="drop") on
+    SparseCore core 1 (host.sc_side_core): the same integer
+    scatter-add as the layer's XLA one, off core 0's queue."""
+    del side
+
+    def scatter_add(size, rows, vals):
+        return _on_sc_core(
+            lambda r, v: jnp.zeros((size,), v.dtype).at[r].add(v, mode="drop"), 1
+        )(rows, vals)
+
+    return scatter_add
+
+
 def _combine_arrivals(
     arrivals,
     arrival_scales,
@@ -158,8 +238,25 @@ def _combine_arrivals(
     mirror_pos,
     topk_weights,
     out_dtype,
+    routes=None,
+    fuse_scales=False,
 ):
     """Combine arrivals [rows, lane blocks, 128] into [t_local, hidden].
+
+    `routes` ([t_local, 1] bool; fold_select) also
+    zeroes the rows of tokens that routed nowhere: inside the combine kernel
+    where it applies (one route flag per token in scalar prefetch), as a
+    select after the XLA epilogue elsewhere; the same bits either way.
+
+    `fuse_scales` (host.combine_fuse_scales) runs the arrival-scale
+    lookup inside the combine kernel, as push's fused-scale combine does
+    (kernel._build_combine_kernel's fuse_scales: the mirror, mirror positions
+    and router weights ride scalar prefetch and the same f32 scale * weight
+    product runs in SMEM), where the kernel path applies and the mirror is at
+    most one lane block wide; it removes the XLA gather of the row scales
+    (at 2048 rows per rank a 47.9 us gather_fusion between the expert kernel
+    and the combine). Same rows, same products, same sum order: the same
+    bits.
 
     Two tables index two different objects, so each owns its own clamp.
     `pos` is the arrival ROW: a row of `arrivals`, and on the kernel path
@@ -193,6 +290,45 @@ def _combine_arrivals(
     rows = jnp.minimum(pos, recv_rows - 1)
     shift = pow2_shift(scale_lanes, "the mirror's lane count")
     scl = jnp.minimum(mirror_pos, scale_rows * scale_lanes - 1)
+    if (
+        routes is None
+        and combine_step_tokens(t_local)
+        and _combine_fuse_scales(arrival_scales)
+    ):
+        # The kernel forms each slot's scale * router weight in SMEM from the
+        # mirror itself, the same f32 product, so the row-scale lookup and its
+        # gather behind push's SparseCore work drop out. (routes is only set on
+        # a K32Z build, which takes its own fused-scale combine below.)
+        combine = build_combine_kernel(
+            t_local=t_local,
+            topk=topk,
+            hidden=hidden,
+            lane_blocks=lane_blocks,
+            wire_dtype=arrivals.dtype,
+            out_dtype=out_dtype,
+            fuse_scales=True,
+        )
+        return combine(arrivals, arrival_scales, scl, topk_weights, rows)
+    if (
+        fuse_scales
+        and combine_step_tokens(t_local)
+        and scale_lanes <= HIDDEN_LANE_BLOCK
+    ):
+        # The flat mirror index of (scl >> shift, scl & (scale_lanes - 1)) is
+        # scl itself, which is what the fused lookup reads.
+        combine = build_combine_kernel(
+            fuse_scales=True,
+            t_local=t_local,
+            topk=topk,
+            hidden=hidden,
+            lane_blocks=lane_blocks,
+            wire_dtype=arrivals.dtype,
+            out_dtype=out_dtype,
+            **({} if routes is None else {"fold_select": True}),
+        )
+        if routes is None:
+            return combine(arrivals, arrival_scales, scl, topk_weights, rows)
+        return combine(arrivals, arrival_scales, scl, topk_weights, rows, routes=routes)
     row_scales = _lookup_row_scales(arrival_scales, scl, shift)
     coef = row_scales * topk_weights.astype(jnp.float32)
     if combine_step_tokens(t_local):
@@ -203,8 +339,11 @@ def _combine_arrivals(
             lane_blocks=lane_blocks,
             wire_dtype=arrivals.dtype,
             out_dtype=out_dtype,
+            **({} if routes is None else {"fold_select": True}),
         )
-        return combine(arrivals, coef, rows)
+        if routes is None:
+            return combine(arrivals, coef, rows)
+        return combine(arrivals, coef, rows, routes=routes)
     rows_fp8 = arrivals[pos.T.reshape(-1)]  # f8 [K*t, lane blocks, 128]
     coef_k = coef.T.reshape(-1)  # k-major [K*t_local]
     terms = []
@@ -214,7 +353,10 @@ def _combine_arrivals(
         )
         slot_coef = lax.slice(coef_k, (k * t_local,), ((k + 1) * t_local,))
         terms.append(slot_rows.astype(jnp.float32) * slot_coef[:, None, None])
-    return sum(terms).astype(out_dtype).reshape(t_local, hidden)
+    out = sum(terms).astype(out_dtype).reshape(t_local, hidden)
+    if routes is None:
+        return out
+    return jnp.where(routes, out, jnp.zeros_like(out))
 
 
 def _exchange_layout(t_local, topk, e_total, quantized):
@@ -423,6 +565,9 @@ def fused_ep_moe_v2(
     push_options=None,
     shared_expert=None,
     shared_limit=None,
+    shared_output_scale=None,
+    hash_topk_weights=None,
+    axis_name=None,
 ):
     """Run fused EP MoE with all-gather or push dispatch.
 
@@ -456,8 +601,15 @@ def fused_ep_moe_v2(
 
     dispatch="push" supports the fused stage only and takes explicit
     push_options from push_fused_moe.PUSH_OPTIONS. Optional replicated FP8
-    shared_expert=(w13, s13, w2, s2) appends a separate shared output.
-    See README.md for placement, padding and caller-owned state contracts."""
+    shared_expert=(w13, s13, w2, s2) appends a separate shared output;
+    with shared_output_scale (K512 push only) the one output is instead
+    shared + routed * shared_output_scale, the add folded into the combine.
+    See README.md for placement, padding and caller-owned state contracts.
+
+    K32Z (weight_format=WeightFormat.K32Z, either dispatch): w1/w2 are
+    float4 codes as FP4's, the scales the uint8 shift tables flat,
+    [E * rows1, cols1] and [E * rows2, cols2] of host.k32z_table_geometry;
+    the gate/up field width follows from cols1."""
     push_kw = _check_dispatch(
         dispatch,
         push_options=push_options,
@@ -467,6 +619,12 @@ def fused_ep_moe_v2(
         routed=routed,
         gather_positions=gather_positions,
     )
+    if push_kw is None and shared_output_scale is not None:
+        raise ValueError('shared_output_scale needs dispatch="push"')
+    if push_kw is None and hash_topk_weights is not None:
+        raise ValueError('hash_topk_weights needs dispatch="push"')
+    if push_kw is None and axis_name is not None:
+        raise ValueError('axis_name (a multi-axis mesh) needs dispatch="push"')
     if push_kw is not None:
         from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import fused_ep_moe_push
 
@@ -494,6 +652,7 @@ def fused_ep_moe_v2(
             scoring_fn=scoring_fn,
             score_bias=score_bias,
             hash_topk_ids=hash_topk_ids,
+            hash_topk_weights=hash_topk_weights,
             routed_scaling_factor=routed_scaling_factor,
             token_replica_groups=token_replica_groups,
             logical_intermediate_size=logical_intermediate_size,
@@ -502,6 +661,12 @@ def fused_ep_moe_v2(
             expert_load=expert_load,
             shared_expert=shared_expert,
             shared_limit=shared_limit,
+            **(
+                {}
+                if shared_output_scale is None
+                else {"shared_output_scale": shared_output_scale}
+            ),
+            **({} if axis_name is None else {"axis_name": axis_name}),
             **push_kw,
         )
     form = weight_form(weight_format)
@@ -517,8 +682,10 @@ def fused_ep_moe_v2(
     # documented public entry, so the check belongs where the operands come
     # in rather than only in the serving adapter above it.
     for name, w in (("w1", w1), ("w2", w2)):
+        # Against the format's own element type: K32Z's weights are float4
+        # like FP4's, which weight_format_of_dtype names FP4.
         actual = weight_format_of_dtype(w.dtype)
-        if actual != weight_format:
+        if jnp.dtype(w.dtype) != jnp.dtype(form.weight_dtype):
             raise ValueError(
                 f"weight format {weight_format!r} takes "
                 f"{jnp.dtype(form.weight_dtype).name} expert weights and "
@@ -553,7 +720,37 @@ def fused_ep_moe_v2(
         and form.scale_layout == "per_contraction_block"
         and w1_scale.ndim == 2
     )
-    if pad_scale_rows:
+    # K32Z's shift tables come flat only, [E * rows, cols] uint8, whole u8
+    # sublane tiles per expert (so the per-expert view is a bitcast). The
+    # gate/up field width is whatever the table's columns say it is.
+    k32z_gate_up_bits = None
+    # How its FFN body walks the output chunks, read once per trace
+    # (host.k32z_roll_plan) and keyed below like every other build choice.
+    k32z_ffn_roll = None
+    k32z_roll_from = 0
+    # And whether its scale mirrors take 128-lane units (host.K32Z_MIRROR_UNIT).
+    mirror_unit = 0
+    k32z_rungs = None
+    if form.scale_layout == "column_shift":
+        cols1 = w1_scale.shape[-1] if w1_scale.ndim == 2 else -1
+        k32z_gate_up_bits = (cols1 * 8) // (2 * inter) if inter else 0
+        mirror_unit = _host.K32Z_MIRROR_UNIT
+        k32z_rungs = (
+            None
+            if tuple(_host.K32Z_RUNGS) == _host.K32Z_DEFAULT_RUNGS
+            else tuple(_host.K32Z_RUNGS)
+        )
+        geo = k32z_table_geometry(hidden, inter, k32z_gate_up_bits)
+        for name, s, want in (
+            ("w1_scale", w1_scale, (e_total * geo.rows1, geo.cols1)),
+            ("w2_scale", w2_scale, (e_total * geo.rows2, geo.cols2)),
+        ):
+            if tuple(s.shape) != want or jnp.dtype(s.dtype) != jnp.dtype(jnp.uint8):
+                raise ValueError(
+                    f"{name} {jnp.dtype(s.dtype).name}{tuple(s.shape)} is not the "
+                    f"flat K32Z shift table uint8{want} the kernel takes"
+                )
+    elif pad_scale_rows:
         for name, s, k, n in (
             ("w1_scale", w1_scale, hidden, 2 * inter),
             ("w2_scale", w2_scale, inter, hidden),
@@ -681,6 +878,103 @@ def fused_ep_moe_v2(
                 "hash_topk_ids are expert ids and must be an integer dtype; "
                 f"got {jnp.dtype(hash_topk_ids.dtype).name}"
             )
+    from sglang_tpu.moe.pallas.fused_moe_v2.preprocessing import (
+        supports_activation_gather,
+    )
+    from sglang_tpu.moe.pallas.fused_moe_v2.scatter import can_scatter_pair
+
+    use_split_sc = (
+        preprocess_topology is not None
+        and stage == "fused"
+        # K32Z stages and ships its rows exactly as FP4 does.
+        and weight_format in (WeightFormat.FP4, WeightFormat.K32Z)
+        and supports_activation_gather(t_local * hidden)
+        and can_scatter_pair(
+            T * topk,
+            ragged_stride,
+            act_scale_slab_rows(ragged_stride) * HIDDEN_LANE_BLOCK,
+        )
+    )
+
+    layout = _exchange_layout(t_local, topk, e_total, form.quantized_activations)
+    plan_shape = PlanShape(
+        ep=ep,
+        e_total=e_total,
+        topk=topk,
+        t_local=t_local,
+        block=block,
+        tile_m=capacity,
+        shard_stride=ragged_stride,
+        scale_at=layout[0],
+        count_at=layout[1],
+        width=layout[2],
+    )
+    # The plan kernel stands in for the sharded XLA plan, not for the
+    # SparseCore pair scatter, which builds the token gather and scale slab
+    # its own way.
+    plan_eligible = (
+        _plan_kernel_enabled()
+        and bool(sharded_plan)
+        and form.quantized_activations
+        and not use_split_sc
+        # FP4 / FP8 builds only: K32Z's mirror geometry and per-call early-ship
+        # row are the XLA plan's.
+        and k32z_gate_up_bits is None
+    )
+    use_plan_kernel = plan_eligible and plan_kernel_fits(plan_shape)
+    if plan_eligible and not use_plan_kernel and _plan_kernel_tables_enabled():
+        # Past the full build: the tables-only build leaves the slab scatters
+        # to the XLA path below.
+        tables_shape = plan_shape._replace(tables_only=True)
+        if plan_kernel_fits_tables(tables_shape):
+            plan_shape, use_plan_kernel = tables_shape, True
+    if _plan_kernel_enabled():
+        # Trace-time record of whether the plan kernel serves this shape, so a
+        # serving log shows its engagement per compiled bucket.
+        logging.getLogger(__name__).info(
+            "fused_moe_v2 plan kernel %s: t_local=%d topk=%d pairs=%d e_total=%d ep=%d",
+            (
+                ("ENGAGED (tables only)" if plan_shape.tables_only else "ENGAGED")
+                if use_plan_kernel
+                else "not used (shape outside its build)"
+            ),
+            t_local,
+            topk,
+            t_local * topk,
+            e_total,
+            ep,
+        )
+    k32z_r2 = {}
+    if k32z_gate_up_bits is not None:
+        # How the K32Z bodies walk their chunks and the large-build choices,
+        # from this build's slab (host.k32z_build_plan); keyed below like the
+        # rest. The choices go to the builder only where they differ from its
+        # defaults, so a default build is unchanged.
+        k32z_plan = _host.k32z_build_plan(ragged_stride, ep, g_local, hidden, inter)
+        k32z_ffn_roll = k32z_plan["k32z_ffn_roll"]
+        k32z_roll_from = k32z_plan["k32z_roll_from"]
+        k32z_rungs = k32z_plan["k32z_rungs"]
+        k32z_r2 = {
+            k: v
+            for k, v in k32z_plan.items()
+            if k in _K32Z_PLAN_CHOICES and v != _host.K32Z_PLAN_DEFAULTS[k]
+        }
+    is_k32z = k32z_gate_up_bits is not None
+    # The zeroing select of unrouted rows inside the combine kernel, on a K32Z
+    # build where the combine kernel applies.
+    fold_select = is_k32z and bool(combine_step_tokens(t_local))
+    # The arrival-scale lookup inside the combine kernel (host recipe).
+    fuse_scales = _host.combine_fuse_scales(k32z=is_k32z, t_local=t_local)
+    # Side SparseCore work on core 1: 2 = the slab scatters.
+    sc_side = _host.sc_side_core(k32z=is_k32z, t_local=t_local)
+    # Early shipping of every own expert's runs, switched per call inside the
+    # kernel (early_ship_flag) from the plan (host.early_ship_pick).
+    es_shard_xy = _host.early_ship_shard_xy(mesh)
+    es_select = _host.early_ship_select(
+        k32z=is_k32z, t_local=t_local, ep=ep, shard_xy=es_shard_xy
+    )
+    # The token-row gather loop unrolled (kernel-only, same DMAs and bits).
+    gather_unroll = _host.gather_unroll_mode(k32z=is_k32z, t_local=t_local)
     kfn = build_fused_ep_moe_kernel(
         g_local=g_local,
         capacity=capacity,
@@ -695,9 +989,24 @@ def fused_ep_moe_v2(
         has_w2_bias=has_w2_bias,
         pad_scale_rows=pad_scale_rows,
         logical_intermediate_size=logical_intermediate_size,
+        **({"packed_tables": True} if use_plan_kernel else {}),
+        **(
+            {}
+            if k32z_gate_up_bits is None
+            else {
+                "k32z_gate_up_bits": k32z_gate_up_bits,
+                "k32z_ffn_roll": k32z_ffn_roll,
+                "k32z_roll_from": k32z_roll_from,
+                "mirror_unit": mirror_unit,
+                # Read at trace time; None where it is the default ladder.
+                "k32z_rungs": k32z_rungs,
+                **k32z_r2,
+            }
+        ),
+        **({"early_ship": True, "early_ship_flag": True} if es_select else {}),
+        **({"gather_unroll": gather_unroll} if gather_unroll else {}),
     )
 
-    layout = _exchange_layout(t_local, topk, e_total, form.quantized_activations)
     wire_width = _exchange_layout(t_wire, topk, e_total, form.quantized_activations)[-1]
 
     def unpack_operands(scales_gating_biases):
@@ -716,6 +1025,11 @@ def fused_ep_moe_v2(
             w2s_l = next(operands).reshape(
                 g_local, fp4_scale_rows(inter, rhs_qb, padded=True), hidden
             )
+        elif k32z_gate_up_bits is not None:
+            # The same for the K32Z shift tables: whole u8 sublane tiles.
+            geo = k32z_table_geometry(hidden, inter, k32z_gate_up_bits)
+            w1s_l = next(operands).reshape(g_local, geo.rows1, geo.cols1)
+            w2s_l = next(operands).reshape(g_local, geo.rows2, geo.cols2)
         else:
             w1s_l = next(operands) if form.has_scales else None
             w2s_l = next(operands) if form.has_scales else None
@@ -897,6 +1211,85 @@ def fused_ep_moe_v2(
         )
         return topk_weights, packed, local_blocks, block_hist, row_routes
 
+    def finish(
+        q_g,
+        kernel_tables,
+        token_gather,
+        scale_slab,
+        expert_rows,
+        slab_base,
+        visit,
+        counts,
+        pos,
+        mirror_pos,
+        topk_weights,
+        row_routes,
+        rank_l,
+        w1_l,
+        w2_l,
+        w1s_l,
+        w2s_l,
+        bias_it,
+        out_dtype,
+        updated_load,
+    ):
+        """Kernel and combine from the routing plan's tables."""
+        recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_total, ROWBLK)
+        # The bias tables are per expert and per output channel on every
+        # weight format, so they take one layout: [G, N].
+        w1b_k = next(bias_it).reshape(g_local, 2 * inter) if has_w1_bias else None
+        w2b_k = next(bias_it).reshape(g_local, hidden) if has_w2_bias else None
+        arrivals, arrival_scales = kfn(
+            kernel_tables,
+            token_gather,
+            expert_rows,
+            slab_base,
+            q_g,
+            scale_slab,
+            w1_l,
+            w2_l,
+            w1s_l,
+            w2s_l,
+            w1b_k,
+            w2b_k,
+            recv_rows=recv_rows,
+            visit=visit,
+            counts=counts,
+            rank=rank_l,
+        )
+        # A row that routed nowhere read arrival rows nobody wrote; its weight is
+        # zero, but zero times an unwritten NaN is not, so it is selected away:
+        # after the combine, or inside it (fold_select), with the same bits.
+        combined = _combine_arrivals(
+            arrivals,
+            arrival_scales,
+            pos,
+            mirror_pos,
+            topk_weights,
+            out_dtype,
+            **({"routes": row_routes} if fold_select else {}),
+            **({"fuse_scales": True} if fuse_scales else {}),
+        )
+        if not fold_select:
+            combined = jnp.where(row_routes, combined, jnp.zeros_like(combined))
+        out = token_layout.restore(combined, ax)
+        return out if updated_load is None else (out, updated_load)
+
+    def step_load(exchange, expert_load_l):
+        """The accumulator plus the step's rows per physical slot in EP-rank
+        order, summed over every source rank: identical on every shard, so
+        the accumulator stays replicated."""
+        if expert_load_l is None:
+            return None
+        rows_by_dest = _unpack_routing_exchange(
+            exchange, layout, t_local, topk, e_total
+        )[2]
+        return expert_load_l + _unpermute_load_to_ep_rank_order(
+            rows_by_dest.sum(axis=0).astype(jnp.int32),
+            g_local=g_local,
+            mesh_ep_ranks=mesh_ep_ranks,
+        )
+
     def compute_local(
         q_g,
         exchange,
@@ -914,22 +1307,67 @@ def fused_ep_moe_v2(
         expert_load_l=None,
     ):
         """Plan, kernel and combine over the gathered rows and payload."""
+        updated_load = step_load(exchange, expert_load_l)
+        if use_plan_kernel:
+            plan = routing_plan(exchange, rank_l, plan_shape)
+            token_gather, scale_slab = plan.token_gather, plan.scale_slab
+            if plan.slab_rows is not None:
+                # Tables-only build: the two slab scatters of the XLA path, on
+                # the kernel's per-pair slab rows.
+                _, scale_bits_g, _ = _unpack_routing_exchange(
+                    exchange, layout, t_local, topk, e_total
+                )
+                token_of_pair = jnp.repeat(jnp.arange(T, dtype=jnp.int32), topk)
+                lo, hi = gather_clamp_bounds(T)
+                token_gather = jnp.clip(
+                    jnp.zeros((ragged_stride,), jnp.int32)
+                    .at[plan.slab_rows]
+                    .add(token_of_pair, mode="drop"),
+                    jnp.int32(lo),
+                    jnp.int32(hi),
+                )
+                token_gather = jnp.pad(
+                    token_gather, (0, token_gather_window_rows(capacity))
+                )
+                scale_rows = act_scale_slab_rows(ragged_stride)
+                scale_slab = lax.bitcast_convert_type(
+                    jnp.zeros((scale_rows * HIDDEN_LANE_BLOCK,), jnp.int32)
+                    .at[plan.slab_rows]
+                    .add(jnp.repeat(scale_bits_g, topk), mode="drop"),
+                    jnp.float32,
+                ).reshape(scale_rows, HIDDEN_LANE_BLOCK)
+            if gather_positions is not None:
+                head = token_gather[:ragged_stride]
+                src = head // t_local
+                head = jnp.asarray(gather_positions, jnp.int32)[src] * t_local + (
+                    head - src * t_local
+                )
+                token_gather = token_gather.at[:ragged_stride].set(head)
+            return finish(
+                q_g,
+                (plan.packed,),
+                token_gather,
+                scale_slab,
+                None,
+                None,
+                None,
+                plan.count_lanes,
+                plan.pos,
+                plan.mirror_pos,
+                topk_weights,
+                row_routes,
+                rank_l,
+                w1_l,
+                w2_l,
+                w1s_l,
+                w2s_l,
+                bias_it,
+                out_dtype,
+                updated_load,
+            )
         me = rank_l[0, 0]
         pairs_g, scale_bits_g, rows_by_dest = _unpack_routing_exchange(
             exchange, layout, t_local, topk, e_total
-        )
-        # The step's rows per physical slot in EP-rank order, summed over every
-        # source rank: identical on every shard, so the accumulator stays
-        # replicated.
-        updated_load = (
-            None
-            if expert_load_l is None
-            else expert_load_l
-            + _unpermute_load_to_ep_rank_order(
-                rows_by_dest.sum(axis=0).astype(jnp.int32),
-                g_local=g_local,
-                mesh_ep_ranks=mesh_ep_ranks,
-            )
         )
         gathered = GatheredPairs(
             expert_blocks=pairs_g.reshape(T * topk // block, block),
@@ -947,6 +1385,7 @@ def fused_ep_moe_v2(
             block=block,
             tile_m=capacity,
             shard_stride=ragged_stride,
+            mirror_m=_host.mirror_lanes(capacity, mirror_unit),
         )
         if sharded_plan:
             routing = build_routing_tables_sharded(
@@ -969,7 +1408,7 @@ def fused_ep_moe_v2(
         # smaller shape, so it is taken only where the routing plan in front
         # of the collective is longer than the scatters behind it. Same bits
         # either way; only the queue moves.
-        if not use_split_sc and t_local >= agq_min_local_tokens:
+        if not use_split_sc and t_local >= agq_min_local_tokens and not sc_side:
             slab_row, q_g = lax.optimization_barrier((slab_row, q_g))
         merged_scale_bits = None
         if use_split_sc:
@@ -984,7 +1423,11 @@ def fused_ep_moe_v2(
             )
         else:
             token_gather = shard_token_gather(
-                routing, me, shard_stride=ragged_stride, rows=slab_row
+                routing,
+                me,
+                shard_stride=ragged_stride,
+                rows=slab_row,
+                scatter_add=_side_scatter_add(sc_side) if sc_side else None,
             )
         if gather_positions is not None:
             # The rows were gathered in another order than the mesh's, so
@@ -1023,7 +1466,11 @@ def fused_ep_moe_v2(
                 merged_scale_bits
                 if merged_scale_bits is not None
                 else (
-                    jnp.zeros((scale_rows * HIDDEN_LANE_BLOCK,), jnp.int32)
+                    _side_scatter_add(sc_side)(
+                        scale_rows * HIDDEN_LANE_BLOCK, slab_row, scale_bits
+                    )
+                    if sc_side
+                    else jnp.zeros((scale_rows * HIDDEN_LANE_BLOCK,), jnp.int32)
                     .at[slab_row]
                     .add(scale_bits, mode="drop")
                 ),
@@ -1032,11 +1479,6 @@ def fused_ep_moe_v2(
         else:
             scale_slab = None
         expert_rows, slab_base = shard_expert_slabs(routing, me, e_total=e_total, ep=ep)
-        recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_total, ROWBLK)
-        # The bias tables are per expert and per output channel on every
-        # weight format, so they take one layout: [G, N].
-        w1b_k = next(bias_it).reshape(g_local, 2 * inter) if has_w1_bias else None
-        w2b_k = next(bias_it).reshape(g_local, hidden) if has_w2_bias else None
         # The empty experts drop out of the visit list, so an empty
         # expert's weight slab never streams. How MANY are visited is a
         # row of the count table rather than its own reduction, so this
@@ -1056,25 +1498,22 @@ def fused_ep_moe_v2(
         # HBM->SMEM DMA at the head of the kernel, and the prefetch also has to
         # fit in 1 MB of SMEM.
         kernel_tables = (*block_tables[:3], block_tables[5], row_tables[0])
-        arrivals, arrival_scales = kfn(
-            kernel_tables,
-            token_gather,
-            expert_rows,
-            slab_base,
-            q_g,
-            scale_slab,
-            w1_l,
-            w2_l,
-            w1s_l,
-            w2s_l,
-            w1b_k,
-            w2b_k,
-            recv_rows=recv_rows,
-            visit=visit,
-            counts=counts,
-            rank=rank_l,
-        )
-
+        if es_select:
+            # The early-ship per-call switch rides
+            # in an extra count row. Every shard holds the same plan, so all
+            # make the same pick.
+            es_row = _host.early_ship_flag_row(
+                _host.early_ship_pick(
+                    routing.run_rows,
+                    routing.expert_rows_aligned,
+                    ep=ep,
+                    g_local=g_local,
+                    tile_m=capacity,
+                    shard_xy=es_shard_xy,
+                ),
+                ep,
+            )
+            counts = jnp.concatenate([counts, es_row], axis=0)
         # The destination's own table: one arrival row per selection slot.
         pos = (
             cast(ShardRoutingTables, routing).pos
@@ -1094,36 +1533,28 @@ def fused_ep_moe_v2(
                 (t_local, topk),
             )
         )
-        combined = _combine_arrivals(
-            arrivals,
-            arrival_scales,
+        return finish(
+            q_g,
+            kernel_tables,
+            token_gather,
+            scale_slab,
+            expert_rows,
+            slab_base,
+            visit,
+            counts,
             pos,
             mirror_pos,
             topk_weights,
+            row_routes,
+            rank_l,
+            w1_l,
+            w2_l,
+            w1s_l,
+            w2s_l,
+            bias_it,
             out_dtype,
+            updated_load,
         )
-        # A row that routed nowhere read arrival rows nobody wrote; its weight is
-        # zero, but zero times an unwritten NaN is not.
-        combined = jnp.where(row_routes, combined, jnp.zeros_like(combined))
-        out = token_layout.restore(combined, ax)
-        return out if updated_load is None else (out, updated_load)
-
-    from sglang_tpu.moe.pallas.fused_moe_v2.preprocessing import (
-        supports_activation_gather,
-    )
-    from sglang_tpu.moe.pallas.fused_moe_v2.scatter import can_scatter_pair
-
-    use_split_sc = (
-        preprocess_topology is not None
-        and stage == "fused"
-        and weight_format == WeightFormat.FP4
-        and supports_activation_gather(t_local * hidden)
-        and can_scatter_pair(
-            T * topk,
-            ragged_stride,
-            act_scale_slab_rows(ragged_stride) * HIDDEN_LANE_BLOCK,
-        )
-    )
 
     def local_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
         """One shard's half of the layer: route, dispatch, kernel, combine."""
@@ -1166,7 +1597,7 @@ def fused_ep_moe_v2(
             topk_weights, packed, local_blocks, block_hist, row_routes = select_local(
                 gate_l, hash_l, score_bias_l, row_scale_l, expert_slot_l, rank_l
             )
-            exchange = lax.all_gather(packed, ax, axis=0, tiled=True).reshape(
+            exchange = _side_all_gather(packed, ax, sc_side == 1).reshape(
                 ep, layout[-1]
             )
         return compute_local(
@@ -1308,6 +1739,7 @@ def fused_ep_moe_v2(
         bool(sharded_plan),
         int(agq_min_local_tokens),
         preprocess_topology if use_split_sc else None,
+        use_plan_kernel,
         x.dtype,
         w1.dtype,
         w2.dtype,
@@ -1326,7 +1758,17 @@ def fused_ep_moe_v2(
         stage,
         gather_positions,
         logical_intermediate_size,
-    )
+        k32z_gate_up_bits,
+        k32z_ffn_roll,
+        k32z_roll_from,
+        mirror_unit,
+        k32z_rungs,
+        tuple(sorted(k32z_r2.items())),
+        fold_select,
+        fuse_scales,
+        sc_side,
+        es_select,
+    ) + ((("gu", gather_unroll),) if gather_unroll else ())
     body, out_specs = {
         "fused": (local_fn, (P(ax), P()) if has_expert_load else P(ax)),
         "route": (route_fn, (P(ax),) * 3),

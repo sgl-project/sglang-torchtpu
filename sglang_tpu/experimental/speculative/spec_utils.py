@@ -3,15 +3,61 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
 
 import torch
 
 from sglang.srt.utils.device import is_pin_memory_available
+from sglang_tpu.envs import envs as tpu_envs
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
+
+logger = logging.getLogger(__name__)
+
+INT32_MIN = -(1 << 31)
+INT32_MAX = (1 << 31) - 1
+_EAGER_INT32_LOGGED: set[bool] = set()
+
+
+def eager_int32() -> bool:
+    """SGLANG_TPU_DSV41_EAGER_INT32_INPUTS: the spec worker's device integer
+    tensors are int32 (each s64 tensor crossing a TPU program boundary costs
+    X64 split / combine custom calls). Logged once per value."""
+    used = bool(tpu_envs.SGLANG_TPU_DSV41_EAGER_INT32_INPUTS.get())
+    if used not in _EAGER_INT32_LOGGED:
+        _EAGER_INT32_LOGGED.add(used)
+        logger.info("[dsv41] site=eager_int32_inputs used=%s", used)
+    return used
+
+
+def spec_int_dtype() -> torch.dtype:
+    """Dtype of the spec worker's device integer tensors: int32 under
+    SGLANG_TPU_DSV41_EAGER_INT32_INPUTS, else int64."""
+    return torch.int32 if eager_int32() else torch.int64
+
+
+def check_int32_limits(**limits: int) -> None:
+    """Raise unless every named bound fits int32 (the worker's init check of the
+    largest value each int32 tensor can hold)."""
+    for name, value in limits.items():
+        if not INT32_MIN <= int(value) <= INT32_MAX:
+            raise ValueError(
+                f"SGLANG_TPU_DSV41_EAGER_INT32_INPUTS: {name}={value} exceeds int32"
+            )
+
+
+def to_int32_checked(rows_cpu: torch.Tensor) -> torch.Tensor:
+    """Host integer rows as int32, raising if any value would not round-trip."""
+    if rows_cpu.dtype == torch.int32:
+        return rows_cpu
+    if rows_cpu.numel():
+        low, high = torch.aminmax(rows_cpu)
+        if int(low) < INT32_MIN or int(high) > INT32_MAX:
+            raise ValueError(f"int32 upload out of range: [{int(low)}, {int(high)}]")
+    return rows_cpu.to(torch.int32)
 
 
 def prompt_positions(*, prefix_lens: list[int], extend_lens: list[int]) -> torch.Tensor:
@@ -34,14 +80,51 @@ def pad_rows(tensor: torch.Tensor, rows: int) -> torch.Tensor:
     return torch.nn.functional.pad(tensor, [0, 0] * (tensor.dim() - 1) + [0, pad])
 
 
-def padded_h2d(rows_cpu: torch.Tensor, rows: int, device: str) -> torch.Tensor:
-    """Zero-pad host rows to a batch bucket and upload asynchronously when pinned."""
+def padded_h2d(
+    rows_cpu: torch.Tensor, rows: int, device: str, dtype: torch.dtype | None = None
+) -> torch.Tensor:
+    """Zero-pad host rows to a batch bucket and upload asynchronously when pinned.
+    dtype int32 range-checks the rows on the host first (to_int32_checked)."""
+    if dtype == torch.int32:
+        rows_cpu = to_int32_checked(rows_cpu)
     padded = torch.zeros(
         (rows, *rows_cpu.shape[1:]),
-        dtype=rows_cpu.dtype,
+        dtype=rows_cpu.dtype if dtype is None else dtype,
         pin_memory=is_pin_memory_available(device),
     )
     padded[: rows_cpu.shape[0]] = rows_cpu
+    return padded.to(device, non_blocking=padded.is_pinned())
+
+
+def padded_h2d_with_column(
+    rows_cpu: torch.Tensor,
+    column_cpu: torch.Tensor,
+    rows: int,
+    device: str,
+    dtype: torch.dtype = torch.int64,
+) -> torch.Tensor:
+    """padded_h2d of [rows_cpu | column_cpu[:, None]]: [bs, C] and [bs] host rows
+    uploaded as one zero-padded [rows, C + 1] tensor of dtype (one H2D instead of
+    two). Both parts are cast to dtype on the host, the dtype warmup builds the
+    upload at: exact for int64; int32 range-checks both parts first."""
+    bs = rows_cpu.shape[0]
+    assert rows_cpu.dim() == 2 and column_cpu.shape == (bs,), (
+        rows_cpu.shape,
+        column_cpu.shape,
+    )
+    assert bs <= rows, (bs, rows)
+    assert not rows_cpu.is_floating_point() and not column_cpu.is_floating_point()
+    if dtype == torch.int32:
+        # The committed-base column too: every value of the upload must fit.
+        rows_cpu = to_int32_checked(rows_cpu)
+        column_cpu = to_int32_checked(column_cpu)
+    padded = torch.zeros(
+        (rows, rows_cpu.shape[1] + 1),
+        dtype=dtype,
+        pin_memory=is_pin_memory_available(device),
+    )
+    padded[:bs, :-1] = rows_cpu
+    padded[:bs, -1] = column_cpu
     return padded.to(device, non_blocking=padded.is_pinned())
 
 
