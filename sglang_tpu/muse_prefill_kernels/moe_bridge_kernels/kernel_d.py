@@ -315,7 +315,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
         else tok_tile_eff
     )
     if use_d_w6_fast and h_dim % 1024 == 0:
-        _p3_rb_top, _p3_step_top = 64, 1024
+        _p3_rb_top, _p3_step_top = 64, 2048
     elif (
         tok_tile_eff == 128
         and d_fast_dma
@@ -332,7 +332,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
     else:
         _p3_rb_top, _p3_step_top = p34_r_blk_top, p_step_top
     if use_d_w6_fast and h_dim % 2048 == 0:
-        p4_r_blk_top, _p4_step_override = 32, 2048
+        p4_r_blk_top, _p4_step_override = 64, 2048
     else:
         p4_r_blk_top = 32 if (tok_tile_eff == 128 and d_fast_dma) else p34_r_blk_top
         _p4_step_override = None
@@ -513,9 +513,6 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                 )
             else:
                 w_all_f32 = w_all_f32.astype(jnp.bfloat16).astype(jnp.float32)
-            w_rows_iota = jax.lax.broadcasted_iota(
-                jnp.int32, (tok_tile_eff // 16, LANE), 0
-            )
             eye_m16 = (
                 jax.lax.broadcasted_iota(jnp.int32, (16, LANE), 1) >> jnp.int32(3)
             ) == jax.lax.broadcasted_iota(jnp.int32, (16, LANE), 0)
@@ -523,11 +520,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
             r0, r1 = b_16 * 16, (b_16 + 1) * 16
             m0, m1 = r0 * topk, r1 * topk
             if use_wpack:
-                w_row_1 = jnp.sum(
-                    jnp.where(w_rows_iota == b_16, w_all_f32, jnp.float32(0.0)),
-                    axis=0,
-                    keepdims=True,
-                ).astype(jnp.bfloat16)
+                w_row_1 = w_all_f32[b_16 : b_16 + 1, :].astype(jnp.bfloat16)
                 w_16x128 = jnp.where(
                     eye_m16,
                     jnp.broadcast_to(w_row_1, (16, LANE)),
@@ -576,9 +569,6 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                 )
             else:
                 w_all_f32 = w_all_f32.astype(jnp.bfloat16).astype(jnp.float32)
-            w_rows_iota = jax.lax.broadcasted_iota(
-                jnp.int32, (tok_tile_eff // 16, LANE), 0
-            )
             eye_m16 = (
                 jax.lax.broadcasted_iota(jnp.int32, (16, LANE), 1) >> jnp.int32(3)
             ) == jax.lax.broadcasted_iota(jnp.int32, (16, LANE), 0)
@@ -586,11 +576,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
             r0, r1 = b_16 * 16, (b_16 + 1) * 16
             m0, m1 = r0 * topk, r1 * topk
             if use_wpack:
-                w_row_1 = jnp.sum(
-                    jnp.where(w_rows_iota == b_16, w_all_f32, jnp.float32(0.0)),
-                    axis=0,
-                    keepdims=True,
-                ).astype(jnp.bfloat16)
+                w_row_1 = w_all_f32[b_16 : b_16 + 1, :].astype(jnp.bfloat16)
                 w_16x128 = jnp.where(
                     eye_m16,
                     jnp.broadcast_to(w_row_1, (16, LANE)),
