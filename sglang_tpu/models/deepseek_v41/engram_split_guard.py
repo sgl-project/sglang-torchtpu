@@ -45,6 +45,16 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+
+def _log(level: int, msg: str, *args) -> None:
+    """A diagnostic line that cannot break the step: a failing log handler is
+    contained, so failure bookkeeping and the null-row tail always proceed."""
+    try:
+        logger.log(level, msg, *args)
+    except Exception:  # noqa: BLE001 - diagnostics must not change control flow
+        pass
+
+
 # local_flag() bits, carried in the MLP-sync payload.
 FLAG_FAILED = 1  # at least one failed split step since this rank's last sync
 FLAG_PERSISTENT = 2  # this rank reached ``persistent_after`` consecutive failures
@@ -204,7 +214,8 @@ class SplitStepGuard:
         if self._exhausted is not None:
             return
         self._exhausted = f"bucket {padded_tokens} has no usable staging slot"
-        logger.error(
+        _log(
+            logging.ERROR,
             "[tpu] site=engram_split_cut bucket_exhausted step=%d bucket=%d",
             step,
             padded_tokens,
@@ -218,7 +229,7 @@ class SplitStepGuard:
         try:
             return bool(check())
         except Exception:  # noqa: BLE001 - a failed check must not break the step
-            logger.exception("Engram split guard: bucket_exhausted() raised")
+            _log(logging.ERROR, "Engram split guard: bucket_exhausted() raised")
             return False
 
     @staticmethod
@@ -226,7 +237,7 @@ class SplitStepGuard:
         try:
             ticket.abort()  # a no-op on a ticket rows() already released
         except Exception:  # noqa: BLE001 - the slot is quarantined by the staging
-            logger.exception("Engram split guard: aborting a failed ticket raised")
+            _log(logging.ERROR, "Engram split guard: aborting a failed ticket raised")
 
     def should_shutdown(self) -> bool:
         """This rank failed ``persistent_after`` consecutive split steps: the
@@ -250,7 +261,8 @@ class SplitStepGuard:
             self._lifetime[rid] = count
             self._pending[rid] = REQUEUE if count == 1 else ABORT
             self.stats.poisoned += 1
-            logger.warning(
+            _log(
+                logging.WARNING,
                 "[tpu] site=engram_split_cut poisoned rid=%s step=%d graph=%s reason=%s",
                 rid,
                 step,
@@ -259,7 +271,8 @@ class SplitStepGuard:
             )
         if not rids:
             # An idle rank (no requests) still failed: it counts toward persistence.
-            logger.warning(
+            _log(
+                logging.WARNING,
                 "[tpu] site=engram_split_cut poisoned rid=- step=%d graph=%s reason=%s",
                 step,
                 graph,

@@ -649,3 +649,53 @@ def test_timing_observe_failure_in_the_guarded_step_aborts_the_ticket(monkeypatc
             {},
         )
     assert ticket.aborted == 1 and ticket.consumed == 0
+
+
+class _RaisingHandler(logging.Handler):
+    def emit(self, record):
+        raise RuntimeError("log handler failed")
+
+
+def test_a_raising_log_handler_never_stops_the_null_row_tail():
+    """Guard diagnostics are contained: with a raising log handler a failed
+    rows() still returns the null rows, counts the failure and (on the last
+    slot) marks the bucket exhausted, so every rank still runs the tail."""
+
+    class LastSlotTicket(FakeTicket):
+        def bucket_exhausted(self):
+            return True
+
+    guard = g.SplitStepGuard(null_rows=lambda t: ("NULL", t), persistent_after=3)
+    handler = _RaisingHandler()
+    log = logging.getLogger(g.__name__)
+    log.addHandler(handler)
+    old_raise, logging.raiseExceptions = logging.raiseExceptions, True
+    try:
+        rows, ok = guard.rows(
+            LastSlotTicket(error=ess.SlotQuarantinedError("q")),
+            step=1,
+            padded_tokens=8,
+            rids=["r1"],
+        )
+    finally:
+        log.removeHandler(handler)
+        logging.raiseExceptions = old_raise
+    assert rows == ("NULL", 8) and not ok
+    assert guard.stats.failed_steps == 1 and guard.should_shutdown()
+    g.take_step_failure()
+    guard.take_poisoned()
+
+
+def test_a_failing_cleanup_never_replaces_the_original_error(monkeypatch):
+    """A head failure whose ticket abort raises: the head's own error
+    propagates (the cleanup failure is logged, not raised over it)."""
+
+    class AbortRaises(FakeTicket):
+        def abort(self):
+            self.aborted += 1
+            raise RuntimeError("cleanup failed")
+
+    ticket = AbortRaises()
+    with pytest.raises(ValueError, match="head"):
+        _run_step(monkeypatch, FakeStaging(ticket), head_error=ValueError("head"))
+    assert ticket.aborted == 1

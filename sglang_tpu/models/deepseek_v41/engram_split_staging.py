@@ -196,10 +196,11 @@ def _bounded(fn, deadline: float | None, what: str, staging: SplitStaging):
         landed = call.done.wait(max(0.0, deadline - time.monotonic()))
     except BaseException as e:
         if call.done.is_set():
-            landed = True
-        else:
-            staging._abandon_deadline_worker(worker)
-            raise _unsettled(e, f"interrupted while {what} still ran")
+            # The call finished, so its writes are settled; the interrupt itself
+            # is still the caller's to see (not swallowed by the completion).
+            raise
+        staging._abandon_deadline_worker(worker)
+        raise _unsettled(e, f"interrupted while {what} still ran")
     if not landed:
         staging._abandon_deadline_worker(worker)
         raise StagingDeadlineError(f"Engram split staging: {what} past the deadline")

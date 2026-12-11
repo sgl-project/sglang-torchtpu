@@ -1575,7 +1575,9 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
                 rows = _split_tail_rows(ticket)
                 _split_timing(staging).observe(padded, head_done, head_queued)
             except BaseException:
-                ticket.abort()  # the tail has not read the rows yet
+                _release_keeping_error(
+                    ticket.abort
+                )  # the tail has not read the rows yet
                 raise
             try:
                 out = _with_cut_rows(index, rows, call_tail, *args, **kwargs)
@@ -1583,7 +1585,9 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
                 ticket.record_consumer(event if event is not None else out)
             except BaseException:
                 # Through the consumer recording: a slot left STAGED is never reused.
-                ticket.consumer_failed()  # the slot may be read: quarantined
+                _release_keeping_error(
+                    ticket.consumer_failed
+                )  # the slot may be read: quarantined
                 raise
             _log_split_staging(staging)
             return out
@@ -1611,14 +1615,16 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
                 head = warm_head(*args, **kwargs)
                 rows = _split_tail_rows(ticket)
             except BaseException:
-                ticket.abort()
+                _release_keeping_error(ticket.abort)
                 raise
             try:
                 tail = _with_engram(carried, index, rows, warm_tail, *args, **kwargs)
                 event = staging.make_consumer_event()
                 ticket.record_consumer(event if event is not None else rows)
             except BaseException:
-                ticket.consumer_failed()  # the slot may be read: quarantined
+                _release_keeping_error(
+                    ticket.consumer_failed
+                )  # the slot may be read: quarantined
                 raise
 
             def run():
@@ -1983,6 +1989,19 @@ def _with_cut_rows(index, rows, run, *args, **kwargs):
 _SPLIT_GUARD_STEP = [0]
 
 
+def _release_keeping_error(release) -> None:
+    """Run a ticket cleanup (abort / consumer_failed) inside an exception handler:
+    a cleanup failure is logged, never raised over the caller's original error.
+    The staging releases or quarantines the slot before it can raise."""
+    try:
+        release()
+    except Exception:  # noqa: BLE001 - keep the original exception
+        try:
+            logger.exception("Engram split: ticket cleanup raised during a failure")
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _guarded_split_step(
     guard, staging, index, ids, padded, call_head, call_tail, name, args, kwargs
 ):
@@ -2004,7 +2023,7 @@ def _guarded_split_step(
         head_queued = time.monotonic_ns()
     except BaseException:
         if ticket is not None:
-            ticket.abort()
+            _release_keeping_error(ticket.abort)
         raise
     if ticket is None:
         rows, ok = (
@@ -2017,7 +2036,7 @@ def _guarded_split_step(
         try:
             _split_timing(staging).observe(padded, head_done, head_queued)
         except BaseException:
-            ticket.abort()  # the tail has not read the rows yet
+            _release_keeping_error(ticket.abort)  # the tail has not read the rows yet
             raise
     try:
         out = _with_cut_rows(index, rows, call_tail, *args, **kwargs)
@@ -2027,7 +2046,9 @@ def _guarded_split_step(
     except BaseException:
         if ok:
             # Through the consumer recording: a slot left STAGED is never reused.
-            ticket.consumer_failed()  # the slot may be read: quarantined
+            _release_keeping_error(
+                ticket.consumer_failed
+            )  # the slot may be read: quarantined
         raise
     _log_split_staging(staging)
     return out
