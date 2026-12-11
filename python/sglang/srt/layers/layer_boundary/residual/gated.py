@@ -93,10 +93,12 @@ class GatedResidualState:
     def slice_residual_attn_tp(self, residual):
         parallel = get_parallel()
         rank, size = parallel.attn_tp_rank, parallel.attn_tp_size
-        self.normed = self.normed.tensor_split(size)[rank]
+        from sglang.srt.layers.dp_attention import attn_tp_rows
+
+        self.normed = attn_tp_rows(self.normed, size, rank)
         if self.gate_partials is not None:
-            self.gate_partials = self.gate_partials.tensor_split(size)[rank]
-        return residual.tensor_split(size)[rank]
+            self.gate_partials = attn_tp_rows(self.gate_partials, size, rank)
+        return attn_tp_rows(residual, size, rank)
 
     def gather_residual_attn_tp(self, residual):
         raise NotImplementedError(
