@@ -16,9 +16,17 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang.srt.disaggregation.decode import DecodeRequest
+from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.scheduler_components.request_list import (
+    IndexedReqList,
+    ListKind,
+    move,
+)
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.disaggregation.decode_dram_offload import (
@@ -62,6 +70,7 @@ from sglang_tpu.testing.decode_dram_offload import (
     PrefillPusherFixture,
     RecallLifecycleFixture,
     decode_manager,
+    decode_transfer_queue,
     device_hit,
     full_cache,
     host_hit,
@@ -208,6 +217,11 @@ def _rank_coordination_worker(rank, store_path):
             recall.release_all()
     finally:
         dist.destroy_process_group()
+
+
+def _admit(req):
+    """The request leaves the decode's transfer queue for its running list."""
+    move([req], IndexedReqList(ListKind.DECODING))
 
 
 class TestRankCoordination(CustomTestCase):
@@ -744,8 +758,10 @@ class TestHostOfferLeavesWithItsRequest(CustomTestCase):
     or every offered victim stays unevictable and the flush never runs."""
 
     def _queue_with_offer(self):
-        decode_req = SimpleNamespace(req=SimpleNamespace(bootstrap_room=ROOM))
-        queue = MagicMock(queue=[decode_req], _deferred_releases=[])
+        req = Req("a", "", [1, 2], SamplingParams(), bootstrap_room=ROOM)
+        decode_req = DecodeRequest(req=req, kv_receiver=MagicMock())
+        queue = decode_transfer_queue()
+        move([decode_req], queue.queue)
         manager = self.manager = MagicMock()
         manager.host_prefix_pending.return_value = False
         ctx = DramOffloadWorkerContext(
@@ -760,19 +776,21 @@ class TestHostOfferLeavesWithItsRequest(CustomTestCase):
         return queue, source, decode_req
 
     def test_offer_is_kept_while_the_request_is_queued_or_deferred(self):
+        """The decode reads both of its queue's request lists every step an
+        offer is open; they hold entries that wrap the requests, and raising
+        on either takes the decode's scheduler down."""
         queue, source, decode_req = self._queue_with_offer()
         source.close_departed_offers()
         self.assertEqual(source._released, set())
         # Held for a deferred release: still owned by the queue.
-        queue.queue.clear()
-        queue._deferred_releases.append((decode_req, 0.0, 0.0, 0, 0))
+        move([(decode_req, 0.0, 0.0, 0, 0)], queue._deferred_releases)
         source.close_departed_offers()
         self.assertEqual(source._released, set())
         self.assertTrue(source.offers)
 
     def test_offer_is_released_once_the_request_left_and_the_read_settled(self):
-        queue, source, _ = self._queue_with_offer()
-        queue.queue.clear()
+        queue, source, decode_req = self._queue_with_offer()
+        _admit(decode_req.req)
         self.manager.host_prefix_pending.return_value = True
         source.close_departed_offers()
         self.assertEqual(source._released, {ROOM})
@@ -785,11 +803,11 @@ class TestHostOfferLeavesWithItsRequest(CustomTestCase):
         self.assertFalse(source.offers)
 
     def test_cache_reset_refuses_while_an_offer_is_pinned(self):
-        queue, source, _ = self._queue_with_offer()
+        queue, source, decode_req = self._queue_with_offer()
         # A reset while the request is queued must refuse, not drop a pin.
         with self.assertRaisesRegex(RuntimeError, "not idle"):
             source.release_all()
-        queue.queue.clear()
+        _admit(decode_req.req)
         source.settle_offers()
         source.release_all()
         self.assertFalse(source.offers)
@@ -901,7 +919,7 @@ class TestPushThenRecallBetweenTwoEngines(CustomTestCase):
         prefill = PrefillDramOffloadExtension(
             recall=PrefillDramPrefixPuller(p.ctx), push=PrefillDramVictimPusher(p.ctx)
         )
-        queue = SimpleNamespace(queue=[], _deferred_releases=[])
+        queue = decode_transfer_queue()
         decode = DecodeDramOffloadExtension(
             landing=decode_dram_victim_receiver.DecodeDramVictimReceiver(d.ctx),
             source=DecodeDramPrefixOfferer(d.ctx, queue),
@@ -942,7 +960,7 @@ class TestPushThenRecallBetweenTwoEngines(CustomTestCase):
         prefill = PrefillDramOffloadExtension(
             recall=PrefillDramPrefixPuller(p.ctx), push=PrefillDramVictimPusher(p.ctx)
         )
-        queue = SimpleNamespace(queue=[], _deferred_releases=[])
+        queue = decode_transfer_queue()
         decode = DecodeDramOffloadExtension(
             landing=decode_dram_victim_receiver.DecodeDramVictimReceiver(d.ctx),
             source=DecodeDramPrefixOfferer(d.ctx, queue),
@@ -979,7 +997,7 @@ class TestPushThenRecallBetweenTwoEngines(CustomTestCase):
         # The session returns: the decode offers what it holds in its PULL_REQ.
         req = pushed_req(room=ROOM, tokens=session + [1, 2, 3, 4])
         decode_req = SimpleNamespace(req=req)
-        queue.queue.append(decode_req)
+        move([decode_req], queue.queue)
         decode.source.offer_host_prefix(decode_req)
         sender = sender_on(p.mgr)
         d.mgr.register_decode_request(ROOM, [21, 22, 23], [], None, [PREFILL_INFO])
@@ -1003,7 +1021,7 @@ class TestPushThenRecallBetweenTwoEngines(CustomTestCase):
 
         # The decode's pin goes once the request left its queue.
         self.assertTrue(holds(decode))
-        queue.queue.clear()
+        _admit(req)
         self._decode_step(decode)
         self.assertFalse(holds(decode))
         # What was just recalled is not offered back to the decode that gave it.
@@ -1048,7 +1066,7 @@ class TestHybridWindowTravelsWithTheBranch(TestPushThenRecallBetweenTwoEngines):
         prefill = PrefillDramOffloadExtension(
             recall=PrefillDramPrefixPuller(p.ctx), push=PrefillDramVictimPusher(p.ctx)
         )
-        queue = SimpleNamespace(queue=[], _deferred_releases=[])
+        queue = decode_transfer_queue()
         decode = DecodeDramOffloadExtension(
             landing=decode_dram_victim_receiver.DecodeDramVictimReceiver(d.ctx),
             source=DecodeDramPrefixOfferer(d.ctx, queue),
@@ -1106,7 +1124,7 @@ class TestHybridWindowTravelsWithTheBranch(TestPushThenRecallBetweenTwoEngines):
         # pages with the window that ends there, and the prefill takes both.
         req = pushed_req(room=ROOM, tokens=session + list(range(1000, 1000 + page)))
         decode_req = SimpleNamespace(req=req)
-        queue.queue.append(decode_req)
+        move([decode_req], queue.queue)
         decode.source.offer_host_prefix(decode_req)
         sender = sender_on(p.mgr)
         d.mgr.register_decode_request(ROOM, [21, 22, 23], [], None, [PREFILL_INFO])

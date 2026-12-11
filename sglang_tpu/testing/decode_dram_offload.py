@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import torch
 
+from sglang.srt.disaggregation import decode as srt_decode
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.cache_controller import HiCacheAck
 from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
@@ -407,6 +408,7 @@ def pushed_req(*, room: int, tokens):
         last_node=None,
         extra_key=None,
         cache_salt=None,
+        owner_list=None,
     )
 
 
@@ -575,6 +577,28 @@ class RecallLifecycleFixture:
         self.assertEqual(plan.read_ids, [f"{ROOM}#px"])
         self.assertEqual(len(plan.new_indices), 16)
         return plan
+
+
+def decode_transfer_queue():
+    """The decode's own transfer queue, as its constructor builds the request
+    lists the offload reads; the scheduler and the cache around it are doubles."""
+    with (
+        patch.object(srt_decode, "get_parallel"),
+        patch.object(
+            srt_decode,
+            "get_disagg",
+            return_value=SimpleNamespace(
+                disaggregation_decode_host_receive_threshold=1
+            ),
+        ),
+        patch.object(srt_decode, "kv_storage_of"),
+    ):
+        return srt_decode.DecodeTransferQueue(
+            req_to_metadata_buffer_idx_allocator=None,
+            metadata_buffers=None,
+            scheduler=MagicMock(),
+            tree_cache=MagicMock(),
+        )
 
 
 class DecodeQueueHooksFixture:
