@@ -9,14 +9,15 @@ Runtime patch, tracked debt:
   sizes whose sides are not lane aligned (2528x1696: 106 x 158 latent) the
   conversions of the first three up blocks took 219, 458 and 318 ms on tpu7x
   (xprof), against 1-9 ms for the same ops at 2048x2048 (128 x 128).
-- How: :func:`install` makes the Qwen-Image 2.1 VAE build :class:`TpuDupUp3D`.
-  For one latent frame (image decode) and a channel map that does not depend
-  on the spatial offset (repeats a multiple of factor_s ** 2 and in_channels a
-  multiple of out_channels: the first three of the four up blocks), the
-  shortcut is a strided channel slice per output frame, then a nearest 2x
-  spatial upsample (the op the up blocks' Resample already runs at these
-  sizes). Values are copied, never computed, so the output equals DupUp3D's
-  bit for bit. Every other call runs DupUp3D.forward.
+- How: :func:`install` (``TpuOOTPlatform.optimize_vae``) turns the DupUp3D
+  shortcuts of the loaded Qwen-Image 2.1 VAE into :class:`TpuDupUp3D`; every
+  other VAE keeps DupUp3D. For one latent frame (image decode) and a channel
+  map that does not depend on the spatial offset (repeats a multiple of
+  factor_s ** 2 and in_channels a multiple of out_channels: the first three of
+  the four up blocks), the shortcut is a strided channel slice per output
+  frame, then a nearest 2x spatial upsample (the op the up blocks' Resample
+  already runs at these sizes). Values are copied, never computed, so the
+  output equals DupUp3D's bit for bit. Every other call runs DupUp3D.forward.
 - Upstream PR or issue: none.
 - Remove when: torch_tpu lowers the 8-D DupUp3D relayout at unaligned sizes
   without the SparseCore data-format slow path, or the VAE decode compiles.
@@ -27,8 +28,10 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from sglang.multimodal_gen.runtime.models.vaes import autoencoder_kl_qwenimage21 as vae
 from sglang.multimodal_gen.runtime.models.vaes.resample import DupUp3D
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
 
 # The device the slice-and-upsample path serves; a test points it at "cpu".
 _DEVICE = "tpu"
@@ -75,7 +78,17 @@ class TpuDupUp3D(DupUp3D):
         return torch.stack(frames, dim=2)
 
 
-def install() -> None:
-    # The VAE module builds its up blocks' shortcut through this name.
-    if vae.DupUp3D is DupUp3D:
-        vae.DupUp3D = TpuDupUp3D
+def install(vae: torch.nn.Module) -> None:
+    """Turn a loaded Qwen-Image 2.1 VAE's DupUp3D shortcuts into TpuDupUp3D."""
+    shortcuts = [module for module in vae.modules() if type(module) is DupUp3D]
+    for shortcut in shortcuts:
+        # TpuDupUp3D adds no state: the module keeps its attributes and hooks.
+        # The up block's `type(shortcut) is DupUp3D` test only selects a CUDA
+        # kernel and also needs x.is_cuda, so on TPU the swap does not affect it.
+        shortcut.__class__ = TpuDupUp3D
+    if shortcuts:
+        logger.info(
+            "Qwen-Image 2.1 VAE: %d DupUp3D shortcuts skip the 8-D permute for "
+            "one latent frame where their channel map allows",
+            len(shortcuts),
+        )

@@ -215,6 +215,14 @@ class TpuOOTPlatform(TpuPlatform):
 
             minimax_h3_decode.install(vae)
             minimax_h3_vae_opt.install(vae)
+        # The Qwen-Image 2.1 VAE's DupUp3D shortcuts (qwen_image21_vae.py).
+        qwen21 = sys.modules.get(
+            "sglang.multimodal_gen.runtime.models.vaes.autoencoder_kl_qwenimage21"
+        )
+        if qwen21 is not None and isinstance(vae, qwen21.AutoencoderKLQwenImage21):
+            from sglang_tpu.multimodal_gen import qwen_image21_vae
+
+            qwen_image21_vae.install(vae)
         return vae
 
     @classmethod
