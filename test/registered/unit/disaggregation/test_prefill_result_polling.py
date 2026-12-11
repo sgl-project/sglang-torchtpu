@@ -235,7 +235,11 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
                 "snapshot_auxiliary_output_starts",
                 "move_logprobs_to_cpu",
                 "_maybe_collect_customized_info",
+                "wait_copy_done",
             ]
+        )
+        self.batch_result_processor.wait_copy_done.side_effect = lambda result: (
+            result.copy_done.synchronize()
         )
         self.metrics_reporter = Mock(
             spec=[
