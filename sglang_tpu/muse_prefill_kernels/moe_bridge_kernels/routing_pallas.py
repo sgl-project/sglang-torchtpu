@@ -99,35 +99,94 @@ def _emit_compact_keys_kernel_body(
     chunk_size = cfg["chunk_size"]
     sentinel_py = cfg["sentinel_py"]
 
-    def _compact_axis0(val, sentinel_v, row_128, l_128_fp8):
-        is_act = val < sentinel_v
-        dst_row = jnp.matmul(
-            l_128_fp8,
-            is_act.astype(jnp.float8_e4m3fn),
-            preferred_element_type=jnp.float32,
-        ).astype(jnp.int32)
-        delta_r = jnp.where(is_act, row_128 - dst_row, jnp.int32(0))
-        if sentinel_py < (1 << 24):
-            state = lax.shift_left(delta_r, jnp.int32(24)) | val
-            for sh in (1, 2, 4, 8, 16, 32, 64):
-                r_state = jnp.roll(state, -sh, axis=0)
-                mask_bit = jnp.int32(sh << 24)
-                move = (state & mask_bit) != 0
-                r_move = (r_state & mask_bit) != 0
-                state = jnp.where(r_move, r_state, jnp.where(move, sentinel_v, state))
-            return state & jnp.int32(0xFFFFFF)
-        for sh in (1, 2, 4, 8, 16, 32, 64):
-            r_val = jnp.roll(val, -sh, axis=0)
-            r_delta = jnp.roll(delta_r, -sh, axis=0)
-            move = (delta_r & sh) != 0
-            r_move = (r_delta & sh) != 0
-            val = jnp.where(r_move, r_val, jnp.where(move, sentinel_v, val))
-            if sh < 64:
-                delta_r = jnp.where(
-                    r_move, r_delta, jnp.where(move, jnp.int32(0), delta_r)
-                )
-        return val
+    if ep_size == 8:
+        r8_c = lax.broadcasted_iota(jnp.int32, (8, LANE), 0)
+        z8_c = jnp.zeros((8, LANE), dtype=jnp.int32)
 
+        def _shift_up_tiles(tiles, sh: int):
+            if sh < 8:
+                rolled = [pltpu.roll(t, 8 - sh, axis=0) for t in tiles]
+                in_tile = r8_c < jnp.int32(8 - sh)
+                return [
+                    jnp.where(in_tile, rolled[i], rolled[i + 1] if i < 15 else z8_c)
+                    for i in range(16)
+                ]
+            k_t = sh // 8
+            return [tiles[i + k_t] if (i + k_t) < 16 else z8_c for i in range(16)]
+
+        def _compact_axis0(val, sentinel_v, row_128, l_128_fp8):
+            is_act = val < sentinel_v
+            dst_row = jnp.matmul(
+                l_128_fp8,
+                is_act.astype(jnp.float8_e4m3fn),
+                preferred_element_type=jnp.float32,
+            ).astype(jnp.int32)
+            delta_r = jnp.where(is_act, row_128 - dst_row, jnp.int32(0))
+            if sentinel_py < (1 << 24):
+                state = lax.shift_left(delta_r, jnp.int32(24)) | val
+                tiles = [state[pl.ds(i * 8, 8), :] for i in range(16)]
+                for sh in (1, 2, 4, 8, 16, 32, 64):
+                    mask_bit = jnp.int32(sh << 24)
+                    r_tiles = _shift_up_tiles(tiles, sh)
+                    nt = []
+                    for i in range(16):
+                        st = tiles[i]
+                        rst = r_tiles[i]
+                        mv = (st & mask_bit) != 0
+                        rmv = (rst & mask_bit) != 0
+                        nt.append(jnp.where(rmv, rst, jnp.where(mv, sentinel_v, st)))
+                    tiles = nt
+                return jnp.concatenate(tiles, axis=0) & jnp.int32(0xFFFFFF)
+            v_tiles = [val[pl.ds(i * 8, 8), :] for i in range(16)]
+            d_tiles = [delta_r[pl.ds(i * 8, 8), :] for i in range(16)]
+            for sh in (1, 2, 4, 8, 16, 32, 64):
+                rv_tiles = _shift_up_tiles(v_tiles, sh)
+                rd_tiles = _shift_up_tiles(d_tiles, sh)
+                nv = []
+                nd = []
+                for i in range(16):
+                    v_i = v_tiles[i]
+                    d_i = d_tiles[i]
+                    rv_i = rv_tiles[i]
+                    rd_i = rd_tiles[i]
+                    mv = (d_i & sh) != 0
+                    rmv = (rd_i & sh) != 0
+                    nv.append(jnp.where(rmv, rv_i, jnp.where(mv, sentinel_v, v_i)))
+                    if sh < 64:
+                        nd.append(jnp.where(rmv, rd_i, jnp.where(mv, jnp.int32(0), d_i)))
+                v_tiles = nv
+                if sh < 64:
+                    d_tiles = nd
+            return jnp.concatenate(v_tiles, axis=0)
+    else:
+        def _compact_axis0(val, sentinel_v, row_128, l_128_fp8):
+            is_act = val < sentinel_v
+            dst_row = jnp.matmul(
+                l_128_fp8,
+                is_act.astype(jnp.float8_e4m3fn),
+                preferred_element_type=jnp.float32,
+            ).astype(jnp.int32)
+            delta_r = jnp.where(is_act, row_128 - dst_row, jnp.int32(0))
+            if sentinel_py < (1 << 24):
+                state = lax.shift_left(delta_r, jnp.int32(24)) | val
+                for sh in (1, 2, 4, 8, 16, 32, 64):
+                    r_state = jnp.roll(state, -sh, axis=0)
+                    mask_bit = jnp.int32(sh << 24)
+                    move = (state & mask_bit) != 0
+                    r_move = (r_state & mask_bit) != 0
+                    state = jnp.where(r_move, r_state, jnp.where(move, sentinel_v, state))
+                return state & jnp.int32(0xFFFFFF)
+            for sh in (1, 2, 4, 8, 16, 32, 64):
+                r_val = jnp.roll(val, -sh, axis=0)
+                r_delta = jnp.roll(delta_r, -sh, axis=0)
+                move = (delta_r & sh) != 0
+                r_move = (r_delta & sh) != 0
+                val = jnp.where(r_move, r_val, jnp.where(move, sentinel_v, val))
+                if sh < 64:
+                    delta_r = jnp.where(
+                        r_move, r_delta, jnp.where(move, jnp.int32(0), delta_r)
+                    )
+            return val
     def _compact_128x128(val, sentinel_v, rot_idx, row_128, l_128_fp8):
         val = _compact_axis0(val.T, sentinel_v, row_128, l_128_fp8).T
         val = jnp.take_along_axis(val, rot_idx, axis=1)
@@ -260,7 +319,7 @@ def _emit_compact_keys_kernel_body(
                 (
                     _pb_hot[pl.ds(j * 8, 8), :]
                     if (j & 7) == 0
-                    else jnp.roll(_pb_hot[pl.ds(j * 8, 8), :], j & 7, axis=1)
+                    else (pltpu.roll(_pb_hot[pl.ds(j * 8, 8), :], j & 7, axis=1) if n_macro in (8, 12, 16, 24) else jnp.roll(_pb_hot[pl.ds(j * 8, 8), :], j & 7, axis=1))
                 )
                 for j in range(16)
             ],
@@ -2836,7 +2895,7 @@ def pallas_bitonic_sort_decode_large_keys(
     out_rows = out_elems // LANE
     sort_fn = (
         _bitonic_n_tiles_lowreg
-        if (n == 65536 and out_elems <= 262144)
+        if (n == 65536 and out_elems <= 524288)
         else _bitonic_n_tiles
     )
     me_sp = my_id.reshape(-1)[0:1].astype(jnp.int32)
@@ -2849,8 +2908,10 @@ def pallas_bitonic_sort_decode_large_keys(
         mask_sentinel=True,
     )
 
-    def _kern(me_ref, in_ref, out_ref):
-        me_val = me_ref[0]
+    n_rows = n // LANE
+    use_hbm_stream = out_rows > n_rows
+
+    def _run_sort_core(me_val, in_ref, out_ref):
 
         def _phase1_32k(p, asc_dir: bool):
             r0 = pl.multiple_of(p * 256, 8)
@@ -2998,17 +3059,157 @@ def pallas_bitonic_sort_decode_large_keys(
                         )[2],
                         0,
                     )
-        if out_rows > (n // LANE):
-            _n_z = out_rows - (n // LANE)
-            _z_128 = jnp.zeros((LANE, LANE), dtype=jnp.int32)
+    if use_hbm_stream and n == 65536:
+        _rem_z = out_rows - n_rows
+        z_blk_rows = 512 if (_rem_z % 512 == 0) else (256 if (_rem_z % 256 == 0) else LANE)
+        n_tail_blks = _rem_z // z_blk_rows
 
-            def _z_body(zb, _):
-                out_ref[
-                    pl.ds(pl.multiple_of((n // LANE) + zb * LANE, LANE), LANE), :
-                ] = _z_128
+        def _cx(x, y, asc_d: bool):
+            return (
+                (jnp.minimum(x, y), jnp.maximum(x, y))
+                if asc_d
+                else (jnp.maximum(x, y), jnp.minimum(x, y))
+            )
+
+        def _kern(me_ref, in_ref, out_hbm_ref, scr_ref, zero_ref, dma_sems):
+            me_val = me_ref[0]
+            zero_ref[:, :] = jnp.zeros((z_blk_rows, LANE), dtype=jnp.int32)
+            inflight_z = []
+            next_zb = 0
+
+            def _drain_z():
+                for cz in inflight_z:
+                    cz.wait()
+                inflight_z.clear()
+
+            def _step_z():
+                nonlocal next_zb
+                _drain_z()
+                for s_i in range(4):
+                    if next_zb < n_tail_blks:
+                        r_dst = pl.multiple_of(n_rows + next_zb * z_blk_rows, LANE)
+                        cz = pltpu.make_async_copy(
+                            zero_ref,
+                            out_hbm_ref.at[pl.ds(r_dst, z_blk_rows), :],
+                            dma_sems.at[4 + s_i],
+                        )
+                        cz.start()
+                        inflight_z.append(cz)
+                        next_zb += 1
+
+            def _phase1_32k_ovz(p_idx: int, asc_dir: bool):
+                r0 = pl.multiple_of(p_idx * 256, 8)
+                r1 = pl.multiple_of(p_idx * 256 + 128, 8)
+                t0 = sort_fn([in_ref[pl.ds(r0 + b * 8, 8), :] for b in range(16)], 16, True)
+                for b in range(16):
+                    scr_ref[pl.ds(r0 + b * 8, 8), :] = t0[b]
+                t1 = sort_fn([in_ref[pl.ds(r1 + b * 8, 8), :] for b in range(16)], 16, False)
+                hi = []
+                for b in range(16):
+                    a, c = scr_ref[pl.ds(r0 + b * 8, 8), :], t1[b]
+                    if asc_dir:
+                        scr_ref[pl.ds(r0 + b * 8, 8), :] = jnp.minimum(a, c)
+                        hi.append(jnp.maximum(a, c))
+                    else:
+                        scr_ref[pl.ds(r0 + b * 8, 8), :] = jnp.maximum(a, c)
+                        hi.append(jnp.minimum(a, c))
+                hi_s = sort_fn(hi, 16, asc_dir, start_k=13, end_k=14)
+                for b in range(16):
+                    scr_ref[pl.ds(r1 + b * 8, 8), :] = hi_s[b]
+                lo_s = sort_fn(
+                    [scr_ref[pl.ds(r0 + b * 8, 8), :] for b in range(16)],
+                    16, asc_dir, start_k=13, end_k=14,
+                )
+                for b in range(16):
+                    scr_ref[pl.ds(r0 + b * 8, 8), :] = lo_s[b]
+
+            _step_z()
+            _phase1_32k_ovz(0, True)
+            _step_z()
+            _phase1_32k_ovz(1, False)
+            _step_z()
+            def _tile_g4_ovz(t, _):
+                off = pl.multiple_of(t * 8, 8)
+                v = [scr_ref[pl.ds(pl.multiple_of(i * 128 + off, 8), 8), :] for i in range(4)]
+                v[0], v[2] = _cx(v[0], v[2], True)
+                v[1], v[3] = _cx(v[1], v[3], True)
+                v[0], v[1] = _cx(v[0], v[1], True)
+                v[2], v[3] = _cx(v[2], v[3], True)
+                for i in range(4):
+                    scr_ref[pl.ds(pl.multiple_of(i * 128 + off, 8), 8), :] = v[i]
                 return _
 
-            lax.fori_loop(0, _n_z // LANE, _z_body, 0)
+            lax.fori_loop(0, 16, _tile_g4_ovz, 0)
+            _step_z()
+            act_copies = []
+            for m in range(4):
+                rb = pl.multiple_of(m * 128, 8)
+                merged = sort_fn(
+                    [scr_ref[pl.ds(rb + b * 8, 8), :] for b in range(16)],
+                    16, True, start_k=13, end_k=14,
+                )
+                for b in range(16):
+                    scr_ref[pl.ds(rb + b * 8, 8), :] = _decode_tile(merged[b], me_val)
+                ca = pltpu.make_async_copy(
+                    scr_ref.at[pl.ds(m * LANE, LANE), :],
+                    out_hbm_ref.at[pl.ds(m * LANE, LANE), :],
+                    dma_sems.at[m],
+                )
+                ca.start()
+                act_copies.append(ca)
+                _step_z()
+            while next_zb < n_tail_blks:
+                _step_z()
+            _drain_z()
+            for ca in act_copies:
+                ca.wait()
+
+        out_spec = pl.BlockSpec(memory_space=pltpu.HBM)
+        scr_shapes = (
+            pltpu.VMEM((n_rows, LANE), jnp.int32),
+            pltpu.VMEM((z_blk_rows, LANE), jnp.int32),
+            pltpu.SemaphoreType.DMA((8,)),
+        )
+    elif use_hbm_stream:
+        n_tail_blks = (out_rows - n_rows) // LANE
+
+        def _kern(me_ref, in_ref, out_hbm_ref, scr_ref, zero_ref, dma_sems):
+            _run_sort_core(me_ref[0], in_ref, scr_ref)
+            zero_ref[:, :] = jnp.zeros((LANE, LANE), dtype=jnp.int32)
+            c_act = pltpu.make_async_copy(
+                scr_ref,
+                out_hbm_ref.at[pl.ds(0, n_rows), :],
+                dma_sems.at[0],
+            )
+            c_act.start()
+
+            def _z_body(zb, _):
+                r_dst = pl.multiple_of(n_rows + zb * LANE, LANE)
+                cz = pltpu.make_async_copy(
+                    zero_ref,
+                    out_hbm_ref.at[pl.ds(r_dst, LANE), :],
+                    dma_sems.at[1],
+                )
+                cz.start()
+                cz.wait()
+                return _
+
+            lax.fori_loop(0, n_tail_blks, _z_body, 0)
+            c_act.wait()
+
+        out_spec = pl.BlockSpec(memory_space=pltpu.HBM)
+        scr_shapes = (
+            pltpu.VMEM((n_rows, LANE), jnp.int32),
+            pltpu.VMEM((LANE, LANE), jnp.int32),
+            pltpu.SemaphoreType.DMA((2,)),
+        )
+    else:
+
+        def _kern(me_ref, in_ref, out_ref):
+            _run_sort_core(me_ref[0], in_ref, out_ref)
+
+        out_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
+        scr_shapes = ()
 
     call_kw = dict(
         out_shape=jax.ShapeDtypeStruct((out_rows, LANE), jnp.int32),
@@ -3016,11 +3217,11 @@ def pallas_bitonic_sort_decode_large_keys(
             num_scalar_prefetch=1,
             grid=(1,),
             in_specs=(pl.BlockSpec(memory_space=pltpu.VMEM),),
-            out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
-            scratch_shapes=(),
+            out_specs=out_spec,
+            scratch_shapes=scr_shapes,
         ),
         compiler_params=pltpu.CompilerParams(disable_bounds_checks=True),
-        name=f"pallas_bitonic_sort_decode_{n}{'_rot' if rotate_rs else ''}",
+        name=f"pallas_bitonic_sort_decode_{n}{'_hbm' if use_hbm_stream else ''}{'_rot' if rotate_rs else ''}",
     )
     if interpret is not False:
         call_kw["interpret"] = interpret
@@ -3351,6 +3552,15 @@ def pallas_fused_qblock_sortfree_route(
     tc_po2 = bool(use_tok_stride and (tok_chunk & (tok_chunk - 1)) == 0)
     tc_sh = (tok_chunk.bit_length() - 1) if tc_po2 else 0
     tc_mask = (tok_chunk - 1) if tc_po2 else 0
+    tc_div3 = bool(
+        use_tok_stride
+        and not tc_po2
+        and tok_chunk > 0
+        and (tok_chunk % 3 == 0)
+        and (((tok_chunk // 3) & ((tok_chunk // 3) - 1)) == 0)
+        and (t_global // max(1, tok_chunk // 3)) < 65536
+    )
+    tc_d3_sh = ((tok_chunk // 3).bit_length() - 1) if tc_div3 else 0
     base_shift = num_base_local.bit_length() - 1
     base_mask = num_base_local - 1
     oh_dtype = jnp.float8_e4m3fn
@@ -3425,6 +3635,13 @@ def pallas_fused_qblock_sortfree_route(
                 if tc_po2:
                     rk_t = lax.shift_right_logical(lin_t, jnp.int32(tc_sh))
                     rem_t = lin_t & jnp.int32(tc_mask)
+                elif tc_div3:
+                    rk_t = lax.shift_right_logical(
+                        lax.shift_right_logical(lin_t, jnp.int32(tc_d3_sh))
+                        * jnp.int32(43691),
+                        jnp.int32(17),
+                    )
+                    rem_t = lin_t - rk_t * jnp.int32(tok_chunk)
                 else:
                     rk_t = lax.div(lin_t, jnp.int32(tok_chunk))
                     rem_t = lin_t - rk_t * jnp.int32(tok_chunk)
@@ -3635,7 +3852,7 @@ def pallas_fused_qblock_sortfree_route(
         )
         base_r = [own_tot[r, 0] for r in range(ep_size)]
 
-        if ep_size >= 16:
+        if ep_size >= 16 or (ep_size == 8 and t_local >= 2048):
             vk_vecs_lo, vk_vecs_hi = _qblock_waterfill_lut_vreg(
                 own_tot=own_tot,
                 bcs_lo_mats=bcs_lo_mats,
@@ -3935,6 +4152,7 @@ def pallas_fused_qblock_sortfree_route(
         if use_bitonic_a:
             from sglang_tpu.kernels.xor1_bridge_all_gather import (
                 _bitonic_n_tiles,
+                _bitonic_n_tiles_btf,
                 _run_bitonic_32k_two_half,
             )
 
@@ -3999,7 +4217,8 @@ def pallas_fused_qblock_sortfree_route(
                         _k1_a.append(lax.shift_left(_t, jnp.int32(_slot_bits)) | _idx_b)
                     else:
                         _k1_a.append(_sent_a | _idx_b)
-                _s1_a = _bitonic_n_tiles(_k1_a, _n_sort_a, True)
+                _fn_a = _bitonic_n_tiles_btf if _n_sort_a == 16 else _bitonic_n_tiles
+                _s1_a = _fn_a(_k1_a, _n_sort_a, True)
                 _k2_a = [
                     lax.shift_left(
                         _s1_a[_b_a] & jnp.int32(_slot_mask), jnp.int32(_slot_bits)
@@ -4007,7 +4226,7 @@ def pallas_fused_qblock_sortfree_route(
                     | (jnp.int32(_b_a * 1024) + _r8_a * jnp.int32(LANE) + _l8_a)
                     for _b_a in range(_n_sort_a)
                 ]
-                _s2_a = _bitonic_n_tiles(_k2_a, _n_sort_a, True)
+                _s2_a = _fn_a(_k2_a, _n_sort_a, True)
                 for _b_a in range(n_tok_blks):
                     inv_out_ref[pl.ds(pl.multiple_of(_b_a * 8, 8), 8), :] = (
                         _s2_a[_b_a] & jnp.int32(_slot_mask)

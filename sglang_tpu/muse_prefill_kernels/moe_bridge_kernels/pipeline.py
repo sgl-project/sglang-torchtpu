@@ -461,6 +461,8 @@ def _sort_local_packed_lhs_indices(
     rotate_rs: bool,
     compact_mode: int,
     precomputed_compact_keys: tuple[jax.Array, jax.Array, jax.Array] | None = None,
+    allow_hbm_stream: bool = True,
+    allow_ovz_ep8: bool = True,
 ) -> jax.Array:
     """Sort local-expert `(bucket, token)` keys with optional VMEM/chunked compaction."""
     n_flat = topk_indices_flat.shape[0]
@@ -551,7 +553,9 @@ def _sort_local_packed_lhs_indices(
                 num_local_experts=num_local_experts,
                 rotate_rs=rotate_rs,
                 pad_out_len=(n_flat if (n_flat % 16384 == 0) else 0),
-                lowreg=(int(o32.shape[0]) == 16384),
+                lowreg=((ep_size == 8 and chunk_size == 2048) or (ep_size == 16 and chunk_size == 4096)),
+                hbm_stream=allow_hbm_stream,
+                allow_ovz_ep8=allow_ovz_ep8,
             )
             if raw_tok.shape[0] < n_flat:
                 return jnp.pad(raw_tok, (0, n_flat - raw_tok.shape[0]))
@@ -2565,7 +2569,7 @@ def _allow_fused_qblock_sortfree_route(
         or pallas_sf_rt < 1
         or not sortfree_prefill
         or compact_local_sort != 1
-        or (ep_size != 16 and not (allow_ep8_t1024 and ep_size == 8 and t_tok in (1024, 4096)))
+        or (ep_size != 16 and not (allow_ep8_t1024 and ep_size == 8 and t_tok in (1024, 2048, 4096)))
         or topk != 8
         or (t_tok == 1024 and not allow_t1024)
         or num_base_local not in (16, 32)
@@ -3287,7 +3291,7 @@ def fused_moe_full_bridge_and_ffn(
                     and (ep_size * t_local) > (4096 // max(1, topk))
                 )
                 _ep8_8k_rt = (
-                    (ep_size == 8 and t_local in (1024, 4096))
+                    (ep_size == 8 and t_local in (1024, 2048, 4096))
                     or (ep_size == 16 and t_local == 2048)
                 )
                 inv_p, _gs_rt, _gst_rt, _trecv_rt, _rc_rt, _ck_rt = (
@@ -3312,12 +3316,8 @@ def fused_moe_full_bridge_and_ffn(
                         return_rank_cnts=False,
                         bitonic_stage_a=_ep8_8k_rt,
                         fast_stage_b=(
-                            (t_local == 1024)
-                            or (
-                                ep_size == 16
-                                and t_local in (2048, 4096)
-                                and (num_local_experts % 8) == 0
-                            )
+                            (ep_size == 8 and t_local in (1024, 2048))
+                            or (ep_size == 16 and t_local in (1024, 2048, 3072, 4096))
                         ),
                         omit_omid_on_tier0=True,
                     )
@@ -3357,7 +3357,7 @@ def fused_moe_full_bridge_and_ffn(
             _u8_qb_src = _u8_g_ids_raw if _has_topk_prune else u8_global
             _is_ep16_1k = ep_size == 16 and t_local == 128
             _use_fused_u8_qb = bool(
-                (_has_topk_prune or (ep_size == 8 and t_local == 2048) or _is_ep16_1k)
+                (_has_topk_prune or (ep_size == 8 and t_local in (1024, 2048, 4096, 8192)) or _is_ep16_1k)
                 and topk == 8
                 and _u8_qb_src is not None
                 and _ccs_ok_rt
@@ -3901,7 +3901,7 @@ def fused_moe_full_bridge_and_ffn(
                                 and (t_local * topk) % 128 == 0
                                 and (
                                     (ep_size == 8 and t_local == 2048)
-                                    or (ep_size == 16 and t_local in (2048, 4096))
+                                    or (ep_size == 16 and t_local in (2048, 3072, 4096))
                                 )
                             ):
                                 from sglang_tpu.kernels.xor1_bridge_all_gather import (
@@ -3912,7 +3912,7 @@ def fused_moe_full_bridge_and_ffn(
                                     local_topk_ids_u8.reshape(-1, 128),
                                     axis_name=expert_axis,
                                     tiled=False,
-                                    xy_torus=(ep_size != 16),
+                                    xy_torus=(ep_size == 8 and t_local != 2048),
                                     collective_id=29,
                                 ).reshape(ep_size * t_local, topk)
                             else:
@@ -5514,12 +5514,12 @@ def fused_moe_full_bridge_and_ffn(
                                         skip_sentinel_bucket=True,
                                         return_rank_cnts=False,
                                         bitonic_stage_a=(
-                                            (ep_size == 8 and c_tok_k == 4096)
+                                            (ep_size == 8 and c_tok_k in (2048, 4096))
                                             or (ep_size == 16 and c_tok_k in (512, 1024, 1536, 2048, 3072))
                                         ),
                                         fast_stage_b=(
-                                            ep_size == 16
-                                            and c_tok_k in (512, 1024, 2048)
+                                            (ep_size == 8 and c_tok_k in (1024, 2048))
+                                            or (ep_size == 16 and c_tok_k in (512, 1024, 2048, 3072))
                                         ),
                                         omit_omid_on_tier0=True,
                                     )
@@ -5541,6 +5541,8 @@ def fused_moe_full_bridge_and_ffn(
                                     rotate_rs=_rot_ck,
                                     compact_mode=1,
                                     precomputed_compact_keys=ck_k,
+                                    allow_hbm_stream=(c_tok_k >= 8192 or t_local >= 8192),
+                                    allow_ovz_ep8=(ep_size != 8 or c_tok_k >= 8192 or t_local >= 8192),
                                 )
                                 if _has_sentinel and l_act_k is not None:
                                     safe_mc = min(1024, c_tok_k * topk)
@@ -5653,7 +5655,7 @@ def fused_moe_full_bridge_and_ffn(
 
                         _w85_gmm_outs = []
                         _n_pkts = len(_w82_half_payload)
-                        _lazy_rt = bool(_n_pkts == 2 and ((ep_size >= 16 and t_local in (2048, 4096)) or (ep_size == 8 and t_local in (8192,))))
+                        _lazy_rt = bool((_n_pkts == 2 and ((ep_size >= 16 and t_local in (2048, 4096)) or (ep_size == 8 and t_local in (8192,)))) or (_n_pkts == 3 and ep_size >= 16 and t_local == 8192))
                         _lazy_last = bool(ep_size >= 16 and _n_pkts == 3 and t_local == 8192)
                         if _lazy_rt:
                             # Compute chunk 0 routing under AG_0's wait; defer chunk 1 until after GMM_0.

@@ -795,11 +795,18 @@ def test_w36_o256_ep8_8k_bitonic_stagea_and_xor1_u8_c16k() -> None:
         ep_size=8, t_tok=1024, topk=8, quantum=128, eff_hoist_routing=True,
         allow_t1024=True, allow_ep8_t1024=True,
     )
-    assert not pipeline._allow_fused_qblock_sortfree_route(
+    assert pipeline._allow_fused_qblock_sortfree_route(
         1, sortfree_prefill=True, compact_local_sort=1, has_topk_prune=False,
         needs_moe_micro_chunk=False, eff_cm_pipe=False, ccs_ok=True,
         eplb_mode="q_block", num_local_experts=36, num_base_local=32,
         ep_size=8, t_tok=2048, topk=8, quantum=128, eff_hoist_routing=True,
+        allow_t1024=True, allow_ep8_t1024=True,
+    )
+    assert not pipeline._allow_fused_qblock_sortfree_route(
+        1, sortfree_prefill=True, compact_local_sort=1, has_topk_prune=False,
+        needs_moe_micro_chunk=False, eff_cm_pipe=False, ccs_ok=True,
+        eplb_mode="q_block", num_local_experts=36, num_base_local=32,
+        ep_size=8, t_tok=3072, topk=8, quantum=128, eff_hoist_routing=True,
         allow_t1024=True, allow_ep8_t1024=True,
     )
 
@@ -1374,7 +1381,8 @@ def test_w38_sc1d_lazy_rt_ep8_qbsf_bita32_and_ag_flat() -> None:
     assert pipeline._allow_fused_qblock_sortfree_route(1, t_tok=4096, allow_ep8_t1024=True, **allow_kw) is True
     assert pipeline._allow_fused_qblock_sortfree_route(1, t_tok=1024, allow_t1024=True, allow_ep8_t1024=True, **allow_kw) is True
     assert pipeline._allow_fused_qblock_sortfree_route(1, t_tok=1024, allow_t1024=False, allow_ep8_t1024=True, **allow_kw) is False
-    assert pipeline._allow_fused_qblock_sortfree_route(1, t_tok=2048, allow_ep8_t1024=True, **allow_kw) is False
+    assert pipeline._allow_fused_qblock_sortfree_route(1, t_tok=2048, allow_ep8_t1024=True, **allow_kw) is True
+    assert pipeline._allow_fused_qblock_sortfree_route(1, t_tok=3072, allow_ep8_t1024=True, **allow_kw) is False
     assert pipeline._allow_fused_qblock_sortfree_route(1, t_tok=4096, allow_ep8_t1024=False, **allow_kw) is False
 
     try:
@@ -1586,8 +1594,8 @@ def test_w38_sc1d_lazy_rt_ep8_qbsf_bita32_and_ag_flat() -> None:
                 ),
                 (
                     8, "tpu7x=2x2x1", 32, 2, 2048, True,
-                    ["xor1_xytorus_ag_tp8_128x128_uint8", "pallas_qblock_eplb_remap_tg16384_ep8_el34"],
-                    ["pallas_fused_qb_sf_tg16384_ep8"],
+                    ["xor1_bridge_ag_tp8_pipe_128x128_uint8", "pallas_fused_qb_sf_tg16384_ep8_el34"],
+                    ["ag_1stage_hh_tp8_128x128_uint8", "xor1_xytorus_ag_tp8_128x128_uint8"],
                 ),
                 (
                     8, "tpu7x=2x2x1", 32, 2, 4096, True,
@@ -1858,8 +1866,8 @@ def test_w39_omit_omid_q2sb_b3_nospil_wfvec_ag1_and_lazy_rt() -> None:
                 ),
                 (
                     16, "tpu7x=2x2x2", 16, 8, 8192, True,
-                    ["ag_1stage_hh_tp16_128x128_uint8", "ag_1stage_hh_tp16_192x128_uint8", "pallas_fused_qb_sf_tg49152_ep16_el24"],
-                    ["xor1_xyztorus_ag_tp16"],
+                    ["ag_1stage_hh_tp16_128x128_uint8", "xor1_bridge_ag_tp16_pipe_192x128_uint8", "pallas_fused_qb_sf_tg49152_ep16_el24"],
+                    ["ag_1stage_hh_tp16_192x128_uint8"],
                 ),
                 (
                     8, "tpu7x=2x2x1", 32, 6, 1024, False,
@@ -1868,13 +1876,13 @@ def test_w39_omit_omid_q2sb_b3_nospil_wfvec_ag1_and_lazy_rt() -> None:
                 ),
                 (
                     8, "tpu7x=2x2x1", 32, 2, 2048, False,
-                    ["xor1_xytorus_ag_tp8_128x128_uint8", "pallas_qblock_eplb_remap_tg16384_ep8_el34"],
-                    ["ag_1stage_hh_tp8_128x128_uint8", "pallas_fused_qb_sf_tg16384_ep8"],
+                    ["xor1_bridge_ag_tp8_pipe_128x128_uint8", "pallas_fused_qb_sf_tg16384_ep8_el34"],
+                    ["ag_1stage_hh_tp8_128x128_uint8", "xor1_xytorus_ag_tp8_128x128_uint8"],
                 ),
                 (
                     8, "tpu7x=2x2x1", 32, 2, 8192, False,
-                    ["ag_1stage_hh_tp8_256x128_uint8", "pallas_fused_qb_sf_tg32768_ep8_el34_o32r256"],
-                    [],
+                    ["ag_1stage_vh_tp8_256x128_uint8", "pallas_fused_qb_sf_tg32768_ep8_el34_o32r256"],
+                    ["ag_1stage_hh_tp8_256x128_uint8"],
                 ),
             ):
                 e_loc = e_base + e_rep
