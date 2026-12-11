@@ -772,7 +772,6 @@ class TestKpoolShardedIndexBackend(CustomTestCase):
             torch.tensor([0, 0, 0, 4, 4, 4, 8, 8, 8], dtype=torch.int32),
         )
 
-
     def test_dcp_q_replicate_phase_skips_non_dcp_backend_and_draft_extend(self):
         from unittest.mock import patch
 
