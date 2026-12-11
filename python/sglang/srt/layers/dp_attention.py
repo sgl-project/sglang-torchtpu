@@ -1504,7 +1504,11 @@ def _rank_rows_as_data(tensor: torch.Tensor, parts: int, rank: int) -> bool:
         return False
     from sglang.srt.runtime_context import get_exec
 
-    if not get_exec().graph.use_spmd_compile:
+    try:
+        use_spmd = get_exec().graph.use_spmd_compile
+    except ValueError:
+        return False
+    if not use_spmd:
         return False
     parallel = get_parallel()
     # The tp-axis callers pass tp_size / tp_rank; they match the attn_tp rank
