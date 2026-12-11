@@ -1466,6 +1466,51 @@ class TestKernelLevers(CustomTestCase):
             self, _in_fresh_process(2, code, timeout=1800), 1, slack=2
         )
 
+    def test_weight_ring_3_and_uniform_gates_change_no_bit(self):
+        # 3-stage circular weight DMA ring (phase A wqkv + phase C w13/w2) and
+        # uniform phase C residual gate broadcasts keep every bit identical and
+        # pass the race detector.
+        case = dict(rows=512, heads=8, norm_scale=(0.3, 1.5))
+        base, want, _ = _run(**case)
+        l2, worst = _errors(base, want)
+        self.assertLess(l2, _L2)
+        self.assertLess(worst, _MAX)
+        for opts in (
+            dict(weight_ring=3),
+            dict(uniform_adaln=True, uniform_gates=True),
+            dict(
+                weight_ring=3,
+                uniform_adaln=True,
+                uniform_gates=True,
+                slab_modulate=True,
+                step_tables=True,
+            ),
+        ):
+            with self.subTest(opts=opts):
+                got, _, raced = _run(races=True, **opts, **case)
+                self.assertFalse(raced)
+                self.assertTrue(_same_bits(got, base))
+        with self.assertRaisesRegex(ValueError, "weight_ring takes 2 or 3"):
+            _run(weight_ring=4, **case)
+
+    def test_xor_bulk_waves_keep_bits_and_stay_race_free(self):
+        # Four devices with two heads a device: bulk_exchange paced via
+        # xor_bulk's D2D-first peer schedule + dedicated per-wave send
+        # semaphores keeps every bit identical and passes the race detector.
+        code = """
+            case = dict(rows=256, used=900, heads=8, devices=4)
+            base, want, _ = t._run(4, **t._lever_case(0, **case))
+            paced, _, raced = t._run(4, races=True, xor_bulk=True,
+                                     weight_ring=3, uniform_adaln=True,
+                                     uniform_gates=True,
+                                     **t._lever_case(16, **case))
+            print(json.dumps([[*t._errors(base, want),
+                               t._same_bits(paced, base) and not raced]]))
+        """
+        TestStackInterpretMultiDevice.assert_runs(
+            self, _in_fresh_process(4, code, timeout=1800), 1, slack=2
+        )
+
 
 @unittest.skipUnless(_HAS_JAX, _SKIP)
 class TestHeadFlags(CustomTestCase):

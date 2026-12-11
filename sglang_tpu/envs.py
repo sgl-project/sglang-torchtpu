@@ -226,6 +226,24 @@ class TpuEnvs:
     # max: rounding moves with them (a failed step still recomputes with the
     # proven layers only). Without SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH: a no-op.
     SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH = EnvBool(False)
+    # WEIGHT_RING_3: upgrade phase A (wqkv) and phase C MLP (w13, w2) weight
+    # streams to a 3-stage circular DMA ring (with phase A bulk_exchange
+    # stage_slots capped at 6 and phase C down_lead replaced by the 3rd w2
+    # ring slot, keeping peak VMEM <= baseline across 1-8 chips). Bit-exact.
+    SGLANG_TPU_OPT_H3_MEGAKERNEL_WEIGHT_RING_3 = EnvBool(False)
+    # UNIFORM_GATES (with uniform_adaln): on uniform phase C row tiles, look
+    # up the output and down projection residual gates once per tile ([1, H]
+    # f32) instead of running per-chunk [chunk, 128] @ [128, cols] one-hot
+    # MXU matmuls. Bit-exact.
+    SGLANG_TPU_OPT_H3_MEGAKERNEL_UNIFORM_GATES = EnvBool(False)
+    # XOR_BULK: pace phase B bulk_exchange sends through a physical 2x2 XOR
+    # wave order (D2D sibling first, then X+Y link-balanced ICI waves) with
+    # dedicated per-wave send semaphores instead of one unpaced burst.
+    # Bit-exact.
+    SGLANG_TPU_OPT_H3_MEGAKERNEL_XOR_BULK = EnvBool(False)
+    # Lockstep coprocessor offload for the MiniMax H3 megakernel (strictly
+    # lossless BF16). Requires concurrent offloading flags in launch.sh.
+    SGLANG_TPU_OPT_H3_MEGAKERNEL_SC_OFFLOAD = EnvBool(False)
     # H3 megakernel tiling of the static-structure calls (with
     # SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE): Tiling bounds over each
     # call's own tiling (minimax_h3/megakernel/op.py structured_tiling), name=value
