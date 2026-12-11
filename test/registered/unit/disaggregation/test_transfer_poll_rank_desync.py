@@ -20,6 +20,7 @@ from unittest.mock import patch
 
 import torch
 import torch.distributed as dist
+from parameterized import parameterized
 
 from sglang.srt.disaggregation import utils as disagg_utils
 from sglang.srt.disaggregation.base import KVPoll
@@ -269,13 +270,11 @@ class TestPollReduceCollectives(CustomTestCase):
             self.assertEqual([int(p) for p in reduced], [int(p) for p in polls])
         return calls
 
-    def test_one_collective_of_one_length_up_to_the_capacity(self):
+    @parameterized.expand([(1,), (7,), (CAPACITY,)])
+    def test_one_collective_of_one_length_up_to_the_capacity(self, n):
         # The length must not follow the queue, or drifted ranks hang.
         (shape,) = [call[1] for call in self._reduce(0)]
-        for n in (1, 7, CAPACITY):
-            with self.subTest(n=n):
-                calls = self._reduce(n)
-                self.assertEqual([call[1] for call in calls], [shape])
+        self.assertEqual([call[1] for call in self._reduce(n)], [shape])
 
     def test_a_longer_queue_reduces_only_its_tail_in_a_second_collective(self):
         calls = self._reduce(CAPACITY + 3)
