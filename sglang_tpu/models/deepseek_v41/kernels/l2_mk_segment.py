@@ -1650,6 +1650,11 @@ def segment_call(
         **{f"{name}{li}": w[name] for li, w in enumerate(layers) for name in _BIG},
         **dict(zip(EXPERT_TABLES, experts, strict=True)),
     )  # fmt: skip
+    if not interpret:  # interpret mode has no memory spaces to pin
+        # The HBM BlockSpecs set only the Mosaic memref; unpinned, XLA may prefetch an operand into VMEM while the
+        # kernel DMAs from it as HBM (core halt: BoundsCheck on dma.hbm_to_vmem).
+        hbm = _names(n_layers, tuple(taps), enter)[2]
+        args = {n: pltpu.with_memory_space_constraint(a, pltpu.HBM) if n in hbm else a for n, a in args.items()}
     kinds_op = jnp.asarray(kinds, i32)
     res = dict(zip(outs, call(rank.reshape(1).astype(i32), step.scal, kinds_op, *[args[n] for n in ins]), strict=True))
     if raw_out is not None:
