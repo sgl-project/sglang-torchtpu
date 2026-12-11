@@ -1423,29 +1423,24 @@ class SchedulerDisaggregationPrefillMixin:
             if rids_to_check is not None:
                 if req.rid not in rids_to_check:
                     continue
-
-                # In PP mode, the previous rank may have reached a terminal
-                # state (Success/Failed) while this rank's local poll is still
-                # in a transient state due to clock skew or propagation delay.
-                # Treat non-terminal states as undone instead of crashing.
-                if poll not in (
-                    KVPoll.Success,
-                    KVPoll.Failed,
-                ):
-                    logger.warning_once(
-                        f"PP rank {get_parallel().pp_rank}: unexpected poll state {poll} for rid {req.rid} "
-                        f"from consensus; treating as undone",
-                    )
-                    continue
-                # Conclude with the stage-consensus outcome: another stage may have
-                # failed this transfer (e.g. aborted after this stage finished).
-                if rids_to_check[req.rid]:
-                    poll = KVPoll.Failed
+                # Every stage reported this rid terminal; release it the way the
+                # consensus says, whatever this stage's sender reports since.
+                failed = rids_to_check[req.rid]
                 rank_consensus_checker.assert_same(
                     "pp disagg prefill transfer concluded rid=%s failed=%s",
                     req.rid,
-                    poll == KVPoll.Failed,
+                    failed,
                 )
+                if failed and poll not in (KVPoll.Success, KVPoll.Failed):
+                    # Another stage failed it; stop this stage's sender first.
+                    req.disagg_kv_sender.abort()
+                elif not failed and poll != KVPoll.Success:
+                    logger.warning(
+                        f"PP rank {get_parallel().pp_rank}: sender of {req.rid=} "
+                        f"reports {poll} after every stage concluded it as "
+                        "transferred; releasing it as transferred"
+                    )
+                poll = KVPoll.Failed if failed else KVPoll.Success
 
             if req.pending_bootstrap:
                 # Parked: prefill finished before bootstrap completed.
