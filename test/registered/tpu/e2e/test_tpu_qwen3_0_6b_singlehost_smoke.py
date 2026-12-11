@@ -15,7 +15,10 @@ from sglang.test.test_utils import (
     CustomTestCase,
     popen_launch_server,
 )
-from sglang.test.tpu.utils.server_test_suite import chip_url_for_test
+from sglang.test.tpu.utils.server_test_suite import (
+    chip_pin_for_test,
+    chip_url_for_test,
+)
 
 register_tpu_ci(
     est_time=70,
@@ -54,6 +57,7 @@ class TestTpuQwen306bSinglehostSmoke(CustomTestCase):
         os.environ.setdefault("SGLANG_PLATFORM", "tpu")
         cls.model = MODEL
         cls.base_url = chip_url_for_test()
+        pin_env, pin_args = chip_pin_for_test()
         cls.process = popen_launch_server(
             cls.model,
             cls.base_url,
@@ -88,7 +92,9 @@ class TestTpuQwen306bSinglehostSmoke(CustomTestCase):
                 "1",
                 "--tpu-compile-tokens",
                 "64",
+                *pin_args,
             ],
+            env=pin_env,
         )
 
     @classmethod

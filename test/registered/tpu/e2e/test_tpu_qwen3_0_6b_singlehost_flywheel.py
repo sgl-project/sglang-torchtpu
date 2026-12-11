@@ -21,7 +21,10 @@ from sglang.test.test_utils import (
     CustomTestCase,
     popen_launch_server,
 )
-from sglang.test.tpu.utils.server_test_suite import chip_url_for_test
+from sglang.test.tpu.utils.server_test_suite import (
+    chip_pin_for_test,
+    chip_url_for_test,
+)
 
 register_tpu_ci(
     est_time=600,
@@ -56,6 +59,7 @@ def _skip_if_no_tpu():
 def _serve(attention_backend, kv_cache_dtype):
     """Greedy (output ids, RPA-style top-2 logprobs) per prompt, then the long
     prompt again, which hits the radix cache."""
+    pin_env, pin_args = chip_pin_for_test()
     process = popen_launch_server(
         MODEL,
         chip_url_for_test(),
@@ -88,7 +92,9 @@ def _serve(attention_backend, kv_cache_dtype):
             "--tpu-compile-tokens",
             "64",
             "512",
+            *pin_args,
         ],
+        env=pin_env,
     )
     try:
         return [_generate(p) for p in PROMPTS + PROMPTS[-1:]]
