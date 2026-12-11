@@ -215,10 +215,7 @@ class DeepseekMLAForwardMixin:
             # does not run DCP (e.g. MTP/NEXTN draft on non-DCP sparse MLA).
             if get_parallel().attn_dcp_size <= 1:
                 return False
-            if (
-                getattr(get_attn_backend(), "_dcp", get_parallel().attn_dcp_size)
-                <= 1
-            ):
+            if getattr(get_attn_backend(), "_dcp", get_parallel().attn_dcp_size) <= 1:
                 return False
             return not (
                 mode.is_decode()
