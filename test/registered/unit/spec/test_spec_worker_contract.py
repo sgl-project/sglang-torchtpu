@@ -37,6 +37,7 @@ from sglang.srt.speculative.standalone_worker_v2 import StandaloneWorkerV2
 from sglang.srt.speculative.uno_info import UnoDraftInput
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.eagle_worker_tpu import TpuEagleWorker
 from sglang_tpu.experimental.speculative.base_spec_worker import TpuSpecWorker
 from sglang_tpu.experimental.speculative.block_info import HostPaddedBlockDraftInput
 from sglang_tpu.experimental.speculative.block_spec_worker import (
@@ -66,6 +67,8 @@ PLUGIN_WORKERS = (
     TpuChainSpecWorker,
     # The draftless worker of every PP stage before the last.
     TpuPipelineStageWorker,
+    # Core's EAGLE driver with TPU draft execution, off the plugin route.
+    TpuEagleWorker,
 )
 # The plugin's abstract skeleton; only its subclasses are handed to the scheduler.
 NOT_CONSTRUCTED_BY_SCHEDULER = frozenset({TpuSpecWorker})
