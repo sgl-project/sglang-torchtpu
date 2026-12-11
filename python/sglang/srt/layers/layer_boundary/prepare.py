@@ -642,7 +642,9 @@ def _tp_all_reduce_with_scattered_residual(
     if hidden_states.shape[0] == 0:
         return hidden_states, hidden_states
 
-    attn_tp_rows_add_inplace(hidden_states, parallel.tp_size, parallel.tp_rank, residual)
+    attn_tp_rows_add_inplace(
+        hidden_states, parallel.tp_size, parallel.tp_rank, residual
+    )
     residual = tensor_model_parallel_all_reduce(hidden_states)
     return read.read(residual, norm)
 
