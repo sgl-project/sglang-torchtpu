@@ -156,6 +156,20 @@ class TestTpuMoeMethods(CustomTestCase):
                 register_op.assert_called_once_with()
                 self.assertIs(method.moe_runner_config, config)
 
+    def test_diffusion_workers_register_the_same_methods(self):
+        """A diffusion worker runs its own platform's init_backend, never srt's,
+        and builds srt's FusedMoE there (HunyuanImage-3's AR backbone)."""
+        from sglang_tpu.multimodal_gen.platform import (
+            TpuOOTPlatform as TpuDiffusionPlatform,
+        )
+
+        TpuDiffusionPlatform().init_backend()
+        from_diffusion = dict(oot_classes._OOT_REPLACEMENTS)
+        self.assertIs(type(UnquantizedFusedMoEMethod()), TpuUnquantizedFusedMoEMethod)
+        clear_oot_replacements()
+        register_moe_quantization_methods()
+        self.assertEqual(from_diffusion, oot_classes._OOT_REPLACEMENTS)
+
     def test_beam_bf16_experts_build_the_tpu_method(self):
         """Core builds Beam's own subclass by exact type; it has its own replacement."""
         from sglang.srt.models.beam import BeamUnquantizedFusedMoEMethod

@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """TPU MoE methods selected before shared checkpoint loading and model tracing.
 
-``register_moe_quantization_methods`` (called from ``init_backend``) makes core
-build these subclasses wherever it builds the in-tree method. Lookup is by exact
-type, so a subclass of an in-tree method must derive from the TPU method here
-to keep the TPU weight layout and apply path.
+``register_moe_quantization_methods`` (called from ``init_backend`` of both the
+srt and the diffusion TPU platform) makes core build these subclasses wherever
+it builds the in-tree method. Lookup is by exact type, so a subclass of an
+in-tree method must derive from the TPU method here to keep the TPU weight
+layout and apply path.
 """
 
 from __future__ import annotations
