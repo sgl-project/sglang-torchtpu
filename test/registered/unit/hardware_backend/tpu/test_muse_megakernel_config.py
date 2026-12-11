@@ -315,8 +315,7 @@ class TestMuseMegakernelUnifiedKV(CustomTestCase):
             )
 
 
-
-def _q4_q4_config(
+def _q4_config(
     q: int,
     n_req: int,
     moe_mode: MoeMode = "tp",
@@ -466,7 +465,7 @@ class TestMuseMegakernelV2Q4Defaults(CustomTestCase):
         for depth in (2, 4):
             with tpu_envs.SGLANG_TPU_MUSE_MK_DEV_EXPERT_DEPTH.override(depth):
                 raw = _q4_config(q=4, n_req=8, moe_mode="ep", validate=False)
-                ep_cfg = ep_mk_q4_config(raw).validate()
+                ep_cfg = ep_mk_config(raw).validate()
                 self.assertEqual(ep_cfg.expert_depth, depth)
                 plan = gather_plan(ep_cfg)
                 self.assertEqual(plan.nslot, depth + 1)
@@ -507,7 +506,7 @@ class TestMuseMegakernelV2Q4Defaults(CustomTestCase):
         self.assertFalse(cfg.attn_tail)
 
 
-def _swa_swa_config(q: int, n_req: int, page_size: int, kv_sal: bool) -> MKConfig:
+def _swa_config(q: int, n_req: int, page_size: int, kv_sal: bool) -> MKConfig:
     mk = SimpleNamespace(
         geo=_GEOMETRY,
         tp_size=8,
