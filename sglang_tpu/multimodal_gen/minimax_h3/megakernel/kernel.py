@@ -2400,6 +2400,78 @@ def check_options(
     return tiling, tuple(int(group_) for group_ in groups)
 
 
+def phase_scratch(
+    config: ref.Config, tiling: tl.Tiling, group: int, *, prefetch_down: bool = True
+) -> tuple[int, int, int]:
+    """The VMEM, in bytes, phases A, B and C of a static-structure call ask
+    ``run_scoped`` for at once, with the fitted ``tiling``."""
+    hidden, ffn, width, dim = config.hidden, config.ffn, config.width, config.head_dim
+    qkv, mlp, block_q = tiling.qkv_rows, tiling.mlp_rows, tiling.block_q
+    qkv_cols, out_cols = group * 3 * dim, tl.divisor(hidden, 768, 128)
+    up_cols, down_cols = 2 * tl.divisor(ffn, 256, 128), tl.divisor(hidden, 256, 128)
+    bf16, f32 = 2, 4
+    phase_a = bf16 * (
+        2 * qkv * hidden
+        + 2 * hidden * qkv_cols
+        + tiling.stage_slots * group * 3 * qkv * dim
+        + 4 * qkv * dim
+        + qkv * TABLE_LANES
+        + 2 * TABLE_LANES * hidden
+    ) + f32 * (2 * qkv * qkv_cols + 2 * hidden + qkv)
+    phase_b = bf16 * 4 * dim * (block_q + tiling.block_kv) + f32 * block_q * (
+        3 * 8 + dim
+    )
+    act = bf16 * ffn * (mlp + (down_cols if prefetch_down else 0))
+    phase_c = bf16 * (
+        4 * TABLE_LANES * hidden + 2 * mlp * hidden + 2 * mlp * TABLE_LANES
+    ) + max(
+        bf16 * width * (mlp + 2 * out_cols) + f32 * 3 * mlp * out_cols,
+        act
+        + bf16 * (mlp * hidden + 2 * hidden * up_cols + mlp * up_cols)
+        + f32 * (2 * hidden + mlp),
+        act + bf16 * 2 * ffn * down_cols + f32 * 4 * mlp * down_cols,
+    )
+    return phase_a, phase_b, phase_c
+
+
+# What the compiler adds to phase_scratch (bytes), fitted to what libtpu's
+# compile-only tpu7x client reports for tilings over the limit. Phases A and C:
+# a constant and a part that grows with the row chunk (no smaller under 32
+# rows); phase A a little more, also for epilogue passes over 64 rows. Phase B:
+# its spilled f32 score tiles (queries x a key sub-block, two for the fixed-max
+# softmax and four for the online one) and a constant.
+_SCOPED_VMEM_BASE = int(0.55 * 2**20)
+_SCOPED_VMEM_CHUNK_ROW = int(0.0305 * 2**20)
+_SCOPED_VMEM_PHASE_A = int(0.2 * 2**20)
+_SCOPED_VMEM_EPILOGUE_ROW = int(0.0024 * 2**20)
+_SCOPED_VMEM_PHASE_B = int(0.7 * 2**20)
+# libtpu keeps this much of xla_tpu_scoped_vmem_limit_kib: 63.94 of 64 MiB are
+# a kernel's.
+SCOPED_VMEM_RESERVED = 64 * 2**10
+
+
+def scoped_vmem(
+    config: ref.Config, tiling: tl.Tiling, group: int, *, prefetch_down: bool = True
+) -> int:
+    """About the scoped VMEM, in bytes, of a static-structure call with the
+    fitted ``tiling``: within 0.3 MiB where phase A or C decides it, up to 4
+    MiB high where phase B does."""
+    phase_a, phase_b, phase_c = phase_scratch(
+        config, tiling, group, prefetch_down=prefetch_down
+    )
+    scores = max(
+        2 * tl.divisor(tiling.block_kv, tiling.block_kv_compute, 16),
+        4 * tl.divisor(tiling.block_kv, tiling.block_kv_compute_online, 16),
+    )
+    chunk = _SCOPED_VMEM_CHUNK_ROW * max(tiling.chunk_rows, 32)
+    phase_a += _SCOPED_VMEM_PHASE_A
+    phase_a += _SCOPED_VMEM_EPILOGUE_ROW * max(tiling.epilogue_rows - 64, 0)
+    return max(
+        max(phase_a, phase_c) + chunk + _SCOPED_VMEM_BASE,
+        phase_b + 4 * tiling.block_q * scores + _SCOPED_VMEM_PHASE_B,
+    )
+
+
 def stack(
     x: jax.Array,
     weights: Mapping[str, jax.Array],

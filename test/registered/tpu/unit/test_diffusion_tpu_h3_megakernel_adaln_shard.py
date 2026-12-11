@@ -931,7 +931,7 @@ class TestShardWithKernelLevers(CustomTestCase):
     # a rank of 8, rank 3 holding blocks 6-7 (ranks 5-7 hold none).
     _CASES = ((2, 19456, 1, 6), (8, 4864, 3, 10))
     # The 1344x768x124 request's live length, a shorter and a longer one.
-    _USED = (37_749, 36_000, 38_500)
+    _USED = (37_749, 37_400, 38_500)
 
     def _enable(self, arch, devices: int, rank: int, *, vouch: bool, lean: bool):
         """``enable`` with the flags; the real ``_op_for``, its op build
@@ -1025,7 +1025,7 @@ class TestShardWithKernelLevers(CustomTestCase):
 
         _init_parallel()
         for devices, rows, rank, layers in self._CASES:
-            self.assertIn((devices, rows), stack_op.STRUCTURED_SHAPES)
+            self.assertIn(rows, stack_op.structured_rows(devices))
             arch = _arch(layers, heads=devices)
             projs = [block.adaln_proj for block in _tiny_model(arch).blocks]
             for vouch in (False, True):

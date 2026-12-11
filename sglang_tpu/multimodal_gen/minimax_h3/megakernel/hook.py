@@ -39,7 +39,7 @@ Runtime patch, tracked debt:
   ``SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS``: rows a device the packed sequence
   pads to, the fewest listed a request fits. ``_STATIC_STRUCTURE``: the host live length picks a static loop
   structure (``op.static_structure``, one program per padded row count and
-  structure) at ``op.STRUCTURED_SHAPES``, the generic walk elsewhere. Those
+  structure) where ``op.structured_tiling`` has one, the generic walk elsewhere. Those
   structured calls take the kernel levers that keep the bits
   (:data:`DEFAULT_LEVERS`) where ``op.lever_applies``, and the flagged
   ones (``_WIDE_KV`` or ``_WIDE_KV_ONLINE``, ``_SUM_VOUCH``) and tiling bounds
@@ -519,21 +519,34 @@ _UNFIT_ROWS: set = set()
 
 
 def padded_seq_len(
-    used: int, *, devices: int, config, rows: tuple = (), structured: bool = False
+    used: int,
+    *,
+    devices: int,
+    config,
+    rows: tuple = (),
+    structured: bool = False,
+    overrides: tuple = (),
 ) -> int:
     """Packed rows for ``used`` live rows: ``devices`` times the fewest of
     ``rows`` (rows a device) the request fits, else the kernel's
     ``padded_rows`` (rows a device grow by 128 until its tiles are large
-    enough). ``structured`` (the static-structure option):
-    ``op.STRUCTURED_ROWS`` replaces some of ``padded_rows``' row counts."""
+    enough). ``structured`` (the static-structure option, with its tiling
+    ``overrides``): also ``padded_rows`` where the listed count would leave a
+    structured call a query tile of padding (``op.leaves_query_tile``), and
+    ``op.STRUCTURED_ROWS`` replaces some of its row counts."""
     from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op as stack_op
     from sglang_tpu.multimodal_gen.minimax_h3.megakernel import tiling as tl
 
     if rows:
         fits = [count for count in rows if used <= count * devices]
-        if fits:
+        sparse = (
+            bool(fits)
+            and structured
+            and stack_op.leaves_query_tile(used, devices, min(fits), config, overrides)
+        )
+        if fits and not sparse:
             return min(fits) * devices
-        if rows not in _UNFIT_ROWS:
+        if not fits and rows not in _UNFIT_ROWS:
             _UNFIT_ROWS.add(rows)
             logger.warning(
                 "MiniMax H3 megakernel: a request of %d rows does not fit "
@@ -560,6 +573,7 @@ def _use_kernel_padding(devices: int, config, options: Options) -> None:
         config=config,
         rows=options.rows,
         structured=options.structured,
+        overrides=options.tiling_overrides,
     )
 
 
@@ -1217,10 +1231,14 @@ def _log_enabled(stack: H3MegakernelStack, devices: int, options: Options) -> No
 def _log_structured(devices: int, config, options: Options) -> None:
     from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op as stack_op
 
-    shapes = sorted(
-        rows for count, rows in stack_op.STRUCTURED_SHAPES if count == devices
-    )
-    notes = [f"at {', '.join(map(str, shapes)) or 'no'} rows a device"]
+    tilings = {
+        rows: stack_op.structured_tiling(
+            devices, rows, overrides=options.tiling_overrides, config=config
+        )
+        for rows in stack_op.structured_rows(devices)
+    }
+    tilings = {rows: tiling for rows, tiling in tilings.items() if tiling is not None}
+    notes = [f"at {', '.join(map(str, tilings)) or 'no'} rows a device"]
     notes += [
         f"{new} rows a device where padded_rows gives {old}"
         for (count, old), new in stack_op.STRUCTURED_ROWS.items()
@@ -1235,32 +1253,32 @@ def _log_structured(devices: int, config, options: Options) -> None:
                 else ""
             )
         )
-    fitted = {
-        rows: stack_op.structured_tiling(
-            devices, rows, overrides=options.tiling_overrides
-        ).fit(config, rows, devices)
-        for rows in shapes
-    }
     for lever in sorted(options.levers):
         at = [
             rows
-            for rows in shapes
-            if stack_op.lever_applies(lever, devices, rows, fitted[rows])
+            for rows, tiling in tilings.items()
+            if stack_op.lever_applies(
+                lever, devices, rows, tiling.fit(config, rows, devices)
+            )
         ]
         notes.append(
             f"kernel lever {lever} at {', '.join(map(str, at)) or 'no'} rows a device"
         )
     if options.tiling_overrides:
-        ignored = sorted(
+        ignored = [
             rows
-            for (count, rows), entry in stack_op.STRUCTURED_TILINGS.items()
-            if count == devices and entry.ignore_overrides
-        )
+            for rows, tiling in tilings.items()
+            if any(
+                getattr(tiling, name) != value
+                for name, value in options.tiling_overrides
+            )
+        ]
         notes.append(
             "tiling bounds "
             + ", ".join(f"{name}={value}" for name, value in options.tiling_overrides)
             + (
-                f" (ignored at {', '.join(map(str, ignored))} rows a device)"
+                f" (ignored at {', '.join(map(str, ignored))} rows a device: other "
+                "query tiles or over VMEM)"
                 if ignored
                 else ""
             )

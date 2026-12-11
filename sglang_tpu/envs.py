@@ -181,7 +181,7 @@ class TpuEnvs:
     # on the host (kernel.stack static_structure): the narrowed last query tile
     # and cut key tile, and with no query tile of padding the dense walk. One
     # program serves every live length of a loop structure, at the row counts
-    # it was checked at (minimax_h3/megakernel/op.py STRUCTURED_SHAPES); other row
+    # it was timed at (minimax_h3/megakernel/op.py structured_tiling); other row
     # counts keep the generic walk. Also pads to 19,456 rows a device at 2 devices where
     # padded_rows gives 18,944 (512-row query tiles) and drops the phase C
     # down-weight prefetch at 4 devices (VMEM headroom at 9,600 rows). Unset:
@@ -240,8 +240,9 @@ class TpuEnvs:
     # pairs separated by commas, spaces or "+", e.g. "block_q=4864+
     # block_kv_compute=1024+block_kv_compute_online=512". Fields in op.py
     # TILING_FIELDS. Bounds that change the key sub-blocks or the query tiles
-    # change rounding; a tiling over VMEM fails at compile. The shapes op.py
-    # STRUCTURED_TILINGS marks ignore_overrides keep their own. Unset: none.
+    # change rounding. Row counts where they change the timed query tiles or
+    # would be over VMEM keep their own tiling (op.py structured_tiling; the
+    # startup line lists them). Unset: none.
     SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING = EnvStr(None)
     # Wan2.2-A14B: every transformer block of a DiT forward in one Pallas kernel
     # (multimodal_gen/wan/megakernel); False keeps sglang's blocks.

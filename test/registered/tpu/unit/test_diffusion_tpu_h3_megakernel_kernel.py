@@ -20,6 +20,7 @@ import sys
 import textwrap
 import types
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 # Host-CPU tests: in the TPU image the diffusion platform and JAX would
@@ -33,7 +34,7 @@ from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase, is_in_ci
 
 register_tpu_ci(
-    est_time=1500,
+    est_time=2600,
     suite="nightly-tpu-4-v7",
     nightly=True,
     labels=["singlehost", "diffusion"],
@@ -524,6 +525,81 @@ class TestReference(CustomTestCase):
                     ref.pack_weights(_blocks(_CONFIG), _CONFIG, **{**_PACK, **widths})
 
 
+def _whole_tiling(rows):
+    """One ``rows``-row query tile a device over 1,024 / 512-key sub-blocks
+    with the served phase tiles (704 / 640 rows, 24 staging slots)."""
+    return dataclasses.replace(
+        tl.Tiling(sub_rows=640, stage_slots=24, qkv_rows=704, mlp_rows=640),
+        chunk_rows=80,
+        block_q=rows,
+        key_tile=2048,
+        block_kv_compute=1024,
+        block_kv_compute_online=512,
+    )
+
+
+def _scratch_held(config, tiling, rows, used):
+    """Every total of VMEM bytes the kernel of a served structured call on
+    one device holds in nested ``run_scoped`` calls, from a trace."""
+    from jax.experimental import pallas as pl
+
+    run_scoped, held, totals = pl.run_scoped, [0], set()
+
+    def recorded(fn, *scratch):
+        size = sum(
+            int(np.prod(a.shape)) * jnp.dtype(a.dtype).itemsize
+            for a in scratch
+            if getattr(a, "memory_space", None) == mk.pltpu.VMEM
+        )
+        held[0] += size
+        totals.add(held[0])
+        try:
+            return run_scoped(fn, *scratch)
+        finally:
+            held[0] -= size
+
+    hidden, ffn, width, dim = config.hidden, config.ffn, config.width, config.head_dim
+    shapes = {
+        "norm1": (1, hidden),
+        "norm2": (1, hidden),
+        "q_norm": (1, dim),
+        "k_norm": (1, dim),
+        "wqkv": (config.heads // 2, hidden, 6 * dim),
+        "wo": (hidden // 768, width, 768),
+        "w13": (ffn // 256, hidden, 512),
+        "w2": (hidden // 256, ffn, 256),
+    }
+    weights = {
+        name: jax.ShapeDtypeStruct((config.layers, *shape), jnp.bfloat16)
+        for name, shape in shapes.items()
+    }
+    rows_of = [
+        jax.ShapeDtypeStruct((rows, size), jnp.bfloat16)
+        for size in (hidden, 128, dim, dim)
+    ]
+    tables = jax.ShapeDtypeStruct((config.layers, 6, 16, hidden), jnp.bfloat16)
+
+    def call(weights, rows_of, tables, live):
+        x, onehot, cos, sin = rows_of
+        return mk.stack(
+            *(x, weights, tables, onehot, cos, sin, live[0]),
+            config=config,
+            tiling=tiling,
+            narrow_tail=True,
+            static_structure=used,
+            uniform_adaln=True,
+            slab_modulate=True,
+            sum_bounds=True,
+            **_LOSSLESS,
+        )
+
+    with patch.object(pl, "run_scoped", recorded):
+        jax.eval_shape(
+            call, weights, rows_of, tables, jax.ShapeDtypeStruct((1,), jnp.int32)
+        )
+    return totals
+
+
 @unittest.skipUnless(_HAS_JAX, _SKIP)
 class TestTiling(CustomTestCase):
     """Bounds cut down to divide a shape; padded rows that tile well."""
@@ -631,7 +707,7 @@ class TestTiling(CustomTestCase):
                     fitted.epilogue_rows,
                 )
                 self.assertEqual(got, want[cell])
-                self.assertIn((devices, rows), op.STRUCTURED_SHAPES)
+                self.assertIn(rows, op.structured_rows(devices))
                 self.assertGreaterEqual(rows * devices, 37757)
 
     @unittest.skipUnless(_HAS_TORCH, "needs torch (op imports pack)")
@@ -684,55 +760,162 @@ class TestTiling(CustomTestCase):
         self.assertEqual(plan.tiling.fit(config, 4864, devices).block_q, 4864)
 
     @unittest.skipUnless(_HAS_TORCH, "needs torch (op imports pack)")
-    def test_structured_tables_fit_their_shapes(self):
-        # A lever or tiling listed at a shape outside STRUCTURED_SHAPES never
-        # runs, and fit cuts a bound that does not divide its rows to a smaller
-        # tile: neither raises, so a table edit can lose either silently.
+    def test_structured_tilings_keep_their_tiles(self):
+        # fit cuts a bound that does not divide the rows to a smaller tile and
+        # raises nothing, as the recipe's block_q=4864 does at 5,760 rows
+        # (1,920-row query tiles, 640-key sub-blocks: slower than the generic
+        # walk). Every rule row count keeps the query tiles it was timed with
+        # and whole 1,024 / 512-key sub-blocks, with and without the overrides.
         from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
 
         config = ref.Config()
-        for name, shapes in {
-            "STRUCTURED_TILINGS": op.STRUCTURED_TILINGS,
-            "NO_LEVER_SHAPES": op.NO_LEVER_SHAPES,
-            **op.KV_GROUP_SHAPES,
-        }.items():
-            self.assertLessEqual(set(shapes), op.STRUCTURED_SHAPES, name)
-        for (devices, rows), entry in op.STRUCTURED_TILINGS.items():
-            with self.subTest(devices=devices, rows=rows):
-                fitted = entry.tiling.fit(config, rows, devices)
-                self.assertEqual(
-                    (fitted.block_q, fitted.block_kv),
-                    (
-                        entry.tiling.block_q,
-                        entry.tiling.key_tile or entry.tiling.block_kv,
-                    ),
-                )
-        levers = op.LEVERS - {"wide_kv_online"}
-        for devices in {devices for devices, _ in op.STRUCTURED_SHAPES}:
-            heads = -(-config.heads // devices) * devices
-            op.check_structured(
-                dataclasses.replace(config, heads=heads), devices, levers=levers
-            )
+        recipe = op.parse_tiling(_CELLS[("g4", "adopted")][3])
+        split = {rows: 1 if rows <= 6528 else 2 for rows in op.RULE_ROWS[8]}
+        thirds = (7296, 8064, 8832, 9600, 10368, 11136, 13440, 13824, 14208)
+        split |= dict.fromkeys((*thirds, 14592, 14976), 3)
+        wide = {5632, 5760, 6144, 6272, 6400, 11264, 11520, 12288, 12544}
+        for rows in op.RULE_ROWS[8]:
+            for overrides in ((), recipe, op.parse_tiling("epilogue_rows=48")):
+                with self.subTest(rows=rows, overrides=overrides):
+                    tiling = op.structured_tiling(8, rows, overrides=overrides)
+                    fitted = tiling.fit(config, rows, 8)
+                    self.assertEqual(
+                        (fitted.block_q, fitted.block_kv),
+                        (rows // split.get(rows, 1), 3072 if rows in wide else 2048),
+                    )
+                    self.assertEqual(
+                        (fitted.block_kv_compute, fitted.block_kv_compute_online),
+                        (1024, 512),
+                    )
+        fitted = op.structured_tiling(
+            8, 5760, overrides=op.parse_tiling("epilogue_rows=48")
+        ).fit(config, 5760, 8)
+        self.assertEqual(fitted.epilogue_rows, 32)
+        for shapes in op.KV_GROUP_SHAPES.values():
+            for devices, rows in shapes:
+                self.assertIn(rows, op.structured_rows(devices))
+        self.assertIsNone(op.structured_tiling(8, 4736))
+        self.assertIsNone(op.structured_tiling(4, 4352))
 
     @unittest.skipUnless(_HAS_TORCH, "needs torch (op imports pack)")
-    def test_only_the_r2v_tilings_ignore_overrides(self):
-        # Each tiling bound an override may set reaches every structured shape's
-        # call but the two R2V ones, whose tilings were searched at their rows.
+    def test_no_structure_over_a_query_tile_of_padding(self):
+        # At 8 devices a structured call with a whole query tile of padding is
+        # slower than the generic walk (3.2x at 4,352 rows and 30,098 live);
+        # 4,864 rows with the recipe's 4,864-row tiles, without them 2,432.
+        # The 1-, 2- and 8-chip shapes keep their structures there.
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op, pack
+
+        recipe = op.parse_tiling(_CELLS[("g4", "adopted")][3])
+        for rows, overrides, tile in (
+            (4352, recipe, 4352),
+            (4864, recipe, 4864),
+            (4864, (), 2432),
+            (6656, recipe, 3328),
+        ):
+            with self.subTest(rows=rows, tile=tile):
+                for used, dense in (
+                    (rows * 8 - tile, False),
+                    (rows * 8 - tile + 1, True),
+                ):
+                    got = op.static_structure(
+                        used, 8, rows, ref.Config(), overrides=overrides
+                    )
+                    self.assertEqual(got > 0, dense, used)
+        for devices, rows in ((16, 2432), (4, 9600), (2, 19456)):
+            config = dataclasses.replace(
+                ref.Config(), heads=pack.padded_heads(56, devices)
+            )
+            self.assertGreater(op.static_structure(15_000, devices, rows, config), 0)
+
+    @unittest.skipUnless(_HAS_TORCH, "needs torch (op imports pack)")
+    def test_replaced_rows_take_a_structure(self):
+        # Every live length padded_rows gives a replaced count: the new count
+        # holds it and runs a structured call, the old one has no tiling.
         from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
 
-        r2v = {(8, 5760), (8, 5376)}
-        for devices, rows in op.STRUCTURED_SHAPES:
-            own = op.structured_tiling(devices, rows)
-            for field in op.TILING_FIELDS:
-                value = 1 if field == "split_q_tiles" else 48
-                overrides = op.parse_tiling(f"{field}={value}")
-                with self.subTest(devices=devices, rows=rows, field=field):
-                    got = op.call_plan(devices, rows, 1, overrides=overrides).tiling
-                    want = own
-                    if (devices, rows) not in r2v:
-                        want = dataclasses.replace(own, **{field: value})
-                        self.assertNotEqual(want, own)
-                    self.assertEqual(got, want)
+        config, seen = ref.Config(), set()
+        for used in range(64_000, 120_000, 64):
+            rows = tl.padded_rows(used, 8, op.ROWS_TILING, config) // 8
+            if (8, rows) not in op.STRUCTURED_ROWS:
+                continue
+            seen.add(rows)
+            self.assertIsNone(op.structured_tiling(8, rows))
+            count = op.STRUCTURED_ROWS[8, rows]
+            self.assertLessEqual(used, count * 8)
+            self.assertGreater(op.static_structure(used, 8, count, config), 0)
+        self.assertEqual(seen, {8448, 9856, 14336, 14848})
+
+    def test_vmem_estimate(self):
+        # phase_scratch is what the kernel asks run_scoped for, traced at H3's
+        # widths. scoped_vmem's verdict on tilings libtpu's compile-only tpu7x
+        # client refused (used MiB in the comments) and compiled.
+        config = ref.Config(layers=1)
+        tiling = _whole_tiling(5376)
+        held = _scratch_held(config, tiling, 5376, used=5300)
+        want = mk.phase_scratch(config, tiling.fit(config, 5376, 1), 2)
+        self.assertLessEqual(set(want), held)
+        self.assertEqual(max(want), max(held))
+        limit = tiling.vmem_limit_bytes - mk.SCOPED_VMEM_RESERVED
+        self.assertEqual(limit, 67_043_328)
+        for rows, changes, fits in (
+            (5632, {"mlp_rows": 704, "block_q": 1408}, False),  # 67.21
+            (5632, {}, True),
+            (6400, {}, True),
+            (6528, {"key_tile": 2048}, True),
+            (6656, {}, False),  # 64.76
+            (6912, {}, False),  # 66.03
+            (6912, {"block_q": 3456}, True),
+            (9600, {"block_kv_compute": 512}, False),  # 93.10
+            (4864, {"block_kv_compute_online": 1024}, False),  # 87.19
+            (2560, {}, True),
+            (2560, {"stage_slots": 26}, True),
+            (2560, {"stage_slots": 27}, False),  # 64.40
+            (2560, {"chunk_rows": 128}, False),  # 65.25
+        ):
+            with self.subTest(rows=rows, **changes):
+                tiling = dataclasses.replace(_whole_tiling(rows), **changes)
+                vmem = mk.scoped_vmem(config, tiling.fit(config, rows, 8), 2)
+                self.assertEqual(vmem <= limit, fits)
+        # The MiB libtpu reported for a 640-row phase tile with 32 staging
+        # slots and a 768-row phase C tile, by row chunk and epilogue pass.
+        wide = {"block_q": 1280, "qkv_rows": 640, "stage_slots": 32}
+        tall = {"block_q": 1536, "qkv_rows": 256, "mlp_rows": 768}
+        for rows, changes, used in (
+            (5120, wide | {"chunk_rows": 32}, 67.76),
+            (5120, wide | {"chunk_rows": 80}, 69.09),
+            (5120, wide | {"chunk_rows": 80, "epilogue_rows": 640}, 70.46),
+            (5120, wide | {"chunk_rows": 160}, 71.55),
+            (5120, wide | {"chunk_rows": 320}, 76.43),
+            (6144, tall | {"chunk_rows": 64}, 71.05),
+            (6144, tall | {"chunk_rows": 128}, 72.94),
+        ):
+            with self.subTest(rows=rows, **changes):
+                tiling = dataclasses.replace(_whole_tiling(rows), **changes)
+                vmem = mk.scoped_vmem(config, tiling.fit(config, rows, 8), 2)
+                self.assertAlmostEqual(vmem / 2**20, used, delta=0.3)
+
+    @unittest.skipUnless(_HAS_TORCH, "needs torch (op imports pack)")
+    def test_overrides_over_vmem_are_dropped(self):
+        # libtpu compiled the kept calls and refused the others (used MiB of
+        # its 63.94 in the comments), which take the shape's own tiling.
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
+
+        for devices, rows, text, kept in (
+            (8, 2560, "epilogue_rows=48", True),
+            (8, 2560, "stage_slots=26", True),
+            (8, 2560, "stage_slots=27", False),  # 64.40
+            (8, 2560, "chunk_rows=64+stage_slots=27", False),  # 63.96
+            (8, 2560, "chunk_rows=128", False),  # 65.25
+            (8, 3840, "epilogue_rows=160+chunk_rows=128", False),  # 65.25
+            (4, 9600, "chunk_rows=128", False),
+            *((*_CELLS[key][:2], _CELLS[key][3], True) for key in _CELLS),
+        ):
+            with self.subTest(devices=devices, rows=rows, text=text):
+                bounds = op.parse_tiling(text)
+                own = op.structured_tiling(devices, rows)
+                got = op.structured_tiling(devices, rows, overrides=bounds)
+                want = dataclasses.replace(own, **dict(bounds)) if kept else own
+                self.assertEqual(got, want)
 
     @unittest.skipUnless(_HAS_TORCH, "needs torch (op imports pack)")
     def test_query_tiles_across_devices(self):
@@ -787,15 +970,14 @@ class TestTiling(CustomTestCase):
                     self.assertEqual(span.options, default.options)
                     self.assertTrue(default.options["mask_scores"])
                     self.assertTrue(default.options["cast_first"])
-        with patch.object(op, "STRUCTURED_SHAPES", frozenset({(8, 2048)})):
-            structured = op.call_plan(
-                8,
-                2048,
-                15000,
-                overrides=op.parse_tiling("block_q=4864"),
-                config=config,
-                span_q_tiles=True,
-            )
+        structured = op.call_plan(
+            8,
+            2048,
+            15000,
+            overrides=op.parse_tiling("block_q=4864"),
+            config=config,
+            span_q_tiles=True,
+        )
         self.assertEqual(structured.tiling.fit(config, 2048, 8).block_q, 2048)
 
     @unittest.skipUnless(_HAS_TORCH, "needs torch (op imports pack)")
@@ -841,9 +1023,9 @@ class TestTiling(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "300 staging slots"):
             op.check_structured(
                 config,
-                8,
+                4,
                 levers={"step_tables"},
-                overrides=op.parse_tiling("stage_slots=300"),
+                overrides=op.parse_tiling("stage_slots=300+qkv_rows=64"),
             )
         # A key tile off 16-row multiples.
         with self.assertRaisesRegex(ValueError, "key tile 24"):
@@ -930,9 +1112,9 @@ class TestStackInterpret(CustomTestCase):
 
     @unittest.skipUnless(_HAS_TORCH, "needs torch (op imports pack)")
     def test_own_tiling_runs_the_reference(self):
-        # A one-device shape with ignore_overrides: one 512-row query tile, 128-key
-        # tiles over 64 / 32-key sub-blocks whatever the overrides' block_q,
-        # with the structured levers; live lengths with and without a tail.
+        # A one-device shape of STRUCTURED_TILINGS: one 512-row query tile,
+        # 128-key tiles over 64 / 32-key sub-blocks, with the structured
+        # levers; live lengths with and without a tail.
         from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
 
         config = dataclasses.replace(_CONFIG, layers=2)
@@ -945,14 +1127,13 @@ class TestStackInterpret(CustomTestCase):
         )
         levers = frozenset({"lean_cut", "split_items", "zero_ahead", "mask_scores"})
         shape = (1, 512)
-        overrides = op.parse_tiling("block_q=256")
+        overrides = op.parse_tiling("block_q=512")
         with (
             patch.object(
                 op,
                 "STRUCTURED_TILINGS",
-                {shape: op.StructuredTiling(tiling=own, ignore_overrides=True)},
+                {shape: own},
             ),
-            patch.object(op, "STRUCTURED_SHAPES", frozenset({shape})),
         ):
             for used in (512, 450):
                 with self.subTest(used=used):
@@ -1755,7 +1936,7 @@ class TestOp(CustomTestCase):
         # epilogue chunks, 19 modulate pieces (608-row phase A tiles of 19
         # 32-row chunks, 28 head groups), wide_kv's two key tiles a step
         # (wide_kv_online: online layers only). None at 8 x 4,992 (a
-        # structured shape that takes none) or in the generic walk.
+        # generic walk.
         op = self.op
         want = {
             "lean_cut": {"cut_kv_compute": 256},
@@ -1787,11 +1968,10 @@ class TestOp(CustomTestCase):
             with self.subTest(lever=lever):
                 got = op.stack_kwargs(8, 100, rows=4864, levers={lever})
                 self.assertEqual(dict(got), {**base, **options})
-                for rows, structure in ((4992, 100), (4864, 0)):
-                    self.assertEqual(
-                        op.stack_kwargs(8, structure, rows=rows, levers={lever}),
-                        op.stack_kwargs(8, structure, rows=rows),
-                    )
+                self.assertEqual(
+                    op.stack_kwargs(8, 0, rows=4864, levers={lever}),
+                    op.stack_kwargs(8, 0, rows=4864),
+                )
         # 4 devices turn the down-weight prefetch off; the lever turns it back
         # on at 9,600 rows. The plain op's call is pinned: the generic walk's
         # mask_scores and cast_first.
@@ -1810,11 +1990,12 @@ class TestOp(CustomTestCase):
         )
 
     def test_epilogue_chunks_where_the_row_tile_cuts_them(self):
-        # Every structured call but 8 x 4,992's runs phase A's epilogue in
-        # 64-row chunks: the lever where the row tile cuts the tiling's own
-        # pass shorter (4,352, 4,864, 5,376), else that pass.
+        # Every structured call runs phase A's epilogue in 64-row chunks: the
+        # lever where the row tile cuts the tiling's own pass shorter (4,352,
+        # 4,864, 5,376), else that pass.
         op, on = self.op, set()
-        for devices, rows in op.STRUCTURED_SHAPES - op.NO_LEVER_SHAPES:
+        shapes = [(n, rows) for n in (2, 4, 8, 16) for rows in op.structured_rows(n)]
+        for devices, rows in shapes:
             with self.subTest(devices=devices, rows=rows):
                 config = dataclasses.replace(
                     self.config, heads=self.pack.padded_heads(56, devices)
@@ -1828,7 +2009,10 @@ class TestOp(CustomTestCase):
                 if chunk:
                     self.assertLess(fitted.epilogue_rows, 64)
                     on.add((devices, rows))
-        self.assertEqual(on, {(16, 2432), (8, 4352), (8, 4864), (8, 5376), (2, 19456)})
+        self.assertLessEqual(
+            {(16, 2432), (8, 4352), (8, 4864), (8, 5376), (2, 19456)}, on
+        )
+        self.assertFalse(on & {(8, 2048), (8, 5760), (4, 9600), (2, 19200)})
 
     def test_levers_that_change_nothing_or_clash(self):
         # sum_vouch certifies only the vouched op's tried heads and
@@ -1972,7 +2156,7 @@ class TestOp(CustomTestCase):
                     )
                     self.assertEqual(got, first)
                     self.assertEqual(loops(got), loops(used))
-        # Outside STRUCTURED_SHAPES: the generic walk.
+        # Rows with no structured tiling: the generic walk.
         self.assertEqual(op.static_structure(37_000, 8, 4736, self.config), 0)
 
     def test_a_key_tile_off_the_rows_needs_the_dense_walk(self):
@@ -1992,11 +2176,10 @@ class TestOp(CustomTestCase):
         tiling = dataclasses.replace(_TILING, key_tile=256)
         config = dataclasses.replace(_CONFIG, layers=2)
         with (
-            patch.object(op, "STRUCTURED_SHAPES", {(1, 384)}),
             patch.object(
                 op,
                 "STRUCTURED_TILINGS",
-                {(1, 384): op.StructuredTiling(tiling=tiling)},
+                {(1, 384): tiling},
             ),
         ):
             self.assertEqual(op.static_structure(97, 1, 384, config), 0)
@@ -2178,19 +2361,28 @@ class TestCompiledForTpu(CustomTestCase):
     def test_compiles_g1_adopted(self):
         self._compile(("g1", "adopted"))
 
-    def test_compiles_r2v_rows(self):
-        # The 4-chip recipe's vouched structured op at R2V's 5,760 and 5,376
-        # rows a device, for a 1344x768 / 1280x704 clip's live length.
-        for rows, used in ((5760, 45999), (5376, 41263)):
+    @unittest.skipUnless(_HAS_TORCH, "needs torch (op imports pack)")
+    def test_compiles_every_rule_row_count(self):
+        # The 4-chip recipe's vouched structured op at each row count the
+        # tiling rule covers: the rule trusts an estimate of VMEM, and its
+        # 640-row phase tiles come within 0.1 MiB of the limit.
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
+
+        def compiled(rows):
+            code = _SERVED_COMPILE.replace(
+                "devices, rows, levers, bounds = t._CELLS[SERVED_CELL]",
+                f"devices, _, levers, bounds = t._CELLS[('g4', 'adopted')]; rows = {rows}",
+            ).replace("37_749", str(rows * 8 - 300))
+            return _in_fresh_process(1, code, timeout=1800)
+
+        with ThreadPoolExecutor(4) as pool:
+            runs = {
+                rows: pool.submit(compiled, rows) for rows in sorted(op.RULE_ROWS[8])
+            }
+        for rows, run in runs.items():
             with self.subTest(rows=rows):
-                code = _SERVED_COMPILE.replace(
-                    "devices, rows, levers, bounds = t._CELLS[SERVED_CELL]",
-                    "devices, _, levers, bounds = t._CELLS[('g4', 'adopted')]"
-                    f"; rows = {rows}",
-                ).replace("37_749", str(used))
-                stdout = _in_fresh_process(1, code, timeout=1800)
+                stdout = run.result()
                 _skip_or_fail(self, stdout)
-                self.assertIn("COMPILED", stdout)
                 result = json.loads(stdout.split("COMPILED ", 1)[1].splitlines()[0])
                 self.assertGreater(result["structure"], 0)
 

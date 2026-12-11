@@ -182,8 +182,7 @@ class TestTierRows(CustomTestCase):
         # With the recipe's ROWS every canvas pads to the fewest listed rows
         # it fits, a static-structure shape, with less than one query tile of
         # padding (the dense walk); the live rows and their fields are the
-        # stock layout's. ROWS=4864 alone pads 1280x704 and 864x480 to 4,864
-        # rows a device, a query tile of padding or more.
+        # stock layout's.
         from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
 
         config = _config()
@@ -206,7 +205,7 @@ class TestTierRows(CustomTestCase):
                         got["img_position_ids"][:used], stock["img_position_ids"][:used]
                     )
                     self.assertTrue((got["token_tags"][used:] == -1).all())
-                    self.assertIn((_DEVICES, want), op.STRUCTURED_SHAPES)
+                    self.assertIn(want, op.structured_rows(_DEVICES))
                     self.assertTrue(
                         op.static_structure(
                             used,
@@ -219,15 +218,6 @@ class TestTierRows(CustomTestCase):
                     )
                     padding, tile = _padding_rows_of_a_tile(options, used, want)
                     self.assertLess(padding, tile)
-                    if want != 4864:
-                        with _recipe_flags("4864"), mk._padding_restored():
-                            hook._use_kernel_padding(
-                                _DEVICES, config, hook.read_options()
-                            )
-                            old = _layout(text_len, *shape)["seq_len"]
-                        self.assertEqual(old, 4864 * _DEVICES)
-                        padding, tile = _padding_rows_of_a_tile(options, used, 4864)
-                        self.assertGreaterEqual(padding, tile)
 
     def test_no_length_leaves_a_structured_call_a_tile_of_padding(self):
         # A structured call with a whole query tile of padding is not the dense
@@ -253,6 +243,24 @@ class TestTierRows(CustomTestCase):
             if op.static_structure(used, _DEVICES, rows, config, levers, overrides):
                 padding, tile = _padding_rows_of_a_tile(options, used, rows)
                 self.assertLess(padding, tile, (used, rows))
+
+    def test_a_count_with_a_query_tile_of_padding_gives_way(self):
+        # Whatever the list, a request does not pad to a count that leaves a
+        # structured call a whole query tile of padding: 480P 10 s t2va under
+        # ROWS=2048,4352,4864 took 1,518 ms a call at 4,352 rows, 383 at the
+        # kernel's own 3,840. One row past the tile the listed count stands,
+        # and so does a count whose call is the generic walk.
+        def pad(used, *rows):
+            with _recipe_flags(",".join(map(str, rows))), mk._padding_restored():
+                hook._use_kernel_padding(_DEVICES, _config(), hook.read_options())
+                return hook._kernel_padding(used) // _DEVICES
+
+        three = (2048, 4352, 4864)
+        self.assertEqual(pad(30_098, *three), 3840)
+        self.assertEqual(pad(13_444, *three), 1792)
+        self.assertEqual(pad(4352 * 7, *three), 3840)
+        self.assertEqual(pad(4352 * 7 + 1, *three), 4352)
+        self.assertEqual(pad(30_098, 4736), 4736)
 
     def test_a_clip_no_count_holds_pads_by_the_rule(self):
         # A 15 s 1344x768 clip (109,000+ live rows) fits none of the listed
@@ -370,14 +378,18 @@ class TestTierRowsCompileForTpu7x(CustomTestCase):
 
     def test_a_tiling_over_vmem_fails_to_compile(self):
         # Negative control: the compile above is the VMEM check. 1,088-row
-        # phase tiles with 48 staging slots do not fit.
-        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
+        # phase tiles with 48 staging slots do not fit (op's own estimate, off
+        # here, sends such a call to the generic walk).
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import kernel, op
 
         tiling = dataclasses.replace(
             op.STACK_TILING, qkv_rows=1088, mlp_rows=1088, stage_slots=48
         )
         used = int(_layout(47, 44, 80, 5, False)["cu_seqlens"][1])
-        with self.assertRaisesRegex(Exception, "RESOURCE_EXHAUSTED.*vmem"):
+        with (
+            mk.patch.object(kernel, "scoped_vmem", return_value=0),
+            self.assertRaisesRegex(Exception, "RESOURCE_EXHAUSTED.*vmem"),
+        ):
             _compile_for_tpu7x(4352, used, tiling=tiling)
 
 

@@ -161,7 +161,7 @@ _SPEC_TEXT_TOKENS = {
 # 1344x768, 124 frames at 24 fps: 37 latent frames of 48x84, 207 audio frames.
 _SPEC_SHAPE = dict(latent_t=37, latent_h=48, latent_w=84, audio_t=207)
 # The static-structure option's row counts: (devices, rows a device,
-# SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS), as op.STRUCTURED_SHAPES.
+# SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS), of op.structured_rows.
 _STRUCTURED = (
     (16, 2432, 2432),
     (8, 4992, None),
@@ -2010,7 +2010,7 @@ class TestStaticStructureOption(CustomTestCase):
                 )
                 // devices
             )
-            self.assertIn((devices, local), op.STRUCTURED_SHAPES)
+            self.assertIn(local, op.structured_rows(devices))
             loops = _loops(self.config, devices, local, options)
             plain = dataclasses.replace(options, vouch_margin=None)
             stack = _structured_stack(_bare_model(), self.config, devices, plain)
@@ -2219,7 +2219,11 @@ class TestMegakernelOptions(CustomTestCase):
             self.assertEqual(
                 padding.keywords,
                 dict(
-                    devices=devices, config=stack.config, rows=(rows,), structured=True
+                    devices=devices,
+                    config=stack.config,
+                    rows=(rows,),
+                    structured=True,
+                    overrides=options.tiling_overrides,
                 ),
             )
             (on,) = [line for line in logs if "megakernel on" in line]
@@ -2235,17 +2239,40 @@ class TestMegakernelOptions(CustomTestCase):
             else:
                 self.assertIn("by margin 1.1, checked on each step's own peaks", on)
             (line,) = [line for line in logs if "static loop structure" in line]
-            self.assertIn("(at 2048, 4352, 4864, 4992, 5376, 5760 rows a device", line)
-            for lever in flags:
-                at = "2048, 4352, 4864, 5376, 5760"
-                if lever == "epilogue_chunks":
-                    at = "4352, 4864, 5376"
-                self.assertIn(f"kernel lever {lever} at {at} rows a device", line)
+            rows_of = re.compile(r"(\(at|lever (\w+) at|\(ignored at) ([\d, ]+) rows")
+            at = {
+                found[1] or found[0]: {int(count) for count in found[2].split(", ")}
+                for found in rows_of.findall(line)
+            }
+            self.assertLessEqual({2048, 4352, 4864, 4992, 5376, 5760}, at["(at"])
+            for lever in flags - {"epilogue_chunks"}:
+                self.assertEqual(at[lever], at["(at"], lever)
+            if "epilogue_chunks" in flags:
+                self.assertLessEqual({4352, 4864, 5376}, at["epilogue_chunks"])
+                self.assertFalse({2048, 5760} & at["epilogue_chunks"])
             self.assertIn(
                 "tiling bounds block_kv_compute=1024, block_kv_compute_online=512, "
-                "block_q=4864 (ignored at 5376, 5760 rows a device)",
+                "block_q=4864 (ignored at",
                 line,
             )
+            self.assertLessEqual({5376, 5760}, at["(ignored at"])
+            self.assertFalse({2048, 4352, 4864} & at["(ignored at"])
+
+    def test_startup_names_rows_whose_overrides_are_over_vmem(self):
+        # 128-row chunks take 65.25 MiB under 2,560 rows' 640-row phase tiles
+        # (libtpu has 63.94) and fit under 2,048 rows' 512-row ones.
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import reference as ref
+
+        options = hook.Options(
+            tiling_overrides=op_module().parse_tiling("chunk_rows=128")
+        )
+        with self.assertLogs(hook.logger, "INFO") as logs:
+            hook._log_structured(8, ref.Config(), options)
+        (line,) = logs.output
+        ignored = re.search(r"\(ignored at ([\d, ]+) rows a device: other", line)[1]
+        ignored = set(map(int, ignored.split(", ")))
+        self.assertIn(2560, ignored)
+        self.assertNotIn(2048, ignored)
 
 
 def op_module():
@@ -2700,11 +2727,10 @@ def _served_small_errors(heads: int | None = None) -> dict:
     )
     with contextlib.ExitStack() as stack:
         for patcher in (
-            patch.object(op, "STRUCTURED_SHAPES", frozenset({shape})),
             patch.object(
                 op,
                 "STRUCTURED_TILINGS",
-                {shape: op.StructuredTiling(tiling=tl.Tiling(**_SERVED_TILING))},
+                {shape: tl.Tiling(**_SERVED_TILING)},
             ),
             patch.object(
                 op,
