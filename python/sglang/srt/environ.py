@@ -909,6 +909,10 @@ class Envs:
     # Verify ranks poll the same number of requests before reducing their
     # status; a mismatch completes on the shortest rank and hangs the rest.
     SGLANG_DISAGGREGATION_POLL_CHECK_COUNT = EnvBool(True)
+    # Decode: issue the transfer-status collective asynchronously and apply its
+    # result one scheduler iteration later, so its round trip overlaps the rest
+    # of the iteration (OverlappedTransferPoll). Needs the count check.
+    SGLANG_ENABLE_DISAGGREGATION_OVERLAP_TRANSFER_POLL = EnvBool(False)
     # Seconds a unified-memory page move waits for network transfers before it
     # fails; unset: past the bootstrap, waiting and deferred-release timeouts.
     SGLANG_DISAGGREGATION_PAGE_MOVE_WAIT_TIMEOUT = EnvFloat(None)

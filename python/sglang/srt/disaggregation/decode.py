@@ -70,9 +70,12 @@ from sglang.srt.disaggregation.utils import (
     KVClassType,
     MetadataBuffers,
     NetworkTransferWaiter,
+    OverlappedTransferPoll,
     ReqToMetadataIdxAllocator,
     TransferBackend,
+    _apply_metadata_gate,
     _is_fake_transfer,
+    _poll_with_failure_injection,
     all_reduce_flags,
     build_kv_layer_ids,
     build_staging_slot_metadata,
@@ -3456,6 +3459,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
     """
 
     enable_host_receive: bool = False
+    _overlap_poll: Optional[OverlappedTransferPoll] = None
 
     def __init__(
         self,
@@ -3497,6 +3501,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         self._deferred_releases = IndexedReqList(
             ListKind.PD_RELEASING, req_of=lambda x: x[0].req
         )
+        # SGLANG_ENABLE_DISAGGREGATION_OVERLAP_TRANSFER_POLL: the poll's collective
+        # overlaps the next iteration (single group, no staging buffer, no PP).
+        self._overlap_poll = self._make_overlap_poll(attn_cp_cpu_group)
         # A page move that cannot avoid a row a receive writes waits, on the
         # host, until every rank's receive is done writing it.
         kv_storage_of(
@@ -3516,10 +3523,40 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             ListKind.PD_RELEASING: self._deferred_releases,
         }
 
+    def _make_overlap_poll(self, attn_cp_cpu_group) -> Optional[OverlappedTransferPoll]:
+        if not envs.SGLANG_ENABLE_DISAGGREGATION_OVERLAP_TRANSFER_POLL.get():
+            return None
+        reasons = []
+        if not envs.SGLANG_DISAGGREGATION_POLL_CHECK_COUNT.get():
+            reasons.append("SGLANG_DISAGGREGATION_POLL_CHECK_COUNT is off")
+        if self.enable_staging:
+            reasons.append("the staging buffer is on")
+        if attn_cp_cpu_group is not None and dist.get_world_size(attn_cp_cpu_group) > 1:
+            reasons.append("attention CP > 1")
+        if get_parallel().pp_size > 1:
+            reasons.append("PP > 1")
+        if dist.get_world_size(self.gloo_group) == 1:
+            reasons.append("attention TP == 1")
+        if reasons:
+            logger.warning(
+                "SGLANG_ENABLE_DISAGGREGATION_OVERLAP_TRANSFER_POLL is set, but the transfer "
+                "poll stays synchronous: %s.",
+                "; ".join(reasons),
+            )
+            return None
+        return OverlappedTransferPoll(self.gloo_group)
+
+    def quiesce_pending_poll(self) -> None:
+        """Before a pause or exit: wait for an overlapped poll round in flight."""
+        if self._overlap_poll is not None:
+            self._overlap_poll.quiesce()
+
     def _abort_receiving(self, recv_req: AbortReq) -> None:
         for decode_req in self.queue.items():
             if recv_req.matches(decode_req.req.rid):
                 logger.debug(f"Abort transfer queue request. {decode_req.req.rid=}")
+                if self._overlap_poll is not None:
+                    self._overlap_poll.note_abort(decode_req)
                 if decode_req.host_staged:
                     # Keep the host destination alive until prefill stops writing.
                     prepare_abort(decode_req.req, "Aborted by AbortReq.")
@@ -3809,6 +3846,9 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         for every request concluded here. rids_to_check is the PP consensus as {rid: failed}: only
         these rids are concluded, and a rid failed on any stage is concluded as
         failed on every stage, whatever this stage's own receiver reports."""
+        if self._overlap_poll is not None:
+            assert rids_to_check is None, "the overlapped poll runs without PP"
+            return self._move_transferred_overlapped(dst)
         if not self.queue:
             return [], {}
 
@@ -3825,7 +3865,55 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             polls = self._poll_with_staging()
         else:
             polls = self._poll_with_metadata_gate()
+        return self._conclude_transfers(
+            list(self.queue.items()), polls, dst, rids_to_check
+        )
 
+    def _move_transferred_overlapped(
+        self, dst: ReqList
+    ) -> Tuple[List[Req], Dict[str, bool]]:
+        """move_transferred_with_outcomes with the poll's collective overlapped
+        (OverlappedTransferPoll): conclude on the round issued last iteration,
+        then issue a round on the queue as it now stands. A request admitted
+        since that issue is concluded one round later."""
+        transferred, outcomes = [], {}
+        queued = {id(decode_req) for decode_req in self.queue.items()}
+        applied = self._overlap_poll.apply(lambda entry: id(entry) in queued)
+        if applied:
+            agreed = {id(entry): state for entry, state in applied}
+            queue = list(self.queue.items())
+            polls = [
+                agreed.get(id(decode_req), int(KVPoll.Transferring))
+                for decode_req in queue
+            ]
+            transferred, outcomes = self._conclude_transfers(queue, polls, dst)
+        if not self.queue:
+            return transferred, outcomes
+        if self.scheduler.enable_decode_hicache:
+            self._process_hicache_local_restores(list(self.queue.items()))
+        snapshot = tuple(self.queue.items())
+        pollers = self._pollers()
+        polls = _poll_with_failure_injection(pollers)
+        _apply_metadata_gate(polls, snapshot, self.metadata_buffers)
+        keys = [decode_req.req.rid for decode_req in snapshot]
+        if not self._overlap_poll.issue(snapshot, polls, pollers, keys):
+            # Past the fused capacity: this round is reduced now.
+            polls = self._overlap_poll.sync_round(polls, pollers, keys)
+            more, more_outcomes = self._conclude_transfers(list(snapshot), polls, dst)
+            transferred = transferred + more
+            outcomes.update(more_outcomes)
+        return transferred, outcomes
+
+    def _conclude_transfers(
+        self,
+        queue: List[DecodeRequest],
+        polls: List[int],
+        dst: ReqList,
+        rids_to_check: Optional[Dict[str, bool]] = None,
+    ) -> Tuple[List[Req], Dict[str, bool]]:
+        """Act on the agreed ``polls`` of ``queue`` (the queue's entries in
+        order): commit the transferred, conclude the failed, publish pending
+        metadata; return move_transferred_with_outcomes' result."""
         transferred_reqs = []
         indices_to_remove = set()
         # Queue-removed but held for deferred release; excluded from the metadata
@@ -3834,7 +3922,6 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         failed: List[Tuple[int, DecodeRequest, bool]] = []
         outcomes: Dict[str, bool] = {}
         admission_stats = None
-        queue = list(self.queue.items())
         for i, (decode_req, poll) in enumerate(zip(queue, polls)):
             if rids_to_check is not None:
                 if decode_req.req.rid not in rids_to_check:
@@ -4218,6 +4305,7 @@ class SchedulerDisaggregationDecodeMixin:
 
         while True:
             if self.gracefully_exit:
+                self.disagg_decode_transfer_queue.quiesce_pending_poll()
                 break
             self.increment_scheduler_iterations()
 
@@ -4228,6 +4316,7 @@ class SchedulerDisaggregationDecodeMixin:
             # Receive requests
             self.ingest_requests()
             if self.pause_state.paused:
+                self.disagg_decode_transfer_queue.quiesce_pending_poll()
                 self._record_scheduler_state_for_paused_engine()
                 continue
             self.process_decode_queue()
@@ -4272,6 +4361,7 @@ class SchedulerDisaggregationDecodeMixin:
 
         while True:
             if self.gracefully_exit:
+                self.disagg_decode_transfer_queue.quiesce_pending_poll()
                 break
             self.increment_scheduler_iterations()
 
@@ -4282,6 +4372,7 @@ class SchedulerDisaggregationDecodeMixin:
             # Receive requests
             self.ingest_requests()
             if self.pause_state.paused:
+                self.disagg_decode_transfer_queue.quiesce_pending_poll()
                 self._record_scheduler_state_for_paused_engine()
                 continue
             prealloc_deferred = self.process_decode_queue(defer_prealloc=defer_prealloc)

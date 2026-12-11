@@ -5,6 +5,7 @@ import logging
 import os
 import random
 import time
+import zlib
 from collections import deque
 from contextlib import nullcontext
 from datetime import timedelta
@@ -481,6 +482,168 @@ def _reduce_polls_checking_count(
     for group in groups:
         _all_reduce_min_bounded(tail, group)
     return reduced + tail.tolist()
+
+
+class _PendingPoll(msgspec.Struct, frozen=True):
+    """A transfer-status round issued on one iteration, applied on the next."""
+
+    snapshot: tuple  # the queue's entries at issue, in order
+    pollers: list  # their pollers, for the drain gate at apply
+    fused: Any  # torch.Tensor: [count, -count, identity, -identity, states..]
+    work: Any  # dist.Work; None once completed (quiesce)
+    deadline: float  # monotonic seconds; inf without a bound
+
+
+class OverlappedTransferPoll:
+    """The decode transfer poll's collective, overlapped with one iteration.
+
+    Each iteration applies the round issued on the previous one, then issues a
+    round on the queue as it stands, so the gloo round trip runs while the rest
+    of the iteration does. A round is one fixed-length int32 MIN over the group:
+    [count, -count, identity, -identity, states, padding], where identity
+    hashes the queued requests in order. Every rank issues and applies at the
+    same points of the scheduler loop, and a queue changes only at points that
+    are already the same on every rank (admission, conclusion, aborts from the
+    request broadcast), so every rank applies the same vector to the same
+    snapshot. Count or identity mismatches raise on every rank at apply. A
+    queue past the fixed capacity runs its round synchronously; the fused
+    collective has the same length in both forms, so mixed ranks still pair."""
+
+    def __init__(self, group: dist.ProcessGroup):
+        self.group = group
+        self.pending: Optional[_PendingPoll] = None
+        # Entries an abort reached while a round was in flight (by id).
+        self._aborted: set = set()
+
+    def note_abort(self, entry) -> None:
+        """An abort reached ``entry`` (the same iteration on every rank): a
+        Success the pending round agreed is not committed; the next round, which
+        polls the aborted receiver, decides as the synchronous poll would."""
+        if self.pending is not None:
+            self._aborted.add(id(entry))
+
+    def _fused(self, polls: List[int], keys: Sequence[str]) -> torch.Tensor:
+        count, identity = len(polls), _poll_identity(keys)
+        head = polls[:_POLL_REDUCE_CAPACITY]
+        fused = torch.full(
+            (4 + _POLL_REDUCE_CAPACITY,), _POLL_PAD, dtype=torch.int32, device="cpu"
+        )
+        fused[0], fused[1], fused[2], fused[3] = count, -count, identity, -identity
+        fused[4 : 4 + len(head)] = torch.tensor(head, dtype=torch.int32, device="cpu")
+        return fused
+
+    @staticmethod
+    def _check(fused: torch.Tensor, count: int) -> None:
+        low, high = int(fused[0]), -int(fused[1])
+        if low != high:
+            raise RuntimeError(
+                f"Transfer-status poll count differs across ranks: this rank polls "
+                f"{count} requests, peers poll between {low} and {high}"
+            )
+        if int(fused[2]) != -int(fused[3]):
+            raise RuntimeError(
+                f"Transfer-status poll queues differ across ranks: {count} requests "
+                "on every rank, but not the same ones in the same order"
+            )
+
+    def issue(self, snapshot: tuple, polls: List[int], pollers: list, keys) -> bool:
+        """Issue the round for ``snapshot`` (local ``polls``, gated as the
+        synchronous poll gates them); False, issuing nothing, past the capacity."""
+        assert self.pending is None, "a transfer-status round is still pending"
+        if len(polls) > _POLL_REDUCE_CAPACITY:
+            return False
+        fused = self._fused(polls, keys)
+        timeout_s = envs.SGLANG_DISAGGREGATION_POLL_ALLREDUCE_TIMEOUT.get()
+        work = dist.all_reduce(
+            fused, op=dist.ReduceOp.MIN, group=self.group, async_op=True
+        )
+        deadline = time.monotonic() + timeout_s if timeout_s > 0 else float("inf")
+        self.pending = _PendingPoll(
+            snapshot=snapshot,
+            pollers=list(pollers),
+            fused=fused,
+            work=work,
+            deadline=deadline,
+        )
+        return True
+
+    def sync_round(self, polls: List[int], pollers: list, keys) -> List[int]:
+        """A round past the capacity, reduced now: the fused collective (same
+        length as an issued one), then the tail once the counts agree."""
+        fused = self._fused(polls, keys)
+        _all_reduce_min_bounded(fused, self.group)
+        self._check(fused, len(polls))
+        reduced = fused[4 : 4 + _POLL_REDUCE_CAPACITY].tolist()
+        tail = torch.tensor(
+            polls[_POLL_REDUCE_CAPACITY:], dtype=torch.uint8, device="cpu"
+        )
+        _all_reduce_min_bounded(tail, self.group)
+        polls = reduced + tail.tolist()
+        return _gate_group_failure_on_drain(polls, pollers, [self.group])
+
+    def _wait(self, pending: _PendingPoll) -> None:
+        if pending.work is None or pending.work.is_completed():
+            return
+        if pending.deadline == float("inf"):
+            pending.work.wait()
+            return
+        remaining = max(pending.deadline - time.monotonic(), 0.001)
+        try:
+            if pending.work.wait(timeout=timedelta(seconds=remaining)):
+                return
+        except RuntimeError as e:
+            raise RuntimeError(
+                "Transfer-status all_reduce did not complete within its bound on "
+                f"rank {dist.get_rank()}: {e}"
+            ) from e
+        # A backend whose wait() reports False instead of raising.
+        while not pending.work.is_completed():
+            if time.monotonic() > pending.deadline:
+                raise RuntimeError(
+                    "Transfer-status all_reduce did not complete within its bound on "
+                    f"rank {dist.get_rank()} (group size "
+                    f"{dist.get_world_size(self.group)}): a peer rank is not "
+                    "reaching the collective"
+                )
+            time.sleep(0.001)
+
+    def quiesce(self) -> None:
+        """Wait for the pending round, keeping its result for the next apply
+        (before a pause or exit: no rank leaves a collective in flight, and a
+        long pause cannot run the round past its deadline)."""
+        if self.pending is not None and self.pending.work is not None:
+            self._wait(self.pending)
+            self.pending = msgspec.structs.replace(self.pending, work=None)
+
+    def apply(self, still_queued) -> Optional[List[Tuple[object, int]]]:
+        """The pending round's agreed states for the snapshot entries for which
+        ``still_queued(entry)``, in snapshot order, after the drain gate; None
+        without a pending round. Raises on a count or identity mismatch or a
+        round past its bound."""
+        pending, self.pending = self.pending, None
+        aborted, self._aborted = self._aborted, set()
+        if pending is None:
+            return None
+        self._wait(pending)
+        count = len(pending.snapshot)
+        self._check(pending.fused, count)
+        states = pending.fused[4 : 4 + count].tolist()
+        kept = [i for i, entry in enumerate(pending.snapshot) if still_queued(entry)]
+        gated = _gate_group_failure_on_drain(
+            [states[i] for i in kept], [pending.pollers[i] for i in kept], [self.group]
+        )
+        applied = []
+        for i, state in zip(kept, gated):
+            entry = pending.snapshot[i]
+            if state == KVPoll.Success and id(entry) in aborted:
+                state = int(KVPoll.Transferring)
+            applied.append((entry, int(state)))
+        return applied
+
+
+def _poll_identity(keys: Sequence[str]) -> int:
+    """A 31-bit hash of the queued requests' ids, in order."""
+    return zlib.crc32("\x00".join(keys).encode()) & 0x7FFFFFFF
 
 
 def kv_layout_signature(kv_args: KVArgs) -> int:
