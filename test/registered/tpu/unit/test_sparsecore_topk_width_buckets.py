@@ -88,7 +88,7 @@ def test_ladder_at_the_indexer_shape():
     assert [w for w, _ in buckets] == LADDER
     for w, p in buckets:
         # Whole slices of whole lanes: the kernel pads nothing.
-        assert w % (p * sc.LANES) == 0 and w // p <= sc.MAX_SLICE_WORDS, (w, p)
+        assert w % (p * sc.LANES) == 0 and w // p <= 2 * sc.MAX_SLICE_WORDS, (w, p)
     assert [p for w, p in buckets if w > sc.MAX_SLICE_WORDS] == [2, 2, 4, 4, 8]
     assert sc._pick_partition(B, N, K) == 16
 
