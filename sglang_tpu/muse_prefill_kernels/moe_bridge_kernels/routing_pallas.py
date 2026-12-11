@@ -3909,7 +3909,7 @@ def pallas_fused_qblock_sortfree_route(
             and (g_rows_per_chip % 32 == 0)
             and (n_blocks % ep_size == 0)
             and (_n_vreg_chip_q2 == _blks_per_chip * _vregs_per_blk)
-            and ((_blks_per_chip % 8 in (0, 4)) or (_blks_per_chip in (3, 6) and rows_per_blk <= 32 and n_blocks <= 48))
+            and ((_blks_per_chip % 8 in (0, 4)) or (_blks_per_chip in (3, 6) and rows_per_blk <= 64 and n_blocks <= 48))
             and ((not use_tok_stride) or (tok_chunk == t_local))
             and ((t_local * topk) <= 65535)
         )
